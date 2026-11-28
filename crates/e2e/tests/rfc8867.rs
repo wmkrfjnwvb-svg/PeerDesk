@@ -22,7 +22,9 @@ fn check(c: &Case) {
         assert!(f.assembly_ms.0.is_some(), "{}", c.id);
     }
     assert!(!r.spans.is_empty(), "{}", c.id);
-    assert!(r.utilization > 0.0, "{}", c.id);
+    // 内容上限用例不限速：容量为 0（不限），利用率按定义是 0
+    let unlimited = c.forward_capacity.iter().all(|(_, bps)| *bps == 0);
+    assert!(r.utilization > 0.0 || unlimited, "{}", c.id);
     assert_eq!(r.tcp.is_some(), !c.tcp.is_empty(), "{}", c.id);
 }
 

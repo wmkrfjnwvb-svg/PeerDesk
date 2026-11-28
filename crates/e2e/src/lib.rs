@@ -1554,6 +1554,11 @@ fn fingerprint_line(s: &Scenario, o: &Outcome) -> String {
     }
     // 布局 2 同理：布局 1 的行逐字节不变，布局 2 的行身份里多一个 layout2
     model.push_str(s.network.identity());
+    // 编码耗时同理：按 0 算的行不变，打开时身份里多一个 enc-<模型>
+    if s.encode_time != encode_time::EncodeTime::Zero {
+        model.push_str(" enc-");
+        model.push_str(&s.encode_time.name());
+    }
     format!(
         "{} {}x{} fps{} {} {} seed{} max{} start{} pace{} probe{}{}{model} {:?} {:016x}\n",
         s.name,
@@ -2447,5 +2452,8 @@ mod tests {
         let mut one = s.clone();
         one.network = NetworkPlan::Layout1(vec![(0, Link::lan())]);
         assert!(!fingerprint_line(&one, &o).contains(" layout2 "));
+        assert!(!fingerprint_line(&one, &o).contains(" enc-"));
+        one.encode_time = encode_time::EncodeTime::Openh264Office { median_us: 7_000 };
+        assert!(fingerprint_line(&one, &o).contains(" enc-openh264-office/7000 "));
     }
 }
