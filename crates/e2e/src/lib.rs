@@ -13,6 +13,7 @@ pub mod content;
 pub mod encode_time;
 pub mod flow;
 pub mod homes;
+pub mod nettype;
 pub mod report;
 pub mod rfc8867;
 mod session;
