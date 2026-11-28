@@ -613,6 +613,18 @@ async fn download_cancelled_by_the_receiver_and_by_the_sender() {
             "下载取消（接收方取消={receiver_cancels}）：{:?}",
             Instant::now().duration_since(cancelled_at)
         );
+        // 各阶段距取消的时间：Windows 上这一步曾经用了 1.4 秒，要看时间花在哪
+        for (who, marks) in [
+            ("控制端", progress.marks()),
+            ("被控端", p.host_progress.marks()),
+        ] {
+            for (stage, at) in marks {
+                eprintln!(
+                    "  {who} {stage}：{:?}",
+                    at.saturating_duration_since(cancelled_at)
+                );
+            }
+        }
         assert!(
             Instant::now().duration_since(cancelled_at) < Duration::from_secs(1),
             "receiver_cancels={receiver_cancels}"
