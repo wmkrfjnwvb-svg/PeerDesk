@@ -9,18 +9,21 @@ rust-version.workspace = true
 [features]
 # 画面编解码（会话的被控端和控制端）。服务端只做信令和中继，不需要它，也就不用编译 C++ 的 openh264，
 # 可以静态链接 musl 发布。
-default = ["media", "soft", "portmap"]
+default = ["media", "soft", "portmap", "terminal"]
 media = ["dep:peerdesk-media"]
 # 软件 H.264（OpenH264）：被控端编码、控制端默认的解码器都要它。手机端不带：用系统的硬件解码器，
 # 由调用方通过 `ControllerOptions::decoder` 提供（见 docs/research/R-android.md）。
 soft = ["media", "peerdesk-media/source"]
 # 请家里的路由器为本机映射端口（UPnP、NAT-PMP、PCP）。
 portmap = ["dep:igd-next"]
+# 远程终端（被控端起 shell、控制端收发）。服务端只做信令和中继，不需要它，也就不用编译伪终端库。
+terminal = ["dep:peerdesk-term"]
 
 [dependencies]
 log = { version = "0.4", features = ["std"] }
 peerdesk-core.workspace = true
 peerdesk-media = { workspace = true, optional = true }
+peerdesk-term = { workspace = true, optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 # 自己实现 QUIC 的拥塞控制接口要用到它的往返时间类型（quinn 没有转出），版本跟 quinn 一致
 quinn-proto = { version = "0.11", default-features = false }

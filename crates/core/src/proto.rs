@@ -270,6 +270,10 @@ impl Caps {
     /// 第 4–15 位原本留给编码格式，一直没用过，协商同样是取交集，老版本没有这一位。
     pub const INPUT_STAMP: Caps = Caps(1 << 15);
 
+    /// 远程终端（见 `docs/research/T-terminal-design.md`）。用第 14 位：4–15 位原本留给编码格式、一直没用过，
+    /// 27–30 位在其他分支上都占了。
+    pub const TERMINAL: Caps = Caps(1 << 14);
+
     // 第 16 位起是功能能力位。老版本不发这些位，协商后的交集里也就没有，对应功能自动关闭。
     /// 剪贴板同步。
     pub const CLIPBOARD: Caps = Caps(1 << 16);
@@ -333,7 +337,8 @@ impl Caps {
             | Self::TRANSPORT_CC.0
             | Self::PROBE_TRAIN.0
             | Self::PROBE_ID.0
-            | Self::INPUT_STAMP.0,
+            | Self::INPUT_STAMP.0
+            | Self::TERMINAL.0,
     );
 
     /// 并集。

@@ -590,6 +590,29 @@ impl Emu {
         self.region.start..self.region.end
     }
 
+    /// 屏幕上的文字，每行一个字符串（去掉行尾空格）。`with_history` 为真时前面带上 scrollback。
+    /// 只取字符，不含颜色（测试和诊断用）。
+    #[must_use]
+    pub fn text(&self, with_history: bool) -> Vec<String> {
+        use alacritty_terminal::index::{Column, Line};
+        let grid = self.term.grid();
+        let first = if with_history {
+            -i32::try_from(grid.history_size()).unwrap_or(0)
+        } else {
+            0
+        };
+        let last = i32::try_from(self.rows).unwrap_or(i32::MAX);
+        (first..last)
+            .map(|l| {
+                (0..self.cols)
+                    .map(|c| grid[Line(l)][Column(c)].c)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
     /// 当前标题（OSC 0/2）。
     #[must_use]
     pub fn title(&self) -> Option<String> {
@@ -715,6 +738,17 @@ mod tests {
         e.stop_sync();
         assert_eq!(text(&e), 'h');
         assert!(e.sync_deadline().is_none());
+    }
+
+    #[test]
+    fn text_extracts_rows_with_and_without_history() {
+        let mut e = Emu::new(5, 2, 10);
+        e.feed(b"ab\r\ncd");
+        assert_eq!(e.text(false), vec!["ab", "cd"]);
+        assert_eq!(e.text(true), vec!["ab", "cd"]);
+        e.feed(b"\r\nef");
+        assert_eq!(e.text(false), vec!["cd", "ef"]);
+        assert_eq!(e.text(true), vec!["ab", "cd", "ef"]);
     }
 
     #[test]

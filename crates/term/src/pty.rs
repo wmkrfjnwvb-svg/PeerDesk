@@ -48,8 +48,27 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 /// 一个运行中的 shell。
 pub struct Pty {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
+}
+
+/// 写给 shell 的一端。单独拿出来，好放到自己的线程里：shell 不读输入时写会阻塞，
+/// 不能卡住读输出和改大小。
+pub struct PtyWriter {
+    writer: Box<dyn Write + Send>,
+}
+
+impl std::fmt::Debug for PtyWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PtyWriter")
+    }
+}
+
+impl PtyWriter {
+    /// 把键盘、粘贴等输入写给 shell。
+    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.writer.write_all(bytes)?;
+        self.writer.flush()
+    }
 }
 
 impl std::fmt::Debug for Pty {
@@ -61,8 +80,11 @@ impl std::fmt::Debug for Pty {
 }
 
 impl Pty {
-    /// 启动 shell。返回的读句柄交给读线程：读到 0 字节或出错就是 shell 那一端关了。
-    pub fn spawn(spec: &ShellSpec, dims: Dims) -> io::Result<(Self, Box<dyn Read + Send>)> {
+    /// 启动 shell。返回的读句柄交给读线程（读到 0 字节或出错就是 shell 那一端关了），写句柄交给写线程。
+    pub fn spawn(
+        spec: &ShellSpec,
+        dims: Dims,
+    ) -> io::Result<(Self, Box<dyn Read + Send>, PtyWriter)> {
         let pair = native_pty_system().openpty(dims.size()).map_err(io_err)?;
         let mut cmd = CommandBuilder::new(&spec.program);
         cmd.args(&spec.args);
@@ -85,17 +107,11 @@ impl Pty {
         Ok((
             Self {
                 master: pair.master,
-                writer,
                 child,
             },
             reader,
+            PtyWriter { writer },
         ))
-    }
-
-    /// 把键盘、粘贴等输入写给 shell。
-    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.writer.write_all(bytes)?;
-        self.writer.flush()
     }
 
     /// 改窗口大小（Unix 上 shell 收到 SIGWINCH）。

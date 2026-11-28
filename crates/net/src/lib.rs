@@ -60,6 +60,8 @@ pub mod safety;
 pub mod service;
 pub mod sidechannel;
 pub mod stream;
+#[cfg(feature = "terminal")]
+pub mod term;
 mod tls;
 mod tls_verifier;
 #[cfg(feature = "media")]

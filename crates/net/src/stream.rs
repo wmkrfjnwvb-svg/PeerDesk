@@ -44,6 +44,8 @@ pub enum StreamKind {
     Browse,
     /// 控制端显示画面的区域有多大：每次变化写 4 字节（宽、高，各 u16 大端；0×0 表示不限）。
     View,
+    /// 远程终端：一条流一个标签页，协议见 `peerdesk_term::proto`。
+    Terminal,
 }
 
 impl StreamKind {
@@ -57,6 +59,7 @@ impl StreamKind {
             StreamKind::Crash => 6,
             StreamKind::Browse => 7,
             StreamKind::View => 8,
+            StreamKind::Terminal => 9,
         }
     }
 
@@ -70,6 +73,7 @@ impl StreamKind {
             6 => Some(StreamKind::Crash),
             7 => Some(StreamKind::Browse),
             8 => Some(StreamKind::View),
+            9 => Some(StreamKind::Terminal),
             _ => None,
         }
     }
@@ -202,10 +206,11 @@ mod tests {
             StreamKind::Crash,
             StreamKind::Browse,
             StreamKind::View,
+            StreamKind::Terminal,
         ] {
             assert_eq!(StreamKind::from_id(kind.id()), Some(kind));
         }
         assert_eq!(StreamKind::from_id(0), None);
-        assert_eq!(StreamKind::from_id(9), None);
+        assert_eq!(StreamKind::from_id(10), None);
     }
 }

@@ -10,7 +10,7 @@ use std::io::Read;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
-use peerdesk_term::pty::{default_shell_spec, Dims, Pty};
+use peerdesk_term::pty::{default_shell_spec, Dims, Pty, PtyWriter};
 use peerdesk_term::shell::{shell_spec, HostOs};
 
 const DIMS: Dims = Dims {
@@ -20,12 +20,12 @@ const DIMS: Dims = Dims {
     cell_h: 18,
 };
 
-fn sh() -> (Pty, Receiver<Vec<u8>>) {
+fn sh() -> (Pty, PtyWriter, Receiver<Vec<u8>>) {
     let env: Vec<(String, String)> = std::env::vars().collect();
     let mut spec = shell_spec("/bin/sh", &env, HostOs::Linux);
     spec.args.clear();
     spec.env.push(("PS1".into(), "$ ".into()));
-    let (pty, mut reader) = Pty::spawn(&spec, DIMS).unwrap();
+    let (pty, mut reader, writer) = Pty::spawn(&spec, DIMS).unwrap();
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -35,7 +35,7 @@ fn sh() -> (Pty, Receiver<Vec<u8>>) {
             }
         }
     });
-    (pty, rx)
+    (pty, writer, rx)
 }
 
 /// 一直读，直到输出里出现 `needle`；超时则失败。
@@ -58,9 +58,9 @@ fn wait_for(rx: &Receiver<Vec<u8>>, acc: &mut Vec<u8>, needle: &str, secs: u64) 
 
 #[test]
 fn echo_round_trip_environment_and_exit_code() {
-    let (mut pty, rx) = sh();
+    let (mut pty, mut w, rx) = sh();
     let mut out = Vec::new();
-    pty.write_all(b"echo hello-$((6*7)) $TERM $COLORTERM $TERM_PROGRAM\n")
+    w.write_all(b"echo hello-$((6*7)) $TERM $COLORTERM $TERM_PROGRAM\n")
         .unwrap();
     wait_for(
         &rx,
@@ -69,9 +69,9 @@ fn echo_round_trip_environment_and_exit_code() {
         5,
     );
     // UTF-8 输入输出。
-    pty.write_all("echo 中文\n".as_bytes()).unwrap();
+    w.write_all("echo 中文\n".as_bytes()).unwrap();
     wait_for(&rx, &mut out, "中文", 5);
-    pty.write_all(b"exit 7\n").unwrap();
+    w.write_all(b"exit 7\n").unwrap();
     let start = Instant::now();
     let code = loop {
         if let Some(c) = pty.exit_code() {
@@ -87,9 +87,9 @@ fn echo_round_trip_environment_and_exit_code() {
 
 #[test]
 fn resize_reaches_the_shell() {
-    let (mut pty, rx) = sh();
+    let (mut pty, mut w, rx) = sh();
     let mut out = Vec::new();
-    pty.write_all(b"stty size\n").unwrap();
+    w.write_all(b"stty size\n").unwrap();
     wait_for(&rx, &mut out, "30 100", 5);
     pty.resize(Dims {
         cols: 132,
@@ -98,21 +98,21 @@ fn resize_reaches_the_shell() {
         cell_h: 0,
     })
     .unwrap();
-    pty.write_all(b"stty size\n").unwrap();
+    w.write_all(b"stty size\n").unwrap();
     wait_for(&rx, &mut out, "40 132", 5);
     pty.kill_tree();
 }
 
 #[test]
 fn ctrl_c_interrupts_a_running_command_within_a_second() {
-    let (mut pty, rx) = sh();
+    let (mut pty, mut w, rx) = sh();
     let mut out = Vec::new();
-    pty.write_all(b"sleep 100; echo not-$((1+1))-reached\n")
+    w.write_all(b"sleep 100; echo not-$((1+1))-reached\n")
         .unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let start = Instant::now();
-    pty.write_all(b"\x03").unwrap();
-    pty.write_all(b"echo after-$((1+1))\n").unwrap();
+    w.write_all(b"\x03").unwrap();
+    w.write_all(b"echo after-$((1+1))\n").unwrap();
     wait_for(&rx, &mut out, "after-2", 5);
     assert!(
         start.elapsed() < Duration::from_secs(1),
@@ -125,9 +125,9 @@ fn ctrl_c_interrupts_a_running_command_within_a_second() {
 
 #[test]
 fn kill_tree_removes_child_processes() {
-    let (mut pty, rx) = sh();
+    let (mut pty, mut w, rx) = sh();
     let mut out = Vec::new();
-    pty.write_all(b"sleep 300 & echo child-$!-end\n").unwrap();
+    w.write_all(b"sleep 300 & echo child-$!-end\n").unwrap();
     // 终端会把输入的命令原样回显（里面是字面的 `$!`），所以等展开后的数字出现。
     let pid: u32 = loop {
         wait_for(&rx, &mut out, "-end", 5);
@@ -163,8 +163,8 @@ fn kill_tree_removes_child_processes() {
 fn default_spec_starts_a_login_shell() {
     let spec = default_shell_spec();
     assert!(!spec.program.is_empty());
-    let (mut pty, rx) = Pty::spawn(&spec, DIMS)
-        .map(|(p, mut r)| {
+    let (mut pty, mut w, rx) = Pty::spawn(&spec, DIMS)
+        .map(|(p, mut r, w)| {
             let (tx, rx) = channel();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
@@ -174,11 +174,11 @@ fn default_spec_starts_a_login_shell() {
                     }
                 }
             });
-            (p, rx)
+            (p, w, rx)
         })
         .unwrap();
     let mut out = Vec::new();
-    pty.write_all(b"echo ready-$((2+3))\n").unwrap();
+    w.write_all(b"echo ready-$((2+3))\n").unwrap();
     wait_for(&rx, &mut out, "ready-5", 10);
     pty.kill_tree();
 }

@@ -261,8 +261,14 @@ impl Viewer {
     }
 
     /// 接入时直接发快照。
-    pub fn on_initial_snapshot(&mut self, now_ms: u64, msg: TermMsg) -> Vec<Action> {
+    pub fn on_initial_snapshot(
+        &mut self,
+        now_ms: u64,
+        msg: TermMsg,
+        gave_up_on_tail: bool,
+    ) -> Vec<Action> {
         self.note_snapshot(now_ms, &msg, true);
+        self.wait_overlong = gave_up_on_tail;
         vec![Action::Send(msg)]
     }
 
@@ -446,7 +452,7 @@ mod tests {
         };
         assert!(!gave_up_on_tail);
         let mut v = Viewer::new(10);
-        let actions = v.on_initial_snapshot(10, msg);
+        let actions = v.on_initial_snapshot(10, msg, false);
         let mut fresh = Controller::new();
         deliver(&mut fresh, &actions);
         assert_eq!(fresh.next, e.end());
@@ -474,7 +480,7 @@ mod tests {
         assert_eq!(*at, 6, "序列从第 7 个字节（序号 6）开始");
         let mut late = Controller::new();
         let mut v2 = Viewer::new(1);
-        deliver(&mut late, &v2.on_initial_snapshot(1, msg));
+        deliver(&mut late, &v2.on_initial_snapshot(1, msg, false));
         // 控制端从 at 起要补发这半截：由调用者用 attach(Some(at)) 取。
         let Attach::Resume { chunks, from } = e.attach(Some(6)) else {
             panic!()

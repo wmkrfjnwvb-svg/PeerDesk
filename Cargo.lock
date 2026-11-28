@@ -3472,6 +3472,7 @@ dependencies = [
  "log",
  "peerdesk-core",
  "peerdesk-media",
+ "peerdesk-term",
  "quinn",
  "quinn-proto",
  "rcgen",
