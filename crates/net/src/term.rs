@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use peerdesk_term::engine::{Action, Attach, Engine, SnapshotResult, Viewer};
+use peerdesk_term::engine::{Effect, Engine, Session};
 use peerdesk_term::proto::{CellSize, Deframer, SessionInfo, TermMsg, Theme};
 use peerdesk_term::pty::{default_shell_spec, Dims, Pty, PtyWriter};
 use peerdesk_term::session::SessionTable;
@@ -46,8 +46,6 @@ const ACK_BYTES: u64 = 64 * 1024;
 const ACK_INTERVAL: Duration = Duration::from_millis(50);
 /// 主机定时器间隔。
 const TICK: Duration = Duration::from_millis(50);
-/// shell 的输出读完（EOF）之后，最多等多久拿退出码。
-const EXIT_WAIT: Duration = Duration::from_secs(2);
 
 fn unix_ms() -> u64 {
     SystemTime::now()
@@ -242,29 +240,19 @@ struct AttachReq {
     tx: mpsc::UnboundedSender<TermMsg>,
 }
 
-struct Current {
-    token: u64,
-    viewer: Viewer,
-    tx: mpsc::UnboundedSender<TermMsg>,
-}
-
+/// 会话的任务：只搬运。所有决定（谁是当前接入者、要不要发快照、落后、退出）都在
+/// `peerdesk_term::engine::Session`，这里把它给出的 [`Effect`] 照着执行。
 struct Actor {
     id: u32,
     shared: Arc<Shared>,
-    engine: Engine,
+    session: Session,
     pty: Pty,
     input: std::sync::mpsc::Sender<Vec<u8>>,
     cmd_rx: mpsc::UnboundedReceiver<Cmd>,
     pty_rx: mpsc::Receiver<Vec<u8>>,
     start: Instant,
-    cur: Option<Current>,
-    eof: bool,
-    eof_at: Option<Instant>,
-    exit: Option<i32>,
-    /// 接入时需要的快照还在等（流停在超长序列中间）。
-    initial_wait: bool,
-    /// 落后补快照还在等。
-    snapshot_wait: Option<u64>,
+    /// 当前接入者的流。
+    tx: Option<mpsc::UnboundedSender<TermMsg>>,
     done: bool,
 }
 
@@ -273,277 +261,102 @@ impl Actor {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn log_flow(&mut self) {
-        if let Some(cur) = &mut self.cur {
-            for t in cur.viewer.take_log() {
-                self.shared.note_flow(
-                    self.id,
-                    format!("{} → {}：{}", t.from.name(), t.to.name(), t.conclusion),
-                );
-            }
-        }
+    fn table<R>(&self, f: impl FnOnce(&mut SessionTable) -> R) -> R {
+        f(&mut self
+            .shared
+            .table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn send(&self, msg: TermMsg) {
-        if let Some(cur) = &self.cur {
-            let _ = cur.tx.send(msg);
-        }
-    }
-
-    fn run_actions(&mut self, actions: Vec<Action>) {
-        for a in actions {
-            match a {
-                Action::Send(m) => self.send(m),
-                Action::NeedSnapshot { skipped_lines } => self.snapshot_for_catch_up(skipped_lines),
-                Action::Stalled => {
-                    self.shared
-                        .note_flow(self.id, "这条流没有进展，关闭它（会话继续）".into());
-                    self.cur = None;
-                }
-            }
-        }
-        self.log_flow();
-    }
-
-    fn snapshot_for_catch_up(&mut self, skipped_lines: u64) {
-        let now = self.now_ms();
-        match self.engine.snapshot(now, skipped_lines) {
-            SnapshotResult::Wait => self.snapshot_wait = Some(skipped_lines),
-            SnapshotResult::Ready {
-                msg,
-                gave_up_on_tail,
-            } => {
-                self.snapshot_wait = None;
-                if gave_up_on_tail {
-                    self.shared.note_flow(
-                        self.id,
-                        "字节流停在一个超过 64 KB 的序列中间，等了 1 秒仍未结束：快照照发，\
-                         输出从这个序列结束之后继续（只丢这个序列自己的效果）"
-                            .into(),
-                    );
-                }
-                let actions = match &mut self.cur {
-                    Some(cur) => cur.viewer.snapshot_sent(now, msg, gave_up_on_tail),
-                    None => Vec::new(),
-                };
-                self.run_actions(actions);
-            }
-        }
-    }
-
-    fn attach(&mut self, req: AttachReq) {
-        let now = self.now_ms();
-        self.engine.resize(req.cols, req.rows, req.cell);
-        self.engine.set_theme(req.theme);
-        let _ = self.pty.resize(Dims {
-            cols: req.cols,
-            rows: req.rows,
-            cell_w: req.cell.width,
-            cell_h: req.cell.height,
-        });
-        // 顶掉旧的接入者：丢掉它的发送端，它那条流的写任务就结束。
-        self.cur = Some(Current {
-            token: req.token,
-            viewer: Viewer::new(now),
-            tx: req.tx,
-        });
-        self.initial_wait = false;
-        self.snapshot_wait = None;
-        let actions = match self.engine.attach(req.have) {
-            Attach::Resume { chunks, from } => match &mut self.cur {
-                Some(cur) => cur.viewer.on_resume(now, from, &chunks),
-                None => Vec::new(),
-            },
-            Attach::Snapshot => {
-                self.initial_snapshot();
-                Vec::new()
-            }
-        };
-        self.run_actions(actions);
-        if self.exit.is_some() {
-            self.deliver_exit();
-        }
-    }
-
-    fn initial_snapshot(&mut self) {
-        let now = self.now_ms();
-        match self.engine.snapshot(now, 0) {
-            SnapshotResult::Wait => self.initial_wait = true,
-            SnapshotResult::Ready {
-                msg,
-                gave_up_on_tail,
-            } => {
-                self.initial_wait = false;
-                let at = if let TermMsg::Snapshot { at, .. } = &msg {
-                    *at
-                } else {
-                    0
-                };
-                let mut actions = match &mut self.cur {
-                    Some(cur) => cur.viewer.on_initial_snapshot(now, msg, gave_up_on_tail),
-                    None => Vec::new(),
-                };
-                // 快照停在没结束的序列开头：这半截从环形缓冲里补发。
-                if !gave_up_on_tail {
-                    if let Attach::Resume { chunks, from } = self.engine.attach(Some(at)) {
-                        if let Some(cur) = &mut self.cur {
-                            actions.extend(cur.viewer.on_resume(now, from, &chunks));
-                        }
+    fn apply(&mut self, effects: Vec<Effect>) {
+        for e in effects {
+            match e {
+                Effect::Send(m) => {
+                    if let Some(tx) = &self.tx {
+                        let _ = tx.send(m);
                     }
                 }
-                self.run_actions(actions);
+                Effect::CloseViewer => self.tx = None,
+                Effect::WritePty(bytes) => {
+                    let _ = self.input.send(bytes);
+                }
+                Effect::ResizePty { cols, rows, cell } => {
+                    let _ = self.pty.resize(Dims {
+                        cols,
+                        rows,
+                        cell_w: cell.width,
+                        cell_h: cell.height,
+                    });
+                }
+                Effect::Log(line) => self.shared.note_flow(self.id, line),
+                Effect::TableOutput => self.table(|t| t.output(self.id, unix_ms())),
+                Effect::TableTitle(title) => self.table(|t| t.set_title(self.id, &title)),
+                Effect::TableExited(code) => self.table(|t| t.exited(self.id, code)),
+                Effect::TableRemoveExited => {
+                    let _ = self.table(|t| t.remove_exited(self.id));
+                }
+                Effect::TableClose => {
+                    let _ = self.table(|t| t.close(self.id));
+                }
+                Effect::KillTree => self.pty.kill_tree(),
+                Effect::Audit(what) => self.shared.audit("-", what, Some(self.id)),
+                Effect::Done => self.done = true,
             }
         }
     }
 
     fn on_cmd(&mut self, cmd: Cmd) {
-        let current = |a: &Self, t: u64| a.cur.as_ref().is_some_and(|c| c.token == t);
-        match cmd {
-            Cmd::Attach(req) => self.attach(*req),
-            Cmd::Input(t, bytes) if current(self, t) => {
-                let _ = self.input.send(bytes);
-            }
-            Cmd::Resize(t, cols, rows, cell) if current(self, t) => {
-                self.engine.resize(cols, rows, cell);
-                let _ = self.pty.resize(Dims {
-                    cols,
-                    rows,
-                    cell_w: cell.width,
-                    cell_h: cell.height,
-                });
-            }
-            Cmd::Theme(t, theme) if current(self, t) => self.engine.set_theme(theme),
-            Cmd::Ack(t, at) if current(self, t) => {
-                let now = self.now_ms();
-                let actions = self
-                    .cur
-                    .as_mut()
-                    .map(|c| c.viewer.on_ack(now, at))
-                    .unwrap_or_default();
-                self.run_actions(actions);
-            }
-            Cmd::Detach(t) if current(self, t) => self.cur = None,
-            Cmd::Close => {
-                self.pty.kill_tree();
-                self.shared
-                    .table
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .close(self.id)
-                    .ok();
-                self.done = true;
-            }
-            Cmd::Revoke => {
-                self.send(TermMsg::Refused {
-                    reason: REVOKED.into(),
-                });
-                self.pty.kill_tree();
-                self.shared
-                    .table
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .close(self.id)
-                    .ok();
-                self.done = true;
-            }
-            // 旧接入者迟到的命令：忽略。
-            Cmd::Input(..) | Cmd::Resize(..) | Cmd::Theme(..) | Cmd::Ack(..) | Cmd::Detach(..) => {}
-        }
-    }
-
-    fn on_output(&mut self, bytes: &[u8]) {
         let now = self.now_ms();
-        let chunk = self.engine.on_pty_output(bytes);
-        let replies = self.engine.take_replies();
-        if !replies.is_empty() {
-            let _ = self.input.send(replies);
-        }
-        self.shared
-            .table
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .output(self.id, unix_ms());
-        if let Some(cur) = &mut self.cur {
-            let actions = cur.viewer.on_output(now, &chunk);
-            self.run_actions(actions);
-        }
-        // 标题变化记进会话表。
-        if let Some(title) = self.engine.emu().title() {
-            self.shared
-                .table
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .set_title(self.id, &title);
-        }
+        let effects = match cmd {
+            Cmd::Attach(req) => {
+                self.tx = Some(req.tx);
+                self.session.attach(
+                    now,
+                    req.token,
+                    req.have,
+                    (req.cols, req.rows),
+                    req.cell,
+                    req.theme,
+                )
+            }
+            Cmd::Input(t, bytes) => self.session.input(t, bytes),
+            Cmd::Resize(t, cols, rows, cell) => self.session.resize(t, cols, rows, cell),
+            Cmd::Theme(t, theme) => {
+                self.session.theme(t, theme);
+                Vec::new()
+            }
+            Cmd::Ack(t, at) => self.session.ack(now, t, at),
+            Cmd::Detach(t) => self.session.detach(t),
+            Cmd::Close => Session::close(),
+            Cmd::Revoke => self.session.revoke(REVOKED),
+        };
+        self.apply(effects);
     }
 
     fn on_tick(&mut self) {
         let now = self.now_ms();
-        if self
-            .engine
+        let sync_expired = self
+            .session
+            .engine()
             .emu()
             .sync_deadline()
-            .is_some_and(|d| Instant::now() >= d)
-        {
-            self.engine.emu_mut().stop_sync();
-        }
-        if let Some(cur) = &mut self.cur {
-            let actions = cur.viewer.on_tick(now);
-            self.run_actions(actions);
-        }
-        if self.initial_wait {
-            self.initial_snapshot();
-        }
-        if let Some(skipped) = self.snapshot_wait {
-            self.snapshot_for_catch_up(skipped);
-        }
-        if self.eof && self.exit.is_none() {
-            let waited = self.eof_at.is_some_and(|t| t.elapsed() >= EXIT_WAIT);
-            if let Some(code) = self.pty.exit_code().or(waited.then_some(0)) {
-                self.exit = Some(code);
-                self.shared
-                    .table
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .exited(self.id, code);
-                self.shared.audit("-", "shell 退出", Some(self.id));
-                self.deliver_exit();
-            }
-        }
-    }
-
-    /// 把退出码交给接入者，之后会话就结束了。没人接入时留着，等下次接入再交。
-    fn deliver_exit(&mut self) {
-        let Some(code) = self.exit else { return };
-        if self.cur.is_none() {
-            return;
-        }
-        // 落后时最新的屏幕还没发给它：补一份快照再告诉它退出。
-        let behind = self
-            .cur
-            .as_mut()
-            .is_some_and(|c| c.viewer.flow().state() != peerdesk_term::flow::State::Normal);
-        if behind {
-            let now = self.now_ms();
-            if let SnapshotResult::Ready { msg, .. } = self.engine.snapshot(now, 0) {
-                self.send(msg);
-            }
-        }
-        self.send(TermMsg::Exit { code });
-        self.shared
-            .table
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove_exited(self.id)
-            .ok();
-        self.done = true;
+            .is_some_and(|d| Instant::now() >= d);
+        let exit = if self.session.wants_exit_poll() {
+            self.pty.exit_code()
+        } else {
+            None
+        };
+        let effects = self.session.tick(now, sync_expired, exit);
+        self.apply(effects);
     }
 }
 
 async fn run_actor(mut a: Actor) {
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
+    let mut eof = false;
+    while !a.done {
         tokio::select! {
             // 命令优先：输出刷屏时 Ctrl+C 也不会排在后面。
             biased;
@@ -551,17 +364,17 @@ async fn run_actor(mut a: Actor) {
                 Some(c) => a.on_cmd(c),
                 None => break,
             },
-            out = a.pty_rx.recv(), if !a.eof => match out {
-                Some(bytes) => a.on_output(&bytes),
-                None => {
-                    a.eof = true;
-                    a.eof_at = Some(Instant::now());
+            out = a.pty_rx.recv(), if !eof => {
+                let now = a.now_ms();
+                if let Some(bytes) = out {
+                    let effects = a.session.pty_output(now, &bytes);
+                    a.apply(effects);
+                } else {
+                    eof = true;
+                    a.session.pty_eof(now);
                 }
             },
             _ = tick.tick() => a.on_tick(),
-        }
-        if a.done {
-            break;
         }
     }
     a.pty.kill_tree();
@@ -590,35 +403,35 @@ impl TermHost {
                 .unwrap_or_else(PoisonError::into_inner);
             table.open(unix_ms()).map_err(|e| e.message())?.id
         };
-        let (pty, mut reader, mut writer): (Pty, Box<dyn Read + Send>, PtyWriter) =
-            match Pty::spawn(&spec, dims) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = self
-                        .shared
-                        .table
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .close(id);
-                    return Err(format!(
-                        "启动 shell 失败（{}）：{e}。请确认被控端的账户能正常登录和使用 shell",
-                        spec.program
-                    ));
-                }
-            };
+        let spawned: Result<(Pty, Box<dyn Read + Send>, PtyWriter), String> =
+            Pty::spawn(&spec, dims).map_err(|e| {
+                format!(
+                    "启动 shell 失败（{}）：{e}。请确认被控端的账户能正常登录和使用 shell",
+                    spec.program
+                )
+            });
+        let (pty, mut reader, mut writer) = match spawned {
+            Ok(v) => v,
+            Err(reason) => {
+                let _ = self
+                    .shared
+                    .table
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .close(id);
+                return Err(reason);
+            }
+        };
         // 读线程：有界通道，主机处理不过来时才会拖慢 shell。
         let (pty_tx, pty_rx) = mpsc::channel::<Vec<u8>>(64);
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 64 * 1024];
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0
-                    || pty_tx
-                        .blocking_send(buf.get(..n).unwrap_or_default().to_vec())
-                        .is_err()
-                {
-                    break;
-                }
-            }
+            // 读到 EOF、出错（shell 那一端关了）或者演员已经不收了就结束。
+            let _ = std::iter::from_fn(|| match reader.read(&mut buf) {
+                Ok(n) if n > 0 => Some(buf.get(..n).unwrap_or_default().to_vec()),
+                Ok(_) | Err(_) => None,
+            })
+            .try_for_each(|chunk| pty_tx.blocking_send(chunk));
         });
         // 写线程。
         let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -634,28 +447,24 @@ impl TermHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, cmd_tx);
+        let engine = Engine::with_capacity(
+            cols,
+            rows,
+            theme,
+            cell,
+            self.cfg.ring_capacity,
+            self.cfg.history,
+        );
         let actor = Actor {
             id,
             shared: Arc::clone(&self.shared),
-            engine: Engine::with_capacity(
-                cols,
-                rows,
-                theme,
-                cell,
-                self.cfg.ring_capacity,
-                self.cfg.history,
-            ),
+            session: Session::new(engine),
             pty,
             input: in_tx,
             cmd_rx,
             pty_rx,
             start: Instant::now(),
-            cur: None,
-            eof: false,
-            eof_at: None,
-            exit: None,
-            initial_wait: false,
-            snapshot_wait: None,
+            tx: None,
             done: false,
         };
         let host = Arc::clone(self);
@@ -764,38 +573,19 @@ pub async fn serve_on(
             cell,
             theme,
         }) => {
-            let known = host
-                .shared
-                .table
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .attach(id);
-            if let Err(e) = known {
-                return refuse(send, &e.message()).await;
-            }
             host.shared.audit(device, "接入", Some(id));
             (id, cols, rows, cell, theme, have, None)
         }
         _ => return refuse(send, "第一条消息必须是 Open、Attach 或 List").await,
     };
     if let Some(shell) = opened {
-        write_msg(
-            &mut send,
-            &TermMsg::Opened {
-                id,
-                shell,
-                start: 0,
-            },
-        )
-        .await?;
+        let opened = TermMsg::Opened {
+            id,
+            shell,
+            start: 0,
+        };
+        write_msg(&mut send, &opened).await?;
     }
-    let Some(cmd) = host.session_tx(id) else {
-        return refuse(
-            send,
-            &peerdesk_term::session::SessionError::NoSuchSession(id).message(),
-        )
-        .await;
-    };
     let token = host.next_attach.fetch_add(1, Ordering::SeqCst);
     let (tx, mut rx) = mpsc::unbounded_channel::<TermMsg>();
     let attach = AttachReq {
@@ -807,15 +597,19 @@ pub async fn serve_on(
         theme,
         tx,
     };
-    if cmd.send(Cmd::Attach(Box::new(attach))).is_err() {
-        return refuse(send, "会话已经结束").await;
-    }
+    // 会话不存在（或者刚好结束）：同一个原因，告诉怎么办。
+    let Some(cmd) = host
+        .session_tx(id)
+        .filter(|c| c.send(Cmd::Attach(Box::new(attach))).is_ok())
+    else {
+        let reason = peerdesk_term::session::SessionError::NoSuchSession(id).message();
+        return refuse(send, &reason).await;
+    };
     // 写任务：演员发来的消息依次写进流；演员丢掉发送端（被顶掉、会话结束）就结束这条流。
+    // 写失败说明对端已经走了，读那一头很快会发现并脱离，这里只管把队列排空。
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if write_msg(&mut send, &msg).await.is_err() {
-                return;
-            }
+            let _ = write_msg(&mut send, &msg).await;
         }
         let _ = send.finish();
         // 给对端一点时间读完再整体关闭。
@@ -826,31 +620,20 @@ pub async fn serve_on(
     let mut result = Ok(());
     'read: loop {
         for msg in std::mem::take(&mut pending) {
-            let c = match msg {
-                TermMsg::Input { bytes } => Cmd::Input(token, bytes),
-                TermMsg::Resize { cols, rows, cell } => Cmd::Resize(token, cols, rows, cell),
-                TermMsg::SetTheme { theme } => Cmd::Theme(token, theme),
-                TermMsg::Ack { at } => Cmd::Ack(token, at),
-                TermMsg::Close => {
+            match step(token, msg) {
+                Step::Command(c) => {
+                    // 演员已经结束的话，下一次读流也会结束，这里不用单独处理。
+                    let _ = cmd.send(c);
+                }
+                Step::CloseSession => {
                     host.shared.audit(device, "关闭", Some(id));
                     let _ = cmd.send(Cmd::Close);
                     break 'read;
                 }
-                TermMsg::Open { .. }
-                | TermMsg::Attach { .. }
-                | TermMsg::List
-                | TermMsg::Opened { .. }
-                | TermMsg::Snapshot { .. }
-                | TermMsg::Output { .. }
-                | TermMsg::Sessions { .. }
-                | TermMsg::Exit { .. }
-                | TermMsg::Refused { .. } => {
+                Step::Unexpected => {
                     result = Err(NetError::Protocol("终端流里收到了不该出现的消息"));
                     break 'read;
                 }
-            };
-            if cmd.send(c).is_err() {
-                break 'read;
             }
         }
         match read_msgs(&mut recv, &mut deframer).await {
@@ -867,6 +650,34 @@ pub async fn serve_on(
     let _ = cmd.send(Cmd::Detach(token));
     let _ = tokio::time::timeout(Duration::from_secs(3), writer).await;
     result
+}
+
+/// 控制端的一条消息该怎么处理。
+#[derive(Debug)]
+enum Step {
+    Command(Cmd),
+    CloseSession,
+    /// 只有被控端才该发的消息：断开这条流。
+    Unexpected,
+}
+
+fn step(token: u64, msg: TermMsg) -> Step {
+    match msg {
+        TermMsg::Input { bytes } => Step::Command(Cmd::Input(token, bytes)),
+        TermMsg::Resize { cols, rows, cell } => Step::Command(Cmd::Resize(token, cols, rows, cell)),
+        TermMsg::SetTheme { theme } => Step::Command(Cmd::Theme(token, theme)),
+        TermMsg::Ack { at } => Step::Command(Cmd::Ack(token, at)),
+        TermMsg::Close => Step::CloseSession,
+        TermMsg::Open { .. }
+        | TermMsg::Attach { .. }
+        | TermMsg::List
+        | TermMsg::Opened { .. }
+        | TermMsg::Snapshot { .. }
+        | TermMsg::Output { .. }
+        | TermMsg::Sessions { .. }
+        | TermMsg::Exit { .. }
+        | TermMsg::Refused { .. } => Step::Unexpected,
+    }
 }
 
 // ───────────────────────────── 控制端 ─────────────────────────────
@@ -996,28 +807,17 @@ fn spawn_client(send: SendStream, recv: RecvStream) -> TermSession {
                         Err(e) => break e.to_string(),
                     };
                     for msg in msgs {
-                        let ev = match msg {
-                            TermMsg::Opened { id, shell, .. } => TermEvent::Opened { id, shell },
-                            TermMsg::Snapshot { at, skipped_lines, bytes } => {
-                                next = at;
-                                TermEvent::Snapshot { at, skipped_lines, bytes }
-                            }
-                            TermMsg::Output { at, bytes } => {
+                        let Some(ev) = to_event(msg) else { continue };
+                        match &ev {
+                            TermEvent::Snapshot { at, .. } => next = *at,
+                            TermEvent::Output { at, bytes } => {
                                 next = at.saturating_add(u64::try_from(bytes.len()).unwrap_or(0));
-                                TermEvent::Output { at, bytes }
                             }
-                            TermMsg::Exit { code } => TermEvent::Exit { code },
-                            TermMsg::Refused { reason } => TermEvent::Refused(reason),
-                            TermMsg::Open { .. }
-                            | TermMsg::Attach { .. }
-                            | TermMsg::List
-                            | TermMsg::Sessions { .. }
-                            | TermMsg::Input { .. }
-                            | TermMsg::Resize { .. }
-                            | TermMsg::SetTheme { .. }
-                            | TermMsg::Ack { .. }
-                            | TermMsg::Close => continue,
-                        };
+                            TermEvent::Opened { .. }
+                            | TermEvent::Exit { .. }
+                            | TermEvent::Refused(_)
+                            | TermEvent::Closed(_) => {}
+                        }
                         if ev_tx.send(ev).await.is_err() {
                             return;
                         }
@@ -1041,6 +841,46 @@ fn spawn_client(send: SendStream, recv: RecvStream) -> TermSession {
         input: TermInput { tx: cmd_tx },
         events: ev_rx,
     }
+}
+
+/// 被控端的消息 → 控制端事件；控制端发出去的那些消息不会从被控端回来，忽略。
+fn to_event(msg: TermMsg) -> Option<TermEvent> {
+    match msg {
+        TermMsg::Opened { id, shell, .. } => Some(TermEvent::Opened { id, shell }),
+        TermMsg::Snapshot {
+            at,
+            skipped_lines,
+            bytes,
+        } => Some(TermEvent::Snapshot {
+            at,
+            skipped_lines,
+            bytes,
+        }),
+        TermMsg::Output { at, bytes } => Some(TermEvent::Output { at, bytes }),
+        TermMsg::Exit { code } => Some(TermEvent::Exit { code }),
+        TermMsg::Refused { reason } => Some(TermEvent::Refused(reason)),
+        TermMsg::Open { .. }
+        | TermMsg::Attach { .. }
+        | TermMsg::List
+        | TermMsg::Sessions { .. }
+        | TermMsg::Input { .. }
+        | TermMsg::Resize { .. }
+        | TermMsg::SetTheme { .. }
+        | TermMsg::Ack { .. }
+        | TermMsg::Close => None,
+    }
+}
+
+/// `List` 的回复：会话列表；被拒绝时返回原因。
+fn sessions_reply(msgs: Vec<TermMsg>) -> Result<Vec<SessionInfo>, NetError> {
+    for msg in msgs {
+        if let TermMsg::Sessions { list } = msg {
+            return Ok(list);
+        } else if let TermMsg::Refused { reason } = msg {
+            return Err(NetError::Connect(reason));
+        }
+    }
+    Err(NetError::Protocol("没有收到会话列表"))
 }
 
 /// 控制端：新开一个终端会话。
@@ -1090,23 +930,149 @@ pub async fn attach(
 pub async fn list(link: &Link) -> Result<Vec<SessionInfo>, NetError> {
     let (_send, mut recv) = start(link, TermMsg::List).await?;
     let mut d = Deframer::new();
-    for msg in read_msgs(&mut recv, &mut d).await? {
-        match msg {
-            TermMsg::Sessions { list } => return Ok(list),
-            TermMsg::Refused { reason } => return Err(NetError::Connect(reason)),
-            TermMsg::Open { .. }
-            | TermMsg::Attach { .. }
-            | TermMsg::List
-            | TermMsg::Opened { .. }
-            | TermMsg::Snapshot { .. }
-            | TermMsg::Output { .. }
-            | TermMsg::Exit { .. }
-            | TermMsg::Input { .. }
-            | TermMsg::Resize { .. }
-            | TermMsg::SetTheme { .. }
-            | TermMsg::Ack { .. }
-            | TermMsg::Close => {}
-        }
+    sessions_reply(read_msgs(&mut recv, &mut d).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn every_message() -> Vec<TermMsg> {
+        vec![
+            TermMsg::Open {
+                cols: 1,
+                rows: 1,
+                cell: CellSize::default(),
+                theme: Theme::default(),
+            },
+            TermMsg::Attach {
+                id: 1,
+                cols: 1,
+                rows: 1,
+                have: None,
+                cell: CellSize::default(),
+                theme: Theme::default(),
+            },
+            TermMsg::List,
+            TermMsg::Opened {
+                id: 1,
+                shell: "sh".into(),
+                start: 0,
+            },
+            TermMsg::Snapshot {
+                at: 5,
+                skipped_lines: 2,
+                bytes: vec![1],
+            },
+            TermMsg::Output {
+                at: 7,
+                bytes: vec![1, 2],
+            },
+            TermMsg::Sessions { list: vec![] },
+            TermMsg::Exit { code: 3 },
+            TermMsg::Input { bytes: vec![1] },
+            TermMsg::Resize {
+                cols: 1,
+                rows: 1,
+                cell: CellSize::default(),
+            },
+            TermMsg::SetTheme {
+                theme: Theme::default(),
+            },
+            TermMsg::Ack { at: 9 },
+            TermMsg::Close,
+            TermMsg::Refused {
+                reason: "no".into(),
+            },
+        ]
     }
-    Err(NetError::Protocol("没有收到会话列表"))
+
+    #[test]
+    fn controller_messages_become_commands_and_host_messages_are_unexpected() {
+        let kinds: Vec<&str> = every_message()
+            .into_iter()
+            .map(|m| match step(1, m) {
+                Step::Command(_) => "cmd",
+                Step::CloseSession => "close",
+                Step::Unexpected => "bad",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "bad", "bad", "bad", "bad", "bad", "bad", "bad", "bad", "cmd", "cmd", "cmd", "cmd",
+                "close", "bad"
+            ]
+        );
+    }
+
+    #[test]
+    fn host_messages_become_events_and_the_rest_are_ignored() {
+        let events: Vec<Option<TermEvent>> = every_message().into_iter().map(to_event).collect();
+        assert_eq!(events.iter().filter(|e| e.is_some()).count(), 5);
+        assert!(matches!(&events[3], Some(TermEvent::Opened { id: 1, .. })));
+        assert!(matches!(
+            &events[4],
+            Some(TermEvent::Snapshot {
+                at: 5,
+                skipped_lines: 2,
+                ..
+            })
+        ));
+        assert!(matches!(&events[5], Some(TermEvent::Output { at: 7, .. })));
+        assert_eq!(events[7], Some(TermEvent::Exit { code: 3 }));
+        assert_eq!(events[13], Some(TermEvent::Refused("no".into())));
+    }
+
+    #[test]
+    fn list_reply_is_the_sessions_or_the_refusal() {
+        assert_eq!(
+            sessions_reply(vec![TermMsg::List, TermMsg::Sessions { list: vec![] }]).unwrap(),
+            vec![]
+        );
+        assert!(matches!(
+            sessions_reply(vec![TermMsg::Refused { reason: "no".into() }]),
+            Err(NetError::Connect(r)) if r == "no"
+        ));
+        assert!(matches!(
+            sessions_reply(vec![TermMsg::Close]),
+            Err(NetError::Protocol(_))
+        ));
+        assert!(matches!(sessions_reply(vec![]), Err(NetError::Protocol(_))));
+    }
+
+    #[test]
+    fn input_is_split_to_the_message_limit() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let input = TermInput { tx };
+        input.input(&vec![b'a'; peerdesk_term::proto::MAX_INPUT * 2 + 1]);
+        let mut sizes = Vec::new();
+        while let Ok(TermMsg::Input { bytes }) = rx.try_recv() {
+            sizes.push(bytes.len());
+        }
+        assert_eq!(
+            sizes,
+            vec![
+                peerdesk_term::proto::MAX_INPUT,
+                peerdesk_term::proto::MAX_INPUT,
+                1
+            ]
+        );
+    }
+
+    #[test]
+    fn flow_log_is_capped() {
+        let shared = Shared {
+            table: Mutex::new(SessionTable::new()),
+            enabled: AtomicBool::new(true),
+            flow_log: Mutex::new(Vec::new()),
+            audit_dir: None,
+        };
+        for i in 0..1100 {
+            shared.note_flow(1, format!("{i}"));
+        }
+        let log = shared.flow_log.lock().unwrap();
+        assert_eq!(log.len(), 1000);
+        assert!(log[0].ends_with("100"));
+    }
 }

@@ -42,6 +42,48 @@ pub struct ShellSpec {
 pub const SERVICE_MODE_REFUSAL: &str =
     "无人值守的服务模式下暂不支持终端，之后会加上。现在请改用桌面程序（登录用户启动）的被控端";
 
+/// shell 被信号杀死时的退出码：按 shell 的惯例是 128 加信号号。
+///
+/// portable-pty 0.9 的 `ExitStatus::signal()` 给的是 `strsignal` 的文字（Linux 是 "Killed"、"Terminated"，
+/// macOS 是 "Killed: 9"，取不到文字时是 "Signal 9"），不是数字，所以这里按文字认；认不出来的返回 `None`，
+/// 调用者按退出码 1 报告。
+#[must_use]
+pub fn signal_exit_code(name: &str) -> Option<i32> {
+    let lower = name.to_ascii_lowercase();
+    if let Some(n) = lower
+        .strip_prefix("signal ")
+        .and_then(|n| n.trim().parse::<i32>().ok())
+    {
+        return Some(128 + n);
+    }
+    // macOS 的 "Killed: 9"、"Terminated: 15"：冒号后面直接是信号号。
+    if let Some(n) = lower
+        .rsplit_once(": ")
+        .and_then(|(_, n)| n.trim().parse::<i32>().ok())
+    {
+        return Some(128 + n);
+    }
+    let table: [(&str, i32); 13] = [
+        ("hangup", 1),
+        ("interrupt", 2),
+        ("quit", 3),
+        ("illegal instruction", 4),
+        ("abort", 6),
+        ("bus error", 7),
+        ("floating point", 8),
+        ("killed", 9),
+        ("segmentation", 11),
+        ("broken pipe", 13),
+        ("alarm", 14),
+        ("terminated", 15),
+        ("user defined signal 1", 10),
+    ];
+    table
+        .iter()
+        .find(|(n, _)| lower.contains(n))
+        .map(|(_, code)| 128 + code)
+}
+
 /// 选 Unix 的登录 shell：用户数据库里的 shell 优先，其次环境变量 `SHELL`，最后 `/bin/sh`。
 /// `exists` 检查路径是否是存在的文件（用户数据库里可能写着已经卸载的 shell）。
 #[must_use]
@@ -153,6 +195,31 @@ mod tests {
             unix_shell(Some("/bin/fish"), Some("/bin/zsh"), &none),
             "/bin/sh"
         );
+    }
+
+    #[test]
+    fn signal_names_map_to_shell_exit_codes() {
+        for (name, code) in [
+            ("Killed", 137),
+            ("Terminated", 143),
+            ("Hangup", 129),
+            ("Interrupt", 130),
+            ("Segmentation fault", 139),
+            ("Aborted", 134),
+            ("Abort trap: 6", 134),
+            ("Killed: 9", 137),
+            ("Signal 31", 159),
+            ("Broken pipe", 141),
+            ("Quit", 131),
+            ("Illegal instruction", 132),
+            ("Bus error", 135),
+            ("Floating point exception", 136),
+            ("Alarm clock", 142),
+            ("User defined signal 1", 138),
+        ] {
+            assert_eq!(signal_exit_code(name), Some(code), "{name}");
+        }
+        assert_eq!(signal_exit_code("???"), None);
     }
 
     #[test]

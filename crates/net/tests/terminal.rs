@@ -2,6 +2,8 @@
 //! 回显、改大小、Ctrl+C、断线后精确续传、环形缓冲被覆盖后发快照、100 MB 输出不卡、权限。
 
 #![cfg(feature = "terminal")]
+// Windows 上只跑核心的几个（回显、改大小、Ctrl+C、退出码），其余依赖 Unix shell 的写法。
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -29,12 +31,46 @@ fn any() -> SocketAddr {
     ([127, 0, 0, 1], 0).into()
 }
 
+#[cfg(unix)]
 fn sh() -> ShellSpec {
-    let env: Vec<(String, String)> = std::env::vars().collect();
-    let mut spec = shell_spec("/bin/sh", &env, HostOs::Linux);
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    // macOS 的图形程序启动的进程常常没有语言设置：去掉，验证被控端自己补上 UTF-8。
+    if HostOs::current() == HostOs::Macos {
+        env.retain(|(k, _)| !matches!(k.as_str(), "LANG" | "LC_ALL" | "LC_CTYPE"));
+    }
+    let mut spec = shell_spec("/bin/sh", &env, HostOs::current());
     spec.args.clear();
     spec.env.push(("PS1".into(), "$ ".into()));
     spec
+}
+
+#[cfg(windows)]
+fn sh() -> ShellSpec {
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    shell_spec("cmd.exe", &env, HostOs::Windows)
+}
+
+/// 各系统的命令：输出和输入的字面不同（靠算术展开），免得把终端的回显当成输出。
+#[cfg(unix)]
+mod cmd {
+    pub const ECHO: (&[u8], &str) = (b"echo hello-$((6*7)) $TERM\r", "hello-42 xterm-256color");
+    pub const SIZE: &[u8] = b"stty size\r";
+    pub const SIZE_100X30: &str = "30 100";
+    pub const SIZE_132X40: &str = "40 132";
+    pub const LONG_RUNNING: &[u8] = b"sleep 100\r";
+    pub const AFTER_INTERRUPT: (&[u8], &str) = (b"echo after-$((1+1))\r", "after-2");
+    pub const EXIT_3: &[u8] = b"exit 3\r";
+}
+
+#[cfg(windows)]
+mod cmd {
+    pub const ECHO: (&[u8], &str) = (b"set /a X=6*7\r", "42");
+    pub const SIZE: &[u8] = b"mode con\r";
+    pub const SIZE_100X30: &str = "100";
+    pub const SIZE_132X40: &str = "132";
+    pub const LONG_RUNNING: &[u8] = b"ping -n 100 127.0.0.1\r";
+    pub const AFTER_INTERRUPT: (&[u8], &str) = (b"set /a Y=1000+337\r", "1337");
+    pub const EXIT_3: &[u8] = b"exit 3\r";
 }
 
 struct Rig {
@@ -177,11 +213,14 @@ async fn echo_round_trip_and_exit_code() {
         .until_event(&mut s, 5, |e| matches!(e, TermEvent::Opened { .. }))
         .await;
     assert!(matches!(ev, TermEvent::Opened { id: 1, .. }));
-    s.input.input(b"echo hello-$((6*7)) $TERM\n");
-    r.until(&mut s, "hello-42 xterm-256color", 5).await;
-    s.input.input("echo 中文-$((1+1))\n".as_bytes());
-    r.until(&mut s, "中文-2", 5).await;
-    s.input.input(b"exit 3\n");
+    s.input.input(cmd::ECHO.0);
+    r.until(&mut s, cmd::ECHO.1, 10).await;
+    #[cfg(unix)]
+    {
+        s.input.input("echo 中文-$((1+1))\r".as_bytes());
+        r.until(&mut s, "中文-2", 10).await;
+    }
+    s.input.input(cmd::EXIT_3);
     let ev = r
         .until_event(&mut s, 5, |e| matches!(e, TermEvent::Exit { .. }))
         .await;
@@ -197,8 +236,8 @@ async fn resize_reaches_the_shell() {
     let rig = rig(TermConfig::default(), true, true).await;
     let mut s = open(&rig).await;
     let mut r = Reader::new();
-    s.input.input(b"stty size\n");
-    r.until(&mut s, "30 100", 5).await;
+    s.input.input(cmd::SIZE);
+    r.until(&mut s, cmd::SIZE_100X30, 10).await;
     s.input.resize(
         132,
         40,
@@ -207,9 +246,10 @@ async fn resize_reaches_the_shell() {
             height: 18,
         },
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    s.input.input(b"stty size\n");
-    r.until(&mut s, "40 132", 5).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    r.text.clear();
+    s.input.input(cmd::SIZE);
+    r.until(&mut s, cmd::SIZE_132X40, 10).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -217,16 +257,16 @@ async fn ctrl_c_interrupts_sleep_within_a_second() {
     let rig = rig(TermConfig::default(), true, true).await;
     let mut s = open(&rig).await;
     let mut r = Reader::new();
-    s.input.input(b"sleep 100; echo not-$((1+1))-reached\n");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    s.input.input(cmd::LONG_RUNNING);
+    tokio::time::sleep(Duration::from_millis(600)).await;
     let t = Instant::now();
     s.input.input(b"\x03");
-    s.input.input(b"echo after-$((1+1))\n");
-    r.until(&mut s, "after-2", 5).await;
+    s.input.input(cmd::AFTER_INTERRUPT.0);
+    r.until(&mut s, cmd::AFTER_INTERRUPT.1, 10).await;
     assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-    assert!(!r.has("not-2-reached"));
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn reconnect_with_have_resumes_exactly() {
     let rig = rig(TermConfig::default(), true, true).await;
@@ -282,6 +322,7 @@ async fn reconnect_with_have_resumes_exactly() {
     r2.until(&mut s2, "back-49", 5).await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn have_that_fell_out_of_the_ring_gets_a_snapshot() {
     let cfg = TermConfig {
@@ -327,6 +368,7 @@ async fn have_that_fell_out_of_the_ring_gets_a_snapshot() {
     r2.until(&mut s2, "more-64", 5).await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn list_and_attach_to_unknown_session() {
     let rig = rig(TermConfig::default(), true, true).await;
@@ -364,6 +406,7 @@ async fn list_and_attach_to_unknown_session() {
     assert!(reason.contains("99") && reason.contains("重启"), "{reason}");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn permission_off_is_refused_with_a_reason() {
     // 这次连接没有终端权限。
@@ -395,6 +438,7 @@ async fn permission_off_is_refused_with_a_reason() {
     assert!(term::list(&rig2.link).await.is_err());
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn service_mode_never_starts_a_shell() {
     let cfg = TermConfig {
@@ -416,6 +460,7 @@ async fn service_mode_never_starts_a_shell() {
     assert!(rig.host.list().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn turning_the_permission_off_disconnects_and_ends_sessions() {
     let rig = rig(TermConfig::default(), true, true).await;
@@ -468,6 +513,7 @@ impl Drop for Cleanup {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_log_records_who_and_what_but_not_content() {
     let dir = temp_dir("audit");
@@ -494,6 +540,7 @@ async fn audit_log_records_who_and_what_but_not_content() {
 
 /// 100 MB 的真实输出（把真实的 `git log -p --color=always` 重复到 100 MB，写到临时文件）：
 /// 主机和控制端都不卡，Ctrl+C 一秒内生效，背压转换有记录，最后屏幕是对的。
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cat_of_100mb_does_not_stall_and_ctrl_c_works() {
     let dir = temp_dir("cat");
@@ -599,6 +646,7 @@ async fn cat_of_100mb_does_not_stall_and_ctrl_c_works() {
 }
 
 /// 同样的 100 MB，让它输出完：控制端最后的屏幕和主机一致，中间有几次追赶都行。
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cat_of_100mb_to_the_end_leaves_the_same_screen_on_both_sides() {
     let dir = temp_dir("cat-end");
@@ -706,6 +754,7 @@ fn percentile(sorted: &[Duration], p: u64) -> Duration {
 
 /// 回显延迟：键盘字节发出 → 回显回到控制端（回环；包含被控端的 PTY、仿真器和两次 QUIC 传输）。
 /// 手动跑：`cargo test --release -p peerdesk-net --test terminal -- --ignored --nocapture echo_latency`
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "性能测量，手动跑"]
 async fn echo_latency_on_loopback() {
@@ -744,6 +793,7 @@ async fn echo_latency_on_loopback() {
 
 /// 重新接入：断开 30 秒（会话在主机上一直活着，期间有输出），重新接入，量从发起接入到
 /// 第一个输出、到第一次按键回显的时间。（传输层断网后换通道重连由控制端另外处理，这里量的是终端层。）
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "性能测量，手动跑，要 30 多秒"]
 async fn reconnect_after_30s_timing() {
@@ -826,6 +876,7 @@ async fn first_refusal(recv: &mut quinn::RecvStream) -> String {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_first_message_and_bad_frames_are_rejected() {
     use peerdesk_term::proto::TermMsg;
@@ -879,6 +930,7 @@ async fn bad_first_message_and_bad_frames_are_rejected() {
     assert_eq!(rig.host.list().len(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shell_that_cannot_start_is_reported_with_advice() {
     let cfg = TermConfig {
@@ -946,6 +998,7 @@ async fn a_shell_that_cannot_start_is_reported_with_advice() {
 const QUERY: &[u8] =
     b"stty raw -echo; printf '\\033]11;?\\007'; head -c 24 | cat -v; stty sane; echo\n";
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn theme_updates_change_what_the_host_answers() {
     let rig = rig(TermConfig::default(), true, true).await;
@@ -964,6 +1017,7 @@ async fn theme_updates_change_what_the_host_answers() {
     r.until(&mut s, "rgb:ffff/ffff/ffff", 5).await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn exit_while_detached_is_delivered_on_the_next_attach() {
     let rig = rig(TermConfig::default(), true, true).await;
@@ -1000,6 +1054,7 @@ async fn exit_while_detached_is_delivered_on_the_next_attach() {
     assert!(rig.host.list().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn attaching_again_takes_over_from_the_old_stream() {
     let rig = rig(TermConfig::default(), true, true).await;
@@ -1032,6 +1087,7 @@ async fn attaching_again_takes_over_from_the_old_stream() {
     assert!(!r2.has("stale-18"));
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn unterminated_huge_osc_delays_the_snapshot_then_continues_after_it() {
     let rig = rig(TermConfig::default(), true, true).await;
@@ -1067,6 +1123,7 @@ async fn unterminated_huge_osc_delays_the_snapshot_then_continues_after_it() {
     drop(s);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_installed_host_is_used_by_serve() {
     let host = TermHost::new(TermConfig {

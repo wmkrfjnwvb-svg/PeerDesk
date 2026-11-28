@@ -691,7 +691,11 @@ mod tests {
         }
         // ALL 里的每一位都在上面的列表里，不多不少。
         assert_eq!(Caps::ALL.0 & !seen, 0, "ALL 里有没登记的位");
-        assert_eq!(seen & !Caps::ALL.0 & !(Caps::H265.0 | Caps::AV1.0 | Caps::YUV444.0), 0, "列表里有不在 ALL 的位");
+        assert_eq!(
+            seen & !Caps::ALL.0 & !(Caps::H265.0 | Caps::AV1.0 | Caps::YUV444.0),
+            0,
+            "列表里有不在 ALL 的位"
+        );
     }
 
     use super::*;

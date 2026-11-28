@@ -5,7 +5,8 @@
 //!
 //! - 读和写各用独立的句柄：ConPTY 要求输入输出各一个线程，否则会死锁；
 //!   这里读句柄交给调用者的读线程，写句柄只在 [`Pty::write_all`] 里用。
-//! - 退出码：被信号杀死时 portable-pty 取不到信号号，按 1 报告。
+//! - 退出码：被信号杀死时 portable-pty 的 `ExitStatus::signal()` 只有 `strsignal` 的文字，
+//!   由 [`crate::shell::signal_exit_code`] 认成 128 加信号号；认不出来时按它给的退出码（1）。
 //! - 关闭会话：Unix 先给整个进程组发 SIGHUP（交互式 shell 会把它转给后台作业），
 //!   再对前台进程组和 shell 自己的组发 SIGKILL，并按会话号（`pgrep -s`）找出后台作业一并杀掉，
 //!   所以 `sleep 100`、`cat`、`cmd &` 之类的子进程都会被清掉。没有 `pgrep` 时后台作业会留下。
@@ -122,7 +123,9 @@ impl Pty {
     /// shell 退出了的话返回退出码。
     pub fn exit_code(&mut self) -> Option<i32> {
         let status = self.child.try_wait().ok().flatten()?;
-        Some(i32::try_from(status.exit_code()).unwrap_or(i32::MAX))
+        // 被信号杀死：128 加信号号（shell 的惯例）；认不出是哪个信号时按 portable-pty 给的退出码（1）。
+        let by_signal = status.signal().and_then(crate::shell::signal_exit_code);
+        by_signal.or_else(|| i32::try_from(status.exit_code()).ok())
     }
 
     /// shell 的进程号。
