@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,7 +34,7 @@ use crate::{Link, NetError};
 
 /// 没有终端权限时的拒绝原因：写清楚去哪里打开。
 pub const NOT_ALLOWED: &str =
-    "被控端没有允许终端。请在被控端的“设置 → 权限”里打开“终端”，然后重新连接";
+    "被控端没有允许终端。请在被控端的“设置 → 远程终端”里打开“允许远程终端”，然后重试";
 /// 被控端没有启用终端功能。
 pub const NOT_INSTALLED: &str = "这台电脑上的被控端没有启用终端功能，请升级被控端程序";
 /// 终端权限被关掉时，对已经在用的流说的话。
@@ -129,6 +129,24 @@ pub struct TermHost {
     cfg: TermConfig,
     sessions: Mutex<HashMap<u32, mpsc::UnboundedSender<Cmd>>>,
     next_attach: AtomicU64,
+    /// 现在接着的终端流有几条（被控端界面据此提示“对方正在用终端”）。
+    attached: AtomicUsize,
+}
+
+/// 一条流是会话当前的接入者：活着时计数加一，不再是（脱离、被顶掉、会话结束、权限收回）时减一。
+struct AttachedGuard(Arc<TermHost>);
+
+impl AttachedGuard {
+    fn new(host: &Arc<TermHost>) -> Self {
+        host.attached.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(host))
+    }
+}
+
+impl Drop for AttachedGuard {
+    fn drop(&mut self) {
+        self.0.attached.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 static INSTALLED: OnceLock<Mutex<Option<Arc<TermHost>>>> = OnceLock::new();
@@ -161,7 +179,14 @@ impl TermHost {
             cfg,
             sessions: Mutex::new(HashMap::new()),
             next_attach: AtomicU64::new(1),
+            attached: AtomicUsize::new(0),
         })
+    }
+
+    /// 现在有几条终端流接着会话（有人正在看、能输入）。被控端的界面用它提示“对方正在用终端”。
+    #[must_use]
+    pub fn attached(&self) -> usize {
+        self.attached.load(Ordering::SeqCst)
     }
 
     /// 终端权限现在是否打开。
@@ -605,12 +630,15 @@ pub async fn serve_on(
         let reason = peerdesk_term::session::SessionError::NoSuchSession(id).message();
         return refuse(send, &reason).await;
     };
+    // 演员拿着这条流的发送端期间，它就是当前接入者；写任务结束时计数减一。
+    let attached = AttachedGuard::new(host);
     // 写任务：演员发来的消息依次写进流；演员丢掉发送端（被顶掉、会话结束）就结束这条流。
     // 写失败说明对端已经走了，读那一头很快会发现并脱离，这里只管把队列排空。
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             let _ = write_msg(&mut send, &msg).await;
         }
+        drop(attached);
         let _ = send.finish();
         // 给对端一点时间读完再整体关闭。
         tokio::time::sleep(Duration::from_millis(200)).await;

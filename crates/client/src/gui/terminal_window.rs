@@ -1,0 +1,796 @@
+//! 终端窗口（egui 接线）：上面一排标签，下面是当前标签的终端；打开时先列出对方的会话，有就让用户接回。
+//!
+//! 逻辑都在 [`super::terminal`]（状态机、输入编码、画法、连接），这里只排控件、把点击和请求转过去。
+//! 和 `files_window.rs` 一样走远程会话（观看窗口）的连接，不计入覆盖率（要有窗口系统才能跑）。
+
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, RichText, ViewportBuilder, ViewportId};
+use peerdesk_net::Link;
+use peerdesk_term::proto::SessionInfo;
+
+use super::home::unix_now;
+use super::i18n::Strings;
+use super::state::ViewPhase;
+use super::terminal::colors::Scheme;
+use super::terminal::connect::{Connector, Open, Repaint};
+use super::terminal::render::{self, RowCache};
+use super::terminal::tab::{Link as TabLink, Phase, Request, Tab};
+use super::terminal::texts::{
+    action_label, reattachable, session_label, session_meta, state_text, RemoteWatch, Severity,
+    StateAction,
+};
+use super::terminal::view::{Io, TermView};
+use super::theme::{
+    empty_state, font, icon, icon_button, notice, primary_button, secondary_button, space, text,
+    ControlSize, Palette, Signal, Weight,
+};
+
+/// 一个远程会话（观看窗口）：标题、连接、状态。
+#[derive(Debug)]
+pub struct Remote {
+    /// 标题（设备码或地址）。
+    pub title: String,
+    /// 连接（对方支持时有）。
+    pub link: Option<Arc<Link>>,
+    /// 观看窗口的状态。
+    pub phase: ViewPhase,
+}
+
+/// 一个标签。
+struct Entry {
+    view: TermView,
+    cache: RowCache,
+    pending: Option<Receiver<Result<Io, String>>>,
+}
+
+/// 列会话的进度。
+enum Listing {
+    /// 等远程会话连上。
+    Waiting,
+    /// 在列。
+    Asking(Receiver<Result<Vec<SessionInfo>, String>>),
+    /// 列出来了（已经去掉开着的）。
+    Ready(Vec<SessionInfo>),
+    /// 列不出来（原因）。
+    Failed(String),
+}
+
+/// 打开窗口时的“接回还是新开”。
+struct Picker {
+    device: String,
+    listing: Listing,
+    since: Instant,
+}
+
+/// 演示（截图）用的场景。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preview {
+    /// 在线。
+    Live,
+    /// 重连中。
+    Reconnecting,
+    /// 被拒（没有打开终端权限）。
+    Refused,
+    /// 进程退出。
+    Exited,
+    /// 会话列表。
+    Picker,
+}
+
+impl Preview {
+    /// 环境变量的值 → 场景。
+    #[must_use]
+    pub fn parse(v: &str) -> Option<Self> {
+        match v {
+            "live" => Some(Self::Live),
+            "reconnecting" => Some(Self::Reconnecting),
+            "refused" => Some(Self::Refused),
+            "exited" => Some(Self::Exited),
+            "picker" => Some(Self::Picker),
+            _ => None,
+        }
+    }
+}
+
+/// 终端窗口。
+pub struct TerminalWindow {
+    /// 是否显示。
+    pub open: bool,
+    id: ViewportId,
+    tabs: Vec<Entry>,
+    active: usize,
+    connector: Result<Connector, String>,
+    picker: Option<Picker>,
+    watch: HashMap<String, RemoteWatch>,
+    focus_terminal: bool,
+    /// 系统里没找到中日韩字体（终端里的生僻字会是方框）。
+    no_cjk_font: bool,
+    note: Option<(String, Instant)>,
+    /// 截图用：不连网络，固定的会话列表。
+    preview_list: Option<Vec<SessionInfo>>,
+    s: &'static Strings,
+}
+
+impl std::fmt::Debug for TerminalWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalWindow")
+            .field("open", &self.open)
+            .field("tabs", &self.tabs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn link_key(link: &Arc<Link>) -> usize {
+    Arc::as_ptr(link) as usize
+}
+
+impl TerminalWindow {
+    /// 创建（不打开）。`no_cjk_font` 是字体装好后的结果。
+    #[must_use]
+    pub fn new(s: &'static Strings, repaint: Repaint, no_cjk_font: bool) -> Self {
+        Self {
+            open: false,
+            id: ViewportId::from_hash_of("peerdesk-terminal"),
+            tabs: Vec::new(),
+            active: 0,
+            connector: Connector::new(repaint).map_err(|e| e.to_string()),
+            picker: None,
+            watch: HashMap::new(),
+            focus_terminal: false,
+            no_cjk_font,
+            note: None,
+            preview_list: None,
+            s,
+        }
+    }
+
+    /// 界面换了语言。
+    pub fn set_strings(&mut self, s: &'static Strings) {
+        self.s = s;
+    }
+
+    /// 打开这台设备的终端：先列出它上面的会话，有就让用户选接回哪个，没有就新开一个。
+    pub fn open_for(&mut self, device: &str) {
+        self.open = true;
+        self.picker = Some(Picker {
+            device: device.to_owned(),
+            listing: Listing::Waiting,
+            since: Instant::now(),
+        });
+    }
+
+    /// 截图用：一个标签，喂录下来的字节，状态定在 `scenario`。
+    pub fn preview(&mut self, scenario: Preview, bytes: &[u8], dark: bool) {
+        self.open = true;
+        let scheme = *Scheme::for_dark(dark);
+        let tab = match scenario {
+            Preview::Live | Preview::Picker => Tab::attach(1),
+            Preview::Reconnecting => Tab::attach(1),
+            Preview::Refused => Tab::open(),
+            Preview::Exited => Tab::attach(1),
+        };
+        let mut view = TermView::preview("127.0.0.1:4433", 100, 30, bytes, tab, scheme);
+        view.preview_phase(match scenario {
+            Preview::Live | Preview::Picker => Phase::Live,
+            Preview::Reconnecting => Phase::Reconnecting {
+                attempt: 2,
+                waiting_link: false,
+                why: "连接超时".into(),
+            },
+            Preview::Refused => Phase::Refused(peerdesk_net::term::NOT_ALLOWED.into()),
+            Preview::Exited => Phase::Exited(0),
+        });
+        self.tabs.push(Entry {
+            view,
+            cache: RowCache::default(),
+            pending: None,
+        });
+        self.focus_terminal = true;
+        if scenario == Preview::Picker {
+            let now_ms = unix_now() * 1000;
+            self.preview_list = Some(vec![
+                SessionInfo {
+                    id: 2,
+                    title: "claude".into(),
+                    started_ms: now_ms - 3 * 3600 * 1000,
+                    last_output_ms: now_ms - 2 * 60 * 1000,
+                    exited: false,
+                },
+                SessionInfo {
+                    id: 3,
+                    title: "npm run dev".into(),
+                    started_ms: now_ms - 26 * 3600 * 1000,
+                    last_output_ms: now_ms - 3600 * 1000,
+                    exited: false,
+                },
+                SessionInfo {
+                    id: 4,
+                    title: String::new(),
+                    started_ms: now_ms - 5 * 3600 * 1000,
+                    last_output_ms: now_ms - 4 * 3600 * 1000,
+                    exited: true,
+                },
+            ]);
+            self.picker = Some(Picker {
+                device: "127.0.0.1:4433".into(),
+                listing: Listing::Waiting,
+                since: Instant::now(),
+            });
+        }
+    }
+
+    fn remote_link(&mut self, device: &str, remotes: &[Remote], now: Instant) -> TabLink {
+        let watch = self.watch.entry(device.to_owned()).or_default();
+        match remotes.iter().find(|r| r.title == device) {
+            Some(r) => watch.link(&r.phase, r.link.as_ref().map(link_key), now),
+            None => TabLink::Gone(None),
+        }
+    }
+
+    fn open_ids(&self, device: &str) -> Vec<u32> {
+        self.tabs
+            .iter()
+            .filter(|e| e.view.device == device)
+            .filter_map(|e| e.view.tab().id())
+            .collect()
+    }
+
+    fn add_tab(&mut self, device: &str, tab: Tab, dark: bool) {
+        self.tabs.push(Entry {
+            view: TermView::new(device, tab, *Scheme::for_dark(dark)),
+            cache: RowCache::default(),
+            pending: None,
+        });
+        self.active = self.tabs.len() - 1;
+        self.focus_terminal = true;
+    }
+
+    /// 列会话的进度。
+    fn step_picker(&mut self, remotes: &[Remote], dark: bool) {
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        if let Some(list) = &self.preview_list {
+            picker.listing = Listing::Ready(list.clone());
+            return;
+        }
+        let device = picker.device.clone();
+        match &picker.listing {
+            Listing::Waiting => {
+                let link = remotes
+                    .iter()
+                    .find(|r| r.title == device)
+                    .and_then(|r| r.link.clone());
+                if let (Some(link), Ok(c)) = (link, &self.connector) {
+                    picker.listing = Listing::Asking(c.list(link));
+                }
+            }
+            Listing::Asking(rx) => match rx.try_recv() {
+                Ok(Ok(list)) => {
+                    let open = self.open_ids(&device);
+                    let choices = reattachable(&list, &open);
+                    let has_tab = self.tabs.iter().any(|e| e.view.device == device);
+                    if choices.is_empty() {
+                        // 没有可以接回的：有这台设备的标签就切过去，没有就新开一个
+                        if let Some(i) = self.tabs.iter().position(|e| e.view.device == device) {
+                            self.active = i;
+                        } else if !has_tab {
+                            self.add_tab(&device, Tab::open(), dark);
+                        }
+                        self.picker = None;
+                    } else if let Some(p) = self.picker.as_mut() {
+                        p.listing = Listing::Ready(choices);
+                    }
+                }
+                Ok(Err(why)) => picker.listing = Listing::Failed(why),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    picker.listing = Listing::Failed("后台连接线程结束了".into());
+                }
+            },
+            Listing::Ready(_) | Listing::Failed(_) => {}
+        }
+    }
+
+    /// 每个标签：收请求的结果、按状态机发请求。后台的标签也接着收、解析（每帧 1 毫秒），
+    /// 不然后台标签里跑着的构建会让被控端以为这边跟不上、跳过输出。
+    fn step_tabs(&mut self, remotes: &[Remote], now: Instant, dark: bool) {
+        let scheme = *Scheme::for_dark(dark);
+        let active = self.active;
+        for (i, e) in self.tabs.iter_mut().enumerate() {
+            if i != active {
+                let mut clock = Instant::now;
+                e.view.pump(now, Duration::from_millis(1), &mut clock);
+            }
+        }
+        for i in 0..self.tabs.len() {
+            let device = self
+                .tabs
+                .get(i)
+                .map(|e| e.view.device.clone())
+                .unwrap_or_default();
+            if self.preview_list.is_some() || self.tabs.get(i).is_some_and(|e| e.view.is_preview())
+            {
+                continue;
+            }
+            let link_state = self.remote_link(&device, remotes, now);
+            let link = remotes
+                .iter()
+                .find(|r| r.title == device)
+                .and_then(|r| r.link.clone());
+            let connector = self.connector.as_ref().ok();
+            let Some(entry) = self.tabs.get_mut(i) else {
+                continue;
+            };
+            entry.view.set_scheme(scheme);
+            if let Some(rx) = &entry.pending {
+                match rx.try_recv() {
+                    Ok(Ok(io)) => {
+                        entry.view.attach_io(now, io);
+                        entry.pending = None;
+                    }
+                    Ok(Err(why)) => {
+                        entry.view.request_failed(now, why);
+                        entry.pending = None;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        entry.view.request_failed(now, "后台连接线程结束了".into());
+                        entry.pending = None;
+                    }
+                }
+            }
+            // 第一次排版之前不发请求：新开、接回要带上窗口真正的大小
+            let laid_out = entry.view.request_size().1 != peerdesk_term::proto::CellSize::default();
+            if !laid_out {
+                continue;
+            }
+            if let Some(req) = entry.view.poll(now, link_state) {
+                let ((cols, rows), cell) = entry.view.request_size();
+                let open = Open {
+                    size: (cols, rows),
+                    cell,
+                    theme: scheme.to_theme(),
+                    attach: match req {
+                        Request::Open => None,
+                        Request::Attach(id) => Some((id, entry.view.have())),
+                    },
+                };
+                match (link, connector) {
+                    (Some(link), Some(c)) => entry.pending = Some(c.open(link, open)),
+                    (None, _) => entry
+                        .view
+                        .request_failed(now, "远程会话的连接不在了".into()),
+                    (_, None) => entry.view.request_failed(now, "后台连接线程起不来".into()),
+                }
+            }
+        }
+    }
+
+    /// 显示窗口。`remotes` 是当前的远程会话。
+    pub fn show(&mut self, ctx: &egui::Context, remotes: &[Remote]) {
+        if !self.open {
+            return;
+        }
+        let now = Instant::now();
+        let dark = ctx.style().visuals.dark_mode;
+        self.step_picker(remotes, dark);
+        self.step_tabs(remotes, now, dark);
+        let busy = self.picker.is_some()
+            || self.tabs.iter().any(|e| {
+                e.pending.is_some()
+                    || !matches!(
+                        e.view.tab().phase(),
+                        Phase::Live | Phase::Exited(_) | Phase::Refused(_) | Phase::Disconnected(_)
+                    )
+            });
+        let builder = ViewportBuilder::default()
+            .with_title(self.s.term_window_title)
+            .with_inner_size([960.0, 600.0])
+            .with_min_inner_size([480.0, 300.0]);
+        ctx.show_viewport_immediate(self.id, builder, |ctx, _| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                // 关窗口：所有标签脱离，会话留在对方电脑上，下次打开可以接回
+                self.open = false;
+                self.tabs.clear();
+                self.picker = None;
+            }
+            self.ui(ctx, now);
+        });
+        if busy {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, dark: bool) {
+        // macOS：Cmd+T / Cmd+W；其他系统 Ctrl+Shift+T / Ctrl+Shift+W（Ctrl+T、Ctrl+W 要留给 shell）
+        let mods = if cfg!(target_os = "macos") {
+            egui::Modifiers::MAC_CMD
+        } else {
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+        };
+        let new_tab = ctx.input_mut(|i| i.consume_key(mods, egui::Key::T));
+        let close_tab = ctx.input_mut(|i| i.consume_key(mods, egui::Key::W));
+        if new_tab {
+            if let Some(device) = self.current_device() {
+                self.add_tab(&device, Tab::open(), dark);
+            }
+        }
+        if close_tab && self.active < self.tabs.len() {
+            self.tabs.remove(self.active);
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        }
+    }
+
+    fn current_device(&self) -> Option<String> {
+        self.tabs
+            .get(self.active)
+            .map(|e| e.view.device.clone())
+            .or_else(|| self.picker.as_ref().map(|p| p.device.clone()))
+    }
+
+    fn ui(&mut self, ctx: &egui::Context, now: Instant) {
+        let p = Palette::of(ctx);
+        let s = self.s;
+        let dark = ctx.style().visuals.dark_mode;
+        self.shortcuts(ctx, dark);
+        egui::TopBottomPanel::top("term-tabs")
+            .exact_height(36.0)
+            .show(ctx, |ui| self.tab_bar(ui, &p, dark));
+        if self.no_cjk_font
+            || self
+                .tabs
+                .get(self.active)
+                .is_some_and(|e| e.cache.missing_glyphs > 0)
+        {
+            egui::TopBottomPanel::bottom("term-fonts").show(ctx, |ui| {
+                let missing = self
+                    .tabs
+                    .get(self.active)
+                    .map_or(0, |e| e.cache.missing_glyphs);
+                let cause = if self.no_cjk_font {
+                    s.term_no_cjk_font.to_owned()
+                } else {
+                    s.term_missing_glyphs.replace("{n}", &missing.to_string())
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}  {cause}", icon::WARNING)).color(p.relay.text),
+                    );
+                    ui.label(RichText::new(s.term_font_fix).color(p.muted));
+                });
+            });
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Scheme::for_dark(dark).bg))
+            .show(ctx, |ui| {
+                if self.picker.is_some() {
+                    self.picker_ui(ui, &p, dark);
+                } else if self.tabs.is_empty() {
+                    empty_state(ui, &p, icon::TERMINAL_WINDOW, s.term_no_tabs);
+                } else {
+                    self.terminal_ui(ui, &p, now);
+                }
+            });
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui, p: &Palette, dark: bool) {
+        let s = self.s;
+        let several_devices = self.tabs.iter().any(|e| {
+            self.tabs
+                .first()
+                .is_some_and(|f| f.view.device != e.view.device)
+        });
+        ui.horizontal_centered(|ui| {
+            let mut close = None;
+            for (i, e) in self.tabs.iter().enumerate() {
+                let mut label = e.view.title();
+                if label.is_empty() {
+                    label = e.view.tab().id().map_or_else(
+                        || s.term_connecting.to_owned(),
+                        |id| s.term_session_n.replace("{id}", &id.to_string()),
+                    );
+                }
+                if several_devices {
+                    label = format!("{label} · {}", e.view.device);
+                }
+                let dot = match e.view.tab().phase() {
+                    Phase::Live => "",
+                    Phase::Connecting | Phase::Reconnecting { .. } => "◌ ",
+                    Phase::Disconnected(_) | Phase::Refused(_) | Phase::Exited(_) => "○ ",
+                };
+                let r = ui
+                    .selectable_label(i == self.active, format!("{dot}{label}"))
+                    .on_hover_text(&e.view.device);
+                if r.clicked() {
+                    self.active = i;
+                    self.focus_terminal = true;
+                }
+                if ui
+                    .small_button(icon::X)
+                    .on_hover_text(s.term_close_tab)
+                    .clicked()
+                {
+                    close = Some(i);
+                }
+            }
+            if let Some(i) = close {
+                // 关标签只是脱离：会话在对方电脑上接着跑
+                self.tabs.remove(i);
+                self.active = self.active.min(self.tabs.len().saturating_sub(1));
+            }
+            if let Some(device) = self.current_device() {
+                if icon_button(ui, p, icon::PLUS, s.term_new_tab, ControlSize::Small).clicked() {
+                    self.add_tab(&device, Tab::open(), dark);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let more = icon_button(ui, p, icon::DOTS_THREE, s.term_more, ControlSize::Small);
+                egui::Popup::menu(&more).show(|ui| {
+                    let live = self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|e| e.view.tab().can_type());
+                    if ui
+                        .add_enabled(live, egui::Button::new(s.term_end_session))
+                        .on_hover_text(s.term_end_hint)
+                        .clicked()
+                    {
+                        if let Some(e) = self.tabs.get_mut(self.active) {
+                            if e.view.end_session() {
+                                self.tabs.remove(self.active);
+                                self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                            }
+                        }
+                    }
+                    if let Some(device) = self.current_device() {
+                        if ui.button(s.term_reattach_menu).clicked() {
+                            self.open_for(&device);
+                        }
+                    }
+                });
+                if let Some((note, at)) = &self.note {
+                    if at.elapsed() < Duration::from_millis(1500) {
+                        ui.label(RichText::new(note).color(p.muted));
+                    }
+                }
+            });
+        });
+    }
+
+    fn picker_ui(&mut self, ui: &mut egui::Ui, p: &Palette, dark: bool) {
+        let s = self.s;
+        let Some(picker) = self.picker.as_ref() else {
+            return;
+        };
+        let device = picker.device.clone();
+        let mut action: Option<Option<u32>> = None;
+        let mut cancel = false;
+        let mut retry = false;
+        ui.add_space(space::S36);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(560.0);
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0_f32, p.line))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::symmetric(24, 20))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match &picker.listing {
+                        Listing::Waiting => {
+                            // 0.3 秒内不闪提示
+                            if picker.since.elapsed() > Duration::from_millis(300) {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new());
+                                    ui.label(s.term_waiting_remote.replace("{device}", &device));
+                                });
+                            }
+                        }
+                        Listing::Asking(_) => {
+                            if picker.since.elapsed() > Duration::from_millis(300) {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new());
+                                    ui.label(s.term_listing.replace("{device}", &device));
+                                });
+                            }
+                        }
+                        Listing::Failed(why) => {
+                            let kind = super::reasons::TermRefusal::of(why);
+                            let t = super::reasons::term_refusal_text(kind, s.lang);
+                            ui.label(text(
+                                s.term_list_failed.replace("{device}", &device),
+                                font::SUBTITLE,
+                                Weight::Semibold,
+                            ));
+                            ui.add_space(space::S8);
+                            notice(ui, p, Signal::Problem, |ui, colors| {
+                                ui.label(RichText::new(t.cause).color(colors.text));
+                                ui.label(RichText::new(t.fix).color(colors.text));
+                            });
+                            ui.label(RichText::new(why).small().color(p.muted))
+                                .on_hover_text(why);
+                            ui.add_space(space::S8);
+                            ui.horizontal(|ui| {
+                                retry =
+                                    primary_button(ui, p, s.term_retry, ControlSize::Medium, true)
+                                        .clicked();
+                                cancel = secondary_button(
+                                    ui,
+                                    p,
+                                    s.term_pick_cancel,
+                                    ControlSize::Medium,
+                                    true,
+                                )
+                                .clicked();
+                            });
+                        }
+                        Listing::Ready(list) => {
+                            ui.label(text(
+                                s.term_pick_title
+                                    .replace("{device}", &device)
+                                    .replace("{n}", &list.len().to_string()),
+                                font::SUBTITLE,
+                                Weight::Semibold,
+                            ));
+                            ui.label(RichText::new(s.term_pick_hint).color(p.muted));
+                            ui.add_space(space::S12);
+                            let now = unix_now();
+                            for info in list {
+                                ui.horizontal(|ui| {
+                                    ui.label(icon::TERMINAL_WINDOW);
+                                    ui.vertical(|ui| {
+                                        ui.label(text(
+                                            session_label(info, s),
+                                            font::BODY,
+                                            Weight::Semibold,
+                                        ));
+                                        ui.label(
+                                            RichText::new(session_meta(info, now, s))
+                                                .small()
+                                                .color(p.muted),
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if secondary_button(
+                                                ui,
+                                                p,
+                                                s.term_pick_reattach,
+                                                ControlSize::Medium,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                action = Some(Some(info.id));
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.separator();
+                            }
+                            ui.add_space(space::S8);
+                            ui.horizontal(|ui| {
+                                if primary_button(ui, p, s.term_pick_new, ControlSize::Medium, true)
+                                    .clicked()
+                                {
+                                    action = Some(None);
+                                }
+                                cancel = secondary_button(
+                                    ui,
+                                    p,
+                                    s.term_pick_cancel,
+                                    ControlSize::Medium,
+                                    true,
+                                )
+                                .clicked();
+                            });
+                        }
+                    }
+                });
+        });
+        if retry {
+            self.open_for(&device);
+        } else if cancel {
+            self.picker = None;
+            if self.tabs.is_empty() {
+                self.open = false;
+            }
+        } else if let Some(choice) = action {
+            self.picker = None;
+            self.preview_list = None;
+            let tab = choice.map_or_else(Tab::open, Tab::attach);
+            self.add_tab(&device, tab, dark);
+        }
+    }
+
+    fn terminal_ui(&mut self, ui: &mut egui::Ui, p: &Palette, now: Instant) {
+        let s = self.s;
+        let focus = std::mem::take(&mut self.focus_terminal);
+        let Some(entry) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let mut action = None;
+        if let Some(t) = state_text(entry.view.tab().phase(), s) {
+            let signal = match t.severity {
+                Severity::Progress => Signal::Idle,
+                Severity::Warning => Signal::Relay,
+                Severity::Problem => Signal::Problem,
+                Severity::Info => Signal::Idle,
+            };
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    notice(ui, p, signal, |ui, colors| {
+                        ui.horizontal_wrapped(|ui| {
+                            if t.severity == Severity::Progress || t.severity == Severity::Warning {
+                                ui.add(egui::Spinner::new().size(14.0));
+                            }
+                            ui.label(RichText::new(&t.cause).color(colors.text));
+                            if let Some(fix) = &t.fix {
+                                ui.label(RichText::new(fix).color(colors.text));
+                            }
+                            if let Some(a) = t.action {
+                                if ui.button(action_label(a, s)).clicked() {
+                                    action = Some(a);
+                                }
+                            }
+                            if let Some(details) = &t.details {
+                                if ui
+                                    .small_button(icon::COPY)
+                                    .on_hover_text(details.as_str())
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(details.clone());
+                                }
+                            }
+                        });
+                    });
+                });
+        }
+        if let Some(a) = action {
+            entry.view.restart(a == StateAction::NewSession);
+            entry.pending = None;
+        }
+        let area = ui.available_rect_before_wrap();
+        let opts = render::Options {
+            mac_shortcuts: cfg!(target_os = "macos"),
+            take_focus: focus,
+            now,
+        };
+        let shown = render::show(ui, area, &mut entry.view, &mut entry.cache, s, opts);
+        if let Some(response) = &shown.response {
+            response.context_menu(|ui| {
+                let selected = entry.view.selection_text();
+                if ui
+                    .add_enabled(selected.is_some(), egui::Button::new(s.term_copy))
+                    .clicked()
+                {
+                    if let Some(t) = selected {
+                        ui.ctx().copy_text(t);
+                        self.note = Some((s.term_copied.to_owned(), Instant::now()));
+                    }
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(entry.view.tab().can_type(), egui::Button::new(s.term_paste))
+                    .clicked()
+                {
+                    entry.cache.request_paste(ui.ctx());
+                    ui.close();
+                }
+            });
+        }
+        if shown.copied {
+            self.note = Some((s.term_copied.to_owned(), Instant::now()));
+        }
+        if shown.busy {
+            ui.ctx().request_repaint();
+        }
+    }
+}

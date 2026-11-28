@@ -14,6 +14,9 @@
   reasons.rs 和平台层的授权引导）里出现的字：标题和按钮才用这两个字重，它们的文字都来自文案。
   用户数据（设备名、文件名）里文案之外的字退回 Regular。
 - phosphor-subset.ttf：Phosphor Regular，只含 theme.rs 的 icons! 清单里点名的图标。
+- jetbrains-mono-{regular,bold}.ttf：JetBrains Mono 2.304，终端用。字符一个不少（终端输出里什么都有，
+  画线字符、Powerline 符号都要），只去掉 egui 用不上的：OpenType 的字形替换和定位（连字、
+  上下文替换，egui 不做）、TrueType 微调指令。每个约 107 KB（原文件 267 KB）。
 
 字体来源（都是 SIL OFL 1.1 或 MIT，见 THIRD_PARTY_NOTICES.md）：
 - Inter：https://github.com/rsms/inter 4.0 的静态 OTF（Debian 包 fonts-inter 4.0）。
@@ -22,13 +25,16 @@
 - Noto Sans SC 500/600：npm 包 @fontsource/noto-sans-sc 5.3.1（Google Fonts 的静态实例，
   只取 files/noto-sans-sc-chinese-simplified-{500,600}-normal.woff2）。
 - Phosphor：egui-phosphor 0.10.0 自带的 res/Phosphor.ttf。
+- JetBrains Mono：https://github.com/JetBrains/JetBrainsMono 2.304 的 TTF（Debian 包
+  fonts-jetbrains-mono 2.304，/usr/share/fonts/truetype/jetbrains-mono）。
 
 用法（需要 fonttools 和 brotli：pip install fonttools brotli）：
   scripts/build-fonts.py \
     --inter-dir /usr/share/fonts/opentype/inter \
     --noto-ttc /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
     --fontsource-dir <解开的 @fontsource/noto-sans-sc>/files \
-    --phosphor-dir ~/.cargo/registry/src/*/egui-phosphor-0.10.0
+    --phosphor-dir ~/.cargo/registry/src/*/egui-phosphor-0.10.0 \
+    --jetbrains-dir /usr/share/fonts/truetype/jetbrains-mono
 
 改了文案或图标清单后，客户端的测试会指出缺哪些字（gui::fonts 的测试），重新运行本脚本即可。
 """
@@ -111,7 +117,7 @@ def bake_tabular_figures(font):
         sys.exit("tnum 没有替换任何字符")
 
 
-def write_subset(font, unicodes, path, keep_layout=False):
+def write_subset(font, unicodes, path, keep_layout=False, drop_layout_tables=False):
     options = subset.Options()
     options.name_IDs = NAME_IDS
     options.name_languages = [0x409]
@@ -120,6 +126,8 @@ def write_subset(font, unicodes, path, keep_layout=False):
     options.notdef_outline = True
     options.glyph_names = False
     options.drop_tables += ["vhea", "vmtx", "BASE", "STAT", "gasp", "prep", "DSIG", "VORG"]
+    if drop_layout_tables:
+        options.drop_tables += ["GDEF", "GPOS", "GSUB"]
     options.flavor = None
     worker = subset.Subsetter(options)
     worker.populate(unicodes=sorted(unicodes))
@@ -152,6 +160,7 @@ def main():
     parser.add_argument("--noto-ttc", type=Path, required=True)
     parser.add_argument("--fontsource-dir", type=Path, required=True)
     parser.add_argument("--phosphor-dir", type=Path, required=True)
+    parser.add_argument("--jetbrains-dir", type=Path, required=True)
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
 
@@ -186,6 +195,15 @@ def main():
     covered = write_subset(font, icons, OUT / "phosphor-subset.ttf")
     if icons - covered:
         sys.exit(f"Phosphor.ttf 里缺 {len(icons - covered)} 个图标")
+
+    for weight in ["Regular", "Bold"]:
+        font = TTFont(args.jetbrains_dir / f"JetBrainsMono-{weight}.ttf")
+        every = set(font.getBestCmap())
+        covered = write_subset(
+            font, every, OUT / f"jetbrains-mono-{weight.lower()}.ttf", drop_layout_tables=True
+        )
+        if covered != every:
+            sys.exit(f"JetBrains Mono {weight} 少了 {len(every - covered)} 个字符")
 
 
 if __name__ == "__main__":

@@ -442,7 +442,7 @@ async fn host_main(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let opts = HostOptions {
+        let mut opts = HostOptions {
             record: crate::diag_record::setup(&config.data_dir),
             limiter: Arc::clone(&limiter),
             clipboard: system_clipboard(Box::new(|_| {})),
@@ -454,6 +454,9 @@ async fn host_main(
                 recv_root.clone(),
             )
         };
+        // 终端：每次连接都放行，由“允许远程终端”开关（`TermHost::set_enabled`）实时把关——
+        // 连接建立后才打开开关也能马上用，关掉时正在用的立刻断开（见 gui/terminal/host.rs）。
+        opts.permissions.terminal = true;
         seed = seed.wrapping_add(1);
         // 这时屏幕或键鼠打不开（锁屏、登录界面、权限被撤销……）：拒绝这一次连接并告诉对方原因，
         // 继续等待下一次（原来会直接停止被控，设备从此离线）。

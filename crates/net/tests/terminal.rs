@@ -280,9 +280,11 @@ async fn reconnect_with_have_resumes_exactly() {
     r.until(&mut s, "sleep 1; echo", 5).await;
     let have = r.next;
     let before = r.text.clone();
+    assert_eq!(rig.host.attached(), 1);
     drop(s);
     tokio::time::sleep(Duration::from_millis(1800)).await;
     assert_eq!(rig.host.list().len(), 1, "断开不杀会话");
+    assert_eq!(rig.host.attached(), 0, "脱离后不再算正在用终端");
     let mut s2 = term::attach(
         &rig.link,
         1,
@@ -296,6 +298,7 @@ async fn reconnect_with_have_resumes_exactly() {
     .unwrap();
     let mut r2 = Reader::new();
     r2.until(&mut s2, "late-25", 5).await;
+    assert_eq!(rig.host.attached(), 1);
     // 第一个事件就是从 have 开始的输出，没有快照，没有缺口。
     match &r2.events[0] {
         TermEvent::Output { at, .. } => assert_eq!(*at, have),
@@ -474,6 +477,8 @@ async fn turning_the_permission_off_disconnects_and_ends_sessions() {
     r2.until_event(&mut s2, 5, |e| matches!(e, TermEvent::Opened { .. }))
         .await;
     assert_eq!(rig.host.list().len(), 2);
+    // 两条流都接着会话：被控端界面据此提示“对方正在用终端”。
+    assert_eq!(rig.host.attached(), 2);
     let t = Instant::now();
     rig.host.set_enabled(false);
     let ev = r
@@ -491,6 +496,12 @@ async fn turning_the_permission_off_disconnects_and_ends_sessions() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(rig.host.list().is_empty(), "{:?}", rig.host.list());
+    // 控制端还没丢掉会话句柄，但会话已经没了：不再算“正在用终端”。
+    let settle = Instant::now();
+    while rig.host.attached() > 0 && settle.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rig.host.attached(), 0);
     // 再连也不行。
     let mut s3 = open(&rig).await;
     let mut r3 = Reader::new();
