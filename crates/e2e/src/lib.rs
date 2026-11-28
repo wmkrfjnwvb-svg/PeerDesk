@@ -19,6 +19,7 @@ pub mod rfc8867;
 mod session;
 pub use session::{run_multi, MultiScenario, Packet, PairSpec};
 pub mod timeline;
+pub mod traces;
 pub mod world;
 
 use peerdesk_core::adaptive::Profile;

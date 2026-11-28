@@ -1,0 +1,293 @@
+//! A3-3：轨迹成员（`docs/research/Q-redesign/a3-plan.md` 第 2 节）。真实测到的容量轨迹放进分段路径的世界，其余段按网络类型抽。
+//!
+//! - **微软 24 通**（`traces/ms-full/`，MIT / CC BY 4.0，见 `THIRD_PARTY_NOTICES.md`）：每一行“毫秒,带宽bps,丢包千分比”，
+//!   只记变化的时刻。放在 B 出口下行（画面方向），从这一行的时刻起换成这一行的带宽和丢包（[`SegmentStep`]）；
+//!   其余段按“Wi-Fi + 有线宽带、同国”抽（a3-plan 第 2 节）。
+//! - **UCC 4G**（`traces/ucc-4g/`，CC BY 4.0，见 `scripts/ucc4g-traces.py`）：每秒的下行吞吐当 B 端（控制端在 4G 上）
+//!   出口下行的容量。它是测量软件下载时的 TCP 吞吐，不是链路容量，按容量的**下界**用（`design.md` 1.10 节）；
+//!   吞吐为 0 的秒当作断网（可能其实是软件那一秒没在下载，所以偏严）。上行列只是下载时确认的流量（均值约 0.4 Mbps），
+//!   不是上行能力，不用；上行仍是蜂窝类型的合成轨迹。每个种子从轨迹里不同的一秒开始（循环），同一条轨迹给出不同的片段。
+
+use peerdesk_core::path::segments::Segment;
+use peerdesk_core::path::{Capacity, Loss, Trace};
+
+use crate::nettype::{sample, Access, NetType, Public};
+use crate::{SegmentStep, SegmentedPlan};
+
+/// 微软 24 通（名字，CSV）。
+pub const MS_FULL: [(&str, &str); 24] = [
+    ("ms-02530", include_str!("../traces/ms-full/ms-02530.csv")),
+    ("ms-02560", include_str!("../traces/ms-full/ms-02560.csv")),
+    ("ms-02605", include_str!("../traces/ms-full/ms-02605.csv")),
+    ("ms-02617", include_str!("../traces/ms-full/ms-02617.csv")),
+    ("ms-02621", include_str!("../traces/ms-full/ms-02621.csv")),
+    ("ms-02626", include_str!("../traces/ms-full/ms-02626.csv")),
+    ("ms-02651", include_str!("../traces/ms-full/ms-02651.csv")),
+    ("ms-02683", include_str!("../traces/ms-full/ms-02683.csv")),
+    ("ms-02703", include_str!("../traces/ms-full/ms-02703.csv")),
+    ("ms-02706", include_str!("../traces/ms-full/ms-02706.csv")),
+    ("ms-05684", include_str!("../traces/ms-full/ms-05684.csv")),
+    ("ms-05690", include_str!("../traces/ms-full/ms-05690.csv")),
+    ("ms-05692", include_str!("../traces/ms-full/ms-05692.csv")),
+    ("ms-05697", include_str!("../traces/ms-full/ms-05697.csv")),
+    ("ms-05706", include_str!("../traces/ms-full/ms-05706.csv")),
+    ("ms-05716", include_str!("../traces/ms-full/ms-05716.csv")),
+    ("ms-05719", include_str!("../traces/ms-full/ms-05719.csv")),
+    ("ms-05729", include_str!("../traces/ms-full/ms-05729.csv")),
+    ("ms-05735", include_str!("../traces/ms-full/ms-05735.csv")),
+    ("ms-09217", include_str!("../traces/ms-full/ms-09217.csv")),
+    ("ms-09235", include_str!("../traces/ms-full/ms-09235.csv")),
+    ("ms-09236", include_str!("../traces/ms-full/ms-09236.csv")),
+    ("ms-09261", include_str!("../traces/ms-full/ms-09261.csv")),
+    ("ms-09401", include_str!("../traces/ms-full/ms-09401.csv")),
+];
+
+/// UCC 4G 子集（名字，CSV）：五种移动场景各两条，各 600 秒。
+pub const UCC_4G: [(&str, &str); 10] = [
+    (
+        "ucc4g-static-1",
+        include_str!("../traces/ucc-4g/ucc4g-static-1.csv"),
+    ),
+    (
+        "ucc4g-static-2",
+        include_str!("../traces/ucc-4g/ucc4g-static-2.csv"),
+    ),
+    (
+        "ucc4g-pedestrian-1",
+        include_str!("../traces/ucc-4g/ucc4g-pedestrian-1.csv"),
+    ),
+    (
+        "ucc4g-pedestrian-2",
+        include_str!("../traces/ucc-4g/ucc4g-pedestrian-2.csv"),
+    ),
+    (
+        "ucc4g-car-1",
+        include_str!("../traces/ucc-4g/ucc4g-car-1.csv"),
+    ),
+    (
+        "ucc4g-car-2",
+        include_str!("../traces/ucc-4g/ucc4g-car-2.csv"),
+    ),
+    (
+        "ucc4g-bus-1",
+        include_str!("../traces/ucc-4g/ucc4g-bus-1.csv"),
+    ),
+    (
+        "ucc4g-bus-2",
+        include_str!("../traces/ucc-4g/ucc4g-bus-2.csv"),
+    ),
+    (
+        "ucc4g-train-1",
+        include_str!("../traces/ucc-4g/ucc4g-train-1.csv"),
+    ),
+    (
+        "ucc4g-train-2",
+        include_str!("../traces/ucc-4g/ucc4g-train-2.csv"),
+    ),
+];
+
+/// CSV 的数据行（跳过 `#` 注释和空行），每行按逗号拆成整数；拆不出来的行不要。
+fn numbers(csv: &str) -> Vec<Vec<u64>> {
+    csv.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            l.split(',')
+                .map(|x| x.trim().parse::<u64>().ok())
+                .collect::<Option<Vec<u64>>>()
+        })
+        .collect()
+}
+
+/// 微软的一通：（毫秒，带宽 bps，丢包千分比）。
+#[must_use]
+pub fn ms_rows(csv: &str) -> Vec<(u64, u64, u32)> {
+    numbers(csv)
+        .into_iter()
+        .filter_map(|r| match r[..] {
+            [ms, bps, loss] => Some((ms, bps, u32::try_from(loss).unwrap_or(1000))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 微软的一通放进世界：B 出口下行按轨迹换带宽和丢包，其余段按“Wi-Fi + 有线、同国”抽。
+#[must_use]
+pub fn ms_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
+    let (mut plan, _) = sample(
+        &NetType::both(Access::WifiCable, Public::Domestic),
+        seed,
+        duration_us,
+    );
+    let base = plan.start.segment(Segment::BEgress).clone();
+    let with = |bps: u64, loss: u32| {
+        let mut cfg = base.clone();
+        cfg.forward.bottleneck.capacity = Capacity::Constant { rate_bps: bps };
+        cfg.forward.loss = if loss == 0 {
+            Loss::None
+        } else {
+            Loss::Independent {
+                ppm: loss.saturating_mul(1000),
+            }
+        };
+        cfg
+    };
+    for (ms, bps, loss) in ms_rows(csv) {
+        let at = ms.saturating_mul(1000);
+        if at == 0 {
+            *plan.start.segment_mut(Segment::BEgress) = with(bps, loss);
+        } else if at < duration_us {
+            plan.steps.push((
+                at,
+                SegmentStep {
+                    segment: Segment::BEgress,
+                    config: with(bps, loss),
+                    up: true,
+                },
+            ));
+        }
+    }
+    plan
+}
+
+/// UCC 4G 的一条：每秒的下行吞吐（比特每秒）。
+#[must_use]
+pub fn ucc_downlink(csv: &str) -> Vec<u64> {
+    numbers(csv)
+        .into_iter()
+        .filter_map(|r| match r[..] {
+            [_, dl, _] => Some(dl.saturating_mul(1000)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// UCC 4G 的一条放进世界：被控端 Wi-Fi + 有线宽带，控制端在 4G 上（核心用户的格子），同国；
+/// B 出口下行的容量换成这条轨迹（从第 `seed mod 长度` 秒开始，循环）。
+#[must_use]
+pub fn ucc_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
+    let mut t = NetType::both(Access::WifiCable, Public::Domestic);
+    t.b = Access::Cellular;
+    let (mut plan, _) = sample(&t, seed, duration_us);
+    let dl = ucc_downlink(csv);
+    let n = u64::try_from(dl.len()).unwrap_or(0).max(1);
+    let offset = usize::try_from(seed % n).unwrap_or(0);
+    let segments: Vec<(u64, u64)> = dl
+        .iter()
+        .skip(offset)
+        .chain(dl.iter().take(offset))
+        .map(|bps| (1_000_000, *bps))
+        .collect();
+    plan.start
+        .segment_mut(Segment::BEgress)
+        .forward
+        .bottleneck
+        .capacity = Capacity::Trace(Trace {
+        segments,
+        repeat: true,
+    });
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+
+    #[test]
+    fn every_trace_parses() {
+        for (name, csv) in MS_FULL {
+            let rows = ms_rows(csv);
+            assert!(!rows.is_empty() && rows[0].0 == 0, "{name}");
+            assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "{name}");
+        }
+        for (name, csv) in UCC_4G {
+            let dl = ucc_downlink(csv);
+            assert_eq!(dl.len(), 600, "{name}");
+            assert!(dl.iter().sum::<u64>() > 0, "{name}");
+        }
+        assert!(ms_rows("# x\n1,2\nbad,1,2\n").is_empty());
+    }
+
+    #[test]
+    fn ms_members_follow_their_trace() {
+        // ms-02560 的丢包每一步都在变：每一行（第一行除外）在会话里都是一次换参数
+        let csv = MS_FULL[1].1;
+        let rows = ms_rows(csv);
+        let plan = ms_member(csv, 1, 30_000_000);
+        let inside = rows
+            .iter()
+            .filter(|r| r.0 > 0 && r.0 * 1000 < 30_000_000)
+            .count();
+        assert_eq!(plan.steps.len(), inside);
+        assert!(plan
+            .steps
+            .iter()
+            .all(|(_, s)| s.segment == Segment::BEgress && s.up));
+        let first = plan
+            .start
+            .segment(Segment::BEgress)
+            .forward
+            .bottleneck
+            .capacity
+            .clone();
+        assert_eq!(
+            first,
+            Capacity::Constant {
+                rate_bps: rows[0].1
+            }
+        );
+        // 整通一个值的（ms-02530）：没有换参数
+        assert!(ms_member(MS_FULL[0].1, 1, 30_000_000).steps.is_empty());
+    }
+
+    #[test]
+    fn ucc_members_rotate_the_trace_by_seed() {
+        let csv = UCC_4G[4].1;
+        let dl = ucc_downlink(csv);
+        let cap = |seed| {
+            let c = ucc_member(csv, seed, 30_000_000)
+                .start
+                .segment(Segment::BEgress)
+                .forward
+                .bottleneck
+                .capacity
+                .clone();
+            let Capacity::Trace(t) = c else {
+                panic!("{c:?}")
+            };
+            t
+        };
+        let (a, b) = (cap(0), cap(7));
+        assert_eq!(a.segments.len(), 600);
+        assert_eq!(a.segments[0], (1_000_000, dl[0]));
+        assert_eq!(b.segments[0], (1_000_000, dl[7]));
+        assert!(a.repeat);
+    }
+
+    /// 成员能真跑（块编码，5 秒）：换参数最多的两通（ms-02560、ms-09235）、整通一个值的一通，UCC 车上和火车上各一条。
+    #[test]
+    fn every_member_runs() {
+        use crate::{run, Action, CodecKind, NetworkPlan, Phase, Scenario};
+        let go = |name: &str, plan: SegmentedPlan| {
+            let mut s = Scenario::fixed(
+                name,
+                vec![Phase {
+                    action: Action::Typing,
+                    frames: 150,
+                }],
+            );
+            s.codec = CodecKind::Tile;
+            s.network = NetworkPlan::Segmented(Box::new(plan));
+            let o = run(&s).unwrap();
+            assert!(o.frames > 0, "{name}");
+        };
+        // 单元测试里每类只跑几条（全部 34 条要一分多钟）；全部成员在 A3-4 的总体里跑
+        for (name, csv) in [MS_FULL[1], MS_FULL[20], MS_FULL[0]] {
+            go(name, ms_member(csv, 1, 5_000_000));
+        }
+        for (name, csv) in [UCC_4G[4], UCC_4G[9]] {
+            go(name, ucc_member(csv, 1, 5_000_000));
+        }
+    }
+}
