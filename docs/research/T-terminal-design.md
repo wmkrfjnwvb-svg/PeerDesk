@@ -82,7 +82,19 @@ shell ⇄ PTY ⇄ 读线程 ─→ 仿真器（alacritty_terminal）        仿�
 
 - **被控端永远读 PTY**：读线程 → 仿真器 → 环形缓冲，shell 不会因为控制端慢被卡住。
   - 实测（T1a，release 的 opt-level z）：alacritty 本身约 60 MB/s，加上我们的第二遍解析约 45–50 MB/s；100 MB 输出被控端约 2 秒 CPU，在独立线程里。
-  - T1b 量 opt-level 3 的收益和安装包变大多少，再定。
+  - **决定（T1b 量过，维持 `z`，不改）**：仿真器只在被控端的独立线程里解析，实际持续输出远低于 40 MB/s，
+    最坏的 100 MB 只多占被控端约 2 秒 CPU；opt-level 3 让这三个 crate 的代码多约 354 KB（这一段 +39%），换不来用户能感觉到的差别。
+    测量（release，机器上同时有别的编译，各跑 2 次取范围）：
+
+    | 数据 | 配置 | 只有 alacritty | Emu 全部（含滚动区域/标题跟踪和未结束序列跟踪） |
+    |---|---|---|---|
+    | 录制重复 64 MB | opt-level z | 44–51 MB/s | 38–41 MB/s |
+    | 录制重复 64 MB | opt-level 3 | 63–86 MB/s | 44–55 MB/s |
+    | `git log -p` 21 MB | opt-level z | 63–77 MB/s | 59–60 MB/s |
+    | `git log -p` 21 MB | opt-level 3 | 108–112 MB/s | 64–83 MB/s |
+
+    体积：同一个测试可执行文件（含 alacritty、vte、term、core）stripped 后，z 为 912,728 字节，opt-level 3 为 1,266,920 字节。
+    以后如果真实使用里被控端的仿真器成了瓶颈，再回来用这张表重新评估。
 - **每条流有自己的积压上限**：max(256 KB, 估计速率 × 250 ms)，最多 8 MB。积压超过上限：
   - 不再发 `Output`，标记落后，记下跳过了多少字节和行；
   - 积压排空后发一条 `Snapshot`，再回到正常发送；

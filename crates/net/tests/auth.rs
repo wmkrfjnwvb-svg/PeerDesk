@@ -260,6 +260,7 @@ async fn view_only_and_no_files_permissions_are_enforced() {
             files: false,
             clipboard: false,
             audio: false,
+            terminal: false,
         }
     };
 
@@ -290,6 +291,7 @@ async fn view_only_and_no_files_permissions_are_enforced() {
             files: true,
             clipboard: true,
             audio: true,
+            terminal: false,
         }
     );
 }
