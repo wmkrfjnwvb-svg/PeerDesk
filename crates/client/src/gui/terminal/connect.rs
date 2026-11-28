@@ -38,8 +38,10 @@ pub struct ListFailure {
     pub details: String,
 }
 
-/// 转发事件的通道多大（加上网络层自己的 256 条）。
-const FORWARD: usize = 4;
+/// 转发事件的通道多大：和网络层的一样（256 条）。界面每帧只取一次，通道小了每帧就只能拿到几条
+/// （输出常常是一条 4 KB），实测接收被卡在约 1 MB/s，Ctrl+C 之后被控端已经发出的 2 MB 要两秒才到。
+/// 积压不靠它管：确认是解析完才发的，被控端在途的字节不超过它的上限。
+const FORWARD: usize = 256;
 
 /// 后台连接器（一个小的 tokio 运行时）。
 pub struct Connector {

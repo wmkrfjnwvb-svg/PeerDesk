@@ -290,13 +290,21 @@ async fn ctrl_c_during_a_100mb_cat_shows_the_prompt_quickly() {
 
     let dir = TempDir(std::env::temp_dir().join(format!("peerdesk-cat-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
+    // 只取源代码的改动：仓库里的终端录制（tests/data/*.raw）带着设备属性、颜色这些查询，cat 出来时
+    // 被控端的仿真器会照实回答，回答进了 shell 的输入，Ctrl+C 之后命令行上是一串乱码（真终端也一样），
+    // 量的就不是 Ctrl+C 了。
     let log = std::process::Command::new("git")
-        .args(["log", "-p", "--color=always", "-n", "200"])
+        .args(["log", "-p", "--color=always", "-n", "400", "--"])
+        .args(["../client/src", "../net/src", "../core/src"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap()
         .stdout;
     assert!(log.len() > 100_000, "需要真实的 git 输出");
+    assert!(
+        !log.windows(2).any(|w| w[0] == 0x1b && w[1] != b'['),
+        "只该有 CSI（颜色）"
+    );
     let file = dir.0.join("big.log");
     {
         use std::io::Write;
@@ -307,7 +315,7 @@ async fn ctrl_c_during_a_100mb_cat_shows_the_prompt_quickly() {
             written += log.len();
         }
     }
-    let (link, _host, _nodes) = rig().await;
+    let (link, host, _nodes) = rig().await;
     let connector = Connector::new(Arc::new(|| {})).unwrap();
     let ctx = egui::Context::default();
     let (defs, _) = peerdesk::gui::fonts::definitions();
@@ -337,6 +345,7 @@ async fn ctrl_c_during_a_100mb_cat_shows_the_prompt_quickly() {
     };
     // 先排一帧定下大小，再新开
     frame(&mut view, &mut cache);
+    let cell_px = view.request_size().1;
     let key = Arc::as_ptr(&link) as usize;
     let req = view.poll(Instant::now(), TabLink::Up(key)).unwrap();
     run_request(&mut view, &connector, &link, req).await;
@@ -352,6 +361,7 @@ async fn ctrl_c_during_a_100mb_cat_shows_the_prompt_quickly() {
     let mut last_start = Instant::now();
     let tick = Duration::from_micros(16_667);
     let mut frames = 0u64;
+    let mut flow_seen = 0usize;
     let mut last_report = Instant::now();
     while took.is_none() {
         let t = Instant::now();
@@ -365,14 +375,32 @@ async fn ctrl_c_during_a_100mb_cat_shows_the_prompt_quickly() {
                 command: true,
                 ..Modifiers::NONE
             };
-            view.key(Key::C, ctrl);
+            assert!(view.key(Key::C, ctrl), "Ctrl+C 没发出去：{:?}", view.tab().phase());
             view.end_of_events();
-            view.text("echo INTERRUPTED-$((6*7))");
-            view.key(Key::Enter, Modifiers::NONE);
+            assert!(view.text("echo INTERRUPTED-$((6*7))"));
+            assert!(view.key(Key::Enter, Modifiers::NONE));
             view.end_of_events();
             ctrl_c_at = Some(Instant::now());
         }
         if let Some(at) = ctrl_c_at {
+            if std::env::var_os("TRACE").is_some() && took.is_none() {
+                let log = host.flow_log();
+                if log.len() != flow_seen {
+                    for l in log.iter().skip(flow_seen) {
+                        eprintln!("  +{:>4} ms 背压：{l}", at.elapsed().as_millis());
+                    }
+                    flow_seen = log.len();
+                }
+                eprintln!(
+                    "  +{:>4} ms 收到到 {:?} 排队 {} KB 确认到 {:?} 帧 {:?} 被控端最后输出 {:?}",
+                    at.elapsed().as_millis(),
+                    view.have(),
+                    view.backlog() / 1024,
+                    view.acked(),
+                    t.elapsed(),
+                    host.list().first().map(|i| i.last_output_ms)
+                );
+            }
             // 打进去的命令是 `$((6*7))`，只有 shell 真的执行了屏幕上才会出现 42
             // （shell 不清行，回话后面可能还留着 cat 的旧字，所以只看包含）
             if screen_text(&view)
@@ -394,7 +422,32 @@ async fn ctrl_c_during_a_100mb_cat_shows_the_prompt_quickly() {
                 screen_text(&view).iter().rev().find(|l| !l.is_empty()).cloned().unwrap_or_default()
             );
         }
-        assert!(started.elapsed() < Duration::from_secs(120), "超时");
+        if started.elapsed() > Duration::from_secs(30) {
+            for line in host.flow_log() {
+                eprintln!("  背压：{line}");
+            }
+            // 被控端屏幕上是什么：再接入一个看快照
+            let mut probe = TermView::new("probe", Tab::attach(1), Scheme::DARK);
+            probe.layout(view.size(), cell_px, Instant::now());
+            let req = probe.poll(Instant::now(), TabLink::Up(key)).unwrap();
+            run_request(&mut probe, &connector, &link, req).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut clock = Instant::now;
+            probe.pump(Instant::now(), Duration::from_secs(1), &mut clock);
+            // shell 还活着吗：再打一条命令
+            let sent = probe.text("echo PROBE-$((2+3))");
+            probe.key(Key::Enter, Modifiers::NONE);
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                probe.pump(Instant::now(), Duration::from_secs(1), &mut clock);
+            }
+            eprintln!("  探针发出 {sent}，阶段 {:?}，会话 {:?}", probe.tab().phase(), host.list());
+            for l in screen_text(&probe).iter().rev().take(8) {
+                eprintln!("  被控端屏幕：{:?}", l.chars().take(120).collect::<String>());
+            }
+            eprintln!("  控制端模式：{:?}，阶段 {:?}，会话 {:?}", view.mode(), view.tab().phase(), host.list());
+            panic!("超时：确认到 {:?}，收到到 {:?}", view.acked(), view.have());
+        }
         if let Some(left) = tick.checked_sub(t.elapsed()) {
             tokio::time::sleep(left).await;
         }
