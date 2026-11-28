@@ -564,9 +564,10 @@ fn history_start(grid: &Grid<Cell>, keep: usize) -> i32 {
 pub struct Snapshot {
     /// 转义序列：新仿真器吃下它就得到当时的状态。
     pub bytes: Vec<u8>,
-    /// 快照时字节流末尾有多少字节属于没结束的转义序列（见 [`Emu::pending_len`]）。
+    /// 快照时字节流末尾有多少字节属于没结束的转义序列（见 [`Emu::pending_len`]）；
+    /// `None` 表示那段序列超过 64 KB，不知道多长。
     /// 快照反映的是这些字节**之前**的状态，所以后续输出要从 `fed - pending` 开始发。
-    pub pending: usize,
+    pub pending: Option<usize>,
 }
 
 /// 序列化仿真器的当前状态。

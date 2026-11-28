@@ -40,6 +40,83 @@ pub fn truncate_str(s: &str, max: usize) -> &str {
     s.get(..end).unwrap_or_default()
 }
 
+/// 控制端的配色。主机要靠它回答程序的颜色查询（OSC 10/11/12/4），
+/// vim、Claude Code 用 OSC 11 判断深色还是浅色背景。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    /// 默认前景色。
+    pub fg: [u8; 3],
+    /// 默认背景色。
+    pub bg: [u8; 3],
+    /// 光标色。
+    pub cursor: [u8; 3],
+    /// 16 色调色板（0..7 普通色，8..15 亮色）。
+    pub palette: [[u8; 3]; 16],
+}
+
+impl Default for Theme {
+    /// 深色主题（xterm 风格的 16 色）。
+    fn default() -> Self {
+        Self {
+            fg: [0xd4, 0xd4, 0xd4],
+            bg: [0x1e, 0x1e, 0x1e],
+            cursor: [0xd4, 0xd4, 0xd4],
+            palette: [
+                [0x00, 0x00, 0x00],
+                [0xcd, 0x31, 0x31],
+                [0x0d, 0xbc, 0x79],
+                [0xe5, 0xe5, 0x10],
+                [0x24, 0x72, 0xc8],
+                [0xbc, 0x3f, 0xbc],
+                [0x11, 0xa8, 0xcd],
+                [0xe5, 0xe5, 0xe5],
+                [0x66, 0x66, 0x66],
+                [0xf1, 0x4c, 0x4c],
+                [0x23, 0xd1, 0x8b],
+                [0xf5, 0xf5, 0x43],
+                [0x3b, 0x8e, 0xea],
+                [0xd6, 0x70, 0xd6],
+                [0x29, 0xb8, 0xdb],
+                [0xff, 0xff, 0xff],
+            ],
+        }
+    }
+}
+
+/// 一个字符格的像素大小（主机回答 `CSI 14 t` 用）；0 表示未知。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CellSize {
+    /// 宽（像素）。
+    pub width: u16,
+    /// 高（像素）。
+    pub height: u16,
+}
+
+fn put_theme(w: &mut Writer, t: &Theme) {
+    for c in [&t.fg, &t.bg, &t.cursor]
+        .into_iter()
+        .chain(t.palette.iter())
+    {
+        w.bytes(c);
+    }
+}
+
+fn get_theme(r: &mut Reader<'_>) -> Result<Theme, Error> {
+    fn rgb(r: &mut Reader<'_>) -> Result<[u8; 3], Error> {
+        Ok([r.u8()?, r.u8()?, r.u8()?])
+    }
+    let mut t = Theme {
+        fg: rgb(r)?,
+        bg: rgb(r)?,
+        cursor: rgb(r)?,
+        palette: [[0; 3]; 16],
+    };
+    for slot in &mut t.palette {
+        *slot = rgb(r)?;
+    }
+    Ok(t)
+}
+
 /// `Sessions` 列表里的一项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -64,6 +141,10 @@ pub enum TermMsg {
         cols: u16,
         /// 行数。
         rows: u16,
+        /// 格子的像素大小。
+        cell: CellSize,
+        /// 控制端的配色。
+        theme: Theme,
     },
     /// 控制端：重新接入已有的会话。
     Attach {
@@ -75,6 +156,10 @@ pub enum TermMsg {
         rows: u16,
         /// 控制端已经收到的输出序号（下一个想要的字节）；没有则为 `None`。
         have: Option<u64>,
+        /// 格子的像素大小。
+        cell: CellSize,
+        /// 控制端的配色。
+        theme: Theme,
     },
     /// 控制端：列出会话。
     List,
@@ -124,6 +209,19 @@ pub enum TermMsg {
         cols: u16,
         /// 行数。
         rows: u16,
+        /// 格子的像素大小。
+        cell: CellSize,
+    },
+    /// 控制端：换了配色。
+    SetTheme {
+        /// 新配色。
+        theme: Theme,
+    },
+    /// 控制端：确认已经收到的输出（下一个想要的序号）。每收到 64 KB 或每 50 毫秒（有新数据时）发一次。
+    /// 主机用它算积压：已发出的字节数减去最近一次 `at`，而不是看写入是否返回。
+    Ack {
+        /// 下一个想要的输出序号。
+        at: u64,
     },
     /// 控制端：结束会话（杀掉整个进程树）。
     Close,
@@ -140,6 +238,8 @@ const T_LIST: u8 = 3;
 const T_INPUT: u8 = 4;
 const T_RESIZE: u8 = 5;
 const T_CLOSE: u8 = 6;
+const T_SET_THEME: u8 = 7;
+const T_ACK: u8 = 8;
 const T_OPENED: u8 = 0x10;
 const T_SNAPSHOT: u8 = 0x11;
 const T_OUTPUT: u8 = 0x12;
@@ -176,6 +276,8 @@ impl TermMsg {
             TermMsg::Exit { .. } => "Exit",
             TermMsg::Input { .. } => "Input",
             TermMsg::Resize { .. } => "Resize",
+            TermMsg::SetTheme { .. } => "SetTheme",
+            TermMsg::Ack { .. } => "Ack",
             TermMsg::Close => "Close",
             TermMsg::Refused { .. } => "Refused",
         }
@@ -185,18 +287,32 @@ impl TermMsg {
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut w = Writer::new();
         match self {
-            TermMsg::Open { cols, rows } => {
+            TermMsg::Open {
+                cols,
+                rows,
+                cell,
+                theme,
+            } => {
                 check_dim(*cols, *rows)?;
-                w.u8(T_OPEN).u16(*cols).u16(*rows);
+                w.u8(T_OPEN)
+                    .u16(*cols)
+                    .u16(*rows)
+                    .u16(cell.width)
+                    .u16(cell.height);
+                put_theme(&mut w, theme);
             }
             TermMsg::Attach {
                 id,
                 cols,
                 rows,
                 have,
+                cell,
+                theme,
             } => {
                 check_dim(*cols, *rows)?;
                 w.u8(T_ATTACH).u32(*id).u16(*cols).u16(*rows);
+                w.u16(cell.width).u16(cell.height);
+                put_theme(&mut w, theme);
                 match have {
                     Some(h) => w.u8(1).u64(*h),
                     None => w.u8(0),
@@ -246,9 +362,20 @@ impl TermMsg {
                 check_len(bytes.len(), MAX_INPUT)?;
                 w.u8(T_INPUT).bytes(bytes);
             }
-            TermMsg::Resize { cols, rows } => {
+            TermMsg::Resize { cols, rows, cell } => {
                 check_dim(*cols, *rows)?;
-                w.u8(T_RESIZE).u16(*cols).u16(*rows);
+                w.u8(T_RESIZE)
+                    .u16(*cols)
+                    .u16(*rows)
+                    .u16(cell.width)
+                    .u16(cell.height);
+            }
+            TermMsg::SetTheme { theme } => {
+                w.u8(T_SET_THEME);
+                put_theme(&mut w, theme);
+            }
+            TermMsg::Ack { at } => {
+                w.u8(T_ACK).u64(*at);
             }
             TermMsg::Close => {
                 w.u8(T_CLOSE);
@@ -268,12 +395,26 @@ impl TermMsg {
             T_OPEN => {
                 let (cols, rows) = (r.u16()?, r.u16()?);
                 check_dim(cols, rows)?;
-                TermMsg::Open { cols, rows }
+                let cell = CellSize {
+                    width: r.u16()?,
+                    height: r.u16()?,
+                };
+                TermMsg::Open {
+                    cols,
+                    rows,
+                    cell,
+                    theme: get_theme(&mut r)?,
+                }
             }
             T_ATTACH => {
                 let id = r.u32()?;
                 let (cols, rows) = (r.u16()?, r.u16()?);
                 check_dim(cols, rows)?;
+                let cell = CellSize {
+                    width: r.u16()?,
+                    height: r.u16()?,
+                };
+                let theme = get_theme(&mut r)?;
                 let have = match r.u8()? {
                     0 => None,
                     1 => Some(r.u64()?),
@@ -284,6 +425,8 @@ impl TermMsg {
                     cols,
                     rows,
                     have,
+                    cell,
+                    theme,
                 }
             }
             T_LIST => TermMsg::List,
@@ -349,8 +492,19 @@ impl TermMsg {
             T_RESIZE => {
                 let (cols, rows) = (r.u16()?, r.u16()?);
                 check_dim(cols, rows)?;
-                TermMsg::Resize { cols, rows }
+                TermMsg::Resize {
+                    cols,
+                    rows,
+                    cell: CellSize {
+                        width: r.u16()?,
+                        height: r.u16()?,
+                    },
+                }
             }
+            T_SET_THEME => TermMsg::SetTheme {
+                theme: get_theme(&mut r)?,
+            },
+            T_ACK => TermMsg::Ack { at: r.u64()? },
             T_CLOSE => TermMsg::Close,
             T_REFUSED => TermMsg::Refused {
                 reason: r.string16(MAX_REASON_LEN)?,
@@ -431,35 +585,89 @@ mod tests {
         TermMsg::decode(&msg.encode().unwrap()).unwrap()
     }
 
+    /// 好认的配色：fg 1,2,3；bg 4,5,6；光标 7,8,9；调色板第 i 项是 (i, i, i)。
+    fn theme() -> Theme {
+        let mut palette = [[0u8; 3]; 16];
+        for (i, p) in palette.iter_mut().enumerate() {
+            let v = u8::try_from(i).unwrap();
+            *p = [v, v, v];
+        }
+        Theme {
+            fg: [1, 2, 3],
+            bg: [4, 5, 6],
+            cursor: [7, 8, 9],
+            palette,
+        }
+    }
+
+    fn theme_bytes() -> Vec<u8> {
+        let mut v = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
+        for i in 0..16u8 {
+            v.extend([i, i, i]);
+        }
+        v
+    }
+
+    const CELL: CellSize = CellSize {
+        width: 9,
+        height: 18,
+    };
+
+    fn open(cols: u16, rows: u16) -> TermMsg {
+        TermMsg::Open {
+            cols,
+            rows,
+            cell: CELL,
+            theme: theme(),
+        }
+    }
+
+    fn resize(cols: u16, rows: u16) -> TermMsg {
+        TermMsg::Resize {
+            cols,
+            rows,
+            cell: CELL,
+        }
+    }
+
+    fn attach(id: u32, cols: u16, rows: u16, have: Option<u64>) -> TermMsg {
+        TermMsg::Attach {
+            id,
+            cols,
+            rows,
+            have,
+            cell: CELL,
+            theme: theme(),
+        }
+    }
+
     #[test]
     fn golden_bytes() {
+        let join = |parts: &[&[u8]]| parts.concat();
+        let cell = [0u8, 9, 0, 18];
+        let th = theme_bytes();
         let cases: Vec<(TermMsg, Vec<u8>)> = vec![
             (
-                TermMsg::Open {
-                    cols: 100,
-                    rows: 30,
-                },
-                vec![0x01, 0x00, 0x64, 0x00, 0x1e],
+                open(100, 30),
+                join(&[&[0x01, 0x00, 0x64, 0x00, 0x1e], &cell, &th]),
             ),
             (
-                TermMsg::Attach {
-                    id: 7,
-                    cols: 80,
-                    rows: 24,
-                    have: Some(0x0102_0304_0506_0708),
-                },
-                vec![
-                    0x02, 0, 0, 0, 7, 0x00, 0x50, 0x00, 0x18, 1, 1, 2, 3, 4, 5, 6, 7, 8,
-                ],
+                attach(7, 80, 24, Some(0x0102_0304_0506_0708)),
+                join(&[
+                    &[0x02, 0, 0, 0, 7, 0x00, 0x50, 0x00, 0x18],
+                    &cell,
+                    &th,
+                    &[1, 1, 2, 3, 4, 5, 6, 7, 8],
+                ]),
             ),
             (
-                TermMsg::Attach {
-                    id: 1,
-                    cols: 80,
-                    rows: 24,
-                    have: None,
-                },
-                vec![0x02, 0, 0, 0, 1, 0x00, 0x50, 0x00, 0x18, 0],
+                attach(1, 80, 24, None),
+                join(&[
+                    &[0x02, 0, 0, 0, 1, 0x00, 0x50, 0x00, 0x18],
+                    &cell,
+                    &th,
+                    &[0],
+                ]),
             ),
             (TermMsg::List, vec![0x03]),
             (
@@ -510,11 +718,13 @@ mod tests {
             (TermMsg::Exit { code: 2 }, vec![0x14, 0, 0, 0, 2]),
             (TermMsg::Input { bytes: vec![0x03] }, vec![0x04, 0x03]),
             (
-                TermMsg::Resize {
-                    cols: 200,
-                    rows: 50,
-                },
-                vec![0x05, 0x00, 0xc8, 0x00, 0x32],
+                resize(200, 50),
+                join(&[&[0x05, 0x00, 0xc8, 0x00, 0x32], &cell]),
+            ),
+            (TermMsg::SetTheme { theme: theme() }, join(&[&[0x07], &th])),
+            (
+                TermMsg::Ack { at: 0x0102 },
+                vec![0x08, 0, 0, 0, 0, 0, 0, 1, 2],
             ),
             (TermMsg::Close, vec![0x06]),
             (
@@ -533,6 +743,19 @@ mod tests {
     }
 
     #[test]
+    fn default_theme_is_dark() {
+        let t = Theme::default();
+        assert!(t.bg.iter().all(|c| *c < 0x40) && t.fg.iter().all(|c| *c > 0xc0));
+        assert_eq!(
+            CellSize::default(),
+            CellSize {
+                width: 0,
+                height: 0
+            }
+        );
+    }
+
+    #[test]
     fn framing_golden() {
         let framed = TermMsg::Close.frame().unwrap();
         assert_eq!(framed, vec![0, 0, 0, 1, 6]);
@@ -541,13 +764,8 @@ mod tests {
     #[test]
     fn names_are_distinct() {
         let all = [
-            TermMsg::Open { cols: 1, rows: 1 },
-            TermMsg::Attach {
-                id: 0,
-                cols: 1,
-                rows: 1,
-                have: None,
-            },
+            open(1, 1),
+            attach(0, 1, 1, None),
             TermMsg::List,
             TermMsg::Opened {
                 id: 0,
@@ -566,7 +784,9 @@ mod tests {
             TermMsg::Sessions { list: vec![] },
             TermMsg::Exit { code: 0 },
             TermMsg::Input { bytes: vec![] },
-            TermMsg::Resize { cols: 1, rows: 1 },
+            resize(1, 1),
+            TermMsg::SetTheme { theme: theme() },
+            TermMsg::Ack { at: 0 },
             TermMsg::Close,
             TermMsg::Refused {
                 reason: String::new(),
@@ -584,34 +804,23 @@ mod tests {
     #[test]
     fn dimension_bounds() {
         for (c, r) in [(0, 10), (10, 0), (1001, 10), (10, 1001)] {
-            assert!(TermMsg::Open { cols: c, rows: r }.encode().is_err());
-            assert!(TermMsg::Resize { cols: c, rows: r }.encode().is_err());
-            assert!(TermMsg::Attach {
-                id: 1,
-                cols: c,
-                rows: r,
-                have: None
+            assert!(open(c, r).encode().is_err());
+            assert!(resize(c, r).encode().is_err());
+            assert!(attach(1, c, r, None).encode().is_err());
+            // 解码也拒绝：把合法消息里的宽高改掉。
+            for good in [open(80, 24), resize(80, 24), attach(1, 80, 24, None)] {
+                let mut raw = good.encode().unwrap();
+                let at = if matches!(good, TermMsg::Attach { .. }) {
+                    5
+                } else {
+                    1
+                };
+                raw[at..at + 2].copy_from_slice(&c.to_be_bytes());
+                raw[at + 2..at + 4].copy_from_slice(&r.to_be_bytes());
+                assert!(TermMsg::decode(&raw).is_err());
             }
-            .encode()
-            .is_err());
-            let mut raw = vec![T_OPEN];
-            raw.extend_from_slice(&c.to_be_bytes());
-            raw.extend_from_slice(&r.to_be_bytes());
-            assert!(TermMsg::decode(&raw).is_err());
-            raw[0] = T_RESIZE;
-            assert!(TermMsg::decode(&raw).is_err());
-            let mut att = vec![T_ATTACH, 0, 0, 0, 1];
-            att.extend_from_slice(&c.to_be_bytes());
-            att.extend_from_slice(&r.to_be_bytes());
-            att.push(0);
-            assert!(TermMsg::decode(&att).is_err());
         }
-        assert!(TermMsg::Open {
-            cols: 1000,
-            rows: 1
-        }
-        .encode()
-        .is_ok());
+        assert!(open(1000, 1).encode().is_ok());
     }
 
     #[test]
@@ -672,8 +881,7 @@ mod tests {
     fn strings_are_cut_at_char_boundaries() {
         // 每个字符 3 字节：200 字节上限只能放 66 个字符（198 字节）。
         let reason: String = "错".repeat(100);
-        let msg = TermMsg::Refused { reason };
-        let back = rt(&msg);
+        let back = rt(&TermMsg::Refused { reason });
         let reason = if let TermMsg::Refused { reason } = back {
             reason
         } else {
@@ -697,10 +905,9 @@ mod tests {
             vec![]
         };
         assert_eq!(list[0].title.len(), 255);
-        let long_shell = "/".repeat(500);
         let shell = if let TermMsg::Opened { shell, .. } = rt(&TermMsg::Opened {
             id: 1,
-            shell: long_shell,
+            shell: "/".repeat(500),
             start: 0,
         }) {
             shell
@@ -718,7 +925,6 @@ mod tests {
             TermMsg::decode(&raw),
             Err(Error::StringTooLong { .. })
         ));
-        // 不是 UTF-8。
         assert_eq!(
             TermMsg::decode(&[T_REFUSED, 0, 1, 0xff]),
             Err(Error::BadUtf8)
@@ -750,7 +956,6 @@ mod tests {
             TermMsg::decode(&[T_SESSIONS, 9]),
             Err(Error::TooManyItems { .. })
         ));
-        // 声称有 1 项但没有内容。
         assert!(matches!(
             TermMsg::decode(&[T_SESSIONS, 1]),
             Err(Error::Truncated { .. })
@@ -768,32 +973,32 @@ mod tests {
         assert_eq!(TermMsg::decode(&[0]), Err(Error::UnknownMessage(0)));
         assert_eq!(TermMsg::decode(&[0x7f]), Err(Error::UnknownMessage(0x7f)));
         assert_eq!(TermMsg::decode(&[0xff]), Err(Error::UnknownMessage(0xff)));
-        // 多余字节。
         assert_eq!(TermMsg::decode(&[T_LIST, 0]), Err(Error::TrailingBytes(1)));
         assert_eq!(TermMsg::decode(&[T_CLOSE, 0]), Err(Error::TrailingBytes(1)));
-        // 截断。
-        let full = TermMsg::Attach {
-            id: 9,
-            cols: 80,
-            rows: 24,
-            have: Some(5),
+        // 每条消息的每个截断位置都是错误。
+        for msg in [
+            attach(9, 80, 24, Some(5)),
+            open(80, 24),
+            resize(80, 24),
+            TermMsg::SetTheme { theme: theme() },
+            TermMsg::Ack { at: 1 },
+        ] {
+            let full = msg.encode().unwrap();
+            for n in 0..full.len() {
+                assert!(
+                    TermMsg::decode(&full[..n]).is_err(),
+                    "{} 截到 {n} 字节",
+                    msg.name()
+                );
+            }
         }
-        .encode()
-        .unwrap();
-        for n in 0..full.len() {
-            assert!(TermMsg::decode(&full[..n]).is_err(), "截到 {n} 字节");
-        }
-        // Attach 的 have 标志只能是 0 或 1。
-        let mut bad = full.clone();
-        bad[9] = 2;
+        // Attach 的 have 标志只能是 0 或 1（在配色之后）。
+        let mut bad = attach(9, 80, 24, Some(5)).encode().unwrap();
+        let flag = 1 + 4 + 4 + 4 + 57;
+        bad[flag] = 2;
         assert!(TermMsg::decode(&bad).is_err());
-        // 对每个标签字节、每种短长度都不 panic。
         for tag in 0..=255u8 {
-            for tail in [
-                &[][..],
-                &[0],
-                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            ] {
+            for tail in [&[][..], &[0], &[0u8; 80]] {
                 let mut raw = vec![tag];
                 raw.extend_from_slice(tail);
                 let _ = TermMsg::decode(&raw);
@@ -804,31 +1009,26 @@ mod tests {
     #[test]
     fn deframer_handles_split_and_batched_input() {
         let msgs = vec![
-            TermMsg::Open {
-                cols: 100,
-                rows: 30,
-            },
+            open(100, 30),
             TermMsg::Input {
                 bytes: b"ls\r".to_vec(),
             },
+            TermMsg::Ack { at: 3 },
             TermMsg::Close,
         ];
         let mut wire = Vec::new();
         for m in &msgs {
             wire.extend(m.frame().unwrap());
         }
-        // 一次给完。
         let mut d = Deframer::new();
         assert_eq!(d.push(&wire).unwrap(), msgs);
         assert_eq!(d.buffered(), 0);
-        // 一次给一个字节。
         let mut d = Deframer::default();
         let mut got = Vec::new();
         for b in &wire {
             got.extend(d.push(std::slice::from_ref(b)).unwrap());
         }
         assert_eq!(got, msgs);
-        // 半条消息留在缓冲里。
         let mut d = Deframer::new();
         assert!(d.push(&wire[..3]).unwrap().is_empty());
         assert_eq!(d.buffered(), 3);
@@ -847,7 +1047,6 @@ mod tests {
             d.push(&[0, 0, 0, 1, 0xee]),
             Err(Error::UnknownMessage(0xee))
         );
-        // 帧太大时 frame() 也报错。
         let huge = TermMsg::Snapshot {
             at: 0,
             skipped_lines: 0,

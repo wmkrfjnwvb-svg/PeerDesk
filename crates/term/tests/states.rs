@@ -361,7 +361,7 @@ fn pending_bytes_are_reported_for_unfinished_sequences() {
         e.feed(bytes);
         assert_eq!(
             e.pending_len(),
-            *want,
+            Some(*want),
             "{:?}",
             String::from_utf8_lossy(bytes)
         );
@@ -370,14 +370,31 @@ fn pending_bytes_are_reported_for_unfinished_sequences() {
         for b in *bytes {
             e2.feed(std::slice::from_ref(b));
         }
-        assert_eq!(e2.pending_len(), *want, "逐字节 {bytes:?}");
+        assert_eq!(e2.pending_len(), Some(*want), "逐字节 {bytes:?}");
         assert_eq!(e2.fed(), u64::try_from(bytes.len()).unwrap());
     }
-    // 太长的 OSC：放弃跟踪，当作已经结束。
+    // 太长的 OSC（大段 OSC 52、内嵌图片）：不知道多长，返回 None；结束时记下位置。
     let mut e = new_emu();
-    e.feed(b"\x1b]2;");
+    e.feed(b"abc\x1b]52;c;");
+    assert_eq!(e.pending_len(), Some(7));
     e.feed(&vec![b'a'; 70_000]);
-    assert_eq!(e.pending_len(), 0);
+    assert_eq!(e.pending_len(), None);
+    let snap = snapshot(&mut e, &SnapshotOptions::default());
+    assert_eq!(snap.pending, None);
+    assert_eq!(e.take_overlong_end(), None, "还没结束");
+    e.feed(b"more");
+    assert_eq!(e.pending_len(), None);
+    let before = e.fed();
+    e.feed(b"\x07tail");
+    assert_eq!(e.pending_len(), Some(0));
+    assert_eq!(e.take_overlong_end(), Some(before + 1));
+    assert_eq!(e.take_overlong_end(), None, "只取一次");
+    // 结束位置在一个块的中间时也对。
+    let mut e = new_emu();
+    e.feed(b"\x1b]1337;File=");
+    e.feed(&vec![b'x'; 100_000]);
+    e.feed(b"\x1b\\ok");
+    assert_eq!(e.take_overlong_end(), Some(12 + 100_000 + 2));
 }
 
 /// 快照 + 没结束的尾巴：在每个字节处切断一段混合了各种序列的输出。
@@ -389,9 +406,9 @@ fn cut_at_every_byte_of_a_mixed_stream() {
     for cut in 0..=stream.len() {
         let mut a = new_emu();
         a.feed(&stream[..cut]);
-        let pending = a.pending_len();
+        let pending = a.pending_len().unwrap();
         let snap = snapshot(&mut a, &SnapshotOptions::default());
-        assert_eq!(snap.pending, pending);
+        assert_eq!(snap.pending, Some(pending));
         let mut b = new_emu();
         b.feed(&snap.bytes);
         if let Some(d) = diff(&mut a, &mut b) {
@@ -497,4 +514,47 @@ fn the_oracle_reports_every_kind_of_difference() {
     assert!(diff(&mut base(a, COLS), &mut base(b, COLS))
         .unwrap()
         .contains("备用屏"));
+}
+
+#[test]
+fn host_emulator_answers_queries_with_the_controllers_theme() {
+    use peerdesk_term::proto::{CellSize, Theme};
+    let mut e = new_emu();
+    // 默认深色主题：OSC 11 问背景色。
+    e.feed(b"\x1b]11;?\x07");
+    assert_eq!(e.take_replies(), b"\x1b]11;rgb:1e1e/1e1e/1e1e\x07");
+    let mut palette = Theme::default().palette;
+    palette[1] = [0xaa, 0xbb, 0xcc];
+    let theme = Theme {
+        bg: [0xff, 0xff, 0xf0],
+        fg: [0x10, 0x20, 0x30],
+        cursor: [1, 2, 3],
+        palette,
+    };
+    e.set_theme(theme);
+    e.feed(
+        b"\x1b]11;?\x1b\\\x1b]10;?\x07\x1b]12;?\x07\x1b]4;1;?\x07\x1b]4;21;?\x07\x1b]4;244;?\x07",
+    );
+    let r = String::from_utf8(e.take_replies()).unwrap();
+    assert!(r.contains("\x1b]11;rgb:ffff/ffff/f0f0\x1b\\"), "{r:?}");
+    assert!(r.contains("\x1b]10;rgb:1010/2020/3030\x07"), "{r:?}");
+    assert!(r.contains("\x1b]12;rgb:0101/0202/0303\x07"), "{r:?}");
+    assert!(r.contains("\x1b]4;1;rgb:aaaa/bbbb/cccc\x07"), "{r:?}");
+    assert!(r.contains("\x1b]4;21;rgb:0000/0000/ffff\x07"), "{r:?}");
+    assert!(r.contains("\x1b]4;244;rgb:8080/8080/8080\x07"), "{r:?}");
+    // 程序自己设过的颜色优先。
+    e.feed(b"\x1b]11;rgb:12/34/56\x07\x1b]11;?\x07");
+    assert_eq!(e.take_replies(), b"\x1b]11;rgb:1212/3434/5656\x07");
+    // 像素尺寸：CSI 14 t；字符尺寸：CSI 18 t。
+    e.set_cell_size(CellSize {
+        width: 9,
+        height: 18,
+    });
+    e.feed(b"\x1b[14t\x1b[18t");
+    assert_eq!(e.take_replies(), b"\x1b[4;216;360t\x1b[8;12;40t");
+    // 查询太多时有上限，不会无限攒。
+    for _ in 0..200 {
+        e.feed(b"\x1b]11;?\x07");
+    }
+    assert!(e.take_replies().len() < 64 * 1024);
 }

@@ -114,7 +114,7 @@ fn cut_anywhere_round_trips_and_continues() {
         for (n, cut) in cuts.iter().enumerate() {
             a.feed(&data[fed..*cut]);
             fed = *cut;
-            let pending = a.pending_len();
+            let pending = a.pending_len().unwrap();
             let mut b = restore(&mut a);
             if let Some(d) = diff(&mut a, &mut b) {
                 panic!("{name} 在 {cut} 字节处切断（未结束 {pending} 字节）：{d}");

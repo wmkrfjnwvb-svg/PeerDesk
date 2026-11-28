@@ -20,10 +20,12 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use alacritty_terminal::event::{Event, EventListener};
+use crate::proto::{CellSize, Theme};
+
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Osc52, Term};
-use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+use alacritty_terminal::vte::ansi::{Processor, Rgb, StdSyncHandler};
 use alacritty_terminal::vte::{Params, Parser, Perform};
 
 /// 默认的 scrollback 行数（和设计文档一致）。
@@ -55,11 +57,47 @@ impl Dimensions for Size {
 struct Shared {
     bells: u64,
     replies: Vec<u8>,
+    theme: Theme,
+    cell: CellSize,
+    cols: u16,
+    rows: u16,
+    /// 程序问颜色（OSC 10/11/12/4 的 `?`）：先攒着，喂完这批字节后用仿真器当前的调色板回答。
+    color_requests: Vec<(usize, ColorFormatter)>,
+}
+
+/// 把颜色格式化成回复的函数（alacritty 给的）。
+#[derive(Clone)]
+struct ColorFormatter(Arc<dyn Fn(Rgb) -> String + Sync + Send + 'static>);
+
+impl std::fmt::Debug for ColorFormatter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ColorFormatter")
+    }
 }
 
 /// 仿真器事件监听器：记响铃次数和仿真器要写回 PTY 的回复。
 #[derive(Debug, Clone, Default)]
 pub struct Listener(Arc<Mutex<Shared>>);
+
+impl Shared {
+    fn reply(&mut self, bytes: &[u8]) {
+        if self.replies.len().saturating_add(bytes.len()) <= MAX_REPLIES {
+            self.replies.extend_from_slice(bytes);
+        }
+    }
+}
+
+/// xterm 的 256 色表里第 `index`（16..=255）项。
+fn xterm_256(index: usize) -> [u8; 3] {
+    let level = |v: usize| u8::try_from(if v == 0 { 0 } else { 55 + 40 * v }).unwrap_or(255);
+    if index >= 232 {
+        let g = u8::try_from(8 + 10 * (index - 232)).unwrap_or(255);
+        [g, g, g]
+    } else {
+        let n = index.saturating_sub(16);
+        [level(n / 36), level((n / 6) % 6), level(n % 6)]
+    }
+}
 
 impl Listener {
     fn with<R>(&self, f: impl FnOnce(&mut Shared) -> R) -> R {
@@ -73,20 +111,29 @@ impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         match event {
             Event::Bell => self.with(|s| s.bells = s.bells.saturating_add(1)),
-            Event::PtyWrite(text) => self.with(|s| {
-                if s.replies.len().saturating_add(text.len()) <= MAX_REPLIES {
-                    s.replies.extend_from_slice(text.as_bytes());
+            Event::PtyWrite(text) => self.with(|s| s.reply(text.as_bytes())),
+            Event::ColorRequest(index, format) => self.with(|s| {
+                if s.color_requests.len() < 64 {
+                    s.color_requests.push((index, ColorFormatter(format)));
                 }
             }),
-            // 剪贴板（OSC 52 已在配置里关闭）、颜色查询、窗口像素尺寸查询由控制端自己处理，
-            // 主机侧不回答，免得同一个问题被两个仿真器各答一次。
+            Event::TextAreaSizeRequest(format) => self.with(|s| {
+                let text = format(WindowSize {
+                    num_lines: s.rows,
+                    num_cols: s.cols,
+                    cell_width: s.cell.width,
+                    cell_height: s.cell.height,
+                });
+                s.reply(text.as_bytes());
+            }),
+            // 回复只由主机侧的仿真器给（控制端的仿真器丢弃自己的回复）：控制端断开时程序的查询
+            // 也有人答，不多一次往返，将来多人观看时也只有一份回答。剪贴板（OSC 52）已在配置里关闭，
+            // 由控制端从原始字节流里自己处理。
             Event::Title(_)
             | Event::ResetTitle
             | Event::MouseCursorDirty
             | Event::ClipboardStore(..)
             | Event::ClipboardLoad(..)
-            | Event::ColorRequest(..)
-            | Event::TextAreaSizeRequest(..)
             | Event::CursorBlinkingChange
             | Event::Wakeup
             | Event::Exit
@@ -208,6 +255,10 @@ struct Pending {
     /// 最近喂入的最多 3 个字节，用来判断末尾是不是半个 UTF-8 字符。
     recent: [u8; 3],
     recent_len: usize,
+    /// 当前这一段超过了 [`MAX_PENDING`]：不知道还要多久才结束。
+    overlong: bool,
+    /// 上一段超长序列结束时的位置（喂入的总字节数）；被取走后清空。
+    overlong_end: Option<u64>,
 }
 
 impl Pending {
@@ -217,10 +268,13 @@ impl Pending {
             len: 0,
             recent: [0; 3],
             recent_len: 0,
+            overlong: false,
+            overlong_end: None,
         }
     }
 
-    fn step(&mut self, b: u8) {
+    /// `end` 是处理完这个字节后，喂入的总字节数。
+    fn step(&mut self, b: u8, end: u64) {
         const CAN: u8 = 0x18;
         const SUB: u8 = 0x1a;
         const ESC: u8 = 0x1b;
@@ -256,13 +310,22 @@ impl Pending {
                 Scan::Str | Scan::Ground => self.state,
             };
         }
-        if self.state == Scan::Ground || self.len > MAX_PENDING {
-            self.state = Scan::Ground;
+        if self.len > MAX_PENDING {
+            // 太长（比如大段 OSC 52、内嵌图片）：不再计数，也不假装它已经结束；
+            // 结束时记下位置，让主机知道从哪里重新发。
+            self.overlong = true;
+            self.len = MAX_PENDING + 1;
+        }
+        if self.state == Scan::Ground {
+            if self.overlong {
+                self.overlong_end = Some(end);
+            }
+            self.overlong = false;
             self.len = 0;
         }
     }
 
-    fn feed(&mut self, bytes: &[u8]) {
+    fn feed(&mut self, bytes: &[u8], base: u64) {
         let mut rest = bytes;
         while !rest.is_empty() {
             if self.state == Scan::Ground {
@@ -278,8 +341,9 @@ impl Pending {
                 }
             } else {
                 let (head, tail) = rest.split_first().map_or((0, &[][..]), |(h, t)| (*h, t));
-                self.step(head);
                 rest = tail;
+                let end = base.saturating_add(u64::try_from(bytes.len() - rest.len()).unwrap_or(0));
+                self.step(head, end);
             }
         }
         // 记下最后 3 个字节。
@@ -304,9 +368,10 @@ impl Pending {
     }
 
     /// 末尾没结束的字节数：没结束的转义序列，或半个 UTF-8 字符。
-    fn len(&self) -> usize {
+    /// 没结束的序列已经超过上限时返回 `None`（不知道多长）。
+    fn len(&self) -> Option<usize> {
         if self.state != Scan::Ground {
-            return self.len;
+            return if self.overlong { None } else { Some(self.len) };
         }
         let recent = self.recent.get(..self.recent_len).unwrap_or_default();
         for k in 1..=recent.len().min(3) {
@@ -321,10 +386,10 @@ impl Pending {
                 .get(1..)
                 .is_some_and(|r| r.iter().all(|b| (0x80..=0xbf).contains(b)));
             if need > k && rest_ok {
-                return k;
+                return Some(k);
             }
         }
-        0
+        Some(0)
     }
 }
 
@@ -371,6 +436,11 @@ impl Emu {
         let cols = usize::from(cols.max(1));
         let rows = usize::from(rows.max(1));
         let listener = Listener::default();
+        listener.with(|s| {
+            s.theme = Theme::default();
+            s.cols = u16::try_from(cols).unwrap_or(u16::MAX);
+            s.rows = u16::try_from(rows).unwrap_or(u16::MAX);
+        });
         let term = Term::new(term_config(history), &Size { cols, rows }, listener.clone());
         Self {
             term,
@@ -395,7 +465,8 @@ impl Emu {
     pub fn feed(&mut self, bytes: &[u8]) {
         self.tracker.advance(&mut self.region, bytes);
         self.processor.advance(&mut self.term, bytes);
-        self.pending.feed(bytes);
+        self.answer_color_requests();
+        self.pending.feed(bytes, self.fed);
         self.fed = self
             .fed
             .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
@@ -412,8 +483,52 @@ impl Emu {
     /// 屏幕状态只反映这些字节**之前**的内容。快照的 `at` 要设成 `fed() - pending_len()`，
     /// 后续输出从这里重新发。
     #[must_use]
-    pub fn pending_len(&self) -> usize {
+    ///
+    /// 没结束的序列超过 64 KB（大段 OSC 52 剪贴板、iTerm2 内嵌图片）时返回 `None`：不知道它多长，
+    /// 调用者等它结束（[`Emu::take_overlong_end`]），等不到就只能从它结束之后重新发。
+    pub fn pending_len(&self) -> Option<usize> {
         self.pending.len()
+    }
+
+    /// 取走“上一段超长序列结束的位置”（喂入的总字节数）；没有则为 `None`。
+    pub fn take_overlong_end(&mut self) -> Option<u64> {
+        self.pending.overlong_end.take()
+    }
+
+    /// 设置控制端的配色（用来回答程序的颜色查询）。
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.listener.with(|s| s.theme = theme);
+    }
+
+    /// 设置字符格的像素大小（用来回答 `CSI 14 t`）。
+    pub fn set_cell_size(&mut self, cell: CellSize) {
+        self.listener.with(|s| s.cell = cell);
+    }
+
+    /// 回答攒着的颜色查询：仿真器里程序自己设过的颜色优先，其次是控制端的配色。
+    fn answer_color_requests(&mut self) {
+        let requests = self
+            .listener
+            .with(|s| std::mem::take(&mut s.color_requests));
+        for (index, format) in requests {
+            let rgb = self.term.colors()[index].unwrap_or_else(|| {
+                let theme = self.listener.with(|s| s.theme);
+                let c = match index {
+                    0..=15 => theme.palette.get(index).copied().unwrap_or(theme.fg),
+                    16..=255 => xterm_256(index),
+                    257 => theme.bg,
+                    258 => theme.cursor,
+                    _ => theme.fg,
+                };
+                Rgb {
+                    r: c[0],
+                    g: c[1],
+                    b: c[2],
+                }
+            });
+            let text = (format.0)(rgb);
+            self.listener.with(|s| s.reply(text.as_bytes()));
+        }
     }
 
     /// 结束同步更新，把攒着的字节处理掉。快照前必须调用；主机侧的读循环也要在
@@ -438,6 +553,10 @@ impl Emu {
         self.term.resize(Size { cols, rows });
         self.cols = cols;
         self.rows = rows;
+        self.listener.with(|s| {
+            s.cols = u16::try_from(cols).unwrap_or(u16::MAX);
+            s.rows = u16::try_from(rows).unwrap_or(u16::MAX);
+        });
         self.region.lines = rows;
         self.region.reset_region();
     }
