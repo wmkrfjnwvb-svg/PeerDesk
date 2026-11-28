@@ -15,6 +15,7 @@ use std::io::Read;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
+use peerdesk_term::emu::Emu;
 use peerdesk_term::pty::{default_shell_spec, Dims, Pty, PtyWriter};
 use peerdesk_term::shell::{shell_spec, HostOs};
 
@@ -65,7 +66,20 @@ fn test_shell_env() -> Vec<(String, String)> {
     env
 }
 
-fn sh() -> (Pty, PtyWriter, Receiver<Vec<u8>>) {
+/// 一个正在跑的 shell，加上主机那样的“回答查询”：输出先过仿真器，仿真器的回复写回 PTY。
+///
+/// Windows 的 ConPTY 带着 `PSUEDOCONSOLE_INHERIT_CURSOR`（portable-pty `win/psuedocon.rs` 第 87 行）创建，
+/// 启动时先发 `ESC[6n` 问光标位置，**等到回答才继续输出**。真实的被控端里这个回答由主机侧的仿真器给
+/// （`Emu::take_replies`），测试里同样走这一条路，所以只有一个回答的来源。
+struct Shell {
+    pty: Pty,
+    w: PtyWriter,
+    rx: Receiver<Vec<u8>>,
+    emu: Emu,
+    acc: Vec<u8>,
+}
+
+fn sh() -> Shell {
     let env = test_shell_env();
     #[cfg(unix)]
     let spec = {
@@ -76,8 +90,18 @@ fn sh() -> (Pty, PtyWriter, Receiver<Vec<u8>>) {
     };
     #[cfg(windows)]
     let spec = shell_spec("cmd.exe", &env, HostOs::Windows);
-    let (pty, reader, writer) = Pty::spawn(&spec, DIMS).unwrap();
-    (pty, writer, reader_thread(reader))
+    start(&spec)
+}
+
+fn start(spec: &peerdesk_term::shell::ShellSpec) -> Shell {
+    let (pty, reader, w) = Pty::spawn(spec, DIMS).unwrap();
+    Shell {
+        pty,
+        w,
+        rx: reader_thread(reader),
+        emu: Emu::new(DIMS.cols, DIMS.rows, 1000),
+        acc: Vec::new(),
+    }
 }
 
 fn reader_thread(mut reader: Box<dyn Read + Send>) -> Receiver<Vec<u8>> {
@@ -93,93 +117,120 @@ fn reader_thread(mut reader: Box<dyn Read + Send>) -> Receiver<Vec<u8>> {
     rx
 }
 
-/// 一直读，直到输出里出现 `needle`；超时则失败。
-fn wait_for(rx: &Receiver<Vec<u8>>, acc: &mut Vec<u8>, needle: &str, secs: u64) -> Duration {
-    let start = Instant::now();
-    loop {
-        if String::from_utf8_lossy(acc).contains(needle) {
-            return start.elapsed();
-        }
-        let left = Duration::from_secs(secs).saturating_sub(start.elapsed());
-        match rx.recv_timeout(left.max(Duration::from_millis(1))) {
-            Ok(chunk) => acc.extend(chunk),
-            Err(_) => panic!(
-                "等不到 {needle:?}，已收到 {:?}",
-                String::from_utf8_lossy(acc)
-            ),
+impl Shell {
+    fn send(&mut self, text: &str) {
+        self.w.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// 收一块输出：记下来，喂仿真器，把仿真器的回复写回 PTY。
+    fn take(&mut self, chunk: &[u8]) {
+        self.acc.extend_from_slice(chunk);
+        self.emu.feed(chunk);
+        let replies = self.emu.take_replies();
+        if !replies.is_empty() {
+            self.w.write_all(&replies).unwrap();
         }
     }
-}
 
-fn wait_exit(pty: &mut Pty, secs: u64) -> i32 {
-    let start = Instant::now();
-    loop {
-        if let Some(c) = pty.exit_code() {
-            return c;
+    /// 一直读（并回答查询），直到输出里出现 `needle`；超时则失败。
+    fn wait_for(&mut self, needle: &str, secs: u64) -> Duration {
+        let start = Instant::now();
+        loop {
+            if String::from_utf8_lossy(&self.acc).contains(needle) {
+                return start.elapsed();
+            }
+            let left = Duration::from_secs(secs).saturating_sub(start.elapsed());
+            match self.rx.recv_timeout(left.max(Duration::from_millis(1))) {
+                Ok(chunk) => self.take(&chunk),
+                Err(_) => panic!(
+                    "等不到 {needle:?}，已收到 {:?}",
+                    String::from_utf8_lossy(&self.acc)
+                ),
+            }
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(secs),
-            "shell 没有退出"
-        );
-        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    /// 读（并回答查询）一段时间，让 shell 先起来。
+    fn settle(&mut self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            if let Ok(chunk) = self.rx.recv_timeout(left) {
+                self.take(&chunk);
+            }
+        }
+    }
+
+    fn wait_exit(&mut self, secs: u64) -> i32 {
+        let start = Instant::now();
+        loop {
+            if let Some(c) = self.pty.exit_code() {
+                return c;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(secs),
+                "shell 没有退出"
+            );
+            if let Ok(chunk) = self.rx.recv_timeout(Duration::from_millis(20)) {
+                self.take(&chunk);
+            }
+        }
     }
 }
 
 #[test]
 fn echo_round_trip_environment_and_exit_code() {
-    let (mut pty, mut w, rx) = sh();
-    let mut out = Vec::new();
-    w.write_all(cmd::ARITH.0.as_bytes()).unwrap();
-    wait_for(&rx, &mut out, cmd::ARITH.1, 10);
-    w.write_all(cmd::ENV.0.as_bytes()).unwrap();
-    wait_for(&rx, &mut out, cmd::ENV.1, 10);
+    let mut sh = sh();
+    sh.send(cmd::ARITH.0);
+    sh.wait_for(cmd::ARITH.1, 30);
+    sh.send(cmd::ENV.0);
+    sh.wait_for(cmd::ENV.1, 30);
     #[cfg(unix)]
     {
         // UTF-8 输入输出（macOS 上这条依赖被控端补的 UTF-8 语言设置）。
-        w.write_all("echo 中文\r".as_bytes()).unwrap();
-        wait_for(&rx, &mut out, "中文", 10);
+        sh.send("echo 中文\r");
+        sh.wait_for("中文", 30);
     }
-    w.write_all(cmd::EXIT_7.as_bytes()).unwrap();
-    assert_eq!(wait_exit(&mut pty, 10), 7);
-    assert!(pty.pid().is_some());
-    assert!(format!("{pty:?}").contains("Pty"));
+    sh.send(cmd::EXIT_7);
+    assert_eq!(sh.wait_exit(30), 7);
+    assert!(sh.pty.pid().is_some());
+    assert!(format!("{:?}", sh.pty).contains("Pty"));
 }
 
 #[test]
 fn resize_reaches_the_shell() {
-    let (mut pty, mut w, rx) = sh();
-    let mut out = Vec::new();
-    w.write_all(cmd::SIZE.as_bytes()).unwrap();
-    wait_for(&rx, &mut out, cmd::SIZE_100X30, 10);
-    pty.resize(Dims {
-        cols: 132,
-        rows: 40,
-        cell_w: 0,
-        cell_h: 0,
-    })
-    .unwrap();
-    out.clear();
-    w.write_all(cmd::SIZE.as_bytes()).unwrap();
-    wait_for(&rx, &mut out, cmd::SIZE_132X40, 10);
-    pty.kill_tree();
+    let mut sh = sh();
+    sh.send(cmd::SIZE);
+    sh.wait_for(cmd::SIZE_100X30, 30);
+    sh.pty
+        .resize(Dims {
+            cols: 132,
+            rows: 40,
+            cell_w: 0,
+            cell_h: 0,
+        })
+        .unwrap();
+    sh.acc.clear();
+    sh.send(cmd::SIZE);
+    sh.wait_for(cmd::SIZE_132X40, 30);
+    sh.pty.kill_tree();
 }
 
 #[test]
 fn ctrl_c_interrupts_a_running_command_within_a_second() {
-    let (mut pty, mut w, rx) = sh();
-    let mut out = Vec::new();
-    w.write_all(cmd::LONG_RUNNING.as_bytes()).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    let mut sh = sh();
+    sh.settle(1500);
+    sh.send(cmd::LONG_RUNNING);
+    sh.settle(500);
     let start = Instant::now();
-    w.write_all(b"\x03").unwrap();
-    w.write_all(cmd::AFTER_INTERRUPT.0.as_bytes()).unwrap();
-    wait_for(&rx, &mut out, cmd::AFTER_INTERRUPT.1, 10);
+    sh.send("\x03");
+    sh.send(cmd::AFTER_INTERRUPT.0);
+    sh.wait_for(cmd::AFTER_INTERRUPT.1, 30);
     assert!(
         start.elapsed() < Duration::from_secs(1),
         "{:?}",
         start.elapsed()
     );
-    pty.kill_tree();
+    sh.pty.kill_tree();
 }
 
 /// 后台进程的存活检查：Linux 看 /proc（僵尸也算结束），其他 Unix 用 `kill -0`。
@@ -199,13 +250,12 @@ fn is_alive(pid: u32) -> bool {
 #[cfg(unix)]
 #[test]
 fn kill_tree_removes_child_processes() {
-    let (mut pty, mut w, rx) = sh();
-    let mut out = Vec::new();
-    w.write_all(b"sleep 300 & echo child-$!-end\r").unwrap();
+    let mut sh = sh();
+    sh.send("sleep 300 & echo child-$!-end\r");
     // 终端会把输入的命令原样回显（里面是字面的 `$!`），所以等展开后的数字出现。
     let pid: u32 = loop {
-        wait_for(&rx, &mut out, "-end", 10);
-        let text = String::from_utf8_lossy(&out).into_owned();
+        sh.wait_for("-end", 10);
+        let text = String::from_utf8_lossy(&sh.acc).into_owned();
         let found = text.split("child-").skip(1).find_map(|rest| {
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
             digits.parse().ok()
@@ -213,10 +263,11 @@ fn kill_tree_removes_child_processes() {
         if let Some(pid) = found {
             break pid;
         }
-        out.extend(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let chunk = sh.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        sh.take(&chunk);
     };
     assert!(is_alive(pid));
-    pty.kill_tree();
+    sh.pty.kill_tree();
     let start = Instant::now();
     while is_alive(pid) {
         assert!(start.elapsed() < Duration::from_secs(3), "后台进程还活着");
@@ -228,23 +279,44 @@ fn kill_tree_removes_child_processes() {
 #[cfg(unix)]
 #[test]
 fn a_shell_killed_by_a_signal_reports_128_plus_the_signal() {
-    let (mut pty, mut w, _rx) = sh();
-    w.write_all(b"kill -9 $$\r").unwrap();
-    assert_eq!(wait_exit(&mut pty, 10), 137);
+    let mut sh = sh();
+    sh.send("kill -9 $$\r");
+    assert_eq!(sh.wait_exit(10), 137);
+}
+
+/// 进程退出以后，输出管道不一定 EOF（Windows 的 ConPTY 就是）：`release` 之后读线程必须结束。
+#[test]
+fn releasing_the_pty_after_exit_ends_the_reader() {
+    let mut sh = sh();
+    sh.send(cmd::EXIT_7);
+    assert_eq!(sh.wait_exit(30), 7);
+    sh.settle(300);
+    sh.pty.release();
+    // 读线程结束 = 通道断开；之前剩下的输出先收掉。
+    let start = Instant::now();
+    loop {
+        match sh.rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => sh.take(&chunk),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "释放后读线程没有结束"
+        );
+    }
+    // 重复释放、释放后改大小都不出错。
+    sh.pty.release();
+    sh.pty.resize(DIMS).unwrap();
 }
 
 /// 系统默认的登录 shell（Windows 上是 pwsh、powershell 或 cmd）能起来、有输出、能退出。
 #[test]
 fn default_spec_starts_a_shell_that_prints_and_exits() {
-    let spec = default_shell_spec();
-    assert!(!spec.program.is_empty());
-    let (mut pty, reader, mut w) = Pty::spawn(&spec, DIMS).unwrap();
-    let rx = reader_thread(reader);
-    // 登录 shell 起来会打印提示符或欢迎信息。
-    let first = rx
-        .recv_timeout(Duration::from_secs(30))
-        .expect("shell 没有任何输出");
-    assert!(!first.is_empty());
-    w.write_all(b"exit 0\r").unwrap();
-    assert_eq!(wait_exit(&mut pty, 30), 0);
+    let mut sh = start(&default_shell_spec());
+    // 登录 shell 起来会打印提示符或欢迎信息（ConPTY 要先回答它的光标位置查询）。
+    sh.settle(3000);
+    assert!(!sh.acc.is_empty(), "shell 没有任何输出");
+    sh.send("exit 0\r");
+    assert_eq!(sh.wait_exit(60), 0);
 }

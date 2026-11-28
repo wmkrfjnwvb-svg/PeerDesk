@@ -8,6 +8,7 @@
 //! 把 `Viewer` 返回的消息写进流；收到 `Ack` 调用 [`Viewer::on_ack`]。
 
 use crate::emu::{Emu, DEFAULT_HISTORY};
+use crate::exit::ExitWatch;
 use crate::flow::{count_lines, Decision, Flow, OutputDecision, Transition};
 use crate::proto::{CellSize, TermMsg, Theme, MAX_OUTPUT};
 use crate::ring::{Ring, DEFAULT_CAPACITY};
@@ -369,14 +370,13 @@ pub enum Effect {
     TableClose,
     /// 杀掉 shell 的整个进程树。
     KillTree,
+    /// 释放 PTY（Windows 的 ConPTY 要靠这个才会让读线程结束）；进程已经退出、输出也读完了。
+    ReleasePty,
     /// 审计日志。
     Audit(&'static str),
     /// 会话结束，任务可以退出了。
     Done,
 }
-
-/// shell 的输出读完以后，最多等多久拿退出码（毫秒）。
-pub const EXIT_WAIT_MS: u64 = 2000;
 
 /// 接入者。
 #[derive(Debug)]
@@ -391,9 +391,8 @@ struct Current {
 pub struct Session {
     engine: Engine,
     cur: Option<Current>,
-    eof: bool,
-    eof_at: u64,
     exit: Option<i32>,
+    watch: ExitWatch,
     /// 接入时需要的快照还在等（流停在超长序列中间）。
     initial_wait: bool,
     /// 落后补快照还在等。
@@ -408,9 +407,8 @@ impl Session {
         Self {
             engine,
             cur: None,
-            eof: false,
-            eof_at: 0,
             exit: None,
+            watch: ExitWatch::new(),
             initial_wait: false,
             snapshot_wait: None,
             title: None,
@@ -626,6 +624,7 @@ impl Session {
     /// PTY 有了新输出。
     pub fn pty_output(&mut self, now_ms: u64, bytes: &[u8]) -> Vec<Effect> {
         let mut out = Vec::new();
+        self.watch.on_output(now_ms);
         let chunk = self.engine.on_pty_output(bytes);
         let replies = self.engine.take_replies();
         if !replies.is_empty() {
@@ -648,14 +647,13 @@ impl Session {
 
     /// PTY 的输出读完了（shell 那一端关了）。
     pub fn pty_eof(&mut self, now_ms: u64) {
-        self.eof = true;
-        self.eof_at = now_ms;
+        self.watch.on_eof(now_ms);
     }
 
     /// 要不要去问 PTY 拿退出码。
     #[must_use]
     pub const fn wants_exit_poll(&self) -> bool {
-        self.eof && self.exit.is_none()
+        self.watch.wants_poll()
     }
 
     /// 定时（比如每 50 毫秒）。`sync_expired`：同步更新的等待超时了；`exit_code`：向 PTY 问到的退出码。
@@ -676,14 +674,14 @@ impl Session {
         if let Some(skipped) = self.snapshot_wait {
             self.catch_up_snapshot(now_ms, skipped, &mut out);
         }
-        if self.wants_exit_poll() {
-            let waited = now_ms.saturating_sub(self.eof_at) >= EXIT_WAIT_MS;
-            if let Some(code) = exit_code.or(waited.then_some(0)) {
-                self.exit = Some(code);
-                out.push(Effect::TableExited(code));
-                out.push(Effect::Audit("shell 退出"));
-                self.deliver_exit(now_ms, &mut out);
+        if let Some(v) = self.watch.poll(now_ms, exit_code) {
+            if v.release {
+                out.push(Effect::ReleasePty);
             }
+            self.exit = Some(v.code);
+            out.push(Effect::TableExited(v.code));
+            out.push(Effect::Audit("shell 退出"));
+            self.deliver_exit(now_ms, &mut out);
         }
         out
     }
@@ -1228,6 +1226,34 @@ mod tests {
         s.pty_eof(100);
         assert!(s.tick(2099, false, None).is_empty());
         assert!(s.tick(2100, false, None).contains(&Effect::TableExited(0)));
+    }
+
+    #[test]
+    fn session_exit_without_eof_releases_the_pty_after_the_output_goes_quiet() {
+        // ConPTY：进程退出了，读线程不 EOF。
+        let mut s = session();
+        attach(&mut s, 0, 1, Some(0));
+        s.pty_output(10, b"exit 3\r\n");
+        assert!(
+            s.tick(100, false, Some(3)).is_empty(),
+            "刚退出，等剩下的输出"
+        );
+        s.pty_output(150, b"tail\r\n");
+        assert!(s.tick(300, false, Some(3)).is_empty());
+        let fx = s.tick(350, false, Some(3));
+        let release = fx.iter().position(|e| *e == Effect::ReleasePty);
+        let exit = fx
+            .iter()
+            .position(|e| *e == Effect::Send(TermMsg::Exit { code: 3 }));
+        assert!(
+            release.is_some() && exit.is_some() && release < exit,
+            "{fx:?}"
+        );
+        assert!(fx.contains(&Effect::Done));
+        // 释放后读线程 EOF：不再有新的结论。
+        s.pty_eof(400);
+        assert!(!s.wants_exit_poll());
+        assert!(s.tick(500, false, Some(3)).is_empty());
     }
 
     #[test]

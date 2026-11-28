@@ -300,6 +300,7 @@ impl Actor {
                     let _ = self.table(|t| t.close(self.id));
                 }
                 Effect::KillTree => self.pty.kill_tree(),
+                Effect::ReleasePty => self.pty.release(),
                 Effect::Audit(what) => self.shared.audit("-", what, Some(self.id)),
                 Effect::Done => self.done = true,
             }
@@ -342,11 +343,12 @@ impl Actor {
             .emu()
             .sync_deadline()
             .is_some_and(|d| Instant::now() >= d);
-        let exit = if self.session.wants_exit_poll() {
-            self.pty.exit_code()
-        } else {
-            None
-        };
+        // 以进程句柄为准：Windows 的 ConPTY 在进程退出后读线程不会 EOF。
+        let exit = self
+            .session
+            .wants_exit_poll()
+            .then(|| self.pty.exit_code())
+            .flatten();
         let effects = self.session.tick(now, sync_expired, exit);
         self.apply(effects);
     }

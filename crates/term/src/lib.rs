@@ -5,6 +5,7 @@
 
 pub mod emu;
 pub mod engine;
+pub mod exit;
 pub mod flow;
 pub mod oracle;
 pub mod proto;

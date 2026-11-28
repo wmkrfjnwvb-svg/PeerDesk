@@ -48,7 +48,8 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 
 /// 一个运行中的 shell。
 pub struct Pty {
-    master: Box<dyn MasterPty + Send>,
+    /// 释放后为 `None`（见 [`Pty::release`]）。
+    master: Option<Box<dyn MasterPty + Send>>,
     child: Box<dyn Child + Send + Sync>,
 }
 
@@ -107,7 +108,7 @@ impl Pty {
         let writer = pair.master.take_writer().map_err(io_err)?;
         Ok((
             Self {
-                master: pair.master,
+                master: Some(pair.master),
                 child,
             },
             reader,
@@ -117,7 +118,22 @@ impl Pty {
 
     /// 改窗口大小（Unix 上 shell 收到 SIGWINCH）。
     pub fn resize(&self, dims: Dims) -> io::Result<()> {
-        self.master.resize(dims.size()).map_err(io_err)
+        match &self.master {
+            Some(m) => m.resize(dims.size()).map_err(io_err),
+            None => Ok(()),
+        }
+    }
+
+    /// 释放伪终端（丢掉 master）。进程已经退出、输出也读完以后调用。
+    ///
+    /// Windows 的 ConPTY 在子进程退出后输出管道不会自己结束，要等 `ClosePseudoConsole`：
+    /// portable-pty 里它在 `PsuedoCon` 的 `Drop`（`win/psuedocon.rs` 第 73–77 行），而 `PsuedoCon`
+    /// 只被 master 持有（`win/conpty.rs` 的 `Inner`，从端在 `spawn` 里已经丢掉），所以丢掉 master 就关了，
+    /// 读线程随后读到 EOF。关闭可能要等输出排空，放到单独的线程里做，免得卡住调用者。
+    pub fn release(&mut self) {
+        if let Some(master) = self.master.take() {
+            std::thread::spawn(move || drop(master));
+        }
     }
 
     /// shell 退出了的话返回退出码。
@@ -141,7 +157,7 @@ impl Pty {
             use nix::sys::signal::{killpg, Signal};
             use nix::unistd::Pid;
             let groups = [
-                self.master.process_group_leader(),
+                self.master.as_ref().and_then(|m| m.process_group_leader()),
                 self.child.process_id().and_then(|p| i32::try_from(p).ok()),
             ];
             for g in groups.into_iter().flatten().filter(|g| *g > 1) {
