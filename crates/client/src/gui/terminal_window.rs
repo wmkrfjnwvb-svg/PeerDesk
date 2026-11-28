@@ -496,10 +496,12 @@ impl TerminalWindow {
             for (i, e) in self.tabs.iter().enumerate() {
                 let mut label = e.view.title();
                 if label.is_empty() {
-                    label = e.view.tab().id().map_or_else(
-                        || s.term_connecting.to_owned(),
-                        |id| s.term_session_n.replace("{id}", &id.to_string()),
-                    );
+                    // 没有标题：有会话号说“会话 N”；在连就说在连；其他（被拒、断开）就叫“终端”
+                    label = match (e.view.tab().id(), e.view.tab().phase()) {
+                        (Some(id), _) => s.term_session_n.replace("{id}", &id.to_string()),
+                        (None, Phase::Connecting) => s.term_connecting.to_owned(),
+                        (None, _) => s.row_terminal.to_owned(),
+                    };
                 }
                 if several_devices {
                     label = format!("{label} · {}", e.view.device);

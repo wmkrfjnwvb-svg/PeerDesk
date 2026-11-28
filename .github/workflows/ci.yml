@@ -542,7 +542,9 @@ jobs:
           # 终端窗口：录下来的真实输出（ls --color、vim、中文和表情）和各个状态
           data=crates/term/tests/data
           PEERDESK_GUI_TERM=live PEERDESK_GUI_TERM_DATA=$data/ls_color.raw shot zh host term-ls-zh
-          PEERDESK_GUI_TERM=live PEERDESK_GUI_TERM_DATA=$data/vim.raw shot zh host term-vim-zh
+          # vim 的录制最后退出了 vim：截到退出备用屏之前（第 15284 字节），看到的是 vim 本身
+          head -c 15284 $data/vim.raw > vim-open.raw
+          PEERDESK_GUI_TERM=live PEERDESK_GUI_TERM_DATA=$PWD/vim-open.raw shot zh host term-vim-zh
           PEERDESK_GUI_TERM=live PEERDESK_GUI_TERM_DATA=$data/cjk_emoji.raw shot zh host term-cjk-zh
           PEERDESK_GUI_TERM=reconnecting PEERDESK_GUI_TERM_DATA=$data/git_log.raw shot zh host term-reconnecting-zh
           PEERDESK_GUI_TERM=refused shot en host term-refused-en
