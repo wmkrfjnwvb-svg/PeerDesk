@@ -774,15 +774,9 @@ mod tests {
     fn summary_of_results() {
         use peerdesk_core::file::Outcome;
         use peerdesk_net::files::FileResult;
-        let ok = |p: &str| FileResult {
-            path: p.into(),
-            outcome: Some(Outcome::Done),
-        };
+        let ok = |p: &str| FileResult::new(p, Some(Outcome::Done));
         assert_eq!(summarize(&[ok("a"), ok("b")]), Ok(2));
-        let bad = FileResult {
-            path: "c".into(),
-            outcome: None,
-        };
+        let bad = FileResult::new("c", None);
         assert!(summarize(&[ok("a"), bad]).unwrap_err().contains("c"));
     }
 }

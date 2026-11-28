@@ -270,9 +270,14 @@ impl Caps {
     /// 第 4–15 位原本留给编码格式，一直没用过，协商同样是取交集，老版本没有这一位。
     pub const INPUT_STAMP: Caps = Caps(1 << 15);
 
-    /// 远程终端（见 `docs/research/T-terminal-design.md`）。用第 14 位：4–15 位原本留给编码格式、一直没用过，
-    /// 27–30 位在其他分支上都占了。
-    pub const TERMINAL: Caps = Caps(1 << 14);
+    /// 文件传输不静默覆盖、逐个文件拒绝、可取消（见 [`crate::file`]）：同名文件时接收方答复 `Exists`、
+    /// 发送方回 `Resolve`；名字放不下的只拒绝那一个（`Refuse`）；用户取消发 `Cancel`；
+    /// 中止原因最长 1000 字节。对端没有这一位时，线上的字节和老版本完全一样，接收方自己保留两个文件。
+    /// 用第 14 位：第 4–15 位原本留给编码格式，一直没用过；27–30 在其他分支上已经占了。
+    pub const FILE_CONFLICT: Caps = Caps(1 << 14);
+
+    /// 远程终端（见 `docs/research/T-terminal-design.md`）。用第 13 位（第 14 位已被 `FILE_CONFLICT` 占用）。
+    pub const TERMINAL: Caps = Caps(1 << 13);
 
     // 第 16 位起是功能能力位。老版本不发这些位，协商后的交集里也就没有，对应功能自动关闭。
     /// 剪贴板同步。
@@ -333,6 +338,7 @@ impl Caps {
             | Self::FEC_RS.0
             | Self::HOST_STATS.0
             | Self::FILE_BROWSE.0
+            | Self::FILE_CONFLICT.0
             | Self::VIEW_SIZE.0
             | Self::TRANSPORT_CC.0
             | Self::PROBE_TRAIN.0
@@ -651,6 +657,43 @@ impl Control {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_capability_bit_is_distinct() {
+        // 新增能力位时必须加进这个列表：两个分支各自选了同一位（第 14 位）的事故不能再发生。
+        let all = [
+            ("H264", Caps::H264),
+            ("H265", Caps::H265),
+            ("AV1", Caps::AV1),
+            ("YUV444", Caps::YUV444),
+            ("TERMINAL", Caps::TERMINAL),
+            ("FILE_CONFLICT", Caps::FILE_CONFLICT),
+            ("INPUT_STAMP", Caps::INPUT_STAMP),
+            ("CLIPBOARD", Caps::CLIPBOARD),
+            ("AUDIO", Caps::AUDIO),
+            ("CLIPBOARD_FILES", Caps::CLIPBOARD_FILES),
+            ("FEC_RS", Caps::FEC_RS),
+            ("HOST_STATS", Caps::HOST_STATS),
+            ("FILE_BROWSE", Caps::FILE_BROWSE),
+            ("VIEW_SIZE", Caps::VIEW_SIZE),
+            ("TRANSPORT_CC", Caps::TRANSPORT_CC),
+            ("PROBE_TRAIN", Caps::PROBE_TRAIN),
+            ("PROBE_ID", Caps::PROBE_ID),
+        ];
+        let mut seen = 0u32;
+        for (name, c) in all {
+            assert_eq!(c.0.count_ones(), 1, "{name} 必须正好一位");
+            assert_eq!(seen & c.0, 0, "{name} 和前面的能力位重叠");
+            seen |= c.0;
+            // 第 24–26 位是被控端的系统（见 `with_os`）；`PROBE_TRAIN` 历史上撞了第 24 位，是已知的例外。
+            if name != "PROBE_TRAIN" {
+                assert_eq!(c.0 & Caps::OS_MASK, 0, "{name} 落在系统字段里");
+            }
+        }
+        // ALL 里的每一位都在上面的列表里，不多不少。
+        assert_eq!(Caps::ALL.0 & !seen, 0, "ALL 里有没登记的位");
+        assert_eq!(seen & !Caps::ALL.0 & !(Caps::H265.0 | Caps::AV1.0 | Caps::YUV444.0), 0, "列表里有不在 ALL 的位");
+    }
+
     use super::*;
 
     #[test]

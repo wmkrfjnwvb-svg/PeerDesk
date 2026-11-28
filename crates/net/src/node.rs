@@ -457,6 +457,9 @@ pub struct Link {
     app_too_large: AtomicU64,
     /// 应用从 QUIC 读到的数据报数。
     app_read: AtomicU64,
+    /// 会话协商出的能力（握手完成后由会话设置；没握手过的连接是 0，即老版本的格式）。
+    /// 文件传输的流不带能力，靠它知道对端支不支持新格式。
+    peer_caps: AtomicU32,
 }
 
 /// 一条连接的 QUIC 层统计（累计值），诊断日志用：把“网络丢的”和“我们自己这一层丢的”分开。
@@ -506,7 +509,19 @@ impl Link {
             app_sent: AtomicU64::new(0),
             app_too_large: AtomicU64::new(0),
             app_read: AtomicU64::new(0),
+            peer_caps: AtomicU32::new(0),
         })
+    }
+
+    /// 握手完成后记下协商出的能力（见 [`Link::peer_caps`]）。
+    pub fn set_peer_caps(&self, caps: peerdesk_core::proto::Caps) {
+        self.peer_caps.store(caps.0, Ordering::Relaxed);
+    }
+
+    /// 会话协商出的能力；没握手过时是空（按老版本的格式）。
+    #[must_use]
+    pub fn peer_caps(&self) -> peerdesk_core::proto::Caps {
+        peerdesk_core::proto::Caps(self.peer_caps.load(Ordering::Relaxed))
     }
 
     /// 对端指纹。握手已经证明对端持有对应的私钥。

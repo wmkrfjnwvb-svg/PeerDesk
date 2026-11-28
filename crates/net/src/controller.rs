@@ -384,6 +384,8 @@ pub async fn run(
         }
     };
     let mut ctrl_rx = control_reader(ctrl_recv);
+    // 文件传输的流不带能力：记在连接上，文件管理、上传按它决定用哪种线上格式
+    link.set_peer_caps(caps);
     if let Some(hook) = &opts.on_established {
         (hook.0)(caps, session.peer_name());
     }

@@ -1,41 +1,65 @@
 //! 在 QUIC 流上跑文件传输协议。
+//!
+//! 取消（[`Progress::cancel`]）：两端都在 50 ms 一次地看这个标志，看到就发 `Cancel`、停下、返回，
+//! 总共不超过 1 秒；接收方删掉正在写的 `.part`。网络卡死、`Cancel` 发不出去时（写超过 0.3 秒还没写完）
+//! 直接重置这条流：本地照样马上返回，但对端会当成连接中断，保留它那边的 `.part`。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use peerdesk_core::file::{Deframer, FileMeta, FileMsg, FileReceiver, FileSender, Outcome};
+use peerdesk_core::file::{
+    check_path, check_path_safe, explain, fit_reason, reason_limit, Choice, Conflict, ConflictMode,
+    Decision, Deframer, FileMeta, FileMsg, FileReceiver, FileSender, Outcome, ReceiverOptions,
+};
+use peerdesk_core::proto::{Caps, PeerOs};
 use quinn::{RecvStream, SendStream};
+use tokio::sync::{mpsc, oneshot};
 
-use crate::fs_store::FsStore;
+use crate::fs_store::{FsStore, SkipReason, Skipped};
 use crate::stream::{read_file_msgs, write_file_msg, write_kind, StreamKind};
 use crate::{Link, NetError};
+
+/// 看取消标志的间隔。
+const POLL: Duration = Duration::from_millis(50);
+/// 取消时，给正在写的那条消息写完的时间。
+const GRACE: Duration = Duration::from_millis(300);
 
 /// 一个文件的最终结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileResult {
-    /// 相对路径。
+    /// 相对路径（Offer 里的路径）。
     pub path: String,
     /// 结果；连接中断等原因导致没有结果时为 `None`。
     pub outcome: Option<Outcome>,
+    /// “两个都留”改了名时，文件最终保存的相对路径。
+    pub saved_as: Option<String>,
+    /// 给用户看的说明（原因加办法）；一切正常时为 `None`。
+    pub note: Option<String>,
 }
 
-fn results(files: &[FileMeta], outcomes: &[Option<Outcome>]) -> Vec<FileResult> {
-    files
-        .iter()
-        .zip(outcomes)
-        .map(|(file, outcome)| FileResult {
-            path: file.path.clone(),
-            outcome: *outcome,
-        })
-        .collect()
+impl FileResult {
+    /// 只有路径和结果的记录。
+    #[must_use]
+    pub fn new(path: impl Into<String>, outcome: Option<Outcome>) -> Self {
+        Self {
+            path: path.into(),
+            outcome,
+            saved_as: None,
+            note: None,
+        }
+    }
 }
 
-/// 传输进度（界面按它算进度、速度和剩余时间）。
+/// 传输进度（界面按它算进度、速度和剩余时间），也是取消的开关。
 #[derive(Debug, Default)]
 pub struct Progress {
     /// 已经完成的字节（断点续传时已有的部分也算）。
     pub done: std::sync::atomic::AtomicU64,
     /// 总字节（知道文件清单之后才有）。
     pub total: std::sync::atomic::AtomicU64,
+    /// 用户要求取消。
+    pub cancel: AtomicBool,
 }
 
 impl Progress {
@@ -45,6 +69,183 @@ impl Progress {
         use std::sync::atomic::Ordering::Relaxed;
         (self.done.load(Relaxed), self.total.load(Relaxed))
     }
+
+    /// 取消传输：两端 1 秒内停下，接收方删掉正在写的 `.part`。
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// 是否已要求取消。
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// 冲突怎么交给应用：每次发来（冲突列表，回答的通道）。回答里每个冲突一个选择，顺序同列表。
+/// “应用到全部”是界面的事，这里只按一个冲突一个选择。通道关了、没人回答（回答的一端被丢掉）时按用户取消处理。
+pub type ConflictAsk = mpsc::Sender<(Vec<Conflict>, oneshot::Sender<Vec<Choice>>)>;
+
+/// 一次传输的设置。
+#[derive(Debug, Clone, Copy)]
+pub struct TransferOpts<'a> {
+    /// 进度和取消。
+    pub progress: &'a Progress,
+    /// 会话协商出的能力（只看 `FILE_CONFLICT`）。没有时线上的字节和老版本完全一样。
+    pub caps: Caps,
+    /// 对端的系统（用来写给用户看的说明）；不知道用 `Unknown`。
+    pub peer_os: PeerOs,
+    /// 冲突怎么问用户；`None` 时一律“两个都留”（不会覆盖任何文件）。
+    pub ask: Option<&'a ConflictAsk>,
+    /// 发送前扫描时跳过的文件：对端有 `FILE_CONFLICT` 时在 `Offer` 之前告诉它，让对面的用户知道少了什么
+    /// （下载时被控端是发送方，控制端的用户要看到）。
+    pub skipped: &'a [Skipped],
+}
+
+impl<'a> TransferOpts<'a> {
+    /// 没有协商能力（老版本的线上格式）、冲突一律“两个都留”。
+    #[must_use]
+    pub const fn new(progress: &'a Progress) -> Self {
+        Self {
+            progress,
+            caps: Caps(0),
+            peer_os: PeerOs::Unknown,
+            ask: None,
+            skipped: &[],
+        }
+    }
+
+    /// 用连接上协商出的能力（见 [`Link::peer_caps`]）。
+    #[must_use]
+    pub fn for_link(progress: &'a Progress, link: &Link) -> Self {
+        let caps = link.peer_caps();
+        Self {
+            progress,
+            caps,
+            peer_os: caps.os(),
+            ask: None,
+            skipped: &[],
+        }
+    }
+
+    /// 指定冲突怎么问用户。
+    #[must_use]
+    pub const fn with_ask(mut self, ask: Option<&'a ConflictAsk>) -> Self {
+        self.ask = ask;
+        self
+    }
+
+    /// 指定要告诉对端的“发送时跳过的文件”。
+    #[must_use]
+    pub const fn with_skipped(mut self, skipped: &'a [Skipped]) -> Self {
+        self.skipped = skipped;
+        self
+    }
+
+    /// 指定能力。
+    #[must_use]
+    pub const fn with_caps(mut self, caps: Caps) -> Self {
+        self.caps = caps;
+        self
+    }
+
+    const fn new_peer(&self) -> bool {
+        self.caps.has(Caps::FILE_CONFLICT)
+    }
+}
+
+/// 没传的文件（扫描时跳过的）也要出现在结果里，让界面告诉用户。
+#[must_use]
+pub fn skipped_results(skipped: Vec<Skipped>) -> Vec<FileResult> {
+    skipped
+        .into_iter()
+        .map(|s| FileResult {
+            note: Some(s.describe()),
+            path: s.path,
+            outcome: Some(Outcome::NotSent),
+            saved_as: None,
+        })
+        .collect()
+}
+
+/// 谁取消的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    No,
+    /// 本机用户。
+    Local,
+    /// 对方。
+    Peer,
+}
+
+fn result_note(
+    path: &str,
+    outcome: Option<Outcome>,
+    saved_as: Option<&str>,
+    folded: Option<&str>,
+    stopped: Stopped,
+    abort: Option<&str>,
+    peer_os: PeerOs,
+) -> Option<String> {
+    match outcome {
+        Some(Outcome::Done) => match (saved_as, folded) {
+            (Some(name), Some(first)) => Some(format!(
+                "目标系统不区分大小写，和 {first} 同名，新文件保存为：{name}"
+            )),
+            (Some(name), None) => Some(format!("同名文件已经存在，两个都留了，新文件保存为：{name}")),
+            (None, _) => None,
+        },
+        Some(Outcome::Skipped) => Some(format!("已有同名文件，按你的选择没有传：{path}")),
+        Some(Outcome::Failed) => Some(format!(
+            "传完后校验不通过（内容和原文件不一致）：{path}。重新传一次；反复出现请检查两边的磁盘和网络。"
+        )),
+        Some(Outcome::Refused(reason)) => Some(reason.describe(path, peer_os)),
+        Some(Outcome::Cancelled) => Some(match stopped {
+            Stopped::Peer => format!("对方取消了传输：{path}"),
+            Stopped::No | Stopped::Local => format!("你取消了传输：{path}"),
+        }),
+        Some(Outcome::NotSent) => None,
+        None => Some(match abort {
+            Some(why) => format!("对方中止了传输：{why}（{path}）。已传的部分会保留，重新传会从断点继续。"),
+            None => format!("连接中断，没传完：{path}。网络恢复后重新传，会从断点继续。"),
+        }),
+    }
+}
+
+fn results(
+    files: &[FileMeta],
+    outcomes: &[Option<Outcome>],
+    saved_as: impl Fn(usize) -> Option<String>,
+    folded: impl Fn(usize) -> Option<String>,
+    stopped: Stopped,
+    abort: Option<&str>,
+    peer_os: PeerOs,
+) -> Vec<FileResult> {
+    files
+        .iter()
+        .enumerate()
+        .map(|(i, file)| {
+            let mut outcome = outcomes.get(i).copied().flatten();
+            if outcome.is_none() && stopped != Stopped::No {
+                outcome = Some(Outcome::Cancelled);
+            }
+            let saved_as = saved_as(i).filter(|name| *name != file.path);
+            FileResult {
+                note: result_note(
+                    &file.path,
+                    outcome,
+                    saved_as.as_deref(),
+                    folded(i).as_deref(),
+                    stopped,
+                    abort,
+                    peer_os,
+                ),
+                path: file.path.clone(),
+                outcome,
+                saved_as,
+            }
+        })
+        .collect()
 }
 
 fn advance(progress: &Progress, msg: &FileMsg) {
@@ -64,11 +265,161 @@ fn advance(progress: &Progress, msg: &FileMsg) {
         FileMsg::Answer { .. }
         | FileMsg::End { .. }
         | FileMsg::Result { .. }
-        | FileMsg::Abort { .. } => {}
+        | FileMsg::Abort { .. }
+        | FileMsg::Resolve { .. }
+        | FileMsg::Cancel
+        | FileMsg::Renamed { .. }
+        | FileMsg::Skipped { .. } => {}
     }
 }
 
+/// 最终的答复里跳过、拒绝的文件不会再传，进度里直接算完成。
+fn credit_answer(progress: &Progress, files: &[FileMeta], msg: &FileMsg) {
+    let FileMsg::Answer { decisions } = msg else {
+        return;
+    };
+    if decisions
+        .iter()
+        .any(|d| matches!(d, Decision::Exists { .. }))
+    {
+        return;
+    }
+    let skipped: u64 = decisions
+        .iter()
+        .zip(files)
+        .filter(|(d, _)| matches!(d, Decision::Skip | Decision::Refuse { .. }))
+        .map(|(_, f)| f.size)
+        .fold(0u64, u64::saturating_add);
+    progress.done.fetch_add(skipped, Ordering::Relaxed);
+}
+
+fn abort_msg(e: &peerdesk_core::Error, new_peer: bool) -> FileMsg {
+    FileMsg::Abort {
+        reason: fit_reason(&explain(e), reason_limit(new_peer)),
+    }
+}
+
+/// 发送前挑出对端收不了的文件：安全检查不过的，和（对端是老版本时）老规则不过的。
+/// 老版本遇到一个不合格的名字会让整个传输失败，所以我们先把它挑出来、告诉用户。
+fn partition(files: Vec<FileMeta>, new_peer: bool) -> (Vec<FileMeta>, Vec<FileResult>) {
+    let mut ok = Vec::with_capacity(files.len());
+    let mut skipped = Vec::new();
+    for file in files {
+        let note = if check_path_safe(&file.path).is_err() {
+            Some(format!(
+                "文件名里有不能传的字符（换行、控制字符、反斜杠）或路径不合规：{}。改名后再传。",
+                file.path
+            ))
+        } else if !new_peer && check_path(&file.path).is_err() {
+            Some(format!(
+                "对方的 PeerDesk 版本较老，不接受这个文件名（有冒号、以点或空格结尾，或是系统保留名）：{}。改名后再传，或者先升级对方。",
+                file.path
+            ))
+        } else {
+            None
+        };
+        match note {
+            None => ok.push(file),
+            Some(note) => skipped.push(FileResult {
+                path: file.path,
+                outcome: Some(Outcome::NotSent),
+                saved_as: None,
+                note: Some(note),
+            }),
+        }
+    }
+    (ok, skipped)
+}
+
+/// 读一批消息、用户取消、或流结束。
+enum Read {
+    Msgs(Vec<FileMsg>),
+    Eof,
+    Cancelled,
+}
+
+async fn read_or_cancel(
+    recv: &mut RecvStream,
+    deframer: &mut Deframer,
+    progress: &Progress,
+) -> Result<Read, NetError> {
+    let mut tick = tokio::time::interval(POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            read = read_file_msgs(recv, deframer) => {
+                let msgs = read?;
+                return Ok(if msgs.is_empty() { Read::Eof } else { Read::Msgs(msgs) });
+            }
+            _ = tick.tick() => {
+                if progress.is_cancelled() {
+                    return Ok(Read::Cancelled);
+                }
+            }
+        }
+    }
+}
+
+enum Asked {
+    Choices(Vec<Choice>),
+    Cancelled,
+}
+
+/// 把冲突交给应用，等用户选。等的时候用户点取消也能马上出来。
+async fn ask_user(opts: &TransferOpts<'_>, conflicts: Vec<Conflict>) -> Result<Asked, NetError> {
+    let n = conflicts.len();
+    let Some(ask) = opts.ask else {
+        return Ok(Asked::Choices(vec![Choice::KeepBoth; n]));
+    };
+    let (tx, mut rx) = oneshot::channel();
+    let mut tick = tokio::time::interval(POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let sent = ask.send((conflicts, tx));
+    tokio::pin!(sent);
+    loop {
+        tokio::select! {
+            r = &mut sent => {
+                if r.is_err() {
+                    // 界面不收了
+                    return Ok(Asked::Cancelled);
+                }
+                break;
+            }
+            _ = tick.tick() => {
+                if opts.progress.is_cancelled() {
+                    return Ok(Asked::Cancelled);
+                }
+            }
+        }
+    }
+    loop {
+        tokio::select! {
+            r = &mut rx => {
+                return match r {
+                    Ok(choices) if choices.len() == n => Ok(Asked::Choices(choices)),
+                    Ok(_) => Err(NetError::Protocol("界面给的冲突选择数量不对")),
+                    Err(_) => Ok(Asked::Cancelled),
+                };
+            }
+            _ = tick.tick() => {
+                if opts.progress.is_cancelled() {
+                    return Ok(Asked::Cancelled);
+                }
+            }
+        }
+    }
+}
+
+/// 写一条消息，最多等 `GRACE`；写不完返回假（调用方去重置这条流）。
+async fn write_within_grace(send: &mut SendStream, msg: &FileMsg) -> bool {
+    matches!(
+        tokio::time::timeout(GRACE, write_file_msg(send, msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 /// 把 `root` 下的 `files` 发给对端。返回每个文件的结果和实际发送的字节数。
+/// 用 [`Link::peer_caps`] 里的能力；没有协商过时按老版本的格式。
 pub async fn send_files(
     link: &Link,
     root: &Path,
@@ -78,122 +429,364 @@ pub async fn send_files(
     // 对端拒绝（例如没有文件权限）时会先写 Abort 再停止接收：这时我们写清单可能失败，
     // 但仍要读它的答复，拿到拒绝原因，而不是把整个会话当成出错。
     let kind = write_kind(&mut send, StreamKind::File).await;
-    send_on(send, recv, root, files, &Progress::default(), kind).await
+    let progress = Progress::default();
+    let opts = TransferOpts::for_link(&progress, link);
+    send_on(send, recv, root, files, &opts, kind).await
 }
 
 /// 在一条已经打开的流上把 `root` 下的 `files` 发给对端（文件管理的上传、被控端的下载也用它）。
 /// `wrote` 是之前写流头的结果：写失败时仍读对端的答复，拿到拒绝原因。
+///
+/// 对端有 `FILE_CONFLICT` 时同名文件由用户决定（见 [`TransferOpts::ask`]）。对端是老版本时，
+/// 老接收方会直接覆盖同名文件，我们无从阻止；新接收方遇到老发送方则自己保留两个。
 pub async fn send_on(
     mut send: SendStream,
     mut recv: RecvStream,
     root: &Path,
     files: Vec<FileMeta>,
-    progress: &Progress,
+    opts: &TransferOpts<'_>,
     wrote: Result<(), NetError>,
 ) -> Result<(Vec<FileResult>, u64), NetError> {
+    let progress = opts.progress;
+    let new_peer = opts.new_peer();
+    let (files, mut unsent) = partition(files, new_peer);
+    let skipped_msg = (new_peer && !opts.skipped.is_empty()).then(|| FileMsg::Skipped {
+        items: opts
+            .skipped
+            .iter()
+            .take(peerdesk_core::file::MAX_FILES)
+            .map(|s| {
+                (
+                    fit_reason(&s.path, peerdesk_core::file::MAX_PATH_LEN),
+                    s.reason.code(),
+                )
+            })
+            .collect(),
+    });
+    if files.is_empty() {
+        // 没有能发的：不开始传输，对端读到流结束就正常返回（但跳过了什么还是要告诉它）
+        if let Some(msg) = &skipped_msg {
+            let _ = write_file_msg(&mut send, msg).await;
+        }
+        let _ = send.finish();
+        return Ok((unsent, 0));
+    }
     let mut store = FsStore::new(root);
-    let mut sender = FileSender::new(files.clone())?;
+    let mut sender = FileSender::with_peer(files.clone(), new_peer)?;
     let offer = sender.offer()?;
     advance(progress, &offer);
     let wrote = async {
         wrote?;
+        if let Some(msg) = &skipped_msg {
+            write_file_msg(&mut send, msg).await?;
+        }
         write_file_msg(&mut send, &offer).await
     }
     .await;
 
     let mut deframer = Deframer::new();
-    let mut answered = false;
-    while !answered {
-        let msgs = match read_file_msgs(&mut recv, &mut deframer).await {
-            Ok(msgs) => msgs,
+    let mut cancelled_here = false;
+    // 等对方的答复；有冲突时问用户，再发 Resolve，等最终的答复
+    while !sender.is_sending() && !sender.is_aborted() && !sender.is_cancelled() {
+        if let Some(conflicts) = sender.conflicts().map(<[Conflict]>::to_vec) {
+            match ask_user(opts, conflicts).await? {
+                Asked::Choices(choices) => {
+                    let resolve = sender.resolve(choices)?;
+                    write_file_msg(&mut send, &resolve).await?;
+                }
+                Asked::Cancelled => {
+                    cancelled_here = true;
+                    break;
+                }
+            }
+            continue;
+        }
+        match read_or_cancel(&mut recv, &mut deframer, progress).await {
+            Ok(Read::Msgs(msgs)) => {
+                for msg in &msgs {
+                    sender.on_msg(msg, &mut store)?;
+                    credit_answer(progress, &files, msg);
+                }
+            }
+            Ok(Read::Eof) => {
+                return Err(wrote
+                    .err()
+                    .unwrap_or_else(|| NetError::Closed("对端在答复前关闭了文件流".into())));
+            }
+            Ok(Read::Cancelled) => {
+                cancelled_here = true;
+                break;
+            }
             Err(e) => return Err(wrote.err().unwrap_or(e)),
-        };
-        if msgs.is_empty() {
-            return Err(wrote
-                .err()
-                .unwrap_or_else(|| NetError::Closed("对端在答复前关闭了文件流".into())));
         }
-        for msg in &msgs {
-            sender.on_msg(msg, &mut store)?;
-        }
-        answered = true;
     }
 
-    loop {
-        match sender.poll(&mut store) {
-            // write_all 在对端来不及收时会等待，所以读盘速度自然跟随网络速度。
-            Ok(Some(msg)) => {
-                write_file_msg(&mut send, &msg).await?;
-                advance(progress, &msg);
-            }
+    // 发数据，同时读对方的消息（结果、改名、对方取消或中止），同时看本机用户有没有取消
+    let mut recv_done = false;
+    let mut stalled = false;
+    let mut tick = tokio::time::interval(POLL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    'send: while !cancelled_here {
+        if progress.is_cancelled() {
+            cancelled_here = true;
+            break;
+        }
+        let msg = match sender.poll(&mut store) {
+            Ok(Some(msg)) => msg,
             Ok(None) => break,
             Err(e) => {
-                let reason: String = e.to_string().chars().take(60).collect();
-                let _ = write_file_msg(&mut send, &FileMsg::Abort { reason }).await;
+                let _ = write_file_msg(&mut send, &abort_msg(&e, new_peer)).await;
+                let _ = send.finish();
+                return Err(e.into());
+            }
+        };
+        let write = write_file_msg(&mut send, &msg);
+        tokio::pin!(write);
+        loop {
+            tokio::select! {
+                // write_all 在对端来不及收时会等待，所以读盘速度自然跟随网络速度。
+                written = &mut write => {
+                    match written {
+                        Ok(()) => advance(progress, &msg),
+                        // 对方已经取消或中止、不再收了：不是我们的错
+                        Err(e) => {
+                            // 对方可能刚发了 Cancel 或 Abort 就关了流：先把已经到的消息读完
+                            if let Ok(Ok(msgs)) =
+                                tokio::time::timeout(GRACE, read_file_msgs(&mut recv, &mut deframer)).await
+                            {
+                                for m in &msgs {
+                                    sender.on_msg(m, &mut store)?;
+                                }
+                            }
+                            if !(sender.is_cancelled() || sender.is_aborted()) {
+                                return Err(e);
+                            }
+                            stalled = true;
+                            break 'send;
+                        }
+                    }
+                    break;
+                }
+                incoming = read_file_msgs(&mut recv, &mut deframer), if !recv_done => {
+                    let msgs = incoming?;
+                    if msgs.is_empty() {
+                        recv_done = true;
+                    }
+                    for m in &msgs {
+                        sender.on_msg(m, &mut store)?;
+                    }
+                    if sender.is_cancelled() || sender.is_aborted() {
+                        // 对方不要了：正在写的这条不必写完
+                        stalled = true;
+                        break 'send;
+                    }
+                }
+                _ = tick.tick() => {
+                    if progress.is_cancelled() {
+                        cancelled_here = true;
+                        // 让正在写的这条写完（写一半的帧会让对方解不出 Cancel）；写不完就重置这条流
+                        stalled = tokio::time::timeout(GRACE, &mut write).await.is_err();
+                        break 'send;
+                    }
+                }
+            }
+        }
+    }
+
+    if cancelled_here && sender.is_sending_or_waiting() {
+        let cancel = sender.cancel();
+        if stalled {
+            let _ = send.reset(quinn::VarInt::from_u32(0));
+        } else {
+            let _ = write_within_grace(&mut send, &cancel).await;
+            let _ = send.finish();
+            // 对方已经送到的结果（取消之前传完的文件）也要算上
+            if let Ok(Ok(msgs)) = tokio::time::timeout(
+                Duration::from_millis(20),
+                read_file_msgs(&mut recv, &mut deframer),
+            )
+            .await
+            {
+                for msg in &msgs {
+                    let _ = sender.on_msg(msg, &mut store);
+                }
+            }
+        }
+    } else if stalled {
+        // 对方取消或中止了
+        let _ = send.reset(quinn::VarInt::from_u32(0));
+    } else {
+        // 数据发完了，等每个文件的结果（流先不关：用户在这时取消还要能发 Cancel）
+        while !sender.is_finished() && !sender.is_aborted() && !sender.is_cancelled() && !recv_done
+        {
+            match read_or_cancel(&mut recv, &mut deframer, progress).await? {
+                Read::Msgs(msgs) => {
+                    for msg in &msgs {
+                        sender.on_msg(msg, &mut store)?;
+                    }
+                }
+                Read::Eof => recv_done = true,
+                Read::Cancelled => {
+                    cancelled_here = true;
+                    let cancel = sender.cancel();
+                    let _ = write_within_grace(&mut send, &cancel).await;
+                    break;
+                }
+            }
+        }
+        let _ = send.finish();
+    }
+
+    let stopped = if cancelled_here {
+        Stopped::Local
+    } else if sender.is_cancelled() {
+        Stopped::Peer
+    } else {
+        Stopped::No
+    };
+    let mut out = results(
+        &files,
+        sender.outcomes(),
+        |i| sender.saved_as().get(i).cloned().flatten(),
+        |_| None,
+        stopped,
+        sender.abort_reason(),
+        opts.peer_os,
+    );
+    out.append(&mut unsent);
+    Ok((out, sender.bytes_sent()))
+}
+
+/// 处理对端发起的一次文件传输，文件写到 `root` 下。`caps` 是会话协商出的能力。
+/// 用户在对面（上传）：同名文件由对方决定（对方是老版本时保留两个）。
+pub async fn receive_files(
+    send: SendStream,
+    recv: RecvStream,
+    root: &Path,
+    caps: Caps,
+) -> Result<Vec<FileResult>, NetError> {
+    let progress = Progress::default();
+    let opts = TransferOpts::new(&progress).with_caps(caps);
+    receive_on(send, recv, root, &opts, ConflictMode::AskPeer).await
+}
+
+/// 同 [`receive_files`]，并记下收到的字节数（文件管理的下载、被控端的上传用）。
+/// `mode`：[`ConflictMode::AskPeer`] 是被控端收上传；[`ConflictMode::Local`] 是控制端收下载，
+/// 同名文件通过 [`TransferOpts::ask`] 问本机用户。
+pub async fn receive_on(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    root: &Path,
+    opts: &TransferOpts<'_>,
+    mode: ConflictMode,
+) -> Result<Vec<FileResult>, NetError> {
+    let progress = opts.progress;
+    let new_peer = opts.new_peer();
+    let mut store = FsStore::new(root);
+    let mut receiver = FileReceiver::with_options(ReceiverOptions {
+        mode,
+        new_peer,
+        os: PeerOs::current(),
+    });
+    let mut deframer = Deframer::new();
+    let mut files: Vec<FileMeta> = Vec::new();
+    let mut cancelled_here = false;
+    while !receiver.is_finished() && receiver.aborted().is_none() && !receiver.is_cancelled() {
+        if mode == ConflictMode::Local {
+            if let Some(conflicts) = receiver.conflicts().map(<[Conflict]>::to_vec) {
+                match ask_user(opts, conflicts).await? {
+                    Asked::Choices(choices) => match receiver.resolve(&choices, &mut store) {
+                        Ok(replies) => {
+                            for reply in &replies {
+                                credit_answer(progress, &files, reply);
+                                write_file_msg(&mut send, reply).await?;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = write_file_msg(&mut send, &abort_msg(&e, new_peer)).await;
+                            let _ = send.finish();
+                            return Err(e.into());
+                        }
+                    },
+                    Asked::Cancelled => {
+                        cancelled_here = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        match read_or_cancel(&mut recv, &mut deframer, progress).await? {
+            Read::Msgs(msgs) => {
+                for msg in msgs {
+                    if let FileMsg::Offer { files: offered } = &msg {
+                        files.clone_from(offered);
+                    }
+                    advance(progress, &msg);
+                    match receiver.on_msg(msg, &mut store) {
+                        Ok(replies) => {
+                            for reply in &replies {
+                                credit_answer(progress, &files, reply);
+                                write_file_msg(&mut send, reply).await?;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = write_file_msg(&mut send, &abort_msg(&e, new_peer)).await;
+                            let _ = send.finish();
+                            return Err(e.into());
+                        }
+                    }
+                }
+            }
+            Read::Eof => break,
+            Read::Cancelled => {
+                cancelled_here = true;
+                break;
+            }
+        }
+    }
+    if cancelled_here {
+        // 删掉正在写的 .part，再告诉对方
+        match receiver.cancel(&mut store) {
+            Ok(cancel) => {
+                let _ = write_within_grace(&mut send, &cancel).await;
+            }
+            Err(e) => {
+                let _ = write_file_msg(&mut send, &abort_msg(&e, new_peer)).await;
                 let _ = send.finish();
                 return Err(e.into());
             }
         }
     }
     let _ = send.finish();
-
-    while !sender.is_finished() && !sender.is_aborted() {
-        let msgs = read_file_msgs(&mut recv, &mut deframer).await?;
-        if msgs.is_empty() {
-            break;
-        }
-        for msg in &msgs {
-            sender.on_msg(msg, &mut store)?;
-        }
-    }
-    Ok((results(&files, sender.outcomes()), sender.bytes_sent()))
-}
-
-/// 处理对端发起的一次文件传输，文件写到 `root` 下。
-pub async fn receive_files(
-    send: SendStream,
-    recv: RecvStream,
-    root: &Path,
-) -> Result<Vec<FileResult>, NetError> {
-    receive_on(send, recv, root, &Progress::default()).await
-}
-
-/// 同 [`receive_files`]，并记下收到的字节数（文件管理的下载、被控端的上传用）。
-pub async fn receive_on(
-    mut send: SendStream,
-    mut recv: RecvStream,
-    root: &Path,
-    progress: &Progress,
-) -> Result<Vec<FileResult>, NetError> {
-    let mut store = FsStore::new(root);
-    let mut receiver = FileReceiver::new();
-    let mut deframer = Deframer::new();
-    let mut files: Vec<FileMeta> = Vec::new();
-    while !receiver.is_finished() && receiver.aborted().is_none() {
-        let msgs = read_file_msgs(&mut recv, &mut deframer).await?;
-        if msgs.is_empty() {
-            break;
-        }
-        for msg in msgs {
-            if let FileMsg::Offer { files: offered } = &msg {
-                files.clone_from(offered);
-            }
-            advance(progress, &msg);
-            match receiver.on_msg(msg, &mut store) {
-                Ok(replies) => {
-                    for reply in &replies {
-                        write_file_msg(&mut send, reply).await?;
-                    }
-                }
-                Err(e) => {
-                    let reason: String = e.to_string().chars().take(60).collect();
-                    let _ = write_file_msg(&mut send, &FileMsg::Abort { reason }).await;
-                    let _ = send.finish();
-                    return Err(e.into());
-                }
-            }
-        }
-    }
-    let _ = send.finish();
-    Ok(results(&files, receiver.outcomes()))
+    let stopped = if cancelled_here {
+        Stopped::Local
+    } else if receiver.is_cancelled() {
+        Stopped::Peer
+    } else {
+        Stopped::No
+    };
+    let targets = receiver.targets().to_vec();
+    let folded = receiver.folded().to_vec();
+    let mut out = results(
+        &files,
+        receiver.outcomes(),
+        |i| targets.get(i).cloned(),
+        |i| folded.get(i).cloned().flatten(),
+        stopped,
+        receiver.aborted(),
+        PeerOs::current(),
+    );
+    // 发送方那边跳过的文件，也让用户看到
+    out.extend(skipped_results(
+        receiver
+            .peer_skipped()
+            .iter()
+            .map(|(path, code)| Skipped {
+                path: path.clone(),
+                reason: SkipReason::from_code(*code),
+            })
+            .collect(),
+    ));
+    Ok(out)
 }
