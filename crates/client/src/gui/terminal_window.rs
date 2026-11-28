@@ -16,7 +16,7 @@ use super::home::unix_now;
 use super::i18n::Strings;
 use super::state::ViewPhase;
 use super::terminal::colors::Scheme;
-use super::terminal::connect::{Connector, Open, Repaint};
+use super::terminal::connect::{Connector, ListFailure, Open, Repaint};
 use super::terminal::render::{self, RowCache};
 use super::terminal::tab::{Link as TabLink, Phase, Request, Tab};
 use super::terminal::texts::{
@@ -52,11 +52,11 @@ enum Listing {
     /// 等远程会话连上。
     Waiting,
     /// 在列。
-    Asking(Receiver<Result<Vec<SessionInfo>, String>>),
+    Asking(Receiver<Result<Vec<SessionInfo>, ListFailure>>),
     /// 列出来了（已经去掉开着的）。
     Ready(Vec<SessionInfo>),
-    /// 列不出来（原因）。
-    Failed(String),
+    /// 列不出来（被控端给的种类、原文）。
+    Failed(ListFailure),
 }
 
 /// 打开窗口时的“接回还是新开”。
@@ -181,7 +181,10 @@ impl TerminalWindow {
                 waiting_link: false,
                 why: "连接超时".into(),
             },
-            Preview::Refused => Phase::Refused(peerdesk_net::term::NOT_ALLOWED.into()),
+            Preview::Refused => Phase::Refused(super::terminal::tab::Refusal {
+                code: peerdesk_term::proto::RefuseCode::NoPermission,
+                reason: peerdesk_net::term::NOT_ALLOWED.into(),
+            }),
             Preview::Exited => Phase::Exited(0),
         });
         self.tabs.push(Entry {
@@ -289,7 +292,10 @@ impl TerminalWindow {
                 Ok(Err(why)) => picker.listing = Listing::Failed(why),
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
-                    picker.listing = Listing::Failed("后台连接线程结束了".into());
+                    picker.listing = Listing::Failed(ListFailure {
+                        code: None,
+                        details: "后台连接线程结束了".into(),
+                    });
                 }
             },
             Listing::Ready(_) | Listing::Failed(_) => {}
@@ -600,8 +606,15 @@ impl TerminalWindow {
                             }
                         }
                         Listing::Failed(why) => {
-                            let kind = super::reasons::TermRefusal::of(why);
-                            let t = super::reasons::term_refusal_text(kind, s.lang);
+                            // 被控端拒绝：按种类说；网络出错：说打不开连接
+                            let t = why.code.map_or(
+                                super::reasons::ReasonText {
+                                    cause: s.term_open_failed,
+                                    fix: s.term_open_failed_fix,
+                                },
+                                |code| super::reasons::term_refusal_text(code, s.lang),
+                            );
+                            let why = &why.details;
                             ui.label(text(
                                 s.term_list_failed.replace("{device}", &device),
                                 font::SUBTITLE,

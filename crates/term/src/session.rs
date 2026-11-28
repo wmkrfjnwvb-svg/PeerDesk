@@ -23,6 +23,15 @@ pub enum SessionError {
 }
 
 impl SessionError {
+    /// 拒绝的种类。
+    #[must_use]
+    pub const fn code(&self) -> crate::proto::RefuseCode {
+        match self {
+            SessionError::Full => crate::proto::RefuseCode::TooManySessions,
+            SessionError::NoSuchSession(_) => crate::proto::RefuseCode::NoSuchSession,
+        }
+    }
+
     /// 原因（中文，说明怎么办）。
     #[must_use]
     pub fn message(&self) -> String {

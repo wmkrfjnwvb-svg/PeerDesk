@@ -489,7 +489,9 @@ impl TermView {
                 self.tab.on_event(now, Event::Data);
             }
             TermEvent::Exit { code } => self.tab.on_event(now, Event::Exit(code)),
-            TermEvent::Refused(reason) => self.tab.on_event(now, Event::Refused(reason)),
+            TermEvent::Refused { code, reason } => self
+                .tab
+                .on_event(now, Event::Refused(super::tab::Refusal { code, reason })),
             TermEvent::Closed(why) => {
                 self.io = None;
                 self.tab.on_event(now, Event::Closed(why));

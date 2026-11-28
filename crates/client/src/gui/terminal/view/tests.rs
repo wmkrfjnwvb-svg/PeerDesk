@@ -267,9 +267,10 @@ fn a_closed_stream_reconnects_with_have_and_blocks_input() {
     assert!(matches!(r.view.tab().phase(), Phase::Reconnecting { .. }));
     // 被控端拒绝
     let mut r = Rig::live();
-    r.event(TermEvent::Refused(
-        "被控端关闭了终端权限，会话已结束".into(),
-    ));
+    r.event(TermEvent::Refused {
+        code: peerdesk_term::proto::RefuseCode::Revoked,
+        reason: "被控端关闭了终端权限，会话已结束".into(),
+    });
     assert!(matches!(r.view.tab().phase(), Phase::Refused(_)));
     // 用户点重试：清掉旧的流，重新请求
     r.view.restart(false);

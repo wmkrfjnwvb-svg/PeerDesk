@@ -17,6 +17,16 @@
 use std::time::{Duration, Instant};
 
 use peerdesk_net::reason::Reason;
+use peerdesk_term::proto::RefuseCode;
+
+/// 被控端的拒绝：种类（界面按它说话）和原文（放进详情）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// 种类。
+    pub code: RefuseCode,
+    /// 原文。
+    pub reason: String,
+}
 
 /// 重新接入最多试几次。
 pub const MAX_ATTEMPTS: u32 = 8;
@@ -66,8 +76,8 @@ pub enum Phase {
     },
     /// 放弃了。
     Disconnected(Lost),
-    /// 被控端拒绝（原因是它给的原文，界面按它说人话）。
-    Refused(String),
+    /// 被控端拒绝（界面按种类说人话，原文放进详情）。
+    Refused(Refusal),
     /// shell 退出了。
     Exited(i32),
 }
@@ -104,7 +114,7 @@ pub enum Event {
     /// shell 退出了。
     Exit(i32),
     /// 被控端拒绝。
-    Refused(String),
+    Refused(Refusal),
     /// 流断了（原文）。
     Closed(String),
 }
@@ -422,8 +432,12 @@ mod tests {
         let mut t = Tab::open();
         t.poll(t0, Link::Up(1));
         t.started(t0, Ok(()));
-        t.on_event(t0, Event::Refused("被控端没有允许终端".into()));
-        assert_eq!(t.phase(), &Phase::Refused("被控端没有允许终端".into()));
+        let no = Refusal {
+            code: RefuseCode::NoPermission,
+            reason: "被控端没有允许终端".into(),
+        };
+        t.on_event(t0, Event::Refused(no.clone()));
+        assert_eq!(t.phase(), &Phase::Refused(no));
         t.on_event(t0, Event::Closed("流结束".into()));
         assert!(
             matches!(t.phase(), Phase::Refused(_)),

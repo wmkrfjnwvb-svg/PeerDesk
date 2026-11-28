@@ -219,7 +219,10 @@ async fn listing_sessions_and_refusals_come_back_with_reasons() {
     let (link, host, _nodes) = rig().await;
     let connector = Connector::new(Arc::new(|| {})).unwrap();
     let wait = |rx: std::sync::mpsc::Receiver<
-        Result<Vec<peerdesk_term::proto::SessionInfo>, String>,
+        Result<
+            Vec<peerdesk_term::proto::SessionInfo>,
+            peerdesk::gui::terminal::connect::ListFailure,
+        >,
     >| async move {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -237,7 +240,11 @@ async fn listing_sessions_and_refusals_come_back_with_reasons() {
     // 关掉终端权限：列会话也被拒，原因是被控端给的
     host.set_enabled(false);
     let why = wait(connector.list(Arc::clone(&link))).await.unwrap_err();
-    assert_eq!(why, term::NOT_ALLOWED);
+    assert_eq!(
+        why.code,
+        Some(peerdesk_term::proto::RefuseCode::NoPermission)
+    );
+    assert_eq!(why.details, term::NOT_ALLOWED);
     // 新开也被拒：标签进入“被拒”，带着原因
     let mut view = TermView::new("loopback", Tab::open(), Scheme::LIGHT);
     view.layout((80, 24), CellSize::default(), Instant::now());
@@ -254,7 +261,10 @@ async fn listing_sessions_and_refusals_come_back_with_reasons() {
     }
     assert_eq!(
         view.tab().phase(),
-        &Phase::Refused(term::NOT_ALLOWED.into())
+        &Phase::Refused(peerdesk::gui::terminal::tab::Refusal {
+            code: peerdesk_term::proto::RefuseCode::NoPermission,
+            reason: term::NOT_ALLOWED.into(),
+        })
     );
 }
 

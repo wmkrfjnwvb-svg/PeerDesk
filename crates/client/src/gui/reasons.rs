@@ -3,6 +3,7 @@
 //! `android/app/src/main/res/values*/strings.xml`（`reason_<代号>_cause`、`reason_<代号>_fix`）。
 
 use peerdesk_net::reason::{Action, Failure, Reason};
+use peerdesk_term::proto::RefuseCode;
 
 use super::i18n::{Lang, Strings};
 use super::transfers::{FileProblem, TransferFailure};
@@ -277,116 +278,71 @@ pub const fn fix(failure: &Failure, s: &Strings) -> &'static str {
     reason_text(failure.reason, s.lang).fix
 }
 
-/// 被控端拒绝终端（`Refused`）的几种原因。被控端发的是一句中文原文，这里按它的开头认出是哪一种，
-/// 再按界面语言说人话；认不出的（以后的新原因、老版本的写法）原文放进详情，给一句通用的话。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TermRefusal {
-    /// 被控端没有打开“允许远程终端”。
-    NotAllowed,
-    /// 被控端的程序没有终端功能。
-    NotInstalled,
-    /// 用着的时候被控端关掉了终端权限。
-    Revoked,
-    /// 被控端是无人值守的服务模式。
-    ServiceMode,
-    /// 会话数到上限了。
-    Full,
-    /// 要接回的会话不在了。
-    NoSuchSession,
-    /// shell 起不来。
-    ShellFailed,
-    /// 认不出。
-    Other,
-}
-
-impl TermRefusal {
-    /// 认出被控端给的原文是哪一种。
-    #[must_use]
-    pub fn of(reason: &str) -> Self {
-        const PREFIXES: [(&str, TermRefusal); 7] = [
-            ("被控端没有允许终端", TermRefusal::NotAllowed),
-            (
-                "这台电脑上的被控端没有启用终端功能",
-                TermRefusal::NotInstalled,
-            ),
-            ("被控端关闭了终端权限", TermRefusal::Revoked),
-            ("无人值守的服务模式下", TermRefusal::ServiceMode),
-            ("这台电脑上已经有", TermRefusal::Full),
-            ("没有编号为", TermRefusal::NoSuchSession),
-            ("启动 shell 失败", TermRefusal::ShellFailed),
-        ];
-        PREFIXES
-            .iter()
-            .find(|(p, _)| reason.starts_with(p))
-            .map_or(Self::Other, |(_, kind)| *kind)
-    }
-}
-
-/// 被控端拒绝终端的原因怎么说。
+/// 被控端拒绝终端的原因怎么说（按 `Refused` 里的种类；原文放进详情）。
 #[must_use]
-pub const fn term_refusal_text(kind: TermRefusal, lang: Lang) -> ReasonText {
+pub const fn term_refusal_text(kind: RefuseCode, lang: Lang) -> ReasonText {
     match lang {
         Lang::Zh => match kind {
-            TermRefusal::NotAllowed => t(
+            RefuseCode::NoPermission => t(
                 "对方没有打开终端权限。",
                 "请对方在 PeerDesk 的“设置 → 远程终端”里打开“允许远程终端”，再点重试。",
             ),
-            TermRefusal::NotInstalled => t(
+            RefuseCode::Unavailable => t(
                 "对方的 PeerDesk 没有终端功能。",
                 "请对方把 PeerDesk 升级到最新版本。",
             ),
-            TermRefusal::Revoked => t(
+            RefuseCode::Revoked => t(
                 "对方关掉了终端权限，这个会话已经结束。",
                 "需要时请对方重新打开“允许远程终端”，再新开一个。",
             ),
-            TermRefusal::ServiceMode => t(
+            RefuseCode::ServiceMode => t(
                 "对方以无人值守服务运行，这种模式下暂时不能用终端。",
                 "请对方登录桌面、用 PeerDesk 桌面程序被控，再重试。",
             ),
-            TermRefusal::Full => t(
+            RefuseCode::TooManySessions => t(
                 "对方电脑上的终端会话满了（最多 8 个）。",
                 "接回一个不用的会话，用“结束会话”关掉它，再新开。",
             ),
-            TermRefusal::NoSuchSession => t(
+            RefuseCode::NoSuchSession => t(
                 "这个会话已经不在了：它结束了，或者对方的 PeerDesk 重启过。",
                 "新开一个会话。",
             ),
-            TermRefusal::ShellFailed => t(
+            RefuseCode::ShellFailed => t(
                 "对方电脑上的命令行程序启动失败。",
                 "请对方确认自己的账户能正常登录、使用终端；原文在详情里。",
             ),
-            TermRefusal::Other => t("对方拒绝了终端。", "原因见详情；处理后再重试。"),
+            RefuseCode::Other => t("对方拒绝了终端。", "原因见详情；处理后再重试。"),
         },
         Lang::En => match kind {
-            TermRefusal::NotAllowed => t(
+            RefuseCode::NoPermission => t(
                 "The other computer has not allowed the terminal.",
                 "Ask them to turn on “Allow remote terminal” under Settings → Remote terminal in PeerDesk, then retry.",
             ),
-            TermRefusal::NotInstalled => t(
+            RefuseCode::Unavailable => t(
                 "PeerDesk on the other computer has no terminal support.",
                 "Ask them to update PeerDesk to the latest version.",
             ),
-            TermRefusal::Revoked => t(
+            RefuseCode::Revoked => t(
                 "The other computer turned off the terminal, so this session has ended.",
                 "Ask them to turn “Allow remote terminal” back on when needed, then start a new one.",
             ),
-            TermRefusal::ServiceMode => t(
+            RefuseCode::ServiceMode => t(
                 "The other computer runs as an unattended service, where the terminal is not available yet.",
                 "Ask them to sign in and host with the PeerDesk desktop app, then retry.",
             ),
-            TermRefusal::Full => t(
+            RefuseCode::TooManySessions => t(
                 "The other computer already has the maximum of 8 terminal sessions.",
                 "Reattach one you no longer need, end it with End session, then start a new one.",
             ),
-            TermRefusal::NoSuchSession => t(
+            RefuseCode::NoSuchSession => t(
                 "This session no longer exists: it ended, or PeerDesk on the other computer restarted.",
                 "Start a new session.",
             ),
-            TermRefusal::ShellFailed => t(
+            RefuseCode::ShellFailed => t(
                 "The shell failed to start on the other computer.",
                 "Ask them to check that their account can sign in and use a terminal. The details have the original message.",
             ),
-            TermRefusal::Other => t(
+            RefuseCode::Other => t(
                 "The other computer refused the terminal.",
                 "The details say why. Fix that and retry.",
             ),
@@ -509,45 +465,27 @@ mod tests {
     }
 
     #[test]
-    fn terminal_refusals_are_recognised_from_the_host_text() {
-        use peerdesk_term::session::SessionError;
-        let cases = [
-            (
-                peerdesk_net::term::NOT_ALLOWED.to_owned(),
-                TermRefusal::NotAllowed,
-            ),
-            (
-                peerdesk_net::term::NOT_INSTALLED.to_owned(),
-                TermRefusal::NotInstalled,
-            ),
-            (peerdesk_net::term::REVOKED.to_owned(), TermRefusal::Revoked),
-            (
-                peerdesk_term::shell::SERVICE_MODE_REFUSAL.to_owned(),
-                TermRefusal::ServiceMode,
-            ),
-            (SessionError::Full.message(), TermRefusal::Full),
-            (
-                SessionError::NoSuchSession(9).message(),
-                TermRefusal::NoSuchSession,
-            ),
-            (
-                "启动 shell 失败（/bin/zsh）：没有这个文件".to_owned(),
-                TermRefusal::ShellFailed,
-            ),
-            ("以后的新原因".to_owned(), TermRefusal::Other),
-        ];
-        for (text, kind) in cases {
-            assert_eq!(TermRefusal::of(&text), kind, "{text}");
-            let zh = term_refusal_text(kind, Lang::Zh);
-            let en = term_refusal_text(kind, Lang::En);
-            assert!(!zh.cause.is_empty() && !zh.fix.is_empty());
+    fn terminal_refusals_have_a_cause_and_a_fix_for_every_code() {
+        for code in [
+            RefuseCode::Other,
+            RefuseCode::NoPermission,
+            RefuseCode::ServiceMode,
+            RefuseCode::TooManySessions,
+            RefuseCode::ShellFailed,
+            RefuseCode::NoSuchSession,
+            RefuseCode::Revoked,
+            RefuseCode::Unavailable,
+        ] {
+            let zh = term_refusal_text(code, Lang::Zh);
+            let en = term_refusal_text(code, Lang::En);
+            assert!(!zh.cause.is_empty() && !zh.fix.is_empty(), "{code:?}");
             assert!(!has_ascii_word(zh.cause) && !en.cause.is_empty() && !en.fix.is_empty());
         }
         // 去哪里打开权限：和被控端设置页的名字一致
-        assert!(term_refusal_text(TermRefusal::NotAllowed, Lang::Zh)
+        assert!(term_refusal_text(RefuseCode::NoPermission, Lang::Zh)
             .fix
             .contains(ZH.allow_terminal));
-        assert!(term_refusal_text(TermRefusal::NotAllowed, Lang::En)
+        assert!(term_refusal_text(RefuseCode::NoPermission, Lang::En)
             .fix
             .contains(EN.allow_terminal));
         assert!(peerdesk_net::term::NOT_ALLOWED.contains(ZH.allow_terminal));

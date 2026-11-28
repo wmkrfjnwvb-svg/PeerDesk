@@ -29,6 +29,15 @@ pub struct Open {
     pub attach: Option<(u32, Option<u64>)>,
 }
 
+/// 列会话失败：被控端拒绝时有种类，网络出错时没有；原文放进详情。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListFailure {
+    /// 被控端给的种类。
+    pub code: Option<peerdesk_term::proto::RefuseCode>,
+    /// 原文。
+    pub details: String,
+}
+
 /// 转发事件的通道多大（加上网络层自己的 256 条）。
 const FORWARD: usize = 4;
 
@@ -76,18 +85,20 @@ impl Connector {
         }
     }
 
-    /// 列出被控端的终端会话。失败时是被控端给的原因（或网络错误的原文）。
-    pub fn list(&self, link: Arc<Link>) -> Receiver<Result<Vec<SessionInfo>, String>> {
+    /// 列出被控端的终端会话。失败时带上被控端给的种类（网络出错时没有）和原文。
+    pub fn list(&self, link: Arc<Link>) -> Receiver<Result<Vec<SessionInfo>, ListFailure>> {
         let (tx, rx) = mpsc::channel();
         let repaint = Arc::clone(&self.repaint);
         self.spawn(async move {
-            // 被控端拒绝时是它给的原因（`Connect`），其余是网络错误的原文
-            let result = net_term::list(&link).await.map_err(|e| {
-                if let peerdesk_net::NetError::Connect(reason) = e {
-                    reason
-                } else {
-                    e.to_string()
-                }
+            let result = net_term::list(&link).await.map_err(|e| match e {
+                net_term::ListError::Refused { code, reason } => ListFailure {
+                    code: Some(code),
+                    details: reason,
+                },
+                net_term::ListError::Net(e) => ListFailure {
+                    code: None,
+                    details: e.to_string(),
+                },
             });
             let _ = tx.send(result);
             repaint();

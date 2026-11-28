@@ -7,8 +7,9 @@ use peerdesk_term::proto::SessionInfo;
 use super::tab::{Link, Lost, Phase};
 use crate::gui::home::ago;
 use crate::gui::i18n::Strings;
-use crate::gui::reasons::{reason_text, term_refusal_text, TermRefusal};
+use crate::gui::reasons::{reason_text, term_refusal_text};
 use crate::gui::state::ViewPhase;
+use peerdesk_term::proto::RefuseCode;
 
 /// 状态条上的按钮。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,19 +119,18 @@ pub fn state_text(phase: &Phase, s: &Strings) -> Option<StateText> {
         Phase::Disconnected(Lost::Unsupported) => {
             problem(s.term_unsupported, s.term_unsupported_fix, None, None)
         }
-        Phase::Refused(reason) => {
-            let kind = TermRefusal::of(reason);
-            let t = term_refusal_text(kind, s.lang);
-            let action = match kind {
-                TermRefusal::Revoked | TermRefusal::NoSuchSession => StateAction::NewSession,
-                TermRefusal::NotAllowed
-                | TermRefusal::NotInstalled
-                | TermRefusal::ServiceMode
-                | TermRefusal::Full
-                | TermRefusal::ShellFailed
-                | TermRefusal::Other => StateAction::Retry,
+        Phase::Refused(refusal) => {
+            let t = term_refusal_text(refusal.code, s.lang);
+            let action = match refusal.code {
+                RefuseCode::Revoked | RefuseCode::NoSuchSession => StateAction::NewSession,
+                RefuseCode::NoPermission
+                | RefuseCode::Unavailable
+                | RefuseCode::ServiceMode
+                | RefuseCode::TooManySessions
+                | RefuseCode::ShellFailed
+                | RefuseCode::Other => StateAction::Retry,
             };
-            problem(t.cause, t.fix, Some(action), Some(reason))
+            problem(t.cause, t.fix, Some(action), Some(&refusal.reason))
         }
         Phase::Exited(code) => StateText {
             action: Some(StateAction::NewSession),
@@ -228,6 +228,13 @@ mod tests {
     use crate::gui::state::Status;
     use peerdesk_net::reason::{Failure, Reason};
 
+    fn refusal(code: RefuseCode, reason: &str) -> crate::gui::terminal::tab::Refusal {
+        crate::gui::terminal::tab::Refusal {
+            code,
+            reason: reason.into(),
+        }
+    }
+
     #[test]
     fn every_state_has_a_reason_and_a_way_out() {
         let s = &ZH;
@@ -295,11 +302,14 @@ mod tests {
             ),
             (Phase::Disconnected(Lost::Unsupported), None),
             (
-                Phase::Refused(peerdesk_net::term::NOT_ALLOWED.into()),
+                Phase::Refused(refusal(
+                    RefuseCode::NoPermission,
+                    peerdesk_net::term::NOT_ALLOWED,
+                )),
                 Some(StateAction::Retry),
             ),
             (
-                Phase::Refused(peerdesk_net::term::REVOKED.into()),
+                Phase::Refused(refusal(RefuseCode::Revoked, peerdesk_net::term::REVOKED)),
                 Some(StateAction::NewSession),
             ),
             (Phase::Exited(130), Some(StateAction::NewSession)),
@@ -324,8 +334,14 @@ mod tests {
         )
         .unwrap_or_else(|| text("", Severity::Info));
         assert_eq!(gone.cause, reason_text(Reason::PeerQuit, s.lang).cause);
-        let refused = state_text(&Phase::Refused(peerdesk_net::term::NOT_ALLOWED.into()), s)
-            .unwrap_or_else(|| text("", Severity::Info));
+        let refused = state_text(
+            &Phase::Refused(refusal(
+                RefuseCode::NoPermission,
+                peerdesk_net::term::NOT_ALLOWED,
+            )),
+            s,
+        )
+        .unwrap_or_else(|| text("", Severity::Info));
         assert_eq!(refused.cause, "对方没有打开终端权限。");
         assert_eq!(
             refused.details.as_deref(),
@@ -335,7 +351,7 @@ mod tests {
             state_text(&Phase::Exited(130), s).unwrap_or_else(|| text("", Severity::Problem));
         assert_eq!(exited.cause, "进程已退出（代码 130）。按回车开一个新的。");
         assert_eq!(exited.severity, Severity::Info);
-        let other = state_text(&Phase::Refused("新原因".into()), &EN)
+        let other = state_text(&Phase::Refused(refusal(RefuseCode::Other, "新原因")), &EN)
             .unwrap_or_else(|| text("", Severity::Info));
         assert_eq!(other.action, Some(StateAction::Retry));
     }
