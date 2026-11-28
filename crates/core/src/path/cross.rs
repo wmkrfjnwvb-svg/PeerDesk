@@ -24,6 +24,17 @@
 //! 每个源一条流 `cross/<序号>`（方向是它挂的方向）：短连接的空闲时间和文件大小从这里抽。每条 TCP 连接的两个方向各有一条
 //! 车道（[`super::Lane`]，名字 `cross/<序号>/<第几阵>/<第几条>`），丢包和周期性延迟的随机数从车道的流里抽，不动主流量的流。
 //! 交叉包不经过限速器、延迟噪声、接收端三层。
+//!
+//! # 更像真实的交叉流（[`CrossOptions`]，A3-1）
+//! A2-4b 里两条同 RTT 的 TCP 吞吐比收敛到 0.9995–1.0005：丢尾队列让两条流同时丢包，AIMD 在同步丢包下窗口收敛到相等。
+//! 真实的 TCP 随机得多（开始时刻、确认的时机、往返各不相同；主会话审 A2-4b 时提出）。三项，默认都是 0（和以前完全一样）：
+//! - `start_jitter_us`：开始时刻在 [start, start + 这么久] 里均匀抽（随机数流 `cross/<序号>/start`，只抽一次）；
+//! - `ack_jitter_us`：每个确认多一个 [0, 这么久] 的均匀延迟，同一条连接的确认不乱序（每条连接一条流
+//!   `cross/<序号>/<第几阵>/<第几条>/ack-jitter`）；
+//! - `extra_one_way_us`：这条流在共享瓶颈之外多走的单程延迟（到服务器的那一段），数据和确认各加一次。补 A2-3 第二步记下的限制：
+//!   以前交叉流的往返只有挂的那一段自己的传播延迟，比真实的短、比真实的“凶”。
+//!
+//! 默认值不抽任何随机数，所以不用这些选项的源，抽到的数和以前逐个相同。
 
 use std::collections::BTreeMap;
 
@@ -33,6 +44,17 @@ use super::dir::{DirState, Lane, Transit};
 use super::rng::{Dir, LayerRng};
 use super::tcp::{SackBlocks, TcpConfig, TcpReceiver, TcpSender, TcpStats};
 use super::Verdict;
+
+/// 交叉流更像真实的几项，见模块文档。默认都是 0：和以前完全一样。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CrossOptions {
+    /// 开始时刻的随机推迟上限（微秒）。
+    pub start_jitter_us: u64,
+    /// 每个确认的随机延迟上限（微秒），同一条连接不乱序。
+    pub ack_jitter_us: u64,
+    /// 共享瓶颈之外多走的单程延迟（微秒），数据和确认各加一次。
+    pub extra_one_way_us: u64,
+}
 
 /// 交叉流量的种类。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +95,24 @@ pub enum CrossSpec {
         start_on: bool,
         /// 开始的时刻。
         start: Time,
+    },
+    /// 按帧发的定速流：视频通话（Zoom、Teams 一类，不是我们的码率控制）。每 `1/fps` 秒一帧，
+    /// 一帧 `rate_bps / fps` 的数据切成 `packet_bytes` 的包，按 `rate_bps × pace_permille / 1000` 的速率排开发出
+    /// （WebRTC 节奏器默认是媒体码率的 2.5 倍，即 2500；0 是整帧同时进瓶颈）。和 [`Self::Cbr`] 的平均速率相同，
+    /// 区别只在帧周期的突发：多路共享窄瓶颈时，别人的周期性突发会被我们的排队判断采到（a3-plan 第 11 节）。
+    Frames {
+        /// 平均速率（比特每秒），0 是不发。
+        rate_bps: u64,
+        /// 帧率。
+        fps: u32,
+        /// 包长（字节）。
+        packet_bytes: usize,
+        /// 一帧内排开的速率是平均速率的多少千分比；0 是不排开。
+        pace_permille: u32,
+        /// 开始的时刻（第一帧）。
+        start: Time,
+        /// 结束的时刻（不含），`None` 是一直发。
+        stop: Option<Time>,
     },
 }
 
@@ -169,6 +209,8 @@ struct Flow {
     data_lane: Lane,
     ack_lane: Lane,
     finished: bool,
+    /// 确认抖动：自己的随机数流和上一个确认的到达时刻（`ack_jitter_us` 为 0 时没有）。
+    ack_jitter: Option<(LayerRng, Time)>,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +218,22 @@ enum Kind {
     Cbr {
         interval_ns: u64,
         packet_bytes: u64,
+        next_ns: Option<u64>,
+        stop_ns: Option<u64>,
+    },
+    Frames {
+        frame_ns: u64,
+        /// 一帧几个包（最后一个是余下的字节）。
+        per_frame: u64,
+        /// 一帧多少字节。
+        frame_bytes: u64,
+        /// 一帧里相邻两个包相隔多久（不排开时为 0）。
+        gap_ns: u64,
+        packet_bytes: u64,
+        /// 这一帧开始的时刻。
+        frame_ns_at: u64,
+        /// 这一帧已经发了几个包。
+        sent: u64,
         next_ns: Option<u64>,
         stop_ns: Option<u64>,
     },
@@ -205,6 +263,7 @@ enum Kind {
 #[derive(Debug, Clone)]
 pub struct Source {
     dir: Dir,
+    opts: CrossOptions,
     rng: LayerRng,
     stats: CrossStats,
     /// 已经结束的连接的 TCP 计数。
@@ -223,10 +282,74 @@ fn add_tcp(a: TcpStats, b: TcpStats) -> TcpStats {
 }
 
 impl Source {
-    /// 新源。`index` 是它在路径里的序号；`now` 之前的开始时刻按 `now` 算。
+    /// 新源。`index` 是它在路径里的序号；`now` 之前的开始时刻按 `now` 算；`opts` 见 [`CrossOptions`]。
     #[must_use]
-    pub fn new(seed: u64, index: usize, dir: Dir, spec: CrossSpec, now: Time) -> Self {
+    pub fn with_options(
+        seed: u64,
+        index: usize,
+        dir: Dir,
+        spec: CrossSpec,
+        opts: CrossOptions,
+        now: Time,
+    ) -> Self {
         let mut rng = LayerRng::new(seed, dir, &format!("cross/{index}"));
+        // 开始时刻的随机推迟：自己一条流，不动 `rng`（没有推迟时一个数也不抽）
+        let delay = if opts.start_jitter_us > 0 {
+            LayerRng::new(seed, dir, &format!("cross/{index}/start"))
+                .below(opts.start_jitter_us.saturating_add(1))
+        } else {
+            0
+        };
+        let spec = match spec {
+            CrossSpec::Cbr {
+                rate_bps,
+                packet_bytes,
+                start,
+                stop,
+            } => CrossSpec::Cbr {
+                rate_bps,
+                packet_bytes,
+                start: start.plus(delay),
+                stop,
+            },
+            CrossSpec::Frames {
+                rate_bps,
+                fps,
+                packet_bytes,
+                pace_permille,
+                start,
+                stop,
+            } => CrossSpec::Frames {
+                rate_bps,
+                fps,
+                packet_bytes,
+                pace_permille,
+                start: start.plus(delay),
+                stop,
+            },
+            CrossSpec::Tcp { cfg, start, bytes } => CrossSpec::Tcp {
+                cfg,
+                start: start.plus(delay),
+                bytes,
+            },
+            CrossSpec::Bursts {
+                cfg,
+                connections,
+                min_bytes,
+                max_bytes,
+                mean_off_us,
+                start_on,
+                start,
+            } => CrossSpec::Bursts {
+                cfg,
+                connections,
+                min_bytes,
+                max_bytes,
+                mean_off_us,
+                start_on,
+                start: start.plus(delay),
+            },
+        };
         let kind = match spec {
             CrossSpec::Cbr {
                 rate_bps,
@@ -247,6 +370,40 @@ impl Source {
                 Kind::Cbr {
                     interval_ns,
                     packet_bytes,
+                    next_ns: (rate_bps > 0).then_some(start_ns),
+                    stop_ns: stop.map(|t| t.micros().saturating_mul(1000)),
+                }
+            }
+            CrossSpec::Frames {
+                rate_bps,
+                fps,
+                packet_bytes,
+                pace_permille,
+                start,
+                stop,
+            } => {
+                let packet = u64::try_from(packet_bytes).unwrap_or(u64::MAX).max(1);
+                let frame_ns = 1_000_000_000 / u64::from(fps.max(1));
+                // 一帧的字节 = 速率 × 帧周期 / 8（至少 1 字节），切成整包加余下的一个
+                let frame_bytes =
+                    u64::try_from(u128::from(rate_bps) * u128::from(frame_ns) / 8_000_000_000)
+                        .unwrap_or(u64::MAX)
+                        .max(1);
+                let per_frame = frame_bytes.div_ceil(packet);
+                let pace_bps = u128::from(rate_bps) * u128::from(pace_permille) / 1000;
+                // 不排开（速率 0）时间隔为 0
+                let gap_ns = (u128::from(packet) * 8_000_000_000)
+                    .checked_div(pace_bps)
+                    .map_or(0, |g| u64::try_from(g).unwrap_or(u64::MAX));
+                let start_ns = start.max(now).micros().saturating_mul(1000);
+                Kind::Frames {
+                    frame_ns,
+                    per_frame,
+                    frame_bytes,
+                    gap_ns,
+                    packet_bytes: packet,
+                    frame_ns_at: start_ns,
+                    sent: 0,
                     next_ns: (rate_bps > 0).then_some(start_ns),
                     stop_ns: stop.map(|t| t.micros().saturating_mul(1000)),
                 }
@@ -289,6 +446,7 @@ impl Source {
         };
         Self {
             dir,
+            opts,
             rng,
             stats: CrossStats::default(),
             tcp_done: TcpStats::default(),
@@ -302,7 +460,7 @@ impl Source {
     pub fn stats(&self) -> CrossStats {
         let mut s = self.stats;
         let live: &[Flow] = match &self.kind {
-            Kind::Cbr { .. } => &[],
+            Kind::Cbr { .. } | Kind::Frames { .. } => &[],
             Kind::Tcp { flows, .. } | Kind::Bursts { flows, .. } => flows,
         };
         s.tcp = live
@@ -316,7 +474,7 @@ impl Source {
     pub fn bursts(&self) -> &[BurstRecord] {
         match &self.kind {
             Kind::Bursts { log, .. } => log,
-            Kind::Cbr { .. } | Kind::Tcp { .. } => &[],
+            Kind::Cbr { .. } | Kind::Frames { .. } | Kind::Tcp { .. } => &[],
         }
     }
 
@@ -325,7 +483,7 @@ impl Source {
     pub fn sender(&self) -> Option<&TcpSender> {
         match &self.kind {
             Kind::Tcp { flows, .. } | Kind::Bursts { flows, .. } => flows.first().map(|f| &f.snd),
-            Kind::Cbr { .. } => None,
+            Kind::Cbr { .. } | Kind::Frames { .. } => None,
         }
     }
 
@@ -333,7 +491,9 @@ impl Source {
     #[must_use]
     pub fn next_time(&self) -> Option<Time> {
         match &self.kind {
-            Kind::Cbr { next_ns, .. } => next_ns.map(|n| Time(n / 1000)),
+            Kind::Cbr { next_ns, .. } | Kind::Frames { next_ns, .. } => {
+                next_ns.map(|n| Time(n / 1000))
+            }
             Kind::Tcp { start, flows, .. } => {
                 start.or_else(|| flows.iter().filter_map(|f| f.snd.next_timer()).min())
             }
@@ -367,6 +527,42 @@ impl Source {
                 let next = n.saturating_add(*interval_ns);
                 *next_ns = stop_ns.is_none_or(|s| next < s).then_some(next);
             }
+            Kind::Frames {
+                frame_ns,
+                per_frame,
+                frame_bytes,
+                gap_ns,
+                packet_bytes,
+                frame_ns_at,
+                sent,
+                next_ns,
+                stop_ns,
+            } => {
+                let Some(n) = *next_ns else { return };
+                let size = (*packet_bytes).min(frame_bytes.saturating_sub(*sent * *packet_bytes));
+                let verdict = ctx.dir(dir).cross_arrive(Time(n / 1000), size);
+                self.stats.sent_packets += 1;
+                self.stats.sent_bytes += size;
+                match verdict {
+                    Verdict::Departs { start, .. } => {
+                        self.stats.wait_sum_us += start.since(Time(n / 1000));
+                        self.stats.wait_count += 1;
+                    }
+                    Verdict::TailDropped | Verdict::AqmDropped => self.stats.queue_dropped += 1,
+                }
+                *sent += 1;
+                // 这一帧还有包：隔 gap 再发（排开的速率不够在一帧里发完时，下一帧照样按帧时钟开始）；
+                // 发完了：下一帧按帧时钟开始
+                let next_frame = frame_ns_at.saturating_add(*frame_ns);
+                let next = if *sent < *per_frame && n.saturating_add(*gap_ns) < next_frame {
+                    n.saturating_add(*gap_ns)
+                } else {
+                    *frame_ns_at = next_frame;
+                    *sent = 0;
+                    next_frame
+                };
+                *next_ns = stop_ns.is_none_or(|s| next < s).then_some(next);
+            }
             Kind::Tcp {
                 cfg,
                 bytes,
@@ -375,7 +571,16 @@ impl Source {
             } => {
                 if start.take().is_some() {
                     let segs = bytes.map(|b| b.div_ceil(cfg.mss_bytes as u64).max(1));
-                    let mut flow = new_flow(ctx.seed, dir, index, self.generation, 0, *cfg, segs);
+                    let mut flow = new_flow(
+                        ctx.seed,
+                        dir,
+                        index,
+                        self.generation,
+                        0,
+                        *cfg,
+                        segs,
+                        self.opts.ack_jitter_us > 0,
+                    );
                     let mut out = Vec::new();
                     flow.snd.start(t, &mut out);
                     send_data(
@@ -388,10 +593,20 @@ impl Source {
                         0,
                         t,
                         &out,
+                        self.opts.extra_one_way_us,
                     );
                     flows.push(flow);
                 } else {
-                    timeouts(ctx, dir, &mut self.stats, flows, index, self.generation, t);
+                    timeouts(
+                        ctx,
+                        dir,
+                        &mut self.stats,
+                        flows,
+                        index,
+                        self.generation,
+                        t,
+                        self.opts.extra_one_way_us,
+                    );
                 }
             }
             Kind::Bursts {
@@ -416,8 +631,16 @@ impl Source {
                         let size = *min_bytes + self.rng.below(*max_bytes - *min_bytes + 1);
                         sizes.push(size);
                         let segs = Some(size.div_ceil(cfg.mss_bytes as u64).max(1));
-                        let mut flow =
-                            new_flow(ctx.seed, dir, index, self.generation, k, *cfg, segs);
+                        let mut flow = new_flow(
+                            ctx.seed,
+                            dir,
+                            index,
+                            self.generation,
+                            k,
+                            *cfg,
+                            segs,
+                            self.opts.ack_jitter_us > 0,
+                        );
                         let mut out = Vec::new();
                         flow.snd.start(t, &mut out);
                         let ki = usize::try_from(k).unwrap_or(usize::MAX);
@@ -431,6 +654,7 @@ impl Source {
                             ki,
                             t,
                             &out,
+                            self.opts.extra_one_way_us,
                         );
                         flows.push(flow);
                     }
@@ -441,7 +665,16 @@ impl Source {
                         sizes,
                     });
                 } else {
-                    timeouts(ctx, dir, &mut self.stats, flows, index, self.generation, t);
+                    timeouts(
+                        ctx,
+                        dir,
+                        &mut self.stats,
+                        flows,
+                        index,
+                        self.generation,
+                        t,
+                        self.opts.extra_one_way_us,
+                    );
                 }
             }
         }
@@ -451,7 +684,7 @@ impl Source {
     pub fn deliver(&mut self, ctx: &mut Ctx<'_>, index: usize, t: Time, item: Item) {
         let dir = self.dir;
         let (cfg, flows) = match &mut self.kind {
-            Kind::Cbr { .. } => return,
+            Kind::Cbr { .. } | Kind::Frames { .. } => return,
             Kind::Tcp { cfg, flows, .. } | Kind::Bursts { cfg, flows, .. } => (*cfg, flows),
         };
         if item.generation != self.generation {
@@ -473,6 +706,12 @@ impl Source {
                     .cross_transit(&mut flow.ack_lane, t, cfg.ack_bytes as u64)
                 {
                     Transit::Arrives { at, .. } => {
+                        let mut at = at.plus(self.opts.extra_one_way_us);
+                        if let Some((rng, last)) = flow.ack_jitter.as_mut() {
+                            at = at.plus(rng.below(self.opts.ack_jitter_us.saturating_add(1)));
+                            at = at.max(*last);
+                            *last = at;
+                        }
                         let it = Item {
                             src: item.src,
                             generation: item.generation,
@@ -498,6 +737,7 @@ impl Source {
                     item.flow,
                     t,
                     &out,
+                    self.opts.extra_one_way_us,
                 );
                 if flow.snd.is_done() && !flow.finished {
                     flow.finished = true;
@@ -525,6 +765,7 @@ impl Source {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn new_flow(
     seed: u64,
     dir: Dir,
@@ -533,6 +774,7 @@ fn new_flow(
     k: u32,
     cfg: TcpConfig,
     segs: Option<u64>,
+    ack_jitter: bool,
 ) -> Flow {
     let name = format!("cross/{src}/{generation}/{k}");
     Flow {
@@ -541,10 +783,17 @@ fn new_flow(
         data_lane: Lane::new(seed, dir, &name),
         ack_lane: Lane::new(seed, dir.other(), &name),
         finished: false,
+        ack_jitter: ack_jitter.then(|| {
+            (
+                LayerRng::new(seed, dir.other(), &format!("{name}/ack-jitter")),
+                Time::ZERO,
+            )
+        }),
     }
 }
 
 /// 超时的连接（定时器到期的那些）处理超时，重发。
+#[allow(clippy::too_many_arguments)]
 fn timeouts(
     ctx: &mut Ctx<'_>,
     dir: Dir,
@@ -553,12 +802,24 @@ fn timeouts(
     src: usize,
     generation: u64,
     t: Time,
+    extra_one_way_us: u64,
 ) {
     for (k, flow) in flows.iter_mut().enumerate() {
         if flow.snd.next_timer().is_some_and(|d| d <= t) {
             let mut out = Vec::new();
             flow.snd.on_timeout(t, &mut out);
-            send_data(ctx, dir, stats, flow, src, generation, k, t, &out);
+            send_data(
+                ctx,
+                dir,
+                stats,
+                flow,
+                src,
+                generation,
+                k,
+                t,
+                &out,
+                extra_one_way_us,
+            );
         }
     }
 }
@@ -575,6 +836,7 @@ fn send_data(
     k: usize,
     t: Time,
     out: &[u64],
+    extra_one_way_us: u64,
 ) {
     let size = flow.snd_mss();
     for seq in out {
@@ -585,7 +847,7 @@ fn send_data(
                 stats.wait_sum_us += wait_us;
                 stats.wait_count += 1;
                 ctx.push(
-                    at,
+                    at.plus(extra_one_way_us),
                     Item {
                         src,
                         generation,
@@ -643,7 +905,8 @@ mod tests {
             start: Time(0),
             bytes: None,
         };
-        let mut s = Source::new(1, 0, Dir::Forward, spec, Time(0));
+        let mut s =
+            Source::with_options(1, 0, Dir::Forward, spec, CrossOptions::default(), Time(0));
         s.fire(&mut ctx, 0, Time(0));
         let sent = s.stats().sent_packets;
         assert_eq!(sent, 10, "初始窗口 10 个包");
@@ -670,7 +933,7 @@ mod tests {
             start: Time(0),
             stop: None,
         };
-        let mut c = Source::new(1, 1, Dir::Forward, cbr, Time(0));
+        let mut c = Source::with_options(1, 1, Dir::Forward, cbr, CrossOptions::default(), Time(0));
         c.deliver(&mut ctx, 1, Time(50), stale);
         assert_eq!(c.stats(), CrossStats::default());
     }
