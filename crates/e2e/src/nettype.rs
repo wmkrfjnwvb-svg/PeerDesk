@@ -361,8 +361,10 @@ fn ideal_lan() -> (PathConfig, u64, u64) {
 /// - 速率：安静 30–300 Mbps、拥挤 10–100 Mbps，对数均匀（**假设**：类型调研第 2 节没有可用的分布）；
 /// - 单程 1–3 ms（假设）；
 /// - 不乱序抖动：RFC 8868 的 NR-BPDV，标准差安静 1–2 ms、拥挤 2–5 ms（假设）；
-/// - 尖峰：每次 100 ms、延迟 200–400 ms（每次在一半到全部之间），平均间隔安静 125 s、拥挤 7.5 s，
-///   使“延迟 > 200 ms 的时间比例”= 100 ms ÷ 间隔 = 0.08% 和 1.34%，对上腾讯的两个数（长度和幅度是**假设**）；
+/// - 尖峰：每次 100 ms、延迟 200–400 ms（每次在一半到全部之间，平均 300 ms），平均间隔安静 250 s、拥挤 15 s，
+///   使“延迟 > 200 ms 的时间比例”对上腾讯的两个数 0.08% 和 1.34%（长度和幅度是**假设**）。
+///   比例 =（尖峰长度 + 平均延迟 − 200 ms）÷ 间隔 =（100 + 100）ms ÷ 间隔：Wi-Fi 的抖动不乱序，尖峰结束之后发的包
+///   还排在被延迟的包后面，超过 200 ms 的时段比尖峰本身长（A3-2c 第一次核对时按 100 ms ÷ 间隔算，拥挤档量出来 2.4%，是这个原因）；
 /// - 省电唤醒（只在路由器 → 设备）：30% 的设备开（**假设**，笔记本电池模式；手机的数是 Tip 40–205 ms，电脑没有数据），
 ///   空闲 100 ms 后睡、醒来最多 40–205 ms；
 /// - 随机丢包 0–1%。
@@ -371,12 +373,12 @@ fn wifi_lan(d: &mut Draw, level: WifiLevel, a_end: bool) -> (PathConfig, u64, u6
         WifiLevel::Quiet => (
             d.log_uniform(30 * MBPS, 300 * MBPS),
             d.uniform(1_000, 2_000),
-            125_000 * MS,
+            250_000 * MS,
         ),
         WifiLevel::Crowded => (
             d.log_uniform(10 * MBPS, 100 * MBPS),
             d.uniform(2_000, 5_000),
-            7_500 * MS,
+            15_000 * MS,
         ),
     };
     let one_way = d.uniform(MS, 3 * MS);
@@ -1019,6 +1021,61 @@ mod tests {
             assert!(o.frames > 0 && o.first_picture_ms.is_some(), "{a:?}");
             // 5 秒的会话里中断最长 5 秒，恢复可能在会话结束之后：最多一次“路径变了”
             assert!(o.route_changes.len() <= 1, "{a:?}");
+        }
+    }
+
+    /// A3-2c：每种接入抽 1000 个，抽到的参数都在 a3-plan 第 1.1 节的范围里（出处见各分支的注释），
+    /// 有线三类的 AQM 比例在 50% 附近。
+    #[test]
+    fn drawn_parameters_stay_in_the_source_ranges() {
+        let within = |v: u64, lo: u64, hi: u64| (lo..=hi).contains(&v);
+        for a in Access::ALL {
+            let t = NetType::both(a, Public::Domestic);
+            let mut aqm = 0;
+            for seed in 0..1_000 {
+                let d = sample(&t, seed, 30_000_000).1;
+                let (up, down, ow, q) = (
+                    d.a.up_bps,
+                    d.b.down_bps,
+                    d.a.egress_one_way_us,
+                    d.a.up_queue_us,
+                );
+                let ok = match a {
+                    Access::Fiber => {
+                        within(up, 20 * MBPS, 1_000 * MBPS)
+                            && within(down, 100 * MBPS, 1_000 * MBPS)
+                            && within(ow, 3 * MS, 7 * MS)
+                            && within(q, 10 * MS, 30 * MS)
+                    }
+                    Access::WifiCable => {
+                        within(up, 4 * MBPS, 20 * MBPS)
+                            && within(down, 50 * MBPS, 300 * MBPS)
+                            && within(ow, 6 * MS, 12 * MS)
+                            && within(q, 65 * MS, 230 * MS)
+                    }
+                    Access::WifiDsl => {
+                        within(up, MBPS, 5 * MBPS)
+                            && within(down, 10 * MBPS, 50 * MBPS)
+                            && within(ow, 11 * MS, 17 * MS)
+                            && within(q, 150 * MS, 690 * MS)
+                    }
+                    Access::Cellular => {
+                        within(down, 5 * MBPS, 50 * MBPS) && within(ow, 15 * MS, 40 * MS)
+                    }
+                    Access::Starlink => {
+                        within(down, 50 * MBPS, 200 * MBPS)
+                            && within(up, 5 * MBPS, 20 * MBPS)
+                            && within(ow, 20 * MS, 40 * MS)
+                    }
+                    Access::Hotel => within(up, 2 * MBPS, 20 * MBPS) && within(ow, 5 * MS, 15 * MS),
+                };
+                assert!(ok, "{a:?} seed {seed}: {d:?}");
+                aqm += usize::from(d.a.up_aqm);
+                assert!(within(d.public_one_way_us, 10 * MS, 40 * MS));
+            }
+            if matches!(a, Access::Fiber | Access::WifiCable | Access::WifiDsl) {
+                assert!((440..=560).contains(&aqm), "{a:?} {aqm}");
+            }
         }
     }
 
