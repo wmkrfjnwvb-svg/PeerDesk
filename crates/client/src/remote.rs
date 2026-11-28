@@ -597,13 +597,18 @@ fn plan_upload(path: &Path) -> Result<(Upload, Vec<Skipped>), NetError> {
     ))
 }
 
+/// 扫描时跳过的文件，每个一行（原因加办法）。
+fn skipped_lines(skipped: &[Skipped]) -> Vec<String> {
+    skipped.iter().map(|s| format!("跳过：{s}")).collect()
+}
+
 async fn connect_async(args: ConnectArgs, out: &mut dyn Write) -> Result<u8, NetError> {
     let policy = Policy::recommended();
     let identity = Identity::load_or_create(&args.data_dir)?;
     let upload = match args.send.as_deref().map(plan_upload).transpose()? {
         Some((upload, skipped)) => {
-            for item in &skipped {
-                let _ = writeln!(out, "跳过：{item}");
+            for line in skipped_lines(&skipped) {
+                let _ = writeln!(out, "{line}");
             }
             Some(upload)
         }
@@ -1797,6 +1802,25 @@ mod tests {
             assert!(text.contains("无法采集屏幕"), "{text}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn skipped_files_are_listed_with_reason_and_fix() {
+        use peerdesk_net::fs_store::SkipReason;
+        let lines = skipped_lines(&[
+            Skipped {
+                path: "d/bad\u{fffd}.txt".into(),
+                reason: SkipReason::NotUtf8,
+            },
+            Skipped {
+                path: "d/link".into(),
+                reason: SkipReason::Symlink,
+            },
+        ]);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("跳过：") && lines[0].contains("改名后再传"));
+        assert!(lines[1].contains("符号链接") && lines[1].contains("d/link"));
+        assert!(skipped_lines(&[]).is_empty());
     }
 
     #[test]

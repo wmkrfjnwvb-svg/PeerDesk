@@ -461,6 +461,12 @@ pub enum FileMsg {
         /// 最终的相对路径。
         path: String,
     },
+    /// 发送方：扫描时跳过了这些文件（路径加原因编号），在 `Offer` 之前发，让对面的用户知道少了什么。
+    /// 只发给有 `FILE_CONFLICT` 的对端。原因编号见 `peerdesk_net::fs_store::SkipReason`。
+    Skipped {
+        /// （路径，原因编号）。
+        items: Vec<(String, u8)>,
+    },
 }
 
 impl FileMsg {
@@ -478,6 +484,7 @@ impl FileMsg {
             FileMsg::Resolve { .. } => "Resolve",
             FileMsg::Cancel => "Cancel",
             FileMsg::Renamed { .. } => "Renamed",
+            FileMsg::Skipped { .. } => "Skipped",
         }
     }
 
@@ -568,6 +575,12 @@ impl FileMsg {
             FileMsg::Renamed { index, path } => {
                 w.u8(10).u32(*index);
                 w.string16(path, MAX_PATH_LEN)?;
+            }
+            FileMsg::Skipped { items } => {
+                w.u8(12).u16(count(items.len())?);
+                for (path, code) in items {
+                    w.string16(path, MAX_PATH_LEN)?.u8(*code);
+                }
             }
         }
         Ok(w.into_vec())
@@ -678,6 +691,14 @@ impl FileMsg {
             11 => FileMsg::Abort {
                 reason: r.string16(MAX_REASON_LEN_LONG)?,
             },
+            12 => {
+                let n = count(&mut r)?;
+                let mut items = Vec::with_capacity(n.min(256));
+                for _ in 0..n {
+                    items.push((r.string16(MAX_PATH_LEN)?, r.u8()?));
+                }
+                FileMsg::Skipped { items }
+            }
             other => return Err(Error::UnknownMessage(other)),
         };
         r.finish()?;
@@ -925,10 +946,11 @@ fn pick_keep_both(
     store: &mut dyn Store,
     path: &str,
     taken: &BTreeSet<String>,
+    fold: bool,
 ) -> Result<Option<String>, Error> {
     for n in 2..=MAX_KEEP_BOTH_TRIES.saturating_add(1) {
         let candidate = keep_both_name(path, n);
-        if taken.contains(&candidate) {
+        if taken.contains(&name_key(&candidate, fold)) {
             continue;
         }
         if store.probe(&candidate)? == Probe::Free
@@ -938,6 +960,15 @@ fn pick_keep_both(
         }
     }
     Ok(None)
+}
+
+/// 判断两个路径是不是同一个名字用的键：不区分大小写的系统上先转小写。
+fn name_key(path: &str, fold: bool) -> String {
+    if fold {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    }
 }
 
 #[derive(Debug)]
@@ -1178,6 +1209,7 @@ impl FileSender {
             | FileMsg::Start { .. }
             | FileMsg::Data { .. }
             | FileMsg::End { .. }
+            | FileMsg::Skipped { .. }
             | FileMsg::Resolve { .. } => Err(unexpected("发送方", msg)),
         }
     }
@@ -1355,6 +1387,8 @@ enum Plan {
     Exists(FileStat),
     /// 不能接收。
     Refused(RefuseReason),
+    /// 目标系统不区分大小写，和这次传输里前面的某个文件（这个路径）同名：自动“两个都留”，不问。
+    Folded(String),
 }
 
 /// 接收方状态机。
@@ -1377,6 +1411,9 @@ pub struct FileReceiver {
     aborted: Option<String>,
     cancelled: bool,
     bytes_received: u64,
+    /// 因为不区分大小写和别的文件同名而自动改名的文件：和它同名的那个文件的路径。
+    folded: Vec<Option<String>>,
+    peer_skipped: Vec<(String, u8)>,
 }
 
 impl Default for FileReceiver {
@@ -1409,6 +1446,8 @@ impl FileReceiver {
             aborted: None,
             cancelled: false,
             bytes_received: 0,
+            folded: Vec::new(),
+            peer_skipped: Vec::new(),
         }
     }
 
@@ -1532,6 +1571,13 @@ impl FileReceiver {
                 self.aborted = Some(reason);
                 Ok(Vec::new())
             }
+            FileMsg::Skipped { items } => {
+                if !self.files.is_empty() || !self.peer_skipped.is_empty() {
+                    return Err(Error::Inconsistent("Skipped 必须在 Offer 之前、只发一次"));
+                }
+                self.peer_skipped = items;
+                Ok(Vec::new())
+            }
             FileMsg::Cancel => {
                 self.discard_current(store)?;
                 self.cancelled = true;
@@ -1552,13 +1598,21 @@ impl FileReceiver {
             return Err(Error::Inconsistent("Offer 重复或为空"));
         }
         let mut plans = Vec::with_capacity(files.len());
+        let fold = self.case_insensitive();
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
         for file in &files {
             // 不安全的路径说明对方有问题（或在攻击）：整个传输中止。
             check_path_safe(&file.path)?;
             if !self.opts.new_peer {
                 check_path(&file.path)?;
             }
-            plans.push(self.plan_one(file, store)?);
+            let key = name_key(&file.path, fold);
+            if fold && seen.contains_key(&key) {
+                plans.push(Plan::Folded(seen.get(&key).cloned().unwrap_or_default()));
+            } else {
+                seen.insert(key, file.path.clone());
+                plans.push(self.plan_one(file, store)?);
+            }
         }
         self.outcomes = vec![None; files.len()];
         self.files = files;
@@ -1576,7 +1630,7 @@ impl FileReceiver {
                     },
                     receiver: *stat,
                 }),
-                Plan::Free(..) | Plan::Refused(_) => None,
+                Plan::Free(..) | Plan::Refused(_) | Plan::Folded(_) => None,
             })
             .collect();
         self.plans = plans;
@@ -1607,6 +1661,23 @@ impl FileReceiver {
         }
     }
 
+    /// 本机系统的文件系统默认不区分大小写（Windows 的 NTFS、macOS 的 APFS）。
+    const fn case_insensitive(&self) -> bool {
+        matches!(self.opts.os, PeerOs::Windows | PeerOs::Mac)
+    }
+
+    /// 发送方在 Offer 之前报告的、它那边跳过的文件（路径，原因编号）。
+    #[must_use]
+    pub fn peer_skipped(&self) -> &[(String, u8)] {
+        &self.peer_skipped
+    }
+
+    /// 因为大小写和别的文件撞名而自动改了名的文件：和它同名的那个文件的路径。
+    #[must_use]
+    pub fn folded(&self) -> &[Option<String>] {
+        &self.folded
+    }
+
     fn plan_one(&self, file: &FileMeta, store: &mut dyn Store) -> Result<Plan, Error> {
         if self.opts.new_peer && check_name_for(self.opts.os, &file.path).is_err() {
             return Ok(Plan::Refused(RefuseReason::BadName));
@@ -1633,6 +1704,8 @@ impl FileReceiver {
                 mtime: stat.mtime,
             },
             Plan::Refused(reason) => Decision::Refuse { reason: *reason },
+            // 还不是最终答复，随便放一个占位
+            Plan::Folded(_) => Decision::Skip,
         }
     }
 
@@ -1652,7 +1725,10 @@ impl FileReceiver {
             return Err(Error::InvalidArgument("选择的数量和冲突的数量不一致"));
         }
         // 这次传输里所有文件用到的名字：“两个都留”的新名字不能和它们撞。
-        let mut taken: BTreeSet<String> = self.files.iter().map(|f| f.path.clone()).collect();
+        let fold = self.case_insensitive();
+        let mut taken: BTreeSet<String> =
+            self.files.iter().map(|f| name_key(&f.path, fold)).collect();
+        self.folded = vec![None; plans.len()];
         let mut choices = choices.iter();
         let mut decisions = Vec::with_capacity(plans.len());
         let mut renamed = Vec::new();
@@ -1673,6 +1749,24 @@ impl FileReceiver {
                     decision
                 }
                 Plan::Refused(reason) => self.refuse(i, reason),
+                Plan::Folded(first) => match pick_keep_both(store, &file.path, &taken, fold)? {
+                    Some(name) => {
+                        taken.insert(name_key(&name, fold));
+                        let hasher = blake3::Hasher::new();
+                        let decision = Decision::Accept {
+                            offset: 0,
+                            prefix_hash: *hasher.finalize().as_bytes(),
+                        };
+                        offer = Some((0, hasher));
+                        renamed.push((i, name.clone()));
+                        target = name;
+                        if let Some(slot) = self.folded.get_mut(i) {
+                            *slot = Some(first);
+                        }
+                        decision
+                    }
+                    None => self.refuse(i, RefuseReason::Other),
+                },
                 Plan::Exists(_) => match choices.next().copied().unwrap_or(Choice::Skip) {
                     Choice::Replace => {
                         replace = true;
@@ -1690,9 +1784,9 @@ impl FileReceiver {
                         }
                         Decision::Skip
                     }
-                    Choice::KeepBoth => match pick_keep_both(store, &file.path, &taken)? {
+                    Choice::KeepBoth => match pick_keep_both(store, &file.path, &taken, fold)? {
                         Some(name) => {
-                            taken.insert(name.clone());
+                            taken.insert(name_key(&name, fold));
                             let hasher = blake3::Hasher::new();
                             let decision = Decision::Accept {
                                 offset: 0,

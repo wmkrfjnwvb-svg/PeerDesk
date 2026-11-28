@@ -1035,3 +1035,60 @@ async fn cancel_while_the_conflict_dialog_is_open() {
     assert_eq!(results[0].outcome, Some(Outcome::Cancelled));
     assert_eq!(read(&remote.join("a.txt")), b"old");
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_report_what_the_host_skipped() {
+    use std::os::unix::ffi::OsStrExt;
+    for host_new in [true, false] {
+        let caps = if host_new { NEW } else { Caps(0) };
+        let p = connected(caps, caps).await;
+        let (remote, local) = (temp("hs-remote"), temp("hs-local"));
+        put(&remote.join("d/good.txt"), b"good", 1);
+        let raw = std::ffi::OsStr::from_bytes(b"bad\xffname.txt");
+        put(&remote.join("d").join(raw), b"raw", 1);
+        std::os::unix::fs::symlink("/etc", remote.join("d/link")).unwrap();
+        let results = browse::download(
+            &p.ctrl,
+            &remote.display().to_string(),
+            &names(&["d"]),
+            &local,
+            &Progress::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_path(&results, "d/good.txt").outcome, Some(Outcome::Done));
+        let skipped: Vec<_> = results
+            .iter()
+            .filter(|r| r.outcome == Some(Outcome::NotSent))
+            .collect();
+        if host_new {
+            assert_eq!(skipped.len(), 2, "{results:?}");
+            let utf8 = skipped.iter().find(|r| r.path.contains("bad")).unwrap();
+            assert!(utf8.note.as_deref().unwrap().contains("UTF-8"));
+            assert!(utf8.note.as_deref().unwrap().contains("改名后再传"));
+            let link = skipped.iter().find(|r| r.path == "d/link").unwrap();
+            assert!(link.note.as_deref().unwrap().contains("符号链接"));
+        } else {
+            // 老版本的线上没有这条消息：控制端看不到（被控端日志里有）
+            assert!(skipped.is_empty());
+        }
+    }
+
+    // 一个能传的都没有：只收到跳过的清单，也不报错
+    let p = connected(NEW, NEW).await;
+    let (remote, local) = (temp("hs2-remote"), temp("hs2-local"));
+    std::fs::create_dir_all(remote.join("e")).unwrap();
+    std::os::unix::fs::symlink("/etc", remote.join("e/only-link")).unwrap();
+    let results = browse::download(
+        &p.ctrl,
+        &remote.display().to_string(),
+        &names(&["e"]),
+        &local,
+        &Progress::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].outcome, Some(Outcome::NotSent));
+}

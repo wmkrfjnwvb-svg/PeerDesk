@@ -16,7 +16,7 @@ use peerdesk_core::proto::{Caps, PeerOs};
 use quinn::{RecvStream, SendStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::fs_store::{FsStore, Skipped};
+use crate::fs_store::{FsStore, SkipReason, Skipped};
 use crate::stream::{read_file_msgs, write_file_msg, write_kind, StreamKind};
 use crate::{Link, NetError};
 
@@ -97,6 +97,9 @@ pub struct TransferOpts<'a> {
     pub peer_os: PeerOs,
     /// 冲突怎么问用户；`None` 时一律“两个都留”（不会覆盖任何文件）。
     pub ask: Option<&'a ConflictAsk>,
+    /// 发送前扫描时跳过的文件：对端有 `FILE_CONFLICT` 时在 `Offer` 之前告诉它，让对面的用户知道少了什么
+    /// （下载时被控端是发送方，控制端的用户要看到）。
+    pub skipped: &'a [Skipped],
 }
 
 impl<'a> TransferOpts<'a> {
@@ -108,6 +111,7 @@ impl<'a> TransferOpts<'a> {
             caps: Caps(0),
             peer_os: PeerOs::Unknown,
             ask: None,
+            skipped: &[],
         }
     }
 
@@ -120,6 +124,7 @@ impl<'a> TransferOpts<'a> {
             caps,
             peer_os: caps.os(),
             ask: None,
+            skipped: &[],
         }
     }
 
@@ -127,6 +132,13 @@ impl<'a> TransferOpts<'a> {
     #[must_use]
     pub const fn with_ask(mut self, ask: Option<&'a ConflictAsk>) -> Self {
         self.ask = ask;
+        self
+    }
+
+    /// 指定要告诉对端的“发送时跳过的文件”。
+    #[must_use]
+    pub const fn with_skipped(mut self, skipped: &'a [Skipped]) -> Self {
+        self.skipped = skipped;
         self
     }
 
@@ -170,12 +182,19 @@ fn result_note(
     path: &str,
     outcome: Option<Outcome>,
     saved_as: Option<&str>,
+    folded: Option<&str>,
     stopped: Stopped,
     abort: Option<&str>,
     peer_os: PeerOs,
 ) -> Option<String> {
     match outcome {
-        Some(Outcome::Done) => saved_as.map(|name| format!("同名文件已经存在，两个都留了，新文件保存为：{name}")),
+        Some(Outcome::Done) => match (saved_as, folded) {
+            (Some(name), Some(first)) => Some(format!(
+                "目标系统不区分大小写，和 {first} 同名，新文件保存为：{name}"
+            )),
+            (Some(name), None) => Some(format!("同名文件已经存在，两个都留了，新文件保存为：{name}")),
+            (None, _) => None,
+        },
         Some(Outcome::Skipped) => Some(format!("已有同名文件，按你的选择没有传：{path}")),
         Some(Outcome::Failed) => Some(format!(
             "传完后校验不通过（内容和原文件不一致）：{path}。重新传一次；反复出现请检查两边的磁盘和网络。"
@@ -197,6 +216,7 @@ fn results(
     files: &[FileMeta],
     outcomes: &[Option<Outcome>],
     saved_as: impl Fn(usize) -> Option<String>,
+    folded: impl Fn(usize) -> Option<String>,
     stopped: Stopped,
     abort: Option<&str>,
     peer_os: PeerOs,
@@ -215,6 +235,7 @@ fn results(
                     &file.path,
                     outcome,
                     saved_as.as_deref(),
+                    folded(i).as_deref(),
                     stopped,
                     abort,
                     peer_os,
@@ -247,7 +268,8 @@ fn advance(progress: &Progress, msg: &FileMsg) {
         | FileMsg::Abort { .. }
         | FileMsg::Resolve { .. }
         | FileMsg::Cancel
-        | FileMsg::Renamed { .. } => {}
+        | FileMsg::Renamed { .. }
+        | FileMsg::Skipped { .. } => {}
     }
 }
 
@@ -428,8 +450,24 @@ pub async fn send_on(
     let progress = opts.progress;
     let new_peer = opts.new_peer();
     let (files, mut unsent) = partition(files, new_peer);
+    let skipped_msg = (new_peer && !opts.skipped.is_empty()).then(|| FileMsg::Skipped {
+        items: opts
+            .skipped
+            .iter()
+            .take(peerdesk_core::file::MAX_FILES)
+            .map(|s| {
+                (
+                    fit_reason(&s.path, peerdesk_core::file::MAX_PATH_LEN),
+                    s.reason.code(),
+                )
+            })
+            .collect(),
+    });
     if files.is_empty() {
-        // 没有能发的：不开始传输，对端读到流结束就正常返回
+        // 没有能发的：不开始传输，对端读到流结束就正常返回（但跳过了什么还是要告诉它）
+        if let Some(msg) = &skipped_msg {
+            let _ = write_file_msg(&mut send, msg).await;
+        }
         let _ = send.finish();
         return Ok((unsent, 0));
     }
@@ -439,6 +477,9 @@ pub async fn send_on(
     advance(progress, &offer);
     let wrote = async {
         wrote?;
+        if let Some(msg) = &skipped_msg {
+            write_file_msg(&mut send, msg).await?;
+        }
         write_file_msg(&mut send, &offer).await
     }
     .await;
@@ -607,6 +648,7 @@ pub async fn send_on(
         &files,
         sender.outcomes(),
         |i| sender.saved_as().get(i).cloned().flatten(),
+        |_| None,
         stopped,
         sender.abort_reason(),
         opts.peer_os,
@@ -725,12 +767,26 @@ pub async fn receive_on(
         Stopped::No
     };
     let targets = receiver.targets().to_vec();
-    Ok(results(
+    let folded = receiver.folded().to_vec();
+    let mut out = results(
         &files,
         receiver.outcomes(),
         |i| targets.get(i).cloned(),
+        |i| folded.get(i).cloned().flatten(),
         stopped,
         receiver.aborted(),
         PeerOs::current(),
-    ))
+    );
+    // 发送方那边跳过的文件，也让用户看到
+    out.extend(skipped_results(
+        receiver
+            .peer_skipped()
+            .iter()
+            .map(|(path, code)| Skipped {
+                path: path.clone(),
+                reason: SkipReason::from_code(*code),
+            })
+            .collect(),
+    ));
+    Ok(out)
 }

@@ -263,7 +263,10 @@ pub async fn serve_with(
                     crate::note!(warn, "文件管理：下载时跳过 {s}");
                 }
                 write_msg(&mut send, &reply(Reply::Ready)?).await?;
-                let opts = TransferOpts::new(progress).with_caps(caps);
+                // 跳过了什么也告诉控制端（对端有 FILE_CONFLICT 时）
+                let opts = TransferOpts::new(progress)
+                    .with_caps(caps)
+                    .with_skipped(&skipped);
                 let (mut results, _) =
                     send_on(send, recv, Path::new(dir), files, &opts, Ok(())).await?;
                 results.extend(skipped_results(skipped));

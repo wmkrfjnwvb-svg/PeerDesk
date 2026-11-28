@@ -286,6 +286,34 @@ pub enum SkipReason {
     Unreadable(String),
 }
 
+impl SkipReason {
+    /// 线上编号（`FileMsg::Skipped` 里用）。
+    #[must_use]
+    pub const fn code(&self) -> u8 {
+        match self {
+            SkipReason::NotUtf8 => 1,
+            SkipReason::BadChars => 2,
+            SkipReason::TooLong => 3,
+            SkipReason::Symlink => 4,
+            SkipReason::Special => 5,
+            SkipReason::Unreadable(_) => 6,
+        }
+    }
+
+    /// 从线上编号还原；不认识的和“读不了”一样处理（具体原因没有带过来）。
+    #[must_use]
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => SkipReason::NotUtf8,
+            2 => SkipReason::BadChars,
+            3 => SkipReason::TooLong,
+            4 => SkipReason::Symlink,
+            5 => SkipReason::Special,
+            _ => SkipReason::Unreadable("对方没有说明原因".into()),
+        }
+    }
+}
+
 impl Skipped {
     /// 给用户看的话：原因加办法。
     #[must_use]

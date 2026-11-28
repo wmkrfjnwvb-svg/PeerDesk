@@ -936,3 +936,109 @@ fn every_failure_explains_cause_and_fix() {
     }
     assert!(explain(&Error::UnsafePath("../x".into())).contains("../x"));
 }
+
+fn windows_or(os: PeerOs) -> ReceiverOptions {
+    ReceiverOptions {
+        mode: ConflictMode::AskPeer,
+        new_peer: true,
+        os,
+    }
+}
+
+#[test]
+fn case_only_collisions_are_renamed_where_the_file_system_ignores_case() {
+    for (os, folds) in [
+        (PeerOs::Windows, true),
+        (PeerOs::Mac, true),
+        (PeerOs::Linux, false),
+    ] {
+        let mut p = pair(
+            &[
+                ("A.txt", b"upper"),
+                ("sub/B.txt", b"b"),
+                ("a.txt", b"lower"),
+                ("SUB/b.TXT", b"c"),
+            ],
+            ConflictMode::AskPeer,
+            true,
+        );
+        p.receiver = FileReceiver::with_options(windows_or(os));
+        p.offer();
+        // 不问用户：没有冲突要选
+        assert!(p.sender.conflicts().is_none(), "{os:?}");
+        p.run();
+        assert_eq!(p.sender.outcomes(), &[Some(Outcome::Done); 4], "{os:?}");
+        assert_eq!(p.dst.finished["A.txt"].0, b"upper");
+        assert_eq!(p.dst.finished["sub/B.txt"].0, b"b");
+        if folds {
+            assert_eq!(p.dst.finished["a (2).txt"].0, b"lower", "{os:?}");
+            assert_eq!(p.dst.finished["SUB/b (2).TXT"].0, b"c", "{os:?}");
+            assert_eq!(p.sender.saved_as()[2].as_deref(), Some("a (2).txt"));
+            assert_eq!(
+                p.receiver.folded(),
+                &[
+                    None,
+                    None,
+                    Some("A.txt".to_owned()),
+                    Some("sub/B.txt".to_owned())
+                ]
+            );
+        } else {
+            assert_eq!(p.dst.finished["a.txt"].0, b"lower", "Linux 区分大小写");
+            assert!(p.receiver.folded().iter().all(Option::is_none));
+        }
+    }
+    // 改名后的名字也不能和别的文件只差大小写：A (2).txt 已经在这批里
+    let mut p = pair(
+        &[("a.txt", b"1"), ("A.txt", b"2"), ("A (2).TXT", b"3")],
+        ConflictMode::AskPeer,
+        true,
+    );
+    p.receiver = FileReceiver::with_options(windows_or(PeerOs::Windows));
+    p.offer();
+    p.run();
+    let mut names: Vec<_> = p.dst.finished.keys().cloned().collect();
+    names.sort();
+    assert_eq!(names, ["A (2).TXT", "A (3).txt", "a.txt"]);
+    // 老版本发送方：不发 Renamed，照样不丢文件
+    let mut p = pair(
+        &[("a.txt", b"1"), ("A.txt", b"2")],
+        ConflictMode::AskPeer,
+        false,
+    );
+    p.receiver = FileReceiver::with_options(ReceiverOptions {
+        mode: ConflictMode::AskPeer,
+        new_peer: false,
+        os: PeerOs::Mac,
+    });
+    p.offer();
+    p.run();
+    assert_eq!(p.dst.finished["A (2).txt"].0, b"2");
+}
+
+#[test]
+fn skipped_report_comes_before_the_offer() {
+    let msg = FileMsg::Skipped {
+        items: vec![("d/bad\u{fffd}".into(), 1), ("d/link".into(), 4)],
+    };
+    assert_eq!(FileMsg::decode(&msg.encode().unwrap()).unwrap(), msg);
+    assert_eq!(msg.name(), "Skipped");
+    let mut r = FileReceiver::with_options(opts(ConflictMode::Local, true));
+    let mut dst = MemStore::default();
+    assert!(r.on_msg(msg.clone(), &mut dst).unwrap().is_empty());
+    assert_eq!(r.peer_skipped().len(), 2);
+    assert!(r.on_msg(msg.clone(), &mut dst).is_err(), "只能发一次");
+    // 在 Offer 之后发是错的
+    let mut r = FileReceiver::with_options(opts(ConflictMode::Local, true));
+    r.on_msg(
+        FileMsg::Offer {
+            files: vec![meta("a", b"")],
+        },
+        &mut dst,
+    )
+    .unwrap();
+    assert!(r.on_msg(msg.clone(), &mut dst).is_err());
+    // 发送方不该收到
+    let mut s = FileSender::with_peer(vec![meta("a", b"")], true).unwrap();
+    assert!(s.on_msg(&msg, &mut dst).is_err());
+}
