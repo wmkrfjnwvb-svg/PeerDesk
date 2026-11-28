@@ -9,7 +9,8 @@ use peerdesk_core::proto::Caps;
 use quinn::{RecvStream, SendStream};
 
 use crate::files::{
-    receive_on, send_on, skipped_results, ConflictAsk, FileResult, Progress, TransferOpts,
+    finished, receive_checked, receive_on, send_checked, send_on, skipped_results, ConflictAsk,
+    FileResult, Progress, TransferOpts,
 };
 use crate::fs_store::{scan_report, Skipped};
 use crate::stream::{write_kind, StreamKind};
@@ -345,9 +346,11 @@ pub async fn upload_with(
         return Err(refused(reply));
     }
     let opts = TransferOpts::for_link(progress, link).with_ask(ask);
-    let (mut results, _) = send_on(send, recv, local_dir, files, &opts, Ok(())).await?;
+    let (mut results, _, aborted) =
+        send_checked(send, recv, local_dir, files, &opts, Ok(())).await?;
     results.extend(skipped_results(skipped));
-    Ok(results)
+    // 对方中止了（磁盘满了、不允许传文件……）：说出对方的原因
+    finished(results, aborted)
 }
 
 /// 把对方 `remote_dir` 下的 `names` 下载到本机的 `local_dir`。
@@ -386,7 +389,9 @@ pub async fn download_with(
         return Err(refused(reply));
     }
     let opts = TransferOpts::for_link(progress, link).with_ask(ask);
-    receive_on(send, recv, local_dir, &opts, ConflictMode::Local).await
+    let (results, aborted) =
+        receive_checked(send, recv, local_dir, &opts, ConflictMode::Local).await?;
+    finished(results, aborted)
 }
 
 #[cfg(test)]
