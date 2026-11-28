@@ -62,7 +62,6 @@ pub struct Engine {
     emu: Emu,
     ring: Ring,
     unknown_since: Option<u64>,
-    pending_overlong_end: Option<u64>,
 }
 
 impl Engine {
@@ -89,7 +88,6 @@ impl Engine {
             emu,
             ring: Ring::new(ring, 0),
             unknown_since: None,
-            pending_overlong_end: None,
         }
     }
 
@@ -367,7 +365,18 @@ mod tests {
                     self.emu.feed(bytes);
                     self.next = at + u64::try_from(bytes.len()).unwrap();
                 }
-                other => panic!("不该收到 {other:?}"),
+                TermMsg::Open { .. }
+                | TermMsg::Attach { .. }
+                | TermMsg::List
+                | TermMsg::Opened { .. }
+                | TermMsg::Sessions { .. }
+                | TermMsg::Exit { .. }
+                | TermMsg::Input { .. }
+                | TermMsg::Resize { .. }
+                | TermMsg::SetTheme { .. }
+                | TermMsg::Ack { .. }
+                | TermMsg::Close
+                | TermMsg::Refused { .. } => panic!("不该收到 {msg:?}"),
             }
         }
     }
@@ -684,7 +693,7 @@ mod tests {
             .iter()
             .map(|a| match a {
                 Action::Send(TermMsg::Output { bytes, .. }) => bytes.len(),
-                other => panic!("{other:?}"),
+                Action::Send(_) | Action::NeedSnapshot { .. } | Action::Stalled => panic!("{a:?}"),
             })
             .collect();
         assert_eq!(sizes, vec![MAX_OUTPUT, MAX_OUTPUT, 5]);
@@ -725,8 +734,10 @@ mod tests {
         e.on_pty_output(b"\x1b[14t\x1b]11;?\x07");
         let r = String::from_utf8(e.take_replies()).unwrap();
         assert!(r.contains("\x1b[4;192;400t"), "{r:?}");
-        let mut t = Theme::default();
-        t.bg = [1, 2, 3];
+        let t = Theme {
+            bg: [1, 2, 3],
+            ..Theme::default()
+        };
         e.set_theme(t);
         e.on_pty_output(b"\x1b]11;?\x07");
         assert!(String::from_utf8(e.take_replies())
