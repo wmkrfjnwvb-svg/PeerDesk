@@ -17,7 +17,7 @@ use peerdesk_core::session::SessionConfig;
 use peerdesk_core::signal::{format_code, parse_code};
 use peerdesk_net::controller::{self, ControllerOptions, Upload};
 use peerdesk_net::demo::{to_bmp, CountSink};
-use peerdesk_net::fs_store::scan;
+use peerdesk_net::fs_store::{scan_report, Skipped};
 use peerdesk_net::host::{self, HostOptions, InputSink, Permissions};
 use peerdesk_net::identity::{parse_hex, to_hex};
 use peerdesk_net::netcheck::prepare_host;
@@ -72,6 +72,7 @@ pub(crate) fn session(identity: &Identity, policy: &Policy, auth: Auth) -> Sessi
             .with(Caps::FEC_RS)
             .with(Caps::HOST_STATS)
             .with(Caps::FILE_BROWSE)
+            .with(Caps::FILE_CONFLICT)
             .with(Caps::VIEW_SIZE)
             .with(Caps::TRANSPORT_CC)
             .with(Caps::PROBE_TRAIN)
@@ -399,6 +400,9 @@ async fn host_async(args: HostArgs, out: &mut dyn Write) -> Result<u8, NetError>
                 );
                 for file in &report.files {
                     let _ = writeln!(out, "  {} {:?}", file.path, file.outcome);
+                    if let Some(note) = &file.note {
+                        let _ = writeln!(out, "    {note}");
+                    }
                 }
             }
             Err(e) => {
@@ -575,21 +579,41 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
     Ok(parsed)
 }
 
-fn plan_upload(path: &Path) -> Result<Upload, NetError> {
+/// 要上传的文件，和扫描时跳过的（名字不是 UTF-8、符号链接等，要告诉用户）。
+fn plan_upload(path: &Path) -> Result<(Upload, Vec<Skipped>), NetError> {
     let bad = || NetError::Io(format!("无法上传：{}", path.display()));
     let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(bad)?;
     let root = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         Some(_) | None => PathBuf::from("."),
     };
-    let files = scan(&root, name)?;
-    Ok(Upload { root, files })
+    let scan = scan_report(&root, name)?;
+    Ok((
+        Upload {
+            root,
+            files: scan.files,
+        },
+        scan.skipped,
+    ))
+}
+
+/// 扫描时跳过的文件，每个一行（原因加办法）。
+fn skipped_lines(skipped: &[Skipped]) -> Vec<String> {
+    skipped.iter().map(|s| format!("跳过：{s}")).collect()
 }
 
 async fn connect_async(args: ConnectArgs, out: &mut dyn Write) -> Result<u8, NetError> {
     let policy = Policy::recommended();
     let identity = Identity::load_or_create(&args.data_dir)?;
-    let upload = args.send.as_deref().map(plan_upload).transpose()?;
+    let upload = match args.send.as_deref().map(plan_upload).transpose()? {
+        Some((upload, skipped)) => {
+            for line in skipped_lines(&skipped) {
+                let _ = writeln!(out, "{line}");
+            }
+            Some(upload)
+        }
+        None => None,
+    };
     // 通过服务器连接时用双栈端口（IPv6 的候选路径也能探测）；直接连地址时跟它同一地址族。
     // 系统不支持 IPv6 时退回 IPv4。
     let v4: SocketAddr = ([0, 0, 0, 0], 0).into();
@@ -1781,10 +1805,30 @@ mod tests {
     }
 
     #[test]
+    fn skipped_files_are_listed_with_reason_and_fix() {
+        use peerdesk_net::fs_store::SkipReason;
+        let lines = skipped_lines(&[
+            Skipped {
+                path: "d/bad\u{fffd}.txt".into(),
+                reason: SkipReason::NotUtf8,
+            },
+            Skipped {
+                path: "d/link".into(),
+                reason: SkipReason::Symlink,
+            },
+        ]);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("跳过：") && lines[0].contains("改名后再传"));
+        assert!(lines[1].contains("符号链接") && lines[1].contains("d/link"));
+        assert!(skipped_lines(&[]).is_empty());
+    }
+
+    #[test]
     fn relative_upload_path_uses_current_directory_as_root() {
         let name = format!("peerdesk-rel-{}.tmp", std::process::id());
         std::fs::write(&name, b"x").unwrap();
-        let upload = plan_upload(Path::new(&name)).unwrap();
+        let (upload, skipped) = plan_upload(Path::new(&name)).unwrap();
+        assert!(skipped.is_empty());
         std::fs::remove_file(&name).unwrap();
         assert_eq!(upload.root, PathBuf::from("."));
         assert_eq!(upload.files.len(), 1);

@@ -270,6 +270,12 @@ impl Caps {
     /// 第 4–15 位原本留给编码格式，一直没用过，协商同样是取交集，老版本没有这一位。
     pub const INPUT_STAMP: Caps = Caps(1 << 15);
 
+    /// 文件传输不静默覆盖、逐个文件拒绝、可取消（见 [`crate::file`]）：同名文件时接收方答复 `Exists`、
+    /// 发送方回 `Resolve`；名字放不下的只拒绝那一个（`Refuse`）；用户取消发 `Cancel`；
+    /// 中止原因最长 1000 字节。对端没有这一位时，线上的字节和老版本完全一样，接收方自己保留两个文件。
+    /// 用第 14 位：第 4–15 位原本留给编码格式，一直没用过；27–30 在其他分支上已经占了。
+    pub const FILE_CONFLICT: Caps = Caps(1 << 14);
+
     // 第 16 位起是功能能力位。老版本不发这些位，协商后的交集里也就没有，对应功能自动关闭。
     /// 剪贴板同步。
     pub const CLIPBOARD: Caps = Caps(1 << 16);
@@ -329,6 +335,7 @@ impl Caps {
             | Self::FEC_RS.0
             | Self::HOST_STATS.0
             | Self::FILE_BROWSE.0
+            | Self::FILE_CONFLICT.0
             | Self::VIEW_SIZE.0
             | Self::TRANSPORT_CC.0
             | Self::PROBE_TRAIN.0

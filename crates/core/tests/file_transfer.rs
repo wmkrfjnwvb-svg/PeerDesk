@@ -610,13 +610,22 @@ fn message_encoding_limits_and_errors() {
         FileMsg::decode(&[1, 0xff, 0xff]),
         Err(Error::TooManyItems { .. })
     ));
-    assert!(matches!(
-        FileMsg::Abort {
-            reason: "x".repeat(201)
-        }
-        .encode(),
-        Err(Error::StringTooLong { .. })
-    ));
+    // 中止原因：200 字节以内用老格式；更长的用新格式（最多 1000 字节）；再长的在字符边界截断，不报错
+    let long = FileMsg::Abort {
+        reason: "x".repeat(201),
+    };
+    assert_eq!(FileMsg::decode(&long.encode().unwrap()).unwrap(), long);
+    let huge = FileMsg::Abort {
+        reason: "字".repeat(400),
+    };
+    let FileMsg::Abort { reason } = FileMsg::decode(&huge.encode().unwrap()).unwrap() else {
+        panic!("应当是 Abort");
+    };
+    assert!(
+        reason.len() <= 1000 && reason.ends_with('…'),
+        "{}",
+        reason.len()
+    );
     assert!(matches!(
         FileMsg::Offer {
             files: vec![meta(&"p".repeat(1025), b"")]
@@ -698,9 +707,9 @@ fn mem_store_edge_cases() {
     assert!(s.read_partial("f", 100, 1).unwrap().is_empty());
     s.truncate("f", 1).unwrap();
     assert_eq!(s.partial_len("f").unwrap(), 1);
-    s.finish("f", 5).unwrap();
+    s.finish("f", 5, false).unwrap();
     assert_eq!(s.finished["f"], (b"a".to_vec(), 5));
-    s.finish("never-written", 0).unwrap();
+    s.finish("never-written", 0, false).unwrap();
     assert!(s.finished["never-written"].0.is_empty());
 }
 
