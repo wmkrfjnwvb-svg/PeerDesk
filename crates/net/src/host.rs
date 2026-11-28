@@ -353,6 +353,7 @@ pub async fn serve(
             }
         }
     };
+    link.set_peer_caps(caps);
     if needs_password {
         opts.limiter
             .lock()
@@ -549,7 +550,7 @@ pub async fn serve(
                                 let _ = send.finish();
                                 Err(NetError::Protocol("没有文件传输权限"))
                             }
-                            StreamKind::File => receive_files(send, recv, &root).await,
+                            StreamKind::File => receive_files(send, recv, &root, caps).await,
                             StreamKind::Clipboard => {
                                 let Some(clipboard) = clipboard else {
                                     return Err(NetError::Protocol("没有协商剪贴板，或者本机不允许"));
@@ -586,7 +587,7 @@ pub async fn serve(
                             }
                             // 文件管理：和文件传输用同一个权限开关
                             StreamKind::Browse => {
-                                crate::browse::serve(send, recv, allowed, &crate::files::Progress::default()).await
+                                crate::browse::serve_with(send, recv, allowed, &crate::files::Progress::default(), caps).await
                             }
                             StreamKind::Control | StreamKind::Signal | StreamKind::Crash => {
                                 Err(NetError::Protocol("会话里不该出现这种流"))

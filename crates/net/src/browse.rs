@@ -4,11 +4,14 @@
 use std::path::{Path, PathBuf};
 
 use peerdesk_core::browse::{sort_entries, Entry, Place, Reply, Request, MAX_ENTRIES, MAX_MSG};
-use peerdesk_core::file::FileMeta;
+use peerdesk_core::file::{ConflictMode, FileMeta};
+use peerdesk_core::proto::Caps;
 use quinn::{RecvStream, SendStream};
 
-use crate::files::{receive_on, send_on, FileResult, Progress};
-use crate::fs_store::scan;
+use crate::files::{
+    receive_on, send_on, skipped_results, ConflictAsk, FileResult, Progress, TransferOpts,
+};
+use crate::fs_store::{scan_report, Skipped};
 use crate::stream::{write_kind, StreamKind};
 use crate::{Link, NetError};
 
@@ -158,16 +161,28 @@ pub fn make(dir: &str, name: &str, folder: bool) -> Reply {
     }
 }
 
+/// 要传的文件清单，和扫描时跳过的（带原因，要让界面告诉用户）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Manifest {
+    /// 能传的文件，路径相对所在目录。
+    pub files: Vec<FileMeta>,
+    /// 跳过的。
+    pub skipped: Vec<Skipped>,
+}
+
 /// `dir` 下这些条目（文件或文件夹）的文件清单，路径相对 `dir`。
+/// 名字不是 UTF-8、符号链接等不能传的只跳过它们、记在 `skipped` 里，不让整批失败。
 ///
 /// # Errors
-/// 条目不存在、读不了。
-pub fn manifest(dir: &Path, names: &[String]) -> Result<Vec<FileMeta>, NetError> {
-    let mut files = Vec::new();
+/// 条目不存在、写法不对、文件太多。
+pub fn manifest(dir: &Path, names: &[String]) -> Result<Manifest, NetError> {
+    let mut out = Manifest::default();
     for name in names {
-        files.extend(scan(dir, name)?);
+        let scan = scan_report(dir, name)?;
+        out.files.extend(scan.files);
+        out.skipped.extend(scan.skipped);
     }
-    Ok(files)
+    Ok(out)
 }
 
 // ───────────────────────────── 流上的消息 ─────────────────────────────
@@ -199,10 +214,21 @@ async fn read_body(recv: &mut RecvStream) -> Result<Vec<u8>, NetError> {
 
 /// 回答一个浏览请求（流头已经读过）。`allowed` 为假时一律拒绝。返回传输的文件结果（浏览类请求为空）。
 pub async fn serve(
+    send: SendStream,
+    recv: RecvStream,
+    allowed: bool,
+    progress: &Progress,
+) -> Result<Vec<FileResult>, NetError> {
+    serve_with(send, recv, allowed, progress, Caps(0)).await
+}
+
+/// 同 [`serve`]，并带上会话协商出的能力（有 `FILE_CONFLICT` 时用新的线上格式：同名文件问对方、逐个文件拒绝、可取消）。
+pub async fn serve_with(
     mut send: SendStream,
     mut recv: RecvStream,
     allowed: bool,
     progress: &Progress,
+    caps: Caps,
 ) -> Result<Vec<FileResult>, NetError> {
     let request = Request::decode(&read_body(&mut recv).await?)?;
     let reply = |r: Reply| r.frame().map_err(NetError::from);
@@ -224,16 +250,24 @@ pub async fn serve(
         Request::Put { dir } => {
             if Path::new(dir).is_dir() {
                 write_msg(&mut send, &reply(Reply::Ready)?).await?;
-                return receive_on(send, recv, Path::new(dir), progress).await;
+                // 用户在对面：同名文件由控制端决定
+                let opts = TransferOpts::new(progress).with_caps(caps);
+                return receive_on(send, recv, Path::new(dir), &opts, ConflictMode::AskPeer).await;
             }
             Reply::Failed(format!("目标文件夹不存在：{dir}"))
         }
         Request::Get { dir, names } => match manifest(Path::new(dir), names) {
-            Ok(files) => {
+            Ok(Manifest { files, skipped }) => {
+                for s in &skipped {
+                    // 控制端看不到被控端跳过了什么：至少写进被控端的日志
+                    crate::note!(warn, "文件管理：下载时跳过 {s}");
+                }
                 write_msg(&mut send, &reply(Reply::Ready)?).await?;
-                return send_on(send, recv, Path::new(dir), files, progress, Ok(()))
-                    .await
-                    .map(|(results, _)| results);
+                let opts = TransferOpts::new(progress).with_caps(caps);
+                let (mut results, _) =
+                    send_on(send, recv, Path::new(dir), files, &opts, Ok(())).await?;
+                results.extend(skipped_results(skipped));
+                return Ok(results);
             }
             Err(e) => Reply::Failed(e.to_string()),
         },
@@ -272,6 +306,7 @@ fn refused(reply: Reply) -> NetError {
 }
 
 /// 把本机 `local_dir` 下的 `names`（文件或文件夹）上传到对方的 `remote_dir`。
+/// 同名文件一律“两个都留”（不会覆盖）；要问用户用 [`upload_with`]。
 ///
 /// # Errors
 /// 本机文件读不了、对方拒绝、连接中断。
@@ -282,7 +317,23 @@ pub async fn upload(
     remote_dir: &str,
     progress: &Progress,
 ) -> Result<Vec<FileResult>, NetError> {
-    let files = manifest(local_dir, names)?;
+    upload_with(link, local_dir, names, remote_dir, progress, None).await
+}
+
+/// 同 [`upload`]。对方有 `FILE_CONFLICT` 时，同名文件通过 `ask` 问用户（`None` 时一律“两个都留”）。
+/// 结果里包括扫描时跳过的文件（名字不是 UTF-8、符号链接等），带原因和办法。
+///
+/// # Errors
+/// 本机文件读不了、对方拒绝、连接中断。
+pub async fn upload_with(
+    link: &Link,
+    local_dir: &Path,
+    names: &[String],
+    remote_dir: &str,
+    progress: &Progress,
+    ask: Option<&ConflictAsk>,
+) -> Result<Vec<FileResult>, NetError> {
+    let Manifest { files, skipped } = manifest(local_dir, names)?;
     let request = Request::Put {
         dir: remote_dir.to_owned(),
     };
@@ -290,12 +341,14 @@ pub async fn upload(
     if reply != Reply::Ready {
         return Err(refused(reply));
     }
-    send_on(send, recv, local_dir, files, progress, Ok(()))
-        .await
-        .map(|(results, _)| results)
+    let opts = TransferOpts::for_link(progress, link).with_ask(ask);
+    let (mut results, _) = send_on(send, recv, local_dir, files, &opts, Ok(())).await?;
+    results.extend(skipped_results(skipped));
+    Ok(results)
 }
 
 /// 把对方 `remote_dir` 下的 `names` 下载到本机的 `local_dir`。
+/// 同名文件一律“两个都留”（不会覆盖）；要问用户用 [`download_with`]。
 ///
 /// # Errors
 /// 对方拒绝、本机写不了、连接中断。
@@ -306,6 +359,21 @@ pub async fn download(
     local_dir: &Path,
     progress: &Progress,
 ) -> Result<Vec<FileResult>, NetError> {
+    download_with(link, remote_dir, names, local_dir, progress, None).await
+}
+
+/// 同 [`download`]。同名文件通过 `ask` 问用户（`None` 时一律“两个都留”）。
+///
+/// # Errors
+/// 对方拒绝、本机写不了、连接中断。
+pub async fn download_with(
+    link: &Link,
+    remote_dir: &str,
+    names: &[String],
+    local_dir: &Path,
+    progress: &Progress,
+    ask: Option<&ConflictAsk>,
+) -> Result<Vec<FileResult>, NetError> {
     let request = Request::Get {
         dir: remote_dir.to_owned(),
         names: names.to_vec(),
@@ -314,7 +382,8 @@ pub async fn download(
     if reply != Reply::Ready {
         return Err(refused(reply));
     }
-    receive_on(send, recv, local_dir, progress).await
+    let opts = TransferOpts::for_link(progress, link).with_ask(ask);
+    receive_on(send, recv, local_dir, &opts, ConflictMode::Local).await
 }
 
 #[cfg(test)]

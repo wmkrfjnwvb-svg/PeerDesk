@@ -1,14 +1,21 @@
 //! 文件系统上的 [`Store`] 实现，以及发送前的目录扫描。
 //!
 //! 接收中的文件写在 `<名字>.part`，校验通过后改名为正式文件名。
-//! 所有路径都限制在根目录之内。
+//! 所有路径都限制在根目录之内，并且**不跟随符号链接**：接收目录之下的每一级路径（和 `.part`）
+//! 每次访问前都用 `symlink_metadata` 查一遍，是符号链接就拒绝（根目录本身可以是链接，例如 macOS 的 `/tmp`）。
+//! 剩下的竞争：检查和打开之间，别的进程仍有极短的时间窗口可以把某一级换成链接。标准库没有
+//! `O_NOFOLLOW`/`openat`，要彻底堵上得用平台层的系统调用；对“用户自己的接收目录”这个威胁模型
+//! （不是共享的、别人可写的目录），每次访问前检查已经挡住了现实中的情形（接收目录里事先放好的链接）。
 
-use std::fs::{self, File, OpenOptions};
+use std::fmt;
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use peerdesk_core::file::{check_path, FileMeta, Store, MAX_FILES};
+use peerdesk_core::file::{
+    check_path_safe, FileMeta, FileStat, Probe, RefuseReason, Store, MAX_FILES, MAX_PATH_LEN,
+};
 use peerdesk_core::Error;
 
 /// 未完成文件的后缀。
@@ -35,6 +42,45 @@ fn read_at(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+fn io_reason(e: &std::io::Error) -> RefuseReason {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        RefuseReason::NoPermission
+    } else {
+        RefuseReason::Other
+    }
+}
+
+fn mtime_of(meta: &Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t: SystemTime| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+/// 一个位置现在是什么（不跟随链接）。
+enum Spot {
+    Missing,
+    File(FileStat),
+    Dir,
+    Symlink,
+    Other,
+    Unreadable(RefuseReason),
+}
+
+fn look(path: &Path) -> Spot {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Spot::Symlink,
+        Ok(meta) if meta.is_file() => Spot::File(FileStat {
+            size: meta.len(),
+            mtime: mtime_of(&meta),
+        }),
+        Ok(meta) if meta.is_dir() => Spot::Dir,
+        Ok(_) => Spot::Other,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Spot::Missing,
+        Err(e) => Spot::Unreadable(io_reason(&e)),
+    }
+}
+
 impl FsStore {
     /// 创建。
     #[must_use]
@@ -43,7 +89,7 @@ impl FsStore {
     }
 
     fn final_path(&self, rel: &str) -> Result<PathBuf, Error> {
-        check_path(rel)?;
+        check_path_safe(rel)?;
         Ok(rel
             .split('/')
             .fold(self.root.clone(), |p, part| p.join(part)))
@@ -54,6 +100,58 @@ impl FsStore {
         path.push(PARTIAL_SUFFIX);
         Ok(PathBuf::from(path))
     }
+
+    /// 根目录以下、目标所在的每一级目录：有符号链接或不是目录就返回原因。还不存在的部分没问题（稍后会创建）。
+    fn blocked_parents(&self, rel: &str) -> Option<RefuseReason> {
+        match fs::metadata(&self.root) {
+            Ok(meta) if !meta.is_dir() => return Some(RefuseReason::InTheWay),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => return Some(io_reason(&e)),
+        }
+        let parts: Vec<&str> = rel.split('/').collect();
+        let parents = parts.len().saturating_sub(1);
+        let mut dir = self.root.clone();
+        for part in parts.iter().take(parents) {
+            dir.push(part);
+            match look(&dir) {
+                Spot::Missing => return None,
+                Spot::Symlink => return Some(RefuseReason::Symlink),
+                Spot::Dir => {}
+                // 文件或别的东西挡了路
+                Spot::File(_) | Spot::Other => return Some(RefuseReason::InTheWay),
+                Spot::Unreadable(reason) => return Some(reason),
+            }
+        }
+        None
+    }
+
+    /// 访问 `.part`（以及 `target` 为真时的正式文件）之前的检查：路径上不能有符号链接。
+    fn guard(&self, rel: &str, target: bool) -> Result<(), Error> {
+        let blocked =
+            |reason: RefuseReason| Error::Storage(format!("{}（{rel}）", reason_text(reason)));
+        if let Some(reason) = self.blocked_parents(rel) {
+            return Err(blocked(reason));
+        }
+        let partial = self.partial_path(rel)?;
+        if matches!(look(&partial), Spot::Symlink) {
+            return Err(blocked(RefuseReason::Symlink));
+        }
+        if target && matches!(look(&self.final_path(rel)?), Spot::Symlink) {
+            return Err(blocked(RefuseReason::Symlink));
+        }
+        Ok(())
+    }
+}
+
+fn reason_text(reason: RefuseReason) -> &'static str {
+    match reason {
+        RefuseReason::BadName => "名字不能用",
+        RefuseReason::InTheWay => "路径上有文件或文件夹挡着",
+        RefuseReason::Symlink => "路径上有符号链接，不跟随",
+        RefuseReason::NoPermission => "没有权限",
+        RefuseReason::Other => "不能写",
+    }
 }
 
 impl Store for FsStore {
@@ -61,7 +159,29 @@ impl Store for FsStore {
         read_at(&self.final_path(path)?, offset, len)
     }
 
+    fn probe(&mut self, path: &str) -> Result<Probe, Error> {
+        let (target, partial) = (self.final_path(path)?, self.partial_path(path)?);
+        if let Some(reason) = self.blocked_parents(path) {
+            return Ok(Probe::Refuse(reason));
+        }
+        // `.part` 位置上有链接或别的东西：这个文件没法安全地写
+        match look(&partial) {
+            Spot::Symlink => return Ok(Probe::Refuse(RefuseReason::Symlink)),
+            Spot::Dir | Spot::Other => return Ok(Probe::Refuse(RefuseReason::InTheWay)),
+            Spot::Unreadable(reason) => return Ok(Probe::Refuse(reason)),
+            Spot::Missing | Spot::File(_) => {}
+        }
+        Ok(match look(&target) {
+            Spot::Missing => Probe::Free,
+            Spot::File(stat) => Probe::Exists(stat),
+            Spot::Symlink => Probe::Refuse(RefuseReason::Symlink),
+            Spot::Dir | Spot::Other => Probe::Refuse(RefuseReason::InTheWay),
+            Spot::Unreadable(reason) => Probe::Refuse(reason),
+        })
+    }
+
     fn partial_len(&mut self, path: &str) -> Result<u64, Error> {
+        self.guard(path, false)?;
         let partial = self.partial_path(path)?;
         match fs::metadata(&partial) {
             Ok(meta) if meta.is_file() => Ok(meta.len()),
@@ -75,10 +195,12 @@ impl Store for FsStore {
     }
 
     fn read_partial(&mut self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
+        self.guard(path, false)?;
         read_at(&self.partial_path(path)?, offset, len)
     }
 
     fn write(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<(), Error> {
+        self.guard(path, false)?;
         let partial = self.partial_path(path)?;
         let mut file = OpenOptions::new()
             .write(true)
@@ -91,6 +213,7 @@ impl Store for FsStore {
     }
 
     fn truncate(&mut self, path: &str, len: u64) -> Result<(), Error> {
+        self.guard(path, false)?;
         let partial = self.partial_path(path)?;
         if let Some(parent) = partial.parent() {
             fs::create_dir_all(parent).map_err(|e| storage("创建目录", parent, &e))?;
@@ -104,7 +227,18 @@ impl Store for FsStore {
         file.set_len(len).map_err(|e| storage("截断", &partial, &e))
     }
 
-    fn finish(&mut self, path: &str, mtime: u64) -> Result<(), Error> {
+    fn discard_partial(&mut self, path: &str) -> Result<(), Error> {
+        self.guard(path, false)?;
+        let partial = self.partial_path(path)?;
+        match fs::remove_file(&partial) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(storage("删除", &partial, &e)),
+        }
+    }
+
+    fn finish(&mut self, path: &str, mtime: u64, replace: bool) -> Result<(), Error> {
+        self.guard(path, true)?;
         let (partial, target) = (self.partial_path(path)?, self.final_path(path)?);
         let file = OpenOptions::new()
             .write(true)
@@ -114,58 +248,181 @@ impl Store for FsStore {
         // 修改时间设置失败不影响文件内容，忽略。
         let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(mtime));
         drop(file);
-        // 同名文件已存在时覆盖。
+        // 没得到覆盖许可时，目标位置必须是空的。检查和改名之间有一个极短的窗口，
+        // 别的进程恰好在这时创建了同名文件会被覆盖；标准库没有“不覆盖的改名”，这里接受这个窗口。
+        if !replace && fs::symlink_metadata(&target).is_ok() {
+            return Err(Error::Storage(format!(
+                "目标已经有文件，没有得到覆盖许可：{}",
+                target.display()
+            )));
+        }
         fs::rename(&partial, &target).map_err(|e| storage("改名", &target, &e))
     }
 }
 
-fn scan_into(root: &Path, rel: &str, out: &mut Vec<FileMeta>) -> Result<(), Error> {
-    let path = rel
-        .split('/')
-        .fold(root.to_path_buf(), |p, part| p.join(part));
+/// 发送前挑出来没发的文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// 相对路径（名字不是合法 UTF-8 的用替换字符显示）。
+    pub path: String,
+    /// 原因。
+    pub reason: SkipReason,
+}
+
+/// 没发的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    /// 名字不是合法的 UTF-8（协议只传 UTF-8）。
+    NotUtf8,
+    /// 名字里有控制字符或反斜杠。
+    BadChars,
+    /// 路径超过 1024 字节。
+    TooLong,
+    /// 符号链接（不跟随，免得把目录之外的内容发出去）。
+    Symlink,
+    /// 不是普通文件（设备、管道……）。
+    Special,
+    /// 读不了。
+    Unreadable(String),
+}
+
+impl Skipped {
+    /// 给用户看的话：原因加办法。
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let p = &self.path;
+        match &self.reason {
+            SkipReason::NotUtf8 => {
+                format!("文件名不是合法的 UTF-8，没法传：{p}。在这台电脑上改名后再传。")
+            }
+            SkipReason::BadChars => {
+                format!("文件名里有换行、控制字符或反斜杠，没法传：{p}。改名后再传。")
+            }
+            SkipReason::TooLong => {
+                format!("路径太长（超过 {MAX_PATH_LEN} 字节），没法传：{p}。缩短名字，或者把它移到更浅的文件夹。")
+            }
+            SkipReason::Symlink => {
+                format!("是符号链接，不会跟随：{p}。要传的话，传它指向的真实文件。")
+            }
+            SkipReason::Special => {
+                format!("不是普通文件（设备、管道等），没法传：{p}。")
+            }
+            SkipReason::Unreadable(why) => {
+                format!("读不了：{p}（{why}）。检查文件权限后再传。")
+            }
+        }
+    }
+}
+
+impl fmt::Display for Skipped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.describe())
+    }
+}
+
+/// 扫描结果：能发的文件，和被跳过的（带原因）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scan {
+    /// 能发的文件。
+    pub files: Vec<FileMeta>,
+    /// 跳过的。
+    pub skipped: Vec<Skipped>,
+}
+
+fn join(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .fold(root.to_path_buf(), |p, part| p.join(part))
+}
+
+fn skip(out: &mut Scan, path: String, reason: SkipReason) {
+    out.skipped.push(Skipped { path, reason });
+}
+
+fn scan_into(root: &Path, rel: &str, out: &mut Scan, top: bool) -> Result<(), Error> {
+    let path = join(root, rel);
     // 不跟随符号链接：避免把根目录之外的内容发出去。
-    let meta = fs::symlink_metadata(&path).map_err(|e| storage("查看", &path, &e))?;
-    if meta.is_file() {
-        check_path(rel)?;
-        if out.len() >= MAX_FILES {
-            return Err(Error::TooManyItems {
-                len: out.len().saturating_add(1),
-                max: MAX_FILES,
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        // 最外层的名字是调用方给的：不存在就是调用方的错；里面的东西读不了只跳过它
+        Err(e) if top => return Err(storage("查看", &path, &e)),
+        Err(e) => {
+            skip(out, rel.to_owned(), SkipReason::Unreadable(e.to_string()));
+            return Ok(());
+        }
+    };
+    if meta.file_type().is_symlink() {
+        skip(out, rel.to_owned(), SkipReason::Symlink);
+    } else if meta.is_file() {
+        if rel.len() > MAX_PATH_LEN {
+            skip(out, rel.to_owned(), SkipReason::TooLong);
+        } else if check_path_safe(rel).is_err() {
+            skip(out, rel.to_owned(), SkipReason::BadChars);
+        } else {
+            if out.files.len() >= MAX_FILES {
+                return Err(Error::TooManyItems {
+                    len: out.files.len().saturating_add(1),
+                    max: MAX_FILES,
+                });
+            }
+            out.files.push(FileMeta {
+                path: rel.to_owned(),
+                size: meta.len(),
+                mtime: mtime_of(&meta),
             });
         }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t: SystemTime| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        out.push(FileMeta {
-            path: rel.to_owned(),
-            size: meta.len(),
-            mtime,
-        });
     } else if meta.is_dir() {
+        let entries = match fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(e) if top => return Err(storage("列出", &path, &e)),
+            Err(e) => {
+                skip(out, rel.to_owned(), SkipReason::Unreadable(e.to_string()));
+                return Ok(());
+            }
+        };
         let mut names = Vec::new();
-        for entry in fs::read_dir(&path).map_err(|e| storage("列出", &path, &e))? {
-            let entry = entry.map_err(|e| storage("列出", &path, &e))?;
-            match entry.file_name().into_string() {
-                Ok(name) => names.push(name),
-                Err(_) => return Err(Error::UnsafePath(path.display().to_string())),
+        for entry in entries {
+            match entry {
+                Ok(entry) => match entry.file_name().into_string() {
+                    Ok(name) => names.push(name),
+                    Err(raw) => {
+                        let shown = format!("{rel}/{}", raw.to_string_lossy());
+                        skip(out, shown, SkipReason::NotUtf8);
+                    }
+                },
+                Err(e) => skip(out, rel.to_owned(), SkipReason::Unreadable(e.to_string())),
             }
         }
         names.sort();
         for name in names {
-            scan_into(root, &format!("{rel}/{name}"), out)?;
+            scan_into(root, &format!("{rel}/{name}"), out, false)?;
         }
+    } else {
+        skip(out, rel.to_owned(), SkipReason::Special);
     }
     Ok(())
 }
 
 /// 列出 `root` 下名为 `name` 的文件，或名为 `name` 的目录里的所有文件（递归，按名字排序）。
-pub fn scan(root: &Path, name: &str) -> Result<Vec<FileMeta>, Error> {
-    check_path(name)?;
-    let mut out = Vec::new();
-    scan_into(root, name, &mut out)?;
+/// 名字不是 UTF-8、不能发的、符号链接、读不了的，不会让整个扫描失败：记在 `skipped` 里，让界面告诉用户。
+///
+/// # Errors
+/// `name` 本身写法不对（空、`..`、绝对路径），或者不存在，或者文件数超过上限。
+pub fn scan_report(root: &Path, name: &str) -> Result<Scan, Error> {
+    if name
+        .split('/')
+        .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err(Error::UnsafePath(name.to_owned()));
+    }
+    let mut out = Scan::default();
+    scan_into(root, name, &mut out, true)?;
     Ok(out)
+}
+
+/// 同 [`scan_report`]，但只返回能发的文件，跳过的不报告。给不需要提示用户的场合（测试、命令行已经打印过的）用；
+/// 界面和网络层用 [`scan_report`]。
+pub fn scan(root: &Path, name: &str) -> Result<Vec<FileMeta>, Error> {
+    scan_report(root, name).map(|s| s.files)
 }
 
 #[cfg(test)]
@@ -192,7 +449,7 @@ mod tests {
         assert!(store.read_partial("sub/a.bin", 99, 5).unwrap().is_empty());
         store.truncate("sub/a.bin", 5).unwrap();
         assert_eq!(store.partial_len("sub/a.bin").unwrap(), 5);
-        store.finish("sub/a.bin", 1_600_000_000).unwrap();
+        store.finish("sub/a.bin", 1_600_000_000, false).unwrap();
         assert_eq!(fs::read(root.join("sub/a.bin")).unwrap(), b"hello");
         assert!(!root.join("sub/a.bin.part").exists());
         let mtime = fs::metadata(root.join("sub/a.bin"))
@@ -207,7 +464,7 @@ mod tests {
         // 再传一次同名文件：覆盖
         store.truncate("sub/a.bin", 0).unwrap();
         store.write("sub/a.bin", 0, b"new").unwrap();
-        store.finish("sub/a.bin", 0).unwrap();
+        store.finish("sub/a.bin", 0, true).unwrap();
         assert_eq!(fs::read(root.join("sub/a.bin")).unwrap(), b"new");
         fs::remove_dir_all(&root).unwrap();
     }
@@ -228,7 +485,10 @@ mod tests {
             store.write("missing", 0, b"x"),
             Err(Error::Storage(_))
         ));
-        assert!(matches!(store.finish("missing", 0), Err(Error::Storage(_))));
+        assert!(matches!(
+            store.finish("missing", 0, false),
+            Err(Error::Storage(_))
+        ));
         for bad in ["../escape", "/abs", "a\\b"] {
             assert!(matches!(store.read(bad, 0, 1), Err(Error::UnsafePath(_))));
             assert!(matches!(store.partial_len(bad), Err(Error::UnsafePath(_))));
@@ -241,7 +501,10 @@ mod tests {
                 Err(Error::UnsafePath(_))
             ));
             assert!(matches!(store.truncate(bad, 0), Err(Error::UnsafePath(_))));
-            assert!(matches!(store.finish(bad, 0), Err(Error::UnsafePath(_))));
+            assert!(matches!(
+                store.finish(bad, 0, true),
+                Err(Error::UnsafePath(_))
+            ));
         }
         // .part 位置上是个目录
         fs::create_dir_all(root.join("d.part")).unwrap();
@@ -259,7 +522,10 @@ mod tests {
         // 目标位置是个非空目录：改名失败
         fs::create_dir_all(root.join("taken/inner")).unwrap();
         store.truncate("taken", 0).unwrap();
-        assert!(matches!(store.finish("taken", 0), Err(Error::Storage(_))));
+        assert!(matches!(
+            store.finish("taken", 0, true),
+            Err(Error::Storage(_))
+        ));
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -287,20 +553,65 @@ mod tests {
         assert!(matches!(scan(&root, "missing"), Err(Error::Storage(_))));
         assert!(matches!(scan(&root, "../x"), Err(Error::UnsafePath(_))));
 
-        // 名字不安全的文件让整个扫描失败，而不是被悄悄跳过。
-        // （带冒号的文件名在 Windows 上建不出来，所以只在 Unix 上测。）
+        // 带冒号的名字在 Linux 和 macOS 上是合法的名字，照常列出（接收方的系统放不下时由接收方拒绝）。
+        // （Windows 上建不出这样的文件，所以只在 Unix 上测。）
         #[cfg(unix)]
         {
-            fs::write(root.join("proj/bad:name"), b"").unwrap();
-            assert!(matches!(scan(&root, "proj"), Err(Error::UnsafePath(_))));
-            fs::remove_file(root.join("proj/bad:name")).unwrap();
-        }
-
-        #[cfg(unix)]
-        {
-            // 符号链接不跟随
+            use std::os::unix::ffi::OsStrExt;
+            fs::write(root.join("proj/a:b.txt"), b"x").unwrap();
+            // 名字里有换行：不能发，跳过并说明，其余照常
+            fs::write(root.join("proj/bad\nname"), b"").unwrap();
+            // 名字不是 UTF-8：跳过并说明，不让整个扫描失败
+            let raw = std::ffi::OsStr::from_bytes(b"bad\xffname");
+            fs::write(root.join("proj").join(raw), b"").unwrap();
+            // 符号链接不跟随，也要报告，不是悄悄丢掉
             std::os::unix::fs::symlink("/etc", root.join("proj/link")).unwrap();
-            assert_eq!(scan(&root, "proj").unwrap().len(), 3);
+            let scanned = scan_report(&root, "proj").unwrap();
+            assert_eq!(scanned.files.len(), 4, "{:?}", scanned.files);
+            assert!(scanned.files.iter().any(|f| f.path == "proj/a:b.txt"));
+            let mut why: Vec<_> = scanned
+                .skipped
+                .iter()
+                .map(|s| (s.path.clone(), s.reason.clone()))
+                .collect();
+            why.sort_by_key(|(p, _)| p.clone());
+            assert_eq!(why.len(), 3, "{why:?}");
+            assert!(why.iter().any(|(p, r)| p.starts_with("proj/bad")
+                && p.contains('\u{fffd}')
+                && *r == SkipReason::NotUtf8));
+            assert!(why
+                .iter()
+                .any(|(p, r)| p == "proj/bad\nname" && *r == SkipReason::BadChars));
+            assert!(why
+                .iter()
+                .any(|(p, r)| p == "proj/link" && *r == SkipReason::Symlink));
+            for s in &scanned.skipped {
+                // 每一条都有原因和办法
+                assert!(s.describe().contains(&s.path), "{s}");
+                assert!(!s.to_string().is_empty());
+            }
+            // scan 只返回能发的
+            assert_eq!(scan(&root, "proj").unwrap().len(), 4);
+            // 单个文件本身就不能发
+            let single = scan_report(&root, "proj/link").unwrap();
+            assert!(single.files.is_empty());
+            assert_eq!(single.skipped[0].reason, SkipReason::Symlink);
+            fs::remove_file(root.join("proj/link")).unwrap();
+            fs::remove_file(root.join("proj/a:b.txt")).unwrap();
+            fs::remove_file(root.join("proj/bad\nname")).unwrap();
+            fs::remove_file(root.join("proj").join(raw)).unwrap();
+        }
+        // 各种原因的说明
+        for reason in [
+            SkipReason::TooLong,
+            SkipReason::Special,
+            SkipReason::Unreadable("没有权限".into()),
+        ] {
+            let s = Skipped {
+                path: "x/y".into(),
+                reason,
+            };
+            assert!(s.describe().contains("x/y"));
         }
         fs::remove_dir_all(&root).unwrap();
     }
@@ -314,5 +625,144 @@ mod tests {
         }
         assert!(matches!(scan(&root, "d"), Err(Error::TooManyItems { .. })));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn probe_tells_free_exists_and_blocked_apart() {
+        let root = temp_dir("probe");
+        let mut store = FsStore::new(&root);
+        assert_eq!(store.probe("new.txt").unwrap(), Probe::Free);
+        assert_eq!(
+            store.probe("d/e/new.txt").unwrap(),
+            Probe::Free,
+            "目录还不存在也算空着"
+        );
+        fs::write(root.join("a.txt"), b"abc").unwrap();
+        let Probe::Exists(stat) = store.probe("a.txt").unwrap() else {
+            panic!("应当已存在");
+        };
+        assert_eq!(stat.size, 3);
+        assert!(stat.mtime > 1_600_000_000);
+        // 目标位置是文件夹、父级是文件：挡路
+        fs::create_dir_all(root.join("dir")).unwrap();
+        assert_eq!(
+            store.probe("dir").unwrap(),
+            Probe::Refuse(RefuseReason::InTheWay)
+        );
+        assert_eq!(
+            store.probe("a.txt/child").unwrap(),
+            Probe::Refuse(RefuseReason::InTheWay)
+        );
+        // .part 位置上是文件夹
+        fs::create_dir_all(root.join("x.part")).unwrap();
+        assert_eq!(
+            store.probe("x").unwrap(),
+            Probe::Refuse(RefuseReason::InTheWay)
+        );
+        // 根目录不是目录
+        let mut bad_root = FsStore::new(root.join("a.txt"));
+        assert_eq!(
+            bad_root.probe("z").unwrap(),
+            Probe::Refuse(RefuseReason::InTheWay)
+        );
+        // 根目录还不存在：空着
+        let mut missing = FsStore::new(root.join("not-yet"));
+        assert_eq!(missing.probe("z").unwrap(), Probe::Free);
+        for bad in ["../x", "/x"] {
+            assert!(matches!(store.probe(bad), Err(Error::UnsafePath(_))));
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn finish_never_overwrites_without_permission() {
+        let root = temp_dir("noclobber");
+        let mut store = FsStore::new(&root);
+        fs::write(root.join("a.txt"), b"old").unwrap();
+        store.truncate("a.txt", 0).unwrap();
+        store.write("a.txt", 0, b"new").unwrap();
+        assert!(matches!(
+            store.finish("a.txt", 0, false),
+            Err(Error::Storage(_))
+        ));
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"old");
+        assert!(root.join("a.txt.part").exists(), "不覆盖时 .part 还在");
+        store.finish("a.txt", 0, true).unwrap();
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"new");
+        // 取消：删掉 .part，没有也不报错
+        store.truncate("b.txt", 0).unwrap();
+        store.discard_partial("b.txt").unwrap();
+        assert!(!root.join("b.txt.part").exists());
+        store.discard_partial("b.txt").unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_under_the_root_are_never_followed() {
+        use std::os::unix::fs::symlink;
+        let base = temp_dir("symlink");
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"keep").unwrap();
+        let mut store = FsStore::new(&root);
+
+        // 目录是指向根目录之外的链接
+        symlink(&outside, root.join("link")).unwrap();
+        assert_eq!(
+            store.probe("link/new.txt").unwrap(),
+            Probe::Refuse(RefuseReason::Symlink)
+        );
+        assert_eq!(
+            store.probe("link/secret.txt").unwrap(),
+            Probe::Refuse(RefuseReason::Symlink)
+        );
+        for result in [
+            store.truncate("link/new.txt", 0),
+            store.write("link/new.txt", 0, b"x"),
+            store.finish("link/new.txt", 0, true),
+            store.discard_partial("link/secret.txt"),
+        ] {
+            assert!(matches!(result, Err(Error::Storage(_))), "{result:?}");
+        }
+        assert!(store.partial_len("link/new.txt").is_err());
+        assert!(store.read_partial("link/new.txt", 0, 1).is_err());
+        // 更深一级
+        fs::create_dir_all(root.join("ok")).unwrap();
+        symlink(&outside, root.join("ok/deeper")).unwrap();
+        assert_eq!(
+            store.probe("ok/deeper/f").unwrap(),
+            Probe::Refuse(RefuseReason::Symlink)
+        );
+        // 目标本身是指向外面文件的链接
+        symlink(outside.join("secret.txt"), root.join("t.txt")).unwrap();
+        assert_eq!(
+            store.probe("t.txt").unwrap(),
+            Probe::Refuse(RefuseReason::Symlink)
+        );
+        // 事先放好的 .part 链接
+        symlink(outside.join("secret.txt"), root.join("p.txt.part")).unwrap();
+        assert_eq!(
+            store.probe("p.txt").unwrap(),
+            Probe::Refuse(RefuseReason::Symlink)
+        );
+        assert!(store.write("p.txt", 0, b"overwritten").is_err());
+        assert!(store.truncate("p.txt", 0).is_err());
+        assert!(store.finish("p.txt", 0, true).is_err());
+        assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"keep");
+        assert!(!outside.join("new.txt").exists());
+        assert!(!outside.join("new.txt.part").exists());
+
+        // 根目录本身是链接（例如 macOS 的 /tmp）：可以用
+        let via = base.join("via");
+        symlink(&root, &via).unwrap();
+        let mut through = FsStore::new(&via);
+        assert_eq!(through.probe("fresh.txt").unwrap(), Probe::Free);
+        through.truncate("sub/fresh.txt", 0).unwrap();
+        through.write("sub/fresh.txt", 0, b"ok").unwrap();
+        through.finish("sub/fresh.txt", 0, false).unwrap();
+        assert_eq!(fs::read(root.join("sub/fresh.txt")).unwrap(), b"ok");
+        fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -562,7 +562,7 @@ async fn file_stream_edge_cases() {
     .unwrap();
     send.finish().unwrap();
     let (s, r) = acceptor.accept_stream().await.unwrap();
-    let results = receive_files(s, r, &dst).await.unwrap();
+    let results = receive_files(s, r, &dst, Caps(0)).await.unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].outcome, None);
 
@@ -578,7 +578,7 @@ async fn file_stream_edge_cases() {
     .await
     .unwrap();
     let (s, r) = acceptor.accept_stream().await.unwrap();
-    let result = receive_files(s, r, &dst).await;
+    let result = receive_files(s, r, &dst, Caps(0)).await;
     assert!(
         matches!(
             result,
