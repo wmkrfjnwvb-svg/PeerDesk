@@ -243,7 +243,16 @@ impl Store for FsStore {
     fn discard_partial(&mut self, path: &str) -> Result<(), Error> {
         self.guard(path, false)?;
         let partial = self.partial_path(path)?;
-        match fs::remove_file(&partial) {
+        let started = std::time::Instant::now();
+        let removed = fs::remove_file(&partial);
+        // 删文件本身用了多久（Windows 上杀毒软件扫描刚写的文件时可能很慢），写进日志
+        crate::note!(
+            info,
+            "文件传输取消：删除 {} 用了 {:?}",
+            partial.display(),
+            started.elapsed()
+        );
+        match removed {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(storage("删除", &partial, &e)),

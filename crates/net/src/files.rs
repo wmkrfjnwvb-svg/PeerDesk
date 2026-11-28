@@ -60,6 +60,8 @@ pub struct Progress {
     pub total: std::sync::atomic::AtomicU64,
     /// 用户要求取消。
     pub cancel: AtomicBool,
+    /// 取消各阶段的时刻（诊断用：Windows 上取消曾经用了 1.4 秒，要看时间花在哪一步）。
+    marks: std::sync::Mutex<Vec<(&'static str, std::time::Instant)>>,
 }
 
 impl Progress {
@@ -68,6 +70,29 @@ impl Progress {
     pub fn get(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (self.done.load(Relaxed), self.total.load(Relaxed))
+    }
+
+    /// 记下取消流程走到了哪一步（同时写进日志）。只在取消的路径上调用，次数很少。
+    pub fn mark(&self, stage: &'static str) {
+        let now = std::time::Instant::now();
+        let mut marks = self
+            .marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let since = marks
+            .first()
+            .map_or(0, |(_, first)| now.duration_since(*first).as_micros());
+        marks.push((stage, now));
+        crate::note!(info, "文件传输取消：{stage}（距第一步 {since} µs）");
+    }
+
+    /// 取消流程各步的时刻。
+    #[must_use]
+    pub fn marks(&self) -> Vec<(&'static str, std::time::Instant)> {
+        self.marks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// 取消传输：两端 1 秒内停下，接收方删掉正在写的 `.part`。
@@ -343,6 +368,11 @@ async fn read_or_cancel(
     deframer: &mut Deframer,
     progress: &Progress,
 ) -> Result<Read, NetError> {
+    // 数据一直在到（接收方写盘比网络慢时缓冲里总有数据）时，下面的 select 随机挑一个就绪的分支，
+    // 取消要等运气；所以每次先直接看一眼标志
+    if progress.is_cancelled() {
+        return Ok(Read::Cancelled);
+    }
     let mut tick = tokio::time::interval(POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -586,6 +616,7 @@ pub async fn send_checked(
                         Ok(()) => advance(progress, &msg),
                         // 对方已经取消或中止、不再收了：不是我们的错
                         Err(e) => {
+                            progress.mark("发送方：写失败，去读对方已发的消息");
                             // 对方可能刚发了 Cancel 或 Abort 就关了流：先把已经到的消息读完
                             if let Ok(Ok(msgs)) =
                                 tokio::time::timeout(GRACE, read_file_msgs(&mut recv, &mut deframer)).await
@@ -594,6 +625,7 @@ pub async fn send_checked(
                                     sender.on_msg(m, &mut store)?;
                                 }
                             }
+                            progress.mark("发送方：读完对方已发的消息");
                             if !(sender.is_cancelled() || sender.is_aborted()) {
                                 return Err(e);
                             }
@@ -612,6 +644,7 @@ pub async fn send_checked(
                         sender.on_msg(m, &mut store)?;
                     }
                     if sender.is_cancelled() || sender.is_aborted() {
+                        progress.mark("发送方：收到对方的 Cancel/Abort");
                         // 对方不要了：正在写的这条不必写完
                         stalled = true;
                         break 'send;
@@ -629,6 +662,9 @@ pub async fn send_checked(
         }
     }
 
+    if cancelled_here || sender.is_cancelled() {
+        progress.mark("发送方：开始收尾");
+    }
     if cancelled_here && sender.is_sending_or_waiting() {
         let cancel = sender.cancel();
         if stalled {
@@ -673,6 +709,9 @@ pub async fn send_checked(
         let _ = send.finish();
     }
 
+    if cancelled_here || sender.is_cancelled() {
+        progress.mark("发送方：收尾完成，准备返回");
+    }
     let stopped = if cancelled_here {
         Stopped::Local
     } else if sender.is_cancelled() {
@@ -769,6 +808,11 @@ pub async fn receive_checked(
         match read_or_cancel(&mut recv, &mut deframer, progress).await? {
             Read::Msgs(msgs) => {
                 for msg in msgs {
+                    // 一批消息里每条写盘都可能很慢（Windows 上每块都要开、写、关一次文件）：每条之前看一眼取消
+                    if progress.is_cancelled() {
+                        cancelled_here = true;
+                        break;
+                    }
                     if let FileMsg::Offer { files: offered } = &msg {
                         files.clone_from(offered);
                     }
@@ -787,6 +831,9 @@ pub async fn receive_checked(
                         }
                     }
                 }
+                if cancelled_here {
+                    break;
+                }
             }
             Read::Eof => break,
             Read::Cancelled => {
@@ -796,10 +843,13 @@ pub async fn receive_checked(
         }
     }
     if cancelled_here {
+        progress.mark("接收方：看到取消标志");
         // 删掉正在写的 .part，再告诉对方
         match receiver.cancel(&mut store) {
             Ok(cancel) => {
+                progress.mark("接收方：.part 已删除");
                 let _ = write_within_grace(&mut send, &cancel).await;
+                progress.mark("接收方：Cancel 已写出");
             }
             Err(e) => {
                 let _ = write_file_msg(&mut send, &abort_msg(&e, new_peer)).await;
@@ -809,6 +859,9 @@ pub async fn receive_checked(
         }
     }
     let _ = send.finish();
+    if cancelled_here || receiver.is_cancelled() {
+        progress.mark("接收方：流已 finish，准备返回");
+    }
     let stopped = if cancelled_here {
         Stopped::Local
     } else if receiver.is_cancelled() {
