@@ -272,6 +272,20 @@ impl Flow {
         self.poll(now_ms)
     }
 
+    /// 第一次接入时直接发快照（不是因为落后）：快照共 `len` 字节，之后的输出从序号 `at` 开始。
+    pub fn on_initial_snapshot(&mut self, now_ms: u64, len: usize, at: u64) {
+        let len = u64::try_from(len).unwrap_or(u64::MAX);
+        self.add_queued(now_ms, len);
+        self.snapshot_pending = self.snapshot_pending.saturating_add(len);
+        self.snapshot_at = at;
+        self.acked_at = at;
+    }
+
+    /// 第一次接入时从序号 `at` 起续传：控制端已经有 `at` 之前的全部输出。
+    pub const fn set_base(&mut self, at: u64) {
+        self.acked_at = at;
+    }
+
     /// 快照已经生成并交给流，共 `len` 字节，快照之后的输出从序号 `at` 开始。
     pub fn on_snapshot_queued(&mut self, now_ms: u64, len: usize, at: u64) {
         if !self.awaiting_snapshot {

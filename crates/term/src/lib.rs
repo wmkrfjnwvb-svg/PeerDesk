@@ -4,6 +4,7 @@
 //! PTY 接线和流处理在后续步骤（T1b）里。
 
 pub mod emu;
+pub mod engine;
 pub mod flow;
 pub mod oracle;
 pub mod proto;
