@@ -112,6 +112,10 @@ pub struct Flow {
     snapshot_pending: u64,
     /// 已经决定发快照但调用者还没报告快照大小。
     awaiting_snapshot: bool,
+    /// 快照之后的输出从这个序号开始（控制端确认到这里就说明快照已经用上了）。
+    snapshot_at: u64,
+    /// 控制端确认过的最远序号。
+    acked_at: u64,
     skipped_bytes: u64,
     skipped_lines: u64,
     /// 积压最近一次从 0 变成非 0、或者最近一次有字节排出的时刻。
@@ -132,6 +136,8 @@ impl Flow {
             queued: 0,
             snapshot_pending: 0,
             awaiting_snapshot: false,
+            snapshot_at: 0,
+            acked_at: 0,
             skipped_bytes: 0,
             skipped_lines: 0,
             progress_ms: now_ms,
@@ -232,7 +238,29 @@ impl Flow {
     ///
     /// 积压排空且处在落后状态时返回 [`Decision::SendSnapshot`]。
     pub fn on_drained(&mut self, now_ms: u64, n: usize) -> Option<Decision> {
-        let n = u64::try_from(n).unwrap_or(u64::MAX).min(self.queued);
+        self.drained(now_ms, u64::try_from(n).unwrap_or(u64::MAX))
+    }
+
+    /// 控制端发来 `Ack { at }`：它已经处理到序号 `at`。积压 = 已发出的字节 - 确认的字节，
+    /// 不能拿 QUIC 的写入返回当“排空”：写入返回只说明数据进了 quinn 的缓冲，不说明对端收到了。
+    /// 快照没有序号：确认到快照的 `at` 就说明快照用上了。
+    pub fn on_ack(&mut self, now_ms: u64, at: u64) -> Option<Decision> {
+        let snapshot_done = self.snapshot_pending > 0 && at >= self.snapshot_at;
+        let base = if snapshot_done {
+            self.acked_at.max(self.snapshot_at)
+        } else {
+            self.acked_at
+        };
+        let mut n = at.saturating_sub(base);
+        if snapshot_done {
+            n = n.saturating_add(self.snapshot_pending);
+        }
+        self.acked_at = self.acked_at.max(at);
+        self.drained(now_ms, n)
+    }
+
+    fn drained(&mut self, now_ms: u64, n: u64) -> Option<Decision> {
+        let n = n.min(self.queued);
         if n > 0 {
             self.queued -= n;
             self.progress_ms = now_ms;
@@ -244,8 +272,8 @@ impl Flow {
         self.poll(now_ms)
     }
 
-    /// 快照已经生成并交给流，共 `len` 字节。
-    pub fn on_snapshot_queued(&mut self, now_ms: u64, len: usize) {
+    /// 快照已经生成并交给流，共 `len` 字节，快照之后的输出从序号 `at` 开始。
+    pub fn on_snapshot_queued(&mut self, now_ms: u64, len: usize, at: u64) {
         if !self.awaiting_snapshot {
             return;
         }
@@ -253,6 +281,8 @@ impl Flow {
         let len = u64::try_from(len).unwrap_or(u64::MAX);
         self.add_queued(now_ms, len);
         self.snapshot_pending = len;
+        self.snapshot_at = at;
+        self.acked_at = self.acked_at.max(at);
         if len == 0 {
             self.finish_catch_up(now_ms);
         }
@@ -389,7 +419,7 @@ mod tests {
         );
         assert_eq!(f.state(), State::CatchUp);
         // 快照 2 MB，不算在上限里：之后的小输出照常发送。
-        f.on_snapshot_queued(21, 2048 * KB);
+        f.on_snapshot_queued(21, 2048 * KB, 0);
         assert_eq!(f.queued(), u64::try_from(2048 * KB).unwrap());
         assert_eq!(f.on_output(22, 10 * KB, 1), OutputDecision::Send);
         assert_eq!(f.state(), State::CatchUp);
@@ -428,7 +458,7 @@ mod tests {
         f.on_output(0, 200 * KB, 0);
         f.on_output(1, 100 * KB, 4);
         f.on_drained(5, 200 * KB);
-        f.on_snapshot_queued(6, 300 * KB);
+        f.on_snapshot_queued(6, 300 * KB, 0);
         assert_eq!(f.state(), State::CatchUp);
         // 快照还没排空，新输出已经超过上限：再次落后。
         assert_eq!(f.on_output(7, 200 * KB, 0), OutputDecision::Send);
@@ -443,7 +473,7 @@ mod tests {
                 ..
             }
         ));
-        f.on_snapshot_queued(51, 0);
+        f.on_snapshot_queued(51, 0, 0);
         assert_eq!(f.state(), State::Normal);
     }
 
@@ -473,7 +503,7 @@ mod tests {
         f.on_output(0, 200 * KB, 0);
         f.on_output(1, 100 * KB, 0);
         f.on_drained(10, 200 * KB);
-        f.on_snapshot_queued(11, KB);
+        f.on_snapshot_queued(11, KB, 0);
         assert_eq!(f.state(), State::CatchUp);
         assert_eq!(f.on_tick(11 + STALL_MS), Some(Decision::Stalled));
     }
@@ -496,7 +526,7 @@ mod tests {
     fn stray_events_are_harmless() {
         let mut f = Flow::new(0);
         // 没有要快照时报告快照：忽略。
-        f.on_snapshot_queued(0, 100);
+        f.on_snapshot_queued(0, 100, 0);
         assert_eq!(f.queued(), 0);
         // 排空的比积压多：按积压算。
         f.on_output(1, 10, 0);
@@ -514,6 +544,40 @@ mod tests {
             g.on_output(i, 200 * KB, 0);
         }
         assert!(g.take_log().len() <= MAX_LOG);
+    }
+
+    #[test]
+    fn acks_drive_the_backlog() {
+        let mut f = Flow::new(0);
+        // 序号 0..200K 发出，没有确认前积压在。
+        assert_eq!(f.on_output(1, 200 * KB, 0), OutputDecision::Send);
+        assert_eq!(f.on_output(2, 100 * KB, 5), OutputDecision::Skip);
+        assert_eq!(f.state(), State::Behind);
+        assert_eq!(f.on_ack(3, 100 * 1024), None);
+        assert_eq!(f.queued(), u64::try_from(100 * KB).unwrap());
+        // 重复、倒退的确认不改变什么。
+        assert_eq!(f.on_ack(4, 100 * 1024), None);
+        assert_eq!(f.on_ack(5, 10), None);
+        assert_eq!(f.queued(), u64::try_from(100 * KB).unwrap());
+        // 全部确认：补快照。快照从序号 300K 之后继续。
+        let d = f.on_ack(6, 200 * 1024).unwrap();
+        assert!(matches!(
+            d,
+            Decision::SendSnapshot {
+                skipped_lines: 5,
+                ..
+            }
+        ));
+        f.on_snapshot_queued(7, 50 * KB, 300 * 1024);
+        assert_eq!(f.state(), State::CatchUp);
+        // 控制端用上快照后确认 300K：快照排空，回到正常。
+        assert_eq!(f.on_ack(8, 300 * 1024), None);
+        assert_eq!(f.state(), State::Normal);
+        assert_eq!(f.queued(), 0);
+        // 快照之后的输出，确认前不算排空。
+        assert_eq!(f.on_output(9, 10 * KB, 0), OutputDecision::Send);
+        assert_eq!(f.on_ack(10, 300 * 1024 + 10 * 1024), None);
+        assert_eq!(f.queued(), 0);
     }
 
     #[test]
@@ -548,12 +612,12 @@ mod tests {
                         let n = usize::try_from(next(200_000)).unwrap();
                         if let Some(Decision::SendSnapshot { .. }) = f.on_drained(now, n) {
                             let len = usize::try_from(next(1_000_000)).unwrap();
-                            f.on_snapshot_queued(now, len);
+                            f.on_snapshot_queued(now, len, 0);
                         }
                     }
                     _ => {
                         if let Some(Decision::SendSnapshot { .. }) = f.on_tick(now) {
-                            f.on_snapshot_queued(now, 1000);
+                            f.on_snapshot_queued(now, 1000, 0);
                         }
                     }
                 }

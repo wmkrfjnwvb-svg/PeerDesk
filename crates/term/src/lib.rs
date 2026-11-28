@@ -7,6 +7,8 @@ pub mod emu;
 pub mod flow;
 pub mod oracle;
 pub mod proto;
+pub mod pty;
 pub mod ring;
 pub mod session;
+pub mod shell;
 pub mod snapshot;
