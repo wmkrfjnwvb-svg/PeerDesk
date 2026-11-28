@@ -418,6 +418,28 @@ async fn write_within_grace(send: &mut SendStream, msg: &FileMsg) -> bool {
     )
 }
 
+/// 对方中止传输时，错误原文的开头（后面跟对方给的原因，见 [`finished`]）。
+pub const PEER_ABORTED: &str = "对方中止了传输";
+
+/// 一次传输收尾：对方中止了、还有文件没有结果时报错，带上对方给的原因（例如对方磁盘满了、
+/// 不允许传文件），界面据此说清楚为什么没传完；否则交出每个文件的结果。
+/// 文件管理的上传、下载（[`send_checked`]、[`receive_checked`]）经过它；会话里的上传和被控端收发
+/// 仍然只交结果，不因为对方中止而让整个会话出错。
+///
+/// # Errors
+/// 对方中止了传输，而且有文件没传完。
+pub fn finished(
+    results: Vec<FileResult>,
+    peer_aborted: Option<String>,
+) -> Result<Vec<FileResult>, NetError> {
+    match peer_aborted {
+        Some(why) if results.iter().any(|r| r.outcome.is_none()) => {
+            Err(NetError::Closed(format!("{PEER_ABORTED}：{why}")))
+        }
+        Some(_) | None => Ok(results),
+    }
+}
+
 /// 把 `root` 下的 `files` 发给对端。返回每个文件的结果和实际发送的字节数。
 /// 用 [`Link::peer_caps`] 里的能力；没有协商过时按老版本的格式。
 pub async fn send_files(
@@ -440,13 +462,27 @@ pub async fn send_files(
 /// 对端有 `FILE_CONFLICT` 时同名文件由用户决定（见 [`TransferOpts::ask`]）。对端是老版本时，
 /// 老接收方会直接覆盖同名文件，我们无从阻止；新接收方遇到老发送方则自己保留两个。
 pub async fn send_on(
+    send: SendStream,
+    recv: RecvStream,
+    root: &Path,
+    files: Vec<FileMeta>,
+    opts: &TransferOpts<'_>,
+    wrote: Result<(), NetError>,
+) -> Result<(Vec<FileResult>, u64), NetError> {
+    send_checked(send, recv, root, files, opts, wrote)
+        .await
+        .map(|(results, bytes, _)| (results, bytes))
+}
+
+/// 同 [`send_on`]，另外交出对方中止传输时给的原因（交给 [`finished`]，文件管理的上传用）。
+pub async fn send_checked(
     mut send: SendStream,
     mut recv: RecvStream,
     root: &Path,
     files: Vec<FileMeta>,
     opts: &TransferOpts<'_>,
     wrote: Result<(), NetError>,
-) -> Result<(Vec<FileResult>, u64), NetError> {
+) -> Result<(Vec<FileResult>, u64, Option<String>), NetError> {
     let progress = opts.progress;
     let new_peer = opts.new_peer();
     let (files, mut unsent) = partition(files, new_peer);
@@ -469,7 +505,7 @@ pub async fn send_on(
             let _ = write_file_msg(&mut send, msg).await;
         }
         let _ = send.finish();
-        return Ok((unsent, 0));
+        return Ok((unsent, 0, None));
     }
     let mut store = FsStore::new(root);
     let mut sender = FileSender::with_peer(files.clone(), new_peer)?;
@@ -654,7 +690,8 @@ pub async fn send_on(
         opts.peer_os,
     );
     out.append(&mut unsent);
-    Ok((out, sender.bytes_sent()))
+    let bytes = sender.bytes_sent();
+    Ok((out, bytes, sender.abort_reason().map(str::to_owned)))
 }
 
 /// 处理对端发起的一次文件传输，文件写到 `root` 下。`caps` 是会话协商出的能力。
@@ -674,12 +711,25 @@ pub async fn receive_files(
 /// `mode`：[`ConflictMode::AskPeer`] 是被控端收上传；[`ConflictMode::Local`] 是控制端收下载，
 /// 同名文件通过 [`TransferOpts::ask`] 问本机用户。
 pub async fn receive_on(
+    send: SendStream,
+    recv: RecvStream,
+    root: &Path,
+    opts: &TransferOpts<'_>,
+    mode: ConflictMode,
+) -> Result<Vec<FileResult>, NetError> {
+    receive_checked(send, recv, root, opts, mode)
+        .await
+        .map(|(results, _)| results)
+}
+
+/// 同 [`receive_on`]，另外交出对方中止传输时给的原因（交给 [`finished`]，文件管理的下载用）。
+pub async fn receive_checked(
     mut send: SendStream,
     mut recv: RecvStream,
     root: &Path,
     opts: &TransferOpts<'_>,
     mode: ConflictMode,
-) -> Result<Vec<FileResult>, NetError> {
+) -> Result<(Vec<FileResult>, Option<String>), NetError> {
     let progress = opts.progress;
     let new_peer = opts.new_peer();
     let mut store = FsStore::new(root);
@@ -788,5 +838,32 @@ pub async fn receive_on(
             })
             .collect(),
     ));
-    Ok(out)
+    Ok((out, receiver.aborted().map(str::to_owned)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_peer_abort_with_missing_results_is_an_error() {
+        let done = FileResult::new("a", Some(Outcome::Done));
+        let missing = FileResult::new("b", None);
+        // 对方中止、有文件没传完：说出对方的原因
+        assert_eq!(
+            finished(
+                vec![done.clone(), missing.clone()],
+                Some("磁盘空间不足：写入".into())
+            ),
+            Err(NetError::Closed(
+                "对方中止了传输：磁盘空间不足：写入".into()
+            ))
+        );
+        // 都有结果，或者对方没中止：照常交出结果
+        assert_eq!(
+            finished(vec![done.clone()], Some("晚到的中止".into())),
+            Ok(vec![done.clone()])
+        );
+        assert_eq!(finished(vec![missing.clone()], None), Ok(vec![missing]));
+    }
 }
