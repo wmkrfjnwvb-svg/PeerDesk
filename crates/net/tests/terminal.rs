@@ -795,3 +795,319 @@ async fn reconnect_after_30s_timing() {
     );
     assert!(t_key <= Duration::from_secs(2));
 }
+
+// ───────────────────────── 边界和错误路径 ─────────────────────────
+
+/// 手工往被控端写原始消息（绕过控制端的封装），读回复。
+async fn raw_stream(
+    rig: &Rig,
+    msgs: &[peerdesk_term::proto::TermMsg],
+) -> (quinn::SendStream, quinn::RecvStream) {
+    let (mut send, recv) = rig.link.open_stream().await.unwrap();
+    peerdesk_net::stream::write_kind(&mut send, StreamKind::Terminal)
+        .await
+        .unwrap();
+    for m in msgs {
+        send.write_all(&m.frame().unwrap()).await.unwrap();
+    }
+    (send, recv)
+}
+
+async fn first_refusal(recv: &mut quinn::RecvStream) -> String {
+    let mut d = peerdesk_term::proto::Deframer::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let n = recv.read(&mut buf).await.unwrap().expect("流不该直接结束");
+        for m in d.push(&buf[..n]).unwrap() {
+            if let peerdesk_term::proto::TermMsg::Refused { reason } = m {
+                return reason;
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_first_message_and_bad_frames_are_rejected() {
+    use peerdesk_term::proto::TermMsg;
+    let rig = rig(TermConfig::default(), true, true).await;
+    // 第一条消息不是 Open/Attach/List。
+    let (_send, mut recv) = raw_stream(&rig, &[TermMsg::Close]).await;
+    assert!(first_refusal(&mut recv).await.contains("第一条消息"));
+    // Open 之后发一条只有被控端才该发的消息：断开这条流，会话还在。
+    let open = TermMsg::Open {
+        cols: 80,
+        rows: 24,
+        cell: CellSize::default(),
+        theme: Theme::default(),
+    };
+    let (mut send, mut recv) = raw_stream(&rig, &[open]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    send.write_all(&TermMsg::Sessions { list: vec![] }.frame().unwrap())
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 4096];
+    let end = loop {
+        match tokio::time::timeout(Duration::from_secs(3), recv.read(&mut buf)).await {
+            Ok(Ok(Some(_))) => continue,
+            other => break other,
+        }
+    };
+    assert!(matches!(end, Ok(Ok(None) | Err(_))), "{end:?}");
+    assert_eq!(rig.host.list().len(), 1, "协议错误只断流，不杀会话");
+    // 帧格式本身不对：同样只断流。
+    let (mut send, mut recv) = raw_stream(
+        &rig,
+        &[TermMsg::Attach {
+            id: 1,
+            cols: 80,
+            rows: 24,
+            have: None,
+            cell: CellSize::default(),
+            theme: Theme::default(),
+        }],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    send.write_all(&[0, 0, 0, 1, 0xee]).await.unwrap();
+    let end = loop {
+        match tokio::time::timeout(Duration::from_secs(3), recv.read(&mut buf)).await {
+            Ok(Ok(Some(_))) => continue,
+            other => break other,
+        }
+    };
+    assert!(matches!(end, Ok(Ok(None) | Err(_))), "{end:?}");
+    assert_eq!(rig.host.list().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_that_cannot_start_is_reported_with_advice() {
+    let cfg = TermConfig {
+        ..TermConfig::default()
+    };
+    let rig = rig(cfg, true, true).await;
+    // 换成一个不存在的 shell。
+    let host = TermHost::new(TermConfig {
+        shell: Some(ShellSpec {
+            program: "/nonexistent/shell".into(),
+            args: vec![],
+            env: vec![],
+        }),
+        ..TermConfig::default()
+    });
+    host.set_enabled(true);
+    let (mut a, mut b) = (rig.link.open_stream().await.unwrap(), ());
+    let _ = &mut b;
+    peerdesk_net::stream::write_kind(&mut a.0, StreamKind::Terminal)
+        .await
+        .unwrap();
+    drop(a);
+    // 直接在被控端的服务函数上试：用一对本机流不方便，改走另一套连接。
+    let rig2 = {
+        let policy = Policy::recommended();
+        let (hid, cid) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let hn = Node::bind(any(), &hid, &policy).unwrap();
+        let cn = Node::bind(any(), &cid, &policy).unwrap();
+        let addr = hn.local_addr().unwrap();
+        let pin = hid.fingerprint();
+        let (c, h) = tokio::join!(cn.connect(addr, Some(&pin)), hn.accept());
+        let hl = Arc::new(h.unwrap().unwrap());
+        let h2 = Arc::clone(&host);
+        tokio::spawn(async move {
+            while let Ok((send, mut recv)) = hl.accept_stream().await {
+                let _ = read_kind(&mut recv).await;
+                let h3 = Arc::clone(&h2);
+                tokio::spawn(async move {
+                    let _ = term::serve_on(&h3, send, recv, true, "d").await;
+                });
+            }
+        });
+        (c.unwrap(), hn, cn)
+    };
+    let mut s = term::open(&rig2.0, 80, 24, CellSize::default(), Theme::default())
+        .await
+        .unwrap();
+    let mut r = Reader::new();
+    let ev = r
+        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .await;
+    let reason = if let TermEvent::Refused(r) = ev {
+        r
+    } else {
+        String::new()
+    };
+    assert!(
+        reason.contains("启动 shell 失败") && reason.contains("/nonexistent/shell"),
+        "{reason}"
+    );
+    assert!(host.list().is_empty(), "起不来的会话不留在表里");
+}
+
+/// 问背景色，把回答原样读回来显示（回答是写给 PTY 的输入，先关回显、读 24 字节）。
+const QUERY: &[u8] =
+    b"stty raw -echo; printf '\\033]11;?\\007'; head -c 24 | cat -v; stty sane; echo\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn theme_updates_change_what_the_host_answers() {
+    let rig = rig(TermConfig::default(), true, true).await;
+    let mut s = open(&rig).await;
+    let mut r = Reader::new();
+    // 程序问背景色：主机的仿真器回答，回答写进 PTY（终端把它回显出来）。
+    s.input.input(QUERY);
+    r.until(&mut s, "rgb:1e1e/1e1e/1e1e", 5).await;
+    let light = Theme {
+        bg: [0xff, 0xff, 0xff],
+        ..Theme::default()
+    };
+    s.input.set_theme(light);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.input.input(QUERY);
+    r.until(&mut s, "rgb:ffff/ffff/ffff", 5).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_while_detached_is_delivered_on_the_next_attach() {
+    let rig = rig(TermConfig::default(), true, true).await;
+    let mut s = open(&rig).await;
+    let mut r = Reader::new();
+    s.input.input(b"sleep 1; echo bye-$((1+1)); exit 5\n");
+    r.until(&mut s, "sleep 1; echo", 5).await;
+    let have = r.next;
+    drop(s);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // shell 已经退出，会话还在表里（标记已退出）。
+    let list = rig.host.list();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].exited);
+    let mut s2 = term::attach(
+        &rig.link,
+        1,
+        COLS,
+        ROWS,
+        Some(have),
+        CellSize::default(),
+        Theme::default(),
+    )
+    .await
+    .unwrap();
+    let mut r2 = Reader::new();
+    let ev = r2
+        .until_event(&mut s2, 5, |e| matches!(e, TermEvent::Exit { .. }))
+        .await;
+    assert_eq!(ev, TermEvent::Exit { code: 5 });
+    assert!(r2.has("bye-2"));
+    r2.until_event(&mut s2, 5, |e| matches!(e, TermEvent::Closed(_)))
+        .await;
+    assert!(rig.host.list().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attaching_again_takes_over_from_the_old_stream() {
+    let rig = rig(TermConfig::default(), true, true).await;
+    let mut s = open(&rig).await;
+    let mut r = Reader::new();
+    s.input.input(b"echo one-$((1+0))\n");
+    r.until(&mut s, "one-1", 5).await;
+    // 旧流还开着（网络断了但被控端不知道），新接入顶掉它。
+    let mut s2 = term::attach(
+        &rig.link,
+        1,
+        COLS,
+        ROWS,
+        Some(r.next),
+        CellSize::default(),
+        Theme::default(),
+    )
+    .await
+    .unwrap();
+    let mut r2 = Reader::new();
+    s2.input.input(b"echo two-$((1+1))\n");
+    r2.until(&mut s2, "two-2", 5).await;
+    r.until_event(&mut s, 5, |e| matches!(e, TermEvent::Closed(_)))
+        .await;
+    // 旧流迟到的输入不再起作用。
+    s.input.input(b"echo stale-$((9+9))\n");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s2.input.input(b"echo three-$((1+2))\n");
+    r2.until(&mut s2, "three-3", 5).await;
+    assert!(!r2.has("stale-18"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unterminated_huge_osc_delays_the_snapshot_then_continues_after_it() {
+    let rig = rig(TermConfig::default(), true, true).await;
+    let s = open(&rig).await;
+    // 一个 OSC 52（剪贴板）开了头、塞进 70 KB 内容，还没结束。
+    s.input.input(b"printf '\\033]52;c;'; head -c 70000 /dev/zero | tr '\\0' A; sleep 2; printf '\\007'; echo tail-$((3*3))\n");
+    // 等主机把 70 KB 都吃进去。
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let t = Instant::now();
+    let mut s2 = term::attach(
+        &rig.link,
+        1,
+        COLS,
+        ROWS,
+        None,
+        CellSize::default(),
+        Theme::default(),
+    )
+    .await
+    .unwrap();
+    let mut r2 = Reader::new();
+    // 快照要等一秒左右（序列没结束），之后照发。
+    let ev = r2.until_event(&mut s2, 5, |_| true).await;
+    assert!(matches!(ev, TermEvent::Snapshot { .. }), "{ev:?}");
+    assert!(
+        t.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        t.elapsed()
+    );
+    // 序列结束后，输出继续。
+    r2.until(&mut s2, "tail-9", 6).await;
+    assert!(rig.host.flow_log().iter().all(|l| !l.is_empty()));
+    drop(s);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_installed_host_is_used_by_serve() {
+    let host = TermHost::new(TermConfig {
+        shell: Some(sh()),
+        ..TermConfig::default()
+    });
+    host.set_enabled(true);
+    // 没装的时候拒绝。
+    // （先用另一对连接验证“没装”，再装上。）
+    let policy = Policy::recommended();
+    let (hid, cid) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let hn = Node::bind(any(), &hid, &policy).unwrap();
+    let cn = Node::bind(any(), &cid, &policy).unwrap();
+    let addr = hn.local_addr().unwrap();
+    let pin = hid.fingerprint();
+    let (c, h) = tokio::join!(cn.connect(addr, Some(&pin)), hn.accept());
+    let (c, hl) = (c.unwrap(), Arc::new(h.unwrap().unwrap()));
+    tokio::spawn(async move {
+        while let Ok((send, mut recv)) = hl.accept_stream().await {
+            let _ = read_kind(&mut recv).await;
+            tokio::spawn(async move {
+                let _ = term::serve(send, recv, true, "global").await;
+            });
+        }
+    });
+    if term::installed().is_none() {
+        let mut s = term::open(&c, 80, 24, CellSize::default(), Theme::default())
+            .await
+            .unwrap();
+        let mut r = Reader::new();
+        let ev = r
+            .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+            .await;
+        assert!(matches!(ev, TermEvent::Refused(ref m) if m.contains("没有启用")));
+    }
+    term::install(Arc::clone(&host));
+    assert!(term::installed().is_some());
+    let mut s = term::open(&c, 80, 24, CellSize::default(), Theme::default())
+        .await
+        .unwrap();
+    let mut r = Reader::new();
+    s.input.input(b"echo global-$((5+5))\n");
+    r.until(&mut s, "global-10", 5).await;
+}
