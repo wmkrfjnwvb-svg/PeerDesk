@@ -697,3 +697,101 @@ async fn cat_of_100mb_to_the_end_leaves_the_same_screen_on_both_sides() {
     };
     assert_eq!(ctl.text(false), host_screen);
 }
+
+fn percentile(sorted: &[Duration], p: u64) -> Duration {
+    // p 用千分之几表示，免去浮点转整数。
+    let permille = usize::try_from(p).unwrap();
+    sorted[(sorted.len() - 1) * permille / 1000]
+}
+
+/// 回显延迟：键盘字节发出 → 回显回到控制端（回环；包含被控端的 PTY、仿真器和两次 QUIC 传输）。
+/// 手动跑：`cargo test --release -p peerdesk-net --test terminal -- --ignored --nocapture echo_latency`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "性能测量，手动跑"]
+async fn echo_latency_on_loopback() {
+    let rig = rig(TermConfig::default(), true, true).await;
+    let mut s = open(&rig).await;
+    let mut r = Reader::new();
+    r.until_event(&mut s, 5, |e| matches!(e, TermEvent::Opened { .. }))
+        .await;
+    // 让 shell 起来、不再输出。
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut samples = Vec::new();
+    for i in 0..400u32 {
+        let ch = b'a' + u8::try_from(i % 26).unwrap();
+        let before = r.text.len();
+        let t = Instant::now();
+        s.input.input(&[ch]);
+        while r.text.len() == before {
+            match tokio::time::timeout(Duration::from_secs(2), s.events.recv()).await {
+                Ok(Some(ev)) => r.take(ev),
+                other => panic!("没有回显 {other:?}"),
+            }
+        }
+        samples.push(t.elapsed());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    samples.sort();
+    println!(
+        "回显延迟（回环，{} 次）：p50 {:?}，p95 {:?}，p99 {:?}，最大 {:?}",
+        samples.len(),
+        percentile(&samples, 500),
+        percentile(&samples, 950),
+        percentile(&samples, 990),
+        samples.last().unwrap()
+    );
+}
+
+/// 重新接入：断开 30 秒（会话在主机上一直活着，期间有输出），重新接入，量从发起接入到
+/// 第一个输出、到第一次按键回显的时间。（传输层断网后换通道重连由控制端另外处理，这里量的是终端层。）
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "性能测量，手动跑，要 30 多秒"]
+async fn reconnect_after_30s_timing() {
+    let rig = rig(TermConfig::default(), true, true).await;
+    let mut s = open(&rig).await;
+    let mut r = Reader::new();
+    s.input
+        .input(b"echo before-$((1+1)); sleep 29; echo during-$((2+2))\n");
+    r.until(&mut s, "before-2", 5).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let have = r.next;
+    drop(s);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let t = Instant::now();
+    let mut s2 = term::attach(
+        &rig.link,
+        1,
+        COLS,
+        ROWS,
+        Some(have),
+        CellSize::default(),
+        Theme::default(),
+    )
+    .await
+    .unwrap();
+    s2.input.input(b"x");
+    let mut r2 = Reader::new();
+    let first = r2.until_event(&mut s2, 5, |_| true).await;
+    let t_first = t.elapsed();
+    // 按键的回显：断线期间的输出之后，新出现的 x。
+    let t_key = loop {
+        if String::from_utf8_lossy(&r2.text).contains("during-4\r\n$ x") {
+            break t.elapsed();
+        }
+        match tokio::time::timeout(Duration::from_secs(5), s2.events.recv()).await {
+            Ok(Some(ev)) => r2.take(ev),
+            other => panic!("没有回显 {other:?}"),
+        }
+    };
+    println!(
+        "重新接入：到第一个事件（{}）{:?}，到第一次按键回显 {:?}（目标 ≤ 2 秒）",
+        if matches!(first, TermEvent::Output { .. }) {
+            "精确续传的输出"
+        } else {
+            "其他"
+        },
+        t_first,
+        t_key
+    );
+    assert!(t_key <= Duration::from_secs(2));
+}

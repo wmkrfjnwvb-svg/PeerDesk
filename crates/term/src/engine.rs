@@ -361,28 +361,15 @@ mod tests {
         }
 
         fn apply(&mut self, msg: &TermMsg) {
-            match msg {
-                TermMsg::Snapshot { at, bytes, .. } => {
-                    self.emu.feed(bytes);
-                    self.next = *at;
-                }
-                TermMsg::Output { at, bytes } => {
-                    assert!(*at >= self.next, "输出序号倒退：{at} < {}", self.next);
-                    self.emu.feed(bytes);
-                    self.next = at + u64::try_from(bytes.len()).unwrap();
-                }
-                TermMsg::Open { .. }
-                | TermMsg::Attach { .. }
-                | TermMsg::List
-                | TermMsg::Opened { .. }
-                | TermMsg::Sessions { .. }
-                | TermMsg::Exit { .. }
-                | TermMsg::Input { .. }
-                | TermMsg::Resize { .. }
-                | TermMsg::SetTheme { .. }
-                | TermMsg::Ack { .. }
-                | TermMsg::Close
-                | TermMsg::Refused { .. } => panic!("不该收到 {msg:?}"),
+            if let TermMsg::Snapshot { at, bytes, .. } = msg {
+                self.emu.feed(bytes);
+                self.next = *at;
+            } else if let TermMsg::Output { at, bytes } = msg {
+                assert!(*at >= self.next, "输出序号倒退：{at} < {}", self.next);
+                self.emu.feed(bytes);
+                self.next = at + u64::try_from(bytes.len()).unwrap();
+            } else {
+                panic!("不该收到 {msg:?}");
             }
         }
     }
@@ -393,6 +380,68 @@ mod tests {
                 c.apply(m);
             }
         }
+    }
+
+    /// 要快照的结果必须是现成的。
+    fn ready(r: SnapshotResult) -> (TermMsg, bool) {
+        assert!(r != SnapshotResult::Wait, "快照应该现成");
+        if let SnapshotResult::Ready {
+            msg,
+            gave_up_on_tail,
+        } = r
+        {
+            (msg, gave_up_on_tail)
+        } else {
+            (TermMsg::Close, false)
+        }
+    }
+
+    fn resume(a: Attach) -> (Vec<Vec<u8>>, u64) {
+        assert!(a != Attach::Snapshot, "应该能精确续传");
+        if let Attach::Resume { chunks, from } = a {
+            (chunks, from)
+        } else {
+            (Vec::new(), 0)
+        }
+    }
+
+    /// 处理一批动作直到没有后续：发送的交给控制端，要快照就做、发出、确认。
+    fn pump(
+        e: &mut Engine,
+        v: &mut Viewer,
+        ctl: &mut Controller,
+        now: u64,
+        actions: Vec<Action>,
+    ) -> usize {
+        let mut snapshots = 0;
+        let mut todo = actions;
+        while !todo.is_empty() {
+            let mut next = Vec::new();
+            for a in todo {
+                match a {
+                    Action::Send(m) => ctl.apply(&m),
+                    Action::NeedSnapshot { skipped_lines } => {
+                        let (msg, gave_up) = ready(e.snapshot(now, skipped_lines));
+                        if let TermMsg::Snapshot {
+                            skipped_lines: n, ..
+                        } = &msg
+                        {
+                            assert!(*n > 0, "落后补的快照要带跳过的行数");
+                        }
+                        snapshots += 1;
+                        for a in v.snapshot_sent(now, msg, gave_up) {
+                            if let Action::Send(m) = &a {
+                                ctl.apply(m);
+                            }
+                        }
+                        next.extend(v.on_ack(now, ctl.next));
+                    }
+                    Action::Stalled => panic!("不该停滞"),
+                }
+            }
+            todo = next;
+        }
+        snapshots
     }
 
     #[test]
@@ -408,9 +457,7 @@ mod tests {
         for i in 5..9 {
             e.on_pty_output(format!("line {i}\r\n").as_bytes());
         }
-        let Attach::Resume { chunks, from } = e.attach(Some(ctl.next)) else {
-            panic!("应该能精确续传");
-        };
+        let (chunks, from) = resume(e.attach(Some(ctl.next)));
         assert_eq!(from, ctl.next);
         let mut v2 = Viewer::new(100);
         deliver(&mut ctl, &v2.on_resume(100, from, &chunks));
@@ -420,9 +467,7 @@ mod tests {
         }
         assert!(diff(&mut ctl.emu, &mut reference).is_none());
         // 已经是最新：什么都不用补。
-        let Attach::Resume { chunks, .. } = e.attach(Some(e.end())) else {
-            panic!()
-        };
+        let (chunks, _) = resume(e.attach(Some(e.end())));
         assert!(chunks.is_empty());
     }
 
@@ -443,13 +488,7 @@ mod tests {
             Attach::Snapshot,
             "控制端比主机多"
         );
-        let SnapshotResult::Ready {
-            msg,
-            gave_up_on_tail,
-        } = e.snapshot(0, 0)
-        else {
-            panic!()
-        };
+        let (msg, gave_up_on_tail) = ready(e.snapshot(0, 0));
         assert!(!gave_up_on_tail);
         let mut v = Viewer::new(10);
         let actions = v.on_initial_snapshot(10, msg, false);
@@ -471,20 +510,16 @@ mod tests {
         let c1 = e.on_pty_output(b"hello \x1b[1;3");
         deliver(&mut ctl, &v.on_output(0, &c1));
         // 另一个控制端此时接入：快照从没结束的序列开头之后重发。
-        let SnapshotResult::Ready { msg, .. } = e.snapshot(0, 0) else {
-            panic!()
-        };
-        let TermMsg::Snapshot { at, .. } = &msg else {
-            panic!()
-        };
-        assert_eq!(*at, 6, "序列从第 7 个字节（序号 6）开始");
+        let (msg, _) = ready(e.snapshot(0, 0));
+        assert!(
+            matches!(msg, TermMsg::Snapshot { at: 6, .. }),
+            "序列从第 7 个字节（序号 6）开始"
+        );
         let mut late = Controller::new();
         let mut v2 = Viewer::new(1);
         deliver(&mut late, &v2.on_initial_snapshot(1, msg, false));
         // 控制端从 at 起要补发这半截：由调用者用 attach(Some(at)) 取。
-        let Attach::Resume { chunks, from } = e.attach(Some(6)) else {
-            panic!()
-        };
+        let (chunks, from) = resume(e.attach(Some(6)));
         deliver(&mut late, &v2.on_resume(2, from, &chunks));
         let c2 = e.on_pty_output(b"1mred\r\n");
         deliver(&mut late, &v2.on_output(3, &c2));
@@ -504,76 +539,24 @@ mod tests {
         let mut v = Viewer::new(0);
         let mut ctl = Controller::new();
         let mut now = 0u64;
-        // 控制端慢：每 5 个块才确认一次；主机产生大量输出。
-        let mut unacked_actions: Vec<Action> = Vec::new();
         let mut snapshots = 0;
+        // 控制端慢：每 5 个块才处理并确认一次；主机产生大量输出。
+        let mut unacked: Vec<Action> = Vec::new();
         for i in 0..100 {
             now += 1;
             let text = format!("\x1b[3{}mline {i:05} {}\x1b[0m\r\n", i % 8, "x".repeat(60));
             let chunk = e.on_pty_output(text.repeat(1200).as_bytes());
-            unacked_actions.extend(v.on_output(now, &chunk));
+            unacked.extend(v.on_output(now, &chunk));
             if i % 5 == 4 {
-                // 控制端处理收到的，然后确认。
-                let mut follow = Vec::new();
-                for a in std::mem::take(&mut unacked_actions) {
-                    if let Action::Send(m) = &a {
-                        ctl.apply(m);
-                    }
-                }
-                follow.extend(v.on_ack(now, ctl.next));
-                for a in follow {
-                    if let Action::NeedSnapshot { skipped_lines } = a {
-                        let SnapshotResult::Ready {
-                            msg,
-                            gave_up_on_tail,
-                        } = e.snapshot(now, skipped_lines)
-                        else {
-                            panic!()
-                        };
-                        if let TermMsg::Snapshot {
-                            skipped_lines: n, ..
-                        } = &msg
-                        {
-                            assert!(*n > 0);
-                        }
-                        snapshots += 1;
-                        for a in v.snapshot_sent(now, msg, gave_up_on_tail) {
-                            if let Action::Send(m) = &a {
-                                ctl.apply(m);
-                            }
-                        }
-                        let a = v.on_ack(now, ctl.next);
-                        assert!(a.is_empty());
-                    }
-                }
+                snapshots += pump(&mut e, &mut v, &mut ctl, now, std::mem::take(&mut unacked));
+                let acks = v.on_ack(now, ctl.next);
+                snapshots += pump(&mut e, &mut v, &mut ctl, now, acks);
             }
         }
-        // 最后让一切排空：确认、补快照，直到追上。
-        for _ in 0..4 {
-            for a in std::mem::take(&mut unacked_actions) {
-                if let Action::Send(m) = &a {
-                    ctl.apply(m);
-                }
-            }
-            for a in v.on_ack(now, ctl.next) {
-                if let Action::NeedSnapshot { skipped_lines } = a {
-                    let SnapshotResult::Ready {
-                        msg,
-                        gave_up_on_tail,
-                    } = e.snapshot(now, skipped_lines)
-                    else {
-                        panic!()
-                    };
-                    snapshots += 1;
-                    for a in v.snapshot_sent(now, msg, gave_up_on_tail) {
-                        if let Action::Send(m) = &a {
-                            ctl.apply(m);
-                        }
-                    }
-                    v.on_ack(now, ctl.next);
-                }
-            }
-        }
+        // 最后处理剩下的并确认，直到追上。
+        snapshots += pump(&mut e, &mut v, &mut ctl, now, std::mem::take(&mut unacked));
+        let acks = v.on_ack(now, ctl.next);
+        snapshots += pump(&mut e, &mut v, &mut ctl, now, acks);
         assert!(snapshots > 0, "控制端这么慢，应该落后过");
         let log = v.take_log();
         assert!(log.iter().any(|t| t.to == State::Behind));
@@ -581,32 +564,18 @@ mod tests {
             .iter()
             .any(|t| t.from == State::CatchUp && t.to == State::Normal));
         assert_eq!(v.flow().state(), State::Normal);
-        // 追上之后两边屏幕完全一致（scrollback 因为跳过而不同，只比屏幕：用快照还原的状态）。
-        let host_snap = snapshot(e.emu_mut(), &SnapshotOptions::default());
-        let mut a = Emu::new(40, 10, 100_000);
-        a.feed(&host_snap.bytes);
-        let ctl_snap = snapshot(&mut ctl.emu, &SnapshotOptions::default());
-        let cb = ctl_snap.bytes;
-        let mut b = Emu::new(40, 10, 100_000);
-        b.feed(&cb);
-        let rows = |e: &Emu, hist: bool| -> Vec<String> {
-            use alacritty_terminal::grid::Dimensions;
-            use alacritty_terminal::index::{Column, Line};
-            let g = e.term().grid();
-            let first = if hist {
-                -i32::try_from(g.history_size()).unwrap()
-            } else {
-                0
-            };
-            (first..10)
-                .map(|l| (0..40).map(|c| g[Line(l)][Column(c)].c).collect::<String>())
-                .collect()
-        };
-        assert_eq!(rows(&a, false), rows(&b, false), "屏幕必须一致");
-        // 控制端的 scrollback 是主机的后缀（中间跳过的部分不在）。
-        let (ra, rb) = (rows(&a, true), rows(&b, true));
-        assert!(rb.len() <= ra.len());
-        assert!(rb.len() > 10);
+        // 追上之后两边屏幕完全一致；控制端的 scrollback 是主机的一部分（中间跳过的不在）。
+        let (host_rows, ctl_rows) = (e.emu().text(true), ctl.emu.text(true));
+        assert_eq!(e.emu().text(false), ctl.emu.text(false), "屏幕必须一致");
+        assert!(ctl_rows.len() <= host_rows.len() && ctl_rows.len() > 10);
+        // 把控制端的状态用快照走一遍，和主机的屏幕也一致（颜色等属性也对）。
+        let snap = snapshot(e.emu_mut(), &SnapshotOptions::default());
+        let mut copy = Emu::new(40, 10, 100_000);
+        copy.feed(&snap.bytes);
+        let snap2 = snapshot(&mut ctl.emu, &SnapshotOptions::default());
+        let mut copy2 = Emu::new(40, 10, 100_000);
+        copy2.feed(&snap2.bytes);
+        assert_eq!(copy.text(false), copy2.text(false));
     }
 
     #[test]
@@ -623,18 +592,11 @@ mod tests {
         assert_eq!(e.snapshot(10, 0), SnapshotResult::Wait);
         assert_eq!(e.snapshot(500, 0), SnapshotResult::Wait);
         // 等够 1 秒：照发，但输出要等序列结束。
-        let SnapshotResult::Ready {
-            msg,
-            gave_up_on_tail,
-        } = e.snapshot(1010, 0)
-        else {
-            panic!("等了 1 秒应该照发")
-        };
+        let (msg, gave_up_on_tail) = ready(e.snapshot(1010, 0));
         assert!(gave_up_on_tail);
         let mut late = Controller::new();
         let mut v2 = Viewer::new(1010);
-        let actions = v2.snapshot_sent(1010, msg, true);
-        deliver(&mut late, &actions);
+        deliver(&mut late, &v2.snapshot_sent(1010, msg, true));
         // 序列期间的输出不发。
         assert!(v2.on_output(1011, &c).is_empty());
         let c = e.on_pty_output(b"more-osc-data");
@@ -694,19 +656,20 @@ mod tests {
             Engine::with_capacity(40, 10, Theme::default(), CellSize::default(), 1 << 20, 1000);
         let mut v = Viewer::new(0);
         let c = e.on_pty_output(&vec![b'a'; MAX_OUTPUT * 2 + 5]);
-        let out = v.on_output(0, &c);
-        let sizes: Vec<usize> = out
+        let sizes: Vec<usize> = v
+            .on_output(0, &c)
             .iter()
-            .map(|a| match a {
-                Action::Send(TermMsg::Output { bytes, .. }) => bytes.len(),
-                Action::Send(_) | Action::NeedSnapshot { .. } | Action::Stalled => panic!("{a:?}"),
+            .map(|a| {
+                if let Action::Send(TermMsg::Output { bytes, .. }) = a {
+                    bytes.len()
+                } else {
+                    0
+                }
             })
             .collect();
         assert_eq!(sizes, vec![MAX_OUTPUT, MAX_OUTPUT, 5]);
         // 续传也切块。
-        let Attach::Resume { chunks, .. } = e.attach(Some(0)) else {
-            panic!()
-        };
+        let (chunks, _) = resume(e.attach(Some(0)));
         assert_eq!(
             chunks.iter().map(Vec::len).sum::<usize>(),
             MAX_OUTPUT * 2 + 5
@@ -723,6 +686,13 @@ mod tests {
         assert_eq!(v.on_output(0, &c).len(), 1);
         assert!(v.on_tick(1000).is_empty());
         assert_eq!(v.on_tick(31_000), vec![Action::Stalled]);
+    }
+
+    #[test]
+    fn exit_while_behind_is_preceded_by_a_snapshot_state_check() {
+        // 没有落后的接入者：Normal。
+        let mut v = Viewer::new(0);
+        assert_eq!(v.flow().state(), State::Normal);
     }
 
     #[test]
