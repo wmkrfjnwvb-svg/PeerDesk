@@ -20,12 +20,12 @@
 //! 合并可能差 1 纳秒，同一个世界就有了两种写法和两种结果。要合并在生成轨迹的地方做。
 
 use super::{bad, opt_fields, parse_opt_fields, WorldError};
-use crate::{Layout2, PathStep, SegmentStep, SegmentedPlan};
+use crate::{Layout2, PathStep, SegmentCross, SegmentStep, SegmentedPlan};
 use peerdesk_core::kv::{join_fields, Kv, KvWriter};
 use peerdesk_core::path::segments::{Segment, SegmentRoute, SegmentedConfig};
 use peerdesk_core::path::{
-    Aqm, BottleneckConfig, Capacity, CrossSpec, Delay, Dir, DirConfig, Loss, Noise, PathConfig,
-    Pdv, Policer, QueueLimit, Receiver, RouteChange, TcpConfig, Trace,
+    Aqm, BottleneckConfig, Capacity, CrossOptions, CrossSpec, Delay, Dir, DirConfig, Loss, Noise,
+    PathConfig, Pdv, Policer, QueueLimit, Receiver, RouteChange, TcpConfig, Trace,
 };
 use peerdesk_core::sim::{Busy, Doze, Spikes};
 use peerdesk_core::time::Time;
@@ -767,11 +767,22 @@ pub(super) fn write_segmented(w: &mut KvWriter, plan: &SegmentedPlan) -> Result<
         }
     }
     w.put_display("seg_cross", cross.len())?;
-    for (i, (segment, dir, spec)) in cross.iter().enumerate() {
-        let fields = cross_fields(*dir, spec)?;
+    for (i, c) in cross.iter().enumerate() {
+        let fields = cross_fields(c.dir, &c.spec)?;
+        // 更像真实的几项是后来加的字段：只写不是 0 的，老的世界文件和不用它们的场景逐字节不变
+        let mut extra = String::new();
+        for (name, v) in [
+            ("start_jitter_us", c.opts.start_jitter_us),
+            ("ack_jitter_us", c.opts.ack_jitter_us),
+            ("extra_one_way_us", c.opts.extra_one_way_us),
+        ] {
+            if v != 0 {
+                extra.push_str(&format!(" {name}={v}"));
+            }
+        }
         w.put(
             &format!("seg_cross.{i}"),
-            &format!("seg={} {fields}", segment.name()),
+            &format!("seg={} {fields}{extra}", c.segment.name()),
         )?;
     }
     Ok(())
@@ -826,8 +837,25 @@ pub(super) fn read_segmented(kv: &mut Kv) -> Result<SegmentedPlan, WorldError> {
         let mut f = Kv::parse_fields(&kv.take(&key)?, &key)?;
         let segment = parse_segment(&f.take("seg")?, &key)?;
         let (dir, spec) = parse_cross_fields(&mut f)?;
+        let mut opt = |name: &str| -> Result<u64, WorldError> {
+            if f.has(name) {
+                Ok(f.take_u64(name)?)
+            } else {
+                Ok(0)
+            }
+        };
+        let opts = CrossOptions {
+            start_jitter_us: opt("start_jitter_us")?,
+            ack_jitter_us: opt("ack_jitter_us")?,
+            extra_one_way_us: opt("extra_one_way_us")?,
+        };
         f.finish()?;
-        cross.push((segment, dir, spec));
+        cross.push(SegmentCross {
+            segment,
+            dir,
+            spec,
+            opts,
+        });
     }
     Ok(SegmentedPlan {
         start,

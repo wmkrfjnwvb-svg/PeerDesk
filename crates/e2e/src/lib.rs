@@ -30,7 +30,7 @@ pub use peerdesk_core::media::ProbeStats;
 use peerdesk_core::media::{DecodeWorker, MediaReceiver, MediaSender, SenderConfig, SenderStats};
 use peerdesk_core::path::segments::{Segment, SegmentRoute, Segmented, SegmentedConfig};
 use peerdesk_core::path::{
-    CrossSpec, CrossStats, Dir, DirConfig, Path, PathConfig, PathStats, RouteChange,
+    CrossOptions, CrossSpec, CrossStats, Dir, DirConfig, Path, PathConfig, PathStats, RouteChange,
 };
 pub use peerdesk_core::policy::ContentPolicy;
 use peerdesk_core::proto::{decode_datagram, encode_datagram, Channel, Header};
@@ -535,8 +535,34 @@ pub struct SegmentedPlan {
     pub steps: Vec<(u64, SegmentStep)>,
     /// 按计划的中断和换路（可以同时涉及几段，带新参数的在恢复时刻发一次“路径变了”）。
     pub routes: Vec<SegmentRoute>,
-    /// 交叉流量：挂在哪一段、哪个方向（正向是 A → B）的瓶颈上，什么源。
-    pub cross: Vec<(Segment, Dir, CrossSpec)>,
+    /// 交叉流量：挂在哪一段、哪个方向（正向是 A → B）的瓶颈上，什么源，带不带更像真实的几项。
+    pub cross: Vec<SegmentCross>,
+}
+
+/// 分段路径上的一条交叉流。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentCross {
+    /// 挂在哪一段。
+    pub segment: Segment,
+    /// 哪个方向（正向是 A → B）。
+    pub dir: Dir,
+    /// 什么源。
+    pub spec: CrossSpec,
+    /// 随机开始、确认抖动、额外往返（A3-1，见 [`CrossOptions`]）；默认都是 0，和以前一样。
+    pub opts: CrossOptions,
+}
+
+impl SegmentCross {
+    /// 不带额外几项的一条交叉流。
+    #[must_use]
+    pub fn new(segment: Segment, dir: Dir, spec: CrossSpec) -> Self {
+        Self {
+            segment,
+            dir,
+            spec,
+            opts: CrossOptions::default(),
+        }
+    }
 }
 
 /// 分段路径的一次立即换参数。

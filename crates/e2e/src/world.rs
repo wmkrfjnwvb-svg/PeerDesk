@@ -1642,6 +1642,31 @@ mod tests {
         let q = assert_round_trips(&quiet);
         assert!(q.contains("\nseg_routes 0\n") && q.contains("\nseg_cross 0\n"));
         assert!(!q.contains("down=-"));
+        // 更像真实的几项：只写不是 0 的字段，读回相同；没有它们的行照旧
+        assert!(!text.contains("_jitter_us=") && !text.contains("extra_one_way_us="));
+        let mut real = segmented_scenario();
+        if let NetworkPlan::Segmented(plan) = &mut real.network {
+            plan.cross[0].opts = peerdesk_core::path::CrossOptions {
+                start_jitter_us: 2_000_000,
+                ack_jitter_us: 0,
+                extra_one_way_us: 15_000,
+            };
+            plan.cross[1].opts.ack_jitter_us = 1_000;
+        }
+        let r = assert_round_trips(&real);
+        let line = |i: usize| {
+            r.lines()
+                .find(|l| l.starts_with(&format!("seg_cross.{i} ")))
+                .unwrap()
+                .to_owned()
+        };
+        assert!(
+            line(0).ends_with(" start_jitter_us=2000000 extra_one_way_us=15000"),
+            "{}",
+            line(0)
+        );
+        assert!(line(1).ends_with(" ack_jitter_us=1000"), "{}", line(1));
+        assert!(from_text(&r.replace("extra_one_way_us=15000", "extra_one_way_us=x")).is_err());
     }
 
     #[test]

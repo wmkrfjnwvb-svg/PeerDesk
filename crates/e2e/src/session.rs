@@ -132,8 +132,11 @@ pub(crate) fn with_network(
                 net.schedule_route_change(change.clone());
             }
             let mut ids = Vec::new();
-            for (segment, dir, spec) in &plan.cross {
-                ids.push((*segment, net.add_cross(*segment, *dir, spec.clone())));
+            for c in &plan.cross {
+                ids.push((
+                    c.segment,
+                    net.add_cross_with(c.segment, c.dir, c.spec.clone(), c.opts),
+                ));
             }
             drive(
                 Shared::new(SegmentedWire { net, cross: ids }, extra),
