@@ -28,6 +28,7 @@ impl Wire for Rec {
     fn resize(&self, _: u16, _: u16, _: CellSize) {}
     fn set_theme(&self, _: Theme) {}
     fn close(&self) {}
+    fn ack(&self, _: u64) {}
 }
 
 impl Rec {

@@ -40,6 +40,8 @@ pub trait Wire: Send {
     fn set_theme(&self, theme: Theme);
     /// 结束会话。
     fn close(&self);
+    /// 确认已经解析到第 `at` 个字节。
+    fn ack(&self, at: u64);
 }
 
 impl Wire for TermInput {
@@ -54,6 +56,9 @@ impl Wire for TermInput {
     }
     fn close(&self) {
         Self::close(self);
+    }
+    fn ack(&self, at: u64) {
+        Self::ack(self, at);
     }
 }
 
@@ -132,6 +137,8 @@ pub struct TermView {
     next: Option<(Emu, u32)>,
     feed: Feed,
     io: Option<Io>,
+    /// 这条流上确认到的位置。
+    acked: Option<u64>,
     scheme: Scheme,
     /// 本地仿真器和被控端现在的大小。
     size: (u16, u16),
@@ -242,6 +249,7 @@ impl TermView {
             next: None,
             feed: Feed::new(),
             io: None,
+            acked: None,
             scheme,
             size: (80, 24),
             cell: CellSize::default(),
@@ -362,6 +370,12 @@ impl TermView {
         self.feed.pending()
     }
 
+    /// 已经确认到的位置（测试和诊断用）。
+    #[must_use]
+    pub const fn acked(&self) -> Option<u64> {
+        self.acked
+    }
+
     /// 收到了还没解析的字节数。
     #[must_use]
     pub const fn backlog(&self) -> usize {
@@ -383,6 +397,7 @@ impl TermView {
     /// 换上一条会话流（窗口执行完请求后调用）。
     pub fn attach_io(&mut self, now: Instant, io: Io) {
         self.io = Some(io);
+        self.acked = None;
         self.tab.started(now, Ok(()));
     }
 
@@ -430,6 +445,13 @@ impl TermView {
         self.dropped_replies = self.dropped_replies.saturating_add(screens.dropped);
         if swapped {
             self.full_damage = true;
+        }
+        // 确认真的解析到的位置：被控端按它算积压（每帧最多一次）
+        if let (Some(io), Some(at)) = (&self.io, self.feed.parsed()) {
+            if self.acked.is_none_or(|a| at > a) {
+                io.wire.ack(at);
+                self.acked = Some(at);
+            }
         }
         if self.emu.sync_deadline().is_some_and(|d| now >= d) {
             self.emu.stop_sync();

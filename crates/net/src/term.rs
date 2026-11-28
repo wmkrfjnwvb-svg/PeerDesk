@@ -12,7 +12,9 @@
 //! - 回复（设备属性、光标位置、颜色查询）只由主机侧的仿真器给，写回 PTY。
 //!
 //! 控制端（[`open`]、[`attach`]、[`list`]）：返回 [`TermSession`]：一个输入句柄和一个事件通道。
-//! 收到的字节每 64 KB 或每 50 毫秒确认一次（`Ack`），主机据此算积压。
+//! 确认（`Ack`）由应用发（[`TermInput::ack`]）：意思是“我已经处理（解析进仿真器）到这里了”。
+//! 主机据此算积压；应用处理得慢，积压就涨，到上限主机就跳到最新屏幕。以前在这里收到就确认，
+//! 收到但还没解析的最多能攒 256 条（约 16 MB），Ctrl+C 之后屏幕要先把这些放完（实测约 1.5–1.9 秒）。
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -40,10 +42,6 @@ pub const NOT_INSTALLED: &str = "这台电脑上的被控端没有启用终端�
 /// 终端权限被关掉时，对已经在用的流说的话。
 pub const REVOKED: &str = "被控端关闭了终端权限，会话已结束";
 
-/// 控制端每收到这么多字节就确认一次。
-const ACK_BYTES: u64 = 64 * 1024;
-/// 控制端有新数据时最多隔这么久确认一次。
-const ACK_INTERVAL: Duration = Duration::from_millis(50);
 /// 主机定时器间隔。
 const TICK: Duration = Duration::from_millis(50);
 
@@ -777,6 +775,12 @@ impl TermInput {
     pub fn close(&self) {
         let _ = self.tx.send(TermMsg::Close);
     }
+
+    /// 确认：已经处理（解析进仿真器）到第 `at` 个字节（下一个想要的）。处理完一批就调用，
+    /// 比如界面每帧解析完调用一次；不确认，主机就认为控制端跟不上，跳到最新屏幕。
+    pub fn ack(&self, at: u64) {
+        let _ = self.tx.send(TermMsg::Ack { at });
+    }
 }
 
 /// 控制端的一个终端会话。
@@ -799,11 +803,10 @@ async fn start(link: &Link, first: TermMsg) -> Result<(SendStream, RecvStream), 
 
 fn spawn_client(send: SendStream, recv: RecvStream) -> TermSession {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TermMsg>();
-    // 有界：应用处理得慢时读任务就停在这里（QUIC 的流控把压力传回主机），
-    // 确认也只在事件交给应用之后才发，主机算出来的积压才是真的。
+    // 有界：应用取得慢时读任务就停在这里。积压不靠它：确认由应用处理完才发（见模块说明），
+    // 主机在途的字节不超过它的积压上限。
     let (ev_tx, ev_rx) = mpsc::channel::<TermEvent>(256);
     // 写：命令和确认。
-    let out_tx = cmd_tx.clone();
     tokio::spawn(async move {
         let mut send = send;
         while let Some(msg) = cmd_rx.recv().await {
@@ -813,53 +816,24 @@ fn spawn_client(send: SendStream, recv: RecvStream) -> TermSession {
         }
         let _ = send.finish();
     });
-    // 读：事件，并按 64 KB / 50 毫秒确认收到的位置。
+    // 读：事件。
     tokio::spawn(async move {
         let mut recv = recv;
         let mut deframer = Deframer::new();
         let mut buf = vec![0u8; 64 * 1024];
-        let mut next = 0u64;
-        let mut acked = 0u64;
-        let mut tick = tokio::time::interval(ACK_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let reason = loop {
-            tokio::select! {
-                read = recv.read(&mut buf) => {
-                    let n = match read {
-                        Ok(Some(n)) => n,
-                        Ok(None) => break "流结束".to_owned(),
-                        Err(e) => break e.to_string(),
-                    };
-                    let msgs = match deframer.push(buf.get(..n).unwrap_or_default()) {
-                        Ok(m) => m,
-                        Err(e) => break e.to_string(),
-                    };
-                    for msg in msgs {
-                        let Some(ev) = to_event(msg) else { continue };
-                        match &ev {
-                            TermEvent::Snapshot { at, .. } => next = *at,
-                            TermEvent::Output { at, bytes } => {
-                                next = at.saturating_add(u64::try_from(bytes.len()).unwrap_or(0));
-                            }
-                            TermEvent::Opened { .. }
-                            | TermEvent::Exit { .. }
-                            | TermEvent::Refused(_)
-                            | TermEvent::Closed(_) => {}
-                        }
-                        if ev_tx.send(ev).await.is_err() {
-                            return;
-                        }
-                    }
-                    if next.saturating_sub(acked) >= ACK_BYTES {
-                        acked = next;
-                        let _ = out_tx.send(TermMsg::Ack { at: next });
-                    }
-                }
-                _ = tick.tick() => {
-                    if next > acked {
-                        acked = next;
-                        let _ = out_tx.send(TermMsg::Ack { at: next });
-                    }
+            let n = match recv.read(&mut buf).await {
+                Ok(Some(n)) => n,
+                Ok(None) => break "流结束".to_owned(),
+                Err(e) => break e.to_string(),
+            };
+            let msgs = match deframer.push(buf.get(..n).unwrap_or_default()) {
+                Ok(m) => m,
+                Err(e) => break e.to_string(),
+            };
+            for ev in msgs.into_iter().filter_map(to_event) {
+                if ev_tx.send(ev).await.is_err() {
+                    return;
                 }
             }
         };

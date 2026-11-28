@@ -97,6 +97,11 @@ async fn run_request(
 }
 
 /// 屏幕上的字（宽字符后面的占位格不算，和画出来的一样）。
+fn screen_text(view: &TermView) -> Vec<String> {
+    screen(view)
+}
+
+/// 屏幕上的字（宽字符后面的占位格不算，和画出来的一样）。
 fn screen(view: &TermView) -> Vec<String> {
     use peerdesk_term::alacritty_terminal::term::cell::Flags;
     let grid = view.emu().term().grid();
@@ -250,5 +255,147 @@ async fn listing_sessions_and_refusals_come_back_with_reasons() {
     assert_eq!(
         view.tab().phase(),
         &Phase::Refused(term::NOT_ALLOWED.into())
+    );
+}
+
+/// 测试用的临时目录，测试失败也会删掉。
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 界面那条路走一遍 100 MB 的 `cat`（真实的 `git log -p --color` 拼起来），中途按 Ctrl+C：
+/// 量从按下到控制端屏幕上出现 shell 的回话要多久，以及帧时间、帧间隔最长多少。
+/// 控制端和界面一样：每帧解析最多 4 ms、在没有窗口的 egui 里画、按 60 帧每秒的节奏。
+/// 手动跑：`cargo test -p peerdesk --test terminal -- --ignored --nocapture ctrl_c`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "量 Ctrl+C 生效时间，手动跑"]
+#[allow(clippy::print_stderr)]
+async fn ctrl_c_during_a_100mb_cat_shows_the_prompt_quickly() {
+    use eframe::egui::{self, CentralPanel, Frame, Pos2, RawInput, Rect};
+    use peerdesk::gui::terminal::render::{self, RowCache};
+
+    let dir = TempDir(std::env::temp_dir().join(format!("peerdesk-cat-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let log = std::process::Command::new("git")
+        .args(["log", "-p", "--color=always", "-n", "200"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap()
+        .stdout;
+    assert!(log.len() > 100_000, "需要真实的 git 输出");
+    let file = dir.0.join("big.log");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&file).unwrap();
+        let mut written = 0usize;
+        while written < 100 * 1024 * 1024 {
+            f.write_all(&log).unwrap();
+            written += log.len();
+        }
+    }
+    let (link, _host, _nodes) = rig().await;
+    let connector = Connector::new(Arc::new(|| {})).unwrap();
+    let ctx = egui::Context::default();
+    let (defs, _) = peerdesk::gui::fonts::definitions();
+    ctx.set_fonts(defs);
+    let _ = ctx.run(RawInput::default(), |_| {});
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+    let mut view = TermView::new("loopback", Tab::open(), Scheme::DARK);
+    let mut cache = RowCache::default();
+    let s = peerdesk::gui::i18n::strings(peerdesk::gui::i18n::Lang::Zh);
+    let frame = |view: &mut TermView, cache: &mut RowCache| {
+        let input = RawInput {
+            screen_rect: Some(screen),
+            ..RawInput::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let area = ui.max_rect();
+                let opts = render::Options {
+                    mac_shortcuts: false,
+                    take_focus: false,
+                    now: Instant::now(),
+                };
+                let _ = render::show(ui, area, view, cache, s, opts);
+            });
+        });
+        let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+    };
+    // 先排一帧定下大小，再新开
+    frame(&mut view, &mut cache);
+    let key = Arc::as_ptr(&link) as usize;
+    let req = view.poll(Instant::now(), TabLink::Up(key)).unwrap();
+    run_request(&mut view, &connector, &link, req).await;
+    until(&mut view, "$").await;
+    view.text(&format!("cat {}", file.display()));
+    view.key(Key::Enter, Modifiers::NONE);
+    view.end_of_events();
+    let started = Instant::now();
+    let mut ctrl_c_at = None;
+    let mut took = None;
+    let mut frame_max = Duration::ZERO;
+    let mut gap_max = Duration::ZERO;
+    let mut last_start = Instant::now();
+    let tick = Duration::from_micros(16_667);
+    let mut frames = 0u64;
+    let mut last_report = Instant::now();
+    while took.is_none() {
+        let t = Instant::now();
+        gap_max = gap_max.max(t - last_start);
+        last_start = t;
+        frame(&mut view, &mut cache);
+        frame_max = frame_max.max(t.elapsed());
+        if ctrl_c_at.is_none() && started.elapsed() > Duration::from_millis(1500) {
+            let ctrl = Modifiers {
+                ctrl: true,
+                command: true,
+                ..Modifiers::NONE
+            };
+            view.key(Key::C, ctrl);
+            view.end_of_events();
+            view.text("echo INTERRUPTED-$((6*7))");
+            view.key(Key::Enter, Modifiers::NONE);
+            view.end_of_events();
+            ctrl_c_at = Some(Instant::now());
+        }
+        if let Some(at) = ctrl_c_at {
+            // 打进去的命令是 `$((6*7))`，只有 shell 真的执行了屏幕上才会出现 42
+            // （shell 不清行，回话后面可能还留着 cat 的旧字，所以只看包含）
+            if screen_text(&view)
+                .iter()
+                .any(|l| l.contains("INTERRUPTED-42"))
+            {
+                took = Some(at.elapsed());
+            }
+        }
+        frames += 1;
+        if last_report.elapsed() > Duration::from_secs(2) {
+            last_report = Instant::now();
+            eprintln!(
+                "  {:>5.1} s：{frames} 帧，收到到 {:?}，排队 {} KB，帧时间最长 {frame_max:?}，阶段 {:?}，最后一行 {:?}",
+                started.elapsed().as_secs_f64(),
+                view.have(),
+                view.backlog() / 1024,
+                view.tab().phase(),
+                screen_text(&view).iter().rev().find(|l| !l.is_empty()).cloned().unwrap_or_default()
+            );
+        }
+        assert!(started.elapsed() < Duration::from_secs(120), "超时");
+        if let Some(left) = tick.checked_sub(t.elapsed()) {
+            tokio::time::sleep(left).await;
+        }
+    }
+    let took = took.unwrap();
+    eprintln!(
+        "界面路径 cat 100 MB + Ctrl+C：按下到屏幕上出现回话 {took:?}；帧时间最长 {frame_max:?}，帧间隔最长 {gap_max:?}；分隔线 {:?}",
+        view.skip()
+    );
+    assert!(
+        took < Duration::from_secs(1),
+        "Ctrl+C 之后 {took:?} 才在屏幕上生效"
     );
 }

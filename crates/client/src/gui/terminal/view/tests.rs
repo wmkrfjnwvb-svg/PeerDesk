@@ -16,6 +16,7 @@ enum Sent {
     Resize(u16, u16, CellSize),
     Theme(Theme),
     Close,
+    Ack(u64),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -34,6 +35,9 @@ impl Wire for Rec {
     fn close(&self) {
         self.0.lock().unwrap().push(Sent::Close);
     }
+    fn ack(&self, at: u64) {
+        self.0.lock().unwrap().push(Sent::Ack(at));
+    }
 }
 
 impl Rec {
@@ -45,7 +49,7 @@ impl Rec {
             .into_iter()
             .flat_map(|s| match s {
                 Sent::Input(b) => b,
-                Sent::Resize(..) | Sent::Theme(_) | Sent::Close => Vec::new(),
+                Sent::Resize(..) | Sent::Theme(_) | Sent::Close | Sent::Ack(_) => Vec::new(),
             })
             .collect()
     }
@@ -602,4 +606,34 @@ fn synchronized_updates_are_flushed_at_their_deadline() {
     let later = Instant::now() + Duration::from_secs(5);
     assert!(r.view.pump(later, Duration::ZERO, &mut clock));
     assert_eq!(r.screen()[0], "late");
+}
+
+#[test]
+fn acks_follow_what_was_parsed_not_what_was_received() {
+    let mut r = Rig::live();
+    r.rec.take();
+    r.output(b"hello");
+    assert_eq!(r.view.acked(), Some(5));
+    assert!(r.rec.take().contains(&Sent::Ack(5)));
+    // 没有新解析的：不重复确认
+    r.pump();
+    assert!(!r.rec.take().iter().any(|s| matches!(s, Sent::Ack(_))));
+    // 收得多、解析得慢：确认只到解析过的地方
+    r.tx.try_send(TermEvent::Output {
+        at: 5,
+        bytes: vec![b'x'; 200 * 1024],
+    })
+    .unwrap();
+    let mut clock = Instant::now;
+    r.view.pump(r.now, Duration::ZERO, &mut clock);
+    let acked = r.view.acked().unwrap();
+    assert!(acked > 5 && acked < 5 + 200 * 1024, "{acked}");
+    assert_eq!(r.view.have(), Some(5 + 200 * 1024));
+    // 快照解析完才确认到它的位置
+    r.event(TermEvent::Snapshot {
+        at: 900_000,
+        skipped_lines: 0,
+        bytes: host_snapshot(5, false),
+    });
+    assert_eq!(r.view.acked(), Some(900_000));
 }

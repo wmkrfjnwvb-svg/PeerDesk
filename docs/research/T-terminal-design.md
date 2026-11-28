@@ -43,7 +43,7 @@ shell ⇄ PTY ⇄ 读线程 ─→ 仿真器（alacritty_terminal）        仿�
 | 被→控 | `Exit { code }` | shell 退出了。发完这条会话就没了 |
 | 控→被 | `Input { bytes }` | 键盘、粘贴、鼠标上报（控制端编好码） |
 | 控→被 | `Resize { cols, rows, 格子像素宽高 }` | 窗口大小变了（被控端做 SIGWINCH / ResizePseudoConsole） |
-| 控→被 | `Ack { at }` | 控制端已经收到并处理到第几个字节（每 64 KB 或 50 ms 一次，有新的才发） |
+| 控→被 | `Ack { at }` | 控制端已经**解析进仿真器**到第几个字节（界面每帧解析完发一次，有新的才发；快照解析完才确认到它的 `at`） |
 | 控→被 | `Close` | 结束会话（杀掉进程树） |
 | 被→控 | `Refused { reason }` | 没权限、没人登录、会话太多；原因写清怎么办 |
 
@@ -152,6 +152,10 @@ shell ⇄ PTY ⇄ 读线程 ─→ 仿真器（alacritty_terminal）        仿�
   输出一直刷屏时每帧只排新进来的一两行（测试 `rows_are_cached_and_reused_when_they_only_move`）。
 - **分隔线**：快照本身带着最近 1 万行 scrollback，跳过的行大多就在里面。只有超出的部分真的没有：约 `skipped_lines − 快照里的历史行数`。
   大于 0 时在 scrollback 顶上画（翻到顶时），终端内容里不插字；全屏程序（备用屏）跳过的只是重画，不画。
+- **确认是“解析完了”，不是“收到了”**（T2a 改）：以前网络层收到就确认，控制端收到但没解析的最多能攒 256 条（约 16 MB），
+  被控端看不出控制端跟不上。界面路径（每帧最多解析 4 ms、无窗口 egui 画、60 帧每秒）`cat` 100 MB 中途按 Ctrl+C，
+  按下到屏幕上出现 shell 的回话：改前 1.44 / 1.84 / 1.88 秒，改后 0.49 / 0.60 / 0.91 秒（调试构建，依赖开优化；
+  `crates/client/tests/terminal.rs` 的 `ctrl_c_during_a_100mb_cat_shows_the_prompt_quickly`）。帧时间最长改前 15–20 ms、改后 16–27 ms。
 - **接回后马上能输入**：精确续传时被控端可能一个字节都不发，所以接回的流开好就算在线；新开的等 `Opened`。
 - **按键**：xterm 编码；程序打开 kitty 键盘协议时按“消除歧义”一级编码（Claude Code 的 Shift+Enter 是 `CSI 13;2u`），
   更高的级别（报告所有键、按键抬起）没做，按这一级处理。macOS 上 Option 不当 Meta（和“终端”、iTerm2 的默认一致），

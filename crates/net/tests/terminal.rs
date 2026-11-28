@@ -129,6 +129,7 @@ async fn open(rig: &Rig) -> TermSession {
 }
 
 /// 收事件，累积所有输出（快照也算），直到文本里出现 `needle`。返回花了多久。
+/// 处理完每个事件就确认（`Ack` 的意思是“处理完了”，由应用发）。
 struct Reader {
     text: Vec<u8>,
     events: Vec<TermEvent>,
@@ -171,7 +172,10 @@ impl Reader {
         while !self.has(needle) {
             let left = Duration::from_secs(secs).saturating_sub(start.elapsed());
             match tokio::time::timeout(left, s.events.recv()).await {
-                Ok(Some(ev)) => self.take(ev),
+                Ok(Some(ev)) => {
+                    self.take(ev);
+                    s.input.ack(self.next);
+                }
                 other => panic!(
                     "等不到 {needle:?}（{other:?}），已收到 {:?}",
                     String::from_utf8_lossy(&self.text)
@@ -194,6 +198,7 @@ impl Reader {
                 Ok(Some(ev)) => {
                     let hit = pred(&ev);
                     self.take(ev.clone());
+                    s.input.ack(self.next);
                     if hit {
                         return ev;
                     }
@@ -607,13 +612,15 @@ async fn cat_of_100mb_does_not_stall_and_ctrl_c_works() {
         max_gap = max_gap.max(last.elapsed());
         last = Instant::now();
         match ev {
-            TermEvent::Snapshot { bytes, .. } => {
+            TermEvent::Snapshot { at, bytes, .. } => {
                 snapshots += 1;
                 ctl.feed(&bytes);
+                s.input.ack(at);
             }
-            TermEvent::Output { bytes, .. } => {
+            TermEvent::Output { at, bytes } => {
                 received += bytes.len();
                 ctl.feed(&bytes);
+                s.input.ack(at + u64::try_from(bytes.len()).unwrap());
             }
             TermEvent::Closed(why) => panic!("流断了：{why}"),
             TermEvent::Opened { .. } | TermEvent::Exit { .. } | TermEvent::Refused(_) => {}
@@ -695,10 +702,14 @@ async fn cat_of_100mb_to_the_end_leaves_the_same_screen_on_both_sides() {
         max_gap = max_gap.max(last.elapsed());
         last = Instant::now();
         match ev {
-            TermEvent::Snapshot { bytes, .. } => ctl.feed(&bytes),
-            TermEvent::Output { bytes, .. } => {
+            TermEvent::Snapshot { at, bytes, .. } => {
+                ctl.feed(&bytes);
+                s.input.ack(at);
+            }
+            TermEvent::Output { at, bytes } => {
                 received += bytes.len();
                 ctl.feed(&bytes);
+                s.input.ack(at + u64::try_from(bytes.len()).unwrap());
             }
             TermEvent::Closed(why) => panic!("流断了：{why}"),
             TermEvent::Opened { .. } | TermEvent::Exit { .. } | TermEvent::Refused(_) => {}
@@ -727,8 +738,14 @@ async fn cat_of_100mb_to_the_end_leaves_the_same_screen_on_both_sides() {
     while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(300), s.events.recv()).await
     {
         match ev {
-            TermEvent::Snapshot { bytes, .. } => ctl.feed(&bytes),
-            TermEvent::Output { bytes, .. } => ctl.feed(&bytes),
+            TermEvent::Snapshot { at, bytes, .. } => {
+                ctl.feed(&bytes);
+                s.input.ack(at);
+            }
+            TermEvent::Output { at, bytes } => {
+                ctl.feed(&bytes);
+                s.input.ack(at + u64::try_from(bytes.len()).unwrap());
+            }
             TermEvent::Opened { .. }
             | TermEvent::Exit { .. }
             | TermEvent::Refused(_)
@@ -784,7 +801,10 @@ async fn echo_latency_on_loopback() {
         s.input.input(&[ch]);
         while r.text.len() == before {
             match tokio::time::timeout(Duration::from_secs(2), s.events.recv()).await {
-                Ok(Some(ev)) => r.take(ev),
+                Ok(Some(ev)) => {
+                    r.take(ev);
+                    s.input.ack(r.next);
+                }
                 other => panic!("没有回显 {other:?}"),
             }
         }
@@ -840,7 +860,10 @@ async fn reconnect_after_30s_timing() {
             break t.elapsed();
         }
         match tokio::time::timeout(Duration::from_secs(5), s2.events.recv()).await {
-            Ok(Some(ev)) => r2.take(ev),
+            Ok(Some(ev)) => {
+                r2.take(ev);
+                s2.input.ack(r2.next);
+            }
             other => panic!("没有回显 {other:?}"),
         }
     };

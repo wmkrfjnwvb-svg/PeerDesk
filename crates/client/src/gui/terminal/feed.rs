@@ -2,6 +2,9 @@
 //!
 //! - **位置**：被控端给每个输出字节编号。`have` 是“下一个想要的字节”，就是最后收到的那一段的末尾
 //!   （排队还没解析的也算收到了：它们一定会被解析）。重连时 `Attach` 带上它，被控端从这里精确续传。
+//! - **确认**：[`Feed::parsed`] 是真的解析进了仿真器的位置（快照解析完才算到它的 `at`）。确认（`Ack`）
+//!   发的是它，不是收到的位置：被控端按确认算积压，这边解析不过来时积压就涨，被控端就跳到最新屏幕，
+//!   Ctrl+C 之后屏幕上很快就是新的提示符。
 //! - **重叠**：`Output.at` 比 `have` 小（重连后重发了一点）时去掉已经有的那部分；整段都有了就丢掉。
 //! - **跳跃**：`Output.at` 比 `have` 大，是被控端跳过了一个超长的 OSC（大段剪贴板、内嵌图片，见设计文档
 //!   第 3 节）：照收，从新位置接着算。仿真器只丢那个 OSC 自己的效果。
@@ -23,10 +26,14 @@ pub const BACKLOG_LIMIT: usize = 1024 * 1024;
 /// 一项排队的内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Item {
-    /// 快照：`skipped_lines` 是被控端说跳过了多少行。
-    Snapshot { skipped_lines: u32, bytes: Vec<u8> },
-    /// 输出。
-    Output(Vec<u8>),
+    /// 快照：之后的输出从 `at` 开始；`skipped_lines` 是被控端说跳过了多少行。
+    Snapshot {
+        at: u64,
+        skipped_lines: u32,
+        bytes: Vec<u8>,
+    },
+    /// 输出：`at` 是第一个字节的位置。
+    Output { at: u64, bytes: Vec<u8> },
 }
 
 /// 解析的去向（仿真器）。
@@ -62,6 +69,8 @@ pub struct Feed {
     offset: usize,
     queued: usize,
     have: Option<u64>,
+    /// 解析到的位置（确认发这个）。
+    parsed: Option<u64>,
     /// 队首的快照已经开始解析了。
     snapshot_started: bool,
 }
@@ -86,6 +95,13 @@ impl Feed {
     /// 新会话从 `start` 开始计数（`Opened`）。
     pub fn start_at(&mut self, start: u64) {
         self.have.get_or_insert(start);
+        self.parsed.get_or_insert(start);
+    }
+
+    /// 真的解析进了仿真器的位置（下一个要解析的字节）；还没有时为 `None`。确认发这个。
+    #[must_use]
+    pub const fn parsed(&self) -> Option<u64> {
+        self.parsed
     }
 
     /// 排队还没解析的字节数。
@@ -117,6 +133,7 @@ impl Feed {
         let remaining: usize = self.queue.iter().map(item_len).sum();
         self.queued = remaining.saturating_sub(self.offset) + bytes.len();
         self.queue.push_back(Item::Snapshot {
+            at,
             skipped_lines,
             bytes,
         });
@@ -126,26 +143,30 @@ impl Feed {
     /// 收到输出。
     pub fn output(&mut self, at: u64, mut bytes: Vec<u8>) -> Accepted {
         let end = at.saturating_add(len64(&bytes));
-        let result = match self.have {
+        let (result, start) = match self.have {
             Some(have) if end <= have => return Accepted::Duplicate,
             Some(have) if at < have => {
                 let cut = have - at;
                 bytes.drain(..usize::try_from(cut).unwrap_or(bytes.len()).min(bytes.len()));
-                Accepted::Trimmed(cut)
+                (Accepted::Trimmed(cut), have)
             }
-            Some(have) if at > have => Accepted::Jumped(at - have),
-            Some(_) | None => Accepted::InOrder,
+            Some(have) if at > have => (Accepted::Jumped(at - have), at),
+            Some(_) | None => (Accepted::InOrder, at),
         };
         self.have = Some(end);
         self.queued = self.queued.saturating_add(bytes.len());
-        // 挨着的输出拼成一项，解析时按块切
-        if let Some(Item::Output(last)) = self.queue.back_mut() {
-            if last.len() < CHUNK * 4 {
+        // 挨着的输出拼成一项，解析时按块切（跳过了一段的不拼：位置不连续）
+        if let Some(Item::Output {
+            at: last_at,
+            bytes: last,
+        }) = self.queue.back_mut()
+        {
+            if last.len() < CHUNK * 4 && *last_at + len64(last) == start {
                 last.extend_from_slice(&bytes);
                 return result;
             }
         }
-        self.queue.push_back(Item::Output(bytes));
+        self.queue.push_back(Item::Output { at: start, bytes });
         result
     }
 
@@ -164,6 +185,7 @@ impl Feed {
             let to = (from + CHUNK).min(total);
             match item {
                 Item::Snapshot {
+                    at,
                     skipped_lines,
                     bytes,
                 } => {
@@ -175,9 +197,13 @@ impl Feed {
                     if to == total {
                         sink.snapshot_end();
                         self.snapshot_started = false;
+                        self.parsed = Some(*at);
                     }
                 }
-                Item::Output(bytes) => sink.output(bytes.get(from..to).unwrap_or_default()),
+                Item::Output { at, bytes } => {
+                    sink.output(bytes.get(from..to).unwrap_or_default());
+                    self.parsed = Some(at.saturating_add(u64::try_from(to).unwrap_or(u64::MAX)));
+                }
             }
             let n = to - from;
             done += n;
@@ -198,7 +224,7 @@ impl Feed {
 
 fn item_len(item: &Item) -> usize {
     match item {
-        Item::Snapshot { bytes, .. } | Item::Output(bytes) => bytes.len(),
+        Item::Snapshot { bytes, .. } | Item::Output { bytes, .. } => bytes.len(),
     }
 }
 
@@ -252,8 +278,15 @@ mod tests {
         assert_eq!(f.have(), Some(21));
         let mut sink = Rec::default();
         assert_eq!(f.backlog(), 12);
+        // 收到了还没解析：确认的位置不动
+        assert_eq!(f.parsed(), Some(0));
         assert_eq!(drain_all(&mut f, &mut sink), 12);
         assert_eq!(sink.out, b"hello world!");
+        assert_eq!(
+            f.parsed(),
+            Some(21),
+            "解析完了才确认到末尾（跳过的那段也算过去了）"
+        );
         assert_eq!(f.backlog(), 0);
         assert!(!f.pending());
         // 已经开始计数后 start_at 不改位置
@@ -274,7 +307,9 @@ mod tests {
         f.output(100, b"new".to_vec());
         assert_eq!(f.backlog(), 7);
         let mut sink = Rec::default();
+        assert_eq!(f.parsed(), None);
         drain_all(&mut f, &mut sink);
+        assert_eq!(f.parsed(), Some(103));
         assert_eq!(sink.log, vec!["begin 42", "end 4"]);
         assert_eq!(sink.snap, b"SNAP");
         assert_eq!(sink.out, b"new", "快照之前的输出不用再解析");
@@ -309,9 +344,10 @@ mod tests {
         f.output(9, b"after".to_vec());
         let mut sink = Rec::default();
         let mut clock = Instant::now;
-        // 每帧零预算：一块一块来
+        // 每帧零预算：一块一块来；快照没解析完，确认不到它的位置
         f.drain(Duration::ZERO, &mut clock, &mut sink);
         assert_eq!(sink.log, vec!["begin 0"]);
+        assert_eq!(f.parsed(), None);
         f.drain(Duration::ZERO, &mut clock, &mut sink);
         assert_eq!(sink.log, vec!["begin 0"]);
         // 解析到一半又来了新快照：旧的先收尾，新的接着解析
