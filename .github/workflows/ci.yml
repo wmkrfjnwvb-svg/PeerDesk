@@ -92,7 +92,7 @@ jobs:
           ./target/release/peerdesk bench-transport --packets 600
 
   # 真机 Intel Quick Sync 画质测量（docs/research/H-hw-encoder-quality.md）：GitHub 的 Windows 机器没有显卡，
-  # 硬件编码只能在产品负责人办公室那台 Intel 核显机器上量。那台机器装了自托管运行程序（标签 intel-qsv，
+  # 硬件编码只能在产品负责人办公室那台 Intel 核显机器上量。那台机器装了自托管运行程序（DESKTOP-8GCTKR2，按默认标签 self-hosted + Windows + X64 选它，
   # 不当服务跑，跟真实 PeerDesk 一样在登录用户的桌面会话里用显卡）。
   # 安全：仓库是公开的，只有我们自己的推送、提交信息带 [qsv] 时才跑；拉取请求（包括别人的）一律不碰那台机器。
   # 那台机器上不编译：GitHub 的 Windows 机器编好测试程序，传过去只跑。
@@ -118,10 +118,10 @@ jobs:
           retention-days: 3
 
   qsv-run:
-    name: QSV quality on the office machine (self-hosted, intel-qsv)
+    name: QSV quality on the office machine (self-hosted Windows)
     needs: qsv-build
     if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[qsv]') }}
-    runs-on: [self-hosted, Windows, intel-qsv]
+    runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@v4
