@@ -86,6 +86,14 @@ pub(crate) trait Grabber {
     fn take_counts(&mut self) -> Option<SysCounts> {
         None
     }
+
+    /// 系统自己按屏幕刷新交画面（Windows 桌面复制：每次刷新最多交一帧）。这时采集线程不用再按帧率上限
+    /// 把两次读取隔开：隔一个整间隔的话，刚读完紧接着来的那一帧要等将近一整个间隔才被拿到
+    /// （2026-11-29 实测“合成到拿到最长 15–16 ms”）。只留半个间隔，防止系统连着交帧时读得太勤；
+    /// 每秒编几帧由会话按帧率上限管（`governor`）。要我们自己逐帧读整屏的系统（X11）照旧按整间隔。
+    fn paced_by_system(&self) -> bool {
+        false
+    }
 }
 
 /// 系统那一层的计数，用来分清画面来得慢是因为程序没重画（系统没合成新画面），
@@ -333,7 +341,12 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
         match result {
             Ok(Some((frame, started))) => {
                 failures = 0;
-                next = started + interval;
+                next = started
+                    + if g.paced_by_system() {
+                        interval / 2
+                    } else {
+                        interval
+                    };
                 spare = shared.publish(frame, started.elapsed());
             }
             Ok(None) => {}
@@ -551,6 +564,8 @@ mod tests {
         target_fails: std::sync::atomic::AtomicBool,
         /// 每次等待后交一份系统那一层的计数（像 Windows 的桌面复制）。
         sys: bool,
+        /// 系统自己按刷新交画面（像 Windows 的桌面复制）。
+        paced: bool,
     }
 
     struct Fake(Arc<Script>);
@@ -612,6 +627,10 @@ mod tests {
 
         fn native_size(&self) -> Option<(u16, u16)> {
             Some((16, 8))
+        }
+
+        fn paced_by_system(&self) -> bool {
+            self.0.paced
         }
 
         fn take_counts(&mut self) -> Option<SysCounts> {
@@ -837,6 +856,24 @@ mod tests {
             cap.change_seq().unwrap()
         };
         assert!((2..=7).contains(&seq), "{seq}");
+    }
+
+    #[test]
+    fn a_system_that_paces_frames_itself_is_read_twice_as_often() {
+        // 同样 20 fps 的上限、画面一直在变：系统自己按刷新交画面时只隔半个间隔，200 ms 里能读到两倍左右
+        let s = Arc::new(Script {
+            paced: true,
+            ..Script::default()
+        });
+        push(&s, &[Step::Color(0)]);
+        let mut cap = ScreenCapture::start(20, opener(&s), Duration::from_secs(5)).unwrap();
+        push(&s, &(1..200).map(Step::Color).collect::<Vec<_>>());
+        std::thread::sleep(Duration::from_millis(200));
+        let seq = {
+            cap.frame();
+            cap.change_seq().unwrap()
+        };
+        assert!((6..=12).contains(&seq), "{seq}");
     }
 
     #[test]

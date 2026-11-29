@@ -788,6 +788,11 @@ impl Grabber for DxgiGrabber {
     fn take_counts(&mut self) -> Option<SysCounts> {
         Some(std::mem::take(&mut self.counts))
     }
+
+    fn paced_by_system(&self) -> bool {
+        // 桌面复制只在桌面合成了新的一帧时才交（每次刷新最多一帧）
+        true
+    }
 }
 
 /// 显卡转换做不了的原因（整个进程只记一次：之后都在 CPU 上转）。
