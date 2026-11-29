@@ -16,6 +16,7 @@
 | [J-keyboard.md](J-keyboard.md) | 远程键盘：跨系统快捷键映射、输入法、键盘布局、系统快捷键捕获 |
 | [K-pipeline.md](K-pipeline.md) | 编解码与传输链路排查（2026-11-25）：模块互相影响的根因、业内做法、模块边界、分步修改计划 |
 | [L-framework.md](L-framework.md) | 传输与画质控制的总框架（按 WebRTC 流程）：三种时钟、每个信号一个主人、每个算法的触发条件和保持时间、分步计划 |
+| [M-mac-decode.md](M-mac-decode.md) | Intel Mac 控制端每帧“解码”20–48 ms（2026-11-29 真机日志）：大部分是解码后的 CPU 整幅处理和系统转 BGRA，不是硬件解码；进程重启后减半；业内要 NV12 + IOSurface；修法和新加的分段日志 |
 | [O-modes-industry.md](O-modes-industry.md) | 电影、音乐模式的同行调研（2026-11-26）：AnyDesk、GeForce NOW、Moonlight 的模式或预设，Zoom、Teams 的音乐模式，W3C contentHint，Chromium 投屏的视频检测，对 PeerDesk 的建议 |
 | [P-industry.md](P-industry.md) | 业内资料摘录（2026-11-27）：帧率稳定、QSV MFT、显卡读回、软件编码帧数、局域网探测（Sunshine、OBS、FFmpeg、Chromium、WebRTC；引文经转述，关键处要回原文核对） |
 | [P-fps-bitrate.md](P-fps-bitrate.md) | 帧率和码率为什么保持不住（2026-11-27 用户日志分析）：Mac Wi-Fi 和 Windows 局域网的根因排序、谁在决定帧率、探测该加什么不该加什么、修法和回归测试、日志缺的数据 |

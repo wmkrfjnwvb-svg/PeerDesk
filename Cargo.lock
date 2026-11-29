@@ -3442,6 +3442,7 @@ version = "0.1.0"
 dependencies = [
  "cros-codecs",
  "glow",
+ "libc",
  "log",
  "openh264",
  "openh264-sys2",

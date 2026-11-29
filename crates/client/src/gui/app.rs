@@ -122,6 +122,10 @@ pub fn run() -> u8 {
         s.app_title,
         options,
         Box::new(move |cc| {
+            // 界面画在哪块显卡上（双显卡的 Mac 上影响远程画面的显示开销，见 docs/research/M-mac-decode.md）
+            if let Some(gl) = cc.gl.as_ref() {
+                log::info!("界面 OpenGL：{}", peerdesk_media::gl::describe(gl));
+            }
             // Windows：登记主窗口句柄，托盘命令才能在窗口隐藏时直接显示窗口、退出
             super::tray::register_window(cc);
             Ok(Box::new(App::new(&cc.egui_ctx, s, lock)))

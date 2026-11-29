@@ -20,6 +20,7 @@ use super::input::InputState;
 use super::session::ViewHandle;
 use super::state::{detail_rows, net_texts, route_name, NetLevel, NetMeter, ViewPhase};
 use super::stats::FpsMeter;
+use peerdesk_net::diag::Stat;
 
 /// 一次 [`Viewer::show`] 的结果。
 #[derive(Debug, Clone)]
@@ -77,6 +78,80 @@ pub struct Viewer {
     fullscreen: bool,
     /// 按原始大小显示（最清楚）；默认放大铺满窗口。
     original: bool,
+    /// 界面这边显示远程画面的耗时（每 5 秒一行日志）。
+    display: DisplayLog,
+}
+
+/// 界面这边显示远程画面的耗时，每 [`DISPLAY_LOG_EVERY`] 写一行日志，和解码线程那边的“解码 ms”、
+/// VideoToolbox 分段日志对照（见 `docs/research/M-mac-decode.md`）。
+#[derive(Debug)]
+struct DisplayLog {
+    since: Instant,
+    /// 界面换上的新画面数（界面来不及时只取最新的一幅，可能比解码出的少）。
+    frames: u64,
+    last: Option<Instant>,
+    /// 相邻两次换上新画面的间隔（微秒）。
+    interval: Stat,
+    /// CPU 路径（RGB）：整幅复制并转成 egui 图片（微秒）。
+    convert: Stat,
+    /// CPU 路径：交给 egui 纹理（只排队；真正上传 RGBA 在绘制时，不在这里）。
+    hand: Stat,
+}
+
+/// 界面显示耗时多久写一行日志。
+const DISPLAY_LOG_EVERY: Duration = Duration::from_secs(5);
+
+fn micros(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+impl DisplayLog {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            frames: 0,
+            last: None,
+            interval: Stat::default(),
+            convert: Stat::default(),
+            hand: Stat::default(),
+        }
+    }
+
+    fn frame(&mut self, now: Instant) {
+        self.frames = self.frames.saturating_add(1);
+        if let Some(last) = self.last.replace(now) {
+            self.interval.add(micros(now.duration_since(last)));
+        }
+    }
+
+    /// 到时间、这段时间有新画面时交出一行（显卡路径的上传耗时从 `yuv` 取走）。
+    fn take_line(&mut self, now: Instant, yuv: &super::yuv::YuvView) -> Option<String> {
+        let wall = now.duration_since(self.since);
+        if wall < DISPLAY_LOG_EVERY {
+            return None;
+        }
+        let upload = yuv.take_upload();
+        let line = (self.frames > 0).then(|| {
+            format!(
+                "界面显示（近 {:.1} s）：换上 {} 帧（{:.1} 帧/秒），相邻间隔 {} ms；CPU 路径（RGB）{} 帧：\
+                 整幅复制并转成界面图片 {} ms、交给 egui {} ms（RGBA 上传在绘制时，未计入）；\
+                 显卡路径（NV12）上传纹理 {} 次 {} ms",
+                wall.as_secs_f64(),
+                self.frames,
+                self.frames as f64 / wall.as_secs_f64(),
+                self.interval.ms(),
+                self.convert.count(),
+                self.convert.ms(),
+                self.hand.ms(),
+                upload.count(),
+                upload.ms(),
+            )
+        });
+        let last = self.last;
+        *self = Self::new(now);
+        self.last = last;
+        line
+    }
 }
 
 impl Viewer {
@@ -108,6 +183,7 @@ impl Viewer {
             assistant_at: None,
             fullscreen: false,
             original: false,
+            display: DisplayLog::new(Instant::now()),
         }
     }
 
@@ -176,6 +252,8 @@ impl Viewer {
         }
         // 只有新画面到了才上传纹理。
         if let Some(picture) = self.handle.frames().take() {
+            let started = Instant::now();
+            self.display.frame(started);
             let (w, h) = picture.size();
             self.size = [w, h];
             // NV12 交给显卡转颜色；显卡用不了（OpenGL 太老）时才在 CPU 上转（日志写明原因）
@@ -193,6 +271,7 @@ impl Viewer {
             if let Some(screen) = cpu {
                 self.showing_yuv = false;
                 let image = super::session::to_color_image(&screen);
+                let converted = Instant::now();
                 match &mut self.texture {
                     Some(texture) => texture.set(image, TextureOptions::LINEAR),
                     None => {
@@ -200,7 +279,14 @@ impl Viewer {
                             Some(ctx.load_texture("remote-screen", image, TextureOptions::LINEAR))
                     }
                 }
+                self.display
+                    .convert
+                    .add(micros(converted.duration_since(started)));
+                self.display.hand.add(micros(converted.elapsed()));
             }
+        }
+        if let Some(line) = self.display.take_line(Instant::now(), &self.yuv) {
+            log::info!("{line}");
         }
         let now = self.started.elapsed();
         let frames = self.handle.frames().frames();

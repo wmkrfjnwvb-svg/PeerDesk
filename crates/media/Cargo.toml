@@ -34,6 +34,10 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 cros-codecs = { version = "=0.0.6", features = ["vaapi"] }
 
+# macOS：VideoToolbox 解码分段日志里的进程用量（缺页、CPU、内存占用）和解码线程的 CPU 时间（vt.rs）。
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [features]
 # 从源码编译 OpenH264（开发、测试、CI）。发布版改为运行时加载 Cisco 官方的二进制（以后加 `libloading`）。
 default = ["source"]
