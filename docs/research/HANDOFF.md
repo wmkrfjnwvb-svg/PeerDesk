@@ -3,7 +3,31 @@
 会话没了也能接上：每一项写了分支、最后的提交、做到哪、下一步。决定和方案的详细内容在各自的文档里，这里只是索引。
 分工照 CLAUDE.md：主会话调度、审查、合并、做产品；diskagent 会话做仿真框架；指纹（`crates/e2e/golden/fingerprints.txt`）只由主会话改。
 
-## 0. 暂停点（2026-11-29 02:10 UTC，产品负责人额度用完，要求保存）——恢复从这里开始
+## 0. 现状（2026-11-29 05:40 UTC，主会话）——恢复从这里开始
+
+**dev 候选 = 本地分支 `handoff-save`**（3a8f6b9 起）：dev 554c437 + qsv-try（2a 逐帧 QP、250 ms 拼帧时限）+ t2a-flaky（终端 T2a 和三处被控端 bug）
++ mac-tests + mac-decode（NV12 选项，默认关）+ sim-a2 c7c0fdb、1826767（A3、5G、UCC、压力格）+ capture-awake（下面）+ 文件取消修复。
+- 已过：fmt、clippy、覆盖率（98.03% 区域 / 99.05% 行，436e3ef）、e2e；指纹原 185 行不变、新增 53 行和 sim-a2 清单逐行一致，已录进 golden（fd9efd9）。
+- 推送计划：全部测试过了（磁盘满时失败过一次，在重跑）就推到 dev，先 `[win][pkg]`，过了再 `[mac]`。
+
+**产品负责人 11-29 的反馈：Windows 被控端不如 Mac、手机清楚，切换慢，有一次切页面卡了。** 数据和分析：
+- 清晰度：R6，每帧预算按 60 帧算、实际 18–25 帧（`H-hw-encoder-quality.md` §10.1）。修法 2b 的设计在 §13（子代理分支 `worktree-agent-af9125e0cc82e79a4`：
+  a1238ff 设计、4fb24af 第 1 步只记不改；第 2、3 步的补丁在主会话 scratchpad 的 step2/、tools/，因磁盘满停下）。Chrome 的 H.264 软件码控也是按实测帧率分预算
+  （`media/gpu/h264_rate_controller.cc:643-647`）。
+- 采集：切页面 1.3 s 没有新画面、滚动 18–25 帧（`W-win-capture.md`）。已改（capture-awake）：每秒记 DXGI 和合成器（DWM）计数、刷新率；采集期间显示器常亮、
+  关进程节能降速、**定时器精度 1 ms**（Chrome `desktop_capture_device.cc:568`；默认 15.6 ms 会把帧间等待拉到 31 ms）。等新包的日志定根因。
+- Mac 控制端解码 38–55 ms/帧：Chrome 一律设 `EnableHardwareAcceleratedVideoDecoder=YES`，我们没设（可能在软解）；NV12、零拷贝显示见 `chrome-mac.md`。
+  下一步：自托管 Intel Mac（192）上跑解码基准（硬件开关 × BGRA/NV12），按数据定默认。
+- 待产品负责人回答：11:48 切的是什么页面；办公室显示器当时开没开。
+
+**Chrome 对照**（产品负责人定：采集、编解码、硬件适配拿不准先看 Chrome，`chrome-reference.md`、`scripts/fetch-chromium-ref.sh`）：
+`chrome-windows.md`（AMD 不用逐帧 QP：驱动问题表 449；MF 一组小改；采集单独设备）、`chrome-mac.md`、`chrome-linux.md`（VA-API 没上过真机；Wayland 不支持）。
+
+**diskagent（仿真会话 session_01Nox3vSCDMeL3rE5xk4ew9h）**：在查 5G 逐包抖动下“停下后从不变清晰”的根因（`data/repro-5g-jitter/`），先交根因和方案，批了才交合并请求。
+
+**磁盘**：每个会话的配额约 40 GB，同时编译的不要超过两个；调试目录会越攒越大（一次攒到 12 GB），推送后清掉。
+
+## 0.1 上一个暂停点（2026-11-29 02:10 UTC）（2026-11-29 02:10 UTC，产品负责人额度用完，要求保存）——恢复从这里开始
 
 **最高优先：远端 Windows 画质**（产品负责人：Mac 连公司 Windows 模糊、帧率码率低；“先修这个，最重要”）。
 - 证据：Windows 被控端日志和 records（产品负责人发的，A/B：软件 OpenH264 对硬件 Intel Quick Sync）。
