@@ -263,7 +263,17 @@ fn kill_tree_removes_child_processes() {
         if let Some(pid) = found {
             break pid;
         }
-        let chunk = sh.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // 终端先回显了输入，真正的输出要等 shell 起来、跑完命令才有：和别的测试一样给 30 秒
+        // （慢的 CI 机器上 shell 起得慢），超时要说明在等什么。
+        let chunk = sh
+            .rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "等不到后台进程的进程号，已收到 {:?}",
+                    String::from_utf8_lossy(&sh.acc)
+                )
+            });
         sh.take(&chunk);
     };
     assert!(is_alive(pid));
