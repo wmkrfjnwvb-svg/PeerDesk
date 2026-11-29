@@ -29,10 +29,28 @@
 
 V 草案（`V-steady-stream.md`）按 CRD 修正：不发空帧保活估计，靠周期探测；变化帧不等节拍（CRD 同样）。
 
-## 3. 其他三份审查加进来的（交回后补）
-- 编解码（`chrome-codec-audit.md`）：
+## 3. 其他三份审查加进来的
+**产品负责人 11-29 定：网络控制器整体换成 GoogCC 框架（`cc/`，GccV1），有问题就解决问题。** N1、N2 改成 G0：
+先在今天的量尺上量 GccV1 和经典算法（144 次配对），找 GccV1 冻结多、静止后画质低的根因并修，修到门槛不低于经典再设成默认，
+然后删掉经典算法里那些临时规则。GccV1 以前输，部分原因是下游（每帧预算按帧率除、按排队打折、帧率调节）还是按经典算法搭的，
+这些本来就在 C1、C2、F1 里换。
+
 - 采集和上屏（`chrome-capture-render-audit.md`）：
+  - M1 加上屏的三个时刻（进单槽、等了多久、真正画出来）。
+  - K1 光标形状和主机光标位置照 CRD 的 `mouse_shape_pump` 传（Agent 在主机上动鼠标，控制端要看得见）。
+  - K2 采集知道编码器忙不忙、Windows 纹理复用（先量转换耗时和“采了没编”的帧数）。
+  - K3 读系统给的脏矩形（DXGI、ScreenCaptureKit、X11 damage），先只记日志。
+  - K4 运行中黑屏检测：报原因，不静默换采集方式。
+  - K5 主机分辨率跟控制端窗口（CRD 每秒最多改一次），归无人值守那条线。
 - 整体框架（`webrtc-framework-audit.md`）：
+  - L3 解码失败马上要关键帧，200 ms 没来再要（`video_receive_stream2.cc:1060-1097`），不再等下一次画面变化。
+  - C2 里加 WebRTC 的码率调整器：编码器实际超出就修正给它的码率（`encoder_bitrate_adjuster.cc`）。
+  - G0 里用 GoogCC 的拥塞窗口反压（在途 ÷ 窗口），替掉“按绝对排队缩预算”和布尔在途门。
+  - 补清晰按时间起算，不按编码调用次数（帧率降档时 200 ms 会被拉成 2.4 秒）；三套收敛判断合成一套。
+  - 工具条显示“画质受限的原因”（照 `QualityLimitationReasonTracker`：网络、CPU、无）。
+  - 一个信号一个意思：`queue_delay_us`、`NetCause`、`wants_refine` 拆开；`scale.held` 加时限。
+  - 仿真和产品各有一份会话循环（`host.rs`、`e2e/src/session.rs`），合成一份（纯重构，放在 G0 之后）。
+- 编解码（`chrome-codec-audit.md`）：交回后补。
 
 ## 4. 交付
 全部换完、门槛全过以后打一个测试包（`[pkg]`），产品负责人真机测：Mac 控 Windows，滚动清晰度、右键响应、切窗口顿不顿、刚连上糊不糊，和 ToDesk 同一时段对比。
