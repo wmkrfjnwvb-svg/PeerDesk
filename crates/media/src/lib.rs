@@ -1607,9 +1607,9 @@ impl H264Encoder {
     /// 下一帧是关键帧。重开之后“打开时的码率”就是现在的，不会连着重开。
     fn hardware_rate_check(&mut self, bytes: usize, qp: Option<u8>) {
         let (asked, opened) = (self.hw_last_bps, self.hw_open_bps);
-        let Some(mismatch) =
-            self.hw_follow
-                .on_frame(bytes, self.last_budget, qp, asked, opened)
+        let Some(mismatch) = self
+            .hw_follow
+            .on_frame(bytes, self.last_budget, qp, asked, opened)
         else {
             return;
         };

@@ -261,13 +261,12 @@ impl RateFollow {
         asked_bps: u64,
         opened_bps: u64,
     ) -> Option<Mismatch> {
-        let raised = asked_bps.saturating_mul(1000)
-            >= opened_bps.saturating_mul(FOLLOW_RATIO_PERMILLE);
-        let lowered = asked_bps.saturating_mul(FOLLOW_RATIO_PERMILLE)
-            <= opened_bps.saturating_mul(1000);
-        let hungry = raised
-            && bytes.saturating_mul(2) < budget
-            && qp.is_some_and(|q| q >= STARVED_QP);
+        let raised =
+            asked_bps.saturating_mul(1000) >= opened_bps.saturating_mul(FOLLOW_RATIO_PERMILLE);
+        let lowered =
+            asked_bps.saturating_mul(FOLLOW_RATIO_PERMILLE) <= opened_bps.saturating_mul(1000);
+        let hungry =
+            raised && bytes.saturating_mul(2) < budget && qp.is_some_and(|q| q >= STARVED_QP);
         self.starved = if hungry { self.starved + 1 } else { 0 };
         let stuffed = lowered && bytes > budget.saturating_mul(2);
         self.overfed = if stuffed { self.overfed + 1 } else { 0 };
@@ -305,7 +304,10 @@ mod tests {
             (8_000, Some(38), 7_400_000),
         ] {
             for _ in 0..11 {
-                assert_eq!(f.on_frame(3_000, 15_000, Some(38), 7_400_000, 1_000_000), None);
+                assert_eq!(
+                    f.on_frame(3_000, 15_000, Some(38), 7_400_000, 1_000_000),
+                    None
+                );
             }
             assert_eq!(f.on_frame(bytes, 15_000, qp, asked, 1_000_000), None);
         }
@@ -315,7 +317,10 @@ mod tests {
             assert_eq!(got, (i == 12).then_some(Mismatch::Overfed), "第 {i} 帧");
         }
         for _ in 0..30 {
-            assert_eq!(f.on_frame(40_000, 15_000, Some(20), 7_400_000, 9_000_000), None);
+            assert_eq!(
+                f.on_frame(40_000, 15_000, Some(20), 7_400_000, 9_000_000),
+                None
+            );
         }
         f.reset();
     }

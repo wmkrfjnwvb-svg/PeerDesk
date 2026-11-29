@@ -95,6 +95,8 @@ const QUALITY_MIN_QP: u8 = 16;
 const QUALITY_START_QP: u8 = 26;
 /// 这台机器的编码器不认逐帧 QP（码流里的 QP 和要的对不上，见 `H264Encoder::hardware_qp_frame`）：之后打开都用它自己的码控。
 static QP_MODE_BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 运行中改码率成功，头这么多次记日志。
+const RATE_SETS_LOGGED: u32 = 8;
 /// 属性清单只在第一次打开时写进日志（每次重开都写太长）。
 static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -200,6 +202,17 @@ fn adapter_by_luid(luid: u64) -> Option<IDXGIAdapter> {
     }
 }
 
+/// 怎么打开一个编码器 MFT。
+#[derive(Debug, Clone, Copy)]
+struct How {
+    /// 给它 D3D11 设备。
+    with_d3d: bool,
+    /// 同步 MFT（软件编码器，只给测量用）。
+    sync: bool,
+    /// 认的话用质量模式（逐帧 QP）。
+    allow_qp: bool,
+}
+
 /// 一个打开的硬件编码器。
 pub struct MfEncoder {
     activate: IMFActivate,
@@ -235,6 +248,8 @@ pub struct MfEncoder {
     set_failures: u32,
     /// 已经为“改码率失败”记过日志（每个编码器只记一次，之后只计数）。
     failure_logged: bool,
+    /// 改码率成功已经记了几次日志。
+    rate_sets_logged: u32,
     provides_samples: bool,
     output_size: u32,
     /// 给编码器的 D3D11 设备和管理器（没给时为 `None`）。编码器用着，要活得比它长。
@@ -300,8 +315,19 @@ impl MfEncoder {
         for activate in found {
             // 先给 D3D11 设备试，不行再不给设备试（同一个激活对象要先关掉才能重新激活）
             for with_d3d in [true, false] {
-                match Self::open_one(&activate, width, height, fps, bps, with_d3d, false, true)
-                    .and_then(Self::self_test)
+                match Self::open_one(
+                    &activate,
+                    width,
+                    height,
+                    fps,
+                    bps,
+                    How {
+                        with_d3d,
+                        sync: false,
+                        allow_qp: true,
+                    },
+                )
+                .and_then(Self::self_test)
                 {
                     Ok(enc) => return Ok(enc),
                     Err(why) => reasons.push(why),
@@ -334,8 +360,19 @@ impl MfEncoder {
         let found = Self::enumerate(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER)?;
         let mut reasons = Vec::new();
         for activate in found {
-            match Self::open_one(&activate, width, height, fps, bps, false, true, allow_qp)
-                .and_then(Self::self_test)
+            match Self::open_one(
+                &activate,
+                width,
+                height,
+                fps,
+                bps,
+                How {
+                    with_d3d: false,
+                    sync: true,
+                    allow_qp,
+                },
+            )
+            .and_then(Self::self_test)
             {
                 Ok(enc) => return Ok(enc),
                 Err(why) => reasons.push(why),
@@ -422,10 +459,13 @@ impl MfEncoder {
         height: u32,
         fps: u32,
         bps: u64,
-        with_d3d: bool,
-        sync: bool,
-        allow_qp: bool,
+        how: How,
     ) -> Result<Self, String> {
+        let How {
+            with_d3d,
+            sync,
+            allow_qp,
+        } = how;
         // SAFETY: 以下都是对刚创建的 COM 对象的方法调用，参数是本地值。
         unsafe {
             let name = {
@@ -592,6 +632,7 @@ impl MfEncoder {
                 setup,
                 set_failures: 0,
                 failure_logged: false,
+                rate_sets_logged: 0,
                 provides_samples: provides,
                 output_size: info.cbSize.max(width.saturating_mul(height)),
                 _d3d: d3d,
@@ -645,10 +686,12 @@ impl MfEncoder {
                 if c.IsSupported(&guid).is_err() {
                     format!("  {name}：不支持")
                 } else {
-                    let dynamic = if c.IsModifiable(&guid).is_ok() {
-                        "运行中可改"
+                    // 有的编码器这个查询没实现（返回 E_NOTIMPL），不等于真的不能改：把返回码一起写出来
+                    let modifiable = c.IsModifiable(&guid);
+                    let dynamic = if modifiable.is_ok() {
+                        format!("运行中可改（{modifiable:?}）")
                     } else {
-                        "运行中不可改"
+                        format!("运行中不可改（{modifiable:?}）")
                     };
                     let value = c
                         .GetValue(&guid)
@@ -706,7 +749,21 @@ impl MfEncoder {
             )
         };
         match &rate {
-            Ok(()) => self.bps = bps,
+            Ok(()) => {
+                // 头几次成功也记：接口说成功不等于编码器照办（Quick Sync 实测一直按打开时的码率编），
+                // 日志里要能对上“我们要过什么”。之后不逐条记，免得刷屏。
+                if self.rate_sets_logged < RATE_SETS_LOGGED {
+                    self.rate_sets_logged += 1;
+                    log::info!(
+                        "视频编码：{} 运行中改码率 {} → {} kbps：接口返回成功（缓冲{}；头 {RATE_SETS_LOGGED} 次记日志）",
+                        self.name,
+                        self.bps / 1000,
+                        bps / 1000,
+                        if buffer.is_ok() { "也设上了" } else { "没设上" }
+                    );
+                }
+                self.bps = bps;
+            }
             // 没设上：编码器还按原来的码率编。以前不记日志，分不清“码率没送到”和“编码器不肯用”。
             Err(e) => {
                 self.set_failures = self.set_failures.saturating_add(1);
