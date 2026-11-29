@@ -101,15 +101,39 @@ impl DeliveryLog {
 /// 基准延迟的统计窗口（微秒）：取两个窗口里的最小值，所以实际记忆 10 到 20 秒。
 const BASE_WINDOW_US: u64 = 10_000_000;
 
+/// 一串包之间的发送间隔超过它，后面那个包就是新一串的头（WebRTC `InterArrival` 的 `kBurstDeltaThresholdMs`）。
+pub const BURST_GAP_US: u64 = 5_000;
+/// 一串连着发超过这么久，后面的包也计入排队（见 [`DelayTracker`]）。一帧最大也就大帧时限（100 ms 的链路量）
+/// 按节奏器 2.5 倍的速率发出，约 40 ms；连着发 100 ms 以上只会是发送端一直没停。
+pub const LONG_BURST_US: u64 = 100_000;
+
 /// 接收端：测量排队延迟、丢包率、接收速率。
 ///
 /// 排队延迟 = 这段时间里最小的单程延迟 − 最近十几秒里最小的单程延迟。
 /// 两端时钟不同步没有关系，固定的差值在相减时抵消了。
+///
+/// **只看每一串包的头**（发送前空了 [`BURST_GAP_US`] 以上的包）：一帧的分片按节奏器的速率连着发，
+/// 比瓶颈快时，后面的分片在瓶颈处排在前面的后面，这是这一帧自己的传输时间，不是网络在积压。
+/// 2026-11-29 产品负责人实测（Mac 控 Windows，直连，瓶颈约 27 Mbps）：右键时菜单帧加补清晰帧几十 KB，
+/// 一份反馈里只收到它的后半截时，最小单程延迟就是它自己排出来的 12–37 ms，发送端当成拥堵、码率砍到 57%；
+/// 243 秒里降了 94 次，操作后 2 秒内 43 次，往返却一直是 59–60 ms（空闲和满发时一样）。
+/// 一串的头不会被这一串自己挡住；网络真在积压（别人在上传、我们发得比链路快）时头也会晚到，照样量得到。
+///
+/// 一串里头之后的包不算，有两个例外：
+/// - 这段时间里一个头都没收到（只收到上一串的后半截）：沿用这一串的头量到的排队。不能退回所有包的最小值，
+///   那就是后半截自己排出来的时间，正是要排除的；
+/// - 一串连着发了 [`LONG_BURST_US`] 以上（发送端一直没停，链路一直被我们占着）：之后的包也算。
+///   这时不是一帧自己的传输时间，而是发得比链路快、在积压。
 #[derive(Debug, Clone)]
 pub struct DelayTracker {
     base: [Option<i64>; 2],
     base_started: Time,
-    interval_min: Option<i64>,
+    /// 这段时间里计入排队的包（各串的头，和连着发太久之后的包）的最小单程延迟。
+    interval_head_min: Option<i64>,
+    /// 收到过的最晚的发送时刻（判断一个包是不是新一串的头）。
+    last_send: Option<Time>,
+    /// 当前这一串：头的发送时刻和单程延迟。
+    burst: Option<(Time, i64)>,
     interval_started: Time,
     received: u32,
     bytes: u64,
@@ -136,7 +160,9 @@ impl DelayTracker {
         Self {
             base: [None, None],
             base_started: now,
-            interval_min: None,
+            interval_head_min: None,
+            last_send: None,
+            burst: None,
             interval_started: now,
             received: 0,
             bytes: 0,
@@ -154,7 +180,23 @@ impl DelayTracker {
             self.base_started = now;
         }
         self.base[0] = Some(self.base[0].map_or(delay, |b| b.min(delay)));
-        self.interval_min = Some(self.interval_min.map_or(delay, |m| m.min(delay)));
+        // 发送前空了一段的包是新一串的头（乱序来的旧包发送时刻更早，不算头、也不往回改）
+        let head = self
+            .last_send
+            .is_none_or(|last| send_time.since(last) > BURST_GAP_US);
+        if head {
+            self.burst = Some((send_time, delay));
+        }
+        let counted = head
+            || self
+                .burst
+                .is_some_and(|(start, _)| send_time.since(start) > LONG_BURST_US);
+        if counted {
+            self.interval_head_min = Some(self.interval_head_min.map_or(delay, |m| m.min(delay)));
+        }
+        if self.last_send.is_none_or(|last| send_time > last) {
+            self.last_send = Some(send_time);
+        }
         self.received = self.received.saturating_add(1);
         self.bytes = self
             .bytes
@@ -171,7 +213,9 @@ impl DelayTracker {
     /// 结算从上一次报告到现在的这段时间。
     pub fn report(&mut self, now: Time) -> DelaySample {
         let base = self.base.iter().flatten().min().copied();
-        let queue_delay = match (self.interval_min, base) {
+        // 这段时间里收到了包、却没有计入排队的（只有上一串的后半截）：沿用这一串的头
+        let carried = self.burst.map(|(_, d)| d).filter(|_| self.received > 0);
+        let queue_delay = match (self.interval_head_min.or(carried), base) {
             (Some(min), Some(base)) => u32::try_from((min - base).max(0)).unwrap_or(u32::MAX),
             (Some(_), None) | (None, _) => 0,
         };
@@ -193,7 +237,7 @@ impl DelayTracker {
         if self.highest_seq.is_some() {
             self.reported_seq = self.highest_seq;
         }
-        self.interval_min = None;
+        self.interval_head_min = None;
         self.interval_started = now;
         self.received = 0;
         self.bytes = 0;
@@ -462,6 +506,89 @@ mod tests {
         // 没有包的时段
         let s = t.report(Time(offset + 300_000));
         assert_eq!(s, DelaySample::default());
+    }
+
+    /// 按到达的先后把包交给接收端，每 20 ms 报告一次（和控制端一样），收集每份报告的排队延迟（微秒）。
+    /// 包是（发送时刻，到达时刻）。
+    fn readings(packets: &[(u64, u64)]) -> Vec<u32> {
+        let mut sorted = packets.to_vec();
+        sorted.sort_by_key(|p| p.1);
+        let mut t = DelayTracker::new(Time(0));
+        let mut out = Vec::new();
+        let mut next_report = 20_000;
+        for (seq, (sent, arrive)) in sorted.iter().enumerate() {
+            while *arrive >= next_report {
+                out.push(t.report(Time(next_report)).queue_delay_us);
+                next_report += 20_000;
+            }
+            t.on_packet(
+                Time(*arrive),
+                Time(*sent),
+                u32::try_from(seq).unwrap(),
+                1000,
+            );
+        }
+        out.push(t.report(Time(next_report)).queue_delay_us);
+        out
+    }
+
+    /// 一帧 `n` 个 1000 字节的分片，从 `start` 起每 `gap` 微秒发一个；瓶颈每个分片 300 µs（约 27 Mbps），
+    /// 固定延迟 20 ms，外加网络里本来就有的排队 `standing`。
+    fn frame(start: u64, n: u64, gap: u64, standing: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let mut free = 0u64; // 瓶颈什么时候空出来
+        for i in 0..n {
+            let sent = start + i * gap;
+            let at_bottleneck = sent.max(free);
+            free = at_bottleneck + 300;
+            out.push((sent, free + 20_000 + standing));
+        }
+        out
+    }
+
+    #[test]
+    fn a_frame_queued_behind_itself_is_not_queueing() {
+        // 产品负责人 11-29 的情形：一帧 60 KB，节奏器 7 ms 发完（比瓶颈快），后面的分片在瓶颈处越排越晚，
+        // 最后一个晚 11 ms；一份反馈可能只收到后半截。每 50 ms 一帧（右键、切窗口），网络本身没有积压。
+        let mut packets = Vec::new();
+        for k in 0..6u64 {
+            packets.extend(frame(k * 50_000, 60, 118, 0));
+        }
+        let got = readings(&packets);
+        assert!(
+            got.iter().all(|q| *q <= 300),
+            "网络没有积压，排队应当只剩头自己在瓶颈处的 0.3 ms：{got:?}"
+        );
+        // 对照：按所有包的最小值算（以前的做法），只收到后半截的那几份会读到几毫秒
+        let old: Vec<i64> = packets
+            .iter()
+            .map(|(s, a)| i64::try_from(a - s).unwrap() - 20_300)
+            .collect();
+        assert!(
+            old.iter().any(|d| *d > 9_000),
+            "这一帧最后的分片确实晚到了 9 ms 以上"
+        );
+    }
+
+    #[test]
+    fn real_backlog_is_still_seen() {
+        // 网络里本来就有 15 ms 的排队（别人在上传）：每一帧的头都晚到，照样量得到
+        let mut packets = Vec::new();
+        for k in 0..6u64 {
+            packets.extend(frame(k * 50_000, 60, 118, 15_000));
+        }
+        let got = readings(&packets);
+        assert!(
+            got.iter()
+                .filter(|q| **q > 0)
+                .all(|q| (15_000..=15_300).contains(q)),
+            "{got:?}"
+        );
+        // 发送端一直不停地发、比瓶颈快（每 200 µs 一个，瓶颈 300 µs）：连着发 100 ms 以后的包也计入，
+        // 排队越来越长，量得到（一帧自己的传输时间不会持续这么久）
+        let got = readings(&frame(0, 2_000, 200, 0));
+        let last = got.iter().rev().find(|q| **q > 0).copied().unwrap_or(0);
+        assert!(last > 50_000, "一直在积压：{got:?}");
     }
 
     #[test]
