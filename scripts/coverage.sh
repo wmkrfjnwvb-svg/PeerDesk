@@ -16,6 +16,8 @@
 # - gui/tray.rs、gui/background.rs：系统托盘（菜单栏）图标和系统通知的接线，只调用托盘库（Windows、macOS 的 tray-icon，Linux 的 ksni），
 #   要有桌面的托盘宿主才能运行。关闭退到托盘、退出、首次提示、图标状态的逻辑在 gui/tray_logic.rs，开机自启和进程守护在
 #   autostart.rs、guard.rs，单实例在 instance.rs，这些照常计入覆盖率。
+# - 终端的 crates/term/src/pty.rs：只调 portable-pty（Unix openpty、Windows ConPTY）启动 shell、读写、改大小、杀进程树；
+#   由 crates/term/tests/pty.rs 用真实的 /bin/sh 验证（回显、改大小、Ctrl+C、杀进程树）。选 shell、环境变量在 shell.rs，照常计入覆盖率。
 #
 # 不含端到端仿真（crates/e2e，peerdesk-e2e）：它的测试在覆盖率插桩下要跑约 30 分钟，整个脚本从 4 分钟变成 35 分钟。
 # 仿真单独跑（`cargo test --release -p peerdesk-e2e`，CI 的 e2e 任务），只在改了传输、编解码、网络、仿真时才跑，见 CLAUDE.md。
@@ -24,4 +26,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo llvm-cov --workspace --exclude peerdesk-e2e --fail-under-lines 99 --summary-only \
-  --ignore-filename-regex 'crates/net/src/tls_verifier\.rs|crates/platform/src/(x11|windows|wingpu|winsession|winservice|winshell|macos|macshell|clipboard_sys|audio_sys)\.rs|crates/media/src/(mf|vt|vaapi|gl)\.rs|crates/client/src/gui/(app|viewer|files_window|yuv|tray|background)\.rs|crates/client/src/keychain\.rs' "$@"
+  --ignore-filename-regex 'crates/net/src/tls_verifier\.rs|crates/platform/src/(x11|windows|wingpu|winsession|winservice|winshell|macos|macshell|clipboard_sys|audio_sys)\.rs|crates/media/src/(mf|vt|vaapi|gl)\.rs|crates/client/src/gui/(app|viewer|files_window|yuv|tray|background)\.rs|crates/client/src/keychain\.rs|crates/term/src/pty\.rs' "$@"

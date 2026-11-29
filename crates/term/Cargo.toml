@@ -1,0 +1,20 @@
+[package]
+name = "peerdesk-term"
+description = "PeerDesk 远程终端：协议、快照、环形缓冲、背压和会话表（纯逻辑，不含 PTY 和网络）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+peerdesk-core.workspace = true
+alacritty_terminal = "=0.26.0"
+# 伪终端（Unix 用 openpty，Windows 用 ConPTY）。MIT。
+portable-pty = "0.9"
+
+[target.'cfg(unix)'.dependencies]
+# 安全封装：查登录 shell（getpwuid）、给整个进程组发信号。MIT。
+nix = { version = "0.28", default-features = false, features = ["signal", "user"] }
+
+[lints]
+workspace = true

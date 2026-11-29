@@ -1,7 +1,33 @@
-# 交接：所有进行中的工作和下一步（2026-11-28 17:20 UTC，主会话写）
+# 交接：所有进行中的工作和下一步（2026-11-29 02:10 UTC，主会话写）
 
 会话没了也能接上：每一项写了分支、最后的提交、做到哪、下一步。决定和方案的详细内容在各自的文档里，这里只是索引。
 分工照 CLAUDE.md：主会话调度、审查、合并、做产品；diskagent 会话做仿真框架；指纹（`crates/e2e/golden/fingerprints.txt`）只由主会话改。
+
+## 0. 暂停点（2026-11-29 02:10 UTC，产品负责人额度用完，要求保存）——恢复从这里开始
+
+**最高优先：远端 Windows 画质**（产品负责人：Mac 连公司 Windows 模糊、帧率码率低；“先修这个，最重要”）。
+- 证据：Windows 被控端日志和 records（产品负责人发的，A/B：软件 OpenH264 对硬件 Intel Quick Sync）。
+  - 硬件：码率目标 10–30 Mbps，Quick Sync 实际只出 0.5–2.9 Mbps（常在 1 Mbps，正是会话起步码率）；补清晰按帧数 12 帧就停（R1）。
+  - 疑似根因 R2：运行中改 `AVEncCommonMeanBitRate` 不生效（`set_bitrate` 不看 `SetValue` 的返回，静默失败），编码器停在打开时的码率；
+    CI 上 Windows 自带软件 MFT 报所有属性“运行中不可改”。待在代码里定位“用哪个码率打开”并用真机日志证实。
+  - R4：`AVEncCommonBufferSize` 单位应为字节，我们传了比特（大 8 倍）。
+  - 软件路径：静止能补清，快速切页面糊（我们自己的 QP 控制偏省：预算 18–53 KB/帧只用 9–24 KB），2240×1400 编码 20–60 ms/帧。
+  - 另：这条路没丢包，控制端每秒 100–200 个虚假重传请求（B 阶段 NACK 3b）。
+- 分支 `hw-quality`：c4fd7b4 = 第 1 步（量尺 `crates/e2e/tests/hw_quality.rs`、`media/src/slice_qp.rs`、`docs/research/H-hw-encoder-quality.md`），
+  903bc9c = 第 2a 步 WIP（未完成、未审）。Fable 子代理在做：2a 只动 Windows 硬件路径（refine 按 slice QP 收敛、编码器真用上预算、
+  记录每个 `SetValue` 结果、修 R4、每秒写 slice QP/填充/字节比预算）；2b 再改共用 QP 控制（动 e2e 指纹，要 144 次配对）。
+  完成后：CI `[win][mac]` → 出 Windows 测试包给产品负责人真机验证（Quick Sync 只能在他公司机器上验）。
+- 证据文件在会话 scratchpad（会丢）：恢复时请产品负责人重发，或从 `docs/research/H-hw-encoder-quality.md` 里的统计接着做。
+
+**拼帧时限 250 ms**（sim-a2 的 aad2001）：144 次配对证明 250 比 100 好，产品和仿真共用一个常量；要进下一个测试包。
+
+**其他进行中的分支（都已推送）：**
+- `term-t2a`（42d66b0）：桌面终端窗口 T2a 完成（Ctrl+C 0.13–0.41 s，覆盖率 ≥ 99%，截图齐）。
+- `t2a-flaky`（bef5121）：dev(f126d52) 合了 T2a 的合并提交 + 排查 WIP。全门槛在覆盖率跑时两个测试失败（终端 cat_100mb 在负载下 10 s 没输出、
+  auth 的 frames_delivered），单独跑都过；正在排查是不是真死锁。修好后才能把 T2a 推进 dev，再跑 `[mac]`。
+- `mac-tests`（c637db1 WIP）：macOS CI 上 5 个失败（APFS 不允许非 UTF-8 文件名的 3 个测试；reaction 的字块计数；term 的 kill_tree），在修。
+- `sim-a2`（diskagent 会话）：A3-4 总体跑完、卡顿指标（扣基础单程）、报告待写；已让它保存后暂停。
+- 下一步排队：只开终端的连接 P1–P4（设计在 T-terminal-design.md）；F1b 冲突对话框；剪贴板 C1；U2-b Android 状态；Intel Mac 解码慢（20–39 ms/帧，固定按像素的开销）。
 
 ## 1. 已经合进 dev 的（2026-11-28）
 
@@ -54,7 +80,19 @@
 - 调研：`industry-terminal.md`、`industry-file-manager.md`（带我们代码缺口的行号）、`industry-ui-reference.md`、`industry-lowlatency-hevc-avc444.md`（编解码，v1 之后）。
 - 审查：`U1-review-desktop.md`、`U1-review-android.md`（问题表按严重度、验收各 8 条）。
 - 截图：桌面端按 CI 的 gui-screenshot 在 Xvfb 下跑；Android 用 `android/screenshots.sh`（Paparazzi，256 张，PNG 不进仓库）。
-- **进行中**：
+- **11-28 晚合进 dev（本地全门槛过：覆盖率 99.03%、e2e 全过、185 行指纹逐字节不变）**：F1 文件传输、U2-a 默认官方服务器和结构化失败原因、
+  T1a/T1b 终端被控端和协议（`crates/term`，能力位 TERMINAL=13、FILE_CONFLICT=14，有“能力位互不重叠”的测试）、A2-4c 仿真。
+  覆盖率余量很薄（99.03%），新代码要带足测试。
+- U2-a 留下的：初次登记失败不自动重试；“只在局域网用、不连服务器”的选项没了（以后在“高级”里单独加）；会员令牌暂放“高级”，账户做好后挪；
+  **官方服务器没核对证书指纹**（上线前要固定，向产品负责人要服务器启动时打印的指纹）。
+- 第一次 `[win]` 跑出的 Windows 问题，已修并在 Windows CI 上全过（分支 `win-fixes`，03644d4）：
+  - 终端：portable-pty 0.9 建 ConPTY 时带 `PSEUDOCONSOLE_INHERIT_CURSOR`，启动先发 `ESC[6n` 等回答；ConPTY 的输出管道在子进程退出后不 EOF，
+    只有 `ClosePseudoConsole`（丢掉 master）才关。改成按进程句柄判断退出（`crates/term/src/exit.rs` 状态机，静默 200 ms 后释放 PTY）。
+  - 下载取消在 Windows 上 1.39 s（门槛 1 s）：接收方原来只在 select 里偶尔看到取消标志，改成每次读和每条消息前直接看；加了各阶段计时（`Progress::mark`）。
+    这次 Windows 上过了，只跑了一次；再出现时看计时定位。
+- 终端 T2a（桌面终端窗口，Opus 子代理，分支 `term-t2a`）进行中：Ack 改成“解析完才确认”、不开画面的纯终端连接、`Refused` 带代码、帧时间重测、覆盖率、截图。
+  之后 T2b（连字、真斜体、平滑滚动、搜索、点链接、Option 当 Meta、OSC 52 提示、配色字体设置）。
+- **（以下是合并前的记录）进行中**：
   - U2-a（子代理，分支 `ui-u2a`）——默认官方服务器（桌面和手机）、结构化的失败原因（核心给原因代码，两端翻成原因加办法，英文原样进“详情”，文件传输失败不再是调试输出）。
   - F1（子代理，分支 `files-f1`，4088a02 已审）：冲突（`Exists`/`Resolve`，替换、跳过、都保留 `a (2).txt`，默认不静默覆盖）、取消（`Cancel`，两端 0.15 s 内返回、删 `.part`）、
     符号链接不跟随、坏名字只拒绝那一个、失败带原因和办法（`F1-file-errors.md`），能力位 `FILE_CONFLICT`（第 14 位），老对端字节不变。

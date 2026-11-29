@@ -99,6 +99,8 @@ pub struct Permissions {
     pub clipboard: bool,
     /// 是否允许控制端听本机的声音。
     pub audio: bool,
+    /// 是否允许控制端使用终端（在本机起 shell）。默认关。
+    pub terminal: bool,
 }
 
 impl Default for Permissions {
@@ -108,6 +110,7 @@ impl Default for Permissions {
             files: true,
             clipboard: true,
             audio: true,
+            terminal: false,
         }
     }
 }
@@ -345,7 +348,10 @@ pub async fn serve(
                 // 让拒绝消息送达后再关闭。
                 let _ = tokio::time::timeout(Duration::from_secs(1), link.closed()).await;
                 link.close("rejected");
-                return Err(NetError::Connect(format!("会话未建立：{reason:?}")));
+                return Err(NetError::Connect(format!(
+                    "会话未建立：{}",
+                    crate::reason::reject_text(*reason)
+                )));
             }
             State::Closed => {
                 link.close("closed");
@@ -536,6 +542,10 @@ pub async fn serve(
                 Ok((mut send, mut recv)) => {
                     let root = opts.recv_root.clone();
                     let allowed = opts.permissions.files;
+                    #[cfg(feature = "terminal")]
+                    let terminal = opts.permissions.terminal;
+                    #[cfg(feature = "terminal")]
+                    let device = crate::identity::to_hex(link.peer_fingerprint());
                     let clipboard = clipboard.clone();
                     let files = caps.has(Caps::CLIPBOARD_FILES);
                     let audio = audio.clone();
@@ -589,6 +599,13 @@ pub async fn serve(
                             StreamKind::Browse => {
                                 crate::browse::serve_with(send, recv, allowed, &crate::files::Progress::default(), caps).await
                             }
+                            #[cfg(feature = "terminal")]
+                            StreamKind::Terminal => {
+                                crate::term::serve(send, recv, terminal, &device).await?;
+                                Ok(Vec::new())
+                            }
+                            #[cfg(not(feature = "terminal"))]
+                            StreamKind::Terminal => Err(NetError::Protocol("这个构建没有终端功能")),
                             StreamKind::Control | StreamKind::Signal | StreamKind::Crash => {
                                 Err(NetError::Protocol("会话里不该出现这种流"))
                             }
@@ -602,9 +619,9 @@ pub async fn serve(
                     let pong = write_control(&mut ctrl_send, &Control::Pong { nonce }).await;
              if let Err(e) = pong { break e.to_string(); }
                 }
-                Some(Control::Bye) => break "对端结束会话".to_owned(),
+                Some(Control::Bye) => break crate::reason::PEER_ENDED.to_owned(),
                 // 控制流断了：网络断开时报网络原因（控制端据此换通道重连），否则是对端结束。
-                None => break link.lost_reason().unwrap_or_else(|| "对端结束会话".to_owned()),
+                None => break link.lost_reason().unwrap_or_else(|| crate::reason::PEER_ENDED.to_owned()),
                 Some(
                     Control::Hello { .. }
                     | Control::Accept { .. }

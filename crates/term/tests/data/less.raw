@@ -1,0 +1,68 @@
+[?1049h[22;0;0t[?1h=[33mcommit 297861ea2fcb23e9d6a9fe627c4a31ba7b3bcb3e[m[m
+Author: Claude <noreply@anthropic.com>[m
+Date:   Sat Nov 28 16:21:01 2026 +0000[m
+[m
+    终端设计：被控端常驻 PTY 加仿真器、按字节序号续传、快照用转义序列重放（逐格对照的检验）、跟不上[m
+时丢中间输出发最新屏幕、权限默认关、分步 T1a–T4 [skip ci][m
+    [m
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>[m
+    Claude-Session: https://claude.ai/code/session_01Nox3vTuaYUJj9tTXj3g5da[m
+[m
+[1mdiff --git a/docs/research/T-terminal-design.md b/docs/research/T-terminal-design.md[m[m
+[1mnew file mode 100644[m[m
+[1mindex 0000000..6802233[m[m
+[1m--- /dev/null[m[m
+[1m+++ b/docs/research/T-terminal-design.md[m[m
+[36m@@ -0,0 +1,138 @@[m[m
+[32m+[m[32m# T: Remote terminal design (2026-11-28, main session)[m[m
+[32m+[m[m
+[32m+[m[32mGoal: run the host's shell inside our existing encrypted QUIC session, with no SSH port opened. The[m [32m[m[32m standard is iTerm2 class (see "Standards" in `N-terminal-files-ui-plan.md`). Research is in `indust[m [32m[m[32mry-terminal.md`.[m[m
+[32m+[m[32mCore users run Agents (such as Claude Code) on their own machines all the time. Three things matter[m [32m[m[32m most:[m[m
+[32m+[m[32m- a long session never dies because the network dropped;[m[m
+[32m+[m[32m- 100 MB of output never freezes anything;[m[m
+[32m+[m[32m- they can approve the Agent's permission prompts from their phone.[m[m
+[32m+[m[m
+[32m+[m[32m## 1. Architecture (decided)[m[m
+[32m+[m[m
+:[K[K[32m+[m[32m```[m[m
+[32m+[m[32m被控端                                                    控制端[m[m
+[32m+[m[32mshell ⇄ PTY ⇄ 读线程 ─→ 仿真器（alacritty_terminal）        仿真器 ─→ egui 画格子[m[m
+[32m+[m[32m                 │        └ 屏幕 + scrollback（快照的来源）    ↑[m[m
+[32m+[m[32m                 └→ 输出环形缓冲（4 MB，按字节序号）──QUIC 流──┘[m[m
+[32m+[m[32m键盘、粘贴、鼠标、改大小 ←──────────────────── 同一条流的反方向[m[m
+[32m+[m[32m```[m[m
+[32m+[m[m
+[32m+[m[32m- **Industry practice and our choice.** We follow tmux and RustDesk: the host keeps the PTY running[m [32m[m[32m and holds the screen plus scrollback.[m[m
+[32m+[m[32m  - We do not follow mosh's "sync only the visible screen", because mosh has no scrollback, and Age[m [32m[m[32mnt users need to scroll back through output.[m[m
+[32m+[m[32m  - We do take mosh's idea for one case: when the controller cannot keep up, the host drops the int[m [32m[m[32mermediate output and sends the latest screen (see §4).[m[m
+[32m+[m[32m- **Two emulators.** One on the host, used for snapshots. One on the controller, used for display, [m [32m[m[32mselection, local scrollback and reflow when the size changes. Both use the same alacritty_terminal v[m [32m[m[32mersion (Apache-2.0).[m[m
+[32m+[m[32m- **One QUIC stream per tab.** A session (PTY) lives independently of the stream: closing the strea[m [32m[m[32mm is a detach, and the PTY stays.[m[m
+[32m+[m[32m- **Code location.** A new crate `crates/term`:[m[m
+[32m+[m[32m  - pure logic, so it can be covered by tests: protocol, session table, snapshot, backpressure;[m[m
+[32m+[m[32m  - PTY glue (`pty_unix.rs` and `pty_windows.rs`), which only calls system interfaces and is exclud[m [32m[m[32med from coverage; the reason goes in `scripts/coverage.sh`.[m[m
+[32m+[m[32m  - The GUI widget goes in `crates/client/src/gui/terminal/`. Splitting out the pure parts (key enc[m [32m[m[32moding, colour table, selection) is what lets them be tested.[m[m
+[32m+[m[m
+[32m+[m[32m## 2. Protocol[m[m
+[32m+[m[m
+[32m+[m[32m- Capability bit `Caps::TERMINAL` and stream type `StreamKind::Terminal`.[m[m
+:[K[K[32m+[m[32m- Framing is the same as files: a 4-byte length plus the message. The first message on a stream is [m [32m[m[32mone of `Open`, `Attach` or `List`.[m[m
+[32m+[m[m
+[32m+[m[32m| Direction | Message | Content |[m[m
+[32m+[m[32m|---|---|---|[m[m
+[32m+[m[32m| C→H | `Open { cols, rows }` | Open a new session (the host's default login shell) |[m[m
+[32m+[m[32m| C→H | `Attach { id, cols, rows, have: Option<u64> }` | Reattach to an existing session. `have` is[m [32m[m[32m the output sequence number the controller already has |[m[m
+[32m+[m[32m| C→H | `List` | List the sessions |[m[m
+[32m+[m[32m| H→C | `Opened { id, shell, start: u64 }` | Session created; output counts from `start` |[m[m
+[32m+[m[32m| H→C | `Snapshot { at: u64, bytes }` | Escape sequences that reproduce the screen plus recent scro[m [32m[m[32mllback (§3). Output after this starts at `at` |[m[m
+[32m+[m[32m| H→C | `Output { at: u64, bytes }` | Output bytes, `at` = byte sequence number of the first byte |[m[m
+[32m+[m[32m| H→C | `Sessions { list }` | id, title (OSC 0/2), start time, last output time, whether it has exi[m [32m[m[32mted |[m[m
+[32m+[m[32m| H→C | `Exit { code }` | The shell exited. The session is gone once this is sent |[m[m
+[32m+[m[32m| C→H | `Input { bytes }` | Keyboard, paste, mouse reports (encoded by the controller) |[m[m
+[32m+[m[32m| C→H | `Resize { cols, rows }` | Window size changed (host does SIGWINCH / ResizePseudoConsole) |[m[m
+[32m+[m[32m| C→H | `Close` | End the session (kill the process tree) |[m[m
+[32m+[m[32m| H→C | `Refused { reason }` | No permission, no logged-in user, too many sessions. The reason says[m [32m[m[32m what to do |[m[m
+[32m+[m[m
+[32m+[m[32m- **Exact resume on reconnect.**[m[m
+[32m+[m[32m  - If the bytes from `have` onward are still in the host's ring buffer, the host sends `Output` fr[m [32m[m[32mom `have`. Nothing is lost and the controller's scrollback is untouched. Eternal Terminal works this[m [32m[m[32m way.[m[m
+[32m+[m[32m  - Otherwise the host sends a `Snapshot`.[m[m
+[32m+[m[32m- **Priority.** Terminal streams get a higher QUIC priority than file and clipboard streams. Ctrl+C[m [32m[m[32m is not delayed when output piles up, because input travels in the other direction and the host writ[m :[K[K[?1l>[?1049l[23;0;0t
