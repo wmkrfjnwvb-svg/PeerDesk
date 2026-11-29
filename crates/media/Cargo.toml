@@ -23,6 +23,8 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Direct3D10",
   "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Dxgi",
+  # 采集交来的 NV12 纹理在显卡上拷给编码器（纹理描述里的格式）
+  "Win32_Graphics_Dxgi_Common",
   "Win32_Media_MediaFoundation",
   "Win32_System_Com",
   "Win32_System_Ole",

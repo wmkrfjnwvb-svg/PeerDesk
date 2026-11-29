@@ -413,6 +413,29 @@ fn create_device(
     }
 }
 
+/// 显卡的 LUID 写成一个数（高 32 位 + 低 32 位，和编码器那边一样）；读不到时为 0（表示不知道）。
+fn adapter_luid(adapter: &IDXGIAdapter1) -> u64 {
+    // SAFETY: 读显卡描述。
+    unsafe { adapter.GetDesc1() }.map_or(0, |d| {
+        let high = u64::from(u32::from_ne_bytes(d.AdapterLuid.HighPart.to_ne_bytes()));
+        (high << 32) | u64::from(d.AdapterLuid.LowPart)
+    })
+}
+
+/// 第 `display` 个显示器所在显卡上的 D3D11 设备（和采集建的一样）和这块显卡的 LUID。测量用（见 `wingpu::TextureSource`）。
+pub(crate) fn display_device(
+    display: usize,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, u64), PlatformError> {
+    let list = outputs()?;
+    let count = list.len();
+    let o = list.into_iter().nth(display).ok_or(E::NoDisplay {
+        index: display,
+        count,
+    })?;
+    let (device, ctx) = create_device(&o.adapter)?;
+    Ok((device, ctx, adapter_luid(&o.adapter)))
+}
+
 pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, PlatformError> {
     // 代理模式：先切到当前输入桌面（锁屏、登录界面时是 Winlogon），桌面复制才能打开。
     // 切换桌面会让旧的复制报 ACCESS_LOST，采集线程随后重新打开，又走到这里。
@@ -427,11 +450,7 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         count,
     })?;
     let (device, ctx) = create_device(&o.adapter)?;
-    // SAFETY: 读显卡描述。
-    let luid = unsafe { o.adapter.GetDesc1() }.map_or(0, |d| {
-        let high = u64::from(u32::from_ne_bytes(d.AdapterLuid.HighPart.to_ne_bytes()));
-        (high << 32) | u64::from(d.AdapterLuid.LowPart)
-    });
+    let luid = adapter_luid(&o.adapter);
     let even = |v: u32| u16::try_from(v).unwrap_or(u16::MAX) & !1;
     let native = (even(o.info.width).max(2), even(o.info.height).max(2));
     // SAFETY: `device` 是刚在这个输出所属的适配器上创建的设备。

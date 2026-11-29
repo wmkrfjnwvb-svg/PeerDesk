@@ -44,7 +44,9 @@ use peerdesk_core::scale::encode_size;
 use peerdesk_core::screen::Screen;
 #[cfg(feature = "soft")]
 use peerdesk_core::video::VideoDecoder;
-use peerdesk_core::video::{Codec, EncodeTiming, EncodedFrame, FrameHeader, VideoEncoder};
+use peerdesk_core::video::{
+    Codec, EncodeTiming, EncodedFrame, FrameHeader, InputPath, VideoEncoder,
+};
 
 /// 硬件编码器按原来的规则补清晰时（没标 [`HardwareEncoder::own_rate_control_needs_help`] 的，例如 VideoToolbox、VA-API），
 /// 画面停下后最多再编几帧来补清晰。标了的按码流里的 QP 判断收敛（见 [`converge`]）；软件编码补到最小 QP（见 [`qp`]）。
@@ -463,6 +465,58 @@ fn decoder_label(name: &str) -> String {
     }
 }
 
+/// 显卡画面怎么交给硬件编码器（[`HardwareEncoder::gpu_input`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuInput {
+    /// 系统句柄原样交给编码器（VideoToolbox 收采集交来的 CVPixelBuffer）。
+    AsIs,
+    /// 在显卡上把采集的纹理拷进编码器自己的纹理再交（Media Foundation：采集和编码器各用各的 D3D11 设备）。
+    GpuCopy,
+    /// 读回内存再交，后面是原因（调用方写一次日志）。
+    Readback(String),
+}
+
+/// Media Foundation 编码器能不能在显卡上直接取这一帧（拷进它自己的纹理），不能时为什么。
+///
+/// - `encoder_luid`：交给编码器的 D3D11 设备在哪块显卡上（编码器打开时没给设备为 `None`，只收内存里的画面）；
+/// - `off`：之前在显卡上直接交失败过的原因（这个进程之后都读回，见 `mf.rs` 的 `TEXTURE_OFF`）。
+///
+/// 只有采集的纹理和编码器的设备在**同一块显卡**上（LUID 相同）才行：共享纹理不能跨显卡打开，跨显卡只能经过内存。
+/// 依据：Chrome 的 Media Foundation 编码器同样先比较 LUID（`media_foundation_video_encode_accelerator_win.cc`
+/// 的 `IsMatchingDevice`、`MFT_ENUM_ADAPTER_LUID`），对不上就走“读回内存再交”。
+#[cfg(any(windows, test))]
+fn texture_input(encoder_luid: Option<u64>, off: Option<&str>, handle: &GpuHandle) -> GpuInput {
+    let readback = GpuInput::Readback;
+    let GpuHandle::D3d11Texture {
+        adapter_luid,
+        shared,
+        ..
+    } = *handle
+    else {
+        return readback("采集交来的不是 D3D11 纹理".to_owned());
+    };
+    let Some(encoder) = encoder_luid else {
+        return readback("编码器打开时没有用显卡设备（只收内存里的画面）".to_owned());
+    };
+    if let Some(why) = off {
+        return readback(format!(
+            "之前在显卡上直接交失败过（{why}），这个进程之后都读回"
+        ));
+    }
+    if adapter_luid == 0 {
+        return readback("不知道采集在哪块显卡上（读不到显卡的 LUID）".to_owned());
+    }
+    if adapter_luid != encoder {
+        return readback(format!(
+            "采集和编码器不在同一块显卡上（采集 LUID {adapter_luid:#x}，编码器 {encoder:#x}）"
+        ));
+    }
+    if shared.is_null() {
+        return readback("采集的纹理没有共享句柄（建不了共享纹理，原因见采集的日志）".to_owned());
+    }
+    GpuInput::GpuCopy
+}
+
 /// 硬件编码器（系统胶水实现，例如 Windows 的 Media Foundation）。输入 NV12，输出 H.264 Annex B。
 pub trait HardwareEncoder: Send + std::fmt::Debug {
     /// 名称（日志用），例如“NVIDIA H.264 Encoder MFT”。
@@ -503,10 +557,22 @@ pub trait HardwareEncoder: Send + std::fmt::Debug {
         false
     }
 
-    /// 直接编一帧显卡画面（只在 [`Self::accepts`] 为真时调用），结果和 [`Self::encode`] 一样。
+    /// 这一帧显卡画面怎么交给这个编码器（见 [`GpuInput`]）。默认看 [`Self::accepts`]：认得就原样交，认不得读回。
+    fn gpu_input(&self, handle: &GpuHandle) -> GpuInput {
+        if self.accepts(handle) {
+            GpuInput::AsIs
+        } else {
+            GpuInput::Readback(format!("{} 认不得这种显卡画面", self.name()))
+        }
+    }
+
+    /// 直接编一帧显卡画面（只在 [`Self::gpu_input`] 不是读回时调用），结果和 [`Self::encode`] 一样。
+    ///
+    /// 在显卡上准备画面失败、但编码器本身没坏时（例如打不开共享纹理），编码器记下原因、之后 [`Self::gpu_input`]
+    /// 改为读回，这次报错：调用方看到 `gpu_input` 变了，这一帧改为读回再交。
     ///
     /// # Errors
-    /// 编码器出错：调用方改用软件编码。
+    /// 编码器出错（调用方改用软件编码），或者上面说的准备画面失败。
     fn encode_gpu(
         &mut self,
         _frame: &dyn GpuFrame,
@@ -514,6 +580,12 @@ pub trait HardwareEncoder: Send + std::fmt::Debug {
         _force_key: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
         Err("这个硬件编码器不能直接用显卡画面".into())
+    }
+
+    /// 取走上一次 [`Self::encode_gpu`] 在显卡上准备画面（拷进编码器的纹理）用的时间：（总共, 其中等别的设备放开纹理的锁），
+    /// 微秒。原样交、不用准备的编码器为 0（默认）。准备失败时也报，调用方照样记进统计。
+    fn take_input_timing(&mut self) -> (u64, u64) {
+        (0, 0)
     }
 
     /// 上一次 [`Self::encode`] 交的这一帧编码器没收（例如 Media Foundation 的 `MF_E_NOTACCEPTING`）：
@@ -603,6 +675,27 @@ impl HardwareEncoder for mf::MfEncoder {
     /// Quick Sync 实测运行中改码率不起作用、补 12 帧补不清晰（见接口上的说明）。
     fn own_rate_control_needs_help(&self) -> bool {
         true
+    }
+    fn gpu_input(&self, handle: &GpuHandle) -> GpuInput {
+        texture_input(self.adapter_luid(), mf::texture_off(), handle)
+    }
+    fn encode_gpu(
+        &mut self,
+        frame: &dyn GpuFrame,
+        bps: u64,
+        force_key: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        match frame.handle() {
+            GpuHandle::D3d11Texture { shared, .. } if !shared.is_null() => {
+                mf::MfEncoder::encode_shared(self, shared, bps, force_key)
+            }
+            GpuHandle::D3d11Texture { .. } | GpuHandle::CvPixelBuffer(_) | GpuHandle::None => {
+                Err("Media Foundation 只能直接用带共享句柄的 D3D11 纹理".into())
+            }
+        }
+    }
+    fn take_input_timing(&mut self) -> (u64, u64) {
+        mf::MfEncoder::take_input_timing(self)
     }
 }
 
@@ -758,6 +851,8 @@ pub struct H264Encoder {
     hw_out_was_own_rc: bool,
     /// 码流里读到的 QP 和要的连续几帧对不上。
     hw_qp_miss: u32,
+    /// 上一次写进日志的“显卡画面怎么交给硬件编码器”（变了才再写，见 [`Self::note_gpu_input`]）。
+    gpu_input_note: Option<String>,
     /// 读硬件编码器码流里的片 QP 和填充数据（见 [`slice_qp`]）。
     hw_slice: slice_qp::SliceQp,
     /// 硬件编码器（自己管码控的）这一次补清晰的进度和结论（见 [`converge`]）。
@@ -867,6 +962,7 @@ impl H264Encoder {
             hw_out_qp: None,
             hw_out_was_own_rc: false,
             hw_qp_miss: 0,
+            gpu_input_note: None,
             hw_slice: slice_qp::SliceQp::new(),
             hw_refine: converge::RefineMonitor::default(),
             hw_boost: converge::RefineBoost::default(),
@@ -1198,8 +1294,8 @@ impl H264Encoder {
         Some((bps, Some((kind, qp))))
     }
 
-    /// 用硬件编一帧显卡画面：编码器认得这个句柄就直接交（不拷贝）；认不得（例如不在同一块显卡上）
-    /// 读回一次 NV12 再交。
+    /// 用硬件编一帧显卡画面：编码器能直接用就直接交（原样交，或在显卡上拷进它自己的纹理，见 [`GpuInput`]）；
+    /// 不能（例如不在同一块显卡上），或者在显卡上准备画面失败了，读回一次 NV12 再交。
     ///
     /// # Errors
     /// 要读回时读不出来。
@@ -1226,22 +1322,65 @@ impl H264Encoder {
         };
         let force_key = self.force_key || reopen;
         let handle = frame.handle();
-        let direct = self.hw.as_ref().is_some_and(|e| e.accepts(&handle));
-        let got = if direct {
-            self.hw
-                .as_mut()
-                .map_or(Ok(None), |enc| enc.encode_gpu(frame, bps, force_key))
-        } else {
-            let reading = std::time::Instant::now();
-            let nv12 = frame.read_nv12()?;
-            // 读回是在等显卡（和它的锁），不是 CPU 在算：单独记，CPU 过载的判断不算它
-            self.timing.wait_us = self.timing.wait_us.saturating_add(micros_since(reading));
-            self.convert_us = self.convert_us.saturating_add(micros_since(reading));
-            self.hw
-                .as_mut()
-                .map_or(Ok(None), |enc| enc.encode(nv12.data(), bps, force_key))
+        let input = self.gpu_input(&handle);
+        let direct = match input {
+            GpuInput::AsIs => Some(InputPath::AsIs),
+            GpuInput::GpuCopy => Some(InputPath::GpuCopy),
+            GpuInput::Readback(_) => None,
         };
+        self.note_gpu_input(&input);
+        if let Some(path) = direct {
+            self.timing.input = path;
+            let (got, (copy_us, wait_us)) = self.hw.as_mut().map_or((Ok(None), (0, 0)), |enc| {
+                let got = enc.encode_gpu(frame, bps, force_key);
+                (got, enc.take_input_timing())
+            });
+            // 在显卡上拷贝也是交命令、等锁（`wait_us` 是其中等采集那边放开纹理的部分），记在“准备画面”里，
+            // 和读回时一样：编码器本身的时间（`encode_us`）不含它
+            self.convert_us = self.convert_us.saturating_add(copy_us);
+            self.timing.wait_us = self.timing.wait_us.saturating_add(wait_us);
+            // 失败了、编码器改说读回：在显卡上准备画面没成，编码器本身没坏（见 `HardwareEncoder::encode_gpu`），
+            // 这一帧改为读回再交；还说直接交的是编码器出错，照常改用软件编码
+            match got.is_err().then(|| self.gpu_input(&handle)) {
+                Some(now @ GpuInput::Readback(_)) => self.note_gpu_input(&now),
+                Some(GpuInput::AsIs | GpuInput::GpuCopy) | None => {
+                    return Ok(self.hardware_result(reopen, force_key, plan, got));
+                }
+            }
+        }
+        self.timing.input = InputPath::Readback;
+        let reading = std::time::Instant::now();
+        let nv12 = frame.read_nv12()?;
+        // 读回是在等显卡（和它的锁），不是 CPU 在算：单独记，CPU 过载的判断不算它
+        self.timing.wait_us = self.timing.wait_us.saturating_add(micros_since(reading));
+        self.convert_us = self.convert_us.saturating_add(micros_since(reading));
+        let got = self
+            .hw
+            .as_mut()
+            .map_or(Ok(None), |enc| enc.encode(nv12.data(), bps, force_key));
         Ok(self.hardware_result(reopen, force_key, plan, got))
+    }
+
+    /// 这一帧显卡画面怎么交给现在的硬件编码器。
+    fn gpu_input(&self, handle: &GpuHandle) -> GpuInput {
+        self.hw.as_ref().map_or_else(
+            || GpuInput::Readback("没有硬件编码器".to_owned()),
+            |e| e.gpu_input(handle),
+        )
+    }
+
+    /// 显卡画面怎么交给硬件编码器，写进日志：和上一次写的不一样才写（一场会话里一般只写一次；
+    /// 直接交失败改为读回时再写一次，带上原因）。
+    fn note_gpu_input(&mut self, input: &GpuInput) {
+        let text = match input {
+            GpuInput::AsIs => InputPath::AsIs.describe().to_owned(),
+            GpuInput::GpuCopy => format!("{}（不读回内存）", InputPath::GpuCopy.describe()),
+            GpuInput::Readback(why) => format!("{}（{why}）", InputPath::Readback.describe()),
+        };
+        if self.gpu_input_note.as_deref() != Some(text.as_str()) {
+            log::info!("视频编码：{text}");
+            self.gpu_input_note = Some(text);
+        }
     }
 
     /// CPU 画面缩到编码尺寸、转成 I420（放进 `planes`）。返回编码用的宽高（奇数尺寸裁掉一行一列）。
@@ -1334,7 +1473,7 @@ impl H264Encoder {
                 self.timing.nv12_direct = true;
                 let encoding = std::time::Instant::now();
                 let hw = self.encode_hardware_gpu(frame, bps, changed)?;
-                // 要读回时读回的时间记在“转换”里，其余是编码器本身
+                // 读回或在显卡上拷贝的时间记在“准备画面”（`convert_us`）里，其余是编码器本身
                 self.timing.encode_us = micros_since(encoding).saturating_sub(self.convert_us);
                 (usize::from(size.0), usize::from(size.1), hw)
             }
@@ -1357,6 +1496,7 @@ impl H264Encoder {
         }
         if let Input::Gpu(frame) = input {
             // 软件编码：显卡画面读回一次（只拷贝、拆平面，不转颜色、不缩放）
+            self.timing.input = InputPath::Readback;
             let reading = std::time::Instant::now();
             let nv12 = frame.read_nv12()?;
             // 读回是在等显卡（和它的锁），不是 CPU 在算；后面拆平面才是 CPU 的活
@@ -1987,6 +2127,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
+    use std::ffi::c_void;
     use std::sync::Arc;
 
     /// 亮度的 PSNR：H.264 用 4:2:0，色度的损失不算在内。
@@ -3211,6 +3352,7 @@ mod tests {
         assert_eq!(g.reads(), 1);
         let t = enc.timing();
         assert!(t.nv12_direct && !t.hardware, "{t:?}");
+        assert_eq!(t.input, InputPath::Readback);
         assert_eq!(t.scale_us, 0, "不缩放");
         // 解出来和原画面一致（只是 H.264 的损失）
         let mut dec = H264Decoder::new().unwrap();
@@ -3234,7 +3376,13 @@ mod tests {
         assert!(f.key);
         assert_eq!(g.reads(), 0, "直接交给硬件，不读回");
         assert!(enc.timing().hardware && enc.timing().nv12_direct);
+        assert_eq!(enc.timing().input, InputPath::AsIs);
+        assert_eq!(enc.timing().convert_us, 0, "原样交，没有准备这一步");
         assert!(enc.backend_name().contains("假硬件"));
+        assert_eq!(
+            enc.gpu_input_note.as_deref(),
+            Some(InputPath::AsIs.describe())
+        );
         assert!(
             enc.encode_frame(2, &frame, true, 50_000).is_ok(),
             "同一个编码器接着编"
@@ -3246,10 +3394,19 @@ mod tests {
         assert!(enc.encode_frame(1, &frame, true, 50_000).unwrap().is_some());
         assert_eq!(g.reads(), 1);
         assert!(enc.timing().hardware);
+        assert_eq!(enc.timing().input, InputPath::Readback);
+        assert!(
+            enc.gpu_input_note
+                .as_deref()
+                .is_some_and(|n| n.contains("假硬件 认不得这种显卡画面")),
+            "读回的原因写进日志：{:?}",
+            enc.gpu_input_note
+        );
         // 默认的硬件编码器不接显卡画面
         let mut hw = fake_ok(2, 2, 30, 1).unwrap();
         assert!(!hw.accepts(&GpuHandle::None));
         assert!(hw.encode_gpu(g.as_ref(), 1, false).is_err());
+        assert_eq!(hw.take_input_timing(), (0, 0));
         // CPU 画面照常
         let mut enc = H264Encoder::new(30).with_hardware(fake_direct);
         let rgb = Frame::rgb(picture(320, 192));
@@ -3327,6 +3484,205 @@ mod tests {
             soft: H264Encoder::new(fps).with_hardware(fake_none),
             frames: 0,
         }))
+    }
+
+    /// 在显卡上把画面拷进自己纹理的假硬件编码器（像 Media Foundation）。
+    #[derive(Debug)]
+    struct FakeCopy {
+        inner: FakeDirect,
+        /// 直接交时怎么失败：`None` 不失败；`Some(true)` 准备画面失败（之后改说读回）；`Some(false)` 编码器本身出错。
+        fail: Option<bool>,
+        /// 准备画面失败过：之后都读回。
+        off: bool,
+        timing: (u64, u64),
+    }
+
+    impl HardwareEncoder for FakeCopy {
+        fn name(&self) -> &str {
+            "假硬件（在显卡上拷）"
+        }
+        fn size(&self) -> (u32, u32) {
+            self.inner.size
+        }
+        fn encode(
+            &mut self,
+            nv12: &[u8],
+            bps: u64,
+            force_key: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>, String> {
+            self.inner.encode(nv12, bps, force_key)
+        }
+        fn gpu_input(&self, _handle: &GpuHandle) -> GpuInput {
+            if self.off {
+                GpuInput::Readback("假的：拷贝失败过".to_owned())
+            } else {
+                GpuInput::GpuCopy
+            }
+        }
+        fn encode_gpu(
+            &mut self,
+            frame: &dyn GpuFrame,
+            bps: u64,
+            force_key: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>, String> {
+            assert!(!self.off, "改为读回之后不该再直接交");
+            self.timing = (700, 200);
+            match self.fail {
+                Some(true) => {
+                    self.off = true;
+                    Err("假的：打不开共享纹理".into())
+                }
+                Some(false) => Err("假的：编码器坏了".into()),
+                None => self.inner.encode_gpu(frame, bps, force_key),
+            }
+        }
+        fn take_input_timing(&mut self) -> (u64, u64) {
+            std::mem::take(&mut self.timing)
+        }
+    }
+
+    fn fake_copy_with(w: u32, h: u32, fps: u32, fail: Option<bool>) -> Box<dyn HardwareEncoder> {
+        Box::new(FakeCopy {
+            inner: FakeDirect {
+                size: (w, h),
+                soft: H264Encoder::new(fps).with_hardware(fake_none),
+                frames: 0,
+            },
+            fail,
+            off: false,
+            timing: (0, 0),
+        })
+    }
+
+    fn fake_copy(w: u32, h: u32, fps: u32, _: u64) -> Result<Box<dyn HardwareEncoder>, String> {
+        Ok(fake_copy_with(w, h, fps, None))
+    }
+
+    fn fake_copy_cannot_prepare(
+        w: u32,
+        h: u32,
+        fps: u32,
+        _: u64,
+    ) -> Result<Box<dyn HardwareEncoder>, String> {
+        Ok(fake_copy_with(w, h, fps, Some(true)))
+    }
+
+    fn fake_copy_breaks(
+        w: u32,
+        h: u32,
+        fps: u32,
+        _: u64,
+    ) -> Result<Box<dyn HardwareEncoder>, String> {
+        Ok(fake_copy_with(w, h, fps, Some(false)))
+    }
+
+    /// 在显卡上拷给编码器（Media Foundation 那条路）：不读回；拷贝的时间记在“准备画面”里（不算编码器本身），
+    /// 其中等锁的部分记在等待里（不算 CPU 忙）；这条路写一次日志。
+    #[test]
+    fn gpu_frames_copied_on_the_gpu_are_timed_as_preparation() {
+        let mut enc = H264Encoder::new(30).with_hardware(fake_copy);
+        let g = gpu_frame(320, 192);
+        let frame = Frame::Gpu(g.clone());
+        assert!(enc.encode_frame(1, &frame, true, 50_000).unwrap().is_some());
+        assert_eq!(g.reads(), 0, "不读回");
+        let t = enc.timing();
+        assert!(t.hardware && t.nv12_direct, "{t:?}");
+        assert_eq!(t.input, InputPath::GpuCopy);
+        assert_eq!((t.convert_us, t.wait_us), (700, 200), "{t:?}");
+        assert_eq!(enc.convert_micros(), 700);
+        assert_eq!(
+            enc.gpu_input_note.as_deref(),
+            Some("显卡画面在显卡上拷给编码器（不读回内存）")
+        );
+        assert!(enc.encode_frame(2, &frame, true, 50_000).unwrap().is_some());
+        assert_eq!(g.reads(), 0);
+    }
+
+    /// 在显卡上准备画面失败、编码器没坏（它改说读回）：同一帧马上改为读回再交，不丢帧、不改用软件编码；
+    /// 之后都读回，原因写进日志。
+    #[test]
+    fn a_failed_gpu_copy_falls_back_to_reading_back_the_same_frame() {
+        let mut enc = H264Encoder::new(30).with_hardware(fake_copy_cannot_prepare);
+        let g = gpu_frame(320, 192);
+        let frame = Frame::Gpu(g.clone());
+        let f = enc.encode_frame(1, &frame, true, 50_000).unwrap().unwrap();
+        assert!(f.key, "这一帧照样出（关键帧要求带到读回的那一次）");
+        assert_eq!(g.reads(), 1, "同一帧读回再交");
+        let t = enc.timing();
+        assert!(t.hardware, "不改用软件编码：{t:?}");
+        assert_eq!(t.input, InputPath::Readback);
+        assert!(
+            t.convert_us >= 700 && t.wait_us >= 200,
+            "失败的那次拷贝也算在准备画面里：{t:?}"
+        );
+        assert!(
+            enc.gpu_input_note
+                .as_deref()
+                .is_some_and(|n| n.contains("假的：拷贝失败过")),
+            "{:?}",
+            enc.gpu_input_note
+        );
+        // 之后直接读回，不再试（再试会触发假编码器里的断言）
+        assert!(enc.encode_frame(2, &frame, true, 50_000).unwrap().is_some());
+        assert_eq!(g.reads(), 2);
+        assert!(enc.timing().hardware);
+    }
+
+    /// 直接交时编码器本身出错（它还说直接交）：和别的硬件错误一样，改用软件编码。
+    #[test]
+    fn an_encoder_error_on_the_gpu_path_switches_to_software() {
+        let mut enc = H264Encoder::new(30).with_hardware(fake_copy_breaks);
+        let g = gpu_frame(320, 192);
+        let frame = Frame::Gpu(g.clone());
+        assert!(enc.encode_frame(1, &frame, true, 50_000).unwrap().is_some());
+        let t = enc.timing();
+        assert!(!t.hardware, "{t:?}");
+        assert_eq!(t.input, InputPath::Readback, "软件编码读回");
+        assert_eq!(g.reads(), 1);
+        assert!(enc.backend_name().starts_with("软件 OpenH264（硬件出错"));
+    }
+
+    /// Media Foundation 在显卡上直接取画面的条件：采集的纹理和编码器的设备在同一块显卡上、有共享句柄、
+    /// 编码器有显卡设备、之前没失败过；不满足时说明原因。
+    #[test]
+    fn media_foundation_takes_the_texture_only_on_the_same_adapter() {
+        let some = std::ptr::dangling::<c_void>();
+        let none = std::ptr::null::<c_void>();
+        let tex = |adapter_luid: u64, shared: *const c_void| GpuHandle::D3d11Texture {
+            texture: some,
+            adapter_luid,
+            shared,
+        };
+        assert_eq!(
+            texture_input(Some(7), None, &tex(7, some)),
+            GpuInput::GpuCopy
+        );
+        let why = |encoder: Option<u64>, off: Option<&str>, handle: GpuHandle| match texture_input(
+            encoder, off, &handle,
+        ) {
+            GpuInput::Readback(why) => why,
+            GpuInput::AsIs | GpuInput::GpuCopy => String::new(),
+        };
+        for (got, want) in [
+            (
+                why(Some(7), None, tex(8, some)),
+                "不在同一块显卡上（采集 LUID 0x8，编码器 0x7）",
+            ),
+            (why(Some(7), None, tex(0, some)), "不知道采集在哪块显卡上"),
+            (why(Some(7), None, tex(7, none)), "没有共享句柄"),
+            (why(None, None, tex(7, some)), "没有用显卡设备"),
+            (
+                why(Some(7), Some("打不开"), tex(7, some)),
+                "失败过（打不开）",
+            ),
+            (why(Some(7), None, GpuHandle::None), "不是 D3D11 纹理"),
+            (
+                why(Some(7), None, GpuHandle::CvPixelBuffer(some)),
+                "不是 D3D11 纹理",
+            ),
+        ] {
+            assert!(got.contains(want), "{want} 不在：{got}");
+        }
     }
 
     fn fake_failing(

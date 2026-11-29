@@ -191,8 +191,9 @@ pub trait VideoEncoder: Send {
         format!("{:?}", self.codec())
     }
 
-    /// 上一帧花在颜色转换（RGB → YUV，交给硬件时还有 NV12 打包）上的微秒数。
-    /// 和编码总耗时对照，看时间花在转换还是编码器本身。没有单独转换步骤的编码器为 0。
+    /// 上一帧交给编码器之前准备画面的微秒数：CPU 画面是颜色转换（RGB → YUV，交给硬件时还有 NV12 打包），
+    /// 显卡画面是读回内存或在显卡上拷进编码器的纹理（见 [`EncodeTiming::input`]）。
+    /// 和编码总耗时对照，看时间花在准备画面还是编码器本身。没有单独准备步骤的编码器为 0。
     fn convert_micros(&self) -> u64 {
         0
     }
@@ -203,19 +204,50 @@ pub trait VideoEncoder: Send {
     }
 }
 
-/// 一次编码各步骤的耗时和情况（诊断日志用：看时间花在缩放、颜色转换还是编码器本身）。
+/// 画面是怎么交到编码器手里的：[`EncodeTiming::convert_us`] 量的是哪一步。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InputPath {
+    /// CPU 上转颜色（RGB → YUV，交给硬件时还有 NV12 打包）。
+    #[default]
+    Cpu,
+    /// 显卡画面读回内存再交（只拷贝，不转颜色）：软件编码，或者硬件编码器不能直接用这张纹理。
+    Readback,
+    /// 显卡画面在显卡上拷进编码器自己的纹理再交（Windows 的 Media Foundation）：CPU 不碰像素。
+    GpuCopy,
+    /// 显卡画面原样交给编码器（macOS 的 VideoToolbox 收 CVPixelBuffer）：没有准备这一步。
+    AsIs,
+}
+
+impl InputPath {
+    /// 日志里的说法。
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU 转换颜色",
+            Self::Readback => "显卡画面读回内存再交",
+            Self::GpuCopy => "显卡画面在显卡上拷给编码器",
+            Self::AsIs => "显卡画面原样交给编码器",
+        }
+    }
+}
+
+/// 一次编码各步骤的耗时和情况（诊断日志用：看时间花在缩放、准备画面还是编码器本身）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EncodeTiming {
     /// 缩放（CPU 上把采集的画面缩到要编的尺寸）的微秒数；采集时已经缩好时为 0。
     pub scale_us: u64,
-    /// 颜色转换（RGB → YUV、打包 NV12）的微秒数；采集直接交 NV12 时只是拷贝。
+    /// 交给编码器之前准备画面的微秒数，是哪一步看 [`Self::input`]：CPU 上转颜色（RGB → YUV、打包 NV12）、
+    /// 显卡画面读回内存（只拷贝），或者在显卡上拷进编码器的纹理（CPU 只是交命令、等锁）。
     pub convert_us: u64,
     /// 编码器本身（交给硬件编码器并取回、或软件编码）的微秒数。
     pub encode_us: u64,
-    /// 其中在等显卡的微秒数（把显卡画面读回内存：等显卡把活干完、等它的锁），已经包含在 `convert_us` 里。
+    /// 其中在等显卡的微秒数，已经包含在 `convert_us` 里：读回内存时等显卡把活干完、等它的锁；
+    /// 在显卡上拷贝时等采集那边放开纹理的键控互斥锁。
     /// 这段时间 CPU 是闲的，判断“CPU 跟不上”时要扣掉（2026-11-27 用户日志：读回等锁 200 ms 一帧，
     /// 被算成“编码占用 94%”，帧率 60 → 30 → 20）。
     pub wait_us: u64,
+    /// 画面是怎么交到编码器手里的（`convert_us` 量的是哪一步）。
+    pub input: InputPath,
     /// 用的是硬件编码器。
     pub hardware: bool,
     /// 硬件编码器的码控把这一帧丢了（预算放不下）：发送端记成网络受限，不能当成“没东西要发”。
@@ -401,6 +433,20 @@ mod tests {
         let nv12 = Nv12::new(2, 2, vec![16; 6]).unwrap();
         let gpu = Frame::Gpu(std::sync::Arc::new(TestGpuFrame::new(nv12)));
         assert!(enc.encode_frame(2, &gpu, true, 100_000).is_err());
+    }
+
+    /// 日志里每种交法的说法各不相同（看日志能分清是转颜色、读回还是显卡上拷贝）；默认是 CPU 转颜色。
+    #[test]
+    fn input_paths_are_told_apart_in_logs() {
+        let all = [
+            InputPath::Cpu,
+            InputPath::Readback,
+            InputPath::GpuCopy,
+            InputPath::AsIs,
+        ];
+        let texts: std::collections::HashSet<&str> = all.iter().map(|p| p.describe()).collect();
+        assert_eq!(texts.len(), all.len());
+        assert_eq!(EncodeTiming::default().input, InputPath::Cpu);
     }
 
     #[test]

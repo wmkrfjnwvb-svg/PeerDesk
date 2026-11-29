@@ -236,7 +236,7 @@ pub struct HostReport {
 
 /// 编码线程的任务：一帧任务、画面、画面是否变了、采集时间（会话的单调时钟，记录用）。
 type EncodeJob = (FrameJob, Frame, bool, Time);
-/// 编码线程交回的结果：任务、编码结果、整个任务的耗时、颜色转换耗时、分段计时，
+/// 编码线程交回的结果：任务、编码结果、整个任务的耗时、准备画面（转颜色、读回或显卡上拷贝）的耗时、分段计时，
 /// 以及任务里带来的“画面是否变了”和采集时间（原样带回，记录用）。
 type EncodeDone = (
     FrameJob,
@@ -492,7 +492,7 @@ pub async fn serve(
     let mut encode_window = crate::diag::EncodeWindow::default();
     let mut last_budget = 0usize;
     let mut last_quic = link.quic_stats();
-    // 这一秒里编码和颜色转换的总耗时、帧数（统计行用平均值，单帧的值跳得厉害）
+    // 这一秒里编码和准备画面的总耗时、帧数（统计行用平均值，单帧的值跳得厉害）
     let mut window = (0u64, 0u64, 0u64);
     // 会话记录：握手完成、循环开始时打开（见 crate::host_record）。本端自己出的错记在 `failed` 里，决定结束原因。
     let mut journal = opts.record.as_ref().and_then(|setup| {
@@ -719,7 +719,7 @@ pub async fn serve(
                 };
                 window = (0, 0, 0);
                 crate::note!(info, target: "peerdesk::stats",
-                    "发送 帧 {} 关键帧 {} 画面 {} kbps 线上 {} kbps 目标 {} kbps 帧率上限 {} 编码 {} ms（其中颜色转换 {} ms） 在途 {} KB 丢失 {} 重传 {} RTT {} ms 估计器 {} 纠错 {}‰ 画像 {}",
+                    "发送 帧 {} 关键帧 {} 画面 {} kbps 线上 {} kbps 目标 {} kbps 帧率上限 {} 编码 {} ms（其中准备画面 {} ms） 在途 {} KB 丢失 {} 重传 {} RTT {} ms 估计器 {} 纠错 {}‰ 画像 {}",
                     now.frames.saturating_sub(last_stats.frames),
                     now.keyframes.saturating_sub(last_stats.keyframes),
                     now.video_bytes.saturating_sub(last_stats.video_bytes) * 8 / 1000,

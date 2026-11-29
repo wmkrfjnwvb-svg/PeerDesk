@@ -5,7 +5,7 @@
 //! （编码慢 → 帧率降 → 每帧预算变大 → 大帧突发丢包 → 码率估计降到底）。
 //! 这里只负责汇总和格式化（可以单独测试），数据由被控端、控制端的会话循环交进来。
 
-use peerdesk_core::video::EncodeTiming;
+use peerdesk_core::video::{EncodeTiming, InputPath};
 
 use crate::node::QuicStats;
 
@@ -75,7 +75,8 @@ pub struct EncodeWindow {
     bytes: Stat,
     keys: Vec<&'static str>,
     hardware: Option<bool>,
-    direct: Option<bool>,
+    /// 画面怎么交到编码器手里（“准备画面”量的是哪一步）。
+    input: Option<InputPath>,
     size: (u16, u16),
     /// 出的帧的 QP（软件编码是我们给的，硬件编码是码流里读的）。
     qps: Vec<u8>,
@@ -96,7 +97,7 @@ impl EncodeWindow {
             self.convert.add(t.convert_us);
             self.encode.add(t.encode_us);
             self.hardware = Some(t.hardware);
-            self.direct = Some(t.nv12_direct);
+            self.input = Some(t.input);
             self.size = (t.width, t.height);
         }
         if let Some(b) = bytes {
@@ -140,8 +141,9 @@ impl EncodeWindow {
         } else {
             w.keys.join("、")
         };
+        // “准备画面”是交给编码器之前的那一步，是什么看后面的交法：CPU 转颜色、显卡画面读回内存，或在显卡上拷给编码器
         Some(format!(
-            "编码 任务 {} 次（其中转换并编码 {} 次）：总耗时 {} ms，缩放 {} ms，颜色转换 {} ms，编码器 {} ms；\
+            "编码 任务 {} 次（其中转换并编码 {} 次）：总耗时 {} ms，缩放 {} ms，准备画面 {} ms，编码器 {} ms；\
              出帧 {} 个，帧大小 {}/{} KB；尺寸 {}×{}，{}，{}；关键帧 {} 个（{}）；\
              {qp}，用了预算的 {used}，填充数据 {} B，设属性失败 {} 次",
             w.total.count(),
@@ -156,7 +158,7 @@ impl EncodeWindow {
             w.size.0,
             w.size.1,
             yes_no(w.hardware, "硬件编码", "软件编码"),
-            yes_no(w.direct, "采集直接交 NV12", "CPU 转换颜色"),
+            w.input.map_or("—", InputPath::describe),
             w.keys.len(),
             keys,
             w.filler,
@@ -219,6 +221,7 @@ mod tests {
             convert_us: 20_000,
             encode_us: 10_000,
             wait_us: 0,
+            input: InputPath::Cpu,
             dropped: false,
             hardware: true,
             nv12_direct: false,
@@ -244,7 +247,7 @@ mod tests {
         for part in [
             "任务 2 次（其中转换并编码 1 次）",
             "缩放 30.0/30.0 ms",
-            "颜色转换 20.0/20.0 ms",
+            "准备画面 20.0/20.0 ms",
             "编码器 10.0/10.0 ms",
             "出帧 1 个，帧大小 80/80 KB",
             "尺寸 1872×1170，硬件编码，CPU 转换颜色",
@@ -261,15 +264,37 @@ mod tests {
                 width: 2,
                 height: 2,
                 nv12_direct: true,
+                input: InputPath::Readback,
                 ..EncodeTiming::default()
             },
             None,
         );
         let line = soft.take_line().unwrap();
         assert!(
-            line.contains("软件编码，采集直接交 NV12")
+            line.contains("软件编码，显卡画面读回内存再交")
                 && line.contains("关键帧 0 个（无）")
                 && line.contains("QP 读不出，用了预算的 —"),
+            "{line}"
+        );
+        // 显卡上拷给编码器：“准备画面”是拷贝的时间，后面写明是这条路
+        let mut copy = EncodeWindow::default();
+        copy.add(
+            6_000,
+            &EncodeTiming {
+                width: 2,
+                height: 2,
+                convert_us: 300,
+                nv12_direct: true,
+                hardware: true,
+                input: InputPath::GpuCopy,
+                ..EncodeTiming::default()
+            },
+            None,
+        );
+        let line = copy.take_line().unwrap();
+        assert!(
+            line.contains("准备画面 0.3/0.3 ms")
+                && line.contains("硬件编码，显卡画面在显卡上拷给编码器"),
             "{line}"
         );
         let mut empty = EncodeWindow::default();

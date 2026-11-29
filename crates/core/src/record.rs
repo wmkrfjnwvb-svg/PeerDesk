@@ -721,7 +721,7 @@ pub struct Timing {
     pub took_us: u64,
     /// 缩放。
     pub scale_us: u64,
-    /// 颜色转换（含等显卡读回的时间）。
+    /// 交给编码器之前准备画面：CPU 上转颜色、显卡画面读回内存，或在显卡上拷进编码器的纹理（含等显卡的时间）。
     pub convert_us: u64,
     /// 其中在等显卡的时间（已包含在 `convert_us` 里）。
     pub wait_us: u64,

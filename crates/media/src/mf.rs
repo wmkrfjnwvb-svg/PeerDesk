@@ -13,25 +13,33 @@
 //! - 编码器声明支持 D3D11 时，给它一个建在**它所在显卡**上的 D3D11 设备（按 `MFT_ENUM_ADAPTER_LUID`
 //!   找显卡；双显卡笔记本上默认显卡不一定是编码器那块）。AMD 的编码器没有设备打不开；
 //!   NVIDIA、Intel 有设备时走显存更省。给了设备打不开时再不给设备试一次。
+//! - 采集交来的显卡画面和编码器的设备在同一块显卡上时，在显卡上把它拷进编码器自己的纹理再交（[`MfEncoder::encode_shared`]），
+//!   不读回内存；顺序和同步见 `copy_shared`。
 //!
 //! 只在 Windows 上编译，覆盖率统计不含这个文件（Linux 上不编译），由 Windows 实机测试验证。
 
 #![allow(unsafe_code)]
 
+use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use peerdesk_core::frame::Nv12;
 use windows::core::Interface;
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HANDLE, HMODULE, LUID, S_OK};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIKeyedMutex,
+};
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Base,
     eAVScenarioInfo_DisplayRemoting, CODECAPI_AVDecVideoAcceleration_H264,
@@ -43,13 +51,14 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVEncVideoLTRBufferControl, CODECAPI_AVEncVideoMarkLTRFrame, CODECAPI_AVEncVideoMaxQP,
     CODECAPI_AVEncVideoMinQP, CODECAPI_AVEncVideoUseLTRFrame, CODECAPI_AVLowLatencyMode,
-    CODECAPI_AVScenarioInfo, ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFMediaType,
-    IMFSample, IMFTransform, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-    MFSampleExtension_CleanPoint, MFSampleExtension_Discontinuity, MFStartup, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    CODECAPI_AVScenarioInfo, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator,
+    IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete, METransformHaveOutput,
+    METransformNeedInput, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    MFSampleExtension_Discontinuity, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE,
@@ -113,6 +122,203 @@ fn encode_qp_value(qp: u8) -> VARIANT {
 
 fn err(what: &str, e: &windows::core::Error) -> String {
     format!("{what}：{e}")
+}
+
+/// 在显卡上直接交画面失败过的原因（整个进程只记一次：之后都读回内存再交，和采集的 `GPU_OFF` 一样）。
+static TEXTURE_OFF: OnceLock<String> = OnceLock::new();
+
+/// 显卡上直接交画面不用了的原因：失败过（见 [`TEXTURE_OFF`]），或者 `PEERDESK_HW_TEXTURE=0`（对照测试用）。
+pub(crate) fn texture_off() -> Option<&'static str> {
+    // 每帧都问：环境变量只读一次
+    static BY_ENV: OnceLock<bool> = OnceLock::new();
+    if *BY_ENV.get_or_init(|| std::env::var_os("PEERDESK_HW_TEXTURE").is_some_and(|v| v == "0")) {
+        return Some("已用 PEERDESK_HW_TEXTURE=0 关掉");
+    }
+    TEXTURE_OFF.get().map(String::as_str)
+}
+
+/// 记下在显卡上直接交画面失败（第一次写警告日志），返回原因。
+fn turn_texture_off(why: String) -> String {
+    if TEXTURE_OFF.set(why.clone()).is_ok() {
+        log::warn!("视频编码：在显卡上直接交画面失败（{why}），这个进程之后都读回内存再交");
+    }
+    why
+}
+
+/// 采集纹理的键控互斥锁用的键：谁都用 0（拿到就用、用完放回 0），和 Chrome `media/base/win/mf_helpers.cc` 一样。
+/// 采集那边转换完、放开锁之后才交出这一帧，所以一般不用等。
+const TEXTURE_KEY: u64 = 0;
+/// 等采集纹理的锁最多这么久（Chrome 用 100 ms，`kMaxSyncTimeMs`）。
+const TEXTURE_LOCK_MS: u32 = 100;
+
+/// LUID 写成一个数：高 32 位 `HighPart`，低 32 位 `LowPart`（和采集那边一样）。
+fn luid_value(luid: LUID) -> u64 {
+    let high = u64::from(u32::from_ne_bytes(luid.HighPart.to_ne_bytes()));
+    (high << 32) | u64::from(luid.LowPart)
+}
+
+/// 拿键控互斥锁（键 [`TEXTURE_KEY`]，最多等 [`TEXTURE_LOCK_MS`]）。
+///
+/// 不用 `IDXGIKeyedMutex::AcquireSync` 的封装：它把返回值转成 `Result` 时，等超时（`WAIT_TIMEOUT`，0x102）和
+/// 对方没放锁就没了（`WAIT_ABANDONED`，0x80）都不是错误码，会被当成拿到了锁。没拿到锁时运行时会**悄悄丢掉**后面的
+/// 拷贝命令，编出去的是没初始化的显存（Chrome `PerformD3DCopy` 的注释）。所以直接调接口、只认 `S_OK`。
+fn lock_texture(mutex: &IDXGIKeyedMutex) -> Result<(), String> {
+    // SAFETY: 接口有效；直接调它虚表里的 AcquireSync（和封装调的是同一个函数），参数是常量。
+    let hr = unsafe {
+        (Interface::vtable(mutex).AcquireSync)(
+            Interface::as_raw(mutex),
+            TEXTURE_KEY,
+            TEXTURE_LOCK_MS,
+        )
+    };
+    if hr == S_OK {
+        Ok(())
+    } else {
+        Err(format!(
+            "{TEXTURE_LOCK_MS} ms 内拿不到采集纹理的锁（0x{:08x}）",
+            hr.0
+        ))
+    }
+}
+
+/// 编码器的 D3D11 设备上，在显卡上拷画面要用的东西。
+struct TextureDevice {
+    device: ID3D11Device1,
+    ctx: ID3D11DeviceContext,
+    /// 设备所在显卡的 LUID（采集的纹理要在同一块显卡上才能打开）。
+    luid: u64,
+}
+
+impl TextureDevice {
+    /// 从交给编码器的设备取。设备不支持 D3D11.1（打不开 NT 共享句柄）时返回原因。
+    fn of(device: &ID3D11Device) -> Result<Self, String> {
+        let device1: ID3D11Device1 = device
+            .cast()
+            .map_err(|e| err("设备不支持 D3D11.1（打不开共享纹理）", &e))?;
+        // SAFETY: 设备有效；取立即上下文、设备所在的显卡和它的描述，都是查询。
+        unsafe {
+            let ctx = device
+                .GetImmediateContext()
+                .map_err(|e| err("取设备上下文", &e))?;
+            let desc = device
+                .cast::<IDXGIDevice>()
+                .and_then(|d| d.GetAdapter())
+                .and_then(|a| a.GetDesc())
+                .map_err(|e| err("查设备在哪块显卡上", &e))?;
+            Ok(Self {
+                device: device1,
+                ctx,
+                luid: luid_value(desc.AdapterLuid),
+            })
+        }
+    }
+}
+
+/// 在显卡上把采集的纹理（采集设备上的共享纹理）拷进一张新的、编码器设备上的 NV12 纹理。CPU 不碰像素。
+/// `waited` 记下等锁的时间。照 Chrome 的做法（`media_foundation_video_encode_accelerator_win.cc` 的
+/// `PerformD3DCopy`、`media/base/win/mf_helpers.cc` 的 `CreateSampleFromTexture`）：
+///
+/// 1. 在编码器的设备上用 `OpenSharedResource1` 打开采集交来的共享句柄；
+/// 2. 拿纹理的键控互斥锁（[`lock_texture`]）。采集那边在**放开锁之前**交给显卡的转换命令，显卡保证做完了我们的命令
+///    才开始（键控互斥锁就是跨设备排先后用的），所以 CPU 不用等它们做完；
+/// 3. `CopySubresourceRegion` 拷进新纹理，放开锁，`Flush` 让显卡马上开始拷（不等它拷完：编码器用的是同一个设备，
+///    设备上的命令按交的先后做，编码器读这张纹理一定在拷完之后）。采集那边以后要再写这张纹理（现在每帧都是新纹理，
+///    以后换成纹理池也一样），得先拿到锁，显卡同样保证我们的拷贝先做完。
+///
+/// 为什么不直接把采集的纹理交给编码器：硬件编码器 `ProcessInput` 返回时不一定用完了输入（`mf_helpers.cc`：
+/// “Hardware encoders are not guaranteed to be done with the texture when ProcessInput returns”），直接交就得在整个编码期间
+/// 拿着锁，而编码时间长、拿锁会阻塞别人（`PerformD3DCopy` 前的注释，crbug.com/1462315 并发使用出过花屏）。
+/// 每帧拷进一张**新**纹理：编码器可能还拿着上一张（它会攒帧），不能覆盖。
+fn copy_shared(
+    dev: &TextureDevice,
+    shared: HANDLE,
+    (width, height): (u32, u32),
+    waited: &mut Duration,
+) -> Result<ID3D11Texture2D, String> {
+    // SAFETY: 句柄是采集交来的共享句柄，在这一帧（`GpuFrame`）活着时有效，调用方拿着这一帧；
+    // 打开得到的是编码器设备上的新对象，句柄本身不归我们。
+    let src: ID3D11Texture2D = unsafe { dev.device.OpenSharedResource1(shared) }
+        .map_err(|e| err("在编码器的设备上打开采集的共享纹理", &e))?;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: 读纹理的描述，输出参数指向局部变量。
+    unsafe { src.GetDesc(&mut desc) };
+    if desc.Format != DXGI_FORMAT_NV12 || desc.Width < width || desc.Height < height {
+        return Err(format!(
+            "采集的纹理不是 {width}×{height} 的 NV12（{}×{}，格式 {}）",
+            desc.Width, desc.Height, desc.Format.0
+        ));
+    }
+    let mutex: IDXGIKeyedMutex = src
+        .cast()
+        .map_err(|e| err("采集的纹理没有键控互斥锁", &e))?;
+    // 先建好目标纹理再拿锁：锁拿得越短越好
+    let dst = nv12_texture(&dev.device, (width, height))?;
+    let waiting = Instant::now();
+    lock_texture(&mutex)?;
+    *waited = waiting.elapsed();
+    let region = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: width,
+        bottom: height,
+        back: 1,
+    };
+    // SAFETY: 两张纹理都在编码器的设备上（src 是刚打开的）、格式相同，区域不超出两张纹理（上面查过尺寸，宽高是偶数）；
+    // 拿着 src 的锁。
+    unsafe {
+        dev.ctx
+            .CopySubresourceRegion(&dst, 0, 0, 0, 0, &src, 0, Some(&region));
+    }
+    // SAFETY: 和上面成功的 lock_texture 配对。
+    let released = unsafe { mutex.ReleaseSync(TEXTURE_KEY) };
+    // SAFETY: 只是把已经交的命令提交给显卡，不等。
+    unsafe { dev.ctx.Flush() };
+    released.map_err(|e| err("放开采集纹理的锁", &e))?;
+    Ok(dst)
+}
+
+/// 编码器设备上的一张 NV12 纹理（拷贝的目标、交给编码器的输入）。绑定方式照 Chrome 拷给编码器用的那张
+/// （`InitializeD3DCopying`：可做着色器资源、渲染目标，默认用法，不共享）。
+fn nv12_texture(
+    device: &ID3D11Device1,
+    (width, height): (u32, u32),
+) -> Result<ID3D11Texture2D, String> {
+    let bind = D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0;
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: u32::try_from(bind).unwrap_or(0),
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut tex: Option<ID3D11Texture2D> = None;
+    // SAFETY: 描述完整填写，输出参数指向局部变量。
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+        .map_err(|e| err(&format!("建编码器的输入纹理 {width}×{height}"), &e))?;
+    tex.ok_or_else(|| "CreateTexture2D 没有返回纹理".to_owned())
+}
+
+/// 微秒数（装不下时取最大）。
+fn micros(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// 交给编码器的一帧画面。
+#[derive(Clone, Copy)]
+enum Picture<'a> {
+    /// 内存里的 NV12（亮度后面接交错的色度，每行按宽度紧排）。
+    Memory(&'a [u8]),
+    /// 采集交来的显卡画面：共享句柄（见 `peerdesk_core::frame::GpuHandle::D3d11Texture`）。
+    Shared(HANDLE),
 }
 
 /// 进程内只初始化一次 Media Foundation。
@@ -191,8 +397,7 @@ fn adapter_by_luid(luid: u64) -> Option<IDXGIAdapter> {
         let mut i = 0u32;
         while let Ok(adapter) = factory.EnumAdapters1(i) {
             if let Ok(desc) = adapter.GetDesc1() {
-                let high = u64::from(u32::from_ne_bytes(desc.AdapterLuid.HighPart.to_ne_bytes()));
-                if (high << 32) | u64::from(desc.AdapterLuid.LowPart) == luid {
+                if luid_value(desc.AdapterLuid) == luid {
                     return adapter.cast().ok();
                 }
             }
@@ -252,6 +457,10 @@ pub struct MfEncoder {
     rate_sets_logged: u32,
     provides_samples: bool,
     output_size: u32,
+    /// 在显卡上把采集的画面拷给编码器要用的东西（给了编码器 D3D11 设备时才有）。
+    texture: Option<TextureDevice>,
+    /// 上一次在显卡上准备画面用的时间：（总共, 其中等锁），微秒（调用方取走后清零）。
+    input_timing: (u64, u64),
     /// 给编码器的 D3D11 设备和管理器（没给时为 `None`）。编码器用着，要活得比它长。
     _d3d: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
 }
@@ -507,7 +716,7 @@ impl MfEncoder {
             } else {
                 name
             };
-            // 同步 MFT 没有事件：交一帧、取一帧（见 encode_sync）
+            // 同步 MFT 没有事件：交一帧、取一帧（见 encode_picture）
             let events: Option<IMFMediaEventGenerator> = if sync {
                 None
             } else {
@@ -610,6 +819,21 @@ impl MfEncoder {
             transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .map_err(|e| err("开始", &e))?;
+            // 采集的纹理要拷进这个设备：设备在哪块显卡上、能不能打开共享纹理，写进设置说明（打开时的日志）
+            let texture = match d3d.as_ref().map(|(device, _)| TextureDevice::of(device)) {
+                Some(Ok(t)) => {
+                    setup.push(format!(
+                        "在显卡上直接取画面可以（设备在显卡 LUID {:#x}）",
+                        t.luid
+                    ));
+                    Some(t)
+                }
+                Some(Err(why)) => {
+                    setup.push(format!("在显卡上直接取画面不行（{why}），读回内存再交"));
+                    None
+                }
+                None => None,
+            };
             Ok(Self {
                 activate: activate.clone(),
                 transform,
@@ -635,9 +859,22 @@ impl MfEncoder {
                 rate_sets_logged: 0,
                 provides_samples: provides,
                 output_size: info.cbSize.max(width.saturating_mul(height)),
+                texture,
+                input_timing: (0, 0),
                 _d3d: d3d,
             })
         }
+    }
+
+    /// 交给编码器的 D3D11 设备在哪块显卡上（LUID）；没给设备、或设备不能用来拷纹理时为 `None`（只收内存里的画面）。
+    #[must_use]
+    pub fn adapter_luid(&self) -> Option<u64> {
+        self.texture.as_ref().map(|t| t.luid)
+    }
+
+    /// 取走上一次在显卡上准备画面用的时间：（总共, 其中等采集纹理的锁），微秒。
+    pub fn take_input_timing(&mut self) -> (u64, u64) {
+        std::mem::take(&mut self.input_timing)
     }
 
     /// 这个编码器认哪些画质、码控的 `ICodecAPI` 属性：每个属性一行（支持不支持、运行中能不能改、现在的值、取值范围）。
@@ -842,7 +1079,8 @@ impl MfEncoder {
         lines
     }
 
-    fn input_sample(&mut self, nv12: &[u8]) -> Result<IMFSample, String> {
+    /// 内存里的一帧 NV12 拷进 Media Foundation 的内存缓冲区。
+    fn memory_buffer(nv12: &[u8]) -> Result<IMFMediaBuffer, String> {
         let len = u32::try_from(nv12.len()).map_err(|_| "画面太大".to_owned())?;
         // SAFETY: 缓冲区按长度创建；Lock 返回的指针在 Unlock 之前有效，拷贝长度不超过缓冲区。
         unsafe {
@@ -856,8 +1094,43 @@ impl MfEncoder {
             buffer
                 .SetCurrentLength(len)
                 .map_err(|e| err("缓冲区长度", &e))?;
+            Ok(buffer)
+        }
+    }
+
+    /// 采集交来的显卡画面在显卡上拷进编码器自己的纹理（见 [`copy_shared`]），包成 DXGI 缓冲区。
+    /// 用的时间记进 `input_timing`（失败时也记）。
+    fn texture_buffer(&mut self, shared: HANDLE) -> Result<IMFMediaBuffer, String> {
+        let dev = self
+            .texture
+            .as_ref()
+            .ok_or("编码器没有可以拷纹理的显卡设备")?;
+        let started = Instant::now();
+        let mut waited = Duration::ZERO;
+        let buffer =
+            copy_shared(dev, shared, (self.width, self.height), &mut waited).and_then(|tex| {
+                // SAFETY: 纹理有效；缓冲区持有它的引用，样本交给编码器后由编码器用完再放。
+                // 有的编码器（Chrome 注释里的高通）要缓冲区的当前长度有效：照 Chrome 设成最大长度。
+                unsafe {
+                    let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex, 0, false)
+                        .map_err(|e| err("把纹理包成样本缓冲区", &e))?;
+                    let len = buffer.GetMaxLength().map_err(|e| err("缓冲区长度", &e))?;
+                    buffer
+                        .SetCurrentLength(len)
+                        .map_err(|e| err("缓冲区长度", &e))?;
+                    Ok(buffer)
+                }
+            });
+        self.input_timing = (micros(started.elapsed()), micros(waited));
+        buffer
+    }
+
+    /// 包着这一帧画面的样本：时间戳、时长，排空之后的第一帧标成不连续。
+    fn input_sample(&mut self, buffer: &IMFMediaBuffer) -> Result<IMFSample, String> {
+        // SAFETY: 样本是新建的，缓冲区有效；参数是本地值。
+        unsafe {
             let sample = MFCreateSample().map_err(|e| err("建样本", &e))?;
-            sample.AddBuffer(&buffer).map_err(|e| err("样本", &e))?;
+            sample.AddBuffer(buffer).map_err(|e| err("样本", &e))?;
             let duration = 10_000_000 / i64::from(self.fps);
             sample
                 .SetSampleTime(self.frame.saturating_mul(duration))
@@ -1035,6 +1308,32 @@ impl MfEncoder {
         bps: u64,
         force_key: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        self.encode_picture(Picture::Memory(nv12), bps, force_key)
+    }
+
+    /// 同 [`Self::encode`]，画面是采集交来的显卡画面（共享句柄，见 `peerdesk_core::frame::GpuHandle::D3d11Texture`）：
+    /// 在显卡上拷进编码器自己的纹理再交，不读回内存。只在 `crate::texture_input` 说可以时调用。
+    ///
+    /// 在显卡上准备画面失败、或者编码器不收显卡上的画面时，记下原因（这个进程之后都读回，[`texture_off`]）并报错，
+    /// 编码器本身没受影响：调用方这一帧改为读回再交（见 `HardwareEncoder::encode_gpu`）。
+    ///
+    /// # Errors
+    /// 同 [`Self::encode`]，加上上面说的准备画面失败。
+    pub fn encode_shared(
+        &mut self,
+        shared: *const c_void,
+        bps: u64,
+        force_key: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        self.encode_picture(Picture::Shared(HANDLE(shared.cast_mut())), bps, force_key)
+    }
+
+    fn encode_picture(
+        &mut self,
+        picture: Picture<'_>,
+        bps: u64,
+        force_key: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
         self.set_bitrate(bps);
         if force_key {
             if let Some(c) = &self.codec {
@@ -1044,8 +1343,11 @@ impl MfEncoder {
             }
         }
         self.rejected = false;
+        // 同步 MFT（软件编码器，只给测量用）：交一帧，把它已经编好的都取出来
         if self.events.is_none() {
-            return self.encode_sync(nv12);
+            self.submit(picture)?;
+            self.take_sync_outputs()?;
+            return Ok(self.ready.pop_front());
         }
         // 从现在开始等它：之前画面静止、没人交帧的那段时间不算“没有进展”
         self.stall.asked(Instant::now());
@@ -1055,33 +1357,40 @@ impl MfEncoder {
         if self.need_input == 0 {
             return Err(format!("{} 一直不要输入", self.name));
         }
-        let sample = self.input_sample(nv12)?;
+        self.submit(picture)?;
+        // 编好的帧一般马上就到：等一小会儿（低延迟），等不到下次再取
+        self.pump_until(OUTPUT_WAIT, |e| !e.ready.is_empty())?;
+        Ok(self.ready.pop_front())
+    }
+
+    /// 把这一帧交给编码器（异步 MFT 要等它要输入之后再调）。显卡画面这条路失败时记下原因，编码器的状态
+    /// （要输入的计数、时间戳、不连续标记）和没交时一样，调用方这一帧改为读回再交（见 [`Self::encode_shared`]）。
+    fn submit(&mut self, picture: Picture<'_>) -> Result<(), String> {
+        let buffer = match picture {
+            Picture::Memory(nv12) => Self::memory_buffer(nv12)?,
+            Picture::Shared(handle) => self.texture_buffer(handle).map_err(turn_texture_off)?,
+        };
+        let (frame, discontinuity) = (self.frame, self.discontinuity);
+        let sample = self.input_sample(&buffer)?;
         // SAFETY: 样本有效。
         match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+            // 同步 MFT 没有“要输入”的计数（一直是 0），减不下去
             Ok(()) => self.need_input = self.need_input.saturating_sub(1),
             // 编码器还没准备好收：这一帧不编（下一帧再说），不算出错；调用方不等它的输出
             Err(e) if e.code() == MF_E_NOTACCEPTING => {
                 self.need_input = 0;
                 self.rejected = true;
             }
+            // 编码器不收显卡上的画面（有的编码器开头收了内存里的画面，之后就只认内存：Chrome 的注释说编码器
+            // “generally expect consistency”）：这一帧没交出去，时间戳和不连续标记还给下一帧，调用方改为读回再交
+            Err(e) if matches!(picture, Picture::Shared(_)) => {
+                self.frame = frame;
+                self.discontinuity = discontinuity;
+                return Err(turn_texture_off(err("编码器不收显卡上的画面", &e)));
+            }
             Err(e) => return Err(err("送入画面", &e)),
         }
-        // 编好的帧一般马上就到：等一小会儿（低延迟），等不到下次再取
-        self.pump_until(OUTPUT_WAIT, |e| !e.ready.is_empty())?;
-        Ok(self.ready.pop_front())
-    }
-
-    /// 同步 MFT（软件编码器，只给测量用）：交一帧，把它已经编好的都取出来。
-    fn encode_sync(&mut self, nv12: &[u8]) -> Result<Option<(Vec<u8>, bool)>, String> {
-        let sample = self.input_sample(nv12)?;
-        // SAFETY: 样本有效。
-        match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
-            Ok(()) => {}
-            Err(e) if e.code() == MF_E_NOTACCEPTING => self.rejected = true,
-            Err(e) => return Err(err("送入画面", &e)),
-        }
-        self.take_sync_outputs()?;
-        Ok(self.ready.pop_front())
+        Ok(())
     }
 
     /// 同步 MFT：取到没有为止。输出格式变了的那一次没有帧（见 [`Self::output`]），所以空的要连着两次才算取完。
