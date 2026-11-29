@@ -17,6 +17,15 @@
 - 突发丢包：有丢包的步 ≥ 1%，且平均丢包 ≥ 1%；
 - 限速：p95 和 p50 差不到 5%、而且整通都在一个整数 Mbps 附近（按 0.1 Mbps 取整后只有一个值）。
 然后和我们各类型抽样的范围比（数字取自 crates/e2e/src/nettype.rs 的注释，手抄在下面 OURS 里，改了那边要同步）。
+
+测试床集（testbed）没有真实容量，只有接收端的观测向量（`observations`，每步 150 维）。定义按挑战赛网站的数据页
+（https://www.microsoft.com/en-us/research/academic-program/bandwidth-estimation-challenge/data/，2026-11-29 读）：
+15 个量 × 10 个窗（5 个 60 ms 的短窗、5 个 600 ms 的长窗）；第 f 个量（从 1 起）占下标 (f−1)·10 到 f·10−1，
+前 5 个是短窗、后 5 个是长窗。窗在块里的先后原文没写，从数据看：第 t 步的第 k 个短窗等于第 t+1 步的第 k+1 个
+的有 24%，反过来的 0.1%，所以下标 0 是最新的窗。这里用最新的长窗：
+- 接收速率（第 1 个量，bps，下标 5）：容量的**下界**（通话可能没用满链路）；
+- 丢包比例（第 11 个量，下标 105）；排队延迟（第 4 个量，ms，下标 35）；最小延迟（第 6 个量，ms，下标 55）；
+  包间隔的标准差（第 10 个量，ms，下标 95）。
 """
 import argparse
 import json
@@ -108,7 +117,68 @@ def shape(s):
     return out
 
 
+IDX = {"rate": 5, "queue": 35, "min_delay": 55, "jitter": 95, "loss": 105}
+
+
+def testbed_stats(d):
+    obs = d.get("observations") or []
+    rows = [o for o in obs if isinstance(o, list) and len(o) == 150]
+    if len(rows) < 100:
+        return None
+    col = lambda k: sorted(r[IDX[k]] for r in rows if r[IDX[k]] == r[IDX[k]])
+    q = lambda v, p: v[min(len(v) - 1, int(p * (len(v) - 1)))] if v else float("nan")
+    rate, loss = col("rate"), col("loss")
+    return {
+        "secs": len(rows) * 0.06,
+        "rate_p50": q(rate, 0.5) / 1e6,
+        "rate_p95": q(rate, 0.95) / 1e6,
+        "loss_mean": 100 * sum(loss) / max(1, len(loss)),
+        "loss5": sum(1 for x in loss if x > 0.05) / max(1, len(loss)),
+        "queue_p95": q(col("queue"), 0.95),
+        "min_delay": q(col("min_delay"), 0.5),
+        "jitter_p95": q(col("jitter"), 0.95),
+    }
+
+
+def report_testbed(out):
+    files = sorted(CACHE.glob("testbed_chunk_*/*.json"))
+    rows = []
+    for f in files:
+        try:
+            s = testbed_stats(json.loads(f.read_text()))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if s:
+            rows.append((f.name, s))
+    qq = lambda v, p: v[min(len(v) - 1, int(p * (len(v) - 1)))] if v else float("nan")
+    dist = lambda k: sorted(s[k] for _, s in rows)
+    fmt = lambda k, scale=1: " / ".join(f"{qq(dist(k), p) * scale:.2f}" for p in (0.05, 0.25, 0.5, 0.75, 0.95))
+    lines = [f"# A3-5 本地核对（testbed，{len(rows)} 通，真实网络上的通话）——只在本地，不进仓库\n",
+             "每项给各通之间的 p5 / p25 / p50 / p75 / p95。",
+             f"- 会话长度（秒）：{fmt('secs')}",
+             f"- 接收速率中位（Mbps，容量下界）：{fmt('rate_p50')}",
+             f"- 接收速率 95% 分位（Mbps）：{fmt('rate_p95')}",
+             f"- 平均丢包（%）：{fmt('loss_mean')}",
+             f"- 丢包 > 5% 的步的比例（%）：{fmt('loss5', 100)}",
+             f"- 排队延迟 95% 分位（ms）：{fmt('queue_p95')}",
+             f"- 最小延迟中位（ms）：{fmt('min_delay')}",
+             f"- 包间隔标准差 95% 分位（ms）：{fmt('jitter_p95')}",
+             ""]
+    low = [n for n, s in rows if s["rate_p95"] < 0.4]
+    lossy = [n for n, s in rows if s["loss_mean"] >= 5]
+    lines.append(f"- 接收速率 95% 分位都不到 0.4 Mbps 的：{len(low)} 通（下界，不一定是链路这么窄）")
+    lines.append(f"- 平均丢包 ≥ 5% 的：{len(lossy)} 通")
+    lines.append(f"- 排队延迟 95% 分位 > 200 ms 的：{sum(1 for _, s in rows if s['queue_p95'] > 200)} 通")
+    text = "\n".join(lines) + "\n"
+    if out:
+        Path(out).write_text(text)
+    print(text)
+
+
 def report(dataset, out):
+    if dataset == "testbed":
+        report_testbed(out)
+        return
     files = sorted(CACHE.glob(f"{dataset}_chunk_*/*.json"))
     rows = []
     for f in files:
