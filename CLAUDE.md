@@ -62,6 +62,10 @@
 - 先查业内怎么做（WebRTC、同行产品、标准、论文），读原文，不凭记忆。
 - 采集、编解码、硬件编解码适配（Windows、macOS、Linux 的 Intel、AMD）拿不准时，先看 Chrome 和 WebRTC 怎么做（产品负责人 2026-11-29 定）：
   `scripts/fetch-chromium-ref.sh` 拉下相关目录，按 `docs/research/chrome-reference.md` 找文件，读原文，引用写文件和行号。
+- 核心模块（码控、拥塞控制、节奏器、重传、纠错、拼帧、采集、编解码）都要有一份逐条对照 WebRTC/Chrome 的文档
+  （`docs/research/webrtc-send-audit.md`、`webrtc-recv-audit.md`、`chrome-*.md`）。新做或改之前先看对照表，
+  和业内不同的地方写明理由和数据，没有理由就照业内做（产品负责人 2026-11-29：“不然我们很久发现一个问题，原来业内早有答案”；
+  例：码率把自己的突发当拥塞、QP 锯齿、每帧预算按 60 帧算，WebRTC 的包分组和 Chrome 的 H264RateController 早就解决了）。
 - 再请更强的模型（Fable 5.2）独立看一遍：只给代码、数据和问题，不给自己的结论，避免它顺着说。
 
 ## 审查（自己的代码、子代理的代码、独立审查）
