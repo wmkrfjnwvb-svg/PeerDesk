@@ -501,7 +501,8 @@ impl GpuFrame for WinFrame {
 
 /// 测量用（会话里不用）：把 CPU 上的一幅画面放进显卡（BGRA 纹理，和桌面复制交来的一样），用采集同一个
 /// [`GpuConverter`] 转成 NV12，交出和采集一模一样的显卡画面（共享纹理、显卡的 LUID）。
-/// 显卡是第 `display` 个显示器所在的那块（和采集一样）。不缩放：编码尺寸就是画面尺寸。
+/// 显卡是第一块硬件显卡，不要显示器、不用桌面复制（测量机器的运行程序在会话 0，没有显示输出）。
+/// 不缩放：编码尺寸就是画面尺寸。
 pub struct TextureSource {
     ctx: ID3D11DeviceContext,
     desktop: ID3D11Texture2D,
@@ -518,13 +519,12 @@ impl std::fmt::Debug for TextureSource {
 }
 
 impl TextureSource {
-    /// 在第 `display` 个显示器所在的显卡上准备 `size`（宽高是偶数）的画面。
+    /// 在第一块硬件显卡上准备 `size`（宽高是偶数）的画面。
     ///
     /// # Errors
-    /// 没有这个显示器、建不了设备，或者显卡做不了转换。
-    pub fn open(display: usize, size: (u16, u16)) -> Result<Self, String> {
-        let (device, ctx, luid) =
-            crate::windows::display_device(display).map_err(|e| e.to_string())?;
+    /// 没有硬件显卡、建不了设备，或者显卡做不了转换。
+    pub fn open(size: (u16, u16)) -> Result<Self, String> {
+        let (device, ctx, luid) = crate::windows::adapter_device().map_err(|e| e.to_string())?;
         let src = (u32::from(size.0), u32::from(size.1));
         let converter = GpuConverter::new(&device, &ctx, luid, src, size)?;
         let desktop = texture(

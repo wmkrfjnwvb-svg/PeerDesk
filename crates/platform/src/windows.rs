@@ -37,7 +37,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIResource, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -422,18 +423,28 @@ fn adapter_luid(adapter: &IDXGIAdapter1) -> u64 {
     })
 }
 
-/// 第 `display` 个显示器所在显卡上的 D3D11 设备（和采集建的一样）和这块显卡的 LUID。测量用（见 `wingpu::TextureSource`）。
-pub(crate) fn display_device(
-    display: usize,
-) -> Result<(ID3D11Device, ID3D11DeviceContext, u64), PlatformError> {
-    let list = outputs()?;
-    let count = list.len();
-    let o = list.into_iter().nth(display).ok_or(E::NoDisplay {
-        index: display,
-        count,
-    })?;
-    let (device, ctx) = create_device(&o.adapter)?;
-    Ok((device, ctx, adapter_luid(&o.adapter)))
+/// 第一块硬件显卡（跳过微软的软件渲染器）上的 D3D11 设备（和采集建的一样）和这块显卡的 LUID。
+/// 测量用（见 `wingpu::TextureSource`）：不找显示器——办公室那台的自托管运行程序作为服务跑在会话 0，枚举不到显示器，
+/// 但显卡照样能用。系统按显卡的顺序列，第一块就是默认显卡（编码器没指定显卡时也用它）。
+pub(crate) fn adapter_device() -> Result<(ID3D11Device, ID3D11DeviceContext, u64), PlatformError> {
+    // SAFETY: 标准的 DXGI 工厂创建；返回的 COM 接口由 windows crate 管理引用计数。
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.map_err(|e| os("CreateDXGIFactory1", &e))?;
+    let software = u32::try_from(DXGI_ADAPTER_FLAG_SOFTWARE.0).unwrap_or(0);
+    let mut i = 0;
+    // SAFETY: 依次枚举显卡、读它的描述，越界时返回错误结束循环。
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
+        i += 1;
+        // SAFETY: 读显卡描述。
+        if unsafe { adapter.GetDesc1() }.is_ok_and(|d| d.Flags & software != 0) {
+            continue;
+        }
+        let (device, ctx) = create_device(&adapter)?;
+        return Ok((device, ctx, adapter_luid(&adapter)));
+    }
+    Err(E::Os(format!(
+        "没有硬件显卡（列出了 {i} 块，都是软件渲染器）"
+    )))
 }
 
 pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, PlatformError> {
