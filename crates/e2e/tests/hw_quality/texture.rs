@@ -5,8 +5,9 @@
 //!   拷进 Media Foundation 的内存缓冲区，编码器再传回显卡。用户日志里这一步每帧 4.0–4.9 ms。
 //!
 //! 画面是仿真桌面（打字、滚动、切窗口、停下），在显卡上按采集同样的步骤变成 NV12：`peerdesk_platform::TextureSource`
-//! 用的是桌面复制同一个 `GpuConverter`、同样的共享纹理。两条路都走产品的 `H264Encoder`，读回那条只是给编码器套了一层
-//! 只说“读回”的外壳，别的完全一样。按真实时间节拍交帧。
+//! 用的是桌面复制同一个 `GpuConverter`、同样的共享纹理，只是 BGRA 画面由我们写进纹理、不用桌面复制，也不要显示器
+//! （办公室那台的运行程序作为服务跑在会话 0，枚举不到显示器；建在第一块硬件显卡上）。两条路都走产品的 `H264Encoder`，
+//! 读回那条只是给编码器套了一层只说“读回”的外壳，别的完全一样。按真实时间节拍交帧。
 //!
 //! 每个编码任务记：准备画面的时间（显卡上拷 / 读回，`EncodeTiming::convert_us`）、其中等锁或等显卡的时间、
 //! 编码器本身的时间；编完离线解码，算和源画面的亮度 PSNR（整幅、边缘）。读回那条路的“准备画面”只是读回，
@@ -202,7 +203,7 @@ fn gpu_texture_input_matches_readback_quality() {
         "# 显卡画面交给 Media Foundation 编码器：显卡上拷 vs 读回内存，{}×{}，{FPS} 帧",
         size.0, size.1
     );
-    let source = TextureSource::open(0, size).unwrap();
+    let source = TextureSource::open(size).unwrap();
     // 先问这台机器上的编码器能不能在显卡上直接取：不能就说清楚为什么（门槛量的是这条路，不能拿读回的数字顶）
     let probe =
         peerdesk_media::open_system_hardware(u32::from(size.0), u32::from(size.1), FPS, 7_400_000)
