@@ -527,6 +527,19 @@ fn temp_dir(name: &str) -> PathBuf {
     d
 }
 
+/// 临时诊断：进程状态、内核栈、tty 设置。
+fn diag_dump() {
+    let me = std::process::id();
+    let sh = |c: &str| {
+        let o = std::process::Command::new("sh").arg("-c").arg(c).output().unwrap();
+        println!("$ {c}\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    };
+    sh(&format!("ps -e -o pid,ppid,pgid,tpgid,stat,wchan:28,tty,args --forest | grep -v ' ps ' | awk '$2=={me} || $1=={me} || /big.log/ || /pts/'"));
+    sh(&format!("for p in $(pgrep -P {me}) $(for c in $(pgrep -P {me}); do pgrep -P $c; done); do echo == $p; cat /proc/$p/cmdline | tr '\\0' ' '; echo; cat /proc/$p/stack; ls -l /proc/$p/fd 2>/dev/null | grep pts; done"));
+    sh(&format!("for t in /proc/{me}/task/*; do st=$(cat $t/stack | head -4 | awk '{{print $2}}' | tr '\\n' ' '); echo \"$(basename $t) $(cat $t/comm) $(awk '{{print $3}}' $t/stat) $st\"; done | grep -v 'futex_wait\\|ep_poll' "));
+    sh(&format!("for p in $(pgrep -P {me}); do t=$(readlink /proc/$p/fd/0); echo $t; stty -a -F $t; done"));
+}
+
 /// 目录在测试结束（包括失败）时删掉。
 struct Cleanup(PathBuf);
 impl Drop for Cleanup {
@@ -612,6 +625,7 @@ async fn cat_of_100mb_does_not_stall_and_ctrl_c_works() {
                     ctrl_c_at.map(|t| t.elapsed()),
                     rig.host.list()
                 );
+                diag_dump();
                 panic!("10 秒没有任何输出，卡住了（{other:?}），已收 {received} 字节")
             }
         };
