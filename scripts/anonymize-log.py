@@ -2,6 +2,8 @@
 """把用户发来的 PeerDesk 日志脱敏，之后才能放进仓库当仿真和分析数据。
 
 用法：python3 -I scripts/anonymize-log.py 输入.log 输出.log
+      python3 -I scripts/anonymize-log.py --pairs 输入1 输出1 输入2 输出2 ……
+      （第二种：多个文件共用一套占位符，两端的日志里同一个 IP、同一个设备码换成同一个占位符，能互相对照）
 
 换掉的东西（同一个值总是换成同一个占位符，日志里的对应关系不变）：
 - IPv4 地址（127.0.0.1、0.0.0.0 保留）→ ip-1、ip-2……（端口保留）
@@ -44,8 +46,12 @@ def looks_like_time(text):
 
 
 def main():
-    if len(sys.argv) != 3:
-        sys.exit("用法：anonymize-log.py 输入.log 输出.log")
+    args = sys.argv[1:]
+    if args[:1] == ["--pairs"]:
+        args = args[1:]
+    if len(args) < 2 or len(args) % 2 != 0:
+        sys.exit("用法：anonymize-log.py 输入.log 输出.log，或 --pairs 输入1 输出1 ……")
+    pairs = list(zip(args[0::2], args[1::2]))
     v4, v6, ids = Mapper("ip-"), Mapper("ip6-"), Mapper("id-")
     codes = {}
 
@@ -67,16 +73,17 @@ def main():
         text = m.group(1)
         return text if looks_like_time(text) else v6(text.lower())
 
-    with open(sys.argv[1], encoding="utf-8", errors="replace") as src, open(
-        sys.argv[2], "w", encoding="utf-8"
-    ) as dst:
-        for line in src:
-            line = CODE.sub(code, line)
-            line = HOME.sub(lambda m: m.group(1) + "user", line)
-            line = IPV6.sub(ipv6, line)
-            line = IPV4.sub(ipv4, line)
-            line = HEX.sub(lambda m: ids(m.group(1)), line)
-            dst.write(line)
+    for inp, out in pairs:
+        with open(inp, encoding="utf-8", errors="replace") as src, open(
+            out, "w", encoding="utf-8"
+        ) as dst:
+            for line in src:
+                line = CODE.sub(code, line)
+                line = HOME.sub(lambda m: m.group(1) + "user", line)
+                line = IPV6.sub(ipv6, line)
+                line = IPV4.sub(ipv4, line)
+                line = HEX.sub(lambda m: ids(m.group(1)), line)
+                dst.write(line)
     print(
         f"换掉 IPv4 {len(v4.seen)} 个、IPv6 {len(v6.seen)} 个、编号 {len(ids.seen)} 个、设备码 {len(codes)} 个",
         file=sys.stderr,
