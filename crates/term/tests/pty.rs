@@ -251,8 +251,10 @@ fn is_alive(pid: u32) -> bool {
 #[test]
 fn kill_tree_removes_child_processes() {
     let mut sh = sh();
-    sh.send("sleep 300 & echo child-$!-end\r");
-    // 终端会把输入的命令原样回显（里面是字面的 `$!`），所以等展开后的数字出现。
+    // 不用 `$!`：macOS 的 sh（bash）交互时把 `!-end` 当成历史展开，报 “event not found”（macOS CI）。
+    // 让后台的子 shell 自己报进程号（`$$`），再 exec 成 sleep，进程号不变。
+    sh.send("sh -c 'echo child-$$-end; exec sleep 300' &\r");
+    // 终端会把输入的命令原样回显（里面是字面的 `$$`），所以等展开后的数字出现。
     let pid: u32 = loop {
         sh.wait_for("-end", 10);
         let text = String::from_utf8_lossy(&sh.acc).into_owned();

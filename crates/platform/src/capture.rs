@@ -283,6 +283,15 @@ fn reusable(frame: Frame) -> Option<Screen> {
     }
 }
 
+/// 读完一帧之后至少隔多久再读：系统自己按刷新交画面时只隔半个间隔（见 [`Grabber::paced_by_system`]）。
+fn read_gap(interval: Duration, paced_by_system: bool) -> Duration {
+    if paced_by_system {
+        interval / 2
+    } else {
+        interval
+    }
+}
+
 /// 第 `failures` 次连续出错后，等多久再重新打开。
 fn retry_delay(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(5);
@@ -341,12 +350,7 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
         match result {
             Ok(Some((frame, started))) => {
                 failures = 0;
-                next = started
-                    + if g.paced_by_system() {
-                        interval / 2
-                    } else {
-                        interval
-                    };
+                next = started + read_gap(interval, g.paced_by_system());
                 spare = shared.publish(frame, started.elapsed());
             }
             Ok(None) => {}
@@ -860,20 +864,17 @@ mod tests {
 
     #[test]
     fn a_system_that_paces_frames_itself_is_read_twice_as_often() {
-        // 同样 20 fps 的上限、画面一直在变：系统自己按刷新交画面时只隔半个间隔，200 ms 里能读到两倍左右
+        // 按时间数帧的测试在慢的 CI 机器上不稳（macOS CI 200 ms 里只读到 3 帧），直接查间隔
+        let interval = Duration::from_millis(50);
+        assert_eq!(read_gap(interval, true), Duration::from_millis(25));
+        assert_eq!(read_gap(interval, false), interval);
+        // 读取器的声明：默认不是，桌面复制那样的是（Windows 的在 windows.rs）
         let s = Arc::new(Script {
             paced: true,
             ..Script::default()
         });
-        push(&s, &[Step::Color(0)]);
-        let mut cap = ScreenCapture::start(20, opener(&s), Duration::from_secs(5)).unwrap();
-        push(&s, &(1..200).map(Step::Color).collect::<Vec<_>>());
-        std::thread::sleep(Duration::from_millis(200));
-        let seq = {
-            cap.frame();
-            cap.change_seq().unwrap()
-        };
-        assert!((6..=12).contains(&seq), "{seq}");
+        assert!(fake(&s).paced_by_system());
+        assert!(!fake(&script(&[])).paced_by_system());
     }
 
     #[test]
