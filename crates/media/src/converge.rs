@@ -1,5 +1,8 @@
 //! 硬件编码器补清晰什么时候算补完（与系统无关，有单元测试）。设计和数据见 `docs/research/H-hw-encoder-quality.md`。
 //!
+//! 只用在要我们帮着管码控的硬件编码器上（现在只有 Media Foundation，见 `HardwareEncoder::own_rate_control_needs_help`）；
+//! VideoToolbox、VA-API 单独量过之前留在原来的规则（补 12 帧，或者帧很小就停）。
+//!
 //! 硬件编码器的码控在编码器里面，以前不知道 QP，只能“补 12 帧就停”。2026-11-29 用户实测（Windows Quick Sync）：
 //! 12 帧只有 70–100 KB，96% 的情况最后一帧还有 1 KB 以上，画面远没有补清晰就不再发了。
 //! 现在从码流里读片 QP（[`crate::slice_qp`]），按 QP 判断收敛，照 WebRTC 屏幕共享的
@@ -99,16 +102,9 @@ impl RefineMonitor {
         (self.frames, self.bytes, self.first_qp, self.last_qp)
     }
 
-    /// 出了一个补清晰的帧：`qp` 是码流里读到的片 QP，`bytes` 是帧的字节数，其中 `filler` 字节是填充数据；
-    /// `pixels` 是画面像素数，`fps` 是帧率。返回结论；还要接着补时为 `None`。
-    pub fn on_refine(
-        &mut self,
-        qp: Option<u8>,
-        bytes: usize,
-        filler: usize,
-        pixels: u64,
-        fps: u32,
-    ) -> Option<Verdict> {
+    /// 只记账（帧数、字节数、第一帧和最近一帧的 QP），不下结论：按原来的规则补清晰的编码器（见
+    /// `HardwareEncoder::own_rate_control_needs_help`）用它，补完时把这些写进日志。
+    pub fn record(&mut self, qp: Option<u8>, bytes: usize) {
         self.frames = self.frames.saturating_add(1);
         self.bytes = self
             .bytes
@@ -117,6 +113,19 @@ impl RefineMonitor {
             self.first_qp = self.first_qp.or(Some(q));
             self.last_qp = Some(q);
         }
+    }
+
+    /// 出了一个补清晰的帧：`qp` 是码流里读到的片 QP，`bytes` 是帧的字节数，其中 `filler` 字节是填充数据；
+    /// `pixels` 是画面像素数，`fps` 是帧率。记账（[`Self::record`]），返回结论；还要接着补时为 `None`。
+    pub fn on_refine(
+        &mut self,
+        qp: Option<u8>,
+        bytes: usize,
+        filler: usize,
+        pixels: u64,
+        fps: u32,
+    ) -> Option<Verdict> {
+        self.record(qp, bytes);
         if bytes < TINY_BYTES {
             return Some(Verdict::Tiny);
         }

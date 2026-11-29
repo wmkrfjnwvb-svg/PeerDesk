@@ -208,7 +208,7 @@ CI 的 `test + release` 任务（`[win]`、`[mac]`）里加了一步跑它，结
 拿到日志后怎么读 R2：`设属性失败` 不为 0 → 候选 (a)；`填充数据` 占大头 → 候选 (c)；QP 已经到 16–20 而字节还是少 → 画面本来就简单，不是问题；
 QP 高、字节少、没有失败也没有填充 → 编码器自己的限制（(b) 或 (d)），看抬码率之后 QP 降不降。
 
-### 8.2 补清晰按 QP 判断收敛（`crates/media/src/converge.rs`，三个平台的硬件编码器通用）
+### 8.2 补清晰按 QP 判断收敛（`crates/media/src/converge.rs`，只用在 Media Foundation 上，见 8.6）
 
 自己管码控的硬件编码器，每个补清晰的帧从码流里读片 QP，结论有且只有一个：
 
@@ -253,7 +253,10 @@ Quick Sync 上要看测试包日志里第一帧的大小（改前 25–35 KB）�
 ### 8.6 没动的
 
 - OpenH264 路径：`finish` 里软件那两个分支没改，`scripts/e2e-fingerprints.sh` 逐字节相同（结果见提交信息）。
-- VideoToolbox、VA-API：没有逐帧 QP，走 8.2。它们的补清晰从“12 帧”变成“按 QP”，macOS 的 CI 会量到。
+- VideoToolbox、VA-API：行为和第 2a 步之前一样（补 12 帧或者帧小于 64 字节就停，不抬码率，不因为不跟码率重开）。
+  产品负责人看过 macOS 的画面是好的，这两种编码器单独量过之前不换。8.2 的收敛判断、`RefineBoost`、`RateFollow` 只在
+  `HardwareEncoder::own_rate_control_needs_help` 为真时用，现在只有 Media Foundation 是真。8.1 的诊断三种后端都有（只写日志）：
+  每秒的 QP、预算用了多少、填充数据，补清晰结束时的一行（几帧、多少 KB、QP 从几到几）。
 
 ### 8.7 门槛
 
