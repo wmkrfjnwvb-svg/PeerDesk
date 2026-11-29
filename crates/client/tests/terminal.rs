@@ -205,6 +205,17 @@ async fn typing_echo_chinese_renders_wide_cells_and_reattach_resumes() {
     assert!(screen(&view).iter().any(|l| l == "中文"));
     assert_eq!(view.skip(), None);
 
+    // 改大小（防抖之后发给被控端）、换配色：走真实的 TermInput
+    view.end_of_events();
+    view.layout((90, 24), cell, Instant::now());
+    view.layout((90, 24), cell, Instant::now() + Duration::from_millis(150));
+    assert_eq!(view.size(), (90, 24));
+    view.set_scheme(Scheme::LIGHT);
+    view.text("stty size");
+    view.key(Key::Enter, Modifiers::NONE);
+    view.end_of_events();
+    until(&mut view, "24 90").await;
+
     // 结束会话：被控端杀掉 shell
     assert!(view.end_session());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -266,6 +277,31 @@ async fn listing_sessions_and_refusals_come_back_with_reasons() {
             reason: term::NOT_ALLOWED.into(),
         })
     );
+    assert!(format!("{connector:?}").contains("Connector"));
+    // 连接断了：列会话的失败没有种类，原文是网络错误
+    link.close("测试");
+    let why = wait(connector.list(Arc::clone(&link))).await.unwrap_err();
+    assert_eq!(why.code, None);
+    assert!(!why.details.is_empty());
+    // 新开也开不了：原文交给标签（标签进入“断开”，说打不开连接）
+    let rx = connector.open(
+        Arc::clone(&link),
+        Open {
+            size: (80, 24),
+            cell: CellSize::default(),
+            theme: Scheme::DARK.to_theme(),
+            attach: None,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let failed = loop {
+        if let Ok(r) = rx.try_recv() {
+            break r;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert!(failed.is_err());
 }
 
 /// 测试用的临时目录，测试失败也会删掉。
@@ -375,7 +411,11 @@ async fn ctrl_c_during_a_100mb_cat_shows_the_prompt_quickly() {
                 command: true,
                 ..Modifiers::NONE
             };
-            assert!(view.key(Key::C, ctrl), "Ctrl+C 没发出去：{:?}", view.tab().phase());
+            assert!(
+                view.key(Key::C, ctrl),
+                "Ctrl+C 没发出去：{:?}",
+                view.tab().phase()
+            );
             view.end_of_events();
             assert!(view.text("echo INTERRUPTED-$((6*7))"));
             assert!(view.key(Key::Enter, Modifiers::NONE));
@@ -441,11 +481,23 @@ async fn ctrl_c_during_a_100mb_cat_shows_the_prompt_quickly() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 probe.pump(Instant::now(), Duration::from_secs(1), &mut clock);
             }
-            eprintln!("  探针发出 {sent}，阶段 {:?}，会话 {:?}", probe.tab().phase(), host.list());
+            eprintln!(
+                "  探针发出 {sent}，阶段 {:?}，会话 {:?}",
+                probe.tab().phase(),
+                host.list()
+            );
             for l in screen_text(&probe).iter().rev().take(8) {
-                eprintln!("  被控端屏幕：{:?}", l.chars().take(120).collect::<String>());
+                eprintln!(
+                    "  被控端屏幕：{:?}",
+                    l.chars().take(120).collect::<String>()
+                );
             }
-            eprintln!("  控制端模式：{:?}，阶段 {:?}，会话 {:?}", view.mode(), view.tab().phase(), host.list());
+            eprintln!(
+                "  控制端模式：{:?}，阶段 {:?}，会话 {:?}",
+                view.mode(),
+                view.tab().phase(),
+                host.list()
+            );
             panic!("超时：确认到 {:?}，收到到 {:?}", view.acked(), view.have());
         }
         if let Some(left) = tick.checked_sub(t.elapsed()) {

@@ -388,7 +388,10 @@ fn ime_composition_then_commit() {
     assert!(r.view.ime_commit("中"));
     assert_eq!(r.rec.input(), "中".as_bytes());
     assert_eq!(r.view.ime(), &Ime::default());
+    // 组字时别的键（Tab）照常发
     r.view.ime_preedit("x");
+    assert!(r.view.key(Key::Tab, Modifiers::NONE));
+    assert_eq!(r.rec.input(), b"\t");
     r.view.ime_disabled();
     assert!(!r.view.ime().composing);
     // 组字不影响别的键
@@ -629,6 +632,7 @@ fn acks_follow_what_was_parsed_not_what_was_received() {
     r.view.pump(r.now, Duration::ZERO, &mut clock);
     let acked = r.view.acked().unwrap();
     assert!(acked > 5 && acked < 5 + 200 * 1024, "{acked}");
+    assert!(r.view.backlog() > 0);
     assert_eq!(r.view.have(), Some(5 + 200 * 1024));
     // 快照解析完才确认到它的位置
     r.event(TermEvent::Snapshot {
@@ -637,4 +641,21 @@ fn acks_follow_what_was_parsed_not_what_was_received() {
         bytes: host_snapshot(5, false),
     });
     assert_eq!(r.view.acked(), Some(900_000));
+    // 快照解析到一半时改了大小：解析中的新仿真器也跟着改，换上时大小对
+    r.tx.try_send(TermEvent::Snapshot {
+        at: 950_000,
+        skipped_lines: 0,
+        bytes: host_snapshot(3000, false),
+    })
+    .unwrap();
+    r.view.pump(r.now, Duration::ZERO, &mut clock);
+    assert!(r.view.busy());
+    let cell = CellSize::default();
+    r.view.layout((60, 20), cell, r.now);
+    r.view.layout((60, 20), cell, r.now + RESIZE_DEBOUNCE);
+    while r.view.busy() {
+        r.view.pump(r.now, Duration::from_secs(1), &mut clock);
+    }
+    assert_eq!(r.view.emu().cols(), 60);
+    assert_eq!(r.view.acked(), Some(950_000));
 }

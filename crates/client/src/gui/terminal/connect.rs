@@ -82,9 +82,8 @@ impl Connector {
     }
 
     fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
-        if let Some(rt) = &self.rt {
-            rt.spawn(task);
-        }
+        // 运行时只在 drop 时取走，这里总是有
+        let _ = self.rt.as_ref().map(|rt| rt.spawn(task));
     }
 
     /// 列出被控端的终端会话。失败时带上被控端给的种类（网络出错时没有）和原文。

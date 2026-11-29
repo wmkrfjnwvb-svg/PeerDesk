@@ -165,6 +165,8 @@ shell ⇄ PTY ⇄ 读线程 ─→ 仿真器（alacritty_terminal）        仿�
   - 量尺的坑：最早用整个仓库的 `git log -p`，里面有终端录制（`tests/data/*.raw`），带着设备属性、颜色查询；
     cat 出来时被控端的仿真器照实回答，回答进了 shell 的输入，Ctrl+C 之后命令行上是一串乱码，标记出不来，像是“卡住了”。
     真终端也一样。改成只取源代码改动的 `git log -p`（只有颜色的 CSI）。
+- **覆盖率**（`cargo llvm-cov -p peerdesk -p peerdesk-term -p peerdesk-net`，排除规则同 `scripts/coverage.sh`）：
+  `gui/terminal/` 下每个文件的行覆盖率 99.3–100%（boxdraw 99.3、cells 99.6、render 99.7，其余 100）。
 - **帧时间**（200×50 满屏彩色、输入一直循环发，release 同上，3 次）：p50 10.3–10.6 ms，p99 12.8–14.3 ms，最大 24–36 ms；
   其中解析 p50 4.2 ms、p99 4.6–5.1 ms，tessellate p50 0.7–0.9 ms、p99 1.3–1.7 ms；一直滚屏时每帧 50 行全是新的、全部重排。
 - **接回后马上能输入**：精确续传时被控端可能一个字节都不发，所以接回的流开好就算在线；新开的等 `Opened`。
