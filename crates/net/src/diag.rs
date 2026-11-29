@@ -77,6 +77,14 @@ pub struct EncodeWindow {
     hardware: Option<bool>,
     direct: Option<bool>,
     size: (u16, u16),
+    /// 出的帧的 QP（软件编码是我们给的，硬件编码是码流里读的）。
+    qps: Vec<u8>,
+    /// 出的帧里填充数据的字节数。
+    filler: u64,
+    /// 出的帧的预算合计（和 `bytes` 的合计比，看预算用了多少）。
+    budget: u64,
+    /// 给硬件编码器设属性（码率、QP）失败的次数。
+    set_failures: u64,
 }
 
 impl EncodeWindow {
@@ -93,7 +101,11 @@ impl EncodeWindow {
         }
         if let Some(b) = bytes {
             self.bytes.add(u64::try_from(b).unwrap_or(u64::MAX));
+            self.qps.extend(t.qp);
+            self.filler = self.filler.saturating_add(u64::from(t.filler_bytes));
+            self.budget = self.budget.saturating_add(u64::from(t.budget_bytes));
         }
+        self.set_failures = self.set_failures.saturating_add(u64::from(t.set_failures));
         if !t.key_reason.is_empty() {
             self.keys.push(t.key_reason);
         }
@@ -104,7 +116,20 @@ impl EncodeWindow {
         if self.total.count() == 0 {
             return None;
         }
-        let w = std::mem::take(self);
+        let mut w = std::mem::take(self);
+        // 画质这一段（docs/research/H-hw-encoder-quality.md）：QP 中位数和最大值、预算用了多少、填充数据、设属性失败
+        w.qps.sort_unstable();
+        let qp = w.qps.get(w.qps.len() / 2).zip(w.qps.last()).map_or_else(
+            || "QP 读不出".to_owned(),
+            |(mid, max)| format!("QP {mid}/{max}"),
+        );
+        let used = w
+            .bytes
+            .avg()
+            .saturating_mul(w.bytes.count())
+            .saturating_mul(100)
+            .checked_div(w.budget)
+            .map_or_else(|| "—".to_owned(), |p| format!("{p}%"));
         let yes_no = |v: Option<bool>, yes: &str, no: &str| match v {
             Some(true) => yes.to_owned(),
             Some(false) => no.to_owned(),
@@ -117,7 +142,8 @@ impl EncodeWindow {
         };
         Some(format!(
             "编码 任务 {} 次（其中转换并编码 {} 次）：总耗时 {} ms，缩放 {} ms，颜色转换 {} ms，编码器 {} ms；\
-             出帧 {} 个，帧大小 {}/{} KB；尺寸 {}×{}，{}，{}；关键帧 {} 个（{}）",
+             出帧 {} 个，帧大小 {}/{} KB；尺寸 {}×{}，{}，{}；关键帧 {} 个（{}）；\
+             {qp}，用了预算的 {used}，填充数据 {} B，设属性失败 {} 次",
             w.total.count(),
             w.encode.count(),
             w.total.ms(),
@@ -133,6 +159,8 @@ impl EncodeWindow {
             yes_no(w.direct, "采集直接交 NV12", "CPU 转换颜色"),
             w.keys.len(),
             keys,
+            w.filler,
+            w.set_failures,
         ))
     }
 }
@@ -197,10 +225,21 @@ mod tests {
             width: 1872,
             height: 1170,
             key_reason: "控制端窗口大小变了",
+            qp: Some(31),
+            filler_bytes: 500,
+            budget_bytes: 200 * 1024,
+            set_failures: 1,
         };
         w.add(65_000, &t, Some(80 * 1024));
-        // 只取硬件攒着的帧（没有转换）
-        w.add(1_000, &EncodeTiming::default(), None);
+        // 只取硬件攒着的帧（没有转换）；设属性失败不出帧也要算
+        w.add(
+            1_000,
+            &EncodeTiming {
+                set_failures: 2,
+                ..EncodeTiming::default()
+            },
+            None,
+        );
         let line = w.take_line().unwrap();
         for part in [
             "任务 2 次（其中转换并编码 1 次）",
@@ -210,6 +249,7 @@ mod tests {
             "出帧 1 个，帧大小 80/80 KB",
             "尺寸 1872×1170，硬件编码，CPU 转换颜色",
             "关键帧 1 个（控制端窗口大小变了）",
+            "QP 31/31，用了预算的 40%，填充数据 500 B，设属性失败 3 次",
         ] {
             assert!(line.contains(part), "{part} 不在：{line}");
         }
@@ -227,7 +267,9 @@ mod tests {
         );
         let line = soft.take_line().unwrap();
         assert!(
-            line.contains("软件编码，采集直接交 NV12") && line.contains("关键帧 0 个（无）"),
+            line.contains("软件编码，采集直接交 NV12")
+                && line.contains("关键帧 0 个（无）")
+                && line.contains("QP 读不出，用了预算的 —"),
             "{line}"
         );
         let mut empty = EncodeWindow::default();

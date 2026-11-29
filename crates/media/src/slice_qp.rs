@@ -360,9 +360,65 @@ impl SliceQp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    /// 拼一帧假的码流给别的测试用（假的硬件编码器）：片 QP 是 `qp`，一共大约 `bytes` 字节，其中 `filler` 字节是填充数据。
+    /// 关键帧带参数集。片数据是凑数的，解不出画面，只有片头是对的。
+    pub(crate) fn frame(qp: u8, key: bool, bytes: usize, filler: usize) -> Vec<u8> {
+        let delta = i32::from(qp) - 26;
+        let mut out = Vec::new();
+        if key {
+            out.extend(sps_baseline());
+            out.extend(pps(false, 26, false, false));
+            out.extend(
+                W::default()
+                    .ue(0)
+                    .ue(7)
+                    .ue(0)
+                    .u(4, 0)
+                    .ue(0)
+                    .u(2, 0)
+                    .se(delta)
+                    .nal(0x65),
+            );
+        } else {
+            out.extend(
+                W::default()
+                    .ue(0)
+                    .ue(5)
+                    .ue(0)
+                    .u(4, 1)
+                    .u(1, 0)
+                    .u(1, 0)
+                    .u(1, 0)
+                    .se(delta)
+                    .nal(0x41),
+            );
+        }
+        let pad = bytes.saturating_sub(filler).saturating_sub(out.len());
+        out.extend(std::iter::repeat_n(0x55, pad));
+        if filler > 0 {
+            out.extend([0, 0, 1, 12]);
+            out.extend(std::iter::repeat_n(0xff, filler - 1));
+        }
+        out
+    }
+
+    #[test]
+    fn test_frames_read_back_as_built() {
+        let mut q = SliceQp::new();
+        let key = frame(40, true, 1000, 0);
+        assert_eq!(key.len(), 1000);
+        assert_eq!(q.frame(&key).qp, Some(40));
+        let read = q.frame(&frame(17, false, 1000, 600));
+        assert_eq!((read.qp, read.filler_bytes), (Some(17), 600));
+        // 防竞争字节：写的时候插进去，读的时候去掉
+        let nal = W::default().u(8, 0).u(8, 0).u(8, 1).nal(0x41);
+        assert_eq!(nal, [0, 0, 0, 1, 0x41, 0, 0, 3, 1, 0x80]);
+        assert_eq!(payload(&nal[4..]), [0, 0, 1, 0x80]);
+    }
 
     /// 按位写，测试里拼码流用。
     #[derive(Default)]

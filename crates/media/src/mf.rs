@@ -33,9 +33,10 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, eAVScenarioInfo_DisplayRemoting,
-    CODECAPI_AVDecVideoAcceleration_H264, CODECAPI_AVEncCommonBufferSize,
-    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+    eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Base,
+    eAVScenarioInfo_DisplayRemoting, CODECAPI_AVDecVideoAcceleration_H264,
+    CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoContentType, CODECAPI_AVEncVideoEncodeFrameTypeQP,
@@ -86,6 +87,26 @@ fn variant_text(v: &VARIANT) -> String {
     } else {
         "（不是数）".to_owned()
     }
+}
+
+/// 质量模式（码控关掉、逐帧给 QP）下 QP 的下限：微软文档写 `AVEncVideoEncodeQP` 的取值是 16–51。
+const QUALITY_MIN_QP: u8 = 16;
+/// 质量模式打开时先给的 QP（文档的默认值是 24；第一帧之前调用方会给真正要的）。
+const QUALITY_START_QP: u8 = 26;
+/// 这台机器的编码器不认逐帧 QP（码流里的 QP 和要的对不上，见 `H264Encoder::hardware_qp_frame`）：之后打开都用它自己的码控。
+static QP_MODE_BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 属性清单只在第一次打开时写进日志（每次重开都写太长）。
+static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `PEERDESK_HW_QP=0`：不用质量模式（对照测试用）。
+fn qp_mode_disabled() -> bool {
+    std::env::var_os("PEERDESK_HW_QP").is_some_and(|v| v == "0")
+        || QP_MODE_BROKEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `AVEncVideoEncodeQP` 的值：64 位里四个 16 位字段（默认、I、P、B）。文档说“应当假设编码器只看默认 QP”，只填最低那一个。
+fn encode_qp_value(qp: u8) -> VARIANT {
+    VARIANT::from(u64::from(qp))
 }
 
 fn err(what: &str, e: &windows::core::Error) -> String {
@@ -204,6 +225,16 @@ pub struct MfEncoder {
     /// 交了活之后多久没动静（见 [`crate::stall`]）：超过 [`STALL`] 才算编码器卡住。
     stall: crate::stall::StallClock,
     bps: u64,
+    /// 质量模式：码控关掉，逐帧给 QP（打开时编码器接受了才是）。
+    quality: bool,
+    /// 上一次给的 QP。
+    qp: u8,
+    /// 打开时各项设置的结果（写进日志）。
+    setup: Vec<String>,
+    /// 设属性失败的次数（调用方取走后清零）。
+    set_failures: u32,
+    /// 已经为“改码率失败”记过日志（每个编码器只记一次，之后只计数）。
+    failure_logged: bool,
     provides_samples: bool,
     output_size: u32,
     /// 给编码器的 D3D11 设备和管理器（没给时为 `None`）。编码器用着，要活得比它长。
@@ -221,6 +252,14 @@ impl std::fmt::Debug for MfEncoder {
 
 // SAFETY: COM 对象按多线程套间创建，可以在线程之间移动；实际只在编码线程上使用。
 unsafe impl Send for MfEncoder {}
+
+/// 码控缓冲的大小：[`crate::BIG_FRAME_US`]（100 ms）按码率能发的量，**单位是字节**。
+/// 微软文档（`AVEncCommonBufferSize`）：“For H.264 video ... the property defines the hypothetical reference decoder (HRD) size.
+/// The size of the buffer is in bytes.” 2026-11-29 之前这里给的是比特数，缓冲实际是 800 ms，
+/// 1 Mbps 起步时关键帧有 25–35 KB（预算的 13–18 倍）。
+fn buffer_bytes(bps: u64) -> u32 {
+    u32::try_from(bps.saturating_mul(crate::BIG_FRAME_US) / 8_000_000).unwrap_or(u32::MAX)
+}
 
 fn media_type(
     subtype: &windows::core::GUID,
@@ -261,7 +300,7 @@ impl MfEncoder {
         for activate in found {
             // 先给 D3D11 设备试，不行再不给设备试（同一个激活对象要先关掉才能重新激活）
             for with_d3d in [true, false] {
-                match Self::open_one(&activate, width, height, fps, bps, with_d3d, false)
+                match Self::open_one(&activate, width, height, fps, bps, with_d3d, false, true)
                     .and_then(Self::self_test)
                 {
                     Ok(enc) => return Ok(enc),
@@ -284,12 +323,18 @@ impl MfEncoder {
     /// 量出来的画质数字不能代替真机。
     ///
     /// # Errors
-    /// 系统里没有（Windows N 版没装媒体功能包），或者打不开。
-    pub fn open_software(width: u32, height: u32, fps: u32, bps: u64) -> Result<Self, String> {
+    /// 系统里没有（Windows N 版没装媒体功能包），或者打不开。`allow_qp` 为假时不用质量模式（量恒定码率那条路）。
+    pub fn open_software(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bps: u64,
+        allow_qp: bool,
+    ) -> Result<Self, String> {
         let found = Self::enumerate(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER)?;
         let mut reasons = Vec::new();
         for activate in found {
-            match Self::open_one(&activate, width, height, fps, bps, false, true)
+            match Self::open_one(&activate, width, height, fps, bps, false, true, allow_qp)
                 .and_then(Self::self_test)
             {
                 Ok(enc) => return Ok(enc),
@@ -379,6 +424,7 @@ impl MfEncoder {
         bps: u64,
         with_d3d: bool,
         sync: bool,
+        allow_qp: bool,
     ) -> Result<Self, String> {
         // SAFETY: 以下都是对刚创建的 COM 对象的方法调用，参数是本地值。
         unsafe {
@@ -428,26 +474,71 @@ impl MfEncoder {
                 Some(transform.cast().map_err(|e| err("事件接口", &e))?)
             };
             let codec: Option<ICodecAPI> = transform.cast().ok();
+            let mut setup = Vec::new();
+            let mut quality = false;
             if let Some(c) = &codec {
-                let _ = c.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
-                let _ = c.SetValue(
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    &VARIANT::from(u32::try_from(eAVEncCommonRateControlMode_CBR.0).unwrap_or(0)),
+                let mut set = |what: &str, guid: &windows::core::GUID, value: VARIANT| {
+                    let result = c.SetValue(guid, &value);
+                    setup.push(match &result {
+                        Ok(()) => format!("{what} 设上了"),
+                        Err(e) => format!("{what} 没设上（{e}）"),
+                    });
+                    result.is_ok()
+                };
+                set("低延迟", &CODECAPI_AVLowLatencyMode, VARIANT::from(true));
+                // 码控：编码器认质量模式和逐帧 QP 时，码控关掉、QP 由我们给（和软件编码同一个控制器；Chromium 对
+                // Media Foundation 的 H.264 也是自己管 QP）。`AVEncVideoEncodeQP` 是认证的硬件编码器必须支持的属性，
+                // 文档写它“在质量模式下起作用”。不认时用恒定码率，和以前一样。
+                // 2026-11-29 用户实测：Quick Sync 的恒定码率只用了我们给的预算的两三成，画质卡在它自己的码控上
+                // （docs/research/H-hw-encoder-quality.md）。
+                let mode = |m: i32| VARIANT::from(u32::try_from(m).unwrap_or(0));
+                if allow_qp
+                    && !qp_mode_disabled()
+                    && c.IsSupported(&CODECAPI_AVEncVideoEncodeQP).is_ok()
+                    && set(
+                        "质量模式",
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        mode(eAVEncCommonRateControlMode_Quality.0),
+                    )
+                    && set(
+                        "逐帧 QP",
+                        &CODECAPI_AVEncVideoEncodeQP,
+                        encode_qp_value(QUALITY_START_QP),
+                    )
+                {
+                    quality = true;
+                } else {
+                    set(
+                        "恒定码率",
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        mode(eAVEncCommonRateControlMode_CBR.0),
+                    );
+                }
+                set(
+                    "不用 B 帧",
+                    &CODECAPI_AVEncMPVDefaultBPictureCount,
+                    VARIANT::from(0u32),
                 );
-                let _ = c.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
                 // 不按固定间隔出关键帧：需要时（丢包、换尺寸）我们强制
-                let _ = c.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(u32::MAX));
-                // 场景：远程桌面（Sunshine 用 FFmpeg 的 MF 编码器时也这么设）
-                let _ = c.SetValue(
+                set(
+                    "不定期出关键帧",
+                    &CODECAPI_AVEncMPVGOPSize,
+                    VARIANT::from(u32::MAX),
+                );
+                // 场景：远程桌面（Sunshine 给高通的 Media Foundation 编码器也这么设）
+                set(
+                    "远程桌面场景",
                     &CODECAPI_AVScenarioInfo,
-                    &VARIANT::from(u32::try_from(eAVScenarioInfo_DisplayRemoting.0).unwrap_or(1)),
+                    VARIANT::from(u32::try_from(eAVScenarioInfo_DisplayRemoting.0).unwrap_or(1)),
                 );
                 // 码控缓冲 100 ms（大帧规则，见 set_bitrate）：开编之前设，运行中改不改得动看编码器
-                let buffer = bps.saturating_mul(crate::BIG_FRAME_US) / 1_000_000;
-                let _ = c.SetValue(
-                    &CODECAPI_AVEncCommonBufferSize,
-                    &VARIANT::from(u32::try_from(buffer).unwrap_or(u32::MAX)),
-                );
+                if !quality {
+                    set(
+                        "码控缓冲 100 ms",
+                        &CODECAPI_AVEncCommonBufferSize,
+                        VARIANT::from(buffer_bytes(bps)),
+                    );
+                }
             }
             let out = media_type(&MFVideoFormat_H264, width, height, fps)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, u32::try_from(bps).unwrap_or(u32::MAX))
@@ -496,6 +587,11 @@ impl MfEncoder {
                 ready: std::collections::VecDeque::new(),
                 stall: crate::stall::StallClock::new(STALL, Instant::now()),
                 bps,
+                quality,
+                qp: QUALITY_START_QP,
+                setup,
+                set_failures: 0,
+                failure_logged: false,
                 provides_samples: provides,
                 output_size: info.cbSize.max(width.saturating_mul(height)),
                 _d3d: d3d,
@@ -584,34 +680,109 @@ impl MfEncoder {
     }
 
     fn set_bitrate(&mut self, bps: u64) {
-        if bps.abs_diff(self.bps).saturating_mul(10) <= self.bps {
+        // 质量模式下码率不起作用（文档：“This property is ignored if the rate control mode is Quality”）
+        if self.quality || bps.abs_diff(self.bps).saturating_mul(10) <= self.bps {
             return;
         }
-        if let Some(c) = &self.codec {
-            // SAFETY: 接口有效，VARIANT 是本地值。
-            if unsafe {
-                c.SetValue(
-                    &CODECAPI_AVEncCommonMeanBitRate,
-                    &VARIANT::from(u32::try_from(bps).unwrap_or(u32::MAX)),
-                )
+        let Some(c) = &self.codec else {
+            return;
+        };
+        // SAFETY: 接口有效，VARIANT 是本地值。
+        let rate = unsafe {
+            c.SetValue(
+                &CODECAPI_AVEncCommonMeanBitRate,
+                &VARIANT::from(u32::try_from(bps).unwrap_or(u32::MAX)),
+            )
+        };
+        // 大帧规则（见 crate::BIG_FRAME_US）：码控缓冲只放 100 ms 按平均码率能发的量（一帧缓冲的码控，
+        // Sunshine 的 FFmpeg 路径 rc_buffer_size = 码率 / 帧率）。关键帧、整屏变化时编码器自己把 QP 提上去，
+        // 先发粗的、之后补清晰。不设时默认缓冲约 1 秒，窄带上一个关键帧能有几十 KB。
+        // 有的编码器运行中不接受改（文档没写是否动态），失败时保持原来的缓冲，不影响编码。
+        // SAFETY: 接口有效，VARIANT 是本地值。
+        let buffer = unsafe {
+            c.SetValue(
+                &CODECAPI_AVEncCommonBufferSize,
+                &VARIANT::from(buffer_bytes(bps)),
+            )
+        };
+        match &rate {
+            Ok(()) => self.bps = bps,
+            // 没设上：编码器还按原来的码率编。以前不记日志，分不清“码率没送到”和“编码器不肯用”。
+            Err(e) => {
+                self.set_failures = self.set_failures.saturating_add(1);
+                if !std::mem::replace(&mut self.failure_logged, true) {
+                    log::warn!(
+                        "视频编码：{} 运行中改码率失败（{} → {} kbps：{e}），它还按原来的码率编；之后的失败只计数",
+                        self.name,
+                        self.bps / 1000,
+                        bps / 1000
+                    );
+                }
             }
-            .is_ok()
-            {
-                self.bps = bps;
-            }
-            // 大帧规则（见 crate::BIG_FRAME_US）：码控缓冲只放 100 ms 按平均码率能发的量（一帧缓冲的码控，
-            // Sunshine 的 FFmpeg 路径 rc_buffer_size = 码率 / 帧率）。关键帧、整屏变化时编码器自己把 QP 提上去，
-            // 先发粗的、之后补清晰。不设时默认缓冲约 1 秒，窄带上一个关键帧能有几十 KB。
-            // 有的编码器运行中不接受改（文档没写是否动态），失败时保持原来的缓冲，不影响编码。
-            let buffer = bps.saturating_mul(crate::BIG_FRAME_US) / 1_000_000;
-            // SAFETY: 接口有效，VARIANT 是本地值。
-            let _ = unsafe {
-                c.SetValue(
-                    &CODECAPI_AVEncCommonBufferSize,
-                    &VARIANT::from(u32::try_from(buffer).unwrap_or(u32::MAX)),
-                )
-            };
         }
+        if buffer.is_err() {
+            self.set_failures = self.set_failures.saturating_add(1);
+        }
+    }
+
+    /// 质量模式下能用的最小 QP；不是质量模式时为 `None`。
+    #[must_use]
+    pub fn qp_floor(&self) -> Option<u8> {
+        self.quality.then_some(QUALITY_MIN_QP)
+    }
+
+    /// 下一帧用的 QP（质量模式）。和上一次一样时不重复设。
+    pub fn set_qp(&mut self, qp: u8) {
+        let qp = qp.clamp(QUALITY_MIN_QP, 51);
+        if !self.quality || qp == self.qp {
+            return;
+        }
+        let Some(c) = &self.codec else {
+            return;
+        };
+        // SAFETY: 接口有效，VARIANT 是本地值。
+        match unsafe { c.SetValue(&CODECAPI_AVEncVideoEncodeQP, &encode_qp_value(qp)) } {
+            Ok(()) => self.qp = qp,
+            Err(e) => {
+                self.set_failures = self.set_failures.saturating_add(1);
+                if !std::mem::replace(&mut self.failure_logged, true) {
+                    log::warn!(
+                        "视频编码：{} 运行中改 QP 失败（{} → {qp}：{e}）；之后的失败只计数",
+                        self.name,
+                        self.qp
+                    );
+                }
+            }
+        }
+    }
+
+    /// 这台机器的编码器不认逐帧 QP：之后打开都用它自己的码控。
+    pub fn give_up_qp() {
+        QP_MODE_BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 取走设属性失败的次数。
+    pub fn take_set_failures(&mut self) -> u32 {
+        std::mem::take(&mut self.set_failures)
+    }
+
+    /// 打开时的说明：各项设置的结果、实际的码控模式；这个进程第一次打开时加上属性清单。
+    #[must_use]
+    pub fn describe(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "{} 的设置：{}；码控模式：{}",
+            self.name,
+            self.setup.join("，"),
+            if self.quality {
+                "质量模式（逐帧 QP）"
+            } else {
+                "恒定码率"
+            }
+        )];
+        if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            lines.extend(self.codec_api_report());
+        }
+        lines
     }
 
     fn input_sample(&mut self, nv12: &[u8]) -> Result<IMFSample, String> {

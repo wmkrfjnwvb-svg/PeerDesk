@@ -228,6 +228,14 @@ pub struct EncodeTiming {
     pub height: u16,
     /// 这次出了关键帧的话，为什么（空表示不是关键帧）。
     pub key_reason: &'static str,
+    /// 这一帧的 QP：软件编码是我们给的，硬件编码是从码流里读的片 QP；没出帧或读不出时为 `None`。
+    pub qp: Option<u8>,
+    /// 这一帧里填充数据的字节数（恒定码率的硬件编码器凑码率用的，不带画面信息）。
+    pub filler_bytes: u32,
+    /// 这一帧的字节预算（没出帧时为 0）。
+    pub budget_bytes: u32,
+    /// 这次任务里给硬件编码器设属性（码率、QP）失败了几次。
+    pub set_failures: u32,
 }
 
 impl EncodeTiming {

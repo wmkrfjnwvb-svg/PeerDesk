@@ -417,10 +417,16 @@ fn hardware_encoder_quality() {
     let mut backends: Vec<(&str, HardwareOpener)> =
         vec![("本机硬件编码器", peerdesk_media::open_system_hardware)];
     #[cfg(windows)]
-    backends.push((
-        "Windows 自带的软件 H.264 MFT",
-        peerdesk_media::open_software_mft,
-    ));
+    {
+        backends.push((
+            "Windows 自带的软件 H.264 MFT（质量模式，逐帧 QP）",
+            peerdesk_media::open_software_mft,
+        ));
+        backends.push((
+            "Windows 自带的软件 H.264 MFT（恒定码率）",
+            peerdesk_media::open_software_mft_cbr,
+        ));
+    }
     backends.push(("OpenH264（对照）", software_only));
     let mut seen: Vec<String> = Vec::new();
     for (label, open) in backends {
@@ -432,7 +438,8 @@ fn hardware_encoder_quality() {
             }
         }
         let (text, name) = measure(open, size, csv.as_deref());
-        if seen.contains(&name) {
+        // 硬件打不开时产品改用 OpenH264：这种重复不再列（软件 MFT 的两种模式名字一样，都要列）
+        if name.contains("OpenH264") && seen.contains(&name) {
             println!("\n## {label}：实际用的是 {name}，和上面重复，不再列");
             continue;
         }
