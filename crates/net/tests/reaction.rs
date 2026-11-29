@@ -116,13 +116,19 @@ struct Watch(Arc<Mutex<Vec<Instant>>>);
 
 impl ScreenSink for Watch {
     fn present(&mut self, picture: &Picture) {
-        // 直接看亮度平面里的一个点：整幅转 RGB 要十几毫秒，会把控制端的会话循环卡住，输入就发晚了
-        // H.264 解出来的是 NV12；不是的话什么都认不出，测试会因为“字块没显示出来”失败
-        let Picture::Nv12(nv12) = picture else {
-            return;
-        };
+        // 直接看一个点：整幅转 RGB 要十几毫秒，会把控制端的会话循环卡住，输入就发晚了。
+        // 解码器出什么格式看平台：软件解码（Linux、Windows）出 NV12，看亮度平面；
+        // macOS 的硬件解码（VideoToolbox）直接出 RGB，看绿色分量。别的格式没有像素，
+        // 什么都认不出，测试会因为“字块没显示出来”失败（而不是悄悄过关）。
         let (w, h) = picture.size();
-        let (luma, _) = nv12.planes();
+        let lit = |x: u16, y: u16| -> Option<bool> {
+            let at = usize::from(y) * usize::from(w) + usize::from(x);
+            match picture {
+                Picture::Nv12(nv12) => Some(*nv12.planes().0.get(at)? > 0x60),
+                Picture::Rgb(rgb) => Some((*rgb.pixels().get(at)? >> 8) & 0xff > 0x60),
+                Picture::Described(_) | Picture::Presented { .. } => None,
+            }
+        };
         let mut seen = self.0.lock().unwrap();
         loop {
             // 第 seen.len() 格的中心（画面可能按比例缩小过）
@@ -131,7 +137,7 @@ impl ScreenSink for Watch {
                 (k * u32::from(GLYPH) + u32::from(GLYPH) / 2) * u32::from(w) / u32::from(SIZE.0);
             let y = (u32::from(TEXT_Y) + u32::from(GLYPH) / 2) * u32::from(h) / u32::from(SIZE.1);
             let (x, y) = (u16::try_from(x).unwrap(), u16::try_from(y).unwrap());
-            if x >= w || luma[usize::from(y) * usize::from(w) + usize::from(x)] > 0x60 {
+            if x >= w || y >= h || lit(x, y) != Some(false) {
                 break;
             }
             seen.push(Instant::now());
