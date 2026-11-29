@@ -45,6 +45,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
     DIB_RGB_COLORS, HMONITOR, MONITORINFO, SRCCOPY,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED};
 use windows::Win32::System::Threading::{
@@ -265,6 +266,41 @@ struct DxgiGrabber {
     compositor: Option<(Instant, u64, u64)>,
     /// 采集期间显示器保持亮着；读取器关掉时放开。
     _awake: DisplayAwake,
+    /// 采集期间系统定时器精度 1 ms；读取器关掉时放开。
+    _timer: FineTimer,
+}
+
+/// 采集期间把系统定时器精度调到 1 ms。
+///
+/// Windows 默认的定时器精度是 15.6 ms：条件变量等待、tokio 的定时器到点都按这个粒度醒。采集线程两帧之间等 16.7 ms
+/// 会变成 31 ms（每秒最多约 32 帧），会话按 60 Hz 节拍取画面也一样被拉长。Rust 的 `thread::sleep` 用的是高精度
+/// 等待定时器，不受影响，但条件变量和 tokio 受影响。Chrome 开始屏幕采集时就打开高精度定时器
+/// （`content/browser/media/capture/desktop_capture_device.cc` 的 `ScopedHighResolutionTimer`），我们照做。
+/// Windows 10 2004 起只影响本进程；Windows 11 上窗口看不见的进程默认不保证，所以同时关掉了“忽略定时器精度”的节能
+/// （见 `no_power_throttling`）。
+struct FineTimer(bool);
+
+impl FineTimer {
+    fn hold() -> Self {
+        // SAFETY: 没有指针参数；成功时必须配对 timeEndPeriod（见 Drop）。
+        let ok = unsafe { timeBeginPeriod(1) } == 0;
+        if !ok {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                log::warn!("采集：没能把系统定时器精度调到 1 ms，帧率可能被限在 30 帧左右")
+            });
+        }
+        Self(ok)
+    }
+}
+
+impl Drop for FineTimer {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: 和 hold 里成功的 timeBeginPeriod(1) 配对。
+            let _ = unsafe { timeEndPeriod(1) };
+        }
+    }
 }
 
 /// 多久读一次合成器（DWM）的计数。
@@ -389,6 +425,7 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
     crate::winsession::follow_input_desktop();
     no_power_throttling();
     let awake = DisplayAwake::hold();
+    let timer = FineTimer::hold();
     let list = outputs()?;
     let count = list.len();
     let o = list.into_iter().nth(opts.display).ok_or(E::NoDisplay {
@@ -454,6 +491,7 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         qpc_hz: qpc_hz(),
         compositor: None,
         _awake: awake,
+        _timer: timer,
     }))
 }
 
