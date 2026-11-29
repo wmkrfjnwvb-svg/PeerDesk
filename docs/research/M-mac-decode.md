@@ -125,7 +125,7 @@
 | 步 | 做什么 | 预期 | 状态 |
 |---|---|---|---|
 | 0 | 量：VideoToolbox 每会话一行（建会话耗时、是不是硬件、输出缓冲格式/IOSurface/行宽）、每 5 秒一行分段；界面每 5 秒一行；启动和开 NV12 显示时写 `GL_RENDERER` | 下一份真机日志能分清解码、转格式、读回、拷贝、界面转换、上传 | 本次提交 |
-| 1 | `420v` + IOSurface，回调只按行拷两个平面（4.7 MB，一遍），`gives_nv12` 为真，走已有的 `Nv12Renderer`（和 Windows 同一条路） | 去掉第 5–8、10–11 步，第 4 步不再转格式，第 12 步从每帧重分配 12.5 MB 变成更新 4.7 MB。估计解码 ms 降到 5–8 ms（硬件解码加一遍 4.7 MB 拷贝），界面线程每帧省约 10 ms。以实测为准 | 已实现，`PEERDESK_VT_NV12=1` 打开；macOS CI 和实机对比后改默认 |
+| 1 | `420v` + IOSurface，回调只按行拷两个平面（4.7 MB，一遍），`gives_nv12` 为真，走已有的 `Nv12Renderer`（和 Windows 同一条路） | 去掉第 5–8、10–11 步，第 4 步不再转格式，第 12 步从每帧重分配 12.5 MB 变成更新 4.7 MB。估计解码 ms 降到 5–8 ms（硬件解码加一遍 4.7 MB 拷贝），界面线程每帧省约 10 ms。以实测为准 | **已改成默认**（2026-11-29 实机：Intel Mac 硬件解码，解码每帧 22–40 → 6.8 ms，收到→解码完 31–58 → 10 ms，操作响应中位 213–393 → 131 ms，颜色正常）；`PEERDESK_VT_NV12=0` 退回 BGRA |
 | 2 | 零拷贝：IOSurface 直接当纹理（OpenGL 的 `CGLTexImageIOSurface2D` 矩形纹理，或界面换 Metal 用 `CVMetalTextureCache`），`Picture` 加一种持有 `CVPixelBuffer` 的画面 | 再省一遍拷贝和上传（估计 2–4 ms 和对应的内存带宽） | 第 1 步有数据后再定 |
 | 3 | 解码器说明显式写 `EnableHardwareAcceleratedVideoDecoder = true`（不用 Require：系统没硬件时还能软解，再不行才退 OpenH264） | 和苹果建议、Chromium 一致；如果日志显示没用上硬件，这是第一个要改的 | 看第 0 步日志 |
 | 4 | 异步解码（`kVTDecodeFrame_EnableAsynchronousDecompression`），解码和拷贝、显示重叠 | 第 1 步后如果硬件解码本身仍占几毫秒才值得 | 待定 |

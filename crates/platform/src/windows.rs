@@ -24,7 +24,7 @@ use peerdesk_core::input::InputEvent;
 use peerdesk_core::screen::Screen;
 use peerdesk_net::host::InputSink;
 use windows::core::Interface;
-use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT};
+use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -34,7 +34,6 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
@@ -262,8 +261,6 @@ struct DxgiGrabber {
     last_ask: Option<Instant>,
     /// 性能计数器每秒走多少（`LastPresentTime` 用它计时）；拿不到时为 0，不算“晚了多久”。
     qpc_hz: i64,
-    /// 上次读合成器计数的时间、刷新计数、合成计数（见 `read_compositor`）。
-    compositor: Option<(Instant, u64, u64)>,
     /// 采集期间显示器保持亮着；读取器关掉时放开。
     _awake: DisplayAwake,
     /// 采集期间系统定时器精度 1 ms；读取器关掉时放开。
@@ -302,9 +299,6 @@ impl Drop for FineTimer {
         }
     }
 }
-
-/// 多久读一次合成器（DWM）的计数。
-const COMPOSITOR_EVERY: Duration = Duration::from_millis(200);
 
 /// 采集期间让显示器保持亮着。
 ///
@@ -489,46 +483,12 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         counts: SysCounts::default(),
         last_ask: None,
         qpc_hz: qpc_hz(),
-        compositor: None,
         _awake: awake,
         _timer: timer,
     }))
 }
 
 impl DxgiGrabber {
-    /// 每隔 [`COMPOSITOR_EVERY`] 读一次合成器（DWM）的刷新计数和合成计数，把增量记进这一段的计数。
-    /// 合成器的合成次数和桌面复制交来的次数一对比，就分得清“程序没重画”和“我们拿晚了、漏拿了”。
-    fn read_compositor(&mut self) {
-        let now = Instant::now();
-        if self
-            .compositor
-            .is_some_and(|(at, _, _)| now.saturating_duration_since(at) < COMPOSITOR_EVERY)
-        {
-            return;
-        }
-        let mut info = DWM_TIMING_INFO {
-            cbSize: u32::try_from(size_of::<DWM_TIMING_INFO>()).unwrap_or(0),
-            ..DWM_TIMING_INFO::default()
-        };
-        // SAFETY: 输出参数指向局部变量、cbSize 已填；窗口句柄为空表示整个桌面（Windows 8.1 起只能为空）。
-        if unsafe { DwmGetCompositionTimingInfo(HWND(std::ptr::null_mut()), &mut info) }.is_err() {
-            return;
-        }
-        // 结构是紧凑排列的：先按值取出来再算
-        let (refresh, frame) = (info.cRefresh, info.cFrame);
-        if let Some((_, last_refresh, last_frame)) = self.compositor {
-            let c = &mut self.counts;
-            c.compositor_reads = c.compositor_reads.saturating_add(1);
-            c.refreshes = c
-                .refreshes
-                .saturating_add(refresh.saturating_sub(last_refresh));
-            c.composed_by_compositor = c
-                .composed_by_compositor
-                .saturating_add(frame.saturating_sub(last_frame));
-        }
-        self.compositor = Some((now, refresh, frame));
-    }
-
     fn staging(&mut self, w: u32, h: u32) -> Result<ID3D11Texture2D, PlatformError> {
         if let Some((t, sw, sh)) = &self.staging {
             if (*sw, *sh) == (w, h) {
@@ -826,7 +786,6 @@ impl Grabber for DxgiGrabber {
     }
 
     fn take_counts(&mut self) -> Option<SysCounts> {
-        self.read_compositor();
         Some(std::mem::take(&mut self.counts))
     }
 }

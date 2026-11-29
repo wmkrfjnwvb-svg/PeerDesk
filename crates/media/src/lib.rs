@@ -278,7 +278,7 @@ impl HardwareDecoder for vt::VtDecoder {
     fn decode(&mut self, data: &[u8]) -> Result<Option<(usize, usize, Vec<u32>)>, String> {
         vt::VtDecoder::decode(self, data)
     }
-    // 设成出 NV12 时（PEERDESK_VT_NV12=1，见 docs/research/M-mac-decode.md）走和 Windows 一样的显卡显示
+    // 出 NV12 时（默认；PEERDESK_VT_NV12=0 退回 BGRA，见 docs/research/M-mac-decode.md）走和 Windows 一样的显卡显示
     fn decode_nv12(&mut self, data: &[u8]) -> Result<Option<Nv12>, String> {
         vt::VtDecoder::decode_nv12(self, data)
     }

@@ -1441,9 +1441,13 @@ impl DecodeStats {
     }
 }
 
-/// `PEERDESK_VT_NV12=1`：解码器原样交 NV12（见 [`VtDecoder::with_output`]）。
+/// 默认要解码器原样交 NV12（见 [`VtDecoder::with_output`]）；`PEERDESK_VT_NV12=0` 退回让系统转 BGRA。
+///
+/// 2026-11-29 产品负责人的 Intel Mac 实测（硬件解码都是“是”，2240×1400，同一台 Windows 被控）：
+/// BGRA 解码每帧 22–40 ms，NV12 6.8 ms；“收到→解码完”从 31–58 ms 降到 10 ms，操作响应中位从 213–393 ms 降到 131 ms，
+/// 颜色正常。所以改成默认。
 fn wants_nv12(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| v == "1")
+    !value.is_some_and(|v| v == "0")
 }
 
 /// 一个硬件解码会话。
@@ -1470,7 +1474,7 @@ impl std::fmt::Debug for VtDecoder {
 unsafe impl Send for VtDecoder {}
 
 impl VtDecoder {
-    /// 新解码器；收到第一个关键帧时才建会话。输出格式看 `PEERDESK_VT_NV12`（默认 BGRA）。
+    /// 新解码器；收到第一个关键帧时才建会话。输出格式看 `PEERDESK_VT_NV12`（默认 NV12，设成 0 时 BGRA）。
     #[must_use]
     pub fn new() -> Self {
         Self::with_output(wants_nv12(std::env::var_os("PEERDESK_VT_NV12").as_deref()))
