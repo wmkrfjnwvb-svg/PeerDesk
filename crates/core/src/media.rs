@@ -235,6 +235,11 @@ pub struct SenderConfig {
     pub policy: ContentPolicy,
 }
 
+/// 一帧在接收端从首个分片到收齐允许的时间，也是发送端判定丢失的基准（微秒）。产品（`peerdesk-net`）和仿真（`peerdesk-e2e`）
+/// 共用这一个值（2026-11-29：仿真原来用 250 ms、产品是 100 ms，量尺和产品对不上，统一到产品的值）。
+/// 已知问题：固定值比跨洋的一个往返短，重传赶不上（`docs/research/Q-redesign/a3-plan.md` 第 15 节），B 阶段改成跟着往返走。
+pub const FRAME_DEADLINE_US: u64 = 100_000;
+
 impl Default for SenderConfig {
     fn default() -> Self {
         Self {
@@ -243,8 +248,7 @@ impl Default for SenderConfig {
             min_bps: 100_000,
             max_bps: ContentPolicy::OFFICE.max_bps,
             profile: Profile::STABLE,
-            // 要留够时间给丢失的分片重传一次（大约一个往返）。
-            deadline_us: 250_000,
+            deadline_us: FRAME_DEADLINE_US,
             max_payload: MAX_DATAGRAM - HEADER_LEN,
             estimator: EstimatorKind::PRODUCT,
             policy: ContentPolicy::OFFICE,
