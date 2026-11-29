@@ -45,6 +45,10 @@ pub struct ScalePolicy {
     /// 最近一个关键帧从发出到确认的实测速度（比特每秒）：链路真实能送多快（码率估计在会话开始时
     /// 还是起始值，真实 400 kbps 的链路上会按 4 Mbps 算、过早升回原尺寸）。
     delivered_bps: Option<u64>,
+    /// 最近一个够大的帧（关键帧，或者不比最近关键帧小的普通帧）送达的实测速度：只给画面停下以后升分辨率用
+    /// （[`Self::on_idle`]）。画面在动时升（[`Self::decide`]）仍只按关键帧测的 `delivered_bps`：
+    /// 两种都用最近值的版本在窄带上过早升了，144 次配对冻结 +0.5 ± 0.2（ms-02683 29 → 62）。
+    recent_bps: Option<u64>,
     since: Option<Time>,
     /// 画面上一次变化的时间（不是编帧的时间：窄带宽上画面在变时也会因为在途上限、降帧率而一阵子不编帧）。
     last_change: Option<Time>,
@@ -66,6 +70,7 @@ impl ScalePolicy {
             permille: START_PERMILLE,
             last_key: None,
             delivered_bps: None,
+            recent_bps: None,
             since: None,
             last_change: None,
             held: false,
@@ -79,6 +84,7 @@ impl ScalePolicy {
             permille: FULL_PERMILLE,
             last_key: None,
             delivered_bps: None,
+            recent_bps: None,
             since: None,
             last_change: None,
             held: false,
@@ -95,17 +101,19 @@ impl ScalePolicy {
     pub fn on_keyframe(&mut self, permille: u16, bytes: u64) {
         self.last_key = Some((permille, bytes));
         self.delivered_bps = None;
+        self.recent_bps = None;
     }
 
     /// 最近一个关键帧送到了，从发出到确认用了 `took_us`。
     pub fn on_key_delivered(&mut self, took_us: u64) {
         if let Some((_, bytes)) = self.last_key {
             self.delivered_bps = Some(bytes.saturating_mul(8_000_000) / took_us.max(1));
+            self.recent_bps = self.delivered_bps;
         }
     }
 
     /// 一个普通帧送到了：`bytes` 字节、从发出到确认用了 `took_us`。不比最近的关键帧小的帧和关键帧是同一种测量
-    /// （大帧从发出到确认，含往返），用最近的一次替换：否则实测送达速度只在关键帧上测，会话开头那个关键帧测出的值
+    /// （大帧从发出到确认，含往返），记进 `recent_bps`（只给停下以后升分辨率用）：否则实测送达速度只在关键帧上测，会话开头那个关键帧测出的值
     /// 一直留着（码率从 1 Mbps 涨到 8 Mbps 以后还按 186 kbps 推算原尺寸关键帧，停顿时永远升不回原尺寸，2026-11-29
     /// `docs/research/data/repro-5g-jitter/`）。链路变差时新测的值也更低，照样替换。
     pub fn on_frame_delivered(&mut self, bytes: u64, took_us: u64) {
@@ -113,7 +121,7 @@ impl ScalePolicy {
             .last_key
             .is_some_and(|(_, key_bytes)| bytes >= key_bytes)
         {
-            self.delivered_bps = Some(bytes.saturating_mul(8_000_000) / took_us.max(1));
+            self.recent_bps = Some(bytes.saturating_mul(8_000_000) / took_us.max(1));
         }
     }
 
@@ -123,7 +131,7 @@ impl ScalePolicy {
         self.since.get_or_insert(now);
         if !self.held
             && self
-                .full_transfer_us(rate_bps, key_pending)
+                .full_transfer_us(rate_bps, key_pending, self.delivered_bps)
                 .is_some_and(|t| t <= UP_WITHIN_US)
         {
             self.permille = FULL_PERMILLE;
@@ -148,7 +156,7 @@ impl ScalePolicy {
         };
         if still.is_some_and(|t| t >= IDLE_AFTER_US)
             && self
-                .full_transfer_us(rate_bps, key_pending)
+                .full_transfer_us(rate_bps, key_pending, self.recent_bps)
                 .is_some_and(|t| t <= within)
         {
             self.permille = FULL_PERMILLE;
@@ -170,8 +178,8 @@ impl ScalePolicy {
     ) -> (Option<u64>, Option<u64>, Option<u64>, u16) {
         (
             self.last_change.map(|t| now.since(t)),
-            self.full_transfer_us(rate_bps, key_pending),
-            self.delivered_bps,
+            self.full_transfer_us(rate_bps, key_pending, self.recent_bps),
+            self.recent_bps,
             self.last_key.map_or(0, |k| k.0),
         )
     }
@@ -191,13 +199,18 @@ impl ScalePolicy {
     }
 
     /// 推算按原尺寸出关键帧要传多久（微秒）。已经是原尺寸、有关键帧没送到、还没有这个比例的关键帧时为 `None`。
-    fn full_transfer_us(&self, rate_bps: u64, key_pending: bool) -> Option<u64> {
+    fn full_transfer_us(
+        &self,
+        rate_bps: u64,
+        key_pending: bool,
+        delivered_bps: Option<u64>,
+    ) -> Option<u64> {
         if self.permille >= FULL_PERMILLE || key_pending {
             return None;
         }
         let (at, bytes) = self.last_key.filter(|(p, _)| *p == self.permille)?;
         // 要等这个比例的关键帧送到、测出链路实际多快
-        let delivered = self.delivered_bps?;
+        let delivered = delivered_bps?;
         // 关键帧大小大致和面积成正比：比例的平方
         let at = u64::from(at.max(1));
         let full_bytes = bytes.saturating_mul(1_000_000) / (at * at);
