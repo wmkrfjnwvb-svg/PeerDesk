@@ -601,6 +601,10 @@ pub struct MediaSender {
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
     alr: Alr,
     net_limited: Option<(Time, NetCause)>,
+    /// 诊断：这段时间里各个网络受限原因记了几次（`take_cause_counts` 取走）。
+    cause_counts: BTreeMap<&'static str, u32>,
+    /// 诊断：上一次写升分辨率输入的时刻。
+    idle_note_at: Option<Time>,
     /// 对端的反馈里探测结果带组号（见 [`Self::set_probe_ids`]）；运行中探测的状态机；会话开始的时刻；
     /// 静止探测发出的时刻；节奏器里上一帧是不是还没发完（最近一次 [`Self::frame_gate`] 时）。
     probe_ids: bool,
@@ -679,6 +683,8 @@ impl MediaSender {
             history: SendHistory::new(),
             alr: Alr::new(cfg.start_bps),
             net_limited: None,
+            cause_counts: BTreeMap::new(),
+            idle_note_at: None,
             probe_ids: false,
             run_probe: RunProbe::Idle,
             started: None,
@@ -1263,6 +1269,7 @@ impl MediaSender {
 
     /// 记一次网络受限的原因，马上告诉估计器（应用受限进慢出快，不等下一份反馈）。
     fn net_event(&mut self, now: Time, cause: NetCause) {
+        *self.cause_counts.entry(cause.name()).or_insert(0) += 1;
         self.net_limited = Some((now, cause));
         // 有东西要发、被网络挡住的那几种原因单独记时间（见 `observe` 里的 `backlog`）
         if matches!(
@@ -1803,6 +1810,18 @@ impl MediaSender {
         self.unacked.iter().map(|(_, _, bytes)| *bytes).sum()
     }
 
+    /// 诊断：取走这段时间里各个网络受限原因记的次数（“原因 次数”，逗号隔开）。
+    pub fn take_cause_counts(&mut self) -> String {
+        let out = self
+            .cause_counts
+            .iter()
+            .map(|(k, v)| format!("{k} {v}"))
+            .collect::<Vec<_>>()
+            .join("，");
+        self.cause_counts.clear();
+        out
+    }
+
     /// 取走这段时间里各个模块的决定和原因（码率、帧率、编码分辨率、网络画像），诊断日志用。
     pub fn take_events(&mut self) -> Vec<String> {
         let mut out = std::mem::take(&mut self.events);
@@ -1947,6 +1966,23 @@ impl MediaSender {
         self.adapt_profile(feedback.loss_permille);
         // 画面停下了：半分辨率时在后台送原尺寸的关键帧（补清晰）
         let key_pending = self.key_pending();
+        if self.scale.permille() < crate::scale::FULL_PERMILLE
+            && self.idle_note_at.is_none_or(|t| now.since(t) >= 1_000_000)
+        {
+            let (still, full, delivered, key_permille) =
+                self.scale
+                    .idle_inputs(now, self.rate.rate_bps(), key_pending);
+            if still.is_some_and(|t| t >= crate::scale::IDLE_AFTER_US) {
+                self.idle_note_at = Some(now);
+                self.event(format!(
+                    "诊断 升分辨率的输入：停了 {:?} ms，原尺寸关键帧推算 {:?} ms，实测送达 {:?} kbps，最近关键帧按 {key_permille}‰ 编，关键帧没确认 {key_pending}，码率 {} kbps",
+                    still.map(|t| t / 1000),
+                    full.map(|t| t / 1000),
+                    delivered.map(|b| b / 1000),
+                    self.rate.rate_bps() / 1000
+                ));
+            }
+        }
         if self.scale.on_idle(now, self.rate.rate_bps(), key_pending) {
             self.scale_up = true;
             self.event("编码分辨率升回原尺寸：画面停下了，后台送原尺寸关键帧".to_owned());

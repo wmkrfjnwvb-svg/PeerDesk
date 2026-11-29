@@ -699,6 +699,10 @@ impl<'a> Pair<'a> {
                     self.gate.2
                 ));
                 self.gate = (0, 0, 0);
+                self.trace.push(format!(
+                    "           这一秒的网络受限原因：{}",
+                    self.tx.take_cause_counts()
+                ));
                 let st = self.tx.stats();
                 self.trace.push(format!(
                     "           发送端累计：帧 {}，关键帧 {}，判丢 {}，重传 {}（重传请求 {}，没到时间跳过 {}，原包没发 {}，超额没发 {}）",

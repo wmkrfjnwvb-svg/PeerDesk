@@ -146,6 +146,23 @@ impl ScalePolicy {
         false
     }
 
+    /// 诊断：`on_idle` 判定用的输入（停了多久、推算的原尺寸关键帧传输时间、按停的长短用哪个时限，单位微秒；
+    /// 实测送达速度比特每秒）。
+    #[must_use]
+    pub fn idle_inputs(
+        &self,
+        now: Time,
+        rate_bps: u64,
+        key_pending: bool,
+    ) -> (Option<u64>, Option<u64>, Option<u64>, u16) {
+        (
+            self.last_change.map(|t| now.since(t)),
+            self.full_transfer_us(rate_bps, key_pending),
+            self.delivered_bps,
+            self.last_key.map_or(0, |k| k.0),
+        )
+    }
+
     /// 最后手段：帧率已经降到最低、画面还是装不进预算，原尺寸降到 [`START_PERMILLE`]（CLAUDE.md：
     /// 降级顺序画质 → 帧率 → 分辨率，降分辨率是最后手段、先接后断——接收端一直显示旧画面，
     /// 新尺寸的关键帧到了才换）。画面停下后由 [`Self::on_idle`] 升回原尺寸、补清晰。
