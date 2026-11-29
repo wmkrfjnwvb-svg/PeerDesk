@@ -115,7 +115,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Inter、Noto Sans SC（思源黑体）、Noto Emoji（界面字体，打进客户端）
+## Inter、Noto Sans SC（思源黑体）、Noto Emoji、JetBrains Mono（界面和终端的字体，打进客户端）
 
 客户端自带界面字体的子集（`crates/client/assets/fonts/`，由 `scripts/build-fonts.py` 生成），
 都以 SIL Open Font License 1.1 授权。子集是修改版，仍以 OFL 1.1 授权；没有使用保留字体名
@@ -133,6 +133,10 @@ SOFTWARE.
 - Noto Emoji（单色表情符号，来自 Rust crate `epaint_default_fonts` 0.32，未修改）
   来源：https://github.com/googlefonts/noto-emoji
   Copyright 2013 Google Inc. All Rights Reserved.
+- JetBrains Mono 2.304（终端的等宽字体，Regular、Bold；字符全部保留，去掉了字形替换、定位表和微调指令，
+  没有使用保留字体名：JetBrains Mono 没有声明保留名）
+  来源：https://github.com/JetBrains/JetBrainsMono
+  Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
 
 许可证全文：
 

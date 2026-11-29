@@ -7,7 +7,11 @@
 //!
 //! egui 没有字重的概念，每个字重是一个字体族：正文是 `Proportional`，中等和半粗是具名的字体族。
 //! 中文的中等、半粗字重只带界面文案里出现的字（标题和按钮的文字都来自文案），其余的字退回常规字重。
-//! 没有单独的等宽字体：Inter 的数字已经换成等宽数字，`Monospace` 和正文用同一组字体。
+//! 界面没有单独的等宽字体：Inter 的数字已经换成等宽数字，`Monospace` 和正文用同一组字体。
+//!
+//! 终端用自己的两个字体族（`term`、`term-bold`）：JetBrains Mono（常规、粗体，OFL），后面紧跟系统的中文字体
+//! （终端输出里什么字都有，打进程序的思源黑体只是界面文案的子集，所以系统字体排在它前面，
+//! 中文整段用同一个字体，不会一半一半），再后面才是打进程序的中文、表情、图标。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,9 +33,15 @@ const CJK_SEMIBOLD: &str = "noto-sans-sc-semibold";
 const ICONS: &str = "phosphor";
 const EMOJI: &str = "noto-emoji";
 const SYSTEM_CJK: &str = "system-cjk";
+const MONO_REGULAR: &str = "jetbrains-mono-regular";
+const MONO_BOLD: &str = "jetbrains-mono-bold";
+/// 终端的字体族（常规、粗体）。
+pub const TERM: &str = "term";
+/// 终端粗体的字体族。
+pub const TERM_BOLD: &str = "term-bold";
 
 /// 打进程序的字体（名字、文件内容）。
-const EMBEDDED: [(&str, &[u8]); 8] = [
+const EMBEDDED: [(&str, &[u8]); 10] = [
     (
         INTER_REGULAR,
         include_bytes!("../../assets/fonts/inter-regular.otf"),
@@ -62,15 +72,32 @@ const EMBEDDED: [(&str, &[u8]); 8] = [
     ),
     // 表情符号（文件名、设备名里可能有）：沿用 egui 自带的单色 Noto Emoji
     (EMOJI, epaint_default_fonts::NOTO_EMOJI_REGULAR),
+    // 终端的等宽字体（JetBrains Mono 2.304，去掉了 egui 用不上的字形替换和微调指令）
+    (
+        MONO_REGULAR,
+        include_bytes!("../../assets/fonts/jetbrains-mono-regular.ttf"),
+    ),
+    (
+        MONO_BOLD,
+        include_bytes!("../../assets/fonts/jetbrains-mono-bold.ttf"),
+    ),
 ];
 
 /// egui 给自带的 Noto Emoji 用的缩放：不缩小的话表情比文字大一圈。
 const EMOJI_SCALE: f32 = 0.81;
 
 /// 每个字体族按顺序用哪些字体：前面的字体里没有的字，依次到后面的字体里找。
-fn families() -> [(FontFamily, Vec<&'static str>); 4] {
+fn families() -> [(FontFamily, Vec<&'static str>); 6] {
     let regular = vec![INTER_REGULAR, CJK_REGULAR, ICONS, EMOJI];
     [
+        (
+            FontFamily::Name(TERM.into()),
+            vec![MONO_REGULAR, CJK_REGULAR, EMOJI, ICONS],
+        ),
+        (
+            FontFamily::Name(TERM_BOLD.into()),
+            vec![MONO_BOLD, CJK_REGULAR, EMOJI, ICONS],
+        ),
         (FontFamily::Proportional, regular.clone()),
         (FontFamily::Monospace, regular),
         (
@@ -164,13 +191,19 @@ pub fn load_first(
     })
 }
 
-/// 把系统字体加到每个字体族的最后，作为兜底：打进程序的字体里没有的字才用它。
+/// 把系统字体加到界面字体族的最后，作为兜底：打进程序的字体里没有的字才用它。
+/// 终端的字体族里放在等宽字体后面（见模块说明）。
 pub fn install(defs: &mut FontDefinitions, found: &Candidate, bytes: Vec<u8>) {
     let mut data = FontData::from_owned(bytes);
     data.index = found.index;
     let _ = defs.font_data.insert(SYSTEM_CJK.to_owned(), Arc::new(data));
-    for names in defs.families.values_mut() {
-        names.push(SYSTEM_CJK.to_owned());
+    for (family, names) in &mut defs.families {
+        let terminal = matches!(family, FontFamily::Name(n) if &**n == TERM || &**n == TERM_BOLD);
+        if terminal {
+            names.insert(1.min(names.len()), SYSTEM_CJK.to_owned());
+        } else {
+            names.push(SYSTEM_CJK.to_owned());
+        }
     }
 }
 
@@ -318,15 +351,42 @@ mod tests {
         let (defs, installed) = definitions_from(Some((candidate("/x.ttc", 2), vec![0; 4])));
         assert_eq!(installed.system_cjk, Some(PathBuf::from("/x.ttc")));
         assert_eq!(defs.font_data[SYSTEM_CJK].index, 2);
-        assert_eq!(defs.families.len(), 4);
-        for names in defs.families.values() {
-            assert_eq!(names.last().unwrap(), SYSTEM_CJK);
+        assert_eq!(defs.families.len(), 6);
+        for (family, names) in &defs.families {
+            if is_terminal(family) {
+                // 终端：等宽字体之后马上是系统中文字体
+                assert_eq!(names[1], SYSTEM_CJK, "{family:?}");
+            } else {
+                assert_eq!(names.last().unwrap(), SYSTEM_CJK);
+            }
         }
         // 没找到系统字体：打进程序的字体照常可用，结果里说明没有兜底
         let (defs, installed) = definitions_from(None);
         assert!(installed.system_cjk.is_none() && !defs.font_data.contains_key(SYSTEM_CJK));
-        for names in defs.families.values() {
-            assert_eq!(names.last().unwrap(), EMOJI);
+        for (family, names) in &defs.families {
+            let last = if is_terminal(family) { ICONS } else { EMOJI };
+            assert_eq!(names.last().unwrap(), last);
+        }
+    }
+
+    fn is_terminal(family: &FontFamily) -> bool {
+        matches!(family, FontFamily::Name(n) if &**n == TERM || &**n == TERM_BOLD)
+    }
+
+    /// 终端字体：等宽、两个字重一样宽，画线字符、Powerline 符号都在里面。
+    #[test]
+    fn terminal_fonts_are_monospaced() {
+        let (defs, _) = definitions_from(None);
+        for (family, mono) in [(TERM, MONO_REGULAR), (TERM_BOLD, MONO_BOLD)] {
+            let names = &defs.families[&FontFamily::Name(family.into())];
+            assert_eq!(names[0], mono);
+            let font = FontRef::try_from_slice(&defs.font_data[mono].font).unwrap();
+            let scaled = font.as_scaled(MEASURE_PX);
+            let width = |c: char| scaled.h_advance(font.glyph_id(c));
+            for c in ['i', 'M', 'W', '0', '─', '│', '\u{E0B0}', '@'] {
+                assert!((width(c) - width('M')).abs() < 1e-3, "{family} {c}");
+                assert!(has_glyph(&defs.font_data[mono], c), "{family} {c}");
+            }
         }
     }
 

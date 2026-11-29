@@ -34,6 +34,8 @@ pub struct Outcome {
     pub peer: (PeerOs, String),
     /// 点了助手上的“文件”：打开文件管理并选中这个会话。
     pub open_files: bool,
+    /// 点了工具条上的“终端”：打开这台设备的终端。
+    pub open_terminal: bool,
 }
 
 /// 一个观看窗口。
@@ -151,6 +153,7 @@ impl Viewer {
             established: false,
             peer: (PeerOs::Unknown, String::new()),
             open_files: false,
+            open_terminal: false,
         };
         for event in self.handle.poll() {
             if let super::session::ViewEvent::Clipboard(note) = &event {
@@ -396,6 +399,19 @@ impl Viewer {
                             .clicked()
                         {
                             outcome.open_files = true;
+                        }
+                        // 终端（走同一条连接；对方没打开终端权限时，终端窗口里说原因和办法）
+                        if toolbar_toggle(
+                            ui,
+                            &p,
+                            icon::TERMINAL_WINDOW,
+                            s.row_terminal,
+                            false,
+                            files_ok,
+                        )
+                        .clicked()
+                        {
+                            outcome.open_terminal = true;
                         }
                         ui.separator();
                         let (label, glyph) = if self.phase.is_ended() {

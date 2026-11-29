@@ -12,17 +12,19 @@
 //! - 回复（设备属性、光标位置、颜色查询）只由主机侧的仿真器给，写回 PTY。
 //!
 //! 控制端（[`open`]、[`attach`]、[`list`]）：返回 [`TermSession`]：一个输入句柄和一个事件通道。
-//! 收到的字节每 64 KB 或每 50 毫秒确认一次（`Ack`），主机据此算积压。
+//! 确认（`Ack`）由应用发（[`TermInput::ack`]）：意思是“我已经处理（解析进仿真器）到这里了”。
+//! 主机据此算积压；应用处理得慢，积压就涨，到上限主机就跳到最新屏幕。以前在这里收到就确认，
+//! 收到但还没解析的最多能攒 256 条（约 16 MB），Ctrl+C 之后屏幕要先把这些放完（实测约 1.5–1.9 秒）。
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use peerdesk_term::engine::{Effect, Engine, Session};
-use peerdesk_term::proto::{CellSize, Deframer, SessionInfo, TermMsg, Theme};
+use peerdesk_term::proto::{CellSize, Deframer, RefuseCode, SessionInfo, TermMsg, Theme};
 use peerdesk_term::pty::{default_shell_spec, Dims, Pty, PtyWriter};
 use peerdesk_term::session::SessionTable;
 use peerdesk_term::shell::{ShellSpec, SERVICE_MODE_REFUSAL};
@@ -34,16 +36,12 @@ use crate::{Link, NetError};
 
 /// 没有终端权限时的拒绝原因：写清楚去哪里打开。
 pub const NOT_ALLOWED: &str =
-    "被控端没有允许终端。请在被控端的“设置 → 权限”里打开“终端”，然后重新连接";
+    "被控端没有允许终端。请在被控端的“设置 → 远程终端”里打开“允许远程终端”，然后重试";
 /// 被控端没有启用终端功能。
 pub const NOT_INSTALLED: &str = "这台电脑上的被控端没有启用终端功能，请升级被控端程序";
 /// 终端权限被关掉时，对已经在用的流说的话。
 pub const REVOKED: &str = "被控端关闭了终端权限，会话已结束";
 
-/// 控制端每收到这么多字节就确认一次。
-const ACK_BYTES: u64 = 64 * 1024;
-/// 控制端有新数据时最多隔这么久确认一次。
-const ACK_INTERVAL: Duration = Duration::from_millis(50);
 /// 主机定时器间隔。
 const TICK: Duration = Duration::from_millis(50);
 
@@ -129,6 +127,24 @@ pub struct TermHost {
     cfg: TermConfig,
     sessions: Mutex<HashMap<u32, mpsc::UnboundedSender<Cmd>>>,
     next_attach: AtomicU64,
+    /// 现在接着的终端流有几条（被控端界面据此提示“对方正在用终端”）。
+    attached: AtomicUsize,
+}
+
+/// 一条流是会话当前的接入者：活着时计数加一，不再是（脱离、被顶掉、会话结束、权限收回）时减一。
+struct AttachedGuard(Arc<TermHost>);
+
+impl AttachedGuard {
+    fn new(host: &Arc<TermHost>) -> Self {
+        host.attached.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(host))
+    }
+}
+
+impl Drop for AttachedGuard {
+    fn drop(&mut self) {
+        self.0.attached.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 static INSTALLED: OnceLock<Mutex<Option<Arc<TermHost>>>> = OnceLock::new();
@@ -161,7 +177,14 @@ impl TermHost {
             cfg,
             sessions: Mutex::new(HashMap::new()),
             next_attach: AtomicU64::new(1),
+            attached: AtomicUsize::new(0),
         })
+    }
+
+    /// 现在有几条终端流接着会话（有人正在看、能输入）。被控端的界面用它提示“对方正在用终端”。
+    #[must_use]
+    pub fn attached(&self) -> usize {
+        self.attached.load(Ordering::SeqCst)
     }
 
     /// 终端权限现在是否打开。
@@ -389,7 +412,7 @@ impl TermHost {
         rows: u16,
         cell: CellSize,
         theme: Theme,
-    ) -> Result<(u32, String), String> {
+    ) -> Result<(u32, String), (RefuseCode, String)> {
         let spec = self.cfg.shell.clone().unwrap_or_else(default_shell_spec);
         let dims = Dims {
             cols,
@@ -403,7 +426,10 @@ impl TermHost {
                 .table
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            table.open(unix_ms()).map_err(|e| e.message())?.id
+            table
+                .open(unix_ms())
+                .map_err(|e| (e.code(), e.message()))?
+                .id
         };
         let spawned: Result<(Pty, Box<dyn Read + Send>, PtyWriter), String> =
             Pty::spawn(&spec, dims).map_err(|e| {
@@ -421,7 +447,7 @@ impl TermHost {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .close(id);
-                return Err(reason);
+                return Err((RefuseCode::ShellFailed, reason));
             }
         };
         // 读线程：有界通道，主机处理不过来时才会拖慢 shell。
@@ -500,10 +526,11 @@ async fn write_msg(send: &mut SendStream, msg: &TermMsg) -> Result<(), NetError>
     send.write_all(&msg.frame()?).await.map_err(closed)
 }
 
-async fn refuse(mut send: SendStream, reason: &str) -> Result<(), NetError> {
+async fn refuse(mut send: SendStream, code: RefuseCode, reason: &str) -> Result<(), NetError> {
     let _ = write_msg(
         &mut send,
         &TermMsg::Refused {
+            code,
             reason: reason.into(),
         },
     )
@@ -523,7 +550,7 @@ pub async fn serve(
     device: &str,
 ) -> Result<(), NetError> {
     let Some(host) = installed() else {
-        return refuse(send, NOT_INSTALLED).await;
+        return refuse(send, RefuseCode::Unavailable, NOT_INSTALLED).await;
     };
     serve_on(&host, send, recv, allowed, device).await
 }
@@ -538,7 +565,7 @@ pub async fn serve_on(
 ) -> Result<(), NetError> {
     if !allowed || !host.enabled() {
         host.shared.audit(device, "拒绝（没有终端权限）", None);
-        return refuse(send, NOT_ALLOWED).await;
+        return refuse(send, RefuseCode::NoPermission, NOT_ALLOWED).await;
     }
     let mut deframer = Deframer::new();
     let mut first = read_msgs(&mut recv, &mut deframer).await?.into_iter();
@@ -557,14 +584,14 @@ pub async fn serve_on(
         }) => {
             if host.cfg.service_mode {
                 host.shared.audit(device, "拒绝（服务模式）", None);
-                return refuse(send, SERVICE_MODE_REFUSAL).await;
+                return refuse(send, RefuseCode::ServiceMode, SERVICE_MODE_REFUSAL).await;
             }
             match host.spawn_session(cols, rows, cell, theme) {
                 Ok((id, shell)) => {
                     host.shared.audit(device, "打开", Some(id));
                     (id, cols, rows, cell, theme, Some(0), Some(shell))
                 }
-                Err(reason) => return refuse(send, &reason).await,
+                Err((code, reason)) => return refuse(send, code, &reason).await,
             }
         }
         Some(TermMsg::Attach {
@@ -578,8 +605,18 @@ pub async fn serve_on(
             host.shared.audit(device, "接入", Some(id));
             (id, cols, rows, cell, theme, have, None)
         }
-        _ => return refuse(send, "第一条消息必须是 Open、Attach 或 List").await,
+        _ => {
+            return refuse(
+                send,
+                RefuseCode::Other,
+                "第一条消息必须是 Open、Attach 或 List",
+            )
+            .await
+        }
     };
+    // 这条流从这里起算接入者（写任务结束时计数减一）。要在发 `Opened` 之前加：控制端看到 `Opened`
+    // 时被控端的“对方正在用终端”必须已经亮了。会话不存在时随着返回撤销。
+    let attached = AttachedGuard::new(host);
     if let Some(shell) = opened {
         let opened = TermMsg::Opened {
             id,
@@ -604,8 +641,8 @@ pub async fn serve_on(
         .session_tx(id)
         .filter(|c| c.send(Cmd::Attach(Box::new(attach))).is_ok())
     else {
-        let reason = peerdesk_term::session::SessionError::NoSuchSession(id).message();
-        return refuse(send, &reason).await;
+        let err = peerdesk_term::session::SessionError::NoSuchSession(id);
+        return refuse(send, err.code(), &err.message()).await;
     };
     // 写任务：演员发来的消息依次写进流；演员丢掉发送端（被顶掉、会话结束）就结束这条流。
     // 写失败说明对端已经走了，读那一头很快会发现并脱离，这里只管把队列排空。
@@ -613,6 +650,7 @@ pub async fn serve_on(
         while let Some(msg) = rx.recv().await {
             let _ = write_msg(&mut send, &msg).await;
         }
+        drop(attached);
         let _ = send.finish();
         // 给对端一点时间读完再整体关闭。
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -715,8 +753,13 @@ pub enum TermEvent {
         /// 退出码。
         code: i32,
     },
-    /// 被控端拒绝或结束，原因里写了怎么办。
-    Refused(String),
+    /// 被控端拒绝或结束：种类（界面按它说话）和原文（写了怎么办）。
+    Refused {
+        /// 种类。
+        code: RefuseCode,
+        /// 原文。
+        reason: String,
+    },
     /// 流结束了（网络断开、被顶掉等）。会话在被控端还活着，可以用 [`attach`] 重新接入。
     Closed(String),
 }
@@ -751,6 +794,12 @@ impl TermInput {
     pub fn close(&self) {
         let _ = self.tx.send(TermMsg::Close);
     }
+
+    /// 确认：已经处理（解析进仿真器）到第 `at` 个字节（下一个想要的）。处理完一批就调用，
+    /// 比如界面每帧解析完调用一次；不确认，主机就认为控制端跟不上，跳到最新屏幕。
+    pub fn ack(&self, at: u64) {
+        let _ = self.tx.send(TermMsg::Ack { at });
+    }
 }
 
 /// 控制端的一个终端会话。
@@ -773,11 +822,10 @@ async fn start(link: &Link, first: TermMsg) -> Result<(SendStream, RecvStream), 
 
 fn spawn_client(send: SendStream, recv: RecvStream) -> TermSession {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TermMsg>();
-    // 有界：应用处理得慢时读任务就停在这里（QUIC 的流控把压力传回主机），
-    // 确认也只在事件交给应用之后才发，主机算出来的积压才是真的。
+    // 有界：应用取得慢时读任务就停在这里。积压不靠它：确认由应用处理完才发（见模块说明），
+    // 主机在途的字节不超过它的积压上限。
     let (ev_tx, ev_rx) = mpsc::channel::<TermEvent>(256);
     // 写：命令和确认。
-    let out_tx = cmd_tx.clone();
     tokio::spawn(async move {
         let mut send = send;
         while let Some(msg) = cmd_rx.recv().await {
@@ -787,53 +835,24 @@ fn spawn_client(send: SendStream, recv: RecvStream) -> TermSession {
         }
         let _ = send.finish();
     });
-    // 读：事件，并按 64 KB / 50 毫秒确认收到的位置。
+    // 读：事件。
     tokio::spawn(async move {
         let mut recv = recv;
         let mut deframer = Deframer::new();
         let mut buf = vec![0u8; 64 * 1024];
-        let mut next = 0u64;
-        let mut acked = 0u64;
-        let mut tick = tokio::time::interval(ACK_INTERVAL);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let reason = loop {
-            tokio::select! {
-                read = recv.read(&mut buf) => {
-                    let n = match read {
-                        Ok(Some(n)) => n,
-                        Ok(None) => break "流结束".to_owned(),
-                        Err(e) => break e.to_string(),
-                    };
-                    let msgs = match deframer.push(buf.get(..n).unwrap_or_default()) {
-                        Ok(m) => m,
-                        Err(e) => break e.to_string(),
-                    };
-                    for msg in msgs {
-                        let Some(ev) = to_event(msg) else { continue };
-                        match &ev {
-                            TermEvent::Snapshot { at, .. } => next = *at,
-                            TermEvent::Output { at, bytes } => {
-                                next = at.saturating_add(u64::try_from(bytes.len()).unwrap_or(0));
-                            }
-                            TermEvent::Opened { .. }
-                            | TermEvent::Exit { .. }
-                            | TermEvent::Refused(_)
-                            | TermEvent::Closed(_) => {}
-                        }
-                        if ev_tx.send(ev).await.is_err() {
-                            return;
-                        }
-                    }
-                    if next.saturating_sub(acked) >= ACK_BYTES {
-                        acked = next;
-                        let _ = out_tx.send(TermMsg::Ack { at: next });
-                    }
-                }
-                _ = tick.tick() => {
-                    if next > acked {
-                        acked = next;
-                        let _ = out_tx.send(TermMsg::Ack { at: next });
-                    }
+            let n = match recv.read(&mut buf).await {
+                Ok(Some(n)) => n,
+                Ok(None) => break "流结束".to_owned(),
+                Err(e) => break e.to_string(),
+            };
+            let msgs = match deframer.push(buf.get(..n).unwrap_or_default()) {
+                Ok(m) => m,
+                Err(e) => break e.to_string(),
+            };
+            for ev in msgs.into_iter().filter_map(to_event) {
+                if ev_tx.send(ev).await.is_err() {
+                    return;
                 }
             }
         };
@@ -860,7 +879,7 @@ fn to_event(msg: TermMsg) -> Option<TermEvent> {
         }),
         TermMsg::Output { at, bytes } => Some(TermEvent::Output { at, bytes }),
         TermMsg::Exit { code } => Some(TermEvent::Exit { code }),
-        TermMsg::Refused { reason } => Some(TermEvent::Refused(reason)),
+        TermMsg::Refused { code, reason } => Some(TermEvent::Refused { code, reason }),
         TermMsg::Open { .. }
         | TermMsg::Attach { .. }
         | TermMsg::List
@@ -873,16 +892,45 @@ fn to_event(msg: TermMsg) -> Option<TermEvent> {
     }
 }
 
-/// `List` 的回复：会话列表；被拒绝时返回原因。
-fn sessions_reply(msgs: Vec<TermMsg>) -> Result<Vec<SessionInfo>, NetError> {
+/// 列会话失败的原因。
+#[derive(Debug)]
+pub enum ListError {
+    /// 被控端拒绝（种类和原文）。
+    Refused {
+        /// 种类。
+        code: RefuseCode,
+        /// 原文。
+        reason: String,
+    },
+    /// 网络或协议出错。
+    Net(NetError),
+}
+
+impl std::fmt::Display for ListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { reason, .. } => f.write_str(reason),
+            Self::Net(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<NetError> for ListError {
+    fn from(e: NetError) -> Self {
+        Self::Net(e)
+    }
+}
+
+/// `List` 的回复：会话列表；被拒绝时返回种类和原因。
+fn sessions_reply(msgs: Vec<TermMsg>) -> Result<Vec<SessionInfo>, ListError> {
     for msg in msgs {
         if let TermMsg::Sessions { list } = msg {
             return Ok(list);
-        } else if let TermMsg::Refused { reason } = msg {
-            return Err(NetError::Connect(reason));
+        } else if let TermMsg::Refused { code, reason } = msg {
+            return Err(ListError::Refused { code, reason });
         }
     }
-    Err(NetError::Protocol("没有收到会话列表"))
+    Err(ListError::Net(NetError::Protocol("没有收到会话列表")))
 }
 
 /// 控制端：新开一个终端会话。
@@ -929,7 +977,10 @@ pub async fn attach(
 }
 
 /// 控制端：列出被控端的终端会话。
-pub async fn list(link: &Link) -> Result<Vec<SessionInfo>, NetError> {
+///
+/// # Errors
+/// 被控端拒绝（[`ListError::Refused`]，带种类）或网络出错。
+pub async fn list(link: &Link) -> Result<Vec<SessionInfo>, ListError> {
     let (_send, mut recv) = start(link, TermMsg::List).await?;
     let mut d = Deframer::new();
     sessions_reply(read_msgs(&mut recv, &mut d).await?)
@@ -984,6 +1035,7 @@ mod tests {
             TermMsg::Ack { at: 9 },
             TermMsg::Close,
             TermMsg::Refused {
+                code: RefuseCode::NoPermission,
                 reason: "no".into(),
             },
         ]
@@ -1023,7 +1075,13 @@ mod tests {
         ));
         assert!(matches!(&events[5], Some(TermEvent::Output { at: 7, .. })));
         assert_eq!(events[7], Some(TermEvent::Exit { code: 3 }));
-        assert_eq!(events[13], Some(TermEvent::Refused("no".into())));
+        assert_eq!(
+            events[13],
+            Some(TermEvent::Refused {
+                code: RefuseCode::NoPermission,
+                reason: "no".into()
+            })
+        );
     }
 
     #[test]
@@ -1032,15 +1090,26 @@ mod tests {
             sessions_reply(vec![TermMsg::List, TermMsg::Sessions { list: vec![] }]).unwrap(),
             vec![]
         );
+        let refused = sessions_reply(vec![TermMsg::Refused {
+            code: RefuseCode::NoPermission,
+            reason: "no".into(),
+        }]);
         assert!(matches!(
-            sessions_reply(vec![TermMsg::Refused { reason: "no".into() }]),
-            Err(NetError::Connect(r)) if r == "no"
+            &refused,
+            Err(ListError::Refused { code: RefuseCode::NoPermission, reason }) if reason == "no"
+        ));
+        assert_eq!(refused.unwrap_err().to_string(), "no");
+        let bad = sessions_reply(vec![TermMsg::Close]);
+        assert!(matches!(bad, Err(ListError::Net(NetError::Protocol(_)))));
+        assert!(!bad.unwrap_err().to_string().is_empty());
+        assert!(matches!(
+            sessions_reply(vec![]),
+            Err(ListError::Net(NetError::Protocol(_)))
         ));
         assert!(matches!(
-            sessions_reply(vec![TermMsg::Close]),
-            Err(NetError::Protocol(_))
+            ListError::from(NetError::Protocol("x")),
+            ListError::Net(_)
         ));
-        assert!(matches!(sessions_reply(vec![]), Err(NetError::Protocol(_))));
     }
 
     #[test]

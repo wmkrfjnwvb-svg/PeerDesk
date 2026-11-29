@@ -3403,6 +3403,7 @@ dependencies = [
  "peerdesk-net",
  "peerdesk-platform",
  "peerdesk-server",
+ "peerdesk-term",
  "png",
  "raw-window-handle",
  "sys-locale",

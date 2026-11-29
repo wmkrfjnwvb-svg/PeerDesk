@@ -26,6 +26,8 @@ pub mod session;
 pub mod settings;
 pub mod state;
 pub mod stats;
+pub mod terminal;
+mod terminal_window;
 pub mod theme;
 pub mod transfers;
 mod tray;

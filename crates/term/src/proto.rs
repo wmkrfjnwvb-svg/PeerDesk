@@ -117,6 +117,60 @@ fn get_theme(r: &mut Reader<'_>) -> Result<Theme, Error> {
     Ok(t)
 }
 
+/// 拒绝的种类。控制端按它说人话、给按钮（去哪里打开权限、新开一个……）；原因文字只放进详情，
+/// 不再靠文字的开头去认。认不出的码（以后加的）当作 [`RefuseCode::Other`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefuseCode {
+    /// 其他（原因文字里写了）。
+    Other,
+    /// 被控端没有允许终端。
+    NoPermission,
+    /// 被控端以无人值守服务运行，这种模式下不给终端。
+    ServiceMode,
+    /// 会话数到上限了。
+    TooManySessions,
+    /// shell 起不来。
+    ShellFailed,
+    /// 要接回的会话不在了。
+    NoSuchSession,
+    /// 用着的时候被控端关掉了终端权限（会话已结束）。
+    Revoked,
+    /// 被控端的程序没有终端功能。
+    Unavailable,
+}
+
+impl RefuseCode {
+    /// 线上的值。
+    #[must_use]
+    pub const fn wire(self) -> u8 {
+        match self {
+            Self::Other => 0,
+            Self::NoPermission => 1,
+            Self::ServiceMode => 2,
+            Self::TooManySessions => 3,
+            Self::ShellFailed => 4,
+            Self::NoSuchSession => 5,
+            Self::Revoked => 6,
+            Self::Unavailable => 7,
+        }
+    }
+
+    /// 线上的值 → 种类；认不出的是 [`RefuseCode::Other`]。
+    #[must_use]
+    pub const fn from_wire(v: u8) -> Self {
+        match v {
+            1 => Self::NoPermission,
+            2 => Self::ServiceMode,
+            3 => Self::TooManySessions,
+            4 => Self::ShellFailed,
+            5 => Self::NoSuchSession,
+            6 => Self::Revoked,
+            7 => Self::Unavailable,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// `Sessions` 列表里的一项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -225,9 +279,11 @@ pub enum TermMsg {
     },
     /// 控制端：结束会话（杀掉整个进程树）。
     Close,
-    /// 主机：拒绝，原因里写清楚怎么办。
+    /// 主机：拒绝。
     Refused {
-        /// 原因。
+        /// 种类（控制端按它说话）。
+        code: RefuseCode,
+        /// 原因（中文原文，写清楚怎么办；控制端放进详情）。
         reason: String,
     },
 }
@@ -380,8 +436,8 @@ impl TermMsg {
             TermMsg::Close => {
                 w.u8(T_CLOSE);
             }
-            TermMsg::Refused { reason } => {
-                w.u8(T_REFUSED);
+            TermMsg::Refused { code, reason } => {
+                w.u8(T_REFUSED).u8(code.wire());
                 w.string16(truncate_str(reason, MAX_REASON_LEN), MAX_REASON_LEN)?;
             }
         }
@@ -507,6 +563,7 @@ impl TermMsg {
             T_ACK => TermMsg::Ack { at: r.u64()? },
             T_CLOSE => TermMsg::Close,
             T_REFUSED => TermMsg::Refused {
+                code: RefuseCode::from_wire(r.u8()?),
                 reason: r.string16(MAX_REASON_LEN)?,
             },
             other => return Err(Error::UnknownMessage(other)),
@@ -729,10 +786,11 @@ mod tests {
             (TermMsg::Close, vec![0x06]),
             (
                 TermMsg::Refused {
+                    code: RefuseCode::NoPermission,
                     reason: "没权限".into(),
                 },
                 vec![
-                    0x15, 0, 9, 0xe6, 0xb2, 0xa1, 0xe6, 0x9d, 0x83, 0xe9, 0x99, 0x90,
+                    0x15, 1, 0, 9, 0xe6, 0xb2, 0xa1, 0xe6, 0x9d, 0x83, 0xe9, 0x99, 0x90,
                 ],
             ),
         ];
@@ -740,6 +798,31 @@ mod tests {
             assert_eq!(msg.encode().unwrap(), bytes, "{} 编码", msg.name());
             assert_eq!(TermMsg::decode(&bytes).unwrap(), msg, "{} 解码", msg.name());
         }
+    }
+
+    #[test]
+    fn refuse_codes_round_trip_and_unknown_codes_are_other() {
+        for code in [
+            RefuseCode::Other,
+            RefuseCode::NoPermission,
+            RefuseCode::ServiceMode,
+            RefuseCode::TooManySessions,
+            RefuseCode::ShellFailed,
+            RefuseCode::NoSuchSession,
+            RefuseCode::Revoked,
+            RefuseCode::Unavailable,
+        ] {
+            assert_eq!(RefuseCode::from_wire(code.wire()), code);
+        }
+        // 以后加的码：老控制端当作“其他”，照样显示原因
+        let msg = TermMsg::decode(&[0x15, 200, 0, 1, b'x']).unwrap();
+        assert_eq!(
+            msg,
+            TermMsg::Refused {
+                code: RefuseCode::Other,
+                reason: "x".into()
+            }
+        );
     }
 
     #[test]
@@ -789,6 +872,7 @@ mod tests {
             TermMsg::Ack { at: 0 },
             TermMsg::Close,
             TermMsg::Refused {
+                code: RefuseCode::Other,
                 reason: String::new(),
             },
         ];
@@ -881,8 +965,11 @@ mod tests {
     fn strings_are_cut_at_char_boundaries() {
         // 每个字符 3 字节：200 字节上限只能放 66 个字符（198 字节）。
         let reason: String = "错".repeat(100);
-        let back = rt(&TermMsg::Refused { reason });
-        let reason = if let TermMsg::Refused { reason } = back {
+        let back = rt(&TermMsg::Refused {
+            code: RefuseCode::ShellFailed,
+            reason,
+        });
+        let reason = if let TermMsg::Refused { reason, .. } = back {
             reason
         } else {
             String::new()
@@ -919,14 +1006,14 @@ mod tests {
         assert_eq!(truncate_str("中", 2), "");
         assert_eq!(truncate_str("ab", 0), "");
         // 解码时超长的字符串被拒绝，不是截断。
-        let mut raw = vec![T_REFUSED, 0, 201];
+        let mut raw = vec![T_REFUSED, 0, 0, 201];
         raw.extend(vec![b'a'; 201]);
         assert!(matches!(
             TermMsg::decode(&raw),
             Err(Error::StringTooLong { .. })
         ));
         assert_eq!(
-            TermMsg::decode(&[T_REFUSED, 0, 1, 0xff]),
+            TermMsg::decode(&[T_REFUSED, 0, 0, 1, 0xff]),
             Err(Error::BadUtf8)
         );
     }

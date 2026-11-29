@@ -14,3 +14,6 @@ pub mod ring;
 pub mod session;
 pub mod shell;
 pub mod snapshot;
+
+/// 两端用的仿真器库（同一个版本），控制端画格子、选择文字时要用它的类型。
+pub use alacritty_terminal;

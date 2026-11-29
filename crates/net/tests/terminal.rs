@@ -21,7 +21,7 @@ use peerdesk_net::stream::{read_kind, StreamKind};
 use peerdesk_net::term::{self, TermConfig, TermEvent, TermHost, TermSession};
 use peerdesk_net::{Identity, Link, Node};
 use peerdesk_term::emu::Emu;
-use peerdesk_term::proto::{CellSize, Theme};
+use peerdesk_term::proto::{CellSize, RefuseCode, Theme};
 use peerdesk_term::shell::{shell_spec, HostOs, ShellSpec};
 
 const COLS: u16 = 100;
@@ -129,6 +129,7 @@ async fn open(rig: &Rig) -> TermSession {
 }
 
 /// 收事件，累积所有输出（快照也算），直到文本里出现 `needle`。返回花了多久。
+/// 处理完每个事件就确认（`Ack` 的意思是“处理完了”，由应用发）。
 struct Reader {
     text: Vec<u8>,
     events: Vec<TermEvent>,
@@ -156,7 +157,7 @@ impl Reader {
             }
             TermEvent::Opened { .. }
             | TermEvent::Exit { .. }
-            | TermEvent::Refused(_)
+            | TermEvent::Refused { .. }
             | TermEvent::Closed(_) => {}
         }
         self.events.push(ev);
@@ -171,7 +172,10 @@ impl Reader {
         while !self.has(needle) {
             let left = Duration::from_secs(secs).saturating_sub(start.elapsed());
             match tokio::time::timeout(left, s.events.recv()).await {
-                Ok(Some(ev)) => self.take(ev),
+                Ok(Some(ev)) => {
+                    self.take(ev);
+                    s.input.ack(self.next);
+                }
                 other => panic!(
                     "等不到 {needle:?}（{other:?}），已收到 {:?}",
                     String::from_utf8_lossy(&self.text)
@@ -194,6 +198,7 @@ impl Reader {
                 Ok(Some(ev)) => {
                     let hit = pred(&ev);
                     self.take(ev.clone());
+                    s.input.ack(self.next);
                     if hit {
                         return ev;
                     }
@@ -280,9 +285,11 @@ async fn reconnect_with_have_resumes_exactly() {
     r.until(&mut s, "sleep 1; echo", 5).await;
     let have = r.next;
     let before = r.text.clone();
+    assert_eq!(rig.host.attached(), 1);
     drop(s);
     tokio::time::sleep(Duration::from_millis(1800)).await;
     assert_eq!(rig.host.list().len(), 1, "断开不杀会话");
+    assert_eq!(rig.host.attached(), 0, "脱离后不再算正在用终端");
     let mut s2 = term::attach(
         &rig.link,
         1,
@@ -296,13 +303,14 @@ async fn reconnect_with_have_resumes_exactly() {
     .unwrap();
     let mut r2 = Reader::new();
     r2.until(&mut s2, "late-25", 5).await;
+    assert_eq!(rig.host.attached(), 1);
     // 第一个事件就是从 have 开始的输出，没有快照，没有缺口。
     match &r2.events[0] {
         TermEvent::Output { at, .. } => assert_eq!(*at, have),
         TermEvent::Opened { .. }
         | TermEvent::Snapshot { .. }
         | TermEvent::Exit { .. }
-        | TermEvent::Refused(_)
+        | TermEvent::Refused { .. }
         | TermEvent::Closed(_) => panic!("应该是精确续传，却收到 {:?}", r2.events[0]),
     }
     assert!(r2
@@ -396,10 +404,11 @@ async fn list_and_attach_to_unknown_session() {
     .unwrap();
     let mut rb = Reader::new();
     let ev = rb
-        .until_event(&mut bad, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut bad, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    let reason = if let TermEvent::Refused(r) = ev {
-        r
+    let reason = if let TermEvent::Refused { code, reason } = ev {
+        assert_eq!(code, RefuseCode::NoSuchSession);
+        reason
     } else {
         String::new()
     };
@@ -414,10 +423,11 @@ async fn permission_off_is_refused_with_a_reason() {
     let mut s = open(&rig1).await;
     let mut r = Reader::new();
     let ev = r
-        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    let reason = if let TermEvent::Refused(r) = ev {
-        r
+    let reason = if let TermEvent::Refused { code, reason } = ev {
+        assert_eq!(code, RefuseCode::NoPermission);
+        reason
     } else {
         String::new()
     };
@@ -431,9 +441,9 @@ async fn permission_off_is_refused_with_a_reason() {
     let mut s = open(&rig2).await;
     let mut r = Reader::new();
     let ev = r
-        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    assert!(matches!(ev, TermEvent::Refused(_)));
+    assert!(matches!(ev, TermEvent::Refused { .. }));
     assert!(rig2.host.list().is_empty());
     assert!(term::list(&rig2.link).await.is_err());
 }
@@ -449,10 +459,11 @@ async fn service_mode_never_starts_a_shell() {
     let mut s = open(&rig).await;
     let mut r = Reader::new();
     let ev = r
-        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    let reason = if let TermEvent::Refused(r) = ev {
-        r
+    let reason = if let TermEvent::Refused { code, reason } = ev {
+        assert_eq!(code, RefuseCode::ServiceMode);
+        reason
     } else {
         String::new()
     };
@@ -474,12 +485,17 @@ async fn turning_the_permission_off_disconnects_and_ends_sessions() {
     r2.until_event(&mut s2, 5, |e| matches!(e, TermEvent::Opened { .. }))
         .await;
     assert_eq!(rig.host.list().len(), 2);
+    // 两条流都接着会话：被控端界面据此提示“对方正在用终端”。
+    assert_eq!(rig.host.attached(), 2);
     let t = Instant::now();
     rig.host.set_enabled(false);
     let ev = r
-        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    assert!(matches!(ev, TermEvent::Refused(ref m) if m.contains("关闭")));
+    assert!(matches!(
+        ev,
+        TermEvent::Refused { code: RefuseCode::Revoked, ref reason } if reason.contains("关闭")
+    ));
     r.until_event(&mut s, 5, |e| matches!(e, TermEvent::Closed(_)))
         .await;
     r2.until_event(&mut s2, 5, |e| matches!(e, TermEvent::Closed(_)))
@@ -491,10 +507,16 @@ async fn turning_the_permission_off_disconnects_and_ends_sessions() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(rig.host.list().is_empty(), "{:?}", rig.host.list());
+    // 控制端还没丢掉会话句柄，但会话已经没了：不再算“正在用终端”。
+    let settle = Instant::now();
+    while rig.host.attached() > 0 && settle.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rig.host.attached(), 0);
     // 再连也不行。
     let mut s3 = open(&rig).await;
     let mut r3 = Reader::new();
-    r3.until_event(&mut s3, 5, |e| matches!(e, TermEvent::Refused(_)))
+    r3.until_event(&mut s3, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
 }
 
@@ -538,6 +560,27 @@ async fn audit_log_records_who_and_what_but_not_content() {
     assert!(!log.contains("secret"), "审计日志里不能有内容：{log}");
 }
 
+/// Ctrl+C 之后 shell 的回话（命令行里写的是 `$((6*7))`，只有真的执行了才会出现）。
+#[cfg(unix)]
+const REPLY: &[u8] = b"INTERRUPTED-42";
+
+/// 字节流里的转义序列是不是全是颜色（`ESC [ 数字;… m`）。
+fn only_colors(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == 0x1b)
+        .all(|(i, _)| {
+            let rest = bytes.get(i + 1..).unwrap_or_default();
+            rest.first() == Some(&b'[')
+                && rest
+                    .iter()
+                    .skip(1)
+                    .find(|b| !b.is_ascii_digit() && **b != b';')
+                    == Some(&b'm')
+        })
+}
+
 /// 100 MB 的真实输出（把真实的 `git log -p --color=always` 重复到 100 MB，写到临时文件）：
 /// 主机和控制端都不卡，Ctrl+C 一秒内生效，背压转换有记录，最后屏幕是对的。
 #[cfg(unix)]
@@ -545,13 +588,19 @@ async fn audit_log_records_who_and_what_but_not_content() {
 async fn cat_of_100mb_does_not_stall_and_ctrl_c_works() {
     let dir = temp_dir("cat");
     let _guard = Cleanup(dir.clone());
+    // 只取源代码的改动。整个仓库的历史里有终端录制（tests/data/*.raw）：分屏、滚动区域、备用屏幕、
+    // 设备属性和颜色的查询。Ctrl+C 停在录制中间时屏幕停在录制留下的状态（shell 的回话印在半屏
+    // 残留的内容旁边），查询的回答还会混进 shell 的输入、把随后的命令搅乱（真终端也一样）。那样量的
+    // 是 Ctrl+C 停在哪儿，不是 Ctrl+C 本身。录制的情况由跑到底、比两边屏幕的那个用例覆盖。
     let log = std::process::Command::new("git")
-        .args(["log", "-p", "--color=always", "-n", "200"])
+        .args(["log", "-p", "--color=always", "-n", "400", "--"])
+        .args(["../client/src", "../net/src", "../core/src"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .unwrap()
         .stdout;
     assert!(log.len() > 100_000, "需要真实的 git 输出：{}", log.len());
+    assert!(only_colors(&log), "只该有颜色的转义序列");
     let file = dir.join("big.log");
     {
         use std::io::Write;
@@ -577,35 +626,57 @@ async fn cat_of_100mb_does_not_stall_and_ctrl_c_works() {
     let mut max_gap = Duration::ZERO;
     let mut last = Instant::now();
     let mut ctrl_c_at: Option<Instant> = None;
+    // Ctrl+C 之后收到的字节里有没有 shell 的回话；只留最后几个字节接着找，不每次从头扫。
+    let mut carry: Vec<u8> = Vec::new();
+    let mut reply_received = false;
     let interrupted;
     let deadline = Duration::from_secs(120);
+    // 主机最近一次读到 shell 输出的时刻：负载重时两次事件之间可以很久，主机还在读就不算卡住。
+    let host_output = || rig.host.list().first().map(|i| i.last_output_ms);
+    let mut host_seen = host_output();
     loop {
         let ev = match tokio::time::timeout(Duration::from_secs(10), s.events.recv()).await {
             Ok(Some(ev)) => ev,
             other => {
+                let now = host_output();
+                if other.is_err() && now != host_seen && started.elapsed() < deadline {
+                    host_seen = now;
+                    continue;
+                }
                 println!("背压日志：{:#?}", rig.host.flow_log());
                 println!("控制端屏幕：\n{}", ctl.text(false).join("\n"));
                 println!(
-                    "ctrl_c_at={:?} 会话={:?}",
+                    "Ctrl+C 之后 {:?}，会话：{:?}",
                     ctrl_c_at.map(|t| t.elapsed()),
                     rig.host.list()
                 );
-                panic!("10 秒没有任何输出，卡住了（{other:?}），已收 {received} 字节")
+                panic!(
+                    "主机和控制端都 10 秒没有进展（{other:?}），已收 {received} 字节；\
+                     Ctrl+C 已按下的话说明 shell 的回话没有出现在屏幕上"
+                )
             }
         };
         max_gap = max_gap.max(last.elapsed());
         last = Instant::now();
         match ev {
-            TermEvent::Snapshot { bytes, .. } => {
+            TermEvent::Snapshot { at, bytes, .. } => {
                 snapshots += 1;
                 ctl.feed(&bytes);
+                s.input.ack(at);
             }
-            TermEvent::Output { bytes, .. } => {
+            TermEvent::Output { at, bytes } => {
                 received += bytes.len();
                 ctl.feed(&bytes);
+                s.input.ack(at + u64::try_from(bytes.len()).unwrap());
+                if ctrl_c_at.is_some() && !reply_received {
+                    carry.extend_from_slice(&bytes);
+                    reply_received = carry.windows(REPLY.len()).any(|w| w == REPLY);
+                    let keep = carry.len().saturating_sub(REPLY.len() - 1);
+                    carry.drain(..keep);
+                }
             }
             TermEvent::Closed(why) => panic!("流断了：{why}"),
-            TermEvent::Opened { .. } | TermEvent::Exit { .. } | TermEvent::Refused(_) => {}
+            TermEvent::Opened { .. } | TermEvent::Exit { .. } | TermEvent::Refused { .. } => {}
         }
         // 输出进行到一半时按 Ctrl+C，然后让 shell 说话。
         if ctrl_c_at.is_none() && started.elapsed() > Duration::from_millis(1500) {
@@ -614,13 +685,13 @@ async fn cat_of_100mb_does_not_stall_and_ctrl_c_works() {
             ctrl_c_at = Some(Instant::now());
         }
         if let Some(at) = ctrl_c_at {
-            // 看控制端屏幕上有没有 shell 的回话。
+            // 看控制端屏幕上有没有 shell 的回话。命令行里的是 `$((6*7))`，只有 shell 真的执行了才会
+            // 出现 INTERRUPTED-42（数据里没有这个字样）。
+            // 屏幕上看不到也可能是对的：Ctrl+C 时 tty 丢掉还没读走的输出，读走的正好停在一个 ESC
+            // 后面的话，回显的 `^C` 和它拼成 `ESC ^`（私密消息串的开头），之后没有 ESC 的字节都算在串里，
+            // 哪个终端都不显示。这时 shell 的回话照样送到了控制端，就看收到的字节。
             let probe = ctl.text(false).join("\n");
-            // 命令行里的是 `$((6*7))`，只有 shell 真的执行了才会出现独占一行的 INTERRUPTED-42。
-            if probe
-                .lines()
-                .any(|l| l.trim_end().ends_with("INTERRUPTED-42") && !l.contains("echo"))
-            {
+            if probe.contains("INTERRUPTED-42") || reply_received {
                 interrupted = Some(at.elapsed());
                 break;
             }
@@ -684,13 +755,17 @@ async fn cat_of_100mb_to_the_end_leaves_the_same_screen_on_both_sides() {
         max_gap = max_gap.max(last.elapsed());
         last = Instant::now();
         match ev {
-            TermEvent::Snapshot { bytes, .. } => ctl.feed(&bytes),
-            TermEvent::Output { bytes, .. } => {
+            TermEvent::Snapshot { at, bytes, .. } => {
+                ctl.feed(&bytes);
+                s.input.ack(at);
+            }
+            TermEvent::Output { at, bytes } => {
                 received += bytes.len();
                 ctl.feed(&bytes);
+                s.input.ack(at + u64::try_from(bytes.len()).unwrap());
             }
             TermEvent::Closed(why) => panic!("流断了：{why}"),
-            TermEvent::Opened { .. } | TermEvent::Exit { .. } | TermEvent::Refused(_) => {}
+            TermEvent::Opened { .. } | TermEvent::Exit { .. } | TermEvent::Refused { .. } => {}
         }
         if ctl
             .text(false)
@@ -716,11 +791,17 @@ async fn cat_of_100mb_to_the_end_leaves_the_same_screen_on_both_sides() {
     while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(300), s.events.recv()).await
     {
         match ev {
-            TermEvent::Snapshot { bytes, .. } => ctl.feed(&bytes),
-            TermEvent::Output { bytes, .. } => ctl.feed(&bytes),
+            TermEvent::Snapshot { at, bytes, .. } => {
+                ctl.feed(&bytes);
+                s.input.ack(at);
+            }
+            TermEvent::Output { at, bytes } => {
+                ctl.feed(&bytes);
+                s.input.ack(at + u64::try_from(bytes.len()).unwrap());
+            }
             TermEvent::Opened { .. }
             | TermEvent::Exit { .. }
-            | TermEvent::Refused(_)
+            | TermEvent::Refused { .. }
             | TermEvent::Closed(_) => {}
         }
     }
@@ -773,7 +854,10 @@ async fn echo_latency_on_loopback() {
         s.input.input(&[ch]);
         while r.text.len() == before {
             match tokio::time::timeout(Duration::from_secs(2), s.events.recv()).await {
-                Ok(Some(ev)) => r.take(ev),
+                Ok(Some(ev)) => {
+                    r.take(ev);
+                    s.input.ack(r.next);
+                }
                 other => panic!("没有回显 {other:?}"),
             }
         }
@@ -829,7 +913,10 @@ async fn reconnect_after_30s_timing() {
             break t.elapsed();
         }
         match tokio::time::timeout(Duration::from_secs(5), s2.events.recv()).await {
-            Ok(Some(ev)) => r2.take(ev),
+            Ok(Some(ev)) => {
+                r2.take(ev);
+                s2.input.ack(r2.next);
+            }
             other => panic!("没有回显 {other:?}"),
         }
     };
@@ -869,7 +956,9 @@ async fn first_refusal(recv: &mut quinn::RecvStream) -> String {
     loop {
         let n = recv.read(&mut buf).await.unwrap().expect("流不该直接结束");
         for m in d.push(&buf[..n]).unwrap() {
-            if let peerdesk_term::proto::TermMsg::Refused { reason } = m {
+            if let peerdesk_term::proto::TermMsg::Refused { code, reason } = m {
+                // 协议错误（第一条消息不对、坏帧）都是“其他”
+                assert_eq!(code, RefuseCode::Other, "{reason}");
                 return reason;
             }
         }
@@ -980,10 +1069,11 @@ async fn a_shell_that_cannot_start_is_reported_with_advice() {
         .unwrap();
     let mut r = Reader::new();
     let ev = r
-        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    let reason = if let TermEvent::Refused(r) = ev {
-        r
+    let reason = if let TermEvent::Refused { code, reason } = ev {
+        assert_eq!(code, RefuseCode::ShellFailed);
+        reason
     } else {
         String::new()
     };
@@ -1155,9 +1245,12 @@ async fn the_installed_host_is_used_by_serve() {
             .unwrap();
         let mut r = Reader::new();
         let ev = r
-            .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+            .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
             .await;
-        assert!(matches!(ev, TermEvent::Refused(ref m) if m.contains("没有启用")));
+        assert!(matches!(
+            ev,
+            TermEvent::Refused { code: RefuseCode::Unavailable, ref reason } if reason.contains("没有启用")
+        ));
     }
     term::install(Arc::clone(&host));
     assert!(term::installed().is_some());

@@ -579,8 +579,11 @@ impl Emu {
         &self.term
     }
 
-    /// 底层仿真器（可写）。只给快照用：读主屏需要临时切换屏幕。
-    pub(crate) const fn term_mut(&mut self) -> &mut Term<Listener> {
+    /// 底层仿真器（可写）。快照用它临时切换屏幕读主屏；控制端用它选择文字（`selection`）、
+    /// 翻看 scrollback（`scroll_display`）、取脏行（`damage`）。
+    ///
+    /// 不要通过它改大小或喂字节：滚动区域、标题、未结束序列的跟踪都在 [`Emu`] 里，绕过会不同步。
+    pub const fn term_mut(&mut self) -> &mut Term<Listener> {
         &mut self.term
     }
 
