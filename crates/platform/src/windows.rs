@@ -311,8 +311,7 @@ fn no_power_throttling() {
                 | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
             StateMask: 0,
         };
-        let size =
-            u32::try_from(std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>()).unwrap_or(0);
+        let size = u32::try_from(size_of::<PROCESS_POWER_THROTTLING_STATE>()).unwrap_or(0);
         // SAFETY: 指针指向局部变量，大小就是它的大小；当前进程的伪句柄不用关。
         let set = unsafe {
             SetProcessInformation(
@@ -470,7 +469,7 @@ impl DxgiGrabber {
             return;
         }
         let mut info = DWM_TIMING_INFO {
-            cbSize: u32::try_from(std::mem::size_of::<DWM_TIMING_INFO>()).unwrap_or(0),
+            cbSize: u32::try_from(size_of::<DWM_TIMING_INFO>()).unwrap_or(0),
             ..DWM_TIMING_INFO::default()
         };
         // SAFETY: 输出参数指向局部变量、cbSize 已填；窗口句柄为空表示整个桌面（Windows 8.1 起只能为空）。
