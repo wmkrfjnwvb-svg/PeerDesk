@@ -1,0 +1,15 @@
+# 压力格子（a3-plan 第 18 节，主会话 2026-11-29 定）：不按真实分布，单独跑、单独报告，门槛由主会话按基线定。
+# 守的是 CLAUDE.md 的两条：“高丢包时先加纠错、再降画质”和“窄链路上宁可慢一点也要看得清”。
+# 范围对着微软挑战赛 Azure 仿真集里我们没覆盖的那两块（a3-plan 第 17 节）：0.1–0.4 Mbps 的固定限速、5–25% 的固定丢包。
+# 其余段按 Wi-Fi + 有线宽带、同国抽；覆盖的是画面方向的瓶颈（B 出口下行）。
+#
+# 极低的固定限速（三档）
+cell stress-cap-100k  a=wifi-cable b=wifi-cable public=domestic b_cap_kbps=100 tags=stress
+cell stress-cap-200k  a=wifi-cable b=wifi-cable public=domestic b_cap_kbps=200 tags=stress
+cell stress-cap-400k  a=wifi-cable b=wifi-cable public=domestic b_cap_kbps=400 tags=stress
+# 高的固定随机丢包（三档，容量照抽样）
+cell stress-loss-5    a=wifi-cable b=wifi-cable public=domestic b_loss_permille=50  tags=stress
+cell stress-loss-10   a=wifi-cable b=wifi-cable public=domestic b_loss_permille=100 tags=stress
+cell stress-loss-25   a=wifi-cable b=wifi-cable public=domestic b_loss_permille=250 tags=stress
+# 两样一起
+cell stress-cap-400k-loss-10 a=wifi-cable b=wifi-cable public=domestic b_cap_kbps=400 b_loss_permille=100 tags=stress

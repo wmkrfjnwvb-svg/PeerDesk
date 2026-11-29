@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use peerdesk_e2e::population::{parse, scenario, Source, MANIFEST};
+use peerdesk_e2e::population::{parse, scenario, Source, MANIFEST, STRESS};
 use peerdesk_e2e::{run, Action, Phase};
 
 /// 10 秒：打字、停、滚动、停、视频、停。
@@ -40,6 +40,9 @@ fn every_cell_of_the_population_runs() {
         .filter(|c| matches!(c.source, Source::Type(_)) || keep.contains(&c.name.as_str()))
         .collect();
     assert_eq!(cells.len(), 26 + keep.len(), "清单里的格子或成员名变了");
+    // 压力格子（a3-plan 第 18 节）也跑一遍：7 格
+    let mut cells = cells;
+    cells.extend(parse(STRESS).unwrap());
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     let jobs = std::thread::available_parallelism()
