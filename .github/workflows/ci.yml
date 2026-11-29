@@ -134,10 +134,15 @@ jobs:
           path: qsv
       - name: Measure on Intel Quick Sync
         shell: powershell
+        # 测量往 stderr 写结果：PowerShell 默认（Stop）会把第一行 stderr 当错误中止、吞掉全部输出。
+        # 这里照常收下 stderr、转成文字，退出码按测试程序的照实返回。
         run: |
-          $out = & .\qsv\hw_quality.exe --ignored --nocapture --test-threads 1 2>&1 | Out-String
+          $ErrorActionPreference = 'Continue'
+          $out = & .\qsv\hw_quality.exe --ignored --nocapture --test-threads 1 2>&1 | ForEach-Object { "$_" } | Out-String
+          $code = $LASTEXITCODE
           $out | Write-Output
           $out -split "`n" | Where-Object { $_ -notmatch '^(running|test |\s*$)' } | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          exit $code
 
   # 端到端测试：真实编码器 + 仿真网络 + 接近真实的桌面画面。每次都跑，
   # 这次推送改没改到会影响端到端结果的代码：传输、编解码、网络（core、media、net）、仿真本身（e2e）、
