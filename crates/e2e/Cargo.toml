@@ -12,5 +12,9 @@ peerdesk-core.workspace = true
 peerdesk-media = { workspace = true, features = ["source"] }
 png = "0.18.1"
 
+# Windows：硬件编码的测量（tests/hw_quality.rs）把画面按采集的步骤变成显卡画面，用的是采集同一个显卡转换器。
+[target.'cfg(windows)'.dev-dependencies]
+peerdesk-platform.workspace = true
+
 [lints]
 workspace = true
