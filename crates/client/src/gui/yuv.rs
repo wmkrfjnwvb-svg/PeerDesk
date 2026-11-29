@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use eframe::{egui, egui_glow, glow};
 use peerdesk_core::frame::Nv12;
 use peerdesk_media::gl::Nv12Renderer;
+use peerdesk_net::diag::Stat;
 
 /// 关掉的窗口留下的渲染器：没有 GL 上下文时删不了，下次绘制回调时删。
 static TRASH: Mutex<Vec<Nv12Renderer>> = Mutex::new(Vec::new());
@@ -19,6 +20,8 @@ struct Shared {
     renderer: Option<Nv12Renderer>,
     /// 打不开着色器的原因。
     failed: Option<String>,
+    /// 绘制回调里上传 NV12 纹理用的时间（微秒），查看窗口定期取走写日志。
+    upload: Stat,
 }
 
 /// 一个查看窗口的显卡画面。
@@ -36,6 +39,11 @@ impl YuvView {
     /// 着色器打不开的原因（之后改在 CPU 上转颜色）。
     pub fn failed(&self) -> Option<String> {
         self.lock().failed.clone()
+    }
+
+    /// 取走上次以来上传纹理的耗时统计。
+    pub fn take_upload(&self) -> Stat {
+        std::mem::take(&mut self.lock().upload)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Shared> {
@@ -62,7 +70,13 @@ impl YuvView {
                     version.version_declaration(),
                     version.is_new_shader_interface(),
                 ) {
-                    Ok(r) => s.renderer = Some(r),
+                    Ok(r) => {
+                        log::info!(
+                            "远程画面在显卡上转颜色（NV12）：{}",
+                            peerdesk_media::gl::describe(gl)
+                        );
+                        s.renderer = Some(r);
+                    }
                     Err(why) => {
                         log::warn!("远程画面改在 CPU 上转颜色：{why}");
                         s.failed = Some(why);
@@ -70,11 +84,17 @@ impl YuvView {
                 }
             }
             let pending = s.pending.take();
+            let mut took = None;
             if let Some(r) = s.renderer.as_mut() {
                 if let Some(frame) = pending {
+                    let started = std::time::Instant::now();
                     r.upload(gl, &frame);
+                    took = Some(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
                 }
                 r.paint(gl);
+            }
+            if let Some(us) = took {
+                s.upload.add(us);
             }
         });
         painter.add(egui::PaintCallback {

@@ -3,16 +3,21 @@
 //! - 编码：`VTCompressionSession`，要求硬件编码器（没有就失败，交回 OpenH264）；Baseline、实时、
 //!   不重排帧、按预算调平均码率；需要时强制关键帧。输出是 AVCC，转成 Annex B，关键帧前补 SPS、PPS
 //!   （接收端是 OpenH264 时也解得了）。每帧编完立即 `CompleteFrames`，输出回调在返回前执行，按帧同步。
-//! - 解码：`VTDecompressionSession`，同步解码，直接输出 BGRA（颜色转换在硬件里做）。
+//! - 解码：`VTDecompressionSession`，同步解码。默认让 VideoToolbox 转成 BGRA，回调里在 CPU 上打包成 RGB；
+//!   `PEERDESK_VT_NV12=1` 时要解码器原样的 NV12（IOSurface 缓冲），只拷两个平面，界面在显卡上转颜色
+//!   （业内做法，见 `docs/research/M-mac-decode.md`；默认值等 macOS CI 和实机对比后再改）。
 //!   SPS、PPS 变了（换分辨率）就重建会话；还没收到关键帧时不出画面、也不算出错。
+//!   每个会话记一行“建会话耗时、是不是硬件解码、输出缓冲的样子”，每 5 秒记一行解码分段耗时。
 //!
-//! 直接声明 C 接口（CoreFoundation、CoreMedia、CoreVideo、VideoToolbox），只依赖标准库和
-//! [`crate::annexb`]。只在 macOS 上编译，覆盖率统计不含这个文件，由 macOS 实机测试验证。
+//! 直接声明 C 接口（CoreFoundation、CoreMedia、CoreVideo、VideoToolbox），只依赖标准库、`libc`（进程用量、
+//! 线程 CPU 时间）、[`crate::annexb`] 和 NV12 类型。只在 macOS 上编译，覆盖率统计不含这个文件，由 macOS 实机测试验证。
 
 #![allow(unsafe_code, non_upper_case_globals, non_snake_case)]
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+
+use peerdesk_core::frame::Nv12;
 
 use crate::annexb;
 
@@ -154,6 +159,12 @@ extern "C" {
     fn CVPixelBufferGetBytesPerRow(buffer: CFTypeRef) -> usize;
     fn CVPixelBufferGetWidth(buffer: CFTypeRef) -> usize;
     fn CVPixelBufferGetHeight(buffer: CFTypeRef) -> usize;
+    static kCVPixelBufferIOSurfacePropertiesKey: CFTypeRef;
+    fn CVPixelBufferGetPixelFormatType(buffer: CFTypeRef) -> u32;
+    fn CVPixelBufferGetPlaneCount(buffer: CFTypeRef) -> usize;
+    fn CVPixelBufferGetHeightOfPlane(buffer: CFTypeRef, plane: usize) -> usize;
+    /// 不加引用计数；不是 IOSurface 时为空。
+    fn CVPixelBufferGetIOSurface(buffer: CFTypeRef) -> CFTypeRef;
     fn CVPixelBufferPoolCreatePixelBuffer(
         allocator: CFTypeRef,
         pool: CFTypeRef,
@@ -193,6 +204,13 @@ extern "C" {
         out: *mut CFTypeRef,
     ) -> OSStatus;
     fn VTSessionSetProperty(session: CFTypeRef, key: CFTypeRef, value: CFTypeRef) -> OSStatus;
+    /// 取到的值是 +1 引用，用完要释放。
+    fn VTSessionCopyProperty(
+        session: CFTypeRef,
+        key: CFTypeRef,
+        allocator: CFTypeRef,
+        value_out: *mut c_void,
+    ) -> OSStatus;
     fn VTCompressionSessionPrepareToEncodeFrames(session: CFTypeRef) -> OSStatus;
     fn VTCompressionSessionEncodeFrame(
         session: CFTypeRef,
@@ -1020,31 +1038,174 @@ impl Drop for VtEncoder {
 }
 
 // ───────────────────────────── 解码 ─────────────────────────────
+//
+// 每帧的路径和各段耗时的含义见 `docs/research/M-mac-decode.md`。解码线程上的“解码 ms”（控制端每秒统计）
+// = 下面的 DecodeFrame 整个调用 + `AutoH264Decoder` 里的裁边、整幅复制；这里把 DecodeFrame 再拆成
+// 回调里的锁缓冲、拷像素和余下的（硬件解码、系统转格式、等待），并记整个进程的缺页和 CPU。
 
 /// 解出的画面：宽、高、`0x00RRGGBB` 像素。
 pub type Picture = (usize, usize, Vec<u32>);
-type DecodeSlot = Mutex<Option<Result<Picture, String>>>;
 
-/// 一个硬件解码会话。
-pub struct VtDecoder {
-    session: CFTypeRef,
-    desc: CFTypeRef,
-    params: (Vec<u8>, Vec<u8>),
-    slot: Box<DecodeSlot>,
+/// `kCVPixelBufferLock_ReadOnly`
+const LOCK_READ_ONLY: u64 = 1;
+/// 解码分段统计多久写一行日志。
+const STATS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 输出回调拷出来的画面。
+enum Output {
+    /// VideoToolbox 转好的 BGRA，打包成 `0x00RRGGBB`（默认）。
+    Rgb(Picture),
+    /// 解码器原样的 NV12（`PEERDESK_VT_NV12=1`）：只拷两个平面，颜色由界面在显卡上转。
+    Nv12(Nv12),
 }
 
-impl std::fmt::Debug for VtDecoder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VtDecoder")
-            .field("open", &!self.session.is_null())
-            .finish_non_exhaustive()
+/// 输出回调和解码线程之间交接的东西（解码器自己持有，地址固定）。
+#[derive(Default)]
+struct DecodeSlot {
+    result: Option<Result<Output, String>>,
+    /// 回调里 `CVPixelBufferLockBaseAddress` 用的时间（微秒）：缓冲在显存里时包含读回。
+    lock_us: u64,
+    /// 回调里拷出像素用的时间（微秒）：BGRA 逐像素打包，或 NV12 两个平面按行拷。
+    copy_us: u64,
+    /// 回调跑在哪个线程上（同步解码时应当就是解码线程）。
+    thread: Option<std::thread::ThreadId>,
+    /// 新会话的第一帧：描述一下输出缓冲（格式、尺寸、行宽、是不是 IOSurface），写一次日志。
+    describe: bool,
+    described: Option<String>,
+}
+
+type Slot = Mutex<DecodeSlot>;
+
+fn micros(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+/// 微秒写成毫秒，一位小数。
+fn tenth(us: u64) -> String {
+    format!("{}.{}", us / 1000, us % 1000 / 100)
+}
+
+/// 四字符码（像素格式）写成文字，例如 `420v`、`BGRA`。
+fn fourcc(code: u32) -> String {
+    code.to_be_bytes()
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() {
+                char::from(b)
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// 一个像素缓冲的样子（格式、尺寸、各平面行宽、是不是 IOSurface），写日志用。
+///
+/// # Safety
+/// `image` 是有效的像素缓冲。
+unsafe fn describe_buffer(image: CFTypeRef) -> String {
+    // SAFETY: 调用方保证 image 有效；这些函数只读属性，不需要加锁；平面号小于平面数。
+    unsafe {
+        let format = fourcc(CVPixelBufferGetPixelFormatType(image));
+        let (w, h) = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image));
+        let planes = CVPixelBufferGetPlaneCount(image);
+        let rows = if planes == 0 {
+            CVPixelBufferGetBytesPerRow(image).to_string()
+        } else {
+            (0..planes)
+                .map(|i| CVPixelBufferGetBytesPerRowOfPlane(image, i).to_string())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let surface = if CVPixelBufferGetIOSurface(image).is_null() {
+            "不是 IOSurface（普通内存）"
+        } else {
+            "IOSurface"
+        };
+        format!("{format} {w}×{h}，{planes} 个平面，行宽 {rows} 字节，{surface}")
     }
 }
 
-// SAFETY: 同编码器，只在解码线程上使用。
-unsafe impl Send for VtDecoder {}
+/// 已加锁的 BGRA 像素缓冲 → `0x00RRGGBB`（逐像素打包进一份新内存）。
+///
+/// # Safety
+/// `image` 是有效、已加锁的非平面像素缓冲。
+unsafe fn read_bgra(image: CFTypeRef) -> Result<Output, String> {
+    // SAFETY: 调用方保证 image 有效、已加锁。
+    let (w, h, base, stride) = unsafe {
+        (
+            CVPixelBufferGetWidth(image),
+            CVPixelBufferGetHeight(image),
+            CVPixelBufferGetBaseAddress(image),
+            CVPixelBufferGetBytesPerRow(image),
+        )
+    };
+    let mut pixels = Vec::with_capacity(w * h);
+    if !base.is_null() && stride >= w * 4 {
+        for y in 0..h {
+            // SAFETY: 缓冲有 h 行、每行 stride 字节；每行只读 4×宽 个字节，不超过行宽。
+            let row = unsafe { std::slice::from_raw_parts(base.add(y * stride), w * 4) };
+            pixels.extend(row.chunks_exact(4).map(|p| match p {
+                [b, g, r, _] => (u32::from(*r) << 16) | (u32::from(*g) << 8) | u32::from(*b),
+                _ => 0,
+            }));
+        }
+    }
+    if pixels.len() == w * h {
+        Ok(Output::Rgb((w, h, pixels)))
+    } else {
+        Err("解出的画面格式不对".into())
+    }
+}
 
-/// 解码输出回调：BGRA 像素缓冲 → `0x00RRGGBB`。
+/// 已加锁的像素缓冲的第 `index` 个平面：整块内存（行宽 × 行数）和行宽。
+///
+/// # Safety
+/// `image` 是有效、已加锁的平面像素缓冲，`index` 小于平面数；返回的切片只能在解锁前用。
+unsafe fn plane<'a>(image: CFTypeRef, index: usize) -> Result<(&'a [u8], usize), String> {
+    // SAFETY: 调用方保证 image 有效、已加锁、平面号有效；切片正好是这个平面的内存。
+    unsafe {
+        let base = CVPixelBufferGetBaseAddressOfPlane(image, index);
+        let pitch = CVPixelBufferGetBytesPerRowOfPlane(image, index);
+        let rows = CVPixelBufferGetHeightOfPlane(image, index);
+        let len = pitch
+            .checked_mul(rows)
+            .ok_or_else(|| format!("第 {index} 个平面大小溢出"))?;
+        if base.is_null() {
+            return Err(format!("取不到第 {index} 个平面的地址"));
+        }
+        Ok((std::slice::from_raw_parts(base, len), pitch))
+    }
+}
+
+/// 已加锁的 NV12 像素缓冲 → [`Nv12`]：两个平面按行拷一次（去掉行尾对齐），不转颜色。
+///
+/// # Safety
+/// `image` 是有效、已加锁的两平面像素缓冲。
+unsafe fn read_nv12(image: CFTypeRef) -> Result<Output, String> {
+    // SAFETY: 调用方保证 image 有效、已加锁。
+    let (w, h, planes) = unsafe {
+        (
+            CVPixelBufferGetWidth(image),
+            CVPixelBufferGetHeight(image),
+            CVPixelBufferGetPlaneCount(image),
+        )
+    };
+    if planes != 2 {
+        return Err(format!("NV12 应当有 2 个平面，解出的有 {planes} 个"));
+    }
+    let (Ok(width), Ok(height)) = (u16::try_from(w), u16::try_from(h)) else {
+        return Err(format!("解出的画面太大（{w}×{h}）"));
+    };
+    // SAFETY: 平面数是 2，平面号 0、1 有效；切片在本函数返回前（解锁前）用完。
+    let ((y, y_pitch), (uv, uv_pitch)) = unsafe { (plane(image, 0)?, plane(image, 1)?) };
+    Nv12::from_planes(width, height, y, y_pitch, uv, uv_pitch)
+        .map(Output::Nv12)
+        .map_err(|e| format!("解出的 NV12 用不了：{e}"))
+}
+
+/// 解码输出回调：锁住解出的像素缓冲，按格式拷出来（BGRA → `0x00RRGGBB`，或 NV12 两个平面），
+/// 记下锁和拷各用了多久、跑在哪个线程上。
 unsafe extern "C" fn on_decoded(
     refcon: *mut c_void,
     _frame: *mut c_void,
@@ -1054,57 +1215,286 @@ unsafe extern "C" fn on_decoded(
     _pts: CMTime,
     _dur: CMTime,
 ) {
-    // SAFETY: refcon 是解码器里 Box<DecodeSlot> 的地址。
-    let slot = unsafe { &*refcon.cast::<DecodeSlot>() };
-    let result = if status != 0 || image.is_null() {
-        Err(format!("解码失败（OSStatus {status}）"))
-    } else {
-        // SAFETY: image 在回调期间有效；加锁读、读完解锁；每行只读 4×宽 个字节，不超过行宽。
-        unsafe {
-            if CVPixelBufferLockBaseAddress(image, 1) == 0 {
-                let (w, h) = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image));
-                let (base, stride) = (
-                    CVPixelBufferGetBaseAddress(image),
-                    CVPixelBufferGetBytesPerRow(image),
-                );
-                let mut pixels = Vec::with_capacity(w * h);
-                if !base.is_null() && stride >= w * 4 {
-                    for y in 0..h {
-                        let row = std::slice::from_raw_parts(base.add(y * stride), w * 4);
-                        pixels.extend(row.chunks_exact(4).map(|p| match p {
-                            [b, g, r, _] => {
-                                (u32::from(*r) << 16) | (u32::from(*g) << 8) | u32::from(*b)
-                            }
-                            _ => 0,
-                        }));
-                    }
-                }
-                let _ = CVPixelBufferUnlockBaseAddress(image, 1);
-                if pixels.len() == w * h {
-                    Ok((w, h, pixels))
-                } else {
-                    Err("解出的画面格式不对".into())
-                }
-            } else {
-                Err("锁不住解出的画面".into())
-            }
+    // SAFETY: refcon 是解码器里 Box<Slot> 的地址，解码器活着时一直有效。
+    let slot = unsafe { &*refcon.cast::<Slot>() };
+    let Ok(mut s) = slot.lock() else {
+        return;
+    };
+    s.thread = Some(std::thread::current().id());
+    if status != 0 || image.is_null() {
+        s.result = Some(Err(format!("解码失败（OSStatus {status}）")));
+        return;
+    }
+    if s.describe {
+        s.describe = false;
+        // SAFETY: image 在回调期间有效。
+        s.described = Some(unsafe { describe_buffer(image) });
+    }
+    let started = std::time::Instant::now();
+    // SAFETY: image 在回调期间有效；只读加锁，读完就解锁。
+    if unsafe { CVPixelBufferLockBaseAddress(image, LOCK_READ_ONLY) } != 0 {
+        s.result = Some(Err("锁不住解出的画面".into()));
+        return;
+    }
+    let locked = std::time::Instant::now();
+    // SAFETY: 已加锁；按实际的像素格式读，读的范围不超过各平面的 行宽×行数。
+    let result = unsafe {
+        match CVPixelBufferGetPixelFormatType(image) {
+            PIXEL_NV12 => read_nv12(image),
+            PIXEL_BGRA => read_bgra(image),
+            other => Err(format!("解出的画面格式不对（{}）", fourcc(other))),
         }
     };
-    if let Ok(mut s) = slot.lock() {
-        *s = Some(result);
+    // SAFETY: 和上面的加锁配对。
+    let _ = unsafe { CVPixelBufferUnlockBaseAddress(image, LOCK_READ_ONLY) };
+    s.lock_us = micros(locked.duration_since(started));
+    s.copy_us = micros(locked.elapsed());
+    s.result = Some(result);
+}
+
+/// 本线程用过的 CPU 时间（微秒）；取不到时为 0。
+fn thread_cpu_us() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: 输出参数指向局部变量。
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
+        return 0;
+    }
+    let sec = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nsec = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    sec.saturating_mul(1_000_000).saturating_add(nsec / 1000)
+}
+
+/// 整个进程到现在的用量：CPU 时间（用户 + 内核，微秒）、缺页次数（不需要读盘的）。
+#[derive(Clone, Copy)]
+struct Usage {
+    cpu_us: u64,
+    faults: u64,
+}
+
+fn process_usage() -> Option<Usage> {
+    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: 输出参数指向本地缓冲。
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: getrusage 成功时填好了它（而且一开始就清零了）。
+    let ru = unsafe { ru.assume_init() };
+    let us = |t: libc::timeval| {
+        u64::try_from(t.tv_sec)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000)
+            .saturating_add(u64::try_from(t.tv_usec).unwrap_or(0))
+    };
+    Some(Usage {
+        cpu_us: us(ru.ru_utime).saturating_add(us(ru.ru_stime)),
+        faults: u64::try_from(ru.ru_minflt).unwrap_or(0),
+    })
+}
+
+/// 进程的内存占用（活动监视器里的“内存”，`phys_footprint`，MB）。
+fn footprint_mb() -> Option<u64> {
+    let pid = i32::try_from(std::process::id()).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: 缓冲是 rusage_info_v2 大小，和 RUSAGE_INFO_V2 对应。
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr().cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: 成功时已填好（而且一开始就清零了）。
+    Some(unsafe { info.assume_init() }.ri_phys_footprint >> 20)
+}
+
+/// 系统内存压力（`kern.memorystatus_vm_pressure_level`：1 正常、2 警告、4 严重）。
+fn memory_pressure() -> &'static str {
+    let mut level: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>();
+    // SAFETY: 名字以 0 结尾；输出缓冲是一个 int，长度写在 len 里；不写入新值。
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            std::ptr::from_mut(&mut level).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    match (rc, level) {
+        (0, 1) => "正常",
+        (0, 2) => "警告",
+        (0, 4) => "严重",
+        (_, _) => "查不到",
     }
 }
 
+/// 一段时间里某个耗时（微秒）的总和、最大值、次数。
+#[derive(Default, Clone, Copy)]
+struct Span {
+    sum: u64,
+    max: u64,
+    n: u64,
+}
+
+impl Span {
+    fn add(&mut self, us: u64) {
+        self.sum = self.sum.saturating_add(us);
+        self.max = self.max.max(us);
+        self.n = self.n.saturating_add(1);
+    }
+
+    fn avg(&self) -> u64 {
+        self.sum.checked_div(self.n).unwrap_or(0)
+    }
+
+    /// “平均/最长”，毫秒一位小数。
+    fn ms(&self) -> String {
+        format!("{}/{}", tenth(self.avg()), tenth(self.max))
+    }
+}
+
+/// 解码分段统计：每 [`STATS_EVERY`] 写一行，分清 VideoToolbox 自己（硬件解码、转格式、等待）、
+/// 锁缓冲（读回）、拷像素各用多久，解码线程是在算还是在等（CPU 时间对墙上时间），
+/// 以及整个进程每帧摸了多少新内存（缺页）、别的线程占多少 CPU。
+struct DecodeStats {
+    since: std::time::Instant,
+    /// `VTDecompressionSessionDecodeFrame` 整个调用（同步：含输出回调）。
+    call: Span,
+    /// 同一段时间里解码线程自己用的 CPU。
+    call_cpu: Span,
+    lock: Span,
+    copy: Span,
+    /// 回调不在解码线程上的次数（那样解码线程的 CPU 时间不含回调里的拷贝）。
+    elsewhere: u64,
+    usage: Option<Usage>,
+}
+
+impl DecodeStats {
+    fn new() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+            call: Span::default(),
+            call_cpu: Span::default(),
+            lock: Span::default(),
+            copy: Span::default(),
+            elsewhere: 0,
+            usage: process_usage(),
+        }
+    }
+
+    fn add(&mut self, call_us: u64, cpu_us: u64, lock_us: u64, copy_us: u64, same_thread: bool) {
+        self.call.add(call_us);
+        self.call_cpu.add(cpu_us);
+        self.lock.add(lock_us);
+        self.copy.add(copy_us);
+        if !same_thread {
+            self.elsewhere = self.elsewhere.saturating_add(1);
+        }
+    }
+
+    /// 到时间了就交出一行日志并重新开始。
+    fn take_line(&mut self) -> Option<String> {
+        let wall = self.since.elapsed();
+        if wall < STATS_EVERY || self.call.n == 0 {
+            return None;
+        }
+        let frames = self.call.n;
+        let (faults, cpu) = if let (Some(a), Some(b)) = (self.usage, process_usage()) {
+            (
+                (b.faults.saturating_sub(a.faults) / frames).to_string(),
+                format!(
+                    "{}%",
+                    b.cpu_us.saturating_sub(a.cpu_us).saturating_mul(100) / micros(wall).max(1)
+                ),
+            )
+        } else {
+            ("?".to_owned(), "?".to_owned())
+        };
+        let own = self
+            .call
+            .avg()
+            .saturating_sub(self.lock.avg())
+            .saturating_sub(self.copy.avg());
+        let line = format!(
+            "VideoToolbox 解码分段（近 {:.1} s，{frames} 帧，平均/最长 ms）：DecodeFrame 整个调用 {}（解码线程 CPU {}），\
+             其中回调里锁缓冲 {}、拷出像素 {}，余下（硬件解码、系统转格式、等待）平均 {}；回调不在解码线程上 {} 次；\
+             整个进程：缺页 {faults} 次/帧、CPU {cpu}、内存占用 {} MB；系统内存压力 {}",
+            wall.as_secs_f64(),
+            self.call.ms(),
+            self.call_cpu.ms(),
+            self.lock.ms(),
+            self.copy.ms(),
+            tenth(own),
+            self.elsewhere,
+            footprint_mb().map_or_else(|| "?".to_owned(), |m| m.to_string()),
+            memory_pressure(),
+        );
+        *self = Self::new();
+        Some(line)
+    }
+}
+
+/// `PEERDESK_VT_NV12=1`：解码器原样交 NV12（见 [`VtDecoder::with_output`]）。
+fn wants_nv12(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// 一个硬件解码会话。
+pub struct VtDecoder {
+    session: CFTypeRef,
+    desc: CFTypeRef,
+    params: (Vec<u8>, Vec<u8>),
+    slot: Box<Slot>,
+    /// 要解码器原样交 NV12（IOSurface 缓冲），不让 VideoToolbox 转 BGRA。
+    nv12: bool,
+    stats: DecodeStats,
+}
+
+impl std::fmt::Debug for VtDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VtDecoder")
+            .field("open", &!self.session.is_null())
+            .field("nv12", &self.nv12)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: 同编码器，只在解码线程上使用。
+unsafe impl Send for VtDecoder {}
+
 impl VtDecoder {
-    /// 新解码器；收到第一个关键帧时才建会话。
+    /// 新解码器；收到第一个关键帧时才建会话。输出格式看 `PEERDESK_VT_NV12`（默认 BGRA）。
     #[must_use]
     pub fn new() -> Self {
+        Self::with_output(wants_nv12(std::env::var_os("PEERDESK_VT_NV12").as_deref()))
+    }
+
+    /// 指定输出：`nv12` 为真时要解码器原样的 NV12（`420v`，IOSurface 缓冲：解码器自己的缓冲直接交出来，
+    /// 只拷一次、不转颜色，界面在显卡上转；Chromium、WebRTC、FFmpeg 都这样要），否则让 VideoToolbox 转成 BGRA
+    /// （苹果 WWDC14 513：要解码器不原生输出的格式，系统要多拷一遍、转一遍）。
+    #[must_use]
+    pub fn with_output(nv12: bool) -> Self {
         Self {
             session: std::ptr::null(),
             desc: std::ptr::null(),
             params: (Vec::new(), Vec::new()),
-            slot: Box::new(Mutex::new(None)),
+            slot: Box::new(Mutex::new(DecodeSlot::default())),
+            nv12,
+            stats: DecodeStats::new(),
         }
+    }
+
+    /// 交的是 NV12（[`Self::decode_nv12`]）。
+    #[must_use]
+    pub const fn gives_nv12(&self) -> bool {
+        self.nv12
     }
 
     fn close(&mut self) {
@@ -1120,6 +1510,34 @@ impl VtDecoder {
         }
         self.session = std::ptr::null();
         self.desc = std::ptr::null();
+    }
+
+    /// 会话实际用的是不是硬件解码器（`kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder`；
+    /// 按名字查，和 Chromium 的 `vt_video_decode_accelerator_mac.cc` 一样）。
+    fn hardware_label(&self) -> String {
+        let key = cf_string(c"UsingHardwareAcceleratedVideoDecoder");
+        let mut value: CFTypeRef = std::ptr::null();
+        // SAFETY: 会话、键有效；输出参数指向局部变量，拿到的是 +1 引用，交给 Owned 释放。
+        let status = unsafe {
+            VTSessionCopyProperty(
+                self.session,
+                key.0,
+                std::ptr::null(),
+                std::ptr::from_mut(&mut value).cast(),
+            )
+        };
+        let value = Owned(value);
+        // SAFETY: 系统常量。CFBoolean 只有这两个实例，比较指针即可。
+        let (yes, no) = unsafe { (kCFBooleanTrue, kCFBooleanFalse) };
+        if status != 0 {
+            format!("查不到（OSStatus {status}）")
+        } else if value.0 == yes {
+            "是".to_owned()
+        } else if value.0 == no {
+            "否（软件解码）".to_owned()
+        } else {
+            "查不到（不是布尔值）".to_owned()
+        }
     }
 
     fn open(&mut self, sps: &[u8], pps: &[u8]) -> Result<(), String> {
@@ -1142,16 +1560,28 @@ impl VtDecoder {
             "建格式描述",
         )?;
         self.desc = desc;
-        let format = number_i32(i32::from_be_bytes(PIXEL_BGRA.to_be_bytes()));
+        let pixel = if self.nv12 { PIXEL_NV12 } else { PIXEL_BGRA };
+        let format = number_i32(i32::from_be_bytes(pixel.to_be_bytes()));
+        // 空字典：IOSurface 用默认设置（苹果文档 kCVPixelBufferIOSurfacePropertiesKey）
+        let surface = dict(&[]);
         // SAFETY: 键是系统常量。
-        let attrs = dict1(unsafe { kCVPixelBufferPixelFormatTypeKey }, format.0);
+        let (format_key, surface_key) = unsafe {
+            (
+                kCVPixelBufferPixelFormatTypeKey,
+                kCVPixelBufferIOSurfacePropertiesKey,
+            )
+        };
+        let attrs = if self.nv12 {
+            dict(&[(format_key, format.0), (surface_key, surface.0)])
+        } else {
+            dict1(format_key, format.0)
+        };
         let record = DecompressionCallbackRecord {
             callback: Some(on_decoded),
-            refcon: std::ptr::from_ref::<DecodeSlot>(&self.slot)
-                .cast_mut()
-                .cast(),
+            refcon: std::ptr::from_ref::<Slot>(&self.slot).cast_mut().cast(),
         };
         let mut session: CFTypeRef = std::ptr::null();
+        let started = std::time::Instant::now();
         // SAFETY: 格式描述、属性字典、回调记录在调用期间有效；refcon 指向 Box 里的槽。
         check(
             unsafe {
@@ -1166,13 +1596,51 @@ impl VtDecoder {
             },
             "创建硬件解码会话",
         )?;
+        let create_us = micros(started.elapsed());
         self.session = session;
         self.params = (sps.to_vec(), pps.to_vec());
+        if let Ok(mut s) = self.slot.lock() {
+            s.describe = true;
+        }
+        log::info!(
+            "VideoToolbox 解码会话：建会话 {} ms，硬件解码：{}，要的输出 {}",
+            tenth(create_us),
+            self.hardware_label(),
+            if self.nv12 {
+                "NV12（420v，IOSurface，界面在显卡上转颜色）"
+            } else {
+                "BGRA（系统转颜色，CPU 打包成 RGB）"
+            }
+        );
         Ok(())
     }
 
-    /// 解一帧 Annex B 码流。还没收到关键帧时返回 `Ok(None)`。
+    /// 解一帧 Annex B 码流，交出 RGB。还没收到关键帧时返回 `Ok(None)`。
+    /// 设成出 NV12 时在 CPU 上转颜色（只给体检、测试用；界面用 [`Self::decode_nv12`]）。
     pub fn decode(&mut self, data: &[u8]) -> Result<Option<Picture>, String> {
+        Ok(self.run(data)?.map(|out| match out {
+            Output::Rgb(picture) => picture,
+            Output::Nv12(nv12) => {
+                let (w, h) = (usize::from(nv12.width()), usize::from(nv12.height()));
+                let (y, uv) = nv12.planes();
+                let mut rgb = Vec::new();
+                crate::color::nv12_to_rgb(y, uv, w, w, h, &mut rgb);
+                (w, h, rgb)
+            }
+        }))
+    }
+
+    /// 解一帧，交出解码器原样的 NV12（只拷贝一次，不转颜色）。设成出 BGRA 时返回错误。
+    pub fn decode_nv12(&mut self, data: &[u8]) -> Result<Option<Nv12>, String> {
+        match self.run(data)? {
+            None => Ok(None),
+            Some(Output::Nv12(nv12)) => Ok(Some(nv12)),
+            Some(Output::Rgb(_)) => Err("解码器设成了出 BGRA，不出 NV12".into()),
+        }
+    }
+
+    /// 解一帧：同步调 `VTDecompressionSessionDecodeFrame`，返回前输出回调已经把画面拷出来。
+    fn run(&mut self, data: &[u8]) -> Result<Option<Output>, String> {
         let (avcc, sps, pps) = annexb::to_avcc(data);
         if let (Some(sps), Some(pps)) = (sps, pps) {
             if self.session.is_null()
@@ -1225,9 +1693,13 @@ impl VtDecoder {
         )?;
         let sample = Owned(sample);
         if let Ok(mut s) = self.slot.lock() {
-            *s = None;
+            s.result = None;
+            s.thread = None;
+            s.lock_us = 0;
+            s.copy_us = 0;
         }
         let mut info = 0u32;
+        let (started, cpu) = (std::time::Instant::now(), thread_cpu_us());
         // SAFETY: 会话、样本有效；flags = 0 表示同步解码，返回前输出回调已执行。
         check(
             unsafe {
@@ -1241,12 +1713,31 @@ impl VtDecoder {
             },
             "解码",
         )?;
+        let call_us = micros(started.elapsed());
+        let call_cpu = thread_cpu_us().saturating_sub(cpu);
         drop(sample);
-        match self.slot.lock().ok().and_then(|mut s| s.take()) {
-            Some(Ok(picture)) => Ok(Some(picture)),
-            Some(Err(e)) => Err(e),
-            None => Ok(None),
+        let (result, lock_us, copy_us, thread, described) = match self.slot.lock() {
+            Ok(mut s) => (
+                s.result.take(),
+                s.lock_us,
+                s.copy_us,
+                s.thread,
+                s.described.take(),
+            ),
+            Err(_) => (None, 0, 0, None, None),
+        };
+        if let Some(d) = described {
+            log::info!("VideoToolbox 解码输出：{d}");
         }
+        if result.is_some() {
+            let same_thread = thread == Some(std::thread::current().id());
+            self.stats
+                .add(call_us, call_cpu, lock_us, copy_us, same_thread);
+        }
+        if let Some(line) = self.stats.take_line() {
+            log::info!("{line}");
+        }
+        result.transpose()
     }
 }
 

@@ -42,6 +42,22 @@ void main() {
 }
 ";
 
+/// 当前 GL 上下文是哪块显卡、哪个驱动（`GL_VENDOR` / `GL_RENDERER` / `GL_VERSION`），写日志用：
+/// 双显卡的 Mac 上界面画在哪块卡上，影响解码出的画面要不要跨卡拷贝（见 `docs/research/M-mac-decode.md`）。
+/// 必须在 GL 上下文当前有效的线程上调用。
+#[must_use]
+pub fn describe(gl: &glow::Context) -> String {
+    // SAFETY: 调用方保证上下文当前有效；只读三个字符串。
+    unsafe {
+        format!(
+            "{} / {} / {}",
+            gl.get_parameter_string(glow::VENDOR),
+            gl.get_parameter_string(glow::RENDERER),
+            gl.get_parameter_string(glow::VERSION)
+        )
+    }
+}
+
 /// 一个窗口的 NV12 显示：着色器程序和两张纹理。在界面的绘制回调里（GL 线程上）创建、上传、绘制、销毁。
 #[derive(Debug)]
 pub struct Nv12Renderer {

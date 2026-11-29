@@ -249,7 +249,7 @@ pub trait HardwareDecoder: Send + std::fmt::Debug {
     fn decode(&mut self, data: &[u8]) -> Result<Option<(usize, usize, Vec<u32>)>, String>;
 
     /// 解一帧，交出 NV12（解码器本来就出 NV12：只拷贝，不在 CPU 上转颜色，界面在显卡上转）。
-    /// 返回 `Ok(None)` 的情况同 [`Self::decode`]。默认不支持（交 RGB 的解码器，例如 macOS 直接出 BGRA）。
+    /// 返回 `Ok(None)` 的情况同 [`Self::decode`]。默认不支持（交 RGB 的解码器，例如 macOS 默认让系统转成 BGRA）。
     ///
     /// # Errors
     /// 不支持，或解码出错。
@@ -270,6 +270,13 @@ impl HardwareDecoder for vt::VtDecoder {
     }
     fn decode(&mut self, data: &[u8]) -> Result<Option<(usize, usize, Vec<u32>)>, String> {
         vt::VtDecoder::decode(self, data)
+    }
+    // 设成出 NV12 时（PEERDESK_VT_NV12=1，见 docs/research/M-mac-decode.md）走和 Windows 一样的显卡显示
+    fn decode_nv12(&mut self, data: &[u8]) -> Result<Option<Nv12>, String> {
+        vt::VtDecoder::decode_nv12(self, data)
+    }
+    fn gives_nv12(&self) -> bool {
+        vt::VtDecoder::gives_nv12(self)
     }
 }
 
@@ -2739,6 +2746,50 @@ mod tests {
         assert!(open_system_hardware(64, 64, 30, 1_000_000).is_err());
         assert!(hardware_disabled(Some(std::ffi::OsStr::new("0"))));
         assert!(!hardware_disabled(Some(std::ffi::OsStr::new("1"))) && !hardware_disabled(None));
+    }
+
+    /// macOS 实机：VideoToolbox 设成出 NV12（IOSurface）时，经 `AutoH264Decoder` 直接交 NV12 给界面，
+    /// 裁掉按 16 对齐多出的行（360 → 368），两个平面和 OpenH264 解出的一样（H.264 解码按标准是逐位确定的，
+    /// 留 2 的余量）；仍是硬件解码，没有退回软件。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_videotoolbox_hands_nv12() {
+        let screen = picture(640, 360);
+        let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+        let frame = enc.encode(1, &screen, true, 200_000).unwrap().unwrap();
+        let (header, data) = FrameHeader::parse(&frame.payload).unwrap();
+        let mut soft = H264Decoder::new().unwrap();
+        let Some(Picture::Nv12(reference)) = soft.decode_picture(&header, data).unwrap() else {
+            panic!("OpenH264 应当交 NV12");
+        };
+        let hw: Box<dyn HardwareDecoder> = Box::new(vt::VtDecoder::with_output(true));
+        assert!(hw.gives_nv12());
+        let mut auto = AutoH264Decoder::with_hardware(Some(hw)).unwrap();
+        let started = std::time::Instant::now();
+        let Some(Picture::Nv12(shown)) = auto.decode_picture(&header, data).unwrap() else {
+            panic!("应当直接交 NV12");
+        };
+        eprintln!(
+            "VideoToolbox NV12 关键帧（含建会话）{:?}",
+            started.elapsed()
+        );
+        assert_eq!(auto.backend(), "硬件 VideoToolbox", "不能退回软件解码");
+        assert_eq!((shown.width(), shown.height()), (640, 360));
+        let (ry, ruv) = reference.planes();
+        let (sy, suv) = shown.planes();
+        assert_eq!((sy.len(), suv.len()), (ry.len(), ruv.len()));
+        let pairs = || ry.iter().chain(ruv).zip(sy.iter().chain(suv));
+        let worst = pairs().map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let same = pairs().filter(|(a, b)| a == b).count();
+        eprintln!(
+            "VideoToolbox NV12 和 OpenH264：{same}/{} 字节相同，最大差 {worst}",
+            ry.len() + ruv.len()
+        );
+        assert!(worst <= 2, "和 OpenH264 解出的差 {worst}");
+        // 设成出 NV12 时，RGB 接口（体检用）也照常能用
+        let mut plain = vt::VtDecoder::with_output(true);
+        let (w, h, pixels) = plain.decode(data).unwrap().unwrap();
+        assert!(w >= 640 && h >= 360 && pixels.len() == w * h);
     }
 
     /// macOS 实机：VideoToolbox 解 OpenH264 的码流（验证格式转换、颜色）；有硬件编码器时
