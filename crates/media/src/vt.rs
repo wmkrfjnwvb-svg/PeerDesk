@@ -769,6 +769,13 @@ impl VtEncoder {
         {
             self.bps = bps;
         }
+        // 低延迟码控下不设 DataRateLimits：Chrome 的注释“NOT compatible with EnableLowLatencyRateControl even though
+        // this fact is not documented”，而且“tends to make the encoder undershoot set bitrate”
+        // （`media/gpu/mac/vt_video_encode_accelerator_mac.mm:1493-1497`）。我们自己 11-25 的实测也是设了不管用：
+        // 300 kbps 时第一个关键帧仍有 94786 字节（见下）。单帧大小交给传输层的码控和在途上限。
+        if self.opts.low_latency {
+            return;
+        }
         // 两个限制（字节数、秒数成对）：
         // - 和 WebRTC 一样，每秒最多平均码率的 1.5 倍（大帧不至于把链路塞爆）；
         // - 大帧规则（见 crate::BIG_FRAME_US）：任意 100 ms 里不超过这 100 ms 按平均码率能发的量——
