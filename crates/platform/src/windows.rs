@@ -44,6 +44,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
     DIB_RGB_COLORS, HMONITOR, MONITORINFO, SRCCOPY,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
@@ -61,7 +62,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-use crate::capture::Grabber;
+use crate::capture::{Grabber, SysCounts};
 use crate::keymap::{to_windows, WinKey};
 use crate::pixel::{bgra_to_screen, screen_size, BYTES_PER_PIXEL};
 use crate::pointer::{to_pixel, to_virtual_desk};
@@ -247,6 +248,33 @@ struct DxgiGrabber {
     first: bool,
     /// 显示器在桌面上的范围（物理像素），GDI 用。
     rect: RECT,
+    /// 上次取走以来系统那一层的计数（见 [`SysCounts`]）。
+    counts: SysCounts,
+    /// 上一次问完 `AcquireNextFrame` 的时间。
+    last_ask: Option<Instant>,
+    /// 性能计数器每秒走多少（`LastPresentTime` 用它计时）；拿不到时为 0，不算“晚了多久”。
+    qpc_hz: i64,
+}
+
+/// 性能计数器现在的读数。
+fn qpc_now() -> Option<i64> {
+    let mut v = 0i64;
+    // SAFETY: 输出参数指向局部变量。
+    unsafe { QueryPerformanceCounter(&mut v) }.ok().map(|()| v)
+}
+
+/// 性能计数器每秒走多少；拿不到时为 0。
+fn qpc_hz() -> i64 {
+    let mut v = 0i64;
+    // SAFETY: 输出参数指向局部变量。
+    unsafe { QueryPerformanceFrequency(&mut v) }.map_or(0, |()| v)
+}
+
+/// 从性能计数器的读数 `then` 到现在过了多久；拿不到或倒退时为 `None`。
+fn qpc_since(then: i64, hz: i64) -> Option<Duration> {
+    let ticks = qpc_now()?.checked_sub(then).filter(|t| *t >= 0)?;
+    let micros = ticks.saturating_mul(1_000_000).checked_div(hz)?;
+    u64::try_from(micros).ok().map(Duration::from_micros)
 }
 
 fn create_device(
@@ -307,6 +335,21 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
             os("DuplicateOutput", &e)
         }
     })?;
+    // 显示器的刷新率和画面放在哪：系统合成的帧数受刷新率限制，判断“系统交来的帧少”时要先看它。
+    // SAFETY: 读刚打开的复制的描述。
+    let desc = unsafe { dup.GetDesc() };
+    let rate = desc.ModeDesc.RefreshRate;
+    log::info!(
+        "桌面复制：显示器 {}×{}，刷新率 {:.2} Hz，画面在{}",
+        desc.ModeDesc.Width,
+        desc.ModeDesc.Height,
+        f64::from(rate.Numerator) / f64::from(rate.Denominator.max(1)),
+        if desc.DesktopImageInSystemMemory.as_bool() {
+            "内存里"
+        } else {
+            "显存里"
+        },
+    );
     let i = &o.info;
     let rect = RECT {
         left: i.x,
@@ -330,6 +373,9 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         pending: Pending::Nothing,
         first: true,
         rect,
+        counts: SysCounts::default(),
+        last_ask: None,
+        qpc_hz: qpc_hz(),
     }))
 }
 
@@ -526,9 +572,17 @@ impl Grabber for DxgiGrabber {
         // 所以每次问一下（超时 0），没有就在锁外面睡一小会儿再问（见 capture::ASK_EVERY 的说明）。
         let first = self.first;
         let dup = &self.dup;
+        let counts = &mut self.counts;
+        let last_ask = &mut self.last_ask;
         let mut ask = |ms: u32| {
+            if let Some(prev) = *last_ask {
+                counts.max_gap = counts.max_gap.max(prev.elapsed());
+            }
+            counts.asks = counts.asks.saturating_add(1);
             // SAFETY: 两个输出参数都指向局部变量；成功后必须 ReleaseFrame（见下面）。
-            unsafe { dup.AcquireNextFrame(ms, &mut info, &mut resource) }
+            let got = unsafe { dup.AcquireNextFrame(ms, &mut info, &mut resource) };
+            *last_ask = Some(Instant::now());
+            got
         };
         let acquired = if first {
             ask(50)
@@ -553,6 +607,18 @@ impl Grabber for DxgiGrabber {
         }
         // 只有鼠标动了时 LastPresentTime 为 0：画面没变（画面里不含光标）。
         let presented = info.LastPresentTime != 0 && info.AccumulatedFrames > 0;
+        self.counts.hits = self.counts.hits.saturating_add(1);
+        if info.LastPresentTime == 0 {
+            self.counts.pointer_only = self.counts.pointer_only.saturating_add(1);
+        } else {
+            self.counts.composed = self
+                .counts
+                .composed
+                .saturating_add(u64::from(info.AccumulatedFrames));
+            if let Some(late) = qpc_since(info.LastPresentTime, self.qpc_hz) {
+                self.counts.max_late = self.counts.max_late.max(late);
+            }
+        }
         let staged = match resource.take() {
             Some(r) if presented => self.stage(r).map(Some),
             Some(_) | None => Ok(None),
@@ -608,6 +674,10 @@ impl Grabber for DxgiGrabber {
 
     fn native_size(&self) -> Option<(u16, u16)> {
         Some(self.native)
+    }
+
+    fn take_counts(&mut self) -> Option<SysCounts> {
+        Some(std::mem::take(&mut self.counts))
     }
 }
 

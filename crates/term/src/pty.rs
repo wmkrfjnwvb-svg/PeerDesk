@@ -303,7 +303,10 @@ mod tests {
 
     #[test]
     fn ps_finds_a_real_child_process() {
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let me = i32::try_from(std::process::id()).unwrap();
         let pid = i32::try_from(child.id()).unwrap();
         let found = ps_descendants(me);

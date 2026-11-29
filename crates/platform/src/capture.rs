@@ -81,6 +81,53 @@ pub(crate) trait Grabber {
     fn native_size(&self) -> Option<(u16, u16)> {
         None
     }
+
+    /// 取走上次以来系统那一层的计数（见 [`SysCounts`]）；系统不告诉我们这些时为 `None`。
+    fn take_counts(&mut self) -> Option<SysCounts> {
+        None
+    }
+}
+
+/// 系统那一层的计数，用来分清画面来得慢是因为程序没重画（系统没合成新画面），
+/// 还是系统合成了、我们拿晚了或者漏拿了。目前只有 Windows 的桌面复制告诉我们这些。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SysCounts {
+    /// 问了系统几次有没有新画面。
+    pub asks: u64,
+    /// 系统交来几次（包括只动了鼠标的）。
+    pub hits: u64,
+    /// 其中只动了鼠标、画面没变的次数。
+    pub pointer_only: u64,
+    /// 系统一共合成了几帧（两次交来之间合成的都算）。比交来的次数多，说明我们问得不够勤、漏了中间的帧。
+    pub composed: u64,
+    /// 系统合成好到我们拿到，最长隔了多久。
+    pub max_late: Duration,
+    /// 两次问之间最长隔了多久。超过帧间隔很多，说明采集线程在别处耽搁了。
+    pub max_gap: Duration,
+}
+
+impl SysCounts {
+    fn merge(&mut self, o: Self) {
+        self.asks = self.asks.saturating_add(o.asks);
+        self.hits = self.hits.saturating_add(o.hits);
+        self.pointer_only = self.pointer_only.saturating_add(o.pointer_only);
+        self.composed = self.composed.saturating_add(o.composed);
+        self.max_late = self.max_late.max(o.max_late);
+        self.max_gap = self.max_gap.max(o.max_gap);
+    }
+
+    /// 写进采集那一行诊断日志的部分。
+    fn describe(&self) -> String {
+        format!(
+            "；系统 问 {} 次、交来 {} 次（只动鼠标 {} 次）、合成 {} 帧，合成到拿到最长 {:.1} ms，两次问最长隔 {:.1} ms",
+            self.asks,
+            self.hits,
+            self.pointer_only,
+            self.composed,
+            self.max_late.as_secs_f64() * 1000.0,
+            self.max_gap.as_secs_f64() * 1000.0,
+        )
+    }
 }
 
 /// 在采集线程上打开读取器；出错重开时会再次调用。
@@ -133,6 +180,8 @@ struct State {
     stats: CaptureStats,
     /// 上次写诊断日志以来最慢的一次读取。
     window_max: Duration,
+    /// 上次写诊断日志以来系统那一层的计数（系统不告诉我们时为 `None`）。
+    sys: Option<SysCounts>,
 }
 
 #[derive(Debug, Default)]
@@ -262,6 +311,9 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
             let started = Instant::now();
             g.grab(spare.take()).map(|s| Some((s, started)))
         });
+        if let Some(c) = g.take_counts() {
+            shared.lock().sys.get_or_insert_default().merge(c);
+        }
         match result {
             Ok(Some((frame, started))) => {
                 failures = 0;
@@ -393,9 +445,13 @@ impl ScreenSource for ScreenCapture {
     }
 
     fn stats_line(&mut self) -> Option<String> {
-        let (now, max) = {
+        let (now, max, sys) = {
             let mut st = self.shared.lock();
-            (st.stats.clone(), std::mem::take(&mut st.window_max))
+            (
+                st.stats.clone(),
+                std::mem::take(&mut st.window_max),
+                st.sys.take(),
+            )
         };
         let grabs = now.grabs.saturating_sub(self.reported.grabs);
         let spent = now.total_grab.saturating_sub(self.reported.total_grab);
@@ -403,7 +459,7 @@ impl ScreenSource for ScreenCapture {
             .checked_div(u32::try_from(grabs).unwrap_or(u32::MAX))
             .unwrap_or_default();
         let line = format!(
-            "采集 新画面 {} 帧，读取 {} 次，读取耗时 {:.1}/{:.1} ms；{}；出错重开 {} 次{}",
+            "采集 新画面 {} 帧，读取 {} 次，读取耗时 {:.1}/{:.1} ms；{}；出错重开 {} 次{}{}",
             now.frames.saturating_sub(self.reported.frames),
             grabs,
             avg.as_secs_f64() * 1000.0,
@@ -424,6 +480,7 @@ impl ScreenSource for ScreenCapture {
                 .as_ref()
                 .filter(|_| now.reopens != self.reported.reopens)
                 .map_or_else(String::new, |e| format!("（{e}）")),
+            sys.map_or_else(String::new, |c| c.describe()),
         );
         self.reported = now;
         Some(line)
@@ -472,6 +529,8 @@ mod tests {
         targets: Mutex<Vec<(u16, u16)>>,
         /// 改尺寸失败一次。
         target_fails: std::sync::atomic::AtomicBool,
+        /// 每次等待后交一份系统那一层的计数（像 Windows 的桌面复制）。
+        sys: bool,
     }
 
     struct Fake(Arc<Script>);
@@ -533,6 +592,17 @@ mod tests {
 
         fn native_size(&self) -> Option<(u16, u16)> {
             Some((16, 8))
+        }
+
+        fn take_counts(&mut self) -> Option<SysCounts> {
+            self.0.sys.then_some(SysCounts {
+                asks: 3,
+                hits: 1,
+                pointer_only: 1,
+                composed: 2,
+                max_late: Duration::from_millis(3),
+                max_gap: Duration::from_millis(4),
+            })
         }
     }
 
@@ -611,8 +681,47 @@ mod tests {
         );
         let line = cap.stats_line().unwrap();
         assert!(line.contains("新画面 0 帧，读取 0 次"), "{line}");
+        assert!(!line.contains("；系统 问"), "{line}");
         // 旧缓冲区被还回来复用
         assert!(s.reused.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn system_counts_are_summed_per_line() {
+        let mut a = SysCounts {
+            asks: 1,
+            hits: 1,
+            pointer_only: 0,
+            composed: 1,
+            max_late: Duration::from_millis(9),
+            max_gap: Duration::from_millis(1),
+        };
+        a.merge(SysCounts {
+            asks: 2,
+            hits: 2,
+            pointer_only: 1,
+            composed: 5,
+            max_late: Duration::from_millis(2),
+            max_gap: Duration::from_millis(30),
+        });
+        assert_eq!(
+            a.describe(),
+            "；系统 问 3 次、交来 3 次（只动鼠标 1 次）、合成 6 帧，合成到拿到最长 9.0 ms，两次问最长隔 30.0 ms"
+        );
+        // 读取器交计数时，采集那一行带上这一秒的合计；不交的读取器（其他测试）不带
+        let s = Arc::new(Script {
+            sys: true,
+            ..Script::default()
+        });
+        push(&s, &[Step::Color(1), Step::Idle, Step::Idle]);
+        let mut cap = ScreenCapture::start(1000, opener(&s), Duration::from_secs(5)).unwrap();
+        drain(&s);
+        let line = cap.stats_line().unwrap();
+        assert!(line.contains("；系统 问 "), "{line}");
+        assert!(
+            line.ends_with("合成到拿到最长 3.0 ms，两次问最长隔 4.0 ms"),
+            "{line}"
+        );
     }
 
     #[test]
