@@ -741,7 +741,7 @@ async fn connect_session(
             decoder: None,
             record,
             session: session(identity, policy, args.auth.clone()),
-            deadline_us: 100_000,
+            deadline_us: host::FRAME_DEADLINE_US,
             duration: Some(Duration::from_secs(args.seconds)),
             clipboard: None,
             on_established: None,

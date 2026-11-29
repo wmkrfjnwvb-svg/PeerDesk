@@ -125,7 +125,7 @@ async fn attempt(
             decoder: None,
             record: None,
             session: cfg(&w.ctrl_id, ctrl_auth),
-            deadline_us: 100_000,
+            deadline_us: host::FRAME_DEADLINE_US,
             duration: Some(Duration::from_millis(200)),
             clipboard: None,
             on_established: None,
