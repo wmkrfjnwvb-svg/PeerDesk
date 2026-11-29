@@ -303,6 +303,8 @@ struct Pair<'a> {
     encode_time: Option<encode_time::Sampler>,
     /// 编好了、还在“编码中”的帧：（编完的本地时刻，分片），到时间才交给节奏器。
     held: std::collections::VecDeque<(Time, Vec<peerdesk_core::media::Outgoing>)>,
+    /// 每次画面变化到显示的等待（见 `Outcome::waits_us`）。
+    waits_us: Vec<u64>,
 }
 
 impl<'a> Pair<'a> {
@@ -439,6 +441,7 @@ impl<'a> Pair<'a> {
             received_bytes: 0,
             first_received: None,
             flow: flow::FlowLog::default(),
+            waits_us: Vec::new(),
         })
     }
 
@@ -850,6 +853,7 @@ impl<'a> Pair<'a> {
                 self.first_picture = Some(wait);
             } else {
                 acc.max_wait = acc.max_wait.max(wait);
+                self.waits_us.push(wait);
                 if wait > FREEZE_US {
                     acc.freezes += 1;
                     if self.trace_events {
@@ -1007,6 +1011,7 @@ impl<'a> Pair<'a> {
             received_bytes: self.received_bytes,
             first_received_us: self.first_received.map(Time::micros),
             flow: std::mem::take(&mut self.flow),
+            waits_us: std::mem::take(&mut self.waits_us),
         };
         if self.profile.on {
             use std::io::Write as _;

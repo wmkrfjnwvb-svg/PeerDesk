@@ -55,6 +55,9 @@ def num(x):
 
 def summarize(rows):
     fz = [num(r["freezes"]) for r in rows if num(r["freezes"]) is not None]
+    st = [num(r.get("stalls")) for r in rows if num(r.get("stalls")) is not None]
+    l50 = [num(r.get("picture_latency_p50_ms")) for r in rows if num(r.get("picture_latency_p50_ms")) is not None]
+    l95 = [num(r.get("picture_latency_p95_ms")) for r in rows if num(r.get("picture_latency_p95_ms")) is not None]
     mw = [num(r["max_wait_ms"]) for r in rows if num(r["max_wait_ms"]) is not None]
     r50 = [num(r["rate_time_p50_kbps"]) for r in rows if num(r["rate_time_p50_kbps"]) is not None]
     r5 = [num(r["rate_time_p5_kbps"]) for r in rows if num(r["rate_time_p5_kbps"]) is not None]
@@ -67,8 +70,11 @@ def summarize(rows):
     errors = sum(1 for r in rows if r.get("error"))
     return [
         str(len(rows)),
+        mean_2se(st),
+        p95(st),
+        median(l50),
+        median(l95),
         mean_2se(fz),
-        p95(fz),
         mean_2se(mw),
         p95(mw),
         median(r50),
@@ -81,8 +87,8 @@ def summarize(rows):
 
 
 HEAD = (
-    "| {k} | 世界 | 冻结（次） | 冻结 95% | 最长等待 ms | 最长等待 95% | 码率中位 kbps | 码率 5% kbps "
-    "| 没变清晰的停下（个） | 变清晰中位 ms | 首帧 ms | 出错 |\n|---|---|---|---|---|---|---|---|---|---|---|---|"
+    "| {k} | 世界 | 卡顿（次） | 卡顿 95% | 画面延迟中位 ms | 画面延迟 95% ms | 冻结（绝对，门槛用） | 最长等待 ms | 最长等待 95% | 码率中位 kbps | 码率 5% kbps "
+    "| 没变清晰的停下（个） | 变清晰中位 ms | 首帧 ms | 出错 |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
 )
 
 
@@ -120,6 +126,9 @@ def main():
         + "）。\n"
     )
     print("- 会话：L1（真 H.264），720p、30 帧，办公负载 33 秒；均值 ± 两倍标准误，95% 是世界之间的 95% 分位。")
+    print("- **卡顿**：画面变化到显示的等待减去这条路的基础单程（五段固定传播延迟之和）超过 200 ms 的次数；跨洋、中继跨洋以它为主。"
+          "**画面延迟**：等待本身，每个世界取中位和 95% 分位，表里是各世界的中位。**冻结（绝对）**：等待超过 200 ms，现有门槛用的定义，"
+          "跨洋时含物理延迟，不可比（a3-plan 第 15 节）。")
     print("- 可信度低的类型：Starlink（速率和丢包是假设）、酒店（没有现代公开测量）、蜂窝（合成轨迹，UCC 4G 是吞吐不是容量）、切网络（中断时长是假设）。")
     print("- **没有覆盖**：Wi-Fi 最差 1% 的分钟（清华 MobiSys 2016 的 P99 分钟均值 > 250 ms，原文没有持续时长的分布，a3-plan 第 13 节）；5G（Lumos5G 要账号）。")
     print(table("每格", "格", by(lambda r: r["cell"])))

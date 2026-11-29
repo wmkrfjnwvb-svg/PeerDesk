@@ -17,7 +17,8 @@
 //!
 //! 墙上耗时（`wall_ms`）是这个会话在它那条线程上用掉的时间；并行时核被别的会话抢占，会偏大。量速度用 `--jobs 1`。
 //!
-//! 列：见 [`HEADER`]。`fingerprint` 和 `PEERDESK_E2E_FINGERPRINTS` 里每行最后那个数相同（那个文件还会记场景的身份）。
+//! 列：见 [`HEADER`]。`stalls` 是“卡顿”（画面变化到显示的等待减去 `base_one_way_ms` 超过 200 ms 的次数），
+//! `picture_latency_*` 是等待本身的分位（“画面延迟”）；`freezes` 照旧是绝对的等待超过 200 ms（门槛用它）。`fingerprint` 和 `PEERDESK_E2E_FINGERPRINTS` 里每行最后那个数相同（那个文件还会记场景的身份）。
 //! `rate_p50_kbps`、`rate_p5_kbps` 按反馈的条数算（偏向有动静的时段，留着和以前的数对照）；
 //! `rate_time_p50_kbps`、`rate_time_p5_kbps` 按时间加权。`window_bytes` 是每两秒窗口发出的字节，分号隔开。
 
@@ -99,6 +100,10 @@ fn header() -> String {
             // 分段路径每段正向排队（毫秒，A → B 五段，分号隔开；不是分段路径为 -）
             "seg_mean_queue_ms",
             "seg_max_queue_ms",
+            "base_one_way_ms",
+            "picture_latency_p50_ms",
+            "picture_latency_p95_ms",
+            "stalls",
             "error",
         ]
         .map(str::to_owned),
@@ -152,6 +157,22 @@ fn segment_column(o: &Outcome, f: impl Fn(&peerdesk_e2e::SegmentTruth) -> f64) -
 
 fn row(world: &World, o: &Outcome, wall_ms: f64, source: &str) -> String {
     let (p50, p5) = rate_percentiles(o);
+    // A3 的“卡顿”和“画面延迟”（a3-plan 第 15 节）：画面变化到显示的等待减去这条路的基础单程超过 200 ms 算一次卡顿；
+    // 画面延迟是等待本身的分位。不进指纹，门槛照旧用 `freezes`（绝对的等待）
+    let base = world.scenario.network.base_one_way_us();
+    let stalls = o
+        .waits_us
+        .iter()
+        .filter(|w| w.saturating_sub(base) > peerdesk_e2e::FREEZE_US)
+        .count();
+    let mut sorted = o.waits_us.clone();
+    sorted.sort_unstable();
+    let latency = |p: usize| {
+        let i = (sorted.len().saturating_sub(1) * p).div_ceil(100);
+        sorted
+            .get(i)
+            .map_or("-".to_owned(), |w| format!("{:.1}", *w as f64 / 1000.0))
+    };
     let sharp: Vec<String> = o
         .phases
         .iter()
@@ -229,6 +250,10 @@ fn row(world: &World, o: &Outcome, wall_ms: f64, source: &str) -> String {
         source.to_owned(),
         segment_column(o, |s| s.mean_queue_ms),
         segment_column(o, |s| s.max_queue_ms),
+        format!("{:.1}", base as f64 / 1000.0),
+        latency(50),
+        latency(95),
+        stalls.to_string(),
         String::new(),
     ]);
     cols.join(",")
