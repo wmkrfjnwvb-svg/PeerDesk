@@ -791,6 +791,73 @@ pub fn mf_codec_api_report(width: u32, height: u32) -> Vec<String> {
     lines
 }
 
+#[cfg(windows)]
+pub use mf::EncodedSample;
+
+/// 测量用（`crates/e2e/tests/hw_quality.rs` 的编码延迟），产品不用：Media Foundation 编码器，每一帧带着交进去时给的
+/// 样本时间，交出的帧按样本时间对回是哪一帧（Chrome 也这样对，`media_foundation_video_encode_accelerator_win.cc`
+/// 取输出时的 `GetSampleTime`）。打开、交帧、取帧、排空和产品是同一个 `MfEncoder`：交帧时同样等它要输入、
+/// 交完同样最多等 20 ms（`OUTPUT_WAIT`），一次只交出一个帧。
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct MfLatencyProbe(mf::MfEncoder);
+
+#[cfg(windows)]
+impl MfLatencyProbe {
+    /// 本机的硬件编码器（和 [`open_system_hardware`] 打开的一样）。
+    ///
+    /// # Errors
+    /// 没有硬件编码器，或者打不开。
+    pub fn hardware(width: u32, height: u32, fps: u32, bps: u64) -> Result<Self, String> {
+        mf::MfEncoder::open(width, height, fps, bps).map(Self)
+    }
+
+    /// 系统自带的软件 H.264 MFT（同步 MFT，和 [`open_software_mft`] 打开的一样）。
+    ///
+    /// # Errors
+    /// 系统里没有，或者打不开。
+    pub fn software(width: u32, height: u32, fps: u32, bps: u64) -> Result<Self, String> {
+        mf::MfEncoder::open_software(width, height, fps, bps, true).map(Self)
+    }
+
+    /// 编码器名称。
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    /// 交一帧 NV12（同 [`HardwareEncoder::encode`]）：返回这一帧的样本时间（编码器没收时为 `None`）和这次交出的帧
+    /// （可能是之前交的）。
+    ///
+    /// # Errors
+    /// 编码器出错。
+    pub fn encode(
+        &mut self,
+        nv12: &[u8],
+        bps: u64,
+        force_key: bool,
+    ) -> Result<(Option<i64>, Option<EncodedSample>), String> {
+        let got = self.0.encode_sample(nv12, bps, force_key)?;
+        Ok((self.0.last_submitted(), got))
+    }
+
+    /// 取走一个编好的帧，不等（同 [`HardwareEncoder::poll`]）。
+    ///
+    /// # Errors
+    /// 编码器出错。
+    pub fn poll(&mut self) -> Result<Option<EncodedSample>, String> {
+        self.0.poll_sample()
+    }
+
+    /// 让编码器交出攒着的帧（同 [`HardwareEncoder::drain`]：发排空，最多等 500 ms 排空完成），之后用 [`Self::poll`] 取。
+    ///
+    /// # Errors
+    /// 编码器出错。
+    pub fn drain(&mut self) -> Result<(), String> {
+        self.0.drain()
+    }
+}
+
 /// H.264 编码器（OpenH264）。
 pub struct H264Encoder {
     fps: u32,
