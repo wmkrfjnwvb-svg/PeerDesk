@@ -418,6 +418,18 @@ struct How {
     allow_qp: bool,
 }
 
+/// 编码器交出的一帧。
+#[derive(Debug)]
+pub struct EncodedSample {
+    /// H.264 码流（Annex B）。
+    pub data: Vec<u8>,
+    /// 是关键帧。
+    pub key: bool,
+    /// 样本时间（100 ns 为单位）：编码器把交进去时给的时间带到输出上，按它能对回是哪一帧（Chrome 也这样对，
+    /// `media_foundation_video_encode_accelerator_win.cc` 取输出时的 `GetSampleTime`）。编码器没带时为 `None`。
+    pub time: Option<i64>,
+}
+
 /// 一个打开的硬件编码器。
 pub struct MfEncoder {
     activate: IMFActivate,
@@ -439,7 +451,9 @@ pub struct MfEncoder {
     /// 上一次交的帧编码器没收（`MF_E_NOTACCEPTING`）。
     rejected: bool,
     /// 编码器交出的帧（按顺序；硬件编码器可能攒几帧才交出，交出时可能一次好几帧）。
-    ready: std::collections::VecDeque<(Vec<u8>, bool)>,
+    ready: std::collections::VecDeque<EncodedSample>,
+    /// 上一次交给编码器的那一帧的样本时间（编码器没收时为 `None`）：测量编码延迟时拿它对输出（见 [`EncodedSample::time`]）。
+    submitted: Option<i64>,
     /// 交了活之后多久没动静（见 [`crate::stall`]）：超过 [`STALL`] 才算编码器卡住。
     stall: crate::stall::StallClock,
     bps: u64,
@@ -849,6 +863,7 @@ impl MfEncoder {
                 discontinuity: false,
                 rejected: false,
                 ready: std::collections::VecDeque::new(),
+                submitted: None,
                 stall: crate::stall::StallClock::new(STALL, Instant::now()),
                 bps,
                 quality,
@@ -1125,16 +1140,15 @@ impl MfEncoder {
         buffer
     }
 
-    /// 包着这一帧画面的样本：时间戳、时长，排空之后的第一帧标成不连续。
-    fn input_sample(&mut self, buffer: &IMFMediaBuffer) -> Result<IMFSample, String> {
+    /// 包着这一帧画面的样本：时间戳、时长，排空之后的第一帧标成不连续。返回样本和它的时间戳。
+    fn input_sample(&mut self, buffer: &IMFMediaBuffer) -> Result<(IMFSample, i64), String> {
         // SAFETY: 样本是新建的，缓冲区有效；参数是本地值。
         unsafe {
             let sample = MFCreateSample().map_err(|e| err("建样本", &e))?;
             sample.AddBuffer(buffer).map_err(|e| err("样本", &e))?;
             let duration = 10_000_000 / i64::from(self.fps);
-            sample
-                .SetSampleTime(self.frame.saturating_mul(duration))
-                .map_err(|e| err("时间戳", &e))?;
+            let time = self.frame.saturating_mul(duration);
+            sample.SetSampleTime(time).map_err(|e| err("时间戳", &e))?;
             sample
                 .SetSampleDuration(duration)
                 .map_err(|e| err("时长", &e))?;
@@ -1144,14 +1158,14 @@ impl MfEncoder {
                     .map_err(|e| err("不连续标记", &e))?;
             }
             self.frame = self.frame.saturating_add(1);
-            Ok(sample)
+            Ok((sample, time))
         }
     }
 
-    /// 取一帧输出：H.264 码流（Annex B）和是否关键帧。输出格式变了时返回 `None`：
+    /// 取一帧输出：H.264 码流（Annex B）、是否关键帧、样本时间。输出格式变了时返回 `None`：
     /// 异步 MFT 重新协商后会再发 HaveOutput，在那之前再调 ProcessOutput 会得到 E_UNEXPECTED
     /// （“灾难性故障 0x8000FFFF”，用户的 Intel 核显上试编一帧就这样失败过）。Chromium 也是这样等下一个事件。
-    fn output(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+    fn output(&mut self) -> Result<Option<EncodedSample>, String> {
         let sample = if self.provides_samples {
             None
         } else {
@@ -1201,7 +1215,8 @@ impl MfEncoder {
                     let data =
                         std::slice::from_raw_parts(ptr, usize::try_from(len).unwrap_or(0)).to_vec();
                     buffer.Unlock().map_err(|e| err("解锁输出", &e))?;
-                    Ok(Some((data, key)))
+                    let time = sample.GetSampleTime().ok();
+                    Ok(Some(EncodedSample { data, key, time }))
                 }
             }
             Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
@@ -1308,7 +1323,28 @@ impl MfEncoder {
         bps: u64,
         force_key: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        self.encode_sample(nv12, bps, force_key)
+            .map(|got| got.map(|s| (s.data, s.key)))
+    }
+
+    /// 同 [`Self::encode`]，交出的帧带着样本时间（测量编码延迟用，见 `crate::MfLatencyProbe`）；
+    /// 这一帧自己的样本时间看 [`Self::last_submitted`]。
+    ///
+    /// # Errors
+    /// 同 [`Self::encode`]。
+    pub fn encode_sample(
+        &mut self,
+        nv12: &[u8],
+        bps: u64,
+        force_key: bool,
+    ) -> Result<Option<EncodedSample>, String> {
         self.encode_picture(Picture::Memory(nv12), bps, force_key)
+    }
+
+    /// 上一次交给编码器的那一帧的样本时间；编码器没收（`MF_E_NOTACCEPTING`）或交之前就出错时为 `None`。
+    #[must_use]
+    pub const fn last_submitted(&self) -> Option<i64> {
+        self.submitted
     }
 
     /// 同 [`Self::encode`]，画面是采集交来的显卡画面（共享句柄，见 `peerdesk_core::frame::GpuHandle::D3d11Texture`）：
@@ -1326,6 +1362,7 @@ impl MfEncoder {
         force_key: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
         self.encode_picture(Picture::Shared(HANDLE(shared.cast_mut())), bps, force_key)
+            .map(|got| got.map(|s| (s.data, s.key)))
     }
 
     fn encode_picture(
@@ -1333,7 +1370,8 @@ impl MfEncoder {
         picture: Picture<'_>,
         bps: u64,
         force_key: bool,
-    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+    ) -> Result<Option<EncodedSample>, String> {
+        self.submitted = None;
         self.set_bitrate(bps);
         if force_key {
             if let Some(c) = &self.codec {
@@ -1371,11 +1409,14 @@ impl MfEncoder {
             Picture::Shared(handle) => self.texture_buffer(handle).map_err(turn_texture_off)?,
         };
         let (frame, discontinuity) = (self.frame, self.discontinuity);
-        let sample = self.input_sample(&buffer)?;
+        let (sample, time) = self.input_sample(&buffer)?;
         // SAFETY: 样本有效。
         match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
             // 同步 MFT 没有“要输入”的计数（一直是 0），减不下去
-            Ok(()) => self.need_input = self.need_input.saturating_sub(1),
+            Ok(()) => {
+                self.need_input = self.need_input.saturating_sub(1);
+                self.submitted = Some(time);
+            }
             // 编码器还没准备好收：这一帧不编（下一帧再说），不算出错；调用方不等它的输出
             Err(e) if e.code() == MF_E_NOTACCEPTING => {
                 self.need_input = 0;
@@ -1410,6 +1451,14 @@ impl MfEncoder {
 
     /// 取走一个编好的帧（不等）。
     pub fn poll(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+        self.poll_sample().map(|got| got.map(|s| (s.data, s.key)))
+    }
+
+    /// 同 [`Self::poll`]，交出的帧带着样本时间（测量编码延迟用）。
+    ///
+    /// # Errors
+    /// 同 [`Self::poll`]。
+    pub fn poll_sample(&mut self) -> Result<Option<EncodedSample>, String> {
         let _ = self.pump()?;
         Ok(self.ready.pop_front())
     }
