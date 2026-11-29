@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""A3-5：用微软挑战赛 Azure 上的大数据集核对我们的网络类型有没有漏掉的范围（a3-plan 第 5 节，只在本地跑）。
+
+!!! 许可：这两份数据只有免责声明、没写授权（见 scripts/fetch-ms-azure.py 的说明）。只在本地用：
+!!! 数据、片段、从数据算出的汇总统计都不进仓库（a3-plan 第 5 节）。这个脚本的输出默认写到仓库之外。
+!!! 仓库里只记“我们的类型漏了哪类形状”这种定性结论，补的是我们自己的类型参数和合成轨迹。
+
+用法：
+  python3 -I scripts/a3-azure-coverage.py fetch [--per-chunk N] [--dataset emulated|testbed]   按固定间隔取样，下载进缓存
+  python3 -I scripts/a3-azure-coverage.py report [--dataset emulated] [--out <仓库外的文件>]     归类、和我们的类型比
+缓存目录同 fetch-ms-azure.py（默认 ~/.cache/peerdesk/ms-azure/）。
+
+每通算：时长；容量的 p5 / p50 / p95（Mbps）；变化程度（容量的变异系数、相邻两步最大的跳变倍数）；
+低于 1 Mbps 的时间比例；丢包均值和“有丢包的步”的比例。按形状归类：
+- 固定：变异系数 < 0.1；再按中位分固定低（< 2 Mbps）、固定中（2–20）、固定高（≥ 20）；
+- 变化：变异系数 ≥ 0.1；其中最大跳变 ≥ 4 倍的算“阶跃”；
+- 突发丢包：有丢包的步 ≥ 1%，且平均丢包 ≥ 1%；
+- 限速：p95 和 p50 差不到 5%、而且整通都在一个整数 Mbps 附近（按 0.1 Mbps 取整后只有一个值）。
+然后和我们各类型抽样的范围比（数字取自 crates/e2e/src/nettype.rs 的注释，手抄在下面 OURS 里，改了那边要同步）。
+"""
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CACHE = Path(os.environ.get("PEERDESK_MS_AZURE_CACHE", "~/.cache/peerdesk/ms-azure")).expanduser()
+CHUNKS = {"emulated": 3, "testbed": 5}
+
+# 我们的类型：画面方向瓶颈容量的范围（Mbps），出处见 nettype.rs
+OURS = {
+    "fiber 上行": (20, 1000),
+    "wifi-cable 上行": (4, 20),
+    "wifi-dsl 上行": (1, 5),
+    "cellular 上行（合成，均值的 0.3–1.7 倍）": (5 / 4 * 0.3, 50 / 2 * 1.7),
+    "starlink 上行": (5, 20),
+    "hotel 限速": (2, 20),
+    "wifi 局域网": (10, 300),
+    "微软 24 通（仓库）": (0.1, 10),
+    "UCC 4G 下行（仓库）": (0, 173),
+}
+
+
+def run(args):
+    r = subprocess.run([sys.executable, "-I", str(HERE / "fetch-ms-azure.py"), *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"fetch-ms-azure.py {' '.join(args)} 失败：{r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout
+
+
+def fetch(dataset, per_chunk):
+    for n in range(CHUNKS[dataset]):
+        listing = run(["list", dataset, str(n), "--limit", "100000"])
+        names = [line.split()[-1] for line in listing.splitlines() if line.strip().endswith(".json")]
+        step = max(1, len(names) // per_chunk)
+        picked = sorted(names)[::step][:per_chunk]
+        for i in range(0, len(picked), 10):
+            run(["get", dataset, str(n), *picked[i : i + 10], "--max-mb", "30"])
+        print(f"{dataset} chunk {n}：{len(picked)} 通", file=sys.stderr)
+
+
+def stats(d):
+    cap = [x for x in d.get("true_capacity", []) if isinstance(x, (int, float)) and x == x]
+    loss = [x for x in d.get("true_loss_rate", []) if isinstance(x, (int, float)) and x == x]
+    if not cap:
+        return None
+    mb = sorted(c / 1e6 for c in cap)
+    q = lambda p: mb[min(len(mb) - 1, int(p * (len(mb) - 1)))]
+    mean = sum(mb) / len(mb)
+    sd = math.sqrt(sum((x - mean) ** 2 for x in mb) / len(mb))
+    seq = [c / 1e6 for c in cap]
+    jump = max((max(a, b) / max(min(a, b), 1e-3) for a, b in zip(seq, seq[1:])), default=1.0)
+    lossy = sum(1 for x in loss if x > 0) / max(1, len(loss))
+    loss_mean = sum(loss) / max(1, len(loss))
+    return {
+        "secs": len(cap) * 0.06,
+        "p5": q(0.05),
+        "p50": q(0.5),
+        "p95": q(0.95),
+        "cv": sd / max(mean, 1e-9),
+        "jump": jump,
+        "below1": sum(1 for x in mb if x < 1) / len(mb),
+        "lossy": lossy,
+        "loss_mean": loss_mean,
+        "levels": len(set(round(x, 1) for x in mb)),
+    }
+
+
+def shape(s):
+    out = []
+    if s["cv"] < 0.1:
+        out.append("固定低" if s["p50"] < 2 else ("固定中" if s["p50"] < 20 else "固定高"))
+    else:
+        out.append("阶跃" if s["jump"] >= 4 else "变化")
+    if s["lossy"] >= 0.01 and s["loss_mean"] >= 1:
+        out.append("突发丢包")
+    if s["levels"] == 1:
+        out.append("限速")
+    return out
+
+
+def report(dataset, out):
+    files = sorted(CACHE.glob(f"{dataset}_chunk_*/*.json"))
+    rows = []
+    for f in files:
+        try:
+            s = stats(json.loads(f.read_text()))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if s:
+            rows.append((f.name, s, shape(s)))
+    lines = [f"# A3-5 本地核对（{dataset}，{len(rows)} 通）——只在本地，不进仓库\n"]
+    from collections import Counter
+
+    c = Counter(tag for _, _, tags in rows for tag in tags)
+    lines.append("形状：" + "，".join(f"{k} {v}" for k, v in c.most_common()))
+    p50 = sorted(s["p50"] for _, s, _ in rows)
+    qq = lambda v, p: v[min(len(v) - 1, int(p * (len(v) - 1)))] if v else float("nan")
+    lines.append(f"\n各通容量中位的分布（Mbps）：p5 {qq(p50, .05):.2f} / p25 {qq(p50, .25):.2f} / p50 {qq(p50, .5):.2f} / p75 {qq(p50, .75):.2f} / p95 {qq(p50, .95):.2f}")
+    b1 = sorted(s["below1"] for _, s, _ in rows)
+    lines.append(f"低于 1 Mbps 的时间比例：中位 {qq(b1, .5) * 100:.1f}%，p90 {qq(b1, .9) * 100:.1f}%")
+    lm = sorted(s["loss_mean"] for _, s, _ in rows)
+    lines.append(f"平均丢包（%）：中位 {qq(lm, .5):.2f}，p90 {qq(lm, .9):.2f}，最大 {lm[-1] if lm else 0:.2f}")
+    jp = sorted(s["jump"] for _, s, _ in rows)
+    lines.append(f"相邻两步最大跳变倍数：中位 {qq(jp, .5):.1f}，p90 {qq(jp, .9):.1f}")
+    lines.append("\n## 和我们的类型比：每类的容量范围里落进了多少通（按各通的容量中位）\n")
+    for name, (lo, hi) in OURS.items():
+        k = sum(1 for _, s, _ in rows if lo <= s["p50"] <= hi)
+        lines.append(f"- {name} {lo:g}–{hi:g} Mbps：{k} 通")
+    covered = lambda s: any(lo <= s["p50"] <= hi for n, (lo, hi) in OURS.items() if "仓库" not in n)
+    miss = [(n, s) for n, s, _ in rows if not covered(s)]
+    lines.append(f"\n**网络类型（不算轨迹成员）覆盖不到的**：{len(miss)} 通（容量中位在所有类型的范围之外）")
+    for n, s in miss[:20]:
+        lines.append(f"  - {n}：中位 {s['p50']:.2f} Mbps，p5 {s['p5']:.2f}，变异系数 {s['cv']:.2f}，丢包 {s['loss_mean']:.2f}%")
+    text = "\n".join(lines) + "\n"
+    if out:
+        Path(out).write_text(text)
+    print(text)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["fetch", "report"])
+    ap.add_argument("--dataset", default="emulated", choices=list(CHUNKS))
+    ap.add_argument("--per-chunk", type=int, default=50)
+    ap.add_argument("--out")
+    a = ap.parse_args()
+    if a.out and Path(a.out).resolve().is_relative_to(HERE.parent):
+        raise SystemExit("报告不能写进仓库（数据没有授权，汇总统计也不进仓库）")
+    if a.cmd == "fetch":
+        fetch(a.dataset, a.per_chunk)
+    else:
+        report(a.dataset, a.out)
+
+
+if __name__ == "__main__":
+    main()
