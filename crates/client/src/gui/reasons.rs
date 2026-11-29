@@ -3,6 +3,7 @@
 //! `android/app/src/main/res/values*/strings.xml`（`reason_<代号>_cause`、`reason_<代号>_fix`）。
 
 use peerdesk_net::reason::{Action, Failure, Reason};
+use peerdesk_term::proto::RefuseCode;
 
 use super::i18n::{Lang, Strings};
 use super::transfers::{FileProblem, TransferFailure};
@@ -277,6 +278,78 @@ pub const fn fix(failure: &Failure, s: &Strings) -> &'static str {
     reason_text(failure.reason, s.lang).fix
 }
 
+/// 被控端拒绝终端的原因怎么说（按 `Refused` 里的种类；原文放进详情）。
+#[must_use]
+pub const fn term_refusal_text(kind: RefuseCode, lang: Lang) -> ReasonText {
+    match lang {
+        Lang::Zh => match kind {
+            RefuseCode::NoPermission => t(
+                "对方没有打开终端权限。",
+                "请对方在 PeerDesk 的“设置 → 远程终端”里打开“允许远程终端”，再点重试。",
+            ),
+            RefuseCode::Unavailable => t(
+                "对方的 PeerDesk 没有终端功能。",
+                "请对方把 PeerDesk 升级到最新版本。",
+            ),
+            RefuseCode::Revoked => t(
+                "对方关掉了终端权限，这个会话已经结束。",
+                "需要时请对方重新打开“允许远程终端”，再新开一个。",
+            ),
+            RefuseCode::ServiceMode => t(
+                "对方以无人值守服务运行，这种模式下暂时不能用终端。",
+                "请对方登录桌面、用 PeerDesk 桌面程序被控，再重试。",
+            ),
+            RefuseCode::TooManySessions => t(
+                "对方电脑上的终端会话满了（最多 8 个）。",
+                "接回一个不用的会话，用“结束会话”关掉它，再新开。",
+            ),
+            RefuseCode::NoSuchSession => t(
+                "这个会话已经不在了：它结束了，或者对方的 PeerDesk 重启过。",
+                "新开一个会话。",
+            ),
+            RefuseCode::ShellFailed => t(
+                "对方电脑上的命令行程序启动失败。",
+                "请对方确认自己的账户能正常登录、使用终端；原文在详情里。",
+            ),
+            RefuseCode::Other => t("对方拒绝了终端。", "原因见详情；处理后再重试。"),
+        },
+        Lang::En => match kind {
+            RefuseCode::NoPermission => t(
+                "The other computer has not allowed the terminal.",
+                "Ask them to turn on “Allow remote terminal” under Settings → Remote terminal in PeerDesk, then retry.",
+            ),
+            RefuseCode::Unavailable => t(
+                "PeerDesk on the other computer has no terminal support.",
+                "Ask them to update PeerDesk to the latest version.",
+            ),
+            RefuseCode::Revoked => t(
+                "The other computer turned off the terminal, so this session has ended.",
+                "Ask them to turn “Allow remote terminal” back on when needed, then start a new one.",
+            ),
+            RefuseCode::ServiceMode => t(
+                "The other computer runs as an unattended service, where the terminal is not available yet.",
+                "Ask them to sign in and host with the PeerDesk desktop app, then retry.",
+            ),
+            RefuseCode::TooManySessions => t(
+                "The other computer already has the maximum of 8 terminal sessions.",
+                "Reattach one you no longer need, end it with End session, then start a new one.",
+            ),
+            RefuseCode::NoSuchSession => t(
+                "This session no longer exists: it ended, or PeerDesk on the other computer restarted.",
+                "Start a new session.",
+            ),
+            RefuseCode::ShellFailed => t(
+                "The shell failed to start on the other computer.",
+                "Ask them to check that their account can sign in and use a terminal. The details have the original message.",
+            ),
+            RefuseCode::Other => t(
+                "The other computer refused the terminal.",
+                "The details say why. Fix that and retry.",
+            ),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +462,32 @@ mod tests {
             EN.server_settings
         );
         assert_eq!(action_label(Action::Diagnostics, &ZH), ZH.copy_details);
+    }
+
+    #[test]
+    fn terminal_refusals_have_a_cause_and_a_fix_for_every_code() {
+        for code in [
+            RefuseCode::Other,
+            RefuseCode::NoPermission,
+            RefuseCode::ServiceMode,
+            RefuseCode::TooManySessions,
+            RefuseCode::ShellFailed,
+            RefuseCode::NoSuchSession,
+            RefuseCode::Revoked,
+            RefuseCode::Unavailable,
+        ] {
+            let zh = term_refusal_text(code, Lang::Zh);
+            let en = term_refusal_text(code, Lang::En);
+            assert!(!zh.cause.is_empty() && !zh.fix.is_empty(), "{code:?}");
+            assert!(!has_ascii_word(zh.cause) && !en.cause.is_empty() && !en.fix.is_empty());
+        }
+        // 去哪里打开权限：和被控端设置页的名字一致
+        assert!(term_refusal_text(RefuseCode::NoPermission, Lang::Zh)
+            .fix
+            .contains(ZH.allow_terminal));
+        assert!(term_refusal_text(RefuseCode::NoPermission, Lang::En)
+            .fix
+            .contains(EN.allow_terminal));
+        assert!(peerdesk_net::term::NOT_ALLOWED.contains(ZH.allow_terminal));
     }
 }

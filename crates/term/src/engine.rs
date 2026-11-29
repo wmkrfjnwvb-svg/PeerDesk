@@ -614,6 +614,7 @@ impl Session {
         let mut out = Vec::new();
         if self.cur.is_some() {
             out.push(Effect::Send(TermMsg::Refused {
+                code: crate::proto::RefuseCode::Revoked,
                 reason: reason.into(),
             }));
         }
@@ -1351,6 +1352,7 @@ mod tests {
         assert_eq!(
             fx[0],
             Effect::Send(TermMsg::Refused {
+                code: crate::proto::RefuseCode::Revoked,
                 reason: "bye".into()
             })
         );

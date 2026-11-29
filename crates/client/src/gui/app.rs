@@ -52,7 +52,7 @@ const CODE_WIDE: f32 = 640.0;
 /// 设备表：设备码、上次连接、操作三列的宽度（名称用剩下的）。
 const COL_CODE: f32 = 150.0;
 const COL_LAST: f32 = 110.0;
-const COL_ACTIONS: f32 = 200.0;
+const COL_ACTIONS: f32 = 270.0;
 /// 设备表的行高：设备（两行字）、分组（一行字）、表头。
 const ROW_HEIGHT: f32 = 56.0;
 const GROUP_ROW_HEIGHT: f32 = 40.0;
@@ -71,6 +71,10 @@ const STATUS_FADE: Duration = Duration::from_secs(6);
 const PAGE_ENV: &str = "PEERDESK_GUI_PAGE";
 /// 启动时设备列表看哪一栏（recent、favorites、groups、network），截图用。
 const TAB_ENV: &str = "PEERDESK_GUI_TAB";
+/// 启动就打开终端窗口、看某个状态（live、reconnecting、refused、exited、picker），截图用；
+/// 终端里显示 `PEERDESK_GUI_TERM_DATA` 指向的录制字节（`crates/term/tests/data/*.raw`）。
+const TERM_ENV: &str = "PEERDESK_GUI_TERM";
+const TERM_DATA_ENV: &str = "PEERDESK_GUI_TERM_DATA";
 /// 预览 macOS 授权引导的环境变量（值是 macOS 主版本号）。
 const PREVIEW_MAC_ENV: &str = "PEERDESK_GUI_PREVIEW_MAC";
 /// 权限向导多久重新检查一次权限。
@@ -151,6 +155,8 @@ enum Act {
     Connect(Id),
     /// 连接后打开文件管理。
     Files(Id),
+    /// 连接后打开终端。
+    Terminal(Id),
     /// 收藏或取消收藏。
     Favorite(Id, bool),
     /// 把设备移到分组（`None` 是未分组）。
@@ -214,6 +220,12 @@ struct App {
     files: super::files_window::FilesWindow,
     /// 在设备列表里点了“文件传输”的设备地址：连上之后自动打开它的文件管理。
     files_after: Option<String>,
+    /// 终端窗口。
+    terminal: super::terminal_window::TerminalWindow,
+    /// 在设备列表里点了“终端”的设备地址：连上之后自动打开它的终端。
+    terminal_after: Option<String>,
+    /// 被控端的终端（“允许远程终端”开关接在它上面）。
+    term_host: Arc<peerdesk_net::term::TermHost>,
     serial: u64,
     status: Status,
     selftest: bool,
@@ -273,6 +285,7 @@ impl App {
         ui.selectable_value(&mut chosen, Lang::Zh, "中文");
         if chosen != current {
             self.s = strings(chosen);
+            self.terminal.set_strings(self.s);
             peerdesk_net::rendezvous::set_prefer_ipv6(chosen.prefers_ipv6());
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Title(self.s.app_title.to_owned()));
@@ -298,6 +311,23 @@ impl App {
         let server = ServerSettings::load(&data_dir);
         crate::crashreport::upload_in_background(&data_dir, server.server(s).ok());
         let ctx2 = ctx.clone();
+        let ctx3 = ctx.clone();
+        let term_host = super::terminal::host::install(&data_dir);
+        let mut terminal = super::terminal_window::TerminalWindow::new(
+            s,
+            Arc::new(move || ctx3.request_repaint()),
+            fonts.system_cjk.is_none(),
+        );
+        // PEERDESK_GUI_TERM=live|reconnecting|refused|exited|picker：启动就打开终端（截图用）
+        if let Some(scenario) = std::env::var(TERM_ENV)
+            .ok()
+            .and_then(|v| super::terminal_window::Preview::parse(&v))
+        {
+            let bytes = std::env::var_os(TERM_DATA_ENV)
+                .and_then(|p| std::fs::read(p).ok())
+                .unwrap_or_default();
+            terminal.preview(scenario, &bytes, ctx.style().visuals.dark_mode);
+        }
         let (bg, tray_status) = Background::new(ctx, s, &data_dir, lock);
         let status = tray_status.unwrap_or(status);
         let auto_host = !data_dir.join(HOST_OFF_FILE).exists();
@@ -360,6 +390,9 @@ impl App {
                 w
             },
             files_after: None,
+            terminal,
+            terminal_after: None,
+            term_host,
             serial: 0,
             status,
             selftest: std::env::var_os(SELFTEST_ENV).is_some(),
@@ -873,6 +906,65 @@ impl App {
                 self.host_status_block(ui, p, &badge);
             }
         });
+        self.terminal_in_use(ui, p);
+    }
+
+    /// 有人正在用这台电脑的终端：一直显示，被控端的人知道，并且一键就能关掉。
+    fn terminal_in_use(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let attached = self.term_host.attached();
+        let sessions = self.term_host.list().len();
+        if sessions > 0 {
+            // 会话的状态在后台变（对方接入、离开）：隔一会儿看一眼
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        if attached == 0 {
+            return;
+        }
+        ui.add_space(space::S8);
+        let mut off = false;
+        notice(ui, p, Signal::Relay, |ui, colors| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(icon::TERMINAL_WINDOW).color(colors.solid));
+                ui.label(RichText::new(s.terminal_in_use).color(colors.text));
+                off = link_button(ui, p, s.terminal_turn_off).clicked();
+            });
+        });
+        if off {
+            self.set_terminal_allowed(false);
+        }
+    }
+
+    /// 打开、关闭“允许远程终端”：记住，并且马上生效（关掉立刻结束所有终端会话）。
+    fn set_terminal_allowed(&mut self, on: bool) {
+        match super::terminal::host::set_allowed(&self.data_dir, on) {
+            Ok(()) => self.term_host.set_enabled(on),
+            Err(e) => self.status = Status::error(e.to_string()),
+        }
+    }
+
+    /// 设置页的“远程终端”：开关、风险说明、现在有几个会话。
+    fn terminal_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let mut on = self.term_host.enabled();
+        let mut changed = false;
+        panel(ui, p, |ui| {
+            section_title(ui, s.section_terminal, |_| {});
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S10;
+                changed = toggle(ui, p, &mut on, s.allow_terminal, true).changed();
+                ui.label(text(s.allow_terminal, font::BODY, Weight::Semibold));
+            });
+            ui.add(egui::Label::new(RichText::new(s.allow_terminal_hint).color(p.muted)).wrap());
+            let sessions = self.term_host.list().len();
+            if sessions > 0 {
+                ui.add_space(space::S6);
+                ui.label(s.terminal_sessions.replace("{n}", &sessions.to_string()));
+            }
+        });
+        if changed {
+            self.set_terminal_allowed(on);
+        }
     }
 
     /// 连接表单下面那一行：连接进度、没连上的原因（都在原地说，不弹窗）。
@@ -1057,6 +1149,11 @@ impl App {
                 self.connect_device(id, true);
                 Ok(())
             }
+            Act::Terminal(id) => {
+                self.connect_device(id, false);
+                self.terminal_after = self.book.device(id).map(|d| d.addr.clone());
+                Ok(())
+            }
             Act::Favorite(id, on) => self.book.set_favorite(id, on, now),
             Act::Move(id, group) => self.book.move_device(id, group, now),
             Act::Copy(id) => {
@@ -1162,6 +1259,13 @@ impl App {
         };
         if ui.button(favorite).clicked() {
             acts.push(Act::Favorite(id, !device.favorite));
+        }
+        if ui
+            .button(format!("{}  {}", icon::TERMINAL_WINDOW, s.row_terminal))
+            .on_hover_text(s.terminal_after_connect)
+            .clicked()
+        {
+            acts.push(Act::Terminal(id));
         }
         if ui.button(s.rename).clicked() {
             acts.push(Act::Edit(Editing::RenameDevice(id)));
@@ -1301,6 +1405,12 @@ impl App {
             } else {
                 self.menu_open.filter(|m| *m != id)
             };
+            if secondary_button(&mut cell, p, s.row_terminal, ControlSize::Medium, true)
+                .on_hover_text(s.terminal_after_connect)
+                .clicked()
+            {
+                acts.push(Act::Terminal(id));
+            }
             if secondary_button(&mut cell, p, s.row_files, ControlSize::Medium, true).clicked() {
                 acts.push(Act::Files(id));
             }
@@ -1673,6 +1783,8 @@ impl App {
         if let Some(status) = self.bg.settings_card(ui, p, s) {
             self.status = status;
         }
+        ui.add_space(space::S12);
+        self.terminal_settings(ui, p);
         ui.add_space(space::S12);
 
         panel(ui, p, |ui| {
@@ -2212,13 +2324,26 @@ impl eframe::App for App {
         let s = self.s;
         let mut remembered = Vec::new();
         let mut open_files = None;
+        let mut open_terminal = None;
         let mut files_after = self.files_after.take();
+        let mut terminal_after = self.terminal_after.take();
         self.views.retain_mut(|(viewer, remember)| {
             let outcome = viewer.show(ctx, s);
             if outcome.open_files {
                 open_files = Some(viewer.title().to_owned());
             }
+            if outcome.open_terminal {
+                open_terminal = Some(viewer.title().to_owned());
+            }
             if outcome.connected {
+                // 从设备列表点的“终端”：连上了就打开这台设备的终端
+                if remember
+                    .as_ref()
+                    .is_some_and(|r| terminal_after.as_deref() == Some(r.addr.as_str()))
+                {
+                    open_terminal = Some(viewer.title().to_owned());
+                    terminal_after = None;
+                }
                 // 从设备列表点的“文件传输”：连上了就打开这台设备的文件管理
                 if remember
                     .as_ref()
@@ -2238,6 +2363,7 @@ impl eframe::App for App {
             outcome.open
         });
         self.files_after = files_after;
+        self.terminal_after = terminal_after;
         // 文件管理：在当前的远程会话上浏览、传文件
         if let Some(title) = open_files {
             self.files.open_for(&title);
@@ -2251,6 +2377,20 @@ impl eframe::App for App {
             })
             .collect();
         self.files.show(ctx, &sessions);
+        // 终端：走远程会话的连接
+        if let Some(title) = open_terminal {
+            self.terminal.open_for(&title);
+        }
+        let remotes: Vec<super::terminal_window::Remote> = self
+            .views
+            .iter()
+            .map(|(viewer, _)| super::terminal_window::Remote {
+                title: viewer.title().to_owned(),
+                link: viewer.files_link(),
+                phase: viewer.phase().clone(),
+            })
+            .collect();
+        self.terminal.show(ctx, &remotes);
         for (r, os, name) in remembered {
             if let Err(e) = self.book.remember(&r.addr, &r.pin, os, &name, unix_now()) {
                 self.status = Status::error(book_error(&e, s));

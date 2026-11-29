@@ -571,6 +571,106 @@ pub struct Strings {
     pub autostart_off: &'static str,
     pub autostart_fallback: &'static str,
     pub autostart_failed: &'static str,
+    /// 设备列表、远程工具条上的“终端”。
+    pub row_terminal: &'static str,
+    /// 设备列表里“终端”按钮的提示。
+    pub terminal_after_connect: &'static str,
+    /// 终端窗口的标题。
+    pub term_window_title: &'static str,
+    /// 新开标签。
+    pub term_new_tab: &'static str,
+    /// 关掉标签的提示。
+    pub term_close_tab: &'static str,
+    /// 结束会话。
+    pub term_end_session: &'static str,
+    /// 结束会话的说明。
+    pub term_end_hint: &'static str,
+    /// 菜单：接回其他会话。
+    pub term_reattach_menu: &'static str,
+    /// 更多操作。
+    pub term_more: &'static str,
+    /// 复制。
+    pub term_copy: &'static str,
+    /// 粘贴。
+    pub term_paste: &'static str,
+    /// 复制好了。
+    pub term_copied: &'static str,
+    /// 终端窗口里没有远程会话。
+    pub term_no_remote: &'static str,
+    /// 等远程会话连上。
+    pub term_waiting_remote: &'static str,
+    /// 没有标签。
+    pub term_no_tabs: &'static str,
+    /// 正在列会话。
+    pub term_listing: &'static str,
+    /// 会话列表的标题。
+    pub term_pick_title: &'static str,
+    /// 会话列表的说明。
+    pub term_pick_hint: &'static str,
+    /// 接回。
+    pub term_pick_reattach: &'static str,
+    /// 新开一个会话。
+    pub term_pick_new: &'static str,
+    /// 取消。
+    pub term_pick_cancel: &'static str,
+    /// 会话的时间。
+    pub term_pick_meta: &'static str,
+    /// 已退出的会话。
+    pub term_pick_exited: &'static str,
+    /// 没有标题的会话。
+    pub term_session_n: &'static str,
+    /// 列不出会话。
+    pub term_list_failed: &'static str,
+    /// 重试。
+    pub term_retry: &'static str,
+    /// 正在打开。
+    pub term_connecting: &'static str,
+    /// 重连中。
+    pub term_reconnecting: &'static str,
+    /// 等远程会话回来。
+    pub term_waiting_link: &'static str,
+    /// 放弃重连。
+    pub term_gave_up: &'static str,
+    /// 放弃重连的办法。
+    pub term_gave_up_fix: &'static str,
+    /// 重新接入。
+    pub term_reattach: &'static str,
+    /// 远程会话结束后的办法。
+    pub term_remote_ended_fix: &'static str,
+    /// 新开的终端马上被关掉。
+    pub term_stream_closed: &'static str,
+    /// 办法。
+    pub term_stream_closed_fix: &'static str,
+    /// 打不开流。
+    pub term_open_failed: &'static str,
+    /// 办法。
+    pub term_open_failed_fix: &'static str,
+    /// 对方版本太旧。
+    pub term_unsupported: &'static str,
+    /// 办法。
+    pub term_unsupported_fix: &'static str,
+    /// 进程已退出。
+    pub term_exited: &'static str,
+    /// 跳过输出的分隔线。
+    pub term_skipped: &'static str,
+    /// 缺字。
+    pub term_missing_glyphs: &'static str,
+    /// 没有系统中日韩字体。
+    pub term_no_cjk_font: &'static str,
+    /// 缺字的办法。
+    pub term_font_fix: &'static str,
+    /// 设置：远程终端。
+    pub section_terminal: &'static str,
+    /// 允许远程终端。
+    pub allow_terminal: &'static str,
+    /// 允许远程终端的风险。
+    pub allow_terminal_hint: &'static str,
+    /// 终端会话的数量。
+    pub terminal_sessions: &'static str,
+    /// 有人在用终端。
+    pub terminal_in_use: &'static str,
+    /// 关闭远程终端。
+    pub terminal_turn_off: &'static str,
 }
 
 /// 中文。
@@ -851,6 +951,56 @@ pub const ZH: Strings = Strings {
     autostart_off: "已关闭开机自启和自动恢复",
     autostart_fallback: "系统的服务管理器用不了，已改用 PeerDesk 自带的守护进程开机自启（守护进程本身被杀时不会恢复）",
     autostart_failed: "设置开机自启失败",
+    row_terminal: "终端",
+    terminal_after_connect: "连上以后打开这台电脑的终端（shell）",
+    term_window_title: "PeerDesk — 终端",
+    term_new_tab: "新开一个终端",
+    term_close_tab: "关掉标签（会话在对方电脑上接着运行，可以再接回）",
+    term_end_session: "结束会话",
+    term_end_hint: "结束对方电脑上的这个 shell 和它启动的所有程序",
+    term_reattach_menu: "接回其他会话…",
+    term_more: "更多",
+    term_copy: "复制",
+    term_paste: "粘贴",
+    term_copied: "已复制",
+    term_no_remote: "先连接一台电脑：终端走远程会话的连接。",
+    term_waiting_remote: "正在等 {device} 连上…",
+    term_no_tabs: "没有打开的终端",
+    term_listing: "正在查看 {device} 上的终端会话…",
+    term_pick_title: "{device} 上有 {n} 个终端会话",
+    term_pick_hint: "接回一个，从断开的地方接着看；也可以新开一个。",
+    term_pick_reattach: "接回",
+    term_pick_new: "新开一个",
+    term_pick_cancel: "取消",
+    term_pick_meta: "开始于 {started} · 最后输出 {output}",
+    term_pick_exited: "已退出（还能看最后的输出）",
+    term_session_n: "会话 {id}",
+    term_list_failed: "查不到 {device} 上的终端会话",
+    term_retry: "重试",
+    term_connecting: "正在打开终端…",
+    term_reconnecting: "连接断了，正在重新接入（第 {n} 次）。内容留着，接上后从断开的地方接着显示；期间不能输入。",
+    term_waiting_link: "连接断了，等远程会话重新连上就接回（会话还在对方电脑上运行）；期间不能输入。",
+    term_gave_up: "重新接入了 {n} 次都没成功，会话还在对方电脑上运行。",
+    term_gave_up_fix: "检查网络后点“重新接入”。",
+    term_reattach: "重新接入",
+    term_remote_ended_fix: "重新连接这台电脑后点“重新接入”：会话还在对方电脑上运行。",
+    term_stream_closed: "对方马上关掉了终端连接，可能是还不支持终端的旧版本。",
+    term_stream_closed_fix: "把对方的 PeerDesk 升级到最新版本后重试。",
+    term_open_failed: "打不开终端连接。",
+    term_open_failed_fix: "检查和对方的连接后重试；还不行就把详情发给我们。",
+    term_unsupported: "对方的 PeerDesk 版本太旧，不支持终端。",
+    term_unsupported_fix: "把对方的 PeerDesk 升级到最新版本。",
+    term_exited: "进程已退出（代码 {code}）。按回车开一个新的。",
+    term_skipped: "跳过了约 {n} 行输出（网络跟不上），完整内容在被控端",
+    term_missing_glyphs: "有 {n} 个字这台电脑的字体里没有，显示成了方框。",
+    term_no_cjk_font: "没找到系统的中日韩字体，终端里不常用的中文、日文、韩文会显示成方框。",
+    term_font_fix: "安装 Noto Sans CJK（Linux 上是 fonts-noto-cjk 包）或文泉驿微米黑，然后重开 PeerDesk。",
+    section_terminal: "远程终端",
+    allow_terminal: "允许远程终端",
+    allow_terminal_hint: "打开后，连上这台电脑的人可以用你的账户运行任何命令（等于把你的 shell 交给对方）。只在信任对方时打开；关掉会立刻结束所有终端会话。",
+    terminal_sessions: "这台电脑上有 {n} 个终端会话在运行（没人连着也不会结束）。",
+    terminal_in_use: "对方正在用这台电脑的终端（命令以你的身份运行）",
+    terminal_turn_off: "关闭远程终端",
 };
 
 /// 英文。
@@ -1132,6 +1282,56 @@ pub const EN: Strings = Strings {
     autostart_off: "Start at login and auto-restart are off",
     autostart_fallback: "The system service manager is not available, so PeerDesk uses its own guard process at login (it is not restarted if the guard itself is killed)",
     autostart_failed: "Could not set up start at login",
+    row_terminal: "Terminal",
+    terminal_after_connect: "Connect, then open a terminal (shell) on this computer",
+    term_window_title: "PeerDesk — Terminal",
+    term_new_tab: "New terminal",
+    term_close_tab: "Close tab (the session keeps running on the other computer; you can reattach)",
+    term_end_session: "End session",
+    term_end_hint: "Ends this shell and everything it started on the other computer",
+    term_reattach_menu: "Reattach a session…",
+    term_more: "More",
+    term_copy: "Copy",
+    term_paste: "Paste",
+    term_copied: "Copied",
+    term_no_remote: "Connect to a computer first: the terminal runs over the remote session.",
+    term_waiting_remote: "Waiting for {device} to connect…",
+    term_no_tabs: "No terminals open",
+    term_listing: "Checking terminal sessions on {device}…",
+    term_pick_title: "Terminal sessions on {device}: {n}",
+    term_pick_hint: "Reattach one to pick up where you left off, or start a new one.",
+    term_pick_reattach: "Reattach",
+    term_pick_new: "New session",
+    term_pick_cancel: "Cancel",
+    term_pick_meta: "started {started} · last output {output}",
+    term_pick_exited: "exited (the last output is still there)",
+    term_session_n: "Session {id}",
+    term_list_failed: "Could not list the terminal sessions on {device}",
+    term_retry: "Retry",
+    term_connecting: "Opening the terminal…",
+    term_reconnecting: "Connection lost. Reattaching (attempt {n}). Output continues where it stopped once reattached; typing is paused.",
+    term_waiting_link: "Connection lost. Will reattach once the remote session is back (the session is still running on the other computer). Typing is paused.",
+    term_gave_up: "Reattaching failed {n} times. The session is still running on the other computer.",
+    term_gave_up_fix: "Check the network, then click Reattach.",
+    term_reattach: "Reattach",
+    term_remote_ended_fix: "Reconnect to this computer, then click Reattach: the session is still running there.",
+    term_stream_closed: "The other side closed the terminal right away; it may be an older version without terminal support.",
+    term_stream_closed_fix: "Update PeerDesk on the other computer, then retry.",
+    term_open_failed: "Could not open the terminal connection.",
+    term_open_failed_fix: "Check the connection to the other computer and retry. If it still fails, send us the details.",
+    term_unsupported: "PeerDesk on the other computer is too old for the terminal.",
+    term_unsupported_fix: "Update PeerDesk on the other computer.",
+    term_exited: "The process exited (code {code}). Press Enter to start a new one.",
+    term_skipped: "About {n} lines of output were skipped (the network couldn't keep up). The full output is on the host.",
+    term_missing_glyphs: "{n} characters are not in this computer's fonts and show as boxes.",
+    term_no_cjk_font: "No CJK system font was found, so less common Chinese, Japanese and Korean characters in the terminal show as boxes.",
+    term_font_fix: "Install Noto Sans CJK (the fonts-noto-cjk package on Linux) or WenQuanYi Micro Hei, then restart PeerDesk.",
+    section_terminal: "Remote terminal",
+    allow_terminal: "Allow remote terminal",
+    allow_terminal_hint: "When on, whoever connects to this computer can run any command as your user account (it is your shell). Turn it on only for people you trust; turning it off ends every terminal session at once.",
+    terminal_sessions: "Terminal sessions running on this computer: {n} (they keep running when nobody is connected).",
+    terminal_in_use: "Someone is using this computer's terminal (commands run as you)",
+    terminal_turn_off: "Turn off remote terminal",
 };
 
 #[cfg(test)]

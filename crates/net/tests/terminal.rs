@@ -21,7 +21,7 @@ use peerdesk_net::stream::{read_kind, StreamKind};
 use peerdesk_net::term::{self, TermConfig, TermEvent, TermHost, TermSession};
 use peerdesk_net::{Identity, Link, Node};
 use peerdesk_term::emu::Emu;
-use peerdesk_term::proto::{CellSize, Theme};
+use peerdesk_term::proto::{CellSize, RefuseCode, Theme};
 use peerdesk_term::shell::{shell_spec, HostOs, ShellSpec};
 
 const COLS: u16 = 100;
@@ -129,6 +129,7 @@ async fn open(rig: &Rig) -> TermSession {
 }
 
 /// 收事件，累积所有输出（快照也算），直到文本里出现 `needle`。返回花了多久。
+/// 处理完每个事件就确认（`Ack` 的意思是“处理完了”，由应用发）。
 struct Reader {
     text: Vec<u8>,
     events: Vec<TermEvent>,
@@ -156,7 +157,7 @@ impl Reader {
             }
             TermEvent::Opened { .. }
             | TermEvent::Exit { .. }
-            | TermEvent::Refused(_)
+            | TermEvent::Refused { .. }
             | TermEvent::Closed(_) => {}
         }
         self.events.push(ev);
@@ -171,7 +172,10 @@ impl Reader {
         while !self.has(needle) {
             let left = Duration::from_secs(secs).saturating_sub(start.elapsed());
             match tokio::time::timeout(left, s.events.recv()).await {
-                Ok(Some(ev)) => self.take(ev),
+                Ok(Some(ev)) => {
+                    self.take(ev);
+                    s.input.ack(self.next);
+                }
                 other => panic!(
                     "等不到 {needle:?}（{other:?}），已收到 {:?}",
                     String::from_utf8_lossy(&self.text)
@@ -194,6 +198,7 @@ impl Reader {
                 Ok(Some(ev)) => {
                     let hit = pred(&ev);
                     self.take(ev.clone());
+                    s.input.ack(self.next);
                     if hit {
                         return ev;
                     }
@@ -280,9 +285,11 @@ async fn reconnect_with_have_resumes_exactly() {
     r.until(&mut s, "sleep 1; echo", 5).await;
     let have = r.next;
     let before = r.text.clone();
+    assert_eq!(rig.host.attached(), 1);
     drop(s);
     tokio::time::sleep(Duration::from_millis(1800)).await;
     assert_eq!(rig.host.list().len(), 1, "断开不杀会话");
+    assert_eq!(rig.host.attached(), 0, "脱离后不再算正在用终端");
     let mut s2 = term::attach(
         &rig.link,
         1,
@@ -296,13 +303,14 @@ async fn reconnect_with_have_resumes_exactly() {
     .unwrap();
     let mut r2 = Reader::new();
     r2.until(&mut s2, "late-25", 5).await;
+    assert_eq!(rig.host.attached(), 1);
     // 第一个事件就是从 have 开始的输出，没有快照，没有缺口。
     match &r2.events[0] {
         TermEvent::Output { at, .. } => assert_eq!(*at, have),
         TermEvent::Opened { .. }
         | TermEvent::Snapshot { .. }
         | TermEvent::Exit { .. }
-        | TermEvent::Refused(_)
+        | TermEvent::Refused { .. }
         | TermEvent::Closed(_) => panic!("应该是精确续传，却收到 {:?}", r2.events[0]),
     }
     assert!(r2
@@ -396,10 +404,11 @@ async fn list_and_attach_to_unknown_session() {
     .unwrap();
     let mut rb = Reader::new();
     let ev = rb
-        .until_event(&mut bad, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut bad, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    let reason = if let TermEvent::Refused(r) = ev {
-        r
+    let reason = if let TermEvent::Refused { code, reason } = ev {
+        assert_eq!(code, RefuseCode::NoSuchSession);
+        reason
     } else {
         String::new()
     };
@@ -414,10 +423,11 @@ async fn permission_off_is_refused_with_a_reason() {
     let mut s = open(&rig1).await;
     let mut r = Reader::new();
     let ev = r
-        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    let reason = if let TermEvent::Refused(r) = ev {
-        r
+    let reason = if let TermEvent::Refused { code, reason } = ev {
+        assert_eq!(code, RefuseCode::NoPermission);
+        reason
     } else {
         String::new()
     };
@@ -431,9 +441,9 @@ async fn permission_off_is_refused_with_a_reason() {
     let mut s = open(&rig2).await;
     let mut r = Reader::new();
     let ev = r
-        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    assert!(matches!(ev, TermEvent::Refused(_)));
+    assert!(matches!(ev, TermEvent::Refused { .. }));
     assert!(rig2.host.list().is_empty());
     assert!(term::list(&rig2.link).await.is_err());
 }
@@ -449,10 +459,11 @@ async fn service_mode_never_starts_a_shell() {
     let mut s = open(&rig).await;
     let mut r = Reader::new();
     let ev = r
-        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    let reason = if let TermEvent::Refused(r) = ev {
-        r
+    let reason = if let TermEvent::Refused { code, reason } = ev {
+        assert_eq!(code, RefuseCode::ServiceMode);
+        reason
     } else {
         String::new()
     };
@@ -474,12 +485,17 @@ async fn turning_the_permission_off_disconnects_and_ends_sessions() {
     r2.until_event(&mut s2, 5, |e| matches!(e, TermEvent::Opened { .. }))
         .await;
     assert_eq!(rig.host.list().len(), 2);
+    // 两条流都接着会话：被控端界面据此提示“对方正在用终端”。
+    assert_eq!(rig.host.attached(), 2);
     let t = Instant::now();
     rig.host.set_enabled(false);
     let ev = r
-        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    assert!(matches!(ev, TermEvent::Refused(ref m) if m.contains("关闭")));
+    assert!(matches!(
+        ev,
+        TermEvent::Refused { code: RefuseCode::Revoked, ref reason } if reason.contains("关闭")
+    ));
     r.until_event(&mut s, 5, |e| matches!(e, TermEvent::Closed(_)))
         .await;
     r2.until_event(&mut s2, 5, |e| matches!(e, TermEvent::Closed(_)))
@@ -491,10 +507,16 @@ async fn turning_the_permission_off_disconnects_and_ends_sessions() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(rig.host.list().is_empty(), "{:?}", rig.host.list());
+    // 控制端还没丢掉会话句柄，但会话已经没了：不再算“正在用终端”。
+    let settle = Instant::now();
+    while rig.host.attached() > 0 && settle.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rig.host.attached(), 0);
     // 再连也不行。
     let mut s3 = open(&rig).await;
     let mut r3 = Reader::new();
-    r3.until_event(&mut s3, 5, |e| matches!(e, TermEvent::Refused(_)))
+    r3.until_event(&mut s3, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
 }
 
@@ -596,16 +618,18 @@ async fn cat_of_100mb_does_not_stall_and_ctrl_c_works() {
         max_gap = max_gap.max(last.elapsed());
         last = Instant::now();
         match ev {
-            TermEvent::Snapshot { bytes, .. } => {
+            TermEvent::Snapshot { at, bytes, .. } => {
                 snapshots += 1;
                 ctl.feed(&bytes);
+                s.input.ack(at);
             }
-            TermEvent::Output { bytes, .. } => {
+            TermEvent::Output { at, bytes } => {
                 received += bytes.len();
                 ctl.feed(&bytes);
+                s.input.ack(at + u64::try_from(bytes.len()).unwrap());
             }
             TermEvent::Closed(why) => panic!("流断了：{why}"),
-            TermEvent::Opened { .. } | TermEvent::Exit { .. } | TermEvent::Refused(_) => {}
+            TermEvent::Opened { .. } | TermEvent::Exit { .. } | TermEvent::Refused { .. } => {}
         }
         // 输出进行到一半时按 Ctrl+C，然后让 shell 说话。
         if ctrl_c_at.is_none() && started.elapsed() > Duration::from_millis(1500) {
@@ -684,13 +708,17 @@ async fn cat_of_100mb_to_the_end_leaves_the_same_screen_on_both_sides() {
         max_gap = max_gap.max(last.elapsed());
         last = Instant::now();
         match ev {
-            TermEvent::Snapshot { bytes, .. } => ctl.feed(&bytes),
-            TermEvent::Output { bytes, .. } => {
+            TermEvent::Snapshot { at, bytes, .. } => {
+                ctl.feed(&bytes);
+                s.input.ack(at);
+            }
+            TermEvent::Output { at, bytes } => {
                 received += bytes.len();
                 ctl.feed(&bytes);
+                s.input.ack(at + u64::try_from(bytes.len()).unwrap());
             }
             TermEvent::Closed(why) => panic!("流断了：{why}"),
-            TermEvent::Opened { .. } | TermEvent::Exit { .. } | TermEvent::Refused(_) => {}
+            TermEvent::Opened { .. } | TermEvent::Exit { .. } | TermEvent::Refused { .. } => {}
         }
         if ctl
             .text(false)
@@ -716,11 +744,17 @@ async fn cat_of_100mb_to_the_end_leaves_the_same_screen_on_both_sides() {
     while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(300), s.events.recv()).await
     {
         match ev {
-            TermEvent::Snapshot { bytes, .. } => ctl.feed(&bytes),
-            TermEvent::Output { bytes, .. } => ctl.feed(&bytes),
+            TermEvent::Snapshot { at, bytes, .. } => {
+                ctl.feed(&bytes);
+                s.input.ack(at);
+            }
+            TermEvent::Output { at, bytes } => {
+                ctl.feed(&bytes);
+                s.input.ack(at + u64::try_from(bytes.len()).unwrap());
+            }
             TermEvent::Opened { .. }
             | TermEvent::Exit { .. }
-            | TermEvent::Refused(_)
+            | TermEvent::Refused { .. }
             | TermEvent::Closed(_) => {}
         }
     }
@@ -773,7 +807,10 @@ async fn echo_latency_on_loopback() {
         s.input.input(&[ch]);
         while r.text.len() == before {
             match tokio::time::timeout(Duration::from_secs(2), s.events.recv()).await {
-                Ok(Some(ev)) => r.take(ev),
+                Ok(Some(ev)) => {
+                    r.take(ev);
+                    s.input.ack(r.next);
+                }
                 other => panic!("没有回显 {other:?}"),
             }
         }
@@ -829,7 +866,10 @@ async fn reconnect_after_30s_timing() {
             break t.elapsed();
         }
         match tokio::time::timeout(Duration::from_secs(5), s2.events.recv()).await {
-            Ok(Some(ev)) => r2.take(ev),
+            Ok(Some(ev)) => {
+                r2.take(ev);
+                s2.input.ack(r2.next);
+            }
             other => panic!("没有回显 {other:?}"),
         }
     };
@@ -869,7 +909,9 @@ async fn first_refusal(recv: &mut quinn::RecvStream) -> String {
     loop {
         let n = recv.read(&mut buf).await.unwrap().expect("流不该直接结束");
         for m in d.push(&buf[..n]).unwrap() {
-            if let peerdesk_term::proto::TermMsg::Refused { reason } = m {
+            if let peerdesk_term::proto::TermMsg::Refused { code, reason } = m {
+                // 协议错误（第一条消息不对、坏帧）都是“其他”
+                assert_eq!(code, RefuseCode::Other, "{reason}");
                 return reason;
             }
         }
@@ -980,10 +1022,11 @@ async fn a_shell_that_cannot_start_is_reported_with_advice() {
         .unwrap();
     let mut r = Reader::new();
     let ev = r
-        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+        .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
         .await;
-    let reason = if let TermEvent::Refused(r) = ev {
-        r
+    let reason = if let TermEvent::Refused { code, reason } = ev {
+        assert_eq!(code, RefuseCode::ShellFailed);
+        reason
     } else {
         String::new()
     };
@@ -1155,9 +1198,12 @@ async fn the_installed_host_is_used_by_serve() {
             .unwrap();
         let mut r = Reader::new();
         let ev = r
-            .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused(_)))
+            .until_event(&mut s, 5, |e| matches!(e, TermEvent::Refused { .. }))
             .await;
-        assert!(matches!(ev, TermEvent::Refused(ref m) if m.contains("没有启用")));
+        assert!(matches!(
+            ev,
+            TermEvent::Refused { code: RefuseCode::Unavailable, ref reason } if reason.contains("没有启用")
+        ));
     }
     term::install(Arc::clone(&host));
     assert!(term::installed().is_some());
