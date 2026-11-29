@@ -1,7 +1,7 @@
 //! 瓶颈：容量过程加队列。第 3 层，交叉流量（A2-2）在这里注入。
 //!
 //! - 容量：不限、匀速、泊松放行机会（Mahimahi / Pantheon 式）、轨迹（分段匀速，可重复）；
-//! - 队列：按时间和（或）按字节计上限，丢尾；可选 CoDel（RFC 8289）；
+//! - 队列：按时间和（或）按字节计上限，丢尾；可选 CoDel（RFC 8289）或 DOCSIS-PIE（RFC 8034，入队时丢）；
 //! - 内部时间用纳秒，避免每个包向下取整到微秒带来的容量误差；对外是微秒。
 //!
 //! “先到先服务”，每个包到达时就能算出它什么时候开始发、什么时候发完（`arrive`），不用逐毫秒推进。
@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use crate::Time;
 
 use super::codel::Codel;
+use super::pie::{self, Pie};
 use super::rng::LayerRng;
 
 const NS: u64 = 1_000;
@@ -90,6 +91,11 @@ pub enum Aqm {
         /// 窗口（微秒），RFC 默认 100 ms。
         interval_us: u64,
     },
+    /// DOCSIS-PIE（RFC 8034）：DOCSIS 3.1 线缆调制解调器上行必须实现的 AQM，入队时按概率丢。
+    DocsisPie {
+        /// 目标排队时长（微秒），RFC 8034 第 4.1 节默认 10 ms。
+        target_us: u64,
+    },
 }
 
 impl Aqm {
@@ -99,6 +105,14 @@ impl Aqm {
         Aqm::CoDel {
             target_us: Codel::DEFAULT_TARGET_US,
             interval_us: Codel::DEFAULT_INTERVAL_US,
+        }
+    }
+
+    /// RFC 8034 默认参数的 DOCSIS-PIE。
+    #[must_use]
+    pub const fn docsis_pie() -> Self {
+        Aqm::DocsisPie {
+            target_us: pie::DEFAULT_TARGET_US,
         }
     }
 }
@@ -137,7 +151,7 @@ pub enum Verdict {
     },
     /// 队列超过上限，丢尾。
     TailDropped,
-    /// CoDel 在队首丢掉。
+    /// AQM 丢掉（CoDel 在队首，PIE 在入队时）。
     AqmDropped,
 }
 
@@ -163,6 +177,7 @@ pub struct Bottleneck {
     queue: VecDeque<(u64, u64)>,
     queued_bytes: u64,
     codel: Option<Codel>,
+    pie: Option<Pie>,
     last_arrival_ns: u64,
     /// 最近一个发出去的包在队首等了多久（纳秒）。
     last_wait_ns: u64,
@@ -187,6 +202,7 @@ impl Bottleneck {
             queue: VecDeque::new(),
             queued_bytes: 0,
             codel: None,
+            pie: None,
             last_arrival_ns: 0,
             last_wait_ns: 0,
         };
@@ -211,12 +227,13 @@ impl Bottleneck {
                 Vec::new()
             }
         };
-        self.codel = match cfg.aqm {
-            Aqm::TailDrop => None,
+        (self.codel, self.pie) = match cfg.aqm {
+            Aqm::TailDrop => (None, None),
             Aqm::CoDel {
                 target_us,
                 interval_us,
-            } => Some(Codel::new(target_us, interval_us)),
+            } => (Some(Codel::new(target_us, interval_us)), None),
+            Aqm::DocsisPie { target_us } => (None, Some(Pie::new(target_us, origin.micros()))),
         };
         self.origin_ns = origin.micros().saturating_mul(NS);
         self.opp = None;
@@ -259,6 +276,26 @@ impl Bottleneck {
     #[must_use]
     pub const fn codel(&self) -> Option<&Codel> {
         self.codel.as_ref()
+    }
+
+    /// PIE 的状态（没开 PIE 时为 `None`），测试和诊断用。
+    #[must_use]
+    pub const fn pie(&self) -> Option<&Pie> {
+        self.pie.as_ref()
+    }
+
+    /// PIE 判丢用的缓冲大小（字节，RFC 8034 的 BUFFER_SIZE）：按字节的上限，和按时间的上限按现在的速率折成的字节，取小的；
+    /// 都没有时不限。
+    fn buffer_bytes(&self, now: Time) -> u64 {
+        let by_delay = self.cfg.limit.max_delay_us.map(|us| {
+            let bytes = u128::from(self.rate_at(now)) * u128::from(us) / 8_000_000;
+            u64::try_from(bytes).unwrap_or(u64::MAX)
+        });
+        match (self.cfg.limit.max_bytes, by_delay) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => u64::MAX,
+        }
     }
 
     /// 现在新来一个包，要等多久才轮到它（微秒）。
@@ -321,6 +358,26 @@ impl Bottleneck {
             .limit
             .max_bytes
             .is_some_and(|m| self.queued_bytes.saturating_add(size_bytes) > m);
+        if let Some(mut p) = self.pie.take() {
+            // 控制环补到现在：上一个包到达之后链路空出来的时刻没变过，任一时刻 t 的排队时长就是 cursor − t
+            let cursor_ns = self.cursor_ns;
+            p.catch_up(at_ns / NS, |t| {
+                cursor_ns.saturating_sub(t.saturating_mul(NS)) / NS
+            });
+            let drop = if too_long || too_big {
+                p.tail_dropped();
+                false
+            } else {
+                let buffer = self.buffer_bytes(Time(at_ns / NS));
+                p.drop_early(size_bytes, self.queued_bytes, buffer, || {
+                    rng.below(Pie::draw_range())
+                })
+            };
+            self.pie = Some(p);
+            if drop {
+                return Verdict::AqmDropped;
+            }
+        }
         if too_long || too_big {
             return Verdict::TailDropped;
         }

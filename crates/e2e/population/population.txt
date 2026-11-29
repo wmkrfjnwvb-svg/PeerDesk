@@ -40,3 +40,7 @@ cell relay-ocean a=wifi-cable b=wifi-cable public=relay-ocean tags=relay
 member ms       seeds=1
 member ucc      seeds=2 tags=core
 member starlink seeds=4
+# 5G（控制端在手机上；a3-plan 第 19、20 节）：Lumos5G 毫米波、5Gophers 三家运营商开车和步行（2019 年美国第一代 5G，只有下行），
+# 延迟都用 5Gophers 的毫米波 ping
+member lumos5g  seeds=2 tags=core
+member 5gophers seeds=2 tags=core

@@ -1974,3 +1974,74 @@ fn pdv_never_reorders_and_respects_serialization() {
     }
     assert_eq!(order, (0..500).collect::<Vec<_>>());
 }
+
+/// DOCSIS-PIE（RFC 8034）对不反应的过载（泊松 ρ = 1.2，10 Mbps，缓冲 230 ms）：把排队压在目标 10 ms 附近，
+/// 丢掉的量等于过载量；同样的到达换成丢尾，排队顶在缓冲上限附近。
+#[test]
+fn docsis_pie_holds_an_unresponsive_overload_near_the_target() {
+    let measure = |seed: u64, aqm: Aqm| {
+        let mut p = P::new(
+            seed,
+            fwd(bottleneck(cap10(), QueueLimit::delay(230_000), aqm)),
+        );
+        let sends: Vec<(Time, usize)> = poisson_times(seed, 833_333, 60_000)
+            .into_iter()
+            .map(|t| (t, PKT))
+            .collect();
+        let out = run(&mut p, &sends);
+        let ws: Vec<f64> = out
+            .iter()
+            .filter(|(t, _)| t.micros() >= 20_000_000)
+            .map(|(t, d)| d.at.since(*t) as f64 - D_US)
+            .collect();
+        let lost = sends.len() - out.len();
+        (
+            ws.iter().sum::<f64>() / ws.len() as f64,
+            lost as f64 / sends.len() as f64,
+            p.stats().aqm_dropped,
+        )
+    };
+    let (mut pie, mut tail, mut drop) = (0.0, 0.0, 0.0);
+    for seed in SEEDS {
+        let (w, d, aqm) = measure(seed, Aqm::docsis_pie());
+        assert!(aqm > 0);
+        pie += w / 12.0;
+        drop += d / 12.0;
+        tail += measure(seed, Aqm::TailDrop).0 / 12.0;
+    }
+    println!("[PIE] 不反应的 ρ=1.2：20 秒以后平均排队 {pie:.0} us（丢尾 {tail:.0} us）；丢包率 {drop:.4}（过载量 {:.4}）", 1.0 - 1.0 / 1.2);
+    assert!((5_000.0..30_000.0).contains(&pie), "{pie}");
+    assert!(tail > 150_000.0, "{tail}");
+    assert!((drop - (1.0 - 1.0 / 1.2)).abs() < 0.01, "{drop}");
+}
+
+/// 负载降下来以后 PIE 停手：ρ = 1.5 过载 6 秒，再 ρ = 0.5 轻载 6 秒，最后 3 秒一个都不丢，回到 INACTIVE、概率 0。
+/// 第一次丢之后的 142 ms 突发保护期里不丢。
+#[test]
+fn docsis_pie_stops_dropping_when_the_load_drops() {
+    let mut b = Bottleneck::new(
+        BottleneckConfig {
+            capacity: cap10(),
+            limit: QueueLimit::delay(230_000),
+            aqm: Aqm::docsis_pie(),
+        },
+        Time::ZERO,
+    );
+    let mut rng = LayerRng::new(1, Dir::Forward, layer::BOTTLENECK);
+    let mut drops = Vec::new();
+    let mut t = 0u64;
+    while t < 12_000_000 {
+        if b.arrive(&mut rng, Time(t), PKT as u64) == Verdict::AqmDropped {
+            drops.push(t);
+        }
+        t += if t < 6_000_000 { 667 } else { 2_000 };
+    }
+    assert!(drops.len() > 100, "{}", drops.len());
+    let first = drops[0];
+    assert!(drops.iter().all(|d| *d == first || *d >= first + 142_000));
+    assert!(drops.iter().all(|d| *d < 9_000_000), "{:?}", drops.last());
+    let pie = b.pie().unwrap();
+    assert_eq!(pie.drop_prob(), 0);
+    assert_eq!(pie.state(), PieState::Inactive);
+    assert!(b.codel().is_none());
+}

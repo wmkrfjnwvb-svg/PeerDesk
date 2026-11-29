@@ -25,6 +25,24 @@ pub const SHAPE_PERMILLE: [u32; 21] = [
 /// Mac 被控端日志的编码耗时中位（微秒），见模块文档。
 pub const MAC_MEDIAN_US: u32 = 7_000;
 
+/// Windows 被控端、Intel Quick Sync（QSV）硬件编码的逐帧编码耗时 ÷ 中位（千分比），分位 0%, 5%, …, 100%。
+///
+/// 来源：产品负责人的真机会话记录（`docs/research/data/real-logs/real-logs-2026-11.tar.xz` 里的 `records-win`、`records-hw`，
+/// 2026-11-29，15 次会话），用 `examples/pdsr_frames.rs` 读回；只取有内容变化、真的用硬件编了的帧（`class=content`、`hardware=1`），
+/// 这一秒的码率在 0.5–4 Mbps 之间，共 4859 帧，中位 17.1 ms（[`QSV_MEDIAN_US`]）。
+/// - 编码耗时和码率无关：0.5–1.5 Mbps 和 1.5–4 Mbps 两档的 p10/50/90 都是 14 / 17.1 / 22 ms，所以合在一起取；
+///   4 Mbps 以上只有 30 帧，没用。
+/// - 这是 QSV 开在约 1 Mbps 时的表现（主会话：编码器那边的画质修复会改变它），修复以后要用新的记录重取。
+/// - 比 openh264 办公内容的形状（[`SHAPE_PERMILLE`]）窄得多：p10/p90 是中位的 0.82/1.27 倍（openh264 是 0.53/1.42）。
+/// - 关键帧要 170–300 ms，不在这张表里（会话里关键帧很少，以后单独建模）。
+pub const QSV_SHAPE_PERMILLE: [u32; 21] = [
+    324, 773, 816, 844, 866, 893, 916, 937, 958, 980, 1000, 1020, 1042, 1068, 1093, 1124, 1163,
+    1210, 1271, 1368, 3014,
+];
+
+/// Windows QSV 的编码耗时中位（微秒），见 [`QSV_SHAPE_PERMILLE`]。
+pub const QSV_MEDIAN_US: u32 = 17_107;
+
 /// 编码耗时模型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EncodeTime {
@@ -36,15 +54,21 @@ pub enum EncodeTime {
         /// 中位（微秒）。
         median_us: u32,
     },
+    /// Windows QSV 真机记录的逐帧形状（[`QSV_SHAPE_PERMILLE`]），按这个中位（微秒）缩放。
+    QsvWindows {
+        /// 中位（微秒）。
+        median_us: u32,
+    },
 }
 
 impl EncodeTime {
-    /// 世界文件里的写法：`zero` 或 `openh264-office/<中位微秒>`。
+    /// 世界文件里的写法：`zero`、`openh264-office/<中位微秒>` 或 `qsv-windows/<中位微秒>`。
     #[must_use]
     pub fn name(self) -> String {
         match self {
             Self::Zero => "zero".to_owned(),
             Self::Openh264Office { median_us } => format!("openh264-office/{median_us}"),
+            Self::QsvWindows { median_us } => format!("qsv-windows/{median_us}"),
         }
     }
 
@@ -54,8 +78,13 @@ impl EncodeTime {
         if text == "zero" {
             return Some(Self::Zero);
         }
-        let median_us = text.strip_prefix("openh264-office/")?.parse().ok()?;
-        Some(Self::Openh264Office { median_us })
+        if let Some(m) = text.strip_prefix("openh264-office/") {
+            return Some(Self::Openh264Office {
+                median_us: m.parse().ok()?,
+            });
+        }
+        let median_us = text.strip_prefix("qsv-windows/")?.parse().ok()?;
+        Some(Self::QsvWindows { median_us })
     }
 }
 
@@ -64,6 +93,7 @@ impl EncodeTime {
 pub struct Sampler {
     rng: Rng,
     median_us: u32,
+    shape: &'static [u32; 21],
 }
 
 impl Sampler {
@@ -79,6 +109,16 @@ impl Sampler {
                     &format!("encode-time/{pair}"),
                 )),
                 median_us,
+                shape: &SHAPE_PERMILLE,
+            }),
+            EncodeTime::QsvWindows { median_us } => Some(Self {
+                rng: Rng::new(stream_seed(
+                    seed,
+                    Dir::Forward,
+                    &format!("encode-time/{pair}"),
+                )),
+                median_us,
+                shape: &QSV_SHAPE_PERMILLE,
             }),
         }
     }
@@ -89,8 +129,8 @@ impl Sampler {
         let u = self.rng.below(1_000_000);
         let i = usize::try_from(u / 50_000).unwrap_or(0);
         let frac = u % 50_000;
-        let lo = SHAPE_PERMILLE.get(i).copied().unwrap_or(0);
-        let hi = SHAPE_PERMILLE.get(i + 1).copied().unwrap_or(lo);
+        let lo = self.shape.get(i).copied().unwrap_or(0);
+        let hi = self.shape.get(i + 1).copied().unwrap_or(lo);
         let permille = (u64::from(lo) * (50_000 - frac) + u64::from(hi) * frac) / 50_000;
         permille * u64::from(self.median_us) / 1000
     }
@@ -106,10 +146,14 @@ mod tests {
         for m in [
             EncodeTime::Zero,
             EncodeTime::Openh264Office { median_us: 7_000 },
+            EncodeTime::QsvWindows {
+                median_us: QSV_MEDIAN_US,
+            },
         ] {
             assert_eq!(EncodeTime::parse(&m.name()), Some(m));
         }
         assert_eq!(EncodeTime::parse("openh264-office/x"), None);
+        assert_eq!(EncodeTime::parse("qsv-windows/x"), None);
         assert_eq!(EncodeTime::parse("lognormal"), None);
         assert_eq!(EncodeTime::default(), EncodeTime::Zero);
     }
@@ -129,6 +173,17 @@ mod tests {
         assert!((6_800..7_200).contains(&q(50)), "p50 {}", q(50));
         assert!((9_700..10_300).contains(&q(90)), "p90 {}", q(90));
         assert!(v[0] >= 423 * 7 && *v.last().unwrap() <= 2_063 * 7);
+        // QSV：缩放到 17.1 ms 以后 p10/50/90 约 14.0/17.1/21.7 ms（真机记录是 14.0/17.1/21.6–22.0）
+        let qsv = EncodeTime::QsvWindows {
+            median_us: QSV_MEDIAN_US,
+        };
+        let mut sq = Sampler::new(qsv, 1, 0).unwrap();
+        let mut w: Vec<u64> = (0..20_000).map(|_| sq.next_us()).collect();
+        w.sort_unstable();
+        let r = |p: usize| w[p * (w.len() - 1) / 100];
+        assert!((13_700..14_300).contains(&r(10)), "p10 {}", r(10));
+        assert!((16_800..17_400).contains(&r(50)), "p50 {}", r(50));
+        assert!((21_300..22_100).contains(&r(90)), "p90 {}", r(90));
         // 确定：同样的（种子，路）同样的序列；不同的路不同
         let a: Vec<u64> = {
             let mut s = Sampler::new(m, 1, 0).unwrap();

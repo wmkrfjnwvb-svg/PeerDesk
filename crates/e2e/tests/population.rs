@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use peerdesk_e2e::population::{parse, scenario, Source, MANIFEST};
+use peerdesk_e2e::population::{parse, scenario, Source, MANIFEST, STRESS};
 use peerdesk_e2e::{run, Action, Phase};
 
 /// 10 秒：打字、停、滚动、停、视频、停。
@@ -25,14 +25,17 @@ fn short_workload() -> Vec<Phase> {
 
 #[test]
 fn every_cell_of_the_population_runs() {
-    // 网络类型的格子全跑；轨迹成员只挑 5 条（微软换参数最多的两通、UCC 车上和火车上各一条、Starlink 一次）：
+    // 网络类型的格子全跑；轨迹成员只挑 6 条（微软换参数最多的两通、UCC 车上和火车上波动最大的各一条、Starlink 一次、5Gophers 步行：有切换和毫米波延迟）：
     // 全跑 63 格本地 4 线程 78 秒，按 CI 是本地的 2 倍估超过 2 分钟的预算。全部成员在本地的总体里跑
     let keep = [
         "ms-02560",
         "ms-09235",
-        "ucc4g-car-1",
-        "ucc4g-train-2",
+        "ucc4g-car-3",
+        // 火车 3 波动最大，但 600 秒里 296 秒吞吐是 0，种子 0 的 10 秒正好全在断网里：没有画面是对的，冒烟分不出它和坏了的世界，
+        // 所以冒烟用第二的火车 4；火车 3 在本地的总体里跑
+        "ucc4g-train-4",
         "starlink-2025-04-11-15-16-16",
+        "5gophers-walking",
     ];
     let cells: Vec<_> = parse(MANIFEST)
         .unwrap()
@@ -40,6 +43,9 @@ fn every_cell_of_the_population_runs() {
         .filter(|c| matches!(c.source, Source::Type(_)) || keep.contains(&c.name.as_str()))
         .collect();
     assert_eq!(cells.len(), 26 + keep.len(), "清单里的格子或成员名变了");
+    // 压力格子（a3-plan 第 18 节）也跑一遍：7 格
+    let mut cells = cells;
+    cells.extend(parse(STRESS).unwrap());
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     let jobs = std::thread::available_parallelism()

@@ -3,8 +3,10 @@
 //!
 //! 清单每行一项（`#` 开头是注释）：
 //! - `cell <名字> a=<接入> b=<接入> public=<公网> [a_wifi=quiet|crowded] [b_wifi=…] [a_home=video+upload+web] [b_home=…]
-//!   [switch=a|b:<接入>] [aqm=half|never|always] [seeds=N] [tags=标签,标签]`：一个格子，默认 12 个种子、AQM 按 50%；
-//! - `member ms|ucc|starlink [seeds=N] [tags=…]`：这一类轨迹的每一条各成一格（名字是轨迹名），默认 1 个种子。
+//!   [switch=a|b:<接入>] [aqm=half|never|always] [b_cap_kbps=N] [b_loss_permille=N] [seeds=N] [tags=标签,标签]`：
+//!   一个格子，默认 12 个种子、AQM 按 50%。`b_cap_kbps`、`b_loss_permille` 是压力格子用的：把画面方向的瓶颈（B 出口下行）
+//!   换成固定速率、加固定的随机丢包（抽样之后覆盖）；
+//! - `member ms|ucc|starlink|lumos5g|5gophers [seeds=N] [tags=…]`：这一类轨迹的每一条各成一格（名字是轨迹名），默认 1 个种子。
 //!
 //! 接入的名字见 [`Access::name`]，公网见 [`Public::name`]。标签只给报告分组用（`core` 是核心用户的格子，`relay` 是中继）。
 //!
@@ -13,13 +15,21 @@
 //! 说明报告是哪个总体。
 
 use peerdesk_core::path::rng::{stream_seed, Dir};
+use peerdesk_core::path::segments::Segment;
+use peerdesk_core::path::{Capacity, Loss};
 
 use crate::nettype::{sample, Access, AqmMix, End, Home, NetType, Public, WifiLevel};
-use crate::traces::{ms_member, starlink_member, ucc_member, MS_FULL, STARLINK, UCC_4G};
+use crate::traces::{
+    fivegophers_member, lumos_member, ms_member, starlink_member, ucc_member, FIVEGOPHERS, LUMOS5G,
+    MS_FULL, STARLINK, UCC_4G,
+};
 use crate::{world, Action, CodecKind, NetworkPlan, Phase, Scenario, SegmentedPlan};
 
 /// 仓库里的清单。
 pub const MANIFEST: &str = include_str!("../population/population.txt");
+
+/// 压力格子的清单（a3-plan 第 18 节）：不按真实分布，单独跑、单独报告。
+pub const STRESS: &str = include_str!("../population/stress.txt");
 
 /// 一格的网络从哪来。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +42,10 @@ pub enum Source {
     Ucc(usize),
     /// Starlink 的第几次测量。
     Starlink(usize),
+    /// Lumos5G（5G 毫米波）的第几条。
+    Lumos5g(usize),
+    /// 5Gophers（5G，三家运营商开车、步行）的第几条。
+    FiveGophers(usize),
 }
 
 /// 一格。
@@ -45,6 +59,10 @@ pub struct Cell {
     pub seeds: u64,
     /// 标签。
     pub tags: Vec<String>,
+    /// 压力格子：把画面方向的瓶颈（B 出口下行）换成固定速率（比特每秒）；`None` 是照抽样的。
+    pub b_cap_bps: Option<u64>,
+    /// 压力格子：B 出口下行加固定的随机丢包（百万分比）；`None` 是照抽样的。
+    pub b_loss_ppm: Option<u32>,
 }
 
 impl Cell {
@@ -54,8 +72,21 @@ impl Cell {
         match self.source {
             Source::Type(t) => (t.a.name(), t.b.name(), t.public.name()),
             Source::Ms(_) => ("trace-ms", "trace-ms", "trace-ms"),
-            Source::Ucc(_) => ("trace-ucc", "trace-ucc", "trace-ucc"),
+            // UCC 按移动场景分开报（主会话要求按类型细分）
+            Source::Ucc(i) => {
+                let t = match UCC_4G.get(i).map_or("", |m| m.0).split('-').nth(1) {
+                    Some("static") => "trace-ucc-static",
+                    Some("pedestrian") => "trace-ucc-pedestrian",
+                    Some("car") => "trace-ucc-car",
+                    Some("bus") => "trace-ucc-bus",
+                    Some("train") => "trace-ucc-train",
+                    Some(_) | None => "trace-ucc",
+                };
+                (t, t, t)
+            }
             Source::Starlink(_) => ("trace-starlink", "trace-starlink", "trace-starlink"),
+            Source::Lumos5g(_) => ("trace-lumos5g", "trace-lumos5g", "trace-lumos5g"),
+            Source::FiveGophers(_) => ("trace-5gophers", "trace-5gophers", "trace-5gophers"),
         }
     }
 }
@@ -176,11 +207,23 @@ pub fn parse(text: &str) -> Result<Vec<Cell>, String> {
                     };
                     t.switch = Some((end, access(to).map_err(at)?));
                 }
+                let b_cap_bps = take("b_cap_kbps")
+                    .map(|v| number(v).map(|k| k.saturating_mul(1000)))
+                    .transpose()
+                    .map_err(at)?;
+                let b_loss_ppm = take("b_loss_permille")
+                    .map(|v| {
+                        number(v).map(|p| u32::try_from(p.saturating_mul(1000)).unwrap_or(u32::MAX))
+                    })
+                    .transpose()
+                    .map_err(at)?;
                 vec![Cell {
                     name: name.to_owned(),
                     source: Source::Type(t),
                     seeds,
                     tags: tags.clone(),
+                    b_cap_bps,
+                    b_loss_ppm,
                 }]
             }
             "member" => {
@@ -200,6 +243,16 @@ pub fn parse(text: &str) -> Result<Vec<Cell>, String> {
                         .enumerate()
                         .map(|(i, (n, _, _))| ((*n).to_owned(), Source::Starlink(i)))
                         .collect(),
+                    "lumos5g" => LUMOS5G
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (n, _))| ((*n).to_owned(), Source::Lumos5g(i)))
+                        .collect(),
+                    "5gophers" => FIVEGOPHERS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (n, _))| ((*n).to_owned(), Source::FiveGophers(i)))
+                        .collect(),
                     other => return Err(at(format!("不认识的轨迹类 {other}"))),
                 };
                 names
@@ -209,6 +262,8 @@ pub fn parse(text: &str) -> Result<Vec<Cell>, String> {
                         source,
                         seeds,
                         tags: tags.clone(),
+                        b_cap_bps: None,
+                        b_loss_ppm: None,
                     })
                     .collect()
             }
@@ -262,6 +317,19 @@ pub fn seed_of(cell: &str, k: u64) -> u64 {
 /// 一格的第 `k` 个世界的网络。
 #[must_use]
 pub fn plan(cell: &Cell, seed: u64, duration_us: u64) -> SegmentedPlan {
+    let mut p = sampled(cell, seed, duration_us);
+    // 压力格子的覆盖（a3-plan 第 18 节）：画面方向的瓶颈换成固定速率、加固定的随机丢包
+    let down = &mut p.start.segment_mut(Segment::BEgress).forward;
+    if let Some(rate_bps) = cell.b_cap_bps {
+        down.bottleneck.capacity = Capacity::Constant { rate_bps };
+    }
+    if let Some(ppm) = cell.b_loss_ppm {
+        down.loss = Loss::Independent { ppm };
+    }
+    p
+}
+
+fn sampled(cell: &Cell, seed: u64, duration_us: u64) -> SegmentedPlan {
     match cell.source {
         Source::Type(t) => sample(&t, seed, duration_us).0,
         Source::Ms(i) => ms_member(MS_FULL.get(i).map_or("", |m| m.1), seed, duration_us),
@@ -269,6 +337,10 @@ pub fn plan(cell: &Cell, seed: u64, duration_us: u64) -> SegmentedPlan {
         Source::Starlink(i) => {
             let (_, dl, ul) = STARLINK.get(i).copied().unwrap_or(("", "", ""));
             starlink_member(dl, ul, seed, duration_us)
+        }
+        Source::Lumos5g(i) => lumos_member(LUMOS5G.get(i).map_or("", |m| m.1), seed, duration_us),
+        Source::FiveGophers(i) => {
+            fivegophers_member(FIVEGOPHERS.get(i).map_or("", |m| m.1), seed, duration_us)
         }
     }
 }
@@ -309,14 +381,29 @@ mod tests {
             .filter(|c| matches!(c.source, Source::Type(_)))
             .count();
         assert_eq!(types, 26);
-        assert_eq!(cells.len(), 26 + 24 + 10 + 3);
+        assert_eq!(cells.len(), 26 + 24 + 26 + 3 + 8 + 7);
         let worlds: u64 = cells.iter().map(|c| c.seeds).sum();
-        assert_eq!(worlds, 26 * 12 + 24 + 10 * 2 + 3 * 4);
+        assert_eq!(worlds, 26 * 12 + 24 + 26 * 2 + 3 * 4 + 8 * 2 + 7 * 2);
         let core = cells
             .iter()
             .filter(|c| c.tags.iter().any(|t| t == "core"))
             .count();
-        assert_eq!(core, 3 + 10);
+        assert_eq!(core, 3 + 26 + 8 + 7);
+        let l = cells
+            .iter()
+            .find(|c| c.name == "lumos5g-driving-1")
+            .unwrap();
+        assert_eq!(l.types().0, "trace-lumos5g");
+        let u = cells.iter().find(|c| c.name == "ucc4g-train-8").unwrap();
+        assert_eq!(
+            u.types(),
+            ("trace-ucc-train", "trace-ucc-train", "trace-ucc-train")
+        );
+        let u = cells.iter().find(|c| c.name == "ucc4g-static-1").unwrap();
+        assert_eq!(u.types().0, "trace-ucc-static");
+        let g = cells.iter().find(|c| c.name == "5gophers-walking").unwrap();
+        assert_eq!(g.types().0, "trace-5gophers");
+        assert_eq!(g.seeds, 2);
         let sw = cells
             .iter()
             .find(|c| c.name == "switch-b-to-cellular")
@@ -386,6 +473,54 @@ mod tests {
         assert_eq!((t.a_wifi, t.b_wifi), (WifiLevel::Crowded, WifiLevel::Quiet));
         assert_eq!(ok[0].tags, vec!["x", "y"]);
         assert_eq!(ok[0].types(), ("hotel", "cellular", "ocean"));
+    }
+
+    /// 压力格子：7 格，覆盖落在画面方向的瓶颈（B 出口下行）上；没写这两个键的格子照抽样的。
+    #[test]
+    fn stress_cells_override_the_picture_bottleneck() {
+        let cells = parse(STRESS).unwrap();
+        assert_eq!(cells.len(), 7);
+        assert!(cells
+            .iter()
+            .all(|c| c.tags == vec!["stress"] && c.seeds == 12));
+        let cap = cells.iter().find(|c| c.name == "stress-cap-100k").unwrap();
+        assert_eq!((cap.b_cap_bps, cap.b_loss_ppm), (Some(100_000), None));
+        let both = cells
+            .iter()
+            .find(|c| c.name == "stress-cap-400k-loss-10")
+            .unwrap();
+        let p = plan(both, 1, 10_000_000);
+        let down = &p.start.segment(Segment::BEgress).forward;
+        assert_eq!(
+            down.bottleneck.capacity,
+            Capacity::Constant { rate_bps: 400_000 }
+        );
+        assert_eq!(down.loss, Loss::Independent { ppm: 100_000 });
+        // 只覆盖画面方向：反向和别的段照抽样
+        let plain = Cell {
+            b_cap_bps: None,
+            b_loss_ppm: None,
+            ..both.clone()
+        };
+        let q = plan(&plain, 1, 10_000_000);
+        assert_eq!(
+            p.start.segment(Segment::BEgress).reverse,
+            q.start.segment(Segment::BEgress).reverse
+        );
+        assert_eq!(
+            p.start.segment(Segment::AEgress),
+            q.start.segment(Segment::AEgress)
+        );
+        assert_ne!(
+            p.start.segment(Segment::BEgress).forward,
+            q.start.segment(Segment::BEgress).forward
+        );
+        // 真实分布的总体里没有压力格子
+        assert!(parse(MANIFEST)
+            .unwrap()
+            .iter()
+            .all(|c| c.b_cap_bps.is_none() && c.b_loss_ppm.is_none()));
+        assert!(parse("cell x a=fiber b=fiber public=metro b_cap_kbps=fast").is_err());
     }
 
     #[test]
