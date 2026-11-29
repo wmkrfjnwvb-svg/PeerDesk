@@ -17,7 +17,7 @@
 //!   不代表今天的网络，也不代表中国的 5G；上行仍是蜂窝类型的合成轨迹。
 
 use peerdesk_core::path::segments::Segment;
-use peerdesk_core::path::{Capacity, Delay, Loss, Trace};
+use peerdesk_core::path::{Capacity, Delay, Loss, Pdv, Trace};
 use peerdesk_core::time::Time;
 
 use crate::nettype::{sample, Access, NetType, Public};
@@ -352,11 +352,7 @@ pub fn ucc_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
 #[must_use]
 pub fn lumos_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
     // 同 UCC 的三列（秒、下行 kbps、第三列），下行的取法一样
-    five_g(
-        downlink_member(&ucc_downlink(csv), seed, duration_us),
-        seed,
-        duration_us,
-    )
+    five_g(downlink_member(&ucc_downlink(csv), seed, duration_us), seed)
 }
 
 /// 5Gophers 的一条：每秒的下行吞吐（比特每秒），第二列（开车的两列、步行的四列都一样）。
@@ -378,40 +374,50 @@ pub fn fivegophers_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPl
     five_g(
         downlink_member(&per_second_downlink(csv), seed, duration_us),
         seed,
-        duration_us,
     )
 }
 
-/// 5G 毫米波的延迟：第 `seed mod 10` 条 ping，每个探测往返的一半当这一秒的单程（**假设**对称、间隔 1 秒），
-/// 循环到会话结束。
+/// 两个独立的截断半正态（标准差 1，截在 3）之和的中位，千分之一为单位（数值模拟 40 万次：1.4836）。
+const HALF_NORMAL_PAIR_MEDIAN_MILLI: u64 = 1_484;
+
+/// 5G 毫米波的延迟：第 `seed mod 10` 条 ping 拟合出的（单程基础延迟微秒，每个方向的 NR-BPDV）。
+///
+/// - 基础：最小往返的一半（**假设**上下行对称）；
+/// - 抖动：往返超出最小值的部分当两个方向各一个不乱序的有界抖动（RFC 8868 的 NR-BPDV，截断半正态）之和，
+///   标准差按中位对上：σ = 超出部分的中位 ÷ 1.484。10 条拟合出 2.4–7.8 ms（RFC 8868 推荐 5 ms）。
+///   真实数据的尾巴比半正态重：模型的 P95 是数据的 0.4–1.0 倍（a3-plan 第 20 节）。
+///
+/// 为什么不按每秒一个样本做阶跃：ping 是每秒一个包对逐包延迟的抽样（5G 的调度、HARQ 重传是逐包的），不是持续一秒的水平。
+/// 第一次这样做了，延迟每秒跳 10–20 ms 被拥塞控制当成排队在涨：同一个世界码率停在 6.5 Mbps、12 次停下都没变清晰，
+/// 换成固定延迟就到 11.8 Mbps、8 次变清晰（a3-plan 第 20 节的对照实验）。
 #[must_use]
-pub fn fivegophers_delay(seed: u64, duration_us: u64) -> Delay {
+pub fn fivegophers_delay(seed: u64) -> (u64, Pdv) {
     let n = u64::try_from(FIVEGOPHERS_PING.len()).unwrap_or(1).max(1);
     let csv = FIVEGOPHERS_PING
         .get(usize::try_from(seed % n).unwrap_or(0))
         .copied()
         .unwrap_or("");
-    let one_way: Vec<u64> = numbers(csv)
+    let mut rtts: Vec<u64> = numbers(csv)
         .into_iter()
         .filter_map(|r| match r[..] {
-            [_, rtt] => Some(rtt / 2),
+            [_, rtt] => Some(rtt),
             _ => None,
         })
         .collect();
-    let initial_us = one_way.first().copied().unwrap_or(0);
-    let secs = duration_us.div_ceil(1_000_000);
-    let steps = (1..secs)
-        .zip(one_way.iter().cycle().skip(1))
-        .map(|(s, us)| (Time(s * 1_000_000), *us))
-        .collect();
-    Delay::Steps { initial_us, steps }
+    rtts.sort_unstable();
+    let min = rtts.first().copied().unwrap_or(0);
+    let median = rtts.get(rtts.len() / 2).copied().unwrap_or(min);
+    let std_us = (median - min) * 1_000 / HALF_NORMAL_PAIR_MEDIAN_MILLI;
+    (min / 2, Pdv { std_us })
 }
 
-fn five_g(mut plan: SegmentedPlan, seed: u64, duration_us: u64) -> SegmentedPlan {
-    let delay = fivegophers_delay(seed, duration_us);
+fn five_g(mut plan: SegmentedPlan, seed: u64) -> SegmentedPlan {
+    let (base_us, pdv) = fivegophers_delay(seed);
     let egress = plan.start.segment_mut(Segment::BEgress);
-    egress.forward.delay = delay.clone();
-    egress.reverse.delay = delay;
+    for dir in [&mut egress.forward, &mut egress.reverse] {
+        dir.delay = Delay::Fixed(base_us);
+        dir.noise.pdv = Some(pdv);
+    }
     plan
 }
 
@@ -613,29 +619,31 @@ mod tests {
         go(name, fivegophers_member(csv, 1, 5_000_000));
     }
 
-    /// 5G 的延迟：毫米波 ping 往返的一半，每秒一个，循环到会话结束；B 出口两个方向一样，别的段不动。
+    /// 5G 的延迟：最小往返的一半加两个方向的 NR-BPDV，σ 按往返超出最小值的中位拟合；B 出口两个方向一样，别的段不动。
     #[test]
     fn five_g_members_take_the_mmwave_ping_delay() {
-        let Delay::Steps { initial_us, steps } = fivegophers_delay(3, 130_000_000) else {
-            panic!()
-        };
-        let rtts: Vec<u64> = numbers(FIVEGOPHERS_PING[3]).iter().map(|r| r[1]).collect();
-        assert_eq!(initial_us, rtts[0] / 2);
-        assert_eq!(steps.len(), 129);
-        assert_eq!(steps[0], (Time(1_000_000), rtts[1] / 2));
-        // 循环：第 n 秒用第 n mod 长度个
-        let k = rtts.len();
-        assert_eq!(steps[k - 1], (Time(1_000_000 * k as u64), rtts[0] / 2));
-        // 5G 到第一跳的往返 18–65 ms
-        assert!(steps.iter().all(|(_, us)| (9_000..33_000).contains(us)));
+        let mut rtts: Vec<u64> = numbers(FIVEGOPHERS_PING[3]).iter().map(|r| r[1]).collect();
+        rtts.sort_unstable();
+        let (base, pdv) = fivegophers_delay(13);
+        assert_eq!(base, rtts[0] / 2);
+        assert_eq!(pdv.std_us, (rtts[rtts.len() / 2] - rtts[0]) * 1000 / 1484);
+        // 10 条都在 2–8 ms
+        for seed in 0..10 {
+            let (base, pdv) = fivegophers_delay(seed);
+            assert!((9_000..11_000).contains(&base), "{seed} {base}");
+            assert!((2_000..8_000).contains(&pdv.std_us), "{seed} {pdv:?}");
+        }
         let p = fivegophers_member(FIVEGOPHERS[0].1, 3, 130_000_000);
         let b = p.start.segment(Segment::BEgress);
-        assert_eq!(b.forward.delay, fivegophers_delay(3, 130_000_000));
+        let (base, pdv) = fivegophers_delay(3);
+        assert_eq!(b.forward.delay, Delay::Fixed(base));
+        assert_eq!(b.forward.noise.pdv, Some(pdv));
         assert_eq!(b.reverse.delay, b.forward.delay);
+        assert_eq!(b.reverse.noise.pdv, Some(pdv));
         let l = lumos_member(LUMOS5G[0].1, 3, 130_000_000);
         assert_eq!(
-            l.start.segment(Segment::BEgress).forward.delay,
-            b.forward.delay
+            l.start.segment(Segment::BEgress).forward.noise,
+            b.forward.noise
         );
     }
 }
