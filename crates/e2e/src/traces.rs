@@ -196,7 +196,7 @@ pub const LUMOS5G: [(&str, &str); 8] = [
     ),
 ];
 
-/// 5Gophers 子集（名字，CSV）：三家运营商同时开车测的两条（每家一个文件，各 120 秒）和步行的一条（603 秒，
+/// 5Gophers 子集（名字，CSV）：三家运营商同时开车测的两条（每家一个文件，126 秒；T-Mobile 两条去掉末尾测量停了的一段后 109、34 秒）和步行的一条（603 秒，
 /// 有 5G/4G 和切换标记，32 次切换）（`scripts/5gophers-traces.py`）。
 pub const FIVEGOPHERS: [(&str, &str); 7] = [
     (
@@ -501,7 +501,7 @@ mod tests {
         assert!(ms_rows("# x\n1,2\nbad,1,2\n").is_empty());
         for (name, csv) in FIVEGOPHERS {
             let dl = per_second_downlink(csv);
-            assert!([120, 603].contains(&dl.len()), "{name}");
+            assert!((34..=603).contains(&dl.len()), "{name}");
             assert!(dl.iter().sum::<u64>() > 0, "{name}");
         }
         assert!(per_second_downlink("1\n").is_empty());
