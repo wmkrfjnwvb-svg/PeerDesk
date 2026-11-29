@@ -1580,15 +1580,23 @@ impl VtDecoder {
             callback: Some(on_decoded),
             refcon: std::ptr::from_ref::<Slot>(&self.slot).cast_mut().cast(),
         };
+        // 明确要硬件解码器（`kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder`，按名字建键，
+        // 和 hardware_label 一样）。Chrome 不分机型都设 YES（`media/gpu/mac/video_toolbox_decompression_session_manager.mm`
+        // 209–218；Apple 芯片上还设“必须硬件”，Intel 上允许退回软件）。不设时系统不保证用硬件：用户的 Intel Mac
+        // 解 2240×1400 一帧 38–55 ms（2026-11-29）。这里也只“要”不“必须”：没有硬件解码器时照样能解，日志里写着是不是硬件。
+        // SAFETY: 系统常量。
+        let yes = unsafe { kCFBooleanTrue };
+        let enable = cf_string(c"EnableHardwareAcceleratedVideoDecoder");
+        let spec = dict1(enable.0, yes);
         let mut session: CFTypeRef = std::ptr::null();
         let started = std::time::Instant::now();
-        // SAFETY: 格式描述、属性字典、回调记录在调用期间有效；refcon 指向 Box 里的槽。
+        // SAFETY: 格式描述、解码器要求、属性字典、回调记录在调用期间有效；refcon 指向 Box 里的槽。
         check(
             unsafe {
                 VTDecompressionSessionCreate(
                     std::ptr::null(),
                     self.desc,
-                    std::ptr::null(),
+                    spec.0,
                     attrs.0,
                     &record,
                     &mut session,
