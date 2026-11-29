@@ -7,9 +7,13 @@
 //!   出口下行的容量。它是测量软件下载时的 TCP 吞吐，不是链路容量，按容量的**下界**用（`design.md` 1.10 节）；
 //!   吞吐为 0 的秒当作断网（可能其实是软件那一秒没在下载，所以偏严）。上行列只是下载时确认的流量（均值约 0.4 Mbps），
 //!   不是上行能力，不用；上行仍是蜂窝类型的合成轨迹。每个种子从轨迹里不同的一秒开始（循环），同一条轨迹给出不同的片段。
+//! - **Starlink**（`traces/starlink/`，CC BY 4.0，见 `scripts/starlink-traces.py`）：三次测量（三个不同的日子），每次 50 秒，
+//!   下行、上行的单向延迟按 60 ms 一格的中位。放在 A 端（被控端在用 Starlink 的家里）出口段：上行走上行的轨迹、下行走下行的；
+//!   速率、丢包和其余段按 Starlink 类型抽（这份数据只有延迟）。轨迹走完以后延迟停在最后一格（会话超过 50 秒时）。
 
 use peerdesk_core::path::segments::Segment;
-use peerdesk_core::path::{Capacity, Loss, Trace};
+use peerdesk_core::path::{Capacity, Delay, Loss, Trace};
+use peerdesk_core::time::Time;
 
 use crate::nettype::{sample, Access, NetType, Public};
 use crate::{SegmentStep, SegmentedPlan};
@@ -83,6 +87,25 @@ pub const UCC_4G: [(&str, &str); 10] = [
     (
         "ucc4g-train-2",
         include_str!("../traces/ucc-4g/ucc4g-train-2.csv"),
+    ),
+];
+
+/// Starlink 子集（名字，下行 CSV，上行 CSV）。
+pub const STARLINK: [(&str, &str, &str); 3] = [
+    (
+        "starlink-2025-04-11-15-16-16",
+        include_str!("../traces/starlink/starlink-2025-04-11-15-16-16-dl.csv"),
+        include_str!("../traces/starlink/starlink-2025-04-11-15-16-16-ul.csv"),
+    ),
+    (
+        "starlink-2025-04-15-18-56-16",
+        include_str!("../traces/starlink/starlink-2025-04-15-18-56-16-dl.csv"),
+        include_str!("../traces/starlink/starlink-2025-04-15-18-56-16-ul.csv"),
+    ),
+    (
+        "starlink-2025-04-20-18-46-16",
+        include_str!("../traces/starlink/starlink-2025-04-20-18-46-16-dl.csv"),
+        include_str!("../traces/starlink/starlink-2025-04-20-18-46-16-ul.csv"),
     ),
 ];
 
@@ -189,6 +212,38 @@ pub fn ucc_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
     plan
 }
 
+/// Starlink 的一条：（毫秒，单向延迟微秒）→ 延迟阶跃。
+fn starlink_delay(csv: &str) -> Delay {
+    let rows: Vec<(u64, u64)> = numbers(csv)
+        .into_iter()
+        .filter_map(|r| match r[..] {
+            [ms, us] => Some((ms, us)),
+            _ => None,
+        })
+        .collect();
+    let initial_us = rows.first().map_or(0, |r| r.1);
+    Delay::Steps {
+        initial_us,
+        steps: rows
+            .iter()
+            .skip(1)
+            .map(|(ms, us)| (Time(ms.saturating_mul(1000)), *us))
+            .collect(),
+    }
+}
+
+/// Starlink 的一次测量放进世界：被控端在 Starlink 上（控制端 Wi-Fi + 有线宽带，同国），A 出口的上行、下行延迟换成测量的。
+#[must_use]
+pub fn starlink_member(dl_csv: &str, ul_csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
+    let mut t = NetType::both(Access::WifiCable, Public::Domestic);
+    t.a = Access::Starlink;
+    let (mut plan, _) = sample(&t, seed, duration_us);
+    let egress = plan.start.segment_mut(Segment::AEgress);
+    egress.forward.delay = starlink_delay(ul_csv);
+    egress.reverse.delay = starlink_delay(dl_csv);
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -207,6 +262,20 @@ mod tests {
             assert!(dl.iter().sum::<u64>() > 0, "{name}");
         }
         assert!(ms_rows("# x\n1,2\nbad,1,2\n").is_empty());
+        for (name, dl, ul) in STARLINK {
+            for csv in [dl, ul] {
+                let Delay::Steps { initial_us, steps } = starlink_delay(csv) else {
+                    panic!("{name}")
+                };
+                // 50 秒、60 ms 一格；单向延迟在 15–300 ms 之间
+                assert!(steps.len() >= 830, "{name}");
+                assert!(
+                    steps.iter().all(|(_, us)| (15_000..300_000).contains(us)),
+                    "{name}"
+                );
+                assert!((15_000..100_000).contains(&initial_us), "{name}");
+            }
+        }
     }
 
     #[test]
@@ -289,5 +358,7 @@ mod tests {
         for (name, csv) in [UCC_4G[4], UCC_4G[9]] {
             go(name, ucc_member(csv, 1, 5_000_000));
         }
+        let (name, dl, ul) = STARLINK[0];
+        go(name, starlink_member(dl, ul, 1, 5_000_000));
     }
 }

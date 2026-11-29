@@ -554,25 +554,48 @@ fn access(
             );
             (dir(up_trace), dir(down_trace))
         }
-        // Starlink：每 15 s 一次延迟和容量阶跃，会话开始的相位在 [0, 15 s) 均匀；单程每个周期 20–40 ms（**假设**），
-        // 周期开头 200 ms 里多出 35–70 ms（类型调研第 1 节：边界尖峰开头约 140 ms、结尾约 75 ms 的往返，按单程折半；
-        // 尖峰长度是**假设**）；下行每周期 50–200、上行 5–20 Mbps（**假设**）；丢包 0.4%，突发平均 1.5 个包
-        // （约 65% 的丢包事件只丢一个）。A3-3 用 LEO Access Link Traces 子集校准
+        // Starlink（A3-3 按真实测量校准，2026-11-29）：Garcia、Sundberg、Brunstrom 的单向延迟数据
+        // （ACM LEONET 2025，doi:10.5281/zenodo.16275284，CC BY 4.0；瑞典 Karlstad 一个无遮挡的终端，2025 年 4 月；
+        // `scripts/starlink-traces.py`，每个方向 60 次测量、每次 50 秒）：
+        // - 中位单向：下行 25.3–29.3 ms、上行 30.0–37.5 ms（各次测量中位的 p10–p90）；
+        // - 15 秒周期之间几乎没有台阶（周期内中位的变化：下行 ±0.9 ms，上行 −3.4 到 +0.5 ms）。原来按类型调研写的
+        //   “每个周期 20–40 ms 重抽”和这份数据不符，改了；
+        // - 每 15 秒一阵尖峰：每个 15 秒周期里“100 ms 中位比整体中位高 5 ms 以上”的最长一段，起点绝大多数落在周期里
+        //   同一个位置（下行 136 个有段的周期里 87 个、上行 180 个里 93 个在第 7–8 秒；按 +20 ms 的门槛，上行 171 个里 147 个），
+        //   就是边界。下行约 75% 的周期有（136/180），长度 p50 100 ms、p90 400 ms，高出 p50 11–14 ms、p90 40–46 ms；
+        //   上行每个周期都有，长度 p50 200–300 ms、p90 0.5–1.3 s，高出 p50 44–69 ms、p90 126–132 ms（范围是 +5、+10、+20 ms 三个门槛
+        //   量出来的差别）。这里用对数均匀抽：下行 75% 的周期有、长度 30–400 ms、高出 4–45 ms；上行长度 100–1500 ms、高出 25–180 ms；
+        // 会话开始的相位在 [0, 15 s) 均匀。速率（下行每周期 50–200、上行 5–20 Mbps）仍是**假设**，这份数据只有延迟。
+        // 丢包 0.4%、突发平均 1.5 个包（约 65% 的丢包事件只丢一个，类型调研第 1 节）：这份数据的缺号不一定是丢包，没法校准
         Access::Starlink => {
             let phase = d.uniform(0, 15_000 * MS - 1);
             let periods = duration_us.div_ceil(15_000 * MS) + 1;
-            let mut steps = Vec::new();
             let mut up_segments = Vec::new();
             let mut down_segments = Vec::new();
-            let first = d.uniform(20 * MS, 40 * MS);
+            let up_base = d.uniform(30_000, 37_500);
+            let down_base = d.uniform(25_300, 29_300);
+            let (mut up_steps, mut down_steps) = (Vec::new(), Vec::new());
             up_segments.push((phase, d.log_uniform(5 * MBPS, 20 * MBPS)));
             down_segments.push((phase, d.log_uniform(50 * MBPS, 200 * MBPS)));
             for k in 0..periods {
                 let at = phase + k * 15_000 * MS;
-                let base = d.uniform(20 * MS, 40 * MS);
-                let spike = d.uniform(35 * MS, 70 * MS);
-                steps.push((Time(at), base + spike));
-                steps.push((Time(at + 200 * MS), base));
+                // 这个周期的小台阶：上行 −3 到 +1 ms，下行 ±1 ms
+                let up_level = (up_base + d.uniform(0, 4 * MS)).saturating_sub(3 * MS);
+                let down_level = (down_base + d.uniform(0, 2 * MS)).saturating_sub(MS);
+                let (ul, uh) = (
+                    d.log_uniform(100 * MS, 1_500 * MS),
+                    d.log_uniform(25 * MS, 180 * MS),
+                );
+                let down_spike = d.chance(750);
+                let (dl, dh) = (
+                    d.log_uniform(30 * MS, 400 * MS),
+                    d.log_uniform(4 * MS, 45 * MS),
+                );
+                let dh = if down_spike { dh } else { 0 };
+                up_steps.push((Time(at), up_level + uh));
+                up_steps.push((Time(at + ul), up_level));
+                down_steps.push((Time(at), down_level + dh));
+                down_steps.push((Time(at + dl), down_level));
                 up_segments.push((15_000 * MS, d.log_uniform(5 * MBPS, 20 * MBPS)));
                 down_segments.push((15_000 * MS, d.log_uniform(50 * MBPS, 200 * MBPS)));
             }
@@ -585,34 +608,35 @@ fn access(
                 u64::try_from(bits / u128::from(total.max(1))).unwrap_or(0)
             };
             let (up_mean, down_mean) = (mean(&up_segments), mean(&down_segments));
-            let dir = |segments: Vec<(u64, u64)>| DirConfig {
-                bottleneck: bottleneck(
-                    Capacity::Trace(Trace {
-                        segments,
-                        repeat: false,
-                    }),
-                    100 * MS,
-                    false,
-                ),
-                loss: Loss::Burst {
-                    loss_ppm: 4_000,
-                    avg_burst_milli: 1_500,
-                },
-                delay: Delay::Steps {
-                    initial_us: first,
-                    steps: steps.clone(),
-                },
-                ..DirConfig::default()
-            };
+            let dir =
+                |segments: Vec<(u64, u64)>, initial_us: u64, steps: Vec<(Time, u64)>| DirConfig {
+                    bottleneck: bottleneck(
+                        Capacity::Trace(Trace {
+                            segments,
+                            repeat: false,
+                        }),
+                        100 * MS,
+                        false,
+                    ),
+                    loss: Loss::Burst {
+                        loss_ppm: 4_000,
+                        avg_burst_milli: 1_500,
+                    },
+                    delay: Delay::Steps { initial_us, steps },
+                    ..DirConfig::default()
+                };
             fill(
                 &mut drawn,
                 up_mean,
                 down_mean,
-                first,
+                up_base,
                 (100 * MS, false),
                 (100 * MS, false),
             );
-            (dir(up_segments), dir(down_segments))
+            (
+                dir(up_segments, up_base, up_steps),
+                dir(down_segments, down_base, down_steps),
+            )
         }
         // 酒店、咖啡馆：共享出口按人限速（令牌桶，上下行各 2–20 Mbps，桶深 64 KB，**假设**），后面是 100 Mbps 的共享出口；
         // 单程 5–15 ms；别的客人的流量另外挂交叉流（见 [`sample`]）。类型调研第 7 节：没有现代公开测量
