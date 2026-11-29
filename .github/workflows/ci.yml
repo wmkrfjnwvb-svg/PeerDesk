@@ -75,6 +75,13 @@ jobs:
         run: |
           cargo test -p peerdesk-media --lib keyframe -- --nocapture --test-threads 1 2>&1 \
             | grep -E "VideoToolbox|Media Foundation|没有硬件编码器|打不开" | tee -a "$GITHUB_STEP_SUMMARY" || true
+      # 真编码器的画质测量（docs/research/H-hw-encoder-quality.md）：会话开头、停下后补清晰、连续滚动三个场景的逐帧字节数、QP、PSNR。
+      # 现在只量不判（门槛等修法定了再加）；按真实时间跑，每个后端约 1 分钟。
+      - name: Hardware encoder quality
+        shell: bash
+        run: |
+          cargo test --release -p peerdesk-e2e --test hw_quality -- --ignored --nocapture 2>&1 \
+            | grep -v -E "^(running|test |$)|Compiling|Finished|Running" | tee -a "$GITHUB_STEP_SUMMARY" || true
       - run: cargo build --release -p peerdesk -p peerdesk-server
       - name: Smoke test the binaries
         shell: bash
@@ -83,6 +90,50 @@ jobs:
           ./target/release/peerdesk probe
           ./target/release/peerdesk sim --link wifi --frames 60
           ./target/release/peerdesk bench-transport --packets 600
+
+  # 真机 Intel Quick Sync 画质测量（docs/research/H-hw-encoder-quality.md）：GitHub 的 Windows 机器没有显卡，
+  # 硬件编码只能在产品负责人办公室那台 Intel 核显机器上量。那台机器装了自托管运行程序（DESKTOP-8GCTKR2，按默认标签 self-hosted + Windows + X64 选它，
+  # 不当服务跑，跟真实 PeerDesk 一样在登录用户的桌面会话里用显卡）。
+  # 安全：仓库是公开的，只有我们自己的推送、提交信息带 [qsv] 时才跑；拉取请求（包括别人的）一律不碰那台机器。
+  # 那台机器上不编译：GitHub 的 Windows 机器编好测试程序，传过去只跑。
+  qsv-build:
+    name: QSV test build (windows-latest)
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[qsv]') }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the quality test
+        shell: bash
+        run: |
+          exe=$(cargo test --release -p peerdesk-e2e --test hw_quality --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "hw_quality" and .executable != null) | .executable' | tail -1)
+          echo "测试程序：$exe"
+          mkdir -p qsv && cp "$exe" qsv/hw_quality.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qsv-hw-quality
+          path: qsv/hw_quality.exe
+          retention-days: 3
+
+  qsv-run:
+    name: QSV quality on the office machine (self-hosted Windows)
+    needs: qsv-build
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[qsv]') }}
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: qsv-hw-quality
+          path: qsv
+      - name: Measure on Intel Quick Sync
+        shell: powershell
+        run: |
+          $out = & .\qsv\hw_quality.exe --ignored --nocapture --test-threads 1 2>&1 | Out-String
+          $out | Write-Output
+          $out -split "`n" | Where-Object { $_ -notmatch '^(running|test |\s*$)' } | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
 
   # 端到端测试：真实编码器 + 仿真网络 + 接近真实的桌面画面。每次都跑，
   # 这次推送改没改到会影响端到端结果的代码：传输、编解码、网络（core、media、net）、仿真本身（e2e）、

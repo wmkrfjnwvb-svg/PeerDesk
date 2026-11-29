@@ -20,6 +20,7 @@ pub mod backend;
 pub mod checkup;
 mod color;
 pub mod content;
+pub mod converge;
 pub mod fake;
 pub mod fitted;
 pub mod fitted_v2;
@@ -27,6 +28,7 @@ pub mod fitted_v2;
 #[cfg(target_os = "linux")]
 pub mod gpu;
 pub mod qp;
+pub mod slice_qp;
 #[cfg(feature = "soft")]
 pub mod soft;
 pub mod stall;
@@ -44,10 +46,15 @@ use peerdesk_core::screen::Screen;
 use peerdesk_core::video::VideoDecoder;
 use peerdesk_core::video::{Codec, EncodeTiming, EncodedFrame, FrameHeader, VideoEncoder};
 
-/// 画面停下后最多再编几帧来补清晰（硬件编码：不知道 QP，按帧数和大小判断；软件编码补到最小 QP，见 [`qp`]）。
+/// 硬件编码器按原来的规则补清晰时（没标 [`HardwareEncoder::own_rate_control_needs_help`] 的，例如 VideoToolbox、VA-API），
+/// 画面停下后最多再编几帧来补清晰。标了的按码流里的 QP 判断收敛（见 [`converge`]）；软件编码补到最小 QP（见 [`qp`]）。
 pub const REFINE_FRAMES: u8 = 12;
-/// 补清晰的一帧小于这么多字节，说明已经补不出什么了，提前停下（硬件编码）。
+/// 补清晰的一帧小于这么多字节，说明已经补不出什么了，提前停下（硬件编码器按原来的规则补时）。
 const REFINE_DONE_BYTES: usize = 64;
+/// 逐帧给 QP 的硬件编码器：码流里读到的片 QP 和我们要的差这么多以内算照办了（有的编码器给 I、P 帧各加一点偏移）。
+const HW_QP_TOLERANCE: u8 = 3;
+/// 连续这么多帧对不上，就认为它不认逐帧 QP。
+const HW_QP_MISS_LIMIT: u32 = 5;
 /// 码率下限（比特每秒）。
 const MIN_BPS: u64 = 64_000;
 /// 硬件编码器运行中出错、改用软件编码之后，过这么久再试一次硬件。
@@ -507,6 +514,43 @@ pub trait HardwareEncoder: Send + std::fmt::Debug {
     fn last_rejected(&self) -> bool {
         false
     }
+
+    /// 这个编码器的码控关掉了、由调用方逐帧给 QP（Media Foundation 的质量模式）：返回它能用的最小 QP。
+    /// 用编码器自己的码控时为 `None`（默认）。
+    fn qp_floor(&self) -> Option<u8> {
+        None
+    }
+
+    /// 下一帧用的 QP（只在 [`Self::qp_floor`] 有值时调用）。
+    fn set_qp(&mut self, _qp: u8) {}
+
+    /// 码流里读到的 QP 和要的一直对不上：这个编码器不认逐帧 QP。之后再打开时不用这种模式（调用方接着会重开）。
+    fn give_up_qp(&mut self) {}
+
+    /// 打开时的说明（认哪些属性、实际用的码控模式），写进日志。
+    fn describe(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// 取走“设属性失败”的次数（从上次取之后算）。失败不影响编码，但说明我们要的码率、QP 没送到。
+    fn take_set_failures(&mut self) -> u32 {
+        0
+    }
+
+    /// 这个编码器自己管码控时要我们帮着管：补清晰按码流里的 QP 判断收敛（[`converge::RefineMonitor`]），
+    /// 补清晰的帧用不满预算就临时抬码率（[`converge::RefineBoost`]），不跟着码率走就按现在的码率重开（[`converge::RateFollow`]）。
+    ///
+    /// 只有 Media Foundation 是 `true`。证据（`docs/research/H-hw-encoder-quality.md` 第 4、10、11 节，2026-11-29 Quick Sync 实测）：
+    /// 运行中改码率对它不起作用，14 场会话里编码器一直按打开时的码率编（打开时码率够的 7 场，平均帧大小是打开时每帧预算的
+    /// 0.95–0.99 倍）；补 12 帧就停时 96% 的情况最后一帧还有 1 KB 以上的残差，画面没补清晰就不发了。微软的软件 MFT 也一样
+    /// （属性都报运行中不可改）。
+    ///
+    /// 默认 `false`（VideoToolbox、VA-API）：留在原来的规则——补 [`REFINE_FRAMES`] 帧、一帧小于 64 字节就停，不抬码率、
+    /// 不因为不跟码率重开。macOS 上产品负责人看过画面是好的，原来的规则是证明过的；这两种编码器单独量过之前不换。
+    /// 码流里的 QP、填充数据照样读、照样写日志（只是诊断，不影响怎么编），给以后量它们用。
+    fn own_rate_control_needs_help(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -533,6 +577,25 @@ impl HardwareEncoder for mf::MfEncoder {
     }
     fn last_rejected(&self) -> bool {
         mf::MfEncoder::last_rejected(self)
+    }
+    fn qp_floor(&self) -> Option<u8> {
+        mf::MfEncoder::qp_floor(self)
+    }
+    fn set_qp(&mut self, qp: u8) {
+        mf::MfEncoder::set_qp(self, qp);
+    }
+    fn give_up_qp(&mut self) {
+        mf::MfEncoder::give_up_qp();
+    }
+    fn describe(&self) -> Vec<String> {
+        mf::MfEncoder::describe(self)
+    }
+    fn take_set_failures(&mut self) -> u32 {
+        mf::MfEncoder::take_set_failures(self)
+    }
+    /// Quick Sync 实测运行中改码率不起作用、补 12 帧补不清晰（见接口上的说明）。
+    fn own_rate_control_needs_help(&self) -> bool {
+        true
     }
 }
 
@@ -576,6 +639,56 @@ pub fn open_system_hardware(
         let _ = (width, height, fps, bps);
         Err("这个系统还没接硬件编码".into())
     }
+}
+
+/// Windows 自带的**软件** H.264 编码器 MFT，接成 [`HardwareOpener`] 的样子。**只给测量用，产品不用它**
+/// （产品的软件编码是 OpenH264）：没有显卡的机器（CI）上用它量 Media Foundation 的 `ICodecAPI` 属性，
+/// 见 `docs/research/H-hw-encoder-quality.md`。
+///
+/// # Errors
+/// 系统里没有这个 MFT，或者打不开。
+#[cfg(windows)]
+pub fn open_software_mft(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bps: u64,
+) -> Result<Box<dyn HardwareEncoder>, String> {
+    Ok(Box::new(mf::MfEncoder::open_software(
+        width, height, fps, bps, true,
+    )?))
+}
+
+/// 同 [`open_software_mft`]，但不用质量模式（逐帧 QP），留在恒定码率：量“编码器自己管码控”那条路。
+///
+/// # Errors
+/// 系统里没有这个 MFT，或者打不开。
+#[cfg(windows)]
+pub fn open_software_mft_cbr(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bps: u64,
+) -> Result<Box<dyn HardwareEncoder>, String> {
+    Ok(Box::new(mf::MfEncoder::open_software(
+        width, height, fps, bps, false,
+    )?))
+}
+
+/// 本机的 Media Foundation H.264 编码器认哪些画质、码控属性（硬件的和系统自带软件的各一段），测量用。
+#[cfg(windows)]
+#[must_use]
+pub fn mf_codec_api_report(width: u32, height: u32) -> Vec<String> {
+    let mut lines = Vec::new();
+    match mf::MfEncoder::open(width, height, 30, 4_000_000) {
+        Ok(enc) => lines.extend(enc.codec_api_report()),
+        Err(why) => lines.push(format!("没有可用的硬件编码器：{why}")),
+    }
+    match mf::MfEncoder::open_software(width, height, 30, 4_000_000, true) {
+        Ok(enc) => lines.extend(enc.codec_api_report()),
+        Err(why) => lines.push(format!("没有可用的软件编码器 MFT：{why}")),
+    }
+    lines
 }
 
 /// H.264 编码器（OpenH264）。
@@ -630,6 +743,29 @@ pub struct H264Encoder {
     timing: EncodeTiming,
     /// 交给硬件编码器、还没取回的帧：每帧是否要求了关键帧（按顺序；异步编码器会攒帧）。
     hw_sent: std::collections::VecDeque<bool>,
+    /// 和 `hw_sent` 一一对应：逐帧给 QP 的编码器，这一帧的种类和要的 QP（编码器自己管码控时为 `None`）。
+    hw_sent_qp: std::collections::VecDeque<Option<(qp::Kind, u8)>>,
+    /// 刚取回的这一帧交的时候要的 QP（交给 `finish`）。
+    hw_out_qp: Option<(qp::Kind, u8)>,
+    /// `finish` 正在处理的这一帧是硬件编码器按自己的码控编的。
+    hw_out_was_own_rc: bool,
+    /// 码流里读到的 QP 和要的连续几帧对不上。
+    hw_qp_miss: u32,
+    /// 读硬件编码器码流里的片 QP 和填充数据（见 [`slice_qp`]）。
+    hw_slice: slice_qp::SliceQp,
+    /// 硬件编码器（自己管码控的）这一次补清晰的进度和结论（见 [`converge`]）。
+    hw_refine: converge::RefineMonitor,
+    /// 补清晰时临时抬给硬件编码器的码率（见 [`converge::RefineBoost`]）。
+    hw_boost: converge::RefineBoost,
+    /// 硬件编码器（自己管码控的）有没有跟着我们给的码率走（见 [`converge::RateFollow`]）。
+    hw_follow: converge::RateFollow,
+    /// 硬件编码器打开时的码率。
+    hw_open_bps: u64,
+    /// 现在这个硬件编码器自己管码控时要不要我们帮着管（打开时问的，见 [`HardwareEncoder::own_rate_control_needs_help`]）。
+    /// 不要时补清晰按原来的规则，不抬码率、不因为不跟码率重开。
+    hw_needs_help: bool,
+    /// 这一次任务的每帧预算。
+    last_budget: usize,
     /// 软件编码的逐帧 QP 控制（openh264 自己的码控关掉，见 [`qp`]）。
     qp: qp::QpControl,
     /// 下一帧强制用的 QP（见 [`H264Encoder::coarse_next`]）。
@@ -720,6 +856,17 @@ impl H264Encoder {
             resize_reason: None,
             timing: EncodeTiming::default(),
             hw_sent: std::collections::VecDeque::new(),
+            hw_sent_qp: std::collections::VecDeque::new(),
+            hw_out_qp: None,
+            hw_out_was_own_rc: false,
+            hw_qp_miss: 0,
+            hw_slice: slice_qp::SliceQp::new(),
+            hw_refine: converge::RefineMonitor::default(),
+            hw_boost: converge::RefineBoost::default(),
+            hw_follow: converge::RateFollow::default(),
+            hw_open_bps: 0,
+            hw_needs_help: false,
+            last_budget: 0,
             qp: qp::QpControl::default(),
             coarse_qp: None,
             soft_converged: None,
@@ -808,6 +955,7 @@ impl H264Encoder {
         self.hw = None;
         self.hw_off = true;
         self.hw_sent.clear();
+        self.hw_sent_qp.clear();
         self.force_key = true;
         self.key_reason = "硬件编码出错，改用软件编码";
     }
@@ -815,6 +963,7 @@ impl H264Encoder {
     /// 取回了一个硬件编好的帧：对上它交的时候是否要求了关键帧，检查“没要求却是关键帧”。
     fn hardware_output(&mut self, data: Vec<u8>, key: bool, fresh: bool) -> Hw {
         let asked = self.hw_sent.pop_front().unwrap_or(true);
+        self.hw_out_qp = self.hw_sent_qp.pop_front().flatten();
         // 编码器把这一帧丢了（码控放不下）：告诉发送端，这是预算不够，不是没东西要发；
         // 同时把给它的码率下限翻倍——丢帧必须有出口，不能一直丢下去（每丢一次翻一倍，几帧之内一定放得下）
         self.timing.dropped = data.is_empty();
@@ -855,6 +1004,7 @@ impl H264Encoder {
             self.hw = None;
             self.hw_off = true;
             self.hw_sent.clear();
+            self.hw_sent_qp.clear();
             self.force_key = true;
             self.key_reason = "硬件编码器每帧都是关键帧，改用软件编码";
         }
@@ -884,11 +1034,33 @@ impl H264Encoder {
         if reopen {
             self.hw = None;
             self.hw_sent.clear();
+            self.hw_sent_qp.clear();
             // 学到的下限是这个尺寸的，换了尺寸重新学
             self.hw_floor = 0;
             match (self.hw_open)(size.0, size.1, self.fps, bps) {
                 Ok(e) => {
                     log::info!("视频编码：硬件 {}（{}×{}）", e.name(), size.0, size.1);
+                    for line in e.describe() {
+                        log::info!("视频编码：{line}");
+                    }
+                    // 画质由谁管（见 docs/research/H-hw-encoder-quality.md）：写明走的是哪条路
+                    let boost = converge::BOOST_MAX_PERMILLE / 1000;
+                    let helped = e.own_rate_control_needs_help();
+                    match e.qp_floor() {
+                        Some(floor) => log::info!(
+                            "视频编码：硬件编码器的码控关掉，由我们逐帧给 QP（和软件编码同一个控制器，最小 QP {floor}）"
+                        ),
+                        None if helped => log::info!(
+                            "视频编码：硬件编码器用自己的码控；补清晰按码流里的 QP 判断收敛，用不满预算时临时抬高码率（最多 {boost} 倍），不跟码率就重开"
+                        ),
+                        None => log::info!(
+                            "视频编码：硬件编码器用自己的码控；补清晰按原来的规则（最多 {REFINE_FRAMES} 帧，一帧小于 {REFINE_DONE_BYTES} B 就停），不抬码率、不因为不跟码率重开（码流里的 QP 只记日志）"
+                        ),
+                    }
+                    self.hw_qp_miss = 0;
+                    self.hw_follow.reset();
+                    self.hw_open_bps = bps;
+                    self.hw_needs_help = helped;
                     self.hw = Some(e);
                     self.soft_reason = None;
                     if self.key_reason.is_empty() && self.hw_failures > 0 {
@@ -911,6 +1083,7 @@ impl H264Encoder {
         &mut self,
         reopen: bool,
         force_key: bool,
+        plan: Option<(qp::Kind, u8)>,
         got: Result<Option<(Vec<u8>, bool)>, String>,
     ) -> Hw {
         match got {
@@ -920,6 +1093,7 @@ impl H264Encoder {
                     self.force_key = force_key;
                 } else {
                     self.hw_sent.push_back(force_key);
+                    self.hw_sent_qp.push_back(plan);
                     // 要求已经交给编码器了：不再对后面的帧重复要求
                     self.force_key = false;
                 }
@@ -936,12 +1110,15 @@ impl H264Encoder {
     }
 
     /// 用硬件编 CPU 上转好的一帧（I420 打包成 NV12 交给编码器，取回一个编好的帧）。
-    fn encode_hardware(&mut self, w: usize, h: usize, bps: u64) -> Hw {
+    fn encode_hardware(&mut self, w: usize, h: usize, bps: u64, changed: bool) -> Hw {
         let Some(reopen) = self.hardware_ready(w, h, bps) else {
             return Hw::Off;
         };
         let bps = self.hw_bps(bps, w, h);
         self.hw_last_bps = bps;
+        let Some((bps, plan)) = self.hw_plan(changed, self.force_key || reopen, bps, w, h) else {
+            return Hw::Pending;
+        };
         let packing = std::time::Instant::now();
         color::i420_to_nv12(
             &self.planes.0,
@@ -956,7 +1133,62 @@ impl H264Encoder {
             .hw
             .as_mut()
             .map_or(Ok(None), |enc| enc.encode(nv12, bps, force_key));
-        self.hardware_result(reopen, force_key, got)
+        self.hardware_result(reopen, force_key, plan, got)
+    }
+
+    /// 交给硬件编码器之前定这一帧怎么编：返回给它的码率，和逐帧 QP 模式下这一帧的种类、QP。
+    /// 返回 `None`：补清晰补不动了，这一帧不编（和软件编码同一个出口，见 `encode_input` 里软件那一段）。
+    ///
+    /// - 编码器由我们给 QP（[`HardwareEncoder::qp_floor`]）：和软件编码用同一个 [`qp::QpControl`]。不知道变化面积
+    ///   （硬件路径不抽样），按上一帧的实际大小修正；不能像软件那样超了重编，大帧靠发送端的在途上限兜着。
+    /// - 编码器自己管码控、要我们帮着管（[`HardwareEncoder::own_rate_control_needs_help`]）：补清晰的帧按
+    ///   [`converge::RefineBoost`] 临时抬高码率，别的帧原样。不要帮的（原来的规则）码率一律原样。
+    fn hw_plan(
+        &mut self,
+        changed: bool,
+        key: bool,
+        bps: u64,
+        w: usize,
+        h: usize,
+    ) -> Option<(u64, Option<(qp::Kind, u8)>)> {
+        let kind = if key {
+            qp::Kind::Key
+        } else if changed {
+            qp::Kind::Change
+        } else {
+            qp::Kind::Refine
+        };
+        let Some(floor) = self.hw.as_ref().and_then(|e| e.qp_floor()) else {
+            let bps = if kind == qp::Kind::Refine && self.hw_needs_help {
+                self.hw_boost.apply(bps, self.max_bps)
+            } else {
+                bps
+            };
+            return Some((bps, None));
+        };
+        let pixels = u64::try_from(w.saturating_mul(h)).unwrap_or(u64::MAX);
+        let target = u64::try_from(self.last_budget).unwrap_or(u64::MAX);
+        let key_allowed = if self.big_frame_us == 0 {
+            u64::MAX
+        } else if self.rate_stale && kind != qp::Kind::Refine {
+            target
+        } else {
+            self.budget_bps(self.last_budget)
+                .saturating_mul(self.big_frame_us)
+                / 8_000_000
+        };
+        let qp = self
+            .qp
+            .next(kind, target, key_allowed, pixels, None)
+            .max(floor);
+        if kind == qp::Kind::Refine && self.qp.qp().is_some_and(|now| qp >= now) {
+            self.refine_left = 0;
+            return None;
+        }
+        if let Some(enc) = self.hw.as_mut() {
+            enc.set_qp(qp);
+        }
+        Some((bps, Some((kind, qp))))
     }
 
     /// 用硬件编一帧显卡画面：编码器认得这个句柄就直接交（不拷贝）；认不得（例如不在同一块显卡上）
@@ -964,13 +1196,27 @@ impl H264Encoder {
     ///
     /// # Errors
     /// 要读回时读不出来。
-    fn encode_hardware_gpu(&mut self, frame: &dyn GpuFrame, bps: u64) -> Result<Hw, Error> {
+    fn encode_hardware_gpu(
+        &mut self,
+        frame: &dyn GpuFrame,
+        bps: u64,
+        changed: bool,
+    ) -> Result<Hw, Error> {
         let (w, h) = frame.size();
         let Some(reopen) = self.hardware_ready(usize::from(w), usize::from(h), bps) else {
             return Ok(Hw::Off);
         };
         let bps = self.hw_bps(bps, usize::from(w), usize::from(h));
         self.hw_last_bps = bps;
+        let Some((bps, plan)) = self.hw_plan(
+            changed,
+            self.force_key || reopen,
+            bps,
+            usize::from(w),
+            usize::from(h),
+        ) else {
+            return Ok(Hw::Pending);
+        };
         let force_key = self.force_key || reopen;
         let handle = frame.handle();
         let direct = self.hw.as_ref().is_some_and(|e| e.accepts(&handle));
@@ -988,7 +1234,7 @@ impl H264Encoder {
                 .as_mut()
                 .map_or(Ok(None), |enc| enc.encode(nv12.data(), bps, force_key))
         };
-        Ok(self.hardware_result(reopen, force_key, got))
+        Ok(self.hardware_result(reopen, force_key, plan, got))
     }
 
     /// CPU 画面缩到编码尺寸、转成 I420（放进 `planes`）。返回编码用的宽高（奇数尺寸裁掉一行一列）。
@@ -1024,6 +1270,7 @@ impl H264Encoder {
         // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
         self.convert_us = 0;
         self.timing = EncodeTiming::default();
+        self.last_budget = budget;
         let size = match input {
             // CPU 画面：按发送端定的比例和控制端窗口算编码尺寸（见 peerdesk_core::scale::encode_size）
             Input::Rgb(screen) => encode_size(
@@ -1072,14 +1319,14 @@ impl H264Encoder {
                 let (w, h) = self.rgb_planes(screen, size)?;
                 self.convert_us = micros_since(converting);
                 let encoding = std::time::Instant::now();
-                let hw = self.encode_hardware(w, h, bps);
+                let hw = self.encode_hardware(w, h, bps, changed);
                 self.timing.encode_us = micros_since(encoding);
                 (w, h, hw)
             }
             Input::Gpu(frame) => {
                 self.timing.nv12_direct = true;
                 let encoding = std::time::Instant::now();
-                let hw = self.encode_hardware_gpu(frame, bps)?;
+                let hw = self.encode_hardware_gpu(frame, bps, changed)?;
                 // 要读回时读回的时间记在“转换”里，其余是编码器本身
                 self.timing.encode_us = micros_since(encoding).saturating_sub(self.convert_us);
                 (usize::from(size.0), usize::from(size.1), hw)
@@ -1088,6 +1335,7 @@ impl H264Encoder {
             Input::Described(_) => (usize::from(size.0), usize::from(size.1), Hw::Off),
         };
         self.timing.hardware = !matches!(hw, Hw::Off);
+        self.timing.set_failures = self.hw.as_mut().map_or(0, |e| e.take_set_failures());
         match hw {
             Hw::Frame(data, key, fresh_hw) if !data.is_empty() => {
                 self.timing.convert_us = self.convert_us.saturating_sub(self.timing.scale_us);
@@ -1295,15 +1543,50 @@ impl H264Encoder {
         }
         self.force_key = false;
         self.encoded_size = Some(size);
+        let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
+        // 硬件编码：QP 不是我们给的（或者要核对给的有没有照办），从码流里读
+        let read = qp.is_none().then(|| self.hw_slice.frame(data));
+        self.timing.qp = qp.or_else(|| read.and_then(|r| r.qp));
+        self.timing.filler_bytes =
+            read.map_or(0, |r| u32::try_from(r.filler_bytes).unwrap_or(u32::MAX));
+        self.timing.budget_bytes = u32::try_from(self.last_budget).unwrap_or(u32::MAX);
+        // 编码器自己管码控的帧（不是我们逐帧给 QP 的）：之后核对它有没有跟着码率走
+        self.hw_out_was_own_rc = read.is_some() && self.hw_out_qp.is_none();
+        if let Some((kind, asked)) = self.hw_out_qp.take() {
+            self.hardware_qp_frame(
+                if key { qp::Kind::Key } else { kind },
+                asked,
+                data.len(),
+                pixels,
+                read.and_then(|r| r.qp),
+            );
+        }
         // 画面在变：之后要补清晰；没变：这是补清晰的一帧。
-        // 软件编码按 QP 判断补完没有（补到最小 QP，照 Chromium）；硬件编码不知道 QP，按大小判断。
+        // 软件编码、逐帧给 QP 的硬件编码按我们给的 QP 判断补完没有（补到最小 QP，照 Chromium）；
+        // 自己管码控、要我们帮着管的硬件编码按码流里读到的 QP 判断收敛（见 converge 模块）；
+        // 不要帮的（VideoToolbox、VA-API）按原来的规则：补 REFINE_FRAMES 帧，或者帧很小就停。
         self.refine_left = match self.soft_converged.take() {
             Some(true) => 0,
             Some(false) => u8::MAX,
-            None if changed || fresh || key => REFINE_FRAMES,
-            None if data.len() < REFINE_DONE_BYTES => 0,
-            None => self.refine_left.saturating_sub(1),
+            None if changed || fresh || key => {
+                self.hw_refine.reset();
+                self.hw_boost.reset();
+                if self.hw_needs_help {
+                    u8::MAX
+                } else {
+                    REFINE_FRAMES
+                }
+            }
+            None if self.hw_needs_help => {
+                self.hardware_refine_frame(data.len(), pixels, read.unwrap_or_default())
+            }
+            None => self.legacy_refine_frame(data.len(), read.unwrap_or_default()),
         };
+        if let (Some(read), false, true, true) =
+            (read, key, self.hw_out_was_own_rc, self.hw_needs_help)
+        {
+            self.hardware_rate_check(data.len(), read.qp);
+        }
         let header = FrameHeader {
             codec: Codec::H264,
             key,
@@ -1315,6 +1598,126 @@ impl H264Encoder {
             key,
             qp,
         }
+    }
+
+    /// 逐帧给 QP 的硬件编码器出了一帧：记进 QP 控制器，定补清晰补完没有；核对码流里的 QP 是不是我们要的。
+    fn hardware_qp_frame(
+        &mut self,
+        kind: qp::Kind,
+        asked: u8,
+        bytes: usize,
+        pixels: u64,
+        got: Option<u8>,
+    ) {
+        self.qp.on_frame(
+            kind,
+            u64::try_from(bytes).unwrap_or(u64::MAX),
+            asked,
+            pixels,
+        );
+        let floor = self
+            .hw
+            .as_ref()
+            .and_then(|e| e.qp_floor())
+            .unwrap_or(MIN_QP);
+        self.soft_converged = Some(asked <= floor.max(MIN_QP));
+        // 编码器没照我们要的 QP 编（差得多，连续几帧）：它不认逐帧 QP。记日志，改回它自己的码控（重开，出一个关键帧）。
+        // 读不出 QP 的帧不算对上也不算对不上。
+        match got {
+            Some(got) if got.abs_diff(asked) > HW_QP_TOLERANCE => self.hw_qp_miss += 1,
+            Some(_) => self.hw_qp_miss = 0,
+            None => {}
+        }
+        if self.hw_qp_miss >= HW_QP_MISS_LIMIT {
+            log::warn!(
+                "视频编码：硬件编码器没有按我们给的 QP 编（要 {asked}，码流里是 {got:?}，连续 {HW_QP_MISS_LIMIT} 帧），改回它自己的码控"
+            );
+            if let Some(enc) = self.hw.as_mut() {
+                enc.give_up_qp();
+            }
+            self.hw = None;
+            self.hw_sent.clear();
+            self.hw_sent_qp.clear();
+            self.hw_qp_miss = 0;
+            self.soft_converged = None;
+            self.key_reason = "硬件编码器不认逐帧 QP，改回它自己的码控";
+        }
+    }
+
+    /// 自己管码控的硬件编码器出了一帧：它有没有跟着我们给的码率走。没跟（见 [`converge::RateFollow`]）就按现在的码率重开，
+    /// 下一帧是关键帧。重开之后“打开时的码率”就是现在的，不会连着重开。
+    fn hardware_rate_check(&mut self, bytes: usize, qp: Option<u8>) {
+        let (asked, opened) = (self.hw_last_bps, self.hw_open_bps);
+        let Some(mismatch) = self
+            .hw_follow
+            .on_frame(bytes, self.last_budget, qp, asked, opened)
+        else {
+            return;
+        };
+        let (budget, frames) = (self.last_budget, converge::FOLLOW_FRAMES);
+        log::warn!(
+            "视频编码：硬件编码器没有跟着码率走（打开时 {} kbps，现在要 {} kbps，连续 {frames} 帧{}；这一帧 {bytes} B、预算 {budget} B、QP {qp:?}）：运行中改码率对它不起作用，按现在的码率重开",
+            opened / 1000,
+            asked / 1000,
+            match mismatch {
+                converge::Mismatch::Starved => "不到预算的一半而且 QP 还高",
+                converge::Mismatch::Overfed => "超过预算的两倍",
+            }
+        );
+        self.hw = None;
+        self.hw_sent.clear();
+        self.hw_sent_qp.clear();
+        self.key_reason = "硬件编码器不跟码率，按现在的码率重开";
+    }
+
+    /// 自己管码控的硬件编码器出了一个补清晰的帧：还要不要接着补（返回新的 `refine_left`）。每次结束都记一行结论。
+    fn hardware_refine_frame(&mut self, bytes: usize, pixels: u64, read: slice_qp::FrameQp) -> u8 {
+        self.hw_boost.on_refine(bytes, self.last_budget);
+        let Some(verdict) =
+            self.hw_refine
+                .on_refine(read.qp, bytes, read.filler_bytes, pixels, self.fps)
+        else {
+            return u8::MAX;
+        };
+        let (frames, total, first, last) = self.hw_refine.progress();
+        let (why, kb, filler, boost) = (
+            verdict.text(),
+            total / 1000,
+            read.filler_bytes,
+            self.hw_boost.permille(),
+        );
+        log::info!(
+            "视频编码：补清晰结束（{why}）：{frames} 帧共 {kb} KB，QP {first:?} → {last:?}，最后一帧 {bytes} B（其中填充 {filler} B），码率抬到 {boost}‰"
+        );
+        self.hw_refine.reset();
+        0
+    }
+
+    /// 不要我们帮着管码控的硬件编码器（VideoToolbox、VA-API，见 [`HardwareEncoder::own_rate_control_needs_help`]）
+    /// 出了一个补清晰的帧：按原来的规则定还要补几帧（返回新的 `refine_left`）——一帧小于 [`REFINE_DONE_BYTES`] 就停，
+    /// 否则少一帧，补够 [`REFINE_FRAMES`] 帧停。码流里的 QP、填充数据只记账，结束时写一行日志，不影响什么时候停。
+    fn legacy_refine_frame(&mut self, bytes: usize, read: slice_qp::FrameQp) -> u8 {
+        self.hw_refine.record(read.qp, bytes);
+        let left = if bytes < REFINE_DONE_BYTES {
+            0
+        } else {
+            self.refine_left.saturating_sub(1)
+        };
+        // 只在这一帧让补清晰结束时写（已经停了之后才取回的攒着的帧不再写）
+        if left == 0 && self.refine_left > 0 {
+            let (frames, total, first, last) = self.hw_refine.progress();
+            let why = if bytes < REFINE_DONE_BYTES {
+                converge::Verdict::Tiny.text()
+            } else {
+                "按原来的规则停：补够了帧数"
+            };
+            let (kb, filler) = (total / 1000, read.filler_bytes);
+            log::info!(
+                "视频编码：补清晰结束（{why}）：{frames} 帧共 {kb} KB，QP {first:?} → {last:?}，最后一帧 {bytes} B（其中填充 {filler} B），码率没抬（原来的规则）"
+            );
+            self.hw_refine.reset();
+        }
+        left
     }
 
     /// 画面停下多少帧之后开始补清晰（约 200 ms）。
@@ -1771,6 +2174,16 @@ mod tests {
         let mut dec = H264Decoder::new().unwrap();
         assert!(soft_decodes(Some(&mut dec), 320, 192, data));
         assert!(!soft_decodes(None, 320, 192, data));
+        // 接口的默认实现：自己管码控，没有说明，没有设属性失败
+        let mut plain = fake_ok(320, 192, 30, 0).unwrap();
+        plain.set_qp(20);
+        plain.give_up_qp();
+        assert!(plain.qp_floor().is_none() && plain.describe().is_empty());
+        assert_eq!(plain.take_set_failures(), 0);
+        assert!(
+            !plain.own_rate_control_needs_help(),
+            "默认按原来的规则补清晰"
+        );
         // 本系统（CI 的 Linux 没有硬件编码器；Windows、macOS 上真的测）
         assert!(!hardware_report(320, 192, &frames).is_empty());
     }
@@ -2065,6 +2478,395 @@ mod tests {
     }
 
     /// 测试用的显卡画面：`picture` 转成 NV12。
+    /// 假硬件编码器的剧本（每个测试线程一份）：按剧本出假的码流（片 QP、字节数、填充数据照剧本来），记下收到的码率和 QP。
+    #[derive(Debug, Default)]
+    struct Script {
+        /// 逐帧给 QP 的模式：最小 QP（`None`：编码器自己管码控）。
+        floor: Option<u8>,
+        /// 逐帧给 QP 时照不照办（不照办：码流里一直是 QP 45）。
+        honest: bool,
+        /// 编码器自己管码控时依次出的 QP（用完了重复最后一个）。
+        qps: std::collections::VecDeque<u8>,
+        bytes: usize,
+        filler: usize,
+        /// 出读不出 QP 的码流。
+        garbage: bool,
+        /// 下一次取“设属性失败次数”时报这么多。
+        set_failures: u32,
+        /// 不要我们帮着管码控（像 VideoToolbox、VA-API）：按原来的规则补清晰。默认要（像 Media Foundation）。
+        old_rule: bool,
+        opens: u32,
+        gave_up: bool,
+        /// 每帧收到的码率。
+        bps: Vec<u64>,
+        /// 每次收到的 QP。
+        asked: Vec<u8>,
+    }
+
+    thread_local! {
+        static SCRIPT: std::cell::RefCell<Script> = std::cell::RefCell::new(Script::default());
+    }
+
+    fn script<T>(f: impl FnOnce(&mut Script) -> T) -> T {
+        SCRIPT.with(|s| f(&mut s.borrow_mut()))
+    }
+
+    #[derive(Debug)]
+    struct Scripted {
+        size: (u32, u32),
+        last: u8,
+    }
+
+    impl HardwareEncoder for Scripted {
+        fn name(&self) -> &str {
+            "按剧本的假硬件"
+        }
+        fn size(&self) -> (u32, u32) {
+            self.size
+        }
+        fn encode(
+            &mut self,
+            _nv12: &[u8],
+            bps: u64,
+            force_key: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>, String> {
+            let asked = self.last;
+            Ok(Some(script(|s| {
+                s.bps.push(bps);
+                if s.garbage {
+                    return (vec![0x55; s.bytes], force_key);
+                }
+                let qp = match s.floor.filter(|_| !s.gave_up) {
+                    Some(_) if s.honest => asked,
+                    Some(_) => 45,
+                    None => {
+                        let q = s.qps.front().copied().unwrap_or(30);
+                        if s.qps.len() > 1 {
+                            s.qps.pop_front();
+                        }
+                        q
+                    }
+                };
+                (
+                    slice_qp::tests::frame(qp, force_key, s.bytes, s.filler),
+                    force_key,
+                )
+            })))
+        }
+        fn accepts(&self, _handle: &GpuHandle) -> bool {
+            true
+        }
+        fn encode_gpu(
+            &mut self,
+            _frame: &dyn GpuFrame,
+            bps: u64,
+            force_key: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>, String> {
+            self.encode(&[], bps, force_key)
+        }
+        fn qp_floor(&self) -> Option<u8> {
+            script(|s| s.floor.filter(|_| !s.gave_up))
+        }
+        fn set_qp(&mut self, qp: u8) {
+            self.last = qp;
+            script(|s| s.asked.push(qp));
+        }
+        fn give_up_qp(&mut self) {
+            script(|s| s.gave_up = true);
+        }
+        fn describe(&self) -> Vec<String> {
+            vec!["假硬件的说明".to_owned()]
+        }
+        fn take_set_failures(&mut self) -> u32 {
+            script(|s| std::mem::take(&mut s.set_failures))
+        }
+        fn own_rate_control_needs_help(&self) -> bool {
+            script(|s| !s.old_rule)
+        }
+    }
+
+    fn scripted(w: u32, h: u32, _fps: u32, _bps: u64) -> Result<Box<dyn HardwareEncoder>, String> {
+        script(|s| s.opens += 1);
+        Ok(Box::new(Scripted {
+            size: (w, h),
+            last: 0,
+        }))
+    }
+
+    /// 画面停下之后一直调用，直到编码器说不用再补；返回补清晰出了几帧。
+    fn refine_until_quiet(enc: &mut H264Encoder, screen: &Screen, budget: usize) -> usize {
+        let mut frames = 0;
+        for id in 0..400 {
+            if enc.encode(id, screen, false, budget).unwrap().is_some() {
+                frames += 1;
+            } else if !enc.wants_refine() {
+                break;
+            }
+        }
+        assert!(!enc.wants_refine(), "补清晰一定有出口");
+        frames
+    }
+
+    /// 回归（2026-11-29 用户日志，Windows Quick Sync，`H-hw-encoder-quality.md`）：硬件编码器补清晰以前补 12 帧就停，
+    /// 96% 的情况编码器还在出残差。现在按码流里的 QP 判断：没降到门限就接着补，用不满预算时把码率抬上去；
+    /// 编码器出填充数据就停。
+    #[test]
+    fn hardware_refine_follows_the_qp_in_the_stream_and_raises_the_rate() {
+        script(|s| {
+            *s = Script {
+                // 关键帧 QP 40，之后每帧降 1 到 16
+                qps: (16..=40).rev().collect(),
+                bytes: 1000,
+                ..Script::default()
+            };
+        });
+        let mut enc = H264Encoder::new(30).with_hardware(scripted);
+        let screen = picture(320, 192);
+        let key = enc.encode(1, &screen, true, 4000).unwrap().unwrap();
+        assert!(key.key);
+        assert_eq!(enc.timing().qp, Some(40));
+        assert_eq!(enc.timing().budget_bytes, 4000);
+        // QP 39、38……16：24 帧，是以前 12 帧的两倍；最后一帧的 QP 到了门限
+        assert_eq!(refine_until_quiet(&mut enc, &screen, 4000), 24);
+        assert_eq!(enc.timing().qp, None, "最后一次没出帧");
+        // 每帧只有预算的四分之一：码率一步步抬到 4 倍
+        let base = 4000 * 8 * 30;
+        let bps = script(|s| std::mem::take(&mut s.bps));
+        assert_eq!(
+            bps[..7],
+            [
+                base,
+                base,
+                base * 3 / 2,
+                base * 9 / 4,
+                base * 27 / 8,
+                base * 4,
+                base * 4
+            ]
+        );
+        // 画面又变了：码率回到 1 倍，补清晰重新开始
+        script(|s| {
+            s.qps = [30, 29].into();
+            s.set_failures = 2;
+        });
+        assert!(enc.encode(50, &screen, true, 4000).unwrap().is_some());
+        assert_eq!(enc.timing().set_failures, 2, "设属性失败的次数报上来");
+        assert_eq!(script(|s| s.bps.pop()), Some(base));
+        // 这回编码器出的一大半是填充数据：补一帧就停
+        script(|s| s.filler = 600);
+        assert_eq!(refine_until_quiet(&mut enc, &screen, 4000), 1);
+        assert_eq!(enc.timing().filler_bytes, 0, "最后一次没出帧");
+        // 显卡画面走同一套
+        script(|s| {
+            s.filler = 0;
+            s.qps = [18, 17, 16].into();
+        });
+        let frame = Frame::Gpu(gpu_frame(320, 192));
+        assert!(enc.encode_frame(60, &frame, true, 4000).unwrap().is_some());
+        let mut frames = 0;
+        for id in 61..100 {
+            frames += usize::from(enc.encode_frame(id, &frame, false, 4000).unwrap().is_some());
+        }
+        assert_eq!(frames, 2, "QP 17、16");
+        assert!(!enc.wants_refine());
+    }
+
+    /// 回归（2026-11-29，Quick Sync）：运行中改码率对编码器不起作用，它一直按打开时的码率（1 Mbps 起步）编，整场都糊。
+    /// 码率抬了、帧还是小而且 QP 高：按现在的码率重开一次，之后不再重开。
+    #[test]
+    fn hardware_stuck_at_its_opening_rate_is_reopened_once() {
+        script(|s| {
+            *s = Script {
+                qps: [38].into(),
+                bytes: 1000,
+                ..Script::default()
+            };
+        });
+        let mut enc = H264Encoder::new(30).with_hardware(scripted);
+        let screen = picture(320, 192);
+        // 按每帧 500 字节打开，之后预算升到 4000：帧还是 1000 字节、QP 38
+        assert!(enc.encode(1, &screen, true, 500).unwrap().unwrap().key);
+        let mut keys = Vec::new();
+        for id in 2..60 {
+            let f = enc.encode(id, &screen, true, 4000).unwrap().unwrap();
+            if f.key {
+                keys.push(id);
+                assert_eq!(
+                    enc.timing().key_reason,
+                    "硬件编码器不跟码率，按现在的码率重开"
+                );
+            }
+        }
+        assert_eq!(keys, [14], "第 12 帧判出来，下一帧重开，只重开一次");
+        assert_eq!(script(|s| s.opens), 2);
+        // 码率降到打开时的三分之二以下、帧还超过预算两倍：也重开一次
+        for id in 60..100 {
+            let f = enc.encode(id, &screen, true, 400).unwrap().unwrap();
+            if f.key {
+                keys.push(id);
+            }
+        }
+        assert_eq!(keys, [14, 72]);
+        assert_eq!(script(|s| s.opens), 3);
+    }
+
+    /// 没标“要我们帮着管码控”的硬件编码器（VideoToolbox、VA-API）：和第 2a 步之前一样——补 12 帧或者一帧小于 64 B 就停，
+    /// 码率原样交给编码器，不因为不跟码率重开；码流里的 QP 照样读进诊断。同一个剧本标了的话走新的规则（对照）。
+    #[test]
+    fn hardware_without_help_keeps_the_old_refine_rule() {
+        let screen = picture(320, 192);
+        let base = 4000 * 8 * 30;
+        // QP 每帧降 1：原来的规则补 12 帧（QP 39 到 28）就停，新的补到 QP 16（24 帧）；
+        // 一大半是填充数据：原来的规则不看，照样补 12 帧，新的补一帧就停
+        for (old_rule, filler, want) in [
+            (true, 0, 12),
+            (false, 0, 24),
+            (true, 600, 12),
+            (false, 600, 1),
+        ] {
+            script(|s| {
+                *s = Script {
+                    old_rule,
+                    qps: (16..=40).rev().collect(),
+                    bytes: 1000,
+                    filler,
+                    ..Script::default()
+                };
+            });
+            let mut enc = H264Encoder::new(30).with_hardware(scripted);
+            assert!(enc.encode(1, &screen, true, 4000).unwrap().unwrap().key);
+            assert_eq!(enc.timing().qp, Some(40), "QP 照样读进诊断");
+            assert_eq!(enc.timing().budget_bytes, 4000);
+            assert_eq!(
+                refine_until_quiet(&mut enc, &screen, 4000),
+                want,
+                "原来的规则：{old_rule}，填充 {filler} B"
+            );
+            // 原来的规则：码率一律原样；新的：补清晰时抬上去（补一帧就停的那次还没来得及抬）
+            let bps = script(|s| std::mem::take(&mut s.bps));
+            assert!(bps.iter().all(|b| *b >= base), "{bps:?}");
+            let boosted = bps.iter().any(|b| *b > base);
+            assert_eq!(boosted, !old_rule && filler == 0, "{bps:?}");
+            // 帧很小：两种规则都补一帧就停
+            script(|s| (s.bytes, s.filler) = (63, 0));
+            assert!(enc.encode(50, &screen, true, 4000).unwrap().is_some());
+            assert_eq!(refine_until_quiet(&mut enc, &screen, 4000), 1);
+        }
+        // 码率抬了、编码器还按打开时的码率出（帧小、QP 高）：原来的规则不重开，新的第 14 帧重开
+        for (old_rule, want, opens) in [(true, vec![1], 1), (false, vec![1, 14], 2)] {
+            script(|s| {
+                *s = Script {
+                    old_rule,
+                    qps: [38].into(),
+                    bytes: 1000,
+                    ..Script::default()
+                };
+            });
+            let mut enc = H264Encoder::new(30).with_hardware(scripted);
+            let mut keys = Vec::new();
+            for id in 1..60 {
+                let budget = if id == 1 { 500 } else { 4000 };
+                if enc.encode(id, &screen, true, budget).unwrap().unwrap().key {
+                    keys.push(id);
+                }
+            }
+            assert_eq!(keys, want, "原来的规则：{old_rule}");
+            assert_eq!(script(|s| s.opens), opens);
+            let bps = script(|s| std::mem::take(&mut s.bps));
+            assert_eq!(bps.first(), Some(&(500 * 8 * 30)));
+            assert!(
+                bps.iter().skip(1).all(|b| *b == base),
+                "码率原样交给编码器：{bps:?}"
+            );
+        }
+    }
+
+    /// 编码器认逐帧 QP 时（Media Foundation 的质量模式），QP 由我们给，和软件编码同一个控制器：补到它的最小 QP 为止。
+    #[test]
+    fn hardware_that_takes_qp_is_driven_by_our_qp_control() {
+        script(|s| {
+            *s = Script {
+                floor: Some(16),
+                honest: true,
+                bytes: 2000,
+                ..Script::default()
+            };
+        });
+        let mut enc = H264Encoder::new(30).with_hardware(scripted);
+        let screen = picture(320, 192);
+        assert!(enc.encode(1, &screen, true, 3000).unwrap().unwrap().key);
+        let frames = refine_until_quiet(&mut enc, &screen, 3000);
+        let asked = script(|s| std::mem::take(&mut s.asked));
+        assert!(frames >= 2, "补了 {frames} 帧：{asked:?}");
+        assert!(
+            asked.windows(2).all(|w| w[1] <= w[0]),
+            "QP 只降不升：{asked:?}"
+        );
+        assert_eq!(asked.last(), Some(&16), "补到编码器的最小 QP");
+        assert!(asked.iter().all(|q| *q >= 16));
+        // 码率不抬（码控是关着的）
+        assert!(script(|s| s.bps.iter().all(|b| *b == 3000 * 8 * 30)));
+        // 画面变了、码率估计过期、读不出 QP 的帧：照常编，不算对不上
+        enc.set_rate_stale(true);
+        script(|s| s.garbage = true);
+        assert!(enc.encode(100, &screen, true, 20_000).unwrap().is_some());
+        script(|s| s.garbage = false);
+        // 画面大、预算小到一步也补不动：不编空帧，直接停（和软件编码同一个出口）
+        script(|s| s.bytes = 200_000);
+        let big = Screen::new(1280, 720, 0x0080_8080);
+        let mut enc = H264Encoder::new(30).with_hardware(scripted);
+        assert!(enc.encode(1, &big, true, 1).unwrap().is_some());
+        assert_eq!(refine_until_quiet(&mut enc, &big, 1), 0);
+        // 显卡画面：同样的出口
+        let frame = Frame::Gpu(gpu_frame(1280, 720));
+        let mut enc = H264Encoder::new(30).with_hardware(scripted);
+        assert!(enc.encode_frame(1, &frame, true, 1).unwrap().is_some());
+        let mut out = 0;
+        for id in 2..60 {
+            out += usize::from(enc.encode_frame(id, &frame, false, 1).unwrap().is_some());
+        }
+        assert_eq!(out, 0);
+        assert!(!enc.wants_refine());
+        // 不限大帧时限的设置也走得通
+        let mut enc = H264Encoder::new(30)
+            .with_hardware(scripted)
+            .with_big_frame_us(0);
+        assert!(enc.encode(1, &screen, true, 3000).unwrap().is_some());
+        assert_eq!(script(|s| s.opens), 4);
+    }
+
+    /// 编码器说认逐帧 QP、实际不照办（码流里的 QP 和要的差很多）：几帧之后改回它自己的码控，重开、出关键帧。
+    #[test]
+    fn hardware_that_ignores_our_qp_goes_back_to_its_own_rate_control() {
+        script(|s| {
+            *s = Script {
+                floor: Some(16),
+                honest: false,
+                bytes: 2000,
+                ..Script::default()
+            };
+        });
+        let mut enc = H264Encoder::new(30).with_hardware(scripted);
+        let screen = picture(320, 192);
+        let mut keys = 0;
+        for id in 1..=8 {
+            let f = enc.encode(id, &screen, true, 20_000).unwrap().unwrap();
+            keys += u32::from(f.key);
+        }
+        assert!(script(|s| s.gave_up), "对不上 {HW_QP_MISS_LIMIT} 帧就放弃");
+        assert_eq!(script(|s| s.opens), 2, "重开一次");
+        assert_eq!(keys, 2, "重开后从关键帧开始");
+        assert_eq!(
+            enc.timing().key_reason,
+            "",
+            "原因记在重开后的那个关键帧上，后面的帧没有"
+        );
+        // 之后是它自己的码控：按码流里的 QP 补清晰
+        script(|s| s.qps = [17, 16].into());
+        assert!(enc.encode(20, &screen, true, 20_000).unwrap().is_some());
+        assert_eq!(refine_until_quiet(&mut enc, &screen, 20_000), 1);
+    }
+
     fn gpu_frame(w: u16, h: u16) -> Arc<TestGpuFrame> {
         let screen = picture(w, h);
         let (mut y, mut u, mut v, mut nv12) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
