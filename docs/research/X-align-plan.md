@@ -50,7 +50,17 @@ V 草案（`V-steady-stream.md`）按 CRD 修正：不发空帧保活估计，�
   - 工具条显示“画质受限的原因”（照 `QualityLimitationReasonTracker`：网络、CPU、无）。
   - 一个信号一个意思：`queue_delay_us`、`NetCause`、`wants_refine` 拆开；`scale.held` 加时限。
   - 仿真和产品各有一份会话循环（`host.rs`、`e2e/src/session.rs`），合成一份（纯重构，放在 G0 之后）。
-- 编解码（`chrome-codec-audit.md`）：交回后补。
+- 编解码（`chrome-codec-audit.md`，主会话复核了 D1、D6）：
+  - D1 发送端改写 SPS，关掉解码器的帧缓冲（照 WebRTC `SpsVuiRewriter`：“force decoders to deliver decoded frame immediately”，
+    `frame_encode_metadata_writer.cc:288`、`sps_vui_rewriter.h:29-30`）；控制端按帧号对上解码输出，记下解码器有没有压帧。
+  - D2 编码尺寸不超过编码器上限（VT 的 H.264 4096×2304，OpenH264 3840×2160），超了先缩；编码出错不结束整场会话，换后备编码器并说明原因。
+  - D3 OpenH264 大于 1080p 时多线程、多片（Chrome WebCodecs 8 线程 8 片），先量提速。
+  - D4 `mf-texture` 在办公室 Quick Sync 上过对照后合进来；照 Chrome 关掉视频处理器的自动处理。
+  - D5 Windows 编码器认厂商（LUID 读法核对）；驱动问题表的相关条目（编号见审查）。
+  - D6 Mac 被控端在低延迟码控下不设 `DataRateLimits`（Chrome：“NOT compatible with EnableLowLatencyRateControl”，
+    还会让编码器低于设定码率，`vt_video_encode_accelerator_mac.mm:1493-1497`）。
+  - D7 每台机器的编解码表现记下来（诊断包里）。
+  - D8 Linux 控制端 cros-codecs 解码要等下一帧才出、编码端 SPS 缺 `constraint_set` 标志：照 Chrome 打补丁，用它的假后端写测试。
 
 ## 4. 交付
 全部换完、门槛全过以后打一个测试包（`[pkg]`），产品负责人真机测：Mac 控 Windows，滚动清晰度、右键响应、切窗口顿不顿、刚连上糊不糊，和 ToDesk 同一时段对比。
