@@ -1,5 +1,5 @@
 # UCC 4G LTE（Raca 等，MMSys 2018，doi:10.5281/zenodo.1219679，CC BY 4.0），car 的第 2 条，前 600 秒
-# 已修改：只留每秒的下行、上行吞吐（kbit/s），去掉位置、小区、运营商、速度和信号各列，去重复秒；转换：scripts/ucc4g-traces.py
+# 已修改：只留每秒的下行、上行吞吐（kbit/s），去掉位置、小区、运营商、速度和信号各列，去重复秒；软件没在下载（State=I）的秒沿用上一秒；转换：scripts/ucc4g-traces.py
 # 秒,下行kbps,上行kbps
 0,34804,438
 1,40754,477

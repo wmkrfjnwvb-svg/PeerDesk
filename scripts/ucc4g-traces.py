@@ -10,7 +10,11 @@
 - 只留三列：第几秒（从 0 起）、下行、上行（原文的 DL_bitrate、UL_bitrate，单位按数据集的最大值 173016 对上原文的“0–173 Mbit/s”，
   是 kbit/s）；
 - **去掉**经纬度、服务小区的经纬度和距离、小区号、运营商、速度（能定位到人或地点的字段），以及信号质量各列（这里用不到）；
-- 同一秒重复的行（轨迹开头常见）只留第一行；缺的秒沿用上一秒。
+- 同一秒重复的行（轨迹开头常见）只留第一行；缺的秒沿用上一秒；
+- `State` 列是 `I` 的秒当缺值，沿用上一个下载中（`D`）的秒的值。依据：数据集的采集说明
+  （http://cs1dev.ucc.ie/misl/4G_Dataset/instructions_collecting_gnet.pdf）让测量软件循环“下载、停 5 秒”
+  （“Set download time to 1000 seconds and 5 seconds for pause interval”），`I` 是两次下载之间软件没在下载，吞吐为 0 不代表没信号
+  （全部 135 条里 `I` 的 14187 秒下行都是 0）；`D` 的秒吞吐为 0（4143 秒）是在下载却没有数据，当真的卡住或没信号，保留。
 """
 
 import csv
@@ -27,7 +31,11 @@ def rows(path):
     with open(path, newline="") as f:
         for r in csv.DictReader(f):
             t = datetime.strptime(r["Timestamp"], "%Y.%m.%d_%H.%M.%S")
-            out.setdefault(t, (int(r["DL_bitrate"] or 0), int(r["UL_bitrate"] or 0)))
+            if r["State"] == "I":
+                # 软件没在下载：这一秒没有测量，留给后面沿用上一秒
+                out.setdefault(t, None)
+            else:
+                out.setdefault(t, (int(r["DL_bitrate"] or 0), int(r["UL_bitrate"] or 0)))
     if not out:
         return []
     start = min(out)
@@ -35,7 +43,8 @@ def rows(path):
     end = int((max(out) - start).total_seconds())
     for s in range(0, min(end + 1, KEEP_S)):
         key = start.fromtimestamp(start.timestamp() + s)
-        last = out.get(key, last)
+        got = out.get(key)
+        last = got if got is not None else last
         series.append((s, *last))
     return series
 
@@ -67,7 +76,7 @@ def main():
                 f.write(
                     f"# UCC 4G LTE（Raca 等，MMSys 2018，doi:10.5281/zenodo.1219679，CC BY 4.0），{m} 的第 {i} 条，"
                     f"前 {len(series)} 秒\n"
-                    "# 已修改：只留每秒的下行、上行吞吐（kbit/s），去掉位置、小区、运营商、速度和信号各列，去重复秒；"
+                    "# 已修改：只留每秒的下行、上行吞吐（kbit/s），去掉位置、小区、运营商、速度和信号各列，去重复秒；软件没在下载（State=I）的秒沿用上一秒；"
                     "转换：scripts/ucc4g-traces.py\n"
                     "# 秒,下行kbps,上行kbps\n"
                 )
