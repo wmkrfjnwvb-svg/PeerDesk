@@ -207,6 +207,7 @@ struct StatsWindow {
     assembled: u32,
     assembly_us: u64,
     nacks: u32,
+    key_requests: u32,
     skipped: u32,
     duplicates: u64,
     stale: u64,
@@ -514,7 +515,7 @@ pub async fn run(
                     window.decode_us = window.decode_us.max(took);
                     window.decode.add(took);
                     shown_size = picture.size();
-                    media.decode_succeeded();
+                    media.decode_succeeded(link.now());
                     let now = link.now();
                     window.frames = window.frames.saturating_add(1);
                     window.max_gap_us = window.max_gap_us.max(now.since(last_shown));
@@ -551,7 +552,7 @@ pub async fn run(
                     }
                 }
                 Some((frame_id, Err(_), took, _)) => {
-                    media.decode_failed();
+                    media.decode_failed(link.now());
                     if let Some(j) = &journal {
                         j.frame(link.now(), view_frame(frame_id, ViewResult::DecodeFailed, took, 0));
                     }
@@ -742,12 +743,13 @@ pub async fn run(
                 // 接收端各步骤（见 crate::diag）：收齐一帧用了多久、请求了多少重传、解码和显示各花多少
                 let assembled = stats.assembled.saturating_sub(window.assembled);
                 crate::note!(info, target: "peerdesk::stats",
-                    "接收端 收齐 {} 帧，收齐用时 平均 {} ms、最长 {} ms；发出重传请求 {} 片；重复分片 {}，过期分片 {}；\
+                    "接收端 收齐 {} 帧，收齐用时 平均 {} ms、最长 {} ms；发出重传请求 {} 片，要关键帧 {} 次；重复分片 {}，过期分片 {}；\
                      等关键帧跳过 {} 帧；解码 {} ms（{} 次）；交给界面显示 {} ms",
                     assembled,
                     crate::diag::tenth_ms(stats.assembly_us_sum.saturating_sub(window.assembly_us).checked_div(u64::from(assembled)).unwrap_or(0)),
                     crate::diag::tenth_ms(media.take_assembly_max()),
                     stats.nacks_sent.saturating_sub(window.nacks),
+                    stats.key_requests.saturating_sub(window.key_requests),
                     reassembly.duplicates.saturating_sub(window.duplicates),
                     reassembly.stale.saturating_sub(window.stale),
                     stats.skipped.saturating_sub(window.skipped),
@@ -790,6 +792,7 @@ pub async fn run(
                     assembled: stats.assembled,
                     assembly_us: stats.assembly_us_sum,
                     nacks: stats.nacks_sent,
+                    key_requests: stats.key_requests,
                     skipped: stats.skipped,
                     duplicates: reassembly.duplicates,
                     stale: reassembly.stale,
@@ -811,7 +814,7 @@ pub async fn run(
                 for frame_id in expired {
                     tracer.record(now, trace, Stage::FrameExpired, u64::from(frame_id));
                 }
-                let news = video_since_feedback > 0 || floor != reported_floor || media.wants_nack(now);
+                let news = video_since_feedback > 0 || floor != reported_floor || media.wants_feedback(now);
                 if news || now.since(last_feedback) >= IDLE_FEEDBACK_US {
                     video_since_feedback = 0;
                     reported_floor = floor;

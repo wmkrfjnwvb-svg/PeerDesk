@@ -318,6 +318,13 @@ impl<'a> Pair<'a> {
         let tag = Arc::new(AtomicU64::new(0));
         let feed = ChangeFeed::default();
         let (encoder, decoder) = s.codec.make(s, &tag, &feed)?;
+        let (decoder, fault) = match s.decode_fault_frame {
+            Some(frame) => {
+                let (decoder, fault) = Fault::wrap(frame, decoder);
+                (decoder, Some(fault))
+            }
+            None => (decoder, None),
+        };
         // L1 在收包的当场解码；L0.5、L0 走控制端用的延后解码（解码器交给量尺里的 DecodeWorker）
         let (stage, inline): (Box<dyn Stage>, Option<Box<dyn VideoDecoder>>) = match s.codec {
             CodecKind::H264L0 => {
@@ -333,6 +340,7 @@ impl<'a> Pair<'a> {
                         feed,
                         worker: DecodeWorker::new(decoder),
                         shown: None,
+                        fault,
                     }),
                     None,
                 )
@@ -345,6 +353,7 @@ impl<'a> Pair<'a> {
                     tag,
                     worker: DecodeWorker::new(decoder),
                     shown: None,
+                    fault,
                 }),
                 None,
             ),
@@ -714,7 +723,7 @@ impl<'a> Pair<'a> {
             let (floor, _) = self.rx.settle(now);
             let news = self.video_since_feedback > 0
                 || floor != self.reported_floor
-                || self.rx.wants_nack(now);
+                || self.rx.wants_feedback(now);
             let due = news || now.since(self.last_feedback) >= IDLE_FEEDBACK_US;
             if due {
                 self.video_since_feedback = 0;
@@ -1012,6 +1021,7 @@ impl<'a> Pair<'a> {
             first_received_us: self.first_received.map(Time::micros),
             flow: std::mem::take(&mut self.flow),
             waits_us: std::mem::take(&mut self.waits_us),
+            receiver: rx_stats,
         };
         if self.profile.on {
             use std::io::Write as _;

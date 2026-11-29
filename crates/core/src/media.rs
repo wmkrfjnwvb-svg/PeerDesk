@@ -27,8 +27,8 @@ use crate::scale::ScalePolicy;
 use crate::screen::Screen;
 use crate::time::Time;
 use crate::transport::{
-    fragment, parity_for, rs_parity_for, Fec, Reassembler, VideoPacket, PROGRESS, RS_PARITY_PREFIX,
-    WHOLE_FRAME,
+    fragment, parity_for, rs_parity_for, Fec, Reassembler, VideoPacket, KEYFRAME, PROGRESS,
+    RS_PARITY_PREFIX, WHOLE_FRAME,
 };
 use crate::video::{Codec, EncodedFrame, FrameHeader, VideoDecoder, VideoEncoder};
 use crate::wire::{Reader, Writer};
@@ -53,6 +53,15 @@ pub const MAX_NACKS: usize = 48;
 const PROGRESS_FRAMES: usize = 4;
 /// 分片缺了多久才请求重传（微秒）：短于这个时间可能只是乱序。
 const NACK_AFTER_US: u64 = 10_000;
+/// 解码失败以后，两次要关键帧至少隔多久（微秒），也是“正在收关键帧就先不要”的窗口。照 WebRTC
+/// `kMaxWaitForKeyFrame`（`video/video_receive_stream2.h:74`，200 ms）。
+const KEY_REQUEST_EVERY_US: u64 = 200_000;
+/// 这么久一个画面包都没收到就不再要关键帧（对端没在发，要了也白要）。照 WebRTC `OnDecodableFrameTimeout` 的
+/// `kInactiveDuration`（`video/video_receive_stream2.cc`，5 秒）；有包来了接着要。
+const KEY_REQUEST_INACTIVE_US: u64 = 5_000_000;
+/// 一次解码失败最多要几次关键帧（200 ms 一次，约 5 秒）。WebRTC 没有这一条，一直要；我们给这个状态一个时限：
+/// 要满了还解不出来就放弃这一轮（记“放弃”），之后靠“帧没送达，发送端出关键帧”那条老路。
+const MAX_KEY_REQUESTS: u32 = 25;
 
 /// 反馈数据报：[`Feedback`]、扩展测量（[`Extension`]），后面跟着重传请求（个数 + 每个的帧号和分片序号）。
 #[must_use]
@@ -307,6 +316,10 @@ pub struct SenderStats {
     pub profile_switches: u32,
     /// 收到的重传请求（分片数）。
     pub nack_requests: u32,
+    /// 收到的关键帧请求（接收端解码失败，见 [`KEYFRAME`]）。
+    pub key_requests: u32,
+    /// 其中因为已经有关键帧在路上而没有再出的。
+    pub key_requests_ignored: u32,
     /// 重传请求里因为“刚发过（原包或重传）、可能还在路上”而没有再发的分片数。
     pub resend_skipped: u32,
     /// 因为一轮重传额度用完而没有发的分片数。
@@ -1714,6 +1727,13 @@ impl MediaSender {
             self.rate.on_report(now, &results, self.rtt_us);
         }
         self.observe(now, &feedback, ext);
+        // 接收端解码失败、要关键帧（不是重传请求）
+        type Entries = Vec<(u32, u16)>;
+        let (keys, nacks): (Entries, Entries) =
+            nacks.into_iter().partition(|(_, frag)| *frag == KEYFRAME);
+        if !keys.is_empty() {
+            self.key_requested();
+        }
         // 整帧重传（接收端一个分片都没收到这一帧）：展开成这一帧的全部数据分片，按同样的规则补发
         let nacks: Vec<(u32, u16)> = nacks
             .iter()
@@ -1813,6 +1833,25 @@ impl MediaSender {
             .wire_bytes
             .saturating_add(u64::try_from(wire).unwrap_or(u64::MAX));
         Ok(out)
+    }
+
+    /// 接收端要关键帧（它解码失败了，后面的增量帧都解不了）：下一帧编关键帧，画面停着也编。已经有关键帧在路上、
+    /// 还没确认时不再出一个（照 WebRTC 接收端“正在收关键帧就先不要”，这里在发送端也挡一下）：接收端 200 ms 以后
+    /// 还没解出来会再要，那时这个关键帧已经有了定论。
+    fn key_requested(&mut self) {
+        self.stats.key_requests = self.stats.key_requests.saturating_add(1);
+        if self.key_pending() {
+            self.stats.key_requests_ignored = self.stats.key_requests_ignored.saturating_add(1);
+            return;
+        }
+        let frame = self.last_frame;
+        match self.encoder.as_mut() {
+            Some(encoder) => encoder.on_lost(frame),
+            None => self.notes.0.push(frame),
+        }
+        self.event(format!(
+            "接收端解码失败、要关键帧：下一帧编关键帧（最近发出的是第 {frame} 帧）"
+        ));
     }
 
     /// 记一条决定（最多攒 64 条，会话每秒取走）。
@@ -2059,6 +2098,46 @@ pub struct ReceiverStats {
     pub assembly_us_max: u64,
     /// 发出的重传请求（分片数）。
     pub nacks_sent: u32,
+    /// 解码失败、开始等关键帧的次数（等着的时候又失败不另算）。
+    pub key_waits: u32,
+    /// 发出的关键帧请求（见 [`KEYFRAME`]）。
+    pub key_requests: u32,
+    /// 要满 [`MAX_KEY_REQUESTS`] 次还没解出来、放弃的次数。
+    pub key_gave_up: u32,
+    /// 从解码失败到重新解出一帧最长用了多久（微秒）。
+    pub key_recovery_us_max: u64,
+}
+
+/// 解码失败：开始等关键帧（已经在等就接着等，不重新计时）。
+fn key_wanted(wait: &mut Option<KeyWait>, stats: &mut ReceiverStats, now: Time) {
+    if wait.is_none() {
+        stats.key_waits = stats.key_waits.saturating_add(1);
+        *wait = Some(KeyWait {
+            since: now,
+            asked: None,
+            requests: 0,
+        });
+    }
+}
+
+/// 又解出画面了：等关键帧结束，记下用了多久。
+fn key_recovered(wait: &mut Option<KeyWait>, stats: &mut ReceiverStats, now: Time) {
+    if let Some(w) = wait.take() {
+        stats.key_recovery_us_max = stats.key_recovery_us_max.max(now.since(w.since));
+    }
+}
+
+/// 解码失败以后等关键帧（照 WebRTC `VideoReceiveStream2` 的 `keyframe_required_`，`video_receive_stream2.cc:1060-1097`）：
+/// 马上要一次；之后每 [`KEY_REQUEST_EVERY_US`] 再要（正在收关键帧的包、或者对端 5 秒没发包时先不要）。
+/// 出口：解出一帧（解码器只在关键帧之后才接受增量帧，所以解出来就是恢复了）。时限：要满 [`MAX_KEY_REQUESTS`] 次放弃。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyWait {
+    /// 解码失败的时刻。
+    since: Time,
+    /// 上一次要关键帧的时刻；`None` 是还没要。
+    asked: Option<Time>,
+    /// 要了几次。
+    requests: u32,
 }
 
 /// 接收端交出的一帧画面。
@@ -2155,6 +2234,11 @@ pub struct MediaReceiver {
     arrivals: ArrivalRecorder,
     /// 反馈里的探测结果带组号（见 [`Self::set_probe_ids`]）。
     probe_ids: bool,
+    /// 解码失败、在等关键帧。
+    key_wait: Option<KeyWait>,
+    /// 最近收到画面数据报的时刻，和最近收到关键帧分片的时刻（要不要再要关键帧，见 [`KeyWait`]）。
+    last_packet: Option<Time>,
+    last_key_packet: Option<Time>,
 }
 
 impl std::fmt::Debug for MediaReceiver {
@@ -2191,6 +2275,9 @@ impl MediaReceiver {
             reports: false,
             arrivals: ArrivalRecorder::new(),
             probe_ids: false,
+            key_wait: None,
+            last_packet: None,
+            last_key_packet: None,
         }
     }
 
@@ -2258,6 +2345,7 @@ impl MediaReceiver {
                 Ok(picture) => {
                     self.decoded = Some(job.frame_id);
                     self.log.delivered(job.frame_id);
+                    key_recovered(&mut self.key_wait, &mut self.stats, now);
                     if picture.is_some() {
                         self.stats.decoded = self.stats.decoded.saturating_add(1);
                         shown = Some((job.frame_id, job.header.key));
@@ -2267,6 +2355,7 @@ impl MediaReceiver {
                     self.decoded = None;
                     self.stats.bad = self.stats.bad.saturating_add(1);
                     self.log.advance(job.frame_id);
+                    key_wanted(&mut self.key_wait, &mut self.stats, now);
                     failed = true;
                     shown = None;
                 }
@@ -2298,15 +2387,41 @@ impl MediaReceiver {
         Ok(jobs)
     }
 
-    /// 解码线程解出了一帧。
-    pub const fn decode_succeeded(&mut self) {
+    /// 解码线程解出了一帧。在等关键帧的话就是恢复了（解码线程失败以后只接受能独立解的帧）。
+    pub fn decode_succeeded(&mut self, now: Time) {
         self.stats.decoded = self.stats.decoded.saturating_add(1);
+        key_recovered(&mut self.key_wait, &mut self.stats, now);
     }
 
-    /// 解码线程解失败了（或者因为之前失败过而没解）：之后等关键帧。
-    pub const fn decode_failed(&mut self) {
+    /// 解码线程解失败了（或者因为之前失败过而没解）：之后等关键帧，并向发送端要（见 [`KeyWait`]）。
+    ///
+    /// 以前只记一笔：派给解码线程的帧已经算送达了，发送端不知道出了问题；画面一动，下一帧接不上、算没送达，
+    /// 发送端才出关键帧。画面停着时就一直停在坏的那一帧上。
+    pub fn decode_failed(&mut self, now: Time) {
         self.decoded = None;
         self.stats.bad = self.stats.bad.saturating_add(1);
+        key_wanted(&mut self.key_wait, &mut self.stats, now);
+    }
+
+    /// 这一拍要不要发关键帧请求：刚失败还没要过；或者离上次要过了 200 ms、没在收关键帧、对端还在发包。
+    #[must_use]
+    pub fn wants_keyframe(&self, now: Time) -> bool {
+        let recent = |at: Option<Time>, within: u64| at.is_some_and(|t| now.since(t) < within);
+        self.key_wait.is_some_and(|w| match w.asked {
+            None => true,
+            Some(at) => {
+                now.since(at) >= KEY_REQUEST_EVERY_US
+                    && w.requests < MAX_KEY_REQUESTS
+                    && !recent(self.last_key_packet, KEY_REQUEST_EVERY_US)
+                    && recent(self.last_packet, KEY_REQUEST_INACTIVE_US)
+            }
+        })
+    }
+
+    /// 这一拍要不要发反馈（除了“有新的包、帧号界线变了”以外）：有要请求重传的分片，或者要关键帧。
+    #[must_use]
+    pub fn wants_feedback(&self, now: Time) -> bool {
+        self.wants_nack(now) || self.wants_keyframe(now)
     }
 
     /// 重组分片；收齐帧并且接得上时返回解码任务（按顺序）。
@@ -2319,6 +2434,7 @@ impl MediaReceiver {
         body: &[u8],
     ) -> Result<Vec<DecodeJob>, Error> {
         self.tracker.on_packet(now, send_time, seq, body.len());
+        self.last_packet = Some(now);
         if self.reports {
             self.arrivals.on_packet(now, seq);
         }
@@ -2337,6 +2453,10 @@ impl MediaReceiver {
         }
         let mut r = Reader::new(body);
         let header = VideoHeader::decode(&mut r)?;
+        // 参考自己的帧是关键帧（H.264；块编码每一帧都是，那样“正在收关键帧”一直成立，只要一次：块编码下一帧就能解）
+        if header.ref_frame == header.frame_id {
+            self.last_key_packet = Some(now);
+        }
         self.metrics
             .on_packet(now, send_time, header.frame_id, body.len());
         let packet = VideoPacket {
@@ -2400,7 +2520,16 @@ impl MediaReceiver {
     }
 
     /// 让超时的帧作废。返回反馈里的 `floor`（据此判断有没有新情况要报告）和作废的帧号。
+    /// 关键帧要满次数、又过了一个间隔还没解出来：放弃这一轮（见 [`KeyWait`]）。
     pub fn settle(&mut self, now: Time) -> (u32, Vec<u32>) {
+        if self.key_wait.is_some_and(|w| {
+            w.requests >= MAX_KEY_REQUESTS
+                && w.asked
+                    .is_some_and(|at| now.since(at) >= KEY_REQUEST_EVERY_US)
+        }) {
+            self.key_wait = None;
+            self.stats.key_gave_up = self.stats.key_gave_up.saturating_add(1);
+        }
         let expired = self.reassembler.expire(now);
         if let Some(floor) = self.reassembler.floor() {
             self.log.advance(floor);
@@ -2435,6 +2564,16 @@ impl MediaReceiver {
             nacks.truncate(MAX_NACKS.saturating_sub(list.len()));
             list.extend(nacks);
             nacks = list;
+        }
+        // 要关键帧排在最前面（不会被截掉）
+        if self.wants_keyframe(now) {
+            if let Some(wait) = self.key_wait.as_mut() {
+                wait.asked = Some(now);
+                wait.requests = wait.requests.saturating_add(1);
+            }
+            self.stats.key_requests = self.stats.key_requests.saturating_add(1);
+            nacks.truncate(MAX_NACKS.saturating_sub(1));
+            nacks.insert(0, (0, KEYFRAME));
         }
         if self.reports {
             let report = self.arrivals.report();
@@ -3450,9 +3589,9 @@ mod tests {
                 .pixels()[0],
             1
         );
-        rx.decode_succeeded();
+        rx.decode_succeeded(Time(3));
         assert!(worker.decode(&bad[0]).is_err());
-        rx.decode_failed();
+        rx.decode_failed(Time(3));
         // 接收端知道失败之前已经派出的下一帧：解码线程自己拒绝
         assert!(worker.decode(&next[0]).is_err());
         // 之后的增量帧：接收端不再派
@@ -4488,6 +4627,160 @@ mod tests {
         assert!(tx
             .on_feedback_datagram(Time(2_000_000), &[1, 2, 3])
             .is_err());
+    }
+
+    /// 解码失败（解码线程）以后马上要关键帧，发送端下一帧编关键帧（画面停着也编），解出来就恢复；
+    /// 已经有关键帧在路上时发送端不再出一个（照 WebRTC `VideoReceiveStream2` 的 `keyframe_required_`）。
+    #[test]
+    fn a_failed_decode_asks_for_a_keyframe_and_recovers_on_a_still_screen() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_profile(Profile {
+            fec_permille: 0,
+            ..Profile::STABLE
+        });
+        let mut rx = MediaReceiver::detached(Time::ZERO, 250_000);
+        let mut worker = DecodeWorker::new(Box::new(FakeDecoder::default()));
+        let mut seq = 0u32;
+        // 发一帧、收齐、在“解码线程”上解，把结果报给接收端；返回解成功的帧数
+        let mut step =
+            |tx: &mut MediaSender, rx: &mut MediaReceiver, color: u32, changed: bool, t: u64| {
+                let out = tx
+                    .on_frame(Time(t), &Screen::new(8, 8, color), changed, 40_000)
+                    .unwrap();
+                let mut ok = 0;
+                for o in &out {
+                    seq += 1;
+                    tx.on_packet_sent(Time(t), seq, o);
+                    for job in rx
+                        .on_datagram_deferred(Time(t), Time(t), seq, o.flags, &o.body)
+                        .unwrap()
+                    {
+                        if worker.decode(&job).is_ok() {
+                            rx.decode_succeeded(Time(t));
+                            ok += 1;
+                        } else {
+                            rx.decode_failed(Time(t));
+                        }
+                    }
+                }
+                ok
+            };
+        assert_eq!(step(&mut tx, &mut rx, 1, true, 0), 1);
+        assert!(!rx.wants_keyframe(Time(0)));
+        // 停下前最后一帧解码失败：之后画面不动，没有下一帧暴露问题
+        assert_eq!(step(&mut tx, &mut rx, 0x00de_ad00, true, 1_000), 0);
+        assert!(rx.wants_keyframe(Time(1_000)), "马上要");
+        assert!(rx.wants_feedback(Time(1_000)));
+        let fb = rx.feedback_datagram(Time(1_000));
+        let (_, _, nacks) = decode_feedback(&fb).unwrap();
+        assert_eq!(nacks.first(), Some(&(0, KEYFRAME)), "要关键帧排在最前面");
+        assert_eq!((rx.stats().key_waits, rx.stats().key_requests), (1, 1));
+        assert!(!rx.wants_keyframe(Time(1_000)), "要过了，200 ms 之内不再要");
+        // 发送端：反馈先确认了前两帧，关键帧不在路上，下一帧编关键帧
+        assert!(tx
+            .on_feedback_datagram(Time(1_100), &fb)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            (tx.stats().key_requests, tx.stats().key_requests_ignored),
+            (1, 0)
+        );
+        assert!(tx.wants_frame(), "画面停着也要编");
+        assert!(tx.take_events().iter().any(|e| e.contains("要关键帧")));
+        assert_eq!(
+            step(&mut tx, &mut rx, 1, false, 34_000),
+            1,
+            "关键帧解出来了"
+        );
+        assert_eq!(tx.stats().keyframes, 2);
+        assert!(!rx.wants_keyframe(Time(300_000)), "恢复了，不再要");
+        assert_eq!(rx.stats().key_recovery_us_max, 33_000);
+        // 关键帧还没确认时又收到请求（例如接收端在它到之前又要了一次）：不再出一个
+        let again = encode_feedback(
+            &Feedback::default(),
+            &Extension::default(),
+            &[(0, KEYFRAME)],
+        );
+        assert!(tx.key_pending());
+        tx.on_feedback_datagram(Time(35_000), &again).unwrap();
+        assert_eq!(
+            (tx.stats().key_requests, tx.stats().key_requests_ignored),
+            (2, 1)
+        );
+    }
+
+    /// 要关键帧的节奏：200 ms 一次；正在收关键帧的包时、对端 5 秒没发包时先不要；要满 25 次放弃这一轮。
+    /// 推断解码器内部出错（不是一帧丢了）也走这一条：一步式接口（解码器在接收端里）同样要。
+    #[test]
+    fn keyframe_requests_repeat_every_200_ms_with_a_limit() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let key = tx
+            .on_frame(Time::ZERO, &Screen::new(8, 8, 1), true, 40_000)
+            .unwrap();
+        let delta = tx
+            .on_frame(Time::ZERO, &Screen::new(8, 8, 2), true, 40_000)
+            .unwrap();
+        let feed = |rx: &mut MediaReceiver, t: u64, o: &Outgoing| {
+            let _ = rx.on_datagram_deferred(Time(t), Time(t), 1, o.flags, &o.body);
+        };
+        // 对端一直没发包：第一次照样马上要，之后不再要
+        let mut rx = MediaReceiver::detached(Time::ZERO, 250_000);
+        rx.decode_failed(Time(0));
+        assert!(rx.wants_keyframe(Time(0)));
+        let _ = rx.feedback_datagram(Time(0));
+        assert!(
+            !rx.wants_keyframe(Time(1_000_000)),
+            "对端没在发：要了也白要"
+        );
+        // 有包来了接着要；正在收关键帧的包时先不要
+        feed(&mut rx, 1_000_000, &delta[0]);
+        assert!(rx.wants_keyframe(Time(1_000_000)));
+        feed(&mut rx, 1_000_000, &key[0]);
+        assert!(!rx.wants_keyframe(Time(1_199_999)), "关键帧正在来");
+        assert!(rx.wants_keyframe(Time(1_200_000)));
+        // 一直解不出来：每 200 ms 要一次，要满 25 次放弃
+        let mut rx = MediaReceiver::detached(Time::ZERO, 250_000);
+        rx.decode_failed(Time(0));
+        let mut t = 0;
+        for i in 0..MAX_KEY_REQUESTS {
+            feed(&mut rx, t, &delta[0]);
+            assert!(rx.wants_keyframe(Time(t)), "第 {} 次", i + 1);
+            let _ = rx.feedback_datagram(Time(t));
+            assert!(!rx.wants_keyframe(Time(t + 199_999)));
+            t += 200_000;
+        }
+        feed(&mut rx, t, &delta[0]);
+        assert!(!rx.wants_keyframe(Time(t)), "要满了");
+        assert_eq!(rx.stats().key_requests, MAX_KEY_REQUESTS);
+        let _ = rx.settle(Time(t));
+        assert_eq!((rx.stats().key_gave_up, rx.stats().key_waits), (1, 1));
+        // 放弃以后再失败：重新开始一轮
+        rx.decode_failed(Time(t));
+        assert!(rx.wants_keyframe(Time(t)));
+        assert_eq!(rx.stats().key_waits, 2);
+        // 一步式接口：解码失败同样要关键帧；之后解出关键帧就恢复
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let mut rx = MediaReceiver::new(Time::ZERO, 250_000, Box::new(FakeDecoder::default()));
+        let mut seq = 0u32;
+        let mut give = |tx: &mut MediaSender, rx: &mut MediaReceiver, color: u32, t: u64| {
+            for o in tx
+                .on_frame(Time(t), &Screen::new(8, 8, color), true, 40_000)
+                .unwrap()
+            {
+                seq += 1;
+                let _ = rx
+                    .on_datagram(Time(t), Time(t), seq, o.flags, &o.body)
+                    .unwrap();
+            }
+        };
+        give(&mut tx, &mut rx, 1, 0);
+        give(&mut tx, &mut rx, 0x00de_ad00, 1_000);
+        assert!(rx.wants_keyframe(Time(1_000)));
+        let fb = rx.feedback_datagram(Time(1_000));
+        tx.on_feedback_datagram(Time(1_500), &fb).unwrap();
+        give(&mut tx, &mut rx, 3, 2_000);
+        assert!(!rx.wants_keyframe(Time(2_000)));
+        assert_eq!(rx.stats().key_recovery_us_max, 1_000);
     }
 
     /// 一个数据报让好几帧一起能解（参考帧补齐了，等它的帧跟着交出）时，前一帧解失败，后面接在它后面的帧

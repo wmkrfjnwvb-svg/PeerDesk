@@ -30,7 +30,9 @@ pub use peerdesk_core::estimator::EstimatorKind;
 pub use peerdesk_core::estimator::RateState;
 use peerdesk_core::frame::{Described, Picture};
 pub use peerdesk_core::media::ProbeStats;
-use peerdesk_core::media::{DecodeWorker, MediaReceiver, MediaSender, SenderConfig, SenderStats};
+use peerdesk_core::media::{
+    DecodeWorker, MediaReceiver, MediaSender, ReceiverStats, SenderConfig, SenderStats,
+};
 use peerdesk_core::path::segments::{Segment, SegmentRoute, Segmented, SegmentedConfig};
 use peerdesk_core::path::{
     CrossOptions, CrossSpec, CrossStats, Dir, DirConfig, Path, PathConfig, PathStats, RouteChange,
@@ -41,6 +43,7 @@ use peerdesk_core::record::{self, Meta, Record, Role, Sink};
 use peerdesk_core::screen::Screen;
 use peerdesk_core::sim::{Link, Net, NetStats, Network};
 use peerdesk_core::time::Time;
+use peerdesk_core::video::FrameHeader;
 use peerdesk_core::video::{TileDecoder, TileEncoder, VideoDecoder, VideoEncoder};
 use peerdesk_media::fake::{
     ByteModel, DefaultByteModel, FakeBackend, FakeConfig, FakeDecoder, ManualClock, ModelInput,
@@ -397,6 +400,9 @@ pub struct Scenario {
     pub byte_noise: ByteNoise,
     /// 编码耗时（帧出发时刻）模型，默认按 0 算（见 [`encode_time`]）。
     pub encode_time: encode_time::EncodeTime,
+    /// 故障注入：控制端解这一帧（发送端的帧号）时当作解码失败——解码器返回错误，之后只认关键帧，和真的解码出错一样。
+    /// 只对走延后解码的 L0.5、L0 有用（和产品控制端一样经 [`DecodeWorker`]）；默认没有。
+    pub decode_fault_frame: Option<u32>,
 }
 
 impl Scenario {
@@ -440,7 +446,74 @@ impl Scenario {
             byte_model: ByteModelKind::Default,
             byte_noise: ByteNoise::Default,
             encode_time: encode_time::EncodeTime::Zero,
+            decode_fault_frame: None,
         }
+    }
+}
+
+/// 故障注入的开关（见 [`Scenario::decode_fault_frame`]）：要解的是这一帧时打开，[`FaultyDecoder`] 让这一次解码失败。
+#[derive(Debug, Clone)]
+pub(crate) struct Fault {
+    frame: u32,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Fault {
+    /// 包一层解码器，返回它和开关。
+    pub(crate) fn wrap(frame: u32, inner: Box<dyn VideoDecoder>) -> (Box<dyn VideoDecoder>, Self) {
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fault = Self {
+            frame,
+            armed: Arc::clone(&armed),
+        };
+        (Box::new(FaultyDecoder { inner, armed }), fault)
+    }
+
+    /// 马上要解 `frame_id`：是注入的那一帧就打开开关。
+    fn before(&self, frame_id: u32) {
+        if frame_id == self.frame {
+            self.armed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 开关打开时这一次解码返回错误（之后照常），其余转给真正的解码器。
+struct FaultyDecoder {
+    inner: Box<dyn VideoDecoder>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FaultyDecoder {
+    fn tripped(&self) -> bool {
+        self.armed.swap(false, Ordering::Relaxed)
+    }
+}
+
+impl VideoDecoder for FaultyDecoder {
+    fn decode(&mut self, header: &FrameHeader, data: &[u8]) -> Result<Option<&Screen>, Error> {
+        if self.tripped() {
+            return Err(Error::Inconsistent("仿真注入的解码失败"));
+        }
+        self.inner.decode(header, data)
+    }
+
+    fn screen(&self) -> Option<&Screen> {
+        self.inner.screen()
+    }
+
+    fn decode_picture(
+        &mut self,
+        header: &FrameHeader,
+        data: &[u8],
+    ) -> Result<Option<Picture>, Error> {
+        if self.tripped() {
+            return Err(Error::Inconsistent("仿真注入的解码失败"));
+        }
+        self.inner.decode_picture(header, data)
+    }
+
+    fn backend(&self) -> String {
+        self.inner.backend()
     }
 }
 
@@ -718,6 +791,8 @@ pub struct Outcome {
     /// 每次画面变化到显示出来等了多久（微秒，按显示的先后；第一幅画面不算）。A3 的“卡顿”和“画面延迟”从它算
     /// （`docs/research/Q-redesign/a3-plan.md` 第 15 节）。**不进指纹**。
     pub waits_us: Vec<u64>,
+    /// 控制端的计数（解码失败后要关键帧、恢复用了多久等）。**不进指纹**。
+    pub receiver: ReceiverStats,
 }
 
 /// 两秒一个窗口（对账时比每个窗口发了多少字节，见 `a1-plan.md` 第 4 节）。
@@ -1138,6 +1213,8 @@ struct DescribedStage {
     worker: DecodeWorker,
     /// 控制端现在显示的是什么。
     shown: Option<Described>,
+    /// 故障注入（见 [`Scenario::decode_fault_frame`]）。
+    fault: Option<Fault>,
 }
 
 impl Stage for DescribedStage {
@@ -1168,7 +1245,13 @@ impl Stage for DescribedStage {
         header: &Header,
         body: &[u8],
     ) -> Option<u32> {
-        show_described(&mut self.worker, &mut self.shown, rx, now, header, body)
+        show_described(
+            &mut self.worker,
+            &mut self.shown,
+            self.fault.as_ref(),
+            rx,
+            (now, header, body),
+        )
     }
 
     fn sharp(&self) -> bool {
@@ -1189,26 +1272,28 @@ impl Stage for DescribedStage {
 fn show_described(
     worker: &mut DecodeWorker,
     shown: &mut Option<Described>,
+    fault: Option<&Fault>,
     rx: &mut MediaReceiver,
-    now: Time,
-    header: &Header,
-    body: &[u8],
+    (now, header, body): (Time, &Header, &[u8]),
 ) -> Option<u32> {
     let jobs = rx
         .on_datagram_deferred(now, header.send_time, header.seq, header.flags, body)
         .ok()?;
     let mut last = None;
     for job in &jobs {
+        if let Some(fault) = fault {
+            fault.before(job.frame_id);
+        }
         match worker.decode(job) {
             Ok(Some(Picture::Described(d))) => {
-                rx.decode_succeeded();
+                rx.decode_succeeded(now);
                 *shown = Some(d);
                 last = Some(job.frame_id);
             }
             // 假解码器只出内容描述；真实像素和“平台解码器自己画到屏幕上”（手机）在 L0 里不会出现
             Ok(Some(Picture::Rgb(_) | Picture::Nv12(_) | Picture::Presented { .. }) | None) => {}
             Err(_) => {
-                rx.decode_failed();
+                rx.decode_failed(now);
                 last = None;
             }
         }
@@ -1228,6 +1313,8 @@ struct TimelineStage {
     feed: ChangeFeed,
     worker: DecodeWorker,
     shown: Option<Described>,
+    /// 故障注入（见 [`Scenario::decode_fault_frame`]）。
+    fault: Option<Fault>,
 }
 
 impl Stage for TimelineStage {
@@ -1270,7 +1357,13 @@ impl Stage for TimelineStage {
         header: &Header,
         body: &[u8],
     ) -> Option<u32> {
-        show_described(&mut self.worker, &mut self.shown, rx, now, header, body)
+        show_described(
+            &mut self.worker,
+            &mut self.shown,
+            self.fault.as_ref(),
+            rx,
+            (now, header, body),
+        )
     }
 
     fn sharp(&self) -> bool {
@@ -1993,6 +2086,34 @@ mod tests {
             Time::ZERO,
         );
         assert!(plain.contains("|sharp -|"), "{plain}");
+    }
+
+    #[test]
+    fn an_injected_decode_failure_fails_once_on_the_chosen_frame() {
+        let (mut decoder, fault) = Fault::wrap(7, Box::new(TileDecoder::new()));
+        assert_eq!(decoder.backend(), TileDecoder::new().backend());
+        assert!(decoder.screen().is_none());
+        let header = FrameHeader {
+            codec: peerdesk_core::video::Codec::Tile,
+            key: true,
+            width: 8,
+            height: 8,
+        };
+        // 别的帧：照常交给真正的解码器（这里的码流是坏的，报的是它自己的错）
+        fault.before(6);
+        let other = decoder.decode(&header, &[]).err();
+        assert!(other.is_some_and(|e| !e.to_string().contains("注入")));
+        // 选中的帧：这一次失败，下一次照常
+        fault.before(7);
+        let injected = decoder.decode(&header, &[]).err();
+        assert!(injected.is_some_and(|e| e.to_string().contains("注入")));
+        fault.before(7);
+        let picture = decoder.decode_picture(&header, &[]).err();
+        assert!(picture.is_some_and(|e| e.to_string().contains("注入")));
+        assert!(decoder
+            .decode_picture(&header, &[])
+            .err()
+            .is_some_and(|e| !e.to_string().contains("注入")));
     }
 
     #[test]

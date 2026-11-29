@@ -943,3 +943,53 @@ fn link_improves_while_idle() {
         )
     });
 }
+
+/// 画面停着时解码失败（L3，照 WebRTC `VideoReceiveStream2` 的 `keyframe_required_`，200 ms 一次）：控制端马上要关键帧，
+/// 发送端画面不动也编一个，300 ms 内恢复。改前派给解码线程的帧已经算送达，发送端不知道出了问题，画面一直停在坏的那一帧上，
+/// 下一次画面变化（下一帧接不上、算没送达）才恢复。L0.5（假编解码、和产品一样走解码线程），停下后补清晰的最后一帧解失败。
+#[test]
+fn a_decode_failure_on_a_still_screen_recovers_with_a_keyframe() {
+    let base = Scenario {
+        codec: CodecKind::H264L05,
+        // 往返 30 ms、10 Mbps：关键帧要排一会儿才送完
+        network: NetworkPlan::Layout1(vec![(0, steady_link(10_000_000))]),
+        ..Scenario::new(
+            "still-decode-fault",
+            vec![phase(Action::Typing, 30), phase(Action::Idle, 90)],
+        )
+    };
+    let clean = run(&base).unwrap();
+    assert_eq!(clean.receiver.key_waits, 0);
+    // 最后一帧（停下后补清晰的最后一帧）：之后画面不动，没有下一帧来暴露问题
+    let o = run(&Scenario {
+        decode_fault_frame: Some(clean.frames),
+        ..base
+    })
+    .unwrap();
+    let r = o.receiver;
+    println!(
+        "{}: 解码失败 {} 次，要关键帧 {} 次，放弃 {} 次，恢复用了 {:.0} ms；关键帧 {} → {}",
+        o.name,
+        o.bad,
+        r.key_requests,
+        r.key_gave_up,
+        r.key_recovery_us_max as f64 / 1000.0,
+        clean.keyframes,
+        o.keyframes
+    );
+    assert_eq!((o.bad, r.key_waits, r.key_gave_up), (1, 1, 0));
+    gate(
+        &o,
+        "停着时解码失败，300 ms 内靠关键帧恢复",
+        r.key_requests >= 1
+            && r.key_recovery_us_max <= 300_000
+            && o.keyframes == clean.keyframes + 1,
+        &format!(
+            "要关键帧 {} 次，恢复 {:.0} ms，关键帧 {} → {}",
+            r.key_requests,
+            r.key_recovery_us_max as f64 / 1000.0,
+            clean.keyframes,
+            o.keyframes
+        ),
+    );
+}

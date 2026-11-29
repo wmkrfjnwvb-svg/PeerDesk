@@ -335,6 +335,12 @@ pub const WHOLE_FRAME: u16 = u16::MAX;
 /// “这一帧我还在收，已经到了低 15 位这么多个分片”。发送端据此知道这一帧还活着、在进展（不按超时判丢、
 /// 继续拦着新帧），不用再靠“被要求重传”来推断。只在双方都支持新反馈格式时发（老发送端会把它当成越界的分片序号忽略）。
 pub const PROGRESS: u16 = 0x8000;
+/// 重传请求列表里的“要关键帧”（相当于 WebRTC 的 PLI）：帧号填 0，分片序号填这个值。接收端解码失败以后发
+/// （见 `MediaReceiver::decode_failed`）。老版本的发送端不认识它：带进度标记时当成帧 0 的进度（没有帧 0，马上扔掉），
+/// 不带时当成越界的分片序号忽略，所以不用另外协商。
+pub const KEYFRAME: u16 = 0xFFFE;
+/// 进度标记里“已到分片数”的上限：再大就和 [`KEYFRAME`]、[`WHOLE_FRAME`] 撞上了（一帧三万多个分片，实际到不了）。
+const PROGRESS_MAX: u16 = 0x7FFD;
 
 /// 一帧从第一个分片算起最多等这么多个截止时间（关键帧除外，见 [`Reassembler::expire`]）。
 const MAX_FRAME_LIFETIME_FACTOR: u64 = 8;
@@ -452,7 +458,9 @@ impl Reassembler {
             .rev()
             .take(limit)
             .map(|(frame_id, p)| {
-                let arrived = u16::try_from(p.arrived).unwrap_or(u16::MAX) & (PROGRESS - 1);
+                let arrived = u16::try_from(p.arrived)
+                    .unwrap_or(u16::MAX)
+                    .min(PROGRESS_MAX);
                 (*frame_id, PROGRESS | arrived)
             })
             .collect()

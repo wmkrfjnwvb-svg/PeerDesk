@@ -259,7 +259,14 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         byte_model,
         byte_noise,
         encode_time,
+        decode_fault_frame,
     } = s;
+    // 故障注入只给单个测试用，世界文件不带它（带了的场景写不出来，免得复现时悄悄少了这一条）
+    if decode_fault_frame.is_some() {
+        return Err(WorldError::Format(
+            "场景带故障注入（decode_fault_frame），世界文件写不出来".to_owned(),
+        ));
+    }
     check_byte_model(*codec, *byte_model)?;
     check_byte_noise(*byte_model, *byte_noise)?;
     let named = |what: &str, found: Option<&str>| {
