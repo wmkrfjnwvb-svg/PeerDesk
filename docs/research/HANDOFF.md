@@ -1,7 +1,33 @@
-# 交接：所有进行中的工作和下一步（2026-11-28 20:15 UTC，主会话写）
+# 交接：所有进行中的工作和下一步（2026-11-29 02:10 UTC，主会话写）
 
 会话没了也能接上：每一项写了分支、最后的提交、做到哪、下一步。决定和方案的详细内容在各自的文档里，这里只是索引。
 分工照 CLAUDE.md：主会话调度、审查、合并、做产品；diskagent 会话做仿真框架；指纹（`crates/e2e/golden/fingerprints.txt`）只由主会话改。
+
+## 0. 暂停点（2026-11-29 02:10 UTC，产品负责人额度用完，要求保存）——恢复从这里开始
+
+**最高优先：远端 Windows 画质**（产品负责人：Mac 连公司 Windows 模糊、帧率码率低；“先修这个，最重要”）。
+- 证据：Windows 被控端日志和 records（产品负责人发的，A/B：软件 OpenH264 对硬件 Intel Quick Sync）。
+  - 硬件：码率目标 10–30 Mbps，Quick Sync 实际只出 0.5–2.9 Mbps（常在 1 Mbps，正是会话起步码率）；补清晰按帧数 12 帧就停（R1）。
+  - 疑似根因 R2：运行中改 `AVEncCommonMeanBitRate` 不生效（`set_bitrate` 不看 `SetValue` 的返回，静默失败），编码器停在打开时的码率；
+    CI 上 Windows 自带软件 MFT 报所有属性“运行中不可改”。待在代码里定位“用哪个码率打开”并用真机日志证实。
+  - R4：`AVEncCommonBufferSize` 单位应为字节，我们传了比特（大 8 倍）。
+  - 软件路径：静止能补清，快速切页面糊（我们自己的 QP 控制偏省：预算 18–53 KB/帧只用 9–24 KB），2240×1400 编码 20–60 ms/帧。
+  - 另：这条路没丢包，控制端每秒 100–200 个虚假重传请求（B 阶段 NACK 3b）。
+- 分支 `hw-quality`：c4fd7b4 = 第 1 步（量尺 `crates/e2e/tests/hw_quality.rs`、`media/src/slice_qp.rs`、`docs/research/H-hw-encoder-quality.md`），
+  903bc9c = 第 2a 步 WIP（未完成、未审）。Fable 子代理在做：2a 只动 Windows 硬件路径（refine 按 slice QP 收敛、编码器真用上预算、
+  记录每个 `SetValue` 结果、修 R4、每秒写 slice QP/填充/字节比预算）；2b 再改共用 QP 控制（动 e2e 指纹，要 144 次配对）。
+  完成后：CI `[win][mac]` → 出 Windows 测试包给产品负责人真机验证（Quick Sync 只能在他公司机器上验）。
+- 证据文件在会话 scratchpad（会丢）：恢复时请产品负责人重发，或从 `docs/research/H-hw-encoder-quality.md` 里的统计接着做。
+
+**拼帧时限 250 ms**（sim-a2 的 aad2001）：144 次配对证明 250 比 100 好，产品和仿真共用一个常量；要进下一个测试包。
+
+**其他进行中的分支（都已推送）：**
+- `term-t2a`（42d66b0）：桌面终端窗口 T2a 完成（Ctrl+C 0.13–0.41 s，覆盖率 ≥ 99%，截图齐）。
+- `t2a-flaky`（bef5121）：dev(f126d52) 合了 T2a 的合并提交 + 排查 WIP。全门槛在覆盖率跑时两个测试失败（终端 cat_100mb 在负载下 10 s 没输出、
+  auth 的 frames_delivered），单独跑都过；正在排查是不是真死锁。修好后才能把 T2a 推进 dev，再跑 `[mac]`。
+- `mac-tests`（c637db1 WIP）：macOS CI 上 5 个失败（APFS 不允许非 UTF-8 文件名的 3 个测试；reaction 的字块计数；term 的 kill_tree），在修。
+- `sim-a2`（diskagent 会话）：A3-4 总体跑完、卡顿指标（扣基础单程）、报告待写；已让它保存后暂停。
+- 下一步排队：只开终端的连接 P1–P4（设计在 T-terminal-design.md）；F1b 冲突对话框；剪贴板 C1；U2-b Android 状态；Intel Mac 解码慢（20–39 ms/帧，固定按像素的开销）。
 
 ## 1. 已经合进 dev 的（2026-11-28）
 
