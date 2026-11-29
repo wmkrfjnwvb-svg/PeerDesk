@@ -523,6 +523,17 @@ mod tests {
     }
 
     #[test]
+    fn helpers_and_debug() {
+        assert_eq!(rgb(0x00_01_02_03), Color32::from_rgb(1, 2, 3));
+        let c = colors();
+        let r = Resolver::new(&Scheme::LIGHT, &c);
+        assert!(format!("{r:?}").contains("Resolver"));
+        // 不是暗色的具名色没有对应的普通色
+        assert_eq!(undim(NamedColor::Background), None);
+        assert_eq!(undim(NamedColor::BrightRed), None);
+    }
+
+    #[test]
     fn mixing() {
         assert_eq!(mix(Color32::BLACK, Color32::WHITE, 0.0), Color32::BLACK);
         assert_eq!(mix(Color32::BLACK, Color32::WHITE, 1.0), Color32::WHITE);

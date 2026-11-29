@@ -205,6 +205,16 @@ async fn typing_echo_chinese_renders_wide_cells_and_reattach_resumes() {
     assert!(screen(&view).iter().any(|l| l == "中文"));
     assert_eq!(view.skip(), None);
 
+    // 改大小（防抖之后发给被控端）、换配色：走真实的 TermInput
+    view.layout((90, 24), cell, Instant::now());
+    view.layout((90, 24), cell, Instant::now() + Duration::from_millis(150));
+    assert_eq!(view.size(), (90, 24));
+    view.set_scheme(Scheme::LIGHT);
+    view.text("stty size");
+    view.key(Key::Enter, Modifiers::NONE);
+    view.end_of_events();
+    until(&mut view, "24 90").await;
+
     // 结束会话：被控端杀掉 shell
     assert!(view.end_session());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -266,6 +276,12 @@ async fn listing_sessions_and_refusals_come_back_with_reasons() {
             reason: term::NOT_ALLOWED.into(),
         })
     );
+    assert!(format!("{connector:?}").contains("Connector"));
+    // 连接断了：列会话的失败没有种类，原文是网络错误
+    link.close("测试");
+    let why = wait(connector.list(Arc::clone(&link))).await.unwrap_err();
+    assert_eq!(why.code, None);
+    assert!(!why.details.is_empty());
 }
 
 /// 测试用的临时目录，测试失败也会删掉。

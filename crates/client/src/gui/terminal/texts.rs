@@ -223,6 +223,7 @@ impl RemoteWatch {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::gui::i18n::{EN, ZH};
     use crate::gui::state::Status;
@@ -239,7 +240,7 @@ mod tests {
     fn every_state_has_a_reason_and_a_way_out() {
         let s = &ZH;
         assert_eq!(state_text(&Phase::Live, s), None);
-        let c = state_text(&Phase::Connecting, s).unwrap_or_else(|| text("", Severity::Info));
+        let c = state_text(&Phase::Connecting, s).unwrap();
         assert_eq!(
             (c.cause.as_str(), c.severity),
             (s.term_connecting, Severity::Progress)
@@ -252,7 +253,7 @@ mod tests {
             },
             s,
         )
-        .unwrap_or_else(|| text("", Severity::Info));
+            .unwrap();
         assert!(r.cause.contains("第 3 次"), "{}", r.cause);
         assert_eq!(r.details.as_deref(), Some("超时"));
         assert_eq!(r.severity, Severity::Warning);
@@ -264,7 +265,7 @@ mod tests {
             },
             s,
         )
-        .unwrap_or_else(|| text("", Severity::Info));
+            .unwrap();
         assert_eq!(w.cause, s.term_waiting_link);
         assert_eq!(w.details, None);
         // 第 0 次也说“第 1 次”
@@ -276,7 +277,7 @@ mod tests {
             },
             &EN,
         )
-        .unwrap_or_else(|| text("", Severity::Info));
+            .unwrap();
         assert!(first.cause.contains("attempt 1"), "{}", first.cause);
         // 停住的状态都有原因、办法；多数有按钮
         let stuck = [
@@ -316,7 +317,7 @@ mod tests {
         ];
         for lang in [&ZH, &EN] {
             for (phase, action) in &stuck {
-                let t = state_text(phase, lang).unwrap_or_else(|| text("", Severity::Info));
+                let t = state_text(phase, lang).unwrap();
                 assert!(!t.cause.is_empty(), "{phase:?}");
                 assert_eq!(t.action, *action, "{phase:?}");
                 if let Some(a) = t.action {
@@ -332,7 +333,7 @@ mod tests {
             &Phase::Disconnected(Lost::RemoteEnded(Some(Reason::PeerQuit))),
             s,
         )
-        .unwrap_or_else(|| text("", Severity::Info));
+            .unwrap();
         assert_eq!(gone.cause, reason_text(Reason::PeerQuit, s.lang).cause);
         let refused = state_text(
             &Phase::Refused(refusal(
@@ -341,18 +342,18 @@ mod tests {
             )),
             s,
         )
-        .unwrap_or_else(|| text("", Severity::Info));
+            .unwrap();
         assert_eq!(refused.cause, "对方没有打开终端权限。");
         assert_eq!(
             refused.details.as_deref(),
             Some(peerdesk_net::term::NOT_ALLOWED)
         );
         let exited =
-            state_text(&Phase::Exited(130), s).unwrap_or_else(|| text("", Severity::Problem));
+            state_text(&Phase::Exited(130), s).unwrap();
         assert_eq!(exited.cause, "进程已退出（代码 130）。按回车开一个新的。");
         assert_eq!(exited.severity, Severity::Info);
         let other = state_text(&Phase::Refused(refusal(RefuseCode::Other, "新原因")), &EN)
-            .unwrap_or_else(|| text("", Severity::Info));
+            .unwrap();
         assert_eq!(other.action, Some(StateAction::Retry));
     }
 

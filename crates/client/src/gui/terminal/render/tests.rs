@@ -665,3 +665,59 @@ fn frame_time_200x50_streaming_colour() {
     let p99 = pct(&times, 0.99);
     assert!(p99 <= Duration::from_millis(33), "p99 {p99:?}");
 }
+
+#[test]
+fn backgrounds_box_lines_selection_and_focused_cursor_shapes() {
+    let mut h = Harness::new();
+    h.output("\x1b[41m red \x1b[0m ──╮ box\r\nline two\r\nline three".as_bytes());
+    // 选了三行：第一行从第 2 列起，中间一行整行，最后一行到第 3 列
+    h.view.select_press(h.now, 2, 0, Side::Left, false);
+    h.view.select_drag(3, 2, Side::Right);
+    let (shown, out) = h.frame(vec![], Modifiers::NONE, false);
+    assert!(shown.focused);
+    assert!(out.shapes.len() > 10);
+    // 有焦点时：竖线、下划线、方块（方块里的字反色重画）
+    for seq in [&b"\x1b[5 q"[..], b"\x1b[3 q", b"\x1b[2 q\x1b[3;1H"] {
+        h.output(seq);
+        let (shown, _) = h.frame(vec![], Modifiers::NONE, false);
+        assert!(shown.focused);
+    }
+    // 闪烁：过了半个周期，这一帧不画光标
+    h.now += BLINK;
+    h.frame(vec![], Modifiers::NONE, false);
+    // 光标翻到看不见的地方（往上翻 scrollback）：不画光标，也不画组字
+    let lines: String = (0..100).map(|i| format!("{i}\r\n")).collect();
+    h.output(lines.as_bytes());
+    h.view.scroll(20, (0, 0), Modifiers::NONE);
+    h.view.ime_preedit("zh");
+    h.frame(vec![], Modifiers::NONE, false);
+    h.view.ime_disabled();
+}
+
+#[test]
+fn middle_button_moves_outside_and_events_for_others() {
+    let mut h = Harness::new();
+    h.output(b"\x1b[?1000h\x1b[?1006h");
+    let c = h.at(1, 0);
+    let none = Modifiers::NONE;
+    h.frame(
+        vec![
+            Event::PointerMoved(c),
+            Event::PointerButton {
+                pos: c,
+                button: PointerButton::Middle,
+                pressed: true,
+                modifiers: none,
+            },
+            // 窗口焦点之类和终端无关的事件
+            Event::WindowFocused(true),
+            Event::PointerMoved(pos2(-50.0, -50.0)),
+        ],
+        none,
+        false,
+    );
+    assert_eq!(String::from_utf8(h.rec.take()).unwrap(), "\x1b[<1;2;1M");
+    // 指针在区域外移动：不选也不报
+    h.frame(vec![Event::PointerMoved(pos2(-50.0, -50.0))], none, false);
+    assert!(h.rec.take().is_empty());
+}

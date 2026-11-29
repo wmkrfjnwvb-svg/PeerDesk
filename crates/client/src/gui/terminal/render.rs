@@ -146,10 +146,8 @@ pub fn layout_row(spec: &RowSpec, m: &Metrics, fonts: &egui::text::Fonts) -> Row
         let mut group = String::new();
         let mut group_adv = None::<f32>;
         let mut group_col = col;
+        // 只在组里有字时调用（换组时组不空，最后一组至少有一个字）
         let flush = |out: &mut RowRender, text: &str, adv: f32, start: usize| {
-            if text.is_empty() {
-                return;
-            }
             let slack = slot - adv;
             let mut job = LayoutJob {
                 wrap: TextWrapping::no_max_width(),
@@ -713,10 +711,9 @@ fn paint(
     let mut shapes = Vec::new();
     let mut texts = Vec::new();
     for row in 0..usize::from(rows) {
-        let line = i32::try_from(row).unwrap_or(i32::MAX) - i32::try_from(offset).unwrap_or(0);
-        if line < -i32::try_from(history).unwrap_or(0) {
-            continue;
-        }
+        // 翻看的偏移不超过 scrollback 的行数，所以这一行一定在网格里（再夹一下，索引不会越界）
+        let line = (i32::try_from(row).unwrap_or(i32::MAX) - i32::try_from(offset).unwrap_or(0))
+            .max(-i32::try_from(history).unwrap_or(0));
         let cells = grid[Line(line)].into_iter().take(usize::from(cols));
         let render = match cache.rows.get(row).cloned().flatten() {
             Some((h, r)) if !dirty.get(row).copied().unwrap_or(true) => (h, r),
