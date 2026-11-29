@@ -3839,10 +3839,12 @@ mod tests {
         let product = [(bps * 3 / 16, 1_000_000), (window, BIG_FRAME_US)];
         let short = [(window, BIG_FRAME_US)];
         let webrtc = [(bps * 3 / 16, 1_000_000)];
-        let variants: [(&str, &[(u64, u64)]); 3] = [
-            ("1 秒 1.5 倍 + 100 ms（产品）", &product),
+        let none: [(u64, u64); 0] = [];
+        let variants: [(&str, &[(u64, u64)]); 4] = [
+            ("1 秒 1.5 倍 + 100 ms（不开低延迟码控时的产品）", &product),
             ("只有 100 ms", &short),
             ("只有 1 秒 1.5 倍（WebRTC）", &webrtc),
+            ("不设（低延迟码控时的产品，照 Chrome）", &none),
         ];
         for low_latency in [true, false] {
             for (name, pairs) in variants {
@@ -3857,7 +3859,11 @@ mod tests {
                         continue;
                     }
                 };
-                let status = enc.set_rate_limits(pairs);
+                let status = if pairs.is_empty() {
+                    0
+                } else {
+                    enc.set_rate_limits(pairs)
+                };
                 for i in 0..31 {
                     enc.submit(&nv12, bps, i == 0 || i == 30).unwrap();
                 }
