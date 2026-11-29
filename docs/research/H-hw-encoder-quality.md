@@ -363,3 +363,25 @@ Chromium 对 Media Foundation 的 H.264 不用编码器的码控，自己逐帧�
 - 不认：`converge::RateFollow` 看结果——要的码率已经是打开时的 1.5 倍以上，可连续 12 帧不到预算的一半而且 QP ≥ 28 → 按现在的码率**重开**
   编码器（一个关键帧）；码率降到三分之二以下、连续 12 帧超过预算两倍也重开。重开后条件不再成立，不会连着重开；
 - 运行中改码率：失败记原因并计数，头 8 次成功也记；属性清单里 `IsModifiable` 的返回码一起写出来（查询没实现和真不能改要分开）。
+
+## 12. Real-device results: the product owner's office Intel machine (2026-11-29, self-hosted runner, CI run 46218188454)
+
+Measured on the office Windows machine (Intel Quick Sync, service-mode runner). The test program was built on GitHub's Windows machines and run on the office machine. Source: the "QSV quality on the office machine" job log.
+
+- **QSV `ICodecAPI` properties**:
+  - `AVEncVideoEncodeQP` and `AVEncVideoEncodeFrameTypeQP` are supported and can be changed while encoding (S_OK). So 2a goes down the "per-frame QP from our qp module" path, with rate-control mode Quality (3).
+  - `MinQP`/`MaxQP` and `ContentType` are not supported.
+  - `MeanBitRate` and `BufferSize` can't be read back (E_NOTIMPL).
+- **Quality** (2240×1400, edge PSNR):
+
+| Scenario | Old: CBR, encoder runs its own rate control (Windows software MFT for comparison) | New on QSV: per-frame QP from our qp module | OpenH264 |
+|---|---|---|---|
+| A: static at session start | stays at 34.5 | 11.9 → 26.8 (0.5 s) → **45.2 (1 s)**, done at 0.77 s, QP 16 | 38.3 (1 s) |
+| B: typing, then stop | stays at 22.8 | 14.3 → 33.8 (0.5 s) → **43.2 (1 s)**, done at 0.65 s, QP 18 | 36.9 (1 s) |
+| C: scrolling at 7.4 Mbps | QP 51 | QP 41, edge 21.4 dB | QP 37, edge 24.0 |
+| C: scrolling at 20 Mbps | QP 51 | QP 27, edge 37.4 dB | QP 22, edge 36.0 |
+
+- **Conclusions**:
+  - Once 2a is applied, the picture gets sharp after it stops changing: within 0.65–0.8 s, sharper in the end than OpenH264.
+  - During continuous change, the shared qp controller is still too stingy (QP 41 at 7.4 Mbps). That is R6: the per-frame budget is computed as if 60 fps were achieved, which needs fixing in 2b.
+  - Sharp within 0.5 s after stopping is not yet reached (at 0.5 s the edge PSNR is 27–34 dB). Same as OpenH264; this is about the shared refine rate.
