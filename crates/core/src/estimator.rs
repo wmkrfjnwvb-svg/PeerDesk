@@ -704,6 +704,9 @@ pub trait RateEstimator: Send + std::fmt::Debug {
 
     /// 定时调用（约 25 ms）。
     fn on_tick(&mut self, _now: Time) {}
+    /// 第一个关键帧证明链路比起步码率宽得多：自己管探测的网络控制器开始起步探测
+    /// （经典算法的起步探测由发送端自己发，见 [`crate::media::MediaSender::set_start_probe`]）。
+    fn start_probing(&mut self, _now: Time) {}
 
     /// 节奏器的发送速率；`None` 表示按老规则（见 [`crate::pacer::rate_for`]）。
     fn pacing_bps(&self) -> Option<u64> {
@@ -760,8 +763,6 @@ pub trait RateEstimator: Send + std::fmt::Debug {
 pub struct GccV1 {
     gcc: Gcc,
     profile: Profile,
-    /// 会话开始时探测（按起始码率的 3、6 倍）。
-    probe_at_start: bool,
 }
 
 impl GccV1 {
@@ -771,7 +772,6 @@ impl GccV1 {
         Self {
             gcc: Gcc::new(start_bps, min_bps, max_bps),
             profile,
-            probe_at_start: false,
         }
     }
 }
@@ -813,7 +813,11 @@ impl RateEstimator for GccV1 {
     }
 
     fn on_tick(&mut self, now: Time) {
-        self.gcc.on_tick(now, self.probe_at_start);
+        self.gcc.on_tick(now);
+    }
+
+    fn start_probing(&mut self, now: Time) {
+        self.gcc.start_probing(now);
     }
 
     fn pacing_bps(&self) -> Option<u64> {

@@ -596,6 +596,9 @@ pub struct MediaSender {
     pending_probe: Option<ProbeCluster>,
     /// 起步探测（探完之前不出画面）。
     start_probe: Option<StartProbe>,
+    /// 网络控制器（自己管探测）的起步探测还在等第一个关键帧送到（决定探不探），从会话开始最多等
+    /// [`START_PROBE_WAIT_MAX_US`]。
+    net_start_gate: bool,
     /// 发出的包，等到达报告对账（见 [`crate::cc::report`]）。
     history: SendHistory,
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
@@ -676,8 +679,10 @@ impl MediaSender {
             probes: 0,
             pending_probe: None,
             start_probe: None,
+            net_start_gate: false,
             history: SendHistory::new(),
-            alr: Alr::new(cfg.start_bps),
+            // 发送端自己的应用受限判断只给经典算法用（见 `send_limit`），门限保持它一直用的那组
+            alr: Alr::classic(cfg.start_bps),
             net_limited: None,
             probe_ids: false,
             run_probe: RunProbe::Idle,
@@ -773,6 +778,11 @@ impl MediaSender {
             self.rate.on_tick(now);
         }
         let started = *self.started.get_or_insert(now);
+        if self.net_start_gate && now.since(started) >= START_PROBE_WAIT_MAX_US {
+            // 兜底：第一个关键帧这么久还没确认，链路不可能比起步码率宽多少，不探了（等待有时间上限）
+            self.net_start_gate = false;
+            self.event("不做起步探测：第一个关键帧 2 秒还没确认，起步到时限了".to_owned());
+        }
         if self.start_probe.is_some_and(|p| p.started.is_none())
             && now.since(started) >= START_PROBE_WAIT_MAX_US
         {
@@ -997,6 +1007,8 @@ impl MediaSender {
             self.rate
                 .set_startup(true, "会话开头，等第一个关键帧送到再决定探不探");
         }
+        // 网络控制器（GoogCC）的探测由它自己发：这里只管“什么时候开始”，规则和上面一样看第一个关键帧
+        self.net_start_gate = on && self.rate.uses_reports();
     }
 
     /// 起步探测还没结束（在等第一个关键帧送到，或者在探）。
@@ -1007,13 +1019,34 @@ impl MediaSender {
 
     /// 关键帧送到了（`bytes` 字节，从发出到确认 `took_us`）：第一个关键帧决定起步探测探不探。
     fn key_delivered(&mut self, now: Time, bytes: u64, took_us: u64) {
-        if self.start_probe.is_none_or(|p| p.started.is_some()) {
-            return;
-        }
         let transfer_us = took_us.saturating_sub(self.rtt_us).max(1_000);
         let delivered_bps = bytes.saturating_mul(8_000_000) / transfer_us;
         let rate = self.rate.rate_bps();
-        if delivered_bps.saturating_mul(1000) < rate.saturating_mul(START_PROBE_GATE_PERMILLE) {
+        let wide =
+            delivered_bps.saturating_mul(1000) >= rate.saturating_mul(START_PROBE_GATE_PERMILLE);
+        if std::mem::take(&mut self.net_start_gate) {
+            if wide {
+                self.rate.start_probing(now);
+                self.event(format!(
+                    "起步探测：第一个关键帧 {bytes} 字节送了 {} ms（约 {} kbps），比起步码率 {} kbps 宽得多，网络控制器开始探",
+                    took_us / 1000,
+                    delivered_bps / 1000,
+                    rate / 1000
+                ));
+            } else {
+                self.event(format!(
+                    "不做起步探测：第一个关键帧 {bytes} 字节送了 {} ms（约 {} kbps），链路不比起步码率 {} kbps 宽多少",
+                    took_us / 1000,
+                    delivered_bps / 1000,
+                    rate / 1000
+                ));
+            }
+            return;
+        }
+        if self.start_probe.is_none_or(|p| p.started.is_some()) {
+            return;
+        }
+        if !wide {
             self.start_probe = None;
             self.rate
                 .set_startup(false, "不做起步探测：链路不比起步码率宽多少");
@@ -4344,6 +4377,60 @@ mod tests {
             decode_feedback_v2(&long).is_err(),
             "多出来的字节不能悄悄吞掉"
         );
+    }
+
+    /// 网络控制器的起步探测看第一个关键帧：送得快才探，送得慢或者 2 秒没送到就不探。
+    #[test]
+    fn the_network_controller_probes_after_a_fast_first_key_frame() {
+        let screen = Screen::new(64, 64, 1);
+        let acked = Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        let begin = || {
+            let mut tx = MediaSender::new(
+                SenderConfig {
+                    estimator: EstimatorKind::GccV1,
+                    ..cfg()
+                },
+                Box::new(FakeEncoder::default()),
+            );
+            tx.set_reports(true);
+            tx.set_start_probe(true);
+            tx.on_tick(Time(0));
+            tx.on_frame(Time(0), &screen, true, 10_000).unwrap();
+            assert!(tx.take_probes().is_empty(), "第一个关键帧送到之前不探");
+            tx
+        };
+        // 第一个关键帧很快送到：网络控制器按起步码率的 3 倍、6 倍探
+        let mut tx = begin();
+        tx.observe(Time(10_000), &acked, Extension::default());
+        let probes = tx.take_probes();
+        let start = cfg().start_bps;
+        assert_eq!(
+            probes.iter().map(|p| p.target_bps).collect::<Vec<_>>(),
+            vec![start * 3, start * 6]
+        );
+        assert!(tx.take_events().join("\n").contains("网络控制器开始探"));
+        // 送得慢：不探
+        let mut tx = begin();
+        tx.observe(Time(900_000), &acked, Extension::default());
+        assert!(tx.take_probes().is_empty());
+        assert!(tx
+            .take_events()
+            .join("\n")
+            .contains("不做起步探测：第一个关键帧"));
+        // 2 秒还没送到：不再等，之后送到也不探
+        let mut tx = begin();
+        tx.on_tick(Time(START_PROBE_WAIT_MAX_US));
+        assert!(tx.take_events().join("\n").contains("起步到时限了"));
+        tx.observe(
+            Time(START_PROBE_WAIT_MAX_US + 10_000),
+            &acked,
+            Extension::default(),
+        );
+        assert!(tx.take_probes().is_empty());
     }
 
     /// 到达报告走通整条链：发送端记发送历史 → 接收端记到达 → 反馈带报告 → 发送端对账交给网络控制器。

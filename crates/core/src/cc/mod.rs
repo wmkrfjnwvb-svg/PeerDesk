@@ -53,7 +53,6 @@ pub struct Gcc {
     rtt_us: u64,
     reports: u64,
     last_halve: Option<Time>,
-    started: bool,
     notes: Vec<String>,
 }
 
@@ -80,7 +79,6 @@ impl Gcc {
             rtt_us: 0,
             reports: 0,
             last_halve: None,
-            started: false,
             notes: Vec::new(),
         }
     }
@@ -119,16 +117,25 @@ impl Gcc {
         self.alr.on_sent(now, u64::from(packet.size));
     }
 
-    /// 定时（约 25 ms）：应用受限的预算照常累积；应用受限时定期探测。第一次调用时开始起始探测。
-    pub fn on_tick(&mut self, now: Time, probe_at_start: bool) {
-        if !self.started {
-            self.started = true;
-            if probe_at_start {
-                self.probe.start(now, self.target_bps);
-            }
-        }
+    /// 定时（约 25 ms）：应用受限的预算照常累积；应用受限时定期探测。
+    pub fn on_tick(&mut self, now: Time) {
         self.alr.on_tick(now);
         self.probe.on_tick(now, self.alr.started(), self.target_bps);
+    }
+
+    /// 起步探测：按当前目标的 3 倍、6 倍各探一次，结果达到目标的七成就翻倍接着探
+    /// （WebRTC `ProbeController::InitiateExponentialProbing`）。
+    ///
+    /// WebRTC 在会话一开始就探；我们等第一个关键帧送到、证明链路比起步码率宽得多时才调用（见
+    /// `MediaSender::key_delivered`）：先探再出画面在窄带上更差（微软轨迹卡顿 76 → 130 次，探测包在
+    /// 0.3 Mbps 的瓶颈排几百毫秒）。以前这里一直没被调用，GoogCC 路径整场不探，码率卡在起步值
+    /// （2026-11-29，ms-02560 链路 8 Mbps、整场 1.1 Mbps）。
+    pub fn start_probing(&mut self, now: Time) {
+        self.probe.start(now, self.target_bps);
+        self.note(format!(
+            "起步探测：按 {} kbps 的 3 倍、6 倍探",
+            self.target_bps / 1000
+        ));
     }
 
     /// 要发的探测组（已经登记好，等报告里的探测包回来算结果）。
@@ -299,7 +306,7 @@ mod tests {
             t += gap;
             if t >= next_report {
                 g.on_report(Time(t + 40_000), &batch, 40_000);
-                g.on_tick(Time(t), false);
+                g.on_tick(Time(t));
                 batch.clear();
                 next_report += 50_000;
             }
@@ -357,7 +364,7 @@ mod tests {
     #[test]
     fn start_probes_and_probe_results_set_the_rate() {
         let mut g = Gcc::new(1_000_000, 100_000, 30_000_000);
-        g.on_tick(Time(0), true);
+        g.start_probing(Time(0));
         let probes = g.take_probes();
         assert_eq!(probes.len(), 2);
         // 第二组探测（6 Mbps）全收到、链路 5 Mbps：结果约 4.75 Mbps
