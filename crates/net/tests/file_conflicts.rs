@@ -922,6 +922,71 @@ async fn long_chinese_abort_reasons_arrive_intact_and_are_cut_for_old_peers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sender_that_cancels_and_stops_reading_first_still_gives_results() {
+    // 发送方取消后马上返回、丢掉读端（QUIC 发 STOP_SENDING）。接收方这时可能还在回前面那批消息：
+    // 写会报“对方停止接收”。不能因此整个传输出错（2026-11-29 Windows CI 偶发：下载返回
+    // Closed("sending stopped by peer: error 0")），要接着读到对方的 Cancel，交出每个文件的结果。
+    // 这里先停读、等停读到达，再让接收方必须回一条消息，把偶发的先后顺序固定下来。
+    let (acceptor, opener) = raw_links().await;
+    let dst = temp("stopped-dst");
+    let metas = vec![
+        FileMeta {
+            path: "1.bin".into(),
+            size: 4,
+            mtime: 1,
+        },
+        FileMeta {
+            path: "2.bin".into(),
+            size: 300_000,
+            mtime: 1,
+        },
+    ];
+    let mut src = peerdesk_core::file::MemStore::default();
+    src.sources.insert("1.bin".into(), b"done".to_vec());
+    src.sources.insert("2.bin".into(), vec![7u8; 300_000]);
+    let mut sender = peerdesk_core::file::FileSender::with_peer(metas, true).unwrap();
+    let (mut send, mut recv) = opener.open_stream().await.unwrap();
+    write_file_msg(&mut send, &sender.offer().unwrap())
+        .await
+        .unwrap();
+    let dst2 = dst.clone();
+    let receiver = tokio::spawn(async move {
+        let (s, r) = acceptor.accept_stream().await.unwrap();
+        let out = receive_files(s, r, &dst2, NEW).await;
+        (out, acceptor)
+    });
+    let mut deframer = Deframer::new();
+    let answer = read_file_msgs(&mut recv, &mut deframer).await.unwrap();
+    sender.on_msg(&answer[0], &mut src).unwrap();
+    recv.stop(quinn::VarInt::from_u32(0)).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // 发完第一个文件：接收方收到 End 要回 Result，这一写一定碰上停读
+    while let Some(msg) = sender.poll(&mut src).unwrap() {
+        let last = matches!(msg, FileMsg::End { .. });
+        write_file_msg(&mut send, &msg).await.unwrap();
+        if last {
+            break;
+        }
+    }
+    write_file_msg(&mut send, &sender.cancel()).await.unwrap();
+    send.finish().unwrap();
+    let (out, _keep) = tokio::time::timeout(Duration::from_secs(5), receiver)
+        .await
+        .expect("接收方应当很快返回")
+        .unwrap();
+    let out = out.expect("对方停读不是错误，要交出结果");
+    assert_eq!(by_path(&out, "1.bin").outcome, Some(Outcome::Done));
+    assert_eq!(by_path(&out, "2.bin").outcome, Some(Outcome::Cancelled));
+    assert!(by_path(&out, "2.bin")
+        .note
+        .as_deref()
+        .unwrap()
+        .contains("对方取消"));
+    assert_eq!(read(&dst.join("1.bin")), b"done");
+    no_parts(&dst);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cancel_returns_even_when_the_peer_stops_reading() {
     // 对端答复后就不再读了：发送方的写会被流量控制卡住。用户取消时仍要 1 秒内返回
     use peerdesk_net::files::{send_on, TransferOpts};

@@ -440,6 +440,31 @@ async fn ask_user(opts: &TransferOpts<'_>, conflicts: Vec<Conflict>) -> Result<A
     }
 }
 
+/// 接收方回发送方一条消息。
+///
+/// 发送方取消或中止后会马上返回、丢掉它的读端（QUIC 发 STOP_SENDING），而接收方这时可能还在回前面那批消息，
+/// 写就会报“对方停止接收”。这不是错误：对方关读端之前发的 Cancel、Abort 还在路上，接收方要接着读到它们，
+/// 交出每个文件的结果。所以这时记下 `peer_stopped`、之后不再回；其他写错误（连接断了）照常报错。
+/// 发送方那边对应的处理见 [`send_checked`] 里“写失败，去读对方已发的消息”。
+async fn answer(
+    send: &mut SendStream,
+    msg: &FileMsg,
+    peer_stopped: &mut bool,
+) -> Result<(), NetError> {
+    if *peer_stopped {
+        return Ok(());
+    }
+    let frame = msg.frame()?;
+    match send.write_all(&frame).await {
+        Ok(()) => Ok(()),
+        Err(quinn::WriteError::Stopped(_)) => {
+            *peer_stopped = true;
+            Ok(())
+        }
+        Err(e) => Err(NetError::Closed(e.to_string())),
+    }
+}
+
 /// 写一条消息，最多等 `GRACE`；写不完返回假（调用方去重置这条流）。
 async fn write_within_grace(send: &mut SendStream, msg: &FileMsg) -> bool {
     matches!(
@@ -780,6 +805,8 @@ pub async fn receive_checked(
     let mut deframer = Deframer::new();
     let mut files: Vec<FileMeta> = Vec::new();
     let mut cancelled_here = false;
+    // 对方已经不收了（见 [`answer`]）：之后不再回，接着读完它关之前发来的消息
+    let mut peer_stopped = false;
     while !receiver.is_finished() && receiver.aborted().is_none() && !receiver.is_cancelled() {
         if mode == ConflictMode::Local {
             if let Some(conflicts) = receiver.conflicts().map(<[Conflict]>::to_vec) {
@@ -788,7 +815,7 @@ pub async fn receive_checked(
                         Ok(replies) => {
                             for reply in &replies {
                                 credit_answer(progress, &files, reply);
-                                write_file_msg(&mut send, reply).await?;
+                                answer(&mut send, reply, &mut peer_stopped).await?;
                             }
                         }
                         Err(e) => {
@@ -821,7 +848,7 @@ pub async fn receive_checked(
                         Ok(replies) => {
                             for reply in &replies {
                                 credit_answer(progress, &files, reply);
-                                write_file_msg(&mut send, reply).await?;
+                                answer(&mut send, reply, &mut peer_stopped).await?;
                             }
                         }
                         Err(e) => {
