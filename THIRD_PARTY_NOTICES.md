@@ -267,6 +267,32 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE
 ```
 
+## UCC 4G LTE 数据集（仓库自带的 10 条吞吐轨迹）
+
+`crates/e2e/traces/ucc-4g/*.csv` 摘自 University College Cork 的 4G LTE 数据集，由 `scripts/ucc4g-traces.py` 转换。
+
+- 来源：Darijo Raca、Jason J. Quinlan、Ahmed H. Zahran、Cormac J. Sreenan，“Beyond Throughput: a 4G LTE Dataset with Channel and Context Metrics”，
+  ACM MMSys 2018（doi:10.1145/3204949.3208123）；数据在 Zenodo，doi:10.5281/zenodo.1219679。
+- 许可：Creative Commons Attribution 4.0 International（CC BY 4.0，https://creativecommons.org/licenses/by/4.0/）。
+  Zenodo 记录的许可字段是 `cc-by-4.0`（2026-11-28 核对）。
+- **已修改**：
+  - 五种移动场景各取两条，每条只留前 600 秒；
+  - 只留每秒的下行、上行吞吐；
+  - 去掉经纬度、服务小区的位置和距离、小区号、运营商、速度和信号各列；
+  - 同一秒重复的行去掉。
+
+## Starlink 单向延迟数据集（仓库自带的 3 次测量）
+
+`crates/e2e/traces/starlink/*.csv` 摘自 Karlstad 大学的 Starlink 单向延迟数据集，由 `scripts/starlink-traces.py` 转换。
+合成的 Starlink 类型（`crates/e2e/src/nettype.rs`）的参数也是用同一个脚本从这份数据算的。
+
+- 来源：Johan Garcia、Simon Sundberg、Anna Brunstrom，“A Detailed Characterization of Starlink One-way Delay”，ACM LEONET 2025
+  （doi:10.1145/3748749.3749090）；数据在 Zenodo，doi:10.5281/zenodo.16275284。
+- 许可：Creative Commons Attribution 4.0 International（CC BY 4.0，https://creativecommons.org/licenses/by/4.0/）。
+  Zenodo 记录的许可字段是 `cc-by-4.0`（2026-11-28 核对），记录和数据集的 README 没有另外的限制。
+- **已修改**：只取三次测量（2025-04-11 15:16:16、04-15 18:56:16、04-20 18:46:16），下行、上行各一个文件；
+  按 60 ms 一格取单向延迟的中位，没有包的格沿用上一格。
+
 ## cros-codecs、cros-libva（Linux 硬件编解码，编译进客户端）
 
 来源：https://github.com/chromeos/cros-codecs 、https://github.com/chromeos/cros-libva 。许可证 BSD-3-Clause，原文如下：

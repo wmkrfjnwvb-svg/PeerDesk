@@ -1,0 +1,42 @@
+# A3 的总体（docs/research/Q-redesign/a3-plan.md 第 3 节和第 9 节）。格式见 crates/e2e/src/population.rs 的模块文档。
+# 改了这个文件，总体就变了：报告头写这个文件的哈希。
+#
+# 两端相同的接入、同国公网（6 格）
+cell fiber          a=fiber      b=fiber      public=domestic
+cell wifi-cable     a=wifi-cable b=wifi-cable public=domestic
+cell wifi-dsl       a=wifi-dsl   b=wifi-dsl   public=domestic
+cell cellular       a=cellular   b=cellular   public=domestic
+cell starlink       a=starlink   b=starlink   public=domestic
+cell hotel          a=hotel      b=hotel      public=domestic
+# Wi-Fi 拥挤的一档
+cell wifi-crowded   a=wifi-cable b=wifi-cable public=domestic a_wifi=crowded b_wifi=crowded
+# 跨洋（3 格）
+cell fiber-ocean      a=fiber      b=fiber      public=ocean
+cell wifi-cable-ocean a=wifi-cable b=wifi-cable public=ocean
+cell wifi-dsl-ocean   a=wifi-dsl   b=wifi-dsl   public=ocean
+# 一端蜂窝或 Starlink、另一端有线（4 格）
+cell starlink-host      a=starlink   b=fiber      public=domestic
+cell fiber-to-starlink  a=fiber      b=starlink   public=domestic
+cell cable-to-cellular  a=wifi-cable b=cellular   public=domestic
+cell cellular-host      a=cellular   b=wifi-cable public=domestic
+# 核心用户：家里或办公室常驻的被控端（有线），在外面用手机或笔记本控制（主会话第 9 节，3 格）
+cell core-fiber-to-cellular a=fiber b=cellular   public=domestic tags=core
+cell core-fiber-to-hotel    a=fiber b=hotel      public=domestic tags=core
+cell core-fiber-ocean       a=fiber b=wifi-cable public=ocean    tags=core
+# 家里的流量（6 格）
+cell cable-b-video   a=wifi-cable b=wifi-cable public=domestic b_home=video
+cell cable-a-upload  a=wifi-cable b=wifi-cable public=domestic a_home=upload
+cell cable-b-web     a=wifi-cable b=wifi-cable public=domestic b_home=web
+cell dsl-b-video     a=wifi-dsl   b=wifi-dsl   public=domestic b_home=video
+cell dsl-a-upload    a=wifi-dsl   b=wifi-dsl   public=domestic a_home=upload
+cell dsl-b-web       a=wifi-dsl   b=wifi-dsl   public=domestic b_home=web
+# 切网络（控制端从 Wi-Fi 切到 4G）
+cell switch-b-to-cellular a=wifi-cable b=wifi-cable public=domestic switch=b:cellular
+# 中继（打洞失败，主会话第 9 节，2 格）
+cell relay-metro a=wifi-cable b=wifi-cable public=relay-metro tags=relay
+cell relay-ocean a=wifi-cable b=wifi-cable public=relay-ocean tags=relay
+#
+# 轨迹成员（a3-plan 第 2 节）
+member ms       seeds=1
+member ucc      seeds=2 tags=core
+member starlink seeds=4

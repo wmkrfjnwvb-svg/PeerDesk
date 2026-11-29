@@ -436,3 +436,48 @@ fn segment_names_and_order() {
         assert_eq!(c.segments[i].forward.delay, Delay::Fixed(i as u64 + 1));
     }
 }
+
+/// 交叉流带额外往返：挂在 B 出口的 TCP 加 40 ms 单程，平滑往返比不加的长约 80 ms（两个方向各 40 ms）。
+#[test]
+fn a_cross_flow_on_a_segment_can_have_its_own_round_trip() {
+    use crate::path::{CrossOptions, TcpSender};
+    let srtt = |extra_one_way_us| {
+        // 不限速的段上 TCP 的窗口没有上限：给 B 出口一个 10 Mbps、50 ms 队列的瓶颈
+        let mut cfg = SegmentedConfig::default();
+        cfg.segment_mut(Segment::BEgress).forward = DirConfig {
+            bottleneck: BottleneckConfig {
+                capacity: Capacity::Constant {
+                    rate_bps: 10_000_000,
+                },
+                limit: QueueLimit::delay(50_000),
+                aqm: Aqm::TailDrop,
+            },
+            ..DirConfig::default()
+        };
+        let mut n: S = Segmented::new(3, cfg);
+        let id = n.add_cross_with(
+            Segment::BEgress,
+            Dir::Forward,
+            CrossSpec::Tcp {
+                cfg: TcpConfig::default(),
+                start: Time::ZERO,
+                bytes: Some(200_000),
+            },
+            CrossOptions {
+                extra_one_way_us,
+                ..CrossOptions::default()
+            },
+        );
+        n.advance_to(Time(5_000_000));
+        n.segment(Segment::BEgress)
+            .cross_sender(id)
+            .and_then(TcpSender::srtt)
+            .unwrap()
+    };
+    let (base, longer) = (srtt(0), srtt(40_000));
+    // 取一段有限的传输（200 KB），平滑往返主要是传播延迟，排队的影响小（和 cross_tests 里同一个量法）
+    assert!(
+        longer > base && (longer - base).abs_diff(80_000) < 20_000,
+        "{base} → {longer}"
+    );
+}

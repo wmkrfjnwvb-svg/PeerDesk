@@ -46,7 +46,7 @@ use crate::sim::{Delivery, NetStats, Network};
 use crate::Time;
 
 use super::rng::stream_seed;
-use super::{CrossSpec, Dir, Path, PathConfig, PathEvent, PathStats, RouteChange};
+use super::{CrossOptions, CrossSpec, Dir, Path, PathConfig, PathEvent, PathStats, RouteChange};
 
 /// 段数。
 pub const SEGMENTS: usize = 5;
@@ -365,6 +365,18 @@ impl<T> Segmented<T> {
     /// 注意：交叉 TCP 的往返只有这一段自己的传播延迟（确认走这一段的反向），不含其他段。
     pub fn add_cross(&mut self, s: Segment, dir: Dir, spec: CrossSpec) -> usize {
         self.seg_mut(s.index()).add_cross(dir, spec)
+    }
+
+    /// 同 [`Self::add_cross`]，带更像真实的几项（随机开始、确认抖动、额外往返，见 [`CrossOptions`]）。
+    /// 额外往返补上“这条流到它的服务器的那一段”：只挂一段时，交叉流的往返只有这一段的传播延迟，比真实的短。
+    pub fn add_cross_with(
+        &mut self,
+        s: Segment,
+        dir: Dir,
+        spec: CrossSpec,
+        opts: CrossOptions,
+    ) -> usize {
+        self.seg_mut(s.index()).add_cross_with(dir, spec, opts)
     }
 
     /// 从一端发一个探测包：走 `depth` 段（1 到 5）再折返回来。`from` 是 0（A）或 1（B）；不对时算 `unroutable`。

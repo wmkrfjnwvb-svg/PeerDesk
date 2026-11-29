@@ -13,11 +13,14 @@ pub mod content;
 pub mod encode_time;
 pub mod flow;
 pub mod homes;
+pub mod nettype;
+pub mod population;
 pub mod report;
 pub mod rfc8867;
 mod session;
 pub use session::{run_multi, MultiScenario, Packet, PairSpec};
 pub mod timeline;
+pub mod traces;
 pub mod world;
 
 use peerdesk_core::adaptive::Profile;
@@ -30,7 +33,7 @@ pub use peerdesk_core::media::ProbeStats;
 use peerdesk_core::media::{DecodeWorker, MediaReceiver, MediaSender, SenderConfig, SenderStats};
 use peerdesk_core::path::segments::{Segment, SegmentRoute, Segmented, SegmentedConfig};
 use peerdesk_core::path::{
-    CrossSpec, CrossStats, Dir, DirConfig, Path, PathConfig, PathStats, RouteChange,
+    CrossOptions, CrossSpec, CrossStats, Dir, DirConfig, Path, PathConfig, PathStats, RouteChange,
 };
 pub use peerdesk_core::policy::ContentPolicy;
 use peerdesk_core::proto::{decode_datagram, encode_datagram, Channel, Header};
@@ -454,7 +457,38 @@ pub enum NetworkPlan {
     Segmented(Box<SegmentedPlan>),
 }
 
+/// 一种传播延迟可能取到的最小值（微秒）：固定的就是它，阶跃取所有值里最小的，周期性的取下限。
+fn min_delay_us(d: &peerdesk_core::path::Delay) -> u64 {
+    use peerdesk_core::path::Delay;
+    match d {
+        Delay::Fixed(us) => *us,
+        Delay::Steps { initial_us, steps } => {
+            steps.iter().map(|(_, us)| *us).fold(*initial_us, u64::min)
+        }
+        Delay::Periodic {
+            initial_us, low_us, ..
+        } => (*initial_us).min(*low_us),
+    }
+}
+
 impl NetworkPlan {
+    /// 画面方向（A → B）的基础单程（微秒）：各段（或各条链路）开始时固定传播延迟的最小值之和，不含排队、抖动、尖峰。
+    /// A3 的“卡顿”用它把物理延迟扣掉（`docs/research/Q-redesign/a3-plan.md` 第 15 节）。真机上不知道准确的值，
+    /// 按“最小往返 ÷ 2”估，和仿真对比时两边用同一把尺子。中途换路、切网络之后的延迟不算（按开始的那条路）。
+    #[must_use]
+    pub fn base_one_way_us(&self) -> u64 {
+        match self {
+            NetworkPlan::Layout1(links) => links.first().map_or(0, |(_, l)| l.delay_us),
+            NetworkPlan::Layout2(p) => min_delay_us(&p.start.forward.delay),
+            NetworkPlan::Segmented(p) => p
+                .start
+                .segments
+                .iter()
+                .map(|c| min_delay_us(&c.forward.delay))
+                .sum(),
+        }
+    }
+
     /// 随机数布局号（世界文件里的 `rng_layout`）。
     #[must_use]
     pub const fn layout(&self) -> u32 {
@@ -535,8 +569,34 @@ pub struct SegmentedPlan {
     pub steps: Vec<(u64, SegmentStep)>,
     /// 按计划的中断和换路（可以同时涉及几段，带新参数的在恢复时刻发一次“路径变了”）。
     pub routes: Vec<SegmentRoute>,
-    /// 交叉流量：挂在哪一段、哪个方向（正向是 A → B）的瓶颈上，什么源。
-    pub cross: Vec<(Segment, Dir, CrossSpec)>,
+    /// 交叉流量：挂在哪一段、哪个方向（正向是 A → B）的瓶颈上，什么源，带不带更像真实的几项。
+    pub cross: Vec<SegmentCross>,
+}
+
+/// 分段路径上的一条交叉流。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentCross {
+    /// 挂在哪一段。
+    pub segment: Segment,
+    /// 哪个方向（正向是 A → B）。
+    pub dir: Dir,
+    /// 什么源。
+    pub spec: CrossSpec,
+    /// 随机开始、确认抖动、额外往返（A3-1，见 [`CrossOptions`]）；默认都是 0，和以前一样。
+    pub opts: CrossOptions,
+}
+
+impl SegmentCross {
+    /// 不带额外几项的一条交叉流。
+    #[must_use]
+    pub fn new(segment: Segment, dir: Dir, spec: CrossSpec) -> Self {
+        Self {
+            segment,
+            dir,
+            spec,
+            opts: CrossOptions::default(),
+        }
+    }
 }
 
 /// 分段路径的一次立即换参数。
@@ -655,6 +715,9 @@ pub struct Outcome {
     pub first_received_us: Option<u64>,
     /// 这一对按 100 ms 一格的流量记录（RFC 8868 的指标用，见 [`flow::FlowLog`]）。**不进指纹**。
     pub flow: flow::FlowLog,
+    /// 每次画面变化到显示出来等了多久（微秒，按显示的先后；第一幅画面不算）。A3 的“卡顿”和“画面延迟”从它算
+    /// （`docs/research/Q-redesign/a3-plan.md` 第 15 节）。**不进指纹**。
+    pub waits_us: Vec<u64>,
 }
 
 /// 两秒一个窗口（对账时比每个窗口发了多少字节，见 `a1-plan.md` 第 4 节）。
@@ -2453,6 +2516,42 @@ mod tests {
         one.network = NetworkPlan::Layout1(vec![(0, Link::lan())]);
         assert!(!fingerprint_line(&one, &o).contains(" layout2 "));
         assert!(!fingerprint_line(&one, &o).contains(" enc-"));
+        // 每次显示的等待：超过 200 ms 的个数不多于冻结数（阶段结束时还在等的那一次只算进冻结）
+        assert!(!o.waits_us.is_empty());
+        let over = o.waits_us.iter().filter(|w| **w > FREEZE_US).count();
+        assert!(over <= usize::try_from(o.freezes).unwrap());
+        // 基础单程：布局 1 是第一条链路的延迟，布局 2 是正向延迟的最小值，分段是五段之和
+        assert_eq!(one.network.base_one_way_us(), Link::lan().delay_us);
+        let mut seg = homes::quiet();
+        assert_eq!(
+            NetworkPlan::Segmented(Box::new(seg.clone())).base_one_way_us(),
+            1_500 + 5_000 + 20_000 + 5_000 + 1_500
+        );
+        seg.start.segments[2].forward.delay = peerdesk_core::path::Delay::Steps {
+            initial_us: 30_000,
+            steps: vec![(Time(1), 10_000), (Time(2), 40_000)],
+        };
+        assert_eq!(
+            NetworkPlan::Segmented(Box::new(seg.clone())).base_one_way_us(),
+            1_500 + 5_000 + 10_000 + 5_000 + 1_500
+        );
+        seg.start.segments[2].forward.delay = peerdesk_core::path::Delay::Periodic {
+            initial_us: 30_000,
+            period_us: 1,
+            phase_us: 0,
+            low_us: 25_000,
+            high_us: 40_000,
+        };
+        assert_eq!(
+            NetworkPlan::Segmented(Box::new(seg)).base_one_way_us(),
+            1_500 + 5_000 + 25_000 + 5_000 + 1_500
+        );
+        if let NetworkPlan::Layout2(p) = &s.network {
+            assert_eq!(
+                s.network.base_one_way_us(),
+                min_delay_us(&p.start.forward.delay)
+            );
+        }
         one.encode_time = encode_time::EncodeTime::Openh264Office { median_us: 7_000 };
         assert!(fingerprint_line(&one, &o).contains(" enc-openh264-office/7000 "));
     }

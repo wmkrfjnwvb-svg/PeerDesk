@@ -18,7 +18,7 @@ use peerdesk_core::path::{
 };
 use peerdesk_core::time::Time;
 
-use crate::SegmentedPlan;
+use crate::{SegmentCross, SegmentedPlan};
 
 /// Wi-Fi 局域网一个方向。
 #[must_use]
@@ -104,7 +104,7 @@ pub fn quiet() -> SegmentedPlan {
 /// B 家有人看视频：从 `start` 起，B 出口下行上一阵一阵的 TCP 下载（每一阵 1 条连接取 2–3 MB，空闲时长指数分布、
 /// 均值 4 秒，大约是自适应码率的视频按块取流的样子）。码率和节奏是占位，A3 按真实视频网站取。
 pub fn b_watching_video(plan: &mut SegmentedPlan, start: Time) {
-    plan.cross.push((
+    plan.cross.push(SegmentCross::new(
         Segment::BEgress,
         Dir::Forward,
         CrossSpec::Bursts {
@@ -129,7 +129,7 @@ pub fn a_uploading(plan: &mut SegmentedPlan, start: Time, aqm: bool) {
             .bottleneck
             .aqm = Aqm::codel();
     }
-    plan.cross.push((
+    plan.cross.push(SegmentCross::new(
         Segment::AEgress,
         Dir::Forward,
         CrossSpec::Tcp {
@@ -152,9 +152,9 @@ mod tests {
         assert!(plan.cross.is_empty());
         b_watching_video(&mut plan, Time(1));
         a_uploading(&mut plan, Time(2), true);
-        assert_eq!(plan.cross[0].0, Segment::BEgress);
-        assert_eq!(plan.cross[1].0, Segment::AEgress);
-        assert!(plan.cross.iter().all(|(_, d, _)| *d == Dir::Forward));
+        assert_eq!(plan.cross[0].segment, Segment::BEgress);
+        assert_eq!(plan.cross[1].segment, Segment::AEgress);
+        assert!(plan.cross.iter().all(|c| c.dir == Dir::Forward));
         assert_eq!(
             plan.start.segment(Segment::AEgress).forward.bottleneck.aqm,
             Aqm::codel()
