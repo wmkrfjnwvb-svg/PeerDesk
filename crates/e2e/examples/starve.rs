@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 
-use peerdesk_e2e::encode_time::{EncodeTime, MAC_MEDIAN_US};
+use peerdesk_e2e::encode_time::{EncodeTime, MAC_MEDIAN_US, QSV_MEDIAN_US};
 use peerdesk_e2e::rfc8867::{cases, truncated};
 use peerdesk_e2e::{run_multi, Action, FeatureRow, Phase};
 
@@ -101,15 +101,19 @@ fn sweep(case: peerdesk_e2e::rfc8867::Case, t0: u64, t1: u64) {
         t1 / 1000
     );
     let mut base = truncated(case, t1 / 1000 + 1);
-    let enc = std::env::var_os("STARVE_ENC").is_some();
+    // STARVE_ENC=1 是 openh264 办公形状（中位 7 ms），STARVE_ENC=qsv 是 Windows QSV 真机形状（中位 17.1 ms）
+    let enc_kind = std::env::var("STARVE_ENC").ok();
+    let enc = enc_kind.is_some();
     let office = std::env::var_os("STARVE_OFFICE").is_some();
     let _ = writeln!(
         out,
         "编码耗时模型 {}，内容 {}",
-        if enc {
-            "openh264 办公形状、中位 7 ms"
-        } else {
+        if !enc {
             "按 0 算"
+        } else if enc_kind.as_deref() == Some("qsv") {
+            "Windows QSV 真机形状、中位 17.1 ms"
+        } else {
+            "openh264 办公形状、中位 7 ms"
         },
         if office {
             "办公（只在画面变了时编码，各路内容种子不同）"
@@ -133,8 +137,14 @@ fn sweep(case: peerdesk_e2e::rfc8867::Case, t0: u64, t1: u64) {
     }
     for (i, p) in base.multi.pairs.iter_mut().enumerate() {
         if enc {
-            p.scenario.encode_time = EncodeTime::Openh264Office {
-                median_us: MAC_MEDIAN_US,
+            p.scenario.encode_time = if enc_kind.as_deref() == Some("qsv") {
+                EncodeTime::QsvWindows {
+                    median_us: QSV_MEDIAN_US,
+                }
+            } else {
+                EncodeTime::Openh264Office {
+                    median_us: MAC_MEDIAN_US,
+                }
             };
         }
         if office {
