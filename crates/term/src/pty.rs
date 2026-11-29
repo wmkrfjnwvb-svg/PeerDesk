@@ -8,8 +8,8 @@
 //! - 退出码：被信号杀死时 portable-pty 的 `ExitStatus::signal()` 只有 `strsignal` 的文字，
 //!   由 [`crate::shell::signal_exit_code`] 认成 128 加信号号；认不出来时按它给的退出码（1）。
 //! - 关闭会话：Unix 先给整个进程组发 SIGHUP（交互式 shell 会把它转给后台作业），
-//!   再对前台进程组和 shell 自己的组发 SIGKILL，并按会话号（`pgrep -s`）找出后台作业一并杀掉，
-//!   所以 `sleep 100`、`cat`、`cmd &` 之类的子进程都会被清掉。没有 `pgrep` 时后台作业会留下。
+//!   再对前台进程组和 shell 自己的组发 SIGKILL，并找出后台作业一并杀掉（Linux 按会话号 `pgrep -s`，macOS 顺着父子关系用 `ps` 找），
+//!   所以 `sleep 100`、`cat`、`cmd &` 之类的子进程都会被清掉。没有 `pgrep`（Linux）或 `ps`（macOS）时后台作业会留下。
 //!   Windows 上关闭伪控制台会终止进程树。
 
 use std::io::{self, Read, Write};
@@ -164,18 +164,24 @@ impl Pty {
                 let _ = killpg(Pid::from_raw(g), Signal::SIGHUP);
                 let _ = killpg(Pid::from_raw(g), Signal::SIGKILL);
             }
-            // 后台作业（`cmd &`）在 shell 的会话里但不在前台进程组里：按会话号找出来逐个杀。
-            // shell 是会话首进程，会话号等于它的进程号（Linux 和 macOS 的 pgrep 都支持 `-s`）。
-            if let Some(sid) = self.child.process_id() {
-                let listed = std::process::Command::new("pgrep")
-                    .args(["-s", &sid.to_string()])
-                    .output();
-                if let Ok(out) = listed {
-                    for pid in String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .filter_map(|l| l.trim().parse::<i32>().ok())
-                        .filter(|p| *p > 1)
-                    {
+            // 后台作业（`cmd &`）在 shell 的会话里，但不在前台进程组里（交互式 shell 给每个作业单开一个组），
+            // 光靠 killpg 够不到，要单独找出来杀掉。
+            if let Some(sid) = self.child.process_id().and_then(|p| i32::try_from(p).ok()) {
+                // Linux：按会话号找（shell 是会话首进程，会话号等于它的进程号）。
+                // macOS：`pgrep -s` 在 BSD 的进程表里认不到会话号（进程表只有指向内核会话结构的指针，
+                // 没有会话号字段），找不到后台作业；改成顺着父子关系从 shell 往下找。
+                let jobs = if cfg!(target_os = "linux") {
+                    pgrep_session(sid)
+                } else {
+                    ps_descendants(sid)
+                };
+                let own = nix::unistd::getpgrp().as_raw();
+                for (pid, pgid) in jobs {
+                    // 作业自己的进程组一起杀（组里还有它的子进程）；绝不动我们自己的组。
+                    if pgid > 1 && pgid != own {
+                        let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+                    }
+                    if pid > 1 {
                         let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
                     }
                 }
@@ -184,6 +190,56 @@ impl Pty {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// 会话 `sid` 里的进程（进程号，进程组号：`pgrep` 不给组号，填 0）。Linux 用。
+#[cfg(unix)]
+fn pgrep_session(sid: i32) -> Vec<(i32, i32)> {
+    let listed = std::process::Command::new("pgrep")
+        .args(["-s", &sid.to_string()])
+        .output();
+    listed
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter_map(|l| l.trim().parse::<i32>().ok())
+                .map(|p| (p, 0))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `root` 的所有后代进程（进程号，进程组号），用 `ps -axo pid=,ppid=,pgid=` 的输出（Linux 和 macOS 都支持）。
+#[cfg(unix)]
+fn ps_descendants(root: i32) -> Vec<(i32, i32)> {
+    std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,pgid="])
+        .output()
+        .map(|out| descendants(&String::from_utf8_lossy(&out.stdout), root))
+        .unwrap_or_default()
+}
+
+/// 从 `ps` 的“进程号 父进程号 进程组号”三列里，找出 `root` 往下的所有后代（不含 `root` 自己）。
+#[cfg(unix)]
+fn descendants(table: &str, root: i32) -> Vec<(i32, i32)> {
+    let rows: Vec<(i32, i32, i32)> = table
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace().map(|w| w.parse::<i32>());
+            Some((f.next()?.ok()?, f.next()?.ok()?, f.next()?.ok()?))
+        })
+        .collect();
+    let mut found: Vec<(i32, i32)> = Vec::new();
+    let mut parents = vec![root];
+    while let Some(parent) = parents.pop() {
+        for (pid, ppid, pgid) in &rows {
+            if *ppid == parent && *pid != root && !found.iter().any(|(p, _)| p == pid) {
+                found.push((*pid, *pgid));
+                parents.push(*pid);
+            }
+        }
+    }
+    found
 }
 
 /// 用户数据库里当前用户的登录 shell 和家目录（Unix）。
@@ -230,4 +286,29 @@ pub fn default_shell_spec() -> ShellSpec {
         )
     };
     shell_spec(&shell, &inherited, os)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descendants_follow_parent_links_and_skip_the_root() {
+        let table = "  10 1 10\n 11 10 11\n 12 11 11\n 13 1 13\nbad line\n 14 12 14\n";
+        let mut got = descendants(table, 10);
+        got.sort_unstable();
+        assert_eq!(got, vec![(11, 11), (12, 11), (14, 14)]);
+        assert!(descendants(table, 99).is_empty());
+    }
+
+    #[test]
+    fn ps_finds_a_real_child_process() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let me = i32::try_from(std::process::id()).unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let found = ps_descendants(me);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(found.iter().any(|(p, _)| *p == pid), "{found:?}");
+    }
 }

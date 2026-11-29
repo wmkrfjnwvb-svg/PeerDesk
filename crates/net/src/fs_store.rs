@@ -629,13 +629,21 @@ mod tests {
         // （Windows 上建不出这样的文件，所以只在 Unix 上测。）
         #[cfg(unix)]
         {
-            use std::os::unix::ffi::OsStrExt;
             fs::write(root.join("proj/a:b.txt"), b"x").unwrap();
             // 名字里有换行：不能发，跳过并说明，其余照常
             fs::write(root.join("proj/bad\nname"), b"").unwrap();
-            // 名字不是 UTF-8：跳过并说明，不让整个扫描失败
-            let raw = std::ffi::OsStr::from_bytes(b"bad\xffname");
+            // 名字不是 UTF-8：跳过并说明，不让整个扫描失败。
+            // 只有 Linux 的文件系统允许这样的名字；macOS（APFS）建文件时就报 EILSEQ（Illegal byte sequence），
+            // 磁盘上根本不会有这样的文件，产品代码在 macOS 上永远看不到，所以只在 Linux 上测。
+            #[cfg(target_os = "linux")]
+            let raw = {
+                use std::os::unix::ffi::OsStrExt;
+                std::ffi::OsStr::from_bytes(b"bad\xffname")
+            };
+            #[cfg(target_os = "linux")]
             fs::write(root.join("proj").join(raw), b"").unwrap();
+            // 能建出来的非 UTF-8 名字数（Linux 为 1，其他系统为 0）
+            let non_utf8 = usize::from(cfg!(target_os = "linux"));
             // 符号链接不跟随，也要报告，不是悄悄丢掉
             std::os::unix::fs::symlink("/etc", root.join("proj/link")).unwrap();
             let scanned = scan_report(&root, "proj").unwrap();
@@ -647,7 +655,8 @@ mod tests {
                 .map(|s| (s.path.clone(), s.reason.clone()))
                 .collect();
             why.sort_by_key(|(p, _)| p.clone());
-            assert_eq!(why.len(), 3, "{why:?}");
+            assert_eq!(why.len(), 2 + non_utf8, "{why:?}");
+            #[cfg(target_os = "linux")]
             assert!(why.iter().any(|(p, r)| p.starts_with("proj/bad")
                 && p.contains('\u{fffd}')
                 && *r == SkipReason::NotUtf8));
@@ -671,6 +680,7 @@ mod tests {
             fs::remove_file(root.join("proj/link")).unwrap();
             fs::remove_file(root.join("proj/a:b.txt")).unwrap();
             fs::remove_file(root.join("proj/bad\nname")).unwrap();
+            #[cfg(target_os = "linux")]
             fs::remove_file(root.join("proj").join(raw)).unwrap();
         }
         // 各种原因的说明

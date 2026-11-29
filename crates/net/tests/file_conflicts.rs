@@ -58,6 +58,22 @@ fn put(path: &Path, bytes: &[u8], mtime: u64) {
         .unwrap();
 }
 
+/// 这个系统的文件系统能不能建出名字不是 UTF-8 的文件（能为 1，不能为 0）。
+/// 只有 Linux 可以；macOS 的 APFS 建文件时就报 EILSEQ（Illegal byte sequence），
+/// 磁盘上不会有这样的文件，产品代码在 macOS 上永远看不到这种名字，所以这部分只在 Linux 上测。
+const NON_UTF8: usize = if cfg!(target_os = "linux") { 1 } else { 0 };
+
+/// 在 `dir` 下建一个名字不是 UTF-8 的文件；不支持的系统上什么都不做（见 `NON_UTF8`）。
+#[cfg(target_os = "linux")]
+fn make_non_utf8(dir: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let raw = std::ffi::OsStr::from_bytes(b"bad\xffname.txt");
+    put(&dir.join(raw), b"raw", 1);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn make_non_utf8(_dir: &Path) {}
+
 fn read(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
@@ -738,13 +754,11 @@ async fn symlinks_in_the_receive_root_are_never_followed() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn sender_skips_names_it_cannot_send_and_reports_them() {
-    use std::os::unix::ffi::OsStrExt;
     let p = connected(NEW, NEW).await;
     let (local, remote) = (temp("skip-local"), temp("skip-remote"));
     put(&local.join("dir/good.txt"), b"good", 1);
     put(&local.join("dir/a:b.txt"), b"colon", 1);
-    let raw = std::ffi::OsStr::from_bytes(b"bad\xffname.txt");
-    put(&local.join("dir").join(raw), b"raw", 1);
+    make_non_utf8(&local.join("dir"));
     std::os::unix::fs::symlink("/etc", local.join("dir/link")).unwrap();
     let results = browse::upload(
         &p.ctrl,
@@ -769,10 +783,12 @@ async fn sender_skips_names_it_cannot_send_and_reports_them() {
         .iter()
         .filter(|r| r.outcome == Some(Outcome::NotSent))
         .collect();
-    assert_eq!(skipped.len(), 2, "{results:?}");
-    let utf8 = skipped.iter().find(|r| r.path.contains("bad")).unwrap();
-    assert!(utf8.note.as_deref().unwrap().contains("UTF-8"));
-    assert!(utf8.note.as_deref().unwrap().contains("改名后再传"));
+    assert_eq!(skipped.len(), 1 + NON_UTF8, "{results:?}");
+    if NON_UTF8 == 1 {
+        let utf8 = skipped.iter().find(|r| r.path.contains("bad")).unwrap();
+        assert!(utf8.note.as_deref().unwrap().contains("UTF-8"));
+        assert!(utf8.note.as_deref().unwrap().contains("改名后再传"));
+    }
     let link = skipped.iter().find(|r| r.path == "dir/link").unwrap();
     assert!(link.note.as_deref().unwrap().contains("符号链接"));
     assert!(!remote.join("dir/link").exists());
@@ -1051,14 +1067,12 @@ async fn cancel_while_the_conflict_dialog_is_open() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn downloads_report_what_the_host_skipped() {
-    use std::os::unix::ffi::OsStrExt;
     for host_new in [true, false] {
         let caps = if host_new { NEW } else { Caps(0) };
         let p = connected(caps, caps).await;
         let (remote, local) = (temp("hs-remote"), temp("hs-local"));
         put(&remote.join("d/good.txt"), b"good", 1);
-        let raw = std::ffi::OsStr::from_bytes(b"bad\xffname.txt");
-        put(&remote.join("d").join(raw), b"raw", 1);
+        make_non_utf8(&remote.join("d"));
         std::os::unix::fs::symlink("/etc", remote.join("d/link")).unwrap();
         let results = browse::download(
             &p.ctrl,
@@ -1075,10 +1089,12 @@ async fn downloads_report_what_the_host_skipped() {
             .filter(|r| r.outcome == Some(Outcome::NotSent))
             .collect();
         if host_new {
-            assert_eq!(skipped.len(), 2, "{results:?}");
-            let utf8 = skipped.iter().find(|r| r.path.contains("bad")).unwrap();
-            assert!(utf8.note.as_deref().unwrap().contains("UTF-8"));
-            assert!(utf8.note.as_deref().unwrap().contains("改名后再传"));
+            assert_eq!(skipped.len(), 1 + NON_UTF8, "{results:?}");
+            if NON_UTF8 == 1 {
+                let utf8 = skipped.iter().find(|r| r.path.contains("bad")).unwrap();
+                assert!(utf8.note.as_deref().unwrap().contains("UTF-8"));
+                assert!(utf8.note.as_deref().unwrap().contains("改名后再传"));
+            }
             let link = skipped.iter().find(|r| r.path == "d/link").unwrap();
             assert!(link.note.as_deref().unwrap().contains("符号链接"));
         } else {
