@@ -32,7 +32,7 @@ pub enum Access {
     WifiCable,
     /// Wi-Fi + DSL。
     WifiDsl,
-    /// 4G/5G（手机热点或固定无线接入）。
+    /// 蜂窝（手机热点或固定无线接入）。合成的这一档按 4G 的范围；5G 毫米波用 Lumos5G 的轨迹成员（a3-plan 第 19 节）。
     Cellular,
     /// Starlink。
     Starlink,

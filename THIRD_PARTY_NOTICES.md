@@ -289,6 +289,18 @@ SOFTWARE
 - **已修改**：只取三次测量（2025-04-11 15:16:16、04-15 18:56:16、04-20 18:46:16），下行、上行各一个文件；
   按 60 ms 一格取单向延迟的中位，没有包的格沿用上一格。
 
+## Lumos5G 1.0（仓库自带的 5G 毫米波下行吞吐）
+
+`docs/research/data/lumos5g/lumos5g-v1.0-no-location.csv.xz`（产品负责人下载、主会话去掉位置列）和由它转换的
+`crates/e2e/traces/lumos5g/*.csv`（`scripts/lumos5g-traces.py`）。
+
+- 来源：Arvind Narayanan、Eman Ramadan、Rishabh Mehta 等，“Lumos5G: Mapping and Predicting Commercial mmWave 5G Throughput”，
+  ACM IMC 2020（doi:10.1145/3419394.3423629），数据集 Lumos5G 1.0。
+- 许可：Creative Commons Attribution 4.0 International（CC BY 4.0，https://creativecommons.org/licenses/by/4.0/），原文见那个目录下的 `LICENSE`。
+- **已修改**：
+  - 去掉了位置列（latitude、longitude、compassDirection）；
+  - 转成仿真轨迹：步行、开车各取最长的 4 次测量（步行前 600 秒），只留每秒的下行吞吐和是否在 5G。
+
 ## cros-codecs、cros-libva（Linux 硬件编解码，编译进客户端）
 
 来源：https://github.com/chromeos/cros-codecs 、https://github.com/chromeos/cros-libva 。许可证 BSD-3-Clause，原文如下：

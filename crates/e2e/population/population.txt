@@ -40,3 +40,5 @@ cell relay-ocean a=wifi-cable b=wifi-cable public=relay-ocean tags=relay
 member ms       seeds=1
 member ucc      seeds=2 tags=core
 member starlink seeds=4
+# 5G 毫米波（Lumos5G，控制端在手机上；a3-plan 第 19 节）
+member lumos5g  seeds=2 tags=core

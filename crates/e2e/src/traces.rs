@@ -91,6 +91,42 @@ pub const UCC_4G: [(&str, &str); 10] = [
     ),
 ];
 
+/// Lumos5G 子集（名字，CSV）：毫米波 5G 的下行吞吐，步行、开车各四条（`scripts/lumos5g-traces.py`）。
+pub const LUMOS5G: [(&str, &str); 8] = [
+    (
+        "lumos5g-walking-1",
+        include_str!("../traces/lumos5g/lumos5g-walking-1.csv"),
+    ),
+    (
+        "lumos5g-walking-2",
+        include_str!("../traces/lumos5g/lumos5g-walking-2.csv"),
+    ),
+    (
+        "lumos5g-walking-3",
+        include_str!("../traces/lumos5g/lumos5g-walking-3.csv"),
+    ),
+    (
+        "lumos5g-walking-4",
+        include_str!("../traces/lumos5g/lumos5g-walking-4.csv"),
+    ),
+    (
+        "lumos5g-driving-1",
+        include_str!("../traces/lumos5g/lumos5g-driving-1.csv"),
+    ),
+    (
+        "lumos5g-driving-2",
+        include_str!("../traces/lumos5g/lumos5g-driving-2.csv"),
+    ),
+    (
+        "lumos5g-driving-3",
+        include_str!("../traces/lumos5g/lumos5g-driving-3.csv"),
+    ),
+    (
+        "lumos5g-driving-4",
+        include_str!("../traces/lumos5g/lumos5g-driving-4.csv"),
+    ),
+];
+
 /// Starlink 子集（名字，下行 CSV，上行 CSV）。
 pub const STARLINK: [(&str, &str, &str); 3] = [
     (
@@ -190,10 +226,23 @@ pub fn ucc_downlink(csv: &str) -> Vec<u64> {
 /// B 出口下行的容量换成这条轨迹（从第 `seed mod 长度` 秒开始，循环）。
 #[must_use]
 pub fn ucc_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
+    downlink_member(&ucc_downlink(csv), seed, duration_us)
+}
+
+/// Lumos5G 的一条放进世界：和 [`ucc_member`] 一样，控制端在 5G 毫米波上，B 出口下行的容量换成这条轨迹。
+/// 吞吐是 iPerf 连续下载的 TCP 吞吐，按容量的下界用；为 0 的秒（每条 3–14 秒）当断网（毫米波被遮挡）；
+/// 掉回 4G 的秒照样留着（a3-plan 第 19 节）。上行没有数据，仍是蜂窝类型的合成轨迹，可信度低。
+#[must_use]
+pub fn lumos_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
+    // 同 UCC 的三列（秒、下行 kbps、第三列），下行的取法一样
+    downlink_member(&ucc_downlink(csv), seed, duration_us)
+}
+
+/// 控制端在蜂窝上、B 出口下行的容量换成这条每秒的轨迹（比特每秒），从第 `seed mod 长度` 秒开始循环。
+fn downlink_member(dl: &[u64], seed: u64, duration_us: u64) -> SegmentedPlan {
     let mut t = NetType::both(Access::WifiCable, Public::Domestic);
     t.b = Access::Cellular;
     let (mut plan, _) = sample(&t, seed, duration_us);
-    let dl = ucc_downlink(csv);
     let n = u64::try_from(dl.len()).unwrap_or(0).max(1);
     let offset = usize::try_from(seed % n).unwrap_or(0);
     let segments: Vec<(u64, u64)> = dl
@@ -261,6 +310,16 @@ mod tests {
             let dl = ucc_downlink(csv);
             assert_eq!(dl.len(), 600, "{name}");
             assert!(dl.iter().sum::<u64>() > 0, "{name}");
+        }
+        for (name, csv) in LUMOS5G {
+            let dl = ucc_downlink(csv);
+            assert!((250..=600).contains(&dl.len()), "{name}");
+            // 毫米波：平均几百 Mbps
+            let mean = dl.iter().sum::<u64>() / u64::try_from(dl.len()).unwrap();
+            assert!(
+                (100_000_000..1_500_000_000).contains(&mean),
+                "{name} {mean}"
+            );
         }
         assert!(ms_rows("# x\n1,2\nbad,1,2\n").is_empty());
         for (name, dl, ul) in STARLINK {
@@ -359,6 +418,8 @@ mod tests {
         for (name, csv) in [UCC_4G[4], UCC_4G[9]] {
             go(name, ucc_member(csv, 1, 5_000_000));
         }
+        let (name, csv) = LUMOS5G[4];
+        go(name, lumos_member(csv, 1, 5_000_000));
         let (name, dl, ul) = STARLINK[0];
         go(name, starlink_member(dl, ul, 1, 5_000_000));
     }
