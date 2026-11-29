@@ -614,6 +614,9 @@ pub async fn serve_on(
             .await
         }
     };
+    // 这条流从这里起算接入者（写任务结束时计数减一）。要在发 `Opened` 之前加：控制端看到 `Opened`
+    // 时被控端的“对方正在用终端”必须已经亮了。会话不存在时随着返回撤销。
+    let attached = AttachedGuard::new(host);
     if let Some(shell) = opened {
         let opened = TermMsg::Opened {
             id,
@@ -641,8 +644,6 @@ pub async fn serve_on(
         let err = peerdesk_term::session::SessionError::NoSuchSession(id);
         return refuse(send, err.code(), &err.message()).await;
     };
-    // 演员拿着这条流的发送端期间，它就是当前接入者；写任务结束时计数减一。
-    let attached = AttachedGuard::new(host);
     // 写任务：演员发来的消息依次写进流；演员丢掉发送端（被顶掉、会话结束）就结束这条流。
     // 写失败说明对端已经走了，读那一头很快会发现并脱离，这里只管把队列排空。
     let writer = tokio::spawn(async move {

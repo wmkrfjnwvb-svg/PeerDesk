@@ -378,6 +378,15 @@ pub enum Effect {
     Done,
 }
 
+/// 快照之后的输出从哪个序号接着发。
+const fn snapshot_at(msg: &TermMsg) -> u64 {
+    if let TermMsg::Snapshot { at, .. } = msg {
+        *at
+    } else {
+        0
+    }
+}
+
 /// 接入者。
 #[derive(Debug)]
 struct Current {
@@ -470,13 +479,27 @@ impl Session {
                             .into(),
                     ));
                 }
-                let actions = self
+                let at = snapshot_at(&msg);
+                let mut actions = self
                     .cur
                     .as_mut()
                     .map(|c| c.viewer.snapshot_sent(now_ms, msg, gave_up_on_tail))
                     .unwrap_or_default();
+                if !gave_up_on_tail {
+                    self.snapshot_tail(now_ms, at, &mut actions);
+                }
                 self.run(now_ms, actions, out);
             }
+        }
+    }
+
+    /// 快照截在没结束的序列开头之前（`at` 比环形缓冲的结尾早）：这半截从环形缓冲里补发，
+    /// 控制端解析完和主机停在同一个状态。接入时、落后补快照时都要。
+    fn snapshot_tail(&mut self, now_ms: u64, at: u64, actions: &mut Vec<Action>) {
+        if let (Attach::Resume { chunks, from }, Some(cur)) =
+            (self.engine.attach(Some(at)), &mut self.cur)
+        {
+            actions.extend(cur.viewer.on_resume(now_ms, from, &chunks));
         }
     }
 
@@ -488,23 +511,14 @@ impl Session {
                 gave_up_on_tail,
             } => {
                 self.initial_wait = false;
-                let at = if let TermMsg::Snapshot { at, .. } = &msg {
-                    *at
-                } else {
-                    0
-                };
+                let at = snapshot_at(&msg);
                 let mut actions = self
                     .cur
                     .as_mut()
                     .map(|c| c.viewer.on_initial_snapshot(now_ms, msg, gave_up_on_tail))
                     .unwrap_or_default();
-                // 快照停在没结束的序列开头：这半截从环形缓冲里补发。
                 if !gave_up_on_tail {
-                    if let (Attach::Resume { chunks, from }, Some(cur)) =
-                        (self.engine.attach(Some(at)), &mut self.cur)
-                    {
-                        actions.extend(cur.viewer.on_resume(now_ms, from, &chunks));
-                    }
+                    self.snapshot_tail(now_ms, at, &mut actions);
                 }
                 self.run(now_ms, actions, out);
             }
@@ -632,7 +646,10 @@ impl Session {
             out.push(Effect::WritePty(replies));
         }
         out.push(Effect::TableOutput);
-        if let Some(cur) = &mut self.cur {
+        // 快照还在等（字节流停在超长序列中间）：等到的快照会包含这段输出，不单独发。单独发的话
+        // 它的序号在快照之前，确认到快照时不算排空，积压就一直减不下来。
+        let snapshot_pending = self.initial_wait || self.snapshot_wait.is_some();
+        if let (Some(cur), false) = (&mut self.cur, snapshot_pending) {
             let actions = cur.viewer.on_output(now_ms, &chunk);
             self.run(now_ms, actions, &mut out);
         }
@@ -1338,6 +1355,92 @@ mod tests {
         assert!(fx
             .iter()
             .any(|e| matches!(e, Effect::Log(l) if l.contains("超过 64 KB"))));
+    }
+
+    #[test]
+    fn catch_up_snapshot_in_the_middle_of_a_sequence_also_sends_its_start() {
+        // 落后补快照时字节流停在一个序列中间（比如 Ctrl+C 让 tty 丢掉了输出的后半截，接着 shell 的
+        // 回话接在半截序列后面）：快照截在序列开头之前，这半截要从环形缓冲里补发，和接入时一样。
+        // 不补的话控制端少了序列开头，后面的字节被当成文字印出来，和主机对不上。
+        let mut s = session();
+        let mut ctl = Controller::new();
+        let apply = |ctl: &mut Controller, fx: &[Effect]| {
+            for m in sent(fx) {
+                ctl.apply(&m);
+            }
+        };
+        apply(&mut ctl, &attach(&mut s, 0, 1, Some(0)));
+        for i in 0..8 {
+            apply(&mut ctl, &s.pty_output(i, &vec![b'y'; 60_000]));
+        }
+        apply(&mut ctl, &s.pty_output(9, b"\r\nhello \x1b[1;3"));
+        let fx = s.ack(20, 1, ctl.next);
+        let msgs = sent(&fx);
+        let at = msgs
+            .iter()
+            .find_map(|m| {
+                if let TermMsg::Snapshot { at, .. } = m {
+                    Some(*at)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(at, s.engine().end() - 5, "快照截在序列开头之前");
+        apply(&mut ctl, &fx);
+        assert_eq!(ctl.next, s.engine().end(), "半截序列补发了");
+        apply(&mut ctl, &s.pty_output(30, b"1mred\r\n"));
+        assert!(diff(&mut ctl.emu, s.engine.emu_mut()).is_none());
+    }
+
+    /// 控制端确认到收到的最远处（快照的 `at`，或者输出的结尾）。
+    fn end_of(msgs: &[TermMsg]) -> u64 {
+        msgs.iter()
+            .map(|m| {
+                if let TermMsg::Snapshot { at, .. } = m {
+                    *at
+                } else if let TermMsg::Output { at, bytes } = m {
+                    at + u64::try_from(bytes.len()).unwrap()
+                } else {
+                    0
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn output_while_a_snapshot_waits_is_left_to_the_snapshot_and_the_backlog_drains() {
+        // 快照在等超长序列结束时来的输出：快照会包含它，不单独发。单独发的话它的序号在快照之前，
+        // 确认到快照时不算排空，积压一直减不下来，之后每次都更早“落后”，积压超过上限就再也出不来，
+        // 30 秒后流被判停滞。接入时、落后补快照时都一样。
+        let check = |s: &mut Session, mut got: Vec<TermMsg>| {
+            assert!(got.is_empty(), "要等序列结束");
+            // 等的时候序列结束了，后面又有输出。
+            let fx = s.pty_output(30, b"\x07after\r\n");
+            assert!(sent(&fx).is_empty(), "快照还没发，输出交给快照");
+            got.extend(sent(&s.tick(80, false, None)));
+            assert!(got.iter().any(|m| matches!(m, TermMsg::Snapshot { .. })));
+            s.ack(90, 1, end_of(&got));
+            let flow = s.cur.as_mut().unwrap().viewer.flow();
+            assert_eq!(flow.queued(), 0, "全部确认了，积压应该清零");
+            assert_eq!(flow.state(), State::Normal);
+        };
+        let mut s = session();
+        s.pty_output(0, b"ok\r\n\x1b]52;c;");
+        s.pty_output(1, &vec![b'A'; 70_000]);
+        let got = sent(&attach(&mut s, 10, 1, None));
+        check(&mut s, got);
+        let mut s = session();
+        attach(&mut s, 0, 1, Some(0));
+        for i in 0..8 {
+            s.pty_output(i, &vec![b'y'; 60_000]);
+        }
+        s.pty_output(9, b"\x1b]52;c;");
+        s.pty_output(10, &vec![b'A'; 70_000]);
+        let end = s.engine().end();
+        let got = sent(&s.ack(20, 1, end));
+        check(&mut s, got);
     }
 
     #[test]
