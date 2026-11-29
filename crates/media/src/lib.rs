@@ -27,6 +27,7 @@ pub mod fitted_v2;
 #[cfg(target_os = "linux")]
 pub mod gpu;
 pub mod qp;
+pub mod slice_qp;
 #[cfg(feature = "soft")]
 pub mod soft;
 pub mod stall;
@@ -576,6 +577,40 @@ pub fn open_system_hardware(
         let _ = (width, height, fps, bps);
         Err("这个系统还没接硬件编码".into())
     }
+}
+
+/// Windows 自带的**软件** H.264 编码器 MFT，接成 [`HardwareOpener`] 的样子。**只给测量用，产品不用它**
+/// （产品的软件编码是 OpenH264）：没有显卡的机器（CI）上用它量 Media Foundation 的 `ICodecAPI` 属性，
+/// 见 `docs/research/H-hw-encoder-quality.md`。
+///
+/// # Errors
+/// 系统里没有这个 MFT，或者打不开。
+#[cfg(windows)]
+pub fn open_software_mft(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bps: u64,
+) -> Result<Box<dyn HardwareEncoder>, String> {
+    Ok(Box::new(mf::MfEncoder::open_software(
+        width, height, fps, bps,
+    )?))
+}
+
+/// 本机的 Media Foundation H.264 编码器认哪些画质、码控属性（硬件的和系统自带软件的各一段），测量用。
+#[cfg(windows)]
+#[must_use]
+pub fn mf_codec_api_report(width: u32, height: u32) -> Vec<String> {
+    let mut lines = Vec::new();
+    match mf::MfEncoder::open(width, height, 30, 4_000_000) {
+        Ok(enc) => lines.extend(enc.codec_api_report()),
+        Err(why) => lines.push(format!("没有可用的硬件编码器：{why}")),
+    }
+    match mf::MfEncoder::open_software(width, height, 30, 4_000_000) {
+        Ok(enc) => lines.extend(enc.codec_api_report()),
+        Err(why) => lines.push(format!("没有可用的软件编码器 MFT：{why}")),
+    }
+    lines
 }
 
 /// H.264 编码器（OpenH264）。

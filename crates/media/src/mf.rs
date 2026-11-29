@@ -35,17 +35,21 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFact
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, eAVScenarioInfo_DisplayRemoting,
     CODECAPI_AVDecVideoAcceleration_H264, CODECAPI_AVEncCommonBufferSize,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, CODECAPI_AVScenarioInfo,
-    ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
-    METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint,
-    MFSampleExtension_Discontinuity, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    CODECAPI_AVEncVideoContentType, CODECAPI_AVEncVideoEncodeFrameTypeQP,
+    CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoForceKeyFrame,
+    CODECAPI_AVEncVideoLTRBufferControl, CODECAPI_AVEncVideoMarkLTRFrame, CODECAPI_AVEncVideoMaxQP,
+    CODECAPI_AVEncVideoMinQP, CODECAPI_AVEncVideoUseLTRFrame, CODECAPI_AVLowLatencyMode,
+    CODECAPI_AVScenarioInfo, ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFMediaType,
+    IMFSample, IMFTransform, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+    MFSampleExtension_CleanPoint, MFSampleExtension_Discontinuity, MFStartup, MFTEnumEx,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
@@ -70,6 +74,19 @@ const STALL: Duration = Duration::from_secs(2);
 const OUTPUT_WAIT: Duration = Duration::from_millis(20);
 /// 排空最多等这么久。
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
+
+/// 属性值写成文字（数、布尔；别的类型写不出就说明）。
+fn variant_text(v: &VARIANT) -> String {
+    if let Ok(n) = u64::try_from(v) {
+        format!("{n}（0x{n:x}）")
+    } else if let Ok(b) = bool::try_from(v) {
+        b.to_string()
+    } else if let Ok(n) = i64::try_from(v) {
+        n.to_string()
+    } else {
+        "（不是数）".to_owned()
+    }
+}
 
 fn err(what: &str, e: &windows::core::Error) -> String {
     format!("{what}：{e}")
@@ -166,7 +183,8 @@ fn adapter_by_luid(luid: u64) -> Option<IDXGIAdapter> {
 pub struct MfEncoder {
     activate: IMFActivate,
     transform: IMFTransform,
-    events: IMFMediaEventGenerator,
+    /// 异步 MFT（硬件编码器）的事件接口；同步 MFT（微软的软件编码器，只给测量用）没有。
+    events: Option<IMFMediaEventGenerator>,
     codec: Option<ICodecAPI>,
     name: String,
     fps: u32,
@@ -238,6 +256,59 @@ fn media_type(
 impl MfEncoder {
     /// 找一个硬件 H.264 编码器并按 `width`×`height`、`fps`、`bps` 打开。没有硬件编码器时返回原因。
     pub fn open(width: u32, height: u32, fps: u32, bps: u64) -> Result<Self, String> {
+        let found = Self::enumerate(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)?;
+        let mut reasons = Vec::new();
+        for activate in found {
+            // 先给 D3D11 设备试，不行再不给设备试（同一个激活对象要先关掉才能重新激活）
+            for with_d3d in [true, false] {
+                match Self::open_one(&activate, width, height, fps, bps, with_d3d, false)
+                    .and_then(Self::self_test)
+                {
+                    Ok(enc) => return Ok(enc),
+                    Err(why) => reasons.push(why),
+                }
+                // SAFETY: 释放这次激活出来的对象，下一次重新激活。
+                let _ = unsafe { activate.ShutdownObject() };
+            }
+        }
+        if reasons.is_empty() {
+            Err("系统里没有硬件 H.264 编码器（显卡驱动不支持或没装）".into())
+        } else {
+            Err(format!("硬件编码器都打不开：{}", reasons.join("；")))
+        }
+    }
+
+    /// 打开系统自带的**软件** H.264 编码器 MFT（同步 MFT，微软的 `H264 Encoder MFT`）。**只给测量用，产品不用它**
+    /// （产品的软件编码是 OpenH264）：GitHub 的 Windows 机器没有显卡，硬件 MFT 一个也没有，但这个软件 MFT 走的是
+    /// 同一套 `ICodecAPI` 属性，能在 CI 上量“属性设不设得上、运行中改码率起不起作用”。它的码控不是 Quick Sync 的码控，
+    /// 量出来的画质数字不能代替真机。
+    ///
+    /// # Errors
+    /// 系统里没有（Windows N 版没装媒体功能包），或者打不开。
+    pub fn open_software(width: u32, height: u32, fps: u32, bps: u64) -> Result<Self, String> {
+        let found = Self::enumerate(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER)?;
+        let mut reasons = Vec::new();
+        for activate in found {
+            match Self::open_one(&activate, width, height, fps, bps, false, true)
+                .and_then(Self::self_test)
+            {
+                Ok(enc) => return Ok(enc),
+                Err(why) => reasons.push(why),
+            }
+            // SAFETY: 释放这次激活出来的对象。
+            let _ = unsafe { activate.ShutdownObject() };
+        }
+        if reasons.is_empty() {
+            Err("系统里没有软件 H.264 编码器 MFT".into())
+        } else {
+            Err(format!("软件编码器 MFT 都打不开：{}", reasons.join("；")))
+        }
+    }
+
+    /// 按 `flags` 枚举 NV12 → H.264 的编码器 MFT。
+    fn enumerate(
+        flags: windows::Win32::Media::MediaFoundation::MFT_ENUM_FLAG,
+    ) -> Result<Vec<IMFActivate>, String> {
         // SAFETY: 按多线程套间初始化 COM；已经初始化过（同一种或另一种）时返回的错误可以忽略。
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         startup()?;
@@ -255,7 +326,7 @@ impl MfEncoder {
         unsafe {
             MFTEnumEx(
                 MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                flags,
                 Some(&input),
                 Some(&output),
                 &mut list,
@@ -274,25 +345,7 @@ impl MfEncoder {
             // SAFETY: 数组本身由 MFTEnumEx 用 CoTaskMemAlloc 分配，元素已经取走。
             unsafe { CoTaskMemFree(Some(list.cast())) };
         }
-        let mut reasons = Vec::new();
-        for activate in found {
-            // 先给 D3D11 设备试，不行再不给设备试（同一个激活对象要先关掉才能重新激活）
-            for with_d3d in [true, false] {
-                match Self::open_one(&activate, width, height, fps, bps, with_d3d)
-                    .and_then(Self::self_test)
-                {
-                    Ok(enc) => return Ok(enc),
-                    Err(why) => reasons.push(why),
-                }
-                // SAFETY: 释放这次激活出来的对象，下一次重新激活。
-                let _ = unsafe { activate.ShutdownObject() };
-            }
-        }
-        if reasons.is_empty() {
-            Err("系统里没有硬件 H.264 编码器（显卡驱动不支持或没装）".into())
-        } else {
-            Err(format!("硬件编码器都打不开：{}", reasons.join("；")))
-        }
+        Ok(found)
     }
 
     /// 编一帧黑画面试试：有的编码器打开时不报错，第一帧才失败（例如给了设备却不收内存里的画面）。
@@ -325,6 +378,7 @@ impl MfEncoder {
         fps: u32,
         bps: u64,
         with_d3d: bool,
+        sync: bool,
     ) -> Result<Self, String> {
         // SAFETY: 以下都是对刚创建的 COM 对象的方法调用，参数是本地值。
         unsafe {
@@ -367,8 +421,12 @@ impl MfEncoder {
             } else {
                 name
             };
-            let events: IMFMediaEventGenerator =
-                transform.cast().map_err(|e| err("事件接口", &e))?;
+            // 同步 MFT 没有事件：交一帧、取一帧（见 encode_sync）
+            let events: Option<IMFMediaEventGenerator> = if sync {
+                None
+            } else {
+                Some(transform.cast().map_err(|e| err("事件接口", &e))?)
+            };
             let codec: Option<ICodecAPI> = transform.cast().ok();
             if let Some(c) = &codec {
                 let _ = c.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
@@ -443,6 +501,74 @@ impl MfEncoder {
                 _d3d: d3d,
             })
         }
+    }
+
+    /// 这个编码器认哪些画质、码控的 `ICodecAPI` 属性：每个属性一行（支持不支持、运行中能不能改、现在的值、取值范围）。
+    /// 测量用（见 `docs/research/H-hw-encoder-quality.md`）：微软的文档只说“认证的硬件编码器可以选择支持”，
+    /// 具体到某个厂商的驱动要问它自己。
+    #[must_use]
+    pub fn codec_api_report(&self) -> Vec<String> {
+        let Some(c) = &self.codec else {
+            return vec![format!("{}：没有 ICodecAPI 接口", self.name)];
+        };
+        let props: [(&str, windows::core::GUID); 17] = [
+            (
+                "AVEncCommonRateControlMode",
+                CODECAPI_AVEncCommonRateControlMode,
+            ),
+            ("AVEncCommonMeanBitRate", CODECAPI_AVEncCommonMeanBitRate),
+            ("AVEncCommonMaxBitRate", CODECAPI_AVEncCommonMaxBitRate),
+            ("AVEncCommonBufferSize", CODECAPI_AVEncCommonBufferSize),
+            ("AVEncCommonQuality", CODECAPI_AVEncCommonQuality),
+            (
+                "AVEncCommonQualityVsSpeed",
+                CODECAPI_AVEncCommonQualityVsSpeed,
+            ),
+            ("AVEncVideoEncodeQP", CODECAPI_AVEncVideoEncodeQP),
+            (
+                "AVEncVideoEncodeFrameTypeQP",
+                CODECAPI_AVEncVideoEncodeFrameTypeQP,
+            ),
+            ("AVEncVideoMinQP", CODECAPI_AVEncVideoMinQP),
+            ("AVEncVideoMaxQP", CODECAPI_AVEncVideoMaxQP),
+            (
+                "AVEncVideoLTRBufferControl",
+                CODECAPI_AVEncVideoLTRBufferControl,
+            ),
+            ("AVEncVideoMarkLTRFrame", CODECAPI_AVEncVideoMarkLTRFrame),
+            ("AVEncVideoUseLTRFrame", CODECAPI_AVEncVideoUseLTRFrame),
+            ("AVEncVideoContentType", CODECAPI_AVEncVideoContentType),
+            ("AVEncVideoForceKeyFrame", CODECAPI_AVEncVideoForceKeyFrame),
+            ("AVScenarioInfo", CODECAPI_AVScenarioInfo),
+            ("AVLowLatencyMode", CODECAPI_AVLowLatencyMode),
+        ];
+        let mut lines = vec![format!("{} 的 ICodecAPI 属性：", self.name)];
+        for (name, guid) in props {
+            // SAFETY: 接口有效，GUID 是常量；输出参数指向本地变量。
+            let line = unsafe {
+                if c.IsSupported(&guid).is_err() {
+                    format!("  {name}：不支持")
+                } else {
+                    let dynamic = if c.IsModifiable(&guid).is_ok() {
+                        "运行中可改"
+                    } else {
+                        "运行中不可改"
+                    };
+                    let value = c
+                        .GetValue(&guid)
+                        .map_or_else(|e| format!("读不出（{e}）"), |v| variant_text(&v));
+                    let (mut lo, mut hi, mut step) =
+                        (VARIANT::default(), VARIANT::default(), VARIANT::default());
+                    let range = match c.GetParameterRange(&guid, &mut lo, &mut hi, &mut step) {
+                        Ok(()) => format!("，范围 {}–{}", variant_text(&lo), variant_text(&hi)),
+                        Err(_) => String::new(),
+                    };
+                    format!("  {name}：支持，{dynamic}，现在 {value}{range}")
+                }
+            };
+            lines.push(line);
+        }
+        lines
     }
 
     /// 编码器名称（日志用）。
@@ -591,16 +717,24 @@ impl MfEncoder {
                 }
                 Ok(None)
             }
+            // 同步 MFT：没有更多输出了（异步 MFT 只在收到 HaveOutput 之后才来取，不会走到这里，照旧算出错）
+            Err(e) if self.events.is_none() && e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                Ok(None)
+            }
             Err(e) => Err(err("取编码结果", &e)),
         }
     }
 
     /// 收下编码器发来的所有事件（不等）：要输入就记下，有输出就取出来排队。返回是否排空了（DrainComplete）。
     fn pump(&mut self) -> Result<bool, String> {
+        // 同步 MFT 没有事件
+        let Some(events) = self.events.clone() else {
+            return Ok(false);
+        };
         let mut drained = false;
         loop {
             // SAFETY: 不等待地取事件；没有事件时返回 MF_E_NO_EVENTS_AVAILABLE。
-            let kind = match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+            let kind = match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                 // SAFETY: 事件对象有效。
                 Ok(event) => unsafe { event.GetType() }.map_err(|e| err("事件类型", &e))?,
                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(drained),
@@ -682,6 +816,9 @@ impl MfEncoder {
             }
         }
         self.rejected = false;
+        if self.events.is_none() {
+            return self.encode_sync(nv12);
+        }
         // 从现在开始等它：之前画面静止、没人交帧的那段时间不算“没有进展”
         self.stall.asked(Instant::now());
         // 等编码器要输入（第一帧硬件要初始化，给长一点）；还在排空时先等排空完成
@@ -706,6 +843,34 @@ impl MfEncoder {
         Ok(self.ready.pop_front())
     }
 
+    /// 同步 MFT（软件编码器，只给测量用）：交一帧，把它已经编好的都取出来。
+    fn encode_sync(&mut self, nv12: &[u8]) -> Result<Option<(Vec<u8>, bool)>, String> {
+        let sample = self.input_sample(nv12)?;
+        // SAFETY: 样本有效。
+        match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+            Ok(()) => {}
+            Err(e) if e.code() == MF_E_NOTACCEPTING => self.rejected = true,
+            Err(e) => return Err(err("送入画面", &e)),
+        }
+        self.take_sync_outputs()?;
+        Ok(self.ready.pop_front())
+    }
+
+    /// 同步 MFT：取到没有为止。输出格式变了的那一次没有帧（见 [`Self::output`]），所以空的要连着两次才算取完。
+    fn take_sync_outputs(&mut self) -> Result<(), String> {
+        let mut empty = 0;
+        while empty < 2 {
+            match self.output()? {
+                Some(frame) => {
+                    self.ready.push_back(frame);
+                    empty = 0;
+                }
+                None => empty += 1,
+            }
+        }
+        Ok(())
+    }
+
     /// 取走一个编好的帧（不等）。
     pub fn poll(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
         let _ = self.pump()?;
@@ -717,6 +882,9 @@ impl MfEncoder {
         // SAFETY: 对象有效。
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
             .map_err(|e| err("排空", &e))?;
+        if self.events.is_none() {
+            return self.take_sync_outputs();
+        }
         self.draining = true;
         let started = Instant::now();
         while started.elapsed() < DRAIN_WAIT {

@@ -75,6 +75,13 @@ jobs:
         run: |
           cargo test -p peerdesk-media --lib keyframe -- --nocapture --test-threads 1 2>&1 \
             | grep -E "VideoToolbox|Media Foundation|没有硬件编码器|打不开" | tee -a "$GITHUB_STEP_SUMMARY" || true
+      # 真编码器的画质测量（docs/research/H-hw-encoder-quality.md）：会话开头、停下后补清晰、连续滚动三个场景的逐帧字节数、QP、PSNR。
+      # 现在只量不判（门槛等修法定了再加）；按真实时间跑，每个后端约 1 分钟。
+      - name: Hardware encoder quality
+        shell: bash
+        run: |
+          cargo test --release -p peerdesk-e2e --test hw_quality -- --ignored --nocapture 2>&1 \
+            | grep -v -E "^(running|test |$)|Compiling|Finished|Running" | tee -a "$GITHUB_STEP_SUMMARY" || true
       - run: cargo build --release -p peerdesk -p peerdesk-server
       - name: Smoke test the binaries
         shell: bash
