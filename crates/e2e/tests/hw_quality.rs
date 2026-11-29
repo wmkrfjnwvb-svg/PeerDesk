@@ -18,6 +18,8 @@
 //! 算“控制端这一刻看到的画面”和“被控端这一刻的画面”之间的亮度 PSNR：整幅的，和只算边缘像素的（文字就是边缘，糊了先坏在这里）。
 //! 异步的硬件编码器出帧晚一帧，画面在变的时候会吃一点亏；画面停下之后的数字不受影响。
 //!
+//! Windows 上还有一个测量：采集交来的显卡画面在显卡上拷给编码器、和读回内存再交，两条路的耗时和画质（`hw_quality/texture.rs`）。
+//!
 //! 运行：`cargo test --release -p peerdesk-e2e --test hw_quality -- --ignored --nocapture`。
 //! `PEERDESK_HWQ_SIZE=1280x720` 换尺寸；`PEERDESK_HWQ_CSV=目录` 另写逐帧表。
 #![allow(
@@ -398,16 +400,26 @@ fn measure(
     (text, name)
 }
 
-#[test]
-#[ignore = "测量用，要按真实时间跑约 1 分钟一个后端：cargo test --release -p peerdesk-e2e --test hw_quality -- --ignored --nocapture"]
-fn hardware_encoder_quality() {
-    let size = std::env::var("PEERDESK_HWQ_SIZE")
+/// 画面尺寸：`PEERDESK_HWQ_SIZE=宽x高`，默认 2240×1400（用户那台机器的尺寸）。
+fn size_from_env() -> (u16, u16) {
+    std::env::var("PEERDESK_HWQ_SIZE")
         .ok()
         .and_then(|s| {
             let (w, h) = s.split_once('x')?;
             Some((w.parse().ok()?, h.parse().ok()?))
         })
-        .unwrap_or((2240u16, 1400u16));
+        .unwrap_or((2240u16, 1400u16))
+}
+
+/// 显卡画面交给 Media Foundation 编码器的两条路（显卡上拷、读回内存）对比，见 `hw_quality/texture.rs`。
+#[cfg(windows)]
+#[path = "hw_quality/texture.rs"]
+mod texture;
+
+#[test]
+#[ignore = "测量用，要按真实时间跑约 1 分钟一个后端：cargo test --release -p peerdesk-e2e --test hw_quality -- --ignored --nocapture"]
+fn hardware_encoder_quality() {
+    let size = size_from_env();
     let csv = std::env::var_os("PEERDESK_HWQ_CSV").map(std::path::PathBuf::from);
     println!("# 真编码器的画质测量：{}×{}，{FPS} 帧", size.0, size.1);
     #[cfg(windows)]
