@@ -18,7 +18,8 @@
 //! 算“控制端这一刻看到的画面”和“被控端这一刻的画面”之间的亮度 PSNR：整幅的，和只算边缘像素的（文字就是边缘，糊了先坏在这里）。
 //! 异步的硬件编码器出帧晚一帧，画面在变的时候会吃一点亏；画面停下之后的数字不受影响。
 //!
-//! Windows 上还有一个测量：采集交来的显卡画面在显卡上拷给编码器、和读回内存再交，两条路的耗时和画质（`hw_quality/texture.rs`）。
+//! Windows 上还有两个测量：采集交来的显卡画面在显卡上拷给编码器、和读回内存再交，两条路的耗时和画质（`hw_quality/texture.rs`）；
+//! Media Foundation 编码器交进去的一帧多久、晚几帧才交出来（`hw_quality/latency.rs`，上面“晚一帧”的说法要靠它量实）。
 //!
 //! 运行：`cargo test --release -p peerdesk-e2e --test hw_quality -- --ignored --nocapture`。
 //! `PEERDESK_HWQ_SIZE=1280x720` 换尺寸；`PEERDESK_HWQ_CSV=目录` 另写逐帧表。
@@ -415,6 +416,11 @@ fn size_from_env() -> (u16, u16) {
 #[cfg(windows)]
 #[path = "hw_quality/texture.rs"]
 mod texture;
+
+/// Media Foundation 编码器交进去的一帧多久、晚几帧才交出来，见 `hw_quality/latency.rs`。
+#[cfg(windows)]
+#[path = "hw_quality/latency.rs"]
+mod latency;
 
 #[test]
 #[ignore = "测量用，要按真实时间跑约 1 分钟一个后端：cargo test --release -p peerdesk-e2e --test hw_quality -- --ignored --nocapture"]
