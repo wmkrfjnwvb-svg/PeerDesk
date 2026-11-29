@@ -140,12 +140,15 @@ impl ContentDesc {
 pub enum GpuHandle {
     /// macOS：`CVPixelBufferRef`（像素格式 `420v`）。
     CvPixelBuffer(*const c_void),
-    /// Windows：`ID3D11Texture2D*`（NV12）和它所在显卡的 LUID（硬件编码器要在同一块显卡上）。
+    /// Windows：`ID3D11Texture2D*`（NV12）、它所在显卡的 LUID，和给别的 D3D11 设备打开它用的共享句柄。
     D3d11Texture {
-        /// 纹理。
+        /// 纹理（在采集的 D3D11 设备上）。
         texture: *const c_void,
-        /// 显卡的 LUID（高 32 位 + 低 32 位）。
+        /// 显卡的 LUID（高 32 位 + 低 32 位；0 表示不知道）。硬件编码器要在同一块显卡上才能打开这张纹理。
         adapter_luid: u64,
+        /// 共享句柄（NT 句柄，`IDXGIResource1::CreateSharedHandle` 建的）。纹理带键控互斥锁（`IDXGIKeyedMutex`，键 0）：
+        /// 别的设备用 `ID3D11Device1::OpenSharedResource1` 打开，**拿到锁才能读**。建不了共享纹理时为空，只能读回。
+        shared: *const c_void,
     },
     /// 没有系统句柄（测试用的假画面）：只能读回内存。
     None,
