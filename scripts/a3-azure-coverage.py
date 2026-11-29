@@ -44,11 +44,17 @@ OURS = {
 }
 
 
-def run(args):
-    r = subprocess.run([sys.executable, "-I", str(HERE / "fetch-ms-azure.py"), *args], capture_output=True, text=True)
-    if r.returncode != 0:
-        raise SystemExit(f"fetch-ms-azure.py {' '.join(args)} 失败：{r.stderr.strip() or r.stdout.strip()}")
-    return r.stdout
+def run(args, tries=4):
+    """调 fetch-ms-azure.py；网络断了（代理重置连接）按 5、10、20 秒退避重试，最后一次还失败就报原因。"""
+    import time
+
+    for i in range(tries):
+        r = subprocess.run([sys.executable, "-I", str(HERE / "fetch-ms-azure.py"), *args], capture_output=True, text=True)
+        if r.returncode == 0:
+            return r.stdout
+        if i + 1 < tries:
+            time.sleep(5 * 2**i)
+    raise SystemExit(f"fetch-ms-azure.py {' '.join(args)} 失败（重试 {tries} 次）：{r.stderr.strip() or r.stdout.strip()}")
 
 
 def fetch(dataset, per_chunk):
