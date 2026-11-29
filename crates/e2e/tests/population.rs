@@ -31,7 +31,9 @@ fn every_cell_of_the_population_runs() {
         "ms-02560",
         "ms-09235",
         "ucc4g-car-3",
-        "ucc4g-train-3",
+        // 火车 3 波动最大，但 600 秒里 296 秒吞吐是 0，种子 0 的 10 秒正好全在断网里：没有画面是对的，冒烟分不出它和坏了的世界，
+        // 所以冒烟用第二的火车 4；火车 3 在本地的总体里跑
+        "ucc4g-train-4",
         "starlink-2025-04-11-15-16-16",
         "5gophers-walking",
     ];
