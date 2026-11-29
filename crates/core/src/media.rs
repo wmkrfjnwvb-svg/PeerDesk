@@ -2021,7 +2021,7 @@ impl MediaSender {
             Some(encoder) => encoder.on_feedback(feedback.floor, feedback.delivered),
             None => self.notes.1 = Some((feedback.floor, feedback.delivered)),
         }
-        while let Some((id, _, bytes)) = self.unacked.front().copied() {
+        while let Some((id, frame_sent, bytes)) = self.unacked.front().copied() {
             if id > feedback.floor {
                 break;
             }
@@ -2030,6 +2030,10 @@ impl MediaSender {
             let delivered = age < 32 && feedback.delivered >> age & 1 == 1;
             if !delivered {
                 self.lost(id);
+            }
+            let is_key = self.key_sent.is_some_and(|(key, _)| key == id);
+            if delivered && !is_key {
+                self.scale.on_frame_delivered(bytes, now.since(frame_sent));
             }
             // 关键帧送到了：从发出到确认用了多久，是这条链路真实速度的直接测量（见 crate::scale）
             if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == id) {

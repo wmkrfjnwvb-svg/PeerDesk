@@ -104,6 +104,19 @@ impl ScalePolicy {
         }
     }
 
+    /// 一个普通帧送到了：`bytes` 字节、从发出到确认用了 `took_us`。不比最近的关键帧小的帧和关键帧是同一种测量
+    /// （大帧从发出到确认，含往返），用最近的一次替换：否则实测送达速度只在关键帧上测，会话开头那个关键帧测出的值
+    /// 一直留着（码率从 1 Mbps 涨到 8 Mbps 以后还按 186 kbps 推算原尺寸关键帧，停顿时永远升不回原尺寸，2026-11-29
+    /// `docs/research/data/repro-5g-jitter/`）。链路变差时新测的值也更低，照样替换。
+    pub fn on_frame_delivered(&mut self, bytes: u64, took_us: u64) {
+        if self
+            .last_key
+            .is_some_and(|(_, key_bytes)| bytes >= key_bytes)
+        {
+            self.delivered_bps = Some(bytes.saturating_mul(8_000_000) / took_us.max(1));
+        }
+    }
+
     /// 编下一帧之前决定比例。`rate_bps` 是当前码率估计，`key_pending` 表示还有关键帧没送到
     /// （没送到之前不知道链路真实的速度，也不能再塞一个大关键帧）。
     pub fn decide(&mut self, now: Time, rate_bps: u64, key_pending: bool) -> u16 {
