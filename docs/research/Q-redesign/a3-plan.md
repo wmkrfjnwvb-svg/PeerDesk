@@ -626,4 +626,40 @@ A2-4c 的 12 个种子的基线（`docs/research/data/rfc8867-baseline-2026-11-2
 - **4G 的秒（`nrStatus` 不是 CONNECTED）保留在轨迹里**：真实的毫米波会话就会掉回 4G 再回来。这正是切换的样本，切的时候吞吐从几百 Mbps 掉到几十 Mbps。
   去掉的话轨迹会被剪碎，还会把最难的那段藏起来。轨迹的第三列记了每一秒在不在 5G，以后要单独看切换时可以用。
 - 合成的蜂窝类型（5–50 Mbps）现在只代表 4G 一档。5G 用这些成员，不再合成。
-- 局限：只有毫米波、一个城区（明尼阿波利斯市中心）、只有下行；Sub-6 GHz 的 5G 仍没有覆盖。
+- 局限：只有毫米波、一个城区（明尼阿波利斯市中心）、只有下行；Sub-6 GHz 的 5G 仍没有覆盖。第 20 节用 5Gophers 补了三家运营商和延迟。
+
+## 20. 5G：5Gophers（2026-11-29，主会话定和 Lumos5G 一起用）
+
+- 数据：产品负责人下载的 5Gophers 1.0（Narayanan 等，WWW'20，doi:10.1145/3366423.3380169，CC BY 4.0，`docs/research/data/5gophers/`）。
+  转换脚本 `scripts/5gophers-traces.py`，轨迹在 `crates/e2e/traces/5gophers/`，署名在 `THIRD_PARTY_NOTICES.md`。
+- **2019 年美国第一代 5G，只有下行**：不代表今天的网络，也不代表中国的 5G。报告的“没有覆盖”里写明。
+- 用了三样：
+  - 开车（`All-Carriers/03-User-Mobility/car-driving-trace-1/2`）：三家运营商同时测的每秒下行吞吐（8 条 TCP 合计），
+    每家每条一个成员，共 6 条、各 120 秒。平均 30–316 Mbps；T-Mobile 两条分别有 18 秒、86 秒低于 1 Mbps，Verizon 3 秒、11 秒，Sprint 没有。
+    原文没有逐秒的 5G/4G 标记。
+  - 步行（`walking-trace`）：603 秒，平均 333 Mbps，288 秒在 5G，32 次切换（`primitive_handoff_type` 非空），5 秒低于 1 Mbps。
+  - 毫米波 ping（`mmWave-only/04-Ping-Traces`）：只取 5G 到第一跳的 10 条（每条 60–63 个探测）。往返最小 18.1 ms、中位 25.8 ms、
+    P95 37.3 ms、最大 64.5 ms。
+- 做法：
+  - 吞吐同 Lumos5G：控制端在 5G 上，当 B 出口下行容量的下界，每个种子从不同的一秒开始（清单 `member 5gophers seeds=2 tags=core`）；
+  - 延迟：5G 成员（Lumos5G 和 5Gophers）B 出口两个方向的延迟换成第 `种子 mod 10` 条 ping，往返的一半当单程，每秒一个，循环到会话结束。
+    **假设**：上下行对称；探测间隔原文没写，按 ping 默认的 1 秒；一秒之内没有抖动。原来合成的单程 15–40 ms 是 4G 的数，
+    换了以后 5G 的出口单程 9–32 ms。
+  - 到 US-East、US-West 服务器的 ping 没用：那一段在我们的分段里属于公网，按公网类型抽。
+- CI 冒烟加 `5gophers-walking`（有切换和毫米波延迟）一条。
+
+## 21. 美国线缆上行默认 DOCSIS-PIE（2026-11-29，主会话要求读原文后改）
+
+- 原文（RFC 8034，2017-02，Informational）：
+  - 第 2 节：“CableLabs' DOCSIS 3.1 specification … mandates that cable modems implement a specific variant of the … PIE”，
+    用在上行；DOCSIS 3.0 的修订只是推荐（recommend）；还写了运营商“can be disabled if needed”。
+  - 第 4.1 节：运营商不设时目标排队时长 10 ms。
+  - 附录 A：算法的伪代码。我们按它在 `crates/core/src/path/pie.rs` 实现（定点整数，和原文的差别写在模块文档里：排队时长用链路空出来的时刻算，
+    不用令牌桶；控制环在包到达时补跑）。
+- **原文没有说的**：默认开着、美国运营商部署的比例、DOCSIS 3.1 调制解调器的占比。所以“美国线缆上行都开 PIE”是假设，按 3.1 调制解调器、不关来算。
+  敏感性检查（`AqmMix::Never`）时线缆上行丢尾，可以量这个假设影响多大。
+- 改动：Wi-Fi + 有线宽带的上行默认 PIE（队列上限仍取 230 ms）；下行（CMTS）不在 RFC 8034 里，仍按 50% 抽 CoDel（假设）；
+  光纤、DSL 不变（50% 抽 CoDel）。世界文件里写成 `aqm=pie:<目标微秒>`。
+- 校验（`crates/core/src/path/tests.rs`）：不反应的 1.2 倍过载（10 Mbps，12 个种子），PIE 把 20 秒以后的平均排队压在 15.5 ms
+  （丢尾 227 ms），丢包率 17.3%（过载量 16.7%）；过载降到 0.5 倍 6 秒，最后 3 秒一个都不丢、回到 INACTIVE；第一次丢之后 142 ms 突发保护期里不丢。
+

@@ -6,7 +6,7 @@
 //!   [switch=a|b:<接入>] [aqm=half|never|always] [b_cap_kbps=N] [b_loss_permille=N] [seeds=N] [tags=标签,标签]`：
 //!   一个格子，默认 12 个种子、AQM 按 50%。`b_cap_kbps`、`b_loss_permille` 是压力格子用的：把画面方向的瓶颈（B 出口下行）
 //!   换成固定速率、加固定的随机丢包（抽样之后覆盖）；
-//! - `member ms|ucc|starlink|lumos5g [seeds=N] [tags=…]`：这一类轨迹的每一条各成一格（名字是轨迹名），默认 1 个种子。
+//! - `member ms|ucc|starlink|lumos5g|5gophers [seeds=N] [tags=…]`：这一类轨迹的每一条各成一格（名字是轨迹名），默认 1 个种子。
 //!
 //! 接入的名字见 [`Access::name`]，公网见 [`Public::name`]。标签只给报告分组用（`core` 是核心用户的格子，`relay` 是中继）。
 //!
@@ -20,7 +20,8 @@ use peerdesk_core::path::{Capacity, Loss};
 
 use crate::nettype::{sample, Access, AqmMix, End, Home, NetType, Public, WifiLevel};
 use crate::traces::{
-    lumos_member, ms_member, starlink_member, ucc_member, LUMOS5G, MS_FULL, STARLINK, UCC_4G,
+    fivegophers_member, lumos_member, ms_member, starlink_member, ucc_member, FIVEGOPHERS, LUMOS5G,
+    MS_FULL, STARLINK, UCC_4G,
 };
 use crate::{world, Action, CodecKind, NetworkPlan, Phase, Scenario, SegmentedPlan};
 
@@ -43,6 +44,8 @@ pub enum Source {
     Starlink(usize),
     /// Lumos5G（5G 毫米波）的第几条。
     Lumos5g(usize),
+    /// 5Gophers（5G，三家运营商开车、步行）的第几条。
+    FiveGophers(usize),
 }
 
 /// 一格。
@@ -72,6 +75,7 @@ impl Cell {
             Source::Ucc(_) => ("trace-ucc", "trace-ucc", "trace-ucc"),
             Source::Starlink(_) => ("trace-starlink", "trace-starlink", "trace-starlink"),
             Source::Lumos5g(_) => ("trace-lumos5g", "trace-lumos5g", "trace-lumos5g"),
+            Source::FiveGophers(_) => ("trace-5gophers", "trace-5gophers", "trace-5gophers"),
         }
     }
 }
@@ -233,6 +237,11 @@ pub fn parse(text: &str) -> Result<Vec<Cell>, String> {
                         .enumerate()
                         .map(|(i, (n, _))| ((*n).to_owned(), Source::Lumos5g(i)))
                         .collect(),
+                    "5gophers" => FIVEGOPHERS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (n, _))| ((*n).to_owned(), Source::FiveGophers(i)))
+                        .collect(),
                     other => return Err(at(format!("不认识的轨迹类 {other}"))),
                 };
                 names
@@ -319,6 +328,9 @@ fn sampled(cell: &Cell, seed: u64, duration_us: u64) -> SegmentedPlan {
             starlink_member(dl, ul, seed, duration_us)
         }
         Source::Lumos5g(i) => lumos_member(LUMOS5G.get(i).map_or("", |m| m.1), seed, duration_us),
+        Source::FiveGophers(i) => {
+            fivegophers_member(FIVEGOPHERS.get(i).map_or("", |m| m.1), seed, duration_us)
+        }
     }
 }
 
@@ -358,19 +370,22 @@ mod tests {
             .filter(|c| matches!(c.source, Source::Type(_)))
             .count();
         assert_eq!(types, 26);
-        assert_eq!(cells.len(), 26 + 24 + 10 + 3 + 8);
+        assert_eq!(cells.len(), 26 + 24 + 10 + 3 + 8 + 7);
         let worlds: u64 = cells.iter().map(|c| c.seeds).sum();
-        assert_eq!(worlds, 26 * 12 + 24 + 10 * 2 + 3 * 4 + 8 * 2);
+        assert_eq!(worlds, 26 * 12 + 24 + 10 * 2 + 3 * 4 + 8 * 2 + 7 * 2);
         let core = cells
             .iter()
             .filter(|c| c.tags.iter().any(|t| t == "core"))
             .count();
-        assert_eq!(core, 3 + 10 + 8);
+        assert_eq!(core, 3 + 10 + 8 + 7);
         let l = cells
             .iter()
             .find(|c| c.name == "lumos5g-driving-1")
             .unwrap();
         assert_eq!(l.types().0, "trace-lumos5g");
+        let g = cells.iter().find(|c| c.name == "5gophers-walking").unwrap();
+        assert_eq!(g.types().0, "trace-5gophers");
+        assert_eq!(g.seeds, 2);
         let sw = cells
             .iter()
             .find(|c| c.name == "switch-b-to-cellular")

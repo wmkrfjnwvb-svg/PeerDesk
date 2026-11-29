@@ -301,6 +301,18 @@ SOFTWARE
   - 去掉了位置列（latitude、longitude、compassDirection）；
   - 转成仿真轨迹：步行、开车各取最长的 4 次测量（步行前 600 秒），只留每秒的下行吞吐和是否在 5G。
 
+## 5Gophers 1.0（仓库自带的 5G 吞吐和毫米波延迟）
+
+`docs/research/data/5gophers/5gophers-v1.0.tar.xz`（产品负责人下载，原样打包）和由它转换的
+`crates/e2e/traces/5gophers/*.csv`（`scripts/5gophers-traces.py`）。
+
+- 来源：Arvind Narayanan、Eman Ramadan、Jason Carpenter、Qingxu Liu、Yu Liu、Feng Qian、Zhi-Li Zhang，
+  “A First Look at Commercial 5G Performance on Smartphones”，The Web Conference（WWW'20），2020
+  （doi:10.1145/3366423.3380169），数据集 5Gophers 1.0。
+- 许可：Creative Commons Attribution 4.0 International（CC BY 4.0，https://creativecommons.org/licenses/by/4.0/），原文见那个目录下的 `LICENSE`。
+- **已修改**：转成仿真轨迹：三家运营商开车的两条拆成每家一个文件、只留每秒的下行吞吐；步行的一条只留每秒的下行吞吐、
+  是否在 5G、是否切换；毫米波 ping 只取 5G 到第一跳的 10 条，只留每个探测的往返。
+
 ## cros-codecs、cros-libva（Linux 硬件编解码，编译进客户端）
 
 来源：https://github.com/chromeos/cros-codecs 、https://github.com/chromeos/cros-libva 。许可证 BSD-3-Clause，原文如下：

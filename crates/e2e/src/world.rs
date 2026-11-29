@@ -1345,6 +1345,8 @@ mod tests {
             Loss::None,
             Delay::Fixed(5_000),
         );
+        let mut constant = constant;
+        constant.bottleneck.aqm = Aqm::docsis_pie();
         let empty_steps = plain(
             Capacity::Unlimited,
             Loss::None,
@@ -1552,6 +1554,7 @@ mod tests {
             ("capacity=unlimited", "capacity=fast", "capacity 的值"),
             ("aqm=codel:5000:100000", "aqm=codel:5000", "aqm 的值"),
             ("aqm=tail", "aqm=red", "aqm 的值"),
+            ("aqm=pie:10000", "aqm=pie:x", "1 个用冒号隔开"),
             ("loss=burst:30000:3000", "loss=burst:30000", "loss 的值"),
             ("loss=ind:1000", "loss=ind:5000000000", "超出范围"),
             ("loss=none", "loss=some", "loss 的值"),

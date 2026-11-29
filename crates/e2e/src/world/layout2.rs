@@ -201,6 +201,7 @@ fn aqm_text(a: Aqm) -> String {
             target_us,
             interval_us,
         } => format!("codel:{target_us}:{interval_us}"),
+        Aqm::DocsisPie { target_us } => format!("pie:{target_us}"),
     }
 }
 
@@ -214,8 +215,14 @@ fn parse_aqm(text: &str, ctx: &str) -> Result<Aqm, WorldError> {
                 interval_us: take(&mut it),
             })
         }
+        Some(("pie", rest)) => {
+            let mut it = nums(rest, 1, ctx, "aqm")?.into_iter();
+            Ok(Aqm::DocsisPie {
+                target_us: take(&mut it),
+            })
+        }
         _ => bad(format!(
-            "{ctx}：aqm 的值 {text:?} 不认识（tail 或 codel:目标微秒:窗口微秒）"
+            "{ctx}：aqm 的值 {text:?} 不认识（tail、codel:目标微秒:窗口微秒 或 pie:目标微秒）"
         )),
     }
 }

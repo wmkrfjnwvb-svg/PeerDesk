@@ -138,11 +138,11 @@ pub struct Home {
 /// 出口队列的 AQM 怎么定（a3-plan 第 1.1 节：比例没有数据，先取 50%；主会话第 9 节要求做 0% 和 100% 的敏感性检查）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AqmMix {
-    /// 每个出口队列按 50% 抽（假设）。
+    /// 每个出口队列按 50% 抽（假设）；美国线缆上行除外，默认开 DOCSIS-PIE（见 `access` 里线缆的注释）。
     Half,
     /// 都没有 AQM（丢尾）。
     Never,
-    /// 都开 AQM（CoDel）。
+    /// 都开 AQM（CoDel；线缆上行是 DOCSIS-PIE）。
     Always,
 }
 
@@ -433,6 +433,17 @@ fn egress_queue(d: &mut Draw, mix: AqmMix, lo: u64, hi: u64) -> (u64, bool) {
     (if aqm { hi } else { q }, aqm)
 }
 
+/// 美国线缆上行的队列：默认（`Half`、`Always`）开 DOCSIS-PIE，上限取 `hi`；`Never` 时丢尾，上限在 [lo, hi] 里均匀。
+/// 照样抽一次 `chance`，让后面各参数的随机数和改之前一样（只有上行的 AQM 变了）。
+fn cable_upstream_queue(d: &mut Draw, mix: AqmMix, lo: u64, hi: u64) -> (u64, bool) {
+    let _ = d.chance(500);
+    let q = d.uniform(lo, hi);
+    match mix {
+        AqmMix::Half | AqmMix::Always => (hi, true),
+        AqmMix::Never => (q, false),
+    }
+}
+
 /// 合成的蜂窝容量轨迹：会话平均 `mean_bps`，每秒一段，每段是平均的 0.3–1.7 倍（对数均匀），共 `secs` 段，重复。
 /// **假设**：A3-3 换成 UCC 4G 的吞吐轨迹（a3-plan 第 10 节）。
 fn cellular_trace(d: &mut Draw, mean_bps: u64, secs: u64) -> Trace {
@@ -485,19 +496,24 @@ fn access(
                 fixed_dir(down_bps, dq, da, one_way),
             )
         }
-        // Wi-Fi + 有线宽带：下行 50–300、上行 4–20 Mbps；单程 6–12 ms；上行队列 +65 到 +230 ms（没有 AQM）或开 AQM
-        // （Comcast：开了以后满载 15–30 ms），下行 50–380 ms（类型调研第 1、3、4 节：M-Lab P75、FCC cable、Comcast AQM）
+        // Wi-Fi + 有线宽带：下行 50–300、上行 4–20 Mbps；单程 6–12 ms；上行队列 +65 到 +230 ms（没有 AQM），
+        // 下行 50–380 ms（类型调研第 1、3、4 节：M-Lab P75、FCC cable、Comcast AQM）。
+        // 上行 AQM：默认 DOCSIS-PIE（目标 10 ms）。出处 RFC 8034 第 2 节：DOCSIS 3.1 规范“mandates that cable modems implement”
+        // PIE 的一个变体（上行），DOCSIS 3.0 只是推荐；第 4.1 节：运营商不设时目标 10 ms。RFC 没有说默认开着、也没有部署比例
+        // （还写了“can be disabled if needed”），所以“美国线缆上行都开着 PIE”是**假设**：按 3.1 调制解调器、不关来算。
+        // 敏感性检查（`AqmMix::Never`）时上行丢尾。下行（CMTS）不在 RFC 8034 里，还是按 50% 抽 CoDel（**假设**）
         Access::WifiCable => {
             let down_bps = d.log_uniform(50 * MBPS, 300 * MBPS);
             let up_bps = d.log_uniform(4 * MBPS, 20 * MBPS);
             let one_way = d.uniform(6 * MS, 12 * MS);
-            let (uq, ua) = egress_queue(&mut d, mix, 65 * MS, 230 * MS);
+            let (uq, ua) = cable_upstream_queue(&mut d, mix, 65 * MS, 230 * MS);
             let (dq, da) = egress_queue(&mut d, mix, 50 * MS, 380 * MS);
             fill(&mut drawn, up_bps, down_bps, one_way, (uq, ua), (dq, da));
-            (
-                fixed_dir(up_bps, uq, ua, one_way),
-                fixed_dir(down_bps, dq, da, one_way),
-            )
+            let mut up = fixed_dir(up_bps, uq, false, one_way);
+            if ua {
+                up.bottleneck.aqm = Aqm::docsis_pie();
+            }
+            (up, fixed_dir(down_bps, dq, da, one_way))
         }
         // Wi-Fi + DSL：下行 10–50、上行 1–5 Mbps；单程 11–17 ms；上行队列 +150 到 +690 ms（类型调研第 3 节 FCC DSL）。
         // 下行队列没有数，**假设**和有线一样 50–380 ms
@@ -1007,8 +1023,9 @@ mod tests {
         };
         assert_eq!(count(AqmMix::Never), 0);
         assert_eq!(count(AqmMix::Always), 400);
+        // 线缆上行默认都开 PIE（200 个），下行按一半抽
         let half = count(AqmMix::Half);
-        assert!((160..=240).contains(&half), "{half}");
+        assert!((260..=340).contains(&half), "{half}");
     }
 
     /// 每种接入抽出来的世界都能真跑（块编码，5 秒），世界文件写出读回逐字节相同。
@@ -1049,7 +1066,7 @@ mod tests {
     }
 
     /// A3-2c：每种接入抽 1000 个，抽到的参数都在 a3-plan 第 1.1 节的范围里（出处见各分支的注释），
-    /// 有线三类的 AQM 比例在 50% 附近。
+    /// 光纤、DSL 上行的 AQM 比例在 50% 附近，线缆上行都开 PIE。
     #[test]
     fn drawn_parameters_stay_in_the_source_ranges() {
         let within = |v: u64, lo: u64, hi: u64| (lo..=hi).contains(&v);
@@ -1097,8 +1114,11 @@ mod tests {
                 aqm += usize::from(d.a.up_aqm);
                 assert!(within(d.public_one_way_us, 10 * MS, 40 * MS));
             }
-            if matches!(a, Access::Fiber | Access::WifiCable | Access::WifiDsl) {
+            if matches!(a, Access::Fiber | Access::WifiDsl) {
                 assert!((440..=560).contains(&aqm), "{a:?} {aqm}");
+            }
+            if a == Access::WifiCable {
+                assert_eq!(aqm, 1_000, "线缆上行默认都开 PIE");
             }
         }
     }

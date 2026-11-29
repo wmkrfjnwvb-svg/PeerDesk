@@ -11,6 +11,10 @@
 //! - **Starlink**（`traces/starlink/`，CC BY 4.0，见 `scripts/starlink-traces.py`）：三次测量（三个不同的日子），每次 50 秒，
 //!   下行、上行的单向延迟按 60 ms 一格的中位。放在 A 端（被控端在用 Starlink 的家里）出口段：上行走上行的轨迹、下行走下行的；
 //!   速率、丢包和其余段按 Starlink 类型抽（这份数据只有延迟）。轨迹走完以后延迟停在最后一格（会话超过 50 秒时）。
+//! - **5G**（a3-plan 第 19、20 节）：Lumos5G（`traces/lumos5g/`）和 5Gophers（`traces/5gophers/`，都是 CC BY 4.0）的每秒下行吞吐
+//!   当 B 出口下行的容量（和 UCC 一样按下界用）；B 出口两个方向的延迟换成 5Gophers 毫米波 5G 到第一跳的 ping 轨迹
+//!   （往返的一半当单程，**假设**上下行对称；探测间隔原文没写，按 ping 默认的 1 秒）。2019 年美国第一代 5G、只有下行，
+//!   不代表今天的网络，也不代表中国的 5G；上行仍是蜂窝类型的合成轨迹。
 
 use peerdesk_core::path::segments::Segment;
 use peerdesk_core::path::{Capacity, Delay, Loss, Trace};
@@ -127,6 +131,53 @@ pub const LUMOS5G: [(&str, &str); 8] = [
     ),
 ];
 
+/// 5Gophers 子集（名字，CSV）：三家运营商同时开车测的两条（每家一个文件，各 120 秒）和步行的一条（603 秒，
+/// 有 5G/4G 和切换标记，32 次切换）（`scripts/5gophers-traces.py`）。
+pub const FIVEGOPHERS: [(&str, &str); 7] = [
+    (
+        "5gophers-driving-1-sprint",
+        include_str!("../traces/5gophers/5gophers-driving-1-sprint.csv"),
+    ),
+    (
+        "5gophers-driving-1-tmobile",
+        include_str!("../traces/5gophers/5gophers-driving-1-tmobile.csv"),
+    ),
+    (
+        "5gophers-driving-1-verizon",
+        include_str!("../traces/5gophers/5gophers-driving-1-verizon.csv"),
+    ),
+    (
+        "5gophers-driving-2-sprint",
+        include_str!("../traces/5gophers/5gophers-driving-2-sprint.csv"),
+    ),
+    (
+        "5gophers-driving-2-tmobile",
+        include_str!("../traces/5gophers/5gophers-driving-2-tmobile.csv"),
+    ),
+    (
+        "5gophers-driving-2-verizon",
+        include_str!("../traces/5gophers/5gophers-driving-2-verizon.csv"),
+    ),
+    (
+        "5gophers-walking",
+        include_str!("../traces/5gophers/5gophers-walking.csv"),
+    ),
+];
+
+/// 5Gophers 毫米波 5G 到第一跳的 10 条 ping（第几个，往返微秒）。
+pub const FIVEGOPHERS_PING: [&str; 10] = [
+    include_str!("../traces/5gophers/5gophers-ping-5g-01.csv"),
+    include_str!("../traces/5gophers/5gophers-ping-5g-02.csv"),
+    include_str!("../traces/5gophers/5gophers-ping-5g-03.csv"),
+    include_str!("../traces/5gophers/5gophers-ping-5g-04.csv"),
+    include_str!("../traces/5gophers/5gophers-ping-5g-05.csv"),
+    include_str!("../traces/5gophers/5gophers-ping-5g-06.csv"),
+    include_str!("../traces/5gophers/5gophers-ping-5g-07.csv"),
+    include_str!("../traces/5gophers/5gophers-ping-5g-08.csv"),
+    include_str!("../traces/5gophers/5gophers-ping-5g-09.csv"),
+    include_str!("../traces/5gophers/5gophers-ping-5g-10.csv"),
+];
+
 /// Starlink 子集（名字，下行 CSV，上行 CSV）。
 pub const STARLINK: [(&str, &str, &str); 3] = [
     (
@@ -231,11 +282,72 @@ pub fn ucc_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
 
 /// Lumos5G 的一条放进世界：和 [`ucc_member`] 一样，控制端在 5G 毫米波上，B 出口下行的容量换成这条轨迹。
 /// 吞吐是 iPerf 连续下载的 TCP 吞吐，按容量的下界用；为 0 的秒（每条 3–14 秒）当断网（毫米波被遮挡）；
-/// 掉回 4G 的秒照样留着（a3-plan 第 19 节）。上行没有数据，仍是蜂窝类型的合成轨迹，可信度低。
+/// 掉回 4G 的秒照样留着（a3-plan 第 19 节）。B 出口的延迟换成 5Gophers 的毫米波 ping（[`fivegophers_delay`]）。
+/// 上行没有数据，仍是蜂窝类型的合成轨迹，可信度低。
 #[must_use]
 pub fn lumos_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
     // 同 UCC 的三列（秒、下行 kbps、第三列），下行的取法一样
-    downlink_member(&ucc_downlink(csv), seed, duration_us)
+    five_g(
+        downlink_member(&ucc_downlink(csv), seed, duration_us),
+        seed,
+        duration_us,
+    )
+}
+
+/// 5Gophers 的一条：每秒的下行吞吐（比特每秒），第二列（开车的两列、步行的四列都一样）。
+#[must_use]
+pub fn per_second_downlink(csv: &str) -> Vec<u64> {
+    numbers(csv)
+        .into_iter()
+        .filter_map(|r| match r[..] {
+            [_, dl, ..] => Some(dl.saturating_mul(1000)),
+            [] | [_] => None,
+        })
+        .collect()
+}
+
+/// 5Gophers 的一条放进世界：和 [`lumos_member`] 一样（控制端在 5G 上，B 出口下行的容量换成这条，延迟换成毫米波 ping）。
+/// 开车的是 8 条 TCP 的合计吞吐，比单条 TCP 更接近链路容量，仍按下界用；步行的切换和掉回 4G 的秒都在吞吐里。
+#[must_use]
+pub fn fivegophers_member(csv: &str, seed: u64, duration_us: u64) -> SegmentedPlan {
+    five_g(
+        downlink_member(&per_second_downlink(csv), seed, duration_us),
+        seed,
+        duration_us,
+    )
+}
+
+/// 5G 毫米波的延迟：第 `seed mod 10` 条 ping，每个探测往返的一半当这一秒的单程（**假设**对称、间隔 1 秒），
+/// 循环到会话结束。
+#[must_use]
+pub fn fivegophers_delay(seed: u64, duration_us: u64) -> Delay {
+    let n = u64::try_from(FIVEGOPHERS_PING.len()).unwrap_or(1).max(1);
+    let csv = FIVEGOPHERS_PING
+        .get(usize::try_from(seed % n).unwrap_or(0))
+        .copied()
+        .unwrap_or("");
+    let one_way: Vec<u64> = numbers(csv)
+        .into_iter()
+        .filter_map(|r| match r[..] {
+            [_, rtt] => Some(rtt / 2),
+            _ => None,
+        })
+        .collect();
+    let initial_us = one_way.first().copied().unwrap_or(0);
+    let secs = duration_us.div_ceil(1_000_000);
+    let steps = (1..secs)
+        .zip(one_way.iter().cycle().skip(1))
+        .map(|(s, us)| (Time(s * 1_000_000), *us))
+        .collect();
+    Delay::Steps { initial_us, steps }
+}
+
+fn five_g(mut plan: SegmentedPlan, seed: u64, duration_us: u64) -> SegmentedPlan {
+    let delay = fivegophers_delay(seed, duration_us);
+    let egress = plan.start.segment_mut(Segment::BEgress);
+    egress.forward.delay = delay.clone();
+    egress.reverse.delay = delay;
+    plan
 }
 
 /// 控制端在蜂窝上、B 出口下行的容量换成这条每秒的轨迹（比特每秒），从第 `seed mod 长度` 秒开始循环。
@@ -322,6 +434,16 @@ mod tests {
             );
         }
         assert!(ms_rows("# x\n1,2\nbad,1,2\n").is_empty());
+        for (name, csv) in FIVEGOPHERS {
+            let dl = per_second_downlink(csv);
+            assert!([120, 603].contains(&dl.len()), "{name}");
+            assert!(dl.iter().sum::<u64>() > 0, "{name}");
+        }
+        assert!(per_second_downlink("1\n").is_empty());
+        for csv in FIVEGOPHERS_PING {
+            let n = numbers(csv).len();
+            assert!((60..=63).contains(&n));
+        }
         for (name, dl, ul) in STARLINK {
             for csv in [dl, ul] {
                 let Delay::Steps { initial_us, steps } = starlink_delay(csv) else {
@@ -422,5 +544,33 @@ mod tests {
         go(name, lumos_member(csv, 1, 5_000_000));
         let (name, dl, ul) = STARLINK[0];
         go(name, starlink_member(dl, ul, 1, 5_000_000));
+        let (name, csv) = FIVEGOPHERS[6];
+        go(name, fivegophers_member(csv, 1, 5_000_000));
+    }
+
+    /// 5G 的延迟：毫米波 ping 往返的一半，每秒一个，循环到会话结束；B 出口两个方向一样，别的段不动。
+    #[test]
+    fn five_g_members_take_the_mmwave_ping_delay() {
+        let Delay::Steps { initial_us, steps } = fivegophers_delay(3, 130_000_000) else {
+            panic!()
+        };
+        let rtts: Vec<u64> = numbers(FIVEGOPHERS_PING[3]).iter().map(|r| r[1]).collect();
+        assert_eq!(initial_us, rtts[0] / 2);
+        assert_eq!(steps.len(), 129);
+        assert_eq!(steps[0], (Time(1_000_000), rtts[1] / 2));
+        // 循环：第 n 秒用第 n mod 长度个
+        let k = rtts.len();
+        assert_eq!(steps[k - 1], (Time(1_000_000 * k as u64), rtts[0] / 2));
+        // 5G 到第一跳的往返 18–65 ms
+        assert!(steps.iter().all(|(_, us)| (9_000..33_000).contains(us)));
+        let p = fivegophers_member(FIVEGOPHERS[0].1, 3, 130_000_000);
+        let b = p.start.segment(Segment::BEgress);
+        assert_eq!(b.forward.delay, fivegophers_delay(3, 130_000_000));
+        assert_eq!(b.reverse.delay, b.forward.delay);
+        let l = lumos_member(LUMOS5G[0].1, 3, 130_000_000);
+        assert_eq!(
+            l.start.segment(Segment::BEgress).forward.delay,
+            b.forward.delay
+        );
     }
 }
