@@ -24,7 +24,7 @@ use peerdesk_core::input::InputEvent;
 use peerdesk_core::screen::Screen;
 use peerdesk_net::host::InputSink;
 use windows::core::Interface;
-use windows::Win32::Foundation::{HMODULE, POINT, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -34,6 +34,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
@@ -45,6 +46,12 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HMONITOR, MONITORINFO, SRCCOPY,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
@@ -254,6 +261,74 @@ struct DxgiGrabber {
     last_ask: Option<Instant>,
     /// 性能计数器每秒走多少（`LastPresentTime` 用它计时）；拿不到时为 0，不算“晚了多久”。
     qpc_hz: i64,
+    /// 上次读合成器计数的时间、刷新计数、合成计数（见 `read_compositor`）。
+    compositor: Option<(Instant, u64, u64)>,
+    /// 采集期间显示器保持亮着；读取器关掉时放开。
+    _awake: DisplayAwake,
+}
+
+/// 多久读一次合成器（DWM）的计数。
+const COMPOSITOR_EVERY: Duration = Duration::from_millis(200);
+
+/// 采集期间让显示器保持亮着。
+///
+/// 显示器睡了，桌面复制就交不出新画面：Sunshine 的注释（`src/platform/windows/display_base.cpp`）说，最好的情况是一直等到屏幕亮，
+/// 最坏的情况是复制被重建、屏幕被叫醒又睡下，来回循环；它在采集期间设 `ES_CONTINUOUS | ES_DISPLAY_REQUIRED`。
+/// 远程控制时被控端常常没人看着，系统的“多久关闭显示器”照样在计时。我们照做。
+/// 执行状态按线程算：在采集线程上设，读取器在同一个线程上丢弃时放开（打开失败时也立即放开）。
+struct DisplayAwake;
+
+impl DisplayAwake {
+    fn hold() -> Self {
+        // SAFETY: 只改这个线程的执行状态，没有指针参数。
+        let previous = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED) };
+        if previous.0 == 0 {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| log::warn!("采集：没能让显示器保持亮着，显示器睡了以后画面会停"));
+        }
+        Self
+    }
+}
+
+impl Drop for DisplayAwake {
+    fn drop(&mut self) {
+        // SAFETY: 同上；只留 ES_CONTINUOUS 表示不再要求显示器亮着。
+        let _ = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    }
+}
+
+/// 不让系统给这个进程节能降速（整个进程只做一次）。
+///
+/// Windows 11 会把没有前台窗口的进程当成后台程序节能（“效率模式”、EcoQoS：放到小核上、降频、不保证定时器精度，
+/// 微软文档 `SetProcessInformation` 的 ProcessPowerThrottling）。被控时我们的窗口通常最小化在托盘里，正好会被这样对待，
+/// 采集线程每 2 ms 问一次就可能变成十几毫秒。`ControlMask` 里列出这两项、`StateMask` 为 0，就是“这两项都不节能”。
+fn no_power_throttling() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        let size =
+            u32::try_from(std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>()).unwrap_or(0);
+        // SAFETY: 指针指向局部变量，大小就是它的大小；当前进程的伪句柄不用关。
+        let set = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                std::ptr::from_ref(&state).cast(),
+                size,
+            )
+        };
+        match set {
+            Ok(()) => log::info!("采集：关掉了系统对本进程的节能降速"),
+            Err(e) => {
+                log::warn!("采集：关不掉系统对本进程的节能降速（{e}）；托盘里运行时采集可能变慢")
+            }
+        }
+    });
 }
 
 /// 性能计数器现在的读数。
@@ -313,6 +388,8 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
     // 代理模式：先切到当前输入桌面（锁屏、登录界面时是 Winlogon），桌面复制才能打开。
     // 切换桌面会让旧的复制报 ACCESS_LOST，采集线程随后重新打开，又走到这里。
     crate::winsession::follow_input_desktop();
+    no_power_throttling();
+    let awake = DisplayAwake::hold();
     let list = outputs()?;
     let count = list.len();
     let o = list.into_iter().nth(opts.display).ok_or(E::NoDisplay {
@@ -376,10 +453,45 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         counts: SysCounts::default(),
         last_ask: None,
         qpc_hz: qpc_hz(),
+        compositor: None,
+        _awake: awake,
     }))
 }
 
 impl DxgiGrabber {
+    /// 每隔 [`COMPOSITOR_EVERY`] 读一次合成器（DWM）的刷新计数和合成计数，把增量记进这一段的计数。
+    /// 合成器的合成次数和桌面复制交来的次数一对比，就分得清“程序没重画”和“我们拿晚了、漏拿了”。
+    fn read_compositor(&mut self) {
+        let now = Instant::now();
+        if self
+            .compositor
+            .is_some_and(|(at, _, _)| now.saturating_duration_since(at) < COMPOSITOR_EVERY)
+        {
+            return;
+        }
+        let mut info = DWM_TIMING_INFO {
+            cbSize: u32::try_from(std::mem::size_of::<DWM_TIMING_INFO>()).unwrap_or(0),
+            ..DWM_TIMING_INFO::default()
+        };
+        // SAFETY: 输出参数指向局部变量、cbSize 已填；窗口句柄为空表示整个桌面（Windows 8.1 起只能为空）。
+        if unsafe { DwmGetCompositionTimingInfo(HWND(std::ptr::null_mut()), &mut info) }.is_err() {
+            return;
+        }
+        // 结构是紧凑排列的：先按值取出来再算
+        let (refresh, frame) = (info.cRefresh, info.cFrame);
+        if let Some((_, last_refresh, last_frame)) = self.compositor {
+            let c = &mut self.counts;
+            c.compositor_reads = c.compositor_reads.saturating_add(1);
+            c.refreshes = c
+                .refreshes
+                .saturating_add(refresh.saturating_sub(last_refresh));
+            c.composed_by_compositor = c
+                .composed_by_compositor
+                .saturating_add(frame.saturating_sub(last_frame));
+        }
+        self.compositor = Some((now, refresh, frame));
+    }
+
     fn staging(&mut self, w: u32, h: u32) -> Result<ID3D11Texture2D, PlatformError> {
         if let Some((t, sw, sh)) = &self.staging {
             if (*sw, *sh) == (w, h) {
@@ -677,6 +789,7 @@ impl Grabber for DxgiGrabber {
     }
 
     fn take_counts(&mut self) -> Option<SysCounts> {
+        self.read_compositor();
         Some(std::mem::take(&mut self.counts))
     }
 }

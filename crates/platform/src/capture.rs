@@ -104,6 +104,13 @@ pub(crate) struct SysCounts {
     pub max_late: Duration,
     /// 两次问之间最长隔了多久。超过帧间隔很多，说明采集线程在别处耽搁了。
     pub max_gap: Duration,
+    /// 读到合成器（Windows 的 DWM）计数的次数；0 表示没读到，下面两项不写进日志。
+    pub compositor_reads: u64,
+    /// 这段时间里显示器刷新了几次（显示器关着或者降了刷新率时会少）。
+    pub refreshes: u64,
+    /// 这段时间里合成器合成了几帧。和“系统交来”的次数比：合成器也没合成，就是程序没重画；
+    /// 合成了我们却没拿到，才是我们的问题。
+    pub composed_by_compositor: u64,
 }
 
 impl SysCounts {
@@ -114,12 +121,25 @@ impl SysCounts {
         self.composed = self.composed.saturating_add(o.composed);
         self.max_late = self.max_late.max(o.max_late);
         self.max_gap = self.max_gap.max(o.max_gap);
+        self.compositor_reads = self.compositor_reads.saturating_add(o.compositor_reads);
+        self.refreshes = self.refreshes.saturating_add(o.refreshes);
+        self.composed_by_compositor = self
+            .composed_by_compositor
+            .saturating_add(o.composed_by_compositor);
     }
 
     /// 写进采集那一行诊断日志的部分。
     fn describe(&self) -> String {
+        let compositor = if self.compositor_reads > 0 {
+            format!(
+                "；合成器 刷新 {} 次、合成 {} 帧",
+                self.refreshes, self.composed_by_compositor
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "；系统 问 {} 次、交来 {} 次（只动鼠标 {} 次）、合成 {} 帧，合成到拿到最长 {:.1} ms，两次问最长隔 {:.1} ms",
+            "；系统 问 {} 次、交来 {} 次（只动鼠标 {} 次）、合成 {} 帧，合成到拿到最长 {:.1} ms，两次问最长隔 {:.1} ms{compositor}",
             self.asks,
             self.hits,
             self.pointer_only,
@@ -602,6 +622,7 @@ mod tests {
                 composed: 2,
                 max_late: Duration::from_millis(3),
                 max_gap: Duration::from_millis(4),
+                ..SysCounts::default()
             })
         }
     }
@@ -695,6 +716,7 @@ mod tests {
             composed: 1,
             max_late: Duration::from_millis(9),
             max_gap: Duration::from_millis(1),
+            ..SysCounts::default()
         };
         a.merge(SysCounts {
             asks: 2,
@@ -703,10 +725,22 @@ mod tests {
             composed: 5,
             max_late: Duration::from_millis(2),
             max_gap: Duration::from_millis(30),
+            ..SysCounts::default()
         });
         assert_eq!(
             a.describe(),
             "；系统 问 3 次、交来 3 次（只动鼠标 1 次）、合成 6 帧，合成到拿到最长 9.0 ms，两次问最长隔 30.0 ms"
+        );
+        // 读到合成器的计数时带上；合成器这段时间一帧没合成（程序没重画）也要写出来
+        a.merge(SysCounts {
+            compositor_reads: 2,
+            refreshes: 60,
+            ..SysCounts::default()
+        });
+        assert!(
+            a.describe().ends_with("；合成器 刷新 60 次、合成 0 帧"),
+            "{}",
+            a.describe()
         );
         // 读取器交计数时，采集那一行带上这一秒的合计；不交的读取器（其他测试）不带
         let s = Arc::new(Script {
