@@ -72,7 +72,18 @@ impl Cell {
         match self.source {
             Source::Type(t) => (t.a.name(), t.b.name(), t.public.name()),
             Source::Ms(_) => ("trace-ms", "trace-ms", "trace-ms"),
-            Source::Ucc(_) => ("trace-ucc", "trace-ucc", "trace-ucc"),
+            // UCC 按移动场景分开报（主会话要求按类型细分）
+            Source::Ucc(i) => {
+                let t = match UCC_4G.get(i).map_or("", |m| m.0).split('-').nth(1) {
+                    Some("static") => "trace-ucc-static",
+                    Some("pedestrian") => "trace-ucc-pedestrian",
+                    Some("car") => "trace-ucc-car",
+                    Some("bus") => "trace-ucc-bus",
+                    Some("train") => "trace-ucc-train",
+                    Some(_) | None => "trace-ucc",
+                };
+                (t, t, t)
+            }
             Source::Starlink(_) => ("trace-starlink", "trace-starlink", "trace-starlink"),
             Source::Lumos5g(_) => ("trace-lumos5g", "trace-lumos5g", "trace-lumos5g"),
             Source::FiveGophers(_) => ("trace-5gophers", "trace-5gophers", "trace-5gophers"),
@@ -370,19 +381,26 @@ mod tests {
             .filter(|c| matches!(c.source, Source::Type(_)))
             .count();
         assert_eq!(types, 26);
-        assert_eq!(cells.len(), 26 + 24 + 10 + 3 + 8 + 7);
+        assert_eq!(cells.len(), 26 + 24 + 26 + 3 + 8 + 7);
         let worlds: u64 = cells.iter().map(|c| c.seeds).sum();
-        assert_eq!(worlds, 26 * 12 + 24 + 10 * 2 + 3 * 4 + 8 * 2 + 7 * 2);
+        assert_eq!(worlds, 26 * 12 + 24 + 26 * 2 + 3 * 4 + 8 * 2 + 7 * 2);
         let core = cells
             .iter()
             .filter(|c| c.tags.iter().any(|t| t == "core"))
             .count();
-        assert_eq!(core, 3 + 10 + 8 + 7);
+        assert_eq!(core, 3 + 26 + 8 + 7);
         let l = cells
             .iter()
             .find(|c| c.name == "lumos5g-driving-1")
             .unwrap();
         assert_eq!(l.types().0, "trace-lumos5g");
+        let u = cells.iter().find(|c| c.name == "ucc4g-train-8").unwrap();
+        assert_eq!(
+            u.types(),
+            ("trace-ucc-train", "trace-ucc-train", "trace-ucc-train")
+        );
+        let u = cells.iter().find(|c| c.name == "ucc4g-static-1").unwrap();
+        assert_eq!(u.types().0, "trace-ucc-static");
         let g = cells.iter().find(|c| c.name == "5gophers-walking").unwrap();
         assert_eq!(g.types().0, "trace-5gophers");
         assert_eq!(g.seeds, 2);

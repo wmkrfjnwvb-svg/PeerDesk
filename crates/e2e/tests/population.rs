@@ -25,13 +25,13 @@ fn short_workload() -> Vec<Phase> {
 
 #[test]
 fn every_cell_of_the_population_runs() {
-    // 网络类型的格子全跑；轨迹成员只挑 6 条（微软换参数最多的两通、UCC 车上和火车上各一条、Starlink 一次、5Gophers 步行：有切换和毫米波延迟）：
+    // 网络类型的格子全跑；轨迹成员只挑 6 条（微软换参数最多的两通、UCC 车上和火车上波动最大的各一条、Starlink 一次、5Gophers 步行：有切换和毫米波延迟）：
     // 全跑 63 格本地 4 线程 78 秒，按 CI 是本地的 2 倍估超过 2 分钟的预算。全部成员在本地的总体里跑
     let keep = [
         "ms-02560",
         "ms-09235",
-        "ucc4g-car-1",
-        "ucc4g-train-2",
+        "ucc4g-car-3",
+        "ucc4g-train-3",
         "starlink-2025-04-11-15-16-16",
         "5gophers-walking",
     ];

@@ -51,8 +51,9 @@ pub const MS_FULL: [(&str, &str); 24] = [
     ("ms-09401", include_str!("../traces/ms-full/ms-09401.csv")),
 ];
 
-/// UCC 4G 子集（名字，CSV）：五种移动场景各两条，各 600 秒。
-pub const UCC_4G: [(&str, &str); 10] = [
+/// UCC 4G 子集（名字，CSV）：五种移动场景各两条（最长的），火车、开车再各加 6 条、公交再加 4 条（波动大的，按数据挑，
+/// a3-plan 第 22 节），各 600 秒（公交第 4 条 510 秒）。
+pub const UCC_4G: [(&str, &str); 26] = [
     (
         "ucc4g-static-1",
         include_str!("../traces/ucc-4g/ucc4g-static-1.csv"),
@@ -78,6 +79,30 @@ pub const UCC_4G: [(&str, &str); 10] = [
         include_str!("../traces/ucc-4g/ucc4g-car-2.csv"),
     ),
     (
+        "ucc4g-car-3",
+        include_str!("../traces/ucc-4g/ucc4g-car-3.csv"),
+    ),
+    (
+        "ucc4g-car-4",
+        include_str!("../traces/ucc-4g/ucc4g-car-4.csv"),
+    ),
+    (
+        "ucc4g-car-5",
+        include_str!("../traces/ucc-4g/ucc4g-car-5.csv"),
+    ),
+    (
+        "ucc4g-car-6",
+        include_str!("../traces/ucc-4g/ucc4g-car-6.csv"),
+    ),
+    (
+        "ucc4g-car-7",
+        include_str!("../traces/ucc-4g/ucc4g-car-7.csv"),
+    ),
+    (
+        "ucc4g-car-8",
+        include_str!("../traces/ucc-4g/ucc4g-car-8.csv"),
+    ),
+    (
         "ucc4g-bus-1",
         include_str!("../traces/ucc-4g/ucc4g-bus-1.csv"),
     ),
@@ -86,12 +111,52 @@ pub const UCC_4G: [(&str, &str); 10] = [
         include_str!("../traces/ucc-4g/ucc4g-bus-2.csv"),
     ),
     (
+        "ucc4g-bus-3",
+        include_str!("../traces/ucc-4g/ucc4g-bus-3.csv"),
+    ),
+    (
+        "ucc4g-bus-4",
+        include_str!("../traces/ucc-4g/ucc4g-bus-4.csv"),
+    ),
+    (
+        "ucc4g-bus-5",
+        include_str!("../traces/ucc-4g/ucc4g-bus-5.csv"),
+    ),
+    (
+        "ucc4g-bus-6",
+        include_str!("../traces/ucc-4g/ucc4g-bus-6.csv"),
+    ),
+    (
         "ucc4g-train-1",
         include_str!("../traces/ucc-4g/ucc4g-train-1.csv"),
     ),
     (
         "ucc4g-train-2",
         include_str!("../traces/ucc-4g/ucc4g-train-2.csv"),
+    ),
+    (
+        "ucc4g-train-3",
+        include_str!("../traces/ucc-4g/ucc4g-train-3.csv"),
+    ),
+    (
+        "ucc4g-train-4",
+        include_str!("../traces/ucc-4g/ucc4g-train-4.csv"),
+    ),
+    (
+        "ucc4g-train-5",
+        include_str!("../traces/ucc-4g/ucc4g-train-5.csv"),
+    ),
+    (
+        "ucc4g-train-6",
+        include_str!("../traces/ucc-4g/ucc4g-train-6.csv"),
+    ),
+    (
+        "ucc4g-train-7",
+        include_str!("../traces/ucc-4g/ucc4g-train-7.csv"),
+    ),
+    (
+        "ucc4g-train-8",
+        include_str!("../traces/ucc-4g/ucc4g-train-8.csv"),
     ),
 ];
 
@@ -420,7 +485,7 @@ mod tests {
         }
         for (name, csv) in UCC_4G {
             let dl = ucc_downlink(csv);
-            assert_eq!(dl.len(), 600, "{name}");
+            assert!((500..=600).contains(&dl.len()), "{name}");
             assert!(dl.iter().sum::<u64>() > 0, "{name}");
         }
         for (name, csv) in LUMOS5G {
@@ -537,7 +602,7 @@ mod tests {
         for (name, csv) in [MS_FULL[1], MS_FULL[20], MS_FULL[0]] {
             go(name, ms_member(csv, 1, 5_000_000));
         }
-        for (name, csv) in [UCC_4G[4], UCC_4G[9]] {
+        for (name, csv) in [UCC_4G[4], UCC_4G[19]] {
             go(name, ucc_member(csv, 1, 5_000_000));
         }
         let (name, csv) = LUMOS5G[4];

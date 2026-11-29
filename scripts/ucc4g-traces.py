@@ -15,6 +15,13 @@
   （http://cs1dev.ucc.ie/misl/4G_Dataset/instructions_collecting_gnet.pdf）让测量软件循环“下载、停 5 秒”
   （“Set download time to 1000 seconds and 5 seconds for pause interval”），`I` 是两次下载之间软件没在下载，吞吐为 0 不代表没信号
   （全部 135 条里 `I` 的 14187 秒下行都是 0）；`D` 的秒吞吐为 0（4143 秒）是在下载却没有数据，当真的卡住或没信号，保留。
+- 波动大的加选（2026-11-29，主会话要求；a3-plan 第 22 节）：火车、开车各再加 6 条，公交再加 4 条，按数据挑，不手挑：
+  - 窗口同上（每条前 600 秒），只看 `D` 的秒；`D` 的秒不到 300 的不选（太短，放不满一次会话）；
+  - 三个量：下行吞吐的变异系数（标准差 ÷ 均值）、断网秒数（`D` 且下行为 0）、切换次数（相邻两个 `D` 的秒 CellID 不同；
+    CellID 只在这里用，不写进输出）；
+  - 同一类里每个量从大到小排名（并列取平均名次），三个名次相加，和最小的先选；和相同按文件名；已经选了的两条不再选；
+  - 选上的写成 ucc4g-<类>-3、-4……，头注释写原文件名里的日期时间（文件名是运营商字母加测量开始时刻，不含位置）
+    之外的三个量；运营商字母不写。
 """
 
 import csv
@@ -24,6 +31,61 @@ from datetime import datetime
 
 MOBILITY = ["static", "pedestrian", "car", "bus", "train"]
 KEEP_S = 600
+EXTRA = {"train": 6, "car": 6, "bus": 4}
+MIN_D_S = 300
+
+
+def volatility(path):
+    """前 KEEP_S 秒里（变异系数，断网秒数，切换次数，D 的秒数）。"""
+    seen = {}
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            seen.setdefault(datetime.strptime(r["Timestamp"], "%Y.%m.%d_%H.%M.%S"), r)
+    ts = sorted(seen)
+    d = [seen[t] for t in ts if (t - ts[0]).total_seconds() < KEEP_S and seen[t]["State"] != "I"]
+    dl = [int(r["DL_bitrate"] or 0) for r in d]
+    mean = sum(dl) / len(dl) if dl else 0
+    cv = (sum((x - mean) ** 2 for x in dl) / len(dl)) ** 0.5 / mean if mean > 0 else 0
+    outage = sum(1 for x in dl if x == 0)
+    handovers = sum(1 for a, b in zip(d, d[1:]) if a["CellID"] != b["CellID"])
+    return cv, outage, handovers, len(d)
+
+
+def ranks(values):
+    """从大到小的名次（1 起，并列取平均）。"""
+    order = sorted(range(len(values)), key=lambda i: -values[i])
+    out = [0.0] * len(values)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and values[order[j + 1]] == values[order[i]]:
+            j += 1
+        for k in range(i, j + 1):
+            out[order[k]] = (i + j) / 2 + 1
+        i = j + 1
+    return out
+
+
+def pick_volatile(src, m, taken):
+    names = sorted(n for n in os.listdir(os.path.join(src, m)) if n not in taken)
+    stats = {n: volatility(os.path.join(src, m, n)) for n in names}
+    names = [n for n in names if stats[n][3] >= MIN_D_S]
+    cols = [ranks([stats[n][k] for n in names]) for k in range(3)]
+    score = {n: sum(c[i] for c in cols) for i, n in enumerate(names)}
+    return [(n, stats[n]) for n in sorted(names, key=lambda n: (score[n], n))[: EXTRA.get(m, 0)]]
+
+
+def write(out, m, i, series, note):
+    with open(out, "w") as f:
+        f.write(
+            f"# UCC 4G LTE（Raca 等，MMSys 2018，doi:10.5281/zenodo.1219679，CC BY 4.0），{m} 的第 {i} 条，"
+            f"前 {len(series)} 秒{note}\n"
+            "# 已修改：只留每秒的下行、上行吞吐（kbit/s），去掉位置、小区、运营商、速度和信号各列，去重复秒；软件没在下载（State=I）的秒沿用上一秒；"
+            "转换：scripts/ucc4g-traces.py\n"
+            "# 秒,下行kbps,上行kbps\n"
+        )
+        for s, dl, ul in series:
+            f.write(f"{s},{dl},{ul}\n")
 
 
 def rows(path):
@@ -72,17 +134,14 @@ def main():
         for i, n in enumerate(picked, 1):
             series = rows(os.path.join(src, m, n))
             out = os.path.join(dst, f"ucc4g-{m}-{i}.csv")
-            with open(out, "w") as f:
-                f.write(
-                    f"# UCC 4G LTE（Raca 等，MMSys 2018，doi:10.5281/zenodo.1219679，CC BY 4.0），{m} 的第 {i} 条，"
-                    f"前 {len(series)} 秒\n"
-                    "# 已修改：只留每秒的下行、上行吞吐（kbit/s），去掉位置、小区、运营商、速度和信号各列，去重复秒；软件没在下载（State=I）的秒沿用上一秒；"
-                    "转换：scripts/ucc4g-traces.py\n"
-                    "# 秒,下行kbps,上行kbps\n"
-                )
-                for s, dl, ul in series:
-                    f.write(f"{s},{dl},{ul}\n")
+            write(out, m, i, series, "")
             print(out, len(series))
+        for i, (n, (cv, outage, ho, d)) in enumerate(pick_volatile(src, m, set(picked)), len(picked) + 1):
+            series = rows(os.path.join(src, m, n))
+            out = os.path.join(dst, f"ucc4g-{m}-{i}.csv")
+            note = f"；波动大的加选：测量开始 {n[2:-4]}，变异系数 {cv:.2f}、断网 {outage} 秒、切换 {ho} 次（{d} 个下载中的秒）"
+            write(out, m, i, series, note)
+            print(out, len(series), f"{cv:.2f}", outage, ho, d)
 
 
 if __name__ == "__main__":
