@@ -182,6 +182,18 @@ struct State {
     window_max: Duration,
     /// 上次写诊断日志以来系统那一层的计数（系统不告诉我们时为 `None`）。
     sys: Option<SysCounts>,
+    /// 有新画面时通知会话（见 [`ScreenSource::on_new_frame`]）。
+    notify_session: Option<Wake>,
+}
+
+/// 会话登记的“有新画面了”通知。
+#[derive(Clone)]
+struct Wake(Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Wake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wake")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -238,14 +250,18 @@ impl Shared {
             return reusable(frame);
         }
         drop(previous);
-        let (old, returned) = {
+        let (old, returned, wake) = {
             let mut st = self.lock();
             let old = st.latest.replace(frame);
             st.seq = st.seq.saturating_add(1);
             st.stats.frames = st.seq;
-            (old, st.returned.take())
+            (old, st.returned.take(), st.notify_session.clone())
         };
         self.wake.notify_all();
+        // 在锁外通知会话：它会马上来取（取的时候要拿这把锁）
+        if let Some(Wake(wake)) = wake {
+            wake();
+        }
         // 会话还拿着的画面不能复用；会话还回来的、或者会话根本没取过的旧画面可以。
         [returned, old].into_iter().flatten().find_map(reusable)
     }
@@ -442,6 +458,10 @@ impl ScreenSource for ScreenCapture {
     fn set_target_size(&mut self, size: (u16, u16)) {
         self.shared.lock().target = Some(size);
         self.shared.wake.notify_all();
+    }
+
+    fn on_new_frame(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.shared.lock().notify_session = Some(Wake(wake));
     }
 
     fn stats_line(&mut self) -> Option<String> {
@@ -722,6 +742,25 @@ mod tests {
             line.ends_with("合成到拿到最长 3.0 ms，两次问最长隔 4.0 ms"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn tells_the_session_about_each_new_frame() {
+        let s = script(&[Step::Color(1)]);
+        let mut cap = ScreenCapture::start(1000, opener(&s), Duration::from_secs(5)).unwrap();
+        let woken = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&woken);
+        cap.on_new_frame(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        // 内容一样的不算新画面，不通知；两次真的变化各通知一次
+        push(
+            &s,
+            &[Step::Color(1), Step::Color(2), Step::Idle, Step::Color(3)],
+        );
+        drain(&s);
+        assert_eq!(woken.load(Ordering::Relaxed), 2);
+        assert_eq!(color(&mut cap), 3);
     }
 
     #[test]

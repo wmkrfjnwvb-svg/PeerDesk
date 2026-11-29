@@ -318,6 +318,10 @@ impl ScreenSource for Watched {
     fn stats_line(&mut self) -> Option<String> {
         self.inner.stats_line()
     }
+
+    fn on_new_frame(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.inner.on_new_frame(wake);
+    }
 }
 
 async fn host_main(

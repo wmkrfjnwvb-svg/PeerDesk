@@ -72,6 +72,20 @@ pub trait ScreenSource: Send {
     fn stats_line(&mut self) -> Option<String> {
         None
     }
+
+    /// 登记“有新画面了”的通知：来源每交出一幅新画面就调一次 `wake`（可以在别的线程上调，不能阻塞），
+    /// 会话马上去取、去编，不等下一个节拍。WebRTC 的桌面采集也是交来就编（采集回调直接进编码队列）。
+    /// 不支持的来源不用管：会话照旧按节拍取。
+    fn on_new_frame(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
+}
+
+/// 等下一个节拍，或者来源说有新画面了，先到先算。两者都不会丢：节拍错过了按 `Skip` 补一次，
+/// `Notify::notify_one` 在没人等时留一张票，下次一等就到。
+async fn tick_or_wake(ticker: &mut tokio::time::Interval, wake: &tokio::sync::Notify) {
+    tokio::select! {
+        _ = ticker.tick() => {}
+        () = wake.notified() => {}
+    }
 }
 
 /// 起始码率（办公策略的值，为什么见 [`ContentPolicy::OFFICE`]）。
@@ -370,6 +384,13 @@ pub async fn serve(
 
     let mut ticker = tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(opts.fps)));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // 画面一变就取、就编，不等节拍（节拍平均多等半个间隔，60 Hz 时约 8 ms、最多 16.7 ms：
+    // 2026-11-29 Windows 被控实测，“注入→画面变了”里就含着这一段）。节拍还在：补清晰、检查超时照旧按它走。
+    let frame_wake = Arc::new(tokio::sync::Notify::new());
+    {
+        let wake = Arc::clone(&frame_wake);
+        source.on_new_frame(Arc::new(move || wake.notify_one()));
+    }
     let mut receiver = InputReceiver::new();
     let mut keys = KeyState::new();
     let mut file_tasks: Vec<JoinHandle<Result<Vec<FileResult>, NetError>>> = Vec::new();
@@ -634,6 +655,10 @@ pub async fn serve(
             // 编码线程交回一帧：切片发出。
             done = encoded_rx.recv() => {
                 encoding = false;
+                // 编的这段时间里画面又变了：马上去编最新的那一幅，不等下一个节拍
+                if pending_change {
+                    frame_wake.notify_one();
+                }
                 let (job, result, took, convert, timing, changed, captured_at) = match done {
                     Some(done) => done,
                     None => {
@@ -774,7 +799,7 @@ pub async fn serve(
                 }
                 last_stats = now;
             }
-            _ = ticker.tick() => {
+            () = tick_or_wake(&mut ticker, &frame_wake) => {
                 // 先取变化计数再取画面：中间变了的话，下一帧会再编一次，不会漏。
                 let seq = source.change_seq();
                 let Some(frame) = source.frame() else {
