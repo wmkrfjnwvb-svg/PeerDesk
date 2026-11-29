@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use peerdesk_e2e::population::{parse, scenario, MANIFEST};
+use peerdesk_e2e::population::{parse, scenario, Source, MANIFEST};
 use peerdesk_e2e::{run, Action, Phase};
 
 /// 10 秒：打字、停、滚动、停、视频、停。
@@ -25,7 +25,21 @@ fn short_workload() -> Vec<Phase> {
 
 #[test]
 fn every_cell_of_the_population_runs() {
-    let cells = parse(MANIFEST).unwrap();
+    // 网络类型的格子全跑；轨迹成员只挑 5 条（微软换参数最多的两通、UCC 车上和火车上各一条、Starlink 一次）：
+    // 全跑 63 格本地 4 线程 78 秒，按 CI 是本地的 2 倍估超过 2 分钟的预算。全部成员在本地的总体里跑
+    let keep = [
+        "ms-02560",
+        "ms-09235",
+        "ucc4g-car-1",
+        "ucc4g-train-2",
+        "starlink-2025-04-11-15-16-16",
+    ];
+    let cells: Vec<_> = parse(MANIFEST)
+        .unwrap()
+        .into_iter()
+        .filter(|c| matches!(c.source, Source::Type(_)) || keep.contains(&c.name.as_str()))
+        .collect();
+    assert_eq!(cells.len(), 26 + keep.len(), "清单里的格子或成员名变了");
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     let jobs = std::thread::available_parallelism()
