@@ -14,3 +14,7 @@
 | WebRTC 的 H.264 封装 | WebRTC `modules/video_coding/codecs/h264` |
 
 逐项对照的结论：`chrome-windows.md`、`chrome-mac.md`、`chrome-linux.md`。
+
+## Chrome 远程桌面（remoting/）
+
+和我们同一个场景，比通用 WebRTC 更直接可抄。读过的结论见 `chrome-remote-desktop.md`。

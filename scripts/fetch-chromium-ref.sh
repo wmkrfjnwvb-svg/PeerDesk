@@ -14,7 +14,8 @@ fi
 git -C chromium sparse-checkout set \
     media/gpu/windows media/gpu/mac media/gpu/vaapi media/base/win gpu/config \
     media/capture/video/win media/capture/video/mac media/capture/video/linux \
-    content/browser/media/capture
+    content/browser/media/capture \
+    remoting/protocol remoting/codec remoting/base remoting/host remoting/client remoting/proto
 if [ ! -d webrtc ]; then
     git clone -q --depth 1 --filter=blob:none --sparse https://webrtc.googlesource.com/src webrtc
 fi
