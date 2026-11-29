@@ -31,6 +31,7 @@ pub mod qp;
 pub mod slice_qp;
 #[cfg(feature = "soft")]
 pub mod soft;
+pub mod sps;
 pub mod stall;
 #[cfg(target_os = "linux")]
 mod vaapi;
@@ -1538,6 +1539,9 @@ impl H264Encoder {
         fresh: bool,
         qp: Option<u8>,
     ) -> EncodedFrame {
+        // SPS 改成“不重排、不多攒帧”，让对端的解码器解完就交出（照 WebRTC 的发送端，见 sps 模块）
+        let rewritten = sps::rewrite_outgoing(data);
+        let data: &[u8] = &rewritten;
         if key {
             // 为什么出了关键帧：要求的原因，或者第一帧 / 尺寸变了，或者编码器自己出的
             self.timing.key_reason = if !self.key_reason.is_empty() {
@@ -4323,5 +4327,7 @@ mod sps_profile {
             0,
             "constraint_set1_flag：和 Main 兼容"
         );
+        // 发出去的 SPS 约定了不重排、不多攒帧（见 sps 模块）
+        assert!(sps::forbids_reordering(sps));
     }
 }
