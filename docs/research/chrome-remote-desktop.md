@@ -51,7 +51,7 @@ WebRTC 本身是为视频通话设计的，CRD 是 Google 把它改成远程桌�
 
 ## 4. 还没核实的（不拿来改代码）
 
-- GoogCC 在应用受限时到底多久探测一次、探多大：发送端审查在读 `goog_cc`，等它交回再核对。
-- WebRTC 对屏幕内容什么时候要求降帧率（`VideoStreamEncoder` 的自适应、降级偏好）：等发送端审查。
+- ~~GoogCC 应用受限时多久探一次~~：**已核实**（发送端审查，主会话复核）：5 秒一次，探到当前估计的 2 倍（`probe_controller.cc:96-97`）。
+- ~~WebRTC 什么时候要求屏幕源降帧率~~：**已核实**：屏幕内容的降级偏好是“保分辨率”，按 QP 和按带宽的画质缩放都只在“可降分辨率”时开，所以屏幕共享里不开（`video_stream_encoder_resource_manager.cc:72-80`）；只有 CPU 过载要求降帧率，网络不够只逐帧丢帧。
 - CRD 的客户端怎么解码、上屏：没读 `remoting/client`，接收端审查覆盖 WebRTC 的接收端，CRD 客户端另外看。
 - Chrome 软件码控在 Intel Quick Sync 上的实测效果：要在办公室真机上量。
