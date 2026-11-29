@@ -46,8 +46,9 @@ pub struct ScalePolicy {
     /// 还是起始值，真实 400 kbps 的链路上会按 4 Mbps 算、过早升回原尺寸）。
     delivered_bps: Option<u64>,
     /// 最近一个够大的帧（关键帧，或者不比最近关键帧小的普通帧）送达的实测速度：只给画面停下以后升分辨率用
-    /// （[`Self::on_idle`]）。画面在动时升（[`Self::decide`]）仍只按关键帧测的 `delivered_bps`：
-    /// 两种都用最近值的版本在窄带上过早升了，144 次配对冻结 +0.5 ± 0.2（ms-02683 29 → 62）。
+    /// （[`Self::on_idle`]），而且按画面在动时的时限 [`UP_WITHIN_US`]：停顿随时可能接着操作，和画面在动时一样怕
+    /// 升级关键帧堵住下一次操作。原来按关键帧测的规则原样保留。两个原型的教训（144 次配对）：最近值也用在画面在动时，
+    /// 或者停顿时也用 1.5 秒的时限，窄带上都过早升了，冻结 +0.5（ms-02683 29 → 62、66）。
     recent_bps: Option<u64>,
     since: Option<Time>,
     /// 画面上一次变化的时间（不是编帧的时间：窄带宽上画面在变时也会因为在途上限、降帧率而一阵子不编帧）。
@@ -156,8 +157,12 @@ impl ScalePolicy {
         };
         if still.is_some_and(|t| t >= IDLE_AFTER_US)
             && self
-                .full_transfer_us(rate_bps, key_pending, self.recent_bps)
+                .full_transfer_us(rate_bps, key_pending, self.delivered_bps)
                 .is_some_and(|t| t <= within)
+            || still.is_some_and(|t| t >= IDLE_AFTER_US)
+                && self
+                    .full_transfer_us(rate_bps, key_pending, self.recent_bps)
+                    .is_some_and(|t| t <= UP_WITHIN_US)
         {
             self.permille = FULL_PERMILLE;
             self.since = Some(now);
