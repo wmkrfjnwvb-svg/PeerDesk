@@ -1898,6 +1898,11 @@ impl RateEstimator for ClassicV1 {
         } else {
             (low_us, high_us)
         };
+        // 放宽时的常驻队列只在自己发得多（送达到码率六成以上）时才算：趋势平、自己只发几十 kbps 时一直排着的队
+        // 不是自己堆的（别人的下载、Wi-Fi 变慢），降自己的码率排不掉它，只会一路减半到底线。
+        // 11-30 局域网 Win 控 Win：RTT 18 → 50 ms，常驻排队 30–68 ms、送达 19–90 kbps，12 秒里 11364 → 100 kbps，
+        // 画面一直糊（docs/research/Y-1130-findings.md）。链路真变窄时自己的流量会让趋势变成过载或发送端积压，
+        // 走的是另外两条路，不受影响。
         let queue_high = queue_us > high_cmp && contiguous;
         // 固有丢包慢慢跟（每份反馈 1/128，反馈 20 ms 一次时约 2.5 秒）
         let loss = u64::from(fb.loss_permille).saturating_mul(1000);
@@ -1924,7 +1929,11 @@ impl RateEstimator for ClassicV1 {
                 };
                 // 应用受限时送达速率只是“要发的量”，不是链路能力：一次最多降一半（每个往返一次，真拥塞时
                 // 几个往返也就降下来了），不一下降到要发的量的 85%（轻操作时就是底线）
-                let target = if relaxed {
+                // 包串刚测得的容量是送达速率的两倍以上：这份送达速率不是链路的能力（反馈区间里有空闲，读数被稀释），
+                // 和应用受限时一样一次最多降一半。11-30：起步探测刚测得 18266 kbps，下一份反馈送达 666 kbps，
+                // 25787 → 566 kbps。链路真变窄时每个往返还能再降，几个往返就到位。
+                let diluted = capacity.is_some_and(|c| c > recv_bps.saturating_mul(2));
+                let target = if relaxed || diluted {
                     target.max(self.rate_bps / 2)
                 } else {
                     target
@@ -3131,6 +3140,12 @@ mod tests {
                         recv_bps.saturating_mul(u64::from(p.decrease_permille)) / 1000
                     } else {
                         self.rate_bps.saturating_mul(u64::from(p.decrease_permille)) / 1000
+                    };
+                    // 11-30 加的唯一一条：包串容量是送达速率的两倍以上时一次最多降一半
+                    let target = if capacity.is_some_and(|c| c > recv_bps.saturating_mul(2)) {
+                        target.max(self.rate_bps / 2)
+                    } else {
+                        target
                     };
                     self.rate_bps = self.rate_bps.min(target).clamp(self.min_bps, self.max_bps);
                     self.last_decrease = Some(now);

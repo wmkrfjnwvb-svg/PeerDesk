@@ -88,6 +88,8 @@ pub const BIG_FRAME_US: u64 = ContentPolicy::OFFICE.big_frame_us;
 const STARTUP_FRAMES: u32 = 60;
 /// 码率到这么多才限 QP（宽带）：窄带上限住 QP 会让一帧要传很久，窄带的规则已经按微软轨迹量过、调过，不动。
 const WIDE_BPS: u64 = 8_000_000;
+/// 开了以后码率低于这个才关（滞回）：11-30 局域网日志里码率在 8 Mbps 上下来回，上限开关切了 38 次。
+const WIDE_OFF_BPS: u64 = 5_000_000;
 /// 最小 QP：补清晰时能达到的画质上限。
 const MIN_QP: u8 = qp::MIN_QP;
 #[cfg(feature = "soft")]
@@ -789,6 +791,8 @@ pub struct H264Encoder {
     /// 这场会话最近一帧的帧号（从 1 起）：前 [`STARTUP_FRAMES`] 帧算“刚连上”，可以先糊后清楚。
     /// 用帧号不用墙上时钟：仿真按虚拟时间跑，结果不能随机器快慢变。
     frame_id: u32,
+    /// 现在算不算宽带（[`WIDE_BPS`] 开、低于 [`WIDE_OFF_BPS`] 才关）。
+    wide: bool,
     /// 下一帧强制用的 QP（见 [`H264Encoder::coarse_next`]）。
     coarse_qp: Option<u8>,
     /// 软件编码刚编完的一帧：补清晰补完了没有（交给 `finish` 定还要不要补）。
@@ -890,6 +894,7 @@ impl H264Encoder {
             last_budget: 0,
             qp: qp::QpControl::default(),
             frame_id: 0,
+            wide: false,
             coarse_qp: None,
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
@@ -1159,8 +1164,9 @@ impl H264Encoder {
     }
 
     /// 宽带、连上以后变化帧的 QP 上限（产品负责人 11-30：“刚连接上可以模糊变清晰，但是连接成功后不应该这样”）。
-    fn wide_cap(&self, bps: u64) -> Option<u8> {
-        (self.frame_id > STARTUP_FRAMES && bps >= WIDE_BPS).then_some(qp::WIDE_MAX_QP)
+    fn wide_cap(&mut self, bps: u64) -> Option<u8> {
+        self.wide = bps >= if self.wide { WIDE_OFF_BPS } else { WIDE_BPS };
+        (self.frame_id > STARTUP_FRAMES && self.wide).then_some(qp::WIDE_MAX_QP)
     }
 
     /// 交给硬件编码器之前定这一帧怎么编：返回给它的码率，和逐帧 QP 模式下这一帧的种类、QP。
@@ -1209,7 +1215,8 @@ impl H264Encoder {
                 .saturating_mul(self.big_frame_us)
                 / 8_000_000
         };
-        self.qp.set_cap(self.wide_cap(bps));
+        let cap = self.wide_cap(bps);
+        self.qp.set_cap(cap);
         let qp = self
             .qp
             .next(kind, target, key_allowed, pixels, None)
@@ -1471,7 +1478,8 @@ impl H264Encoder {
         } else {
             self.bps.saturating_mul(self.big_frame_us) / 8_000_000
         };
-        self.qp.set_cap(self.wide_cap(self.bps));
+        let cap = self.wide_cap(self.bps);
+        self.qp.set_cap(cap);
         let qp = self.coarse_qp.take().unwrap_or_else(|| {
             self.qp
                 .next(kind, target, key_allowed, pixels, area.map(|a| a.by_detail))
@@ -2020,6 +2028,19 @@ mod tests {
     use super::*;
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
     use std::sync::Arc;
+
+    #[test]
+    fn the_wide_cap_has_hysteresis_and_waits_for_the_startup_frames() {
+        let mut e = H264Encoder::new(30);
+        e.frame_id = STARTUP_FRAMES;
+        assert_eq!(e.wide_cap(WIDE_BPS), None, "刚连上的帧不限");
+        e.frame_id = STARTUP_FRAMES + 1;
+        assert_eq!(e.wide_cap(WIDE_BPS), Some(qp::WIDE_MAX_QP));
+        assert_eq!(e.wide_cap(WIDE_OFF_BPS), Some(qp::WIDE_MAX_QP), "开了以后到 5 Mbps 还开着");
+        assert_eq!(e.wide_cap(WIDE_OFF_BPS - 1), None);
+        assert_eq!(e.wide_cap(WIDE_BPS - 1), None, "关了以后要回到 8 Mbps 才开");
+        assert_eq!(e.wide_cap(WIDE_BPS), Some(qp::WIDE_MAX_QP));
+    }
 
     /// 亮度的 PSNR：H.264 用 4:2:0，色度的损失不算在内。
     fn psnr(a: &Screen, b: &Screen) -> f64 {
