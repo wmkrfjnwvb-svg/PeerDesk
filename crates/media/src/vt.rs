@@ -333,6 +333,12 @@ struct EncodeSlot {
     ready: std::sync::Condvar,
 }
 
+/// 帧间隔的下限（微秒，1/120 秒）：间隔再短也按这么长分码率（Chrome 远程桌面 `kMinFrameDuration`）。
+const MIN_FRAME_US: i64 = 1_000_000 / 120;
+/// 帧间隔的上限（微秒，1/15 秒）：静止后的第一帧最多按这么长分码率，不会一帧用掉几秒的量
+/// （Chrome 远程桌面 `kMaxFrameDuration`）。
+const MAX_FRAME_US: i64 = 1_000_000 / 15;
+
 /// 一个硬件编码会话。
 pub struct VtEncoder {
     session: CFTypeRef,
@@ -340,7 +346,10 @@ pub struct VtEncoder {
     width: u32,
     height: u32,
     fps: i32,
-    frame: i64,
+    /// 下一帧的时间戳（微秒）。
+    pts_us: i64,
+    /// 上一帧交给编码器的时刻。
+    last_submit: Option<std::time::Instant>,
     bps: u64,
     opts: VtOptions,
     /// 最近一次设 `DataRateLimits` 的结果（0 成功；不成功时码控缓冲没设上，日志写一次）。
@@ -672,7 +681,8 @@ impl VtEncoder {
             width,
             height,
             fps: i32::try_from(fps.max(1)).unwrap_or(30),
-            frame: 0,
+            pts_us: 0,
+            last_submit: None,
             bps: 0,
             opts,
             limits_status: 0,
@@ -928,6 +938,19 @@ impl VtEncoder {
             ));
         }
         self.set_bitrate(bps);
+        // 时间戳按这一帧离上一帧的实际间隔给，夹在 1/120–1/15 秒（照 Chrome 远程桌面
+        // `remoting/protocol/webrtc_video_encoder_wrapper.cc:236`、`:83-84`）。VideoToolbox 按时间戳分码率：
+        // 以前固定按 1/帧率上限（1/60 秒）给，画面变了才出帧、实际间隔 30–75 ms，静止后的第一帧间隔好几秒，
+        // 每帧都只分到 1/60 秒的量，切换、刷新、刚连上的那一帧 QP 39–42，满屏方块（2026-11-30 用户日志，
+        // Mac 2880×1800 被控）。Chrome 自己按配置帧率造时间戳，但它的帧率是 WebRTC 量出来的实际输入帧率。
+        let now = std::time::Instant::now();
+        let step_us = self.last_submit.map_or(MAX_FRAME_US, |last| {
+            i64::try_from(now.duration_since(last).as_micros())
+                .unwrap_or(MAX_FRAME_US)
+                .clamp(MIN_FRAME_US, MAX_FRAME_US)
+        });
+        self.last_submit = Some(now);
+        self.pts_us = self.pts_us.saturating_add(step_us);
         let props = force_key.then(|| {
             dict1(unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame }, unsafe {
                 kCFBooleanTrue
@@ -935,8 +958,8 @@ impl VtEncoder {
         });
         // SAFETY: 会话、图像缓冲有效；属性字典在调用期间有效。
         unsafe {
-            let pts = CMTimeMake(self.frame, self.fps);
-            let duration = CMTimeMake(1, self.fps);
+            let pts = CMTimeMake(self.pts_us, 1_000_000);
+            let duration = CMTimeMake(step_us, 1_000_000);
             let mut info = 0u32;
             check(
                 VTCompressionSessionEncodeFrame(
@@ -951,7 +974,6 @@ impl VtEncoder {
                 "编码",
             )?;
         }
-        self.frame = self.frame.saturating_add(1);
         Ok(())
     }
 
