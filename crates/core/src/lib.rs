@@ -37,6 +37,7 @@ pub mod desktop_sim;
 pub mod error;
 pub mod estimator;
 pub mod file;
+pub mod flow;
 pub mod frame;
 pub mod governor;
 pub mod input;
