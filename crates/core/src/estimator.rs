@@ -1898,11 +1898,6 @@ impl RateEstimator for ClassicV1 {
         } else {
             (low_us, high_us)
         };
-        // 放宽时的常驻队列只在自己发得多（送达到码率六成以上）时才算：趋势平、自己只发几十 kbps 时一直排着的队
-        // 不是自己堆的（别人的下载、Wi-Fi 变慢），降自己的码率排不掉它，只会一路减半到底线。
-        // 11-30 局域网 Win 控 Win：RTT 18 → 50 ms，常驻排队 30–68 ms、送达 19–90 kbps，12 秒里 11364 → 100 kbps，
-        // 画面一直糊（docs/research/Y-1130-findings.md）。链路真变窄时自己的流量会让趋势变成过载或发送端积压，
-        // 走的是另外两条路，不受影响。
         let queue_high = queue_us > high_cmp && contiguous;
         // 固有丢包慢慢跟（每份反馈 1/128，反馈 20 ms 一次时约 2.5 秒）
         let loss = u64::from(fb.loss_permille).saturating_mul(1000);
