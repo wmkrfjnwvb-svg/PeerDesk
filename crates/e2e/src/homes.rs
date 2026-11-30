@@ -14,8 +14,9 @@
 use peerdesk_core::path::segments::{Segment, SegmentedConfig};
 use peerdesk_core::path::{
     Aqm, BottleneckConfig, Capacity, CrossSpec, Delay, Dir, DirConfig, Loss, Noise, PathConfig,
-    QueueLimit, TcpConfig,
+    QueueLimit, Receiver, TcpConfig,
 };
+use peerdesk_core::sim::{Busy, Doze, Spikes};
 use peerdesk_core::time::Time;
 
 use crate::{SegmentCross, SegmentedPlan};
@@ -140,6 +141,86 @@ pub fn a_uploading(plan: &mut SegmentedPlan, start: Time, aqm: bool) {
     ));
 }
 
+/// 2026-11-30 用户实测“局域网 Win 控 Win”的复刻（量尺，不是门槛）：两台 Windows 在同一个 Wi-Fi 局域网里，
+/// 被控端 1920×1080、Quick Sync 硬编、经典估计器 classic-v1、画像 stable。数据来自被控端日志 05:15:23–05:16:49 那一次会话
+/// （`scripts/log-to-trace.py` 抽出的每秒数据，共 87 秒）；日志不进仓库，下面的数是从它量出来的。
+///
+/// - 链路容量 25 Mbps：起步探测 05:15:23 “链路容量至少 26530 kbps”；交叉流量期间包串测得 10–42 Mbps（噪声大），
+///   取日志给的 18–26 Mbps 区间的上沿附近；
+/// - 单程 6 ms：会话里 RTT 最小 13 ms、安静时中位 16 ms（反向另算，两个方向各 6 ms，余下是抖动和排队）；
+/// - 安静时的排队读数：中位 6 ms、p90 14 ms（日志 05:15:25–05:15:41 的 19 秒），和 `e2e.rs` 的 `real_log_rhythm`
+///   用同一组 Wi-Fi 噪声（3 ms 不乱序抖动、省电唤醒 50/25 ms、尖峰、接收端偶尔忙）标定；
+/// - 没有随机丢包：整段日志每秒的丢包都是 0‰；
+/// - 交叉流量：05:15:44 起（会话第 21 秒）RTT 从 15 ms 涨到 41–72 ms（中位 54 ms，比安静时多 38 ms），排队读数中位 28、
+///   p90 44、最大 65 ms，延迟趋势 −1.8 到 +2.6 ms（平的），05:16:38（第 75 秒）RTT 回到 25 ms 以下，共 54 秒。
+///   用一条发不完的 TCP（别人在下载）挂在局域网段正向（画面方向）、排队上限 50 ms 的丢尾瓶颈上：TCP 锯齿的下半在
+///   BDP 之上，排队常驻 20–50 ms、趋势是平的，和日志同形。交叉流的往返只有这一段自己的 12 ms（比真实下载短），
+///   所以它在满队列时比真实的更“凶”，丢尾偶尔也会丢我们的包（日志里一个都没有，见测量报告）。
+pub const LAN_REPLICA_CROSS_START_US: u64 = 21_000_000;
+/// 见 [`LAN_REPLICA_CROSS_START_US`]：交叉流量撤掉的时刻（会话第 75 秒）。
+pub const LAN_REPLICA_CROSS_END_US: u64 = 75_000_000;
+/// 日志里的局域网链路容量（比特每秒），见 [`LAN_REPLICA_CROSS_START_US`]。
+pub const LAN_REPLICA_RATE_BPS: u64 = 25_000_000;
+
+/// 2026-11-30 复刻的局域网 Wi-Fi 一个方向，见 [`LAN_REPLICA_CROSS_START_US`]。
+#[must_use]
+pub fn lan_replica_wifi() -> DirConfig {
+    DirConfig {
+        bottleneck: BottleneckConfig {
+            capacity: Capacity::Constant {
+                rate_bps: LAN_REPLICA_RATE_BPS,
+            },
+            limit: QueueLimit::delay(50_000),
+            aqm: Aqm::TailDrop,
+        },
+        delay: Delay::Fixed(6_000),
+        noise: Noise {
+            jitter_us: 3_000,
+            fifo_jitter: true,
+            spikes: Some(Spikes {
+                every_us: 700_000,
+                length_us: 30_000,
+                max_us: 28_000,
+            }),
+            doze: Some(Doze {
+                idle_us: 50_000,
+                wake_us: 25_000,
+            }),
+            ..Noise::default()
+        },
+        receiver: Receiver {
+            busy: Some(Busy {
+                every_us: 500_000,
+                length_us: 20_000,
+            }),
+            ..Receiver::default()
+        },
+        ..DirConfig::default()
+    }
+}
+
+/// 2026-11-30 局域网 Win 控 Win 的网络：只有 A 的局域网一段有东西（Wi-Fi），其余四段什么都不加；
+/// `cross_bytes` 是交叉的那条 TCP 要发的字节数，`None` 是不加交叉流量（对照）。
+/// 交叉流量没有“撤掉”的接口，所以用有限的字节数：54 秒实际送达约 164 MB（满速 25 Mbps 是 169 MB，扣掉头部和我们自己的流量，测量校准）。
+#[must_use]
+pub fn lan_replica(cross_bytes: Option<u64>) -> SegmentedPlan {
+    let mut plan = SegmentedPlan::default();
+    plan.start.segment_mut(Segment::ALan).forward = lan_replica_wifi();
+    plan.start.segment_mut(Segment::ALan).reverse = lan_replica_wifi();
+    if let Some(bytes) = cross_bytes {
+        plan.cross.push(SegmentCross::new(
+            Segment::ALan,
+            Dir::Forward,
+            CrossSpec::Tcp {
+                cfg: TcpConfig::default(),
+                start: Time(LAN_REPLICA_CROSS_START_US),
+                bytes: Some(bytes),
+            },
+        ));
+    }
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -169,6 +250,37 @@ mod tests {
         assert_eq!(homes.segment(Segment::AEgress).forward, cable_up());
         assert_eq!(homes.segment(Segment::BEgress).forward, cable_down());
         assert_eq!(homes.segment(Segment::BEgress).reverse, cable_up());
+    }
+
+    #[test]
+    fn the_lan_replica_puts_wifi_and_the_download_where_the_log_says() {
+        let plan = lan_replica(Some(160_000_000));
+        let wifi = lan_replica_wifi();
+        let lan = plan.start.segment(Segment::ALan);
+        assert_eq!((&lan.forward, &lan.reverse), (&wifi, &wifi));
+        assert_eq!(
+            wifi.bottleneck.capacity,
+            Capacity::Constant {
+                rate_bps: LAN_REPLICA_RATE_BPS
+            }
+        );
+        // 其余四段什么都不加
+        for s in [
+            Segment::AEgress,
+            Segment::Public,
+            Segment::BEgress,
+            Segment::BLan,
+        ] {
+            assert_eq!(plan.start.segment(s), &PathConfig::default());
+        }
+        assert_eq!(plan.cross.len(), 1);
+        assert_eq!(plan.cross[0].segment, Segment::ALan);
+        assert_eq!(plan.cross[0].dir, Dir::Forward);
+        assert!(matches!(
+            plan.cross[0].spec,
+            CrossSpec::Tcp { start, bytes: Some(160_000_000), .. } if start == Time(LAN_REPLICA_CROSS_START_US)
+        ));
+        assert!(lan_replica(None).cross.is_empty());
     }
 
     fn session(plan: SegmentedPlan) -> crate::Outcome {
