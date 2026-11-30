@@ -350,6 +350,8 @@ pub struct VtEncoder {
     pts_us: i64,
     /// 上一帧交给编码器的时刻。
     last_submit: Option<std::time::Instant>,
+    /// 现在设着的每帧 QP 上限（0 表示没设过）。
+    max_qp: u8,
     bps: u64,
     opts: VtOptions,
     /// 最近一次设 `DataRateLimits` 的结果（0 成功；不成功时码控缓冲没设上，日志写一次）。
@@ -683,6 +685,7 @@ impl VtEncoder {
             fps: i32::try_from(fps.max(1)).unwrap_or(30),
             pts_us: 0,
             last_submit: None,
+            max_qp: 0,
             bps: 0,
             opts,
             limits_status: 0,
@@ -837,6 +840,26 @@ impl VtEncoder {
                 limits.0,
             )
         }
+    }
+
+    /// 设每帧 QP 上限（`kVTCompressionPropertyKey_MaxAllowedFrameQP`，macOS 12 起有；`None` 恢复成 51、不限）：
+    /// 码控不能把帧编得比它更粗，宁可超码率（宽带、连上以后切换和滚动不出方块，见 `qp::WIDE_MAX_QP`）。
+    /// 变了才设；系统不接受时日志写一次。
+    pub fn set_max_qp(&mut self, qp: Option<u8>) {
+        let want = qp.unwrap_or(51);
+        if want == self.max_qp {
+            return;
+        }
+        let key = cf_string(c"MaxAllowedFrameQP");
+        let value = number_i32(i32::from(want));
+        // SAFETY: 会话有效；键和值是刚创建的对象，调用期间有效。
+        let status = unsafe { VTSessionSetProperty(self.session, key.0, value.0) };
+        if status != 0 && self.max_qp == 0 {
+            log::warn!("视频编码：VideoToolbox 不接受每帧 QP 上限 MaxAllowedFrameQP（{status}），连上以后的方块限不住");
+        } else if status == 0 {
+            log::info!("视频编码：VideoToolbox 每帧 QP 上限设成 {want}");
+        }
+        self.max_qp = want;
     }
 
     /// 设每帧最低 QP（`kVTCompressionPropertyKey_MinAllowedFrameQP`，macOS 13 起有）：码控不能把帧编得比它更细，

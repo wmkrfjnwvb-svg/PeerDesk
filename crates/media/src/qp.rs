@@ -35,6 +35,13 @@ pub const KEY_BYTES_PER_MEGAPIXEL: u64 = 100_000;
 const QP_STEP_PERMILLE: u64 = 1104;
 /// 画面在变时 QP 每帧最多加多少、减多少。
 const MAX_UP: i32 = 10;
+/// 宽带、连上以后（见 [`QpControl::set_cap`]）变化帧每帧最多升几个 QP：照 Chrome `H264RateController`
+/// （`media/gpu/h264_rate_controller.cc:797-807`，上限 max(上一帧 + 3, …)）。一下升 10 会出锯齿：一帧超了预算就糊一大截。
+const CAPPED_MAX_UP: i32 = 3;
+/// 宽带、连上以后变化帧和关键帧的 QP 上限：产品负责人 11-30 定的规则“只有刚连上可以先糊后清楚，连上以后滚动、
+/// 切换、刷新不能先糊”。11-30 日志（Mac 2880×1800）里看着清楚的帧 QP 25–29，出方块的 39–42；Chrome 桌面的上限是 35
+/// （`mf_video_encoder_util.h:119`）。30 是初值，按用户实测的日志标定。
+pub const WIDE_MAX_QP: u8 = 30;
 const MAX_DOWN: i32 = 2;
 /// 关键帧最低 QP：再低关键帧大得不成比例，清晰度靠之后补。
 const KEY_MIN_QP: u8 = 22;
@@ -75,6 +82,8 @@ pub struct QpControl {
     /// 上一次画面在变时用的 QP。
     change_qp: Option<u8>,
     max_qp: u8,
+    /// 变化帧、关键帧的 QP 上限（宽带、连上以后才有，见 [`Self::set_cap`]）。
+    cap: Option<u8>,
 }
 
 impl Default for QpControl {
@@ -108,6 +117,28 @@ impl QpControl {
             key_density: KEY_BYTES_PER_MEGAPIXEL,
             change_qp: None,
             max_qp: max_qp.clamp(MIN_QP, MAX_QP),
+            cap: None,
+        }
+    }
+
+    /// 设变化帧、关键帧的 QP 上限（`None` 不限）：有上限时变化帧每帧最多升 [`CAPPED_MAX_UP`]，
+    /// 宁可帧大一点、晚几十毫秒也不出方块。补清晰的帧不受影响（它们本来就往下补）。
+    pub fn set_cap(&mut self, cap: Option<u8>) {
+        self.cap = cap;
+    }
+
+    /// QP `q` 在上限之内（没有上限时总是）。
+    #[must_use]
+    pub fn allows(&self, q: u8) -> bool {
+        self.cap.is_none_or(|c| q <= c)
+    }
+
+    /// 按上限夹一下（补清晰的帧不夹）。
+    #[must_use]
+    pub fn capped(&self, kind: Kind, q: u8) -> u8 {
+        match (kind, self.cap) {
+            (Kind::Key | Kind::Change, Some(c)) => q.min(c),
+            (Kind::Key | Kind::Change | Kind::Refine, _) => q,
         }
     }
 
@@ -190,7 +221,12 @@ impl QpControl {
                     Some((bytes, q, Kind::Change)) => {
                         let mut delta = 0i32;
                         let mut b = bytes.max(1);
-                        while b > target && delta < MAX_UP {
+                        let max_up = if self.cap.is_some() {
+                            CAPPED_MAX_UP
+                        } else {
+                            MAX_UP
+                        };
+                        while b > target && delta < max_up {
                             b = b.saturating_mul(1000) / QP_STEP_PERMILLE;
                             delta += 1;
                         }
@@ -239,7 +275,7 @@ impl QpControl {
                 key_allowed.saturating_mul(REFINE_STEP_KEY_TIMES),
             ),
         };
-        qp.clamp(MIN_QP, self.max_qp)
+        self.capped(kind, qp.clamp(MIN_QP, self.max_qp))
     }
 
     /// 一帧整屏变化编出来 `bytes` 字节（用的 QP 是 `qp`），超过大帧时限 `allowed` 的 [`OVERSHOOT_TIMES`] 倍时，
@@ -419,5 +455,24 @@ mod tests {
         assert_eq!(c.overshoot_qp(200_000, MAX_QP, 1_000), None);
         // 已经很高的 QP：至少再高 1
         assert_eq!(c.overshoot_qp(1_000_000, 50, 1), Some(MAX_QP));
+    }
+
+    #[test]
+    fn the_wide_cap_limits_change_and_key_frames_and_slows_the_climb() {
+        let mut c = QpControl::new(MAX_QP);
+        assert!(c.allows(51));
+        assert_eq!(c.capped(Kind::Change, 45), 45);
+        c.set_cap(Some(WIDE_MAX_QP));
+        assert!(c.allows(WIDE_MAX_QP) && !c.allows(WIDE_MAX_QP + 1));
+        assert_eq!(c.capped(Kind::Change, 45), WIDE_MAX_QP);
+        assert_eq!(c.capped(Kind::Key, 45), WIDE_MAX_QP);
+        assert_eq!(c.capped(Kind::Refine, 45), 45, "补清晰不夹");
+        // 上一帧 QP 20、超了预算 10 倍：没有上限时一下升好几步，有上限时最多升 3
+        c.on_frame(Kind::Change, 100_000, 20, 1_000_000);
+        let capped = c.next(Kind::Change, 10_000, 1_000_000, 1_000_000, None);
+        assert!(capped <= 23, "{capped}");
+        c.set_cap(None);
+        let free = c.next(Kind::Change, 10_000, 1_000_000, 1_000_000, None);
+        assert!(free > 23, "{free}");
     }
 }

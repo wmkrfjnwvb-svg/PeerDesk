@@ -82,6 +82,12 @@ pub const DEFAULT_MAX_BPS: u64 = 50_000_000;
 /// 再加传输延迟就超过 200 ms，ms-09401 卡顿 7 次；50 ms 太粗，窄带上关键帧反复补；100 ms 时
 /// 三条门槛轨迹最长等待 1519→457、1531→304、322→290 ms，首帧快 4–5 倍，卡顿也少了。
 pub const BIG_FRAME_US: u64 = ContentPolicy::OFFICE.big_frame_us;
+
+/// 刚连上的这些帧可以先糊后清楚（起步码率低、先出半分辨率；20–60 帧每秒时约 1–3 秒）；之后变化帧按
+/// [`qp::WIDE_MAX_QP`] 限住。
+const STARTUP_FRAMES: u32 = 60;
+/// 码率到这么多才限 QP（宽带）：窄带上限住 QP 会让一帧要传很久，窄带的规则已经按微软轨迹量过、调过，不动。
+const WIDE_BPS: u64 = 8_000_000;
 /// 最小 QP：补清晰时能达到的画质上限。
 const MIN_QP: u8 = qp::MIN_QP;
 #[cfg(feature = "soft")]
@@ -207,6 +213,9 @@ mod vt;
 impl HardwareEncoder for vt::VtEncoder {
     fn name(&self) -> &str {
         "VideoToolbox"
+    }
+    fn set_max_qp(&mut self, qp: Option<u8>) {
+        vt::VtEncoder::set_max_qp(self, qp);
     }
     fn size(&self) -> (u32, u32) {
         vt::VtEncoder::size(self)
@@ -467,6 +476,8 @@ fn decoder_label(name: &str) -> String {
 pub trait HardwareEncoder: Send + std::fmt::Debug {
     /// 名称（日志用），例如“NVIDIA H.264 Encoder MFT”。
     fn name(&self) -> &str;
+    /// 用自己码控的编码器：每帧 QP 上限（`None` 不限，见 [`qp::QpControl::set_cap`]）。不支持的编码器忽略。
+    fn set_max_qp(&mut self, _qp: Option<u8>) {}
     /// 打开时的尺寸。
     fn size(&self) -> (u32, u32);
     /// 交一帧，取回一个编好的帧（码流和是否关键帧）。异步的编码器（VideoToolbox）可能攒着帧：
@@ -775,6 +786,9 @@ pub struct H264Encoder {
     last_budget: usize,
     /// 软件编码的逐帧 QP 控制（openh264 自己的码控关掉，见 [`qp`]）。
     qp: qp::QpControl,
+    /// 这场会话最近一帧的帧号（从 1 起）：前 [`STARTUP_FRAMES`] 帧算“刚连上”，可以先糊后清楚。
+    /// 用帧号不用墙上时钟：仿真按虚拟时间跑，结果不能随机器快慢变。
+    frame_id: u32,
     /// 下一帧强制用的 QP（见 [`H264Encoder::coarse_next`]）。
     coarse_qp: Option<u8>,
     /// 软件编码刚编完的一帧：补清晰补完了没有（交给 `finish` 定还要不要补）。
@@ -875,6 +889,7 @@ impl H264Encoder {
             hw_needs_help: false,
             last_budget: 0,
             qp: qp::QpControl::default(),
+            frame_id: 0,
             coarse_qp: None,
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
@@ -1143,6 +1158,11 @@ impl H264Encoder {
         self.hardware_result(reopen, force_key, plan, got)
     }
 
+    /// 宽带、连上以后变化帧的 QP 上限（产品负责人 11-30：“刚连接上可以模糊变清晰，但是连接成功后不应该这样”）。
+    fn wide_cap(&self, bps: u64) -> Option<u8> {
+        (self.frame_id > STARTUP_FRAMES && bps >= WIDE_BPS).then_some(qp::WIDE_MAX_QP)
+    }
+
     /// 交给硬件编码器之前定这一帧怎么编：返回给它的码率，和逐帧 QP 模式下这一帧的种类、QP。
     /// 返回 `None`：补清晰补不动了，这一帧不编（和软件编码同一个出口，见 `encode_input` 里软件那一段）。
     ///
@@ -1165,6 +1185,11 @@ impl H264Encoder {
         } else {
             qp::Kind::Refine
         };
+        // 用自己码控的硬件编码器（VideoToolbox）：连上以后宽带上限住每帧 QP
+        let cap = self.wide_cap(bps);
+        if let Some(e) = self.hw.as_mut() {
+            e.set_max_qp(cap);
+        }
         let Some(floor) = self.hw.as_ref().and_then(|e| e.qp_floor()) else {
             let bps = if kind == qp::Kind::Refine && self.hw_needs_help {
                 self.hw_boost.apply(bps, self.max_bps)
@@ -1184,6 +1209,7 @@ impl H264Encoder {
                 .saturating_mul(self.big_frame_us)
                 / 8_000_000
         };
+        self.qp.set_cap(self.wide_cap(bps));
         let qp = self
             .qp
             .next(kind, target, key_allowed, pixels, None)
@@ -1445,10 +1471,12 @@ impl H264Encoder {
         } else {
             self.bps.saturating_mul(self.big_frame_us) / 8_000_000
         };
+        self.qp.set_cap(self.wide_cap(self.bps));
         let qp = self.coarse_qp.take().unwrap_or_else(|| {
             self.qp
                 .next(kind, target, key_allowed, pixels, area.map(|a| a.by_detail))
         });
+        let qp = self.qp.capped(kind, qp);
         // 补清晰补不动了（降一步的量链路一次装不下，见 qp::REFINE_STEP_KEY_TIMES）：这个码率下就算补完，
         // 不再编（否则画面不动也一直按同一个 QP 编空帧）。画面再变时重新开始补。
         if kind == qp::Kind::Refine && !fresh && self.qp.qp().is_some_and(|now| qp >= now) {
@@ -1478,6 +1506,7 @@ impl H264Encoder {
         if let Some(q) = (kind == qp::Kind::Change && whole && self.big_frame_us != 0)
             .then(|| self.qp.overshoot_qp(bytes, qp, key_allowed))
             .flatten()
+            .filter(|q| self.qp.allows(*q))
         {
             let again = self.submit_soft(source, budget, q, true)?;
             computed = computed.saturating_add(again.timing.compute_us);
@@ -1808,21 +1837,23 @@ impl VideoEncoder for H264Encoder {
 
     fn encode(
         &mut self,
-        _frame_id: u32,
+        frame_id: u32,
         screen: &Screen,
         changed: bool,
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
+        self.frame_id = frame_id;
         self.encode_input(Input::Rgb(screen), changed, budget)
     }
 
     fn encode_frame(
         &mut self,
-        _frame_id: u32,
+        frame_id: u32,
         frame: &Frame,
         changed: bool,
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
+        self.frame_id = frame_id;
         match frame {
             Frame::Rgb(screen) => self.encode_input(Input::Rgb(screen), changed, budget),
             Frame::Gpu(gpu) => self.encode_input(Input::Gpu(gpu.as_ref()), changed, budget),
@@ -1831,11 +1862,12 @@ impl VideoEncoder for H264Encoder {
 
     fn encode_described(
         &mut self,
-        _frame_id: u32,
+        frame_id: u32,
         content: &ContentDesc,
         changed: bool,
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
+        self.frame_id = frame_id;
         self.encode_input(Input::Described(content), changed, budget)
     }
 
