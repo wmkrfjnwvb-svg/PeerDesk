@@ -2036,7 +2036,11 @@ mod tests {
         assert_eq!(e.wide_cap(WIDE_BPS), None, "刚连上的帧不限");
         e.frame_id = STARTUP_FRAMES + 1;
         assert_eq!(e.wide_cap(WIDE_BPS), Some(qp::WIDE_MAX_QP));
-        assert_eq!(e.wide_cap(WIDE_OFF_BPS), Some(qp::WIDE_MAX_QP), "开了以后到 5 Mbps 还开着");
+        assert_eq!(
+            e.wide_cap(WIDE_OFF_BPS),
+            Some(qp::WIDE_MAX_QP),
+            "开了以后到 5 Mbps 还开着"
+        );
         assert_eq!(e.wide_cap(WIDE_OFF_BPS - 1), None);
         assert_eq!(e.wide_cap(WIDE_BPS - 1), None, "关了以后要回到 8 Mbps 才开");
         assert_eq!(e.wide_cap(WIDE_BPS), Some(qp::WIDE_MAX_QP));

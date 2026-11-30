@@ -3562,6 +3562,54 @@ mod tests {
 
     /// 2026-11-26 用户日志（Wi-Fi、30 Mbps）：画面静止时零星小包的排队读数 12–25 ms、趋势正常、送达十几 kbps。
     /// 排队读数只在反馈不断档（包一直在到、链路在忙）时才算：零星小包不降；链路在忙时排队高就按这时的送达速率降。
+    /// 包串刚测得的容量是送达速率两倍以上：送达速率被空闲稀释了，链路受限时也一次最多降一半，
+    /// 下一个往返还在拥塞再降（11-30 局域网：起步探测测得 18266 kbps、下一份送达 666 kbps，25787 → 566 kbps）。
+    #[test]
+    fn a_diluted_delivery_rate_cuts_at_most_half_per_round_trip() {
+        let wide = Extension {
+            train_bytes_per_s: 3_000_000,
+            ..FLAT
+        };
+        let busy = |f: &mut Feed| {
+            f.v.on_net_limited(NetCause::FrameBlocked);
+            for _ in 0..6 {
+                f.put_busy(1_000, 0, 250_000, FLAT, NET);
+            }
+        };
+        let mut f = Feed::app_limited(Profile::STABLE, 30_000_000);
+        f.put(1_000, 0, 25_000, wide, SendLimit::App);
+        busy(&mut f);
+        f.put_busy(20_000, 0, 250_000, FLAT, NET);
+        assert_eq!(
+            f.v.rate_bps(),
+            15_000_000,
+            "包串 24 Mbps、送达 2 Mbps：只降一半"
+        );
+        for _ in 0..5 {
+            f.put_busy(20_000, 0, 250_000, FLAT, NET);
+        }
+        assert_eq!(
+            f.v.rate_bps(),
+            7_500_000,
+            "一个往返（100 ms）以后还在拥塞，再降一半"
+        );
+        // 包串容量不到送达的两倍：送达就是链路能力，照旧一次降到它的 85%
+        let mut g = Feed::app_limited(Profile::STABLE, 30_000_000);
+        g.put(
+            1_000,
+            0,
+            25_000,
+            Extension {
+                train_bytes_per_s: 400_000,
+                ..FLAT
+            },
+            SendLimit::App,
+        );
+        busy(&mut g);
+        g.put_busy(20_000, 0, 250_000, FLAT, NET);
+        assert_eq!(g.v.rate_bps(), 1_700_000);
+    }
+
     #[test]
     fn queue_readings_count_only_while_feedback_is_continuous() {
         let flat = Extension {
