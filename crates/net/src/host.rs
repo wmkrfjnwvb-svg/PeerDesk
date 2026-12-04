@@ -308,7 +308,7 @@ pub async fn serve(
         .unwrap_or(EstimatorKind::PRODUCT);
     // 到达报告（TRANSPORT_CC）只在本端的估计器要用时才声明：协商出来就是双方都用 v2 反馈格式，
     // 没协商出来双方都用原来的格式。不能“声明了却不用”：控制端会发 v2 反馈，这里按老格式解不了。
-    if wanted != EstimatorKind::GccV1 {
+    if !matches!(wanted, EstimatorKind::GccV1 | EstimatorKind::FrameV1) {
         config.caps = Caps(config.caps.0 & !Caps::TRANSPORT_CC.0);
     }
     config.binding = link.channel_binding()?;
@@ -427,8 +427,13 @@ pub async fn serve(
         send_stats.then(|| tokio::spawn(crate::gateway::watch_router(Arc::clone(&router_ms))));
     let mut screen_size = (0u16, 0u16);
     // 要到达报告的估计器（gcc）对端也得支持，老版本对端退回 v1。
-    let estimator = if wanted == EstimatorKind::GccV1 && !caps.has(Caps::TRANSPORT_CC) {
-        crate::note!(info, "对方版本不支持到达报告，码率估计改用 classic-v1");
+    let estimator = if matches!(wanted, EstimatorKind::GccV1 | EstimatorKind::FrameV1)
+        && !caps.has(Caps::TRANSPORT_CC)
+    {
+        crate::note!(
+            info,
+            "对方版本不支持到达报告，码率估计改用 classic-v1（请把对方升级到新版）"
+        );
         EstimatorKind::ClassicV1
     } else {
         wanted

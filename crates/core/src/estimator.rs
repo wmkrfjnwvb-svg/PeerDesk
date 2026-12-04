@@ -853,7 +853,7 @@ impl EstimatorKind {
     /// v1 达到了：仿真里打平或更好（Wi-Fi 3% 随机丢包时画质 46.7 对 40.6 dB、最长等待 52 对 104 ms、
     /// 停下后的流量少九成）；真实二进制在 25 ms、2% 丢包的链路上，原来的码率掉到 108 kbps，v1 保持 3.8 Mbps。
     /// 原来的估计器留着当对照，每个场景都并排跑。
-    pub const PRODUCT: Self = Self::ClassicV1;
+    pub const PRODUCT: Self = Self::FrameV1;
 
     /// 按名字选（`legacy`、`v1`），实验开关用。认不出的名字返回 `None`。
     #[must_use]

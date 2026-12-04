@@ -48,16 +48,11 @@ const JUMP_AFTER: u32 = 3;
 /// 一个下界样本最多把估计往上推到这个比例（‰）。
 const RAISE_MAX_PERMILLE: u64 = 1_500;
 /// 码率（给编码器定每帧预算、给在途上限）用容量的这个比例（‰）：留出余量，链路波动时帧也能在一个帧间隔里
-/// 送完、不排队（NDTC：每帧目标是容量的 0.6 个帧间隔）。节奏仍按容量算。仿真微软轨迹里稳定的窄带（约 1 Mbps）
-/// 5 条 × 12 次对照 classic-v1：70% 冻结 1.1 → 2.2，85% 更差（2.5），55% 1.0、最长等待 280 → 233 ms、
-/// 停下后变清晰合计 172 → 43 ms——帧小一点、不排队，反而更早清楚。但宽一些、波动大的链路上 55% 太保守
-/// （局域网复刻冻结 2.5 → 3.6，ms-02626 冻结 16 → 63）：窄带上一帧占链路的时间长，排队的风险大，余量要多；
-/// 宽带上一帧很快送完，余量少一些。按容量分两档：低于 [`NARROW_BPS`] 用这个，否则用 [`WIDE_UTIL_PERMILLE`]。
-pub const UTIL_PERMILLE: u64 = 550;
-/// 宽带上码率用容量的这个比例（‰），见 [`UTIL_PERMILLE`]。
-pub const WIDE_UTIL_PERMILLE: u64 = 700;
-/// 容量低于这个（bps）算窄带，见 [`UTIL_PERMILLE`]。
-pub const NARROW_BPS: u64 = 2_000_000;
+/// 送完、不排队（NDTC：每帧目标是容量的 0.6 个帧间隔）。节奏仍按容量算。
+/// 试过 55%、70%、85% 和“2 Mbps 以下 55%、以上 70%”（仿真 144 次 + 局域网复刻 12 次）：85% 处处更差；
+/// 55% 只在稳定的窄带上好（停下后变清晰更快），在波动大的窄带（ms-02626 冻结 11 → 63）和局域网复刻
+/// （冻结 2.5 → 3.6、塌下 2/12 → 6/12）都更差；分两档也一样。70% 整体最好。
+pub const UTIL_PERMILLE: u64 = 700;
 /// 探测组最后一个包发出后过这么久（微秒）才测：同一组的包都已发完。
 const PROBE_SETTLE_US: u64 = 30_000;
 /// 一帧的记录保留多久（微秒）：报告丢了也不会一直留着。
@@ -276,12 +271,7 @@ impl RateEstimator for FrameCc {
     }
 
     fn rate_bps(&self) -> u64 {
-        let util = if self.capacity_bps < NARROW_BPS {
-            UTIL_PERMILLE
-        } else {
-            WIDE_UTIL_PERMILLE
-        };
-        (self.capacity_bps.saturating_mul(util) / 1000).max(self.min_bps)
+        (self.capacity_bps.saturating_mul(UTIL_PERMILLE) / 1000).max(self.min_bps)
     }
 
     fn on_observation(&mut self, _now: Time, _obs: &Observation) {}
@@ -587,9 +577,7 @@ mod tests {
         c.on_start_probe(Time(0), 1_000_000);
         assert_eq!(c.capacity_bps(), 30_000_000, "下界只抬高");
         assert!(c.state_line().is_some_and(|l| l.contains("30000")));
-        assert_eq!(c.rate_bps(), 21_000_000, "宽带：码率按容量的 70%");
-        let narrow = FrameCc::new(Profile::STABLE, 1_000_000, 100_000, 200_000_000);
-        assert_eq!(narrow.rate_bps(), 550_000, "窄带：按 55%，多留余量");
+        assert_eq!(c.rate_bps(), 21_000_000, "码率按容量的 70%");
         assert_eq!(c.name(), "frame-v1");
         assert!(c.uses_reports());
     }

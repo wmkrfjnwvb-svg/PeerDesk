@@ -586,6 +586,8 @@ fn a_false_cut_while_app_limited_is_verified_and_undone() {
             (6_300_000, base),
         ]),
         trace: true,
+        // classic-v1 自己的核实机制（frame-v1 不会误降，见 framecc）；删掉 classic-v1 时这个测试一起删
+        estimator: EstimatorKind::ClassicV1,
         ..Scenario::new(
             "false-cut",
             vec![phase(Action::Idle, 30), phase(Action::Pointer, 420)],
