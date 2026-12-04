@@ -653,10 +653,29 @@ jobs:
     needs: lab-build
     if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[lab]') }}
     runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 5
+    timeout-minutes: 15
     outputs:
       ip: ${{ steps.info.outputs.ip }}
     steps:
+      # 先把程序下好（这台机器的网络可能很慢），之后的运行任务只管跑，两台机器才能同时开始
+      - uses: actions/download-artifact@v4
+        with:
+          name: lab-peerdesk-windows-x64
+          path: lab-bin
+      - name: Display and session diagnostics
+        shell: powershell
+        run: |
+          "runner session id: $((Get-Process -Id $PID).SessionId)"
+          "--- quser"
+          quser 2>&1 | Write-Output
+          "--- video controllers"
+          Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) status=$($_.Status) mode=$($_.CurrentHorizontalResolution)x$($_.CurrentVerticalResolution)" }
+          "--- monitors"
+          Get-CimInstance Win32_DesktopMonitor | ForEach-Object { "$($_.Name) $($_.PnPDeviceID)" }
+          Add-Type -AssemblyName System.Windows.Forms
+          "AllScreens: $([System.Windows.Forms.Screen]::AllScreens.Count) " + (([System.Windows.Forms.Screen]::AllScreens | ForEach-Object { "$($_.DeviceName) $($_.Bounds)" }) -join '; ')
+          "--- peerdesk probe"
+          .\lab-bin\peerdesk.exe probe 2>&1 | Write-Output
       - id: info
         shell: powershell
         run: |
@@ -678,10 +697,14 @@ jobs:
     needs: lab-build
     if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[lab]') }}
     runs-on: [self-hosted, macOS, X64]
-    timeout-minutes: 5
+    timeout-minutes: 15
     outputs:
       ip: ${{ steps.info.outputs.ip }}
     steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lab-peerdesk-macos-x64
+          path: lab-bin
       - id: info
         shell: bash
         run: |
@@ -700,7 +723,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # 被控端：Windows 上起无界面的 `peerdesk host`，--once：控制端的会话结束就自己退出；
-  # 没人连时最多等 110 秒再停。
+  # 没人连时最多等 150 秒再停。
   lab-host:
     name: lab host (self-hosted Windows)
     needs: [lab-build, lab-net-win, lab-net-mac]
@@ -708,10 +731,6 @@ jobs:
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: lab-peerdesk-windows-x64
-          path: lab-bin
       - name: Run the headless host
         shell: powershell
         run: |
@@ -725,11 +744,11 @@ jobs:
             -ArgumentList 'host', '--listen', '0.0.0.0:4433', '--open', '--once', '--no-input', '--no-files', '--fps', '60' `
             -RedirectStandardOutput "$root\out\host.out" -RedirectStandardError "$root\out\host.err"
           "host pid $($p.Id), listening on 0.0.0.0:4433, LAN address ${{ needs.lab-net-win.outputs.ip }}"
-          $exited = $p.WaitForExit(110000)
-          if (-not $exited) { "no session ended within 110 s, stopping the host"; Stop-Process -Id $p.Id -Force } else { "host exited by itself, exit code $($p.ExitCode)" }
+          $exited = $p.WaitForExit(150000)
+          if (-not $exited) { "no session ended within 150 s, stopping the host"; Stop-Process -Id $p.Id -Force } else { "host exited by itself, exit code $($p.ExitCode)" }
           Start-Sleep -Seconds 1
-          Get-Content "$root\out\host.out" -ErrorAction SilentlyContinue
-          Get-Content "$root\out\host.err" -ErrorAction SilentlyContinue
+          Get-Content -Encoding UTF8 "$root\out\host.out" -ErrorAction SilentlyContinue
+          Get-Content -Encoding UTF8 "$root\out\host.err" -ErrorAction SilentlyContinue
           Copy-Item "$root\data\logs\*" "$root\out\" -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force lab-out | Out-Null
           Copy-Item "$root\out\*" lab-out\
@@ -748,7 +767,7 @@ jobs:
           Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'peerdesk-lab'), lab-bin, lab-out -ErrorAction SilentlyContinue
 
   # 控制端：macOS 上 `peerdesk connect <windows-ip:4433> --seconds 45`（命令行，没有窗口），
-  # 被控端还没起来时每 5 秒重试，最多 100 秒内开始新的尝试。
+  # 被控端还没起来时每 5 秒重试，最多 120 秒内开始新的尝试。
   lab-connect:
     name: lab connect (self-hosted macOS)
     needs: [lab-build, lab-net-win, lab-net-mac]
@@ -756,10 +775,6 @@ jobs:
     runs-on: [self-hosted, macOS, X64]
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: lab-peerdesk-macos-x64
-          path: lab-bin
       - name: Connect to the Windows host
         shell: bash
         run: |
@@ -772,7 +787,7 @@ jobs:
           echo "目标 ${addr}（本机局域网地址 ${{ needs.lab-net-mac.outputs.ip }}）"
           start=$SECONDS
           attempt=0
-          while [ $((SECONDS - start)) -lt 100 ]; do
+          while [ $((SECONDS - start)) -lt 120 ]; do
             attempt=$((attempt + 1))
             echo "--- 第 $attempt 次尝试（已过 $((SECONDS - start)) 秒）"
             ./lab-bin/peerdesk connect "$addr" --seconds 45 > "$root/out/connect.out" 2>&1 &
