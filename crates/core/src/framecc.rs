@@ -43,6 +43,10 @@ const PACER_TICK_US: u64 = 2_000;
 const SMOOTH_PERMILLE: u64 = 300;
 /// 容量样本低于估计的这个比例（‰），连着两帧，直接降到样本（链路真的变窄了，不慢慢跟）。
 const DROP_PERMILLE: u64 = 700;
+/// 连着这么多个容量样本明显低于估计才直接降到样本（链路真的变窄了不慢慢跟）。
+const JUMP_AFTER: u32 = 3;
+/// 一个下界样本最多把估计往上推到这个比例（‰）。
+const RAISE_MAX_PERMILLE: u64 = 1_500;
 /// 码率（给编码器定每帧预算、给在途上限）用容量的这个比例（‰）：留出余量，链路波动时帧也能在一个帧间隔里
 /// 送完、不排队（照 NDTC：每帧目标是容量的 0.6 个帧间隔）。节奏仍按容量算。
 pub const UTIL_PERMILLE: u64 = 700;
@@ -110,6 +114,8 @@ pub enum Sample {
     Capacity(u64),
     /// 收得和发得一样快：链路至少有这么快（字节每秒）。
     AtLeast(u64),
+    /// 探测串测得链路至少有这么快（字节每秒）：探测串长、跨度长，量得准，往上推不设上限（起步要一下推到位）。
+    Probed(u64),
 }
 
 /// 按帧的码率控制。
@@ -120,8 +126,8 @@ pub struct FrameCc {
     max_bps: u64,
     /// 可用容量的估计（比特每秒）。
     capacity_bps: u64,
-    /// 上一个容量样本是不是已经明显低于估计（连着两帧才直接降）。
-    low_once: bool,
+    /// 连着几个容量样本明显低于估计（连着 [`JUMP_AFTER`] 个才直接降到样本，之前照常平滑：单帧的抖动不来回大降）。
+    lows: u32,
     /// 收到过几个容量样本：前几个权重大（第一个直接用，照 NDTC 的 max(λ, 1/个数)），起步时估计很快落到实际值。
     samples: u64,
     frames: BTreeMap<u32, Span>,
@@ -145,7 +151,7 @@ impl FrameCc {
             min_bps,
             max_bps,
             capacity_bps: start_bps.clamp(min_bps, max_bps),
-            low_once: false,
+            lows: 0,
             samples: 0,
             frames: BTreeMap::new(),
             probes: BTreeMap::new(),
@@ -169,8 +175,14 @@ impl FrameCc {
         match sample {
             Sample::AtLeast(bytes_per_s) => {
                 let bps = bytes_per_s.saturating_mul(8);
-                self.capacity_bps = self.capacity_bps.max(bps);
-                self.low_once = false;
+                // 一次最多往上推 [`RAISE_MAX_PERMILLE`]：节奏器一批发完、到达挤在一起的帧量得偏快，推太猛会来回振荡
+                let ceiling = self.capacity_bps.saturating_mul(RAISE_MAX_PERMILLE) / 1000;
+                self.capacity_bps = self.capacity_bps.max(bps.min(ceiling));
+                self.lows = 0;
+            }
+            Sample::Probed(bytes_per_s) => {
+                self.capacity_bps = self.capacity_bps.max(bytes_per_s.saturating_mul(8));
+                self.lows = 0;
             }
             Sample::Capacity(bytes_per_s) => {
                 let bps = bytes_per_s.saturating_mul(8);
@@ -178,13 +190,13 @@ impl FrameCc {
                     bps.saturating_mul(1000) < self.capacity_bps.saturating_mul(DROP_PERMILLE);
                 self.samples = self.samples.saturating_add(1);
                 let weight = SMOOTH_PERMILLE.max(1000 / self.samples);
-                self.capacity_bps = if low && self.low_once {
+                self.lows = if low { self.lows.saturating_add(1) } else { 0 };
+                self.capacity_bps = if self.lows >= JUMP_AFTER {
                     bps
                 } else {
                     let keep = self.capacity_bps.saturating_mul(1000 - weight);
                     keep.saturating_add(bps.saturating_mul(weight)) / 1000
                 };
-                self.low_once = low;
             }
         }
         self.capacity_bps = self.capacity_bps.clamp(self.min_bps, self.max_bps);
@@ -200,6 +212,7 @@ impl FrameCc {
                     ),
                     Sample::Capacity(b) =>
                         format!("一帧收得比发得慢（{} kbps），瓶颈在限速", b * 8 / 1000),
+                    Sample::Probed(b) => format!("探测测得链路至少 {} kbps", b * 8 / 1000),
                 }
             ));
         }
@@ -330,7 +343,7 @@ impl RateEstimator for FrameCc {
                 (PacketKind::Media | PacketKind::Retransmit, _) => {}
             }
         }
-        let mut spans: Vec<Span> = done
+        let spans: Vec<Span> = done
             .into_iter()
             .filter_map(|frame| self.frames.remove(&frame))
             .collect();
@@ -351,7 +364,12 @@ impl RateEstimator for FrameCc {
                             .push((id, span.received.saturating_mul(8_000_000) / recv));
                     }
                 }
-                spans.push(span);
+                // 探测串量得准：收得比估计快时直接推上去（不受一次 1.5 倍的限制）
+                match self.measure(&span) {
+                    Some(Sample::AtLeast(b)) => self.on_sample(Sample::Probed(b)),
+                    Some(other) => self.on_sample(other),
+                    None => {}
+                }
             }
         }
         for span in spans {
@@ -382,7 +400,7 @@ impl RateEstimator for FrameCc {
 
     fn on_start_probe(&mut self, _now: Time, capacity_bps: u64) {
         // 起步探测测得的是下界
-        self.on_sample(Sample::AtLeast(capacity_bps / 8));
+        self.on_sample(Sample::Probed(capacity_bps / 8));
     }
 
     fn state_line(&self) -> Option<String> {
@@ -444,7 +462,12 @@ mod tests {
     fn a_frame_received_as_fast_as_sent_raises_the_estimate_to_at_least_that() {
         let mut c = cc();
         // 1200 字节每 480 µs = 2.5 MB/s = 20 Mbps，收得一样快
+        // 一次最多推到 1.5 倍（2 → 3 Mbps），连着几帧就推上去：3 → 4.5 → 6.75 → 10.1 → 15.2 → 20
         frame(&mut c, 1, 20, 480, 480, None);
+        assert_eq!(c.capacity_bps(), 3_000_000);
+        for id in 2..=6 {
+            frame(&mut c, id, 20, 480, 480, None);
+        }
         assert_eq!(c.capacity_bps(), 20_000_000);
         assert!(c.take_notes().iter().any(|n| n.contains("链路至少这么宽")));
     }
@@ -458,20 +481,21 @@ mod tests {
         assert_eq!(c.capacity_bps(), 10_000_000);
         // 收得比估计快（20 Mbps）：链路至少这么宽（发送跨度 2.3 ms，量得出来：发得比收得快）
         frame(&mut c, 2, 20, 120, 480, None);
-        assert_eq!(c.capacity_bps(), 20_000_000);
-        // 收得只比估计慢一点（17 Mbps，抖动）：不算
-        frame(&mut c, 3, 20, 20, 565, None);
-        assert_eq!(c.capacity_bps(), 20_000_000);
-        // 之后明显低于估计（5 Mbps < 20 × 0.7）：第一次照常平滑（权重一半），连着第二次直接降到样本
+        assert_eq!(c.capacity_bps(), 15_000_000, "一次最多推到 1.5 倍");
+        // 收得只比估计慢一点（12.5 Mbps，抖动）：不算
+        frame(&mut c, 3, 20, 20, 750, None);
+        assert_eq!(c.capacity_bps(), 15_000_000);
+        // 之后明显低于估计（5 Mbps < 15 × 0.7）：前两次照常平滑，连着第三次直接降到样本
         frame(&mut c, 4, 20, 20, 1920, None);
-        assert!(c.capacity_bps() > 8_000_000, "{}", c.capacity_bps());
         frame(&mut c, 5, 20, 20, 1920, None);
+        assert!(c.capacity_bps() > 5_000_000, "{}", c.capacity_bps());
+        frame(&mut c, 6, 20, 20, 1920, None);
         assert_eq!(c.capacity_bps(), 5_000_000);
     }
 
     #[test]
     fn squeezed_arrivals_raise_the_estimate_at_most_to_the_send_rate() {
-        let mut c = cc();
+        let mut c = FrameCc::new(Profile::STABLE, 14_000_000, 100_000, 200_000_000);
         // 发送 480 µs 一个包（20 Mbps），接收端成批读包：到达挤在 380 µs 里（看起来 480 Mbps）——按发送速率算
         frame(&mut c, 1, 20, 480, 20, None);
         assert_eq!(c.capacity_bps(), 20_000_000);
@@ -493,7 +517,7 @@ mod tests {
 
     #[test]
     fn random_loss_still_measures_the_received_rate() {
-        let mut c = cc();
+        let mut c = FrameCc::new(Profile::STABLE, 14_000_000, 100_000, 200_000_000);
         frame(&mut c, 1, 20, 480, 480, Some(7));
         assert!(
             c.capacity_bps() >= 18_000_000,
