@@ -64,7 +64,7 @@ pub(crate) fn session(identity: &Identity, policy: &Policy, auth: Auth) -> Sessi
         device_id: identity.device_id(),
         region: String::new(),
         // 剪贴板能力：双方都支持、两端都有剪贴板时才真正同步（命令行不同步剪贴板）。
-        // 到达报告：控制端都能发；被控端只在估计器要用时才声明（见 peerdesk_net::host::serve）。
+        // 到达报告：码率控制（frame-v1）靠它，两端都必须声明；被控端遇到不支持的老对端会拒绝连接（见 peerdesk_net::host::serve）。
         caps: Caps::H264
             .with(Caps::CLIPBOARD)
             .with(Caps::AUDIO)
