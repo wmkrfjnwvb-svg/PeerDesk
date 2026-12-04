@@ -693,6 +693,10 @@ pub async fn serve(
                     let now = link.now();
                     j.frame(now, frame_record(&job, took, &timing, info, changed, now.since(captured_at)));
                 }
+                if frame_log.enabled() {
+                    let bytes = out.iter().map(|o| o.body.len()).sum::<usize>();
+                    frame_log.compressed(job.frame_id, crate::framelog::unix_us(), u64::try_from(bytes).unwrap_or(u64::MAX));
+                }
                 // 这一帧第一次带上新输入（或者是它后面重复的几帧）：戳先于画面的分片发出
                 if let Some(stamp) = stamper.encoded(link.now(), job.frame_id).filter(|_| send_stamps) {
                     let _ = link.send(Channel::Control, &stamp.encode());

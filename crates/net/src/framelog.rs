@@ -3,7 +3,15 @@
 //! `scripts/trace-lab.py` 按它们离线算“画面变了到控制端看到新画面”要等多久——和仿真
 //! （`crates/e2e`）的等待时间同一个定义，这样真实程序和仿真的结论才能对照。
 //!
-//! 每行一条：`C <时刻>`（画面变了）、`E <帧号> <采集时刻>`（这一帧交给编码器）、`S <帧号> <时刻>`（控制端显示了这一帧）。
+//! 每行一条：
+//! - `C <时刻>`：被控端画面变了；
+//! - `E <帧号> <采集时刻>`：这一帧交给编码器；
+//! - `K <帧号> <时刻> <字节数>`：这一帧编完、切好片交给节奏器；
+//! - `D <帧号> <时刻> <解码用时微秒> <首包到达时刻>`：控制端解码完这一帧；
+//! - `S <帧号> <时刻>`：控制端显示了这一帧。
+//!
+//! 一帧的延迟按这几个时刻拆成几段：采集 → 编完（排队 + 编码）、编完 → 解码完（节奏器 + 网络 + 补包 + 解码）、
+//! 解码完 → 显示。
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -69,6 +77,16 @@ impl FrameLog {
         self.line(format_args!("E {frame_id} {captured}"));
     }
 
+    /// 被控端：第 `frame_id` 帧在 `at` 时刻编完，一共 `bytes` 字节（切片后的载荷）。
+    pub fn compressed(&mut self, frame_id: u32, at: u64, bytes: u64) {
+        self.line(format_args!("K {frame_id} {at} {bytes}"));
+    }
+
+    /// 控制端：第 `frame_id` 帧在 `at` 时刻解码完，解码用了 `took_us`，第一个包在 `first_packet` 时刻到。
+    pub fn decoded(&mut self, frame_id: u32, at: u64, took_us: u64, first_packet: u64) {
+        self.line(format_args!("D {frame_id} {at} {took_us} {first_packet}"));
+    }
+
     /// 控制端：第 `frame_id` 帧在 `at` 时刻显示出来。
     pub fn shown(&mut self, frame_id: u32, at: u64) {
         self.line(format_args!("S {frame_id} {at}"));
@@ -102,12 +120,14 @@ mod tests {
         assert!(log.enabled());
         log.changed(10);
         log.encoded(3, 10);
+        log.compressed(3, 14, 900);
+        log.decoded(3, 22, 2, 17);
         log.shown(3, 25);
         log.flush();
         drop(log);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "C 10\nE 3 10\nS 3 25\n"
+            "C 10\nE 3 10\nK 3 14 900\nD 3 22 2 17\nS 3 25\n"
         );
         // 打不开（目录不存在）：关着
         assert!(!FrameLog::open(&dir.join("no/such/dir/f.log")).enabled());

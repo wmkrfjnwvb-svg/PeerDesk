@@ -516,6 +516,10 @@ pub async fn run(
                     shown_size = picture.size();
                     media.decode_succeeded();
                     let now = link.now();
+                    if frame_log.enabled() {
+                        let unix = crate::framelog::unix_us();
+                        frame_log.decoded(frame_id, unix, took, unix.saturating_sub(now.since(first_packet)));
+                    }
                     window.frames = window.frames.saturating_add(1);
                     window.max_gap_us = window.max_gap_us.max(now.since(last_shown));
                     if first_frame.is_some() {

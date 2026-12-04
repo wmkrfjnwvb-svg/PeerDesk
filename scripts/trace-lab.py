@@ -47,6 +47,8 @@ WORKLOAD = OFFICE + OFFICE
 
 # Wi-Fi 式抖动（秒，0 表示不加）：每个包额外晚到 0..N，但不乱序（真实 Wi-Fi 的抖动是一阵一阵的，基本不乱序）
 WIFI_JITTER_S = 0.0
+# 换码率控制的模式名（被控端的 PEERDESK_ESTIMATOR）
+ESTIMATORS = ("frame", "v1", "gcc")
 
 
 def trace_by_name(name):
@@ -312,6 +314,42 @@ def analyze(host_log, ctrl_log, start_unix, end_unix):
     return first, waits
 
 
+def pct(values, q):
+    if not values:
+        return float("nan")
+    v = sorted(values)
+    return v[min(len(v) - 1, int(q * len(v)))]
+
+
+def stages(host_log, ctrl_log):
+    """每帧各段用时（毫秒）：采集 → 编完（排队 + 编码）、编完 → 收齐（节奏器 + 网络 + 补包）、解码、解码完 → 显示，
+    和采集 → 显示的总延迟。返回 {段: (p50, p95)}。两端在同一台机器上，用同一个时钟。"""
+    cap, enc, dec, shown = {}, {}, {}, {}
+    for line in host_log.read_text().splitlines():
+        parts = line.split()
+        if parts[0] == "E":
+            cap[int(parts[1])] = int(parts[2])
+        elif parts[0] == "K":
+            enc[int(parts[1])] = int(parts[2])
+    for line in ctrl_log.read_text().splitlines():
+        parts = line.split()
+        if parts[0] == "D":
+            dec[int(parts[1])] = (int(parts[2]), int(parts[3]))
+        elif parts[0] == "S":
+            shown[int(parts[1])] = int(parts[2])
+    seg = {"编码": [], "网络": [], "解码": [], "显示": [], "总": []}
+    for fid, s_at in shown.items():
+        if fid not in cap or fid not in enc or fid not in dec:
+            continue
+        d_at, took = dec[fid]
+        seg["编码"].append((enc[fid] - cap[fid]) / 1000)
+        seg["网络"].append((d_at - took - enc[fid]) / 1000)
+        seg["解码"].append(took / 1000)
+        seg["显示"].append((s_at - d_at) / 1000)
+        seg["总"].append((s_at - cap[fid]) / 1000)
+    return {k: (pct(v, 0.5), pct(v, 0.95)) for k, v in seg.items()}
+
+
 def one_run(args, name, trace, mode, run, out):
     work = out / f"{name}-{mode}-{run}"
     shutil.rmtree(work, ignore_errors=True)
@@ -320,12 +358,16 @@ def one_run(args, name, trace, mode, run, out):
     desk = Desktop(work, seed)
     desk.setup()
     env = {**os.environ, "DISPLAY": DISPLAY, "PEERDESK_FRAME_LOG": str(work / "host.frames")}
-    # 模式：off / 数字（节奏器关、开并按这个系数）；probe-on / probe-off（节奏器关，起步探测开、关）
-    env["PEERDESK_PACE"] = "0" if mode in ("off", "probe-on", "probe-off") else "1"
-    if mode not in ("off", "probe-on", "probe-off"):
-        env["PEERDESK_PACE_FACTOR"] = mode
-    if mode == "probe-off":
-        env["PEERDESK_START_PROBE"] = "0"
+    # 模式：off / 数字（节奏器关、开并按这个系数）；probe-on / probe-off（节奏器关，起步探测开、关）；
+    # frame / v1 / gcc（换码率控制；v1 是 classic-v1，其他都用产品默认）
+    if mode in ESTIMATORS:
+        env["PEERDESK_ESTIMATOR"] = mode
+    else:
+        env["PEERDESK_PACE"] = "0" if mode in ("off", "probe-on", "probe-off") else "1"
+        if mode not in ("off", "probe-on", "probe-off"):
+            env["PEERDESK_PACE_FACTOR"] = mode
+        if mode == "probe-off":
+            env["PEERDESK_START_PROBE"] = "0"
     host_log = open(work / "host.log", "w")
     host = subprocess.Popen([args.bin, "host", "--listen", "127.0.0.1:0", "--data-dir", str(work / "host"), "--open", "--once",
                              "--fps", str(FPS), "--source", "screen"], env=env, stdout=host_log, stderr=subprocess.STDOUT)
@@ -363,6 +405,7 @@ def one_run(args, name, trace, mode, run, out):
     relay.stop.set()
     desk.close()
     first, waits = analyze(work / "host.frames", work / "ctrl.frames", start_unix, end_unix)
+    st = stages(work / "host.frames", work / "ctrl.frames")
     freezes = sum(1 for w in waits if w > FREEZE_S)
     # 开头的码率：被控端每秒一行统计里的“目标”，取前 3 秒；起步探测的结果
     text = (work / "host.log").read_text(errors="replace")
@@ -372,6 +415,7 @@ def one_run(args, name, trace, mode, run, out):
         "first": first, "freezes": freezes, "max": max(waits, default=0.0), "n": len(waits),
         "lost": relay.stats["lost"], "qdrop": relay.stats["queue_dropped"], "sent": relay.stats["sent"],
         "start": "/".join(str(t) for t in targets), "probe": probe.group(1)[:60] if probe else "",
+        "stages": st,
     }
 
 
@@ -396,8 +440,9 @@ def main():
     xvfb = subprocess.Popen(["Xvfb", DISPLAY, "-screen", "0", f"{W}x{H}x24"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1.0)
     table = out / "trace-lab.md"
-    rows = ["| 轨迹 | 模式 | 次 | 冻结（>200 ms） | 最长等待 ms | 首帧 ms | 等待次数 | 丢包 / 排队丢 / 发出 | 前 3 秒码率 kbps | 起步探测 |",
-            "|---|---|---|---|---|---|---|---|---|---|"]
+    rows = ["| 轨迹 | 模式 | 次 | 冻结（>200 ms） | 最长等待 ms | 首帧 ms | 等待次数 | 丢包 / 排队丢 / 发出 | 前 3 秒码率 kbps | "
+            "采集→显示 p50/p95 ms | 编码 | 网络 | 解码 | 显示（各段 p50/p95 ms） | 起步探测 |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     totals = {}
     try:
         for name in names:
@@ -407,7 +452,9 @@ def main():
                     r = one_run(args, name, trace, mode, run, out)
                     first = "无" if r["first"] is None else f"{r['first'] * 1000:.0f}"
                     row = (f"| {name} | {mode} | {run} | {r['freezes']} | {r['max'] * 1000:.0f} | {first} | {r['n']} | "
-                           f"{r['lost']} / {r['qdrop']} / {r['sent']} | {r['start']} | {r['probe']} |")
+                           f"{r['lost']} / {r['qdrop']} / {r['sent']} | {r['start']} | "
+                           + " | ".join(f"{a:.0f}/{b:.0f}" for a, b in (r["stages"][k] for k in ("总", "编码", "网络", "解码", "显示")))
+                           + f" | {r['probe']} |")
                     rows.append(row)
                     print(row, flush=True)
                     t = totals.setdefault(mode, [0, 0, 0.0, 0.0])
