@@ -66,7 +66,10 @@ fn host(rt: &tokio::runtime::Runtime, pw: &str) -> (SocketAddr, [u8; 32], Record
     let session = SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps: Caps::H264.with(Caps::FEC_RS).with(Caps::VIEW_SIZE),
+        caps: Caps::H264
+            .with(Caps::FEC_RS)
+            .with(Caps::VIEW_SIZE)
+            .with(Caps::TRANSPORT_CC),
         policy,
         auth: Auth::Password(pw.to_owned()),
         binding: Vec::new(),

@@ -48,7 +48,10 @@ fn a_session_leaves_a_log_with_stages_and_stats_but_no_secrets() {
     let config = SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps: Caps::H264.with(Caps::FEC_RS).with(Caps::VIEW_SIZE),
+        caps: Caps::H264
+            .with(Caps::FEC_RS)
+            .with(Caps::VIEW_SIZE)
+            .with(Caps::TRANSPORT_CC),
         policy,
         auth: Auth::Password(SECRET.to_owned()),
         binding: Vec::new(),
