@@ -283,6 +283,7 @@ mod tests {
                 send_time: Time(t),
                 size: 1200,
                 kind: PacketKind::Media,
+                frame: None,
             };
             *seq += 1;
             g.on_sent(Time(t), &p);
@@ -371,6 +372,7 @@ mod tests {
                     send_time: send,
                     size: 1200,
                     kind: PacketKind::Probe(c.id),
+                    frame: None,
                 },
                 recv_time: Some(Time(20_000 + u64::from(i) * 1920)),
             });
@@ -397,6 +399,7 @@ mod tests {
                 send_time: Time(t),
                 size: 1200,
                 kind: PacketKind::Media,
+                frame: None,
             };
             let r = PacketResult {
                 sent: p,

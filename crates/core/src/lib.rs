@@ -39,6 +39,7 @@ pub mod estimator;
 pub mod file;
 pub mod flow;
 pub mod frame;
+pub mod framecc;
 pub mod governor;
 pub mod input;
 pub mod kv;

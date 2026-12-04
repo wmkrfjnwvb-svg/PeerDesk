@@ -314,6 +314,7 @@ mod tests {
                     send_time: Time(start + u64::from(i) * send_gap),
                     size: PROBE_PACKET_BYTES,
                     kind: PacketKind::Probe(c.id),
+                    frame: None,
                 },
                 recv_time: (!lost(i)).then(|| Time(start + 20_000 + u64::from(i) * recv_gap)),
             })

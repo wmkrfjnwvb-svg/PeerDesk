@@ -759,6 +759,10 @@ impl MediaSender {
             send_time: now,
             size: u32::try_from(out.body.len().saturating_add(HEADER_LEN)).unwrap_or(u32::MAX),
             kind: out.kind,
+            frame: out
+                .fragment
+                .filter(|_| out.kind == PacketKind::Media && out.flags & FLAG_PARITY == 0)
+                .map(|(frame, _)| frame),
         };
         self.history.on_sent(packet);
         self.rate.on_sent(now, &packet);

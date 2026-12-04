@@ -253,6 +253,7 @@ mod tests {
                         send_time: send,
                         size: 1200,
                         kind: PacketKind::Media,
+                        frame: None,
                     },
                     recv_time: (!is_lost).then(|| send.plus(delay_us)),
                 }

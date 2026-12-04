@@ -132,6 +132,7 @@ mod tests {
                         send_time: send,
                         size: 1200,
                         kind: PacketKind::Media,
+                        frame: None,
                     },
                     recv_time: (!lost(i)).then(|| send.plus(20_000)),
                 }

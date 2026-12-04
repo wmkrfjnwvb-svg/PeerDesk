@@ -283,6 +283,7 @@ mod tests {
                         send_time: send,
                         size: 1200,
                         kind: PacketKind::Media,
+                        frame: None,
                     },
                     recv_time: Some(send.plus(delay(i))),
                 }
@@ -382,6 +383,7 @@ mod tests {
                 send_time: Time(send),
                 size: 1200,
                 kind: PacketKind::Media,
+                frame: None,
             },
             recv_time: Some(Time(recv)),
         };

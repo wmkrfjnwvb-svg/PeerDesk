@@ -85,10 +85,11 @@ const PROFILES: [(&str, Profile); 4] = [
     ("cellular", Profile::CELLULAR),
     ("long-haul", Profile::LONG_HAUL),
 ];
-const ESTIMATORS: [(&str, EstimatorKind); 3] = [
+const ESTIMATORS: [(&str, EstimatorKind); 4] = [
     ("legacy", EstimatorKind::Legacy),
     ("v1", EstimatorKind::ClassicV1),
     ("gcc", EstimatorKind::GccV1),
+    ("frame", EstimatorKind::FrameV1),
 ];
 const POLICIES: [(&str, ContentPolicy); 1] = [("office", ContentPolicy::OFFICE)];
 const FECS: [(&str, Fec); 2] = [("rs", Fec::Rs), ("xor", Fec::Xor)];

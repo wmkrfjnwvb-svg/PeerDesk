@@ -280,6 +280,13 @@ fn run_one(path: &Path, tier: &Tier) -> Result<String, String> {
     } else {
         world
     };
+    // A/B：PEERDESK_ESTIMATOR 设了就整批换估计器（同一批世界、同样的种子）
+    let mut world = world;
+    if let Ok(name) = std::env::var("PEERDESK_ESTIMATOR") {
+        if let Some(e) = peerdesk_core::estimator::EstimatorKind::parse(&name) {
+            world.scenario.estimator = e;
+        }
+    }
     let world = match tier.layout2 {
         Some(loss_first) => world
             .with_layout2(loss_first)

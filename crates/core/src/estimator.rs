@@ -838,6 +838,8 @@ pub enum EstimatorKind {
     ClassicV1,
     /// 照 WebRTC GoogCC 的网络控制器（发送端到达报告，见 [`crate::cc`]）。对端也要支持到达报告。
     GccV1,
+    /// 按帧的码率控制（[`crate::framecc`]）：每个够大的帧就是一次测量。
+    FrameV1,
 }
 
 impl EstimatorKind {
@@ -854,6 +856,7 @@ impl EstimatorKind {
             "legacy" => Some(Self::Legacy),
             "v1" | "classic-v1" => Some(Self::ClassicV1),
             "gcc" | "gcc-v1" => Some(Self::GccV1),
+            "frame" | "frame-v1" => Some(Self::FrameV1),
             _ => None,
         }
     }
@@ -873,6 +876,9 @@ impl EstimatorKind {
             ))),
             Self::ClassicV1 => Box::new(ClassicV1::new(profile, start_bps, min_bps, max_bps)),
             Self::GccV1 => Box::new(GccV1::new(profile, start_bps, min_bps, max_bps)),
+            Self::FrameV1 => Box::new(crate::framecc::FrameCc::new(
+                profile, start_bps, min_bps, max_bps,
+            )),
         }
     }
 }
@@ -3783,6 +3789,7 @@ mod tests {
             send_time: Time(1),
             size: 1200,
             kind: crate::cc::report::PacketKind::Media,
+            frame: None,
         };
         e.on_sent(Time(1), &packet);
         e.on_report(Time(2), &[], 20_000);
@@ -3833,6 +3840,7 @@ mod tests {
                 send_time: send,
                 size: 1200,
                 kind: PacketKind::Media,
+                frame: None,
             };
             g.on_sent(send, &sent);
             results.push(PacketResult {

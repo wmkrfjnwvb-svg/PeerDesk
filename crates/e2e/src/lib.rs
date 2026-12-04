@@ -63,6 +63,17 @@ const FEEDBACK_US: u64 = 20_000;
 const IDLE_FEEDBACK_US: u64 = 1_000_000;
 /// 亮度 PSNR 达到这个值算“清晰”（dB）。
 pub const SHARP_DB: f64 = 38.0;
+
+/// 仿真默认用的估计器：产品默认（[`EstimatorKind::PRODUCT`]）；测量时可以用环境变量 `PEERDESK_ESTIMATOR`
+/// （legacy、v1、gcc、frame）整体换掉，同一套场景做 A/B。只在仿真里读，核心库不读环境变量。
+#[must_use]
+pub fn product_estimator() -> EstimatorKind {
+    std::env::var("PEERDESK_ESTIMATOR")
+        .ok()
+        .and_then(|n| EstimatorKind::parse(&n))
+        .unwrap_or(EstimatorKind::PRODUCT)
+}
+
 /// 两次画面更新间隔超过这么久算一次卡顿（微秒）。
 pub const FREEZE_US: u64 = 200_000;
 
@@ -430,7 +441,7 @@ impl Scenario {
             start_bps: ContentPolicy::OFFICE.start_bps,
             max_bps: 30_000_000,
             seed: 1,
-            estimator: EstimatorKind::PRODUCT,
+            estimator: product_estimator(),
             pacing: false,
             fec: peerdesk_core::transport::Fec::Rs,
             trace: false,

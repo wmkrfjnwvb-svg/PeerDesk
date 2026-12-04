@@ -49,6 +49,8 @@ pub struct SentPacket {
     pub size: u32,
     /// 种类。
     pub kind: PacketKind,
+    /// 画面数据分片属于哪一帧（校验分片、重传、探测没有）：按帧测量用（见 [`crate::framecc`]）。
+    pub frame: Option<u32>,
 }
 
 /// 对账后的一个包。
@@ -294,6 +296,7 @@ mod tests {
             send_time: Time(us),
             size: 1200,
             kind: PacketKind::Media,
+            frame: None,
         }
     }
 
