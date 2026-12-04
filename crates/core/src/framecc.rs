@@ -35,6 +35,9 @@ pub const MIN_LENGTH: u64 = 2_000;
 pub const RAMP_PACE_PERMILLE: (u64, u64) = (1_250, 2_000);
 /// 见 [`RAMP_PACE_PERMILLE`]。
 pub const STEADY_PACE_PERMILLE: (u64, u64) = (1_100, 1_250);
+/// 收包跨度至少这么长（微秒）才能当容量样本：短于网络抖动的跨度，测出来的“慢”全是抖动（宽带上两三个包的帧
+/// 跨度不到 1 ms，抖动几毫秒就“测得”几百 kbps）。窄带上两个包的跨度就有几十毫秒，照样测得到：门槛随链路自己变。
+pub const MIN_SPAN_US: u64 = 4_000;
 /// 接收比发送慢多少才算瓶颈在限速（‰）：收包跨度超过发送跨度的 115%。
 const LIMITED_PERMILLE: u64 = 1_150;
 /// 容量样本的平滑权重（‰）。
@@ -62,42 +65,6 @@ struct Span {
     first_size: u64,
 }
 
-/// 窗口跨度超过这么久（微秒）就从头攒：跨太久的窗口说明不了“此刻”。
-const WINDOW_MAX_US: u64 = 500_000;
-/// 窗口的发送跨度至少这么久（微秒）才判断：几个包的间隔全是抖动，攒够一段时间才看得出“收得比发得慢”。
-const WINDOW_MIN_US: u64 = 50_000;
-
-impl Span {
-    /// 窗口里加一个收到的包；攒够了就测一次、从头攒。
-    fn push(&mut self, sent: Time, recv: Time, size: u64) -> Option<Sample> {
-        if self
-            .first_send
-            .is_some_and(|t| sent.since(t) > WINDOW_MAX_US || sent < t)
-        {
-            *self = Self::default();
-        }
-        self.sent = self.sent.saturating_add(1);
-        if self.first_send.is_none() {
-            self.first_send = Some(sent);
-            self.first_recv = Some(recv);
-            self.first_size = size;
-        } else {
-            self.received = self.received.saturating_add(size);
-        }
-        self.last_send = Some(sent);
-        self.last_recv = Some(self.last_recv.map_or(recv, |t| t.max(recv)));
-        if self
-            .first_send
-            .is_none_or(|t| sent.since(t) < WINDOW_MIN_US)
-        {
-            return None;
-        }
-        let sample = FrameCc::measure(self)?;
-        *self = Self::default();
-        Some(sample)
-    }
-}
-
 /// 一帧测出来的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
@@ -122,10 +89,6 @@ pub struct FrameCc {
     /// 上一次测量是下界样本（链路比估计宽，节奏快一些往上找）。起步时不知道，按往上找。
     ramping: bool,
     frames: BTreeMap<u32, Span>,
-    /// 连续几帧的包攒在一起的测量（窄带上一帧只有一两个包，单帧测不出来；攒够 [`MIN_LENGTH`] 再判断）。
-    /// 规则和单帧一样：收得比发得慢才是容量样本——自己发多了、队列在涨；别人的常驻排队只是整体往后推，
-    /// 收得和发得一样快，不算（2026-11-30 局域网 Win 控 Win 就是把别人的排队当成自己的，一路降到底）。
-    window: Span,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
@@ -146,7 +109,6 @@ impl FrameCc {
             samples: 0,
             ramping: true,
             frames: BTreeMap::new(),
-            window: Span::default(),
             pace_permille: RAMP_PACE_PERMILLE.1,
             newest_frame: None,
             rng: 0x9E37_79B9_7F4A_7C15,
@@ -214,7 +176,7 @@ impl FrameCc {
         }
         let rate = span.received.saturating_mul(1_000_000) / recv;
         if recv.saturating_mul(1000) > send.saturating_mul(LIMITED_PERMILLE) {
-            Some(Sample::Capacity(rate))
+            (recv >= MIN_SPAN_US).then_some(Sample::Capacity(rate))
         } else {
             // 收得和发得一样快：链路至少有“发送速率”这么快。不用收包速率：接收端成批读包时到达时刻挤在一起，
             // 收包跨度被压短、收包速率虚高（仿真的窄带轨迹上这样把估计顶到链路的两倍，冻结多了三倍）。
@@ -296,14 +258,6 @@ impl RateEstimator for FrameCc {
             let (PacketKind::Media, Some(frame)) = (p.sent.kind, p.sent.frame) else {
                 continue;
             };
-            if let Some(at) = p.recv_time {
-                let sample = self
-                    .window
-                    .push(p.sent.send_time, at, u64::from(p.sent.size));
-                if let Some(sample) = sample {
-                    self.on_sample(sample);
-                }
-            }
             let Some(span) = self.frames.get_mut(&frame) else {
                 continue;
             };
