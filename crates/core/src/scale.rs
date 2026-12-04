@@ -34,7 +34,10 @@ pub const LONG_IDLE_US: u64 = 3_000_000;
 /// 没送完，下一次操作的帧只能排在它后面：微软轨迹 ms-09261（约 340 kbps）上打字等了 1019 ms。
 /// 5 秒 → 1.5 秒：8 条轨迹卡顿 61 → 45 次、最长卡顿平均 836 → 452 ms（ms-02626 7 次 → 0、ms-09261 13 次 → 2），
 /// 代价是极窄链路上短暂停顿时字留在半分辨率（这三条停下后最差 PSNR 低 1–2 dB，本来也都没补清晰）。
-pub const QUICK_IDLE_UP_WITHIN_US: u64 = 1_500_000;
+/// 1.5 秒 → 0.5 秒（2026-12-04）：升上去以后每一帧都按原尺寸编，面积 4 倍、帧也大 4 倍；150–340 kbps 的链路上
+/// 原尺寸的帧只能编到 QP 46–51，既不清楚也慢（ms-09261 每场冻结 6.2 次，关掉这次升级 1.3 次）。
+/// 原尺寸关键帧 0.5 秒送得完，说明之后的原尺寸变化帧也送得动。停够 [`LONG_IDLE_US`] 的照旧（在看内容，清晰优先）。
+pub const QUICK_IDLE_UP_WITHIN_US: u64 = 500_000;
 
 /// 编码分辨率的决定。不做 IO，时间由调用方传入。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,11 +304,14 @@ mod tests {
         assert_eq!(p.decide(Time(100_000), 400_000, false), START_PERMILLE);
         assert!(!p.on_idle(Time(300_000), 400_000, false), "停得还不够久");
         assert!(!p.on_idle(Time(700_000), 400_000, true), "关键帧还没送到");
-        // 短暂停顿：要 2.4 秒的关键帧不升（接着操作的帧会排在它后面），1.5 秒内送得完的才升
+        // 短暂停顿：要 2.4 秒的关键帧不升（接着操作的帧会排在它后面），0.5 秒内送得完的才升
         assert!(!p.on_idle(Time(700_000), 400_000, false), "短暂停顿");
+        let mut slow = p.clone();
+        slow.on_key_delivered(200_000);
+        assert!(!slow.on_idle(Time(700_000), 1_000_000, false), "1 秒才送得完：不升");
         let mut quick = p.clone();
-        quick.on_key_delivered(200_000);
-        assert!(quick.on_idle(Time(700_000), 1_000_000, false), "1 秒送得完");
+        quick.on_key_delivered(100_000);
+        assert!(quick.on_idle(Time(700_000), 2_500_000, false), "0.4 秒送得完");
         // 停够 3 秒（在看内容）：5 秒内送得完就升；10 秒的不升
         assert!(
             !p.on_idle(Time(LONG_IDLE_US), 100_000, false),
