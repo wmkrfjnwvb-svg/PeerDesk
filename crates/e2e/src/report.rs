@@ -57,6 +57,15 @@ pub fn write_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(),
         .map_err(|e| Error::Storage(e.to_string()))
 }
 
+/// JSON 里的数：NaN（没量）写 null。
+fn num(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v:.2}")
+    } else {
+        "null".to_owned()
+    }
+}
+
 fn opt(v: Option<f64>) -> String {
     v.map_or_else(|| "—".to_owned(), |v| format!("{v:.0}"))
 }
@@ -64,7 +73,7 @@ fn opt(v: Option<f64>) -> String {
 /// 一个阶段的表格行。
 fn row(o: &Outcome, p: &PhaseResult) -> String {
     format!(
-        "| {} | {}/{} | {} | {} | {:.0} / {:.0} | {:.0} | {} | {:.1} | {} |",
+        "| {} | {}/{} | {} | {} | {:.0} / {:.0} | {:.0} | {} | {:.1} | {} | {:.1} / {:.1} | {:.0} |",
         o.name,
         o.codec.name(),
         o.estimator,
@@ -76,11 +85,14 @@ fn row(o: &Outcome, p: &PhaseResult) -> String {
         p.freezes,
         p.end_psnr,
         opt(p.sharp_ms),
+        p.shown_psnr_p10,
+        p.shown_psnr_p50,
+        p.blurry_ms,
     )
 }
 
 /// 表头。
-pub const TABLE_HEADER: &str = "| 场景 | 编码/估计器 | 操作 | 码率 kbps | 延迟 p50/p95 ms | 最长等待 ms | 卡顿次数 | 结束 PSNR dB | 变清晰 ms |\n|---|---|---|---|---|---|---|---|---|\n";
+pub const TABLE_HEADER: &str = "| 场景 | 编码/估计器 | 操作 | 码率 kbps | 延迟 p50/p95 ms | 最长等待 ms | 卡顿次数 | 结束 PSNR dB | 变清晰 ms | 显示 PSNR p10/p50 dB | 发糊 ms |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n";
 
 /// 整个场景的 Markdown 表格行（不含表头）。
 #[must_use]
@@ -100,7 +112,7 @@ pub fn json(o: &Outcome) -> String {
         .iter()
         .map(|p| {
             format!(
-                "{{\"action\":\"{}\",\"bytes\":{},\"kbps\":{},\"frames_shown\":{},\"latency_p50_ms\":{:.1},\"latency_p95_ms\":{:.1},\"max_wait_ms\":{:.1},\"freezes\":{},\"end_psnr\":{:.2},\"sharp_ms\":{}}}",
+                "{{\"action\":\"{}\",\"bytes\":{},\"kbps\":{},\"frames_shown\":{},\"latency_p50_ms\":{:.1},\"latency_p95_ms\":{:.1},\"max_wait_ms\":{:.1},\"freezes\":{},\"end_psnr\":{:.2},\"sharp_ms\":{},\"shown_psnr_p10\":{},\"shown_psnr_p50\":{},\"blurry_ms\":{}}}",
                 p.action.name(),
                 p.bytes,
                 p.kbps,
@@ -111,6 +123,9 @@ pub fn json(o: &Outcome) -> String {
                 p.freezes,
                 p.end_psnr,
                 p.sharp_ms.map_or_else(|| "null".to_owned(), |v| format!("{v:.1}")),
+                num(p.shown_psnr_p10),
+                num(p.shown_psnr_p50),
+                num(p.blurry_ms),
             )
         })
         .collect();
