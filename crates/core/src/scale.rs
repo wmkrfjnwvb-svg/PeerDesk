@@ -308,10 +308,16 @@ mod tests {
         assert!(!p.on_idle(Time(700_000), 400_000, false), "短暂停顿");
         let mut slow = p.clone();
         slow.on_key_delivered(200_000);
-        assert!(!slow.on_idle(Time(700_000), 1_000_000, false), "1 秒才送得完：不升");
+        assert!(
+            !slow.on_idle(Time(700_000), 1_000_000, false),
+            "1 秒才送得完：不升"
+        );
         let mut quick = p.clone();
         quick.on_key_delivered(100_000);
-        assert!(quick.on_idle(Time(700_000), 2_500_000, false), "0.4 秒送得完");
+        assert!(
+            quick.on_idle(Time(700_000), 2_500_000, false),
+            "0.4 秒送得完"
+        );
         // 停够 3 秒（在看内容）：5 秒内送得完就升；10 秒的不升
         assert!(
             !p.on_idle(Time(LONG_IDLE_US), 100_000, false),
