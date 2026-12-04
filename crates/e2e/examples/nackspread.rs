@@ -76,7 +76,7 @@ fn main() {
                 },
             )]);
             s.profile = Profile::WIRELESS;
-            s.estimator = EstimatorKind::ClassicV1;
+            s.estimator = EstimatorKind::PRODUCT;
             s.seed = seed;
             s.trace = true;
             let o = match run(&s) {

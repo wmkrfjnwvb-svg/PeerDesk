@@ -85,10 +85,10 @@ const PROFILES: [(&str, Profile); 4] = [
     ("cellular", Profile::CELLULAR),
     ("long-haul", Profile::LONG_HAUL),
 ];
-const ESTIMATORS: [(&str, EstimatorKind); 4] = [
-    ("legacy", EstimatorKind::Legacy),
-    ("v1", EstimatorKind::ClassicV1),
-    ("gcc", EstimatorKind::GccV1),
+/// 世界文件里的估计器名：写出时用第一个；`frame` 也认（和 `EstimatorKind::parse` 一致）。
+/// 旧的（legacy、v1、gcc）已经删了，文件里再写就是“认不出”。
+const ESTIMATORS: [(&str, EstimatorKind); 2] = [
+    ("frame-v1", EstimatorKind::FrameV1),
     ("frame", EstimatorKind::FrameV1),
 ];
 const POLICIES: [(&str, ContentPolicy); 1] = [("office", ContentPolicy::OFFICE)];
@@ -654,7 +654,7 @@ mod tests {
         s.fps = 60;
         s.seed = 99;
         s.profile = Profile::WIRELESS;
-        s.estimator = EstimatorKind::GccV1;
+        s.estimator = EstimatorKind::FrameV1;
         s.fec = Fec::Xor;
         s.pacing = true;
         s.start_probe = false;
@@ -892,7 +892,9 @@ mod tests {
                 "\nbyte_model other\n",
                 "可选：default、openh264-v1",
             ),
-            ("\nestimator gcc\n", "\nestimator x\n", "estimator"),
+            ("\nestimator frame-v1\n", "\nestimator x\n", "estimator"),
+            // 删掉的旧估计器不能再悄悄当成 frame-v1
+            ("\nestimator frame-v1\n", "\nestimator v1\n", "estimator"),
             ("\nprofile wireless\n", "\nprofile x\n", "profile"),
             ("\npolicy office\n", "\npolicy x\n", "policy"),
             ("\nfec xor\n", "\nfec x\n", "fec"),

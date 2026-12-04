@@ -1,5 +1,6 @@
 //! 应用受限（ALR，application-limited region）检测：发送端自己发得比估计少很多时，
-//! 送达速率不代表链路能力，丢包估计不拿它当依据，探测控制器定期探一探上限。
+//! 送达速率不代表链路能力。现在只用来在诊断记录里标出“发送量是应用受限还是网络受限”
+//! （[`crate::estimator::SendLimit`]）；码率控制（frame-v1）不看它。
 //!
 //! 照 WebRTC `modules/congestion_controller/goog_cc/alr_detector.cc`：按估计的 65% 攒预算（最多 500 ms 的量），
 //! 发出去的字节从预算里扣；预算剩下 80% 以上 → 进入 ALR，掉到 50% 以下 → 退出。

@@ -136,19 +136,11 @@ struct Sample {
     trace: Vec<String>,
 }
 
-/// 用哪个估计器：测量时可以用 `PEERDESK_ESTIMATOR`（legacy、v1、gcc）换估计器对比。
-fn estimator() -> EstimatorKind {
-    std::env::var("PEERDESK_ESTIMATOR")
-        .ok()
-        .and_then(|n| EstimatorKind::parse(&n))
-        .unwrap_or(EstimatorKind::ClassicV1)
-}
-
-fn one(name: &str, csv: &str, seed: u64, estimator: EstimatorKind) -> Sample {
+fn one(name: &str, csv: &str, seed: u64) -> Sample {
     let o = run(&Scenario {
         network: NetworkPlan::Layout1(network(csv)),
         profile: Profile::WIRELESS,
-        estimator,
+        estimator: EstimatorKind::PRODUCT,
         start_bps: ContentPolicy::OFFICE.start_bps,
         seed,
         ..Scenario::new(name, workload())
@@ -208,7 +200,7 @@ fn workers(jobs: usize) -> usize {
 
 /// 把每条轨迹的每个种子各跑一遍，按（轨迹, 种子）的顺序返回。各次运行互不相干、各自确定，所以分到几个线程上
 /// 并行跑，结果和串行逐字节相同（线程数见 [`workers`]）。
-fn measure(traces: &[(&str, &str)], seeds: u64, estimator: EstimatorKind) -> Vec<Vec<Sample>> {
+fn measure(traces: &[(&str, &str)], seeds: u64) -> Vec<Vec<Sample>> {
     let jobs: Vec<(usize, u64)> = (0..traces.len())
         .flat_map(|t| (1..=seeds).map(move |seed| (t, seed)))
         .collect();
@@ -223,7 +215,7 @@ fn measure(traces: &[(&str, &str)], seeds: u64, estimator: EstimatorKind) -> Vec
                     break;
                 };
                 let (name, csv) = traces[t];
-                let sample = one(name, csv, seed, estimator);
+                let sample = one(name, csv, seed);
                 done.lock().unwrap().push((i, sample));
             });
         }
@@ -261,7 +253,7 @@ fn microsoft_traces() {
         .filter(|(name, _)| only.is_empty() || only.split(',').any(|t| t == *name))
         .collect();
     let started = std::time::Instant::now();
-    let results = measure(&traces, seeds, estimator());
+    let results = measure(&traces, seeds);
     println!("| 轨迹 | 冻结（>200 ms） | 最长等待 ms | 平均延迟 ms | 停下后最慢变清晰 ms | 停下后最差 PSNR | 首帧 ms | 关键帧 |");
     println!("|---|---|---|---|---|---|---|---|");
     let detail = std::env::var_os("PEERDESK_DETAIL").is_some();
@@ -437,7 +429,7 @@ fn microsoft_traces_do_not_regress() {
         .iter()
         .map(|b| *TRACES.iter().find(|(n, _)| *n == b.name).unwrap())
         .collect();
-    let results = measure(&traces, GATE_SEEDS, EstimatorKind::ClassicV1);
+    let results = measure(&traces, GATE_SEEDS);
     let mut failed = Vec::new();
     let mut check = |what: String, got: f64, base: f64, limit: f64| {
         let ok = got <= limit;

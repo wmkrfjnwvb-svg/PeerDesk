@@ -71,16 +71,6 @@ pub const BLURRY_DB: f64 = SHARP_DB - 6.0;
 /// 仿真慢一截；隔一帧量一次，两次之间沿用上一次的值，30 fps 下一次间隔只有 66 ms，不影响百分位和发糊时间。
 pub const SHOWN_SAMPLE_EVERY: u32 = 2;
 
-/// 仿真默认用的估计器：产品默认（[`EstimatorKind::PRODUCT`]）；测量时可以用环境变量 `PEERDESK_ESTIMATOR`
-/// （legacy、v1、gcc、frame）整体换掉，同一套场景做 A/B。只在仿真里读，核心库不读环境变量。
-#[must_use]
-pub fn product_estimator() -> EstimatorKind {
-    std::env::var("PEERDESK_ESTIMATOR")
-        .ok()
-        .and_then(|n| EstimatorKind::parse(&n))
-        .unwrap_or(EstimatorKind::PRODUCT)
-}
-
 /// 两次画面更新间隔超过这么久算一次卡顿（微秒）。
 pub const FREEZE_US: u64 = 200_000;
 
@@ -448,7 +438,7 @@ impl Scenario {
             start_bps: ContentPolicy::OFFICE.start_bps,
             max_bps: 30_000_000,
             seed: 1,
-            estimator: product_estimator(),
+            estimator: EstimatorKind::PRODUCT,
             pacing: false,
             fec: peerdesk_core::transport::Fec::Rs,
             trace: false,
@@ -2232,7 +2222,7 @@ mod tests {
         );
         s.pacing = true;
         s.trace = true;
-        s.estimator = EstimatorKind::GccV1;
+        s.estimator = EstimatorKind::FrameV1;
         s.start_bps = 500_000;
         s.network = NetworkPlan::Layout1(vec![(
             0,

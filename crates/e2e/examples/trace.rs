@@ -40,12 +40,10 @@ fn main() -> ExitCode {
 fn run(world: &Path, out: &Path) -> Result<(), String> {
     let mut w = World::load(world).map_err(|e| e.to_string())?;
     w.scenario.trace = true;
-    // 和批量运行器一样：PEERDESK_ESTIMATOR 设了就换估计器（对着看两个版本）
-    if let Some(e) = std::env::var("PEERDESK_ESTIMATOR")
-        .ok()
-        .and_then(|n| peerdesk_core::estimator::EstimatorKind::parse(&n))
-    {
-        w.scenario.estimator = e;
+    // 和批量运行器一样：PEERDESK_ESTIMATOR 设了就换估计器；旧名字明确报错
+    if let Ok(n) = std::env::var("PEERDESK_ESTIMATOR") {
+        w.scenario.estimator = peerdesk_core::estimator::EstimatorKind::parse(&n)
+            .map_err(|e| format!("PEERDESK_ESTIMATOR：{e}"))?;
     }
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let o = peerdesk_e2e::run(&w.scenario).map_err(|e| e.to_string())?;

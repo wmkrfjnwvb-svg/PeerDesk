@@ -75,11 +75,7 @@ fn scenario(seed: u64, cross: bool, bytes: u64) -> Scenario {
     // 真 OpenH264：画面是真像素。日志里是 Quick Sync 硬编，仿真里没有硬编，差别见报告
     s.codec = CodecKind::H264;
     s.profile = Profile::STABLE;
-    // 测量时可以用 `PEERDESK_ESTIMATOR`（v1、gcc）换估计器对比
-    s.estimator = std::env::var("PEERDESK_ESTIMATOR")
-        .ok()
-        .and_then(|n| EstimatorKind::parse(&n))
-        .unwrap_or(EstimatorKind::PRODUCT);
+    s.estimator = EstimatorKind::PRODUCT;
     s.start_bps = ContentPolicy::OFFICE.start_bps;
     s.seed = seed;
     s.trace = true;

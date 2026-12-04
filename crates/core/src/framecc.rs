@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 use crate::adaptive::Profile;
 use crate::cc::report::{PacketKind, PacketResult, SentPacket};
-use crate::estimator::{Observation, RateEstimator};
+use crate::estimator::RateEstimator;
 use crate::time::Time;
 
 /// 小于这么多字节的帧不算测量（照 NDTC：一个包的帧没有跨度；太小的跨度全是抖动）。窄带上一帧只有一两 KB，
@@ -285,8 +285,6 @@ impl RateEstimator for FrameCc {
         (self.capacity_bps.saturating_mul(UTIL_PERMILLE) / 1000).max(self.min_bps)
     }
 
-    fn on_observation(&mut self, _now: Time, _obs: &Observation) {}
-
     fn profile(&self) -> &Profile {
         &self.profile
     }
@@ -297,10 +295,6 @@ impl RateEstimator for FrameCc {
 
     fn take_notes(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notes)
-    }
-
-    fn uses_reports(&self) -> bool {
-        true
     }
 
     fn on_sent(&mut self, now: Time, packet: &SentPacket) {
@@ -643,6 +637,5 @@ mod tests {
         assert!(c.state_line().is_some_and(|l| l.contains("30000")));
         assert_eq!(c.rate_bps(), 21_000_000, "码率按容量的 70%");
         assert_eq!(c.name(), "frame-v1");
-        assert!(c.uses_reports());
     }
 }

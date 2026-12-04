@@ -40,6 +40,11 @@ fn office() -> Vec<Phase> {
     ]
 }
 
+thread_local! {
+    /// 这个测试线程里的门槛只报告、不卡（见 [`compare`]）。每个测试一个线程，互不影响。
+    static REPORT_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// 体验门槛：写进 `target/e2e/gates.md`（CI 贴到运行摘要里），不达标时测试失败。
 /// 仿真是确定性的，同一份代码每次结果相同，所以可以当硬门槛。
 fn gate(o: &Outcome, what: &str, ok: bool, detail: &str) {
@@ -48,7 +53,7 @@ fn gate(o: &Outcome, what: &str, ok: bool, detail: &str) {
     let product = EstimatorKind::PRODUCT
         .build(Profile::STABLE, 1, 1, 1)
         .name();
-    let hard = o.estimator == product;
+    let hard = o.estimator == product && !REPORT_ONLY.with(std::cell::Cell::get);
     let verdict = match (ok, hard) {
         (true, _) => "达标",
         (false, true) => "**未达标**",
@@ -144,20 +149,21 @@ fn finish(o: &Outcome) {
     );
 }
 
-/// 用产品默认的估计器（卡门槛）和另一个估计器（对照，只报告）各跑一遍。
+/// 用产品的估计器（frame-v1）跑一遍，门槛只报告、不卡。
+///
+/// 为什么不卡：这些场景以前只跑旧的三个估计器（Legacy、ClassicV1、GccV1，产品换成 frame-v1 以后没人把它加进列表），
+/// 从来没有卡过 frame-v1；旧的估计器删掉以后改成跑它，其中三个场景的门槛它现在过不了
+/// （drop-while-idle 停下后 0.5 秒内没变清晰、varying-cellular 和 office-cellular 最长等待 1.2 秒），
+/// 要不要卡、怎么修由负责人定，结果写在 `target/e2e/gates.md` 里“未达标（对照，不卡）”。
 fn compare(s: &Scenario) {
-    for estimator in [
-        EstimatorKind::Legacy,
-        EstimatorKind::ClassicV1,
-        EstimatorKind::GccV1,
-    ] {
-        let o = run(&Scenario {
-            estimator,
-            ..s.clone()
-        })
-        .unwrap();
-        finish(&o);
-    }
+    REPORT_ONLY.with(|r| r.set(true));
+    let o = run(&Scenario {
+        estimator: EstimatorKind::PRODUCT,
+        ..s.clone()
+    })
+    .unwrap();
+    finish(&o);
+    REPORT_ONLY.with(|r| r.set(false));
 }
 
 /// 局域网上的办公操作：两种编码器对比。
@@ -566,65 +572,6 @@ fn rate_at(o: &Outcome, t_ms: u64) -> u64 {
         .take_while(|f| f.t_ms <= t_ms)
         .last()
         .map_or(0, |f| f.rate_bps)
-}
-
-/// 强行误降一次：轻操作时链路延迟突然多 60 ms、持续 300 ms（容量没变）。应用受限时这算常驻队列，码率会降；
-/// 延迟恢复之后要核实（探测），1 秒内回到降前的四分之三以上，日志里有“证实”。
-#[test]
-fn a_false_cut_while_app_limited_is_verified_and_undone() {
-    let base = steady_link(30_000_000);
-    let o = run(&Scenario {
-        network: NetworkPlan::Layout1(vec![
-            (0, base),
-            (
-                6_000_000,
-                Link {
-                    delay_us: 75_000,
-                    ..base
-                },
-            ),
-            (6_300_000, base),
-        ]),
-        trace: true,
-        // classic-v1 自己的核实机制（frame-v1 不会误降，见 framecc）；删掉 classic-v1 时这个测试一起删
-        estimator: EstimatorKind::ClassicV1,
-        ..Scenario::new(
-            "false-cut",
-            vec![phase(Action::Idle, 30), phase(Action::Pointer, 420)],
-        )
-    })
-    .unwrap();
-    finish(&o);
-    let before = rate_at(&o, 5_990);
-    let (low_at, low) = o
-        .features
-        .iter()
-        .filter(|f| (6_000..8_000).contains(&f.t_ms))
-        .map(|f| (f.t_ms, f.rate_bps))
-        .min_by_key(|(_, r)| *r)
-        .unwrap();
-    let after = rate_at(&o, low_at + 1_000);
-    let verdicts = o.probes.run_verdicts;
-    gate(
-        &o,
-        "应用受限时误降之后 1 秒内核实并恢复",
-        low * 100 < before * 66 && after * 4 >= before * 3 && verdicts[0] >= 1,
-        &format!(
-            "降前 {} kbps，最低 {} kbps（{low_at} ms），1 秒后 {} kbps；核实 {} 轮，证实 {}、否定 {}、超时 {}、中止 {}",
-            before / 1000,
-            low / 1000,
-            after / 1000,
-            o.probes.verify_rounds,
-            verdicts[0],
-            verdicts[1],
-            verdicts[2],
-            verdicts[3]
-        ),
-    );
-    assert!(
-        o.trace.iter().any(|l| l.contains("核实探测结论 证实")),
-        "日志里要有核实的结论"
-    );
 }
 
 /// 轻操作中链路真的从 30 降到 3 Mbps。轻操作每秒只发一两百 kbps，3 Mbps 也装得下，所以变窄的那一刻没有任何

@@ -13,7 +13,7 @@ fn loss_sweep() {
     println!("|---|---|---|---|---|---|---|---|---|---|");
     for loss in [0u16, 30, 50, 100, 200, 300] {
         {
-            let estimator = EstimatorKind::ClassicV1;
+            let estimator = EstimatorKind::PRODUCT;
             let o = run(&Scenario {
                 network: NetworkPlan::Layout1(vec![(
                     0,

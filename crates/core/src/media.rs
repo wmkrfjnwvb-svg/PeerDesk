@@ -15,8 +15,8 @@ use crate::cc::probe::ProbeCluster;
 use crate::cc::report::{ArrivalRecorder, ArrivalReport, PacketKind, SendHistory, SentPacket};
 use crate::error::Error;
 use crate::estimator::{
-    EstimatorKind, Extension, NetCause, Observation, ProbeAsk, ProbeEnd, ProbeReport, ProbeVerdict,
-    RateEstimator, ReceiverMetrics, SendLimit,
+    EstimatorKind, Extension, NetCause, Observation, ProbeReport, ProbeVerdict, RateEstimator,
+    ReceiverMetrics, SendLimit,
 };
 use crate::frame::{ContentDesc, Frame, Picture};
 use crate::governor::FpsGovernor;
@@ -326,7 +326,9 @@ pub struct ProbeStats {
     pub idle_bytes: u64,
     /// 见 [`Self::start_bytes`]。
     pub run_bytes: u64,
-    /// 运行中探测发出的轮数（待发时就中止的不算），核实和周期各几轮。
+    /// 运行中探测发出的轮数（待发时就中止的不算），核实和周期各几轮。运行中探测是已经删掉的 classic-v1 的机制，
+    /// frame-v1 不发：`run_*`、`verify_rounds`、`periodic_rounds` 恒为 0，字段留着只是为了批量运行器的 CSV 列和
+    /// 端到端指纹的格式不变（下一步和 `RateState` 一起删，那一步指纹要重录）。
     pub run_sent: u32,
     /// 见 [`Self::run_sent`]。
     pub verify_rounds: u32,
@@ -482,34 +484,9 @@ const START_PROBE_WAIT_MAX_US: u64 = 2_000_000;
 /// 静止探测发出之后这么久（微秒）没有结果算超时（收不齐的组，接收端要等两份没有新包的反馈才结算，
 /// 静止时反馈 1 秒一份，所以最晚约 2 秒多）。
 const IDLE_PROBE_TIMEOUT_US: u64 = 3_000_000;
-/// 运行中探测的组号从这里起（和起步、静止探测的组号分开）。
+/// 运行中探测的组号从这里起（和起步、静止探测的组号分开）。发送端已经不发运行中探测了（只有旧估计器用它），
+/// 接收端还认这个号段：旧的被控端发来的探测组，结果照样带组号发回去。
 const RUN_PROBE_ID_BASE: u32 = 0x2000_0000;
-/// 运行中探测等能探的时机最多等这么久（微秒），到点中止。
-const RUN_PROBE_WAIT_US: u64 = 200_000;
-/// 运行中探测等结果：往返 + 一组的时长 + 这么久（微秒：交给节奏器最多等一个定时周期 25 ms、接收端一次反馈间隔
-/// 20 ms、余量 20 ms）。
-const RUN_PROBE_SLACK_US: u64 = 65_000;
-
-/// 运行中探测在发送端的状态机（要不要探、结论怎么用在估计器，见 [`RateEstimator::probe_wanted`]）。
-/// 每一轮必然以证实、否定、超时、中止之一结束（I4）：待发最多 [`RUN_PROBE_WAIT_US`]，已发最多
-/// 往返 + 一组的时长 + [`RUN_PROBE_SLACK_US`]。
-///
-/// 探测期间照常出帧（和起步探测不同）：反馈里的探测结果带组号，帧的包串混不进来；应用受限时的帧很小，
-/// 而每探一次停 100 多毫秒的画面本身就是卡顿。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RunProbe {
-    /// 空闲：每个定时周期问估计器要不要探。
-    Idle,
-    /// 待发：要探，等能探的时机（见 [`MediaSender::probe_blocked`]）。
-    Pending { ask: ProbeAsk, since: Time },
-    /// 已发：等带这个组号的结果。`partial` 是接收端收到一半时先报的结果。
-    Sent {
-        ask: ProbeAsk,
-        id: u32,
-        deadline: Time,
-        partial: Option<u64>,
-    },
-}
 
 /// 起步探测的进度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -601,18 +578,11 @@ pub struct MediaSender {
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
     alr: Alr,
     net_limited: Option<(Time, NetCause)>,
-    /// 对端的反馈里探测结果带组号（见 [`Self::set_probe_ids`]）；运行中探测的状态机；会话开始的时刻；
-    /// 静止探测发出的时刻；节奏器里上一帧是不是还没发完（最近一次 [`Self::frame_gate`] 时）。
+    /// 对端的反馈里探测结果带组号（见 [`Self::set_probe_ids`]）；会话开始的时刻；静止探测发出的时刻。
     probe_ids: bool,
-    run_probe: RunProbe,
     started: Option<Time>,
     probing_at: Time,
     probing_late: bool,
-    pacer_busy: bool,
-    /// 最近一次“有东西要发、被网络挡住”（该编帧时被拦、关键帧没确认、重传被截断）是什么时候。
-    blocked_at: Option<Time>,
-    /// 上一份反馈是什么时候处理的。
-    observed_at: Option<Time>,
     /// 接收端报告的每一帧到了几个分片（见 [`crate::transport::PROGRESS`]）。
     progress: BTreeMap<u32, u16>,
 }
@@ -680,13 +650,9 @@ impl MediaSender {
             alr: Alr::new(cfg.start_bps),
             net_limited: None,
             probe_ids: false,
-            run_probe: RunProbe::Idle,
             started: None,
             probing_at: Time(0),
             probing_late: false,
-            pacer_busy: false,
-            blocked_at: None,
-            observed_at: None,
             progress: BTreeMap::new(),
             scale: if codec == Codec::H264 {
                 ScalePolicy::new()
@@ -702,9 +668,10 @@ impl MediaSender {
         self.codec
     }
 
-    /// 打开到达报告（握手时双方都支持 [`crate::proto::Caps::TRANSPORT_CC`]）。估计器不用报告时不打开。
-    pub fn set_reports(&mut self, on: bool) {
-        self.reports = on && self.rate.uses_reports();
+    /// 打开到达报告（握手时双方都支持 [`crate::proto::Caps::TRANSPORT_CC`]）。码率控制靠它：不打开时
+    /// frame-v1 收不到任何测量，码率停在起步值。
+    pub const fn set_reports(&mut self, on: bool) {
+        self.reports = on;
     }
 
     /// 用到达报告。
@@ -773,19 +740,12 @@ impl MediaSender {
         // 没有包发时预算桶照常累积
         self.alr.set_estimate(self.rate.rate_bps());
         self.alr.on_tick(now);
-        if self.reports {
-            self.rate.on_tick(now);
-        }
         let started = *self.started.get_or_insert(now);
         if self.start_probe.is_some_and(|p| p.started.is_none())
             && now.since(started) >= START_PROBE_WAIT_MAX_US
         {
             // 兜底：第一个关键帧这么久还没确认，链路不可能比起步码率宽多少，不探了（“起步”有了时间上限）
             self.start_probe = None;
-            self.rate.set_startup(
-                false,
-                "不做起步探测：第一个关键帧 2 秒还没确认，起步到时限了",
-            );
         }
         if self
             .start_probe
@@ -808,12 +768,7 @@ impl MediaSender {
             self.probing_late = true;
             self.idle_verdict(ProbeVerdict::TimedOut, "到时间没有结果");
         }
-        self.tick_run_probe(now);
-        // 运行中探测在进行时静止探测先等着（两组探测不同时发）
-        if self.idle_probe
-            && self.next_probe.is_some_and(|t| now >= t)
-            && self.run_probe == RunProbe::Idle
-        {
+        if self.idle_probe && self.next_probe.is_some_and(|t| now >= t) {
             self.stats.probes.idle_sent = self.stats.probes.idle_sent.saturating_add(1);
             self.probing_at = now;
             self.probing_late = false;
@@ -854,132 +809,6 @@ impl MediaSender {
         self.probe_ids = on;
     }
 
-    /// 现在为什么不能发运行中探测（能发时为 `None`）。真拥塞时不探：探测是满速的流量，只会添堵。
-    fn probe_blocked(&self, now: Time) -> Option<&'static str> {
-        // （排队平不平静由估计器判：它知道哪些读数是断档的零星小包，不算数）
-        let fb = self.last_obs.map(|o| o.feedback);
-        if self.pending_probe.is_some() || self.probing.is_some() {
-            Some("另一组探测还没完")
-        } else if self.key_pending() {
-            Some("关键帧还没确认")
-        } else if self.in_flight_full(now) {
-            Some("在途数据满了")
-        } else if self.pacer_busy {
-            Some("上一帧还没发完")
-        } else if fb.is_some_and(|f| f.loss_permille >= FEC_FROM_LOSS_PERMILLE) {
-            // 和起步探测一样：有丢包的链路上探测结果不准（ms-02560，8 Mbps、12% 丢包，按探测升码率后卡顿 0 → 3 次）
-            Some("有丢包")
-        } else {
-            None
-        }
-    }
-
-    /// 运行中探测的状态机走一步（每个定时周期）。
-    fn tick_run_probe(&mut self, now: Time) {
-        if self.run_probe == RunProbe::Idle
-            && self.probe_ids
-            && !self.reports
-            && self.start_probe.is_none()
-        {
-            if let Some(ask) = self.rate.probe_wanted(now) {
-                self.run_probe = RunProbe::Pending { ask, since: now };
-            }
-        }
-        match self.run_probe {
-            RunProbe::Idle => {}
-            RunProbe::Pending { ask, since } => match self.probe_blocked(now) {
-                None => {
-                    self.probes = self.probes.wrapping_add(1);
-                    let id = RUN_PROBE_ID_BASE | (self.probes & (RUN_PROBE_ID_BASE - 1));
-                    let packets = crate::estimator::run_probe_packets(ask.target_bps);
-                    self.pending_probe = Some(ProbeCluster {
-                        id,
-                        target_bps: ask.target_bps,
-                        packets,
-                    });
-                    let span = u64::from(packets)
-                        .saturating_mul(u64::from(crate::cc::probe::PROBE_PACKET_BYTES))
-                        .saturating_mul(8_000_000)
-                        / ask.target_bps.max(1);
-                    self.run_probe = RunProbe::Sent {
-                        ask,
-                        id,
-                        deadline: now.plus(self.rtt_us).plus(span).plus(RUN_PROBE_SLACK_US),
-                        partial: None,
-                    };
-                    let p = &mut self.stats.probes;
-                    p.run_sent = p.run_sent.saturating_add(1);
-                    let rounds = match ask.kind {
-                        crate::estimator::ProbeKind::Verify => &mut p.verify_rounds,
-                        crate::estimator::ProbeKind::Periodic => &mut p.periodic_rounds,
-                    };
-                    *rounds = rounds.saturating_add(1);
-                    self.event(format!(
-                        "{}探测：按 {} kbps 发 {packets} 个包（码率 {} kbps）",
-                        ask.kind.name(),
-                        ask.target_bps / 1000,
-                        self.rate.rate_bps() / 1000
-                    ));
-                }
-                Some(why) if now.since(since) >= RUN_PROBE_WAIT_US => {
-                    self.end_run_probe(now, ProbeEnd::Aborted(why));
-                }
-                Some(_) => {}
-            },
-            RunProbe::Sent {
-                deadline, partial, ..
-            } => {
-                if now >= deadline {
-                    // 没等到收完的结果：有收到一半时报的就按它判，没有就是超时
-                    self.end_run_probe(now, partial.map_or(ProbeEnd::TimedOut, ProbeEnd::Result));
-                }
-            }
-        }
-    }
-
-    /// 这一轮运行中探测结束：告诉估计器、记结论，回到空闲。
-    fn end_run_probe(&mut self, now: Time, end: ProbeEnd) {
-        if self.run_probe == RunProbe::Idle {
-            return;
-        }
-        self.run_probe = RunProbe::Idle;
-        let verdict = self.rate.on_probe_end(now, end);
-        if let Some(n) = self.stats.probes.run_verdicts.get_mut(verdict.index()) {
-            *n = n.saturating_add(1);
-        }
-    }
-
-    /// 反馈里带组号的探测结果。
-    fn on_probe_report(&mut self, now: Time, report: ProbeReport) {
-        let RunProbe::Sent {
-            ask,
-            id,
-            deadline,
-            partial,
-        } = self.run_probe
-        else {
-            return;
-        };
-        // 别的组的（上一轮收尾的、起步或静止探测的）不认
-        if report.id != id {
-            return;
-        }
-        let bps = u64::from(report.bytes_per_s).saturating_mul(8);
-        if report.done && bps > 0 {
-            self.end_run_probe(now, ProbeEnd::Result(bps));
-        } else if report.done {
-            // 收完了但测不出（只到了一两个包）：按之前收到一半时报的，没有就是超时
-            self.end_run_probe(now, partial.map_or(ProbeEnd::TimedOut, ProbeEnd::Result));
-        } else {
-            self.run_probe = RunProbe::Sent {
-                ask,
-                id,
-                deadline,
-                partial: Some(bps),
-            };
-        }
-    }
-
     /// 会话开头探测链路容量（对端支持 [`crate::proto::Caps::PROBE_TRAIN`]、估计器要时打开）。第一幅画面照常按
     /// 起步码率出；第一个关键帧送到、送达速度（扣掉往返）是码率 2 倍以上时，按码率的 4 倍匀速发一组填充包，
     /// 接收端测到的速率达到目标的七成就按结果的 2 倍接着探，直到探不上去或到上限，码率定为测得容量的九成；
@@ -997,10 +826,6 @@ impl MediaSender {
             best_bps: 0,
             round_bps: 0,
         });
-        if self.start_probe.is_some() {
-            self.rate
-                .set_startup(true, "会话开头，等第一个关键帧送到再决定探不探");
-        }
     }
 
     /// 起步探测还没结束（在等第一个关键帧送到，或者在探）。
@@ -1019,8 +844,6 @@ impl MediaSender {
         let rate = self.rate.rate_bps();
         if delivered_bps.saturating_mul(1000) < rate.saturating_mul(START_PROBE_GATE_PERMILLE) {
             self.start_probe = None;
-            self.rate
-                .set_startup(false, "不做起步探测：链路不比起步码率宽多少");
             self.event(format!(
                 "不做起步探测：第一个关键帧 {bytes} 字节送了 {} ms（扣掉往返 {} ms，约 {} kbps），链路不比起步码率 {} kbps 宽多少",
                 took_us / 1000,
@@ -1122,14 +945,6 @@ impl MediaSender {
             return;
         };
         let took = p.started.map_or(0, |t| now.since(t) / 1000);
-        self.rate.set_startup(
-            false,
-            if p.best_bps == 0 {
-                "起步探测没测到结果"
-            } else {
-                "起步探测有结论了"
-            },
-        );
         if p.best_bps == 0 {
             self.event(format!(
                 "起步探测 {took} ms 没测到结果，按起步码率 {} kbps 出画面",
@@ -1160,11 +975,7 @@ impl MediaSender {
 
     /// 取走要发的探测组（交给节奏器）。
     pub fn take_probes(&mut self) -> Vec<ProbeCluster> {
-        let mut out: Vec<ProbeCluster> = self.pending_probe.take().into_iter().collect();
-        if self.reports {
-            out.extend(self.rate.take_probes());
-        }
-        out
+        self.pending_probe.take().into_iter().collect()
     }
 
     /// 节奏器的发送速率：网络控制器给的（目标的 1.1 倍）；老的估计器按老规则（`legacy_pacing` 是
@@ -1247,7 +1058,6 @@ impl MediaSender {
     /// 上一帧还没发完。到了该编的时间、却被在途上限或节奏器拦下时，记一次“网络受限”（见 [`SendLimit`]）：
     /// 发送端有东西要发、是网络不让发，这时不能算应用受限。会话循环每一拍调用一次。
     pub fn frame_gate(&mut self, now: Time, wanted: bool, pacer_busy: bool) -> bool {
-        self.pacer_busy = pacer_busy;
         if !wanted || !self.due(now) {
             return false;
         }
@@ -1265,19 +1075,9 @@ impl MediaSender {
         !full && !pacer_busy
     }
 
-    /// 记一次网络受限的原因，马上告诉估计器（应用受限进慢出快，不等下一份反馈）。
+    /// 记一次网络受限的原因（进诊断记录的 [`SendLimit`]）。
     fn net_event(&mut self, now: Time, cause: NetCause) {
         self.net_limited = Some((now, cause));
-        // 有东西要发、被网络挡住的那几种原因单独记时间（见 `observe` 里的 `backlog`）
-        if matches!(
-            cause,
-            NetCause::FrameBlocked | NetCause::KeyPending | NetCause::ResendCapped
-        ) {
-            self.blocked_at = Some(now);
-        }
-        self.rate.on_net_limited(cause);
-        // 探测期间出现网络受限的原因：中止，结果不用
-        self.end_run_probe(now, ProbeEnd::Aborted(cause.name()));
     }
 
     /// 发送量现在是被谁限制的（每份反馈判一次，交给估计器）。
@@ -1671,10 +1471,8 @@ impl MediaSender {
             let (f, n, r) = decode_feedback_v2(buf)?;
             (f, Extension::default(), n, r)
         } else if self.probe_ids {
-            let ((f, e, n), probe) = decode_feedback_ids(buf)?;
-            if let Some(report) = probe {
-                self.on_probe_report(now, report);
-            }
+            // 带组号的探测结果只给运行中探测用，发送端已经不发运行中探测：解开、不用
+            let ((f, e, n), _probe) = decode_feedback_ids(buf)?;
             (f, e, n, None)
         } else {
             let (f, e, n) = decode_feedback(buf)?;
@@ -1826,10 +1624,11 @@ impl MediaSender {
         self.rate.name()
     }
 
-    /// 码率控制现在处于哪个状态（量尺统计各状态的时间占比用）。
+    /// 码率控制现在处于哪个状态。frame-v1 没有显式状态机，一律 [`crate::estimator::RateState::Tracking`]
+    /// （记录格式和量尺里的状态列还在，下一步删）。
     #[must_use]
-    pub fn rate_state(&self) -> crate::estimator::RateState {
-        self.rate.state()
+    pub const fn rate_state(&self) -> crate::estimator::RateState {
+        crate::estimator::RateState::Tracking
     }
 
     /// 最近一次交给估计器的观测（特征记录用）。
@@ -1878,20 +1677,12 @@ impl MediaSender {
 
     fn observe(&mut self, now: Time, feedback: &Feedback, ext: Extension) {
         let limit = self.send_limit(now);
-        // 这一刻发送端有没有东西等着发、被网络挡着（估计器据此判断送达速率是不是链路的能力）
-        let blocked_lately = self
-            .blocked_at
-            .is_some_and(|at| self.observed_at.is_none_or(|last| at >= last));
-        let backlog =
-            blocked_lately || self.key_pending() || self.pacer_busy || self.in_flight_full(now);
-        self.observed_at = Some(now);
         let obs = Observation {
             feedback: *feedback,
             ext,
             rtt_us: self.rtt_us,
             in_flight: self.in_flight(),
             limit,
-            backlog,
         };
         // 还没开始起步探测就看到明显丢包：不探（有丢包的链路上探测结果不准，码率一下提上去之后在丢包里来回降：
         // 微软轨迹 ms-02560，8 Mbps、12% 随机丢包，卡顿 0 → 3 次）
@@ -1899,7 +1690,6 @@ impl MediaSender {
             && feedback.loss_permille >= FEC_FROM_LOSS_PERMILLE
         {
             self.start_probe = None;
-            self.rate.set_startup(false, "不做起步探测：有丢包");
             self.event(format!(
                 "不做起步探测：有丢包（{}‰），按画面流量慢慢升码率",
                 feedback.loss_permille
@@ -1916,37 +1706,10 @@ impl MediaSender {
             .is_some()
         {
             let capacity = u64::from(ext.train_bytes_per_s).saturating_mul(8);
-            let from = self.rate.rate_bps();
-            self.rate.on_idle_probe(now, capacity);
-            if self.rate.rate_bps() != from {
-                self.event(format!(
-                    "码率 {} → {} kbps：画面静止时探测测得链路容量 {} kbps",
-                    from / 1000,
-                    self.rate.rate_bps() / 1000,
-                    capacity / 1000
-                ));
-                self.idle_verdict(ProbeVerdict::Denied, "链路变差了，码率按测得的容量降");
-            } else {
-                self.idle_verdict(
-                    ProbeVerdict::Confirmed,
-                    &format!("测得 {} kbps，链路没有明显变差，码率不变", capacity / 1000),
-                );
-            }
-        }
-        self.rate.on_observation(now, &obs);
-        // 探测期间估计器因为过载降了码率（离开了要探的那个状态）：中止，结果不用（I1）
-        let state = self.rate.state();
-        let moved = match self.run_probe {
-            RunProbe::Idle => false,
-            RunProbe::Pending { ask, .. } | RunProbe::Sent { ask, .. } => match ask.kind {
-                crate::estimator::ProbeKind::Verify => state != crate::estimator::RateState::Verify,
-                crate::estimator::ProbeKind::Periodic => {
-                    state != crate::estimator::RateState::AppLimited
-                }
-            },
-        };
-        if moved {
-            self.end_run_probe(now, ProbeEnd::Aborted("出现过载，降了码率"));
+            self.idle_verdict(
+                ProbeVerdict::Confirmed,
+                &format!("测得 {} kbps，链路没有明显变差，码率不变", capacity / 1000),
+            );
         }
         let delivered_bps = u64::from(feedback.recv_bytes_per_s).saturating_mul(8);
         if ext.train_bytes_per_s > 0 || delivered_bps.saturating_mul(2) >= self.rate.rate_bps() {
@@ -2466,6 +2229,7 @@ impl MediaReceiver {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。
     struct HugeEncoder;
@@ -2582,17 +2346,16 @@ mod tests {
 
     /// 回归（2026-11-27 Mac 日志，`P-fps-bitrate.md` M2）：硬件编码器因为预算放不下把帧丢了，发送端什么都没发出去；
     /// 这是网络受限，不能判成应用受限（应用受限不升码率，画面一直停着）。
+    /// 现在 frame-v1 不看发送量的限制原因，原因只进诊断记录（[`SendLimit`]）：记录里不能写错。
     #[test]
     fn frames_dropped_by_the_encoder_for_lack_of_budget_are_network_limited() {
-        use crate::estimator::RateState;
         let screen = Screen::new(64, 64, 1);
         let acked = |id: u32| Feedback {
             floor: id,
             delivered: 1,
             ..Feedback::default()
         };
-        // 应用受限/网络受限只有 classic-v1 用：固定用它，不跟产品默认走
-        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         tx.scale = ScalePolicy::full();
         let _ = tx.on_frame(Time(0), &screen, true, 10_000).unwrap();
         tx.observe(Time(50_000), &acked(1), Extension::default());
@@ -2603,18 +2366,13 @@ mod tests {
             tx.on_tick(Time(t));
         }
         tx.observe(Time(t), &acked(1), Extension::default());
-        assert_eq!(tx.rate_state(), RateState::AppLimited);
-        // 编码器丢帧：马上回跟踪，原因写进日志；之后 500 ms 内的反馈都算网络受限
+        assert_eq!(tx.last_observation().unwrap().limit, SendLimit::App);
+        // 编码器丢帧：网络受限，之后 500 ms 内的反馈都算网络受限
         tx.encoder_dropped(Time(t + 10_000));
         assert_eq!(
             tx.net_limited,
             Some((Time(t + 10_000), NetCause::EncoderDropped))
         );
-        assert_eq!(tx.rate_state(), RateState::Tracking);
-        assert!(tx
-            .take_events()
-            .join("\n")
-            .contains("应用受限 → 跟踪：网络受限：编码器因为预算放不下把帧丢了"),);
         tx.observe(Time(t + 300_000), &acked(1), Extension::default());
         assert_eq!(
             tx.last_observation().unwrap().limit,
@@ -2625,15 +2383,13 @@ mod tests {
     /// 发送量受谁限制按原因判：有任何网络受限的原因就不算应用受限，500 ms 都没有、发出的量也少才算。
     #[test]
     fn the_send_limit_is_judged_by_cause_not_by_ratio() {
-        use crate::estimator::RateState;
         let screen = Screen::new(64, 64, 1);
         let acked = |id: u32| Feedback {
             floor: id,
             delivered: 1,
             ..Feedback::default()
         };
-        // 发送受限原因（SendLimit/NetCause）只有 classic-v1 用：固定用它，不跟产品默认走
-        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         tx.scale = ScalePolicy::full();
         assert_eq!(
             tx.send_limit(Time(0)),
@@ -2654,7 +2410,7 @@ mod tests {
             tx.last_observation().unwrap().limit,
             SendLimit::Network(NetCause::KeyPending)
         );
-        // 之后 500 ms 什么原因都没有、几乎不发（预算桶攒满）：应用受限，估计器进应用受限
+        // 之后 500 ms 什么原因都没有、几乎不发（预算桶攒满）：应用受限
         let mut t = 50_000;
         while t < 525_000 {
             t += 25_000;
@@ -2668,27 +2424,17 @@ mod tests {
         tx.on_tick(Time(550_000));
         tx.observe(Time(550_000), &acked(1), Extension::default());
         assert_eq!(tx.last_observation().unwrap().limit, SendLimit::App);
-        assert_eq!(tx.rate_state(), RateState::AppLimited);
         // 小帧（远不到预算的八成）照常发：还是应用受限
         assert!(tx.frame_gate(Time(560_000), true, false));
         let small = tx.on_frame(Time(560_000), &screen, true, 10_000).unwrap();
         tx.on_packet_sent(Time(560_000), 1, &small[0]);
         tx.observe(Time(580_000), &acked(2), Extension::default());
-        assert_eq!(tx.rate_state(), RateState::AppLimited);
-        // 节奏器里上一帧没发完：记一次网络受限，估计器不等反馈马上回跟踪
+        assert_eq!(tx.last_observation().unwrap().limit, SendLimit::App);
+        // 节奏器里上一帧没发完：记一次网络受限
         assert!(!tx.frame_gate(Time(600_000), true, true));
         assert_eq!(
             tx.net_limited,
             Some((Time(600_000), NetCause::FrameBlocked))
-        );
-        assert_eq!(tx.rate_state(), RateState::Tracking);
-        let events = tx.take_events().join("\n");
-        assert!(
-            events.contains("码率状态 跟踪 → 应用受限")
-                && events.contains(
-                    "码率状态 应用受限 → 跟踪：网络受限：该编帧时在途数据满了或上一帧没发完"
-                ),
-            "{events}"
         );
         // 500 ms 没有原因，但发出的量接近码率（预算桶没判受限）：算网络受限
         let big = Outgoing {
@@ -2758,10 +2504,9 @@ mod tests {
         assert_eq!(tx.net_limited, Some((at, NetCause::ResendCapped)));
     }
 
-    /// 起步探测的三种结束（链路不够宽、有丢包、探完）都告诉估计器，状态从起步回到跟踪。
+    /// 起步探测的几种结束（链路不够宽、有丢包、探了没结果、探完）：都有结论、写进日志，起步探测都结束。
     #[test]
-    fn the_start_probe_drives_the_startup_state() {
-        use crate::estimator::RateState;
+    fn the_start_probe_ends_in_every_way_with_a_logged_reason() {
         let screen = Screen::new(64, 64, 1);
         let acked = |id: u32, loss: u16| Feedback {
             floor: id,
@@ -2770,39 +2515,32 @@ mod tests {
             ..Feedback::default()
         };
         let begin = || {
-            // 起步探测、起步状态是 classic-v1 的行为：固定用它，不跟产品默认走
-            let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
+            let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
             tx.set_start_probe(true);
-            assert_eq!(tx.rate_state(), RateState::Startup);
+            assert!(tx.start_probing());
             tx.on_frame(Time(0), &screen, true, 10_000).unwrap();
             tx
         };
         // 第一个关键帧送得慢：不探
         let mut tx = begin();
         tx.observe(Time(900_000), &acked(1, 0), Extension::default());
-        assert_eq!(tx.rate_state(), RateState::Tracking);
+        assert!(!tx.start_probing());
         assert!(tx
             .take_events()
             .join("\n")
-            .contains("码率状态 起步 → 跟踪：不做起步探测：链路不比起步码率宽多少"));
+            .contains("不做起步探测：第一个关键帧"));
         // 有丢包：不探
         let mut tx = begin();
         tx.observe(Time(5_000), &acked(0, 50), Extension::default());
-        assert_eq!(tx.rate_state(), RateState::Tracking);
-        assert!(tx
-            .take_events()
-            .join("\n")
-            .contains("码率状态 起步 → 跟踪：不做起步探测：有丢包"));
+        assert!(!tx.start_probing());
+        assert!(tx.take_events().join("\n").contains("不做起步探测：有丢包"));
         // 探了，到 1 秒没测到结果
         let mut tx = begin();
         tx.observe(Time(10_000), &acked(1, 0), Extension::default());
-        assert_eq!(tx.rate_state(), RateState::Startup, "在探");
+        assert!(tx.start_probing(), "在探");
         tx.on_tick(Time(10_000 + START_PROBE_MAX_US));
-        assert_eq!(tx.rate_state(), RateState::Tracking);
-        assert!(tx
-            .take_events()
-            .join("\n")
-            .contains("码率状态 起步 → 跟踪：起步探测没测到结果"));
+        assert!(!tx.start_probing());
+        assert!(tx.take_events().join("\n").contains("没测到结果"));
         // 探了，有结论
         let mut tx = begin();
         tx.observe(Time(10_000), &acked(1, 0), Extension::default());
@@ -2815,15 +2553,12 @@ mod tests {
             },
         );
         tx.on_tick(Time(10_000 + START_PROBE_MAX_US));
-        assert_eq!(tx.rate_state(), RateState::Tracking);
-        assert!(tx
-            .take_events()
-            .join("\n")
-            .contains("码率状态 起步 → 跟踪：起步探测有结论了"));
-        // 不开起步探测：一直是跟踪
-        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
+        assert!(!tx.start_probing());
+        assert!(tx.take_events().join("\n").contains("起步探测 "));
+        // 不开起步探测：不在探
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         tx.set_start_probe(false);
-        assert_eq!(tx.rate_state(), RateState::Tracking);
+        assert!(!tx.start_probing());
     }
 
     #[test]
@@ -2967,14 +2702,6 @@ mod tests {
         SenderConfig {
             max_payload: 400,
             ..SenderConfig::default()
-        }
-    }
-
-    /// 固定用 classic-v1 的配置：只测 classic-v1 专有行为的用例用它（classic-v1 之后会删，用例跟着删）。
-    fn classic_cfg() -> SenderConfig {
-        SenderConfig {
-            estimator: EstimatorKind::ClassicV1,
-            ..cfg()
         }
     }
 
@@ -3477,9 +3204,8 @@ mod tests {
     }
 
     #[test]
-    fn idle_probes_back_off_and_their_result_sets_the_rate() {
-        // 静止探测的结论按 classic-v1 的包串速率设码率：固定用它，不跟产品默认走
-        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
+    fn idle_probes_back_off_and_a_result_is_not_taken_after_a_frame() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         tx.set_idle_probe(true);
         // 还没发过帧：不探
         tx.on_tick(Time(5_000_000));
@@ -3500,7 +3226,8 @@ mod tests {
             first[0].target_bps,
             (tx.rate_bps() * IDLE_PROBE_SCALE).min(cfg().max_bps)
         );
-        // 结果：测得 320 kbps（不到起步码率 1 Mbps 的一半）→ 码率按它降，写明原因
+        // 结果：测得 320 kbps：frame-v1 不按它改码率（码率只由到达报告定），探测记一次“证实”结论
+        let rate = tx.rate_bps();
         tx.observe(
             Time(2_050_000),
             &Feedback::default(),
@@ -3509,8 +3236,8 @@ mod tests {
                 ..Extension::default()
             },
         );
-        assert_eq!(tx.rate_bps(), 288_000);
-        assert!(tx.take_events().iter().any(|e| e.contains("静止时探测")));
+        assert_eq!(tx.rate_bps(), rate);
+        assert_eq!(tx.stats().probes.idle_verdicts, [1, 0, 0, 0]);
         // 间隔翻倍：下一次在 4 秒后，再下一次 8 秒后
         tx.on_tick(Time(5_900_000));
         assert!(tx.take_probes().is_empty());
@@ -3538,369 +3265,11 @@ mod tests {
         tx.on_tick(Time(16_100_000));
         assert_eq!(tx.take_probes().len(), 1);
         // 对端不支持：不探
-        let mut off = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
+        let mut off = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         off.set_idle_probe(false);
         off.on_frame(Time(0), &screen, true, 10_000).unwrap();
         off.on_tick(Time(5_000_000));
         assert!(off.take_probes().is_empty());
-    }
-
-    // ---- 运行中探测的状态机（空闲 → 待发 → 已发 → 判定）----
-
-    use crate::estimator::{ProbeKind, RateState};
-    use std::sync::{Arc, Mutex};
-
-    /// 假估计器：想探一轮 `want`，把每轮怎么结束的记下来。
-    #[derive(Debug)]
-    struct Asker {
-        profile: Profile,
-        want: Option<ProbeAsk>,
-        asked: bool,
-        state: Arc<Mutex<RateState>>,
-        ends: Arc<Mutex<Vec<ProbeEnd>>>,
-    }
-
-    impl RateEstimator for Asker {
-        fn name(&self) -> &'static str {
-            "asker"
-        }
-        fn rate_bps(&self) -> u64 {
-            10_000_000
-        }
-        fn on_observation(&mut self, _now: Time, _obs: &Observation) {}
-        fn profile(&self) -> &Profile {
-            &self.profile
-        }
-        fn set_profile(&mut self, profile: Profile) {
-            self.profile = profile;
-        }
-        fn wants_idle_probe(&self) -> bool {
-            true
-        }
-        fn state(&self) -> RateState {
-            *self.state.lock().unwrap()
-        }
-        fn on_net_limited(&mut self, _cause: NetCause) {
-            *self.state.lock().unwrap() = RateState::Tracking;
-        }
-        fn probe_wanted(&mut self, _now: Time) -> Option<ProbeAsk> {
-            assert!(!self.asked, "上一轮还没回报就又来问");
-            self.asked = self.want.is_some();
-            self.want.take()
-        }
-        fn on_probe_end(&mut self, _now: Time, end: ProbeEnd) -> ProbeVerdict {
-            assert!(self.asked, "没要过探测却来回报");
-            self.asked = false;
-            self.ends.lock().unwrap().push(end);
-            match end {
-                ProbeEnd::Result(bps) if bps >= 14_000_000 => ProbeVerdict::Confirmed,
-                ProbeEnd::Result(_) => ProbeVerdict::Denied,
-                ProbeEnd::TimedOut => ProbeVerdict::TimedOut,
-                ProbeEnd::Aborted(_) => ProbeVerdict::Aborted,
-            }
-        }
-    }
-
-    type Ends = Arc<Mutex<Vec<ProbeEnd>>>;
-
-    /// 一个对端支持探测组号的发送端，估计器想按 20 Mbps 探一轮（`kind`）。
-    fn asking(kind: ProbeKind) -> (MediaSender, Ends, Arc<Mutex<RateState>>) {
-        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
-        tx.scale = ScalePolicy::full();
-        let ends = Ends::default();
-        let state = Arc::new(Mutex::new(match kind {
-            ProbeKind::Verify => RateState::Verify,
-            ProbeKind::Periodic => RateState::AppLimited,
-        }));
-        tx.rate = Box::new(Asker {
-            profile: Profile::STABLE,
-            want: Some(ProbeAsk {
-                kind,
-                target_bps: 20_000_000,
-            }),
-            asked: false,
-            state: state.clone(),
-            ends: ends.clone(),
-        });
-        tx.set_probe_ids(true);
-        (tx, ends, state)
-    }
-
-    /// 带探测结果的一份反馈。
-    fn probe_feedback(id: u32, bps: u64, done: bool) -> Vec<u8> {
-        encode_feedback_ids(
-            &Feedback::default(),
-            &Extension::default(),
-            &[],
-            Some(&ProbeReport {
-                id,
-                bytes_per_s: u32::try_from(bps / 8).unwrap(),
-                packets: 62,
-                done,
-            }),
-        )
-    }
-
-    #[test]
-    fn a_run_probe_is_sent_when_clear_and_ends_with_the_tagged_result() {
-        let (mut tx, ends, _) = asking(ProbeKind::Periodic);
-        tx.on_tick(Time(1_000_000));
-        // 能探：马上发一组，30 ms 的量（20 Mbps 是 62 个包），组号在运行中探测的号段
-        let cluster = tx.take_probes();
-        assert_eq!(cluster.len(), 1);
-        let id = cluster[0].id;
-        assert_eq!(id & RUN_PROBE_ID_BASE, RUN_PROBE_ID_BASE);
-        assert_eq!(id & (IDLE_PROBE_ID_BASE | START_PROBE_ID_BASE), 0);
-        assert_eq!(
-            (cluster[0].target_bps, cluster[0].packets),
-            (20_000_000, 62)
-        );
-        assert!(tx
-            .take_events()
-            .iter()
-            .any(|e| e == "周期探测：按 20000 kbps 发 62 个包（码率 10000 kbps）"));
-        // 探测期间照常出帧
-        assert!(tx.frame_gate(Time(1_000_000), true, false));
-        // 别的组的结果、没带结果的反馈：不认
-        tx.on_feedback_datagram(Time(1_020_000), &probe_feedback(id ^ 1, 5_000_000, true))
-            .unwrap();
-        tx.on_feedback_datagram(
-            Time(1_030_000),
-            &encode_feedback_ids(&Feedback::default(), &Extension::default(), &[], None),
-        )
-        .unwrap();
-        assert!(ends.lock().unwrap().is_empty());
-        // 这一组收完的结果：结束，结论记一次
-        tx.on_feedback_datagram(Time(1_040_000), &probe_feedback(id, 19_000_000, true))
-            .unwrap();
-        assert_eq!(*ends.lock().unwrap(), [ProbeEnd::Result(19_000_000)]);
-        let p = tx.stats().probes;
-        assert_eq!((p.run_sent, p.periodic_rounds, p.verify_rounds), (1, 1, 0));
-        assert_eq!(p.run_verdicts, [1, 0, 0, 0]);
-        // 之后迟到的结果不再认；估计器不想探就一直空闲
-        tx.on_feedback_datagram(Time(1_060_000), &probe_feedback(id, 1_000_000, true))
-            .unwrap();
-        tx.on_tick(Time(1_100_000));
-        assert!(tx.take_probes().is_empty());
-        assert_eq!(ends.lock().unwrap().len(), 1);
-    }
-
-    /// I4：每一轮探测必然在时限内结束——已发的到 往返 + 一组的时长 + 65 ms 没有结果就是超时（收到过一半的结果
-    /// 就按它判），待发的 200 ms 等不到能探的时机就中止。
-    #[test]
-    fn i4_every_probe_round_ends_within_its_time_limit() {
-        // 没有任何结果：超时。一组 62 个包按 20 Mbps 发 29.76 ms，往返 0，时限 94.76 ms
-        let (mut tx, ends, _) = asking(ProbeKind::Verify);
-        tx.on_tick(Time(1_000_000));
-        assert_eq!(tx.take_probes().len(), 1);
-        tx.on_tick(Time(1_094_000));
-        assert!(ends.lock().unwrap().is_empty(), "还没到时限");
-        tx.on_tick(Time(1_095_000));
-        assert_eq!(*ends.lock().unwrap(), [ProbeEnd::TimedOut]);
-        let p = tx.stats().probes;
-        assert_eq!((p.run_sent, p.verify_rounds), (1, 1));
-        assert_eq!(p.run_verdicts, [0, 0, 1, 0]);
-        // 只收到一半时报的结果：到时限按它判
-        let (mut tx, ends, _) = asking(ProbeKind::Periodic);
-        tx.on_tick(Time(0));
-        let id = tx.take_probes()[0].id;
-        tx.on_feedback_datagram(Time(20_000), &probe_feedback(id, 6_000_000, false))
-            .unwrap();
-        assert!(ends.lock().unwrap().is_empty());
-        tx.on_tick(Time(95_000));
-        assert_eq!(*ends.lock().unwrap(), [ProbeEnd::Result(6_000_000)]);
-        assert_eq!(tx.stats().probes.run_verdicts, [0, 1, 0, 0]);
-        // 收完了但测不出（速率 0）：有一半时的结果按它，没有就是超时
-        let (mut tx, ends, _) = asking(ProbeKind::Periodic);
-        tx.on_tick(Time(0));
-        let id = tx.take_probes()[0].id;
-        tx.on_feedback_datagram(Time(20_000), &probe_feedback(id, 0, true))
-            .unwrap();
-        assert_eq!(*ends.lock().unwrap(), [ProbeEnd::TimedOut]);
-        let (mut tx, ends, _) = asking(ProbeKind::Periodic);
-        tx.on_tick(Time(0));
-        let id = tx.take_probes()[0].id;
-        tx.on_feedback_datagram(Time(20_000), &probe_feedback(id, 16_000_000, false))
-            .unwrap();
-        tx.on_feedback_datagram(Time(40_000), &probe_feedback(id, 0, true))
-            .unwrap();
-        assert_eq!(*ends.lock().unwrap(), [ProbeEnd::Result(16_000_000)]);
-        // 往返长：时限跟着长
-        let (mut tx, ends, _) = asking(ProbeKind::Periodic);
-        tx.rtt_us = 300_000;
-        tx.on_tick(Time(0));
-        tx.take_probes();
-        tx.on_tick(Time(390_000));
-        assert!(ends.lock().unwrap().is_empty());
-        tx.on_tick(Time(395_000));
-        assert_eq!(*ends.lock().unwrap(), [ProbeEnd::TimedOut]);
-        // 待发：关键帧没确认，不探；200 ms 还不能探就中止，一个包都没发
-        let (mut tx, ends, _) = asking(ProbeKind::Verify);
-        tx.on_frame(Time(0), &Screen::new(64, 64, 1), true, 10_000)
-            .unwrap();
-        tx.on_tick(Time(10_000));
-        tx.on_tick(Time(200_000));
-        assert!(tx.take_probes().is_empty());
-        assert!(ends.lock().unwrap().is_empty());
-        tx.on_tick(Time(210_000));
-        assert_eq!(*ends.lock().unwrap(), [ProbeEnd::Aborted("关键帧还没确认")]);
-        assert!(tx.take_probes().is_empty());
-        let p = tx.stats().probes;
-        assert_eq!((p.run_sent, p.run_bytes), (0, 0));
-        assert_eq!(p.run_verdicts, [0, 0, 0, 1]);
-        // 待发时等到了能探的时机（另一组探测发完了）：发
-        let (mut tx, ends, _) = asking(ProbeKind::Verify);
-        tx.probing = Some(1);
-        tx.on_tick(Time(10_000));
-        assert!(tx.take_probes().is_empty());
-        tx.probing = None;
-        tx.on_tick(Time(60_000));
-        assert_eq!(tx.take_probes().len(), 1);
-        assert!(ends.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_run_probe_is_aborted_by_overload_or_a_network_limit() {
-        // 探测期间出现网络受限的原因（这里是节奏器里上一帧没发完）：中止，结果不用
-        let (mut tx, ends, state) = asking(ProbeKind::Periodic);
-        tx.on_tick(Time(0));
-        let id = tx.take_probes()[0].id;
-        assert!(!tx.frame_gate(Time(40_000), true, true));
-        assert_eq!(
-            *ends.lock().unwrap(),
-            [ProbeEnd::Aborted("该编帧时在途数据满了或上一帧没发完")]
-        );
-        assert_eq!(*state.lock().unwrap(), RateState::Tracking);
-        tx.on_feedback_datagram(Time(50_000), &probe_feedback(id, 19_000_000, true))
-            .unwrap();
-        assert_eq!(ends.lock().unwrap().len(), 1, "中止之后到的结果不认");
-        assert_eq!(tx.stats().probes.run_verdicts, [0, 0, 0, 1]);
-        // 探测期间估计器因为过载降了码率、离开了要探的状态：中止（I1）
-        for (kind, moved_to) in [
-            (ProbeKind::Verify, RateState::DrainApp),
-            (ProbeKind::Periodic, RateState::DrainApp),
-        ] {
-            let (mut tx, ends, state) = asking(kind);
-            tx.on_tick(Time(0));
-            assert_eq!(tx.take_probes().len(), 1);
-            tx.observe(Time(20_000), &Feedback::default(), Extension::default());
-            assert!(ends.lock().unwrap().is_empty(), "状态没变，接着等");
-            *state.lock().unwrap() = moved_to;
-            tx.observe(Time(40_000), &Feedback::default(), Extension::default());
-            assert_eq!(
-                *ends.lock().unwrap(),
-                [ProbeEnd::Aborted("出现过载，降了码率")]
-            );
-        }
-        // 不能探的各种原因
-        let (mut tx, _, _) = asking(ProbeKind::Periodic);
-        assert_eq!(tx.probe_blocked(Time(0)), None);
-        tx.pacer_busy = true;
-        assert_eq!(tx.probe_blocked(Time(0)), Some("上一帧还没发完"));
-        tx.pacer_busy = false;
-        let fb = |queue: u32, loss: u16| Feedback {
-            queue_delay_us: queue,
-            loss_permille: loss,
-            ..Feedback::default()
-        };
-        tx.observe(Time(0), &fb(0, 20), Extension::default());
-        assert_eq!(tx.probe_blocked(Time(0)), Some("有丢包"));
-        tx.observe(Time(0), &fb(0, 0), Extension::default());
-        assert_eq!(tx.probe_blocked(Time(0)), None);
-        tx.probing = Some(1);
-        assert_eq!(tx.probe_blocked(Time(0)), Some("另一组探测还没完"));
-        tx.probing = None;
-        // 在途数据满了（不是关键帧）：一个大的增量帧还没确认
-        tx.unacked.push_back((7, Time(0), 10_000_000));
-        tx.last_key = 1;
-        assert_eq!(tx.probe_blocked(Time(0)), Some("在途数据满了"));
-    }
-
-    /// 对端是老版本（反馈里探测结果不带组号）：不做运行中探测，反馈按老格式解，行为和以前一样。
-    #[test]
-    fn no_run_probes_with_an_old_peer_or_during_the_start_probe() {
-        let (mut tx, ends, _) = asking(ProbeKind::Periodic);
-        tx.set_probe_ids(false);
-        for i in 0..400u64 {
-            tx.on_tick(Time(i * 25_000));
-            assert!(tx.take_probes().is_empty());
-        }
-        assert!(ends.lock().unwrap().is_empty());
-        assert_eq!(tx.stats().probes, ProbeStats::default());
-        // 老格式的反馈照常解；带组号格式的（多 11 字节）在老格式下是坏包
-        let old = encode_feedback(&Feedback::default(), &Extension::default(), &[(1, 0)]);
-        assert!(tx.on_feedback_datagram(Time(0), &old).is_ok());
-        assert!(tx
-            .on_feedback_datagram(Time(0), &probe_feedback(1, 1_000_000, true))
-            .is_err());
-        // 用到达报告的会话、起步探测还没结束时：也不问
-        let (mut tx, ends, _) = asking(ProbeKind::Periodic);
-        tx.reports = true;
-        tx.on_tick(Time(0));
-        tx.reports = false;
-        tx.start_probe = Some(StartProbe {
-            started: Some(Time(0)),
-            id: START_PROBE_ID_BASE,
-            target_bps: 0,
-            sent_at: Time(0),
-            prev_target_bps: 0,
-            best_bps: 0,
-            round_bps: 0,
-        });
-        tx.on_tick(Time(25_000));
-        assert!(tx.take_probes().is_empty());
-        assert!(ends.lock().unwrap().is_empty());
-        // 接收端：没协商组号时反馈是老格式；协商了、有探测结果时在最后带上
-        let mut rx = MediaReceiver::new(Time::ZERO, 500_000, Box::new(FakeDecoder::default()));
-        let mut body = vec![0u8; 1200];
-        body[..4].copy_from_slice(&(RUN_PROBE_ID_BASE | 9).to_le_bytes());
-        body[8..12].copy_from_slice(&3u32.to_le_bytes());
-        let feed = |rx: &mut MediaReceiver, from: u64| {
-            for i in 0..3u64 {
-                rx.on_datagram(
-                    Time(from + 10_000 + i * 2_000),
-                    Time(from + i * 2_000),
-                    u32::try_from(i).unwrap(),
-                    FLAG_PADDING,
-                    &body,
-                )
-                .unwrap();
-            }
-        };
-        feed(&mut rx, 0);
-        let plain = rx.feedback_datagram(Time(20_000));
-        assert_eq!(plain.len(), Feedback::LEN + Extension::LEN);
-        rx.set_probe_ids(true);
-        feed(&mut rx, 100_000);
-        let tagged = rx.feedback_datagram(Time(120_000));
-        let (_, probe) = decode_feedback_ids(&tagged).unwrap();
-        let probe = probe.unwrap();
-        assert_eq!(
-            (probe.id, probe.packets, probe.done),
-            (RUN_PROBE_ID_BASE | 9, 3, true)
-        );
-        assert!(probe.bytes_per_s > 0);
-        // 起步、静止探测的号段不带组号结果（反馈和老格式一样长）
-        body[..4].copy_from_slice(&(IDLE_PROBE_ID_BASE | 9).to_le_bytes());
-        for i in 0..3u64 {
-            rx.on_datagram(
-                Time(210_000 + i * 2_000),
-                Time(200_000 + i * 2_000),
-                0,
-                FLAG_PADDING,
-                &body,
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            rx.feedback_datagram(Time(220_000)).len(),
-            Feedback::LEN + Extension::LEN
-        );
-        // 没有新的探测结果：和老格式逐字节一样长
-        assert_eq!(
-            rx.feedback_datagram(Time(140_000)).len(),
-            Feedback::LEN + Extension::LEN
-        );
     }
 
     /// “这一帧还活着”和“要重传”是两个信号：接收端报进度，发送端按进度增加刷新这一帧的存活时间，
@@ -4017,8 +3386,7 @@ mod tests {
             ..Extension::default()
         };
         let screen = Screen::new(64, 64, 1);
-        // 静止探测的结论按 classic-v1 的包串速率判：固定用它，不跟产品默认走
-        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         tx.set_idle_probe(true);
         tx.on_frame(Time(0), &screen, true, 10_000).unwrap();
         // 第一组（2 秒）：测得的容量够，证实
@@ -4040,57 +3408,36 @@ mod tests {
         assert_eq!(tx.take_probes().len(), 1);
         tx.on_frame(Time(14_100_000), &Screen::new(64, 64, 2), true, 10_000)
             .unwrap();
-        // 第四组：测得的容量不到码率的一半，否定（降）
+        // 第四组：测得的容量再小也只是证实（frame-v1 不按静止探测的结果改码率，所以没有“否定”）
         tx.on_tick(Time(16_100_000));
         assert_eq!(tx.take_probes().len(), 1);
         tx.observe(Time(16_150_000), &Feedback::default(), train(320_000));
-        assert_eq!(tx.rate_bps(), 288_000);
         let p = tx.stats().probes;
         assert_eq!(p.idle_sent, 4);
-        assert_eq!(p.idle_verdicts, [1, 1, 1, 1]);
+        assert_eq!(p.idle_verdicts, [2, 0, 1, 1]);
         let events = tx.take_events().join("\n");
         for text in [
             "静止探测结论 证实：测得 3000 kbps，链路没有明显变差，码率不变",
             "静止探测结论 超时：到时间没有结果",
             "静止探测（已按超时下过结论）之后：测得 3000 kbps",
             "静止探测结论 中止：又开始发帧了，结果不用",
-            "静止探测结论 否定：链路变差了，码率按测得的容量降",
         ] {
             assert!(events.contains(text), "{text}\n{events}");
         }
-        // 运行中探测在进行时，静止探测先等着（两组不同时发）
-        let (mut tx, ends, _) = asking(ProbeKind::Periodic);
-        tx.set_idle_probe(true);
-        tx.next_probe = Some(Time(0));
-        tx.on_tick(Time(0));
-        let first = tx.take_probes();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].id & RUN_PROBE_ID_BASE, RUN_PROBE_ID_BASE);
-        tx.on_tick(Time(95_000));
-        assert_eq!(*ends.lock().unwrap(), [ProbeEnd::TimedOut]);
-        let second = tx.take_probes();
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].id & IDLE_PROBE_ID_BASE, IDLE_PROBE_ID_BASE);
     }
 
-    /// 起步有时间上限：第一个关键帧 2 秒还没确认就不探了，状态回跟踪，写明原因。
+    /// 起步有时间上限：第一个关键帧 2 秒还没确认就不探了。
     #[test]
     fn startup_ends_after_two_seconds_without_the_first_keyframe() {
-        // 起步状态机是 classic-v1 的：固定用它，不跟产品默认走
-        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         tx.set_start_probe(true);
         tx.on_tick(Time(100_000));
         tx.on_frame(Time(100_000), &Screen::new(64, 64, 1), true, 10_000)
             .unwrap();
         tx.on_tick(Time(2_075_000));
         assert!(tx.start_probing());
-        assert_eq!(tx.rate_state(), RateState::Startup);
         tx.on_tick(Time(2_100_000));
         assert!(!tx.start_probing());
-        assert_eq!(tx.rate_state(), RateState::Tracking);
-        assert!(tx.take_events().join("\n").contains(
-            "码率状态 起步 → 跟踪：不做起步探测：第一个关键帧 2 秒还没确认，起步到时限了"
-        ));
         assert!(tx.take_probes().is_empty());
     }
 
@@ -4136,7 +3483,8 @@ mod tests {
         );
     }
 
-    /// 起步探测：第一个关键帧送得够快才探；按 4 倍逐组往上探，探不上去就停，码率定为测得容量的九成。
+    /// 起步探测：第一个关键帧送得够快才探；按 4 倍逐组往上探，探不上去就停，容量定为测得的值
+    /// （frame-v1 的码率是容量的 70%，见 [`crate::framecc::UTIL_PERMILLE`]）。
     #[test]
     fn the_start_probe_climbs_until_the_link_saturates_after_a_fast_first_keyframe() {
         let train = |bps: u64| Extension {
@@ -4151,8 +3499,7 @@ mod tests {
         let screen = Screen::new(64, 64, 1);
         // 第一个关键帧 `took` 微秒送到
         let begin = |took: u64| {
-            // 起步探测的逐组爬升按 classic-v1 的包串速率判：固定用它，不跟产品默认走
-            let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
+            let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
             tx.set_start_probe(true);
             assert!(tx.start_probing());
             assert!(tx.due(Time(0)), "第一幅画面照常出");
@@ -4179,33 +3526,35 @@ mod tests {
         // 探的时候不出新帧
         assert!(!tx.due(Time(20_000)));
         // 达到目标：按结果的 2 倍接着探
-        tx.observe(Time(60_000), &Feedback::default(), train(3_900_000));
+        let reach = first[0].target_bps;
+        tx.observe(Time(60_000), &Feedback::default(), train(reach));
         let second = tx.take_probes();
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].target_bps, 7_800_000);
+        assert_eq!(second[0].target_bps, 2 * reach);
         // 上一组收尾的结果晚到（不比上一组目标高、这一组的结果还不可能回来）：不下结论
-        tx.observe(Time(70_000), &Feedback::default(), train(3_800_000));
+        tx.observe(Time(70_000), &Feedback::default(), train(reach - 100_000));
         assert!(tx.start_probing());
         assert!(tx.take_probes().is_empty());
-        // 这一组的结果：只到 5 Mbps（不到七成）→ 探完，码率定为九成，又可以出帧了
-        tx.observe(Time(150_000), &Feedback::default(), train(5_000_000));
+        // 这一组的结果：只到目标的 62%（不到七成）→ 探完，容量定为测得的值，又可以出帧了
+        let got = 2 * reach * 62 / 100;
+        tx.observe(Time(150_000), &Feedback::default(), train(got));
         assert!(!tx.start_probing());
         assert!(tx.take_probes().is_empty());
-        assert_eq!(tx.rate_bps(), 4_500_000);
+        assert_eq!(tx.rate_bps(), got * 7 / 10, "码率是测得容量的 70%");
         assert!(tx.due(Time(150_000)));
         assert!(tx
             .take_events()
             .iter()
-            .any(|e| e.contains("起步探测") && e.contains("5000 kbps")));
+            .any(|e| e.contains("起步探测") && e.contains(&format!("{} kbps", got / 1000))));
         // 结果比上一组目标高：一定是这一组的，马上算；比这一组目标还高的（帧的包串）按目标算
         let mut quick = begin(10_000);
-        quick.observe(Time(40_000), &Feedback::default(), train(4_000_000));
+        quick.observe(Time(40_000), &Feedback::default(), train(reach));
         quick.take_probes();
-        quick.observe(Time(50_000), &Feedback::default(), train(5_000_000));
+        quick.observe(Time(50_000), &Feedback::default(), train(got));
         assert!(!quick.start_probing());
-        assert_eq!(quick.rate_bps(), 4_500_000);
+        assert_eq!(quick.rate_bps(), got * 7 / 10);
         let mut capped = begin(10_000);
-        capped.observe(Time(40_000), &Feedback::default(), train(4_000_000));
+        capped.observe(Time(40_000), &Feedback::default(), train(reach));
         let target = capped.take_probes()[0].target_bps;
         capped.observe(Time(500_000), &Feedback::default(), train(target * 10));
         assert!(capped.take_probes()[0].target_bps <= cfg().max_bps);
@@ -4232,16 +3581,21 @@ mod tests {
         assert!(t <= 1_100_000, "{t}");
         // 上一组收尾的结果晚到、这一组再没有结果：到时间按这一轮收到的判（不干等到 1 秒）
         let mut late = begin(10_000);
-        late.observe(Time(40_000), &Feedback::default(), train(4_000_000));
+        late.observe(Time(40_000), &Feedback::default(), train(reach));
         let target = late.take_probes()[0].target_bps;
-        late.observe(Time(50_000), &Feedback::default(), train(3_500_000));
+        late.observe(Time(50_000), &Feedback::default(), train(reach - 100_000));
         assert!(late.start_probing());
         late.on_tick(Time(40_000 + 90_000));
         assert!(
             !late.start_probing(),
-            "目标 {target}，这一轮最高 3.5 Mbps 不到七成"
+            "目标 {target}，这一轮最高 {} kbps 不到七成",
+            (reach - 100_000) / 1000
         );
-        assert_eq!(late.rate_bps(), 3_600_000);
+        assert_eq!(
+            late.rate_bps(),
+            reach * 7 / 10,
+            "容量按最高的一次结果（第一组达标的）"
+        );
         // 第一个关键帧送得比起步码率还慢（窄带）：不探
         let mut narrow = begin(5_000_000);
         assert!(!narrow.start_probing());
@@ -4251,7 +3605,7 @@ mod tests {
             .iter()
             .any(|e| e.contains("不做起步探测")));
         // 开头的反馈有明显丢包：不探
-        let mut lossy = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
+        let mut lossy = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         lossy.set_start_probe(true);
         lossy.on_frame(Time(0), &screen, true, 10_000).unwrap();
         let loss = Feedback {
@@ -4262,7 +3616,7 @@ mod tests {
         assert!(!lossy.start_probing());
         assert!(lossy.take_events().iter().any(|e| e.contains("有丢包")));
         // 对端不支持：不探
-        let mut off = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
+        let mut off = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         off.set_start_probe(false);
         assert!(!off.start_probing());
     }
@@ -4373,15 +3727,10 @@ mod tests {
 
     /// 到达报告走通整条链：发送端记发送历史 → 接收端记到达 → 反馈带报告 → 发送端对账交给网络控制器。
     #[test]
-    fn arrival_reports_flow_from_the_receiver_to_the_gcc_sender() {
-        // 估计器不用报告时，打开也没用（握手协商了也一样）
-        // “估计器不用报告”这一支要用 classic-v1（产品默认 frame-v1 用报告）
-        let mut classic = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
-        classic.set_reports(true);
-        assert!(!classic.reports());
+    fn arrival_reports_flow_from_the_receiver_to_the_sender() {
         let mut tx = MediaSender::new(
             SenderConfig {
-                estimator: EstimatorKind::GccV1,
+                estimator: EstimatorKind::FrameV1,
                 ..cfg()
             },
             Box::new(FakeEncoder::default()),
@@ -4391,7 +3740,7 @@ mod tests {
         tx.set_reports(true);
         rx.set_reports(true);
         assert!(tx.reports());
-        assert_eq!(tx.estimator(), "gcc-v1");
+        assert_eq!(tx.estimator(), "frame-v1");
         let mut seq = 0u32;
         let mut last_fb = Vec::new();
         for i in 0..40u32 {
@@ -4417,10 +3766,15 @@ mod tests {
         let report = report.expect("接收端收到过包，反馈里应当有报告");
         assert!(!report.arrivals.is_empty());
         assert!(report.arrivals.iter().all(Option::is_some), "没丢包");
-        // 发送端的网络控制器收到了对账后的报告：状态行里有“网络控制”，码率没有掉到底线
+        // 发送端的码率控制收到了对账后的报告：状态行里有 frame-v1 的容量，码率没有掉到底线
         let line = tx.controller_line().unwrap();
-        assert!(line.contains("网络控制 目标"), "{line}");
-        assert!(tx.rate_bps() >= cfg().start_bps, "{}", tx.rate_bps());
+        assert!(line.contains("frame-v1 容量"), "{line}");
+        // frame-v1 的码率是容量的 70%：容量没有往下掉
+        assert!(
+            tx.rate_bps() >= cfg().start_bps * crate::framecc::UTIL_PERMILLE / 1000,
+            "{}",
+            tx.rate_bps()
+        );
         // 会话开头没有应用受限那么久：没有要发的探测
         assert!(tx.take_probes().is_empty());
         // 坏反馈被拒绝，不影响后面的
@@ -4573,8 +3927,8 @@ mod tests {
     /// 发送端把码率估计交给估计器、画像交给估计器：换画像、报名字都要转给它。
     #[test]
     fn the_sender_reports_the_estimator_name_and_hands_it_the_profile() {
-        let (mut tx, _, _) = asking(ProbeKind::Verify);
-        assert_eq!(tx.estimator(), "asker");
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        assert_eq!(tx.estimator(), "frame-v1");
         assert_eq!(tx.profile_name(), Profile::STABLE.name);
         tx.set_profile(Profile::WIRELESS);
         assert_eq!(tx.profile_name(), Profile::WIRELESS.name);

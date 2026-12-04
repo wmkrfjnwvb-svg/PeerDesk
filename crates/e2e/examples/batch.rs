@@ -309,12 +309,12 @@ fn run_one(path: &Path, tier: &Tier) -> Result<String, String> {
     } else {
         world
     };
-    // A/B：PEERDESK_ESTIMATOR 设了就整批换估计器（同一批世界、同样的种子）
+    // PEERDESK_ESTIMATOR 设了就整批换估计器（以后有第二个估计器时做 A/B）。现在只认 frame、frame-v1；
+    // 已经删掉的旧名字（v1、gcc、legacy）明确报错，不悄悄当成 frame-v1 跑
     let mut world = world;
     if let Ok(name) = std::env::var("PEERDESK_ESTIMATOR") {
-        if let Some(e) = peerdesk_core::estimator::EstimatorKind::parse(&name) {
-            world.scenario.estimator = e;
-        }
+        world.scenario.estimator = peerdesk_core::estimator::EstimatorKind::parse(&name)
+            .map_err(|e| format!("PEERDESK_ESTIMATOR：{e}"))?;
     }
     let world = match tier.layout2 {
         Some(loss_first) => world
