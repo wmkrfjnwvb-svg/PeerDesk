@@ -50,6 +50,13 @@ const SMOOTH_PERMILLE: u64 = 300;
 const DROP_PERMILLE: u64 = 700;
 /// 连着这么多个容量样本明显低于估计才直接降到样本（链路真的变窄了不慢慢跟）。
 const JUMP_AFTER: u32 = 3;
+/// 收包速率不到发送速率的这个比例（‰）就算“链路把这一帧压慢了”：这时收包速率是瓶颈的一次测量
+/// （带抖动的正负噪声），平滑进估计，不当下界取最大值。
+///
+/// 为什么（2026-12-04，微软轨迹 ms-02703，1 Mbps 恒定、不丢包）：以前收包速率只要高过估计就当下界取最大值，
+/// 抖动让一部分帧量得偏快，估计被推到噪声的上沿（1174 kbps），而 0.7–1.0 倍之间的样本又当抖动不算，
+/// 偏高的估计永远拉不回来；码率 821 kbps（链路的 82%），整屏切换的一帧 42 KB 要传 336 ms，冻结。
+const SQUEEZED_PERMILLE: u64 = 900;
 /// 一个下界样本最多把估计往上推到这个比例（‰）。
 const RAISE_MAX_PERMILLE: u64 = 1_500;
 /// 码率（给编码器定每帧预算、给在途上限）用容量的这个比例（‰）：留出余量，链路波动时帧也能在一个帧间隔里
@@ -229,12 +236,13 @@ impl FrameCc {
         }
     }
 
-    /// 一帧的记录齐了：算出测量结果；太小、只有一个包、或者没收到的不算。和当前估计比：
-    /// - 收包速率高过估计：链路比估计宽，下界样本（按收包和发送速率里小的算：接收端成批读包时到达挤在一起，
-    ///   收包速率虚高）；
-    /// - 收包速率明显低于估计（不到 [`DROP_PERMILLE`]），而且这一帧发得不比估计慢、收包跨度够长（不是抖动）：
-    ///   瓶颈在限速，容量样本；
-    /// - 介于两者之间：抖动把跨度拉长了一点，说明不了什么，不算。
+    /// 一帧的记录齐了：算出测量结果；太小、只有一个包、或者没收到的不算。先看链路有没有把这一帧压慢
+    /// （收包速率不到发送速率的 [`SQUEEZED_PERMILLE`]）：
+    /// - 压慢了、收包跨度够长（[`MIN_SPAN_US`]，不是抖动）、而且这一帧发得不比估计慢：收包速率就是瓶颈的
+    ///   一次测量，容量样本（高过估计、低于估计都算，平滑进估计）；
+    /// - 没压慢、收包速率高过估计：链路跟得上我们发的速度，只说明链路至少这么宽，下界样本（按收包和发送速率里
+    ///   小的算：接收端成批读包时到达挤在一起，收包速率虚高）；
+    /// - 其他（没压慢、也不比估计快；或者跨度太短）：说明不了什么，不算。
     fn measure(&self, span: &Span) -> Option<Sample> {
         let send = span.last_send?.since(span.first_send?);
         let recv = span.last_recv?.since(span.first_recv?);
@@ -251,16 +259,13 @@ impl FrameCc {
             span.pace
         };
         let estimate = self.capacity_bps / 8;
-        if rate > estimate {
-            if span.arrived < MIN_ARRIVED_TO_RAISE {
-                return None;
-            }
-            Some(Sample::AtLeast(rate.min(sent_rate)))
-        } else if recv >= MIN_SPAN_US
-            && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
-            && sent_rate >= estimate
-        {
+        let squeezed = rate.saturating_mul(1000) < sent_rate.saturating_mul(SQUEEZED_PERMILLE);
+        if span.arrived < MIN_ARRIVED_TO_RAISE && rate > estimate {
+            None
+        } else if squeezed && recv >= MIN_SPAN_US && sent_rate >= estimate {
             Some(Sample::Capacity(rate))
+        } else if !squeezed && rate > estimate {
+            Some(Sample::AtLeast(rate.min(sent_rate)))
         } else {
             None
         }
@@ -546,18 +551,35 @@ mod tests {
         frame(&mut c, 1, 20, 20, 960, None);
         // 第一个容量样本直接用（起步时估计很快落到实际值）
         assert_eq!(c.capacity_bps(), 10_000_000);
-        // 收得比估计快（20 Mbps）：链路至少这么宽（发送跨度 2.3 ms，量得出来：发得比收得快）
+        // 发 80 Mbps、收 20 Mbps：链路把这一帧压慢了，20 Mbps 是瓶颈的一次测量（带噪声），平滑进估计，不当下界
         frame(&mut c, 2, 20, 120, 480, None);
-        assert_eq!(c.capacity_bps(), 15_000_000, "一次最多推到 1.5 倍");
-        // 收得只比估计慢一点（12.5 Mbps，抖动）：不算
+        let raised = c.capacity_bps();
+        assert!(raised > 12_000_000 && raised < 17_000_000, "{raised}");
+        // 收得比估计慢一点（12.5 Mbps，发 60 Mbps，压慢了）：也是测量，往下平滑一点（以前当抖动不算，偏高的估计拉不回来）
         frame(&mut c, 3, 20, 20, 750, None);
-        assert_eq!(c.capacity_bps(), 15_000_000);
-        // 之后明显低于估计（5 Mbps < 15 × 0.7）：前两次照常平滑，连着第三次直接降到样本
+        assert!(c.capacity_bps() < raised && c.capacity_bps() > 12_500_000, "{}", c.capacity_bps());
+        // 之后明显低于估计（5 Mbps < 0.7 倍）：前两次照常平滑，连着第三次直接降到样本
         frame(&mut c, 4, 20, 20, 1920, None);
         frame(&mut c, 5, 20, 20, 1920, None);
         assert!(c.capacity_bps() > 5_000_000, "{}", c.capacity_bps());
         frame(&mut c, 6, 20, 20, 1920, None);
         assert_eq!(c.capacity_bps(), 5_000_000);
+        // 收得和发得一样快（都是 20 Mbps，链路跟得上）：只说明链路至少这么宽，下界，一次最多推到 1.5 倍
+        frame(&mut c, 7, 20, 480, 480, None);
+        assert_eq!(c.capacity_bps(), 7_500_000, "一次最多推到 1.5 倍");
+    }
+
+    #[test]
+    fn noisy_measurements_around_the_bottleneck_do_not_push_the_estimate_to_the_noise_peak() {
+        // 1 Mbps 的链路（1200 字节每 9.6 ms），每帧按估计的 1.6 倍发；到达跨度带 ±8% 的抖动。
+        // 以前高过估计的样本取最大值、低一点的不算，估计会爬到噪声的上沿；现在压慢了的帧都是测量，均值附近
+        let mut c = FrameCc::new(Profile::STABLE, 1_000_000, 100_000, 200_000_000);
+        for id in 1..=60_u32 {
+            let jitter = [920_u64, 1000, 1080, 960, 1040][usize::try_from(id % 5).unwrap_or(0)];
+            frame(&mut c, id, 6, 6_000, 9_600 * jitter / 1000, None);
+        }
+        let est = c.capacity_bps();
+        assert!(est > 950_000 && est < 1_060_000, "{est}");
     }
 
     #[test]
