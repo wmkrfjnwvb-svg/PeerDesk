@@ -661,17 +661,17 @@ jobs:
         shell: powershell
         run: |
           $os = Get-CimInstance Win32_OperatingSystem
-          "系统：$($os.Caption) $($os.Version)" | Write-Output
-          "主机名：$env:COMPUTERNAME" | Write-Output
+          "OS: $($os.Caption) $($os.Version)" | Write-Output
+          "Host: $env:COMPUTERNAME" | Write-Output
           Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' } |
-            ForEach-Object { "IPv4 $($_.IPAddress)/$($_.PrefixLength) 网卡 $($_.InterfaceAlias)" } | Write-Output
+            ForEach-Object { "IPv4 $($_.IPAddress)/$($_.PrefixLength) adapter $($_.InterfaceAlias)" } | Write-Output
           $cfg = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -ne $null -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1
           $ip = $cfg.IPv4Address[0].IPAddress
           $gw = $cfg.IPv4DefaultGateway.NextHop
-          "默认网关 $gw（网卡 $($cfg.InterfaceAlias)）" | Write-Output
-          "局域网地址 $ip" | Write-Output
+          "Default gateway $gw (adapter $($cfg.InterfaceAlias))" | Write-Output
+          "LAN address $ip" | Write-Output
           "ip=$ip" | Out-File -Append -Encoding ascii $env:GITHUB_OUTPUT
-          "### Windows 网络`n- 系统 $($os.Caption) $($os.Version)`n- 局域网地址 $ip，网关 $gw，网卡 $($cfg.InterfaceAlias)" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          "### Windows network`n- OS $($os.Caption) $($os.Version)`n- LAN address $ip, gateway $gw, adapter $($cfg.InterfaceAlias)" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
 
   lab-net-mac:
     name: lab network info (macOS)
@@ -690,13 +690,13 @@ jobs:
           gw=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
           iface=$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')
           ip=$(ipconfig getifaddr "$iface" 2>/dev/null || true)
-          echo "默认网关 $gw（网卡 $iface）"
-          echo "局域网地址 $ip"
+          echo "默认网关 ${gw}（网卡 ${iface}）"
+          echo "局域网地址 ${ip}"
           echo "ip=$ip" >> "$GITHUB_OUTPUT"
           {
             echo "### macOS 网络"
             echo "- 系统 $(sw_vers -productName) $(sw_vers -productVersion)"
-            echo "- 局域网地址 $ip，网关 $gw，网卡 $iface"
+            echo "- 局域网地址 ${ip}，网关 ${gw}，网卡 ${iface}"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # 被控端：Windows 上起无界面的 `peerdesk host`，--once：控制端的会话结束就自己退出；
@@ -724,9 +724,9 @@ jobs:
           $p = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden `
             -ArgumentList 'host', '--listen', '0.0.0.0:4433', '--open', '--once', '--no-input', '--no-files', '--fps', '60' `
             -RedirectStandardOutput "$root\out\host.out" -RedirectStandardError "$root\out\host.err"
-          "被控端进程 $($p.Id)，监听 0.0.0.0:4433，局域网地址 ${{ needs.lab-net-win.outputs.ip }}"
+          "host pid $($p.Id), listening on 0.0.0.0:4433, LAN address ${{ needs.lab-net-win.outputs.ip }}"
           $exited = $p.WaitForExit(110000)
-          if (-not $exited) { "110 秒内没有会话结束，停止被控端"; Stop-Process -Id $p.Id -Force } else { "被控端自己退出，退出码 $($p.ExitCode)" }
+          if (-not $exited) { "no session ended within 110 s, stopping the host"; Stop-Process -Id $p.Id -Force } else { "host exited by itself, exit code $($p.ExitCode)" }
           Start-Sleep -Seconds 1
           Get-Content "$root\out\host.out" -ErrorAction SilentlyContinue
           Get-Content "$root\out\host.err" -ErrorAction SilentlyContinue
@@ -769,7 +769,7 @@ jobs:
           export PEERDESK_DATA_DIR="$root/data"
           export PEERDESK_FRAME_LOG="$root/out/frame-viewer.log"
           addr="${{ needs.lab-net-win.outputs.ip }}:4433"
-          echo "目标 $addr（本机局域网地址 ${{ needs.lab-net-mac.outputs.ip }}）"
+          echo "目标 ${addr}（本机局域网地址 ${{ needs.lab-net-mac.outputs.ip }}）"
           start=$SECONDS
           attempt=0
           while [ $((SECONDS - start)) -lt 100 ]; do
