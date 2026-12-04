@@ -186,6 +186,11 @@ pub trait VideoEncoder: Send {
     /// 照 TCP 拥塞窗口验证（RFC 2861、Linux `tcp_slow_start_after_idle`）：闲置后不信闲置前的窗口。
     fn set_rate_stale(&mut self, _stale: bool) {}
 
+    /// 发送端给的码率（bit/s，纠错、余量、排队的折扣已经扣过）。编码器换算码率（硬件编码器的码控、大帧时限）用它：
+    /// 每帧的预算（[`Self::encode`] 的 `budget`）按实际帧间隔给（见 [`crate::media::MediaSender`]），
+    /// 不能再乘帧率上限换算成码率。不用码率的编码器忽略。
+    fn set_rate_bps(&mut self, _bps: u64) {}
+
     /// 现在用的编码器（“详情”面板、日志用）。
     fn backend(&self) -> String {
         format!("{:?}", self.codec())

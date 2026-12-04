@@ -41,6 +41,10 @@ const RESEND_WINDOW_US: u64 = 40_000;
 
 /// 一帧从发出到送达的目标时间（微秒）：排队延迟按它扣减每帧预算。
 const QUEUE_TARGET_US: u64 = 50_000;
+/// 每帧预算最多摊这么长时间的码率（微秒，1/15 秒；见 [`MediaSender::frame_interval`]）：帧来得再稀，一帧也只拿这么多。
+/// 码率是容量的七成，这么大的帧在链路上约 47 ms 发完，和排队目标（[`QUEUE_TARGET_US`]）同一个量级；
+/// 软件编码 2240×1400 时实测每秒 14 帧（`docs/research/H-hw-encoder-quality.md` 第 10 节），按 15 帧摊基本够用。
+const BUDGET_MAX_INTERVAL_US: u64 = 66_667;
 
 /// 在途上限在往返时间之外多留的时间（微秒）。
 const IN_FLIGHT_EXTRA_US: u64 = 50_000;
@@ -417,6 +421,13 @@ pub struct FrameJob {
     pub view: Option<(u16, u16)>,
     /// 码率估计过期了（见 [`VideoEncoder::set_rate_stale`]）。
     pub rate_stale: bool,
+    /// 交给编码器的码率（bit/s，见 [`VideoEncoder::set_rate_bps`]）。
+    pub rate_bps: u64,
+    /// 这一帧开始编的时刻，和预算按多长的帧间隔摊的码率（微秒，见 [`MediaSender::frame_interval`]）。
+    /// 这一帧真的发出去时（[`MediaSender::finish_frame`]）记下来，作为下一帧算间隔的起点。
+    pub started: Time,
+    /// 见 `started`。
+    pub interval_us: u64,
 }
 
 /// 在编码器所在的地方执行一个任务。返回编码结果，以及之后画面不变时还要不要继续交画面（补清晰、恢复）。
@@ -442,6 +453,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_scale(job.scale_permille);
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
+    encoder.set_rate_bps(job.rate_bps);
 }
 
 /// 静止时的探测（见 [`MediaSender::set_idle_probe`]）：停下多久之后第一次探（微秒），之后间隔翻倍，最长这么久。
@@ -549,6 +561,9 @@ pub struct MediaSender {
     /// 纠错方式（握手协商）。
     fec: Fec,
     governor: FpsGovernor,
+    /// 上一个真的发出去的帧开始编的时刻，和平滑后的帧间隔（微秒）：每帧预算按它摊码率（见 [`Self::frame_interval`]）。
+    sent_start: Option<Time>,
+    frame_interval_us: u64,
     /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
     encode_us: u64,
     encode_hw: bool,
@@ -632,6 +647,8 @@ impl MediaSender {
             lossy_feedbacks: 0,
             fec: Fec::Xor,
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
+            sent_start: None,
+            frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
             encode_us: 0,
             encode_hw: false,
             scale_up: false,
@@ -1300,15 +1317,60 @@ impl MediaSender {
             ));
         }
         self.scale_up = false;
+        let interval_us = self.frame_interval(now);
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
-            budget: self.frame_budget(),
+            budget: self.budget_for(interval_us),
             lost,
             feedback,
             scale_permille,
             view: self.view,
             rate_stale: self.rate_stale(now),
+            rate_bps: self.encoder_bps(),
+            started: now,
+            interval_us,
         }
+    }
+
+    /// 帧率上限对应的帧间隔（微秒）。
+    fn cap_interval_us(&self) -> u64 {
+        1_000_000 / u64::from(self.governor.fps().max(1))
+    }
+
+    /// 在 `now` 开始编的这一帧，预算按多长的帧间隔摊码率（微秒）。
+    ///
+    /// 照 WebRTC：每帧的大小目标按实测的输入帧率算，帧率上限只在没有数据时兜底
+    /// （`VideoStreamEncoder::GetInputFramerateFps`，交给编码器 `SetRates` 的 `framerate_fps`）。
+    /// 以前按帧率上限摊：真机上采集、编码每秒只出 14–24 帧（帧率上限 60），链路的四分之三以上根本没交给编码器，
+    /// 有动静时画面一直偏糊（`docs/research/H-hw-encoder-quality.md` 10.1 节 R6）。
+    /// - 离上一个发出去的帧过了多久，限在 [帧率上限的间隔, [`BUDGET_MAX_INTERVAL_US`]] 之间；
+    /// - 每帧往实测间隔走四分之一（平滑）：采集的间隔 16、33、50 ms 来回跳时，预算不跟着一帧一跳；
+    /// - 帧按帧率上限来时就是帧率上限的间隔，和原来逐字节相同。
+    fn frame_interval(&self, now: Time) -> u64 {
+        let floor = self.cap_interval_us();
+        let cap = BUDGET_MAX_INTERVAL_US.max(floor);
+        let gap = self
+            .sent_start
+            .map_or(floor, |t| now.since(t))
+            .clamp(floor, cap);
+        // 每次走差距的四分之一，向目标取整：上升、下降都正好收敛到目标
+        let prev = self.frame_interval_us;
+        let next = if gap >= prev {
+            prev.saturating_add((gap - prev).div_ceil(4))
+        } else {
+            prev - (prev - gap).div_ceil(4)
+        };
+        next.clamp(floor, cap)
+    }
+
+    /// 交给编码器的码率（bit/s）：按帧率上限摊的每帧预算乘回帧率（纠错、余量、排队的折扣都在里面）。
+    /// 编码器换算码率（硬件码控、大帧时限）用它；以前编码器拿“这一帧的预算 × 帧率上限”换算，
+    /// 预算按实际帧间隔放大、或者帧率降了档以后，那样算会把码率也放大。
+    fn encoder_bps(&self) -> u64 {
+        u64::try_from(self.budget_for(self.cap_interval_us()))
+            .unwrap_or(u64::MAX)
+            .saturating_mul(8)
+            .saturating_mul(u64::from(self.governor.fps().max(1)))
     }
 
     /// 码率估计过期了：证实过、但已经超过策略的 `rate_stale_after_us` 没再证实。证实 = 接收端测到包串速率，
@@ -1362,6 +1424,9 @@ impl MediaSender {
         let Some(encoded) = encoded else {
             return Ok(Vec::new());
         };
+        // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
+        self.sent_start = Some(job.started);
+        self.frame_interval_us = job.interval_us;
         // 发了一帧：静止探测从头排（停下 2 秒后第一次），之前那一组的结果不再认（包串速率可能是这一帧的）
         self.next_probe = Some(now.plus(IDLE_PROBE_FIRST_US));
         self.probe_gap = IDLE_PROBE_FIRST_US.saturating_mul(2);
@@ -1658,13 +1723,23 @@ impl MediaSender {
     }
 
     fn frame_budget(&self) -> usize {
+        self.budget_for(self.frame_interval_us)
+    }
+
+    /// 帧间隔按 `interval_us`（微秒，见 [`Self::frame_interval`]）摊码率的每帧预算。
+    fn budget_for(&self, interval_us: u64) -> usize {
         // 按丢包额外加的纠错分片也占带宽：编码预算按比例让出来
         // （画像本身带的纠错已经算在它的预算折扣 safety_permille 里，不重复扣）
         let fec = u64::from(
             self.fec_permille()
                 .saturating_sub(self.rate.profile().fec_permille),
         );
-        let per_frame = self.rate.rate_bps() / 8 / u64::from(self.governor.fps().max(1));
+        // 帧按帧率上限来时和原来一样按上限摊（逐字节相同）；来得稀时按实际间隔摊
+        let per_frame = if interval_us <= self.cap_interval_us() {
+            self.rate.rate_bps() / 8 / u64::from(self.governor.fps().max(1))
+        } else {
+            self.rate.rate_bps().saturating_mul(interval_us) / 8_000_000
+        };
         let per_frame = per_frame.saturating_mul(1000) / (1000 + fec);
         let budget =
             per_frame.saturating_mul(u64::from(self.rate.profile().safety_permille)) / 1000;
@@ -3649,6 +3724,69 @@ mod tests {
             },
         );
         assert!(!tx.start_frame(Time(11_400_000), 0).rate_stale);
+    }
+
+    /// R6：每帧预算按实际出帧的间隔摊码率（照 WebRTC 按实测的输入帧率），帧率上限的间隔是下限、1/15 秒是上限；
+    /// 交给编码器的码率不跟着预算放大。
+    #[test]
+    fn the_budget_follows_the_actual_frame_pace() {
+        let fresh = MediaSender::detached(cfg(), Codec::H264).frame_budget();
+        let cap_us = 1_000_000 / u64::from(cfg().fps);
+        // 每隔 `gap_us` 出一帧（每帧都真的发出去），跑 `n` 帧，返回最后一帧的任务
+        let run = |gap_us: u64, n: u64| {
+            let mut tx = MediaSender::detached(cfg(), Codec::H264);
+            let mut encoder = FakeEncoder::default();
+            let frame = Frame::rgb(Screen::new(16, 16, 1));
+            let mut last = None;
+            for i in 0..n {
+                let now = Time(i * gap_us);
+                let job = tx.start_frame(now, 50_000);
+                let (encoded, refine) = encode_job(&mut encoder, &job, &frame, true).unwrap();
+                assert!(encoded.is_some());
+                tx.finish_frame(now, &job, encoded, refine).unwrap();
+                last = Some(job);
+            }
+            last.unwrap()
+        };
+        // 预算是原来的多少（千分比）
+        let ratio = |job: &FrameJob| job.budget * 1000 / fresh;
+        // 按帧率上限出帧：和原来逐字节相同
+        let steady = run(cap_us, 30);
+        assert_eq!(steady.budget, fresh);
+        assert_eq!(steady.interval_us, cap_us);
+        // 每秒 24 帧（帧率上限 30）：预算按 41.7 ms 摊，是原来的 1.25 倍
+        let slow = run(41_667, 40);
+        assert!((1240..=1260).contains(&ratio(&slow)), "{}", ratio(&slow));
+        // 帧来得很稀：最多按 1/15 秒摊（原来的 2 倍）
+        let sparse = run(500_000, 40);
+        assert_eq!(sparse.interval_us, BUDGET_MAX_INTERVAL_US);
+        assert!(
+            (1990..=2010).contains(&ratio(&sparse)),
+            "{}",
+            ratio(&sparse)
+        );
+        // 交给编码器的码率三种情况都一样：按帧率上限摊的预算乘回帧率
+        let bps = u64::try_from(fresh).unwrap() * 8 * u64::from(cfg().fps);
+        for job in [&steady, &slow, &sparse] {
+            assert_eq!(job.rate_bps, bps);
+        }
+        // 平滑：一次长间隔只把间隔往上拉四分之一
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        let mut encoder = FakeEncoder::default();
+        let frame = Frame::rgb(Screen::new(16, 16, 1));
+        let job = tx.start_frame(Time::ZERO, 50_000);
+        let (encoded, refine) = encode_job(&mut encoder, &job, &frame, true).unwrap();
+        tx.finish_frame(Time::ZERO, &job, encoded, refine).unwrap();
+        let job = tx.start_frame(Time(1_000_000), 50_000);
+        assert_eq!(
+            job.interval_us,
+            cap_us + (BUDGET_MAX_INTERVAL_US - cap_us).div_ceil(4),
+            "{job:?}"
+        );
+        // 没发出去的帧（编码器说不用发）不算：下一帧的间隔还从上一个发出去的帧算
+        tx.finish_frame(Time(1_000_000), &job, None, false).unwrap();
+        let again = tx.start_frame(Time(1_000_000 + cap_us), 50_000);
+        assert_eq!(again.interval_us, job.interval_us);
     }
 
     #[test]

@@ -801,6 +801,8 @@ pub struct H264Encoder {
     big_frame_us: u64,
     /// 码率估计过期了（发送端判断，见 `VideoEncoder::set_rate_stale`）：大帧不按时限放宽，最多一帧的预算。
     rate_stale: bool,
+    /// 发送端给的码率（bit/s，见 [`VideoEncoder::set_rate_bps`]）；没给过时按每帧预算 × 帧率换算（见 [`Self::encode_bps`]）。
+    rate_bps: Option<u64>,
     /// 估计画面变了多少（变化面积，见 [`content`]）。
     area: content::AreaSampler,
 }
@@ -899,6 +901,7 @@ impl H264Encoder {
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
+            rate_bps: None,
             area: content::AreaSampler::new(),
         }
     }
@@ -1211,7 +1214,7 @@ impl H264Encoder {
         } else if self.rate_stale && kind != qp::Kind::Refine {
             target
         } else {
-            self.budget_bps(self.last_budget)
+            self.encode_bps(self.last_budget)
                 .saturating_mul(self.big_frame_us)
                 / 8_000_000
         };
@@ -1351,7 +1354,7 @@ impl H264Encoder {
         }
         self.timing.width = size.0;
         self.timing.height = size.1;
-        let bps = self.budget_bps(budget);
+        let bps = self.encode_bps(budget);
         // 有硬件编码器就用它（快得多、几乎不占 CPU）；没有或失败时用 OpenH264
         let converting = std::time::Instant::now();
         let (w, h, hw) = match input {
@@ -1413,7 +1416,7 @@ impl H264Encoder {
         );
         let fresh = self.soft.size() != Some(coded);
         // 尺寸变了（或上一帧出错复位了）：重新配置，从关键帧开始；否则只告诉后端现在的码率、帧率。
-        self.bps = self.budget_bps(budget);
+        self.bps = self.encode_bps(budget);
         let rates = Rates {
             bps: self.bps,
             fps: self.fps,
@@ -1810,12 +1813,16 @@ impl H264Encoder {
         }
     }
 
-    /// 每帧预算换算成码率。
-    fn budget_bps(&self, budget: usize) -> u64 {
-        u64::try_from(budget)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(8)
-            .saturating_mul(u64::from(self.fps))
+    /// 编码用的码率：发送端给了（[`VideoEncoder::set_rate_bps`]）就用它；没给过时（直接用编码器的测试、工具）
+    /// 按每帧预算 × 帧率换算。发送端的每帧预算按实际帧间隔给，帧来得稀时比“码率 ÷ 帧率”大，不能再乘帧率。
+    fn encode_bps(&self, budget: usize) -> u64 {
+        self.rate_bps
+            .unwrap_or_else(|| {
+                u64::try_from(budget)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(8)
+                    .saturating_mul(u64::from(self.fps))
+            })
             .clamp(MIN_BPS, self.max_bps)
     }
 }
@@ -1927,6 +1934,10 @@ impl VideoEncoder for H264Encoder {
     fn set_rate_stale(&mut self, stale: bool) {
         self.rate_stale = stale;
     }
+
+    fn set_rate_bps(&mut self, bps: u64) {
+        self.rate_bps = Some(bps);
+    }
 }
 
 /// H.264 解码器（OpenH264）。
@@ -2028,6 +2039,19 @@ mod tests {
     use super::*;
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
     use std::sync::Arc;
+
+    /// 码率由发送端直接给（R6：每帧预算按实际帧间隔给，乘帧率会把码率放大）；没给时按预算 × 帧率换算。
+    #[test]
+    fn the_encoding_rate_comes_from_the_sender_not_from_the_budget() {
+        let mut e = H264Encoder::new(30);
+        assert_eq!(e.encode_bps(10_000), 10_000 * 8 * 30);
+        e.set_rate_bps(1_500_000);
+        assert_eq!(e.encode_bps(10_000), 1_500_000);
+        assert_eq!(e.encode_bps(100_000), 1_500_000);
+        // 仍然限在编码器的上下限里
+        e.set_rate_bps(1);
+        assert_eq!(e.encode_bps(10_000), MIN_BPS);
+    }
 
     #[test]
     fn the_wide_cap_has_hysteresis_and_waits_for_the_startup_frames() {
