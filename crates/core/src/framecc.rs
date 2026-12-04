@@ -37,6 +37,11 @@ pub const PACE_PERMILLE: (u64, u64) = (1_250, 1_750);
 /// 估计被顶上去再掉下来，来回大降（ms-02560 每场 8 次）。窄带上两个包的跨度就有几十毫秒，照样测得到；
 /// 宽带上靠滚动、切换这类大帧测：门槛随链路自己变。
 pub const MIN_SPAN_US: u64 = 4_000;
+/// 一帧至少收到这么多个包才能当下界样本（往上推的证据）：只有两个包的帧（一两 KB 的指针、小改动帧）只量到
+/// 一个包间隔，接收端成批读包的几百微秒误差占了间隔的一半，测出来的速率忽高忽低；下界样本取“高过估计就往上推”，
+/// 噪声只往一个方向累积，估计在链路真实容量上自己越爬越高（3 Mbps 的链路上爬到 5.2 Mbps，见 e2e 的
+/// `a_real_drop_during_light_activity_is_followed_without_bouncing_back`）。三个包以上有两个以上的间隔，噪声互相抵消。
+pub const MIN_ARRIVED_TO_RAISE: u32 = 3;
 /// 节奏器发一批的间隔（微秒）：发送跨度短于它就是在一批里发完的，量不出来。
 const PACER_TICK_US: u64 = 2_000;
 /// 容量样本的平滑权重（‰）。
@@ -71,6 +76,8 @@ struct Span {
     /// 收到的字节（不算第一个包：跨度从第一个包到最后一个包，中间收到的是除第一个以外的包）。
     received: u64,
     first_size: u64,
+    /// 收到几个包（含第一个）：只有两个包的帧只量到一个包间隔，不够当“链路更宽”的证据（见 [`MIN_ARRIVED_TO_RAISE`]）。
+    arrived: u32,
     /// 发这一帧时节奏器打算按多快发（字节每秒）：节奏器每 2 ms 发一批，帧的包在一批里发完时量不出发送跨度，
     /// 用它代替“发送速率”。探测组是 `u64::MAX`（探测串跨很多批，量得出来）。
     pace: u64,
@@ -91,6 +98,7 @@ impl Span {
         self.resolved = self.resolved.saturating_add(1);
         match recv {
             Some(at) => {
+                self.arrived = self.arrived.saturating_add(1);
                 if self.first_recv.is_none_or(|t| at < t) {
                     // 新的第一个包：之前算作“第一个”的那个包改算进收到的字节
                     if self.first_recv.is_some() {
@@ -244,6 +252,9 @@ impl FrameCc {
         };
         let estimate = self.capacity_bps / 8;
         if rate > estimate {
+            if span.arrived < MIN_ARRIVED_TO_RAISE {
+                return None;
+            }
             Some(Sample::AtLeast(rate.min(sent_rate)))
         } else if recv >= MIN_SPAN_US
             && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
@@ -324,7 +335,6 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_report(&mut self, now: Time, packets: &[PacketResult], _rtt_us: u64) {
-        let mut done = Vec::new();
         for p in packets {
             let size = u64::from(p.sent.size);
             match (p.sent.kind, p.sent.frame) {
@@ -338,14 +348,21 @@ impl RateEstimator for FrameCc {
                         continue;
                     };
                     span.record(p.recv_time, size);
-                    // 这一帧的包都对上了，而且之后的帧已经开始发（这一帧不会再有包）：测完
-                    if span.resolved >= span.sent && self.newest_frame.is_some_and(|n| n > frame) {
-                        done.push(frame);
-                    }
                 }
                 (PacketKind::Media | PacketKind::Retransmit, _) => {}
             }
         }
+        // 这一帧的包都对上了，而且之后的帧已经开始发（这一帧不会再有包）：测完。
+        // 要扫全部在记的帧，不能只看这份报告里出现的帧：局域网上一帧的报告在下一帧发出之前就到了
+        // （这时“之后的帧已经开始发”还不成立），这一帧之后再没有包被报告，只按报告里的帧找就永远测不到它——
+        // 局域网上容量一直停在起步值（办公场景 tile 编码 5/5 次停下后不到 0.5 秒清晰失败）。
+        let newest = self.newest_frame;
+        let done: Vec<u32> = self
+            .frames
+            .iter()
+            .filter(|(&frame, s)| s.resolved >= s.sent && newest.is_some_and(|n| n > frame))
+            .map(|(&frame, _)| frame)
+            .collect();
         let spans: Vec<Span> = done
             .into_iter()
             .filter_map(|frame| self.frames.remove(&frame))
@@ -473,6 +490,53 @@ mod tests {
         }
         assert_eq!(c.capacity_bps(), 20_000_000);
         assert!(c.take_notes().iter().any(|n| n.contains("链路至少这么宽")));
+    }
+
+    /// 回归：局域网上一帧的到达报告在下一帧发出之前就到了。这一帧之后再没有包被报告，
+    /// 要等下一帧发出、下一次报告到时扫到它才测得出来。
+    #[test]
+    fn a_frame_whose_report_arrives_before_the_next_frame_is_measured_by_the_next_report() {
+        let mut c = cc();
+        let mut results = Vec::new();
+        for i in 0..20u32 {
+            let sent = SentPacket {
+                seq: i,
+                send_time: Time(u64::from(i) * 480),
+                size: 1200,
+                kind: PacketKind::Media,
+                frame: Some(1),
+            };
+            c.on_sent(sent.send_time, &sent);
+            results.push(PacketResult {
+                sent,
+                recv_time: Some(Time(5_000 + u64::from(i) * 480)),
+            });
+        }
+        // 报告先到：下一帧还没发，这一帧不能测（后面可能还有包）
+        c.on_report(Time(20_000), &results, 1_000);
+        assert_eq!(c.capacity_bps(), 2_000_000);
+        // 下一帧发出，它的报告到：这一帧（报告里已经没有它的包）测完
+        let next = SentPacket {
+            seq: 100,
+            send_time: Time(33_000),
+            size: 1200,
+            kind: PacketKind::Media,
+            frame: Some(2),
+        };
+        c.on_sent(next.send_time, &next);
+        c.on_report(Time(34_000), &[], 1_000);
+        assert_eq!(c.capacity_bps(), 3_000_000);
+    }
+
+    /// 回归：只有两个包的帧只量到一个包间隔，收包速率比估计高也不往上推（噪声只往上累积，估计会越爬越高）；
+    /// 三个包就够。
+    #[test]
+    fn a_two_packet_frame_does_not_raise_the_estimate() {
+        let mut c = cc();
+        frame(&mut c, 1, 2, 480, 480, None);
+        assert_eq!(c.capacity_bps(), 2_000_000);
+        frame(&mut c, 2, 3, 480, 480, None);
+        assert_eq!(c.capacity_bps(), 3_000_000);
     }
 
     #[test]

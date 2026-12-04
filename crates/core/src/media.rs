@@ -2591,7 +2591,8 @@ mod tests {
             delivered: 1,
             ..Feedback::default()
         };
-        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        // 应用受限/网络受限只有 classic-v1 用：固定用它，不跟产品默认走
+        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
         tx.scale = ScalePolicy::full();
         let _ = tx.on_frame(Time(0), &screen, true, 10_000).unwrap();
         tx.observe(Time(50_000), &acked(1), Extension::default());
@@ -2631,7 +2632,8 @@ mod tests {
             delivered: 1,
             ..Feedback::default()
         };
-        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        // 发送受限原因（SendLimit/NetCause）只有 classic-v1 用：固定用它，不跟产品默认走
+        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
         tx.scale = ScalePolicy::full();
         assert_eq!(
             tx.send_limit(Time(0)),
@@ -2768,7 +2770,8 @@ mod tests {
             ..Feedback::default()
         };
         let begin = || {
-            let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+            // 起步探测、起步状态是 classic-v1 的行为：固定用它，不跟产品默认走
+            let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
             tx.set_start_probe(true);
             assert_eq!(tx.rate_state(), RateState::Startup);
             tx.on_frame(Time(0), &screen, true, 10_000).unwrap();
@@ -2818,7 +2821,7 @@ mod tests {
             .join("\n")
             .contains("码率状态 起步 → 跟踪：起步探测有结论了"));
         // 不开起步探测：一直是跟踪
-        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
         tx.set_start_probe(false);
         assert_eq!(tx.rate_state(), RateState::Tracking);
     }
@@ -2964,6 +2967,14 @@ mod tests {
         SenderConfig {
             max_payload: 400,
             ..SenderConfig::default()
+        }
+    }
+
+    /// 固定用 classic-v1 的配置：只测 classic-v1 专有行为的用例用它（classic-v1 之后会删，用例跟着删）。
+    fn classic_cfg() -> SenderConfig {
+        SenderConfig {
+            estimator: EstimatorKind::ClassicV1,
+            ..cfg()
         }
     }
 
@@ -3467,7 +3478,8 @@ mod tests {
 
     #[test]
     fn idle_probes_back_off_and_their_result_sets_the_rate() {
-        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        // 静止探测的结论按 classic-v1 的包串速率设码率：固定用它，不跟产品默认走
+        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
         tx.set_idle_probe(true);
         // 还没发过帧：不探
         tx.on_tick(Time(5_000_000));
@@ -3526,7 +3538,7 @@ mod tests {
         tx.on_tick(Time(16_100_000));
         assert_eq!(tx.take_probes().len(), 1);
         // 对端不支持：不探
-        let mut off = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let mut off = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
         off.set_idle_probe(false);
         off.on_frame(Time(0), &screen, true, 10_000).unwrap();
         off.on_tick(Time(5_000_000));
@@ -3593,7 +3605,7 @@ mod tests {
 
     /// 一个对端支持探测组号的发送端，估计器想按 20 Mbps 探一轮（`kind`）。
     fn asking(kind: ProbeKind) -> (MediaSender, Ends, Arc<Mutex<RateState>>) {
-        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
         tx.scale = ScalePolicy::full();
         let ends = Ends::default();
         let state = Arc::new(Mutex::new(match kind {
@@ -4005,7 +4017,8 @@ mod tests {
             ..Extension::default()
         };
         let screen = Screen::new(64, 64, 1);
-        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        // 静止探测的结论按 classic-v1 的包串速率判：固定用它，不跟产品默认走
+        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
         tx.set_idle_probe(true);
         tx.on_frame(Time(0), &screen, true, 10_000).unwrap();
         // 第一组（2 秒）：测得的容量够，证实
@@ -4063,7 +4076,8 @@ mod tests {
     /// 起步有时间上限：第一个关键帧 2 秒还没确认就不探了，状态回跟踪，写明原因。
     #[test]
     fn startup_ends_after_two_seconds_without_the_first_keyframe() {
-        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        // 起步状态机是 classic-v1 的：固定用它，不跟产品默认走
+        let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
         tx.set_start_probe(true);
         tx.on_tick(Time(100_000));
         tx.on_frame(Time(100_000), &Screen::new(64, 64, 1), true, 10_000)
@@ -4137,7 +4151,8 @@ mod tests {
         let screen = Screen::new(64, 64, 1);
         // 第一个关键帧 `took` 微秒送到
         let begin = |took: u64| {
-            let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+            // 起步探测的逐组爬升按 classic-v1 的包串速率判：固定用它，不跟产品默认走
+            let mut tx = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
             tx.set_start_probe(true);
             assert!(tx.start_probing());
             assert!(tx.due(Time(0)), "第一幅画面照常出");
@@ -4236,7 +4251,7 @@ mod tests {
             .iter()
             .any(|e| e.contains("不做起步探测")));
         // 开头的反馈有明显丢包：不探
-        let mut lossy = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let mut lossy = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
         lossy.set_start_probe(true);
         lossy.on_frame(Time(0), &screen, true, 10_000).unwrap();
         let loss = Feedback {
@@ -4247,7 +4262,7 @@ mod tests {
         assert!(!lossy.start_probing());
         assert!(lossy.take_events().iter().any(|e| e.contains("有丢包")));
         // 对端不支持：不探
-        let mut off = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let mut off = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
         off.set_start_probe(false);
         assert!(!off.start_probing());
     }
@@ -4360,7 +4375,8 @@ mod tests {
     #[test]
     fn arrival_reports_flow_from_the_receiver_to_the_gcc_sender() {
         // 估计器不用报告时，打开也没用（握手协商了也一样）
-        let mut classic = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        // “估计器不用报告”这一支要用 classic-v1（产品默认 frame-v1 用报告）
+        let mut classic = MediaSender::new(classic_cfg(), Box::new(FakeEncoder::default()));
         classic.set_reports(true);
         assert!(!classic.reports());
         let mut tx = MediaSender::new(
