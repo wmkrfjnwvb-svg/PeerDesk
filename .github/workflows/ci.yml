@@ -742,34 +742,28 @@ jobs:
           $env:PEERDESK_DATA_DIR = "$root\data"
           $env:PEERDESK_FRAME_LOG = "$root\out\frame-host.log"
           $exe = (Resolve-Path .\lab-bin\peerdesk.exe).Path
-          $hostArgs = 'host --listen 0.0.0.0:4433 --open --once --no-input --no-files --fps 60'
           "LAN address ${{ needs.lab-net-win.outputs.ip }}, listening on 0.0.0.0:4433"
-          if ((Get-Process -Id $PID).SessionId -ne 0) {
-            $p = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden -ArgumentList $hostArgs.Split(' ') `
+          function Start-Host($source) {
+            $a = @('host', '--listen', '0.0.0.0:4433', '--open', '--once', '--no-input', '--no-files', '--fps', '60', '--source', $source)
+            Start-Process -FilePath $exe -PassThru -WindowStyle Hidden -ArgumentList $a `
               -RedirectStandardOutput "$root\out\host.out" -RedirectStandardError "$root\out\host.err"
-            $exited = $p.WaitForExit(150000)
-            if (-not $exited) { "no session ended within 150 s, stopping the host"; Stop-Process -Id $p.Id -Force } else { "host exited by itself, exit code $($p.ExitCode)" }
-          } else {
-            # The runner lives in session 0 (no desktop, DXGI sees 0 outputs). Start the host in the console session
-            # of the logged-in user through a temporary scheduled task that is deleted again at the end.
-            $user = ((cmd /c "quser 2>nul" | Select-String 'console') -replace '^[> ]+', '' -split '\s+')[0]
-            "runner is in session 0; starting the host in the console session of '$user' via a temporary scheduled task"
-            cmd /c "icacls `"$root`" /grant `"${user}:(OI)(CI)F`" >nul 2>&1"
-            $bat = "$root\host.cmd"
-            @('@echo off',
-              "set PEERDESK_DATA_DIR=$root\data",
-              "set PEERDESK_FRAME_LOG=$root\out\frame-host.log",
-              "`"$exe`" $hostArgs > `"$root\out\host.out`" 2> `"$root\out\host.err`"",
-              "echo %errorlevel% > `"$root\done.txt`"") | Set-Content -Encoding ASCII $bat
-            $tn = "peerdesk-lab-$env:GITHUB_RUN_ID"
-            cmd /c "schtasks /create /tn $tn /tr `"$bat`" /sc once /st 00:00 /ru $user /it /rl limited /f 2>&1"
-            cmd /c "schtasks /run /tn $tn 2>&1"
-            $waited = 0
-            while (-not (Test-Path "$root\done.txt") -and $waited -lt 150) { Start-Sleep -Seconds 2; $waited += 2 }
-            if (Test-Path "$root\done.txt") { "host exited by itself, exit code $((Get-Content "$root\done.txt").Trim())" } else { "no session ended within 150 s, stopping the host" }
-            Get-Process peerdesk -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*lab-bin*' } | Stop-Process -Force
-            cmd /c "schtasks /delete /tn $tn /f 2>&1"
           }
+          $source = 'screen'
+          $p = Start-Host $source
+          # Screen capture needs a desktop. The runner of this repo is a service in session 0 (no desktop), so it
+          # fails right away. Then (and only then) fall back to the labelled synthetic source: connectivity only.
+          if ($p.WaitForExit(8000)) {
+            "screen capture failed (exit code $($p.ExitCode)):"
+            Get-Content -Encoding UTF8 "$root\out\host.out", "$root\out\host.err" -ErrorAction SilentlyContinue
+            Copy-Item "$root\out\host.out" "$root\out\host-screen-failed.out" -ErrorAction SilentlyContinue
+            Copy-Item "$root\out\host.err" "$root\out\host-screen-failed.err" -ErrorAction SilentlyContinue
+            $source = 'demo'
+            "FALLBACK: --source demo (synthetic picture; connectivity, RTT and rate only, NOT real screen content)"
+            $p = Start-Host $source
+          }
+          "host source: $source" | Set-Content -Encoding ASCII "$root\out\host-source.txt"
+          $exited = $p.WaitForExit(150000)
+          if (-not $exited) { "no session ended within 150 s, stopping the host"; Stop-Process -Id $p.Id -Force } else { "host exited by itself, exit code $($p.ExitCode)" }
           Start-Sleep -Seconds 1
           Get-Content -Encoding UTF8 "$root\out\host.out" -ErrorAction SilentlyContinue
           Get-Content -Encoding UTF8 "$root\out\host.err" -ErrorAction SilentlyContinue
@@ -788,7 +782,6 @@ jobs:
         shell: powershell
         run: |
           Get-Process peerdesk -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*lab-bin*' } | Stop-Process -Force
-          cmd /c "schtasks /delete /tn peerdesk-lab-$env:GITHUB_RUN_ID /f >nul 2>&1"
           Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'peerdesk-lab'), lab-bin, lab-out -ErrorAction SilentlyContinue
 
   # 控制端：macOS 上 `peerdesk connect <windows-ip:4433> --seconds 45`（命令行，没有窗口），

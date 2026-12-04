@@ -10,6 +10,8 @@ view="$dir/lab-logs-viewer-macos"
 
 echo "## 真机实验室 第 1 步：连通性"
 echo
+[ -f "$host/host-source.txt" ] && echo "- 被控端画面来源：$(cat "$host/host-source.txt")（demo 是合成画面，只用于测连通、往返延迟和码率，不代表真实画面）"
+[ -f "$host/host-screen-failed.out" ] && { echo "- 真实屏幕采集失败："; echo '```'; cat "$host/host-screen-failed.out" "$host/host-screen-failed.err" 2>/dev/null; echo '```'; }
 echo "- 被控端 Windows 局域网地址 \`$win_ip\`，控制端 macOS 局域网地址 \`$mac_ip\`"
 if [ -f "$view/connect.out" ] && grep -q '会话结束' "$view/connect.out"; then
   echo "- 结果：**连上了**（直连地址）"
