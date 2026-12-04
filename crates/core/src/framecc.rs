@@ -1,24 +1,22 @@
 //! 按帧的码率控制（frame-cc）：清晰度第一、延迟第二。
 //!
-//! 远程桌面的画面大部分时间静止、突然来一个大帧。按“连续码率”估计链路的算法在静止时只看到零星小包，估计会被拉低，
-//! 或者要靠额外的探测维持。这里换个思路：**每个够大的帧（和每组探测）本身就是一次测量**。
+//! 远程桌面的画面大部分时间静止、突然来一个大帧。按“连续码率”估计链路的算法（GCC、经典算法）在静止时只看到
+//! 零星小包，估计会被拉低或者要靠额外的探测维持。这里换个思路：**每个够大的帧本身就是一次测量**。
 //!
-//! 照 IETF NDTC 草案（draft-ageneau-ccwg-ndtc）的 FDACE：
-//! - 每帧量发送跨度 SEND（第一个到最后一个包实际发出）和接收跨度 RECV（第一个到最后一个包到达），
-//!   各用各的时钟、只用差值，不需要对时；除以帧的字节数得到“每字节的发送时间” x 和“每字节的接收时间” y。
-//! - 节奏按估计的 1.25–1.75 倍逐帧抖动，x 有变化；对 (x, y) 做指数加权的线性回归 y = 斜率·x + 截距：
-//!   - 自己独占瓶颈：不管发多快，收的速度都是瓶颈速度，斜率 ≈ 0，截距就是瓶颈每字节的时间；
-//!   - 链路比发得快：收得和发得一样快，斜率 ≈ 1、截距 ≈ 0；
-//!   - 和别人的流量共用瓶颈：发得越快分到越多，斜率在 0 和 1 之间。
-//! - 沿回归线往“收得和发得一样快”（y = x）那一点推三步，得到“按这个速度发、不排队”的可用容量。
-//!   不能只拿收包速率当容量：和别人共用瓶颈时，收包速率取决于自己发多快，发慢了量得更慢，一路降到底
-//!   （局域网复刻里别人在下载时 12/12 塌到 1 Mbps 以下，就是这么来的）。
-//! - 拟合差（抖动大）时多留余量：余量 = 0.25 × y 的标准差 ×（1 − R²）。
-//! - 收包跨度太短的帧不算（[`MIN_SPAN_US`]）：节奏器每 2 ms 发一批、接收端成批读包，跨度短于这些的快慢全是噪声。
-//!   起步时帧小、测不出来，靠起步探测的探测串（一组也是一次测量，见 `probes`）。
+//! - 发送端按节奏把一帧的包发出去，记下第一个和最后一个包的实际发出时刻（发送跨度 SEND）；
+//!   接收端的到达报告给出第一个和最后一个包的到达时刻（接收跨度 RECV）。两边各用各的时钟，只用差值，不需要对时。
+//! - 收得比发得慢（RECV 明显长于 SEND）：瓶颈在限速，这一帧的收包速率（收到的字节 ÷ RECV）就是这条路此刻
+//!   能给我们的速率——**容量样本**。
+//! - 收得和发得一样快：这条路至少有这么快——**下界样本**，只能把估计往上推。
+//! - 太小的帧（少于两个包或不到 [`MIN_LENGTH`]）不算：静止时的小包不会把估计拉低。
+//!
+//! 节奏按估计的 1.25–1.75 倍（逐帧抖动，见 [`PACE_PERMILLE`]）发：比估计快一些，链路更宽时就能测出来（下界样本），
+//! 估计逐帧往上走；链路没那么宽时这一帧变成容量样本，估计落到实际值。不发额外的探测包。
+//!
+//! 思路参考 IETF NDTC 草案（按帧的发送/接收跨度估计可用容量、小帧不算）和 Pudica（NSDI 2024，按帧测瓶颈），
+//! 规则按远程桌面简化：没有回归，容量样本平滑、下界样本直接抬高。
 //!
 //! 清晰度由编码器的 QP 上限保证，这里只回答“链路多宽、按多快发”；帧大了就晚一点到（少发几帧），不糊。
-//! 回归全部用整数（皮秒每字节），不用浮点。
 
 use std::collections::BTreeMap;
 
@@ -27,30 +25,33 @@ use crate::cc::report::{PacketKind, PacketResult, SentPacket};
 use crate::estimator::{Observation, RateEstimator};
 use crate::time::Time;
 
-/// 小于这么多字节的帧不算测量（一个包的帧没有跨度）。
+/// 小于这么多字节的帧不算测量（照 NDTC：一个包的帧没有跨度；太小的跨度全是抖动）。窄带上一帧只有一两 KB，
+/// 门槛高了就几乎测不到：仿真的 ms-02683（186–558 kbps）一场 40 秒只测到一帧，估计停在起步的 1 Mbps，冻结多了四倍。
 pub const MIN_LENGTH: u64 = 2_000;
-/// 节奏倍数的范围（‰）：每帧在这之间取一个（NDTC 的抖动），回归要靠发送速率有变化才算得出斜率；
-/// 比估计快，链路更宽时才测得出来。
+/// 节奏倍数的范围（‰）：每帧在这之间取一个，比估计快一些：链路更宽时收包速率就会超过估计（往上走），
+/// 瓶颈在限速时收包速率明显低于估计（往下走）。不能只快一点点：Wi-Fi 几毫秒的抖动会把小帧的收包跨度拉长，
+/// 快得不够多就分不出“链路更宽”，估计卡在起步值（局域网复刻 12/12 卡在 1 Mbps）。
 pub const PACE_PERMILLE: (u64, u64) = (1_250, 1_750);
-/// 收包跨度至少这么长（微秒）的帧才算测量：短于节奏器的批次（2 ms）、接收端成批读包和网络抖动的跨度，
-/// 测出来的快慢全是噪声（仿真 ms-02560 上三个包的小帧“测得”20–30 Mbps，估计被顶上去再掉下来）。
-/// 窄带上两个包的跨度就有几十毫秒，照样测得到；宽带上靠滚动、切换这类大帧和探测串：门槛随链路自己变。
-pub const MIN_SPAN_US: u64 = 6_000;
+/// 收包跨度至少这么长（微秒）的帧才能当容量样本（往下降的证据）：短于抖动和成批读包的跨度，测出来的快慢全是噪声——
+/// 仿真里节奏器和产品一样每 2 ms 发一批、接收端成批读包，8 Mbps 的链路上三个包的小帧“测得”20–30 Mbps，
+/// 估计被顶上去再掉下来，来回大降（ms-02560 每场 8 次）。窄带上两个包的跨度就有几十毫秒，照样测得到；
+/// 宽带上靠滚动、切换这类大帧测：门槛随链路自己变。
+pub const MIN_SPAN_US: u64 = 4_000;
+/// 节奏器发一批的间隔（微秒）：发送跨度短于它就是在一批里发完的，量不出来。
+const PACER_TICK_US: u64 = 2_000;
+/// 容量样本的平滑权重（‰）。
+const SMOOTH_PERMILLE: u64 = 300;
+/// 容量样本低于估计的这个比例（‰），连着两帧，直接降到样本（链路真的变窄了，不慢慢跟）。
+const DROP_PERMILLE: u64 = 700;
 /// 码率（给编码器定每帧预算、给在途上限）用容量的这个比例（‰）：留出余量，链路波动时帧也能在一个帧间隔里
-/// 送完、不排队（NDTC：每帧目标是容量的 0.6 个帧间隔）。节奏仍按容量算。
+/// 送完、不排队（照 NDTC：每帧目标是容量的 0.6 个帧间隔）。节奏仍按容量算。
 pub const UTIL_PERMILLE: u64 = 700;
-/// 加权回归的最小权重的倒数：最近大约这么多次测量（NDTC 用 1/0.04 = 25；远程桌面大帧稀疏，用 10，跟得快一些）。
-const HISTORY: i128 = 10;
-/// 沿回归线往 y = x 推几步（NDTC：3）。
-const ITERATIONS: u32 = 3;
-/// 定点数的 1（斜率、R² 用百万分之一）。
-const ONE: i128 = 1_000_000;
 /// 探测组最后一个包发出后过这么久（微秒）才测：同一组的包都已发完。
 const PROBE_SETTLE_US: u64 = 30_000;
 /// 一帧的记录保留多久（微秒）：报告丢了也不会一直留着。
 const KEEP_US: u64 = 3_000_000;
 
-/// 一帧（或一组探测）发出和到达的记录。
+/// 一帧发出和到达的记录。
 #[derive(Debug, Clone, Copy, Default)]
 struct Span {
     sent: u32,
@@ -63,10 +64,16 @@ struct Span {
     /// 收到的字节（不算第一个包：跨度从第一个包到最后一个包，中间收到的是除第一个以外的包）。
     received: u64,
     first_size: u64,
+    /// 发这一帧时节奏器打算按多快发（字节每秒）：节奏器每 2 ms 发一批，帧的包在一批里发完时量不出发送跨度，
+    /// 用它代替“发送速率”。探测组是 `u64::MAX`（探测串跨很多批，量得出来）。
+    pace: u64,
 }
 
 impl Span {
-    fn sent_at(&mut self, now: Time) {
+    fn sent_at(&mut self, now: Time, pace: u64) {
+        if self.sent == 0 {
+            self.pace = pace;
+        }
         self.sent = self.sent.saturating_add(1);
         self.first_send.get_or_insert(now);
         self.last_send = Some(now);
@@ -94,74 +101,15 @@ impl Span {
             None => self.lost = self.lost.saturating_add(1),
         }
     }
-
-    /// 测量点 (x, y)：每字节的发送时间、接收时间（皮秒）。太小、跨度太短、没收到的不算。
-    fn point(&self) -> Option<(i128, i128)> {
-        let send = self.last_send?.since(self.first_send?);
-        let recv = self.last_recv?.since(self.first_recv?);
-        let length = self.received.saturating_add(self.first_size);
-        if self.sent < 2 || length < MIN_LENGTH || recv < MIN_SPAN_US || self.received == 0 {
-            return None;
-        }
-        // 跨度对应的是“除第一个包以外”的字节
-        let bytes = i128::from(self.received);
-        Some((
-            i128::from(send) * ONE / bytes,
-            i128::from(recv) * ONE / bytes,
-        ))
-    }
 }
 
-/// 指数加权的双变量统计（均值、方差、协方差），权重 max(1/个数, 1/[`HISTORY`])。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Regression {
-    count: i128,
-    avg_x: i128,
-    avg_y: i128,
-    var_x: i128,
-    var_y: i128,
-    cov: i128,
-}
-
-impl Regression {
-    fn add(&mut self, x: i128, y: i128) {
-        self.count = self.count.saturating_add(1);
-        let n = self.count.min(HISTORY);
-        let dx = x - self.avg_x;
-        let dy = y - self.avg_y;
-        self.avg_x += dx / n;
-        self.avg_y += dy / n;
-        // var = (1 − w)(var + w·dx²)，w = 1/n
-        self.var_x = (n - 1) * (self.var_x + dx * dx / n) / n;
-        self.var_y = (n - 1) * (self.var_y + dy * dy / n) / n;
-        self.cov = (n - 1) * (self.cov + dx * dy / n) / n;
-    }
-
-    /// 可用容量（字节每秒）：沿回归线推到 y = x，加上拟合差的余量。还没有测量时 `None`。
-    fn available(&self) -> Option<u64> {
-        if self.count == 0 {
-            return None;
-        }
-        let slope = if self.var_x > 0 && self.cov > 0 {
-            (self.cov * ONE / self.var_x).min(ONE)
-        } else {
-            0
-        };
-        let intercept = (self.avg_y - slope * self.avg_x / ONE).max(0);
-        let mut estimate = self.avg_y;
-        for _ in 0..ITERATIONS {
-            estimate = slope * estimate / ONE + intercept;
-        }
-        let r2 = if self.var_x > 0 && self.var_y > 0 {
-            (self.cov * self.cov / self.var_x * ONE / self.var_y).clamp(0, ONE)
-        } else {
-            0
-        };
-        let sd = i128::try_from(u128::try_from(self.var_y).unwrap_or(0).isqrt()).unwrap_or(0);
-        let margin = sd * (ONE - r2) / ONE / 4;
-        let per_byte_ps = (estimate + margin).max(1);
-        u64::try_from(1_000_000_000_000 / per_byte_ps).ok()
-    }
+/// 一帧测出来的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sample {
+    /// 收得比发得慢：瓶颈在限速，收包速率就是此刻的可用容量（字节每秒）。
+    Capacity(u64),
+    /// 收得和发得一样快：链路至少有这么快（字节每秒）。
+    AtLeast(u64),
 }
 
 /// 按帧的码率控制。
@@ -170,8 +118,12 @@ pub struct FrameCc {
     profile: Profile,
     min_bps: u64,
     max_bps: u64,
-    start_bps: u64,
-    fit: Regression,
+    /// 可用容量的估计（比特每秒）。
+    capacity_bps: u64,
+    /// 上一个容量样本是不是已经明显低于估计（连着两帧才直接降）。
+    low_once: bool,
+    /// 收到过几个容量样本：前几个权重大（第一个直接用，照 NDTC 的 max(λ, 1/个数)），起步时估计很快落到实际值。
+    samples: u64,
     frames: BTreeMap<u32, Span>,
     /// 探测组（起步、静止时的探测串）：和帧一样，一组就是一次测量。探测组号不和帧号混。
     probes: BTreeMap<u32, Span>,
@@ -192,8 +144,9 @@ impl FrameCc {
             profile,
             min_bps,
             max_bps,
-            start_bps: start_bps.clamp(min_bps, max_bps),
-            fit: Regression::default(),
+            capacity_bps: start_bps.clamp(min_bps, max_bps),
+            low_once: false,
+            samples: 0,
             frames: BTreeMap::new(),
             probes: BTreeMap::new(),
             probe_results: Vec::new(),
@@ -206,29 +159,83 @@ impl FrameCc {
 
     /// 可用容量的估计（比特每秒）；码率是它的 [`UTIL_PERMILLE`]。
     #[must_use]
-    pub fn capacity_bps(&self) -> u64 {
-        self.fit
-            .available()
-            .map_or(self.start_bps, |b| b.saturating_mul(8))
-            .clamp(self.min_bps, self.max_bps)
+    pub const fn capacity_bps(&self) -> u64 {
+        self.capacity_bps
     }
 
-    fn add_point(&mut self, span: &Span) {
-        let Some((x, y)) = span.point() else {
-            return;
-        };
-        let before = self.capacity_bps();
-        self.fit.add(x, y);
-        let after = self.capacity_bps();
-        // 变化超过一成才写说明（日志里能看出为什么升降）
-        if after.abs_diff(before).saturating_mul(10) > before {
+    /// 一帧测完：按结果调整估计。
+    pub fn on_sample(&mut self, sample: Sample) {
+        let before = self.capacity_bps;
+        match sample {
+            Sample::AtLeast(bytes_per_s) => {
+                let bps = bytes_per_s.saturating_mul(8);
+                self.capacity_bps = self.capacity_bps.max(bps);
+                self.low_once = false;
+            }
+            Sample::Capacity(bytes_per_s) => {
+                let bps = bytes_per_s.saturating_mul(8);
+                let low =
+                    bps.saturating_mul(1000) < self.capacity_bps.saturating_mul(DROP_PERMILLE);
+                self.samples = self.samples.saturating_add(1);
+                let weight = SMOOTH_PERMILLE.max(1000 / self.samples);
+                self.capacity_bps = if low && self.low_once {
+                    bps
+                } else {
+                    let keep = self.capacity_bps.saturating_mul(1000 - weight);
+                    keep.saturating_add(bps.saturating_mul(weight)) / 1000
+                };
+                self.low_once = low;
+            }
+        }
+        self.capacity_bps = self.capacity_bps.clamp(self.min_bps, self.max_bps);
+        if self.capacity_bps != before {
             self.notes.push(format!(
-                "容量 {} → {} kbps：一次测量每 KB 发 {} µs、收 {} µs",
+                "容量 {} → {} kbps：{}",
                 before / 1000,
-                after / 1000,
-                x * 1000 / ONE,
-                y * 1000 / ONE
+                self.capacity_bps / 1000,
+                match sample {
+                    Sample::AtLeast(b) => format!(
+                        "一帧收得和发得一样快（{} kbps），链路至少这么宽",
+                        b * 8 / 1000
+                    ),
+                    Sample::Capacity(b) =>
+                        format!("一帧收得比发得慢（{} kbps），瓶颈在限速", b * 8 / 1000),
+                }
             ));
+        }
+    }
+
+    /// 一帧的记录齐了：算出测量结果；太小、只有一个包、或者没收到的不算。和当前估计比：
+    /// - 收包速率高过估计：链路比估计宽，下界样本（按收包和发送速率里小的算：接收端成批读包时到达挤在一起，
+    ///   收包速率虚高）；
+    /// - 收包速率明显低于估计（不到 [`DROP_PERMILLE`]），而且这一帧发得不比估计慢、收包跨度够长（不是抖动）：
+    ///   瓶颈在限速，容量样本；
+    /// - 介于两者之间：抖动把跨度拉长了一点，说明不了什么，不算。
+    fn measure(&self, span: &Span) -> Option<Sample> {
+        let send = span.last_send?.since(span.first_send?);
+        let recv = span.last_recv?.since(span.first_recv?);
+        let length = span.received.saturating_add(span.first_size);
+        if span.sent < 2 || length < MIN_LENGTH || recv == 0 || span.received == 0 {
+            return None;
+        }
+        let rate = span.received.saturating_mul(1_000_000) / recv;
+        // 发送速率：量得出来就用量的；一批里发完的，用节奏器打算的速率（往上推最多推到它，
+        // 接收端成批读包、到达挤在一起时收包速率虚高，不能按它往上推）
+        let sent_rate = if send >= PACER_TICK_US {
+            span.received.saturating_mul(1_000_000) / send
+        } else {
+            span.pace
+        };
+        let estimate = self.capacity_bps / 8;
+        if rate > estimate {
+            Some(Sample::AtLeast(rate.min(sent_rate)))
+        } else if recv >= MIN_SPAN_US
+            && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
+            && sent_rate >= estimate
+        {
+            Some(Sample::Capacity(rate))
+        } else {
+            None
         }
     }
 
@@ -240,16 +247,6 @@ impl FrameCc {
         let (lo, hi) = PACE_PERMILLE;
         self.pace_permille = lo.saturating_add(self.rng % (hi - lo + 1));
     }
-
-    fn prune(map: &mut BTreeMap<u32, Span>, now: Time) {
-        while let Some((&old, s)) = map.first_key_value() {
-            if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
-                map.remove(&old);
-            } else {
-                break;
-            }
-        }
-    }
 }
 
 impl RateEstimator for FrameCc {
@@ -258,7 +255,7 @@ impl RateEstimator for FrameCc {
     }
 
     fn rate_bps(&self) -> u64 {
-        (self.capacity_bps().saturating_mul(UTIL_PERMILLE) / 1000).max(self.min_bps)
+        (self.capacity_bps.saturating_mul(UTIL_PERMILLE) / 1000).max(self.min_bps)
     }
 
     fn on_observation(&mut self, _now: Time, _obs: &Observation) {}
@@ -280,20 +277,33 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_sent(&mut self, now: Time, packet: &SentPacket) {
-        match (packet.kind, packet.frame) {
-            (PacketKind::Probe(id), _) => {
-                self.probes.entry(id).or_default().sent_at(now);
-                Self::prune(&mut self.probes, now);
-            }
-            (PacketKind::Media, Some(frame)) => {
-                if self.newest_frame.is_none_or(|n| frame > n) {
-                    self.newest_frame = Some(frame);
-                    self.next_pace();
+        if let PacketKind::Probe(id) = packet.kind {
+            self.probes.entry(id).or_default().sent_at(now, u64::MAX);
+            while let Some((&old, s)) = self.probes.first_key_value() {
+                if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
+                    self.probes.remove(&old);
+                } else {
+                    break;
                 }
-                self.frames.entry(frame).or_default().sent_at(now);
-                Self::prune(&mut self.frames, now);
             }
-            (PacketKind::Media | PacketKind::Retransmit, _) => {}
+            return;
+        }
+        let (PacketKind::Media, Some(frame)) = (packet.kind, packet.frame) else {
+            return;
+        };
+        if self.newest_frame.is_none_or(|n| frame > n) {
+            self.newest_frame = Some(frame);
+            self.next_pace();
+        }
+        let pace = self.capacity_bps.saturating_mul(self.pace_permille) / 8_000;
+        self.frames.entry(frame).or_default().sent_at(now, pace);
+        // 太旧的记录丢掉（报告丢了的那几帧）
+        while let Some((&old, s)) = self.frames.first_key_value() {
+            if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
+                self.frames.remove(&old);
+            } else {
+                break;
+            }
         }
     }
 
@@ -324,7 +334,7 @@ impl RateEstimator for FrameCc {
             .into_iter()
             .filter_map(|frame| self.frames.remove(&frame))
             .collect();
-        // 探测组：包都对上了、最后一个包发出去已经 PROBE_SETTLE_US（这一组不会再有包）就测完
+        // 探测组：包都对上了、最后一个包发出去已经 [`PROBE_SETTLE_US`]（这一组不会再有包）就测完
         let finished: Vec<u32> = self
             .probes
             .iter()
@@ -345,12 +355,10 @@ impl RateEstimator for FrameCc {
             }
         }
         for span in spans {
-            self.add_point(&span);
+            if let Some(sample) = self.measure(&span) {
+                self.on_sample(sample);
+            }
         }
-    }
-
-    fn pacing_bps(&self) -> Option<u64> {
-        Some(self.capacity_bps().saturating_mul(self.pace_permille) / 1000)
     }
 
     fn take_probe_result(&mut self) -> Option<(u32, u64)> {
@@ -363,12 +371,25 @@ impl RateEstimator for FrameCc {
         true
     }
 
+    fn pacing_bps(&self) -> Option<u64> {
+        Some(
+            self.capacity_bps
+                .saturating_mul(self.pace_permille)
+                .checked_div(1000)
+                .unwrap_or(self.capacity_bps),
+        )
+    }
+
+    fn on_start_probe(&mut self, _now: Time, capacity_bps: u64) {
+        // 起步探测测得的是下界
+        self.on_sample(Sample::AtLeast(capacity_bps / 8));
+    }
+
     fn state_line(&self) -> Option<String> {
         Some(format!(
-            "frame-v1 容量 {} kbps，节奏 {}‰，测量 {} 次",
-            self.capacity_bps() / 1000,
-            self.pace_permille,
-            self.fit.count
+            "frame-v1 容量 {} kbps，节奏 {}‰",
+            self.capacity_bps / 1000,
+            self.pace_permille
         ))
     }
 }
@@ -407,89 +428,78 @@ mod tests {
                 recv_time: (lost != Some(i)).then(|| Time(t0 + 5_000 + u64::from(i) * recv_gap_us)),
             });
         }
-        // 下一帧（帧号故意隔开，不和测试里的下一帧混在一起）
         let next = SentPacket {
             seq: id * 1000 + 999,
             send_time: Time(t0 + 500_000),
             size: 1200,
             kind: PacketKind::Media,
+            // 下一帧（帧号故意隔开，不和测试里的下一帧混在一起）
             frame: Some(id + 1000),
         };
         c.on_sent(next.send_time, &next);
         c.on_report(Time(t0 + 600_000), &results, 20_000);
     }
 
-    /// 收包间隔（微秒）对应的速率（bps）：1200 字节每 `gap` 微秒。
-    const fn bps(gap: u64) -> u64 {
-        1200 * 8 * 1_000_000 / gap
-    }
-
     #[test]
-    fn alone_at_the_bottleneck_the_estimate_is_the_bottleneck_rate() {
+    fn a_frame_received_as_fast_as_sent_raises_the_estimate_to_at_least_that() {
         let mut c = cc();
-        // 发送速率逐帧变（抖动），收的速度都是瓶颈的 10 Mbps（960 µs 一个包）
-        for (id, send_gap) in (1..=12).zip([400, 600, 500, 700, 450, 650].into_iter().cycle()) {
-            frame(&mut c, id, 20, send_gap, 960, None);
-        }
-        let cap = c.capacity_bps();
-        assert!(
-            (8_500_000..=10_500_000).contains(&cap),
-            "独占瓶颈：容量 ≈ 瓶颈速率（留了拟合余量）：{cap}"
-        );
-        assert_eq!(c.rate_bps(), cap * 7 / 10, "码率按容量的 70%");
-        assert!(c.take_notes().iter().any(|n| n.contains("容量")));
-    }
-
-    #[test]
-    fn a_wider_link_is_followed_upward() {
-        let mut c = cc();
-        // 收得和发得一样快：链路比发得宽，估计跟着发送速率往上走
+        // 1200 字节每 480 µs = 2.5 MB/s = 20 Mbps，收得一样快
         frame(&mut c, 1, 20, 480, 480, None);
-        assert!(
-            c.capacity_bps() >= bps(480) * 9 / 10,
-            "{}",
-            c.capacity_bps()
-        );
-        let before = c.capacity_bps();
-        frame(&mut c, 2, 20, 330, 330, None);
-        assert!(
-            c.capacity_bps() > before,
-            "发得更快也收得一样快：估计上升 {before} → {}",
-            c.capacity_bps()
-        );
+        assert_eq!(c.capacity_bps(), 20_000_000);
+        assert!(c.take_notes().iter().any(|n| n.contains("链路至少这么宽")));
     }
 
     #[test]
-    fn sharing_with_cross_traffic_does_not_spiral_down() {
+    fn a_frame_received_slower_than_sent_gives_the_bottleneck_rate() {
+        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
+        // 发得快（20 µs 一个包），收得慢：1200 字节每 960 µs = 10 Mbps
+        frame(&mut c, 1, 20, 20, 960, None);
+        // 第一个容量样本直接用（起步时估计很快落到实际值）
+        assert_eq!(c.capacity_bps(), 10_000_000);
+        // 收得比估计快（20 Mbps）：链路至少这么宽（发送跨度 2.3 ms，量得出来：发得比收得快）
+        frame(&mut c, 2, 20, 120, 480, None);
+        assert_eq!(c.capacity_bps(), 20_000_000);
+        // 收得只比估计慢一点（17 Mbps，抖动）：不算
+        frame(&mut c, 3, 20, 20, 565, None);
+        assert_eq!(c.capacity_bps(), 20_000_000);
+        // 之后明显低于估计（5 Mbps < 20 × 0.7）：第一次照常平滑（权重一半），连着第二次直接降到样本
+        frame(&mut c, 4, 20, 20, 1920, None);
+        assert!(c.capacity_bps() > 8_000_000, "{}", c.capacity_bps());
+        frame(&mut c, 5, 20, 20, 1920, None);
+        assert_eq!(c.capacity_bps(), 5_000_000);
+    }
+
+    #[test]
+    fn squeezed_arrivals_raise_the_estimate_at_most_to_the_send_rate() {
         let mut c = cc();
-        // 和别人共用瓶颈：发得越快分到越多（收包时间 = 0.5 × 发送时间 + 常数），估计停在“发多少收多少”的那一点，
-        // 不会因为“收得比发得慢”一路往下
-        for (id, send_gap) in (1..=20).zip([400, 800, 600, 1000, 500, 900].into_iter().cycle()) {
-            let recv_gap = send_gap / 2 + 500;
-            frame(&mut c, id, 20, send_gap, recv_gap, None);
-        }
-        let cap = c.capacity_bps();
-        // 不动点：t = 0.5 t + 500 → t = 1000 µs/包 → 9.6 Mbps
+        // 发送 480 µs 一个包（20 Mbps），接收端成批读包：到达挤在 380 µs 里（看起来 480 Mbps）——按发送速率算
+        frame(&mut c, 1, 20, 480, 20, None);
+        assert_eq!(c.capacity_bps(), 20_000_000);
+        // 整帧在节奏器的一批里发完（量不出发送跨度），到达又挤在一起：最多推到节奏器打算的速率（估计的 1.75 倍以内）
+        frame(&mut c, 2, 20, 0, 20, None);
         assert!(
-            (7_000_000..=10_500_000).contains(&cap),
-            "共用瓶颈：停在不动点附近：{cap}"
+            c.capacity_bps() <= 35_000_000,
+            "最多推到节奏速率：{}",
+            c.capacity_bps()
         );
     }
 
     #[test]
-    fn short_spans_and_single_packets_do_not_count() {
+    fn small_frames_and_single_packets_do_not_move_the_estimate() {
         let mut c = cc();
         frame(&mut c, 1, 1, 0, 0, None);
-        // 20 个包挤在 380 µs 里到达（接收端成批读包）：跨度太短
-        frame(&mut c, 2, 20, 480, 20, None);
-        assert_eq!(c.capacity_bps(), 2_000_000, "还没有有效的测量，停在起步值");
+        assert_eq!(c.capacity_bps(), 2_000_000, "一个包的帧没有跨度，不算");
     }
 
     #[test]
-    fn a_lost_packet_still_measures_what_arrived() {
+    fn random_loss_still_measures_the_received_rate() {
         let mut c = cc();
         frame(&mut c, 1, 20, 480, 480, Some(7));
-        assert!(c.capacity_bps() >= 15_000_000, "{}", c.capacity_bps());
+        assert!(
+            c.capacity_bps() >= 18_000_000,
+            "丢一个包，收包速率按收到的算：{}",
+            c.capacity_bps()
+        );
     }
 
     #[test]
@@ -497,7 +507,7 @@ mod tests {
         let mut c = cc();
         let mut seen = std::collections::BTreeSet::new();
         for id in 1..=20 {
-            frame(&mut c, id, 1, 0, 0, None);
+            frame(&mut c, id, 2, 10, 10, None);
             let p = c.pacing_bps().unwrap_or(0);
             assert!(p >= c.capacity_bps() * 5 / 4 && p <= c.capacity_bps() * 7 / 4);
             seen.insert(p * 1000 / c.capacity_bps());
@@ -528,9 +538,20 @@ mod tests {
         assert_eq!(c.take_probe_result(), None);
         c.on_report(Time(100_000), &results[10..], 20_000);
         assert_eq!(c.take_probe_result(), Some((7, 20_000_000)));
-        assert!(c.capacity_bps() >= 18_000_000, "{}", c.capacity_bps());
-        assert!(c.wants_idle_probe() && c.uses_reports());
+        assert_eq!(c.capacity_bps(), 20_000_000, "收得比估计快：链路至少这么宽");
+        assert!(c.wants_idle_probe());
+    }
+
+    #[test]
+    fn the_start_probe_is_a_lower_bound() {
+        let mut c = cc();
+        c.on_start_probe(Time(0), 30_000_000);
+        assert_eq!(c.capacity_bps(), 30_000_000);
+        c.on_start_probe(Time(0), 1_000_000);
+        assert_eq!(c.capacity_bps(), 30_000_000, "下界只抬高");
+        assert!(c.state_line().is_some_and(|l| l.contains("30000")));
+        assert_eq!(c.rate_bps(), 21_000_000, "码率按容量的 70%");
         assert_eq!(c.name(), "frame-v1");
-        assert!(c.state_line().is_some_and(|l| l.contains("测量 1 次")));
+        assert!(c.uses_reports());
     }
 }
