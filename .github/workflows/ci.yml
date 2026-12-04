@@ -668,6 +668,9 @@ jobs:
           "runner session id: $((Get-Process -Id $PID).SessionId)"
           "whoami: $(whoami)"
           Get-CimInstance Win32_Service | Where-Object { $_.Name -like 'actions.runner*' } | ForEach-Object { "service $($_.Name) start=$($_.StartName) state=$($_.State)" }
+          "--- firewall / network profile"
+          cmd /c "netsh advfirewall show allprofiles state 2>&1"
+          Get-NetConnectionProfile | ForEach-Object { "$($_.InterfaceAlias) category=$($_.NetworkCategory)" }
           "--- quser"
           quser 2>&1 | Write-Output
           "--- video controllers"
@@ -725,7 +728,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # 被控端：Windows 上起无界面的 `peerdesk host`，--once：控制端的会话结束就自己退出；
-  # 没人连时最多等 150 秒再停。
+  # 没人连时最多等 270 秒再停。
   lab-host:
     name: lab host (self-hosted Windows)
     needs: [lab-build, lab-net-win, lab-net-mac]
@@ -762,8 +765,8 @@ jobs:
             $p = Start-Host $source
           }
           "host source: $source" | Set-Content -Encoding ASCII "$root\out\host-source.txt"
-          $exited = $p.WaitForExit(150000)
-          if (-not $exited) { "no session ended within 150 s, stopping the host"; Stop-Process -Id $p.Id -Force } else { "host exited by itself, exit code $($p.ExitCode)" }
+          $exited = $p.WaitForExit(270000)
+          if (-not $exited) { "no session ended within 270 s, stopping the host"; Stop-Process -Id $p.Id -Force } else { "host exited by itself, exit code $($p.ExitCode)" }
           Start-Sleep -Seconds 1
           Get-Content -Encoding UTF8 "$root\out\host.out" -ErrorAction SilentlyContinue
           Get-Content -Encoding UTF8 "$root\out\host.err" -ErrorAction SilentlyContinue
@@ -785,7 +788,7 @@ jobs:
           Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'peerdesk-lab'), lab-bin, lab-out -ErrorAction SilentlyContinue
 
   # 控制端：macOS 上 `peerdesk connect <windows-ip:4433> --seconds 45`（命令行，没有窗口），
-  # 被控端还没起来时每 5 秒重试，最多 120 秒内开始新的尝试。
+  # 被控端还没起来时每 5 秒重试，最多 150 秒内开始新的尝试。
   lab-connect:
     name: lab connect (self-hosted macOS)
     needs: [lab-build, lab-net-win, lab-net-mac]
@@ -795,32 +798,51 @@ jobs:
     steps:
       - name: Connect to the Windows host
         shell: bash
+        timeout-minutes: 7
         run: |
           chmod +x lab-bin/peerdesk
           root="$RUNNER_TEMP/peerdesk-lab"
           rm -rf "$root"; mkdir -p "$root/data" "$root/out"
+          mkdir -p lab-out
           export PEERDESK_DATA_DIR="$root/data"
           export PEERDESK_FRAME_LOG="$root/out/frame-viewer.log"
-          addr="${{ needs.lab-net-win.outputs.ip }}:4433"
+          win="${{ needs.lab-net-win.outputs.ip }}"
+          addr="${win}:4433"
           echo "目标 ${addr}（本机局域网地址 ${{ needs.lab-net-mac.outputs.ip }}）"
+          # 先看最基本的可达性：路由、ping、ARP（不同子网时 ARP 里不会有对方）
+          { echo "--- route"; route -n get "$win" 2>&1 | head -n 8
+            echo "--- ping"; ping -c 3 -t 6 "$win" 2>&1 | tail -n 5
+            echo "--- arp"; arp -a 2>&1 | head -n 20; } | tee "$root/out/reach.txt"
           start=$SECONDS
           attempt=0
-          while [ $((SECONDS - start)) -lt 120 ]; do
+          while [ $((SECONDS - start)) -lt 150 ]; do
             attempt=$((attempt + 1))
             echo "--- 第 $attempt 次尝试（已过 $((SECONDS - start)) 秒）"
             ./lab-bin/peerdesk connect "$addr" --seconds 45 > "$root/out/connect.out" 2>&1 &
             pid=$!
-            for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-            if kill -0 "$pid" 2>/dev/null; then echo "60 秒还没结束，停止"; kill "$pid"; fi
-            wait "$pid" || true
+            seen=""
+            for _ in $(seq 1 70); do
+              kill -0 "$pid" 2>/dev/null || break
+              # 会话结束的字样出现后 5 秒还没退出：记下来（退出时挂住也是问题），然后强制结束
+              if [ -z "$seen" ] && grep -q '会话结束' "$root/out/connect.out"; then seen=$SECONDS; fi
+              if [ -n "$seen" ] && [ $((SECONDS - seen)) -ge 5 ]; then echo "会话结束 5 秒后进程还没退出，强制结束（退出时挂住）"; break; fi
+              sleep 1
+            done
+            if kill -0 "$pid" 2>/dev/null; then echo "停止进程 $pid"; kill "$pid"; sleep 2; kill -9 "$pid" 2>/dev/null || true; fi
+            wait "$pid" 2>/dev/null || true
             cat "$root/out/connect.out"
             if grep -q '会话结束' "$root/out/connect.out"; then break; fi
             cp "$root/out/connect.out" "$root/out/connect-failed-$attempt.out"
             sleep 5
           done
+      - name: Collect logs
+        if: always()
+        shell: bash
+        run: |
+          root="$RUNNER_TEMP/peerdesk-lab"
           mkdir -p lab-out
           cp "$root/data/logs/"* "$root/out/" 2>/dev/null || true
-          cp "$root/out/"* lab-out/
+          cp "$root/out/"* lab-out/ 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
