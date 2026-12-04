@@ -666,6 +666,8 @@ jobs:
         shell: powershell
         run: |
           "runner session id: $((Get-Process -Id $PID).SessionId)"
+          "whoami: $(whoami)"
+          Get-CimInstance Win32_Service | Where-Object { $_.Name -like 'actions.runner*' } | ForEach-Object { "service $($_.Name) start=$($_.StartName) state=$($_.State)" }
           "--- quser"
           quser 2>&1 | Write-Output
           "--- video controllers"
@@ -740,12 +742,34 @@ jobs:
           $env:PEERDESK_DATA_DIR = "$root\data"
           $env:PEERDESK_FRAME_LOG = "$root\out\frame-host.log"
           $exe = (Resolve-Path .\lab-bin\peerdesk.exe).Path
-          $p = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden `
-            -ArgumentList 'host', '--listen', '0.0.0.0:4433', '--open', '--once', '--no-input', '--no-files', '--fps', '60' `
-            -RedirectStandardOutput "$root\out\host.out" -RedirectStandardError "$root\out\host.err"
-          "host pid $($p.Id), listening on 0.0.0.0:4433, LAN address ${{ needs.lab-net-win.outputs.ip }}"
-          $exited = $p.WaitForExit(150000)
-          if (-not $exited) { "no session ended within 150 s, stopping the host"; Stop-Process -Id $p.Id -Force } else { "host exited by itself, exit code $($p.ExitCode)" }
+          $hostArgs = 'host --listen 0.0.0.0:4433 --open --once --no-input --no-files --fps 60'
+          "LAN address ${{ needs.lab-net-win.outputs.ip }}, listening on 0.0.0.0:4433"
+          if ((Get-Process -Id $PID).SessionId -ne 0) {
+            $p = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden -ArgumentList $hostArgs.Split(' ') `
+              -RedirectStandardOutput "$root\out\host.out" -RedirectStandardError "$root\out\host.err"
+            $exited = $p.WaitForExit(150000)
+            if (-not $exited) { "no session ended within 150 s, stopping the host"; Stop-Process -Id $p.Id -Force } else { "host exited by itself, exit code $($p.ExitCode)" }
+          } else {
+            # The runner lives in session 0 (no desktop, DXGI sees 0 outputs). Start the host in the console session
+            # of the logged-in user through a temporary scheduled task that is deleted again at the end.
+            $user = ((cmd /c "quser 2>nul" | Select-String 'console') -replace '^[> ]+', '' -split '\s+')[0]
+            "runner is in session 0; starting the host in the console session of '$user' via a temporary scheduled task"
+            cmd /c "icacls `"$root`" /grant `"${user}:(OI)(CI)F`" >nul 2>&1"
+            $bat = "$root\host.cmd"
+            @('@echo off',
+              "set PEERDESK_DATA_DIR=$root\data",
+              "set PEERDESK_FRAME_LOG=$root\out\frame-host.log",
+              "`"$exe`" $hostArgs > `"$root\out\host.out`" 2> `"$root\out\host.err`"",
+              "echo %errorlevel% > `"$root\done.txt`"") | Set-Content -Encoding ASCII $bat
+            $tn = "peerdesk-lab-$env:GITHUB_RUN_ID"
+            cmd /c "schtasks /create /tn $tn /tr `"$bat`" /sc once /st 00:00 /ru $user /it /rl limited /f 2>&1"
+            cmd /c "schtasks /run /tn $tn 2>&1"
+            $waited = 0
+            while (-not (Test-Path "$root\done.txt") -and $waited -lt 150) { Start-Sleep -Seconds 2; $waited += 2 }
+            if (Test-Path "$root\done.txt") { "host exited by itself, exit code $((Get-Content "$root\done.txt").Trim())" } else { "no session ended within 150 s, stopping the host" }
+            Get-Process peerdesk -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*lab-bin*' } | Stop-Process -Force
+            cmd /c "schtasks /delete /tn $tn /f 2>&1"
+          }
           Start-Sleep -Seconds 1
           Get-Content -Encoding UTF8 "$root\out\host.out" -ErrorAction SilentlyContinue
           Get-Content -Encoding UTF8 "$root\out\host.err" -ErrorAction SilentlyContinue
@@ -764,6 +788,7 @@ jobs:
         shell: powershell
         run: |
           Get-Process peerdesk -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*lab-bin*' } | Stop-Process -Force
+          cmd /c "schtasks /delete /tn peerdesk-lab-$env:GITHUB_RUN_ID /f >nul 2>&1"
           Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'peerdesk-lab'), lab-bin, lab-out -ErrorAction SilentlyContinue
 
   # 控制端：macOS 上 `peerdesk connect <windows-ip:4433> --seconds 45`（命令行，没有窗口），
