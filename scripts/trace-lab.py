@@ -47,8 +47,8 @@ WORKLOAD = OFFICE + OFFICE
 
 # Wi-Fi 式抖动（秒，0 表示不加）：每个包额外晚到 0..N，但不乱序（真实 Wi-Fi 的抖动是一阵一阵的，基本不乱序）
 WIFI_JITTER_S = 0.0
-# 换码率控制的模式名（被控端的 PEERDESK_ESTIMATOR）
-ESTIMATORS = ("frame", "v1", "gcc")
+# 换码率控制的模式名（被控端的 PEERDESK_ESTIMATOR）。现在只剩 frame-v1（旧的 v1、gcc、legacy 已删，被控端认到会报错）
+ESTIMATORS = ("frame",)
 
 
 def trace_by_name(name):
@@ -359,7 +359,7 @@ def one_run(args, name, trace, mode, run, out):
     desk.setup()
     env = {**os.environ, "DISPLAY": DISPLAY, "PEERDESK_FRAME_LOG": str(work / "host.frames")}
     # 模式：off / 数字（节奏器关、开并按这个系数）；probe-on / probe-off（节奏器关，起步探测开、关）；
-    # frame / v1 / gcc（换码率控制；v1 是 classic-v1，其他都用产品默认）
+    # frame（码率控制，只有 frame-v1）
     if mode in ESTIMATORS:
         env["PEERDESK_ESTIMATOR"] = mode
     else:
