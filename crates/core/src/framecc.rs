@@ -42,6 +42,20 @@ pub const MIN_SPAN_US: u64 = 4_000;
 /// 噪声只往一个方向累积，估计在链路真实容量上自己越爬越高（3 Mbps 的链路上爬到 5.2 Mbps，见 e2e 的
 /// `a_real_drop_during_light_activity_is_followed_without_bouncing_back`）。三个包以上有两个以上的间隔，噪声互相抵消。
 pub const MIN_ARRIVED_TO_RAISE: u32 = 3;
+/// 一帧被拉长的部分（收包跨度 − 发送跨度）至少是路径抖动（[`FrameCc::jitter_us`]）的这么多倍，才能当容量样本。
+///
+/// 抖动会把小帧的收包跨度拉长，看起来像“收得比发得慢”：仿真的蜂窝链路（8 Mbps，每个包 0–20 ms 的抖动）上，
+/// 5 KB 的帧本该 5 ms 收完，收包跨度却常有十几毫秒，按它算出 0.5–1 Mbps，估计被拉到 1.1 Mbps；
+/// 之后切窗口的 173 KB 大帧要送 1.2 秒（e2e 的 office-cellular、varying-cellular 冻结 1.2 秒）。
+/// 平均绝对差（RFC 3550 的抖动）是均匀分布抖动范围的三分之一、正态分布约 0.8 σ：3 倍约等于抖动的全部范围，
+/// 拉长得比这还多，才不是抖动能解释的。没有抖动的链路上这一条自动成立（收得比发得慢就是拉长了），和原来相同。
+/// 链路真比估计窄很多时（估计偏高），帧按估计的 1.25–1.75 倍发，拉长远超抖动，照样降得下来；
+/// 估计接近真实值时小帧分不清是窄还是抖，靠大帧测。
+const JITTER_TIMES: u64 = 3;
+/// 抖动平滑的分母：每帧走差值的 1/16（RFC 3550 A.8 的到达间隔抖动）；头几帧按 1/帧数走（和容量样本一样，
+/// 照 NDTC 的 max(λ, 1/个数)）：会话开头几帧就要量出抖动，否则开头被抖动拉长的帧会被当成容量样本，
+/// 估计一下掉到几分之一（仿真蜂窝链路第 0.8 秒从 3.4 Mbps 掉到 0.7 Mbps）。
+const JITTER_GAIN_DIV: u64 = 16;
 /// 节奏器发一批的间隔（微秒）：发送跨度短于它就是在一批里发完的，量不出来。
 const PACER_TICK_US: u64 = 2_000;
 /// 容量样本的平滑权重（‰）。
@@ -78,6 +92,9 @@ struct Span {
     first_size: u64,
     /// 收到几个包（含第一个）：只有两个包的帧只量到一个包间隔，不够当“链路更宽”的证据（见 [`MIN_ARRIVED_TO_RAISE`]）。
     arrived: u32,
+    /// 报告里最早发出的那个包：(发出时刻, 到达时刻，没到为 `None`)。量路径抖动用（见 [`FrameCc::jitter_us`]）：
+    /// 要用最早发出的包，不能用最早到达的——包乱序时最早到达的是几个包里路上最快的，抖动被藏掉大半。
+    lead: Option<(Time, Option<Time>)>,
     /// 发这一帧时节奏器打算按多快发（字节每秒）：节奏器每 2 ms 发一批，帧的包在一批里发完时量不出发送跨度，
     /// 用它代替“发送速率”。探测组是 `u64::MAX`（探测串跨很多批，量得出来）。
     pace: u64,
@@ -93,9 +110,12 @@ impl Span {
         self.last_send = Some(now);
     }
 
-    /// 报告里的一个包：到了（到达时刻）或者没到。
-    fn record(&mut self, recv: Option<Time>, size: u64) {
+    /// 报告里的一个包：在 `send` 发出，到了（到达时刻）或者没到。
+    fn record(&mut self, send: Time, recv: Option<Time>, size: u64) {
         self.resolved = self.resolved.saturating_add(1);
+        if self.lead.is_none_or(|(t, _)| send < t) {
+            self.lead = Some((send, recv));
+        }
         match recv {
             Some(at) => {
                 self.arrived = self.arrived.saturating_add(1);
@@ -149,6 +169,12 @@ pub struct FrameCc {
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
+    /// 路径的抖动（微秒，见 [`Self::track_jitter`]）。
+    jitter_us: u64,
+    /// 上一个测完的帧最早发出的包的（发出时刻, 到达时刻）。
+    last_start: Option<(Time, Time)>,
+    /// 量过几次抖动（头几次权重大，见 [`JITTER_GAIN_DIV`]）。
+    jitter_samples: u64,
     rng: u64,
     notes: Vec<String>,
 }
@@ -169,9 +195,42 @@ impl FrameCc {
             probe_results: Vec::new(),
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
+            jitter_us: 0,
+            last_start: None,
+            jitter_samples: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
             notes: Vec::new(),
         }
+    }
+
+    /// 路径的抖动（微秒）：相邻两帧最早发出的包的传输时间（到达 − 发出，两边时钟不同，只用差值）之差的绝对值，
+    /// 按 RFC 3550 A.8 的到达间隔抖动平滑。用每帧最早发出的包：它不排在这一帧自己的包后面，量的是路径本身的抖动，
+    /// 不是这一帧自己造成的排队（码率是容量的七成，帧和帧之间队列排得空）。
+    #[must_use]
+    pub const fn jitter_us(&self) -> u64 {
+        self.jitter_us
+    }
+
+    fn track_jitter(&mut self, span: &Span) {
+        let Some((send, Some(recv))) = span.lead else {
+            return;
+        };
+        if let Some((send0, recv0)) = self.last_start {
+            // |(recv − send) − (recv0 − send0)|，移项后两边都是加法，不做有符号减法
+            let d = recv
+                .micros()
+                .saturating_add(send0.micros())
+                .abs_diff(recv0.micros().saturating_add(send.micros()));
+            self.jitter_samples = self.jitter_samples.saturating_add(1);
+            let div = JITTER_GAIN_DIV.min(self.jitter_samples);
+            let j = self.jitter_us;
+            self.jitter_us = if d >= j {
+                j.saturating_add((d - j) / div)
+            } else {
+                j - (j - d) / div
+            };
+        }
+        self.last_start = Some((send, recv));
     }
 
     /// 可用容量的估计（比特每秒）；码率是它的 [`UTIL_PERMILLE`]。
@@ -232,8 +291,10 @@ impl FrameCc {
     /// 一帧的记录齐了：算出测量结果；太小、只有一个包、或者没收到的不算。和当前估计比：
     /// - 收包速率高过估计：链路比估计宽，下界样本（按收包和发送速率里小的算：接收端成批读包时到达挤在一起，
     ///   收包速率虚高）；
-    /// - 收包速率明显低于估计（不到 [`DROP_PERMILLE`]），而且这一帧发得不比估计慢、收包跨度够长（不是抖动）：
-    ///   瓶颈在限速，容量样本；
+    /// - 收包速率明显低于估计（不到 [`DROP_PERMILLE`]），而且这一帧发得不比估计慢、收包跨度够长、
+    ///   被拉长的部分超过路径抖动能解释的（[`JITTER_TIMES`]）、包都到齐了：瓶颈在限速，容量样本。
+    ///   有包没到的帧不算：收到的只是一部分字节，跨度却是整帧的，算出来偏低；包乱序时到达报告先把晚到的包报成没到，
+    ///   一帧“丢”一半（仿真蜂窝链路：6 个包报丢 3 个，1.5 KB ÷ 16 ms 算成 0.7 Mbps，估计从 3.4 Mbps 掉到 0.7 Mbps）；
     /// - 介于两者之间：抖动把跨度拉长了一点，说明不了什么，不算。
     fn measure(&self, span: &Span) -> Option<Sample> {
         let send = span.last_send?.since(span.first_send?);
@@ -256,7 +317,9 @@ impl FrameCc {
                 return None;
             }
             Some(Sample::AtLeast(rate.min(sent_rate)))
-        } else if recv >= MIN_SPAN_US
+        } else if span.lost == 0
+            && recv >= MIN_SPAN_US
+            && recv.saturating_sub(send) >= self.jitter_us.saturating_mul(JITTER_TIMES)
             && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
             && sent_rate >= estimate
         {
@@ -334,14 +397,14 @@ impl RateEstimator for FrameCc {
             match (p.sent.kind, p.sent.frame) {
                 (PacketKind::Probe(id), _) => {
                     if let Some(span) = self.probes.get_mut(&id) {
-                        span.record(p.recv_time, size);
+                        span.record(p.sent.send_time, p.recv_time, size);
                     }
                 }
                 (PacketKind::Media, Some(frame)) => {
                     let Some(span) = self.frames.get_mut(&frame) else {
                         continue;
                     };
-                    span.record(p.recv_time, size);
+                    span.record(p.sent.send_time, p.recv_time, size);
                 }
                 (PacketKind::Media | PacketKind::Retransmit, _) => {}
             }
@@ -390,6 +453,7 @@ impl RateEstimator for FrameCc {
             if let Some(sample) = self.measure(&span) {
                 self.on_sample(sample);
             }
+            self.track_jitter(&span);
         }
     }
 
@@ -419,9 +483,10 @@ impl RateEstimator for FrameCc {
 
     fn state_line(&self) -> Option<String> {
         Some(format!(
-            "frame-v1 容量 {} kbps，节奏 {}‰",
+            "frame-v1 容量 {} kbps，节奏 {}‰，抖动 {} ms",
             self.capacity_bps / 1000,
-            self.pace_permille
+            self.pace_permille,
+            self.jitter_us / 1000
         ))
     }
 }
@@ -444,6 +509,19 @@ mod tests {
         recv_gap_us: u64,
         lost: Option<u32>,
     ) {
+        delayed_frame(c, id, packets, send_gap_us, recv_gap_us, lost, 5_000);
+    }
+
+    /// 同 [`frame`]，第一个包路上走 `delay_us`（路径抖动让它每帧不一样）。
+    fn delayed_frame(
+        c: &mut FrameCc,
+        id: u32,
+        packets: u32,
+        send_gap_us: u64,
+        recv_gap_us: u64,
+        lost: Option<u32>,
+        delay_us: u64,
+    ) {
         let t0 = u64::from(id) * 1_000_000;
         let mut results = Vec::new();
         for i in 0..packets {
@@ -457,7 +535,8 @@ mod tests {
             c.on_sent(sent.send_time, &sent);
             results.push(PacketResult {
                 sent,
-                recv_time: (lost != Some(i)).then(|| Time(t0 + 5_000 + u64::from(i) * recv_gap_us)),
+                recv_time: (lost != Some(i))
+                    .then(|| Time(t0 + delay_us + u64::from(i) * recv_gap_us)),
             });
         }
         let next = SentPacket {
@@ -552,6 +631,41 @@ mod tests {
         assert!(c.capacity_bps() > 5_000_000, "{}", c.capacity_bps());
         frame(&mut c, 6, 20, 20, 1920, None);
         assert_eq!(c.capacity_bps(), 5_000_000);
+    }
+
+    /// 抖动把小帧的收包跨度拉长，不能当“链路变窄”：路径抖动（相邻帧第一个包的传输时间差，RFC 3550）量出来以后，
+    /// 拉长得不超过它的 [`JITTER_TIMES`] 倍的帧不算容量样本；拉长得远超抖动的（链路真的窄）照样算。
+    #[test]
+    fn a_frame_stretched_only_by_jitter_does_not_lower_the_estimate() {
+        let mut c = FrameCc::new(Profile::STABLE, 8_000_000, 100_000, 200_000_000);
+        // 没有抖动时：5 个包 0.6 ms 发完、12 ms 收完（2.4 Mbps，远低于 8 Mbps）是容量样本
+        let mut plain = c.clone();
+        frame(&mut plain, 1, 5, 150, 3_000, None);
+        assert!(plain.capacity_bps() < 8_000_000);
+        assert_eq!(plain.jitter_us(), 0);
+        // 同样的帧有一个包没到（乱序时到达报告先报成没到）：收到的只是一部分字节，不当容量样本
+        let mut partial = c.clone();
+        frame(&mut partial, 1, 5, 150, 3_000, Some(2));
+        assert_eq!(partial.capacity_bps(), 8_000_000);
+        // 第一个包的路上时间每帧在 5 ms 和 25 ms 之间跳：抖动慢慢量到约 20 ms（平均绝对差）
+        for id in 1..=60 {
+            let delay = if id % 2 == 0 { 25_000 } else { 5_000 };
+            // 一样快地收（8 Mbps 的帧）：不改估计，只量抖动
+            delayed_frame(&mut c, id, 5, 1_200, 1_200, None, delay);
+        }
+        assert!(
+            c.jitter_us() > 19_000 && c.jitter_us() <= 20_000,
+            "{}",
+            c.jitter_us()
+        );
+        assert_eq!(c.capacity_bps(), 8_000_000);
+        // 同样那一帧（拉长 11.4 ms，抖动的 3 倍是 60 ms）：抖动解释得了，不算
+        delayed_frame(&mut c, 61, 5, 150, 3_000, None, 5_000);
+        assert_eq!(c.capacity_bps(), 8_000_000);
+        // 链路真的窄（一帧拉长 100 ms 以上，超过抖动能解释的）：照样是容量样本
+        delayed_frame(&mut c, 62, 20, 150, 6_000, None, 5_000);
+        assert!(c.capacity_bps() < 8_000_000, "{}", c.capacity_bps());
+        assert!(c.state_line().is_some_and(|l| l.contains("抖动")));
     }
 
     #[test]
