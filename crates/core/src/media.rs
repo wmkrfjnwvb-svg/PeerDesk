@@ -1683,6 +1683,12 @@ impl MediaSender {
         if let Some(report) = report {
             let results = self.history.resolve(&report);
             self.rate.on_report(now, &results, self.rtt_us);
+            // 到达报告格式里没有包串速率：起步探测的结果由估计器按到达报告测出来交回
+            while let Some((id, bps)) = self.rate.take_probe_result() {
+                if id & START_PROBE_ID_BASE != 0 {
+                    self.start_probe_result(now, bps);
+                }
+            }
         }
         self.observe(now, &feedback, ext);
         // 整帧重传（接收端一个分片都没收到这一帧）：展开成这一帧的全部数据分片，按同样的规则补发

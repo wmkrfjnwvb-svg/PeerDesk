@@ -44,6 +44,8 @@ const DROP_PERMILLE: u64 = 700;
 /// 码率（给编码器定每帧预算、给在途上限）用容量的这个比例（‰）：留出余量，链路波动时帧也能在一个帧间隔里
 /// 送完、不排队（照 NDTC：每帧目标是容量的 0.6 个帧间隔）。节奏仍按容量算。
 pub const UTIL_PERMILLE: u64 = 700;
+/// 探测组最后一个包发出后过这么久（微秒）才测：同一组的包都已发完。
+const PROBE_SETTLE_US: u64 = 30_000;
 /// 一帧的记录保留多久（微秒）：报告丢了也不会一直留着。
 const KEEP_US: u64 = 3_000_000;
 
@@ -60,6 +62,37 @@ struct Span {
     /// 收到的字节（不算第一个包：跨度从第一个包到最后一个包，中间收到的是除第一个以外的包）。
     received: u64,
     first_size: u64,
+}
+
+impl Span {
+    fn sent_at(&mut self, now: Time) {
+        self.sent = self.sent.saturating_add(1);
+        self.first_send.get_or_insert(now);
+        self.last_send = Some(now);
+    }
+
+    /// 报告里的一个包：到了（到达时刻）或者没到。
+    fn record(&mut self, recv: Option<Time>, size: u64) {
+        self.resolved = self.resolved.saturating_add(1);
+        match recv {
+            Some(at) => {
+                if self.first_recv.is_none_or(|t| at < t) {
+                    // 新的第一个包：之前算作“第一个”的那个包改算进收到的字节
+                    if self.first_recv.is_some() {
+                        self.received = self.received.saturating_add(self.first_size);
+                    }
+                    self.first_recv = Some(at);
+                    self.first_size = size;
+                } else {
+                    self.received = self.received.saturating_add(size);
+                }
+                if self.last_recv.is_none_or(|t| at > t) {
+                    self.last_recv = Some(at);
+                }
+            }
+            None => self.lost = self.lost.saturating_add(1),
+        }
+    }
 }
 
 /// 一帧测出来的结果。
@@ -84,6 +117,10 @@ pub struct FrameCc {
     /// 收到过几个容量样本：前几个权重大（第一个直接用，照 NDTC 的 max(λ, 1/个数)），起步时估计很快落到实际值。
     samples: u64,
     frames: BTreeMap<u32, Span>,
+    /// 探测组（起步、静止时的探测串）：和帧一样，一组就是一次测量。探测组号不和帧号混。
+    probes: BTreeMap<u32, Span>,
+    /// 测完的探测组：(组号, 收包速率 bps)，等发送端取走（起步探测据此判断要不要接着往上探）。
+    probe_results: Vec<(u32, u64)>,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
@@ -103,6 +140,8 @@ impl FrameCc {
             low_once: false,
             samples: 0,
             frames: BTreeMap::new(),
+            probes: BTreeMap::new(),
+            probe_results: Vec::new(),
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             rng: 0x9E37_79B9_7F4A_7C15,
@@ -227,6 +266,17 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_sent(&mut self, now: Time, packet: &SentPacket) {
+        if let PacketKind::Probe(id) = packet.kind {
+            self.probes.entry(id).or_default().sent_at(now);
+            while let Some((&old, s)) = self.probes.first_key_value() {
+                if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
+                    self.probes.remove(&old);
+                } else {
+                    break;
+                }
+            }
+            return;
+        }
         let (PacketKind::Media, Some(frame)) = (packet.kind, packet.frame) else {
             return;
         };
@@ -234,10 +284,7 @@ impl RateEstimator for FrameCc {
             self.newest_frame = Some(frame);
             self.next_pace();
         }
-        let span = self.frames.entry(frame).or_default();
-        span.sent = span.sent.saturating_add(1);
-        span.first_send.get_or_insert(now);
-        span.last_send = Some(now);
+        self.frames.entry(frame).or_default().sent_at(now);
         // 太旧的记录丢掉（报告丢了的那几帧）
         while let Some((&old, s)) = self.frames.first_key_value() {
             if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
@@ -248,47 +295,68 @@ impl RateEstimator for FrameCc {
         }
     }
 
-    fn on_report(&mut self, _now: Time, packets: &[PacketResult], _rtt_us: u64) {
+    fn on_report(&mut self, now: Time, packets: &[PacketResult], _rtt_us: u64) {
         let mut done = Vec::new();
         for p in packets {
-            let (PacketKind::Media, Some(frame)) = (p.sent.kind, p.sent.frame) else {
-                continue;
-            };
-            let Some(span) = self.frames.get_mut(&frame) else {
-                continue;
-            };
-            span.resolved = span.resolved.saturating_add(1);
             let size = u64::from(p.sent.size);
-            match p.recv_time {
-                Some(at) => {
-                    if span.first_recv.is_none_or(|t| at < t) {
-                        // 新的第一个包：之前算作“第一个”的那个包改算进收到的字节
-                        if span.first_recv.is_some() {
-                            span.received = span.received.saturating_add(span.first_size);
-                        }
-                        span.first_recv = Some(at);
-                        span.first_size = size;
-                    } else {
-                        span.received = span.received.saturating_add(size);
-                    }
-                    if span.last_recv.is_none_or(|t| at > t) {
-                        span.last_recv = Some(at);
+            match (p.sent.kind, p.sent.frame) {
+                (PacketKind::Probe(id), _) => {
+                    if let Some(span) = self.probes.get_mut(&id) {
+                        span.record(p.recv_time, size);
                     }
                 }
-                None => span.lost = span.lost.saturating_add(1),
-            }
-            // 这一帧的包都对上了，而且之后的帧已经开始发（这一帧不会再有包）：测完
-            if span.resolved >= span.sent && self.newest_frame.is_some_and(|n| n > frame) {
-                done.push(frame);
-            }
-        }
-        for frame in done {
-            if let Some(span) = self.frames.remove(&frame) {
-                if let Some(sample) = self.measure(&span) {
-                    self.on_sample(sample);
+                (PacketKind::Media, Some(frame)) => {
+                    let Some(span) = self.frames.get_mut(&frame) else {
+                        continue;
+                    };
+                    span.record(p.recv_time, size);
+                    // 这一帧的包都对上了，而且之后的帧已经开始发（这一帧不会再有包）：测完
+                    if span.resolved >= span.sent && self.newest_frame.is_some_and(|n| n > frame) {
+                        done.push(frame);
+                    }
                 }
+                (PacketKind::Media | PacketKind::Retransmit, _) => {}
             }
         }
+        let mut spans: Vec<Span> = done
+            .into_iter()
+            .filter_map(|frame| self.frames.remove(&frame))
+            .collect();
+        // 探测组：包都对上了、最后一个包发出去已经 [`PROBE_SETTLE_US`]（这一组不会再有包）就测完
+        let finished: Vec<u32> = self
+            .probes
+            .iter()
+            .filter(|(_, s)| {
+                s.resolved >= s.sent && s.last_send.is_some_and(|t| now.since(t) >= PROBE_SETTLE_US)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in finished {
+            if let Some(span) = self.probes.remove(&id) {
+                if let Some(recv) = span.last_recv.zip(span.first_recv).map(|(l, f)| l.since(f)) {
+                    if recv > 0 && span.received > 0 {
+                        self.probe_results
+                            .push((id, span.received.saturating_mul(8_000_000) / recv));
+                    }
+                }
+                spans.push(span);
+            }
+        }
+        for span in spans {
+            if let Some(sample) = self.measure(&span) {
+                self.on_sample(sample);
+            }
+        }
+    }
+
+    fn take_probe_result(&mut self) -> Option<(u32, u64)> {
+        self.probe_results.pop()
+    }
+
+    fn wants_idle_probe(&self) -> bool {
+        // 起步探测、静止时的探测串都要：起步时估计还小、帧也小，测不出链路多宽；静止时没有帧，链路变了不知道。
+        // 结果不靠接收端算的包串速率（到达报告格式里没有），按到达报告自己测（见 `probes`）。
+        true
     }
 
     fn pacing_bps(&self) -> Option<u64> {
@@ -433,6 +501,33 @@ mod tests {
             seen.insert(p * 1000 / c.capacity_bps());
         }
         assert!(seen.len() > 5, "节奏倍数逐帧变化：{seen:?}");
+    }
+
+    #[test]
+    fn a_probe_train_is_measured_like_a_frame_and_reported() {
+        let mut c = cc();
+        let mut results = Vec::new();
+        for i in 0..20u32 {
+            let sent = SentPacket {
+                seq: 50_000 + i,
+                send_time: Time(u64::from(i) * 20),
+                size: 1200,
+                kind: PacketKind::Probe(7),
+                frame: None,
+            };
+            c.on_sent(sent.send_time, &sent);
+            results.push(PacketResult {
+                sent,
+                recv_time: Some(Time(5_000 + u64::from(i) * 480)),
+            });
+        }
+        // 最后一个包刚发出：这一组可能还没发完，先不测
+        c.on_report(Time(1_000), &results[..10], 20_000);
+        assert_eq!(c.take_probe_result(), None);
+        c.on_report(Time(100_000), &results[10..], 20_000);
+        assert_eq!(c.take_probe_result(), Some((7, 20_000_000)));
+        assert_eq!(c.capacity_bps(), 20_000_000, "收得比估计快：链路至少这么宽");
+        assert!(c.wants_idle_probe());
     }
 
     #[test]

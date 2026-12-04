@@ -721,6 +721,12 @@ pub trait RateEstimator: Send + std::fmt::Debug {
         false
     }
 
+    /// 取走一个按到达报告测出来的探测组结果 `(组号, 收包速率 bps)`（反馈里没有包串速率时，
+    /// 起步探测靠它判断要不要接着往上探）。
+    fn take_probe_result(&mut self) -> Option<(u32, u64)> {
+        None
+    }
+
     /// 静止时的探测测得链路容量 `capacity_bps`：按它调码率（链路在静止时变差就降下来，变好就升上去）。
     fn on_idle_probe(&mut self, _now: Time, _capacity_bps: u64) {}
 
