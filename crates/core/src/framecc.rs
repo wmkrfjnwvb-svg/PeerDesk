@@ -292,9 +292,10 @@ impl FrameCc {
     /// - 收包速率高过估计：链路比估计宽，下界样本（按收包和发送速率里小的算：接收端成批读包时到达挤在一起，
     ///   收包速率虚高）；
     /// - 收包速率明显低于估计（不到 [`DROP_PERMILLE`]），而且这一帧发得不比估计慢、收包跨度够长、
-    ///   被拉长的部分超过路径抖动能解释的（[`JITTER_TIMES`]）、包都到齐了：瓶颈在限速，容量样本。
-    ///   有包没到的帧不算：收到的只是一部分字节，跨度却是整帧的，算出来偏低；包乱序时到达报告先把晚到的包报成没到，
-    ///   一帧“丢”一半（仿真蜂窝链路：6 个包报丢 3 个，1.5 KB ÷ 16 ms 算成 0.7 Mbps，估计从 3.4 Mbps 掉到 0.7 Mbps）；
+    ///   被拉长的部分超过路径抖动能解释的（[`JITTER_TIMES`]）：瓶颈在限速，容量样本。有包没到的帧照样算：
+    ///   拥塞时队列满了丢包，到了的包按瓶颈的速率到达。试过“有包没到就不算”（为了仿真蜂窝链路乱序造成的假丢包），
+    ///   130–200 kbps 的 ms-02683 上队列溢出的帧全被跳过，估计降不下来（码率中位 198 → 342 kbps，排队丢包每场 27 → 77）；
+    ///   假丢包是量尺的毛病（真实链路按顺序交付，见 `sim::Link::cellular`），修了量尺；
     /// - 介于两者之间：抖动把跨度拉长了一点，说明不了什么，不算。
     fn measure(&self, span: &Span) -> Option<Sample> {
         let send = span.last_send?.since(span.first_send?);
@@ -317,8 +318,7 @@ impl FrameCc {
                 return None;
             }
             Some(Sample::AtLeast(rate.min(sent_rate)))
-        } else if span.lost == 0
-            && recv >= MIN_SPAN_US
+        } else if recv >= MIN_SPAN_US
             && recv.saturating_sub(send) >= self.jitter_us.saturating_mul(JITTER_TIMES)
             && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
             && sent_rate >= estimate
@@ -643,10 +643,6 @@ mod tests {
         frame(&mut plain, 1, 5, 150, 3_000, None);
         assert!(plain.capacity_bps() < 8_000_000);
         assert_eq!(plain.jitter_us(), 0);
-        // 同样的帧有一个包没到（乱序时到达报告先报成没到）：收到的只是一部分字节，不当容量样本
-        let mut partial = c.clone();
-        frame(&mut partial, 1, 5, 150, 3_000, Some(2));
-        assert_eq!(partial.capacity_bps(), 8_000_000);
         // 第一个包的路上时间每帧在 5 ms 和 25 ms 之间跳：抖动慢慢量到约 20 ms（平均绝对差）
         for id in 1..=60 {
             let delay = if id % 2 == 0 { 25_000 } else { 5_000 };

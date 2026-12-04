@@ -800,6 +800,8 @@ fn office_on_a_varying_cellular_link() {
             let link = Link {
                 delay_us: 40_000,
                 jitter_us: 15_000,
+                // 蜂窝按顺序交付（见 Link::cellular）
+                fifo_jitter: true,
                 loss_permille: 10,
                 rate_bps: Some(u64::try_from(mbps).unwrap() * 1_000_000),
                 ..Link::lan()

@@ -139,22 +139,27 @@ impl Link {
 
     /// 家用 Wi-Fi：有抖动和少量随机丢包。
     #[must_use]
+    /// 抖动不乱序（见 [`Self::fifo_jitter`]）：真实 Wi-Fi 的抖动来自信道争用和聚合，晚到的包挡住后面的包。
     pub const fn wifi() -> Self {
         Self {
             delay_us: 3_000,
             jitter_us: 8_000,
+            fifo_jitter: true,
             loss_permille: 10,
             rate_bps: Some(50_000_000),
             ..Self::ideal()
         }
     }
 
-    /// 蜂窝网络：延迟较大、带宽有限。
+    /// 蜂窝网络：延迟较大、带宽有限。抖动不乱序（见 [`Self::fifo_jitter`]）：LTE 的 RLC（3GPP TS 36.322）、
+    /// 5G NR 的 PDCP（TS 38.323，重排序定时器）都按顺序交给上层，HARQ 重传晚到的包挡住它后面的包，一阵一阵地晚到。
+    /// 以前按每个包各抖各的（会乱序），接收端把晚到的包报成丢了，估计器被假丢包拉低（e2e office-cellular 冻结 1.2 秒）。
     #[must_use]
     pub const fn cellular() -> Self {
         Self {
             delay_us: 40_000,
             jitter_us: 20_000,
+            fifo_jitter: true,
             loss_permille: 20,
             rate_bps: Some(8_000_000),
             ..Self::ideal()
