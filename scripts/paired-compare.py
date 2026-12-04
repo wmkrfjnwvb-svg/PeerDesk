@@ -24,14 +24,20 @@ METRICS = [
     ("keyframes", True, "关键帧"),
     ("retransmitted", True, "重传分片"),
     ("sent_bytes", None, "发出字节"),
-    ("sharp_total_ms", True, "停下后变清晰合计 ms"),
+    # 停下后变清晰：数“变清晰了的停下阶段”和“0.5 秒内变清晰的”，越多越好。不用“用时合计”：没变清晰的阶段是 "-"，
+    # 合计里不算，变清晰次数越多的版本合计反而越大（2026-12-04 frame-v1 对比 classic-v1 时这个量尺把好的判成了差的）
+    ("shown_psnr_p10_mean", False, "内容在变时显示画面 PSNR p10 均值 dB"),
+    ("shown_psnr_p10_min", False, "内容在变时显示画面 PSNR p10 最差阶段 dB"),
+    ("blurry_ms", True, "内容在变时发糊合计 ms"),
+    ("sharp_count", False, "停下后变清晰的阶段数"),
+    ("sharp_fast_count", False, "停下后 0.5 秒内变清晰的阶段数"),
 ]
 
 
 def num(row, col):
-    if col == "sharp_total_ms":
-        parts = [p for p in row.get("sharp_ms", "").split(";") if p not in ("", "-")]
-        return float(sum(float(p) for p in parts))
+    if col in ("sharp_count", "sharp_fast_count"):
+        parts = [float(p) for p in row.get("sharp_ms", "").split(";") if p not in ("", "-")]
+        return float(len(parts) if col == "sharp_count" else sum(1 for p in parts if p <= 500))
     v = row.get(col, "")
     return float(v) if v not in ("", "-") else float("nan")
 

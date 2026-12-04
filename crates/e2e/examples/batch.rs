@@ -104,6 +104,10 @@ fn header() -> String {
             "picture_latency_p50_ms",
             "picture_latency_p95_ms",
             "stalls",
+            // 清晰度（内容在变时显示出来的画面）：各阶段逐帧 PSNR 的 10% 分位取最差的、取平均（dB），发糊时间合计（毫秒）
+            "shown_psnr_p10_min",
+            "shown_psnr_p10_mean",
+            "blurry_ms",
             "error",
         ]
         .map(str::to_owned),
@@ -172,6 +176,28 @@ fn row(world: &World, o: &Outcome, wall_ms: f64, source: &str) -> String {
         sorted
             .get(i)
             .map_or("-".to_owned(), |w| format!("{:.1}", *w as f64 / 1000.0))
+    };
+    let p10: Vec<f64> = o
+        .phases
+        .iter()
+        .map(|p| p.shown_psnr_p10)
+        .filter(|v| v.is_finite())
+        .collect();
+    let clarity = if p10.is_empty() {
+        ("-".to_owned(), "-".to_owned(), "-".to_owned())
+    } else {
+        (
+            format!("{:.2}", p10.iter().copied().fold(f64::INFINITY, f64::min)),
+            format!("{:.2}", p10.iter().sum::<f64>() / p10.len() as f64),
+            format!(
+                "{:.0}",
+                o.phases
+                    .iter()
+                    .map(|p| p.blurry_ms)
+                    .filter(|v| v.is_finite())
+                    .sum::<f64>()
+            ),
+        )
     };
     let sharp: Vec<String> = o
         .phases
@@ -254,6 +280,9 @@ fn row(world: &World, o: &Outcome, wall_ms: f64, source: &str) -> String {
         latency(50),
         latency(95),
         stalls.to_string(),
+        clarity.0,
+        clarity.1,
+        clarity.2,
         String::new(),
     ]);
     cols.join(",")
