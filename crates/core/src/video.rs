@@ -11,6 +11,7 @@ use crate::codec;
 use crate::error::Error;
 use crate::frame::{ContentDesc, Frame, Picture};
 use crate::screen::Screen;
+use crate::time::Time;
 use crate::wire::{Reader, Writer};
 
 /// 帧头长度。
@@ -115,6 +116,19 @@ pub struct EncodedFrame {
     pub qp: Option<u8>,
 }
 
+/// 发送端交来一帧之前告诉编码器的节奏（[`VideoEncoder::set_pace`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pace {
+    /// 这一帧开始编的时刻。编码器按它算画面停了多久（停多久开始补清晰、停过之后第一帧变化怎么估计），
+    /// 不按交来的帧数：发送端降帧率时帧来得稀，按帧数会把“停了 200 ms”算成 600 ms。
+    pub at: Time,
+    /// 编码器的码率（bit/s，纠错、余量、排队的折扣已经扣过）：硬件编码器的码控、大帧时限用它。每帧的预算
+    /// （[`VideoEncoder::encode`] 的 `budget`）按实际帧间隔给，不能再乘帧率上限换算成码率。
+    pub rate_bps: u64,
+    /// 链路的码率（bit/s，码率控制给的，没扣余量）：一帧占链路多久按它算（补清晰一帧最多占链路多久）。
+    pub link_bps: u64,
+}
+
 /// 视频编码器。
 pub trait VideoEncoder: Send {
     /// 编码格式。
@@ -186,10 +200,8 @@ pub trait VideoEncoder: Send {
     /// 照 TCP 拥塞窗口验证（RFC 2861、Linux `tcp_slow_start_after_idle`）：闲置后不信闲置前的窗口。
     fn set_rate_stale(&mut self, _stale: bool) {}
 
-    /// 发送端给的码率（bit/s，纠错、余量、排队的折扣已经扣过）。编码器换算码率（硬件编码器的码控、大帧时限）用它：
-    /// 每帧的预算（[`Self::encode`] 的 `budget`）按实际帧间隔给（见 [`crate::media::MediaSender`]），
-    /// 不能再乘帧率上限换算成码率。不用码率的编码器忽略。
-    fn set_rate_bps(&mut self, _bps: u64) {}
+    /// 发送端交来下一帧之前给的节奏信息（见 [`Pace`]）。不用的编码器忽略。
+    fn set_pace(&mut self, _pace: Pace) {}
 
     /// 现在用的编码器（“详情”面板、日志用）。
     fn backend(&self) -> String {

@@ -42,15 +42,21 @@ use peerdesk_core::frame::{ContentDesc, Frame, GpuFrame, GpuHandle, LumaDesc, Nv
 use peerdesk_core::policy::ContentPolicy;
 use peerdesk_core::scale::encode_size;
 use peerdesk_core::screen::Screen;
+use peerdesk_core::time::Time;
 #[cfg(feature = "soft")]
 use peerdesk_core::video::VideoDecoder;
-use peerdesk_core::video::{Codec, EncodeTiming, EncodedFrame, FrameHeader, VideoEncoder};
+use peerdesk_core::video::{Codec, EncodeTiming, EncodedFrame, FrameHeader, Pace, VideoEncoder};
 
 /// 硬件编码器按原来的规则补清晰时（没标 [`HardwareEncoder::own_rate_control_needs_help`] 的，例如 VideoToolbox、VA-API），
 /// 画面停下后最多再编几帧来补清晰。标了的按码流里的 QP 判断收敛（见 [`converge`]）；软件编码补到最小 QP（见 [`qp`]）。
 pub const REFINE_FRAMES: u8 = 12;
 /// 补清晰的一帧小于这么多字节，说明已经补不出什么了，提前停下（硬件编码器按原来的规则补时）。
 const REFINE_DONE_BYTES: usize = 64;
+/// 画面停了这么久（微秒）才开始补清晰：确认真的停了，免得打字的间隙也去补。
+const REFINE_AFTER_US: u64 = 200_000;
+/// 补清晰一帧最多占链路多久（微秒，按链路码率 [`Pace::link_bps`] 算，见 [`qp::QpControl::set_refine_step`]）：
+/// 补清晰的帧排在前面时，画面一动，新帧最多晚这么久。
+const REFINE_STEP_US: u64 = 200_000;
 /// 逐帧给 QP 的硬件编码器：码流里读到的片 QP 和我们要的差这么多以内算照办了（有的编码器给 I、P 帧各加一点偏移）。
 const HW_QP_TOLERANCE: u8 = 3;
 /// 连续这么多帧对不上，就认为它不认逐帧 QP。
@@ -722,8 +728,12 @@ pub struct H264Encoder {
     bps: u64,
     force_key: bool,
     refine_left: u8,
-    /// 画面连续没变的帧数：够了 [`Self::refine_after`] 才开始补清晰。
+    /// 画面连续没变的帧数：发送端没给时间时（见 [`Self::stopped`]）够了 [`Self::refine_after`] 才开始补清晰。
     still: u32,
+    /// 当前这一帧开始编的时刻（发送端给的，见 [`Pace::at`]）。
+    frame_at: Option<Time>,
+    /// 画面上一次变（或编关键帧）的时刻：停了多久按它算（见 [`Self::stopped`]）。
+    changed_at: Option<Time>,
     /// 转换好的 Y、U、V 平面，每帧复用。
     planes: (Vec<u8>, Vec<u8>, Vec<u8>),
     /// 硬件编码器（打开了就优先用）。
@@ -801,8 +811,10 @@ pub struct H264Encoder {
     big_frame_us: u64,
     /// 码率估计过期了（发送端判断，见 `VideoEncoder::set_rate_stale`）：大帧不按时限放宽，最多一帧的预算。
     rate_stale: bool,
-    /// 发送端给的码率（bit/s，见 [`VideoEncoder::set_rate_bps`]）；没给过时按每帧预算 × 帧率换算（见 [`Self::encode_bps`]）。
+    /// 发送端给的码率（bit/s，见 [`Pace::rate_bps`]）；没给过时按每帧预算 × 帧率换算（见 [`Self::encode_bps`]）。
     rate_bps: Option<u64>,
+    /// 发送端给的链路码率（bit/s，见 [`Pace::link_bps`]）：补清晰一帧最多补多少按它算（见 [`Self::refine_step`]）。
+    link_bps: Option<u64>,
     /// 估计画面变了多少（变化面积，见 [`content`]）。
     area: content::AreaSampler,
 }
@@ -863,6 +875,8 @@ impl H264Encoder {
             force_key: false,
             refine_left: 0,
             still: 0,
+            frame_at: None,
+            changed_at: None,
             planes: (Vec::new(), Vec::new(), Vec::new()),
             hw: None,
             hw_off: false,
@@ -902,6 +916,7 @@ impl H264Encoder {
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
             rate_bps: None,
+            link_bps: None,
             area: content::AreaSampler::new(),
         }
     }
@@ -1220,11 +1235,12 @@ impl H264Encoder {
         };
         let cap = self.wide_cap(bps);
         self.qp.set_cap(cap);
+        self.qp.set_refine_step(self.refine_step());
         let qp = self
             .qp
-            .next(kind, target, key_allowed, pixels, None)
+            .next(kind, target, key_allowed, pixels, None, None)
             .max(floor);
-        if kind == qp::Kind::Refine && self.qp.qp().is_some_and(|now| qp >= now) {
+        if kind == qp::Kind::Refine && self.qp.top().is_some_and(|now| qp >= now) {
             self.refine_left = 0;
             return None;
         }
@@ -1346,11 +1362,16 @@ impl H264Encoder {
                     Hw::Frame(..) | Hw::Pending | Hw::Off => None,
                 });
             }
-            if self.refine_left == 0 || self.still < self.refine_after() {
+            if self.refine_left == 0 || !self.stopped() {
                 return Ok(None);
             }
         } else {
+            // 停过一阵之后的第一帧变化：不按停下前最后一帧变化推 QP（见 qp::QpControl::on_still）
+            if changed && self.stopped() {
+                self.qp.on_still();
+            }
             self.still = 0;
+            self.changed_at = self.frame_at;
         }
         self.timing.width = size.0;
         self.timing.height = size.1;
@@ -1483,14 +1504,23 @@ impl H264Encoder {
         };
         let cap = self.wide_cap(self.bps);
         self.qp.set_cap(cap);
+        self.qp.set_refine_step(self.refine_step());
+        // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
+        let moved = area.is_some().then(|| self.area.changed());
         let qp = self.coarse_qp.take().unwrap_or_else(|| {
-            self.qp
-                .next(kind, target, key_allowed, pixels, area.map(|a| a.by_detail))
+            self.qp.next(
+                kind,
+                target,
+                key_allowed,
+                pixels,
+                area.map(|a| a.by_detail),
+                moved,
+            )
         });
         let qp = self.qp.capped(kind, qp);
         // 补清晰补不动了（降一步的量链路一次装不下，见 qp::REFINE_STEP_KEY_TIMES）：这个码率下就算补完，
         // 不再编（否则画面不动也一直按同一个 QP 编空帧）。画面再变时重新开始补。
-        if kind == qp::Kind::Refine && !fresh && self.qp.qp().is_some_and(|now| qp >= now) {
+        if kind == qp::Kind::Refine && !fresh && self.qp.top().is_some_and(|now| qp >= now) {
             self.refine_left = 0;
             return Ok(None);
         }
@@ -1531,11 +1561,21 @@ impl H264Encoder {
             micros_since(encoding)
         };
         let kind = if key { qp::Kind::Key } else { kind };
+        // 这一帧编了画面的哪些地方（更新 QP 表）：关键帧整幅，变化帧按抽样点，补清晰的帧画面没变；没抽样时不知道
+        let coded = match (kind, area) {
+            (qp::Kind::Key, _) => qp::Coded::Whole(self.area.detail()),
+            (qp::Kind::Change, Some(_)) => {
+                qp::Coded::Changed(self.area.changed(), self.area.detail())
+            }
+            (qp::Kind::Refine, _) => qp::Coded::Unchanged,
+            (qp::Kind::Change, None) => qp::Coded::Unknown,
+        };
         self.qp.on_frame(
             kind,
             u64::try_from(data.len()).unwrap_or(u64::MAX),
             qp,
             pixels,
+            coded,
         );
         self.soft_converged = Some(self.qp.converged());
         Ok(Some(self.finish(
@@ -1550,7 +1590,7 @@ impl H264Encoder {
 
     /// 画面没变时取硬件攒着的帧；停了一阵还取不到，让编码器交出来。
     fn poll_hardware(&mut self) -> Hw {
-        let idle = self.still >= self.refine_after();
+        let idle = self.stopped();
         let Some(enc) = self.hw.as_mut() else {
             return Hw::Off;
         };
@@ -1656,11 +1696,13 @@ impl H264Encoder {
         pixels: u64,
         got: Option<u8>,
     ) {
+        // 硬件路径不抽样：不知道编了哪些地方，按整幅画面估计
         self.qp.on_frame(
             kind,
             u64::try_from(bytes).unwrap_or(u64::MAX),
             asked,
             pixels,
+            qp::Coded::Unknown,
         );
         let floor = self
             .hw
@@ -1767,9 +1809,27 @@ impl H264Encoder {
         left
     }
 
-    /// 画面停下多少帧之后开始补清晰（约 200 ms）。
+    /// 画面停下多少帧之后开始补清晰（约 [`REFINE_AFTER_US`]，按编码器的帧率；发送端没给时间时用）。
     const fn refine_after(&self) -> u32 {
         self.fps / 5
+    }
+
+    /// 画面停够了没有（够了才补清晰，再变时算“停过之后的第一帧变化”）。发送端给了时间（[`Pace::at`]）就按
+    /// 停了多久算：发送端降帧率时帧来得稀，按帧数（编码器的帧率固定）会把 200 ms 算成 600 ms，补清晰晚开始。
+    /// 没给时间（直接用编码器的测试、工具）按停了几帧。
+    fn stopped(&self) -> bool {
+        match (self.frame_at, self.changed_at) {
+            (Some(now), Some(changed)) => now.since(changed) >= REFINE_AFTER_US,
+            (Some(_) | None, None) | (None, Some(_)) => self.still >= self.refine_after(),
+        }
+    }
+
+    /// 补清晰一帧最多补多少字节：链路 [`REFINE_STEP_US`] 传得完的量（按链路码率，不按扣过余量的编码码率）。
+    /// 发送端没给链路码率、或者不限大帧时（`big_frame_us` 为 0）为 `None`，按大帧时限（见 qp::REFINE_STEP_KEY_TIMES）。
+    fn refine_step(&self) -> Option<u64> {
+        self.link_bps
+            .filter(|_| self.big_frame_us != 0)
+            .map(|bps| bps.saturating_mul(REFINE_STEP_US) / 8_000_000)
     }
 
     /// 把这一帧交给软件后端，按 `qp` 编；`keyframe` 要关键帧。`described` 为 `None` 时交 `planes` 里转好的平面，
@@ -1813,7 +1873,7 @@ impl H264Encoder {
         }
     }
 
-    /// 编码用的码率：发送端给了（[`VideoEncoder::set_rate_bps`]）就用它；没给过时（直接用编码器的测试、工具）
+    /// 编码用的码率：发送端给了（[`Pace::rate_bps`]）就用它；没给过时（直接用编码器的测试、工具）
     /// 按每帧预算 × 帧率换算。发送端的每帧预算按实际帧间隔给，帧来得稀时比“码率 ÷ 帧率”大，不能再乘帧率。
     fn encode_bps(&self, budget: usize) -> u64 {
         self.rate_bps
@@ -1935,8 +1995,10 @@ impl VideoEncoder for H264Encoder {
         self.rate_stale = stale;
     }
 
-    fn set_rate_bps(&mut self, bps: u64) {
-        self.rate_bps = Some(bps);
+    fn set_pace(&mut self, pace: Pace) {
+        self.rate_bps = Some(pace.rate_bps);
+        self.link_bps = Some(pace.link_bps);
+        self.frame_at = Some(pace.at);
     }
 }
 
@@ -2045,12 +2107,37 @@ mod tests {
     fn the_encoding_rate_comes_from_the_sender_not_from_the_budget() {
         let mut e = H264Encoder::new(30);
         assert_eq!(e.encode_bps(10_000), 10_000 * 8 * 30);
-        e.set_rate_bps(1_500_000);
+        assert_eq!(e.refine_step(), None);
+        let pace = |rate_bps, link_bps| Pace {
+            at: Time(0),
+            rate_bps,
+            link_bps,
+        };
+        e.set_pace(pace(1_500_000, 2_000_000));
         assert_eq!(e.encode_bps(10_000), 1_500_000);
         assert_eq!(e.encode_bps(100_000), 1_500_000);
+        // 补清晰单步按链路码率：2 Mbps 的 200 ms
+        assert_eq!(e.refine_step(), Some(50_000));
+        e.big_frame_us = 0;
+        assert_eq!(e.refine_step(), None, "不限大帧时也不限补清晰");
         // 仍然限在编码器的上下限里
-        e.set_rate_bps(1);
+        e.set_pace(pace(1, 1));
         assert_eq!(e.encode_bps(10_000), MIN_BPS);
+    }
+
+    /// 停了多久：发送端给了时间就按时间（发送端降到 10 帧时 2 帧就是 200 ms），没给时按帧数。
+    #[test]
+    fn the_picture_counts_as_stopped_by_time_when_the_sender_gives_it() {
+        let mut e = H264Encoder::new(30);
+        assert!(!e.stopped());
+        e.still = e.refine_after();
+        assert!(e.stopped(), "没给时间：按帧数");
+        e.still = 2;
+        e.changed_at = Some(Time(1_000_000));
+        e.frame_at = Some(Time(1_000_000 + REFINE_AFTER_US - 1));
+        assert!(!e.stopped());
+        e.frame_at = Some(Time(1_000_000 + REFINE_AFTER_US));
+        assert!(e.stopped(), "给了时间：按停了多久，不管帧数");
     }
 
     #[test]
@@ -3194,6 +3281,8 @@ mod tests {
 
     /// 搬到后端接口（整体重新设计 C1）前后，软件编码逐字节不变。基准是在搬迁之前的提交（dev 2513645）上
     /// 用同一段 [`software_script`] 录的：每一帧是否出帧、是否关键帧、字节数、码流的哈希。
+    /// 2026-12-04 有意改了 QP（QP 表，见 [`qp::QpMap`]：补清晰和变化帧里静止部分的代价按各处实际的 QP 估计），
+    /// 第 31–32、38–42、58–59 帧不同，重录。
     /// 只在 Linux x86_64 上比：openh264 在别的系统、别的指令集上不保证每个字节都一样，那里只检查跑得通。
     #[test]
     fn software_encoding_is_byte_identical_to_before_the_backend_interface() {
@@ -3237,18 +3326,18 @@ mod tests {
                 (false, false, 0, 0),
                 (true, true, 28622, 14855844185393296398),
                 (true, true, 1730, 8188028110477398655),
-                (true, true, 2442, 9569077134605663632),
-                (true, false, 3879, 2594102178545637662),
+                (true, true, 5559, 12542659087682250570),
+                (true, false, 2007, 2908745114908326196),
                 (false, false, 0, 0),
                 (false, false, 0, 0),
                 (false, false, 0, 0),
                 (false, false, 0, 0),
                 (false, false, 0, 0),
-                (true, false, 14623, 8189313834945198341),
-                (true, false, 14839, 11486710695334218289),
-                (true, false, 13989, 18086222159814628434),
-                (true, false, 12649, 12899486267850091652),
-                (true, false, 25497, 14568573672304195533),
+                (true, false, 14010, 3346179922187040110),
+                (true, false, 12980, 7917109570577908819),
+                (true, false, 11859, 5381001490703594939),
+                (true, false, 10243, 7337941515506967568),
+                (true, false, 8922, 14918235586541207904),
                 (true, true, 1384, 13416966219816767039),
                 (true, false, 10580, 14652061378435444301),
                 (true, true, 10175, 14646049696086142616),
@@ -3264,8 +3353,8 @@ mod tests {
                 (true, false, 78, 9882511896813594477),
                 (true, false, 123, 17342484993396303408),
                 (true, true, 10556, 10426616145667090634),
-                (true, false, 40928, 8284539310635470557),
-                (true, false, 18, 16216706742597887763),
+                (true, false, 48806, 1850473987577036423),
+                (true, false, 19, 7887879680790525847),
                 (true, true, 3254, 2722084851986203129),
                 (true, false, 18, 12542253289644810899),
                 (false, false, 0, 0),

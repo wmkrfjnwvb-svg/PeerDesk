@@ -252,6 +252,7 @@ mod tests {
             view: None,
             rate_stale: false,
             rate_bps: 4_800_000,
+            link_bps: 6_000_000,
             started: Time::ZERO,
             interval_us: 16_666,
         }

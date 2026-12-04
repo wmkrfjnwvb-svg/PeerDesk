@@ -30,7 +30,7 @@ use crate::transport::{
     fragment, parity_for, rs_parity_for, Fec, Reassembler, VideoPacket, PROGRESS, RS_PARITY_PREFIX,
     WHOLE_FRAME,
 };
-use crate::video::{Codec, EncodedFrame, FrameHeader, VideoDecoder, VideoEncoder};
+use crate::video::{Codec, EncodedFrame, FrameHeader, Pace, VideoDecoder, VideoEncoder};
 use crate::wire::{Reader, Writer};
 
 pub use crate::desktop_sim::FLAG_PARITY;
@@ -421,8 +421,10 @@ pub struct FrameJob {
     pub view: Option<(u16, u16)>,
     /// 码率估计过期了（见 [`VideoEncoder::set_rate_stale`]）。
     pub rate_stale: bool,
-    /// 交给编码器的码率（bit/s，见 [`VideoEncoder::set_rate_bps`]）。
+    /// 交给编码器的码率（bit/s，见 [`Pace::rate_bps`]）。
     pub rate_bps: u64,
+    /// 链路的码率（bit/s，见 [`Pace::link_bps`]）。
+    pub link_bps: u64,
     /// 这一帧开始编的时刻，和预算按多长的帧间隔摊的码率（微秒，见 [`MediaSender::frame_interval`]）。
     /// 这一帧真的发出去时（[`MediaSender::finish_frame`]）记下来，作为下一帧算间隔的起点。
     pub started: Time,
@@ -453,7 +455,11 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_scale(job.scale_permille);
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
-    encoder.set_rate_bps(job.rate_bps);
+    encoder.set_pace(Pace {
+        at: job.started,
+        rate_bps: job.rate_bps,
+        link_bps: job.link_bps,
+    });
 }
 
 /// 静止时的探测（见 [`MediaSender::set_idle_probe`]）：停下多久之后第一次探（微秒），之后间隔翻倍，最长这么久。
@@ -1327,6 +1333,7 @@ impl MediaSender {
             view: self.view,
             rate_stale: self.rate_stale(now),
             rate_bps: self.encoder_bps(),
+            link_bps: self.rate.rate_bps(),
             started: now,
             interval_us,
         }

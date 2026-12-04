@@ -49,6 +49,10 @@ pub struct AreaSampler {
     /// 上一次编的画面的抽样（每 [`SAMPLE_STEP`] 像素取一个）。
     samples: Vec<u32>,
     sampled: (u16, u16),
+    /// 上一次 [`Self::observe`] 时每个抽样点变了没有（尺寸变了时全是变了）。
+    changed: Vec<bool>,
+    /// 上一次 [`Self::observe`] 时每个抽样点的细节量。
+    detail: Vec<u32>,
 }
 
 impl AreaSampler {
@@ -58,7 +62,21 @@ impl AreaSampler {
         Self {
             samples: Vec::new(),
             sampled: (0, 0),
+            changed: Vec::new(),
+            detail: Vec::new(),
         }
+    }
+
+    /// 上一次 [`Self::observe`] 时每个抽样点变了没有（和 [`Self::detail`] 一一对应）。
+    #[must_use]
+    pub fn changed(&self) -> &[bool] {
+        &self.changed
+    }
+
+    /// 上一次 [`Self::observe`] 时每个抽样点的细节量。
+    #[must_use]
+    pub fn detail(&self) -> &[u32] {
+        &self.detail
     }
 
     /// 画面和上一次 `observe` 的相比变了多少；尺寸变了算全变。顺便记下这一次的抽样。
@@ -74,13 +92,16 @@ impl AreaSampler {
     /// 和 [`Self::observe`] 一样，交来的是已经抽好的点（[`AreaSample::of`] 的结果）。全模型仿真没有像素，
     /// 从内容描述里拿抽样走这里；和拿同一幅画面的像素走 `observe` 结果相同。
     pub fn observe_sample(&mut self, size: (u16, u16), pixels: &[u32], detail: &[u32]) -> Area {
-        let changed = if size == self.sampled && pixels.len() == self.samples.len() {
+        self.changed.clear();
+        let area = if size == self.sampled && pixels.len() == self.samples.len() {
+            self.changed
+                .extend(pixels.iter().zip(&self.samples).map(|(a, b)| a != b));
             let total: u64 = detail.iter().map(|d| u64::from(*d)).sum();
-            let (count, weight) = pixels
+            let (count, weight) = self
+                .changed
                 .iter()
-                .zip(&self.samples)
                 .zip(detail)
-                .filter(|((a, b), _)| a != b)
+                .filter(|(c, _)| **c)
                 .fold((0u64, 0u64), |(c, w), (_, d)| {
                     (c.saturating_add(1), w.saturating_add(u64::from(*d)))
                 });
@@ -90,12 +111,15 @@ impl AreaSampler {
                 by_detail: weight.saturating_mul(1000) / total.max(1),
             }
         } else {
+            self.changed.resize(pixels.len(), true);
             Area::FULL
         };
         self.samples.clear();
         self.samples.extend_from_slice(pixels);
+        self.detail.clear();
+        self.detail.extend_from_slice(detail);
         self.sampled = size;
-        changed
+        area
     }
 }
 
@@ -352,6 +376,17 @@ mod tests {
         let a = s.observe(&striped);
         assert!(a.by_points > 0 && a.by_points < 1000, "{a:?}");
         assert!(a.by_detail >= a.by_points, "{a:?}");
+        // 哪些点变了、每个点的细节量：和面积一致（左半边的点变了，右半边没变）
+        let changed = s.changed();
+        assert_eq!(changed.len(), s.detail().len());
+        let count = changed.iter().filter(|c| **c).count();
+        assert_eq!(
+            u64::try_from(count * 1000 / changed.len()).unwrap(),
+            a.by_points
+        );
+        // 尺寸变了：全都算变了
+        let _ = s.observe(&flat(64, 64, 0));
+        assert!(s.changed().iter().all(|c| *c));
     }
 
     #[test]
