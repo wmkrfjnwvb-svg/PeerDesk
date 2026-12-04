@@ -32,9 +32,11 @@ pub const MIN_LENGTH: u64 = 2_000;
 /// 瓶颈在限速时收包速率明显低于估计（往下走）。不能只快一点点：Wi-Fi 几毫秒的抖动会把小帧的收包跨度拉长，
 /// 快得不够多就分不出“链路更宽”，估计卡在起步值（局域网复刻 12/12 卡在 1 Mbps）。
 pub const PACE_PERMILLE: (u64, u64) = (1_250, 1_750);
-/// 收包跨度至少这么长（微秒）才能当容量样本：短于网络抖动的跨度，测出来的“慢”全是抖动（宽带上两三个包的帧
-/// 跨度不到 1 ms，抖动几毫秒就“测得”几百 kbps）。窄带上两个包的跨度就有几十毫秒，照样测得到：门槛随链路自己变。
-pub const MIN_SPAN_US: u64 = 4_000;
+/// 收包跨度至少这么长（微秒）的帧才算测量（两个方向都是）：短于抖动和成批读包的跨度，测出来的快慢全是噪声——
+/// 仿真里节奏器和产品一样每 2 ms 发一批、接收端成批读包，8 Mbps 的链路上三个包的小帧“测得”20–30 Mbps，
+/// 估计被顶上去再掉下来，来回大降（ms-02560 每场 8 次）。窄带上两个包的跨度就有几十毫秒，照样测得到；
+/// 宽带上靠滚动、切换这类大帧测：门槛随链路自己变。
+pub const MIN_SPAN_US: u64 = 6_000;
 /// 容量样本的平滑权重（‰）。
 const SMOOTH_PERMILLE: u64 = 300;
 /// 容量样本低于估计的这个比例（‰），连着两帧，直接降到样本（链路真的变窄了，不慢慢跟）。
@@ -166,7 +168,7 @@ impl FrameCc {
         let send = span.last_send?.since(span.first_send?);
         let recv = span.last_recv?.since(span.first_recv?);
         let length = span.received.saturating_add(span.first_size);
-        if span.sent < 2 || length < MIN_LENGTH || recv == 0 || span.received == 0 {
+        if span.sent < 2 || length < MIN_LENGTH || recv < MIN_SPAN_US || span.received == 0 {
             return None;
         }
         let rate = span.received.saturating_mul(1_000_000) / recv;
@@ -178,8 +180,7 @@ impl FrameCc {
         let estimate = self.capacity_bps / 8;
         if rate > estimate {
             Some(Sample::AtLeast(rate.min(sent_rate)))
-        } else if recv >= MIN_SPAN_US
-            && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
+        } else if rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
             && sent_rate >= estimate
         {
             Some(Sample::Capacity(rate))
@@ -389,14 +390,17 @@ mod tests {
     }
 
     #[test]
-    fn batched_arrivals_count_at_most_the_send_rate() {
+    fn batched_or_too_short_arrivals_do_not_count() {
         let mut c = cc();
-        // 发送 480 µs 一个包（20 Mbps），接收端成批读包：到达挤在 20 µs 里（看起来 480 Mbps）
+        // 发送 480 µs 一个包（20 Mbps），接收端成批读包：到达挤在 380 µs 里（看起来 480 Mbps）——跨度太短，不算
         frame(&mut c, 1, 20, 480, 20, None);
+        assert_eq!(c.capacity_bps(), 2_000_000);
+        // 跨度够长、收得比估计快：按收包和发送速率里小的算
+        frame(&mut c, 2, 20, 480, 400, None);
         assert_eq!(
             c.capacity_bps(),
             20_000_000,
-            "按发送速率算，不按挤在一起的到达"
+            "按发送速率（20 Mbps），不按收包速率（24 Mbps）"
         );
     }
 
