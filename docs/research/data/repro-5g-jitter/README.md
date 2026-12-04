@@ -1,5 +1,7 @@
 # 复现：1 ms 的逐包抖动让码率控制停在“跟踪”、停下以后从不变清晰（2026-11-29，diskagent 发现，交主会话）
 
+> 2026-12-04：下面的数是 classic-v1 的结果。classic-v1 已经删了，这四个世界文件的 `estimator` 行改成了 `frame-v1`，现在跑出来的是 frame-v1 的结果，不再是下表的数。
+
 世界文件用 `crates/e2e/examples/batch.rs` 跑（`cargo run --release -p peerdesk-e2e --example batch -- <文件>`）。
 都是 A3 总体里 `5gophers-driving-1-tmobile` 的第 1 个世界（种子 3234562970989936080），只改了 B 出口（控制端 5G）两个方向的 NR-BPDV 标准差：
 

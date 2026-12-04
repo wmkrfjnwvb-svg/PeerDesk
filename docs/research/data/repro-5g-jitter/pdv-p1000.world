@@ -9,7 +9,7 @@ codec h264
 byte_model default
 rng_layout 2
 seed 3234562970989936080
-estimator v1
+estimator frame-v1
 profile stable
 policy office
 start_bps 1000000
