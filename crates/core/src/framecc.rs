@@ -10,7 +10,7 @@
 //! - 收得和发得一样快：这条路至少有这么快——**下界样本**，只能把估计往上推。
 //! - 太小的帧（少于两个包或不到 [`MIN_LENGTH`]）不算：静止时的小包不会把估计拉低。
 //!
-//! 节奏按估计的 1.1–2 倍（逐帧抖动，见 [`RAMP_PACE_PERMILLE`]）发：比估计快一些，链路更宽时就能测出来（下界样本），
+//! 节奏按估计的 1.25–1.75 倍（逐帧抖动，见 [`PACE_PERMILLE`]）发：比估计快一些，链路更宽时就能测出来（下界样本），
 //! 估计逐帧往上走；链路没那么宽时这一帧变成容量样本，估计落到实际值。不发额外的探测包。
 //!
 //! 思路参考 IETF NDTC 草案（按帧的发送/接收跨度估计可用容量、小帧不算）和 Pudica（NSDI 2024，按帧测瓶颈），
@@ -28,18 +28,13 @@ use crate::time::Time;
 /// 小于这么多字节的帧不算测量（照 NDTC：一个包的帧没有跨度；太小的跨度全是抖动）。窄带上一帧只有一两 KB，
 /// 门槛高了就几乎测不到：仿真的 ms-02683（186–558 kbps）一场 40 秒只测到一帧，估计停在起步的 1 Mbps，冻结多了四倍。
 pub const MIN_LENGTH: u64 = 2_000;
-/// 节奏倍数的范围（‰）：每帧在这之间取一个，让发送速率有变化，链路更宽时测得出来。
-/// 上一次测量说明链路比估计宽（下界样本）时用 [`RAMP_PACE_PERMILLE`]，快一些、往上找；
-/// 说明瓶颈在限速（容量样本）时用 [`STEADY_PACE_PERMILLE`]，只比估计快一点：再快只是在瓶颈排队、
-/// 和别人的流量抢着被丢尾，帧并不会早到。
-pub const RAMP_PACE_PERMILLE: (u64, u64) = (1_250, 2_000);
-/// 见 [`RAMP_PACE_PERMILLE`]。
-pub const STEADY_PACE_PERMILLE: (u64, u64) = (1_100, 1_250);
+/// 节奏倍数的范围（‰）：每帧在这之间取一个，比估计快一些：链路更宽时收包速率就会超过估计（往上走），
+/// 瓶颈在限速时收包速率明显低于估计（往下走）。不能只快一点点：Wi-Fi 几毫秒的抖动会把小帧的收包跨度拉长，
+/// 快得不够多就分不出“链路更宽”，估计卡在起步值（局域网复刻 12/12 卡在 1 Mbps）。
+pub const PACE_PERMILLE: (u64, u64) = (1_250, 1_750);
 /// 收包跨度至少这么长（微秒）才能当容量样本：短于网络抖动的跨度，测出来的“慢”全是抖动（宽带上两三个包的帧
 /// 跨度不到 1 ms，抖动几毫秒就“测得”几百 kbps）。窄带上两个包的跨度就有几十毫秒，照样测得到：门槛随链路自己变。
 pub const MIN_SPAN_US: u64 = 4_000;
-/// 接收比发送慢多少才算瓶颈在限速（‰）：收包跨度超过发送跨度的 115%。
-const LIMITED_PERMILLE: u64 = 1_150;
 /// 容量样本的平滑权重（‰）。
 const SMOOTH_PERMILLE: u64 = 300;
 /// 容量样本低于估计的这个比例（‰），连着两帧，直接降到样本（链路真的变窄了，不慢慢跟）。
@@ -86,8 +81,6 @@ pub struct FrameCc {
     low_once: bool,
     /// 收到过几个容量样本：前几个权重大（第一个直接用，照 NDTC 的 max(λ, 1/个数)），起步时估计很快落到实际值。
     samples: u64,
-    /// 上一次测量是下界样本（链路比估计宽，节奏快一些往上找）。起步时不知道，按往上找。
-    ramping: bool,
     frames: BTreeMap<u32, Span>,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
@@ -107,9 +100,8 @@ impl FrameCc {
             capacity_bps: start_bps.clamp(min_bps, max_bps),
             low_once: false,
             samples: 0,
-            ramping: true,
             frames: BTreeMap::new(),
-            pace_permille: RAMP_PACE_PERMILLE.1,
+            pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             rng: 0x9E37_79B9_7F4A_7C15,
             notes: Vec::new(),
@@ -130,7 +122,6 @@ impl FrameCc {
                 let bps = bytes_per_s.saturating_mul(8);
                 self.capacity_bps = self.capacity_bps.max(bps);
                 self.low_once = false;
-                self.ramping = true;
             }
             Sample::Capacity(bytes_per_s) => {
                 let bps = bytes_per_s.saturating_mul(8);
@@ -145,7 +136,6 @@ impl FrameCc {
                     keep.saturating_add(bps.saturating_mul(weight)) / 1000
                 };
                 self.low_once = low;
-                self.ramping = false;
             }
         }
         self.capacity_bps = self.capacity_bps.clamp(self.min_bps, self.max_bps);
@@ -166,8 +156,13 @@ impl FrameCc {
         }
     }
 
-    /// 一帧的记录齐了：算出测量结果；太小、只有一个包、或者没收到的不算。
-    fn measure(span: &Span) -> Option<Sample> {
+    /// 一帧的记录齐了：算出测量结果；太小、只有一个包、或者没收到的不算。和当前估计比：
+    /// - 收包速率高过估计：链路比估计宽，下界样本（按收包和发送速率里小的算：接收端成批读包时到达挤在一起，
+    ///   收包速率虚高）；
+    /// - 收包速率明显低于估计（不到 [`DROP_PERMILLE`]），而且这一帧发得不比估计慢、收包跨度够长（不是抖动）：
+    ///   瓶颈在限速，容量样本；
+    /// - 介于两者之间：抖动把跨度拉长了一点，说明不了什么，不算。
+    fn measure(&self, span: &Span) -> Option<Sample> {
         let send = span.last_send?.since(span.first_send?);
         let recv = span.last_recv?.since(span.first_recv?);
         let length = span.received.saturating_add(span.first_size);
@@ -175,17 +170,21 @@ impl FrameCc {
             return None;
         }
         let rate = span.received.saturating_mul(1_000_000) / recv;
-        if recv.saturating_mul(1000) > send.saturating_mul(LIMITED_PERMILLE) {
-            (recv >= MIN_SPAN_US).then_some(Sample::Capacity(rate))
-        } else {
-            // 收得和发得一样快：链路至少有“发送速率”这么快。不用收包速率：接收端成批读包时到达时刻挤在一起，
-            // 收包跨度被压短、收包速率虚高（仿真的窄带轨迹上这样把估计顶到链路的两倍，冻结多了三倍）。
-            let sent_rate = span
-                .received
-                .saturating_mul(1_000_000)
-                .checked_div(send)
-                .unwrap_or(rate);
+        let sent_rate = span
+            .received
+            .saturating_mul(1_000_000)
+            .checked_div(send)
+            .unwrap_or(u64::MAX);
+        let estimate = self.capacity_bps / 8;
+        if rate > estimate {
             Some(Sample::AtLeast(rate.min(sent_rate)))
+        } else if recv >= MIN_SPAN_US
+            && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
+            && sent_rate >= estimate
+        {
+            Some(Sample::Capacity(rate))
+        } else {
+            None
         }
     }
 
@@ -194,11 +193,7 @@ impl FrameCc {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
-        let (lo, hi) = if self.ramping {
-            RAMP_PACE_PERMILLE
-        } else {
-            STEADY_PACE_PERMILLE
-        };
+        let (lo, hi) = PACE_PERMILLE;
         self.pace_permille = lo.saturating_add(self.rng % (hi - lo + 1));
     }
 }
@@ -288,7 +283,7 @@ impl RateEstimator for FrameCc {
         }
         for frame in done {
             if let Some(span) = self.frames.remove(&frame) {
-                if let Some(sample) = Self::measure(&span) {
+                if let Some(sample) = self.measure(&span) {
                     self.on_sample(sample);
                 }
             }
@@ -380,13 +375,16 @@ mod tests {
         frame(&mut c, 1, 20, 20, 960, None);
         // 第一个容量样本直接用（起步时估计很快落到实际值）
         assert_eq!(c.capacity_bps(), 10_000_000);
-        // 第二个（20 Mbps，权重一半）→ 15 Mbps
+        // 收得比估计快（20 Mbps）：链路至少这么宽
         frame(&mut c, 2, 20, 20, 480, None);
-        assert_eq!(c.capacity_bps(), 15_000_000);
-        // 之后明显低于估计（5 Mbps < 15 × 0.7）：第一次照常平滑（权重 1/3），连着第二次直接降到样本
-        frame(&mut c, 3, 20, 20, 1920, None);
-        assert!(c.capacity_bps() > 8_000_000, "{}", c.capacity_bps());
+        assert_eq!(c.capacity_bps(), 20_000_000);
+        // 收得只比估计慢一点（17 Mbps，抖动）：不算
+        frame(&mut c, 3, 20, 20, 565, None);
+        assert_eq!(c.capacity_bps(), 20_000_000);
+        // 之后明显低于估计（5 Mbps < 20 × 0.7）：第一次照常平滑（权重一半），连着第二次直接降到样本
         frame(&mut c, 4, 20, 20, 1920, None);
+        assert!(c.capacity_bps() > 8_000_000, "{}", c.capacity_bps());
+        frame(&mut c, 5, 20, 20, 1920, None);
         assert_eq!(c.capacity_bps(), 5_000_000);
     }
 
@@ -400,20 +398,6 @@ mod tests {
             20_000_000,
             "按发送速率算，不按挤在一起的到达"
         );
-    }
-
-    #[test]
-    fn pacing_slows_down_once_the_bottleneck_is_found() {
-        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
-        frame(&mut c, 1, 20, 20, 960, None);
-        for id in 2..=10 {
-            frame(&mut c, id, 1, 0, 0, None);
-            let p = c.pacing_bps().unwrap_or(0) * 1000 / c.capacity_bps();
-            assert!(
-                (1_100..=1_250).contains(&p),
-                "找到瓶颈以后只比估计快一点：{p}‰"
-            );
-        }
     }
 
     #[test]
@@ -441,7 +425,7 @@ mod tests {
         for id in 1..=20 {
             frame(&mut c, id, 2, 10, 10, None);
             let p = c.pacing_bps().unwrap_or(0);
-            assert!(p >= c.capacity_bps() * 5 / 4 && p <= c.capacity_bps() * 2);
+            assert!(p >= c.capacity_bps() * 5 / 4 && p <= c.capacity_bps() * 7 / 4);
             seen.insert(p * 1000 / c.capacity_bps());
         }
         assert!(seen.len() > 5, "节奏倍数逐帧变化：{seen:?}");
