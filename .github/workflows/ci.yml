@@ -608,3 +608,212 @@ jobs:
           name: peerdesk-gui-screenshots
           path: gui-*.png
           retention-days: 14
+
+  # ===== 真机实验室（第 1 步：只测两台真机之间能不能连通）=====
+  # 两台自托管真机：Windows（DESKTOP-8GCTKR2，Intel 核显）当被控端，macOS（Intel）当控制端，同时跑。
+  # 安全：仓库是公开的，只有我们自己的推送、提交信息带 [lab] 时才跑；拉取请求一律不碰这两台机器。
+  # 真机上不编译：GitHub 的机器编好 peerdesk，传过去只跑。macOS 的 x86_64 版在 arm 的 macos-latest 上交叉编译
+  # （和 scripts/package-macos.sh 一样；macos-13 已下线）。
+  # 不动用户的真实数据：数据目录用 PEERDESK_DATA_DIR 指到临时目录；被控端加 --no-input，不注入任何键鼠。
+  lab-build:
+    name: lab build (${{ matrix.name }})
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[lab]') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: peerdesk.exe
+          - name: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            exe: peerdesk
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lab-${{ matrix.name }}
+      - name: Build peerdesk (release)
+        shell: bash
+        run: cargo build --release --target ${{ matrix.target }} -p peerdesk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab-peerdesk-${{ matrix.name }}
+          path: target/${{ matrix.target }}/release/${{ matrix.exe }}
+          if-no-files-found: error
+          retention-days: 2
+
+  lab-net-win:
+    name: lab network info (Windows)
+    needs: lab-build
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[lab]') }}
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 5
+    outputs:
+      ip: ${{ steps.info.outputs.ip }}
+    steps:
+      - id: info
+        shell: powershell
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          "系统：$($os.Caption) $($os.Version)" | Write-Output
+          "主机名：$env:COMPUTERNAME" | Write-Output
+          Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' } |
+            ForEach-Object { "IPv4 $($_.IPAddress)/$($_.PrefixLength) 网卡 $($_.InterfaceAlias)" } | Write-Output
+          $cfg = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -ne $null -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1
+          $ip = $cfg.IPv4Address[0].IPAddress
+          $gw = $cfg.IPv4DefaultGateway.NextHop
+          "默认网关 $gw（网卡 $($cfg.InterfaceAlias)）" | Write-Output
+          "局域网地址 $ip" | Write-Output
+          "ip=$ip" | Out-File -Append -Encoding ascii $env:GITHUB_OUTPUT
+          "### Windows 网络`n- 系统 $($os.Caption) $($os.Version)`n- 局域网地址 $ip，网关 $gw，网卡 $($cfg.InterfaceAlias)" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+  lab-net-mac:
+    name: lab network info (macOS)
+    needs: lab-build
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[lab]') }}
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 5
+    outputs:
+      ip: ${{ steps.info.outputs.ip }}
+    steps:
+      - id: info
+        shell: bash
+        run: |
+          echo "系统：$(sw_vers -productName) $(sw_vers -productVersion)（$(uname -m)）"
+          ifconfig | awk '/^[a-z0-9]+:/ {i=$1} /inet / && $2 !~ /^127\./ {print "IPv4 " $2 " 掩码 " $4 " 网卡 " i}'
+          gw=$(route -n get default 2>/dev/null | awk '/gateway:/ {print $2}')
+          iface=$(route -n get default 2>/dev/null | awk '/interface:/ {print $2}')
+          ip=$(ipconfig getifaddr "$iface" 2>/dev/null || true)
+          echo "默认网关 $gw（网卡 $iface）"
+          echo "局域网地址 $ip"
+          echo "ip=$ip" >> "$GITHUB_OUTPUT"
+          {
+            echo "### macOS 网络"
+            echo "- 系统 $(sw_vers -productName) $(sw_vers -productVersion)"
+            echo "- 局域网地址 $ip，网关 $gw，网卡 $iface"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # 被控端：Windows 上起无界面的 `peerdesk host`，--once：控制端的会话结束就自己退出；
+  # 没人连时最多等 110 秒再停。
+  lab-host:
+    name: lab host (self-hosted Windows)
+    needs: [lab-build, lab-net-win, lab-net-mac]
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[lab]') }}
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lab-peerdesk-windows-x64
+          path: lab-bin
+      - name: Run the headless host
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'peerdesk-lab'
+          Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "$root\data", "$root\out" | Out-Null
+          $env:PEERDESK_DATA_DIR = "$root\data"
+          $env:PEERDESK_FRAME_LOG = "$root\out\frame-host.log"
+          $exe = (Resolve-Path .\lab-bin\peerdesk.exe).Path
+          $p = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden `
+            -ArgumentList 'host', '--listen', '0.0.0.0:4433', '--open', '--once', '--no-input', '--no-files', '--fps', '60' `
+            -RedirectStandardOutput "$root\out\host.out" -RedirectStandardError "$root\out\host.err"
+          "被控端进程 $($p.Id)，监听 0.0.0.0:4433，局域网地址 ${{ needs.lab-net-win.outputs.ip }}"
+          $exited = $p.WaitForExit(110000)
+          if (-not $exited) { "110 秒内没有会话结束，停止被控端"; Stop-Process -Id $p.Id -Force } else { "被控端自己退出，退出码 $($p.ExitCode)" }
+          Start-Sleep -Seconds 1
+          Get-Content "$root\out\host.out" -ErrorAction SilentlyContinue
+          Get-Content "$root\out\host.err" -ErrorAction SilentlyContinue
+          Copy-Item "$root\data\logs\*" "$root\out\" -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force lab-out | Out-Null
+          Copy-Item "$root\out\*" lab-out\
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lab-logs-host-windows
+          path: lab-out/*
+          if-no-files-found: warn
+          retention-days: 2
+      - name: Clean up
+        if: always()
+        shell: powershell
+        run: |
+          Get-Process peerdesk -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*lab-bin*' } | Stop-Process -Force
+          Remove-Item -Recurse -Force (Join-Path $env:RUNNER_TEMP 'peerdesk-lab'), lab-bin, lab-out -ErrorAction SilentlyContinue
+
+  # 控制端：macOS 上 `peerdesk connect <windows-ip:4433> --seconds 45`（命令行，没有窗口），
+  # 被控端还没起来时每 5 秒重试，最多 100 秒内开始新的尝试。
+  lab-connect:
+    name: lab connect (self-hosted macOS)
+    needs: [lab-build, lab-net-win, lab-net-mac]
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[lab]') }}
+    runs-on: [self-hosted, macOS, X64]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lab-peerdesk-macos-x64
+          path: lab-bin
+      - name: Connect to the Windows host
+        shell: bash
+        run: |
+          chmod +x lab-bin/peerdesk
+          root="$RUNNER_TEMP/peerdesk-lab"
+          rm -rf "$root"; mkdir -p "$root/data" "$root/out"
+          export PEERDESK_DATA_DIR="$root/data"
+          export PEERDESK_FRAME_LOG="$root/out/frame-viewer.log"
+          addr="${{ needs.lab-net-win.outputs.ip }}:4433"
+          echo "目标 $addr（本机局域网地址 ${{ needs.lab-net-mac.outputs.ip }}）"
+          start=$SECONDS
+          attempt=0
+          while [ $((SECONDS - start)) -lt 100 ]; do
+            attempt=$((attempt + 1))
+            echo "--- 第 $attempt 次尝试（已过 $((SECONDS - start)) 秒）"
+            ./lab-bin/peerdesk connect "$addr" --seconds 45 > "$root/out/connect.out" 2>&1 &
+            pid=$!
+            for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+            if kill -0 "$pid" 2>/dev/null; then echo "60 秒还没结束，停止"; kill "$pid"; fi
+            wait "$pid" || true
+            cat "$root/out/connect.out"
+            if grep -q '会话结束' "$root/out/connect.out"; then break; fi
+            cp "$root/out/connect.out" "$root/out/connect-failed-$attempt.out"
+            sleep 5
+          done
+          mkdir -p lab-out
+          cp "$root/data/logs/"* "$root/out/" 2>/dev/null || true
+          cp "$root/out/"* lab-out/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lab-logs-viewer-macos
+          path: lab-out/*
+          if-no-files-found: warn
+          retention-days: 2
+      - name: Clean up
+        if: always()
+        shell: bash
+        run: |
+          pkill -f 'lab-bin/peerdesk' || true
+          rm -rf "$RUNNER_TEMP/peerdesk-lab" lab-bin lab-out
+
+  # 汇总：在 GitHub 的 Linux 机器上读两边的日志，写进运行摘要。
+  lab-report:
+    name: lab summary
+    needs: [lab-net-win, lab-net-mac, lab-host, lab-connect]
+    if: ${{ always() && github.event_name == 'push' && contains(github.event.head_commit.message, '[lab]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lab-logs-*
+          path: lab-logs
+      - name: Summary
+        shell: bash
+        run: scripts/lab-summary.sh lab-logs "${{ needs.lab-net-win.outputs.ip }}" "${{ needs.lab-net-mac.outputs.ip }}" >> "$GITHUB_STEP_SUMMARY"
