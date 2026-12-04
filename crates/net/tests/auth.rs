@@ -49,7 +49,7 @@ fn cfg(id: &Identity, auth: Auth) -> SessionConfig {
         device_id: id.device_id(),
         region: "t".into(),
         // 这组测试用块编码：两种编码路径都要有会话级的测试。
-        caps: Caps(0),
+        caps: Caps(0).with(Caps::TRANSPORT_CC),
         policy: Policy::recommended(),
         auth,
         binding: Vec::new(),

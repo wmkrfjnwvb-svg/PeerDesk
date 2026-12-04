@@ -37,7 +37,7 @@ fn cfg() -> SessionConfig {
     SessionConfig {
         device_id: 7,
         region: "t".into(),
-        caps: Caps::H264,
+        caps: Caps::H264.with(Caps::TRANSPORT_CC),
         policy: Policy::recommended(),
         auth: peerdesk_core::auth::Auth::Open,
         binding: Vec::new(),
@@ -69,7 +69,7 @@ fn hello() -> Control {
     Control::Hello {
         version: VERSION,
         device_id: 9,
-        caps: Caps::H264,
+        caps: Caps::H264.with(Caps::TRANSPORT_CC),
         region: "t".into(),
         suites: vec![Suite::Aes256Gcm],
     }
@@ -102,7 +102,7 @@ async fn raw_host_handshake(link: &Link, answer: &Control) -> (SendStream, RecvS
 const ACCEPT: Control = Control::Accept {
     suite: Suite::Aes256Gcm,
     session_id: 1,
-    caps: Caps::H264,
+    caps: Caps::H264.with(Caps::TRANSPORT_CC),
     name: String::new(),
 };
 

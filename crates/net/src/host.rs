@@ -94,6 +94,10 @@ pub const DEFAULT_START_BPS: u64 = ContentPolicy::OFFICE.start_bps;
 pub const DEFAULT_MAX_BPS: u64 = ContentPolicy::OFFICE.max_bps;
 /// 码率下限。
 const MIN_BPS: u64 = 100_000;
+/// 对方不支持到达报告时结束会话的原因（会话报告、日志里的原文；界面认“版本”这个词，见 `reason.rs`）。
+pub const PEER_TOO_OLD: &str =
+    "对方的 PeerDesk 版本太旧，不能连接：它不支持到达报告（TRANSPORT_CC），\
+本机的码率控制必须靠它。请先把对方升级到最新版再连接";
 pub use crate::stream::FRAME_DEADLINE_US;
 
 /// 输入去向。M1 的系统输入注入实现这个接口。
@@ -301,15 +305,10 @@ pub async fn serve(
     // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
     let mut frame_log = crate::framelog::FrameLog::from_env();
     let mut config = opts.session.clone();
-    // 实验开关：PEERDESK_ESTIMATOR=legacy、v1 或 gcc 选估计器，默认用产品默认的那个。
-    let wanted = std::env::var("PEERDESK_ESTIMATOR")
-        .ok()
-        .and_then(|name| EstimatorKind::parse(&name))
-        .unwrap_or(EstimatorKind::PRODUCT);
-    // 到达报告（TRANSPORT_CC）只在本端的估计器要用时才声明：协商出来就是双方都用 v2 反馈格式，
-    // 没协商出来双方都用原来的格式。不能“声明了却不用”：控制端会发 v2 反馈，这里按老格式解不了。
-    if !matches!(wanted, EstimatorKind::GccV1 | EstimatorKind::FrameV1) {
-        config.caps = Caps(config.caps.0 & !Caps::TRANSPORT_CC.0);
+    // 码率控制只有 frame-v1。环境变量 PEERDESK_ESTIMATOR 现在只剩一个用处：别的名字（尤其是已经删掉的
+    // legacy、v1、gcc）要明确报错，不能悄悄当成 frame-v1 跑、让做对照实验的人拿到假结果。
+    if let Ok(name) = std::env::var("PEERDESK_ESTIMATOR") {
+        EstimatorKind::parse(&name).map_err(NetError::Connect)?;
     }
     config.binding = link.channel_binding()?;
     if opts.trusted.contains(link.peer_fingerprint()) {
@@ -373,6 +372,18 @@ pub async fn serve(
             }
         }
     };
+    // 码率控制（frame-v1）靠到达报告（TRANSPORT_CC）：对方不支持就不能连，老实说清楚原因和办法，
+    // 不悄悄换一种码率控制（旧的已经删了；没有到达报告的链路上，码率只能停在起步值）。
+    if !caps.has(Caps::TRANSPORT_CC) {
+        let reject = Control::Reject {
+            reason: RejectReason::Version,
+        };
+        let _ = write_control(&mut ctrl_send, &reject).await;
+        let _ = ctrl_send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(1), link.closed()).await;
+        link.close("peer-too-old");
+        return Err(NetError::Connect(PEER_TOO_OLD.into()));
+    }
     link.set_peer_caps(caps);
     if needs_password {
         opts.limiter
@@ -426,18 +437,6 @@ pub async fn serve(
     let router_task =
         send_stats.then(|| tokio::spawn(crate::gateway::watch_router(Arc::clone(&router_ms))));
     let mut screen_size = (0u16, 0u16);
-    // 要到达报告的估计器（gcc）对端也得支持，老版本对端退回 v1。
-    let estimator = if matches!(wanted, EstimatorKind::GccV1 | EstimatorKind::FrameV1)
-        && !caps.has(Caps::TRANSPORT_CC)
-    {
-        crate::note!(
-            info,
-            "对方版本不支持到达报告，码率估计改用 classic-v1（请把对方升级到新版）"
-        );
-        EstimatorKind::ClassicV1
-    } else {
-        wanted
-    };
     let mut media = MediaSender::detached(
         SenderConfig {
             fps: opts.fps,
@@ -447,13 +446,13 @@ pub async fn serve(
             profile: Profile::select(rtt_us, false, false),
             deadline_us: FRAME_DEADLINE_US,
             max_payload: link.max_payload(),
-            estimator,
+            estimator: EstimatorKind::PRODUCT,
             policy: opts.policy,
         },
         codec,
     );
     crate::note!(info, "内容策略：{}", opts.policy.name);
-    media.set_reports(caps.has(Caps::TRANSPORT_CC));
+    media.set_reports(true);
     // 画面静止时定期探测链路，会话开始先探测再出第一幅画面（对端能测填充包的包串速率时）
     media.set_idle_probe(caps.has(Caps::PROBE_TRAIN));
     // 环境变量 PEERDESK_START_PROBE=0 关掉起步探测（真实程序平台做对照用，见 scripts/trace-lab.py）

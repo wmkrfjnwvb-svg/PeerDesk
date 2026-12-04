@@ -149,7 +149,7 @@ fn config(id: &Identity, policy: &Policy, caps: Caps) -> SessionConfig {
     SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps,
+        caps: caps.with(Caps::TRANSPORT_CC),
         policy: policy.clone(),
         auth: peerdesk_core::auth::Auth::Open,
         binding: Vec::new(),

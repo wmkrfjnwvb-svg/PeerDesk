@@ -57,7 +57,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 /// H.264 由 [`session_h264`] 的完整会话测试和 crates/e2e 覆盖。
 fn session(id: &Identity, policy: &Policy) -> SessionConfig {
     SessionConfig {
-        caps: Caps(0),
+        caps: Caps(0).with(Caps::TRANSPORT_CC),
         ..session_h264(id, policy)
     }
 }
@@ -66,7 +66,7 @@ fn session_h264(id: &Identity, policy: &Policy) -> SessionConfig {
     SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps: Caps::H264,
+        caps: Caps::H264.with(Caps::TRANSPORT_CC),
         policy: policy.clone(),
         auth: peerdesk_core::auth::Auth::Open,
         binding: Vec::new(),
@@ -423,6 +423,58 @@ async fn paced_session_delivers_frames() {
     assert!(report.frames_delivered > 0, "{report:?}");
 }
 
+/// 对方不支持到达报告（太旧的版本）：被控端老实结束会话，说清楚原因和办法，不悄悄换一种码率控制。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_without_arrival_reports_is_refused_with_a_clear_reason() {
+    let policy = Policy::recommended();
+    let p = pair(&policy, &policy);
+    let (host_link, ctrl_link) = links(&p).await;
+    let host_task = tokio::spawn(host::serve(
+        host_link,
+        HostOptions::new(session_h264(&p.host_id, &policy), 30, temp_dir("old-peer")),
+        Box::new(DemoDesktop::new(320, 240, 1).with_limit(5)),
+        Box::new(Recorder::default()),
+    ));
+    // 控制端是老版本：能力里没有 TRANSPORT_CC
+    let (_tx, rx) = mpsc::channel(1);
+    let _ = controller::run(
+        ctrl_link,
+        ControllerOptions {
+            decoder: None,
+            record: None,
+            session: SessionConfig {
+                caps: Caps::H264,
+                ..session_h264(&p.ctrl_id, &policy)
+            },
+            deadline_us: 200_000,
+            duration: Some(Duration::from_millis(500)),
+            clipboard: None,
+            on_established: None,
+            on_link: None,
+            view: None,
+            on_quality: None,
+            audio: None,
+        },
+        Box::new(CountSink::new()),
+        rx,
+        None,
+    )
+    .await;
+    let host_end = host_task.await.unwrap();
+    let Err(NetError::Connect(why)) = host_end else {
+        panic!("被控端应当拒绝：{host_end:?}");
+    };
+    assert_eq!(why, host::PEER_TOO_OLD);
+    assert!(
+        why.contains("版本太旧") && why.contains("升级"),
+        "原因要写明是对方太旧、要升级：{why}"
+    );
+    assert_eq!(
+        peerdesk_net::reason::Reason::of_error(&NetError::Connect(why)),
+        peerdesk_net::reason::Reason::Version
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_fingerprint_is_refused() {
     let policy = Policy::recommended();
@@ -505,7 +557,7 @@ async fn application_level_rejection_and_protocol_errors() {
     let hello = peerdesk_core::proto::Control::Hello {
         version: 0,
         device_id: 1,
-        caps: Caps::H264,
+        caps: Caps::H264.with(Caps::TRANSPORT_CC),
         region: "x".into(),
         suites: vec![Suite::Aes256Gcm],
     };
@@ -790,7 +842,7 @@ async fn host_encodes_native_size_even_in_a_small_window() {
     let p = pair(&policy, &policy);
     let (host_link, ctrl_link) = links(&p).await;
     let with_view = |id: &Identity| SessionConfig {
-        caps: Caps::H264.with(Caps::VIEW_SIZE),
+        caps: Caps::H264.with(Caps::VIEW_SIZE).with(Caps::TRANSPORT_CC),
         ..session_h264(id, &policy)
     };
     // 一直在打字：画面不停变化

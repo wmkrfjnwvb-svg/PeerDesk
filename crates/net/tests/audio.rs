@@ -26,7 +26,7 @@ fn session(id: &Identity, caps: Caps) -> SessionConfig {
     SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps,
+        caps: caps.with(Caps::TRANSPORT_CC),
         policy: Policy::recommended(),
         auth: peerdesk_core::auth::Auth::Open,
         binding: Vec::new(),
