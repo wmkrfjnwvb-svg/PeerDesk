@@ -265,6 +265,9 @@ struct Pair<'a> {
     route_changes: Vec<u64>,
     seg_queue: Vec<(u128, u64)>,
     captured: Vec<Time>,
+    /// 屏幕上现在的画面最近一次量到的 PSNR 和它开始显示的时刻（逐帧清晰度，跨阶段延续）。
+    shown_last: Option<f64>,
+    shown_since: Time,
     results: Vec<PhaseResult>,
     seq: u32,
     fb_seq: u32,
@@ -352,6 +355,8 @@ impl<'a> Pair<'a> {
                 Box::new(PixelStage {
                     desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
                     shown: None,
+                    current: None,
+                    sources: std::collections::VecDeque::new(),
                 }),
                 Some(decoder),
             ),
@@ -404,6 +409,8 @@ impl<'a> Pair<'a> {
             seg_queue: Vec::new(),
             // 每一帧的采集时间，按帧号。
             captured: vec![Time::ZERO],
+            shown_last: None,
+            shown_since: Time::ZERO,
             results: Vec::new(),
             seq: 0,
             fb_seq: 0,
@@ -597,6 +604,8 @@ impl<'a> Pair<'a> {
             let before = before.frames;
             if self.tx.stats().frames != before {
                 self.captured.push(now);
+                let id = u32::try_from(self.captured.len().saturating_sub(1)).unwrap_or(u32::MAX);
+                self.stage.remember_source(id);
                 if self.trace_events {
                     let bytes: usize = out.iter().map(|o| o.body.len()).sum();
                     if bytes > 4_000 {
@@ -871,6 +880,16 @@ impl<'a> Pair<'a> {
         if acc.sharp_at.is_none() && self.stage.sharp() {
             acc.sharp_at = Some(now);
         }
+        // 逐帧清晰度：上一幅画面一直显示到现在，先按它的 PSNR 结算发糊的时间；再隔一帧量一次新画面
+        acc.close_interval(self.shown_last, self.shown_since, now);
+        if (acc.shown - 1) % SHOWN_SAMPLE_EVERY == 0 {
+            let p = self.stage.shown_psnr(frame_id);
+            if p.is_finite() {
+                acc.shown_psnr.push(p);
+                self.shown_last = Some(p);
+            }
+        }
+        self.shown_since = now;
         self.profile.stop(Part::Gauge, gauging);
         Ok(())
     }
@@ -939,6 +958,9 @@ impl<'a> Pair<'a> {
                 acc.freezes += 1;
             }
         }
+        // 最后一幅画面显示到阶段末的时间；下一阶段从这里接着算
+        acc.close_interval(self.shown_last, self.shown_since, now);
+        self.shown_since = now;
         let gauging = self.profile.start();
         let (end_psnr, snapshot) = self.stage.snapshot();
         self.profile.stop(Part::Gauge, gauging);
@@ -960,6 +982,13 @@ impl<'a> Pair<'a> {
                 .sharp_at
                 .filter(|_| phase.action == Action::Idle)
                 .map(|t| ms(t.since(acc.start))),
+            shown_psnr_p10: acc.psnr_percentile(10),
+            shown_psnr_p50: acc.psnr_percentile(50),
+            blurry_ms: if acc.shown_psnr.is_empty() && self.shown_last.is_none() {
+                f64::NAN
+            } else {
+                ms(acc.blurry_us)
+            },
             snapshot,
         });
     }

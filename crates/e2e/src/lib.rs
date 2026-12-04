@@ -64,6 +64,13 @@ const IDLE_FEEDBACK_US: u64 = 1_000_000;
 /// 亮度 PSNR 达到这个值算“清晰”（dB）。
 pub const SHARP_DB: f64 = 38.0;
 
+/// “明显发糊”的线（dB）：比 [`SHARP_DB`] 低 6 dB，噪声功率是清晰线的 4 倍。
+pub const BLURRY_DB: f64 = SHARP_DB - 6.0;
+
+/// 逐帧清晰度每隔几个显示的帧量一次。一次亮度 PSNR 要扫整幅画面（720p 约 3 ms），每帧都量会让
+/// 仿真慢一截；隔一帧量一次，两次之间沿用上一次的值，30 fps 下一次间隔只有 66 ms，不影响百分位和发糊时间。
+pub const SHOWN_SAMPLE_EVERY: u32 = 2;
+
 /// 仿真默认用的估计器：产品默认（[`EstimatorKind::PRODUCT`]）；测量时可以用环境变量 `PEERDESK_ESTIMATOR`
 /// （legacy、v1、gcc、frame）整体换掉，同一套场景做 A/B。只在仿真里读，核心库不读环境变量。
 #[must_use]
@@ -664,6 +671,15 @@ pub struct PhaseResult {
     /// 停下来的阶段（[`Action::Idle`]）：从阶段开始到画面清晰（PSNR ≥ [`SHARP_DB`]）用了多久（毫秒）。
     /// `None` 表示阶段内没清晰，或者不是停下来的阶段。
     pub sharp_ms: Option<f64>,
+    /// 阶段内显示的每一帧（抽样，见 [`SHOWN_SAMPLE_EVERY`]）和它被采集时的源画面比的亮度 PSNR（dB），第 10 百分位：
+    /// 内容在变的时候，最差的那一成画面有多糊。没有像素的版本（L0、L0.5）或阶段内没显示新帧时是 NaN（没量）。
+    /// 不进 [`fingerprint`]。
+    pub shown_psnr_p10: f64,
+    /// 同上，中位数。
+    pub shown_psnr_p50: f64,
+    /// 阶段内屏幕上的画面明显发糊（PSNR 低于 [`BLURRY_DB`]）的总时间（毫秒），从一次显示算到下一次显示（阶段末截断）。
+    /// 没量（同上）时是 NaN。不进 [`fingerprint`]。
+    pub blurry_ms: f64,
     /// 阶段结束时的源画面和显示的画面，用于截图。
     pub snapshot: (Screen, Screen),
 }
@@ -1031,6 +1047,10 @@ struct PhaseAcc {
     max_wait: u64,
     freezes: u32,
     sharp_at: Option<Time>,
+    /// 抽样量到的逐帧 PSNR。
+    shown_psnr: Vec<f64>,
+    /// 发糊的累计时间（微秒）。
+    blurry_us: u64,
 }
 
 impl PhaseAcc {
@@ -1043,7 +1063,27 @@ impl PhaseAcc {
             max_wait: 0,
             freezes: 0,
             sharp_at: None,
+            shown_psnr: Vec::new(),
+            blurry_us: 0,
         }
+    }
+
+    /// 屏幕上的画面（上一次量到的 PSNR 是 `last`）从 `since` 一直显示到 `now`：发糊的话把这段时间记进去。
+    /// 阶段开头接上一阶段留下的画面，所以起点不早于阶段开始。
+    fn close_interval(&mut self, last: Option<f64>, since: Time, now: Time) {
+        if last.is_some_and(|p| p < BLURRY_DB) {
+            self.blurry_us = self
+                .blurry_us
+                .saturating_add(now.since(since.max(self.start)));
+        }
+    }
+
+    /// 一组 PSNR 的百分位（0..=100）；空时是 NaN。
+    fn psnr_percentile(&self, pct: usize) -> f64 {
+        let mut sorted = self.shown_psnr.clone();
+        sorted.sort_unstable_by(f64::total_cmp);
+        let index = sorted.len().saturating_sub(1).saturating_mul(pct) / 100;
+        sorted.get(index).copied().unwrap_or(f64::NAN)
     }
 }
 
@@ -1079,6 +1119,14 @@ trait Stage {
 
     /// 阶段结束：（显示的画面和源画面的亮度信噪比，（源画面，显示的画面））。
     fn snapshot(&self) -> (f64, (Screen, Screen));
+
+    /// 发送端编了第 `frame_id` 帧：记住这一刻的源画面，显示这一帧时拿它当参照。没有像素的版本不用记。
+    fn remember_source(&mut self, _frame_id: u32) {}
+
+    /// 刚显示的第 `frame_id` 帧和它被采集时的源画面比的亮度 PSNR；没有像素或没记过时是 NaN。
+    fn shown_psnr(&mut self, _frame_id: u32) -> f64 {
+        f64::NAN
+    }
 }
 
 /// 像素版：合成桌面出真像素，编解码器是真的，清晰度按亮度信噪比判。
@@ -1086,11 +1134,41 @@ struct PixelStage {
     desk: RealisticDesktop,
     /// 控制端现在显示的画面。
     shown: Option<Screen>,
+    /// 源画面的最新一份拷贝；画面变了就作废。没变的帧共用同一份，不重复拷贝。
+    current: Option<Arc<Screen>>,
+    /// 编出来、还没（或刚刚）显示的帧各自对应的源画面（按帧号递增排列）。显示了第 n 帧就丢掉比 n 老的。
+    sources: std::collections::VecDeque<(u32, Arc<Screen>)>,
 }
 
 impl Stage for PixelStage {
     fn step(&mut self, action: Action) -> Result<bool, Error> {
-        self.desk.step(action)
+        let moved = self.desk.step(action)?;
+        if moved {
+            self.current = None;
+        }
+        Ok(moved)
+    }
+
+    fn remember_source(&mut self, frame_id: u32) {
+        let source = match &self.current {
+            Some(s) => Arc::clone(s),
+            None => {
+                let s = Arc::new(self.desk.screen().clone());
+                self.current = Some(Arc::clone(&s));
+                s
+            }
+        };
+        self.sources.push_back((frame_id, source));
+    }
+
+    fn shown_psnr(&mut self, frame_id: u32) -> f64 {
+        while self.sources.front().is_some_and(|(id, _)| *id < frame_id) {
+            self.sources.pop_front();
+        }
+        match (self.sources.front(), &self.shown) {
+            (Some((id, source)), Some(shown)) if *id == frame_id => luma_psnr(shown, source),
+            _ => f64::NAN,
+        }
     }
 
     fn encode(
@@ -2004,6 +2082,50 @@ mod tests {
             Time::ZERO,
         );
         assert!(plain.contains("|sharp -|"), "{plain}");
+    }
+
+    /// 逐帧清晰度：局域网上滚动时显示的帧和它被采集时的源画面比，中位数不低于清晰线；
+    /// 把码率压到很低（同样的内容、同样的链路），最差的一成画面明显更糊，发糊的时间也更长。
+    #[test]
+    fn shown_clarity_is_measured_while_content_changes() {
+        let phases = || {
+            vec![
+                Phase {
+                    action: Action::Idle,
+                    frames: 30,
+                },
+                Phase {
+                    action: Action::Scrolling,
+                    frames: 60,
+                },
+                Phase {
+                    action: Action::Idle,
+                    frames: 30,
+                },
+            ]
+        };
+        let fat = run(&Scenario::new("clarity-fat", phases())).unwrap();
+        let mut low = Scenario::new("clarity-low", phases());
+        low.start_bps = 150_000;
+        low.max_bps = 150_000;
+        let low = run(&low).unwrap();
+        for p in &fat.phases {
+            assert!(
+                p.shown_psnr_p10.is_finite() && p.blurry_ms.is_finite(),
+                "{p:?}"
+            );
+        }
+        let (f, l) = (&fat.phases[1], &low.phases[1]);
+        assert!(f.shown_psnr_p10 >= SHARP_DB, "{f:?}");
+        assert!(f.shown_psnr_p50 >= f.shown_psnr_p10);
+        assert!(f.blurry_ms <= 1.0, "{f:?}");
+        assert!(l.shown_psnr_p10 + 3.0 < f.shown_psnr_p10, "{l:?} vs {f:?}");
+        assert!(l.blurry_ms > f.blurry_ms, "{l:?} vs {f:?}");
+        // 没有像素的版本没量：NaN
+        let mut s = Scenario::new("clarity-l05", phases());
+        s.codec = CodecKind::H264L05;
+        let o = run(&s).unwrap();
+        assert!(o.phases[1].shown_psnr_p10.is_nan() && o.phases[1].blurry_ms.is_nan());
     }
 
     #[test]
