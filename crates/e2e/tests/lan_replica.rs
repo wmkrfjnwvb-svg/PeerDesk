@@ -7,7 +7,7 @@
 //! 测量，手动运行（不进 CI）：
 //! `PEERDESK_SEEDS=12 cargo test -p peerdesk-e2e --release --test lan_replica lan_replica_measure -- --ignored --exact --nocapture`
 //! 另有：`PEERDESK_CROSS=0` 不加交叉流量（对照）、`PEERDESK_TRACE_DIR=目录` 每个种子存一份发送端的决定记录、
-//! `PEERDESK_CROSS_MB` 交叉 TCP 的字节数（默认 164，约 54 秒）。
+//! `PEERDESK_CROSS_MB` 交叉 TCP 的字节数（默认 164，约 54 秒），`PEERDESK_SEED=n` 只跑第 n 个种子。
 #![allow(
     clippy::unwrap_used,
     clippy::print_stdout,
@@ -275,7 +275,11 @@ fn lan_replica_measure() {
         .and_then(|n| n.parse().ok())
         .unwrap_or(164);
     let bytes = mb * 1_000_000;
-    let jobs: Vec<u64> = (1..=seeds).collect();
+    // 诊断：PEERDESK_SEED=n 只跑第 n 个种子（配合 PEERDESK_TRACE_DIR 看一次塌下）
+    let jobs: Vec<u64> = match std::env::var("PEERDESK_SEED").ok().and_then(|n| n.parse().ok()) {
+        Some(one) => vec![one],
+        None => (1..=seeds).collect(),
+    };
     let workers = std::env::var("PEERDESK_JOBS")
         .ok()
         .and_then(|n| n.parse::<usize>().ok())

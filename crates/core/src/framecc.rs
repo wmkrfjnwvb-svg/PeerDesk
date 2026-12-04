@@ -64,6 +64,14 @@ const SMOOTH_PERMILLE: u64 = 300;
 const DROP_PERMILLE: u64 = 700;
 /// 连着这么多个容量样本明显低于估计才直接降到样本（链路真的变窄了不慢慢跟）。
 const JUMP_AFTER: u32 = 3;
+/// 一帧被拉长（收包跨度 − 发送跨度）这么久（微秒）以上，容量样本直接采用；短一些的按比例加权（至少
+/// [`SMOOTH_PERMILLE`]）。
+///
+/// 一个样本该信多少看证据，不看它是第几个。排队的抖动（别人的流量一阵一阵进队列、Wi-Fi 重传）只能把一帧拉长
+/// 一个队列的深度：局域网复刻里别人的 TCP 把一个 4 KB 的小帧拉长 45 ms，算出 734 kbps，链路其实有 25 Mbps
+/// 的一半。链路真的变窄时拉长随帧的大小增长：e2e `real-drop` 里 30 → 3 Mbps 后切窗口的 150 KB 大帧拉长四百多毫秒。
+/// 200 ms 是家用路由器常见的排队深度上沿，抖动解释不了更长的拉长。
+const DECISIVE_STRETCH_US: u64 = 200_000;
 /// 一个下界样本最多把估计往上推到这个比例（‰）。
 const RAISE_MAX_PERMILLE: u64 = 1_500;
 /// 码率（给编码器定每帧预算、给在途上限）用容量的这个比例（‰）：留出余量，链路波动时帧也能在一个帧间隔里
@@ -73,7 +81,7 @@ const RAISE_MAX_PERMILLE: u64 = 1_500;
 /// （冻结 2.5 → 3.6、塌下 2/12 → 6/12）都更差；分两档也一样。70% 整体最好。
 pub const UTIL_PERMILLE: u64 = 700;
 /// 探测组最后一个包发出后过这么久（微秒）才测：同一组的包都已发完。
-const PROBE_SETTLE_US: u64 = 30_000;
+pub const PROBE_SETTLE_US: u64 = 30_000;
 /// 一帧的记录保留多久（微秒）：报告丢了也不会一直留着。
 const KEEP_US: u64 = 3_000_000;
 
@@ -141,8 +149,9 @@ impl Span {
 /// 一帧测出来的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
-    /// 收得比发得慢：瓶颈在限速，收包速率就是此刻的可用容量（字节每秒）。
-    Capacity(u64),
+    /// 收得比发得慢：瓶颈在限速，收包速率就是此刻的可用容量（字节每秒）；第二个数是这一帧被拉长了多少
+    /// （收包跨度 − 发送跨度，微秒），决定这个样本有多可信（见 [`DECISIVE_STRETCH_US`]）。
+    Capacity(u64, u64),
     /// 收得和发得一样快：链路至少有这么快（字节每秒）。
     AtLeast(u64),
     /// 探测串测得链路至少有这么快（字节每秒）：探测串长、跨度长，量得准，往上推不设上限（起步要一下推到位）。
@@ -159,13 +168,19 @@ pub struct FrameCc {
     capacity_bps: u64,
     /// 连着几个容量样本明显低于估计（连着 [`JUMP_AFTER`] 个才直接降到样本，之前照常平滑：单帧的抖动不来回大降）。
     lows: u32,
-    /// 收到过几个容量样本：前几个权重大（第一个直接用，照 NDTC 的 max(λ, 1/个数)），起步时估计很快落到实际值。
+    /// 估计背后有几次测量（容量样本、下界样本、探测都算）：容量样本按 max(λ, 1/次数) 平滑（照 NDTC），
+    /// 起步时第一个样本直接用，估计很快落到实际值；估计已经有很多次测量撑着时，单个样本只按 λ 平滑。
+    ///
+    /// 以前只数容量样本：局域网复刻（种子 10）前 40 秒全是下界样本，估计 30 Mbps；第 40 秒别人的 TCP 把一个
+    /// 4 KB 的小帧拉长到 45 ms，这是“第一个容量样本”，被直接采用，容量 30 Mbps → 734 kbps（会话中途用了起步规则）。
     samples: u64,
     frames: BTreeMap<u32, Span>,
     /// 探测组（起步、静止时的探测串）：和帧一样，一组就是一次测量。探测组号不和帧号混。
     probes: BTreeMap<u32, Span>,
     /// 测完的探测组：(组号, 收包速率 bps)，等发送端取走（起步探测据此判断要不要接着往上探）。
     probe_results: Vec<(u32, u64)>,
+    /// 上次取走之后测完的帧里最大的下界（bps，见 [`RateEstimator::take_frame_bound`]）。
+    frame_bound: Option<u64>,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
@@ -193,6 +208,7 @@ impl FrameCc {
             frames: BTreeMap::new(),
             probes: BTreeMap::new(),
             probe_results: Vec::new(),
+            frame_bound: None,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             jitter_us: 0,
@@ -242,6 +258,7 @@ impl FrameCc {
     /// 一帧测完：按结果调整估计。
     pub fn on_sample(&mut self, sample: Sample) {
         let before = self.capacity_bps;
+        self.samples = self.samples.saturating_add(1);
         match sample {
             Sample::AtLeast(bytes_per_s) => {
                 let bps = bytes_per_s.saturating_mul(8);
@@ -254,12 +271,16 @@ impl FrameCc {
                 self.capacity_bps = self.capacity_bps.max(bytes_per_s.saturating_mul(8));
                 self.lows = 0;
             }
-            Sample::Capacity(bytes_per_s) => {
+            Sample::Capacity(bytes_per_s, stretch_us) => {
                 let bps = bytes_per_s.saturating_mul(8);
                 let low =
                     bps.saturating_mul(1000) < self.capacity_bps.saturating_mul(DROP_PERMILLE);
-                self.samples = self.samples.saturating_add(1);
-                let weight = SMOOTH_PERMILLE.max(1000 / self.samples);
+                // 权重取三者最大：λ、起步时的 1/测量次数、被拉长的时间占 [`DECISIVE_STRETCH_US`] 的比例
+                let stretched = stretch_us.saturating_mul(1000) / DECISIVE_STRETCH_US;
+                let weight = SMOOTH_PERMILLE
+                    .max(1000 / self.samples)
+                    .max(stretched)
+                    .min(1000);
                 self.lows = if low { self.lows.saturating_add(1) } else { 0 };
                 self.capacity_bps = if self.lows >= JUMP_AFTER {
                     bps
@@ -280,8 +301,11 @@ impl FrameCc {
                         "一帧收得和发得一样快（{} kbps），链路至少这么宽",
                         b * 8 / 1000
                     ),
-                    Sample::Capacity(b) =>
-                        format!("一帧收得比发得慢（{} kbps），瓶颈在限速", b * 8 / 1000),
+                    Sample::Capacity(b, stretch) => format!(
+                        "一帧收得比发得慢（{} kbps，拉长 {} ms），瓶颈在限速",
+                        b * 8 / 1000,
+                        stretch / 1000
+                    ),
                     Sample::Probed(b) => format!("探测测得链路至少 {} kbps", b * 8 / 1000),
                 }
             ));
@@ -298,6 +322,26 @@ impl FrameCc {
     ///   假丢包是量尺的毛病（真实链路按顺序交付，见 `sim::Link::cellular`），修了量尺；
     /// - 介于两者之间：抖动把跨度拉长了一点，说明不了什么，不算。
     fn measure(&self, span: &Span) -> Option<Sample> {
+        let (send, recv, rate, sent_rate) = Self::rates(span)?;
+        let estimate = self.capacity_bps / 8;
+        if rate > estimate {
+            if span.arrived < MIN_ARRIVED_TO_RAISE {
+                return None;
+            }
+            Some(Sample::AtLeast(rate.min(sent_rate)))
+        } else if recv >= MIN_SPAN_US
+            && recv.saturating_sub(send) >= self.jitter_us.saturating_mul(JITTER_TIMES)
+            && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
+            && sent_rate >= estimate
+        {
+            Some(Sample::Capacity(rate, recv.saturating_sub(send)))
+        } else {
+            None
+        }
+    }
+
+    /// 一帧的（发送跨度, 收包跨度, 收包速率, 发送速率），跨度微秒、速率字节每秒；太小、只有一个包、没收到的帧没有。
+    fn rates(span: &Span) -> Option<(u64, u64, u64, u64)> {
         let send = span.last_send?.since(span.first_send?);
         let recv = span.last_recv?.since(span.first_recv?);
         let length = span.received.saturating_add(span.first_size);
@@ -312,20 +356,44 @@ impl FrameCc {
         } else {
             span.pace
         };
-        let estimate = self.capacity_bps / 8;
-        if rate > estimate {
-            if span.arrived < MIN_ARRIVED_TO_RAISE {
-                return None;
+        Some((send, recv, rate, sent_rate))
+    }
+
+    /// 这一帧证明链路至少多宽（比特每秒）：和下界样本同样的条件（至少 [`MIN_ARRIVED_TO_RAISE`] 个包），
+    /// 不和当前估计比。
+    fn bound(span: &Span) -> Option<u64> {
+        let (_, _, rate, sent_rate) = Self::rates(span)?;
+        (span.arrived >= MIN_ARRIVED_TO_RAISE).then(|| rate.min(sent_rate).saturating_mul(8))
+    }
+
+    /// 探测组：包都对上了、最后一个包发出去已经 [`PROBE_SETTLE_US`]（这一组不会再有包）就测完。
+    /// 收到报告时和定时（[`RateEstimator::on_tick`]）都查：只在报告里查的话，最后一份报告比“最后一个包之后
+    /// 30 ms”早到时，这一组要等下一份报告才测完；可探测时不出帧，接收端没有新包就不发反馈，结果一直等到
+    /// 起步探测到时间、恢复出帧才出来（局域网复刻种子 10：结果和截止同一毫秒到，起步探测只探了一组）。
+    fn finish_probes(&mut self, now: Time) {
+        let finished: Vec<u32> = self
+            .probes
+            .iter()
+            .filter(|(_, s)| {
+                s.resolved >= s.sent && s.last_send.is_some_and(|t| now.since(t) >= PROBE_SETTLE_US)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in finished {
+            if let Some(span) = self.probes.remove(&id) {
+                if let Some(recv) = span.last_recv.zip(span.first_recv).map(|(l, f)| l.since(f)) {
+                    if recv > 0 && span.received > 0 {
+                        self.probe_results
+                            .push((id, span.received.saturating_mul(8_000_000) / recv));
+                    }
+                }
+                // 探测串量得准：收得比估计快时直接推上去（不受一次 1.5 倍的限制）
+                match self.measure(&span) {
+                    Some(Sample::AtLeast(b)) => self.on_sample(Sample::Probed(b)),
+                    Some(other) => self.on_sample(other),
+                    None => {}
+                }
             }
-            Some(Sample::AtLeast(rate.min(sent_rate)))
-        } else if recv >= MIN_SPAN_US
-            && recv.saturating_sub(send) >= self.jitter_us.saturating_mul(JITTER_TIMES)
-            && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
-            && sent_rate >= estimate
-        {
-            Some(Sample::Capacity(rate))
-        } else {
-            None
         }
     }
 
@@ -378,6 +446,12 @@ impl RateEstimator for FrameCc {
         if self.newest_frame.is_none_or(|n| frame > n) {
             self.newest_frame = Some(frame);
             self.next_pace();
+            // 还没有任何测量（会话开头）：按最快的节奏发。链路比估计宽多少，只有发得比估计快才量得出来：
+            // 起步探测要一帧证明链路是起步码率的 2 倍（见 `media::START_PROBE_GATE_PERMILLE`），码率是容量的 70%，
+            // 节奏低于 1.4 倍时链路再宽也证明不了（局域网复刻种子 10：25 Mbps 的 Wi-Fi 上没做起步探测）
+            if self.samples == 0 {
+                self.pace_permille = PACE_PERMILLE.1;
+            }
         }
         let pace = self.capacity_bps.saturating_mul(self.pace_permille) / 8_000;
         self.frames.entry(frame).or_default().sent_at(now, pace);
@@ -424,32 +498,11 @@ impl RateEstimator for FrameCc {
             .into_iter()
             .filter_map(|frame| self.frames.remove(&frame))
             .collect();
-        // 探测组：包都对上了、最后一个包发出去已经 [`PROBE_SETTLE_US`]（这一组不会再有包）就测完
-        let finished: Vec<u32> = self
-            .probes
-            .iter()
-            .filter(|(_, s)| {
-                s.resolved >= s.sent && s.last_send.is_some_and(|t| now.since(t) >= PROBE_SETTLE_US)
-            })
-            .map(|(&id, _)| id)
-            .collect();
-        for id in finished {
-            if let Some(span) = self.probes.remove(&id) {
-                if let Some(recv) = span.last_recv.zip(span.first_recv).map(|(l, f)| l.since(f)) {
-                    if recv > 0 && span.received > 0 {
-                        self.probe_results
-                            .push((id, span.received.saturating_mul(8_000_000) / recv));
-                    }
-                }
-                // 探测串量得准：收得比估计快时直接推上去（不受一次 1.5 倍的限制）
-                match self.measure(&span) {
-                    Some(Sample::AtLeast(b)) => self.on_sample(Sample::Probed(b)),
-                    Some(other) => self.on_sample(other),
-                    None => {}
-                }
-            }
-        }
+        self.finish_probes(now);
         for span in spans {
+            if let Some(bound) = Self::bound(&span) {
+                self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
+            }
             if let Some(sample) = self.measure(&span) {
                 self.on_sample(sample);
             }
@@ -459,6 +512,14 @@ impl RateEstimator for FrameCc {
 
     fn take_probe_result(&mut self) -> Option<(u32, u64)> {
         self.probe_results.pop()
+    }
+
+    fn on_tick(&mut self, now: Time) {
+        self.finish_probes(now);
+    }
+
+    fn take_frame_bound(&mut self) -> Option<u64> {
+        self.frame_bound.take()
     }
 
     fn wants_idle_probe(&self) -> bool {
@@ -633,6 +694,40 @@ mod tests {
         assert_eq!(c.capacity_bps(), 5_000_000);
     }
 
+    /// 一个容量样本信多少看它被拉长了多少，不看它是第几个：估计已经有很多次测量撑着时，只拉长几十毫秒的小帧
+    /// （排队抖动解释得了）按 λ 平滑；拉长 [`DECISIVE_STRETCH_US`] 以上的（链路真的变窄）直接采用。
+    /// 局域网复刻里别人的 TCP 把一个小帧拉长，按“第一个样本直接用”容量 30 Mbps 一下掉到 734 kbps；
+    /// e2e `real-drop` 里链路 30 → 3 Mbps 后切窗口的大帧拉长四百多毫秒，要马上降下来。
+    #[test]
+    fn a_capacity_sample_counts_by_how_much_the_frame_was_stretched() {
+        let raised = || {
+            let mut c = FrameCc::new(Profile::STABLE, 2_000_000, 100_000, 200_000_000);
+            // 下界样本把估计推到 20 Mbps（480 µs 一个 1200 字节的包）
+            for id in 1..=10 {
+                frame(&mut c, id, 20, 480, 480, None);
+            }
+            assert_eq!(c.capacity_bps(), 20_000_000);
+            c
+        };
+        // 5 个包拉长 38 ms（1 Mbps）：按 30% 平滑，不是直接降到 1 Mbps
+        let mut c = raised();
+        frame(&mut c, 11, 5, 20, 9_600, None);
+        assert_eq!(c.capacity_bps(), 14_300_000);
+        assert!(c.take_notes().iter().any(|n| n.contains("拉长 38 ms")));
+        // 连着第三个低样本：链路真的变窄了，直接降到样本
+        frame(&mut c, 12, 5, 20, 9_600, None);
+        frame(&mut c, 13, 5, 20, 9_600, None);
+        assert_eq!(c.capacity_bps(), 1_000_000);
+        // 一帧拉长 99.8 ms（0.96 Mbps）：权重 499‰，20 × 0.501 + 0.96 × 0.499 ≈ 10.5 Mbps
+        let mut c = raised();
+        frame(&mut c, 11, 11, 20, 10_000, None);
+        assert_eq!(c.capacity_bps(), 10_499_040);
+        // 一帧拉长 200 ms 以上：直接采用
+        let mut c = raised();
+        frame(&mut c, 11, 30, 20, 9_600, None);
+        assert_eq!(c.capacity_bps(), 1_000_000);
+    }
+
     /// 抖动把小帧的收包跨度拉长，不能当“链路变窄”：路径抖动（相邻帧第一个包的传输时间差，RFC 3550）量出来以后，
     /// 拉长得不超过它的 [`JITTER_TIMES`] 倍的帧不算容量样本；拉长得远超抖动的（链路真的窄）照样算。
     #[test]
@@ -700,8 +795,10 @@ mod tests {
     #[test]
     fn pacing_is_faster_than_the_estimate_and_varies_per_frame() {
         let mut c = cc();
+        // 测过一帧之后（之前按最快的节奏，见 `frames_go_at_the_fastest_pace_until_something_is_measured`）
+        frame(&mut c, 1, 20, 480, 480, None);
         let mut seen = std::collections::BTreeSet::new();
-        for id in 1..=20 {
+        for id in 2..=21 {
             frame(&mut c, id, 2, 10, 10, None);
             let p = c.pacing_bps().unwrap_or(0);
             assert!(p >= c.capacity_bps() * 5 / 4 && p <= c.capacity_bps() * 7 / 4);
@@ -735,6 +832,65 @@ mod tests {
         assert_eq!(c.take_probe_result(), Some((7, 20_000_000)));
         assert_eq!(c.capacity_bps(), 20_000_000, "收得比估计快：链路至少这么宽");
         assert!(c.wants_idle_probe());
+        // 最后一份报告比结算时刻（最后一个包之后 30 ms）早到、之后再没有报告（探测时不出帧，接收端不发反馈）：
+        // 定时调用到点照样测完
+        let mut quiet = cc();
+        for r in &results {
+            quiet.on_sent(r.sent.send_time, &r.sent);
+        }
+        quiet.on_report(Time(10_000), &results, 20_000);
+        assert_eq!(quiet.take_probe_result(), None, "还没到结算时刻");
+        quiet.on_tick(Time(10_000));
+        assert_eq!(quiet.take_probe_result(), None);
+        quiet.on_tick(Time(380 + PROBE_SETTLE_US));
+        assert_eq!(quiet.take_probe_result(), Some((7, 20_000_000)));
+        assert_eq!(quiet.capacity_bps(), 20_000_000);
+    }
+
+    /// 每个测完的帧给出“链路至少多宽”（取收包和发送速率里小的，不和估计比），取走一次清空；两个包的帧没有。
+    #[test]
+    fn a_measured_frame_gives_a_lower_bound_for_the_start_probe() {
+        let mut c = cc();
+        assert_eq!(c.take_frame_bound(), None);
+        // 1200 字节每 480 µs（20 Mbps），收得一样快
+        frame(&mut c, 1, 20, 480, 480, None);
+        assert_eq!(c.take_frame_bound(), Some(20_000_000));
+        assert_eq!(c.take_frame_bound(), None, "取走就清空");
+        // 收得慢（10 Mbps）：下界按收包速率；几帧里取最大的
+        frame(&mut c, 2, 20, 120, 960, None);
+        frame(&mut c, 3, 20, 120, 1_920, None);
+        assert_eq!(c.take_frame_bound(), Some(10_000_000));
+        frame(&mut c, 4, 2, 480, 480, None);
+        assert_eq!(c.take_frame_bound(), None, "两个包的帧不算");
+    }
+
+    /// 还没有任何测量时按最快的节奏发（起步要量出链路比估计宽多少）；测过以后在范围里随机。
+    #[test]
+    fn frames_go_at_the_fastest_pace_until_something_is_measured() {
+        let mut c = cc();
+        let sent = |c: &mut FrameCc, id: u32| {
+            let p = SentPacket {
+                seq: id * 1000,
+                send_time: Time(u64::from(id) * 1_000_000),
+                size: 1200,
+                kind: PacketKind::Media,
+                frame: Some(id),
+            };
+            c.on_sent(p.send_time, &p);
+        };
+        for id in 1..=5 {
+            sent(&mut c, id);
+            assert_eq!(c.pacing_bps(), Some(2_000_000 * PACE_PERMILLE.1 / 1000));
+        }
+        frame(&mut c, 10, 20, 480, 480, None);
+        let paces: Vec<u64> = (2_000..2_020)
+            .map(|id| {
+                sent(&mut c, id);
+                c.pace_permille
+            })
+            .collect();
+        assert!(paces.iter().all(|p| (PACE_PERMILLE.0..=PACE_PERMILLE.1).contains(p)));
+        assert!(paces.iter().any(|&p| p < PACE_PERMILLE.1), "{paces:?}");
     }
 
     #[test]

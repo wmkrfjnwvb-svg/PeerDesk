@@ -471,10 +471,14 @@ const IDLE_PROBE_SCALE: u64 = 4;
 /// 静止探测的组号从这里起（和网络控制器的探测组号分开）。
 const IDLE_PROBE_ID_BASE: u32 = 0x8000_0000;
 
-/// 第一个关键帧的送达速度（字节 ÷ 从发出到确认扣掉往返时间）至少是当时码率的这么多（千分比）才起步探测。
+/// 有一帧证明链路至少是起步码率的这么多（千分比）才起步探测（帧的下界见
+/// [`crate::estimator::RateEstimator::take_frame_bound`]：收包跨度对发送跨度，两边只用差值）。
 /// 链路只比起步码率宽一点时探测包反而添堵：先探测再出画面时微软窄带轨迹卡顿 76 → 130 次，门槛 0.8 倍时
-/// 76 → 87 次（多在 1–8 Mbps 的轨迹），2 倍时和不探一样。不扣往返时间的话，小关键帧（十几 KB）测的主要是往返
-/// 时间：30 Mbps、往返 30 ms 的链路只算出 1.7 Mbps。
+/// 76 → 87 次（多在 1–8 Mbps 的轨迹），2 倍时和不探一样。
+///
+/// 以前按第一个关键帧“从发出到确认”的时间算送达速度：这个时间里有反馈间隔、Wi-Fi 抖动，速度还被我们自己的
+/// 节奏（容量的 1.25–1.75 倍）封顶，量的是自己发得多快、不是链路多宽。局域网复刻种子 10（25 Mbps Wi-Fi）：
+/// 6 KB 的关键帧送了 70 ms，算成 841 kbps，没探；码率停在 1 Mbps 十秒，第一个 51 KB 的帧等了 210 ms。
 const START_PROBE_GATE_PERMILLE: u64 = 2000;
 /// 起步探测（见 [`MediaSender::set_start_probe`]）：第一组按起步码率的几倍，达到目标的多少（千分比）就按
 /// 结果的几倍接着探；每组匀速发多久（微秒）；最多探多久（微秒，到时不管有没有探完都开始出画面）。
@@ -494,7 +498,7 @@ const START_PROBE_MAX_US: u64 = 1_000_000;
 /// 起步探测的组号从这里起（和静止探测、网络控制器的探测组号分开）。
 const START_PROBE_ID_BASE: u32 = 0x4000_0000;
 
-/// 等第一个关键帧送到最多等这么久（微秒），到点就不做起步探测、结束“起步”。之后探测本身最多
+/// 等一帧证明链路够宽最多等这么久（微秒），到点就不做起步探测、结束“起步”。之后探测本身最多
 /// [`START_PROBE_MAX_US`]，所以“起步”最长 3 秒，每个状态都走得完。
 /// 2 秒的依据：144 次微软轨迹里“起步”实际持续 0.2–0.8 秒（中位 0.2 秒，最长 0.81 秒），大屏 Wi-Fi 场景 0.46 秒；
 /// 2 秒也是“第一幅画面”的门槛。2 秒还没确认的关键帧算下来不可能比起步码率快 2 倍（探测的条件），本来也不会探。
@@ -509,8 +513,10 @@ const RUN_PROBE_ID_BASE: u32 = 0x2000_0000;
 /// 起步探测的进度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StartProbe {
-    /// 发出第一组的时刻（还在等第一个关键帧送到时为 `None`）。
+    /// 发出第一组的时刻（还在等一帧证明链路够宽时为 `None`）。
     started: Option<Time>,
+    /// 起步码率（bps）：门槛按它算（等的时候下界样本会把码率推高，不能按推高后的比）。
+    from_bps: u64,
     /// 现在这一组的组号、目标速率、发出的时刻，上一组的目标速率。
     id: u32,
     target_bps: u64,
@@ -764,11 +770,18 @@ impl MediaSender {
         self.alr.set_estimate(self.rate.rate_bps());
         self.alr.on_tick(now);
         let started = *self.started.get_or_insert(now);
+        // 估计器按时间结算探测组（最后一份报告可能比结算时刻早到），结果先交回，再看起步探测要不要结束
+        self.rate.on_tick(now);
+        self.take_probe_results(now);
         if self.start_probe.is_some_and(|p| p.started.is_none())
             && now.since(started) >= START_PROBE_WAIT_MAX_US
         {
-            // 兜底：第一个关键帧这么久还没确认，链路不可能比起步码率宽多少，不探了（“起步”有了时间上限）
+            // 兜底：这么久没有一帧证明链路是起步码率的 2 倍，不探了（“起步”有了时间上限）
             self.start_probe = None;
+            self.event(format!(
+                "不做起步探测：{} 秒内没有一帧证明链路是起步码率的 2 倍",
+                START_PROBE_WAIT_MAX_US / 1_000_000
+            ));
         }
         if self
             .start_probe
@@ -838,10 +851,11 @@ impl MediaSender {
     /// 最多 1 秒。探的时候不出新帧（第一幅画面已经出来了，见 [`Self::due`]）。
     /// 为什么（2026-11-26 用户实测，Mac 2880×1800 被控、30 Mbps Wi-Fi）：1 Mbps 起步、靠画面流量慢慢升，
     /// 开头几秒每帧预算只有几 KB，大屏的字糊好几秒。先探测再出第一幅画面在窄带上更差（微软轨迹卡顿 76 → 130 次：
-    /// 探测包在瓶颈排几百毫秒、挤爆队列），所以按第一个关键帧的送达速度决定探不探。
+    /// 探测包在瓶颈排几百毫秒、挤爆队列），所以等画面帧证明链路够宽（[`START_PROBE_GATE_PERMILLE`]）才探。
     pub fn set_start_probe(&mut self, on: bool) {
         self.start_probe = (on && self.rate.wants_idle_probe()).then_some(StartProbe {
             started: None,
+            from_bps: self.rate.rate_bps(),
             id: START_PROBE_ID_BASE,
             target_bps: 0,
             sent_at: Time(0),
@@ -857,29 +871,26 @@ impl MediaSender {
         self.start_probe.is_some()
     }
 
-    /// 关键帧送到了（`bytes` 字节，从发出到确认 `took_us`）：第一个关键帧决定起步探测探不探。
-    fn key_delivered(&mut self, now: Time, bytes: u64, took_us: u64) {
-        if self.start_probe.is_none_or(|p| p.started.is_some()) {
+    /// 测完一帧，链路至少 `bound_bps`：还在等的起步探测，这一帧证明链路是起步码率的 2 倍以上就开始探。
+    /// 证明不了的帧不下结论（可能是抖动拉长了一帧），接着等下一帧，到 [`START_PROBE_WAIT_MAX_US`] 为止。
+    fn on_frame_bound(&mut self, now: Time, bound_bps: u64) {
+        let Some(p) = self.start_probe.filter(|p| p.started.is_none()) else {
             return;
-        }
-        let transfer_us = took_us.saturating_sub(self.rtt_us).max(1_000);
-        let delivered_bps = bytes.saturating_mul(8_000_000) / transfer_us;
-        let rate = self.rate.rate_bps();
-        if delivered_bps.saturating_mul(1000) < rate.saturating_mul(START_PROBE_GATE_PERMILLE) {
-            self.start_probe = None;
-            self.event(format!(
-                "不做起步探测：第一个关键帧 {bytes} 字节送了 {} ms（扣掉往返 {} ms，约 {} kbps），链路不比起步码率 {} kbps 宽多少",
-                took_us / 1000,
-                self.rtt_us / 1000,
-                delivered_bps / 1000,
-                rate / 1000
-            ));
+        };
+        if bound_bps.saturating_mul(1000) < p.from_bps.saturating_mul(START_PROBE_GATE_PERMILLE) {
             return;
         }
         if let Some(p) = self.start_probe.as_mut() {
             p.started = Some(now);
         }
-        let target = rate
+        self.event(format!(
+            "起步探测：一帧证明链路至少 {} kbps（起步码率 {} kbps 的 2 倍以上），探测链路多宽",
+            bound_bps / 1000,
+            p.from_bps / 1000
+        ));
+        let target = self
+            .rate
+            .rate_bps()
             .saturating_mul(START_PROBE_FIRST_SCALE)
             .clamp(self.cfg.min_bps, self.cfg.max_bps);
         self.start_cluster(now, target);
@@ -910,6 +921,15 @@ impl MediaSender {
         ));
     }
 
+    /// 取走估计器测完的探测组：到达报告格式里没有包串速率，起步探测的结果由估计器按到达报告测出来交回。
+    fn take_probe_results(&mut self, now: Time) {
+        while let Some((id, bps)) = self.rate.take_probe_result() {
+            if id & START_PROBE_ID_BASE != 0 {
+                self.start_probe_result(now, bps);
+            }
+        }
+    }
+
     /// 起步探测有了一个结果（接收端测得的包串速率）。
     fn start_probe_result(&mut self, now: Time, result_bps: u64) {
         let Some(p) = self.start_probe.as_mut() else {
@@ -931,7 +951,11 @@ impl MediaSender {
         self.start_probe_decide(now);
     }
 
-    /// 这一组的结果有时间回来了（往返 + 一组的时长 + 交给节奏器的等待 + 一次反馈间隔）。
+    /// 这一组的结果有时间回来了（往返 + 一组的时长 + 交给节奏器的等待 + 估计器结算一组前等的
+    /// [`crate::framecc::PROBE_SETTLE_US`] + 一次反馈间隔）。
+    ///
+    /// 以前没算估计器结算前等的 30 ms：局域网复刻种子 10 的第一组结果和截止时刻同一毫秒到，先判了“没测到结果”，
+    /// 起步探测只探了一组（链路 25 Mbps，探到 4.2 Mbps 就停）。
     fn start_probe_settled(&self, now: Time) -> bool {
         let rtt = if self.rtt_us > 0 {
             self.rtt_us
@@ -940,7 +964,12 @@ impl MediaSender {
         };
         self.start_probe.is_some_and(|p| {
             now.since(p.sent_at)
-                >= rtt.saturating_add(START_PROBE_SPAN_US + START_PROBE_TICK_US + 20_000)
+                >= rtt.saturating_add(
+                    START_PROBE_SPAN_US
+                        + START_PROBE_TICK_US
+                        + crate::framecc::PROBE_SETTLE_US
+                        + 20_000,
+                )
         })
     }
 
@@ -1038,9 +1067,12 @@ impl MediaSender {
     /// 按当前帧率，到时间编下一帧了吗。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
-        // 起步探测在探的时候不出新帧：反馈里的包串速率不分探测组和帧，帧混进来会把结果顶高
-        // （2026-11-26 独立审查）。第一幅画面已经出来了，探测最多 1 秒，一般两三百毫秒。
-        self.start_probe.is_none_or(|p| p.started.is_none()) && self.governor.due(now)
+        // 老的反馈格式：起步探测在探的时候不出新帧，反馈里的包串速率不分探测组和帧，帧混进来会把结果顶高
+        // （2026-11-26 独立审查）。到达报告按组号分开测探测组（见 `crate::framecc`），帧照常出。
+        // 探测要几轮、三百毫秒上下；探的时候不出帧，局域网复刻 12 个种子里 8 个在这期间冻结（最长等 371 ms），
+        // 照常出帧后 0 个，144 场窄带看不出差别（`docs/research/V1-framecc.md` 3.3）。
+        (self.reports || self.start_probe.is_none_or(|p| p.started.is_none()))
+            && self.governor.due(now)
     }
 
     /// 编码线程报告这一帧编了多久（微秒）、是不是硬件编码（流水线的，CPU 过载门限放宽），
@@ -1553,12 +1585,10 @@ impl MediaSender {
         if let Some(report) = report {
             let results = self.history.resolve(&report);
             self.rate.on_report(now, &results, self.rtt_us);
-            // 到达报告格式里没有包串速率：起步探测的结果由估计器按到达报告测出来交回
-            while let Some((id, bps)) = self.rate.take_probe_result() {
-                if id & START_PROBE_ID_BASE != 0 {
-                    self.start_probe_result(now, bps);
-                }
+            if let Some(bound) = self.rate.take_frame_bound() {
+                self.on_frame_bound(now, bound);
             }
+            self.take_probe_results(now);
         }
         self.observe(now, &feedback, ext);
         // 整帧重传（接收端一个分片都没收到这一帧）：展开成这一帧的全部数据分片，按同样的规则补发
@@ -1840,7 +1870,7 @@ impl MediaSender {
             Some(encoder) => encoder.on_feedback(feedback.floor, feedback.delivered),
             None => self.notes.1 = Some((feedback.floor, feedback.delivered)),
         }
-        while let Some((id, _, bytes)) = self.unacked.front().copied() {
+        while let Some((id, _, _)) = self.unacked.front().copied() {
             if id > feedback.floor {
                 break;
             }
@@ -1854,7 +1884,6 @@ impl MediaSender {
             if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == id) {
                 if delivered {
                     self.scale.on_key_delivered(now.since(sent));
-                    self.key_delivered(now, bytes, now.since(sent));
                 }
                 self.key_sent = None;
             }
@@ -2603,14 +2632,27 @@ mod tests {
             tx.on_frame(Time(0), &screen, true, 10_000).unwrap();
             tx
         };
-        // 第一个关键帧送得慢：不探
+        // 没有一帧证明链路是起步码率的 2 倍：不下结论、接着等，到 2 秒不探，写明
         let mut tx = begin();
-        tx.observe(Time(900_000), &acked(1, 0), Extension::default());
+        let start = tx.rate_bps();
+        tx.on_tick(Time(0));
+        tx.on_frame_bound(Time(100_000), start * 19 / 10);
+        assert!(tx.start_probing(), "证明不了的帧不下结论");
+        assert!(tx.take_probes().is_empty());
+        tx.on_tick(Time(START_PROBE_WAIT_MAX_US));
         assert!(!tx.start_probing());
         assert!(tx
             .take_events()
             .join("\n")
-            .contains("不做起步探测：第一个关键帧"));
+            .contains("不做起步探测：2 秒内没有一帧证明链路是起步码率的 2 倍"));
+        // 门槛按起步码率算：等的时候码率被下界样本推高了也一样
+        let mut tx = begin();
+        tx.rate.on_start_probe(Time(0), start * 3);
+        assert!(tx.rate_bps() > start);
+        tx.on_frame_bound(Time(100_000), start * 2);
+        assert!(tx.start_probing());
+        assert_eq!(tx.take_probes().len(), 1, "2 倍起步码率：开始探");
+        assert!(tx.take_events().join("\n").contains("一帧证明链路至少"));
         // 有丢包：不探
         let mut tx = begin();
         tx.observe(Time(5_000), &acked(0, 50), Extension::default());
@@ -2618,14 +2660,14 @@ mod tests {
         assert!(tx.take_events().join("\n").contains("不做起步探测：有丢包"));
         // 探了，到 1 秒没测到结果
         let mut tx = begin();
-        tx.observe(Time(10_000), &acked(1, 0), Extension::default());
+        tx.on_frame_bound(Time(10_000), start * 2);
         assert!(tx.start_probing(), "在探");
         tx.on_tick(Time(10_000 + START_PROBE_MAX_US));
         assert!(!tx.start_probing());
         assert!(tx.take_events().join("\n").contains("没测到结果"));
         // 探了，有结论
         let mut tx = begin();
-        tx.observe(Time(10_000), &acked(1, 0), Extension::default());
+        tx.on_frame_bound(Time(10_000), start * 2);
         tx.observe(
             Time(60_000),
             &Feedback::default(),
@@ -3565,33 +3607,29 @@ mod tests {
         );
     }
 
-    /// 起步探测：第一个关键帧送得够快才探；按 4 倍逐组往上探，探不上去就停，容量定为测得的值
+    /// 起步探测：有一帧证明链路是起步码率的 2 倍才探；按 4 倍逐组往上探，探不上去就停，容量定为测得的值
     /// （frame-v1 的码率是容量的 70%，见 [`crate::framecc::UTIL_PERMILLE`]）。
     #[test]
-    fn the_start_probe_climbs_until_the_link_saturates_after_a_fast_first_keyframe() {
+    fn the_start_probe_climbs_until_the_link_saturates_after_a_fast_frame() {
         let train = |bps: u64| Extension {
             train_bytes_per_s: u32::try_from(bps / 8).unwrap(),
             ..Extension::default()
         };
-        let acked = |id: u32| Feedback {
-            floor: id,
-            delivered: 1,
-            ..Feedback::default()
-        };
         let screen = Screen::new(64, 64, 1);
-        // 第一个关键帧 `took` 微秒送到
-        let begin = |took: u64| {
+        // 第一帧测得链路至少是起步码率的 `times` 倍
+        let begin = |times: u64| {
             let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
             tx.set_start_probe(true);
             assert!(tx.start_probing());
             assert!(tx.due(Time(0)), "第一幅画面照常出");
             tx.on_tick(Time(0));
-            assert!(tx.take_probes().is_empty(), "关键帧送到之前不探");
+            assert!(tx.take_probes().is_empty(), "帧证明链路够宽之前不探");
             tx.on_frame(Time(0), &screen, true, 10_000).unwrap();
-            tx.observe(Time(took), &acked(1), Extension::default());
+            let start = tx.rate_bps();
+            tx.on_frame_bound(Time(10_000), start * times);
             tx
         };
-        let mut tx = begin(10_000);
+        let mut tx = begin(2);
         let start = tx.rate_bps();
         // 第一组：码率的 4 倍，匀速发 30 ms
         let first = tx.take_probes();
@@ -3605,8 +3643,12 @@ mod tests {
                 .unwrap()
                 .max(START_PROBE_MIN_PACKETS)
         );
-        // 探的时候不出新帧
-        assert!(!tx.due(Time(20_000)));
+        // 老的反馈格式：探的时候不出新帧（包串速率分不清探测组和帧）；到达报告按组号测，帧照常出
+        // （40 ms：离上一帧过了一个帧间隔，只剩探测在挡）
+        assert!(!tx.due(Time(40_000)));
+        tx.set_reports(true);
+        assert!(tx.due(Time(40_000)));
+        tx.set_reports(false);
         // 达到目标：按结果的 2 倍接着探
         let reach = first[0].target_bps;
         tx.observe(Time(60_000), &Feedback::default(), train(reach));
@@ -3629,28 +3671,28 @@ mod tests {
             .iter()
             .any(|e| e.contains("起步探测") && e.contains(&format!("{} kbps", got / 1000))));
         // 结果比上一组目标高：一定是这一组的，马上算；比这一组目标还高的（帧的包串）按目标算
-        let mut quick = begin(10_000);
+        let mut quick = begin(2);
         quick.observe(Time(40_000), &Feedback::default(), train(reach));
         quick.take_probes();
         quick.observe(Time(50_000), &Feedback::default(), train(got));
         assert!(!quick.start_probing());
         assert_eq!(quick.rate_bps(), got * 7 / 10);
-        let mut capped = begin(10_000);
+        let mut capped = begin(2);
         capped.observe(Time(40_000), &Feedback::default(), train(reach));
         let target = capped.take_probes()[0].target_bps;
         capped.observe(Time(500_000), &Feedback::default(), train(target * 10));
         assert!(capped.take_probes()[0].target_bps <= cfg().max_bps);
         // 1 秒还没探完：按测到的定；什么都没测到：码率不动，写明
-        // 一直没有结果：这一组的结果该回来的时候（往返 + 30 ms + 25 ms + 20 ms）就结束，码率不动，写明
-        let mut slow = begin(10_000);
+        // 一直没有结果：这一组的结果该回来的时候（往返 + 30 ms + 25 ms + 估计器结算前的 30 ms + 20 ms）就结束，码率不动，写明
+        let mut slow = begin(2);
         slow.on_tick(Time(60_000));
         assert!(slow.start_probing());
-        slow.on_tick(Time(120_000));
+        slow.on_tick(Time(150_000));
         assert!(!slow.start_probing());
         assert_eq!(slow.rate_bps(), start);
         assert!(slow.take_events().iter().any(|e| e.contains("没测到结果")));
         // 结果一直在来、一直达标（每组都按结果的 2 倍接着探）：最多 1 秒
-        let mut long = begin(10_000);
+        let mut long = begin(2);
         let mut t = 10_000;
         while long.start_probing() && t < 2_000_000 {
             t += 20_000;
@@ -3662,12 +3704,12 @@ mod tests {
         }
         assert!(t <= 1_100_000, "{t}");
         // 上一组收尾的结果晚到、这一组再没有结果：到时间按这一轮收到的判（不干等到 1 秒）
-        let mut late = begin(10_000);
+        let mut late = begin(2);
         late.observe(Time(40_000), &Feedback::default(), train(reach));
         let target = late.take_probes()[0].target_bps;
         late.observe(Time(50_000), &Feedback::default(), train(reach - 100_000));
         assert!(late.start_probing());
-        late.on_tick(Time(40_000 + 90_000));
+        late.on_tick(Time(40_000 + 120_000));
         assert!(
             !late.start_probing(),
             "目标 {target}，这一轮最高 {} kbps 不到七成",
@@ -3678,8 +3720,10 @@ mod tests {
             reach * 7 / 10,
             "容量按最高的一次结果（第一组达标的）"
         );
-        // 第一个关键帧送得比起步码率还慢（窄带）：不探
-        let mut narrow = begin(5_000_000);
+        // 帧只证明链路和起步码率差不多宽（窄带）：不探（等到 2 秒）
+        let mut narrow = begin(1);
+        assert!(narrow.take_probes().is_empty());
+        narrow.on_tick(Time(START_PROBE_WAIT_MAX_US));
         assert!(!narrow.start_probing());
         assert!(narrow.take_probes().is_empty());
         assert!(narrow

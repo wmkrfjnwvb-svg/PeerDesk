@@ -627,6 +627,9 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     /// 一份到达报告（已对账）。
     fn on_report(&mut self, _now: Time, _packets: &[PacketResult], _rtt_us: u64) {}
 
+    /// 定时调用（发送端的定时任务，约 25 ms）：按时间要做的结算（见 [`crate::framecc`] 的探测组）。
+    fn on_tick(&mut self, _now: Time) {}
+
     /// 节奏器的发送速率；`None` 表示按老规则（见 [`crate::pacer::rate_for`]）。
     fn pacing_bps(&self) -> Option<u64> {
         None
@@ -640,6 +643,12 @@ pub trait RateEstimator: Send + std::fmt::Debug {
 
     /// 取走一个按到达报告测出来的探测组结果 `(组号, 收包速率 bps)`（起步探测靠它判断要不要接着往上探）。
     fn take_probe_result(&mut self) -> Option<(u32, u64)> {
+        None
+    }
+
+    /// 取走上次取走之后测完的帧里最大的下界（比特每秒）：这一帧收得多快（取收包和发送速率里小的），链路至少这么宽。
+    /// 起步探测靠它决定探不探（见 [`crate::media::MediaSender::set_start_probe`]）。
+    fn take_frame_bound(&mut self) -> Option<u64> {
         None
     }
 
