@@ -3431,6 +3431,7 @@ dependencies = [
 name = "peerdesk-e2e"
 version = "0.1.0"
 dependencies = [
+ "log",
  "peerdesk-core",
  "peerdesk-media",
  "peerdesk-platform",

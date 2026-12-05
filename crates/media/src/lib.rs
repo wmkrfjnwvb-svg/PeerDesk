@@ -32,6 +32,8 @@ pub mod slice_qp;
 #[cfg(feature = "soft")]
 pub mod soft;
 pub mod stall;
+#[cfg(any(windows, test))]
+mod texture_gate;
 #[cfg(target_os = "linux")]
 mod vaapi;
 use backend::{EncoderBackend, Finished, FrameAsk, FrameInput, Rates, Submitted};
@@ -496,7 +498,7 @@ pub enum GpuInput {
 /// Media Foundation 编码器能不能在显卡上直接取这一帧（拷进它自己的纹理），不能时为什么。
 ///
 /// - `encoder_luid`：交给编码器的 D3D11 设备在哪块显卡上（编码器打开时没给设备为 `None`，只收内存里的画面）；
-/// - `off`：之前在显卡上直接交失败过的原因（这个进程之后都读回，见 `mf.rs` 的 `TEXTURE_OFF`）。
+/// - `off`：现在不在显卡上直接交的原因（之前失败过、还没到再试的时间，或者已经关掉；见 [`texture_gate`]）。
 ///
 /// 只有采集的纹理和编码器的设备在**同一块显卡**上（LUID 相同）才行：共享纹理不能跨显卡打开，跨显卡只能经过内存。
 /// 依据：Chrome 的 Media Foundation 编码器同样先比较 LUID（`media_foundation_video_encode_accelerator_win.cc`
@@ -516,9 +518,7 @@ fn texture_input(encoder_luid: Option<u64>, off: Option<&str>, handle: &GpuHandl
         return readback("编码器打开时没有用显卡设备（只收内存里的画面）".to_owned());
     };
     if let Some(why) = off {
-        return readback(format!(
-            "之前在显卡上直接交失败过（{why}），这个进程之后都读回"
-        ));
+        return readback(why.to_owned());
     }
     if adapter_luid == 0 {
         return readback("不知道采集在哪块显卡上（读不到显卡的 LUID）".to_owned());
@@ -696,7 +696,7 @@ impl HardwareEncoder for mf::MfEncoder {
         true
     }
     fn gpu_input(&self, handle: &GpuHandle) -> GpuInput {
-        texture_input(self.adapter_luid(), mf::texture_off(), handle)
+        texture_input(self.adapter_luid(), mf::texture_off().as_deref(), handle)
     }
     fn encode_gpu(
         &mut self,
@@ -987,6 +987,8 @@ enum Hw {
     Off,
     /// 交给硬件了，还没有编好的帧。
     Pending,
+    /// 决定这一帧不编（补清晰补不动了，见 [`H264Encoder::hw_plan`]）：没有交给硬件，不会有它的帧。
+    Skipped,
     /// 取回一个编好的帧：码流（空表示编码器丢了这一帧）、是否关键帧、是否刚打开。
     Frame(Vec<u8>, bool, bool),
 }
@@ -1325,7 +1327,7 @@ impl H264Encoder {
         let bps = self.hw_bps(bps, w, h);
         self.hw_last_bps = bps;
         let Some((bps, plan)) = self.hw_plan(changed, self.force_key || reopen, bps, w, h) else {
-            return Hw::Pending;
+            return Hw::Skipped;
         };
         let packing = std::time::Instant::now();
         color::i420_to_nv12(
@@ -1437,7 +1439,7 @@ impl H264Encoder {
             usize::from(w),
             usize::from(h),
         ) else {
-            return Ok(Hw::Pending);
+            return Ok(Hw::Skipped);
         };
         let force_key = self.force_key || reopen;
         let handle = frame.handle();
@@ -1565,7 +1567,7 @@ impl H264Encoder {
                     Hw::Frame(data, key, fresh) if !data.is_empty() => {
                         Some(self.finish(&data, key, size, false, fresh, None))
                     }
-                    Hw::Frame(..) | Hw::Pending | Hw::Off => None,
+                    Hw::Frame(..) | Hw::Pending | Hw::Skipped | Hw::Off => None,
                 });
             }
             if self.refine_left == 0 || !self.stopped() {
@@ -1613,6 +1615,17 @@ impl H264Encoder {
             }
             // 还没编好，或编码器丢了这一帧：这一次没有帧发（之后再取）
             Hw::Frame(..) | Hw::Pending => {
+                self.timing.convert_us = self.convert_us.saturating_sub(self.timing.scale_us);
+                return Ok(None);
+            }
+            // 决定不编。显卡画面是先定怎么编、再准备画面，这一次什么都没干：不算编码任务（宽高为 0，和只取硬件
+            // 攒着的帧那几次一样），不然诊断里多出一次“准备画面 0 ms、交法是默认的 CPU 转换”的任务。
+            // CPU 画面定之前已经转过颜色，那是真花的时间，照实报。
+            Hw::Skipped => {
+                if matches!(input, Input::Gpu(_)) {
+                    self.timing.width = 0;
+                    self.timing.height = 0;
+                }
                 self.timing.convert_us = self.convert_us.saturating_sub(self.timing.scale_us);
                 return Ok(None);
             }
@@ -3218,6 +3231,58 @@ mod tests {
         assert_eq!(script(|s| s.opens), 4);
     }
 
+    /// 回归（2026-11-29 办公室 Quick Sync 机器，`hw_quality` 的显卡上拷测量）：105 个硬件编码任务里有 1 个报的是
+    /// “CPU 转换颜色”。那一个是补清晰补不动的那一次（再降一步 QP 的量链路一次装不下，Quick Sync 在 7.4 Mbps 上
+    /// 停在 QP 18）：决定不编，显卡画面没准备、也没交给编码器，却照样报成一次编码任务（有宽高、交法是默认值）。
+    /// 没干活的这一次不算编码任务（宽为 0，和只取攒着的帧那几次一样）；真交给编码器的每一次都报实际走的那条路。
+    #[test]
+    fn a_refine_that_is_declined_is_not_reported_as_an_encode_task() {
+        // 画面大、预算小到一步也补不动（和 hardware_that_takes_qp_is_driven_by_our_qp_control 里的出口同一个）
+        script(|s| {
+            *s = Script {
+                floor: Some(16),
+                honest: true,
+                bytes: 200_000,
+                ..Script::default()
+            };
+        });
+        let mut enc = H264Encoder::new(30).with_hardware(scripted);
+        let g = gpu_frame(1280, 720);
+        let frame = Frame::Gpu(g.clone());
+        assert!(enc.encode_frame(1, &frame, true, 1).unwrap().is_some());
+        let t = enc.timing();
+        assert!(t.hardware && (t.width, t.height) == (1280, 720), "{t:?}");
+        assert_eq!(t.input, InputPath::AsIs);
+        let mut declined = 0;
+        for id in 2..60 {
+            let wanted = enc.wants_refine();
+            let before = script(|s| s.bps.len());
+            assert!(enc.encode_frame(id, &frame, false, 1).unwrap().is_none());
+            assert_eq!(script(|s| s.bps.len()), before, "没有交给编码器");
+            // 之前还想补、这一次之后不想了：就是决定不编的那一次
+            declined += u32::from(wanted && !enc.wants_refine());
+            let t = enc.timing();
+            assert_eq!((t.width, t.height), (0, 0), "第 {id} 次不是编码任务：{t:?}");
+            assert_eq!((t.convert_us, t.wait_us), (0, 0), "{t:?}");
+        }
+        assert_eq!(declined, 1, "补不动的那一次走到了");
+        assert_eq!(g.reads(), 0);
+        // CPU 画面：决定不编之前已经转过颜色（先转换、后定怎么编），这一次干了活，照实报
+        let screen = Screen::new(1280, 720, 0x0080_8080);
+        let mut enc = H264Encoder::new(30).with_hardware(scripted);
+        assert!(enc.encode(1, &screen, true, 1).unwrap().is_some());
+        let mut worked = 0;
+        for id in 2..60 {
+            assert!(enc.encode(id, &screen, false, 1).unwrap().is_none());
+            let t = enc.timing();
+            if t.width > 0 {
+                assert!(t.hardware && t.input == InputPath::Cpu, "{t:?}");
+                worked += 1;
+            }
+        }
+        assert_eq!(worked, 1);
+    }
+
     /// 编码器说认逐帧 QP、实际不照办（码流里的 QP 和要的差很多）：几帧之后改回它自己的码控，重开、出关键帧。
     #[test]
     fn hardware_that_ignores_our_qp_goes_back_to_its_own_rate_control() {
@@ -3909,8 +3974,8 @@ mod tests {
             (why(Some(7), None, tex(7, none)), "没有共享句柄"),
             (why(None, None, tex(7, some)), "没有用显卡设备"),
             (
-                why(Some(7), Some("打不开"), tex(7, some)),
-                "失败过（打不开）",
+                why(Some(7), Some("失败过（打不开），30 秒后再试"), tex(7, some)),
+                "失败过（打不开），30 秒后再试",
             ),
             (why(Some(7), None, GpuHandle::None), "不是 D3D11 纹理"),
             (

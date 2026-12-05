@@ -30,6 +30,22 @@ use peerdesk_platform::TextureSource;
 
 use super::{quantile, replay, size_from_env, Out, Step, FPS, MID};
 
+/// 编码器的日志打到测量输出里（“视频编码：”那几行：打开了哪个编码器、显卡画面怎么交、回退的原因）。
+/// 回退必须有原因：哪个任务没走该走的路，对着这些行就能查到。
+struct ShowLogs;
+
+impl log::Log for ShowLogs {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        println!("    [日志 {}] {}", record.level(), record.args());
+    }
+    fn flush(&self) {}
+}
+
+static LOGS: ShowLogs = ShowLogs;
+
 /// 套在真的编码器外面，只说“读回内存再交”，别的都照转：量读回那条路。
 #[derive(Debug)]
 struct MemoryOnly(Box<dyn HardwareEncoder>);
@@ -166,13 +182,30 @@ fn report(
     want: InputPath,
 ) -> (String, f64) {
     let hw: Vec<&EncodeTiming> = timed.iter().filter(|t| t.hardware).collect();
-    let wrong = hw.iter().filter(|t| t.input != want).count();
+    // 没走该走的路的任务：第几个、报的是哪条路、准备和编码各用了多久（都是 0 说明这一次根本没干活）
+    let wrong: Vec<String> = timed
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.hardware && t.input != want)
+        .map(|(i, t)| {
+            format!(
+                "第 {} 个（共 {}）：{}，准备 {} µs，编码器 {} µs",
+                i + 1,
+                timed.len(),
+                t.input.describe(),
+                t.convert_us,
+                t.encode_us
+            )
+        })
+        .collect();
     assert!(
-        !hw.is_empty() && wrong == 0,
-        "{label}：{} 个硬件编码任务里有 {wrong} 个没走“{}”（软件编码的任务 {} 个），看日志里“视频编码：”那几行的原因",
+        !hw.is_empty() && wrong.is_empty(),
+        "{label}：{} 个硬件编码任务里有 {} 个没走“{}”（软件编码的任务 {} 个）：{}。原因看上面“视频编码：”那几行日志",
         hw.len(),
+        wrong.len(),
         want.describe(),
         timed.len() - hw.len(),
+        wrong.join("；"),
     );
     let prep = |f: fn(&EncodeTiming) -> u64| hw.iter().map(|t| f(t) as f64).collect::<Vec<f64>>();
     let all = mean(outs.iter().map(|o| o.psnr.0));
@@ -203,6 +236,9 @@ fn gpu_texture_input_matches_readback_quality() {
         "# 显卡画面交给 Media Foundation 编码器：显卡上拷 vs 读回内存，{}×{}，{FPS} 帧",
         size.0, size.1
     );
+    if log::set_logger(&LOGS).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
     let source = TextureSource::open(size).unwrap();
     // 先问这台机器上的编码器能不能在显卡上直接取：不能就说清楚为什么（门槛量的是这条路，不能拿读回的数字顶）
     let probe =
