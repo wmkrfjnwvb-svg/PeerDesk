@@ -367,9 +367,16 @@ mod tests {
         assert_eq!(board.status(&a), Presence::Unknown(Why::Starting));
         board.restart();
         assert_eq!(board.status(&a), Presence::Unknown(Why::Starting));
-        for why in [Why::TooMany, Why::NoFingerprint, Why::Direct] {
+        for why in [Why::Starting, Why::TooMany, Why::NoFingerprint, Why::Direct] {
             assert!(!why.text(&ZH).is_empty() && !why.text(&EN).is_empty());
         }
+    }
+
+    #[test]
+    fn a_new_board_knows_nothing() {
+        let board = Board::default();
+        let a = device("123456789", Some(A), 0);
+        assert_eq!(board.status(&a), Presence::Unknown(Why::Starting));
     }
 
     #[test]

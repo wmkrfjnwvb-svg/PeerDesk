@@ -128,9 +128,6 @@ async fn run(
         };
         // 退避期间界面可以换设备列表，但不提前重连（否则服务器连不上时每次改列表都去敲一次）。
         tokio::time::sleep(wait).await;
-        if ids.has_changed().is_err() {
-            return;
-        }
     }
 }
 
@@ -247,5 +244,46 @@ mod tests {
     #[test]
     fn the_gap_clears_the_server_rate_limit() {
         assert!(MIN_GAP > crate::service::WATCH_INTERVAL);
+    }
+
+    fn pair() -> (Arc<Node>, Server, crate::service::SignalService) {
+        let policy = peerdesk_core::crypto::Policy::recommended();
+        let id = crate::Identity::generate().unwrap();
+        let server_node = Arc::new(Node::bind(([127, 0, 0, 1], 0).into(), &id, &policy).unwrap());
+        let server = Server {
+            addr: server_node.local_addr().unwrap(),
+            pin: Some(id.fingerprint()),
+        };
+        let service = crate::service::SignalService::start(server_node, None);
+        let me = crate::Identity::generate().unwrap();
+        let node = Arc::new(Node::bind(([127, 0, 0, 1], 0).into(), &me, &policy).unwrap());
+        (node, server, service)
+    }
+
+    /// 订阅集合的发送端没了（调用方不要订阅了）：任务自己结束，不留在后台空转。
+    #[tokio::test]
+    async fn the_task_ends_when_nobody_can_change_the_watch_set_any_more() {
+        let (node, server, _service) = pair();
+        // 还没连接的时候
+        let (tx, rx) = watch::channel(Vec::new());
+        drop(tx);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run(Arc::clone(&node), server, rx, |_| {}),
+        )
+        .await
+        .unwrap();
+        // 已经连着订阅的时候
+        let (tx, rx) = watch::channel(vec![[1u8; 32]]);
+        let (events, mut live) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run(node, server, rx, move |e| {
+            let _ = events.send(e);
+        }));
+        while live.recv().await != Some(WatchEvent::Live) {}
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

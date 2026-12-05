@@ -666,3 +666,35 @@ async fn an_old_client_is_served_as_before_while_someone_watches() {
     .unwrap();
     assert_eq!(read_signal(&mut recv2).await.unwrap(), SignalMsg::NotFound);
 }
+
+/// 服务器对节点列表的问题回了别的东西：当作断了，报原因，不是卡住。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_answers_nonsense_is_reported_as_lost() {
+    let id = Identity::generate().unwrap();
+    let node = Arc::new(Node::bind(any(), &id, &Policy::recommended()).unwrap());
+    let server = Server {
+        addr: node.local_addr().unwrap(),
+        pin: Some(id.fingerprint()),
+    };
+    tokio::spawn(async move {
+        while let Some(Ok(link)) = node.accept().await {
+            tokio::spawn(async move {
+                let (mut send, mut recv) = link.accept_stream().await.unwrap();
+                read_kind(&mut recv).await.unwrap();
+                while raw_message(&mut recv).await.is_some() {
+                    write_signal(&mut send, &SignalMsg::NotFound).await.unwrap();
+                }
+            });
+        }
+    });
+    let (watcher, mut events, _node) = watcher(server);
+    watcher.set(&[[1; 32]]);
+    let (lost, _) = expect(&mut events, Duration::from_secs(5), "Lost", |e| {
+        matches!(e, WatchEvent::Lost(_))
+    })
+    .await;
+    assert!(
+        matches!(&lost, WatchEvent::Lost(why) if why.contains("节点列表")),
+        "{lost:?}"
+    );
+}

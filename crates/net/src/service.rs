@@ -822,6 +822,47 @@ mod tests {
         assert_ne!(code_candidate(&[1; 32], 1), code_candidate(&[2; 32], 1));
     }
 
+    /// 订阅者的发件箱满了或者已经关了：丢掉这一条，不阻塞，也不影响别的订阅者。
+    #[test]
+    fn presence_push_skips_a_full_or_closed_outbox() {
+        let mut registry = Registry::new();
+        let device = [5; 32];
+        for conn in [1, 2, 3] {
+            registry.watch(conn, &[device]);
+        }
+        let (full_tx, mut full_rx) = mpsc::channel(1);
+        let (ok_tx, mut ok_rx) = mpsc::channel(4);
+        let (closed_tx, closed_rx) = mpsc::channel(1);
+        drop(closed_rx);
+        let outboxes = Mutex::new(BTreeMap::from([(1, full_tx), (2, ok_tx), (3, closed_tx)]));
+        let up = [(device, true)];
+        push_presence(&registry, &outboxes, &up);
+        push_presence(&registry, &outboxes, &[(device, false)]);
+        // 满的那个只留下第一条；正常的那个两条都收到，顺序不乱
+        assert_eq!(
+            full_rx.try_recv().ok(),
+            Some(SignalMsg::Presence {
+                items: vec![(device, true)]
+            })
+        );
+        assert!(full_rx.try_recv().is_err());
+        assert_eq!(
+            ok_rx.try_recv().ok(),
+            Some(SignalMsg::Presence {
+                items: vec![(device, true)]
+            })
+        );
+        assert_eq!(
+            ok_rx.try_recv().ok(),
+            Some(SignalMsg::Presence {
+                items: vec![(device, false)]
+            })
+        );
+        // 没订阅的设备没有人收到
+        push_presence(&registry, &outboxes, &[([9; 32], true)]);
+        assert!(ok_rx.try_recv().is_err());
+    }
+
     #[test]
     fn remember_clears_when_full() {
         let a: SocketAddr = "1.2.3.4:5"
