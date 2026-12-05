@@ -8,7 +8,7 @@
 //!
 //! # 做法（“implib”技术：转发桩）
 //! 1. 本文件用 `global_asm!` 为 cros-libva、cros-codecs、gbm-sys 会引用的每个 C 函数各定义一个同名的小跳板：
-//!    `jmp *槽`（x86_64）或 `adrp/ldr/br`（aarch64），不碰参数、返回值，所以不需要知道函数的签名；
+//!    `jmp *槽`（x86_64），不碰参数、返回值，所以不需要知道函数的签名；
 //!    槽放在 `pdstub` 段里，和函数名连成一条记录（名字指针、槽）。
 //! 2. 链接时这些符号由本文件定义，`-lva`、`-lva-drm`、`-lgbm` 不再有未解析的符号可解，rustc 默认的
 //!    `--as-needed` 会把它们丢掉，`DT_NEEDED` 里就没有了。（构建机器仍要装 libva-dev、libgbm-dev：`-l` 要找得到库，
@@ -26,7 +26,8 @@
 //!   只能自己做转发，同样要桩。
 //! - 把 VA-API 放进单独的辅助进程：架构改动太大，帧要跨进程拷贝。
 //!
-//! 只在 x86_64、aarch64 的 Linux 上做转发桩（其他架构保持原来的硬性链接，[`ensure`] 直接成功）。
+//! 只在 x86_64 的 Linux 上做转发桩（我们只发 x86_64 的 Linux 包；其他架构保持原来的硬性链接，[`ensure`] 直接成功。
+//! aarch64 的跳板等有机器能编、能测时再加，不放没编过的汇编）。
 //! 覆盖率统计不含这个文件（`unsafe` 和系统接口；判断和文字在 `va_libs.rs`，全部覆盖）。
 //! 防回退：`tests/no_hard_link.rs` 读测试程序自己的 `DT_NEEDED`，出现 va、gbm 就失败；打包脚本里也有同样的检查。
 #![allow(unsafe_code)]
@@ -53,7 +54,7 @@ struct Entry {
     slot: AtomicUsize,
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 mod stubs {
     use std::arch::global_asm;
 
@@ -97,60 +98,6 @@ mod stubs {
                 ".quad {unavailable}\n",
                 ".popsection\n",
                 ".pushsection .rodata.pdstub,\"a\",@progbits\n",
-                ".Lpdname_",
-                stringify!($name),
-                ":\n",
-                ".asciz \"",
-                stringify!($name),
-                "\"\n",
-                ".popsection\n",
-            )
-        };
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    macro_rules! tramp {
-        ($name:ident) => {
-            concat!(
-                ".pushsection .text.pdstub_",
-                stringify!($name),
-                ",\"ax\",%progbits\n",
-                ".globl ",
-                stringify!($name),
-                "\n",
-                ".hidden ",
-                stringify!($name),
-                "\n",
-                ".type ",
-                stringify!($name),
-                ",%function\n",
-                ".p2align 4\n",
-                stringify!($name),
-                ":\n",
-                "  adrp x16, .Lpdslot_",
-                stringify!($name),
-                "\n",
-                "  ldr x16, [x16, :lo12:.Lpdslot_",
-                stringify!($name),
-                "]\n",
-                "  br x16\n",
-                ".size ",
-                stringify!($name),
-                ", .-",
-                stringify!($name),
-                "\n",
-                ".popsection\n",
-                ".pushsection pdstub,\"aw\",%progbits\n",
-                ".p2align 3\n",
-                ".quad .Lpdname_",
-                stringify!($name),
-                "\n",
-                ".Lpdslot_",
-                stringify!($name),
-                ":\n",
-                ".quad {unavailable}\n",
-                ".popsection\n",
-                ".pushsection .rodata.pdstub,\"a\",%progbits\n",
                 ".Lpdname_",
                 stringify!($name),
                 ":\n",
@@ -306,20 +253,20 @@ pub fn ensure() -> Result<(), String> {
         .clone()
 }
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(target_arch = "x86_64"))]
 fn load(_dir: Option<&OsStr>) -> Result<(), String> {
     // 没有转发桩的架构：库是硬性链接的，能启动就说明库在
     Ok(())
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 extern "C" {
     static __start_pdstub: Entry;
     static __stop_pdstub: Entry;
 }
 
 /// 所有记录。
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 fn entries() -> &'static [Entry] {
     // SAFETY: `pdstub` 段由上面的 `global_asm!` 生成，里面只有 `Entry` 大小（16 字节）对齐 8 的记录；
     // 链接器给的 `__start_pdstub`、`__stop_pdstub` 是段的头和尾，段在程序的整个运行期间有效、只被本文件读写
@@ -359,7 +306,7 @@ fn last_error() -> String {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 fn load(dir: Option<&OsStr>) -> Result<(), String> {
     let mut failed: Vec<(Lib, String)> = Vec::new();
     let mut handles: Vec<(Lib, *mut c_void)> = Vec::new();
@@ -405,7 +352,7 @@ fn load(dir: Option<&OsStr>) -> Result<(), String> {
 }
 
 /// 编码、解码一定要有的函数：缺了说明库太旧。
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 const REQUIRED: &[&str] = &[
     "vaInitialize",
     "vaTerminate",
@@ -426,7 +373,7 @@ const REQUIRED: &[&str] = &[
 mod tests {
     use super::*;
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn every_stub_has_a_name_and_a_lib() {
         let all = entries();
@@ -439,7 +386,7 @@ mod tests {
     }
 
     /// 指向不存在的目录：三个库都加载不上，原因写明缺哪个、装哪个包，不崩溃。
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn missing_libraries_give_a_reason_and_do_not_crash() {
         let err = load(Some(OsStr::new("/nonexistent-peerdesk-va"))).unwrap_err();
@@ -460,7 +407,7 @@ mod tests {
 
     /// 库在的机器上：转发桩真的把调用转到了系统的 libva（`vaErrorStr(0)` 是 "success"）。
     /// 库不在的机器（CI 之外的最小系统）上跳过，不算失败。
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn stubs_forward_to_the_real_library_when_it_is_installed() {
         extern "C" {
