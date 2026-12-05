@@ -308,15 +308,12 @@ fn decode_latency_of_media_foundation_decoder() {
         );
         type Open = fn() -> Result<MfDecodeProbe, String>;
         type Run = fn(&mut MfDecodeProbe, &[Vec<u8>]) -> (Vec<Row>, usize);
-        let openers: [(&str, Open); 5] = [
+        let openers: [(&str, Open); 4] = [
             ("DXVA + Lock2D（旧）", || {
                 MfDecodeProbe::with_readback(ReadbackMode::Lock2d)
             }),
             ("DXVA + 暂存纹理（默认）", || {
                 MfDecodeProbe::with_readback(ReadbackMode::Staging)
-            }),
-            ("DXVA + 暂存纹理 + 流式读", || {
-                MfDecodeProbe::with_readback(ReadbackMode::StagingStream)
             }),
             ("DXVA + 中间纹理 + 暂存", || {
                 MfDecodeProbe::with_readback(ReadbackMode::ViaDefault)
@@ -427,11 +424,7 @@ fn readback_paths_give_identical_nv12() {
     let (ref_name, reference) = collect(ReadbackMode::Lock2d, &stream).unwrap();
     println!("基准：{ref_name}，{} 个画面", reference.len());
     let mut bad = 0;
-    for mode in [
-        ReadbackMode::Staging,
-        ReadbackMode::StagingStream,
-        ReadbackMode::ViaDefault,
-    ] {
+    for mode in [ReadbackMode::Staging, ReadbackMode::ViaDefault] {
         let (name, got) = collect(mode, &stream).unwrap();
         let mut differing = 0;
         if got.len() != reference.len() {

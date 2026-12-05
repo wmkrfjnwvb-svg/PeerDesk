@@ -26,7 +26,6 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
 use crate::dec_surface::{nv12_from_mapped, ReadbackMode};
-use crate::uswc_copy::{copy_plain, copy_streaming, streaming_available};
 
 fn err(what: &str, e: &windows::core::Error) -> String {
     format!("{what}：{e}")
@@ -44,8 +43,6 @@ pub struct StagingReader {
     via_default: bool,
     staging: Option<Cached>,
     intermediate: Option<Cached>,
-    /// 从映射内存拷出的函数（普通，或 SSE4.1 流式读）。
-    copy: fn(&mut [u8], &[u8]),
     /// 测量用：从发出拷贝到 `Map` 返回（等显卡拷完）累计的时间。
     map_wait: Duration,
     /// 测量用：CPU 从映射内存拷出累计的时间。
@@ -117,19 +114,10 @@ impl StagingReader {
     /// 按读回方式建（`Lock2d` 不该来这里：调用方走旧路径）。
     #[must_use]
     pub fn new(mode: ReadbackMode) -> Self {
-        let streaming = mode == ReadbackMode::StagingStream;
-        if streaming && !streaming_available() {
-            log::warn!("Windows 解码读回：这台机器没有 SSE4.1，流式读拷贝改用普通拷贝");
-        }
         Self {
             via_default: mode == ReadbackMode::ViaDefault,
             staging: None,
             intermediate: None,
-            copy: if streaming {
-                copy_streaming
-            } else {
-                copy_plain
-            },
             map_wait: Duration::ZERO,
             cpu_copy: Duration::ZERO,
         }
@@ -221,7 +209,7 @@ impl StagingReader {
             // SAFETY: `Map` 成功后 `pData` 指向至少 `RowPitch × 高 × 3/2` 字节（NV12：亮度 `高` 行，色度 `高/2` 行，
             // 行距相同），在 `Unmap` 之前有效；下面在 `Unmap` 之前就拷完。
             let bytes = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total) };
-            nv12_from_mapped(bytes, pitch, rows, shown, self.copy)
+            nv12_from_mapped(bytes, pitch, rows, shown)
         };
         self.cpu_copy += copying.elapsed();
         // SAFETY: 和上面的 `Map` 配对。

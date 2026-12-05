@@ -1649,9 +1649,6 @@ impl MfDecoder {
             let name = if d3d.is_some() {
                 match readback {
                     ReadbackMode::Staging => "Media Foundation（显卡 DXVA，暂存纹理读回）",
-                    ReadbackMode::StagingStream => {
-                        "Media Foundation（显卡 DXVA，暂存纹理 + 流式读读回）"
-                    }
                     ReadbackMode::ViaDefault => {
                         "Media Foundation（显卡 DXVA，经中间纹理再暂存读回）"
                     }

@@ -39,7 +39,6 @@ pub mod soft;
 pub mod stall;
 #[cfg(any(windows, test))]
 mod texture_gate;
-pub mod uswc_copy;
 #[cfg(target_os = "linux")]
 mod vaapi;
 use backend::{EncoderBackend, Finished, FrameAsk, FrameInput, Rates, Submitted};
