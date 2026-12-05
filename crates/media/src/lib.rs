@@ -3643,6 +3643,10 @@ mod tests {
     #[test]
     fn gpu_frames_with_software_encoding_read_back_once() {
         let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+        assert_eq!(
+            enc.gpu_input(&GpuHandle::None),
+            GpuInput::Readback("没有硬件编码器".to_owned())
+        );
         enc.set_scale(500);
         enc.set_view(Some((100, 60)));
         let g = gpu_frame(320, 192);
@@ -3887,6 +3891,7 @@ mod tests {
         let frame = Frame::Gpu(g.clone());
         assert!(enc.encode_frame(1, &frame, true, 50_000).unwrap().is_some());
         assert_eq!(g.reads(), 0, "不读回");
+        assert_eq!(enc.backend_name(), "硬件 假硬件（在显卡上拷）");
         let t = enc.timing();
         assert!(t.hardware && t.nv12_direct, "{t:?}");
         assert_eq!(t.input, InputPath::GpuCopy);
@@ -3959,11 +3964,9 @@ mod tests {
             texture_input(Some(7), None, &tex(7, some)),
             GpuInput::GpuCopy
         );
-        let why = |encoder: Option<u64>, off: Option<&str>, handle: GpuHandle| match texture_input(
-            encoder, off, &handle,
-        ) {
-            GpuInput::Readback(why) => why,
-            GpuInput::AsIs | GpuInput::GpuCopy => String::new(),
+        // 读回的原因（不读回时是别的名字，下面的包含判断会失败）
+        let why = |encoder: Option<u64>, off: Option<&str>, handle: GpuHandle| {
+            format!("{:?}", texture_input(encoder, off, &handle))
         };
         for (got, want) in [
             (
