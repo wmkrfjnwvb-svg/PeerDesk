@@ -12,7 +12,7 @@
 use peerdesk_core::adaptive::Profile;
 use peerdesk_core::record::Recording;
 use peerdesk_core::sim::Link;
-use peerdesk_e2e::pdsr_join::sim_frames_csv;
+use peerdesk_e2e::pdsr_join::{sim_frames_csv, sim_measures_csv};
 use peerdesk_e2e::{
     run, run_recorded, Action, ContentPolicy, EstimatorKind, FeatureRow, NetworkPlan, Outcome,
     Phase, ProbeStats, Scenario, StateShare,
@@ -148,7 +148,7 @@ fn one(name: &str, csv: &str, seed: u64) -> Sample {
         ..Scenario::new(name, workload())
     };
     // 逐帧核对用（`scripts/freeze-leadup.py`）：`PEERDESK_FRAMES_DIR` 设了就同时录下被控端的会话记录，每次运行写
-    // 逐帧表（`名字-种子.frames.csv`，和 `pdsr_report --frames` 同列）和冻结事件（`名字-种子.events.txt`，
+    // 逐帧表（`名字-种子.frames.csv`，和 `pdsr_report --frames` 同列）、每次测量（`名字-种子.measures.csv`）和冻结事件（`名字-种子.events.txt`，
     // 要同时设 `PEERDESK_EVENTS`）。配上 `PEERDESK_FEATURES_DIR` 的特征表（真实带宽、真实排队）一起看。
     let o = if let Some(dir) = std::env::var_os("PEERDESK_FRAMES_DIR") {
         let dir = std::path::PathBuf::from(dir);
@@ -158,6 +158,11 @@ fn one(name: &str, csv: &str, seed: u64) -> Sample {
         std::fs::write(
             dir.join(format!("{name}-{seed}.frames.csv")),
             sim_frames_csv(&recording),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(format!("{name}-{seed}.measures.csv")),
+            sim_measures_csv(&recording),
         )
         .unwrap();
         let freezes: Vec<&str> = o

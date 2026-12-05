@@ -203,6 +203,20 @@ fn the_recording_reads_back_and_matches_what_happened() {
             s.name
         );
 
+        // 每次测量一行（给 scripts/estimate-movers.py）：行数和测量记录一样多，处理前后的容量估计都是正数
+        let measures = peerdesk_e2e::pdsr_join::sim_measures_csv(&rec);
+        let mut lines = measures.lines();
+        let columns = lines.next().unwrap().split(',').count();
+        assert_eq!(columns, 18);
+        let mut rows = 0;
+        for line in lines {
+            let cells: Vec<&str> = line.split(',').collect();
+            assert_eq!(cells.len(), columns, "{line}");
+            assert!(cells[15].parse::<u64>().unwrap() > 0 && cells[16].parse::<u64>().unwrap() > 0);
+            rows += 1;
+        }
+        assert_eq!(rows, rec.measures().count(), "{}", s.name);
+
         // 结束记录：正常结束，时长等于场景时长
         let end = rec.end().unwrap();
         assert_eq!(end.reason, EndReason::Normal);

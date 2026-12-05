@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use peerdesk_core::record::Recording;
 use peerdesk_e2e::homes::{replica_1205, replica_1205_without_gate};
-use peerdesk_e2e::pdsr_join::sim_frames_csv;
+use peerdesk_e2e::pdsr_join::{sim_frames_csv, sim_measures_csv};
 use peerdesk_e2e::run_recorded;
 
 fn env_number(name: &str, default: u64) -> u64 {
@@ -55,6 +55,11 @@ fn gate_replica_measure() {
                 let recording = Recording::parse(&bytes).unwrap();
                 let file = dir.join(format!("{prefix}-{seed}.csv"));
                 std::fs::write(&file, sim_frames_csv(&recording)).unwrap();
+                std::fs::write(
+                    dir.join(format!("{prefix}-{seed}.measures.csv")),
+                    sim_measures_csv(&recording),
+                )
+                .unwrap();
                 println!(
                     "种子 {seed}：{} 帧，卡顿 {} 次，最长等待 {:.0} ms → {}",
                     outcome.frames,
