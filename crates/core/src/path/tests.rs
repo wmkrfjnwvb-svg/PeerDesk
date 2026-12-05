@@ -1008,6 +1008,7 @@ fn full_config() -> DirConfig {
             batch_us: 4_000,
         },
         loss_before_bottleneck: false,
+        gate: None,
     }
 }
 
@@ -2044,4 +2045,39 @@ fn docsis_pie_stops_dropping_when_the_load_drops() {
     assert_eq!(pie.drop_prob(), 0);
     assert_eq!(pie.state(), PieState::Inactive);
     assert!(b.codel().is_none());
+}
+
+// ---------------------------------------------------------------- 按拍放行的闸门（接进路径）
+
+/// 一串包背靠背交出去：前 3 个原样到，其余的从下一个整拍起按桶和速率放出；等太久的丢掉，算丢尾。
+#[test]
+fn the_tick_gate_holds_the_tail_of_a_burst_until_the_next_tick() {
+    let gate = TickGate {
+        phase_us: 0,
+        ..TickGate::MEASURED_1205
+    };
+    let cfg = DirConfig {
+        gate: Some(gate),
+        ..DirConfig::default()
+    };
+    let mut p = P::new(1, fwd(cfg));
+    // 起点在 0，包在第 2 ms 交出去：离下一拍（10 ms）还有 8 ms
+    p.advance_to(Time(2_000));
+    for i in 0..6 {
+        p.send(0, 1, PKT, i);
+    }
+    let out: Vec<_> = std::iter::from_fn(|| p.pop()).collect();
+    let at: Vec<u64> = out.iter().map(|d| d.at.micros()).collect();
+    assert_eq!(at.len(), 6);
+    assert_eq!(&at[..3], &[2_000, 2_000, 2_000], "前 3 个包马上走");
+    assert!(at[3..].iter().all(|t| *t == 10_000), "其余的等整拍：{at:?}");
+
+    // 闸门只放 20 Mbps：一口气交 2 MB，排到 0.5 秒以后的丢掉
+    let before = p.stats().queue_dropped;
+    for i in 0..2_000 {
+        p.send(0, 1, 1_000, 100 + i);
+    }
+    let dropped = p.stats().queue_dropped - before;
+    // 0.5 秒放得出 1.25 MB 左右，其余约 0.75 MB 丢掉
+    assert!((600..900).contains(&dropped), "{dropped}");
 }

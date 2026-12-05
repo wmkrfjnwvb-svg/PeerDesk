@@ -477,6 +477,62 @@ pub fn tasks_without_frame(host: &Recording) -> usize {
         .count()
 }
 
+/// 仿真的被控端记录写成和 `pdsr_report --frames` 同列的逐帧表（`scripts/frame-dispersion.py` 读它），
+/// 仿真和真实会话就能用同一把尺子比。
+///
+/// 和真实记录的两处不同：
+/// - 仿真只有被控端一份记录，[`join`] 没有控制端的时钟换算就不填到达时间；但仿真里两端用同一个时钟（原点 0），
+///   到达时间直接取帧测量（`Measure`）里的原始值；
+/// - 仿真的帧记录没有 `link_bps`，这一列用这一帧测量时的 `capacity_before_bps`（码率控制处理这一帧之前的容量估计，
+///   和真实记录里“编这一帧时的链路码率”最接近）。
+///
+/// 仿真里没有的列（预算、QP、目标码率、编码耗时、解码和显示时刻、结果、等待）留空。
+#[must_use]
+pub fn sim_frames_csv(rec: &Recording) -> String {
+    use std::fmt::Write as _;
+    let measures: std::collections::HashMap<u32, _> = rec
+        .measures()
+        .filter(|(_, m)| !m.probe)
+        .map(|(_, m)| (m.id, m))
+        .collect();
+    let opt = |v: Option<i64>| v.map(|v| v.to_string()).unwrap_or_default();
+    let mut out = String::from(
+        "frame_id,captured_us,class,budget_bytes,bytes,qp,rate_bps,link_bps,encode_us,encoded_us,\
+         first_send_us,last_send_us,first_arrival_us,last_arrival_us,first_packet_us,decoded_us,shown_us,\
+         result,verdict,capacity_after_bps,wait_us\n",
+    );
+    for r in join(rec, None, 0) {
+        let m = measures.get(&r.frame_id);
+        let first = m.and_then(|m| m.first_recv_us);
+        let last = m.and_then(|m| Some(first?.saturating_add(m.recv_span_us)));
+        let class = match r.class {
+            FrameClass::Content => "content",
+            FrameClass::Refine => "refine",
+            FrameClass::Key => "key",
+        };
+        // 写进 String 不会失败
+        let _ = writeln!(
+            out,
+            "{},{},{class},,{},,,{},,{},{},{},{},{},,,,,{},{},",
+            r.frame_id,
+            opt(r.captured_us),
+            r.bytes,
+            m.map(|m| m.capacity_before_bps.to_string())
+                .unwrap_or_default(),
+            r.encoded_us,
+            opt(r.first_send_us),
+            opt(r.last_send_us),
+            first.map(|v| v.to_string()).unwrap_or_default(),
+            last.map(|v| v.to_string()).unwrap_or_default(),
+            r.verdict.map_or("", |v| v.name()),
+            r.capacity_after_bps
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
