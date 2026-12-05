@@ -877,6 +877,65 @@ impl MfLatencyProbe {
     }
 }
 
+/// 测量用（`crates/e2e/tests/hw_quality/decode_latency.rs`），产品不用：产品的 `MfDecoder`，另外能强制在 CPU 上解
+/// （不交 D3D 管理器，做对照），并把读回画面（取画面、Lock2D、拷贝）的时间单独交出来。
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct MfDecodeProbe(mf::MfDecoder);
+
+#[cfg(windows)]
+impl MfDecodeProbe {
+    /// 产品打开解码器的方式（`MfDecoder::open`：支持时交 D3D 管理器走显卡）。
+    ///
+    /// # Errors
+    /// 打不开系统的解码器。
+    pub fn product() -> Result<Self, String> {
+        mf::MfDecoder::open().map(Self)
+    }
+
+    /// 强制 CPU 解码（不交 D3D 管理器）。
+    ///
+    /// # Errors
+    /// 打不开系统的解码器。
+    pub fn cpu_only() -> Result<Self, String> {
+        mf::MfDecoder::open_cpu_only().map(Self)
+    }
+
+    /// 解码器名称（写明显卡 DXVA 还是 CPU）。
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    /// 解一帧（同 [`HardwareDecoder::decode_nv12`]）。返回这一帧和这次调用里读回画面用的时间。
+    ///
+    /// # Errors
+    /// 解码器出错。
+    pub fn decode(&mut self, data: &[u8]) -> Result<(Option<Nv12>, std::time::Duration), String> {
+        let _ = self.0.take_read_time();
+        let got = self.0.decode_nv12(data)?;
+        Ok((got, self.0.take_read_time()))
+    }
+
+    /// 不送码流、只问有没有画面。返回画面和读回用的时间。
+    ///
+    /// # Errors
+    /// 解码器出错。
+    pub fn poll(&mut self) -> Result<(Option<Nv12>, std::time::Duration), String> {
+        let _ = self.0.take_read_time();
+        let got = self.0.poll_nv12()?;
+        Ok((got, self.0.take_read_time()))
+    }
+
+    /// 让解码器交出攒着的帧，之后用 [`Self::poll`] 取。
+    ///
+    /// # Errors
+    /// 解码器出错。
+    pub fn drain(&mut self) -> Result<(), String> {
+        self.0.drain()
+    }
+}
+
 /// H.264 编码器（OpenH264）。
 pub struct H264Encoder {
     fps: u32,

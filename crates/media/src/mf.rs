@@ -1550,6 +1550,8 @@ pub struct MfDecoder {
     /// 每行字节数（没有 2D 缓冲区接口时用）。
     stride: usize,
     frame: i64,
+    /// 测量用：读回（取画面、Lock2D、拷进内存）累计用的时间，见 [`Self::take_read_time`]。
+    read_time: Duration,
     _d3d: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
 }
 
@@ -1574,6 +1576,18 @@ fn le_i32(bytes: &[u8], at: usize) -> Option<i32> {
 impl MfDecoder {
     /// 打开系统的 H.264 解码器。
     pub fn open() -> Result<Self, String> {
+        Self::open_with(true)
+    }
+
+    /// 测量用（`hw_quality/decode_latency.rs` 的对照）：不交 D3D 管理器，强制在 CPU 上解。产品只用 [`Self::open`]。
+    ///
+    /// # Errors
+    /// 打不开系统的解码器。
+    pub fn open_cpu_only() -> Result<Self, String> {
+        Self::open_with(false)
+    }
+
+    fn open_with(allow_d3d: bool) -> Result<Self, String> {
         // SAFETY: 同 MfEncoder::open；以下是对刚创建的 COM 对象的方法调用，参数是本地值。
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1592,7 +1606,7 @@ impl MfDecoder {
                 let _ = c.SetValue(&CODECAPI_AVDecVideoAcceleration_H264, &VARIANT::from(1u32));
             }
             // 有 D3D11 设备才是显卡解码；给不了就在 CPU 上解（照样能用，名称里写明）
-            let d3d = if aware {
+            let d3d = if aware && allow_d3d {
                 match d3d_device(None).and_then(|made| {
                     transform
                         .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, made.1.as_raw() as usize)
@@ -1610,8 +1624,10 @@ impl MfDecoder {
             };
             let name = if d3d.is_some() {
                 "Media Foundation（显卡 DXVA）"
-            } else {
+            } else if allow_d3d {
                 "Media Foundation（CPU）"
+            } else {
+                "Media Foundation（CPU，测试强制不交 D3D 管理器）"
             };
             let input = MFCreateMediaType().map_err(|e| err("输入格式", &e))?;
             input
@@ -1632,6 +1648,7 @@ impl MfDecoder {
                 shown: (0, 0),
                 stride: 0,
                 frame: 0,
+                read_time: Duration::ZERO,
                 _d3d: d3d,
             };
             dec.select_output()?;
@@ -1649,6 +1666,37 @@ impl MfDecoder {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// 测量用：取走从上次取走到现在读回画面（取画面、Lock2D、拷贝）累计的时间。
+    pub fn take_read_time(&mut self) -> Duration {
+        std::mem::take(&mut self.read_time)
+    }
+
+    /// 测量用：不送码流、只问解码器有没有画面（交出的是最新的一帧）。
+    ///
+    /// # Errors
+    /// 解码器出错。
+    pub fn poll_nv12(&mut self) -> Result<Option<Nv12>, String> {
+        let mut latest = None;
+        for _ in 0..8 {
+            match self.output()? {
+                Step::Frame(f) => latest = Some(f),
+                Step::Changed => self.select_output()?,
+                Step::NeedInput => break,
+            }
+        }
+        Ok(latest)
+    }
+
+    /// 测量用：让解码器交出攒着的帧，之后用 [`Self::poll_nv12`] 取。
+    ///
+    /// # Errors
+    /// 解码器出错。
+    pub fn drain(&mut self) -> Result<(), String> {
+        // SAFETY: 对解码器发消息，没有指针参数。
+        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
+            .map_err(|e| err("排空解码器", &e))
     }
 
     /// 选 NV12 输出，记下尺寸、每行字节、实际画面区域。开始时和画面尺寸变了（STREAM_CHANGE）时调用。
@@ -1800,7 +1848,14 @@ impl MfDecoder {
     }
 
     /// 把一帧 NV12 读出来（只拷贝，不转颜色）。显卡上的画面由 2D 缓冲区接口拷回内存。
-    fn read(&self, sample: &IMFSample) -> Result<Nv12, String> {
+    fn read(&mut self, sample: &IMFSample) -> Result<Nv12, String> {
+        let started = Instant::now();
+        let picture = self.read_inner(sample);
+        self.read_time += started.elapsed();
+        picture
+    }
+
+    fn read_inner(&self, sample: &IMFSample) -> Result<Nv12, String> {
         let (w, h) = self.shown;
         let size = (
             u16::try_from(w).map_err(|_| "画面太大".to_owned())?,

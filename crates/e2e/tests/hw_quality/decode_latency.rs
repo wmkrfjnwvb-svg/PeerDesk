@@ -1,0 +1,320 @@
+//! 测量用（Windows，不进默认测试）：控制端 Windows 解码（`MfDecoder`）的**解码延迟**——交进去的一帧多久拿到画面，
+//! 其中读回（取画面、Lock2D、拷进内存）占多少。
+//!
+//! 为什么（2026-12-05）：产品负责人要评估把 Chrome 的 D3D11 硬件解码（`D3D11VideoDecoder`）移植进来，避免用户走软解
+//! “速度慢”。移植之前先量清楚现在的 Windows 解码：走的是显卡 DXVA 还是 CPU，一帧要多久，慢在解码还是读回。
+//! 见 `docs/research/P-win-d3d11-decoder.md`。只量不判（没有门槛）。
+//!
+//! 码流：真实感桌面（`RealisticDesktop`），产品的 `MfEncoder`（硬件优先，没有硬件编码器时改用系统软件 MFT，表头写明）
+//! 编出来，编码在测量之前做完，不计入解码时间。解码走产品路径 `MfDecoder::open()` + `decode_nv12`；
+//! 对照是同一个解码器不交 D3D 管理器、强制 CPU 解（`MfDecoder::open_cpu_only`，只给测试用，产品默认行为不变）。
+//!
+//! 两种节奏（每种用一个新开的解码器）：
+//! - **每拍都交**（60 Hz，滚动画面 120 帧）：像产品一样只在交帧时取，看当次调用交出画面的比例；交完再问一次、排空，
+//!   看后面还攒着几帧。
+//! - **隔 500 ms 交一帧**（打字，10 帧）：当次没交出来就每 1 ms 问一次（最多 300 ms），再不出就排空，
+//!   看这一帧是当次交出、问到、排空才出来，还是不出。
+//!
+//! 每帧记：交进去到拿到画面的毫秒数，其中读回单独计时（`MfDecoder::take_read_time`），解码本身 = 总时间 - 读回。
+//! 第 0 帧（含解码器和显卡会话的启动）单列，不进分位数。尺寸 2240×1400 和 1920×1080，`PEERDESK_HWQ_SIZE=宽x高` 只量一个。
+//! 输出里只有解码器名称、尺寸和耗时，不打印机器名、地址、用户名。
+//!
+//! 运行：`cargo test --release -p peerdesk-e2e --test hw_quality decode_latency -- --ignored --nocapture`。
+
+use std::time::{Duration, Instant};
+
+use peerdesk_e2e::{Action, RealisticDesktop};
+use peerdesk_media::{HardwareEncoder, MfDecodeProbe};
+
+use super::{quantile, size_from_env, FPS};
+
+/// 每拍都交的帧数（2 秒）。
+const TICK_FRAMES: usize = 120;
+/// 滚动时轮着用的画面数（每帧都变）。
+const RING: usize = 24;
+/// 隔一阵交一帧时的帧数。
+const SPARSE_FRAMES: usize = 10;
+/// 隔多久交一帧。
+const SPARSE_GAP: Duration = Duration::from_millis(500);
+/// 当次没交出来时，不交帧、只问最多问多久（之后排空）。
+const ASK_FOR: Duration = Duration::from_millis(300);
+/// 编码码率（20 Mbps，和 `encode_latency` 一样）。
+const BPS: u64 = 20_000_000;
+
+/// 画面是怎么拿到的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// 交这一帧的那次 `decode_nv12` 当次就交出来了。
+    SameCall,
+    /// 不交帧、只问，问到的。
+    Asked,
+    /// 排空之后才出来。
+    Drained,
+    /// 都不出。
+    Never,
+}
+
+/// 一帧的结果。
+struct Row {
+    how: How,
+    /// 交进去到拿到画面（或放弃）的毫秒数。
+    total_ms: f64,
+    /// 其中读回的毫秒数。
+    read_ms: f64,
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// p50 / p95 / 最大。
+fn spread(v: &[f64]) -> String {
+    if v.is_empty() {
+        return "—".to_owned();
+    }
+    let max = v.iter().copied().fold(0.0, f64::max);
+    format!(
+        "{:.2} / {:.2} / {:.2}",
+        quantile(v.to_vec(), 50),
+        quantile(v.to_vec(), 95),
+        max
+    )
+}
+
+/// 编码（不计时）：每帧交给编码器，取回编好的帧，最后排空。返回按顺序的码流和实际用的编码器名称。
+fn encode_stream(frames: &[Vec<u8>], size: (u32, u32), pace: bool) -> (Vec<Vec<u8>>, String) {
+    let (mut enc, how): (Box<dyn HardwareEncoder>, &str) =
+        match peerdesk_media::open_system_hardware(size.0, size.1, FPS, BPS) {
+            Ok(e) => (e, "硬件"),
+            Err(why) => {
+                println!("  （没有硬件编码器：{why}；改用系统软件 H.264 MFT 出码流）");
+                (
+                    peerdesk_media::open_software_mft(size.0, size.1, FPS, BPS).unwrap(),
+                    "软件 MFT",
+                )
+            }
+        };
+    let name = format!("{how}：{}", enc.name());
+    let mut out = Vec::new();
+    let started = Instant::now();
+    for (i, nv12) in frames.iter().enumerate() {
+        if pace {
+            let due = Duration::from_micros(i as u64 * 1_000_000 / u64::from(FPS));
+            if let Some(wait) = due.checked_sub(started.elapsed()) {
+                std::thread::sleep(wait);
+            }
+        }
+        if let Some((data, _)) = enc.encode(nv12, BPS, i == 0).unwrap() {
+            if !data.is_empty() {
+                out.push(data);
+            }
+        }
+        while let Some((data, _)) = enc.poll().unwrap() {
+            if !data.is_empty() {
+                out.push(data);
+            }
+        }
+    }
+    enc.drain().unwrap();
+    let wait_until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < wait_until {
+        match enc.poll().unwrap() {
+            Some((data, _)) if !data.is_empty() => out.push(data),
+            Some(_) => {}
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    (out, name)
+}
+
+/// 交一帧，记结果。`ask` 为真时当次没交出来就问、排空（隔一阵交一帧的节奏）。
+fn feed(dec: &mut MfDecodeProbe, data: &[u8], ask: bool) -> Row {
+    let at = Instant::now();
+    let (got, mut read) = dec.decode(data).unwrap();
+    if got.is_some() {
+        return Row {
+            how: How::SameCall,
+            total_ms: ms(at.elapsed()),
+            read_ms: ms(read),
+        };
+    }
+    if !ask {
+        return Row {
+            how: How::Never,
+            total_ms: ms(at.elapsed()),
+            read_ms: ms(read),
+        };
+    }
+    while at.elapsed() < ASK_FOR {
+        let (got, r) = dec.poll().unwrap();
+        read += r;
+        if got.is_some() {
+            return Row {
+                how: How::Asked,
+                total_ms: ms(at.elapsed()),
+                read_ms: ms(read),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    dec.drain().unwrap();
+    let (got, r) = dec.poll().unwrap();
+    read += r;
+    Row {
+        how: if got.is_some() {
+            How::Drained
+        } else {
+            How::Never
+        },
+        total_ms: ms(at.elapsed()),
+        read_ms: ms(read),
+    }
+}
+
+/// 一个节奏下的汇总（第 0 帧单列）。
+fn summarize(label: &str, rows: &[Row], tail: usize) -> String {
+    let first = rows.first();
+    let rest = rows.get(1..).unwrap_or(&[]);
+    let total: Vec<f64> = rest
+        .iter()
+        .filter(|r| r.how != How::Never)
+        .map(|r| r.total_ms)
+        .collect();
+    let read: Vec<f64> = rest
+        .iter()
+        .filter(|r| r.how != How::Never)
+        .map(|r| r.read_ms)
+        .collect();
+    let decode_only: Vec<f64> = rest
+        .iter()
+        .filter(|r| r.how != How::Never)
+        .map(|r| (r.total_ms - r.read_ms).max(0.0))
+        .collect();
+    let count = |how: How| rest.iter().filter(|r| r.how == how).count();
+    format!(
+        "| {label} | {} | {} | {} | {}/{}/{}/{} | {tail} | {} |",
+        spread(&total),
+        spread(&decode_only),
+        spread(&read),
+        count(How::SameCall),
+        count(How::Asked),
+        count(How::Drained),
+        count(How::Never),
+        first.map_or_else(
+            || "—".to_owned(),
+            |r| format!("{:.1}（读回 {:.1}）", r.total_ms, r.read_ms)
+        ),
+    )
+}
+
+/// 每拍都交（60 Hz）：像产品一样只在交帧时取；交完后再问、排空，看还攒着几帧。返回（各帧结果，交完后才出来的帧数）。
+fn every_tick(dec: &mut MfDecodeProbe, stream: &[Vec<u8>]) -> (Vec<Row>, usize) {
+    let mut rows = Vec::new();
+    let started = Instant::now();
+    for (i, data) in stream.iter().enumerate() {
+        let due = Duration::from_micros(i as u64 * 1_000_000 / u64::from(FPS));
+        if let Some(wait) = due.checked_sub(started.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        rows.push(feed(dec, data, false));
+    }
+    let mut tail = 0;
+    let asked_until = Instant::now() + ASK_FOR;
+    while Instant::now() < asked_until {
+        if dec.poll().unwrap().0.is_some() {
+            tail += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    dec.drain().unwrap();
+    while dec.poll().unwrap().0.is_some() {
+        tail += 1;
+    }
+    (rows, tail)
+}
+
+/// 隔一阵交一帧：当次没交出来就问、排空。
+fn sparse(dec: &mut MfDecodeProbe, stream: &[Vec<u8>]) -> (Vec<Row>, usize) {
+    let mut rows = Vec::new();
+    for data in stream {
+        let at = Instant::now();
+        rows.push(feed(dec, data, true));
+        if let Some(rest) = (at + SPARSE_GAP).checked_duration_since(Instant::now()) {
+            std::thread::sleep(rest);
+        }
+    }
+    (rows, 0)
+}
+
+#[test]
+#[ignore = "测量用，要 Windows，按真实时间跑约 1 分钟：cargo test --release -p peerdesk-e2e --test hw_quality decode_latency -- --ignored --nocapture"]
+fn decode_latency_of_media_foundation_decoder() {
+    let sizes: Vec<(u16, u16)> = if std::env::var_os("PEERDESK_HWQ_SIZE").is_some() {
+        vec![size_from_env()]
+    } else {
+        vec![(2240, 1400), (1920, 1080)]
+    };
+    for size in sizes {
+        // 事先转好 NV12：滚动 RING 张轮着用，打字每 6 步（两个字）一张
+        let mut desk = RealisticDesktop::new(size.0, size.1, 1).unwrap();
+        let mut ring = Vec::new();
+        let (mut w, mut h) = (0, 0);
+        for _ in 0..RING {
+            let _ = desk.step(Action::Scrolling).unwrap();
+            let (fw, fh, nv12) = peerdesk_media::screen_to_nv12(desk.screen());
+            (w, h) = (fw, fh);
+            ring.push(nv12);
+        }
+        let scroll: Vec<Vec<u8>> = ring.iter().cycle().take(TICK_FRAMES).cloned().collect();
+        let mut desk = RealisticDesktop::new(size.0, size.1, 1).unwrap();
+        let mut typed = Vec::new();
+        for _ in 0..SPARSE_FRAMES {
+            for _ in 0..6 {
+                let _ = desk.step(Action::Typing).unwrap();
+            }
+            typed.push(peerdesk_media::screen_to_nv12(desk.screen()).2);
+        }
+        let (scroll_stream, enc_name) = encode_stream(&scroll, (w, h), true);
+        let (typed_stream, _) = encode_stream(&typed, (w, h), false);
+        let bytes = |s: &[Vec<u8>]| s.iter().map(Vec::len).sum::<usize>() / s.len().max(1);
+        println!(
+            "\n# Windows 解码延迟：{w}×{h}；码流由 {enc_name} 编出：滚动 {} 帧（平均 {} 字节/帧）、打字 {} 帧（平均 {} 字节/帧）",
+            scroll_stream.len(),
+            bytes(&scroll_stream),
+            typed_stream.len(),
+            bytes(&typed_stream),
+        );
+        println!(
+            "\n单位 ms，“总时间 / 解码本身 / 读回”各列是 p50 / p95 / 最大（第 0 帧不计）；“当次/问到/排空/不出”是第 1 帧起各有几帧；\
+             “交完后才出来”是交完最后一帧后问和排空又拿到几个画面。\n"
+        );
+        println!(
+            "| 解码器 · 节奏 | 总时间 | 解码本身 | 读回 | 当次/问到/排空/不出 | 交完后才出来 | 第 0 帧 |\n|---|---|---|---|---|---|---|"
+        );
+        type Open = fn() -> Result<MfDecodeProbe, String>;
+        type Run = fn(&mut MfDecodeProbe, &[Vec<u8>]) -> (Vec<Row>, usize);
+        let openers: [(&str, Open); 2] = [
+            ("产品（交 D3D 管理器）", MfDecodeProbe::product),
+            ("强制 CPU", MfDecodeProbe::cpu_only),
+        ];
+        let cadences: [(&str, Run, &[Vec<u8>]); 2] = [
+            ("60 Hz 每拍都交", every_tick, &scroll_stream),
+            ("隔 500 ms 一帧", sparse, &typed_stream),
+        ];
+        for (label, open) in openers {
+            for (cadence, run, stream) in cadences {
+                match open() {
+                    Ok(mut dec) => {
+                        let name = dec.name().to_owned();
+                        let (rows, tail) = run(&mut dec, stream);
+                        println!(
+                            "{}",
+                            summarize(&format!("{label}：{name} · {cadence}"), &rows, tail)
+                        );
+                    }
+                    Err(why) => println!("| {label} · {cadence} | 打不开：{why} | | | | | |"),
+                }
+            }
+        }
+    }
+}
