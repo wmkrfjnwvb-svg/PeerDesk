@@ -3,6 +3,26 @@
 会话没了也能接上：每一项写了分支、最后的提交、做到哪、下一步。决定和方案的详细内容在各自的文档里，这里只是索引。
 分工照 CLAUDE.md：主会话调度、审查、合并、做产品；diskagent 会话做仿真框架；指纹（`crates/e2e/golden/fingerprints.txt`）只由主会话改。
 
+## 00. 现状（2026-12-05 傍晚，额度用尽前）
+
+分支（都已推送）：
+- `claude/v1-107`（b39fa71）：#107 修复。一个包、发得太快的关键帧只当下限（WebRTC 探测规矩：≥5 包、≥15 ms）；指纹 14 个假编码器场景变（原来卡半分辨率，现在升回原尺寸，冻结 2→2）。
+  **待办**：本地 144 次测量（`scripts/bench-ms144.sh`）和大屏 Wi-Fi（`light_activity_on_wifi_keeps_the_rate -- --ignored`）跑完、没退步，再推到 `v1`。
+- `claude/chrome-port`（9e900e9）：Chrome MF 编码器移植（gpu_quirks.rs 清单 15 条、按显卡 MFTEnum2、sps.rs 接收端能力检查），Chromium 版本 b620a43。
+  **审查结论**：不采用 Chrome 跳过 NVIDIA 的规则（那是 WebRTC 要受约束 Baseline 才有的问题）；实测 OpenH264 0.9.10 对 Main/High（CABAC、8×8、多参考、加权预测）逐字节解对，只有 B 帧不行。所有厂商请求 Base（同移植前）。非 Intel 的场景设置按 Chrome，未上实机。
+- `claude/win-decode`（307eba2）：解码测量 `hw_quality/decode_latency`（d3df341，带 [qsv]）+ 移植计划 `docs/research/P-win-d3d11-decoder.md`。步骤 1（DXVA 数据层）有 Sonnet 代理在本地做，可能有未推送提交。
+- `claude/wifi-txop`：Fable 的发送闸门仿真、FineTimer、估计修正（本地提交，未推送）。
+
+下一步顺序：
+1. v1-107 门槛过 → 推 `v1`（Linux CI）→ `[mac][win]`。
+2. mf-texture-v1 + chrome-port + win-decode 的 d3df341 合成一个分支，推一次 `[qsv]`：确认 Intel 编码不变、量解码（是不是真走 DXVA、当次交出比例、读回耗时，按计划第 4 节判据）。
+3. 合进 v1，`[pkg]` 打 Windows/Mac 包给产品负责人测（NVIDIA、AMD 由他找机器测；Mac→Win 局域网和公网各一次）。
+4. 新发现待做：WebRTC 在发出和收到的关键帧上改写 SPS 的 VUI（`common_video/h264/sps_vui_rewriter.cc`，max_num_reorder_frames=0、max_dec_frame_buffering），
+   逼解码器解出就交、不攒帧。我们没做。OpenH264 编码器自己写了；VT、MF、QSV、NVIDIA 的码流有没有要实测（decode_latency 里加一列读 VUI）。
+   Chrome 的 H264Decoder 在没有 VUI 时按 DPB 大小推断重排帧数（会晚交帧），D3D11 解码移植的状态机要按“我们的码流无 B 帧”处理。
+5. B 帧：Chrome 的 MF 编码器只对 Qualcomm 显式设 BPictureCount=0（crbug 343748806），其余靠低延迟模式；Mac 用 AllowFrameReordering=false（不支持就报错）；D3D12 编码 PPicturePeriod=1。
+   我们 MF 显式设 0、VT 设 false。还没有运行时检查 B 片（slice_qp.rs 遇 B 片返回 None），出现就该当硬件失败。
+
 ## 000. 现状（2026-12-05 下午，主会话）——恢复从这里开始，下面 §00 是上午的
 
 - **v1 = `2c6c447`**（#107 合成一个提交，指纹已更新）。CI 47495023603 **没过**：真实二进制回环会话停在 640×360，
