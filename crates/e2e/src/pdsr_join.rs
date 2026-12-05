@@ -533,6 +533,46 @@ pub fn sim_frames_csv(rec: &Recording) -> String {
     out
 }
 
+/// 仿真的被控端记录里每一次测量（画面帧和探测组）写成一行：估计器实际用的样本值、判定、处理前后的容量估计。
+/// `scripts/estimate-movers.py` 读它，回答“估计是被哪一类样本推上去、拉下来的”。
+///
+/// 样本值是产品里真正用的那个数（见 [`Measure::sample_bps`](peerdesk_core::record::Measure::sample_bps)）：
+/// 下界样本已经取过“收包速率和发送速率里小的那个”；每一步涨了多少看 `capacity_after_bps − capacity_before_bps`
+/// （单步涨幅的上限也已经算在里面）。
+#[must_use]
+pub fn sim_measures_csv(rec: &Recording) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(
+        "at_us,probe,id,sent,arrived,lost,bytes,send_span_us,first_recv_us,recv_span_us,pace_bytes_per_s,\
+         jitter_us,verdict,sample_bps,stretch_us,capacity_before_bps,capacity_after_bps,rate_after_bps\n",
+    );
+    for (at_us, m) in rec.measures() {
+        // 写进 String 不会失败
+        let _ = writeln!(
+            out,
+            "{at_us},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            u8::from(m.probe),
+            m.id,
+            m.sent,
+            m.arrived,
+            m.lost,
+            m.bytes,
+            m.send_span_us,
+            m.first_recv_us.map(|v| v.to_string()).unwrap_or_default(),
+            m.recv_span_us,
+            m.pace_bytes_per_s,
+            m.jitter_us,
+            m.verdict.name(),
+            m.sample_bps,
+            m.stretch_us,
+            m.capacity_before_bps,
+            m.capacity_after_bps,
+            m.rate_after_bps,
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
