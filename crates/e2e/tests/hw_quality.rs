@@ -422,6 +422,10 @@ mod texture;
 #[path = "hw_quality/latency.rs"]
 mod latency;
 
+// 发送端的“闸门”在哪（不只是 Windows：回环和发送调用那几项哪个系统都能量）
+#[path = "hw_quality/send_gate.rs"]
+mod send_gate;
+
 #[test]
 #[ignore = "测量用，要按真实时间跑约 1 分钟一个后端：cargo test --release -p peerdesk-e2e --test hw_quality -- --ignored --nocapture"]
 fn hardware_encoder_quality() {
