@@ -41,6 +41,8 @@ SOFTWARE.
 媒体层（`crates/media`）和平台层里 Windows 硬件 H.264 编码的容错逻辑，移植自 Chromium（BSD-3-Clause，和 Apache-2.0 兼容）。
 移植的是规则和数据（驱动问题清单的条目、各厂商的编码参数和尺寸限制、版本比较的语义），用 Rust 重写，没有拷贝 C++ 代码：
 
+移植的 Chromium 版本：`b620a4358dba923494ff8ab332778726579c28ab`（2026-11-28）。以后对照 Chrome 对驱动问题清单和厂商怪癖的修改，从这个提交往后比；`gpu_quirks.rs` 里每个条目的 `id` 就是 `gpu_driver_bug_list.json` 里的 `id`。
+
 | PeerDesk 文件 | 移植自 Chromium 的文件 | 内容 |
 |---|---|---|
 | `crates/media/src/gpu_quirks.rs` | `gpu/config/gpu_driver_bug_list.json`、`gpu/config/gpu_control_list.cc`、`gpu/config/gpu_util.cc` | Windows 上和视频编解码、Media Foundation、D3D11 视频处理、NV12 相关的条目，匹配规则（厂商、设备号、驱动和系统版本范围）和版本比较的语义，UMD 驱动版本的拆法 |
