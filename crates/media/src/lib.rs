@@ -21,6 +21,7 @@ pub mod checkup;
 mod color;
 pub mod content;
 pub mod converge;
+pub mod dxva_h264;
 pub mod fake;
 pub mod fitted;
 pub mod fitted_v2;
