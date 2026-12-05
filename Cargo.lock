@@ -3434,8 +3434,12 @@ dependencies = [
  "log",
  "peerdesk-core",
  "peerdesk-media",
+ "peerdesk-net",
  "peerdesk-platform",
  "png",
+ "quinn-udp",
+ "socket2",
+ "tokio",
 ]
 
 [[package]]
