@@ -336,6 +336,10 @@ impl FrameCc {
         let Some((send, recv, rate, sent_rate)) = Self::rates(span) else {
             return Err(Self::why_unrated(span));
         };
+        // 不够格的包串往上、往下都不算（见 [`Self::ungraded`]）
+        if let Some(why) = Self::ungraded(span) {
+            return Err(why);
+        }
         let estimate = self.capacity_bps / 8;
         if rate > estimate {
             if span.arrived < MIN_ARRIVED_TO_RAISE {
@@ -356,6 +360,33 @@ impl FrameCc {
             Err(UnusedWhy::Jitter)
         } else {
             Err(UnusedWhy::SentSlow)
+        }
+    }
+
+    /// 画面帧不够格当速率样本的原因；够格、或者是探测组，返回 `None`。
+    ///
+    /// “够格的包串”和量关键帧送达速度用同一个定义（[`crate::scale::measurement_grade`]）：到达至少 5 个包，
+    /// 并且按发出时的节奏要发满 15 ms。不够格的帧不带速率信息，**往上推、往下拉都不算**（2026-12-05 以前只卡往下：
+    /// 到达跨度 4 ms 以上；往上 3 个包就行）。数据见 `docs/research/V1-estimate-bias.md`：
+    /// - 往上：容量估计往上走的量有 83–91% 来自到达跨度不到 15 ms 的帧，往上走的总量有 76–81% 落在真实带宽以上；
+    ///   不够格的下界样本在窄带上 28% 比真实带宽高出 1.3 倍，够格的中位 1.00、p90 1.05。
+    /// - 往下：路上有按拍放行的闸门时（2026-12-05 实测，10 ms 一拍），小于一拍放行量的帧量到的是
+    ///   “帧大小 ÷ 10 ms”，不是链路速率，估计有 11% 的时间被拉到链路的 0.7 倍以下。
+    /// - 只卡一头不行：只卡往下，估计飘高，高于真实带宽 2 倍的时间从 5–7% 涨到 25–26%，窄带冻结变多。
+    ///
+    /// 探测组（节奏是 `u64::MAX`）不走这一条：探测串有自己的包数和结算规则。
+    fn ungraded(span: &Span) -> Option<UnusedWhy> {
+        if span.pace == u64::MAX {
+            return None;
+        }
+        let bytes = span.received.saturating_add(span.first_size);
+        let paced_bps = (span.pace > 0).then(|| span.pace.saturating_mul(8));
+        if crate::scale::measurement_grade(u64::from(span.arrived), bytes, paced_bps) {
+            None
+        } else if u64::from(span.arrived) < crate::scale::KEY_MEASURE_MIN_PACKETS {
+            Some(UnusedWhy::TooFew)
+        } else {
+            Some(UnusedWhy::ShortSpan)
         }
     }
 
@@ -739,10 +770,11 @@ mod tests {
         let mut c = cc();
         // 1200 字节每 480 µs = 2.5 MB/s = 20 Mbps，收得一样快
         // 一次最多推到 1.5 倍（2 → 3 Mbps），连着几帧就推上去：3 → 4.5 → 6.75 → 10.1 → 15.2 → 20
-        frame(&mut c, 1, 20, 480, 480, None);
+        // 60 个包：估计到 20 Mbps 时按节奏也要发满 15 ms 才够格（见 `ungraded`）
+        frame(&mut c, 1, 60, 480, 480, None);
         assert_eq!(c.capacity_bps(), 3_000_000);
         for id in 2..=6 {
-            frame(&mut c, id, 20, 480, 480, None);
+            frame(&mut c, id, 60, 480, 480, None);
         }
         assert_eq!(c.capacity_bps(), 20_000_000);
         assert!(c.take_notes().iter().any(|n| n.contains("链路至少这么宽")));
@@ -785,13 +817,16 @@ mod tests {
     }
 
     /// 回归：只有两个包的帧只量到一个包间隔，收包速率比估计高也不往上推（噪声只往上累积，估计会越爬越高）；
-    /// 三个包就够。
+    /// 2026-12-05 起画面帧要够格（至少 5 个包、按节奏发满 15 ms，见 `ungraded`）才往上推：四个包的也不算。
     #[test]
     fn a_two_packet_frame_does_not_raise_the_estimate() {
         let mut c = cc();
         frame(&mut c, 1, 2, 480, 480, None);
         assert_eq!(c.capacity_bps(), 2_000_000);
-        frame(&mut c, 2, 3, 480, 480, None);
+        frame(&mut c, 2, 4, 480, 480, None);
+        assert_eq!(c.capacity_bps(), 2_000_000);
+        // 6 个包 7200 字节：估计 2 Mbps 时节奏最快 3.5 Mbps，要发 16 ms，够格
+        frame(&mut c, 3, 6, 480, 480, None);
         assert_eq!(c.capacity_bps(), 3_000_000);
     }
 
@@ -799,21 +834,22 @@ mod tests {
     fn a_frame_received_slower_than_sent_gives_the_bottleneck_rate() {
         let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
         // 发得快（20 µs 一个包），收得慢：1200 字节每 960 µs = 10 Mbps
-        frame(&mut c, 1, 20, 20, 960, None);
+        frame(&mut c, 1, 60, 20, 960, None);
         // 第一个容量样本直接用（起步时估计很快落到实际值）
         assert_eq!(c.capacity_bps(), 10_000_000);
-        // 收得比估计快（20 Mbps）：链路至少这么宽（发送跨度 2.3 ms，量得出来：发得比收得快）
-        frame(&mut c, 2, 20, 120, 480, None);
+        // 收得比估计快（20 Mbps）：链路至少这么宽（发送跨度 7 ms，量得出来：发得比收得快）
+        frame(&mut c, 2, 60, 120, 480, None);
         assert_eq!(c.capacity_bps(), 15_000_000, "一次最多推到 1.5 倍");
         // 收得只比估计慢一点（12.5 Mbps，抖动）：不算
-        frame(&mut c, 3, 20, 20, 750, None);
+        frame(&mut c, 3, 60, 20, 768, None);
         assert_eq!(c.capacity_bps(), 15_000_000);
-        // 之后明显低于估计（5 Mbps < 15 × 0.7）：前两次照常平滑，连着第三次直接降到样本
-        frame(&mut c, 4, 20, 20, 1920, None);
-        frame(&mut c, 5, 20, 20, 1920, None);
-        assert!(c.capacity_bps() > 5_000_000, "{}", c.capacity_bps());
-        frame(&mut c, 6, 20, 20, 1920, None);
-        assert_eq!(c.capacity_bps(), 5_000_000);
+        // 之后明显低于估计（7.5 Mbps < 15 × 0.7，41 个包拉长 50 ms）：前两次照常平滑（15 → 12.75 → 11.2），
+        // 连着第三次直接降到样本
+        frame(&mut c, 4, 41, 20, 1280, None);
+        frame(&mut c, 5, 41, 20, 1280, None);
+        assert!(c.capacity_bps() > 11_000_000, "{}", c.capacity_bps());
+        frame(&mut c, 6, 41, 20, 1280, None);
+        assert_eq!(c.capacity_bps(), 7_500_000);
     }
 
     /// 一个容量样本信多少看它被拉长了多少，不看它是第几个：估计已经有很多次测量撑着时，只拉长几十毫秒的小帧
@@ -826,27 +862,24 @@ mod tests {
             let mut c = FrameCc::new(Profile::STABLE, 2_000_000, 100_000, 200_000_000);
             // 下界样本把估计推到 20 Mbps（480 µs 一个 1200 字节的包）
             for id in 1..=10 {
-                frame(&mut c, id, 20, 480, 480, None);
+                frame(&mut c, id, 60, 480, 480, None);
             }
             assert_eq!(c.capacity_bps(), 20_000_000);
             c
         };
-        // 5 个包拉长 38 ms（1 Mbps）：按 30% 平滑，不是直接降到 1 Mbps
+        // 55 个包拉长 37.8 ms（13.3 Mbps）：按 30% 平滑，20 × 0.7 + 13.3 × 0.3 = 18 Mbps，不是直接降到样本
+        // （连着第三个低样本直接降，见 `a_frame_received_slower_than_sent_gives_the_bottleneck_rate`）
         let mut c = raised();
-        frame(&mut c, 11, 5, 20, 9_600, None);
-        assert_eq!(c.capacity_bps(), 14_300_000);
-        assert!(c.take_notes().iter().any(|n| n.contains("拉长 38 ms")));
-        // 连着第三个低样本：链路真的变窄了，直接降到样本
-        frame(&mut c, 12, 5, 20, 9_600, None);
-        frame(&mut c, 13, 5, 20, 9_600, None);
-        assert_eq!(c.capacity_bps(), 1_000_000);
-        // 一帧拉长 99.8 ms（0.96 Mbps）：权重 499‰，20 × 0.501 + 0.96 × 0.499 ≈ 10.5 Mbps
+        frame(&mut c, 11, 55, 20, 720, None);
+        assert_eq!(c.capacity_bps(), 17_999_998);
+        assert!(c.take_notes().iter().any(|n| n.contains("拉长 37 ms")));
+        // 一帧拉长 99.8 ms（5.6 Mbps）：权重 499‰，20 × 0.501 + 5.6 × 0.499 ≈ 12.8 Mbps
         let mut c = raised();
-        frame(&mut c, 11, 11, 20, 10_000, None);
-        assert_eq!(c.capacity_bps(), 10_499_040);
+        frame(&mut c, 11, 60, 20, 1_711, None);
+        assert_eq!(c.capacity_bps(), 12_834_154);
         // 一帧拉长 200 ms 以上：直接采用
         let mut c = raised();
-        frame(&mut c, 11, 30, 20, 9_600, None);
+        frame(&mut c, 11, 60, 20, 9_600, None);
         assert_eq!(c.capacity_bps(), 1_000_000);
     }
 
@@ -855,9 +888,9 @@ mod tests {
     #[test]
     fn a_frame_stretched_only_by_jitter_does_not_lower_the_estimate() {
         let mut c = FrameCc::new(Profile::STABLE, 8_000_000, 100_000, 200_000_000);
-        // 没有抖动时：5 个包 0.6 ms 发完、12 ms 收完（2.4 Mbps，远低于 8 Mbps）是容量样本
+        // 没有抖动时：24 个包 3.5 ms 发完、46 ms 收完（4.8 Mbps，明显低于 8 Mbps）是容量样本
         let mut plain = c.clone();
-        frame(&mut plain, 1, 5, 150, 3_000, None);
+        frame(&mut plain, 1, 24, 150, 2_000, None);
         assert!(plain.capacity_bps() < 8_000_000);
         assert_eq!(plain.jitter_us(), 0);
         // 第一个包的路上时间每帧在 5 ms 和 25 ms 之间跳：抖动慢慢量到约 20 ms（平均绝对差）
@@ -869,11 +902,11 @@ mod tests {
         let jitter = c.jitter_us();
         assert!(jitter > 19_000 && jitter <= 20_000, "{jitter}");
         assert_eq!(c.capacity_bps(), 8_000_000);
-        // 同样那一帧（拉长 11.4 ms，抖动的 3 倍是 60 ms）：抖动解释得了，不算
-        delayed_frame(&mut c, 61, 5, 150, 3_000, None, 5_000);
+        // 同样那一帧（拉长 42.6 ms，抖动的 3 倍是 60 ms）：抖动解释得了，不算
+        delayed_frame(&mut c, 61, 24, 150, 2_000, None, 5_000);
         assert_eq!(c.capacity_bps(), 8_000_000);
         // 链路真的窄（一帧拉长 100 ms 以上，超过抖动能解释的）：照样是容量样本
-        delayed_frame(&mut c, 62, 20, 150, 6_000, None, 5_000);
+        delayed_frame(&mut c, 62, 24, 150, 6_000, None, 5_000);
         assert!(c.capacity_bps() < 8_000_000, "{}", c.capacity_bps());
         assert!(c.state_line().is_some_and(|l| l.contains("抖动")));
     }
@@ -882,10 +915,10 @@ mod tests {
     fn squeezed_arrivals_raise_the_estimate_at_most_to_the_send_rate() {
         let mut c = FrameCc::new(Profile::STABLE, 14_000_000, 100_000, 200_000_000);
         // 发送 480 µs 一个包（20 Mbps），接收端成批读包：到达挤在 380 µs 里（看起来 480 Mbps）——按发送速率算
-        frame(&mut c, 1, 20, 480, 20, None);
+        frame(&mut c, 1, 60, 480, 20, None);
         assert_eq!(c.capacity_bps(), 20_000_000);
         // 整帧在节奏器的一批里发完（量不出发送跨度），到达又挤在一起：最多推到节奏器打算的速率（估计的 1.75 倍以内）
-        frame(&mut c, 2, 20, 0, 20, None);
+        frame(&mut c, 2, 60, 0, 20, None);
         let capacity = c.capacity_bps();
         assert!(capacity <= 35_000_000, "最多推到节奏速率：{capacity}");
     }
@@ -900,7 +933,7 @@ mod tests {
     #[test]
     fn random_loss_still_measures_the_received_rate() {
         let mut c = FrameCc::new(Profile::STABLE, 14_000_000, 100_000, 200_000_000);
-        frame(&mut c, 1, 20, 480, 480, Some(7));
+        frame(&mut c, 1, 60, 480, 480, Some(7));
         let capacity = c.capacity_bps();
         assert!(
             capacity >= 18_000_000,
@@ -1079,7 +1112,7 @@ mod tests {
         };
         // 拉长：容量样本
         let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
-        frame(&mut c, 1, 20, 20, 960, None);
+        frame(&mut c, 1, 60, 20, 960, None);
         assert_eq!(why(&mut c, 1), Some(MeasureVerdict::Capacity));
         // 比估计快，但只有两个包
         let mut c = cc();
@@ -1089,22 +1122,29 @@ mod tests {
             Some(MeasureVerdict::Unused(UnusedWhy::TooFew))
         );
         let mut c = cc();
-        frame(&mut c, 3, 3, 30, 480, None);
-        // 3 个包 1200 字节 = 3600 ≥ MIN_LENGTH，收速 2.5 MB/s > 估计 0.25 MB/s，三个包够：下界
+        frame(&mut c, 3, 6, 30, 480, None);
+        // 6 个包 7200 字节，按节奏要发 16 ms 以上（够格），收速 2.5 MB/s > 估计 0.25 MB/s：下界
         assert_eq!(why(&mut c, 3), Some(MeasureVerdict::AtLeast));
+        // 包数够、按节奏发不满 15 ms：不够格，记“跨度太短”
+        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
+        frame(&mut c, 3, 20, 20, 960, None);
+        assert_eq!(
+            why(&mut c, 3),
+            Some(MeasureVerdict::Unused(UnusedWhy::ShortSpan))
+        );
         // 收速介于之间：中间带
         let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
-        frame(&mut c, 4, 20, 20, 600, None);
+        frame(&mut c, 4, 60, 20, 600, None);
         assert_eq!(
             why(&mut c, 4),
             Some(MeasureVerdict::Unused(UnusedWhy::Band))
         );
-        // 收包跨度太短、速度又低：一批挤在一起的包
+        // 四个包：不够格，记“包太少”
         let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
         frame(&mut c, 5, 4, 5, 1_000, None);
         assert_eq!(
             why(&mut c, 5),
-            Some(MeasureVerdict::Unused(UnusedWhy::ShortSpan))
+            Some(MeasureVerdict::Unused(UnusedWhy::TooFew))
         );
         // 一个都没到：量不出
         let mut c = cc();
@@ -1157,13 +1197,13 @@ mod tests {
             delayed_frame(&mut c, id, 5, 1_200, 1_200, None, delay);
         }
         c.take_measures();
-        delayed_frame(&mut c, 61, 5, 150, 3_000, None, 5_000);
+        delayed_frame(&mut c, 61, 24, 150, 2_000, None, 5_000);
         let m = measures_of(&mut c, false);
         let last = m.iter().find(|m| m.id == 61).copied();
         let last = last.unwrap_or_else(|| panic!("没有帧 61 的记录"));
         assert_eq!(last.verdict, MeasureVerdict::Unused(UnusedWhy::Jitter));
         assert!(last.jitter_us > 19_000, "{}", last.jitter_us);
-        assert_eq!(last.stretch_us, 12_000 - 600);
+        assert_eq!(last.stretch_us, 46_000 - 3_450);
         assert_eq!(last.capacity_before_bps, last.capacity_after_bps);
     }
 
@@ -1263,7 +1303,7 @@ mod tests {
     fn a_frame_sent_slower_than_the_estimate_is_not_a_capacity_sample() {
         let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
         // 每 2 ms 发一个包（0.6 MB/s，低于估计的 2.5 MB/s），每 4 ms 收一个（0.3 MB/s）
-        frame(&mut c, 1, 20, 2_000, 4_000, None);
+        frame(&mut c, 1, 60, 2_000, 4_000, None);
         let m = measures_of(&mut c, false);
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].verdict, MeasureVerdict::Unused(UnusedWhy::SentSlow));

@@ -973,9 +973,10 @@ pub struct Reaction {
 pub enum UnusedWhy {
     /// 包太少（不到两个）或字节太少（不到 `MIN_LENGTH`）。
     TooSmall,
-    /// 收速比估计快，但到达的包不够三个，不能当“链路更宽”的证据。
+    /// 到达的包太少，不够格当速率样本（画面帧不到 5 个，见 `scale::measurement_grade`；探测组不到 3 个）。
     TooFew,
-    /// 收包跨度太短（不到 `MIN_SPAN_US`），测出来的快慢全是噪声。
+    /// 包够了但太短：按发出时的节奏发不满 15 ms（不够格的包串），或者收包跨度不到 `MIN_SPAN_US`。
+    /// 测出来的快慢全是噪声。
     ShortSpan,
     /// 被拉长的部分解释得了路径抖动，不能当容量样本。
     Jitter,
