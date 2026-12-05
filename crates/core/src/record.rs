@@ -2271,7 +2271,12 @@ mod tests {
     }
 
     fn frame(id: u32) -> Record {
-        Record::Frame(Frame {
+        Record::Frame(frame_fields(id))
+    }
+
+    /// 字段填满的一帧记录（各种可选字段都有值）。
+    fn frame_fields(id: u32) -> Frame {
+        Frame {
             frame_id: id,
             captured_ago_us: Some(4_200),
             class: FrameClass::Key,
@@ -2292,7 +2297,7 @@ mod tests {
             rate_bps: Some(4_800_000),
             link_bps: Some(6_000_000),
             interval_us: Some(16_666),
-        })
+        }
     }
 
     fn bare_frame(id: u32) -> Record {
@@ -2590,14 +2595,134 @@ mod tests {
         assert_eq!(read_pairs(&rec), more);
     }
 
+    /// 一个块头完整、CRC 对的块，内容原样（不加记录头）。
+    fn block_of(content: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&u32::try_from(content.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(&crc32fast::hash(content).to_be_bytes());
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// 块里的记录头（种类、长度）只有一半：算一条坏记录，这个块后面的记录不读，别的块照常读。
+    #[test]
+    fn a_record_header_cut_short_inside_a_block_is_counted() {
+        // 种类的变长整数没写完
+        let mut file = encode_header(&meta());
+        file.extend_from_slice(&block_of(&[0x00, 0x80]));
+        // 种类有了，长度没有
+        file.extend_from_slice(&block_of(&[0x00, Kind::Input.code().try_into().unwrap()]));
+        file.extend_from_slice(&raw_block(
+            9,
+            &[(
+                Kind::Input.code(),
+                content_of(&Record::Input(InputLevel::Many)),
+            )],
+        ));
+        let rec = Recording::parse(&file).unwrap();
+        assert_eq!(rec.stats.bad_records, 2);
+        assert_eq!(rec.stats.blocks, 3, "三个块的内容都是 CRC 通过的");
+        assert_eq!(rec.entries.len(), 1);
+        assert_eq!(rec.entries[0].at_us, 9);
+        assert_eq!(rec.entries[0].record, Record::Input(InputLevel::Many));
+    }
+
+    /// 记录里的枚举值不认识（编号越界）：读不出来，返回 `None`，由上层记成坏记录；合法的编号来回一致。
+    #[test]
+    fn unknown_enum_codes_in_records_are_rejected() {
+        for class in [FrameClass::Content, FrameClass::Refine, FrameClass::Key] {
+            assert_eq!(FrameClass::from_code(class.code()), Some(class));
+        }
+        assert_eq!(FrameClass::from_code(3), None);
+        for reason in [
+            EndReason::Normal,
+            EndReason::PeerQuit,
+            EndReason::LinkLost,
+            EndReason::Failed,
+            EndReason::Cancelled,
+        ] {
+            assert_eq!(EndReason::from_code(reason.code()), Some(reason));
+        }
+        assert_eq!(EndReason::from_code(5), None);
+        assert_eq!(EndReason::from_code(255), None);
+    }
+
+    /// 帧记录里“结果”的编号越界：整条记录读不出来；四个合法的结果都读得出来。
+    #[test]
+    fn a_frame_record_with_an_unknown_outcome_is_rejected() {
+        let body = |outcome: u8, rest: &[u8]| {
+            let mut b = Vec::new();
+            put_signed(&mut b, 5);
+            put_opt(&mut b, None);
+            b.push(FrameClass::Content.code());
+            put_text(&mut b, "x");
+            put_opt(&mut b, None);
+            b.push(outcome);
+            b.extend_from_slice(rest);
+            // 缩放、宽、高都不知道；没有耗时；标志位 0
+            b.extend_from_slice(&[0, 0, 0, 0, 0]);
+            b
+        };
+        let read = |bytes: &[u8]| {
+            let mut st = Deltas::new(0);
+            Record::get(Kind::Frame, &mut st, &mut Cur::new(bytes))
+        };
+        assert_eq!(read(&body(4, &[])), None);
+        assert_eq!(read(&body(255, &[])), None);
+        let expected = |outcome| {
+            Some(Record::Frame(Frame {
+                frame_id: 5,
+                captured_ago_us: None,
+                class: FrameClass::Content,
+                key_reason: Cow::Borrowed("x"),
+                budget_bytes: None,
+                outcome,
+                scale_permille: None,
+                size: None,
+                timing: None,
+                hardware: false,
+                qp: None,
+                rate_bps: None,
+                link_bps: None,
+                interval_us: None,
+            }))
+        };
+        assert_eq!(
+            read(&body(1, &[])),
+            expected(FrameOutcome::DroppedByEncoder)
+        );
+        assert_eq!(read(&body(2, &[])), expected(FrameOutcome::NoOutput));
+        assert_eq!(read(&body(3, &[])), expected(FrameOutcome::NoFrameUnknown));
+        let mut varint = Vec::new();
+        put_varint(&mut varint, 1234);
+        assert_eq!(
+            read(&body(0, &varint)),
+            expected(FrameOutcome::Sent { bytes: 1234 })
+        );
+    }
+
+    /// 测量记录：探测标志只能是 0 或 1；后面的组号缺了也读不出来（探测组和帧各用一份组号的差分）。
+    #[test]
+    fn a_measure_record_with_a_bad_flag_or_missing_id_is_rejected() {
+        let read = |bytes: &[u8]| {
+            let mut st = Deltas::new(0);
+            Record::get(Kind::Measure, &mut st, &mut Cur::new(bytes))
+        };
+        assert_eq!(read(&[2]), None, "探测标志越界");
+        assert_eq!(read(&[]), None, "连标志都没有");
+        assert_eq!(read(&[0]), None, "帧的测量没有组号");
+        assert_eq!(read(&[1]), None, "探测组的测量没有组号");
+        assert_eq!(read(&[1, 0x80]), None, "组号没写完");
+        // 组号有了，后面的字段缺了
+        assert_eq!(read(&[1, 6]), None);
+    }
+
     #[test]
     fn long_decision_text_is_clipped_on_a_char_boundary() {
         let long = "决".repeat(200);
         let records = vec![(5, Record::Decision(Decision { text: long }))];
         let rec = Recording::parse(&write_all(&meta(), &records)).unwrap();
-        let Record::Decision(d) = &rec.entries[0].record else {
-            panic!("不是决定记录");
-        };
+        let (_, d) = rec.decisions().next().unwrap();
         assert!(d.text.len() <= DECISION_TEXT_MAX && !d.text.is_empty());
         assert_eq!(d.text.len() % 3, 0);
         assert!("决".repeat(200).starts_with(&d.text));
@@ -2606,9 +2731,7 @@ mod tests {
     #[test]
     fn old_records_without_the_new_tail_fields_still_read() {
         // 老版本写的帧和控制端帧：没有后加的尾部字段，读成“不知道”
-        let Record::Frame(full) = frame(5) else {
-            panic!("不是帧");
-        };
+        let full = frame_fields(5);
         let mut st = Deltas::new(0);
         let mut body = Vec::new();
         put_varint(&mut body, 0);
@@ -3205,25 +3328,13 @@ mod tests {
             last_us: 1_400,
             dropped: [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         };
-        sink.push(
-            1_000,
-            &feedback(1),
-            || {
-                asked += 1;
-                Some(gap)
-            },
-            &mut out,
-        );
+        let mut ask = |gap: Option<GapInfo>| {
+            asked += 1;
+            gap
+        };
+        sink.push(1_000, &feedback(1), || ask(Some(gap)), &mut out);
         // 块已经开着：不再问缺口（问了就会把计数取走）
-        sink.push(
-            1_100,
-            &feedback(2),
-            || {
-                asked += 1;
-                None
-            },
-            &mut out,
-        );
+        sink.push(1_100, &feedback(2), || ask(None), &mut out);
         assert_eq!(asked, 1);
         // 超过 1 秒开新块，这次没有缺口
         sink.push(
@@ -3268,10 +3379,8 @@ mod tests {
                 })
             )
         );
-        let Record::End(end) = &got[5].1 else {
-            assert_eq!(got[5].1.kind(), Kind::End, "最后一条应当是结束记录");
-            return;
-        };
+        assert_eq!(got[5].1.kind(), Kind::End, "最后一条应当是结束记录");
+        let end = rec.end().unwrap();
         assert_eq!(
             (end.reason, end.duration_us),
             (EndReason::LinkLost, 3_000_000)

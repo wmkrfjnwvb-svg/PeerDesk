@@ -2727,6 +2727,51 @@ mod tests {
         assert!(!tx.start_probing());
     }
 
+    /// 没有在做起步探测时（没开、已经结束），探测的各个步骤都是空操作：不发探测组、不写日志、不动码率。
+    /// 迟到的结果（比如结束之后才到的反馈）不能把已经结束的探测重新拉起来。
+    #[test]
+    fn start_probe_steps_do_nothing_when_no_start_probe_is_running() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let rate = tx.rate_bps();
+        tx.take_events();
+        tx.start_cluster(Time(0), 5_000_000);
+        tx.start_probe_result(Time(1_000), 5_000_000);
+        tx.start_probe_decide(Time(2_000));
+        tx.finish_start_probe(Time(3_000));
+        assert!(!tx.start_probing());
+        assert!(tx.take_probes().is_empty());
+        assert!(tx.take_events().is_empty());
+        assert_eq!(tx.rate_bps(), rate);
+        // 探测结束之后才到的结果同样不起作用
+        let mut done = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        done.set_start_probe(true);
+        done.finish_start_probe(Time(0));
+        assert!(!done.start_probing());
+        done.take_events();
+        done.start_probe_result(Time(10_000), 9_000_000);
+        assert!(!done.start_probing());
+        assert!(done.take_events().is_empty());
+    }
+
+    /// 还没有往返时间时（会话刚开始，`rtt_us` 为 0）按 100 ms 估：这一组的结果回来的等待时间照样有明确的界。
+    #[test]
+    fn the_start_probe_wait_assumes_100ms_round_trip_before_one_is_measured() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        assert!(!tx.start_probe_settled(Time(10_000_000)), "没有起步探测");
+        tx.set_start_probe(true);
+        let wait = 100_000
+            + START_PROBE_SPAN_US
+            + START_PROBE_TICK_US
+            + crate::framecc::PROBE_SETTLE_US
+            + 20_000;
+        assert!(!tx.start_probe_settled(Time(wait - 1)));
+        assert!(tx.start_probe_settled(Time(wait)));
+        // 量到往返时间之后按它算
+        tx.rtt_us = 20_000;
+        assert!(tx.start_probe_settled(Time(wait - 80_000)));
+        assert!(!tx.start_probe_settled(Time(wait - 80_001)));
+    }
+
     /// 决定带着发生的时间（不是会话取走的时间）；估计器的说明在调用估计器之后立刻取、用调用的时间；
     /// 文字日志用的 `take_events` 内容不变。
     #[test]
@@ -3800,10 +3845,10 @@ mod tests {
         late.observe(Time(50_000), &Feedback::default(), train(reach - 100_000));
         assert!(late.start_probing());
         late.on_tick(Time(40_000 + 120_000));
+        let round_kbps = (reach - 100_000) / 1000;
         assert!(
             !late.start_probing(),
-            "目标 {target}，这一轮最高 {} kbps 不到七成",
-            (reach - 100_000) / 1000
+            "目标 {target}，这一轮最高 {round_kbps} kbps 不到七成"
         );
         assert_eq!(
             late.rate_bps(),
@@ -3901,11 +3946,8 @@ mod tests {
         // 帧来得很稀：最多按 1/15 秒摊（原来的 2 倍）
         let sparse = run(500_000, 40);
         assert_eq!(sparse.interval_us, BUDGET_MAX_INTERVAL_US);
-        assert!(
-            (1990..=2010).contains(&ratio(&sparse)),
-            "{}",
-            ratio(&sparse)
-        );
+        let sparse_ratio = ratio(&sparse);
+        assert!((1990..=2010).contains(&sparse_ratio), "{sparse_ratio}");
         // 交给编码器的码率三种情况都一样：按帧率上限摊的预算乘回帧率
         let bps = u64::try_from(fresh).unwrap() * 8 * u64::from(cfg().fps);
         for job in [&steady, &slow, &sparse] {
@@ -4049,10 +4091,10 @@ mod tests {
         let line = tx.controller_line().unwrap();
         assert!(line.contains("frame-v1 容量"), "{line}");
         // frame-v1 的码率是容量的 70%：容量没有往下掉
+        let rate = tx.rate_bps();
         assert!(
-            tx.rate_bps() >= cfg().start_bps * crate::framecc::UTIL_PERMILLE / 1000,
-            "{}",
-            tx.rate_bps()
+            rate >= cfg().start_bps * crate::framecc::UTIL_PERMILLE / 1000,
+            "{rate}"
         );
         // 会话开头没有应用受限那么久：没有要发的探测
         assert!(tx.take_probes().is_empty());

@@ -866,11 +866,8 @@ mod tests {
             // 一样快地收（8 Mbps 的帧）：不改估计，只量抖动
             delayed_frame(&mut c, id, 5, 1_200, 1_200, None, delay);
         }
-        assert!(
-            c.jitter_us() > 19_000 && c.jitter_us() <= 20_000,
-            "{}",
-            c.jitter_us()
-        );
+        let jitter = c.jitter_us();
+        assert!(jitter > 19_000 && jitter <= 20_000, "{jitter}");
         assert_eq!(c.capacity_bps(), 8_000_000);
         // 同样那一帧（拉长 11.4 ms，抖动的 3 倍是 60 ms）：抖动解释得了，不算
         delayed_frame(&mut c, 61, 5, 150, 3_000, None, 5_000);
@@ -889,11 +886,8 @@ mod tests {
         assert_eq!(c.capacity_bps(), 20_000_000);
         // 整帧在节奏器的一批里发完（量不出发送跨度），到达又挤在一起：最多推到节奏器打算的速率（估计的 1.75 倍以内）
         frame(&mut c, 2, 20, 0, 20, None);
-        assert!(
-            c.capacity_bps() <= 35_000_000,
-            "最多推到节奏速率：{}",
-            c.capacity_bps()
-        );
+        let capacity = c.capacity_bps();
+        assert!(capacity <= 35_000_000, "最多推到节奏速率：{capacity}");
     }
 
     #[test]
@@ -907,10 +901,10 @@ mod tests {
     fn random_loss_still_measures_the_received_rate() {
         let mut c = FrameCc::new(Profile::STABLE, 14_000_000, 100_000, 200_000_000);
         frame(&mut c, 1, 20, 480, 480, Some(7));
+        let capacity = c.capacity_bps();
         assert!(
-            c.capacity_bps() >= 18_000_000,
-            "丢一个包，收包速率按收到的算：{}",
-            c.capacity_bps()
+            capacity >= 18_000_000,
+            "丢一个包，收包速率按收到的算：{capacity}"
         );
     }
 
@@ -1076,32 +1070,42 @@ mod tests {
 
     #[test]
     fn unused_frames_say_why() {
-        let why =
-            |c: &mut FrameCc, id: u32| match measures_of(c, false).into_iter().find(|m| m.id == id)
-            {
-                Some(m) => m.verdict,
-                None => panic!("帧 {id} 没有测量记录"),
-            };
+        // 没有这一帧的记录时是 `None`，和任何结论都不相等
+        let why = |c: &mut FrameCc, id: u32| {
+            measures_of(c, false)
+                .into_iter()
+                .find(|m| m.id == id)
+                .map(|m| m.verdict)
+        };
         // 拉长：容量样本
         let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
         frame(&mut c, 1, 20, 20, 960, None);
-        assert_eq!(why(&mut c, 1), MeasureVerdict::Capacity);
+        assert_eq!(why(&mut c, 1), Some(MeasureVerdict::Capacity));
         // 比估计快，但只有两个包
         let mut c = cc();
         frame(&mut c, 2, 2, 480, 480, None);
-        assert_eq!(why(&mut c, 2), MeasureVerdict::Unused(UnusedWhy::TooFew));
+        assert_eq!(
+            why(&mut c, 2),
+            Some(MeasureVerdict::Unused(UnusedWhy::TooFew))
+        );
         let mut c = cc();
         frame(&mut c, 3, 3, 30, 480, None);
         // 3 个包 1200 字节 = 3600 ≥ MIN_LENGTH，收速 2.5 MB/s > 估计 0.25 MB/s，三个包够：下界
-        assert_eq!(why(&mut c, 3), MeasureVerdict::AtLeast);
+        assert_eq!(why(&mut c, 3), Some(MeasureVerdict::AtLeast));
         // 收速介于之间：中间带
         let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
         frame(&mut c, 4, 20, 20, 600, None);
-        assert_eq!(why(&mut c, 4), MeasureVerdict::Unused(UnusedWhy::Band));
+        assert_eq!(
+            why(&mut c, 4),
+            Some(MeasureVerdict::Unused(UnusedWhy::Band))
+        );
         // 收包跨度太短、速度又低：一批挤在一起的包
         let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
         frame(&mut c, 5, 4, 5, 1_000, None);
-        assert_eq!(why(&mut c, 5), MeasureVerdict::Unused(UnusedWhy::ShortSpan));
+        assert_eq!(
+            why(&mut c, 5),
+            Some(MeasureVerdict::Unused(UnusedWhy::ShortSpan))
+        );
         // 一个都没到：量不出
         let mut c = cc();
         let t0 = 7_000_000;
@@ -1227,5 +1231,181 @@ mod tests {
             c.on_sent(p.send_time, &p);
         }
         assert_eq!(c.take_measures().len(), MEASURES_MAX);
+    }
+
+    /// 包乱序到达：报告里先出现的包到得晚，后出现的到得早。到得最早的才是“第一个包”，
+    /// 之前算作第一个的那个包改算进收到的字节（跨度从真正的第一个包起量）。
+    #[test]
+    fn a_packet_arriving_earlier_than_the_recorded_first_becomes_the_first() {
+        let mut span = Span::default();
+        let sent = Time(0);
+        span.record(sent, Some(Time(300)), 1_000);
+        assert_eq!(
+            (span.first_recv, span.first_size, span.received),
+            (Some(Time(300)), 1_000, 0)
+        );
+        span.record(sent, Some(Time(100)), 1_200);
+        assert_eq!(span.first_recv, Some(Time(100)));
+        assert_eq!(span.first_size, 1_200, "新的第一个包的大小");
+        assert_eq!(span.received, 1_000, "原来的第一个包改算进收到的字节");
+        assert_eq!(span.last_recv, Some(Time(300)));
+        // 再来一个中间到达的：只算收到的字节，第一个包不变
+        span.record(sent, Some(Time(200)), 700);
+        assert_eq!(
+            (span.first_recv, span.first_size, span.received),
+            (Some(Time(100)), 1_200, 1_700)
+        );
+        assert_eq!((span.arrived, span.resolved, span.lost), (3, 3, 0));
+    }
+
+    /// 发得慢（发送速率低于估计）又收得慢：不能说链路窄，是发送端自己发得慢，记“发得慢”，不动估计。
+    #[test]
+    fn a_frame_sent_slower_than_the_estimate_is_not_a_capacity_sample() {
+        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
+        // 每 2 ms 发一个包（0.6 MB/s，低于估计的 2.5 MB/s），每 4 ms 收一个（0.3 MB/s）
+        frame(&mut c, 1, 20, 2_000, 4_000, None);
+        let m = measures_of(&mut c, false);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].verdict, MeasureVerdict::Unused(UnusedWhy::SentSlow));
+        assert_eq!(c.capacity_bps(), 20_000_000);
+        assert_eq!(
+            m[0].sample_bps, 2_400_000,
+            "样本值是量到的收包速率：0.3 MB/s"
+        );
+    }
+
+    /// 探测串发得快、收得慢：和帧一样是容量样本（瓶颈在限速），结果也进探测结果和测量记录。
+    #[test]
+    fn a_probe_train_received_slower_than_the_estimate_is_a_capacity_sample() {
+        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
+        probe_train(&mut c, 9, 20, 20, 960);
+        // 1200 字节每 960 µs = 10 Mbps；第一个样本直接采用
+        assert_eq!(c.take_probe_result(), Some((9, 10_000_000)));
+        assert_eq!(c.capacity_bps(), 10_000_000);
+        let m = measures_of(&mut c, true);
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].id, m[0].verdict), (9, MeasureVerdict::Capacity));
+        assert_eq!(m[0].sample_bps, 10_000_000);
+        assert_eq!(m[0].capacity_before_bps, 20_000_000);
+    }
+
+    /// 探测串只有两个包：不够当证据，不动估计，但结果照样记下（用了什么、为什么没用）。
+    #[test]
+    fn a_two_packet_probe_does_not_move_the_estimate_but_leaves_a_record() {
+        let mut c = cc();
+        probe_train(&mut c, 3, 2, 20, 480);
+        assert_eq!(c.capacity_bps(), 2_000_000);
+        let m = measures_of(&mut c, true);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].verdict, MeasureVerdict::Unused(UnusedWhy::TooFew));
+        assert_eq!(c.take_probe_result(), Some((3, 20_000_000)));
+    }
+
+    /// 探测串收到的包和测得的结论对应：`Probed` 样本按字节每秒换成比特每秒，没有拉长。
+    #[test]
+    fn a_probed_sample_is_recorded_as_probed_with_its_bit_rate() {
+        let outcome = FrameCc::outcome_of(Ok(Sample::Probed(2_500_000)), &Span::default(), false);
+        assert_eq!(outcome, (MeasureVerdict::Probed, 20_000_000, 0));
+        let outcome = FrameCc::outcome_of(Ok(Sample::AtLeast(1_000)), &Span::default(), true);
+        assert_eq!(outcome, (MeasureVerdict::Probed, 8_000, 0));
+    }
+
+    /// 探测组发出后报告一直没来：过了保留时间，下一个探测包发出时把它丢掉，记一条“过期”的探测记录。
+    #[test]
+    fn a_probe_group_without_reports_expires_and_is_recorded() {
+        let mut c = cc();
+        let probe = |seq: u32, id: u32, at: u64| SentPacket {
+            seq,
+            send_time: Time(at),
+            size: 1200,
+            kind: PacketKind::Probe(id),
+            frame: None,
+        };
+        let first = probe(1, 4, 1_000);
+        c.on_sent(first.send_time, &first);
+        let second = probe(2, 5, 1_000 + KEEP_US);
+        c.on_sent(second.send_time, &second);
+        assert!(c.take_measures().is_empty(), "刚好到保留时间：还不丢");
+        let third = probe(3, 5, 1_001 + KEEP_US);
+        c.on_sent(third.send_time, &third);
+        let m = measures_of(&mut c, true);
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].id, m[0].sent, m[0].bytes), (4, 1, 1200));
+        assert_eq!(m[0].verdict, MeasureVerdict::Unused(UnusedWhy::Expired));
+        assert_eq!(m[0].at, third.send_time);
+    }
+
+    /// 重传的包、不属于哪一帧的画面包不进按帧的测量：发出和报告都不影响估计，也不留记录。
+    #[test]
+    fn retransmits_and_frameless_media_packets_are_not_measured() {
+        let mut c = cc();
+        let kinds = [(PacketKind::Retransmit, Some(3)), (PacketKind::Media, None)];
+        let mut results = Vec::new();
+        for (i, (kind, frame)) in kinds.into_iter().enumerate() {
+            let sent = SentPacket {
+                seq: u32::try_from(i).unwrap(),
+                send_time: Time(u64::try_from(i).unwrap() * 100),
+                size: 1200,
+                kind,
+                frame,
+            };
+            c.on_sent(sent.send_time, &sent);
+            results.push(PacketResult {
+                sent,
+                recv_time: Some(Time(5_000)),
+            });
+        }
+        c.on_report(Time(100_000), &results, 20_000);
+        assert!(c.take_measures().is_empty());
+        assert_eq!(c.take_frame_bound(), None);
+        assert_eq!(c.capacity_bps(), 2_000_000);
+        assert_eq!(c.pacing_bps(), Some(2_000_000 * PACE_PERMILLE.1 / 1000));
+    }
+
+    /// 报告里有一个不再记录的帧（已经测完或者过期被丢）的包：跳过它，不影响同一份报告里别的帧。
+    #[test]
+    fn a_report_for_an_untracked_frame_is_skipped() {
+        let mut c = cc();
+        let ghost = SentPacket {
+            seq: 77,
+            send_time: Time(0),
+            size: 1200,
+            kind: PacketKind::Media,
+            frame: Some(99),
+        };
+        c.on_report(
+            Time(10),
+            &[PacketResult {
+                sent: ghost,
+                recv_time: Some(Time(5)),
+            }],
+            1_000,
+        );
+        assert!(c.take_measures().is_empty());
+        assert_eq!(c.capacity_bps(), 2_000_000);
+        // 之后正常的帧照样测得出来
+        frame(&mut c, 1, 20, 480, 480, None);
+        assert_eq!(c.capacity_bps(), 3_000_000);
+    }
+
+    /// 发一个探测串（`packets` 个 1200 字节的包，发送间隔 `send_gap_us`、到达间隔 `recv_gap_us`），
+    /// 最后一个包发出 [`PROBE_SETTLE_US`] 之后收到报告，这一组测完。
+    fn probe_train(c: &mut FrameCc, id: u32, packets: u32, send_gap_us: u64, recv_gap_us: u64) {
+        let mut results = Vec::new();
+        for i in 0..packets {
+            let sent = SentPacket {
+                seq: 50_000 + i,
+                send_time: Time(u64::from(i) * send_gap_us),
+                size: 1200,
+                kind: PacketKind::Probe(id),
+                frame: None,
+            };
+            c.on_sent(sent.send_time, &sent);
+            results.push(PacketResult {
+                sent,
+                recv_time: Some(Time(5_000 + u64::from(i) * recv_gap_us)),
+            });
+        }
+        c.on_report(Time(100_000), &results, 20_000);
     }
 }

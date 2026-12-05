@@ -1014,5 +1014,71 @@ mod tests {
         e.on_start_probe(Time(1), 5);
         e.set_profile(Profile::WIRELESS);
         assert_eq!(e.profile().name, Profile::WIRELESS.name);
+        assert_eq!(e.name(), "bare");
+        assert_eq!(e.rate_bps(), 1_000_000);
+    }
+
+    /// 默认的 `on_sent`、`on_report` 什么都不做：喂进去之后估计器的状态不变。
+    #[test]
+    fn default_sent_and_report_hooks_change_nothing() {
+        let mut e = Bare(Profile::STABLE);
+        let sent = SentPacket {
+            seq: 1,
+            send_time: Time(0),
+            size: 1200,
+            kind: crate::cc::report::PacketKind::Media,
+            frame: Some(3),
+        };
+        e.on_sent(Time(1), &sent);
+        e.on_report(
+            Time(2),
+            &[PacketResult {
+                sent,
+                recv_time: Some(Time(1_500)),
+            }],
+            20_000,
+        );
+        assert_eq!(e.rate_bps(), 1_000_000);
+        assert_eq!(e.profile().name, Profile::STABLE.name);
+        assert!(e.take_measures().is_empty());
+    }
+
+    /// 每个原因、状态、结论都有互不相同的非空说明，下标和 `ALL` 的顺序一致。
+    #[test]
+    fn enum_names_are_distinct_and_indexes_follow_all() {
+        let causes = [
+            NetCause::Unknown,
+            NetCause::Start,
+            NetCause::FrameBlocked,
+            NetCause::KeyPending,
+            NetCause::FrameNearBudget,
+            NetCause::FpsReduced,
+            NetCause::ScaleReduced,
+            NetCause::ResendCapped,
+            NetCause::EncoderDropped,
+            NetCause::UsingRate,
+        ];
+        let names: std::collections::HashSet<_> = causes.iter().map(|c| c.name()).collect();
+        assert_eq!(names.len(), causes.len());
+        assert!(names.iter().all(|n| !n.is_empty()));
+
+        let states: std::collections::HashSet<_> =
+            RateState::ALL.iter().map(|s| s.name()).collect();
+        assert_eq!(states.len(), RateState::ALL.len());
+        for (i, s) in RateState::ALL.iter().enumerate() {
+            assert_eq!(s.index(), i);
+        }
+        assert_eq!(RateState::default(), RateState::Tracking);
+
+        for (i, v) in ProbeVerdict::ALL.iter().enumerate() {
+            assert_eq!(v.index(), i);
+        }
+        assert_eq!(ProbeVerdict::Denied.index(), 1);
+    }
+
+    /// 没有任何说明时发送受限的默认值是“网络受限、原因未知”（保守：按拥塞处理）。
+    #[test]
+    fn send_limit_defaults_to_network_unknown() {
+        assert_eq!(SendLimit::default(), SendLimit::Network(NetCause::Unknown));
     }
 }
