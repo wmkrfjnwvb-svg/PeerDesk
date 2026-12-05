@@ -54,6 +54,15 @@ pub const UP_MIN_BPS_PER_MEGAPIXEL: u64 = 650_000;
 /// 起步关键帧按起步码率的节奏发（700 kbps × 1.75），30 Mbps 的链路上也只量得出约 1 Mbps，2880×1800 因此一直
 /// 停在半分辨率；窄带（250–300 kbps）上量出来只有节奏的约四分之一。两边差得远，取一半。
 pub const PACED_SHARE_PERMILLE: u64 = 500;
+/// 关键帧至少这么多个数据报，送达速度才能说明“链路本身就这么慢”；更少的只当下限。
+/// 一两个包的帧没有到达跨度可量，从发出到确认的时间主要是双方调度、等反馈，不是在链路上传输
+/// （2026-12-05：CI 的调试构建里回环会话 823 字节、一个包的半分辨率关键帧 19.6 ms 才确认，算出 399 kbps，
+/// 当成链路速度，起步探测随后证明链路至少 29 Mbps 也一直停在 640×360）。
+/// 和 WebRTC 的带宽探测一样：至少 5 个包、发 15 ms（`bitrate_prober.cc` 的 `kMinProbePacketsSent`、`kMinProbeDurationMs`）。
+pub const KEY_MEASURE_MIN_PACKETS: u64 = 5;
+/// 关键帧按发出时的节奏至少要发这么久（微秒），送达速度才能说明链路慢：比这短的，等反馈、调度的十几毫秒
+/// 就能让它看起来慢于节奏的一半（见 [`KEY_MEASURE_MIN_PACKETS`]）。不限速时只看包数。
+pub const KEY_MEASURE_MIN_US: u64 = 15_000;
 
 /// 编码分辨率的决定。不做 IO，时间由调用方传入。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,10 +160,15 @@ impl ScalePolicy {
             let transfer_us = took_us.saturating_sub(floor).max(1);
             let delivered = bytes.saturating_mul(8_000_000) / transfer_us;
             self.delivered_bps = Some(delivered);
-            // 不限速时送达速度就是链路的；限速时只有明显慢于节奏才是
-            self.link_limited = self.key_paced_bps.is_none_or(|paced| {
-                delivered.saturating_mul(1000) < paced.saturating_mul(PACED_SHARE_PERMILLE)
-            });
+            // 太小的帧量不出链路速度（见 KEY_MEASURE_MIN_PACKETS）；够大时，不限速的送达速度就是链路的，
+            // 限速时还要按节奏发得够久，并且明显慢于节奏才是
+            let packets = bytes.div_ceil(crate::proto::MAX_DATAGRAM as u64);
+            self.link_limited = packets >= KEY_MEASURE_MIN_PACKETS
+                && self.key_paced_bps.is_none_or(|paced| {
+                    bytes.saturating_mul(8_000_000) / paced.max(1) >= KEY_MEASURE_MIN_US
+                        && delivered.saturating_mul(1000)
+                            < paced.saturating_mul(PACED_SHARE_PERMILLE)
+                });
         }
     }
 
@@ -373,6 +387,29 @@ mod tests {
         q.on_keyframe(START_PERMILLE, 14_491, (1440, 900), Some(5_000_000));
         q.on_key_delivered(140_000, 30_000);
         assert_eq!(q.decide(Time(700_000), 21_000_000, false), START_PERMILLE);
+    }
+
+    #[test]
+    fn a_key_too_small_to_measure_does_not_cap_the_link() {
+        // CI 调试构建的回环会话（2026-12-05）：一个包的关键帧 823 字节，按 1.75 Mbps 的节奏发，
+        // 调度和等反馈让它 19.6 ms 才确认（往返 3.1 ms），算出 399 kbps——不到节奏的一半，但这不是链路的速度
+        let mut p = ScalePolicy::new();
+        p.on_change(Time(0));
+        p.on_keyframe(START_PERMILLE, 823, HALF_720P, Some(1_750_000));
+        p.on_key_delivered(19_600, 3_100);
+        assert_eq!(p.decide(Time(200_000), 700_000, false), FULL_PERMILLE);
+        // 5 个包，但节奏快、几毫秒就发完：照样是等反馈占了大头，不算链路慢
+        let mut q = ScalePolicy::new();
+        q.on_change(Time(0));
+        q.on_keyframe(START_PERMILLE, 5_153, (1440, 900), Some(30_000_000));
+        q.on_key_delivered(23_100, 3_100);
+        assert_eq!(q.decide(Time(200_000), 21_000_000, false), FULL_PERMILLE);
+        // 同样 5 个包、按起步节奏要发 23 ms：送达只有 399 kbps，是链路本身的速度（另见 narrow_link_stays_half_while_busy）
+        let mut r = ScalePolicy::new();
+        r.on_change(Time(0));
+        r.on_keyframe(START_PERMILLE, 5_153, HALF_720P, Some(1_750_000));
+        r.on_key_delivered(3_100 + 5_153 * 8_000_000 / 399_000, 3_100);
+        assert_eq!(r.decide(Time(200_000), 700_000, false), START_PERMILLE);
     }
 
     #[test]
