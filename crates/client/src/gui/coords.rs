@@ -3,16 +3,28 @@
 use eframe::egui::{pos2, vec2, Pos2, Rect};
 use num_traits::ToPrimitive;
 
+/// 铺满窗口要放大、但最多放大这么多倍时，改按 1:1 显示（四周留一点边）。
+///
+/// 为什么（2026-12-05 实测：Windows 2240×1400 的画面在 Mac 上 2592×1524 像素的窗口里放大 1.09 倍）：
+/// 放大一点点，字几乎没变大，可每个像素都被插值重新算了一遍，笔画变软。拿真实的代码页、中文网页、终端
+/// 画面量（`docs/research/V1-display.md`），双线性放大 1.09 倍后边缘陡度只剩原来的 81%，
+/// 再缩回原尺寸和原图只有 26–34 dB；1:1 一个像素都不变。放大 1.1 倍以内画面最多小 10%，换来字和被控端
+/// 上一模一样。放得更大时字变大了有用，用锐一些的插值（见 `peerdesk_media::gl`）。
+pub const ONE_TO_ONE_UP_TO: f32 = 1.1;
+
 /// 画面在 `avail` 里显示的位置（单位是 egui 的点）。
 ///
 /// 保持宽高比缩放到正好放进窗口（放大或缩小），居中；宽高比不同时只在一个方向留边。
 /// 原来放得下时按 1:1 显示，结果在 Retina 屏上全屏时 1080p 的远程画面只占屏幕中间四分之一
-/// （1920×1080 像素 = 960×540 点）。同类产品默认都是“适应窗口”。
-/// `pixels_per_point` 是本地屏幕的缩放比例；只在画面为空时有意义，留着参数便于以后加“原始大小”。
-#[must_use]
+/// （1920×1080 像素 = 960×540 点）。同类产品默认都是“适应窗口”。只放大一点点（不超过
+/// [`ONE_TO_ONE_UP_TO`]）时例外，按 1:1。
+/// `pixels_per_point` 是本地屏幕的缩放比例（物理像素每点）。
 ///
 /// `original` 为真时按原始大小显示（一个远程像素对应一个屏幕物理像素，最清楚），
 /// 放不下时才缩小。
+///
+/// 左上角对齐到物理像素：差半个像素，1:1 显示的每个像素也会被线性插值抹成相邻两个的平均。
+#[must_use]
 pub fn fit(avail: Rect, image: [u16; 2], pixels_per_point: f32, original: bool) -> Rect {
     let ppp = if pixels_per_point > 0.0 {
         pixels_per_point
@@ -26,8 +38,14 @@ pub fn fit(avail: Rect, image: [u16; 2], pixels_per_point: f32, original: bool) 
     let fill = (avail.width() / native.x)
         .min(avail.height() / native.y)
         .max(0.0);
-    let scale = if original { fill.min(1.0) } else { fill };
-    Rect::from_center_size(avail.center(), native * scale)
+    let scale = if original || fill <= ONE_TO_ONE_UP_TO {
+        fill.min(1.0)
+    } else {
+        fill
+    };
+    let size = native * scale;
+    let min = ((avail.center() - size / 2.0) * ppp).round() / ppp;
+    Rect::from_min_size(min, size)
 }
 
 /// 指针位置换算成被控端的归一化坐标（0..=65535）。在画面外时返回 `None`。
@@ -89,6 +107,26 @@ mod tests {
         // 放不下时照样缩小
         let r = fit(rect(0.0, 0.0, 640.0, 1000.0), [1280, 720], 1.0, true);
         assert_eq!(r.size(), vec2(640.0, 360.0));
+    }
+
+    #[test]
+    fn a_slight_upscale_is_shown_one_to_one_on_whole_pixels() {
+        // 2026-12-05 实测：2240×1400 的画面，Mac 窗口 2592×1524 像素（Retina 2 倍 = 1296×762 点），铺满要放大 1.09 倍
+        let r = fit(rect(0.0, 30.0, 1296.0, 762.0), [2240, 1400], 2.0, false);
+        assert_eq!(r.size(), vec2(1120.0, 700.0), "{r:?}");
+        // 左上角落在整的物理像素上，画面正好 2240×1400 个物理像素
+        let px = r.min * 2.0;
+        assert_eq!(px, px.round(), "{r:?}");
+        assert_eq!(r.size() * 2.0, vec2(2240.0, 1400.0));
+        // 正好放大 1.1 倍还是 1:1；再大就铺满
+        let r = fit(rect(0.0, 0.0, 1408.0, 792.0), [1280, 720], 1.0, false);
+        assert_eq!(r, rect(64.0, 36.0, 1280.0, 720.0));
+        let r = fit(rect(0.0, 0.0, 1420.0, 800.0), [1280, 720], 1.0, false);
+        assert!(r.width() > 1410.0, "{r:?}");
+        // 居中位置落在半个像素上时取整：1 倍屏上 101 宽的窗口放 100 宽的画面
+        let r = fit(rect(0.0, 0.0, 101.0, 100.0), [100, 100], 1.0, false);
+        assert_eq!(r.min, r.min.round(), "{r:?}");
+        assert_eq!(r.size(), vec2(100.0, 100.0));
     }
 
     #[test]

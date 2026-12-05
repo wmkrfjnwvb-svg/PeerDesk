@@ -53,7 +53,7 @@ impl YuvView {
     /// 在 `rect` 里画最新的画面。
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect) {
         let shared = Arc::clone(&self.shared);
-        let callback = egui_glow::CallbackFn::new(move |_info, glow_painter| {
+        let callback = egui_glow::CallbackFn::new(move |info, glow_painter| {
             let gl: &glow::Context = glow_painter.gl();
             for old in TRASH
                 .lock()
@@ -91,7 +91,8 @@ impl YuvView {
                     r.upload(gl, &frame);
                     took = Some(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
                 }
-                r.paint(gl);
+                let viewport = info.viewport_in_pixels();
+                r.paint(gl, (viewport.width_px, viewport.height_px));
             }
             if let Some(us) = took {
                 s.upload.add(us);
