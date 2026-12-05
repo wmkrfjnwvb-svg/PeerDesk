@@ -13,7 +13,9 @@ peerdesk-media = { workspace = true, features = ["source"] }
 png = "0.18.1"
 
 # Windows：硬件编码的测量（tests/hw_quality.rs）把画面按采集的步骤变成显卡画面，用的是采集同一个显卡转换器。
+# 日志：测量里编码器写的“视频编码：”那几行（显卡画面怎么交、为什么回退）要打出来，回退不能没有原因。
 [target.'cfg(windows)'.dev-dependencies]
+log = "0.4"
 peerdesk-platform.workspace = true
 
 [lints]

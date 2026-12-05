@@ -22,9 +22,10 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::{Once, OnceLock};
+use std::sync::{Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::texture_gate::TextureGate;
 use peerdesk_core::frame::Nv12;
 use windows::core::Interface;
 use windows::Win32::Foundation::{HANDLE, HMODULE, LUID, S_OK};
@@ -124,24 +125,29 @@ fn err(what: &str, e: &windows::core::Error) -> String {
     format!("{what}：{e}")
 }
 
-/// 在显卡上直接交画面失败过的原因（整个进程只记一次：之后都读回内存再交，和采集的 `GPU_OFF` 一样）。
-static TEXTURE_OFF: OnceLock<String> = OnceLock::new();
+/// “在显卡上直接交画面”这条路的开关（状态机见 [`TextureGate`]）。整个进程一个：失败的原因（驱动、显卡）不跟着某一个
+/// 编码器实例走，换分辨率重开编码器之后连续失败的次数要接着算。
+static TEXTURE_GATE: Mutex<TextureGate> = Mutex::new(TextureGate::new());
 
-/// 显卡上直接交画面不用了的原因：失败过（见 [`TEXTURE_OFF`]），或者 `PEERDESK_HW_TEXTURE=0`（对照测试用）。
-pub(crate) fn texture_off() -> Option<&'static str> {
+fn texture_gate() -> MutexGuard<'static, TextureGate> {
+    // 拿着锁的代码只改几个数、写日志，不会中途崩；万一崩过，里面的状态照样能用
+    TEXTURE_GATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 现在不在显卡上直接交画面的原因：失败过、还没到再试的时间（见 [`TextureGate`]），或者 `PEERDESK_HW_TEXTURE=0`
+/// （对照测试用）。`None` 表示可以直接交。
+pub(crate) fn texture_off() -> Option<String> {
     // 每帧都问：环境变量只读一次
     static BY_ENV: OnceLock<bool> = OnceLock::new();
     if *BY_ENV.get_or_init(|| std::env::var_os("PEERDESK_HW_TEXTURE").is_some_and(|v| v == "0")) {
-        return Some("已用 PEERDESK_HW_TEXTURE=0 关掉");
+        return Some("已用 PEERDESK_HW_TEXTURE=0 关掉".to_owned());
     }
-    TEXTURE_OFF.get().map(String::as_str)
+    texture_gate().off(Instant::now())
 }
 
-/// 记下在显卡上直接交画面失败（第一次写警告日志），返回原因。
+/// 记下在显卡上直接交画面失败了一次（写警告日志，过一阵再试，见 [`TextureGate`]），返回原因。
 fn turn_texture_off(why: String) -> String {
-    if TEXTURE_OFF.set(why.clone()).is_ok() {
-        log::warn!("视频编码：在显卡上直接交画面失败（{why}），这个进程之后都读回内存再交");
-    }
+    texture_gate().failed(Instant::now(), &why);
     why
 }
 
@@ -1350,7 +1356,7 @@ impl MfEncoder {
     /// 同 [`Self::encode`]，画面是采集交来的显卡画面（共享句柄，见 `peerdesk_core::frame::GpuHandle::D3d11Texture`）：
     /// 在显卡上拷进编码器自己的纹理再交，不读回内存。只在 `crate::texture_input` 说可以时调用。
     ///
-    /// 在显卡上准备画面失败、或者编码器不收显卡上的画面时，记下原因（这个进程之后都读回，[`texture_off`]）并报错，
+    /// 在显卡上准备画面失败、或者编码器不收显卡上的画面时，记下原因（之后先读回、过一阵再试，[`texture_off`]）并报错，
     /// 编码器本身没受影响：调用方这一帧改为读回再交（见 `HardwareEncoder::encode_gpu`）。
     ///
     /// # Errors
@@ -1416,6 +1422,10 @@ impl MfEncoder {
             Ok(()) => {
                 self.need_input = self.need_input.saturating_sub(1);
                 self.submitted = Some(time);
+                // 显卡上的画面交进去了：之前失败过的话，这条路恢复了
+                if matches!(picture, Picture::Shared(_)) {
+                    texture_gate().worked();
+                }
             }
             // 编码器还没准备好收：这一帧不编（下一帧再说），不算出错；调用方不等它的输出
             Err(e) if e.code() == MF_E_NOTACCEPTING => {
