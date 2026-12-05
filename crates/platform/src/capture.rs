@@ -19,7 +19,7 @@ use peerdesk_core::frame::Frame;
 use peerdesk_core::screen::Screen;
 use peerdesk_net::host::ScreenSource;
 
-use crate::{CaptureOptions, PlatformError};
+use crate::{CaptureOptions, FineTimer, PlatformError};
 
 /// 等待第一帧画面的时间上限。
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
@@ -373,23 +373,39 @@ pub struct ScreenCapture {
     thread: Option<JoinHandle<()>>,
     /// 上次写诊断日志时的统计（算这一秒的增量）。
     reported: CaptureStats,
+    /// 整个会话期间系统定时器精度 1 ms（见 [`crate::timer`]）：跟着这个对象，不跟着里面会重开的读取器。
+    /// 放在最后：采集线程停了才放开。
+    _timer: FineTimer,
 }
 
 impl ScreenCapture {
     /// 开始采集，等到第一帧画面到手才返回（最多 [`FIRST_FRAME_TIMEOUT`]）。
     pub fn open(opts: CaptureOptions) -> Result<Self, PlatformError> {
         opts.validate()?;
-        Self::start(
+        Self::start_with_timer(
             opts.max_fps,
             Box::new(move || crate::sys::open_grabber(&opts)),
             FIRST_FRAME_TIMEOUT,
+            FineTimer::hold(),
         )
     }
 
+    /// 不调定时器精度的 [`Self::start_with_timer`]（测试用假读取器，不碰系统设置）。
+    #[cfg(test)]
     pub(crate) fn start(
         max_fps: u32,
         opener: Opener,
         first_frame: Duration,
+    ) -> Result<Self, PlatformError> {
+        Self::start_with_timer(max_fps, opener, first_frame, FineTimer::none())
+    }
+
+    /// `timer` 从这里起一直持有到这个对象被丢弃；第一帧没拿到（返回错误）时马上放开。
+    pub(crate) fn start_with_timer(
+        max_fps: u32,
+        opener: Opener,
+        first_frame: Duration,
+        timer: FineTimer,
     ) -> Result<Self, PlatformError> {
         let interval = Duration::from_secs(1) / max_fps.max(1);
         let shared = Arc::new(Shared::default());
@@ -404,6 +420,7 @@ impl ScreenCapture {
             current_seq: 0,
             thread: Some(thread),
             reported: CaptureStats::default(),
+            _timer: timer,
         };
         let failed = {
             let guard = me.shared.lock();
@@ -780,6 +797,54 @@ mod tests {
         drain(&s);
         assert_eq!(woken.load(Ordering::Relaxed), 2);
         assert_eq!(color(&mut cap), 3);
+    }
+
+    /// 定时器精度跟着会话的画面来源走：读取器出错重开时不放开，这个对象丢了才放开；第一帧都没拿到就马上放开。
+    #[test]
+    fn the_fine_timer_is_held_for_the_whole_session_not_per_reader() {
+        static BEGUN: AtomicU32 = AtomicU32::new(0);
+        static ENDED: AtomicU32 = AtomicU32::new(0);
+        fn begin() -> bool {
+            BEGUN.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        fn end() {
+            ENDED.fetch_add(1, Ordering::Relaxed);
+        }
+        let held = || (BEGUN.load(Ordering::Relaxed), ENDED.load(Ordering::Relaxed));
+
+        let s = script(&[Step::Color(1)]);
+        let mut cap = ScreenCapture::start_with_timer(
+            1000,
+            opener(&s),
+            Duration::from_secs(5),
+            FineTimer::with(begin, end),
+        )
+        .unwrap();
+        assert_eq!(held(), (1, 0));
+        // 读取器坏了两次、重开两次：精度一直持有着，没有放开又重新打开
+        push(&s, &[Step::WaitFails, Step::Color(2)]);
+        drain(&s);
+        push(&s, &[Step::GrabFails, Step::Color(3)]);
+        drain(&s);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(color(&mut cap), 3);
+        assert_eq!(s.opened.load(Ordering::Relaxed), 3);
+        assert_eq!(held(), (1, 0));
+        // 会话结束（画面来源被丢弃）：放开，正好一次
+        drop(cap);
+        assert_eq!(held(), (1, 1));
+
+        // 打不开（会话没开始）：不留着
+        let failing: Opener = Box::new(|| Err(PlatformError::Lost("显示器不见了".into())));
+        let err = ScreenCapture::start_with_timer(
+            30,
+            failing,
+            Duration::from_secs(5),
+            FineTimer::with(begin, end),
+        );
+        assert!(err.is_err());
+        assert_eq!(held(), (2, 2));
     }
 
     #[test]
