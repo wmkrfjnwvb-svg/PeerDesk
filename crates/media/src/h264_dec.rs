@@ -31,7 +31,7 @@
 //!
 //! | 状态 | 进入 | 出口 | 时限 |
 //! |---|---|---|---|
-//! | `AwaitingKeyframe` | 开始；任何要关键帧的错误之后 | 收到并开始解一个 IDR 帧 → `Decoding` | 丢掉 [`KEYFRAME_WAIT_LIMIT`] 张还没等到，返回 [`DecodeError::KeyframeTimeout`]（升级：上层应换解码器，别再等了） |
+//! | `AwaitingKeyframe` | 开始；任何要关键帧的错误之后 | 收到并开始解一个 IDR 帧 → `Decoding` | 每 [`KEYFRAME_REREQUEST_PERIOD`] 重新请求一次关键帧（记日志），一直等；不换解码器（网络差时大关键帧可能要好几秒，换解码器没用） |
 //! | `Decoding` | IDR 帧开始解 | 出错：要关键帧的 → `AwaitingKeyframe`；换解码器的 → `Failed` | 无（每个调用都有结论：输出、或错误） |
 //! | `Failed` | 不可恢复的错误（不支持的特性、B 帧、后端失败…） | [`H264Decoder::reset`] → `AwaitingKeyframe` | 无：不再接受输入，每次调用都返回同一个错误 |
 //!
@@ -40,12 +40,13 @@
 //!
 //! # 没做的（遇到就报“不支持”，由上层回退到系统解码器）
 //!
-//! 隔行（场图、MBAFF）、FMO、4:2:2/4:4:4、位深大于 8、`pic_order_cnt_type == 1`、`gaps_in_frame_num_value_allowed_flag`
-//! 允许的帧号缺口（补“不存在的帧”）、B/SP/SI slice、数据分区、SVC 扩展。参考表重排（`ref_pic_list_modification`）
+//! 隔行（场图、MBAFF）、FMO、4:2:2/4:4:4、位深大于 8、`pic_order_cnt_type == 1`、B/SP/SI slice、数据分区、SVC 扩展。
+//! 帧号缺口一律当丢包（请求关键帧），不补“不存在的帧”，`gaps_in_frame_num_value_allowed_flag` 是几都一样。参考表重排（`ref_pic_list_modification`）
 //! 不在这里算：DXVA 短格式的 slice 由驱动自己读片头建表。
 
 use std::io::Cursor;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use cros_codecs::codec::h264::dpb::{Dpb, DpbEntry, MmcoError};
 use cros_codecs::codec::h264::parser::{
@@ -54,9 +55,9 @@ use cros_codecs::codec::h264::parser::{
 use cros_codecs::codec::h264::picture::{IsIdr, PictureData, Reference};
 use log::{debug, error, info, warn};
 
-/// 等关键帧时最多丢掉这么多个帧（一次调用算一帧）。发送端 30 fps、收到关键帧请求后一般几十毫秒内回关键帧；
-/// 120 帧（约 4 秒）还等不到，说明请求没送到或发送端不支持，不再假装“很快就好”，升级为 [`DecodeError::KeyframeTimeout`]。
-pub const KEYFRAME_WAIT_LIMIT: u32 = 120;
+/// 等关键帧时，每隔这么久重新请求一次（请求可能丢了，或发送端还没来得及出）。等待本身没有上限，也不会因此换解码器：
+/// 网络差时一个大关键帧可以要好几秒，换解码器帮不上忙，该做的只是别忘了再要。
+pub const KEYFRAME_REREQUEST_PERIOD: Duration = Duration::from_secs(2);
 /// 后端连续这么多次没有空闲的输出缓冲（[`DecodeError::NoSurface`]），说明调用方没有及时还帧，升级为不可恢复。
 pub const NO_SURFACE_LIMIT: u32 = 8;
 
@@ -160,9 +161,11 @@ pub enum KeyframeReason {
 pub enum Action {
     /// 向发送端请求关键帧，解码器自己会丢弃输入直到关键帧到来。
     RequestKeyframe,
-    /// 同一份输入过一会儿再调一次（先还输出缓冲）。
+    /// 什么都不用做：这一帧被丢了，关键帧已经请求过（过 [`KEYFRAME_REREQUEST_PERIOD`] 还没来会再次返回 `RequestKeyframe`）。
+    Wait,
+    /// 先还输出缓冲，再用没处理完的那部分输入（[`Outcome::consumed`] 之后）重调一次。
     Retry,
-    /// 这个解码器不能用了：换成系统解码器或软解，并请求关键帧。
+    /// 只表示“这个解码器处理不了这个码流”（不支持的特性、编码器配错、显卡失败）：换成系统解码器或软解，并请求关键帧。
     FallBack,
 }
 
@@ -180,8 +183,8 @@ pub enum DecodeError {
         poc: i32,
         previous: i32,
     },
-    /// 等关键帧等了太久。
-    KeyframeTimeout {
+    /// 还在等关键帧，这一帧丢了；关键帧已经请求过，不必再请求。
+    WaitingForKeyframe {
         dropped: u32,
     },
     /// 输出缓冲一直不够用。
@@ -199,10 +202,10 @@ impl DecodeError {
         match self {
             DecodeError::KeyframeNeeded(_) => Action::RequestKeyframe,
             DecodeError::NoSurface => Action::Retry,
+            DecodeError::WaitingForKeyframe { .. } => Action::Wait,
             DecodeError::Unsupported(_)
             | DecodeError::UnexpectedBSlice
             | DecodeError::ReorderNeeded { .. }
-            | DecodeError::KeyframeTimeout { .. }
             | DecodeError::SurfaceStarvation { .. }
             | DecodeError::Backend(_) => Action::FallBack,
         }
@@ -252,9 +255,9 @@ impl std::fmt::Display for DecodeError {
                 f,
                 "输出顺序倒退（POC {poc} 小于上一帧的 {previous}），需要重排；不攒帧，改用系统解码器或软件解码"
             ),
-            DecodeError::KeyframeTimeout { dropped } => write!(
+            DecodeError::WaitingForKeyframe { dropped } => write!(
                 f,
-                "丢弃了 {dropped} 帧仍没等到关键帧，请求可能没送到；改用系统解码器或软件解码"
+                "还在等关键帧，已丢弃 {dropped} 帧；关键帧已经请求过，不用重复请求"
             ),
             DecodeError::SurfaceStarvation { retries } => write!(
                 f,
@@ -289,7 +292,12 @@ pub struct Decoded<F> {
 /// 一次 [`H264Decoder::decode`] 的结果：先出的帧，加上出错时的错误（出错之前已经解完的帧不丢）。
 #[derive(Debug)]
 pub struct Outcome<F> {
+    /// 已经解完的帧（出错之前的也在里面，每帧只会出现一次）。
     pub frames: Vec<Decoded<F>>,
+    /// 输入已经处理完的字节数（和 cros-codecs 的 `decode` 返回已消费字节数一样）。成功或出了要丢弃的错误时是整个输入；
+    /// 出 [`DecodeError::NoSurface`] 时是没处理的那一帧的开头，调用方还帧以后用 `&data[consumed..]` 重调，
+    /// 已经输出的帧不会再解一遍。
+    pub consumed: usize,
     pub error: Option<DecodeError>,
 }
 
@@ -331,7 +339,11 @@ impl SequenceInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
-    AwaitingKeyframe { dropped: u32 },
+    /// `asked`：上一次请求关键帧的时刻（还没请求过是 `None`）。
+    AwaitingKeyframe {
+        dropped: u32,
+        asked: Option<Instant>,
+    },
     Decoding,
     Failed(DecodeError),
 }
@@ -390,6 +402,8 @@ struct Current<P> {
     ref_list0: Vec<usize>,
     key: PicKey,
     timestamp: u64,
+    /// 这一帧第一个 slice 在输入里的位置（NoSurface 后从这里重来）。
+    start: usize,
 }
 
 /// H.264 解码器。`B` 是后端。
@@ -404,6 +418,12 @@ pub struct H264Decoder<B: H264Backend> {
     max_long_term_frame_idx: MaxLongTermFrameIdx,
     last_output_poc: Option<i32>,
     no_surface_streak: u32,
+    /// 本次调用的开始时刻（只用来判断要不要重新请求关键帧）。
+    now: Instant,
+    /// 当前正在处理的 slice NAL 在输入里的位置。
+    slice_start: usize,
+    /// 出 NoSurface 时从输入的哪里重来。
+    retry_from: usize,
 }
 
 impl<B: H264Backend> std::fmt::Debug for H264Decoder<B> {
@@ -428,13 +448,19 @@ impl<B: H264Backend> H264Decoder<B> {
             backend,
             parser: Parser::default(),
             dpb: Dpb::default(),
-            state: State::AwaitingKeyframe { dropped: 0 },
+            state: State::AwaitingKeyframe {
+                dropped: 0,
+                asked: None,
+            },
             sequence: None,
             prev_ref: PrevRef::default(),
             prev_pic: PrevPic::default(),
             max_long_term_frame_idx: MaxLongTermFrameIdx::NoLongTermFrameIndices,
             last_output_poc: None,
             no_surface_streak: 0,
+            now: Instant::now(),
+            slice_start: 0,
+            retry_from: 0,
         }
     }
 
@@ -474,23 +500,44 @@ impl<B: H264Backend> H264Decoder<B> {
         self.sequence = None;
         self.parser = Parser::default();
         self.no_surface_streak = 0;
-        self.state = State::AwaitingKeyframe { dropped: 0 };
+        self.state = State::AwaitingKeyframe {
+            dropped: 0,
+            asked: None,
+        };
     }
 
     /// 解一帧。`data` 是完整的一帧（Annex B）。返回这一帧输出的图像（解完马上就在里面），出错时 `error` 有值。
     ///
-    /// 出 [`DecodeError::NoSurface`] 时同一份输入可以再调一次（建议一次调用只放一帧：
-    /// 一次调用里已经解完的前面几帧重试时会被再解一遍）。
+    /// 出 [`DecodeError::NoSurface`] 时，`&data[outcome.consumed..]` 就是没处理的部分，还帧后用它重调；
+    /// 已经输出的帧不会再解第二遍。
     pub fn decode(&mut self, timestamp: u64, data: &[u8]) -> Outcome<B::Frame> {
+        self.decode_at(Instant::now(), timestamp, data)
+    }
+
+    /// 同 [`H264Decoder::decode`]，时刻由调用方给（测试用）。
+    pub fn decode_at(&mut self, now: Instant, timestamp: u64, data: &[u8]) -> Outcome<B::Frame> {
+        self.now = now;
+        self.slice_start = 0;
+        self.retry_from = 0;
         let mut frames = Vec::new();
+        let mut consumed = data.len();
         let error = match self.run(timestamp, data, &mut frames) {
             Ok(()) => {
                 self.no_surface_streak = 0;
                 None
             }
-            Err(e) => Some(self.conclude(e)),
+            Err(e) => {
+                if e == DecodeError::NoSurface {
+                    consumed = self.retry_from;
+                }
+                Some(self.conclude(e))
+            }
         };
-        Outcome { frames, error }
+        Outcome {
+            frames,
+            consumed,
+            error,
+        }
     }
 
     /// 出错的结论：改状态、写日志，返回（可能升级过的）错误。
@@ -500,7 +547,11 @@ impl<B: H264Backend> H264Decoder<B> {
                 if reason != KeyframeReason::NoKeyframeYet {
                     warn!("H.264 解码：{reason}，丢掉参考帧，等关键帧");
                     self.drop_references();
-                    self.state = State::AwaitingKeyframe { dropped: 0 };
+                    // 这个错误本身就是一次关键帧请求
+                    self.state = State::AwaitingKeyframe {
+                        dropped: 0,
+                        asked: Some(self.now),
+                    };
                 }
                 DecodeError::KeyframeNeeded(reason)
             }
@@ -518,8 +569,8 @@ impl<B: H264Backend> H264Decoder<B> {
                     DecodeError::NoSurface
                 }
             }
-            DecodeError::KeyframeTimeout { .. }
-            | DecodeError::Unsupported(_)
+            DecodeError::WaitingForKeyframe { .. } => err,
+            DecodeError::Unsupported(_)
             | DecodeError::UnexpectedBSlice
             | DecodeError::ReorderNeeded { .. }
             | DecodeError::SurfaceStarvation { .. }
@@ -557,6 +608,7 @@ impl<B: H264Backend> H264Decoder<B> {
             (Ok(()), Some(cur)) => self.finish_picture(cur, frames),
             (Ok(()), None) => Ok(()),
             (Err(e), Some(cur)) => {
+                self.retry_from = cur.start;
                 self.backend.abandon_picture(cur.backend_pic);
                 Err(e)
             }
@@ -578,6 +630,7 @@ impl<B: H264Backend> H264Decoder<B> {
         let mut rest = data;
         let mut seen = 0usize;
         while !rest.is_empty() {
+            let pos = data.len() - rest.len();
             let nalu = match Nalu::next(&mut Cursor::new(rest)) {
                 Ok(nalu) => nalu,
                 // 前面已经解过 NAL，剩下的只是补零等：这一帧到此为止
@@ -609,6 +662,8 @@ impl<B: H264Backend> H264Decoder<B> {
                     })?;
                 }
                 NaluType::Slice | NaluType::SliceIdr => {
+                    self.slice_start = pos;
+                    self.retry_from = pos;
                     self.process_slice(timestamp, nalu, current, frames)?;
                 }
                 NaluType::SliceDpa
@@ -644,18 +699,20 @@ impl<B: H264Backend> H264Decoder<B> {
         frames: &mut Vec<Decoded<B::Frame>>,
     ) -> Result<(), DecodeError> {
         let idr = nalu.header.idr_pic_flag;
-        // 出口 1：等关键帧时，非 IDR 一律丢掉，数着；到时限升级。
-        if let State::AwaitingKeyframe { dropped } = &mut self.state {
+        // 出口 1：等关键帧时，非 IDR 一律丢掉，数着；每过一个周期重新请求一次，不换解码器。
+        let now = self.now;
+        if let State::AwaitingKeyframe { dropped, asked } = &mut self.state {
             if !idr {
                 *dropped += 1;
                 let dropped = *dropped;
-                if dropped > KEYFRAME_WAIT_LIMIT {
-                    return Err(DecodeError::KeyframeTimeout { dropped });
+                let due = asked
+                    .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_REREQUEST_PERIOD);
+                if due {
+                    warn!("H.264 解码：还没等到关键帧，已丢弃 {dropped} 帧，请求关键帧");
+                    *asked = Some(now);
+                    return Err(DecodeError::KeyframeNeeded(KeyframeReason::NoKeyframeYet));
                 }
-                if dropped == 1 || dropped % 30 == 0 {
-                    warn!("H.264 解码：等关键帧，已丢弃 {dropped} 帧");
-                }
-                return Err(DecodeError::KeyframeNeeded(KeyframeReason::NoKeyframeYet));
+                return Err(DecodeError::WaitingForKeyframe { dropped });
             }
         }
         let slice = self.parser.parse_slice_header(nalu).map_err(|why| {
@@ -687,6 +744,8 @@ impl<B: H264Backend> H264Decoder<B> {
             if let Some(prev) = current.take() {
                 self.finish_picture(prev, frames)?;
             }
+            // 上一帧收尾完了；这一帧如果缺缓冲，从这个 slice 重来，不是从上一帧
+            self.retry_from = self.slice_start;
         }
         let started = match current.take() {
             Some(cur) => cur,
@@ -770,10 +829,12 @@ impl<B: H264Backend> H264Decoder<B> {
         let max_frame_num = sps.max_frame_num();
         let expected = (self.prev_ref.frame_num + 1) % max_frame_num;
         if frame_num != self.prev_ref.frame_num && frame_num != expected {
+            // 不管 gaps_in_frame_num_value_allowed_flag 是几，缺口都当丢包处理（请求关键帧），不换解码器：
+            // 缺口多半是网络丢了一帧；个别编码器把标志置 1，也不能因为一个丢包就换掉解码器。我们不补“不存在的帧”。
             if sps.gaps_in_frame_num_value_allowed_flag {
-                return Err(DecodeError::Unsupported(
-                    "帧号缺口（gaps_in_frame_num_value_allowed_flag），不补“不存在的帧”".to_owned(),
-                ));
+                warn!(
+                    "H.264 解码：帧号缺口（应为 {expected}，收到 {frame_num}），多半是丢了一帧；SPS 的 gaps_in_frame_num_value_allowed_flag=1 不改变处理方式"
+                );
             }
             return Err(DecodeError::KeyframeNeeded(KeyframeReason::FrameNumGap {
                 expected,
@@ -828,6 +889,7 @@ impl<B: H264Backend> H264Decoder<B> {
             ref_list0,
             key,
             timestamp,
+            start: self.slice_start,
         })
     }
 
@@ -842,8 +904,10 @@ impl<B: H264Backend> H264Decoder<B> {
             pps,
             backend_pic,
             timestamp,
+            start,
             ..
         } = cur;
+        self.retry_from = start;
         let frame = self
             .backend
             .submit_picture(backend_pic)

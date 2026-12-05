@@ -20,6 +20,7 @@ use std::rc::Rc;
 
 use super::*;
 use crate::annexb;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------------------------
 // 手写码流
@@ -373,6 +374,8 @@ struct Fake {
     slices: Vec<SliceRec>,
     submitted: u32,
     no_surface: u32,
+    /// 先成功这么多次再开始缺缓冲。
+    no_surface_skip: u32,
     fail_sequence: bool,
     fail_start: bool,
     fail_slice: bool,
@@ -399,7 +402,9 @@ impl H264Backend for Fake {
     }
 
     fn new_picture(&mut self, _timestamp: u64) -> Result<FakePic, BackendError> {
-        if self.no_surface > 0 {
+        if self.no_surface_skip > 0 {
+            self.no_surface_skip -= 1;
+        } else if self.no_surface > 0 {
             self.no_surface -= 1;
             return Err(BackendError::NoSurface);
         }
@@ -1025,30 +1030,71 @@ fn empty_reference_list_is_missing_reference() {
 // 等关键帧、丢帧、恢复
 // ---------------------------------------------------------------------------------------------
 
-/// 一开始收到的不是 IDR：丢掉并请求关键帧，不报“失败”；等到时限升级成“换解码器”，`reset` 后可以重来。
+/// 一开始收到的不是 IDR：丢掉并请求关键帧（第一次马上请求）；之后每丢一帧返回 `Wait`（已经请求过，不重复），
+/// 每过 `KEYFRAME_REREQUEST_PERIOD` 再请求一次；一直等下去，不报失败，不换解码器；IDR 一到就恢复。
 #[test]
-fn waiting_for_a_keyframe_has_a_limit() {
+fn waiting_for_a_keyframe_rerequests_but_never_gives_up() {
     let c = Cfg::default();
     let mut d = new_dec();
+    let t0 = Instant::now();
     assert!(d.awaiting_keyframe());
-    for n in 1..=KEYFRAME_WAIT_LIMIT {
-        let out = go(&mut d, 0, &frame(&c, &p(n % 16, 2 * (n % 8))));
-        assert_eq!(keyframe_reason(&out), KeyframeReason::NoKeyframeYet);
+    let first = d.decode_at(t0, 0, &frame(&c, &p(1, 2)));
+    assert_eq!(keyframe_reason(&first), KeyframeReason::NoKeyframeYet);
+    assert_eq!(first.error.unwrap().action(), Action::RequestKeyframe);
+    // 周期之内：只是丢掉，叫上层等着
+    for n in 2..=50u32 {
+        let at = t0 + Duration::from_millis(u64::from(n) * 30);
+        let out = d.decode_at(at, 0, &frame(&c, &p(n % 16, 2 * (n % 8))));
+        let err = out.error.unwrap();
+        assert_eq!(err, DecodeError::WaitingForKeyframe { dropped: n });
+        assert_eq!(err.action(), Action::Wait);
         assert!(out.frames.is_empty());
     }
-    assert!(d.awaiting_keyframe());
-    let out = go(&mut d, 0, &frame(&c, &p(1, 2)));
-    let err = out.error.unwrap();
-    assert_eq!(
-        err,
-        DecodeError::KeyframeTimeout {
-            dropped: KEYFRAME_WAIT_LIMIT + 1
+    // 过了一个周期：再请求一次，而且只请求这一次
+    let at = t0 + KEYFRAME_REREQUEST_PERIOD;
+    let out = d.decode_at(at, 0, &frame(&c, &p(1, 2)));
+    assert_eq!(keyframe_reason(&out), KeyframeReason::NoKeyframeYet);
+    let out = d.decode_at(at + Duration::from_millis(33), 0, &frame(&c, &p(2, 4)));
+    assert!(matches!(
+        out.error,
+        Some(DecodeError::WaitingForKeyframe { .. })
+    ));
+    // 再等 60 秒（每 0.5 秒一帧）：每个周期恰好一次请求，一直不失败
+    let mut requests = 0;
+    for k in 1..=120u64 {
+        let out = d.decode_at(at + Duration::from_millis(500 * k), 0, &frame(&c, &p(1, 2)));
+        if out.error.unwrap().action() == Action::RequestKeyframe {
+            requests += 1;
         }
-    );
-    assert_eq!(err.action(), Action::FallBack);
-    assert!(d.failed());
-    d.reset();
+    }
+    assert_eq!(requests, 30, "60 秒、每 2 秒一次");
+    assert!(d.awaiting_keyframe() && !d.failed());
     assert_eq!(ok_pocs(&mut d, 0, &idr_frame(&c)), vec![0]);
+    assert!(!d.awaiting_keyframe());
+}
+
+/// 出错而进入等待时，那个错误本身就是一次请求：之后的丢帧不会马上又请求一次。
+#[test]
+fn error_that_requested_a_keyframe_is_not_requested_twice() {
+    let c = Cfg {
+        max_refs: 4,
+        ..Cfg::default()
+    };
+    let mut d = new_dec();
+    let t0 = Instant::now();
+    d.decode_at(t0, 0, &idr_frame(&c));
+    let out = d.decode_at(t0, 0, &frame(&c, &p(3, 6)));
+    assert!(matches!(
+        keyframe_reason(&out),
+        KeyframeReason::FrameNumGap { .. }
+    ));
+    let out = d.decode_at(t0 + Duration::from_millis(33), 0, &frame(&c, &p(4, 8)));
+    assert_eq!(
+        out.error,
+        Some(DecodeError::WaitingForKeyframe { dropped: 1 })
+    );
+    let out = d.decode_at(t0 + KEYFRAME_REREQUEST_PERIOD, 0, &frame(&c, &p(5, 10)));
+    assert_eq!(keyframe_reason(&out), KeyframeReason::NoKeyframeYet);
 }
 
 /// 帧号不连续（中间丢了一个参考帧）：要关键帧、参考帧全丢；之后的 P 帧丢掉；IDR 来了恢复，
@@ -1076,7 +1122,10 @@ fn frame_num_gap_recovers_at_the_next_idr() {
     assert!(d.awaiting_keyframe());
     // 等待期间 P 帧被丢掉
     let out = go(&mut d, 0, &frame(&c, &p(4, 8)));
-    assert_eq!(keyframe_reason(&out), KeyframeReason::NoKeyframeYet);
+    assert_eq!(
+        out.error,
+        Some(DecodeError::WaitingForKeyframe { dropped: 1 })
+    );
     // IDR 恢复
     assert_eq!(ok_pocs(&mut d, 0, &frame(&c, &idr())), vec![0]);
     assert!(!d.awaiting_keyframe());
@@ -1085,9 +1134,10 @@ fn frame_num_gap_recovers_at_the_next_idr() {
     assert_eq!(refs_of_slices(&d).last().unwrap(), &vec![2]);
 }
 
-/// 允许帧号缺口的流（`gaps_in_frame_num_value_allowed_flag`）：补“不存在的帧”我们没做，明确报不支持。
+/// SPS 写了 `gaps_in_frame_num_value_allowed_flag = 1` 也一样：帧号缺口多半是网络丢了一帧，
+/// 请求关键帧，绝不能因此换解码器（`FallBack`）。
 #[test]
-fn gaps_in_frame_num_allowed_is_unsupported() {
+fn frame_num_gap_is_a_lost_frame_even_if_the_sps_allows_gaps() {
     let c = Cfg {
         gaps: true,
         ..Cfg::default()
@@ -1095,9 +1145,16 @@ fn gaps_in_frame_num_allowed_is_unsupported() {
     let mut d = new_dec();
     ok_pocs(&mut d, 0, &idr_frame(&c));
     let out = go(&mut d, 0, &frame(&c, &p(3, 6)));
-    let err = out.error.unwrap();
-    assert!(matches!(err, DecodeError::Unsupported(ref why) if why.contains("帧号缺口")));
-    assert_eq!(err.action(), Action::FallBack);
+    assert_eq!(
+        keyframe_reason(&out),
+        KeyframeReason::FrameNumGap {
+            expected: 1,
+            got: 3
+        }
+    );
+    assert_eq!(out.error.unwrap().action(), Action::RequestKeyframe);
+    assert!(!d.failed() && d.awaiting_keyframe());
+    assert_eq!(ok_pocs(&mut d, 0, &frame(&c, &idr())), vec![0]);
 }
 
 /// 一帧的第一个 slice 不是从宏块 0 开始：前面的 slice 丢了。
@@ -1230,15 +1287,18 @@ fn no_surface_retries_then_escalates() {
     let c = Cfg::default();
     let data = idr_frame(&c);
     let mut d = new_dec();
+    // SPS 和 PPS 已经处理过（它们不算这一帧，重来时不用再给）；重试从这一帧的 slice 开始
+    let params = annex(&[&sps(&c), &pps(&c)]).len();
     d.backend_mut().no_surface = 2;
     for _ in 0..2 {
         let out = go(&mut d, 0, &data);
         let err = out.error.unwrap();
         assert_eq!(err, DecodeError::NoSurface);
         assert_eq!(err.action(), Action::Retry);
+        assert_eq!(out.consumed, params);
         assert!(!d.failed());
     }
-    assert_eq!(ok_pocs(&mut d, 0, &data), vec![0]);
+    assert_eq!(ok_pocs(&mut d, 0, &data[params..]), vec![0]);
     assert_eq!(d.backend().submitted, 1, "重试之前没有提交过半帧");
 
     // 一直没有缓冲：第 NO_SURFACE_LIMIT + 1 次升级
@@ -1257,6 +1317,71 @@ fn no_surface_retries_then_escalates() {
     );
     assert_eq!(err.action(), Action::FallBack);
     assert!(d.failed());
+}
+
+/// 一次调用两帧，第 2 帧没有输出缓冲：第 1 帧已经输出，`consumed` 指到第 2 帧开头；
+/// 还帧后用剩下的重调，每帧恰好输出一次，不重复解码、不重复提交。
+#[test]
+fn no_surface_on_the_second_frame_does_not_decode_the_first_again() {
+    let c = Cfg {
+        max_refs: 2,
+        ..Cfg::default()
+    };
+    let first = idr_frame(&c);
+    let second = frame(&c, &p(1, 2));
+    let mut data = first.clone();
+    data.extend_from_slice(&second);
+    let mut d = new_dec();
+    d.backend_mut().no_surface_skip = 1;
+    d.backend_mut().no_surface = 1;
+    let out = go(&mut d, 10, &data);
+    assert_eq!(out.error, Some(DecodeError::NoSurface));
+    assert_eq!(
+        out.frames.iter().map(|f| f.poc).collect::<Vec<_>>(),
+        vec![0]
+    );
+    assert_eq!(out.consumed, first.len());
+    // 重试：只带没处理的部分
+    let again = go(&mut d, 11, &data[out.consumed..]);
+    assert_eq!(again.error, None);
+    assert_eq!(again.consumed, second.len());
+    assert_eq!(
+        again
+            .frames
+            .iter()
+            .map(|f| (f.poc, f.timestamp))
+            .collect::<Vec<_>>(),
+        vec![(2, 11)]
+    );
+    // 每帧恰好一次：提交 2 次、开始 2 次、slice 各 1 次，参考表里是第 1 帧
+    assert_eq!(d.backend().submitted, 2);
+    assert_eq!(d.backend().started.len(), 2);
+    assert_eq!(refs_of_slices(&d), vec![vec![], vec![0]]);
+    assert_eq!(d.backend().slices.len(), 2);
+}
+
+/// 新序列的 IDR 缺缓冲：NoSurface 发生在新序列建立之后，重试不会再建一次会话。
+#[test]
+fn no_surface_after_new_sequence_does_not_rebuild_the_session() {
+    let a = Cfg::default();
+    let b = Cfg {
+        w_mbs: 8,
+        ..Cfg::default()
+    };
+    let mut d = new_dec();
+    ok_pocs(&mut d, 0, &idr_frame(&a));
+    d.backend_mut().no_surface = 1;
+    let data = idr_frame(&b);
+    let params = annex(&[&sps(&b), &pps(&b)]).len();
+    let out = go(&mut d, 0, &data);
+    assert_eq!(
+        (out.error.clone(), out.consumed),
+        (Some(DecodeError::NoSurface), params)
+    );
+    let again = go(&mut d, 0, &data[out.consumed..]);
+    assert_eq!(again.error, None);
+    assert_eq!(again.frames.len(), 1);
+    assert_eq!(d.backend().sequences, vec![(64, 64), (128, 64)]);
 }
 
 /// 后端各步失败：每次都是“换解码器”，带原因，且没有泄漏图像（`go` 里检查）。
@@ -1503,7 +1628,7 @@ fn error_messages_say_why_and_what_to_do() {
     }
     .to_string()
     .contains("重排"));
-    assert!(DecodeError::KeyframeTimeout { dropped: 121 }
+    assert!(DecodeError::WaitingForKeyframe { dropped: 121 }
         .to_string()
         .contains("121"));
     assert!(DecodeError::SurfaceStarvation { retries: 9 }
