@@ -1216,12 +1216,16 @@ async fn the_host_session_writes_a_recording_that_matches_its_report() {
     assert!(measured
         .iter()
         .all(|(at, m)| m.first_send_ago_us.is_some_and(|ago| ago <= *at)));
-    let base = crec.meta.clock_base_us.expect("控制端的文件头有链路时钟基准");
+    let base = crec
+        .meta
+        .clock_base_us
+        .expect("控制端的文件头有链路时钟基准");
     // 到达时间是控制端的链路时钟：减去基准就是控制端的记录时间，落在会话里
     let cend_us = cend.duration_us;
-    assert!(measured.iter().filter_map(|(_, m)| m.first_recv_us).all(|r| {
-        r >= base && r - base <= cend_us + 1_000_000
-    }));
+    assert!(measured
+        .iter()
+        .filter_map(|(_, m)| m.first_recv_us)
+        .all(|r| { r >= base && r - base <= cend_us + 1_000_000 }));
     assert!(crec
         .view_frames()
         .all(|(at, v)| v.first_packet_ago_us.is_some_and(|ago| ago <= at)));
