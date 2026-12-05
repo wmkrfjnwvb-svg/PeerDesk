@@ -1516,9 +1516,16 @@ impl MediaSender {
         }
         if encoded.key {
             self.key_sent = Some((job.frame_id, now));
+            // 编出来的尺寸在帧头里（缩放、按控制端窗口适配之后的）：原尺寸要多少码率按它推算
+            let size =
+                FrameHeader::parse(&encoded.payload).map_or((0, 0), |(h, _)| (h.width, h.height));
+            // 节奏器发这一帧的速率：送达速度接近它时只说明链路“至少这么快”
+            let paced = self.rate.pacing_bps().filter(|_| self.reports);
             self.scale.on_keyframe(
                 job.scale_permille,
                 u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
+                size,
+                paced,
             );
         }
         let frame_id = job.frame_id;
@@ -1925,7 +1932,7 @@ impl MediaSender {
             // 关键帧送到了：从发出到确认用了多久，是这条链路真实速度的直接测量（见 crate::scale）
             if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == id) {
                 if delivered {
-                    self.scale.on_key_delivered(now.since(sent));
+                    self.scale.on_key_delivered(now.since(sent), self.rtt_us);
                 }
                 self.key_sent = None;
             }

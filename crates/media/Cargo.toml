@@ -27,20 +27,22 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Media_MediaFoundation",
   "Win32_System_Com",
+  # MFTEnum2 要动态取（Windows 10 1703 才有）；系统版本用 RtlGetVersion 读（GetVersionEx 会撒谎）
+  "Win32_System_LibraryLoader",
+  "Win32_System_SystemInformation",
+  "Wdk_System_SystemServices",
   "Win32_System_Ole",
   "Win32_System_Variant",
 ] }
+# Windows（D3D11/DXVA 硬解）：不带任何特性，只用 `codec::h264` 的解析器和 DPB（dxva_h264.rs、h264_dec.rs）。
+# 不带特性时只依赖 `log`，已验证给 x86_64-pc-windows-gnu 编得过；`backend` 特性会拉进 gbm/drm/nix 等 Linux 专用依赖，编不过
+# （见 docs/research/P-win-d3d11-decoder.md 1.1）。macOS、手机用系统解码器，不要这个依赖。
+cros-codecs = { version = "=0.0.6", default-features = false }
 
 # Linux：VA-API 硬件编码（ChromeOS 的 cros-codecs，BSD-3）。构建要 libva-dev、libgbm-dev、libdrm-dev、libclang-dev；
 # 运行要 libva2、libva-drm2、libgbm1（桌面系统一般都有）。
 [target.'cfg(target_os = "linux")'.dependencies]
 cros-codecs = { version = "=0.0.6", features = ["vaapi"] }
-
-# 其他平台（Windows 的 D3D11/DXVA 硬解、macOS、手机）：不带任何特性，只用 `codec::h264` 的解析器和 DPB（dxva_h264.rs）。
-# 不带特性时只依赖 `log`，已验证给 x86_64-pc-windows-gnu 编得过；`backend` 特性会拉进 gbm/drm/nix 等 Linux 专用依赖，编不过
-# （见 docs/research/P-win-d3d11-decoder.md 1.1）。
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-cros-codecs = { version = "=0.0.6", default-features = false }
 
 # macOS：VideoToolbox 解码分段日志里的进程用量（缺页、CPU、内存占用）和解码线程的 CPU 时间（vt.rs）。
 [target.'cfg(target_os = "macos")'.dependencies]

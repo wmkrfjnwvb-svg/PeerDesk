@@ -810,7 +810,8 @@ pub struct Frame {
     pub timing: Option<Timing>,
     /// 用的是硬件编码器。
     pub hardware: bool,
-    /// 这一帧编码用的 QP；硬件编码器不知道实际 QP，为 `None`。
+    /// 这一帧编码用的 QP：软件编码是我们给的，硬件编码是从码流里读的片 QP；读不出时为 `None`
+    /// （2026-12-05 以前的被控端硬件编码一律为 `None`）。
     /// 以下三项是后加的尾部字段，读老文件时为 `None`。
     pub qp: Option<u8>,
     /// 交给编码器的码率（比特每秒，见 `FrameJob::rate_bps`）；不知道时为 `None`。

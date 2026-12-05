@@ -529,6 +529,30 @@ pub async fn send_on(
         .map(|(results, bytes, _)| (results, bytes))
 }
 
+/// 发送方取消后，把取消前已经发完的文件的结果收回来：对方照常收完它们（取消只删正在写的那个），
+/// 结果排在对方的 `Cancel` 前面送回。不收的话，对方已经写好的文件这边会显示成“已取消”。
+/// 限时 [`GRACE`]，到点没回来、对方关流或读出错，就如实当作没有结果。
+async fn collect_results_after_cancel(
+    sender: &mut FileSender,
+    recv: &mut RecvStream,
+    deframer: &mut Deframer,
+    store: &mut FsStore,
+) {
+    let _ = tokio::time::timeout(GRACE, async {
+        while sender.results_pending() {
+            match read_file_msgs(recv, deframer).await {
+                Ok(msgs) if !msgs.is_empty() => {
+                    for msg in &msgs {
+                        let _ = sender.on_msg(msg, store);
+                    }
+                }
+                _ => break,
+            }
+        }
+    })
+    .await;
+}
+
 /// 同 [`send_on`]，另外交出对方中止传输时给的原因（交给 [`finished`]，文件管理的上传用）。
 pub async fn send_checked(
     mut send: SendStream,
@@ -697,18 +721,8 @@ pub async fn send_checked(
         } else {
             let _ = write_within_grace(&mut send, &cancel).await;
             let _ = send.finish();
-            // 对方已经送到的结果（取消之前传完的文件）也要算上
-            if let Ok(Ok(msgs)) = tokio::time::timeout(
-                Duration::from_millis(20),
-                read_file_msgs(&mut recv, &mut deframer),
-            )
-            .await
-            {
-                for msg in &msgs {
-                    let _ = sender.on_msg(msg, &mut store);
-                }
-            }
         }
+        collect_results_after_cancel(&mut sender, &mut recv, &mut deframer, &mut store).await;
     } else if stalled {
         // 对方取消或中止了
         let _ = send.reset(quinn::VarInt::from_u32(0));
@@ -727,6 +741,9 @@ pub async fn send_checked(
                     cancelled_here = true;
                     let cancel = sender.cancel();
                     let _ = write_within_grace(&mut send, &cancel).await;
+                    // 数据都发完了、正在等结果时取消：在路上的结果同样要收回来
+                    collect_results_after_cancel(&mut sender, &mut recv, &mut deframer, &mut store)
+                        .await;
                     break;
                 }
             }

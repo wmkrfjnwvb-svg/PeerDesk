@@ -36,6 +36,53 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Chromium（Windows 硬件编码的容错逻辑、硬件解码的 DXVA 数据结构）
+
+媒体层（`crates/media`）和平台层里 Windows 硬件 H.264 编码的容错逻辑、D3D11/DXVA 硬件解码的数据层，移植自 Chromium（BSD-3-Clause，和 Apache-2.0 兼容）。
+移植的是规则和数据（驱动问题清单的条目、各厂商的编码参数和尺寸限制、版本比较的语义、每个 DXVA 字段该填什么、slice 数据装进码流缓冲的方法），用 Rust 重写，没有拷贝 C++ 代码：
+
+移植的 Chromium 版本：`b620a4358dba923494ff8ab332778726579c28ab`（2026-11-28）。以后对照 Chrome 对驱动问题清单和厂商怪癖的修改，从这个提交往后比；`gpu_quirks.rs` 里每个条目的 `id` 就是 `gpu_driver_bug_list.json` 里的 `id`。
+
+| PeerDesk 文件 | 移植自 Chromium 的文件 | 内容 |
+|---|---|---|
+| `crates/media/src/gpu_quirks.rs` | `gpu/config/gpu_driver_bug_list.json`、`gpu/config/gpu_control_list.cc`、`gpu/config/gpu_util.cc` | Windows 上和视频编解码、Media Foundation、D3D11 视频处理、NV12 相关的条目，匹配规则（厂商、设备号、驱动和系统版本范围）和版本比较的语义，UMD 驱动版本的拆法 |
+| `crates/media/src/gpu_quirks.rs` | `media/gpu/windows/media_foundation_video_encode_accelerator_win.cc`、`media/gpu/windows/mf_video_encoder_util.cc` | 按厂商选场景，各厂商的最小编码尺寸（NVIDIA 跳过受约束 Baseline 那一条没有采用，原因见 `gpu_quirks.rs` 的 `NOT_PORTED`），按 `MF_VIDEO_MAX_MB_PER_SEC` 算最大尺寸 |
+| `crates/media/src/mf.rs` | 同上，另有 `media/base/win/mf_helpers.cc` | 用 `MFTEnum2` 和 `MFT_ENUM_ADAPTER_LUID`（blob）按显卡找编码器，厂商号 `MFT_ENUM_HARDWARE_VENDOR_ID_Attribute`，打开编码器时的检查 |
+| `crates/platform/src/wingpu.rs` | `gpu/config/gpu_driver_bug_list.json` | 视频处理器做颜色转换和缩放的条目 |
+| `crates/media/src/dxva_h264.rs` | `media/gpu/windows/d3d_h264_accelerator.cc`（Copyright 2016 The Chromium Authors） | `DXVA_PicParams_H264` 的逐字段填法、参考帧表、`DXVA_Qmatrix_H264` 的缩放矩阵选取 |
+| `crates/media/src/dxva_h264.rs` | `media/gpu/windows/d3d_video_decoder_wrapper.cc`（Copyright 2023 The Chromium Authors） | `DXVA_Slice_H264_Short`、起始码、缓冲边界切开 slice 和 `wBadSliceChopping` |
+| `crates/media/src/sps.rs` | （不是移植，思路来自 Chromium 对“编码器出的档次和请求的不一样”这类问题的处理） | 读 SPS 检查码流档次 |
+
+```text
+Copyright 2015 The Chromium Authors
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ## libopus（声音编解码，编译进客户端）
 
 来源：https://opus-codec.org/ ，经 Rust crate `opus` / `opusic-sys` 自带源码编译。许可证 BSD-3-Clause，原文如下：
@@ -317,9 +364,11 @@ SOFTWARE
 - **已修改**：转成仿真轨迹：三家运营商开车的两条拆成每家一个文件、只留每秒的下行吞吐；步行的一条只留每秒的下行吞吐、
   是否在 5G、是否切换；毫米波 ping 只取 5G 到第一跳的 10 条，只留每个探测的往返。
 
-## cros-codecs、cros-libva（Linux 硬件编解码，编译进客户端）
+## cros-codecs、cros-libva（Linux 硬件编解码、Windows 硬解的解析器，编译进客户端）
 
-来源：https://github.com/chromeos/cros-codecs 、https://github.com/chromeos/cros-libva 。许可证 BSD-3-Clause，原文如下：
+来源：https://github.com/chromeos/cros-codecs 、https://github.com/chromeos/cros-libva 。许可证 BSD-3-Clause，原文如下。
+cros-codecs 版本 0.0.6（crates.io），对应上游提交 `7a4211c57ac2e791412f40df2c22fd2cf81104f6`；
+Linux 带 `vaapi` 特性（硬件编解码），Windows 不带任何特性，只用 `codec::h264` 的解析器和 DPB；macOS、手机不依赖它。
 
 ```
 Copyright 2022 The ChromiumOS Authors
@@ -352,50 +401,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 `crates/media/src/h264_dec.rs`（H.264 解码状态机，Windows 硬件解码用）的解码流程改编自 cros-codecs 0.0.6 的
 `src/decoder/stateless/h264.rs`（Copyright 2023 The ChromiumOS Authors，BSD-3-Clause，原文见上）；解析器和 DPB 直接用它的 `codec::h264`。
-
-## Chromium（Windows 硬件解码的 DXVA 数据结构）
-
-`crates/media/src/dxva_h264.rs`（Windows D3D11/DXVA 硬件 H.264 解码的数据层）改编自 Chromium（BSD-3-Clause，和 Apache-2.0 兼容）。
-用 Rust 重写，没有拷贝 C++ 代码；改编的是“每个 DXVA 字段该填什么”的对应关系和 slice 数据装进码流缓冲的方法。
-改编的 Chromium 版本：`b620a4358dba923494ff8ab332778726579c28ab`（2026-11-28）。
-
-| PeerDesk 文件 | 改编自 Chromium 的文件 | 内容 |
-|---|---|---|
-| `crates/media/src/dxva_h264.rs` | `media/gpu/windows/d3d_h264_accelerator.cc`（Copyright 2016 The Chromium Authors） | `DXVA_PicParams_H264` 的逐字段填法、参考帧表、`DXVA_Qmatrix_H264` 的缩放矩阵选取 |
-| `crates/media/src/dxva_h264.rs` | `media/gpu/windows/d3d_video_decoder_wrapper.cc`（Copyright 2023 The Chromium Authors） | `DXVA_Slice_H264_Short`、起始码、缓冲边界切开 slice 和 `wBadSliceChopping` |
-
 `crates/media/testdata/h264/` 里的两个 H.264 测试码流（`64x64-I-P-B-P-high.h264`、`64x64-I-P-B-P.h264`）拷自 cros-codecs 0.0.6 的
-`src/codec/h264/test_data/`（Copyright 2022 The ChromiumOS Authors，BSD-3-Clause，原文见上一节），只用在测试里。
-
-```text
-Copyright 2015 The Chromium Authors
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-   * Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-   * Redistributions in binary form must reproduce the above
-copyright notice, this list of conditions and the following disclaimer
-in the documentation and/or other materials provided with the
-distribution.
-   * Neither the name of Google LLC nor the names of its
-contributors may be used to endorse or promote products derived from
-this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
+`src/codec/h264/test_data/`（Copyright 2022 The ChromiumOS Authors，BSD-3-Clause，原文见上），只用在测试里。
 
 ## libva 头文件（编译 Linux 硬件编解码时用）
 

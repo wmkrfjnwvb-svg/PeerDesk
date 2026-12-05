@@ -127,6 +127,16 @@ mod tests {
         }
     }
 
+    /// 没有下一级可开：打开下一级的闭包总是返回这个错误。
+    fn no_next() -> Result<Box<dyn HardwareDecoder>, String> {
+        Err("没有系统解码器".to_owned())
+    }
+
+    #[test]
+    fn no_next_reports_why_there_is_no_next_step() {
+        assert_eq!(no_next().err().as_deref(), Some("没有系统解码器"));
+    }
+
     fn scripted(
         name: &'static str,
         script: Vec<Result<Option<Nv12>, HwError>>,
@@ -147,7 +157,7 @@ mod tests {
             vec![Err(HwError::Stream("丢帧".into())), Ok(None)],
             &log,
         );
-        let mut chain = HardwareChain::new(first, Box::new(|| panic!("码流问题不该打开下一级")));
+        let mut chain = HardwareChain::new(first, Box::new(no_next));
         assert_eq!(
             chain.decode_nv12_classified(&[]),
             Err(HwError::Stream("丢帧".into()))
@@ -165,10 +175,11 @@ mod tests {
         let log2 = Arc::clone(&log);
         let mut chain =
             HardwareChain::new(first, Box::new(move || Ok(scripted("B", vec![], &log2))));
-        match chain.decode_nv12_classified(&[]) {
-            Err(HwError::Stream(msg)) => assert!(msg.contains('A') && msg.contains('B'), "{msg}"),
-            other => panic!("{other:?}"),
-        }
+        let got = chain.decode_nv12_classified(&[]);
+        assert!(
+            matches!(&got, Err(HwError::Stream(msg)) if msg.contains('A') && msg.contains('B')),
+            "{got:?}"
+        );
         assert!(chain.name().contains('B') && chain.name().contains("降级"));
         // 之后用 B
         assert_eq!(chain.decode_nv12_classified(&[]), Ok(None));
@@ -180,16 +191,12 @@ mod tests {
     fn when_the_chain_is_used_up_the_hardware_error_reaches_the_caller() {
         let log = Log::default();
         let first = scripted("A", vec![Err(HwError::Hardware("坏了".into()))], &log);
-        let mut chain = HardwareChain::new(first, Box::new(|| Err("没有系统解码器".to_owned())));
-        match chain.decode_nv12_classified(&[]) {
-            Err(HwError::Hardware(msg)) => {
-                assert!(
-                    msg.contains("坏了") && msg.contains("没有系统解码器"),
-                    "{msg}"
-                );
-            }
-            other => panic!("{other:?}"),
-        }
+        let mut chain = HardwareChain::new(first, Box::new(no_next));
+        let got = chain.decode_nv12_classified(&[]);
+        assert!(
+            matches!(&got, Err(HwError::Hardware(msg)) if msg.contains("坏了") && msg.contains("没有系统解码器")),
+            "{got:?}"
+        );
         // 备用已经用掉：再失败直接交回
         let log = Log::default();
         let second = scripted("B", vec![Err(HwError::Hardware("也坏了".into()))], &log);
@@ -224,6 +231,6 @@ mod tests {
         );
         assert!(chain.decode(&[]).unwrap_err().contains("新的解码器"));
         assert_eq!(chain.decode(&[]), Ok(None));
-        assert!(!HardwareChain::new(Box::new(Broken), Box::new(|| Err("x".into()))).gives_nv12());
+        assert!(!HardwareChain::new(Box::new(Broken), Box::new(no_next)).gives_nv12());
     }
 }

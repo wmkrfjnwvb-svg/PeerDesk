@@ -529,12 +529,11 @@ mod tests {
                 Verdict::AskKeyframe(_)
             ));
         }
-        match classify(&fail, &mut faults) {
-            Verdict::FallBack(why) => assert!(why.contains("连续 3 帧") && why.contains("忙超时")),
-            other @ (Verdict::AskKeyframe(_) | Verdict::Wait | Verdict::Retry) => {
-                panic!("{other:?}")
-            }
-        }
+        let verdict = classify(&fail, &mut faults);
+        assert!(
+            matches!(&verdict, Verdict::FallBack(why) if why.contains("连续 3 帧") && why.contains("忙超时")),
+            "{verdict:?}"
+        );
     }
 
     #[test]
@@ -550,12 +549,11 @@ mod tests {
             DecodeError::SurfaceStarvation { retries: 9 },
             DecodeError::Backend("设备丢了".into()),
         ] {
-            match classify(&err, &mut faults) {
-                Verdict::FallBack(why) => assert!(!why.is_empty()),
-                other @ (Verdict::AskKeyframe(_) | Verdict::Wait | Verdict::Retry) => {
-                    panic!("{err:?} -> {other:?}")
-                }
-            }
+            let verdict = classify(&err, &mut faults);
+            assert!(
+                matches!(&verdict, Verdict::FallBack(why) if !why.is_empty()),
+                "{err:?} -> {verdict:?}"
+            );
         }
     }
 

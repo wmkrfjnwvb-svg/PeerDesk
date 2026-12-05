@@ -222,12 +222,14 @@ pub(crate) fn frame_record(
     captured_ago_us: u64,
 ) -> Frame {
     let (outcome, key, qp) = match encoded {
+        // 硬件编码出的帧本身不带 QP，编码器从码流里读出的片 QP 在 `timing` 里（12-05 实测的记录因此没有 QP，
+        // 看不出大帧超预算时 QP 是不是已经顶到宽带上限）
         Some((bytes, key, qp)) => (
             FrameOutcome::Sent {
                 bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
             },
             key,
-            qp,
+            qp.or(timing.qp),
         ),
         None if timing.dropped => (FrameOutcome::DroppedByEncoder, false, None),
         None => (FrameOutcome::NoOutput, false, None),
@@ -386,6 +388,13 @@ mod tests {
             (f.qp, f.rate_bps, f.link_bps, f.interval_us),
             (Some(31), Some(4_800_000), Some(6_000_000), Some(16_666))
         );
+        // 硬件编码：帧不带 QP，用编码器从码流里读的
+        let read = EncodeTiming {
+            qp: Some(27),
+            ..timing
+        };
+        let f = frame_record(&job(), 1, &read, Some((9_000, false, None)), true, 0);
+        assert_eq!(f.qp, Some(27));
         // 没出帧：没有字节；没变化也没出关键帧是补清晰；尺寸不知道
         let none = frame_record(&job(), 1_000, &EncodeTiming::default(), None, false, 0);
         assert_eq!(

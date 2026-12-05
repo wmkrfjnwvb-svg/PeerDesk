@@ -28,6 +28,7 @@ pub mod keymap;
 pub mod pixel;
 pub mod pointer;
 pub mod session;
+pub mod timer;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -61,6 +62,7 @@ use x11 as sys;
 pub use capture::{CaptureStats, ScreenCapture};
 pub use error::PlatformError;
 use peerdesk_net::host::{InputSink, ScreenSource};
+pub use timer::FineTimer;
 /// 测量用：CPU 上的画面按采集的步骤变成显卡画面（`crates/e2e/tests/hw_quality.rs` 量显卡上直接交给编码器那条路）。
 #[cfg(windows)]
 pub use wingpu::TextureSource;

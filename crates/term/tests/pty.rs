@@ -251,7 +251,9 @@ fn is_alive(pid: u32) -> bool {
 #[test]
 fn kill_tree_removes_child_processes() {
     let mut sh = sh();
-    sh.send("sleep 300 & echo child-$!-end\r");
+    // `$!` 后面空一格：交互的 bash（macOS 的 /bin/sh）会把 `!-end` 当成历史展开，报 "event not found"
+    // 不跑这条命令（2026-11-30、12-05 的 Mac CI）；`!` 后面跟空白时不展开。
+    sh.send("sleep 300 & echo child-$! -end\r");
     // 终端会把输入的命令原样回显（里面是字面的 `$!`），所以等展开后的数字出现。
     let pid: u32 = loop {
         sh.wait_for("-end", 10);

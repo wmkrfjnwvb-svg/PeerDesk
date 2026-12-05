@@ -9,48 +9,48 @@ a3/5gophers-walking/0 1280x720 fps30 h264 frame-v1 seed13769729315654089237 max3
 a3/cable-a-upload/0 1280x720 fps30 h264 frame-v1 seed12494622985372945374 max30000000 start1000000 pace0 probe11 layout2-segments Rs e85a79af7c173ab3
 a3/cable-b-video/0 1280x720 fps30 h264 frame-v1 seed9498241736815508589 max30000000 start1000000 pace0 probe11 layout2-segments Rs 100db750fa12151d
 a3/cable-b-web/0 1280x720 fps30 h264 frame-v1 seed8191712382157857494 max30000000 start1000000 pace0 probe11 layout2-segments Rs c812aacac4187f7a
-a3/cable-to-cellular/0 1280x720 fps30 h264 frame-v1 seed13283346162321131714 max30000000 start1000000 pace0 probe11 layout2-segments Rs 7b2eca59b6232a63
+a3/cable-to-cellular/0 1280x720 fps30 h264 frame-v1 seed13283346162321131714 max30000000 start1000000 pace0 probe11 layout2-segments Rs 849b60b012062404
 a3/cellular-host/0 1280x720 fps30 h264 frame-v1 seed9352316455736093592 max30000000 start1000000 pace0 probe11 layout2-segments Rs 07e9ff43d02487c7
 a3/cellular/0 1280x720 fps30 h264 frame-v1 seed2076013286637186007 max30000000 start1000000 pace0 probe11 layout2-segments Rs 13a4403b4d805039
-a3/core-fiber-ocean/0 1280x720 fps30 h264 frame-v1 seed1917551748270561827 max30000000 start1000000 pace0 probe11 layout2-segments Rs 791defaf9a2416cc
+a3/core-fiber-ocean/0 1280x720 fps30 h264 frame-v1 seed1917551748270561827 max30000000 start1000000 pace0 probe11 layout2-segments Rs 17facb58a5adb2ae
 a3/core-fiber-to-cellular/0 1280x720 fps30 h264 frame-v1 seed6067998269336773961 max30000000 start1000000 pace0 probe11 layout2-segments Rs e056c2092996e282
-a3/core-fiber-to-hotel/0 1280x720 fps30 h264 frame-v1 seed16323777574007221892 max30000000 start1000000 pace0 probe11 layout2-segments Rs 385c83e6160bdd0a
+a3/core-fiber-to-hotel/0 1280x720 fps30 h264 frame-v1 seed16323777574007221892 max30000000 start1000000 pace0 probe11 layout2-segments Rs a15e9661b28f79ba
 a3/dsl-a-upload/0 1280x720 fps30 h264 frame-v1 seed2263301196571637877 max30000000 start1000000 pace0 probe11 layout2-segments Rs f9030ad5824efdaa
-a3/dsl-b-video/0 1280x720 fps30 h264 frame-v1 seed2635429072187268482 max30000000 start1000000 pace0 probe11 layout2-segments Rs 290a66e4d4ab8a42
+a3/dsl-b-video/0 1280x720 fps30 h264 frame-v1 seed2635429072187268482 max30000000 start1000000 pace0 probe11 layout2-segments Rs 3db4173dc10cca32
 a3/dsl-b-web/0 1280x720 fps30 h264 frame-v1 seed13574140062663702274 max30000000 start1000000 pace0 probe11 layout2-segments Rs 1c2e7842542ad7be
-a3/fiber-ocean/0 1280x720 fps30 h264 frame-v1 seed15445106355798288223 max30000000 start1000000 pace0 probe11 layout2-segments Rs b0a0f114c59da42f
+a3/fiber-ocean/0 1280x720 fps30 h264 frame-v1 seed15445106355798288223 max30000000 start1000000 pace0 probe11 layout2-segments Rs 9bd6fd589ce79fff
 a3/fiber-to-starlink/0 1280x720 fps30 h264 frame-v1 seed17756777125657158829 max30000000 start1000000 pace0 probe11 layout2-segments Rs dc9d66db14de08b9
 a3/fiber/0 1280x720 fps30 h264 frame-v1 seed8758508991849976136 max30000000 start1000000 pace0 probe11 layout2-segments Rs e63b3ec631ca9d25
-a3/hotel/0 1280x720 fps30 h264 frame-v1 seed17830371245042570778 max30000000 start1000000 pace0 probe11 layout2-segments Rs 82770c53c215162e
-a3/ms-02560/0 1280x720 fps30 h264 frame-v1 seed14616796356557802809 max30000000 start1000000 pace0 probe11 layout2-segments Rs 20f743732534faa6
+a3/hotel/0 1280x720 fps30 h264 frame-v1 seed17830371245042570778 max30000000 start1000000 pace0 probe11 layout2-segments Rs 0a95ff63c789573a
+a3/ms-02560/0 1280x720 fps30 h264 frame-v1 seed14616796356557802809 max30000000 start1000000 pace0 probe11 layout2-segments Rs 18e036ec9b1075c9
 a3/ms-09235/0 1280x720 fps30 h264 frame-v1 seed14553510224761302714 max30000000 start1000000 pace0 probe11 layout2-segments Rs 75b4304ea4abcf2a
 a3/relay-metro/0 1280x720 fps30 h264 frame-v1 seed12435806449982378024 max30000000 start1000000 pace0 probe11 layout2-segments Rs 30d06eb43ee358a3
-a3/relay-ocean/0 1280x720 fps30 h264 frame-v1 seed10403775653131756017 max30000000 start1000000 pace0 probe11 layout2-segments Rs e6a6ac2bf533a255
+a3/relay-ocean/0 1280x720 fps30 h264 frame-v1 seed10403775653131756017 max30000000 start1000000 pace0 probe11 layout2-segments Rs 91779be2a26ba4ba
 a3/starlink-2025-04-11-15-16-16/0 1280x720 fps30 h264 frame-v1 seed15298218457644780735 max30000000 start1000000 pace0 probe11 layout2-segments Rs 24cfc9457ae72cb7
 a3/starlink-host/0 1280x720 fps30 h264 frame-v1 seed5288898973761313685 max30000000 start1000000 pace0 probe11 layout2-segments Rs e94cefcea1239ff6
-a3/starlink/0 1280x720 fps30 h264 frame-v1 seed4155728200886441789 max30000000 start1000000 pace0 probe11 layout2-segments Rs 9a3af4f25a9394bf
+a3/starlink/0 1280x720 fps30 h264 frame-v1 seed4155728200886441789 max30000000 start1000000 pace0 probe11 layout2-segments Rs 69423d795c448d5a
 a3/stress-cap-100k/0 1280x720 fps30 h264 frame-v1 seed7925677817764036099 max30000000 start1000000 pace0 probe11 layout2-segments Rs b1cc0637306205ce
 a3/stress-cap-200k/0 1280x720 fps30 h264 frame-v1 seed1855715486885150710 max30000000 start1000000 pace0 probe11 layout2-segments Rs 9d27cd2d6722b9d8
 a3/stress-cap-400k-loss-10/0 1280x720 fps30 h264 frame-v1 seed12204477790736741260 max30000000 start1000000 pace0 probe11 layout2-segments Rs 1c2e232a0375cf38
 a3/stress-cap-400k/0 1280x720 fps30 h264 frame-v1 seed11832427007777515008 max30000000 start1000000 pace0 probe11 layout2-segments Rs b315b758ee437a62
 a3/stress-loss-10/0 1280x720 fps30 h264 frame-v1 seed6393858996916141215 max30000000 start1000000 pace0 probe11 layout2-segments Rs c55505e0acb8bd09
-a3/stress-loss-25/0 1280x720 fps30 h264 frame-v1 seed16382402335993845145 max30000000 start1000000 pace0 probe11 layout2-segments Rs d4a898f64c25cbff
+a3/stress-loss-25/0 1280x720 fps30 h264 frame-v1 seed16382402335993845145 max30000000 start1000000 pace0 probe11 layout2-segments Rs 050e1ce6b6754ca0
 a3/stress-loss-5/0 1280x720 fps30 h264 frame-v1 seed13019582226830881629 max30000000 start1000000 pace0 probe11 layout2-segments Rs 963b8dc2b25f0264
 a3/switch-b-to-cellular/0 1280x720 fps30 h264 frame-v1 seed9844152830838477866 max30000000 start1000000 pace0 probe11 layout2-segments Rs 52e23e8f26aed320
 a3/ucc4g-car-3/0 1280x720 fps30 h264 frame-v1 seed10922233756015058719 max30000000 start1000000 pace0 probe11 layout2-segments Rs dd7a40c80d750bb6
 a3/ucc4g-train-4/0 1280x720 fps30 h264 frame-v1 seed1660999467612369046 max30000000 start1000000 pace0 probe11 layout2-segments Rs f3438cee426a8ab6
-a3/wifi-cable-ocean/0 1280x720 fps30 h264 frame-v1 seed5438729652542130075 max30000000 start1000000 pace0 probe11 layout2-segments Rs e064ef49cedb801f
+a3/wifi-cable-ocean/0 1280x720 fps30 h264 frame-v1 seed5438729652542130075 max30000000 start1000000 pace0 probe11 layout2-segments Rs 61c6d29fac823311
 a3/wifi-cable/0 1280x720 fps30 h264 frame-v1 seed6639540203057870294 max30000000 start1000000 pace0 probe11 layout2-segments Rs 44b24f672524f07f
 a3/wifi-crowded/0 1280x720 fps30 h264 frame-v1 seed16924743492451715215 max30000000 start1000000 pace0 probe11 layout2-segments Rs cf469f080d8dec2a
-a3/wifi-dsl-ocean/0 1280x720 fps30 h264 frame-v1 seed17566756464883007075 max30000000 start1000000 pace0 probe11 layout2-segments Rs e658714fa652e1ef
-a3/wifi-dsl/0 1280x720 fps30 h264 frame-v1 seed13813212242305008724 max30000000 start1000000 pace0 probe11 layout2-segments Rs aa323671c399dbdf
+a3/wifi-dsl-ocean/0 1280x720 fps30 h264 frame-v1 seed17566756464883007075 max30000000 start1000000 pace0 probe11 layout2-segments Rs f3d6c97e7b06dffd
+a3/wifi-dsl/0 1280x720 fps30 h264 frame-v1 seed13813212242305008724 max30000000 start1000000 pace0 probe11 layout2-segments Rs e323ebfe288edf11
 bandwidth-steps 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 07317b4c52048ba1
 bandwidth-steps 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 07317b4c52048ba1
 bandwidth-steps 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 07317b4c52048ba1
 bandwidth-steps 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 07317b4c52048ba1
 bandwidth-steps 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 07317b4c52048ba1
 bandwidth-steps 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 07317b4c52048ba1
-big-screen-start 2880x1800 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs ee6120543520633f
+big-screen-start 2880x1800 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs bcdc2aeb3b07a2c9
 clarity-fat 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 0fb928de39a797ea
 clarity-l05 1280x720 fps30 h264-l05 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs a6e436d29208de4e
 clarity-low 1280x720 fps30 h264 frame-v1 seed1 max150000 start150000 pace0 probe11 Rs c6e56fef5f06fa26
@@ -58,7 +58,7 @@ drop-while-idle 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace
 enc 1280x720 fps30 tile frame-v1 seed3 max30000000 start1000000 pace0 probe11 Rs 5b0ae79ee90aeefe
 enc 1280x720 fps30 tile frame-v1 seed3 max30000000 start1000000 pace0 probe11 Rs 5b0ae79ee90aeefe
 enc 1280x720 fps30 tile frame-v1 seed3 max30000000 start1000000 pace0 probe11 enc-openh264-office/25000 Rs bf7e445ef868c647
-fast-ramp 1280x720 fps30 h264 frame-v1 seed1 max30000000 start500000 pace0 probe11 Rs 455467cafa6ec02d
+fast-ramp 1280x720 fps30 h264 frame-v1 seed1 max30000000 start500000 pace0 probe11 Rs 90f631ce78863441
 first 1280x720 fps30 tile frame-v1 seed3 max30000000 start1000000 pace0 probe11 Rs 8369b361fdd06b2c
 fp 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 18968d3f2bba9ccb
 fp 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 18968d3f2bba9ccb
@@ -163,7 +163,7 @@ office-lan 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 pro
 office-lan 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 2f8c951fdba5cf89
 office-lan 1280x720 fps30 tile frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs a7ce93af1ab1815a
 outage 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs d7419cc7fe16fd75
-paced 1280x720 fps30 h264 frame-v1 seed1 max30000000 start500000 pace1 probe11 Rs 6a5f89d8350da168
+paced 1280x720 fps30 h264 frame-v1 seed1 max30000000 start500000 pace1 probe11 Rs 058ffe0cd44cb042
 random-loss 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs f228d5e50399b671
 random-loss 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs f228d5e50399b671
 random-loss 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs f228d5e50399b671
@@ -174,30 +174,30 @@ real-drop 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 prob
 real-log-rhythm 1280x720 fps60 h264 frame-v1 seed1 max6000000 start1000000 pace0 probe11 Rs a195a1d557847d98
 rev 1280x720 fps30 tile frame-v1 seed3 max30000000 start1000000 pace0 probe11 Rs 41a6154e825f2da1
 rfc8867-5.1-trace-100ms/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 93d76ec324596bab
-rfc8867-5.1-trace-50ms/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 81c1b2a1234e66d7
+rfc8867-5.1-trace-50ms/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 6cf3933a714badaa
 rfc8867-5.1-udp-100ms/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 9d9ebd36b410d7d6
-rfc8867-5.1-udp-50ms/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 30019f714ff6df67
-rfc8867-5.2-trace/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 3838f155a56bb2db
-rfc8867-5.2-trace/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs ed0ecf9209b1ed31
-rfc8867-5.2-udp/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 848f8ee59aa77555
-rfc8867-5.2-udp/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs 66c25204e44c9d2f
-rfc8867-5.3-trace/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 705390dcece0cafb
-rfc8867-5.3-trace/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs a68e95bbfb483b47
-rfc8867-5.3-udp/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 0bdb8dcad833cf3f
-rfc8867-5.3-udp/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs a278bde3f48d0785
-rfc8867-5.4/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs f9736af5bab972dd
-rfc8867-5.5/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs d51d83115f8819c4
+rfc8867-5.1-udp-50ms/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 5c5ef92167b30219
+rfc8867-5.2-trace/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 0cd4aa06111a5881
+rfc8867-5.2-trace/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs 58b4a807c87ef984
+rfc8867-5.2-udp/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 481c83be138aa047
+rfc8867-5.2-udp/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs 153f18ade06fa83a
+rfc8867-5.3-trace/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 17a16d2252bc9909
+rfc8867-5.3-trace/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs 39bcc40401ce5378
+rfc8867-5.3-udp/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 0746032835ad9111
+rfc8867-5.3-udp/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs d603dd1751ce82be
+rfc8867-5.4/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs be6ef7cbafc55a61
+rfc8867-5.5/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs fd056f9c1c84d1a3
 rfc8867-5.6-1000ms/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs ee4ed24e20264e37
 rfc8867-5.6-300ms/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 3c0c803dd88ccace
 rfc8867-5.7-stress30/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 8621201d78283916
 rfc8867-5.7-stress30/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs fbd5e797726e4396
-rfc8867-5.7/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 942a501f866b780a
-rfc8867-5.7/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs dae434dc94915859
-rfc8867-5.8/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs d78e7012e572e6f6
-rfc8867-5.8/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs 7775ced36141645e
-rfc8867-5.8/3 640x360 fps30 h264 frame-v1 seed18 max1500000 start150000 pace0 probe11 layout2 Rs 5011a9108f9d5c68
-rfc8867-ceiling/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs f438df0e78e88c55
-rfc8867-pd-video-call/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 431f79f24a28ed2d
+rfc8867-5.7/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 284399e7d98748e1
+rfc8867-5.7/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs 6d9a8b2fe96a00ad
+rfc8867-5.8/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs a4c8df3548e8230d
+rfc8867-5.8/2 640x360 fps30 h264 frame-v1 seed17 max1500000 start150000 pace0 probe11 layout2 Rs 70a1e77ffef276d1
+rfc8867-5.8/3 640x360 fps30 h264 frame-v1 seed18 max1500000 start150000 pace0 probe11 layout2 Rs 232a0f17473e5f46
+rfc8867-ceiling/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 9fd2db86de74a9cc
+rfc8867-pd-video-call/1 640x360 fps30 h264 frame-v1 seed16 max1500000 start150000 pace0 probe11 layout2 Rs 037f479a6aba87fe
 rise-while-idle 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs c7a845cee43a5282
 second 1280x720 fps30 tile frame-v1 seed3000003 max30000000 start1000000 pace0 probe11 Rs 5f2d3144f3e7af70
 share 1280x720 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 Rs 5ea884529409b7be

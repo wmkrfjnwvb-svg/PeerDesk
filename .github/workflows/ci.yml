@@ -68,7 +68,11 @@ jobs:
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       # 一个测试程序失败也接着跑完其他的：一次运行看到所有平台问题，不用反复重跑。
-      - run: cargo test --workspace --no-fail-fast
+      # 端到端仿真（peerdesk-e2e）不在这里跑：它和平台无关（软件编解码、仿真网络），Linux 的 e2e 任务每次推送
+      # 都用发布构建（720p 和真实大小的屏幕）跑全部门槛。调试构建为了快只用 480×272 的画面，码率、升回原尺寸
+      # 这些和画面大小有关的门槛在小画面上量的不是用户的情况（2026-12-05，见 V1-framecc.md 3.4）。
+      # 硬件编码器的测量在下面单独用发布构建跑。
+      - run: cargo test --workspace --no-fail-fast --exclude peerdesk-e2e
       # 硬件编码器的测量（关键帧大小、码率上限设没设上）：测试通过时输出被吞掉，单独再跑一次写进运行摘要
       - name: Hardware encoder measurements
         shell: bash

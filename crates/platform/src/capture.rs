@@ -19,7 +19,7 @@ use peerdesk_core::frame::Frame;
 use peerdesk_core::screen::Screen;
 use peerdesk_net::host::ScreenSource;
 
-use crate::{CaptureOptions, PlatformError};
+use crate::{CaptureOptions, FineTimer, PlatformError};
 
 /// 等待第一帧画面的时间上限。
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
@@ -341,12 +341,7 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
         match result {
             Ok(Some((frame, started))) => {
                 failures = 0;
-                next = started
-                    + if g.paced_by_system() {
-                        interval / 2
-                    } else {
-                        interval
-                    };
+                next = started + read_gap(interval, g.paced_by_system());
                 spare = shared.publish(frame, started.elapsed());
             }
             Ok(None) => {}
@@ -362,6 +357,16 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
     }
 }
 
+/// 读完一帧后，下一次读取至少隔多久：系统自己按刷新交画面时只隔半个间隔，否则隔一个整间隔
+/// （理由见 [`Grabber::paced_by_system`]）。
+fn read_gap(interval: Duration, paced_by_system: bool) -> Duration {
+    if paced_by_system {
+        interval / 2
+    } else {
+        interval
+    }
+}
+
 /// 一个正在采集的显示器。实现 [`ScreenSource`]：`capture()` 取最新的一帧，从不阻塞。
 ///
 /// 丢弃时停止采集线程（最多等一个轮询周期）。
@@ -373,23 +378,39 @@ pub struct ScreenCapture {
     thread: Option<JoinHandle<()>>,
     /// 上次写诊断日志时的统计（算这一秒的增量）。
     reported: CaptureStats,
+    /// 整个会话期间系统定时器精度 1 ms（见 [`crate::timer`]）：跟着这个对象，不跟着里面会重开的读取器。
+    /// 放在最后：采集线程停了才放开。
+    _timer: FineTimer,
 }
 
 impl ScreenCapture {
     /// 开始采集，等到第一帧画面到手才返回（最多 [`FIRST_FRAME_TIMEOUT`]）。
     pub fn open(opts: CaptureOptions) -> Result<Self, PlatformError> {
         opts.validate()?;
-        Self::start(
+        Self::start_with_timer(
             opts.max_fps,
             Box::new(move || crate::sys::open_grabber(&opts)),
             FIRST_FRAME_TIMEOUT,
+            FineTimer::hold(),
         )
     }
 
+    /// 不调定时器精度的 [`Self::start_with_timer`]（测试用假读取器，不碰系统设置）。
+    #[cfg(test)]
     pub(crate) fn start(
         max_fps: u32,
         opener: Opener,
         first_frame: Duration,
+    ) -> Result<Self, PlatformError> {
+        Self::start_with_timer(max_fps, opener, first_frame, FineTimer::none())
+    }
+
+    /// `timer` 从这里起一直持有到这个对象被丢弃；第一帧没拿到（返回错误）时马上放开。
+    pub(crate) fn start_with_timer(
+        max_fps: u32,
+        opener: Opener,
+        first_frame: Duration,
+        timer: FineTimer,
     ) -> Result<Self, PlatformError> {
         let interval = Duration::from_secs(1) / max_fps.max(1);
         let shared = Arc::new(Shared::default());
@@ -404,6 +425,7 @@ impl ScreenCapture {
             current_seq: 0,
             thread: Some(thread),
             reported: CaptureStats::default(),
+            _timer: timer,
         };
         let failed = {
             let guard = me.shared.lock();
@@ -564,8 +586,6 @@ mod tests {
         target_fails: std::sync::atomic::AtomicBool,
         /// 每次等待后交一份系统那一层的计数（像 Windows 的桌面复制）。
         sys: bool,
-        /// 系统自己按刷新交画面（像 Windows 的桌面复制）。
-        paced: bool,
     }
 
     struct Fake(Arc<Script>);
@@ -627,10 +647,6 @@ mod tests {
 
         fn native_size(&self) -> Option<(u16, u16)> {
             Some((16, 8))
-        }
-
-        fn paced_by_system(&self) -> bool {
-            self.0.paced
         }
 
         fn take_counts(&mut self) -> Option<SysCounts> {
@@ -782,6 +798,54 @@ mod tests {
         assert_eq!(color(&mut cap), 3);
     }
 
+    /// 定时器精度跟着会话的画面来源走：读取器出错重开时不放开，这个对象丢了才放开；第一帧都没拿到就马上放开。
+    #[test]
+    fn the_fine_timer_is_held_for_the_whole_session_not_per_reader() {
+        static BEGUN: AtomicU32 = AtomicU32::new(0);
+        static ENDED: AtomicU32 = AtomicU32::new(0);
+        fn begin() -> bool {
+            BEGUN.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        fn end() {
+            ENDED.fetch_add(1, Ordering::Relaxed);
+        }
+        let held = || (BEGUN.load(Ordering::Relaxed), ENDED.load(Ordering::Relaxed));
+
+        let s = script(&[Step::Color(1)]);
+        let mut cap = ScreenCapture::start_with_timer(
+            1000,
+            opener(&s),
+            Duration::from_secs(5),
+            FineTimer::with(begin, end),
+        )
+        .unwrap();
+        assert_eq!(held(), (1, 0));
+        // 读取器坏了两次、重开两次：精度一直持有着，没有放开又重新打开
+        push(&s, &[Step::WaitFails, Step::Color(2)]);
+        drain(&s);
+        push(&s, &[Step::GrabFails, Step::Color(3)]);
+        drain(&s);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(color(&mut cap), 3);
+        assert_eq!(s.opened.load(Ordering::Relaxed), 3);
+        assert_eq!(held(), (1, 0));
+        // 会话结束（画面来源被丢弃）：放开，正好一次
+        drop(cap);
+        assert_eq!(held(), (1, 1));
+
+        // 打不开（会话没开始）：不留着
+        let failing: Opener = Box::new(|| Err(PlatformError::Lost("显示器不见了".into())));
+        let err = ScreenCapture::start_with_timer(
+            30,
+            failing,
+            Duration::from_secs(5),
+            FineTimer::with(begin, end),
+        );
+        assert!(err.is_err());
+        assert_eq!(held(), (2, 2));
+    }
+
     #[test]
     fn reopens_after_errors() {
         let s = script(&[Step::Color(1)]);
@@ -860,20 +924,11 @@ mod tests {
 
     #[test]
     fn a_system_that_paces_frames_itself_is_read_twice_as_often() {
-        // 同样 20 fps 的上限、画面一直在变：系统自己按刷新交画面时只隔半个间隔，200 ms 里能读到两倍左右
-        let s = Arc::new(Script {
-            paced: true,
-            ..Script::default()
-        });
-        push(&s, &[Step::Color(0)]);
-        let mut cap = ScreenCapture::start(20, opener(&s), Duration::from_secs(5)).unwrap();
-        push(&s, &(1..200).map(Step::Color).collect::<Vec<_>>());
-        std::thread::sleep(Duration::from_millis(200));
-        let seq = {
-            cap.frame();
-            cap.change_seq().unwrap()
-        };
-        assert!((6..=12).contains(&seq), "{seq}");
+        // 以前按真实时间数 200 ms 里读到几帧（要 6–12 帧）：macOS 的 CI 虚拟机上 25 ms 的睡眠常拖到 60 ms 以上，
+        // 只读到 3 帧，量的是机器忙不忙，不是这条规则。规则本身是确定的，直接测间隔。
+        let interval = Duration::from_millis(50);
+        assert_eq!(read_gap(interval, true), Duration::from_millis(25));
+        assert_eq!(read_gap(interval, false), interval);
     }
 
     #[test]
