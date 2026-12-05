@@ -11,7 +11,7 @@
 //!   `GetMaxFramerateAndResolutionsFromMFT`、`CalculateMaxFramerateFromMacroBlocksPerSecond`）和
 //!   `mf_video_encoder_util.h`（`kLegacy2K/4KMaxFramerateAndResolution`、`kDefaultMinResolution`）；
 //! - 尺寸是否允许：`media/gpu/windows/media_foundation_video_encode_accelerator_win.cc` 的 `IsFrameSizeAllowed`；
-//! - 厂商分支：同一个文件的 `ActivateAsyncEncoder`（受约束 Baseline 跳过 NVIDIA，crbug 1088650）、
+//! - 厂商分支：同一个文件的 `ActivateAsyncEncoder`（跳过 NVIDIA 的受约束 Baseline，crbug 1088650：**不采用**，见 [`NOT_PORTED`] 的 0 号）、
 //!   `SetEncoderModes`（场景属性：Intel 屏幕内容设远程桌面、高通设 `CameraRecord`，crbug 336592435、343757695）；
 //! - 驱动问题清单：`gpu/config/gpu_driver_bug_list.json` 里和 Windows 视频编码、解码、Media Foundation、
 //!   D3D11 视频处理、NV12 零拷贝有关的条目（下面 [`TABLE`]）；
@@ -704,7 +704,16 @@ pub const TABLE: &[Entry] = &[
 
 /// 清单里看过、没有抄的 Windows 视频相关条目：我们的链路没有对应的用法，抄进来也没有代码读（条目号，原因）。
 /// 以后要用到这些路径（例如在显卡上解码直接显示、用动态纹理上传）时，从 Chromium 的清单补。
+///
+/// 条目号 0 不是清单条目，是 Chromium 代码里的规则（见那一条的说明）。
 pub const NOT_PORTED: &[(u16, &str)] = &[
+    (
+        0,
+        "NVIDIA 跳过受约束的 Baseline 编码（`media_foundation_video_encode_accelerator_win.cc` 的 `ActivateAsyncEncoder`，\
+         crbug 1088650）：不采用。Chromium 跳过它是因为 WebRTC 的 SDP 档次协商要求受约束的 Baseline；我们没有这个约束，\
+         接收端的解码器实测能解 Main 和 High（见 `sps.rs` 文件头的测量），跳过会让所有 NVIDIA 用户改用软件编码。\
+         所以 NVIDIA 照常打开，也不再向任何厂商请求 ConstrainedBase（一直请求 Base，和移植之前一样）",
+    ),
     (70, "关 D3D11：Windows 10 以下的老 NVIDIA 驱动（≤ 8.17.12.6973），我们不支持那样的系统"),
     (86, "关 D3D11：同上，Matrox"),
     (87, "关 D3D11：同上，老 AMD 驱动"),
@@ -783,48 +792,12 @@ pub fn scenario_for(vendor: Vendor, over: Option<&str>) -> Scenario {
     }
 }
 
-/// 输出的 H.264 档次。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum H264Profile {
-    /// `eAVEncH264VProfile_Base`（66）。
-    Base,
-    /// `eAVEncH264VProfile_ConstrainedBase`（256）。
-    ConstrainedBase,
-}
-
-/// 各厂商请求哪个 Baseline。Chromium：要受约束的 Baseline 就请求 `ConstrainedBase`（`GetH264VProfile`）。
-/// **Intel 例外，仍用 `Base`**：Intel Quick Sync 用 `Base` 是实测过的，改成 `ConstrainedBase` 会改变它的行为，
-/// 等产品负责人决定（见报告）。
-#[must_use]
-pub const fn h264_profile_for(vendor: Vendor) -> H264Profile {
-    match vendor {
-        Vendor::Intel => H264Profile::Base,
-        Vendor::Nvidia | Vendor::Amd | Vendor::Qualcomm | Vendor::Other => {
-            H264Profile::ConstrainedBase
-        }
-    }
-}
-
-/// 这家的编码器要不要因为“我们要受约束的 Baseline”而整个跳过。返回原因。
-///
-/// Chromium `ActivateAsyncEncoder`：“Skip NVIDIA GPU due to https://crbug.com/1088650 for constrained baseline profile
-/// H.264 encoding”。bug 内容读不到（要登录），没有 NVIDIA 数据能证明现在还有这个问题；`allow` 为真
-/// （`PEERDESK_HW_NVIDIA_BASELINE=1`）时不跳过、照常打开，由码流里的 SPS 检查（[`crate::sps`]）判断出的是不是 Baseline。
-#[must_use]
-pub fn skip_for_constrained_baseline(vendor: Vendor, allow: bool) -> Option<&'static str> {
-    (vendor == Vendor::Nvidia && !allow).then_some(
-        "NVIDIA 的编码器编受约束的 Baseline 有问题（Chromium crbug 1088650，原因要登录才能读），按 Chromium 的做法跳过；\
-         接收端的软件解码器（OpenH264）只认受约束的 Baseline。要在真机上试：设 PEERDESK_HW_NVIDIA_BASELINE=1",
-    )
-}
-
 /// 按厂商列出“Chromium 有、对这家适用、但因为会改变已实测的行为而没有生效”的规则（打开编码器时写进日志）。
 #[must_use]
 pub fn held_vendor_rules(vendor: Vendor) -> &'static [&'static str] {
     match vendor {
         Vendor::Intel => &[
             "显式设置时间层数 1（CODECAPI_AVEncVideoTemporalLayerCount；Chromium：Intel 驱动要显式设，哪怕是 1）",
-            "受约束的 Baseline 用 eAVEncH264VProfile_ConstrainedBase（我们 Intel 上用的是 Base，已实测）",
         ],
         Vendor::Nvidia | Vendor::Amd | Vendor::Qualcomm | Vendor::Other => &[],
     }
@@ -1425,18 +1398,8 @@ mod tests {
     }
 
     #[test]
-    fn profile_and_nvidia_skip() {
-        assert_eq!(h264_profile_for(Vendor::Intel), H264Profile::Base);
-        for v in [Vendor::Nvidia, Vendor::Amd, Vendor::Qualcomm, Vendor::Other] {
-            assert_eq!(h264_profile_for(v), H264Profile::ConstrainedBase);
-        }
-        let why = skip_for_constrained_baseline(Vendor::Nvidia, false).unwrap();
-        assert!(why.contains("1088650") && why.contains("PEERDESK_HW_NVIDIA_BASELINE"));
-        assert!(skip_for_constrained_baseline(Vendor::Nvidia, true).is_none());
-        for v in [Vendor::Intel, Vendor::Amd, Vendor::Qualcomm, Vendor::Other] {
-            assert!(skip_for_constrained_baseline(v, false).is_none());
-        }
-        assert_eq!(held_vendor_rules(Vendor::Intel).len(), 2);
+    fn held_rules_by_vendor() {
+        assert_eq!(held_vendor_rules(Vendor::Intel).len(), 1);
         assert!(held_vendor_rules(Vendor::Nvidia).is_empty());
         assert!(held_vendor_rules(Vendor::Amd).is_empty());
         assert!(held_vendor_rules(Vendor::Qualcomm).is_empty());

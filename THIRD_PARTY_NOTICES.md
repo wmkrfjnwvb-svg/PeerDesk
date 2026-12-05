@@ -46,7 +46,7 @@ SOFTWARE.
 | PeerDesk 文件 | 移植自 Chromium 的文件 | 内容 |
 |---|---|---|
 | `crates/media/src/gpu_quirks.rs` | `gpu/config/gpu_driver_bug_list.json`、`gpu/config/gpu_control_list.cc`、`gpu/config/gpu_util.cc` | Windows 上和视频编解码、Media Foundation、D3D11 视频处理、NV12 相关的条目，匹配规则（厂商、设备号、驱动和系统版本范围）和版本比较的语义，UMD 驱动版本的拆法 |
-| `crates/media/src/gpu_quirks.rs` | `media/gpu/windows/media_foundation_video_encode_accelerator_win.cc`、`media/gpu/windows/mf_video_encoder_util.cc` | 按厂商选场景和档次，跳过 NVIDIA 的受约束 Baseline，各厂商的最小编码尺寸，按 `MF_VIDEO_MAX_MB_PER_SEC` 算最大尺寸 |
+| `crates/media/src/gpu_quirks.rs` | `media/gpu/windows/media_foundation_video_encode_accelerator_win.cc`、`media/gpu/windows/mf_video_encoder_util.cc` | 按厂商选场景，各厂商的最小编码尺寸（NVIDIA 跳过受约束 Baseline 那一条没有采用，原因见 `gpu_quirks.rs` 的 `NOT_PORTED`），按 `MF_VIDEO_MAX_MB_PER_SEC` 算最大尺寸 |
 | `crates/media/src/mf.rs` | 同上，另有 `media/base/win/mf_helpers.cc` | 用 `MFTEnum2` 和 `MFT_ENUM_ADAPTER_LUID`（blob）按显卡找编码器，厂商号 `MFT_ENUM_HARDWARE_VENDOR_ID_Attribute`，打开编码器时的检查 |
 | `crates/platform/src/wingpu.rs` | `gpu/config/gpu_driver_bug_list.json` | 视频处理器做颜色转换和缩放的条目 |
 | `crates/media/src/sps.rs` | （不是移植，思路来自 Chromium 对“编码器出的档次和请求的不一样”这类问题的处理） | 读 SPS 检查码流档次 |

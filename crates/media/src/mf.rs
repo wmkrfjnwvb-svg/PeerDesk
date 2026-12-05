@@ -4,7 +4,8 @@
 //! 这里只枚举硬件的那一类（`MFT_ENUM_FLAG_HARDWARE`），没有就不用，交回 OpenH264 软件编码。
 //!
 //! 要点：
-//! - 输出 **Baseline** 档次：接收端用 OpenH264 解码，它不支持 High 档次的 CABAC 等工具；
+//! - 请求 **Baseline** 档次：编码器实际出什么由码流里的 SPS 检查把关（`sps.rs`；实测接收端的 OpenH264 能解 Baseline、Main、High，
+//!   带 B 帧的 High 不行）；
 //! - 低延迟模式、不用 B 帧、关键帧只在需要时（丢包、换尺寸）由我们强制；
 //! - 码率每帧按传输层给的预算调（`CODECAPI_AVEncCommonMeanBitRate`）；
 //! - 硬件 MFT 是异步的：靠事件（要输入 / 有输出）推进。这里一帧一帧同步地等，每次等待都有时限，
@@ -50,10 +51,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Base,
-    eAVEncH264VProfile_ConstrainedBase, eAVScenarioInfo_CameraRecord,
-    eAVScenarioInfo_DisplayRemoting, CODECAPI_AVDecVideoAcceleration_H264,
-    CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+    eAVScenarioInfo_CameraRecord, eAVScenarioInfo_DisplayRemoting,
+    CODECAPI_AVDecVideoAcceleration_H264, CODECAPI_AVEncCommonBufferSize,
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoContentType, CODECAPI_AVEncVideoEncodeFrameTypeQP,
@@ -826,15 +826,13 @@ impl MfEncoder {
     ///
     /// 采集所在的显卡已知时（[`crate::capture_adapter`]），先在这块显卡上找编码器（`MFTEnum2`，Chromium 的做法），
     /// 画面不用跨显卡拷；找不到或都打不开再按旧办法（所有显卡）找。每个编码器打开之前先过一道关（移植自 Chromium，
-    /// 见 [`gpu_quirks`]）：驱动问题清单说这块显卡不能硬编的、NVIDIA 的受约束 Baseline、尺寸超出范围的，都不用，
+    /// 见 [`gpu_quirks`]）：驱动问题清单说这块显卡不能硬编的、尺寸超出范围的，都不用，
     /// 原因进返回的错误（调用方写日志，改用软件编码）。
     pub fn open(width: u32, height: u32, fps: u32, bps: u64) -> Result<Self, String> {
         let (found, notes) = Self::enumerate_hardware(crate::capture_adapter())?;
         for note in notes {
             log::info!("{note}");
         }
-        let allow_nvidia_baseline =
-            std::env::var_os("PEERDESK_HW_NVIDIA_BASELINE").is_some_and(|v| v == "1");
         let mut reasons: Vec<String> = Vec::new();
         let reject = |reasons: &mut Vec<String>, why: String| {
             if !reasons.contains(&why) {
@@ -873,12 +871,8 @@ impl MfEncoder {
                 );
                 continue;
             }
-            if let Some(why) =
-                gpu_quirks::skip_for_constrained_baseline(candidate.vendor, allow_nvidia_baseline)
-            {
-                reject(&mut reasons, format!("{label}：{why}"));
-                continue;
-            }
+            // Chromium 在这里跳过 NVIDIA（受约束的 Baseline，crbug 1088650，因为 WebRTC 的档次协商要求它）：
+            // 我们不采用，接收端实测能解 Main 和 High，见 `gpu_quirks::NOT_PORTED` 的 0 号和 `sps.rs`
             // 编码器没打开时只能查最小尺寸和奇偶；最大吞吐要等设好输出格式才读得到（open_one）
             if let Err(why) =
                 gpu_quirks::check_encode_size(candidate.vendor, (width, height), fps, None)
@@ -1243,20 +1237,11 @@ impl MfEncoder {
             let out = media_type(&MFVideoFormat_H264, width, height, fps)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, u32::try_from(bps).unwrap_or(u32::MAX))
                 .map_err(|e| err("码率", &e))?;
-            // 档次：Intel 一直用 Base（实测过）；别的厂商按 Chromium 要受约束的 Baseline（接收端的 OpenH264 只认它）。
-            // 软件 MFT（只给测量用）保持 Base。
-            let profile = if sync {
-                gpu_quirks::H264Profile::Base
-            } else {
-                gpu_quirks::h264_profile_for(quirks.vendor)
-            };
-            let profile_value = match profile {
-                gpu_quirks::H264Profile::Base => eAVEncH264VProfile_Base.0,
-                gpu_quirks::H264Profile::ConstrainedBase => eAVEncH264VProfile_ConstrainedBase.0,
-            };
+            // 档次：所有厂商都请求 Base（移植之前就是这样，Intel 实测过）。Chromium 要受约束的 Baseline 是因为 WebRTC 的
+            // 档次协商，我们没有这个约束，也没有数据说请求 ConstrainedBase 更好。实际出的档次由码流里的 SPS 检查把关（`sps.rs`）。
             out.SetUINT32(
                 &MF_MT_MPEG2_PROFILE,
-                u32::try_from(profile_value).unwrap_or(66),
+                u32::try_from(eAVEncH264VProfile_Base.0).unwrap_or(66),
             )
             .map_err(|e| err("档次", &e))?;
             transform
@@ -1270,11 +1255,7 @@ impl MfEncoder {
                     .ok()
                     .and_then(|a| a.GetUINT32(&MF_VIDEO_MAX_MB_PER_SEC).ok());
                 setup.push(format!(
-                    "档次 {}，编码器报的最大吞吐 {}",
-                    match profile {
-                        gpu_quirks::H264Profile::Base => "Base",
-                        gpu_quirks::H264Profile::ConstrainedBase => "受约束的 Baseline",
-                    },
+                    "请求 Base 档次，编码器报的最大吞吐 {}",
                     max_mb.map_or_else(
                         || "未报".to_owned(),
                         |v| format!("每秒 {} 个宏块", gpu_quirks::mask_max_mb_per_sec(v))
