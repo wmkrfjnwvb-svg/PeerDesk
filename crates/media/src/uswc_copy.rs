@@ -62,7 +62,7 @@ fn copy_streaming_if(available: bool, dst: &mut [u8], src: &[u8]) {
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::BLOCK;
-    use std::arch::x86_64::{__m128i, _mm_store_si128, _mm_stream_load_si128};
+    use std::arch::x86_64::{__m128i, _mm_mfence, _mm_store_si128, _mm_stream_load_si128};
 
     /// 16 字节对齐的中转缓冲（`MOVNTDQA` 的目的和中转存取都按对齐的 16 字节做）。
     #[repr(C, align(16))]
@@ -77,6 +77,9 @@ mod x86 {
         let d = dst.as_mut_ptr();
         let mut block = Block([0; BLOCK]);
         let b = block.0.as_mut_ptr();
+        // 先加一道 MFENCE：流式读可能用到处理器里之前装进流式读缓冲的旧数据（Intel 手册 MOVNTDQA 一节），
+        // 而读回每帧都映射同一张暂存纹理、同一段地址，上一帧的数据可能还在缓冲里。屏障保证这次读到的是新数据。
+        _mm_mfence();
 
         // 开头：把源地址补到 16 字节对齐（最多 15 个字节，普通拷）
         let head = ((16 - (s as usize & 15)) & 15).min(n);
