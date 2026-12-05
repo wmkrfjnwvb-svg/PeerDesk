@@ -26,8 +26,9 @@
 //!   （`AVEncMPVDefaultBPictureCount` 为 0，加低延迟模式）。**如果以后看到 B 片，必须当作硬件失败**；这一项
 //!   现在**没有检查**。
 //!
-//! Windows 的系统 H.264 解码器（`mf.rs` 的 `MfDecoder`）只对 Baseline 且带 `constraint_set1_flag` 的码流用显卡（DXVA），
-//! 其余悄悄用 CPU 解（`lib.rs` 的 `sps_profile` 测试）：能解，只是慢，所以只警告。
+//! Windows 的系统 H.264 解码器（`mf.rs` 的 `MfDecoder`）对“和 Main 兼容”的码流用显卡（DXVA 的 `H264_VLD` 覆盖
+//! Main、High；Baseline 要带 `constraint_set1_flag`），不带 set1 的 Baseline 悄悄用 CPU 解（`lib.rs` 的 `sps_profile`
+//! 测试）：能解，只是慢，所以只警告。
 //! macOS 的 VideoToolbox、Linux 的 VA-API、Android 的 MediaCodec：Baseline、Main、High 都能解。
 
 use crate::annexb;
@@ -312,9 +313,11 @@ pub fn check_for_receivers(sps: &SpsInfo) -> ProfileCheck {
             format.macroblocks
         ));
     }
-    if !(sps.profile_idc == 66 && sps.constraint_set(1)) {
+    // DXVA 的 H.264 解码（`H264_VLD`）覆盖 Main、High；Baseline 只有“和 Main 兼容”的（带 constraint_set1_flag）
+    // 才走显卡，否则系统解码器悄悄用 CPU 解。所以只有不带 set1 的 Baseline 算“慢”。
+    if sps.profile_idc == 66 && !sps.constraint_set(1) {
         return ProfileCheck::Slow(format!(
-            "出的是 {}，不是受约束的 Baseline（66 加 constraint_set1_flag）：能解，但接收端是 Windows 时，系统解码器会改用 CPU 解",
+            "出的是 {}，Baseline 没带 constraint_set1_flag（不和 Main 兼容）：能解，但接收端是 Windows 时，系统解码器会改用 CPU 解",
             sps.describe()
         ));
     }
@@ -570,16 +573,13 @@ mod tests {
     }
 
     #[test]
-    fn main_and_high_are_usable_but_slow_on_windows() {
-        for p in [
-            P::new(66, 0x00, 40),
-            P::new(77, 0x40, 40),
-            P::new(100, 0, 40),
-        ] {
-            let ProfileCheck::Slow(why) = check(&p) else {
-                panic!("{} 应该能解、只是慢", p.profile);
-            };
-            assert!(why.contains("CPU"));
+    fn baseline_without_set1_is_slow_on_windows_main_and_high_are_fine() {
+        let ProfileCheck::Slow(why) = check(&P::new(66, 0x00, 40)) else {
+            panic!("不带 set1 的 Baseline 应该能解、只是 Windows 上慢");
+        };
+        assert!(why.contains("CPU") && why.contains("constraint_set1_flag"));
+        for p in [P::new(77, 0x40, 40), P::new(77, 0, 40), P::new(100, 0, 40)] {
+            assert_eq!(check(&p), ProfileCheck::Fine, "{}", p.profile);
         }
     }
 
