@@ -350,6 +350,50 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## Chromium（Windows 硬件解码的 DXVA 数据结构）
+
+`crates/media/src/dxva_h264.rs`（Windows D3D11/DXVA 硬件 H.264 解码的数据层）改编自 Chromium（BSD-3-Clause，和 Apache-2.0 兼容）。
+用 Rust 重写，没有拷贝 C++ 代码；改编的是“每个 DXVA 字段该填什么”的对应关系和 slice 数据装进码流缓冲的方法。
+改编的 Chromium 版本：`b620a4358dba923494ff8ab332778726579c28ab`（2026-11-28）。
+
+| PeerDesk 文件 | 改编自 Chromium 的文件 | 内容 |
+|---|---|---|
+| `crates/media/src/dxva_h264.rs` | `media/gpu/windows/d3d_h264_accelerator.cc`（Copyright 2016 The Chromium Authors） | `DXVA_PicParams_H264` 的逐字段填法、参考帧表、`DXVA_Qmatrix_H264` 的缩放矩阵选取 |
+| `crates/media/src/dxva_h264.rs` | `media/gpu/windows/d3d_video_decoder_wrapper.cc`（Copyright 2023 The Chromium Authors） | `DXVA_Slice_H264_Short`、起始码、缓冲边界切开 slice 和 `wBadSliceChopping` |
+
+`crates/media/testdata/h264/` 里的两个 H.264 测试码流（`64x64-I-P-B-P-high.h264`、`64x64-I-P-B-P.h264`）拷自 cros-codecs 0.0.6 的
+`src/codec/h264/test_data/`（Copyright 2022 The ChromiumOS Authors，BSD-3-Clause，原文见上一节），只用在测试里。
+
+```text
+Copyright 2015 The Chromium Authors
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ## libva 头文件（编译 Linux 硬件编解码时用）
 
 来源：https://github.com/intel/libva 2.20.0，放在 `third_party/libva/include`，未修改。MIT 许可，原文如下（各文件开头也有）：
