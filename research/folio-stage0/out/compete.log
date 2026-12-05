@@ -1,0 +1,34 @@
+term_typing_1x x264 16 pass 2009251 50.3
+term_typing_1x x264 20 pass 1473218 46.48
+term_typing_1x x264 24 fail 982951 42.72
+term_typing_1x x265 20 pass 2135790 49.45
+term_typing_1x x265 24 pass 1735898 45.83
+term_typing_1x x265 28 fail 1388645 42.04
+term_typing_1x svtav1 32 fail 991280 45.05
+term_typing_1x svtav1 26 pass 1288386 48.56
+term_scroll_1x x264 16 pass 13349617 53.73
+term_scroll_1x x264 20 pass 10039780 50.07
+term_scroll_1x x264 24 fail 7072513 46.1
+term_scroll_1x x265 20 pass 12260238 48.93
+term_scroll_1x x265 24 fail 9052487 45.31
+term_scroll_1x svtav1 32 fail 4903357 45.15
+term_scroll_1x svtav1 26 pass 6880931 48.78
+web_cjk_1x x264 16 pass 7586968 48.04
+web_cjk_1x x264 20 fail 6028077 44.24
+web_cjk_1x x265 20 pass 9445993 49.23
+web_cjk_1x x265 24 pass 8185998 45.68
+web_cjk_1x x265 28 fail 6308367 41.75
+web_cjk_1x svtav1 32 pass 3426525 46.08
+web_cjk_1x svtav1 38 fail 2882263 42.55
+[vost#0:0/libx264 @ 0x55c9f778b280] Error submitting a packet to the muxer: No space left on device
+[out#0/matroska @ 0x55c9f7789640] Error muxing a packet
+[out#0/matroska @ 0x55c9f7789640] Error writing trailer: No space left on device
+[out#0/matroska @ 0x55c9f7789640] Error closing file: No space left on device
+FAILED switch_1x x264 228
+switch_1x x265 20 pass 7830155 49.58
+switch_1x x265 24 pass 6730309 45.98
+switch_1x x265 28 fail 5668762 42.09
+switch_1x svtav1 32 pass 3755731 46.65
+switch_1x svtav1 38 fail 3121662 43.38
+term_build_1x x264 16 pass 2655399 47.44
+term_build_1x x264 20 fail 2234542 43.75

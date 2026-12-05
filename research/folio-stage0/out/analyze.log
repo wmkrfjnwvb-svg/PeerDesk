@@ -1,0 +1,5 @@
+static_term frames=120 differing_frames=0 max_differing_pixels=0
+static_web_1x frames=120 differing_frames=0 max_differing_pixels=0
+static_web_2x frames=120 differing_frames=0 max_differing_pixels=0
+done photo_1x
+done switch_1x

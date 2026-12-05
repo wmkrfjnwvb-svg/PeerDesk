@@ -1,0 +1,32 @@
+== static_term
+-rw-r--r-- 1 root root 1402802 Dec  5 03:46 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/static_term.mkv
+== static_web_1x
+-rw-r--r-- 1 root root 1792763 Dec  5 03:46 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/static_web_1x.mkv
+== static_web_2x
+-rw-r--r-- 1 root root 1677517 Dec  5 03:46 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/static_web_2x.mkv
+== term_build_1x
+-rw-r--r-- 1 root root 38423795 Dec  5 03:48 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/term_build_1x.mkv
+== term_agent_1x
+-rw-r--r-- 1 root root 58945960 Dec  5 03:49 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/term_agent_1x.mkv
+== term_agent_2x
+-rw-r--r-- 1 root root 107951686 Dec  5 03:50 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/term_agent_2x.mkv
+== term_scroll_1x
+-rw-r--r-- 1 root root 35333730 Dec  5 03:51 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/term_scroll_1x.mkv
+== term_scroll_2x
+-rw-r--r-- 1 root root 58195645 Dec  5 03:52 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/term_scroll_2x.mkv
+== term_typing_1x
+-rw-r--r-- 1 root root 22369825 Dec  5 03:53 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/term_typing_1x.mkv
+== web_code_1x
+-rw-r--r-- 1 root root 79041772 Dec  5 03:55 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/web_code_1x.mkv
+== web_code_2x
+-rw-r--r-- 1 root root 149385290 Dec  5 03:56 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/web_code_2x.mkv
+== web_cjk_1x
+-rw-r--r-- 1 root root 80657086 Dec  5 03:57 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/web_cjk_1x.mkv
+== web_cjk_2x
+-rw-r--r-- 1 root root 145425032 Dec  5 03:58 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/web_cjk_2x.mkv
+== switch_1x
+-rw-r--r-- 1 root root 59804158 Dec  5 04:00 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/switch_1x.mkv
+== video_1x
+-rw-r--r-- 1 root root 317705738 Dec  5 04:00 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/video_1x.mkv
+== photo_1x
+-rw-r--r-- 1 root root 19715722 Dec  5 04:01 /home/user/peerdesk/.claude/worktrees/folio-stage0/research/folio-stage0/corpus/photo_1x.mkv

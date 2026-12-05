@@ -1,0 +1,50 @@
+{
+ "web_code_1x": {
+  "rest": {
+   "tiles": 7102,
+   "raw": 5454336,
+   "jpeg": 880772,
+   "q": 95,
+   "psnr": 46.51
+  },
+  "first": {
+   "tiles": 0,
+   "raw": 0,
+   "jpeg": 0,
+   "q": null,
+   "psnr": null
+  }
+ },
+ "web_code_2x": {
+  "rest": {
+   "tiles": 14255,
+   "raw": 10947840,
+   "jpeg": 345425,
+   "q": 70,
+   "psnr": 45.66
+  },
+  "first": {
+   "tiles": 0,
+   "raw": 0,
+   "jpeg": 0,
+   "q": null,
+   "psnr": null
+  }
+ },
+ "photo_1x": {
+  "rest": {
+   "tiles": 7197,
+   "raw": 5527296,
+   "jpeg": 606035,
+   "q": 90,
+   "psnr": 45.94
+  },
+  "first": {
+   "tiles": 1758,
+   "raw": 1350144,
+   "jpeg": 105123,
+   "q": 90,
+   "psnr": 46.19
+  }
+ }
+}
