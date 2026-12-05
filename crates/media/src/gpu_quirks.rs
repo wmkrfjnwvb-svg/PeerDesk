@@ -2,7 +2,10 @@
 //! Windows 的 Media Foundation 胶水（`mf.rs`）和采集的显卡转换（`crates/platform/src/wingpu.rs`）拿显卡的身份来查，
 //! 命中的规则变成一组“工作区标志”（[`Workarounds`]），代码按标志绕开有问题的路径，并把原因写进日志。
 //!
-//! 移植自 Chromium（BSD-3-Clause，见 `THIRD_PARTY_NOTICES.md`），取自 `refs/heads/main` 的本地拷贝：
+//! 移植自 Chromium（BSD-3-Clause，见 `THIRD_PARTY_NOTICES.md`）。**移植的版本：`b620a4358dba923494ff8ab332778726579c28ab`
+//! （2026-11-28）**；以后要对照 Chrome 对驱动问题清单和厂商怪癖的修改，从这个提交往后比。
+//! [`TABLE`] 每个条目的 `id` 就是 `gpu_driver_bug_list.json` 里的 `id`，`bugs` 是它的 `cr_bugs`。
+//! 来源文件：
 //! - 厂商识别、各厂商最小分辨率、`MF_VIDEO_MAX_MB_PER_SEC` 换算、最大分辨率：
 //!   `media/gpu/windows/mf_video_encoder_util.cc`（`GetDriverVendor`、`GetMinResolution`、
 //!   `GetMaxFramerateAndResolutionsFromMFT`、`CalculateMaxFramerateFromMacroBlocksPerSecond`）和
