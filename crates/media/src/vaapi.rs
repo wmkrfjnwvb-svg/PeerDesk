@@ -276,6 +276,8 @@ fn worker(
 impl VaapiEncoder {
     /// 打开（找显卡、确认能编码、建编码器）。用不了时返回原因和办法（给用户看）。
     pub fn open(width: u32, height: u32, fps: u32, bps: u64) -> Result<Self, String> {
+        // libva、libgbm 运行时才加载：没装就说明原因（缺哪个、装哪个包），由调用方退回软件编码
+        crate::vadl::ensure()?;
         let (jobs, job_rx) = mpsc::channel();
         let (out_tx, out) = mpsc::channel();
         let (ready_tx, ready) = mpsc::channel();
@@ -526,6 +528,7 @@ fn decode_worker(
 impl VaapiDecoder {
     /// 打开（找显卡、确认能解码）。用不了时返回原因。
     pub fn open() -> Result<Self, String> {
+        crate::vadl::ensure()?;
         let (jobs, job_rx) = mpsc::channel();
         let (out_tx, out) = mpsc::channel();
         let (ready_tx, ready) = mpsc::channel();

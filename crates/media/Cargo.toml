@@ -40,9 +40,12 @@ windows = { version = "0.62", features = [
 cros-codecs = { version = "=0.0.6", default-features = false }
 
 # Linux：VA-API 硬件编码（ChromeOS 的 cros-codecs，BSD-3）。构建要 libva-dev、libgbm-dev、libdrm-dev、libclang-dev；
-# 运行要 libva2、libva-drm2、libgbm1（桌面系统一般都有）。
+# 运行时可选 libva2、libva-drm2、libgbm1（运行时加载，没有就用软件编码，见 vadl.rs）。
+# 这几个库运行时才加载（vadl.rs 的转发桩），没装也能启动、退回软件编码。
 [target.'cfg(target_os = "linux")'.dependencies]
 cros-codecs = { version = "=0.0.6", features = ["vaapi"] }
+# vadl.rs 用 dlopen、dlsym 加载 libva、libgbm。
+libc = "0.2"
 
 # macOS：VideoToolbox 解码分段日志里的进程用量（缺页、CPU、内存占用）和解码线程的 CPU 时间（vt.rs）。
 [target.'cfg(target_os = "macos")'.dependencies]

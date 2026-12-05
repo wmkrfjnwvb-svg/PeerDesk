@@ -140,6 +140,43 @@ impl Harness {
         (shown, out)
     }
 
+    /// 和 `frame` 一样，但终端上面多画一个浮动的“菜单按钮”（模拟右键菜单里的“粘贴”）。
+    /// 返回按钮这一帧有没有被点中。
+    fn frame_with_menu(&mut self, events: Vec<Event>, button_at: Pos2) -> bool {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            events,
+            focused: true,
+            ..RawInput::default()
+        };
+        input.viewports.insert(
+            ViewportId::ROOT,
+            ViewportInfo {
+                focused: Some(true),
+                ..ViewportInfo::default()
+            },
+        );
+        let opts = Options {
+            mac_shortcuts: self.mac,
+            take_focus: false,
+            now: self.now,
+        };
+        let mut clicked = false;
+        let _ = self.ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let area = ui.max_rect();
+                let _ = show(ui, area, &mut self.view, &mut self.cache, &ZH, opts);
+            });
+            egui::Area::new(Id::new("menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(button_at)
+                .show(ctx, |ui| {
+                    clicked = ui.add(egui::Button::new("粘贴")).clicked();
+                });
+        });
+        clicked
+    }
+
     fn metrics(&self) -> Metrics {
         Metrics::measure(&self.ctx)
     }
@@ -342,7 +379,7 @@ fn keyboard_text_and_shortcuts() {
     assert_eq!(h.rec.take(), b"p");
     // 右键菜单的“粘贴”：下一个粘贴事件当粘贴，不管有没有按 Shift
     h.mac = false;
-    h.cache.request_paste(&h.ctx);
+    h.cache.request_paste(&h.ctx, h.now);
     h.frame(vec![Event::Paste("menu".into())], none, false);
     assert_eq!(h.rec.take(), b"menu");
 }
@@ -720,4 +757,93 @@ fn middle_button_moves_outside_and_events_for_others() {
     // 指针在区域外移动：不选也不报
     h.frame(vec![Event::PointerMoved(pos2(-50.0, -50.0))], none, false);
     assert!(h.rec.take().is_empty());
+}
+
+/// 点右键菜单里的“粘贴”：点按钮会抢走终端的焦点；eframe 在下一帧才把剪贴板内容作为粘贴事件送来，
+/// 那时终端已经没有焦点。这个测试复现“右键粘贴没反应”。
+#[test]
+fn menu_click_takes_focus_but_paste_still_reaches_the_terminal() {
+    let mut h = Harness::new();
+    let none = Modifiers::NONE;
+    let (shown, _) = h.frame(vec![], none, true);
+    assert!(shown.focused, "先让终端有焦点");
+    // 先画一帧让按钮有位置，再在按钮上按下、抬起
+    let at = pos2(400.0, 300.0);
+    for _ in 0..3 {
+        let _ = h.frame_with_menu(vec![Event::PointerMoved(at + vec2(5.0, 5.0))], at);
+    }
+    let press = |pressed| Event::PointerButton {
+        pos: at + vec2(5.0, 5.0),
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: none,
+    };
+    let _ = h.frame_with_menu(vec![press(true)], at);
+    let clicked = h.frame_with_menu(vec![press(false)], at);
+    assert!(clicked, "按钮被点中了");
+    h.cache.request_paste(&h.ctx, h.now);
+    // 下一帧：eframe 送来粘贴事件
+    let (shown, _) = h.frame(vec![Event::Paste("menu".into())], none, false);
+    eprintln!("菜单点击之后终端有焦点：{}", shown.focused);
+    assert_eq!(h.rec.take(), b"menu", "菜单的粘贴要送到终端");
+}
+
+/// 菜单请求的粘贴只管一次：用掉之后，普通 Ctrl+V（egui 给的也是粘贴事件）照旧发 ^V。
+#[test]
+fn menu_paste_request_is_used_once() {
+    let mut h = Harness::new();
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+    h.cache.request_paste(&h.ctx, h.now);
+    h.frame(vec![Event::Paste("a".into())], Modifiers::NONE, false);
+    assert_eq!(h.rec.take(), b"a");
+    h.frame(vec![Event::Paste("b".into())], ctrl, false);
+    assert_eq!(h.rec.take(), [0x16], "第二次是键盘上的 Ctrl+V，不是菜单");
+}
+
+/// 剪贴板是空的：eframe 不会送粘贴事件。请求到期作废并告诉窗口，之后的键盘粘贴不受影响。
+#[test]
+fn stale_menu_paste_request_expires_and_is_reported() {
+    let mut h = Harness::new();
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+    h.cache.request_paste(&h.ctx, h.now);
+    let (shown, _) = h.frame(vec![], Modifiers::NONE, false);
+    assert!(!shown.paste_failed, "期限内不报错");
+    assert!(shown.focused, "等粘贴时终端拿回焦点");
+    h.now += PASTE_WAIT;
+    let (shown, _) = h.frame(vec![], Modifiers::NONE, false);
+    assert!(shown.paste_failed, "到期没等到文字要告诉用户");
+    let (shown, _) = h.frame(vec![], Modifiers::NONE, false);
+    assert!(!shown.paste_failed, "只报一次");
+    // 作废之后迟到的粘贴事件不会被当成菜单的粘贴：Ctrl+V 照旧发 ^V
+    h.frame(vec![Event::Paste("late".into())], ctrl, false);
+    assert_eq!(h.rec.take(), [0x16]);
+}
+
+/// 到期那一帧刚好带着粘贴事件：先处理事件，不丢。
+#[test]
+fn menu_paste_arriving_on_the_deadline_frame_is_not_lost() {
+    let mut h = Harness::new();
+    h.cache.request_paste(&h.ctx, h.now);
+    h.now += PASTE_WAIT;
+    let (shown, _) = h.frame(vec![Event::Paste("x".into())], Modifiers::NONE, false);
+    assert_eq!(h.rec.take(), b"x");
+    assert!(!shown.paste_failed);
+}
+
+/// 程序打开了括号粘贴：菜单粘贴和键盘粘贴一样包上括号。
+#[test]
+fn menu_paste_is_bracketed_when_the_program_asks() {
+    let mut h = Harness::new();
+    h.output(b"\x1b[?2004h");
+    h.cache.request_paste(&h.ctx, h.now);
+    h.frame(vec![Event::Paste("hi".into())], Modifiers::NONE, false);
+    assert_eq!(h.rec.take(), b"\x1b[200~hi\x1b[201~");
 }

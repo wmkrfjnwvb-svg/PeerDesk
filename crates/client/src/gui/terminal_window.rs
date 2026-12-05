@@ -796,13 +796,16 @@ impl TerminalWindow {
                     .add_enabled(entry.view.tab().can_type(), egui::Button::new(s.term_paste))
                     .clicked()
                 {
-                    entry.cache.request_paste(ui.ctx());
+                    entry.cache.request_paste(ui.ctx(), Instant::now());
                     ui.close();
                 }
             });
         }
         if shown.copied {
             self.note = Some((s.term_copied.to_owned(), Instant::now()));
+        }
+        if shown.paste_failed {
+            self.note = Some((s.term_paste_empty.to_owned(), Instant::now()));
         }
         if shown.busy {
             ui.ctx().request_repaint();

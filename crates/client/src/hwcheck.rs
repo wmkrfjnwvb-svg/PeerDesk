@@ -92,6 +92,15 @@ fn synthetic() -> Screen {
 }
 
 /// 体检报告的各行。`screen` 是本机屏幕的一帧（`None` 时用合成桌面）。
+/// Linux：VA-API 库（运行时加载）有没有装上；没有时带原因和办法。
+#[cfg(target_os = "linux")]
+fn libs_line(libs: &Result<(), String>) -> String {
+    match libs {
+        Ok(()) => "VA-API 库：libva、libva-drm、libgbm 已加载".into(),
+        Err(why) => format!("VA-API 库：{why}"),
+    }
+}
+
 fn report(screen: Option<Screen>) -> Vec<String> {
     let mut lines = vec![format!(
         "PeerDesk {}（{}），系统 {} {}",
@@ -107,6 +116,7 @@ fn report(screen: Option<Screen>) -> Vec<String> {
     // Linux：有哪些显卡（硬件编码用 Intel、AMD 的 VA-API）
     #[cfg(target_os = "linux")]
     {
+        lines.push(libs_line(&peerdesk_media::hardware_libs()));
         let gpus = peerdesk_media::gpu::list(Path::new("/sys/class/drm"));
         if gpus.is_empty() {
             lines.push("显卡：没有找到（/dev/dri 下没有渲染节点）".into());
@@ -179,6 +189,16 @@ pub fn hw_check(out: &mut dyn Write, logs: &Path) -> u8 {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn library_line_says_why_hardware_is_unavailable() {
+        assert!(libs_line(&Ok(())).contains("已加载"));
+        let text = libs_line(&Err(
+            "未找到 libva.so.2，用软件编码；安装 libva2 libva-drm2 libgbm1 可开启硬件编码".into(),
+        ));
+        assert!(text.starts_with("VA-API 库：未找到 libva.so.2"), "{text}");
+    }
 
     #[test]
     fn halves_and_moves() {

@@ -49,6 +49,9 @@ pub const FAMILY_BOLD: &str = "term-bold";
 /// 光标闪烁的半周期（和 xterm 一样）。
 pub const BLINK: Duration = Duration::from_millis(530);
 
+/// 右键菜单“粘贴”请求最多等多久：事件正常下一帧就到，过了这个时间还没到说明剪贴板里没有文字。
+pub const PASTE_WAIT: Duration = Duration::from_millis(1000);
+
 fn family(bold: bool) -> FontFamily {
     FontFamily::Name(if bold { FAMILY_BOLD } else { FAMILY }.into())
 }
@@ -309,10 +312,31 @@ struct CacheKey {
 }
 
 impl RowCache {
-    /// 右键菜单点了“粘贴”：请系统给剪贴板的内容，下一个粘贴事件当粘贴处理（不管有没有按 Shift）。
-    pub fn request_paste(&mut self, ctx: &egui::Context) {
-        self.paste_requested = true;
+    /// 右键菜单点了“粘贴”：请系统给剪贴板的内容，`PASTE_WAIT` 内到的第一个粘贴事件当粘贴处理
+    /// （不管有没有按 Shift，也不管那时终端有没有焦点：点菜单按钮会把焦点抢走）。
+    ///
+    /// 为什么不在这里直接读剪贴板：eframe 的 `RequestPaste` 走的是和键盘粘贴同一条路
+    /// （Linux 上 X11、Wayland 各有自己的读法，eframe 已经处理），我们不再自己维护一份读剪贴板的代码，
+    /// 测试里也不会碰开发者电脑的剪贴板。代价是事件在下一帧才到，所以请求要带期限。
+    pub fn request_paste(&mut self, ctx: &egui::Context, now: Instant) {
+        self.paste_deadline = Some(now + PASTE_WAIT);
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        // 事件在下一帧才送到：保证有下一帧
+        ctx.request_repaint();
+    }
+
+    /// 还在等菜单请求的粘贴。
+    fn paste_pending(&self) -> bool {
+        self.paste_deadline.is_some()
+    }
+
+    /// 请求过期了就撤销，返回 true（系统没给文字：剪贴板空，或读不出来）。
+    fn expire_paste(&mut self, now: Instant) -> bool {
+        if self.paste_deadline.is_some_and(|d| now >= d) {
+            self.paste_deadline = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -326,7 +350,8 @@ pub struct RowCache {
     wheel: f32,
     focused: bool,
     last_activity: Option<Instant>,
-    paste_requested: bool,
+    /// 右键菜单请求的粘贴，等到这个时刻还没收到就作废（空剪贴板时系统不会送事件）。
+    paste_deadline: Option<Instant>,
     /// 可见行里有字所有字体里都没有（显示成方框）。
     pub missing_glyphs: usize,
     /// 这一帧重排了几行（测试和量帧时间用）。
@@ -351,6 +376,8 @@ pub struct Shown {
     pub focused: bool,
     /// 复制了选中的文字。
     pub copied: bool,
+    /// 右键菜单请求的粘贴没等到文字（剪贴板是空的，或者系统读不出来）：窗口要告诉用户。
+    pub paste_failed: bool,
     /// 还要接着重画（有没解析完的字节、在防抖、在闪烁……）。
     pub busy: bool,
     /// 终端区域的响应（窗口用它挂右键菜单）。
@@ -403,8 +430,14 @@ pub fn show(
     view.layout(size, m.cell_px(), opts.now);
     let id = Id::new(("terminal", view.uid));
     let response = ui.interact(area, id, Sense::click_and_drag());
-    if opts.take_focus || response.clicked() || response.drag_started() {
+    // 菜单请求的粘贴等着：点菜单按钮抢走了焦点，粘贴完要还给终端（光标继续闪、能接着打字）
+    if opts.take_focus || response.clicked() || response.drag_started() || cache.paste_pending() {
         response.request_focus();
+    }
+    if let Some(deadline) = cache.paste_deadline {
+        // 到期时要再画一帧，才能发现没等到
+        ui.ctx()
+            .request_repaint_after(deadline.saturating_duration_since(opts.now));
     }
     let focused = response.has_focus();
     if focused {
@@ -436,6 +469,8 @@ pub fn show(
     handle_input(
         ui, &response, view, cache, &m, origin, focused, opts, &mut shown,
     );
+    // 先处理完这一帧的事件再判断过期：刚好在期限上到的粘贴事件不能丢
+    shown.paste_failed = cache.expire_paste(opts.now);
     let mut clock = Instant::now;
     let parse_start = Instant::now();
     let parsed = view.pump(opts.now, super::feed::FRAME_BUDGET, &mut clock);
@@ -587,19 +622,20 @@ fn handle_input(
                     view.key(Key::X, ctrl());
                 }
             }
-            Event::Paste(text) if focused => {
-                if std::mem::take(&mut cache.paste_requested)
-                    || opts.mac_shortcuts
-                    || frame_mods.shift
-                {
+            Event::Paste(text) => {
+                // 菜单请求的粘贴：不看焦点，用掉请求（一次请求只管一次粘贴）
+                if cache.paste_deadline.take().is_some() {
                     view.paste(&text);
-                } else {
-                    view.key(Key::V, ctrl());
+                } else if focused {
+                    if opts.mac_shortcuts || frame_mods.shift {
+                        view.paste(&text);
+                    } else {
+                        view.key(Key::V, ctrl());
+                    }
                 }
             }
             Event::Copy
             | Event::Cut
-            | Event::Paste(_)
             | Event::Text(_)
             | Event::Key { .. }
             | Event::Ime(_)
