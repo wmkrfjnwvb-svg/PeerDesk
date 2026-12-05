@@ -606,6 +606,50 @@ impl ProbeVerdict {
     }
 }
 
+/// 一帧（或一个探测组）测完的记录：码率控制把它的包和到达报告对账之后产生，不管有没有被用作样本。
+/// 只供会话记录（[`crate::record::Measure`]）观察用，不参与任何决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameMeasure {
+    /// 对账完成的时刻（发送端时钟）。
+    pub at: Time,
+    /// 探测组（`true`）还是画面帧（`false`）。
+    pub probe: bool,
+    /// 帧号或探测组号。
+    pub id: u32,
+    /// 发出的包数。
+    pub sent: u32,
+    /// 到达的包数。
+    pub arrived: u32,
+    /// 报告里没到的包数。
+    pub lost: u32,
+    /// 发出的字节数（每个包含包头）。
+    pub bytes: u64,
+    /// 第一个、最后一个包交给 QUIC 的时刻（发送端时钟）。
+    pub first_send: Option<Time>,
+    /// 见 `first_send`。
+    pub last_send: Option<Time>,
+    /// 第一个、最后一个到达的包的到达时刻（接收端时钟，原样）。
+    pub first_recv: Option<Time>,
+    /// 见 `first_recv`。
+    pub last_recv: Option<Time>,
+    /// 发这一帧时节奏器打算的速率（字节每秒）；探测组为 0。
+    pub pace_bytes_per_s: u64,
+    /// 对账时的路径抖动（微秒）。
+    pub jitter_us: u64,
+    /// 结论。
+    pub verdict: crate::record::MeasureVerdict,
+    /// 样本值（比特每秒）：用上的是样本，没用上的是量到的收包速率。
+    pub sample_bps: u64,
+    /// 被拉长了多少（微秒）。
+    pub stretch_us: u64,
+    /// 处理之前的容量估计（比特每秒）。
+    pub capacity_before_bps: u64,
+    /// 处理之后的容量估计（比特每秒）。
+    pub capacity_after_bps: u64,
+    /// 处理之后的码率（比特每秒）。
+    pub rate_after_bps: u64,
+}
+
 /// 码率估计器：产品只有 [`EstimatorKind::FrameV1`]；以后的 AI 模型也实现它，在同一套端到端测试里和它比较。
 pub trait RateEstimator: Send + std::fmt::Debug {
     /// 名字，用在报告和特征记录里。
@@ -618,6 +662,11 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     fn set_profile(&mut self, profile: Profile);
     /// 取走最近的码率变化说明（诊断日志用：真实会话里码率掉下来、升上去时要知道为什么）。
     fn take_notes(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// 取走最近测完的帧和探测组（会话记录用，只观察）。没有这个概念的估计器返回空。
+    fn take_measures(&mut self) -> Vec<FrameMeasure> {
         Vec::new()
     }
 

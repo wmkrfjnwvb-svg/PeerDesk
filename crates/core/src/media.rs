@@ -587,8 +587,10 @@ pub struct MediaSender {
     key_sent: Option<(u32, Time)>,
     /// 控制端显示画面的区域（见 [`FrameJob::view`]）。
     view: Option<(u16, u16)>,
-    /// 各模块的决定和原因，等会话取走写日志（见 [`Self::take_events`]）。
-    events: Vec<String>,
+    /// 各模块的决定和原因，连同发生的时间，等会话取走写日志和记录（见 [`Self::take_timed_events`]）。
+    events: Vec<(Time, String)>,
+    /// 最近一次交进来的时间：没有自己的 `now` 的地方记决定时用（会话循环每一拍都会更新它）。
+    clock: Time,
     /// 用到达报告（双方都支持、估计器要它）。
     reports: bool,
     /// 静止时探测（见 [`Self::set_idle_probe`]）：下一次探测的时刻、到下一次的间隔、等结果的那一组。
@@ -667,6 +669,7 @@ impl MediaSender {
             key_sent: None,
             view: None,
             events: Vec::new(),
+            clock: Time::ZERO,
             reports: false,
             idle_probe: false,
             next_probe: None,
@@ -711,6 +714,7 @@ impl MediaSender {
 
     /// 一个数据报交给了网络（`seq` 是数据报头里的序号）。到达报告据此对账。
     pub fn on_packet_sent(&mut self, now: Time, seq: u32, out: &Outgoing) {
+        self.touch(now);
         // 发出的画面和重传都从“应用受限”的预算桶里扣
         let size = u64::try_from(out.body.len().saturating_add(HEADER_LEN)).unwrap_or(u64::MAX);
         // （探测包不算：它不是应用要发的量，算进去的话一组探测就把“应用受限”顶掉、接着的一轮被中止）
@@ -766,12 +770,14 @@ impl MediaSender {
 
     /// 定时调用（约 25 ms）：网络控制器的定时任务（应用受限的预算、定期探测）。
     pub fn on_tick(&mut self, now: Time) {
+        self.touch(now);
         // 没有包发时预算桶照常累积
         self.alr.set_estimate(self.rate.rate_bps());
         self.alr.on_tick(now);
         let started = *self.started.get_or_insert(now);
         // 估计器按时间结算探测组（最后一份报告可能比结算时刻早到），结果先交回，再看起步探测要不要结束
         self.rate.on_tick(now);
+        self.drain_notes(now);
         self.take_probe_results(now);
         if self.start_probe.is_some_and(|p| p.started.is_none())
             && now.since(started) >= START_PROBE_WAIT_MAX_US
@@ -1006,6 +1012,7 @@ impl MediaSender {
         }
         let from = self.rate.rate_bps();
         self.rate.on_start_probe(now, p.best_bps);
+        self.drain_notes(now);
         self.event(format!(
             "起步探测 {took} ms：链路容量至少 {} kbps，码率 {} → {} kbps",
             p.best_bps / 1000,
@@ -1113,6 +1120,7 @@ impl MediaSender {
     /// 上一帧还没发完。到了该编的时间、却被在途上限或节奏器拦下时，记一次“网络受限”（见 [`SendLimit`]）：
     /// 发送端有东西要发、是网络不让发，这时不能算应用受限。会话循环每一拍调用一次。
     pub fn frame_gate(&mut self, now: Time, wanted: bool, pacer_busy: bool) -> bool {
+        self.touch(now);
         if !wanted || !self.due(now) {
             return false;
         }
@@ -1165,6 +1173,7 @@ impl MediaSender {
     /// 采集到的画面变了（编码器在别的线程时由会话循环调用；[`Self::on_frame`] 自己会调）。
     /// 用来判断画面是不是停下了（见 [`crate::scale`]）。
     pub fn screen_changed(&mut self, now: Time) {
+        self.touch(now);
         self.scale.on_change(now);
     }
 
@@ -1326,6 +1335,7 @@ impl MediaSender {
 
     /// 开始一帧：判定超时丢失，分配帧号和字节预算，带上要交给编码器的通知。
     pub fn start_frame(&mut self, now: Time, rtt_us: u64) -> FrameJob {
+        self.touch(now);
         self.rtt_us = rtt_us;
         self.governor.on_start(now);
         self.expire_unacked(now);
@@ -1427,6 +1437,7 @@ impl MediaSender {
     /// 时限里加上这一帧按接收端实际收的速度传完要多久：
     /// 窄带宽上一个大关键帧要传一两秒，按固定时限判丢会重发新的关键帧，越堵越多，画面始终出不来。
     pub fn expire_unacked(&mut self, now: Time) {
+        self.touch(now);
         let rtt_us = self.rtt_us;
         let ack_timeout = self
             .cfg
@@ -1458,6 +1469,7 @@ impl MediaSender {
         encoded: Option<EncodedFrame>,
         refine: bool,
     ) -> Result<Vec<Outgoing>, Error> {
+        self.touch(now);
         self.refine = refine;
         let encode_us = std::mem::take(&mut self.encode_us);
         let Some(encoded) = encoded else {
@@ -1571,6 +1583,7 @@ impl MediaSender {
 
     /// 收到一个反馈数据报。返回要重传的分片。
     pub fn on_feedback_datagram(&mut self, now: Time, buf: &[u8]) -> Result<Vec<Outgoing>, Error> {
+        self.touch(now);
         let (feedback, ext, nacks, report) = if self.reports {
             let (f, n, r) = decode_feedback_v2(buf)?;
             (f, Extension::default(), n, r)
@@ -1585,6 +1598,7 @@ impl MediaSender {
         if let Some(report) = report {
             let results = self.history.resolve(&report);
             self.rate.on_report(now, &results, self.rtt_us);
+            self.drain_notes(now);
             if let Some(bound) = self.rate.take_frame_bound() {
                 self.on_frame_bound(now, bound);
             }
@@ -1692,10 +1706,23 @@ impl MediaSender {
         Ok(out)
     }
 
-    /// 记一条决定（最多攒 64 条，会话每秒取走）。
+    /// 记一条决定（最多攒 64 条，会话每秒取走），时间是最近一次交进来的时间（见 `clock`）。
     fn event(&mut self, text: String) {
         if self.events.len() < 64 {
-            self.events.push(text);
+            self.events.push((self.clock, text));
+        }
+    }
+
+    /// 记下现在的时间：之后没有自己的 `now` 的地方记决定时用。时间不倒退。
+    fn touch(&mut self, now: Time) {
+        self.clock = self.clock.max(now);
+    }
+
+    /// 把估计器刚产生的说明（容量升降的原因）连同产生的时间 `now` 收进决定表：每次调用估计器之后立刻取，
+    /// 时间才是它发生的时刻，不是会话每秒取走的时刻。
+    fn drain_notes(&mut self, now: Time) {
+        for note in self.rate.take_notes() {
+            self.events.push((now, note));
         }
     }
 
@@ -1715,9 +1742,23 @@ impl MediaSender {
 
     /// 取走这段时间里各个模块的决定和原因（码率、帧率、编码分辨率、网络画像），诊断日志用。
     pub fn take_events(&mut self) -> Vec<String> {
-        let mut out = std::mem::take(&mut self.events);
-        out.extend(self.rate.take_notes());
-        out
+        self.take_timed_events()
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    /// 同 [`Self::take_events`]，每条带发生的时间（发送端时钟），按发生的先后。会话记录用。
+    pub fn take_timed_events(&mut self) -> Vec<(Time, String)> {
+        // 估计器里还没被取走的说明（没有经过上面的几个调用点产生的），按最近的时间算
+        let now = self.clock;
+        self.drain_notes(now);
+        std::mem::take(&mut self.events)
+    }
+
+    /// 取走最近测完的帧和探测组（码率控制的每次测量，会话记录用，见 [`crate::estimator::FrameMeasure`]）。
+    pub fn take_measures(&mut self) -> Vec<crate::estimator::FrameMeasure> {
+        self.rate.take_measures()
     }
 
     /// 带宽估计器的名字。
@@ -1862,6 +1903,7 @@ impl MediaSender {
 
     /// 接收端的反馈（没有扩展测量时用）。
     pub fn on_feedback(&mut self, now: Time, feedback: &Feedback) {
+        self.touch(now);
         self.observe(now, feedback, Extension::default());
     }
 
@@ -2683,6 +2725,54 @@ mod tests {
         let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         tx.set_start_probe(false);
         assert!(!tx.start_probing());
+    }
+
+    /// 决定带着发生的时间（不是会话取走的时间）；估计器的说明在调用估计器之后立刻取、用调用的时间；
+    /// 文字日志用的 `take_events` 内容不变。
+    #[test]
+    fn decisions_and_estimator_notes_carry_the_time_they_happened() {
+        let screen = Screen::new(64, 64, 1);
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_start_probe(true);
+        tx.on_frame(Time(0), &screen, true, 10_000).unwrap();
+        let start = tx.rate_bps();
+        tx.on_tick(Time(0));
+        tx.on_frame_bound(Time(10_000), start * 2);
+        tx.observe(
+            Time(60_000),
+            &Feedback::default(),
+            Extension {
+                train_bytes_per_s: 1_250_000,
+                ..Extension::default()
+            },
+        );
+        let end = 10_000 + START_PROBE_MAX_US;
+        tx.on_tick(Time(end));
+        // 取的时候已经是很久以后：时间还是当时的
+        tx.on_tick(Time(end + 5_000_000));
+        let timed = tx.take_timed_events();
+        let find = |needle: &str| {
+            timed
+                .iter()
+                .find(|(_, text)| text.contains(needle))
+                .map(|(at, _)| at.micros())
+        };
+        assert_eq!(find("起步探测 "), Some(end), "{timed:?}");
+        assert_eq!(
+            find("容量 "),
+            Some(end),
+            "估计器的说明记在调用它的时刻：{timed:?}"
+        );
+        assert!(
+            timed.windows(2).all(|w| w[0].0 <= w[1].0),
+            "按发生的先后：{timed:?}"
+        );
+        // 同样的内容，文字日志的取法照旧
+        let mut again = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        again.set_view(Some((640, 480)));
+        assert_eq!(again.take_events().len(), 1);
+        assert!(again.take_timed_events().is_empty(), "取走就清空");
+        assert!(tx.take_measures().is_empty());
     }
 
     #[test]

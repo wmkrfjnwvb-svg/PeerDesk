@@ -22,7 +22,8 @@ use std::collections::BTreeMap;
 
 use crate::adaptive::Profile;
 use crate::cc::report::{PacketKind, PacketResult, SentPacket};
-use crate::estimator::RateEstimator;
+use crate::estimator::{FrameMeasure, RateEstimator};
+use crate::record::{MeasureVerdict, UnusedWhy};
 use crate::time::Time;
 
 /// 小于这么多字节的帧不算测量（照 NDTC：一个包的帧没有跨度；太小的跨度全是抖动）。窄带上一帧只有一两 KB，
@@ -84,6 +85,8 @@ pub const UTIL_PERMILLE: u64 = 700;
 pub const PROBE_SETTLE_US: u64 = 30_000;
 /// 一帧的记录保留多久（微秒）：报告丢了也不会一直留着。
 const KEEP_US: u64 = 3_000_000;
+/// 等会话取走的测量记录最多攒这么多条（会话每次处理完反馈就取，不记录的场合没人取，不能无限长）。
+const MEASURES_MAX: usize = 2_048;
 
 /// 一帧发出和到达的记录。
 #[derive(Debug, Clone, Copy, Default)]
@@ -106,13 +109,16 @@ struct Span {
     /// 发这一帧时节奏器打算按多快发（字节每秒）：节奏器每 2 ms 发一批，帧的包在一批里发完时量不出发送跨度，
     /// 用它代替“发送速率”。探测组是 `u64::MAX`（探测串跨很多批，量得出来）。
     pace: u64,
+    /// 发出的字节数（每个包含包头）：只给测量记录用，不参与任何决定。
+    sent_bytes: u64,
 }
 
 impl Span {
-    fn sent_at(&mut self, now: Time, pace: u64) {
+    fn sent_at(&mut self, now: Time, pace: u64, size: u32) {
         if self.sent == 0 {
             self.pace = pace;
         }
+        self.sent_bytes = self.sent_bytes.saturating_add(u64::from(size));
         self.sent = self.sent.saturating_add(1);
         self.first_send.get_or_insert(now);
         self.last_send = Some(now);
@@ -192,6 +198,8 @@ pub struct FrameCc {
     jitter_samples: u64,
     rng: u64,
     notes: Vec<String>,
+    /// 测完的帧和探测组，等会话取走写进记录（见 [`RateEstimator::take_measures`]）；只观察，不影响任何决定。
+    measures: Vec<FrameMeasure>,
 }
 
 impl FrameCc {
@@ -216,6 +224,7 @@ impl FrameCc {
             jitter_samples: 0,
             rng: 0x9E37_79B9_7F4A_7C15,
             notes: Vec::new(),
+            measures: Vec::new(),
         }
     }
 
@@ -321,22 +330,113 @@ impl FrameCc {
     ///   130–200 kbps 的 ms-02683 上队列溢出的帧全被跳过，估计降不下来（码率中位 198 → 342 kbps，排队丢包每场 27 → 77）；
     ///   假丢包是量尺的毛病（真实链路按顺序交付，见 `sim::Link::cellular`），修了量尺；
     /// - 介于两者之间：抖动把跨度拉长了一点，说明不了什么，不算。
-    fn measure(&self, span: &Span) -> Option<Sample> {
-        let (send, recv, rate, sent_rate) = Self::rates(span)?;
+    ///
+    /// 没用上时带上原因（给测量记录）；判断本身和原来只返回 `Option` 时逐条相同。
+    fn classify(&self, span: &Span) -> Result<Sample, UnusedWhy> {
+        let Some((send, recv, rate, sent_rate)) = Self::rates(span) else {
+            return Err(Self::why_unrated(span));
+        };
         let estimate = self.capacity_bps / 8;
         if rate > estimate {
             if span.arrived < MIN_ARRIVED_TO_RAISE {
-                return None;
+                return Err(UnusedWhy::TooFew);
             }
-            Some(Sample::AtLeast(rate.min(sent_rate)))
+            Ok(Sample::AtLeast(rate.min(sent_rate)))
         } else if recv >= MIN_SPAN_US
             && recv.saturating_sub(send) >= self.jitter_us.saturating_mul(JITTER_TIMES)
             && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
             && sent_rate >= estimate
         {
-            Some(Sample::Capacity(rate, recv.saturating_sub(send)))
+            Ok(Sample::Capacity(rate, recv.saturating_sub(send)))
+        } else if rate.saturating_mul(1000) >= estimate.saturating_mul(DROP_PERMILLE) {
+            Err(UnusedWhy::Band)
+        } else if recv < MIN_SPAN_US {
+            Err(UnusedWhy::ShortSpan)
+        } else if recv.saturating_sub(send) < self.jitter_us.saturating_mul(JITTER_TIMES) {
+            Err(UnusedWhy::Jitter)
         } else {
-            None
+            Err(UnusedWhy::SentSlow)
+        }
+    }
+
+    /// [`Self::rates`] 算不出来的原因：包太少或字节太少，还是量不出（没有包到、只到一个、到达时刻都相同）。
+    fn why_unrated(span: &Span) -> UnusedWhy {
+        let length = span.received.saturating_add(span.first_size);
+        if span.sent < 2 {
+            UnusedWhy::TooSmall
+        } else if span.last_recv.is_none() {
+            UnusedWhy::NotMeasurable
+        } else if length < MIN_LENGTH {
+            UnusedWhy::TooSmall
+        } else {
+            UnusedWhy::NotMeasurable
+        }
+    }
+
+    /// 一帧或一个探测组的测量记录（只观察）：`cap_before` 是处理之前的容量估计，`jitter_us` 是对账时的路径抖动。
+    fn note_measure(
+        &mut self,
+        now: Time,
+        probe: bool,
+        id: u32,
+        span: &Span,
+        outcome: (MeasureVerdict, u64, u64),
+        before: (u64, u64),
+    ) {
+        if self.measures.len() >= MEASURES_MAX {
+            return;
+        }
+        let (verdict, sample_bps, stretch_us) = outcome;
+        let (capacity_before_bps, jitter_us) = before;
+        self.measures.push(FrameMeasure {
+            at: now,
+            probe,
+            id,
+            sent: span.sent,
+            arrived: span.arrived,
+            lost: span.lost,
+            bytes: span.sent_bytes,
+            first_send: span.first_send,
+            last_send: span.last_send,
+            first_recv: span.first_recv,
+            last_recv: span.last_recv,
+            pace_bytes_per_s: if probe { 0 } else { span.pace },
+            jitter_us,
+            verdict,
+            sample_bps,
+            stretch_us,
+            capacity_before_bps,
+            capacity_after_bps: self.capacity_bps,
+            rate_after_bps: self.rate_bps(),
+        });
+    }
+
+    /// 一帧或一个探测组的记录放得太久、报告一直没凑齐，被丢掉：也记一条，别让它凭空消失。
+    fn note_expired(&mut self, now: Time, probe: bool, id: u32, span: &Span) {
+        let before = (self.capacity_bps, self.jitter_us);
+        let outcome = (MeasureVerdict::Unused(UnusedWhy::Expired), 0, 0);
+        self.note_measure(now, probe, id, span, outcome, before);
+    }
+
+    /// 测量结果换成记录里的（结论，样本值 bps，拉长微秒）：没用上的样本值是量到的收包速率，量不出为 0。
+    fn outcome_of(
+        result: Result<Sample, UnusedWhy>,
+        span: &Span,
+        probe: bool,
+    ) -> (MeasureVerdict, u64, u64) {
+        match result {
+            Ok(Sample::AtLeast(b)) if probe => (MeasureVerdict::Probed, b.saturating_mul(8), 0),
+            Ok(Sample::AtLeast(b)) => (MeasureVerdict::AtLeast, b.saturating_mul(8), 0),
+            Ok(Sample::Probed(b)) => (MeasureVerdict::Probed, b.saturating_mul(8), 0),
+            Ok(Sample::Capacity(b, stretch)) => {
+                (MeasureVerdict::Capacity, b.saturating_mul(8), stretch)
+            }
+            Err(why) => {
+                let (rate, stretch) = Self::rates(span).map_or((0, 0), |(send, recv, rate, _)| {
+                    (rate, recv.saturating_sub(send))
+                });
+                (MeasureVerdict::Unused(why), rate.saturating_mul(8), stretch)
+            }
         }
     }
 
@@ -387,12 +487,16 @@ impl FrameCc {
                             .push((id, span.received.saturating_mul(8_000_000) / recv));
                     }
                 }
+                let before = (self.capacity_bps, self.jitter_us);
                 // 探测串量得准：收得比估计快时直接推上去（不受一次 1.5 倍的限制）
-                match self.measure(&span) {
-                    Some(Sample::AtLeast(b)) => self.on_sample(Sample::Probed(b)),
-                    Some(other) => self.on_sample(other),
-                    None => {}
+                let result = self.classify(&span);
+                match result {
+                    Ok(Sample::AtLeast(b)) => self.on_sample(Sample::Probed(b)),
+                    Ok(other) => self.on_sample(other),
+                    Err(_) => {}
                 }
+                let outcome = Self::outcome_of(result, &span, true);
+                self.note_measure(now, true, id, &span, outcome, before);
             }
         }
     }
@@ -430,10 +534,15 @@ impl RateEstimator for FrameCc {
 
     fn on_sent(&mut self, now: Time, packet: &SentPacket) {
         if let PacketKind::Probe(id) = packet.kind {
-            self.probes.entry(id).or_default().sent_at(now, u64::MAX);
+            self.probes
+                .entry(id)
+                .or_default()
+                .sent_at(now, u64::MAX, packet.size);
             while let Some((&old, s)) = self.probes.first_key_value() {
                 if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
-                    self.probes.remove(&old);
+                    if let Some(span) = self.probes.remove(&old) {
+                        self.note_expired(now, true, old, &span);
+                    }
                 } else {
                     break;
                 }
@@ -454,11 +563,16 @@ impl RateEstimator for FrameCc {
             }
         }
         let pace = self.capacity_bps.saturating_mul(self.pace_permille) / 8_000;
-        self.frames.entry(frame).or_default().sent_at(now, pace);
+        self.frames
+            .entry(frame)
+            .or_default()
+            .sent_at(now, pace, packet.size);
         // 太旧的记录丢掉（报告丢了的那几帧）
         while let Some((&old, s)) = self.frames.first_key_value() {
             if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
-                self.frames.remove(&old);
+                if let Some(span) = self.frames.remove(&old) {
+                    self.note_expired(now, false, old, &span);
+                }
             } else {
                 break;
             }
@@ -494,24 +608,32 @@ impl RateEstimator for FrameCc {
             .filter(|(&frame, s)| s.resolved >= s.sent && newest.is_some_and(|n| n > frame))
             .map(|(&frame, _)| frame)
             .collect();
-        let spans: Vec<Span> = done
+        let spans: Vec<(u32, Span)> = done
             .into_iter()
-            .filter_map(|frame| self.frames.remove(&frame))
+            .filter_map(|frame| self.frames.remove(&frame).map(|span| (frame, span)))
             .collect();
         self.finish_probes(now);
-        for span in spans {
+        for (frame, span) in spans {
             if let Some(bound) = Self::bound(&span) {
                 self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
             }
-            if let Some(sample) = self.measure(&span) {
+            let before = (self.capacity_bps, self.jitter_us);
+            let result = self.classify(&span);
+            if let Ok(sample) = result {
                 self.on_sample(sample);
             }
+            let outcome = Self::outcome_of(result, &span, false);
+            self.note_measure(now, false, frame, &span, outcome, before);
             self.track_jitter(&span);
         }
     }
 
     fn take_probe_result(&mut self) -> Option<(u32, u64)> {
         self.probe_results.pop()
+    }
+
+    fn take_measures(&mut self) -> Vec<FrameMeasure> {
+        std::mem::take(&mut self.measures)
     }
 
     fn on_tick(&mut self, now: Time) {
@@ -905,5 +1027,205 @@ mod tests {
         assert!(c.state_line().is_some_and(|l| l.contains("30000")));
         assert_eq!(c.rate_bps(), 21_000_000, "码率按容量的 70%");
         assert_eq!(c.name(), "frame-v1");
+    }
+    fn measures_of(c: &mut FrameCc, probe: bool) -> Vec<FrameMeasure> {
+        c.take_measures()
+            .into_iter()
+            .filter(|m| m.probe == probe)
+            .collect()
+    }
+
+    /// 每个测完的帧都有一条测量记录，没被用上的（太小、中间带）也有，原因写明；值和估计器自己的判断一致。
+    #[test]
+    fn every_resolved_frame_leaves_a_measure_with_its_verdict() {
+        let mut c = cc();
+        // 1200 字节每 480 µs，收得一样快：下界样本，2 → 3 Mbps
+        frame(&mut c, 1, 20, 480, 480, None);
+        // 只有两个包：包太少，不动估计
+        frame(&mut c, 2, 2, 480, 480, None);
+        let m = measures_of(&mut c, false);
+        // 下一帧（帧号 +1000）没有被报告，不在里面
+        assert_eq!(m.iter().map(|m| m.id).collect::<Vec<_>>(), vec![1, 2]);
+        let first = m[0];
+        assert_eq!(first.verdict, MeasureVerdict::AtLeast);
+        assert_eq!((first.sent, first.arrived, first.lost), (20, 20, 0));
+        assert_eq!(first.bytes, 20 * 1200);
+        assert_eq!(first.first_send, Some(Time(1_000_000)));
+        assert_eq!(first.last_send, Some(Time(1_000_000 + 19 * 480)));
+        assert_eq!(first.first_recv, Some(Time(1_005_000)));
+        assert_eq!(first.last_recv, Some(Time(1_005_000 + 19 * 480)));
+        assert_eq!(first.sample_bps, 20_000_000, "收得和发得一样快：20 Mbps");
+        assert_eq!(first.at, Time(1_600_000));
+        assert_eq!(
+            (
+                first.capacity_before_bps,
+                first.capacity_after_bps,
+                first.rate_after_bps
+            ),
+            (2_000_000, 3_000_000, 2_100_000)
+        );
+        assert_eq!(
+            first.pace_bytes_per_s,
+            2_000_000 * PACE_PERMILLE.1 / 1000 / 8
+        );
+        // 两个包的帧：没被用上（包太少），样本值是量到的收包速率
+        assert_eq!(m[1].verdict, MeasureVerdict::Unused(UnusedWhy::TooFew));
+        assert_eq!(m[1].capacity_before_bps, m[1].capacity_after_bps);
+        assert!(c.take_measures().is_empty(), "取走就清空");
+    }
+
+    #[test]
+    fn unused_frames_say_why() {
+        let why =
+            |c: &mut FrameCc, id: u32| match measures_of(c, false).into_iter().find(|m| m.id == id)
+            {
+                Some(m) => m.verdict,
+                None => panic!("帧 {id} 没有测量记录"),
+            };
+        // 拉长：容量样本
+        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
+        frame(&mut c, 1, 20, 20, 960, None);
+        assert_eq!(why(&mut c, 1), MeasureVerdict::Capacity);
+        // 比估计快，但只有两个包
+        let mut c = cc();
+        frame(&mut c, 2, 2, 480, 480, None);
+        assert_eq!(why(&mut c, 2), MeasureVerdict::Unused(UnusedWhy::TooFew));
+        let mut c = cc();
+        frame(&mut c, 3, 3, 30, 480, None);
+        // 3 个包 1200 字节 = 3600 ≥ MIN_LENGTH，收速 2.5 MB/s > 估计 0.25 MB/s，三个包够：下界
+        assert_eq!(why(&mut c, 3), MeasureVerdict::AtLeast);
+        // 收速介于之间：中间带
+        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
+        frame(&mut c, 4, 20, 20, 600, None);
+        assert_eq!(why(&mut c, 4), MeasureVerdict::Unused(UnusedWhy::Band));
+        // 收包跨度太短、速度又低：一批挤在一起的包
+        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
+        frame(&mut c, 5, 4, 5, 1_000, None);
+        assert_eq!(why(&mut c, 5), MeasureVerdict::Unused(UnusedWhy::ShortSpan));
+        // 一个都没到：量不出
+        let mut c = cc();
+        let t0 = 7_000_000;
+        let sent: Vec<SentPacket> = (0..5)
+            .map(|i| SentPacket {
+                seq: i,
+                send_time: Time(t0 + u64::from(i) * 100),
+                size: 1200,
+                kind: PacketKind::Media,
+                frame: Some(7),
+            })
+            .collect();
+        for p in &sent {
+            c.on_sent(p.send_time, p);
+        }
+        let next = SentPacket {
+            seq: 100,
+            send_time: Time(t0 + 40_000),
+            size: 1200,
+            kind: PacketKind::Media,
+            frame: Some(8),
+        };
+        c.on_sent(next.send_time, &next);
+        let results: Vec<PacketResult> = sent
+            .iter()
+            .map(|&sent| PacketResult {
+                sent,
+                recv_time: None,
+            })
+            .collect();
+        c.on_report(Time(t0 + 80_000), &results, 20_000);
+        let m = measures_of(&mut c, false);
+        assert_eq!(m.len(), 1);
+        assert_eq!(
+            m[0].verdict,
+            MeasureVerdict::Unused(UnusedWhy::NotMeasurable)
+        );
+        assert_eq!((m[0].arrived, m[0].lost, m[0].first_recv), (0, 5, None));
+        assert_eq!(m[0].sample_bps, 0);
+    }
+
+    /// 抖动解释得了的拉长：和 `a_frame_stretched_only_by_jitter_does_not_lower_the_estimate` 同一个场景，
+    /// 记录里写“抖动拉长”，抖动值是对账时的（这一帧自己还没计入）。
+    #[test]
+    fn a_jitter_stretched_frame_is_recorded_as_such() {
+        let mut c = FrameCc::new(Profile::STABLE, 8_000_000, 100_000, 200_000_000);
+        for id in 1..=60 {
+            let delay = if id % 2 == 0 { 25_000 } else { 5_000 };
+            delayed_frame(&mut c, id, 5, 1_200, 1_200, None, delay);
+        }
+        c.take_measures();
+        delayed_frame(&mut c, 61, 5, 150, 3_000, None, 5_000);
+        let m = measures_of(&mut c, false);
+        let last = m.iter().find(|m| m.id == 61).copied();
+        let last = last.unwrap_or_else(|| panic!("没有帧 61 的记录"));
+        assert_eq!(last.verdict, MeasureVerdict::Unused(UnusedWhy::Jitter));
+        assert!(last.jitter_us > 19_000, "{}", last.jitter_us);
+        assert_eq!(last.stretch_us, 12_000 - 600);
+        assert_eq!(last.capacity_before_bps, last.capacity_after_bps);
+    }
+
+    #[test]
+    fn a_probe_train_and_an_expired_frame_leave_measures_too() {
+        let mut c = cc();
+        let mut results = Vec::new();
+        for i in 0..20u32 {
+            let sent = SentPacket {
+                seq: 50_000 + i,
+                send_time: Time(u64::from(i) * 20),
+                size: 1200,
+                kind: PacketKind::Probe(7),
+                frame: None,
+            };
+            c.on_sent(sent.send_time, &sent);
+            results.push(PacketResult {
+                sent,
+                recv_time: Some(Time(5_000 + u64::from(i) * 480)),
+            });
+        }
+        c.on_report(Time(100_000), &results, 20_000);
+        let m = measures_of(&mut c, true);
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].id, m[0].verdict), (7, MeasureVerdict::Probed));
+        assert_eq!(m[0].pace_bytes_per_s, 0);
+        assert_eq!(m[0].sample_bps, 20_000_000);
+        assert_eq!(m[0].capacity_after_bps, 20_000_000);
+        // 一帧发出后报告一直没来：过了保留时间被丢掉，也留一条“过期”
+        let lonely = SentPacket {
+            seq: 1,
+            send_time: Time(10_000_000),
+            size: 1200,
+            kind: PacketKind::Media,
+            frame: Some(40),
+        };
+        c.on_sent(lonely.send_time, &lonely);
+        let later = SentPacket {
+            seq: 2,
+            send_time: Time(10_000_000 + KEEP_US + 1),
+            size: 1200,
+            kind: PacketKind::Media,
+            frame: Some(41),
+        };
+        c.on_sent(later.send_time, &later);
+        let m = measures_of(&mut c, false);
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].id, m[0].sent, m[0].bytes), (40, 1, 1200));
+        assert_eq!(m[0].verdict, MeasureVerdict::Unused(UnusedWhy::Expired));
+        assert_eq!(m[0].at, later.send_time);
+    }
+
+    #[test]
+    fn unread_measures_do_not_grow_without_bound() {
+        let mut c = cc();
+        for id in 0..u32::try_from(MEASURES_MAX + 100).unwrap() {
+            let t = u64::from(id) * 4_000_000;
+            let p = SentPacket {
+                seq: id,
+                send_time: Time(t),
+                size: 100,
+                kind: PacketKind::Media,
+                frame: Some(id),
+            };
+            c.on_sent(p.send_time, &p);
+        }
+        assert_eq!(c.take_measures().len(), MEASURES_MAX);
     }
 }
