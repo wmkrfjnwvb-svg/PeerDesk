@@ -27,10 +27,12 @@ pub mod fitted_v2;
 /// Linux 的显卡和 VA-API 能力（检测和给用户的说明）。
 #[cfg(target_os = "linux")]
 pub mod gpu;
+pub mod gpu_quirks;
 pub mod qp;
 pub mod slice_qp;
 #[cfg(feature = "soft")]
 pub mod soft;
+pub mod sps;
 pub mod stall;
 #[cfg(any(windows, test))]
 mod texture_gate;
