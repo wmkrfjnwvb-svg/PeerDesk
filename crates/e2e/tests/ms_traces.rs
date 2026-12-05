@@ -10,10 +10,12 @@
 )]
 
 use peerdesk_core::adaptive::Profile;
+use peerdesk_core::record::Recording;
 use peerdesk_core::sim::Link;
+use peerdesk_e2e::pdsr_join::sim_frames_csv;
 use peerdesk_e2e::{
-    run, Action, ContentPolicy, EstimatorKind, FeatureRow, NetworkPlan, Outcome, Phase, ProbeStats,
-    Scenario, StateShare,
+    run, run_recorded, Action, ContentPolicy, EstimatorKind, FeatureRow, NetworkPlan, Outcome,
+    Phase, ProbeStats, Scenario, StateShare,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -137,15 +139,42 @@ struct Sample {
 }
 
 fn one(name: &str, csv: &str, seed: u64) -> Sample {
-    let o = run(&Scenario {
+    let scenario = Scenario {
         network: NetworkPlan::Layout1(network(csv)),
         profile: Profile::WIRELESS,
         estimator: EstimatorKind::PRODUCT,
         start_bps: ContentPolicy::OFFICE.start_bps,
         seed,
         ..Scenario::new(name, workload())
-    })
-    .unwrap();
+    };
+    // 逐帧核对用（`scripts/freeze-leadup.py`）：`PEERDESK_FRAMES_DIR` 设了就同时录下被控端的会话记录，每次运行写
+    // 逐帧表（`名字-种子.frames.csv`，和 `pdsr_report --frames` 同列）和冻结事件（`名字-种子.events.txt`，
+    // 要同时设 `PEERDESK_EVENTS`）。配上 `PEERDESK_FEATURES_DIR` 的特征表（真实带宽、真实排队）一起看。
+    let o = if let Some(dir) = std::env::var_os("PEERDESK_FRAMES_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (o, bytes) = run_recorded(&scenario).unwrap();
+        let recording = Recording::parse(&bytes).unwrap();
+        std::fs::write(
+            dir.join(format!("{name}-{seed}.frames.csv")),
+            sim_frames_csv(&recording),
+        )
+        .unwrap();
+        let freezes: Vec<&str> = o
+            .trace
+            .iter()
+            .filter(|l| l.contains("冻结："))
+            .map(String::as_str)
+            .collect();
+        std::fs::write(
+            dir.join(format!("{name}-{seed}.events.txt")),
+            freezes.join("\n"),
+        )
+        .unwrap();
+        o
+    } else {
+        run(&scenario).unwrap()
+    };
     if std::env::var_os("PEERDESK_SAVE").is_some() {
         peerdesk_e2e::report::save(std::path::Path::new("../../target/e2e-ms"), &o).unwrap();
     }
