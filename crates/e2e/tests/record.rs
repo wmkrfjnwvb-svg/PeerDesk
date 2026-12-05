@@ -178,6 +178,31 @@ fn the_recording_reads_back_and_matches_what_happened() {
         assert_eq!(rec.meta.estimator, Some(o.estimator.to_owned()));
         assert_eq!(rec.meta.fps, Some(s.fps));
 
+        // 逐帧表（和 `pdsr_report --frames` 同列，给 scripts/frame-dispersion.py）：一帧一行，到达不早于发出
+        let table = peerdesk_e2e::pdsr_join::sim_frames_csv(&rec);
+        let mut lines = table.lines();
+        let columns = lines.next().unwrap().split(',').count();
+        assert_eq!(columns, 21);
+        let mut rows = 0;
+        let mut arrived = 0;
+        for line in lines {
+            let cells: Vec<&str> = line.split(',').collect();
+            assert_eq!(cells.len(), columns, "{line}");
+            rows += 1;
+            let cell = |i: usize| cells[i].parse::<i64>().ok();
+            if let (Some(sent), Some(first), Some(last)) = (cell(10), cell(12), cell(13)) {
+                assert!(sent <= first && first <= last, "{}：{line}", s.name);
+                arrived += 1;
+            }
+        }
+        // 只有发出去的帧有一行（没编、没发的帧记录不进表）
+        assert!(rows > 0 && rows <= rec.frames().count(), "{}", s.name);
+        assert!(
+            arrived * 2 > rows,
+            "{}：{arrived}/{rows} 帧有到达时刻",
+            s.name
+        );
+
         // 结束记录：正常结束，时长等于场景时长
         let end = rec.end().unwrap();
         assert_eq!(end.reason, EndReason::Normal);

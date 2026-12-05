@@ -1008,6 +1008,7 @@ fn full_config() -> DirConfig {
             batch_us: 4_000,
         },
         loss_before_bottleneck: false,
+        gate: None,
     }
 }
 
