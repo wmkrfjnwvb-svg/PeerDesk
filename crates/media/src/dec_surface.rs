@@ -196,10 +196,11 @@ pub const fn is_busy_hresult(hresult: i32) -> bool {
     hresult == 0x8000_000Au32.cast_signed() || hresult == 0x8876_021Cu32.cast_signed()
 }
 
-/// `PEERDESK_D3D11_DECODE` 的值：只有 `1` 打开我们自己的 D3D11 解码器（步骤 3 的试验开关，默认走系统解码器）。
+/// `PEERDESK_D3D11_DECODE` 的值：默认用我们自己的 D3D11 解码器，只有 `0` 关掉、改回系统解码器。
+/// 预览版默认打开，让产品负责人在 NVIDIA、AMD 机器上实测；打不开或出错时降级链会自己换回系统解码器。
 #[must_use]
 pub fn d3d11_decode_enabled(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
+    value.map(str::trim) != Some("0")
 }
 
 /// 同一个解码器连续这么多帧没解成（`Transient`）就算显卡有问题，换解码器。
@@ -478,11 +479,11 @@ mod tests {
     #[test]
     fn d3d11_switch_is_off_unless_one() {
         assert!(d3d11_decode_enabled(Some("1")));
-        assert!(d3d11_decode_enabled(Some(" 1 ")));
-        assert!(!d3d11_decode_enabled(None));
-        assert!(!d3d11_decode_enabled(Some("")));
+        assert!(d3d11_decode_enabled(None));
+        assert!(d3d11_decode_enabled(Some("")));
+        assert!(d3d11_decode_enabled(Some("true")));
         assert!(!d3d11_decode_enabled(Some("0")));
-        assert!(!d3d11_decode_enabled(Some("true")));
+        assert!(!d3d11_decode_enabled(Some(" 0 ")));
     }
 
     #[cfg(any(windows, target_os = "linux"))]

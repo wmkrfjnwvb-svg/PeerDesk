@@ -410,7 +410,7 @@ pub fn open_system_hardware_decoder() -> Result<Box<dyn HardwareDecoder>, String
     }
     #[cfg(windows)]
     {
-        // 试验中：我们自己的 D3D11 解码器（`PEERDESK_D3D11_DECODE=1`，默认关，等 NVIDIA、AMD 的数据）。
+        // 我们自己的 D3D11 解码器，默认打开（`PEERDESK_D3D11_DECODE=0` 关掉），预览版让 NVIDIA、AMD 机器实测。
         // 降级链：D3D11 → 系统解码器（Media Foundation）→ OpenH264（由 `AutoH264Decoder` 接），每一级失败都写原因。
         if dec_surface::d3d11_decode_enabled(std::env::var("PEERDESK_D3D11_DECODE").ok().as_deref())
         {

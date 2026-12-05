@@ -8,7 +8,7 @@
 //! 的状态机和 [`crate::dxva_h264`] 算好的 DXVA 结构，直接把一帧交给显卡解。
 //!
 //! 步骤 3（见 `docs/research/P-win-d3d11-decoder.md` 第 5 节）。和系统自带的 `MfDecoder` 比：解完马上输出（没有 MFT 内部攒帧），
-//! 码流有缺口时我们自己知道、自己请求关键帧，出错有原因。默认不开，`PEERDESK_D3D11_DECODE=1` 打开（失败时回到 `MfDecoder`）。
+//! 码流有缺口时我们自己知道、自己请求关键帧，出错有原因。默认打开，`PEERDESK_D3D11_DECODE=0` 关掉（失败时回到 `MfDecoder`）。
 //!
 //! # 一帧的流程（对应 Chromium 的 `SubmitSlice` → `SubmitDecode`）
 //!
