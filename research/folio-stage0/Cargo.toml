@@ -15,3 +15,49 @@ zstd = "0.13"
 [profile.release]
 opt-level = 3
 debug = 1
+
+# ───── 采集工具 grab（src/bin/grab）：Mac、Windows 的无损语料在 CI 上采，Linux 后端只用来本地核对 ─────
+# 不直接用 crates/platform 的原因：产品的采集在 macOS 上固定输出 420v、Windows 上显卡路径输出 NV12
+# （色度减半，给视频编码器用的），拿不到无损的 BGRA；这里用同样的系统接口（ScreenCaptureKit、桌面复制）
+# 改成取 BGRA，代码结构照抄产品（crates/platform/src/macos.rs、windows.rs）。
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std", "NSArray", "NSDictionary", "NSError", "NSObject", "NSString", "NSValue",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+  "std", "CFArray", "CFBase", "CFCGTypes", "CFDictionary", "CFNumber", "CFString",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+  "std", "CGColorSpace", "CGDirectDisplay", "CGDisplayConfiguration", "CGError", "CGGeometry",
+  "CGWindow", "libc",
+] }
+objc2-core-media = { version = "0.3", default-features = false, features = [
+  "std", "CMBase", "CMSampleBuffer", "CMTime", "objc2-core-video",
+] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+  "std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn",
+] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+  "std", "SCShareableContent", "SCStream", "block2", "dispatch2", "objc2-core-foundation",
+  "objc2-core-graphics", "objc2-core-media",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Media",
+  "Win32_UI_HiDpi",
+  "Win32_UI_WindowsAndMessaging",
+] }

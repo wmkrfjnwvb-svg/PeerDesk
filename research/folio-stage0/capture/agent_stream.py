@@ -6,7 +6,10 @@
 用法：agent_stream.py 文件 时长秒 [token每秒]
 """
 import random, sys, time
+import vt
 
+vt.setup()
+vt.wait_go()
 path, dur = sys.argv[1], float(sys.argv[2])
 rate = float(sys.argv[3]) if len(sys.argv) > 3 else 60.0
 rng = random.Random(20261205)
@@ -28,3 +31,6 @@ while time.time() - t0 < dur and i < len(text):
         next_pause = rng.randint(12, 25)
     else:
         time.sleep(rng.expovariate(rate))
+# CI 采集时窗口要留到录制结束（Windows Terminal 在程序退出后会关掉标签页）
+if vt.CFG:
+    time.sleep(600)
