@@ -28,6 +28,7 @@ pub mod keymap;
 pub mod pixel;
 pub mod pointer;
 pub mod session;
+pub mod timer;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -61,6 +62,7 @@ use x11 as sys;
 pub use capture::{CaptureStats, ScreenCapture};
 pub use error::PlatformError;
 use peerdesk_net::host::{InputSink, ScreenSource};
+pub use timer::FineTimer;
 
 /// 帧率上限的允许范围。
 pub const MAX_FPS_RANGE: std::ops::RangeInclusive<u32> = 1..=240;
