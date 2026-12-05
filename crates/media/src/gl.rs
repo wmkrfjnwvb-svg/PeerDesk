@@ -23,21 +23,53 @@ void main() {
 ";
 
 /// BT.601 有限范围：Y 16–235、UV 16–240。系数和 `nv12_to_rgb` 的整数系数一样（×256 取整前的值）。
+///
+/// 放大显示时（`u_sharp` 非 0）亮度用 Catmull-Rom 三次插值，不用双线性：双线性放大把字的边缘抹软，
+/// 真实的代码页、中文网页、终端画面放大 1.09–1.5 倍，边缘陡度只剩 81–86%，Catmull-Rom 是 95–102%
+/// （`docs/research/V1-display.md`）。mpv、浏览器的高质量缩放也是三次插值一类。色度本来只有一半分辨率，
+/// 照旧双线性。写法是常见的 9 次取样：中间两个权重同号，合成一次双线性取样（纹理要线性过滤、边缘夹紧）。
+/// 坐标要 highp：mediump 只有 10 位尾数，2000 多像素宽的纹理上会错位。
 const FRAGMENT: &str = r"
 #ifdef GL_ES
-precision mediump float;
+precision highp float;
 #endif
 uniform sampler2D u_y;
 uniform sampler2D u_uv;
+uniform int u_sharp;
 in vec2 v_uv;
 out vec4 out_color;
+float luma_catmull_rom(vec2 uv) {
+    vec2 size = vec2(textureSize(u_y, 0));
+    vec2 p = uv * size;
+    vec2 t1 = floor(p - 0.5) + 0.5;
+    vec2 f = p - t1;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 t0 = (t1 - 1.0) / size;
+    vec2 t3 = (t1 + 2.0) / size;
+    vec2 t12 = (t1 + w2 / w12) / size;
+    return texture(u_y, vec2(t0.x, t0.y)).r * w0.x * w0.y
+         + texture(u_y, vec2(t12.x, t0.y)).r * w12.x * w0.y
+         + texture(u_y, vec2(t3.x, t0.y)).r * w3.x * w0.y
+         + texture(u_y, vec2(t0.x, t12.y)).r * w0.x * w12.y
+         + texture(u_y, vec2(t12.x, t12.y)).r * w12.x * w12.y
+         + texture(u_y, vec2(t3.x, t12.y)).r * w3.x * w12.y
+         + texture(u_y, vec2(t0.x, t3.y)).r * w0.x * w3.y
+         + texture(u_y, vec2(t12.x, t3.y)).r * w12.x * w3.y
+         + texture(u_y, vec2(t3.x, t3.y)).r * w3.x * w3.y;
+}
 void main() {
-    float y = 1.1640625 * (texture(u_y, v_uv).r - 0.0627451);
+    float luma = u_sharp != 0 ? luma_catmull_rom(v_uv) : texture(u_y, v_uv).r;
+    float y = 1.1640625 * (luma - 0.0627451);
     vec2 c = texture(u_uv, v_uv).rg - vec2(0.5019608);
     out_color = vec4(
-        y + 1.59765625 * c.y,
-        y - 0.390625 * c.x - 0.8125 * c.y,
-        y + 2.015625 * c.x,
+        clamp(vec3(
+            y + 1.59765625 * c.y,
+            y - 0.390625 * c.x - 0.8125 * c.y,
+            y + 2.015625 * c.x), 0.0, 1.0),
         1.0);
 }
 ";
@@ -171,11 +203,13 @@ impl Nv12Renderer {
         self.size = (w, h);
     }
 
-    /// 画到当前视口（界面已经把视口设成画面所在的矩形）。还没有上传过画面时什么都不画。
-    pub fn paint(&self, gl: &glow::Context) {
+    /// 画到当前视口（界面已经把视口设成画面所在的矩形，`viewport` 是它的宽高，物理像素）。
+    /// 比画面大（放大显示）时亮度用三次插值。还没有上传过画面时什么都不画。
+    pub fn paint(&self, gl: &glow::Context, viewport: (i32, i32)) {
         if self.size == (0, 0) {
             return;
         }
+        let sharp = i32::from(viewport.0 > self.size.0 || viewport.1 > self.size.1);
         // SAFETY: 程序、纹理、顶点数组都是本结构在同一个上下文上建的；画完把纹理单元恢复成 0。
         unsafe {
             gl.use_program(Some(self.program));
@@ -185,6 +219,8 @@ impl Nv12Renderer {
                 let location = gl.get_uniform_location(self.program, name);
                 gl.uniform_1_i32(location.as_ref(), i32::try_from(unit).unwrap_or(0));
             }
+            let location = gl.get_uniform_location(self.program, "u_sharp");
+            gl.uniform_1_i32(location.as_ref(), sharp);
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             gl.bind_vertex_array(None);

@@ -979,6 +979,11 @@ impl<'a> Pair<'a> {
         // 最后一幅画面显示到阶段末的时间；下一阶段从这里接着算
         acc.close_interval(self.shown_last, self.shown_since, now);
         self.shown_since = now;
+        // 整个阶段没有新画面（例如滚动结束时已经清晰，静止阶段不用再发）：屏幕上一直是上一阶段留下的那幅，
+        // 这一阶段显示的清晰度就是它的。和发糊时间同一个口径（`close_interval` 也接着上一幅算）。
+        if acc.shown_psnr.is_empty() {
+            acc.shown_psnr.extend(self.shown_last);
+        }
         let gauging = self.profile.start();
         let (end_psnr, snapshot) = self.stage.snapshot();
         self.profile.stop(Part::Gauge, gauging);
