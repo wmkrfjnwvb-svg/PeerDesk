@@ -207,6 +207,14 @@ fn report(
         timed.len() - hw.len(),
         wrong.join("；"),
     );
+    // 这台机器有硬件编码器：中途改用软件编码（硬件出错）也是没走该走的路，不能只看剩下的硬件任务
+    assert_eq!(
+        timed.len(),
+        hw.len(),
+        "{label}：{} 个编码任务里有 {} 个是软件编码（硬件编码器中途出错了），原因看上面“硬件编码失败”那一行日志",
+        timed.len(),
+        timed.len() - hw.len(),
+    );
     let prep = |f: fn(&EncodeTiming) -> u64| hw.iter().map(|t| f(t) as f64).collect::<Vec<f64>>();
     let all = mean(outs.iter().map(|o| o.psnr.0));
     let edge = mean(outs.iter().map(|o| o.psnr.1));

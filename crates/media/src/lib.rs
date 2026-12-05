@@ -3643,6 +3643,10 @@ mod tests {
     #[test]
     fn gpu_frames_with_software_encoding_read_back_once() {
         let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+        assert_eq!(
+            enc.gpu_input(&GpuHandle::None),
+            GpuInput::Readback("没有硬件编码器".to_owned())
+        );
         enc.set_scale(500);
         enc.set_view(Some((100, 60)));
         let g = gpu_frame(320, 192);
