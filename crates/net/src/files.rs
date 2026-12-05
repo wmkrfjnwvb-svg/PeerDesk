@@ -697,18 +697,22 @@ pub async fn send_checked(
         } else {
             let _ = write_within_grace(&mut send, &cancel).await;
             let _ = send.finish();
-            // 对方已经送到的结果（取消之前传完的文件）也要算上
-            if let Ok(Ok(msgs)) = tokio::time::timeout(
-                Duration::from_millis(20),
-                read_file_msgs(&mut recv, &mut deframer),
-            )
-            .await
-            {
-                for msg in &msgs {
-                    let _ = sender.on_msg(msg, &mut store);
+        }
+        // 取消前已经发完的文件，对方照常收完并回结果（排在它的 Cancel 前面）：把结果收回来，
+        // 否则对方那边已经写好的文件，这边会显示成“已取消”。限时 GRACE，到点没回来就如实当作没有结果。
+        let _ = tokio::time::timeout(GRACE, async {
+            while sender.results_pending() {
+                match read_file_msgs(&mut recv, &mut deframer).await {
+                    Ok(msgs) if !msgs.is_empty() => {
+                        for msg in &msgs {
+                            let _ = sender.on_msg(msg, &mut store);
+                        }
+                    }
+                    _ => break,
                 }
             }
-        }
+        })
+        .await;
     } else if stalled {
         // 对方取消或中止了
         let _ = send.reset(quinn::VarInt::from_u32(0));

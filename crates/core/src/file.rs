@@ -1003,6 +1003,8 @@ pub struct FileSender {
     plans: Vec<Option<(u64, blake3::Hasher)>>,
     current: Option<Sending>,
     next_index: usize,
+    /// 用户取消那一刻，序号小于它的文件都已发完（等对方的结果）。
+    sealed: usize,
     outcomes: Vec<Option<Outcome>>,
     bytes_sent: u64,
     conflicts: Vec<Conflict>,
@@ -1039,6 +1041,7 @@ impl FileSender {
             plans: Vec::new(),
             current: None,
             next_index: 0,
+            sealed: 0,
             outcomes: vec![None; n],
             bytes_sent: 0,
             conflicts: Vec::new(),
@@ -1086,9 +1089,19 @@ impl FileSender {
 
     /// 用户取消：之后不再发数据。返回要发给对方的 `Cancel`。
     pub fn cancel(&mut self) -> FileMsg {
+        // 正在发的那个文件没发完，不算；之前的都已发完，结果还在路上
+        self.sealed = self.current.as_ref().map_or(self.next_index, |c| c.index);
         self.state = SendState::Cancelled;
         self.current = None;
         FileMsg::Cancel
+    }
+
+    /// 取消时已经发完、但对方的结果还没回来的文件是否还有。
+    /// 对方照常收完它们（取消只删正在写的那个），结果会排在对方的 `Cancel` 前面送回。
+    #[must_use]
+    pub fn results_pending(&self) -> bool {
+        self.state == SendState::Cancelled
+            && self.outcomes.iter().take(self.sealed).any(Option::is_none)
     }
 
     /// 处理接收方发来的消息。
