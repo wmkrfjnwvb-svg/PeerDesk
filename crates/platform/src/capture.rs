@@ -341,12 +341,7 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
         match result {
             Ok(Some((frame, started))) => {
                 failures = 0;
-                next = started
-                    + if g.paced_by_system() {
-                        interval / 2
-                    } else {
-                        interval
-                    };
+                next = started + read_gap(interval, g.paced_by_system());
                 spare = shared.publish(frame, started.elapsed());
             }
             Ok(None) => {}
@@ -359,6 +354,16 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
                 shared.sleep(retry_delay(failures));
             }
         }
+    }
+}
+
+/// 读完一帧后，下一次读取至少隔多久：系统自己按刷新交画面时只隔半个间隔，否则隔一个整间隔
+/// （理由见 [`Grabber::paced_by_system`]）。
+fn read_gap(interval: Duration, paced_by_system: bool) -> Duration {
+    if paced_by_system {
+        interval / 2
+    } else {
+        interval
     }
 }
 
@@ -581,8 +586,6 @@ mod tests {
         target_fails: std::sync::atomic::AtomicBool,
         /// 每次等待后交一份系统那一层的计数（像 Windows 的桌面复制）。
         sys: bool,
-        /// 系统自己按刷新交画面（像 Windows 的桌面复制）。
-        paced: bool,
     }
 
     struct Fake(Arc<Script>);
@@ -644,10 +647,6 @@ mod tests {
 
         fn native_size(&self) -> Option<(u16, u16)> {
             Some((16, 8))
-        }
-
-        fn paced_by_system(&self) -> bool {
-            self.0.paced
         }
 
         fn take_counts(&mut self) -> Option<SysCounts> {
@@ -925,20 +924,11 @@ mod tests {
 
     #[test]
     fn a_system_that_paces_frames_itself_is_read_twice_as_often() {
-        // 同样 20 fps 的上限、画面一直在变：系统自己按刷新交画面时只隔半个间隔，200 ms 里能读到两倍左右
-        let s = Arc::new(Script {
-            paced: true,
-            ..Script::default()
-        });
-        push(&s, &[Step::Color(0)]);
-        let mut cap = ScreenCapture::start(20, opener(&s), Duration::from_secs(5)).unwrap();
-        push(&s, &(1..200).map(Step::Color).collect::<Vec<_>>());
-        std::thread::sleep(Duration::from_millis(200));
-        let seq = {
-            cap.frame();
-            cap.change_seq().unwrap()
-        };
-        assert!((6..=12).contains(&seq), "{seq}");
+        // 以前按真实时间数 200 ms 里读到几帧（要 6–12 帧）：macOS 的 CI 虚拟机上 25 ms 的睡眠常拖到 60 ms 以上，
+        // 只读到 3 帧，量的是机器忙不忙，不是这条规则。规则本身是确定的，直接测间隔。
+        let interval = Duration::from_millis(50);
+        assert_eq!(read_gap(interval, true), Duration::from_millis(25));
+        assert_eq!(read_gap(interval, false), interval);
     }
 
     #[test]
