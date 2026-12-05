@@ -380,6 +380,8 @@ struct Fake {
     fail_start: bool,
     fail_slice: bool,
     fail_submit: bool,
+    /// 提交时先这么多次只是这一帧没解成（`Transient`）。
+    transient_submit: u32,
 }
 
 impl Fake {
@@ -457,6 +459,10 @@ impl H264Backend for Fake {
     fn submit_picture(&mut self, picture: FakePic) -> Result<u32, BackendError> {
         if self.fail_submit {
             return Err(BackendError::Failed("提交失败".to_owned()));
+        }
+        if self.transient_submit > 0 {
+            self.transient_submit -= 1;
+            return Err(BackendError::Transient("显卡忙超时".to_owned()));
         }
         self.submitted += 1;
         self.next_id = picture.id + 1;
@@ -1132,6 +1138,33 @@ fn frame_num_gap_recovers_at_the_next_idr() {
     ok_pocs(&mut d, 0, &frame(&c, &p(1, 2)));
     // 参考表里只有恢复之后的 IDR（后端帧 2），旧帧 0、1 不在
     assert_eq!(refs_of_slices(&d).last().unwrap(), &vec![2]);
+}
+
+/// 后端只是这一帧没解成（显卡忙超时）：和丢了帧一样，丢参考帧、请求关键帧、留着解码器；IDR 来了恢复。
+/// 和 `Failed` 不同：不进 `Failed`，不要求换解码器。
+#[test]
+fn a_transient_backend_failure_asks_for_a_keyframe_and_keeps_the_decoder() {
+    let c = Cfg::default();
+    let mut d = new_dec();
+    ok_pocs(&mut d, 0, &idr_frame(&c));
+    d.backend_mut().transient_submit = 1;
+    let out = go(&mut d, 0, &frame(&c, &p(1, 2)));
+    assert_eq!(
+        keyframe_reason(&out),
+        KeyframeReason::BackendFrameFailed("显卡忙超时".to_owned())
+    );
+    assert_eq!(
+        out.error.as_ref().unwrap().action(),
+        Action::RequestKeyframe
+    );
+    assert!(out.error.unwrap().to_string().contains("显卡忙超时"));
+    assert!(d.awaiting_keyframe() && !d.failed());
+    assert_eq!(
+        go(&mut d, 0, &frame(&c, &p(2, 4))).error,
+        Some(DecodeError::WaitingForKeyframe { dropped: 1 })
+    );
+    assert_eq!(ok_pocs(&mut d, 0, &frame(&c, &idr())), vec![0]);
+    assert!(!d.awaiting_keyframe());
 }
 
 /// SPS 写了 `gaps_in_frame_num_value_allowed_flag = 1` 也一样：帧号缺口多半是网络丢了一帧，

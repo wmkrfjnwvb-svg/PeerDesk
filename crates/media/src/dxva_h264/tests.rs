@@ -1715,3 +1715,43 @@ fn assembler_on_a_real_frame() {
         at += len;
     }
 }
+
+/// 补零：补到整数倍、补的字节算进最后一个控制项；已对齐不补；缓冲放不下就少补；没有 slice 不补。
+#[test]
+fn padding_fills_to_the_alignment_and_extends_the_last_slice() {
+    let mut a = BitstreamAssembler::new(1000).unwrap();
+    a.append_slice(&[0x65; 10]).unwrap();
+    a.append_slice(&[0x41; 20]).unwrap();
+    let mut batch = a.finish().remove(0);
+    assert_eq!(batch.bitstream.len(), 36);
+    batch.pad_to_alignment(16, 1000);
+    assert_eq!(batch.bitstream.len(), 48);
+    assert!(batch.bitstream[36..].iter().all(|&b| b == 0));
+    let last = *batch.slices.last().unwrap();
+    assert_eq!({ last.bs_nal_unit_data_location }, 13);
+    assert_eq!({ last.slice_bytes_in_buffer }, 23 + 12);
+    // 已经对齐：不再补
+    batch.pad_to_alignment(16, 1000);
+    assert_eq!(batch.bitstream.len(), 48);
+    // 缓冲只剩 5 字节：补 5 字节就停
+    let mut a = BitstreamAssembler::new(1000).unwrap();
+    a.append_slice(&[0x65; 10]).unwrap();
+    let mut b = a.finish().remove(0);
+    b.pad_to_alignment(128, 18);
+    assert_eq!(b.bitstream.len(), 18);
+    // 没有 slice：不动
+    let mut empty = SliceBatch::default();
+    empty.bitstream.push(1);
+    empty.pad_to_alignment(128, 1000);
+    assert_eq!(empty.bitstream.len(), 1);
+    // 容量已满：不补
+    let mut full = SliceBatch::default();
+    full.slices.push(DxvaSliceH264Short {
+        bs_nal_unit_data_location: 0,
+        slice_bytes_in_buffer: 3,
+        w_bad_slice_chopping: 0,
+    });
+    full.bitstream.extend_from_slice(&[0, 0, 1]);
+    full.pad_to_alignment(128, 3);
+    assert_eq!(full.bitstream.len(), 3);
+}

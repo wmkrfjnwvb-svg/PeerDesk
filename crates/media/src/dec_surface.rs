@@ -12,6 +12,8 @@ use std::rc::Rc;
 
 use peerdesk_core::frame::Nv12;
 
+use crate::h264_dec::{DecodeError, KeyframeReason};
+
 /// 显卡解出的 NV12 怎么读回内存（`PEERDESK_MF_READBACK` 选，默认暂存纹理）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadbackMode {
@@ -196,6 +198,75 @@ pub const fn is_busy_hresult(hresult: i32) -> bool {
 #[must_use]
 pub fn d3d11_decode_enabled(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
+}
+
+/// 同一个解码器连续这么多帧没解成（`Transient`）就算显卡有问题，换解码器。
+pub const HARDWARE_FAULT_LIMIT: u32 = 3;
+
+/// 解码出错该怎么办（[`classify`] 的结论）。每种错都落在这四类里，没有第五种，见 `docs/research/P-win-d3d11-decoder.md` 的状态表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// 码流的问题（丢帧、帧号缺口、解析失败、这一帧没解成）：留着解码器，请求关键帧，等到为止。
+    AskKeyframe(String),
+    /// 已经请求过关键帧，这一帧丢掉，什么都不用做。
+    Wait,
+    /// 输出缓冲暂时用完：还帧后用没处理的部分重试一次。
+    Retry,
+    /// 真的是这个解码器用不了（设备丢了、连续多帧解不出来、码流用了它不支持的东西）：换解码器，带原因。
+    FallBack(String),
+}
+
+/// 连续解不出帧的计数（`Transient`）：解出一帧就清零，到 [`HARDWARE_FAULT_LIMIT`] 升级成换解码器。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FaultCounter {
+    consecutive: u32,
+}
+
+impl FaultCounter {
+    /// 解出了一帧。
+    pub fn frame_ok(&mut self) {
+        self.consecutive = 0;
+    }
+
+    /// 连续没解成的帧数。
+    #[must_use]
+    pub const fn consecutive(&self) -> u32 {
+        self.consecutive
+    }
+}
+
+/// 把解码器的错误归类：码流问题请求关键帧，硬件问题换解码器。
+///
+/// | 错误 | 结论 |
+/// |---|---|
+/// | 要关键帧（开头、帧号缺口、解析失败、参考找不到、序列变了、DPB 溢出、标记失败） | 请求关键帧 |
+/// | 要关键帧：显卡这一帧没解成 | 请求关键帧；连续 [`HARDWARE_FAULT_LIMIT`] 次升级成换解码器 |
+/// | 还在等关键帧 | 等 |
+/// | 输出缓冲暂时用完 | 重试 |
+/// | 不支持（隔行、FMO、4:4:4…）、B 帧、输出顺序倒退 | 换解码器 |
+/// | 输出缓冲一直不够（我们自己的泄漏）、后端失败（设备丢了、建会话失败） | 换解码器 |
+pub fn classify(err: &DecodeError, faults: &mut FaultCounter) -> Verdict {
+    match err {
+        DecodeError::KeyframeNeeded(KeyframeReason::BackendFrameFailed(why)) => {
+            faults.consecutive += 1;
+            if faults.consecutive >= HARDWARE_FAULT_LIMIT {
+                Verdict::FallBack(format!(
+                    "显卡连续 {} 帧没解成（最近一次：{why}）",
+                    faults.consecutive
+                ))
+            } else {
+                Verdict::AskKeyframe(err.to_string())
+            }
+        }
+        DecodeError::KeyframeNeeded(_) => Verdict::AskKeyframe(err.to_string()),
+        DecodeError::WaitingForKeyframe { .. } => Verdict::Wait,
+        DecodeError::NoSurface => Verdict::Retry,
+        DecodeError::Unsupported(_)
+        | DecodeError::UnexpectedBSlice
+        | DecodeError::ReorderNeeded { .. }
+        | DecodeError::SurfaceStarvation { .. }
+        | DecodeError::Backend(_) => Verdict::FallBack(err.to_string()),
+    }
 }
 
 /// 映射出来的 NV12（暂存纹理）裁成画面大小的 [`Nv12`]，只拷贝，不转颜色。
@@ -409,6 +480,83 @@ mod tests {
         assert!(!d3d11_decode_enabled(Some("")));
         assert!(!d3d11_decode_enabled(Some("0")));
         assert!(!d3d11_decode_enabled(Some("true")));
+    }
+
+    #[test]
+    fn stream_problems_ask_for_a_keyframe_and_never_fall_back() {
+        let mut faults = FaultCounter::default();
+        for reason in [
+            KeyframeReason::NoKeyframeYet,
+            KeyframeReason::FrameNumGap {
+                expected: 2,
+                got: 3,
+            },
+            KeyframeReason::MissingReference,
+            KeyframeReason::BadBitstream("x".into()),
+            KeyframeReason::SequenceChange,
+            KeyframeReason::DpbOverflow,
+        ] {
+            let v = classify(&DecodeError::KeyframeNeeded(reason), &mut faults);
+            assert!(matches!(v, Verdict::AskKeyframe(_)), "{v:?}");
+        }
+        // 流的问题不累计硬件故障
+        assert_eq!(faults.consecutive(), 0);
+        assert_eq!(
+            classify(&DecodeError::WaitingForKeyframe { dropped: 5 }, &mut faults),
+            Verdict::Wait
+        );
+        assert_eq!(
+            classify(&DecodeError::NoSurface, &mut faults),
+            Verdict::Retry
+        );
+    }
+
+    #[test]
+    fn repeated_frame_failures_become_a_hardware_fault_and_a_good_frame_resets() {
+        let fail = DecodeError::KeyframeNeeded(KeyframeReason::BackendFrameFailed("忙超时".into()));
+        let mut faults = FaultCounter::default();
+        for _ in 0..HARDWARE_FAULT_LIMIT - 1 {
+            assert!(matches!(
+                classify(&fail, &mut faults),
+                Verdict::AskKeyframe(_)
+            ));
+        }
+        faults.frame_ok();
+        assert_eq!(faults.consecutive(), 0);
+        for _ in 0..HARDWARE_FAULT_LIMIT - 1 {
+            assert!(matches!(
+                classify(&fail, &mut faults),
+                Verdict::AskKeyframe(_)
+            ));
+        }
+        match classify(&fail, &mut faults) {
+            Verdict::FallBack(why) => assert!(why.contains("连续 3 帧") && why.contains("忙超时")),
+            other @ (Verdict::AskKeyframe(_) | Verdict::Wait | Verdict::Retry) => {
+                panic!("{other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_hardware_and_unsupported_streams_fall_back_with_a_reason() {
+        let mut faults = FaultCounter::default();
+        for err in [
+            DecodeError::Unsupported("隔行".into()),
+            DecodeError::UnexpectedBSlice,
+            DecodeError::ReorderNeeded {
+                poc: 1,
+                previous: 2,
+            },
+            DecodeError::SurfaceStarvation { retries: 9 },
+            DecodeError::Backend("设备丢了".into()),
+        ] {
+            match classify(&err, &mut faults) {
+                Verdict::FallBack(why) => assert!(!why.is_empty()),
+                other @ (Verdict::AskKeyframe(_) | Verdict::Wait | Verdict::Retry) => {
+                    panic!("{err:?} -> {other:?}")
+                }
+            }
+        }
     }
 
     #[test]

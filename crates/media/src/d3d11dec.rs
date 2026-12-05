@@ -62,14 +62,15 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC}
 
 use crate::d3d_readback::StagingReader;
 use crate::dec_surface::{
-    choose_config, is_busy_hresult, pool_size, single_texture_wanted, ConfigInfo, ReadbackMode,
-    Slot, SlotPool,
+    choose_config, classify, is_busy_hresult, pool_size, single_texture_wanted, ConfigInfo,
+    FaultCounter, ReadbackMode, Slot, SlotPool, Verdict,
 };
 use crate::dxva_h264::{
     build_pic_params, build_qmatrix, BitstreamAssembler, DxvaPicParamsH264, DxvaQmatrixH264,
-    FrameRefs,
+    FrameRefs, SliceBatch,
 };
-use crate::h264_dec::{Action, BackendError, H264Backend, H264Decoder};
+use crate::h264_dec::{BackendError, H264Backend, H264Decoder};
+use crate::HwError;
 
 /// `DecoderBeginFrame` 一直说“忙”时最多等多久（Chromium 无限让出时间片，我们要有时限，到了就报错、回退）。
 const BEGIN_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
@@ -123,6 +124,8 @@ pub struct D3d11Backend {
     generation: u64,
     /// `PEERDESK_D3D11_SINGLE_TEXTURE=1`：不管显卡怎么说，都用单张纹理。
     force_single: bool,
+    /// `PEERDESK_D3D11_PAD128=1`：码流缓冲末尾补零到 128 字节的整数倍（FFmpeg 的做法，见 [`SliceBatch::pad_to_alignment`]）。
+    pad128: bool,
 }
 
 impl std::fmt::Debug for D3d11Backend {
@@ -146,7 +149,7 @@ impl D3d11Backend {
     ///
     /// # Errors
     /// 建不出设备；设备不支持视频解码；显卡没有 H.264 解码或不能输出 NV12。每种都写明原因。
-    pub fn open(force_single: bool) -> Result<Self, String> {
+    pub fn open(force_single: bool, pad128: bool) -> Result<Self, String> {
         let mut device: Option<ID3D11Device> = None;
         // SAFETY: 输出参数指向局部变量；默认显卡、硬件驱动。
         unsafe {
@@ -187,6 +190,7 @@ impl D3d11Backend {
             session: None,
             generation: 0,
             force_single,
+            pad128,
         };
         backend.check_h264_listed()?;
         Ok(backend)
@@ -343,6 +347,19 @@ impl D3d11Backend {
         })
     }
 
+    /// 这一帧没解成：设备丢了（`GetDeviceRemovedReason` 报错）是显卡的问题，只能换解码器（`Failed`）；
+    /// 否则只是这一帧没成（显卡忙超时、提交失败），请求关键帧、留着解码器（`Transient`），连续出得多了由 [`classify`] 升级。
+    fn frame_failure(&self, why: String) -> BackendError {
+        // SAFETY: 只是查询设备状态。
+        match unsafe { self.device.GetDeviceRemovedReason() } {
+            Err(e) => BackendError::Failed(format!(
+                "显卡设备丢失（{}）：{why}",
+                err("GetDeviceRemovedReason", &e)
+            )),
+            Ok(()) => BackendError::Transient(why),
+        }
+    }
+
     /// 显卡忙时重试 `DecoderBeginFrame`，有时限。
     fn begin_frame(
         &self,
@@ -466,7 +483,8 @@ impl D3d11Backend {
             .ok_or("这一帧没有缩放矩阵（start_picture 没调用）")?;
         // 先取码流缓冲，看多大（一般一帧放得下；放不下就切开分几轮）
         let first = self.get_buffer(decoder, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM)?;
-        let mut assembler = match BitstreamAssembler::new(first.size) {
+        let capacity = first.size;
+        let mut assembler = match BitstreamAssembler::new(capacity) {
             Ok(a) => a,
             Err(e) => {
                 let _ = self.release_buffer(decoder, &first);
@@ -486,6 +504,14 @@ impl D3d11Backend {
         }
         let mut first = Some(first);
         for (i, batch) in batches.iter().enumerate() {
+            let mut padded = SliceBatch::default();
+            let batch = if self.pad128 {
+                padded.clone_from(batch);
+                padded.pad_to_alignment(128, capacity);
+                &padded
+            } else {
+                batch
+            };
             let mut descs = Vec::with_capacity(4);
             let round = (|| {
                 if i == 0 {
@@ -600,13 +626,13 @@ impl H264Backend for D3d11Backend {
             .get(index)
             .ok_or_else(|| BackendError::Failed(format!("没有第 {index} 个输出视图")))?;
         self.begin_frame(&session.decoder, view)
-            .map_err(BackendError::Failed)?;
+            .map_err(|why| self.frame_failure(why))?;
         let submitted = self.submit_buffers(&session.decoder, &picture);
         // 无论成败都要结束这一帧，否则显卡上的这一帧一直开着
         // SAFETY: 和上面成功的 DecoderBeginFrame 配对。
         let ended = unsafe { self.video_context.DecoderEndFrame(&session.decoder) };
-        submitted.map_err(BackendError::Failed)?;
-        ended.map_err(|e| failed("DecoderEndFrame", &e))?;
+        submitted.map_err(|why| self.frame_failure(why))?;
+        ended.map_err(|e| self.frame_failure(err("DecoderEndFrame", &e)))?;
         let (texture, subresource) = if session.single {
             (session.textures.get(index), 0)
         } else {
@@ -628,6 +654,8 @@ pub struct D3d11Decoder {
     inner: H264Decoder<D3d11Backend>,
     staging: StagingReader,
     next_timestamp: u64,
+    /// 连续没解成的帧数（到 [`crate::dec_surface::HARDWARE_FAULT_LIMIT`] 算硬件故障）。
+    faults: FaultCounter,
     /// 测量用：读回累计用的时间。
     read_time: Duration,
 }
@@ -650,12 +678,15 @@ impl D3d11Decoder {
     /// # Errors
     /// 建不出设备，或显卡没有 H.264 解码（原因里写明）。
     pub fn open() -> Result<Self, String> {
-        let force_single =
-            std::env::var("PEERDESK_D3D11_SINGLE_TEXTURE").is_ok_and(|v| v.trim() == "1");
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
         Ok(Self {
-            inner: H264Decoder::new(D3d11Backend::open(force_single)?),
+            inner: H264Decoder::new(D3d11Backend::open(
+                on("PEERDESK_D3D11_SINGLE_TEXTURE"),
+                on("PEERDESK_D3D11_PAD128"),
+            )?),
             staging: StagingReader::new(ReadbackMode::Staging),
             next_timestamp: 0,
+            faults: FaultCounter::default(),
             read_time: Duration::ZERO,
         })
     }
@@ -666,14 +697,15 @@ impl D3d11Decoder {
         "D3D11 硬件解码（自己的状态机，暂存纹理读回）"
     }
 
-    /// 解一帧（Annex B，一整帧），交出 NV12。还没有画面时（没有关键帧之前）`None`。
+    /// 解一帧（Annex B，一整帧），交出 NV12。还没有画面时（等关键帧期间）`Ok(None)`。
     ///
-    /// 出错一律返回 `Err`（带原因）：调用方改用别的解码器（软解会等关键帧）。需要关键帧、请求发送端出关键帧的接线是步骤 4 的事，
-    /// 现在丢了参考帧也只能换解码器。
+    /// 出错分两类（归类规则和状态表见 `docs/research/P-win-d3d11-decoder.md`，代码在 [`classify`]）：
+    /// [`HwError::Stream`]（丢帧、帧号缺口、这一帧没解成）：解码器留着，丢掉参考帧，调用方请求关键帧；
+    /// [`HwError::Hardware`]（设备丢了、连续多帧解不出、B 帧等不支持的码流、读回失败）：换解码器。
     ///
     /// # Errors
-    /// 解码出错，或读回失败。
-    pub fn decode_nv12(&mut self, data: &[u8]) -> Result<Option<Nv12>, String> {
+    /// 见上。
+    pub fn decode_classified(&mut self, data: &[u8]) -> Result<Option<Nv12>, HwError> {
         let timestamp = self.next_timestamp;
         self.next_timestamp += 1;
         let mut rest = data;
@@ -687,21 +719,38 @@ impl D3d11Decoder {
                     usize::try_from(decoded.display.0).unwrap_or(0),
                     usize::try_from(decoded.display.1).unwrap_or(0),
                 );
-                let nv12 =
-                    self.staging
-                        .read(&decoded.frame.texture, decoded.frame.subresource, shown);
+                let nv12 = self
+                    .staging
+                    .read(&decoded.frame.texture, decoded.frame.subresource, shown)
+                    .map_err(|why| HwError::Hardware(format!("读回解出的画面失败：{why}")))?;
                 self.read_time += started.elapsed();
-                latest = Some(nv12?);
+                self.faults.frame_ok();
+                latest = Some(nv12);
             }
-            match outcome.error {
-                None => return Ok(latest),
-                Some(e) if e.action() == Action::Retry && attempt == 0 => {
+            let Some(error) = outcome.error else {
+                return Ok(latest);
+            };
+            match classify(&error, &mut self.faults) {
+                Verdict::Retry if attempt == 0 => {
                     rest = rest.get(outcome.consumed..).unwrap_or_default();
                 }
-                Some(e) => return Err(e.to_string()),
+                Verdict::Retry | Verdict::Wait => return Ok(latest),
+                Verdict::AskKeyframe(why) => {
+                    log::warn!("D3D11 解码：{why}；请求关键帧，等关键帧期间解码器留着");
+                    return Err(HwError::Stream(why));
+                }
+                Verdict::FallBack(why) => return Err(HwError::Hardware(why)),
             }
         }
         Ok(latest)
+    }
+
+    /// 解一帧，交出 NV12（出错不分类，一律是字符串；测量用，产品走 [`Self::decode_classified`]）。
+    ///
+    /// # Errors
+    /// 解码出错，或读回失败。
+    pub fn decode_nv12(&mut self, data: &[u8]) -> Result<Option<Nv12>, String> {
+        self.decode_classified(data).map_err(|e| e.to_string())
     }
 
     /// 解一帧，交出 RGB（`0x00RRGGBB`）；颜色在 CPU 上转（体检、测试用）。

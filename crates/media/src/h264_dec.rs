@@ -66,8 +66,11 @@ pub const NO_SURFACE_LIMIT: u32 = 8;
 pub enum BackendError {
     /// 输出缓冲池里没有空闲的了；等调用方还帧以后，用同一份输入再调一次。
     NoSurface,
-    /// 其他失败（创建会话、提交、`DecoderBeginFrame`……），带原因。
+    /// 这块显卡、这个会话用不了（创建会话失败、设备丢了……），带原因：换解码器。
     Failed(String),
+    /// 只是这一帧没解成（`DecoderBeginFrame` 忙到超时、提交缓冲失败），显卡本身可能没问题，带原因：
+    /// 这一帧的参考关系断了，丢掉参考帧、请求关键帧、留着这个解码器；连续出得太多由调用方升级成换解码器。
+    Transient(String),
 }
 
 /// 解码后端：知道怎么把一帧交给显卡。D3D11 后端在步骤 3 实现（用步骤 1 的 `dxva_h264`）。
@@ -152,6 +155,8 @@ pub enum KeyframeReason {
     SequenceChange,
     /// 参考帧标记（MMCO）失败。
     MarkingFailed(String),
+    /// 后端没能解出这一帧（显卡忙超时、提交失败），它不会出现在参考帧里，后面的帧接不上。
+    BackendFrameFailed(String),
     /// DPB 放不下（参考帧数超出 SPS 声明的）。
     DpbOverflow,
 }
@@ -230,6 +235,9 @@ impl std::fmt::Display for KeyframeReason {
                 write!(f, "非关键帧的序列参数和当前的不同（分辨率或参考帧数变了）")
             }
             KeyframeReason::MarkingFailed(why) => write!(f, "参考帧标记失败：{why}"),
+            KeyframeReason::BackendFrameFailed(why) => {
+                write!(f, "显卡这一帧没解成（{why}），后面的帧接不上")
+            }
             KeyframeReason::DpbOverflow => {
                 write!(f, "参考帧数超过 SPS 声明的数量，解码图像缓冲放不下")
             }
@@ -778,6 +786,9 @@ impl<B: H264Backend> H264Decoder<B> {
         match e {
             BackendError::NoSurface => DecodeError::NoSurface,
             BackendError::Failed(why) => DecodeError::Backend(why.clone()),
+            BackendError::Transient(why) => {
+                DecodeError::KeyframeNeeded(KeyframeReason::BackendFrameFailed(why.clone()))
+            }
         }
     }
 

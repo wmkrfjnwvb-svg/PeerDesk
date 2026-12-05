@@ -34,6 +34,7 @@ pub mod fitted_v2;
 #[cfg(target_os = "linux")]
 pub mod gpu;
 pub mod h264_dec;
+pub mod hw_chain;
 pub mod qp;
 pub mod slice_qp;
 #[cfg(feature = "soft")]
@@ -273,6 +274,24 @@ impl HardwareEncoder for vt::VtEncoder {
     }
 }
 
+/// 硬件解码器出错的两类（决定调用方怎么办，见 `docs/research/P-win-d3d11-decoder.md` 的状态表）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HwError {
+    /// 码流的问题（丢帧、参考帧断了、刚换了解码器）：解码器还好，请求关键帧、等关键帧，不换解码器。
+    Stream(String),
+    /// 这个解码器用不了（设备丢了、连续多帧解不出来、码流用了它不支持的特性）：换下一级，最后是软解。
+    Hardware(String),
+}
+
+impl std::fmt::Display for HwError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stream(why) => write!(f, "码流问题：{why}"),
+            Self::Hardware(why) => write!(f, "硬件故障：{why}"),
+        }
+    }
+}
+
 /// 硬件解码器（系统胶水实现，例如 macOS 的 VideoToolbox）。输入 Annex B 码流。
 pub trait HardwareDecoder: Send + std::fmt::Debug {
     /// 名称（日志、详情面板用）。
@@ -290,6 +309,15 @@ pub trait HardwareDecoder: Send + std::fmt::Debug {
     /// 不支持，或解码出错。
     fn decode_nv12(&mut self, _data: &[u8]) -> Result<Option<Nv12>, String> {
         Err("这个解码器不出 NV12".into())
+    }
+
+    /// 同 [`Self::decode_nv12`]，但把出错分成码流问题和硬件故障（[`HwError`]）。默认：出错都算硬件故障
+    /// （不会分的解码器照旧整个换掉）；能分的（Windows 的 D3D11 解码器）覆盖它。
+    ///
+    /// # Errors
+    /// [`HwError::Stream`]：请求关键帧；[`HwError::Hardware`]：换解码器。
+    fn decode_nv12_classified(&mut self, data: &[u8]) -> Result<Option<Nv12>, HwError> {
+        self.decode_nv12(data).map_err(HwError::Hardware)
     }
 
     /// 能用 [`Self::decode_nv12`]。
@@ -342,6 +370,9 @@ impl HardwareDecoder for d3d11dec::D3d11Decoder {
     fn decode_nv12(&mut self, data: &[u8]) -> Result<Option<Nv12>, String> {
         d3d11dec::D3d11Decoder::decode_nv12(self, data)
     }
+    fn decode_nv12_classified(&mut self, data: &[u8]) -> Result<Option<Nv12>, HwError> {
+        d3d11dec::D3d11Decoder::decode_classified(self, data)
+    }
     fn gives_nv12(&self) -> bool {
         true
     }
@@ -361,11 +392,20 @@ pub fn open_system_hardware_decoder() -> Result<Box<dyn HardwareDecoder>, String
     }
     #[cfg(windows)]
     {
-        // 试验中：我们自己的 D3D11 解码器（`PEERDESK_D3D11_DECODE=1`），打不开就用系统解码器并写明原因
+        // 试验中：我们自己的 D3D11 解码器（`PEERDESK_D3D11_DECODE=1`，默认关，等 NVIDIA、AMD 的数据）。
+        // 降级链：D3D11 → 系统解码器（Media Foundation）→ OpenH264（由 `AutoH264Decoder` 接），每一级失败都写原因。
         if dec_surface::d3d11_decode_enabled(std::env::var("PEERDESK_D3D11_DECODE").ok().as_deref())
         {
             match d3d11dec::D3d11Decoder::open() {
-                Ok(d) => return Ok(Box::new(d)),
+                Ok(d) => {
+                    return Ok(Box::new(hw_chain::HardwareChain::new(
+                        Box::new(d),
+                        Box::new(|| {
+                            mf::MfDecoder::open()
+                                .map(|m| -> Box<dyn HardwareDecoder> { Box::new(m) })
+                        }),
+                    )));
+                }
                 Err(why) => {
                     log::warn!("D3D11 硬件解码打不开，改用系统解码器（Media Foundation）：{why}");
                 }
@@ -467,8 +507,13 @@ impl VideoDecoder for AutoH264Decoder {
         data: &[u8],
     ) -> Result<Option<Picture>, Error> {
         if let Some(hw) = self.hw.as_mut().filter(|h| h.gives_nv12()) {
-            match hw.decode_nv12(data) {
+            match hw.decode_nv12_classified(data) {
                 Ok(None) => return Ok(None),
+                Err(HwError::Stream(why)) => {
+                    // 码流的问题：留着硬件解码器，让接收端请求关键帧（解码出错就是这个信号）
+                    log::info!("硬件解码：{why}；请求关键帧");
+                    return Err(Error::Inconsistent("硬件解码器丢了参考帧，等关键帧"));
+                }
                 Ok(Some(nv12)) => {
                     let (w, h) = (header.width & !1, header.height & !1);
                     if nv12.width() < w || nv12.height() < h {
@@ -484,7 +529,7 @@ impl VideoDecoder for AutoH264Decoder {
                     };
                     return Ok(Some(Picture::Nv12(std::sync::Arc::new(nv12))));
                 }
-                Err(why) => {
+                Err(HwError::Hardware(why)) => {
                     log::warn!("硬件解码失败，改用软件解码（OpenH264）：{why}");
                     self.hw = None;
                     self.screen = None;
@@ -4276,6 +4321,59 @@ mod tests {
         assert!(!fake.gives_nv12());
         assert!(fake.decode_nv12(b"x").is_err());
         assert!(FakeNv12Dec(0).decode(b"x").is_err());
+    }
+
+    /// 会分类的硬件解码器：按剧本出结果。
+    #[derive(Debug)]
+    struct ClassifiedDec(Vec<Result<Option<Nv12>, HwError>>);
+
+    impl HardwareDecoder for ClassifiedDec {
+        fn name(&self) -> &str {
+            "假分类硬件"
+        }
+        fn decode(&mut self, _: &[u8]) -> Result<Option<(usize, usize, Vec<u32>)>, String> {
+            Err("应当用 decode_nv12_classified".into())
+        }
+        fn gives_nv12(&self) -> bool {
+            true
+        }
+        fn decode_nv12_classified(&mut self, _: &[u8]) -> Result<Option<Nv12>, HwError> {
+            self.0.remove(0)
+        }
+    }
+
+    /// 码流问题：返回解码错误（接收端据此请求关键帧），硬件解码器留着；硬件故障：才改用软解。
+    #[test]
+    fn stream_problems_keep_the_hardware_decoder_and_hardware_faults_drop_it() {
+        let header = FrameHeader {
+            codec: Codec::H264,
+            key: true,
+            width: 16,
+            height: 16,
+        };
+        let gray = || Nv12::new(16, 16, [vec![200; 256], vec![128; 128]].concat()).unwrap();
+        let mut dec = AutoH264Decoder::with_hardware(Some(Box::new(ClassifiedDec(vec![
+            Err(HwError::Stream("帧号缺口".into())),
+            Ok(Some(gray())),
+            Err(HwError::Hardware("设备丢了".into())),
+        ]))))
+        .unwrap();
+        assert!(
+            dec.decode_picture(&header, b"x").is_err(),
+            "丢帧：报错，接收端请求关键帧"
+        );
+        assert_eq!(dec.backend(), decoder_label("假分类硬件"), "解码器留着");
+        assert!(matches!(
+            dec.decode_picture(&header, b"x").unwrap(),
+            Some(Picture::Nv12(_))
+        ));
+        // 硬件故障：改用软件（软件解不了这个假码流，所以这一次报错；要看的是解码器换了）
+        let _ = dec.decode_picture(&header, b"x");
+        assert_eq!(dec.backend(), "软件 OpenH264");
+        assert_eq!(
+            HwError::Stream("a".into()).to_string() + &HwError::Hardware("b".into()).to_string(),
+            "码流问题：a硬件故障：b"
+        );
     }
 
     #[test]

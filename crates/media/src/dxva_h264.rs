@@ -693,6 +693,31 @@ pub struct SliceBatch {
 }
 
 impl SliceBatch {
+    /// 码流末尾补零到 `align` 的整数倍（最多补到 `capacity`），补的字节算进最后一个控制项的 `SliceBytesInBuffer`。
+    ///
+    /// FFmpeg 的做法（`libavcodec/dxva2_h264.c` `commit_bitstream_and_slice_buffer`：补到 128 字节，并断言码流缓冲的
+    /// `DataSize & 127 == 0`）；Chromium 不补（`DataSize` 就是写入的字节数）。我们默认不补，`PEERDESK_D3D11_PAD128=1` 时补，
+    /// 办公室遇到花屏时用来对比，理由和取舍见 `docs/research/P-win-d3d11-decoder.md` 的“码流缓冲要不要补零”一节。
+    /// 与 FFmpeg 不同：已经对齐时不再多补一整块（FFmpeg 那里 `128 - 0 = 128`）。
+    pub fn pad_to_alignment(&mut self, align: usize, capacity: usize) {
+        let len = self.bitstream.len();
+        let rem = len % align.max(1);
+        if rem == 0 {
+            return;
+        }
+        let pad = (align - rem).min(capacity.saturating_sub(len));
+        let Some(last) = self.slices.last_mut() else {
+            return;
+        };
+        if pad == 0 {
+            return;
+        }
+        self.bitstream.resize(len + pad, 0);
+        // 补的字节落在最后一个 slice（或它的最后一段）之后，算进它的长度
+        let bytes = { last.slice_bytes_in_buffer };
+        last.slice_bytes_in_buffer = bytes.saturating_add(u32::try_from(pad).unwrap_or(0));
+    }
+
     /// 控制项序列化后的字节（交给 slice 控制缓冲）。
     #[must_use]
     pub fn slice_control_bytes(&self) -> Vec<u8> {
