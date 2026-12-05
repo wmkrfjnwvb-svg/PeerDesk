@@ -9,6 +9,10 @@
 //! 编出来，编码在测量之前做完，不计入解码时间。解码走产品路径 `MfDecoder::open()` + `decode_nv12`；
 //! 对照是同一个解码器不交 D3D 管理器、强制 CPU 解（`MfDecoder::open_cpu_only`，只给测试用，产品默认行为不变）。
 //!
+//! 读回方式（2026-12-05 实机：`Lock2D` 读回占 90% 以上，见 `d3d_readback.rs`）对比四行：显卡 DXVA 加 `Lock2D`（旧路径）、
+//! 加暂存纹理（`CopySubresourceRegion` 进 `D3D11_USAGE_STAGING` 再 `Map`，现在的默认）、经中间默认纹理再进暂存纹理、
+//! 强制 CPU 解。另有 `readback_paths_give_identical_nv12`：同一段码流走各条读回路径，逐帧逐字节比较，有差别就打印帧号和第一个不同的坐标。
+//!
 //! 两种节奏（每种用一个新开的解码器）：
 //! - **每拍都交**（60 Hz，滚动画面 120 帧）：像产品一样只在交帧时取，看当次调用交出画面的比例；交完再问一次、排空，
 //!   看后面还攒着几帧。
@@ -24,6 +28,7 @@
 use std::time::{Duration, Instant};
 
 use peerdesk_e2e::{Action, RealisticDesktop};
+use peerdesk_media::dec_surface::ReadbackMode;
 use peerdesk_media::{HardwareEncoder, MfDecodeProbe};
 
 use super::{quantile, size_from_env, FPS};
@@ -293,8 +298,16 @@ fn decode_latency_of_media_foundation_decoder() {
         );
         type Open = fn() -> Result<MfDecodeProbe, String>;
         type Run = fn(&mut MfDecodeProbe, &[Vec<u8>]) -> (Vec<Row>, usize);
-        let openers: [(&str, Open); 2] = [
-            ("产品（交 D3D 管理器）", MfDecodeProbe::product),
+        let openers: [(&str, Open); 4] = [
+            ("DXVA + Lock2D（旧）", || {
+                MfDecodeProbe::with_readback(ReadbackMode::Lock2d)
+            }),
+            ("DXVA + 暂存纹理（默认）", || {
+                MfDecodeProbe::with_readback(ReadbackMode::Staging)
+            }),
+            ("DXVA + 中间纹理 + 暂存", || {
+                MfDecodeProbe::with_readback(ReadbackMode::ViaDefault)
+            }),
             ("强制 CPU", MfDecodeProbe::cpu_only),
         ];
         let cadences: [(&str, Run, &[Vec<u8>]); 2] = [
@@ -317,4 +330,112 @@ fn decode_latency_of_media_foundation_decoder() {
             }
         }
     }
+}
+
+/// 一路读回方式把整段码流解出来的所有画面（按输出顺序）：每次交帧取当次的，最后问一遍、排空再取完。
+fn collect(
+    mode: ReadbackMode,
+    stream: &[Vec<u8>],
+) -> Result<(String, Vec<peerdesk_core::frame::Nv12>), String> {
+    let mut dec = MfDecodeProbe::with_readback(mode)?;
+    let name = dec.name().to_owned();
+    let mut out = Vec::new();
+    for data in stream {
+        if let (Some(f), _) = dec.decode(data)? {
+            out.push(f);
+        }
+    }
+    dec.drain()?;
+    while let (Some(f), _) = dec.poll()? {
+        out.push(f);
+    }
+    Ok((name, out))
+}
+
+/// 两帧第一个不同字节的说明（帧内坐标）；完全相同时 `None`。
+fn first_difference(
+    a: &peerdesk_core::frame::Nv12,
+    b: &peerdesk_core::frame::Nv12,
+) -> Option<String> {
+    if (a.width(), a.height()) != (b.width(), b.height()) {
+        return Some(format!(
+            "尺寸不同：{}×{} 对 {}×{}",
+            a.width(),
+            a.height(),
+            b.width(),
+            b.height()
+        ));
+    }
+    let w = usize::from(a.width());
+    let luma = w * usize::from(a.height());
+    let at = a.data().iter().zip(b.data()).position(|(x, y)| x != y)?;
+    let (x, y) = (a.data().get(at)?, b.data().get(at)?);
+    Some(if at < luma {
+        format!("亮度 x={} y={}（{x} 对 {y}）", at % w, at / w)
+    } else {
+        let j = at - luma;
+        format!(
+            "色度 x={} y={} 分量 {}（{x} 对 {y}）",
+            j % w / 2,
+            j / w,
+            if j % 2 == 0 { "U" } else { "V" }
+        )
+    })
+}
+
+#[test]
+#[ignore = "测量用，要 Windows：cargo test --release -p peerdesk-e2e --test hw_quality readback_paths_give_identical_nv12 -- --ignored --nocapture"]
+fn readback_paths_give_identical_nv12() {
+    let size = if std::env::var_os("PEERDESK_HWQ_SIZE").is_some() {
+        size_from_env()
+    } else {
+        (2240, 1400)
+    };
+    let mut desk = RealisticDesktop::new(size.0, size.1, 1).unwrap();
+    let mut frames = Vec::new();
+    let (mut w, mut h) = (0, 0);
+    for i in 0..60 {
+        let _ = desk
+            .step(if i % 3 == 0 {
+                Action::Typing
+            } else {
+                Action::Scrolling
+            })
+            .unwrap();
+        let (fw, fh, nv12) = peerdesk_media::screen_to_nv12(desk.screen());
+        (w, h) = (fw, fh);
+        frames.push(nv12);
+    }
+    let (stream, enc_name) = encode_stream(&frames, (w, h), false);
+    println!(
+        "\n# 读回路径逐字节比较：{w}×{h}，{} 帧，码流由 {enc_name} 编出",
+        stream.len()
+    );
+    let (ref_name, reference) = collect(ReadbackMode::Lock2d, &stream).unwrap();
+    println!("基准：{ref_name}，{} 个画面", reference.len());
+    let mut bad = 0;
+    for mode in [ReadbackMode::Staging, ReadbackMode::ViaDefault] {
+        let (name, got) = collect(mode, &stream).unwrap();
+        let mut differing = 0;
+        if got.len() != reference.len() {
+            println!(
+                "  {name}：画面个数 {} 对基准 {}",
+                got.len(),
+                reference.len()
+            );
+            differing += 1;
+        }
+        for (i, (a, b)) in reference.iter().zip(&got).enumerate() {
+            if let Some(why) = first_difference(a, b) {
+                println!("  {name}：第 {i} 帧不同，第一个不同的位置：{why}");
+                differing += 1;
+            }
+        }
+        println!(
+            "{name}：{} 帧比较，{differing} 处不同",
+            got.len().min(reference.len())
+        );
+        bad += differing;
+    }
+    assert_eq!(bad, 0, "读回路径的 NV12 和 Lock2D 不一致，是 bug，先查原因");
 }
