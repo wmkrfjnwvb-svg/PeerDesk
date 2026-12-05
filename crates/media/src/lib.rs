@@ -21,6 +21,9 @@ pub mod checkup;
 mod color;
 pub mod content;
 pub mod converge;
+#[cfg(windows)]
+mod d3d_readback;
+pub mod dec_surface;
 pub mod fake;
 pub mod fitted;
 pub mod fitted_v2;
@@ -926,6 +929,14 @@ impl MfDecodeProbe {
     /// 打不开系统的解码器。
     pub fn product() -> Result<Self, String> {
         mf::MfDecoder::open().map(Self)
+    }
+
+    /// 交 D3D 管理器走显卡，读回方式由调用方指定（对比 `Lock2D`、暂存纹理、经中间纹理）。
+    ///
+    /// # Errors
+    /// 打不开系统的解码器。
+    pub fn with_readback(mode: dec_surface::ReadbackMode) -> Result<Self, String> {
+        mf::MfDecoder::open_with_readback(mode).map(Self)
     }
 
     /// 强制 CPU 解码（不交 D3D 管理器）。

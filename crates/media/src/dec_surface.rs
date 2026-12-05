@@ -1,0 +1,296 @@
+//! 解码输出缓冲池的记账和 NV12 读回的换算（不碰系统接口，Linux 上也编、也测）。
+//!
+//! D3D11 后端（`d3d11dec.rs`，只在 Windows 上编）用这里的东西：
+//! - [`SlotPool`]：哪几个输出缓冲在用。一个缓冲被 DPB、调用方手里的帧、正在解的图各持有一份 [`Slot`]，
+//!   最后一份放掉时缓冲才回到空闲。和 Chromium `D3DPictureBuffer` 的 `in_client_use`、`in_picture_use`
+//!   两个标记等价，只是用引用计数代替手工标记，不会漏还。
+//! - [`pool_size`]：缓冲池要多大。
+//! - [`nv12_from_mapped`]：把映射出来的 NV12 暂存纹理（每行有对齐，色度紧接在亮度之后）裁成画面大小的 [`Nv12`]。
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use peerdesk_core::frame::Nv12;
+
+/// 显卡解出的 NV12 怎么读回内存（`PEERDESK_MF_READBACK` 选，默认暂存纹理）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadbackMode {
+    /// 在显卡上拷进自己的暂存纹理（`D3D11_USAGE_STAGING`），映射后拷出。默认。
+    #[default]
+    Staging,
+    /// 先在显卡上拷进一张普通（非数组）的默认用法纹理，再拷进暂存纹理（某些驱动拷数组纹理的切片很慢，测量用）。
+    ViaDefault,
+    /// 旧路径：Media Foundation 的 `Lock2D` 直接读显存映射（实测在 Intel Iris Xe 上约 360 MB/s）。
+    Lock2d,
+}
+
+impl ReadbackMode {
+    /// 解析环境变量的值（`None` 或空是默认）。
+    ///
+    /// # Errors
+    /// 不认识的值（调用方记一条日志，用默认）。
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("" | "staging") => Ok(Self::Staging),
+            Some("via-default") => Ok(Self::ViaDefault),
+            Some("lock2d") => Ok(Self::Lock2d),
+            Some(other) => Err(format!(
+                "PEERDESK_MF_READBACK={other} 不认识（可以是 staging、via-default、lock2d），用默认的 staging"
+            )),
+        }
+    }
+}
+
+/// 输出缓冲下标在 DXVA 结构里只有 7 位（`DXVA_PicEntry_H264::Index7Bits`）。
+pub const MAX_SLOTS: usize = 128;
+
+/// 缓冲池要多大，也就是同时要有几个输出缓冲。
+///
+/// = DPB 大小（参考帧）+ 1（正在解的这一帧）+ `held_by_caller`（调用方还没还的帧）。
+/// Chromium 按 `DPB + kMaxVideoFrames(4) + 1 + 1` 留（给显示管线里排队的帧和覆盖层）；我们的调用方读回之后马上还，
+/// 不排队，所以只留调用方实际会拿着的数量。显卡要求的最少渲染目标数（`ConfigMinRenderTargetBuffCount`）更多时取它。
+///
+/// # Errors
+/// 超过 [`MAX_SLOTS`]（DXVA 的下标装不下）。
+pub fn pool_size(
+    dpb_size: usize,
+    held_by_caller: usize,
+    driver_minimum: usize,
+) -> Result<usize, String> {
+    let wanted = dpb_size.saturating_add(1).saturating_add(held_by_caller);
+    let n = wanted.max(driver_minimum);
+    if n > MAX_SLOTS {
+        return Err(format!(
+            "需要 {n} 个输出缓冲（参考帧 {dpb_size}、调用方拿着 {held_by_caller}、显卡要求至少 {driver_minimum}），\
+             超过 DXVA 下标能表示的 {MAX_SLOTS} 个"
+        ));
+    }
+    Ok(n)
+}
+
+/// 一个输出缓冲的占用凭证。最后一份克隆放掉时缓冲回到空闲。
+#[derive(Debug)]
+pub struct Slot {
+    index: u8,
+    generation: u64,
+    used: Rc<Vec<Cell<bool>>>,
+}
+
+impl Slot {
+    /// 缓冲在池里的下标（也是 DXVA 里的 `Index7Bits`）。
+    #[must_use]
+    pub fn index(&self) -> u8 {
+        self.index
+    }
+
+    /// 它属于第几代池（换序列重建会话后，旧的帧不能再拿去读）。
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(flag) = self.used.get(usize::from(self.index)) {
+            flag.set(false);
+        }
+    }
+}
+
+/// 输出缓冲池的占用表。
+#[derive(Debug)]
+pub struct SlotPool {
+    used: Rc<Vec<Cell<bool>>>,
+    generation: u64,
+}
+
+impl SlotPool {
+    /// 建 `n` 个缓冲（`n` 不超过 [`MAX_SLOTS`]，由 [`pool_size`] 保证），属于第 `generation` 代。
+    #[must_use]
+    pub fn new(n: usize, generation: u64) -> Self {
+        Self {
+            used: Rc::new((0..n).map(|_| Cell::new(false)).collect()),
+            generation,
+        }
+    }
+
+    /// 缓冲个数。
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.used.len()
+    }
+
+    /// 没有缓冲。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.used.is_empty()
+    }
+
+    /// 正在被占用的缓冲个数。
+    #[must_use]
+    pub fn in_use(&self) -> usize {
+        self.used.iter().filter(|c| c.get()).count()
+    }
+
+    /// 占一个空闲缓冲；没有空闲的返回 `None`（上层按“没有输出缓冲”处理，等调用方还帧）。
+    #[must_use]
+    pub fn acquire(&self) -> Option<Rc<Slot>> {
+        let (i, flag) = self.used.iter().enumerate().find(|(_, c)| !c.get())?;
+        let index = u8::try_from(i).ok()?;
+        flag.set(true);
+        Some(Rc::new(Slot {
+            index,
+            generation: self.generation,
+            used: Rc::clone(&self.used),
+        }))
+    }
+}
+
+/// 映射出来的 NV12（暂存纹理）裁成画面大小的 [`Nv12`]，只拷贝，不转颜色。
+///
+/// `mapped` 是整块映射内存：亮度 `coded_height` 行、每行 `pitch` 字节，色度紧接着（`coded_height / 2` 行，行距相同）——
+/// 和 FFmpeg 读回 D3D11 NV12 纹理的做法一样（色度起点 = `pitch × 纹理高度`）。`shown` 是去掉裁剪的画面尺寸，取偶数。
+///
+/// # Errors
+/// 映射内存比声明的尺寸短，或画面尺寸不合法。
+pub fn nv12_from_mapped(
+    mapped: &[u8],
+    pitch: usize,
+    coded_height: usize,
+    shown: (usize, usize),
+) -> Result<Nv12, String> {
+    let luma = pitch.saturating_mul(coded_height);
+    let chroma = pitch.saturating_mul(coded_height / 2);
+    if mapped.len() < luma.saturating_add(chroma) {
+        return Err(format!(
+            "映射出的 NV12 只有 {} 字节，行距 {pitch}、高 {coded_height} 要 {}",
+            mapped.len(),
+            luma.saturating_add(chroma)
+        ));
+    }
+    let too_big = || format!("画面 {}×{} 太大", shown.0, shown.1);
+    let (w, h) = (
+        u16::try_from(shown.0).map_err(|_| too_big())?,
+        u16::try_from(shown.1).map_err(|_| too_big())?,
+    );
+    if shown.0 > pitch || shown.1 > coded_height {
+        return Err(format!(
+            "画面 {}×{} 比映射出的 {pitch}×{coded_height} 大",
+            shown.0, shown.1
+        ));
+    }
+    let (y, uv) = mapped.split_at(luma);
+    Nv12::from_planes(w, h, y, pitch, uv, pitch).map_err(|e| format!("画面尺寸不对：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readback_mode_parses_the_switch() {
+        assert_eq!(ReadbackMode::parse(None), Ok(ReadbackMode::Staging));
+        assert_eq!(ReadbackMode::parse(Some("")), Ok(ReadbackMode::Staging));
+        assert_eq!(
+            ReadbackMode::parse(Some(" lock2d ")),
+            Ok(ReadbackMode::Lock2d)
+        );
+        assert_eq!(
+            ReadbackMode::parse(Some("via-default")),
+            Ok(ReadbackMode::ViaDefault)
+        );
+        assert_eq!(
+            ReadbackMode::parse(Some("staging")),
+            Ok(ReadbackMode::Staging)
+        );
+        let err = ReadbackMode::parse(Some("fast")).unwrap_err();
+        assert!(err.contains("fast") && err.contains("lock2d"), "{err}");
+        assert_eq!(ReadbackMode::default(), ReadbackMode::Staging);
+    }
+
+    #[test]
+    fn pool_size_is_dpb_plus_one_plus_held() {
+        // 参考帧 4、调用方拿 2：4 + 1 + 2
+        assert_eq!(pool_size(4, 2, 0), Ok(7));
+        assert_eq!(pool_size(1, 0, 0), Ok(2));
+        // 显卡要得更多时取显卡的
+        assert_eq!(pool_size(1, 1, 8), Ok(8));
+        // DXVA 下标只有 7 位
+        assert_eq!(pool_size(MAX_SLOTS - 2, 1, 0), Ok(MAX_SLOTS));
+        let err = pool_size(MAX_SLOTS - 1, 1, 0).unwrap_err();
+        assert!(err.contains("128"), "{err}");
+        assert!(pool_size(0, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn a_slot_is_free_only_after_every_holder_lets_go() {
+        let pool = SlotPool::new(3, 7);
+        assert_eq!((pool.len(), pool.is_empty(), pool.in_use()), (3, false, 0));
+        let a = pool.acquire().unwrap();
+        let b = pool.acquire().unwrap();
+        assert_eq!((a.index(), b.index(), a.generation()), (0, 1, 7));
+        // DPB 和调用方各拿一份：克隆
+        let dpb_copy = Rc::clone(&a);
+        drop(a);
+        assert_eq!(pool.in_use(), 2, "还有一份没放，不能回到空闲");
+        let c = pool.acquire().unwrap();
+        assert_eq!(c.index(), 2);
+        assert!(pool.acquire().is_none(), "三个都在用");
+        drop(dpb_copy);
+        assert_eq!(pool.in_use(), 2);
+        // 空出来的是下标最小的那个
+        let again = pool.acquire().unwrap();
+        assert_eq!(again.index(), 0);
+        drop((b, c, again));
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
+    fn slots_may_outlive_the_pool_without_harm() {
+        let pool = SlotPool::new(1, 1);
+        let s = pool.acquire().unwrap();
+        drop(pool);
+        drop(s);
+        assert!(SlotPool::new(0, 0).acquire().is_none());
+    }
+
+    /// 暂存纹理：行距 8（比宽度 6 多出对齐），高 4，画面 6×4 里取 6×2（裁掉下面两行）。
+    /// 预期值手算：亮度第 r 行第 c 列 = 10·r + c；色度第 r 行第 c 列 = 100 + 10·r + c；
+    /// 裁成 6×2：亮度取第 0、1 行的前 6 个，色度取第 0 行的前 6 个（2 行亮度对应 1 行色度）。
+    #[test]
+    fn nv12_rows_are_unpadded_and_chroma_follows_the_whole_texture() {
+        let (pitch, coded_h) = (8usize, 4usize);
+        let mut mapped = Vec::new();
+        for r in 0..coded_h {
+            for c in 0..pitch {
+                mapped.push(u8::try_from(10 * r + c).unwrap());
+            }
+        }
+        for r in 0..coded_h / 2 {
+            for c in 0..pitch {
+                mapped.push(u8::try_from(100 + 10 * r + c).unwrap());
+            }
+        }
+        let nv12 = nv12_from_mapped(&mapped, pitch, coded_h, (6, 2)).unwrap();
+        assert_eq!((nv12.width(), nv12.height()), (6, 2));
+        assert_eq!(
+            nv12.data(),
+            &[0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 100, 101, 102, 103, 104, 105]
+        );
+        // 奇数画面尺寸取偶数
+        let odd = nv12_from_mapped(&mapped, pitch, coded_h, (5, 3)).unwrap();
+        assert_eq!((odd.width(), odd.height()), (4, 2));
+    }
+
+    #[test]
+    fn nv12_rejects_short_or_inconsistent_mappings() {
+        let short = nv12_from_mapped(&[0; 10], 8, 4, (4, 4)).unwrap_err();
+        assert!(short.contains("10"), "{short}");
+        let big = nv12_from_mapped(&[0; 48], 8, 4, (9, 4)).unwrap_err();
+        assert!(big.contains("比"), "{big}");
+        assert!(nv12_from_mapped(&[0; 48], 8, 4, (8, 5)).is_err());
+        assert!(nv12_from_mapped(&[0; 48], 8, 4, (70_000, 4)).is_err());
+        assert!(nv12_from_mapped(&[0; 48], 8, 4, (0, 0)).is_err());
+    }
+}

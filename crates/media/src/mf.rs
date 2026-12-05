@@ -31,6 +31,8 @@ use std::mem::ManuallyDrop;
 use std::sync::{Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::d3d_readback::StagingReader;
+use crate::dec_surface::ReadbackMode;
 use crate::gpu_quirks::{self, GpuIdentity, Vendor, Verdict, Workarounds};
 use crate::texture_gate::TextureGate;
 use peerdesk_core::frame::Nv12;
@@ -76,7 +78,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH264DecoderMFT, IMF2DBuffer, IMFAttributes, IMFDXGIDeviceManager,
+    CLSID_MSH264DecoderMFT, IMF2DBuffer, IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager,
     MFCreateDXGIDeviceManager, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_ENUM_ADAPTER_LUID,
     MFT_MESSAGE_SET_D3D_MANAGER, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_DEFAULT_STRIDE,
     MF_MT_MINIMUM_DISPLAY_APERTURE, MF_SA_D3D11_AWARE, MF_VIDEO_MAX_MB_PER_SEC,
@@ -1997,6 +1999,11 @@ pub struct MfDecoder {
     frame: i64,
     /// 测量用：读回（取画面、Lock2D、拷进内存）累计用的时间，见 [`Self::take_read_time`]。
     read_time: Duration,
+    /// 显卡画面怎么读回（默认暂存纹理，`PEERDESK_MF_READBACK=lock2d` 退回旧路径）。
+    readback: ReadbackMode,
+    staging: StagingReader,
+    /// 暂存纹理读回失败过（原因已经记过一条日志）：这一路画面之后用 `Lock2D`，直到输出格式变了再试。
+    staging_failed: bool,
     _d3d: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
 }
 
@@ -2021,7 +2028,23 @@ fn le_i32(bytes: &[u8], at: usize) -> Option<i32> {
 impl MfDecoder {
     /// 打开系统的 H.264 解码器。
     pub fn open() -> Result<Self, String> {
-        Self::open_with(true)
+        let mode = match ReadbackMode::parse(std::env::var("PEERDESK_MF_READBACK").ok().as_deref())
+        {
+            Ok(mode) => mode,
+            Err(why) => {
+                log::warn!("{why}");
+                ReadbackMode::default()
+            }
+        };
+        Self::open_with(true, mode)
+    }
+
+    /// 测量用：指定读回方式（`decode_latency` 对比 `Lock2D`、暂存纹理、经中间纹理三种）。产品只用 [`Self::open`]。
+    ///
+    /// # Errors
+    /// 打不开系统的解码器。
+    pub fn open_with_readback(mode: ReadbackMode) -> Result<Self, String> {
+        Self::open_with(true, mode)
     }
 
     /// 测量用（`hw_quality/decode_latency.rs` 的对照）：不交 D3D 管理器，强制在 CPU 上解。产品只用 [`Self::open`]。
@@ -2029,10 +2052,10 @@ impl MfDecoder {
     /// # Errors
     /// 打不开系统的解码器。
     pub fn open_cpu_only() -> Result<Self, String> {
-        Self::open_with(false)
+        Self::open_with(false, ReadbackMode::Lock2d)
     }
 
-    fn open_with(allow_d3d: bool) -> Result<Self, String> {
+    fn open_with(allow_d3d: bool, readback: ReadbackMode) -> Result<Self, String> {
         // SAFETY: 同 MfEncoder::open；以下是对刚创建的 COM 对象的方法调用，参数是本地值。
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -2082,7 +2105,13 @@ impl MfDecoder {
                 None
             };
             let name = if d3d.is_some() {
-                "Media Foundation（显卡 DXVA）"
+                match readback {
+                    ReadbackMode::Staging => "Media Foundation（显卡 DXVA，暂存纹理读回）",
+                    ReadbackMode::ViaDefault => {
+                        "Media Foundation（显卡 DXVA，经中间纹理再暂存读回）"
+                    }
+                    ReadbackMode::Lock2d => "Media Foundation（显卡 DXVA，Lock2D 读回）",
+                }
             } else if allow_d3d {
                 "Media Foundation（CPU）"
             } else {
@@ -2108,6 +2137,9 @@ impl MfDecoder {
                 stride: 0,
                 frame: 0,
                 read_time: Duration::ZERO,
+                readback,
+                staging: StagingReader::new(readback),
+                staging_failed: false,
                 _d3d: d3d,
             };
             dec.select_output()?;
@@ -2160,6 +2192,8 @@ impl MfDecoder {
 
     /// 选 NV12 输出，记下尺寸、每行字节、实际画面区域。开始时和画面尺寸变了（STREAM_CHANGE）时调用。
     fn select_output(&mut self) -> Result<(), String> {
+        // 输出格式变了：暂存读回再试一次（上次失败的原因可能是旧格式）
+        self.staging_failed = false;
         // SAFETY: 对解码器和它给出的格式对象的方法调用，输出参数指向局部变量。
         unsafe {
             let mut i = 0u32;
@@ -2225,6 +2259,44 @@ impl MfDecoder {
             crate::color::nv12_to_rgb(y, uv, w, w, h, &mut rgb);
             (w, h, rgb)
         }))
+    }
+
+    /// 画面在显卡纹理里时，拷进暂存纹理读回（比 `Lock2D` 快得多，见 `d3d_readback.rs`）。
+    /// 不是显卡缓冲（CPU 解码的画面）、或要求用 `Lock2D` 时返回 `None`；暂存读回失败时写一条日志（原因和后果）、
+    /// 之后这一路画面用 `Lock2D`，返回 `None`。
+    fn read_via_texture(&mut self, buffer: &IMFMediaBuffer) -> Option<Nv12> {
+        if self.readback == ReadbackMode::Lock2d || self.staging_failed {
+            return None;
+        }
+        let dxgi = buffer.cast::<IMFDXGIBuffer>().ok()?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: 输出参数指向局部变量；成功时 `raw` 是带一份引用计数的 `ID3D11Texture2D`，交给 `from_raw` 接管。
+        let texture = unsafe {
+            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)
+                .map_err(|e| err("取解码输出的纹理", &e))
+                .and_then(|()| {
+                    if raw.is_null() {
+                        Err("解码输出的纹理是空的".to_owned())
+                    } else {
+                        Ok(ID3D11Texture2D::from_raw(raw))
+                    }
+                })
+        };
+        // SAFETY: 读子资源下标。
+        let index = unsafe { dxgi.GetSubresourceIndex() }.map_err(|e| err("取子资源下标", &e));
+        let result = texture
+            .and_then(|t| index.map(|i| (t, i)))
+            .and_then(|(t, i)| self.staging.read(&t, i, self.shown));
+        match result {
+            Ok(nv12) => Some(nv12),
+            Err(why) => {
+                log::warn!(
+                    "Windows 解码读回：暂存纹理失败（{why}），这一路画面改用 Lock2D（慢，4K 屏上一帧多花约 10 ms）"
+                );
+                self.staging_failed = true;
+                None
+            }
+        }
     }
 
     /// 解一帧（Annex B），交出 NV12：显卡解出的画面拷回内存一次（只拷贝，不转颜色）。
@@ -2314,7 +2386,7 @@ impl MfDecoder {
         picture
     }
 
-    fn read_inner(&self, sample: &IMFSample) -> Result<Nv12, String> {
+    fn read_inner(&mut self, sample: &IMFSample) -> Result<Nv12, String> {
         let (w, h) = self.shown;
         let size = (
             u16::try_from(w).map_err(|_| "画面太大".to_owned())?,
@@ -2322,11 +2394,14 @@ impl MfDecoder {
         );
         let rows = self.coded.1;
         let picture;
+        // SAFETY: 取样本里的缓冲区。
+        let buffer =
+            unsafe { sample.ConvertToContiguousBuffer() }.map_err(|e| err("取画面", &e))?;
+        if let Some(nv12) = self.read_via_texture(&buffer) {
+            return Ok(nv12);
+        }
         // SAFETY: Lock/Lock2D 返回的指针在对应的 Unlock 之前有效，读取长度按缓冲区实际长度截断。
         unsafe {
-            let buffer = sample
-                .ConvertToContiguousBuffer()
-                .map_err(|e| err("取画面", &e))?;
             if let Ok(two_d) = buffer.cast::<IMF2DBuffer>() {
                 let mut ptr: *mut u8 = std::ptr::null_mut();
                 let mut pitch = 0i32;
