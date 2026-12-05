@@ -47,7 +47,11 @@ pub mod stall;
 #[cfg(any(windows, test))]
 mod texture_gate;
 #[cfg(target_os = "linux")]
+mod va_libs;
+#[cfg(target_os = "linux")]
 mod vaapi;
+#[cfg(target_os = "linux")]
+mod vadl;
 use backend::{EncoderBackend, Finished, FrameAsk, FrameInput, Rates, Submitted};
 use peerdesk_core::error::Error;
 #[cfg(feature = "soft")]
@@ -833,6 +837,16 @@ fn note_capture_adapter(luid: u64) {
 #[cfg(any(windows, test))]
 fn capture_adapter() -> Option<u64> {
     Some(CAPTURE_ADAPTER.load(std::sync::atomic::Ordering::Relaxed)).filter(|luid| *luid != 0)
+}
+
+/// Linux：硬件编解码要的系统库（libva、libva-drm、libgbm）有没有装。它们运行时才加载，没装不影响启动，
+/// 只是用软件编码；`peerdesk hw-check` 和日志用这个说明原因。
+///
+/// # Errors
+/// 缺库（缺哪个、装哪个包）或者库太旧。
+#[cfg(target_os = "linux")]
+pub fn hardware_libs() -> Result<(), String> {
+    vadl::ensure()
 }
 
 /// 打开硬件编码器的函数：（宽, 高, 帧率, 码率）。

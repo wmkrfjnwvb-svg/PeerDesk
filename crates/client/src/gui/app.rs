@@ -89,6 +89,11 @@ pub fn run() -> u8 {
         // 缺系统库重试也没用：让进程守护停手，不要每几秒重启一次
         return crate::EXIT_NO_RETRY;
     }
+    // 硬件编码用的库是可选的：缺了只提醒，不拦（程序用软件编码）
+    #[cfg(target_os = "linux")]
+    if let Some(hint) = crate::libcheck::optional_hint() {
+        log::warn!("{hint}");
+    }
     let lang = effective_lang(&default_data_dir());
     peerdesk_net::rendezvous::set_prefer_ipv6(lang.prefers_ipv6());
     let s = strings(lang);

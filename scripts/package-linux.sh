@@ -3,7 +3,7 @@
 # 图标由 scripts/make-icons.py 生成（packaging/icons/）。
 # 用法：scripts/package-linux.sh [输出目录，默认 dist]
 # 在尽量老的发行版上构建（CI 用 Ubuntu 22.04），新的发行版都能运行（glibc 向后兼容）。
-# 前置：sudo apt install libasound2-dev
+# 前置：sudo apt install libasound2-dev libva-dev libgbm-dev libdrm-dev libclang-dev（libva、libgbm 只在构建时要；运行时可选）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 out=$(mkdir -p "${1:-dist}" && cd "${1:-dist}" && pwd)
@@ -15,6 +15,12 @@ stage="target/package/$name"
 rm -rf "$stage" && mkdir -p "$stage"
 cp target/release/peerdesk "$stage/"
 strip "$stage/peerdesk" || true
+# 防回退：libva、libgbm 必须是运行时加载（crates/media/src/vadl.rs），不能出现在 DT_NEEDED 里，
+# 否则没装这几个库的机器上程序在 main 之前就被系统加载器拒绝，连软件编码的退路都走不到
+if readelf -d "$stage/peerdesk" | grep NEEDED | grep -E 'libva|libgbm|libdrm'; then
+  echo "错误：peerdesk 硬性依赖了 libva、libgbm（见上面的 NEEDED），没装这些库的机器起不来。检查 crates/media/src/vadl.rs 的转发桩是不是少了函数。" >&2
+  exit 1
+fi
 cp packaging/linux/peerdesk.desktop "packaging/linux/测试说明.txt" "$stage/"
 cp packaging/icons/peerdesk-256.png "$stage/peerdesk.png"
 cat > "$stage/install.sh" <<'SH'
@@ -27,6 +33,15 @@ install -m 755 peerdesk ~/.local/bin/peerdesk
 sed "s|^Exec=.*|Exec=$HOME/.local/bin/peerdesk|" peerdesk.desktop > ~/.local/share/applications/peerdesk.desktop
 cp peerdesk.png ~/.local/share/icons/hicolor/256x256/apps/peerdesk.png
 echo "已安装：应用菜单里搜索 PeerDesk。"
+# 硬件编码用的库是可选的（运行时才加载，没有就用软件编码）：缺了提醒一下，不拦
+libs=$({ ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null || true; })
+for so in libva.so.2 libva-drm.so.2 libgbm.so.1; do
+  if ! grep -q "$so" <<<"$libs"; then
+    echo "提示：没找到 $so，PeerDesk 会用软件编码（能用，但更占 CPU）。"
+    echo "      Debian / Ubuntu 上运行 sudo apt install libva2 libva-drm2 libgbm1 可开启硬件编码。"
+    break
+  fi
+done
 SH
 chmod +x "$stage/install.sh"
 echo "需要的动态库（目标机器上要有）："
@@ -52,8 +67,8 @@ Version: $version~$short
 Architecture: amd64
 Maintainer: PeerDesk <noreply@peerdesk.invalid>
 Installed-Size: $size
-Depends: libc6 (>= 2.35), libasound2 | libasound2t64, libxkbcommon0, libxkbcommon-x11-0, libgl1, libegl1, libx11-6, libx11-xcb1, libxcursor1, libxrandr2, libxi6, libxtst6, libxdamage1, libxfixes3, libxext6, libva2, libva-drm2, libgbm1
-Recommends: fonts-noto-cjk
+Depends: libc6 (>= 2.35), libasound2 | libasound2t64, libxkbcommon0, libxkbcommon-x11-0, libgl1, libegl1, libx11-6, libx11-xcb1, libxcursor1, libxrandr2, libxi6, libxtst6, libxdamage1, libxfixes3, libxext6
+Recommends: fonts-noto-cjk, libva2, libva-drm2, libgbm1
 Section: net
 Priority: optional
 Homepage: https://github.com/wmkrfjnwvb-svg/PeerDesk

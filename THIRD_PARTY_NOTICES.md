@@ -472,3 +472,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Implib.so（只借思路，没有拷贝代码）
+
+`crates/media/src/vadl.rs` 用“转发桩 + `dlopen`/`dlsym` 填槽”的办法让 libva、libgbm 在运行时才加载，思路来自
+[Implib.so](https://github.com/yugr/Implib.so)（MIT）。桩的汇编和加载代码是本仓库自己写的，没有使用它的代码，所以不需要附带它的许可证文本；
+在这里写明出处。
