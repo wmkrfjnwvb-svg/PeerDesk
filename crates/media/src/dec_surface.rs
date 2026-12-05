@@ -147,6 +147,57 @@ impl SlotPool {
     }
 }
 
+/// 显卡列出的一种解码配置（`D3D11_VIDEO_DECODER_CONFIG`）里我们关心的字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigInfo {
+    /// `ConfigBitstreamRaw`：1 是原始码流加完整的宏块控制，2 是 `DXVA_Slice_H264_Short`（只给 slice 的位置，片头由驱动自己读）。
+    pub bitstream_raw: u32,
+    /// `ConfigDecoderSpecific`（第 14 位见 [`single_texture_wanted`]）。
+    pub decoder_specific: u16,
+    /// `ConfigMinRenderTargetBuffCount`：显卡要求至少这么多输出缓冲。
+    pub min_render_targets: u16,
+}
+
+/// H.264 要选 `ConfigBitstreamRaw == 2`（`DXVA_Slice_H264_Short`，和 Chromium `d3d11_video_decoder_wrapper.cc` 一样），
+/// 取第一个符合的。
+///
+/// # Errors
+/// 一个都没有（说明驱动只给长格式，我们不做；原因里列出显卡给的）。
+pub fn choose_config(configs: &[ConfigInfo]) -> Result<usize, String> {
+    configs
+        .iter()
+        .position(|c| c.bitstream_raw == 2)
+        .ok_or_else(|| {
+            let seen: Vec<String> = configs
+                .iter()
+                .map(|c| c.bitstream_raw.to_string())
+                .collect();
+            format!(
+                "显卡的 H.264 解码配置里没有短格式（ConfigBitstreamRaw == 2）；它给的是 [{}]；改用系统解码器",
+                seen.join("、")
+            )
+        })
+}
+
+/// `ConfigDecoderSpecific` 的第 14 位：1 是每帧一张单独的纹理，0 是一张带多个切片的纹理数组
+/// （DXVA H.264 规范；Chromium `D3DDecoderConfigurator` 的 `UseSingleTexture`）。
+#[must_use]
+pub const fn single_texture_wanted(decoder_specific: u16) -> bool {
+    decoder_specific & (1 << 14) != 0
+}
+
+/// `DecoderBeginFrame` 返回这两个值说明显卡还忙，再调一次（`E_PENDING`、`D3DERR_WASSTILLDRAWING`）。
+#[must_use]
+pub const fn is_busy_hresult(hresult: i32) -> bool {
+    hresult == 0x8000_000Au32.cast_signed() || hresult == 0x8876_021Cu32.cast_signed()
+}
+
+/// `PEERDESK_D3D11_DECODE` 的值：只有 `1` 打开我们自己的 D3D11 解码器（步骤 3 的试验开关，默认走系统解码器）。
+#[must_use]
+pub fn d3d11_decode_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
 /// 映射出来的 NV12（暂存纹理）裁成画面大小的 [`Nv12`]，只拷贝，不转颜色。
 ///
 /// `mapped` 是整块映射内存：亮度 `coded_height` 行、每行 `pitch` 字节，色度紧接着（`coded_height / 2` 行，行距相同）——
@@ -315,6 +366,49 @@ mod tests {
         let (y, uv) = mapped.split_at(pitch * coded_h);
         let old = Nv12::from_planes(178, 34, y, pitch, uv, pitch).unwrap();
         assert_eq!(plain, old);
+    }
+
+    #[test]
+    fn config_choice_takes_the_short_slice_format() {
+        let cfg = |raw, spec| ConfigInfo {
+            bitstream_raw: raw,
+            decoder_specific: spec,
+            min_render_targets: 0,
+        };
+        assert_eq!(choose_config(&[cfg(1, 0), cfg(2, 0), cfg(2, 1)]), Ok(1));
+        let why = choose_config(&[cfg(1, 0), cfg(1, 0)]).unwrap_err();
+        assert!(
+            why.contains("[1、1]") && why.contains("系统解码器"),
+            "{why}"
+        );
+        assert!(choose_config(&[]).unwrap_err().contains("[]"));
+    }
+
+    #[test]
+    fn texture_layout_bit_is_bit_14() {
+        assert!(!single_texture_wanted(0));
+        assert!(!single_texture_wanted(!(1 << 14)));
+        assert!(single_texture_wanted(1 << 14));
+        assert!(single_texture_wanted(u16::MAX));
+    }
+
+    #[test]
+    fn busy_hresults_are_pending_and_still_drawing() {
+        // E_PENDING = 0x8000000A，D3DERR_WASSTILLDRAWING = 0x8876021C
+        assert!(is_busy_hresult(0x8000_000Au32.cast_signed()));
+        assert!(is_busy_hresult(0x8876_021Cu32.cast_signed()));
+        assert!(!is_busy_hresult(0));
+        assert!(!is_busy_hresult(0x8007_000Eu32.cast_signed())); // E_OUTOFMEMORY
+    }
+
+    #[test]
+    fn d3d11_switch_is_off_unless_one() {
+        assert!(d3d11_decode_enabled(Some("1")));
+        assert!(d3d11_decode_enabled(Some(" 1 ")));
+        assert!(!d3d11_decode_enabled(None));
+        assert!(!d3d11_decode_enabled(Some("")));
+        assert!(!d3d11_decode_enabled(Some("0")));
+        assert!(!d3d11_decode_enabled(Some("true")));
     }
 
     #[test]

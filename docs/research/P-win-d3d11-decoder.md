@@ -294,6 +294,14 @@ eframe 0.32 用 glow 后端，Windows 上走 WGL 上下文（不是 ANGLE）。
 - 每个状态有出口和时限（CLAUDE.md 的状态机规矩）：缺参考帧、frame_num 缺口、DPB 溢出、没有关键帧开头，都要有明确的结论和日志，并通过 `Result` 告诉上层“请求关键帧”。
 - 验证：用 `dummy` 后端（只记录调用）跑 cros-codecs 的测试码流，对比输出顺序和 POC；再用我们自己编码器（OpenH264、MF 编码器）出的码流；加丢包注入（丢一个 P 帧、丢关键帧）看恢复行为。
 
+**步骤 3 现状（2026-12-05，代码已写，等办公室实机数据）**：`crates/media/src/d3d11dec.rs`（约 560 行，系统接口文件）实现 `H264Backend`（`D3d11Backend`）和对外的 `D3d11Decoder`（状态机加后端，读回复用 `StagingReader`）。
+`PEERDESK_D3D11_DECODE=1` 时 `open_system_hardware_decoder` 先试它，打不开写日志回到 `MfDecoder`；`PEERDESK_D3D11_SINGLE_TEXTURE=1` 强制单张纹理（排查数组纹理出花）。
+纯数据的决定放在 `dec_surface.rs`（Linux 上测）：选配置（`ConfigBitstreamRaw == 2`）、纹理数组还是单张（`ConfigDecoderSpecific` 第 14 位）、`DecoderBeginFrame` 忙的 HRESULT、开关解析。
+`decode_latency` 加一行“D3D11 解码器（自己的）”；`readback_paths_give_identical_nv12` 把它和 Lock2D 的 MF 基准逐字节比。运行方式不变。
+和 Chromium 的差别（都在文件头注释里）：`DecoderBeginFrame` 放在 `submit_picture` 里（出错没有开着的帧要收拾）；`DecoderBeginFrame` 忙时有 500 ms 时限（Chromium 无限让出）；
+码流缓冲不补 128 字节对齐（Chromium 没补，FFmpeg 补；实机若在大帧上花屏先查这个）。
+**还没做（步骤 4）**：需要关键帧时现在返回 `Err`（`AutoH264Decoder` 会整个改软解），请求发送端出关键帧的接线、回退链 `MfDecoder` → OpenH264 还没接；`PEERDESK_D3D11_DECODE` 因此只是试验开关。
+
 **步骤 3：D3D11 后端（约 900 行，Windows 实机）**
 - `crates/media/src/d3d11dec.rs`（系统接口文件，`unsafe` 都带 `// SAFETY:`）：选 GUID、`ConfigBitstreamRaw == 2`、`CreateVideoDecoder`、建纹理数组（第 14 位决定数组还是单张）、输出视图、
   `DecoderBeginFrame` 重试、4 种缓冲的取和还、`SubmitDecoderBuffers`、`DecoderEndFrame`、缓冲占用标记。

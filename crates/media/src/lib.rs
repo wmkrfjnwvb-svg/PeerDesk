@@ -22,6 +22,8 @@ mod color;
 pub mod content;
 pub mod converge;
 #[cfg(windows)]
+mod d3d11dec;
+#[cfg(windows)]
 mod d3d_readback;
 pub mod dec_surface;
 pub mod dxva_h264;
@@ -329,6 +331,22 @@ impl HardwareDecoder for mf::MfDecoder {
     }
 }
 
+#[cfg(windows)]
+impl HardwareDecoder for d3d11dec::D3d11Decoder {
+    fn name(&self) -> &str {
+        d3d11dec::D3d11Decoder::name(self)
+    }
+    fn decode(&mut self, data: &[u8]) -> Result<Option<(usize, usize, Vec<u32>)>, String> {
+        d3d11dec::D3d11Decoder::decode(self, data)
+    }
+    fn decode_nv12(&mut self, data: &[u8]) -> Result<Option<Nv12>, String> {
+        d3d11dec::D3d11Decoder::decode_nv12(self, data)
+    }
+    fn gives_nv12(&self) -> bool {
+        true
+    }
+}
+
 /// 本系统的硬件解码器（目前只有 macOS）。`PEERDESK_HW=0` 关掉。
 ///
 /// # Errors
@@ -343,6 +361,16 @@ pub fn open_system_hardware_decoder() -> Result<Box<dyn HardwareDecoder>, String
     }
     #[cfg(windows)]
     {
+        // 试验中：我们自己的 D3D11 解码器（`PEERDESK_D3D11_DECODE=1`），打不开就用系统解码器并写明原因
+        if dec_surface::d3d11_decode_enabled(std::env::var("PEERDESK_D3D11_DECODE").ok().as_deref())
+        {
+            match d3d11dec::D3d11Decoder::open() {
+                Ok(d) => return Ok(Box::new(d)),
+                Err(why) => {
+                    log::warn!("D3D11 硬件解码打不开，改用系统解码器（Media Foundation）：{why}");
+                }
+            }
+        }
         Ok(Box::new(mf::MfDecoder::open()?))
     }
     #[cfg(target_os = "linux")]
@@ -902,11 +930,18 @@ impl ReadSplit {
     }
 }
 
-/// 测量用（`crates/e2e/tests/hw_quality/decode_latency.rs`），产品不用：产品的 `MfDecoder`，另外能强制在 CPU 上解
-/// （不交 D3D 管理器，做对照），并把读回画面（取画面、Lock2D、拷贝）的时间单独交出来。
+/// 测量用（`crates/e2e/tests/hw_quality/decode_latency.rs`），产品不用：产品的 `MfDecoder`（另外能强制在 CPU 上解，
+/// 不交 D3D 管理器，做对照），或我们自己的 D3D11 解码器（`d3d11dec.rs`）；把读回画面（取画面、Lock2D、拷贝）的时间单独交出来。
 #[cfg(windows)]
 #[derive(Debug)]
-pub struct MfDecodeProbe(mf::MfDecoder);
+pub struct MfDecodeProbe(Probed);
+
+#[cfg(windows)]
+#[derive(Debug)]
+enum Probed {
+    Mf(mf::MfDecoder),
+    D3d11(Box<d3d11dec::D3d11Decoder>),
+}
 
 #[cfg(windows)]
 impl MfDecodeProbe {
@@ -915,7 +950,7 @@ impl MfDecodeProbe {
     /// # Errors
     /// 打不开系统的解码器。
     pub fn product() -> Result<Self, String> {
-        mf::MfDecoder::open().map(Self)
+        mf::MfDecoder::open().map(|d| Self(Probed::Mf(d)))
     }
 
     /// 交 D3D 管理器走显卡，读回方式由调用方指定（对比 `Lock2D`、暂存纹理、经中间纹理）。
@@ -923,7 +958,7 @@ impl MfDecodeProbe {
     /// # Errors
     /// 打不开系统的解码器。
     pub fn with_readback(mode: dec_surface::ReadbackMode) -> Result<Self, String> {
-        mf::MfDecoder::open_with_readback(mode).map(Self)
+        mf::MfDecoder::open_with_readback(mode).map(|d| Self(Probed::Mf(d)))
     }
 
     /// 强制 CPU 解码（不交 D3D 管理器）。
@@ -931,13 +966,24 @@ impl MfDecodeProbe {
     /// # Errors
     /// 打不开系统的解码器。
     pub fn cpu_only() -> Result<Self, String> {
-        mf::MfDecoder::open_cpu_only().map(Self)
+        mf::MfDecoder::open_cpu_only().map(|d| Self(Probed::Mf(d)))
+    }
+
+    /// 我们自己的 D3D11 解码器（状态机加 D3D11 后端）。
+    ///
+    /// # Errors
+    /// 显卡没有 H.264 解码，或建不出设备（原因里写明）。
+    pub fn d3d11() -> Result<Self, String> {
+        d3d11dec::D3d11Decoder::open().map(|d| Self(Probed::D3d11(Box::new(d))))
     }
 
     /// 解码器名称（写明显卡 DXVA 还是 CPU）。
     #[must_use]
     pub fn name(&self) -> &str {
-        self.0.name()
+        match &self.0 {
+            Probed::Mf(d) => d.name(),
+            Probed::D3d11(d) => d.name(),
+        }
     }
 
     /// 解一帧（同 [`HardwareDecoder::decode_nv12`]）。返回这一帧和这次调用里读回画面用的时间。
@@ -945,9 +991,11 @@ impl MfDecodeProbe {
     /// # Errors
     /// 解码器出错。
     pub fn decode(&mut self, data: &[u8]) -> Result<(Option<Nv12>, ReadSplit), String> {
-        let _ = self.0.take_read_time();
-        let _ = self.0.take_read_split();
-        let got = self.0.decode_nv12(data)?;
+        self.reset_timers();
+        let got = match &mut self.0 {
+            Probed::Mf(d) => d.decode_nv12(data)?,
+            Probed::D3d11(d) => d.decode_nv12(data)?,
+        };
         Ok((got, self.split()))
     }
 
@@ -956,15 +1004,23 @@ impl MfDecodeProbe {
     /// # Errors
     /// 解码器出错。
     pub fn poll(&mut self) -> Result<(Option<Nv12>, ReadSplit), String> {
-        let _ = self.0.take_read_time();
-        let _ = self.0.take_read_split();
-        let got = self.0.poll_nv12()?;
+        self.reset_timers();
+        let got = match &mut self.0 {
+            Probed::Mf(d) => d.poll_nv12()?,
+            Probed::D3d11(d) => d.poll_nv12()?,
+        };
         Ok((got, self.split()))
     }
 
+    fn reset_timers(&mut self) {
+        let _ = self.split();
+    }
+
     fn split(&mut self) -> ReadSplit {
-        let total = self.0.take_read_time();
-        let (map_wait, cpu_copy) = self.0.take_read_split();
+        let (total, (map_wait, cpu_copy)) = match &mut self.0 {
+            Probed::Mf(d) => (d.take_read_time(), d.take_read_split()),
+            Probed::D3d11(d) => (d.take_read_time(), d.take_read_split()),
+        };
         ReadSplit {
             total,
             map_wait,
@@ -977,7 +1033,10 @@ impl MfDecodeProbe {
     /// # Errors
     /// 解码器出错。
     pub fn drain(&mut self) -> Result<(), String> {
-        self.0.drain()
+        match &mut self.0 {
+            Probed::Mf(d) => d.drain(),
+            Probed::D3d11(d) => d.drain(),
+        }
     }
 }
 

@@ -11,7 +11,7 @@
 //!
 //! 读回方式（2026-12-05 实机：`Lock2D` 读回占 90% 以上，见 `d3d_readback.rs`）对比四行：显卡 DXVA 加 `Lock2D`（旧路径）、
 //! 加暂存纹理（`CopySubresourceRegion` 进 `D3D11_USAGE_STAGING` 再 `Map`，现在的默认）、经中间默认纹理再进暂存纹理、
-//! 强制 CPU 解。另有 `readback_paths_give_identical_nv12`：同一段码流走各条读回路径，逐帧逐字节比较，有差别就打印帧号和第一个不同的坐标。
+//! 强制 CPU 解，再加一行我们自己的 D3D11 解码器（`d3d11dec.rs`，步骤 3）。另有 `readback_paths_give_identical_nv12`：同一段码流走各条读回路径和我们自己的 D3D11 解码器，逐帧逐字节比较，有差别就打印帧号和第一个不同的坐标。
 //!
 //! 两种节奏（每种用一个新开的解码器）：
 //! - **每拍都交**（60 Hz，滚动画面 120 帧）：像产品一样只在交帧时取，看当次调用交出画面的比例；交完再问一次、排空，
@@ -308,7 +308,7 @@ fn decode_latency_of_media_foundation_decoder() {
         );
         type Open = fn() -> Result<MfDecodeProbe, String>;
         type Run = fn(&mut MfDecodeProbe, &[Vec<u8>]) -> (Vec<Row>, usize);
-        let openers: [(&str, Open); 4] = [
+        let openers: [(&str, Open); 5] = [
             ("DXVA + Lock2D（旧）", || {
                 MfDecodeProbe::with_readback(ReadbackMode::Lock2d)
             }),
@@ -319,6 +319,8 @@ fn decode_latency_of_media_foundation_decoder() {
                 MfDecodeProbe::with_readback(ReadbackMode::ViaDefault)
             }),
             ("强制 CPU", MfDecodeProbe::cpu_only),
+            // 我们自己的状态机加 D3D11 后端（步骤 3，PEERDESK_D3D11_DECODE=1 才进产品）
+            ("D3D11 解码器（自己的）", MfDecodeProbe::d3d11),
         ];
         let cadences: [(&str, Run, &[Vec<u8>]); 2] = [
             ("60 Hz 每拍都交", every_tick, &scroll_stream),
@@ -344,10 +346,10 @@ fn decode_latency_of_media_foundation_decoder() {
 
 /// 一路读回方式把整段码流解出来的所有画面（按输出顺序）：每次交帧取当次的，最后问一遍、排空再取完。
 fn collect(
-    mode: ReadbackMode,
+    open: impl FnOnce() -> Result<MfDecodeProbe, String>,
     stream: &[Vec<u8>],
 ) -> Result<(String, Vec<peerdesk_core::frame::Nv12>), String> {
-    let mut dec = MfDecodeProbe::with_readback(mode)?;
+    let mut dec = open()?;
     let name = dec.name().to_owned();
     let mut out = Vec::new();
     for data in stream {
@@ -421,11 +423,22 @@ fn readback_paths_give_identical_nv12() {
         "\n# 读回路径逐字节比较：{w}×{h}，{} 帧，码流由 {enc_name} 编出",
         stream.len()
     );
-    let (ref_name, reference) = collect(ReadbackMode::Lock2d, &stream).unwrap();
+    let (ref_name, reference) = collect(
+        || MfDecodeProbe::with_readback(ReadbackMode::Lock2d),
+        &stream,
+    )
+    .unwrap();
     println!("基准：{ref_name}，{} 个画面", reference.len());
     let mut bad = 0;
-    for mode in [ReadbackMode::Staging, ReadbackMode::ViaDefault] {
-        let (name, got) = collect(mode, &stream).unwrap();
+    type Open = fn() -> Result<MfDecodeProbe, String>;
+    let paths: [Open; 3] = [
+        || MfDecodeProbe::with_readback(ReadbackMode::Staging),
+        || MfDecodeProbe::with_readback(ReadbackMode::ViaDefault),
+        // 我们自己的 D3D11 解码器（和系统解码器解同一段码流，H.264 解码是规范确定的，应当逐字节相同）
+        MfDecodeProbe::d3d11,
+    ];
+    for open in paths {
+        let (name, got) = collect(open, &stream).unwrap();
         let mut differing = 0;
         if got.len() != reference.len() {
             println!(
@@ -447,5 +460,8 @@ fn readback_paths_give_identical_nv12() {
         );
         bad += differing;
     }
-    assert_eq!(bad, 0, "读回路径的 NV12 和 Lock2D 不一致，是 bug，先查原因");
+    assert_eq!(
+        bad, 0,
+        "读回路径或 D3D11 解码器的 NV12 和系统解码器（Lock2D）不一致，是 bug，先查原因"
+    );
 }
