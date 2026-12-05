@@ -1,0 +1,239 @@
+diff --git a/crates/core/src/framecc.rs b/crates/core/src/framecc.rs
+index d2242ef..c06c7d3 100644
+--- a/crates/core/src/framecc.rs
++++ b/crates/core/src/framecc.rs
+@@ -33,11 +33,30 @@ pub const MIN_LENGTH: u64 = 2_000;
+ /// 瓶颈在限速时收包速率明显低于估计（往下走）。不能只快一点点：Wi-Fi 几毫秒的抖动会把小帧的收包跨度拉长，
+ /// 快得不够多就分不出“链路更宽”，估计卡在起步值（局域网复刻 12/12 卡在 1 Mbps）。
+ pub const PACE_PERMILLE: (u64, u64) = (1_250, 1_750);
+-/// 收包跨度至少这么长（微秒）的帧才能当容量样本（往下降的证据）：短于抖动和成批读包的跨度，测出来的快慢全是噪声——
+-/// 仿真里节奏器和产品一样每 2 ms 发一批、接收端成批读包，8 Mbps 的链路上三个包的小帧“测得”20–30 Mbps，
+-/// 估计被顶上去再掉下来，来回大降（ms-02560 每场 8 次）。窄带上两个包的跨度就有几十毫秒，照样测得到；
+-/// 宽带上靠滚动、切换这类大帧测：门槛随链路自己变。
+-pub const MIN_SPAN_US: u64 = 4_000;
++/// 收包跨度至少这么长（微秒）的帧才能当容量样本（往下降的证据）；更短的不管多慢都不算，小帧只能当下界。
++///
++/// 一帧的包到得“慢”，可能是链路窄，也可能是路上有东西按自己的拍子一批一批放行：Wi-Fi 一次发送机会、蜂窝的调度周期、
++/// 限速器的时钟节拍、接收端成批读包。后一类把到达时刻量化到几毫秒到十毫秒的格子上，跨度比格子长不了多少时，
++/// “字节 ÷ 跨度”量到的是格子，不是链路。一个信号只表示一件事：短跨度说明不了链路窄。
++/// - 2026-12-05 实测（约 20 Mbps 的公网直连）：发送侧出口有一个 10 ms 一拍的令牌桶（前 3 个包直通，其余等整拍），
++///   4 个包到 20 KB 的帧到达跨度在 0–10 ms 上均匀分布，和链路无关。按老门槛（4 ms）453 个容量样本里 328 个跨度不到 15 ms，
++///   速率 p10/p50/p90 = 4.1 / 7.9 / 16.1 Mbps，估计有 11.2% 的时间低于链路的 0.7 倍（#110）；跨度 15 ms 以上的 125 个是
++///   12.8 / 18.3 / 20.0 Mbps，和大帧量到的链路（19–21 Mbps）一致。
++/// - 更早的依据（4 ms 的由来）：仿真里节奏器每 2 ms 发一批、接收端成批读包，8 Mbps 的链路上三个包的小帧“测得”20–30 Mbps，
++///   估计被顶上去再掉下来，来回大降（ms-02560 每场 8 次）。4 ms 挡得住成批读包，挡不住 10 ms 的拍子。
++///
++/// 取 15 ms，和 WebRTC 的带宽探测（一组至少发 15 ms、5 个包，`bitrate_prober.cc` 的 `kMinProbeDurationMs`、
++/// `kMinProbePacketsSent`）以及 `scale.rs` 里关键帧的规则（`KEY_MEASURE_MIN_US`、`KEY_MEASURE_MIN_PACKETS`）同一组数。
++/// 和 `scale.rs` 的一处不同：那里只有“发出到确认”的时间、没有到达跨度，15 ms 卡的是按节奏发多久；这里有到达跨度，
++/// 噪声（拍子、抖动、成批读包）都加在到达上，所以卡到达跨度。
++/// 这个数不是照着 10 ms 的闸门调的：15 ms 的跨度里 10 ms 的拍子仍然能造成最多一拍的误差，靠的是跨度超过一拍的帧
++/// 必然装不进一桶、后面是按链路速率流出的（上面 125 个样本的数据）。别的拍子更长的链路上这个门槛不够，到时候看数据。
++///
++/// 窄带上小帧的跨度本来就长（200 kbps 上 2 KB 的帧 80 ms），照样测得到；宽带上靠滚动、切换这类大帧测：门槛随链路自己变。
++pub const MIN_SPAN_US: u64 = 15_000;
++/// 一帧至少收到这么多个包才能当容量样本（往下降的证据），见 [`MIN_SPAN_US`]：和 WebRTC 探测、`scale.rs` 的
++/// `KEY_MEASURE_MIN_PACKETS` 同一个数。少于它的帧只量到三个以下的包间隔，一个间隔被拍子或抖动拉长就占了跨度的大半。
++pub const MIN_ARRIVED_TO_LOWER: u32 = 5;
+ /// 一帧至少收到这么多个包才能当下界样本（往上推的证据）：只有两个包的帧（一两 KB 的指针、小改动帧）只量到
+ /// 一个包间隔，接收端成批读包的几百微秒误差占了间隔的一半，测出来的速率忽高忽低；下界样本取“高过估计就往上推”，
+ /// 噪声只往一个方向累积，估计在链路真实容量上自己越爬越高（3 Mbps 的链路上爬到 5.2 Mbps，见 e2e 的
+@@ -324,8 +343,8 @@ impl FrameCc {
+     /// 一帧的记录齐了：算出测量结果；太小、只有一个包、或者没收到的不算。和当前估计比：
+     /// - 收包速率高过估计：链路比估计宽，下界样本（按收包和发送速率里小的算：接收端成批读包时到达挤在一起，
+     ///   收包速率虚高）；
+-    /// - 收包速率明显低于估计（不到 [`DROP_PERMILLE`]），而且这一帧发得不比估计慢、收包跨度够长、
+-    ///   被拉长的部分超过路径抖动能解释的（[`JITTER_TIMES`]）：瓶颈在限速，容量样本。有包没到的帧照样算：
++    /// - 收包速率明显低于估计（不到 [`DROP_PERMILLE`]），而且这一帧发得不比估计慢、收包跨度够长（[`MIN_SPAN_US`]）、
++    ///   包够多（[`MIN_ARRIVED_TO_LOWER`]）、被拉长的部分超过路径抖动能解释的（[`JITTER_TIMES`]）：瓶颈在限速，容量样本。有包没到的帧照样算：
+     ///   拥塞时队列满了丢包，到了的包按瓶颈的速率到达。试过“有包没到就不算”（为了仿真蜂窝链路乱序造成的假丢包），
+     ///   130–200 kbps 的 ms-02683 上队列溢出的帧全被跳过，估计降不下来（码率中位 198 → 342 kbps，排队丢包每场 27 → 77）；
+     ///   假丢包是量尺的毛病（真实链路按顺序交付，见 `sim::Link::cellular`），修了量尺；
+@@ -343,6 +362,7 @@ impl FrameCc {
+             }
+             Ok(Sample::AtLeast(rate.min(sent_rate)))
+         } else if recv >= MIN_SPAN_US
++            && span.arrived >= MIN_ARRIVED_TO_LOWER
+             && recv.saturating_sub(send) >= self.jitter_us.saturating_mul(JITTER_TIMES)
+             && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
+             && sent_rate >= estimate
+@@ -352,6 +372,8 @@ impl FrameCc {
+             Err(UnusedWhy::Band)
+         } else if recv < MIN_SPAN_US {
+             Err(UnusedWhy::ShortSpan)
++        } else if span.arrived < MIN_ARRIVED_TO_LOWER {
++            Err(UnusedWhy::TooFew)
+         } else if recv.saturating_sub(send) < self.jitter_us.saturating_mul(JITTER_TIMES) {
+             Err(UnusedWhy::Jitter)
+         } else {
+@@ -855,9 +877,9 @@ mod tests {
+     #[test]
+     fn a_frame_stretched_only_by_jitter_does_not_lower_the_estimate() {
+         let mut c = FrameCc::new(Profile::STABLE, 8_000_000, 100_000, 200_000_000);
+-        // 没有抖动时：5 个包 0.6 ms 发完、12 ms 收完（2.4 Mbps，远低于 8 Mbps）是容量样本
++        // 没有抖动时：5 个包 0.6 ms 发完、20 ms 收完（1.9 Mbps，远低于 8 Mbps）是容量样本
+         let mut plain = c.clone();
+-        frame(&mut plain, 1, 5, 150, 3_000, None);
++        frame(&mut plain, 1, 5, 150, 5_000, None);
+         assert!(plain.capacity_bps() < 8_000_000);
+         assert_eq!(plain.jitter_us(), 0);
+         // 第一个包的路上时间每帧在 5 ms 和 25 ms 之间跳：抖动慢慢量到约 20 ms（平均绝对差）
+@@ -869,8 +891,8 @@ mod tests {
+         let jitter = c.jitter_us();
+         assert!(jitter > 19_000 && jitter <= 20_000, "{jitter}");
+         assert_eq!(c.capacity_bps(), 8_000_000);
+-        // 同样那一帧（拉长 11.4 ms，抖动的 3 倍是 60 ms）：抖动解释得了，不算
+-        delayed_frame(&mut c, 61, 5, 150, 3_000, None, 5_000);
++        // 同样那一帧（拉长 19.4 ms，抖动的 3 倍是 60 ms）：抖动解释得了，不算
++        delayed_frame(&mut c, 61, 5, 150, 5_000, None, 5_000);
+         assert_eq!(c.capacity_bps(), 8_000_000);
+         // 链路真的窄（一帧拉长 100 ms 以上，超过抖动能解释的）：照样是容量样本
+         delayed_frame(&mut c, 62, 20, 150, 6_000, None, 5_000);
+@@ -1106,6 +1128,13 @@ mod tests {
+             why(&mut c, 5),
+             Some(MeasureVerdict::Unused(UnusedWhy::ShortSpan))
+         );
++        // 收包跨度够长（4 个包、每个隔 10 ms = 30 ms）、速度又低，但不到 5 个包：不能当“链路窄”的证据
++        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
++        frame(&mut c, 6, 4, 5, 10_000, None);
++        assert_eq!(
++            why(&mut c, 6),
++            Some(MeasureVerdict::Unused(UnusedWhy::TooFew))
++        );
+         // 一个都没到：量不出
+         let mut c = cc();
+         let t0 = 7_000_000;
+@@ -1157,13 +1186,13 @@ mod tests {
+             delayed_frame(&mut c, id, 5, 1_200, 1_200, None, delay);
+         }
+         c.take_measures();
+-        delayed_frame(&mut c, 61, 5, 150, 3_000, None, 5_000);
++        delayed_frame(&mut c, 61, 5, 150, 5_000, None, 5_000);
+         let m = measures_of(&mut c, false);
+         let last = m.iter().find(|m| m.id == 61).copied();
+         let last = last.unwrap_or_else(|| panic!("没有帧 61 的记录"));
+         assert_eq!(last.verdict, MeasureVerdict::Unused(UnusedWhy::Jitter));
+         assert!(last.jitter_us > 19_000, "{}", last.jitter_us);
+-        assert_eq!(last.stretch_us, 12_000 - 600);
++        assert_eq!(last.stretch_us, 20_000 - 600);
+         assert_eq!(last.capacity_before_bps, last.capacity_after_bps);
+     }
+ 
+@@ -1408,4 +1437,65 @@ mod tests {
+         }
+         c.on_report(Time(100_000), &results, 20_000);
+     }
++    /// 2026-12-05 的闸门：小帧前 3 个包一起到，其余的等到下一个 10 ms 整拍。跨度是“离整拍还有多久”，和链路无关，
++    /// 不能把估计拉低；跨度超过门槛、包够多的大帧照样能。
++    #[test]
++    fn frames_split_by_a_tick_gate_do_not_pull_the_estimate_down() {
++        let gated = |c: &mut FrameCc, id: u32, packets: u32, wait_us: u64| {
++            let t0 = u64::from(id) * 1_000_000;
++            let mut results = Vec::new();
++            for i in 0..packets {
++                let sent = SentPacket {
++                    seq: id * 1000 + i,
++                    send_time: Time(t0),
++                    size: 1200,
++                    kind: PacketKind::Media,
++                    frame: Some(id),
++                };
++                c.on_sent(sent.send_time, &sent);
++                // 前 3 个包原样到，其余的等 wait_us 后一起到（每个隔 10 微秒）
++                let held = if i < 3 { 0 } else { wait_us };
++                results.push(PacketResult {
++                    sent,
++                    recv_time: Some(Time(t0 + 30_000 + held + u64::from(i) * 10)),
++                });
++            }
++            let next = SentPacket {
++                seq: id * 1000 + 999,
++                send_time: Time(t0 + 500_000),
++                size: 1200,
++                kind: PacketKind::Media,
++                frame: Some(id + 1000),
++            };
++            c.on_sent(next.send_time, &next);
++            c.on_report(Time(t0 + 600_000), &results, 20_000);
++        };
++        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
++        // 4–12 个包（5–14 KB）的帧，等 2–10 ms：按“字节 ÷ 跨度”是 4–14 Mbps，以前会被当成容量样本
++        for (id, (packets, wait_us)) in
++            [(4, 9_000), (6, 7_000), (8, 10_000), (12, 8_000), (5, 3_000)]
++                .into_iter()
++                .enumerate()
++        {
++            gated(&mut c, u32::try_from(id).unwrap_or(0) + 1, packets, wait_us);
++        }
++        assert_eq!(
++            c.capacity_bps(),
++            20_000_000,
++            "小帧的跨度量到的是拍子，不是链路"
++        );
++        let unused: Vec<_> = measures_of(&mut c, false)
++            .into_iter()
++            .map(|m| m.verdict)
++            .collect();
++        assert!(
++            unused
++                .iter()
++                .all(|v| *v == MeasureVerdict::Unused(UnusedWhy::ShortSpan)),
++            "{unused:?}"
++        );
++        // 链路真的只有 5 Mbps：60 个包的大帧 115 ms 才到齐，照样降
++        frame(&mut c, 9, 60, 20, 1_950, None);
++        assert!(c.capacity_bps() < 17_000_000, "{}", c.capacity_bps());
++    }
+ }
+diff --git a/crates/core/src/record.rs b/crates/core/src/record.rs
+index aaa77d7..209bdff 100644
+--- a/crates/core/src/record.rs
++++ b/crates/core/src/record.rs
+@@ -973,7 +973,8 @@ pub struct Reaction {
+ pub enum UnusedWhy {
+     /// 包太少（不到两个）或字节太少（不到 `MIN_LENGTH`）。
+     TooSmall,
+-    /// 收速比估计快，但到达的包不够三个，不能当“链路更宽”的证据。
++    /// 到达的包太少：收速比估计快但不够三个包，不能当“链路更宽”的证据；或者收速明显低于估计但不够五个包，
++    /// 不能当“链路窄”的证据。
+     TooFew,
+     /// 收包跨度太短（不到 `MIN_SPAN_US`），测出来的快慢全是噪声。
+     ShortSpan,
+diff --git a/scripts/frame-dispersion.py b/scripts/frame-dispersion.py
+index 5b680e1..54ace53 100755
+--- a/scripts/frame-dispersion.py
++++ b/scripts/frame-dispersion.py
+@@ -227,13 +227,28 @@ def main():
+             f"  {100 * s['small_share']:7.0f}%  {100 * s['below_07']:9.1f}%  {100 * s['below_05']:9.1f}%  {s['path']}"
+         )
+     rest = summary[1:]
+-    mean = lambda key: sum(s[key] for s in rest) / len(rest)  # noqa: E731
++
++    def mean_se(key):
++        """均值和标准误（样本标准差 ÷ √个数）；只有一份时标准误是 NaN。"""
++        values = [s[key] for s in rest]
++        mean = sum(values) / len(values)
++        if len(values) < 2:
++            return mean, float("nan")
++        var = sum((v - mean) ** 2 for v in values) / (len(values) - 1)
++        return mean, math.sqrt(var / len(values))
++
++    p5, _ = mean_se("p90_5_10")
++    p10, _ = mean_se("p90_10_20")
++    small, _ = mean_se("small_share")
++    b7, se7 = mean_se("below_07")
++    b5, se5 = mean_se("below_05")
+     print(
+-        f"  其余 {len(rest)} 份的均值：5-10KB 跨度 p90 {mean('p90_5_10'):.1f} ms，10-20KB {mean('p90_10_20'):.1f} ms，"
+-        f"小帧占容量样本 {100 * mean('small_share'):.0f}%，估计低于 0.7 倍 {100 * mean('below_07'):.1f}%、"
+-        f"低于 0.5 倍 {100 * mean('below_05'):.1f}%"
++        f"  其余 {len(rest)} 份的均值：5-10KB 跨度 p90 {p5:.1f} ms，10-20KB {p10:.1f} ms，小帧占容量样本 {100 * small:.0f}%"
++    )
++    print(
++        f"  估计低于 0.7 倍：均值 {100 * b7:.2f}% ± 标准误 {100 * se7:.2f}%（均值加两倍标准误 {100 * (b7 + 2 * se7):.2f}%）；"
++        f"低于 0.5 倍：{100 * b5:.2f}% ± {100 * se5:.2f}%（{100 * (b5 + 2 * se5):.2f}%）"
+     )
+-
+ 
+ if __name__ == "__main__":
+     main()
