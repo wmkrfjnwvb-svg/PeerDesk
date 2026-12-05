@@ -174,6 +174,29 @@ fn feed(dec: &mut MfDecodeProbe, data: &[u8], ask: bool) -> Row {
     )
 }
 
+/// 门槛的基线：系统解码器（Media Foundation）加暂存纹理读回、60 Hz 每拍都交、总时间 p50（毫秒），办公室 Intel Iris Xe，
+/// 2026-12-05 运行 47531016122。我们自己的 D3D11 解码器必须不比它慢。**只升不降**：换了更快的实现就把这里调小，不许调大。
+const BASELINE_P50_MS: [((u16, u16), f64); 2] = [((2240, 1400), 8.86), ((1920, 1080), 5.76)];
+/// 做门槛的行（`openers` 里的名称）和节奏。
+const GATE_BASE: &str = "DXVA + 暂存纹理（默认）";
+const GATE_OURS: &str = "D3D11 解码器（自己的）";
+const GATE_CADENCE: &str = "60 Hz 每拍都交";
+
+/// 门槛的一行：（尺寸，行名，（总时间 p50，当次交出个数，帧数））。
+type GateRow<'a> = ((u16, u16), &'a str, (f64, usize, usize));
+
+/// 门槛要用的数：第 1 帧起交出画面的帧的总时间 p50，以及这些帧里当次交出的个数 / 帧数。
+fn gate_numbers(rows: &[Row]) -> (f64, usize, usize) {
+    let rest = rows.get(1..).unwrap_or(&[]);
+    let shown: Vec<f64> = rest
+        .iter()
+        .filter(|r| r.how != How::Never)
+        .map(|r| r.total_ms)
+        .collect();
+    let same = rest.iter().filter(|r| r.how == How::SameCall).count();
+    (quantile(shown, 50), same, rest.len())
+}
+
 /// 一个节奏下的汇总（第 0 帧单列）。
 fn summarize(label: &str, rows: &[Row], tail: usize) -> String {
     let first = rows.first();
@@ -269,7 +292,9 @@ fn decode_latency_of_media_foundation_decoder() {
     } else {
         vec![(2240, 1400), (1920, 1080)]
     };
-    for size in sizes {
+    // 门槛用：（尺寸，行名）→ 60 Hz 节奏下的（总时间 p50，当次交出个数，帧数）
+    let mut gate: Vec<GateRow> = Vec::new();
+    for size in sizes.iter().copied() {
         // 事先转好 NV12：滚动 RING 张轮着用，打字每 6 步（两个字）一张
         let mut desk = RealisticDesktop::new(size.0, size.1, 1).unwrap();
         let mut ring = Vec::new();
@@ -332,16 +357,70 @@ fn decode_latency_of_media_foundation_decoder() {
                     Ok(mut dec) => {
                         let name = dec.name().to_owned();
                         let (rows, tail) = run(&mut dec, stream);
+                        if cadence == GATE_CADENCE && (label == GATE_BASE || label == GATE_OURS) {
+                            gate.push((size, label, gate_numbers(&rows)));
+                        }
                         println!(
                             "{}",
                             summarize(&format!("{label}：{name} · {cadence}"), &rows, tail)
                         );
                     }
-                    Err(why) => println!("| {label} · {cadence} | 打不开：{why} | | | | | | | |"),
+                    Err(why) => {
+                        println!("| {label} · {cadence} | 打不开：{why} | | | | | | | |");
+                        if label == GATE_OURS {
+                            // 打不开不能算“没有数据所以过了”
+                            panic!("{size:?}：D3D11 解码器打不开，门槛没法判：{why}");
+                        }
+                    }
                 }
             }
         }
     }
+    check_gate(&sizes, &gate);
+}
+
+/// 门槛（办公室的 hw_quality 跑，CI 跑不了真实的 D3D11 路径）：我们自己的 D3D11 解码器在 60 Hz 下
+/// 总时间 p50 不比同一次运行里的系统解码器（暂存纹理）慢，也不比 [`BASELINE_P50_MS`] 慢；每帧当次交出（不攒帧）。
+fn check_gate(sizes: &[(u16, u16)], gate: &[GateRow]) {
+    let mut failures = Vec::new();
+    for size in sizes {
+        if !gate.iter().any(|g| g.0 == *size && g.1 == GATE_OURS) {
+            failures.push(format!("{size:?}：没有 D3D11 解码器的数据"));
+        }
+    }
+    for ((w, h), label, (p50, same, frames)) in gate.iter().filter(|g| g.1 == GATE_OURS) {
+        let size = (*w, *h);
+        let base_now = gate
+            .iter()
+            .find(|g| g.0 == size && g.1 == GATE_BASE)
+            .map(|g| g.2 .0);
+        let recorded = BASELINE_P50_MS.iter().find(|b| b.0 == size).map(|b| b.1);
+        println!(
+            "门槛 {w}×{h}：{label} p50 {p50:.2} ms；同次运行的系统解码器 {}；记录的基线 {}；当次交出 {same}/{frames}",
+            base_now.map_or("—".to_owned(), |b| format!("{b:.2} ms")),
+            recorded.map_or("—".to_owned(), |b| format!("{b:.2} ms")),
+        );
+        if let Some(b) = base_now.filter(|b| p50 > b) {
+            failures.push(format!(
+                "{w}×{h}：D3D11 解码器 p50 {p50:.2} ms 比同次运行的系统解码器 {b:.2} ms 慢"
+            ));
+        }
+        if let Some(b) = recorded.filter(|b| p50 > b) {
+            failures.push(format!(
+                "{w}×{h}：D3D11 解码器 p50 {p50:.2} ms 比记录的基线 {b:.2} ms 慢"
+            ));
+        }
+        if same != frames {
+            failures.push(format!(
+                "{w}×{h}：只有 {same}/{frames} 帧当次交出，解码器在攒帧"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "解码延迟门槛没过：\n{}",
+        failures.join("\n")
+    );
 }
 
 /// 一路读回方式把整段码流解出来的所有画面（按输出顺序）：每次交帧取当次的，最后问一遍、排空再取完。

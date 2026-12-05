@@ -300,7 +300,54 @@ eframe 0.32 用 glow 后端，Windows 上走 WGL 上下文（不是 ANGLE）。
 `decode_latency` 加一行“D3D11 解码器（自己的）”；`readback_paths_give_identical_nv12` 把它和 Lock2D 的 MF 基准逐字节比。运行方式不变。
 和 Chromium 的差别（都在文件头注释里）：`DecoderBeginFrame` 放在 `submit_picture` 里（出错没有开着的帧要收拾）；`DecoderBeginFrame` 忙时有 500 ms 时限（Chromium 无限让出）；
 码流缓冲不补 128 字节对齐（Chromium 没补，FFmpeg 补；实机若在大帧上花屏先查这个）。
-**还没做（步骤 4）**：需要关键帧时现在返回 `Err`（`AutoH264Decoder` 会整个改软解），请求发送端出关键帧的接线、回退链 `MfDecoder` → OpenH264 还没接；`PEERDESK_D3D11_DECODE` 因此只是试验开关。
+**步骤 3 办公室数据（2026-12-05，Intel Iris Xe，运行 47535481918）**：逐字节比较 60 帧 0 处不同。2240×1400、60 Hz：总时间 8.09 ms（MF 暂存纹理 8.86），
+解码调用 0.38 ms（MF 0.80），Map 等待 5.45 ms、CPU 拷出 2.31 ms，第 0 帧 41 ms（MF 65），每帧当次交出（119/0/0/0）；1080p 总时间 5.48 ms（MF 5.76）。
+
+**步骤 4（已做，等办公室实机）**：降级链、出错分类、关键帧请求、延迟门槛，见下面第 5.1 节。`PEERDESK_D3D11_DECODE` 仍默认关，等 NVIDIA、AMD 的数据。
+
+### 5.1 出错分类和降级（步骤 4）
+
+原则（CLAUDE.md：失败给原因，不静默降级；每个状态有出口和时限）：**只有硬件真的用不了才换解码器；码流的问题请求关键帧、留着解码器。**
+归类的代码是 `dec_surface::classify`（Linux 上有单元测试），后端各步的出错在 `d3d11dec.rs` 里按下表标成 `Failed`（硬件）或 `Transient`（这一帧）。
+
+| 事件 | 类别 | 怎么办 | 出口 / 时限 |
+|---|---|---|---|
+| 开头没有关键帧、帧号缺口、slice 头解析失败、P 帧找不到参考、序列参数变了但不是 IDR、DPB 溢出、参考帧标记失败 | 码流 | `HwError::Stream`：丢参考帧，接收端请求关键帧，解码器留着 | 等到 IDR；每 2 秒重新请求一次，一直等，不换解码器 |
+| 等关键帧期间又来了非 IDR 帧 | 码流 | 丢掉，`Ok(None)`，不重复请求 | 同上 |
+| `DecoderBeginFrame` 忙超 500 ms、提交缓冲或 `DecoderEndFrame` 失败，设备没丢 | 这一帧（`Transient`） | 按码流处理：请求关键帧，留着解码器 | 连续 3 帧都这样 → 硬件故障；解出一帧就清零 |
+| `GetDeviceRemovedReason` 报错（设备拔了、驱动重置、超时重置） | 硬件 | `HwError::Hardware`：换下一级 | 立即 |
+| 建会话失败（没有短格式配置、`CreateVideoDecoder`、建纹理或视图失败）、显卡没列出 H.264 | 硬件 | 换下一级，原因写明 | 立即（`open` 阶段失败直接不进降级链，用 MF） |
+| 码流用了不支持的特性（隔行、FMO、4:4:4、位深大于 8、SP/SI） | 码流内容我们解不了 | 换下一级 | 立即 |
+| B slice、输出顺序倒退（要重排） | 同上（我们的编码器不出 B 帧，出了说明编码器配错） | 换下一级 | 立即 |
+| 输出缓冲连续 8 次不够（调用方没还帧，是我们自己的泄漏） | 我们的 bug | 换下一级 | 立即 |
+| 读回（拷贝、`Map`）失败 | 硬件 | 换下一级 | 立即 |
+| 输出缓冲暂时用完 | 重试 | 读回、还帧后用没处理的部分重调一次 | 一次 |
+
+降级链（`hw_chain::HardwareChain`，`PEERDESK_D3D11_DECODE=1` 时）：**D3D11 → 系统解码器（Media Foundation）→ OpenH264**。
+每降一级写一条 `warn` 日志（谁失败、为什么、降到谁）；换了之后新解码器没有参考帧，换的那一次调用返回码流问题，接收端请求关键帧。
+下一级也打不开时把两个原因一起交给 `AutoH264Decoder`，它再降到 OpenH264 并写日志。没有任何一步是静默的。
+
+关键帧请求用的是现有的路：`AutoH264Decoder::decode_picture` 返回解码错误 → `DecodeWorker` 标记 broken → 接收端 `decode_failed` 之后等关键帧并通过反馈请求。
+（以前硬件解码器任何出错都当成“硬件坏了”整个换软解，丢一个包就会这样；现在只有硬件故障才换。）
+
+### 5.2 码流缓冲要不要补零到 128 字节
+
+**事实**：FFmpeg（`libavcodec/dxva2_h264.c` `commit_bitstream_and_slice_buffer`，n7.1）把码流补零到 128 字节的整数倍，补的字节加进最后一个 slice 的
+`SliceBytesInBuffer`，并断言 D3D11 码流缓冲的 `DataSize & 127 == 0`（已经对齐时它还会多补一整块 128）。Chromium（`scoped_d3d_buffers.cc`
+`ScopedSequenceD3DInputBuffer::Commit` 用写入的字节数、`d3d_video_decoder_wrapper.cc` 没有任何对齐）不补。我们的实机（Iris Xe，60 帧，逐字节与系统解码器相同）不补也对。
+**没查到的**：DXVA H.264 规范（`DXVA_H264.doc`）的原文。这台机器取不到 Microsoft 的规范文档（learn.microsoft.com 的页面是网页外壳、GitHub 上 `MicrosoftDocs` 的相关页没有这句话），
+所以**我不能说规范写了要补**。FFmpeg 的断言是它对规范的理解，不是规范原文。
+**为什么两边不同（推断，没有提交说明作依据）**：FFmpeg 要在所有厂商的老驱动上跑（DXVA2 时代起），保守地按 DXVA 1 的惯例补；Chromium 只在有 D3D11 视频解码的 Windows 10+ 上用，
+并且有驱动黑名单兜底，没有因为不补而出过要写进黑名单的条目（第 2.5 节的表里没有一条是码流对齐）。
+**决定**：默认跟 Chromium（不补），因为它是我们移植的基线、规范原文拿不到、实机正确；**留一个开关** `PEERDESK_D3D11_PAD128=1` 补零（`SliceBatch::pad_to_alignment`，
+补法和 FFmpeg 一样，只是已经对齐时不多补一块），办公室在 NVIDIA、AMD 上如果出现花屏、末尾 slice 解错，先开这个对比。补零安全：H.264 允许 NAL 后面有 `trailing_zero_8bits`。
+等拿到规范原文或 NVIDIA/AMD 的数据，再改默认；改默认前要在三家各跑一次逐字节比较。
+
+### 5.3 延迟门槛（办公室 hw_quality 跑，CI 判不了）
+
+`decode_latency_of_media_foundation_decoder` 末尾 `check_gate`：D3D11 解码器 60 Hz 每拍都交的总时间 p50，
+(1) 不比同一次运行里的系统解码器（暂存纹理）慢，(2) 不比记录的基线慢（2240×1400 为 8.86 ms，1080p 为 5.76 ms，即运行 47531016122 的 MF 暂存纹理数；常量 `BASELINE_P50_MS`，**只升不降**，换了更快的实现就调小），
+(3) 每帧当次交出（不攒帧）。D3D11 解码器打不开直接失败（不能“没数据所以过了”）。当前数据：8.09 对 8.86、5.48 对 5.76，都过。
 
 **步骤 3：D3D11 后端（约 900 行，Windows 实机）**
 - `crates/media/src/d3d11dec.rs`（系统接口文件，`unsafe` 都带 `// SAFETY:`）：选 GUID、`ConfigBitstreamRaw == 2`、`CreateVideoDecoder`、建纹理数组（第 14 位决定数组还是单张）、输出视图、
