@@ -365,8 +365,8 @@ impl FrameCc {
 
     /// 画面帧不够格当速率样本的原因；够格、或者是探测组，返回 `None`。
     ///
-    /// “够格的包串”和量关键帧送达速度用同一个定义（[`crate::scale::measurement_grade`]）：到达至少 5 个包，
-    /// 并且按发出时的节奏要发满 15 ms。不够格的帧不带速率信息，**往上推、往下拉都不算**（2026-12-05 以前只卡往下：
+    /// “够格的包串”和量关键帧送达速度用同一个定义（[`crate::scale::measurement_grade`]）：按发出时的节奏要发满
+    /// 15 ms（主要判据），并且到达至少 3 个包（能算出速率的最小条件）。不够格的帧不带速率信息，**往上推、往下拉都不算**（2026-12-05 以前只卡往下：
     /// 到达跨度 4 ms 以上；往上 3 个包就行）。数据见 `docs/research/V1-estimate-bias.md`：
     /// - 往上：容量估计往上走的量有 83–91% 来自到达跨度不到 15 ms 的帧，往上走的总量有 76–81% 落在真实带宽以上；
     ///   不够格的下界样本在窄带上 28% 比真实带宽高出 1.3 倍，够格的中位 1.00、p90 1.05。
@@ -817,7 +817,7 @@ mod tests {
     }
 
     /// 回归：只有两个包的帧只量到一个包间隔，收包速率比估计高也不往上推（噪声只往上累积，估计会越爬越高）；
-    /// 2026-12-05 起画面帧要够格（至少 5 个包、按节奏发满 15 ms，见 `ungraded`）才往上推：四个包的也不算。
+    /// 2026-12-05 起画面帧要够格（按节奏发满 15 ms、至少 3 个包，见 `ungraded`）才往上推：四个包发不满 15 ms 的也不算。
     #[test]
     fn a_two_packet_frame_does_not_raise_the_estimate() {
         let mut c = cc();
@@ -1139,12 +1139,12 @@ mod tests {
             why(&mut c, 4),
             Some(MeasureVerdict::Unused(UnusedWhy::Band))
         );
-        // 四个包：不够格，记“包太少”
+        // 四个包够算速率，但按节奏发不满 15 ms：也是“跨度太短”
         let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
         frame(&mut c, 5, 4, 5, 1_000, None);
         assert_eq!(
             why(&mut c, 5),
-            Some(MeasureVerdict::Unused(UnusedWhy::TooFew))
+            Some(MeasureVerdict::Unused(UnusedWhy::ShortSpan))
         );
         // 一个都没到：量不出
         let mut c = cc();

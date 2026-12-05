@@ -973,7 +973,7 @@ pub struct Reaction {
 pub enum UnusedWhy {
     /// 包太少（不到两个）或字节太少（不到 `MIN_LENGTH`）。
     TooSmall,
-    /// 到达的包太少，不够格当速率样本（画面帧不到 5 个，见 `scale::measurement_grade`；探测组不到 3 个）。
+    /// 到达的包太少（不到 3 个），算不出可靠的速率（见 `scale::measurement_grade`）。
     TooFew,
     /// 包够了但太短：按发出时的节奏发不满 15 ms（不够格的包串），或者收包跨度不到 `MIN_SPAN_US`。
     /// 测出来的快慢全是噪声。
