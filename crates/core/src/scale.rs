@@ -64,6 +64,18 @@ pub const KEY_MEASURE_MIN_PACKETS: u64 = 5;
 /// 就能让它看起来慢于节奏的一半（见 [`KEY_MEASURE_MIN_PACKETS`]）。不限速时只看包数。
 pub const KEY_MEASURE_MIN_US: u64 = 15_000;
 
+/// 一串包（一帧的 `packets` 个数据报、共 `bytes` 字节，发出时节奏器的速率是 `paced_bps`，不限速为 `None`）
+/// 够不够格拿来量链路速度：至少 [`KEY_MEASURE_MIN_PACKETS`] 个包，限速时按节奏还要发满 [`KEY_MEASURE_MIN_US`]。
+/// 不够格的只说明“这一串送到了”，量出来的快慢主要是调度、等反馈和路上的零星耽搁，不是链路速度。
+/// “够格的包串”只有这一个定义，量关键帧送达速度和按帧量容量都用它。
+#[must_use]
+pub fn measurement_grade(packets: u64, bytes: u64, paced_bps: Option<u64>) -> bool {
+    packets >= KEY_MEASURE_MIN_PACKETS
+        && paced_bps.is_none_or(|paced| {
+            bytes.saturating_mul(8_000_000) / paced.max(1) >= KEY_MEASURE_MIN_US
+        })
+}
+
 /// 编码分辨率的决定。不做 IO，时间由调用方传入。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScalePolicy {
@@ -163,11 +175,9 @@ impl ScalePolicy {
             // 太小的帧量不出链路速度（见 KEY_MEASURE_MIN_PACKETS）；够大时，不限速的送达速度就是链路的，
             // 限速时还要按节奏发得够久，并且明显慢于节奏才是
             let packets = bytes.div_ceil(crate::proto::MAX_DATAGRAM as u64);
-            self.link_limited = packets >= KEY_MEASURE_MIN_PACKETS
+            self.link_limited = measurement_grade(packets, bytes, self.key_paced_bps)
                 && self.key_paced_bps.is_none_or(|paced| {
-                    bytes.saturating_mul(8_000_000) / paced.max(1) >= KEY_MEASURE_MIN_US
-                        && delivered.saturating_mul(1000)
-                            < paced.saturating_mul(PACED_SHARE_PERMILLE)
+                    delivered.saturating_mul(1000) < paced.saturating_mul(PACED_SHARE_PERMILLE)
                 });
         }
     }
