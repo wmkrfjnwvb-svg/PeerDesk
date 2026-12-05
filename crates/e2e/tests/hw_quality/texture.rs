@@ -236,6 +236,33 @@ fn report(
     (text, all)
 }
 
+/// 两个测量共用的时间线：打字 1 秒、滚动 1 秒、切一次窗口、停 1 秒，每帧预算都是 7.4 Mbps 那一档。
+fn timeline() -> [Step; 4] {
+    let sec = |s: f64| (s * f64::from(FPS)) as u32;
+    [
+        Step {
+            action: Action::Typing,
+            ticks: sec(1.0),
+            budget: MID,
+        },
+        Step {
+            action: Action::Scrolling,
+            ticks: sec(1.0),
+            budget: MID,
+        },
+        Step {
+            action: Action::Switching,
+            ticks: 1,
+            budget: MID,
+        },
+        Step {
+            action: Action::Idle,
+            ticks: sec(1.0),
+            budget: MID,
+        },
+    ]
+}
+
 #[test]
 #[ignore = "测量用，要 Windows 上的硬件编码器，按真实时间跑约 10 秒：cargo test --release -p peerdesk-e2e --test hw_quality gpu_texture -- --ignored --nocapture"]
 fn gpu_texture_input_matches_readback_quality() {
@@ -270,29 +297,7 @@ fn gpu_texture_input_matches_readback_quality() {
         "这台机器上显卡画面不能在显卡上直接交给编码器"
     );
 
-    let sec = |s: f64| (s * f64::from(FPS)) as u32;
-    let steps = [
-        Step {
-            action: Action::Typing,
-            ticks: sec(1.0),
-            budget: MID,
-        },
-        Step {
-            action: Action::Scrolling,
-            ticks: sec(1.0),
-            budget: MID,
-        },
-        Step {
-            action: Action::Switching,
-            ticks: 1,
-            budget: MID,
-        },
-        Step {
-            action: Action::Idle,
-            ticks: sec(1.0),
-            budget: MID,
-        },
-    ];
+    let steps = timeline();
     let paths: [(&str, HardwareOpener, InputPath); 2] = [
         (
             "显卡上拷",
@@ -319,4 +324,90 @@ fn gpu_texture_input_matches_readback_quality() {
         "显卡上拷的画质比读回差 {:.2} dB：拷贝或同步有错",
         read - copied
     );
+}
+
+/// 测量时给编码器设“画质/速度”档的环境变量（见 `peerdesk_media` 的 `mf.rs`）。
+const QUALITY_VS_SPEED: &str = "PEERDESK_MF_QUALITY_VS_SPEED";
+
+/// 编码器的“画质/速度”档（`CODECAPI_AVEncCommonQualityVsSpeed`，0 最快、100 画质最好）扫一遍：显卡上拷那条路，
+/// 同样的画面、同样的每帧预算，每一档量编码器本身的时间、画质、帧大小，并读回编码器里现在的值（设上了不等于生效）。
+/// 产品现在不设这个属性（Quick Sync 默认 50）。这里只量，不改默认值、不设门槛：要不要换档看这张表再定。
+///
+/// 注意：码控关掉、QP 由我们逐帧给（质量模式）时，同一个 QP 下档位越快帧可能越大，我们的控制器会把 QP 调高来守预算，
+/// 所以“帧大小”和“PSNR”要一起看。
+#[test]
+#[ignore = "测量用，要 Windows 上的硬件编码器，按真实时间跑约 30 秒：cargo test --release -p peerdesk-e2e --test hw_quality quality_vs_speed -- --ignored --nocapture"]
+fn quality_vs_speed_sweep() {
+    let size = size_from_env();
+    println!(
+        "# 编码器的“画质/速度”档扫描（显卡上拷，{}×{}，{FPS} 帧，每帧预算 {MID} B）",
+        size.0, size.1
+    );
+    let source = TextureSource::open(size).unwrap();
+    let steps = timeline();
+    let mut table = vec![
+        "| 档位 | 读回 | 编码器 p50 / p90 ms | 准备加编码 p50 / p90 ms | PSNR 整幅 / 边缘 dB | 帧大小 平均 / 中位 B | 出帧 / 任务 |"
+            .to_owned(),
+        "|---|---|---|---|---|---|---|".to_owned(),
+    ];
+    let levels: [Option<u32>; 6] = [None, Some(0), Some(25), Some(50), Some(75), Some(100)];
+    for level in levels {
+        match level {
+            Some(v) => std::env::set_var(QUALITY_VS_SPEED, v.to_string()),
+            None => std::env::remove_var(QUALITY_VS_SPEED),
+        }
+        let label = level.map_or_else(|| "不设（产品现在）".to_owned(), |v| v.to_string());
+        // 先单独开一次，看设置的结果和读回的值
+        let probe = peerdesk_media::open_system_hardware(
+            u32::from(size.0),
+            u32::from(size.1),
+            FPS,
+            7_400_000,
+        )
+        .map_err(|why| format!("这台机器没有能用的硬件编码器：{why}"))
+        .unwrap();
+        let described = probe.describe();
+        drop(probe);
+        println!("\n## 档位 {label}");
+        for line in described.iter().take(2) {
+            println!("    {line}");
+        }
+        let read_back = described
+            .iter()
+            .find_map(|l| l.split("画质/速度 ").last().filter(|_| l.contains("读回")))
+            .unwrap_or("（没有读回）")
+            .to_owned();
+        let (mut outs, timed, name) =
+            run(peerdesk_media::open_system_hardware, &source, size, &steps);
+        let _ = replay(size, &steps, &mut outs, &[]);
+        let hw: Vec<&EncodeTiming> = timed.iter().filter(|t| t.hardware).collect();
+        let ms = |f: fn(&EncodeTiming) -> u64, pct: usize| {
+            quantile(hw.iter().map(|t| f(t) as f64).collect(), pct) / 1000.0
+        };
+        let sizes: Vec<f64> = outs.iter().map(|o| o.payload.len() as f64).collect();
+        println!(
+            "    {name}：编码任务 {} 个（硬件 {}），走显卡上拷的 {} 个",
+            timed.len(),
+            hw.len(),
+            hw.iter().filter(|t| t.input == InputPath::GpuCopy).count()
+        );
+        table.push(format!(
+            "| {label} | {read_back} | {:.2} / {:.2} | {:.2} / {:.2} | {:.2} / {:.2} | {:.0} / {:.0} | {} / {} |",
+            ms(|t| t.encode_us, 50),
+            ms(|t| t.encode_us, 90),
+            ms(|t| t.convert_us + t.encode_us, 50),
+            ms(|t| t.convert_us + t.encode_us, 90),
+            mean(outs.iter().map(|o| o.psnr.0)),
+            mean(outs.iter().map(|o| o.psnr.1)),
+            mean(sizes.iter().copied()),
+            quantile(sizes.clone(), 50),
+            outs.len(),
+            timed.len(),
+        ));
+    }
+    std::env::remove_var(QUALITY_VS_SPEED);
+    println!();
+    for row in table {
+        println!("{row}");
+    }
 }

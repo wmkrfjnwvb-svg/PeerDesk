@@ -110,6 +110,15 @@ const RATE_SETS_LOGGED: u32 = 8;
 /// 属性清单只在第一次打开时写进日志（每次重开都写太长）。
 static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `PEERDESK_MF_QUALITY_VS_SPEED`：测量时给编码器设的“画质/速度”档（0–100）；没有或不是这个范围的数时不设。
+fn quality_vs_speed_from_env() -> Option<u32> {
+    std::env::var("PEERDESK_MF_QUALITY_VS_SPEED")
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|level| *level <= 100)
+}
+
 /// `PEERDESK_HW_QP=0`：不用质量模式（对照测试用）。
 fn qp_mode_disabled() -> bool {
     std::env::var_os("PEERDESK_HW_QP").is_some_and(|v| v == "0")
@@ -755,6 +764,15 @@ impl MfEncoder {
                     result.is_ok()
                 };
                 set("低延迟", &CODECAPI_AVLowLatencyMode, VARIANT::from(true));
+                // 测量用（`PEERDESK_MF_QUALITY_VS_SPEED=0..100`，hw_quality 的扫描）：编码器的“画质/速度”档，
+                // 0 最快、100 画质最好，不设时是编码器的默认值（Quick Sync 上读出来是 50）。产品不设它。
+                if let Some(level) = quality_vs_speed_from_env() {
+                    set(
+                        &format!("画质/速度 {level}"),
+                        &CODECAPI_AVEncCommonQualityVsSpeed,
+                        VARIANT::from(level),
+                    );
+                }
                 // 码控：编码器认质量模式和逐帧 QP 时，码控关掉、QP 由我们给（和软件编码同一个控制器；Chromium 对
                 // Media Foundation 的 H.264 也是自己管 QP）。`AVEncVideoEncodeQP` 是认证的硬件编码器必须支持的属性，
                 // 文档写它“在质量模式下起作用”。不认时用恒定码率，和以前一样。
@@ -1094,6 +1112,19 @@ impl MfEncoder {
                 "恒定码率"
             }
         )];
+        // 设上了不等于生效：把现在读回来的值也写出来（低延迟是布尔值，读回 0xffff 就是“真”）
+        if let Some(c) = &self.codec {
+            let read = |guid: &windows::core::GUID| {
+                // SAFETY: 接口有效，GUID 是常量。
+                unsafe { c.GetValue(guid) }
+                    .map_or_else(|e| format!("读不出（{e}）"), |v| variant_text(&v))
+            };
+            lines.push(format!(
+                "  读回：低延迟 {}，画质/速度 {}",
+                read(&CODECAPI_AVLowLatencyMode),
+                read(&CODECAPI_AVEncCommonQualityVsSpeed)
+            ));
+        }
         if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             lines.extend(self.codec_api_report());
         }
