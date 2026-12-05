@@ -188,6 +188,15 @@ impl<'a> Cur<'a> {
         })
     }
 
+    /// 后加的尾部“可能不知道”的数：已经没有字节了（老文件）读成不知道。
+    fn tail_opt(&mut self) -> Option<Option<u64>> {
+        if self.is_empty() {
+            Some(None)
+        } else {
+            self.opt()
+        }
+    }
+
     fn u32(&mut self) -> Option<u32> {
         u32::try_from(self.varint()?).ok()
     }
@@ -278,6 +287,9 @@ pub struct Meta {
     pub visit_id: Option<[u8; 16]>,
     /// 这份记录接着哪一份：升级直连、断线重连产生的新会话，写上一份的会话号和原因。
     pub previous: Option<Previous>,
+    /// 控制端的文件头里才有：这份记录的“时间 0”（会话开始）在控制端链路时钟（`Link::now`）里是多少微秒。
+    /// 被控端的 [`Measure`] 记录里的到达时间是原样的接收端链路时钟，减去它才是控制端的记录时间。
+    pub clock_base_us: Option<u64>,
 }
 
 /// 新会话为什么接着上一份。
@@ -318,6 +330,7 @@ impl Meta {
             caps: None,
             visit_id: None,
             previous: None,
+            clock_base_us: None,
         }
     }
 
@@ -370,6 +383,7 @@ impl Meta {
             });
             Self::put_tlv(&mut out, 15, &value);
         }
+        Self::put_tlv_number(&mut out, 16, self.clock_base_us);
         out
     }
 
@@ -428,6 +442,7 @@ impl Meta {
                     };
                     meta.previous = Some(Previous { session_id, reason });
                 }
+                16 => meta.clock_base_us = Some(value.varint().ok_or_else(bad)?),
                 // 不认识的标签：按长度跳过（上面已经取走了）
                 _ => {}
             }
@@ -497,6 +512,10 @@ pub enum Kind {
     ViewFrame,
     /// 控制端每秒的“操作到画面”延迟。
     Reaction,
+    /// 被控端一帧（或一个探测组）的发送和到达测量。
+    Measure,
+    /// 被控端的一条决定（码率、探测、帧率、分辨率……），带发生的时间。
+    Decision,
     /// 缺口：队列满了丢记录。
     Gap,
     /// 结束。
@@ -505,7 +524,7 @@ pub enum Kind {
 
 impl Kind {
     /// 全部种类，顺序也是 [`Self::slot`] 的顺序。
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Feedback,
         Self::Frame,
         Self::Retransmit,
@@ -513,6 +532,8 @@ impl Kind {
         Self::Input,
         Self::ViewFrame,
         Self::Reaction,
+        Self::Measure,
+        Self::Decision,
         Self::Gap,
         Self::End,
     ];
@@ -528,6 +549,8 @@ impl Kind {
             Self::Input => 5,
             Self::ViewFrame => 6,
             Self::Reaction => 7,
+            Self::Measure => 8,
+            Self::Decision => 9,
             Self::Gap => 14,
             Self::End => 15,
         }
@@ -544,6 +567,8 @@ impl Kind {
             5 => Some(Self::Input),
             6 => Some(Self::ViewFrame),
             7 => Some(Self::Reaction),
+            8 => Some(Self::Measure),
+            9 => Some(Self::Decision),
             14 => Some(Self::Gap),
             15 => Some(Self::End),
             _ => None,
@@ -561,8 +586,10 @@ impl Kind {
             Self::Input => 4,
             Self::ViewFrame => 5,
             Self::Reaction => 6,
-            Self::Gap => 7,
-            Self::End => 8,
+            Self::Measure => 7,
+            Self::Decision => 8,
+            Self::Gap => 9,
+            Self::End => 10,
         }
     }
 
@@ -577,6 +604,8 @@ impl Kind {
             Self::Input => "输入",
             Self::ViewFrame => "控制端帧",
             Self::Reaction => "操作到画面",
+            Self::Measure => "测量",
+            Self::Decision => "决定",
             Self::Gap => "缺口",
             Self::End => "结束",
         }
@@ -780,6 +809,15 @@ pub struct Frame {
     pub timing: Option<Timing>,
     /// 用的是硬件编码器。
     pub hardware: bool,
+    /// 这一帧编码用的 QP；硬件编码器不知道实际 QP，为 `None`。
+    /// 以下三项是后加的尾部字段，读老文件时为 `None`。
+    pub qp: Option<u8>,
+    /// 交给编码器的码率（比特每秒，见 `FrameJob::rate_bps`）；不知道时为 `None`。
+    pub rate_bps: Option<u64>,
+    /// 码率控制给的链路码率（比特每秒，没扣余量，见 `FrameJob::link_bps`）；不知道时为 `None`。
+    pub link_bps: Option<u64>,
+    /// 这一帧的预算按多长的帧间隔摊的码率（微秒，见 `FrameJob::interval_us`）；不知道时为 `None`。
+    pub interval_us: Option<u64>,
 }
 
 impl Frame {
@@ -898,7 +936,7 @@ impl ViewResult {
 }
 
 /// 控制端帧记录：解码线程交回一帧。时间是交回的时刻。
-/// 收到、收齐的时间、纠错和重传次数要改核心库才取得到（R5），这里没有。
+/// 收齐的时间、纠错和重传次数要改核心库才取得到（R5），这里没有；第一个分片的到达时间有（见 `first_packet_ago_us`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewFrame {
     /// 帧号。
@@ -909,6 +947,9 @@ pub struct ViewFrame {
     pub decode_us: u64,
     /// 交给界面（`present`）用的时间（微秒）；没交给界面时为 0。
     pub present_us: u64,
+    /// 这一帧第一个分片到达的时间在记录时间之前多少微秒（后加的尾部字段，读老文件时为 `None`）：
+    /// 记录时间减它是到达时刻，用来把“网络、解码、显示”分开。
+    pub first_packet_ago_us: Option<u64>,
 }
 
 /// 操作到画面的延迟：这一秒里各次操作的统计。没有操作的秒不写。
@@ -923,6 +964,186 @@ pub struct Reaction {
     pub median_us: u64,
     /// 最大值（微秒）。
     pub max_us: u64,
+}
+
+/// 一次测量没被用上的原因（[`MeasureVerdict::Unused`]）。数值是写进文件的号，不能改。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnusedWhy {
+    /// 包太少（不到两个）或字节太少（不到 `MIN_LENGTH`）。
+    TooSmall,
+    /// 收速比估计快，但到达的包不够三个，不能当“链路更宽”的证据。
+    TooFew,
+    /// 收包跨度太短（不到 `MIN_SPAN_US`），测出来的快慢全是噪声。
+    ShortSpan,
+    /// 被拉长的部分解释得了路径抖动，不能当容量样本。
+    Jitter,
+    /// 收速介于“比估计快”和“明显低于估计”之间，说明不了什么。
+    Band,
+    /// 这一帧发得比估计慢，收得慢不代表链路窄。
+    SentSlow,
+    /// 量不出来：没有包到达、只到了一个包，或者到达时刻都相同。
+    NotMeasurable,
+    /// 报告一直没凑齐，记录过期被丢掉。
+    Expired,
+}
+
+impl UnusedWhy {
+    /// 全部原因，报告工具按它列。
+    pub const ALL: [Self; 8] = [
+        Self::TooSmall,
+        Self::TooFew,
+        Self::ShortSpan,
+        Self::Jitter,
+        Self::Band,
+        Self::SentSlow,
+        Self::NotMeasurable,
+        Self::Expired,
+    ];
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::TooSmall => 0,
+            Self::TooFew => 1,
+            Self::ShortSpan => 2,
+            Self::Jitter => 3,
+            Self::Band => 4,
+            Self::SentSlow => 5,
+            Self::NotMeasurable => 6,
+            Self::Expired => 7,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::TooSmall),
+            1 => Some(Self::TooFew),
+            2 => Some(Self::ShortSpan),
+            3 => Some(Self::Jitter),
+            4 => Some(Self::Band),
+            5 => Some(Self::SentSlow),
+            6 => Some(Self::NotMeasurable),
+            7 => Some(Self::Expired),
+            _ => None,
+        }
+    }
+
+    /// 名字（报告用）。
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::TooSmall => "太小",
+            Self::TooFew => "包太少",
+            Self::ShortSpan => "跨度太短",
+            Self::Jitter => "抖动拉长",
+            Self::Band => "中间带",
+            Self::SentSlow => "发得慢",
+            Self::NotMeasurable => "量不出",
+            Self::Expired => "过期",
+        }
+    }
+}
+
+/// 一次测量的结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeasureVerdict {
+    /// 下界样本：链路至少这么宽。
+    AtLeast,
+    /// 容量样本：瓶颈在限速，收包速率就是此刻的容量。
+    Capacity,
+    /// 探测串测得链路至少这么宽。
+    Probed,
+    /// 没被用上，原因见 [`UnusedWhy`]。
+    Unused(UnusedWhy),
+}
+
+impl MeasureVerdict {
+    const fn code(self) -> u8 {
+        match self {
+            Self::AtLeast => 0,
+            Self::Capacity => 1,
+            Self::Probed => 2,
+            Self::Unused(why) => 3 + why.code(),
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::AtLeast),
+            1 => Some(Self::Capacity),
+            2 => Some(Self::Probed),
+            // 3 起是“没用上”加原因号
+            other => UnusedWhy::from_code(other.saturating_sub(3)).map(Self::Unused),
+        }
+    }
+
+    /// 名字（报告用）。
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AtLeast => "下界",
+            Self::Capacity => "容量",
+            Self::Probed => "探测",
+            Self::Unused(why) => why.name(),
+        }
+    }
+}
+
+/// 测量记录：被控端的码率控制把一帧（或一个探测组）的包对账完、算出结论的时刻写一条，
+/// 不管这一帧有没有被用作样本。一帧发出了就有一条，所以它同时是“这一帧发出去了”的记录
+/// （第一个和最后一个包交给 QUIC 的时间，见 `first_send_ago_us`）。时间是对账完成的时刻（被控端记录时间）。
+///
+/// 时钟：发送时间是被控端自己的记录时间（和 [`Frame`] 一致）；**到达时间是接收端（控制端）的链路时钟，原样记下，
+/// 没有换算**（报告里只带差值，两端没有对时）。换成控制端的记录时间要减去控制端文件头里的
+/// [`Meta::clock_base_us`]；换成被控端的记录时间要再加上估计出来的两端时钟差（见设计文档的对齐方法）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Measure {
+    /// 探测组（`true`）还是画面帧（`false`）。
+    pub probe: bool,
+    /// 帧号，或者探测组号（两个号互不相干）。
+    pub id: u32,
+    /// 发出的包数（画面分片，不含校验分片和重传；探测组是探测包）。
+    pub sent: u32,
+    /// 报告里到达的包数。
+    pub arrived: u32,
+    /// 报告里没到的包数。
+    pub lost: u32,
+    /// 发出的字节数（每个包含包头，见 `SentPacket::size`）。
+    pub bytes: u64,
+    /// 第一个包交给 QUIC 的时间在记录时间之前多少微秒；没有时为 `None`。
+    pub first_send_ago_us: Option<u64>,
+    /// 最后一个包比第一个包晚多少微秒（发送跨度）。
+    pub send_span_us: u64,
+    /// 第一个到达的包的到达时刻（接收端链路时钟，微秒，原样）；一个都没到时为 `None`。
+    pub first_recv_us: Option<u64>,
+    /// 最后一个到达的包比第一个晚多少微秒（收包跨度）。
+    pub recv_span_us: u64,
+    /// 发这一帧时节奏器打算的速率（字节每秒）；探测组为 0。
+    pub pace_bytes_per_s: u64,
+    /// 对账时的路径抖动（微秒，这一帧自己还没计入）。
+    pub jitter_us: u64,
+    /// 结论。
+    pub verdict: MeasureVerdict,
+    /// 样本值（比特每秒）：用上的是样本，没用上的是量到的收包速率（量不出时为 0）。
+    pub sample_bps: u64,
+    /// 这一帧被拉长了多少（收包跨度 − 发送跨度，微秒；量不出时为 0）。
+    pub stretch_us: u64,
+    /// 处理这一帧之前的容量估计（比特每秒）。
+    pub capacity_before_bps: u64,
+    /// 处理之后的容量估计（比特每秒）。
+    pub capacity_after_bps: u64,
+    /// 处理之后的码率（比特每秒）。
+    pub rate_after_bps: u64,
+}
+
+/// 决定记录里文字最多这么多字节（超过的在字符边界截断）。
+pub const DECISION_TEXT_MAX: usize = 240;
+
+/// 决定记录：被控端的一条决定（码率升降、探测的开始和结论、帧率、分辨率、网络画像……），
+/// 时间是它发生的时刻（不是每秒取走的时刻）。文字就是文字日志里 `决定 …` 后面的原文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    /// 说明原文。
+    pub text: String,
 }
 
 /// 某个种类的条数：种类号和数目（读的一方可能遇到自己不认识的种类号，所以存号不存 [`Kind`]）。
@@ -1015,6 +1236,10 @@ pub enum Record {
     ViewFrame(ViewFrame),
     /// 操作到画面。
     Reaction(Reaction),
+    /// 测量。
+    Measure(Measure),
+    /// 决定。
+    Decision(Decision),
     /// 缺口。
     Gap(Gap),
     /// 结束。
@@ -1032,6 +1257,10 @@ struct Deltas {
     floor: u32,
     /// 上一条控制端帧记录的帧号。
     view_id: u32,
+    /// 上一条画面帧测量记录的帧号。
+    measure_frame_id: u32,
+    /// 上一条探测组测量记录的组号。
+    measure_probe_id: u32,
 }
 
 impl Deltas {
@@ -1041,6 +1270,8 @@ impl Deltas {
             frame_id: 0,
             floor: 0,
             view_id: 0,
+            measure_frame_id: 0,
+            measure_probe_id: 0,
         }
     }
 }
@@ -1069,6 +1300,8 @@ impl Record {
             Self::Input(_) => Kind::Input,
             Self::ViewFrame(_) => Kind::ViewFrame,
             Self::Reaction(_) => Kind::Reaction,
+            Self::Measure(_) => Kind::Measure,
+            Self::Decision(_) => Kind::Decision,
             Self::Gap(_) => Kind::Gap,
             Self::End(_) => Kind::End,
         }
@@ -1113,6 +1346,10 @@ impl Record {
                     None => out.push(0),
                 }
                 out.push(u8::from(f.hardware));
+                put_opt(out, f.qp.map(u64::from));
+                put_opt(out, f.rate_bps);
+                put_opt(out, f.link_bps);
+                put_opt(out, f.interval_us);
             }
             Self::Retransmit(r) => {
                 for v in [r.requested, r.resent, r.capped, r.lost_frames] {
@@ -1138,12 +1375,46 @@ impl Record {
                 out.push(v.result.code());
                 put_varint(out, v.decode_us);
                 put_varint(out, v.present_us);
+                put_opt(out, v.first_packet_ago_us);
             }
             Self::Reaction(r) => {
                 put_varint(out, u64::from(r.count));
                 put_varint(out, r.median_us);
                 put_varint(out, r.max_us);
             }
+            Self::Measure(m) => {
+                out.push(u8::from(m.probe));
+                put_delta(
+                    out,
+                    m.id,
+                    if m.probe {
+                        &mut st.measure_probe_id
+                    } else {
+                        &mut st.measure_frame_id
+                    },
+                );
+                for v in [
+                    u64::from(m.sent),
+                    u64::from(m.arrived),
+                    u64::from(m.lost),
+                    m.bytes,
+                ] {
+                    put_varint(out, v);
+                }
+                put_opt(out, m.first_send_ago_us);
+                put_varint(out, m.send_span_us);
+                put_opt(out, m.first_recv_us);
+                put_varint(out, m.recv_span_us);
+                put_varint(out, m.pace_bytes_per_s);
+                put_varint(out, m.jitter_us);
+                out.push(m.verdict.code());
+                put_varint(out, m.sample_bps);
+                put_varint(out, m.stretch_us);
+                put_varint(out, m.capacity_before_bps);
+                put_varint(out, m.capacity_after_bps);
+                put_varint(out, m.rate_after_bps);
+            }
+            Self::Decision(d) => put_text(out, clip(&d.text, DECISION_TEXT_MAX)),
             Self::Gap(g) => {
                 put_varint(out, g.span_us);
                 put_varint(out, u64::try_from(g.dropped.len()).unwrap_or(u64::MAX));
@@ -1214,6 +1485,11 @@ impl Record {
                     _ => return None,
                 };
                 let flags = cur.u8()?;
+                // 后加的尾部字段：老文件里没有，读成“不知道”
+                let qp = cur.tail_opt()?.map(u8::try_from).transpose().ok()?;
+                let rate_bps = cur.tail_opt()?;
+                let link_bps = cur.tail_opt()?;
+                let interval_us = cur.tail_opt()?;
                 Self::Frame(Frame {
                     frame_id,
                     captured_ago_us,
@@ -1225,6 +1501,10 @@ impl Record {
                     size,
                     timing,
                     hardware: flags & 1 != 0,
+                    qp,
+                    rate_bps,
+                    link_bps,
+                    interval_us,
                 })
             }
             Kind::Retransmit => Self::Retransmit(Retransmit {
@@ -1248,12 +1528,49 @@ impl Record {
                 result: ViewResult::from_code(cur.u8()?)?,
                 decode_us: cur.varint()?,
                 present_us: cur.varint()?,
+                first_packet_ago_us: cur.tail_opt()?,
             }),
             Kind::Reaction => Self::Reaction(Reaction {
                 count: cur.u32()?,
                 median_us: cur.varint()?,
                 max_us: cur.varint()?,
             }),
+            Kind::Measure => {
+                let probe = match cur.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                let id = get_delta(
+                    cur,
+                    if probe {
+                        &mut st.measure_probe_id
+                    } else {
+                        &mut st.measure_frame_id
+                    },
+                )?;
+                Self::Measure(Measure {
+                    probe,
+                    id,
+                    sent: cur.u32()?,
+                    arrived: cur.u32()?,
+                    lost: cur.u32()?,
+                    bytes: cur.varint()?,
+                    first_send_ago_us: cur.opt()?,
+                    send_span_us: cur.varint()?,
+                    first_recv_us: cur.opt()?,
+                    recv_span_us: cur.varint()?,
+                    pace_bytes_per_s: cur.varint()?,
+                    jitter_us: cur.varint()?,
+                    verdict: MeasureVerdict::from_code(cur.u8()?)?,
+                    sample_bps: cur.varint()?,
+                    stretch_us: cur.varint()?,
+                    capacity_before_bps: cur.varint()?,
+                    capacity_after_bps: cur.varint()?,
+                    rate_after_bps: cur.varint()?,
+                })
+            }
+            Kind::Decision => Self::Decision(Decision { text: cur.text()? }),
             Kind::Gap => {
                 let span_us = cur.varint()?;
                 let n = cur.varint()?;
@@ -1730,61 +2047,67 @@ impl Recording {
     /// 结束记录；没有说明会话不是正常收尾的（崩溃或被杀）。
     #[must_use]
     pub fn end(&self) -> Option<&End> {
-        self.entries.iter().find_map(|e| match &e.record {
-            Record::End(end) => Some(end),
-            Record::Feedback(_)
-            | Record::Frame(_)
-            | Record::Retransmit(_)
-            | Record::Transport(_)
-            | Record::Input(_)
-            | Record::ViewFrame(_)
-            | Record::Reaction(_)
-            | Record::Gap(_) => None,
+        self.entries.iter().find_map(|e| {
+            if let Record::End(end) = &e.record {
+                Some(end)
+            } else {
+                None
+            }
         })
     }
 
     /// 缺口记录（队列满过的地方）：时间和内容。
     pub fn gaps(&self) -> impl Iterator<Item = (u64, &Gap)> {
-        self.entries.iter().filter_map(|e| match &e.record {
-            Record::Gap(gap) => Some((e.at_us, gap)),
-            Record::Feedback(_)
-            | Record::Frame(_)
-            | Record::Retransmit(_)
-            | Record::Transport(_)
-            | Record::Input(_)
-            | Record::ViewFrame(_)
-            | Record::Reaction(_)
-            | Record::End(_) => None,
+        self.entries.iter().filter_map(|e| {
+            if let Record::Gap(gap) = &e.record {
+                Some((e.at_us, gap))
+            } else {
+                None
+            }
         })
     }
 
     /// 反馈记录：时间和内容。
     pub fn feedbacks(&self) -> impl Iterator<Item = (u64, &Feedback)> {
-        self.entries.iter().filter_map(|e| match &e.record {
-            Record::Feedback(f) => Some((e.at_us, f)),
-            Record::Frame(_)
-            | Record::Retransmit(_)
-            | Record::Transport(_)
-            | Record::Input(_)
-            | Record::ViewFrame(_)
-            | Record::Reaction(_)
-            | Record::Gap(_)
-            | Record::End(_) => None,
+        self.entries.iter().filter_map(|e| {
+            if let Record::Feedback(f) = &e.record {
+                Some((e.at_us, f))
+            } else {
+                None
+            }
         })
     }
 
     /// 帧记录：时间和内容。
     pub fn frames(&self) -> impl Iterator<Item = (u64, &Frame)> {
-        self.entries.iter().filter_map(|e| match &e.record {
-            Record::Frame(f) => Some((e.at_us, f)),
-            Record::Feedback(_)
-            | Record::Retransmit(_)
-            | Record::Transport(_)
-            | Record::Input(_)
-            | Record::ViewFrame(_)
-            | Record::Reaction(_)
-            | Record::Gap(_)
-            | Record::End(_) => None,
+        self.entries.iter().filter_map(|e| {
+            if let Record::Frame(f) = &e.record {
+                Some((e.at_us, f))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// 测量记录：时间和内容。
+    pub fn measures(&self) -> impl Iterator<Item = (u64, &Measure)> {
+        self.entries.iter().filter_map(|e| {
+            if let Record::Measure(m) = &e.record {
+                Some((e.at_us, m))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// 决定记录：时间和内容。
+    pub fn decisions(&self) -> impl Iterator<Item = (u64, &Decision)> {
+        self.entries.iter().filter_map(|e| {
+            if let Record::Decision(d) = &e.record {
+                Some((e.at_us, d))
+            } else {
+                None
+            }
         })
     }
 
@@ -1801,16 +2124,12 @@ impl Recording {
 
     /// 重传记录：时间和内容。
     pub fn retransmits(&self) -> impl Iterator<Item = (u64, &Retransmit)> {
-        self.entries.iter().filter_map(|e| match &e.record {
-            Record::Retransmit(r) => Some((e.at_us, r)),
-            Record::Feedback(_)
-            | Record::Frame(_)
-            | Record::Transport(_)
-            | Record::Input(_)
-            | Record::ViewFrame(_)
-            | Record::Reaction(_)
-            | Record::Gap(_)
-            | Record::End(_) => None,
+        self.entries.iter().filter_map(|e| {
+            if let Record::Retransmit(r) = &e.record {
+                Some((e.at_us, r))
+            } else {
+                None
+            }
         })
     }
 
@@ -1936,6 +2255,10 @@ mod tests {
                 encode_us: 9_000,
             }),
             hardware: true,
+            qp: Some(27),
+            rate_bps: Some(4_800_000),
+            link_bps: Some(6_000_000),
+            interval_us: Some(16_666),
         })
     }
 
@@ -1955,6 +2278,33 @@ mod tests {
             size: None,
             timing: None,
             hardware: false,
+            qp: None,
+            rate_bps: None,
+            link_bps: None,
+            interval_us: None,
+        }
+    }
+
+    fn measure(probe: bool, id: u32, verdict: MeasureVerdict) -> Measure {
+        Measure {
+            probe,
+            id,
+            sent: 12,
+            arrived: 11,
+            lost: 1,
+            bytes: 15_600,
+            first_send_ago_us: Some(31_000),
+            send_span_us: 9_000,
+            first_recv_us: Some(5_432_100_000),
+            recv_span_us: 21_000,
+            pace_bytes_per_s: if probe { 0 } else { 900_000 },
+            jitter_us: 1_500,
+            verdict,
+            sample_bps: 5_000_000,
+            stretch_us: 12_000,
+            capacity_before_bps: 6_000_000,
+            capacity_after_bps: 5_700_000,
+            rate_after_bps: 3_990_000,
         }
     }
 
@@ -1992,6 +2342,7 @@ mod tests {
                     result: ViewResult::Shown,
                     decode_us: 12_000,
                     present_us: 800,
+                    first_packet_ago_us: Some(15_500),
                 }),
             ),
             (
@@ -2001,6 +2352,7 @@ mod tests {
                     result: ViewResult::DecodeFailed,
                     decode_us: 0,
                     present_us: 0,
+                    first_packet_ago_us: None,
                 }),
             ),
             (
@@ -2009,6 +2361,24 @@ mod tests {
                     count: 3,
                     median_us: 41_000,
                     max_us: 90_000,
+                }),
+            ),
+            (
+                10_006,
+                Record::Measure(measure(false, 77, MeasureVerdict::Capacity)),
+            ),
+            (
+                10_007,
+                Record::Measure(measure(true, 3, MeasureVerdict::Probed)),
+            ),
+            (
+                10_008,
+                Record::Measure(measure(false, 78, MeasureVerdict::Unused(UnusedWhy::Band))),
+            ),
+            (
+                10_009,
+                Record::Decision(Decision {
+                    text: "容量 6000 → 5700 kbps：一帧收得比发得慢".to_owned(),
                 }),
             ),
             (
@@ -2053,6 +2423,7 @@ mod tests {
                 session_id: [3; 16],
                 reason: PreviousReason::Upgraded,
             }),
+            clock_base_us: Some(123_456_789),
         }
     }
 
@@ -2127,6 +2498,151 @@ mod tests {
             rec.gaps().map(|(at, _)| at).collect::<Vec<_>>(),
             vec![20_000]
         );
+        assert_eq!(
+            rec.measures().map(|(at, m)| (at, m.id)).collect::<Vec<_>>(),
+            vec![(10_006, 77), (10_007, 3), (10_008, 78)]
+        );
+        assert_eq!(
+            rec.decisions().map(|(at, _)| at).collect::<Vec<_>>(),
+            vec![10_009]
+        );
+        assert_eq!(rec.meta.clock_base_us, Some(123_456_789));
+    }
+
+    #[test]
+    fn measure_verdicts_round_trip_and_ids_are_deltas_per_class() {
+        let mut verdicts = vec![
+            MeasureVerdict::AtLeast,
+            MeasureVerdict::Capacity,
+            MeasureVerdict::Probed,
+        ];
+        verdicts.extend(UnusedWhy::ALL.map(MeasureVerdict::Unused));
+        for v in &verdicts {
+            assert_eq!(MeasureVerdict::from_code(v.code()), Some(*v));
+            assert!(!v.name().is_empty());
+        }
+        assert_eq!(MeasureVerdict::from_code(3 + 8), None);
+        assert_eq!(MeasureVerdict::from_code(255), None);
+        // 帧号和探测组号各有各的差值状态：交替写、回退、再跳大，都还原；没到的包没有到达时刻
+        let mut none = measure(false, 1, MeasureVerdict::Unused(UnusedWhy::NotMeasurable));
+        none.arrived = 0;
+        none.first_recv_us = None;
+        none.first_send_ago_us = None;
+        let records: Vec<(u64, Record)> = [
+            measure(false, 1_000_000, MeasureVerdict::AtLeast),
+            measure(true, 2, MeasureVerdict::Probed),
+            measure(false, 999_990, MeasureVerdict::Capacity),
+            measure(true, 900_000, MeasureVerdict::Probed),
+            none,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| (u64::try_from(i).unwrap() * 10, Record::Measure(m)))
+        .collect();
+        let rec = Recording::parse(&write_all(&meta(), &records)).unwrap();
+        assert_eq!(read_pairs(&rec), records);
+        // 新块里差值从 0 重来
+        let more = vec![
+            (
+                0,
+                Record::Measure(measure(false, 50, MeasureVerdict::AtLeast)),
+            ),
+            (
+                2_000_000,
+                Record::Measure(measure(false, 51, MeasureVerdict::AtLeast)),
+            ),
+        ];
+        let rec = Recording::parse(&write_all(&meta(), &more)).unwrap();
+        assert_eq!(rec.stats.blocks, 2);
+        assert_eq!(read_pairs(&rec), more);
+    }
+
+    #[test]
+    fn long_decision_text_is_clipped_on_a_char_boundary() {
+        let long = "决".repeat(200);
+        let records = vec![(5, Record::Decision(Decision { text: long }))];
+        let rec = Recording::parse(&write_all(&meta(), &records)).unwrap();
+        let Record::Decision(d) = &rec.entries[0].record else {
+            panic!("不是决定记录");
+        };
+        assert!(d.text.len() <= DECISION_TEXT_MAX && !d.text.is_empty());
+        assert_eq!(d.text.len() % 3, 0);
+        assert!("决".repeat(200).starts_with(&d.text));
+    }
+
+    #[test]
+    fn old_records_without_the_new_tail_fields_still_read() {
+        // 老版本写的帧和控制端帧：没有后加的尾部字段，读成“不知道”
+        let Record::Frame(full) = frame(5) else {
+            panic!("不是帧");
+        };
+        let mut st = Deltas::new(0);
+        let mut body = Vec::new();
+        put_varint(&mut body, 0);
+        Record::Frame(full.clone()).put(&mut st, &mut body);
+        // 老版本到 `hardware` 为止：砍掉后四项（各一个字节：值都小于 127）
+        let new_tail = [
+            full.qp.map(u64::from),
+            full.rate_bps,
+            full.link_bps,
+            full.interval_us,
+        ]
+        .map(|v| {
+            let mut b = Vec::new();
+            put_opt(&mut b, v);
+            b.len()
+        });
+        body.truncate(body.len() - new_tail.iter().sum::<usize>());
+        let mut view = Vec::new();
+        put_varint(&mut view, 0);
+        let mut st = Deltas::new(0);
+        let shown = ViewFrame {
+            frame_id: 4,
+            result: ViewResult::Shown,
+            decode_us: 9,
+            present_us: 8,
+            first_packet_ago_us: Some(70),
+        };
+        Record::ViewFrame(shown).put(&mut st, &mut view);
+        view.truncate(view.len() - 1);
+        let mut file = encode_header(&meta());
+        file.extend_from_slice(&raw_block(
+            0,
+            &[(Kind::Frame.code(), body), (Kind::ViewFrame.code(), view)],
+        ));
+        let rec = Recording::parse(&file).unwrap();
+        assert_eq!(rec.stats.bad_records, 0);
+        let (_, f) = rec.frames().next().unwrap();
+        assert_eq!(
+            (f.qp, f.rate_bps, f.link_bps, f.interval_us),
+            (None, None, None, None)
+        );
+        assert_eq!(f.sent_bytes(), Some(38_123));
+        let (_, v) = rec.view_frames().next().unwrap();
+        assert_eq!(
+            (v.frame_id, v.present_us, v.first_packet_ago_us),
+            (4, 8, None)
+        );
+    }
+
+    #[test]
+    fn readers_that_do_not_know_the_new_kinds_skip_them() {
+        // 老读者按“种类号不认识”跳过：这里用一个不认识的种类号代替，看计数和后面的记录不受影响
+        let mut body = Vec::new();
+        put_varint(&mut body, 0);
+        Record::Measure(measure(false, 1, MeasureVerdict::AtLeast))
+            .put(&mut Deltas::new(0), &mut body);
+        let mut file = encode_header(&meta());
+        file.extend_from_slice(&raw_block(
+            0,
+            &[
+                (Kind::Measure.code() + 100, body),
+                (Kind::Input.code(), vec![0, 1]),
+            ],
+        ));
+        let rec = Recording::parse(&file).unwrap();
+        assert_eq!(rec.stats.unknown_records, 1);
+        assert_eq!(rec.entries.len(), 1);
     }
 
     #[test]
@@ -2654,7 +3170,7 @@ mod tests {
         let gap = GapInfo {
             first_us: 900,
             last_us: 1_400,
-            dropped: [3, 0, 0, 0, 0, 0, 0, 0, 0],
+            dropped: [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         };
         sink.push(
             1_000,
@@ -2686,7 +3202,7 @@ mod tests {
         let last = GapInfo {
             first_us: 2_600_000,
             last_us: 2_700_000,
-            dropped: [0, 2, 0, 0, 0, 0, 0, 0, 0],
+            dropped: [0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         };
         sink.finish(
             3_000_000,
@@ -2748,7 +3264,7 @@ mod tests {
         assert_eq!(tally(Kind::End), None, "结束记录不数自己");
         assert_eq!(tally(Kind::Transport), None, "没写过也没丢过的不列");
         assert_eq!(sink.written()[Kind::End.slot()], 1);
-        assert_eq!(sink.dropped(), &[3, 2, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(sink.dropped(), &[3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(sink.blocks(), rec.stats.blocks);
     }
 
