@@ -36,6 +36,49 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Chromium（Windows 硬件编码的容错逻辑）
+
+媒体层（`crates/media`）和平台层里 Windows 硬件 H.264 编码的容错逻辑，移植自 Chromium（BSD-3-Clause，和 Apache-2.0 兼容）。
+移植的是规则和数据（驱动问题清单的条目、各厂商的编码参数和尺寸限制、版本比较的语义），用 Rust 重写，没有拷贝 C++ 代码：
+
+| PeerDesk 文件 | 移植自 Chromium 的文件 | 内容 |
+|---|---|---|
+| `crates/media/src/gpu_quirks.rs` | `gpu/config/gpu_driver_bug_list.json`、`gpu/config/gpu_control_list.cc`、`gpu/config/gpu_util.cc` | Windows 上和视频编解码、Media Foundation、D3D11 视频处理、NV12 相关的条目，匹配规则（厂商、设备号、驱动和系统版本范围）和版本比较的语义，UMD 驱动版本的拆法 |
+| `crates/media/src/gpu_quirks.rs` | `media/gpu/windows/media_foundation_video_encode_accelerator_win.cc`、`media/gpu/windows/mf_video_encoder_util.cc` | 按厂商选场景和档次，跳过 NVIDIA 的受约束 Baseline，各厂商的最小编码尺寸，按 `MF_VIDEO_MAX_MB_PER_SEC` 算最大尺寸 |
+| `crates/media/src/mf.rs` | 同上，另有 `media/base/win/mf_helpers.cc` | 用 `MFTEnum2` 和 `MFT_ENUM_ADAPTER_LUID`（blob）按显卡找编码器，厂商号 `MFT_ENUM_HARDWARE_VENDOR_ID_Attribute`，打开编码器时的检查 |
+| `crates/platform/src/wingpu.rs` | `gpu/config/gpu_driver_bug_list.json` | 视频处理器做颜色转换和缩放的条目 |
+| `crates/media/src/sps.rs` | （不是移植，思路来自 Chromium 对“编码器出的档次和请求的不一样”这类问题的处理） | 读 SPS 检查码流档次 |
+
+```text
+Copyright 2015 The Chromium Authors
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ## libopus（声音编解码，编译进客户端）
 
 来源：https://opus-codec.org/ ，经 Rust crate `opus` / `opusic-sys` 自带源码编译。许可证 BSD-3-Clause，原文如下：

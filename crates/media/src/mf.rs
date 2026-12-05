@@ -16,6 +16,11 @@
 //! - 采集交来的显卡画面和编码器的设备在同一块显卡上时，在显卡上把它拷进编码器自己的纹理再交（[`MfEncoder::encode_shared`]），
 //!   不读回内存；顺序和同步见 `copy_shared`。
 //!
+//! - 显卡的毛病按 Chromium 的办法处理（移植自 Chromium `media/gpu/windows/media_foundation_video_encode_accelerator_win.cc`、
+//!   `mf_video_encoder_util.cc` 和 `gpu/config/gpu_driver_bug_list.json`，BSD-3-Clause，见 `THIRD_PARTY_NOTICES.md`）：
+//!   按显卡查驱动问题清单（[`crate::gpu_quirks`]）、按厂商选场景和档次、查最小尺寸和最大吞吐；
+//!   按采集所在的显卡（`MFTEnum2` 加 `MFT_ENUM_ADAPTER_LUID`）找编码器。不合格的编码器不用，原因写日志，由调用方回落到软件编码。
+//!
 //! 只在 Windows 上编译，覆盖率统计不含这个文件（Linux 上不编译），由 Windows 实机测试验证。
 
 #![allow(unsafe_code)]
@@ -25,9 +30,11 @@ use std::mem::ManuallyDrop;
 use std::sync::{Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::gpu_quirks::{self, GpuIdentity, Vendor, Verdict, Workarounds};
 use crate::texture_gate::TextureGate;
 use peerdesk_core::frame::Nv12;
-use windows::core::Interface;
+use windows::core::{s, w, Interface};
+use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{HANDLE, HMODULE, LUID, S_OK};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
@@ -39,10 +46,11 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIKeyedMutex,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIKeyedMutex,
 };
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_Base,
+    eAVEncH264VProfile_ConstrainedBase, eAVScenarioInfo_CameraRecord,
     eAVScenarioInfo_DisplayRemoting, CODECAPI_AVDecVideoAcceleration_H264,
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
@@ -54,8 +62,8 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncVideoMinQP, CODECAPI_AVEncVideoUseLTRFrame, CODECAPI_AVLowLatencyMode,
     CODECAPI_AVScenarioInfo, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator,
     IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete, METransformHaveOutput,
-    METransformNeedInput, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    METransformNeedInput, MFCreateAttributes, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint,
     MFSampleExtension_Discontinuity, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
@@ -68,13 +76,18 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH264DecoderMFT, IMF2DBuffer, IMFDXGIDeviceManager, MFCreateDXGIDeviceManager,
-    MFT_ENUM_ADAPTER_LUID, MFT_MESSAGE_SET_D3D_MANAGER, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_MT_DEFAULT_STRIDE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_SA_D3D11_AWARE,
+    CLSID_MSH264DecoderMFT, IMF2DBuffer, IMFAttributes, IMFDXGIDeviceManager,
+    MFCreateDXGIDeviceManager, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_ENUM_ADAPTER_LUID,
+    MFT_MESSAGE_SET_D3D_MANAGER, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_DEFAULT_STRIDE,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_SA_D3D11_AWARE, MF_VIDEO_MAX_MB_PER_SEC,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Variant::VARIANT;
 
 /// 第一帧等编码器要输入最多这么久（硬件要初始化）。
@@ -356,11 +369,9 @@ fn startup() -> Result<(), String> {
 
 /// 编码器所在显卡（按 LUID 找；找不到时用默认显卡）上的 D3D11 设备和 DXGI 设备管理器。
 fn d3d_manager(activate: &IMFActivate) -> Result<(ID3D11Device, IMFDXGIDeviceManager), String> {
-    // SAFETY: 读属性。
-    let adapter = unsafe { activate.GetUINT64(&MFT_ENUM_ADAPTER_LUID) }
-        .ok()
-        .and_then(adapter_by_luid);
-    d3d_device(adapter)
+    // 显卡的 LUID 在 `MFT_ENUM_ADAPTER_LUID` 里，是 8 字节的 `LUID` 结构（blob），不是 64 位整数：
+    // 以前用 `GetUINT64` 读，读不到、悄悄落到默认显卡（Chromium 用 `GetBlob`，见 `activate_luid`）
+    d3d_device(activate_luid(activate).and_then(adapter_by_luid))
 }
 
 /// 在显卡 `adapter`（`None` 为默认显卡）上建 D3D11 设备和 DXGI 设备管理器。
@@ -401,6 +412,267 @@ fn d3d_device(
             .ResetDevice(&device, token)
             .map_err(|e| err("设备交给管理器", &e))?;
         Ok((device, manager))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 显卡身份、按显卡找编码器（移植自 Chromium，BSD-3-Clause，见 THIRD_PARTY_NOTICES.md）
+// ---------------------------------------------------------------------------------------------
+
+/// 系统版本（主、次、编译号、补丁号 0）：用 `RtlGetVersion`，不会像 `GetVersionEx` 那样按程序清单撒谎。
+/// 驱动问题清单的系统条件用它（Chromium `gpu/config/gpu_info_collector_win.cc` 同样取系统的真实版本）。
+fn os_version() -> Option<[u32; 4]> {
+    static OS: OnceLock<Option<[u32; 4]>> = OnceLock::new();
+    *OS.get_or_init(|| {
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: u32::try_from(size_of::<OSVERSIONINFOW>()).unwrap_or(0),
+            ..OSVERSIONINFOW::default()
+        };
+        // SAFETY: 结构体大小字段已填，输出写进局部变量。
+        let status = unsafe { RtlGetVersion(&mut info) };
+        status.is_ok().then_some([
+            info.dwMajorVersion,
+            info.dwMinorVersion,
+            info.dwBuildNumber,
+            0,
+        ])
+    })
+}
+
+/// 一块显卡的身份（DXGI 描述、驱动版本）。驱动版本读 `CheckInterfaceSupport(IDXGIDevice)` 给的 UMD 版本，
+/// 和 Chromium 一样（`gpu/config/gpu_util.cc` 的 `DriverVersionToString` 那一路）。
+fn identity_of(adapter: &IDXGIAdapter1) -> Option<GpuIdentity> {
+    // SAFETY: 读显卡描述和驱动版本，输出都是返回值。
+    let (desc, umd) = unsafe {
+        (
+            adapter.GetDesc1().ok()?,
+            adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok(),
+        )
+    };
+    let end = desc
+        .Description
+        .iter()
+        .position(|c| *c == 0)
+        .unwrap_or(desc.Description.len());
+    Some(GpuIdentity {
+        vendor_id: desc.VendorId,
+        device_id: desc.DeviceId,
+        driver_version: umd.map(gpu_quirks::driver_version_from_umd),
+        os_version: os_version(),
+        description: String::from_utf16_lossy(desc.Description.get(..end).unwrap_or_default()),
+    })
+}
+
+/// 系统里的显卡（不含微软的软件显卡 Basic Render Driver，厂商号 0x1414），按 DXGI 枚举的顺序：
+/// （LUID、身份）。第一块是默认显卡。
+fn adapters() -> Vec<(u64, GpuIdentity)> {
+    let mut out = Vec::new();
+    // SAFETY: 枚举显卡，输出都是返回值。
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return out;
+        };
+        let mut i = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.VendorId == 0x1414 {
+                continue;
+            }
+            if let Some(identity) = identity_of(&adapter) {
+                out.push((luid_value(desc.AdapterLuid), identity));
+            }
+        }
+    }
+    out
+}
+
+/// 按 LUID 找显卡的身份。
+fn identity_by_luid(luid: u64) -> Option<GpuIdentity> {
+    adapters()
+        .into_iter()
+        .find_map(|(l, identity)| (l == luid).then_some(identity))
+}
+
+/// 没有 LUID 时（旧的枚举方式在多块显卡上不给）：这个厂商的第一块显卡。找不到时为 `None`，不猜。
+fn identity_by_vendor(vendor: Vendor) -> Option<GpuIdentity> {
+    if vendor == Vendor::Other {
+        return None;
+    }
+    adapters()
+        .into_iter()
+        .find_map(|(_, identity)| (identity.vendor() == vendor).then_some(identity))
+}
+
+/// 这块显卡（按 LUID）命中驱动问题清单的哪些条目：（显卡说明，结果）。给显卡转换（`peerdesk-platform` 的 `wingpu`）用。
+pub(crate) fn verdict_for_adapter(luid: u64) -> Option<(String, Verdict)> {
+    let identity = identity_by_luid(luid)?;
+    let verdict = gpu_quirks::evaluate(&identity);
+    Some((identity.describe(), verdict))
+}
+
+/// 激活对象上的显卡 LUID：`MFT_ENUM_ADAPTER_LUID` 是 8 字节的 `LUID` 结构（blob），要用 `GetBlob` 读。
+/// 以前用 `GetUINT64`：类型不对，读不到。没有（旧的枚举方式在多块显卡上不填）或长度不对时为 `None`。
+fn activate_luid(activate: &IMFActivate) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    let mut len = 0u32;
+    // SAFETY: 读属性，缓冲区是局部变量；blob 比缓冲区大时调用失败。
+    unsafe { activate.GetBlob(&MFT_ENUM_ADAPTER_LUID, &mut buf, Some(&mut len)) }.ok()?;
+    if len != 8 {
+        return None;
+    }
+    gpu_quirks::luid_from_blob(&buf).filter(|luid| *luid != 0)
+}
+
+/// 编码器的厂商（`MFT_ENUM_HARDWARE_VENDOR_ID_Attribute`，形如 `VEN_10DE`）；读不到算“其他”。
+fn activate_vendor(activate: &IMFActivate) -> Vendor {
+    let mut buf = [0u16; 32];
+    let mut len = 0u32;
+    // SAFETY: 读属性，缓冲区是局部变量。
+    let got = unsafe {
+        activate.GetString(
+            &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,
+            &mut buf,
+            Some(&mut len),
+        )
+    };
+    match got {
+        Ok(()) => Vendor::from_mft_vendor_id(&String::from_utf16_lossy(
+            buf.get(..usize::try_from(len).unwrap_or(0))
+                .unwrap_or_default(),
+        )),
+        Err(_) => Vendor::Other,
+    }
+}
+
+/// 一个待试的硬件编码器：激活对象、它所在显卡的 LUID（知道时）、厂商。
+struct Candidate {
+    activate: IMFActivate,
+    luid: Option<u64>,
+    vendor: Vendor,
+}
+
+impl Candidate {
+    fn new(activate: IMFActivate) -> Self {
+        let luid = activate_luid(&activate);
+        let vendor = activate_vendor(&activate);
+        Self {
+            activate,
+            luid,
+            vendor,
+        }
+    }
+}
+
+/// 按显卡打开一个编码器时用的“这块显卡的毛病”（见 [`gpu_quirks`]）。软件 MFT（只给测量用）用 [`Quirks::software`]：不查。
+#[derive(Debug, Clone)]
+struct Quirks {
+    vendor: Vendor,
+    flags: Workarounds,
+    /// 写进打开日志的几行：显卡、命中的条目、暂不启用的规则。
+    lines: Vec<String>,
+}
+
+impl Quirks {
+    fn software() -> Self {
+        Self {
+            vendor: Vendor::Other,
+            flags: Workarounds::NONE,
+            lines: Vec::new(),
+        }
+    }
+}
+
+/// `MFTEnum2` 的原型（`mfapi.h`）。
+type MftEnum2Fn = unsafe extern "system" fn(
+    windows::core::GUID,
+    u32,
+    *const MFT_REGISTER_TYPE_INFO,
+    *const MFT_REGISTER_TYPE_INFO,
+    *mut c_void,
+    *mut *mut Option<IMFActivate>,
+    *mut u32,
+) -> windows::core::HRESULT;
+
+/// `MFTEnum2`（按显卡枚举，Windows 10 1703 起才有）：像 Chromium 一样在运行时取，没有就是 `None`。
+/// 不能静态链接：`windows` 库的导入在加载时解析，旧系统上整个程序起不来。
+fn mft_enum2() -> Option<MftEnum2Fn> {
+    static F: OnceLock<Option<MftEnum2Fn>> = OnceLock::new();
+    *F.get_or_init(|| {
+        // SAFETY: 加载系统目录里的 mfplat.dll（MFStartup 之后本来就在进程里）、取函数地址；函数原型见 `MftEnum2Fn`。
+        unsafe {
+            let module =
+                LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let proc = GetProcAddress(module, s!("MFTEnum2"))?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                MftEnum2Fn,
+            >(proc))
+        }
+    })
+}
+
+/// 把 `MFTEnumEx`/`MFTEnum2` 交回的数组取走：逐个取出所有权，数组本身释放。
+///
+/// # Safety
+/// `list` 必须是这两个函数交回的、有 `count` 个元素的数组（或空指针）。
+unsafe fn take_activates(list: *mut Option<IMFActivate>, count: u32) -> Vec<IMFActivate> {
+    let mut found: Vec<IMFActivate> = Vec::new();
+    for i in 0..usize::try_from(count).unwrap_or(0) {
+        // SAFETY: i < count，数组由枚举函数分配；read 取走所有权，之后由 found 持有。
+        if let Some(a) = unsafe { std::ptr::read(list.add(i)) } {
+            found.push(a);
+        }
+    }
+    if !list.is_null() {
+        // SAFETY: 数组本身用 CoTaskMemAlloc 分配，元素已经取走。
+        unsafe { CoTaskMemFree(Some(list.cast())) };
+    }
+    found
+}
+
+/// 只在 `luid` 这块显卡上枚举 NV12 → H.264 的硬件编码器（`MFTEnum2` 加 `MFT_ENUM_ADAPTER_LUID`，Chromium 的做法）。
+/// 每个交回的激活对象也写上这个 LUID（后面按它建 D3D11 设备）。
+fn enumerate_on_adapter(enum2: MftEnum2Fn, luid: u64) -> Result<Vec<IMFActivate>, String> {
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_NV12,
+    };
+    let output = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_H264,
+    };
+    let blob = gpu_quirks::luid_to_blob(luid);
+    let mut attributes: Option<IMFAttributes> = None;
+    // SAFETY: 建属性对象、写 8 字节的 LUID；枚举的输出参数指向局部变量，数组由 take_activates 释放。
+    unsafe {
+        MFCreateAttributes(&mut attributes, 1).map_err(|e| err("建枚举属性", &e))?;
+        let attributes = attributes.ok_or("MFCreateAttributes 没有返回属性")?;
+        attributes
+            .SetBlob(&MFT_ENUM_ADAPTER_LUID, &blob)
+            .map_err(|e| err("写显卡 LUID", &e))?;
+        let flags =
+            u32::try_from((MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER).0).unwrap_or(0);
+        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        enum2(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            flags,
+            &input,
+            &output,
+            attributes.as_raw(),
+            &mut list,
+            &mut count,
+        )
+        .ok()
+        .map_err(|e| err("按显卡枚举硬件编码器（MFTEnum2）", &e))?;
+        let found = take_activates(list, count);
+        for a in &found {
+            let _ = a.SetBlob(&MFT_ENUM_ADAPTER_LUID, &blob);
+        }
+        Ok(found)
     }
 }
 
@@ -490,6 +762,10 @@ pub struct MfEncoder {
     texture: Option<TextureDevice>,
     /// 上一次在显卡上准备画面用的时间：（总共, 其中等锁），微秒（调用方取走后清零）。
     input_timing: (u64, u64),
+    /// 打开时显卡的说明和驱动问题清单命中的条目，写进 [`Self::describe`]。
+    quirk_lines: Vec<String>,
+    /// 驱动问题清单说这块显卡不能直接交显卡上的画面时的原因（总是读回内存再交）。
+    texture_quirk: Option<String>,
     /// 给编码器的 D3D11 设备和管理器（没给时为 `None`）。编码器用着，要活得比它长。
     _d3d: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
 }
@@ -547,14 +823,78 @@ fn media_type(
 
 impl MfEncoder {
     /// 找一个硬件 H.264 编码器并按 `width`×`height`、`fps`、`bps` 打开。没有硬件编码器时返回原因。
+    ///
+    /// 采集所在的显卡已知时（[`crate::capture_adapter`]），先在这块显卡上找编码器（`MFTEnum2`，Chromium 的做法），
+    /// 画面不用跨显卡拷；找不到或都打不开再按旧办法（所有显卡）找。每个编码器打开之前先过一道关（移植自 Chromium，
+    /// 见 [`gpu_quirks`]）：驱动问题清单说这块显卡不能硬编的、NVIDIA 的受约束 Baseline、尺寸超出范围的，都不用，
+    /// 原因进返回的错误（调用方写日志，改用软件编码）。
     pub fn open(width: u32, height: u32, fps: u32, bps: u64) -> Result<Self, String> {
-        let found = Self::enumerate(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)?;
-        let mut reasons = Vec::new();
-        for activate in found {
+        let (found, notes) = Self::enumerate_hardware(crate::capture_adapter())?;
+        for note in notes {
+            log::info!("{note}");
+        }
+        let allow_nvidia_baseline =
+            std::env::var_os("PEERDESK_HW_NVIDIA_BASELINE").is_some_and(|v| v == "1");
+        let mut reasons: Vec<String> = Vec::new();
+        let reject = |reasons: &mut Vec<String>, why: String| {
+            if !reasons.contains(&why) {
+                reasons.push(why);
+            }
+        };
+        for candidate in found {
+            let identity = match candidate.luid {
+                Some(luid) => identity_by_luid(luid),
+                None => identity_by_vendor(candidate.vendor),
+            };
+            let verdict = identity
+                .as_ref()
+                .map(gpu_quirks::evaluate)
+                .unwrap_or_default();
+            let label = identity.as_ref().map_or_else(
+                || format!("{} 的编码器", candidate.vendor.name()),
+                GpuIdentity::describe,
+            );
+            let mut lines = vec![format!("硬件编码器所在显卡：{label}")];
+            lines.extend(verdict.lines());
+            lines.extend(
+                gpu_quirks::held_vendor_rules(candidate.vendor)
+                    .iter()
+                    .map(|rule| format!("Chromium 对 Intel 的规则暂不启用：{rule}")),
+            );
+            for line in &lines {
+                log::info!("{line}");
+            }
+            if verdict.flags.contains(Workarounds::NO_HARDWARE_ENCODE) {
+                reject(
+                    &mut reasons,
+                    format!(
+                        "{label}：驱动问题清单说这块显卡的硬件编码有问题（见上面的条目），不用"
+                    ),
+                );
+                continue;
+            }
+            if let Some(why) =
+                gpu_quirks::skip_for_constrained_baseline(candidate.vendor, allow_nvidia_baseline)
+            {
+                reject(&mut reasons, format!("{label}：{why}"));
+                continue;
+            }
+            // 编码器没打开时只能查最小尺寸和奇偶；最大吞吐要等设好输出格式才读得到（open_one）
+            if let Err(why) =
+                gpu_quirks::check_encode_size(candidate.vendor, (width, height), fps, None)
+            {
+                reject(&mut reasons, format!("{label}：{why}"));
+                continue;
+            }
+            let quirks = Quirks {
+                vendor: candidate.vendor,
+                flags: verdict.flags,
+                lines,
+            };
             // 先给 D3D11 设备试，不行再不给设备试（同一个激活对象要先关掉才能重新激活）
             for with_d3d in [true, false] {
                 match Self::open_one(
-                    &activate,
+                    &candidate.activate,
                     width,
                     height,
                     fps,
@@ -564,14 +904,15 @@ impl MfEncoder {
                         sync: false,
                         allow_qp: true,
                     },
+                    &quirks,
                 )
                 .and_then(Self::self_test)
                 {
                     Ok(enc) => return Ok(enc),
-                    Err(why) => reasons.push(why),
+                    Err(why) => reject(&mut reasons, why),
                 }
                 // SAFETY: 释放这次激活出来的对象，下一次重新激活。
-                let _ = unsafe { activate.ShutdownObject() };
+                let _ = unsafe { candidate.activate.ShutdownObject() };
             }
         }
         if reasons.is_empty() {
@@ -579,6 +920,50 @@ impl MfEncoder {
         } else {
             Err(format!("硬件编码器都打不开：{}", reasons.join("；")))
         }
+    }
+
+    /// 硬件编码器的候选，按试的先后：采集所在显卡上的（`MFTEnum2`），再是旧办法枚举出的其余的。
+    /// 返回的第二项是要写进日志的说明（走了哪条路、为什么没走）。
+    fn enumerate_hardware(capture: Option<u64>) -> Result<(Vec<Candidate>, Vec<String>), String> {
+        let mut found = Vec::new();
+        let mut notes = Vec::new();
+        // 先让 COM 和 MF 起来（`enumerate` 里也会做，这里要在 MFTEnum2 之前）
+        // SAFETY: 按多线程套间初始化 COM；已经初始化过时返回的错误可以忽略。
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        startup()?;
+        if let Some(luid) = capture {
+            match mft_enum2() {
+                Some(enum2) => match enumerate_on_adapter(enum2, luid) {
+                    Ok(list) if list.is_empty() => notes.push(format!(
+                        "采集所在的显卡（LUID {luid:#x}）上没有硬件 H.264 编码器，改在所有显卡上找"
+                    )),
+                    Ok(list) => {
+                        notes.push(format!(
+                            "在采集所在的显卡（LUID {luid:#x}）上找到 {} 个硬件编码器",
+                            list.len()
+                        ));
+                        found.extend(list.into_iter().map(Candidate::new));
+                    }
+                    Err(why) => {
+                        notes.push(format!("按显卡找编码器失败（{why}），改在所有显卡上找"))
+                    }
+                },
+                None => notes.push(
+                    "系统没有 MFTEnum2（早于 Windows 10 1703），不能按显卡找编码器，在所有显卡上找"
+                        .to_owned(),
+                ),
+            }
+        }
+        let tried_on_capture = !found.is_empty();
+        for activate in Self::enumerate(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)? {
+            let candidate = Candidate::new(activate);
+            // 采集那块显卡上的已经在前面了；旧办法在单显卡的机器上才给 LUID，其余的没有
+            if tried_on_capture && candidate.luid.is_some() && candidate.luid == capture {
+                continue;
+            }
+            found.push(candidate);
+        }
+        Ok((found, notes))
     }
 
     /// 打开系统自带的**软件** H.264 编码器 MFT（同步 MFT，微软的 `H264 Encoder MFT`）。**只给测量用，产品不用它**
@@ -609,6 +994,7 @@ impl MfEncoder {
                     sync: true,
                     allow_qp,
                 },
+                &Quirks::software(),
             )
             .and_then(Self::self_test)
             {
@@ -654,17 +1040,8 @@ impl MfEncoder {
             )
         }
         .map_err(|e| err("枚举硬件编码器", &e))?;
-        let mut found: Vec<IMFActivate> = Vec::new();
-        for i in 0..usize::try_from(count).unwrap_or(0) {
-            // SAFETY: i < count，数组由 MFTEnumEx 分配；read 取走所有权，之后由 found 或这里释放。
-            if let Some(a) = unsafe { std::ptr::read(list.add(i)) } {
-                found.push(a);
-            }
-        }
-        if !list.is_null() {
-            // SAFETY: 数组本身由 MFTEnumEx 用 CoTaskMemAlloc 分配，元素已经取走。
-            unsafe { CoTaskMemFree(Some(list.cast())) };
-        }
+        // SAFETY: 数组是 MFTEnumEx 交回的，count 个元素。
+        let found = unsafe { take_activates(list, count) };
         Ok(found)
     }
 
@@ -698,6 +1075,7 @@ impl MfEncoder {
         fps: u32,
         bps: u64,
         how: How,
+        quirks: &Quirks,
     ) -> Result<Self, String> {
         let How {
             with_d3d,
@@ -753,6 +1131,8 @@ impl MfEncoder {
             };
             let codec: Option<ICodecAPI> = transform.cast().ok();
             let mut setup = Vec::new();
+            // 在设属性的闭包用着 `setup` 期间要记的说明
+            let mut notes: Vec<String> = Vec::new();
             let mut quality = false;
             if let Some(c) = &codec {
                 let mut set = |what: &str, guid: &windows::core::GUID, value: VARIANT| {
@@ -779,7 +1159,12 @@ impl MfEncoder {
                 // 2026-11-29 用户实测：Quick Sync 的恒定码率只用了我们给的预算的两三成，画质卡在它自己的码控上
                 // （docs/research/H-hw-encoder-quality.md）。
                 let mode = |m: i32| VARIANT::from(u32::try_from(m).unwrap_or(0));
+                if quirks.flags.contains(Workarounds::NO_QP_MODE) {
+                    // Chromium 条目 #448、#449：这个厂商的驱动不认软件码控（质量模式加逐帧 QP），用它自己的码控
+                    notes.push("驱动问题清单：不用质量模式".to_owned());
+                }
                 if allow_qp
+                    && !quirks.flags.contains(Workarounds::NO_QP_MODE)
                     && !qp_mode_disabled()
                     && c.IsSupported(&CODECAPI_AVEncVideoEncodeQP).is_ok()
                     && set(
@@ -812,12 +1197,39 @@ impl MfEncoder {
                     &CODECAPI_AVEncMPVGOPSize,
                     VARIANT::from(u32::MAX),
                 );
-                // 场景：远程桌面（Sunshine 给高通的 Media Foundation 编码器也这么设）
-                set(
-                    "远程桌面场景",
-                    &CODECAPI_AVScenarioInfo,
-                    VARIANT::from(u32::try_from(eAVScenarioInfo_DisplayRemoting.0).unwrap_or(1)),
-                );
+                // 场景按厂商（Chromium `media_foundation_video_encode_accelerator_win.cc`）：Intel 的远程桌面场景是为
+                // 屏幕内容调的；高通要“摄像头录制”（crbug 343757695）；NVIDIA、AMD 不设（它们的驱动对场景不敏感，
+                // 设了也没有收益，Chromium 不设）。软件 MFT（只给测量用）保持原来的远程桌面。
+                // 测量或排错时 `PEERDESK_MF_SCENARIO=display|camera|none` 可以覆盖。
+                let scenario = if sync {
+                    gpu_quirks::Scenario::DisplayRemoting
+                } else {
+                    gpu_quirks::scenario_for(
+                        quirks.vendor,
+                        std::env::var("PEERDESK_MF_SCENARIO").ok().as_deref(),
+                    )
+                };
+                match scenario {
+                    gpu_quirks::Scenario::DisplayRemoting => {
+                        set(
+                            "远程桌面场景",
+                            &CODECAPI_AVScenarioInfo,
+                            VARIANT::from(
+                                u32::try_from(eAVScenarioInfo_DisplayRemoting.0).unwrap_or(1),
+                            ),
+                        );
+                    }
+                    gpu_quirks::Scenario::CameraRecord => {
+                        set(
+                            "摄像头录制场景",
+                            &CODECAPI_AVScenarioInfo,
+                            VARIANT::from(
+                                u32::try_from(eAVScenarioInfo_CameraRecord.0).unwrap_or(5),
+                            ),
+                        );
+                    }
+                    gpu_quirks::Scenario::Unset => notes.push("场景不设".to_owned()),
+                }
                 // 码控缓冲 100 ms（大帧规则，见 set_bitrate）：开编之前设，运行中改不改得动看编码器
                 if !quality {
                     set(
@@ -827,17 +1239,57 @@ impl MfEncoder {
                     );
                 }
             }
+            setup.append(&mut notes);
             let out = media_type(&MFVideoFormat_H264, width, height, fps)?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, u32::try_from(bps).unwrap_or(u32::MAX))
                 .map_err(|e| err("码率", &e))?;
+            // 档次：Intel 一直用 Base（实测过）；别的厂商按 Chromium 要受约束的 Baseline（接收端的 OpenH264 只认它）。
+            // 软件 MFT（只给测量用）保持 Base。
+            let profile = if sync {
+                gpu_quirks::H264Profile::Base
+            } else {
+                gpu_quirks::h264_profile_for(quirks.vendor)
+            };
+            let profile_value = match profile {
+                gpu_quirks::H264Profile::Base => eAVEncH264VProfile_Base.0,
+                gpu_quirks::H264Profile::ConstrainedBase => eAVEncH264VProfile_ConstrainedBase.0,
+            };
             out.SetUINT32(
                 &MF_MT_MPEG2_PROFILE,
-                u32::try_from(eAVEncH264VProfile_Base.0).unwrap_or(66),
+                u32::try_from(profile_value).unwrap_or(66),
             )
             .map_err(|e| err("档次", &e))?;
             transform
                 .SetOutputType(0, &out, 0)
                 .map_err(|e| err("设置输出格式（H.264 Baseline）", &e))?;
+            // 设好输出格式之后才读得到编码器的最大吞吐（宏块每秒，只有低 28 位有效）：和尺寸、帧率对一下
+            // （Chromium `IsFrameSizeAllowed`）。同步的软件 MFT 不报这个值，也不查。
+            if !sync {
+                let max_mb = transform
+                    .GetAttributes()
+                    .ok()
+                    .and_then(|a| a.GetUINT32(&MF_VIDEO_MAX_MB_PER_SEC).ok());
+                setup.push(format!(
+                    "档次 {}，编码器报的最大吞吐 {}",
+                    match profile {
+                        gpu_quirks::H264Profile::Base => "Base",
+                        gpu_quirks::H264Profile::ConstrainedBase => "受约束的 Baseline",
+                    },
+                    max_mb.map_or_else(
+                        || "未报".to_owned(),
+                        |v| format!("每秒 {} 个宏块", gpu_quirks::mask_max_mb_per_sec(v))
+                    )
+                ));
+                match gpu_quirks::check_encode_size(quirks.vendor, (width, height), fps, max_mb) {
+                    Ok(check) => {
+                        if let Some(warning) = check.warning {
+                            log::warn!("{name}：{warning}");
+                            setup.push(warning);
+                        }
+                    }
+                    Err(why) => return Err(format!("{name}：{why}")),
+                }
+            }
             let input = media_type(&MFVideoFormat_NV12, width, height, fps)?;
             transform
                 .SetInputType(0, &input, 0)
@@ -900,9 +1352,20 @@ impl MfEncoder {
                 output_size: info.cbSize.max(width.saturating_mul(height)),
                 texture,
                 input_timing: (0, 0),
+                quirk_lines: quirks.lines.clone(),
+                texture_quirk: quirks.flags.contains(Workarounds::NO_TEXTURE_INPUT).then(|| {
+                    "驱动问题清单：这块显卡不能直接交显卡上的画面（Chromium 的 NV12 或零拷贝条目）".to_owned()
+                }),
                 _d3d: d3d,
             })
         }
+    }
+
+    /// 现在不在显卡上直接交画面的原因：驱动问题清单说这块显卡不行（一直关），或者全局的开关关着（见 [`texture_off`]）。
+    /// `None` 表示可以直接交。
+    #[must_use]
+    pub fn texture_off(&self) -> Option<String> {
+        self.texture_quirk.clone().or_else(texture_off)
     }
 
     /// 交给编码器的 D3D11 设备在哪块显卡上（LUID）；没给设备、或设备不能用来拷纹理时为 `None`（只收内存里的画面）。
@@ -1102,7 +1565,8 @@ impl MfEncoder {
     /// 打开时的说明：各项设置的结果、实际的码控模式；这个进程第一次打开时加上属性清单。
     #[must_use]
     pub fn describe(&self) -> Vec<String> {
-        let mut lines = vec![format!(
+        let mut lines = self.quirk_lines.clone();
+        lines.push(format!(
             "{} 的设置：{}；码控模式：{}",
             self.name,
             self.setup.join("，"),
@@ -1111,7 +1575,7 @@ impl MfEncoder {
             } else {
                 "恒定码率"
             }
-        )];
+        ));
         // 设上了不等于生效：把现在读回来的值也写出来（低延迟是布尔值，读回 0xffff 就是“真”）
         if let Some(c) = &self.codec {
             let read = |guid: &windows::core::GUID| {
@@ -1592,7 +2056,21 @@ impl MfDecoder {
                 let _ = c.SetValue(&CODECAPI_AVDecVideoAcceleration_H264, &VARIANT::from(1u32));
             }
             // 有 D3D11 设备才是显卡解码；给不了就在 CPU 上解（照样能用，名称里写明）
-            let d3d = if aware {
+            // 驱动问题清单说默认显卡的 D3D11 解码有问题时（Chromium 的解码条目）：不给设备，在 CPU 上解
+            let decode_quirk = adapters().into_iter().next().and_then(|(_, identity)| {
+                let verdict = gpu_quirks::evaluate(&identity);
+                verdict
+                    .flags
+                    .contains(Workarounds::NO_D3D11_DECODE)
+                    .then(|| (identity.describe(), verdict.lines()))
+            });
+            let d3d = if let Some((card, lines)) = decode_quirk.filter(|_| aware) {
+                log::warn!(
+                    "H.264 解码不用显卡：驱动问题清单说 {card} 的 D3D11 解码有问题，改在 CPU 上解。{}",
+                    lines.join("；")
+                );
+                None
+            } else if aware {
                 match d3d_device(None).and_then(|made| {
                     transform
                         .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, made.1.as_raw() as usize)

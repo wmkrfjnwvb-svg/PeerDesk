@@ -25,6 +25,7 @@ use std::sync::{Arc, OnceLock};
 
 use peerdesk_core::frame::{Frame, GpuFrame, GpuHandle, Nv12};
 use peerdesk_core::screen::Screen;
+use peerdesk_media::gpu_quirks::Workarounds;
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
@@ -113,6 +114,27 @@ impl GpuConverter {
         src: (u32, u32),
         dst: (u16, u16),
     ) -> Result<Self, String> {
+        // 驱动问题清单（移植自 Chromium `gpu/config/gpu_driver_bug_list.json`，BSD-3-Clause，见 THIRD_PARTY_NOTICES.md）：
+        // 这块显卡的视频处理器做颜色转换或缩放有问题时不用，调用方改在 CPU 上转（并写日志）
+        if luid != 0 {
+            if let Some((card, verdict)) = peerdesk_media::gpu_workarounds(luid) {
+                let scaling = src != (u32::from(dst.0), u32::from(dst.1));
+                let flags = verdict.flags;
+                let broken = if flags.contains(Workarounds::NO_GPU_COLOR_CONVERT) {
+                    Some("颜色转换")
+                } else if scaling && flags.contains(Workarounds::NO_VIDEO_PROCESSOR_SCALING) {
+                    Some("缩放")
+                } else {
+                    None
+                };
+                if let Some(what) = broken {
+                    return Err(format!(
+                        "驱动问题清单说 {card} 的视频处理器做{what}有问题，改在 CPU 上转（{}）",
+                        verdict.lines().join("；")
+                    ));
+                }
+            }
+        }
         let video: ID3D11VideoDevice = device
             .cast()
             .map_err(|e| format!("设备不支持视频处理（{e}）"))?;

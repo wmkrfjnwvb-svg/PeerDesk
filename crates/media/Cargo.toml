@@ -27,6 +27,10 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Media_MediaFoundation",
   "Win32_System_Com",
+  # MFTEnum2 要动态取（Windows 10 1703 才有）；系统版本用 RtlGetVersion 读（GetVersionEx 会撒谎）
+  "Win32_System_LibraryLoader",
+  "Win32_System_SystemInformation",
+  "Wdk_System_SystemServices",
   "Win32_System_Ole",
   "Win32_System_Variant",
 ] }
