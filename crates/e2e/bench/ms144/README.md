@@ -11,8 +11,11 @@ scripts/bench-ms144.sh
   - 世界文件自包含：以后测试代码怎么改，这批世界都不变。
   - 内联的带宽轨迹来自 `crates/e2e/traces/`（Microsoft MMSys 2024 挑战赛仓库自带的数据，MIT / CC BY 4.0，见 `THIRD_PARTY_NOTICES.md`）。
 - `baseline.csv`：在这批世界上跑出来的结果，批量运行器的 CSV 格式（`crates/e2e/examples/batch.rs`）。
-  - 当前基线是 #71 第 2 步修完的版本（帧率码率稳定，`docs/research/P-fps-bitrate.md` 第 10 节）。
-  - 和它之前的版本比：冻结 2.1 → 1.7，帧率换档 5.0 → 3.6，码率 5% 分位 +93%。
+  - 当前基线是 frame-v1（2026-12-05，`docs/research/V1-framecc.md` 3.3 和 5.1 修完的版本），汇总见
+    `docs/research/data/ms144-baseline-2026-12-05.md`。
+  - 世界文件 2026-12-04 按新内容哈希改了名（估计器名字从 v1 改成 frame-v1），以前的基线按旧哈希对不上，不再保留。
+    frame-v1 和 classic-v1 的对比见 `docs/research/V1-framecc.md` 第 4 节。
+  - 再以前是 #71 第 2 步修完的版本（帧率码率稳定，`docs/research/P-fps-bitrate.md` 第 10 节）。
 
 **规则**（和 `crates/e2e/tests/ms_traces.rs` 的回归门槛一致，只升不降）：
 - 判好坏看配对比较：差的均值加减两倍标准误不跨 0 才算有差别。脚本会按场景名分组列出来，任何一条轨迹变差都要先查原因。

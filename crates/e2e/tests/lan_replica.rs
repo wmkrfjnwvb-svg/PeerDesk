@@ -276,7 +276,10 @@ fn lan_replica_measure() {
         .unwrap_or(164);
     let bytes = mb * 1_000_000;
     // 诊断：PEERDESK_SEED=n 只跑第 n 个种子（配合 PEERDESK_TRACE_DIR 看一次塌下）
-    let jobs: Vec<u64> = match std::env::var("PEERDESK_SEED").ok().and_then(|n| n.parse().ok()) {
+    let jobs: Vec<u64> = match std::env::var("PEERDESK_SEED")
+        .ok()
+        .and_then(|n| n.parse().ok())
+    {
         Some(one) => vec![one],
         None => (1..=seeds).collect(),
     };

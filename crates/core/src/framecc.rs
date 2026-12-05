@@ -889,7 +889,9 @@ mod tests {
                 c.pace_permille
             })
             .collect();
-        assert!(paces.iter().all(|p| (PACE_PERMILLE.0..=PACE_PERMILLE.1).contains(p)));
+        assert!(paces
+            .iter()
+            .all(|p| (PACE_PERMILLE.0..=PACE_PERMILLE.1).contains(p)));
         assert!(paces.iter().any(|&p| p < PACE_PERMILLE.1), "{paces:?}");
     }
 

@@ -40,11 +40,6 @@ fn office() -> Vec<Phase> {
     ]
 }
 
-thread_local! {
-    /// 这个测试线程里的门槛只报告、不卡（见 [`compare`]）。每个测试一个线程，互不影响。
-    static REPORT_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// 体验门槛：写进 `target/e2e/gates.md`（CI 贴到运行摘要里），不达标时测试失败。
 /// 仿真是确定性的，同一份代码每次结果相同，所以可以当硬门槛。
 fn gate(o: &Outcome, what: &str, ok: bool, detail: &str) {
@@ -53,7 +48,7 @@ fn gate(o: &Outcome, what: &str, ok: bool, detail: &str) {
     let product = EstimatorKind::PRODUCT
         .build(Profile::STABLE, 1, 1, 1)
         .name();
-    let hard = o.estimator == product && !REPORT_ONLY.with(std::cell::Cell::get);
+    let hard = o.estimator == product;
     let verdict = match (ok, hard) {
         (true, _) => "达标",
         (false, true) => "**未达标**",
@@ -149,21 +144,18 @@ fn finish(o: &Outcome) {
     );
 }
 
-/// 用产品的估计器（frame-v1）跑一遍，门槛只报告、不卡。
+/// 用产品的估计器（frame-v1）跑一遍，门槛照常卡。
 ///
-/// 为什么不卡：这些场景以前只跑旧的三个估计器（Legacy、ClassicV1、GccV1，产品换成 frame-v1 以后没人把它加进列表），
-/// 从来没有卡过 frame-v1；旧的估计器删掉以后改成跑它，其中三个场景的门槛它现在过不了
-/// （drop-while-idle 停下后 0.5 秒内没变清晰、varying-cellular 和 office-cellular 最长等待 1.2 秒），
-/// 要不要卡、怎么修由负责人定，结果写在 `target/e2e/gates.md` 里“未达标（对照，不卡）”。
+/// 这些场景以前只跑旧的三个估计器，旧的删掉以后改成跑 frame-v1，先只报告不卡：当时 drop-while-idle 停下后 0.5 秒内
+/// 没变清晰、varying-cellular 和 office-cellular 最长等待 1.2 秒。修好之后（抖动拉长的帧不当容量样本、QP 表、
+/// 起步探测，见 `docs/research/V1-framecc.md` 3.2、3.3、5.1）全部达标，2026-12-05 起改成硬门槛。
 fn compare(s: &Scenario) {
-    REPORT_ONLY.with(|r| r.set(true));
     let o = run(&Scenario {
         estimator: EstimatorKind::PRODUCT,
         ..s.clone()
     })
     .unwrap();
     finish(&o);
-    REPORT_ONLY.with(|r| r.set(false));
 }
 
 /// 局域网上的办公操作：两种编码器对比。
