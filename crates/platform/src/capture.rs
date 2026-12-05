@@ -379,6 +379,8 @@ pub struct ScreenCapture {
     /// 上次写诊断日志时的统计（算这一秒的增量）。
     reported: CaptureStats,
     /// 整个会话期间系统定时器精度 1 ms（见 [`crate::timer`]）：跟着这个对象，不跟着里面会重开的读取器。
+    /// 为什么放在这里而不是会话本身（`peerdesk_net::host::serve`）：net 不能依赖 platform（依赖方向是反的）；
+    /// 而这个对象交给 `serve` 之后归它所有，正好和会话同生同灭。
     /// 放在最后：采集线程停了才放开。
     _timer: FineTimer,
 }
