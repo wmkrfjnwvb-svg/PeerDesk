@@ -1,7 +1,6 @@
-//! “操作到画面”的闭环测试：真实的被控端、控制端会话（QUIC、H.264），操作的时候有别的帧在流
-//! （输入框右边的提示标记刚变了一下，编码器正在一帧一帧给它补清晰）。新算法只在第一幅带上这次操作的
-//! 画面那里算，和按画面内容量出来的时间对得上；旧算法（操作后的下一幅画面）算在了补清晰的帧上，
-//! 读出来比应用把字画出来的时间还短。
+//! “操作到画面”的闭环测试：真实的被控端、控制端会话（QUIC、H.264），操作之前有和操作无关的变化
+//! （输入框右边的提示标记变一下、旁边的窗口滚一下）。新算法只在第一幅带上这次操作的画面那里算，
+//! 和按画面内容量出来的时间对得上。旧算法（操作后的下一幅画面）在补清晰的帧在流时会算错，见断言处的说明。
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::net::SocketAddr;
@@ -164,7 +163,7 @@ struct Run {
 }
 
 /// 跑一次会话：每 1.25 秒按一次键（每秒最多一次，每秒报告的中位数就是那一次）；按键之前 [`BEFORE`]
-/// 提示标记变一下（和操作无关的变化，按键时编码器正在给它补清晰），再往前 [`SCROLL_BEFORE`] 旁边的窗口滚一下
+/// 提示标记变一下（和操作无关的变化），再往前 [`SCROLL_BEFORE`] 旁边的窗口滚一下
 /// （大变化，把码率用紧）。最后打一个字（旧算法不算打字）。
 async fn run(ctrl_caps: Caps, keys: u16) -> Run {
     let any: SocketAddr = ([127, 0, 0, 1], 0).into();
@@ -300,15 +299,16 @@ async fn reaction_is_counted_at_the_first_frame_that_shows_the_input() {
             "应用 {render} ms 才画出来，不可能更快：{got}"
         );
     }
-    // 旧算法：只算按键（打字不算）；有帧在流，下一幅画面多半是操作生效之前采的，
-    // 读出来比应用画出来的时间还短
+    // 旧算法：只算按键（打字不算）；操作后的下一幅画面不会晚于第一幅带上这次操作的画面。
+    // 以前这里还要求旧算法过半读得比应用画出来还短（操作时补清晰的帧在流）。编码器改成画面停 200 ms 才补清晰、
+    // 只补比目标粗的块之后（`docs/research/V1-framecc.md` 5.1），提示标记在操作前 120–400 ms 变的几种安排下，
+    // 操作那一刻都没有补清晰的帧在流，旧算法读出来和真实延迟一样（2026-12-05 实测）。补清晰的帧在流时新算法不算、
+    // 旧算法算错的情形由 `peerdesk_core::reaction` 的单元测试
+    // `controller_waits_for_the_first_frame_that_includes_the_input` 覆盖。
     assert_eq!(new.next_frame_ms.len(), usize::from(keys));
-    let impossible = new.next_frame_ms.iter().filter(|v| **v < render).count();
-    assert!(
-        impossible * 2 >= usize::from(keys),
-        "旧算法 {:?}",
-        new.next_frame_ms
-    );
+    for (old, got) in new.next_frame_ms.iter().zip(&new.reaction_ms) {
+        assert!(old <= got, "旧算法 {old} ms 晚于新算法 {got} ms");
+    }
 
     // 老版本的控制端（不带输入序号）：被控端不发戳，控制端用旧算法，日志里写明
     let old = run(Caps::H264, 1).await;
