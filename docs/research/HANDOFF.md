@@ -3,6 +3,22 @@
 会话没了也能接上：每一项写了分支、最后的提交、做到哪、下一步。决定和方案的详细内容在各自的文档里，这里只是索引。
 分工照 CLAUDE.md：主会话调度、审查、合并、做产品；diskagent 会话做仿真框架；指纹（`crates/e2e/golden/fingerprints.txt`）只由主会话改。
 
+## 000. 现状（2026-12-05 下午，主会话）——恢复从这里开始，下面 §00 是上午的
+
+- **v1 = `2c6c447`**（#107 合成一个提交，指纹已更新）。CI 47495023603 **没过**：真实二进制回环会话停在 640×360，
+  不升回 1280×720（`crates/client/tests/binary.rs:168`），是 #107 的回退；`remote::tests` 也有失败，待查。
+  线索：起步探测把容量拉到约 29 Mbps，但日志里没有“编码分辨率 500‰ → 1000‰”；半尺寸关键帧只有 0–1 KB、回环 RTT≈0，
+  查 `scale.rs` 的 `on_key_delivered` / `affords_full` / `full_transfer_us` / `decide` 在这种情况下为什么不升。修好前 v1 不出包。
+- **Windows 显卡直接交编码器（`claude/mf-texture-v1` 3409738）**：CI 47493533710 全过，办公室 QSV 实测准备画面 p50 0.58 ms
+  （读回 6.65 ms），准备加编码 10.38 ms（读回 18.33 ms），PSNR 相同。已审查通过，等 v1 绿了 rebase 合进去，`[mac][win]` 后出 `[pkg]`。
+- **10 ms 发送闸门**：见 `V1-sendgate.md`。Fable 在 worktree `wifi-txop`（分支 `claude/wifi-txop`）做 `[qsv]` 定位实验
+  （`crates/e2e/tests/hw_quality/send_gate.rs`），之后做仿真按拍放行部件和 12-05 复刻场景（默认不开，指纹不变），再改估计算法。
+  仿真导出工具备份在远端 `claude/sim-pdsr-wip`（e1be089）。
+- **手机控 Mac 98 分 vs Mac 控 Windows 80 分**：对比和修法见 `V1-sendgate.md` §3。下次实测分开测局域网和公网。
+- **#111**：运动中静止区域的 QP 被 `refine_floor` 的代价上限卡在 28（滚动前起步粗时），等下次带硬件 QP 的实测再定。
+- **Folio（#108）暂停**（产品负责人 12-05：先把核心解决）：WIP 在 `claude/folio-stage0`（8cc18d3），备份 `claude/folio-stage0-save`。
+- 远端备份分支：`claude/folio-stage0-save`、`claude/mf-texture-v1-save`、`claude/sim-pdsr-wip`、本分支 `claude/docs-1205`（只有文档）。
+
 ## 00. 现状（2026-12-05，主会话，产品负责人额度用完要求保存）——恢复从这里开始
 
 目标不变（12-04 定）：清晰度达标，画面和操作延迟流畅，行业第一；全自动测，额度用到 80% 时出 1.0。界面等非核心先不管。
