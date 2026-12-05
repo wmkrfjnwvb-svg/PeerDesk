@@ -12,6 +12,8 @@ use std::rc::Rc;
 
 use peerdesk_core::frame::Nv12;
 
+// `h264_dec` 只在 Windows（D3D11 解码）和 Linux（测试）上编，归类函数跟着它
+#[cfg(any(windows, target_os = "linux"))]
 use crate::h264_dec::{DecodeError, KeyframeReason};
 
 /// 显卡解出的 NV12 怎么读回内存（`PEERDESK_MF_READBACK` 选，默认暂存纹理）。
@@ -245,6 +247,7 @@ impl FaultCounter {
 /// | 输出缓冲暂时用完 | 重试 |
 /// | 不支持（隔行、FMO、4:4:4…）、B 帧、输出顺序倒退 | 换解码器 |
 /// | 输出缓冲一直不够（我们自己的泄漏）、后端失败（设备丢了、建会话失败） | 换解码器 |
+#[cfg(any(windows, target_os = "linux"))]
 pub fn classify(err: &DecodeError, faults: &mut FaultCounter) -> Verdict {
     match err {
         DecodeError::KeyframeNeeded(KeyframeReason::BackendFrameFailed(why)) => {
@@ -482,6 +485,7 @@ mod tests {
         assert!(!d3d11_decode_enabled(Some("true")));
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn stream_problems_ask_for_a_keyframe_and_never_fall_back() {
         let mut faults = FaultCounter::default();
@@ -511,6 +515,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn repeated_frame_failures_become_a_hardware_fault_and_a_good_frame_resets() {
         let fail = DecodeError::KeyframeNeeded(KeyframeReason::BackendFrameFailed("忙超时".into()));
@@ -536,6 +541,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn unusable_hardware_and_unsupported_streams_fall_back_with_a_reason() {
         let mut faults = FaultCounter::default();
