@@ -3,6 +3,19 @@
 会话没了也能接上：每一项写了分支、最后的提交、做到哪、下一步。决定和方案的详细内容在各自的文档里，这里只是索引。
 分工照 CLAUDE.md：主会话调度、审查、合并、做产品；diskagent 会话做仿真框架；指纹（`crates/e2e/golden/fingerprints.txt`）只由主会话改。
 
+## 0. 现状（2026-12-05 晚）
+
+- `v1` = b39fa71（#107 修复已合，Linux CI 过；144 次无显著退步，PSNR p10 +0.3 dB 显著；大屏 Wi-Fi 过）。
+- **测试包候选 `claude/pkg-1205`** = v1 + 显卡纹理编码 + Chrome 编码器移植（NVIDIA 不跳过、SPS 按接收端能力检查）+ 解码测量 + FineTimer + 解码读回 0b。
+  - 6644d9d 的 [qsv] 实机：Intel 编码画质和移植前逐项相同；按显卡 MFTEnum2 找到编码器。Android 任务失败是外部 Gradle 插件（paparazzi 2.0.0-alpha05）解析不到，和改动无关。
+  - **解码实测（Iris Xe）**：DXVA 确实在用、当次交出不攒帧；但解码 0.9 ms、Lock2D 读回 13.1 ms（2240×1400；1080p 6.7 ms），比纯 CPU 解码还慢。
+    Windows 控制端“慢”的根因是读回，不是软解。0b（暂存纹理读回，FFmpeg 做法）已合进 d9d3924，[qsv][win] 在跑：看三条读回路径逐字节一致、读回降到多少。
+  - 下一步：实机数据好 → `[mac]` → 合进 v1 → `[pkg]` 打包给产品负责人。
+- **解码移植**（`claude/win-decode`，本地提交未推送，已有备份分支 `claude/win-decode-wip`）：步骤 1 DXVA 数据层（57045b4）、步骤 2 解码状态机（7a8bd0a、4fa574d：丢包只请求关键帧、等关键帧不换解码器、consumed 防重复解码、解出就交不攒帧、B 片报错）、0b（793cca2）。
+  步骤 3（D3D11 后端 + 和 MfDecoder 逐字节比较）等 0b 数据回来再做。合并时 THIRD_PARTY_NOTICES 有两个 Chromium 节要并成一节；无特性的 cros-codecs 在 macOS/Android 目标没验证过能编。
+- **Fable**（`claude/wifi-txop`）：发送闸门仿真（TickGate）、12-05 复刻和对照做完（对照证明闸门是原因）；正在：rebase 到 v1、复刻加到 12 个种子、改码率估计（只有够大的包串能把容量往下拉，和 #107 同一规矩）。
+- 待做：仿真测量表加“PSNR 中位数”和“升回原尺寸的时刻”两列；Quick Sync 动起来时只用两成预算（QP 42–43，边缘 PSNR 约 16 dB）是动态清晰度最大的提升空间（#87）；VUI 改写（WebRTC SpsVuiRewriter）实测各编码器码流有没有写重排信息。
+
 ## 00. 现状（2026-12-05 傍晚，额度用尽前）
 
 分支（都已推送）：
