@@ -1208,7 +1208,7 @@ impl H264Encoder {
         self.key_reason = "硬件编码出错，改用软件编码";
     }
 
-    /// 核对硬件编码器实际出的码流：读关键帧里的 SPS，看接收端（最弱的是 OpenH264，只认受约束的 Baseline、最高 5.2 级）
+    /// 核对硬件编码器实际出的码流：读关键帧里的 SPS，看接收端（最弱的是 OpenH264，实测能解 Baseline、Main、High，见 `sps.rs` 文件头）
     /// 解不解得了（见 [`sps::check_for_receivers`]）。码流里没有 SPS 就等下一个关键帧再读。
     /// 解不了时返回原因（调用方当作硬件编码器出错）；能解但 Windows 上会走 CPU 的只写警告。
     ///
@@ -2728,13 +2728,24 @@ mod tests {
         Ok(patched(w, h, fps, 77, 0x00, 40))
     }
 
-    fn fake_level_6(
+    /// Extended 档次：没测过接收端解不解得了，不接受。
+    fn fake_extended_profile(
         w: u32,
         h: u32,
         fps: u32,
         _bps: u64,
     ) -> Result<Box<dyn HardwareEncoder>, String> {
-        Ok(patched(w, h, fps, 66, 0xc0, 60))
+        Ok(patched(w, h, fps, 88, 0x00, 40))
+    }
+
+    /// High 10：10 位，没测过，不接受。
+    fn fake_high10_profile(
+        w: u32,
+        h: u32,
+        fps: u32,
+        _bps: u64,
+    ) -> Result<Box<dyn HardwareEncoder>, String> {
+        Ok(patched(w, h, fps, 110, 0x00, 40))
     }
 
     fn fake_baseline_no_set1(
@@ -2746,10 +2757,10 @@ mod tests {
         Ok(patched(w, h, fps, 66, 0x00, 40))
     }
 
-    /// 硬件编码器出了 Main（接收端的 OpenH264 解不了）：第一个关键帧就不能发，当作硬件出错，改用软件编码。
+    /// 硬件编码器出了没测过的档次（Extended、High 10）：第一个关键帧就不能发，当作硬件出错，改用软件编码。
     #[test]
     fn hardware_with_a_profile_receivers_cannot_decode_is_a_failure() {
-        let openers: [HardwareOpener; 2] = [fake_main_profile, fake_level_6];
+        let openers: [HardwareOpener; 2] = [fake_extended_profile, fake_high10_profile];
         for open in openers {
             let mut enc = H264Encoder::new(30).with_hardware(open);
             let f = enc
@@ -2774,11 +2785,12 @@ mod tests {
         }
     }
 
-    /// 档次合格的硬件编码器照常用；Baseline 没带 constraint_set1 只警告，也照常用。
+    /// 档次合格的硬件编码器照常用；Main、Baseline 没带 constraint_set1 只警告（Windows 的接收端会用 CPU 解），也照常用。
     #[test]
     fn hardware_with_good_or_merely_slow_profile_stays() {
-        let cases: [(HardwareOpener, &str); 2] = [
+        let cases: [(HardwareOpener, &str); 3] = [
             (fake_ok, "硬件 假硬件"),
+            (fake_main_profile, "硬件 改了档次的假硬件"),
             (fake_baseline_no_set1, "硬件 改了档次的假硬件"),
         ];
         for (open, want) in cases {
