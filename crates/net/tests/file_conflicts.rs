@@ -552,30 +552,43 @@ async fn upload_cancelled_by_the_sender_stops_both_sides_within_a_second() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sender_cancel_still_collects_the_result_of_a_file_that_was_already_sent() {
-    cancel_with_a_slow_receiver(true).await;
+    cancel_with_a_slow_receiver(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_while_waiting_for_results_still_collects_them() {
+    // 只有一个小文件：数据都发完了、正在等结果时用户取消，在路上的结果同样要收回来
+    cancel_with_a_slow_receiver(true, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sender_cancel_does_not_wait_for_a_result_that_never_comes() {
     // 对方没有回结果就关了流：不能干等，如实记成没有结果（已取消），马上返回
-    cancel_with_a_slow_receiver(false).await;
+    cancel_with_a_slow_receiver(false, true).await;
 }
 
 /// `reply_late`：接收方收到 Cancel 后再等 100 毫秒回 1.bin 的 Result；否则不回，直接关流。
-async fn cancel_with_a_slow_receiver(reply_late: bool) {
+/// `while_sending`：还有个大文件 2.bin 在发时取消；否则只有 1.bin，等它的数据发完、发送方在等结果时取消。
+async fn cancel_with_a_slow_receiver(reply_late: bool, while_sending: bool) {
     // 2026-12 Windows CI 偶发：1.bin 早发完、接收方也写好了，发送方却把它记成“已取消”。
     // 根因：用户取消时，1.bin 的 Result 还在回来的路上（慢机器上比取消晚），发送方只等 20 毫秒。
     // 接收方的 Result 排在它的 Cancel 前面，所以取消后要把结果收回来（限时）。
     // 这里让接收方收到 Cancel 后再等 100 毫秒才回 Result，把偶发的先后顺序固定下来。
     let (acceptor, opener) = raw_links().await;
-    let local = temp(if reply_late {
-        "late-result"
-    } else {
-        "no-result"
+    let local = temp(match (reply_late, while_sending) {
+        (true, true) => "late-result",
+        (true, false) => "late-result-waiting",
+        (false, _) => "no-result",
     });
-    put(&local.join("1.bin"), b"sent before the cancel", 1);
-    big_file(&local.join("2.bin"), 8);
-    let files: Vec<FileMeta> = ["1.bin", "2.bin"]
+    let first_data = b"sent before the cancel";
+    put(&local.join("1.bin"), first_data, 1);
+    let names: &[&str] = if while_sending {
+        big_file(&local.join("2.bin"), 8);
+        &["1.bin", "2.bin"]
+    } else {
+        &["1.bin"]
+    };
+    let files: Vec<FileMeta> = names
         .iter()
         .flat_map(|n| peerdesk_net::fs_store::scan(&local, n).unwrap())
         .collect();
@@ -625,7 +638,22 @@ async fn cancel_with_a_slow_receiver(reply_late: bool) {
         .await
         .unwrap();
     let progress = Arc::new(Progress::default());
-    let watcher = tokio::spawn(cancel_when(Arc::clone(&progress), 64_000));
+    let watcher = if while_sending {
+        tokio::spawn(cancel_when(Arc::clone(&progress), 64_000))
+    } else {
+        let p = Arc::clone(&progress);
+        tokio::spawn(async move {
+            let all = u64::try_from(first_data.len()).unwrap();
+            while p.get().0 < all {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // 接收方扣着结果不回，发送方这时一定在等结果
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let t = Instant::now();
+            p.cancel();
+            t
+        })
+    };
     let opts = peerdesk_net::files::TransferOpts::new(&progress).with_caps(NEW);
     let (results, _) = peerdesk_net::files::send_on(send, recv, &local, files, &opts, Ok(()))
         .await
@@ -641,7 +669,9 @@ async fn cancel_with_a_slow_receiver(reply_late: bool) {
         Outcome::Cancelled
     };
     assert_eq!(by_path(&results, "1.bin").outcome, Some(first));
-    assert_eq!(by_path(&results, "2.bin").outcome, Some(Outcome::Cancelled));
+    if while_sending {
+        assert_eq!(by_path(&results, "2.bin").outcome, Some(Outcome::Cancelled));
+    }
     let _keep = fake_receiver.await.unwrap();
 }
 
