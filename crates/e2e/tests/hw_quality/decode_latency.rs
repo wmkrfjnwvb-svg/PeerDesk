@@ -192,19 +192,68 @@ const GATE_BASE: &str = "DXVA + 暂存纹理（默认）";
 const GATE_OURS: &str = "D3D11 解码器（自己的）";
 const GATE_CADENCE: &str = "60 Hz 每拍都交";
 
-/// 门槛的一行：（尺寸，行名，（总时间 p50，当次交出个数，帧数））。
-type GateRow<'a> = ((u16, u16), &'a str, (f64, usize, usize));
+/// 门槛的一行：一种解码器在 60 Hz 节奏下，第 1 帧起交出画面的各帧总时间，和当次交出的帧数。
+struct GateRow<'a> {
+    size: (u16, u16),
+    label: &'a str,
+    totals: Vec<f64>,
+    same: usize,
+    frames: usize,
+}
 
-/// 门槛要用的数：第 1 帧起交出画面的帧的总时间 p50，以及这些帧里当次交出的个数 / 帧数。
-fn gate_numbers(rows: &[Row]) -> (f64, usize, usize) {
+fn gate_row<'a>(size: (u16, u16), label: &'a str, rows: &[Row]) -> GateRow<'a> {
     let rest = rows.get(1..).unwrap_or(&[]);
-    let shown: Vec<f64> = rest
-        .iter()
-        .filter(|r| r.how != How::Never)
-        .map(|r| r.total_ms)
-        .collect();
-    let same = rest.iter().filter(|r| r.how == How::SameCall).count();
-    (quantile(shown, 50), same, rest.len())
+    GateRow {
+        size,
+        label,
+        totals: rest
+            .iter()
+            .filter(|r| r.how != How::Never)
+            .map(|r| r.total_ms)
+            .collect(),
+        same: rest.iter().filter(|r| r.how == How::SameCall).count(),
+        frames: rest.len(),
+    }
+}
+
+/// 成对测量的结果：（尺寸，我们每帧的总时间，系统解码器每帧的总时间）。
+type PairRow = ((u16, u16), Vec<f64>, Vec<f64>);
+
+/// 成对测量的节拍（30 Hz）：两个解码器各解一遍要 2 × 一帧的时间，60 Hz 的 16.7 ms 放不下 2240×1400 的两遍。
+const PAIR_TICK: Duration = Duration::from_micros(33_333);
+
+/// 成对测量：同一次运行里，同一帧交替让两个解码器各解一遍（偶数帧系统解码器先，奇数帧我们先，抵消先后顺序和显卡时钟的影响），
+/// 返回第 1 帧起每帧的（我们的总时间，系统解码器的总时间）。
+fn paired_run(stream: &[Vec<u8>]) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let mut ours = MfDecodeProbe::d3d11()?;
+    let mut base = MfDecodeProbe::with_readback(ReadbackMode::Staging)?;
+    let (mut o, mut b) = (Vec::new(), Vec::new());
+    let started = Instant::now();
+    for (i, data) in stream.iter().enumerate() {
+        if let Some(wait) =
+            (PAIR_TICK * u32::try_from(i).unwrap_or(0)).checked_sub(started.elapsed())
+        {
+            std::thread::sleep(wait);
+        }
+        let time = |dec: &mut MfDecodeProbe| {
+            let at = Instant::now();
+            let got = dec.decode(data).unwrap().0;
+            (ms(at.elapsed()), got.is_some())
+        };
+        let ((to, so), (tb, sb)) = if i % 2 == 0 {
+            let tb = time(&mut base);
+            (time(&mut ours), tb)
+        } else {
+            let to = time(&mut ours);
+            (to, time(&mut base))
+        };
+        // 第 0 帧含启动，不进统计；没出画面的帧两边都不算（成对）
+        if i > 0 && so && sb {
+            o.push(to);
+            b.push(tb);
+        }
+    }
+    Ok((o, b))
 }
 
 /// 一个节奏下的汇总（第 0 帧单列）。
@@ -302,8 +351,9 @@ fn decode_latency_of_media_foundation_decoder() {
     } else {
         vec![(2240, 1400), (1920, 1080)]
     };
-    // 门槛用：（尺寸，行名）→ 60 Hz 节奏下的（总时间 p50，当次交出个数，帧数）
+    // 门槛用：60 Hz 节奏下各解码器各帧的总时间；成对测量的结果
     let mut gate: Vec<GateRow> = Vec::new();
+    let mut pairs: Vec<PairRow> = Vec::new();
     for size in sizes.iter().copied() {
         // 事先转好 NV12：滚动 RING 张轮着用，打字每 6 步（两个字）一张
         let mut desk = RealisticDesktop::new(size.0, size.1, 1).unwrap();
@@ -368,7 +418,7 @@ fn decode_latency_of_media_foundation_decoder() {
                         let name = dec.name().to_owned();
                         let (rows, tail) = run(&mut dec, stream);
                         if cadence == GATE_CADENCE && (label == GATE_BASE || label == GATE_OURS) {
-                            gate.push((size, label, gate_numbers(&rows)));
+                            gate.push(gate_row(size, label, &rows));
                         }
                         println!(
                             "{}",
@@ -385,44 +435,76 @@ fn decode_latency_of_media_foundation_decoder() {
                 }
             }
         }
+        // 成对测量（门槛用）：同一次运行里交替让两个解码器各解一遍
+        match paired_run(&scroll_stream) {
+            Ok((o, b)) => pairs.push((size, o, b)),
+            Err(why) => panic!("{size:?}：成对测量打不开解码器，门槛没法判：{why}"),
+        }
     }
-    check_gate(&sizes, &gate);
+    check_gate(&sizes, &gate, &pairs);
 }
 
-/// 门槛（办公室的 hw_quality 跑，CI 跑不了真实的 D3D11 路径）：我们自己的 D3D11 解码器在 60 Hz 下
-/// 总时间 p50 不比同一次运行里的系统解码器（暂存纹理）慢，也不比 [`BASELINE_P50_MS`] 慢；每帧当次交出（不攒帧）。
-fn check_gate(sizes: &[(u16, u16)], gate: &[GateRow]) {
+/// 门槛（办公室的 hw_quality 跑，CI 跑不了真实的 D3D11 路径）。量尺的道理见 `peerdesk_e2e::gate_stats`：
+/// 1. **成对**：同一次运行里每帧交替让两个解码器各解一遍，每帧的差（我们 - 系统解码器）显著大于 0 才失败
+///    （平均差减两倍标准误差仍大于 0）；
+/// 2. **对记录的基线**（[`BASELINE_P50_MS`]）：60 Hz 下总时间 p50 超过基线加两倍标准误差才失败（标准误差取自本次运行的帧间波动）；
+/// 3. **每帧当次交出**（不攒帧）：硬性，一帧都不许差。
+fn check_gate(sizes: &[(u16, u16)], gate: &[GateRow], pairs: &[PairRow]) {
+    use peerdesk_e2e::gate_stats::{
+        above_baseline, median_se, paired, percentile, significantly_slower, summarize,
+    };
     let mut failures = Vec::new();
     for size in sizes {
-        if !gate.iter().any(|g| g.0 == *size && g.1 == GATE_OURS) {
+        if !gate.iter().any(|g| g.size == *size && g.label == GATE_OURS) {
             failures.push(format!("{size:?}：没有 D3D11 解码器的数据"));
         }
+        if !pairs.iter().any(|p| p.0 == *size) {
+            failures.push(format!("{size:?}：没有成对测量的数据"));
+        }
     }
-    for ((w, h), label, (p50, same, frames)) in gate.iter().filter(|g| g.1 == GATE_OURS) {
-        let size = (*w, *h);
-        let base_now = gate
-            .iter()
-            .find(|g| g.0 == size && g.1 == GATE_BASE)
-            .map(|g| g.2 .0);
-        let recorded = BASELINE_P50_MS.iter().find(|b| b.0 == size).map(|b| b.1);
+    for g in gate.iter().filter(|g| g.label == GATE_OURS) {
+        let (w, h) = g.size;
+        let p50 = percentile(&g.totals, 50);
+        let se = median_se(&g.totals);
+        let recorded = BASELINE_P50_MS.iter().find(|b| b.0 == g.size).map(|b| b.1);
         println!(
-            "门槛 {w}×{h}：{label} p50 {p50:.2} ms；同次运行的系统解码器 {}；记录的基线 {}；当次交出 {same}/{frames}",
-            base_now.map_or("—".to_owned(), |b| format!("{b:.2} ms")),
+            "门槛 {w}×{h}：D3D11 解码器 60 Hz p50 {p50:.2} ms（p50 的标准误差 {se:.2}）；记录的基线 {}；当次交出 {}/{}",
             recorded.map_or("—".to_owned(), |b| format!("{b:.2} ms")),
+            g.same,
+            g.frames
         );
-        if let Some(b) = base_now.filter(|b| p50 > b) {
+        if let Some(b) = recorded.filter(|b| above_baseline(p50, *b, se)) {
             failures.push(format!(
-                "{w}×{h}：D3D11 解码器 p50 {p50:.2} ms 比同次运行的系统解码器 {b:.2} ms 慢"
+                "{w}×{h}：p50 {p50:.2} ms 超过记录的基线 {b:.2} ms 加两倍标准误差（{:.2}）",
+                2.0 * se
             ));
         }
-        if let Some(b) = recorded.filter(|b| p50 > b) {
+        if g.same != g.frames {
             failures.push(format!(
-                "{w}×{h}：D3D11 解码器 p50 {p50:.2} ms 比记录的基线 {b:.2} ms 慢"
+                "{w}×{h}：只有 {}/{} 帧当次交出，解码器在攒帧",
+                g.same, g.frames
             ));
         }
-        if same != frames {
+    }
+    for (size, ours, base) in pairs {
+        let (w, h) = size;
+        let diff = paired(ours, base);
+        let (o, b) = (summarize(ours), summarize(base));
+        println!(
+            "成对 {w}×{h}：{} 帧；D3D11 解码器 {:.2} ms，系统解码器 {:.2} ms；每帧差（我们 - 系统）平均 {:+.2} ms，标准误差 {:.2}，下界 {:+.2} ms",
+            diff.n,
+            o.mean,
+            b.mean,
+            diff.mean,
+            diff.se,
+            diff.mean - 2.0 * diff.se
+        );
+        if diff.n < 30 {
+            failures.push(format!("{w}×{h}：成对的帧只有 {} 个，判不了", diff.n));
+        } else if significantly_slower(&diff) {
             failures.push(format!(
-                "{w}×{h}：只有 {same}/{frames} 帧当次交出，解码器在攒帧"
+                "{w}×{h}：D3D11 解码器比系统解码器显著地慢：每帧平均慢 {:.2} ms（标准误差 {:.2}）",
+                diff.mean, diff.se
             ));
         }
     }
