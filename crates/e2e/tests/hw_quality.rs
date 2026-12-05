@@ -422,6 +422,11 @@ mod texture;
 #[path = "hw_quality/latency.rs"]
 mod latency;
 
+/// Windows 解码（`MfDecoder`）一帧多久、读回占多少，见 `hw_quality/decode_latency.rs`。
+#[cfg(windows)]
+#[path = "hw_quality/decode_latency.rs"]
+mod decode_latency;
+
 // 发送端的“闸门”在哪（不只是 Windows：回环和发送调用那几项哪个系统都能量）
 #[path = "hw_quality/send_gate.rs"]
 mod send_gate;
