@@ -20,6 +20,8 @@
 | [O-modes-industry.md](O-modes-industry.md) | 电影、音乐模式的同行调研（2026-11-26）：AnyDesk、GeForce NOW、Moonlight 的模式或预设，Zoom、Teams 的音乐模式，W3C contentHint，Chromium 投屏的视频检测，对 PeerDesk 的建议 |
 | [P-industry.md](P-industry.md) | 业内资料摘录（2026-11-27）：帧率稳定、QSV MFT、显卡读回、软件编码帧数、局域网探测（Sunshine、OBS、FFmpeg、Chromium、WebRTC；引文经转述，关键处要回原文核对） |
 | [P-fps-bitrate.md](P-fps-bitrate.md) | 帧率和码率为什么保持不住（2026-11-27 用户日志分析）：Mac Wi-Fi 和 Windows 局域网的根因排序、谁在决定帧率、探测该加什么不该加什么、修法和回归测试、日志缺的数据 |
+| [HISTORY-clarity-latency.md](HISTORY-clarity-latency.md) | 清晰度和延迟的总账（2026-12-05）：现在每一段的做法和原因、量尺和量尺出过的错、11-15 到 12-05 的时间线、所有放弃的方案和数据、未解决的问题。遇到同类问题先看这里 |
+| [R-window-mode.md](R-window-mode.md) | 单窗口和无缝（Coherence 式）远程调研（2026-12-05）：RemoteApp/RAIL、Citrix、Parallels、Xpra、WSLg 怎么做，消费级远控都没做，需求证据、系统捕获接口的限制、实现者踩的坑；建议 1.0 后先做单窗口模式 |
 | [reports/](reports/) | 给产品负责人的报告：AI Agent 业内调研、美国市场赚钱方案、核心用户功能设计（设备管理、MCP、无显示器主机、规模化、计费单位）、同类产品周边功能对照（标配清单和补齐顺序） |
 
 > **接手先看 [HANDOFF.md](HANDOFF.md)**：所有进行中的工作、分支、最后的提交和下一步（2026-11-28）。
