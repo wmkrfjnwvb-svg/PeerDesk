@@ -281,3 +281,72 @@ fn the_recording_reads_back_and_matches_what_happened() {
         );
     }
 }
+
+/// 测量和决定记录：仿真里每一帧发出后都有一条测量（包括没被用上的），时间前后一致，结束记录的账对得上；
+/// 决定带着发生的时间（不会晚于会话结束），文字和估计器写的说明一致。
+#[test]
+fn measures_and_decisions_are_recorded_with_consistent_times() {
+    use peerdesk_core::record::{MeasureVerdict, UnusedWhy};
+    let mut verdicts = std::collections::BTreeMap::<&str, usize>::new();
+    let mut decisions = 0usize;
+    for s in scenarios() {
+        let (_, bytes) = run_recorded(&s).unwrap();
+        let rec = Recording::parse(&bytes).unwrap();
+        let end = rec.end().unwrap();
+        let sent_ids: std::collections::HashSet<u32> = rec
+            .frames()
+            .filter(|(_, f)| f.sent_bytes().is_some())
+            .map(|(_, f)| f.frame_id)
+            .collect();
+        let measures: Vec<_> = rec.measures().collect();
+        assert!(!measures.is_empty(), "{}：没有测量记录", s.name);
+        let mut seen = std::collections::HashSet::new();
+        for (at, m) in &measures {
+            assert!(*at <= end.duration_us + 1_000_000, "{}", s.name);
+            if m.probe {
+                continue;
+            }
+            // 画面帧的测量对应一个发出的帧，每帧至多一条
+            assert!(sent_ids.contains(&m.id), "{}：帧 {} 没发过", s.name, m.id);
+            assert!(seen.insert(m.id), "{}：帧 {} 有两条测量", s.name, m.id);
+            // 对账完整的帧：到了加没到等于发出的；没对账完就过期的（报告一直没凑齐）不在此列
+            if m.verdict != MeasureVerdict::Unused(UnusedWhy::Expired) {
+                assert_eq!(m.arrived + m.lost, m.sent, "{}：帧 {} {m:?}", s.name, m.id);
+            }
+            let first = at - m.first_send_ago_us.unwrap();
+            assert!(first + m.send_span_us <= *at, "{}：帧 {}", s.name, m.id);
+            if let Some(recv) = m.first_recv_us {
+                // 仿真里两端用同一个时钟：到达不会早于发出，也不会晚于对账
+                assert!(
+                    recv >= first && recv + m.recv_span_us <= *at,
+                    "{}：帧 {}",
+                    s.name,
+                    m.id
+                );
+            }
+            *verdicts.entry(m.verdict.name()).or_default() += 1;
+        }
+        // 用上的结论带样本值；没用上的有原因
+        assert!(measures.iter().all(|(_, m)| match m.verdict {
+            MeasureVerdict::AtLeast | MeasureVerdict::Capacity | MeasureVerdict::Probed =>
+                m.sample_bps > 0,
+            MeasureVerdict::Unused(_) => true,
+        }));
+        let tally = end
+            .tallies
+            .iter()
+            .find(|t| t.kind == Kind::Measure.code())
+            .unwrap();
+        assert_eq!(usize::try_from(tally.written).unwrap(), measures.len());
+        for (at, d) in rec.decisions() {
+            assert!(at <= end.duration_us + 1_000_000 && !d.text.is_empty());
+            decisions += 1;
+        }
+        assert!(measures.iter().any(|(_, m)| m.verdict
+            == MeasureVerdict::Unused(UnusedWhy::TooSmall)
+            || m.verdict == MeasureVerdict::Unused(UnusedWhy::TooFew)
+            || !m.probe));
+    }
+    println!("测量结论分布：{verdicts:?}；决定 {decisions} 条");
+    assert!(decisions > 0, "五个场景里一条决定都没有");
+}

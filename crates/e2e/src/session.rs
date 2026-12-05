@@ -688,6 +688,7 @@ impl<'a> Pair<'a> {
         let controlling = self.profile.start();
         if self.next_tick <= now {
             self.tx.on_tick(now);
+            self.drain_journal(false);
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             for cluster in self.tx.take_probes() {
                 self.pacer.push_probe(cluster);
@@ -783,11 +784,16 @@ impl<'a> Pair<'a> {
             self.profile.stop(Part::Control, controlling);
             self.send(net)?;
             if self.trace_events {
-                for e in self.tx.take_events() {
+                let events = self.tx.take_timed_events();
+                if let Some(j) = self.journal.as_mut() {
+                    j.decisions(&events);
+                }
+                for (_, e) in events {
                     self.trace
                         .push(format!("[{:>6} ms] {e}", now.micros() / 1000));
                 }
             }
+            self.drain_journal(false);
             if let Some(obs) = self.tx.last_observation() {
                 if let Some(j) = self.journal.as_mut() {
                     j.feedback(now, &self.tx, &obs);
@@ -942,6 +948,18 @@ impl<'a> Pair<'a> {
     }
 
     /// 阶段结束：这一阶段的结果。
+    /// 记录里写测量和决定（只在记录时有用，只读发送端、不改它的行为）。`last` 为真是会话收尾，决定一律取走；
+    /// 否则开了跟踪（`trace_events`）时决定留给跟踪取，免得抢走它的内容。
+    fn drain_journal(&mut self, last: bool) {
+        let Some(j) = self.journal.as_mut() else {
+            return;
+        };
+        j.measures(&mut self.tx);
+        if last || !self.trace_events {
+            j.decisions(&self.tx.take_timed_events());
+        }
+    }
+
     fn end_phase(&mut self) {
         let Some(phase) = self.s.phases.get(self.phase).copied() else {
             return;
@@ -1000,6 +1018,7 @@ impl<'a> Pair<'a> {
         let (tx_stats, rx_stats) = (self.tx.stats(), self.rx.stats());
         let results = std::mem::take(&mut self.results);
         let sent_bytes = results.iter().map(|p| p.bytes).sum();
+        self.drain_journal(true);
         let recorded = self.journal.take().map(|j| j.finish(now, tx_stats));
         let outcome = Outcome {
             name: s.name.clone(),

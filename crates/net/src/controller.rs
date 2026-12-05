@@ -545,19 +545,21 @@ pub async fn run(
                         window.reaction.add(r);
                     }
                     if let Some(j) = &journal {
-                        j.frame(now, view_frame(frame_id, ViewResult::Shown, took, present_us));
+                        j.frame(now, view_frame(frame_id, ViewResult::Shown, took, present_us, now.since(first_packet)));
                     }
                     last_picture = Some(picture);
                 }
-                Some((frame_id, Ok(None), took, _)) => {
+                Some((frame_id, Ok(None), took, first_packet)) => {
                     if let Some(j) = &journal {
-                        j.frame(link.now(), view_frame(frame_id, ViewResult::NoPicture, took, 0));
+                        let now = link.now();
+                        j.frame(now, view_frame(frame_id, ViewResult::NoPicture, took, 0, now.since(first_packet)));
                     }
                 }
-                Some((frame_id, Err(_), took, _)) => {
+                Some((frame_id, Err(_), took, first_packet)) => {
                     media.decode_failed();
                     if let Some(j) = &journal {
-                        j.frame(link.now(), view_frame(frame_id, ViewResult::DecodeFailed, took, 0));
+                        let now = link.now();
+                        j.frame(now, view_frame(frame_id, ViewResult::DecodeFailed, took, 0, now.since(first_packet)));
                     }
                 }
                 None => {

@@ -1796,8 +1796,29 @@ impl Journal {
             size: None,
             timing: None,
             hardware: false,
+            qp: None,
+            rate_bps: None,
+            link_bps: None,
+            interval_us: None,
         };
         self.push(now, &Record::Frame(f));
+    }
+
+    /// 取走码率控制测完的帧和探测组，各记一条测量（仿真的时间原点是 0，时间直接是微秒）。
+    fn measures(&mut self, tx: &mut MediaSender) {
+        for m in tx.take_measures() {
+            self.push(m.at, &Record::Measure(record::Measure::from_frame(&m)));
+        }
+    }
+
+    /// 一批决定，各记一条，时间是它们发生的时刻。
+    fn decisions(&mut self, events: &[(Time, String)]) {
+        for (at, text) in events {
+            self.push(
+                *at,
+                &Record::Decision(record::Decision { text: text.clone() }),
+            );
+        }
     }
 
     /// 每秒汇总：到点了就写重传记录。

@@ -1,8 +1,10 @@
 //! 控制端会话循环里的记录点（M1 的 R4，设计 2.2 节）：只做不用改核心库、直接取得到的那部分——
 //! 每一帧的解码和交给界面、每秒的传输和输入、操作到画面的延迟、元数据（含会话号、访问号、上一份）。
-//! 到达和收齐时间、纠错和重传次数、等关键帧跳过、时钟基准要改核心库（R5），画到屏幕要界面线程配合（R6）。
+//! 第一个分片的到达时间有了（`DecodeJob::first_seen`）；收齐时间、纠错和重传次数、等关键帧跳过要改核心库（R5），
+//! 画到屏幕要界面线程配合（R6）。
 //!
-//! 时间是从会话开始（握手完成、循环开始）算起的微秒。
+//! 时间是从会话开始（握手完成、循环开始）算起的微秒。文件头里另记一项 `clock_base_us`：会话开始那一刻在链路时钟
+//! （`Link::now`）里是多少微秒。被控端的测量记录里的到达时间是这个链路时钟的原值，减去它就是控制端的记录时间。
 
 use peerdesk_core::proto::PeerOs;
 use peerdesk_core::record::{
@@ -54,6 +56,7 @@ impl ViewJournal {
         meta.os = Some(PeerOs::current());
         meta.codec = Some(params.codec.to_owned());
         meta.caps = Some(params.caps);
+        meta.clock_base_us = Some(now.micros());
         match Recorder::start_in_dir(&setup.setup.dir, &meta, setup.setup.retention) {
             Ok(rec) => Some(Self {
                 rec,
@@ -128,18 +131,21 @@ pub(crate) fn reaction_record(v: &[u64]) -> Option<Reaction> {
     })
 }
 
-/// 解码线程交回的结果对应的记录。`present_us` 是交给界面用的时间，没交给界面时为 0。
+/// 解码线程交回的结果对应的记录。`present_us` 是交给界面用的时间，没交给界面时为 0；
+/// `first_packet_ago_us` 是这一帧第一个分片到达的时间在记录时间之前多少微秒。
 pub(crate) const fn view_frame(
     frame_id: u32,
     result: ViewResult,
     decode_us: u64,
     present_us: u64,
+    first_packet_ago_us: u64,
 ) -> ViewFrame {
     ViewFrame {
         frame_id,
         result,
         decode_us,
         present_us,
+        first_packet_ago_us: Some(first_packet_ago_us),
     }
 }
 
@@ -154,12 +160,13 @@ mod tests {
         let r = reaction_record(&[90_000, 10_000, 40_000]).unwrap();
         assert_eq!((r.count, r.median_us, r.max_us), (3, 40_000, 90_000));
         assert_eq!(
-            view_frame(4, ViewResult::NoPicture, 7, 0),
+            view_frame(4, ViewResult::NoPicture, 7, 0, 21_000),
             ViewFrame {
                 frame_id: 4,
                 result: ViewResult::NoPicture,
                 decode_us: 7,
-                present_us: 0
+                present_us: 0,
+                first_packet_ago_us: Some(21_000)
             }
         );
     }

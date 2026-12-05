@@ -1205,5 +1205,38 @@ async fn the_host_session_writes_a_recording_that_matches_its_report() {
         .all(|(_, v)| v.decode_us > 0 || v.result != ViewResult::Shown));
     assert!(crec.count(Kind::Transport) >= 2 && crec.count(Kind::Input) >= 2);
     assert_eq!(crec.stats.bad_blocks + crec.stats.bad_records, 0);
+    // 诊断用的新记录：帧带 QP 和码率，每个发出的帧有测量，决定带时间，控制端记着到达时间和时钟基准
+    assert!(sent
+        .iter()
+        .all(|f| f.rate_bps.is_some() && f.link_bps.is_some() && f.interval_us.is_some()));
+    assert!(sent.iter().any(|f| f.qp.is_some()), "软件编码器知道 QP");
+    let measured: Vec<_> = rec.measures().filter(|(_, m)| !m.probe).collect();
+    assert!(measured.len() > 5, "{}", measured.len());
+    assert!(measured.iter().all(|(_, m)| host_ids.contains(&m.id)));
+    assert!(measured
+        .iter()
+        .all(|(at, m)| m.first_send_ago_us.is_some_and(|ago| ago <= *at)));
+    let base = crec.meta.clock_base_us.expect("控制端的文件头有链路时钟基准");
+    // 到达时间是控制端的链路时钟：减去基准就是控制端的记录时间，落在会话里
+    let cend_us = cend.duration_us;
+    assert!(measured.iter().filter_map(|(_, m)| m.first_recv_us).all(|r| {
+        r >= base && r - base <= cend_us + 1_000_000
+    }));
+    assert!(crec
+        .view_frames()
+        .all(|(at, v)| v.first_packet_ago_us.is_some_and(|ago| ago <= at)));
+    assert!(rec.count(Kind::Decision) > 0 || rec.count(Kind::Measure) > 0);
+    // 同一台机器：两份记录的墙上时间差就是两端记录时间的差（见 pdsr_report 的对齐）
+    if let Some(keep) = std::env::var_os("PEERDESK_KEEP_RECORDS") {
+        let keep = PathBuf::from(keep);
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(keep.join("loopback-host.pdsr"), &bytes).unwrap();
+        let cf = std::fs::read_dir(&ctrl_records)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "pdsr"))
+            .unwrap();
+        std::fs::copy(cf, keep.join("loopback-controller.pdsr")).unwrap();
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

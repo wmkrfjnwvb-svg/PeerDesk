@@ -29,8 +29,9 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use crate::estimator::{NetCause, Observation, RateState, SendLimit};
+use crate::estimator::{FrameMeasure, NetCause, Observation, RateState, SendLimit};
 use crate::proto::PeerOs;
+use crate::time::Time;
 
 /// 魔数。
 pub const MAGIC: [u8; 4] = *b"PDSR";
@@ -1133,6 +1134,38 @@ pub struct Measure {
     pub capacity_after_bps: u64,
     /// 处理之后的码率（比特每秒）。
     pub rate_after_bps: u64,
+}
+
+impl Measure {
+    /// 由码率控制交出的测量（[`FrameMeasure`]）换算：发送时间换成“在记录时间之前多少微秒”
+    /// （记录时间是对账完成的时刻 `m.at`，也是调用方给这条记录的时间），到达时间是接收端的链路时钟，原样。
+    #[must_use]
+    pub fn from_frame(m: &FrameMeasure) -> Self {
+        let span = |first: Option<Time>, last: Option<Time>| match (first, last) {
+            (Some(first), Some(last)) => last.since(first),
+            _ => 0,
+        };
+        Self {
+            probe: m.probe,
+            id: m.id,
+            sent: m.sent,
+            arrived: m.arrived,
+            lost: m.lost,
+            bytes: m.bytes,
+            first_send_ago_us: m.first_send.map(|t| m.at.since(t)),
+            send_span_us: span(m.first_send, m.last_send),
+            first_recv_us: m.first_recv.map(Time::micros),
+            recv_span_us: span(m.first_recv, m.last_recv),
+            pace_bytes_per_s: m.pace_bytes_per_s,
+            jitter_us: m.jitter_us,
+            verdict: m.verdict,
+            sample_bps: m.sample_bps,
+            stretch_us: m.stretch_us,
+            capacity_before_bps: m.capacity_before_bps,
+            capacity_after_bps: m.capacity_after_bps,
+            rate_after_bps: m.rate_after_bps,
+        }
+    }
 }
 
 /// 决定记录里文字最多这么多字节（超过的在字符边界截断）。

@@ -548,6 +548,7 @@ pub async fn serve(
                         Ok(again) => {
                             if let Some(j) = &journal {
                                 j.feedback(link.now(), &media);
+                                j.measures(&mut media);
                             }
                             // 已经有定论的帧（送到了、或接收端放弃了）的包不再发
                             pacer.retain(|o| media.wanted(o));
@@ -710,6 +711,9 @@ pub async fn serve(
             _ = cc_tick.tick() => {
                 // 网络控制器的定时任务：应用受限的预算、定期探测；要探测时交给节奏器发
                 media.on_tick(link.now());
+                if let Some(j) = &journal {
+                    j.measures(&mut media);
+                }
                 for cluster in media.take_probes() {
                     pacer.push_probe(cluster);
                 }
@@ -784,7 +788,11 @@ pub async fn serve(
                 if let Some(j) = journal.as_mut() {
                     j.second(link.now(), now, quic, input_events.saturating_add(input_denied));
                 }
-                for event in media.take_events() {
+                let events = media.take_timed_events();
+                if let Some(j) = &journal {
+                    j.decisions(&events);
+                }
+                for (_, event) in events {
                     crate::note!(info, target: "peerdesk::stats", "决定 {event}");
                 }
                 if send_stats {
@@ -891,6 +899,9 @@ pub async fn serve(
     };
     // 会话记录收尾：最后不足一秒的汇总和结束记录；不等记录线程写完（它自己收尾、改名、清理）。
     if let Some(j) = journal.take() {
+        // 最后不足一秒的测量和决定
+        j.measures(&mut media);
+        j.decisions(&media.take_timed_events());
         let reason = end_reason(failed, link.peer_quit(), link.lost_reason().is_some());
         drop(j.finish(
             link.now(),
