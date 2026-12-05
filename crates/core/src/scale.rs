@@ -162,6 +162,7 @@ impl ScalePolicy {
     /// （没送到之前不知道链路真实的速度，也不能再塞一个大关键帧）。
     pub fn decide(&mut self, now: Time, rate_bps: u64, key_pending: bool) -> u16 {
         self.since.get_or_insert(now);
+        eprintln!("SCALEDBG t={} rate={rate_bps} pending={key_pending} held={} permille={} last_key={:?} delivered={:?} limited={} paced={:?} minrtt={:?} affords={} full={:?}", now.0, self.held, self.permille, self.last_key, self.delivered_bps, self.link_limited, self.key_paced_bps, self.min_rtt_us, self.affords_full(rate_bps), self.full_transfer_us(rate_bps, key_pending));
         if !self.held
             && self.affords_full(rate_bps)
             && self
