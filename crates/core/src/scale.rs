@@ -124,7 +124,13 @@ impl ScalePolicy {
 
     /// 发出了一个关键帧：按 `permille` 编的，`bytes` 字节，编出来的画面 `size`（宽, 高），
     /// 发出时节奏器的速率 `paced_bps`（`None` 是不限速）。
-    pub fn on_keyframe(&mut self, permille: u16, bytes: u64, size: (u16, u16), paced_bps: Option<u64>) {
+    pub fn on_keyframe(
+        &mut self,
+        permille: u16,
+        bytes: u64,
+        size: (u16, u16),
+        paced_bps: Option<u64>,
+    ) {
         let p = u64::from(permille.max(1));
         let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
         self.last_key = Some((permille, bytes, pixels.saturating_mul(1_000_000) / (p * p)));

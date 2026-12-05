@@ -1517,8 +1517,8 @@ impl MediaSender {
         if encoded.key {
             self.key_sent = Some((job.frame_id, now));
             // 编出来的尺寸在帧头里（缩放、按控制端窗口适配之后的）：原尺寸要多少码率按它推算
-            let size = FrameHeader::parse(&encoded.payload)
-                .map_or((0, 0), |(h, _)| (h.width, h.height));
+            let size =
+                FrameHeader::parse(&encoded.payload).map_or((0, 0), |(h, _)| (h.width, h.height));
             // 节奏器发这一帧的速率：送达速度接近它时只说明链路“至少这么快”
             let paced = self.rate.pacing_bps().filter(|_| self.reports);
             self.scale.on_keyframe(
