@@ -1,0 +1,17 @@
+# Folio 阶段 0 的离线测量工具。独立的包，不进主工作区，不参与产品构建。
+[package]
+name = "folio-stage0"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+# 无损压缩的代理量尺（新字形块、其他像素）。BSD-3-Clause（zstd 本体是 BSD/GPLv2 双许可，取 BSD）。
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+debug = 1
