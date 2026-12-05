@@ -229,7 +229,7 @@ eframe 0.32 用 glow 后端，Windows 上走 WGL 上下文（不是 ANGLE）。
 | 路径 | 做法 | 好处 | 风险 / 不支持的情况 |
 |---|---|---|---|
 | **A 读回 CPU**（建议先做） | D3D11 解码 → `CopySubresourceRegion` 到 `D3D11_USAGE_STAGING` 的 NV12 纹理 → `Map` → 拷成 `Nv12` | 和现在完全一样的显示代码、任何显卡都行；只替换解码器；故障面最小 | 读回仍在（4.7 MB/帧，2240×1400），`Map` 要等 GPU 完成，延迟和读回耗时在第 0 步量。**这一步和现在的 MF DXVA 路径相比，读回没省，只是解码控制权拿到手** |
-| **B WGL_NV_DX_interop2** | D3D11 解码 NV12 → `ID3D11VideoProcessor` 转 BGRA/RGBA 渲染目标纹理 → `wglDXOpenDeviceNV`/`wglDXRegisterObjectNV` 注册成 GL 纹理 → `wglDXLockObjectsNV` 后直接采样 | 省掉 CPU 读回和 GL 上传，帧在显存里走完 | ① **NV12 本身大概率不能注册**（我记得互操作只认 GL 能表达的单平面格式，**没有对着扩展规范核对，步骤 0b 要先在办公室机器上试**），所以必须先 VP 转成 RGBA，多一次显存里的转换（`ID3D11VideoProcessor` 的色彩空间要设成 BT.601 有限范围，Chrome 的 497 条说明 NVIDIA 的 VP 在某些色彩空间组合下会静默输出全零）；② **GL 上下文和 D3D 设备必须在同一块 GPU 上**：双显卡笔记本（Intel 核显 + NVIDIA 独显，GL 在一块上、解码在另一块上）打开会失败或很慢，要用 GL 的 `GL_RENDERER` 对 DXGI 适配器；③ 各厂商都实现了这个扩展（NVIDIA 最成熟，AMD、Intel 较新驱动有），但没有 Chrome 那样的覆盖面数据；④ 锁/解锁和 D3D 上下文要同线程或打开多线程保护；⑤ 要新增 `unsafe` 系统接口代码（WGL 函数指针） |
+| **B WGL_NV_DX_interop2** | D3D11 解码 NV12 → `ID3D11VideoProcessor` 转 BGRA/RGBA 渲染目标纹理 → `wglDXOpenDeviceNV`/`wglDXRegisterObjectNV` 注册成 GL 纹理 → `wglDXLockObjectsNV` 后直接采样 | 省掉 CPU 读回和 GL 上传，帧在显存里走完 | ① **NV12 本身大概率不能注册**（我记得互操作只认 GL 能表达的单平面格式，**规范原文（`WGL_NV_DX_interop2.txt`）里没有提格式，NV12 能不能注册是未定义的，要在办公室三家显卡上实测，见 5.5**），所以必须先 VP 转成 RGBA，多一次显存里的转换（`ID3D11VideoProcessor` 的色彩空间要设成 BT.601 有限范围，Chrome 的 497 条说明 NVIDIA 的 VP 在某些色彩空间组合下会静默输出全零）；② **GL 上下文和 D3D 设备必须在同一块 GPU 上**：双显卡笔记本（Intel 核显 + NVIDIA 独显，GL 在一块上、解码在另一块上）打开会失败或很慢，要用 GL 的 `GL_RENDERER` 对 DXGI 适配器；③ 各厂商都实现了这个扩展（NVIDIA 最成熟，AMD、Intel 较新驱动有），但没有 Chrome 那样的覆盖面数据；④ 锁/解锁和 D3D 上下文要同线程或打开多线程保护；⑤ 要新增 `unsafe` 系统接口代码（WGL 函数指针） |
 | **C ANGLE（EGL）绑定**（Chrome 的做法） | `EGL_ANGLE_d3d_texture_client_buffer` 把 D3D11 纹理的 NV12 **平面**直接绑成 GL 纹理，不转换 | 零拷贝、零转换 | 要把 eframe 的 GL 后端换成 ANGLE，是整个窗口系统的改动；不现实。Chrome 能这样是因为它本来就整个跑在 ANGLE 上 |
 | **D GL_EXT_memory_object_win32** | D3D11 纹理用 NT 共享句柄导进 GL | 比 B 新，没有 NV 专有 API | 同样不认 NV12；支持面比 WGL interop 小；要 D3D11 fence 同步，两边的驱动都有 bug 记录（参考 Chrome 507、467） |
 | **E 换 wgpu/D3D 显示** | 自己在 D3D11 里转色再显示 | 最干净 | eframe wgpu 后端和现在 glow 的界面代码耦合（`Nv12Renderer` 和 eframe 共用同一个 glow，见 `crates/client/Cargo.toml` 注释），改动面远大于解码 |
@@ -375,6 +375,85 @@ eframe 0.32 用 glow 后端，Windows 上走 WGL 上下文（不是 ANGLE）。
 3. **每帧当次交出**（不攒帧）：硬性，一帧都不许差。D3D11 解码器打不开直接失败，不能“没数据所以过了”。
 
 办公室数据：8.32 对 8.86、5.51 对 5.60（上一次），7.41 对 9.01、5.48 对 5.77（这次）；同一个系统解码器在 1080p 的两次是 5.60 和 5.77。
+
+### 5.5 步骤 6：零拷贝显示（设计，只有计划，没有代码）
+
+#### 现在的显示路径（读过代码）
+
+`D3D11 解码 → StagingReader（CopySubresourceRegion 到暂存纹理，Map 等显卡，CPU 拷出）→ Nv12（内存）→ YuvView::set(Arc<Nv12>)
+→ eframe 的 GL 回调里 Nv12Renderer::upload（两次 glTexSubImage2D：R8 亮度、RG8 色度）→ paint（片元着色器 BT.601 有限范围转 RGB）`
+（`crates/media/src/gl.rs`、`crates/client/src/gui/yuv.rs`）。eframe 0.32 的 glow 后端，Windows 上是 WGL 上下文，仓库里目前没有任何 WGL 扩展代码。
+`YuvView::take_upload` 已经在统计上传耗时（微秒），所以“上传”这一段现在就有数。
+
+**零拷贝能省什么、不能省什么（别夸大）**：第 0b 节的数据里，读回 8.01 ms = Map 等待 5.40 + CPU 拷出 2.55（2240×1400）。
+Map 等待大部分是显卡在解这一帧，**不是拷贝**，换成零拷贝它不会消失，只是从 `Map` 挪到“GL 采样前要等显卡解完”。
+真正省掉的是：CPU 拷出 2.55 ms、`Nv12` 内存分配和写入（4.7 MB/帧）、GL 上传（`take_upload` 的数，办公室还没单独报过）、以及这些带来的内存带宽和 CPU 占用。
+所以指标要同时看“解码到上屏的延迟”和“每帧 CPU 时间/拷贝字节”，不能只看前者。
+
+#### 规范和同行怎么做（读了原文的部分和没读到的）
+
+读了原文（`KhronosGroup/OpenGL-Registry` 的 `WGL_NV_DX_interop.txt`、`WGL_NV_DX_interop2.txt`，2011 年 NVIDIA）：
+- 能注册成 GL 对象的是 `ID3D11Texture2D` 等，**D3D 资源必须是 `D3D11_USAGE_DEFAULT`**；D3D11 设备**必须是多线程的**（表里写 “XXX Must be multithreaded”，原文自己都标了 XXX）。
+- `wglDXOpenDeviceNV` 对“设备所在的显卡 GL 访问不了”返回 `ERROR_NOT_SUPPORTED`：双显卡机器上 GL 和解码不在同一块卡时，**这个调用会直接告诉我们**，这就是回退的触发点。
+- 用之前必须 `wglDXLockObjectsNV`，用完 `wglDXUnlockObjectsNV`；原文说 Lock/Unlock 是 GL 和 DirectX 之间的同步点（“保证一边的渲染完成后另一边才接手”）；不加锁访问或锁着时从 D3D 访问，行为未定义。D3D 和 GL 不能同时读写同一资源。
+- **规范里一个字也没提格式。** 没有 NV12，也没有说哪些 DXGI 格式能注册。所以“NV12 能不能直接注册、GL 那边看到什么”规范回答不了，只能在三家显卡上实测（和第 3 节“大概率不能”的说法一致，现在确认：那是未定义，不是已知不支持）。
+- 同一规范是 NVIDIA 写的；AMD、Intel 都实现了这个扩展，但行为是否一致规范里没有，也没有覆盖面数据。
+
+读了原文的同行做法：
+- **mpv** `hwdec_d3d11egl.c`：整个依赖 ANGLE（`EGL_ANGLE_stream_producer_d3d_texture`、`EGL_NV_stream_consumer_gltexture_yuv`，从 ANGLE 的 EGL 设备取 `EGL_D3D11_DEVICE_ANGLE` 拿到 D3D11 设备），不是 WGL。mpv 的 GL 本来就跑在 ANGLE 上。
+- **ANGLE `EGL_ANGLE_d3d_texture_client_buffer`**（Chrome 的零拷贝）：明确支持 `DXGI_FORMAT_NV12`、`P010` 等，平面格式必须带 `EGL_D3D11_TEXTURE_PLANE_ANGLE` 选平面，每个平面当一张 R8 / RG8 GL 纹理。这正是我们现在 `Nv12Renderer` 要的两张纹理，**没有颜色转换**。代价是整个 GL 栈换成 ANGLE，对 eframe 不现实（第 3 节 C 方案）。
+- **Chromium** 的 `d3d11_texture_selector.cc`：有“绑定（直接用解码输出）”和“拷贝（视频处理器转成别的格式再给）”两条，AMD 上因为共享句柄的解码输出顶部几行花（驱动问题表 507）强制走拷贝。（这条来自第 2 节读源码的结果；本次没有重读。）
+- **libplacebo**（mpv 的 `--gpu-api=d3d11/vulkan`）：用原生 D3D11 或 Vulkan，不走 WGL 互操作；Vulkan 走 `VK_KHR_external_memory_win32`。**本次没有读它的源码**，只是知道方向，不据此设计。
+
+#### 方案：带自检、能回退的 WGL 互操作（第 3 节的 B，细化）
+
+不换 eframe、不换 GL 后端，只在 `YuvView` 的 GL 回调里多一条路径。分两步，**先量能不能直接注册 NV12，再决定要不要做 VP 转换**：
+
+1. **步骤 6.0（实验，一两天，办公室跑）**：一个 `-- --ignored` 的小测试，对每块显卡试：
+   (a) `wglDXOpenDeviceNV(解码用的设备)`：成不成，`GetLastError`；
+   (b) 解码输出的 NV12 纹理（单张，非数组）`wglDXRegisterObjectNV(TEXTURE_2D)`：成不成，GL 看到的是什么（`glGetTexLevelParameteriv` 的内部格式、能不能采样、采出来的是亮度还是乱码）；
+   (c) 视频处理器转成 BGRA 的渲染目标纹理再注册，采样结果和现有路径比。
+   (b) 通了就不需要 VP 转换（着色器不变，还省一次显存里的转换），但 NV12 在 GL 里怎么表示没有规范可依，只信实测；(c) 是已知规范内的路线。两条结果写进本文档，三家（Intel、NVIDIA、AMD）各一栏。
+2. **步骤 6.1（做）**：按 6.0 的结果做 (b) 或 (c)。
+   - **设备**：解码用的 D3D11 设备要打开 `ID3D11Multithread::SetMultithreadProtected(TRUE)`（规范要多线程）；设备所在适配器必须是 GL 在用的那块：用 `GL_RENDERER`（`gl::describe` 已经读了）对 DXGI 适配器描述；对不上不打开，打得开 `wglDXOpenDeviceNV` 但返回 `ERROR_NOT_SUPPORTED` 同样回退并写原因。这要求解码器的适配器选择听显示的，现在是反过来（MFT 按自己的方式选卡）。
+   - **纹理**：解码输出是纹理数组的一片，不能直接注册成 `TEXTURE_2D`；所以 `CopySubresourceRegion`（NV12 → NV12 单张，6.0 (b)）或 `ID3D11VideoProcessor`（NV12 → BGRA，6.0 (c)）到**一小圈（2–3 张）专用纹理**，`D3D11_USAGE_DEFAULT`、`BIND_SHADER_RESOURCE`（VP 路径加 `BIND_RENDER_TARGET`）。**注册一次，循环使用**（`wglDXRegisterObjectNV` 贵，不能每帧做）。VP 的色彩空间必须设成 BT.601 有限范围（我们编码端就是这个；Chrome 的 497 条说 NVIDIA 的 VP 在某些色彩空间组合下会静默输出全零，所以要有全零检测）。
+   - **线程和同步**：解码在解码线程，GL 在界面线程。D3D 即时上下文不能两个线程同时用：拷贝/VP 在解码线程做完后 `Flush`，把“这一张纹理的序号”交给界面线程；界面线程 `wglDXLockObjectsNV` → 采样 → `wglDXUnlockObjectsNV`。纹理圈里没被占用的才能写（占用计数，和 `SlotPool` 同一套规矩）；界面线程来不及时丢旧帧、用最新的（远程桌面要最新不要全部）。
+   - **`unsafe`**：WGL 函数指针和 `wglDX*` 调用，只放进一个新的系统接口文件（建议 `crates/media/src/wgl_interop.rs`，加进 `scripts/coverage.sh` 的排除名单，理由写脚本注释里），每处写 `// SAFETY:`。互操作的状态机（空闲/已写/已锁/已丢）写成不碰系统的纯逻辑，Linux 上全测。
+3. **步骤 6.2（自检和回退，必做，不静默）**：第一次用之前，拿解码出来的**真实第一帧**（不是合成画面）两条路都显示一遍：现有读回 + 上传路径、互操作路径，各自画进一个 FBO 读回比较。
+   - 比较标准：互操作路径用 VP 转换时不可能逐字节相同（VP 的色度上采样和取整和我们的着色器不同），所以用 **PSNR 门槛**（先测，再定；初值参考：同一路径内逐字节相同必须 0 处不同，跨路径要 ≥ 办公室实测值减余量，**只升不降**）；用 6.0 (b) 直接注册 NV12 时着色器是同一个，应当逐字节相同，不同就是互操作的 NV12 表示有问题。
+   - 不过关、`wglDXOpenDeviceNV`/`Register`/`Lock` 任何一步失败、采样出全零、连续 N 帧锁失败：回退到读回路径，日志写“为什么、在哪块显卡上、驱动版本”，并记进 `gpu_quirks` 同一份清单，下次启动对这块卡直接不试。运行中回退要在界面线程下一帧生效，不丢画面（读回路径一直是热备：解码器仍然能出 `Nv12`，代价是互操作开着时多一次读回，所以**默认只在自检过关后才关掉读回**，可以在“只读回”“互操作 + 读回对比”“只互操作”三档之间切，调试用环境变量）。
+   - 默认关，`PEERDESK_D3D11_INTEROP=1` 打开，直到 NVIDIA/AMD 数据齐（和 `PEERDESK_D3D11_DECODE` 同一套规矩）。
+
+#### 度量（进办公室 hw_quality，成对比较，用 `gate_stats`）
+
+- **主指标：解码到可显示**，从 `decode` 调用开始，到界面线程里这一帧的采样画完（用 `glFinish` 或 GL 时间戳查询，只在测试里开）。对照组是现在的读回 + 上传 + 采样，同一批帧交替跑，成对差和标准误差，**显著更慢才失败**。期望：不比现有路径慢（Map 等待还在，只是挪了位置），门槛先设“不显著更慢”，用实测数据再升。
+- **副指标（零拷贝真正买到的）**：每帧 CPU 时间（`GetThreadTimes`，解码线程和界面线程分别）、每帧 CPU 拷贝字节数（读回路径 4.7 MB，互操作路径应为 0）、`take_upload` 的上传耗时。这些才是 2240×1400 / 60 Hz 下省出 CPU 给其他事的证据；只有它们改善、主指标持平，也算成功，要在文档里这么写，不要拿“延迟降了 X ms”来讲。
+- **正确性**：见 6.2：互操作显示结果和读回显示结果的 PSNR / 逐字节比较，用真实编码流（办公室 QSV 编出来的 60 帧，和第 0b 节同一批）。
+- **稳定性**：长跑（30 分钟）中纹理圈不泄漏（占用计数回零）、没有 `Lock` 失败；窗口缩放、全屏切换、显示器热插拔（GL 上下文重建时要重新注册）各一次。
+
+#### 风险
+
+| 风险 | 说明 | 对策 |
+|---|---|---|
+| 厂商差异 | 规范 2011 年只有 NVIDIA 一家写，规范没说格式；AMD、Intel 的行为、速度没有覆盖面数据；Chrome 有 AMD 共享纹理顶部花的前科（507） | 6.0 三家实测后才定；自检不过就回退；先只对测过的厂商和驱动打开 |
+| 双显卡（Optimus、AMD 混合） | GL 在一块卡、解码在另一块；互操作要么打不开（`ERROR_NOT_SUPPORTED`），要么能开但每帧跨卡拷贝，比读回还慢 | 适配器对照（`GL_RENDERER`）；打开后再用主指标和读回路径比一次，更慢就回退 |
+| 同步 | Lock/Unlock 是唯一同步点；D3D 侧忘了 `Flush`、或另一线程还在写，画面撕裂、花屏、或驱动崩溃，且只在某些驱动上出现 | 占用计数 + `Flush` + 注入测试；长跑；崩溃不能拖垮整个客户端（先在同进程里做，后续可考虑在子线程里打开并带超时） |
+| GL 上下文丢失 | 窗口重建、显示器热插拔、`eframe` 重建 GL 上下文，注册的对象全部失效 | 回调里检测上下文变化，重新注册；不能就回退 |
+| 色彩 | VP 色彩空间不对会偏色，NVIDIA 在某些组合下输出全零；GL 侧如果选了 sRGB 内部格式会二次伽马 | 6.2 的 PSNR 门槛、全零检测、BT.601 有限范围写死并测 |
+| 维护面 | 新增 `unsafe` 的系统接口、一套回退逻辑，每家驱动一个怪癖清单 | 纯逻辑放 Linux 全测、系统文件小而薄；怪癖进 `gpu_quirks`，和解码器共用一份 |
+| 收益不如预期 | Map 等待不会消失；如果上传只占零点几毫秒，零拷贝的主要价值是 CPU 和内存带宽，而不是延迟 | 6.0 之前先让办公室报 `take_upload` 的数；如果上传加 CPU 拷出加起来占比小，**这一步可以不做** |
+
+#### 不做的
+
+- ANGLE（Chrome 的零拷贝）：要换整个 GL 后端；mpv 只在整个跑在 ANGLE 上时才这么做。
+- `GL_EXT_memory_object_win32`、换 wgpu/D3D 显示：第 3 节 D、E，改动面比收益大，理由不变。
+- DirectComposition / 叠加层（overlay）：能做到硬件叠加，但界面的工具条要盖在画面上，叠加层做不到。
+
+#### 先决条件和下一步
+
+1. 办公室跑一次现有 `take_upload` 的数（2240×1400），决定值不值得做。
+2. 6.0 实验，三家显卡的表。
+3. 数据支持再写 6.1、6.2。每一步都先交数据和代码，我审完再继续。
 
 ## 6. 许可证
 
