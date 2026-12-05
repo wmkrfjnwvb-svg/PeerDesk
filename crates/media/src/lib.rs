@@ -39,6 +39,7 @@ pub mod soft;
 pub mod stall;
 #[cfg(any(windows, test))]
 mod texture_gate;
+pub mod uswc_copy;
 #[cfg(target_os = "linux")]
 mod vaapi;
 use backend::{EncoderBackend, Finished, FrameAsk, FrameInput, Rates, Submitted};
@@ -882,6 +883,26 @@ impl MfLatencyProbe {
     }
 }
 
+/// 一次读回用的时间（测量用）：总共，其中等显卡拷完（`Map` 返回前）、CPU 从映射内存拷出。
+/// `Lock2D` 路径不分段，后两项是 0。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadSplit {
+    pub total: std::time::Duration,
+    pub map_wait: std::time::Duration,
+    pub cpu_copy: std::time::Duration,
+}
+
+#[cfg(windows)]
+impl ReadSplit {
+    /// 累加另一次的用时。
+    pub fn add(&mut self, other: Self) {
+        self.total += other.total;
+        self.map_wait += other.map_wait;
+        self.cpu_copy += other.cpu_copy;
+    }
+}
+
 /// 测量用（`crates/e2e/tests/hw_quality/decode_latency.rs`），产品不用：产品的 `MfDecoder`，另外能强制在 CPU 上解
 /// （不交 D3D 管理器，做对照），并把读回画面（取画面、Lock2D、拷贝）的时间单独交出来。
 #[cfg(windows)]
@@ -924,20 +945,32 @@ impl MfDecodeProbe {
     ///
     /// # Errors
     /// 解码器出错。
-    pub fn decode(&mut self, data: &[u8]) -> Result<(Option<Nv12>, std::time::Duration), String> {
+    pub fn decode(&mut self, data: &[u8]) -> Result<(Option<Nv12>, ReadSplit), String> {
         let _ = self.0.take_read_time();
+        let _ = self.0.take_read_split();
         let got = self.0.decode_nv12(data)?;
-        Ok((got, self.0.take_read_time()))
+        Ok((got, self.split()))
     }
 
     /// 不送码流、只问有没有画面。返回画面和读回用的时间。
     ///
     /// # Errors
     /// 解码器出错。
-    pub fn poll(&mut self) -> Result<(Option<Nv12>, std::time::Duration), String> {
+    pub fn poll(&mut self) -> Result<(Option<Nv12>, ReadSplit), String> {
         let _ = self.0.take_read_time();
+        let _ = self.0.take_read_split();
         let got = self.0.poll_nv12()?;
-        Ok((got, self.0.take_read_time()))
+        Ok((got, self.split()))
+    }
+
+    fn split(&mut self) -> ReadSplit {
+        let total = self.0.take_read_time();
+        let (map_wait, cpu_copy) = self.0.take_read_split();
+        ReadSplit {
+            total,
+            map_wait,
+            cpu_copy,
+        }
     }
 
     /// 让解码器交出攒着的帧，之后用 [`Self::poll`] 取。

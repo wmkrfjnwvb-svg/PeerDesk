@@ -18,6 +18,9 @@ pub enum ReadbackMode {
     /// 在显卡上拷进自己的暂存纹理（`D3D11_USAGE_STAGING`），映射后拷出。默认。
     #[default]
     Staging,
+    /// 同 `Staging`，但从映射内存拷出时用 SSE4.1 的流式读（`MOVNTDQA`，见 `uswc_copy.rs`），对付不进 CPU 缓存的映射内存。
+    /// 没有 SSE4.1 时自己退回普通拷贝。
+    StagingStream,
     /// 先在显卡上拷进一张普通（非数组）的默认用法纹理，再拷进暂存纹理（某些驱动拷数组纹理的切片很慢，测量用）。
     ViaDefault,
     /// 旧路径：Media Foundation 的 `Lock2D` 直接读显存映射（实测在 Intel Iris Xe 上约 360 MB/s）。
@@ -32,10 +35,11 @@ impl ReadbackMode {
     pub fn parse(value: Option<&str>) -> Result<Self, String> {
         match value.map(str::trim) {
             None | Some("" | "staging") => Ok(Self::Staging),
+            Some("stream") => Ok(Self::StagingStream),
             Some("via-default") => Ok(Self::ViaDefault),
             Some("lock2d") => Ok(Self::Lock2d),
             Some(other) => Err(format!(
-                "PEERDESK_MF_READBACK={other} 不认识（可以是 staging、via-default、lock2d），用默认的 staging"
+                "PEERDESK_MF_READBACK={other} 不认识（可以是 staging、stream、via-default、lock2d），用默认的 staging"
             )),
         }
     }
@@ -159,6 +163,7 @@ pub fn nv12_from_mapped(
     pitch: usize,
     coded_height: usize,
     shown: (usize, usize),
+    copy: fn(&mut [u8], &[u8]),
 ) -> Result<Nv12, String> {
     let luma = pitch.saturating_mul(coded_height);
     let chroma = pitch.saturating_mul(coded_height / 2);
@@ -170,9 +175,9 @@ pub fn nv12_from_mapped(
         ));
     }
     let too_big = || format!("画面 {}×{} 太大", shown.0, shown.1);
-    let (w, h) = (
-        u16::try_from(shown.0).map_err(|_| too_big())?,
-        u16::try_from(shown.1).map_err(|_| too_big())?,
+    let (w16, h16) = (
+        u16::try_from(shown.0).map_err(|_| too_big())? & !1,
+        u16::try_from(shown.1).map_err(|_| too_big())? & !1,
     );
     if shown.0 > pitch || shown.1 > coded_height {
         return Err(format!(
@@ -180,13 +185,29 @@ pub fn nv12_from_mapped(
             shown.0, shown.1
         ));
     }
-    let (y, uv) = mapped.split_at(luma);
-    Nv12::from_planes(w, h, y, pitch, uv, pitch).map_err(|e| format!("画面尺寸不对：{e}"))
+    let (w, h) = (usize::from(w16), usize::from(h16));
+    if w == 0 || h == 0 {
+        return Err(format!("画面 {}×{} 取偶数后是空的", shown.0, shown.1));
+    }
+    let mut data = vec![0u8; w * h * 3 / 2];
+    let (dst_y, dst_uv) = data.split_at_mut(w * h);
+    let (src_y, src_uv) = mapped.split_at(luma);
+    // 每行只拷画面宽度那么多（行距里多出来的对齐部分不要）；色度行是交错的 UV，字节数和亮度行一样
+    for (dst, src) in dst_y.chunks_exact_mut(w).zip(src_y.chunks(pitch)) {
+        copy(dst, src);
+    }
+    for (dst, src) in dst_uv.chunks_exact_mut(w).zip(src_uv.chunks(pitch)) {
+        copy(dst, src);
+    }
+    Nv12::new(w16, h16, data).map_err(|e| format!("画面尺寸不对：{e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uswc_copy::copy_plain;
+
+    const COPY: fn(&mut [u8], &[u8]) = copy_plain;
 
     #[test]
     fn readback_mode_parses_the_switch() {
@@ -272,25 +293,48 @@ mod tests {
                 mapped.push(u8::try_from(100 + 10 * r + c).unwrap());
             }
         }
-        let nv12 = nv12_from_mapped(&mapped, pitch, coded_h, (6, 2)).unwrap();
+        let nv12 = nv12_from_mapped(&mapped, pitch, coded_h, (6, 2), COPY).unwrap();
         assert_eq!((nv12.width(), nv12.height()), (6, 2));
         assert_eq!(
             nv12.data(),
             &[0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 100, 101, 102, 103, 104, 105]
         );
         // 奇数画面尺寸取偶数
-        let odd = nv12_from_mapped(&mapped, pitch, coded_h, (5, 3)).unwrap();
+        let odd = nv12_from_mapped(&mapped, pitch, coded_h, (5, 3), COPY).unwrap();
         assert_eq!((odd.width(), odd.height()), (4, 2));
+    }
+
+    /// 流式读拷贝和普通拷贝出来的 NV12 逐字节相同（行距不是 16 的倍数、也不是 64 的倍数，宽度也不整齐）。
+    #[test]
+    fn streaming_and_plain_copies_give_the_same_nv12() {
+        let (pitch, coded_h) = (200usize, 36usize);
+        let mapped: Vec<u8> = (0..pitch * coded_h * 3 / 2)
+            .map(|i| u8::try_from((i * 7 + i / 13) % 251).unwrap())
+            .collect();
+        let plain = nv12_from_mapped(&mapped, pitch, coded_h, (178, 34), copy_plain).unwrap();
+        let streamed = nv12_from_mapped(
+            &mapped,
+            pitch,
+            coded_h,
+            (178, 34),
+            crate::uswc_copy::copy_streaming,
+        )
+        .unwrap();
+        assert_eq!(plain, streamed);
+        // 和 Nv12::from_planes（旧写法）也一样
+        let (y, uv) = mapped.split_at(pitch * coded_h);
+        let old = Nv12::from_planes(178, 34, y, pitch, uv, pitch).unwrap();
+        assert_eq!(plain, old);
     }
 
     #[test]
     fn nv12_rejects_short_or_inconsistent_mappings() {
-        let short = nv12_from_mapped(&[0; 10], 8, 4, (4, 4)).unwrap_err();
+        let short = nv12_from_mapped(&[0; 10], 8, 4, (4, 4), COPY).unwrap_err();
         assert!(short.contains("10"), "{short}");
-        let big = nv12_from_mapped(&[0; 48], 8, 4, (9, 4)).unwrap_err();
+        let big = nv12_from_mapped(&[0; 48], 8, 4, (9, 4), COPY).unwrap_err();
         assert!(big.contains("比"), "{big}");
-        assert!(nv12_from_mapped(&[0; 48], 8, 4, (8, 5)).is_err());
-        assert!(nv12_from_mapped(&[0; 48], 8, 4, (70_000, 4)).is_err());
-        assert!(nv12_from_mapped(&[0; 48], 8, 4, (0, 0)).is_err());
+        assert!(nv12_from_mapped(&[0; 48], 8, 4, (8, 5), COPY).is_err());
+        assert!(nv12_from_mapped(&[0; 48], 8, 4, (70_000, 4), COPY).is_err());
+        assert!(nv12_from_mapped(&[0; 48], 8, 4, (0, 0), COPY).is_err());
     }
 }

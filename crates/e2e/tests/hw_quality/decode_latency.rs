@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use peerdesk_e2e::{Action, RealisticDesktop};
 use peerdesk_media::dec_surface::ReadbackMode;
-use peerdesk_media::{HardwareEncoder, MfDecodeProbe};
+use peerdesk_media::{HardwareEncoder, MfDecodeProbe, ReadSplit};
 
 use super::{quantile, size_from_env, FPS};
 
@@ -66,6 +66,10 @@ struct Row {
     total_ms: f64,
     /// 其中读回的毫秒数。
     read_ms: f64,
+    /// 读回里等显卡拷完（`Map` 返回前）的毫秒数（`Lock2D` 路径不分，是 0）。
+    wait_ms: f64,
+    /// 读回里 CPU 从映射内存拷出的毫秒数（同上）。
+    copy_ms: f64,
 }
 
 fn ms(d: Duration) -> f64 {
@@ -136,44 +140,38 @@ fn encode_stream(frames: &[Vec<u8>], size: (u32, u32), pace: bool) -> (Vec<Vec<u
 fn feed(dec: &mut MfDecodeProbe, data: &[u8], ask: bool) -> Row {
     let at = Instant::now();
     let (got, mut read) = dec.decode(data).unwrap();
+    let row = |how: How, read: ReadSplit| Row {
+        how,
+        total_ms: ms(at.elapsed()),
+        read_ms: ms(read.total),
+        wait_ms: ms(read.map_wait),
+        copy_ms: ms(read.cpu_copy),
+    };
     if got.is_some() {
-        return Row {
-            how: How::SameCall,
-            total_ms: ms(at.elapsed()),
-            read_ms: ms(read),
-        };
+        return row(How::SameCall, read);
     }
     if !ask {
-        return Row {
-            how: How::Never,
-            total_ms: ms(at.elapsed()),
-            read_ms: ms(read),
-        };
+        return row(How::Never, read);
     }
     while at.elapsed() < ASK_FOR {
         let (got, r) = dec.poll().unwrap();
-        read += r;
+        read.add(r);
         if got.is_some() {
-            return Row {
-                how: How::Asked,
-                total_ms: ms(at.elapsed()),
-                read_ms: ms(read),
-            };
+            return row(How::Asked, read);
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     dec.drain().unwrap();
     let (got, r) = dec.poll().unwrap();
-    read += r;
-    Row {
-        how: if got.is_some() {
+    read.add(r);
+    row(
+        if got.is_some() {
             How::Drained
         } else {
             How::Never
         },
-        total_ms: ms(at.elapsed()),
-        read_ms: ms(read),
-    }
+        read,
+    )
 }
 
 /// 一个节奏下的汇总（第 0 帧单列）。
@@ -190,6 +188,16 @@ fn summarize(label: &str, rows: &[Row], tail: usize) -> String {
         .filter(|r| r.how != How::Never)
         .map(|r| r.read_ms)
         .collect();
+    let wait: Vec<f64> = rest
+        .iter()
+        .filter(|r| r.how != How::Never)
+        .map(|r| r.wait_ms)
+        .collect();
+    let copy: Vec<f64> = rest
+        .iter()
+        .filter(|r| r.how != How::Never)
+        .map(|r| r.copy_ms)
+        .collect();
     let decode_only: Vec<f64> = rest
         .iter()
         .filter(|r| r.how != How::Never)
@@ -197,10 +205,12 @@ fn summarize(label: &str, rows: &[Row], tail: usize) -> String {
         .collect();
     let count = |how: How| rest.iter().filter(|r| r.how == how).count();
     format!(
-        "| {label} | {} | {} | {} | {}/{}/{}/{} | {tail} | {} |",
+        "| {label} | {} | {} | {} | {} | {} | {}/{}/{}/{} | {tail} | {} |",
         spread(&total),
         spread(&decode_only),
         spread(&read),
+        spread(&wait),
+        spread(&copy),
         count(How::SameCall),
         count(How::Asked),
         count(How::Drained),
@@ -290,20 +300,23 @@ fn decode_latency_of_media_foundation_decoder() {
             bytes(&typed_stream),
         );
         println!(
-            "\n单位 ms，“总时间 / 解码本身 / 读回”各列是 p50 / p95 / 最大（第 0 帧不计）；“当次/问到/排空/不出”是第 1 帧起各有几帧；\
+            "\n单位 ms，“总时间 / 解码本身 / 读回 / 读回·Map 等显卡 / 读回·CPU 拷出”各列是 p50 / p95 / 最大（第 0 帧不计）；“当次/问到/排空/不出”是第 1 帧起各有几帧；\
              “交完后才出来”是交完最后一帧后问和排空又拿到几个画面。\n"
         );
         println!(
-            "| 解码器 · 节奏 | 总时间 | 解码本身 | 读回 | 当次/问到/排空/不出 | 交完后才出来 | 第 0 帧 |\n|---|---|---|---|---|---|---|"
+            "| 解码器 · 节奏 | 总时间 | 解码本身 | 读回 | 读回·Map 等显卡 | 读回·CPU 拷出 | 当次/问到/排空/不出 | 交完后才出来 | 第 0 帧 |\n|---|---|---|---|---|---|---|---|---|"
         );
         type Open = fn() -> Result<MfDecodeProbe, String>;
         type Run = fn(&mut MfDecodeProbe, &[Vec<u8>]) -> (Vec<Row>, usize);
-        let openers: [(&str, Open); 4] = [
+        let openers: [(&str, Open); 5] = [
             ("DXVA + Lock2D（旧）", || {
                 MfDecodeProbe::with_readback(ReadbackMode::Lock2d)
             }),
             ("DXVA + 暂存纹理（默认）", || {
                 MfDecodeProbe::with_readback(ReadbackMode::Staging)
+            }),
+            ("DXVA + 暂存纹理 + 流式读", || {
+                MfDecodeProbe::with_readback(ReadbackMode::StagingStream)
             }),
             ("DXVA + 中间纹理 + 暂存", || {
                 MfDecodeProbe::with_readback(ReadbackMode::ViaDefault)
@@ -325,7 +338,7 @@ fn decode_latency_of_media_foundation_decoder() {
                             summarize(&format!("{label}：{name} · {cadence}"), &rows, tail)
                         );
                     }
-                    Err(why) => println!("| {label} · {cadence} | 打不开：{why} | | | | | |"),
+                    Err(why) => println!("| {label} · {cadence} | 打不开：{why} | | | | | | | |"),
                 }
             }
         }
@@ -414,7 +427,11 @@ fn readback_paths_give_identical_nv12() {
     let (ref_name, reference) = collect(ReadbackMode::Lock2d, &stream).unwrap();
     println!("基准：{ref_name}，{} 个画面", reference.len());
     let mut bad = 0;
-    for mode in [ReadbackMode::Staging, ReadbackMode::ViaDefault] {
+    for mode in [
+        ReadbackMode::Staging,
+        ReadbackMode::StagingStream,
+        ReadbackMode::ViaDefault,
+    ] {
         let (name, got) = collect(mode, &stream).unwrap();
         let mut differing = 0;
         if got.len() != reference.len() {

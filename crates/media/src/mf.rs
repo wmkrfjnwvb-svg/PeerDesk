@@ -1649,6 +1649,9 @@ impl MfDecoder {
             let name = if d3d.is_some() {
                 match readback {
                     ReadbackMode::Staging => "Media Foundation（显卡 DXVA，暂存纹理读回）",
+                    ReadbackMode::StagingStream => {
+                        "Media Foundation（显卡 DXVA，暂存纹理 + 流式读读回）"
+                    }
                     ReadbackMode::ViaDefault => {
                         "Media Foundation（显卡 DXVA，经中间纹理再暂存读回）"
                     }
@@ -1704,6 +1707,11 @@ impl MfDecoder {
     /// 测量用：取走从上次取走到现在读回画面（取画面、Lock2D、拷贝）累计的时间。
     pub fn take_read_time(&mut self) -> Duration {
         std::mem::take(&mut self.read_time)
+    }
+
+    /// 测量用：取走读回里（等显卡拷完，CPU 拷出）两段各自累计的时间（`Lock2D` 路径不分，是 0）。
+    pub fn take_read_split(&mut self) -> (Duration, Duration) {
+        self.staging.take_split()
     }
 
     /// 测量用：不送码流、只问解码器有没有画面（交出的是最新的一帧）。

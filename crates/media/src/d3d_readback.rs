@@ -14,6 +14,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use peerdesk_core::frame::Nv12;
 use windows::core::Interface;
@@ -25,6 +26,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
 use crate::dec_surface::{nv12_from_mapped, ReadbackMode};
+use crate::uswc_copy::{copy_plain, copy_streaming, streaming_available};
 
 fn err(what: &str, e: &windows::core::Error) -> String {
     format!("{what}：{e}")
@@ -42,6 +44,12 @@ pub struct StagingReader {
     via_default: bool,
     staging: Option<Cached>,
     intermediate: Option<Cached>,
+    /// 从映射内存拷出的函数（普通，或 SSE4.1 流式读）。
+    copy: fn(&mut [u8], &[u8]),
+    /// 测量用：从发出拷贝到 `Map` 返回（等显卡拷完）累计的时间。
+    map_wait: Duration,
+    /// 测量用：CPU 从映射内存拷出累计的时间。
+    cpu_copy: Duration,
 }
 
 // SAFETY: 里面的 COM 对象按多线程套间创建，可以在线程之间移动；设备打开了多线程保护，实际只在解码线程上用。
@@ -109,11 +117,30 @@ impl StagingReader {
     /// 按读回方式建（`Lock2d` 不该来这里：调用方走旧路径）。
     #[must_use]
     pub fn new(mode: ReadbackMode) -> Self {
+        let streaming = mode == ReadbackMode::StagingStream;
+        if streaming && !streaming_available() {
+            log::warn!("Windows 解码读回：这台机器没有 SSE4.1，流式读拷贝改用普通拷贝");
+        }
         Self {
             via_default: mode == ReadbackMode::ViaDefault,
             staging: None,
             intermediate: None,
+            copy: if streaming {
+                copy_streaming
+            } else {
+                copy_plain
+            },
+            map_wait: Duration::ZERO,
+            cpu_copy: Duration::ZERO,
         }
+    }
+
+    /// 测量用：取走（等显卡拷完用的时间，CPU 拷出用的时间）。
+    pub fn take_split(&mut self) -> (Duration, Duration) {
+        (
+            std::mem::take(&mut self.map_wait),
+            std::mem::take(&mut self.cpu_copy),
+        )
     }
 
     /// 取（或重建）一张和 `device`、`size` 对得上的纹理。
@@ -165,6 +192,7 @@ impl StagingReader {
             (device, context)
         };
         let staging = Self::ensure(&mut self.staging, &device, size, true)?.clone();
+        let issued = Instant::now();
         if self.via_default {
             let mid = Self::ensure(&mut self.intermediate, &device, size, false)?.clone();
             // SAFETY: 两张纹理都在同一个设备上，尺寸、格式相同；整个子资源拷贝（不给区域）。
@@ -182,6 +210,8 @@ impl StagingReader {
         // SAFETY: 暂存纹理允许 CPU 读；`Map` 会等显卡拷完；输出参数指向局部变量。
         unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
             .map_err(|e| err("映射暂存纹理", &e))?;
+        self.map_wait += issued.elapsed();
+        let copying = Instant::now();
         let pitch = usize::try_from(mapped.RowPitch).unwrap_or(0);
         let rows = usize::try_from(size.1).unwrap_or(0);
         let total = pitch.saturating_mul(rows).saturating_mul(3) / 2;
@@ -191,8 +221,9 @@ impl StagingReader {
             // SAFETY: `Map` 成功后 `pData` 指向至少 `RowPitch × 高 × 3/2` 字节（NV12：亮度 `高` 行，色度 `高/2` 行，
             // 行距相同），在 `Unmap` 之前有效；下面在 `Unmap` 之前就拷完。
             let bytes = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total) };
-            nv12_from_mapped(bytes, pitch, rows, shown)
+            nv12_from_mapped(bytes, pitch, rows, shown, self.copy)
         };
+        self.cpu_copy += copying.elapsed();
         // SAFETY: 和上面的 `Map` 配对。
         unsafe { context.Unmap(&staging, 0) };
         result
