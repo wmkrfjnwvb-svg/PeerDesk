@@ -698,7 +698,7 @@ impl HardwareEncoder for mf::MfEncoder {
         true
     }
     fn gpu_input(&self, handle: &GpuHandle) -> GpuInput {
-        texture_input(self.adapter_luid(), mf::texture_off().as_deref(), handle)
+        texture_input(self.adapter_luid(), self.texture_off().as_deref(), handle)
     }
     fn encode_gpu(
         &mut self,
@@ -720,9 +720,33 @@ impl HardwareEncoder for mf::MfEncoder {
     }
 }
 
+/// `PEERDESK_HW_PROFILE_CHECK=0` 关掉“硬件编码器出的码流接收端解不解得了”的检查（只写警告）：检查误伤（例如某个编码器
+/// 的 SPS 写法特别，但码流其实解得了）时，用户和测试可以绕开，不用等我们发版。
+fn profile_check_off(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "0")
+}
+
 /// `PEERDESK_HW=0` 关掉硬件编码（对照测试用）。
 fn hardware_disabled(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "0")
+}
+
+/// 采集所在的显卡（LUID，0 为不知道）：整个进程一个。采集和编码器各自用自己的 D3D11 设备，要在同一块显卡上才能在显卡上
+/// 直接交画面（见 [`texture_input`]）；所以打开编码器时先在采集那块显卡上找（Media Foundation 的 `MFTEnum2`），
+/// 不然双显卡笔记本上编码器可能落在另一块显卡上，每帧读回内存。第一帧显卡画面交来时记下（[`note_capture_adapter`]）。
+static CAPTURE_ADAPTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 记下采集所在的显卡；LUID 为 0（不知道）时不改。
+fn note_capture_adapter(luid: u64) {
+    if luid != 0 {
+        CAPTURE_ADAPTER.store(luid, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 采集所在的显卡，不知道时为 `None`。
+#[cfg(any(windows, test))]
+fn capture_adapter() -> Option<u64> {
+    Some(CAPTURE_ADAPTER.load(std::sync::atomic::Ordering::Relaxed)).filter(|luid| *luid != 0)
 }
 
 /// 打开硬件编码器的函数：（宽, 高, 帧率, 码率）。
@@ -814,6 +838,15 @@ pub fn mf_codec_api_report(width: u32, height: u32) -> Vec<String> {
 
 #[cfg(windows)]
 pub use mf::EncodedSample;
+
+/// 这块显卡（按 LUID）命中驱动问题清单（[`gpu_quirks`]，移植自 Chromium）的哪些条目：（显卡说明，结果）。
+/// 找不到这块显卡时为 `None`。给显卡上的颜色转换（`peerdesk-platform`）用：它在采集的设备上做，
+/// 要按同一张清单判断这块显卡的视频处理器能不能用。
+#[cfg(windows)]
+#[must_use]
+pub fn gpu_workarounds(luid: u64) -> Option<(String, gpu_quirks::Verdict)> {
+    mf::verdict_for_adapter(luid)
+}
 
 /// 测量用（`crates/e2e/tests/hw_quality.rs` 的编码延迟），产品不用：Media Foundation 编码器，每一帧带着交进去时给的
 /// 样本时间，交出的帧按样本时间对回是哪一帧（Chrome 也这样对，`media_foundation_video_encode_accelerator_win.cc`
@@ -921,6 +954,8 @@ pub struct H264Encoder {
     convert_us: u64,
     /// 硬件编码器连续出了几个没要求的关键帧。
     unasked_keys: u32,
+    /// 这个硬件编码器出的码流的档次、级别已经核对过了（见 [`sps`]）：没核对过就读头一个带 SPS 的关键帧。
+    hw_profile_checked: bool,
     /// 用软件编码的原因（打不开硬件编码器，或硬件中途出错），显示在详情面板里。
     soft_reason: Option<String>,
     /// 按源画面的多少编码（千分比，见 [`VideoEncoder::set_scale`]）。
@@ -1056,6 +1091,7 @@ impl H264Encoder {
             encoded_size: None,
             convert_us: 0,
             unasked_keys: 0,
+            hw_profile_checked: false,
             soft_reason: None,
             scale_permille: peerdesk_core::scale::FULL_PERMILLE,
             view: None,
@@ -1172,8 +1208,49 @@ impl H264Encoder {
         self.key_reason = "硬件编码出错，改用软件编码";
     }
 
+    /// 核对硬件编码器实际出的码流：读关键帧里的 SPS，看接收端（最弱的是 OpenH264，只认受约束的 Baseline、最高 5.2 级）
+    /// 解不解得了（见 [`sps::check_for_receivers`]）。码流里没有 SPS 就等下一个关键帧再读。
+    /// 解不了时返回原因（调用方当作硬件编码器出错）；能解但 Windows 上会走 CPU 的只写警告。
+    ///
+    /// 为什么要查：硬件编码器收到“要 Baseline”的请求，不一定照办（有的 MFT 不认就悄悄出 Main、High），
+    /// 而控制端黑屏或花屏时，被控端什么也不知道。
+    fn check_hardware_profile(&mut self, data: &[u8]) -> Option<String> {
+        let sps = sps::find_sps(data)?;
+        self.hw_profile_checked = true;
+        let name = self.hw.as_ref().map_or("硬件编码器", |e| e.name());
+        match sps::check_for_receivers(&sps) {
+            sps::ProfileCheck::Fine => {
+                log::info!(
+                    "视频编码：{name} 出的码流是 {}，接收端都解得了",
+                    sps.describe()
+                );
+                None
+            }
+            sps::ProfileCheck::Slow(why) => {
+                log::warn!("视频编码：{name} {why}");
+                None
+            }
+            sps::ProfileCheck::Unusable(why)
+                if profile_check_off(std::env::var_os("PEERDESK_HW_PROFILE_CHECK").as_deref()) =>
+            {
+                log::warn!(
+                    "视频编码：{name} {why}；已用 PEERDESK_HW_PROFILE_CHECK=0 关掉这项检查，照常发出（接收端可能黑屏、花屏）"
+                );
+                None
+            }
+            sps::ProfileCheck::Unusable(why) => Some(format!("{name} {why}")),
+        }
+    }
+
     /// 取回了一个硬件编好的帧：对上它交的时候是否要求了关键帧，检查“没要求却是关键帧”。
     fn hardware_output(&mut self, data: Vec<u8>, key: bool, fresh: bool) -> Hw {
+        if key && !self.hw_profile_checked {
+            if let Some(why) = self.check_hardware_profile(&data) {
+                // 接收端解不了这样的码流：这一帧不能发。当作硬件编码器出错，走同样的改用软件、过一阵再试的规则
+                self.hardware_failed(&why);
+                return Hw::Off;
+            }
+        }
         let asked = self.hw_sent.pop_front().unwrap_or(true);
         self.hw_out_qp = self.hw_sent_qp.pop_front().flatten();
         // 编码器把这一帧丢了（码控放不下）：告诉发送端，这是预算不够，不是没东西要发；
@@ -1270,6 +1347,7 @@ impl H264Encoder {
                         ),
                     }
                     self.hw_qp_miss = 0;
+                    self.hw_profile_checked = false;
                     self.hw_follow.reset();
                     self.hw_open_bps = bps;
                     self.hw_needs_help = helped;
@@ -1429,6 +1507,10 @@ impl H264Encoder {
         changed: bool,
     ) -> Result<Hw, Error> {
         let (w, h) = frame.size();
+        // 采集在哪块显卡上：打开编码器时先在这块显卡上找（见 [`capture_adapter`]）
+        if let GpuHandle::D3d11Texture { adapter_luid, .. } = frame.handle() {
+            note_capture_adapter(adapter_luid);
+        }
         let Some(reopen) = self.hardware_ready(usize::from(w), usize::from(h), bps) else {
             return Ok(Hw::Off);
         };
@@ -2584,6 +2666,151 @@ mod tests {
         );
         // 本系统（CI 的 Linux 没有硬件编码器；Windows、macOS 上真的测）
         assert!(!hardware_report(320, 192, &frames).is_empty());
+    }
+
+    /// 假硬件编码器：码流和 `FakeHw` 一样，但把 SPS 里的档次、级别改成指定的值（模拟不照办的编码器）。
+    #[derive(Debug)]
+    struct PatchedProfile {
+        inner: Box<dyn HardwareEncoder>,
+        profile: u8,
+        flags: u8,
+        level: u8,
+    }
+
+    impl HardwareEncoder for PatchedProfile {
+        fn name(&self) -> &str {
+            "改了档次的假硬件"
+        }
+        fn size(&self) -> (u32, u32) {
+            self.inner.size()
+        }
+        fn encode(
+            &mut self,
+            nv12: &[u8],
+            bps: u64,
+            force_key: bool,
+        ) -> Result<Option<(Vec<u8>, bool)>, String> {
+            let got = self.inner.encode(nv12, bps, force_key)?;
+            Ok(got.map(|(mut data, key)| {
+                // 起始码之后第一个 SPS（NAL 头 0x67）：后面三个字节是档次、约束标志、级别
+                if let Some(at) = data.windows(4).position(|w| w == [0, 0, 1, 0x67]) {
+                    data[at + 4] = self.profile;
+                    data[at + 5] = self.flags;
+                    data[at + 6] = self.level;
+                }
+                (data, key)
+            }))
+        }
+    }
+
+    fn patched(
+        w: u32,
+        h: u32,
+        fps: u32,
+        profile: u8,
+        flags: u8,
+        level: u8,
+    ) -> Box<dyn HardwareEncoder> {
+        Box::new(PatchedProfile {
+            inner: fake_ok(w, h, fps, 0).unwrap(),
+            profile,
+            flags,
+            level,
+        })
+    }
+
+    fn fake_main_profile(
+        w: u32,
+        h: u32,
+        fps: u32,
+        _bps: u64,
+    ) -> Result<Box<dyn HardwareEncoder>, String> {
+        Ok(patched(w, h, fps, 77, 0x00, 40))
+    }
+
+    fn fake_level_6(
+        w: u32,
+        h: u32,
+        fps: u32,
+        _bps: u64,
+    ) -> Result<Box<dyn HardwareEncoder>, String> {
+        Ok(patched(w, h, fps, 66, 0xc0, 60))
+    }
+
+    fn fake_baseline_no_set1(
+        w: u32,
+        h: u32,
+        fps: u32,
+        _bps: u64,
+    ) -> Result<Box<dyn HardwareEncoder>, String> {
+        Ok(patched(w, h, fps, 66, 0x00, 40))
+    }
+
+    /// 硬件编码器出了 Main（接收端的 OpenH264 解不了）：第一个关键帧就不能发，当作硬件出错，改用软件编码。
+    #[test]
+    fn hardware_with_a_profile_receivers_cannot_decode_is_a_failure() {
+        let openers: [HardwareOpener; 2] = [fake_main_profile, fake_level_6];
+        for open in openers {
+            let mut enc = H264Encoder::new(30).with_hardware(open);
+            let f = enc
+                .encode(1, &picture(320, 192), true, 50_000)
+                .unwrap()
+                .unwrap();
+            // 发出去的是软件（OpenH264）编的关键帧，接收端解得了
+            assert!(f.key);
+            let (_, data) = FrameHeader::parse(&f.payload).unwrap();
+            let sps = sps::find_sps(data).unwrap();
+            assert_eq!(
+                sps::check_for_receivers(&sps),
+                sps::ProfileCheck::Fine,
+                "发出的码流：{}",
+                sps.describe()
+            );
+            let name = enc.backend_name();
+            assert!(name.starts_with("软件 OpenH264（硬件出错："), "{name}");
+            assert!(name.contains("OpenH264"), "{name}");
+            assert_eq!(enc.hw_failures, 1, "走现有的出错、再试规则");
+            assert!(enc.hw_retry_at.is_some());
+        }
+    }
+
+    /// 档次合格的硬件编码器照常用；Baseline 没带 constraint_set1 只警告，也照常用。
+    #[test]
+    fn hardware_with_good_or_merely_slow_profile_stays() {
+        let cases: [(HardwareOpener, &str); 2] = [
+            (fake_ok, "硬件 假硬件"),
+            (fake_baseline_no_set1, "硬件 改了档次的假硬件"),
+        ];
+        for (open, want) in cases {
+            let mut enc = H264Encoder::new(30).with_hardware(open);
+            for id in 1..4u32 {
+                enc.encode(id, &picture(320, 192), true, 50_000)
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(enc.hw_profile_checked);
+            assert_eq!(enc.backend_name(), want);
+            assert_eq!(enc.hw_failures, 0);
+        }
+    }
+
+    #[test]
+    fn profile_check_can_be_switched_off() {
+        assert!(profile_check_off(Some(std::ffi::OsStr::new("0"))));
+        assert!(!profile_check_off(Some(std::ffi::OsStr::new("1"))));
+        assert!(!profile_check_off(None));
+    }
+
+    #[test]
+    fn capture_adapter_hint() {
+        // 0（不知道）不改；记下之后读得到
+        let before = capture_adapter();
+        note_capture_adapter(0);
+        assert_eq!(capture_adapter(), before);
+        note_capture_adapter(0x1_86a3);
+        assert_eq!(capture_adapter(), Some(0x1_86a3));
+        note_capture_adapter(0);
+        assert_eq!(capture_adapter(), Some(0x1_86a3), "不会被 0 清掉");
     }
 
     fn fake_holds_back(
