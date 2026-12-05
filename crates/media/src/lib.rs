@@ -28,6 +28,7 @@ pub mod fitted_v2;
 /// Linux 的显卡和 VA-API 能力（检测和给用户的说明）。
 #[cfg(target_os = "linux")]
 pub mod gpu;
+pub mod h264_dec;
 pub mod qp;
 pub mod slice_qp;
 #[cfg(feature = "soft")]

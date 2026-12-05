@@ -350,6 +350,9 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+`crates/media/src/h264_dec.rs`（H.264 解码状态机，Windows 硬件解码用）的解码流程改编自 cros-codecs 0.0.6 的
+`src/decoder/stateless/h264.rs`（Copyright 2023 The ChromiumOS Authors，BSD-3-Clause，原文见上）；解析器和 DPB 直接用它的 `codec::h264`。
+
 ## Chromium（Windows 硬件解码的 DXVA 数据结构）
 
 `crates/media/src/dxva_h264.rs`（Windows D3D11/DXVA 硬件 H.264 解码的数据层）改编自 Chromium（BSD-3-Clause，和 Apache-2.0 兼容）。
