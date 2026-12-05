@@ -156,34 +156,37 @@ impl Pty {
         {
             use nix::sys::signal::{killpg, Signal};
             use nix::unistd::Pid;
+            // 后台作业（`cmd &`）在 shell 的会话里，但不在前台进程组里（交互式 shell 给每个作业单开一个组），
+            // 光靠 killpg 够不到，要单独找出来杀掉。
+            // 必须在杀 shell 之前找：macOS 是顺着父子关系从 shell 往下找的，shell 一死，后台作业就被 launchd 收养
+            // （父进程号变成 1），再找就找不到了，作业漏杀（2026-12-05 Mac CI：`sleep 300 &` 杀完 3 秒后还活着）。
+            let sid = self.child.process_id().and_then(|p| i32::try_from(p).ok());
+            let jobs = sid.map_or_else(Vec::new, |sid| {
+                // Linux：按会话号找（shell 是会话首进程，会话号等于它的进程号）。
+                // macOS：`pgrep -s` 在 BSD 的进程表里认不到会话号（进程表只有指向内核会话结构的指针，
+                // 没有会话号字段），找不到后台作业；改成顺着父子关系从 shell 往下找。
+                if cfg!(target_os = "linux") {
+                    pgrep_session(sid)
+                } else {
+                    ps_descendants(sid)
+                }
+            });
             let groups = [
                 self.master.as_ref().and_then(|m| m.process_group_leader()),
-                self.child.process_id().and_then(|p| i32::try_from(p).ok()),
+                sid,
             ];
             for g in groups.into_iter().flatten().filter(|g| *g > 1) {
                 let _ = killpg(Pid::from_raw(g), Signal::SIGHUP);
                 let _ = killpg(Pid::from_raw(g), Signal::SIGKILL);
             }
-            // 后台作业（`cmd &`）在 shell 的会话里，但不在前台进程组里（交互式 shell 给每个作业单开一个组），
-            // 光靠 killpg 够不到，要单独找出来杀掉。
-            if let Some(sid) = self.child.process_id().and_then(|p| i32::try_from(p).ok()) {
-                // Linux：按会话号找（shell 是会话首进程，会话号等于它的进程号）。
-                // macOS：`pgrep -s` 在 BSD 的进程表里认不到会话号（进程表只有指向内核会话结构的指针，
-                // 没有会话号字段），找不到后台作业；改成顺着父子关系从 shell 往下找。
-                let jobs = if cfg!(target_os = "linux") {
-                    pgrep_session(sid)
-                } else {
-                    ps_descendants(sid)
-                };
-                let own = nix::unistd::getpgrp().as_raw();
-                for (pid, pgid) in jobs {
-                    // 作业自己的进程组一起杀（组里还有它的子进程）；绝不动我们自己的组。
-                    if pgid > 1 && pgid != own {
-                        let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
-                    }
-                    if pid > 1 {
-                        let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
-                    }
+            let own = nix::unistd::getpgrp().as_raw();
+            for (pid, pgid) in jobs {
+                // 作业自己的进程组一起杀（组里还有它的子进程）；绝不动我们自己的组。
+                if pgid > 1 && pgid != own {
+                    let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+                }
+                if pid > 1 {
+                    let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
                 }
             }
         }
