@@ -227,13 +227,28 @@ def main():
             f"  {100 * s['small_share']:7.0f}%  {100 * s['below_07']:9.1f}%  {100 * s['below_05']:9.1f}%  {s['path']}"
         )
     rest = summary[1:]
-    mean = lambda key: sum(s[key] for s in rest) / len(rest)  # noqa: E731
-    print(
-        f"  其余 {len(rest)} 份的均值：5-10KB 跨度 p90 {mean('p90_5_10'):.1f} ms，10-20KB {mean('p90_10_20'):.1f} ms，"
-        f"小帧占容量样本 {100 * mean('small_share'):.0f}%，估计低于 0.7 倍 {100 * mean('below_07'):.1f}%、"
-        f"低于 0.5 倍 {100 * mean('below_05'):.1f}%"
-    )
 
+    def mean_se(key):
+        """均值和标准误（样本标准差 ÷ √个数）；只有一份时标准误是 NaN。"""
+        values = [s[key] for s in rest]
+        mean = sum(values) / len(values)
+        if len(values) < 2:
+            return mean, float("nan")
+        var = sum((v - mean) ** 2 for v in values) / (len(values) - 1)
+        return mean, math.sqrt(var / len(values))
+
+    p5, _ = mean_se("p90_5_10")
+    p10, _ = mean_se("p90_10_20")
+    small, _ = mean_se("small_share")
+    b7, se7 = mean_se("below_07")
+    b5, se5 = mean_se("below_05")
+    print(
+        f"  其余 {len(rest)} 份的均值：5-10KB 跨度 p90 {p5:.1f} ms，10-20KB {p10:.1f} ms，小帧占容量样本 {100 * small:.0f}%"
+    )
+    print(
+        f"  估计低于 0.7 倍：均值 {100 * b7:.2f}% ± 标准误 {100 * se7:.2f}%（均值加两倍标准误 {100 * (b7 + 2 * se7):.2f}%）；"
+        f"低于 0.5 倍：{100 * b5:.2f}% ± {100 * se5:.2f}%（{100 * (b5 + 2 * se5):.2f}%）"
+    )
 
 if __name__ == "__main__":
     main()
