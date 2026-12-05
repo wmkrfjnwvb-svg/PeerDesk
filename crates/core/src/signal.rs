@@ -4,7 +4,7 @@
 //! 所以这个地址就是它在 NAT 上的映射），在两端之间交换地址，并为它们开一条中继通道备用。
 //! 设备的身份是它的证书指纹，由加密连接本身证明，消息里不需要再声明。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::paths::{Candidate, PathKind};
@@ -108,6 +108,10 @@ pub enum SignalMsg {
     NodeList {
         /// 节点。
         nodes: Vec<(SocketAddr, DeviceId, bool)>,
+        /// 服务器支持的可选功能（[`FEATURE_WATCH`] 等），追加在消息末尾：老服务器没有这个字节，
+        /// 读出来是 0；老客户端读完节点就停了，忽略它。客户端用 `Nodes` 问功能，因为它没有副作用
+        /// （体检 `Check` 会清掉服务器记的这台设备的 NAT 探测结果，被控端的打洞判断会被影响）。
+        features: u8,
     },
     /// 设备 → 服务器：网络体检，问服务器看到的本机地址。
     Check,
@@ -121,7 +125,26 @@ pub enum SignalMsg {
         /// 上一次体检以后，服务器在探测地址看到的本机地址。
         seen: Option<SocketAddr>,
     },
+    /// 客户端 → 服务器：订阅这些设备的在线状态，**整个替换**上一次订阅的集合（空表示取消订阅）。
+    /// 最多 [`MAX_WATCH`] 个；同一条连接上太频繁的订阅服务器会忽略。
+    /// 只能发给在 [`SignalMsg::NodeList`] 里声明了 [`FEATURE_WATCH`] 的服务器：老服务器认不出这条消息，
+    /// 会把整条信令连接关掉。
+    Watch {
+        /// 要关注的设备。
+        ids: Vec<DeviceId>,
+    },
+    /// 服务器 → 客户端：设备的在线状态。订阅后马上收到一条，带着订阅集合里每台设备的现状；
+    /// 之后只有状态变了的设备才会推送。
+    Presence {
+        /// （设备，是否在线）。
+        items: Vec<(DeviceId, bool)>,
+    },
 }
+
+/// 服务器支持在线状态订阅（[`SignalMsg::Watch`]）。
+pub const FEATURE_WATCH: u8 = 1;
+/// 一次订阅最多关注这么多台设备（防止拿订阅枚举设备）。
+pub const MAX_WATCH: usize = 256;
 
 fn put_addr(w: &mut Writer, addr: &SocketAddr) {
     match addr.ip() {
@@ -409,7 +432,9 @@ impl SignalMsg {
             | SignalMsg::Check
             | SignalMsg::Nodes
             | SignalMsg::NodeList { .. }
-            | SignalMsg::Checked { .. } => None,
+            | SignalMsg::Checked { .. }
+            | SignalMsg::Watch { .. }
+            | SignalMsg::Presence { .. } => None,
         }
     }
 
@@ -429,6 +454,8 @@ impl SignalMsg {
             SignalMsg::Nodes => "Nodes",
             SignalMsg::NodeList { .. } => "NodeList",
             SignalMsg::Checked { .. } => "Checked",
+            SignalMsg::Watch { .. } => "Watch",
+            SignalMsg::Presence { .. } => "Presence",
         }
     }
 
@@ -467,13 +494,14 @@ impl SignalMsg {
             SignalMsg::Nodes => {
                 w.u8(11);
             }
-            SignalMsg::NodeList { nodes } => {
+            SignalMsg::NodeList { nodes, features } => {
                 let n = nodes.len().min(MAX_NODES);
                 w.u8(12).u8(u8::try_from(n).unwrap_or(0));
                 for (addr, fp, paid) in nodes.iter().take(n) {
                     put_addr(&mut w, addr);
                     w.bytes(fp).u8(u8::from(*paid));
                 }
+                w.u8(*features);
             }
             SignalMsg::Peer {
                 device,
@@ -521,6 +549,20 @@ impl SignalMsg {
                 put_opt_addr(&mut w, probe.as_ref());
                 put_opt_addr(&mut w, seen.as_ref());
             }
+            SignalMsg::Watch { ids } => {
+                let n = ids.len().min(MAX_WATCH);
+                w.u8(13).u16(u16::try_from(n).unwrap_or(0));
+                for id in ids.iter().take(n) {
+                    w.bytes(id);
+                }
+            }
+            SignalMsg::Presence { items } => {
+                let n = items.len().min(MAX_WATCH);
+                w.u8(14).u16(u16::try_from(n).unwrap_or(0));
+                for (id, online) in items.iter().take(n) {
+                    w.bytes(id).u8(u8::from(*online));
+                }
+            }
             SignalMsg::ConnectCode {
                 code,
                 locals,
@@ -566,7 +608,10 @@ impl SignalMsg {
                     let fp = get_id(&mut r)?;
                     nodes.push((addr, fp, r.u8()? == 1));
                 }
-                SignalMsg::NodeList { nodes }
+                SignalMsg::NodeList {
+                    nodes,
+                    features: if r.remaining() > 0 { r.u8()? } else { 0 },
+                }
             }
             4 => SignalMsg::Peer {
                 device: get_id(&mut r)?,
@@ -591,6 +636,24 @@ impl SignalMsg {
                 probe: get_opt_addr(&mut r)?,
                 seen: get_opt_addr(&mut r)?,
             },
+            13 => {
+                let n = usize::from(r.u16()?);
+                if n > MAX_WATCH {
+                    return Err(Error::Inconsistent("订阅的设备太多"));
+                }
+                let ids = (0..n).map(|_| get_id(&mut r)).collect::<Result<_, _>>()?;
+                SignalMsg::Watch { ids }
+            }
+            14 => {
+                let n = usize::from(r.u16()?);
+                if n > MAX_WATCH {
+                    return Err(Error::Inconsistent("在线状态太多"));
+                }
+                let items = (0..n)
+                    .map(|_| Ok((get_id(&mut r)?, r.u8()? == 1)))
+                    .collect::<Result<_, Error>>()?;
+                SignalMsg::Presence { items }
+            }
             7 => SignalMsg::ConnectCode {
                 code: r.u32()?,
                 locals: get_addrs(&mut r)?,
@@ -641,6 +704,10 @@ pub struct Registry {
     devices: BTreeMap<DeviceId, Online>,
     codes: BTreeMap<DeviceId, u32>,
     owners: BTreeMap<u32, DeviceId>,
+    /// 每条连接订阅了哪些设备的在线状态。
+    watching: BTreeMap<u64, BTreeSet<DeviceId>>,
+    /// 反向索引：每台设备被哪些连接订阅了。设备上线、下线时只通知这些连接。
+    watchers: BTreeMap<DeviceId, BTreeSet<u64>>,
 }
 
 /// 一台在线设备。
@@ -680,6 +747,8 @@ pub struct Registered {
     pub code: u32,
     /// 这次登记新分配了设备码，码簿需要存盘。
     pub new_code: bool,
+    /// 设备刚才还不在线（这次是上线，要通知订阅者）。同一台设备换连接重新登记时为 `false`：状态没变。
+    pub came_online: bool,
 }
 
 impl Registry {
@@ -690,6 +759,8 @@ impl Registry {
             devices: BTreeMap::new(),
             codes: BTreeMap::new(),
             owners: BTreeMap::new(),
+            watching: BTreeMap::new(),
+            watchers: BTreeMap::new(),
         }
     }
 
@@ -760,14 +831,17 @@ impl Registry {
             .get(..locals.len().min(MAX_LOCALS))
             .unwrap_or_default()
             .to_vec();
-        self.devices.insert(
-            device,
-            Online {
-                conn,
-                observed,
-                locals,
-            },
-        );
+        let came_online = self
+            .devices
+            .insert(
+                device,
+                Online {
+                    conn,
+                    observed,
+                    locals,
+                },
+            )
+            .is_none();
         Some(Registered {
             reply: SignalMsg::Registered {
                 observed,
@@ -776,6 +850,7 @@ impl Registry {
             },
             code,
             new_code,
+            came_online,
         })
     }
 
@@ -791,9 +866,61 @@ impl Registry {
         self.owners.get(&code).copied()
     }
 
-    /// 一条连接断开：如果它是某台设备当前的登记连接，把设备标为离线。
-    pub fn disconnect(&mut self, conn: u64) {
-        self.devices.retain(|_, d| d.conn != conn);
+    /// 一条连接断开：如果它是某台设备当前的登记连接，把设备标为离线，并取消这条连接的订阅。
+    /// 返回因此下线的设备（要通知订阅者）。
+    pub fn disconnect(&mut self, conn: u64) -> Vec<DeviceId> {
+        let gone: Vec<DeviceId> = self
+            .devices
+            .iter()
+            .filter(|(_, d)| d.conn == conn)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &gone {
+            self.devices.remove(id);
+        }
+        self.unwatch(conn);
+        gone
+    }
+
+    /// 连接 `conn` 订阅这些设备（整个替换上一次的订阅，最多 [`MAX_WATCH`] 个，多的忽略），
+    /// 返回每台设备现在是否在线。
+    pub fn watch(&mut self, conn: u64, ids: &[DeviceId]) -> Vec<(DeviceId, bool)> {
+        self.unwatch(conn);
+        let set: BTreeSet<DeviceId> = ids.iter().copied().take(MAX_WATCH).collect();
+        for id in &set {
+            self.watchers.entry(*id).or_default().insert(conn);
+        }
+        let state = set.iter().map(|id| (*id, self.is_online(id))).collect();
+        if !set.is_empty() {
+            self.watching.insert(conn, set);
+        }
+        state
+    }
+
+    /// 取消一条连接的全部订阅。
+    pub fn unwatch(&mut self, conn: u64) {
+        for id in self.watching.remove(&conn).unwrap_or_default() {
+            if let Some(conns) = self.watchers.get_mut(&id) {
+                conns.remove(&conn);
+                if conns.is_empty() {
+                    self.watchers.remove(&id);
+                }
+            }
+        }
+    }
+
+    /// 订阅了这台设备的连接。
+    pub fn watchers_of(&self, device: &DeviceId) -> impl Iterator<Item = u64> + '_ {
+        self.watchers
+            .get(device)
+            .into_iter()
+            .flat_map(|conns| conns.iter().copied())
+    }
+
+    /// 订阅着的连接数（测试和状态页用）。
+    #[must_use]
+    pub fn watching(&self) -> usize {
+        self.watching.len()
     }
 
     /// 在线设备数。
@@ -937,11 +1064,19 @@ mod tests {
             SignalMsg::Nodes,
             SignalMsg::NodeList {
                 nodes: vec![(addr("203.0.113.1:4433"), [1; 32], true)],
+                features: FEATURE_WATCH,
             },
             SignalMsg::Checked {
                 observed: addr("203.0.113.9:4000"),
                 probe: Some(addr("203.0.113.1:3478")),
                 seen: None,
+            },
+            SignalMsg::Watch { ids: vec![] },
+            SignalMsg::Watch {
+                ids: vec![[1; 32], [2; 32]],
+            },
+            SignalMsg::Presence {
+                items: vec![([1; 32], true), ([2; 32], false)],
             },
             SignalMsg::Connect {
                 target: [1; 32],
@@ -1009,6 +1144,9 @@ mod tests {
                 "Nodes",
                 "NodeList",
                 "Checked",
+                "Watch",
+                "Watch",
+                "Presence",
                 "Connect",
                 "ConnectCode",
                 "Peer",
@@ -1168,6 +1306,7 @@ mod tests {
                 },
                 code: CODE_MIN + 5,
                 new_code: true,
+                came_online: true,
             })
         );
         assert_eq!(reg.online(), 1);
@@ -1255,6 +1394,118 @@ mod tests {
         assert_eq!(reg.online(), 1);
         reg.disconnect(11);
         assert_eq!(reg.online(), 0);
+    }
+
+    #[test]
+    fn node_list_without_features_is_an_old_server() {
+        // 老服务器的 NodeList 到节点为止，没有 features 字节：读出来是 0。
+        let old = SignalMsg::NodeList {
+            nodes: vec![(addr("203.0.113.1:4433"), [1; 32], true)],
+            features: 0,
+        };
+        let mut bytes = old.encode();
+        assert_eq!(bytes.pop(), Some(0), "新版本在末尾追加 features");
+        assert_eq!(SignalMsg::decode(&bytes).unwrap(), old);
+        // 声明了订阅功能的服务器
+        bytes.push(FEATURE_WATCH);
+        assert!(matches!(
+            SignalMsg::decode(&bytes).unwrap(),
+            SignalMsg::NodeList {
+                features: FEATURE_WATCH,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn watch_is_capped_on_both_ends() {
+        // 编码时多的截掉，解码时超过上限的整条拒绝
+        let many: Vec<DeviceId> = (0..=MAX_WATCH)
+            .map(|i| [u8::try_from(i % 256).unwrap(); 32])
+            .collect();
+        let bytes = SignalMsg::Watch { ids: many.clone() }.encode();
+        let SignalMsg::Watch { ids } = SignalMsg::decode(&bytes).unwrap() else {
+            panic!("不是 Watch")
+        };
+        assert_eq!(ids.len(), MAX_WATCH);
+        let items: Vec<(DeviceId, bool)> = many.iter().map(|id| (*id, true)).collect();
+        let bytes = SignalMsg::Presence { items }.encode();
+        let SignalMsg::Presence { items } = SignalMsg::decode(&bytes).unwrap() else {
+            panic!("不是 Presence")
+        };
+        assert_eq!(items.len(), MAX_WATCH);
+        for tag in [13u8, 14] {
+            let mut raw = vec![tag];
+            raw.extend_from_slice(&u16::try_from(MAX_WATCH + 1).unwrap().to_be_bytes());
+            raw.resize(3 + (MAX_WATCH + 1) * 33, 0);
+            assert!(SignalMsg::decode(&raw).is_err(), "{tag}");
+        }
+        // 截断的消息
+        assert!(SignalMsg::decode(&[13, 0, 1, 7]).is_err());
+        assert!(SignalMsg::decode(&[14, 0, 1, 7]).is_err());
+    }
+
+    #[test]
+    fn registry_pushes_only_to_the_watchers_of_a_device() {
+        let mut reg = Registry::new();
+        let mut next = || 5u32;
+        let (a, b, c) = ([1; 32], [2; 32], [3; 32]);
+        // 订阅时设备还不在线：现状是离线
+        assert_eq!(reg.watch(100, &[a, b]), vec![(a, false), (b, false)]);
+        assert_eq!(
+            reg.watch(101, &[b, c, c]),
+            vec![(b, false), (c, false)],
+            "重复的只算一个"
+        );
+        assert_eq!(reg.watching(), 2);
+
+        let up = reg
+            .register(1, a, addr("1.1.1.1:1"), &[], None, &mut next)
+            .unwrap();
+        assert!(up.came_online);
+        assert_eq!(reg.watchers_of(&a).collect::<Vec<_>>(), vec![100]);
+        assert_eq!(reg.watchers_of(&b).collect::<Vec<_>>(), vec![100, 101]);
+        assert_eq!(reg.watchers_of(&[9; 32]).count(), 0);
+
+        // 换连接重新登记：状态没变，不算上线
+        let again = reg
+            .register(2, a, addr("1.1.1.1:2"), &[], None, &mut next)
+            .unwrap();
+        assert!(!again.came_online);
+        assert!(reg.disconnect(1).is_empty(), "旧连接断开不影响新的登记");
+        assert!(reg.is_online(&a));
+
+        // 现在订阅，马上能看到在线
+        assert_eq!(reg.watch(102, &[a]), vec![(a, true)]);
+        assert_eq!(reg.disconnect(2), vec![a]);
+        assert!(!reg.is_online(&a));
+
+        // 整个替换：100 不再关注 b
+        assert_eq!(reg.watch(100, &[a]), vec![(a, false)]);
+        assert_eq!(reg.watchers_of(&b).collect::<Vec<_>>(), vec![101]);
+        // 订阅的连接断开：订阅清掉，反向索引也清掉
+        assert!(reg.disconnect(101).is_empty());
+        assert_eq!(reg.watchers_of(&b).count(), 0);
+        assert_eq!(reg.watchers_of(&c).count(), 0);
+        reg.unwatch(100);
+        reg.unwatch(102);
+        assert_eq!(reg.watching(), 0);
+        // 空集合等于取消订阅
+        assert!(reg.watch(103, &[]).is_empty());
+        assert_eq!(reg.watching(), 0);
+    }
+
+    #[test]
+    fn registry_ignores_ids_beyond_the_cap() {
+        let mut reg = Registry::new();
+        let ids: Vec<DeviceId> = (0..300u16)
+            .map(|i| {
+                let mut id = [0u8; 32];
+                id[..2].copy_from_slice(&i.to_be_bytes());
+                id
+            })
+            .collect();
+        assert_eq!(reg.watch(1, &ids).len(), MAX_WATCH);
     }
 
     #[test]

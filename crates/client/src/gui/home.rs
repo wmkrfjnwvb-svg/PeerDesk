@@ -171,10 +171,27 @@ impl LineAction {
     }
 }
 
+/// 设备簿里记着的“这台设备以前连上过、最后在线是什么时候”：服务器说对方不在线时，
+/// 用它给出比通用说法更具体的原因（见 [`super::presence::offline_note`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownDevice {
+    /// 最后一次看到它在线的时间（Unix 秒）；没看到过为 0。
+    pub last_seen: u64,
+    /// 现在的 Unix 秒。
+    pub now: u64,
+}
+
 /// 一次连接在主窗口里要不要说、怎么说。连上以后不说（远程窗口自己显示）；
 /// 用户自己断开的、正常结束的也不说；只有“正在连”“在重连”“没连上”要说。
+/// `known` 是设备簿里连上过的这台设备：服务器说它不在线时，原因里带上最后在线的时间
+/// （没连上过的设备码可能是输错的，说法保持原来的“不在线，或者设备码不对”）。
 #[must_use]
-pub fn connect_line(phase: &ViewPhase, target: &str, s: &Strings) -> Option<ConnectLine> {
+pub fn connect_line(
+    phase: &ViewPhase,
+    target: &str,
+    s: &Strings,
+    known: Option<KnownDevice>,
+) -> Option<ConnectLine> {
     match phase {
         ViewPhase::Connecting => Some(ConnectLine {
             text: s.connecting_to.replace("{target}", target),
@@ -190,26 +207,37 @@ pub fn connect_line(phase: &ViewPhase, target: &str, s: &Strings) -> Option<Conn
             signal: Signal::Relay,
             actions: vec![LineAction::Cancel],
         }),
-        ViewPhase::Ended { status, .. } if status.error => Some(ConnectLine {
-            text: format!(
-                "{}{}",
-                s.connect_failed.replace("{target}", target),
-                status.text
-            ),
-            fix: status.fix(s).unwrap_or_default().to_owned(),
-            details: status.details().to_owned(),
-            signal: Signal::Problem,
-            actions: status.failure.as_ref().map_or_else(
-                || vec![LineAction::Retry],
-                |f| {
-                    f.reason
-                        .actions()
-                        .iter()
-                        .map(|a| LineAction::of(*a))
-                        .collect()
-                },
-            ),
-        }),
+        ViewPhase::Ended { status, .. } if status.error => {
+            let offline = known.filter(|_| {
+                status
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.reason == peerdesk_net::reason::Reason::DeviceOffline)
+            });
+            let (text, fix) = match offline {
+                Some(k) => super::presence::offline_note(k.last_seen, k.now, s),
+                None => (
+                    status.text.clone(),
+                    status.fix(s).unwrap_or_default().to_owned(),
+                ),
+            };
+            Some(ConnectLine {
+                text: format!("{}{text}", s.connect_failed.replace("{target}", target)),
+                fix,
+                details: status.details().to_owned(),
+                signal: Signal::Problem,
+                actions: status.failure.as_ref().map_or_else(
+                    || vec![LineAction::Retry],
+                    |f| {
+                        f.reason
+                            .actions()
+                            .iter()
+                            .map(|a| LineAction::of(*a))
+                            .collect()
+                    },
+                ),
+            })
+        }
         ViewPhase::Connected { .. } | ViewPhase::Ended { .. } => None,
     }
 }
@@ -423,7 +451,7 @@ mod tests {
     #[test]
     fn connect_line_reports_progress_and_failures_only() {
         let s = &ZH;
-        let line = connect_line(&ViewPhase::Connecting, "731 054 268", s).unwrap();
+        let line = connect_line(&ViewPhase::Connecting, "731 054 268", s, None).unwrap();
         assert_eq!(line.text, "正在连接 731 054 268");
         assert_eq!(
             (line.signal, line.actions),
@@ -434,7 +462,7 @@ mod tests {
             why: "timed out".into(),
             reason: Reason::NetworkLost,
         };
-        let line = connect_line(&again, "办公室 PC", s).unwrap();
+        let line = connect_line(&again, "办公室 PC", s, None).unwrap();
         assert!(line.text.starts_with("办公室 PC：") && line.text.contains("2/3"));
         assert!(!line.text.contains("timed out"), "原文只在详情里");
         assert_eq!(line.details, "timed out");
@@ -448,7 +476,7 @@ mod tests {
             route: None,
             notice: None,
         };
-        let line = connect_line(&ended(Status::error("密码不对")), "731 054 268", s).unwrap();
+        let line = connect_line(&ended(Status::error("密码不对")), "731 054 268", s, None).unwrap();
         assert_eq!(line.text, "没连上 731 054 268：密码不对");
         assert_eq!(
             (line.signal, line.actions),
@@ -456,7 +484,13 @@ mod tests {
         );
         // 有结构化原因：原因、办法、详情和建议的按钮
         let unreachable = Failure::of_error(&NetError::Unreachable("超时：握手".into()));
-        let line = connect_line(&ended(Status::failed(unreachable, s)), "731 054 268", s).unwrap();
+        let line = connect_line(
+            &ended(Status::failed(unreachable, s)),
+            "731 054 268",
+            s,
+            None,
+        )
+        .unwrap();
         assert_eq!(line.text, "没连上 731 054 268：连不上服务器。");
         assert_eq!(
             line.fix,
@@ -468,7 +502,7 @@ mod tests {
             vec![LineAction::Retry, LineAction::ServerSettings]
         );
         let lost = Failure::of_error(&NetError::Timeout("握手"));
-        let line = connect_line(&ended(Status::failed(lost, &EN)), "x", &EN).unwrap();
+        let line = connect_line(&ended(Status::failed(lost, &EN)), "x", &EN, None).unwrap();
         assert_eq!(
             line.actions,
             vec![LineAction::Retry, LineAction::CopyDetails]
@@ -487,14 +521,55 @@ mod tests {
             [EN.cancel, EN.retry, EN.server_settings, EN.copy_details]
         );
         // 自己断开、正常结束、已经连上：主窗口不说
-        assert_eq!(connect_line(&ended(Status::info("已断开")), "x", s), None);
+        assert_eq!(
+            connect_line(&ended(Status::info("已断开")), "x", s, None),
+            None
+        );
         let connected = ViewPhase::Connected {
             peer: String::new(),
             remote: "127.0.0.1:1".parse().unwrap(),
             route: peerdesk_net::rendezvous::Path::Direct,
             detail: String::new(),
         };
-        assert_eq!(connect_line(&connected, "x", s), None);
+        assert_eq!(connect_line(&connected, "x", s, None), None);
+    }
+
+    /// 服务器说对方不在线：连上过的设备说最后在线的时间和办法；没连上过的保持原来的说法
+    /// （设备码可能是输错的）；别的失败原因不受影响。
+    #[test]
+    fn offline_target_names_the_last_seen_time() {
+        let s = &ZH;
+        let ended = |failure: Failure| ViewPhase::Ended {
+            status: Status::failed(failure, s),
+            summary: None,
+            route: None,
+            notice: None,
+        };
+        let offline = || Failure::of_error(&NetError::Connect("设备不在线".into()));
+        let known = Some(KnownDevice {
+            last_seen: 1000,
+            now: 1000 + 7300,
+        });
+        let line = connect_line(&ended(offline()), "办公室 PC", s, known).unwrap();
+        assert_eq!(
+            format!("{}{}", line.text, line.fix),
+            "没连上 办公室 PC：对方不在线（最后在线 2 小时前）。等对方开机、打开 PeerDesk 后再连。"
+        );
+        assert_eq!(line.actions, vec![LineAction::Retry], "原来的按钮不变");
+        assert!(line.details.contains("设备不在线"), "原文还在详情里");
+        let never = Some(KnownDevice {
+            last_seen: 0,
+            now: 5,
+        });
+        let line = connect_line(&ended(offline()), "x", s, never).unwrap();
+        assert!(line.text.ends_with("对方不在线。"), "{}", line.text);
+        // 没连上过：原来的通用说法
+        let line = connect_line(&ended(offline()), "x", s, None).unwrap();
+        assert!(line.text.contains("设备码不对"), "{}", line.text);
+        // 别的原因：不套用
+        let other = Failure::of_error(&NetError::Timeout("握手"));
+        let line = connect_line(&ended(other), "x", s, known).unwrap();
+        assert!(!line.text.contains("最后在线"), "{}", line.text);
     }
 
     #[test]

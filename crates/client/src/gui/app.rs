@@ -21,12 +21,14 @@ use super::background::{self, Background, Startup};
 use super::book::{Book, Device, Id, Row};
 use super::form::{parse_pin, parse_port, ConnectForm, Target, DEFAULT_PORT};
 use super::home::{
-    ago, book_error, connect_line, host_badge, nat_hint, os_name, server_badge, unix_now, Editing,
-    HostBadge, LineAction, Tab,
+    ago, book_error, connect_line, host_badge, nat_hint, server_badge, unix_now, Editing,
+    HostBadge, KnownDevice, LineAction, Tab,
 };
 use super::i18n::{effective_lang, save_lang, strings, Lang, Strings};
 use super::netinfo::lan_addresses;
-use super::session::{start_host, start_view, HostConfig, HostEvent, HostHandle, Repaint};
+use super::session::{
+    start_host, start_view, start_watch, HostConfig, HostEvent, HostHandle, Repaint,
+};
 use super::settings::ServerSettings;
 use super::state::{HostPhase, Status};
 use super::stats::short_fingerprint;
@@ -206,6 +208,14 @@ struct App {
     vault: Option<Result<crate::vault::Vault, crate::vault::VaultError>>,
     /// 设备簿：连接过的设备和分组。
     book: Book,
+    /// 设备的在线状态（订阅收到的现状，见 `presence.rs`）。
+    presence: super::presence::Board,
+    /// 在线状态订阅线程，和它订阅的服务器、关注的设备。
+    watcher: Option<(
+        super::session::WatchHandle,
+        peerdesk_net::rendezvous::Server,
+    )>,
+    watched: Vec<peerdesk_core::signal::DeviceId>,
     /// 设备列表现在看哪一栏。
     tab: Tab,
     /// 正在就地编辑的东西、输入框里的字、要不要把光标放进去。
@@ -356,6 +366,9 @@ impl App {
         Self {
             s,
             book: Book::load(&data_dir, unix_now()),
+            presence: super::presence::Board::new(),
+            watcher: None,
+            watched: Vec::new(),
             tab: match std::env::var(TAB_ENV).as_deref() {
                 Ok("favorites") => Tab::Favorites,
                 Ok("groups") => Tab::Groups,
@@ -533,6 +546,57 @@ impl App {
                 self.status = Status::error(e);
             }
         }
+    }
+
+    /// 在线状态：服务器或者要关注的设备变了就换订阅，取走订阅的事件，把“最后在线”存进设备簿。
+    /// 订阅有自己的连接，不管被控端开没开（见 `session::start_watch`）。
+    fn poll_presence(&mut self, ctx: &egui::Context) {
+        let now = unix_now();
+        // 自测（CI 截图）不连服务器
+        if !self.selftest {
+            match self.server.server(self.s) {
+                Err(why) => {
+                    self.watcher = None;
+                    self.presence.set_no_server(Some(why));
+                }
+                Ok(server) => {
+                    if self.watcher.as_ref().is_none_or(|(_, on)| *on != server) {
+                        self.presence.set_no_server(None);
+                        self.presence.restart();
+                        let handle =
+                            start_watch(self.data_dir.clone(), server, Arc::clone(&self.repaint));
+                        // 换了服务器：要关注的设备要重新发给新的订阅
+                        self.watched.clear();
+                        self.watcher = Some((handle, server));
+                    }
+                }
+            }
+        }
+        let wanted = self.book.watch_list();
+        if wanted != self.watched {
+            if let Some((handle, _)) = &self.watcher {
+                handle.set(&wanted);
+            }
+            self.presence.set_watched(&wanted);
+            self.watched = wanted;
+        }
+        let events = self
+            .watcher
+            .as_ref()
+            .map(|(handle, _)| handle.poll())
+            .unwrap_or_default();
+        let mut seen = Vec::new();
+        for event in events {
+            seen.extend(self.presence.apply(event, now));
+        }
+        seen.extend(self.presence.tick(now));
+        for (id, at) in seen {
+            if let Err(e) = self.book.set_last_seen(&id, at) {
+                self.book_error = Some(book_error(&e, self.s));
+            }
+        }
+        // 设备一直在线时每隔一阵把“最后在线”往后推，界面空闲时也要醒来
+        ctx.request_repaint_after(Duration::from_secs(60));
     }
 
     fn poll_host(&mut self) {
@@ -984,7 +1048,16 @@ impl App {
         // 最近发起的那一次连接
         let Some((index, line)) = self.views.iter().enumerate().rev().find_map(|(i, v)| {
             let target = v.0.title().trim_start_matches(TITLE_PREFIX);
-            connect_line(v.0.phase(), target, s).map(|line| (i, line))
+            // 以前连上过的设备：服务器说它不在线时，说明里带上最后在线的时间
+            let known =
+                v.1.as_ref()
+                    .and_then(|r| self.book.device_at(&r.addr))
+                    .filter(|d| d.via_server() && d.presence_id().is_some())
+                    .map(|d| KnownDevice {
+                        last_seen: d.last_seen,
+                        now: unix_now(),
+                    });
+            connect_line(v.0.phase(), target, s, known).map(|line| (i, line))
         }) else {
             return;
         };
@@ -1365,17 +1438,23 @@ impl App {
                 title
             };
             let name = egui::Label::new(text(name, font::BODY, Weight::Medium)).truncate();
-            let os = os_name(device.os);
-            if os.is_empty() {
-                // 只有一行字：直接放，和图标竖直居中
-                cell.add(name);
-            } else {
-                cell.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.add(name);
-                    let _ = muted(ui, p, os);
+            // 名字下面一行：在线状态（圆点加文字，不只靠颜色；原来这里写系统名，图标已经表示了）
+            let status = self.presence.status(device);
+            let label = status.text(unix_now(), s);
+            cell.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add(name);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S6;
+                    let _ = dot(ui, p, status.signal());
+                    let line = ui.add(
+                        egui::Label::new(text(&label, font::SMALL, Weight::Regular).color(p.muted))
+                            .truncate(),
+                    );
+                    // 状态未知的原因可能比这一行长，停在上面能看全
+                    let _ = line.on_hover_text(&label);
                 });
-            }
+            });
         }
         // 设备码、上次连接
         let (code, _) = device.code();
@@ -1592,8 +1671,8 @@ impl App {
             });
         }
         let rows: Vec<Row> = match self.tab {
-            Tab::Recent => device_rows(&self.book.recent(RECENT_SHOWN)),
-            Tab::Favorites => device_rows(&self.book.favorites()),
+            Tab::Recent => device_rows(&self.presence.online_first(self.book.recent(RECENT_SHOWN))),
+            Tab::Favorites => device_rows(&self.presence.online_first(self.book.favorites())),
             Tab::Groups => self.book.tree(),
             Tab::Network => Vec::new(),
         };
@@ -2277,6 +2356,7 @@ impl eframe::App for App {
             self.start_hosting();
         }
         self.poll_host();
+        self.poll_presence(ctx);
 
         let p = Palette::of(ctx);
         egui::SidePanel::left("nav")
@@ -2361,7 +2441,7 @@ impl eframe::App for App {
             // 那时名字还没到，记录里一直没有电脑名；密码输错的连接也被记了进去
             if outcome.established {
                 if let Some(r) = remember.take() {
-                    remembered.push((r, outcome.peer.0, outcome.peer.1));
+                    remembered.push((r, outcome.peer.0, outcome.peer.1, outcome.peer_id));
                 }
             }
             outcome.open
@@ -2395,8 +2475,12 @@ impl eframe::App for App {
             })
             .collect();
         self.terminal.show(ctx, &remotes);
-        for (r, os, name) in remembered {
+        for (r, os, name, peer_id) in remembered {
             if let Err(e) = self.book.remember(&r.addr, &r.pin, os, &name, unix_now()) {
+                self.status = Status::error(book_error(&e, s));
+            }
+            // 记下它的指纹：在线状态按指纹向服务器订阅（设备码连接的设备，设备簿里原来没有指纹）
+            if let Err(e) = self.book.learn_fingerprint(&r.addr, &peer_id) {
                 self.status = Status::error(book_error(&e, s));
             }
             // 记住密码：加密保存；没勾时删掉以前保存的

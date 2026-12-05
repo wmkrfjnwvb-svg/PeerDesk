@@ -69,6 +69,7 @@ mod tls_verifier;
 mod view_record;
 #[cfg(feature = "media")]
 pub mod viewer;
+pub mod watch;
 
 pub use error::NetError;
 pub use identity::{Fingerprint, Identity};

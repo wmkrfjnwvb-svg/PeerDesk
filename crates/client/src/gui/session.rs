@@ -130,6 +130,86 @@ async fn close_nodes(nodes: &[Arc<Node>]) {
     .await;
 }
 
+// ---------------------------------------------------------------- 在线状态订阅
+
+/// 在线状态订阅线程的句柄。丢弃时停止。
+///
+/// 订阅有自己的一条信令连接，不借被控端的登记连接：关掉“允许别人连接”或者缺权限时，
+/// 被控端没有登记，设备列表照样要显示别的设备在不在线（见 `peerdesk_net::watch`）。
+#[derive(Debug)]
+pub struct WatchHandle {
+    events: Receiver<peerdesk_net::watch::WatchEvent>,
+    ids: watch::Sender<Vec<peerdesk_core::signal::DeviceId>>,
+    stop: watch::Sender<bool>,
+}
+
+impl WatchHandle {
+    /// 取走到目前为止的事件。
+    pub fn poll(&self) -> Vec<peerdesk_net::watch::WatchEvent> {
+        self.events.try_iter().collect()
+    }
+
+    /// 换要关注的设备（整个替换，内容没变时什么都不发）。
+    pub fn set(&self, ids: &[peerdesk_core::signal::DeviceId]) {
+        self.ids.send_if_modified(|current| {
+            let changed = current.as_slice() != ids;
+            if changed {
+                ids.clone_into(current);
+            }
+            changed
+        });
+    }
+}
+
+impl Drop for WatchHandle {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+/// 开始订阅 `server` 上设备的在线状态。线程自己起不来（身份文件读不了、端口绑不上）时，
+/// 发一个 [`peerdesk_net::watch::WatchEvent::Lost`] 说明原因。
+pub fn start_watch(data_dir: PathBuf, server: Server, repaint: Repaint) -> WatchHandle {
+    let (tx, events) = mpsc::channel();
+    let (ids, ids_rx) = watch::channel(Vec::new());
+    let (stop, stop_rx) = watch::channel(false);
+    let emitter = Emitter { tx, repaint };
+    let task = watch_main(data_dir, server, ids_rx, stop_rx, emitter.clone());
+    spawn("peerdesk-watch", emitter, task, |r| match r {
+        // 正常结束是句柄被丢弃，界面已经不看事件了。
+        Ok(()) => peerdesk_net::watch::WatchEvent::Lost(String::new()),
+        Err(e) => peerdesk_net::watch::WatchEvent::Lost(e.to_string()),
+    });
+    WatchHandle { events, ids, stop }
+}
+
+async fn watch_main(
+    data_dir: PathBuf,
+    server: Server,
+    mut ids: watch::Receiver<Vec<peerdesk_core::signal::DeviceId>>,
+    mut stop: watch::Receiver<bool>,
+    ev: Emitter<peerdesk_net::watch::WatchEvent>,
+) -> Result<(), NetError> {
+    let identity = Identity::load_or_create(&data_dir)?;
+    let bind = if server.addr.is_ipv6() {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    };
+    let node = Arc::new(Node::bind(bind, &identity, &Policy::recommended())?);
+    let watcher = peerdesk_net::watch::start(Arc::clone(&node), server, move |e| ev.send(e));
+    loop {
+        watcher.set(&ids.borrow_and_update());
+        tokio::select! {
+            () = stopped(&mut stop) => break,
+            changed = ids.changed() => if changed.is_err() { break },
+        }
+    }
+    drop(watcher);
+    close_nodes(&[node]).await;
+    Ok(())
+}
+
 // ---------------------------------------------------------------- 被控端
 
 /// 被控端的设置。

@@ -9,7 +9,9 @@
 //! - 删除留下墓碑（id 和删除时间），否则另一台设备同步时会把删掉的东西又带回来。
 //!
 //! 文件每行一条，制表符分隔，第一个字段是记录种类：
-//! - `D id 地址 指纹 系统 电脑名 别名 收藏 分组 上次连接 修改时间`
+//! - `D id 地址 指纹 系统 电脑名 别名 收藏 分组 上次连接 修改时间 见过的指纹 最后在线`
+//!   （后两列是在线状态用的，老版本读不到、也不会丢掉：它们按列取值，多出来的列忽略。老版本保存时会丢掉这两列，
+//!   下一次连接、订阅又会补上）
 //! - `G id 上级分组 名称 折叠 修改时间`
 //! - `X id 删除时间`
 //!
@@ -18,6 +20,7 @@
 use std::path::{Path, PathBuf};
 
 use peerdesk_core::proto::PeerOs;
+use peerdesk_core::signal::MAX_WATCH;
 
 use super::recent::{os_from_key, os_key, RecentStore};
 
@@ -81,9 +84,29 @@ pub struct Device {
     pub last_used: u64,
     /// 这条记录上次修改的时间（Unix 秒）。
     pub modified: u64,
+    /// 连上这台设备时看到的它的指纹（十六进制）；在线状态按它向服务器订阅。
+    /// 和 `pin` 不同：`pin` 是用户要求核对的，这个只是记下来，不用来核对身份。
+    pub fingerprint: String,
+    /// 最后一次看到它在线的时间（Unix 秒）；没看到过为 0。只是这台电脑上的显示状态，
+    /// 改它不算修改记录（不动 `modified`），也不参与以后的同步。
+    pub last_seen: u64,
 }
 
 impl Device {
+    /// 在线状态用的设备指纹：连上时记下的，没有就用用户填的 `pin`；都没有或者不是 64 位十六进制时为 `None`。
+    #[must_use]
+    pub fn presence_id(&self) -> Option<peerdesk_core::signal::DeviceId> {
+        [&self.fingerprint, &self.pin]
+            .into_iter()
+            .find_map(|text| parse_device_id(text))
+    }
+
+    /// 服务器知道这台设备吗：只有设备码连接的设备才登记在服务器上；`IP:端口` 直连的不经过服务器。
+    #[must_use]
+    pub fn via_server(&self) -> bool {
+        self.code().1
+    }
+
     /// 设备码按“三位一组”显示，地址原样显示；以及是不是设备码。
     #[must_use]
     pub fn code(&self) -> (String, bool) {
@@ -170,6 +193,20 @@ pub enum Row {
     },
 }
 
+/// 64 位十六进制的设备指纹。
+#[must_use]
+pub fn parse_device_id(text: &str) -> Option<peerdesk_core::signal::DeviceId> {
+    let text = text.trim();
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    let mut id = [0u8; 32];
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(id)
+}
+
 /// 写进文件前去掉会破坏格式的字符（制表符、换行）。
 fn clean(s: &str) -> String {
     s.chars()
@@ -235,6 +272,8 @@ impl Book {
                 group: None,
                 last_used: now.saturating_sub(age).max(1),
                 modified: now,
+                fingerprint: String::new(),
+                last_seen: 0,
             });
         }
     }
@@ -271,6 +310,8 @@ impl Book {
                         group: Id::parse(get(8)),
                         last_used: number(9),
                         modified: number(10),
+                        fingerprint: get(11).to_owned(),
+                        last_seen: number(12),
                     });
                 }
                 ("G", Some(id)) if !get(3).is_empty() && fresh => self.groups.push(Group {
@@ -516,6 +557,8 @@ impl Book {
                     group: None,
                     last_used: 0,
                     modified: now,
+                    fingerprint: String::new(),
+                    last_seen: 0,
                 });
                 id
             }
@@ -532,6 +575,61 @@ impl Book {
         d.modified = now;
         self.save()?;
         Ok(id)
+    }
+
+    /// 记下连上的这台设备的指纹（在线状态按它订阅）。设备簿里没有这个地址或者指纹没变时什么都不做，
+    /// 不算修改记录。返回指纹是否有变化。
+    pub fn learn_fingerprint(&mut self, addr: &str, fingerprint: &str) -> Result<bool, BookError> {
+        let fingerprint = fingerprint.trim().to_ascii_lowercase();
+        if parse_device_id(&fingerprint).is_none() {
+            return Ok(false);
+        }
+        let Some(d) = self.devices.iter_mut().find(|d| d.addr == addr.trim()) else {
+            return Ok(false);
+        };
+        if d.fingerprint == fingerprint {
+            return Ok(false);
+        }
+        d.fingerprint = fingerprint;
+        self.save()?;
+        Ok(true)
+    }
+
+    /// 记下看到某台设备在线的时间（`at` 比原来的新才记）。返回有没有变化；有变化时保存。
+    pub fn set_last_seen(
+        &mut self,
+        device: &peerdesk_core::signal::DeviceId,
+        at: u64,
+    ) -> Result<bool, BookError> {
+        let mut changed = false;
+        for d in &mut self.devices {
+            if d.presence_id().as_ref() == Some(device) && at > d.last_seen {
+                d.last_seen = at;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
+    /// 要向服务器订阅在线状态的设备：经服务器连接、知道指纹的，最近用过的排在前面，最多 [`MAX_WATCH`] 个。
+    #[must_use]
+    pub fn watch_list(&self) -> Vec<peerdesk_core::signal::DeviceId> {
+        let mut list: Vec<&Device> = self
+            .devices
+            .iter()
+            .filter(|d| d.via_server() && d.presence_id().is_some())
+            .collect();
+        list.sort_by(|a, b| b.last_used.cmp(&a.last_used).then(a.addr.cmp(&b.addr)));
+        let mut ids: Vec<peerdesk_core::signal::DeviceId> = Vec::new();
+        for id in list.iter().filter_map(|d| d.presence_id()) {
+            if !ids.contains(&id) && ids.len() < MAX_WATCH {
+                ids.push(id);
+            }
+        }
+        ids
     }
 
     /// 删掉一台设备（留下墓碑）。
@@ -682,7 +780,7 @@ impl Book {
         }
         for d in &self.devices {
             out.push_str(&format!(
-                "D\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "D\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 d.id.text(),
                 d.addr,
                 field(&d.pin),
@@ -692,7 +790,9 @@ impl Book {
                 flag(d.favorite),
                 link(d.group),
                 d.last_used,
-                d.modified
+                d.modified,
+                field(&d.fingerprint),
+                d.last_seen
             ));
         }
         for (id, at) in &self.removed {
@@ -1091,6 +1191,109 @@ mod tests {
             book.add_group(None, "公司", 1),
             Err(BookError::Io(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const ID_A: &str = "aa00000000000000000000000000000000000000000000000000000000000001";
+    const ID_B: &str = "bb00000000000000000000000000000000000000000000000000000000000002";
+
+    #[test]
+    fn presence_fields_are_stored_and_survive_a_reload() {
+        let dir = dir("presence");
+        let mut book = Book::load(&dir, 0);
+        let id = book
+            .remember("123456789", "", PeerOs::Linux, "家里", 10)
+            .unwrap();
+        assert_eq!(
+            book.device(id).unwrap().presence_id(),
+            None,
+            "没连上过：还不知道指纹"
+        );
+        // 连上之后记下指纹：大写和空格都规范掉；不合法的不记
+        assert!(book
+            .learn_fingerprint("123456789", &format!(" {} ", ID_A.to_uppercase()))
+            .unwrap());
+        assert!(
+            !book.learn_fingerprint("123456789", ID_A).unwrap(),
+            "没变不重复存"
+        );
+        assert!(!book.learn_fingerprint("123456789", "abc").unwrap());
+        assert!(
+            !book.learn_fingerprint("999999999", ID_A).unwrap(),
+            "没有这个地址"
+        );
+        let a = parse_device_id(ID_A).unwrap();
+        assert_eq!(book.device(id).unwrap().presence_id(), Some(a));
+        assert_eq!(
+            book.device(id).unwrap().modified,
+            10,
+            "指纹和最后在线不算修改记录"
+        );
+        // 最后在线只往后走
+        assert!(book.set_last_seen(&a, 500).unwrap());
+        assert!(!book.set_last_seen(&a, 400).unwrap());
+        assert!(!book.set_last_seen(&[9; 32], 900).unwrap());
+        assert_eq!(book.device(id).unwrap().modified, 10);
+        let book = Book::load(&dir, 0);
+        let d = book.device(id).unwrap();
+        assert_eq!((d.fingerprint.as_str(), d.last_seen), (ID_A, 500));
+        // 老版本只认前 11 列：多出来的两列不影响它读；老文件（没有这两列）读出来是空和 0
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        let line = text.lines().find(|l| l.starts_with("D\t")).unwrap();
+        assert_eq!(line.split('\t').count(), 13);
+        std::fs::write(
+            dir.join(FILE),
+            "D\t0000000000000001\t222222222\t-\t-\t-\t-\t0\t-\t5\t6\n",
+        )
+        .unwrap();
+        let old = Book::load(&dir, 0);
+        let d = old.device(Id(1)).unwrap();
+        assert_eq!((d.fingerprint.as_str(), d.last_seen), ("", 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_list_has_only_server_devices_with_known_ids_most_recent_first() {
+        let dir = dir("watch-list");
+        let mut book = Book::load(&dir, 0);
+        book.remember("111111111", "", PeerOs::Unknown, "", 10)
+            .unwrap();
+        book.remember("222222222", ID_B, PeerOs::Unknown, "", 20)
+            .unwrap();
+        book.remember("192.168.1.5:4433", ID_B, PeerOs::Unknown, "", 30)
+            .unwrap();
+        book.remember("333333333", "", PeerOs::Unknown, "", 40)
+            .unwrap();
+        book.learn_fingerprint("111111111", ID_A).unwrap();
+        // 222222222 用的是用户填的 pin；192.168… 是直连地址不订阅；333333333 没有指纹
+        let (a, b) = (
+            parse_device_id(ID_A).unwrap(),
+            parse_device_id(ID_B).unwrap(),
+        );
+        assert_eq!(book.watch_list(), vec![b, a]);
+        // 同一台设备存了两次（换了设备码的写法）只订阅一次
+        book.remember("444444444", ID_B, PeerOs::Unknown, "", 50)
+            .unwrap();
+        assert_eq!(book.watch_list(), vec![b, a]);
+        // 上限
+        for i in 0..300u32 {
+            let addr = format!("{}", 500_000_000 + i);
+            book.remember(
+                &addr,
+                &format!("{i:064x}"),
+                PeerOs::Unknown,
+                "",
+                100 + u64::from(i),
+            )
+            .unwrap();
+        }
+        assert_eq!(book.watch_list().len(), MAX_WATCH);
+        assert!(!book
+            .devices()
+            .iter()
+            .find(|d| d.addr == "192.168.1.5:4433")
+            .unwrap()
+            .via_server());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

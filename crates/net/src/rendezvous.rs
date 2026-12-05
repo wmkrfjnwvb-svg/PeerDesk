@@ -535,7 +535,7 @@ pub async fn fetch_nodes(node: &Node, server: &Server) -> Result<Vec<Server>, Ne
     write_signal(&mut send, &SignalMsg::Nodes).await?;
     let reply = read_signal(&mut recv).await?;
     link.close("done");
-    let SignalMsg::NodeList { nodes } = reply else {
+    let SignalMsg::NodeList { nodes, .. } = reply else {
         return Err(NetError::Protocol("服务器的节点列表应答不对"));
     };
     Ok(nodes
@@ -609,6 +609,8 @@ async fn dial_on(
         | SignalMsg::Registered { .. }
         | SignalMsg::Connect { .. }
         | SignalMsg::ConnectCode { .. }
+        | SignalMsg::Watch { .. }
+        | SignalMsg::Presence { .. }
         | SignalMsg::Incoming { .. } => return Err(NetError::Protocol("服务器的应答不是地址")),
     };
     timing.lookup = asked.elapsed();

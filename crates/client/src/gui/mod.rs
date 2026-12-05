@@ -20,6 +20,7 @@ pub mod input;
 pub mod keys;
 pub mod netinfo;
 pub mod password;
+pub mod presence;
 pub mod reasons;
 pub mod recent;
 pub mod session;

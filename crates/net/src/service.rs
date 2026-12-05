@@ -12,7 +12,9 @@ use peerdesk_core::paths::Candidate;
 use peerdesk_core::relay::{
     unwrap, FreePolicy, Record, Relay, SessionId, Ticket, Usage, TICKET_LEN, TICKET_MAGIC,
 };
-use peerdesk_core::signal::{format_code, parse_observe, Caller, DeviceId, Registry, SignalMsg};
+use peerdesk_core::signal::{
+    format_code, parse_observe, Caller, DeviceId, Registry, SignalMsg, FEATURE_WATCH,
+};
 use peerdesk_core::Time;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -272,6 +274,12 @@ struct SignalState {
     crash_seen: Mutex<BTreeMap<[u8; 32], Instant>>,
 }
 
+/// 同一条连接上，两次订阅在线状态至少隔这么久；更频繁的订阅被忽略（不回应）。
+/// 正常的客户端只在设备列表变了时才重发订阅，一秒一次绰绰有余；这个限制防的是拿订阅反复探测。
+pub const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// 订阅者的发件箱容量。在线状态的推送只在状态变化时才有，攒到这么多还没发出去说明对方根本不读，
+/// 之后的推送直接丢（`try_send`），不能让一个读得慢的订阅者拖住别的设备的登记。
+const WATCH_OUTBOX: usize = 1024;
 /// 同一台设备两次崩溃报告至少隔这么久。
 const CRASH_INTERVAL: Duration = Duration::from_secs(60);
 /// 服务器最多保存这么多份崩溃报告（每份不超过 260 KB，总共约 500 MB）。
@@ -559,6 +567,32 @@ async fn introduce(
     write_signal(send, &intro.to_controller).await
 }
 
+/// 把设备的上线、下线推给订阅了它的连接。在持有登记表的锁时调用：同一台设备的两次变化
+/// 按它们在登记表里发生的先后顺序进入发件箱，订阅者不会先收到“上线”再收到更早的“下线”。
+/// 发件箱满了的订阅者（不读消息）直接跳过，不能阻塞登记。
+fn push_presence(
+    registry: &Registry,
+    outboxes: &Mutex<BTreeMap<u64, mpsc::Sender<SignalMsg>>>,
+    changes: &[(DeviceId, bool)],
+) {
+    let boxes = lock(outboxes);
+    for (device, online) in changes {
+        for watcher in registry.watchers_of(device) {
+            if let Some(tx) = boxes.get(&watcher) {
+                let msg = SignalMsg::Presence {
+                    items: vec![(*device, *online)],
+                };
+                if tx.try_send(msg).is_err() {
+                    crate::note!(
+                        warn,
+                        "订阅者 {watcher} 的发件箱满了或已关闭，丢掉一条在线状态"
+                    );
+                }
+            }
+        }
+    }
+}
+
 async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetError> {
     let conn = state.next_conn.fetch_add(1, Ordering::Relaxed);
     let (mut send, mut recv) = link.accept_stream().await?;
@@ -575,15 +609,26 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
             return Err(NetError::Protocol("信令端口只接受信令流和崩溃报告"));
         }
     }
-    let (tx, mut outbox) = mpsc::channel::<SignalMsg>(16);
+    let (tx, mut outbox) = mpsc::channel::<SignalMsg>(WATCH_OUTBOX);
     let mut probed = false;
+    let mut last_watch: Option<Instant> = None;
+    // 读消息放在单独的任务里：在 select! 里直接读，别的分支抢先时读到一半的消息会丢，
+    // 订阅 256 台设备的 `Watch`（约 8 KB，要分好几个包到达）正好会碰上。
+    let (msg_tx, mut messages) = mpsc::channel::<SignalMsg>(4);
+    let reader = tokio::spawn(async move {
+        while let Ok(msg) = read_signal(&mut recv).await {
+            if msg_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
     let result = loop {
         tokio::select! {
             Some(msg) = outbox.recv() => {
                 if let Err(e) = write_signal(&mut send, &msg).await { break Err(e); }
             }
-            msg = read_signal(&mut recv) => match msg {
-                Err(_) => break Ok(()),
+            msg = messages.recv() => match msg.ok_or(()) {
+                Err(()) => break Ok(()),
                 Ok(SignalMsg::Register { locals }) => {
                     let device = *link.peer_fingerprint();
                     let mut k = 0u32;
@@ -611,6 +656,10 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
                         link.remote_addr(),
                     );
                     lock(&state.outboxes).insert(conn, tx.clone());
+                    if done.came_online {
+                        let registry = lock(&state.registry);
+                        push_presence(&registry, &state.outboxes, &[(device, true)]);
+                    }
                     if let Err(e) = write_signal(&mut send, &done.reply).await { break Err(e); }
                 }
                 Ok(SignalMsg::Check) => {
@@ -630,7 +679,7 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
                     if let Err(e) = introduce(&state, &link, Some(target), locals, account, &mut probed, &mut send).await { break Err(e); }
                 }
                 Ok(SignalMsg::Nodes) => {
-                    let list = SignalMsg::NodeList { nodes: state.directory.nodes() };
+                    let list = SignalMsg::NodeList { nodes: state.directory.nodes(), features: FEATURE_WATCH };
                     if let Err(e) = write_signal(&mut send, &list).await { break Err(e); }
                 }
                 Ok(SignalMsg::ConnectCode { code, locals, account }) => {
@@ -640,6 +689,18 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
                     }
                     if let Err(e) = introduce(&state, &link, target, locals, account, &mut probed, &mut send).await { break Err(e); }
                 }
+                Ok(SignalMsg::Watch { ids }) => {
+                    // 太频繁的订阅直接忽略（不回应，也不断开）：正常客户端自己限了频。
+                    let now = Instant::now();
+                    if last_watch.is_some_and(|t| now.duration_since(t) < WATCH_INTERVAL) {
+                        crate::note!(debug, "忽略太频繁的订阅：{}", link.remote_addr());
+                        continue;
+                    }
+                    last_watch = Some(now);
+                    let items = lock(&state.registry).watch(conn, &ids);
+                    lock(&state.outboxes).insert(conn, tx.clone());
+                    if let Err(e) = write_signal(&mut send, &SignalMsg::Presence { items }).await { break Err(e); }
+                }
                 Ok(
                     SignalMsg::Registered { .. }
                     | SignalMsg::NodeList { .. }
@@ -647,12 +708,22 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
                     | SignalMsg::Probe { .. }
                     | SignalMsg::Peer { .. }
                     | SignalMsg::Incoming { .. }
+                    | SignalMsg::Presence { .. }
                     | SignalMsg::NotFound,
                 ) => break Err(NetError::Protocol("设备不该发这种信令")),
             },
         }
     };
-    lock(&state.registry).disconnect(conn);
+    reader.abort();
+    {
+        let mut registry = lock(&state.registry);
+        let gone: Vec<(DeviceId, bool)> = registry
+            .disconnect(conn)
+            .into_iter()
+            .map(|id| (id, false))
+            .collect();
+        push_presence(&registry, &state.outboxes, &gone);
+    }
     lock(&state.outboxes).remove(&conn);
     link.close("bye");
     result
@@ -725,6 +796,12 @@ impl SignalService {
     #[must_use]
     pub fn online(&self) -> usize {
         lock(&self.state.registry).online()
+    }
+
+    /// 正在订阅在线状态的连接数。
+    #[must_use]
+    pub fn watching(&self) -> usize {
+        lock(&self.state.registry).watching()
     }
 }
 
