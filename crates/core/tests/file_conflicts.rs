@@ -1042,3 +1042,43 @@ fn skipped_report_comes_before_the_offer() {
     let mut s = FileSender::with_peer(vec![meta("a", b"")], true).unwrap();
     assert!(s.on_msg(&msg, &mut dst).is_err());
 }
+
+#[test]
+fn cancel_waits_only_for_results_of_files_that_were_fully_sent() {
+    // 取消时：已发完的 1.bin 的结果还没回来 -> 要等；正在发的 2.bin 不算；结果到了就不用等了
+    let big: Vec<u8> = (0..=255u8).cycle().take(200_000).collect();
+    let mut p = pair(
+        &[("1.bin", b"small"), ("2.bin", &big)],
+        ConflictMode::AskPeer,
+        true,
+    );
+    p.offer();
+    assert!(!p.sender.results_pending(), "没取消不用等");
+    let mut held = Vec::new();
+    let mut chunks = 0;
+    while let Some(msg) = p.sender.poll(&mut p.src).unwrap() {
+        if matches!(msg, FileMsg::Data { index: 1, .. }) {
+            chunks += 1;
+        }
+        held.extend(p.receiver.on_msg(msg, &mut p.dst).unwrap());
+        if chunks == 2 {
+            break;
+        }
+    }
+    assert!(!p.sender.results_pending());
+    p.sender.cancel();
+    assert!(p.sender.results_pending(), "1.bin 已发完、结果在路上");
+    for reply in &held {
+        p.sender.on_msg(reply, &mut p.src).unwrap();
+    }
+    assert_eq!(p.sender.outcomes()[0], Some(Outcome::Done));
+    assert!(!p.sender.results_pending(), "2.bin 没发完，不等它");
+
+    // 一个文件都没发完就取消：没有要等的
+    let mut p = pair(&[("2.bin", &big)], ConflictMode::AskPeer, true);
+    p.offer();
+    let msg = p.sender.poll(&mut p.src).unwrap().unwrap();
+    p.receiver.on_msg(msg, &mut p.dst).unwrap();
+    p.sender.cancel();
+    assert!(!p.sender.results_pending());
+}
