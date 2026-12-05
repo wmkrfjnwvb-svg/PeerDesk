@@ -980,4 +980,39 @@ mod tests {
             "到达跨度不到 1 ms：测不出"
         );
     }
+
+    /// 只实现必须的几个方法的估计器：测量、说明这类“只观察”的取法默认是空的，不影响别的估计器。
+    #[derive(Debug)]
+    struct Bare(Profile);
+
+    impl RateEstimator for Bare {
+        fn name(&self) -> &'static str {
+            "bare"
+        }
+        fn rate_bps(&self) -> u64 {
+            1_000_000
+        }
+        fn profile(&self) -> &Profile {
+            &self.0
+        }
+        fn set_profile(&mut self, profile: Profile) {
+            self.0 = profile;
+        }
+    }
+
+    #[test]
+    fn observation_hooks_default_to_nothing() {
+        let mut e = Bare(Profile::STABLE);
+        assert!(e.take_measures().is_empty());
+        assert!(e.take_notes().is_empty());
+        assert_eq!(e.take_frame_bound(), None);
+        assert_eq!(e.take_probe_result(), None);
+        assert_eq!(e.pacing_bps(), None);
+        assert!(!e.wants_idle_probe());
+        assert_eq!(e.state_line(), None);
+        e.on_tick(Time(1));
+        e.on_start_probe(Time(1), 5);
+        e.set_profile(Profile::WIRELESS);
+        assert_eq!(e.profile().name, Profile::WIRELESS.name);
+    }
 }
