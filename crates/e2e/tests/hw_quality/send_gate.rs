@@ -19,13 +19,15 @@
 //! 4. quinn-udp 的发送调用（Windows 上是 USO：一次系统调用交 10 段，产品里 quinn 就是这样发的）发到机器外面；
 //! 5. 产品的 QUIC 端点（同一套配置）两个，在回环上连起来，发数据报：quinn 什么时候真的把包交给系统、对面什么时候读到。
 //!
-//! 另外记：`sleep(1 ms)` 实际睡多久（定时器精度）；Windows 上再记网卡、绑在网卡上的过滤驱动、QoS 策略、
-//! 系统定时器精度，并试着用 `pktmon` 抓这几串包在每一层驱动的时刻（要管理员权限，没有就只打印失败原因）。
+//! 另外记：`sleep(1 ms)` 实际睡多久（定时器精度）；Windows 上再记网卡的类型和速率、绑在网卡上的组件有几个是第三方的、
+//! QoS 策略有没有限速、系统定时器精度，并试着用 `pktmon` 抓这几串包在每一层驱动的时刻（要管理员权限，没有就只打印
+//! 失败原因；`pktmon` 已经有人在用时不碰它）。
 //!
 //! **量不到的**：闸门在套接字以下（驱动、过滤驱动、机器外面）而又不挡发送调用时，发送端这一头什么都看不出来，
 //! 只有 `pktmon` 那一段或者机器外面的接收端能看到。几种发法都干净、`pktmon` 也跑不了时，下一步是经我们的中继绕一圈回来量。
 //!
-//! 打印的内容里 IPv4 地址和网卡物理地址都抹掉了（仓库是公开的，CI 日志谁都能看）。
+//! 仓库和 CI 日志是公开的，那台机器是产品负责人办公室的：打印的内容里 IPv4 地址和网卡物理地址都抹掉，
+//! 网卡型号、网卡名、过滤驱动和 VPN、安全软件的名字一律不打印，只有类别和个数。
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -679,7 +681,7 @@ fn show(title: &str, program: &str, args: &[&str], limit: usize) -> bool {
 #[cfg(windows)]
 fn powershell(title: &str, script: &str, limit: usize) {
     let script = format!(
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; {script} | Out-String -Width 220"
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; & {{ {script} }} | Out-String -Width 220"
     );
     show(
         title,
@@ -689,41 +691,101 @@ fn powershell(title: &str, script: &str, limit: usize) {
     );
 }
 
-/// Windows：网卡、过滤驱动、QoS 策略、定时器精度。
+/// 网卡和绑在上面的组件，只打印类别和个数：仓库和 CI 日志是公开的，那是产品负责人办公室的机器，
+/// 网卡型号、网卡的名字（VPN 常把自己的名字写在里面）、过滤驱动和安全软件的名字都不能出现。
+/// - 网卡按序号叫，只说类型（Wi-Fi、以太网、虚拟）、状态、速率、是不是默认路由走的那块；
+/// - 绑定的组件（协议、客户端、NDIS 过滤驱动都在里面）只数个数，按组件编号是不是 `ms_` 开头分成系统自带和第三方；
+///   系统自带的 QoS 数据包计划程序（`ms_pacer`，能限速）单独说开没开；
+/// - 默认路由那块网卡再列和发包有关的高级属性（属性名是通用的：中断合并、分段卸载、节能、流控）；
+/// - QoS 策略只说有几条、几条设了限速。
+///
+/// 看不到的：WFP 的过滤（安全软件常用，不绑在网卡上）要管理员权限才列得出来，这里不查。
+#[cfg(windows)]
+const MACHINE_SCRIPT: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$def = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1).InterfaceIndex
+$i = 0
+foreach ($a in (Get-NetAdapter | Sort-Object InterfaceIndex)) {
+  $i++
+  $kind = if ($a.Virtual) { '虚拟' } elseif ($a.PhysicalMediaType -match '802\.11') { 'Wi-Fi' } elseif ($a.PhysicalMediaType -match '802\.3') { '以太网' } else { '其他' }
+  $isDef = $a.InterfaceIndex -eq $def
+  $b = @(Get-NetAdapterBinding -Name $a.Name | Where-Object Enabled)
+  $ms = @($b | Where-Object { $_.ComponentID -like 'ms_*' }).Count
+  $pacer = @($b | Where-Object { $_.ComponentID -eq 'ms_pacer' }).Count
+  "网卡 $i：$kind，状态 $($a.Status)，速率 $($a.LinkSpeed)，默认路由走它：$(if ($isDef) { '是' } else { '否' })；开着的绑定 $($b.Count) 个（系统自带 $ms 个，第三方 $($b.Count - $ms) 个）；系统的 QoS 数据包计划程序：$(if ($pacer) { '开' } else { '关' })"
+  if ($isDef) {
+    Get-NetAdapterAdvancedProperty -Name $a.Name | Where-Object { $_.DisplayName -match 'Interrupt|Offload|Green|Energy|Flow|Segment|中断|卸载|节能|流控|分段' } | ForEach-Object { "    $($_.DisplayName)：$($_.DisplayValue)" }
+  }
+}
+$q = @(Get-NetQosPolicy)
+"QoS 策略 $($q.Count) 条，其中设了限速的 $(@($q | Where-Object { $_.ThrottleRateActionBitsPerSecond -gt 0 }).Count) 条"
+"#;
+
+/// 系统定时器精度（`NtQueryTimerResolution`，100 ns 为单位：最粗、最细、现在）。
+#[cfg(windows)]
+const TIMER_SCRIPT: &str = r#"
+$s = '[DllImport("ntdll.dll")] public static extern int NtQueryTimerResolution(out uint a, out uint b, out uint c);'
+$t = Add-Type -MemberDefinition $s -Name Timer -Namespace PeerDeskGate -PassThru
+[uint32]$a = 0; [uint32]$b = 0; [uint32]$c = 0
+[void]$t::NtQueryTimerResolution([ref]$a, [ref]$b, [ref]$c)
+"$a $b $c"
+"#;
+
+/// Windows：网卡、绑定的组件、QoS 策略（都只有类别和个数）、定时器精度。
 #[cfg(windows)]
 fn machine() {
     powershell(
-        "网卡",
-        "Get-NetAdapter | Sort-Object Status | Format-Table -AutoSize Name,InterfaceDescription,Status,LinkSpeed,MediaType",
-        40,
-    );
-    powershell(
-        "绑在网卡上的协议和过滤驱动（开着的）",
-        "Get-NetAdapterBinding | Where-Object Enabled | Format-Table -AutoSize Name,DisplayName,ComponentID",
-        120,
-    );
-    powershell(
-        "网卡的高级属性（中断合并、分段卸载、节能、流控）",
-        "Get-NetAdapterAdvancedProperty | Where-Object { $_.DisplayName -match 'Interrupt|Offload|Green|Energy|Flow|Segment|中断|卸载|节能|流控|分段' } | Format-Table -AutoSize Name,DisplayName,DisplayValue",
+        "网卡和绑定的组件（只有类别和个数，不打印名字）",
+        MACHINE_SCRIPT,
         80,
     );
     powershell(
-        "QoS 策略（有没有限速）",
-        "Get-NetQosPolicy | Format-List Name,ThrottleRateActionBitsPerSecond,AppPathNameMatchCondition,IPProtocolMatchCondition",
-        40,
-    );
-    powershell(
         "系统定时器精度（100 ns 为单位：最粗、最细、现在）",
-        "$s='[DllImport(\"ntdll.dll\")] public static extern int NtQueryTimerResolution(out uint a, out uint b, out uint c);'; \
-         $t=Add-Type -MemberDefinition $s -Name Timer -Namespace PeerDeskGate -PassThru; \
-         [uint32]$a=0; [uint32]$b=0; [uint32]$c=0; [void]$t::NtQueryTimerResolution([ref]$a,[ref]$b,[ref]$c); \"$a $b $c\"",
+        TIMER_SCRIPT,
         5,
     );
 }
 
+/// 跑一条 `pktmon` 命令，返回（成功没有，输出里非空的行数）。不打印输出：里面可能有别人的过滤条件。
+#[cfg(windows)]
+fn pktmon_lines(args: &[&str]) -> (bool, usize) {
+    match std::process::Command::new("pktmon").args(args).output() {
+        Ok(out) => (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count(),
+        ),
+        Err(_) => (false, 0),
+    }
+}
+
 /// Windows：用 `pktmon` 抓几串发到机器外面的包在每一层驱动的时刻（要管理员权限）。
+///
+/// 不动不是自己建的东西：`pktmon` 已经在抓、或者已经有过滤条件（别人在用）时整段跳过。`pktmon` 去掉过滤条件
+/// 只有“全部去掉”这一条命令，所以只有开始时一条都没有，结束时去掉的才只是我们加的那条。
+/// 只打印每个包经过每一层的那些行（层用编号表示）；各层的名字清单（`pktmon comp list`）里有网卡型号和
+/// 过滤驱动的名字，不打印。哪两层之间隔了一拍看得出来，编号对应哪个驱动要在那台机器上自己查。
 #[cfg(windows)]
 fn packet_monitor() {
+    println!("  —— pktmon：包经过每一层驱动的时刻");
+    // 没在抓的时候 `pktmon status` 只有一行“没有在运行”；一条过滤条件都没有时 `pktmon filter list` 也只有一行。
+    // 多于一行就当成有人在用（宁可少量这一段）。
+    let (status_ok, status_lines) = pktmon_lines(&["status"]);
+    if !status_ok {
+        println!("    pktmon 用不了（多半是没有管理员权限），这一段跳过");
+        return;
+    }
+    if status_lines > 1 {
+        println!("    pktmon 已经在抓包（不是我们开的），这一段跳过");
+        return;
+    }
+    let (list_ok, list_lines) = pktmon_lines(&["filter", "list"]);
+    if !list_ok || list_lines > 1 {
+        println!("    pktmon 里已经有过滤条件（不是我们加的）或者列不出来，这一段跳过");
+        return;
+    }
     let (tx, _) = open(any(), None).unwrap();
     tx.set_nonblocking(true).unwrap();
     let port = tx.local_addr().unwrap().port().to_string();
@@ -732,21 +794,12 @@ fn packet_monitor() {
     let txt = dir.join("peerdesk-gate.txt");
     let (etl_s, txt_s) = (etl.to_string_lossy(), txt.to_string_lossy());
     // 只抓这个端口的 UDP，每个包只留前 64 字节
-    if !show(
-        "pktmon：加过滤条件",
-        "pktmon",
-        &["filter", "add", "peerdesk-gate", "-t", "UDP", "-p", &port],
-        5,
-    ) {
-        println!("    pktmon 用不了（多半是没有管理员权限），这一段跳过");
+    let (added, _) = pktmon_lines(&["filter", "add", "peerdesk-gate", "-t", "UDP", "-p", &port]);
+    if !added {
+        println!("    加不上过滤条件，这一段跳过");
         return;
     }
-    let started = show(
-        "pktmon：开始抓",
-        "pktmon",
-        &["start", "-c", "--pkt-size", "64", "-f", &etl_s],
-        8,
-    );
+    let (started, _) = pktmon_lines(&["start", "-c", "--pkt-size", "64", "-f", &etl_s]);
     if started {
         let to = outside();
         let mut log = SendLog::default();
@@ -758,22 +811,22 @@ fn packet_monitor() {
             std::thread::sleep(rng.gap());
         }
         std::thread::sleep(Duration::from_millis(200));
-        show("pktmon：停", "pktmon", &["stop"], 8);
-        show("pktmon：各层驱动的编号", "pktmon", &["comp", "list"], 80);
-        if show(
-            "pktmon：转成文字",
-            "pktmon",
-            &["etl2txt", &etl_s, "-o", &txt_s],
-            5,
-        ) {
-            println!("  —— pktmon：5 串 8×1200 B 的包经过每一层的时刻");
+        let _ = pktmon_lines(&["stop"]);
+        let (converted, _) = pktmon_lines(&["etl2txt", &etl_s, "-o", &txt_s]);
+        if converted {
+            println!("    5 串 8×1200 B 的包（Component 后面是层的编号）：");
             let text = std::fs::read(&txt).unwrap_or_default();
             for line in String::from_utf8_lossy(&text).lines().take(600) {
                 println!("    {}", redact(line.trim_end()));
             }
+        } else {
+            println!("    抓到了但转不成文字（这个版本的 pktmon 没有 etl2txt）");
         }
+    } else {
+        println!("    开始不了（这个版本的 pktmon 可能不认这些参数）");
     }
-    show("pktmon：去掉过滤条件", "pktmon", &["filter", "remove"], 5);
+    // 开始时一条过滤条件都没有，这里去掉的只有我们加的那条
+    let _ = pktmon_lines(&["filter", "remove"]);
     let _ = std::fs::remove_file(&etl);
     let _ = std::fs::remove_file(&txt);
 }
