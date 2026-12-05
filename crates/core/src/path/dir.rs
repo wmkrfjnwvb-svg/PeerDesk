@@ -5,6 +5,7 @@ use crate::Time;
 
 use super::bottleneck::{Aqm, Bottleneck, BottleneckConfig, Capacity, QueueLimit, Verdict};
 use super::delay::{Delay, DelayState, Noise, Receiver, Windows};
+use super::gate::{GateState, TickGate};
 use super::loss::{Loss, LossState};
 use super::policer::{Policer, PolicerState};
 use super::rng::{layer, Dir, LayerRng};
@@ -18,6 +19,8 @@ pub struct DirConfig {
     pub bottleneck: BottleneckConfig,
     /// 第 4 层：丢包。
     pub loss: Loss,
+    /// 第 4.5 层：按拍放行的闸门（丢包之后、传播延迟之前，见 [`TickGate`]）。默认没有。
+    pub gate: Option<TickGate>,
     /// 第 5 层：传播延迟。
     pub delay: Delay,
     /// 第 6 层：延迟噪声。
@@ -55,6 +58,7 @@ impl DirConfig {
             } else {
                 Loss::None
             },
+            gate: None,
             delay: Delay::Fixed(link.delay_us),
             noise: Noise {
                 jitter_us: link.jitter_us,
@@ -132,6 +136,7 @@ pub struct DirState {
     policer: Option<PolicerState>,
     bottleneck: Bottleneck,
     loss: LossState,
+    gate: Option<GateState>,
     delay: DelayState,
     spikes: Option<Windows>,
     busy: Option<Windows>,
@@ -162,6 +167,7 @@ impl DirState {
             policer: None,
             bottleneck: Bottleneck::new(BottleneckConfig::default(), Time::ZERO),
             loss: LossState::default(),
+            gate: None,
             delay: DelayState::default(),
             spikes: None,
             busy: None,
@@ -184,11 +190,12 @@ impl DirState {
 
     /// 换参数（换路，或按计划换）：随机数流接着往下抽，不重新播种；
     /// 瓶颈里已经排着的包和链路什么时候空出来不变；
-    /// 按时间的状态（尖峰和接收端忙的时间表、限速器的桶、周期性延迟）从 `origin` 重新开始。
+    /// 按时间的状态（尖峰和接收端忙的时间表、限速器的桶、闸门的拍子和桶、周期性延迟）从 `origin` 重新开始。
     pub fn reconfigure(&mut self, cfg: DirConfig, origin: Time) {
         self.policer = cfg.policer.as_ref().map(|p| PolicerState::new(p, origin));
         self.bottleneck.reconfigure(cfg.bottleneck.clone(), origin);
         self.loss = LossState::default();
+        self.gate = cfg.gate.as_ref().map(|g| GateState::new(g, origin));
         self.delay = DelayState::default();
         self.spikes = cfg
             .noise
@@ -327,6 +334,14 @@ impl DirState {
                 return Outcome::Lost;
             }
         }
+        // 4.5 闸门：前几个包马上走，其余的等整拍；等太久的丢（算丢尾）
+        let depart = match (self.cfg.gate.as_ref(), self.gate.as_mut()) {
+            (Some(gate), Some(state)) => match state.arrive(gate, depart, size_bytes) {
+                Some(released) => released,
+                None => return Outcome::TailDropped,
+            },
+            (Some(_), None) | (None, _) => depart,
+        };
         // 5 传播延迟
         let mut at = self
             .delay

@@ -1264,7 +1264,7 @@ mod tests {
         use crate::{Layout2, PathStep};
         use peerdesk_core::path::{
             Aqm, BottleneckConfig, Capacity, CrossSpec, Delay, Dir, DirConfig, Loss, Noise,
-            PathConfig, Policer, QueueLimit, Receiver, RouteChange, TcpConfig, Trace,
+            PathConfig, Policer, QueueLimit, Receiver, RouteChange, TcpConfig, TickGate, Trace,
         };
         use peerdesk_core::time::Time;
         let full = DirConfig {
@@ -1313,6 +1313,11 @@ mod tests {
                 batch_us: 4_000,
             },
             loss_before_bottleneck: true,
+            // 闸门只在打开时写进文件：这里开着，往返要原样回来
+            gate: Some(TickGate {
+                phase_us: 2_500,
+                ..TickGate::MEASURED_1205
+            }),
         };
         let plain = |capacity, loss, delay| DirConfig {
             bottleneck: BottleneckConfig {
@@ -1479,8 +1484,12 @@ mod tests {
         assert!(text.contains("\nrng_layout 2\n"));
         assert!(!text.contains("\nlinks "), "布局 2 不写布局 1 的键");
         assert!(text.contains("capacity=trace:repeat:1000000@5000000,0@1,500000@0"));
-        assert!(text.contains(" batch_us=4000 pdv=5000\n"), "打开时才写 pdv");
+        assert!(
+            text.contains(" batch_us=4000 pdv=5000 gate="),
+            "打开时才写 pdv 和 gate"
+        );
         assert_eq!(text.matches(" pdv=").count(), 1, "没开的方向不写");
+        assert_eq!(text.matches(" gate=").count(), 1, "没开的方向不写");
         assert!(text.contains("\nroute.1 at=2000000 down_us=50000 new=0\n"));
         assert!(!text.contains("route.1.fwd"));
         assert_eq!(text.matches(" sack=0").count(), 1, "只在关掉 SACK 时写");

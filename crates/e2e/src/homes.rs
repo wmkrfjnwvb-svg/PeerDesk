@@ -14,12 +14,13 @@
 use peerdesk_core::path::segments::{Segment, SegmentedConfig};
 use peerdesk_core::path::{
     Aqm, BottleneckConfig, Capacity, CrossSpec, Delay, Dir, DirConfig, Loss, Noise, PathConfig,
-    QueueLimit, Receiver, TcpConfig,
+    QueueLimit, Receiver, TcpConfig, TickGate,
 };
 use peerdesk_core::sim::{Busy, Doze, Spikes};
 use peerdesk_core::time::Time;
 
-use crate::{SegmentCross, SegmentedPlan};
+use crate::encode_time::EncodeTime;
+use crate::{Action, NetworkPlan, Phase, Scenario, SegmentCross, SegmentedPlan};
 
 /// Wi-Fi 局域网一个方向。
 #[must_use]
@@ -221,11 +222,173 @@ pub fn lan_replica(cross_bytes: Option<u64>) -> SegmentedPlan {
     plan
 }
 
+/// 2026-12-05 复刻里闸门放行的速率，也就是这条路的真实容量（比特每秒）。
+pub const REPLICA_1205_RATE_BPS: u64 = TickGate::MEASURED_1205.rate_bps;
+
+/// 2026-12-05 用户实测（Windows 被控端 → Mac 控制端，公网打洞直连，6 分钟）的网络：
+/// - A 的出口正向（画面走的方向）有一个按拍放行的闸门（[`TickGate::MEASURED_1205`]：前 3 个包马上走，其余的等下一个
+///   10 ms 整拍，一桶 25 KB，之后 20 Mbps），参数、标定和“它在哪一层”的排查见 `peerdesk_core::path` 的 `gate.rs`。别的层都不加：
+///   实测里链路容量就是闸门放行的速率，没有另外的瓶颈；
+/// - 公网一段单程 29 ms（实测最小往返 57.8 ms）；
+/// - B 的局域网是 Wi-Fi：到路由器 2.6–2.9 ms（体检日志），这里单程 1 ms 加 0–0.8 ms 不乱序的抖动
+///   （实测里整拍放出来的包到达时刻离格子的四分位距是 0.8 ms），再加整帧一起晚到的延迟变化（[`REPLICA_1205_SPIKES`]）。
+///
+/// 拍子的相位由 `seed` 定（0–10 ms），不同种子下帧和拍子的相对位置不同。
+#[must_use]
+pub fn gated_1205(seed: u64) -> SegmentedPlan {
+    let gate = TickGate {
+        phase_us: seed.wrapping_mul(2_654_435_761) % TickGate::MEASURED_1205.tick_us,
+        ..TickGate::MEASURED_1205
+    };
+    let mut plan = SegmentedPlan::default();
+    plan.start.segment_mut(Segment::AEgress).forward = DirConfig {
+        gate: Some(gate),
+        ..DirConfig::default()
+    };
+    *plan.start.segment_mut(Segment::Public) = PathConfig::symmetric(DirConfig {
+        delay: Delay::Fixed(29_000),
+        ..DirConfig::default()
+    });
+    *plan.start.segment_mut(Segment::BLan) = PathConfig::symmetric(DirConfig {
+        delay: Delay::Fixed(1_000),
+        noise: Noise {
+            jitter_us: 800,
+            fifo_jitter: true,
+            spikes: Some(REPLICA_1205_SPIKES),
+            ..Noise::default()
+        },
+        ..DirConfig::default()
+    });
+    plan
+}
+
+/// 2026-12-05 复刻里整帧一起晚到的延迟变化：平均每 45 ms 来一段 15 ms，这一段里发的包一起晚 4.5–9 ms。
+///
+/// 依据是码率控制量路径抖动用的那个量：相邻两帧第一个包的单程延迟之差（绝对值）。实测 p50/p75/p90 = 1.9 / 4.3 / 9.0 ms
+/// （p95 18.8 ms），而 3 个包以内的帧到达时几乎不散开：延迟在变，但同一帧的包一起变，所以不能用逐包的抖动。
+/// - 不加它：仿真里这个量只有零点几毫秒，“被抖动拉长”的保护几乎不起作用（实测 15% 的帧被它挡掉，仿真 4%），
+///   小帧当容量样本的比例是实测的两倍多，估计低于 0.7 倍链路的时间 39%（实测 11%）；
+/// - 加得太多（每 30 ms 一段、晚 5–10 ms，相邻帧之差 5.6 / 8.0 / 9.6 ms）：保护挡掉 36% 的帧，估计偏低的时间只有 2.5%。
+///
+/// 所以这个量要按实测标定，不能凭感觉给。长尾（19 ms 以上的 5%）没有复刻。
+pub const REPLICA_1205_SPIKES: Spikes = Spikes {
+    every_us: 45_000,
+    length_us: 15_000,
+    max_us: 9_000,
+};
+
+/// 2026-12-05 实测的编码耗时中位（微秒）：不含关键帧的 4936 帧，p10/50/90 = 14.4 / 20.0 / 31.5 ms。
+/// 形状用 QSV 真机表（[`crate::encode_time::QSV_SHAPE_PERMILLE`]，p10/p90 是中位的 0.82/1.27 倍，比这次实测的 0.72/1.57 窄一些）。
+///
+/// 为什么复刻一定要它：帧钟 33.333 ms 和 10 ms 的拍子锁相，帧出发时刻相对拍子只有 3 个相位，
+/// 小帧的跨度就只有 3 个值（实测是 0–10 ms 均匀）。真机上编码耗时逐帧不同，相位是散开的。
+pub const REPLICA_1205_ENCODE_US: u32 = 20_000;
+
+/// 2026-12-05 复刻的操作：浏览网页那样的节奏，一轮 20 秒（30 帧每秒）。
+///
+/// 实测 6 分钟 4943 帧（平均每秒 13.6 帧），按大小：2 KB 以下 18%、2–5 KB 20%、5–10 KB 21%、10–20 KB 15%、
+/// 20–50 KB 16%、50–100 KB 6%、100 KB 以上 3%。5–50 KB 的帧是滚动、拖动窗口出来的，小帧是鼠标和打字，
+/// 最大的是切页面。
+#[must_use]
+pub fn replica_1205_workload(rounds: u32) -> Vec<Phase> {
+    let p = |action, frames| Phase { action, frames };
+    let round = [
+        p(Action::Dragging, 50),
+        p(Action::Scrolling, 40),
+        p(Action::Idle, 30),
+        p(Action::Switching, 1),
+        p(Action::Idle, 29),
+        p(Action::Video, 20),
+        p(Action::Idle, 30),
+        p(Action::Pointer, 30),
+        p(Action::Dragging, 40),
+        p(Action::Switching, 1),
+        p(Action::Idle, 29),
+        p(Action::Scrolling, 30),
+        p(Action::Idle, 30),
+        p(Action::Typing, 30),
+        p(Action::Video, 20),
+        p(Action::Idle, 30),
+        p(Action::Dragging, 40),
+        p(Action::Switching, 1),
+        p(Action::Idle, 29),
+        p(Action::Pointer, 30),
+        p(Action::Idle, 60),
+    ];
+    (0..rounds).flat_map(|_| round).collect()
+}
+
+/// 2026-12-05 复刻的整个场景：2240×1400（实测的尺寸）、产品的估计器和办公画像、码率上限 30 Mbps（实测的上限），
+/// 编码耗时按实测（[`REPLICA_1205_ENCODE_US`]），网络是 [`gated_1205`]。先只做测量（`tests/gate_replica.rs`），不进门槛。
+#[must_use]
+pub fn replica_1205(seed: u64, rounds: u32) -> Scenario {
+    let mut s = Scenario::fixed("replica-1205", replica_1205_workload(rounds));
+    s.width = 2240;
+    s.height = 1400;
+    s.seed = seed;
+    s.encode_time = EncodeTime::QsvWindows {
+        median_us: REPLICA_1205_ENCODE_US,
+    };
+    s.network = NetworkPlan::Segmented(Box::new(gated_1205(seed)));
+    s
+}
+
+/// [`replica_1205`] 的对照：同样的操作、延迟和抖动，闸门换成一个同样速率（20 Mbps）的普通瓶颈。
+/// 两者的差就是“按拍放行”带来的。
+#[must_use]
+pub fn replica_1205_without_gate(seed: u64, rounds: u32) -> Scenario {
+    let mut s = replica_1205(seed, rounds);
+    s.name = "replica-1205-plain".to_owned();
+    let mut plan = gated_1205(seed);
+    let egress = &mut plan.start.segment_mut(Segment::AEgress).forward;
+    egress.gate = None;
+    egress.bottleneck.capacity = Capacity::Constant {
+        rate_bps: REPLICA_1205_RATE_BPS,
+    };
+    s.network = NetworkPlan::Segmented(Box::new(plan));
+    s
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
     use crate::{run, Action, CodecKind, NetworkPlan, Phase, Scenario};
+
+    #[test]
+    fn the_1205_replica_has_the_gate_only_on_the_way_out_of_a() {
+        let NetworkPlan::Segmented(plan) = replica_1205(7, 1).network else {
+            panic!("复刻用分段路径");
+        };
+        for segment in Segment::ALL {
+            let path = plan.start.segment(segment);
+            assert_eq!(
+                path.forward.gate.is_some(),
+                segment == Segment::AEgress,
+                "{segment:?}"
+            );
+            assert!(path.reverse.gate.is_none(), "{segment:?}");
+        }
+        let gate = plan.start.segment(Segment::AEgress).forward.gate.unwrap();
+        assert!(gate.phase_us < gate.tick_us);
+        assert_eq!(gate.rate_bps, REPLICA_1205_RATE_BPS);
+        // 一轮 20 秒（30 帧每秒）
+        let frames: u32 = replica_1205_workload(2).iter().map(|p| p.frames).sum();
+        assert_eq!(frames, 1200);
+
+        let plain = replica_1205_without_gate(7, 1);
+        let NetworkPlan::Segmented(plan) = plain.network else {
+            panic!("对照也用分段路径");
+        };
+        let egress = &plan.start.segment(Segment::AEgress).forward;
+        assert!(egress.gate.is_none());
+        assert_eq!(
+            egress.bottleneck.capacity,
+            Capacity::Constant {
+                rate_bps: REPLICA_1205_RATE_BPS
+            }
+        );
+    }
 
     #[test]
     fn the_builders_put_traffic_where_the_names_say() {

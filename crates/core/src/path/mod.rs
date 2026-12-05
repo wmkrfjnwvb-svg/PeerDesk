@@ -15,6 +15,7 @@
 //! | 2 | 限速器 | [`Policer`] | 令牌桶，超过的包直接丢，不排队 |
 //! | 3 | 瓶颈 | [`BottleneckConfig`] | 容量（匀速、泊松放行、轨迹），队列（按时间、按字节、丢尾、CoDel） |
 //! | 4 | 丢包 | [`Loss`] | 独立丢包或两态突发丢包；在瓶颈之后，丢掉的包已经占过容量 |
+//! | 4.5 | 闸门 | [`TickGate`] | 按拍放行：一串包里前几个马上走，其余的等下一个整拍，放行受令牌桶限速（默认没有） |
 //! | 5 | 传播延迟 | [`Delay`] | 固定、按计划阶跃、周期性阶跃（Starlink 式）；阶跃不改变包的先后 |
 //! | 6 | 延迟噪声 | [`Noise`] | 均匀抖动（乱序或不乱序）、尖峰、省电唤醒 |
 //! | 7 | 接收端 | [`Receiver`] | 批量收、接收端忙 |
@@ -75,6 +76,7 @@ mod codel;
 mod cross;
 mod delay;
 mod dir;
+mod gate;
 mod loss;
 mod pdv_table;
 mod pie;
@@ -102,6 +104,7 @@ pub use codel::Codel;
 pub use cross::{BurstRecord, CrossOptions, CrossSpec, CrossStats};
 pub use delay::{Delay, DelayState, Noise, Pdv, Receiver, Windows};
 pub use dir::{DirConfig, DirState, Lane, Outcome, Transit};
+pub use gate::{GateState, TickGate};
 pub use loss::{burst_probabilities, Loss, LossState};
 pub use pie::{Pie, State as PieState};
 pub use policer::{Policer, PolicerState};

@@ -25,7 +25,7 @@ use peerdesk_core::kv::{join_fields, Kv, KvWriter};
 use peerdesk_core::path::segments::{Segment, SegmentRoute, SegmentedConfig};
 use peerdesk_core::path::{
     Aqm, BottleneckConfig, Capacity, CrossOptions, CrossSpec, Delay, Dir, DirConfig, Loss, Noise,
-    PathConfig, Pdv, Policer, QueueLimit, Receiver, RouteChange, TcpConfig, Trace,
+    PathConfig, Pdv, Policer, QueueLimit, Receiver, RouteChange, TcpConfig, TickGate, Trace,
 };
 use peerdesk_core::sim::{Busy, Doze, Spikes};
 use peerdesk_core::time::Time;
@@ -325,6 +325,7 @@ fn dir_fields(c: &DirConfig) -> Result<String, WorldError> {
         noise,
         receiver,
         loss_before_bottleneck,
+        gate,
     } = c;
     let BottleneckConfig {
         capacity,
@@ -377,6 +378,20 @@ fn dir_fields(c: &DirConfig) -> Result<String, WorldError> {
     if let Some(p) = pdv {
         fields.push(("pdv", p.std_us.to_string()));
     }
+    // 按拍放行的闸门也是后来加的，同样只在打开时写
+    if let Some(g) = gate {
+        fields.push((
+            "gate",
+            opt_fields(&[
+                g.tick_us,
+                g.phase_us,
+                u64::from(g.direct_packets),
+                g.rate_bps,
+                g.burst_bytes,
+                g.max_queue_us,
+            ]),
+        ));
+    }
     Ok(join_fields(&fields)?)
 }
 
@@ -428,6 +443,21 @@ fn parse_dir(text: &str, ctx: &str) -> Result<DirConfig, WorldError> {
     } else {
         None
     };
+    let gate = if f.has("gate") {
+        parse_opt_fields(&mut f, "gate", 6, ctx)?.map(|v| {
+            let mut it = v.into_iter();
+            TickGate {
+                tick_us: take(&mut it),
+                phase_us: take(&mut it),
+                direct_packets: u32::try_from(take(&mut it)).unwrap_or(u32::MAX),
+                rate_bps: take(&mut it),
+                burst_bytes: take(&mut it),
+                max_queue_us: take(&mut it),
+            }
+        })
+    } else {
+        None
+    };
     f.finish()?;
     Ok(DirConfig {
         policer,
@@ -450,6 +480,7 @@ fn parse_dir(text: &str, ctx: &str) -> Result<DirConfig, WorldError> {
         },
         receiver: Receiver { busy, batch_us },
         loss_before_bottleneck,
+        gate,
     })
 }
 
