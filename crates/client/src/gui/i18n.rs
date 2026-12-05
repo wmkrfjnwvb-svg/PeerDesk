@@ -595,6 +595,8 @@ pub struct Strings {
     pub term_paste: &'static str,
     /// 复制好了。
     pub term_copied: &'static str,
+    /// 右键菜单粘贴，但剪贴板里没有文字（或读不出来）。
+    pub term_paste_empty: &'static str,
     /// 终端窗口里没有远程会话。
     pub term_no_remote: &'static str,
     /// 等远程会话连上。
@@ -963,6 +965,7 @@ pub const ZH: Strings = Strings {
     term_copy: "复制",
     term_paste: "粘贴",
     term_copied: "已复制",
+    term_paste_empty: "粘贴失败：剪贴板里没有文字，或者系统读不出来剪贴板",
     term_no_remote: "先连接一台电脑：终端走远程会话的连接。",
     term_waiting_remote: "正在等 {device} 连上…",
     term_no_tabs: "没有打开的终端",
@@ -1294,6 +1297,7 @@ pub const EN: Strings = Strings {
     term_copy: "Copy",
     term_paste: "Paste",
     term_copied: "Copied",
+    term_paste_empty: "Paste failed: the clipboard has no text, or the system could not read it",
     term_no_remote: "Connect to a computer first: the terminal runs over the remote session.",
     term_waiting_remote: "Waiting for {device} to connect…",
     term_no_tabs: "No terminals open",
