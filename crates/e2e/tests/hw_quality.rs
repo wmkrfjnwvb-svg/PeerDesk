@@ -427,6 +427,11 @@ mod latency;
 #[path = "hw_quality/decode_latency.rs"]
 mod decode_latency;
 
+/// D3D11 解码器的注入测试：丢帧、等关键帧、IDR 恢复，见 `hw_quality/stream_faults.rs`。
+#[cfg(windows)]
+#[path = "hw_quality/stream_faults.rs"]
+mod stream_faults;
+
 // 发送端的“闸门”在哪（不只是 Windows：回环和发送调用那几项哪个系统都能量）
 #[path = "hw_quality/send_gate.rs"]
 mod send_gate;

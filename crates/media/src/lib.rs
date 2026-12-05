@@ -378,6 +378,20 @@ impl HardwareDecoder for d3d11dec::D3d11Decoder {
     }
 }
 
+/// 我们自己的 D3D11 解码器，带降级链（D3D11 → Media Foundation），不看 `PEERDESK_D3D11_DECODE`
+/// （办公室的注入测试 `hw_quality` 用它走和产品一样的路）。
+///
+/// # Errors
+/// D3D11 解码器打不开（原因里写明）。
+#[cfg(windows)]
+pub fn open_d3d11_hardware_decoder() -> Result<Box<dyn HardwareDecoder>, String> {
+    let first = d3d11dec::D3d11Decoder::open()?;
+    Ok(Box::new(hw_chain::HardwareChain::new(
+        Box::new(first),
+        Box::new(|| mf::MfDecoder::open().map(|m| -> Box<dyn HardwareDecoder> { Box::new(m) })),
+    )))
+}
+
 /// 本系统的硬件解码器（目前只有 macOS）。`PEERDESK_HW=0` 关掉。
 ///
 /// # Errors
@@ -396,16 +410,8 @@ pub fn open_system_hardware_decoder() -> Result<Box<dyn HardwareDecoder>, String
         // 降级链：D3D11 → 系统解码器（Media Foundation）→ OpenH264（由 `AutoH264Decoder` 接），每一级失败都写原因。
         if dec_surface::d3d11_decode_enabled(std::env::var("PEERDESK_D3D11_DECODE").ok().as_deref())
         {
-            match d3d11dec::D3d11Decoder::open() {
-                Ok(d) => {
-                    return Ok(Box::new(hw_chain::HardwareChain::new(
-                        Box::new(d),
-                        Box::new(|| {
-                            mf::MfDecoder::open()
-                                .map(|m| -> Box<dyn HardwareDecoder> { Box::new(m) })
-                        }),
-                    )));
-                }
+            match open_d3d11_hardware_decoder() {
+                Ok(d) => return Ok(d),
                 Err(why) => {
                     log::warn!("D3D11 硬件解码打不开，改用系统解码器（Media Foundation）：{why}");
                 }

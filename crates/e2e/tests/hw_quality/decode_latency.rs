@@ -92,6 +92,16 @@ fn spread(v: &[f64]) -> String {
 
 /// 编码（不计时）：每帧交给编码器，取回编好的帧，最后排空。返回按顺序的码流和实际用的编码器名称。
 fn encode_stream(frames: &[Vec<u8>], size: (u32, u32), pace: bool) -> (Vec<Vec<u8>>, String) {
+    encode_stream_with_keys(frames, size, pace, &[0])
+}
+
+/// 同 [`encode_stream`]，`keys` 里的帧号强制出关键帧（注入测试要中途的 IDR）。
+pub(super) fn encode_stream_with_keys(
+    frames: &[Vec<u8>],
+    size: (u32, u32),
+    pace: bool,
+    keys: &[usize],
+) -> (Vec<Vec<u8>>, String) {
     let (mut enc, how): (Box<dyn HardwareEncoder>, &str) =
         match peerdesk_media::open_system_hardware(size.0, size.1, FPS, BPS) {
             Ok(e) => (e, "硬件"),
@@ -113,7 +123,7 @@ fn encode_stream(frames: &[Vec<u8>], size: (u32, u32), pace: bool) -> (Vec<Vec<u
                 std::thread::sleep(wait);
             }
         }
-        if let Some((data, _)) = enc.encode(nv12, BPS, i == 0).unwrap() {
+        if let Some((data, _)) = enc.encode(nv12, BPS, keys.contains(&i)).unwrap() {
             if !data.is_empty() {
                 out.push(data);
             }
@@ -424,7 +434,7 @@ fn check_gate(sizes: &[(u16, u16)], gate: &[GateRow]) {
 }
 
 /// 一路读回方式把整段码流解出来的所有画面（按输出顺序）：每次交帧取当次的，最后问一遍、排空再取完。
-fn collect(
+pub(super) fn collect(
     open: impl FnOnce() -> Result<MfDecodeProbe, String>,
     stream: &[Vec<u8>],
 ) -> Result<(String, Vec<peerdesk_core::frame::Nv12>), String> {
@@ -444,7 +454,7 @@ fn collect(
 }
 
 /// 两帧第一个不同字节的说明（帧内坐标）；完全相同时 `None`。
-fn first_difference(
+pub(super) fn first_difference(
     a: &peerdesk_core::frame::Nv12,
     b: &peerdesk_core::frame::Nv12,
 ) -> Option<String> {

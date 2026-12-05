@@ -343,6 +343,26 @@ eframe 0.32 用 glow 后端，Windows 上走 WGL 上下文（不是 ANGLE）。
 补法和 FFmpeg 一样，只是已经对齐时不多补一块），办公室在 NVIDIA、AMD 上如果出现花屏、末尾 slice 解错，先开这个对比。补零安全：H.264 允许 NAL 后面有 `trailing_zero_8bits`。
 等拿到规范原文或 NVIDIA/AMD 的数据，再改默认；改默认前要在三家各跑一次逐字节比较。
 
+### 5.4 办公室注入测试（真硬件上的出错行为）
+
+`hw_quality/stream_faults.rs` 的 `lost_p_frame_is_a_stream_problem_and_an_idr_recovers`（`-- --ignored`，约 20 秒，默认 1080p，`PEERDESK_HWQ_SIZE` 换尺寸）。
+用办公室的 QSV 编 60 帧（第 0、40 帧是 IDR），丢第 20 帧，走产品的路（`open_d3d11_hardware_decoder` 降级链，外面套 `AutoH264Decoder`），
+直接问分类结果和经 `AutoH264Decoder` 各跑一遍：
+
+| 检查 | 期望 |
+|---|---|
+| 丢帧前每一帧 | 当次交出，和系统解码器 Lock2D 的基线逐字节相同 |
+| 丢帧后的下一个 P 帧 | 码流问题（`HwError::Stream`；经 `AutoH264Decoder` 是解码错误），解码器名称没变（没换） |
+| 等关键帧 5.5 秒（60 Hz 喂非 IDR 帧） | 任何一帧都不出画面、不报硬件故障；请求关键帧共 3 次（丢帧那次，加 2 秒、4 秒各一次），相邻间隔 2 秒（容差 -0.05 / +0.25 秒） |
+| 第 40 帧 IDR 起的 20 帧 | 和基线逐字节相同，解码器没换 |
+
+注意：等关键帧期间“已经请求过”的丢帧返回的是“没有画面、没有错误”（`Verdict::Wait`），只有每 2 秒的重新请求才是码流问题；所以这里数的是请求次数，不是每帧都报错。
+
+**没有做的两类**：
+- **B 帧码流（应分到硬件故障、降级链换到 MF 并写原因）**：办公室的编码器都不出 B 帧（QSV 低延迟配置不开 B，OpenH264 是 Baseline），仓库里也没有现成的 B 帧样本。手改 P slice 头的 `slice_type` 不是真码流（后面的字段会错位），不拿它造假。
+  这一类现在只靠 Linux 的单元测试：`h264_dec` 的 B slice 测试（报 `UnexpectedBSlice`）、`dec_surface::classify`（归到换解码器）、`hw_chain`（换解码器、写原因、换了之后等关键帧）。要在真硬件上验证，需要一个真的 B 帧样本（例如 x264 或 FFmpeg 编一个 Main profile 带 B 帧的短片，放进仓库当固定样本）。
+- **设备丢失**：这台机器上触发不了（拔显卡、驱动重置），由 `hw_chain` 和 `classify` 的单元测试用假解码器覆盖；`frame_failure` 里查 `GetDeviceRemovedReason` 的那一支没在真硬件上走过。
+
 ### 5.3 延迟门槛（办公室 hw_quality 跑，CI 判不了）
 
 `decode_latency_of_media_foundation_decoder` 末尾 `check_gate`：D3D11 解码器 60 Hz 每拍都交的总时间 p50，
