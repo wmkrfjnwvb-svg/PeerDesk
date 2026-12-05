@@ -49,6 +49,11 @@ pub const UP_KEY_GROWTH_PERMILLE: u64 = 3000;
 /// 0.9 Mbps 以上的几条（每百万像素 ≥ 0.98 Mbps）升上去正常。取中间：720p 约 600 kbps、1080p 约 1.35 Mbps、
 /// 2880×1800 约 3.4 Mbps。停够 [`LONG_IDLE_US`] 的不看这一条（在看内容，清晰优先，变化帧的事等画面动了再说）。
 pub const UP_MIN_BPS_PER_MEGAPIXEL: u64 = 650_000;
+/// 关键帧的送达速度达到发出时节奏器速率的这么多（千分比），就算“被我们自己的节奏限住了”：
+/// 链路至少这么快，可能快得多，不能拿它当链路速度（一个信号只表示一件事）。明显低于节奏才是链路本身的速度。
+/// 起步关键帧按起步码率的节奏发（700 kbps × 1.75），30 Mbps 的链路上也只量得出约 1 Mbps，2880×1800 因此一直
+/// 停在半分辨率；窄带（250–300 kbps）上量出来只有节奏的约四分之一。两边差得远，取一半。
+pub const PACED_SHARE_PERMILLE: u64 = 500;
 
 /// 编码分辨率的决定。不做 IO，时间由调用方传入。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +66,10 @@ pub struct ScalePolicy {
     delivered_bps: Option<u64>,
     /// 会话里见过的最小往返（微秒）：只有传播，不含排队。关键帧从发出到确认的时间扣掉它才是传输时间。
     min_rtt_us: Option<u64>,
+    /// 最近一个关键帧发出时节奏器的速率（比特每秒）；`None` 是不限速。
+    key_paced_bps: Option<u64>,
+    /// 最近一次送达速度是链路本身的速度（明显慢于节奏，见 [`PACED_SHARE_PERMILLE`]），而不只是“至少这么快”。
+    link_limited: bool,
     since: Option<Time>,
     /// 画面上一次变化的时间（不是编帧的时间：窄带宽上画面在变时也会因为在途上限、降帧率而一阵子不编帧）。
     last_change: Option<Time>,
@@ -83,6 +92,8 @@ impl ScalePolicy {
             last_key: None,
             delivered_bps: None,
             min_rtt_us: None,
+            key_paced_bps: None,
+            link_limited: false,
             since: None,
             last_change: None,
             held: false,
@@ -97,6 +108,8 @@ impl ScalePolicy {
             last_key: None,
             delivered_bps: None,
             min_rtt_us: None,
+            key_paced_bps: None,
+            link_limited: false,
             since: None,
             last_change: None,
             held: false,
@@ -109,12 +122,15 @@ impl ScalePolicy {
         self.permille
     }
 
-    /// 发出了一个关键帧：按 `permille` 编的，`bytes` 字节，编出来的画面 `size`（宽, 高）。
-    pub fn on_keyframe(&mut self, permille: u16, bytes: u64, size: (u16, u16)) {
+    /// 发出了一个关键帧：按 `permille` 编的，`bytes` 字节，编出来的画面 `size`（宽, 高），
+    /// 发出时节奏器的速率 `paced_bps`（`None` 是不限速）。
+    pub fn on_keyframe(&mut self, permille: u16, bytes: u64, size: (u16, u16), paced_bps: Option<u64>) {
         let p = u64::from(permille.max(1));
         let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
         self.last_key = Some((permille, bytes, pixels.saturating_mul(1_000_000) / (p * p)));
+        self.key_paced_bps = paced_bps;
         self.delivered_bps = None;
+        self.link_limited = false;
     }
 
     /// 最近一个关键帧送到了，从发出到确认用了 `took_us`；`rtt_us` 是现在的往返估计。
@@ -127,7 +143,12 @@ impl ScalePolicy {
         self.min_rtt_us = Some(floor);
         if let Some((_, bytes, _)) = self.last_key {
             let transfer_us = took_us.saturating_sub(floor).max(1);
-            self.delivered_bps = Some(bytes.saturating_mul(8_000_000) / transfer_us);
+            let delivered = bytes.saturating_mul(8_000_000) / transfer_us;
+            self.delivered_bps = Some(delivered);
+            // 不限速时送达速度就是链路的；限速时只有明显慢于节奏才是
+            self.link_limited = self.key_paced_bps.is_none_or(|paced| {
+                delivered.saturating_mul(1000) < paced.saturating_mul(PACED_SHARE_PERMILLE)
+            });
         }
     }
 
@@ -202,7 +223,8 @@ impl ScalePolicy {
         Some(full_bytes.saturating_mul(8_000_000) / rate_bps.min(delivered).max(1))
     }
 
-    /// 链路撑得住原尺寸的变化帧（[`UP_MIN_BPS_PER_MEGAPIXEL`]）：码率估计和实测送达速度取小的。
+    /// 链路撑得住原尺寸的变化帧（[`UP_MIN_BPS_PER_MEGAPIXEL`]）。看码率估计；实测送达速度是链路本身的速度时
+    /// 再和它取小的（被节奏限住的送达速度只说明“至少这么快”，见 [`PACED_SHARE_PERMILLE`]）。
     /// 还没有这个比例的关键帧、没测出送达速度时为假。
     fn affords_full(&self, rate_bps: u64) -> bool {
         let (Some((_, _, pixels)), Some(delivered)) = (
@@ -212,7 +234,12 @@ impl ScalePolicy {
             return false;
         };
         let need = pixels.saturating_mul(UP_MIN_BPS_PER_MEGAPIXEL) / 1_000_000;
-        rate_bps.min(delivered) >= need
+        let capacity = if self.link_limited {
+            rate_bps.min(delivered)
+        } else {
+            rate_bps
+        };
+        capacity >= need
     }
 }
 
@@ -288,30 +315,31 @@ mod tests {
         // 蜂窝链路上的小画面（e2e 调试构建，2026-12-05 实测）：240×136 的关键帧 16.8 KB，送 131 ms，往返 81 ms
         let mut p = ScalePolicy::new();
         p.on_change(Time(0));
-        p.on_keyframe(START_PERMILLE, 16_800, (240, 136));
+        p.on_keyframe(START_PERMILLE, 16_800, (240, 136), None);
         p.on_key_delivered(212_000, 81_000);
         // 扣掉往返约 1 Mbps：原尺寸约 50 KB 要 0.39 秒，升（不扣是 0.63 Mbps、0.64 秒，卡在边上）
         assert_eq!(p.decide(Time(300_000), 2_000_000, false), FULL_PERMILLE);
         // 往返只按见过的最小值扣：后来排队变长的往返不多扣
         let mut q = ScalePolicy::new();
-        q.on_keyframe(START_PERMILLE, 16_800, (240, 136));
+        q.on_keyframe(START_PERMILLE, 16_800, (240, 136), None);
         q.on_key_delivered(212_000, 81_000);
-        q.on_keyframe(START_PERMILLE, 16_800, (240, 136));
+        q.on_keyframe(START_PERMILLE, 16_800, (240, 136), None);
         q.on_key_delivered(212_000, 200_000);
         assert_eq!(q.delivered_bps, p.delivered_bps);
         // 确认比最小往返还快（反馈时刻凑巧）：按 1 微秒算，由码率估计封顶
         let mut r = ScalePolicy::new();
-        r.on_keyframe(START_PERMILLE, 1_000, (240, 136));
+        r.on_keyframe(START_PERMILLE, 1_000, (240, 136), None);
         r.on_key_delivered(50_000, 81_000);
         assert_eq!(r.delivered_bps, Some(8_000_000_000));
     }
 
     #[test]
     fn narrow_link_stays_half_while_busy() {
-        // 微软轨迹 ms-09261（约 300 kbps）开头：720p 的半分辨率关键帧 5.2 KB，发出到确认 188 ms，往返 51 ms
+        // 微软轨迹 ms-09261（约 300 kbps）开头：720p 的半分辨率关键帧 5.2 KB，按起步码率的节奏（700 kbps × 1.75）发，
+        // 发出到确认 188 ms，往返 51 ms：送达约 300 kbps，远慢于节奏，是链路本身的速度
         let mut p = ScalePolicy::new();
         p.on_change(Time(0));
-        p.on_keyframe(START_PERMILLE, 5_153, HALF_720P);
+        p.on_keyframe(START_PERMILLE, 5_153, HALF_720P, Some(1_225_000));
         p.on_key_delivered(187_790, 51_000);
         // 这一帧送得动（原尺寸约 15 KB，0.41 秒），但 300 kbps 撑不住原尺寸的变化帧（要约 600 kbps）
         assert_eq!(p.decide(Time(200_000), 700_000, false), START_PERMILLE);
@@ -322,11 +350,31 @@ mod tests {
     }
 
     #[test]
+    fn a_key_held_back_by_our_own_pacing_does_not_cap_the_link() {
+        // 2880×1800、30 Mbps：起步关键帧 14.5 KB 按起步码率的节奏（1.225 Mbps）发，送达约 1.05 Mbps——
+        // 是节奏的八成多，只说明链路至少这么快
+        let mut p = ScalePolicy::new();
+        p.on_change(Time(0));
+        p.on_keyframe(START_PERMILLE, 14_491, (1440, 900), Some(1_225_000));
+        p.on_key_delivered(140_000, 30_000);
+        // 码率估计还是起步值：撑不住原尺寸（约 3.4 Mbps），不升
+        assert_eq!(p.decide(Time(100_000), 700_000, false), START_PERMILLE);
+        // 起步探测之后码率 21 Mbps：升（以前拿 1.05 Mbps 当链路速度，一直停在半分辨率）
+        assert_eq!(p.decide(Time(700_000), 21_000_000, false), FULL_PERMILLE);
+        // 同样的送达速度，节奏是它的四倍多：是链路本身的速度，码率估计再高也不升
+        let mut q = ScalePolicy::new();
+        q.on_change(Time(0));
+        q.on_keyframe(START_PERMILLE, 14_491, (1440, 900), Some(5_000_000));
+        q.on_key_delivered(140_000, 30_000);
+        assert_eq!(q.decide(Time(700_000), 21_000_000, false), START_PERMILLE);
+    }
+
+    #[test]
     fn starts_at_half_and_goes_up_when_a_full_keyframe_fits() {
         let mut p = ScalePolicy::new();
         assert_eq!(p.decide(Time(0), 4_000_000, false), START_PERMILLE);
         // 半分辨率关键帧 30 KB 还没送到：不动
-        p.on_keyframe(START_PERMILLE, 30_000, HALF_720P);
+        p.on_keyframe(START_PERMILLE, 30_000, HALF_720P, None);
         assert_eq!(p.decide(Time(100_000), 4_000_000, true), START_PERMILLE);
         assert_eq!(
             p.decide(Time(100_000), 4_000_000, false),
@@ -354,7 +402,7 @@ mod tests {
             START_PERMILLE,
             "还没有关键帧"
         );
-        p.on_keyframe(FULL_PERMILLE, 100, (1280, 720));
+        p.on_keyframe(FULL_PERMILLE, 100, (1280, 720), None);
         p.on_key_delivered(1, 0);
         assert_eq!(
             p.decide(Time(1), 50_000_000, false),
@@ -377,7 +425,7 @@ mod tests {
         assert!(!p.on_idle(Time(0), 400_000, false), "还没有画面");
         p.on_change(Time(0));
         p.decide(Time(0), 400_000, false);
-        p.on_keyframe(START_PERMILLE, 30_000, HALF_720P);
+        p.on_keyframe(START_PERMILLE, 30_000, HALF_720P, None);
         p.on_key_delivered(600_000, 0);
         // 400 kbps：原尺寸 90 KB 要 1.8 秒，画面在变时不升
         assert_eq!(p.decide(Time(100_000), 400_000, false), START_PERMILLE);
@@ -414,7 +462,7 @@ mod tests {
         assert_eq!(p.permille(), START_PERMILLE);
         assert!(!p.down(Time(1)), "已经降过了");
         // 画面还在变：哪怕估计原尺寸关键帧送得完，也不按估计升回去（免得来回切）
-        p.on_keyframe(START_PERMILLE, 1_000, HALF_720P);
+        p.on_keyframe(START_PERMILLE, 1_000, HALF_720P, None);
         p.on_key_delivered(10_000, 0);
         p.on_change(Time(10_000));
         assert_eq!(p.decide(Time(20_000), 10_000_000, false), START_PERMILLE);
