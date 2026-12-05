@@ -49,11 +49,8 @@ impl TextureGate {
         let off = self.off.as_ref()?;
         match off.retry_at {
             Some(at) if now >= at => {
-                log::info!(
-                    "视频编码：再试一次在显卡上直接交画面（之前连续失败 {} 次：{}）",
-                    self.failures,
-                    off.why
-                );
+                let (n, why) = (self.failures, &off.why);
+                log::info!("视频编码：再试一次在显卡上直接交画面（之前连续失败 {n} 次：{why}）");
                 self.off = None;
                 None
             }
@@ -72,17 +69,15 @@ impl TextureGate {
     /// 这条路失败了一次：停用，过一阵再试；连续失败太多次就不再试。
     pub fn failed(&mut self, now: Instant, why: &str) {
         self.failures = self.failures.saturating_add(1);
-        let retry_at = if self.failures <= RETRY_MAX {
+        let (n, secs) = (self.failures, RETRY_AFTER.as_secs());
+        let retry_at = if n <= RETRY_MAX {
             log::warn!(
-                "视频编码：在显卡上直接交画面失败（{why}），改为读回内存再交，{} 秒后再试（连续第 {} 次失败，最多再试 {RETRY_MAX} 次）",
-                RETRY_AFTER.as_secs(),
-                self.failures
+                "视频编码：在显卡上直接交画面失败（{why}），改为读回内存再交，{secs} 秒后再试（连续第 {n} 次失败，最多再试 {RETRY_MAX} 次）"
             );
             now.checked_add(RETRY_AFTER)
         } else {
             log::warn!(
-                "视频编码：在显卡上直接交画面连续失败 {} 次（{why}），这个进程之后都读回内存再交",
-                self.failures
+                "视频编码：在显卡上直接交画面连续失败 {n} 次（{why}），这个进程之后都读回内存再交"
             );
             None
         };
@@ -95,10 +90,8 @@ impl TextureGate {
     /// 这条路成功交了一帧：失败过的话，说明已经恢复，连续失败次数清零。
     pub fn worked(&mut self) {
         if self.failures > 0 {
-            log::info!(
-                "视频编码：在显卡上直接交画面恢复了（之前连续失败 {} 次）",
-                self.failures
-            );
+            let n = self.failures;
+            log::info!("视频编码：在显卡上直接交画面恢复了（之前连续失败 {n} 次）");
             self.failures = 0;
         }
     }
