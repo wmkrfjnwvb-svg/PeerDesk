@@ -75,6 +75,8 @@ pub(crate) fn session(identity: &Identity, policy: &Policy, auth: Auth) -> Sessi
             .with(Caps::FILE_BROWSE)
             .with(Caps::FILE_CONFLICT)
             .with(Caps::FILE_OPS)
+            // 下载文件夹时能知道对方有哪些空文件夹（没有这一位，空文件夹下载不到）
+            .with(Caps::FILE_DIRS)
             // 远程重启、关机：控制端总要声明（不声明时协商结果里没有这一位，按钮不显示、请求被拒）；
             // 被控端没有执行器时自己去掉这一位（见 peerdesk_net::host）
             .with(Caps::POWER)
@@ -968,13 +970,14 @@ pub fn bench(args: &[String], out: &mut dyn Write) -> u8 {
 mod tests {
     use super::*;
 
-    /// 发布的客户端握手时要声明文件管理改动和远程重启、关机，否则协商结果里没有，功能在真实使用里是死的
+    /// 发布的客户端握手时要声明文件管理改动、空文件夹和远程重启、关机，否则协商结果里没有，功能在真实使用里是死的
     /// （集成测试是手工给的能力位，测不出这一点）。
     #[test]
-    fn the_shipped_session_announces_file_ops_and_power() {
+    fn the_shipped_session_announces_file_ops_dirs_and_power() {
         let identity = Identity::generate().unwrap();
         let config = session(&identity, &Policy::recommended(), Auth::Open);
         assert!(config.caps.has(Caps::FILE_OPS));
+        assert!(config.caps.has(Caps::FILE_DIRS));
         assert!(config.caps.has(Caps::POWER));
     }
 

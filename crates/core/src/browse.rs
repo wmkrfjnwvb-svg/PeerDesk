@@ -25,6 +25,9 @@ pub const MAX_ITEMS: usize = 4096;
 /// 原因的最大长度。
 pub const MAX_REASON: usize = 300;
 
+/// 预置位置里“桌面”的名字：控制端靠它认出对方的桌面（路径只有那台电脑自己知道）。
+pub const DESKTOP_LABEL: &str = "桌面";
+
 /// 预置位置（桌面、下载、磁盘……）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
@@ -83,6 +86,14 @@ pub enum Request {
         /// 条目名字。
         names: Vec<String>,
     },
+    /// 这个目录下这些条目（文件夹）里有哪些空文件夹（相对 `dir` 的路径，`/` 分隔）。
+    /// 文件传输只传文件，空文件夹要靠它补上。需要双方协商出 [`crate::proto::Caps::FILE_DIRS`]。
+    EmptyDirs {
+        /// 所在目录。
+        dir: String,
+        /// 条目名字。
+        names: Vec<String>,
+    },
     /// 删除这个目录下的这些条目：默认移到系统回收站（找得回来）；回收站用不了时拒绝并说明，
     /// 不会悄悄改成永久删除。`permanent` 为真才永久删除（界面上要单独确认）。
     /// 需要双方协商出 [`crate::proto::Caps::FILE_OPS`]。
@@ -119,6 +130,8 @@ pub enum Request {
 pub enum Reply {
     /// 预置位置。第一个是用户主目录。
     Places(Vec<Place>),
+    /// 空文件夹的相对路径（答 [`Request::EmptyDirs`]）。
+    Dirs(Vec<String>),
     /// 目录列表。`truncated` 表示超过 [`MAX_ENTRIES`] 被截断了。
     List {
         /// 条目。
@@ -312,6 +325,14 @@ impl Request {
                     w.string16(name, MAX_NAME)?;
                 }
             }
+            Request::EmptyDirs { dir, names } => {
+                w.u8(10)
+                    .string16(dir, MAX_PATH)?
+                    .u32(count(names.len(), MAX_ITEMS)?);
+                for name in names {
+                    w.string16(name, MAX_NAME)?;
+                }
+            }
             Request::Delete {
                 dir,
                 names,
@@ -411,6 +432,11 @@ impl Request {
                     to_dir,
                 }
             }
+            10 => {
+                let dir = r.string16(MAX_PATH)?;
+                let names = read_names(&mut r)?;
+                Request::EmptyDirs { dir, names }
+            }
             other => return Err(Error::UnknownMessage(other)),
         };
         r.finish()?;
@@ -449,6 +475,12 @@ impl Reply {
             }
             Reply::Ready => {
                 w.u8(4);
+            }
+            Reply::Dirs(dirs) => {
+                w.u8(6).u32(count(dirs.len(), MAX_ITEMS)?);
+                for d in dirs {
+                    w.string16(d, MAX_PATH)?;
+                }
             }
             Reply::Failed(why) => {
                 let mut end = why.len().min(MAX_REASON);
@@ -497,6 +529,14 @@ impl Reply {
             3 => Reply::Done,
             4 => Reply::Ready,
             5 => Reply::Failed(r.string16(MAX_REASON)?),
+            6 => {
+                let n = read_count(&mut r, MAX_ITEMS)?;
+                let mut dirs = Vec::with_capacity(n.min(1024));
+                for _ in 0..n {
+                    dirs.push(r.string16(MAX_PATH)?);
+                }
+                Reply::Dirs(dirs)
+            }
             other => return Err(Error::UnknownMessage(other)),
         };
         r.finish()?;
@@ -572,6 +612,10 @@ mod tests {
                 names: vec!["x".into(), "y".into()],
                 to_dir: "/tmp/b".into(),
             },
+            Request::EmptyDirs {
+                dir: "/tmp".into(),
+                names: vec!["文件夹".into()],
+            },
         ] {
             roundtrip_req(&req);
         }
@@ -593,6 +637,8 @@ mod tests {
                 }],
                 truncated: true,
             },
+            Reply::Dirs(vec!["a/空".into(), "b".into()]),
+            Reply::Dirs(Vec::new()),
             Reply::Done,
             Reply::Ready,
             Reply::Failed("没有权限".into()),

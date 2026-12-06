@@ -605,6 +605,12 @@ impl Viewer {
         &self.phase
     }
 
+    /// 对方的名字（握手后是电脑名，之前是设备码）：文件管理窗口的标题和换设备的下拉用。
+    #[must_use]
+    pub fn peer_label(&self) -> String {
+        self.device_name()
+    }
+
     /// 文件管理用的连接（见 [`ViewHandle::files_link`]）。
     #[must_use]
     pub fn files_link(&self) -> Option<std::sync::Arc<peerdesk_net::Link>> {

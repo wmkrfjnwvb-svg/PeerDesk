@@ -394,6 +394,14 @@ fn file_browse_bytes_are_frozen() {
             },
             "000000100900022f6100022f6200000001000178",
         ),
+        // 新增（需要 FILE_DIRS）
+        (
+            Request::EmptyDirs {
+                dir: t(),
+                names: vec!["a".into()],
+            },
+            "0000000c0a00022f7400000001000161",
+        ),
     ];
     for (request, expected) in &requests {
         let framed = request.frame().unwrap();
@@ -406,6 +414,11 @@ fn file_browse_bytes_are_frozen() {
         (Reply::Done, "0000000103"),
         (Reply::Ready, "0000000104"),
         (Reply::Failed("x".into()), "0000000405000178"),
+        // 新增：空文件夹列表（只在对方发了 EmptyDirs 时才会出现）
+        (
+            Reply::Dirs(vec!["a/b".into()]),
+            "0000000a06000000010003612f62",
+        ),
     ] {
         let framed = reply.frame().unwrap();
         assert_eq!(hex(&framed), expected, "{reply:?}");
@@ -414,7 +427,8 @@ fn file_browse_bytes_are_frozen() {
     for kind in [7u8, 8, 9] {
         assert!(Request::decode(&[kind]).is_err(), "残缺的 {kind} 号请求");
     }
-    assert!(Request::decode(&[10]).is_err());
+    assert!(Request::decode(&[10]).is_err(), "残缺的 10 号请求");
+    assert!(Request::decode(&[11]).is_err());
 }
 
 #[test]

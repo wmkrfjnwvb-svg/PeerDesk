@@ -255,7 +255,7 @@ impl Tree {
                 }
             }
             Reply::Failed(why) => self.failed(dir, why, is_root),
-            Reply::Places(_) | Reply::Done | Reply::Ready => {
+            Reply::Places(_) | Reply::Dirs(_) | Reply::Done | Reply::Ready => {
                 self.failed(dir, ODD_REPLY.into(), is_root)
             }
         }

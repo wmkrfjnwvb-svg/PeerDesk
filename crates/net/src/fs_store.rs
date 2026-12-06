@@ -375,6 +375,8 @@ impl fmt::Display for Skipped {
 pub struct Scan {
     /// 能发的文件。
     pub files: Vec<FileMeta>,
+    /// 空文件夹（里面没有任何能发的东西），相对路径。文件传输只传文件，它们要另外建出来。
+    pub empty_dirs: Vec<String>,
     /// 跳过的。
     pub skipped: Vec<Skipped>,
 }
@@ -386,6 +388,27 @@ fn join(root: &Path, rel: &str) -> PathBuf {
 
 fn skip(out: &mut Scan, path: String, reason: SkipReason) {
     out.skipped.push(Skipped { path, reason });
+}
+
+/// 记下一个空文件夹。路径不合格的跳过并说明；数量和文件一样有上限。
+fn note_empty_dir(out: &mut Scan, rel: &str) -> Result<(), Error> {
+    if rel.len() > MAX_PATH_LEN {
+        skip(out, rel.to_owned(), SkipReason::TooLong);
+    } else if check_path_safe(rel).is_err() {
+        skip(out, rel.to_owned(), SkipReason::BadChars);
+    } else if out.files.len().saturating_add(out.empty_dirs.len()) >= MAX_FILES {
+        return Err(Error::TooManyItems {
+            len: out
+                .files
+                .len()
+                .saturating_add(out.empty_dirs.len())
+                .saturating_add(1),
+            max: MAX_FILES,
+        });
+    } else {
+        out.empty_dirs.push(rel.to_owned());
+    }
+    Ok(())
 }
 
 fn scan_into(root: &Path, rel: &str, out: &mut Scan, top: bool) -> Result<(), Error> {
@@ -443,8 +466,13 @@ fn scan_into(root: &Path, rel: &str, out: &mut Scan, top: bool) -> Result<(), Er
             }
         }
         names.sort();
+        let before = (out.files.len(), out.empty_dirs.len());
         for name in names {
             scan_into(root, &format!("{rel}/{name}"), out, false)?;
+        }
+        // 里面什么都没发出来（真空，或只有被跳过的东西）：这个文件夹本身要在对面建出来
+        if (out.files.len(), out.empty_dirs.len()) == before {
+            note_empty_dir(out, rel)?;
         }
     } else {
         skip(out, rel.to_owned(), SkipReason::Special);
@@ -478,6 +506,31 @@ pub fn scan(root: &Path, name: &str) -> Result<Vec<FileMeta>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_reports_empty_dirs_once_at_the_innermost_level() {
+        let root = temp_dir("emptydirs");
+        fs::create_dir_all(root.join("p/full")).unwrap();
+        fs::write(root.join("p/full/f.txt"), b"x").unwrap();
+        fs::create_dir_all(root.join("p/e1")).unwrap();
+        fs::create_dir_all(root.join("p/e2/e3")).unwrap();
+        // 里面只有一个符号链接（被跳过）：文件夹本身还是要建出来
+        fs::create_dir_all(root.join("p/linkonly")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/tmp", root.join("p/linkonly/l")).unwrap();
+        let scan = scan_report(&root, "p").unwrap();
+        assert_eq!(scan.files.len(), 1);
+        let mut dirs = scan.empty_dirs.clone();
+        dirs.sort();
+        assert_eq!(dirs, ["p/e1", "p/e2/e3", "p/linkonly"]);
+        // 选中的就是一个空文件夹
+        let lone = scan_report(&root, "p/e1").unwrap();
+        assert!(lone.files.is_empty());
+        assert_eq!(lone.empty_dirs, ["p/e1"]);
+        // 有文件的文件夹不算
+        assert!(scan_report(&root, "p/full").unwrap().empty_dirs.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("peerdesk-fs-{}-{tag}", std::process::id()));

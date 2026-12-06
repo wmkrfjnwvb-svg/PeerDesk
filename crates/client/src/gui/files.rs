@@ -9,8 +9,10 @@ use super::explorer::{Landed, RenameEdit, Row, Selection, Tree, TypeAhead};
 /// 一栏（本机或对方）。
 #[derive(Debug, Default, Clone)]
 pub struct Pane {
-    /// 当前路径（可以手输）。
+    /// 当前路径。
     pub path: String,
+    /// 位置栏里正在输入的文字；`None` 时位置栏显示当前路径。输入要存在这里（每帧从 `path` 复制一份会把打的字丢掉）。
+    pub addr: Option<String>,
     /// 目录树（根目录和展开的文件夹）。
     pub tree: Tree,
     /// 选择。
@@ -35,6 +37,26 @@ fn separator(path: &str) -> char {
         '\\'
     } else {
         '/'
+    }
+}
+
+/// 文件管理窗口的标题：`base`、对方的名字、系统、设备码（或地址）。例：`文件管理 - 办公室电脑（Windows）123 456 789`。
+/// 名字不知道（还没握手，或和设备码一样）时只写设备码，系统放在码后面；`open`、`close` 是系统两边的括号（各语言不同）。
+#[must_use]
+pub fn window_title(
+    base: &str,
+    name: &str,
+    os: Option<&str>,
+    code: &str,
+    (open, close): (&str, &str),
+) -> String {
+    let os = os
+        .map(|os| format!("{open}{os}{close}"))
+        .unwrap_or_default();
+    if name.is_empty() || name == code {
+        format!("{base} - {code}{os}")
+    } else {
+        format!("{base} - {name}{os}{code}")
     }
 }
 
@@ -70,22 +92,54 @@ pub fn parent(path: &str) -> Option<String> {
 
 impl Pane {
     /// 去了一个新目录（输入路径、双击进入、上一级）：收到它的列表（或失败）。
-    /// 成功就换掉整棵树、清掉选择；失败保留原来的内容，显示原因。
-    pub fn navigate(&mut self, path: &str, reply: Reply) {
+    /// 成功就换掉整棵树、清掉选择、位置栏回到显示当前路径，返回真；
+    /// 失败保留原来的内容（位置栏里打的字也留着，让用户改），显示原因，返回假。
+    pub fn navigate(&mut self, path: &str, reply: Reply) -> bool {
         self.loading = false;
         match reply {
             Reply::List { .. } => {
                 path.clone_into(&mut self.path);
+                self.addr = None;
                 self.tree.reset(path);
                 self.selection.clear();
                 self.rename = None;
                 self.error = None;
                 let _ = self.tree.set_listing(path, reply);
+                true
             }
-            Reply::Failed(why) => self.error = Some(why),
-            Reply::Places(_) | Reply::Done | Reply::Ready => {
+            Reply::Failed(why) => {
+                self.error = Some(why);
+                false
+            }
+            Reply::Places(_) | Reply::Dirs(_) | Reply::Done | Reply::Ready => {
                 self.error = Some(super::explorer::ODD_REPLY.into());
+                false
             }
+        }
+    }
+
+    /// 位置栏里现在该显示的文字：正在输入的，否则是当前路径。
+    #[must_use]
+    pub fn addr_text(&self) -> &str {
+        self.addr.as_deref().unwrap_or(&self.path)
+    }
+
+    /// 用户在位置栏里改了文字。
+    pub fn edit_addr(&mut self, text: String) {
+        self.addr = Some(text);
+    }
+
+    /// 按了 Esc：放弃输入，回到当前路径，输入引出的错误也一起清掉。
+    pub fn cancel_addr(&mut self) {
+        self.addr = None;
+        self.error = None;
+    }
+
+    /// 位置栏没有焦点了（点到别处）：没输错、不在等对方回答时，放弃没提交的输入，回到当前路径。
+    /// 输错了或还在等，输入留着，用户回来接着改。
+    pub fn addr_blurred(&mut self) {
+        if self.error.is_none() && !self.loading {
+            self.addr = None;
         }
     }
 
@@ -230,6 +284,74 @@ mod tests {
         assert_eq!(parent("C:\\Users"), Some("C:\\".into()));
         assert_eq!(parent("C:\\"), None);
         assert_eq!(parent("relative"), None);
+    }
+
+    #[test]
+    fn title_names_the_device_its_system_and_code() {
+        let zh = ("（", "）");
+        assert_eq!(
+            window_title("文件管理", "办公室电脑", Some("Windows"), "123 456 789", zh),
+            "文件管理 - 办公室电脑（Windows）123 456 789"
+        );
+        let en = (" (", ") ");
+        assert_eq!(
+            window_title("File manager", "Mac mini", Some("macOS"), "1 2 3", en),
+            "File manager - Mac mini (macOS) 1 2 3"
+        );
+        // 不知道系统、不知道名字
+        assert_eq!(
+            window_title("文件管理", "办公室电脑", None, "123 456 789", zh),
+            "文件管理 - 办公室电脑123 456 789"
+        );
+        assert_eq!(
+            window_title("文件管理", "", Some("Linux"), "127.0.0.1:24433", zh),
+            "文件管理 - 127.0.0.1:24433（Linux）"
+        );
+        assert_eq!(
+            window_title("文件管理", "123", None, "123", zh),
+            "文件管理 - 123"
+        );
+    }
+
+    #[test]
+    fn location_bar_keeps_typing_and_handles_enter_esc() {
+        let list = Reply::List {
+            entries: vec![],
+            truncated: false,
+        };
+        let mut pane = Pane::default();
+        assert!(pane.navigate("/home/u", list.clone()));
+        assert_eq!(pane.addr_text(), "/home/u");
+        // 打字：存在栏里，不会被当前路径冲掉
+        pane.edit_addr("/home/u/Doc".into());
+        assert_eq!(pane.addr_text(), "/home/u/Doc");
+        // 回车去了不存在的路径：报错，输入留着，当前路径不变
+        assert!(!pane.navigate("/home/u/Doc", Reply::Failed("不存在".into())));
+        assert_eq!(pane.error.as_deref(), Some("不存在"));
+        assert_eq!(pane.addr_text(), "/home/u/Doc");
+        assert_eq!(pane.path, "/home/u");
+        // 点到别处：输错了就留着
+        pane.addr_blurred();
+        assert_eq!(pane.addr_text(), "/home/u/Doc");
+        // Esc：回到原来的路径，错误也清掉
+        pane.cancel_addr();
+        assert_eq!(pane.addr_text(), "/home/u");
+        assert!(pane.error.is_none());
+        // 没出错时点到别处：放弃没提交的输入
+        pane.edit_addr("/tmp".into());
+        pane.addr_blurred();
+        assert_eq!(pane.addr_text(), "/home/u");
+        // 在等对方回答（远程）：输入留着
+        pane.edit_addr("/tmp".into());
+        pane.loading = true;
+        pane.addr_blurred();
+        assert_eq!(pane.addr_text(), "/tmp");
+        // 成功跳过去：栏里显示新路径
+        assert!(pane.navigate("/tmp", list));
+        assert_eq!(pane.addr_text(), "/tmp");
+        assert!(pane.addr.is_none() && !pane.loading);
+        // 对方的答复不对也算失败
+        assert!(!pane.navigate("/x", Reply::Done));
     }
 
     #[test]
