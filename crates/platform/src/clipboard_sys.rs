@@ -61,6 +61,15 @@ pub fn read_clipboard_text() -> Result<Option<String>, String> {
     }
 }
 
+/// 剪贴板里复制的文件和文件夹（路径）；没有文件时为空。粘贴到远程画面时，主程序据此决定要不要走文件通道。
+///
+/// # Errors
+/// 打不开剪贴板（原因给用户看）。
+pub fn read_clipboard_files() -> Result<Vec<std::path::PathBuf>, String> {
+    let mut clip = arboard::Clipboard::new().map_err(|e| format!("打不开剪贴板：{e}"))?;
+    Ok(clip.get().file_list().unwrap_or_default())
+}
+
 /// 密码管理器把内容标成敏感时不同步。
 #[cfg(windows)]
 fn concealed() -> bool {

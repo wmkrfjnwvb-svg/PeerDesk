@@ -178,17 +178,17 @@ pub struct Quiet<'a> {
 
 /// 现在没有任何窗口在用的不要画面的会话（下标是传入列表里的）：该断开了。
 ///
-/// `terminal` 是终端窗口里开着的设备（窗口关了就是空的），`files` 是文件管理窗口选中的会话（窗口关了是 `None`）。
+/// `terminal` 是终端窗口里开着的设备（窗口关了就是空的），`files` 是还用着文件连接的设备（文件管理窗口选中的、还有传输没结束的、正在准备粘贴的）。
 /// 终端窗口只算用它的终端用途，文件窗口只算文件用途：只开终端的会话，文件窗口开着也不会让它留着。
 #[must_use]
-pub fn idle(quiet: &[Quiet<'_>], terminal: &[String], files: Option<&str>) -> Vec<usize> {
+pub fn idle(quiet: &[Quiet<'_>], terminal: &[String], files: &[String]) -> Vec<usize> {
     quiet
         .iter()
         .enumerate()
         .filter(|(_, q)| {
             let by_terminal =
                 q.purpose.has(Purpose::TERMINAL) && terminal.iter().any(|t| t == q.title);
-            let by_files = q.purpose.has(Purpose::FILES) && files == Some(q.title);
+            let by_files = q.purpose.has(Purpose::FILES) && files.iter().any(|f| f == q.title);
             !(by_terminal || by_files)
         })
         .map(|(i, _)| i)
@@ -349,21 +349,23 @@ mod tests {
             },
         ];
         // 终端窗口开着 A，文件窗口开着 B：C 没人用
-        assert_eq!(idle(&q, &["A".to_owned()], Some("B")), vec![2]);
+        assert_eq!(idle(&q, &["A".to_owned()], &["B".to_owned()]), vec![2]);
         // 终端窗口关了（没有设备）：A 断开
-        assert_eq!(idle(&q, &[], Some("B")), vec![0, 2]);
+        assert_eq!(idle(&q, &[], &["B".to_owned()]), vec![0, 2]);
         // 文件窗口关了
-        assert_eq!(idle(&q, &["A".to_owned()], None), vec![1, 2]);
+        assert_eq!(idle(&q, &["A".to_owned()], &[]), vec![1, 2]);
         // 都关了：全部断开
-        assert_eq!(idle(&q, &[], None), vec![0, 1, 2]);
+        assert_eq!(idle(&q, &[], &[]), vec![0, 1, 2]);
         // C 同时被两个窗口用：关掉一个仍留着，两个都关才断开
         assert_eq!(
-            idle(&q, &["C".to_owned(), "A".to_owned()], Some("B")),
+            idle(&q, &["C".to_owned(), "A".to_owned()], &["B".to_owned()]),
             Vec::<usize>::new()
         );
-        assert_eq!(idle(&q, &["A".to_owned()], Some("C")), vec![1]);
-        assert_eq!(idle(&q[2..], &[], Some("C")), Vec::<usize>::new());
-        assert_eq!(idle(&q[2..], &[], None), vec![0]);
+        assert_eq!(idle(&q, &["A".to_owned()], &["C".to_owned()]), vec![1]);
+        assert_eq!(idle(&q[2..], &[], &["C".to_owned()]), Vec::<usize>::new());
+        assert_eq!(idle(&q[2..], &[], &[]), vec![0]);
+        // 窗口关了，但还有任务在传的几台设备（A 和 B）都留着
+        assert_eq!(idle(&q, &[], &["B".to_owned(), "C".to_owned()]), vec![0]);
     }
 
     #[test]
@@ -373,7 +375,7 @@ mod tests {
             purpose: Purpose::TERMINAL,
         }];
         // 文件窗口选着 A，但 A 只开了终端：文件窗口用不上它
-        assert_eq!(idle(&q, &[], Some("A")), vec![0]);
+        assert_eq!(idle(&q, &[], &["A".to_owned()]), vec![0]);
     }
 
     #[test]

@@ -917,10 +917,80 @@ pub struct Strings {
     pub devices_title: &'static str,
     /// 传输页标题。
     pub transfers_title: &'static str,
-    /// 传输页占位（第 2 步做实）。
-    pub transfers_soon: &'static str,
     /// 侧栏徽标的无障碍名称。
     pub transfers_count: &'static str,
+    /// 传输窗口和传输页的标题。
+    pub xfer_title: &'static str,
+    /// 粘贴文件时传输窗口的头部。
+    pub xfer_paste_head: &'static str,
+    /// 粘贴完成后的头部。
+    pub xfer_pasted_head: &'static str,
+    /// 第一次粘贴要先连文件通道。
+    pub xfer_connecting: &'static str,
+    /// 列表头部的合计。
+    pub xfer_summary: &'static str,
+    /// 一行任务右侧的速度和剩余时间。
+    pub xfer_speed_eta: &'static str,
+    /// 任务第二行：去哪里。
+    pub xfer_to: &'static str,
+    /// 单个取消的提示。
+    pub xfer_cancel: &'static str,
+    /// 头部按钮。
+    pub xfer_cancel_all: &'static str,
+    /// 全部取消的确认。
+    pub xfer_cancel_all_ask: &'static str,
+    /// 头部按钮。
+    pub xfer_clear_done: &'static str,
+    /// 连接断了。
+    pub xfer_waiting_link: &'static str,
+    /// 还没轮到。
+    pub xfer_queued: &'static str,
+    /// 任务完成。
+    pub xfer_done: &'static str,
+    /// 完成后的链接。
+    pub xfer_open_folder: &'static str,
+    /// 失败后的按钮。
+    pub xfer_retry: &'static str,
+    /// 任务被取消。
+    pub xfer_cancelled: &'static str,
+    /// 任务失败。
+    pub xfer_failed_why: &'static str,
+    /// 列表为空。
+    pub xfer_empty: &'static str,
+    /// 传输窗口的关闭按钮。
+    pub xfer_close: &'static str,
+    /// 文件通道连接失败。
+    pub xfer_why_ended: &'static str,
+    /// 对方不支持。
+    pub xfer_why_old: &'static str,
+    /// 连接超时。
+    pub xfer_why_timeout: &'static str,
+    /// 取不到对方目录。
+    pub xfer_why_places: &'static str,
+    /// 没有位置。
+    pub xfer_why_empty: &'static str,
+    /// 粘贴窗口里的说明。
+    pub xfer_big_note: &'static str,
+    /// 关窗口时的提示标题。
+    pub close_xfer_title: &'static str,
+    /// 关窗口时的提示正文。
+    pub close_xfer_body: &'static str,
+    /// 默认按钮。
+    pub close_xfer_keep: &'static str,
+    /// 危险按钮。
+    pub close_xfer_stop: &'static str,
+    /// 回到窗口。
+    pub close_xfer_back: &'static str,
+    /// 一个任务有多个条目时的名字。
+    pub xfer_and_more: &'static str,
+    /// 粘贴失败时的头部（原因在下面的提示条里）。
+    pub xfer_failed_head: &'static str,
+    /// 下载任务第二行：从哪里来。
+    pub xfer_from: &'static str,
+    /// 设备的文件会话没有了。
+    pub xfer_session_gone: &'static str,
+    /// 全部取消确认里的“不取消”。
+    pub xfer_confirm_keep: &'static str,
     /// 从最近连接里删掉一条之后的提示，{name} 是设备名。
     pub recent_removed: &'static str,
     /// 检查更新的线程没有给出结果就结束了。
@@ -1344,8 +1414,43 @@ pub const ZH: Strings = Strings {
     kind_code: "设备码",
     devices_title: "设备",
     transfers_title: "传输",
-    transfers_soon: "传输列表会放在这里。文件管理里的任务现在仍在文件管理窗口的底部。",
     transfers_count: "{n} 个进行中",
+    xfer_title: "传输",
+    xfer_paste_head: "正在把 {n} 个文件粘贴到 {name}",
+    xfer_pasted_head: "已把 {n} 个文件粘贴到 {name}",
+    xfer_connecting: "正在连接 {name} 的文件通道…",
+    xfer_summary: "{n} 个进行中 · {speed} · 剩余 {eta}",
+    xfer_speed_eta: "{speed} · 剩余 {eta}",
+    xfer_to: "→ {name}：{dir}",
+    xfer_cancel: "取消传输",
+    xfer_cancel_all: "全部取消",
+    xfer_cancel_all_ask: "取消全部 {n} 个传输吗？已经传完的文件会保留。",
+    xfer_clear_done: "清除已完成",
+    xfer_waiting_link: "等待连接恢复，将自动续传",
+    xfer_queued: "排队中",
+    xfer_done: "完成",
+    xfer_open_folder: "打开所在文件夹",
+    xfer_retry: "重试",
+    xfer_cancelled: "已取消",
+    xfer_failed_why: "失败：{why}",
+    xfer_empty: "没有传输任务。把文件拖进文件管理窗口，或在远程画面里粘贴文件。",
+    xfer_close: "关闭",
+    xfer_why_ended: "连不上 {name} 的文件通道：{why}",
+    xfer_why_old: "{name} 的 PeerDesk 版本太旧，不支持文件传输。请把对方升级到最新版后重试。",
+    xfer_why_timeout: "等了 {secs} 秒，还没连上 {name} 的文件通道。请确认对方在线、网络通畅后重新粘贴。",
+    xfer_why_places: "连上了，但取不到 {name} 上放文件的位置：{why}",
+    xfer_why_empty: "{name} 上没有可以放文件的文件夹（没有下载、主目录）。请在文件管理里选一个文件夹再传。",
+    xfer_big_note: "文件超过 20 MB，改用文件通道传输，不经过剪贴板。",
+    close_xfer_title: "还有 {n} 个文件正在传输",
+    close_xfer_body: "继续在后台传吗？关闭窗口后传输会在后台继续，可以在主窗口“传输”里看进度。",
+    close_xfer_keep: "继续在后台传",
+    close_xfer_stop: "结束传输并关闭",
+    close_xfer_back: "取消",
+    xfer_and_more: "{first} 等 {n} 项",
+    xfer_failed_head: "没能把 {n} 个文件粘贴到 {name}",
+    xfer_from: "← {name}：{dir}",
+    xfer_session_gone: "文件通道已经关闭",
+    xfer_confirm_keep: "保留",
     recent_removed: "已从最近连接中删除 {name}",
     update_aborted: "检查没有完成，请再试一次",
 };
@@ -1768,8 +1873,43 @@ pub const EN: Strings = Strings {
     kind_code: "Device code",
     devices_title: "Devices",
     transfers_title: "Transfers",
-    transfers_soon: "The transfer list will live here. Tasks started in the file manager are still listed at the bottom of its window.",
     transfers_count: "{n} in progress",
+    xfer_title: "Transfers",
+    xfer_paste_head: "Pasting {n} files to {name}",
+    xfer_pasted_head: "Pasted {n} files to {name}",
+    xfer_connecting: "Connecting the file channel to {name}…",
+    xfer_summary: "{n} active · {speed} · {eta} left",
+    xfer_speed_eta: "{speed} · {eta} left",
+    xfer_to: "→ {name}: {dir}",
+    xfer_cancel: "Cancel transfer",
+    xfer_cancel_all: "Cancel all",
+    xfer_cancel_all_ask: "Cancel all {n} transfers? Files already transferred are kept.",
+    xfer_clear_done: "Clear completed",
+    xfer_waiting_link: "Waiting for the connection, will resume automatically",
+    xfer_queued: "Queued",
+    xfer_done: "Done",
+    xfer_open_folder: "Open folder",
+    xfer_retry: "Retry",
+    xfer_cancelled: "Cancelled",
+    xfer_failed_why: "Failed: {why}",
+    xfer_empty: "No transfers. Drag files into the file manager, or paste files in the remote view.",
+    xfer_close: "Close",
+    xfer_why_ended: "Cannot reach the file channel of {name}: {why}",
+    xfer_why_old: "The PeerDesk on {name} is too old for file transfer. Update it and try again.",
+    xfer_why_timeout: "Waited {secs} s but the file channel to {name} is not up. Check that it is online, then paste again.",
+    xfer_why_places: "Connected, but could not find a place on {name} to put the files: {why}",
+    xfer_why_empty: "{name} has no folder to receive files (no Downloads or home). Pick a folder in the file manager.",
+    xfer_big_note: "Over 20 MB: sent through the file channel instead of the clipboard.",
+    close_xfer_title: "{n} files are still transferring",
+    close_xfer_body: "Keep transferring in the background? Transfers continue after the window closes; see them under Transfers in the main window.",
+    close_xfer_keep: "Keep transferring in background",
+    close_xfer_stop: "Stop transfers and close",
+    close_xfer_back: "Cancel",
+    xfer_and_more: "{first} and {n} more",
+    xfer_failed_head: "Could not paste {n} files to {name}",
+    xfer_from: "← {name}: {dir}",
+    xfer_session_gone: "The file channel was closed",
+    xfer_confirm_keep: "Keep",
     recent_removed: "Removed {name} from recent connections",
     update_aborted: "The check did not finish, please try again",
 };

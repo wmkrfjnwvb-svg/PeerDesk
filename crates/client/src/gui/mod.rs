@@ -24,6 +24,8 @@ pub mod keys;
 pub mod launch;
 pub mod netinfo;
 pub mod password;
+pub mod paste;
+mod paste_window;
 pub mod power;
 pub mod power_host;
 pub mod presence;

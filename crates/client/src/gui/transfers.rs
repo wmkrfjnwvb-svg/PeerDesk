@@ -207,6 +207,8 @@ pub struct Task {
     pub finished_at: u64,
     /// 同名文件“两个都留”时改了名的：（原来的路径，最终保存的路径）。不是失败，但要让用户看到。
     pub saved_as: Vec<(String, String)>,
+    /// 走哪台设备的文件连接（会话标题）；空表示文件管理窗口当前选中的那台。只在内存里，记录里不存。
+    pub device: String,
 }
 
 impl Task {
@@ -291,6 +293,7 @@ impl Queue {
             started: None,
             finished_at: 0,
             saved_as: Vec::new(),
+            device: String::new(),
         };
         // 插在最后一个未结束的任务后面（结束的记录在下面）
         let at = self
@@ -333,13 +336,74 @@ impl Queue {
     /// 下一个该跑的任务（没有正在运行的、并且有排队的时候）。
     #[must_use]
     pub fn next(&self) -> Option<u64> {
+        self.next_where(|_| true)
+    }
+
+    /// 下一个该跑、并且 `ready` 说现在能跑的任务（例如它要的设备连上了）。
+    /// 排在前面但还不能跑的任务不挡后面的：一台设备没连上，不耽误别的设备。
+    #[must_use]
+    pub fn next_where(&self, ready: impl Fn(&Task) -> bool) -> Option<u64> {
         if self.tasks.iter().any(|t| t.state == State::Running) {
             return None;
         }
         self.tasks
             .iter()
-            .find(|t| t.state == State::Queued)
+            .find(|t| t.state == State::Queued && ready(t))
             .map(|t| t.id)
+    }
+
+    /// 指定任务走哪台设备的连接。
+    pub fn set_device(&mut self, id: u64, device: &str) {
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+            device.clone_into(&mut task.device);
+        }
+    }
+
+    /// 按编号取任务。
+    #[must_use]
+    pub fn get(&self, id: u64) -> Option<&Task> {
+        self.tasks.iter().find(|t| t.id == id)
+    }
+
+    /// 没结束的任务的编号。
+    #[must_use]
+    pub fn active_ids(&self) -> Vec<u64> {
+        self.tasks
+            .iter()
+            .filter(|t| !t.state.finished())
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// 走 `device` 的连接、还没结束的任务的编号。
+    #[must_use]
+    pub fn active_ids_on(&self, device: &str) -> Vec<u64> {
+        self.tasks
+            .iter()
+            .filter(|t| !t.state.finished() && t.device == device)
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// 走 `device` 的连接、还没结束的任务数。
+    #[must_use]
+    pub fn active_on(&self, device: &str) -> usize {
+        self.tasks
+            .iter()
+            .filter(|t| !t.state.finished() && t.device == device)
+            .count()
+    }
+
+    /// 有没有没结束的任务走 `device` 的连接（没结束的任务让这条连接留着）。
+    #[must_use]
+    pub fn devices_in_use(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for t in self.tasks.iter().filter(|t| !t.state.finished()) {
+            if !t.device.is_empty() && !out.contains(&t.device) {
+                out.push(t.device.clone());
+            }
+        }
+        out
     }
 
     /// 标成运行中。
@@ -395,14 +459,16 @@ impl Queue {
             return;
         };
         if matches!(task.state, State::Failed(_) | State::Cancelled) {
-            let (d, l, r, n) = (
+            let (d, l, r, n, device) = (
                 task.direction,
                 task.local_dir.clone(),
                 task.remote_dir.clone(),
                 task.names.clone(),
+                task.device.clone(),
             );
             self.tasks.retain(|t| t.id != id);
-            let _ = self.add(d, l, r, n);
+            let new = self.add(d, l, r, n);
+            self.set_device(new, &device);
         }
     }
 
@@ -531,7 +597,13 @@ impl Runner {
     }
 
     /// 每帧调用：收尾跑完的任务；空闲并且有连接时开始下一个。返回有没有任务刚结束（要存记录）。
-    pub fn tick(&mut self, queue: &mut Queue, link: Option<&Arc<peerdesk_net::Link>>) -> bool {
+    ///
+    /// `link_of` 按任务要的设备（`Task::device`，空表示窗口选中的那台）给出它的文件连接。
+    pub fn tick(
+        &mut self,
+        queue: &mut Queue,
+        link_of: &dyn Fn(&str) -> Option<Arc<peerdesk_net::Link>>,
+    ) -> bool {
         let mut ended = false;
         if let Some((id, handle)) = self.current.take_if(|(_, h)| h.is_finished()) {
             let label = queue
@@ -553,9 +625,10 @@ impl Runner {
             ended = true;
         }
         if self.current.is_none() {
-            if let (Some(link), Some(id)) = (link, queue.next()) {
-                if let Some(task) = queue.start(id, Instant::now()) {
-                    let (link, task) = (Arc::clone(link), task.clone());
+            if let Some(id) = queue.next_where(|t| link_of(&t.device).is_some()) {
+                let link = queue.get(id).and_then(|t| link_of(&t.device));
+                if let (Some(link), Some(task)) = (link, queue.start(id, Instant::now())) {
+                    let task = task.clone();
                     let handle = self.rt.spawn(async move {
                         let results = match task.direction {
                             Direction::Upload => {
@@ -733,6 +806,7 @@ fn decode(line: &str) -> Option<Task> {
         started: None,
         finished_at: at.parse().ok()?,
         saved_as,
+        device: String::new(),
     })
 }
 
@@ -848,6 +922,60 @@ mod tests {
         q.finish(999, State::Cancelled);
         q.retry(999);
         assert!(q.start(999, t0).is_none());
+    }
+
+    #[test]
+    fn tasks_know_their_device_and_not_ready_ones_do_not_block_others() {
+        let mut q = Queue::default();
+        let a = q.add(
+            Direction::Upload,
+            "/l".into(),
+            "/r".into(),
+            vec!["a".into()],
+        );
+        let b = q.add(
+            Direction::Upload,
+            "/l".into(),
+            "/r".into(),
+            vec!["b".into()],
+        );
+        let c = q.add(
+            Direction::Download,
+            "/l".into(),
+            "/r".into(),
+            vec!["c".into()],
+        );
+        q.set_device(a, "A");
+        q.set_device(b, "B");
+        q.set_device(99, "nobody");
+        // A 没连上：不挡 B
+        assert_eq!(q.next_where(|t| t.device == "B"), Some(b));
+        assert_eq!(q.next_where(|t| t.device == "Z"), None);
+        assert_eq!(q.next(), Some(a));
+        assert_eq!(q.get(c).map(|t| t.device.as_str()), Some(""));
+        assert!(q.get(99).is_none());
+        assert_eq!(q.active_ids(), vec![a, b, c]);
+        assert_eq!(q.active_ids_on("B"), vec![b]);
+        assert_eq!(q.active_on("A"), 1);
+        assert_eq!(q.active_on("none"), 0);
+        // 空设备名（文件管理窗口选中的那台）不算“用着某台设备”
+        assert_eq!(q.devices_in_use(), vec!["A".to_owned(), "B".to_owned()]);
+        // 有任务在跑时谁也不能开始
+        let _ = q.start(a, Instant::now());
+        assert_eq!(q.next_where(|_| true), None);
+        // 结束的不再占着设备
+        q.finish(a, State::Done(1));
+        q.finish(b, State::Cancelled);
+        assert_eq!(q.devices_in_use(), Vec::<String>::new());
+        assert_eq!(q.active_on("A"), 0);
+        // 重试保留设备
+        q.retry(b);
+        let again = q
+            .tasks()
+            .iter()
+            .find(|t| t.names == ["b"] && !t.state.finished())
+            .unwrap();
+        assert_eq!(again.device, "B");
     }
 
     #[test]
@@ -984,7 +1112,7 @@ mod tests {
     fn run_until_idle(runner: &mut Runner, q: &mut Queue, link: &Arc<peerdesk_net::Link>) {
         let until = Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            let _ = runner.tick(q, Some(link));
+            let _ = runner.tick(q, &|_: &str| Some(Arc::clone(link)));
             if !runner.busy() && q.next().is_none() {
                 return;
             }
@@ -1016,7 +1144,7 @@ mod tests {
             remote_s.clone(),
             vec!["夹".into(), "big.bin".into()],
         );
-        assert!(!runner.tick(&mut q, None));
+        assert!(!runner.tick(&mut q, &|_: &str| None));
         assert!(!runner.busy());
         // 上传，再下载回来
         let down = q.add(
@@ -1076,7 +1204,7 @@ mod tests {
             remote_s.clone(),
             vec!["huge.bin".into()],
         );
-        let _ = runner.tick(&mut q, Some(&link));
+        let _ = runner.tick(&mut q, &|_: &str| Some(Arc::clone(&link)));
         assert!(runner.busy());
         runner.cancel(&mut q, big);
         assert_eq!(state(&q, big), State::Cancelled);

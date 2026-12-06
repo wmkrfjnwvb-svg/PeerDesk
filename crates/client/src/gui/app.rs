@@ -1050,14 +1050,21 @@ impl App {
         self.devices_section(ui, p);
     }
 
-    /// 传输页（第 2 步做实：传输列表、粘贴文件的进度窗口）。现在放文件管理的入口。
+    /// 传输页：所有传输任务的列表（和粘贴文件的进度窗口、文件管理里是同一份数据），右上角开文件管理。
     fn transfers_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
-        self.page_header(ui, p, s.transfers_title);
-        let _ = muted(ui, p, s.transfers_soon);
-        ui.add_space(space::S12);
-        self.files_page(ui, p);
+        self.page_header_with(ui, p, s.transfers_title, |app, ui| {
+            let can = app.can_open_files();
+            let tip = if can { "" } else { s.files_need_session };
+            if secondary_button(ui, p, s.open_files, ControlSize::Medium, can)
+                .on_disabled_hover_text(tip)
+                .clicked()
+            {
+                app.open_file_manager();
+            }
+        });
+        self.files.transfers_list(ui, p);
     }
 
     fn new(ctx: &egui::Context, s: &'static Strings, lock: Option<std::fs::File>) -> Self {
@@ -1223,7 +1230,7 @@ impl App {
                 purpose: v.purpose(),
             })
             .collect();
-        let idle = super::launch::idle(&list, &self.terminal.devices(), self.files.in_use());
+        let idle = super::launch::idle(&list, &self.terminal.devices(), &self.files.devices());
         let gone: Vec<usize> = idle.iter().filter_map(|i| quiet.get(*i).copied()).collect();
         // 从后往前删，下标不乱；丢掉 Viewer 就断开连接
         for i in gone.into_iter().rev() {
@@ -1296,7 +1303,7 @@ impl App {
             .as_ref()
             .map_or(Intent::Remote, |r| self.launch.take_for(&r.addr));
         let password = self.form_password.clone();
-        self.start_session(target, password, intent, remember);
+        self.start_session(target, password, intent, remember, true);
     }
 
     /// 连一次 `target`，用途按 `intent`。终端、文件的连接替掉同一台设备上已经结束的同一用途的会话
@@ -1307,6 +1314,7 @@ impl App {
         password: String,
         intent: Intent,
         remember: Option<Remember>,
+        show: bool,
     ) {
         self.serial += 1;
         let title = super::launch::title_of(&target);
@@ -1350,7 +1358,34 @@ impl App {
             .with_origin(super::launch::Origin { target, password });
         viewer.set_reconnect(again, book_addr);
         self.views.push((viewer, remember));
-        self.open_tool(intent, &title);
+        if show {
+            self.open_tool(intent, &title);
+        }
+    }
+
+    /// 在远程画面里按了粘贴：剪贴板里是文件、而且超过剪贴板同步能带的大小（20 MB / 1000 个）时，
+    /// 走这台设备的文件通道（没有就连，不弹文件管理窗口），弹传输窗口显示进度。
+    /// 带得动的由剪贴板同步推到对方剪贴板，对方自己粘贴，这里不管（不传两遍）。
+    fn on_paste(&mut self, title: &str, origin: Option<super::launch::Origin>, name: &str) {
+        use peerdesk_core::clipboard::{FILES_LIMIT, MAX_FILES};
+        let paths = match peerdesk_platform::read_clipboard_files() {
+            Ok(paths) => paths,
+            Err(e) => {
+                log::warn!("粘贴：{e}");
+                return;
+            }
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let scan = super::paste::scan(&paths, FILES_LIMIT, MAX_FILES);
+        if !super::paste::needs_channel(scan, FILES_LIMIT, MAX_FILES) {
+            return;
+        }
+        // 没有连接时连（不弹文件管理窗口）；连不了的原因由粘贴窗口自己说
+        let _ = self.ensure_beside(title, origin, Intent::Files, false);
+        let count = paths.len();
+        self.files.paste_files(title, name, paths, count);
     }
 
     /// 打开 `intent` 对应的窗口（远程控制是观看窗口，自己会开，这里什么都不做）。
@@ -1394,10 +1429,36 @@ impl App {
     /// 远程画面窗口里点了“终端”“文件”：这台设备已经有这个用途的连接就用它，没有就按画面会话的
     /// 连接信息另连一条不要画面的（各走各的连接，不挤画面的流量）。
     fn open_beside(&mut self, title: &str, origin: Option<super::launch::Origin>, intent: Intent) {
+        self.ensure_beside(title, origin, intent, true);
+    }
+
+    /// 同 [`Self::open_beside`]，`show` 为假时只保证连接在、不弹窗口（粘贴文件走文件通道，进度在传输窗口里）。
+    /// 返回连接是不是已经有（或刚开始连）：没有原画面会话的连接信息、连不了时为假。
+    fn ensure_beside(
+        &mut self,
+        title: &str,
+        origin: Option<super::launch::Origin>,
+        intent: Intent,
+        show: bool,
+    ) -> bool {
         let plan = super::launch::plan(intent, title, &self.known());
         match (plan, origin) {
-            (Plan::Connect, Some(o)) => self.start_session(o.target, o.password, intent, None),
-            (Plan::Reuse(_) | Plan::Connect, _) => self.open_tool(intent, title),
+            (Plan::Connect, Some(o)) => {
+                self.start_session(o.target, o.password, intent, None, show);
+                true
+            }
+            (Plan::Connect, None) => {
+                if show {
+                    self.open_tool(intent, title);
+                }
+                false
+            }
+            (Plan::Reuse(_), _) => {
+                if show {
+                    self.open_tool(intent, title);
+                }
+                true
+            }
         }
     }
 
@@ -2475,29 +2536,30 @@ impl App {
         self.recent_section(ui, p);
     }
 
-    /// “文件管理”页。文件管理走一个会话的连接（远程画面的，或只开文件的）：没有会话时说明怎么开始，有就打开文件管理。
-    fn files_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
-        panel(ui, p, |ui| {
-            let has_files = self
-                .views
-                .iter()
-                .any(|(v, _)| Tool::Files.serves(v.purpose()));
-            // 只开着远程画面：点了另连一条文件的连接（不用画面那条）
-            let picture = self
-                .views
-                .iter()
-                .find(|(v, _)| v.purpose().picture() && super::launch::alive(v.phase()))
-                .map(|(v, _)| (v.title().to_owned(), v.origin().cloned()));
-            if !has_files && picture.is_none() {
-                empty_state(ui, p, icon::FOLDER_OPEN, s.files_need_session);
-            } else if primary_button(ui, p, s.open_files, ControlSize::Large, true).clicked() {
-                match picture.filter(|_| !has_files) {
-                    Some((title, origin)) => self.open_beside(&title, origin, Intent::Files),
-                    None => self.files.open = true,
-                }
-            }
-        });
+    /// 有没有会话可以开文件管理：已经有文件连接，或者有一个活着的远程画面（可以另连一条文件的）。
+    fn can_open_files(&self) -> bool {
+        self.views.iter().any(|(v, _)| {
+            Tool::Files.serves(v.purpose())
+                || (v.purpose().picture() && super::launch::alive(v.phase()))
+        })
+    }
+
+    /// 打开文件管理。文件管理走一个会话的连接（只开文件的，或者按远程画面的信息另连一条）。
+    fn open_file_manager(&mut self) {
+        let has_files = self
+            .views
+            .iter()
+            .any(|(v, _)| Tool::Files.serves(v.purpose()));
+        // 只开着远程画面：点了另连一条文件的连接（不用画面那条）
+        let picture = self
+            .views
+            .iter()
+            .find(|(v, _)| v.purpose().picture() && super::launch::alive(v.phase()))
+            .map(|(v, _)| (v.title().to_owned(), v.origin().cloned()));
+        match picture.filter(|_| !has_files) {
+            Some((title, origin)) => self.open_beside(&title, origin, Intent::Files),
+            None => self.files.open = true,
+        }
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -3190,8 +3252,12 @@ impl eframe::App for App {
         let mut remembered = Vec::new();
         let mut open_files = None;
         let mut open_terminal = None;
+        let mut pasted = None;
+        let mut stopped: Vec<String> = Vec::new();
         // 重启对方电脑后在等它回来的窗口：把订阅看到的对方状态交给它
         for (viewer, _) in &mut self.views {
+            // 关画面窗口时要问“还有文件在传，继续在后台吗”：告诉它这台设备上还有几个没传完
+            viewer.set_busy_transfers(self.files.active_on(viewer.title()));
             if viewer.power_waiting() {
                 let state = viewer
                     .book_addr()
@@ -3210,6 +3276,16 @@ impl eframe::App for App {
             if outcome.open_terminal {
                 open_terminal = Some((viewer.title().to_owned(), viewer.origin().cloned()));
             }
+            if outcome.pasted {
+                pasted = Some((
+                    viewer.title().to_owned(),
+                    viewer.origin().cloned(),
+                    outcome.peer.1.clone(),
+                ));
+            }
+            if outcome.stop_transfers {
+                stopped.push(viewer.title().to_owned());
+            }
             // 认证通过、握手完成（对方的系统和电脑名到了）才记进最近连接：以前链路一通就记，
             // 那时名字还没到，记录里一直没有电脑名；密码输错的连接也被记了进去
             if outcome.established {
@@ -3219,6 +3295,12 @@ impl eframe::App for App {
             }
             outcome.open
         });
+        for title in stopped {
+            self.files.stop_device(&title);
+        }
+        if let Some((title, origin, name)) = pasted {
+            self.on_paste(&title, origin, &name);
+        }
         // 文件管理：走这台设备自己的文件连接（不用画面、终端那条）
         if let Some((title, origin)) = open_files {
             self.open_beside(&title, origin, Intent::Files);

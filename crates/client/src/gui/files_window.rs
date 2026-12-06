@@ -28,6 +28,8 @@ use super::explorer::{
 };
 use super::files::{child, duration_text, parent, size_text, time_text, Pane};
 use super::i18n::Strings;
+use super::paste::{self, CloseChoice, Job};
+use super::paste_window;
 use super::reasons::transfer_failed;
 use super::theme::{font, icon, space, Palette};
 use super::transfers::{Direction, Queue, Runner, State};
@@ -57,6 +59,11 @@ enum Pending {
     /// 删除、重命名、移动：不管成败都重新列一遍（可能只做成了一部分）。
     Edit(Receiver<Result<Reply, String>>),
 }
+
+/// 截图台：`PEERDESK_GUI_XFER_DEMO=paste|connecting|failed|close` 摆好传输场景（只给截图用）。
+const DEMO_ENV: &str = "PEERDESK_GUI_XFER_DEMO";
+/// 截图台场景里的那台设备。
+const DEMO_DEVICE: &str = "demo-mac-mini";
 
 #[derive(Debug)]
 /// 一个可以连的会话：标题和连接（对方不支持文件管理或还没连上时为 `None`）。
@@ -130,6 +137,19 @@ pub struct FilesWindow {
     remote: Pane,
     queue: Queue,
     runner: Result<Runner, String>,
+    /// 在远程画面里粘贴文件的几次传输（和文件管理共用上面的队列）。
+    jobs: Vec<Job>,
+    next_job: u64,
+    /// 向对方要“放哪里”的请求（任务编号，回答）。
+    job_asks: Vec<(u64, Receiver<Result<Reply, String>>)>,
+    /// 文件连接还连着的设备（会话标题），每帧更新：传输列表据此说“等待连接恢复”。
+    up: Vec<String>,
+    /// 设备名（标题 → 电脑名），粘贴时记下，列表里用。
+    names: Vec<(String, String)>,
+    /// 关窗口时正在问“还在传，继续在后台吗”。
+    closing: bool,
+    /// 截图台：摆好的传输场景（见 [`DEMO_ENV`]）；只有截图时有值。
+    demo: Option<String>,
     data_dir: PathBuf,
     /// 选中的会话（标题）。
     session: Option<String>,
@@ -183,6 +203,13 @@ impl FilesWindow {
             remote: Pane::default(),
             queue: Queue::load(&data_dir),
             runner: Runner::new().map_err(|e| format!("起不了传输线程：{e}")),
+            jobs: Vec::new(),
+            next_job: 0,
+            job_asks: Vec::new(),
+            up: Vec::new(),
+            names: Vec::new(),
+            closing: false,
+            demo: None,
             data_dir,
             session: None,
             link_seen: None,
@@ -203,7 +230,119 @@ impl FilesWindow {
         if let Ok(mode) = std::env::var("PEERDESK_GUI_FILES_DEMO") {
             window.demo(&mode);
         }
+        if let Ok(mode) = std::env::var(DEMO_ENV) {
+            window.demo_transfers(&mode);
+        }
         window
+    }
+
+    /// 截图台：摆好传输场景。`paste` 一次粘贴在传（有在传的、排队的、完成的、失败的、取消的）、
+    /// `connecting` 第一次粘贴正在连文件通道、`failed` 连不上的失败、`close` 文件管理窗口里问“继续在后台传吗”。
+    fn demo_transfers(&mut self, mode: &str) {
+        use super::transfers::{FileProblem, TransferFailure};
+        use std::sync::atomic::Ordering::Relaxed;
+        const GB: u64 = 1024 * 1024 * 1024;
+        const MB: u64 = 1024 * 1024;
+        self.demo = Some(mode.to_owned());
+        let device = DEMO_DEVICE;
+        self.names
+            .push((device.to_owned(), "Mac mini (Office)".to_owned()));
+        let now = Instant::now();
+        let mut job = Job::new(
+            1,
+            device,
+            "Mac mini (Office)",
+            vec![PathBuf::from("/home/me/Projects/Archive-2026.zip")],
+            5,
+            now,
+        );
+        self.next_job = 1;
+        if mode == "connecting" {
+            self.jobs.push(job);
+            return;
+        }
+        if mode == "failed" {
+            job.stage = paste::Stage::Failed(paste::Why::Timeout(60));
+            self.jobs.push(job);
+            return;
+        }
+        let add = |q: &mut Queue, up: bool, names: &[&str], remote: &str, done: u64, total: u64| {
+            let id = q.add(
+                if up {
+                    Direction::Upload
+                } else {
+                    Direction::Download
+                },
+                PathBuf::from("/home/me/Projects"),
+                remote.to_owned(),
+                names.iter().map(|n| (*n).to_owned()).collect(),
+            );
+            q.set_device(id, device);
+            if let Some(t) = q.get(id) {
+                t.progress.done.store(done, Relaxed);
+                t.progress.total.store(total, Relaxed);
+            }
+            id
+        };
+        let q = &mut self.queue;
+        let running = add(
+            q,
+            true,
+            &["Archive-2026.zip"],
+            "/Users/ops/Downloads",
+            1229 * MB,
+            3 * GB + 400 * MB,
+        );
+        let _ = q.start(
+            running,
+            now.checked_sub(Duration::from_secs(31)).unwrap_or(now),
+        );
+        let queued = add(
+            q,
+            true,
+            &["design-assets", "notes.md", "logo.png"],
+            "/Users/ops/Downloads",
+            0,
+            640 * MB,
+        );
+        let done = add(
+            q,
+            true,
+            &["build.log"],
+            "/Users/ops/Downloads",
+            48 * MB,
+            48 * MB,
+        );
+        let failed = add(q, true, &["backup.tar"], "/Users/ops/Downloads", 0, 6 * GB);
+        let cancelled = add(
+            q,
+            true,
+            &["video-draft.mov"],
+            "/Users/ops/Downloads",
+            300 * MB,
+            2 * GB,
+        );
+        q.finish(done, State::Done(1));
+        q.finish(
+            failed,
+            State::Failed(TransferFailure {
+                file: "backup.tar".to_owned(),
+                problem: FileProblem::DiskFull,
+                details: "backup.tar：对方磁盘已满".to_owned(),
+            }),
+        );
+        q.finish(cancelled, State::Cancelled);
+        job.stage = paste::Stage::Queued;
+        job.dest = Some("/Users/ops/Downloads".to_owned());
+        job.tasks = vec![running, queued];
+        if mode != "close" {
+            self.jobs.push(job);
+        }
+        if mode == "close" {
+            self.open = true;
+            self.closing = true;
+            self.session = Some(device.to_owned());
+        }
     }
 
     /// 截图台：把本机栏摆成某个状态（展开了子文件夹、右键菜单开着、正在重命名、删除确认）。
@@ -266,14 +405,34 @@ impl FilesWindow {
         }
     }
 
-    /// 窗口开着时选中的会话（标题）；窗口没开为 `None`。只开了文件的会话据此判断窗口还要不要它。
+    /// 还用着文件连接的设备（会话标题）：窗口开着时选中的、还有传输没结束的、正在准备粘贴的。
+    /// 只开了文件的会话据此判断还要不要留着：窗口关了但还在传，连接不能断。
     #[must_use]
-    pub fn in_use(&self) -> Option<&str> {
-        if self.open {
-            self.session.as_deref()
-        } else {
-            None
+    pub fn devices(&self) -> Vec<String> {
+        let mut out = self.queue.devices_in_use();
+        let others = self
+            .jobs
+            .iter()
+            .filter(|j| j.preparing())
+            .map(|j| j.device.clone())
+            .chain(self.open.then(|| self.session.clone()).flatten());
+        for device in others {
+            if !out.contains(&device) {
+                out.push(device);
+            }
         }
+        out
+    }
+
+    /// `device` 上还没传完的任务数（关远程画面窗口时问要不要后台继续）。
+    #[must_use]
+    pub fn active_on(&self, device: &str) -> usize {
+        self.queue.active_on(device)
+            + self
+                .jobs
+                .iter()
+                .filter(|j| j.device == device && j.preparing())
+                .count()
     }
 
     fn link<'a>(&self, sessions: &'a [Session]) -> Option<&'a Arc<Link>> {
@@ -493,12 +652,16 @@ impl FilesWindow {
         if names.is_empty() || remote_dir.is_empty() || local_dir.is_empty() {
             return;
         }
-        let _ = self.queue.add(
+        let id = self.queue.add(
             direction,
             PathBuf::from(local_dir),
             remote_dir.to_owned(),
             names,
         );
+        // 记下走哪台设备：关了窗口、或者窗口换了设备，任务还是传给它
+        if let Some(device) = self.session.clone() {
+            self.queue.set_device(id, &device);
+        }
     }
 
     /// 把 `from` 栏的这些项（按所在目录分组）传到另一栏的 `to_dir`。
@@ -944,55 +1107,341 @@ impl FilesWindow {
         self.queue.active_count()
     }
 
-    /// 显示窗口。`sessions` 是当前的远程会话。
+    /// 每帧调用：窗口关着也要跑——传输、粘贴的连接和进度窗口都不依赖文件管理窗口开不开。
+    /// `sessions` 是当前的远程会话。
     pub fn show(&mut self, ctx: &egui::Context, sessions: &[Session]) {
-        if !self.open {
-            return;
-        }
-        // 还没选，或选的会话没了（只开文件的会话在窗口关掉时断开）：换成第一个
-        if self
-            .session
-            .as_ref()
-            .is_none_or(|t| !sessions.iter().any(|s| &s.title == t))
+        // 开着窗口时，选中的会话没了（只开文件的会话在窗口关掉时断开）：换成第一个
+        if self.open
+            && self
+                .session
+                .as_ref()
+                .is_none_or(|t| !sessions.iter().any(|s| &s.title == t))
         {
             self.session = sessions.first().map(|s| s.title.clone());
         }
         let link = self.link(sessions).cloned();
-        // 换了连接（新会话或重连）：重新取对方的位置
-        let key = link.as_ref().map(|l| Arc::as_ptr(l) as usize);
-        if key != self.link_seen {
-            self.link_seen = key;
-            self.remote = Pane::default();
-            self.remote_ui = PaneUi::default();
-            self.clip = self.clip.take().filter(|c| c.side == Side::Local);
-            if let Some(rx) = self.ask(link.as_ref(), Request::Places) {
-                self.pending.push(Pending::Places(rx));
-            }
+        self.up = sessions
+            .iter()
+            .filter(|s| s.link.is_some())
+            .map(|s| s.title.clone())
+            .collect();
+        if self.demo.is_some() {
+            self.up.push(DEMO_DEVICE.to_owned());
         }
-        self.collect(link.as_ref());
+        if self.open {
+            // 换了连接（新会话或重连）：重新取对方的位置
+            let key = link.as_ref().map(|l| Arc::as_ptr(l) as usize);
+            if key != self.link_seen {
+                self.link_seen = key;
+                self.remote = Pane::default();
+                self.remote_ui = PaneUi::default();
+                self.clip = self.clip.take().filter(|c| c.side == Side::Local);
+                if let Some(rx) = self.ask(link.as_ref(), Request::Places) {
+                    self.pending.push(Pending::Places(rx));
+                }
+            }
+            self.collect(link.as_ref());
+        }
+        let window_link = link.clone();
+        let link_of = |device: &str| -> Option<Arc<Link>> {
+            if device.is_empty() {
+                window_link.clone()
+            } else {
+                sessions
+                    .iter()
+                    .find(|s| s.title == device)
+                    .and_then(|s| s.link.clone())
+            }
+        };
         if let Ok(runner) = &mut self.runner {
-            if runner.tick(&mut self.queue, link.as_ref()) {
+            if runner.tick(&mut self.queue, &link_of) {
                 if let Err(e) = self.queue.save(&self.data_dir) {
                     log::warn!("保存传输记录失败：{e}");
                 }
                 // 传完了：刷新两栏
-                self.refresh(Side::Local, link.as_ref());
-                self.refresh(Side::Remote, link.as_ref());
+                if self.open {
+                    self.refresh(Side::Local, link.as_ref());
+                    self.refresh(Side::Remote, link.as_ref());
+                }
             }
         }
-        let busy = self.runner.as_ref().is_ok_and(Runner::busy) || !self.pending.is_empty();
-        let builder = ViewportBuilder::default()
-            .with_title("PeerDesk — 文件管理")
-            .with_inner_size([1100.0, 760.0])
-            .with_min_inner_size([640.0, 420.0]);
-        ctx.show_viewport_immediate(self.id, builder, |ctx, _| {
-            if ctx.input(|i| i.viewport().close_requested()) {
-                self.open = false;
-            }
-            self.ui(ctx, sessions, link.as_ref());
-        });
+        self.step_jobs(sessions);
+        self.show_jobs(ctx);
+        let busy = self.runner.as_ref().is_ok_and(Runner::busy)
+            || !self.pending.is_empty()
+            || !self.job_asks.is_empty()
+            || self.jobs.iter().any(Job::preparing);
+        if self.open {
+            let builder = ViewportBuilder::default()
+                .with_title("PeerDesk — 文件管理")
+                .with_inner_size([1100.0, 760.0])
+                .with_min_inner_size([640.0, 420.0]);
+            ctx.show_viewport_immediate(self.id, builder, |ctx, _| {
+                let active = self.queue.active_count();
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    if paste::ask_on_close(active) {
+                        // 还在传：先问继续在后台传，还是结束
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        self.closing = true;
+                    } else {
+                        self.open = false;
+                    }
+                }
+                self.ui(ctx, sessions, link.as_ref());
+                if self.closing && !paste::ask_on_close(active) {
+                    self.closing = false;
+                }
+                if self.closing {
+                    let p = Palette::of(ctx);
+                    match paste_window::close_dialog(ctx, &p, self.s, active) {
+                        Some(CloseChoice::Keep) => {
+                            self.closing = false;
+                            self.open = false;
+                        }
+                        Some(CloseChoice::Stop) => {
+                            self.closing = false;
+                            self.open = false;
+                            self.stop_all();
+                        }
+                        Some(CloseChoice::Back) => self.closing = false,
+                        None => {}
+                    }
+                }
+            });
+        }
         if busy {
             ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    // ───────────────────────── 粘贴文件、传输列表 ─────────────────────────
+
+    /// 在远程画面里粘贴了文件（`files` 个，含文件夹里的）：开一次粘贴，传到 `device`（会话标题）
+    /// 对方的下载文件夹。文件通道还没连好时先等（见 [`paste::Job::step`]）。
+    pub fn paste_files(&mut self, device: &str, name: &str, paths: Vec<PathBuf>, files: usize) {
+        // 连按两次粘贴键：上一次还没传完就不再开一次
+        let queue = &self.queue;
+        if self.jobs.iter().any(|j| {
+            j.same_as(device, &paths)
+                && (j.preparing()
+                    || j.tasks
+                        .iter()
+                        .any(|id| queue.get(*id).is_some_and(|t| !t.state.finished())))
+        }) {
+            return;
+        }
+        self.next_job += 1;
+        if !name.is_empty() && !self.names.iter().any(|(d, _)| d == device) {
+            self.names.push((device.to_owned(), name.to_owned()));
+        }
+        self.jobs.push(Job::new(
+            self.next_job,
+            device,
+            name,
+            paths,
+            files,
+            Instant::now(),
+        ));
+    }
+
+    /// 每次粘贴往前走一步：问对方放哪里、收回答、入队。
+    fn step_jobs(&mut self, sessions: &[Session]) {
+        // 截图台：摆好的粘贴不走真连接
+        if self.demo.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let mut asks: Vec<(u64, Option<Arc<Link>>)> = Vec::new();
+        for job in &mut self.jobs {
+            let state = match sessions.iter().find(|s| s.title == job.device) {
+                Some(session) => paste::link_state(
+                    &session.phase,
+                    session.link.is_some(),
+                    true,
+                    &job.name,
+                    self.s,
+                ),
+                None => paste::LinkState::Ended(self.s.xfer_session_gone.to_owned()),
+            };
+            if job.step(now, &state) == paste::Step::AskPlaces {
+                let link = sessions
+                    .iter()
+                    .find(|s| s.title == job.device)
+                    .and_then(|s| s.link.clone());
+                asks.push((job.id, link));
+            }
+        }
+        for (id, link) in asks {
+            match self.ask(link.as_ref(), Request::Places) {
+                Some(rx) => self.job_asks.push((id, rx)),
+                None => self.job_replied(id, Err("起不了传输线程".to_owned())),
+            }
+        }
+        use std::sync::mpsc::TryRecvError::{Disconnected, Empty};
+        for (id, rx) in std::mem::take(&mut self.job_asks) {
+            match rx.try_recv() {
+                Ok(Ok(Reply::Places(places))) => self.job_replied(id, Ok(places)),
+                Ok(Ok(Reply::Failed(why)) | Err(why)) => self.job_replied(id, Err(why)),
+                Ok(Ok(other)) => self.job_replied(id, Err(format!("对方的答复不对：{other:?}"))),
+                Err(Empty) => self.job_asks.push((id, rx)),
+                Err(Disconnected) => {
+                    self.job_replied(id, Err("对方没有回答，连接可能断了".to_owned()));
+                }
+            }
+        }
+        // 窗口关了、任务也都结束的粘贴不用再留着
+        let queue = &self.queue;
+        self.jobs.retain(|j| {
+            !(j.dismissed
+                && !j.preparing()
+                && j.tasks
+                    .iter()
+                    .all(|id| queue.get(*id).is_none_or(|t| t.state.finished())))
+        });
+    }
+
+    /// 对方回答了位置：入队（每个文件夹一个上传任务，走这台设备）。
+    fn job_replied(&mut self, id: u64, reply: Result<Vec<peerdesk_core::browse::Place>, String>) {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return;
+        };
+        let Some(groups) = job.on_places(reply) else {
+            return;
+        };
+        let (device, dest) = (job.device.clone(), job.dest.clone().unwrap_or_default());
+        let mut ids = Vec::new();
+        for (dir, names) in groups {
+            let task = self
+                .queue
+                .add(Direction::Upload, PathBuf::from(dir), dest.clone(), names);
+            self.queue.set_device(task, &device);
+            ids.push(task);
+        }
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            job.tasks = ids;
+        }
+    }
+
+    /// 画粘贴的传输窗口（没关的）。
+    fn show_jobs(&mut self, ctx: &egui::Context) {
+        if self.jobs.iter().all(|j| j.dismissed) {
+            return;
+        }
+        let p = Palette::of(ctx);
+        let (up, names) = (self.up.clone(), self.names.clone());
+        let is_up = |d: &str| d.is_empty() || up.iter().any(|u| u == d);
+        let name_of = |d: &str| {
+            names
+                .iter()
+                .find(|(t, _)| t == d)
+                .map_or_else(|| d.to_owned(), |(_, n)| n.clone())
+        };
+        let view = paste_window::View {
+            p: &p,
+            s: self.s,
+            now: Instant::now(),
+            up: &is_up,
+            name_of: &name_of,
+        };
+        let mut acts = Vec::new();
+        for job in self.jobs.iter().filter(|j| !j.dismissed) {
+            let tasks: Vec<&super::transfers::Task> = job
+                .tasks
+                .iter()
+                .filter_map(|id| self.queue.get(*id))
+                .collect();
+            acts.extend(paste_window::job_window(ctx, &view, job, &tasks));
+        }
+        self.apply(acts);
+    }
+
+    /// 主窗口“传输”页：所有任务的列表（和粘贴窗口、文件管理底部是同一份数据）。
+    pub fn transfers_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let (up, names) = (self.up.clone(), self.names.clone());
+        let is_up = |d: &str| d.is_empty() || up.iter().any(|u| u == d);
+        let name_of = |d: &str| {
+            names
+                .iter()
+                .find(|(t, _)| t == d)
+                .map_or_else(|| d.to_owned(), |(_, n)| n.clone())
+        };
+        let view = paste_window::View {
+            p,
+            s: self.s,
+            now: Instant::now(),
+            up: &is_up,
+            name_of: &name_of,
+        };
+        let tasks: Vec<&super::transfers::Task> = self.queue.tasks().iter().collect();
+        let acts = paste_window::list(ui, &view, &tasks);
+        self.apply(acts);
+    }
+
+    /// 界面上点的事：取消、重试、清除、打开文件夹、关粘贴窗口。
+    fn apply(&mut self, acts: Vec<paste_window::Action>) {
+        use paste_window::Action;
+        for act in acts {
+            match act {
+                Action::Cancel(id) => {
+                    if let Ok(r) = &mut self.runner {
+                        r.cancel(&mut self.queue, id);
+                    }
+                }
+                Action::CancelAll(ids) => {
+                    if let Ok(r) = &mut self.runner {
+                        for id in ids {
+                            r.cancel(&mut self.queue, id);
+                        }
+                    }
+                }
+                Action::Retry(id) => self.queue.retry(id),
+                Action::ClearDone => {
+                    self.queue.clear_finished();
+                    if let Err(e) = self.queue.save(&self.data_dir) {
+                        log::warn!("保存传输记录失败：{e}");
+                    }
+                }
+                Action::OpenFolder(path) => {
+                    if let Err(why) = super::app::open_folder(&path) {
+                        self.note = Some(why);
+                    }
+                }
+                Action::CloseJob(id) => {
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                        job.dismissed = true;
+                    }
+                }
+                Action::RetryJob(id) => {
+                    if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                        job.restart(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+
+    /// 结束这台设备上没传完的任务（关远程画面窗口时选了“结束传输并关闭”）。
+    pub fn stop_device(&mut self, device: &str) {
+        let ids = self.queue.active_ids_on(device);
+        self.apply(vec![paste_window::Action::CancelAll(ids)]);
+        for job in self
+            .jobs
+            .iter_mut()
+            .filter(|j| j.device == device && j.preparing())
+        {
+            job.stage = paste::Stage::Failed(paste::Why::Ended(self.s.xfer_cancelled.to_owned()));
+        }
+    }
+
+    /// 结束全部没传完的任务（关窗口时选了“结束传输并关闭”）。
+    pub fn stop_all(&mut self) {
+        let ids = self.queue.active_ids();
+        self.apply(vec![paste_window::Action::CancelAll(ids)]);
+        for job in &mut self.jobs {
+            if job.preparing() {
+                job.stage =
+                    paste::Stage::Failed(paste::Why::Ended(self.s.xfer_cancelled.to_owned()));
+            }
         }
     }
 

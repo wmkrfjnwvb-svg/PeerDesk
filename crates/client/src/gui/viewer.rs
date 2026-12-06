@@ -39,6 +39,10 @@ pub struct Outcome {
     pub open_files: bool,
     /// 点了工具条上的“终端”：打开这台设备的终端。
     pub open_terminal: bool,
+    /// 这一帧里按了粘贴（Ctrl/Cmd+V）：剪贴板里是文件时，由主程序决定要不要走文件通道。
+    pub pasted: bool,
+    /// 关窗口时选了“结束传输并关闭”：主程序结束这台设备上还没传完的任务。
+    pub stop_transfers: bool,
 }
 
 /// 一个观看窗口。
@@ -66,6 +70,10 @@ pub struct Viewer {
     show_upgrade: bool,
     /// 剪贴板提示和它出现的时刻（显示几秒后消失）。
     clip_toast: Option<(String, Instant)>,
+    /// 这台设备上还没传完的文件数（主程序每帧告诉它）：关窗口时要问“继续在后台传吗”。
+    busy_transfers: usize,
+    /// 正在问“继续在后台传吗”。
+    closing: bool,
     /// 被控端的系统（握手后得知），助手据此选快捷键。
     peer_os: PeerOs,
     /// 被控端的指纹（十六进制），连上之后才有。
@@ -198,6 +206,8 @@ impl Viewer {
             started: Instant::now(),
             show_upgrade: false,
             clip_toast: None,
+            busy_transfers: 0,
+            closing: false,
             peer_os: PeerOs::Unknown,
             peer_id: String::new(),
             peer_name: String::new(),
@@ -460,6 +470,11 @@ impl Viewer {
         self.handle.files_link()
     }
 
+    /// 这台设备上还没传完的文件数（关窗口时用）。
+    pub fn set_busy_transfers(&mut self, n: usize) {
+        self.busy_transfers = n;
+    }
+
     /// 画这个窗口。不要画面的会话没有窗口：只收事件、更新状态，连接进度和失败原因由用到它的
     /// 终端、文件管理窗口自己显示。
     pub fn show(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
@@ -483,6 +498,8 @@ impl Viewer {
             peer_id: self.peer_id.clone(),
             open_files: false,
             open_terminal: false,
+            pasted: false,
+            stop_transfers: false,
         };
         for event in self.handle.poll() {
             if let super::session::ViewEvent::Clipboard(note) = &event {
@@ -965,10 +982,37 @@ impl Viewer {
                 self.overlay = false;
             }
         }
+        outcome.pasted = matches!(self.phase, ViewPhase::Connected { .. })
+            && ctx.input(|i| i.events.iter().any(super::input::is_paste));
         self.forward_input(ctx, picture);
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.stop();
-            outcome.open = false;
+            if super::paste::ask_on_close(self.busy_transfers) {
+                // 这台设备上还有文件在传：先问继续在后台传，还是结束
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.closing = true;
+            } else {
+                self.stop();
+                outcome.open = false;
+            }
+        }
+        if self.closing && !super::paste::ask_on_close(self.busy_transfers) {
+            self.closing = false;
+        }
+        if self.closing {
+            let p = Palette::of(ctx);
+            match super::paste_window::close_dialog(ctx, &p, s, self.busy_transfers) {
+                Some(super::paste::CloseChoice::Keep) => {
+                    self.stop();
+                    outcome.open = false;
+                }
+                Some(super::paste::CloseChoice::Stop) => {
+                    outcome.stop_transfers = true;
+                    self.stop();
+                    outcome.open = false;
+                }
+                Some(super::paste::CloseChoice::Back) => self.closing = false,
+                None => {}
+            }
         }
         outcome
     }
