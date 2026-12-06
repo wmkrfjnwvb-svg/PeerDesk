@@ -14,10 +14,10 @@
 //! | Linux | systemd-logind 的 D-Bus 方法 `org.freedesktop.login1.Manager.Reboot(false)` / `PowerOff(false)` | systemd 文档 `org.freedesktop.login1(5)` |
 //!
 //! 这个文件里是不碰系统的逻辑（保险、命令、错误原因的翻译），照常计入覆盖率；调用系统接口的胶水在
-//! `winpower.rs`、`macpower.rs`、`linuxpower.rs`。
+//! `winpower.rs`、`macpower.rs`、`linuxpower.rs`；
+//! 真执行器 [`SystemPower`] 的 `execute`（过了保险就调系统接口）在 `power_sys.rs`，那个文件不计覆盖率（测试不能真的执行它）。
 
 use peerdesk_core::proto::PowerAction;
-use peerdesk_net::power::PowerExecutor;
 
 /// 设了这个环境变量就不执行真实的重启、关机（给演示和自动化环境用）。
 pub const DISABLE_ENV: &str = "PEERDESK_NO_POWER";
@@ -43,33 +43,6 @@ pub fn guard(has_env: impl Fn(&str) -> bool) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-impl PowerExecutor for SystemPower {
-    fn execute(&self, action: PowerAction) -> Result<(), String> {
-        guard(|name| std::env::var_os(name).is_some())?;
-        run(action)
-    }
-}
-
-#[cfg(windows)]
-fn run(action: PowerAction) -> Result<(), String> {
-    crate::winpower::execute(action)
-}
-
-#[cfg(target_os = "macos")]
-fn run(action: PowerAction) -> Result<(), String> {
-    crate::macpower::execute(action)
-}
-
-#[cfg(target_os = "linux")]
-fn run(action: PowerAction) -> Result<(), String> {
-    crate::linuxpower::execute(action)
-}
-
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-fn run(_: PowerAction) -> Result<(), String> {
-    Err("这个系统不支持远程重启、关机".into())
 }
 
 /// macOS：发给 loginwindow 的 AppleScript。`kAERestart` 的四字符代码是 `rest`、`kAEShutDown` 是 `shut`
@@ -152,16 +125,6 @@ mod tests {
         assert!(cargo.contains("开发构建"));
         let off = guard(|n| n == DISABLE_ENV).unwrap_err();
         assert!(off.contains(DISABLE_ENV));
-    }
-
-    /// 这个测试本身就是在 cargo 里跑的：真执行器必须拒绝，机器不会动。
-    #[test]
-    fn the_real_executor_never_acts_under_cargo() {
-        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() || cfg!(not(test)));
-        for action in [PowerAction::Restart, PowerAction::Shutdown] {
-            let why = SystemPower.execute(action).unwrap_err();
-            assert!(why.contains("开发构建"), "{why}");
-        }
     }
 
     #[test]

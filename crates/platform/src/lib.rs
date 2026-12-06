@@ -28,6 +28,7 @@ pub mod keymap;
 pub mod pixel;
 pub mod pointer;
 pub mod power;
+mod power_sys;
 pub mod session;
 pub mod timer;
 

@@ -758,6 +758,71 @@ fn picture_and_files_run_side_by_side_on_their_own_connections() {
     }
 }
 
+/// 远程重启、关机走真实会话：控制端请求，被控端先答“接受”并通知界面，到点执行；
+/// 测试构建里的执行器永远拒绝（不会真的动电脑），失败的原因要回到控制端。
+#[test]
+fn a_power_request_is_accepted_announced_to_the_ui_and_the_failure_comes_back() {
+    use peerdesk_core::proto::{PowerAction, PowerOutcome};
+    let (host_dir, ctrl_dir) = (temp_dir("h-power"), temp_dir("c-power"));
+    let (h, port, mut host_seen) = host(&host_dir, "pw", None);
+    let (repaint, _) = counter();
+    // 重启、关机只在远程画面的连接上提供（界面也是用这条连接发的）
+    let files = start_view(local(port, None), "pw", ctrl_dir.clone(), repaint);
+    let mut files_seen = Log::new();
+    wait_for(
+        || files.poll(),
+        &mut files_seen,
+        |e| matches!(e, ViewEvent::Connected { .. }),
+    );
+    let deadline = Instant::now() + WAIT;
+    let link = loop {
+        if let Some(link) = files.files_link() {
+            break link;
+        }
+        assert!(Instant::now() < deadline, "没有交出连接");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let rt = runtime().unwrap();
+    // 进程里的电源开关是各测试共用的，别的测试会短暂把它关掉：被拒绝（开关关着）时再试
+    let mut replies = Vec::new();
+    for _ in 0..20 {
+        replies.clear();
+        rt.block_on(peerdesk_net::power::request(
+            &link,
+            PowerAction::Restart,
+            |o| {
+                replies.push(o);
+            },
+        ))
+        .unwrap();
+        if matches!(replies.first(), Some(PowerOutcome::Accepted { .. })) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        matches!(replies.first(), Some(PowerOutcome::Accepted { .. })),
+        "{replies:?}"
+    );
+    assert!(
+        matches!(replies.get(1), Some(PowerOutcome::Failed { reason }) if reason.contains("测试构建不执行")),
+        "{replies:?}"
+    );
+    let HostEvent::PowerRequested { action, .. } = wait_for(
+        || h.poll(),
+        &mut host_seen,
+        |e| matches!(e, HostEvent::PowerRequested { .. }),
+    ) else {
+        panic!("不是 PowerRequested")
+    };
+    assert_eq!(action, PowerAction::Restart);
+    drop(files);
+    drop(h);
+    for d in [host_dir, ctrl_dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// 被控端在 `server` 上登记，控制端按设备码只走中继连过去，等到连上。
 fn relay_session(
     server: &TestServer,

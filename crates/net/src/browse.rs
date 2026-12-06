@@ -222,11 +222,14 @@ fn summarize(verb: &str, total: usize, failed: &[(String, String)]) -> Reply {
 /// 移到回收站。
 #[cfg(feature = "trash")]
 fn to_trash(path: &Path) -> Result<(), String> {
-    trash::delete(path).map_err(|e| {
-        format!(
-            "回收站用不了（{e}）。可以先清理回收站或检查它的权限；确定不要了，也可以在确认框里选“永久删除”（删了找不回来）"
-        )
-    })
+    trash::delete(path).map_err(|e| trash_failure_text(&e))
+}
+
+/// 回收站报错 → 给用户看的原因和办法（拒绝，不悄悄改成永久删除，所以要说清怎么办）。
+fn trash_failure_text(e: &dyn std::fmt::Display) -> String {
+    format!(
+        "回收站用不了（{e}）。可以先清理回收站或检查它的权限；确定不要了，也可以在确认框里选“永久删除”（删了找不回来）"
+    )
 }
 
 /// 这个构建没有回收站：拒绝，不改成永久删除。
@@ -880,6 +883,22 @@ mod tests {
         }
         std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o700))
             .unwrap();
+    }
+
+    #[test]
+    fn a_trash_failure_keeps_the_system_reason_and_offers_both_ways_out() {
+        let why = trash_failure_text(&"磁盘已满");
+        assert!(why.contains("磁盘已满"), "要带系统的原话：{why}");
+        assert!(
+            why.contains("清理回收站") && why.contains("检查它的权限"),
+            "{why}"
+        );
+        // 不是静默改成永久删除：只是告诉用户可以自己选
+        assert!(
+            why.contains("永久删除") && why.contains("找不回来"),
+            "{why}"
+        );
+        assert!(trash_failure_text(&std::io::Error::other("拒绝访问")).contains("拒绝访问"));
     }
 
     #[test]
