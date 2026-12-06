@@ -673,6 +673,91 @@ fn a_session_without_a_picture_works_while_the_screen_is_locked_and_can_be_kicke
     }
 }
 
+/// 文件管理的连接交出来以后，浏览能用。
+fn browse_works(v: &ViewHandle) {
+    let deadline = Instant::now() + WAIT;
+    let link = loop {
+        if let Some(link) = v.files_link() {
+            break link;
+        }
+        assert!(Instant::now() < deadline, "没有交出连接");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let reply = runtime()
+        .unwrap()
+        .block_on(peerdesk_net::browse::request(
+            &link,
+            &peerdesk_core::browse::Request::Places,
+        ))
+        .unwrap();
+    assert!(matches!(reply, peerdesk_core::browse::Reply::Places(_)));
+}
+
+/// 终端、文件各走各的连接：同一个控制端开着远程画面时再连一条文件的，被控端两条同时服务
+/// （以前第二条会被当成“换了通道”，把画面那条断掉）；关掉文件那条，画面照常，不算会话结束。
+#[test]
+fn picture_and_files_run_side_by_side_on_their_own_connections() {
+    let (host_dir, ctrl_dir) = (temp_dir("h-both"), temp_dir("c-both"));
+    let (h, port, mut host_seen) = host(&host_dir, "pw", None);
+    let (repaint, _) = counter();
+    let picture = start_view(local(port, None), "pw", ctrl_dir.clone(), repaint);
+    let mut picture_seen = Log::new();
+    wait_for(
+        || picture.poll(),
+        &mut picture_seen,
+        |e| matches!(e, ViewEvent::Connected { .. }),
+    );
+    let (repaint, _) = counter();
+    let files = start_view_for(
+        Purpose::FILES,
+        local(port, None),
+        "pw",
+        ctrl_dir.clone(),
+        repaint,
+    );
+    let mut files_seen = Log::new();
+    wait_for(
+        || files.poll(),
+        &mut files_seen,
+        |e| matches!(e, ViewEvent::Peer(..)),
+    );
+    browse_works(&files);
+    assert_eq!(files.frames().frames(), 0, "文件的连接没有画面");
+    // 关掉文件那条：被控端不报告会话结束，画面那条没断
+    drop(files);
+    std::thread::sleep(Duration::from_millis(500));
+    host_seen.all.extend(h.poll());
+    picture_seen.all.extend(picture.poll());
+    assert!(
+        !host_seen
+            .all
+            .iter()
+            .any(|e| matches!(e, HostEvent::SessionEnded(_))),
+        "{:?}",
+        host_seen.all
+    );
+    assert!(
+        !picture_seen.all.iter().any(|e| matches!(
+            e,
+            ViewEvent::Ended(_) | ViewEvent::Reconnecting { .. }
+        )),
+        "{:?}",
+        picture_seen.all
+    );
+    assert!(picture.frames().frames() > 0, "画面一直在来");
+    // 画面那条也关了：这才是会话结束
+    drop(picture);
+    wait_for(
+        || h.poll(),
+        &mut host_seen,
+        |e| matches!(e, HostEvent::SessionEnded(_)),
+    );
+    drop(h);
+    for d in [host_dir, ctrl_dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// 被控端在 `server` 上登记，控制端按设备码只走中继连过去，等到连上。
 fn relay_session(
     server: &TestServer,

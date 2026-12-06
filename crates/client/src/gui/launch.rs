@@ -1,10 +1,9 @@
 //! 点设备行上的“远程控制”“终端”“文件”时开什么、复用什么、什么时候关（不画界面，可测试）。
 //!
-//! 终端和文件管理在远程会话的连接上开自己的 QUIC 流，不需要画面。所以点“终端”“文件”时
-//! 只开一条不要画面的连接（[`Purpose::TERMINAL`]、[`Purpose::FILES`]，被控端不采集、不编码，
-//! 走中继时也不花画面的流量），只弹出对应的窗口，不弹远程画面窗口。
-//! 已经有能用的会话（远程画面的、或别的不要画面的）就直接用它的连接，不再连一次：
-//! 再连一次要再打一次洞，也多一份中继成本。
+//! 终端、文件各走各的连接，不用远程画面的连接（产品负责人 12-06：文件可能很大、终端可能刷屏，
+//! 不能挤画面的流量）。点“终端”“文件”时只开一条不要画面的连接（[`Purpose::TERMINAL`]、[`Purpose::FILES`]，
+//! 被控端不采集、不编码），只弹出对应的窗口，不弹远程画面窗口。同一台设备上所有终端标签共用一条终端连接，
+//! 所有文件操作共用一条文件连接：已经有就直接用，不再连一次。被控端同时服务这三条（见 `host_slots.rs`）。
 
 use peerdesk_core::proto::Purpose;
 use peerdesk_core::signal::format_code;
@@ -82,19 +81,47 @@ pub enum Plan {
 /// 点 `intent` 时怎么办。
 ///
 /// - 远程控制：总是新开一个远程画面窗口（和以前一样，一台设备可以同时开几个）。
-/// - 终端、文件：同一台设备上已经有能做这件事的会话就用它，先找远程画面的（连接已经有了、通常还在用），
-///   再找别的不要画面的；没有才连一次不要画面的。
+/// - 终端、文件：同一台设备上已经有这个用途的、不要画面的会话就用它；没有才连一次。远程画面的连接不用。
 #[must_use]
 pub fn plan(intent: Intent, title: &str, known: &[Known<'_>]) -> Plan {
-    if intent == Intent::Remote {
+    let Some(tool) = intent.tool() else {
         return Plan::Connect;
-    }
-    let usable = |k: &Known<'_>| k.alive && k.title == title && k.purpose.covers(intent.purpose());
+    };
     known
         .iter()
-        .position(|k| usable(k) && k.purpose.picture())
-        .or_else(|| known.iter().position(usable))
+        .position(|k| k.alive && k.title == title && tool.serves(k.purpose))
         .map_or(Plan::Connect, Plan::Reuse)
+}
+
+impl Tool {
+    /// 用途是 `purpose` 的会话能不能给这个窗口用：只用不要画面、含这个用途的会话（各走各的连接）。
+    #[must_use]
+    pub const fn serves(self, purpose: Purpose) -> bool {
+        let wanted = match self {
+            Tool::Terminal => Purpose::TERMINAL,
+            Tool::Files => Purpose::FILES,
+        };
+        !purpose.picture() && purpose.covers(wanted)
+    }
+}
+
+/// 再连一次要用的：连谁、密码（只在内存里）。从远程画面窗口的工具条打开终端、文件时，
+/// 用画面会话的这份信息另连一条不要画面的连接。
+#[derive(Clone)]
+pub struct Origin {
+    /// 连谁。
+    pub target: Target,
+    /// 密码。
+    pub password: String,
+}
+
+impl std::fmt::Debug for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 不打印密码
+        f.debug_struct("Origin")
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 一次连接在窗口标题、各窗口里叫什么：直连地址、设备码或设备指纹的前几位。
@@ -256,24 +283,27 @@ mod tests {
     }
 
     #[test]
-    fn an_open_remote_session_is_reused_for_terminal_and_files() {
+    fn terminal_and_files_never_use_the_remote_picture_connection() {
         let list = [
-            known("A", Purpose::TERMINAL, true),
             known("A", Purpose::PICTURE, true),
+            known("A", Purpose::TERMINAL, true),
         ];
-        // 画面会话优先（它的连接本来就在用）
+        // 各走各的连接：终端用自己那条，文件没有自己的就新连，都不用画面那条
         assert_eq!(plan(Intent::Terminal, "A", &list), Plan::Reuse(1));
-        assert_eq!(plan(Intent::Files, "A", &list), Plan::Reuse(1));
-    }
-
-    #[test]
-    fn a_quiet_session_is_reused_only_for_what_it_was_opened_for() {
-        let list = [known("A", Purpose::TERMINAL, true)];
-        assert_eq!(plan(Intent::Terminal, "A", &list), Plan::Reuse(0));
-        // 只开终端的会话，被控端不服务文件：要连一条新的
         assert_eq!(plan(Intent::Files, "A", &list), Plan::Connect);
-        let both = [known("A", Purpose::TERMINAL.union(Purpose::FILES), true)];
-        assert_eq!(plan(Intent::Files, "A", &both), Plan::Reuse(0));
+        assert_eq!(plan(Intent::Files, "A", &list[..1]), Plan::Connect);
+        assert!(!Tool::Files.serves(Purpose::PICTURE));
+        assert!(!Tool::Terminal.serves(Purpose::PICTURE.union(Purpose::TERMINAL)));
+        assert!(Tool::Files.serves(Purpose::FILES));
+        // 密码不进日志
+        let origin = Origin {
+            target: Target::Addr {
+                addr: "127.0.0.1:1".parse().unwrap(),
+                pin: None,
+            },
+            password: "secret".into(),
+        };
+        assert!(!format!("{origin:?}").contains("secret"));
     }
 
     #[test]

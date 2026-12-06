@@ -372,13 +372,13 @@ async fn host_async(args: HostArgs, out: &mut dyn Write) -> Result<u8, NetError>
             )
         };
         let open = |purpose: peerdesk_core::proto::Purpose| {
-            if purpose.picture() {
+            std::future::ready(if purpose.picture() {
                 sources
                     .open(Box::new(CountInput(Arc::clone(&inputs))))
                     .map(Some)
             } else {
                 Ok(None)
-            }
+            })
         };
         let result = match host::admit(link, opts, open).await {
             Ok(host::Admission::Accepted(accepted, Some((source, sink)))) => {

@@ -337,17 +337,23 @@ impl Accepted {
 /// `open` 在读到控制端的 Hello、回应之前调用，参数是它这次要什么：本机要为这次会话准备的东西
 /// （要画面时打开屏幕和键鼠，返回 `Err(原因)` 就拒绝，和以前“屏幕打不开就在握手时拒绝”一样；
 /// 不要画面时什么都不用开）放在返回的 `T` 里。
-pub async fn admit<T>(
-    link: Link,
+///
+/// `open` 是异步的：被控端可以先结束同一控制端占着同一位置的旧连接、等它放开屏幕，再打开新的
+/// （见 `gui/host_slots.rs`）。`link` 可以是共享的：被控端留一份，好在被替换时关掉它。
+pub async fn admit<T, F>(
+    link: impl Into<Arc<Link>>,
     opts: HostOptions,
-    open: impl FnOnce(Purpose) -> Result<T, String>,
-) -> Result<Admission<T>, NetError> {
+    open: impl FnOnce(Purpose) -> F,
+) -> Result<Admission<T>, NetError>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
     if opts.fps == 0 {
         return Err(NetError::Protocol("帧率不能为 0"));
     }
     let mut open = Some(open);
     let mut opened = None;
-    let link = Arc::new(link);
+    let link: Arc<Link> = link.into();
     let trace = TraceId(opts.session.device_id);
     let mut tracer = Tracer::new(4096);
     let mut config = opts.session.clone();
@@ -394,7 +400,7 @@ pub async fn admit<T>(
             .map_err(|_| NetError::Timeout("等待握手消息"))??;
         // 第一条 Hello：先看这次要什么、本机做不做得了，再回应
         if let (Control::Hello { purpose, .. }, Some(open)) = (&msg, open.take()) {
-            match open(*purpose) {
+            match open(*purpose).await {
                 Ok(ready) => opened = Some(ready),
                 Err(why) => {
                     crate::note!(warn, "被控：拒绝 {}：{why}", link.remote_addr());
@@ -480,7 +486,7 @@ pub async fn serve(
     source: Box<dyn ScreenSource>,
     sink: Box<dyn InputSink>,
 ) -> Result<HostReport, NetError> {
-    match admit(link, opts, |_| Ok::<(), String>(())).await? {
+    match admit(link, opts, |_| std::future::ready(Ok::<(), String>(()))).await? {
         Admission::Accepted(accepted, ()) if accepted.purpose().picture() => {
             accepted.serve_picture(source, sink).await
         }

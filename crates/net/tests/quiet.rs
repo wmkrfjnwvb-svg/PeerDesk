@@ -469,11 +469,11 @@ async fn admission_refuses_picture_when_the_screen_cannot_open_but_not_quiet_ses
         rig.host_link,
         HostOptions::new(config(&rig.host_id), 30, dst),
         |purpose| {
-            if purpose.picture() {
+            std::future::ready(if purpose.picture() {
                 Err::<(), String>("锁屏中：屏幕打不开".into())
             } else {
                 Ok(())
-            }
+            })
         },
     ));
     let (_tx, rx) = mpsc::channel(1);
@@ -611,7 +611,7 @@ async fn the_host_can_hang_up_on_a_quiet_session_cleanly() {
         let admitted = host::admit(
             rig.host_link,
             HostOptions::new(config(&rig.host_id), 30, dst),
-            |_| Ok::<(), String>(()),
+            |_| std::future::ready(Ok::<(), String>(())),
         )
         .await
         .unwrap();

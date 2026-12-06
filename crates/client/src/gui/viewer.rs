@@ -86,6 +86,8 @@ pub struct Viewer {
     original: bool,
     /// 界面这边显示远程画面的耗时（每 5 秒一行日志）。
     display: DisplayLog,
+    /// 连谁、密码：工具条上打开终端、文件时另连一条不要画面的连接用。
+    origin: Option<super::launch::Origin>,
 }
 
 /// 界面这边显示远程画面的耗时，每 [`DISPLAY_LOG_EVERY`] 写一行日志，和解码线程那边的“解码 ms”、
@@ -192,7 +194,21 @@ impl Viewer {
             fullscreen: false,
             original: false,
             display: DisplayLog::new(Instant::now()),
+            origin: None,
         }
+    }
+
+    /// 记下这个会话连的是谁、用的密码（见 [`Viewer::origin`]）。
+    #[must_use]
+    pub fn with_origin(mut self, origin: super::launch::Origin) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    /// 这个会话连的是谁、用的密码：工具条上打开终端、文件时，用它另连一条不要画面的连接。
+    #[must_use]
+    pub const fn origin(&self) -> Option<&super::launch::Origin> {
+        self.origin.as_ref()
     }
 
     /// 会话的用途。

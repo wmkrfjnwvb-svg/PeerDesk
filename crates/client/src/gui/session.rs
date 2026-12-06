@@ -33,6 +33,7 @@ use peerdesk_net::{Identity, NetError, Node};
 use tokio::sync::watch;
 
 use super::form::Target;
+use super::host_slots::{Arrive, Gone, Slot, Slots};
 use crate::local::{check_local_in, local_input, local_screen_in, Tap};
 use crate::remote::{join_cluster, runtime, session, stay_registered};
 
@@ -471,7 +472,8 @@ async fn host_main(
         }
     }
 
-    // 所有端点收到的连接汇到一处，一次只服务一个控制端。
+    // 所有端点收到的连接汇到一处。一次只服务一个控制端；它的画面、终端、文件各一条连接，可以同时在
+    // （规则见 `host_slots.rs`：终端、文件各走各的连接，不挤画面的流量）。
     let (tx, mut incoming) = tokio::sync::mpsc::channel(8);
     for node in &nodes {
         let (node, tx) = (Arc::clone(node), tx.clone());
@@ -485,108 +487,226 @@ async fn host_main(
     }
     drop(tx);
 
-    let limiter = Arc::new(Mutex::new(Limiter::default()));
-    let recv_root = config.data_dir.join("received");
-    let mut seed = 1u64;
-    // 会话进行中来的其他控制端的连接，按顺序排着（一次只服务一个）
+    let mut serving = Serving {
+        identity: &identity,
+        policy: &policy,
+        data_dir: config.data_dir.clone(),
+        fps: config.fps,
+        shared: Arc::clone(&shared),
+        ev: ev.clone(),
+        limiter: Arc::new(Mutex::new(Limiter::default())),
+        table: Arc::new(Mutex::new(Table::default())),
+        running: tokio::task::JoinSet::new(),
+        ids: std::collections::HashMap::new(),
+    };
+    // 别的控制端的连接：等现在这个控制端的连接全断了，按到达顺序服务
     let mut waiting: std::collections::VecDeque<peerdesk_net::Link> =
         std::collections::VecDeque::new();
-    'serve: loop {
-        let link = if let Some(link) = waiting.pop_front() {
-            link
-        } else {
-            tokio::select! {
+    let mut incoming_open = true;
+    loop {
+        tokio::select! {
             () = stopped(&mut stop) => break,
-            next = incoming.recv() => match next {
-                Some(Ok(link)) => link,
+            next = incoming.recv(), if incoming_open => match next {
+                Some(Ok(link)) => {
+                    if let Some(link) = serving.start(link) {
+                        waiting.push_back(link);
+                    }
+                }
                 Some(Err(e)) => {
                     peerdesk_net::note!(warn, "被控：握手失败：{e}");
                     ev.send(HostEvent::HandshakeFailed(e));
-                    continue;
                 }
-                None => break,
+                // 端点都关了：不再等新连接（否则这里会一直立刻返回、空转）
+                None => incoming_open = false,
             },
+            Some(joined) = serving.running.join_next_with_id() => {
+                serving.finished(joined);
+                if serving.idle() {
+                    for link in std::mem::take(&mut waiting) {
+                        if let Some(link) = serving.start(link) {
+                            waiting.push_back(link);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    serving.running.shutdown().await;
+    close_nodes(&nodes).await;
+    Ok(())
+}
+
+/// 被控端正在服务的连接：占哪个位置（见 [`Slots`]）、连接本身（被同一位置的新连接替换时关掉它）、
+/// 结束信号（替换它的连接等它放开屏幕再开新的）。
+#[derive(Default)]
+struct Table {
+    slots: Slots,
+    links: Vec<(u64, Arc<peerdesk_net::Link>, watch::Receiver<bool>)>,
+}
+
+/// 被换掉的旧连接最多等多久放开屏幕：等不到也照样开新的（旧连接已经关了，只是还没收尾）。
+const RELEASE_WAIT: Duration = Duration::from_secs(3);
+
+/// 连接 `id` 握手读到用途、占 `slot`：关掉同一位置上的旧连接，返回它们的结束信号。
+fn take_over(table: &Mutex<Table>, id: u64, slot: Slot) -> Vec<watch::Receiver<bool>> {
+    let mut t = table.lock().unwrap_or_else(PoisonError::into_inner);
+    let old = t.slots.claim(id, slot);
+    t.links
+        .iter()
+        .filter(|(i, ..)| old.contains(i))
+        .map(|(_, link, done)| {
+            link.close("同一个控制端换了通道");
+            done.clone()
+        })
+        .collect()
+}
+
+/// 被控端服务连接要用的东西。
+struct Serving<'a> {
+    identity: &'a Identity,
+    policy: &'a Policy,
+    data_dir: PathBuf,
+    fps: u32,
+    shared: Arc<HostShared>,
+    ev: Emitter<HostEvent>,
+    limiter: Arc<Mutex<Limiter>>,
+    table: Arc<Mutex<Table>>,
+    running: tokio::task::JoinSet<(u64, Served)>,
+    /// 任务编号 → 连接编号（任务意外结束时也能认出是哪条连接）。
+    ids: std::collections::HashMap<tokio::task::Id, u64>,
+}
+
+impl Serving<'_> {
+    /// 开始服务一条新连接；别的控制端正在用时原样交回（排队）。
+    fn start(&mut self, link: peerdesk_net::Link) -> Option<peerdesk_net::Link> {
+        let who = *link.peer_fingerprint();
+        let arrive = self
+            .table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .slots
+            .arrive(who);
+        let short = to_hex(&who).get(..16).unwrap_or_default().to_owned();
+        let id = match arrive {
+            Arrive::Wait => return Some(link),
+            Arrive::First(id) => {
+                peerdesk_net::note!(info, "被控：{} 连上来（{short}）", link.remote_addr());
+                self.ev.send(HostEvent::Peer {
+                    addr: link.remote_addr(),
+                    fingerprint: to_hex(&who),
+                });
+                self.shared.kicked.store(false, Ordering::Relaxed);
+                id
+            }
+            Arrive::Joined(id) => {
+                peerdesk_net::note!(
+                    info,
+                    "被控：{short} 又连上来一条（{}），和已有的连接同时服务",
+                    link.remote_addr()
+                );
+                id
             }
         };
-        peerdesk_net::note!(
-            info,
-            "被控：{} 连上来（{}）",
-            link.remote_addr(),
-            to_hex(link.peer_fingerprint())
-                .get(..16)
-                .unwrap_or_default()
-        );
-        ev.send(HostEvent::Peer {
-            addr: link.remote_addr(),
-            fingerprint: to_hex(link.peer_fingerprint()),
-        });
-        shared.kicked.store(false, Ordering::Relaxed);
-        let password = shared
+        let password = self
+            .shared
             .password
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let mut opts = HostOptions {
-            record: crate::diag_record::setup(&config.data_dir),
-            limiter: Arc::clone(&limiter),
+            record: crate::diag_record::setup(&self.data_dir),
+            limiter: Arc::clone(&self.limiter),
             clipboard: system_clipboard(Box::new(|_| {})),
             audio: SYSTEM_AUDIO.0(),
             name: crate::local::device_name(),
             ..HostOptions::new(
-                session(&identity, &policy, Auth::Password(password)),
-                config.fps,
-                recv_root.clone(),
+                session(self.identity, self.policy, Auth::Password(password)),
+                self.fps,
+                self.data_dir.join("received"),
             )
         };
         // 终端：每次连接都放行，由“允许远程终端”开关（`TermHost::set_enabled`）实时把关——
         // 连接建立后才打开开关也能马上用，关掉时正在用的立刻断开（见 gui/terminal/host.rs）。
         opts.permissions.terminal = true;
-        seed = seed.wrapping_add(1);
-        let current = *link.peer_fingerprint();
-        let mut incoming_open = true;
-        // 先握手，读到控制端这次要什么再决定开什么：只要终端或文件时不碰屏幕和键鼠（不采集、不编码）；
-        // 要画面时，这时屏幕或键鼠打不开（锁屏、登录界面、权限被撤销……）就拒绝这一次连接并告诉对方原因，
-        // 继续等待下一次（原来会直接停止被控，设备从此离线）。
-        let serving = serve_one(link, opts, &config.data_dir, &shared, &ev);
-        tokio::pin!(serving);
-        let result = loop {
-            tokio::select! {
-                () = stopped(&mut stop) => break 'serve,
-                r = &mut serving => match r {
-                    Served::Done(r) => break r.map(|report| report.end),
-                    Served::Refused(why) => {
-                        ev.send(HostEvent::Refused(why));
-                        continue 'serve;
-                    }
-                },
-                // 会话中同一个控制端又连上来：它换了通道（中继升级直连、网络变了重连），
-                // 旧会话马上结束、服务新连接，不等旧连接超时（以前要等十几秒，新连接的握手也跟着超时）
-                next = incoming.recv(), if incoming_open => match next {
-                    Some(Ok(newer)) if *newer.peer_fingerprint() == current => {
-                        waiting.push_front(newer);
-                        break Ok("同一个控制端换了通道".to_owned());
-                    }
-                    Some(Ok(other)) => waiting.push_back(other),
-                    Some(Err(e)) => {
-                        peerdesk_net::note!(warn, "被控：握手失败：{e}");
-                        ev.send(HostEvent::HandshakeFailed(e));
-                    }
-                    // 端点都关了：不再等新连接（否则这里会一直立刻返回、空转）
-                    None => incoming_open = false,
-                },
+        let link = Arc::new(link);
+        let (done_tx, done_rx) = watch::channel(false);
+        self.table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .links
+            .push((id, Arc::clone(&link), done_rx));
+        let ctx = Ctx {
+            id,
+            data_dir: self.data_dir.clone(),
+            shared: Arc::clone(&self.shared),
+            ev: self.ev.clone(),
+            table: Arc::clone(&self.table),
+        };
+        let task = self.running.spawn(async move {
+            let served = serve_one(link, opts, &ctx).await;
+            // 屏幕、键鼠已经随会话放开：替换它的连接可以开新的了
+            let _ = done_tx.send(true);
+            (ctx.id, served)
+        });
+        let _ = self.ids.insert(task.id(), id);
+        None
+    }
+
+    /// 一条连接的任务结束了：这个控制端最后一条连接才报告会话结束。
+    fn finished(&mut self, joined: Result<(tokio::task::Id, (u64, Served)), tokio::task::JoinError>) {
+        let (task, served) = match joined {
+            Ok((task, (_, served))) => (task, Some(served)),
+            Err(e) => {
+                peerdesk_net::note!(warn, "被控：服务一条连接的任务意外结束：{e}");
+                (e.id(), None)
             }
         };
+        let Some(id) = self.ids.remove(&task) else {
+            return;
+        };
+        let gone = {
+            let mut t = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            t.links.retain(|(i, ..)| *i != id);
+            t.slots.end(id)
+        };
+        let result = match served {
+            Some(Served::Refused(why)) => {
+                self.ev.send(HostEvent::Refused(why));
+                return;
+            }
+            Some(Served::Done(r)) => r.map(|report| report.end),
+            None => Err(NetError::Protocol("服务连接的任务意外结束")),
+        };
         match &result {
-            Ok(end) => peerdesk_net::note!(info, "被控：会话结束：{end}"),
-            Err(e) => peerdesk_net::note!(warn, "被控：会话出错：{e}"),
+            Ok(end) => peerdesk_net::note!(info, "被控：连接结束：{end}"),
+            Err(e) => peerdesk_net::note!(warn, "被控：连接出错：{e}"),
         }
-        ev.send(HostEvent::SessionEnded(result));
+        if gone == Gone::Last {
+            self.ev.send(HostEvent::SessionEnded(result));
+        }
     }
-    close_nodes(&nodes).await;
-    Ok(())
+
+    /// 现在没有控制端在用。
+    fn idle(&self) -> bool {
+        self.table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .slots
+            .active()
+            .is_none()
+    }
 }
 
-/// 一个控制端的会话怎么结束的。
+/// 服务一条连接的任务要用的东西。
+struct Ctx {
+    id: u64,
+    data_dir: PathBuf,
+    shared: Arc<HostShared>,
+    ev: Emitter<HostEvent>,
+    table: Arc<Mutex<Table>>,
+}
+
+/// 一条连接怎么结束的。
 enum Served {
     /// 握手后服务到结束（或出错）。
     Done(Result<host::HostReport, NetError>),
@@ -594,20 +714,18 @@ enum Served {
     Refused(String),
 }
 
-/// 服务一个控制端：握手，再按它这次要什么服务。
-async fn serve_one(
-    link: peerdesk_net::Link,
-    opts: HostOptions,
-    data_dir: &std::path::Path,
-    shared: &Arc<HostShared>,
-    ev: &Emitter<HostEvent>,
-) -> Served {
-    let open = |purpose: Purpose| {
+/// 服务一条连接：握手，再按它这次要什么服务。
+async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) -> Served {
+    let open = |purpose: Purpose| async move {
+        // 同一个控制端在同一位置上的旧连接（换了通道）：关掉它，等它放开屏幕再开新的
+        for mut done in take_over(&ctx.table, ctx.id, Slot::of(purpose)) {
+            let _ = tokio::time::timeout(RELEASE_WAIT, done.wait_for(|d| *d)).await;
+        }
         if !purpose.picture() {
             return Ok(None);
         }
-        let screen = local_screen_in(data_dir)?;
-        let input = local_input(Arc::clone(&shared.tap))?;
+        let screen = local_screen_in(&ctx.data_dir)?;
+        let input = local_input(Arc::clone(&ctx.shared.tap))?;
         Ok(Some((screen, input)))
     };
     let admitted = match host::admit(link, opts, open).await {
@@ -619,16 +737,16 @@ async fn serve_one(
         host::Admission::Accepted(accepted, Some((screen, input))) => {
             let source = Watched {
                 inner: screen,
-                shared: Arc::clone(shared),
-                announce: Some(ev.clone()),
+                shared: Arc::clone(&ctx.shared),
+                announce: Some(ctx.ev.clone()),
             };
             Served::Done(accepted.serve_picture(Box::new(source), input).await)
         }
         host::Admission::Accepted(accepted, None) => {
             // 没有画面，也就没有“第一帧”可以报告：握手完成就是“有人在用了”
-            ev.send(HostEvent::Established);
+            ctx.ev.send(HostEvent::Established);
             let kicked = {
-                let shared = Arc::clone(shared);
+                let shared = Arc::clone(&ctx.shared);
                 async move {
                     let mut tick = tokio::time::interval(Duration::from_millis(250));
                     while !shared.kicked.load(Ordering::Relaxed) {

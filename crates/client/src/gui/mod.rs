@@ -15,6 +15,7 @@ pub mod fonts;
 pub mod form;
 pub mod guide_art;
 pub mod home;
+pub mod host_slots;
 pub mod i18n;
 pub mod input;
 pub mod keys;
