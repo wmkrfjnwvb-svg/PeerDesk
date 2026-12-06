@@ -151,6 +151,39 @@ fn signal_bytes_are_frozen() {
     }
 }
 
+/// 在线状态订阅（2026-12）：新增的消息和 `NodeList` 末尾追加的 features 字节。
+/// 老服务器认不出 Watch（会关掉信令连接），所以客户端只在 features 声明支持时才发。
+#[test]
+fn presence_watch_bytes_are_frozen() {
+    let watch = SignalMsg::Watch {
+        ids: vec![[1; 32], [2; 32]],
+    };
+    let bytes = format!("0d0002{}{}", "01".repeat(32), "02".repeat(32));
+    assert_eq!(hex(&watch.encode()), bytes);
+    assert_eq!(SignalMsg::decode(&unhex(&bytes)).unwrap(), watch);
+
+    let presence = SignalMsg::Presence {
+        items: vec![([1; 32], true), ([2; 32], false)],
+    };
+    let bytes = format!("0e0002{}01{}00", "01".repeat(32), "02".repeat(32));
+    assert_eq!(hex(&presence.encode()), bytes);
+    assert_eq!(SignalMsg::decode(&unhex(&bytes)).unwrap(), presence);
+
+    // 老服务器的节点列表（没有 features 字节）：新客户端读成“什么可选功能都没有”。
+    let old = format!("0c0104cb0071091157{}00", "01".repeat(32));
+    let nodes = vec![("203.0.113.9:4439".parse().unwrap(), [1; 32], false)];
+    assert_eq!(
+        SignalMsg::decode(&unhex(&old)).unwrap(),
+        SignalMsg::NodeList {
+            nodes: nodes.clone(),
+            features: 0,
+        }
+    );
+    // 新服务器的节点列表：老客户端读完节点就停，忽略末尾的 features。
+    let new = SignalMsg::NodeList { nodes, features: 1 };
+    assert_eq!(hex(&new.encode()), format!("{old}01"));
+}
+
 #[test]
 fn datagram_header_is_frozen() {
     assert_eq!(hex(&header()), HEADER);

@@ -950,3 +950,70 @@ fn pixels_are_converted() {
     };
     assert!(viewer::bind_for(&v4).is_ipv4() && viewer::bind_for(&v6).is_ipv6());
 }
+
+/// 界面的在线状态订阅线程：订阅关注的设备，被控端上线、下线时收到事件；
+/// 被控端关着“允许别人连接”（没有登记）时订阅照样可用。
+#[test]
+fn watch_thread_reports_a_host_going_online_and_offline() {
+    use peerdesk_net::watch::WatchEvent;
+    let (server_dir, host_dir, watch_dir) = (temp_dir("ws"), temp_dir("wh"), temp_dir("ww"));
+    let server = TestServer::start(&server_dir);
+    let target = Identity::load_or_create(&host_dir).unwrap().fingerprint();
+
+    let (repaint, wakes) = counter();
+    let w = start_watch(watch_dir.clone(), server.server(Some(server.pin)), repaint);
+    w.set(&[target]);
+    w.set(&[target]);
+    let mut seen = Log::new();
+    wait_for(|| w.poll(), &mut seen, |e| *e == WatchEvent::Live);
+    wait_for(
+        || w.poll(),
+        &mut seen,
+        |e| matches!(e, WatchEvent::Presence(items) if items == &[(target, false)]),
+    );
+    assert!(wakes.load(Ordering::Relaxed) > 0, "事件要请求重绘");
+
+    let (h, _, mut host_seen) = host(&host_dir, "pw", Some(server.server(Some(server.pin))));
+    wait_for(
+        || h.poll(),
+        &mut host_seen,
+        |e| matches!(e, HostEvent::Registered { .. }),
+    );
+    wait_for(
+        || w.poll(),
+        &mut seen,
+        |e| matches!(e, WatchEvent::Presence(items) if items == &[(target, true)]),
+    );
+    h.stop();
+    wait_for(
+        || w.poll(),
+        &mut seen,
+        |e| matches!(e, WatchEvent::Presence(items) if items == &[(target, false)]),
+    );
+    drop(w);
+}
+
+/// 订阅线程起不来时说明原因，不是悄悄什么都不做。
+#[test]
+fn watch_thread_says_why_it_could_not_start() {
+    use peerdesk_net::watch::WatchEvent;
+    // 数据目录是个文件：身份读不了
+    let dir = temp_dir("wbad");
+    let file = dir.join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    let (repaint, _) = counter();
+    let w = start_watch(
+        file,
+        Server {
+            addr: "127.0.0.1:9".parse().unwrap(),
+            pin: None,
+        },
+        repaint,
+    );
+    let mut seen = Log::new();
+    let lost = wait_for(|| w.poll(), &mut seen, |e| matches!(e, WatchEvent::Lost(_)));
+    assert!(
+        matches!(&lost, WatchEvent::Lost(why) if !why.is_empty()),
+        "{lost:?}"
+    );
+}

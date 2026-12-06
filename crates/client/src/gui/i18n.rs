@@ -338,6 +338,34 @@ pub struct Strings {
     pub ago_hours: &'static str,
     /// `{n}` 天前。
     pub ago_days: &'static str,
+    /// 设备行的在线状态：在线。
+    pub presence_online: &'static str,
+    /// 离线（不知道最后在线是什么时候）。
+    pub presence_offline: &'static str,
+    /// 离线，最后在线的时间：`{ago}`。
+    pub presence_offline_ago: &'static str,
+    /// 状态未知（后面跟原因）。
+    pub presence_unknown: &'static str,
+    /// 状态未知的原因：现状还没到。
+    pub presence_why_starting: &'static str,
+    /// 状态未知的原因：直连地址不经过服务器。
+    pub presence_why_direct: &'static str,
+    /// 状态未知的原因：还没连上过，不知道指纹。
+    pub presence_why_no_id: &'static str,
+    /// 状态未知的原因：关注的设备太多。
+    pub presence_why_too_many: &'static str,
+    /// 状态未知的原因：服务器版本较旧。
+    pub presence_why_old_server: &'static str,
+    /// 状态未知的原因：和服务器断了：`{why}`。
+    pub presence_why_lost: &'static str,
+    /// 状态未知的原因：服务器设置有误：`{why}`。
+    pub presence_why_no_server: &'static str,
+    /// 连接失败、服务器说对方不在线，设备列表里记着最后在线时间：`{ago}`。
+    pub offline_cause: &'static str,
+    /// 同上，但没看到过它在线。
+    pub offline_cause_unknown: &'static str,
+    /// 对方不在线时怎么办。
+    pub offline_fix: &'static str,
     /// 分组名是空的。
     pub err_group_empty: &'static str,
     /// 名称太长：`{n}` 是上限。
@@ -823,6 +851,20 @@ pub const ZH: Strings = Strings {
     empty_favorites: "还没有收藏。在设备那一行的“…”里选“加入收藏”。",
     empty_groups: "还没有设备。连接一次后会出现在这里，再建分组来整理。",
     network_unavailable: "这一版还不能自动发现同一网络里的电脑。在对方电脑的“设置”里看局域网地址，填到上面的输入框就能直连。",
+    presence_online: "在线",
+    presence_offline: "离线",
+    presence_offline_ago: "离线 · {ago}",
+    presence_unknown: "状态未知",
+    presence_why_starting: "正在获取",
+    presence_why_direct: "直连地址不经过服务器",
+    presence_why_no_id: "连接一次后才能查",
+    presence_why_too_many: "关注的设备太多（最多 256 台）",
+    presence_why_old_server: "服务器版本较旧，看不到在线状态",
+    presence_why_lost: "和服务器的连接断了（{why}），正在重连",
+    presence_why_no_server: "服务器设置有误（{why}）",
+    offline_cause: "对方不在线（最后在线 {ago}）。",
+    offline_cause_unknown: "对方不在线。",
+    offline_fix: "等对方开机、打开 PeerDesk 后再连。",
     ago_never: "没连过",
     ago_now: "刚刚",
     ago_minutes: "{n} 分钟前",
@@ -1155,6 +1197,20 @@ pub const EN: Strings = Strings {
     empty_favorites: "No favorites yet. Open “…” on a device row and choose “Add to favorites”.",
     empty_groups: "No devices yet. They appear here after you connect once; then create groups to organize them.",
     network_unavailable: "This version cannot discover computers on the same network yet. Look up the LAN address in Settings on the other computer and type it in the box above.",
+    presence_online: "Online",
+    presence_offline: "Offline",
+    presence_offline_ago: "Offline · {ago}",
+    presence_unknown: "Status unknown",
+    presence_why_starting: "checking",
+    presence_why_direct: "direct addresses do not go through the server",
+    presence_why_no_id: "connect once to find out",
+    presence_why_too_many: "too many devices to watch (256 at most)",
+    presence_why_old_server: "the server is too old to report online status",
+    presence_why_lost: "lost the connection to the server ({why}), reconnecting",
+    presence_why_no_server: "the server settings are wrong ({why})",
+    offline_cause: "The other device is offline (last online {ago}).",
+    offline_cause_unknown: "The other device is offline.",
+    offline_fix: "Wait until it is turned on and PeerDesk is open, then connect again.",
     ago_never: "Never",
     ago_now: "Just now",
     ago_minutes: "{n} min ago",

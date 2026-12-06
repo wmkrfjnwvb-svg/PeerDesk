@@ -81,6 +81,8 @@ impl StreamKind {
 
 /// 控制消息的最大长度。
 const MAX_CONTROL_LEN: usize = 4096;
+/// 信令消息的最大长度：订阅 256 台设备的 `Watch` 和对应的 `Presence` 约 8.4 KB。
+const MAX_SIGNAL_LEN: usize = 16 * 1024;
 
 fn closed(e: impl std::fmt::Display) -> NetError {
     NetError::Closed(e.to_string())
@@ -136,7 +138,7 @@ pub async fn read_signal(recv: &mut RecvStream) -> Result<SignalMsg, NetError> {
     let mut len = [0u8; 2];
     recv.read_exact(&mut len).await.map_err(closed)?;
     let len = usize::from(u16::from_be_bytes(len));
-    if len > MAX_CONTROL_LEN {
+    if len > MAX_SIGNAL_LEN {
         return Err(NetError::Protocol("信令消息过长"));
     }
     let mut body = vec![0u8; len];

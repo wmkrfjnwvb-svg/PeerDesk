@@ -33,6 +33,8 @@ pub struct Outcome {
     pub established: bool,
     /// 被控端的系统和电脑名。
     pub peer: (PeerOs, String),
+    /// 被控端的指纹（十六进制）：连上之后才知道，之前为空。设备列表据此订阅它的在线状态。
+    pub peer_id: String,
     /// 点了助手上的“文件”：打开文件管理并选中这个会话。
     pub open_files: bool,
     /// 点了工具条上的“终端”：打开这台设备的终端。
@@ -64,6 +66,8 @@ pub struct Viewer {
     clip_toast: Option<(String, Instant)>,
     /// 被控端的系统（握手后得知），助手据此选快捷键。
     peer_os: PeerOs,
+    /// 被控端的指纹（十六进制），连上之后才有。
+    peer_id: String,
     /// 被控端的电脑名（老版本为空）。
     peer_name: String,
     /// 网络状况（工具条上的提示）。
@@ -176,6 +180,7 @@ impl Viewer {
             show_upgrade: false,
             clip_toast: None,
             peer_os: PeerOs::Unknown,
+            peer_id: String::new(),
             peer_name: String::new(),
             net: NetMeter::default(),
             quality: None,
@@ -228,6 +233,7 @@ impl Viewer {
             connected: false,
             established: false,
             peer: (PeerOs::Unknown, String::new()),
+            peer_id: self.peer_id.clone(),
             open_files: false,
             open_terminal: false,
         };
@@ -240,6 +246,10 @@ impl Viewer {
             if let super::session::ViewEvent::Quality(q) = &event {
                 self.net.push(q);
                 self.quality = Some(q.clone());
+            }
+            if let super::session::ViewEvent::Connected { peer, .. } = &event {
+                self.peer_id.clone_from(peer);
+                outcome.peer_id.clone_from(peer);
             }
             if let super::session::ViewEvent::Peer(os, name) = &event {
                 self.peer_os = *os;
