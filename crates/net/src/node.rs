@@ -414,13 +414,9 @@ fn register_live(fingerprint: Fingerprint, endpoint: &quinn::Endpoint) -> Arc<qu
     strong
 }
 
-/// 本进程里所有正在进行的会话（被控端、控制端都算）：带着退出原因关闭，最多等 `grace` 让关闭帧发出去。
+/// 本进程里正在进行的会话（被控端、控制端都算）：带着退出原因关闭，最多等 `grace` 让关闭帧发出去。
 /// 用户点“退出”时在退出前调用；对端据此马上知道“对方退出了”，不用等超时。返回关闭了几个有连接的端点。
-pub async fn quit_all(grace: Duration) -> usize {
-    quit_matching(grace, |_| true).await
-}
-
-/// 同 [`quit_all`]，只处理本端指纹满足条件的端点（测试里同一进程有多个身份，只让其中一个退出）。
+/// 只处理本端指纹满足 `mine` 的端点：退出程序时传 `|_| true`；测试里同一进程有多个身份，只让其中一个退出。
 pub async fn quit_matching(grace: Duration, mine: impl Fn(&Fingerprint) -> bool) -> usize {
     let endpoints: Vec<Arc<quinn::Endpoint>> = {
         let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);

@@ -191,13 +191,17 @@ fn asker(answer: Option<RelayAnswer>) -> (RelayConsent, Arc<Mutex<Vec<RelayQuest
     (RelayConsent::Ask(ask), asked)
 }
 
-/// 一个加延迟的 UDP 转发器（模拟绕远的直连）：发到它的包过 `delay` 转给 `target`，回包同样延迟后转回。
-async fn slow_path(target: SocketAddr, delay: Duration) -> SocketAddr {
+/// 一个 UDP 转发器（模拟路上的网络）：发到它的包过 `delay` 转给 `target`，回包同样延迟后转回；
+/// 长度超过 `max_len` 的包丢掉（两个方向都是）。
+async fn path_via(target: SocketAddr, delay: Duration, max_len: usize) -> SocketAddr {
     let front = Arc::new(UdpSocket::bind(any()).await.unwrap());
     let back = Arc::new(UdpSocket::bind(any()).await.unwrap());
     let addr = front.local_addr().unwrap();
     let client = Arc::new(Mutex::new(None::<SocketAddr>));
     let later = move |socket: Arc<UdpSocket>, data: Vec<u8>, to: SocketAddr| {
+        if data.len() > max_len {
+            return;
+        }
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             let _ = socket.send_to(&data, to).await;
@@ -235,7 +239,7 @@ async fn echo(dialed: &Dialed, host_link: &Link) {
 async fn a_faster_relay_does_not_win_over_direct() {
     let mut lab = lab([31; 16]).await;
     // 直连单程多 40 ms（往返约 80 ms），中继在回环上不到 1 ms
-    let slow = slow_path(lab.host_addr, Duration::from_millis(40)).await;
+    let slow = path_via(lab.host_addr, Duration::from_millis(40), usize::MAX).await;
     let server = lab.server(slow, Nat::Unknown);
     let (consent, asked) = asker(Some(RelayAnswer::Use));
     let dialed = lab.dial(&server, PathPolicy::Auto, &consent).await.unwrap();
@@ -354,4 +358,54 @@ async fn relay_only_and_allow_do_not_ask() {
         }
     }
     assert!(asked.lock().unwrap().is_empty());
+}
+
+/// 直连地址上应答的是别的设备（指纹不符）：报指纹不符，不退到中继去掩盖它（允许中继时也一样），
+/// 也没有经中继建立连接。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_path_to_another_device_is_refused_not_relayed() {
+    let mut lab = lab([38; 16]).await;
+    let imposter = Node::bind(
+        any(),
+        &Identity::generate().unwrap(),
+        &Policy::recommended(),
+    )
+    .unwrap();
+    // 冒充者也回应这次的探测，探测会选中它
+    let _imposter_sub = imposter.subscribe(lab.nonce);
+    let server = lab.server(imposter.local_addr().unwrap(), Nat::Unknown);
+    let e = lab
+        .dial(&server, PathPolicy::Auto, &RelayConsent::Allow)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, NetError::PinMismatch { .. }), "{e:?}");
+    assert!(lab.host_accepts(Duration::from_millis(500)).await.is_none());
+    let (packets, bytes) = lab.relayed();
+    let probe = u64::try_from(RELAY_HEADER + PING_LEN).unwrap();
+    assert!(bytes <= packets * probe, "{packets} 个包 {bytes} 字节");
+}
+
+/// 探测通了、握手不通（路上只放行小包，例如某些防火墙、MTU 有问题的线路：探测包几十字节能过，
+/// QUIC 握手包至少 1200 字节被丢）：直连失败，问用户，同意后走中继。
+#[tokio::test(flavor = "multi_thread")]
+async fn probes_pass_but_the_handshake_does_not_then_ask() {
+    let mut lab = lab([39; 16]).await;
+    let narrow = path_via(lab.host_addr, Duration::ZERO, 200).await;
+    let server = lab.server(narrow, Nat::Unknown);
+    let (consent, asked) = asker(Some(RelayAnswer::Use));
+    let dialed = lab.dial(&server, PathPolicy::Auto, &consent).await.unwrap();
+    assert_eq!(dialed.path, Path::Relay, "{}", dialed.report);
+    assert!(
+        dialed.report.contains(&narrow.to_string()),
+        "探测通了：{}",
+        dialed.report
+    );
+    let questions = asked.lock().unwrap().clone();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(
+        dialed.direct_error.as_deref(),
+        Some(questions[0].direct_error.as_str())
+    );
+    let host_link = lab.host_accepts(Duration::from_secs(5)).await.unwrap();
+    echo(&dialed, &host_link).await;
 }

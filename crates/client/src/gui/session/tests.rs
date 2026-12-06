@@ -925,6 +925,66 @@ fn relay_session_upgrades_to_direct() {
     }
 }
 
+/// 一次只服务一个控制端：另一个控制端（另一个身份）连上来先排队，第一个断开后接着服务它。
+#[test]
+fn a_second_controller_waits_until_the_first_leaves() {
+    let (host_dir, first_dir, second_dir) = (temp_dir("h8"), temp_dir("c8a"), temp_dir("c8b"));
+    let (h, port, mut host_seen) = host(&host_dir, "secret-pw", None);
+    let view = |dir: &PathBuf| {
+        let (repaint, _) = counter();
+        start_view(local(port, None), "secret-pw", dir.clone(), repaint)
+    };
+    let peers = |log: &Log<HostEvent>| -> Vec<String> {
+        let peer = |e: &HostEvent| {
+            if let HostEvent::Peer { fingerprint, .. } = e {
+                Some(fingerprint.clone())
+            } else {
+                None
+            }
+        };
+        log.all.iter().filter_map(peer).collect()
+    };
+    let first = view(&first_dir);
+    wait_for(
+        || h.poll(),
+        &mut host_seen,
+        |e| *e == HostEvent::Established,
+    );
+    // 第二个连上来：连接建立了（被控端收下），但被控端还在服务第一个
+    let second = view(&second_dir);
+    let mut second_seen = Log::new();
+    wait_for(
+        || second.poll(),
+        &mut second_seen,
+        |e| matches!(e, ViewEvent::Connected { .. }),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    host_seen.all.extend(h.poll());
+    let first_fp = to_hex(&Identity::load_or_create(&first_dir).unwrap().fingerprint());
+    assert_eq!(peers(&host_seen), vec![first_fp.clone()], "第二个在排队");
+    // 第一个断开：接着服务排队的第二个
+    first.stop();
+    assert!(ended(&first, &mut Log::new()).unwrap().cancelled);
+    wait_for(
+        || h.poll(),
+        &mut host_seen,
+        |e| matches!(e, HostEvent::Peer { .. }),
+    );
+    let second_fp = to_hex(&Identity::load_or_create(&second_dir).unwrap().fingerprint());
+    assert_eq!(peers(&host_seen), vec![first_fp, second_fp]);
+    wait_for(
+        || h.poll(),
+        &mut host_seen,
+        |e| *e == HostEvent::Established,
+    );
+    second.stop();
+    assert!(ended(&second, &mut second_seen).unwrap().cancelled);
+    drop(h);
+    for dir in [host_dir, first_dir, second_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// 用户关窗口结束会话：汇总从整次访问的计数取，画面字节、中继字节大于 0，往返有值
 /// （12-05 的日志写“画面 0 KB，RTT None”：关窗口时会话被直接丢掉，换了一份空汇总）。
 /// 会话期间工具条也从同一份计数读当前路径和本次中继流量。

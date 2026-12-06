@@ -367,6 +367,17 @@ fn remember_consent(consent: &Mutex<RelayConsent>, path: Route) {
     }
 }
 
+/// 走中继时每次试直连之前等多久：先走中继出画面的（[`PathPolicy::RelayFirst`]）1 秒后就试；
+/// 打不通才走的中继刚试过直连，按 [`UPGRADE_SCHEDULE`] 逐渐拉长；之后每 [`UPGRADE_EVERY`] 一次。
+fn upgrade_waits(policy: PathPolicy) -> impl Iterator<Item = Duration> {
+    let first = if policy == PathPolicy::RelayFirst {
+        vec![RELAY_FIRST_UPGRADE]
+    } else {
+        UPGRADE_SCHEDULE.to_vec()
+    };
+    first.into_iter().chain(std::iter::repeat(UPGRADE_EVERY))
+}
+
 /// 走中继时在后台反复试直连，通了就交出这条连接（不返回就是一直没通）。
 async fn find_direct(
     node: &Node,
@@ -375,12 +386,7 @@ async fn find_direct(
     policy: PathPolicy,
     account: &str,
 ) -> Dialed {
-    let first = if policy == PathPolicy::RelayFirst {
-        vec![RELAY_FIRST_UPGRADE]
-    } else {
-        UPGRADE_SCHEDULE.to_vec()
-    };
-    let mut waits = first.into_iter().chain(std::iter::repeat(UPGRADE_EVERY));
+    let mut waits = upgrade_waits(policy);
     loop {
         let wait = waits.next().unwrap_or(UPGRADE_EVERY);
         tokio::time::sleep(wait).await;
@@ -812,6 +818,21 @@ mod tests {
                 relay_bytes: 7,
                 elapsed: Duration::from_secs(2),
             }
+        );
+    }
+
+    /// 试直连的间隔：先走中继出画面的 1 秒后就试；打不通才走的中继按计划逐渐拉长；之后固定间隔。
+    #[test]
+    fn upgrade_schedule() {
+        let relay_first: Vec<_> = upgrade_waits(PathPolicy::RelayFirst).take(3).collect();
+        assert_eq!(
+            relay_first,
+            [RELAY_FIRST_UPGRADE, UPGRADE_EVERY, UPGRADE_EVERY]
+        );
+        let after_consent: Vec<_> = upgrade_waits(PathPolicy::Auto).take(4).collect();
+        assert_eq!(
+            after_consent,
+            [UPGRADE_SCHEDULE.as_slice(), &[UPGRADE_EVERY]].concat()
         );
     }
 

@@ -322,4 +322,46 @@ mod tests {
         };
         assert_eq!(with_relay.relay_rtt_us(), Some(9));
     }
+
+    /// 对方的 NAT 换了端口：服务器报告的地址不通，对方从一个新地址发来 ping。新地址加进候选
+    /// （“对方换了端口”），探测它、选它。真实的 QUIC 端口，跑在回环上。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ping_from_a_new_address_becomes_a_candidate() {
+        let policy = peerdesk_core::crypto::Policy::recommended();
+        let any: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let ctrl = Node::bind(any, &crate::Identity::generate().unwrap(), &policy).unwrap();
+        let host = Node::bind(any, &crate::Identity::generate().unwrap(), &policy).unwrap();
+        let nonce = [41; 16];
+        let mut sub = ctrl.subscribe(nonce);
+        // 被控端为这次的暗号回应探测
+        let _host_sub = host.subscribe(nonce);
+        let silent = std::net::UdpSocket::bind(any).unwrap();
+        let reported = Candidate {
+            addr: silent.local_addr().unwrap(),
+            kind: PathKind::Public,
+        };
+        let to_ctrl = [Candidate {
+            addr: ctrl.local_addr().unwrap(),
+            kind: PathKind::Public,
+        }];
+        let host_pings = async {
+            for seq in 0..3 {
+                tokio::time::sleep(PING_EVERY).await;
+                ping_all(&host, nonce, seq, &to_ctrl);
+            }
+        };
+        let probe = race(&ctrl, &mut sub, nonce, vec![reported], Limits::NORMAL, true);
+        let (race, ()) = tokio::join!(probe, host_pings);
+        let host_addr = host.local_addr().unwrap();
+        assert_eq!(race.candidates.len(), 2, "{}", describe(&race));
+        assert_eq!(
+            race.picked.map(|m| m.candidate),
+            Some(Candidate {
+                addr: host_addr,
+                kind: PathKind::PeerReflexive
+            }),
+            "{}",
+            describe(&race)
+        );
+    }
 }
