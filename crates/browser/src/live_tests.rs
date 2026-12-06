@@ -119,7 +119,7 @@ async fn serve(listener: TcpListener, hits: Arc<AtomicUsize>) {
             }
             let text = String::from_utf8_lossy(&head).into_owned();
             let path = text.split_whitespace().nth(1).unwrap_or("/");
-            let _ = stream.write_all(&respond(path)).await;
+            let _ = stream.write_all(&respond(path, &text)).await;
             let _ = stream.shutdown().await;
         });
     }
@@ -190,13 +190,15 @@ document.addEventListener('keydown', () => {{
     )
 }
 
-fn respond(path: &str) -> Vec<u8> {
+fn respond(path: &str, request: &str) -> Vec<u8> {
     let html = "text/html; charset=utf-8";
     let (content_type, extra, body) = match path.split('?').next().unwrap_or("/") {
         "/" => (html, "", MAIN_PAGE.to_owned()),
         "/page2" => (html, "", PAGE2.to_owned()),
         "/text" => (html, "", log_page(false)),
         "/anim" => (html, "", log_page(true)),
+        // 原样返回请求头（核对 User-Agent 和 Client Hints）。
+        "/echo" => ("text/plain; charset=utf-8", "", request.to_owned()),
         "/download" => (
             "application/octet-stream",
             "Content-Disposition: attachment; filename=\"report.txt\"\r\n",
@@ -1181,4 +1183,49 @@ async fn measure(browser: &Browser, frames: &mut Frames, site: &Site) {
         shot.encoded_bytes as f64 / 1024.0,
         ms(started.elapsed()),
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_identity() {
+    let _machine = MACHINE.read().await;
+    let site = Site::start().await;
+    let dir = TestDir::new("probe");
+    let (browser, _events, _frames) = launch(&dir, &site).await;
+    let version = browser
+        .cdp()
+        .call("Browser.getVersion", serde_json::json!({}), None)
+        .await
+        .unwrap();
+    let ua = version["userAgent"]
+        .as_str()
+        .unwrap()
+        .replace("HeadlessChrome/", "Chrome/");
+    let session = browser.active_session_for_tests().unwrap();
+    let r = browser
+        .cdp()
+        .call(
+            "Emulation.setUserAgentOverride",
+            serde_json::json!({"userAgent": ua}),
+            Some(&session),
+        )
+        .await;
+    println!("override: {r:?}");
+    browser.navigate(&site.url("/echo")).await.unwrap();
+    let page = browser
+        .evaluate(
+            "(async () => JSON.stringify({ webdriver: navigator.webdriver, ua: navigator.userAgent, \
+             brands: navigator.userAgentData && navigator.userAgentData.brands, \
+             full: navigator.userAgentData && await navigator.userAgentData.getHighEntropyValues(['fullVersionList','platform','platformVersion']), \
+             head: document.body.innerText, \
+             worker: await new Promise(r => { const w = new Worker(URL.createObjectURL(new Blob(['postMessage([navigator.userAgent, JSON.stringify(navigator.userAgentData && navigator.userAgentData.brands), navigator.webdriver])']))); w.onmessage = e => r(e.data); }) }))()",
+        )
+        .await
+        .unwrap();
+    println!("{}", page.as_str().unwrap());
+    let version = browser
+        .cdp()
+        .call("Browser.getVersion", serde_json::json!({}), None)
+        .await
+        .unwrap();
+    println!("{version}");
 }
