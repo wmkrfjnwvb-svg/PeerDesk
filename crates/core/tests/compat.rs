@@ -427,3 +427,31 @@ fn file_ops_capability_is_negotiated_away_for_old_peers() {
     // 两端都有才开
     assert!(Caps::ALL.common(Caps::FILE_OPS).has(Caps::FILE_OPS));
 }
+
+/// 文件按延迟限速（F4，2026-12）：位置冻结；老版本没有这一位时协商不出来，控制端不放大接收窗口。
+#[test]
+fn flow_capability_is_negotiated_away_for_old_peers() {
+    assert_eq!(Caps::FLOW.0, 1 << 10);
+    // 不和别的能力、被控端的系统撞位
+    for other in [
+        Caps::H264,
+        Caps::H265,
+        Caps::AV1,
+        Caps::YUV444,
+        Caps::FILE_OPS,
+        Caps::POWER,
+        Caps::TERMINAL,
+        Caps::FILE_CONFLICT,
+        Caps::INPUT_STAMP,
+    ] {
+        assert!(!other.has(Caps::FLOW));
+    }
+    assert_eq!(
+        Caps::FLOW.with_os(peerdesk_core::proto::PeerOs::Mac).os(),
+        peerdesk_core::proto::PeerOs::Mac
+    );
+    let old = Caps::H264.with(Caps::FILE_BROWSE).with(Caps::FILE_CONFLICT);
+    assert!(!Caps::ALL.common(old).has(Caps::FLOW));
+    assert!(!old.common(Caps::ALL).has(Caps::FLOW));
+    assert!(Caps::ALL.common(Caps::ALL).has(Caps::FLOW));
+}

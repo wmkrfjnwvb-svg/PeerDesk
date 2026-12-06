@@ -1007,6 +1007,15 @@ pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, Ne
         handshake(&link, &mut session, &mut tracer).await?;
     let mut ctrl_rx = control_reader(ctrl_recv);
     link.set_peer_caps(caps);
+    // 被控端会按延迟限速下载：文件连接的接收窗口放大（握手时留小，老被控端和以前一样，见 tls::Tuning）
+    if opts.purpose.has(Purpose::FILES) && caps.has(Caps::FLOW) {
+        link.open_file_window();
+        crate::note!(
+            info,
+            "流控：对方会按延迟限速，文件连接的接收窗口放大到 {} 字节",
+            crate::tls::FILE_CONNECTION_WINDOW
+        );
+    }
     if let Some(hook) = &opts.on_established {
         (hook.0)(caps, session.peer_name());
     }

@@ -168,6 +168,9 @@ pub struct HostOptions {
     /// 远程重启、关机（见 [`crate::power`]）：`None` 表示这个被控端做不了（命令行被控、测试），
     /// 握手时不声明 `Caps::POWER`。默认 `None`：只有随发布的客户端启动被控端的代码才会放进真的执行器。
     pub power: Option<PowerSetup>,
+    /// 画面、终端、文件之间的限速（F4），跨连接共享：同一对端的几条连接共用基准往返、终端活动。
+    /// 每条连接各建一个也能工作，只是不共享。
+    pub flow: Arc<crate::flow::Budget>,
 }
 
 impl HostOptions {
@@ -190,6 +193,7 @@ impl HostOptions {
             policy: ContentPolicy::OFFICE,
             record: None,
             power: None,
+            flow: Arc::default(),
         }
     }
 }
@@ -1087,6 +1091,10 @@ struct ToolContext {
     input: bool,
     /// 对端指纹的前 8 位（电源操作写日志用）。
     peer: String,
+    /// 下载（这边发文件）的限速；`None` 是不限速（画面会话里的文件流、本机没声明 `Caps::FLOW`）。
+    pacer: Option<Arc<crate::flow::Pacer>>,
+    /// 终端写输出时记一下（文件据此降低排队目标）。
+    terminal_activity: crate::flow::Activity,
 }
 
 impl ToolContext {
@@ -1106,7 +1114,20 @@ impl ToolContext {
                 .get(..8)
                 .unwrap_or_default()
                 .to_owned(),
+            pacer: None,
+            terminal_activity: crate::flow::Activity::default(),
         }
+    }
+
+    /// 不要画面的会话：下载按 `pacer` 限速，终端输出记进 `terminal_activity`。
+    fn with_flow(
+        mut self,
+        pacer: Option<Arc<crate::flow::Pacer>>,
+        terminal_activity: crate::flow::Activity,
+    ) -> Self {
+        self.pacer = pacer;
+        self.terminal_activity = terminal_activity;
+        self
     }
 }
 
@@ -1129,18 +1150,26 @@ async fn serve_tool_stream(
         StreamKind::File => receive_files(send, recv, &tools.root, tools.caps).await,
         // 文件管理：和文件传输用同一个权限开关
         StreamKind::Browse => {
-            crate::browse::serve_with(
+            crate::browse::serve_paced(
                 send,
                 recv,
                 tools.files,
                 &crate::files::Progress::default(),
                 tools.caps,
+                tools.pacer.as_deref(),
             )
             .await
         }
         #[cfg(feature = "terminal")]
         StreamKind::Terminal => {
-            crate::term::serve(send, recv, tools.terminal, &tools.device).await?;
+            crate::term::serve(
+                send,
+                recv,
+                tools.terminal,
+                &tools.device,
+                &tools.terminal_activity,
+            )
+            .await?;
             Ok(Vec::new())
         }
         #[cfg(not(feature = "terminal"))]
@@ -1213,12 +1242,30 @@ impl Accepted {
             "被控：这次会话没有画面（{}），不开屏幕采集和编码",
             purpose_text(purpose)
         );
-        let tools = Arc::new(ToolContext::new(&opts, &link, caps));
+        // F4：同一对端、同一路径的连接共用基准往返和终端活动；文件连接按延迟限速下载
+        // （本机声明了 `Caps::FLOW` 时；不声明就和老版本一样，测试里用它模拟老被控端）
+        let path = opts
+            .flow
+            .path(link.peer_fingerprint(), link.remote_addr().ip());
+        let pacer = (purpose.has(Purpose::FILES) && opts.session.caps.has(Caps::FLOW))
+            .then(|| Arc::new(crate::flow::Pacer::default()));
+        let watcher = match &pacer {
+            Some(pacer) => tokio::spawn(crate::flow::control_files(
+                Arc::clone(&link),
+                Arc::clone(&path),
+                Arc::clone(pacer),
+            )),
+            None => tokio::spawn(crate::flow::watch_terminal(
+                Arc::clone(&link),
+                Arc::clone(&path),
+            )),
+        };
+        let tools = Arc::new(
+            ToolContext::new(&opts, &link, caps).with_flow(pacer, path.terminal().clone()),
+        );
         let mut receiver = InputReceiver::new();
         let (mut input_denied, mut bad_datagrams) = (0u64, 0u64);
         let mut file_tasks: Vec<JoinHandle<Result<Vec<FileResult>, NetError>>> = Vec::new();
-        // F4 的测量：这条连接上的往返和排队估计，每秒一行日志（docs/research/F4-flow-control.md）
-        let watcher = tokio::spawn(crate::flow::watch(Arc::clone(&link), purpose_text(purpose)));
         let end = loop {
             tokio::select! {
                 biased;

@@ -298,6 +298,12 @@ impl Caps {
     /// 16 起是功能位，24–26 是系统，27–31 在别的分支上已经占了。
     pub const POWER: Caps = Caps(1 << 12);
 
+    /// 文件按延迟限速（F4，`docs/research/F4-flow-control.md`）：被控端声明表示它发文件时按排队延迟控速，
+    /// 不会把瓶颈的队列灌满；控制端声明表示它的文件连接握手时故意把整条连接的接收窗口留小（和以前一样），
+    /// 双方都有时再放大到 5 MB（200 Mbps × 100 ms 的两倍）。对端是老版本时窗口不放大，和以前完全一样。
+    /// 用第 10 位：第 4–15 位原本留给编码格式，一直没用过，11–15 已被占用；27–31 在别的分支上已经占了。
+    pub const FLOW: Caps = Caps(1 << 10);
+
     // 第 16 位起是功能能力位。老版本不发这些位，协商后的交集里也就没有，对应功能自动关闭。
     /// 剪贴板同步。
     pub const CLIPBOARD: Caps = Caps(1 << 16);
@@ -365,7 +371,8 @@ impl Caps {
             | Self::PROBE_ID.0
             | Self::INPUT_STAMP.0
             | Self::TERMINAL.0
-            | Self::POWER.0,
+            | Self::POWER.0
+            | Self::FLOW.0,
     );
 
     /// 并集。
@@ -892,6 +899,7 @@ mod tests {
             ("TRANSPORT_CC", Caps::TRANSPORT_CC),
             ("PROBE_TRAIN", Caps::PROBE_TRAIN),
             ("PROBE_ID", Caps::PROBE_ID),
+            ("FLOW", Caps::FLOW),
         ];
         let mut seen = 0u32;
         for (name, c) in all {

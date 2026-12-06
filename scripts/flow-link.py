@@ -11,6 +11,11 @@
   包在 t 到达：排队 q = max(0, busy - t)；q 超过上限就丢；否则 busy = t + q + 包长×8/R，送达时刻 = busy + d。
 随机丢包（--loss-pct，模拟 Wi-Fi 这类最后一跳的干扰）：包照常占用瓶颈，出了瓶颈按概率丢掉，和排队无关；
 随机数有固定种子（--seed），同样的参数每次丢的是同样序号的包。
+限速器（--police）：不排队，按令牌桶放行（速率 R，桶深 = 队列上限那么多字节），超出的当场丢掉，没有排队延迟。
+运营商的限速、蜂窝网络常是这样：只看延迟的控制器看不到它，只能从“送达跟不上”看出来。
+上行的交叉流量（--up-cross-mbps）：模拟别的程序占满上行（例如云盘在备份）：从第 --up-cross-after-s 秒起，
+先一下子灌满上行的队列，之后这么多的流量按固定节奏进队，和我们的包一起排队，出了瓶颈就扔掉（不发给任何人）。
+比上行速率大时队列一直是满的。晚几秒才开始：基准往返先在干净的链路上量好，交叉流量是中途来的（最难的情况）。
 画面、终端、文件三条连接各从自己的前端端口进来（像 NAT 一样，每个控制端地址对应一个连被控端的端口），
 共用同一个瓶颈队列。
 
@@ -75,8 +80,13 @@ class Flow:
 class Link:
     """一个方向的瓶颈。"""
 
-    def __init__(self, rate_bps, delay_s, limit_s, t0, loss, seed):
+    def __init__(self, rate_bps, delay_s, limit_s, t0, loss, seed, police=False):
         self.rate = rate_bps
+        self.police = police
+        # 限速器的令牌（字节），开始时桶是满的
+        self.depth = rate_bps / 8 * limit_s
+        self.tokens = self.depth
+        self.refilled = t0
         self.loss = loss
         self.rng = random.Random(seed)
         self.delay = delay_s
@@ -92,19 +102,33 @@ class Link:
 
     def offer(self, now, data, sock, dest, name):
         size = len(data) + IP_UDP
-        queued = max(0.0, self.busy - now)
         flow = self.flows[name]
         cell = self.cell(now)
+        if self.police:
+            self.tokens = min(self.depth, self.tokens + (now - self.refilled) * self.rate / 8)
+            self.refilled = now
+            if size > self.tokens:
+                flow.drops[cell] += 1
+                return
+            self.tokens -= size
+            flow.queue[cell][0] += 1
+            self.after_bottleneck(now, now, data, sock, dest, name, flow)
+            return
+        queued = max(0.0, self.busy - now)
         if queued > self.limit:
             flow.drops[cell] += 1
             return
         flow.queue[cell][int(queued * 1000)] += 1
         self.busy = now + queued + size * 8 / self.rate
+        self.after_bottleneck(now, self.busy, data, sock, dest, name, flow)
+
+    def after_bottleneck(self, now, out, data, sock, dest, name, flow):
+        """出了瓶颈（时刻 out）：随机丢包，或者经过传播时延送达。"""
         if self.loss and self.rng.random() < self.loss:
             # 占了瓶颈，出来以后丢了：按离开瓶颈的时刻记
-            flow.lost[self.cell(self.busy)] += 1
+            flow.lost[self.cell(out)] += 1
             return
-        self.fifo.append((self.busy + self.delay, sock, dest, data, name))
+        self.fifo.append((out + self.delay, sock, dest, data, name))
 
     def due(self):
         return self.fifo[0][0] if self.fifo else None
@@ -114,7 +138,9 @@ class Link:
         while fifo and fifo[0][0] <= now:
             at, sock, dest, data, name = fifo.popleft()
             try:
-                if dest is None:
+                if sock is None:
+                    pass  # 交叉流量：出了瓶颈就扔掉
+                elif dest is None:
                     sock.send(data)
                 else:
                     sock.sendto(data, dest)
@@ -154,6 +180,9 @@ def main():
     ap.add_argument("--loss-pct", type=float, default=0, help="被控端 → 控制端方向出了瓶颈的随机丢包（百分比）")
     ap.add_argument("--up-loss-pct", type=float, default=None, help="控制端 → 被控端方向的随机丢包（默认同上）")
     ap.add_argument("--seed", type=int, default=1, help="随机丢包的种子")
+    ap.add_argument("--police", action="store_true", help="两个方向都用限速器（令牌桶，桶深 = --buffer-ms），不排队")
+    ap.add_argument("--up-cross-mbps", type=float, default=0, help="上行的交叉流量（别的程序占上行），Mbps")
+    ap.add_argument("--up-cross-after-s", type=float, default=3, help="交叉流量从第几秒开始")
     ap.add_argument("--ready", required=True, help="开始监听后把各前端端口写到这个文件（JSON）")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -164,9 +193,15 @@ def main():
     wall0 = time.time()
     delay = args.rtt_ms / 2000
     up_loss = args.loss_pct if args.up_loss_pct is None else args.up_loss_pct
-    down = Link(args.rate_mbps * 1e6, delay, args.buffer_ms / 1000, t0, args.loss_pct / 100, args.seed)
+    down = Link(args.rate_mbps * 1e6, delay, args.buffer_ms / 1000, t0, args.loss_pct / 100, args.seed,
+                args.police)
     up = Link((args.up_rate_mbps or args.rate_mbps) * 1e6, delay, args.buffer_ms / 1000, t0, up_loss / 100,
-              args.seed + 1)
+              args.seed + 1, args.police)
+    # 交叉流量：按速率定时进队（1200 字节一个包）
+    cross_pkt = b"\0" * 1200
+    cross_every = (len(cross_pkt) + IP_UDP) * 8 / (args.up_cross_mbps * 1e6) if args.up_cross_mbps else None
+    cross_next = t0 + args.up_cross_after_s
+    cross_fill = True
 
     ep = select.epoll()
     fronts = {}  # fd → (名字, 套接字)
@@ -192,7 +227,7 @@ def main():
     next_drops = t0
     while not stop:
         now = time.monotonic()
-        dues = [d for d in (down.due(), up.due()) if d is not None]
+        dues = [d for d in (down.due(), up.due(), cross_next if cross_every else None) if d is not None]
         timeout = min(0.05, max(0.0, min(dues) - now)) if dues else 0.05
         try:
             events = ep.poll(timeout)
@@ -230,6 +265,13 @@ def main():
                         break
                     down.offer(now, data, s, addr, name)
         now = time.monotonic()
+        while cross_every and cross_next <= now:
+            if cross_fill:
+                cross_fill = False
+                for _ in range(int(up.limit * up.rate / 8 / (len(cross_pkt) + IP_UDP))):
+                    up.offer(cross_next, cross_pkt, None, None, "cross")
+            up.offer(cross_next, cross_pkt, None, None, "cross")
+            cross_next += cross_every
         down.release(now)
         up.release(now)
         if now >= next_drops:
@@ -246,6 +288,9 @@ def main():
         "buffer_ms": args.buffer_ms,
         "loss_pct": args.loss_pct,
         "up_loss_pct": up_loss,
+        "police": args.police,
+        "up_cross_mbps": args.up_cross_mbps,
+        "up_cross_after_s": args.up_cross_after_s,
         "ports": ports,
         "down": {n: f.dump() for n, f in down.flows.items()},
         "up": {n: f.dump() for n, f in up.flows.items()},

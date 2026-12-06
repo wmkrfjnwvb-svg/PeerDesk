@@ -1235,7 +1235,14 @@ async fn the_installed_host_is_used_by_serve() {
         while let Ok((send, mut recv)) = hl.accept_stream().await {
             let _ = read_kind(&mut recv).await;
             tokio::spawn(async move {
-                let _ = term::serve(send, recv, true, "global").await;
+                let _ = term::serve(
+                    send,
+                    recv,
+                    true,
+                    "global",
+                    &peerdesk_net::flow::Activity::default(),
+                )
+                .await;
             });
         }
     });

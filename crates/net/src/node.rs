@@ -1,7 +1,7 @@
 //! QUIC 端点与连接。
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -16,10 +16,25 @@ use tokio::sync::mpsc;
 
 use crate::identity::{fingerprint_of, to_hex};
 use crate::sidechannel::{canonical, Heard, Listeners, SideChannel};
+pub use crate::tls::Tuning;
 use crate::{Fingerprint, Identity, NetError};
 
 /// 握手的时间上限。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// QUIC 端口的接收缓冲：4 MB，200 Mbps 下能接住收包线程约 160 ms 的停顿。
+///
+/// 系统默认的小（Linux `net.core.rmem_default` 208 KB，200 Mbps 下只有 8 ms）。收包线程被别的程序挤一下，
+/// 内核就把装不下的包丢掉：F4 实验里 200 Mbps 的下载每次运行丢几百到两千个包，发送端一下子补发
+/// 几百 KB 到几 MB，瓶颈里排出 80–100 ms 的队列（docs/research/F4-flow-control.md，第 2a 步）。
+/// quic-go 也调大（要 7 MB，拿不到时警告）；quinn 不替调用方设。系统有上限时（Linux 的 `net.core.rmem_max`）
+/// 只能拿到上限，不影响功能，只是接不住更长的停顿。
+const RECV_BUFFER: usize = 4 * 1024 * 1024;
+
+/// 调大 QUIC 端口的接收缓冲（见 [`RECV_BUFFER`]）。系统不让调时用系统的默认值，功能不受影响。
+fn widen_recv_buffer(socket: &std::net::UdpSocket) {
+    let _ = socket2::SockRef::from(socket).set_recv_buffer_size(RECV_BUFFER);
+}
 
 /// 在 `socket` 上开一个 QUIC 端点，接受到的连接在后台完成握手后放进 `tx`。
 /// 一个端点和它的兄弟端点共享的东西：接受队列、探测任务登记、最近接受过的对端。
@@ -36,6 +51,7 @@ fn endpoint_on(
     client: &quinn::ClientConfig,
     shared: &Shared,
 ) -> std::io::Result<quinn::Endpoint> {
+    widen_recv_buffer(&socket);
     let runtime =
         quinn::default_runtime().ok_or_else(|| std::io::Error::other("没有可用的异步运行时"))?;
     let wrapped = runtime.wrap_udp_socket(socket)?;
@@ -189,10 +205,20 @@ impl Node {
         identity: &Identity,
         policy: &Policy,
     ) -> Result<Self, NetError> {
+        Self::bind_first_tuned(addrs, identity, policy, Tuning::Default)
+    }
+
+    /// 同 [`Node::bind_first`]，按用途调 QUIC 的参数（只传文件的连接用 [`Tuning::FileTransfer`]）。
+    pub fn bind_first_tuned(
+        addrs: &[SocketAddr],
+        identity: &Identity,
+        policy: &Policy,
+        tuning: Tuning,
+    ) -> Result<Self, NetError> {
         let mut last = NetError::Io("没有可绑定的地址".into());
         for addr in addrs {
             match open_socket(*addr) {
-                Ok(socket) => return Self::on_socket(socket, identity, policy),
+                Ok(socket) => return Self::on_socket_tuned(socket, identity, policy, tuning),
                 // 端口被占用时不换地址族重试：Windows 上双栈的 [::]:p 和 0.0.0.0:p 可以同时绑定，
                 // 换成 IPv4 会“成功”，结果两个程序开在同一个端口上。只有系统不支持 IPv6 时才退回 IPv4。
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -210,7 +236,16 @@ impl Node {
         identity: &Identity,
         policy: &Policy,
     ) -> Result<Self, NetError> {
-        let (server, client) = crate::tls::configs(identity, policy)?;
+        Self::on_socket_tuned(socket, identity, policy, Tuning::Default)
+    }
+
+    fn on_socket_tuned(
+        socket: std::net::UdpSocket,
+        identity: &Identity,
+        policy: &Policy,
+        tuning: Tuning,
+    ) -> Result<Self, NetError> {
+        let (server, client) = crate::tls::configs(identity, policy, tuning)?;
         let bind_err = |e: std::io::Error| NetError::Io(format!("打开端点失败：{e}"));
         socket.set_nonblocking(true).map_err(bind_err)?;
         let punch = socket.try_clone().map_err(bind_err)?;
@@ -395,6 +430,27 @@ impl Node {
     }
 }
 
+/// 进程级的单调时间（微秒）：同一个进程里的所有连接共用一个起点。
+#[must_use]
+pub fn process_now() -> Time {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    Time(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX))
+}
+
+/// 限速要用的 QUIC 统计（累计值，见 [`Link::flow_stats`]）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlowStats {
+    /// 平滑往返（已减掉对方报告的确认延迟）。
+    pub srtt: Duration,
+    /// 收到的确认帧数（变了才说明有新的往返样本）。
+    pub acks_received: u64,
+    /// 发到网上的 UDP 字节（含重传、包头）。
+    pub wire_sent: u64,
+    /// 判定丢失的字节。
+    pub lost_bytes: u64,
+}
+
 /// 用户退出程序时给对端的 QUIC 应用层关闭码。
 pub const QUIT_CODE: u32 = 3;
 /// 退出时的关闭原因文字（送达对端，对端据此知道不是网络断了，不要重连）。
@@ -460,6 +516,8 @@ pub struct Link {
     /// 会话协商出的能力（握手完成后由会话设置；没握手过的连接是 0，即老版本的格式）。
     /// 文件传输的流不带能力，靠它知道对端支不支持新格式。
     peer_caps: AtomicU32,
+    /// 文件连接的接收窗口放大过没有（[`Link::open_file_window`]）。
+    file_window: AtomicBool,
 }
 
 /// 一条连接的 QUIC 层统计（累计值），诊断日志用：把“网络丢的”和“我们自己这一层丢的”分开。
@@ -510,6 +568,7 @@ impl Link {
             app_too_large: AtomicU64::new(0),
             app_read: AtomicU64::new(0),
             peer_caps: AtomicU32::new(0),
+            file_window: AtomicBool::new(false),
         })
     }
 
@@ -598,9 +657,39 @@ impl Link {
     /// 进程级的单调时间（微秒），用于跨连接的计时，例如认证失败的锁定。
     #[must_use]
     pub fn now_wall(&self) -> Time {
-        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let start = START.get_or_init(Instant::now);
-        Time(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX))
+        process_now()
+    }
+
+    /// 限速要用的 QUIC 统计（一次读出，累计值）。
+    #[must_use]
+    pub fn flow_stats(&self) -> FlowStats {
+        let s = self.conn.stats();
+        FlowStats {
+            srtt: s.path.rtt,
+            acks_received: s.frame_rx.acks,
+            wire_sent: s.udp_tx.bytes,
+            lost_bytes: s.path.lost_bytes,
+        }
+    }
+
+    /// 对端会按延迟限速（协商出了 `Caps::FLOW`）：把整条连接的接收窗口放大到文件连接的流窗口
+    /// （见 [`crate::tls::Tuning::FileTransfer`]）。握手时故意留小，对端是老版本时和以前一样。
+    pub fn open_file_window(&self) {
+        self.conn
+            .set_receive_window(VarInt::from_u32(crate::tls::FILE_CONNECTION_WINDOW));
+        self.file_window.store(true, Ordering::Relaxed);
+    }
+
+    /// QUIC 里写进去、还没被对方确认的数据最多这么多字节（所有流合计，`quinn` 默认 10 MB）。
+    /// 文件限速用它把积压限在速率 × (基准 + 目标) 以内（[`peerdesk_core::flow::send_window`]）。
+    pub fn set_send_window(&self, bytes: u64) {
+        self.conn.set_send_window(bytes);
+    }
+
+    /// 文件连接的接收窗口放大过没有（对端是老版本时不放大，和以前一样）。
+    #[must_use]
+    pub fn file_window_open(&self) -> bool {
+        self.file_window.load(Ordering::Relaxed)
     }
 
     /// 一个数据报里除包头外还能放多少字节。随路径 MTU 探测的结果变化。
@@ -749,6 +838,30 @@ impl Link {
             E::ApplicationClosed(_) | E::LocallyClosed | E::VersionMismatch | E::CidsExhausted => {
                 None
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// 接收缓冲只会调大；系统上限够（Linux 的 `rmem_max` 不小于 4 MB）时拿到 4 MB。
+    /// Linux 报的是内核记账用的两倍值，所以按“不小于”比。
+    #[test]
+    fn the_receive_buffer_is_widened_where_the_system_allows() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = socket2::SockRef::from(&socket);
+        let before = sock.recv_buffer_size().unwrap();
+        widen_recv_buffer(&socket);
+        let after = sock.recv_buffer_size().unwrap();
+        assert!(after >= before, "{before} → {after}");
+        let cap = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        if cap.is_some_and(|cap| cap >= RECV_BUFFER) {
+            assert!(after >= RECV_BUFFER, "{after}");
         }
     }
 }

@@ -548,20 +548,41 @@ pub async fn serve(
     recv: RecvStream,
     allowed: bool,
     device: &str,
+    activity: &crate::flow::Activity,
 ) -> Result<(), NetError> {
     let Some(host) = installed() else {
         return refuse(send, RefuseCode::Unavailable, NOT_INSTALLED).await;
     };
-    serve_on(&host, send, recv, allowed, device).await
+    serve_watched(&host, send, recv, allowed, device, activity.clone()).await
 }
 
 /// 和 [`serve`] 一样，但指定用哪个 [`TermHost`]（测试里每个用例各用各的）。
 pub async fn serve_on(
     host: &Arc<TermHost>,
+    send: SendStream,
+    recv: RecvStream,
+    allowed: bool,
+    device: &str,
+) -> Result<(), NetError> {
+    serve_watched(
+        host,
+        send,
+        recv,
+        allowed,
+        device,
+        crate::flow::Activity::default(),
+    )
+    .await
+}
+
+/// 同 [`serve_on`]，每次写终端输出时记进 `activity`（同一对端的文件据此降低排队目标，回显不排在文件后面）。
+async fn serve_watched(
+    host: &Arc<TermHost>,
     mut send: SendStream,
     mut recv: RecvStream,
     allowed: bool,
     device: &str,
+    activity: crate::flow::Activity,
 ) -> Result<(), NetError> {
     if !allowed || !host.enabled() {
         host.shared.audit(device, "拒绝（没有终端权限）", None);
@@ -648,6 +669,9 @@ pub async fn serve_on(
     // 写失败说明对端已经走了，读那一头很快会发现并脱离，这里只管把队列排空。
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
+            if matches!(msg, TermMsg::Output { .. }) {
+                activity.touch(crate::node::process_now());
+            }
             let _ = write_msg(&mut send, &msg).await;
         }
         drop(attached);

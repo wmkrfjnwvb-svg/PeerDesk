@@ -97,6 +97,44 @@ fn several_files_including_empty_and_multi_chunk() {
     assert_eq!(sender.poll(&mut src).unwrap(), None);
 }
 
+/// 限速时按速率切小的数据消息（F4）：接收方（老版本也是同一段代码）照样拼出完整的文件。
+#[test]
+fn small_chunks_from_a_paced_sender_arrive_intact() {
+    let data = content(11, 10_000);
+    let mut src = MemStore::default();
+    src.sources.insert("a.bin".into(), data.clone());
+    let mut sender = FileSender::new(vec![meta("a.bin", &data)]).unwrap();
+    let mut receiver = FileReceiver::new();
+    let mut dst = MemStore::default();
+    let mut to_receiver = Deframer::new();
+    let mut to_sender = Deframer::new();
+    let mut deliver = |msg: FileMsg, sender: &mut FileSender, src: &mut MemStore| {
+        for m in to_receiver.push(&msg.frame().unwrap()).unwrap() {
+            for reply in receiver.on_msg(m, &mut dst).unwrap() {
+                for r in to_sender.push(&reply.frame().unwrap()).unwrap() {
+                    sender.on_msg(&r, src).unwrap();
+                }
+            }
+        }
+    };
+    deliver(sender.offer().unwrap(), &mut sender, &mut src);
+    let mut sizes = Vec::new();
+    // 0 当 1 算，超过上限当上限算
+    // 第一条是 Start（不带数据）
+    for max in [1_200, 1_200, 0, MAX_CHUNK * 2].into_iter().cycle() {
+        let Some(msg) = sender.poll_at_most(&mut src, max).unwrap() else {
+            break;
+        };
+        if let FileMsg::Data { data, .. } = &msg {
+            sizes.push(data.len());
+        }
+        deliver(msg, &mut sender, &mut src);
+    }
+    assert_eq!(sizes[..3], [1_200, 1, 8_799]);
+    assert_eq!(sender.outcomes(), &[Some(Outcome::Done)]);
+    assert_eq!(dst.finished["a.bin"].0, data);
+}
+
 #[test]
 fn resume_sends_only_the_missing_tail() {
     let data = content(7, MAX_CHUNK * 4);

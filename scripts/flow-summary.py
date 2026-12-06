@@ -330,16 +330,17 @@ def table(path):
     rows = [r for r in rows if "rate" in r]
     groups = {}
     for r in rows:
-        # 上行速率、随机丢包是后来加的：旧的结果按对称、不丢包算
-        key = (r["rate"], r["rtt"], r.get("up", r["rate"]), r.get("loss", "0"), r["case"])
+        # 上行速率、随机丢包、队列上限、方式是后来加的：旧的结果按对称、不丢包、200 ms、普通队列算
+        key = (r["rate"], r["rtt"], r.get("up", r["rate"]), r.get("loss", "0"), r.get("buffer_ms", 200),
+               r.get("mode", ""), r["case"])
         groups.setdefault(key, []).append(r)
     out = ["| 网络 | 场景 | 次数 | " + " | ".join(c for c, _ in COLUMNS) + " | 出错 |",
            "|" + "---|" * (len(COLUMNS) + 4)]
     def order(kv):
-        rate, rtt, up_rate, loss, case = kv[0]
-        return (float(rate), float(rtt), float(up_rate), float(loss), case)
+        rate, rtt, up_rate, loss, buf, mode, case = kv[0]
+        return (float(rate), float(rtt), float(up_rate), float(loss), -float(buf), mode, case)
 
-    for (rate, rtt, up_rate, loss, case), rs in sorted(groups.items(), key=order):
+    for (rate, rtt, up_rate, loss, buf, mode, case), rs in sorted(groups.items(), key=order):
         cells = []
         for _, get in COLUMNS:
             vals = [get(r) for r in rs]
@@ -355,6 +356,9 @@ def table(path):
             net += f" 上行{up_rate}M"
         if float(loss):
             net += f" 丢{loss}%"
+        if float(buf) != 200:
+            net += f" 队列{buf:g}ms"
+        net += {"police": " 限速器", "cross": " 上行被占满"}.get(mode, "")
         out.append(f"| {net} | {case} | {len(rs)} | " + " | ".join(cells) + f" | {errs or ''} |")
     print("\n".join(out))
 

@@ -26,7 +26,7 @@ use peerdesk_net::rendezvous::{
     Registration, Server,
 };
 use peerdesk_net::term::{TermConfig, TermHost};
-use peerdesk_net::{bench, Fingerprint, Identity, Link, NetError, Node};
+use peerdesk_net::{bench, Fingerprint, Identity, Link, NetError, Node, Tuning};
 use peerdesk_platform::CaptureOptions;
 
 mod lab;
@@ -85,7 +85,9 @@ pub(crate) fn session(identity: &Identity, policy: &Policy, auth: Auth) -> Sessi
             .with(Caps::TRANSPORT_CC)
             .with(Caps::PROBE_TRAIN)
             .with(Caps::PROBE_ID)
-            .with(Caps::INPUT_STAMP),
+            .with(Caps::INPUT_STAMP)
+            // 文件按延迟限速（被控端）、文件连接的接收窗口两端都新时才放大（控制端）
+            .with(Caps::FLOW),
         policy: policy.clone(),
         auth,
         // 由网络层替换成真实连接的通道绑定。
@@ -370,6 +372,7 @@ async fn host_async(args: HostArgs, out: &mut dyn Write) -> Result<u8, NetError>
         recv_root,
         sources,
         limiter: Arc::new(Mutex::new(Limiter::default())),
+        flow: Arc::default(),
         table: Arc::new(Mutex::new(Table::default())),
         running: tokio::task::JoinSet::new(),
         args,
@@ -462,6 +465,8 @@ struct CliHost {
     recv_root: PathBuf,
     sources: Sources,
     limiter: Arc<Mutex<Limiter>>,
+    /// 限速（F4）：同一对端的几条连接共用。
+    flow: Arc<peerdesk_net::flow::Budget>,
     table: Arc<Mutex<Table>>,
     running: tokio::task::JoinSet<(u64, Result<Admitted, NetError>)>,
 }
@@ -483,6 +488,7 @@ impl CliHost {
             trusted: self.args.trusted.clone(),
             permissions: self.args.permissions,
             limiter: Arc::clone(&self.limiter),
+            flow: Arc::clone(&self.flow),
             ..HostOptions::new(
                 session(&self.identity, &self.policy, self.args.auth.clone()),
                 self.args.fps,
@@ -798,7 +804,12 @@ async fn connect_async(args: ConnectArgs, out: &mut dyn Write) -> Result<u8, Net
         Target::Addr(addr) if addr.is_ipv4() => v4,
         Target::Addr(_) | Target::Device { .. } => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
     };
-    let node = Node::bind_first(&[bind, v4], &identity, &policy)?;
+    // 只传文件：文件连接的接收窗口按限速调（见 peerdesk_net::Tuning）
+    let tuning = match args.task {
+        lab::Task::Files(_) => Tuning::FileTransfer,
+        lab::Task::Picture | lab::Task::Echo(_) => Tuning::Default,
+    };
+    let node = Node::bind_first_tuned(&[bind, v4], &identity, &policy, tuning)?;
     let result = connect_session(&node, &identity, &policy, args, upload, out).await;
     // 无论成功失败，都等关闭通知送到对端再退出：
     // 否则被控端要等到超时才知道这条连接没了，期间不能接待下一个连接。
@@ -2188,6 +2199,9 @@ mod tests {
         std::fs::write(&big, vec![9u8; 3_000_000]).unwrap();
         let (host_out, host_thread, addr, pin) = start_host(&["--open", "--terminal"], &host_dir);
         assert!(host_out.text().contains("--terminal"));
+        // 三个线程共用一个数据目录：先把身份建好。否则它们同时“不存在就生成”，可能各生成一份，
+        // 被控端看到两个不同的控制端，后来的排队，--once 服务完第一个就退出，排队的那条被拒（closed）。
+        Identity::load_or_create(&ctrl_dir).unwrap();
         let picture = connect_in_thread(
             &addr,
             &pin,

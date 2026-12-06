@@ -29,11 +29,16 @@
 # 默认只跑前 6 个（第 1 步的基线）；上传的 3 个用 CASES 指定。
 #
 # 用法：sudo scripts/flow-lab.sh [peerdesk 二进制，默认 target/release/peerdesk]
-#   NETS="10:20 50:50 200:100"   速率 Mbps:往返 ms[:上行 Mbps[:随机丢包 %]]（默认 10/50/200 × 20/50/100 共 9 种）
-#                                例如 50:50:10 上行只有 10 Mbps；50:50::2 两个方向出了瓶颈各随机丢 2%（Wi-Fi 那种）
+#   NETS="10:20 50:50 200:100"   速率 Mbps:往返 ms[:上行 Mbps[:随机丢包 %[:队列上限 ms[:方式]]]]
+#                                （默认 10/50/200 × 20/50/100 共 9 种）。例如 50:50:10 上行只有 10 Mbps；
+#                                50:50::2 两个方向出了瓶颈各随机丢 2%（Wi-Fi 那种）；50:50:::20 队列只有 20 ms（浅缓冲）；
+#                                50:50:::20:police 限速器（令牌桶，桶深 20 ms，不排队）；
+#                                50:50:10:::cross 别的程序从第 3 秒起占满上行（上行速率 1.05 倍的交叉流量，队列一直满）
 #   CASES="pic file"             只跑这些场景
 #   REPEAT=3                     每种跑几次（看噪声）
-#   BUF_MS=200                   瓶颈队列上限（按排队时间算）
+#   BUF_MS=200                   瓶颈队列上限（按排队时间算），NETS 里没写时用它
+#   HOST_BIN=… CTRL_BIN=…        被控端、控制端分别用别的二进制（默认都是上面那个），量新老版本互通，
+#                                例如老控制端连新被控端：CTRL_BIN=<老版本的 peerdesk>
 # 结果在 $OUT（默认 target/flow-lab）：rows.jsonl（每次运行一行）、summary.md（表），每次运行的日志在子目录里。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -54,6 +59,9 @@ for tool in ip python3 Xvfb xterm chrt; do
 done
 [ -x "$BIN" ] || { echo "错误：找不到 $BIN。解决办法：cargo build --release -p peerdesk" >&2; exit 1; }
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HOST_BIN=${HOST_BIN:-$BIN}
+CTRL_BIN=${CTRL_BIN:-$BIN}
+for b in "$HOST_BIN" "$CTRL_BIN"; do [ -x "$b" ] || { echo "错误：找不到 $b" >&2; exit 1; }; done
 
 # 自己进一个新的网络命名空间再跑
 if [ -z "${FLOW_LAB_NS:-}" ]; then
@@ -61,7 +69,8 @@ if [ -z "${FLOW_LAB_NS:-}" ]; then
   ip netns add "$ns"
   trap 'ip netns del "$ns" 2>/dev/null || true' EXIT
   ip netns exec "$ns" env FLOW_LAB_NS="$ns" OUT="$OUT" NETS="$NETS" CASES="$CASES" REPEAT="$REPEAT" \
-    BUF_MS="$BUF_MS" DISPLAY_NUM="$DISPLAY_NUM" "$(pwd)/scripts/flow-lab.sh" "$BIN"
+    BUF_MS="$BUF_MS" DISPLAY_NUM="$DISPLAY_NUM" HOST_BIN="$HOST_BIN" CTRL_BIN="$CTRL_BIN" \
+    "$(pwd)/scripts/flow-lab.sh" "$BIN"
   exit
 fi
 ip link set lo up
@@ -100,18 +109,25 @@ controller() {
   (
     sleep "$after"
     set +e
-    PEERDESK_DATA_DIR="$W/$who-data" nice -n -10 "$BIN" connect "127.0.0.1:${port[$who]}" --pin "$pin" \
+    PEERDESK_DATA_DIR="$W/$who-data" nice -n -10 "$CTRL_BIN" connect "127.0.0.1:${port[$who]}" --pin "$pin" \
       --data-dir "$CTRL" "$@" >"$W/$who.log" 2>&1
     echo $? >"$W/$who.code"
   ) &
   waits+=($!)
 }
 
-run_case() { # 速率 往返 上行速率 随机丢包 场景 第几次
-  local rate=$1 rtt=$2 up=$3 loss=$4 case=$5 rep=$6
-  W="$OUT/${rate}M-${rtt}ms${up:+-up${up}M}${loss:+-loss${loss}}/$case-$rep"
+run_case() { # 速率 往返 上行速率 随机丢包 队列上限 方式 场景 第几次
+  local rate=$1 rtt=$2 up=$3 loss=$4 buf=$5 mode=$6 case=$7 rep=$8
+  W="$OUT/${rate}M-${rtt}ms${up:+-up${up}M}${loss:+-loss${loss}}${buf:+-buf${buf}}${mode:+-${mode}}/$case-$rep"
+  local extra=()
+  case $mode in
+    "") ;;
+    police) extra=(--police) ;;
+    cross) extra=(--up-cross-mbps "$(python3 -I -c "import sys; print(float(sys.argv[1]) * 1.05)" "${up:-$rate}")") ;;
+    *) echo "未知方式 $mode"; return ;;
+  esac
   mkdir -p "$W"
-  PEERDESK_DATA_DIR="$W/host" DISPLAY=$DISPLAY_NUM nice -n -10 "$BIN" host --listen 127.0.0.1:0 \
+  PEERDESK_DATA_DIR="$W/host" DISPLAY=$DISPLAY_NUM nice -n -10 "$HOST_BIN" host --listen 127.0.0.1:0 \
     --data-dir "$W/host" --open --terminal --source screen >"$W/host.log" 2>&1 &
   local host=$!
   pids+=($host)
@@ -122,7 +138,7 @@ run_case() { # 速率 往返 上行速率 随机丢包 场景 第几次
   if [ -z "$addr" ]; then echo "被控端没有启动（$W）："; tail -5 "$W/host.log"; kill $host 2>/dev/null || true; return; fi
   chrt -f 10 python3 -I scripts/flow-link.py --to "$addr" --front pic --front term --front file \
     --rate-mbps "$rate" --up-rate-mbps "${up:-0}" --loss-pct "${loss:-0}" --seed "$rep" \
-    --rtt-ms "$rtt" --buffer-ms "$BUF_MS" --ready "$W/ports.json" --out "$W/link.json" &
+    --rtt-ms "$rtt" --buffer-ms "${buf:-$BUF_MS}" "${extra[@]}" --ready "$W/ports.json" --out "$W/link.json" &
   local link=$!
   pids+=($link)
   for _ in $(seq 40); do [ -s "$W/ports.json" ] && break; sleep 0.1; done
@@ -165,15 +181,15 @@ run_case() { # 速率 往返 上行速率 随机丢包 场景 第几次
   for who in pic term file; do
     [ -f "$W/$who.code" ] && codes="$codes\"$who\": $(cat "$W/$who.code"),"
   done
-  printf '{"rate": "%s", "rtt": "%s", "up": "%s", "loss": "%s", "case": "%s", "rep": %s, "buffer_ms": %s, "load": %s, "exit": {%s}}\n' \
-    "$rate" "$rtt" "${up:-$rate}" "${loss:-0}" "$case" "$rep" "$BUF_MS" "$load" "${codes%,}" >"$W/meta.json"
+  printf '{"rate": "%s", "rtt": "%s", "up": "%s", "loss": "%s", "mode": "%s", "case": "%s", "rep": %s, "buffer_ms": %s, "load": %s, "exit": {%s}}\n' \
+    "$rate" "$rtt" "${up:-$rate}" "${loss:-0}" "$mode" "$case" "$rep" "${buf:-$BUF_MS}" "$load" "${codes%,}" >"$W/meta.json"
   python3 -I scripts/flow-summary.py run "$W" | tee -a "$OUT/rows.jsonl"
 }
 
 for spec in $NETS; do
-  IFS=: read -r rate rtt up loss <<<"$spec"
+  IFS=: read -r rate rtt up loss buf mode <<<"$spec"
   for rep in $(seq "$REPEAT"); do
-    for c in $CASES; do run_case "$rate" "$rtt" "${up:-}" "${loss:-}" "$c" "$rep"; done
+    for c in $CASES; do run_case "$rate" "$rtt" "${up:-}" "${loss:-}" "${buf:-}" "${mode:-}" "$c" "$rep"; done
   done
 done
 python3 -I scripts/flow-summary.py table "$OUT/rows.jsonl" | tee "$OUT/summary.md"

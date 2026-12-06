@@ -29,7 +29,7 @@ use peerdesk_net::viewer::{self, ViewEnv};
 pub use peerdesk_net::viewer::{
     free_limit_text, network_lost, server_order, Summary, RECONNECT_TRIES,
 };
-use peerdesk_net::{Identity, NetError, Node};
+use peerdesk_net::{Identity, NetError, Node, Tuning};
 use tokio::sync::watch;
 
 use super::form::Target;
@@ -502,6 +502,7 @@ async fn host_main(
         shared: Arc::clone(&shared),
         ev: ev.clone(),
         limiter: Arc::new(Mutex::new(Limiter::default())),
+        flow: Arc::default(),
         table: Arc::new(Mutex::new(Table::default())),
         running: tokio::task::JoinSet::new(),
         ids: std::collections::HashMap::new(),
@@ -577,6 +578,8 @@ struct Serving<'a> {
     shared: Arc<HostShared>,
     ev: Emitter<HostEvent>,
     limiter: Arc<Mutex<Limiter>>,
+    /// 限速（F4）：同一对端的几条连接共用。
+    flow: Arc<peerdesk_net::flow::Budget>,
     table: Arc<Mutex<Table>>,
     running: tokio::task::JoinSet<(u64, Served)>,
     /// 任务编号 → 连接编号（任务意外结束时也能认出是哪条连接）。
@@ -623,6 +626,7 @@ impl Serving<'_> {
         let mut opts = HostOptions {
             record: crate::diag_record::setup(&self.data_dir),
             limiter: Arc::clone(&self.limiter),
+            flow: Arc::clone(&self.flow),
             clipboard: system_clipboard(Box::new(|_| {})),
             audio: SYSTEM_AUDIO.0(),
             name: crate::local::device_name(),
@@ -1114,7 +1118,18 @@ async fn view_main(
     let bind = viewer::bind_for(&target);
     // 系统不支持 IPv6 时退回 IPv4。
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-    let node = Arc::new(Node::bind_first(&[bind, v4], &identity, &policy)?);
+    // 只要文件：文件连接的接收窗口按限速调（见 peerdesk_net::Tuning）
+    let tuning = if purpose == Purpose::FILES {
+        Tuning::FileTransfer
+    } else {
+        Tuning::Default
+    };
+    let node = Arc::new(Node::bind_first_tuned(
+        &[bind, v4],
+        &identity,
+        &policy,
+        tuning,
+    )?);
     let env: Arc<dyn ViewEnv> = Arc::new(GuiEnv {
         purpose,
         sink,

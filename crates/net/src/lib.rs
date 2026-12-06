@@ -75,4 +75,4 @@ pub mod watch;
 
 pub use error::NetError;
 pub use identity::{Fingerprint, Identity};
-pub use node::{Link, Node};
+pub use node::{Link, Node, Tuning};

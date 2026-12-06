@@ -75,7 +75,40 @@ fn initial_suite() -> Result<rustls::quic::Suite, NetError> {
 /// 握手时的往返时间估计。
 const INITIAL_RTT: Duration = Duration::from_millis(100);
 
-fn transport() -> Arc<quinn::TransportConfig> {
+/// QUIC 参数按用途调。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tuning {
+    /// quinn 的默认窗口：每条流 1.25 MB，整条连接不限。
+    Default,
+    /// 只传文件的连接（控制端）：每条流 [`FILE_STREAM_WINDOW`]，整条连接先限在 [`FILE_HANDSHAKE_WINDOW`]，
+    /// 文件只走一条流，所以文件流能用的窗口和以前一样；对端是会限速的新版本时再放大到
+    /// [`FILE_CONNECTION_WINDOW`]（[`crate::node::Link::open_file_window`]）。老的被控端不限速，
+    /// 窗口一放大，排队会顶到瓶颈的上限（docs/research/F4-flow-control.md）。
+    ///
+    /// 和以前不同的一点：握手时整条连接有了上限，文件流占满窗口而控制端又暂时不读时，别的流（控制流、
+    /// 列目录的回复）要等它读走一些才能收。以前整条连接不限，别的流不受影响。控制端读文件流是连续的，
+    /// 实际只差一次读的时间。
+    FileTransfer,
+}
+
+/// quinn 默认的单流接收窗口（`quinn-proto` 0.11 `TransportConfig::default`：12.5 MB/s × 100 ms）。
+pub const DEFAULT_STREAM_WINDOW: u32 = 1_250_000;
+
+/// 文件连接的单流接收窗口：200 Mbps × 100 ms = 2.5 MB，留一倍。
+pub const FILE_STREAM_WINDOW: u32 = 5_000_000;
+
+/// 留给文件流以外（控制流、文件管理的请求）的余量。
+const OTHER_STREAMS: u32 = 64 * 1024;
+
+/// 文件连接握手时整条连接的接收窗口：文件流能用的和以前一样（1.25 MB），窗口更新的节奏也一样
+/// （quinn 按窗口的 1/8 发更新）。不能再加余量给别的流：单流窗口比它大，文件流会把余量也占掉，
+/// 余量只让文件流比以前多发，对老被控端就不是“和以前一样”了。
+pub const FILE_HANDSHAKE_WINDOW: u32 = DEFAULT_STREAM_WINDOW;
+
+/// 文件连接协商出 `Caps::FLOW` 以后整条连接的接收窗口：比单流窗口多出的部分文件流用不了，留给别的流。
+pub const FILE_CONNECTION_WINDOW: u32 = FILE_STREAM_WINDOW + OTHER_STREAMS;
+
+fn transport(tuning: Tuning) -> Arc<quinn::TransportConfig> {
     // 包长上限留出余量：经中继时每个包前面还要加中继包头，不能超过常见链路的 MTU。
     let mut mtu = quinn::MtuDiscoveryConfig::default();
     mtu.upper_bound(MAX_UDP_PAYLOAD);
@@ -92,6 +125,14 @@ fn transport() -> Arc<quinn::TransportConfig> {
         .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER)
         .mtu_discovery_config(Some(mtu))
         .congestion_controller_factory(congestion(std::env::var("PEERDESK_CC").ok().as_deref()));
+    match tuning {
+        Tuning::Default => {}
+        Tuning::FileTransfer => {
+            transport
+                .stream_receive_window(quinn::VarInt::from_u32(FILE_STREAM_WINDOW))
+                .receive_window(quinn::VarInt::from_u32(FILE_HANDSHAKE_WINDOW));
+        }
+    }
     Arc::new(transport)
 }
 
@@ -107,10 +148,11 @@ fn congestion(name: Option<&str>) -> Arc<dyn quinn::congestion::ControllerFactor
     }
 }
 
-/// 构造一对 QUIC 配置：作为被连接方和作为发起方。
+/// 构造一对 QUIC 配置：作为被连接方和作为发起方（打洞时被控端可能主动连控制端，两边都要调）。
 pub(crate) fn configs(
     identity: &Identity,
     policy: &Policy,
+    tuning: Tuning,
 ) -> Result<(quinn::ServerConfig, quinn::ClientConfig), NetError> {
     let provider = provider_for(policy)?;
     let verifier = Arc::new(AnyCertificate::new(Arc::clone(&provider)));
@@ -137,7 +179,7 @@ pub(crate) fn configs(
         .map_err(|e| tls_err("加载证书失败", e))?;
     client.alpn_protocols = vec![ALPN.to_vec()];
 
-    let transport = transport();
+    let transport = transport(tuning);
     let quic_server = QuicServerConfig::with_initial(Arc::new(server), initial_suite()?)
         .map_err(|e| tls_err("QUIC 配置失败", e))?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
@@ -181,10 +223,22 @@ mod tests {
         let identity = Identity::generate().unwrap();
         for suite in [Suite::Aes128Gcm, Suite::Aes256Gcm, Suite::ChaCha20Poly1305] {
             let policy = Policy::custom(&[suite]).unwrap();
-            assert!(configs(&identity, &policy).is_ok(), "{suite}");
+            assert!(
+                configs(&identity, &policy, Tuning::Default).is_ok(),
+                "{suite}"
+            );
         }
-        assert!(configs(&identity, &Policy::fips()).is_ok());
-        assert!(configs(&identity, &Policy::none()).is_err());
+        assert!(configs(&identity, &Policy::fips(), Tuning::FileTransfer).is_ok());
+        assert!(configs(&identity, &Policy::none(), Tuning::Default).is_err());
+    }
+
+    #[test]
+    fn file_connections_start_with_the_old_connection_window() {
+        // 握手时文件流能用的和以前（quinn 默认的单流窗口）一样，放大以后是新的单流窗口，余量留给别的流
+        assert_eq!(DEFAULT_STREAM_WINDOW, 1_250_000);
+        assert_eq!(FILE_HANDSHAKE_WINDOW, DEFAULT_STREAM_WINDOW);
+        assert_eq!(FILE_CONNECTION_WINDOW - OTHER_STREAMS, FILE_STREAM_WINDOW);
+        let _ = transport(Tuning::FileTransfer);
     }
 }
 

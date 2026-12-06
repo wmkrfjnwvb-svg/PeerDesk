@@ -423,11 +423,23 @@ pub async fn serve(
 
 /// 同 [`serve`]，并带上会话协商出的能力（有 `FILE_CONFLICT` 时用新的线上格式：同名文件问对方、逐个文件拒绝、可取消）。
 pub async fn serve_with(
+    send: SendStream,
+    recv: RecvStream,
+    allowed: bool,
+    progress: &Progress,
+    caps: Caps,
+) -> Result<Vec<FileResult>, NetError> {
+    serve_paced(send, recv, allowed, progress, caps, None).await
+}
+
+/// 同 [`serve_with`]，下载（这边发文件）时按 `pacer` 限速（F4）。
+pub async fn serve_paced(
     mut send: SendStream,
     mut recv: RecvStream,
     allowed: bool,
     progress: &Progress,
     caps: Caps,
+    pacer: Option<&crate::flow::Pacer>,
 ) -> Result<Vec<FileResult>, NetError> {
     let request = Request::decode(&read_body(&mut recv).await?)?;
     let reply = |r: Reply| r.frame().map_err(NetError::from);
@@ -476,7 +488,8 @@ pub async fn serve_with(
                 // 跳过了什么也告诉控制端（对端有 FILE_CONFLICT 时）
                 let opts = TransferOpts::new(progress)
                     .with_caps(caps)
-                    .with_skipped(&skipped);
+                    .with_skipped(&skipped)
+                    .with_pacer(pacer);
                 let (mut results, _) =
                     send_on(send, recv, Path::new(dir), files, &opts, Ok(())).await?;
                 results.extend(skipped_results(skipped));

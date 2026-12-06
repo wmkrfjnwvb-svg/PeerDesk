@@ -17,7 +17,7 @@ use quinn::{RecvStream, SendStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::fs_store::{FsStore, SkipReason, Skipped};
-use crate::stream::{read_file_msgs, write_file_msg, write_kind, StreamKind};
+use crate::stream::{read_file_msgs, write_file_msg, write_framed, write_kind, StreamKind};
 use crate::{Link, NetError};
 
 /// 看取消标志的间隔。
@@ -125,6 +125,8 @@ pub struct TransferOpts<'a> {
     /// 发送前扫描时跳过的文件：对端有 `FILE_CONFLICT` 时在 `Offer` 之前告诉它，让对面的用户知道少了什么
     /// （下载时被控端是发送方，控制端的用户要看到）。
     pub skipped: &'a [Skipped],
+    /// 发送时按延迟限速（F4，被控端发文件时）：每条消息先要令牌，数据按速率切小。`None` 是不限速。
+    pub pacer: Option<&'a crate::flow::Pacer>,
 }
 
 impl<'a> TransferOpts<'a> {
@@ -137,6 +139,7 @@ impl<'a> TransferOpts<'a> {
             peer_os: PeerOs::Unknown,
             ask: None,
             skipped: &[],
+            pacer: None,
         }
     }
 
@@ -150,6 +153,7 @@ impl<'a> TransferOpts<'a> {
             peer_os: caps.os(),
             ask: None,
             skipped: &[],
+            pacer: None,
         }
     }
 
@@ -171,6 +175,13 @@ impl<'a> TransferOpts<'a> {
     #[must_use]
     pub const fn with_caps(mut self, caps: Caps) -> Self {
         self.caps = caps;
+        self
+    }
+
+    /// 发送时按 `pacer` 放行。
+    #[must_use]
+    pub const fn with_pacer(mut self, pacer: Option<&'a crate::flow::Pacer>) -> Self {
+        self.pacer = pacer;
         self
     }
 
@@ -646,7 +657,11 @@ pub async fn send_checked(
             cancelled_here = true;
             break;
         }
-        let msg = match sender.poll(&mut store) {
+        let polled = match opts.pacer {
+            Some(pacer) => sender.poll_at_most(&mut store, pacer.chunk()),
+            None => sender.poll(&mut store),
+        };
+        let msg = match polled {
             Ok(Some(msg)) => msg,
             Ok(None) => break,
             Err(e) => {
@@ -655,7 +670,14 @@ pub async fn send_checked(
                 return Err(e.into());
             }
         };
-        let write = write_file_msg(&mut send, &msg);
+        // 限速时先等令牌再写（等的时候照样读对方的消息、看取消）；写一半的帧不会出现
+        let write = async {
+            let framed = msg.frame()?;
+            if let Some(pacer) = opts.pacer {
+                pacer.wait_for(framed.len()).await;
+            }
+            write_framed(&mut send, &framed).await
+        };
         tokio::pin!(write);
         loop {
             tokio::select! {

@@ -152,7 +152,12 @@ pub async fn read_signal(recv: &mut RecvStream) -> Result<SignalMsg, NetError> {
 
 /// 写一条文件传输消息。
 pub async fn write_file_msg(send: &mut SendStream, msg: &FileMsg) -> Result<(), NetError> {
-    send.write_all(&msg.frame()?).await.map_err(closed)
+    write_framed(send, &msg.frame()?).await
+}
+
+/// 写一条已经编好帧的消息（限速时先按帧长要令牌，再写，见 `files::send_checked`）。
+pub async fn write_framed(send: &mut SendStream, framed: &[u8]) -> Result<(), NetError> {
+    send.write_all(framed).await.map_err(closed)
 }
 
 /// 从流里读文件传输消息，直到至少读到一条或流结束（返回空列表）。

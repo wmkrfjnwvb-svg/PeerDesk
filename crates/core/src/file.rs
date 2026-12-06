@@ -1231,6 +1231,17 @@ impl FileSender {
     ///
     /// 由传输层在流可写时调用，所以读盘速度自然跟随网络速度。
     pub fn poll(&mut self, store: &mut dyn Store) -> Result<Option<FileMsg>, Error> {
+        self.poll_at_most(store, MAX_CHUNK)
+    }
+
+    /// 同 [`FileSender::poll`]，但一条数据消息最多带 `max_chunk` 字节（按 1 到 [`MAX_CHUNK`] 算）。
+    /// 限速时按速率切小（5 ms 的量），一次不往瓶颈里倒太多；接收方本来就接受不超过 [`MAX_CHUNK`] 的任何大小，
+    /// 老版本也一样。
+    pub fn poll_at_most(
+        &mut self,
+        store: &mut dyn Store,
+        max_chunk: usize,
+    ) -> Result<Option<FileMsg>, Error> {
         match self.state {
             SendState::Sending => {}
             SendState::Idle
@@ -1279,7 +1290,7 @@ impl FileSender {
         }
         let want = usize::try_from(file.size.saturating_sub(sending.offset))
             .unwrap_or(usize::MAX)
-            .min(MAX_CHUNK);
+            .min(max_chunk.clamp(1, MAX_CHUNK));
         let data = store.read(&file.path, sending.offset, want)?;
         if data.len() != want {
             self.state = SendState::Aborted;
