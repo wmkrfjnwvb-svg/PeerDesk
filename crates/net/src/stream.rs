@@ -46,6 +46,8 @@ pub enum StreamKind {
     View,
     /// 远程终端：一条流一个标签页，协议见 `peerdesk_term::proto`。
     Terminal,
+    /// 远程重启、关机：控制端发一条电源请求，被控端回答（双方协商出 `Caps::POWER` 才有，见 [`crate::power`]）。
+    Power,
 }
 
 impl StreamKind {
@@ -60,6 +62,7 @@ impl StreamKind {
             StreamKind::Browse => 7,
             StreamKind::View => 8,
             StreamKind::Terminal => 9,
+            StreamKind::Power => 10,
         }
     }
 
@@ -74,6 +77,7 @@ impl StreamKind {
             7 => Some(StreamKind::Browse),
             8 => Some(StreamKind::View),
             9 => Some(StreamKind::Terminal),
+            10 => Some(StreamKind::Power),
             _ => None,
         }
     }
@@ -209,10 +213,11 @@ mod tests {
             StreamKind::Browse,
             StreamKind::View,
             StreamKind::Terminal,
+            StreamKind::Power,
         ] {
             assert_eq!(StreamKind::from_id(kind.id()), Some(kind));
         }
         assert_eq!(StreamKind::from_id(0), None);
-        assert_eq!(StreamKind::from_id(10), None);
+        assert_eq!(StreamKind::from_id(11), None);
     }
 }

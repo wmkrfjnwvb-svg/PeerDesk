@@ -841,7 +841,9 @@ pub async fn run(
                     | Control::Ping { .. }
                     | Control::Pong { .. }
                     | Control::AuthStart { .. }
-                    | Control::AuthProof { .. },
+                    | Control::AuthProof { .. }
+                    | Control::PowerRequest { .. }
+                    | Control::PowerReply { .. },
                 ) => {}
             },
         }

@@ -605,7 +605,8 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
         | StreamKind::Audio
         | StreamKind::Browse
         | StreamKind::View
-        | StreamKind::Terminal => {
+        | StreamKind::Terminal
+        | StreamKind::Power => {
             return Err(NetError::Protocol("信令端口只接受信令流和崩溃报告"));
         }
     }

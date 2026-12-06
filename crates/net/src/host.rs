@@ -32,6 +32,7 @@ use crate::files::{receive_files, FileResult};
 use crate::host_record::{
     encoded_info, end_reason, frame_record, wall_now_us, HostJournal, Params as RecordParams,
 };
+use crate::power::PowerSetup;
 use crate::recorder::RecordSetup;
 use crate::stream::{
     control_reader, read_control, read_kind, write_control, write_file_msg, StreamKind,
@@ -164,6 +165,9 @@ pub struct HostOptions {
     pub policy: ContentPolicy,
     /// 会话记录（见 [`crate::recorder`]）：`None` 表示不记录。打不开时写日志说明原因，会话照常进行。
     pub record: Option<RecordSetup>,
+    /// 远程重启、关机（见 [`crate::power`]）：`None` 表示这个被控端做不了（命令行被控、测试），
+    /// 握手时不声明 `Caps::POWER`。默认 `None`：只有随发布的客户端启动被控端的代码才会放进真的执行器。
+    pub power: Option<PowerSetup>,
 }
 
 impl HostOptions {
@@ -185,6 +189,7 @@ impl HostOptions {
             pacing: peerdesk_core::pacer::enabled(),
             policy: ContentPolicy::OFFICE,
             record: None,
+            power: None,
         }
     }
 }
@@ -311,6 +316,12 @@ pub async fn serve(
         EstimatorKind::parse(&name).map_err(NetError::Connect)?;
     }
     config.binding = link.channel_binding()?;
+    // 远程电源只在有执行器时才声明（没有执行器却声明了，控制端会显示一个永远被拒绝的按钮）
+    config.caps = if opts.power.is_some() {
+        config.caps.with(Caps::POWER)
+    } else {
+        Caps(config.caps.0 & !Caps::POWER.0)
+    };
     if opts.trusted.contains(link.peer_fingerprint()) {
         config.auth = Auth::Open;
     }
@@ -572,6 +583,13 @@ pub async fn serve(
                     let terminal = opts.permissions.terminal;
                     #[cfg(feature = "terminal")]
                     let device = crate::identity::to_hex(link.peer_fingerprint());
+                    let power = opts.power.clone();
+                    let power_ok = caps.has(Caps::POWER);
+                    let input_allowed = opts.permissions.input;
+                    let peer = crate::identity::to_hex(link.peer_fingerprint())
+                        .get(..8)
+                        .unwrap_or_default()
+                        .to_owned();
                     let clipboard = clipboard.clone();
                     let files = caps.has(Caps::CLIPBOARD_FILES);
                     let audio = audio.clone();
@@ -632,6 +650,19 @@ pub async fn serve(
                             }
                             #[cfg(not(feature = "terminal"))]
                             StreamKind::Terminal => Err(NetError::Protocol("这个构建没有终端功能")),
+                            // 远程重启、关机：权限、开关、等待、执行都在 `power::serve`
+                            StreamKind::Power => {
+                                crate::power::serve(
+                                    send,
+                                    recv,
+                                    power.as_ref(),
+                                    power_ok,
+                                    input_allowed,
+                                    &peer,
+                                )
+                                .await?;
+                                Ok(Vec::new())
+                            }
                             StreamKind::Control | StreamKind::Signal | StreamKind::Crash => {
                                 Err(NetError::Protocol("会话里不该出现这种流"))
                             }
@@ -654,7 +685,9 @@ pub async fn serve(
                     | Control::Reject { .. }
                     | Control::Pong { .. }
                     | Control::AuthStart { .. }
-                    | Control::AuthProof { .. },
+                    | Control::AuthProof { .. }
+                    | Control::PowerRequest { .. }
+                    | Control::PowerReply { .. },
                 ) => {}
             },
             // 编码线程交回一帧：切片发出。

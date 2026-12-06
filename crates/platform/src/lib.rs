@@ -27,11 +27,16 @@ pub mod guide;
 pub mod keymap;
 pub mod pixel;
 pub mod pointer;
+pub mod power;
 pub mod session;
 pub mod timer;
 
+#[cfg(target_os = "linux")]
+mod linuxpower;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macpower;
 #[cfg(target_os = "macos")]
 pub mod macshell;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -40,6 +45,8 @@ mod unsupported;
 mod windows;
 #[cfg(windows)]
 mod wingpu;
+#[cfg(windows)]
+mod winpower;
 #[cfg(windows)]
 pub mod winservice;
 /// Windows 系统服务用到的会话和进程操作（无人值守）。
@@ -62,6 +69,7 @@ use x11 as sys;
 pub use capture::{CaptureStats, ScreenCapture};
 pub use error::PlatformError;
 use peerdesk_net::host::{InputSink, ScreenSource};
+pub use power::SystemPower;
 pub use timer::FineTimer;
 /// 测量用：CPU 上的画面按采集的步骤变成显卡画面（`crates/e2e/tests/hw_quality.rs` 量显卡上直接交给编码器那条路）。
 #[cfg(windows)]

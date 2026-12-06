@@ -5,7 +5,8 @@
 use peerdesk_core::crypto::Suite;
 use peerdesk_core::paths::{Candidate, PathKind};
 use peerdesk_core::proto::{
-    decode_datagram, encode_datagram, Caps, Channel, Control, Header, VERSION,
+    decode_datagram, encode_datagram, Caps, Channel, Control, Header, PowerAction, PowerOutcome,
+    VERSION,
 };
 use peerdesk_core::signal::{Nat, PunchInfo, SignalMsg};
 use peerdesk_core::Time;
@@ -184,6 +185,57 @@ fn presence_watch_bytes_are_frozen() {
     assert_eq!(hex(&new.encode()), format!("{old}01"));
 }
 
+/// 远程重启、关机（2026-12）：`StreamKind::Power`（流类型 10）上的两条消息，要求 `Caps::POWER`（第 12 位）。
+/// 请求：编号 9 + 操作（1 重启，2 关机）；答复：编号 10 + 种类（1 接受，2 拒绝，3 失败）
+/// + 接受时 1 字节“重启后会不会自己回来”，其余是 1 字节长度加 UTF-8 原因。
+#[test]
+fn power_messages_are_frozen() {
+    let cases = [
+        (
+            Control::PowerRequest {
+                action: PowerAction::Restart,
+            },
+            "0901",
+        ),
+        (
+            Control::PowerRequest {
+                action: PowerAction::Shutdown,
+            },
+            "0902",
+        ),
+        (
+            Control::PowerReply {
+                outcome: PowerOutcome::Accepted { returns: true },
+            },
+            "0a0101",
+        ),
+        (
+            Control::PowerReply {
+                outcome: PowerOutcome::Accepted { returns: false },
+            },
+            "0a0100",
+        ),
+        (
+            Control::PowerReply {
+                outcome: PowerOutcome::Refused {
+                    reason: "no".into(),
+                },
+            },
+            "0a02026e6f",
+        ),
+        (
+            Control::PowerReply {
+                outcome: PowerOutcome::Failed { reason: "x".into() },
+            },
+            "0a030178",
+        ),
+    ];
+    for (msg, bytes) in cases {
+        assert_eq!(hex(&msg.encode().unwrap()), bytes);
+        assert_eq!(Control::decode(&unhex(bytes)).unwrap(), msg);
+    }
+}
+
 #[test]
 fn datagram_header_is_frozen() {
     assert_eq!(hex(&header()), HEADER);
@@ -199,6 +251,7 @@ fn feature_bits_are_stable_and_negotiated_away_for_old_peers() {
     assert_eq!(Caps::CLIPBOARD.0, 1 << 16);
     assert_eq!(Caps::AUDIO.0, 1 << 17);
     assert_eq!(Caps::CLIPBOARD_FILES.0, 1 << 18);
+    assert_eq!(Caps::POWER.0, 1 << 12);
     // 被控端的系统放在第 24–26 位，老版本收到也只看能力位
     use peerdesk_core::proto::PeerOs;
     for os in [PeerOs::Windows, PeerOs::Mac, PeerOs::Linux, PeerOs::Unknown] {
@@ -212,4 +265,7 @@ fn feature_bits_are_stable_and_negotiated_away_for_old_peers() {
     let old = Caps::H264;
     assert_eq!(Caps::ALL.common(old), Caps::H264);
     assert!(!Caps::ALL.common(old).has(Caps::CLIPBOARD));
+    // 老被控端没有远程电源这一位：协商出来就没有，控制端不显示重启、关机，也不会开电源流
+    assert!(!Caps::ALL.common(old).has(Caps::POWER));
+    assert!(Caps::ALL.common(Caps::ALL).has(Caps::POWER));
 }
