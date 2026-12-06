@@ -49,6 +49,9 @@ use crate::{EXIT_FAILED, EXIT_OK};
 const SELFTEST_ENV: &str = "PEERDESK_GUI_SELFTEST";
 /// 页面内容最宽这么多（再宽，一行字太长不好读）。
 const PAGE_MAX_WIDTH: f32 = 1060.0;
+/// 设置页左边分组导航的宽度和右边内容的最大宽度。
+const SETTINGS_NAV_WIDTH: f32 = 180.0;
+const SETTINGS_CONTENT_WIDTH: f32 = 640.0;
 /// 设备表：设备码、上次连接、操作三列的宽度（名称用剩下的）。
 const COL_CODE: f32 = 150.0;
 const COL_LAST: f32 = 110.0;
@@ -59,8 +62,6 @@ const GROUP_ROW_HEIGHT: f32 = 40.0;
 const HEADER_HEIGHT: f32 = 40.0;
 /// 就地编辑的输入框宽度。
 const EDIT_WIDTH: f32 = 260.0;
-/// “最近”里最多显示这么多台。
-const RECENT_SHOWN: usize = 10;
 /// 首页两张卡片的最小高度（并排时一样高）。
 const HOME_CARD_HEIGHT: f32 = 292.0;
 /// 内容区至少这么宽，两张卡片才并排。
@@ -301,6 +302,8 @@ struct App {
     reason_of: Option<Id>,
     /// 下一帧把光标放进最近连接的搜索框。
     focus_search: bool,
+    /// 设置页现在看哪一组。
+    settings_group: SettingsGroup,
     /// 检查更新的状态，和后台线程交回结果的通道。
     update: update::State,
     update_rx: Option<std::sync::mpsc::Receiver<update::State>>,
@@ -316,6 +319,37 @@ struct App {
 const HOST_OFF_FILE: &str = "host-off";
 
 /// 主窗口的页面。
+/// 设置页的分组。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsGroup {
+    General,
+    ThisPc,
+    Network,
+    About,
+}
+
+impl SettingsGroup {
+    const ALL: [Self; 4] = [Self::General, Self::ThisPc, Self::Network, Self::About];
+
+    const fn label(self, s: &Strings) -> &'static str {
+        match self {
+            Self::General => s.section_general,
+            Self::ThisPc => s.this_pc,
+            Self::Network => s.section_network,
+            Self::About => s.section_about,
+        }
+    }
+
+    const fn glyph(self) -> &'static str {
+        match self {
+            Self::General => icon::SLIDERS_HORIZONTAL,
+            Self::ThisPc => icon::DESKTOP,
+            Self::Network => icon::WIFI_HIGH,
+            Self::About => icon::INFO,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     /// 首页（启动默认页）：这台电脑、连接远程电脑、最近连接。
@@ -824,10 +858,27 @@ impl App {
     }
 
     /// 最近连接：标题行（数量、搜索、筛选、清空）加一个自己滚动的列表。
-    fn recent_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// 设备页的“最近”“收藏”用同一个列表（`devices_tab` 有值）：没有标题和“清空”，每行多一个“…”菜单，在线的排前面。
+    fn recent_section(&mut self, ui: &mut egui::Ui, p: &Palette, devices_tab: Option<Tab>) {
         let s = self.s;
         let now = unix_now();
-        let all = self.book.recent(usize::MAX);
+        let all = match devices_tab {
+            None | Some(Tab::Recent | Tab::Groups | Tab::Network) => {
+                let all = self.book.recent(usize::MAX);
+                if devices_tab.is_some() {
+                    self.presence.online_first(all)
+                } else {
+                    all
+                }
+            }
+            Some(Tab::Favorites) => self.presence.online_first(self.book.favorites()),
+        };
+        let menu_devices: Vec<Device> = if devices_tab.is_some() {
+            all.iter().map(|d| (*d).clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let groups = self.book.group_list();
         let total = all.len();
         let kept = history::filter_rows(&all, &self.history_query, self.history_filter, |d| {
             self.presence.status(d)
@@ -852,12 +903,17 @@ impl App {
         ui.horizontal(|ui| {
             ui.set_min_height(size::CONTROL);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if total > 0 && link_button(ui, p, s.recent_clear).clicked() {
+                if devices_tab.is_none()
+                    && total > 0
+                    && link_button(ui, p, s.recent_clear).clicked()
+                {
                     acts.push(Act::ClearHistory);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::S12;
-                    ui.label(text(s.recent_title, font::SUBTITLE, Weight::Semibold));
+                    if devices_tab.is_none() {
+                        ui.label(text(s.recent_title, font::SUBTITLE, Weight::Semibold));
+                    }
                     if total == 0 {
                         return;
                     }
@@ -916,6 +972,21 @@ impl App {
             }
         }
         match content {
+            history::Content::Empty if devices_tab.is_some() => {
+                let tab = devices_tab.unwrap_or(Tab::Recent);
+                Self::list_frame(ui, p, |ui| {
+                    empty_state(
+                        ui,
+                        p,
+                        if tab == Tab::Favorites {
+                            icon::STAR
+                        } else {
+                            icon::CLOCK_COUNTER_CLOCKWISE
+                        },
+                        tab.empty(s),
+                    );
+                });
+            }
             history::Content::Empty => {
                 Self::list_frame(ui, p, |ui| {
                     ui.vertical_centered(|ui| {
@@ -963,7 +1034,11 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             for row in rows.iter().skip(range.start).take(range.len()) {
                                 ui.push_id(row.id, |ui| {
-                                    history_row(ui, p, s, row, wide, &mut acts);
+                                    let menu = menu_devices
+                                        .iter()
+                                        .find(|d| d.id == row.id)
+                                        .map(|d| (d, groups.as_slice()));
+                                    history_row(ui, p, s, row, wide, menu, &mut acts);
                                 });
                             }
                         });
@@ -1205,6 +1280,13 @@ impl App {
             history_undo: None,
             reason_of: None,
             focus_search: false,
+            // 截图用：PEERDESK_GUI_SETTINGS=pc|network|about
+            settings_group: match std::env::var("PEERDESK_GUI_SETTINGS").as_deref() {
+                Ok("pc") => SettingsGroup::ThisPc,
+                Ok("network") => SettingsGroup::Network,
+                Ok("about") => SettingsGroup::About,
+                Ok(_) | Err(_) => SettingsGroup::General,
+            },
             update: update::State::Idle,
             update_rx: None,
             lang_choice: LangChoice::of(saved_lang(&default_data_dir())),
@@ -2088,7 +2170,19 @@ impl App {
 
     /// 设备的“更多操作”菜单（“…”按钮和右键是同一份）。
     fn device_menu(&self, ui: &mut egui::Ui, device: &Device, acts: &mut Vec<Act>) {
-        let s = self.s;
+        device_menu_ui(ui, self.s, device, &self.book.group_list(), acts);
+    }
+}
+
+/// 设备菜单的内容（设备行的“…”和右键用；`groups` 是现有分组：编号、深度、名字）。
+fn device_menu_ui(
+    ui: &mut egui::Ui,
+    s: &Strings,
+    device: &Device,
+    groups: &[(Id, usize, String)],
+    acts: &mut Vec<Act>,
+) {
+    {
         let id = device.id;
         let favorite = if device.favorite {
             s.remove_favorite
@@ -2124,13 +2218,13 @@ impl App {
             {
                 acts.push(Act::Move(id, None));
             }
-            for (group, depth, name) in self.book.group_list() {
-                let label = format!("{}{name}", "    ".repeat(depth));
+            for (group, depth, name) in groups {
+                let label = format!("{}{name}", "    ".repeat(*depth));
                 if ui
-                    .button(here(device.group == Some(group), label))
+                    .button(here(device.group == Some(*group), label))
                     .clicked()
                 {
-                    acts.push(Act::Move(id, Some(group)));
+                    acts.push(Act::Move(id, Some(*group)));
                 }
             }
             ui.separator();
@@ -2146,7 +2240,9 @@ impl App {
             acts.push(Act::Forget(id));
         }
     }
+}
 
+impl App {
     /// 设备表里的一行：名称（下面是系统）、设备码、上次连接；鼠标停在这一行或用键盘走到它时，右边出现操作。
     fn device_row(
         &mut self,
@@ -2428,11 +2524,17 @@ impl App {
                 ui.label(RichText::new(e).color(p.problem.text));
             });
         }
+        if matches!(self.tab, Tab::Recent | Tab::Favorites) {
+            // 和首页“最近连接”同一个列表：搜索、在线筛选、行内常显示的动作
+            for act in std::mem::take(&mut acts) {
+                self.apply(ui, act);
+            }
+            self.recent_section(ui, p, Some(self.tab));
+            return;
+        }
         let rows: Vec<Row> = match self.tab {
-            Tab::Recent => device_rows(&self.presence.online_first(self.book.recent(RECENT_SHOWN))),
-            Tab::Favorites => device_rows(&self.presence.online_first(self.book.favorites())),
             Tab::Groups => self.book.tree(),
-            Tab::Network => Vec::new(),
+            Tab::Recent | Tab::Favorites | Tab::Network => Vec::new(),
         };
         let new_group = match &self.editing {
             Some((Editing::NewGroup { parent }, ..)) if self.tab == Tab::Groups => Some(*parent),
@@ -2533,7 +2635,7 @@ impl App {
         }
         self.terminal_in_use(ui, p);
         ui.add_space(space::S20);
-        self.recent_section(ui, p);
+        self.recent_section(ui, p, None);
     }
 
     /// 有没有会话可以开文件管理：已经有文件连接，或者有一个活着的远程画面（可以另连一条文件的）。
@@ -2562,10 +2664,106 @@ impl App {
         }
     }
 
+    /// 设置：左边分组导航，右边是选中的那一组（内容最宽 640，行宽可读）。
     fn settings_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         self.page_header(ui, p, s.nav_settings);
+        let mut group = self.settings_group;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(SETTINGS_NAV_WIDTH);
+                ui.spacing_mut().item_spacing.y = space::S4;
+                for g in SettingsGroup::ALL {
+                    if nav_item(ui, p, g.glyph(), g.label(s), g == group).clicked() {
+                        group = g;
+                    }
+                }
+            });
+            ui.add_space(space::S16);
+            ui.vertical(|ui| {
+                ui.set_max_width(SETTINGS_CONTENT_WIDTH.min(ui.available_width()));
+                match group {
+                    SettingsGroup::General => self.settings_general(ui, p),
+                    SettingsGroup::ThisPc => self.settings_this_pc(ui, p),
+                    SettingsGroup::Network => self.settings_network(ui, p),
+                    SettingsGroup::About => self.settings_about(ui, p),
+                }
+            });
+        });
+        self.settings_group = group;
+    }
 
+    /// 设置·通用：开机自启、语言、外观、日志。
+    fn settings_general(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        if let Some(status) = self.bg.settings_card(ui, p, s) {
+            self.status = status;
+        }
+        ui.add_space(space::S12);
+        panel(ui, p, |ui| {
+            section_title(ui, s.section_general, |_| {});
+            if self.font_fallback_missing {
+                notice(ui, p, Signal::Relay, |ui, colors| {
+                    ui.add(
+                        egui::Label::new(RichText::new(s.font_fallback_missing).color(colors.text))
+                            .wrap(),
+                    );
+                });
+                ui.add_space(space::S8);
+            }
+            ui.horizontal(|ui| {
+                ui.label(format!("{}:", s.language));
+                self.language_menu(ui, p);
+            });
+            ui.horizontal(|ui| {
+                ui.label(format!("{}:", s.appearance));
+                let mut chosen = self.appearance;
+                ui.selectable_value(&mut chosen, Appearance::System, s.appearance_system);
+                ui.selectable_value(&mut chosen, Appearance::Light, s.appearance_light);
+                ui.selectable_value(&mut chosen, Appearance::Dark, s.appearance_dark);
+                if chosen != self.appearance {
+                    self.appearance = chosen;
+                    chosen.apply(ui.ctx());
+                    if let Err(e) = chosen.save(&self.data_dir) {
+                        self.status = Status::error(e.to_string());
+                    }
+                }
+            });
+            if ui
+                .button(format!("{}  {}", icon::FOLDER_OPEN, s.open_logs))
+                .clicked()
+            {
+                self.status = match open_folder(&self.data_dir.join("logs")) {
+                    Ok(()) => Status::info(self.data_dir.join("logs").display().to_string()),
+                    Err(e) => Status::error(e),
+                };
+            }
+            let mut records = self.diag_records;
+            if ui
+                .checkbox(&mut records, s.diag_records)
+                .on_hover_text(s.diag_records_hint)
+                .changed()
+            {
+                match crate::diag_record::set_enabled(&self.data_dir, records) {
+                    Ok(()) => self.diag_records = records,
+                    Err(e) => self.status = Status::error(e.to_string()),
+                }
+            }
+        });
+        ui.add_space(space::S12);
+    }
+
+    /// 设置·这台电脑：允许远程终端、远程重启和关机。
+    fn settings_this_pc(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        self.terminal_settings(ui, p);
+        ui.add_space(space::S12);
+        self.power_settings(ui, p);
+        ui.add_space(space::S12);
+    }
+
+    /// 设置·网络：服务器、端口和本机地址。
+    fn settings_network(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
         panel(ui, p, |ui| {
             section_title(ui, s.section_server, |_| {});
             let _ = muted(ui, p, s.via_server);
@@ -2643,15 +2841,6 @@ impl App {
             }
         });
         ui.add_space(space::S12);
-        if let Some(status) = self.bg.settings_card(ui, p, s) {
-            self.status = status;
-        }
-        ui.add_space(space::S12);
-        self.terminal_settings(ui, p);
-        ui.add_space(space::S12);
-        self.power_settings(ui, p);
-        ui.add_space(space::S12);
-
         panel(ui, p, |ui| {
             section_title(ui, s.section_network, |ui| {
                 if icon_button(ui, p, icon::ARROWS_CLOCKWISE, s.refresh, ControlSize::Small)
@@ -2716,59 +2905,11 @@ impl App {
             }
         });
         ui.add_space(space::S12);
+    }
 
-        panel(ui, p, |ui| {
-            section_title(ui, s.section_general, |_| {});
-            if self.font_fallback_missing {
-                notice(ui, p, Signal::Relay, |ui, colors| {
-                    ui.add(
-                        egui::Label::new(RichText::new(s.font_fallback_missing).color(colors.text))
-                            .wrap(),
-                    );
-                });
-                ui.add_space(space::S8);
-            }
-            ui.horizontal(|ui| {
-                ui.label(format!("{}:", s.language));
-                self.language_menu(ui, p);
-            });
-            ui.horizontal(|ui| {
-                ui.label(format!("{}:", s.appearance));
-                let mut chosen = self.appearance;
-                ui.selectable_value(&mut chosen, Appearance::System, s.appearance_system);
-                ui.selectable_value(&mut chosen, Appearance::Light, s.appearance_light);
-                ui.selectable_value(&mut chosen, Appearance::Dark, s.appearance_dark);
-                if chosen != self.appearance {
-                    self.appearance = chosen;
-                    chosen.apply(ui.ctx());
-                    if let Err(e) = chosen.save(&self.data_dir) {
-                        self.status = Status::error(e.to_string());
-                    }
-                }
-            });
-            if ui
-                .button(format!("{}  {}", icon::FOLDER_OPEN, s.open_logs))
-                .clicked()
-            {
-                self.status = match open_folder(&self.data_dir.join("logs")) {
-                    Ok(()) => Status::info(self.data_dir.join("logs").display().to_string()),
-                    Err(e) => Status::error(e),
-                };
-            }
-            let mut records = self.diag_records;
-            if ui
-                .checkbox(&mut records, s.diag_records)
-                .on_hover_text(s.diag_records_hint)
-                .changed()
-            {
-                match crate::diag_record::set_enabled(&self.data_dir, records) {
-                    Ok(()) => self.diag_records = records,
-                    Err(e) => self.status = Status::error(e.to_string()),
-                }
-            }
-        });
-        ui.add_space(space::S12);
-
+    /// 设置·关于：版本、指纹。
+    fn settings_about(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
         panel(ui, p, |ui| {
             section_title(ui, s.section_about, |_| {});
             ui.label(format!(
@@ -3406,6 +3547,7 @@ fn history_row(
     s: &Strings,
     row: &history::Row,
     wide: bool,
+    menu: Option<RowMenu<'_>>,
     acts: &mut Vec<Act>,
 ) {
     let (rect, response) = ui.allocate_exact_size(
@@ -3453,7 +3595,12 @@ fn history_row(
             .layout(Layout::right_to_left(Align::Center)),
     );
     cell.spacing_mut().item_spacing.x = space::S6;
-    if icon_button(
+    if let Some((device, groups)) = menu {
+        // 设备页：“…”菜单（改名、移到分组、复制设备码、删除），右键同一份
+        let tip = s.more_actions.replace("{name}", &row.title);
+        let more = icon_button(&mut cell, p, icon::DOTS_THREE, &tip, ControlSize::Small);
+        let _ = egui::Popup::menu(&more).show(|ui| device_menu_ui(ui, s, device, groups, acts));
+    } else if icon_button(
         &mut cell,
         p,
         icon::X,
@@ -3553,6 +3700,9 @@ fn history_row(
     }
 }
 
+/// 设备行“…”菜单要的东西：设备和现有分组（编号、深度、名字）。
+type RowMenu<'a> = (&'a Device, &'a [(Id, usize, String)]);
+
 /// 系统的图标：设备列表里一眼分出 Windows、Mac、Linux。
 const fn os_icon(os: PeerOs) -> &'static str {
     match os {
@@ -3591,12 +3741,4 @@ fn columns(row: egui::Rect) -> Columns {
 /// 树里第 `depth` 层往右缩进多少。
 fn indent_of(depth: usize) -> f32 {
     space::S24 * f32::from(u8::try_from(depth).unwrap_or(u8::MAX))
-}
-
-/// 一组设备排成平的几行（最近、收藏）。
-fn device_rows(devices: &[&Device]) -> Vec<Row> {
-    devices
-        .iter()
-        .map(|d| Row::Device { id: d.id, depth: 0 })
-        .collect()
 }

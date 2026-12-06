@@ -26,12 +26,11 @@ use super::explorer::{
     ClipState, Commit, DeletePrompt, DeleteStage, Dragged, DropPlan, MenuCtx, MenuEntry, Mods, Nav,
     Note, Picked, RenameEdit, Row, Side, SortKey, Step,
 };
-use super::files::{child, duration_text, parent, size_text, time_text, Pane};
+use super::files::{child, parent, size_text, time_text, Pane};
 use super::i18n::Strings;
 use super::paste::{self, CloseChoice, Job};
 use super::paste_window;
-use super::reasons::transfer_failed;
-use super::theme::{font, icon, space, Palette};
+use super::theme::{font, icon, pad, size, space, text, Palette, Weight};
 use super::transfers::{Direction, Queue, Runner, State};
 
 /// 一行的高度。
@@ -156,7 +155,6 @@ pub struct FilesWindow {
     /// 这个会话的连接（换了连接要重新列对方的目录）。
     link_seen: Option<usize>,
     pending: Vec<Pending>,
-    expanded: BTreeSet<u64>,
     note: Option<String>,
     /// 键盘操作的是哪一栏（最后点过的）。
     focus: Side,
@@ -214,7 +212,6 @@ impl FilesWindow {
             session: None,
             link_seen: None,
             pending: Vec::new(),
-            expanded: BTreeSet::new(),
             note: None,
             focus: Side::Local,
             clip: None,
@@ -1468,52 +1465,58 @@ impl FilesWindow {
         }
         self.keys(ctx, link);
 
-        egui::TopBottomPanel::top("files-top").show(ctx, |ui| {
-            ui.add_space(space::S6);
-            ui.horizontal(|ui| {
-                ui.label("对方设备");
-                let current = self
-                    .session
-                    .clone()
-                    .unwrap_or_else(|| "（没有远程会话）".into());
-                egui::ComboBox::from_id_salt("files-session")
-                    .selected_text(current)
-                    .show_ui(ui, |ui| {
-                        for s in sessions {
-                            if ui
-                                .selectable_label(
-                                    self.session.as_deref() == Some(&s.title),
-                                    &s.title,
-                                )
-                                .clicked()
-                            {
-                                self.session = Some(s.title.clone());
+        egui::TopBottomPanel::top("files-top")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(pad(space::S16, space::S10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S10;
+                    ui.label(text("对方设备", font::SMALL, Weight::Medium).color(p.muted));
+                    let current = self
+                        .session
+                        .clone()
+                        .unwrap_or_else(|| "（没有远程会话）".into());
+                    egui::ComboBox::from_id_salt("files-session")
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            for s in sessions {
+                                if ui
+                                    .selectable_label(
+                                        self.session.as_deref() == Some(&s.title),
+                                        &s.title,
+                                    )
+                                    .clicked()
+                                {
+                                    self.session = Some(s.title.clone());
+                                }
                             }
-                        }
-                    });
-                if sessions.is_empty() {
-                    ui.label(
-                        RichText::new("先连上一台设备：文件管理走远程会话的连接").color(p.muted),
-                    );
-                } else if link.is_none() {
-                    ui.label(
-                        RichText::new("对方版本太旧（不支持文件管理）或还没连上")
+                        });
+                    if sessions.is_empty() {
+                        ui.label(
+                            RichText::new("先连上一台设备：文件管理走远程会话的连接")
+                                .color(p.muted),
+                        );
+                    } else if link.is_none() {
+                        ui.label(
+                            RichText::new("对方版本太旧（不支持文件管理）或还没连上")
+                                .color(p.relay.text),
+                        );
+                    } else if !Self::ops(Side::Remote, link) {
+                        ui.label(
+                            RichText::new(
+                                "对方版本较旧：不能在对方删除、重命名、移动（升级对方后可用）",
+                            )
                             .color(p.relay.text),
-                    );
-                } else if !Self::ops(Side::Remote, link) {
-                    ui.label(
-                        RichText::new(
-                            "对方版本较旧：不能在对方删除、重命名、移动（升级对方后可用）",
-                        )
-                        .color(p.relay.text),
-                    );
-                }
-                if let Some(note) = &self.note {
-                    ui.label(RichText::new(note).color(p.relay.text));
-                }
+                        );
+                    }
+                    if let Some(note) = &self.note {
+                        ui.label(RichText::new(note).color(p.relay.text));
+                    }
+                });
             });
-            ui.add_space(space::S4);
-        });
 
         // 连接进度、没连上的原因：点“文件”不弹远程画面窗口，用户只能在这里看到
         if let Some(current) = self
@@ -1536,6 +1539,12 @@ impl FilesWindow {
         egui::TopBottomPanel::bottom("files-transfers")
             .resizable(true)
             .default_height(200.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .stroke(egui::Stroke::new(size::LINE, p.line))
+                    .inner_margin(pad(space::S16, space::S10)),
+            )
             .show(ctx, |ui| self.transfers_ui(ui, &p));
 
         self.drop_why = None;
@@ -2424,165 +2433,10 @@ impl FilesWindow {
     }
 
     fn transfers_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.add_space(space::S4);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("传输").strong().size(font::SUBTITLE));
-            if let Err(why) = &self.runner {
-                ui.label(RichText::new(why).color(p.problem.text));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(format!("{}  清空记录", icon::TRASH)).clicked() {
-                    self.queue.clear_finished();
-                    if let Err(e) = self.queue.save(&self.data_dir) {
-                        log::warn!("保存传输记录失败：{e}");
-                    }
-                }
-            });
-        });
-        let now = Instant::now();
-        let tasks = self.queue.tasks().to_vec();
-        egui::ScrollArea::vertical()
-            .id_salt("transfers")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for t in &tasks {
-                    ui.horizontal(|ui| {
-                        let arrow = match t.direction {
-                            Direction::Upload => icon::UPLOAD_SIMPLE,
-                            Direction::Download => icon::DOWNLOAD_SIMPLE,
-                        };
-                        let open = self.expanded.contains(&t.id);
-                        let caret = if open {
-                            icon::CARET_UP
-                        } else {
-                            icon::ARROW_RIGHT
-                        };
-                        if ui.small_button(caret).on_hover_text("展开").clicked()
-                            && !self.expanded.remove(&t.id)
-                        {
-                            self.expanded.insert(t.id);
-                        }
-                        let first = t.names.first().cloned().unwrap_or_default();
-                        let what = if t.names.len() > 1 {
-                            format!("{first} 等 {} 项", t.names.len())
-                        } else {
-                            first
-                        };
-                        ui.label(format!("{arrow}  {what}"));
-                        let (done, total) = t.bytes();
-                        let frac = if total == 0 {
-                            0.0
-                        } else {
-                            done as f32 / total as f32
-                        };
-                        let (text, color) = match &t.state {
-                            State::Queued => ("排队中".to_owned(), p.muted),
-                            State::Running => {
-                                let speed = t.speed(now).map_or_else(String::new, |s| {
-                                    format!("  {}/s", size_text(s.to_u64().unwrap_or(0)))
-                                });
-                                let eta = t.eta(now).map_or_else(String::new, |e| {
-                                    format!("  剩 {}", duration_text(e))
-                                });
-                                (
-                                    format!(
-                                        "{} / {}{speed}{eta}",
-                                        size_text(done),
-                                        size_text(total)
-                                    ),
-                                    p.ink,
-                                )
-                            }
-                            State::Done(n) => {
-                                let mut text = format!("完成：{n} 个文件，{}", size_text(total));
-                                // 同名文件“两个都留”：不是失败，但要让用户知道新文件叫什么
-                                for (_, to) in &t.saved_as {
-                                    text.push_str(&format!("；已保存为 {to}"));
-                                }
-                                (text, p.direct.text)
-                            }
-                            State::Failed(f) => (transfer_failed(f, self.s), p.problem.text),
-                            State::Cancelled => ("已取消".to_owned(), p.muted),
-                        };
-                        ui.add(egui::ProgressBar::new(frac).desired_width(220.0));
-                        let row = ui.label(RichText::new(text).color(color));
-                        // 失败：原文悬停可见，可以复制给开发者（行里只说原因和办法）
-                        if let State::Failed(f) = &t.state {
-                            let _ = row.on_hover_text(&f.details);
-                            if ui
-                                .small_button(icon::COPY)
-                                .on_hover_text(self.s.copy_details)
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(f.details.clone());
-                            }
-                        }
-                        match t.state {
-                            State::Queued => {
-                                if ui
-                                    .small_button(icon::ARROW_LINE_UP)
-                                    .on_hover_text("置顶")
-                                    .clicked()
-                                {
-                                    self.queue.to_top(t.id);
-                                }
-                                if ui
-                                    .small_button(icon::CARET_UP)
-                                    .on_hover_text("往前挪")
-                                    .clicked()
-                                {
-                                    self.queue.move_up(t.id);
-                                }
-                                if ui.small_button(icon::X).on_hover_text("取消").clicked() {
-                                    if let Ok(r) = &mut self.runner {
-                                        r.cancel(&mut self.queue, t.id);
-                                    }
-                                }
-                            }
-                            State::Running => {
-                                if ui.small_button(icon::X).on_hover_text("取消").clicked() {
-                                    if let Ok(r) = &mut self.runner {
-                                        r.cancel(&mut self.queue, t.id);
-                                    }
-                                }
-                            }
-                            State::Failed(_) | State::Cancelled => {
-                                if ui
-                                    .small_button(icon::ARROW_COUNTER_CLOCKWISE)
-                                    .on_hover_text("重试（断点续传）")
-                                    .clicked()
-                                {
-                                    self.queue.retry(t.id);
-                                }
-                            }
-                            State::Done(_) => {}
-                        }
-                        if ui
-                            .small_button(icon::FOLDER_OPEN)
-                            .on_hover_text("打开本机文件夹")
-                            .clicked()
-                        {
-                            if let Err(why) = super::app::open_folder(t.folder()) {
-                                self.note = Some(why);
-                            }
-                        }
-                    });
-                    if self.expanded.contains(&t.id) {
-                        ui.indent(("names", t.id), |ui| {
-                            ui.label(
-                                RichText::new(format!("本机：{}", t.local_dir.display()))
-                                    .color(p.muted),
-                            );
-                            ui.label(
-                                RichText::new(format!("对方：{}", t.remote_dir)).color(p.muted),
-                            );
-                            for n in &t.names {
-                                ui.label(child(&t.local_dir.display().to_string(), n));
-                            }
-                        });
-                    }
-                    ui.separator();
-                }
-            });
+        // 和主窗口“传输”页、粘贴窗口是同一份数据、同一种行（进度条占满行宽，按钮带文字）
+        if let Err(why) = &self.runner {
+            ui.label(RichText::new(why).color(p.problem.text));
+        }
+        self.transfers_list(ui, p);
     }
 }
