@@ -518,6 +518,9 @@ pub struct Strings {
     /// 失败提示里的按钮：去服务器设置、复制详情；可展开的原文。
     pub server_settings: &'static str,
     pub copy_details: &'static str,
+    /// 远程画面工具条上的短状态（完整原因在悬停提示和画面中间）。
+    pub view_state_failed: &'static str,
+    pub view_state_ended: &'static str,
     pub details: &'static str,
     /// 网络
     pub section_network: &'static str,
@@ -1420,6 +1423,8 @@ pub const ZH: Strings = Strings {
     use_official: "改回官方服务器",
     server_settings: "服务器设置",
     copy_details: "复制详情",
+    view_state_failed: "连接失败",
+    view_state_ended: "已断开",
     details: "详情",
     section_network: "网络",
     section_general: "通用",
@@ -1986,6 +1991,8 @@ pub const EN: Strings = Strings {
     use_official: "Use the official server",
     server_settings: "Server settings",
     copy_details: "Copy details",
+    view_state_failed: "Connection failed",
+    view_state_ended: "Disconnected",
     details: "Details",
     section_network: "Network",
     section_general: "General",

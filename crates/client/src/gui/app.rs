@@ -36,8 +36,8 @@ use super::stats::short_fingerprint;
 use super::theme::{
     big_input, brand_mark, danger_button, dot, empty_state, font, icon, icon_button, link_button,
     muted, nav_item, notice, pad, page_title, panel, pill, primary_button, radius,
-    secondary_button, section_title, segmented, size, space, spaced, text, toggle, Appearance,
-    ControlSize, Palette, Signal, Weight,
+    row_primary_button, secondary_button, section_title, segmented, size, space, spaced, text,
+    toggle, Appearance, ControlSize, Palette, Signal, Weight,
 };
 use super::update;
 use super::viewer::Viewer;
@@ -894,56 +894,80 @@ impl App {
             ui.add_space(space::S8);
         }
         let content = history::content(total, shown);
-        // 标题行
+        // 标题行。设备页：页签靠左，搜索框和在线筛选靠右，同一行；首页：标题、数量、搜索、筛选、清空
+        let on_devices_page = devices_tab.is_some();
         ui.horizontal(|ui| {
             ui.set_min_height(size::CONTROL);
+            if on_devices_page {
+                self.device_tabs(ui, p, &mut acts);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if devices_tab.is_none()
-                    && total > 0
-                    && link_button(ui, p, s.recent_clear).clicked()
-                {
+                if !on_devices_page && total > 0 && link_button(ui, p, s.recent_clear).clicked() {
                     acts.push(Act::ClearHistory);
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let inner = if on_devices_page {
+                    Layout::right_to_left(Align::Center)
+                } else {
+                    Layout::left_to_right(Align::Center)
+                };
+                ui.with_layout(inner, |ui| {
                     ui.spacing_mut().item_spacing.x = space::S12;
-                    if devices_tab.is_none() {
+                    if !on_devices_page {
                         ui.label(text(s.recent_title, font::SUBTITLE, Weight::Semibold));
                     }
                     if total == 0 {
                         return;
                     }
-                    ui.label(
-                        text(
-                            history::count_text(total, shown, s),
-                            font::SMALL,
-                            Weight::Regular,
-                        )
-                        .color(p.muted),
-                    );
-                    let hint = format!("{}  {}", icon::MAGNIFYING_GLASS, s.recent_search_hint);
-                    let search = ui.add(
-                        TextEdit::singleline(&mut self.history_query)
-                            .hint_text(RichText::new(hint).color(p.muted))
-                            .margin(pad(space::S10, space::S6))
-                            .min_size(egui::vec2(0.0, size::CONTROL))
-                            .desired_width(SEARCH_WIDTH),
-                    );
-                    search.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::TextEdit,
-                            true,
-                            s.recent_search_label,
-                        )
-                    });
-                    // Ctrl/Cmd+F 聚焦搜索框
-                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
-                        || self.focus_search
-                    {
-                        self.focus_search = false;
-                        search.request_focus();
+                    // 右对齐时倒着放，看到的顺序是：数量、搜索框、筛选
+                    let order = if on_devices_page {
+                        [HeadItem::Filter, HeadItem::Search, HeadItem::Count]
+                    } else {
+                        [HeadItem::Count, HeadItem::Search, HeadItem::Filter]
+                    };
+                    for item in order {
+                        match item {
+                            HeadItem::Count => {
+                                ui.label(
+                                    text(
+                                        history::count_text(total, shown, s),
+                                        font::SMALL,
+                                        Weight::Regular,
+                                    )
+                                    .color(p.muted),
+                                );
+                            }
+                            HeadItem::Search => {
+                                let hint =
+                                    format!("{}  {}", icon::MAGNIFYING_GLASS, s.recent_search_hint);
+                                let search = ui.add(
+                                    TextEdit::singleline(&mut self.history_query)
+                                        .hint_text(RichText::new(hint).color(p.muted))
+                                        .margin(pad(space::S10, space::S6))
+                                        .min_size(egui::vec2(0.0, size::CONTROL))
+                                        .desired_width(SEARCH_WIDTH),
+                                );
+                                search.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::TextEdit,
+                                        true,
+                                        s.recent_search_label,
+                                    )
+                                });
+                                // Ctrl/Cmd+F 聚焦搜索框
+                                if ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
+                                }) || self.focus_search
+                                {
+                                    self.focus_search = false;
+                                    search.request_focus();
+                                }
+                            }
+                            HeadItem::Filter => {
+                                let options = history::Filter::ALL.map(|f| (f, f.label(s)));
+                                let _ = segmented(ui, p, &mut self.history_filter, &options);
+                            }
+                        }
                     }
-                    let options = history::Filter::ALL.map(|f| (f, f.label(s)));
-                    let _ = segmented(ui, p, &mut self.history_filter, &options);
                 });
             });
         });
@@ -1022,7 +1046,14 @@ impl App {
             history::Content::List => {
                 // 列表占满页面剩下的高度（至少放得下几行），自己滚动；卡片和标题行不动
                 let used = ui.cursor().top() - ui.min_rect().top();
-                let height = (self.panel_height - used - 2.0 * size::LINE).max(LIST_MIN_HEIGHT);
+                // 设备页列表下面还有一行状态条，要留出来
+                let reserve = if devices_tab.is_some() {
+                    STATUS_LINE_HEIGHT
+                } else {
+                    0.0
+                };
+                let height =
+                    (self.panel_height - used - 2.0 * size::LINE - reserve).max(LIST_MIN_HEIGHT);
                 let wide = ui.available_width() >= HISTORY_WIDE;
                 Self::list_frame(ui, p, |ui| {
                     egui::ScrollArea::vertical()
@@ -1106,6 +1137,22 @@ impl App {
         }
     }
 
+    /// 设备页的页签（最近、收藏、分组、同一网络），分组页右边多一个“新建分组”。
+    fn device_tabs(&mut self, ui: &mut egui::Ui, p: &Palette, acts: &mut Vec<Act>) {
+        let s = self.s;
+        let options = Tab::ALL.map(|tab| (tab, tab.label(s)));
+        if segmented(ui, p, &mut self.tab, &options) {
+            self.editing = None;
+            self.book_error = None;
+        }
+        if self.tab == Tab::Groups {
+            let label = format!("{}  {}", icon::PLUS, s.new_group);
+            if secondary_button(ui, p, &label, ControlSize::Small, true).clicked() {
+                acts.push(Act::Edit(Editing::NewGroup { parent: None }));
+            }
+        }
+    }
+
     /// 设备页：设备簿（最近、收藏、分组、同一网络）。
     fn devices_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
@@ -1120,7 +1167,14 @@ impl App {
             self.page = Page::Home;
             self.focus_addr = true;
         }
-        self.devices_section(ui, p);
+        // 最近、收藏的列表自己滚；分组、同一网络没有内层滚动，这里整块滚（始终只有一个滚动区域）
+        if matches!(self.tab, Tab::Recent | Tab::Favorites) {
+            self.devices_section(ui, p);
+        } else {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.devices_section(ui, p));
+        }
     }
 
     /// 传输页：所有传输任务的列表（和粘贴文件的进度窗口、文件管理里是同一份数据），右上角开文件管理。
@@ -2393,22 +2447,13 @@ impl App {
     fn devices_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         let mut acts = Vec::new();
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let options = Tab::ALL.map(|tab| (tab, tab.label(s)));
-                if segmented(ui, p, &mut self.tab, &options) {
-                    self.editing = None;
-                    self.book_error = None;
-                }
-                if self.tab == Tab::Groups {
-                    let label = format!("{}  {}", icon::PLUS, s.new_group);
-                    if secondary_button(ui, p, &label, ControlSize::Small, true).clicked() {
-                        acts.push(Act::Edit(Editing::NewGroup { parent: None }));
-                    }
-                }
+        // “最近”“收藏”的页签在列表标题行里（和搜索、筛选同一行）；其余页签自己放一行，靠左
+        if !matches!(self.tab, Tab::Recent | Tab::Favorites) {
+            ui.horizontal(|ui| {
+                self.device_tabs(ui, p, &mut acts);
             });
-        });
-        ui.add_space(space::S4);
+            ui.add_space(space::S8);
+        }
         if let Some(e) = self.book_error.clone() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(icon::WARNING).color(p.problem.solid));
@@ -2850,7 +2895,7 @@ impl App {
             ui.add_space(space::S8);
             let mut chosen = self.relay_policy;
             for policy in super::settings::RelayPolicy::ALL {
-                ui.radio_value(&mut chosen, policy, policy.label(s));
+                theme::radio(ui, p, &mut chosen, policy, policy.label(s));
             }
             if chosen != self.relay_policy {
                 self.relay_policy = chosen;
@@ -3335,13 +3380,20 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 self.panel_height = ui.available_height();
-                egui::ScrollArea::vertical().show(ui, |ui| match self.page {
-                    Page::Home => self.home_page(ui, &p),
+                // 每页只留一个滚动区域：设备页和传输页的列表自己滚，外层不再套一层；
+                // 其余页（首页、设置、权限）整页滚
+                match self.page {
                     Page::Devices => self.devices_page(ui, &p),
                     Page::Transfers => self.transfers_page(ui, &p),
-                    Page::Settings => self.settings_page(ui, &p),
-                    Page::Permissions => self.permissions_page(ui, &p),
-                });
+                    Page::Home | Page::Settings | Page::Permissions => {
+                        egui::ScrollArea::vertical().show(ui, |ui| match self.page {
+                            Page::Home => self.home_page(ui, &p),
+                            Page::Settings => self.settings_page(ui, &p),
+                            Page::Permissions => self.permissions_page(ui, &p),
+                            Page::Devices | Page::Transfers => {}
+                        });
+                    }
+                }
             });
 
         self.show_toast(ctx, &p);
@@ -3511,7 +3563,8 @@ fn history_row(
         egui::vec2(ui.available_width(), size::DEVICE_ROW),
         egui::Sense::click(),
     );
-    if ui.rect_contains_pointer(rect.with_max_y(rect.bottom() - 1.0)) {
+    let hot = ui.rect_contains_pointer(rect.with_max_y(rect.bottom() - 1.0));
+    if hot {
         ui.painter().rect_filled(rect, 0.0, p.row_hover);
     }
     ui.painter().hline(
@@ -3611,7 +3664,9 @@ fn history_row(
     }
     match row.primary {
         history::Primary::Connect => {
-            if primary_button(&mut cell, p, s.remote_control, ControlSize::Small, true).clicked() {
+            // 悬停的那一行是实心主按钮，其余行描边；尺寸一样，悬停不跳
+            if row_primary_button(&mut cell, p, s.remote_control, ControlSize::Small, hot).clicked()
+            {
                 acts.push(Act::Connect(row.id));
             }
         }
@@ -3656,6 +3711,17 @@ fn history_row(
         acts.push(Act::Connect(row.id));
     }
 }
+
+/// 列表标题行里能放的几样东西。
+#[derive(Clone, Copy)]
+enum HeadItem {
+    Count,
+    Search,
+    Filter,
+}
+
+/// 设备页列表下面那行状态条占的高度（含上面的间距）。
+const STATUS_LINE_HEIGHT: f32 = 32.0;
 
 /// 设备行“…”菜单要的东西：设备和现有分组（编号、深度、名字）。
 type RowMenu<'a> = (&'a Device, &'a [(Id, usize, String)]);

@@ -690,12 +690,30 @@ pub fn paint_dot(painter: &Painter, center: Pos2, p: &Palette, signal: Signal) {
 /// 状态标签（胶囊）：圆点加文字，浅色底。整个标签自己画，宽度贴合内容，
 /// 在右对齐的布局里也不会反过来或被拉宽。
 pub fn pill(ui: &mut Ui, p: &Palette, label: &str, signal: Signal) -> Response {
+    pill_within(ui, p, label, signal, f32::INFINITY)
+}
+
+/// 状态标签，文字最宽 `max_text` 点，放不下时截断成省略号（全文由调用方放进悬停提示）。
+pub fn pill_within(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    signal: Signal,
+    max_text: f32,
+) -> Response {
     let colors = p.signal(signal);
-    let galley = ui.painter().layout_no_wrap(
+    let mut job = egui::text::LayoutJob::simple_singleline(
         label.to_owned(),
         font_id(font::BODY, Weight::Medium),
         colors.text,
     );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_text,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.painter().layout_job(job);
     let size = Vec2::new(
         space::S12 + size::DOT + space::S8 + galley.size().x + space::S12,
         galley.size().y + 2.0 * space::S4,
@@ -809,6 +827,51 @@ pub fn primary_button(
     );
     hover_wash(ui, &response, p.on_accent);
     response
+}
+
+/// 单选项：圆圈的边框用 `muted` 色，在面色底上对比度不低于 3:1（WCAG 非文字对比度），
+/// 没选中的圈在浅色、深色两套里都看得清。
+pub fn radio<T: PartialEq>(
+    ui: &mut Ui,
+    p: &Palette,
+    current: &mut T,
+    value: T,
+    label: &str,
+) -> Response {
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.bg_stroke = Stroke::new(size::LINE * 1.5, p.muted);
+        w.inactive.bg_fill = p.surface;
+        w.hovered.bg_stroke = Stroke::new(size::LINE * 1.5, p.ink);
+        w.hovered.bg_fill = p.surface;
+        ui.radio_value(current, value, label)
+    })
+    .inner
+}
+
+/// 列表行里的主动作按钮：悬停或选中的那一行是实心主按钮，其余行是描边样式。
+/// 字重、内边距和高度和 `primary_button` 完全一样，悬停时界面不会跳动。
+pub fn row_primary_button(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    size: ControlSize,
+    hot: bool,
+) -> Response {
+    if hot {
+        return primary_button(ui, p, label, size, true);
+    }
+    let button = egui::Button::new(text(label, size.font(), Weight::Semibold).color(p.accent.text))
+        .fill(p.surface)
+        .stroke(Stroke::new(size::LINE, p.accent.solid))
+        .corner_radius(radius::CONTROL);
+    add_button(
+        ui,
+        button,
+        Vec2::new(0.0, size.height()),
+        size.padding(),
+        true,
+    )
 }
 
 /// 次要按钮：面色底、细边框、墨色字。
@@ -1277,6 +1340,11 @@ mod tests {
             // 设计稿的取值在底色上是 4.4:1；这里只要求还认得出字（3:1）
             for bg in [p.bg, p.track] {
                 assert!(contrast(p.disabled, bg) >= 3.0, "dark={} 不能点", p.dark);
+                assert!(
+                    contrast(p.muted, p.surface) >= 3.0,
+                    "dark={} 单选圈",
+                    p.dark
+                );
             }
             // 焦点环、主色的槽和进度要和底色分得开（3:1）
             for color in [p.ring, p.accent.solid] {
