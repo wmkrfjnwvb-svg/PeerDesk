@@ -1,0 +1,24 @@
+[package]
+name = "peerdesk-browser"
+description = "PeerDesk 专属 Chrome：用 Chrome 调试协议（管道）启动后台 Chrome、取画面、发输入、标签和导航、安全规则"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 纯 Rust 的 JPEG 解码（screencast 的帧），可以直接输出 BGRA。MIT OR Apache-2.0 OR Zlib。
+zune-jpeg = "0.5"
+zune-core = "0.5"
+# 无损帧（captureScreenshot 的 PNG）解码。MIT OR Apache-2.0，工作区里平台层、客户端已经在用同一个版本。
+png = { version = "0.18", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+# 整个 crate 没有 unsafe：Chrome 的 fd 3、4 由 /bin/sh 的重定向接好（见 spawn.rs），不用 pre_exec。
+[lints]
+workspace = true

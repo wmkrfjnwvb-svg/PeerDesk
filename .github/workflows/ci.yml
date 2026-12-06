@@ -51,6 +51,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests with coverage gate (99% lines)
         run: ./scripts/coverage.sh --show-missing-lines
+        # 专属 Chrome（crates/browser）的实机测试用真的 Chrome；找不到时测试失败并说原因，不跳过。
+        env:
+          PEERDESK_CHROME: /usr/bin/google-chrome
 
   # Windows / macOS 跑全部测试和发布构建的冒烟测试（Linux 的测试已经在覆盖率任务里跑过）。按需触发。
   platforms:

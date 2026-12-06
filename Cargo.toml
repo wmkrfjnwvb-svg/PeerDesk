@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/media", "crates/e2e", "crates/net", "crates/platform", "crates/client", "crates/server", "crates/mobile", "crates/term"]
+members = ["crates/core", "crates/media", "crates/e2e", "crates/net", "crates/platform", "crates/client", "crates/server", "crates/mobile", "crates/term", "crates/browser"]
 
 [workspace.package]
 version = "0.1.0"
@@ -53,6 +53,11 @@ opt-level = 2
 
 # 媒体模块是纯计算（颜色转换、像素打包），不优化时 720p 一帧要几十毫秒，会话测试会被它拖垮。
 [profile.dev.package.peerdesk-media]
+opt-level = 2
+
+# 专属 Chrome 每帧要把几百 KB 的 base64 解码、交给 JPEG 解码，不优化时 1280×800 一帧光 base64 就要几十毫秒，
+# 实机测试量出的帧率和延迟会被调试构建拖垮，不代表真实情况。
+[profile.dev.package.peerdesk-browser]
 opt-level = 2
 
 # 体积优先的发布配置。
