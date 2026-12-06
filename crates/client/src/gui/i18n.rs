@@ -61,6 +61,74 @@ pub fn save_lang(dir: &std::path::Path, lang: Lang) -> std::io::Result<()> {
     std::fs::write(dir.join(LANG_FILE), lang.code())
 }
 
+/// 记住用户的语言选择；`None` 是“跟随系统”：删掉保存的选择（本来就没有也不算出错）。
+pub fn save_lang_choice(dir: &std::path::Path, choice: Option<Lang>) -> std::io::Result<()> {
+    match choice {
+        Some(lang) => save_lang(dir, lang),
+        None => std::fs::remove_file(dir.join(LANG_FILE)).or_else(|e| {
+            (e.kind() == std::io::ErrorKind::NotFound)
+                .then_some(())
+                .ok_or(e)
+        }),
+    }
+}
+
+/// 语言菜单里的选项：跟随系统（没有保存的选择）、简体中文、English。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LangChoice {
+    /// 跟随系统。
+    Auto,
+    /// 简体中文。
+    Zh,
+    /// English。
+    En,
+}
+
+impl LangChoice {
+    /// 全部选项，按菜单顺序。
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Zh, Self::En];
+
+    /// 用户保存的选择（没有就是跟随系统）。
+    #[must_use]
+    pub const fn of(saved: Option<Lang>) -> Self {
+        match saved {
+            None => Self::Auto,
+            Some(Lang::Zh) => Self::Zh,
+            Some(Lang::En) => Self::En,
+        }
+    }
+
+    /// 要保存的选择：跟随系统是 `None`。
+    #[must_use]
+    pub const fn lang(self) -> Option<Lang> {
+        match self {
+            Self::Auto => None,
+            Self::Zh => Some(Lang::Zh),
+            Self::En => Some(Lang::En),
+        }
+    }
+
+    /// 侧栏按钮上的短名：自动、中文、English。
+    #[must_use]
+    pub const fn short(self, s: &Strings) -> &'static str {
+        match self {
+            Self::Auto => s.lang_short_auto,
+            Self::Zh => s.lang_short_zh,
+            Self::En => s.lang_short_en,
+        }
+    }
+
+    /// 菜单里的全名：跟随系统、简体中文、English。
+    #[must_use]
+    pub const fn full(self, s: &Strings) -> &'static str {
+        match self {
+            Self::Auto => s.appearance_system,
+            Self::Zh => s.lang_menu_zh,
+            Self::En => s.lang_menu_en,
+        }
+    }
+}
+
 /// 实际使用的语言：`PEERDESK_LANG` 环境变量优先，其次用户选过的，最后跟随系统。
 #[must_use]
 pub fn effective_lang(dir: &std::path::Path) -> Lang {
@@ -749,6 +817,114 @@ pub struct Strings {
     pub power_notice_restart: &'static str,
     /// 被控端的提示。
     pub power_notice_shutdown: &'static str,
+    /// 侧栏：首页（启动默认页）。
+    pub nav_start: &'static str,
+    /// 侧栏：传输。
+    pub nav_transfers: &'static str,
+    /// 侧栏语言按钮上的短名：跟随系统。
+    pub lang_short_auto: &'static str,
+    /// 侧栏语言按钮上的短名：简体中文。
+    pub lang_short_zh: &'static str,
+    /// 侧栏语言按钮上的短名：English。
+    pub lang_short_en: &'static str,
+    /// 语言菜单里的全名。
+    pub lang_menu_zh: &'static str,
+    /// 语言菜单里的全名。
+    pub lang_menu_en: &'static str,
+    /// 侧栏底部品牌块第二行。
+    pub brand_site: &'static str,
+    /// 品牌块的提示。
+    pub open_website_tip: &'static str,
+    /// 页面右上角“更多”按钮的名字。
+    pub more_menu: &'static str,
+    /// 更多菜单：检查更新。
+    pub check_update: &'static str,
+    /// 检查更新中。
+    pub update_checking: &'static str,
+    /// 检查结果：已是最新。
+    pub update_latest: &'static str,
+    /// 检查结果：有新版本，点了打开下载页。
+    pub update_available: &'static str,
+    /// 检查失败。
+    pub update_failed: &'static str,
+    /// GitHub 返回 404：还没发布。
+    pub update_no_release: &'static str,
+    /// 没有 curl。
+    pub update_no_curl: &'static str,
+    /// 回复里找不到版本号。
+    pub update_bad_reply: &'static str,
+    /// 更多菜单：官网。
+    pub website: &'static str,
+    /// 首页标题。
+    pub home_title: &'static str,
+    /// 这台电脑卡片的说明。
+    pub home_this_hint: &'static str,
+    /// 密码说明。
+    pub home_password_note: &'static str,
+    /// 右卡标题。
+    pub home_connect_title: &'static str,
+    /// 输入框标签。
+    pub home_code_or_addr: &'static str,
+    /// 密码输入框占位。
+    pub home_password_hint: &'static str,
+    /// 主按钮。
+    pub remote_control: &'static str,
+    /// 列表标题。
+    pub recent_title: &'static str,
+    /// 数量。
+    pub recent_count: &'static str,
+    /// 筛选后的数量。
+    pub recent_count_of: &'static str,
+    /// 搜索框占位。
+    pub recent_search_hint: &'static str,
+    /// 搜索框的无障碍名称。
+    pub recent_search_label: &'static str,
+    /// 筛选。
+    pub recent_filter_all: &'static str,
+    /// 筛选。
+    pub recent_filter_online: &'static str,
+    /// 筛选：离线和状态未知。
+    pub recent_filter_offline: &'static str,
+    /// 清空历史。
+    pub recent_clear: &'static str,
+    /// 清空后的提示。
+    pub recent_cleared: &'static str,
+    /// 撤销。
+    pub undo: &'static str,
+    /// 行尾 × 的提示。
+    pub recent_remove_tip: &'static str,
+    /// 空状态标题。
+    pub recent_empty_title: &'static str,
+    /// 空状态说明。
+    pub recent_empty_body: &'static str,
+    /// 搜索无结果。
+    pub recent_no_match: &'static str,
+    /// 搜索无结果的按钮。
+    pub recent_clear_filters: &'static str,
+    /// 读失败。
+    pub recent_read_failed: &'static str,
+    /// 行右侧的时间。
+    pub recent_last: &'static str,
+    /// 状态未返回。
+    pub presence_checking: &'static str,
+    /// 离线行的主按钮。
+    pub view_reason: &'static str,
+    /// 第二行：地址类型。
+    pub kind_ip: &'static str,
+    /// 第二行：地址类型。
+    pub kind_code: &'static str,
+    /// 设备页标题。
+    pub devices_title: &'static str,
+    /// 传输页标题。
+    pub transfers_title: &'static str,
+    /// 传输页占位（第 2 步做实）。
+    pub transfers_soon: &'static str,
+    /// 侧栏徽标的无障碍名称。
+    pub transfers_count: &'static str,
+    /// 从最近连接里删掉一条之后的提示，{name} 是设备名。
+    pub recent_removed: &'static str,
+    /// 检查更新的线程没有给出结果就结束了。
+    pub update_aborted: &'static str,
 }
 
 /// 中文。
@@ -1118,6 +1294,60 @@ pub const ZH: Strings = Strings {
     allow_power_hint: "默认打开：能完全控制这台电脑的人本来就能从开始菜单重启它。关掉后，对方的重启、关机请求会被拒绝并说明原因。只能看的连接始终不能重启、关机。",
     power_notice_restart: "对方（{who}）正在重启这台电脑，几秒后开始。",
     power_notice_shutdown: "对方（{who}）正在关闭这台电脑，几秒后开始。",
+    nav_start: "首页",
+    nav_transfers: "传输",
+    lang_short_auto: "自动",
+    lang_short_zh: "中文",
+    lang_short_en: "English",
+    lang_menu_zh: "简体中文",
+    lang_menu_en: "English",
+    brand_site: "{version} · 官网",
+    open_website_tip: "用浏览器打开 PeerDesk 官网",
+    more_menu: "更多",
+    check_update: "检查更新",
+    update_checking: "正在检查…",
+    update_latest: "已是最新版本 {version}",
+    update_available: "有新版本 {version} · 下载",
+    update_failed: "连不上更新服务器：{why}",
+    update_no_release: "项目还没有发布正式版本",
+    update_no_curl: "找不到系统自带的下载工具 curl",
+    update_bad_reply: "更新服务器的回复看不懂",
+    website: "官网",
+    home_title: "首页",
+    home_this_hint: "把设备码和密码告诉对方，对方就能连接这台电脑。",
+    home_password_note: "密码重启后不变，点刷新才换；换了以后旧密码马上失效，已经连着的会话不受影响。",
+    home_connect_title: "连接远程电脑",
+    home_code_or_addr: "设备码或地址",
+    home_password_hint: "对方信任这台电脑时可不填",
+    remote_control: "远程控制",
+    recent_title: "最近连接",
+    recent_count: "{n} 台",
+    recent_count_of: "{shown} / {total} 台",
+    recent_search_hint: "搜索名字、设备码、IP",
+    recent_search_label: "搜索最近连接",
+    recent_filter_all: "全部",
+    recent_filter_online: "在线",
+    recent_filter_offline: "不在线",
+    recent_clear: "清空",
+    recent_cleared: "已清空最近连接",
+    undo: "撤销",
+    recent_remove_tip: "从最近连接中删除（不会删除设备）",
+    recent_empty_title: "还没有连接记录",
+    recent_empty_body: "输入对方的设备码开始第一次连接",
+    recent_no_match: "没有符合条件的记录",
+    recent_clear_filters: "清除搜索和筛选",
+    recent_read_failed: "最近连接读取失败：{why}",
+    recent_last: "上次连接 {ago}",
+    presence_checking: "检查中",
+    view_reason: "查看原因",
+    kind_ip: "IP 地址",
+    kind_code: "设备码",
+    devices_title: "设备",
+    transfers_title: "传输",
+    transfers_soon: "传输列表会放在这里。文件管理里的任务现在仍在文件管理窗口的底部。",
+    transfers_count: "{n} 个进行中",
+    recent_removed: "已从最近连接中删除 {name}",
+    update_aborted: "检查没有完成，请再试一次",
 };
 
 /// 英文。
@@ -1488,6 +1718,60 @@ pub const EN: Strings = Strings {
     allow_power_hint: "On by default: anyone with full control can already restart this computer from the Start menu. When off, restart and shutdown requests are refused with a reason. View-only connections can never restart or shut down.",
     power_notice_restart: "The other side ({who}) is restarting this computer in a few seconds.",
     power_notice_shutdown: "The other side ({who}) is shutting this computer down in a few seconds.",
+    nav_start: "Home",
+    nav_transfers: "Transfers",
+    lang_short_auto: "Auto",
+    lang_short_zh: "中文",
+    lang_short_en: "English",
+    lang_menu_zh: "简体中文",
+    lang_menu_en: "English",
+    brand_site: "{version} · Website",
+    open_website_tip: "Open the PeerDesk website in your browser",
+    more_menu: "More",
+    check_update: "Check for updates",
+    update_checking: "Checking…",
+    update_latest: "You have the latest version, {version}",
+    update_available: "New version {version} · Download",
+    update_failed: "Cannot reach the update server: {why}",
+    update_no_release: "No release has been published yet",
+    update_no_curl: "The system download tool curl was not found",
+    update_bad_reply: "The update server sent a reply we cannot read",
+    website: "Website",
+    home_title: "Home",
+    home_this_hint: "Give the device code and password to the other person and they can connect to this computer.",
+    home_password_note: "The password stays the same after a restart; refresh it to change it. The old one stops working at once, but sessions already connected are not affected.",
+    home_connect_title: "Connect to a remote computer",
+    home_code_or_addr: "Device code or address",
+    home_password_hint: "Leave empty if that computer trusts this one",
+    remote_control: "Remote control",
+    recent_title: "Recent connections",
+    recent_count: "{n} devices",
+    recent_count_of: "{shown} of {total} devices",
+    recent_search_hint: "Search name, code or IP",
+    recent_search_label: "Search recent connections",
+    recent_filter_all: "All",
+    recent_filter_online: "Online",
+    recent_filter_offline: "Not online",
+    recent_clear: "Clear",
+    recent_cleared: "Recent connections cleared",
+    undo: "Undo",
+    recent_remove_tip: "Remove from recent connections (the device is kept)",
+    recent_empty_title: "No connections yet",
+    recent_empty_body: "Enter the other computer's device code to connect for the first time",
+    recent_no_match: "Nothing matches",
+    recent_clear_filters: "Clear search and filter",
+    recent_read_failed: "Could not read recent connections: {why}",
+    recent_last: "Last connected {ago}",
+    presence_checking: "Checking",
+    view_reason: "See why",
+    kind_ip: "IP address",
+    kind_code: "Device code",
+    devices_title: "Devices",
+    transfers_title: "Transfers",
+    transfers_soon: "The transfer list will live here. Tasks started in the file manager are still listed at the bottom of its window.",
+    transfers_count: "{n} in progress",
+    recent_removed: "Removed {name} from recent connections",
+    update_aborted: "The check did not finish, please try again",
 };
 
 #[cfg(test)]
@@ -1524,10 +1808,31 @@ mod tests {
         assert_eq!(effective_lang(&dir), Lang::En);
         save_lang(&dir, Lang::Zh).unwrap();
         assert_eq!(effective_lang(&dir), Lang::Zh);
+        // 选“自动”：删掉保存的选择；没有保存过时再选一次也不出错
+        save_lang_choice(&dir, None).unwrap();
+        assert_eq!(saved_lang(&dir), None);
+        save_lang_choice(&dir, None).unwrap();
+        save_lang_choice(&dir, Some(Lang::En)).unwrap();
+        assert_eq!(saved_lang(&dir), Some(Lang::En));
+        save_lang(&dir, Lang::Zh).unwrap();
         std::fs::write(dir.join(LANG_FILE), "fr").unwrap();
         assert_eq!(saved_lang(&dir), None);
         let _ = effective_lang(&dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn language_menu_choices() {
+        for choice in LangChoice::ALL {
+            assert_eq!(LangChoice::of(choice.lang()), choice);
+            assert!(!choice.short(&ZH).is_empty() && !choice.full(&EN).is_empty());
+        }
+        assert_eq!(LangChoice::Auto.short(&ZH), "自动");
+        assert_eq!(LangChoice::Auto.short(&EN), "Auto");
+        assert_eq!(LangChoice::Auto.full(&ZH), "跟随系统");
+        assert_eq!(LangChoice::Zh.full(&EN), "简体中文");
+        assert_eq!(LangChoice::En.short(&ZH), "English");
+        assert_eq!(LangChoice::En.lang(), Some(Lang::En));
     }
 
     #[test]

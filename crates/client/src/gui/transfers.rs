@@ -265,6 +265,12 @@ impl Queue {
         &self.tasks
     }
 
+    /// 还没结束的任务数（排队中和正在传的）：侧栏“传输”上的数字。
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.tasks.iter().filter(|t| !t.state.finished()).count()
+    }
+
     /// 加一个任务，排在队尾。返回编号。
     pub fn add(
         &mut self,
@@ -750,6 +756,31 @@ mod tests {
 
     fn ids(q: &Queue) -> Vec<u64> {
         q.tasks().iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn counts_unfinished_tasks_for_the_sidebar_badge() {
+        let mut q = Queue::default();
+        assert_eq!(q.active_count(), 0);
+        let a = q.add(
+            Direction::Upload,
+            "/l".into(),
+            "/r".into(),
+            vec!["a".into()],
+        );
+        let b = q.add(
+            Direction::Upload,
+            "/l".into(),
+            "/r".into(),
+            vec!["b".into()],
+        );
+        assert_eq!(q.active_count(), 2);
+        let _ = q.start(a, Instant::now());
+        assert_eq!(q.active_count(), 2, "正在传的也算");
+        q.finish(a, State::Done(1));
+        assert_eq!(q.active_count(), 1);
+        assert!(!q.cancel(b), "排队的直接取消，不需要调用方中止");
+        assert_eq!(q.active_count(), 0);
     }
 
     #[test]

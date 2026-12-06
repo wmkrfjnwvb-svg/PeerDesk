@@ -1,7 +1,9 @@
 //! 界面主题（设计方向“信号”）：设计令牌和几个统一外观的小部件。
 //!
 //! 原则：
-//! 1. 颜色只表示连接状态：直连青绿、中继琥珀、出问题红；其余黑白灰。主按钮用墨色，不用品牌色。
+//! 1. 状态色只表示状态：直连和在线绿、中继和要处理的琥珀、出问题红；其余黑白灰。
+//!    主色是科技蓝（`accent`，1.0 设计稿 `docs/design/peerdesk/MASTER.md` §2），只给主按钮、选中项、进度和链接，
+//!    不和状态色混用（所以“可用”是绿、“选中”是蓝）。
 //! 2. 分组靠留白和细线，不堆卡片；圆角两档（控件、面板），状态标签用胶囊。
 //! 3. 界面代码里的颜色、间距、圆角、字号都从这里的令牌取，不写数字。
 //!
@@ -31,7 +33,8 @@ macro_rules! icons {
 }
 
 icons! {
-    APPLE_LOGO, ARROWS_CLOCKWISE, ARROW_COUNTER_CLOCKWISE, ARROW_LINE_UP, ARROW_RIGHT, ARROW_UP,
+    APPLE_LOGO, ARROWS_CLOCKWISE, ARROWS_LEFT_RIGHT, ARROW_SQUARE_OUT, CIRCLE_HALF, GLOBE, HOUSE,
+    MAGNIFYING_GLASS, MOON, SUN, ARROW_COUNTER_CLOCKWISE, ARROW_LINE_UP, ARROW_RIGHT, ARROW_UP,
     CARET_DOWN, CARET_RIGHT, CARET_UP, CHART_BAR, CHECK, CHECK_CIRCLE, CIRCLE, CLOCK_COUNTER_CLOCKWISE, COPY,
     CORNERS_IN, CORNERS_OUT, CURSOR_CLICK, DESKTOP, DESKTOP_TOWER, DOTS_SIX_VERTICAL,
     DOWNLOAD_SIMPLE, EYE, EYE_SLASH, FILE, FILE_PLUS, FOLDER, FOLDER_OPEN, FOLDER_PLUS, GEAR_SIX,
@@ -142,6 +145,8 @@ pub mod size {
     pub const TOGGLE: [f32; 2] = [36.0, 20.0];
     /// 开关里的圆钮离边的距离。
     pub const TOGGLE_INSET: f32 = 3.0;
+    /// 设备行、最近连接的行高（两行文字）。
+    pub const DEVICE_ROW: f32 = 52.0;
     /// 普通输入框的默认宽度。
     pub const INPUT_WIDTH: f32 = 240.0;
 }
@@ -240,7 +245,14 @@ pub struct Palette {
     pub row_hover: Color32,
     /// 槽：分段选择、进度条、开关关着时的底。
     pub track: Color32,
-    /// 直连。
+    /// 主色（科技蓝）：主按钮底、选中的导航项和分段、进度、链接。`solid` 配 `on_accent` 的字，
+    /// `soft` 是选中行、徽标的浅底，`text` 是浅底上和白底上的蓝字。
+    pub accent: SignalColors,
+    /// 主色底上的字。
+    pub on_accent: Color32,
+    /// 键盘焦点环（2 px）。
+    pub ring: Color32,
+    /// 直连、在线、成功（绿）。
     pub direct: SignalColors,
     /// 中继。
     pub relay: SignalColors,
@@ -273,13 +285,20 @@ impl Palette {
         hover: Color32::from_rgb(0xEE, 0xF0, 0xF3),
         row_hover: Color32::from_rgb(0xF7, 0xF8, 0xFA),
         track: Color32::from_rgb(0xE7, 0xEA, 0xEE),
+        accent: SignalColors {
+            solid: Color32::from_rgb(0x16, 0x67, 0xE8),
+            soft: Color32::from_rgb(0xE8, 0xF1, 0xFF),
+            text: Color32::from_rgb(0x12, 0x57, 0xC7),
+        },
+        on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        ring: Color32::from_rgb(0x16, 0x67, 0xE8),
         direct: SignalColors {
-            solid: Color32::from_rgb(0x0B, 0x7A, 0x75),
-            soft: Color32::from_rgb(0xE3, 0xF2, 0xF1),
-            text: Color32::from_rgb(0x07, 0x59, 0x55),
+            solid: Color32::from_rgb(0x04, 0x78, 0x57),
+            soft: Color32::from_rgb(0xE6, 0xF6, 0xEE),
+            text: Color32::from_rgb(0x06, 0x5F, 0x46),
         },
         relay: SignalColors {
-            solid: Color32::from_rgb(0xA3, 0x54, 0x07),
+            solid: Color32::from_rgb(0xB4, 0x53, 0x09),
             soft: Color32::from_rgb(0xFF, 0xF6, 0xEA),
             text: Color32::from_rgb(0x8A, 0x4A, 0x06),
         },
@@ -314,10 +333,17 @@ impl Palette {
         hover: Color32::from_rgb(0x27, 0x2B, 0x33),
         row_hover: Color32::from_rgb(0x20, 0x24, 0x2B),
         track: Color32::from_rgb(0x2A, 0x2F, 0x38),
+        accent: SignalColors {
+            solid: Color32::from_rgb(0x4D, 0x9B, 0xFF),
+            soft: Color32::from_rgb(0x13, 0x29, 0x4A),
+            text: Color32::from_rgb(0x8C, 0xC0, 0xFF),
+        },
+        on_accent: Color32::from_rgb(0x11, 0x13, 0x18),
+        ring: Color32::from_rgb(0x8C, 0xC0, 0xFF),
         direct: SignalColors {
-            solid: Color32::from_rgb(0x3C, 0xC5, 0xB8),
-            soft: Color32::from_rgb(0x12, 0x33, 0x31),
-            text: Color32::from_rgb(0x6F, 0xD9, 0xCF),
+            solid: Color32::from_rgb(0x34, 0xD3, 0x99),
+            soft: Color32::from_rgb(0x12, 0x33, 0x2A),
+            text: Color32::from_rgb(0x6E, 0xE7, 0xB7),
         },
         relay: SignalColors {
             solid: Color32::from_rgb(0xF0, 0xA4, 0x4B),
@@ -358,14 +384,10 @@ impl Palette {
         }
     }
 
-    /// 文字链接和行内文字按钮（取消、重试）的颜色：和设计稿一样用直连的青绿。
+    /// 文字链接和行内文字按钮（取消、重试）的颜色：主色的蓝字。
     #[must_use]
     pub const fn link(&self) -> Color32 {
-        if self.dark {
-            self.direct.solid
-        } else {
-            self.direct.text
-        }
+        self.accent.text
     }
 }
 
@@ -420,14 +442,13 @@ pub fn visuals(p: &Palette) -> Visuals {
     v.hyperlink_color = p.link();
     v.warn_fg_color = p.relay.text;
     v.error_fg_color = p.problem.text;
-    // 选中的文字和选中的选项：灰底墨字（不用颜色，颜色留给连接状态）
-    v.selection.bg_fill = p.track;
-    v.selection.stroke = Stroke::new(size::LINE, p.ink);
+    // 选中的文字和选中的选项：主色的浅底蓝字
+    v.selection.bg_fill = p.accent.soft;
     // 不用 override_text_color：它会盖过各种状态下的文字颜色。文字颜色按控件状态给。
     v.widgets.noninteractive.bg_stroke = line;
     v.widgets.noninteractive.bg_fill = p.surface;
     v.widgets.noninteractive.weak_bg_fill = p.surface;
-    // 普通按钮：白底细边框；停留时变灰；按下、键盘焦点时边框变成墨色
+    // 普通按钮：白底细边框；停留时变灰；按下、键盘焦点时边框变成焦点环的颜色
     v.widgets.inactive.weak_bg_fill = p.surface;
     v.widgets.inactive.bg_fill = p.track;
     v.widgets.inactive.bg_stroke = line;
@@ -436,7 +457,7 @@ pub fn visuals(p: &Palette) -> Visuals {
     v.widgets.hovered.bg_stroke = Stroke::new(size::LINE, p.line_strong);
     v.widgets.active.weak_bg_fill = p.track;
     v.widgets.active.bg_fill = p.track;
-    v.widgets.active.bg_stroke = Stroke::new(size::LINE_STRONG, p.ink);
+    v.widgets.active.bg_stroke = Stroke::new(size::LINE_STRONG, p.ring);
     v.widgets.open.weak_bg_fill = p.hover;
     v.widgets.open.bg_fill = p.hover;
     v.widgets.open.bg_stroke = Stroke::new(size::LINE, p.line_strong);
@@ -452,6 +473,8 @@ pub fn visuals(p: &Palette) -> Visuals {
         w.expansion = 0.0;
     }
     v.text_cursor.stroke = Stroke::new(size::LINE_STRONG, p.ink);
+    // 键盘焦点：2 px 的焦点环
+    v.selection.stroke = Stroke::new(size::LINE_STRONG, p.ring);
     // 能点的东西都显示手形指针
     v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     v
@@ -609,9 +632,9 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, enabled: boo
     let state = *on;
     response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, state, label));
     let t = ui.ctx().animate_bool(response.id, *on);
-    // 开：墨色的槽；关：灰色的槽。不能点时整体变淡。
-    let mut track = lerp(p.line_strong, p.ink, t);
-    let mut knob = lerp(p.surface, p.on_ink, t);
+    // 开：主色的槽；关：灰色的槽。不能点时整体变淡。
+    let mut track = lerp(p.line_strong, p.accent.solid, t);
+    let mut knob = lerp(p.surface, p.on_accent, t);
     if !enabled {
         track = lerp(p.surface, track, 0.5);
         knob = lerp(track, knob, 0.5);
@@ -628,7 +651,7 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, enabled: boo
         ui.painter().rect_stroke(
             rect.expand(size::LINE_STRONG),
             radius + size::LINE_STRONG,
-            Stroke::new(size::LINE_STRONG, p.ink),
+            Stroke::new(size::LINE_STRONG, p.ring),
             StrokeKind::Outside,
         );
     }
@@ -760,7 +783,7 @@ fn hover_wash(ui: &Ui, response: &Response, on: Color32) {
     }
 }
 
-/// 主按钮：墨色底、反色字。一个区域里只放一个。
+/// 主按钮：主色底、反色字。一个区域里只放一个。
 pub fn primary_button(
     ui: &mut Ui,
     p: &Palette,
@@ -769,7 +792,7 @@ pub fn primary_button(
     enabled: bool,
 ) -> Response {
     let (fill, color) = if enabled {
-        (p.ink, p.on_ink)
+        (p.accent.solid, p.on_accent)
     } else {
         (p.track, p.disabled)
     };
@@ -784,7 +807,7 @@ pub fn primary_button(
         size.padding(),
         enabled,
     );
-    hover_wash(ui, &response, p.on_ink);
+    hover_wash(ui, &response, p.on_accent);
     response
 }
 
@@ -860,10 +883,10 @@ pub fn icon_button(
     response.on_hover_text(tip)
 }
 
-/// 侧边栏的导航项：图标加文字。选中的是灰底墨字，没选中的是次要文字色。
+/// 侧边栏的导航项：图标加文字。选中的是主色浅底加蓝字，没选中的是次要文字色。
 pub fn nav_item(ui: &mut Ui, p: &Palette, glyph: &str, label: &str, selected: bool) -> Response {
     let (fill, color, weight) = if selected {
-        (p.hover, p.ink, Weight::Medium)
+        (p.accent.soft, p.accent.text, Weight::Medium)
     } else {
         (Color32::TRANSPARENT, p.muted, Weight::Regular)
     };
@@ -947,7 +970,13 @@ pub fn brand_mark(ui: &mut Ui, p: &Palette, side: f32) -> Response {
             p.ink,
         );
     }
-    painter.circle_filled(at(10.0, 10.0), 1.2 * unit, p.direct.solid);
+    // 中间的青色点是品牌标志，不是界面主色（不随主色变）
+    let teal = if p.dark {
+        Color32::from_rgb(0x3C, 0xC5, 0xB8)
+    } else {
+        Color32::from_rgb(0x0B, 0x7A, 0x75)
+    };
+    painter.circle_filled(at(10.0, 10.0), 1.2 * unit, teal);
     response
 }
 
@@ -1005,7 +1034,7 @@ pub fn segmented<T: Copy + PartialEq>(
                 for (value, label) in ordered {
                     let selected = *current == *value;
                     let (fill, color, weight) = if selected {
-                        (p.surface, p.ink, Weight::Medium)
+                        (p.accent.soft, p.accent.text, Weight::Medium)
                     } else {
                         (Color32::TRANSPARENT, p.muted, Weight::Regular)
                     };
@@ -1229,6 +1258,9 @@ mod tests {
                 ("次要/槽", p.muted, p.track),
                 ("链接/底", p.link(), p.bg),
                 ("链接/面", p.link(), p.surface),
+                ("主色按钮", p.on_accent, p.accent.solid),
+                ("选中项", p.accent.text, p.accent.soft),
+                ("蓝字/面", p.accent.text, p.surface),
                 ("危险按钮", ON_DANGER, p.danger_fill),
             ];
             for signal in [Signal::Direct, Signal::Relay, Signal::Problem, Signal::Idle] {
@@ -1245,6 +1277,10 @@ mod tests {
             // 设计稿的取值在底色上是 4.4:1；这里只要求还认得出字（3:1）
             for bg in [p.bg, p.track] {
                 assert!(contrast(p.disabled, bg) >= 3.0, "dark={} 不能点", p.dark);
+            }
+            // 焦点环、主色的槽和进度要和底色分得开（3:1）
+            for color in [p.ring, p.accent.solid] {
+                assert!(contrast(color, p.surface) >= 3.0, "dark={} 主色", p.dark);
             }
             // 圆点、图标这类图形要和底色分得开（WCAG 1.4.11：3:1）
             for signal in [Signal::Direct, Signal::Relay, Signal::Problem, Signal::Idle] {

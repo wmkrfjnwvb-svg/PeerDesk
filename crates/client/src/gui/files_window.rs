@@ -938,6 +938,12 @@ impl FilesWindow {
 
     // ───────────────────────── 窗口 ─────────────────────────
 
+    /// 还没结束的传输任务数（侧栏“传输”上的数字）。
+    #[must_use]
+    pub fn active_transfers(&self) -> usize {
+        self.queue.active_count()
+    }
+
     /// 显示窗口。`sessions` 是当前的远程会话。
     pub fn show(&mut self, ctx: &egui::Context, sessions: &[Session]) {
         if !self.open {

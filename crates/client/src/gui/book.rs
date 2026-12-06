@@ -46,7 +46,9 @@ impl Id {
         format!("{:016x}", self.0)
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    /// 从文件里的写法读回来（十六进制）；不是十六进制时为 `None`。
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
         u64::from_str_radix(text, 16).ok().map(Self)
     }
 
@@ -235,6 +237,8 @@ pub struct Book {
     removed: Vec<(Id, u64)>,
     /// 看不懂的行，原样写回。
     unknown: Vec<String>,
+    /// 设备簿文件存在但读不了的原因（首页“最近连接”上提示）；没读过或读成功时为空。
+    read_error: Option<String>,
 }
 
 impl Book {
@@ -249,15 +253,29 @@ impl Book {
             groups: Vec::new(),
             removed: Vec::new(),
             unknown: Vec::new(),
+            read_error: None,
         };
         match std::fs::read_to_string(&book.path) {
             Ok(text) => book.parse(&text),
-            Err(_) => book.import(&RecentStore::load(dir), now),
+            Err(e) => {
+                // 文件不存在是正常的（第一次用，或还没有设备簿）；其他原因（权限、磁盘）要说出来
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    book.read_error = Some(format!("{}：{e}", book.path.display()));
+                }
+                book.import(&RecentStore::load(dir), now);
+            }
         }
         book
     }
 
-    /// 导入老的最近连接列表（最近的在前）：按顺序给出递减的“上次连接”时间，保住先后。
+    /// 设备簿文件读不了的原因；读成功（或还没有文件）时为 `None`。
+    #[must_use]
+    pub fn read_error(&self) -> Option<&str> {
+        self.read_error.as_deref()
+    }
+
+    /// 导入老的最近连接列表（最近的在前）：老文件里有“上次连接”的用它；没有的（更老的格式）
+    /// 按顺序给出递减的时间，保住先后。
     fn import(&mut self, recent: &RecentStore, now: u64) {
         for (i, r) in recent.items().iter().enumerate() {
             let age = u64::try_from(i).unwrap_or(u64::MAX);
@@ -270,7 +288,11 @@ impl Book {
                 alias: String::new(),
                 favorite: false,
                 group: None,
-                last_used: now.saturating_sub(age).max(1),
+                last_used: if r.last > 0 {
+                    r.last
+                } else {
+                    now.saturating_sub(age).max(1)
+                },
                 modified: now,
                 fingerprint: String::new(),
                 last_seen: 0,
@@ -425,6 +447,46 @@ impl Book {
         list.sort_by(|a, b| b.last_used.cmp(&a.last_used).then(a.addr.cmp(&b.addr)));
         list.truncate(limit);
         list
+    }
+
+    /// 把一台设备从最近连接里去掉：设备留着（分组、收藏、改名都不动），只是不再算“连过”。
+    pub fn forget_history(&mut self, id: Id, now: u64) -> Result<(), BookError> {
+        let d = self.device_mut(id)?;
+        d.last_used = 0;
+        d.modified = now;
+        self.save()
+    }
+
+    /// 清空最近连接。返回清空前每台设备的（id，上次连接），给“撤销”用（见 [`Self::restore_history`]）。
+    pub fn clear_history(&mut self, now: u64) -> Result<Vec<(Id, u64)>, BookError> {
+        let saved: Vec<(Id, u64)> = self
+            .devices
+            .iter()
+            .filter(|d| d.last_used > 0)
+            .map(|d| (d.id, d.last_used))
+            .collect();
+        for d in &mut self.devices {
+            if d.last_used > 0 {
+                d.last_used = 0;
+                d.modified = now;
+            }
+        }
+        self.save()?;
+        Ok(saved)
+    }
+
+    /// 撤销 [`Self::clear_history`] 或 [`Self::forget_history`]：把“上次连接”放回去。
+    /// 这期间被删掉的设备跳过；这期间又连上的设备（时间更新）保留新时间。
+    pub fn restore_history(&mut self, saved: &[(Id, u64)], now: u64) -> Result<(), BookError> {
+        for (id, last_used) in saved {
+            if let Some(d) = self.devices.iter_mut().find(|d| d.id == *id) {
+                if d.last_used < *last_used {
+                    d.last_used = *last_used;
+                    d.modified = now;
+                }
+            }
+        }
+        self.save()
     }
 
     /// 收藏的设备，按名字排。
@@ -1083,20 +1145,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 最近连接：去掉一条、清空、撤销；设备本身和它的分组、收藏都不动。
+    #[test]
+    fn history_can_be_trimmed_cleared_and_restored() {
+        let dir = dir("history");
+        let mut book = Book::load(&dir, 1);
+        let a = book
+            .remember("1.1.1.1:1", "", PeerOs::Unknown, "A", 100)
+            .unwrap();
+        let b = book
+            .remember("2.2.2.2:1", "", PeerOs::Unknown, "B", 200)
+            .unwrap();
+        let c = book
+            .remember("3.3.3.3:1", "", PeerOs::Unknown, "C", 300)
+            .unwrap();
+        book.set_favorite(b, true, 301).unwrap();
+        let names = |book: &Book| {
+            book.recent(usize::MAX)
+                .iter()
+                .map(|d| d.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&book), ["C", "B", "A"]);
+        // × ：只去掉这一条，设备还在（收藏也还在）
+        book.forget_history(b, 400).unwrap();
+        assert_eq!(names(&book), ["C", "A"]);
+        assert!(book.device(b).unwrap().favorite);
+        assert!(book.forget_history(Id(999), 401).is_err());
+        // 清空，返回清空前的时间；设备都还在
+        let saved = book.clear_history(500).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(names(&book).is_empty());
+        assert_eq!(book.devices().len(), 3);
+        // 清空之后存盘再读也是空的
+        assert!(Book::load(&dir, 9).recent(usize::MAX).is_empty());
+        // 撤销：这期间又连了 A（时间更新）的保留新时间，被删掉的设备跳过
+        book.remember("1.1.1.1:1", "", PeerOs::Unknown, "A", 600)
+            .unwrap();
+        book.forget(c, 601).unwrap();
+        book.restore_history(&saved, 602).unwrap();
+        assert_eq!(names(&book), ["A"]);
+        assert_eq!(book.device(a).unwrap().last_used, 600);
+        // 撤销单条
+        let one = vec![(b, 200)];
+        book.restore_history(&one, 603).unwrap();
+        assert_eq!(names(&book), ["A", "B"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 设备簿文件在但读不了：从空的开始，原因留着给首页提示；文件不存在不是错误。
+    #[test]
+    fn an_unreadable_file_is_reported_but_a_missing_one_is_not() {
+        let dir = dir("unreadable");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Book::load(&dir, 1).read_error().is_none());
+        // 同名的是个文件夹：读不了
+        std::fs::create_dir_all(dir.join(FILE)).unwrap();
+        let book = Book::load(&dir, 1);
+        assert!(book.read_error().is_some_and(|why| why.contains(FILE)));
+        assert!(book.devices().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 老的最近连接文件有“上次连接”时导入就用它，没有时按顺序递减。
     #[test]
     fn imports_the_old_recent_list_once() {
         let dir = dir("import");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join(super::super::recent::FILE),
-            "339166837\t-\twindows\t办公室 PC\n192.168.1.20:4433 ab12\n",
+            "339166837\t-\twindows\t办公室 PC\t1500\n192.168.1.20:4433 ab12\n",
         )
         .unwrap();
         let mut book = Book::load(&dir, 1000);
         let recent = book.recent(8);
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].name, "办公室 PC");
-        assert_eq!((recent[0].os, recent[0].last_used), (PeerOs::Windows, 1000));
+        assert_eq!((recent[0].os, recent[0].last_used), (PeerOs::Windows, 1500));
         assert_eq!((recent[1].pin.as_str(), recent[1].last_used), ("ab12", 999));
         assert_ne!(recent[0].id, recent[1].id);
         // 存下来之后以设备簿为准，老文件原样留着
