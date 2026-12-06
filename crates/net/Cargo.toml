@@ -42,5 +42,9 @@ igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"
 # 回收站（MIT，2025 年仍在发版：Windows/macOS/freedesktop 三平台都支持）
 trash = { version = "5", optional = true }
 
+[dev-dependencies]
+# 测试里暂停时钟（tokio::test(start_paused)），睡眠立即推进，计时类测试不受机器快慢影响
+tokio = { version = "1", features = ["test-util"] }
+
 [lints]
 workspace = true

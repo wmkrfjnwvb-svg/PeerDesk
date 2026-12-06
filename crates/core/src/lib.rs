@@ -58,6 +58,7 @@ pub mod scale;
 pub mod scenario;
 pub mod screen;
 pub mod session;
+pub mod side;
 pub mod signal;
 pub mod sim;
 pub mod stats;

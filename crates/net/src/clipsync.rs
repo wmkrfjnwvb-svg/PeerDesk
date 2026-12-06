@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use peerdesk_core::clipboard::{
-    Clip, ClipKind, Deframer, Limits, Offered, Received, Receiver, Sender,
+    Clip, ClipKind, ClipMsg, Deframer, Limits, Offered, Received, Receiver, Sender,
 };
 use quinn::{RecvStream, SendStream};
 
+use crate::side::SideGate;
 use crate::NetError;
 
 /// 多久看一次本机剪贴板有没有变（只读一个计数，开销可以忽略）。
@@ -166,12 +167,14 @@ impl SystemClipboard for MemClipboard {
 
 /// 在一条流上双向同步，直到流断开。开始时本机剪贴板里已有的内容不发（只同步之后复制的）。
 /// `files`：对方支持复制文件（[`Caps::CLIPBOARD_FILES`](peerdesk_core::proto::Caps::CLIPBOARD_FILES)）。
+/// `gate`：发送闸门，给画面和输入让路（见 [`crate::side`]）。
 pub async fn run(
     mut send: SendStream,
     mut recv: RecvStream,
     clipboard: Arc<dyn SystemClipboard>,
     limits: Limits,
     files: bool,
+    mut gate: SideGate,
 ) -> Result<(), NetError> {
     let mut sender = Sender::new(limits);
     let mut receiver = Receiver::new(limits);
@@ -183,9 +186,29 @@ pub async fn run(
     // 正在写的一条消息（编码后的字节，已写到第几个字节）。一条消息一旦开始写就要写完，
     // 否则流里的数据就错位了；新的复制只作废还没开始写的消息。
     let mut outgoing: Option<(Vec<u8>, usize)> = None;
+    // 正在发的一份内容：开始时刻、大小（发完写一行日志：用时和让路后的速率）
+    let mut transfer: Option<(std::time::Instant, u64)> = None;
     loop {
         if outgoing.is_none() {
-            outgoing = sender.next_msg().map(|msg| (msg.frame(), 0));
+            outgoing = sender.next_msg().map(|msg| {
+                match &msg {
+                    ClipMsg::Offer { size, .. } => transfer = Some((std::time::Instant::now(), *size)),
+                    ClipMsg::Done { .. } => {
+                        if let Some((started, size)) = transfer.take() {
+                            let (rate, queue) = gate.state();
+                            crate::note!(
+                                info,
+                                "剪贴板：发完 {size} 字节，用时 {} ms（给画面让路，最后速率 {} kbps、排队 {} ms）",
+                                started.elapsed().as_millis(),
+                                rate / 1000,
+                                queue / 1000
+                            );
+                        }
+                    }
+                    ClipMsg::Chunk { .. } | ClipMsg::TooLarge { .. } => {}
+                }
+                (msg.frame(), 0)
+            });
         }
         tokio::select! {
             biased;
@@ -263,9 +286,14 @@ pub async fn run(
             // 用可以取消的 write（没写进去就是一个字节都没写），记着写到哪里：
             // 其他分支先就绪时这次写被取消，下一轮接着写。原来用 write_all，被取消时已经写了一部分，
             // 下一轮又整条重写，流里的数据错位，剪贴板同步就断了（慢网络、大图片、文件时出现）。
+            // 先向闸门要额度，一次只写额度内的字节（画面在发时只给很少，排队升高时减速）
             written = async {
                 match &outgoing {
-                    Some((bytes, at)) => send.write(bytes.get(*at..).unwrap_or_default()).await,
+                    Some((bytes, at)) => {
+                        let rest = bytes.get(*at..).unwrap_or_default();
+                        let n = gate.grant(rest.len()).await;
+                        send.write(rest.get(..n).unwrap_or(rest)).await
+                    }
                     None => std::future::pending().await,
                 }
             } => {
