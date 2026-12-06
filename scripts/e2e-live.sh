@@ -23,7 +23,9 @@ trap cleanup EXIT
 Xvfb "$DISPLAY_NUM" -screen 0 1280x720x24 >/dev/null 2>&1 & pids+=($!)
 sleep 1
 # 铺满屏幕的终端：指针在画面中央时键盘输入就到它（没有窗口管理器时焦点跟着指针）。
-DISPLAY=$DISPLAY_NUM xterm -geometry 210x56+0+0 -fa Monospace -fs 10 -bg white -fg black \
+# 42 行刚好放进 720 像素（10 号字一行约 17 像素）：行数再多，光标走到屏幕外，打的字就看不见了
+# （docs/research/F4-flow-control.md“量尺自己的坑”）。
+DISPLAY=$DISPLAY_NUM xterm -geometry 200x42+0+0 -fa Monospace -fs 10 -bg white -fg black \
   -e bash --norc --noprofile >/dev/null 2>&1 & pids+=($!)
 sleep 1.5
 
@@ -91,7 +93,7 @@ run_flood() {
   echo "| $net | $cc | $est | ${frames:-?} | $(( ${bytes:-0} / 1024 )) | $(( ${bytes:-0} * 8 / 8000 )) | ${rate:-?} |" >> "$flood_table"
 }
 start_flood() {
-  DISPLAY=$DISPLAY_NUM xterm -geometry 170x50+0+0 -fa Monospace -fs 10 \
+  DISPLAY=$DISPLAY_NUM xterm -geometry 170x42+0+0 -fa Monospace -fs 10 \
     -e sh -c 'while :; do head -c 3000 /dev/urandom | base64; done' >/dev/null 2>&1 & FLOOD=$!
   pids+=($FLOOD)
   sleep 1

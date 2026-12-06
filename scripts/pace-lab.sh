@@ -20,8 +20,9 @@ trap cleanup EXIT
 
 Xvfb "$DISPLAY_NUM" -screen 0 1280x720x24 >/dev/null 2>&1 & pids+=($!)
 sleep 1
-# 不停滚动的终端：画面持续变化（相当于看日志），每次连接都要先送一个完整关键帧
-DISPLAY=$DISPLAY_NUM xterm -geometry 210x56+0+0 -fa Monospace -fs 10 \
+# 不停滚动的终端：画面持续变化（相当于看日志），每次连接都要先送一个完整关键帧。
+# 42 行刚好放进 720 像素的屏幕（见 docs/research/F4-flow-control.md“量尺自己的坑”）。
+DISPLAY=$DISPLAY_NUM xterm -geometry 200x42+0+0 -fa Monospace -fs 10 \
   -e sh -c 'while :; do head -c 2000 /dev/urandom | base64; sleep 0.2; done' >/dev/null 2>&1 & pids+=($!)
 sleep 1.5
 
