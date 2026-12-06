@@ -70,6 +70,31 @@ impl HostStats {
         Ok(w.into_vec())
     }
 
+    /// 写进控制端日志的一行（每秒一次）。控制端的诊断包里就能看到被控端当时的帧率上限、目标码率、编码耗时和分辨率，
+    /// 不用再要被控端的日志（2026-12-06 手机外网实测：手机日志里只有收到的结果，分不清慢在内容还是在码率控制）。
+    #[must_use]
+    pub fn line(&self) -> String {
+        let router = if self.router_ms == UNKNOWN {
+            "没测到".to_owned()
+        } else {
+            format!("{} ms", self.router_ms)
+        };
+        format!(
+            "被控端 发出 {} 帧（上限 {}）目标 {} kbps 实发 {} kbps 编码 {} ms 采集 {}×{} 纠错 {}‰ 画像 {} 编码器 {} 到路由器 {}",
+            self.fps,
+            self.fps_cap,
+            self.target_kbps,
+            self.sent_kbps,
+            self.encode_ms,
+            self.width,
+            self.height,
+            self.fec_permille,
+            self.profile,
+            self.encoder,
+            router,
+        )
+    }
+
     /// 解码。不是状态数据报（标记不对）或数据不完整时出错；末尾多出的字段忽略。
     ///
     /// # Errors
@@ -116,6 +141,20 @@ mod tests {
             profile: "wireless".into(),
             router_ms: 3,
         };
+        assert_eq!(
+            s.line(),
+            "被控端 发出 58 帧（上限 60）目标 12000 kbps 实发 3100 kbps 编码 4 ms 采集 1920×1080 纠错 150‰ \
+             画像 wireless 编码器 硬件 NVIDIA H.264 Encoder MFT 到路由器 3 ms"
+        );
+        let unmeasured = HostStats {
+            router_ms: UNKNOWN,
+            ..HostStats::default()
+        };
+        assert!(
+            unmeasured.line().ends_with("到路由器 没测到"),
+            "{}",
+            unmeasured.line()
+        );
         let mut bytes = s.encode().unwrap();
         assert_eq!(HostStats::decode(&bytes).unwrap(), s);
         // 以后加的字段：老版本忽略

@@ -470,6 +470,8 @@ pub async fn run(
         .as_ref()
         .map(|_| tokio::spawn(crate::gateway::watch_router(Arc::clone(&router_ms))));
     let mut host_stats: Option<peerdesk_core::stats::HostStats> = None;
+    // 这一秒收到了新的被控端状态（没收到就不写日志，免得把上一秒的数当成这一秒的）
+    let mut host_fresh = false;
     let mut shown_size = (0u16, 0u16);
     media.set_fec(if caps.has(Caps::FEC_RS) {
         peerdesk_core::transport::Fec::Rs
@@ -693,7 +695,10 @@ pub async fn run(
                     }
                     // 被控端每秒的状态（详情面板）
                     Channel::Control => match peerdesk_core::stats::HostStats::decode(&payload) {
-                        Ok(stats) => host_stats = Some(stats),
+                        Ok(stats) => {
+                            host_stats = Some(stats);
+                            host_fresh = true;
+                        }
                         Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
                     },
                     Channel::Cursor | Channel::Clipboard | Channel::File => {
@@ -776,6 +781,9 @@ pub async fn run(
                 let quic = link.quic_stats();
                 crate::note!(info, target: "peerdesk::stats", "{}", crate::diag::quic_line(&last_quic, &quic));
                 last_quic = quic;
+                if let Some(host) = host_stats.as_ref().filter(|_| std::mem::take(&mut host_fresh)) {
+                    crate::note!(info, target: "peerdesk::stats", "{}", host.line());
+                }
                 if let Some(hook) = &opts.on_quality {
                     let fb = media.last_feedback().unwrap_or_default();
                     (hook.0)(LinkQuality {
