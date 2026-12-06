@@ -97,6 +97,8 @@ pub mod font {
     pub const BODY: f32 = 14.0;
     /// 16：小标题、大输入框里的字。
     pub const SUBTITLE: f32 = 16.0;
+    /// 18：页面里的分段大标题（比页面标题小一档、比面板小标题大一档）。
+    pub const HEADING: f32 = 18.0;
     /// 20：页面标题。
     pub const TITLE: f32 = 20.0;
     /// 24：密码。
@@ -607,6 +609,24 @@ pub fn section_title(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
     ui.add_space(space::S6);
 }
 
+/// 分段大标题（像 HTML 的 `<h2>`）：图标加粗体标题，下面一条细分隔线。
+/// 上面留 28 的空（第一段不留），下面留 12，段与段之间一眼分得开。
+pub fn group_heading(ui: &mut Ui, p: &Palette, glyph: &str, title: &str, first: bool) {
+    if !first {
+        ui.add_space(space::S28);
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S10;
+        ui.label(text(glyph, font::ICON, Weight::Regular).color(p.accent.text));
+        ui.add(egui::Label::new(text(title, font::HEADING, Weight::Semibold)).truncate());
+    });
+    ui.add_space(space::S8);
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), size::LINE), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, p.line);
+    ui.add_space(space::S12);
+}
+
 /// 页面标题。
 pub fn page_title(ui: &mut Ui, title: &str) -> Response {
     ui.label(text(title, font::TITLE, Weight::Semibold))
@@ -1039,11 +1059,32 @@ pub fn big_input(
             .password(secret)
             .font(font_id(font::SUBTITLE, Weight::Regular))
             .margin(pad(space::S14, space::S10))
+            .vertical_align(Align::Center)
             .min_size(Vec2::new(0.0, size::CONTROL_LARGE))
             .desired_width(f32::INFINITY),
     );
     ui.visuals_mut().widgets.inactive.bg_stroke = old;
     response
+}
+
+/// 搜索框（首页“最近连接”和设备页共用）：放大镜加提示字，高度和旁边的筛选、按钮一致（`CONTROL`），
+/// 输入的文字和提示字都在框里上下居中。
+pub fn search_input(
+    ui: &mut Ui,
+    p: &Palette,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+) -> Response {
+    let hint = format!("{}  {}", icon::MAGNIFYING_GLASS, hint);
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .hint_text(RichText::new(hint).color(p.muted))
+            .margin(pad(space::S10, space::S6))
+            .vertical_align(Align::Center)
+            .min_size(Vec2::new(0.0, size::CONTROL))
+            .desired_width(width),
+    )
 }
 
 /// 品牌标志（小写的 p 和 d，中间一个青绿的点表示直连）。几何照 `packaging/icons/peerdesk-mark.svg`

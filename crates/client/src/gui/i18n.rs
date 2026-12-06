@@ -972,6 +972,15 @@ pub struct Strings {
     pub xfer_failed_why: &'static str,
     /// 列表为空。
     pub xfer_empty: &'static str,
+    /// 传输列表的小标题：没传完的、已经结束的。
+    pub xfer_section_active: &'static str,
+    pub xfer_section_finished: &'static str,
+    /// 传输行右侧状态标签的文字（状态有文字，不只靠色）。
+    pub xfer_state_running: &'static str,
+    pub xfer_state_waiting: &'static str,
+    pub xfer_state_failed: &'static str,
+    /// 设置·网络里“端口和本机地址”那一块的小标题。
+    pub section_ports: &'static str,
     /// 传输窗口的关闭按钮。
     pub xfer_close: &'static str,
     /// 设备页底部状态条：在线数。
@@ -1731,6 +1740,12 @@ pub const ZH: Strings = Strings {
     xfer_cancelled: "已取消",
     xfer_failed_why: "失败：{why}",
     xfer_empty: "没有传输任务。把文件拖进文件管理窗口，或在远程画面里粘贴文件。",
+    xfer_section_active: "进行中",
+    xfer_section_finished: "已结束",
+    xfer_state_running: "传输中",
+    xfer_state_waiting: "等待连接",
+    xfer_state_failed: "失败",
+    section_ports: "端口和本机地址",
     xfer_close: "关闭",
     devices_online_count: "在线 {on}/{total}",
     devices_status_unknown: "在线状态暂不可用",
@@ -2335,6 +2350,12 @@ pub const EN: Strings = Strings {
     xfer_cancelled: "Cancelled",
     xfer_failed_why: "Failed: {why}",
     xfer_empty: "No transfers. Drag files into the file manager, or paste files in the remote view.",
+    xfer_section_active: "In progress",
+    xfer_section_finished: "Finished",
+    xfer_state_running: "Transferring",
+    xfer_state_waiting: "Waiting",
+    xfer_state_failed: "Failed",
+    section_ports: "Port and addresses",
     xfer_close: "Close",
     devices_online_count: "{on}/{total} online",
     devices_status_unknown: "Online status unavailable",
