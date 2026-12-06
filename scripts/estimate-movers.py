@@ -17,7 +17,7 @@
 口径：
 - 样本值是记录里的 `sample_bps`：下界样本已经取过“收包速率和发送速率里小的那个”。每一步实际涨了多少是
   `capacity_after_bps − capacity_before_bps`，单步涨幅的上限已经算在里面。
-- “够格的包串”：到达不少于 5 个包，并且按发出时的节奏要发 15 ms 以上（字节 ÷ 节奏器速率），和
+- “够格的包串”：按发出时的节奏要发 15 ms 以上，并且到达不少于 3 个包（字节 ÷ 节奏器速率），和
   `crates/core/src/scale.rs` 的 `KEY_MEASURE_MIN_PACKETS`、`KEY_MEASURE_MIN_US` 同一个定义。
   表里另外按到达跨度（15 ms）分一次，因为闸门影响的是到达跨度。
 - “推到真实带宽以上的部分”：这一步涨的量里，落在 max(涨之前的估计, 真实带宽) 以上的那一段。
@@ -32,7 +32,7 @@ import os
 import re
 import sys
 
-MIN_PACKETS = 5
+MIN_PACKETS = 3
 MIN_US = 15_000
 BUCKETS = ((0.0, 1.0, "不高于真实"), (1.0, 1.2, "1–1.2 倍"), (1.2, 1.5, "1.2–1.5 倍"), (1.5, float("inf"), "高于 1.5 倍"))
 
@@ -126,7 +126,7 @@ def report(label, runs):
                 continue
             ratio = r["sample"] / truth
             ratios.setdefault(kind(r), []).append(ratio)
-            ratios.setdefault("下界：够格的包串（5 包、按节奏发 15 ms）" if grade(r) else "下界：不够格", []).append(ratio)
+            ratios.setdefault("下界：够格的包串（3 包、按节奏发 15 ms）" if grade(r) else "下界：不够格", []).append(ratio)
     print("\n== 表 1：下界样本的样本值 ÷ 真实带宽（产品实际用的数）")
     print("| 类别 | 个数 | 高于真实 | 高于 1.3 倍 | 高于 2 倍 | p50 | p90 |")
     print("|---|---|---|---|---|---|---|")
@@ -187,7 +187,7 @@ def report(label, runs):
         gaps += [b - a for a, b in zip(edges, edges[1:])]
     gaps.sort()
     frames = sum(1 for run in runs for r in run.rows if not r["probe"])
-    print("\n== 表 4：够格的包串（5 包、按节奏发 15 ms）有多少")
+    print("\n== 表 4：够格的包串（3 包、按节奏发 15 ms）有多少")
     if minutes > 0 and gaps:
         pick = lambda p: gaps[min(len(gaps) - 1, len(gaps) * p // 100)] / 1e6
         verdicts = {}
