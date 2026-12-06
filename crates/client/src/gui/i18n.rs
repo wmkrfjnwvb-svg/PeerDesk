@@ -1022,7 +1022,7 @@ pub const ZH: Strings = Strings {
     err_bad_addr: "地址的格式应当是 IP:端口，例如 192.168.1.20:4433",
     err_bad_pin: "指纹应当是 64 个十六进制字符（可以从对方界面上复制）",
     err_bad_server: "服务器地址的格式应当是 IP:端口",
-    err_need_target: "请填写对方的设备码或地址",
+    err_need_target: "请输入设备码或地址",
     device_code: "设备码",
     save: "保存",
     saved: "服务器设置已保存",

@@ -1,0 +1,815 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>PeerDesk 1.0 界面样稿</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;700&display=swap">
+<style>
+/* 布局：顶部一条样稿控制栏（页签 + 深浅色）；下面是一个“桌面窗口”舞台。令牌与 docs/design/peerdesk/MASTER.md 一致。 */
+:root{
+  --bg:#F4F5F7; --surface:#FFFFFF; --surface2:#F7F8FA; --ink:#15181D; --muted:#5A6270; --disabled:#6B7380;
+  --line:#DDE1E6; --line-strong:#B9C0C9; --hover:#EEF0F3; --track:#E7EAEE;
+  --accent:#1667E8; --accent-text:#1257C7; --accent-soft:#E8F1FF; --on-accent:#FFFFFF; --ring:#1667E8;
+  --ok:#047857; --ok-soft:#E6F6EE; --ok-text:#065F46;
+  --warn:#B45309; --warn-soft:#FFF6EA; --warn-text:#8A4A06;
+  --danger:#C2362F; --danger-soft:#FDEEEC; --danger-text:#A3241E;
+  --neutral:#8B939F; --scrim:rgba(15,17,21,.45); --shadow:0 8px 28px rgba(15,17,21,.18);
+  --remote-bg:#2B3140; --term-bg:#FFFFFF; --term-fg:#1F2328; --term-dim:#57606A;
+  --t-red:#C2362F; --t-green:#1A7F37; --t-blue:#0B5FCC; --t-yellow:#8A5A00; --t-cyan:#0B7285;
+  --sans:"Inter","Noto Sans SC","PingFang SC","Microsoft YaHei","Segoe UI",system-ui,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#111318; --surface:#1A1D23; --surface2:#20242B; --ink:#ECEEF1; --muted:#A9B0BB; --disabled:#8D95A1;
+  --line:#30353E; --line-strong:#4B525E; --hover:#272B33; --track:#2A2F38;
+  --accent:#4D9BFF; --accent-text:#8CC0FF; --accent-soft:#13294A; --on-accent:#111318; --ring:#8CC0FF;
+  --ok:#34D399; --ok-soft:#12332A; --ok-text:#6EE7B7;
+  --warn:#F0A44B; --warn-soft:#3A2A14; --warn-text:#F5BD7A;
+  --danger:#F0786F; --danger-soft:#3D1B19; --danger-text:#F7A099;
+  --neutral:#7D8591; --scrim:rgba(0,0,0,.6); --shadow:0 8px 28px rgba(0,0,0,.55);
+  --remote-bg:#1E2430; --term-bg:#0E1014; --term-fg:#D8DEE9; --term-dim:#7B869C;
+  --t-red:#F0786F; --t-green:#7EE0A1; --t-blue:#8DB4FF; --t-yellow:#F5BD7A; --t-cyan:#6FD9CF; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#111318; --surface:#1A1D23; --surface2:#20242B; --ink:#ECEEF1; --muted:#A9B0BB; --disabled:#8D95A1;
+  --line:#30353E; --line-strong:#4B525E; --hover:#272B33; --track:#2A2F38;
+  --accent:#4D9BFF; --accent-text:#8CC0FF; --accent-soft:#13294A; --on-accent:#111318; --ring:#8CC0FF;
+  --ok:#34D399; --ok-soft:#12332A; --ok-text:#6EE7B7;
+  --warn:#F0A44B; --warn-soft:#3A2A14; --warn-text:#F5BD7A;
+  --danger:#F0786F; --danger-soft:#3D1B19; --danger-text:#F7A099;
+  --neutral:#7D8591; --scrim:rgba(0,0,0,.6); --shadow:0 8px 28px rgba(0,0,0,.55);
+  --remote-bg:#1E2430; --term-bg:#0E1014; --term-fg:#D8DEE9; --term-dim:#7B869C;
+  --t-red:#F0786F; --t-green:#7EE0A1; --t-blue:#8DB4FF; --t-yellow:#F5BD7A; --t-cyan:#6FD9CF; color-scheme:dark}
+
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:14px/1.45 var(--sans);
+  padding-block:0 32px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+button{font:inherit;color:inherit;cursor:pointer}
+:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+svg.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+svg.i.s{width:16px;height:16px}
+
+/* 样稿控制栏 */
+.bar{position:sticky;top:env(safe-area-inset-top,0px);z-index:20;background:var(--bg);display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding-block:12px;border-bottom:1px solid var(--line);max-width:1180px;margin:0 auto}
+.bar h1{font-size:16px;margin:0;font-weight:600;margin-right:auto}
+.tabs{display:flex;gap:4px;flex-wrap:wrap}
+.tab{border:1px solid transparent;background:none;border-radius:6px;height:32px;padding:0 12px;color:var(--muted)}
+.tab:hover{background:var(--hover)}
+.tab[aria-selected="true"]{background:var(--accent-soft);color:var(--accent-text);font-weight:500}
+.ctl{display:flex;gap:12px;align-items:center;color:var(--muted);font-size:13px}
+.seg{display:inline-flex;border:1px solid var(--line-strong);border-radius:6px;overflow:hidden}
+.seg button{border:0;background:var(--surface);height:30px;padding:0 10px;color:var(--muted)}
+.seg button[aria-pressed="true"]{background:var(--accent-soft);color:var(--accent-text);font-weight:500}
+.note{max-width:1180px;margin:12px auto 12px;color:var(--muted);font-size:13px}
+.note b{color:var(--ink);font-weight:500}
+body.mark-new [data-new]{box-shadow:inset 0 -2px 0 var(--accent);border-radius:2px}
+[data-new]::after{content:none}
+body.mark-new [data-new].tag::after{content:"新";font-size:10px;margin-left:4px;color:var(--on-accent);background:var(--accent);border-radius:3px;padding:0 3px;vertical-align:2px}
+
+/* 窗口舞台 */
+.stage{max-width:1180px;margin:0 auto}
+.win{background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);overflow:hidden;position:relative}
+.titlebar{height:36px;background:var(--surface2);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px;padding:0 12px;font-size:13px;color:var(--muted)}
+.titlebar .dots{display:flex;gap:6px}.titlebar .dots i{width:10px;height:10px;border-radius:50%;background:var(--line-strong)}
+.titlebar .t{margin:0 auto 0 4px;color:var(--ink);font-weight:500;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.view[hidden]{display:none!important}
+
+/* 通用组件 */
+.btn{display:inline-flex;align-items:center;gap:6px;height:36px;padding:0 14px;border-radius:6px;border:1px solid var(--line-strong);background:var(--surface);font-weight:500;white-space:nowrap}
+.btn:hover{background:var(--hover)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.btn.primary:hover{filter:brightness(1.07)}
+.btn.sm{height:32px;padding:0 10px;font-size:13px}
+.btn.danger{background:var(--danger);border-color:var(--danger);color:#fff}
+.btn.ghost{border-color:transparent;background:none}
+.btn.ghost:hover{background:var(--hover)}
+.btn[disabled]{background:var(--track);border-color:var(--track);color:var(--disabled);cursor:not-allowed;filter:none}
+.ib{display:inline-grid;place-items:center;width:32px;height:32px;border-radius:6px;border:0;background:none;color:var(--muted)}
+.ib:hover{background:var(--hover);color:var(--ink)}
+.ib[disabled]{color:var(--disabled);opacity:.55;cursor:not-allowed}
+.input{display:flex;align-items:center;gap:8px;height:36px;border:1px solid var(--line-strong);border-radius:6px;padding:0 10px;background:var(--surface);color:var(--muted)}
+.input input{border:0;background:none;color:var(--ink);font:inherit;outline:0;flex:1;min-width:0}
+.input:focus-within{border-color:var(--accent);outline:2px solid var(--ring);outline-offset:1px}
+.badge{white-space:nowrap;display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 8px;border-radius:255px;font-size:12px;font-weight:500;background:var(--hover);color:var(--muted)}
+.badge.ok{background:var(--ok-soft);color:var(--ok-text)}.badge.warn{background:var(--warn-soft);color:var(--warn-text)}
+.badge.danger{background:var(--danger-soft);color:var(--danger-text)}.badge.acc{background:var(--accent-soft);color:var(--accent-text)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--neutral);flex:none;display:inline-block}
+.dot.ok{background:var(--ok)}.dot.off{background:none;border:1.5px solid var(--neutral)}
+.dot.unk{width:14px;height:14px;background:none;border:1.5px solid var(--neutral);color:var(--muted);font-size:10px;line-height:11px;text-align:center;font-weight:600}
+.dot.warn{background:var(--warn)}
+.bar6{height:6px;border-radius:255px;background:var(--track);overflow:hidden}
+.bar6>i{display:block;height:100%;background:var(--accent);border-radius:255px}
+.bar6.w>i{background:var(--warn)}.bar6.d>i{background:var(--danger)}.bar6.ok>i{background:var(--ok)}
+.banner{display:flex;align-items:center;gap:10px;min-height:36px;padding:6px 12px;font-size:13px;border-radius:6px}
+.banner.warn{background:var(--warn-soft);color:var(--warn-text)}.banner.danger{background:var(--danger-soft);color:var(--danger-text)}.banner.ok{background:var(--ok-soft);color:var(--ok-text)}
+.banner button{margin-left:auto;background:none;border:0;color:inherit;font-weight:600;text-decoration:underline}
+.spacer{flex:1}
+.muted{color:var(--muted)}.small{font-size:13px}.cap{font-size:12px}
+
+/* a 设备列表 */
+.main{display:grid;grid-template-columns:220px minmax(0,1fr);min-height:560px}
+.side{background:var(--surface2);border-right:1px solid var(--line);padding:12px 8px;display:flex;flex-direction:column;gap:2px}
+.nav{display:flex;align-items:center;gap:10px;height:38px;padding:0 10px;border-radius:6px;border:0;background:none;color:var(--muted);text-align:left;width:100%}
+.nav:hover{background:var(--hover)}.nav[aria-current="true"]{background:var(--accent-soft);color:var(--accent-text);font-weight:500}
+.nav .badge{margin-left:auto}
+.side .foot{margin-top:auto;padding:8px 10px;color:var(--muted);font-size:12px}
+.content{min-width:0;display:flex;flex-direction:column}
+.head{display:flex;flex-wrap:wrap;align-items:center;gap:10px 12px;padding:14px 16px;border-bottom:1px solid var(--line)}
+.head h2{margin:0;font-size:20px;font-weight:600;margin-right:4px}
+.head .input{width:260px;max-width:100%}
+.group{display:flex;align-items:center;gap:8px;height:32px;padding:0 16px;background:var(--surface2);border-bottom:1px solid var(--line);font-size:12px;color:var(--muted);font-weight:600;letter-spacing:.02em}
+.group .badge{font-weight:500}
+.row{display:flex;align-items:center;gap:12px;min-height:52px;padding:6px 16px;border-bottom:1px solid var(--line)}
+.row:hover{background:var(--surface2)}
+.row .ico{width:36px;height:36px;border-radius:8px;background:var(--hover);display:grid;place-items:center;color:var(--muted);flex:none}
+.row .who{min-width:0;flex:1}
+.row .who b{font-weight:500;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .who span{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px;flex-wrap:wrap}
+.row.off .ico{opacity:.7}
+.acts{display:flex;align-items:center;gap:4px;flex:none}
+.statusbar{margin-top:auto;height:28px;display:flex;align-items:center;gap:8px;padding:0 16px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);background:var(--surface2)}
+
+/* 菜单 */
+.menu{background:var(--surface);border:1px solid var(--line);border-radius:8px;box-shadow:var(--shadow);padding:4px;min-width:210px;font-size:13px}
+.menu button{display:flex;align-items:center;gap:8px;width:100%;height:30px;padding:0 8px;border:0;background:none;border-radius:5px;text-align:left}
+.menu button:hover,.menu button.hl{background:var(--hover)}
+.menu .k{margin-left:auto;color:var(--muted);font-size:12px}
+.menu hr{border:0;border-top:1px solid var(--line);margin:4px 0}
+.menu .dg{color:var(--danger-text)}
+.menu button[disabled]{color:var(--disabled);cursor:not-allowed;background:none}
+.pop{position:absolute;z-index:6}
+
+/* b 远程 */
+.remote{position:relative;background:var(--remote-bg);min-height:520px;overflow:hidden;color:#E6E9EF}
+.fake{position:absolute;inset:0;padding:48px 28px 0;display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:18px;align-content:start;opacity:1}
+.fake .pane{background:#0E1014;border:1px solid #2F3643;border-radius:8px;padding:12px;font:12px/1.5 var(--mono);color:#C9D1D9;min-height:200px;overflow:hidden}
+.fake .pane.l{background:#F6F7F9;color:#24292F}
+.remote .tb{position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:3;display:flex;align-items:center;gap:2px;height:44px;padding:0 6px;border-radius:10px;background:color-mix(in srgb,var(--surface) 92%,transparent);border:1px solid var(--line);box-shadow:var(--shadow);color:var(--ink);max-width:calc(100% - 16px);flex-wrap:nowrap;overflow-x:auto;transition:opacity .16s,transform .16s}
+.remote .tb .sep{width:1px;height:20px;background:var(--line);margin:0 4px;flex:none}
+.remote .tb .nm{font-weight:500;padding:0 6px;white-space:nowrap}
+.remote .handle{position:absolute;top:0;left:50%;transform:translateX(-50%);z-index:3;display:none;align-items:center;gap:6px;width:64px;height:24px;justify-content:center;border-radius:0 0 8px 8px;background:color-mix(in srgb,var(--surface) 92%,transparent);border:1px solid var(--line);border-top:0;color:var(--ink);cursor:pointer}
+.remote.collapsed .tb{display:none}.remote.collapsed .handle{display:flex}
+.remote .nb{position:absolute;top:62px;left:50%;transform:translateX(-50%);z-index:2;width:min(560px,calc(100% - 24px))}
+.remote.collapsed .nb{top:34px}
+.remote .tbmenu{top:58px;right:8%}
+
+/* c 文件 */
+.fm{display:grid;grid-template-columns:230px minmax(0,1fr);min-height:520px}
+.tree{border-right:1px solid var(--line);background:var(--surface2);padding:8px;font-size:13px;overflow:auto}
+.tree .n{display:flex;align-items:center;gap:6px;height:28px;border-radius:5px;padding:0 6px;white-space:nowrap}
+.tree .n:hover{background:var(--hover)}.tree .n.sel{background:var(--accent-soft);color:var(--accent-text);font-weight:500}
+.tree .l1{padding-left:20px}.tree .l2{padding-left:36px}.tree .l3{padding-left:52px}
+.tree .cap{padding:8px 6px 2px;color:var(--muted);font-weight:600;letter-spacing:.02em}
+.fmtool{display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.crumb{display:flex;align-items:center;gap:4px;flex:1;min-width:160px;height:32px;border:1px solid var(--line-strong);border-radius:6px;padding:0 10px;color:var(--muted);font-size:13px;overflow:hidden;white-space:nowrap}
+.crumb b{font-weight:500;color:var(--ink)}
+.cmd{display:flex;gap:2px;padding:4px 10px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.tbl{overflow-x:auto;position:relative}
+.tbl table{border-collapse:collapse;width:100%;min-width:520px;font-size:13px}
+.tbl th{height:30px;text-align:left;font-weight:500;color:var(--muted);padding:0 10px;border-bottom:1px solid var(--line);background:var(--surface2);white-space:nowrap}
+.tbl td{height:32px;padding:0 10px;white-space:nowrap}
+.tbl td.r,.tbl th.r{text-align:right}
+.tbl tr.sel td{background:var(--accent-soft)}
+.tbl tbody tr:not(.sel):hover td{background:var(--surface2)}
+.tbl td:first-child{display:flex;align-items:center;gap:8px;height:32px;border:0}
+.drawer{border-top:1px solid var(--line);background:var(--surface2);padding:8px 12px;display:flex;align-items:center;gap:12px;font-size:13px}
+
+/* d 传输 */
+.xfer{display:grid;grid-template-columns:28px minmax(0,1fr) auto auto;gap:4px 12px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line);min-height:56px}
+.xfer .nm{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.xfer .sub{grid-column:2;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.xfer .bar6{grid-column:2}
+.xfer .sp{grid-column:3;grid-row:1/3;text-align:right;font-size:12px;color:var(--muted);align-self:center}
+.xfer .ib{grid-column:4;grid-row:1/3}
+.xfer .ic{grid-row:1/4;color:var(--muted)}
+.xhead{display:flex;align-items:center;gap:12px;padding:14px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.xhead h2{margin:0;font-size:16px;font-weight:600}
+
+/* e 对话框 */
+.scrim{background:var(--scrim);display:grid;place-items:center;padding:24px 12px;min-height:420px;position:relative}
+.dlg{background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);width:420px;max-width:100%;padding:20px}
+.dlg h3{margin:0 0 6px;font-size:16px;font-weight:600}
+.dlg p{margin:0 0 16px;color:var(--muted)}
+.dlg .bt{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+.dlg .bt .btn.ghost.dg{color:var(--danger-text)}
+.dlgs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));gap:16px}
+.dlgs .scrim{border-radius:10px;border:1px solid var(--line)}
+
+/* f 终端 */
+.tabsrow{display:flex;align-items:flex-end;gap:2px;padding:6px 8px 0;background:var(--surface2);border-bottom:1px solid var(--line);overflow-x:auto}
+.tt{display:flex;align-items:center;gap:8px;height:34px;padding:0 8px 0 12px;border-radius:6px 6px 0 0;border:1px solid transparent;border-bottom:0;color:var(--muted);white-space:nowrap;background:none}
+.tt[aria-selected="true"]{background:var(--term-bg);color:var(--ink);border-color:var(--line);position:relative;top:1px}
+.term{background:var(--term-bg);color:var(--term-fg);font:13px/1.55 var(--mono);padding:10px 12px;min-height:340px;overflow-x:auto;white-space:pre}
+.term .p{color:var(--t-green)}.term .b{color:var(--t-blue)}.term .r{color:var(--t-red)}.term .y{color:var(--t-yellow)}.term .c{color:var(--t-cyan)}.term .d{color:var(--term-dim)}
+.term .cur{display:inline-block;width:8px;height:15px;background:var(--accent);vertical-align:-2px}
+.term .sel{background:var(--accent-soft);outline:1px solid var(--accent)}
+
+/* g 设置 */
+.set{display:grid;grid-template-columns:200px minmax(0,1fr);min-height:520px}
+.set .sn{border-right:1px solid var(--line);background:var(--surface2);padding:12px 8px;display:flex;flex-direction:column;gap:2px}
+.set .body{padding:20px 24px;max-width:700px;min-width:0}
+.set h3{font-size:16px;margin:24px 0 4px;font-weight:600}.set h3:first-child{margin-top:0}
+.srow{display:flex;align-items:center;gap:16px;min-height:52px;border-bottom:1px solid var(--line);padding:8px 0}
+.srow>div:first-child{flex:1;min-width:0}
+.srow small{display:block;color:var(--muted);font-size:13px}
+.sw{width:36px;height:20px;border-radius:255px;background:var(--track);border:0;position:relative;flex:none;border:1px solid var(--line-strong)}
+.sw::after{content:"";position:absolute;top:2px;left:3px;width:14px;height:14px;border-radius:50%;background:var(--ink);transition:left .12s}
+.sw[aria-checked="true"]{background:var(--accent);border-color:var(--accent)}
+.sw[aria-checked="true"]::after{left:19px;background:var(--on-accent)}
+.code{font:600 30px/1 var(--mono);letter-spacing:.04em}
+
+@media (max-width:760px){
+  .main,.fm,.set{grid-template-columns:minmax(0,1fr)}
+  .side,.tree,.set .sn{border-right:0;border-bottom:1px solid var(--line);flex-direction:row;overflow-x:auto}
+  .side .foot{display:none}
+  .tree{max-height:120px}
+  .fake{grid-template-columns:1fr}
+  .acts .opt{display:none}
+  .xfer{grid-template-columns:28px minmax(0,1fr) auto}.xfer .ib{grid-column:3;grid-row:1}.xfer .sp{grid-column:2;grid-row:auto;text-align:left}
+  .pop{position:static;margin:8px 12px}
+  .remote .tbmenu{margin:70px 8px 0}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+
+/* 首页 */
+.hm{padding:20px 24px;display:flex;flex-direction:column;gap:20px}
+.card{border:1px solid var(--line);border-radius:10px;background:var(--surface);padding:16px}
+.card h3{margin:0 0 12px;font-size:16px;font-weight:600}
+.top2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:16px}
+.lbl{font-size:12px;color:var(--muted);margin:0 0 4px;display:block}
+.input.big{height:44px}.input.big input{font:500 18px var(--mono);letter-spacing:.04em}
+.me .kv{display:flex;align-items:center;gap:4px;margin-bottom:12px;min-height:40px}
+.me .code{margin-right:6px}.me .pw{font-size:20px;letter-spacing:.12em;margin-right:6px;min-width:96px}
+.me .hhead{margin-bottom:12px}
+.cact{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
+.hhead{display:flex;align-items:center;gap:8px;margin-bottom:4px}.hhead h3{margin:0}
+.hist{border:1px solid var(--line);border-radius:10px;overflow:auto;max-height:312px;background:var(--surface);overscroll-behavior:contain}
+.hh2{flex-wrap:wrap;gap:8px 10px}.hh2 .hq{width:220px;max-width:100%;height:32px}
+.hist .none{padding:24px 16px;color:var(--muted);font-size:13px;text-align:center}
+.hist .row:last-child{border-bottom:0}
+.hist .when{font-size:12px;color:var(--muted);width:88px;text-align:right;flex:none}
+.hist .row.moved{animation:hl 1.2s ease-out}
+@keyframes hl{from{background:var(--accent-soft)}to{background:transparent}}
+@media (prefers-reduced-motion:reduce){.hist .row.moved{animation:none}}
+@media (max-width:760px){.top2{grid-template-columns:1fr}}
+@media (max-width:640px){.hist .when{display:none}}
+
+
+.side .foot{display:flex;flex-direction:column;gap:6px;padding:8px 2px 0}
+.side .foot .acct{padding:0 8px;font-size:12px;color:var(--muted)}
+.brand{display:flex;align-items:center;gap:10px;padding:8px;border-radius:8px;color:var(--ink);text-decoration:none}
+.brand:hover{background:var(--hover)}.brand:focus-visible{outline:2px solid var(--ring)}
+.brand .lg{width:28px;height:28px;flex:none;border-radius:6px}
+.brand span{display:flex;flex-direction:column;line-height:1.2;min-width:0}.brand b{font-weight:600;font-size:13px}.brand small{font-size:12px;color:var(--muted)}
+.brand .ext{margin-left:auto;color:var(--muted);opacity:0}.brand:hover .ext,.brand:focus-visible .ext{opacity:1}
+
+.amw{position:relative;display:inline-flex}.am{right:0;top:40px;min-width:230px}
+.am .chk .k{white-space:nowrap}
+
+.side .foot{gap:4px;border-top:1px solid var(--line);padding-top:8px}
+.prefs{display:flex;align-items:center;gap:6px;padding:0 2px}
+.lw{position:relative;flex:1;min-width:0}
+.lang{display:flex;align-items:center;gap:5px;width:100%;height:30px;padding:0 6px;border:1px solid transparent;border-radius:6px;background:none;color:var(--muted);font-size:12px}
+.lang:hover{background:var(--hover);color:var(--ink)}.lang{width:auto}.lang .lv{flex:none;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lang .dn{width:12px;height:12px}
+.lm{bottom:34px;left:0;min-width:160px}
+.lm button[aria-checked="true"]{color:var(--accent-text);font-weight:500}
+.tseg{flex:none}.tseg button{width:28px;height:26px;padding:0;display:grid;place-items:center}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<defs>
+<symbol id="logo" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="229.1" fill="#15181D"/><g transform="translate(194.56 194.56) scale(31.7440)" stroke="none"><path fill="#FFFFFF" fill-rule="evenodd" d="M4.6 5.8H5.2A3.4 3.4 0 0 1 8.6 9.2V9.8A3.4 3.4 0 0 1 5.2 13.2H4.6A3.4 3.4 0 0 1 1.2 9.8V9.2A3.4 3.4 0 0 1 4.6 5.8ZM4.6 8.2H5.2A1 1 0 0 1 6.2 9.2V9.8A1 1 0 0 1 5.2 10.8H4.6A1 1 0 0 1 3.6 9.8V9.2A1 1 0 0 1 4.6 8.2Z"/><path fill="#FFFFFF" fill-rule="evenodd" d="M14.8 6.8H15.4A3.4 3.4 0 0 1 18.8 10.2V10.8A3.4 3.4 0 0 1 15.4 14.2H14.8A3.4 3.4 0 0 1 11.4 10.8V10.2A3.4 3.4 0 0 1 14.8 6.8ZM14.8 9.2H15.4A1 1 0 0 1 16.4 10.2V10.8A1 1 0 0 1 15.4 11.8H14.8A1 1 0 0 1 13.8 10.8V10.2A1 1 0 0 1 14.8 9.2Z"/><path fill="#FFFFFF" d="M2.4 9.2H2.4A1.2 1.2 0 0 1 3.6 10.4V17.6A1.2 1.2 0 0 1 2.4 18.8H2.4A1.2 1.2 0 0 1 1.2 17.6V10.4A1.2 1.2 0 0 1 2.4 9.2Z"/><path fill="#FFFFFF" d="M17.6 1.2H17.6A1.2 1.2 0 0 1 18.8 2.4V9.6A1.2 1.2 0 0 1 17.6 10.8H17.6A1.2 1.2 0 0 1 16.4 9.6V2.4A1.2 1.2 0 0 1 17.6 1.2Z"/><circle fill="#3CC5B8" cx="10" cy="10" r="1.2"/></g></symbol>
+<symbol id="ext" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+<symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 3.6 5.4 3.6 8.5s-1.1 5.9-3.6 8.5c-2.5-2.6-3.6-5.4-3.6-8.5s1.1-5.9 3.6-8.5z"/></symbol>
+<symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.8"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M18.5 5.5l-1.7 1.7M7.2 16.8l-1.7 1.7"/></symbol>
+<symbol id="moon" viewBox="0 0 24 24"><path d="M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z"/></symbol>
+<symbol id="auto" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" stroke="none"/></symbol>
+<symbol id="home" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7M6 9.5V20h12V9.5M10 20v-5h4v5"/></symbol>
+<symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
+<symbol id="eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></symbol>
+<symbol id="term" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 10l3 2-3 2M13 15h4"/></symbol>
+<symbol id="folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+<symbol id="more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></symbol>
+<symbol id="power" viewBox="0 0 24 24"><path d="M12 3v9M6.3 6.8a8 8 0 1 0 11.4 0"/></symbol>
+<symbol id="restart" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.6-5.9M20 4v5h-5"/></symbol>
+<symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+<symbol id="x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+<symbol id="down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+<symbol id="right" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+<symbol id="up" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></symbol>
+<symbol id="wifi" viewBox="0 0 24 24"><path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.7 16a5 5 0 0 1 6.6 0"/><circle cx="12" cy="19" r=".8"/></symbol>
+<symbol id="upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></symbol>
+<symbol id="dl" viewBox="0 0 24 24"><path d="M12 4v12M7 11l5 5 5-5M4 20h16"/></symbol>
+<symbol id="check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+<symbol id="alert" viewBox="0 0 24 24"><path d="M12 4L2.5 20h19zM12 10v4.5M12 17.5v.1"/></symbol>
+<symbol id="file" viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H6zM14 3v5h5"/></symbol>
+<symbol id="back" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></symbol>
+<symbol id="refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></symbol>
+<symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1"/></symbol>
+<symbol id="swap" viewBox="0 0 24 24"><path d="M4 8h14l-3-3M20 16H6l3 3"/></symbol>
+<symbol id="full" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+<symbol id="clip" viewBox="0 0 24 24"><rect x="6" y="5" width="12" height="16" rx="2"/><path d="M9 5V3.5h6V5"/></symbol>
+<symbol id="sliders" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+</defs>
+</svg>
+
+<div class="bar">
+  <h1>PeerDesk 1.0 界面样稿</h1>
+  <div class="tabs" role="tablist" id="tabs">
+    <button class="tab" role="tab" data-v="home">首页</button>
+    <button class="tab" role="tab" data-v="devices">设备列表</button>
+    <button class="tab" role="tab" data-v="remote">远程工具条</button>
+    <button class="tab" role="tab" data-v="files">文件管理</button>
+    <button class="tab" role="tab" data-v="xfer">传输</button>
+    <button class="tab" role="tab" data-v="close">关窗提示</button>
+    <button class="tab" role="tab" data-v="term">终端</button>
+    <button class="tab" role="tab" data-v="settings">设置</button>
+  </div>
+  <div class="ctl">
+    <label><input type="checkbox" id="mk"> 标出新文案</label>
+    <div class="seg" id="th" role="group" aria-label="主题"><button data-t="auto" aria-pressed="true">系统</button><button data-t="light" aria-pressed="false">浅色</button><button data-t="dark" aria-pressed="false">深色</button></div>
+  </div>
+</div>
+
+<p class="note" id="note"></p>
+
+<div class="stage">
+
+<!-- 0 首页 -->
+<section class="view" id="v-home" hidden>
+ <div class="win">
+  <div class="titlebar"><span class="dots"><i></i><i></i><i></i></span><span class="t">PeerDesk</span></div>
+  <div class="main">
+   <nav class="side" aria-label="主导航">
+    <button class="nav" aria-current="true"><svg class="i"><use href="#home"/></svg><span data-new>首页</span></button>
+    <button class="nav"><svg class="i"><use href="#monitor"/></svg>设备</button>
+    <button class="nav"><svg class="i"><use href="#swap"/></svg><span data-new>传输</span><span class="badge acc" data-new>2</span></button>
+    <button class="nav"><svg class="i"><use href="#gear"/></svg>设置</button>
+    <div class="foot">
+     <div class="prefs">
+      <span class="lw"><button class="lang" aria-haspopup="menu" aria-expanded="false" data-lm="lm0" title="语言" aria-label="语言：简体中文" data-new><svg class="i s"><use href="#globe"/></svg><span class="lv">中文</span><svg class="i s dn"><use href="#down"/></svg></button>
+       <div class="menu pop lm" id="lm0" role="menu" aria-label="语言" hidden><button role="menuitemradio" aria-checked="false" data-l="跟随系统" data-s="自动">跟随系统</button><button role="menuitemradio" aria-checked="true" data-l="简体中文" data-s="中文">简体中文</button><button role="menuitemradio" aria-checked="false" data-l="English" data-s="English">English</button></div></span>
+      <div class="seg tseg" role="group" aria-label="外观" data-new><button data-t="auto" aria-pressed="true" title="跟随系统" aria-label="外观：跟随系统"><svg class="i s"><use href="#auto"/></svg></button><button data-t="light" aria-pressed="false" title="浅色" aria-label="外观：浅色"><svg class="i s"><use href="#sun"/></svg></button><button data-t="dark" aria-pressed="false" title="深色" aria-label="外观：深色"><svg class="i s"><use href="#moon"/></svg></button></div>
+     </div>
+     <a class="brand" href="https://peerdesk.example" target="_blank" rel="noopener" title="打开 PeerDesk 官网（在浏览器里）" data-new><svg class="lg" aria-hidden="true"><use href="#logo"/></svg><span><b>PeerDesk</b><small>1.0 · 官网</small></span><svg class="i s ext" aria-hidden="true"><use href="#ext"/></svg></a></div>
+   </nav>
+   <div class="content">
+    <div class="head"><h2>首页</h2><span class="spacer"></span><span class="amw"><button class="ib amb" aria-label="更多" title="更多" aria-haspopup="menu" aria-expanded="false" data-am="am0"><svg class="i"><use href="#more"/></svg></button>
+      <div class="menu pop am" id="am0" role="menu" aria-label="更多" hidden>
+       <button role="menuitem" class="chk" data-new><svg class="i s"><use href="#refresh"/></svg><span>检查更新</span><span class="k">1.0.0</span></button>
+       <button role="menuitem" data-new><svg class="i s"><use href="#ext"/></svg><span>官网</span><span class="k">在浏览器里打开</span></button>
+      </div></span></div>
+    <div class="hm">
+     <div class="top2">
+      <div class="card me" aria-labelledby="meh">
+       <div class="hhead"><h3 id="meh" data-new>这台电脑</h3><span class="badge ok"><span class="dot ok"></span>可被远程控制</span></div>
+       <span class="lbl">设备码</span>
+       <div class="kv"><span class="code" id="mycode">120 384 559</span><button class="ib" aria-label="复制设备码" title="复制设备码" data-copy="mycode"><svg class="i s"><use href="#copy"/></svg></button></div>
+       <span class="lbl">密码</span>
+       <div class="kv"><span class="pw mono" id="mypw" data-pw="k7Qm2x">••••••</span>
+        <button class="ib" aria-label="显示密码" title="显示密码" id="pweye" aria-pressed="false"><svg class="i s"><use href="#eye"/></svg></button>
+        <button class="ib" aria-label="复制密码" title="复制密码" data-copy="mypw"><svg class="i s"><use href="#copy"/></svg></button>
+        <button class="ib" aria-label="换一个密码" title="换一个密码（旧密码立即失效）" id="pwnew"><svg class="i s"><use href="#refresh"/></svg></button></div>
+       <p class="muted small" style="margin:10px 0 0" id="mehint">把设备码和密码告诉对方，对方就能连接这台电脑。密码重启后不变，点刷新才换。</p>
+      </div>
+      <div class="card" role="form" aria-labelledby="cxh">
+       <h3 id="cxh">连接远程电脑</h3>
+       <label class="lbl" for="cxcode">设备码或地址</label><span class="input big"><input id="cxcode" value="482 913 076" autocomplete="off" spellcheck="false"></span>
+       <label class="lbl" for="cxpw" style="margin-top:10px">密码</label><span class="input"><input id="cxpw" type="password" placeholder="对方信任这台电脑时可不填"></span>
+       <div class="cact">
+        <button class="btn primary" id="cxgo"><svg class="i s"><use href="#monitor"/></svg>远程控制</button>
+        <button class="btn"><svg class="i s"><use href="#term"/></svg>终端</button>
+        <button class="btn"><svg class="i s"><use href="#folder"/></svg>文件</button>
+       </div>
+      </div>
+     </div>
+     <div>
+      <div class="hhead hh2"><h3 data-new>最近连接</h3><span class="muted small" id="hcount"></span>
+       <label class="input hq"><svg class="i s"><use href="#search"/></svg><input type="search" id="hq" placeholder="搜索名字、设备码、IP" aria-label="搜索最近连接" data-new></label>
+       <div class="seg" id="hf" role="group" aria-label="按在线状态筛选"><button data-f="all" aria-pressed="true">全部</button><button data-f="on" aria-pressed="false" data-new>在线</button><button data-f="off" aria-pressed="false" data-new>不在线</button></div>
+       <span class="spacer" style="flex:1"></span><button class="btn ghost sm" data-new>清空</button></div>
+      <div class="hist" id="hist" role="list" aria-label="最近连接"></div>
+      <p class="muted small" style="margin:8px 2px 0">按最近一次连接排，同一台只出现一次，不限条数，列表自己滚动。试一下：点任一行的“远程控制”，它会移到最上面（昨天依次连了 A、B、C → C B A；今天连 B → B C A）；搜索和筛选不改顺序。</p>
+     </div>
+    </div>
+    <div class="statusbar"><span class="dot ok"></span>服务器已连接<span class="spacer"></span><span>空状态：“还没有连接记录 · 输入对方的设备码开始第一次连接”</span></div>
+   </div>
+  </div>
+ </div>
+</section>
+
+<!-- a 设备列表 -->
+<section class="view" id="v-devices" hidden>
+ <div class="win">
+  <div class="titlebar"><span class="dots"><i></i><i></i><i></i></span><span class="t">PeerDesk</span></div>
+  <div class="main">
+   <nav class="side" aria-label="主导航">
+    <button class="nav"><svg class="i"><use href="#home"/></svg><span data-new>首页</span></button>
+    <button class="nav" aria-current="true"><svg class="i"><use href="#monitor"/></svg>设备</button>
+    <button class="nav"><svg class="i"><use href="#swap"/></svg><span data-new>传输</span><span class="badge acc" data-new>2</span></button>
+    <button class="nav"><svg class="i"><use href="#gear"/></svg>设置</button>
+    <div class="foot">
+     <div class="prefs">
+      <span class="lw"><button class="lang" aria-haspopup="menu" aria-expanded="false" data-lm="lm1" title="语言" aria-label="语言：简体中文" data-new><svg class="i s"><use href="#globe"/></svg><span class="lv">中文</span><svg class="i s dn"><use href="#down"/></svg></button>
+       <div class="menu pop lm" id="lm1" role="menu" aria-label="语言" hidden><button role="menuitemradio" aria-checked="false" data-l="跟随系统" data-s="自动">跟随系统</button><button role="menuitemradio" aria-checked="true" data-l="简体中文" data-s="中文">简体中文</button><button role="menuitemradio" aria-checked="false" data-l="English" data-s="English">English</button></div></span>
+      <div class="seg tseg" role="group" aria-label="外观" data-new><button data-t="auto" aria-pressed="true" title="跟随系统" aria-label="外观：跟随系统"><svg class="i s"><use href="#auto"/></svg></button><button data-t="light" aria-pressed="false" title="浅色" aria-label="外观：浅色"><svg class="i s"><use href="#sun"/></svg></button><button data-t="dark" aria-pressed="false" title="深色" aria-label="外观：深色"><svg class="i s"><use href="#moon"/></svg></button></div>
+     </div>
+     <a class="brand" href="https://peerdesk.example" target="_blank" rel="noopener" title="打开 PeerDesk 官网（在浏览器里）" data-new><svg class="lg" aria-hidden="true"><use href="#logo"/></svg><span><b>PeerDesk</b><small>1.0 · 官网</small></span><svg class="i s ext" aria-hidden="true"><use href="#ext"/></svg></a></div>
+   </nav>
+   <div class="content">
+    <div class="head">
+     <h2>设备</h2><span class="muted small">5 台</span>
+     <label class="input"><svg class="i s"><use href="#search"/></svg><input type="search" id="q" placeholder="搜索设备名、分组、系统" aria-label="搜索设备" data-new></label>
+     <div class="seg" role="group" aria-label="过滤"><button aria-pressed="true" data-new>全部</button><button aria-pressed="false" data-new>在线</button></div>
+     <span class="spacer"></span>
+     <button class="btn primary"><svg class="i s"><use href="#plus"/></svg>连接</button>
+     <span class="amw"><button class="ib amb" aria-label="更多" title="更多" aria-haspopup="menu" aria-expanded="false" data-am="am1"><svg class="i"><use href="#more"/></svg></button>
+      <div class="menu pop am" id="am1" role="menu" aria-label="更多" hidden>
+       <button role="menuitem" class="chk" data-new><svg class="i s"><use href="#refresh"/></svg><span>检查更新</span><span class="k">1.0.0</span></button>
+       <button role="menuitem" data-new><svg class="i s"><use href="#ext"/></svg><span>官网</span><span class="k">在浏览器里打开</span></button>
+      </div></span>
+    </div>
+    <div class="group"><svg class="i s"><use href="#down"/></svg>收藏<span class="badge ok">2/2 在线</span></div>
+    <div class="row" style="position:relative">
+     <span class="dot ok" title="在线"></span><span class="ico"><svg class="i"><use href="#monitor"/></svg></span>
+     <div class="who"><b>Mac mini (Office)</b><span>macOS 15 · <span style="color:var(--ok-text)">在线</span> · <span class="mono">24 ms</span> <span class="badge">无显示器</span></span></div>
+     <div class="acts">
+      <button class="btn primary sm" data-new>远程控制</button>
+      <button class="btn sm opt"><svg class="i s"><use href="#term"/></svg>终端</button>
+      <button class="btn sm opt"><svg class="i s"><use href="#folder"/></svg>文件</button>
+      <button class="ib" aria-label="更多操作：Mac mini (Office)" id="more1"><svg class="i"><use href="#more"/></svg></button>
+     </div>
+     <div class="menu pop" style="right:16px;top:46px" id="menu1" role="menu" aria-label="更多：Mac mini (Office)">
+      <button><svg class="i s"><use href="#restart"/></svg><span data-new>重启…</span></button>
+      <button><svg class="i s"><use href="#power"/></svg><span data-new>关机…</span></button><hr>
+      <button>重命名</button><button>移到分组…</button><button>复制设备码</button><hr>
+      <button class="dg">删除此设备</button>
+     </div>
+    </div>
+    <div class="row">
+     <span class="dot ok" title="在线"></span><span class="ico"><svg class="i"><use href="#monitor"/></svg></span>
+     <div class="who"><b>Build Server</b><span>Ubuntu 24.04 · <span style="color:var(--ok-text)">在线</span> · <span class="mono">61 ms</span> <span class="badge acc">中继</span></span></div>
+     <div class="acts">
+      <button class="btn primary sm">远程控制</button>
+      <button class="btn sm opt"><svg class="i s"><use href="#term"/></svg>终端</button>
+      <button class="btn sm opt"><svg class="i s"><use href="#folder"/></svg>文件</button>
+      <button class="ib" aria-label="更多操作：Build Server"><svg class="i"><use href="#more"/></svg></button>
+     </div>
+    </div>
+    <div class="group"><svg class="i s"><use href="#down"/></svg>家里<span class="badge">1/3 在线</span></div>
+    <div class="row">
+     <span class="dot ok" title="在线"></span><span class="ico"><svg class="i"><use href="#monitor"/></svg></span>
+     <div class="who"><b>Windows Desktop (Home)</b><span>Windows 11 · <span style="color:var(--ok-text)">在线</span> · <span class="mono">38 ms</span></span></div>
+     <div class="acts"><button class="btn primary sm">远程控制</button><button class="btn sm opt"><svg class="i s"><use href="#term"/></svg>终端</button><button class="btn sm opt"><svg class="i s"><use href="#folder"/></svg>文件</button><button class="ib" aria-label="更多操作"><svg class="i"><use href="#more"/></svg></button></div>
+    </div>
+    <div class="row off">
+     <span class="dot off" title="离线"></span><span class="ico"><svg class="i"><use href="#monitor"/></svg></span>
+     <div class="who"><b>MacBook Air</b><span>macOS 14 · 离线 · <span data-new>最后在线 2 小时前</span></span></div>
+     <div class="acts"><button class="btn sm">查看原因</button><button class="btn sm opt" disabled><svg class="i s"><use href="#term"/></svg>终端</button><button class="btn sm opt" disabled><svg class="i s"><use href="#folder"/></svg>文件</button><button class="ib" aria-label="更多操作"><svg class="i"><use href="#more"/></svg></button></div>
+    </div>
+    <div class="row off">
+     <span class="dot unk" title="状态未知">?</span><span class="ico"><svg class="i"><use href="#monitor"/></svg></span>
+     <div class="who"><b>192.168.1.40</b><span>状态未知 · 直接输入的地址，无法查询在线状态</span></div>
+     <div class="acts"><button class="btn sm">远程控制</button><button class="btn sm opt"><svg class="i s"><use href="#term"/></svg>终端</button><button class="btn sm opt"><svg class="i s"><use href="#folder"/></svg>文件</button><button class="ib" aria-label="更多操作"><svg class="i"><use href="#more"/></svg></button></div>
+    </div>
+    <div class="statusbar" style="margin-top:200px"><span class="dot ok"></span>服务器已连接 · 在线状态 3/5<span class="spacer"></span><span>空状态、加载、搜索无结果见 pages/devices.md</span></div>
+   </div>
+  </div>
+ </div>
+</section>
+
+<!-- b 远程 -->
+<section class="view" id="v-remote" hidden>
+ <div class="win">
+  <div class="titlebar"><span class="dots"><i></i><i></i><i></i></span><span class="t">Mac mini (Office) · 远程控制</span>
+   <div class="seg" id="tbmode" role="group" aria-label="工具条状态"><button data-m="open" aria-pressed="true">展开</button><button data-m="closed" aria-pressed="false">收起</button></div>
+   <div class="seg" id="nmode" role="group" aria-label="网络提示"><button data-n="warn" aria-pressed="true">网络差</button><button data-n="lost" aria-pressed="false">断线</button><button data-n="back" aria-pressed="false">恢复</button><button data-n="none" aria-pressed="false">无</button></div>
+  </div>
+  <div class="remote" id="remote">
+   <div class="fake" aria-hidden="true" id="fake">
+    <div class="pane l"><b>Xcode — peerdesk-ios</b><br>▸ Sources<br>&nbsp; ▸ Session.swift<br>&nbsp; ▸ Transport.swift<br>▸ Tests<br><br>func send(_ frame: Frame) async throws {<br>&nbsp; try await link.write(frame.encoded)<br>}</div>
+    <div class="pane">$ claude --resume<br>● Reading Transport.swift<br>● Editing 3 files<br>✓ 41 tests passed<br>$ <span style="background:#C9D1D9;color:#0E1014">&nbsp;</span></div>
+   </div>
+   <button class="handle" id="handle" aria-label="展开工具条"><svg class="i s"><use href="#down"/></svg><span class="dot ok"></span></button>
+   <div class="tb" id="tb" role="toolbar" aria-label="远程工具条">
+    <span class="dot ok"></span><span class="nm">Mac mini (Office)</span><span class="badge ok mono" data-new>直连 · 12 ms</span>
+    <span class="sep"></span>
+    <button class="ib" aria-label="网络状况" title="网络状况" style="color:var(--warn)"><svg class="i"><use href="#wifi"/></svg></button>
+    <button class="ib" aria-label="画质" title="画质"><svg class="i"><use href="#sliders"/></svg></button>
+    <button class="ib" aria-label="全屏" title="全屏"><svg class="i"><use href="#full"/></svg></button>
+    <button class="ib" aria-label="剪贴板" title="剪贴板"><svg class="i"><use href="#clip"/></svg></button>
+    <span class="sep"></span>
+    <button class="ib" aria-label="终端" title="终端（独立窗口）"><svg class="i"><use href="#term"/></svg></button>
+    <button class="ib" aria-label="文件" title="文件（独立窗口）"><svg class="i"><use href="#folder"/></svg></button>
+    <button class="ib" aria-label="电源" title="电源" id="pwr"><svg class="i"><use href="#power"/></svg></button>
+    <span class="sep"></span>
+    <button class="ib" aria-label="收起工具条" title="收起工具条" id="collapse" data-new><svg class="i"><use href="#up"/></svg></button>
+    <button class="btn danger sm" style="margin-left:4px">断开</button>
+   </div>
+   <div class="nb" id="nb"></div>
+   <div class="menu pop tbmenu" id="pmenu" role="menu" aria-label="电源" hidden>
+    <button><svg class="i s"><use href="#restart"/></svg><span data-new>重启…</span></button>
+    <button><svg class="i s"><use href="#power"/></svg><span data-new>关机…</span></button><hr>
+    <button>发送 Ctrl+Alt+Del<span class="k">⌃⌥⌦</span></button><button>锁定屏幕</button>
+   </div>
+  </div>
+ </div>
+</section>
+
+<!-- c 文件 -->
+<section class="view" id="v-files" hidden>
+ <div class="win">
+  <div class="titlebar"><span class="dots"><i></i><i></i><i></i></span><span class="t">文件 · Mac mini (Office)</span><span class="badge ok mono">直连 · 12 ms</span></div>
+  <div class="fm">
+   <div class="tree" role="tree" aria-label="目录树">
+    <div class="cap">收藏夹</div>
+    <div class="n"><svg class="i s"><use href="#folder"/></svg>桌面</div>
+    <div class="n"><svg class="i s"><use href="#folder"/></svg>下载</div>
+    <div class="cap">这台电脑</div>
+    <div class="n"><svg class="i s"><use href="#right"/></svg><svg class="i s"><use href="#folder"/></svg>Documents</div>
+    <div class="cap">Mac mini (Office)</div>
+    <div class="n"><svg class="i s"><use href="#down"/></svg><svg class="i s"><use href="#folder"/></svg>ops</div>
+    <div class="n l1"><svg class="i s"><use href="#down"/></svg><svg class="i s"><use href="#folder"/></svg>Projects</div>
+    <div class="n l2 sel"><svg class="i s"><use href="#folder"/></svg>peerdesk</div>
+    <div class="n l2"><svg class="i s"><use href="#right"/></svg><svg class="i s"><use href="#folder"/></svg>agents</div>
+    <div class="n l1"><svg class="i s"><use href="#right"/></svg><svg class="i s"><use href="#folder"/></svg>Library</div>
+   </div>
+   <div style="min-width:0;position:relative">
+    <div class="fmtool">
+     <button class="ib" aria-label="后退"><svg class="i"><use href="#back"/></svg></button>
+     <button class="ib" aria-label="前进" disabled><svg class="i"><use href="#right"/></svg></button>
+     <button class="ib" aria-label="上一级"><svg class="i"><use href="#up"/></svg></button>
+     <button class="ib" aria-label="刷新"><svg class="i"><use href="#refresh"/></svg></button>
+     <div class="crumb">Mac mini (Office) › ops › Projects › <b>peerdesk</b></div>
+     <label class="input" style="height:32px;width:180px"><svg class="i s"><use href="#search"/></svg><input placeholder="搜索 peerdesk" aria-label="搜索当前目录"></label>
+    </div>
+    <div class="cmd">
+     <button class="btn ghost sm"><svg class="i s"><use href="#plus"/></svg><span data-new>新建文件夹</span></button>
+     <button class="btn ghost sm"><svg class="i s"><use href="#upload"/></svg><span data-new>上传</span></button>
+     <button class="btn ghost sm"><svg class="i s"><use href="#dl"/></svg><span data-new>下载</span></button>
+     <button class="btn ghost sm">重命名</button><button class="btn ghost sm">删除</button>
+    </div>
+    <div class="tbl"><table>
+     <thead><tr><th>名称</th><th>修改日期</th><th>类型</th><th class="r">大小</th></tr></thead>
+     <tbody>
+      <tr><td><svg class="i s"><use href="#folder"/></svg>crates</td><td>今天 09:12</td><td>文件夹</td><td class="r mono"></td></tr>
+      <tr><td><svg class="i s"><use href="#folder"/></svg>docs</td><td>昨天 18:40</td><td>文件夹</td><td class="r mono"></td></tr>
+      <tr class="sel"><td><svg class="i s"><use href="#file"/></svg>Cargo.toml</td><td>今天 08:55</td><td>TOML 文件</td><td class="r mono">3.1 KB</td></tr>
+      <tr class="sel"><td><svg class="i s"><use href="#file"/></svg>build-2026-12-05.log</td><td>12-05 23:10</td><td>日志</td><td class="r mono">48.6 MB</td></tr>
+      <tr><td><svg class="i s"><use href="#file"/></svg>CLAUDE.md</td><td>12-04 14:02</td><td>Markdown</td><td class="r mono">11.9 KB</td></tr>
+      <tr><td><svg class="i s"><use href="#file"/></svg>release-1.0-rc2.dmg</td><td>12-03 20:31</td><td>磁盘映像</td><td class="r mono">212 MB</td></tr>
+      <tr><td><svg class="i s"><use href="#file"/></svg>README.md</td><td>11-30 10:18</td><td>Markdown</td><td class="r mono">6.4 KB</td></tr>
+     </tbody></table>
+    </div>
+     <div class="menu pop" style="left:120px;top:196px" role="menu" aria-label="右键菜单">
+      <button>打开<span class="k">Enter</span></button>
+      <button class="hl"><svg class="i s"><use href="#dl"/></svg><span data-new>下载到…</span></button><hr>
+      <button>复制<span class="k">Ctrl+C</span></button><button>剪切<span class="k">Ctrl+X</span></button><button disabled>粘贴<span class="k">Ctrl+V</span></button>
+      <button>重命名<span class="k">F2</span></button><button>复制路径</button><hr>
+      <button class="dg">移到回收站<span class="k">Del</span></button>
+     </div>
+    <div class="drawer" style="margin-top:150px"><span class="muted">7 项，已选 2 项 · 48.6 MB</span><span class="spacer"></span><button class="btn ghost sm" id="godx" data-new><svg class="i s"><use href="#swap"/></svg>传输 2 个进行中</button></div>
+   </div>
+  </div>
+ </div>
+</section>
+
+<!-- d 传输 -->
+<section class="view" id="v-xfer" hidden>
+ <div class="win" style="max-width:640px;margin:0 auto">
+  <div class="titlebar"><span class="dots"><i></i><i></i><i></i></span><span class="t" data-new>传输</span></div>
+  <div class="xhead"><h2 data-new>正在把 3 个文件粘贴到 Mac mini (Office)</h2><span class="spacer"></span>
+   <button class="btn sm" data-new>全部取消</button><button class="btn ghost sm" data-new>清除已完成</button></div>
+  <div class="banner warn" style="border-radius:0"><svg class="i s"><use href="#alert"/></svg>已限速以保证画面流畅（视频优先）<button>设置</button></div>
+  <div class="xfer"><svg class="i ic"><use href="#upload"/></svg><div class="nm">release-1.0-rc2.dmg</div><div class="sp mono">38.2 MB/s<br>剩 00:42</div><button class="ib" aria-label="取消传输：release-1.0-rc2.dmg" title="取消传输"><svg class="i"><use href="#x"/></svg></button>
+   <div class="sub">→ ops/Projects/peerdesk · 1.2 GB / 3.4 GB · 36%</div><div class="bar6"><i style="width:36%"></i></div></div>
+  <div class="xfer"><svg class="i ic"><use href="#upload"/></svg><div class="nm">node_modules（12,408 个文件）</div><div class="sp mono">9.4 MB/s<br>剩 03:15</div><button class="ib" aria-label="取消传输" title="取消传输"><svg class="i"><use href="#x"/></svg></button>
+   <div class="sub">→ ops/Projects/peerdesk · 1.4 GB / 2.9 GB · 48%</div><div class="bar6"><i style="width:48%"></i></div></div>
+  <div class="xfer"><svg class="i ic"><use href="#dl"/></svg><div class="nm">build-2026-12-05.log</div><div class="sp" style="color:var(--warn-text)" data-new>等待连接恢复<br>将自动续传</div><button class="ib" aria-label="取消传输" title="取消传输"><svg class="i"><use href="#x"/></svg></button>
+   <div class="sub">← ops/Projects/peerdesk · 21 MB / 48.6 MB · 43%</div><div class="bar6 w"><i style="width:43%"></i></div></div>
+  <div class="xfer"><svg class="i ic" style="color:var(--ok)"><use href="#check"/></svg><div class="nm">Cargo.toml</div><div class="sp">完成 · <a href="#" style="color:var(--accent-text)">打开所在文件夹</a></div><span></span>
+   <div class="sub">→ ops/Projects/peerdesk · 3.1 KB</div><div class="bar6 ok"><i style="width:100%"></i></div></div>
+  <div class="xfer"><svg class="i ic" style="color:var(--danger)"><use href="#alert"/></svg><div class="nm">backup-2026.tar</div><div class="sp"><button class="btn sm">重试</button></div><span></span>
+   <div class="sub" style="color:var(--danger-text);white-space:normal" data-new>失败：对方 D: 盘剩余 120 MB，需要 3.4 GB。清理空间后重试。</div><div class="bar6 d"><i style="width:22%"></i></div></div>
+  <div class="statusbar" style="margin-top:0"><span class="mono">合计 47.6 MB/s · 剩余 03:15</span><span class="spacer"></span><span>文件管理的传输抽屉显示同一份列表</span></div>
+ </div>
+</section>
+
+<!-- e 关窗提示 + 电源确认 -->
+<section class="view" id="v-close" hidden>
+ <div class="dlgs">
+  <div class="scrim"><div class="dlg" role="alertdialog" aria-labelledby="c1t" aria-describedby="c1b">
+   <h3 id="c1t" data-new>还有 2 个文件正在传输</h3>
+   <p id="c1b" data-new>继续在后台传吗？关闭窗口后传输会在后台继续，完成时通知你。</p>
+   <div class="bar6" style="margin-bottom:6px"><i style="width:42%"></i></div>
+   <p class="cap mono" style="margin-bottom:16px">release-1.0-rc2.dmg 36% · node_modules 48%</p>
+   <div class="bt"><button class="btn ghost dg sm" data-new>结束传输并关闭</button><button class="btn sm">取消</button><button class="btn primary" autofocus data-new>继续在后台传</button></div>
+  </div></div>
+  <div class="scrim"><div class="dlg" role="alertdialog" aria-labelledby="c2t">
+   <h3 id="c2t" data-new>重启 Mac mini (Office)？</h3>
+   <p data-new>对方电脑会重启，远程连接会断开。重启后会自动恢复无人值守访问，设备重新上线时提示你。</p>
+   <div class="bt"><button class="btn" autofocus>取消</button><button class="btn danger" data-new>重启 Mac mini (Office)</button></div>
+  </div></div>
+  <div class="scrim"><div class="dlg" role="alertdialog" aria-labelledby="c3t">
+   <h3 id="c3t" data-new>关闭 Build Server？</h3>
+   <p data-new>关机后无法远程开机，需要有人在现场按电源键，或对方支持网络唤醒。</p>
+   <div class="bt"><button class="btn" autofocus>取消</button><button class="btn danger" data-new>关闭 Build Server</button></div>
+  </div></div>
+  <div class="scrim" style="align-content:center"><div class="dlg">
+   <h3 data-new>正在等待 Mac mini (Office) 重新上线…</h3>
+   <p>已等待 00:34。通常 1–3 分钟。上线后自动重新连接。</p>
+   <div class="bar6" style="margin-bottom:16px"><i style="width:35%;opacity:.7"></i></div>
+   <div class="bt"><button class="btn">取消等待</button></div>
+  </div></div>
+ </div>
+</section>
+
+<!-- f 终端 -->
+<section class="view" id="v-term" hidden>
+ <div class="win">
+  <div class="titlebar"><span class="dots"><i></i><i></i><i></i></span><span class="t">终端 · Build Server</span><span class="badge acc mono">中继 · 61 ms</span></div>
+  <div class="tabsrow" role="tablist">
+   <div class="tt" role="tab" aria-selected="true"><span class="dot ok"></span>zsh · build<span class="ib" style="width:22px;height:22px"><svg class="i s"><use href="#x"/></svg></span></div>
+   <div class="tt" role="tab" aria-selected="false"><span class="dot ok"></span>claude · peerdesk<span class="ib" style="width:22px;height:22px"><svg class="i s"><use href="#x"/></svg></span></div>
+   <div class="tt" role="tab" aria-selected="false"><span class="dot warn"></span>htop<span class="ib" style="width:22px;height:22px"><svg class="i s"><use href="#x"/></svg></span></div>
+   <button class="ib" aria-label="新建标签" title="新建标签" data-new style="margin-bottom:2px"><svg class="i"><use href="#plus"/></svg></button>
+  </div>
+  <div class="banner danger" style="border-radius:0" data-new><svg class="i s"><use href="#alert"/></svg>终端连接中断，正在重连（第 2/5 次）。会话仍在对方电脑上运行，输入暂停。<button>取消</button></div>
+  <div class="term" tabindex="0" aria-label="终端输出示例"><span class="p">ops@build</span>:<span class="b">~/peerdesk</span>$ cargo test --no-fail-fast -p peerdesk-client
+<span class="d">   Compiling peerdesk-client v1.0.0 (/home/ops/peerdesk/crates/client)</span>
+<span class="c">    Finished</span> test [optimized] target(s) in 41.3s
+<span class="d">     Running</span> unittests src/lib.rs
+running 612 tests
+test gui::theme::contrast_pairs_meet_aa ... <span class="p">ok</span>
+test transport::nack::resend_within_budget ... <span class="p">ok</span>
+test files::cancel_releases_part_file ... <span class="r">FAILED</span>
+<span class="y">warning</span>: 1 test slower than 5s
+test result: <span class="r">FAILED</span>. 611 passed; 1 failed
+<span class="p">ops@build</span>:<span class="b">~/peerdesk</span>$ <span class="sel">git log --oneline -3</span>
+<span class="y">a41c9d2</span> fix: 取消传输后清理 .part
+<span class="y">7be03f1</span> feat: 终端独立连接
+<span class="p">ops@build</span>:<span class="b">~/peerdesk</span>$ <span class="cur"></span></div>
+  <div class="statusbar" style="margin-top:0"><span>ops@build</span><span>UTF-8</span><span class="spacer"></span><span>会话保留 3 个</span></div>
+ </div>
+</section>
+
+<!-- g 设置 -->
+<section class="view" id="v-settings" hidden>
+ <div class="win">
+  <div class="titlebar"><span class="dots"><i></i><i></i><i></i></span><span class="t">设置</span></div>
+  <div class="set">
+   <div class="sn">
+    <button class="nav" aria-current="true">通用</button><button class="nav">这台电脑</button><button class="nav"><span data-new>传输和文件</span></button><button class="nav"><span data-new>终端</span></button><button class="nav">网络</button><button class="nav">账户和订阅</button><button class="nav">关于</button>
+   </div>
+   <div class="body">
+    <h3>通用</h3>
+    <div class="srow"><div>语言<small>跟随系统时，中文系统显示中文，其他显示英文</small></div><div class="seg"><button aria-pressed="false">跟随系统</button><button aria-pressed="true">中文</button><button aria-pressed="false">English</button></div></div>
+    <div class="srow"><div>外观</div><div class="seg"><button aria-pressed="true">跟随系统</button><button aria-pressed="false">浅色</button><button aria-pressed="false">深色</button></div></div>
+    <div class="srow"><div>开机启动，崩溃后自动重启<small>从托盘退出会真正退出，不会被重启</small></div><button class="sw" role="switch" aria-checked="true" aria-label="开机启动"></button></div>
+    <h3>这台电脑</h3>
+    <div class="srow"><div>设备码<small>别人用它连接这台电脑</small></div><div class="code">482 913 075</div><button class="btn sm">复制</button></div>
+    <div class="srow"><div>允许被控制<small>关闭后别人无法连接，已有连接会断开</small></div><button class="sw" role="switch" aria-checked="true" aria-label="允许被控制"></button></div>
+    <div class="srow"><div>屏幕录制<small>没有它，对方只能看到黑屏</small></div><span class="badge ok"><svg class="i s"><use href="#check"/></svg>已授权</span></div>
+    <div class="srow"><div>辅助功能<small>没有它，对方无法用键盘鼠标控制。在“系统设置 › 隐私与安全性”里打开</small></div><span class="badge warn"><svg class="i s"><use href="#alert"/></svg>缺失</span><button class="btn sm">去授权</button></div>
+    <h3 data-new>传输和文件</h3>
+    <div class="srow"><div data-new>传输时让路给画面<small data-new>文件传输自动限速，保证画面和输入流畅</small></div><button class="sw" role="switch" aria-checked="true" aria-label="传输让路"></button></div>
+    <div class="srow"><div data-new>关闭窗口时有文件在传<small data-new>默认询问，也可以固定为后台继续</small></div><div class="seg"><button aria-pressed="true" data-new>询问</button><button aria-pressed="false" data-new>后台继续</button></div></div>
+    <div class="srow"><div>接收目录<small class="mono">~/Downloads/PeerDesk</small></div><button class="btn sm">更改…</button></div>
+   </div>
+  </div>
+ </div>
+</section>
+
+</div>
+
+<script>
+(function(){
+  var NOTES={
+    home:"<b>首页。</b>右上角“更多”里有检查更新和官网；左下角：语言、外观（跟随系统 / 浅色 / 深色），下面 logo 点了去官网（账户在设置里）。左上这台电脑的设备码和密码（复制、显示、换密码），右上连接别的电脑，下面最近连接（只有历史记录，按最近一次连接时间排，同一台只出现一次，不限条数，可滚动、搜索名字/设备码/IP、按在线筛选）。设备管理在“设备”页。",
+    devices:"<b>设备列表。</b>状态点永远配文字；在线行主按钮“远程控制”，离线行变“查看原因”，终端和文件在离线时禁用。点任一行的“…”看更多菜单（含重启、关机）。",
+    remote:"<b>远程工具条。</b>可切换展开 / 收起、网络差 / 断线 / 恢复。终端和文件各开独立窗口，电源菜单里有重启、关机（确认框见“关窗提示”页）。",
+    files:"<b>文件管理。</b>左树右表，右键菜单，底部传输抽屉与传输窗口是同一份列表。",
+    xfer:"<b>传输窗口。</b>粘贴文件时弹出；多任务、速度、剩余时间、取消；失败给原因和办法；限速提示。",
+    close:"<b>确认类对话框。</b>左上：关窗口时文件还在传；其余：重启、关机确认和等待重新上线。默认焦点在安全按钮。",
+    term:"<b>终端。</b>标签页、会话保持、断线横幅；终端配色与深浅主题各一套，已按对比度调整。",
+    settings:"<b>设置。</b>二级导航，变更即时生效；权限缺失时给原因和“去授权”。"
+  };
+  function show(v){
+    document.querySelectorAll('.view').forEach(function(s){s.hidden=s.id!=='v-'+v});
+    document.querySelectorAll('.tab').forEach(function(t){t.setAttribute('aria-selected',t.dataset.v===v)});
+    document.getElementById('note').innerHTML=NOTES[v];
+    try{history.replaceState(null,'','#'+v)}catch(e){}
+  }
+  document.getElementById('tabs').addEventListener('click',function(e){var b=e.target.closest('.tab');if(b)show(b.dataset.v)});
+  var h=(location.hash||'#home').slice(1); show(NOTES[h]?h:'home');
+
+  /* 首页：最近连接按最近一次连接排，同一台只出现一次 */
+  var H=[
+    {n:'Mac mini (Office)',d:'设备码 482 913 076',os:'macOS 15',on:'ok',t:'昨天 21:40'},
+    {n:'Build Server',d:'设备码 735 204 118',os:'Ubuntu 24.04',on:'ok',t:'昨天 18:02'},
+    {n:'MacBook Air',d:'设备码 610 552 937',os:'macOS 14',on:'off',t:'昨天 09:15'},
+    {n:'192.168.1.40',d:'IP 地址',os:'',on:'unk',t:'12 月 2 日'},
+    {n:'GPU Box',d:'设备码 903 118 442',os:'Windows 11',on:'ok',t:'12 月 1 日'},
+    {n:'Studio iMac',d:'设备码 215 667 380',os:'macOS 15',on:'off',t:'11 月 30 日'},
+    {n:'NAS',d:'设备码 377 020 951',os:'Debian 12',on:'ok',t:'11 月 28 日'},
+    {n:'Dad\'s PC',d:'设备码 548 301 776',os:'Windows 10',on:'off',t:'11 月 25 日'},
+    {n:'10.0.0.12',d:'IP 地址',os:'',on:'unk',t:'11 月 20 日'},
+    {n:'Agent Runner',d:'设备码 829 004 315',os:'Ubuntu 22.04',on:'ok',t:'11 月 18 日'},
+    {n:'Test Laptop',d:'设备码 166 942 803',os:'Windows 11',on:'off',t:'11 月 11 日'},
+    {n:'Mac Studio',d:'设备码 702 558 160',os:'macOS 15',on:'ok',t:'11 月 3 日'}];
+  var hf='all';
+  function drawH(moved){
+    var el=document.getElementById('hist'),q=document.getElementById('hq').value.trim().toLowerCase().replace(/\s+/g,''); el.innerHTML='';
+    var shown=0;
+    H.forEach(function(r,i){
+      if(hf==='on'&&r.on!=='ok')return; if(hf==='off'&&r.on==='ok')return;
+      if(q&&(r.n+r.d).toLowerCase().replace(/\s+/g,'').indexOf(q)<0)return;
+      shown++;
+      var row=document.createElement('div'); row.className='row'+(r.on==='off'?' off':'')+(i===0&&moved?' moved':''); row.setAttribute('role','listitem');
+      var dot=r.on==='ok'?'<span class="dot ok" title="在线"></span>':r.on==='off'?'<span class="dot off" title="离线"></span>':'<span class="dot unk" title="状态未知">?</span>';
+      var st=r.on==='ok'?'<span style="color:var(--ok-text)">在线</span>':r.on==='off'?'离线':'状态未知';
+      row.innerHTML=dot+'<span class="ico"><svg class="i"><use href="#monitor"/></svg></span><div class="who"><b>'+r.n+'</b><span>'+r.d+(r.os?' · '+r.os:'')+' · '+st+'</span></div><span class="when">'+r.t+'</span>'+
+        '<div class="acts"><button class="btn sm'+(r.on==='off'?'':' primary')+'" data-i="'+i+'">'+(r.on==='off'?'查看原因':'远程控制')+'</button>'+
+        '<button class="btn sm opt"'+(r.on==='off'?' disabled':'')+'><svg class="i s"><use href="#term"/></svg>终端</button>'+
+        '<button class="btn sm opt"'+(r.on==='off'?' disabled':'')+'><svg class="i s"><use href="#folder"/></svg>文件</button>'+
+        '<button class="ib" aria-label="从最近连接中删除：'+r.n+'" title="从最近连接中删除"><svg class="i s"><use href="#x"/></svg></button></div>';
+      el.appendChild(row);
+    });
+    if(!shown){el.innerHTML='<div class="none">没有符合条件的记录 · <button class="btn ghost sm" id="hclr">清除搜索和筛选</button></div>';}
+    document.getElementById('hcount').textContent=(shown===H.length?H.length+' 台':shown+' / '+H.length+' 台');
+    if(moved)el.scrollTop=0;
+  }
+  document.getElementById('hq').addEventListener('input',function(){drawH(false)});
+  document.getElementById('hf').addEventListener('click',function(e){var b=e.target.closest('button');if(!b)return;hf=b.dataset.f;
+    this.querySelectorAll('button').forEach(function(x){x.setAttribute('aria-pressed',x===b)});drawH(false)});
+  document.getElementById('hist').addEventListener('click',function(e){
+    if(e.target.closest('#hclr')){document.getElementById('hq').value='';hf='all';document.querySelectorAll('#hf button').forEach(function(x){x.setAttribute('aria-pressed',x.dataset.f==='all')});drawH(false);return;}
+    var b=e.target.closest('button[data-i]'); if(!b||b.textContent==='查看原因')return;
+    var r=H.splice(+b.dataset.i,1)[0]; r.t='刚刚'; H.unshift(r); drawH(true);
+  });
+  drawH(false);
+  document.getElementById('godx').addEventListener('click',function(){show('xfer')});
+
+  /* 主题 */
+  function theme(t){
+    var r=document.documentElement; if(t==='auto')r.removeAttribute('data-theme'); else r.setAttribute('data-theme',t);
+    document.querySelectorAll('#th button,.tseg button').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.t===t)});
+    try{localStorage.setItem('pd-theme',t)}catch(e){}
+  }
+  document.getElementById('th').addEventListener('click',function(e){var b=e.target.closest('button');if(b)theme(b.dataset.t)});
+  try{var s=localStorage.getItem('pd-theme'); if(s)theme(s)}catch(e){}
+
+
+  /* 右上角“更多”：检查更新、官网 */
+  document.addEventListener('click',function(e){
+    var b=e.target.closest('.amb');
+    document.querySelectorAll('.am').forEach(function(m){ if(!b||m.id!==b.dataset.am){m.hidden=true;var o=document.querySelector('[data-am="'+m.id+'"]');if(o)o.setAttribute('aria-expanded','false');}});
+    if(b){var m=document.getElementById(b.dataset.am);m.hidden=!m.hidden;b.setAttribute('aria-expanded',!m.hidden);return;}
+    var c=e.target.closest('.am .chk');
+    if(c){var k=c.querySelector('.k');k.textContent='正在检查…';setTimeout(function(){k.textContent='已是最新版本 1.0.0'},700);c.closest('.am').hidden=false;}
+  });
+  document.addEventListener('keydown',function(e){if(e.key==='Escape')document.querySelectorAll('.am').forEach(function(m){m.hidden=true})});
+
+  /* 左下角：语言、外观（和顶部的主题切换同步） */
+  document.addEventListener('click',function(e){
+    var b=e.target.closest('.lang'); var it=e.target.closest('.lm button');
+    document.querySelectorAll('.lm').forEach(function(m){ if(!b||m.id!==b.dataset.lm){m.hidden=true;} });
+    if(b){var m=document.getElementById(b.dataset.lm);m.hidden=!m.hidden;b.setAttribute('aria-expanded',!m.hidden);return;}
+    if(it){var v=it.dataset.l;document.querySelectorAll('.lv').forEach(function(x){x.textContent=it.dataset.s});
+      document.querySelectorAll('.lm button').forEach(function(x){x.setAttribute('aria-checked',x.dataset.l===v)});it.closest('.lm').hidden=true;return;}
+    var t=e.target.closest('.tseg button'); if(t){theme(t.dataset.t);}
+  });
+  document.getElementById('mk').addEventListener('change',function(e){
+    document.body.classList.toggle('mark-new',e.target.checked)});
+
+  /* 工具条 */
+  var remote=document.getElementById('remote');
+  function setTb(m){remote.classList.toggle('collapsed',m==='closed');
+    document.querySelectorAll('#tbmode button').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.m===m)})}
+  document.getElementById('tbmode').addEventListener('click',function(e){var b=e.target.closest('button');if(b)setTb(b.dataset.m)});
+  document.getElementById('collapse').addEventListener('click',function(){setTb('closed')});
+  document.getElementById('handle').addEventListener('click',function(){setTb('open')});
+  document.getElementById('pwr').addEventListener('click',function(){var m=document.getElementById('pmenu');m.hidden=!m.hidden});
+  var NB={
+    warn:'<div class="banner warn"><svg class="i s"><use href="#wifi"/></svg><span data-new>网络较差：丢包 8%，原因：本机到路由器（Wi-Fi）</span><button data-new>查看建议</button></div>',
+    lost:'<div class="banner danger"><svg class="i s"><use href="#alert"/></svg><span data-new>连接中断，正在重连（第 2/5 次）</span><button>取消</button></div>',
+    back:'<div class="banner ok"><svg class="i s"><use href="#check"/></svg><span data-new>已恢复</span></div>',
+    none:''};
+  function setN(n){document.getElementById('nb').innerHTML=NB[n];
+    document.getElementById('fake').style.opacity=n==='lost'?'.5':'1';
+    document.querySelectorAll('#nmode button').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.n===n)})}
+  document.getElementById('nmode').addEventListener('click',function(e){var b=e.target.closest('button');if(b)setN(b.dataset.n)});
+  setN('warn');
+  document.addEventListener('click',function(e){var s=e.target.closest('.sw');if(s)s.setAttribute('aria-checked',s.getAttribute('aria-checked')!=='true');
+    var g=e.target.closest('.seg button');if(g&&!g.closest('#th,#tbmode,#nmode,#hf,.tseg')){g.parentNode.querySelectorAll('button').forEach(function(b){b.setAttribute('aria-pressed',b===g)})}});
+})();
+</script>
+</body>
+</html>

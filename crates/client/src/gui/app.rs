@@ -82,6 +82,10 @@ const STATUS_FADE: Duration = Duration::from_secs(6);
 /// 启动时打开哪一页（home、devices、settings、permissions），截图用。
 const PAGE_ENV: &str = "PEERDESK_GUI_PAGE";
 /// 启动时设备列表看哪一栏（recent、favorites、groups、network），截图用。
+/// 截图台：`PEERDESK_GUI_PRESENCE_DEMO=1` 不连服务器，把最近连接里的设备摆成在线、在线、离线轮着来。
+const PRESENCE_DEMO_ENV: &str = "PEERDESK_GUI_PRESENCE_DEMO";
+/// 截图台：`PEERDESK_GUI_CODE_DEMO=482913076` 让“这台电脑”卡片显示这个设备码。
+const CODE_DEMO_ENV: &str = "PEERDESK_GUI_CODE_DEMO";
 const TAB_ENV: &str = "PEERDESK_GUI_TAB";
 /// 启动就打开终端窗口、看某个状态（live、reconnecting、refused、exited、picker），截图用；
 /// 终端里显示 `PEERDESK_GUI_TERM_DATA` 指向的录制字节（`crates/term/tests/data/*.raw`）。
@@ -304,6 +308,8 @@ struct App {
     lang_choice: LangChoice,
     /// 内容区的高度（首页让最近连接的列表占满剩下的高度）。
     panel_height: f32,
+    /// 截图台：设备的在线状态不连服务器，直接摆（见 [`PRESENCE_DEMO_ENV`]）。
+    presence_demo: bool,
 }
 
 /// 用户手动关闭被控后留下的标记文件。
@@ -720,7 +726,6 @@ impl App {
         let enter = |r: &egui::Response, ui: &egui::Ui| {
             r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
         };
-        let ready = !self.form.addr.trim().is_empty();
         let (mut remote, mut terminal, mut files) = (false, false, false);
         Self::card(ui, p, HOME_CARD_HEIGHT, |ui| {
             ui.label(text(s.home_connect_title, font::SUBTITLE, Weight::Semibold));
@@ -730,6 +735,13 @@ impl App {
             remote |= enter(&r, ui);
             if r.changed() {
                 self.form_error = None;
+            }
+            // 填错了（空的、不是设备码）：错误就写在输入框下面，不弹窗
+            if let Some(e) = &self.form_error {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::WARNING).color(p.problem.solid));
+                    ui.add(egui::Label::new(RichText::new(e).color(p.problem.text)).wrap());
+                });
             }
             // 填好设备码离开输入框时，按三位一组的样子显示
             if r.lost_focus() {
@@ -777,20 +789,23 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S8;
                 let label = format!("{}  {}", icon::DESKTOP, s.remote_control);
-                remote |= primary_button(ui, p, &label, ControlSize::Large, ready).clicked();
+                remote |= primary_button(ui, p, &label, ControlSize::Large, true).clicked();
                 let label = format!("{}  {}", icon::TERMINAL_WINDOW, s.row_terminal);
-                terminal = secondary_button(ui, p, &label, ControlSize::Large, ready)
+                terminal = secondary_button(ui, p, &label, ControlSize::Large, true)
                     .on_hover_text(s.terminal_after_connect)
                     .clicked();
                 let label = format!("{}  {}", icon::FOLDER, s.row_files);
-                files = secondary_button(ui, p, &label, ControlSize::Large, ready)
+                files = secondary_button(ui, p, &label, ControlSize::Large, true)
                     .on_hover_text(s.files_after_connect)
                     .clicked();
             });
             ui.add_space(space::S6);
             self.connect_feedback(ui, p);
         });
-        if !ready {
+        // 没填就点：错误写在输入框下面，光标放回输入框（按钮一直是能点的，不做“灰色提交”）
+        if (remote || terminal || files) && self.form.addr.trim().is_empty() {
+            self.form_error = Some(s.err_need_target.to_owned());
+            self.focus_addr = true;
             return;
         }
         for (clicked, intent) in [(terminal, Intent::Terminal), (files, Intent::Files)] {
@@ -937,8 +952,8 @@ impl App {
             }
             history::Content::List => {
                 // 列表占满页面剩下的高度（至少放得下几行），自己滚动；卡片和标题行不动
-                let used = ui.min_rect().height();
-                let height = (self.panel_height - used - space::S12).max(LIST_MIN_HEIGHT);
+                let used = ui.cursor().top() - ui.min_rect().top();
+                let height = (self.panel_height - used - 2.0 * size::LINE).max(LIST_MIN_HEIGHT);
                 let wide = ui.available_width() >= HISTORY_WIDE;
                 Self::list_frame(ui, p, |ui| {
                     egui::ScrollArea::vertical()
@@ -1121,7 +1136,9 @@ impl App {
             focus_addr,
             focus_password: false,
             server: ServerSettings::load(&data_dir),
-            device_code: None,
+            device_code: std::env::var(CODE_DEMO_ENV)
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
             register_failed: false,
             net: None,
             os,
@@ -1185,6 +1202,7 @@ impl App {
             update_rx: None,
             lang_choice: LangChoice::of(saved_lang(&default_data_dir())),
             panel_height: 600.0,
+            presence_demo: std::env::var_os(PRESENCE_DEMO_ENV).is_some(),
         }
     }
 
@@ -1439,6 +1457,15 @@ impl App {
             }
             self.presence.set_watched(&wanted);
             self.watched = wanted;
+        }
+        if self.presence_demo {
+            let states: Vec<_> = self
+                .watched
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (*id, i % 3 != 2))
+                .collect();
+            self.presence.demo(&states);
         }
         let events = self
             .watcher
@@ -1739,11 +1766,8 @@ impl App {
     /// 连接表单下面那一行：连接进度、没连上的原因（都在原地说，不弹窗）。
     fn connect_feedback(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        if let Some(e) = &self.form_error {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(icon::WARNING).color(p.problem.solid));
-                ui.add(egui::Label::new(RichText::new(e).color(p.problem.text)).wrap());
-            });
+        // 表单的错误写在输入框下面（见 connect_card），这里不重复
+        if self.form_error.is_some() {
             return;
         }
         // 最近发起的那一次连接
@@ -3102,6 +3126,13 @@ impl eframe::App for App {
             self.start_hosting();
         }
         self.poll_host();
+        // 截图台：设备码固定显示（被控端启动时会清掉它）
+        if let Some(code) = std::env::var(CODE_DEMO_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+        {
+            self.device_code = Some(code);
+        }
         self.poll_presence(ctx);
         self.poll_update(ctx);
 

@@ -179,6 +179,17 @@ impl Board {
         self.state.retain(|id, _| self.watched.contains(id));
     }
 
+    /// 截图台（`PEERDESK_GUI_PRESENCE_DEMO`）：不连服务器，直接把这些设备摆成在线或离线。
+    /// 只有关注着的设备才有状态；订阅当作已经连上。
+    pub fn demo(&mut self, states: &[(DeviceId, bool)]) {
+        self.feed = Feed::Live;
+        for (id, online) in states {
+            if self.watched.contains(id) {
+                self.state.insert(*id, *online);
+            }
+        }
+    }
+
     /// 订阅发来了事件。返回要存进设备簿的“最后在线”（设备，时间）。
     pub fn apply(&mut self, event: WatchEvent, now: u64) -> Vec<(DeviceId, u64)> {
         let mut seen = Vec::new();
@@ -324,6 +335,18 @@ mod tests {
         assert_eq!(Presence::Offline { last_seen: 0 }.text(5, &ZH), "离线");
         assert_eq!(board.status(&a).signal(), Signal::Direct);
         assert_eq!(board.status(&b).signal(), Signal::Idle);
+    }
+
+    /// 截图台：只摆关注着的设备，其余不动。
+    #[test]
+    fn the_screenshot_demo_sets_watched_devices_only() {
+        let a = device("123456789", Some(A), 0);
+        let b = device("987654321", Some(B), 400);
+        let mut board = Board::new();
+        board.set_watched(&[A]);
+        board.demo(&[(A, true), (B, false)]);
+        assert_eq!(board.status(&a), Presence::Online);
+        assert_eq!(board.status(&b), Presence::Unknown(Why::TooMany));
     }
 
     #[test]
