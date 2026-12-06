@@ -76,6 +76,8 @@ pub struct PowerSetup {
     returns: bool,
     notice: Option<Notice>,
     delay: Duration,
+    /// 执行器返回成功后多久之内不接新的请求。
+    hold: Duration,
     /// 有一个已接受的请求在等待或执行。同一个设置的所有会话共用。
     busy: Arc<AtomicBool>,
 }
@@ -101,6 +103,7 @@ impl PowerSetup {
             returns,
             notice: None,
             delay: EXEC_DELAY,
+            hold: BUSY_HOLD,
             busy: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -116,6 +119,13 @@ impl PowerSetup {
     #[must_use]
     pub const fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    /// 改“成功之后不接新请求”的时间（测试用）。
+    #[must_use]
+    pub const fn with_hold(mut self, hold: Duration) -> Self {
+        self.hold = hold;
         self
     }
 
@@ -225,7 +235,7 @@ async fn run_later(setup: PowerSetup, action: PowerAction, peer: String, mut sen
             crate::note!(info, "被控：电源操作（{action:?}）已交给系统");
             let _ = send.finish();
             // 机器应当马上就关了；万一没关，过一阵可以再接请求
-            tokio::time::sleep(BUSY_HOLD).await;
+            tokio::time::sleep(setup.hold).await;
             setup.busy.store(false, Ordering::Release);
         }
         Some(reason) => {

@@ -10,21 +10,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use peerdesk_core::crypto::Policy;
-use peerdesk_core::proto::{Caps, PowerAction, PowerOutcome};
+use peerdesk_core::proto::{Caps, Control, PowerAction, PowerOutcome};
 use peerdesk_core::session::SessionConfig;
 use peerdesk_net::controller::{self, ControllerOptions, LinkHook};
 use peerdesk_net::demo::{CountSink, DemoDesktop};
 use peerdesk_net::host::{self, HostOptions, InputSink};
 use peerdesk_net::power::{
     self, PowerExecutor, PowerSetup, FAIL_SWITCHED_OFF, REFUSE_BUSY, REFUSE_DISABLED,
-    REFUSE_VIEW_ONLY,
+    REFUSE_UNSUPPORTED, REFUSE_VIEW_ONLY,
 };
+use peerdesk_net::stream::{read_control, read_kind, write_control, write_kind, StreamKind};
 use peerdesk_net::{Identity, Link, Node};
 use tokio::sync::mpsc;
 
 /// 假的执行器：只数次数，记下做了什么，按设定成功或失败。
 #[derive(Debug, Default)]
 struct Fake {
+    /// 执行器里 panic（测试执行线程异常结束的处理）。
+    explode: AtomicBool,
     calls: AtomicUsize,
     actions: Mutex<Vec<PowerAction>>,
     fail: Mutex<Option<String>>,
@@ -33,6 +36,7 @@ struct Fake {
 impl PowerExecutor for Fake {
     fn execute(&self, action: PowerAction) -> Result<(), String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.explode.load(Ordering::SeqCst), "假执行器按设定崩溃");
         self.actions.lock().unwrap().push(action);
         self.fail.lock().unwrap().clone().map_or(Ok(()), Err)
     }
@@ -75,6 +79,17 @@ impl Drop for Rig {
 
 /// 起一个会话。`with_power`：被控端有没有执行器；`input`：这次连接有没有输入权限；`switch`：开关初值。
 async fn rig(with_power: bool, input: bool, switch: bool, returns: bool) -> Rig {
+    rig_with(with_power, input, switch, returns, Caps::POWER).await
+}
+
+/// 同 [`rig`]，另外指定控制端声明的能力（测试“控制端没声明”的情况）。
+async fn rig_with(
+    with_power: bool,
+    input: bool,
+    switch: bool,
+    returns: bool,
+    ctrl_caps: Caps,
+) -> Rig {
     let any: SocketAddr = ([127, 0, 0, 1], 0).into();
     let (host_id, ctrl_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let policy = Policy::recommended();
@@ -96,6 +111,7 @@ async fn rig(with_power: bool, input: bool, switch: bool, returns: bool) -> Rig 
         opts.power = Some(
             PowerSetup::new(executor, Arc::clone(&enabled), returns)
                 .with_delay(DELAY)
+                .with_hold(DELAY)
                 .with_notice(Arc::new(move |action, who| {
                     seen.lock().unwrap().push((action, who.to_owned()));
                 })),
@@ -119,7 +135,7 @@ async fn rig(with_power: bool, input: bool, switch: bool, returns: bool) -> Rig 
             ControllerOptions {
                 decoder: None,
                 record: None,
-                session: session(&ctrl_id, Caps::POWER),
+                session: session(&ctrl_id, ctrl_caps),
                 deadline_us: 200_000,
                 duration: None,
                 clipboard: None,
@@ -343,4 +359,105 @@ async fn a_host_without_an_executor_does_not_advertise_power() {
 async fn a_host_with_an_executor_advertises_power_even_when_the_switch_is_off() {
     let rig = rig(true, true, false, true).await;
     assert!(rig.link.peer_caps().has(Caps::POWER));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_controller_that_never_negotiated_power_is_refused_on_a_raw_stream() {
+    // 控制端没声明能力位，协商出来就没有；绕过 `request` 的检查直接开流也不行
+    let rig = rig_with(true, true, true, true, Caps::H264).await;
+    assert!(!rig.link.peer_caps().has(Caps::POWER));
+    let (mut send, mut recv) = rig.link.open_stream().await.unwrap();
+    write_kind(&mut send, StreamKind::Power).await.unwrap();
+    write_control(
+        &mut send,
+        &Control::PowerRequest {
+            action: PowerAction::Restart,
+        },
+    )
+    .await
+    .unwrap();
+    let Control::PowerReply { outcome } = read_control(&mut recv).await.unwrap() else {
+        panic!("应当是电源答复");
+    };
+    assert_eq!(
+        outcome,
+        PowerOutcome::Refused {
+            reason: REFUSE_UNSUPPORTED.into()
+        }
+    );
+    tokio::time::sleep(DELAY * 2).await;
+    assert_eq!(rig.fake.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_first_message_on_the_power_stream_ends_the_stream_without_acting() {
+    let rig = rig(true, true, true, true).await;
+    let (mut send, mut recv) = rig.link.open_stream().await.unwrap();
+    write_kind(&mut send, StreamKind::Power).await.unwrap();
+    write_control(&mut send, &Control::Ping { nonce: 1 })
+        .await
+        .unwrap();
+    assert!(read_control(&mut recv).await.is_err());
+    tokio::time::sleep(DELAY * 2).await;
+    assert_eq!(rig.fake.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashing_executor_is_reported_as_a_failure_and_the_busy_flag_is_released() {
+    let rig = rig(true, true, true, true).await;
+    rig.fake.explode.store(true, Ordering::SeqCst);
+    let replies = ask(&rig, PowerAction::Restart).await;
+    assert!(
+        matches!(&replies[1].1, PowerOutcome::Failed { reason } if reason.contains("异常结束")),
+        "{replies:?}"
+    );
+    rig.fake.explode.store(false, Ordering::SeqCst);
+    let replies = ask(&rig, PowerAction::Restart).await;
+    assert_eq!(replies[0].1, PowerOutcome::Accepted { returns: true });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_successful_hand_off_new_requests_are_accepted_again_once_the_hold_ends() {
+    let rig = rig(true, true, true, true).await;
+    let _ = ask(&rig, PowerAction::Restart).await;
+    // 刚交给系统：还在“进行中”
+    let again = ask(&rig, PowerAction::Restart).await;
+    assert_eq!(
+        again[0].1,
+        PowerOutcome::Refused {
+            reason: REFUSE_BUSY.into()
+        }
+    );
+    // 机器没有真的关（假的执行器什么也没做）：过了等待时间可以再来
+    tokio::time::sleep(DELAY * 3).await;
+    let later = ask(&rig, PowerAction::Restart).await;
+    assert_eq!(later[0].1, PowerOutcome::Accepted { returns: true });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_answers_with_the_wrong_message_is_a_protocol_error() {
+    // 一个假的被控端：认下电源流，却回一条不相干的消息
+    let any: SocketAddr = ([127, 0, 0, 1], 0).into();
+    let (host_id, ctrl_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let policy = Policy::recommended();
+    let host_node = Node::bind(any, &host_id, &policy).unwrap();
+    let ctrl_node = Node::bind(any, &ctrl_id, &policy).unwrap();
+    let addr = host_node.local_addr().unwrap();
+    let pin = host_id.fingerprint();
+    let (c, h) = tokio::join!(ctrl_node.connect(addr, Some(&pin)), host_node.accept());
+    let (host_link, ctrl_link) = (h.unwrap().unwrap(), c.unwrap());
+    ctrl_link.set_peer_caps(Caps::POWER);
+    tokio::spawn(async move {
+        let (mut send, mut recv) = host_link.accept_stream().await.unwrap();
+        let _ = read_kind(&mut recv).await.unwrap();
+        let _ = read_control(&mut recv).await.unwrap();
+        write_control(&mut send, &Control::Pong { nonce: 1 })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let err = power::request(&ctrl_link, PowerAction::Restart, |_| {})
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("答复不对"), "{err}");
 }
