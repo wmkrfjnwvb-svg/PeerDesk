@@ -204,7 +204,12 @@ pub fn explain_failure(code: Option<i32>, stderr: &str, s: &Strings) -> String {
 /// # Errors
 /// 找不到 `curl`、连不上、服务器返回错误时返回原因。
 pub fn fetch(url: &str, s: &Strings) -> Result<String, String> {
-    let output = Command::new("curl")
+    run("curl", url, s)
+}
+
+/// [`fetch`] 用哪个程序取由调用方给（测试里换成别的程序，走一遍各种结果）。
+fn run(program: &str, url: &str, s: &Strings) -> Result<String, String> {
+    let output = Command::new(program)
         .args([
             "--silent",
             "--show-error",
@@ -368,6 +373,19 @@ mod tests {
             "{state:?}"
         );
         assert!(fetch("http://127.0.0.1:9/", &EN).is_err());
+    }
+
+    /// 取网页的各种结局：程序找不到、起不来、成功、失败（用系统里现成的小程序代替 curl）。
+    #[cfg(unix)]
+    #[test]
+    fn running_the_download_tool_covers_every_outcome() {
+        let missing = run("peerdesk-no-such-tool", "http://x", &ZH);
+        assert_eq!(missing, Err("找不到系统自带的下载工具 curl".to_owned()));
+        // 路径是个文件夹：起不来，但不是“找不到”
+        let refused = run("/", "http://x", &EN).unwrap_err();
+        assert!(!refused.is_empty() && !refused.contains("curl was not found"));
+        assert_eq!(run("true", "http://x", &ZH), Ok(String::new()));
+        assert_eq!(run("false", "http://x", &ZH), Err("curl 1".to_owned()));
     }
 
     #[test]
