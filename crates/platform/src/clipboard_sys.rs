@@ -52,12 +52,36 @@ impl SystemClip {
 /// # Errors
 /// 打不开剪贴板、或者系统读不出来（原因给用户看）。
 pub fn read_clipboard_text() -> Result<Option<String>, String> {
-    let mut clip = arboard::Clipboard::new().map_err(|e| format!("打不开剪贴板：{e}"))?;
-    match clip.get_text() {
+    match with_shared(|c| c.get_text()) {
         Ok(text) if text.is_empty() => Ok(None),
         Ok(text) => Ok(Some(text)),
         Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(arboard::Error::ClipboardNotSupported) => Err("打不开剪贴板：系统不支持".to_owned()),
         Err(e) => Err(format!("读不出剪贴板：{e}")),
+    }
+}
+
+/// 把文字放进系统剪贴板（终端复制用，和 [`read_clipboard_text`] 用同一个句柄）。
+///
+/// # Errors
+/// 打不开剪贴板、或者系统写不进去（原因给用户看）。
+pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    with_shared(|c| c.set_text(text.to_owned())).map_err(|e| format!("写不进剪贴板：{e}"))
+}
+
+/// 终端复制、粘贴共用的一个系统剪贴板句柄（进程里只开一个，读写都走它）。
+/// Linux（X11）上写进去的内容由持有它的句柄供给，句柄丢了内容就没了，所以不能每次现开现丢。
+fn with_shared<R>(
+    f: impl FnOnce(&mut arboard::Clipboard) -> Result<R, arboard::Error>,
+) -> Result<R, arboard::Error> {
+    static SHARED: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+    let mut slot = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.is_none() {
+        *slot = Some(arboard::Clipboard::new()?);
+    }
+    match slot.as_mut() {
+        Some(clip) => f(clip),
+        None => Err(arboard::Error::ClipboardNotSupported),
     }
 }
 

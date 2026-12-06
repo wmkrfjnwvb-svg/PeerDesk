@@ -593,6 +593,12 @@ impl Viewer {
         &self.title
     }
 
+    /// 观看窗口的视口编号（设备行点“已打开”的远程控制时把它切到前台）。
+    #[must_use]
+    pub const fn viewport_id(&self) -> ViewportId {
+        self.id
+    }
+
     /// 会话处在哪个阶段（主窗口据此在连接表单下面显示进度和失败原因）。
     #[must_use]
     pub const fn phase(&self) -> &ViewPhase {

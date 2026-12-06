@@ -27,6 +27,7 @@ use super::home::{
 use super::i18n::{effective_lang, save_lang_choice, saved_lang, strings, LangChoice, Strings};
 use super::launch::{Intent, Known, Plan, Quiet, Tool};
 use super::netinfo::lan_addresses;
+use super::open_state::OpenState;
 use super::session::{
     start_host, start_view_for, start_watch, HostConfig, HostEvent, HostHandle, Repaint,
 };
@@ -35,9 +36,9 @@ use super::state::{HostPhase, Status};
 use super::stats::short_fingerprint;
 use super::theme::{
     big_input, brand_mark, danger_button, dot, empty_state, font, icon, icon_button, link_button,
-    muted, nav_item, notice, pad, page_title, panel, pill, primary_button, radius,
-    row_primary_button, secondary_button, section_title, segmented, size, space, spaced, text,
-    toggle, Appearance, ControlSize, Palette, Signal, Weight,
+    muted, nav_item, notice, open_button, open_icon_button, pad, page_title, panel, pill,
+    primary_button, radius, row_primary_button, secondary_button, section_title, segmented, size,
+    space, spaced, text, toggle, Appearance, ControlSize, Palette, Signal, Weight,
 };
 use super::update;
 use super::viewer::Viewer;
@@ -267,6 +268,8 @@ struct App {
     launch: super::launch::Launch,
     /// 终端窗口。
     terminal: super::terminal_window::TerminalWindow,
+    /// 点了已经开着的功能：下一帧（拿得到各窗口的时候）把这些窗口切到前台。
+    focus_queue: Vec<super::open_state::Target>,
     /// 被控端的终端（“允许远程终端”开关接在它上面）。
     term_host: Arc<peerdesk_net::term::TermHost>,
     serial: u64,
@@ -765,6 +768,10 @@ impl App {
             r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
         };
         let (mut remote, mut terminal, mut files) = (false, false, false);
+        // 表单里填的这台设备上哪些功能已经开着：按钮显示“已打开”，点它是切到那个窗口
+        let form_title = super::launch::title_of_device(self.form.addr.trim(), &self.form.pin, s)
+            .unwrap_or_default();
+        let open = self.open_snapshot().of(&form_title);
         Self::card(ui, p, HOME_CARD_HEIGHT, |ui| {
             ui.label(text(s.home_connect_title, font::SUBTITLE, Weight::Semibold));
             ui.add_space(space::S6);
@@ -836,23 +843,41 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S8;
                 let label = format!("{}  {}", icon::DESKTOP, s.remote_control);
-                remote |= primary_button(ui, p, &label, ControlSize::Large, true).clicked();
-                terminal = icon_button(
-                    ui,
-                    p,
-                    icon::TERMINAL_WINDOW,
-                    s.terminal_after_connect,
-                    ControlSize::Large,
-                )
-                .clicked();
-                files = icon_button(
-                    ui,
-                    p,
-                    icon::FOLDER,
-                    s.files_after_connect,
-                    ControlSize::Large,
-                )
-                .clicked();
+                remote |= if open.remote {
+                    let tip = s.open_tip.replace("{name}", s.remote_control);
+                    open_button(ui, p, s.remote_control, ControlSize::Large)
+                        .on_hover_text(tip)
+                        .clicked()
+                } else {
+                    primary_button(ui, p, &label, ControlSize::Large, true).clicked()
+                };
+                terminal = if open.terminal {
+                    let tip = s.open_tip.replace("{name}", s.row_terminal);
+                    open_icon_button(ui, p, icon::TERMINAL_WINDOW, &tip, ControlSize::Large)
+                        .clicked()
+                } else {
+                    icon_button(
+                        ui,
+                        p,
+                        icon::TERMINAL_WINDOW,
+                        s.terminal_after_connect,
+                        ControlSize::Large,
+                    )
+                    .clicked()
+                };
+                files = if open.files {
+                    let tip = s.open_tip.replace("{name}", s.row_files);
+                    open_icon_button(ui, p, icon::FOLDER, &tip, ControlSize::Large).clicked()
+                } else {
+                    icon_button(
+                        ui,
+                        p,
+                        icon::FOLDER,
+                        s.files_after_connect,
+                        ControlSize::Large,
+                    )
+                    .clicked()
+                };
             });
             ui.add_space(space::S6);
             self.connect_feedback(ui, p);
@@ -865,6 +890,9 @@ impl App {
         }
         for (clicked, intent) in [(terminal, Intent::Terminal), (files, Intent::Files)] {
             if clicked {
+                if self.focus_if_open(&form_title, intent) {
+                    return;
+                }
                 if !self.reuse_session(intent) {
                     self.launch.set(&self.form.remembered(), intent);
                     self.connect_from_form();
@@ -873,6 +901,9 @@ impl App {
             }
         }
         if remote {
+            if self.focus_if_open(&form_title, Intent::Remote) {
+                return;
+            }
             self.launch.clear();
             self.connect_from_form();
         }
@@ -1080,6 +1111,8 @@ impl App {
                 let height =
                     (self.panel_height - used - 2.0 * size::LINE - reserve).max(LIST_MIN_HEIGHT);
                 let wide = ui.available_width() >= HISTORY_WIDE;
+                let snapshot = self.open_snapshot();
+                let this = &*self;
                 Self::list_frame(ui, p, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(height)
@@ -1092,7 +1125,8 @@ impl App {
                                         .iter()
                                         .find(|d| d.id == row.id)
                                         .map(|d| (d, groups.as_slice()));
-                                    history_row(ui, p, s, row, wide, menu, &mut acts);
+                                    let open = this.open_of(&snapshot, row.id);
+                                    history_row(ui, p, s, row, (wide, open), menu, &mut acts);
                                 });
                             }
                         });
@@ -1322,6 +1356,7 @@ impl App {
                 w
             },
             launch: super::launch::Launch::default(),
+            focus_queue: Vec::new(),
             terminal,
             term_host,
             serial: 0,
@@ -2078,11 +2113,79 @@ impl App {
         }
     }
 
+    /// 现在开着的窗口（每帧画设备行、处理点击时用）。
+    fn open_snapshot(&self) -> super::open_state::Snapshot {
+        super::open_state::Snapshot::new(
+            self.views
+                .iter()
+                .map(|(v, _)| (v.title().to_owned(), v.purpose())),
+            self.files.open,
+            self.files.devices(),
+            self.terminal.devices(),
+        )
+    }
+
+    /// 设备行上哪些功能开着。
+    fn open_of(&self, snapshot: &super::open_state::Snapshot, id: Id) -> OpenState {
+        self.book
+            .device(id)
+            .map_or_else(OpenState::default, |d| snapshot.of(&self.device_title(d)))
+    }
+
+    /// 设备在已有会话里的名字（窗口标题）；地址解析不了时为空，什么都对不上。
+    fn device_title(&self, device: &Device) -> String {
+        super::launch::title_of_device(&device.addr, &device.pin, self.s).unwrap_or_default()
+    }
+
+    /// `title` 这台设备上 `intent` 对应的功能已经开着就排队切到它的窗口，返回 `true`（调用方不再另开）。
+    fn focus_if_open(&mut self, title: &str, intent: Intent) -> bool {
+        use super::open_state::{focus_target, on_click, Click};
+        if title.is_empty() {
+            return false;
+        }
+        let snapshot = self.open_snapshot();
+        match on_click(snapshot.of(title), intent) {
+            Click::Open(_) => false,
+            Click::Focus(intent) => {
+                // 文件管理窗口是几台设备共用的：切到前台的同时选中这台设备
+                if intent == Intent::Files {
+                    self.files.open_for(title);
+                }
+                if let Some(target) = focus_target(intent, title, &snapshot) {
+                    self.focus_queue.push(target);
+                }
+                true
+            }
+        }
+    }
+
+    /// 把排队的窗口切到前台（最小化的先还原）。每帧在窗口都画完之后做。
+    fn run_focus_queue(&mut self, ctx: &egui::Context) {
+        use super::open_state::{focus_for, Target};
+        for target in std::mem::take(&mut self.focus_queue) {
+            let id = match target {
+                Target::Picture(i) => self.views.get(i).map(|(v, _)| v.viewport_id()),
+                Target::Files => Some(self.files.viewport_id()),
+                Target::Terminal => Some(self.terminal.viewport_id()),
+            };
+            let Some(id) = id else { continue };
+            let minimized = ctx.input_for(id, |i| i.viewport().minimized.unwrap_or(false));
+            for (id, command) in focus_for(id, minimized) {
+                ctx.send_viewport_cmd_to(id, command);
+            }
+            ctx.request_repaint();
+        }
+    }
+
     /// 从设备列表发起连接：填好表单（有保存的密码就填上）。有密码就直接连，没有就把光标放到密码框。
     fn connect_device(&mut self, id: Id, intent: Intent) {
         let Some(device) = self.book.device(id).cloned() else {
             return;
         };
+        // 这个功能已经开着：切到它的窗口，不另开、不动连接表单
+        if self.focus_if_open(&self.device_title(&device), intent) {
+            return;
+        }
         self.form_password = self.saved_password(&device.addr);
         self.form.addr = device.code().0;
         self.form.pin = device.pin;
@@ -2304,6 +2407,7 @@ fn device_menu_ui(
     s: &Strings,
     device: &Device,
     groups: &[(Id, usize, String)],
+    open: OpenState,
     acts: &mut Vec<Act>,
 ) {
     {
@@ -2316,17 +2420,31 @@ fn device_menu_ui(
         if ui.button(favorite).clicked() {
             acts.push(Act::Favorite(id, !device.favorite));
         }
+        // 已打开的功能：前面是对勾，说明是切到前台
+        let (glyph, tip) = if open.terminal {
+            (icon::CHECK, s.open_tip.replace("{name}", s.row_terminal))
+        } else {
+            (icon::TERMINAL_WINDOW, s.terminal_after_connect.to_owned())
+        };
         if ui
-            .button(format!("{}  {}", icon::TERMINAL_WINDOW, s.row_terminal))
-            .on_hover_text(s.terminal_after_connect)
+            .button(format!("{glyph}  {}", s.row_terminal))
+            .on_hover_text(tip)
             .clicked()
         {
             acts.push(Act::Terminal(id));
         }
-        if ui
-            .button(format!("{}  {}", icon::FOLDER, s.row_files))
-            .clicked()
-        {
+        let glyph = if open.files {
+            icon::CHECK
+        } else {
+            icon::FOLDER
+        };
+        let files = ui.button(format!("{glyph}  {}", s.row_files));
+        if open.files {
+            let _ = files
+                .clone()
+                .on_hover_text(s.open_tip.replace("{name}", s.row_files));
+        }
+        if files.clicked() {
             acts.push(Act::Files(id));
         }
         if ui.button(s.rename).clicked() {
@@ -2503,6 +2621,7 @@ impl App {
         };
         let groups = self.book.group_list();
         let wide = ui.available_width() >= HISTORY_WIDE;
+        let snapshot = self.open_snapshot();
         let new_group = match &self.editing {
             Some((Editing::NewGroup { parent }, ..)) if self.tab == Tab::Groups => Some(*parent),
             Some(_) | None => None,
@@ -2574,8 +2693,9 @@ impl App {
                                 let status = self.presence.status(&device);
                                 let row = history::row(&device, &status, unix_now(), s);
                                 let menu = Some((&device, groups.as_slice()));
+                                let open = snapshot.of(&self.device_title(&device));
                                 ui.push_id(*id, |ui| {
-                                    history_row(ui, p, s, &row, wide, menu, &mut acts);
+                                    history_row(ui, p, s, &row, (wide, open), menu, &mut acts);
                                 });
                             }
                         }
@@ -3546,6 +3666,7 @@ impl eframe::App for App {
             })
             .collect();
         self.terminal.show(ctx, &remotes);
+        self.run_focus_queue(ctx);
         self.close_idle_quiet();
         for (r, os, name, peer_id) in remembered {
             if let Err(e) = self.book.remember(&r.addr, &r.pin, os, &name, unix_now()) {
@@ -3613,6 +3734,41 @@ fn status_dot(painter: &egui::Painter, center: egui::Pos2, p: &Palette, dot: his
     }
 }
 
+/// 设备行上的“文件”“终端”文字按钮：开着时是“已打开”样子（带对勾、说明是切到前台），
+/// 没开时是普通次要按钮（对方离线不能点）。`label` 是（图标，文字）。
+fn side_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    s: &Strings,
+    label: (&str, &str),
+    open: bool,
+    row: &history::Row,
+) -> egui::Response {
+    if open {
+        let tip = s.open_tip.replace("{name}", label.1);
+        open_button(ui, p, label.1, ControlSize::Small).on_hover_text(tip)
+    } else {
+        let text = format!("{}  {}", label.0, label.1);
+        secondary_button(ui, p, &text, ControlSize::Small, row.side_enabled)
+    }
+}
+
+/// 窄的设备行上只有图标的“文件”“终端”按钮，开着时是“已打开”样子。
+fn side_icon_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    s: &Strings,
+    label: (&str, &str),
+    open: bool,
+) -> egui::Response {
+    if open {
+        let tip = s.open_tip.replace("{name}", label.1);
+        open_icon_button(ui, p, label.0, &tip, ControlSize::Small)
+    } else {
+        icon_button(ui, p, label.0, label.1, ControlSize::Small)
+    }
+}
+
 /// 最近连接的一行：状态点、系统图标、名称和第二行、上次连接，右边 远程控制 / 终端 / 文件 / ×。
 /// 离线的行主按钮是“查看原因”，终端、文件不能点。窄的时候不显示时间，终端、文件只剩图标。
 fn history_row(
@@ -3620,7 +3776,7 @@ fn history_row(
     p: &Palette,
     s: &Strings,
     row: &history::Row,
-    wide: bool,
+    (wide, open): (bool, OpenState),
     menu: Option<RowMenu<'_>>,
     acts: &mut Vec<Act>,
 ) {
@@ -3674,7 +3830,8 @@ fn history_row(
         // 设备页：“…”菜单（改名、移到分组、复制设备码、删除），右键同一份
         let tip = s.more_actions.replace("{name}", &row.title);
         let more = icon_button(&mut cell, p, icon::DOTS_THREE, &tip, ControlSize::Small);
-        let _ = egui::Popup::menu(&more).show(|ui| device_menu_ui(ui, s, device, groups, acts));
+        let _ =
+            egui::Popup::menu(&more).show(|ui| device_menu_ui(ui, s, device, groups, open, acts));
     } else if icon_button(
         &mut cell,
         p,
@@ -3688,56 +3845,76 @@ fn history_row(
     }
     let off_tip = s.offline_cause_unknown;
     if wide {
-        let files = format!("{}  {}", icon::FOLDER, s.row_files);
-        let terminal = format!("{}  {}", icon::TERMINAL_WINDOW, s.row_terminal);
-        let f = secondary_button(&mut cell, p, &files, ControlSize::Small, row.side_enabled);
-        let t = secondary_button(
+        // 已打开的功能：按钮是“已打开”样子，点它切到那个窗口（对方离线也能点，窗口是本机的）
+        let f = side_button(
             &mut cell,
             p,
-            &terminal,
-            ControlSize::Small,
-            row.side_enabled,
+            s,
+            (icon::FOLDER, s.row_files),
+            open.files,
+            row,
         );
+        let t = side_button(
+            &mut cell,
+            p,
+            s,
+            (icon::TERMINAL_WINDOW, s.row_terminal),
+            open.terminal,
+            row,
+        );
+        if f.clicked() && (row.side_enabled || open.files) {
+            acts.push(Act::Files(row.id));
+        }
+        if t.clicked() && (row.side_enabled || open.terminal) {
+            acts.push(Act::Terminal(row.id));
+        }
         if !row.side_enabled {
-            let _ = f.on_disabled_hover_text(off_tip);
-            let _ = t.on_disabled_hover_text(off_tip);
-        } else {
-            if f.clicked() {
-                acts.push(Act::Files(row.id));
+            if !open.files {
+                let _ = f.on_disabled_hover_text(off_tip);
             }
-            if t.clicked() {
-                acts.push(Act::Terminal(row.id));
+            if !open.terminal {
+                let _ = t.on_disabled_hover_text(off_tip);
             }
         }
     } else if menu.is_none() {
-        let f = icon_button(&mut cell, p, icon::FOLDER, s.row_files, ControlSize::Small);
-        let t = icon_button(
+        let f = side_icon_button(&mut cell, p, s, (icon::FOLDER, s.row_files), open.files);
+        let t = side_icon_button(
             &mut cell,
             p,
-            icon::TERMINAL_WINDOW,
-            s.row_terminal,
-            ControlSize::Small,
+            s,
+            (icon::TERMINAL_WINDOW, s.row_terminal),
+            open.terminal,
         );
-        if row.side_enabled {
-            if f.clicked() {
-                acts.push(Act::Files(row.id));
-            }
-            if t.clicked() {
-                acts.push(Act::Terminal(row.id));
-            }
+        if f.clicked() && (row.side_enabled || open.files) {
+            acts.push(Act::Files(row.id));
+        }
+        if t.clicked() && (row.side_enabled || open.terminal) {
+            acts.push(Act::Terminal(row.id));
         }
     }
-    match row.primary {
-        history::Primary::Connect => {
-            // 悬停的那一行是实心主按钮，其余行描边；尺寸一样，悬停不跳
-            if row_primary_button(&mut cell, p, s.remote_control, ControlSize::Small, hot).clicked()
-            {
-                acts.push(Act::Connect(row.id));
-            }
+    if open.remote {
+        let tip = s.open_tip.replace("{name}", s.remote_control);
+        if open_button(&mut cell, p, s.remote_control, ControlSize::Small)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            acts.push(Act::Connect(row.id));
         }
-        history::Primary::ViewReason => {
-            if secondary_button(&mut cell, p, s.view_reason, ControlSize::Small, true).clicked() {
-                acts.push(Act::Reason(row.id));
+    } else {
+        match row.primary {
+            history::Primary::Connect => {
+                // 悬停的那一行是实心主按钮，其余行描边；尺寸一样，悬停不跳
+                if row_primary_button(&mut cell, p, s.remote_control, ControlSize::Small, hot)
+                    .clicked()
+                {
+                    acts.push(Act::Connect(row.id));
+                }
+            }
+            history::Primary::ViewReason => {
+                if secondary_button(&mut cell, p, s.view_reason, ControlSize::Small, true).clicked()
+                {
+                    acts.push(Act::Reason(row.id));
+                }
             }
         }
     }

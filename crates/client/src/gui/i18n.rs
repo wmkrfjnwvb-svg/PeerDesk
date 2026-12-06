@@ -360,6 +360,8 @@ pub struct Strings {
     pub col_actions: &'static str,
     /// 行里的按钮：文件。
     pub row_files: &'static str,
+    /// 设备行上某个功能已经打开时按钮的说明，`{name}` 是功能名（远程控制、终端、文件）。点它是切到那个窗口。
+    pub open_tip: &'static str,
     /// “更多操作”按钮的名字：`{name}` 是设备或分组的名字。
     pub more_actions: &'static str,
     /// 菜单：加入收藏。
@@ -700,6 +702,10 @@ pub struct Strings {
     pub term_paste_unreadable: &'static str,
     /// 复制好了。
     pub term_copied: &'static str,
+    /// 复制失败（系统不让写剪贴板），`{why}` 是系统给的原因。
+    pub term_copy_failed: &'static str,
+    /// 复制后读回来和刚复制的不一样（别的程序占着剪贴板）。
+    pub term_copy_readback: &'static str,
     /// 终端窗口里没有远程会话。
     pub term_no_remote: &'static str,
     /// 等远程会话连上。
@@ -1406,6 +1412,7 @@ pub const ZH: Strings = Strings {
     col_last: "上次连接",
     col_actions: "操作",
     row_files: "文件",
+    open_tip: "{name}已打开，点击切到前台",
     more_actions: "更多操作：{name}",
     add_favorite: "加入收藏",
     remove_favorite: "取消收藏",
@@ -1585,6 +1592,8 @@ pub const ZH: Strings = Strings {
     term_paste_empty: "没有可粘贴的：剪贴板里没有文字",
     term_paste_unreadable: "粘贴失败：{why}",
     term_copied: "已复制",
+    term_copy_failed: "复制失败：{why}",
+    term_copy_readback: "复制没有成功：剪贴板被别的程序占着或改掉了，请再复制一次",
     term_no_remote: "先连接一台电脑：终端走远程会话的连接。",
     term_waiting_remote: "正在等 {device} 连上…",
     term_no_tabs: "没有打开的终端",
@@ -2005,6 +2014,7 @@ pub const EN: Strings = Strings {
     col_last: "Last connected",
     col_actions: "Actions",
     row_files: "Files",
+    open_tip: "{name} is open. Click to bring it to the front",
     more_actions: "More actions: {name}",
     add_favorite: "Add to favorites",
     remove_favorite: "Remove from favorites",
@@ -2184,6 +2194,8 @@ pub const EN: Strings = Strings {
     term_paste_empty: "Nothing to paste: the clipboard has no text",
     term_paste_unreadable: "Paste failed: {why}",
     term_copied: "Copied",
+    term_copy_failed: "Copy failed: {why}",
+    term_copy_readback: "Copy did not take: another program is holding or changing the clipboard. Try again",
     term_no_remote: "Connect to a computer first: the terminal runs over the remote session.",
     term_waiting_remote: "Waiting for {device} to connect…",
     term_no_tabs: "No terminals open",

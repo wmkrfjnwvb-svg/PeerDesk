@@ -143,6 +143,20 @@ pub fn title_of(target: &Target) -> String {
     }
 }
 
+/// 设备簿里的一台设备（`addr` 是设备码或 `IP:端口`，`pin` 是核对过的指纹）连接时窗口标题是什么：
+/// 和 [`title_of`] 一致，用来在已有的会话里认出这台设备。地址写得不对（解析不了）时为 `None`。
+#[must_use]
+pub fn title_of_device(addr: &str, pin: &str, s: &Strings) -> Option<String> {
+    let form = super::form::ConnectForm {
+        addr: addr.to_owned(),
+        pin: pin.to_owned(),
+    };
+    // 标题和服务器无关，随便给一个
+    form.target(s, Ok(peerdesk_net::rendezvous::OFFICIAL_SERVER))
+        .ok()
+        .map(|t| title_of(&t))
+}
+
 /// 点了操作、等着连上（可能在等输入密码）的那一次：连上时按它决定开什么。
 #[derive(Debug, Default)]
 pub struct Launch(Option<(String, Intent)>);
@@ -259,6 +273,36 @@ mod tests {
             purpose,
             alive,
         }
+    }
+
+    #[test]
+    fn a_device_in_the_book_has_the_same_title_as_its_session() {
+        use crate::gui::i18n::ZH;
+        // 设备码（带空格或不带）、IP:端口、没写端口的 IP、指纹，和连接表单解析出来的标题一致
+        let form = |addr: &str, pin: &str| {
+            let f = crate::gui::form::ConnectForm {
+                addr: addr.to_owned(),
+                pin: pin.to_owned(),
+            };
+            let t = f
+                .target(&ZH, Ok(peerdesk_net::rendezvous::OFFICIAL_SERVER))
+                .unwrap();
+            title_of(&t)
+        };
+        for addr in ["482913076", "482 913 076", "10.0.0.5:4433", "10.0.0.5"] {
+            assert_eq!(
+                title_of_device(addr, "", &ZH),
+                Some(form(addr, "")),
+                "{addr}"
+            );
+        }
+        assert_eq!(
+            title_of_device("482913076", "", &ZH).as_deref(),
+            Some("PeerDesk — 482 913 076")
+        );
+        // 解析不了的地址：认不出是哪台
+        assert_eq!(title_of_device("不是地址", "", &ZH), None);
+        assert_eq!(title_of_device("10.0.0.5", "坏指纹", &ZH), None);
     }
 
     #[test]

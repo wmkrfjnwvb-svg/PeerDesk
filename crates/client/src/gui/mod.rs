@@ -23,6 +23,7 @@ pub mod input;
 pub mod keys;
 pub mod launch;
 pub mod netinfo;
+pub mod open_state;
 pub mod password;
 pub mod paste;
 mod paste_window;

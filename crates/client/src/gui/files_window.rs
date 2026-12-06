@@ -410,6 +410,12 @@ impl FilesWindow {
         }
     }
 
+    /// 文件管理窗口的视口编号（设备行点“已打开”的文件时把它切到前台）。
+    #[must_use]
+    pub const fn viewport_id(&self) -> ViewportId {
+        self.id
+    }
+
     /// 打开，并选中这个会话（助手上的“文件”按钮）。
     pub fn open_for(&mut self, title: &str) {
         self.open = true;

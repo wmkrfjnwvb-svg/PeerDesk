@@ -15,6 +15,7 @@ use peerdesk_term::proto::SessionInfo;
 use super::home::unix_now;
 use super::i18n::Strings;
 use super::state::ViewPhase;
+use super::terminal::clip::{self, TermClipboard};
 use super::terminal::colors::Scheme;
 use super::terminal::connect::{Connector, ListFailure, Open, Repaint};
 use super::terminal::render::{self, RowCache};
@@ -159,6 +160,12 @@ impl TerminalWindow {
         }
     }
 
+    /// 终端窗口的视口编号（设备行点“已打开”的终端时把它切到前台）。
+    #[must_use]
+    pub const fn viewport_id(&self) -> ViewportId {
+        self.id
+    }
+
     /// 界面换了语言。
     pub fn set_strings(&mut self, s: &'static Strings) {
         self.s = s;
@@ -223,7 +230,7 @@ impl TerminalWindow {
             Preview::Refused => Tab::open(),
             Preview::Exited => Tab::attach(1),
         };
-        let mut view = TermView::preview("127.0.0.1:4433", 100, 30, bytes, tab, scheme);
+        let mut view = TermView::preview("PeerDesk — 731 054 268", 100, 30, bytes, tab, scheme);
         view.preview_phase(match scenario {
             Preview::Live | Preview::Picker | Preview::Connecting | Preview::WrongPassword => {
                 Phase::Live
@@ -861,6 +868,7 @@ impl TerminalWindow {
             return;
         };
         let mut action = None;
+        let mut copy_note = None;
         if let Some(t) = state_text(entry.view.tab().phase(), s) {
             let signal = match t.severity {
                 Severity::Progress => Signal::Idle,
@@ -891,7 +899,7 @@ impl TerminalWindow {
                                     .on_hover_text(details.as_str())
                                     .clicked()
                                 {
-                                    ui.ctx().copy_text(details.clone());
+                                    copy_note = Some(clip::copy(&mut SystemTermClip, details));
                                 }
                             }
                         });
@@ -917,9 +925,9 @@ impl TerminalWindow {
                     .add_enabled(selected.is_some(), egui::Button::new(s.term_copy))
                     .clicked()
                 {
-                    if let Some(t) = selected {
-                        ui.ctx().copy_text(t);
-                        self.note = Some((s.term_copied.to_owned(), Instant::now()));
+                    // 和键盘复制、粘贴同一个系统剪贴板，当场写、读回核对（见 terminal/clip.rs）
+                    if let Some(result) = clip::copy_selection(&entry.view, &mut SystemTermClip) {
+                        copy_note = Some(result);
                     }
                     ui.close();
                 }
@@ -928,10 +936,7 @@ impl TerminalWindow {
                     .clicked()
                 {
                     // 点了才读剪贴板，读到就贴进这个终端；贴完把焦点还给终端，接着能打字
-                    match render::paste_from_menu(
-                        &mut entry.view,
-                        peerdesk_platform::read_clipboard_text,
-                    ) {
+                    match clip::paste(&mut entry.view, &mut SystemTermClip, None) {
                         Ok(()) => refocus = true,
                         Err(render::PasteFailure::Empty) => {
                             self.note = Some((s.term_paste_empty.to_owned(), Instant::now()));
@@ -950,11 +955,34 @@ impl TerminalWindow {
         if refocus {
             self.focus_terminal = true;
         }
-        if shown.copied {
-            self.note = Some((s.term_copied.to_owned(), Instant::now()));
+        // 键盘复制、粘贴（Cmd+C/V、Ctrl+Shift+C/V）：渲染只记下请求，这里走同一个系统剪贴板
+        let outcomes = clip::handle_requests(
+            &mut entry.view,
+            &mut SystemTermClip,
+            shown.copy.as_deref(),
+            shown.paste.as_deref(),
+        );
+        if let Some(result) = copy_note {
+            let outcome = result.map_or_else(clip::Outcome::CopyFailed, |()| clip::Outcome::Copied);
+            self.note = Some((outcome.note(s), Instant::now()));
+        }
+        if let Some(last) = outcomes.last() {
+            self.note = Some((last.note(s), Instant::now()));
         }
         if shown.busy {
             ui.ctx().request_repaint();
         }
+    }
+}
+
+/// 真实的系统剪贴板（系统胶水，测试里不创建）：读写走平台层同一个句柄。
+struct SystemTermClip;
+
+impl TermClipboard for SystemTermClip {
+    fn read_text(&mut self) -> Result<Option<String>, String> {
+        peerdesk_platform::read_clipboard_text()
+    }
+    fn write_text(&mut self, text: &str) -> Result<(), String> {
+        peerdesk_platform::write_clipboard_text(text)
     }
 }
