@@ -275,10 +275,11 @@ mod tests {
             stream.write_all(reply.as_bytes()).unwrap();
         });
         let state = check(&format!("http://127.0.0.1:{port}/"), "1.0.0", &ZH);
-        server.join().unwrap();
+        // 先判结果再等小服务：取页面没连上时它一直等连接，先等它测试就卡住（判失败时直接结束，不等）
         let State::Available { version, .. } = state else {
             panic!("服务说有 1.0.1，当前 1.0.0，应该是有新版本：{state:?}");
         };
+        server.join().unwrap();
         assert_eq!(version, "1.0.1");
     }
 
