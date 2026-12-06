@@ -13,7 +13,7 @@ use peerdesk_core::frame::Frame;
 use peerdesk_core::input::{InputEvent, InputReceiver, KeyState};
 use peerdesk_core::media::{encode_job, FrameJob, MediaSender, SenderConfig};
 use peerdesk_core::policy::ContentPolicy;
-use peerdesk_core::proto::{Caps, Channel, Control, RejectReason};
+use peerdesk_core::proto::{Caps, Channel, Control, Purpose, RejectReason};
 use peerdesk_core::reaction::{Busy, HostStamper};
 use peerdesk_core::session::{Session, SessionConfig, State};
 use peerdesk_core::time::Time;
@@ -288,22 +288,68 @@ fn spawn_encoder(
     (jobs, done_rx)
 }
 
-/// 在一条已建立的连接上运行被控端会话，直到任一方结束。
-#[allow(clippy::too_many_lines)]
-pub async fn serve(
+/// 握手完成的会话：认证通过、用途已知，还没开始干活。
+///
+/// 被控端先握手（[`admit`]）、再按控制端这次要什么（[`Accepted::purpose`]）决定起什么：
+/// 要画面就开屏幕采集、编码、声音、剪贴板、接收输入（[`Accepted::serve_picture`]）；
+/// 只要终端或文件就什么都不开，只服务对应的流（[`Accepted::serve_quiet`]）。
+pub struct Accepted {
+    link: Arc<Link>,
+    opts: HostOptions,
+    session: Session,
+    ctrl_send: quinn::SendStream,
+    ctrl_rx: mpsc::Receiver<Control>,
+    suite: Suite,
+    caps: Caps,
+    purpose: Purpose,
+    tracer: Tracer,
+    trace: TraceId,
+}
+
+impl std::fmt::Debug for Accepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Accepted")
+            .field("purpose", &self.purpose)
+            .field("caps", &self.caps)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`admit`] 的结果。
+#[derive(Debug)]
+pub enum Admission<T> {
+    /// 握手完成。
+    Accepted(Box<Accepted>, T),
+    /// 本机现在做不了这次要的事（例如屏幕打不开），连接已经带着原因关闭，对方会看到“对方拒绝了连接：原因”。
+    Refused(String),
+}
+
+impl Accepted {
+    /// 控制端这次要什么。
+    #[must_use]
+    pub const fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+}
+
+/// 握手并认证，不开屏幕、编码、声音、剪贴板（见 [`Accepted`]）。
+///
+/// `open` 在读到控制端的 Hello、回应之前调用，参数是它这次要什么：本机要为这次会话准备的东西
+/// （要画面时打开屏幕和键鼠，返回 `Err(原因)` 就拒绝，和以前“屏幕打不开就在握手时拒绝”一样；
+/// 不要画面时什么都不用开）放在返回的 `T` 里。
+pub async fn admit<T>(
     link: Link,
     opts: HostOptions,
-    mut source: Box<dyn ScreenSource>,
-    mut sink: Box<dyn InputSink>,
-) -> Result<HostReport, NetError> {
+    open: impl FnOnce(Purpose) -> Result<T, String>,
+) -> Result<Admission<T>, NetError> {
     if opts.fps == 0 {
         return Err(NetError::Protocol("帧率不能为 0"));
     }
+    let mut open = Some(open);
+    let mut opened = None;
     let link = Arc::new(link);
     let trace = TraceId(opts.session.device_id);
     let mut tracer = Tracer::new(4096);
-    // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
-    let mut frame_log = crate::framelog::FrameLog::from_env();
     let mut config = opts.session.clone();
     // 码率控制只有 frame-v1。环境变量 PEERDESK_ESTIMATOR 现在只剩一个用处：别的名字（尤其是已经删掉的
     // legacy、v1、gcc）要明确报错，不能悄悄当成 frame-v1 跑、让做对照实验的人拿到假结果。
@@ -346,6 +392,17 @@ pub async fn serve(
         let msg = tokio::time::timeout(HELLO_TIMEOUT, read_control(&mut ctrl_recv))
             .await
             .map_err(|_| NetError::Timeout("等待握手消息"))??;
+        // 第一条 Hello：先看这次要什么、本机做不做得了，再回应
+        if let (Control::Hello { purpose, .. }, Some(open)) = (&msg, open.take()) {
+            match open(*purpose) {
+                Ok(ready) => opened = Some(ready),
+                Err(why) => {
+                    crate::note!(warn, "被控：拒绝 {}：{why}", link.remote_addr());
+                    link.close(&why);
+                    return Ok(Admission::Refused(why));
+                }
+            }
+        }
         for reply in session.on_control(link.now(), &msg, &mut tracer)? {
             write_control(&mut ctrl_send, &reply).await?;
         }
@@ -374,7 +431,9 @@ pub async fn serve(
     };
     // 码率控制（frame-v1）靠到达报告（TRANSPORT_CC）：对方不支持就不能连，老实说清楚原因和办法，
     // 不悄悄换一种码率控制（旧的已经删了；没有到达报告的链路上，码率只能停在起步值）。
-    if !caps.has(Caps::TRANSPORT_CC) {
+    // 只要终端或文件的会话没有视频，不需要码率控制，也就不要求这一项。
+    let purpose = session.peer_purpose();
+    if purpose.picture() && !caps.has(Caps::TRANSPORT_CC) {
         let reject = Control::Reject {
             reason: RejectReason::Version,
         };
@@ -391,559 +450,841 @@ pub async fn serve(
             .unwrap_or_else(PoisonError::into_inner)
             .success();
     }
-    let mut ctrl_rx = control_reader(ctrl_recv);
+    let ctrl_rx = control_reader(ctrl_recv);
+    // 到这里一定读到过 Hello（否则握不成手），`open` 一定调用过
+    let ready = opened.ok_or(NetError::Protocol("握手完成了但没有读到 Hello"))?;
+    Ok(Admission::Accepted(
+        Box::new(Accepted {
+            link,
+            opts,
+            session,
+            ctrl_send,
+            ctrl_rx,
+            suite,
+            caps,
+            purpose,
+            tracer,
+            trace,
+        }),
+        ready,
+    ))
+}
 
-    let mut ticker = tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(opts.fps)));
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    // 画面一变就取、就编，不等节拍（节拍平均多等半个间隔，60 Hz 时约 8 ms、最多 16.7 ms：
-    // 2026-11-29 Windows 被控实测，“注入→画面变了”里就含着这一段）。节拍还在：补清晰、检查超时照旧按它走。
-    let frame_wake = Arc::new(tokio::sync::Notify::new());
-    {
-        let wake = Arc::clone(&frame_wake);
-        source.on_new_frame(Arc::new(move || wake.notify_one()));
+/// 在一条已建立的连接上运行被控端会话，直到任一方结束。
+///
+/// 控制端这次要画面（默认）时用 `source` 和 `sink` 出画面、收输入；只要终端或文件时它们不会被用到
+/// （不会向 `source` 要一帧，也不会向 `sink` 注入任何事件）。
+pub async fn serve(
+    link: Link,
+    opts: HostOptions,
+    source: Box<dyn ScreenSource>,
+    sink: Box<dyn InputSink>,
+) -> Result<HostReport, NetError> {
+    match admit(link, opts, |_| Ok::<(), String>(())).await? {
+        Admission::Accepted(accepted, ()) if accepted.purpose().picture() => {
+            accepted.serve_picture(source, sink).await
+        }
+        Admission::Accepted(accepted, ()) => accepted.serve_quiet().await,
+        Admission::Refused(why) => Err(NetError::Connect(why)),
     }
-    let mut receiver = InputReceiver::new();
-    let mut keys = KeyState::new();
-    let mut file_tasks: Vec<JoinHandle<Result<Vec<FileResult>, NetError>>> = Vec::new();
-    // 会话结束时通知剪贴板同步停下（它的流要等连接关闭才会断）。
-    let (stop_clip, clip_stopped) = tokio::sync::watch::channel(false);
-    // 剪贴板：双方都支持、本机允许并且有剪贴板时才同步。
-    let clipboard = opts
-        .clipboard
-        .clone()
-        .filter(|_| opts.permissions.clipboard && caps.has(Caps::CLIPBOARD));
-    // 控制端显示画面的区域（宽 << 16 | 高；0 表示不限），由“画面区域”流更新（见 StreamKind::View）
-    let view = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let view_ok = caps.has(Caps::VIEW_SIZE);
-    let audio = opts
-        .audio
-        .clone()
-        .filter(|_| opts.permissions.audio && caps.has(Caps::AUDIO));
-    let (mut input_events, mut bad_datagrams) = (0u64, 0u64);
-    let mut input_denied = 0u64;
-    let rtt_us = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
-    // 两端都支持 H.264 就用它，否则用块编码。
-    let encoder: Box<dyn VideoEncoder> = if caps.common(Caps::H264) == Caps::H264 {
-        Box::new(H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy))
-    } else {
-        Box::new(TileEncoder::new())
-    };
-    let codec = encoder.codec();
-    let backend = Arc::new(Mutex::new(String::new()));
-    let (jobs, encoded_rx) = spawn_encoder(encoder, Arc::clone(&backend));
-    // 详情面板：对方支持时每秒发一次本机状态；本机到路由器的往返在后台测
-    let send_stats = caps.has(Caps::HOST_STATS);
-    let router_ms = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
-    let router_task =
-        send_stats.then(|| tokio::spawn(crate::gateway::watch_router(Arc::clone(&router_ms))));
-    let mut screen_size = (0u16, 0u16);
-    let mut media = MediaSender::detached(
-        SenderConfig {
-            fps: opts.fps,
-            start_bps: opts.start_bps,
-            min_bps: MIN_BPS,
-            max_bps: opts.max_bps,
-            profile: Profile::select(rtt_us, false, false),
-            deadline_us: FRAME_DEADLINE_US,
-            max_payload: link.max_payload(),
-            estimator: EstimatorKind::PRODUCT,
-            policy: opts.policy,
-        },
-        codec,
-    );
-    crate::note!(info, "内容策略：{}", opts.policy.name);
-    media.set_reports(true);
-    // 画面静止时定期探测链路，会话开始先探测再出第一幅画面（对端能测填充包的包串速率时）
-    media.set_idle_probe(caps.has(Caps::PROBE_TRAIN));
-    // 环境变量 PEERDESK_START_PROBE=0 关掉起步探测（真实程序平台做对照用，见 scripts/trace-lab.py）
-    let start_probe = std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0");
-    media.set_start_probe(start_probe && caps.has(Caps::PROBE_TRAIN));
-    // 对端的反馈里探测结果带组号：打开运行中探测（应用受限时降过码率之后核实、码率偏低时往上探）
-    media.set_probe_ids(caps.has(Caps::PROBE_TRAIN) && caps.has(Caps::PROBE_ID));
-    // 双方都支持 RS 纠错时用它（老版本只认异或）
-    media.set_fec(if caps.has(Caps::FEC_RS) {
-        Fec::Rs
-    } else {
-        Fec::Xor
-    });
-    let mut encoded_rx = encoded_rx;
-    // 判断画面变没变：来源会报告变化计数时用它；否则和上一幅比较。
-    let mut last_seq: Option<u64> = None;
-    let mut last_screen: Option<Frame> = None;
-    // 告诉采集端的编码尺寸（变了才再告诉）
-    let mut target_size: Option<(u16, u16)> = None;
-    // 编码线程正在编一帧时不再派新的；这期间画面变了先记下，编完再编最新的那一幅（不排队）。
-    let mut encoding = false;
-    let mut pending_change = false;
-    // 操作到画面（见 peerdesk_core::reaction）：帧包含到第几个输入、本端各段的时间。本端的统计行总是有；
-    // 戳只在对方也支持时发。`encoding_changed` 是正在编的那一帧画面变没变（没变的是补清晰等）。
-    let send_stamps = caps.has(Caps::INPUT_STAMP);
-    let mut stamper = HostStamper::new();
-    let mut encoding_changed = false;
+}
 
-    // 每秒一行统计写进日志，用户发日志就能看到真实效果。
-    let mut stats_tick = tokio::time::interval(STATS_EVERY);
-    // 发送节奏（实验，默认关闭：关闭时队列每次一下发空，和原来一样）。见 peerdesk_core::pacer。
-    let pacing = opts.pacing;
-    let mut pacer = peerdesk_core::pacer::Pacer::new(link.now());
-    let mut pace_tick = tokio::time::interval(Duration::from_millis(2));
-    let mut cc_tick = tokio::time::interval(CC_TICK);
-    cc_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    pace_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut last_stats = media.stats();
-    let mut last_encode_us = 0u64;
-    let mut encode_window = crate::diag::EncodeWindow::default();
-    let mut last_budget = 0usize;
-    let mut last_quic = link.quic_stats();
-    // 这一秒里编码和准备画面的总耗时、帧数（统计行用平均值，单帧的值跳得厉害）
-    let mut window = (0u64, 0u64, 0u64);
-    // 会话记录：握手完成、循环开始时打开（见 crate::host_record）。本端自己出的错记在 `failed` 里，决定结束原因。
-    let mut journal = opts.record.as_ref().and_then(|setup| {
-        let params = RecordParams {
-            session_id: link.session_id().ok(),
-            caps: caps.0,
-            codec: if codec == Codec::H264 { "h264" } else { "tile" },
-            estimator: media.estimator(),
-            policy: opts.policy.name,
-            fps: opts.fps,
-            start_bps: opts.start_bps,
-            max_bps: opts.max_bps,
-            wall_start_us: wall_now_us(),
+impl Accepted {
+    /// 提供画面、收键鼠输入、收文件，直到任一方结束。
+    #[allow(clippy::too_many_lines)]
+    pub async fn serve_picture(
+        self,
+        mut source: Box<dyn ScreenSource>,
+        mut sink: Box<dyn InputSink>,
+    ) -> Result<HostReport, NetError> {
+        let Accepted {
+            link,
+            opts,
+            mut session,
+            mut ctrl_send,
+            mut ctrl_rx,
+            suite,
+            caps,
+            mut tracer,
+            trace,
+            purpose: _,
+        } = self;
+        // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
+        let mut frame_log = crate::framelog::FrameLog::from_env();
+
+        let mut ticker =
+            tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(opts.fps)));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // 画面一变就取、就编，不等节拍（节拍平均多等半个间隔，60 Hz 时约 8 ms、最多 16.7 ms：
+        // 2026-11-29 Windows 被控实测，“注入→画面变了”里就含着这一段）。节拍还在：补清晰、检查超时照旧按它走。
+        let frame_wake = Arc::new(tokio::sync::Notify::new());
+        {
+            let wake = Arc::clone(&frame_wake);
+            source.on_new_frame(Arc::new(move || wake.notify_one()));
+        }
+        let mut receiver = InputReceiver::new();
+        let mut keys = KeyState::new();
+        let mut file_tasks: Vec<JoinHandle<Result<Vec<FileResult>, NetError>>> = Vec::new();
+        // 会话结束时通知剪贴板同步停下（它的流要等连接关闭才会断）。
+        let (stop_clip, clip_stopped) = tokio::sync::watch::channel(false);
+        // 剪贴板：双方都支持、本机允许并且有剪贴板时才同步。
+        let clipboard = opts
+            .clipboard
+            .clone()
+            .filter(|_| opts.permissions.clipboard && caps.has(Caps::CLIPBOARD));
+        // 控制端显示画面的区域（宽 << 16 | 高；0 表示不限），由“画面区域”流更新（见 StreamKind::View）
+        let view = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let view_ok = caps.has(Caps::VIEW_SIZE);
+        let audio = opts
+            .audio
+            .clone()
+            .filter(|_| opts.permissions.audio && caps.has(Caps::AUDIO));
+        let (mut input_events, mut bad_datagrams) = (0u64, 0u64);
+        let mut input_denied = 0u64;
+        let rtt_us = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
+        // 两端都支持 H.264 就用它，否则用块编码。
+        let encoder: Box<dyn VideoEncoder> = if caps.common(Caps::H264) == Caps::H264 {
+            Box::new(H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy))
+        } else {
+            Box::new(TileEncoder::new())
         };
-        HostJournal::open(setup, &params, link.now(), last_quic)
-    });
-    let mut failed = false;
+        let codec = encoder.codec();
+        let backend = Arc::new(Mutex::new(String::new()));
+        let (jobs, encoded_rx) = spawn_encoder(encoder, Arc::clone(&backend));
+        // 详情面板：对方支持时每秒发一次本机状态；本机到路由器的往返在后台测
+        let send_stats = caps.has(Caps::HOST_STATS);
+        let router_ms = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+        let router_task =
+            send_stats.then(|| tokio::spawn(crate::gateway::watch_router(Arc::clone(&router_ms))));
+        let mut screen_size = (0u16, 0u16);
+        let mut media = MediaSender::detached(
+            SenderConfig {
+                fps: opts.fps,
+                start_bps: opts.start_bps,
+                min_bps: MIN_BPS,
+                max_bps: opts.max_bps,
+                profile: Profile::select(rtt_us, false, false),
+                deadline_us: FRAME_DEADLINE_US,
+                max_payload: link.max_payload(),
+                estimator: EstimatorKind::PRODUCT,
+                policy: opts.policy,
+            },
+            codec,
+        );
+        crate::note!(info, "内容策略：{}", opts.policy.name);
+        media.set_reports(true);
+        // 画面静止时定期探测链路，会话开始先探测再出第一幅画面（对端能测填充包的包串速率时）
+        media.set_idle_probe(caps.has(Caps::PROBE_TRAIN));
+        // 环境变量 PEERDESK_START_PROBE=0 关掉起步探测（真实程序平台做对照用，见 scripts/trace-lab.py）
+        let start_probe = std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0");
+        media.set_start_probe(start_probe && caps.has(Caps::PROBE_TRAIN));
+        // 对端的反馈里探测结果带组号：打开运行中探测（应用受限时降过码率之后核实、码率偏低时往上探）
+        media.set_probe_ids(caps.has(Caps::PROBE_TRAIN) && caps.has(Caps::PROBE_ID));
+        // 双方都支持 RS 纠错时用它（老版本只认异或）
+        media.set_fec(if caps.has(Caps::FEC_RS) {
+            Fec::Rs
+        } else {
+            Fec::Xor
+        });
+        let mut encoded_rx = encoded_rx;
+        // 判断画面变没变：来源会报告变化计数时用它；否则和上一幅比较。
+        let mut last_seq: Option<u64> = None;
+        let mut last_screen: Option<Frame> = None;
+        // 告诉采集端的编码尺寸（变了才再告诉）
+        let mut target_size: Option<(u16, u16)> = None;
+        // 编码线程正在编一帧时不再派新的；这期间画面变了先记下，编完再编最新的那一幅（不排队）。
+        let mut encoding = false;
+        let mut pending_change = false;
+        // 操作到画面（见 peerdesk_core::reaction）：帧包含到第几个输入、本端各段的时间。本端的统计行总是有；
+        // 戳只在对方也支持时发。`encoding_changed` 是正在编的那一帧画面变没变（没变的是补清晰等）。
+        let send_stamps = caps.has(Caps::INPUT_STAMP);
+        let mut stamper = HostStamper::new();
+        let mut encoding_changed = false;
 
-    let end = loop {
-        tokio::select! {
-            // 按顺序检查：先处理收到的数据报（输入、反馈）和控制消息，最后才采集、编码下一帧。
-            // 编码可能要好几毫秒；不这样排，编码期间到达的输入要排在后面。
-            biased;
-            datagram = link.recv() => match datagram {
-                Ok((header, payload)) => match header.channel {
-                    Channel::Input => match receiver.on_packet(&payload) {
-                        Ok(events) => {
-                            let count = u64::try_from(events.len()).unwrap_or(u64::MAX);
-                            if opts.permissions.input {
-                                for event in &events {
-                                    keys.apply(event);
-                                    sink.inject(event);
+        // 每秒一行统计写进日志，用户发日志就能看到真实效果。
+        let mut stats_tick = tokio::time::interval(STATS_EVERY);
+        // 发送节奏（实验，默认关闭：关闭时队列每次一下发空，和原来一样）。见 peerdesk_core::pacer。
+        let pacing = opts.pacing;
+        let mut pacer = peerdesk_core::pacer::Pacer::new(link.now());
+        let mut pace_tick = tokio::time::interval(Duration::from_millis(2));
+        let mut cc_tick = tokio::time::interval(CC_TICK);
+        cc_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        pace_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut last_stats = media.stats();
+        let mut last_encode_us = 0u64;
+        let mut encode_window = crate::diag::EncodeWindow::default();
+        let mut last_budget = 0usize;
+        let mut last_quic = link.quic_stats();
+        // 这一秒里编码和准备画面的总耗时、帧数（统计行用平均值，单帧的值跳得厉害）
+        let mut window = (0u64, 0u64, 0u64);
+        // 会话记录：握手完成、循环开始时打开（见 crate::host_record）。本端自己出的错记在 `failed` 里，决定结束原因。
+        let mut journal = opts.record.as_ref().and_then(|setup| {
+            let params = RecordParams {
+                session_id: link.session_id().ok(),
+                caps: caps.0,
+                codec: if codec == Codec::H264 { "h264" } else { "tile" },
+                estimator: media.estimator(),
+                policy: opts.policy.name,
+                fps: opts.fps,
+                start_bps: opts.start_bps,
+                max_bps: opts.max_bps,
+                wall_start_us: wall_now_us(),
+            };
+            HostJournal::open(setup, &params, link.now(), last_quic)
+        });
+        let mut failed = false;
+
+        let end = loop {
+            tokio::select! {
+                // 按顺序检查：先处理收到的数据报（输入、反馈）和控制消息，最后才采集、编码下一帧。
+                // 编码可能要好几毫秒；不这样排，编码期间到达的输入要排在后面。
+                biased;
+                datagram = link.recv() => match datagram {
+                    Ok((header, payload)) => match header.channel {
+                        Channel::Input => match receiver.on_packet(&payload) {
+                            Ok(events) => {
+                                let count = u64::try_from(events.len()).unwrap_or(u64::MAX);
+                                if opts.permissions.input {
+                                    for event in &events {
+                                        keys.apply(event);
+                                        sink.inject(event);
+                                    }
+                                    if events.iter().any(peerdesk_core::reaction::counts) {
+                                        stamper.injected(link.now(), receiver.next_expected());
+                                    }
+                                    input_events = input_events.saturating_add(count);
+                                } else {
+                                    // 没有输入权限：丢弃，但照常确认，免得对端一直重发。
+                                    input_denied = input_denied.saturating_add(count);
                                 }
-                                if events.iter().any(peerdesk_core::reaction::counts) {
-                                    stamper.injected(link.now(), receiver.next_expected());
+                                let ack = receiver.next_expected().to_be_bytes();
+                                if let Err(e) = link.send(Channel::Input, &ack) { break e.to_string(); }
+                            }
+                            Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
+                        },
+                        // 控制通道的数据报是观看端的反馈：哪些帧到了、链路有没有积压。
+                        Channel::Control => match media.on_feedback_datagram(link.now(), &payload) {
+                            Ok(again) => {
+                                if let Some(j) = &journal {
+                                    j.feedback(link.now(), &media);
+                                    j.measures(&mut media);
                                 }
-                                input_events = input_events.saturating_add(count);
-                            } else {
-                                // 没有输入权限：丢弃，但照常确认，免得对端一直重发。
-                                input_denied = input_denied.saturating_add(count);
+                                // 已经有定论的帧（送到了、或接收端放弃了）的包不再发
+                                pacer.retain(|o| media.wanted(o));
+                                pacer.push_front(again);
+                                if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
                             }
-                            let ack = receiver.next_expected().to_be_bytes();
-                            if let Err(e) = link.send(Channel::Input, &ack) { break e.to_string(); }
+                            Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
+                        },
+                        Channel::Cursor | Channel::Video | Channel::Clipboard | Channel::File | Channel::Audio => {
+                            bad_datagrams = bad_datagrams.saturating_add(1);
                         }
-                        Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
                     },
-                    // 控制通道的数据报是观看端的反馈：哪些帧到了、链路有没有积压。
-                    Channel::Control => match media.on_feedback_datagram(link.now(), &payload) {
-                        Ok(again) => {
-                            if let Some(j) = &journal {
-                                j.feedback(link.now(), &media);
-                                j.measures(&mut media);
-                            }
-                            // 已经有定论的帧（送到了、或接收端放弃了）的包不再发
-                            pacer.retain(|o| media.wanted(o));
-                            pacer.push_front(again);
-                            if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
-                        }
-                        Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
-                    },
-                    Channel::Cursor | Channel::Video | Channel::Clipboard | Channel::File | Channel::Audio => {
-                        bad_datagrams = bad_datagrams.saturating_add(1);
-                    }
+                    Err(NetError::Closed(why)) => break why,
+                    Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
                 },
-                Err(NetError::Closed(why)) => break why,
-                Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
-            },
-            stream = link.accept_stream() => match stream {
-                Ok((mut send, mut recv)) => {
-                    let root = opts.recv_root.clone();
-                    let allowed = opts.permissions.files;
-                    #[cfg(feature = "terminal")]
-                    let terminal = opts.permissions.terminal;
-                    #[cfg(feature = "terminal")]
-                    let device = crate::identity::to_hex(link.peer_fingerprint());
-                    let clipboard = clipboard.clone();
-                    let files = caps.has(Caps::CLIPBOARD_FILES);
-                    let audio = audio.clone();
-                    let view = Arc::clone(&view);
-                    let link = Arc::clone(&link);
-                    let mut clip_stopped = clip_stopped.clone();
-                    file_tasks.push(tokio::spawn(async move {
-                        match read_kind(&mut recv).await? {
-                            StreamKind::File if !allowed => {
-                                let abort = FileMsg::Abort { reason: "file transfer not permitted".into() };
-                                let _ = write_file_msg(&mut send, &abort).await;
-                                let _ = send.finish();
-                                Err(NetError::Protocol("没有文件传输权限"))
-                            }
-                            StreamKind::File => receive_files(send, recv, &root, caps).await,
-                            StreamKind::Clipboard => {
-                                let Some(clipboard) = clipboard else {
-                                    return Err(NetError::Protocol("没有协商剪贴板，或者本机不允许"));
-                                };
-                                tokio::select! {
-                                    r = crate::clipsync::run(send, recv, clipboard.0, Limits::DEFAULT, files) => r?,
-                                    _ = clip_stopped.wait_for(|stop| *stop) => {}
+                stream = link.accept_stream() => match stream {
+                    Ok((send, mut recv)) => {
+                        let tools = ToolContext::new(&opts, &link, caps);
+                        let clipboard = clipboard.clone();
+                        let files = caps.has(Caps::CLIPBOARD_FILES);
+                        let audio = audio.clone();
+                        let view = Arc::clone(&view);
+                        let link = Arc::clone(&link);
+                        let mut clip_stopped = clip_stopped.clone();
+                        file_tasks.push(tokio::spawn(async move {
+                            match read_kind(&mut recv).await? {
+                                kind @ (StreamKind::File | StreamKind::Browse | StreamKind::Terminal) => {
+                                    serve_tool_stream(kind, send, recv, &tools).await
                                 }
-                                Ok(Vec::new())
-                            }
-                            StreamKind::Audio => {
-                                let Some(audio) = audio else {
-                                    return Err(NetError::Protocol("没有协商声音，或者本机不允许"));
-                                };
-                                // 声音流开着就一直发：控制端关掉声音（流结束）或会话结束时停
-                                let stopped = async move {
-                                    let _ = clip_stopped.wait_for(|stop| *stop).await;
-                                };
-                                crate::audio::send(&link, audio.0.as_ref(), recv, stopped).await?;
-                                drop(send);
-                                Ok(Vec::new())
-                            }
-                            StreamKind::View if !view_ok => {
-                                Err(NetError::Protocol("没有协商画面区域"))
-                            }
-                            // 控制端窗口大小：每次 4 字节，流结束（控制端走了）就停
-                            StreamKind::View => {
-                                let mut buf = [0u8; 4];
-                                while recv.read_exact(&mut buf).await.is_ok() {
-                                    view.store(u32::from_be_bytes(buf), std::sync::atomic::Ordering::Relaxed);
+                                StreamKind::Clipboard => {
+                                    let Some(clipboard) = clipboard else {
+                                        return Err(NetError::Protocol("没有协商剪贴板，或者本机不允许"));
+                                    };
+                                    tokio::select! {
+                                        r = crate::clipsync::run(send, recv, clipboard.0, Limits::DEFAULT, files) => r?,
+                                        _ = clip_stopped.wait_for(|stop| *stop) => {}
+                                    }
+                                    Ok(Vec::new())
                                 }
-                                drop(send);
-                                Ok(Vec::new())
+                                StreamKind::Audio => {
+                                    let Some(audio) = audio else {
+                                        return Err(NetError::Protocol("没有协商声音，或者本机不允许"));
+                                    };
+                                    // 声音流开着就一直发：控制端关掉声音（流结束）或会话结束时停
+                                    let stopped = async move {
+                                        let _ = clip_stopped.wait_for(|stop| *stop).await;
+                                    };
+                                    crate::audio::send(&link, audio.0.as_ref(), recv, stopped).await?;
+                                    drop(send);
+                                    Ok(Vec::new())
+                                }
+                                StreamKind::View if !view_ok => {
+                                    Err(NetError::Protocol("没有协商画面区域"))
+                                }
+                                // 控制端窗口大小：每次 4 字节，流结束（控制端走了）就停
+                                StreamKind::View => {
+                                    let mut buf = [0u8; 4];
+                                    while recv.read_exact(&mut buf).await.is_ok() {
+                                        view.store(u32::from_be_bytes(buf), std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    drop(send);
+                                    Ok(Vec::new())
+                                }
+                                StreamKind::Control | StreamKind::Signal | StreamKind::Crash => {
+                                    Err(NetError::Protocol("会话里不该出现这种流"))
+                                }
                             }
-                            // 文件管理：和文件传输用同一个权限开关
-                            StreamKind::Browse => {
-                                crate::browse::serve_with(send, recv, allowed, &crate::files::Progress::default(), caps).await
-                            }
-                            #[cfg(feature = "terminal")]
-                            StreamKind::Terminal => {
-                                crate::term::serve(send, recv, terminal, &device).await?;
-                                Ok(Vec::new())
-                            }
-                            #[cfg(not(feature = "terminal"))]
-                            StreamKind::Terminal => Err(NetError::Protocol("这个构建没有终端功能")),
-                            StreamKind::Control | StreamKind::Signal | StreamKind::Crash => {
-                                Err(NetError::Protocol("会话里不该出现这种流"))
-                            }
+                        }));
+                    }
+                    Err(e) => break e.to_string(),
+                },
+                msg = ctrl_rx.recv() => match msg {
+                    Some(Control::Ping { nonce }) => {
+                        let pong = write_control(&mut ctrl_send, &Control::Pong { nonce }).await;
+                 if let Err(e) = pong { break e.to_string(); }
+                    }
+                    Some(Control::Bye) => break crate::reason::PEER_ENDED.to_owned(),
+                    // 控制流断了：网络断开时报网络原因（控制端据此换通道重连），否则是对端结束。
+                    None => break link.lost_reason().unwrap_or_else(|| crate::reason::PEER_ENDED.to_owned()),
+                    Some(
+                        Control::Hello { .. }
+                        | Control::Accept { .. }
+                        | Control::Reject { .. }
+                        | Control::Pong { .. }
+                        | Control::AuthStart { .. }
+                        | Control::AuthProof { .. },
+                    ) => {}
+                },
+                // 编码线程交回一帧：切片发出。
+                done = encoded_rx.recv() => {
+                    encoding = false;
+                    // 编的这段时间里画面又变了：马上去编最新的那一幅，不等下一个节拍
+                    if pending_change {
+                        frame_wake.notify_one();
+                    }
+                    let (job, result, took, convert, timing, changed, captured_at) = match done {
+                        Some(done) => done,
+                        None => {
+                            failed = true;
+                            break "编码线程结束".to_owned();
                         }
-                    }));
+                    };
+                    // CPU 跟不上的判断只算在算的时间：等显卡读回（和它的锁）的时间扣掉
+                    media.set_encode_time(timing.busy_us(took), timing.hardware);
+                    if timing.dropped {
+                        media.encoder_dropped(link.now());
+                    }
+                    last_encode_us = took;
+                    window = (window.0.saturating_add(took), window.1.saturating_add(convert), window.2 + 1);
+                    encode_window.add(took, &timing, result.as_ref().ok().and_then(|(e, _)| e.as_ref()).map(|e| e.payload.len()));
+                    last_budget = job.budget;
+                    media.set_max_payload(link.max_payload());
+                    let info = encoded_info(&result);
+                    let out = match result.and_then(|(encoded, refine)| media.finish_frame(link.now(), &job, encoded, refine)) {
+                        Ok(out) => out,
+                        Err(e) => {
+                            failed = true;
+                            break e.to_string();
+                        }
+                    };
+                    if let Some(j) = &journal {
+                        let now = link.now();
+                        j.frame(now, frame_record(&job, took, &timing, info, changed, now.since(captured_at)));
+                    }
+                    if frame_log.enabled() {
+                        let bytes = out.iter().map(|o| o.body.len()).sum::<usize>();
+                        frame_log.compressed(job.frame_id, crate::framelog::unix_us(), u64::try_from(bytes).unwrap_or(u64::MAX));
+                    }
+                    // 这一帧第一次带上新输入（或者是它后面重复的几帧）：戳先于画面的分片发出
+                    if let Some(stamp) = stamper.encoded(link.now(), job.frame_id).filter(|_| send_stamps) {
+                        let _ = link.send(Channel::Control, &stamp.encode());
+                    }
+                    if out.is_empty() {
+                        continue;
+                    }
+                    pacer.push(out);
+                    if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                    tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
                 }
-                Err(e) => break e.to_string(),
-            },
-            msg = ctrl_rx.recv() => match msg {
-                Some(Control::Ping { nonce }) => {
-                    let pong = write_control(&mut ctrl_send, &Control::Pong { nonce }).await;
-             if let Err(e) = pong { break e.to_string(); }
+                _ = cc_tick.tick() => {
+                    // 网络控制器的定时任务：应用受限的预算、定期探测；要探测时交给节奏器发
+                    media.on_tick(link.now());
+                    if let Some(j) = &journal {
+                        j.measures(&mut media);
+                    }
+                    for cluster in media.take_probes() {
+                        pacer.push_probe(cluster);
+                    }
+                    if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
                 }
-                Some(Control::Bye) => break crate::reason::PEER_ENDED.to_owned(),
-                // 控制流断了：网络断开时报网络原因（控制端据此换通道重连），否则是对端结束。
-                None => break link.lost_reason().unwrap_or_else(|| crate::reason::PEER_ENDED.to_owned()),
-                Some(
-                    Control::Hello { .. }
-                    | Control::Accept { .. }
-                    | Control::Reject { .. }
-                    | Control::Pong { .. }
-                    | Control::AuthStart { .. }
-                    | Control::AuthProof { .. },
-                ) => {}
-            },
-            // 编码线程交回一帧：切片发出。
-            done = encoded_rx.recv() => {
-                encoding = false;
-                // 编的这段时间里画面又变了：马上去编最新的那一幅，不等下一个节拍
-                if pending_change {
-                    frame_wake.notify_one();
+                _ = pace_tick.tick(), if !pacer.is_empty() => {
+                    if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
                 }
-                let (job, result, took, convert, timing, changed, captured_at) = match done {
-                    Some(done) => done,
-                    None => {
+                _ = stats_tick.tick() => {
+                    let now = media.stats();
+                    // 这一秒的平均编码耗时；这一秒没编码（画面静止）时沿用上一帧的
+                    let (encode_us, convert_us) = match window {
+                        (sum, conv, n) if n > 0 => (sum / n, conv / n),
+                        _ => (last_encode_us, 0),
+                    };
+                    window = (0, 0, 0);
+                    crate::note!(info, target: "peerdesk::stats",
+                        "发送 帧 {} 关键帧 {} 画面 {} kbps 线上 {} kbps 目标 {} kbps 帧率上限 {} 编码 {} ms（其中准备画面 {} ms） 在途 {} KB 丢失 {} 重传 {} RTT {} ms 估计器 {} 纠错 {}‰ 画像 {}",
+                        now.frames.saturating_sub(last_stats.frames),
+                        now.keyframes.saturating_sub(last_stats.keyframes),
+                        now.video_bytes.saturating_sub(last_stats.video_bytes) * 8 / 1000,
+                        now.wire_bytes.saturating_sub(last_stats.wire_bytes) * 8 / 1000,
+                        media.rate_bps() / 1000,
+                        media.fps(),
+                        encode_us / 1000,
+                        convert_us / 1000,
+                        media.in_flight() / 1024,
+                        now.lost.saturating_sub(last_stats.lost),
+                        now.retransmitted.saturating_sub(last_stats.retransmitted),
+                        link.rtt().as_millis(),
+                        media.estimator(),
+                        media.fec_permille(),
+                        media.profile_name(),
+                    );
+                    // 各模块这一秒的细节（见 crate::diag）：采集、编码、发送端、码率估计、QUIC，加上各模块的决定
+                    if let Some(line) = source.stats_line() {
+                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                    }
+                    if let Some(line) = encode_window.take_line() {
+                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                    }
+                    if let Some(line) = stamper.take_line() {
+                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                    }
+                    crate::note!(info, target: "peerdesk::stats",
+                        "发送端 每帧预算 {} KB，在途 {} KB，排队待发 {} KB；收到重传请求 {} 片，重传 {} 片，\
+                         没重传（刚重传过、可能还在路上）{} 片，没重传（这轮额度用完）{} 片；判定丢帧 {}",
+                        last_budget / 1024,
+                        media.in_flight() / 1024,
+                        pacer.queued_bytes() / 1024,
+                        now.nack_requests.saturating_sub(last_stats.nack_requests),
+                        now.retransmitted.saturating_sub(last_stats.retransmitted),
+                        now.resend_skipped.saturating_sub(last_stats.resend_skipped),
+                        now.resend_capped.saturating_sub(last_stats.resend_capped),
+                        now.lost.saturating_sub(last_stats.lost),
+                    );
+                    if let Some(line) = media.controller_line() {
+                        crate::note!(info, target: "peerdesk::stats", "{line}");
+                    } else if let Some(o) = media.last_observation() {
+                        crate::note!(info, target: "peerdesk::stats",
+                            "码率估计 最近反馈：排队 {} ms，延迟趋势 {} ms，丢包 {}‰，送达 {} kbps，包串测速 {} kbps",
+                            o.feedback.queue_delay_us / 1000,
+                            crate::diag::signed_tenths(o.ext.trend_tenth_ms),
+                            o.feedback.loss_permille,
+                            u64::from(o.feedback.recv_bytes_per_s) * 8 / 1000,
+                            u64::from(o.ext.train_bytes_per_s) * 8 / 1000,
+                        );
+                    }
+                    let quic = link.quic_stats();
+                    crate::note!(info, target: "peerdesk::stats", "{}", crate::diag::quic_line(&last_quic, &quic));
+                    last_quic = quic;
+                    if let Some(j) = journal.as_mut() {
+                        j.second(link.now(), now, quic, input_events.saturating_add(input_denied));
+                    }
+                    let events = media.take_timed_events();
+                    if let Some(j) = &journal {
+                        j.decisions(&events);
+                    }
+                    for (_, event) in events {
+                        crate::note!(info, target: "peerdesk::stats", "决定 {event}");
+                    }
+                    if send_stats {
+                        let stats = peerdesk_core::stats::HostStats {
+                            encoder: backend.lock().map(|b| b.clone()).unwrap_or_default(),
+                            width: screen_size.0,
+                            height: screen_size.1,
+                            fps: u16::try_from(now.frames.saturating_sub(last_stats.frames)).unwrap_or(u16::MAX),
+                            fps_cap: u16::try_from(media.fps()).unwrap_or(u16::MAX),
+                            encode_ms: u16::try_from(encode_us / 1000).unwrap_or(u16::MAX),
+                            target_kbps: u32::try_from(media.rate_bps() / 1000).unwrap_or(u32::MAX),
+                            sent_kbps: u32::try_from(now.video_bytes.saturating_sub(last_stats.video_bytes) * 8 / 1000).unwrap_or(u32::MAX),
+                            fec_permille: media.fec_permille(),
+                            profile: media.profile_name().to_owned(),
+                            router_ms: u16::try_from(router_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(peerdesk_core::stats::UNKNOWN),
+                        };
+                        if let Ok(bytes) = stats.encode() {
+                            let _ = link.send(Channel::Control, &bytes);
+                        }
+                    }
+                    last_stats = now;
+                }
+                () = tick_or_wake(&mut ticker, &frame_wake) => {
+                    // 先取变化计数再取画面：中间变了的话，下一帧会再编一次，不会漏。
+                    let seq = source.change_seq();
+                    let Some(frame) = source.frame() else {
+                        // 画面来源结束：正在编的那一帧编完发出去再结束。
+                        let last = if encoding { encoded_rx.recv().await } else { None };
+                        if let (Some(j), Some((job, r, took, _, timing, changed, captured_at))) = (&journal, &last) {
+                            let now = link.now();
+                            j.frame(now, frame_record(job, *took, timing, encoded_info(r), *changed, now.since(*captured_at)));
+                        }
+                        let last = last.and_then(|(job, r, _, _, _, _, _)| r.ok().map(|(e, f)| (job, e, f)));
+                        media.set_max_payload(link.max_payload());
+                        let out = last.map(|(job, e, f)| media.finish_frame(link.now(), &job, e, f).unwrap_or_default());
+                        out.unwrap_or_default().iter().for_each(|o| drop(link.send_flags(Channel::Video, o.flags, &o.body)));
+                        break "画面来源结束".to_owned();
+                    };
+                    screen_size = frame.size();
+                    let captured = crate::framelog::unix_us();
+                    let captured_at = link.now();
+                    let changed = match seq {
+                        Some(seq) => last_seq.replace(seq) != Some(seq),
+                        None => {
+                            let changed = !last_screen.as_ref().is_some_and(|l| l.same_content(&frame));
+                            if changed {
+                                last_screen = Some(frame.clone());
+                            }
+                            changed
+                        }
+                    };
+                    pending_change |= changed;
+                    if changed {
+                        media.screen_changed(link.now());
+                        frame_log.changed(captured);
+                        stamper.changed(captured_at, Busy::of(encoding, encoding_changed));
+                    }
+                    // 每一轮都检查迟迟没有确认的帧（不能只在编帧时查：关键帧没确认时根本不编帧）
+                    media.expire_unacked(link.now());
+                    // 控制端窗口大小（变了的话画面不动也要按新尺寸编一帧）
+                    let packed = view.load(std::sync::atomic::Ordering::Relaxed);
+                    media.set_view(Some((
+                        u16::try_from(packed >> 16).unwrap_or(0),
+                        u16::try_from(packed & 0xffff).unwrap_or(0),
+                    )));
+                    // 编码尺寸告诉采集端：能在显卡上缩放的来源之后就按它采（变了才告诉）
+                    let target = peerdesk_core::scale::even_size(
+                        media.encode_size(source.native_size().unwrap_or(screen_size)),
+                    );
+                    if target_size.replace(target) != Some(target) {
+                        source.set_target_size(target);
+                    }
+                    // 在途数据超过上限：这一帧不编，变化攒着，等确认之后编最新的画面。
+                    // （被在途上限、节奏器拦下时 frame_gate 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
+                    let pacer_busy = pacer.busy(media.pacing_bps(pacing), 1_000_000 / u64::from(opts.fps.max(1)));
+                    let wanted = pending_change || media.wants_frame();
+                    if encoding {
+                        continue;
+                    }
+                    if !media.frame_gate(link.now(), wanted, pacer_busy) {
+                        // 有带输入的变化等着却被网络挡住：记下（没有等着的时候这是空操作）
+                        stamper.gated();
+                        continue;
+                    }
+                    let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
+                    let job = media.start_frame(link.now(), rtt);
+                    frame_log.encoded(job.frame_id, captured);
+                    stamper.dispatched(link.now(), job.frame_id);
+                    encoding_changed = std::mem::take(&mut pending_change);
+                    if jobs.send((job, frame, encoding_changed, captured_at)).is_err() {
                         failed = true;
                         break "编码线程结束".to_owned();
                     }
-                };
-                // CPU 跟不上的判断只算在算的时间：等显卡读回（和它的锁）的时间扣掉
-                media.set_encode_time(timing.busy_us(took), timing.hardware);
-                if timing.dropped {
-                    media.encoder_dropped(link.now());
+                    encoding = true;
                 }
-                last_encode_us = took;
-                window = (window.0.saturating_add(took), window.1.saturating_add(convert), window.2 + 1);
-                encode_window.add(took, &timing, result.as_ref().ok().and_then(|(e, _)| e.as_ref()).map(|e| e.payload.len()));
-                last_budget = job.budget;
-                media.set_max_payload(link.max_payload());
-                let info = encoded_info(&result);
-                let out = match result.and_then(|(encoded, refine)| media.finish_frame(link.now(), &job, encoded, refine)) {
-                    Ok(out) => out,
-                    Err(e) => {
-                        failed = true;
-                        break e.to_string();
-                    }
-                };
-                if let Some(j) = &journal {
-                    let now = link.now();
-                    j.frame(now, frame_record(&job, took, &timing, info, changed, now.since(captured_at)));
-                }
-                if frame_log.enabled() {
-                    let bytes = out.iter().map(|o| o.body.len()).sum::<usize>();
-                    frame_log.compressed(job.frame_id, crate::framelog::unix_us(), u64::try_from(bytes).unwrap_or(u64::MAX));
-                }
-                // 这一帧第一次带上新输入（或者是它后面重复的几帧）：戳先于画面的分片发出
-                if let Some(stamp) = stamper.encoded(link.now(), job.frame_id).filter(|_| send_stamps) {
-                    let _ = link.send(Channel::Control, &stamp.encode());
-                }
-                if out.is_empty() {
-                    continue;
-                }
-                pacer.push(out);
-                if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
-                tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
             }
-            _ = cc_tick.tick() => {
-                // 网络控制器的定时任务：应用受限的预算、定期探测；要探测时交给节奏器发
-                media.on_tick(link.now());
-                if let Some(j) = &journal {
-                    j.measures(&mut media);
-                }
-                for cluster in media.take_probes() {
-                    pacer.push_probe(cluster);
-                }
-                if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
-            }
-            _ = pace_tick.tick(), if !pacer.is_empty() => {
-                if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
-            }
-            _ = stats_tick.tick() => {
-                let now = media.stats();
-                // 这一秒的平均编码耗时；这一秒没编码（画面静止）时沿用上一帧的
-                let (encode_us, convert_us) = match window {
-                    (sum, conv, n) if n > 0 => (sum / n, conv / n),
-                    _ => (last_encode_us, 0),
-                };
-                window = (0, 0, 0);
-                crate::note!(info, target: "peerdesk::stats",
-                    "发送 帧 {} 关键帧 {} 画面 {} kbps 线上 {} kbps 目标 {} kbps 帧率上限 {} 编码 {} ms（其中准备画面 {} ms） 在途 {} KB 丢失 {} 重传 {} RTT {} ms 估计器 {} 纠错 {}‰ 画像 {}",
-                    now.frames.saturating_sub(last_stats.frames),
-                    now.keyframes.saturating_sub(last_stats.keyframes),
-                    now.video_bytes.saturating_sub(last_stats.video_bytes) * 8 / 1000,
-                    now.wire_bytes.saturating_sub(last_stats.wire_bytes) * 8 / 1000,
-                    media.rate_bps() / 1000,
-                    media.fps(),
-                    encode_us / 1000,
-                    convert_us / 1000,
-                    media.in_flight() / 1024,
-                    now.lost.saturating_sub(last_stats.lost),
-                    now.retransmitted.saturating_sub(last_stats.retransmitted),
-                    link.rtt().as_millis(),
-                    media.estimator(),
-                    media.fec_permille(),
-                    media.profile_name(),
-                );
-                // 各模块这一秒的细节（见 crate::diag）：采集、编码、发送端、码率估计、QUIC，加上各模块的决定
-                if let Some(line) = source.stats_line() {
-                    crate::note!(info, target: "peerdesk::stats", "{line}");
-                }
-                if let Some(line) = encode_window.take_line() {
-                    crate::note!(info, target: "peerdesk::stats", "{line}");
-                }
-                if let Some(line) = stamper.take_line() {
-                    crate::note!(info, target: "peerdesk::stats", "{line}");
-                }
-                crate::note!(info, target: "peerdesk::stats",
-                    "发送端 每帧预算 {} KB，在途 {} KB，排队待发 {} KB；收到重传请求 {} 片，重传 {} 片，\
-                     没重传（刚重传过、可能还在路上）{} 片，没重传（这轮额度用完）{} 片；判定丢帧 {}",
-                    last_budget / 1024,
-                    media.in_flight() / 1024,
-                    pacer.queued_bytes() / 1024,
-                    now.nack_requests.saturating_sub(last_stats.nack_requests),
-                    now.retransmitted.saturating_sub(last_stats.retransmitted),
-                    now.resend_skipped.saturating_sub(last_stats.resend_skipped),
-                    now.resend_capped.saturating_sub(last_stats.resend_capped),
-                    now.lost.saturating_sub(last_stats.lost),
-                );
-                if let Some(line) = media.controller_line() {
-                    crate::note!(info, target: "peerdesk::stats", "{line}");
-                } else if let Some(o) = media.last_observation() {
-                    crate::note!(info, target: "peerdesk::stats",
-                        "码率估计 最近反馈：排队 {} ms，延迟趋势 {} ms，丢包 {}‰，送达 {} kbps，包串测速 {} kbps",
-                        o.feedback.queue_delay_us / 1000,
-                        crate::diag::signed_tenths(o.ext.trend_tenth_ms),
-                        o.feedback.loss_permille,
-                        u64::from(o.feedback.recv_bytes_per_s) * 8 / 1000,
-                        u64::from(o.ext.train_bytes_per_s) * 8 / 1000,
-                    );
-                }
-                let quic = link.quic_stats();
-                crate::note!(info, target: "peerdesk::stats", "{}", crate::diag::quic_line(&last_quic, &quic));
-                last_quic = quic;
-                if let Some(j) = journal.as_mut() {
-                    j.second(link.now(), now, quic, input_events.saturating_add(input_denied));
-                }
-                let events = media.take_timed_events();
-                if let Some(j) = &journal {
-                    j.decisions(&events);
-                }
-                for (_, event) in events {
-                    crate::note!(info, target: "peerdesk::stats", "决定 {event}");
-                }
-                if send_stats {
-                    let stats = peerdesk_core::stats::HostStats {
-                        encoder: backend.lock().map(|b| b.clone()).unwrap_or_default(),
-                        width: screen_size.0,
-                        height: screen_size.1,
-                        fps: u16::try_from(now.frames.saturating_sub(last_stats.frames)).unwrap_or(u16::MAX),
-                        fps_cap: u16::try_from(media.fps()).unwrap_or(u16::MAX),
-                        encode_ms: u16::try_from(encode_us / 1000).unwrap_or(u16::MAX),
-                        target_kbps: u32::try_from(media.rate_bps() / 1000).unwrap_or(u32::MAX),
-                        sent_kbps: u32::try_from(now.video_bytes.saturating_sub(last_stats.video_bytes) * 8 / 1000).unwrap_or(u32::MAX),
-                        fec_permille: media.fec_permille(),
-                        profile: media.profile_name().to_owned(),
-                        router_ms: u16::try_from(router_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(peerdesk_core::stats::UNKNOWN),
-                    };
-                    if let Ok(bytes) = stats.encode() {
-                        let _ = link.send(Channel::Control, &bytes);
-                    }
-                }
-                last_stats = now;
-            }
-            () = tick_or_wake(&mut ticker, &frame_wake) => {
-                // 先取变化计数再取画面：中间变了的话，下一帧会再编一次，不会漏。
-                let seq = source.change_seq();
-                let Some(frame) = source.frame() else {
-                    // 画面来源结束：正在编的那一帧编完发出去再结束。
-                    let last = if encoding { encoded_rx.recv().await } else { None };
-                    if let (Some(j), Some((job, r, took, _, timing, changed, captured_at))) = (&journal, &last) {
-                        let now = link.now();
-                        j.frame(now, frame_record(job, *took, timing, encoded_info(r), *changed, now.since(*captured_at)));
-                    }
-                    let last = last.and_then(|(job, r, _, _, _, _, _)| r.ok().map(|(e, f)| (job, e, f)));
-                    media.set_max_payload(link.max_payload());
-                    let out = last.map(|(job, e, f)| media.finish_frame(link.now(), &job, e, f).unwrap_or_default());
-                    out.unwrap_or_default().iter().for_each(|o| drop(link.send_flags(Channel::Video, o.flags, &o.body)));
-                    break "画面来源结束".to_owned();
-                };
-                screen_size = frame.size();
-                let captured = crate::framelog::unix_us();
-                let captured_at = link.now();
-                let changed = match seq {
-                    Some(seq) => last_seq.replace(seq) != Some(seq),
-                    None => {
-                        let changed = !last_screen.as_ref().is_some_and(|l| l.same_content(&frame));
-                        if changed {
-                            last_screen = Some(frame.clone());
-                        }
-                        changed
-                    }
-                };
-                pending_change |= changed;
-                if changed {
-                    media.screen_changed(link.now());
-                    frame_log.changed(captured);
-                    stamper.changed(captured_at, Busy::of(encoding, encoding_changed));
-                }
-                // 每一轮都检查迟迟没有确认的帧（不能只在编帧时查：关键帧没确认时根本不编帧）
-                media.expire_unacked(link.now());
-                // 控制端窗口大小（变了的话画面不动也要按新尺寸编一帧）
-                let packed = view.load(std::sync::atomic::Ordering::Relaxed);
-                media.set_view(Some((
-                    u16::try_from(packed >> 16).unwrap_or(0),
-                    u16::try_from(packed & 0xffff).unwrap_or(0),
-                )));
-                // 编码尺寸告诉采集端：能在显卡上缩放的来源之后就按它采（变了才告诉）
-                let target = peerdesk_core::scale::even_size(
-                    media.encode_size(source.native_size().unwrap_or(screen_size)),
-                );
-                if target_size.replace(target) != Some(target) {
-                    source.set_target_size(target);
-                }
-                // 在途数据超过上限：这一帧不编，变化攒着，等确认之后编最新的画面。
-                // （被在途上限、节奏器拦下时 frame_gate 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
-                let pacer_busy = pacer.busy(media.pacing_bps(pacing), 1_000_000 / u64::from(opts.fps.max(1)));
-                let wanted = pending_change || media.wants_frame();
-                if encoding {
-                    continue;
-                }
-                if !media.frame_gate(link.now(), wanted, pacer_busy) {
-                    // 有带输入的变化等着却被网络挡住：记下（没有等着的时候这是空操作）
-                    stamper.gated();
-                    continue;
-                }
-                let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
-                let job = media.start_frame(link.now(), rtt);
-                frame_log.encoded(job.frame_id, captured);
-                stamper.dispatched(link.now(), job.frame_id);
-                encoding_changed = std::mem::take(&mut pending_change);
-                if jobs.send((job, frame, encoding_changed, captured_at)).is_err() {
-                    failed = true;
-                    break "编码线程结束".to_owned();
-                }
-                encoding = true;
+        };
+
+        // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
+        let end = if link.peer_quit() {
+            crate::node::END_PEER_QUIT.to_owned()
+        } else {
+            end
+        };
+        // 会话记录收尾：最后不足一秒的汇总和结束记录；不等记录线程写完（它自己收尾、改名、清理）。
+        if let Some(j) = journal.take() {
+            // 最后不足一秒的测量和决定
+            j.measures(&mut media);
+            j.decisions(&media.take_timed_events());
+            let reason = end_reason(failed, link.peer_quit(), link.lost_reason().is_some());
+            drop(j.finish(
+                link.now(),
+                media.stats(),
+                link.quic_stats(),
+                input_events.saturating_add(input_denied),
+                reason,
+            ));
+        }
+        // 无论会话怎么结束，都把还按着的键和鼠标按键释放掉。
+        for event in keys.release_all() {
+            sink.inject(&event);
+        }
+        frame_log.flush();
+        let bye = session.close(link.now(), &mut tracer);
+        let _ = write_control(&mut ctrl_send, &bye).await;
+        let _ = ctrl_send.finish();
+
+        let _ = stop_clip.send(true);
+        if let Some(t) = &router_task {
+            t.abort();
+        }
+        let mut files = Vec::new();
+        for task in file_tasks {
+            if let Ok(Ok(Ok(results))) = tokio::time::timeout(FILE_DRAIN_TIMEOUT, task).await {
+                files.extend(results);
             }
         }
-    };
+        link.close("bye");
+        Ok(HostReport {
+            peer: *link.peer_fingerprint(),
+            suite: Some(suite),
+            frames_sent: media.stats().frames,
+            video_bytes: media.stats().video_bytes,
+            frames_repaired: media.stats().lost,
+            final_rate_bps: media.rate_bps(),
+            profile: media.profile().name,
+            input_events,
+            input_denied,
+            bad_datagrams,
+            files,
+            end,
+            trace: tracer.dump(),
+        })
+    }
+}
 
-    // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
-    let end = if link.peer_quit() {
-        crate::node::END_PEER_QUIT.to_owned()
-    } else {
-        end
-    };
-    // 会话记录收尾：最后不足一秒的汇总和结束记录；不等记录线程写完（它自己收尾、改名、清理）。
-    if let Some(j) = journal.take() {
-        // 最后不足一秒的测量和决定
-        j.measures(&mut media);
-        j.decisions(&media.take_timed_events());
-        let reason = end_reason(failed, link.peer_quit(), link.lost_reason().is_some());
-        drop(j.finish(
-            link.now(),
-            media.stats(),
-            link.quic_stats(),
-            input_events.saturating_add(input_denied),
-            reason,
-        ));
-    }
-    // 无论会话怎么结束，都把还按着的键和鼠标按键释放掉。
-    for event in keys.release_all() {
-        sink.inject(&event);
-    }
-    frame_log.flush();
-    let bye = session.close(link.now(), &mut tracer);
-    let _ = write_control(&mut ctrl_send, &bye).await;
-    let _ = ctrl_send.finish();
+/// 文件、文件管理、终端这三种流的服务所需：都不依赖画面，画面会话和不要画面的会话共用。
+struct ToolContext {
+    /// 收到的文件放哪。
+    root: PathBuf,
+    /// 是否允许文件传输和文件管理（两者共用一个开关）。
+    files: bool,
+    /// 是否允许终端。
+    #[cfg(feature = "terminal")]
+    terminal: bool,
+    /// 对端设备（终端会话按设备记）。
+    #[cfg(feature = "terminal")]
+    device: String,
+    caps: Caps,
+}
 
-    let _ = stop_clip.send(true);
-    if let Some(t) = &router_task {
-        t.abort();
+impl ToolContext {
+    fn new(opts: &HostOptions, link: &Link, caps: Caps) -> Self {
+        // 没有终端功能的构建里这个参数没有用到
+        #[cfg(not(feature = "terminal"))]
+        let _ = link;
+        Self {
+            root: opts.recv_root.clone(),
+            files: opts.permissions.files,
+            #[cfg(feature = "terminal")]
+            terminal: opts.permissions.terminal,
+            #[cfg(feature = "terminal")]
+            device: crate::identity::to_hex(link.peer_fingerprint()),
+            caps,
+        }
     }
+}
+
+/// 服务一条文件、文件管理或终端的流（权限在这里检查）。
+async fn serve_tool_stream(
+    kind: StreamKind,
+    mut send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    tools: &ToolContext,
+) -> Result<Vec<FileResult>, NetError> {
+    match kind {
+        StreamKind::File if !tools.files => {
+            let abort = FileMsg::Abort {
+                reason: "file transfer not permitted".into(),
+            };
+            let _ = write_file_msg(&mut send, &abort).await;
+            let _ = send.finish();
+            Err(NetError::Protocol("没有文件传输权限"))
+        }
+        StreamKind::File => receive_files(send, recv, &tools.root, tools.caps).await,
+        // 文件管理：和文件传输用同一个权限开关
+        StreamKind::Browse => {
+            crate::browse::serve_with(
+                send,
+                recv,
+                tools.files,
+                &crate::files::Progress::default(),
+                tools.caps,
+            )
+            .await
+        }
+        #[cfg(feature = "terminal")]
+        StreamKind::Terminal => {
+            crate::term::serve(send, recv, tools.terminal, &tools.device).await?;
+            Ok(Vec::new())
+        }
+        #[cfg(not(feature = "terminal"))]
+        StreamKind::Terminal => Err(NetError::Protocol("这个构建没有终端功能")),
+        StreamKind::Control
+        | StreamKind::Signal
+        | StreamKind::Crash
+        | StreamKind::Clipboard
+        | StreamKind::Audio
+        | StreamKind::View => Err(NetError::Protocol("这条流不是文件或终端")),
+    }
+}
+
+/// 等进行中的文件传输收尾，收集结果。
+async fn drain_file_tasks(
+    tasks: Vec<JoinHandle<Result<Vec<FileResult>, NetError>>>,
+) -> Vec<FileResult> {
     let mut files = Vec::new();
-    for task in file_tasks {
+    for task in tasks {
         if let Ok(Ok(Ok(results))) = tokio::time::timeout(FILE_DRAIN_TIMEOUT, task).await {
             files.extend(results);
         }
     }
-    link.close("bye");
-    Ok(HostReport {
-        peer: *link.peer_fingerprint(),
-        suite: Some(suite),
-        frames_sent: media.stats().frames,
-        video_bytes: media.stats().video_bytes,
-        frames_repaired: media.stats().lost,
-        final_rate_bps: media.rate_bps(),
-        profile: media.profile().name,
-        input_events,
-        input_denied,
-        bad_datagrams,
-        files,
-        end,
-        trace: tracer.dump(),
-    })
+    files
+}
+
+impl Accepted {
+    /// 不要画面的会话（只要终端或文件）：什么都不开——没有屏幕采集、编码、声音、剪贴板、码率控制，
+    /// 不发一个视频数据报，不收键鼠输入（最小权限：只开终端的会话动不了鼠标）；
+    /// 只服务文件、文件管理、终端的流，权限照常检查，而且只服务这次要的那几样。
+    ///
+    /// 省的不只是被控端的 CPU 和显卡：走中继时，每路画面都是中继带宽的成本，这样的会话几乎不花流量。
+    pub async fn serve_quiet(self) -> Result<HostReport, NetError> {
+        self.serve_quiet_until(std::future::pending()).await
+    }
+
+    /// 同 [`Accepted::serve_quiet`]，`stop` 完成时（例如本机用户要断开这个控制端）带着 Bye 干净地结束。
+    pub async fn serve_quiet_until(
+        self,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<HostReport, NetError> {
+        tokio::pin!(stop);
+        let Accepted {
+            link,
+            opts,
+            mut session,
+            mut ctrl_send,
+            mut ctrl_rx,
+            suite,
+            caps,
+            mut tracer,
+            purpose,
+            trace: _,
+        } = self;
+        crate::note!(
+            info,
+            "被控：这次会话没有画面（{}），不开屏幕采集和编码",
+            purpose_text(purpose)
+        );
+        let tools = Arc::new(ToolContext::new(&opts, &link, caps));
+        let mut receiver = InputReceiver::new();
+        let (mut input_denied, mut bad_datagrams) = (0u64, 0u64);
+        let mut file_tasks: Vec<JoinHandle<Result<Vec<FileResult>, NetError>>> = Vec::new();
+        let end = loop {
+            tokio::select! {
+                biased;
+                datagram = link.recv() => match datagram {
+                    Ok((header, payload)) => match header.channel {
+                        // 输入：数一数，不注入、不确认。正常的控制端在这种会话里不会发。
+                        Channel::Input => match receiver.on_packet(&payload) {
+                            Ok(events) => {
+                                input_denied = input_denied
+                                    .saturating_add(u64::try_from(events.len()).unwrap_or(u64::MAX));
+                            }
+                            Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
+                        },
+                        // 画面的反馈、状态：没有画面，不用理会
+                        Channel::Control => {}
+                        Channel::Cursor | Channel::Video | Channel::Clipboard | Channel::File | Channel::Audio => {
+                            bad_datagrams = bad_datagrams.saturating_add(1);
+                        }
+                    },
+                    Err(NetError::Closed(why)) => break why,
+                    Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
+                },
+                stream = link.accept_stream() => match stream {
+                    Ok((send, mut recv)) => {
+                        let tools = Arc::clone(&tools);
+                        file_tasks.push(tokio::spawn(async move {
+                            let kind = read_kind(&mut recv).await?;
+                            let wanted = match kind {
+                                StreamKind::File | StreamKind::Browse => Some(Purpose::FILES),
+                                StreamKind::Terminal => Some(Purpose::TERMINAL),
+                                StreamKind::Control
+                                | StreamKind::Signal
+                                | StreamKind::Crash
+                                | StreamKind::Clipboard
+                                | StreamKind::Audio
+                                | StreamKind::View => None,
+                            };
+                            match wanted {
+                                Some(need) if purpose.has(need) => {
+                                    serve_tool_stream(kind, send, recv, &tools).await
+                                }
+                                Some(_) => Err(NetError::Protocol("这次会话没有要这项功能")),
+                                None => Err(NetError::Protocol("这次会话没有画面，不提供画面、声音、剪贴板")),
+                            }
+                        }));
+                    }
+                    Err(e) => break e.to_string(),
+                },
+                msg = ctrl_rx.recv() => match msg {
+                    Some(Control::Ping { nonce }) => {
+                        if let Err(e) = write_control(&mut ctrl_send, &Control::Pong { nonce }).await {
+                            break e.to_string();
+                        }
+                    }
+                    Some(Control::Bye) => break crate::reason::PEER_ENDED.to_owned(),
+                    None => break link.lost_reason().unwrap_or_else(|| crate::reason::PEER_ENDED.to_owned()),
+                    Some(
+                        Control::Hello { .. }
+                        | Control::Accept { .. }
+                        | Control::Reject { .. }
+                        | Control::Pong { .. }
+                        | Control::AuthStart { .. }
+                        | Control::AuthProof { .. },
+                    ) => {}
+                },
+                () = &mut stop => break STOPPED_BY_HOST.to_owned(),
+            }
+        };
+        let end = if link.peer_quit() {
+            crate::node::END_PEER_QUIT.to_owned()
+        } else {
+            end
+        };
+        let bye = session.close(link.now(), &mut tracer);
+        let _ = write_control(&mut ctrl_send, &bye).await;
+        let _ = ctrl_send.finish();
+        let files = drain_file_tasks(file_tasks).await;
+        link.close("bye");
+        Ok(HostReport {
+            peer: *link.peer_fingerprint(),
+            suite: Some(suite),
+            frames_sent: 0,
+            video_bytes: 0,
+            frames_repaired: 0,
+            final_rate_bps: 0,
+            profile: "无画面",
+            input_events: 0,
+            input_denied,
+            bad_datagrams,
+            files,
+            end,
+            trace: tracer.dump(),
+        })
+    }
+}
+
+/// 不要画面的会话被本机主动断开时的结束原因。
+pub const STOPPED_BY_HOST: &str = "本机断开了这次连接";
+
+/// 这次会话要什么，给日志和被控端界面看。
+#[must_use]
+pub fn purpose_text(purpose: Purpose) -> &'static str {
+    match (
+        purpose.picture(),
+        purpose.has(Purpose::TERMINAL),
+        purpose.has(Purpose::FILES),
+    ) {
+        (true, _, _) => "远程控制",
+        (false, true, true) => "终端和文件",
+        (false, true, false) => "终端",
+        (false, false, _) => "文件",
+    }
 }

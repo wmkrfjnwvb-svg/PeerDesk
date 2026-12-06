@@ -447,6 +447,72 @@ impl RejectReason {
     }
 }
 
+/// 这次会话是干什么的（控制端在 Hello 里说，被控端在 Accept 里回显它认下的）。
+///
+/// 它不是 [`Caps`]：能力位说“我支持什么”，这里说“这次要什么”，一个信号只表示一件事。
+/// 点“终端”或“文件”只需要一条连接，不需要画面：被控端据此不开屏幕采集、编码、声音、剪贴板，
+/// 也不收键鼠输入（最小权限：只开终端的会话动不了鼠标）；中继流量也跟着省下（没有视频）。
+///
+/// 线上格式：Hello 末尾追加一个字节；只要画面和键鼠（[`Purpose::PICTURE`]，老版本的行为）时不写，
+/// 字节和老版本完全一样。Accept 在被控端认下非默认用途时回显（前面补上电脑名），老被控端不会回显，
+/// 控制端据此知道对方不认这个字段，画面还是会来（见 `peerdesk_net::controller::run_quiet`）。
+/// 位里有不认识的（新版本加的用途）就忽略；一个认识的位都没有时按默认用途处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Purpose(pub u8);
+
+impl Purpose {
+    /// 画面和键鼠输入（远程控制）：今天的默认，也是老版本唯一的用途。
+    pub const PICTURE: Purpose = Purpose(1);
+    /// 终端。
+    pub const TERMINAL: Purpose = Purpose(1 << 1);
+    /// 文件管理和文件传输。
+    pub const FILES: Purpose = Purpose(1 << 2);
+    /// 认识的位。
+    const KNOWN: u8 = 0b111;
+
+    /// 按线上的字节读：不认识的位丢掉，一个认识的位都没有时是默认用途。
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        let known = bits & Self::KNOWN;
+        if known == 0 {
+            Self::PICTURE
+        } else {
+            Self(known)
+        }
+    }
+
+    /// 是否包含 `other` 的全部位。
+    #[must_use]
+    pub const fn has(self, other: Purpose) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// 要不要画面（被控端起采集、编码，接收键鼠输入）。
+    #[must_use]
+    pub const fn picture(self) -> bool {
+        self.has(Self::PICTURE)
+    }
+
+    /// 能不能用来做 `need` 要做的事：画面会话什么都能做（文件、终端本来就在同一条连接上），
+    /// 其他的要包含对应的位。
+    #[must_use]
+    pub const fn covers(self, need: Purpose) -> bool {
+        self.picture() || self.has(need)
+    }
+
+    /// 两个用途合并。
+    #[must_use]
+    pub const fn union(self, other: Purpose) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl Default for Purpose {
+    fn default() -> Self {
+        Self::PICTURE
+    }
+}
+
 /// 控制消息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Control {
@@ -462,6 +528,8 @@ pub enum Control {
         region: String,
         /// 发起方允许的加密套件，按偏好排列。
         suites: Vec<Suite>,
+        /// 这次要什么（扩展字段，老版本不发，读出来是 [`Purpose::PICTURE`]）。
+        purpose: Purpose,
     },
     /// 被控端接受。
     Accept {
@@ -473,6 +541,8 @@ pub enum Control {
         caps: Caps,
         /// 被控端的电脑名（扩展字段，老版本不发；控制端用来在设备列表里显示）。空表示没有。
         name: String,
+        /// 被控端认下的用途（扩展字段，老版本不回显，读出来是 [`Purpose::PICTURE`]）。
+        purpose: Purpose,
     },
     /// 被控端拒绝。
     Reject {
@@ -529,6 +599,7 @@ impl Control {
                 caps,
                 region,
                 suites,
+                purpose,
             } => {
                 let count = u8::try_from(suites.len())
                     .ok()
@@ -543,17 +614,26 @@ impl Control {
                 for suite in suites {
                     w.u8(suite.id());
                 }
+                // 默认用途不写：字节和老版本完全一样
+                if *purpose != Purpose::PICTURE {
+                    w.u8(purpose.0);
+                }
             }
             Control::Accept {
                 suite,
                 session_id,
                 caps,
                 name,
+                purpose,
             } => {
                 w.u8(2).u8(suite.id()).u32(*session_id).u32(caps.0);
-                // 没有名字时不写，字节和老版本完全一样
-                if !name.is_empty() {
+                // 没有名字、用途是默认时都不写，字节和老版本完全一样；
+                // 要回显用途时名字一定要写（哪怕是空的），用途跟在名字后面
+                if !name.is_empty() || *purpose != Purpose::PICTURE {
                     w.string(&clip_name(name), MAX_NAME_LEN)?;
+                }
+                if *purpose != Purpose::PICTURE {
+                    w.u8(purpose.0);
                 }
             }
             Control::Reject { reason } => {
@@ -605,22 +685,35 @@ impl Control {
                 for _ in 0..count {
                     suites.push(Suite::from_id(r.u8()?)?);
                 }
+                // 末尾的扩展字节：用途；没有（老版本）就是默认
+                let purpose = r.u8().map_or(Purpose::PICTURE, Purpose::from_bits);
                 Control::Hello {
                     version,
                     device_id,
                     caps,
                     region,
                     suites,
+                    purpose,
                 }
             }
-            2 => Control::Accept {
-                suite: Suite::from_id(r.u8()?)?,
-                session_id: r.u32()?,
-                caps: Caps(r.u32()?),
+            2 => {
+                let suite = Suite::from_id(r.u8()?)?;
+                let session_id = r.u32()?;
+                let caps = Caps(r.u32()?);
                 // 读不成名字（更新版本换了扩展格式、或对方发错）就当没有：名字只用来显示，
-                // 不能因此让握手失败。
-                name: r.string(MAX_NAME_LEN).unwrap_or_default(),
-            },
+                // 不能因此让握手失败。名字读不成时后面的字节也对不上，用途按默认。
+                let (name, purpose) = match r.string(MAX_NAME_LEN) {
+                    Ok(name) => (name, r.u8().map_or(Purpose::PICTURE, Purpose::from_bits)),
+                    Err(_) => (String::new(), Purpose::PICTURE),
+                };
+                Control::Accept {
+                    suite,
+                    session_id,
+                    caps,
+                    name,
+                    purpose,
+                }
+            }
             3 => Control::Reject {
                 reason: RejectReason::from_id(r.u8()?)?,
             },
@@ -747,6 +840,7 @@ mod tests {
             session_id: 1,
             caps: Caps(0),
             name: long,
+            purpose: Purpose::PICTURE,
         };
         let back = Control::decode(&wire.encode().unwrap()).unwrap();
         assert!(matches!(back, Control::Accept { name, .. } if name == clipped));
@@ -760,18 +854,21 @@ mod tests {
                 caps: Caps::H264.with(Caps::AV1),
                 region: "us-east".into(),
                 suites: vec![Suite::Aes256Gcm, Suite::None],
+                purpose: Purpose::PICTURE,
             },
             Control::Accept {
                 suite: Suite::ChaCha20Poly1305,
                 session_id: 7,
                 caps: Caps::H264,
                 name: String::new(),
+                purpose: Purpose::PICTURE,
             },
             Control::Accept {
                 suite: Suite::Aes256Gcm,
                 session_id: 8,
                 caps: Caps::H264,
                 name: "张三的 MacBook Pro".into(),
+                purpose: Purpose::PICTURE,
             },
             Control::Reject {
                 reason: RejectReason::Busy,

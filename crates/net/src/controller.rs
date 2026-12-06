@@ -9,7 +9,7 @@ use peerdesk_core::file::FileMeta;
 use peerdesk_core::frame::Picture;
 use peerdesk_core::input::{InputEvent, InputSender};
 use peerdesk_core::media::{DecodeJob, DecodeWorker, MediaReceiver};
-use peerdesk_core::proto::{Caps, Channel, Control};
+use peerdesk_core::proto::{Caps, Channel, Control, Purpose};
 use peerdesk_core::reaction::{FrameStamp, ReactionTracker, ReactionWindow, Shown};
 use peerdesk_core::record::ViewResult;
 use peerdesk_core::screen::Screen;
@@ -313,24 +313,12 @@ fn spawn_decoder(
     (jobs, done_rx)
 }
 
-/// 在一条已建立的连接上运行控制端会话。
-#[allow(clippy::too_many_lines)]
-pub async fn run(
-    link: Link,
-    opts: ControllerOptions,
-    mut sink: Box<dyn ScreenSink>,
-    mut input: mpsc::Receiver<InputEvent>,
-    upload: Option<Upload>,
-) -> Result<ControllerReport, NetError> {
-    let link = Arc::new(link);
-    let trace = TraceId(opts.session.device_id);
-    let mut tracer = Tracer::new(4096);
-    // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
-    let mut frame_log = crate::framelog::FrameLog::from_env();
-    let mut config = opts.session.clone();
-    config.binding = link.channel_binding()?;
-    let mut session = Session::controller(config, trace);
-
+/// 控制端的握手：开控制流、发 Hello、（密码交换）、等 Accept 或 Reject。
+async fn handshake(
+    link: &Arc<Link>,
+    session: &mut Session,
+    tracer: &mut Tracer,
+) -> Result<(quinn::SendStream, quinn::RecvStream, Suite, Caps), NetError> {
     // 握手阶段对端拒绝时（例如屏幕暂时打不开）会带着原因关闭连接；流上的错误只有“连接断了”，
     // 换成对端给的原因（也不算网络断开，不用重连）。
     let refused = |e: NetError| match link.refused_reason() {
@@ -341,7 +329,7 @@ pub async fn run(
     write_kind(&mut ctrl_send, StreamKind::Control)
         .await
         .map_err(refused)?;
-    let hello = session.hello(link.now(), &mut tracer)?;
+    let hello = session.hello(link.now(), tracer)?;
     write_control(&mut ctrl_send, &hello)
         .await
         .map_err(refused)?;
@@ -350,7 +338,7 @@ pub async fn run(
             .await
             .map_err(|_| NetError::Timeout("等待握手应答"))?
             .map_err(refused)?;
-        let replies = match session.on_control(link.now(), &msg, &mut tracer) {
+        let replies = match session.on_control(link.now(), &msg, tracer) {
             Ok(replies) => replies,
             Err(e) => {
                 link.close("protocol");
@@ -375,6 +363,28 @@ pub async fn run(
             }
         }
     };
+    Ok((ctrl_send, ctrl_recv, suite, caps))
+}
+
+/// 在一条已建立的连接上运行控制端会话。
+#[allow(clippy::too_many_lines)]
+pub async fn run(
+    link: Link,
+    opts: ControllerOptions,
+    mut sink: Box<dyn ScreenSink>,
+    mut input: mpsc::Receiver<InputEvent>,
+    upload: Option<Upload>,
+) -> Result<ControllerReport, NetError> {
+    let link = Arc::new(link);
+    let trace = TraceId(opts.session.device_id);
+    let mut tracer = Tracer::new(4096);
+    // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
+    let mut frame_log = crate::framelog::FrameLog::from_env();
+    let mut config = opts.session.clone();
+    config.binding = link.channel_binding()?;
+    let mut session = Session::controller(config, trace);
+    let (mut ctrl_send, ctrl_recv, suite, caps) =
+        handshake(&link, &mut session, &mut tracer).await?;
     let mut ctrl_rx = control_reader(ctrl_recv);
     // 文件传输的流不带能力：记在连接上，文件管理、上传按它决定用哪种线上格式
     link.set_peer_caps(caps);
@@ -917,6 +927,148 @@ pub async fn run(
         trace: tracer.dump(),
         first_frame: first_frame.map(Duration::from_micros),
         max_gap: Duration::from_micros(max_gap_us),
+    })
+}
+
+/// 不要画面的会话（点“终端”或“文件”）的参数。
+#[derive(Debug, Clone)]
+pub struct QuietOptions {
+    /// 握手配置。
+    pub session: SessionConfig,
+    /// 这次要什么（不含画面的用途，例如 [`Purpose::TERMINAL`]）。
+    pub purpose: Purpose,
+    /// 握手完成时调用，参数同 [`ControllerOptions::on_established`]。
+    pub on_established: Option<EstablishedHook>,
+    /// 握手完成后交出这条连接（终端、文件管理在上面开流），会话结束时交出 `None`。
+    pub on_link: Option<LinkHook>,
+}
+
+/// 不要画面的会话的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuietReport {
+    /// 对端指纹。
+    pub peer: Fingerprint,
+    /// 选中的加密套件。
+    pub suite: Suite,
+    /// 被控端认下了“不要画面”。`false` 说明被控端是不认这个字段的老版本：它照常发画面，
+    /// 本机把画面丢掉（不解码、不显示），在日志里说明；升级被控端后才能省下这部分流量。
+    pub honored: bool,
+    /// 收到并丢掉的视频数据报数（被控端认下时应当是 0）。
+    pub video_dropped: u64,
+    /// 会话结束时的往返延迟估计。
+    pub rtt: Duration,
+    /// 网络上实际发出和收到的字节数（含一切开销）。
+    pub wire_bytes: (u64, u64),
+    /// 会话为什么结束。
+    pub end: String,
+    /// 业务追踪。
+    pub trace: String,
+}
+
+/// 在一条已建立的连接上运行不要画面的控制端会话：握手时说明这次只要终端或文件，
+/// 之后不解码、不显示、不发输入，不反馈，只把连接交给界面（终端、文件管理在上面开流），并盯着连接是否还在。
+///
+/// 和 [`run`] 是两条独立的路径，不是 `run` 里到处加判断：画面会话要解码线程、码率反馈、输入重发、剪贴板、
+/// 声音，这里一样都不要。
+pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, NetError> {
+    let link = Arc::new(link);
+    let trace = TraceId(opts.session.device_id);
+    let mut tracer = Tracer::new(256);
+    let mut config = opts.session.clone();
+    config.binding = link.channel_binding()?;
+    let mut session = Session::controller(config, trace);
+    session.set_purpose(opts.purpose);
+    let (mut ctrl_send, ctrl_recv, suite, caps) =
+        handshake(&link, &mut session, &mut tracer).await?;
+    let mut ctrl_rx = control_reader(ctrl_recv);
+    link.set_peer_caps(caps);
+    if let Some(hook) = &opts.on_established {
+        (hook.0)(caps, session.peer_name());
+    }
+    let honored = session.peer_purpose() == opts.purpose;
+    if !honored {
+        crate::note!(
+            warn,
+            "被控端的版本太旧，不认“只要终端或文件”：它仍会发画面，本机丢掉不解码；\
+             升级被控端后这种会话才不花画面的流量"
+        );
+    }
+    let _link_gone = LinkGone(
+        opts.on_link
+            .clone()
+            .filter(|_| caps.has(Caps::FILE_BROWSE) || caps.has(Caps::TERMINAL)),
+    );
+    if let Some(hook) = &_link_gone.0 {
+        (hook.0)(Some(Arc::clone(&link)));
+    }
+    let mut video_dropped = 0u64;
+    let (mut last_received, mut last_heard) = (link.received_packets(), link.now());
+    let mut watch = tokio::time::interval(Duration::from_millis(250));
+    watch.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let end = loop {
+        tokio::select! {
+            datagram = link.recv() => match datagram {
+                // 没有画面可看：被控端认下时一个都不会来；老被控端会来，丢掉
+                Ok((header, _)) => {
+                    if header.channel == Channel::Video {
+                        video_dropped = video_dropped.saturating_add(1);
+                    }
+                }
+                Err(NetError::Closed(why)) => break why,
+                Err(_) => {}
+            },
+            msg = ctrl_rx.recv() => match msg {
+                Some(Control::Bye) => break crate::reason::PEER_ENDED.to_owned(),
+                None => break link.lost_reason().unwrap_or_else(|| crate::reason::PEER_ENDED.to_owned()),
+                Some(Control::Ping { nonce }) => {
+                    if let Err(e) = write_control(&mut ctrl_send, &Control::Pong { nonce }).await {
+                        break e.to_string();
+                    }
+                }
+                Some(
+                    Control::Hello { .. }
+                    | Control::Accept { .. }
+                    | Control::Reject { .. }
+                    | Control::Pong { .. }
+                    | Control::AuthStart { .. }
+                    | Control::AuthProof { .. },
+                ) => {}
+            },
+            _ = watch.tick() => {
+                // 和画面会话一样的断网判断：QUIC 保活每 2 秒一次，正常时不会这么久一个包都没有
+                let now = link.now();
+                let received = link.received_packets();
+                if received != last_received {
+                    last_received = received;
+                    last_heard = now;
+                } else if now.since(last_heard) >= SILENCE_LOST_US {
+                    break format!("connection lost：{} 秒没有收到对端的数据", SILENCE_LOST_US / 1_000_000);
+                }
+            }
+        }
+    };
+    let end = if link.peer_quit() {
+        crate::node::END_PEER_QUIT.to_owned()
+    } else {
+        end
+    };
+    let bye = session.close(link.now(), &mut tracer);
+    let _ = write_control(&mut ctrl_send, &bye).await;
+    let _ = ctrl_send.finish();
+    let rtt = link.rtt();
+    let wire_bytes = link.wire_bytes();
+    // 给对端一点时间读到 Bye，再关闭连接。
+    let _ = tokio::time::timeout(Duration::from_millis(500), link.closed()).await;
+    link.close("bye");
+    Ok(QuietReport {
+        peer: *link.peer_fingerprint(),
+        suite,
+        honored,
+        video_dropped,
+        rtt,
+        wire_bytes,
+        end,
+        trace: tracer.dump(),
     })
 }
 

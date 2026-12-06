@@ -605,6 +605,74 @@ fn locked_screen_refuses_one_connection_and_keeps_hosting() {
     }
 }
 
+/// 点“终端”“文件”的连接不要画面：屏幕锁着（要画面的连接这时会被拒绝）也能连上、用文件管理的连接；
+/// 被控端不碰屏幕和键鼠；本机用户“断开”也能干净地断掉这样的连接。
+#[test]
+fn a_session_without_a_picture_works_while_the_screen_is_locked_and_can_be_kicked() {
+    let (host_dir, ctrl_dir) = (temp_dir("h-quiet"), temp_dir("c-quiet"));
+    let (h, port, mut host_seen) = host(&host_dir, "pw", None);
+    // 屏幕锁着：本机现在采集不到
+    std::fs::write(host_dir.join(crate::local::TEST_LOCK_FILE), b"").unwrap();
+    let (repaint, _) = counter();
+    let v = start_view_for(
+        Purpose::FILES,
+        local(port, None),
+        "pw",
+        ctrl_dir.clone(),
+        repaint,
+    );
+    let mut seen = Log::new();
+    wait_for(|| v.poll(), &mut seen, |e| matches!(e, ViewEvent::Peer(..)));
+    // 被控端：有人在用了；没有拒绝，也没有画面
+    wait_for(
+        || h.poll(),
+        &mut host_seen,
+        |e| *e == HostEvent::Established,
+    );
+    assert!(
+        !host_seen
+            .all
+            .iter()
+            .any(|e| matches!(e, HostEvent::Refused(_))),
+        "{:?}",
+        host_seen.all
+    );
+    // 文件管理的连接交出来了，浏览能用
+    let deadline = Instant::now() + WAIT;
+    let link = loop {
+        if let Some(link) = v.files_link() {
+            break link;
+        }
+        assert!(Instant::now() < deadline, "没有交出连接");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let reply = runtime()
+        .unwrap()
+        .block_on(peerdesk_net::browse::request(
+            &link,
+            &peerdesk_core::browse::Request::Places,
+        ))
+        .unwrap();
+    assert!(matches!(reply, peerdesk_core::browse::Reply::Places(_)));
+    assert_eq!(v.frames().frames(), 0, "没有画面");
+    // 本机用户断开这个控制端
+    h.kick();
+    let end = wait_for(
+        || h.poll(),
+        &mut host_seen,
+        |e| matches!(e, HostEvent::SessionEnded(_)),
+    );
+    assert!(
+        matches!(end, HostEvent::SessionEnded(Ok(ref why)) if why == host::STOPPED_BY_HOST),
+        "{end:?}"
+    );
+    drop(v);
+    drop(h);
+    for d in [host_dir, ctrl_dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// 被控端在 `server` 上登记，控制端按设备码只走中继连过去，等到连上。
 fn relay_session(
     server: &TestServer,

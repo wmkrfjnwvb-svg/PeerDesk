@@ -21,6 +21,7 @@ fn hello() -> Control {
         caps: Caps::H264,
         region: "us".into(),
         suites: vec![Suite::Aes256Gcm],
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     }
 }
 
@@ -47,6 +48,7 @@ fn accept() -> Control {
         session_id: 7,
         caps: Caps::H264,
         name: String::new(),
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     }
 }
 
@@ -114,10 +116,66 @@ fn session_handshake_bytes_are_frozen() {
     for (bytes, msg) in [(HELLO, hello()), (ACCEPT, accept())] {
         let mut b = unhex(bytes);
         assert_eq!(Control::decode(&b).unwrap(), msg);
-        // 新版本追加的扩展字段被忽略
+        // 新版本追加的扩展字段被忽略。Hello 的第一个扩展字节是用途，别的扩展只能排在它后面
+        // （默认用途时线上不写这个字节，所以这里补上显式的默认值再接别的扩展）
+        if matches!(msg, Control::Hello { .. }) {
+            b.push(0x01);
+        }
         b.extend_from_slice(&EXTENSION);
         assert_eq!(Control::decode(&b).unwrap(), msg);
     }
+}
+
+/// 用途（扩展字段，2026-12，P2）：Hello 末尾一个字节，默认用途（画面和键鼠）不写，所以上面冻结的字节没变；
+/// Accept 回显非默认用途时，名字（哪怕是空的）在前，用途在后。老版本读到认识的部分就停。
+#[test]
+fn purpose_extension_is_frozen() {
+    use peerdesk_core::proto::Purpose;
+    for (purpose, byte) in [
+        (Purpose::TERMINAL, "02"),
+        (Purpose::FILES, "04"),
+        (Purpose::TERMINAL.union(Purpose::FILES), "06"),
+    ] {
+        let msg = Control::Hello {
+            version: VERSION,
+            device_id: 0x0102_0304_0506_0708,
+            caps: Caps::H264,
+            region: "us".into(),
+            suites: vec![Suite::Aes256Gcm],
+            purpose,
+        };
+        let bytes = format!("{HELLO}{byte}");
+        assert_eq!(hex(&msg.encode().unwrap()), bytes);
+        assert_eq!(Control::decode(&unhex(&bytes)).unwrap(), msg);
+        let echoed = Control::Accept {
+            suite: Suite::Aes256Gcm,
+            session_id: 7,
+            caps: Caps::H264,
+            name: String::new(),
+            purpose,
+        };
+        let bytes = format!("{ACCEPT}00{byte}");
+        assert_eq!(hex(&echoed.encode().unwrap()), bytes);
+        assert_eq!(Control::decode(&unhex(&bytes)).unwrap(), echoed);
+    }
+    // 老版本发的 Hello（没有这个字节）读出来是默认用途；不认识的位忽略，一个认识的位都没有也按默认
+    assert_eq!(Control::decode(&unhex(HELLO)).unwrap(), hello());
+    let future = Control::decode(&unhex(&format!("{HELLO}f2"))).unwrap();
+    assert!(matches!(future, Control::Hello { purpose, .. } if purpose == Purpose::TERMINAL));
+    let none = Control::decode(&unhex(&format!("{HELLO}f0"))).unwrap();
+    assert!(matches!(none, Control::Hello { purpose, .. } if purpose == Purpose::PICTURE));
+    // 名字 + 用途之后还有更新的扩展：忽略
+    let bytes = format!("{ACCEPT}025043");
+    let with_purpose = Control::decode(&unhex(&format!("{bytes}02ee"))).unwrap();
+    assert!(
+        matches!(with_purpose, Control::Accept { purpose, .. } if purpose == Purpose::TERMINAL)
+    );
+    // 用途的包含关系：画面会话什么都能做，其他的要有对应的位
+    assert!(Purpose::PICTURE.covers(Purpose::TERMINAL) && Purpose::PICTURE.covers(Purpose::FILES));
+    assert!(
+        Purpose::TERMINAL.covers(Purpose::TERMINAL) && !Purpose::TERMINAL.covers(Purpose::FILES)
+    );
+    assert!(!Purpose::TERMINAL.picture() && Purpose::default().picture());
 }
 
 /// 带电脑名的 Accept（扩展字段：1 字节长度 + UTF-8）。老版本读到 caps 就停，忽略后面的名字。
@@ -128,6 +186,7 @@ fn accept_name_extension_is_frozen() {
         session_id: 7,
         caps: Caps::H264,
         name: "PC".into(),
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
     let bytes = format!("{ACCEPT}025043");
     assert_eq!(hex(&named.encode().unwrap()), bytes);

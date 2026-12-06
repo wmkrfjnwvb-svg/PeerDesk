@@ -10,7 +10,8 @@
 #   桌面才能运行，由 CI 的 platform-live 任务在三个系统上实机测试；平台层的逻辑照常计入覆盖率；
 # - 客户端的 keychain.rs：只读写系统钥匙串（存保存密码的加密密钥），测试构建不碰开发者电脑的钥匙串；
 #   加密、存取的逻辑在 vault.rs，用内存里的钥匙串测试，照常计入覆盖率；
-# - 客户端图形界面的 eframe 接线 gui/app.rs、gui/viewer.rs、gui/files_window.rs、gui/terminal_window.rs 和 gui/yuv.rs（GL 绘制回调）：
+# - 客户端图形界面的 eframe 接线 gui/app.rs、gui/viewer.rs、gui/files_window.rs、gui/terminal_window.rs、gui/tool_banner.rs
+#   （终端、文件管理窗口顶上的连接状态条，说什么在 gui/launch.rs 的 `banner`，照常计入覆盖率）和 gui/yuv.rs（GL 绘制回调）：
 #   它们只画控件、把事件转给其他模块，必须有窗口系统和 OpenGL 才能运行。界面背后的逻辑（键位映射、坐标换算、
 #   输入翻译、状态机、密码、最近连接、语言、后台会话）都在 gui/ 的其他文件里，照常计入覆盖率；
 #   终端的按键编码、配色、画法（在没有窗口的 egui 上下文里画、送输入事件测）、标签状态机、连接都在 gui/terminal/ 里。
@@ -29,4 +30,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo llvm-cov --workspace --exclude peerdesk-e2e --fail-under-lines 99 --summary-only \
-  --ignore-filename-regex 'crates/net/src/tls_verifier\.rs|crates/platform/src/(x11|windows|wingpu|winsession|winservice|winshell|macos|macshell|clipboard_sys|audio_sys)\.rs|crates/media/src/(mf|vt|vaapi|vadl|gl)\.rs|crates/client/src/gui/(app|viewer|files_window|terminal_window|yuv|tray|background)\.rs|crates/client/src/keychain\.rs|crates/term/src/pty\.rs' "$@"
+  --ignore-filename-regex 'crates/net/src/tls_verifier\.rs|crates/platform/src/(x11|windows|wingpu|winsession|winservice|winshell|macos|macshell|clipboard_sys|audio_sys)\.rs|crates/media/src/(mf|vt|vaapi|vadl|gl)\.rs|crates/client/src/gui/(app|viewer|files_window|terminal_window|tool_banner|yuv|tray|background)\.rs|crates/client/src/keychain\.rs|crates/term/src/pty\.rs' "$@"

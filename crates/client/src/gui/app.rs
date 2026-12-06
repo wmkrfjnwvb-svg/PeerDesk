@@ -9,11 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Layout, RichText, TextEdit};
-use peerdesk_core::proto::PeerOs;
+use peerdesk_core::proto::{PeerOs, Purpose};
 use peerdesk_core::signal::format_code;
 use peerdesk_net::identity::to_hex;
 use peerdesk_net::netcheck::NetReport;
-use peerdesk_net::rendezvous::Lookup;
 use peerdesk_net::Identity;
 use peerdesk_platform::guide::{guide, mac_settings_names, Action, Guide, Os};
 
@@ -25,8 +24,9 @@ use super::home::{
     HostBadge, LineAction, Tab,
 };
 use super::i18n::{effective_lang, save_lang, strings, Lang, Strings};
+use super::launch::{Intent, Known, Plan, Quiet, Tool};
 use super::netinfo::lan_addresses;
-use super::session::{start_host, start_view, HostConfig, HostEvent, HostHandle, Repaint};
+use super::session::{start_host, start_view_for, HostConfig, HostEvent, HostHandle, Repaint};
 use super::settings::ServerSettings;
 use super::state::{HostPhase, Status};
 use super::stats::short_fingerprint;
@@ -227,12 +227,10 @@ struct App {
     views: Vec<(Viewer, Option<Remember>)>,
     /// 文件管理窗口。
     files: super::files_window::FilesWindow,
-    /// 在设备列表里点了“文件传输”的设备地址：连上之后自动打开它的文件管理。
-    files_after: Option<String>,
+    /// 在设备列表里点了“文件”或“终端”、等着连上（也可能在等输入密码）：连上时只开对应的窗口，不开远程画面。
+    launch: super::launch::Launch,
     /// 终端窗口。
     terminal: super::terminal_window::TerminalWindow,
-    /// 在设备列表里点了“终端”的设备地址：连上之后自动打开它的终端。
-    terminal_after: Option<String>,
     /// 被控端的终端（“允许远程终端”开关接在它上面）。
     term_host: Arc<peerdesk_net::term::TermHost>,
     serial: u64,
@@ -274,7 +272,7 @@ const HOST_OFF_FILE: &str = "host-off";
 enum Page {
     /// 设备：这台电脑、连接另一台电脑、设备列表。
     Home,
-    /// 文件传输。
+    /// 文件管理。
     Files,
     Settings,
     Permissions,
@@ -398,9 +396,8 @@ impl App {
                 w.open = std::env::var_os("PEERDESK_GUI_FILES").is_some();
                 w
             },
-            files_after: None,
+            launch: super::launch::Launch::default(),
             terminal,
-            terminal_after: None,
             term_host,
             serial: 0,
             status,
@@ -429,6 +426,32 @@ impl App {
             name: crate::local::device_name(),
             font_fallback_missing: fonts.system_cjk.is_none(),
             bg,
+        }
+    }
+
+    /// 只开了终端、文件的连接，用到它的窗口都关了就断开（不留着没人用的连接）。
+    fn close_idle_quiet(&mut self) {
+        let quiet: Vec<usize> = self
+            .views
+            .iter()
+            .enumerate()
+            .filter(|(_, (v, _))| v.is_quiet())
+            .map(|(i, _)| i)
+            .collect();
+        let list: Vec<Quiet<'_>> = quiet
+            .iter()
+            .filter_map(|i| self.views.get(*i))
+            .map(|(v, _)| Quiet {
+                title: v.title(),
+                purpose: v.purpose(),
+            })
+            .collect();
+        let idle = super::launch::idle(&list, &self.terminal.devices(), self.files.in_use());
+        let gone: Vec<usize> = idle.iter().filter_map(|i| quiet.get(*i).copied()).collect();
+        // 从后往前删，下标不乱；丢掉 Viewer 就断开连接
+        for i in gone.into_iter().rev() {
+            let (mut viewer, _) = self.views.remove(i);
+            viewer.stop();
         }
     }
 
@@ -492,27 +515,58 @@ impl App {
 
     fn connect(&mut self, target: Target, remember: Option<Remember>) {
         self.serial += 1;
-        let title = match &target {
-            Target::Addr { addr, .. } => format!("PeerDesk — {addr}"),
-            Target::Device {
-                device: Lookup::Device(device),
-                ..
-            } => format!("PeerDesk — {}", short_fingerprint(&to_hex(device))),
-            Target::Device {
-                device: Lookup::Code(code),
-                ..
-            } => format!("PeerDesk — {}", format_code(*code)),
-        };
-        let handle = start_view(
+        let title = super::launch::title_of(&target);
+        // 点“终端”“文件”来的：只要这个窗口，连接也不要画面（被控端不采集、不编码）
+        let intent = remember
+            .as_ref()
+            .map_or(Intent::Remote, |r| self.launch.take_for(&r.addr));
+        let handle = start_view_for(
+            intent.purpose(),
             target,
             &self.form_password,
             self.data_dir.clone(),
             Arc::clone(&self.repaint),
         );
-        // 进度和失败原因显示在连接表单下面（见 `connect_feedback`），不再另外写一条状态
+        // 进度和失败原因显示在连接表单下面（见 `connect_feedback`），不再另外写一条状态；
+        // 只开终端、文件的连接没有观看窗口，进度和失败原因由它的窗口自己说
         self.form_error = None;
-        self.views
-            .push((Viewer::new(self.serial, title, handle), remember));
+        self.views.push((
+            Viewer::with_purpose(self.serial, title.clone(), handle, intent.purpose()),
+            remember,
+        ));
+        self.open_tool(intent, &title);
+    }
+
+    /// 打开 `intent` 对应的窗口（远程控制是观看窗口，自己会开，这里什么都不做）。
+    fn open_tool(&mut self, intent: Intent, title: &str) {
+        match intent.tool() {
+            Some(Tool::Terminal) => self.terminal.open_for(title),
+            Some(Tool::Files) => self.files.open_for(title),
+            None => {}
+        }
+    }
+
+    /// 点“终端”“文件”时，这台设备上已经有能用的会话就用它的连接（不再连一次），打开窗口。
+    /// 用了现成的返回 `true`。
+    fn reuse_session(&mut self, intent: Intent) -> bool {
+        let Ok(target) = self.form.target(self.s, self.server.server(self.s)) else {
+            return false;
+        };
+        let title = super::launch::title_of(&target);
+        let known: Vec<Known<'_>> = self
+            .views
+            .iter()
+            .map(|(v, _)| Known {
+                title: v.title(),
+                purpose: v.purpose(),
+                alive: super::launch::alive(v.phase()),
+            })
+            .collect();
+        if matches!(super::launch::plan(intent, &title, &known), Plan::Reuse(_)) {
+            self.open_tool(intent, &title);
+            return true;
+        }
+        false
     }
 
     fn connect_from_form(&mut self) {
@@ -988,6 +1042,10 @@ impl App {
         }
         // 最近发起的那一次连接
         let Some((index, line)) = self.views.iter().enumerate().rev().find_map(|(i, v)| {
+            // 只开终端、文件的连接，进度和失败原因在它自己的窗口里说
+            if v.0.is_quiet() {
+                return None;
+            }
             let target = v.0.title().trim_start_matches(TITLE_PREFIX);
             connect_line(v.0.phase(), target, s).map(|line| (i, line))
         }) else {
@@ -1122,14 +1180,21 @@ impl App {
             }
         }
         if (go || files) && ready {
-            self.files_after = files.then(|| self.form.remembered());
-            self.connect_from_form();
+            if files {
+                if !self.reuse_session(Intent::Files) {
+                    self.launch.set(&self.form.remembered(), Intent::Files);
+                    self.connect_from_form();
+                }
+            } else {
+                self.launch.clear();
+                self.connect_from_form();
+            }
         }
         self.connect_feedback(ui, p);
     }
 
     /// 从设备列表发起连接：填好表单（有保存的密码就填上）。有密码就直接连，没有就把光标放到密码框。
-    fn connect_device(&mut self, id: Id, files: bool) {
+    fn connect_device(&mut self, id: Id, intent: Intent) {
         let Some(device) = self.book.device(id).cloned() else {
             return;
         };
@@ -1137,7 +1202,16 @@ impl App {
         self.form.addr = device.code().0;
         self.form.pin = device.pin;
         self.form_error = None;
-        self.files_after = files.then(|| device.addr.clone());
+        // 终端、文件：已经有能用的会话就直接用它（不用再输密码、再连一次）
+        if intent != Intent::Remote && self.reuse_session(intent) {
+            return;
+        }
+        // 要连（或等用户输完密码再连）：记下这次要什么，连的时候据此只开对应的窗口、不要画面
+        if intent == Intent::Remote {
+            self.launch.clear();
+        } else {
+            self.launch.set(&device.addr, intent);
+        }
         if self.form_password.is_empty() {
             self.focus_password = true;
         } else {
@@ -1151,16 +1225,15 @@ impl App {
         let s = self.s;
         let result = match act {
             Act::Connect(id) => {
-                self.connect_device(id, false);
+                self.connect_device(id, Intent::Remote);
                 Ok(())
             }
             Act::Files(id) => {
-                self.connect_device(id, true);
+                self.connect_device(id, Intent::Files);
                 Ok(())
             }
             Act::Terminal(id) => {
-                self.connect_device(id, false);
-                self.terminal_after = self.book.device(id).map(|d| d.addr.clone());
+                self.connect_device(id, Intent::Terminal);
                 Ok(())
             }
             Act::Favorite(id, on) => self.book.set_favorite(id, on, now),
@@ -1692,14 +1765,18 @@ impl App {
         self.devices_section(ui, p);
     }
 
-    /// “文件传输”页。文件管理要走一个远程会话的连接：没有会话时说明怎么开始，有就打开文件管理。
+    /// “文件管理”页。文件管理走一个会话的连接（远程画面的，或只开文件的）：没有会话时说明怎么开始，有就打开文件管理。
     fn files_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
         let _ = page_title(ui, s.file_transfer);
         ui.add_space(space::S12);
         panel(ui, p, |ui| {
-            if self.views.is_empty() {
+            if !self
+                .views
+                .iter()
+                .any(|(v, _)| v.purpose().covers(Purpose::FILES))
+            {
                 empty_state(ui, p, icon::FOLDER_OPEN, s.files_need_session);
             } else if primary_button(ui, p, s.open_files, ControlSize::Large, true).clicked() {
                 self.files.open = true;
@@ -2334,8 +2411,6 @@ impl eframe::App for App {
         let mut remembered = Vec::new();
         let mut open_files = None;
         let mut open_terminal = None;
-        let mut files_after = self.files_after.take();
-        let mut terminal_after = self.terminal_after.take();
         self.views.retain_mut(|(viewer, remember)| {
             let outcome = viewer.show(ctx, s);
             if outcome.open_files {
@@ -2343,24 +2418,6 @@ impl eframe::App for App {
             }
             if outcome.open_terminal {
                 open_terminal = Some(viewer.title().to_owned());
-            }
-            if outcome.connected {
-                // 从设备列表点的“终端”：连上了就打开这台设备的终端
-                if remember
-                    .as_ref()
-                    .is_some_and(|r| terminal_after.as_deref() == Some(r.addr.as_str()))
-                {
-                    open_terminal = Some(viewer.title().to_owned());
-                    terminal_after = None;
-                }
-                // 从设备列表点的“文件传输”：连上了就打开这台设备的文件管理
-                if remember
-                    .as_ref()
-                    .is_some_and(|r| files_after.as_deref() == Some(r.addr.as_str()))
-                {
-                    open_files = Some(viewer.title().to_owned());
-                    files_after = None;
-                }
             }
             // 认证通过、握手完成（对方的系统和电脑名到了）才记进最近连接：以前链路一通就记，
             // 那时名字还没到，记录里一直没有电脑名；密码输错的连接也被记了进去
@@ -2371,28 +2428,29 @@ impl eframe::App for App {
             }
             outcome.open
         });
-        self.files_after = files_after;
-        self.terminal_after = terminal_after;
-        // 文件管理：在当前的远程会话上浏览、传文件
+        // 文件管理：在当前的会话上浏览、传文件（只开了终端的会话不服务文件，不放进列表）
         if let Some(title) = open_files {
             self.files.open_for(&title);
         }
         let sessions: Vec<super::files_window::Session> = self
             .views
             .iter()
+            .filter(|(viewer, _)| viewer.purpose().covers(Purpose::FILES))
             .map(|(viewer, _)| super::files_window::Session {
                 title: viewer.title().to_owned(),
                 link: viewer.files_link(),
+                phase: viewer.phase().clone(),
             })
             .collect();
         self.files.show(ctx, &sessions);
-        // 终端：走远程会话的连接
+        // 终端：走会话的连接
         if let Some(title) = open_terminal {
             self.terminal.open_for(&title);
         }
         let remotes: Vec<super::terminal_window::Remote> = self
             .views
             .iter()
+            .filter(|(viewer, _)| viewer.purpose().covers(Purpose::TERMINAL))
             .map(|(viewer, _)| super::terminal_window::Remote {
                 title: viewer.title().to_owned(),
                 link: viewer.files_link(),
@@ -2400,6 +2458,7 @@ impl eframe::App for App {
             })
             .collect();
         self.terminal.show(ctx, &remotes);
+        self.close_idle_quiet();
         for (r, os, name) in remembered {
             if let Err(e) = self.book.remember(&r.addr, &r.pin, os, &name, unix_now()) {
                 self.status = Status::error(book_error(&e, s));

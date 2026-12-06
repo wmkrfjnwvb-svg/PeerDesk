@@ -1,0 +1,405 @@
+//! 点设备行上的“远程控制”“终端”“文件”时开什么、复用什么、什么时候关（不画界面，可测试）。
+//!
+//! 终端和文件管理在远程会话的连接上开自己的 QUIC 流，不需要画面。所以点“终端”“文件”时
+//! 只开一条不要画面的连接（[`Purpose::TERMINAL`]、[`Purpose::FILES`]，被控端不采集、不编码，
+//! 走中继时也不花画面的流量），只弹出对应的窗口，不弹远程画面窗口。
+//! 已经有能用的会话（远程画面的、或别的不要画面的）就直接用它的连接，不再连一次：
+//! 再连一次要再打一次洞，也多一份中继成本。
+
+use peerdesk_core::proto::Purpose;
+use peerdesk_core::signal::format_code;
+use peerdesk_net::identity::to_hex;
+use peerdesk_net::rendezvous::Lookup;
+
+use super::form::Target;
+use super::home::connect_line;
+use super::i18n::Strings;
+use super::state::ViewPhase;
+use super::theme::Signal;
+
+/// 设备行上的一个连接操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    /// 远程控制：画面和键鼠。
+    Remote,
+    /// 终端。
+    Terminal,
+    /// 文件管理。
+    Files,
+}
+
+/// 只出现在不要画面的会话里的窗口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    /// 终端窗口。
+    Terminal,
+    /// 文件管理窗口。
+    Files,
+}
+
+impl Intent {
+    /// 这个操作要的会话用途。
+    #[must_use]
+    pub const fn purpose(self) -> Purpose {
+        match self {
+            Intent::Remote => Purpose::PICTURE,
+            Intent::Terminal => Purpose::TERMINAL,
+            Intent::Files => Purpose::FILES,
+        }
+    }
+
+    /// 要弹出的窗口；远程控制是远程画面窗口，不是这里的工具窗口。
+    #[must_use]
+    pub const fn tool(self) -> Option<Tool> {
+        match self {
+            Intent::Remote => None,
+            Intent::Terminal => Some(Tool::Terminal),
+            Intent::Files => Some(Tool::Files),
+        }
+    }
+}
+
+/// 一个已有的会话。
+#[derive(Debug, Clone, Copy)]
+pub struct Known<'a> {
+    /// 窗口标题（设备码或地址），也是各窗口认会话的名字。
+    pub title: &'a str,
+    /// 会话的用途。
+    pub purpose: Purpose,
+    /// 还活着（正在连、已连上、重连中）；结束了的不能再用。
+    pub alive: bool,
+}
+
+/// 点了一个操作之后要做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plan {
+    /// 用已有的这个会话（下标是传入列表里的）。
+    Reuse(usize),
+    /// 新连一次。
+    Connect,
+}
+
+/// 点 `intent` 时怎么办。
+///
+/// - 远程控制：总是新开一个远程画面窗口（和以前一样，一台设备可以同时开几个）。
+/// - 终端、文件：同一台设备上已经有能做这件事的会话就用它，先找远程画面的（连接已经有了、通常还在用），
+///   再找别的不要画面的；没有才连一次不要画面的。
+#[must_use]
+pub fn plan(intent: Intent, title: &str, known: &[Known<'_>]) -> Plan {
+    if intent == Intent::Remote {
+        return Plan::Connect;
+    }
+    let usable = |k: &Known<'_>| k.alive && k.title == title && k.purpose.covers(intent.purpose());
+    known
+        .iter()
+        .position(|k| usable(k) && k.purpose.picture())
+        .or_else(|| known.iter().position(usable))
+        .map_or(Plan::Connect, Plan::Reuse)
+}
+
+/// 一次连接在窗口标题、各窗口里叫什么：直连地址、设备码或设备指纹的前几位。
+#[must_use]
+pub fn title_of(target: &Target) -> String {
+    match target {
+        Target::Addr { addr, .. } => format!("PeerDesk — {addr}"),
+        Target::Device {
+            device: Lookup::Device(device),
+            ..
+        } => format!(
+            "PeerDesk — {}",
+            super::stats::short_fingerprint(&to_hex(device))
+        ),
+        Target::Device {
+            device: Lookup::Code(code),
+            ..
+        } => format!("PeerDesk — {}", format_code(*code)),
+    }
+}
+
+/// 点了操作、等着连上（可能在等输入密码）的那一次：连上时按它决定开什么。
+#[derive(Debug, Default)]
+pub struct Launch(Option<(String, Intent)>);
+
+impl Launch {
+    /// 记下：地址是 `addr` 的这台设备，用户要的是 `intent`。后一次覆盖前一次。
+    pub fn set(&mut self, addr: &str, intent: Intent) {
+        self.0 = Some((addr.to_owned(), intent));
+    }
+
+    /// 忘掉（用户另外点了“连接”等）。
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// 开始连接 `addr` 时取走：记的是这个地址就用记下的操作，否则是远程控制。取走之后不再记着。
+    pub fn take_for(&mut self, addr: &str) -> Intent {
+        match self.0.take() {
+            Some((a, intent)) if a == addr => intent,
+            Some(_) | None => Intent::Remote,
+        }
+    }
+}
+
+/// 一个不要画面的会话，窗口还要不要它。
+#[derive(Debug, Clone, Copy)]
+pub struct Quiet<'a> {
+    /// 窗口标题。
+    pub title: &'a str,
+    /// 会话的用途。
+    pub purpose: Purpose,
+}
+
+/// 现在没有任何窗口在用的不要画面的会话（下标是传入列表里的）：该断开了。
+///
+/// `terminal` 是终端窗口里开着的设备（窗口关了就是空的），`files` 是文件管理窗口选中的会话（窗口关了是 `None`）。
+/// 终端窗口只算用它的终端用途，文件窗口只算文件用途：只开终端的会话，文件窗口开着也不会让它留着。
+#[must_use]
+pub fn idle(quiet: &[Quiet<'_>], terminal: &[String], files: Option<&str>) -> Vec<usize> {
+    quiet
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| {
+            let by_terminal =
+                q.purpose.has(Purpose::TERMINAL) && terminal.iter().any(|t| t == q.title);
+            let by_files = q.purpose.has(Purpose::FILES) && files == Some(q.title);
+            !(by_terminal || by_files)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// 会话还能不能用来连别的窗口：没结束。
+#[must_use]
+pub const fn alive(phase: &ViewPhase) -> bool {
+    !matches!(phase, ViewPhase::Ended { .. })
+}
+
+/// 终端、文件管理窗口顶上那一行：这条连接现在怎么样。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Banner {
+    /// 一句话（进行中、或失败的原因）。
+    pub text: String,
+    /// 怎么办（一句）；没有时为空。
+    pub fix: String,
+    /// 核心的原文，可以复制；没有时为空。
+    pub details: String,
+    /// 颜色。
+    pub signal: Signal,
+    /// 还在连（或重连）：窗口给“取消”；否则给“关闭”。
+    pub busy: bool,
+}
+
+/// 连接状态要不要在终端、文件管理窗口里说、怎么说。连上以后不说（终端、文件各有各的状态）；
+/// 正在连、重连、没连上（密码不对、对方不在线、被拒绝……）和结束了都要说：
+/// 这些窗口没有远程画面窗口，用户只能在这里看到。
+#[must_use]
+pub fn banner(phase: &ViewPhase, target: &str, s: &Strings) -> Option<Banner> {
+    if let Some(line) = connect_line(phase, target, s) {
+        return Some(Banner {
+            text: line.text,
+            fix: line.fix,
+            details: line.details,
+            signal: line.signal,
+            busy: matches!(
+                phase,
+                ViewPhase::Connecting | ViewPhase::Reconnecting { .. }
+            ),
+        });
+    }
+    match phase {
+        // 对方或自己结束了、不算出错（对方退出、本机断开）
+        ViewPhase::Ended { status, .. } => Some(Banner {
+            text: format!("{target}：{}", status.text),
+            fix: String::new(),
+            details: status.details().to_owned(),
+            signal: Signal::Relay,
+            busy: false,
+        }),
+        ViewPhase::Connecting | ViewPhase::Connected { .. } | ViewPhase::Reconnecting { .. } => {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known(title: &str, purpose: Purpose, alive: bool) -> Known<'_> {
+        Known {
+            title,
+            purpose,
+            alive,
+        }
+    }
+
+    #[test]
+    fn each_action_opens_its_own_window_and_purpose() {
+        assert_eq!(Intent::Remote.purpose(), Purpose::PICTURE);
+        assert_eq!(Intent::Terminal.purpose(), Purpose::TERMINAL);
+        assert_eq!(Intent::Files.purpose(), Purpose::FILES);
+        // 终端、文件不要画面，所以不开远程画面窗口；远程控制不开工具窗口
+        assert!(!Intent::Terminal.purpose().picture() && !Intent::Files.purpose().picture());
+        assert_eq!(Intent::Remote.tool(), None);
+        assert_eq!(Intent::Terminal.tool(), Some(Tool::Terminal));
+        assert_eq!(Intent::Files.tool(), Some(Tool::Files));
+    }
+
+    #[test]
+    fn terminal_and_files_connect_without_a_picture_when_nothing_is_open() {
+        assert_eq!(plan(Intent::Terminal, "A", &[]), Plan::Connect);
+        assert_eq!(plan(Intent::Files, "A", &[]), Plan::Connect);
+        // 别的设备的会话不能用
+        let other = [known("B", Purpose::PICTURE, true)];
+        assert_eq!(plan(Intent::Terminal, "A", &other), Plan::Connect);
+    }
+
+    #[test]
+    fn an_open_remote_session_is_reused_for_terminal_and_files() {
+        let list = [
+            known("A", Purpose::TERMINAL, true),
+            known("A", Purpose::PICTURE, true),
+        ];
+        // 画面会话优先（它的连接本来就在用）
+        assert_eq!(plan(Intent::Terminal, "A", &list), Plan::Reuse(1));
+        assert_eq!(plan(Intent::Files, "A", &list), Plan::Reuse(1));
+    }
+
+    #[test]
+    fn a_quiet_session_is_reused_only_for_what_it_was_opened_for() {
+        let list = [known("A", Purpose::TERMINAL, true)];
+        assert_eq!(plan(Intent::Terminal, "A", &list), Plan::Reuse(0));
+        // 只开终端的会话，被控端不服务文件：要连一条新的
+        assert_eq!(plan(Intent::Files, "A", &list), Plan::Connect);
+        let both = [known("A", Purpose::TERMINAL.union(Purpose::FILES), true)];
+        assert_eq!(plan(Intent::Files, "A", &both), Plan::Reuse(0));
+    }
+
+    #[test]
+    fn a_finished_session_is_not_reused_and_remote_always_connects() {
+        let dead = [known("A", Purpose::PICTURE, false)];
+        assert_eq!(plan(Intent::Terminal, "A", &dead), Plan::Connect);
+        let alive = [known("A", Purpose::PICTURE, true)];
+        assert_eq!(plan(Intent::Remote, "A", &alive), Plan::Connect);
+    }
+
+    #[test]
+    fn the_pending_launch_applies_to_its_own_address_once() {
+        let mut launch = Launch::default();
+        assert_eq!(launch.take_for("a"), Intent::Remote);
+        launch.set("a", Intent::Terminal);
+        assert_eq!(launch.take_for("a"), Intent::Terminal);
+        assert_eq!(launch.take_for("a"), Intent::Remote, "用过就忘");
+        // 用户在等密码时改去连别的设备：不能把终端带过去
+        launch.set("a", Intent::Files);
+        assert_eq!(launch.take_for("b"), Intent::Remote);
+        assert_eq!(launch.take_for("a"), Intent::Remote);
+        launch.set("a", Intent::Files);
+        launch.clear();
+        assert_eq!(launch.take_for("a"), Intent::Remote);
+    }
+
+    #[test]
+    fn a_quiet_session_closes_when_its_last_window_closes() {
+        let t = Purpose::TERMINAL;
+        let f = Purpose::FILES;
+        let q = [
+            Quiet {
+                title: "A",
+                purpose: t,
+            },
+            Quiet {
+                title: "B",
+                purpose: f,
+            },
+            Quiet {
+                title: "C",
+                purpose: t.union(f),
+            },
+        ];
+        // 终端窗口开着 A，文件窗口开着 B：C 没人用
+        assert_eq!(idle(&q, &["A".to_owned()], Some("B")), vec![2]);
+        // 终端窗口关了（没有设备）：A 断开
+        assert_eq!(idle(&q, &[], Some("B")), vec![0, 2]);
+        // 文件窗口关了
+        assert_eq!(idle(&q, &["A".to_owned()], None), vec![1, 2]);
+        // 都关了：全部断开
+        assert_eq!(idle(&q, &[], None), vec![0, 1, 2]);
+        // C 同时被两个窗口用：关掉一个仍留着，两个都关才断开
+        assert_eq!(
+            idle(&q, &["C".to_owned(), "A".to_owned()], Some("B")),
+            Vec::<usize>::new()
+        );
+        assert_eq!(idle(&q, &["A".to_owned()], Some("C")), vec![1]);
+        assert_eq!(idle(&q[2..], &[], Some("C")), Vec::<usize>::new());
+        assert_eq!(idle(&q[2..], &[], None), vec![0]);
+    }
+
+    #[test]
+    fn a_window_of_the_other_kind_does_not_keep_a_session_alive() {
+        let q = [Quiet {
+            title: "A",
+            purpose: Purpose::TERMINAL,
+        }];
+        // 文件窗口选着 A，但 A 只开了终端：文件窗口用不上它
+        assert_eq!(idle(&q, &[], Some("A")), vec![0]);
+    }
+
+    #[test]
+    fn the_banner_says_progress_failure_and_end_but_not_success() {
+        use crate::gui::i18n::ZH;
+        use crate::gui::state::Status;
+        use peerdesk_net::reason::Reason;
+        let s = &ZH;
+        let line = banner(&ViewPhase::Connecting, "PC", s).unwrap();
+        assert!(line.busy && line.text.contains("PC"));
+        let again = ViewPhase::Reconnecting {
+            attempt: 1,
+            why: "timed out".into(),
+            reason: Reason::NetworkLost,
+        };
+        let line = banner(&again, "PC", s).unwrap();
+        assert!(line.busy && line.details == "timed out");
+        let ended = |status| ViewPhase::Ended {
+            status,
+            summary: None,
+            route: None,
+            notice: None,
+        };
+        // 密码不对等没连上的原因：在窗口里说，不是“关闭”以外没有别的路
+        let line = banner(&ended(Status::error("密码不对")), "PC", s).unwrap();
+        assert!(!line.busy && line.text.contains("密码不对"));
+        assert_eq!(line.signal, Signal::Problem);
+        // 对方结束、本机断开：也要说一声，窗口不能悄悄变空
+        let line = banner(&ended(Status::info("对方结束了会话")), "PC", s).unwrap();
+        assert!(!line.busy && line.text == "PC：对方结束了会话");
+        // 连上了：不说
+        let up = ViewPhase::Connected {
+            peer: String::new(),
+            remote: "127.0.0.1:1".parse().unwrap(),
+            route: peerdesk_net::rendezvous::Path::Direct,
+            detail: String::new(),
+        };
+        assert_eq!(banner(&up, "PC", s), None);
+    }
+
+    #[test]
+    fn only_unfinished_sessions_count_as_alive() {
+        use crate::gui::state::Status;
+        assert!(alive(&ViewPhase::Connecting));
+        let ended = ViewPhase::Ended {
+            status: Status::info("x"),
+            summary: None,
+            route: None,
+            notice: None,
+        };
+        assert!(!alive(&ended));
+    }
+
+    #[test]
+    fn titles_follow_the_target() {
+        let addr: std::net::SocketAddr = "10.0.0.2:4433".parse().unwrap();
+        let t = Target::Addr { addr, pin: None };
+        assert_eq!(title_of(&t), "PeerDesk — 10.0.0.2:4433");
+    }
+}

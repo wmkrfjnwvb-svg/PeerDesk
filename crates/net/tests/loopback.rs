@@ -560,6 +560,7 @@ async fn application_level_rejection_and_protocol_errors() {
         caps: Caps::H264.with(Caps::TRANSPORT_CC),
         region: "x".into(),
         suites: vec![Suite::Aes256Gcm],
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
     write_control(&mut send, &hello).await.unwrap();
     let reply = read_control(&mut recv).await.unwrap();

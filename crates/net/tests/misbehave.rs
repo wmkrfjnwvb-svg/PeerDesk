@@ -72,6 +72,7 @@ fn hello() -> Control {
         caps: Caps::H264.with(Caps::TRANSPORT_CC),
         region: "t".into(),
         suites: vec![Suite::Aes256Gcm],
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     }
 }
 
@@ -104,6 +105,7 @@ const ACCEPT: Control = Control::Accept {
     session_id: 1,
     caps: Caps::H264.with(Caps::TRANSPORT_CC),
     name: String::new(),
+    purpose: peerdesk_core::proto::Purpose::PICTURE,
 };
 
 #[tokio::test(flavor = "multi_thread")]

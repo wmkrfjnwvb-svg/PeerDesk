@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use peerdesk_core::auth::Auth;
 use peerdesk_core::crypto::Policy;
 use peerdesk_core::input::InputEvent;
-use peerdesk_core::proto::{Caps, PeerOs};
+use peerdesk_core::proto::{Caps, PeerOs, Purpose};
 use peerdesk_core::record::{Previous, PreviousReason};
 use peerdesk_core::session::SessionConfig;
 use tokio::sync::{mpsc, watch};
@@ -147,6 +147,13 @@ pub trait ViewEnv: Send + Sync {
     /// H.264 解码器从哪来；默认 `None`，用控制端默认的（见 [`ControllerOptions::decoder`]）。
     fn decoder(&self) -> Option<controller::DecoderFactory> {
         None
+    }
+    /// 这次访问要什么。默认是画面和键鼠（远程控制）；只要终端或文件时给不含画面的用途：
+    /// 被控端不开采集和编码，也就不发画面，这里不解码、不显示（不调 [`ViewEnv::sink`]、
+    /// [`ViewEnv::clipboard`]、[`ViewEnv::audio`]、[`ViewEnv::view`]、[`ViewEnv::decoder`]），输入也不用。
+    /// 走中继时这样的访问几乎不花中继流量，是它存在的理由之一。
+    fn purpose(&self) -> Purpose {
+        Purpose::PICTURE
     }
 }
 
@@ -507,37 +514,58 @@ async fn one_session(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .begin(link.session_id().ok(), env.record());
-    let session = controller::run(
-        link,
-        ControllerOptions {
-            decoder: env.decoder(),
-            record,
-            session: env.session(identity, policy, auth.clone()),
-            deadline_us: FRAME_DEADLINE_US,
-            duration: None,
-            clipboard: env.clipboard(),
-            on_established: {
-                let env = Arc::clone(env);
-                Some(controller::EstablishedHook(Arc::new(
-                    move |caps: Caps, name: &str| {
-                        env.event(ViewEvent::Peer(caps.os(), name.to_owned()));
+    let established = {
+        let env = Arc::clone(env);
+        controller::EstablishedHook(Arc::new(move |caps: Caps, name: &str| {
+            env.event(ViewEvent::Peer(caps.os(), name.to_owned()));
+        }))
+    };
+    let purpose = env.purpose();
+    // 两种会话收成同一个结果：为什么结束、往返时间、收到的画面字节数
+    let session = async {
+        if purpose.picture() {
+            let report = controller::run(
+                link,
+                ControllerOptions {
+                    decoder: env.decoder(),
+                    record,
+                    session: env.session(identity, policy, auth.clone()),
+                    deadline_us: FRAME_DEADLINE_US,
+                    duration: None,
+                    clipboard: env.clipboard(),
+                    on_established: Some(established),
+                    on_link: env.on_link(),
+                    on_quality: {
+                        let env = Arc::clone(env);
+                        Some(controller::QualityHook(Arc::new(move |q| {
+                            env.event(ViewEvent::Quality(q));
+                        })))
                     },
-                )))
-            },
-            on_link: env.on_link(),
-            on_quality: {
-                let env = Arc::clone(env);
-                Some(controller::QualityHook(Arc::new(move |q| {
-                    env.event(ViewEvent::Quality(q));
-                })))
-            },
-            audio: env.audio(),
-            view: env.view(),
-        },
-        env.sink(),
-        input,
-        None,
-    );
+                    audio: env.audio(),
+                    view: env.view(),
+                },
+                env.sink(),
+                input,
+                None,
+            )
+            .await?;
+            Ok((report.end, report.rtt, report.video_bytes))
+        } else {
+            // 没有画面：不要解码器、剪贴板、声音、显示区域，会话记录也没有可记的画面
+            let _ = (record, input);
+            let report = controller::run_quiet(
+                link,
+                controller::QuietOptions {
+                    session: env.session(identity, policy, auth.clone()),
+                    purpose,
+                    on_established: Some(established),
+                    on_link: env.on_link(),
+                },
+            )
+            .await?;
+            Ok::<_, NetError>((report.end, report.rtt, 0))
+        }
+    };
     // 走中继时盯着中继的通知：免费额度用完就结束会话并告诉用户原因。
     let notice = async {
         loop {
@@ -559,15 +587,15 @@ async fn one_session(
         // 旧连接随会话一起放开；被控端看到同一个控制端的新连接就结束旧会话（见 host_main）
         dialed = upgrade => Ok(Outcome::Upgrade(Box::new(dialed))),
         report = session => {
-            let report = report?;
-            if network_lost(&report.end) {
-                return Ok(Outcome::Lost(report.end));
+            let (end, rtt, video_bytes) = report?;
+            if network_lost(&end) {
+                return Ok(Outcome::Lost(end));
             }
             Ok(Outcome::Done(Summary {
-                end: report.end,
+                end,
                 cancelled: false,
-                rtt: Some(report.rtt),
-                video_bytes: report.video_bytes,
+                rtt: Some(rtt),
+                video_bytes,
                 elapsed: started.elapsed(),
             }))
         }
