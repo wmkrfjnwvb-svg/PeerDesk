@@ -438,7 +438,7 @@ fn mouse_selects_or_reports() {
         pressed,
         modifiers: none,
     };
-    h.now += std::time::Duration::from_secs(1);
+    h.now += Duration::from_secs(1);
     h.frame(vec![Event::PointerMoved(a), click(true)], none, false);
     let (shown, _) = h.frame(vec![click(false)], none, false);
     assert_eq!(shown.copy, None);

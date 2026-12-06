@@ -926,7 +926,7 @@ impl TerminalWindow {
                 let copy = ui.add_enabled(selected.is_some(), egui::Button::new(s.term_copy));
                 if let Some(hint) = hint {
                     // 点不了时直接写在菜单里说为什么、怎么选（悬停才出的说明容易看不到）
-                    ui.label(egui::RichText::new(hint).small().weak());
+                    ui.label(RichText::new(hint).small().weak());
                 }
                 if copy.clicked() {
                     // 和键盘复制、粘贴同一个系统剪贴板，当场写、读回核对（见 terminal/clip.rs）
