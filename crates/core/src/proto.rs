@@ -276,6 +276,11 @@ impl Caps {
     /// 用第 14 位：第 4–15 位原本留给编码格式，一直没用过；27–30 在其他分支上已经占了。
     pub const FILE_CONFLICT: Caps = Caps(1 << 14);
 
+    /// 文件管理里的删除（进回收站）、重命名、移动（见 [`crate::browse::Request::Delete`] 等）。
+    /// 用第 12 位：第 4–15 位原本留给编码格式，一直没用过，13–15 已被占用。老被控端不认识这三个请求
+    /// （读到不认识的类型就关掉流），所以控制端只在协商出这一位时才显示和发送这些操作。
+    pub const FILE_OPS: Caps = Caps(1 << 12);
+
     /// 远程终端（见 `docs/research/T-terminal-design.md`）。用第 13 位（第 14 位已被 `FILE_CONFLICT` 占用）。
     pub const TERMINAL: Caps = Caps(1 << 13);
 
@@ -339,6 +344,7 @@ impl Caps {
             | Self::HOST_STATS.0
             | Self::FILE_BROWSE.0
             | Self::FILE_CONFLICT.0
+            | Self::FILE_OPS.0
             | Self::VIEW_SIZE.0
             | Self::TRANSPORT_CC.0
             | Self::PROBE_TRAIN.0
@@ -760,6 +766,7 @@ mod tests {
             ("YUV444", Caps::YUV444),
             ("TERMINAL", Caps::TERMINAL),
             ("FILE_CONFLICT", Caps::FILE_CONFLICT),
+            ("FILE_OPS", Caps::FILE_OPS),
             ("INPUT_STAMP", Caps::INPUT_STAMP),
             ("CLIPBOARD", Caps::CLIPBOARD),
             ("AUDIO", Caps::AUDIO),

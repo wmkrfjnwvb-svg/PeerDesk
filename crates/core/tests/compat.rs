@@ -272,3 +272,102 @@ fn feature_bits_are_stable_and_negotiated_away_for_old_peers() {
     assert_eq!(Caps::ALL.common(old), Caps::H264);
     assert!(!Caps::ALL.common(old).has(Caps::CLIPBOARD));
 }
+
+/// 文件管理的请求和答复（2026-12，P5 加了删除、重命名、移动）。
+/// 旧的 1–6 号请求和答复的字节一个都不能变（老被控端、老控制端靠它们互通）；
+/// 7–9 号是新增的：老被控端读到不认识的类型会关掉这条流，所以控制端只在协商出 `Caps::FILE_OPS` 后才发。
+#[test]
+fn file_browse_bytes_are_frozen() {
+    use peerdesk_core::browse::{Framer, Reply, Request};
+    let t = || "/t".to_owned();
+    let requests = [
+        (Request::Places, "0000000101"),
+        (Request::List { path: t() }, "000000050200022f74"),
+        (
+            Request::MakeDir {
+                dir: t(),
+                name: "n".into(),
+            },
+            "000000080300022f7400016e",
+        ),
+        (
+            Request::MakeFile {
+                dir: t(),
+                name: "n".into(),
+            },
+            "000000080400022f7400016e",
+        ),
+        (Request::Put { dir: t() }, "000000050500022f74"),
+        (
+            Request::Get {
+                dir: t(),
+                names: vec!["a".into()],
+            },
+            "0000000c0600022f7400000001000161",
+        ),
+        // 新增（需要 FILE_OPS）
+        (
+            Request::Delete {
+                dir: t(),
+                names: vec!["a".into()],
+                permanent: false,
+            },
+            "0000000d0700022f740000000001000161",
+        ),
+        (
+            Request::Delete {
+                dir: t(),
+                names: vec!["a".into()],
+                permanent: true,
+            },
+            "0000000d0700022f740100000001000161",
+        ),
+        (
+            Request::Rename {
+                dir: t(),
+                from: "a".into(),
+                to: "b".into(),
+            },
+            "0000000b0800022f74000161000162",
+        ),
+        (
+            Request::Move {
+                from_dir: "/a".into(),
+                names: vec!["x".into()],
+                to_dir: "/b".into(),
+            },
+            "000000100900022f6100022f6200000001000178",
+        ),
+    ];
+    for (request, expected) in &requests {
+        let framed = request.frame().unwrap();
+        assert_eq!(hex(&framed), *expected, "{request:?}");
+        let body = Framer::new().push(&framed).unwrap().unwrap();
+        assert_eq!(&Request::decode(&body).unwrap(), request);
+    }
+    // 答复没有新增：删除、重命名、移动成功回 Done，失败回 Failed（带原因）
+    for (reply, expected) in [
+        (Reply::Done, "0000000103"),
+        (Reply::Ready, "0000000104"),
+        (Reply::Failed("x".into()), "0000000405000178"),
+    ] {
+        let framed = reply.frame().unwrap();
+        assert_eq!(hex(&framed), expected, "{reply:?}");
+    }
+    // 老被控端（只认 1–6）读到 7–9 就是“不认识的类型”：它的解码在这里等价于未知类型报错
+    for kind in [7u8, 8, 9] {
+        assert!(Request::decode(&[kind]).is_err(), "残缺的 {kind} 号请求");
+    }
+    assert!(Request::decode(&[10]).is_err());
+}
+
+#[test]
+fn file_ops_capability_is_negotiated_away_for_old_peers() {
+    // 位置一旦发布就不能变
+    assert_eq!(Caps::FILE_OPS.0, 1 << 12);
+    // 老控制端（没有这一位）：协商后的交集里没有，新被控端不会等它发删除请求，新控制端也不显示这些操作
+    let old = Caps::H264.with(Caps::FILE_BROWSE);
+    assert!(!Caps::ALL.common(old).has(Caps::FILE_OPS));
+    // 两端都有才开
+    assert!(Caps::ALL.common(Caps::FILE_OPS).has(Caps::FILE_OPS));
+}

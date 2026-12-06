@@ -9,7 +9,7 @@ rust-version.workspace = true
 [features]
 # 画面编解码（会话的被控端和控制端）。服务端只做信令和中继，不需要它，也就不用编译 C++ 的 openh264，
 # 可以静态链接 musl 发布。
-default = ["media", "soft", "portmap", "terminal"]
+default = ["media", "soft", "portmap", "terminal", "trash"]
 media = ["dep:peerdesk-media"]
 # 软件 H.264（OpenH264）：被控端编码、控制端默认的解码器都要它。手机端不带：用系统的硬件解码器，
 # 由调用方通过 `ControllerOptions::decoder` 提供（见 docs/research/R-android.md）。
@@ -18,6 +18,9 @@ soft = ["media", "peerdesk-media/source"]
 portmap = ["dep:igd-next"]
 # 远程终端（被控端起 shell、控制端收发）。服务端只做信令和中继，不需要它，也就不用编译伪终端库。
 terminal = ["dep:peerdesk-term"]
+# 删除移到系统回收站（Windows 回收站、macOS 废纸篓、Linux freedesktop 回收站）。服务端和手机端不带：
+# 没有它时删除请求被拒绝并说明原因，不会改成永久删除。
+trash = ["dep:trash"]
 
 [dependencies]
 log = { version = "0.4", features = ["std"] }
@@ -36,6 +39,8 @@ if-addrs = "0.15"
 socket2 = "0.6"
 # 只有客户端要请路由器映射端口（UPnP 要 HTTP 客户端，依赖较多），服务端不编译它。
 igd-next = { version = "0.18", default-features = false, features = ["aio_tokio"], optional = true }
+# 回收站（MIT，2025 年仍在发版：Windows/macOS/freedesktop 三平台都支持）
+trash = { version = "5", optional = true }
 
 [lints]
 workspace = true

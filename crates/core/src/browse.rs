@@ -1,4 +1,4 @@
-//! 文件管理的协议（不做 IO）：浏览对端的目录、新建文件和文件夹、指定目录的上传和下载。
+//! 文件管理的协议（不做 IO）：浏览对端的目录、新建文件和文件夹、删除（进回收站）、重命名、移动、指定目录的上传和下载。
 //!
 //! 每个请求开一条“文件浏览”流：控制端写一条 [`Request`]，被控端回一条 [`Reply`]。
 //! 上传（[`Request::Put`]）和下载（[`Request::Get`]）在回 [`Reply::Ready`] 之后，同一条流上接着跑
@@ -83,6 +83,35 @@ pub enum Request {
         /// 条目名字。
         names: Vec<String>,
     },
+    /// 删除这个目录下的这些条目：默认移到系统回收站（找得回来）；回收站用不了时拒绝并说明，
+    /// 不会悄悄改成永久删除。`permanent` 为真才永久删除（界面上要单独确认）。
+    /// 需要双方协商出 [`crate::proto::Caps::FILE_OPS`]。
+    Delete {
+        /// 所在目录。
+        dir: String,
+        /// 条目名字。
+        names: Vec<String>,
+        /// 永久删除（不进回收站）。
+        permanent: bool,
+    },
+    /// 把 `dir` 下的 `from` 改名为 `to`（目标已存在时失败，不覆盖）。需要 `FILE_OPS`。
+    Rename {
+        /// 所在目录。
+        dir: String,
+        /// 原名字。
+        from: String,
+        /// 新名字。
+        to: String,
+    },
+    /// 把 `from_dir` 下的这些条目移到同一台设备上的 `to_dir`（同名已存在时该项失败，不覆盖）。需要 `FILE_OPS`。
+    Move {
+        /// 原来所在的目录。
+        from_dir: String,
+        /// 条目名字。
+        names: Vec<String>,
+        /// 目标目录。
+        to_dir: String,
+    },
 }
 
 /// 被控端的答复。
@@ -123,6 +152,50 @@ pub fn check_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// 名字在指定系统上能不能用：通过返回 `None`，否则返回原因和办法（给用户看，中文）。
+///
+/// 在 [`check_name`] 的基础上，Windows 还不允许 `<>:"|?*`、以空格或点结尾、保留名（`CON`、`NUL`、`COM1`……）。
+/// 界面在输入时就按对方的系统检查；执行的一端按自己的系统再查一遍，不信任对端。
+#[must_use]
+pub fn name_problem(name: &str, windows: bool) -> Option<String> {
+    if name.is_empty() {
+        return Some("名字不能为空".into());
+    }
+    if name == "." || name == ".." {
+        return Some("名字不能是 . 或 ..".into());
+    }
+    if name.len() > MAX_NAME {
+        return Some("名字太长，请缩短".into());
+    }
+    if name.contains(['/', '\\']) {
+        return Some("名字里不能有 / 或 \\（它们是路径分隔符，请去掉）".into());
+    }
+    if name.chars().any(char::is_control) {
+        return Some("名字里不能有控制字符，请去掉".into());
+    }
+    if !windows {
+        return None;
+    }
+    if let Some(c) = name.chars().find(|c| "<>:\"|?*".contains(*c)) {
+        return Some(format!("Windows 的名字里不能有 {c}，请去掉"));
+    }
+    if name.ends_with([' ', '.']) {
+        return Some("Windows 的名字不能以空格或点结尾，请去掉".into());
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|p| {
+            upper
+                .strip_prefix(p)
+                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+        });
+    if reserved {
+        return Some(format!("{stem} 是 Windows 的保留名，请换一个名字"));
+    }
+    None
+}
+
 fn count(len: usize, max: usize) -> Result<u32, Error> {
     if len > max {
         return Err(Error::TooManyItems { len, max });
@@ -136,6 +209,18 @@ fn read_count(r: &mut Reader<'_>, max: usize) -> Result<usize, Error> {
         return Err(Error::TooManyItems { len, max });
     }
     Ok(len)
+}
+
+/// 读一串条目名字（个数有上限，每个都检查）。
+fn read_names(r: &mut Reader<'_>) -> Result<Vec<String>, Error> {
+    let n = read_count(r, MAX_ITEMS)?;
+    let mut names = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let name = r.string16(MAX_NAME)?;
+        check_name(&name)?;
+        names.push(name);
+    }
+    Ok(names)
 }
 
 /// 加上 4 字节长度。
@@ -227,6 +312,38 @@ impl Request {
                     w.string16(name, MAX_NAME)?;
                 }
             }
+            Request::Delete {
+                dir,
+                names,
+                permanent,
+            } => {
+                w.u8(7)
+                    .string16(dir, MAX_PATH)?
+                    .u8(u8::from(*permanent))
+                    .u32(count(names.len(), MAX_ITEMS)?);
+                for name in names {
+                    w.string16(name, MAX_NAME)?;
+                }
+            }
+            Request::Rename { dir, from, to } => {
+                w.u8(8)
+                    .string16(dir, MAX_PATH)?
+                    .string16(from, MAX_NAME)?
+                    .string16(to, MAX_NAME)?;
+            }
+            Request::Move {
+                from_dir,
+                names,
+                to_dir,
+            } => {
+                w.u8(9)
+                    .string16(from_dir, MAX_PATH)?
+                    .string16(to_dir, MAX_PATH)?
+                    .u32(count(names.len(), MAX_ITEMS)?);
+                for name in names {
+                    w.string16(name, MAX_NAME)?;
+                }
+            }
         }
         framed(w.into_vec())
     }
@@ -265,6 +382,34 @@ impl Request {
                     names.push(name);
                 }
                 Request::Get { dir, names }
+            }
+            7 => {
+                let dir = r.string16(MAX_PATH)?;
+                let permanent = r.u8()? != 0;
+                let names = read_names(&mut r)?;
+                Request::Delete {
+                    dir,
+                    names,
+                    permanent,
+                }
+            }
+            8 => {
+                let dir = r.string16(MAX_PATH)?;
+                let from = r.string16(MAX_NAME)?;
+                let to = r.string16(MAX_NAME)?;
+                check_name(&from)?;
+                check_name(&to)?;
+                Request::Rename { dir, from, to }
+            }
+            9 => {
+                let from_dir = r.string16(MAX_PATH)?;
+                let to_dir = r.string16(MAX_PATH)?;
+                let names = read_names(&mut r)?;
+                Request::Move {
+                    from_dir,
+                    names,
+                    to_dir,
+                }
             }
             other => return Err(Error::UnknownMessage(other)),
         };
@@ -407,6 +552,26 @@ mod tests {
                 dir: "/tmp".into(),
                 names: vec!["a".into(), "b c".into()],
             },
+            Request::Delete {
+                dir: "/tmp".into(),
+                names: vec!["a".into(), "文件 b".into()],
+                permanent: false,
+            },
+            Request::Delete {
+                dir: "C:\\x".into(),
+                names: vec![],
+                permanent: true,
+            },
+            Request::Rename {
+                dir: "/tmp".into(),
+                from: "旧".into(),
+                to: "新.txt".into(),
+            },
+            Request::Move {
+                from_dir: "/tmp/a".into(),
+                names: vec!["x".into(), "y".into()],
+                to_dir: "/tmp/b".into(),
+            },
         ] {
             roundtrip_req(&req);
         }
@@ -481,6 +646,68 @@ mod tests {
         .frame()
         .unwrap();
         assert!(Request::decode(evil.get(4..).unwrap()).is_err());
+    }
+
+    #[test]
+    fn new_requests_check_every_name() {
+        let evil = |req: Request| {
+            let framed = req.frame().unwrap();
+            assert!(Request::decode(framed.get(4..).unwrap()).is_err(), "{req:?}");
+        };
+        evil(Request::Delete {
+            dir: "/".into(),
+            names: vec!["ok".into(), "../x".into()],
+            permanent: false,
+        });
+        evil(Request::Rename {
+            dir: "/".into(),
+            from: "a".into(),
+            to: "b/c".into(),
+        });
+        evil(Request::Rename {
+            dir: "/".into(),
+            from: "..".into(),
+            to: "c".into(),
+        });
+        evil(Request::Move {
+            from_dir: "/".into(),
+            names: vec!["a\\b".into()],
+            to_dir: "/t".into(),
+        });
+        // 条目数声明得太多
+        let mut body = vec![7u8, 0, 1, b'/', 0];
+        body.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(Request::decode(&body).is_err());
+        let names = vec!["a".to_owned(); MAX_ITEMS + 1];
+        assert!(Request::Move {
+            from_dir: "/".into(),
+            names,
+            to_dir: "/".into()
+        }
+        .frame()
+        .is_err());
+    }
+
+    #[test]
+    fn names_are_checked_for_the_target_system() {
+        for ok in ["报告 2026.docx", "a:b", "x?", "CONSOLE", "COM10", ".hidden", "end."] {
+            assert_eq!(name_problem(ok, false), None, "{ok}");
+        }
+        for bad in ["", ".", "..", "a/b", "a\\b", "t\u{7}"] {
+            assert!(name_problem(bad, false).is_some(), "{bad:?}");
+            assert!(name_problem(bad, true).is_some(), "{bad:?}");
+        }
+        assert!(name_problem(&"n".repeat(MAX_NAME + 1), false).is_some());
+        for bad in [
+            "a:b", "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "end.", "end ", "CON", "con", "Nul.txt",
+            "COM1", "lpt9.log", "aux .x",
+        ] {
+            let why = name_problem(bad, true).unwrap();
+            assert!(why.contains("Windows") || why.contains("请"), "{bad}: {why}");
+        }
+        for ok in ["COM0", "COM10", "CONSOLE", "报告.docx", "a b", "x.y.z"] {
+            assert_eq!(name_problem(ok, true), None, "{ok}");
+        }
     }
 
     #[test]
