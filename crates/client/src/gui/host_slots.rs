@@ -132,24 +132,41 @@ impl Slots {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     const A: [u8; 32] = [1; 32];
     const B: [u8; 32] = [2; 32];
 
+    /// 服务了的连接的编号；排队（`Wait`）没有编号。
+    fn id(a: Arrive) -> Option<u64> {
+        match a {
+            Arrive::First(i) | Arrive::Joined(i) => Some(i),
+            Arrive::Wait => None,
+        }
+    }
+
+    /// 来的应当是这个控制端的第一条连接。
+    fn first(s: &mut Slots, who: [u8; 32]) -> u64 {
+        let a = s.arrive(who);
+        assert!(matches!(a, Arrive::First(_)), "应当是第一条：{a:?}");
+        id(a).unwrap()
+    }
+
+    /// 来的应当是同一个控制端的又一条连接。
+    fn joined(s: &mut Slots, who: [u8; 32]) -> u64 {
+        let a = s.arrive(who);
+        assert!(matches!(a, Arrive::Joined(_)), "应当加入已有的：{a:?}");
+        id(a).unwrap()
+    }
+
     #[test]
     fn picture_terminal_and_files_of_one_controller_run_side_by_side() {
         let mut s = Slots::default();
-        let Arrive::First(p) = s.arrive(A) else {
-            panic!("第一条")
-        };
-        let Arrive::Joined(t) = s.arrive(A) else {
-            panic!("同一个控制端的第二条")
-        };
-        let Arrive::Joined(f) = s.arrive(A) else {
-            panic!("第三条")
-        };
+        let p = first(&mut s, A);
+        let t = joined(&mut s, A);
+        let f = joined(&mut s, A);
         assert!(s.claim(p, Slot::of(Purpose::PICTURE)).is_empty());
         assert!(s.claim(t, Slot::of(Purpose::TERMINAL)).is_empty());
         assert!(s.claim(f, Slot::of(Purpose::FILES)).is_empty());
@@ -165,27 +182,17 @@ mod tests {
     #[test]
     fn a_new_connection_for_the_same_slot_replaces_the_old_one() {
         let mut s = Slots::default();
-        let Arrive::First(old) = s.arrive(A) else {
-            panic!()
-        };
+        let old = first(&mut s, A);
         assert!(s.claim(old, Slot::Picture).is_empty());
         // 中继升级直连：同一个控制端又要画面
-        let Arrive::Joined(new) = s.arrive(A) else {
-            panic!()
-        };
+        let new = joined(&mut s, A);
         assert_eq!(s.claim(new, Slot::Picture), vec![old]);
         assert_eq!(s.end(old), Gone::Replaced, "被替换的不报告会话结束");
         assert_eq!(s.end(new), Gone::Last);
         // 终端换通道也一样；终端和文件互不替换
-        let Arrive::First(t1) = s.arrive(A) else {
-            panic!()
-        };
-        let Arrive::Joined(f) = s.arrive(A) else {
-            panic!()
-        };
-        let Arrive::Joined(t2) = s.arrive(A) else {
-            panic!()
-        };
+        let t1 = first(&mut s, A);
+        let f = joined(&mut s, A);
+        let t2 = joined(&mut s, A);
         assert!(s.claim(t1, Slot::of(Purpose::TERMINAL)).is_empty());
         assert!(s.claim(f, Slot::of(Purpose::FILES)).is_empty());
         assert_eq!(s.claim(t2, Slot::of(Purpose::TERMINAL)), vec![t1]);
@@ -196,12 +203,8 @@ mod tests {
     #[test]
     fn a_replaced_connection_still_reports_the_end_when_it_is_the_last_one() {
         let mut s = Slots::default();
-        let Arrive::First(old) = s.arrive(A) else {
-            panic!()
-        };
-        let Arrive::Joined(new) = s.arrive(A) else {
-            panic!()
-        };
+        let old = first(&mut s, A);
+        let new = joined(&mut s, A);
         assert!(s.claim(old, Slot::Picture).is_empty());
         assert_eq!(s.claim(new, Slot::Picture), vec![old]);
         // 新的那条认证失败先结束了
@@ -212,13 +215,12 @@ mod tests {
     #[test]
     fn another_controller_waits_until_the_first_one_is_gone() {
         let mut s = Slots::default();
-        let Arrive::First(a) = s.arrive(A) else {
-            panic!()
-        };
+        let a = first(&mut s, A);
         assert_eq!(s.arrive(B), Arrive::Wait);
+        assert_eq!(id(s.arrive(B)), None, "排队的没有编号");
         // 握手前就断了（还没占位置）也能结束
         assert_eq!(s.end(a), Gone::Last);
-        assert!(matches!(s.arrive(B), Arrive::First(_)));
+        first(&mut s, B);
         assert_eq!(s.arrive(A), Arrive::Wait);
     }
 }

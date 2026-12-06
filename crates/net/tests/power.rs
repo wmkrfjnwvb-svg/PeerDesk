@@ -461,3 +461,25 @@ async fn a_host_that_answers_with_the_wrong_message_is_a_protocol_error() {
         .unwrap_err();
     assert!(err.to_string().contains("答复不对"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_controller_that_hangs_up_before_the_reply_does_not_leave_the_host_stuck_busy() {
+    let rig = rig(true, true, true, true).await;
+    // 控制端发了请求，却不愿意收答复（对这条流发 STOP_SENDING）：被控端写不出“已接受”
+    let (mut send, mut recv) = rig.link.open_stream().await.unwrap();
+    recv.stop(0u32.into()).unwrap();
+    write_kind(&mut send, StreamKind::Power).await.unwrap();
+    write_control(
+        &mut send,
+        &Control::PowerRequest {
+            action: PowerAction::Restart,
+        },
+    )
+    .await
+    .unwrap();
+    // 没有答复，就不能留下“正在进行”，更不能执行
+    tokio::time::sleep(DELAY * 2).await;
+    assert_eq!(rig.fake.calls.load(Ordering::SeqCst), 0);
+    let replies = ask(&rig, PowerAction::Restart).await;
+    assert_eq!(replies[0].1, PowerOutcome::Accepted { returns: true });
+}

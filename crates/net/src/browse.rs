@@ -883,6 +883,45 @@ mod tests {
     }
 
     #[test]
+    fn moving_into_a_missing_folder_fails_with_the_reason_and_keeps_the_source() {
+        let dir = sandbox("move-missing");
+        std::fs::write(dir.join("a"), b"A").unwrap();
+        // 目标的上一级不存在：系统拒绝，原因翻译成“不存在”，原文件原样留着
+        let why = move_one(&dir.join("a"), &dir.join("无/b")).unwrap_err();
+        assert_eq!(why, "不存在");
+        assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"A");
+        assert!(!dir.join("无").exists());
+    }
+
+    /// 跨磁盘：说清楚办法，不假装成功，也不丢东西。Linux 上 /dev/shm 是内存盘，和工作目录不是同一个磁盘；
+    /// 不是（比如容器里没有）就无从验证，跳过。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn moving_across_disks_explains_the_way_out_and_loses_nothing() {
+        use std::os::unix::fs::MetadataExt;
+        let shm = PathBuf::from("/dev/shm");
+        let dir = sandbox("cross");
+        let other_disk = std::fs::metadata(&shm)
+            .is_ok_and(|m| m.dev() != std::fs::metadata(&dir).map_or(m.dev(), |d| d.dev()));
+        if other_disk {
+            let there = shm.join(format!("peerdesk-cross-{}", std::process::id()));
+            std::fs::create_dir_all(&there).unwrap();
+            std::fs::write(dir.join("a"), b"A").unwrap();
+            let why = failed(move_items(&s(&dir), &["a".into()], &s(&there)));
+            let _ = std::fs::remove_dir_all(&there);
+            assert!(
+                why.contains("另一个磁盘") && why.contains("上传或下载"),
+                "{why}"
+            );
+            assert_eq!(
+                std::fs::read(dir.join("a")).unwrap(),
+                b"A",
+                "原文件必须还在"
+            );
+        }
+    }
+
+    #[test]
     fn gating_by_capability() {
         assert_eq!(gated(Caps::FILE_OPS, || Reply::Done), Reply::Done);
         let Reply::Failed(why) = gated(Caps(0), || Reply::Done) else {
