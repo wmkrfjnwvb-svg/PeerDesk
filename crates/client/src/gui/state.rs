@@ -338,7 +338,11 @@ impl ViewPhase {
                 why: why.clone(),
                 reason: *reason,
             },
-            ViewEvent::Clipboard(_) | ViewEvent::Peer(..) | ViewEvent::Quality(_) => self.clone(),
+            // 换路径没换成：会话留在原来的路径上，工具条提示原因
+            ViewEvent::Clipboard(_)
+            | ViewEvent::Peer(..)
+            | ViewEvent::Quality(_)
+            | ViewEvent::SwitchFailed { .. } => self.clone(),
             ViewEvent::Notice(text) => ViewPhase::Ended {
                 status: Status::failed(Failure::of_text(text), s),
                 summary: None,

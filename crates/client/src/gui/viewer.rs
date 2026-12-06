@@ -7,10 +7,14 @@ use peerdesk_core::frame::Picture;
 use peerdesk_core::proto::{PeerOs, PowerAction, Purpose};
 
 use super::assistant::{os_label, Shortcut};
+use super::relay::{self, Extra, Mover, ServerKind, Suggestion};
 use super::theme::{
-    font, icon, icon_button, pill_within, primary_button, secondary_button, space, text,
+    font, icon, icon_button, muted, pill_within, primary_button, secondary_button, space, text,
     ControlSize, Palette, Signal, Weight,
 };
+use peerdesk_core::signal::PunchPlan;
+use peerdesk_net::meter::Counts;
+use peerdesk_net::rendezvous::{Path as Route, RelayAnswer, RelayQuestion, Rtts};
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Frame, Pos2, Rect, RichText, TextureHandle,
@@ -46,6 +50,8 @@ pub struct Outcome {
     pub pasted: bool,
     /// 关窗口时选了“结束传输并关闭”：主程序结束这台设备上还没传完的任务。
     pub stop_transfers: bool,
+    /// 打不通时的弹框里勾了“以后打不通时自动用中继”并选了用中继：主程序把设置改成自动用中继。
+    pub relay_auto: bool,
 }
 
 /// 一个观看窗口。
@@ -113,6 +119,95 @@ pub struct Viewer {
     reconnect: Option<Box<dyn Fn() -> ViewHandle>>,
     /// 设备簿里这台设备的地址（查在线状态用）。
     book_addr: Option<String>,
+    /// 连的是哪种服务器（官方、自建、直接连地址）：决定额度行、能不能换路径。
+    kind: ServerKind,
+    /// 工具条上换路径的进度（“正在改用中继…”、换不成的提示）。
+    mover: Mover,
+    /// 打不通时的弹框里勾了“以后打不通时自动用中继”。
+    relay_remember: bool,
+    /// 截图台：`PEERDESK_GUI_RELAY_DEMO` 摆好中继的各个状态（见 [`RelayDemo`]）。
+    demo: Option<RelayDemo>,
+}
+
+/// 截图台：`PEERDESK_GUI_RELAY_DEMO=direct|relay|suggest|back|ask|ask-own`。会话照常连（本机），
+/// 工具条、弹框显示的往返、路径、流量换成这里摆的数，好在一台机器上截到各个状态（只给截图用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayDemo {
+    /// 直连 · 58 ms，没有建议。
+    Direct,
+    /// 中继 · 22 ms，本次中继 120 MB（打不通时同意了中继，直连没通过，没有建议）。
+    Relay,
+    /// 直连 58 ms、中继 22 ms：“中继更快”的建议弹层打开。
+    Suggest,
+    /// 用户改用了中继，直连也通：“改回直连”的建议弹层打开。
+    Back,
+    /// 打不通时的弹框（官方服务器）。
+    Ask,
+    /// 打不通时的弹框（自建服务器）。
+    AskOwn,
+}
+
+impl RelayDemo {
+    fn from_env() -> Option<Self> {
+        match std::env::var("PEERDESK_GUI_RELAY_DEMO").ok()?.as_str() {
+            "direct" => Some(Self::Direct),
+            "relay" => Some(Self::Relay),
+            "suggest" => Some(Self::Suggest),
+            "back" => Some(Self::Back),
+            "ask" => Some(Self::Ask),
+            "ask-own" => Some(Self::AskOwn),
+            _ => None,
+        }
+    }
+
+    const fn kind(self) -> ServerKind {
+        match self {
+            Self::AskOwn => ServerKind::SelfHosted,
+            Self::Direct | Self::Relay | Self::Suggest | Self::Back | Self::Ask => {
+                ServerKind::Official
+            }
+        }
+    }
+
+    fn counts(self) -> Counts {
+        let rtts = |direct_us, relay_us| Rtts {
+            direct_us,
+            relay_us,
+        };
+        let (route, rtt, rtts, relay_bytes) = match self {
+            Self::Direct | Self::Ask | Self::AskOwn => {
+                (Route::Direct, 58, rtts(Some(58_000), None), 0)
+            }
+            Self::Relay => (Route::Relay, 22, rtts(None, Some(22_000)), 120 << 20),
+            Self::Suggest => (Route::Direct, 58, rtts(Some(58_000), Some(22_000)), 0),
+            Self::Back => (Route::Relay, 22, rtts(Some(9_000), Some(22_000)), 36 << 20),
+        };
+        Counts {
+            video_bytes: 0,
+            relay_bytes,
+            rtt: Some(Duration::from_millis(rtt)),
+            route: Some(route),
+            rtts,
+        }
+    }
+
+    fn asked(self) -> Option<relay::Asked> {
+        match self {
+            Self::Ask | Self::AskOwn => Some(relay::Asked {
+                question: RelayQuestion {
+                    device: [0; 32],
+                    direct_error:
+                        "两端的 NAT 都是对称型（换目的地就换端口），打洞几乎不可能成功，直接走中继"
+                            .into(),
+                    plan: PunchPlan::Skip,
+                    relay_rtt_us: Some(22_000),
+                    relay_note: String::new(),
+                },
+                left: Duration::from_secs(47),
+            }),
+            Self::Direct | Self::Relay | Self::Suggest | Self::Back => None,
+        }
+    }
 }
 
 /// 界面这边显示远程画面的耗时，每 [`DISPLAY_LOG_EVERY`] 写一行日志，和解码线程那边的“解码 ms”、
@@ -229,7 +324,34 @@ impl Viewer {
             power_attempt: false,
             reconnect: None,
             book_addr: None,
+            kind: ServerKind::None,
+            mover: Mover::default(),
+            relay_remember: false,
+            demo: RelayDemo::from_env(),
         }
+    }
+
+    /// 对方的名字：握手后知道电脑名就用它，之前用窗口标题里的（设备码或者设备簿里的名字）。
+    fn device_name(&self) -> String {
+        if self.demo.is_some() {
+            // 截图台连的是本机（标题是 127.0.0.1:端口），换成常见的设备名
+            "Mac mini".to_owned()
+        } else if self.peer_name.is_empty() {
+            self.title.trim_start_matches("PeerDesk — ").to_owned()
+        } else {
+            self.peer_name.clone()
+        }
+    }
+
+    /// 连的是哪种服务器（截图台换成摆好的）。
+    fn server_kind(&self) -> ServerKind {
+        self.demo.map_or(self.kind, RelayDemo::kind)
+    }
+
+    /// 这次访问的累计数：当前路径、往返、本次中继流量（截图台换成摆好的）。
+    fn counts(&self) -> Counts {
+        self.demo
+            .map_or_else(|| self.handle.counts(), RelayDemo::counts)
     }
 
     /// 重试：用原来的目标和密码重新连一次（窗口不关，画面区回到“连接中”）。
@@ -313,11 +435,7 @@ impl Viewer {
     /// 重启、关机的确认框和进度提示。
     fn power_ui(&mut self, ctx: &egui::Context, s: &'static Strings, p: &Palette) {
         if let Some(action) = self.power.confirming() {
-            let name = if self.peer_name.is_empty() {
-                self.title.trim_start_matches("PeerDesk — ").to_owned()
-            } else {
-                self.peer_name.clone()
-            };
+            let name = self.device_name();
             let (body, go) = match action {
                 PowerAction::Restart => (s.power_confirm_restart, s.power_do_restart),
                 PowerAction::Shutdown => (s.power_confirm_shutdown, s.power_do_shutdown),
@@ -434,6 +552,7 @@ impl Viewer {
     /// 记下这个会话连的是谁、用的密码（见 [`Viewer::origin`]）。
     #[must_use]
     pub fn with_origin(mut self, origin: super::launch::Origin) -> Self {
+        self.kind = ServerKind::of(&origin.target);
         self.origin = Some(origin);
         self
     }
@@ -491,7 +610,10 @@ impl Viewer {
     /// 终端、文件管理窗口自己显示。
     pub fn show(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
         if self.is_quiet() {
-            return self.pump(s);
+            // 没有观看窗口：打不通时的弹框画在主窗口上
+            let mut outcome = self.pump(s);
+            self.relay_dialog(ctx, s, &mut outcome);
+            return outcome;
         }
         let builder = ViewportBuilder::default()
             .with_title(&self.title)
@@ -512,6 +634,7 @@ impl Viewer {
             open_terminal: false,
             pasted: false,
             stop_transfers: false,
+            relay_auto: false,
         };
         for event in self.handle.poll() {
             if let super::session::ViewEvent::Clipboard(note) = &event {
@@ -523,9 +646,13 @@ impl Viewer {
                 self.net.push(q);
                 self.quality = Some(q.clone());
             }
-            if let super::session::ViewEvent::Connected { peer, .. } = &event {
+            if let super::session::ViewEvent::Connected { peer, route, .. } = &event {
                 self.peer_id.clone_from(peer);
                 outcome.peer_id.clone_from(peer);
+                self.mover.connected(*route);
+            }
+            if let super::session::ViewEvent::SwitchFailed { to, why, reason } = &event {
+                self.mover.failed(*to, *reason, why.clone(), Instant::now());
             }
             if let super::session::ViewEvent::Peer(os, name) = &event {
                 self.peer_os = *os;
@@ -533,6 +660,12 @@ impl Viewer {
                 outcome.established = true;
             }
             self.phase = self.phase.apply(&event, s);
+            // 打不通时的弹框没人点、按取消处理了：结束原因前面说明
+            if let (super::session::ViewEvent::Ended(_), ViewPhase::Ended { status, .. }) =
+                (&event, &mut self.phase)
+            {
+                relay::explain_timeout(status, self.handle.relay_expired(), s);
+            }
             outcome.connected |= matches!(self.phase, ViewPhase::Connected { .. });
             outcome.peer = (self.peer_os, self.peer_name.clone());
         }
@@ -587,8 +720,16 @@ impl Viewer {
 
         let p = Palette::of(ctx);
         let mut picture = None;
+        if matches!(self.demo, Some(RelayDemo::Ask | RelayDemo::AskOwn)) {
+            // 截图台：弹框是在连接时（还没有画面）出现的
+            self.phase = ViewPhase::Connecting;
+            self.texture = None;
+            self.showing_yuv = false;
+        }
         let live = matches!(self.phase, ViewPhase::Connected { .. });
         self.power_step(ctx, s, live);
+        let counts = self.counts();
+        let kind = self.server_kind();
         // 远程画面上的悬浮工具条（助手）：快捷键、声音、全屏、统计、断开。默认在顶部居中，
         // 按住空白处或左边的把手可以拖到任何位置；收起后是一个小图标，也能拖。
         // 位置自己记：按住左边的把手拖（egui 的可拖动区域会被按钮、文字盖住，拖不动）
@@ -654,8 +795,12 @@ impl Viewer {
                             }
                             return;
                         }
-                        // 设备名；后面是连接状态（直连 / 中继的徽标在状态里，中继的详细信息等网络层的类型）
-                        let name = self.title().trim_start_matches("PeerDesk — ").to_owned();
+                        // 设备名；后面是连接徽标（直连 · 58 ms / 中继 · 22 ms）、建议、本次中继流量、额度
+                        let name = if self.demo.is_some() {
+                            self.device_name()
+                        } else {
+                            self.title().trim_start_matches("PeerDesk — ").to_owned()
+                        };
                         ui.scope(|ui| {
                             ui.set_max_width(TOOLBAR_NAME_WIDTH);
                             ui.add(
@@ -674,11 +819,15 @@ impl Viewer {
                                 (self.phase.headline(s), Signal::Relay)
                             }
                             ViewPhase::Connected { route, .. } => {
-                                let base =
-                                    format!("{} · {}", s.connected, route_name(Some(*route), s));
+                                let route = counts.route.unwrap_or(*route);
+                                let base = relay::badge(route, counts.rtt, s);
+                                let calm = match route {
+                                    Route::Direct => Signal::Direct,
+                                    Route::Relay => Signal::Relay,
+                                };
                                 // 网络差时标签变色，并写上主要原因（例如“丢包 6%”）
                                 match self.net.shown() {
-                                    (NetLevel::Good, _) | (_, None) => (base, Signal::Direct),
+                                    (NetLevel::Good, _) | (_, None) => (base, calm),
                                     (level, Some(cause)) => {
                                         let (short, hint) = net_texts(cause, s);
                                         net_hint = Some(hint);
@@ -715,13 +864,129 @@ impl Viewer {
                             color,
                             (room - PILL_PADDING).clamp(40.0, TOOLBAR_STATE_WIDTH),
                         );
-                        if let Some(hint) = net_hint {
-                            let _ = shown.on_hover_text(format!("{state}\n{hint}"));
+                        let mut tip = if let Some(hint) = net_hint {
+                            format!("{state}\n{hint}")
                         } else if let ViewPhase::Ended { status, .. } = &self.phase {
                             // 完整原因、办法和核心的原文悬停可见
-                            let _ = shown.on_hover_text(ended_report(status, s));
+                            ended_report(status, s)
                         } else {
-                            let _ = shown.on_hover_text(&state);
+                            state.clone()
+                        };
+                        // 徽标后面：建议（或换路径的进度）、本次中继流量、额度。工具条最宽 760，
+                        // 放不下的不截断，挪进徽标的悬停提示
+                        let now = Instant::now();
+                        let route = counts.route.or(self.phase.route());
+                        let suggestion = if live {
+                            Suggestion::of(&counts, kind, self.mover.moving(now).is_some())
+                        } else {
+                            None
+                        };
+                        let progress = self.mover.progress(now, s);
+                        let chip = progress.or(suggestion.map(|g| g.chip(s)));
+                        let used = if live {
+                            relay::relay_used(&counts, s)
+                        } else {
+                            None
+                        };
+                        let quota = (kind == ServerKind::Official).then_some(s.relay_preview_short);
+                        let width = |ui: &egui::Ui, t: &str, size: f32| {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    t.to_owned(),
+                                    super::theme::font_id(size, Weight::Medium),
+                                    p.ink,
+                                )
+                                .size()
+                                .x
+                        };
+                        let mut items = Vec::new();
+                        if let Some(t) = chip {
+                            items.push((Extra::Suggest, width(ui, t, font::SMALL) + CHIP_PADDING));
+                        }
+                        if let Some(t) = &used {
+                            items.push((Extra::Used, width(ui, t, font::SMALL)));
+                        }
+                        if let Some(t) = quota {
+                            items.push((Extra::Quota, width(ui, t, font::CAPTION)));
+                        }
+                        let room =
+                            TOOLBAR_MAX_WIDTH - 22.0 - ui.min_rect().width() - TOOLBAR_REST_WIDTH;
+                        let (fits, hidden) = relay::fit(room, &items, space::S8);
+                        for extra in hidden {
+                            let line = match extra {
+                                Extra::Suggest => suggestion
+                                    .map(|g| g.headline(s))
+                                    .or(progress.map(str::to_owned)),
+                                Extra::Used => used.clone(),
+                                Extra::Quota => quota.map(str::to_owned),
+                            };
+                            if let Some(line) = line {
+                                tip = format!("{tip}\n{line}");
+                            }
+                        }
+                        // 连着时点徽标：路径的详情、额度、本次中继流量，换到另一条路径
+                        let badge = shown.interact(egui::Sense::click());
+                        let badge = badge.on_hover_text(tip);
+                        let mut go = None;
+                        if live {
+                            if let Some(route) = route {
+                                let _ = egui::Popup::from_toggle_button_response(&badge)
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .gap(space::S6)
+                                    .show(|ui| {
+                                        go = self.path_panel(ui, &p, s, &counts, kind, route, None);
+                                    });
+                            }
+                        }
+                        if fits.contains(&Extra::Suggest) {
+                            ui.add_space(space::S6);
+                            if let Some(t) = progress {
+                                ui.add(egui::Spinner::new().size(font::SMALL).color(p.muted));
+                                ui.label(text(t, font::SMALL, Weight::Medium).color(p.muted));
+                                ctx.request_repaint_after(Duration::from_secs(1));
+                            } else if let (Some(g), Some(route)) = (suggestion, route) {
+                                let chip = egui::Button::new(
+                                    text(g.chip(s), font::SMALL, Weight::Medium)
+                                        .color(p.accent.text),
+                                )
+                                .fill(p.accent.soft)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(10)
+                                .min_size(vec2(0.0, 24.0));
+                                let chip = ui.add(chip).on_hover_text(g.headline(s));
+                                let demo_open =
+                                    matches!(self.demo, Some(RelayDemo::Suggest | RelayDemo::Back));
+                                let _ = egui::Popup::from_toggle_button_response(&chip)
+                                    .open_memory(
+                                        demo_open.then_some(egui::SetOpenCommand::Bool(true)),
+                                    )
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .gap(space::S6)
+                                    .show(|ui| {
+                                        go = self.path_panel(
+                                            ui,
+                                            &p,
+                                            s,
+                                            &counts,
+                                            kind,
+                                            route,
+                                            Some(g),
+                                        );
+                                    });
+                            }
+                        }
+                        if let (true, Some(t)) = (fits.contains(&Extra::Used), &used) {
+                            ui.add_space(space::S6);
+                            ui.label(text(t, font::SMALL, Weight::Medium).color(p.relay.text));
+                        }
+                        if let (true, Some(t)) = (fits.contains(&Extra::Quota), quota) {
+                            ui.add_space(space::S6);
+                            ui.label(text(t, font::CAPTION, Weight::Medium).color(p.muted))
+                                .on_hover_text(s.relay_hint);
+                        }
+                        if let Some(to) = go {
+                            self.handle.switch_path(to);
+                            self.mover.start(to, now);
                         }
                         ui.separator();
                         // 快捷键菜单（按被控端系统选键）
@@ -891,9 +1156,24 @@ impl Viewer {
                         self.clip_toast = None;
                     }
                 }
+                // 换路径没换成：说原因，会话留在原来的路径上（原文悬停可见）
+                if let Some((line, why)) = self.mover.failure(Instant::now(), s) {
+                    ui.add_space(space::S6);
+                    Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.problem.solid))
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(RichText::new(line).color(p.ink)).wrap())
+                                .on_hover_text(why);
+                        });
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                }
             });
 
         self.power_ui(ctx, s, &p);
+        self.relay_dialog(ctx, s, &mut outcome);
 
         let mut do_retry = false;
         egui::CentralPanel::default()
@@ -1146,6 +1426,139 @@ impl Viewer {
         outcome
     }
 
+    /// 徽标、建议点开的弹层：路径（或建议）、额度、本次中继流量，下面是换到另一条路径的按钮和说明。
+    /// 点了按钮返回要换到的路径。
+    #[allow(clippy::too_many_arguments)]
+    fn path_panel(
+        &self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        s: &'static Strings,
+        counts: &Counts,
+        kind: ServerKind,
+        route: Route,
+        suggestion: Option<Suggestion>,
+    ) -> Option<Route> {
+        ui.set_max_width(PATH_PANEL_WIDTH);
+        ui.spacing_mut().item_spacing.y = space::S4;
+        match suggestion {
+            Some(g) => {
+                ui.add(egui::Label::new(text(g.headline(s), font::BODY, Weight::Semibold)).wrap());
+            }
+            None => {
+                ui.label(text(
+                    relay::badge(route, counts.rtt, s),
+                    font::BODY,
+                    Weight::Semibold,
+                ));
+                if !self.phase.detail().is_empty() && self.demo.is_none() {
+                    let _ = muted(ui, p, self.phase.detail());
+                }
+            }
+        }
+        if let Some(q) = kind.quota(s) {
+            let _ = muted(ui, p, q);
+        }
+        if let Some(u) = relay::relay_used(counts, s) {
+            let _ = muted(ui, p, &u);
+        }
+        if !kind.can_switch() {
+            return None;
+        }
+        let to = match route {
+            Route::Direct => Route::Relay,
+            Route::Relay => Route::Direct,
+        };
+        let enabled = self.mover.moving(Instant::now()).is_none();
+        ui.add_space(space::S6);
+        let label = relay::switch_label(to, s);
+        let button = if suggestion.is_some() {
+            primary_button(ui, p, label, ControlSize::Small, enabled)
+        } else {
+            secondary_button(ui, p, label, ControlSize::Small, enabled)
+        };
+        ui.add(
+            egui::Label::new(
+                text(
+                    relay::switch_note(to, kind, s),
+                    font::CAPTION,
+                    Weight::Regular,
+                )
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        if button.clicked() {
+            ui.close();
+            return Some(to);
+        }
+        None
+    }
+
+    /// 打不通时的弹框（设置是“每次询问”时）：原因、改用中继会怎样、额度，勾选“以后自动用中继”；
+    /// “使用中继连接”（主）/“取消”，Esc 等于取消，60 秒没人点按取消处理（倒计时写在弹框里）。
+    fn relay_dialog(&mut self, ctx: &egui::Context, s: &'static Strings, outcome: &mut Outcome) {
+        let asked = match self.demo.and_then(RelayDemo::asked) {
+            Some(asked) => Some(asked),
+            None => self.handle.relay_question(),
+        };
+        let Some(asked) = asked else {
+            return;
+        };
+        let p = Palette::of(ctx);
+        let d = relay::dialog(&asked, &self.device_name(), self.server_kind(), s);
+        let mut answer = None;
+        let frame = Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0_f32, p.line))
+            .corner_radius(12)
+            .inner_margin(egui::Margin::same(20));
+        let _ = egui::Modal::new(egui::Id::new(("relay-ask", self.id)))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(RELAY_DIALOG_WIDTH);
+                ui.spacing_mut().item_spacing.y = space::S6;
+                ui.add(egui::Label::new(text(&d.title, font::SUBTITLE, Weight::Semibold)).wrap());
+                ui.add_space(space::S4);
+                ui.add(egui::Label::new(text(d.reason, font::BODY, Weight::Regular)).wrap())
+                    .on_hover_text(&d.details);
+                ui.add(egui::Label::new(text(&d.relay, font::BODY, Weight::Regular)).wrap());
+                if let Some(quota) = d.quota {
+                    ui.label(text(quota, font::SMALL, Weight::Medium).color(p.accent.text));
+                }
+                ui.add_space(space::S6);
+                ui.checkbox(&mut self.relay_remember, s.relay_remember);
+                ui.add_space(space::S10);
+                ui.horizontal(|ui| {
+                    ui.label(text(&d.countdown, font::CAPTION, Weight::Regular).color(p.muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if primary_button(ui, &p, s.relay_use, ControlSize::Medium, true).clicked()
+                        {
+                            answer = Some(RelayAnswer::Use);
+                        }
+                        if secondary_button(ui, &p, s.cancel, ControlSize::Medium, true).clicked() {
+                            answer = Some(RelayAnswer::Decline);
+                        }
+                    });
+                });
+            });
+        // Esc 等于取消
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            answer = Some(RelayAnswer::Decline);
+        }
+        // 倒计时每秒变一次
+        ctx.request_repaint_after(Duration::from_millis(500));
+        let Some(answer) = answer else {
+            return;
+        };
+        if self.demo.is_some() {
+            self.demo = None;
+        } else {
+            let _ = self.handle.answer_relay(answer);
+        }
+        outcome.relay_auto |= answer == RelayAnswer::Use && self.relay_remember;
+    }
+
     fn forward_input(&mut self, ctx: &egui::Context, picture: Option<Rect>) {
         let (mut events, modifiers, pointer) =
             ctx.input(|i| (i.events.clone(), i.modifiers, i.pointer.latest_pos()));
@@ -1198,6 +1611,12 @@ const TOOLBAR_STATE_WIDTH: f32 = 100.0;
 const TOOLBAR_REST_WIDTH: f32 = 430.0;
 /// 状态标签文字两边的圆点和内边距。
 const PILL_PADDING: f32 = 40.0;
+/// 工具条上建议按钮文字两边的内边距。
+const CHIP_PADDING: f32 = 16.0;
+/// 徽标、建议点开的弹层的宽度。
+const PATH_PANEL_WIDTH: f32 = 320.0;
+/// 打不通时的弹框的内容宽度。
+const RELAY_DIALOG_WIDTH: f32 = 440.0;
 /// 画面中间“出错了”那块的最大宽度。
 const ENDED_WIDTH: f32 = 560.0;
 

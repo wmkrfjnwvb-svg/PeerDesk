@@ -24,8 +24,8 @@ pub struct Counts {
     pub rtt: Option<Duration>,
     /// 当前路径；还没连上、会话之间（正在重连、换路径）为 `None`。
     pub route: Option<Route>,
-    /// 连接时测得的往返（工具条据此给“改用中继”的建议）：直连的是当前连接建立时测的；中继的是这次访问里
-    /// 最近一次测到的（升级成直连时只试直连，不再量中继，沿用之前的）。
+    /// 连接时测得的往返（工具条据此给“改用中继”“改回直连”的建议）：直连、中继各是这次访问里最近一次
+    /// 测到的。只试一种路径的拨号（升级、用户换路径）量不到另一种，沿用之前的。
     pub rtts: Rtts,
 }
 
@@ -74,7 +74,7 @@ impl VisitMeter {
         fold(&mut t);
         t.done.route = Some(route);
         t.done.rtts = Rtts {
-            direct_us: rtts.direct_us,
+            direct_us: rtts.direct_us.or(t.done.rtts.direct_us),
             relay_us: rtts.relay_us.or(t.done.rtts.relay_us),
         };
     }
@@ -160,7 +160,13 @@ mod tests {
         assert_eq!((after.video_bytes, after.relay_bytes), (5_000, 9_000));
         assert_eq!(after.route, None);
         // 升级成直连：画面接着累计，直连不算中继字节
-        meter.begin(Route::Direct, Rtts::default());
+        meter.begin(
+            Route::Direct,
+            Rtts {
+                direct_us: Some(9_000),
+                relay_us: None,
+            },
+        );
         meter.video(2_000);
         meter.observe(Duration::from_millis(8), None);
         let direct = meter.counts();
@@ -174,8 +180,9 @@ mod tests {
             Some(22_000),
             "升级时没量中继：沿用之前的"
         );
-        // 没调 end 就开始下一次会话（例如升级）：上一次的数也并进去
+        // 没调 end 就开始下一次会话（例如用户改用中继）：上一次的数也并进去；只量了中继，直连的沿用
         meter.begin(Route::Relay, rtts);
+        assert_eq!(meter.counts().rtts.direct_us, Some(9_000));
         meter.observe(Duration::from_millis(30), Some(1_000));
         assert_eq!(meter.counts().video_bytes, 7_000);
         assert_eq!(meter.counts().relay_bytes, 10_000);

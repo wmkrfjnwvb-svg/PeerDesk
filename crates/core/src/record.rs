@@ -300,6 +300,8 @@ pub enum PreviousReason {
     Upgraded,
     /// 网络断了，重新连上。
     Reconnected,
+    /// 用户在工具条上换了路径（改用中继、改回直连），在新路径上重新开始。
+    Switched,
 }
 
 /// 上一份记录。
@@ -381,6 +383,7 @@ impl Meta {
             value.push(match prev.reason {
                 PreviousReason::Upgraded => 0,
                 PreviousReason::Reconnected => 1,
+                PreviousReason::Switched => 2,
             });
             Self::put_tlv(&mut out, 15, &value);
         }
@@ -439,6 +442,7 @@ impl Meta {
                     let reason = match value.u8().ok_or_else(bad)? {
                         0 => PreviousReason::Upgraded,
                         1 => PreviousReason::Reconnected,
+                        2 => PreviousReason::Switched,
                         _ => return Err(bad()),
                     };
                     meta.previous = Some(Previous { session_id, reason });
@@ -3448,11 +3452,13 @@ mod tests {
     fn visit_and_previous_session_are_in_the_header() {
         let mut m = Meta::new(Role::Controller, 5);
         m.visit_id = Some([1; 16]);
-        m.previous = Some(Previous {
-            session_id: [2; 16],
-            reason: PreviousReason::Reconnected,
-        });
-        assert_eq!(Recording::parse(&encode_header(&m)).unwrap().meta, m);
+        for reason in [PreviousReason::Reconnected, PreviousReason::Switched] {
+            m.previous = Some(Previous {
+                session_id: [2; 16],
+                reason,
+            });
+            assert_eq!(Recording::parse(&encode_header(&m)).unwrap().meta, m);
+        }
         // 原因号不认识、值太短：文件头坏
         let mut bad = Vec::new();
         Meta::put_tlv(&mut bad, 2, &[1]);

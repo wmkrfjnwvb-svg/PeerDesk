@@ -82,7 +82,7 @@ fn path(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
-/// 直连打不通时怎么办（界面和配置项；网络层接入后按它决定要不要走中继）。
+/// 直连打不通时怎么办：桌面界面（`relay::plan`）和命令行（`peerdesk connect`）的新连接都按它决定要不要走中继。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RelayPolicy {
     /// 每次询问（默认）。
@@ -114,11 +114,13 @@ impl RelayPolicy {
     /// 从文件里的名字读；不认识的当默认（每次询问）。
     #[must_use]
     pub fn parse(text: &str) -> Self {
-        match text.trim() {
-            "auto" => Self::Auto,
-            "never" => Self::Never,
-            _ => Self::Ask,
-        }
+        Self::from_code(text).unwrap_or_default()
+    }
+
+    /// 严格地按名字读（命令行参数用）：只认 `ask`、`auto`、`never`。
+    #[must_use]
+    pub fn from_code(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.code() == text.trim())
     }
 
     /// 界面上的名字。
@@ -167,6 +169,10 @@ mod tests {
         // 文件坏了或写了不认识的值：回到默认，不报错
         std::fs::write(dir.join(RELAY_FILE), "什么\n").unwrap();
         assert_eq!(RelayPolicy::load(&dir), RelayPolicy::Ask);
+        // 命令行参数严格读：不认识的不当默认
+        assert_eq!(RelayPolicy::from_code(" never "), Some(RelayPolicy::Never));
+        assert_eq!(RelayPolicy::from_code("Auto"), None);
+        assert_eq!(RelayPolicy::from_code(""), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

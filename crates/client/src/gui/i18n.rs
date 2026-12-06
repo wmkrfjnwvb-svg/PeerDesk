@@ -978,8 +978,68 @@ pub struct Strings {
     pub relay_auto: &'static str,
     /// 打不通时：不用中继。
     pub relay_never: &'static str,
-    /// 设置·网络：说明选项还没接入网络层。
-    pub relay_pending: &'static str,
+    /// 打不通时的弹框：标题，`{name}` 是设备名。
+    pub relay_dialog_title: &'static str,
+    /// 弹框：原因，两端都难打洞。
+    pub relay_why_both_hard: &'static str,
+    /// 弹框：原因，本机这边难打洞。
+    pub relay_why_mine_hard: &'static str,
+    /// 弹框：原因，对方那边难打洞。
+    pub relay_why_peer_hard: &'static str,
+    /// 弹框：原因，普通打洞没有回应。
+    pub relay_why_plain: &'static str,
+    /// 弹框：改用中继会怎样（官方服务器），`{ms}` 是中继往返。
+    pub relay_line: &'static str,
+    /// 弹框：改用中继会怎样（官方服务器，中继往返没测到）。
+    pub relay_line_no_rtt: &'static str,
+    /// 弹框：改用中继会怎样（自建服务器，不提额度）。
+    pub relay_line_own: &'static str,
+    /// 弹框：改用中继会怎样（自建服务器，中继往返没测到）。
+    pub relay_line_own_no_rtt: &'static str,
+    /// 弹框、工具条弹层：预览版的额度行。
+    pub relay_quota_preview: &'static str,
+    /// 弹框：勾选后以后自动用中继。
+    pub relay_remember: &'static str,
+    /// 弹框：主按钮。
+    pub relay_use: &'static str,
+    /// 弹框：倒计时，`{n}` 是剩下的秒数。
+    pub relay_countdown: &'static str,
+    /// 弹框没人点、按取消处理后的说明，`{n}` 是等了多少秒。
+    pub relay_timed_out: &'static str,
+    /// 工具条徽标：直连。
+    pub badge_direct: &'static str,
+    /// 工具条徽标：中继。
+    pub badge_relay: &'static str,
+    /// 工具条、主窗口左下角：预览版的额度（紧凑一行）。
+    pub relay_preview_short: &'static str,
+    /// 主窗口左下角：连的是自建服务器。
+    pub relay_own_server: &'static str,
+    /// 工具条：这次访问经过中继的流量，`{size}` 是大小。
+    pub relay_used: &'static str,
+    /// 工具条建议：中继更快。
+    pub suggest_relay_chip: &'static str,
+    /// 工具条建议：直连也通。
+    pub suggest_direct_chip: &'static str,
+    /// 建议弹层：中继更快，`{direct}`、`{relay}` 是连接时测得的往返。
+    pub suggest_relay_text: &'static str,
+    /// 建议弹层：直连也通，`{direct}` 是连接时测得的往返。
+    pub suggest_direct_text: &'static str,
+    /// 按钮：改用中继。
+    pub switch_to_relay: &'static str,
+    /// 按钮：改回直连。
+    pub switch_to_direct: &'static str,
+    /// 改用中继按钮旁的说明（官方服务器）。
+    pub switch_note_quota: &'static str,
+    /// 换路径按钮旁的说明。
+    pub switch_note: &'static str,
+    /// 工具条：正在改用中继。
+    pub switching_relay: &'static str,
+    /// 工具条：正在改回直连。
+    pub switching_direct: &'static str,
+    /// 工具条提示：改回直连没成功。
+    pub switch_failed_direct: &'static str,
+    /// 工具条提示：改用中继没成功。
+    pub switch_failed_relay: &'static str,
     /// 设置·这台电脑：权限清单标题。
     pub perm_check_title: &'static str,
     /// 设置·这台电脑：权限清单的按钮。
@@ -1664,7 +1724,37 @@ pub const ZH: Strings = Strings {
     relay_ask: "每次询问",
     relay_auto: "自动用中继",
     relay_never: "不用中继",
-    relay_pending: "选择已保存；网络层接入前暂不起作用。",
+    relay_dialog_title: "无法直连「{name}」",
+    relay_why_both_hard: "原因：两端都是难打洞的网络（对称型 NAT），打洞几乎不可能成功。",
+    relay_why_mine_hard: "原因：你这边的网络难打洞，这次没有打通。",
+    relay_why_peer_hard: "原因：对方的网络难打洞，这次没有打通。",
+    relay_why_plain: "原因：直连没有回应，可能对方网络封了 UDP。",
+    relay_line: "改用中继：画面经服务器转发，延迟约 {ms} ms，会用中继额度。",
+    relay_line_no_rtt: "改用中继：画面经服务器转发，会用中继额度。",
+    relay_line_own: "改用中继：画面经你的服务器转发，延迟约 {ms} ms。",
+    relay_line_own_no_rtt: "改用中继：画面经你的服务器转发。",
+    relay_quota_preview: "预览版中继不计费",
+    relay_remember: "以后打不通时自动用中继，不再询问",
+    relay_use: "使用中继连接",
+    relay_countdown: "{n} 秒内不选就按取消处理",
+    relay_timed_out: "{n} 秒内没有选择，按取消处理。",
+    badge_direct: "直连",
+    badge_relay: "中继",
+    relay_preview_short: "预览版 · 中继不计费",
+    relay_own_server: "自建服务器",
+    relay_used: "本次中继 {size}",
+    suggest_relay_chip: "中继更快",
+    suggest_direct_chip: "直连也通",
+    suggest_relay_text: "中继更快：直连 {direct} ms，中继 {relay} ms（连接时实测）",
+    suggest_direct_text: "直连也通：直连 {direct} ms（连接时实测），不经过服务器",
+    switch_to_relay: "改用中继",
+    switch_to_direct: "改回直连",
+    switch_note_quota: "用中继额度，切换时画面停约 1 秒",
+    switch_note: "切换时画面停约 1 秒",
+    switching_relay: "正在改用中继…",
+    switching_direct: "正在改回直连…",
+    switch_failed_direct: "没能改回直连，继续用中继。",
+    switch_failed_relay: "没能改用中继，继续直连。",
     perm_check_title: "权限检查",
     perm_check_fix: "去授权",
     xfer_to_top: "置顶",
@@ -2233,7 +2323,37 @@ pub const EN: Strings = Strings {
     relay_ask: "Ask every time",
     relay_auto: "Use the relay automatically",
     relay_never: "Never use the relay",
-    relay_pending: "Your choice is saved; it takes effect once the network layer supports it.",
+    relay_dialog_title: "Can't connect directly to “{name}”",
+    relay_why_both_hard: "Why: both networks are hard to get through (symmetric NAT), so a direct connection almost never works.",
+    relay_why_mine_hard: "Why: your network is hard to get through, and this attempt didn't make it.",
+    relay_why_peer_hard: "Why: their network is hard to get through, and this attempt didn't make it.",
+    relay_why_plain: "Why: the direct attempt got no reply; their network may block UDP.",
+    relay_line: "With the relay, the screen goes through the server with about {ms} ms of delay, and counts toward relay data.",
+    relay_line_no_rtt: "With the relay, the screen goes through the server and counts toward relay data.",
+    relay_line_own: "With the relay, the screen goes through your server with about {ms} ms of delay.",
+    relay_line_own_no_rtt: "With the relay, the screen goes through your server.",
+    relay_quota_preview: "Relay is free during the preview",
+    relay_remember: "Use the relay automatically from now on, without asking",
+    relay_use: "Connect via relay",
+    relay_countdown: "Cancels in {n} s if you don't choose",
+    relay_timed_out: "No choice was made within {n} seconds, so the connection was cancelled.",
+    badge_direct: "Direct",
+    badge_relay: "Relay",
+    relay_preview_short: "Preview · relay is free",
+    relay_own_server: "Self-hosted server",
+    relay_used: "Relayed {size}",
+    suggest_relay_chip: "Relay is faster",
+    suggest_direct_chip: "Direct works",
+    suggest_relay_text: "The relay is faster: direct {direct} ms, relay {relay} ms (measured when connecting)",
+    suggest_direct_text: "Direct also works: {direct} ms (measured when connecting), without going through the server",
+    switch_to_relay: "Switch to relay",
+    switch_to_direct: "Switch back to direct",
+    switch_note_quota: "Uses relay data; the screen pauses about 1 second while switching",
+    switch_note: "The screen pauses about 1 second while switching",
+    switching_relay: "Switching to relay…",
+    switching_direct: "Switching back to direct…",
+    switch_failed_direct: "Couldn't switch back to direct, so the relay stays on.",
+    switch_failed_relay: "Couldn't switch to the relay, so the direct connection stays on.",
     perm_check_title: "Permission check",
     perm_check_fix: "Grant access",
     xfer_to_top: "Move to top",

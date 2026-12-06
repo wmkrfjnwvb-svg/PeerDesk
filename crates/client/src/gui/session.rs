@@ -25,8 +25,9 @@ use peerdesk_net::host::{self, HostOptions, ScreenSource};
 use peerdesk_net::identity::to_hex;
 use peerdesk_net::meter::{Counts, VisitMeter};
 use peerdesk_net::netcheck::{prepare_host, NetReport};
-use peerdesk_net::rendezvous::{register_with, Path as Route, RelayConsent, Rtts, Server};
-use peerdesk_net::viewer::{self, ViewEnv, VisitOptions};
+use peerdesk_net::reason::Reason;
+use peerdesk_net::rendezvous::{register_with, Path as Route, RelayAnswer, Rtts, Server};
+use peerdesk_net::viewer::{self, PathSwitch, ViewEnv, VisitOptions};
 pub use peerdesk_net::viewer::{
     free_limit_text, network_lost, server_order, Summary, RECONNECT_TRIES,
 };
@@ -35,6 +36,8 @@ use tokio::sync::watch;
 
 use super::form::Target;
 use super::host_slots::{Arrive, Gone, Slot, Slots};
+use super::relay::{AskSlot, Asked};
+use super::settings::RelayPolicy;
 use crate::local::{check_local_in, local_input, local_screen_in, Tap};
 use crate::remote::{join_cluster, runtime, session, stay_registered};
 
@@ -883,7 +886,7 @@ pub enum ViewEvent {
         /// 断开的原因（原文）。
         why: String,
         /// 为什么在重连（网络断了，或者重拨失败的原因）。
-        reason: peerdesk_net::reason::Reason,
+        reason: Reason,
     },
     /// 服务器的通知（例如免费额度用完），会话随之结束。
     Notice(String),
@@ -894,6 +897,15 @@ pub enum ViewEvent {
     /// 握手完成，得知被控端的系统和电脑名（老版本为未知、空）。助手据此选 Ctrl 还是 Cmd，
     /// 设备列表据此显示电脑名。
     Peer(PeerOs, String),
+    /// 用户在工具条上要求换到 `to`，没换成，会话留在原来的路径上（换成了的是一个新的 `Connected`）。
+    SwitchFailed {
+        /// 要换到的路径。
+        to: Route,
+        /// 原因（原文）。
+        why: String,
+        /// 原因的分类（按界面语言说）。
+        reason: Reason,
+    },
 }
 
 impl From<viewer::ViewEvent> for ViewEvent {
@@ -925,6 +937,9 @@ impl From<viewer::ViewEvent> for ViewEvent {
             viewer::ViewEvent::Clipboard(note) => Self::Clipboard(note),
             viewer::ViewEvent::Quality(q) => Self::Quality(q),
             viewer::ViewEvent::Peer(os, name) => Self::Peer(os, name),
+            viewer::ViewEvent::SwitchFailed { to, why, reason } => {
+                Self::SwitchFailed { to, why, reason }
+            }
         }
     }
 }
@@ -978,9 +993,34 @@ pub struct ViewHandle {
     view: watch::Sender<(u16, u16)>,
     files: FilesLink,
     meter: Arc<VisitMeter>,
+    switch: Arc<PathSwitch>,
+    ask: Arc<AskSlot>,
 }
 
 impl ViewHandle {
+    /// 用户在工具条上要求换路径（改用中继、改回直连）：后台建好新连接再换，旧会话照常；
+    /// 换成了是一个新的 [`ViewEvent::Connected`]，换不成是 [`ViewEvent::SwitchFailed`]。
+    pub fn switch_path(&self, to: Route) {
+        self.switch.request(to);
+    }
+
+    /// 打不通、设置是“每次询问”时：正在问用户的问题和还剩多久（弹框显示）。
+    #[must_use]
+    pub fn relay_question(&self) -> Option<Asked> {
+        self.ask.pending(Instant::now())
+    }
+
+    /// 用户对弹框的回答。没有在问的问题时返回 `false`。
+    pub fn answer_relay(&self, answer: RelayAnswer) -> bool {
+        self.ask.answer(answer)
+    }
+
+    /// 上一次弹框没人点，60 秒到了按取消处理（结束页据此说明）。
+    #[must_use]
+    pub fn relay_expired(&self) -> bool {
+        self.ask.expired()
+    }
+
     /// 这次访问到现在的累计数：当前路径、最近往返、画面字节、本次中继字节（工具条显示）。
     #[must_use]
     pub fn counts(&self) -> Counts {
@@ -1045,22 +1085,33 @@ impl Drop for ViewHandle {
 }
 
 /// 开始一次观看会话。`password` 为空表示不带密码（对端信任本机时可用）。
+/// 打不通时按“自动用中继”处理；界面按用户的设置连（[`start_view_for`]）。
 pub fn start_view(
     target: Target,
     password: &str,
     data_dir: PathBuf,
     repaint: Repaint,
 ) -> ViewHandle {
-    start_view_for(Purpose::PICTURE, target, password, data_dir, repaint)
+    start_view_for(
+        Purpose::PICTURE,
+        target,
+        password,
+        data_dir,
+        RelayPolicy::Auto,
+        repaint,
+    )
 }
 
 /// 开始一次会话，说明这次要什么：画面和键鼠（[`start_view`]），或者只要终端、文件
 /// （被控端不采集、不编码，这边不解码、不显示；连接交给终端、文件管理窗口用，见 [`ViewHandle::files_link`]）。
+/// 直连打不通时按 `relay`（设置里的“打不通时”）决定：问用户（[`ViewHandle::relay_question`]）、
+/// 自动用中继，或者不用中继。
 pub fn start_view_for(
     purpose: Purpose,
     target: Target,
     password: &str,
     data_dir: PathBuf,
+    relay: RelayPolicy,
     repaint: Repaint,
 ) -> ViewHandle {
     let (tx, events) = mpsc::channel();
@@ -1077,6 +1128,15 @@ pub fn start_view_for(
     let (view, view_rx) = watch::channel((0, 0));
     let files = FilesLink::default();
     let meter = Arc::new(VisitMeter::new());
+    let switch = Arc::new(PathSwitch::new());
+    let ask = Arc::new(AskSlot::default());
+    let (target, consent) =
+        super::relay::plan(relay, target, ask.asker(Arc::clone(&emitter.repaint)));
+    let options = VisitOptions {
+        consent,
+        meter: Arc::clone(&meter),
+        switch: Arc::clone(&switch),
+    };
     let sink = GuiSink {
         slot: Arc::clone(&slot),
         repaint: Arc::clone(&emitter.repaint),
@@ -1093,7 +1153,7 @@ pub fn start_view_for(
         input_rx,
         stop_rx,
         emitter.clone(),
-        Arc::clone(&meter),
+        options,
     );
     spawn("peerdesk-view", emitter, task, ViewEvent::Ended);
     ViewHandle {
@@ -1105,6 +1165,8 @@ pub fn start_view_for(
         view,
         files,
         meter,
+        switch,
+        ask,
     }
 }
 
@@ -1118,7 +1180,7 @@ async fn view_main(
     input: tokio::sync::mpsc::Receiver<InputEvent>,
     mut stop: watch::Receiver<bool>,
     ev: Emitter<ViewEvent>,
-    meter: Arc<VisitMeter>,
+    options: VisitOptions,
 ) -> Result<Summary, NetError> {
     let policy = Policy::recommended();
     let identity = Identity::load_or_create(&data_dir)?;
@@ -1133,10 +1195,7 @@ async fn view_main(
         data_dir,
     });
     let started = Instant::now();
-    let options = VisitOptions {
-        consent: RelayConsent::Allow,
-        meter: Arc::clone(&meter),
-    };
+    let meter = Arc::clone(&options.meter);
     let finished = tokio::select! {
         () = stopped(&mut stop) => None,
         r = viewer::drive_with(&node, &identity, &policy, target, auth, env, input, options) => Some(r),

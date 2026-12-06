@@ -3,6 +3,8 @@
 //! 一次访问里可能有好几次会话（几条连接）：
 //! - 网络断了自动重连，最多 [`RECONNECT_TRIES`] 次；
 //! - 走中继时在后台反复试直连，通了就在直连上重新开始（不算重连）；
+//! - 用户在工具条上“改用中继”“改回直连”（[`PathSwitch`]）：在后台建好新连接再换，旧会话照常；
+//!   换不成时告诉界面原因（[`ViewEvent::SwitchFailed`]），留在原来的路径上；
 //! - 中继发来通知（例如免费额度用完）就结束，并把原因告诉用户。
 //!
 //! 直连打不通时按调用方给的 [`RelayConsent`] 决定用不用中继（问用户、直接用、不用）；同一次访问里
@@ -14,6 +16,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -23,7 +26,7 @@ use peerdesk_core::input::InputEvent;
 use peerdesk_core::proto::{Caps, PeerOs, Purpose};
 use peerdesk_core::record::{Previous, PreviousReason};
 use peerdesk_core::session::SessionConfig;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 
 use crate::audio::AudioOut;
 use crate::clipsync::{ClipNote, ClipboardHandle};
@@ -123,14 +126,57 @@ pub struct VisitOptions {
     pub consent: RelayConsent,
     /// 整次访问的累计数：调用方留一份同样的，工具条和结束汇总从它读。
     pub meter: Arc<VisitMeter>,
+    /// 用户换路径的要求：调用方留一份同样的，工具条上点“改用中继”“改回直连”时调 [`PathSwitch::request`]。
+    pub switch: Arc<PathSwitch>,
 }
 
 impl Default for VisitOptions {
-    /// 打不通时直接用中继（和以前一样），计数是新的一份。
+    /// 打不通时直接用中继（和以前一样），计数是新的一份，没有换路径的要求。
     fn default() -> Self {
         Self {
             consent: RelayConsent::Allow,
             meter: Arc::new(VisitMeter::new()),
+            switch: Arc::new(PathSwitch::new()),
+        }
+    }
+}
+
+/// 用户在会话中换路径的要求（工具条上的“改用中继”“改回直连”，见 `docs/design/peerdesk/pages/relay.md`）。
+///
+/// 只放最新的一个要求：访问驱动在后台按它拨号（改用中继只走中继，改回直连只走直连），新连接建好之前
+/// 旧会话照常；换不成时发 [`ViewEvent::SwitchFailed`]，留在原来的路径上。
+#[derive(Debug, Default)]
+pub struct PathSwitch {
+    wanted: Mutex<Option<Route>>,
+    wake: Notify,
+}
+
+impl PathSwitch {
+    /// 还没有要求。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 要求换到 `to`。还没处理的要求被新的替换。
+    pub fn request(&self, to: Route) {
+        *self.wanted.lock().unwrap_or_else(PoisonError::into_inner) = Some(to);
+        self.wake.notify_one();
+    }
+
+    /// 等下一个要求。
+    async fn next(&self) -> Route {
+        loop {
+            let wanted = self
+                .wanted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(to) = wanted {
+                return to;
+            }
+            // 要求在“看过是空的”之后才到时，notify_one 留下的许可让这里立刻醒来，不会漏掉
+            self.wake.notified().await;
         }
     }
 }
@@ -169,6 +215,16 @@ pub enum ViewEvent {
     Quality(LinkQuality),
     /// 握手完成，得知被控端的系统和电脑名（老版本为未知、空）。
     Peer(PeerOs, String),
+    /// 用户要求换到 `to` 没换成（`why` 是原因），会话留在原来的路径上。换成了的是一个新的
+    /// [`ViewEvent::Connected`]。
+    SwitchFailed {
+        /// 要换到的路径。
+        to: Route,
+        /// 没换成的原因（原文）。
+        why: String,
+        /// 原因的分类（界面按语言说）。
+        reason: Reason,
+    },
 }
 
 /// 调用方（桌面界面、手机端）提供的东西。每次会话（重连、升级直连之后）都重新要一遍。
@@ -331,6 +387,11 @@ impl Visit {
         self.pending = Some(PreviousReason::Upgraded);
     }
 
+    /// 用户换了路径，要在新路径上重新开始。
+    pub const fn note_switch(&mut self) {
+        self.pending = Some(PreviousReason::Switched);
+    }
+
     /// 网络断了，要重连。
     pub const fn note_lost(&mut self) {
         self.pending = Some(PreviousReason::Reconnected);
@@ -343,12 +404,15 @@ impl Default for Visit {
     }
 }
 
-/// 一次访问里跨会话的状态：会话记录的串联、打不通时用不用中继、累计数。
+/// 一次访问里跨会话的状态：会话记录的串联、打不通时用不用中继、累计数、用户换路径。
 struct VisitState {
     visit: Mutex<Visit>,
     /// 走了中继（同意过）之后改成 [`RelayConsent::Allow`]：断线重连时不再问。
     consent: Mutex<RelayConsent>,
     meter: Arc<VisitMeter>,
+    switch: Arc<PathSwitch>,
+    /// 用户主动改用了中继：这次访问不再自动升级回直连，断线重连也只走中继；改回直连后清掉。
+    relay_chosen: AtomicBool,
 }
 
 /// 一次会话的结果：正常结束（结束原因）、网络断了（可以重连）、服务器通知（例如免费额度用完）。
@@ -356,8 +420,67 @@ enum Outcome {
     Done(String),
     Lost(String),
     Notice(String),
-    /// 走中继时在后台打通了直连：结束这一次（中继）会话，在这条直连上重新开始。
-    Upgrade(Box<Dialed>),
+    /// 在后台建好了另一条路径的连接（自动升级到直连，或者用户换路径）：结束这一次会话，在新连接上重新开始。
+    Moved(Box<Dialed>, PreviousReason),
+}
+
+/// 通过服务器连接时拨号要的东西（换路径、升级时再拨一次）。
+struct Via {
+    servers: Vec<Server>,
+    device: Lookup,
+    account: String,
+}
+
+/// 用户要换的路径怎么拨：改用中继只走中继（用户自己选的，不用再问），改回直连只走直连。
+const fn switch_policy(to: Route) -> PathPolicy {
+    match to {
+        Route::Relay => PathPolicy::RelayOnly,
+        Route::Direct => PathPolicy::DirectOnly,
+    }
+}
+
+/// 等用户换路径的要求，在后台按要求的路径拨号，通了就交出新连接。已经在那条路径上的要求不用管；
+/// 换不成（直接连地址的会话没有服务器可问、拨号失败）时告诉界面原因，留在原来的路径上，等下一个要求。
+async fn switch_on_request(
+    node: &Node,
+    via: Option<&Via>,
+    route: Route,
+    state: &VisitState,
+    env: &Arc<dyn ViewEnv>,
+) -> Dialed {
+    loop {
+        let to = state.switch.next().await;
+        if to == route {
+            crate::note!(info, "控制：已经在 {to:?} 上，不用换");
+            continue;
+        }
+        crate::note!(
+            info,
+            "控制：用户要求换到 {to:?}，在后台建新连接，旧会话照常"
+        );
+        let result = match via {
+            Some(via) => dial_via(
+                node,
+                &via.servers,
+                &via.device,
+                switch_policy(to),
+                &via.account,
+            )
+            .await
+            .map_err(|e| (e.to_string(), Reason::of_error(&e))),
+            None => Err((
+                "直接连地址的会话不经过服务器，没有别的路径可换".to_owned(),
+                Reason::Other,
+            )),
+        };
+        match result {
+            Ok(dialed) => return dialed,
+            Err((why, reason)) => {
+                crate::note!(warn, "控制：换到 {to:?} 没成功（{why}），留在 {route:?} 上");
+                env.event(ViewEvent::SwitchFailed { to, why, reason });
+            }
+        }
+    }
 }
 
 /// 走了中继（同意过，或者本来就允许）：这次访问里断线重连时不再问。
@@ -461,6 +584,8 @@ pub async fn drive_with(
         visit: Mutex::new(Visit::new()),
         consent: Mutex::new(options.consent),
         meter: options.meter,
+        switch: options.switch,
+        relay_chosen: AtomicBool::new(false),
     };
     let result = loop {
         let (tx, rx) = mpsc::channel(256);
@@ -486,13 +611,17 @@ pub async fn drive_with(
                     started.elapsed(),
                 ))
             }
-            // 换到直连：不算重连次数
-            Ok(Outcome::Upgrade(dialed)) => {
-                state
-                    .visit
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .note_upgrade();
+            // 换了路径（升级到直连、用户换路径）：不算重连次数
+            Ok(Outcome::Moved(dialed, why)) => {
+                let mut visit = state.visit.lock().unwrap_or_else(PoisonError::into_inner);
+                if why == PreviousReason::Switched {
+                    visit.note_switch();
+                    state
+                        .relay_chosen
+                        .store(dialed.path == Route::Relay, Ordering::Relaxed);
+                } else {
+                    visit.note_upgrade();
+                }
                 upgraded = Some(dialed);
             }
             Ok(Outcome::Notice(text)) => {
@@ -556,8 +685,11 @@ async fn one_session(
     state: &VisitState,
 ) -> Result<Outcome, NetError> {
     let data_dir = env.data_dir();
-    // 走中继时，会话中在后台试直连（用户没要求只走中继时）
+    // 走中继时，会话中在后台试直连（用户没要求只走中继、也没主动改用中继时）
     let mut direct_search = None;
+    let relay_chosen = state.relay_chosen.load(Ordering::Relaxed);
+    // 通过服务器连接时换路径要用的
+    let mut via = None;
     // 走中继时的本机转发器要保持到会话结束。
     let (link, shim, route, detail, rtts): (_, Option<Shim>, _, _, _) = match target {
         ViewTarget::Addr { addr, pin } => (
@@ -582,13 +714,24 @@ async fn one_session(
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .clone();
-                    dial_with(node, &servers, device, *policy, account, &consent).await?
+                    // 用户主动改用了中继：断线重连也只走中继
+                    let policy = if relay_chosen {
+                        PathPolicy::RelayOnly
+                    } else {
+                        *policy
+                    };
+                    dial_with(node, &servers, device, policy, account, &consent).await?
                 }
             };
             remember_consent(&state.consent, dialed.path);
-            if dialed.shim.is_some() && policy.upgrades() {
+            if dialed.shim.is_some() && policy.upgrades() && !relay_chosen {
                 direct_search = Some((servers.clone(), *device, *policy, account.clone()));
             }
+            via = Some(Via {
+                servers: servers.clone(),
+                device: *device,
+                account: account.clone(),
+            });
             // 顺便更新集群节点缓存，下次这个服务器崩了还能换别的节点。
             if let Ok(nodes) = fetch_nodes(node, server).await {
                 if !nodes.is_empty() {
@@ -708,9 +851,11 @@ async fn one_session(
             None => std::future::pending().await,
         }
     };
+    let switch = switch_on_request(node, via.as_ref(), route, state, env);
     let outcome = tokio::select! {
         // 旧连接随会话一起放开；被控端看到同一个控制端的新连接就结束旧会话（见 host_main）
-        dialed = upgrade => Ok(Outcome::Upgrade(Box::new(dialed))),
+        dialed = upgrade => Ok(Outcome::Moved(Box::new(dialed), PreviousReason::Upgraded)),
+        dialed = switch => Ok(Outcome::Moved(Box::new(dialed), PreviousReason::Switched)),
         report = session => report.map(|(end, video_bytes)| {
             state.meter.video(video_bytes);
             if network_lost(&end) {
@@ -765,6 +910,10 @@ mod tests {
         let third = visit.begin(Some([3; 16]), setup()).unwrap();
         assert_eq!(third.previous.unwrap().session_id, [2; 16]);
         assert_eq!(third.previous.unwrap().reason, PreviousReason::Reconnected);
+        // 用户换路径：第四份接着第三份，原因是换路径
+        visit.note_switch();
+        let fourth = visit.begin(Some([4; 16]), setup()).unwrap();
+        assert_eq!(fourth.previous.unwrap().reason, PreviousReason::Switched);
         let again = visit.begin(Some([4; 16]), setup()).unwrap();
         assert_eq!(again.previous, None);
         // 会话号导不出来：下一份没有上一份可接
@@ -819,6 +968,26 @@ mod tests {
                 elapsed: Duration::from_secs(2),
             }
         );
+    }
+
+    /// 换路径的要求只留最新的一个；要求先到、等的人后来也拿得到；拨法和要求的路径一致。
+    #[tokio::test]
+    async fn switch_requests_keep_the_latest() {
+        let switch = PathSwitch::new();
+        switch.request(Route::Relay);
+        switch.request(Route::Direct);
+        assert_eq!(switch.next().await, Route::Direct);
+        // 没有要求时一直等；要求来了就醒
+        let waiting = tokio::time::timeout(Duration::from_millis(20), switch.next());
+        assert!(waiting.await.is_err());
+        let switch = Arc::new(switch);
+        let later = Arc::clone(&switch);
+        let woke = tokio::spawn(async move { later.next().await });
+        tokio::task::yield_now().await;
+        switch.request(Route::Relay);
+        assert_eq!(woke.await.unwrap(), Route::Relay);
+        assert_eq!(switch_policy(Route::Relay), PathPolicy::RelayOnly);
+        assert_eq!(switch_policy(Route::Direct), PathPolicy::DirectOnly);
     }
 
     /// 试直连的间隔：先走中继出画面的 1 秒后就试；打不通才走的中继按计划逐渐拉长；之后固定间隔。

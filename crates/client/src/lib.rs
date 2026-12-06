@@ -99,6 +99,8 @@ connect 的选项：
   --account <会员令牌>    走中继时记在这个会员账户上，优先走付费集群（VIP 通道）
   --relay-only            只走中继
   --direct-only           只走直连，不用中继
+  --relay <auto|ask|never>  直连打不通时：auto 自动用中继；ask 要人确认，命令行没人确认就不用并报错；
+                          never 只走直连。默认按设置里的“打不通时”（每次询问）
   --data-dir <目录>       保存设备身份的目录
   --seconds <N>           会话时长（默认 5 秒）
   --send <路径>           上传一个文件或目录
