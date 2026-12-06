@@ -133,6 +133,7 @@ fn host_accepts_newer_versions_with_common_caps_only() {
         caps: Caps(u32::MAX),
         region: "us".into(),
         suites: vec![Suite::Aes256Gcm],
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
     let out = h.on_control(Time(0), &hello, &mut t).unwrap();
     assert!(
@@ -153,6 +154,7 @@ fn host_rejects_versions_below_the_minimum() {
         caps: Caps::H264,
         region: "us".into(),
         suites: vec![Suite::Aes256Gcm],
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
     assert_eq!(
         h.on_control(Time(0), &hello, &mut t).unwrap(),
@@ -211,6 +213,7 @@ fn controller_refuses_a_suite_outside_its_policy() {
         session_id: 1,
         caps: Caps::H264,
         name: String::new(),
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
     assert_eq!(
         c.on_control(Time(1), &forged, &mut t),
@@ -232,6 +235,7 @@ fn second_controller_gets_busy() {
         caps: Caps::H264,
         region: "eu".into(),
         suites: vec![Suite::Aes256Gcm],
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
     assert_eq!(
         h.on_control(Time(9), &other, &mut t).unwrap(),
@@ -268,6 +272,7 @@ fn messages_in_the_wrong_direction_or_state_are_errors() {
         session_id: 1,
         caps: Caps::H264,
         name: String::new(),
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
     let reject = Control::Reject {
         reason: RejectReason::Busy,
@@ -278,6 +283,7 @@ fn messages_in_the_wrong_direction_or_state_are_errors() {
         caps: Caps::H264,
         region: "us".into(),
         suites: vec![],
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
 
     let (mut c, mut h, mut t) = pair(Policy::recommended(), Policy::recommended());
@@ -297,6 +303,7 @@ fn messages_in_the_wrong_direction_or_state_are_errors() {
         session_id: 1,
         caps: Caps::H264,
         name: String::new(),
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
     unexpected(c.on_control(Time(5), &different, &mut t));
     unexpected(c.on_control(Time(5), &reject, &mut t));
@@ -325,6 +332,7 @@ fn close_from_either_side_and_from_any_state() {
         caps: Caps::H264,
         region: "us".into(),
         suites: vec![Suite::Aes256Gcm],
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
     unexpected(h.on_control(Time(15), &hello, &mut t));
     assert!(c.hello(Time(16), &mut t).is_err());
@@ -470,6 +478,7 @@ fn host_that_skips_its_proof_is_not_trusted() {
         session_id: 1,
         caps: Caps::H264,
         name: String::new(),
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
     unexpected(c.on_control(Time(3), &forged, &mut t));
     assert_eq!(*c.state(), State::Rejected(RejectReason::Unauthorized));
@@ -552,6 +561,7 @@ fn retries_during_auth_are_idempotent_and_others_get_busy() {
         caps: Caps::H264,
         region: "x".into(),
         suites: vec![Suite::Aes256Gcm],
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     };
     assert_eq!(
         h.on_control(Time(3), &other, &mut t).unwrap(),
@@ -602,4 +612,69 @@ fn retries_during_auth_are_idempotent_and_others_get_busy() {
     h.close(Time(4), &mut t);
     assert_eq!(*h.state(), State::Closed);
     unexpected(h.on_control(Time(5), &Control::Ping { nonce: 1 }, &mut t));
+}
+
+#[test]
+fn purpose_flows_from_hello_to_accept_and_back() {
+    use peerdesk_core::proto::Purpose;
+    // 控制端只要终端：被控端从 Hello 读到，Accept 里回显，控制端据此知道对方认了
+    let (mut c, mut h, mut t) = pair(Policy::recommended(), Policy::recommended());
+    c.set_purpose(Purpose::TERMINAL);
+    let hello = c.hello(Time(0), &mut t).unwrap();
+    assert!(matches!(&hello, Control::Hello { purpose, .. } if *purpose == Purpose::TERMINAL));
+    let accept = h
+        .on_control(Time(1), &hello, &mut t)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(h.peer_purpose(), Purpose::TERMINAL);
+    assert!(matches!(&accept, Control::Accept { purpose, .. } if *purpose == Purpose::TERMINAL));
+    // 重发的 Hello 得到同一个 Accept（用途也一样）
+    let again = h
+        .on_control(Time(2), &hello, &mut t)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(again, accept);
+    assert_eq!(c.on_control(Time(3), &accept, &mut t).unwrap(), vec![]);
+    assert_eq!(c.peer_purpose(), Purpose::TERMINAL);
+}
+
+#[test]
+fn an_old_host_does_not_echo_the_purpose() {
+    use peerdesk_core::proto::Purpose;
+    // 老被控端的 Accept 没有用途：控制端读到默认用途，和自己要的对不上，就知道对方不认这个字段
+    let (mut c, _, mut t) = pair(Policy::recommended(), Policy::recommended());
+    c.set_purpose(Purpose::FILES);
+    c.hello(Time(0), &mut t).unwrap();
+    let old = Control::Accept {
+        suite: Suite::Aes256Gcm,
+        session_id: 9,
+        caps: Caps::H264,
+        name: String::new(),
+        purpose: Purpose::PICTURE,
+    };
+    assert_eq!(c.on_control(Time(1), &old, &mut t).unwrap(), vec![]);
+    assert_eq!(c.peer_purpose(), Purpose::PICTURE);
+    assert!(c.peer_purpose().picture());
+}
+
+#[test]
+fn an_old_controller_gets_the_default_purpose() {
+    use peerdesk_core::proto::Purpose;
+    // 老控制端不发用途：被控端按默认处理（今天的行为）
+    let (c, mut h, mut t) = pair(Policy::recommended(), Policy::recommended());
+    drop(c);
+    let hello = Control::decode(&{
+        let mut c = Session::controller(cfg(10, Policy::recommended()), C);
+        c.hello(Time(0), &mut t).unwrap().encode().unwrap()
+    })
+    .unwrap();
+    let accept = h
+        .on_control(Time(1), &hello, &mut t)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(h.peer_purpose(), Purpose::PICTURE);
+    assert!(matches!(&accept, Control::Accept { purpose, .. } if *purpose == Purpose::PICTURE));
 }

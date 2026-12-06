@@ -17,7 +17,7 @@
 
 use crate::auth::{Auth, Pake, Proofs, Side};
 use crate::crypto::{negotiate, Policy, Suite};
-use crate::proto::{Caps, Control, PeerOs, RejectReason, MIN_VERSION, VERSION};
+use crate::proto::{Caps, Control, PeerOs, Purpose, RejectReason, MIN_VERSION, VERSION};
 use crate::trace::{Stage, TraceId, Tracer};
 use crate::{Error, Time};
 
@@ -94,6 +94,7 @@ struct Pending {
     device_id: u64,
     caps: Caps,
     suite: Suite,
+    purpose: Purpose,
 }
 
 /// 会话的一端。
@@ -114,6 +115,10 @@ pub struct Session {
     name: String,
     /// 对方的电脑名（控制端从 Accept 里读到；老版本对方为空）。
     peer_name: String,
+    /// 控制端：这次想要什么（Hello 里发出去）。
+    purpose: Purpose,
+    /// 对方说的、或认下的用途：被控端取自 Hello，控制端取自 Accept（老被控端不回显，读出来是默认）。
+    peer_purpose: Purpose,
 }
 
 impl Session {
@@ -130,7 +135,21 @@ impl Session {
             host_verified: false,
             name: String::new(),
             peer_name: String::new(),
+            purpose: Purpose::PICTURE,
+            peer_purpose: Purpose::PICTURE,
         }
+    }
+
+    /// 设置这次会话的用途（控制端在 Hello 里发出；默认是画面和键鼠）。必须在 [`Session::hello`] 之前调用。
+    pub fn set_purpose(&mut self, purpose: Purpose) {
+        self.purpose = purpose;
+    }
+
+    /// 对方这次的用途：被控端是控制端 Hello 里要的（老版本控制端没有这个字段，是默认的画面），
+    /// 控制端是被控端 Accept 里认下的；读出来是默认用途而自己要的不是，说明被控端是不认这个字段的老版本。
+    #[must_use]
+    pub const fn peer_purpose(&self) -> Purpose {
+        self.peer_purpose
     }
 
     /// 设置本机电脑名（被控端在 Accept 里发给控制端）。
@@ -208,6 +227,7 @@ impl Session {
                     caps: self.cfg.caps,
                     region: self.cfg.region.clone(),
                     suites: self.cfg.policy.suites().to_vec(),
+                    purpose: self.purpose,
                 })
             }
             (
@@ -235,7 +255,10 @@ impl Session {
                 caps,
                 suites,
                 region: _,
-            } => self.on_hello(now, msg, *version, *device_id, *caps, suites, tracer),
+                purpose,
+            } => self.on_hello(
+                now, msg, *version, *device_id, *caps, suites, *purpose, tracer,
+            ),
             Control::AuthStart { msg: pake_msg } => self.on_auth_start(now, msg, pake_msg, tracer),
             Control::AuthProof { proof } => self.on_auth_proof(now, msg, proof, tracer),
             Control::Accept {
@@ -243,10 +266,12 @@ impl Session {
                 session_id,
                 caps,
                 name,
+                purpose,
             } => {
                 let r = self.on_accept(now, msg, *suite, *session_id, *caps, tracer);
                 if r.is_ok() {
                     self.peer_name = crate::proto::clip_name(name);
+                    self.peer_purpose = *purpose;
                 }
                 r
             }
@@ -294,6 +319,7 @@ impl Session {
             session_id,
             caps: p.caps.with_os(PeerOs::current()),
             name: self.name.clone(),
+            purpose: p.purpose,
         }
     }
 
@@ -306,6 +332,7 @@ impl Session {
         device_id: u64,
         caps: Caps,
         suites: &[Suite],
+        purpose: Purpose,
         tracer: &mut Tracer,
     ) -> Result<Vec<Control>, Error> {
         match self.role {
@@ -326,6 +353,7 @@ impl Session {
                     session_id,
                     caps: common.with_os(PeerOs::current()),
                     name: self.name.clone(),
+                    purpose: self.peer_purpose,
                 }]);
             }
             State::AwaitAuth if self.pending.is_some_and(|p| p.device_id == device_id) => {
@@ -364,7 +392,9 @@ impl Session {
             device_id,
             caps: self.cfg.caps.common(caps),
             suite,
+            purpose,
         };
+        self.peer_purpose = purpose;
         match &self.cfg.auth {
             Auth::Open => Ok(vec![self.establish(now, pending, tracer)]),
             Auth::Password(password) => {

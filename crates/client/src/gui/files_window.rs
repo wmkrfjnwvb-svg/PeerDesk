@@ -49,6 +49,8 @@ pub struct Session {
     pub title: String,
     /// 连接。
     pub link: Option<Arc<Link>>,
+    /// 会话的状态：窗口自己说连接进度和没连上的原因（点“文件”不弹远程画面窗口）。
+    pub phase: super::state::ViewPhase,
 }
 
 /// 文件管理窗口。
@@ -121,6 +123,16 @@ impl FilesWindow {
         if self.session.as_deref() != Some(title) {
             self.session = Some(title.to_owned());
             self.link_seen = None;
+        }
+    }
+
+    /// 窗口开着时选中的会话（标题）；窗口没开为 `None`。只开了文件的会话据此判断窗口还要不要它。
+    #[must_use]
+    pub fn in_use(&self) -> Option<&str> {
+        if self.open {
+            self.session.as_deref()
+        } else {
+            None
         }
     }
 
@@ -217,7 +229,12 @@ impl FilesWindow {
         if !self.open {
             return;
         }
-        if self.session.is_none() {
+        // 还没选，或选的会话没了（只开文件的会话在窗口关掉时断开）：换成第一个
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|t| !sessions.iter().any(|s| &s.title == t))
+        {
             self.session = sessions.first().map(|s| s.title.clone());
         }
         let link = self.link(sessions).cloned();
@@ -319,6 +336,24 @@ impl FilesWindow {
             });
             ui.add_space(space::S4);
         });
+
+        // 连接进度、没连上的原因：点“文件”不弹远程画面窗口，用户只能在这里看到
+        if let Some(current) = self
+            .session
+            .as_deref()
+            .and_then(|t| sessions.iter().find(|s| s.title == t))
+        {
+            let mut click = None;
+            egui::TopBottomPanel::top("files-banner")
+                .show_separator_line(false)
+                .show(ctx, |ui| {
+                    click =
+                        super::tool_banner::show(ui, &p, self.s, &current.phase, &current.title);
+                });
+            if click.is_some() {
+                self.open = false;
+            }
+        }
 
         egui::TopBottomPanel::bottom("files-transfers")
             .resizable(true)

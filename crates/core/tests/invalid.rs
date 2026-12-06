@@ -28,6 +28,7 @@ fn valid_hello() -> Vec<u8> {
         caps: Caps::H264,
         region: "us".into(),
         suites: vec![Suite::Aes256Gcm, Suite::None],
+        purpose: peerdesk_core::proto::Purpose::PICTURE,
     }
     .encode()
     .unwrap()

@@ -15,7 +15,7 @@ use peerdesk_core::auth::{Auth, Limiter};
 use peerdesk_core::crypto::Policy;
 use peerdesk_core::frame::{Frame, Picture};
 use peerdesk_core::input::InputEvent;
-use peerdesk_core::proto::PeerOs;
+use peerdesk_core::proto::{PeerOs, Purpose};
 use peerdesk_core::screen::Screen;
 use peerdesk_core::session::SessionConfig;
 use peerdesk_core::signal::format_code;
@@ -542,32 +542,23 @@ async fn host_main(
         // 连接建立后才打开开关也能马上用，关掉时正在用的立刻断开（见 gui/terminal/host.rs）。
         opts.permissions.terminal = true;
         seed = seed.wrapping_add(1);
-        // 这时屏幕或键鼠打不开（锁屏、登录界面、权限被撤销……）：拒绝这一次连接并告诉对方原因，
-        // 继续等待下一次（原来会直接停止被控，设备从此离线）。
-        let opened = local_screen_in(&config.data_dir)
-            .and_then(|s| Ok((s, local_input(Arc::clone(&shared.tap))?)));
-        let (screen, input) = match opened {
-            Ok(opened) => opened,
-            Err(why) => {
-                peerdesk_net::note!(warn, "被控：拒绝 {}：{why}", link.remote_addr());
-                link.close(&why);
-                ev.send(HostEvent::Refused(why));
-                continue;
-            }
-        };
-        let source = Watched {
-            inner: screen,
-            shared: Arc::clone(&shared),
-            announce: Some(ev.clone()),
-        };
         let current = *link.peer_fingerprint();
         let mut incoming_open = true;
-        let serving = host::serve(link, opts, Box::new(source), input);
+        // 先握手，读到控制端这次要什么再决定开什么：只要终端或文件时不碰屏幕和键鼠（不采集、不编码）；
+        // 要画面时，这时屏幕或键鼠打不开（锁屏、登录界面、权限被撤销……）就拒绝这一次连接并告诉对方原因，
+        // 继续等待下一次（原来会直接停止被控，设备从此离线）。
+        let serving = serve_one(link, opts, &config.data_dir, &shared, &ev);
         tokio::pin!(serving);
         let result = loop {
             tokio::select! {
                 () = stopped(&mut stop) => break 'serve,
-                r = &mut serving => break r.map(|report| report.end),
+                r = &mut serving => match r {
+                    Served::Done(r) => break r.map(|report| report.end),
+                    Served::Refused(why) => {
+                        ev.send(HostEvent::Refused(why));
+                        continue 'serve;
+                    }
+                },
                 // 会话中同一个控制端又连上来：它换了通道（中继升级直连、网络变了重连），
                 // 旧会话马上结束、服务新连接，不等旧连接超时（以前要等十几秒，新连接的握手也跟着超时）
                 next = incoming.recv(), if incoming_open => match next {
@@ -593,6 +584,61 @@ async fn host_main(
     }
     close_nodes(&nodes).await;
     Ok(())
+}
+
+/// 一个控制端的会话怎么结束的。
+enum Served {
+    /// 握手后服务到结束（或出错）。
+    Done(Result<host::HostReport, NetError>),
+    /// 要画面但本机屏幕或键鼠打不开：已带着原因拒绝，连接关了。
+    Refused(String),
+}
+
+/// 服务一个控制端：握手，再按它这次要什么服务。
+async fn serve_one(
+    link: peerdesk_net::Link,
+    opts: HostOptions,
+    data_dir: &std::path::Path,
+    shared: &Arc<HostShared>,
+    ev: &Emitter<HostEvent>,
+) -> Served {
+    let open = |purpose: Purpose| {
+        if !purpose.picture() {
+            return Ok(None);
+        }
+        let screen = local_screen_in(data_dir)?;
+        let input = local_input(Arc::clone(&shared.tap))?;
+        Ok(Some((screen, input)))
+    };
+    let admitted = match host::admit(link, opts, open).await {
+        Ok(admitted) => admitted,
+        Err(e) => return Served::Done(Err(e)),
+    };
+    match admitted {
+        host::Admission::Refused(why) => Served::Refused(why),
+        host::Admission::Accepted(accepted, Some((screen, input))) => {
+            let source = Watched {
+                inner: screen,
+                shared: Arc::clone(shared),
+                announce: Some(ev.clone()),
+            };
+            Served::Done(accepted.serve_picture(Box::new(source), input).await)
+        }
+        host::Admission::Accepted(accepted, None) => {
+            // 没有画面，也就没有“第一帧”可以报告：握手完成就是“有人在用了”
+            ev.send(HostEvent::Established);
+            let kicked = {
+                let shared = Arc::clone(shared);
+                async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(250));
+                    while !shared.kicked.load(Ordering::Relaxed) {
+                        tick.tick().await;
+                    }
+                }
+            };
+            Served::Done(accepted.serve_quiet_until(kicked).await)
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 控制端
@@ -858,6 +904,18 @@ pub fn start_view(
     data_dir: PathBuf,
     repaint: Repaint,
 ) -> ViewHandle {
+    start_view_for(Purpose::PICTURE, target, password, data_dir, repaint)
+}
+
+/// 开始一次会话，说明这次要什么：画面和键鼠（[`start_view`]），或者只要终端、文件
+/// （被控端不采集、不编码，这边不解码、不显示；连接交给终端、文件管理窗口用，见 [`ViewHandle::files_link`]）。
+pub fn start_view_for(
+    purpose: Purpose,
+    target: Target,
+    password: &str,
+    data_dir: PathBuf,
+    repaint: Repaint,
+) -> ViewHandle {
     let (tx, events) = mpsc::channel();
     let (stop, stop_rx) = watch::channel(false);
     let (input, input_rx) = tokio::sync::mpsc::channel(1024);
@@ -879,6 +937,7 @@ pub fn start_view(
         files: Arc::clone(&files),
     };
     let task = view_main(
+        purpose,
         target,
         auth,
         data_dir,
@@ -899,7 +958,9 @@ pub fn start_view(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn view_main(
+    purpose: Purpose,
     target: Target,
     auth: Auth,
     data_dir: PathBuf,
@@ -914,7 +975,12 @@ async fn view_main(
     // 系统不支持 IPv6 时退回 IPv4。
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let node = Arc::new(Node::bind_first(&[bind, v4], &identity, &policy)?);
-    let env: Arc<dyn ViewEnv> = Arc::new(GuiEnv { sink, ev, data_dir });
+    let env: Arc<dyn ViewEnv> = Arc::new(GuiEnv {
+        purpose,
+        sink,
+        ev,
+        data_dir,
+    });
     let started = Instant::now();
     let result = tokio::select! {
         () = stopped(&mut stop) => Ok(Summary {
@@ -941,12 +1007,17 @@ async fn view_main(
 
 /// 桌面界面给访问驱动（[`viewer::drive`]）的东西：画面进界面的槽，事件进界面的通道。
 struct GuiEnv {
+    purpose: Purpose,
     sink: GuiSink,
     ev: Emitter<ViewEvent>,
     data_dir: PathBuf,
 }
 
 impl ViewEnv for GuiEnv {
+    fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+
     fn event(&self, event: viewer::ViewEvent) {
         self.ev.send(ViewEvent::from(event));
     }

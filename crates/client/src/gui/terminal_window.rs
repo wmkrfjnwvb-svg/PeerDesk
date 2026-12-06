@@ -64,6 +64,8 @@ struct Picker {
     device: String,
     listing: Listing,
     since: Instant,
+    /// 这台设备的远程会话现在的状态（等它连上时，进度和失败原因在这里说）。
+    phase: Option<ViewPhase>,
 }
 
 /// 演示（截图）用的场景。
@@ -79,6 +81,10 @@ pub enum Preview {
     Exited,
     /// 会话列表。
     Picker,
+    /// 点了“终端”、不要画面的连接正在建立（进度在终端窗口里说，没有远程画面窗口）。
+    Connecting,
+    /// 同上，没连上：密码不对。
+    WrongPassword,
 }
 
 impl Preview {
@@ -91,6 +97,8 @@ impl Preview {
             "refused" => Some(Self::Refused),
             "exited" => Some(Self::Exited),
             "picker" => Some(Self::Picker),
+            "connecting" => Some(Self::Connecting),
+            "wrong-password" => Some(Self::WrongPassword),
             _ => None,
         }
     }
@@ -112,6 +120,8 @@ pub struct TerminalWindow {
     note: Option<(String, Instant)>,
     /// 截图用：不连网络，固定的会话列表。
     preview_list: Option<Vec<SessionInfo>>,
+    /// 截图用：固定的远程会话状态（连接中、没连上）。
+    preview_phase: Option<ViewPhase>,
     s: &'static Strings,
 }
 
@@ -144,6 +154,7 @@ impl TerminalWindow {
             no_cjk_font,
             note: None,
             preview_list: None,
+            preview_phase: None,
             s,
         }
     }
@@ -160,22 +171,63 @@ impl TerminalWindow {
             device: device.to_owned(),
             listing: Listing::Waiting,
             since: Instant::now(),
+            phase: None,
         });
+    }
+
+    /// 窗口里现在用着的设备（标签上的、正在选接回哪个的）；窗口没开时为空。
+    /// 只开了终端的会话据此判断窗口还要不要它（见 `launch::idle`）。
+    #[must_use]
+    pub fn devices(&self) -> Vec<String> {
+        if !self.open {
+            return Vec::new();
+        }
+        let mut list: Vec<String> = self.tabs.iter().map(|e| e.view.device.clone()).collect();
+        list.extend(self.picker.as_ref().map(|p| p.device.clone()));
+        list
     }
 
     /// 截图用：一个标签，喂录下来的字节，状态定在 `scenario`。
     pub fn preview(&mut self, scenario: Preview, bytes: &[u8], dark: bool) {
         self.open = true;
+        if matches!(scenario, Preview::Connecting | Preview::WrongPassword) {
+            self.preview_phase = Some(match scenario {
+                Preview::WrongPassword => ViewPhase::Ended {
+                    status: super::state::Status::error("密码不对"),
+                    summary: None,
+                    route: None,
+                    notice: None,
+                },
+                Preview::Live
+                | Preview::Reconnecting
+                | Preview::Refused
+                | Preview::Exited
+                | Preview::Picker
+                | Preview::Connecting => ViewPhase::Connecting,
+            });
+            self.picker = Some(Picker {
+                device: "PeerDesk — 731 054 268".into(),
+                listing: Listing::Waiting,
+                since: Instant::now()
+                    .checked_sub(Duration::from_secs(2))
+                    .unwrap_or_else(Instant::now),
+                phase: None,
+            });
+            return;
+        }
         let scheme = *Scheme::for_dark(dark);
         let tab = match scenario {
             Preview::Live | Preview::Picker => Tab::attach(1),
+            Preview::Connecting | Preview::WrongPassword => Tab::open(),
             Preview::Reconnecting => Tab::attach(1),
             Preview::Refused => Tab::open(),
             Preview::Exited => Tab::attach(1),
         };
         let mut view = TermView::preview("127.0.0.1:4433", 100, 30, bytes, tab, scheme);
         view.preview_phase(match scenario {
-            Preview::Live | Preview::Picker => Phase::Live,
+            Preview::Live | Preview::Picker | Preview::Connecting | Preview::WrongPassword => {
+                Phase::Live
+            }
             Preview::Reconnecting => Phase::Reconnecting {
                 attempt: 2,
                 waiting_link: false,
@@ -222,6 +274,7 @@ impl TerminalWindow {
                 device: "127.0.0.1:4433".into(),
                 listing: Listing::Waiting,
                 since: Instant::now(),
+                phase: None,
             });
         }
     }
@@ -262,6 +315,14 @@ impl TerminalWindow {
             return;
         }
         let device = picker.device.clone();
+        if let Some(phase) = &self.preview_phase {
+            picker.phase = Some(phase.clone());
+            return;
+        }
+        picker.phase = remotes
+            .iter()
+            .find(|r| r.title == device)
+            .map(|r| r.phase.clone());
         match &picker.listing {
             Listing::Waiting => {
                 let link = remotes
@@ -591,8 +652,21 @@ impl TerminalWindow {
                     ui.set_width(ui.available_width());
                     match &picker.listing {
                         Listing::Waiting => {
-                            // 0.3 秒内不闪提示
-                            if picker.since.elapsed() > Duration::from_millis(300) {
+                            // 连接的进度、没连上的原因（密码不对、对方不在线……）：这个窗口就是连接的界面，
+                            // 没有远程画面窗口替它说
+                            let shown = picker
+                                .phase
+                                .as_ref()
+                                .is_some_and(|ph| super::launch::banner(ph, &device, s).is_some());
+                            if shown {
+                                if let Some(phase) = &picker.phase {
+                                    if super::tool_banner::show(ui, p, s, phase, &device).is_some()
+                                    {
+                                        cancel = true;
+                                    }
+                                }
+                            } else if picker.since.elapsed() > Duration::from_millis(300) {
+                                // 0.3 秒内不闪提示
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Spinner::new());
                                     ui.label(s.term_waiting_remote.replace("{device}", &device));

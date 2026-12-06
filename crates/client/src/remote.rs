@@ -358,31 +358,36 @@ async fn host_async(args: HostArgs, out: &mut dyn Write) -> Result<u8, NetError>
         );
         let _ = out.flush();
         let inputs = Arc::new(AtomicU64::new(0));
-        // 没有权限就不提供远程：拒绝这次连接并停止被控。
-        let (source, sink) = match sources.open(Box::new(CountInput(Arc::clone(&inputs)))) {
-            Ok(opened) => opened,
-            Err(why) => {
-                link.close("host cannot share its screen");
-                return Err(NetError::Io(why));
+        // 先握手，读到控制端这次要什么再决定：只要终端或文件时不打开屏幕和键鼠（不采集、不编码）；
+        // 要画面但没有权限就不提供远程：拒绝这次连接并停止被控。
+        let opts = HostOptions {
+            record: crate::diag_record::setup(&args.data_dir),
+            trusted: args.trusted.clone(),
+            permissions: args.permissions,
+            limiter: Arc::clone(&limiter),
+            ..HostOptions::new(
+                session(&identity, &policy, args.auth.clone()),
+                args.fps,
+                recv_root.clone(),
+            )
+        };
+        let open = |purpose: peerdesk_core::proto::Purpose| {
+            if purpose.picture() {
+                sources
+                    .open(Box::new(CountInput(Arc::clone(&inputs))))
+                    .map(Some)
+            } else {
+                Ok(None)
             }
         };
-        let result = host::serve(
-            link,
-            HostOptions {
-                record: crate::diag_record::setup(&args.data_dir),
-                trusted: args.trusted.clone(),
-                permissions: args.permissions,
-                limiter: Arc::clone(&limiter),
-                ..HostOptions::new(
-                    session(&identity, &policy, args.auth.clone()),
-                    args.fps,
-                    recv_root.clone(),
-                )
-            },
-            source,
-            sink,
-        )
-        .await;
+        let result = match host::admit(link, opts, open).await {
+            Ok(host::Admission::Accepted(accepted, Some((source, sink)))) => {
+                accepted.serve_picture(source, sink).await
+            }
+            Ok(host::Admission::Accepted(accepted, None)) => accepted.serve_quiet().await,
+            Ok(host::Admission::Refused(why)) => return Err(NetError::Io(why)),
+            Err(e) => Err(e),
+        };
         match result {
             Ok(report) => {
                 let _ = writeln!(

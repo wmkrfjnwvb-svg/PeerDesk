@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use peerdesk_core::frame::Picture;
-use peerdesk_core::proto::PeerOs;
+use peerdesk_core::proto::{PeerOs, Purpose};
 
 use super::assistant::{os_label, Shortcut};
 use super::theme::{font, icon, icon_button, pill, space, ControlSize, Palette, Signal};
@@ -43,6 +43,8 @@ pub struct Outcome {
 
 /// 一个观看窗口。
 pub struct Viewer {
+    /// 这个会话的用途：不含画面（只开终端、文件）时没有观看窗口，只有终端、文件窗口在用它的连接。
+    purpose: Purpose,
     /// 显示区域大小的防抖（见 [`super::viewsize`]）。
     sizer: super::viewsize::ViewSizer,
     id: ViewportId,
@@ -159,9 +161,10 @@ impl DisplayLog {
 }
 
 impl Viewer {
-    /// 为一个刚开始的会话建窗口。
-    pub fn new(serial: u64, title: String, handle: ViewHandle) -> Self {
+    /// 为一个刚开始的、用途是 `purpose` 的会话建窗口。用途不含画面时不开观看窗口（见 [`Viewer::show`]）。
+    pub fn with_purpose(serial: u64, title: String, handle: ViewHandle, purpose: Purpose) -> Self {
         Self {
+            purpose,
             sizer: super::viewsize::ViewSizer::default(),
             id: ViewportId::from_hash_of(("peerdesk-viewer", serial)),
             title,
@@ -192,6 +195,18 @@ impl Viewer {
         }
     }
 
+    /// 会话的用途。
+    #[must_use]
+    pub const fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+
+    /// 没有画面（只开终端、文件）：没有观看窗口。
+    #[must_use]
+    pub const fn is_quiet(&self) -> bool {
+        !self.purpose.picture()
+    }
+
     /// 结束会话（窗口随后关闭）。
     pub fn stop(&mut self) {
         if let Some(event) = self.input.release_all() {
@@ -218,8 +233,12 @@ impl Viewer {
         self.handle.files_link()
     }
 
-    /// 画这个窗口。
+    /// 画这个窗口。不要画面的会话没有窗口：只收事件、更新状态，连接进度和失败原因由用到它的
+    /// 终端、文件管理窗口自己显示。
     pub fn show(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
+        if self.is_quiet() {
+            return self.pump(s);
+        }
         let builder = ViewportBuilder::default()
             .with_title(&self.title)
             .with_inner_size([1296.0, 780.0])
@@ -227,7 +246,8 @@ impl Viewer {
         ctx.show_viewport_immediate(self.id, builder, |ctx, _class| self.ui(ctx, s))
     }
 
-    fn ui(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
+    /// 收会话线程的事件，更新状态。
+    fn pump(&mut self, s: &'static Strings) -> Outcome {
         let mut outcome = Outcome {
             open: true,
             connected: false,
@@ -260,6 +280,11 @@ impl Viewer {
             outcome.connected |= matches!(self.phase, ViewPhase::Connected { .. });
             outcome.peer = (self.peer_os, self.peer_name.clone());
         }
+        outcome
+    }
+
+    fn ui(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
+        let mut outcome = self.pump(s);
         // 只有新画面到了才上传纹理。
         if let Some(picture) = self.handle.frames().take() {
             let started = Instant::now();
