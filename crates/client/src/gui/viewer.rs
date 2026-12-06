@@ -621,8 +621,6 @@ impl Viewer {
                 frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        // 快捷键、电源两个菜单按钮只有图标，内边距收小，整条才放得进最宽 760
-                        ui.spacing_mut().button_padding.x = 5.0;
                         // 拖动把手：按住拖整个助手（收起时也能拖）
                         let grip = ui
                             .add(
@@ -667,6 +665,7 @@ impl Viewer {
                             )
                             .on_hover_text(&name);
                         });
+                        ui.add_space(space::S4);
                         // 连接状态
                         let mut net_hint: Option<String> = None;
                         let (state, color) = match &self.phase {
@@ -706,7 +705,16 @@ impl Viewer {
                                 },
                             ),
                         };
-                        let shown = pill_within(ui, &p, &state, color, TOOLBAR_STATE_WIDTH);
+                        // 状态文字最宽 TOOLBAR_STATE_WIDTH；总宽放不下时先缩状态（设备名优先），全文在悬停提示里
+                        let room =
+                            TOOLBAR_MAX_WIDTH - 22.0 - ui.min_rect().width() - TOOLBAR_REST_WIDTH;
+                        let shown = pill_within(
+                            ui,
+                            &p,
+                            &state,
+                            color,
+                            (room - PILL_PADDING).clamp(40.0, TOOLBAR_STATE_WIDTH),
+                        );
                         if let Some(hint) = net_hint {
                             let _ = shown.on_hover_text(format!("{state}\n{hint}"));
                         } else if let ViewPhase::Ended { status, .. } = &self.phase {
@@ -717,35 +725,34 @@ impl Viewer {
                         }
                         ui.separator();
                         // 快捷键菜单（按被控端系统选键）
-                        ui.add_enabled_ui(live, |ui| {
-                            ui.menu_button(RichText::new(icon::KEYBOARD), |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}：{}",
-                                        s.remote_os,
-                                        os_label(self.peer_os, s)
-                                    ))
-                                    .size(font::CAPTION)
-                                    .color(p.muted),
+                        let keys = toolbar_menu(ui, &p, icon::KEYBOARD, s.shortcuts, live);
+                        let _ = egui::Popup::menu(&keys).show(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}：{}",
+                                    s.remote_os,
+                                    os_label(self.peer_os, s)
+                                ))
+                                .size(font::CAPTION)
+                                .color(p.muted),
+                            );
+                            ui.separator();
+                            // 只列对方系统有的快捷键，用对方系统的叫法，右边写组合键
+                            for sc in Shortcut::available(self.peer_os) {
+                                let events = sc.events(self.peer_os);
+                                let combo = sc.combo(self.peer_os).unwrap_or_default();
+                                let item = ui.add(
+                                    egui::Button::new(sc.label_on(self.peer_os, s))
+                                        .shortcut_text(combo)
+                                        .frame(false),
                                 );
-                                ui.separator();
-                                // 只列对方系统有的快捷键，用对方系统的叫法，右边写组合键
-                                for sc in Shortcut::available(self.peer_os) {
-                                    let events = sc.events(self.peer_os);
-                                    let combo = sc.combo(self.peer_os).unwrap_or_default();
-                                    let item = ui.add(
-                                        egui::Button::new(sc.label_on(self.peer_os, s))
-                                            .shortcut_text(combo)
-                                            .frame(false),
-                                    );
-                                    if item.clicked() {
-                                        for event in events {
-                                            let _ = self.handle.send(event);
-                                        }
-                                        ui.close();
+                                if item.clicked() {
+                                    for event in events {
+                                        let _ = self.handle.send(event);
                                     }
+                                    ui.close();
                                 }
-                            });
+                            }
                         });
                         // 电源：重启、关闭对方电脑（对方版本支持才能点；只在连着时）
                         let power_ok = self
@@ -753,21 +760,28 @@ impl Viewer {
                             .files_link()
                             .is_some_and(|l| l.peer_caps().has(peerdesk_core::proto::Caps::POWER));
                         let idle = self.power.can_ask();
-                        let menu = ui.add_enabled_ui(live && power_ok && idle, |ui| {
-                            ui.menu_button(RichText::new(icon::ARROWS_CLOCKWISE), |ui| {
-                                if ui.button(s.power_restart).clicked() {
-                                    self.power.ask(PowerAction::Restart);
-                                    ui.close();
-                                }
-                                if ui.button(s.power_shutdown).clicked() {
-                                    self.power.ask(PowerAction::Shutdown);
-                                    ui.close();
-                                }
-                            });
+                        let tip = if live && !power_ok {
+                            s.power_unsupported
+                        } else {
+                            s.power_menu
+                        };
+                        let power = toolbar_menu(
+                            ui,
+                            &p,
+                            icon::ARROWS_CLOCKWISE,
+                            tip,
+                            live && power_ok && idle,
+                        );
+                        let _ = egui::Popup::menu(&power).show(|ui| {
+                            if ui.button(s.power_restart).clicked() {
+                                self.power.ask(PowerAction::Restart);
+                                ui.close();
+                            }
+                            if ui.button(s.power_shutdown).clicked() {
+                                self.power.ask(PowerAction::Shutdown);
+                                ui.close();
+                            }
                         });
-                        if live && !power_ok {
-                            let _ = menu.response.on_hover_text(s.power_unsupported);
-                        }
                         ui.separator();
                         // 声音：默认关
                         let sound = self.handle.sound();
@@ -1178,10 +1192,14 @@ impl Viewer {
 /// 悬浮工具条的最大宽度（居中的紧凑条）。
 const TOOLBAR_MAX_WIDTH: f32 = 760.0;
 /// 工具条上设备名、状态文字最宽多少，超出截断（全文在悬停提示里）。
-const TOOLBAR_NAME_WIDTH: f32 = 80.0;
+const TOOLBAR_NAME_WIDTH: f32 = 140.0;
 const TOOLBAR_STATE_WIDTH: f32 = 100.0;
+/// 状态标签后面那些控件（菜单、图标按钮、断开、收起、分隔线）占的宽度，用来算状态还能占多少。
+const TOOLBAR_REST_WIDTH: f32 = 430.0;
+/// 状态标签文字两边的圆点和内边距。
+const PILL_PADDING: f32 = 40.0;
 /// 画面中间“出错了”那块的最大宽度。
-const ENDED_WIDTH: f32 = 480.0;
+const ENDED_WIDTH: f32 = 560.0;
 
 /// 结束时的完整说明：原因、办法、核心的原文（悬停提示和“复制详情”用）。
 fn ended_report(status: &super::state::Status, s: &Strings) -> String {
@@ -1195,6 +1213,26 @@ fn ended_report(status: &super::state::Status, s: &Strings) -> String {
 
 fn text_color(glyph: &str, size: f32, color: Color32) -> RichText {
     RichText::new(glyph).size(size).color(color)
+}
+
+/// 点开是菜单的图标按钮：尺寸、样式和别的图标按钮一样，右下角多一个小下拉角标。
+fn toolbar_menu(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    glyph: &str,
+    tip: &str,
+    enabled: bool,
+) -> egui::Response {
+    let response = toolbar_toggle(ui, p, glyph, tip, false, enabled);
+    let color = if enabled { p.muted } else { p.disabled };
+    ui.painter().text(
+        response.rect.right_bottom() - vec2(6.0, 6.0),
+        Align2::CENTER_CENTER,
+        icon::CARET_DOWN,
+        FontId::proportional(8.0),
+        color,
+    );
+    response
 }
 
 fn toolbar_toggle(
@@ -1211,6 +1249,11 @@ fn toolbar_toggle(
         .fill(fill)
         .stroke(egui::Stroke::NONE)
         .corner_radius(8)
-        .min_size(vec2(32.0, 28.0));
-    ui.add_enabled(enabled, button).on_hover_text(tip)
+        .min_size(vec2(30.0, 28.0));
+    // 图标按钮的内边距收小：宽度由 min_size 定（30），一排图标不会被默认内边距撑宽
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(4.0, 4.0);
+        ui.add_enabled(enabled, button).on_hover_text(tip)
+    })
+    .inner
 }
