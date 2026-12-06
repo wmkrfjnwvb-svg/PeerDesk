@@ -371,8 +371,12 @@ pub struct Options {
 pub struct Shown {
     /// 终端区域有键盘焦点。
     pub focused: bool,
-    /// 复制了选中的文字。
-    pub copied: bool,
+    /// 用户要复制的选中文字（Cmd+C / Ctrl+Shift+C）。这里只记下，由窗口通过 [`super::clip`] 写系统剪贴板：
+    /// 以前走 egui 的 `copy_text`（帧末由 egui-winit 另开一个剪贴板句柄写），粘贴却读另一条路，两条路各管各的。
+    pub copy: Option<String>,
+    /// 键盘粘贴（Cmd+V / Ctrl+Shift+V）：egui 在按键那一刻读到的剪贴板文字。只当兜底，
+    /// 窗口先按 [`super::clip::paste`] 现读系统剪贴板。
+    pub paste: Option<String>,
     /// 还要接着重画（有没解析完的字节、在防抖、在闪烁……）。
     pub busy: bool,
     /// 终端区域的响应（窗口用它挂右键菜单）。
@@ -597,8 +601,7 @@ fn handle_input(
             Event::Copy if focused => {
                 if opts.mac_shortcuts || frame_mods.shift {
                     if let Some(text) = view.selection_text() {
-                        ui.ctx().copy_text(text);
-                        shown.copied = true;
+                        shown.copy = Some(text);
                     }
                 } else {
                     view.key(Key::C, ctrl());
@@ -611,7 +614,7 @@ fn handle_input(
             }
             Event::Paste(text) if focused => {
                 if opts.mac_shortcuts || frame_mods.shift {
-                    view.paste(&text);
+                    shown.paste = Some(text);
                 } else {
                     view.key(Key::V, ctrl());
                 }

@@ -324,13 +324,11 @@ fn keyboard_text_and_shortcuts() {
         ctrl_shift,
         false,
     );
-    assert!(shown.copied);
-    assert!(out
-        .platform_output
-        .commands
-        .iter()
-        .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "hello")));
-    assert_eq!(h.rec.take(), b"clip");
+    // 复制和粘贴只记成请求，由窗口走同一个系统剪贴板；不再用 egui 的 copy_text（它写的是另一个句柄）
+    assert_eq!(shown.copy.as_deref(), Some("hello"));
+    assert_eq!(shown.paste.as_deref(), Some("clip"));
+    assert!(out.platform_output.commands.is_empty());
+    assert!(h.rec.take().is_empty());
     // macOS：Cmd+C/V 是复制粘贴
     h.mac = true;
     let (shown, _) = h.frame(
@@ -338,8 +336,9 @@ fn keyboard_text_and_shortcuts() {
         none,
         false,
     );
-    assert!(shown.copied);
-    assert_eq!(h.rec.take(), b"p");
+    assert_eq!(shown.copy.as_deref(), Some("hello"));
+    assert_eq!(shown.paste.as_deref(), Some("p"));
+    assert!(h.rec.take().is_empty());
 }
 
 #[test]

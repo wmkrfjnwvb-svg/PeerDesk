@@ -901,6 +901,45 @@ pub fn secondary_button(
     )
 }
 
+/// 已经打开了的功能的按钮（设备行上的“远程控制”“终端”“文件”，对应的窗口开着）：
+/// 绿色浅底、绿边、绿字，前面一个对勾。绿色在这套界面里就是“已连上”，和状态点同一个意思；
+/// 大小、字号、内边距和 `secondary_button` 一样，点它是把那个窗口切到前台，不是再开一个。
+pub fn open_button(ui: &mut Ui, p: &Palette, label: &str, size: ControlSize) -> Response {
+    let label = format!("{}  {label}", icon::CHECK);
+    let button = egui::Button::new(text(&label, size.font(), Weight::Medium).color(p.direct.text))
+        .fill(p.direct.soft)
+        .stroke(Stroke::new(size::LINE, p.direct.solid))
+        .corner_radius(radius::CONTROL);
+    add_button(
+        ui,
+        button,
+        Vec2::new(0.0, size.height()),
+        size.padding(),
+        true,
+    )
+}
+
+/// 只有图标的“已打开”按钮（窄的行里）：样子和 [`open_button`] 一样，右上角多一个绿点，
+/// 没有文字时靠它和图标颜色看出已打开；`tip` 是说明，也是读屏软件念的名字。
+pub fn open_icon_button(
+    ui: &mut Ui,
+    p: &Palette,
+    glyph: &str,
+    tip: &str,
+    size: ControlSize,
+) -> Response {
+    let button = egui::Button::new(text(glyph, font::ICON, Weight::Regular).color(p.direct.text))
+        .fill(p.direct.soft)
+        .stroke(Stroke::new(size::LINE, p.direct.solid))
+        .corner_radius(radius::CONTROL);
+    let response = add_button(ui, button, Vec2::splat(size.height()), 0.0, true);
+    let dot_at = response.rect.right_top() + Vec2::new(-space::S4, space::S4);
+    ui.painter()
+        .circle_filled(dot_at, size::DOT / 2.0, p.direct.solid);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tip));
+    response.on_hover_text(tip)
+}
+
 /// 危险操作按钮（结束会话、断开）：红底白字。
 pub fn danger_button(ui: &mut Ui, p: &Palette, label: &str, size: ControlSize) -> Response {
     let button = egui::Button::new(text(label, size.font(), Weight::Semibold).color(ON_DANGER))
@@ -1224,6 +1263,47 @@ mod tests {
                 one
             });
         }
+    }
+
+    #[test]
+    fn open_buttons_look_open_and_still_report_clicks() {
+        for dark in [false, true] {
+            frame(dark, |ui| {
+                let p = Palette::of(ui.ctx());
+                for size in [ControlSize::Large, ControlSize::Medium, ControlSize::Small] {
+                    let open = open_button(ui, &p, "终端", size);
+                    let normal = secondary_button(ui, &p, "终端", size, true);
+                    // 只比高度：前面多了一个对勾，宽度会大一点
+                    assert!((open.rect.height() - normal.rect.height()).abs() < 0.5);
+                    assert!(open.rect.width() > normal.rect.width());
+                    let icon_open = open_icon_button(ui, &p, icon::FOLDER, "已打开", size);
+                    let icon_normal = icon_button(ui, &p, icon::FOLDER, "文件", size);
+                    assert_eq!(icon_open.rect.size(), icon_normal.rect.size());
+                }
+            });
+        }
+        let mut rect = None;
+        let _ = frames(vec![vec![]], |ui| {
+            let p = Palette::of(ui.ctx());
+            rect = Some(open_button(ui, &p, "终端", ControlSize::Small).rect);
+        });
+        let target = rect.map(|r| r.center()).unwrap();
+        let clicks = frames(vec![vec![], click_at(target), vec![]], |ui| {
+            let p = Palette::of(ui.ctx());
+            open_button(ui, &p, "终端", ControlSize::Small).clicked()
+        });
+        assert_eq!(clicks.iter().filter(|c| **c).count(), 1);
+        let mut rect = None;
+        let _ = frames(vec![vec![]], |ui| {
+            let p = Palette::of(ui.ctx());
+            rect = Some(open_icon_button(ui, &p, icon::FOLDER, "已打开", ControlSize::Small).rect);
+        });
+        let target = rect.map(|r| r.center()).unwrap();
+        let clicks = frames(vec![vec![], click_at(target), vec![]], |ui| {
+            let p = Palette::of(ui.ctx());
+            open_icon_button(ui, &p, icon::FOLDER, "已打开", ControlSize::Small).clicked()
+        });
+        assert_eq!(clicks.iter().filter(|c| **c).count(), 1);
     }
 
     #[test]

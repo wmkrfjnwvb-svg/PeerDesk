@@ -10,6 +10,7 @@
 
 pub mod boxdraw;
 pub mod cells;
+pub mod clip;
 pub mod colors;
 pub mod connect;
 pub mod feed;
