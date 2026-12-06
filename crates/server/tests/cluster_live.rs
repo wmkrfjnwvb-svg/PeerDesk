@@ -24,6 +24,17 @@ fn free_udp_port() -> u16 {
         .port()
 }
 
+/// 先挑端口再绑定：挑完到绑上之间，并行跑的别的测试可能抢走其中一个
+/// （Windows 和 Linux 的 CI 上都出现过“端口已被占用”），抢了就换一组再试。
+fn with_free_ports<const N: usize, T>(start: impl Fn([u16; N]) -> Option<T>) -> ([u16; N], T) {
+    (0..5)
+        .find_map(|_| {
+            let ports = std::array::from_fn(|_| free_udp_port());
+            start(ports).map(|started| (ports, started))
+        })
+        .unwrap()
+}
+
 fn config(id: u64, region: &str, port: u16, peers: &[u16]) -> ServerConfig {
     let peers: Vec<String> = peers.iter().map(|p| format!("\"127.0.0.1:{p}\"")).collect();
     ServerConfig::from_toml(&format!(
@@ -57,17 +68,13 @@ fn get(addr: SocketAddr, path: &str) -> String {
 
 #[test]
 fn three_nodes_interconnect_route_by_region_and_survive_a_crash() {
-    // 先挑端口再绑定：中间别的测试可能抢走其中一个（Windows 上并行跑测试时出现过），抢了就换一组再试。
-    let (ports, n1, n2, n3) = (0..5)
-        .find_map(|_| {
-            let ports = [free_udp_port(), free_udp_port(), free_udp_port()];
-            // 节点 2、3 只配置了节点 1 作为种子。
-            let n1 = Node::start(&config(1, "us", ports[0], &[]), FAST).ok()?;
-            let n2 = Node::start(&config(2, "us", ports[1], &[ports[0]]), FAST).ok()?;
-            let n3 = Node::start(&config(3, "eu", ports[2], &[ports[0]]), FAST).ok()?;
-            Some((ports, n1, n2, n3))
-        })
-        .unwrap();
+    let (ports, (n1, n2, n3)) = with_free_ports(|ports: [u16; 3]| {
+        // 节点 2、3 只配置了节点 1 作为种子。
+        let n1 = Node::start(&config(1, "us", ports[0], &[]), FAST).ok()?;
+        let n2 = Node::start(&config(2, "us", ports[1], &[ports[0]]), FAST).ok()?;
+        let n3 = Node::start(&config(3, "eu", ports[2], &[ports[0]]), FAST).ok()?;
+        Some((n1, n2, n3))
+    });
     assert_eq!(n1.cluster_addr().port(), ports[0]);
 
     wait_for("三个节点互相发现", || {
@@ -119,7 +126,7 @@ fn three_nodes_interconnect_route_by_region_and_survive_a_crash() {
 
 #[test]
 fn http_rejects_malformed_and_oversized_requests() {
-    let node = Node::start(&config(9, "us", free_udp_port(), &[]), FAST).unwrap();
+    let (_, node) = with_free_ports(|[port]| Node::start(&config(9, "us", port, &[]), FAST).ok());
     let addr = node.http_addr();
     assert!(http(addr, "nonsense\r\n\r\n").starts_with("HTTP/1.1 400"));
     assert!(http(addr, "POST / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
@@ -188,21 +195,15 @@ fn secured(id: u64, port: u16, peers: &[u16], secret: Option<&str>) -> ServerCon
 #[test]
 fn only_nodes_with_the_shared_secret_can_join() {
     const SECRET: &str = "a-long-shared-secret";
-    let ports = [
-        free_udp_port(),
-        free_udp_port(),
-        free_udp_port(),
-        free_udp_port(),
-    ];
-    let n1 = Node::start(&secured(1, ports[0], &[], Some(SECRET)), FAST).unwrap();
-    let n2 = Node::start(&secured(2, ports[1], &[ports[0]], Some(SECRET)), FAST).unwrap();
-    // 密钥不对的节点，和完全不带认证的节点
-    let wrong = Node::start(
-        &secured(3, ports[2], &[ports[0]], Some("a-different-secret!")),
-        FAST,
-    )
-    .unwrap();
-    let plain = Node::start(&secured(4, ports[3], &[ports[0]], None), FAST).unwrap();
+    let (_, (n1, n2, wrong, plain)) = with_free_ports(|ports: [u16; 4]| {
+        let n1 = Node::start(&secured(1, ports[0], &[], Some(SECRET)), FAST).ok()?;
+        let n2 = Node::start(&secured(2, ports[1], &[ports[0]], Some(SECRET)), FAST).ok()?;
+        // 密钥不对的节点，和完全不带认证的节点
+        let wrong_secret = Some("a-different-secret!");
+        let wrong = Node::start(&secured(3, ports[2], &[ports[0]], wrong_secret), FAST).ok()?;
+        let plain = Node::start(&secured(4, ports[3], &[ports[0]], None), FAST).ok()?;
+        Some((n1, n2, wrong, plain))
+    });
 
     wait_for("两个有密钥的节点互相发现", || {
         n1.alive_count() == 2 && n2.alive_count() == 2
