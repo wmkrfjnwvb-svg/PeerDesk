@@ -88,6 +88,8 @@ host 的选项：
   --open                  不要密码，任何人都能连（只应在受信任的内网使用）
   --no-input              只允许观看，不接受键鼠输入
   --no-files              不接受文件
+  --terminal              允许控制端使用终端（在本机起 shell；默认不允许）
+  同一个控制端的画面、终端、文件三条连接同时服务；别的控制端排队，等它的连接全断了再服务。
   密码通过环境变量 PEERDESK_PASSWORD 设置（至少 8 个字符）。
   密码、--trust、--open 至少要有一个。
 
@@ -100,10 +102,16 @@ connect 的选项：
   --relay-only            只走中继
   --direct-only           只走直连，不用中继
   --data-dir <目录>       保存设备身份的目录
-  --seconds <N>           会话时长（默认 5 秒）
+  --seconds <N>           会话时长（默认 5 秒；--get 默认到下载完）
   --send <路径>           上传一个文件或目录
   --snapshot <文件.bmp>   会话结束时把看到的画面存成图片
   --type-line <文字>      看到第一帧后把指针移到画面中央，输入这行字并回车（测试输入链路用）
+  --type-every <毫秒>     看到第一帧后把指针移到画面中央，每隔这么久打一个字母，每 40 个回车一次，
+                          报告操作到画面的中位、p95、最大（量输入延迟用）
+  --get <被控端路径>      不要画面，只开文件连接，把这个文件或文件夹下载下来；每秒报告进度
+  --into <目录>           --get 下载到哪里（默认当前目录）
+  --terminal-echo <毫秒>  不要画面，只开终端连接，每隔这么久打一个字母，报告回显的中位、p95、最大
+                          （被控端要用 --terminal 允许终端）
   被控端需要密码时，通过环境变量 PEERDESK_PASSWORD 提供。
 
 加密套件由配置决定；host 和 connect 目前使用推荐预设。
@@ -339,6 +347,10 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
         }
     }
 }
+
+/// 进程里只有一份被控端终端（`peerdesk_net::term::install`）：装它的测试排队，免得并行时互相换掉。
+#[cfg(test)]
+pub(crate) static TERM_INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {

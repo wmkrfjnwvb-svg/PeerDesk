@@ -268,6 +268,20 @@ pub struct ControllerReport {
     pub first_frame: Option<Duration>,
     /// 显示第一幅画面之后，相邻两次画面更新最长隔了多久（停下时画面不变也算在内，看卡顿要结合场景）。
     pub max_gap: Duration,
+    /// 整个会话里每次操作到画面的时间（微秒，新算法，见 `peerdesk_core::reaction`），最多记
+    /// [`MAX_REACTIONS`] 次；对方不随帧带输入序号（老版本）时为空。命令行和测量脚本拿它算百分位。
+    pub reactions_us: Vec<u64>,
+    /// 等了 `REACTION_LIMIT_US` 还没有带上它的画面的操作数（多半是操作没有改变画面，或者画面卡住了）。
+    pub reactions_unanswered: u32,
+}
+
+/// 报告里最多记多少次操作到画面：每次 8 字节，每秒十次的话够记将近三个小时，再长的会话后面的不记。
+pub const MAX_REACTIONS: usize = 100_000;
+
+/// 把这一秒的操作到画面记进整个会话的样本（最多 [`MAX_REACTIONS`] 次）。
+fn keep_reactions(all: &mut Vec<u64>, window: &[u64]) {
+    let room = MAX_REACTIONS.saturating_sub(all.len());
+    all.extend(window.iter().take(room));
 }
 
 /// 解码线程交回的结果：帧号、画面、解码耗时（微秒）、收到这一帧第一个分片的时间。
@@ -495,6 +509,8 @@ pub async fn run(
     let session_start = link.now();
     let mut first_frame: Option<u64> = None;
     let mut max_gap_us = 0u64;
+    // 整个会话的操作到画面（每秒的窗口清零之前收进来）
+    let (mut all_reactions, mut all_unanswered) = (Vec::new(), 0u32);
     // 会话记录：握手完成、循环开始时打开（见 crate::view_record）。`failed` 是本端自己出的错，
     // `silent` 是对端太久没有任何数据（还没等到连接层报断开），一起决定结束原因。
     let mut journal = opts.record.as_ref().and_then(|setup| {
@@ -729,7 +745,10 @@ pub async fn run(
                 let gap = window.max_gap_us.max(now.since(last_shown));
                 let reassembly = media.reassembly();
                 let stats = media.stats();
-                window.reaction.add_unanswered(tracker.expire(now));
+                let unanswered = tracker.expire(now);
+                window.reaction.add_unanswered(unanswered);
+                all_unanswered = all_unanswered.saturating_add(unanswered);
+                keep_reactions(&mut all_reactions, window.reaction.totals());
                 // 对方随帧发输入序号时用新算法；老版本的对方只能用旧算法，日志里写明
                 let (reactions, reaction_label) = if stamped {
                     (window.reaction.totals(), "操作到画面")
@@ -868,6 +887,8 @@ pub async fn run(
         t.abort();
     }
     frame_log.flush();
+    // 最后不足一秒的窗口
+    keep_reactions(&mut all_reactions, window.reaction.totals());
     // 会话记录收尾：最后不足一秒的汇总和结束记录；不等记录线程写完（它自己收尾、改名、清理）
     if let Some(j) = journal.take() {
         let reason = end_reason(
@@ -929,6 +950,8 @@ pub async fn run(
         trace: tracer.dump(),
         first_frame: first_frame.map(Duration::from_micros),
         max_gap: Duration::from_micros(max_gap_us),
+        reactions_us: all_reactions,
+        reactions_unanswered: all_unanswered,
     })
 }
 
@@ -1079,6 +1102,16 @@ pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, Ne
 #[cfg(test)]
 mod tests {
     use super::reaction_summary;
+
+    #[test]
+    fn the_session_keeps_at_most_max_reactions_samples() {
+        let mut all = vec![1; super::MAX_REACTIONS - 1];
+        super::keep_reactions(&mut all, &[2, 3]);
+        assert_eq!(all.len(), super::MAX_REACTIONS);
+        assert_eq!(all.last(), Some(&2), "装满为止，后面的不记");
+        super::keep_reactions(&mut all, &[4]);
+        assert_eq!(all.len(), super::MAX_REACTIONS);
+    }
 
     #[test]
     fn reaction_summary_is_median_and_max_in_ms() {

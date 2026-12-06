@@ -63,6 +63,9 @@ mod tests {
 
     #[test]
     fn the_switch_is_off_by_default_and_remembered() {
+        let _one = crate::TERM_INSTALL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = TempDir(
             std::env::temp_dir().join(format!("peerdesk-term-host-{}", std::process::id())),
         );
