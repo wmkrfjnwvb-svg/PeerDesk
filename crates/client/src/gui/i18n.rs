@@ -61,6 +61,74 @@ pub fn save_lang(dir: &std::path::Path, lang: Lang) -> std::io::Result<()> {
     std::fs::write(dir.join(LANG_FILE), lang.code())
 }
 
+/// 记住用户的语言选择；`None` 是“跟随系统”：删掉保存的选择（本来就没有也不算出错）。
+pub fn save_lang_choice(dir: &std::path::Path, choice: Option<Lang>) -> std::io::Result<()> {
+    match choice {
+        Some(lang) => save_lang(dir, lang),
+        None => std::fs::remove_file(dir.join(LANG_FILE)).or_else(|e| {
+            (e.kind() == std::io::ErrorKind::NotFound)
+                .then_some(())
+                .ok_or(e)
+        }),
+    }
+}
+
+/// 语言菜单里的选项：跟随系统（没有保存的选择）、简体中文、English。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LangChoice {
+    /// 跟随系统。
+    Auto,
+    /// 简体中文。
+    Zh,
+    /// English。
+    En,
+}
+
+impl LangChoice {
+    /// 全部选项，按菜单顺序。
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Zh, Self::En];
+
+    /// 用户保存的选择（没有就是跟随系统）。
+    #[must_use]
+    pub const fn of(saved: Option<Lang>) -> Self {
+        match saved {
+            None => Self::Auto,
+            Some(Lang::Zh) => Self::Zh,
+            Some(Lang::En) => Self::En,
+        }
+    }
+
+    /// 要保存的选择：跟随系统是 `None`。
+    #[must_use]
+    pub const fn lang(self) -> Option<Lang> {
+        match self {
+            Self::Auto => None,
+            Self::Zh => Some(Lang::Zh),
+            Self::En => Some(Lang::En),
+        }
+    }
+
+    /// 侧栏按钮上的短名：自动、中文、English。
+    #[must_use]
+    pub const fn short(self, s: &Strings) -> &'static str {
+        match self {
+            Self::Auto => s.lang_short_auto,
+            Self::Zh => s.lang_short_zh,
+            Self::En => s.lang_short_en,
+        }
+    }
+
+    /// 菜单里的全名：跟随系统、简体中文、English。
+    #[must_use]
+    pub const fn full(self, s: &Strings) -> &'static str {
+        match self {
+            Self::Auto => s.appearance_system,
+            Self::Zh => s.lang_menu_zh,
+            Self::En => s.lang_menu_en,
+        }
+    }
+}
+
 /// 实际使用的语言：`PEERDESK_LANG` 环境变量优先，其次用户选过的，最后跟随系统。
 #[must_use]
 pub fn effective_lang(dir: &std::path::Path) -> Lang {
@@ -422,6 +490,8 @@ pub struct Strings {
     pub password_input_hint: &'static str,
     /// “记住密码”勾选框。
     pub remember_password: &'static str,
+    /// 记住密码的悬停说明。
+    pub remember_password_tip: &'static str,
     /// 高级选项
     pub advanced: &'static str,
     /// 显示密码
@@ -450,6 +520,9 @@ pub struct Strings {
     /// 失败提示里的按钮：去服务器设置、复制详情；可展开的原文。
     pub server_settings: &'static str,
     pub copy_details: &'static str,
+    /// 远程画面工具条上的短状态（完整原因在悬停提示和画面中间）。
+    pub view_state_failed: &'static str,
+    pub view_state_ended: &'static str,
     pub details: &'static str,
     /// 网络
     pub section_network: &'static str,
@@ -749,6 +822,398 @@ pub struct Strings {
     pub power_notice_restart: &'static str,
     /// 被控端的提示。
     pub power_notice_shutdown: &'static str,
+    /// 侧栏：首页（启动默认页）。
+    pub nav_start: &'static str,
+    /// 侧栏：传输。
+    pub nav_transfers: &'static str,
+    /// 侧栏语言按钮上的短名：跟随系统。
+    pub lang_short_auto: &'static str,
+    /// 侧栏语言按钮上的短名：简体中文。
+    pub lang_short_zh: &'static str,
+    /// 侧栏语言按钮上的短名：English。
+    pub lang_short_en: &'static str,
+    /// 语言菜单里的全名。
+    pub lang_menu_zh: &'static str,
+    /// 语言菜单里的全名。
+    pub lang_menu_en: &'static str,
+    /// 侧栏底部品牌块第二行。
+    pub brand_site: &'static str,
+    /// 品牌块的提示。
+    pub open_website_tip: &'static str,
+    /// 页面右上角“更多”按钮的名字。
+    pub more_menu: &'static str,
+    /// 更多菜单：检查更新。
+    pub check_update: &'static str,
+    /// 检查更新中。
+    pub update_checking: &'static str,
+    /// 检查结果：已是最新。
+    pub update_latest: &'static str,
+    /// 检查结果：有新版本，点了打开下载页。
+    pub update_available: &'static str,
+    /// 检查失败。
+    pub update_failed: &'static str,
+    /// GitHub 返回 404：还没发布。
+    pub update_no_release: &'static str,
+    /// 没有 curl。
+    pub update_no_curl: &'static str,
+    /// 回复里找不到版本号。
+    pub update_bad_reply: &'static str,
+    /// 更多菜单：官网。
+    pub website: &'static str,
+    /// 首页标题。
+    pub home_title: &'static str,
+    /// 这台电脑卡片的说明。
+    pub home_this_hint: &'static str,
+    /// 密码说明。
+    pub home_password_note: &'static str,
+    /// 右卡标题。
+    pub home_connect_title: &'static str,
+    /// 输入框标签。
+    pub home_code_or_addr: &'static str,
+    /// 密码输入框占位。
+    pub home_password_hint: &'static str,
+    /// 主按钮。
+    pub remote_control: &'static str,
+    /// 列表标题。
+    pub recent_title: &'static str,
+    /// 数量。
+    pub recent_count: &'static str,
+    /// 筛选后的数量。
+    pub recent_count_of: &'static str,
+    /// 搜索框占位。
+    pub recent_search_hint: &'static str,
+    /// 搜索框的无障碍名称。
+    pub recent_search_label: &'static str,
+    /// 筛选。
+    pub recent_filter_all: &'static str,
+    /// 筛选。
+    pub recent_filter_online: &'static str,
+    /// 筛选：离线和状态未知。
+    pub recent_filter_offline: &'static str,
+    /// 清空历史。
+    pub recent_clear: &'static str,
+    /// 清空后的提示。
+    pub recent_cleared: &'static str,
+    /// 撤销。
+    pub undo: &'static str,
+    /// 行尾 × 的提示。
+    pub recent_remove_tip: &'static str,
+    /// 空状态标题。
+    pub recent_empty_title: &'static str,
+    /// 空状态说明。
+    pub recent_empty_body: &'static str,
+    /// 搜索无结果。
+    pub recent_no_match: &'static str,
+    /// 搜索无结果的按钮。
+    pub recent_clear_filters: &'static str,
+    /// 读失败。
+    pub recent_read_failed: &'static str,
+    /// 行右侧的时间。
+    pub recent_last: &'static str,
+    /// 状态未返回。
+    pub presence_checking: &'static str,
+    /// 离线行的主按钮。
+    pub view_reason: &'static str,
+    /// 第二行：地址类型。
+    pub kind_ip: &'static str,
+    /// 第二行：地址类型。
+    pub kind_code: &'static str,
+    /// 设备页标题。
+    pub devices_title: &'static str,
+    /// 传输页标题。
+    pub transfers_title: &'static str,
+    /// 侧栏徽标的无障碍名称。
+    pub transfers_count: &'static str,
+    /// 传输窗口和传输页的标题。
+    pub xfer_title: &'static str,
+    /// 粘贴文件时传输窗口的头部。
+    pub xfer_paste_head: &'static str,
+    /// 粘贴完成后的头部。
+    pub xfer_pasted_head: &'static str,
+    /// 第一次粘贴要先连文件通道。
+    pub xfer_connecting: &'static str,
+    /// 列表头部的合计。
+    pub xfer_summary: &'static str,
+    /// 一行任务右侧的速度和剩余时间。
+    pub xfer_speed_eta: &'static str,
+    /// 任务第二行：去哪里。
+    pub xfer_to: &'static str,
+    /// 单个取消的提示。
+    pub xfer_cancel: &'static str,
+    /// 头部按钮。
+    pub xfer_cancel_all: &'static str,
+    /// 全部取消的确认。
+    pub xfer_cancel_all_ask: &'static str,
+    /// 头部按钮。
+    pub xfer_clear_done: &'static str,
+    /// 连接断了。
+    pub xfer_waiting_link: &'static str,
+    /// 还没轮到。
+    pub xfer_queued: &'static str,
+    /// 任务完成。
+    pub xfer_done: &'static str,
+    /// 完成后的链接。
+    pub xfer_open_folder: &'static str,
+    /// 失败后的按钮。
+    pub xfer_retry: &'static str,
+    /// 任务被取消。
+    pub xfer_cancelled: &'static str,
+    /// 任务失败。
+    pub xfer_failed_why: &'static str,
+    /// 列表为空。
+    pub xfer_empty: &'static str,
+    /// 传输窗口的关闭按钮。
+    pub xfer_close: &'static str,
+    /// 设备页底部状态条：在线数。
+    pub devices_online_count: &'static str,
+    /// 设备页底部状态条：服务器没连上。
+    pub devices_status_unknown: &'static str,
+    /// 设置·网络：直连打不通时怎么办。
+    pub relay_title: &'static str,
+    /// 设置·网络：中继说明。
+    pub relay_hint: &'static str,
+    /// 打不通时：每次询问。
+    pub relay_ask: &'static str,
+    /// 打不通时：自动用中继。
+    pub relay_auto: &'static str,
+    /// 打不通时：不用中继。
+    pub relay_never: &'static str,
+    /// 设置·网络：说明选项还没接入网络层。
+    pub relay_pending: &'static str,
+    /// 设置·这台电脑：权限清单标题。
+    pub perm_check_title: &'static str,
+    /// 设置·这台电脑：权限清单的按钮。
+    pub perm_check_fix: &'static str,
+    /// 传输行：排到最前。
+    pub xfer_to_top: &'static str,
+    /// 传输行：往前挪一位。
+    pub xfer_move_up: &'static str,
+    /// 传输行：展开。
+    pub xfer_expand: &'static str,
+    /// 传输行：收起。
+    pub xfer_collapse: &'static str,
+    /// 传输详情：本机目录。
+    pub xfer_local_dir: &'static str,
+    /// 传输详情：对方目录。
+    pub xfer_remote_dir: &'static str,
+    /// 终端：后台线程没了。
+    pub term_thread_gone: &'static str,
+    /// 终端：连接不在了。
+    pub term_link_gone: &'static str,
+    /// 终端：线程起不来。
+    pub term_thread_fail: &'static str,
+    /// 连接已断开。
+    pub link_closed: &'static str,
+    /// 文件管理：对方版本太旧。
+    pub fm_old: &'static str,
+    /// 文件管理：没选中东西。
+    pub fm_none: &'static str,
+    /// 文件管理：没连上。
+    pub fm_offline: &'static str,
+    /// 文件管理：打开多项。
+    pub fm_open_one: &'static str,
+    /// 文件管理：打开对方的文件。
+    pub fm_open_remote_file: &'static str,
+    /// 文件管理：粘贴时没有复制过。
+    pub fm_paste_empty: &'static str,
+    /// 文件管理：同栏粘贴。
+    pub fm_paste_same: &'static str,
+    /// 文件管理：重命名多项。
+    pub fm_rename_one: &'static str,
+    /// macOS 的回收站名。
+    pub fm_trash_mac: &'static str,
+    /// Windows、Linux 的回收站名。
+    pub fm_trash_other: &'static str,
+    /// 菜单：打开。
+    pub fm_open: &'static str,
+    /// 菜单：上传。
+    pub fm_upload: &'static str,
+    /// 菜单：下载。
+    pub fm_download: &'static str,
+    /// 菜单：复制。
+    pub fm_copy: &'static str,
+    /// 菜单：粘贴。
+    pub fm_paste: &'static str,
+    /// 菜单：重命名。
+    pub fm_rename: &'static str,
+    /// 菜单：删除。
+    pub fm_delete_to: &'static str,
+    /// 菜单：新建文件夹。
+    pub fm_new_folder: &'static str,
+    /// 菜单：新建文件。
+    pub fm_new_file: &'static str,
+    /// 新建文件的默认名。
+    pub fm_new_file_txt: &'static str,
+    /// 菜单：刷新。
+    pub fm_refresh: &'static str,
+    /// 菜单：复制路径。
+    pub fm_copy_path: &'static str,
+    /// 菜单和窗口：属性。
+    pub fm_properties: &'static str,
+    /// 拖影、确认框里多项的写法。
+    pub fm_and_more: &'static str,
+    /// 拖放：放进自己里面。
+    pub fm_drop_into_self: &'static str,
+    /// 拖放：对方不支持移动。
+    pub fm_drop_old: &'static str,
+    /// 重命名：重名。
+    pub fm_name_exists: &'static str,
+    /// 删除确认：本机。
+    pub fm_whose_local: &'static str,
+    /// 删除确认：对方电脑。
+    pub fm_whose_remote: &'static str,
+    /// 删除确认标题。
+    pub fm_delete_q: &'static str,
+    /// 永久删除确认标题。
+    pub fm_delete_perm_q: &'static str,
+    /// 删除确认正文：本机。
+    pub fm_body_trash_local: &'static str,
+    /// 删除确认正文：对方。
+    pub fm_body_trash_remote: &'static str,
+    /// 永久删除确认正文。
+    pub fm_body_perm: &'static str,
+    /// 确认按钮：移到回收站。
+    pub fm_move_to: &'static str,
+    /// 确认按钮：永久删除。
+    pub fm_delete_forever: &'static str,
+    /// 属性：文件夹。
+    pub fm_p_folder: &'static str,
+    /// 属性：某种扩展名的文件。
+    pub fm_p_file_ext: &'static str,
+    /// 属性：文件。
+    pub fm_p_file: &'static str,
+    /// 属性：名称。
+    pub fm_p_name: &'static str,
+    /// 属性：位置。
+    pub fm_p_where: &'static str,
+    /// 属性：类型。
+    pub fm_p_kind: &'static str,
+    /// 属性：大小。
+    pub fm_p_size: &'static str,
+    /// 属性：大小的值。
+    pub fm_p_bytes: &'static str,
+    /// 属性：修改时间。
+    pub fm_p_modified: &'static str,
+    /// 属性：未知。
+    pub fm_p_unknown: &'static str,
+    /// 属性：时间带时区。
+    pub fm_p_utc: &'static str,
+    /// 属性：已选。
+    pub fm_p_selected: &'static str,
+    /// 属性：已选的值。
+    pub fm_p_selected_val: &'static str,
+    /// 属性：总大小。
+    pub fm_p_total: &'static str,
+    /// 属性：总大小的值。
+    pub fm_p_total_val: &'static str,
+    /// 读不了本机文件夹的办法。
+    pub fm_hint_denied_local: &'static str,
+    /// 读不了对方文件夹的办法。
+    pub fm_hint_denied_remote: &'static str,
+    /// 文件夹不存在的办法。
+    pub fm_hint_gone: &'static str,
+    /// 文件管理窗口标题。
+    pub fm_title: &'static str,
+    /// 文件管理顶栏：设备标签。
+    pub fm_peer_device: &'static str,
+    /// 文件管理顶栏：没有会话。
+    pub fm_no_session: &'static str,
+    /// 文件管理顶栏：提示先连设备。
+    pub fm_need_session: &'static str,
+    /// 文件管理顶栏：连不上。
+    pub fm_old_or_offline: &'static str,
+    /// 文件管理顶栏：对方不支持改动。
+    pub fm_old_ops: &'static str,
+    /// 栏标题：本机。
+    pub fm_local: &'static str,
+    /// 栏标题：对方。
+    pub fm_remote: &'static str,
+    /// 位置下拉。
+    pub fm_places: &'static str,
+    /// 按钮提示。
+    pub fm_up_tip: &'static str,
+    /// 按钮提示。
+    pub fm_refresh_tip: &'static str,
+    /// 按钮提示。
+    pub fm_upload_tip: &'static str,
+    /// 按钮提示。
+    pub fm_download_tip: &'static str,
+    /// 目录太大。
+    pub fm_too_many: &'static str,
+    /// 列：名称。
+    pub fm_col_name: &'static str,
+    /// 列：大小。
+    pub fm_col_size: &'static str,
+    /// 列：修改时间。
+    pub fm_col_modified: &'static str,
+    /// 列头提示。
+    pub fm_sort_tip: &'static str,
+    /// 目录加载中。
+    pub fm_loading: &'static str,
+    /// 空文件夹。
+    pub fm_empty_folder: &'static str,
+    /// 目录打不开。
+    pub fm_open_failed: &'static str,
+    /// 空状态。
+    pub fm_empty_big: &'static str,
+    /// 空状态：没连上。
+    pub fm_not_connected_big: &'static str,
+    /// 空状态：没有内容。
+    pub fm_nothing: &'static str,
+    /// 删除确认：列表后的总数。
+    pub fm_more_items: &'static str,
+    /// 删除确认：升级到永久删除。
+    pub fm_delete_perm_btn: &'static str,
+    /// 提示。
+    pub fm_delete_perm_tip: &'static str,
+    /// 错误：没连上。
+    pub fm_not_connected_retry: &'static str,
+    /// 错误：没回答。
+    pub fm_no_answer: &'static str,
+    /// 错误：答复不对。
+    pub fm_reply_odd: &'static str,
+    /// 提示。
+    pub fm_open_remote_hint: &'static str,
+    /// 错误：打不开本机的东西。
+    pub fm_cant_open: &'static str,
+    /// 远程画面工具条：文件管理。
+    pub fm_toolbar_files: &'static str,
+    /// 文件通道连接失败。
+    pub xfer_why_ended: &'static str,
+    /// 对方不支持。
+    pub xfer_why_old: &'static str,
+    /// 连接超时。
+    pub xfer_why_timeout: &'static str,
+    /// 取不到对方目录。
+    pub xfer_why_places: &'static str,
+    /// 没有位置。
+    pub xfer_why_empty: &'static str,
+    /// 粘贴窗口里的说明。
+    pub xfer_big_note: &'static str,
+    /// 关窗口时的提示标题。
+    pub close_xfer_title: &'static str,
+    /// 关窗口时的提示正文。
+    pub close_xfer_body: &'static str,
+    /// 默认按钮。
+    pub close_xfer_keep: &'static str,
+    /// 危险按钮。
+    pub close_xfer_stop: &'static str,
+    /// 回到窗口。
+    pub close_xfer_back: &'static str,
+    /// 一个任务有多个条目时的名字。
+    pub xfer_and_more: &'static str,
+    /// 粘贴失败时的头部（原因在下面的提示条里）。
+    pub xfer_failed_head: &'static str,
+    /// 下载任务第二行：从哪里来。
+    pub xfer_from: &'static str,
+    /// 设备的文件会话没有了。
+    pub xfer_session_gone: &'static str,
+    /// 全部取消确认里的“不取消”。
+    pub xfer_confirm_keep: &'static str,
+    /// 从最近连接里删掉一条之后的提示，{name} 是设备名。
+    pub recent_removed: &'static str,
+    /// 检查更新的线程没有给出结果就结束了。
+    pub update_aborted: &'static str,
 }
 
 /// 中文。
@@ -846,7 +1311,7 @@ pub const ZH: Strings = Strings {
     err_bad_addr: "地址的格式应当是 IP:端口，例如 192.168.1.20:4433",
     err_bad_pin: "指纹应当是 64 个十六进制字符（可以从对方界面上复制）",
     err_bad_server: "服务器地址的格式应当是 IP:端口",
-    err_need_target: "请填写对方的设备码或地址",
+    err_need_target: "请输入设备码或地址",
     device_code: "设备码",
     save: "保存",
     saved: "服务器设置已保存",
@@ -944,7 +1409,8 @@ pub const ZH: Strings = Strings {
     this_device_hint: "把设备码和密码告诉对方，对方就能连接本机",
     code_hint: "输入对方设备码或 IP 地址",
     password_input_hint: "连接密码",
-    remember_password: "记住密码（加密保存在本机）",
+    remember_password: "记住密码",
+    remember_password_tip: "加密保存在本机",
     advanced: "高级选项",
     show_password: "显示密码",
     hide_password: "隐藏密码",
@@ -960,6 +1426,8 @@ pub const ZH: Strings = Strings {
     use_official: "改回官方服务器",
     server_settings: "服务器设置",
     copy_details: "复制详情",
+    view_state_failed: "连接失败",
+    view_state_ended: "已断开",
     details: "详情",
     section_network: "网络",
     section_general: "通用",
@@ -1118,6 +1586,202 @@ pub const ZH: Strings = Strings {
     allow_power_hint: "默认打开：能完全控制这台电脑的人本来就能从开始菜单重启它。关掉后，对方的重启、关机请求会被拒绝并说明原因。只能看的连接始终不能重启、关机。",
     power_notice_restart: "对方（{who}）正在重启这台电脑，几秒后开始。",
     power_notice_shutdown: "对方（{who}）正在关闭这台电脑，几秒后开始。",
+    nav_start: "首页",
+    nav_transfers: "传输",
+    lang_short_auto: "自动",
+    lang_short_zh: "中文",
+    lang_short_en: "English",
+    lang_menu_zh: "简体中文",
+    lang_menu_en: "English",
+    brand_site: "{version} · 官网",
+    open_website_tip: "用浏览器打开 PeerDesk 官网",
+    more_menu: "更多",
+    check_update: "检查更新",
+    update_checking: "正在检查…",
+    update_latest: "已是最新版本 {version}",
+    update_available: "有新版本 {version} · 下载",
+    update_failed: "连不上更新服务器：{why}",
+    update_no_release: "项目还没有发布正式版本",
+    update_no_curl: "找不到系统自带的下载工具 curl",
+    update_bad_reply: "更新服务器的回复看不懂",
+    website: "官网",
+    home_title: "首页",
+    home_this_hint: "把设备码和密码告诉对方，对方就能连接这台电脑。",
+    home_password_note: "密码重启后不变，点刷新才换；换了以后旧密码马上失效，已经连着的会话不受影响。",
+    home_connect_title: "连接远程电脑",
+    home_code_or_addr: "设备码或地址",
+    home_password_hint: "信任这台电脑时可不填",
+    remote_control: "远程控制",
+    recent_title: "最近连接",
+    recent_count: "{n} 台",
+    recent_count_of: "{shown} / {total} 台",
+    recent_search_hint: "搜索名字、设备码、IP",
+    recent_search_label: "搜索最近连接",
+    recent_filter_all: "全部",
+    recent_filter_online: "在线",
+    recent_filter_offline: "不在线",
+    recent_clear: "清空",
+    recent_cleared: "已清空最近连接",
+    undo: "撤销",
+    recent_remove_tip: "从最近连接中删除（不会删除设备）",
+    recent_empty_title: "还没有连接记录",
+    recent_empty_body: "输入对方的设备码开始第一次连接",
+    recent_no_match: "没有符合条件的记录",
+    recent_clear_filters: "清除搜索和筛选",
+    recent_read_failed: "最近连接读取失败：{why}",
+    recent_last: "上次连接 {ago}",
+    presence_checking: "检查中",
+    view_reason: "查看原因",
+    kind_ip: "IP 地址",
+    kind_code: "设备码",
+    devices_title: "设备",
+    transfers_title: "传输",
+    transfers_count: "{n} 个进行中",
+    xfer_title: "传输",
+    xfer_paste_head: "正在把 {n} 个文件粘贴到 {name}",
+    xfer_pasted_head: "已把 {n} 个文件粘贴到 {name}",
+    xfer_connecting: "正在连接 {name} 的文件通道…",
+    xfer_summary: "{n} 个进行中 · {speed} · 剩余 {eta}",
+    xfer_speed_eta: "{speed} · 剩余 {eta}",
+    xfer_to: "→ {name}：{dir}",
+    xfer_cancel: "取消传输",
+    xfer_cancel_all: "全部取消",
+    xfer_cancel_all_ask: "取消全部 {n} 个传输吗？已经传完的文件会保留。",
+    xfer_clear_done: "清除已完成",
+    xfer_waiting_link: "等待连接恢复，将自动续传",
+    xfer_queued: "排队中",
+    xfer_done: "完成",
+    xfer_open_folder: "打开所在文件夹",
+    xfer_retry: "重试",
+    xfer_cancelled: "已取消",
+    xfer_failed_why: "失败：{why}",
+    xfer_empty: "没有传输任务。把文件拖进文件管理窗口，或在远程画面里粘贴文件。",
+    xfer_close: "关闭",
+    devices_online_count: "在线 {on}/{total}",
+    devices_status_unknown: "在线状态暂不可用",
+    relay_title: "打不通时",
+    relay_hint: "直连打不通时，流量会经过中继服务器：能连上，但延迟和速度可能变差。",
+    relay_ask: "每次询问",
+    relay_auto: "自动用中继",
+    relay_never: "不用中继",
+    relay_pending: "选择已保存；网络层接入前暂不起作用。",
+    perm_check_title: "权限检查",
+    perm_check_fix: "去授权",
+    xfer_to_top: "置顶",
+    xfer_move_up: "往前挪",
+    xfer_expand: "展开",
+    xfer_collapse: "收起",
+    xfer_local_dir: "本机：{dir}",
+    xfer_remote_dir: "对方：{dir}",
+    term_thread_gone: "后台连接线程结束了",
+    term_link_gone: "远程会话的连接不在了",
+    term_thread_fail: "后台连接线程起不来",
+    link_closed: "和对方的连接已经断开",
+    fm_old: "对方的版本太旧，不支持这个操作。升级对方的 PeerDesk 后可用",
+    fm_none: "先选中文件或文件夹",
+    fm_offline: "还没连上对方。等连接好再试",
+    fm_open_one: "一次只能打开一项",
+    fm_open_remote_file: "对方的文件不能直接打开：用“下载到本机”再打开",
+    fm_paste_empty: "先在另一栏选中文件，复制一下",
+    fm_paste_same: "同一栏里暂不支持复制。拖到文件夹上是移动；要复制到另一边，请到另一栏粘贴",
+    fm_rename_one: "一次只能重命名一项",
+    fm_trash_mac: "废纸篓",
+    fm_trash_other: "回收站",
+    fm_open: "打开",
+    fm_upload: "上传到对方",
+    fm_download: "下载到本机",
+    fm_copy: "复制",
+    fm_paste: "粘贴",
+    fm_rename: "重命名",
+    fm_delete_to: "删除（移到{trash}）",
+    fm_new_folder: "新建文件夹",
+    fm_new_file: "新建文件",
+    fm_new_file_txt: "新建文件.txt",
+    fm_refresh: "刷新",
+    fm_copy_path: "复制路径",
+    fm_properties: "属性",
+    fm_and_more: "{first} 等 {n} 项",
+    fm_drop_into_self: "不能把文件夹移到它自己里面",
+    fm_drop_old: "对方的版本太旧，不支持移动。升级对方的 PeerDesk 后可用",
+    fm_name_exists: "这里已经有叫 {name} 的项目，请换一个名字",
+    fm_whose_local: "本机",
+    fm_whose_remote: "对方电脑",
+    fm_delete_q: "删除 {names}？",
+    fm_delete_perm_q: "永久删除 {names}？",
+    fm_body_trash_local: "将移到本机的{trash}，需要时可以从{trash}里找回。",
+    fm_body_trash_remote: "将移到对方电脑的{trash}，需要时可以在对方电脑的{trash}里找回。",
+    fm_body_perm: "将直接从{whose}上永久删除，不经过{trash}，删除后找不回来。文件夹里的内容也会一起删除。",
+    fm_move_to: "移到{trash}",
+    fm_delete_forever: "永久删除",
+    fm_p_folder: "文件夹",
+    fm_p_file_ext: "{ext} 文件",
+    fm_p_file: "文件",
+    fm_p_name: "名称",
+    fm_p_where: "位置",
+    fm_p_kind: "类型",
+    fm_p_size: "大小",
+    fm_p_bytes: "{size}（{bytes} 字节）",
+    fm_p_modified: "修改时间",
+    fm_p_unknown: "未知",
+    fm_p_utc: "{when}（UTC）",
+    fm_p_selected: "已选",
+    fm_p_selected_val: "{n} 项（{folders} 个文件夹，{files} 个文件）",
+    fm_p_total: "文件总大小",
+    fm_p_total_val: "{size}（不含文件夹里的内容）",
+    fm_hint_denied_local: "没有权限读这个文件夹：换一个位置，或在系统设置里给 PeerDesk 开“完全磁盘访问”",
+    fm_hint_denied_remote: "对方的系统不让 PeerDesk 读这个文件夹：换一个位置，或让对方在系统设置里给 PeerDesk 授权",
+    fm_hint_gone: "这个位置没有了：点“上一级”，或从“位置”里重新选",
+    fm_title: "PeerDesk — 文件管理",
+    fm_peer_device: "对方设备",
+    fm_no_session: "（没有远程会话）",
+    fm_need_session: "先连上一台设备：文件管理走远程会话的连接",
+    fm_old_or_offline: "对方版本太旧（不支持文件管理）或还没连上",
+    fm_old_ops: "对方版本较旧：不能在对方删除、重命名、移动（升级对方后可用）",
+    fm_local: "本机",
+    fm_remote: "对方",
+    fm_places: "位置",
+    fm_up_tip: "上一级（Backspace）",
+    fm_refresh_tip: "刷新（F5）",
+    fm_upload_tip: "把选中的传到对方当前打开的文件夹",
+    fm_download_tip: "把选中的传到本机当前打开的文件夹",
+    fm_too_many: "文件太多，只显示了前 20000 项",
+    fm_col_name: "名称",
+    fm_col_size: "大小",
+    fm_col_modified: "修改时间",
+    fm_sort_tip: "点一下按这一列排序，再点一下反过来",
+    fm_loading: "加载中…",
+    fm_empty_folder: "（空文件夹）",
+    fm_open_failed: "打不开：{why}",
+    fm_empty_big: "这个文件夹是空的",
+    fm_not_connected_big: "还没连上对方",
+    fm_nothing: "没有内容",
+    fm_more_items: "……等共 {n} 项",
+    fm_delete_perm_btn: "永久删除…",
+    fm_delete_perm_tip: "不进回收站，删除后找不回来；还会再确认一次",
+    fm_not_connected_retry: "还没连上对方，等连接好再试",
+    fm_no_answer: "对方没有回答，连接可能断了",
+    fm_reply_odd: "对方的答复不对",
+    fm_open_remote_hint: "对方的文件不能直接打开：选中后点“下载到本机”",
+    fm_cant_open: "打不开 {path}：{why}",
+    fm_toolbar_files: "文件管理",
+    xfer_why_ended: "连不上 {name} 的文件通道：{why}",
+    xfer_why_old: "{name} 的 PeerDesk 版本太旧，不支持文件传输。请把对方升级到最新版后重试。",
+    xfer_why_timeout: "等了 {secs} 秒，还没连上 {name} 的文件通道。请确认对方在线、网络通畅后重新粘贴。",
+    xfer_why_places: "连上了，但取不到 {name} 上放文件的位置：{why}",
+    xfer_why_empty: "{name} 上没有可以放文件的文件夹（没有下载、主目录）。请在文件管理里选一个文件夹再传。",
+    xfer_big_note: "文件超过 20 MB，改用文件通道传输，不经过剪贴板。",
+    close_xfer_title: "还有 {n} 个文件正在传输",
+    close_xfer_body: "继续在后台传吗？关闭窗口后传输会在后台继续，可以在主窗口“传输”里看进度。",
+    close_xfer_keep: "继续在后台传",
+    close_xfer_stop: "结束传输并关闭",
+    close_xfer_back: "取消",
+    xfer_and_more: "{first} 等 {n} 项",
+    xfer_failed_head: "没能把 {n} 个文件粘贴到 {name}",
+    xfer_from: "← {name}：{dir}",
+    xfer_session_gone: "文件通道已经关闭",
+    xfer_confirm_keep: "保留",
+    recent_removed: "已从最近连接中删除 {name}",
+    update_aborted: "检查没有完成，请再试一次",
 };
 
 /// 英文。
@@ -1314,7 +1978,8 @@ pub const EN: Strings = Strings {
     this_device_hint: "Share this code and password so others can connect",
     code_hint: "Enter a device code or IP address",
     password_input_hint: "Password",
-    remember_password: "Remember password (encrypted on this computer)",
+    remember_password: "Remember password",
+    remember_password_tip: "Encrypted on this computer",
     advanced: "Advanced",
     show_password: "Show password",
     hide_password: "Hide password",
@@ -1330,6 +1995,8 @@ pub const EN: Strings = Strings {
     use_official: "Use the official server",
     server_settings: "Server settings",
     copy_details: "Copy details",
+    view_state_failed: "Connection failed",
+    view_state_ended: "Disconnected",
     details: "Details",
     section_network: "Network",
     section_general: "General",
@@ -1488,6 +2155,202 @@ pub const EN: Strings = Strings {
     allow_power_hint: "On by default: anyone with full control can already restart this computer from the Start menu. When off, restart and shutdown requests are refused with a reason. View-only connections can never restart or shut down.",
     power_notice_restart: "The other side ({who}) is restarting this computer in a few seconds.",
     power_notice_shutdown: "The other side ({who}) is shutting this computer down in a few seconds.",
+    nav_start: "Home",
+    nav_transfers: "Transfers",
+    lang_short_auto: "Auto",
+    lang_short_zh: "中文",
+    lang_short_en: "English",
+    lang_menu_zh: "简体中文",
+    lang_menu_en: "English",
+    brand_site: "{version} · Website",
+    open_website_tip: "Open the PeerDesk website in your browser",
+    more_menu: "More",
+    check_update: "Check for updates",
+    update_checking: "Checking…",
+    update_latest: "You have the latest version, {version}",
+    update_available: "New version {version} · Download",
+    update_failed: "Cannot reach the update server: {why}",
+    update_no_release: "No release has been published yet",
+    update_no_curl: "The system download tool curl was not found",
+    update_bad_reply: "The update server sent a reply we cannot read",
+    website: "Website",
+    home_title: "Home",
+    home_this_hint: "Give the device code and password to the other person and they can connect to this computer.",
+    home_password_note: "The password stays the same after a restart; refresh it to change it. The old one stops working at once, but sessions already connected are not affected.",
+    home_connect_title: "Connect to a remote computer",
+    home_code_or_addr: "Device code or address",
+    home_password_hint: "Optional for trusted computers",
+    remote_control: "Remote control",
+    recent_title: "Recent connections",
+    recent_count: "{n} devices",
+    recent_count_of: "{shown} of {total} devices",
+    recent_search_hint: "Search name, code or IP",
+    recent_search_label: "Search recent connections",
+    recent_filter_all: "All",
+    recent_filter_online: "Online",
+    recent_filter_offline: "Not online",
+    recent_clear: "Clear",
+    recent_cleared: "Recent connections cleared",
+    undo: "Undo",
+    recent_remove_tip: "Remove from recent connections (the device is kept)",
+    recent_empty_title: "No connections yet",
+    recent_empty_body: "Enter the other computer's device code to connect for the first time",
+    recent_no_match: "Nothing matches",
+    recent_clear_filters: "Clear search and filter",
+    recent_read_failed: "Could not read recent connections: {why}",
+    recent_last: "Last connected {ago}",
+    presence_checking: "Checking",
+    view_reason: "See why",
+    kind_ip: "IP address",
+    kind_code: "Device code",
+    devices_title: "Devices",
+    transfers_title: "Transfers",
+    transfers_count: "{n} in progress",
+    xfer_title: "Transfers",
+    xfer_paste_head: "Pasting {n} files to {name}",
+    xfer_pasted_head: "Pasted {n} files to {name}",
+    xfer_connecting: "Connecting the file channel to {name}…",
+    xfer_summary: "{n} active · {speed} · {eta} left",
+    xfer_speed_eta: "{speed} · {eta} left",
+    xfer_to: "→ {name}: {dir}",
+    xfer_cancel: "Cancel transfer",
+    xfer_cancel_all: "Cancel all",
+    xfer_cancel_all_ask: "Cancel all {n} transfers? Files already transferred are kept.",
+    xfer_clear_done: "Clear completed",
+    xfer_waiting_link: "Waiting for the connection, will resume automatically",
+    xfer_queued: "Queued",
+    xfer_done: "Done",
+    xfer_open_folder: "Open folder",
+    xfer_retry: "Retry",
+    xfer_cancelled: "Cancelled",
+    xfer_failed_why: "Failed: {why}",
+    xfer_empty: "No transfers. Drag files into the file manager, or paste files in the remote view.",
+    xfer_close: "Close",
+    devices_online_count: "{on}/{total} online",
+    devices_status_unknown: "Online status unavailable",
+    relay_title: "When a direct connection fails",
+    relay_hint: "If a direct connection can't be made, traffic goes through a relay server: it connects, but latency and speed may suffer.",
+    relay_ask: "Ask every time",
+    relay_auto: "Use the relay automatically",
+    relay_never: "Never use the relay",
+    relay_pending: "Your choice is saved; it takes effect once the network layer supports it.",
+    perm_check_title: "Permission check",
+    perm_check_fix: "Grant access",
+    xfer_to_top: "Move to top",
+    xfer_move_up: "Move up",
+    xfer_expand: "Show details",
+    xfer_collapse: "Hide details",
+    xfer_local_dir: "This computer: {dir}",
+    xfer_remote_dir: "Other computer: {dir}",
+    term_thread_gone: "The background connection thread ended",
+    term_link_gone: "The remote session's connection is gone",
+    term_thread_fail: "Could not start the background connection thread",
+    link_closed: "The connection to the other computer has closed",
+    fm_old: "The other PeerDesk is too old for this. Update it and try again.",
+    fm_none: "Select files or folders first.",
+    fm_offline: "Not connected yet. Try again once connected.",
+    fm_open_one: "Only one item can be opened at a time.",
+    fm_open_remote_file: "Files on the other computer can't be opened directly: download them first.",
+    fm_paste_empty: "Select files in the other pane and copy them first.",
+    fm_paste_same: "Copying within the same pane isn't supported. Dragging onto a folder moves; to copy across, paste in the other pane.",
+    fm_rename_one: "Only one item can be renamed at a time.",
+    fm_trash_mac: "Trash",
+    fm_trash_other: "Recycle Bin",
+    fm_open: "Open",
+    fm_upload: "Upload to the other computer",
+    fm_download: "Download to this computer",
+    fm_copy: "Copy",
+    fm_paste: "Paste",
+    fm_rename: "Rename",
+    fm_delete_to: "Delete (move to {trash})",
+    fm_new_folder: "New folder",
+    fm_new_file: "New file",
+    fm_new_file_txt: "New file.txt",
+    fm_refresh: "Refresh",
+    fm_copy_path: "Copy path",
+    fm_properties: "Properties",
+    fm_and_more: "{first} and {n} items",
+    fm_drop_into_self: "A folder can't be moved into itself.",
+    fm_drop_old: "The other PeerDesk is too old to move files. Update it first.",
+    fm_name_exists: "There is already an item named {name} here. Choose another name.",
+    fm_whose_local: "this computer",
+    fm_whose_remote: "the other computer",
+    fm_delete_q: "Delete {names}?",
+    fm_delete_perm_q: "Permanently delete {names}?",
+    fm_body_trash_local: "Will be moved to the {trash} on this computer. You can restore it from there.",
+    fm_body_trash_remote: "Will be moved to the {trash} on the other computer. You can restore it from there.",
+    fm_body_perm: "Will be permanently deleted from {whose}, bypassing the {trash}. This can't be undone, and folder contents are deleted too.",
+    fm_move_to: "Move to {trash}",
+    fm_delete_forever: "Delete permanently",
+    fm_p_folder: "Folder",
+    fm_p_file_ext: "{ext} file",
+    fm_p_file: "File",
+    fm_p_name: "Name",
+    fm_p_where: "Location",
+    fm_p_kind: "Type",
+    fm_p_size: "Size",
+    fm_p_bytes: "{size} ({bytes} bytes)",
+    fm_p_modified: "Modified",
+    fm_p_unknown: "Unknown",
+    fm_p_utc: "{when} (UTC)",
+    fm_p_selected: "Selected",
+    fm_p_selected_val: "{n} items ({folders} folders, {files} files)",
+    fm_p_total: "Total file size",
+    fm_p_total_val: "{size} (excluding folder contents)",
+    fm_hint_denied_local: "No permission to read this folder: pick another place, or give PeerDesk Full Disk Access in System Settings.",
+    fm_hint_denied_remote: "The other system doesn't let PeerDesk read this folder: pick another place, or ask them to grant PeerDesk access in System Settings.",
+    fm_hint_gone: "This place no longer exists: click Up, or pick again from Places.",
+    fm_title: "PeerDesk — File manager",
+    fm_peer_device: "Remote device",
+    fm_no_session: "(no remote session)",
+    fm_need_session: "Connect to a device first: the file manager uses a remote session's connection.",
+    fm_old_or_offline: "The other PeerDesk is too old (no file manager) or not connected yet.",
+    fm_old_ops: "The other PeerDesk is older: it can't delete, rename or move there (update it to enable).",
+    fm_local: "This computer",
+    fm_remote: "Remote",
+    fm_places: "Places",
+    fm_up_tip: "Up (Backspace)",
+    fm_refresh_tip: "Refresh (F5)",
+    fm_upload_tip: "Send the selection to the folder open on the other computer",
+    fm_download_tip: "Send the selection to the folder open on this computer",
+    fm_too_many: "Too many files: showing the first 20000",
+    fm_col_name: "Name",
+    fm_col_size: "Size",
+    fm_col_modified: "Modified",
+    fm_sort_tip: "Click to sort by this column; click again to reverse",
+    fm_loading: "Loading…",
+    fm_empty_folder: "(empty folder)",
+    fm_open_failed: "Can't open: {why}",
+    fm_empty_big: "This folder is empty",
+    fm_not_connected_big: "Not connected yet",
+    fm_nothing: "Nothing here",
+    fm_more_items: "…and {n} items in total",
+    fm_delete_perm_btn: "Delete permanently…",
+    fm_delete_perm_tip: "Bypasses the Recycle Bin and can't be undone; you'll be asked once more",
+    fm_not_connected_retry: "Not connected yet. Try again once connected.",
+    fm_no_answer: "No answer from the other computer; the connection may be down.",
+    fm_reply_odd: "The other side sent an unexpected reply",
+    fm_open_remote_hint: "Files on the other computer can't be opened directly: select them and click Download.",
+    fm_cant_open: "Can't open {path}: {why}",
+    fm_toolbar_files: "File manager",
+    xfer_why_ended: "Cannot reach the file channel of {name}: {why}",
+    xfer_why_old: "The PeerDesk on {name} is too old for file transfer. Update it and try again.",
+    xfer_why_timeout: "Waited {secs} s but the file channel to {name} is not up. Check that it is online, then paste again.",
+    xfer_why_places: "Connected, but could not find a place on {name} to put the files: {why}",
+    xfer_why_empty: "{name} has no folder to receive files (no Downloads or home). Pick a folder in the file manager.",
+    xfer_big_note: "Over 20 MB: sent through the file channel instead of the clipboard.",
+    close_xfer_title: "{n} files are still transferring",
+    close_xfer_body: "Keep transferring in the background? Transfers continue after the window closes; see them under Transfers in the main window.",
+    close_xfer_keep: "Keep transferring in background",
+    close_xfer_stop: "Stop transfers and close",
+    close_xfer_back: "Cancel",
+    xfer_and_more: "{first} and {n} more",
+    xfer_failed_head: "Could not paste {n} files to {name}",
+    xfer_from: "← {name}: {dir}",
+    xfer_session_gone: "The file channel was closed",
+    xfer_confirm_keep: "Keep",
+    recent_removed: "Removed {name} from recent connections",
+    update_aborted: "The check did not finish, please try again",
 };
 
 #[cfg(test)]
@@ -1524,10 +2387,31 @@ mod tests {
         assert_eq!(effective_lang(&dir), Lang::En);
         save_lang(&dir, Lang::Zh).unwrap();
         assert_eq!(effective_lang(&dir), Lang::Zh);
+        // 选“自动”：删掉保存的选择；没有保存过时再选一次也不出错
+        save_lang_choice(&dir, None).unwrap();
+        assert_eq!(saved_lang(&dir), None);
+        save_lang_choice(&dir, None).unwrap();
+        save_lang_choice(&dir, Some(Lang::En)).unwrap();
+        assert_eq!(saved_lang(&dir), Some(Lang::En));
+        save_lang(&dir, Lang::Zh).unwrap();
         std::fs::write(dir.join(LANG_FILE), "fr").unwrap();
         assert_eq!(saved_lang(&dir), None);
         let _ = effective_lang(&dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn language_menu_choices() {
+        for choice in LangChoice::ALL {
+            assert_eq!(LangChoice::of(choice.lang()), choice);
+            assert!(!choice.short(&ZH).is_empty() && !choice.full(&EN).is_empty());
+        }
+        assert_eq!(LangChoice::Auto.short(&ZH), "自动");
+        assert_eq!(LangChoice::Auto.short(&EN), "Auto");
+        assert_eq!(LangChoice::Auto.full(&ZH), "跟随系统");
+        assert_eq!(LangChoice::Zh.full(&EN), "简体中文");
+        assert_eq!(LangChoice::En.short(&ZH), "English");
+        assert_eq!(LangChoice::En.lang(), Some(Lang::En));
     }
 
     #[test]

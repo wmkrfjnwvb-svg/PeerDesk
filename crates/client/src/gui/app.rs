@@ -1,5 +1,5 @@
-//! 主窗口（eframe 接线）：左侧导航（远程控制、设备、设置），右侧页面；首页是“本设备”和
-//! “远程控制设备”两张卡片加最近连接。
+//! 主窗口（eframe 接线）：左侧导航（首页、设备、传输、设置），右侧页面；首页是“这台电脑”和
+//! “连接远程电脑”两张卡片加最近连接。
 //! 只画控件、把操作交给会话线程；逻辑在同目录的其他模块里。
 
 use std::io::Write;
@@ -19,11 +19,12 @@ use peerdesk_platform::guide::{guide, mac_settings_names, Action, Guide, Os};
 use super::background::{self, Background, Startup};
 use super::book::{Book, Device, Id, Row};
 use super::form::{parse_pin, parse_port, ConnectForm, Target, DEFAULT_PORT};
+use super::history::{self, Undo};
 use super::home::{
-    ago, book_error, connect_line, host_badge, nat_hint, server_badge, unix_now, Editing,
-    HostBadge, KnownDevice, LineAction, Tab,
+    book_error, connect_line, host_badge, nat_hint, server_badge, unix_now, Editing, HostBadge,
+    KnownDevice, LineAction, Tab,
 };
-use super::i18n::{effective_lang, save_lang, strings, Lang, Strings};
+use super::i18n::{effective_lang, save_lang_choice, saved_lang, strings, LangChoice, Strings};
 use super::launch::{Intent, Known, Plan, Quiet, Tool};
 use super::netinfo::lan_addresses;
 use super::session::{
@@ -35,9 +36,10 @@ use super::stats::short_fingerprint;
 use super::theme::{
     big_input, brand_mark, danger_button, dot, empty_state, font, icon, icon_button, link_button,
     muted, nav_item, notice, pad, page_title, panel, pill, primary_button, radius,
-    secondary_button, section_title, segmented, size, space, spaced, text, toggle, Appearance,
-    ControlSize, Palette, Signal, Weight,
+    row_primary_button, secondary_button, section_title, segmented, size, space, spaced, text,
+    toggle, Appearance, ControlSize, Palette, Signal, Weight,
 };
+use super::update;
 use super::viewer::Viewer;
 use super::{guide_art, password, theme};
 use crate::remote::default_data_dir;
@@ -46,23 +48,33 @@ use crate::{EXIT_FAILED, EXIT_OK};
 /// 自测模式：启动后自动开启被控、再连接本机。值为 `host` 时只开启被控。CI 用它截图。
 const SELFTEST_ENV: &str = "PEERDESK_GUI_SELFTEST";
 /// 页面内容最宽这么多（再宽，一行字太长不好读）。
+/// 内容区左右的留白。960 宽下首页两栏要放得下，所以比以前的 44 小。
+const MAIN_MARGIN: i8 = 32;
+/// 主窗口的固定大小（宽、高）。
+const MAIN_WINDOW: [f32; 2] = [960.0, 680.0];
 const PAGE_MAX_WIDTH: f32 = 1060.0;
-/// “这台电脑”的面板里面够这么宽时，状态和设备码、密码排成一行；不够就放到下一行。
-const THIS_PC_WIDE: f32 = 900.0;
-/// 面板里面不到这么宽时，设备码用小一号的字。
-const CODE_WIDE: f32 = 640.0;
-/// 设备表：设备码、上次连接、操作三列的宽度（名称用剩下的）。
-const COL_CODE: f32 = 150.0;
-const COL_LAST: f32 = 110.0;
-const COL_ACTIONS: f32 = 270.0;
-/// 设备表的行高：设备（两行字）、分组（一行字）、表头。
-const ROW_HEIGHT: f32 = 56.0;
+/// 设置页左边分组导航的宽度和右边内容的最大宽度。
+const SETTINGS_NAV_WIDTH: f32 = 180.0;
+const SETTINGS_CONTENT_WIDTH: f32 = 640.0;
 const GROUP_ROW_HEIGHT: f32 = 40.0;
-const HEADER_HEIGHT: f32 = 40.0;
 /// 就地编辑的输入框宽度。
 const EDIT_WIDTH: f32 = 260.0;
-/// “最近”里最多显示这么多台。
-const RECENT_SHOWN: usize = 10;
+/// 首页两张卡片的最小高度（并排时一样高）。
+const HOME_CARD_HEIGHT: f32 = 330.0;
+/// 内容区至少这么宽，两张卡片才并排。
+const HOME_CARDS_WIDE: f32 = 640.0;
+/// 最近连接的搜索框宽度。
+/// 搜索框最窄多少。
+const SEARCH_MIN_WIDTH: f32 = 90.0;
+/// 标题行里放数量至少要剩多少宽度。
+const COUNT_MIN_ROOM: f32 = 90.0;
+const SEARCH_WIDTH: f32 = 220.0;
+/// 最近连接的列表最矮多少。
+const LIST_MIN_HEIGHT: f32 = 208.0;
+/// 内容区至少这么宽，最近连接的行才显示时间、终端和文件的文字。
+const HISTORY_WIDE: f32 = 760.0;
+/// 最近连接行里“上次连接”一列的宽度。
+const HISTORY_TIME_WIDTH: f32 = 84.0;
 /// 远程窗口标题的开头，后面是设备码或地址。
 const TITLE_PREFIX: &str = "PeerDesk — ";
 /// 复制等操作的轻提示显示多久。
@@ -72,6 +84,10 @@ const STATUS_FADE: Duration = Duration::from_secs(6);
 /// 启动时打开哪一页（home、devices、settings、permissions），截图用。
 const PAGE_ENV: &str = "PEERDESK_GUI_PAGE";
 /// 启动时设备列表看哪一栏（recent、favorites、groups、network），截图用。
+/// 截图台：`PEERDESK_GUI_PRESENCE_DEMO=1` 不连服务器，把最近连接里的设备摆成在线、在线、离线轮着来。
+const PRESENCE_DEMO_ENV: &str = "PEERDESK_GUI_PRESENCE_DEMO";
+/// 截图台：`PEERDESK_GUI_CODE_DEMO=482913076` 让“这台电脑”卡片显示这个设备码。
+const CODE_DEMO_ENV: &str = "PEERDESK_GUI_CODE_DEMO";
 const TAB_ENV: &str = "PEERDESK_GUI_TAB";
 /// 启动就打开终端窗口、看某个状态（live、reconnecting、refused、exited、picker），截图用；
 /// 终端里显示 `PEERDESK_GUI_TERM_DATA` 指向的录制字节（`crates/term/tests/data/*.raw`）。
@@ -113,8 +129,12 @@ pub fn run() -> u8 {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(s.app_title)
         .with_app_id("peerdesk")
-        .with_inner_size([1280.0, 800.0])
-        .with_min_inner_size([860.0, 600.0]);
+        // 主窗口固定 960×680，不能缩放也不能最大化：所有页面按这个尺寸排版，不再有“宽窗口”“窄窗口”两套
+        .with_inner_size(MAIN_WINDOW)
+        .with_min_inner_size(MAIN_WINDOW)
+        .with_max_inner_size(MAIN_WINDOW)
+        .with_resizable(false)
+        .with_maximize_button(false);
     // 窗口图标（品牌标志，见 packaging/icons/README.md）。解码失败时不设图标，记日志
     match eframe::icon_data::from_png_bytes(include_bytes!("../../assets/window-icon.png")) {
         Ok(icon) => viewport = viewport.with_icon(icon),
@@ -180,6 +200,12 @@ enum Act {
     Collapse(Id, bool),
     /// 删除分组。
     DeleteGroup(Id),
+    /// 最近连接里点了离线设备的“查看原因”。
+    Reason(Id),
+    /// 从最近连接中删除一条（设备留着）。
+    RemoveHistory(Id),
+    /// 清空最近连接（可撤销）。
+    ClearHistory,
     /// 开始就地编辑（新建分组、改名）。
     Edit(Editing),
     /// 保存正在编辑的内容。
@@ -272,44 +298,925 @@ struct App {
     font_fallback_missing: bool,
     /// 托盘、关闭退到托盘、单实例、开机自启（见 `background.rs`）。
     bg: Background,
+    /// 首页最近连接的搜索词和在线筛选（不跟着重启保存）。
+    history_query: String,
+    history_filter: history::Filter,
+    /// 清空、删除最近连接之后的撤销（5 秒内有效）。
+    history_undo: Option<Undo>,
+    /// 点了“查看原因”的那台离线设备。
+    reason_of: Option<Id>,
+    /// 下一帧把光标放进最近连接的搜索框。
+    focus_search: bool,
+    /// 设置页现在看哪一组。
+    settings_group: SettingsGroup,
+    /// 直连打不通时怎么办（设置·网络）。
+    relay_policy: super::settings::RelayPolicy,
+    /// 检查更新的状态，和后台线程交回结果的通道。
+    update: update::State,
+    update_rx: Option<std::sync::mpsc::Receiver<update::State>>,
+    /// 语言菜单现在选的（跟随系统 / 简体中文 / English）。
+    lang_choice: LangChoice,
+    /// 内容区的高度（首页让最近连接的列表占满剩下的高度）。
+    panel_height: f32,
+    /// 截图台：设备的在线状态不连服务器，直接摆（见 [`PRESENCE_DEMO_ENV`]）。
+    presence_demo: bool,
 }
 
 /// 用户手动关闭被控后留下的标记文件。
 const HOST_OFF_FILE: &str = "host-off";
 
 /// 主窗口的页面。
+/// 设置页的分组。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsGroup {
+    General,
+    ThisPc,
+    Network,
+    About,
+}
+
+impl SettingsGroup {
+    const ALL: [Self; 4] = [Self::General, Self::ThisPc, Self::Network, Self::About];
+
+    const fn label(self, s: &Strings) -> &'static str {
+        match self {
+            Self::General => s.section_general,
+            Self::ThisPc => s.this_pc,
+            Self::Network => s.section_network,
+            Self::About => s.section_about,
+        }
+    }
+
+    const fn glyph(self) -> &'static str {
+        match self {
+            Self::General => icon::SLIDERS_HORIZONTAL,
+            Self::ThisPc => icon::DESKTOP,
+            Self::Network => icon::WIFI_HIGH,
+            Self::About => icon::INFO,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
-    /// 设备：这台电脑、连接另一台电脑、设备列表。
+    /// 首页（启动默认页）：这台电脑、连接远程电脑、最近连接。
     Home,
-    /// 文件管理。
-    Files,
+    /// 设备：设备簿（最近、收藏、分组、同一网络）。
+    Devices,
+    /// 传输（文件管理的入口，第 2 步做实传输列表）。
+    Transfers,
     Settings,
     Permissions,
 }
 
 impl App {
-    /// 中文 / English 切换：立即生效并记住；英文（海外）同时优先走 IPv6 直连。
-    fn language_switch(&mut self, ui: &mut egui::Ui) {
-        let current = if std::ptr::eq(self.s, strings(Lang::Zh)) {
-            Lang::Zh
-        } else {
-            Lang::En
-        };
+    /// 改语言：立即生效并记住；“自动”跟随系统。英文（海外）同时优先走 IPv6 直连。
+    fn set_language(&mut self, ctx: &egui::Context, choice: LangChoice) {
+        self.lang_choice = choice;
+        if let Err(e) = save_lang_choice(&self.data_dir, choice.lang()) {
+            self.status = Status::error(e.to_string());
+        }
+        let lang = effective_lang(&self.data_dir);
+        self.s = strings(lang);
+        self.terminal.set_strings(self.s);
+        peerdesk_net::rendezvous::set_prefer_ipv6(lang.prefers_ipv6());
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.s.app_title.to_owned()));
+    }
+
+    /// 语言下拉：地球图标 + 短名（中文 / English / 自动），菜单里是全名（跟随系统、简体中文、English）。
+    fn language_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let current = self.lang_choice;
+        let label = format!(
+            "{}  {}  {}",
+            icon::GLOBE,
+            current.short(s),
+            icon::CARET_DOWN
+        );
+        let button = egui::Button::new(text(label, font::SMALL, Weight::Regular).color(p.ink))
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(radius::CONTROL);
+        let response = ui.add(button.min_size(egui::vec2(0.0, size::SEGMENT)));
+        let name = format!("{}: {}", s.language, current.full(s));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+        let mut chosen = None;
+        let _ = egui::Popup::menu(&response).show(|ui| {
+            ui.set_min_width(160.0);
+            for choice in LangChoice::ALL {
+                let mark = if choice == current { icon::CHECK } else { "  " };
+                let item = format!("{mark}  {}", choice.full(s));
+                if ui.selectable_label(choice == current, item).clicked() {
+                    chosen = Some(choice);
+                }
+            }
+        });
+        if let Some(choice) = chosen.filter(|c| *c != current) {
+            self.set_language(ui.ctx(), choice);
+        }
+    }
+
+    /// 外观三段图标：跟随系统 / 浅色 / 深色。改了马上生效、记住。
+    fn appearance_switch(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let current = self.appearance;
         let mut chosen = current;
-        // 从右往左排：先放 English
-        ui.selectable_value(&mut chosen, Lang::En, "English");
-        ui.selectable_value(&mut chosen, Lang::Zh, "中文");
+        egui::Frame::new()
+            .fill(p.track)
+            .corner_radius(radius::TRACK)
+            .inner_margin(pad(size::TRACK_INSET, size::TRACK_INSET))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S2;
+                    ui.spacing_mut().button_padding = egui::vec2(space::S2, space::S2);
+                    let mut modes = [
+                        (Appearance::System, icon::CIRCLE_HALF, s.appearance_system),
+                        (Appearance::Light, icon::SUN, s.appearance_light),
+                        (Appearance::Dark, icon::MOON, s.appearance_dark),
+                    ];
+                    // 放在右对齐的布局里时倒着放，看到的顺序才是 跟随系统、浅色、深色
+                    if ui.layout().prefer_right_to_left() {
+                        modes.reverse();
+                    }
+                    for (mode, glyph, label) in modes {
+                        let selected = current == mode;
+                        let (fill, color) = if selected {
+                            (p.accent.soft, p.accent.text)
+                        } else {
+                            (egui::Color32::TRANSPARENT, p.muted)
+                        };
+                        let button = egui::Button::new(
+                            text(glyph, font::ICON, Weight::Regular).color(color),
+                        )
+                        .fill(fill)
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(radius::CONTROL)
+                        .min_size(egui::vec2(space::S24, space::S24));
+                        let response = ui.add(button).on_hover_text(label);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::RadioButton,
+                                true,
+                                selected,
+                                label,
+                            )
+                        });
+                        if response.clicked() {
+                            chosen = mode;
+                        }
+                    }
+                });
+            });
         if chosen != current {
-            self.s = strings(chosen);
-            self.terminal.set_strings(self.s);
-            peerdesk_net::rendezvous::set_prefer_ipv6(chosen.prefers_ipv6());
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Title(self.s.app_title.to_owned()));
-            if let Err(e) = save_lang(&self.data_dir, chosen) {
+            self.appearance = chosen;
+            chosen.apply(ui.ctx());
+            if let Err(e) = chosen.save(&self.data_dir) {
                 self.status = Status::error(e.to_string());
             }
         }
+    }
+
+    /// 页面标题行：左边标题，右上角“更多”（…）。
+    fn page_header(&mut self, ui: &mut egui::Ui, p: &Palette, title: &str) {
+        self.page_header_with(ui, p, title, |_, _| {});
+    }
+
+    /// 同上，“更多”左边还可以放别的（例如设备页的“连接”按钮）。
+    fn page_header_with(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        title: &str,
+        extra: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        ui.horizontal(|ui| {
+            ui.set_min_height(size::CONTROL);
+            let _ = page_title(ui, title);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.more_menu(ui, p);
+                extra(self, ui);
+            });
+        });
+        ui.add_space(space::S12);
+    }
+
+    /// 右上角“更多”：检查更新（结果就地显示在菜单里，不弹窗）和官网。
+    fn more_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let response = icon_button(ui, p, icon::DOTS_THREE, s.more_menu, ControlSize::Medium);
+        let mut check = None;
+        let mut website = false;
+        let _ = egui::Popup::menu(&response)
+            // 点了“检查更新”菜单不关：结果马上出现在同一个菜单项上
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(260.0);
+                let (glyph, color) = match &self.update {
+                    update::State::Idle | update::State::Checking => {
+                        (icon::ARROWS_CLOCKWISE, p.ink)
+                    }
+                    update::State::UpToDate(_) => (icon::CHECK_CIRCLE, p.direct.text),
+                    update::State::Available { .. } => (icon::DOWNLOAD_SIMPLE, p.accent.text),
+                    update::State::Failed(_) => (icon::WARNING, p.problem.text),
+                };
+                let click = self.update.click();
+                let label = format!("{glyph}  {}", self.update.label(s));
+                let item = egui::Button::new(RichText::new(label).color(color)).wrap();
+                if ui
+                    .add_enabled(click != update::Click::Nothing, item)
+                    .clicked()
+                {
+                    check = Some(click);
+                }
+                let item = format!("{}  {}", icon::ARROW_SQUARE_OUT, s.website);
+                website = ui.button(item).clicked();
+            });
+        match check {
+            Some(update::Click::Check) => self.start_update_check(),
+            Some(update::Click::Download) => {
+                if let update::State::Available { url, .. } = &self.update {
+                    open_url(url);
+                }
+            }
+            Some(update::Click::Nothing) | None => {}
+        }
+        if website {
+            open_url(update::WEBSITE);
+        }
+    }
+
+    /// 后台查一次最新版本（会等网络，不能在界面线程里做）。
+    fn start_update_check(&mut self) {
+        self.update = update::State::Checking;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        let (s, repaint) = (self.s, Arc::clone(&self.repaint));
+        std::thread::spawn(move || {
+            let state = update::check(update::LATEST_API, env!("CARGO_PKG_VERSION"), s);
+            let _ = tx.send(state);
+            repaint();
+        });
+    }
+
+    /// 取检查更新的结果。
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(state) => {
+                self.update = state;
+                self.update_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update = update::State::Failed(self.s.update_aborted.to_owned());
+                self.update_rx = None;
+            }
+        }
+    }
+
+    /// 首页的卡片：面色底、细边框、圆角 10。`min_height` 让并排的两张一样高。
+    fn card<R>(
+        ui: &mut egui::Ui,
+        p: &Palette,
+        min_height: f32,
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(size::LINE, p.line))
+            .corner_radius(radius::PANEL)
+            .inner_margin(pad(space::S20, space::S16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(min_height);
+                add(ui)
+            })
+            .inner
+    }
+
+    /// 状态那一组下面的说明（现在是什么情况、怎么办）；正在被控时写明是谁，可以断开。
+    fn host_status_detail(&mut self, ui: &mut egui::Ui, p: &Palette, badge: &HostBadge) {
+        let s = self.s;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = space::S6;
+            ui.add(
+                egui::Label::new(text(badge.hint, font::SMALL, Weight::Regular).color(p.muted))
+                    .wrap(),
+            );
+            if self.server.server(s).is_err()
+                && self.service.is_none()
+                && link_button(ui, p, s.go_settings).clicked()
+            {
+                self.page = Page::Settings;
+            }
+            if let HostPhase::Busy { addr, peer, .. } = &self.phase {
+                let who = format!("{}  {addr}  {}", s.controller, short_fingerprint(peer));
+                ui.horizontal(|ui| {
+                    if danger_button(ui, p, s.disconnect, ControlSize::Small).clicked() {
+                        if let Some(host) = &self.host {
+                            host.kick();
+                        }
+                    }
+                    ui.add(egui::Label::new(text(&who, font::SMALL, Weight::Regular)).truncate())
+                        .on_hover_text(&who);
+                });
+            }
+        });
+    }
+
+    /// 首页左卡“这台电脑”：状态、设备码、密码（默认遮住）、允许别人连接的开关。
+    fn this_pc_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        // 无人值守服务在跑：设备码是服务的，本程序不自己当被控端，也没有开关和临时密码
+        let service = self
+            .service
+            .as_ref()
+            .filter(|st| st.running)
+            .map(|st| st.code);
+        let mut on = self.phase.is_on();
+        // 权限不全时不能开启被控（关闭总是可以）。
+        let enabled = !matches!(self.phase, HostPhase::Stopping | HostPhase::Starting)
+            && (self.guide.ready || self.phase.is_on());
+        let mut toggled = false;
+        let badge = match service {
+            Some(_) => HostBadge {
+                label: s.unattended,
+                signal: Signal::Direct,
+                hint: s.unattended_hint,
+            },
+            None => host_badge(
+                &self.phase,
+                self.server.server(s).is_ok(),
+                self.guide.ready,
+                s,
+            ),
+        };
+        let code = service.unwrap_or(self.device_code);
+        let waiting = service.is_some()
+            || (self.phase.is_on() && self.server.server(s).is_ok() && !self.register_failed);
+        Self::card(ui, p, HOME_CARD_HEIGHT, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S10;
+                ui.label(text(s.this_pc, font::SUBTITLE, Weight::Semibold));
+                let _ = pill(ui, p, badge.label, badge.signal);
+            });
+            // 开关另起一行：卡片窄时标签不用被截断
+            if service.is_none() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S8;
+                    ui.label(text(s.allow_incoming, font::SMALL, Weight::Regular).color(p.muted));
+                    toggled = toggle(ui, p, &mut on, s.allow_incoming, enabled).changed();
+                });
+            }
+            if !self.name.is_empty() {
+                ui.add(
+                    egui::Label::new(text(&self.name, font::SMALL, Weight::Regular).color(p.muted))
+                        .truncate(),
+                );
+            }
+            ui.add_space(space::S8);
+            let _ = muted(ui, p, s.device_code);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S8;
+                ui.set_min_height(size::CONTROL_LARGE);
+                match code {
+                    Some(code) => {
+                        ui.label(spaced(
+                            &format_code(code),
+                            font::CODE_COMPACT,
+                            Weight::Semibold,
+                            font::CODE_TRACKING,
+                            p.ink,
+                        ));
+                        if icon_button(ui, p, icon::COPY, s.copy_address, ControlSize::Medium)
+                            .clicked()
+                        {
+                            self.copy(ui, &code.to_string());
+                        }
+                    }
+                    None if waiting => {
+                        ui.add(egui::Spinner::new().size(font::ICON).color(p.muted));
+                        let _ = muted(ui, p, s.code_pending);
+                    }
+                    None => {
+                        ui.label(
+                            text("—", font::CODE_COMPACT, Weight::Semibold).color(p.idle.solid),
+                        );
+                    }
+                }
+            });
+            if service.is_none() {
+                let _ = muted(ui, p, s.password);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S8;
+                    ui.set_min_height(size::CONTROL);
+                    let password = self.password.clone();
+                    let shown = if self.show_password {
+                        password.clone()
+                    } else {
+                        "•".repeat(password.chars().count())
+                    };
+                    ui.label(spaced(
+                        &shown,
+                        font::SECRET,
+                        Weight::Medium,
+                        font::SECRET_TRACKING,
+                        p.ink,
+                    ));
+                    let (eye, tip) = if self.show_password {
+                        (icon::EYE_SLASH, s.hide_password)
+                    } else {
+                        (icon::EYE, s.show_password)
+                    };
+                    if icon_button(ui, p, eye, tip, ControlSize::Medium).clicked() {
+                        self.show_password = !self.show_password;
+                    }
+                    if icon_button(ui, p, icon::COPY, s.copy_password, ControlSize::Medium)
+                        .clicked()
+                    {
+                        self.copy(ui, &password);
+                    }
+                    // 旧密码立即失效，已经连着的会话不受影响（说明写在悬停提示里，不弹窗）
+                    let tip = format!("{} — {}", s.new_password, s.home_password_note);
+                    if icon_button(ui, p, icon::ARROWS_CLOCKWISE, &tip, ControlSize::Medium)
+                        .clicked()
+                    {
+                        self.renew_password();
+                    }
+                });
+            }
+            ui.add_space(space::S6);
+            self.host_status_detail(ui, p, &badge);
+        });
+        if toggled {
+            self.set_hosting(on);
+        }
+    }
+
+    /// 首页右卡“连接远程电脑”：设备码或地址、密码、远程控制 / 终端 / 文件三个按钮。
+    /// 终端、文件各走自己的连接（见 `launch.rs`），不要求先开远程画面。
+    fn connect_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let enter = |r: &egui::Response, ui: &egui::Ui| {
+            r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        };
+        let (mut remote, mut terminal, mut files) = (false, false, false);
+        Self::card(ui, p, HOME_CARD_HEIGHT, |ui| {
+            ui.label(text(s.home_connect_title, font::SUBTITLE, Weight::Semibold));
+            ui.add_space(space::S6);
+            let _ = muted(ui, p, s.home_code_or_addr);
+            let r = big_input(ui, p, &mut self.form.addr, s.code_hint, false);
+            remote |= enter(&r, ui);
+            if r.changed() {
+                self.form_error = None;
+            }
+            // 填错了（空的、不是设备码）：错误就写在输入框下面，不弹窗
+            if let Some(e) = &self.form_error {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::WARNING).color(p.problem.solid));
+                    ui.add(egui::Label::new(RichText::new(e).color(p.problem.text)).wrap());
+                });
+            }
+            // 填好设备码离开输入框时，按三位一组的样子显示
+            if r.lost_focus() {
+                if let Some(code) = peerdesk_core::signal::parse_code(self.form.addr.trim()) {
+                    if !self.form.addr.contains(':') {
+                        self.form.addr = format_code(code);
+                    }
+                }
+            }
+            if self.focus_addr {
+                self.focus_addr = false;
+                r.request_focus();
+            }
+            ui.add_space(space::S8);
+            let _ = muted(ui, p, s.password);
+            let r = big_input(ui, p, &mut self.form_password, s.home_password_hint, true);
+            remote |= enter(&r, ui);
+            if self.focus_password {
+                self.focus_password = false;
+                r.request_focus();
+            }
+            // 记住密码：加密保存在本机（系统钥匙串用不了时不能勾，悬停说明原因）；直连地址可以核对指纹
+            ui.horizontal(|ui| {
+                let blocked = match &self.vault {
+                    Some(Err(e)) => Some(e.to_string()),
+                    Some(Ok(_)) | None => None,
+                };
+                let r = ui.add_enabled(
+                    blocked.is_none(),
+                    egui::Checkbox::new(&mut self.remember_password, s.remember_password),
+                );
+                match blocked {
+                    Some(why) => {
+                        let _ = r.on_disabled_hover_text(why);
+                    }
+                    None => {
+                        let _ = r.on_hover_text(s.remember_password_tip);
+                    }
+                }
+                // “核对指纹”和它同一行，靠右
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.show_pin && link_button(ui, p, s.verify_fingerprint).clicked() {
+                        self.show_pin = true;
+                    }
+                });
+            });
+            if self.show_pin || !self.form.pin.is_empty() {
+                let _ = muted(ui, p, s.pin);
+                let r = big_input(ui, p, &mut self.form.pin, "", false);
+                remote |= enter(&r, ui);
+            }
+            ui.add_space(space::S4);
+            // 远程控制是主按钮；终端、文件是图标按钮（和下面列表行里一样），悬停有说明。三个一行
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S8;
+                let label = format!("{}  {}", icon::DESKTOP, s.remote_control);
+                remote |= primary_button(ui, p, &label, ControlSize::Large, true).clicked();
+                terminal = icon_button(
+                    ui,
+                    p,
+                    icon::TERMINAL_WINDOW,
+                    s.terminal_after_connect,
+                    ControlSize::Large,
+                )
+                .clicked();
+                files = icon_button(
+                    ui,
+                    p,
+                    icon::FOLDER,
+                    s.files_after_connect,
+                    ControlSize::Large,
+                )
+                .clicked();
+            });
+            ui.add_space(space::S6);
+            self.connect_feedback(ui, p);
+        });
+        // 没填就点：错误写在输入框下面，光标放回输入框（按钮一直是能点的，不做“灰色提交”）
+        if (remote || terminal || files) && self.form.addr.trim().is_empty() {
+            self.form_error = Some(s.err_need_target.to_owned());
+            self.focus_addr = true;
+            return;
+        }
+        for (clicked, intent) in [(terminal, Intent::Terminal), (files, Intent::Files)] {
+            if clicked {
+                if !self.reuse_session(intent) {
+                    self.launch.set(&self.form.remembered(), intent);
+                    self.connect_from_form();
+                }
+                return;
+            }
+        }
+        if remote {
+            self.launch.clear();
+            self.connect_from_form();
+        }
+    }
+
+    /// 最近连接：标题行（数量、搜索、筛选、清空）加一个自己滚动的列表。
+    /// 设备页的“最近”“收藏”用同一个列表（`devices_tab` 有值）：没有标题和“清空”，每行多一个“…”菜单，在线的排前面。
+    fn recent_section(&mut self, ui: &mut egui::Ui, p: &Palette, devices_tab: Option<Tab>) {
+        let s = self.s;
+        let now = unix_now();
+        let all = match devices_tab {
+            None | Some(Tab::Recent | Tab::Groups | Tab::Network) => {
+                let all = self.book.recent(usize::MAX);
+                if devices_tab.is_some() {
+                    self.presence.online_first(all)
+                } else {
+                    all
+                }
+            }
+            Some(Tab::Favorites) => self.presence.online_first(self.book.favorites()),
+        };
+        let menu_devices: Vec<Device> = if devices_tab.is_some() {
+            all.iter().map(|d| (*d).clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let groups = self.book.group_list();
+        let total = all.len();
+        let kept = history::filter_rows(&all, &self.history_query, self.history_filter, |d| {
+            self.presence.status(d)
+        });
+        let shown = kept.len();
+        let rows: Vec<history::Row> = kept
+            .iter()
+            .map(|(d, status)| history::row(d, status, now, s))
+            .collect();
+        drop(kept);
+        drop(all);
+        let mut acts: Vec<Act> = Vec::new();
+        if let Some(why) = self.book.read_error() {
+            let message = s.recent_read_failed.replace("{why}", why);
+            notice(ui, p, Signal::Relay, |ui, colors| {
+                ui.add(egui::Label::new(RichText::new(message).color(colors.text)).wrap());
+            });
+            ui.add_space(space::S8);
+        }
+        let content = history::content(total, shown);
+        // 标题行。设备页：页签靠左，搜索框和在线筛选靠右，同一行；首页：标题、数量、搜索、筛选、清空
+        let on_devices_page = devices_tab.is_some();
+        ui.horizontal(|ui| {
+            ui.set_min_height(size::CONTROL);
+            if on_devices_page {
+                self.device_tabs(ui, p, &mut acts);
+            } else {
+                ui.label(text(s.recent_title, font::SUBTITLE, Weight::Semibold));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !on_devices_page && total > 0 && link_button(ui, p, s.recent_clear).clicked() {
+                    acts.push(Act::ClearHistory);
+                }
+                // 首页和设备页一样：标题（或页签）靠左，清空、筛选、搜索框靠右；
+                // 右对齐时倒着放，看到的顺序是：数量、搜索框、筛选
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = space::S12;
+                    if total == 0 {
+                        return;
+                    }
+                    let order = [HeadItem::Filter, HeadItem::Search, HeadItem::Count];
+                    for item in order {
+                        match item {
+                            HeadItem::Count => {
+                                // 只剩一点宽度时（窄窗口）不显示数量，免得压到页签上
+                                if ui.available_width() < COUNT_MIN_ROOM {
+                                    continue;
+                                }
+                                ui.label(
+                                    text(
+                                        history::count_text(total, shown, s),
+                                        font::SMALL,
+                                        Weight::Regular,
+                                    )
+                                    .color(p.muted),
+                                );
+                            }
+                            HeadItem::Search => {
+                                let hint =
+                                    format!("{}  {}", icon::MAGNIFYING_GLASS, s.recent_search_hint);
+                                let search = ui.add(
+                                    TextEdit::singleline(&mut self.history_query)
+                                        .hint_text(RichText::new(hint).color(p.muted))
+                                        .margin(pad(space::S10, space::S6))
+                                        .min_size(egui::vec2(0.0, size::CONTROL))
+                                        // 窗口窄时搜索框让出宽度（至少 90），数量放不下就不显示
+                                        .desired_width(
+                                            (ui.available_width() - space::S12)
+                                                .clamp(SEARCH_MIN_WIDTH, SEARCH_WIDTH),
+                                        ),
+                                );
+                                search.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::TextEdit,
+                                        true,
+                                        s.recent_search_label,
+                                    )
+                                });
+                                // Ctrl/Cmd+F 聚焦搜索框
+                                if ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
+                                }) || self.focus_search
+                                {
+                                    self.focus_search = false;
+                                    search.request_focus();
+                                }
+                            }
+                            HeadItem::Filter => {
+                                let options = history::Filter::ALL.map(|f| (f, f.label(s)));
+                                let _ = segmented(ui, p, &mut self.history_filter, &options);
+                            }
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(space::S6);
+        // 点了“查看原因”的离线设备：说明原因和办法
+        if let Some(device) = self.reason_of.and_then(|id| self.book.device(id)) {
+            let (cause, fix) = super::presence::offline_note(device.last_seen, now, s);
+            let message = format!("{}：{cause}{fix}", device.title());
+            let mut close = false;
+            notice(ui, p, Signal::Idle, |ui, colors| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new(message).color(colors.text)).wrap());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = link_button(ui, p, s.power_dismiss).clicked();
+                    });
+                });
+            });
+            ui.add_space(space::S8);
+            if close {
+                self.reason_of = None;
+            }
+        }
+        if devices_tab.is_some() {
+            self.rename_bar(ui, p, &mut acts);
+        }
+        match content {
+            history::Content::Empty if devices_tab.is_some() => {
+                let tab = devices_tab.unwrap_or(Tab::Recent);
+                Self::list_frame(ui, p, |ui| {
+                    empty_state(
+                        ui,
+                        p,
+                        if tab == Tab::Favorites {
+                            icon::STAR
+                        } else {
+                            icon::CLOCK_COUNTER_CLOCKWISE
+                        },
+                        tab.empty(s),
+                    );
+                });
+            }
+            history::Content::Empty => {
+                Self::list_frame(ui, p, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(space::S24);
+                        ui.label(
+                            text(
+                                icon::CLOCK_COUNTER_CLOCKWISE,
+                                font::ICON_HERO,
+                                Weight::Regular,
+                            )
+                            .color(p.idle.solid),
+                        );
+                        ui.add_space(space::S6);
+                        ui.label(text(s.recent_empty_title, font::BODY, Weight::Semibold));
+                        let _ = muted(ui, p, s.recent_empty_body);
+                        ui.add_space(space::S24);
+                    });
+                });
+            }
+            history::Content::NoMatch => {
+                let mut clear = false;
+                Self::list_frame(ui, p, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(space::S16);
+                        let _ = muted(ui, p, s.recent_no_match);
+                        clear = link_button(ui, p, s.recent_clear_filters).clicked();
+                        ui.add_space(space::S16);
+                    });
+                });
+                if clear {
+                    self.history_query.clear();
+                    self.history_filter = history::Filter::All;
+                }
+            }
+            history::Content::List => {
+                // 列表占满页面剩下的高度（至少放得下几行），自己滚动；卡片和标题行不动
+                let used = ui.cursor().top() - ui.min_rect().top();
+                // 设备页列表下面还有一行状态条，要留出来
+                let reserve = if devices_tab.is_some() {
+                    STATUS_LINE_HEIGHT
+                } else {
+                    0.0
+                };
+                let height =
+                    (self.panel_height - used - 2.0 * size::LINE - reserve).max(LIST_MIN_HEIGHT);
+                let wide = ui.available_width() >= HISTORY_WIDE;
+                Self::list_frame(ui, p, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(height)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, size::DEVICE_ROW, rows.len(), |ui, range| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for row in rows.iter().skip(range.start).take(range.len()) {
+                                ui.push_id(row.id, |ui| {
+                                    let menu = menu_devices
+                                        .iter()
+                                        .find(|d| d.id == row.id)
+                                        .map(|d| (d, groups.as_slice()));
+                                    history_row(ui, p, s, row, wide, menu, &mut acts);
+                                });
+                            }
+                        });
+                });
+            }
+        }
+        for act in acts {
+            self.apply(ui, act);
+        }
+    }
+
+    /// 最近连接列表的外框。
+    fn list_frame<R>(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(size::LINE, p.line))
+            .corner_radius(radius::PANEL)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                add(ui)
+            })
+            .inner
+    }
+
+    /// 清空、删除最近连接之后的提示条（带“撤销”，5 秒内有效）。
+    fn show_history_undo(&mut self, ctx: &egui::Context, p: &Palette) {
+        let now = Instant::now();
+        let Some(undo) = self.history_undo.as_ref().filter(|u| u.live(now)) else {
+            self.history_undo = None;
+            return;
+        };
+        let (message, remaining) = (undo.message.clone(), undo.remaining(now));
+        let mut restore = false;
+        egui::Area::new(egui::Id::new("history-undo"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(100.0, -96.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.ink)
+                    .corner_radius(radius::PILL)
+                    .inner_margin(pad(space::S16, space::S6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&message).color(p.on_ink));
+                            // 深色底上的“撤销”用反色里的蓝（对比度够）
+                            let tint = if p.dark {
+                                p.accent.text
+                            } else {
+                                p.accent.solid
+                            };
+                            let undo = egui::Button::new(
+                                text(self.s.undo, font::BODY, Weight::Semibold).color(tint),
+                            )
+                            .frame(false);
+                            restore = ui.add(undo).clicked();
+                        });
+                    });
+            });
+        ctx.request_repaint_after(remaining.min(Duration::from_millis(250)));
+        if restore {
+            if let Some(undo) = self.history_undo.take() {
+                if let Err(e) = self.book.restore_history(undo.saved(), unix_now()) {
+                    self.book_error = Some(book_error(&e, self.s));
+                }
+            }
+        }
+    }
+
+    /// 设备页的页签（最近、收藏、分组、同一网络），分组页右边多一个“新建分组”。
+    fn device_tabs(&mut self, ui: &mut egui::Ui, p: &Palette, acts: &mut Vec<Act>) {
+        let s = self.s;
+        let options = Tab::ALL.map(|tab| (tab, tab.label(s)));
+        if segmented(ui, p, &mut self.tab, &options) {
+            self.editing = None;
+            self.book_error = None;
+        }
+        if self.tab == Tab::Groups {
+            let label = format!("{}  {}", icon::PLUS, s.new_group);
+            if secondary_button(ui, p, &label, ControlSize::Small, true).clicked() {
+                acts.push(Act::Edit(Editing::NewGroup { parent: None }));
+            }
+        }
+    }
+
+    /// 设备页：设备簿（最近、收藏、分组、同一网络）。
+    fn devices_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
+        let mut connect = false;
+        self.page_header_with(ui, p, s.devices_title, |_, ui| {
+            let label = format!("{}  {}", icon::PLUS, s.connect);
+            connect = primary_button(ui, p, &label, ControlSize::Medium, true).clicked();
+        });
+        // “连接”：回到首页，光标放进设备码输入框
+        if connect {
+            self.page = Page::Home;
+            self.focus_addr = true;
+        }
+        // 最近、收藏的列表自己滚；分组、同一网络没有内层滚动，这里整块滚（始终只有一个滚动区域）
+        if matches!(self.tab, Tab::Recent | Tab::Favorites) {
+            self.devices_section(ui, p);
+        } else {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.devices_section(ui, p));
+        }
+    }
+
+    /// 传输页：所有传输任务的列表（和粘贴文件的进度窗口、文件管理里是同一份数据），右上角开文件管理。
+    fn transfers_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
+        self.page_header_with(ui, p, s.transfers_title, |app, ui| {
+            let can = app.can_open_files();
+            let tip = if can { "" } else { s.files_need_session };
+            if secondary_button(ui, p, s.open_files, ControlSize::Medium, can)
+                .on_disabled_hover_text(tip)
+                .clicked()
+            {
+                app.open_file_manager();
+            }
+        });
+        self.files.transfers_list(ui, p);
     }
 
     fn new(ctx: &egui::Context, s: &'static Strings, lock: Option<std::fs::File>) -> Self {
@@ -366,9 +1273,12 @@ impl App {
         } else {
             peerdesk_platform::check_permissions()
         };
+        let book = Book::load(&data_dir, unix_now());
+        // 一条连接记录都没有：光标直接放进设备码输入框
+        let focus_addr = book.recent(1).is_empty();
         Self {
             s,
-            book: Book::load(&data_dir, unix_now()),
+            book,
             presence: super::presence::Board::new(),
             watcher: None,
             watched: Vec::new(),
@@ -382,10 +1292,12 @@ impl App {
             book_error: None,
             menu_open: None,
             show_pin: false,
-            focus_addr: false,
+            focus_addr,
             focus_password: false,
             server: ServerSettings::load(&data_dir),
-            device_code: None,
+            device_code: std::env::var(CODE_DEMO_ENV)
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
             register_failed: false,
             net: None,
             os,
@@ -418,13 +1330,14 @@ impl App {
             selftest_connect: std::env::var_os(SELFTEST_ENV).is_some_and(|v| v != "host"),
             repaint: Arc::new(move || ctx2.request_repaint()),
             page: match std::env::var(PAGE_ENV).as_deref() {
-                Ok("files") => Page::Files,
+                Ok("devices") => Page::Devices,
+                Ok("transfers" | "files") => Page::Transfers,
                 Ok("settings") => Page::Settings,
                 Ok("permissions") => Page::Permissions,
                 Ok(_) | Err(_) => Page::Home,
             },
-            // 密码默认显示（要念给对方听），旁边的按钮可以藏起来
-            show_password: true,
+            // 密码默认遮住（1.0 设计），旁边的按钮可以显示
+            show_password: false,
             toast: None,
             form_error: None,
             status_text: String::new(),
@@ -439,6 +1352,24 @@ impl App {
             name: crate::local::device_name(),
             font_fallback_missing: fonts.system_cjk.is_none(),
             bg,
+            history_query: std::env::var("PEERDESK_GUI_SEARCH").unwrap_or_default(),
+            history_filter: history::Filter::All,
+            history_undo: None,
+            reason_of: None,
+            focus_search: false,
+            relay_policy: super::settings::RelayPolicy::load(&default_data_dir()),
+            // 截图用：PEERDESK_GUI_SETTINGS=pc|network|about
+            settings_group: match std::env::var("PEERDESK_GUI_SETTINGS").as_deref() {
+                Ok("pc") => SettingsGroup::ThisPc,
+                Ok("network") => SettingsGroup::Network,
+                Ok("about") => SettingsGroup::About,
+                Ok(_) | Err(_) => SettingsGroup::General,
+            },
+            update: update::State::Idle,
+            update_rx: None,
+            lang_choice: LangChoice::of(saved_lang(&default_data_dir())),
+            panel_height: 600.0,
+            presence_demo: std::env::var_os(PRESENCE_DEMO_ENV).is_some(),
         }
     }
 
@@ -459,7 +1390,7 @@ impl App {
                 purpose: v.purpose(),
             })
             .collect();
-        let idle = super::launch::idle(&list, &self.terminal.devices(), self.files.in_use());
+        let idle = super::launch::idle(&list, &self.terminal.devices(), &self.files.devices());
         let gone: Vec<usize> = idle.iter().filter_map(|i| quiet.get(*i).copied()).collect();
         // 从后往前删，下标不乱；丢掉 Viewer 就断开连接
         for i in gone.into_iter().rev() {
@@ -532,7 +1463,7 @@ impl App {
             .as_ref()
             .map_or(Intent::Remote, |r| self.launch.take_for(&r.addr));
         let password = self.form_password.clone();
-        self.start_session(target, password, intent, remember);
+        self.start_session(target, password, intent, remember, true);
     }
 
     /// 连一次 `target`，用途按 `intent`。终端、文件的连接替掉同一台设备上已经结束的同一用途的会话
@@ -543,6 +1474,7 @@ impl App {
         password: String,
         intent: Intent,
         remember: Option<Remember>,
+        show: bool,
     ) {
         self.serial += 1;
         let title = super::launch::title_of(&target);
@@ -586,7 +1518,34 @@ impl App {
             .with_origin(super::launch::Origin { target, password });
         viewer.set_reconnect(again, book_addr);
         self.views.push((viewer, remember));
-        self.open_tool(intent, &title);
+        if show {
+            self.open_tool(intent, &title);
+        }
+    }
+
+    /// 在远程画面里按了粘贴：剪贴板里是文件、而且超过剪贴板同步能带的大小（20 MB / 1000 个）时，
+    /// 走这台设备的文件通道（没有就连，不弹文件管理窗口），弹传输窗口显示进度。
+    /// 带得动的由剪贴板同步推到对方剪贴板，对方自己粘贴，这里不管（不传两遍）。
+    fn on_paste(&mut self, title: &str, origin: Option<super::launch::Origin>, name: &str) {
+        use peerdesk_core::clipboard::{FILES_LIMIT, MAX_FILES};
+        let paths = match peerdesk_platform::read_clipboard_files() {
+            Ok(paths) => paths,
+            Err(e) => {
+                log::warn!("粘贴：{e}");
+                return;
+            }
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let scan = super::paste::scan(&paths, FILES_LIMIT, MAX_FILES);
+        if !super::paste::needs_channel(scan, FILES_LIMIT, MAX_FILES) {
+            return;
+        }
+        // 没有连接时连（不弹文件管理窗口）；连不了的原因由粘贴窗口自己说
+        let _ = self.ensure_beside(title, origin, Intent::Files, false);
+        let count = paths.len();
+        self.files.paste_files(title, name, paths, count);
     }
 
     /// 打开 `intent` 对应的窗口（远程控制是观看窗口，自己会开，这里什么都不做）。
@@ -630,10 +1589,36 @@ impl App {
     /// 远程画面窗口里点了“终端”“文件”：这台设备已经有这个用途的连接就用它，没有就按画面会话的
     /// 连接信息另连一条不要画面的（各走各的连接，不挤画面的流量）。
     fn open_beside(&mut self, title: &str, origin: Option<super::launch::Origin>, intent: Intent) {
+        self.ensure_beside(title, origin, intent, true);
+    }
+
+    /// 同 [`Self::open_beside`]，`show` 为假时只保证连接在、不弹窗口（粘贴文件走文件通道，进度在传输窗口里）。
+    /// 返回连接是不是已经有（或刚开始连）：没有原画面会话的连接信息、连不了时为假。
+    fn ensure_beside(
+        &mut self,
+        title: &str,
+        origin: Option<super::launch::Origin>,
+        intent: Intent,
+        show: bool,
+    ) -> bool {
         let plan = super::launch::plan(intent, title, &self.known());
         match (plan, origin) {
-            (Plan::Connect, Some(o)) => self.start_session(o.target, o.password, intent, None),
-            (Plan::Reuse(_) | Plan::Connect, _) => self.open_tool(intent, title),
+            (Plan::Connect, Some(o)) => {
+                self.start_session(o.target, o.password, intent, None, show);
+                true
+            }
+            (Plan::Connect, None) => {
+                if show {
+                    self.open_tool(intent, title);
+                }
+                false
+            }
+            (Plan::Reuse(_), _) => {
+                if show {
+                    self.open_tool(intent, title);
+                }
+                true
+            }
         }
     }
 
@@ -693,6 +1678,15 @@ impl App {
             }
             self.presence.set_watched(&wanted);
             self.watched = wanted;
+        }
+        if self.presence_demo {
+            let states: Vec<_> = self
+                .watched
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (*id, i % 3 != 2))
+                .collect();
+            self.presence.demo(&states);
         }
         let events = self
             .watcher
@@ -911,196 +1905,6 @@ impl App {
         }
     }
 
-    /// 设备码那一组：标签在上，大号的设备码和复制按钮在下。还没有设备码时说明在等什么。
-    fn code_block(&mut self, ui: &mut egui::Ui, p: &Palette, code: Option<u32>, waiting: bool) {
-        let s = self.s;
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = space::S6;
-            let _ = muted(ui, p, s.device_code);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S12;
-                ui.set_min_height(size::CONTROL_LARGE);
-                // 窗口窄的时候设备码用小一号的字，不把密码挤到下一行
-                let size = if ui.available_width() < CODE_WIDE {
-                    font::CODE_COMPACT
-                } else {
-                    font::CODE
-                };
-                match code {
-                    Some(code) => {
-                        let shown = format_code(code);
-                        ui.label(spaced(
-                            &shown,
-                            size,
-                            Weight::Semibold,
-                            font::CODE_TRACKING,
-                            p.ink,
-                        ));
-                        if icon_button(ui, p, icon::COPY, s.copy_address, ControlSize::Large)
-                            .clicked()
-                        {
-                            self.copy(ui, &code.to_string());
-                        }
-                    }
-                    None if waiting => {
-                        ui.add(egui::Spinner::new().size(font::ICON).color(p.muted));
-                        let _ = muted(ui, p, s.code_pending);
-                    }
-                    None => {
-                        ui.label(text("—", size, Weight::Semibold).color(p.idle.solid));
-                    }
-                }
-            });
-        });
-    }
-
-    /// 密码那一组：密码、显示或隐藏、复制、换一个。
-    fn password_block(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = space::S6;
-            let _ = muted(ui, p, s.password);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S8;
-                ui.set_min_height(size::CONTROL_LARGE);
-                let password = self.password.clone();
-                let shown = if self.show_password {
-                    password.clone()
-                } else {
-                    "•".repeat(password.chars().count())
-                };
-                ui.label(spaced(
-                    &shown,
-                    font::SECRET,
-                    Weight::Medium,
-                    font::SECRET_TRACKING,
-                    p.ink,
-                ));
-                let (eye, tip) = if self.show_password {
-                    (icon::EYE_SLASH, s.hide_password)
-                } else {
-                    (icon::EYE, s.show_password)
-                };
-                if icon_button(ui, p, eye, tip, ControlSize::Large).clicked() {
-                    self.show_password = !self.show_password;
-                }
-                if icon_button(ui, p, icon::COPY, s.copy_password, ControlSize::Large).clicked() {
-                    self.copy(ui, &password);
-                }
-                if icon_button(
-                    ui,
-                    p,
-                    icon::ARROWS_CLOCKWISE,
-                    s.new_password,
-                    ControlSize::Large,
-                )
-                .clicked()
-                {
-                    self.renew_password();
-                }
-            });
-        });
-    }
-
-    /// 状态那一组：状态标签，下面一句说明（现在是什么情况、怎么办）；正在被控时写明是谁，可以断开。
-    fn host_status_block(&mut self, ui: &mut egui::Ui, p: &Palette, badge: &HostBadge) {
-        let s = self.s;
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = space::S6;
-            let _ = pill(ui, p, badge.label, badge.signal);
-            ui.add(
-                egui::Label::new(text(badge.hint, font::SMALL, Weight::Regular).color(p.muted))
-                    .wrap(),
-            );
-            if self.server.server(s).is_err()
-                && self.service.is_none()
-                && link_button(ui, p, s.go_settings).clicked()
-            {
-                self.page = Page::Settings;
-            }
-            if let HostPhase::Busy { addr, peer, .. } = &self.phase {
-                let who = format!("{}  {addr}  {}", s.controller, short_fingerprint(peer));
-                ui.horizontal(|ui| {
-                    if danger_button(ui, p, s.disconnect, ControlSize::Small).clicked() {
-                        if let Some(host) = &self.host {
-                            host.kick();
-                        }
-                    }
-                    ui.add(egui::Label::new(text(&who, font::SMALL, Weight::Regular)).truncate())
-                        .on_hover_text(&who);
-                });
-            }
-        });
-    }
-
-    /// “这台电脑”：设备码、密码、允许别人连接的开关、状态。
-    fn this_pc_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
-        // 无人值守服务在跑：设备码是服务的，本程序不自己当被控端，也没有开关和临时密码
-        let service = self
-            .service
-            .as_ref()
-            .filter(|st| st.running)
-            .map(|st| st.code);
-        let mut on = self.phase.is_on();
-        // 权限不全时不能开启被控（关闭总是可以）。
-        let enabled = !matches!(self.phase, HostPhase::Stopping | HostPhase::Starting)
-            && (self.guide.ready || self.phase.is_on());
-        let mut toggled = false;
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if service.is_none() {
-                    ui.spacing_mut().item_spacing.x = space::S10;
-                    ui.label(s.allow_incoming);
-                    toggled = toggle(ui, p, &mut on, s.allow_incoming, enabled).changed();
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = space::S10;
-                    let _ = page_title(ui, s.this_pc);
-                    ui.add(egui::Label::new(RichText::new(&self.name).color(p.muted)).truncate());
-                });
-            });
-        });
-        if toggled {
-            self.set_hosting(on);
-        }
-        ui.add_space(space::S6);
-        let badge = match service {
-            Some(_) => HostBadge {
-                label: s.unattended,
-                signal: Signal::Direct,
-                hint: s.unattended_hint,
-            },
-            None => host_badge(
-                &self.phase,
-                self.server.server(s).is_ok(),
-                self.guide.ready,
-                s,
-            ),
-        };
-        let code = service.unwrap_or(self.device_code);
-        let waiting = service.is_some()
-            || (self.phase.is_on() && self.server.server(s).is_ok() && !self.register_failed);
-        panel(ui, p, |ui| {
-            let wide = ui.available_width() >= THIS_PC_WIDE;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S48;
-                self.code_block(ui, p, code, waiting);
-                if service.is_none() {
-                    self.password_block(ui, p);
-                }
-                if wide {
-                    self.host_status_block(ui, p, &badge);
-                }
-            });
-            if !wide {
-                ui.add_space(space::S14);
-                self.host_status_block(ui, p, &badge);
-            }
-        });
-        self.terminal_in_use(ui, p);
-    }
-
     /// 有人正在用这台电脑的终端：一直显示，被控端的人知道，并且一键就能关掉。
     fn terminal_in_use(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
@@ -1183,11 +1987,8 @@ impl App {
     /// 连接表单下面那一行：连接进度、没连上的原因（都在原地说，不弹窗）。
     fn connect_feedback(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        if let Some(e) = &self.form_error {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(icon::WARNING).color(p.problem.solid));
-                ui.add(egui::Label::new(RichText::new(e).color(p.problem.text)).wrap());
-            });
+        // 表单的错误写在输入框下面（见 connect_card），这里不重复
+        if self.form_error.is_some() {
             return;
         }
         // 最近发起的那一次连接
@@ -1274,84 +2075,6 @@ impl App {
         }
     }
 
-    /// “连接另一台电脑”：设备码或地址、连接、传文件；填了地址才出现密码那一行。
-    fn connect_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
-        ui.label(text(s.connect_heading, font::SUBTITLE, Weight::Semibold));
-        ui.add_space(space::S4);
-        let enter = |r: &egui::Response, ui: &egui::Ui| {
-            r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-        };
-        let ready = !self.form.addr.trim().is_empty();
-        let (mut go, mut files) = (false, false);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = space::S10;
-            // 先放右边的两个按钮，输入框用剩下的宽度
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                files = secondary_button(ui, p, s.send_files, ControlSize::Large, ready)
-                    .on_hover_text(s.files_after_connect)
-                    .clicked();
-                let label = format!("{}  {}", s.connect_this, icon::ARROW_RIGHT);
-                go = primary_button(ui, p, &label, ControlSize::Large, ready).clicked();
-                let r = big_input(ui, p, &mut self.form.addr, s.code_hint, false);
-                go |= enter(&r, ui);
-                if r.changed() {
-                    self.form_error = None;
-                }
-                if self.focus_addr {
-                    self.focus_addr = false;
-                    r.request_focus();
-                }
-            });
-        });
-        if ready {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S14;
-                ui.scope(|ui| {
-                    ui.set_max_width(size::INPUT_WIDTH + space::S48);
-                    let r = big_input(ui, p, &mut self.form_password, s.password_input_hint, true);
-                    go |= enter(&r, ui);
-                    if self.focus_password {
-                        self.focus_password = false;
-                        r.request_focus();
-                    }
-                });
-                // 记住密码：加密保存在本机（系统钥匙串用不了时不能勾，悬停说明原因）
-                let blocked = match &self.vault {
-                    Some(Err(e)) => Some(e.to_string()),
-                    Some(Ok(_)) | None => None,
-                };
-                let r = ui.add_enabled(
-                    blocked.is_none(),
-                    egui::Checkbox::new(&mut self.remember_password, s.remember_password),
-                );
-                if let Some(why) = blocked {
-                    let _ = r.on_disabled_hover_text(why);
-                }
-                if !self.show_pin && link_button(ui, p, s.verify_fingerprint).clicked() {
-                    self.show_pin = true;
-                }
-            });
-            if self.show_pin || !self.form.pin.is_empty() {
-                let _ = muted(ui, p, s.pin);
-                let r = big_input(ui, p, &mut self.form.pin, "", false);
-                go |= enter(&r, ui);
-            }
-        }
-        if (go || files) && ready {
-            if files {
-                if !self.reuse_session(Intent::Files) {
-                    self.launch.set(&self.form.remembered(), Intent::Files);
-                    self.connect_from_form();
-                }
-            } else {
-                self.launch.clear();
-                self.connect_from_form();
-            }
-        }
-        self.connect_feedback(ui, p);
-    }
-
     /// 从设备列表发起连接：填好表单（有保存的密码就填上）。有密码就直接连，没有就把光标放到密码框。
     fn connect_device(&mut self, id: Id, intent: Intent) {
         let Some(device) = self.book.device(id).cloned() else {
@@ -1395,6 +2118,40 @@ impl App {
                 self.connect_device(id, Intent::Terminal);
                 Ok(())
             }
+            Act::Reason(id) => {
+                self.reason_of = if self.reason_of == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                };
+                Ok(())
+            }
+            Act::RemoveHistory(id) => {
+                let found = self.book.device(id).map(|d| (d.title(), d.last_used));
+                match found {
+                    Some((title, last)) => {
+                        let result = self.book.forget_history(id, now);
+                        if result.is_ok() {
+                            self.history_undo = Some(Undo::new(
+                                vec![(id, last)],
+                                s.recent_removed.replace("{name}", &title),
+                                Instant::now(),
+                            ));
+                        }
+                        result
+                    }
+                    None => Ok(()),
+                }
+            }
+            Act::ClearHistory => self.book.clear_history(now).map(|saved| {
+                if !saved.is_empty() {
+                    self.history_undo = Some(Undo::new(
+                        saved,
+                        s.recent_cleared.to_owned(),
+                        Instant::now(),
+                    ));
+                }
+            }),
             Act::Favorite(id, on) => self.book.set_favorite(id, on, now),
             Act::Move(id, group) => self.book.move_device(id, group, now),
             Act::Copy(id) => {
@@ -1489,9 +2246,64 @@ impl App {
         }
     }
 
-    /// 设备的“更多操作”菜单（“…”按钮和右键是同一份）。
-    fn device_menu(&self, ui: &mut egui::Ui, device: &Device, acts: &mut Vec<Act>) {
+    /// 改名：设备行的菜单点了“改名”，列表上方出现输入框（回车确定，失焦取消）。
+    fn rename_bar(&mut self, ui: &mut egui::Ui, p: &Palette, acts: &mut Vec<Act>) {
         let s = self.s;
+        let Some(Editing::RenameDevice(id)) = self.editing.as_ref().map(|(e, ..)| e.clone()) else {
+            return;
+        };
+        let title = self.book.device(id).map(Device::title).unwrap_or_default();
+        notice(ui, p, Signal::Idle, |ui, colors| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    text(format!("{}  {title}", s.rename), font::BODY, Weight::Medium)
+                        .color(colors.text),
+                );
+                self.edit_field(ui, p, s.device_name_hint, acts);
+            });
+        });
+        ui.add_space(space::S8);
+    }
+
+    /// 设备页底部的状态条：在线数；服务器没连上时说在线状态不可用。
+    fn devices_status_line(&self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let devices = self.book.devices();
+        let known: Vec<_> = devices.iter().filter(|d| d.via_server()).collect();
+        let online = known
+            .iter()
+            .filter(|d| self.presence.status(d) == super::presence::Presence::Online)
+            .count();
+        let registered = self.device_code.is_some()
+            || self
+                .service
+                .as_ref()
+                .is_some_and(|st| st.running && st.code.is_some());
+        let (state, _) = server_badge(self.server.server(s).is_ok(), registered, s);
+        let line = if registered {
+            format!(
+                "{state} · {}",
+                s.devices_online_count
+                    .replace("{on}", &online.to_string())
+                    .replace("{total}", &known.len().to_string())
+            )
+        } else {
+            format!("{state} · {}", s.devices_status_unknown)
+        };
+        ui.add_space(space::S8);
+        let _ = muted(ui, p, &line);
+    }
+}
+
+/// 设备菜单的内容（设备行的“…”和右键用；`groups` 是现有分组：编号、深度、名字）。
+fn device_menu_ui(
+    ui: &mut egui::Ui,
+    s: &Strings,
+    device: &Device,
+    groups: &[(Id, usize, String)],
+    acts: &mut Vec<Act>,
+) {
+    {
         let id = device.id;
         let favorite = if device.favorite {
             s.remove_favorite
@@ -1507,6 +2319,12 @@ impl App {
             .clicked()
         {
             acts.push(Act::Terminal(id));
+        }
+        if ui
+            .button(format!("{}  {}", icon::FOLDER, s.row_files))
+            .clicked()
+        {
+            acts.push(Act::Files(id));
         }
         if ui.button(s.rename).clicked() {
             acts.push(Act::Edit(Editing::RenameDevice(id)));
@@ -1527,13 +2345,13 @@ impl App {
             {
                 acts.push(Act::Move(id, None));
             }
-            for (group, depth, name) in self.book.group_list() {
-                let label = format!("{}{name}", "    ".repeat(depth));
+            for (group, depth, name) in groups {
+                let label = format!("{}{name}", "    ".repeat(*depth));
                 if ui
-                    .button(here(device.group == Some(group), label))
+                    .button(here(device.group == Some(*group), label))
                     .clicked()
                 {
-                    acts.push(Act::Move(id, Some(group)));
+                    acts.push(Act::Move(id, Some(*group)));
                 }
             }
             ui.separator();
@@ -1549,131 +2367,9 @@ impl App {
             acts.push(Act::Forget(id));
         }
     }
+}
 
-    /// 设备表里的一行：名称（下面是系统）、设备码、上次连接；鼠标停在这一行或用键盘走到它时，右边出现操作。
-    fn device_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        device: &Device,
-        depth: usize,
-        acts: &mut Vec<Act>,
-    ) {
-        let s = self.s;
-        let id = device.id;
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), ROW_HEIGHT),
-            egui::Sense::click(),
-        );
-        let editing = matches!(&self.editing, Some((Editing::RenameDevice(e), ..)) if *e == id);
-        // 两行交界的那一个像素只算下面那一行
-        let active = ui.rect_contains_pointer(rect.with_max_y(rect.bottom() - 1.0))
-            || response.has_focus()
-            || response.context_menu_opened()
-            || self.menu_open == Some(id);
-        if active {
-            ui.painter().rect_filled(rect, 0.0, p.row_hover);
-        }
-        ui.painter().hline(
-            rect.x_range(),
-            rect.bottom(),
-            egui::Stroke::new(size::LINE, p.line_soft),
-        );
-        let cols = columns(rect);
-        let indent = space::S16 + indent_of(depth);
-        // 名称
-        let mut cell = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(
-                    cols.name
-                        .shrink2(egui::vec2(0.0, space::S8))
-                        .with_min_x(cols.name.left() + indent),
-                )
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        cell.label(text(os_icon(device.os), font::ICON, Weight::Regular).color(p.muted));
-        if editing {
-            self.edit_field(&mut cell, p, s.device_name_hint, acts);
-        } else {
-            let title = device.title();
-            let name = if device.favorite {
-                format!("{title}  {}", icon::STAR)
-            } else {
-                title
-            };
-            let name = egui::Label::new(text(name, font::BODY, Weight::Medium)).truncate();
-            // 名字下面一行：在线状态（圆点加文字，不只靠颜色；原来这里写系统名，图标已经表示了）
-            let status = self.presence.status(device);
-            let label = status.text(unix_now(), s);
-            cell.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add(name);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = space::S6;
-                    let _ = dot(ui, p, status.signal());
-                    let line = ui.add(
-                        egui::Label::new(text(&label, font::SMALL, Weight::Regular).color(p.muted))
-                            .truncate(),
-                    );
-                    // 状态未知的原因可能比这一行长，停在上面能看全
-                    let _ = line.on_hover_text(&label);
-                });
-            });
-        }
-        // 设备码、上次连接
-        let (code, _) = device.code();
-        let mut cell = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(cols.code)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        cell.add(egui::Label::new(code).truncate());
-        let mut cell = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(cols.last)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        cell.label(RichText::new(ago(unix_now(), device.last_used, s)).color(p.muted));
-        // 操作
-        if active && !editing {
-            let mut cell = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(cols.actions)
-                    .layout(Layout::right_to_left(Align::Center)),
-            );
-            cell.spacing_mut().item_spacing.x = space::S6;
-            let tip = s.more_actions.replace("{name}", &device.title());
-            let more = icon_button(&mut cell, p, icon::DOTS_THREE, &tip, ControlSize::Medium);
-            let open = egui::Popup::menu(&more)
-                .show(|ui| self.device_menu(ui, device, acts))
-                .is_some();
-            self.menu_open = if open {
-                Some(id)
-            } else {
-                self.menu_open.filter(|m| *m != id)
-            };
-            if secondary_button(&mut cell, p, s.row_terminal, ControlSize::Medium, true)
-                .on_hover_text(s.terminal_after_connect)
-                .clicked()
-            {
-                acts.push(Act::Terminal(id));
-            }
-            if secondary_button(&mut cell, p, s.row_files, ControlSize::Medium, true).clicked() {
-                acts.push(Act::Files(id));
-            }
-            if primary_button(&mut cell, p, s.connect_this, ControlSize::Medium, true).clicked() {
-                acts.push(Act::Connect(id));
-            }
-        }
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, device.title())
-        });
-        if response.double_clicked() {
-            acts.push(Act::Connect(id));
-        }
-        response.context_menu(|ui| self.device_menu(ui, device, acts));
-    }
-
+impl App {
     /// 分组那一行：折叠箭头、名称、里面有几台；点一下折叠或展开，菜单里新建下级、改名、删除。
     fn group_row(
         &mut self,
@@ -1772,78 +2468,43 @@ impl App {
         self.edit_field(&mut cell, p, hint, acts);
     }
 
-    /// 表头。
-    fn table_header(&self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
-        let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), HEADER_HEIGHT),
-            egui::Sense::hover(),
-        );
-        ui.painter().hline(
-            rect.x_range(),
-            rect.bottom(),
-            egui::Stroke::new(size::LINE, p.line),
-        );
-        let cols = columns(rect);
-        let name = cols.name.with_min_x(cols.name.left() + space::S16);
-        for (rect, label, layout) in [
-            (name, s.col_name, Layout::left_to_right(Align::Center)),
-            (
-                cols.code,
-                s.device_code,
-                Layout::left_to_right(Align::Center),
-            ),
-            (cols.last, s.col_last, Layout::left_to_right(Align::Center)),
-            (
-                cols.actions,
-                s.col_actions,
-                Layout::right_to_left(Align::Center),
-            ),
-        ] {
-            let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
-            cell.label(text(label, font::SMALL, Weight::Medium).color(p.muted));
-        }
-    }
-
     /// “设备”：最近、收藏、分组（树）、同一网络。
     fn devices_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         let mut acts = Vec::new();
-        ui.horizontal(|ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let options = Tab::ALL.map(|tab| (tab, tab.label(s)));
-                if segmented(ui, p, &mut self.tab, &options) {
-                    self.editing = None;
-                    self.book_error = None;
-                }
-                if self.tab == Tab::Groups {
-                    let label = format!("{}  {}", icon::PLUS, s.new_group);
-                    if secondary_button(ui, p, &label, ControlSize::Small, true).clicked() {
-                        acts.push(Act::Edit(Editing::NewGroup { parent: None }));
-                    }
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.label(text(s.nav_devices, font::SUBTITLE, Weight::Semibold));
-                });
+        // “最近”“收藏”的页签在列表标题行里（和搜索、筛选同一行）；其余页签自己放一行，靠左
+        if !matches!(self.tab, Tab::Recent | Tab::Favorites) {
+            ui.horizontal(|ui| {
+                self.device_tabs(ui, p, &mut acts);
             });
-        });
-        ui.add_space(space::S4);
+            ui.add_space(space::S8);
+        }
         if let Some(e) = self.book_error.clone() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(icon::WARNING).color(p.problem.solid));
                 ui.label(RichText::new(e).color(p.problem.text));
             });
         }
+        if matches!(self.tab, Tab::Recent | Tab::Favorites) {
+            // 和首页“最近连接”同一个列表：搜索、在线筛选、行内常显示的动作
+            for act in std::mem::take(&mut acts) {
+                self.apply(ui, act);
+            }
+            self.recent_section(ui, p, Some(self.tab));
+            self.devices_status_line(ui, p);
+            return;
+        }
         let rows: Vec<Row> = match self.tab {
-            Tab::Recent => device_rows(&self.presence.online_first(self.book.recent(RECENT_SHOWN))),
-            Tab::Favorites => device_rows(&self.presence.online_first(self.book.favorites())),
             Tab::Groups => self.book.tree(),
-            Tab::Network => Vec::new(),
+            Tab::Recent | Tab::Favorites | Tab::Network => Vec::new(),
         };
+        let groups = self.book.group_list();
+        let wide = ui.available_width() >= HISTORY_WIDE;
         let new_group = match &self.editing {
             Some((Editing::NewGroup { parent }, ..)) if self.tab == Tab::Groups => Some(*parent),
             Some(_) | None => None,
         };
+        self.rename_bar(ui, p, &mut acts);
         egui::Frame::new()
             .fill(p.surface)
             .stroke(egui::Stroke::new(size::LINE, p.line))
@@ -1861,7 +2522,6 @@ impl App {
                     empty_state(ui, p, glyph, self.tab.empty(s));
                     return;
                 }
-                self.table_header(ui, p);
                 if new_group == Some(None) {
                     self.new_group_row(ui, p, 0, &mut acts);
                 }
@@ -1906,9 +2566,14 @@ impl App {
                                 egui::Stroke::new(size::LINE, p.line_soft),
                             );
                         }
-                        Row::Device { id, depth } => {
+                        Row::Device { id, .. } => {
                             if let Some(device) = self.book.device(*id).cloned() {
-                                self.device_row(ui, p, &device, *depth, &mut acts);
+                                let status = self.presence.status(&device);
+                                let row = history::row(&device, &status, unix_now(), s);
+                                let menu = Some((&device, groups.as_slice()));
+                                ui.push_id(*id, |ui| {
+                                    history_row(ui, p, s, &row, wide, menu, &mut acts);
+                                });
                             }
                         }
                     }
@@ -1917,52 +2582,209 @@ impl App {
         for act in acts {
             self.apply(ui, act);
         }
+        self.devices_status_line(ui, p);
     }
 
-    /// 主页面：这台电脑、连接另一台电脑、设备。
+    /// 首页：这台电脑、连接远程电脑，下面是最近连接（列表自己滚动）。
     fn home_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
-        self.permission_guide(ui, p);
-        self.this_pc_section(ui, p);
-        ui.add_space(space::S36 - space::S8);
-        self.connect_section(ui, p);
-        ui.add_space(space::S36 - space::S8);
-        self.devices_section(ui, p);
-    }
-
-    /// “文件管理”页。文件管理走一个会话的连接（远程画面的，或只开文件的）：没有会话时说明怎么开始，有就打开文件管理。
-    fn files_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
-        let _ = page_title(ui, s.file_transfer);
+        self.page_header(ui, p, s.home_title);
+        self.permission_guide(ui, p);
+        if ui.available_width() >= HOME_CARDS_WIDE {
+            // 两栏同一个比例（中英文一样）：左 52%、右 48%
+            let gap = space::S12;
+            let right_w = (ui.available_width() - gap) * 0.48;
+            let left_w = ui.available_width() - gap - right_w;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(left_w);
+                        self.this_pc_card(ui, p);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(right_w);
+                        self.connect_card(ui, p);
+                    },
+                );
+            });
+        } else {
+            self.this_pc_card(ui, p);
+            ui.add_space(space::S12);
+            self.connect_card(ui, p);
+        }
+        self.terminal_in_use(ui, p);
+        ui.add_space(space::S20);
+        self.recent_section(ui, p, None);
+    }
+
+    /// 有没有会话可以开文件管理：已经有文件连接，或者有一个活着的远程画面（可以另连一条文件的）。
+    fn can_open_files(&self) -> bool {
+        self.views.iter().any(|(v, _)| {
+            Tool::Files.serves(v.purpose())
+                || (v.purpose().picture() && super::launch::alive(v.phase()))
+        })
+    }
+
+    /// 打开文件管理。文件管理走一个会话的连接（只开文件的，或者按远程画面的信息另连一条）。
+    fn open_file_manager(&mut self) {
+        let has_files = self
+            .views
+            .iter()
+            .any(|(v, _)| Tool::Files.serves(v.purpose()));
+        // 只开着远程画面：点了另连一条文件的连接（不用画面那条）
+        let picture = self
+            .views
+            .iter()
+            .find(|(v, _)| v.purpose().picture() && super::launch::alive(v.phase()))
+            .map(|(v, _)| (v.title().to_owned(), v.origin().cloned()));
+        match picture.filter(|_| !has_files) {
+            Some((title, origin)) => self.open_beside(&title, origin, Intent::Files),
+            None => self.files.open = true,
+        }
+    }
+
+    /// 设置：左边分组导航，右边是选中的那一组（内容最宽 640，行宽可读）。
+    fn settings_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        self.page_header(ui, p, s.nav_settings);
+        let mut group = self.settings_group;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(SETTINGS_NAV_WIDTH);
+                ui.spacing_mut().item_spacing.y = space::S4;
+                for g in SettingsGroup::ALL {
+                    if nav_item(ui, p, g.glyph(), g.label(s), g == group).clicked() {
+                        group = g;
+                    }
+                }
+            });
+            ui.add_space(space::S16);
+            ui.vertical(|ui| {
+                ui.set_max_width(SETTINGS_CONTENT_WIDTH.min(ui.available_width()));
+                match group {
+                    SettingsGroup::General => self.settings_general(ui, p),
+                    SettingsGroup::ThisPc => self.settings_this_pc(ui, p),
+                    SettingsGroup::Network => self.settings_network(ui, p),
+                    SettingsGroup::About => self.settings_about(ui, p),
+                }
+            });
+        });
+        self.settings_group = group;
+    }
+
+    /// 设置·通用：开机自启、语言、外观、日志。
+    fn settings_general(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        if let Some(status) = self.bg.settings_card(ui, p, s) {
+            self.status = status;
+        }
         ui.add_space(space::S12);
         panel(ui, p, |ui| {
-            let has_files = self
-                .views
-                .iter()
-                .any(|(v, _)| Tool::Files.serves(v.purpose()));
-            // 只开着远程画面：点了另连一条文件的连接（不用画面那条）
-            let picture = self
-                .views
-                .iter()
-                .find(|(v, _)| v.purpose().picture() && super::launch::alive(v.phase()))
-                .map(|(v, _)| (v.title().to_owned(), v.origin().cloned()));
-            if !has_files && picture.is_none() {
-                empty_state(ui, p, icon::FOLDER_OPEN, s.files_need_session);
-            } else if primary_button(ui, p, s.open_files, ControlSize::Large, true).clicked() {
-                match picture.filter(|_| !has_files) {
-                    Some((title, origin)) => self.open_beside(&title, origin, Intent::Files),
-                    None => self.files.open = true,
+            section_title(ui, s.section_general, |_| {});
+            if self.font_fallback_missing {
+                notice(ui, p, Signal::Relay, |ui, colors| {
+                    ui.add(
+                        egui::Label::new(RichText::new(s.font_fallback_missing).color(colors.text))
+                            .wrap(),
+                    );
+                });
+                ui.add_space(space::S8);
+            }
+            ui.horizontal(|ui| {
+                ui.label(format!("{}:", s.language));
+                self.language_menu(ui, p);
+            });
+            ui.horizontal(|ui| {
+                ui.label(format!("{}:", s.appearance));
+                let mut chosen = self.appearance;
+                ui.selectable_value(&mut chosen, Appearance::System, s.appearance_system);
+                ui.selectable_value(&mut chosen, Appearance::Light, s.appearance_light);
+                ui.selectable_value(&mut chosen, Appearance::Dark, s.appearance_dark);
+                if chosen != self.appearance {
+                    self.appearance = chosen;
+                    chosen.apply(ui.ctx());
+                    if let Err(e) = chosen.save(&self.data_dir) {
+                        self.status = Status::error(e.to_string());
+                    }
+                }
+            });
+            if ui
+                .button(format!("{}  {}", icon::FOLDER_OPEN, s.open_logs))
+                .clicked()
+            {
+                self.status = match open_folder(&self.data_dir.join("logs")) {
+                    Ok(()) => Status::info(self.data_dir.join("logs").display().to_string()),
+                    Err(e) => Status::error(e),
+                };
+            }
+            let mut records = self.diag_records;
+            if ui
+                .checkbox(&mut records, s.diag_records)
+                .on_hover_text(s.diag_records_hint)
+                .changed()
+            {
+                match crate::diag_record::set_enabled(&self.data_dir, records) {
+                    Ok(()) => self.diag_records = records,
+                    Err(e) => self.status = Status::error(e.to_string()),
                 }
             }
         });
+        ui.add_space(space::S12);
     }
 
-    fn settings_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// 设置·这台电脑：允许远程终端、远程重启和关机。
+    fn settings_this_pc(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        ui.label(text(s.nav_settings, font::TITLE, Weight::Semibold));
-        ui.add_space(space::S14);
+        self.refresh_permissions(ui.ctx());
+        panel(ui, p, |ui| {
+            section_title(ui, s.perm_check_title, |_| {});
+            for (what, ok, glyph) in [
+                (s.perm_screen_what, self.perms.screen_capture, icon::MONITOR),
+                (
+                    s.perm_input_what,
+                    self.perms.input_injection,
+                    icon::CURSOR_CLICK,
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(text(glyph, font::ICON, Weight::Regular).color(p.muted));
+                    ui.label(text(what, font::BODY, Weight::Regular));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ok {
+                            let _ = pill(ui, p, s.perm_granted, Signal::Direct);
+                        } else {
+                            if secondary_button(ui, p, s.perm_check_fix, ControlSize::Small, true)
+                                .clicked()
+                            {
+                                self.page = Page::Permissions;
+                            }
+                            let _ = pill(ui, p, s.perm_missing, Signal::Relay);
+                        }
+                    });
+                });
+                ui.add_space(space::S4);
+            }
+        });
+        ui.add_space(space::S12);
+        self.terminal_settings(ui, p);
+        ui.add_space(space::S12);
+        self.power_settings(ui, p);
+        ui.add_space(space::S12);
+    }
 
+    /// 设置·网络：服务器、打不通时、端口和本机地址。
+    fn settings_network(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        self.relay_policy_card(ui, p);
+        ui.add_space(space::S12);
         panel(ui, p, |ui| {
             section_title(ui, s.section_server, |_| {});
             let _ = muted(ui, p, s.via_server);
@@ -2040,15 +2862,6 @@ impl App {
             }
         });
         ui.add_space(space::S12);
-        if let Some(status) = self.bg.settings_card(ui, p, s) {
-            self.status = status;
-        }
-        ui.add_space(space::S12);
-        self.terminal_settings(ui, p);
-        ui.add_space(space::S12);
-        self.power_settings(ui, p);
-        ui.add_space(space::S12);
-
         panel(ui, p, |ui| {
             section_title(ui, s.section_network, |ui| {
                 if icon_button(ui, p, icon::ARROWS_CLOCKWISE, s.refresh, ControlSize::Small)
@@ -2113,59 +2926,34 @@ impl App {
             }
         });
         ui.add_space(space::S12);
+    }
 
+    /// “打不通时”：每次询问、自动用中继、不用中继。先做界面和配置项，网络层接入后按它决定。
+    fn relay_policy_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
         panel(ui, p, |ui| {
-            section_title(ui, s.section_general, |_| {});
-            if self.font_fallback_missing {
-                notice(ui, p, Signal::Relay, |ui, colors| {
-                    ui.add(
-                        egui::Label::new(RichText::new(s.font_fallback_missing).color(colors.text))
-                            .wrap(),
-                    );
-                });
-                ui.add_space(space::S8);
+            section_title(ui, s.relay_title, |_| {});
+            let _ = muted(ui, p, s.relay_hint);
+            ui.add_space(space::S8);
+            let mut chosen = self.relay_policy;
+            for policy in super::settings::RelayPolicy::ALL {
+                theme::radio(ui, p, &mut chosen, policy, policy.label(s));
             }
-            ui.horizontal(|ui| {
-                ui.label(format!("{}:", s.language));
-                self.language_switch(ui);
-            });
-            ui.horizontal(|ui| {
-                ui.label(format!("{}:", s.appearance));
-                let mut chosen = self.appearance;
-                ui.selectable_value(&mut chosen, Appearance::System, s.appearance_system);
-                ui.selectable_value(&mut chosen, Appearance::Light, s.appearance_light);
-                ui.selectable_value(&mut chosen, Appearance::Dark, s.appearance_dark);
-                if chosen != self.appearance {
-                    self.appearance = chosen;
-                    chosen.apply(ui.ctx());
-                    if let Err(e) = chosen.save(&self.data_dir) {
-                        self.status = Status::error(e.to_string());
-                    }
-                }
-            });
-            if ui
-                .button(format!("{}  {}", icon::FOLDER_OPEN, s.open_logs))
-                .clicked()
-            {
-                self.status = match open_folder(&self.data_dir.join("logs")) {
-                    Ok(()) => Status::info(self.data_dir.join("logs").display().to_string()),
-                    Err(e) => Status::error(e),
+            if chosen != self.relay_policy {
+                self.relay_policy = chosen;
+                self.status = match chosen.save(&self.data_dir) {
+                    Ok(()) => Status::info(s.saved),
+                    Err(e) => Status::error(e.to_string()),
                 };
             }
-            let mut records = self.diag_records;
-            if ui
-                .checkbox(&mut records, s.diag_records)
-                .on_hover_text(s.diag_records_hint)
-                .changed()
-            {
-                match crate::diag_record::set_enabled(&self.data_dir, records) {
-                    Ok(()) => self.diag_records = records,
-                    Err(e) => self.status = Status::error(e.to_string()),
-                }
-            }
+            ui.add_space(space::S6);
+            let _ = muted(ui, p, s.relay_pending);
         });
-        ui.add_space(space::S12);
+    }
 
+    /// 设置·关于：版本、指纹。
+    fn settings_about(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
         panel(ui, p, |ui| {
             section_title(ui, s.section_about, |_| {});
             ui.label(format!(
@@ -2232,7 +3020,7 @@ impl App {
             Os::MacOs { major, .. } => major,
             Os::Windows | Os::LinuxX11 | Os::LinuxWayland | Os::Other => 15,
         };
-        let english = std::ptr::eq(s, strings(Lang::En));
+        let english = std::ptr::eq(s, strings(super::i18n::Lang::En));
         let names = mac_settings_names(major, english);
         ui.label(text(s.perm_title, font::TITLE, Weight::Semibold));
         ui.add_space(space::S4);
@@ -2392,45 +3180,97 @@ impl App {
         });
     }
 
-    /// 左侧导航栏：品牌、页面、服务器和本机网络的状态。
+    /// 左侧导航栏：首页、设备、传输（带进行中数量）、设置；底部服务器和网络状态、语言和外观、品牌。
     fn sidebar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        ui.add_space(space::S24);
-        ui.horizontal(|ui| {
-            ui.add_space(space::S8);
-            ui.spacing_mut().item_spacing.x = space::S10;
-            let _ = brand_mark(ui, p, font::ICON_LARGE);
-            ui.label(text("PeerDesk", font::SUBTITLE, Weight::Semibold));
-        });
-        ui.add_space(space::S20);
+        ui.add_space(space::S16);
         ui.spacing_mut().item_spacing.y = space::S4;
+        let active = self.files.active_transfers();
         for (page, glyph, label) in [
-            (Page::Home, icon::MONITOR, s.nav_devices),
-            (Page::Files, icon::FOLDER, s.file_transfer),
+            (Page::Home, icon::HOUSE, s.nav_start),
+            (Page::Devices, icon::DESKTOP, s.nav_devices),
+            (Page::Transfers, icon::ARROWS_LEFT_RIGHT, s.nav_transfers),
             (Page::Settings, icon::SLIDERS_HORIZONTAL, s.nav_settings),
         ] {
-            if nav_item(ui, p, glyph, label, self.page == page).clicked() {
+            let response = nav_item(ui, p, glyph, label, self.page == page);
+            if page == Page::Transfers && active > 0 {
+                // 进行中的数量：右侧的小胶囊
+                let badge = egui::Rect::from_center_size(
+                    egui::pos2(response.rect.right() - space::S20, response.rect.center().y),
+                    egui::vec2(space::S24, space::S20 - space::S2),
+                );
+                ui.painter().rect_filled(badge, radius::PILL, p.accent.soft);
+                ui.painter().text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    active.to_string(),
+                    theme::font_id(font::CAPTION, Weight::Medium),
+                    p.accent.text,
+                );
+                let _ = response
+                    .clone()
+                    .on_hover_text(s.transfers_count.replace("{n}", &active.to_string()));
+            }
+            if response.clicked() {
                 self.page = page;
             }
         }
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             ui.spacing_mut().item_spacing.y = space::S2;
-            ui.add_space(space::S14);
+            ui.add_space(space::S8);
+            // 从下往上排：品牌块、语言和外观、分隔线、网络、服务器
+            let brand = ui
+                .horizontal(|ui| {
+                    ui.add_space(space::S4);
+                    ui.spacing_mut().item_spacing.x = space::S10;
+                    let _ = brand_mark(ui, p, font::ICON_LARGE + space::S6);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(text("PeerDesk", font::BODY, Weight::Semibold));
+                        let version = s.brand_site.replace("{version}", env!("CARGO_PKG_VERSION"));
+                        ui.label(text(version, font::CAPTION, Weight::Regular).color(p.muted));
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            let tip = format!(
+                "{} (v{} · {})",
+                s.open_website_tip,
+                env!("CARGO_PKG_VERSION"),
+                env!("PEERDESK_COMMIT")
+            );
+            let brand = brand.on_hover_text(tip);
+            brand.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Link, true, s.open_website_tip)
+            });
+            if brand.hovered() {
+                ui.painter().text(
+                    egui::pos2(brand.rect.right() - space::S8, brand.rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    icon::ARROW_SQUARE_OUT,
+                    theme::font_id(font::ICON, Weight::Regular),
+                    p.muted,
+                );
+            }
+            if brand.clicked() {
+                open_url(update::WEBSITE);
+            }
+            ui.add_space(space::S6);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S4;
+                self.language_menu(ui, p);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.appearance_switch(ui, p);
+                });
+            });
+            ui.add_space(space::S6);
+            ui.separator();
             let indent = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
                 ui.horizontal(|ui| {
                     ui.add_space(space::S10);
                     add(ui);
                 });
             };
-            // 从下往上排：版本号、网络、服务器
-            indent(ui, &mut |ui| {
-                let version = format!(
-                    "v{} · {}",
-                    env!("CARGO_PKG_VERSION"),
-                    env!("PEERDESK_COMMIT")
-                );
-                ui.label(text(version, font::CAPTION, Weight::Regular).color(p.muted));
-            });
             if let Some(hint) = nat_hint(self.net.as_ref(), s) {
                 indent(ui, &mut |ui| {
                     // 英文这句比侧边栏宽：换行，不把侧边栏撑宽
@@ -2451,8 +3291,6 @@ impl App {
                 let _ = dot(ui, p, signal);
                 ui.add(egui::Label::new(text(label, font::SMALL, Weight::Regular)).wrap());
             });
-            ui.add_space(space::S10);
-            ui.separator();
         });
     }
 
@@ -2535,7 +3373,15 @@ impl eframe::App for App {
             self.start_hosting();
         }
         self.poll_host();
+        // 截图台：设备码固定显示（被控端启动时会清掉它）
+        if let Some(code) = std::env::var(CODE_DEMO_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+        {
+            self.device_code = Some(code);
+        }
         self.poll_presence(ctx);
+        self.poll_update(ctx);
 
         let p = Palette::of(ctx);
         egui::SidePanel::left("nav")
@@ -2557,39 +3403,55 @@ impl eframe::App for App {
                 );
                 self.sidebar(ui, &p);
             });
-        egui::TopBottomPanel::bottom("status")
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(pad(space::S44, space::S8)),
-            )
-            .show(ctx, |ui| {
-                ui.set_min_height(20.0);
-                self.status_line(ui, &p);
-            });
+        // 中央区域的范围（侧栏之后）：状态行画在它底部的留白里，不另占一条
+        let body = ctx.available_rect();
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(pad(space::S44, space::S36)),
-            )
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
+                left: MAIN_MARGIN,
+                right: MAIN_MARGIN,
+                top: 36,
+                bottom: 28,
+            }))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| match self.page {
-                    Page::Home => self.home_page(ui, &p),
-                    Page::Files => self.files_page(ui, &p),
-                    Page::Settings => self.settings_page(ui, &p),
-                    Page::Permissions => self.permissions_page(ui, &p),
-                });
+                self.panel_height = ui.available_height();
+                // 每页只留一个滚动区域：设备页和传输页的列表自己滚，外层不再套一层；
+                // 其余页（首页、设置、权限）整页滚
+                match self.page {
+                    Page::Devices => self.devices_page(ui, &p),
+                    Page::Transfers => self.transfers_page(ui, &p),
+                    Page::Home | Page::Settings | Page::Permissions => {
+                        // 滚动条占自己的一条（不浮在卡片上），不压卡片边
+                        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                        egui::ScrollArea::vertical().show(ui, |ui| match self.page {
+                            Page::Home => self.home_page(ui, &p),
+                            Page::Settings => self.settings_page(ui, &p),
+                            Page::Permissions => self.permissions_page(ui, &p),
+                            Page::Devices | Page::Transfers => {}
+                        });
+                    }
+                }
             });
 
+        // 状态行：中央区域底部的留白里（没有状态时什么都不画）
+        egui::Area::new(egui::Id::new("status-line"))
+            .fixed_pos(egui::pos2(
+                body.left() + f32::from(MAIN_MARGIN),
+                body.bottom() - 26.0,
+            ))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| self.status_line(ui, &p));
         self.show_toast(ctx, &p);
+        self.show_history_undo(ctx, &p);
         let s = self.s;
         let mut remembered = Vec::new();
         let mut open_files = None;
         let mut open_terminal = None;
+        let mut pasted = None;
+        let mut stopped: Vec<String> = Vec::new();
         // 重启对方电脑后在等它回来的窗口：把订阅看到的对方状态交给它
         for (viewer, _) in &mut self.views {
+            // 关画面窗口时要问“还有文件在传，继续在后台吗”：告诉它这台设备上还有几个没传完
+            viewer.set_busy_transfers(self.files.active_on(viewer.title()));
             if viewer.power_waiting() {
                 let state = viewer
                     .book_addr()
@@ -2608,6 +3470,16 @@ impl eframe::App for App {
             if outcome.open_terminal {
                 open_terminal = Some((viewer.title().to_owned(), viewer.origin().cloned()));
             }
+            if outcome.pasted {
+                pasted = Some((
+                    viewer.title().to_owned(),
+                    viewer.origin().cloned(),
+                    outcome.peer.1.clone(),
+                ));
+            }
+            if outcome.stop_transfers {
+                stopped.push(viewer.title().to_owned());
+            }
             // 认证通过、握手完成（对方的系统和电脑名到了）才记进最近连接：以前链路一通就记，
             // 那时名字还没到，记录里一直没有电脑名；密码输错的连接也被记了进去
             if outcome.established {
@@ -2617,6 +3489,12 @@ impl eframe::App for App {
             }
             outcome.open
         });
+        for title in stopped {
+            self.files.stop_device(&title);
+        }
+        if let Some((title, origin, name)) = pasted {
+            self.on_paste(&title, origin, &name);
+        }
         // 文件管理：走这台设备自己的文件连接（不用画面、终端那条）
         if let Some((title, origin)) = open_files {
             self.open_beside(&title, origin, Intent::Files);
@@ -2675,6 +3553,223 @@ impl eframe::App for App {
     }
 }
 
+/// 用系统浏览器打开网址。
+fn open_url(url: &str) {
+    let program = if cfg!(target_os = "windows") {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    if let Err(e) = std::process::Command::new(program).arg(url).spawn() {
+        log::warn!("打开网址失败 {url}：{e}");
+    }
+}
+
+/// 状态点：在线绿色实心、离线灰色空心、状态未知灰圈带问号、检查中灰色实心。旁边一定有字。
+fn status_dot(painter: &egui::Painter, center: egui::Pos2, p: &Palette, dot: history::Dot) {
+    match dot {
+        history::Dot::Online => theme::paint_dot(painter, center, p, Signal::Direct),
+        history::Dot::Offline => theme::paint_dot(painter, center, p, Signal::Idle),
+        history::Dot::Checking => {
+            painter.circle_filled(center, size::DOT / 2.0, p.line_strong);
+        }
+        history::Dot::Unknown => {
+            painter.circle_stroke(
+                center,
+                size::DOT,
+                egui::Stroke::new(size::DOT_RING, p.idle.solid),
+            );
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                "?",
+                theme::font_id(font::CAPTION, Weight::Medium),
+                p.idle.text,
+            );
+        }
+    }
+}
+
+/// 最近连接的一行：状态点、系统图标、名称和第二行、上次连接，右边 远程控制 / 终端 / 文件 / ×。
+/// 离线的行主按钮是“查看原因”，终端、文件不能点。窄的时候不显示时间，终端、文件只剩图标。
+fn history_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    s: &Strings,
+    row: &history::Row,
+    wide: bool,
+    menu: Option<RowMenu<'_>>,
+    acts: &mut Vec<Act>,
+) {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), size::DEVICE_ROW),
+        egui::Sense::click(),
+    );
+    let hot = ui.rect_contains_pointer(rect.with_max_y(rect.bottom() - 1.0));
+    if hot {
+        ui.painter().rect_filled(rect, 0.0, p.row_hover);
+    }
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom(),
+        egui::Stroke::new(size::LINE, p.line_soft),
+    );
+    let mid = rect.center().y;
+    status_dot(
+        ui.painter(),
+        egui::pos2(rect.left() + space::S20, mid),
+        p,
+        row.dot,
+    );
+    let tile = egui::Rect::from_center_size(
+        egui::pos2(
+            rect.left() + space::S20 + space::S12 + 16.0 + space::S4,
+            mid,
+        ),
+        egui::Vec2::splat(space::S28 + space::S4),
+    );
+    ui.painter().rect_filled(tile, radius::CONTROL, p.hover);
+    ui.painter().text(
+        tile.center(),
+        egui::Align2::CENTER_CENTER,
+        os_icon(row.os),
+        theme::font_id(font::ICON, Weight::Regular),
+        p.muted,
+    );
+    // 右边的动作先排（从右往左），名称用剩下的宽度
+    let actions = egui::Rect::from_min_max(
+        egui::pos2(tile.right() + space::S12, rect.top()),
+        egui::pos2(rect.right() - space::S12, rect.bottom()),
+    );
+    let mut cell = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(actions)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    cell.spacing_mut().item_spacing.x = space::S6;
+    if let Some((device, groups)) = menu {
+        // 设备页：“…”菜单（改名、移到分组、复制设备码、删除），右键同一份
+        let tip = s.more_actions.replace("{name}", &row.title);
+        let more = icon_button(&mut cell, p, icon::DOTS_THREE, &tip, ControlSize::Small);
+        let _ = egui::Popup::menu(&more).show(|ui| device_menu_ui(ui, s, device, groups, acts));
+    } else if icon_button(
+        &mut cell,
+        p,
+        icon::X,
+        s.recent_remove_tip,
+        ControlSize::Small,
+    )
+    .clicked()
+    {
+        acts.push(Act::RemoveHistory(row.id));
+    }
+    let off_tip = s.offline_cause_unknown;
+    if wide {
+        let files = format!("{}  {}", icon::FOLDER, s.row_files);
+        let terminal = format!("{}  {}", icon::TERMINAL_WINDOW, s.row_terminal);
+        let f = secondary_button(&mut cell, p, &files, ControlSize::Small, row.side_enabled);
+        let t = secondary_button(
+            &mut cell,
+            p,
+            &terminal,
+            ControlSize::Small,
+            row.side_enabled,
+        );
+        if !row.side_enabled {
+            let _ = f.on_disabled_hover_text(off_tip);
+            let _ = t.on_disabled_hover_text(off_tip);
+        } else {
+            if f.clicked() {
+                acts.push(Act::Files(row.id));
+            }
+            if t.clicked() {
+                acts.push(Act::Terminal(row.id));
+            }
+        }
+    } else if menu.is_none() {
+        let f = icon_button(&mut cell, p, icon::FOLDER, s.row_files, ControlSize::Small);
+        let t = icon_button(
+            &mut cell,
+            p,
+            icon::TERMINAL_WINDOW,
+            s.row_terminal,
+            ControlSize::Small,
+        );
+        if row.side_enabled {
+            if f.clicked() {
+                acts.push(Act::Files(row.id));
+            }
+            if t.clicked() {
+                acts.push(Act::Terminal(row.id));
+            }
+        }
+    }
+    match row.primary {
+        history::Primary::Connect => {
+            // 悬停的那一行是实心主按钮，其余行描边；尺寸一样，悬停不跳
+            if row_primary_button(&mut cell, p, s.remote_control, ControlSize::Small, hot).clicked()
+            {
+                acts.push(Act::Connect(row.id));
+            }
+        }
+        history::Primary::ViewReason => {
+            if secondary_button(&mut cell, p, s.view_reason, ControlSize::Small, true).clicked() {
+                acts.push(Act::Reason(row.id));
+            }
+        }
+    }
+    if wide {
+        let time = egui::Label::new(text(&row.last, font::SMALL, Weight::Regular).color(p.muted));
+        cell.allocate_ui_with_layout(
+            egui::vec2(HISTORY_TIME_WIDTH, size::CONTROL_SMALL),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                let _ = ui.add(time).on_hover_text(&row.last_tip);
+            },
+        );
+    }
+    let names = egui::Rect::from_min_max(
+        egui::pos2(tile.right() + space::S12, rect.top() + space::S6),
+        egui::pos2(
+            (cell.min_rect().left() - space::S12).max(tile.right() + space::S12),
+            rect.bottom() - space::S6,
+        ),
+    );
+    let mut text_cell = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(names)
+            .layout(Layout::top_down(Align::LEFT)),
+    );
+    text_cell.spacing_mut().item_spacing.y = 0.0;
+    text_cell.add(egui::Label::new(text(&row.title, font::BODY, Weight::Medium)).truncate());
+    text_cell
+        .add(
+            egui::Label::new(text(&row.second, font::SMALL, Weight::Regular).color(p.muted))
+                .truncate(),
+        )
+        .on_hover_text(&row.status_detail);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &row.title));
+    if response.double_clicked() && row.primary == history::Primary::Connect {
+        acts.push(Act::Connect(row.id));
+    }
+}
+
+/// 列表标题行里能放的几样东西。
+#[derive(Clone, Copy)]
+enum HeadItem {
+    Count,
+    Search,
+    Filter,
+}
+
+/// 设备页列表下面那行状态条占的高度（含上面的间距）。
+const STATUS_LINE_HEIGHT: f32 = 28.0;
+
+/// 设备行“…”菜单要的东西：设备和现有分组（编号、深度、名字）。
+type RowMenu<'a> = (&'a Device, &'a [(Id, usize, String)]);
+
 /// 系统的图标：设备列表里一眼分出 Windows、Mac、Linux。
 const fn os_icon(os: PeerOs) -> &'static str {
     match os {
@@ -2685,40 +3780,7 @@ const fn os_icon(os: PeerOs) -> &'static str {
     }
 }
 
-/// 设备表各列的位置。名称用剩下的宽度，其余几列固定。
-struct Columns {
-    name: egui::Rect,
-    code: egui::Rect,
-    last: egui::Rect,
-    actions: egui::Rect,
-}
-
-/// 把一行切成几列（表头和每一行用同一个切法，才对得齐）。
-fn columns(row: egui::Rect) -> Columns {
-    let right = row.right() - space::S16;
-    let actions_left = right - COL_ACTIONS;
-    let last_left = actions_left - COL_LAST;
-    let code_left = last_left - COL_CODE;
-    let slice = |from: f32, to: f32| {
-        egui::Rect::from_min_max(egui::pos2(from, row.top()), egui::pos2(to, row.bottom()))
-    };
-    Columns {
-        name: slice(row.left(), code_left - space::S16),
-        code: slice(code_left, last_left - space::S16),
-        last: slice(last_left, actions_left),
-        actions: slice(actions_left, right),
-    }
-}
-
 /// 树里第 `depth` 层往右缩进多少。
 fn indent_of(depth: usize) -> f32 {
     space::S24 * f32::from(u8::try_from(depth).unwrap_or(u8::MAX))
-}
-
-/// 一组设备排成平的几行（最近、收藏）。
-fn device_rows(devices: &[&Device]) -> Vec<Row> {
-    devices
-        .iter()
-        .map(|d| Row::Device { id: d.id, depth: 0 })
-        .collect()
 }

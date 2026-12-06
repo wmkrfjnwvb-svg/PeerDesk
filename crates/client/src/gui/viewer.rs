@@ -7,7 +7,10 @@ use peerdesk_core::frame::Picture;
 use peerdesk_core::proto::{PeerOs, PowerAction, Purpose};
 
 use super::assistant::{os_label, Shortcut};
-use super::theme::{font, icon, icon_button, pill, space, ControlSize, Palette, Signal};
+use super::theme::{
+    font, icon, icon_button, pill_within, primary_button, secondary_button, space, text,
+    ControlSize, Palette, Signal, Weight,
+};
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Frame, Pos2, Rect, RichText, TextureHandle,
@@ -39,6 +42,10 @@ pub struct Outcome {
     pub open_files: bool,
     /// 点了工具条上的“终端”：打开这台设备的终端。
     pub open_terminal: bool,
+    /// 这一帧里按了粘贴（Ctrl/Cmd+V）：剪贴板里是文件时，由主程序决定要不要走文件通道。
+    pub pasted: bool,
+    /// 关窗口时选了“结束传输并关闭”：主程序结束这台设备上还没传完的任务。
+    pub stop_transfers: bool,
 }
 
 /// 一个观看窗口。
@@ -66,6 +73,10 @@ pub struct Viewer {
     show_upgrade: bool,
     /// 剪贴板提示和它出现的时刻（显示几秒后消失）。
     clip_toast: Option<(String, Instant)>,
+    /// 这台设备上还没传完的文件数（主程序每帧告诉它）：关窗口时要问“继续在后台传吗”。
+    busy_transfers: usize,
+    /// 正在问“继续在后台传吗”。
+    closing: bool,
     /// 被控端的系统（握手后得知），助手据此选快捷键。
     peer_os: PeerOs,
     /// 被控端的指纹（十六进制），连上之后才有。
@@ -198,6 +209,8 @@ impl Viewer {
             started: Instant::now(),
             show_upgrade: false,
             clip_toast: None,
+            busy_transfers: 0,
+            closing: false,
             peer_os: PeerOs::Unknown,
             peer_id: String::new(),
             peer_name: String::new(),
@@ -216,6 +229,16 @@ impl Viewer {
             power_attempt: false,
             reconnect: None,
             book_addr: None,
+        }
+    }
+
+    /// 重试：用原来的目标和密码重新连一次（窗口不关，画面区回到“连接中”）。
+    /// 没有重连办法（不是从设备列表发起的）时什么都不做；界面上也不画“重试”按钮。
+    fn retry(&mut self) {
+        if let Some(again) = &self.reconnect {
+            self.handle.stop();
+            self.handle = again();
+            self.phase = ViewPhase::Connecting;
         }
     }
 
@@ -334,7 +357,7 @@ impl Viewer {
                 choice = Some(false);
             }
             match choice {
-                Some(true) => self.send_power(ctx),
+                Some(true) => self.send_power(ctx, s),
                 Some(false) => self.power.cancel(),
                 None => {}
             }
@@ -372,13 +395,12 @@ impl Viewer {
     }
 
     /// 确认之后：在这条连接上向对方发电源请求（后台线程，结果从通道回来）。
-    fn send_power(&mut self, ctx: &egui::Context) {
+    fn send_power(&mut self, ctx: &egui::Context, s: &'static Strings) {
         let Some(action) = self.power.confirm() else {
             return;
         };
         let Some(link) = self.handle.files_link() else {
-            self.power
-                .on_request_error("和对方的连接已经断开".to_owned());
+            self.power.on_request_error(s.link_closed.to_owned());
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -460,6 +482,11 @@ impl Viewer {
         self.handle.files_link()
     }
 
+    /// 这台设备上还没传完的文件数（关窗口时用）。
+    pub fn set_busy_transfers(&mut self, n: usize) {
+        self.busy_transfers = n;
+    }
+
     /// 画这个窗口。不要画面的会话没有窗口：只收事件、更新状态，连接进度和失败原因由用到它的
     /// 终端、文件管理窗口自己显示。
     pub fn show(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
@@ -483,6 +510,8 @@ impl Viewer {
             peer_id: self.peer_id.clone(),
             open_files: false,
             open_terminal: false,
+            pasted: false,
+            stop_transfers: false,
         };
         for event in self.handle.poll() {
             if let super::session::ViewEvent::Clipboard(note) = &event {
@@ -575,6 +604,9 @@ impl Viewer {
             .show(ctx, |ui| {
                 // 工具条上的字不能被选中（选字会吃掉拖动）
                 ui.style_mut().interaction.selectable_labels = false;
+                // 紧凑的居中条：最宽 TOOLBAR_MAX_WIDTH，窗口更窄时两边各留一点
+                // （减去外框的左右内边距，整条含外框不超过 TOOLBAR_MAX_WIDTH）
+                ui.set_max_width((TOOLBAR_MAX_WIDTH - 22.0).min(screen.width() - 2.0 * space::S12));
                 let frame = Frame::new()
                     .fill(p.surface.gamma_multiply(0.96))
                     .stroke(egui::Stroke::new(1.0_f32, p.line))
@@ -588,7 +620,7 @@ impl Viewer {
                     });
                 frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 2.0;
                         // 拖动把手：按住拖整个助手（收起时也能拖）
                         let grip = ui
                             .add(
@@ -622,6 +654,18 @@ impl Viewer {
                             }
                             return;
                         }
+                        // 设备名；后面是连接状态（直连 / 中继的徽标在状态里，中继的详细信息等网络层的类型）
+                        let name = self.title().trim_start_matches("PeerDesk — ").to_owned();
+                        ui.scope(|ui| {
+                            ui.set_max_width(TOOLBAR_NAME_WIDTH);
+                            ui.add(
+                                egui::Label::new(text(&name, font::BODY, Weight::Semibold))
+                                    .truncate()
+                                    .selectable(false),
+                            )
+                            .on_hover_text(&name);
+                        });
+                        ui.add_space(space::S4);
                         // 连接状态
                         let mut net_hint: Option<String> = None;
                         let (state, color) = match &self.phase {
@@ -647,8 +691,13 @@ impl Viewer {
                                     }
                                 }
                             }
+                            // 工具条只放短状态；完整原因在悬停提示和画面中间
                             ViewPhase::Ended { status, .. } => (
-                                status.text.clone(),
+                                if status.error {
+                                    s.view_state_failed.to_owned()
+                                } else {
+                                    s.view_state_ended.to_owned()
+                                },
                                 if status.error {
                                     Signal::Problem
                                 } else {
@@ -656,49 +705,54 @@ impl Viewer {
                                 },
                             ),
                         };
-                        let shown = pill(ui, &p, &state, color);
+                        // 状态文字最宽 TOOLBAR_STATE_WIDTH；总宽放不下时先缩状态（设备名优先），全文在悬停提示里
+                        let room =
+                            TOOLBAR_MAX_WIDTH - 22.0 - ui.min_rect().width() - TOOLBAR_REST_WIDTH;
+                        let shown = pill_within(
+                            ui,
+                            &p,
+                            &state,
+                            color,
+                            (room - PILL_PADDING).clamp(40.0, TOOLBAR_STATE_WIDTH),
+                        );
                         if let Some(hint) = net_hint {
-                            let _ = shown.on_hover_text(hint);
+                            let _ = shown.on_hover_text(format!("{state}\n{hint}"));
                         } else if let ViewPhase::Ended { status, .. } = &self.phase {
-                            // 结束的原文（详情）悬停可见
-                            if !status.details().is_empty() {
-                                let _ = shown.on_hover_text(status.details());
-                            }
+                            // 完整原因、办法和核心的原文悬停可见
+                            let _ = shown.on_hover_text(ended_report(status, s));
+                        } else {
+                            let _ = shown.on_hover_text(&state);
                         }
                         ui.separator();
                         // 快捷键菜单（按被控端系统选键）
-                        ui.add_enabled_ui(live, |ui| {
-                            ui.menu_button(
-                                RichText::new(format!("{}  {}", icon::KEYBOARD, s.shortcuts)),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}：{}",
-                                            s.remote_os,
-                                            os_label(self.peer_os, s)
-                                        ))
-                                        .size(font::CAPTION)
-                                        .color(p.muted),
-                                    );
-                                    ui.separator();
-                                    // 只列对方系统有的快捷键，用对方系统的叫法，右边写组合键
-                                    for sc in Shortcut::available(self.peer_os) {
-                                        let events = sc.events(self.peer_os);
-                                        let combo = sc.combo(self.peer_os).unwrap_or_default();
-                                        let item = ui.add(
-                                            egui::Button::new(sc.label_on(self.peer_os, s))
-                                                .shortcut_text(combo)
-                                                .frame(false),
-                                        );
-                                        if item.clicked() {
-                                            for event in events {
-                                                let _ = self.handle.send(event);
-                                            }
-                                            ui.close();
-                                        }
-                                    }
-                                },
+                        let keys = toolbar_menu(ui, &p, icon::KEYBOARD, s.shortcuts, live);
+                        let _ = egui::Popup::menu(&keys).show(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}：{}",
+                                    s.remote_os,
+                                    os_label(self.peer_os, s)
+                                ))
+                                .size(font::CAPTION)
+                                .color(p.muted),
                             );
+                            ui.separator();
+                            // 只列对方系统有的快捷键，用对方系统的叫法，右边写组合键
+                            for sc in Shortcut::available(self.peer_os) {
+                                let events = sc.events(self.peer_os);
+                                let combo = sc.combo(self.peer_os).unwrap_or_default();
+                                let item = ui.add(
+                                    egui::Button::new(sc.label_on(self.peer_os, s))
+                                        .shortcut_text(combo)
+                                        .frame(false),
+                                );
+                                if item.clicked() {
+                                    for event in events {
+                                        let _ = self.handle.send(event);
+                                    }
+                                    ui.close();
+                                }
+                            }
                         });
                         // 电源：重启、关闭对方电脑（对方版本支持才能点；只在连着时）
                         let power_ok = self
@@ -706,28 +760,29 @@ impl Viewer {
                             .files_link()
                             .is_some_and(|l| l.peer_caps().has(peerdesk_core::proto::Caps::POWER));
                         let idle = self.power.can_ask();
-                        let menu = ui.add_enabled_ui(live && power_ok && idle, |ui| {
-                            ui.menu_button(
-                                RichText::new(format!(
-                                    "{}  {}",
-                                    icon::ARROWS_CLOCKWISE,
-                                    s.power_menu
-                                )),
-                                |ui| {
-                                    if ui.button(s.power_restart).clicked() {
-                                        self.power.ask(PowerAction::Restart);
-                                        ui.close();
-                                    }
-                                    if ui.button(s.power_shutdown).clicked() {
-                                        self.power.ask(PowerAction::Shutdown);
-                                        ui.close();
-                                    }
-                                },
-                            );
+                        let tip = if live && !power_ok {
+                            s.power_unsupported
+                        } else {
+                            s.power_menu
+                        };
+                        let power = toolbar_menu(
+                            ui,
+                            &p,
+                            icon::ARROWS_CLOCKWISE,
+                            tip,
+                            live && power_ok && idle,
+                        );
+                        let _ = egui::Popup::menu(&power).show(|ui| {
+                            if ui.button(s.power_restart).clicked() {
+                                self.power.ask(PowerAction::Restart);
+                                ui.close();
+                            }
+                            if ui.button(s.power_shutdown).clicked() {
+                                self.power.ask(PowerAction::Shutdown);
+                                ui.close();
+                            }
                         });
-                        if live && !power_ok {
-                            let _ = menu.response.on_hover_text(s.power_unsupported);
-                        }
+                        ui.separator();
                         // 声音：默认关
                         let sound = self.handle.sound();
                         let (glyph, tip) = if sound {
@@ -770,10 +825,18 @@ impl Viewer {
                         {
                             self.overlay = !self.overlay;
                         }
+                        ui.separator();
                         // 文件管理（对方支持时可点）
                         let files_ok = self.handle.files_link().is_some();
-                        if toolbar_toggle(ui, &p, icon::FOLDER_OPEN, "文件管理", false, files_ok)
-                            .clicked()
+                        if toolbar_toggle(
+                            ui,
+                            &p,
+                            icon::FOLDER_OPEN,
+                            s.fm_toolbar_files,
+                            false,
+                            files_ok,
+                        )
+                        .clicked()
                         {
                             outcome.open_files = true;
                         }
@@ -832,6 +895,7 @@ impl Viewer {
 
         self.power_ui(ctx, s, &p);
 
+        let mut do_retry = false;
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| {
@@ -848,10 +912,11 @@ impl Viewer {
                 if self.sizer.is_pending() {
                     ctx.request_repaint_after(super::viewsize::SETTLE);
                 }
-                let painter = ui.painter();
+                let painter = ui.painter().clone();
+                let mut retry = false;
                 if self.showing_yuv {
                     let rect = fit(avail, self.size, ctx.pixels_per_point(), self.original);
-                    self.yuv.paint(painter, rect);
+                    self.yuv.paint(&painter, rect);
                     picture = Some(rect);
                 } else if let Some(texture) = &self.texture {
                     let rect = fit(avail, self.size, ctx.pixels_per_point(), self.original);
@@ -859,29 +924,103 @@ impl Viewer {
                     painter.image(texture.id(), rect, uv, Color32::WHITE);
                     picture = Some(rect);
                 } else {
-                    // 结束了：一句原因，下面一句办法
-                    let headline = match &self.phase {
-                        ViewPhase::Ended { status, .. } => match status.fix(s) {
-                            Some(fix) => format!("{}\n{fix}", status.text),
-                            None => status.text.clone(),
-                        },
-                        ViewPhase::Reconnecting { .. }
-                        | ViewPhase::Connecting
-                        | ViewPhase::Connected { .. } => self.phase.headline(s),
-                    };
-                    let text = match &self.phase {
-                        ViewPhase::Ended { .. } | ViewPhase::Reconnecting { .. } => {
-                            headline.as_str()
+                    match &self.phase {
+                        ViewPhase::Ended { status, .. } => {
+                            // 结束了：完整原因（一句原因、一句办法）放在画面中间，下面两个按钮
+                            let report = ended_report(status, s);
+                            let details = status.details().to_owned();
+                            let (text, fix) = (status.text.clone(), status.fix(s));
+                            let can_retry = self.reconnect.is_some();
+                            let area = Rect::from_center_size(
+                                avail.center(),
+                                vec2(ENDED_WIDTH.min(avail.width() - 2.0 * space::S24), 220.0),
+                            );
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(area)
+                                    .layout(egui::Layout::top_down(egui::Align::Center)),
+                                |ui| {
+                                    ui.label(text_color(
+                                        icon::WARNING,
+                                        font::ICON_HERO,
+                                        p.problem.solid,
+                                    ));
+                                    ui.add_space(space::S8);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&text)
+                                                .size(18.0)
+                                                .color(Color32::LIGHT_GRAY),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if let Some(fix) = fix {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(fix).size(14.0).color(Color32::GRAY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.add_space(space::S16);
+                                    ui.horizontal(|ui| {
+                                        // 两个按钮居中：按它们大致的总宽度留左边距
+                                        let used = if can_retry { 190.0 } else { 100.0 };
+                                        ui.add_space(((area.width() - used) / 2.0).max(0.0));
+                                        if can_retry
+                                            && primary_button(
+                                                ui,
+                                                &p,
+                                                s.retry,
+                                                ControlSize::Large,
+                                                true,
+                                            )
+                                            .clicked()
+                                        {
+                                            retry = true;
+                                        }
+                                        if secondary_button(
+                                            ui,
+                                            &p,
+                                            s.copy_details,
+                                            ControlSize::Large,
+                                            true,
+                                        )
+                                        .on_hover_text(&report)
+                                        .clicked()
+                                        {
+                                            let copied = if details.is_empty() {
+                                                report.clone()
+                                            } else {
+                                                format!("{text}\n{details}")
+                                            };
+                                            ctx.copy_text(copied);
+                                            self.clip_toast =
+                                                Some((s.copied.to_owned(), Instant::now()));
+                                        }
+                                    });
+                                },
+                            );
                         }
-                        ViewPhase::Connecting | ViewPhase::Connected { .. } => s.waiting_frame,
-                    };
-                    let _ = painter.text(
-                        avail.center(),
-                        Align2::CENTER_CENTER,
-                        text,
-                        FontId::proportional(18.0),
-                        Color32::GRAY,
-                    );
+                        ViewPhase::Reconnecting { .. } => {
+                            let _ = painter.text(
+                                avail.center(),
+                                Align2::CENTER_CENTER,
+                                self.phase.headline(s),
+                                FontId::proportional(18.0),
+                                Color32::GRAY,
+                            );
+                        }
+                        ViewPhase::Connecting | ViewPhase::Connected { .. } => {
+                            let _ = painter.text(
+                                avail.center(),
+                                Align2::CENTER_CENTER,
+                                s.waiting_frame,
+                                FontId::proportional(18.0),
+                                Color32::GRAY,
+                            );
+                        }
+                    }
                 }
 
                 // 重连中：盖一层提示，画面停在最后一帧。
@@ -896,7 +1035,13 @@ impl Viewer {
                         Color32::from_rgb(230, 160, 40),
                     );
                 }
+                if retry {
+                    do_retry = true;
+                }
             });
+        if do_retry {
+            self.retry();
+        }
 
         // 服务器通知（免费额度用完）：弹框，附升级会员的入口。
         if let ViewPhase::Ended {
@@ -965,10 +1110,38 @@ impl Viewer {
                 self.overlay = false;
             }
         }
+        outcome.pasted = super::paste::FILE_CHANNEL_PASTE
+            && matches!(self.phase, ViewPhase::Connected { .. })
+            && ctx.input(|i| i.events.iter().any(super::input::is_paste));
         self.forward_input(ctx, picture);
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.stop();
-            outcome.open = false;
+            if super::paste::ask_on_close(self.busy_transfers) {
+                // 这台设备上还有文件在传：先问继续在后台传，还是结束
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.closing = true;
+            } else {
+                self.stop();
+                outcome.open = false;
+            }
+        }
+        if self.closing && !super::paste::ask_on_close(self.busy_transfers) {
+            self.closing = false;
+        }
+        if self.closing {
+            let p = Palette::of(ctx);
+            match super::paste_window::close_dialog(ctx, &p, s, self.busy_transfers) {
+                Some(super::paste::CloseChoice::Keep) => {
+                    self.stop();
+                    outcome.open = false;
+                }
+                Some(super::paste::CloseChoice::Stop) => {
+                    outcome.stop_transfers = true;
+                    self.stop();
+                    outcome.open = false;
+                }
+                Some(super::paste::CloseChoice::Back) => self.closing = false,
+                None => {}
+            }
         }
         outcome
     }
@@ -1016,6 +1189,52 @@ impl Viewer {
 }
 
 /// 工具条上的开关按钮：图标，打开时用品牌色底。
+/// 悬浮工具条的最大宽度（居中的紧凑条）。
+const TOOLBAR_MAX_WIDTH: f32 = 760.0;
+/// 工具条上设备名、状态文字最宽多少，超出截断（全文在悬停提示里）。
+const TOOLBAR_NAME_WIDTH: f32 = 140.0;
+const TOOLBAR_STATE_WIDTH: f32 = 100.0;
+/// 状态标签后面那些控件（菜单、图标按钮、断开、收起、分隔线）占的宽度，用来算状态还能占多少。
+const TOOLBAR_REST_WIDTH: f32 = 430.0;
+/// 状态标签文字两边的圆点和内边距。
+const PILL_PADDING: f32 = 40.0;
+/// 画面中间“出错了”那块的最大宽度。
+const ENDED_WIDTH: f32 = 560.0;
+
+/// 结束时的完整说明：原因、办法、核心的原文（悬停提示和“复制详情”用）。
+fn ended_report(status: &super::state::Status, s: &Strings) -> String {
+    let mut lines = vec![status.text.clone()];
+    lines.extend(status.fix(s).map(str::to_owned));
+    if !status.details().is_empty() {
+        lines.push(status.details().to_owned());
+    }
+    lines.join("\n")
+}
+
+fn text_color(glyph: &str, size: f32, color: Color32) -> RichText {
+    RichText::new(glyph).size(size).color(color)
+}
+
+/// 点开是菜单的图标按钮：尺寸、样式和别的图标按钮一样，右下角多一个小下拉角标。
+fn toolbar_menu(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    glyph: &str,
+    tip: &str,
+    enabled: bool,
+) -> egui::Response {
+    let response = toolbar_toggle(ui, p, glyph, tip, false, enabled);
+    let color = if enabled { p.muted } else { p.disabled };
+    ui.painter().text(
+        response.rect.right_bottom() - vec2(6.0, 6.0),
+        Align2::CENTER_CENTER,
+        icon::CARET_DOWN,
+        FontId::proportional(8.0),
+        color,
+    );
+    response
+}
+
 fn toolbar_toggle(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -1030,6 +1249,11 @@ fn toolbar_toggle(
         .fill(fill)
         .stroke(egui::Stroke::NONE)
         .corner_radius(8)
-        .min_size(vec2(32.0, 28.0));
-    ui.add_enabled(enabled, button).on_hover_text(tip)
+        .min_size(vec2(30.0, 28.0));
+    // 图标按钮的内边距收小：宽度由 min_size 定（30），一排图标不会被默认内边距撑宽
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(4.0, 4.0);
+        ui.add_enabled(enabled, button).on_hover_text(tip)
+    })
+    .inner
 }

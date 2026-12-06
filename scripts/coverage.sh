@@ -15,7 +15,7 @@
 #   （power.rs 的保险，有测试）。命令的拼法、错误原因的翻译、保险都在 power.rs，照常计入覆盖率；
 # - 客户端的 keychain.rs：只读写系统钥匙串（存保存密码的加密密钥），测试构建不碰开发者电脑的钥匙串；
 #   加密、存取的逻辑在 vault.rs，用内存里的钥匙串测试，照常计入覆盖率；
-# - 客户端图形界面的 eframe 接线 gui/app.rs、gui/viewer.rs、gui/files_window.rs、gui/terminal_window.rs、gui/tool_banner.rs
+# - 客户端图形界面的 eframe 接线 gui/app.rs、gui/viewer.rs、gui/files_window.rs、gui/paste_window.rs（粘贴文件的传输窗口和关窗口提示，只画控件；状态、文字、合计在 gui/paste.rs，照常计入覆盖率）、gui/terminal_window.rs、gui/tool_banner.rs
 #   （终端、文件管理窗口顶上的连接状态条，说什么在 gui/launch.rs 的 `banner`，照常计入覆盖率）和 gui/yuv.rs（GL 绘制回调）：
 #   它们只画控件、把事件转给其他模块，必须有窗口系统和 OpenGL 才能运行。界面背后的逻辑（键位映射、坐标换算、
 #   输入翻译、状态机、密码、最近连接、语言、后台会话）都在 gui/ 的其他文件里，照常计入覆盖率；
@@ -35,4 +35,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo llvm-cov --workspace --exclude peerdesk-e2e --fail-under-lines 99 --summary-only \
-  --ignore-filename-regex 'crates/net/src/tls_verifier\.rs|crates/platform/src/(x11|windows|wingpu|winsession|winservice|winshell|winpower|power_sys|macpower|linuxpower|macos|macshell|clipboard_sys|audio_sys)\.rs|crates/media/src/(mf|vt|vaapi|vadl|gl)\.rs|crates/client/src/gui/(app|viewer|files_window|terminal_window|tool_banner|yuv|tray|background)\.rs|crates/client/src/keychain\.rs|crates/term/src/pty\.rs' "$@"
+  --ignore-filename-regex 'crates/net/src/tls_verifier\.rs|crates/platform/src/(x11|windows|wingpu|winsession|winservice|winshell|winpower|power_sys|macpower|linuxpower|macos|macshell|clipboard_sys|audio_sys)\.rs|crates/media/src/(mf|vt|vaapi|vadl|gl)\.rs|crates/client/src/gui/(app|viewer|files_window|paste_window|terminal_window|tool_banner|yuv|tray|background)\.rs|crates/client/src/keychain\.rs|crates/term/src/pty\.rs' "$@"

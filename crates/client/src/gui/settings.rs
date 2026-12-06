@@ -82,11 +82,93 @@ fn path(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
+/// 直连打不通时怎么办（界面和配置项；网络层接入后按它决定要不要走中继）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RelayPolicy {
+    /// 每次询问（默认）。
+    #[default]
+    Ask,
+    /// 自动用中继。
+    Auto,
+    /// 不用中继。
+    Never,
+}
+
+/// 中继选择的文件名。
+const RELAY_FILE: &str = "relay-policy.txt";
+
+impl RelayPolicy {
+    /// 三个选项，界面按这个顺序排。
+    pub const ALL: [Self; 3] = [Self::Ask, Self::Auto, Self::Never];
+
+    /// 存进文件的名字。
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Auto => "auto",
+            Self::Never => "never",
+        }
+    }
+
+    /// 从文件里的名字读；不认识的当默认（每次询问）。
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        match text.trim() {
+            "auto" => Self::Auto,
+            "never" => Self::Never,
+            _ => Self::Ask,
+        }
+    }
+
+    /// 界面上的名字。
+    #[must_use]
+    pub const fn label(self, s: &Strings) -> &'static str {
+        match self {
+            Self::Ask => s.relay_ask,
+            Self::Auto => s.relay_auto,
+            Self::Never => s.relay_never,
+        }
+    }
+
+    /// 读数据目录里的选择；没有文件时是默认。
+    #[must_use]
+    pub fn load(dir: &Path) -> Self {
+        Self::parse(&std::fs::read_to_string(dir.join(RELAY_FILE)).unwrap_or_default())
+    }
+
+    /// 保存到数据目录。
+    ///
+    /// # Errors
+    /// 数据目录写不了。
+    pub fn save(self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(RELAY_FILE), format!("{}\n", self.code()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::gui::i18n::{EN, ZH};
+
+    #[test]
+    fn relay_policy_round_trips_and_defaults_to_ask() {
+        let dir = std::env::temp_dir().join(format!("peerdesk-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(RelayPolicy::load(&dir), RelayPolicy::Ask);
+        for policy in RelayPolicy::ALL {
+            policy.save(&dir).unwrap();
+            assert_eq!(RelayPolicy::load(&dir), policy);
+            assert_eq!(RelayPolicy::parse(policy.code()), policy);
+            assert!(!policy.label(&ZH).is_empty() && !policy.label(&EN).is_empty());
+        }
+        // 文件坏了或写了不认识的值：回到默认，不报错
+        std::fs::write(dir.join(RELAY_FILE), "什么\n").unwrap();
+        assert_eq!(RelayPolicy::load(&dir), RelayPolicy::Ask);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn settings_round_trip_and_parse() {

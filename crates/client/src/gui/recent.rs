@@ -1,14 +1,14 @@
 //! 最近连接过的被控端，存在数据目录里。不存密码。
 //!
-//! 文件每行一条，最近的在前。新格式用制表符分隔：`地址 指纹 系统 电脑名`；
-//! 老格式 `地址 [指纹]`（空格分隔）照样能读。老版本读新文件只取前两项，也不出错。
+//! 文件每行一条，最近的在前，不限条数（同一台只有一条，条数不会超过连过的设备数）。
+//! 新格式用制表符分隔：`地址 指纹 系统 电脑名 上次连接`（最后一列是 Unix 秒，1.0 加的）；
+//! 老格式 `地址 [指纹]`（空格分隔）和没有最后一列的四列格式照样能读（上次连接为 0，表示不知道）。
+//! 老版本读带最后一列的文件只取前几列，多出来的忽略，不出错。
 
 use std::path::{Path, PathBuf};
 
 use peerdesk_core::proto::PeerOs;
 
-/// 最多记住这么多条。
-pub const MAX: usize = 8;
 /// 文件名。
 pub const FILE: &str = "recent_hosts.txt";
 
@@ -79,6 +79,8 @@ pub struct Recent {
     pub os: PeerOs,
     /// 对方的电脑名；不知道时为空。
     pub name: String,
+    /// 上一次连接成功的时间（Unix 秒）；老文件里没有时为 0。
+    pub last: u64,
 }
 
 /// 最近连接的列表。
@@ -115,9 +117,9 @@ impl RecentStore {
                 },
                 os: os_from_key(field(2)),
                 name: field(3).to_owned(),
+                last: field(4).parse().unwrap_or(0),
             });
         }
-        items.truncate(MAX);
         Self { path, items }
     }
 
@@ -127,7 +129,7 @@ impl RecentStore {
         &self.items
     }
 
-    /// 记下一次成功的连接并保存。
+    /// 记下一次成功的连接并保存；`now` 是连上的时间（Unix 秒）。
     /// `os` 和 `name` 不知道时（对方是老版本）保留这条记录原来的值。
     pub fn remember(
         &mut self,
@@ -135,6 +137,7 @@ impl RecentStore {
         pin: &str,
         os: PeerOs,
         name: &str,
+        now: u64,
     ) -> std::io::Result<()> {
         let old = self.items.iter().position(|r| r.addr == addr.trim());
         let old = old.map(|i| self.items.remove(i));
@@ -150,9 +153,9 @@ impl RecentStore {
                 } else {
                     clean(name)
                 },
+                last: now,
             },
         );
-        self.items.truncate(MAX);
         self.save()
     }
 
@@ -171,7 +174,13 @@ impl RecentStore {
             .iter()
             .map(|r| {
                 let pin = if r.pin.is_empty() { "-" } else { &r.pin };
-                format!("{}\t{pin}\t{}\t{}\n", r.addr, os_key(r.os), r.name)
+                format!(
+                    "{}\t{pin}\t{}\t{}\t{}\n",
+                    r.addr,
+                    os_key(r.os),
+                    r.name,
+                    r.last
+                )
             })
             .collect();
         std::fs::write(&self.path, text)
@@ -182,29 +191,29 @@ impl RecentStore {
 mod tests {
     use super::*;
 
+    fn item(addr: &str, last: u64) -> Recent {
+        Recent {
+            addr: addr.into(),
+            pin: String::new(),
+            os: PeerOs::Unknown,
+            name: String::new(),
+            last,
+        }
+    }
+
     #[test]
     fn titles_and_forgetting() {
-        let code = Recent {
-            addr: "339166837".into(),
-            pin: String::new(),
-            os: PeerOs::Unknown,
-            name: String::new(),
-        };
+        let code = item("339166837", 0);
         assert_eq!(code.title(), ("339 166 837".into(), true));
-        let ip = Recent {
-            addr: "192.168.1.20:4433".into(),
-            pin: String::new(),
-            os: PeerOs::Unknown,
-            name: String::new(),
-        };
+        let ip = item("192.168.1.20:4433", 0);
         assert_eq!(ip.title(), ("192.168.1.20:4433".into(), false));
         let dir = temp_dir("forget");
         let mut store = RecentStore::load(&dir);
         store
-            .remember("339166837", "", PeerOs::Unknown, "")
+            .remember("339166837", "", PeerOs::Unknown, "", 1)
             .unwrap();
         store
-            .remember("10.0.0.1:4433", "", PeerOs::Unknown, "")
+            .remember("10.0.0.1:4433", "", PeerOs::Unknown, "", 2)
             .unwrap();
         store.forget("339166837").unwrap();
         assert_eq!(RecentStore::load(&dir).items().len(), 1);
@@ -223,13 +232,19 @@ mod tests {
     fn connecting_again_moves_the_device_to_the_top() {
         let dir = temp_dir("mru-example");
         let mut store = RecentStore::load(&dir);
-        for addr in ["a:1", "b:1", "c:1"] {
-            store.remember(addr, "", PeerOs::Unknown, "").unwrap();
+        for (i, addr) in ["a:1", "b:1", "c:1"].into_iter().enumerate() {
+            store
+                .remember(addr, "", PeerOs::Unknown, "", 100 + i as u64)
+                .unwrap();
         }
         let order = |s: &RecentStore| s.items().iter().map(|r| r.addr.clone()).collect::<Vec<_>>();
         assert_eq!(order(&store), ["c:1", "b:1", "a:1"]);
-        store.remember("b:1", "", PeerOs::Unknown, "").unwrap();
-        assert_eq!(order(&RecentStore::load(&dir)), ["b:1", "c:1", "a:1"]);
+        store.remember("b:1", "", PeerOs::Unknown, "", 200).unwrap();
+        let again = RecentStore::load(&dir);
+        assert_eq!(order(&again), ["b:1", "c:1", "a:1"]);
+        // 每条记着自己上一次连上的时间；再连一次的那条换成新时间
+        let times: Vec<u64> = again.items().iter().map(|r| r.last).collect();
+        assert_eq!(times, [200, 102, 100]);
     }
 
     #[test]
@@ -238,39 +253,37 @@ mod tests {
         let mut store = RecentStore::load(&dir);
         assert!(store.items().is_empty());
         store
-            .remember("10.0.0.1:4433", "", PeerOs::Unknown, "")
+            .remember("10.0.0.1:4433", "", PeerOs::Unknown, "", 10)
             .unwrap();
         store
-            .remember("10.0.0.2:4433", "abcd", PeerOs::Unknown, "")
+            .remember("10.0.0.2:4433", "abcd", PeerOs::Unknown, "", 20)
             .unwrap();
         store
-            .remember("10.0.0.1:4433", "ef01", PeerOs::Unknown, "")
+            .remember("10.0.0.1:4433", "ef01", PeerOs::Unknown, "", 30)
             .unwrap();
         let again = RecentStore::load(&dir);
         assert_eq!(
             again.items(),
             &[
                 Recent {
-                    addr: "10.0.0.1:4433".into(),
                     pin: "ef01".into(),
-                    os: PeerOs::Unknown,
-                    name: String::new(),
+                    ..item("10.0.0.1:4433", 30)
                 },
                 Recent {
-                    addr: "10.0.0.2:4433".into(),
                     pin: "abcd".into(),
-                    os: PeerOs::Unknown,
-                    name: String::new(),
+                    ..item("10.0.0.2:4433", 20)
                 },
             ]
         );
+        // 不限条数（1.0 去掉了只记 8 条的限制）
         for i in 0..20 {
             store
-                .remember(&format!("10.0.1.{i}:1"), "", PeerOs::Unknown, "")
+                .remember(&format!("10.0.1.{i}:1"), "", PeerOs::Unknown, "", 100 + i)
                 .unwrap();
         }
-        assert_eq!(store.items().len(), MAX);
+        assert_eq!(store.items().len(), 22);
         assert_eq!(store.items()[0].addr, "10.0.1.19:1");
+        assert_eq!(RecentStore::load(&dir).items().len(), 22);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -279,23 +292,25 @@ mod tests {
         let dir = temp_dir("named");
         let mut store = RecentStore::load(&dir);
         store
-            .remember("339166837", "ab", PeerOs::Mac, "张三的\tMacBook\n")
+            .remember("339166837", "ab", PeerOs::Mac, "张三的\tMacBook\n", 5)
             .unwrap();
         // 对方是老版本（没有名字和系统）：保留原来的
         store
-            .remember("339166837", "ab", PeerOs::Unknown, "")
+            .remember("339166837", "ab", PeerOs::Unknown, "", 6)
             .unwrap();
         let again = RecentStore::load(&dir);
-        let item = &again.items()[0];
+        let first = &again.items()[0];
         assert_eq!(
-            (item.os, item.name.as_str()),
+            (first.os, first.name.as_str()),
             (PeerOs::Mac, "张三的 MacBook")
         );
         assert_eq!(
-            item.heading("设备码", "IP"),
+            first.heading("设备码", "IP"),
             ("张三的 MacBook".into(), "设备码 339 166 837".into())
         );
-        store.remember("10.0.0.1:1", "", PeerOs::Linux, "").unwrap();
+        store
+            .remember("10.0.0.1:1", "", PeerOs::Linux, "", 7)
+            .unwrap();
         let again = RecentStore::load(&dir);
         assert_eq!(again.items()[0].pin, "");
         assert_eq!(
@@ -305,6 +320,37 @@ mod tests {
         for os in [PeerOs::Windows, PeerOs::Mac, PeerOs::Linux, PeerOs::Unknown] {
             assert_eq!(os_from_key(os_key(os)), os);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 兼容：老文件（空格分隔、四列）没有“上次连接”，读出来是 0；新文件多一列，
+    /// 前四列和老版本写的完全一样（老版本只取前四列，多出来的一列它忽略）；再多的列也忽略。
+    #[test]
+    fn the_last_connected_column_is_compatible_both_ways() {
+        let dir = temp_dir("compat");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(FILE),
+            "1.2.3.4:5 pin\n339166837\t-\twindows\t办公室\n\
+             10.0.0.9:1\t-\tlinux\tbox\t1700000000\n\
+             10.0.0.8:1\t-\tmacos\tmini\tabc\textra\n",
+        )
+        .unwrap();
+        let store = RecentStore::load(&dir);
+        let last: Vec<u64> = store.items().iter().map(|r| r.last).collect();
+        assert_eq!(last, [0, 0, 1_700_000_000, 0], "坏的时间当作不知道");
+        assert_eq!(store.items()[3].name, "mini");
+        // 写出来的行：前四列是老格式，第五列是时间
+        let mut store = store;
+        store
+            .remember("5.5.5.5:1", "", PeerOs::Mac, "m", 42)
+            .unwrap();
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        let first = text.lines().next().unwrap();
+        let columns: Vec<&str> = first.split('\t').collect();
+        assert_eq!(columns, ["5.5.5.5:1", "-", "macos", "m", "42"]);
+        let old_reader: Vec<&str> = columns.iter().copied().take(4).collect();
+        assert_eq!(old_reader, ["5.5.5.5:1", "-", "macos", "m"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -318,7 +364,7 @@ mod tests {
         }
         std::fs::write(dir.join(FILE), text).unwrap();
         let store = RecentStore::load(&dir);
-        assert_eq!(store.items().len(), MAX);
+        assert_eq!(store.items().len(), 21);
         assert_eq!(store.items()[0].pin, "pin");
         assert_eq!(store.items()[1].addr, "9.9.9.0:1");
 
@@ -327,7 +373,7 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         let mut store = RecentStore::load(&file);
         assert!(store
-            .remember("1.1.1.1:1", "", PeerOs::Unknown, "")
+            .remember("1.1.1.1:1", "", PeerOs::Unknown, "", 1)
             .is_err());
         assert_eq!(store.items().len(), 1);
         let _ = std::fs::remove_dir_all(dir);

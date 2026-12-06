@@ -84,7 +84,7 @@ impl Pane {
             }
             Reply::Failed(why) => self.error = Some(why),
             Reply::Places(_) | Reply::Done | Reply::Ready => {
-                self.error = Some("对方的答复不对".into());
+                self.error = Some(super::explorer::ODD_REPLY.into());
             }
         }
     }

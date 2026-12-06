@@ -73,6 +73,17 @@ pub fn split_text(text: &str) -> Vec<String> {
     parts
 }
 
+/// 这个事件是不是“粘贴”：egui 在剪贴板里有文字时把 Ctrl/Cmd+V 变成 `Paste`，否则（例如复制的是文件）
+/// 留着按键本身。两种都算：粘贴文件走哪条取决于剪贴板里有没有文字。
+#[must_use]
+pub fn is_paste(event: &Event) -> bool {
+    matches!(event, Event::Paste(_))
+        || matches!(
+            event,
+            Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command
+        )
+}
+
 /// 跨系统的修饰键对调：Windows、Linux 的 Ctrl 相当于 macOS 的 Command。
 ///
 /// - 本机不是 macOS、对端是 macOS：Ctrl ↔ Command（在 Windows 上按 Ctrl+C，Mac 上就是 Command+C 复制）；
@@ -328,6 +339,23 @@ impl InputState {
 mod tests {
     use super::*;
     use eframe::egui::{pos2, vec2};
+
+    #[test]
+    fn paste_is_the_paste_event_or_the_chord() {
+        let chord = |key, pressed, modifiers| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        assert!(is_paste(&Event::Paste("x".into())));
+        assert!(is_paste(&chord(Key::V, true, Modifiers::COMMAND)));
+        assert!(!is_paste(&chord(Key::V, false, Modifiers::COMMAND)));
+        assert!(!is_paste(&chord(Key::V, true, Modifiers::NONE)));
+        assert!(!is_paste(&chord(Key::C, true, Modifiers::COMMAND)));
+        assert!(!is_paste(&Event::Copy));
+    }
 
     fn key(key: Key, pressed: bool) -> Event {
         Event::Key {
