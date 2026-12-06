@@ -194,7 +194,8 @@ pub struct Banner {
 /// 这些窗口没有远程画面窗口，用户只能在这里看到。
 #[must_use]
 pub fn banner(phase: &ViewPhase, target: &str, s: &Strings) -> Option<Banner> {
-    if let Some(line) = connect_line(phase, target, s) {
+    // 终端、文件窗口拿不到设备簿，不带“最后在线”时间：对方不在线时用通用的说法（主窗口那一行带时间）
+    if let Some(line) = connect_line(phase, target, s, None) {
         return Some(Banner {
             text: line.text,
             fix: line.fix,
