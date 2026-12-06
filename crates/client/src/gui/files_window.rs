@@ -60,7 +60,7 @@ enum Pending {
     Edit(Receiver<Result<Reply, String>>),
 }
 
-/// 截图台：`PEERDESK_GUI_XFER_DEMO=paste|placed|connecting|failed|close` 摆好传输场景（只给截图用）。
+/// 截图台：`PEERDESK_GUI_XFER_DEMO=paste|connecting|failed|close` 摆好传输场景（只给截图用）。
 const DEMO_ENV: &str = "PEERDESK_GUI_XFER_DEMO";
 /// 截图台场景里的那台设备。
 const DEMO_DEVICE: &str = "demo-mac-mini";
@@ -140,12 +140,8 @@ pub struct FilesWindow {
     /// 在远程画面里粘贴文件的几次传输（和文件管理共用上面的队列）。
     jobs: Vec<Job>,
     next_job: u64,
-    /// 向对方要暂存文件夹的请求（粘贴编号，回答）。
+    /// 向对方要“放哪里”的请求（任务编号，回答）。
     job_asks: Vec<(u64, Receiver<Result<Reply, String>>)>,
-    /// 请对方把暂存的文件放进剪贴板的请求（粘贴编号，回答）。
-    job_places: Vec<(u64, Receiver<Result<Reply, String>>)>,
-    /// 用户点了“在对方电脑上粘贴”的设备（会话标题），主程序取走后给那台设备的画面会话发粘贴键。
-    remote_pastes: Vec<String>,
     /// 文件连接还连着的设备（会话标题），每帧更新：传输列表据此说“等待连接恢复”。
     up: Vec<String>,
     /// 设备名（标题 → 电脑名），粘贴时记下，列表里用。
@@ -188,9 +184,6 @@ fn mac() -> bool {
     cfg!(target_os = "macos")
 }
 
-/// 要放进对方剪贴板的一批：任务号、文件通道、暂存文件夹、文件名。
-type PlaceAsk = (u64, Option<Arc<Link>>, String, Vec<String>);
-
 impl FilesWindow {
     /// 创建（读回上次的传输记录，本机栏打开主目录）。
     #[must_use]
@@ -213,8 +206,6 @@ impl FilesWindow {
             jobs: Vec::new(),
             next_job: 0,
             job_asks: Vec::new(),
-            job_places: Vec::new(),
-            remote_pastes: Vec::new(),
             up: Vec::new(),
             names: Vec::new(),
             closing: false,
@@ -246,7 +237,7 @@ impl FilesWindow {
     }
 
     /// 截图台：摆好传输场景。`paste` 一次粘贴在传（有在传的、排队的、完成的、失败的、取消的）、
-    /// `placed` 传完、已放进对方剪贴板、`connecting` 第一次粘贴正在连文件通道、`failed` 连不上的失败、`close` 文件管理窗口里问“继续在后台传吗”。
+    /// `connecting` 第一次粘贴正在连文件通道、`failed` 连不上的失败、`close` 文件管理窗口里问“继续在后台传吗”。
     fn demo_transfers(&mut self, mode: &str) {
         use super::transfers::{FileProblem, TransferFailure};
         use std::sync::atomic::Ordering::Relaxed;
@@ -344,11 +335,6 @@ impl FilesWindow {
         job.stage = paste::Stage::Queued;
         job.dest = Some("/Users/ops/Downloads".to_owned());
         job.tasks = vec![running, queued];
-        if mode == "placed" {
-            q.finish(running, State::Done(1));
-            q.finish(queued, State::Done(3));
-            job.stage = paste::Stage::Placed;
-        }
         if mode != "close" {
             self.jobs.push(job);
         }
@@ -782,9 +768,7 @@ impl FilesWindow {
                     | Request::MakeDir { .. }
                     | Request::MakeFile { .. }
                     | Request::Put { .. }
-                    | Request::Get { .. }
-                    | Request::Stage
-                    | Request::Clipboard { .. } => Reply::Done,
+                    | Request::Get { .. } => Reply::Done,
                 };
                 if let Reply::Failed(why) = reply {
                     self.local.error = Some(why);
@@ -856,11 +840,7 @@ impl FilesWindow {
         match side {
             Side::Local => match peerdesk_net::browse::make(&dir, &name, folder) {
                 Reply::Failed(why) => self.local.error = Some(why),
-                Reply::Places(_)
-                | Reply::List { .. }
-                | Reply::Done
-                | Reply::Ready
-                | Reply::Dir(_) => {
+                Reply::Places(_) | Reply::List { .. } | Reply::Done | Reply::Ready => {
                     self.local.rename_when_listed = Some(name);
                     self.refresh(Side::Local, link);
                 }
@@ -1238,14 +1218,7 @@ impl FilesWindow {
 
     /// 在远程画面里粘贴了文件（`files` 个，含文件夹里的）：开一次粘贴，传到 `device`（会话标题）
     /// 对方的下载文件夹。文件通道还没连好时先等（见 [`paste::Job::step`]）。
-    pub fn paste_files(
-        &mut self,
-        device: &str,
-        name: &str,
-        os: PeerOs,
-        paths: Vec<PathBuf>,
-        files: usize,
-    ) {
+    pub fn paste_files(&mut self, device: &str, name: &str, paths: Vec<PathBuf>, files: usize) {
         // 连按两次粘贴键：上一次还没传完就不再开一次
         let queue = &self.queue;
         if self.jobs.iter().any(|j| {
@@ -1261,8 +1234,14 @@ impl FilesWindow {
         if !name.is_empty() && !self.names.iter().any(|(d, _)| d == device) {
             self.names.push((device.to_owned(), name.to_owned()));
         }
-        self.jobs
-            .push(Job::new(self.next_job, device, name, paths, files, Instant::now()).with_os(os));
+        self.jobs.push(Job::new(
+            self.next_job,
+            device,
+            name,
+            paths,
+            files,
+            Instant::now(),
+        ));
     }
 
     /// 每次粘贴往前走一步：问对方放哪里、收回答、入队。
@@ -1273,10 +1252,8 @@ impl FilesWindow {
         }
         let now = Instant::now();
         let mut asks: Vec<(u64, Option<Arc<Link>>)> = Vec::new();
-        let mut places: Vec<PlaceAsk> = Vec::new();
         for job in &mut self.jobs {
-            let session = sessions.iter().find(|s| s.title == job.device);
-            let state = match session {
+            let state = match sessions.iter().find(|s| s.title == job.device) {
                 Some(session) => paste::link_state(
                     &session.phase,
                     session.link.is_some(),
@@ -1286,57 +1263,29 @@ impl FilesWindow {
                 ),
                 None => paste::LinkState::Ended(self.s.xfer_session_gone.to_owned()),
             };
-            let link = session.and_then(|s| s.link.clone());
-            if job.step(now, &state) == paste::Step::AskStage {
-                asks.push((job.id, link.clone()));
-            }
-            // 传输都成功了：请对方把暂存的文件放进剪贴板；有失败或取消的不放
-            let tasks: Vec<&super::transfers::Task> = job
-                .tasks
-                .iter()
-                .filter_map(|id| self.queue.get(*id))
-                .collect();
-            if job.settle(now, paste::Outcome::of(&tasks)) == paste::Step::Place {
-                places.push((
-                    job.id,
-                    link,
-                    job.dest.clone().unwrap_or_default(),
-                    job.names.clone(),
-                ));
+            if job.step(now, &state) == paste::Step::AskPlaces {
+                let link = sessions
+                    .iter()
+                    .find(|s| s.title == job.device)
+                    .and_then(|s| s.link.clone());
+                asks.push((job.id, link));
             }
         }
         for (id, link) in asks {
-            match self.ask(link.as_ref(), Request::Stage) {
+            match self.ask(link.as_ref(), Request::Places) {
                 Some(rx) => self.job_asks.push((id, rx)),
-                None => self.job_staged(id, Err("起不了传输线程".to_owned())),
-            }
-        }
-        for (id, link, dir, names) in places {
-            match self.ask(link.as_ref(), Request::Clipboard { dir, names }) {
-                Some(rx) => self.job_places.push((id, rx)),
-                None => self.job_placed(id, Err("连接没有了或起不了传输线程".to_owned())),
+                None => self.job_replied(id, Err("起不了传输线程".to_owned())),
             }
         }
         use std::sync::mpsc::TryRecvError::{Disconnected, Empty};
         for (id, rx) in std::mem::take(&mut self.job_asks) {
             match rx.try_recv() {
-                Ok(Ok(Reply::Dir(dir))) => self.job_staged(id, Ok(dir)),
-                Ok(Ok(Reply::Failed(why)) | Err(why)) => self.job_staged(id, Err(why)),
-                Ok(Ok(other)) => self.job_staged(id, Err(format!("对方的答复不对：{other:?}"))),
+                Ok(Ok(Reply::Places(places))) => self.job_replied(id, Ok(places)),
+                Ok(Ok(Reply::Failed(why)) | Err(why)) => self.job_replied(id, Err(why)),
+                Ok(Ok(other)) => self.job_replied(id, Err(format!("对方的答复不对：{other:?}"))),
                 Err(Empty) => self.job_asks.push((id, rx)),
                 Err(Disconnected) => {
-                    self.job_staged(id, Err("对方没有回答，连接可能断了".to_owned()));
-                }
-            }
-        }
-        for (id, rx) in std::mem::take(&mut self.job_places) {
-            match rx.try_recv() {
-                Ok(Ok(Reply::Done)) => self.job_placed(id, Ok(())),
-                Ok(Ok(Reply::Failed(why)) | Err(why)) => self.job_placed(id, Err(why)),
-                Ok(Ok(other)) => self.job_placed(id, Err(format!("对方的答复不对：{other:?}"))),
-                Err(Empty) => self.job_places.push((id, rx)),
-                Err(Disconnected) => {
-                    self.job_placed(id, Err("对方没有回答，连接可能断了".to_owned()));
+                    self.job_replied(id, Err("对方没有回答，连接可能断了".to_owned()));
                 }
             }
         }
@@ -1351,12 +1300,12 @@ impl FilesWindow {
         });
     }
 
-    /// 对方给了暂存文件夹：入队（每个文件夹一个上传任务，传到暂存文件夹里，走这台设备）。
-    fn job_staged(&mut self, id: u64, reply: Result<String, String>) {
+    /// 对方回答了位置：入队（每个文件夹一个上传任务，走这台设备）。
+    fn job_replied(&mut self, id: u64, reply: Result<Vec<peerdesk_core::browse::Place>, String>) {
         let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
             return;
         };
-        let Some(groups) = job.on_stage(reply) else {
+        let Some(groups) = job.on_places(reply) else {
             return;
         };
         let (device, dest) = (job.device.clone(), job.dest.clone().unwrap_or_default());
@@ -1371,18 +1320,6 @@ impl FilesWindow {
         if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
             job.tasks = ids;
         }
-    }
-
-    /// 对方回答了“放进剪贴板”。
-    fn job_placed(&mut self, id: u64, reply: Result<(), String>) {
-        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
-            job.on_placed(reply);
-        }
-    }
-
-    /// 用户点了“在对方电脑上粘贴”的设备（取走，主程序给那台设备的画面会话发粘贴键）。
-    pub fn take_remote_pastes(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.remote_pastes)
     }
 
     /// 画粘贴的传输窗口（没关的）。
@@ -1404,7 +1341,6 @@ impl FilesWindow {
             s: self.s,
             now: Instant::now(),
             up: &is_up,
-            show_route: false,
             name_of: &name_of,
         };
         let mut acts = Vec::new();
@@ -1434,7 +1370,6 @@ impl FilesWindow {
             s: self.s,
             now: Instant::now(),
             up: &is_up,
-            show_route: true,
             name_of: &name_of,
         };
         let tasks: Vec<&super::transfers::Task> = self.queue.tasks().iter().collect();
@@ -1459,19 +1394,7 @@ impl FilesWindow {
                         }
                     }
                 }
-                Action::Retry(id) => {
-                    // 重试出的新任务顶替旧的：粘贴跟着新任务，全部传完后才会放进对方的剪贴板
-                    if let Some(new) = self.queue.retry(id) {
-                        for job in &mut self.jobs {
-                            job.replace_task(id, new);
-                        }
-                    }
-                }
-                Action::PasteRemote(id) => {
-                    if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
-                        self.remote_pastes.push(job.device.clone());
-                    }
-                }
+                Action::Retry(id) => self.queue.retry(id),
                 Action::ClearDone => {
                     self.queue.clear_finished();
                     if let Err(e) = self.queue.save(&self.data_dir) {
@@ -2629,11 +2552,7 @@ impl FilesWindow {
                                     .on_hover_text("重试（断点续传）")
                                     .clicked()
                                 {
-                                    if let Some(new) = self.queue.retry(t.id) {
-                                        for job in &mut self.jobs {
-                                            job.replace_task(t.id, new);
-                                        }
-                                    }
+                                    self.queue.retry(t.id);
                                 }
                             }
                             State::Done(_) => {}

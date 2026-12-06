@@ -22,8 +22,7 @@ pub use audio_sys::{system_capture, system_playback};
 pub mod clipboard;
 mod clipboard_sys;
 pub use clipboard_sys::{
-    open_clipboard, read_clipboard_files, read_clipboard_text, write_clipboard_files, OnNote,
-    SystemClip,
+    open_clipboard, read_clipboard_files, read_clipboard_text, OnNote, SystemClip,
 };
 mod error;
 pub mod guide;

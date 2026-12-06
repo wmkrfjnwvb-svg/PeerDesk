@@ -1250,11 +1250,6 @@ impl App {
             Ok(server) => (Some(server), None),
             Err(e) => (None, Some(e)),
         };
-        // 粘贴文件的暂存文件夹（小文件的剪贴板同步也解在这里）：删掉超过 24 小时的
-        let cleaned = peerdesk_net::browse::clean_staging(Duration::from_secs(24 * 3600));
-        if cleaned > 0 {
-            log::info!("清理了 {cleaned} 个超过 24 小时的粘贴暂存文件夹");
-        }
         self.device_code = None;
         self.register_failed = false;
         let config = HostConfig {
@@ -1368,22 +1363,29 @@ impl App {
         }
     }
 
-    /// 在远程画面里按了粘贴，剪贴板里是剪贴板同步带不动的文件（超过 20 MB / 1000 个；这次粘贴键已经从发给
-    /// 远程的输入里拿掉了，见 `Viewer::forward_input`）：走这台设备的文件通道（没有就连，不弹文件管理窗口），
-    /// 传到对方的暂存文件夹，传完放进对方的剪贴板，弹传输窗口显示进度。
-    /// 带得动的由剪贴板同步推到对方剪贴板，对方自己粘贴，不会走到这里（不传两遍）。
-    fn on_paste(
-        &mut self,
-        title: &str,
-        origin: Option<super::launch::Origin>,
-        name: &str,
-        os: PeerOs,
-        paths: Vec<PathBuf>,
-    ) {
-        // 没有连接时连；连不了的原因由粘贴窗口自己说
+    /// 在远程画面里按了粘贴：剪贴板里是文件、而且超过剪贴板同步能带的大小（20 MB / 1000 个）时，
+    /// 走这台设备的文件通道（没有就连，不弹文件管理窗口），弹传输窗口显示进度。
+    /// 带得动的由剪贴板同步推到对方剪贴板，对方自己粘贴，这里不管（不传两遍）。
+    fn on_paste(&mut self, title: &str, origin: Option<super::launch::Origin>, name: &str) {
+        use peerdesk_core::clipboard::{FILES_LIMIT, MAX_FILES};
+        let paths = match peerdesk_platform::read_clipboard_files() {
+            Ok(paths) => paths,
+            Err(e) => {
+                log::warn!("粘贴：{e}");
+                return;
+            }
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let scan = super::paste::scan(&paths, FILES_LIMIT, MAX_FILES);
+        if !super::paste::needs_channel(scan, FILES_LIMIT, MAX_FILES) {
+            return;
+        }
+        // 没有连接时连（不弹文件管理窗口）；连不了的原因由粘贴窗口自己说
         let _ = self.ensure_beside(title, origin, Intent::Files, false);
         let count = paths.len();
-        self.files.paste_files(title, name, os, paths, count);
+        self.files.paste_files(title, name, paths, count);
     }
 
     /// 打开 `intent` 对应的窗口（远程控制是观看窗口，自己会开，这里什么都不做）。
@@ -3274,13 +3276,11 @@ impl eframe::App for App {
             if outcome.open_terminal {
                 open_terminal = Some((viewer.title().to_owned(), viewer.origin().cloned()));
             }
-            if !outcome.paste_files.is_empty() {
+            if outcome.pasted {
                 pasted = Some((
                     viewer.title().to_owned(),
                     viewer.origin().cloned(),
                     outcome.peer.1.clone(),
-                    outcome.peer.0,
-                    outcome.paste_files.clone(),
                 ));
             }
             if outcome.stop_transfers {
@@ -3298,18 +3298,8 @@ impl eframe::App for App {
         for title in stopped {
             self.files.stop_device(&title);
         }
-        if let Some((title, origin, name, os, paths)) = pasted {
-            self.on_paste(&title, origin, &name, os, paths);
-        }
-        // 用户点了“在对方电脑上粘贴”：给那台设备的画面会话发一次粘贴键
-        for title in self.files.take_remote_pastes() {
-            if let Some((viewer, _)) = self
-                .views
-                .iter()
-                .find(|(v, _)| v.title() == title && v.purpose().picture())
-            {
-                viewer.paste_on_remote();
-            }
+        if let Some((title, origin, name)) = pasted {
+            self.on_paste(&title, origin, &name);
         }
         // 文件管理：走这台设备自己的文件连接（不用画面、终端那条）
         if let Some((title, origin)) = open_files {

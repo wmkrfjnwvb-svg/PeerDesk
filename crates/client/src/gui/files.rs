@@ -83,7 +83,7 @@ impl Pane {
                 let _ = self.tree.set_listing(path, reply);
             }
             Reply::Failed(why) => self.error = Some(why),
-            Reply::Places(_) | Reply::Done | Reply::Ready | Reply::Dir(_) => {
+            Reply::Places(_) | Reply::Done | Reply::Ready => {
                 self.error = Some("对方的答复不对".into());
             }
         }

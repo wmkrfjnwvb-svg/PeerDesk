@@ -39,9 +39,8 @@ pub struct Outcome {
     pub open_files: bool,
     /// 点了工具条上的“终端”：打开这台设备的终端。
     pub open_terminal: bool,
-    /// 这一帧里按了粘贴，剪贴板里是剪贴板同步带不动的文件：这次粘贴已经从转发给远程的输入里拿掉，
-    /// 由主程序走文件通道（见 [`super::paste`]）。没有时为空。
-    pub paste_files: Vec<std::path::PathBuf>,
+    /// 这一帧里按了粘贴（Ctrl/Cmd+V）：剪贴板里是文件时，由主程序决定要不要走文件通道。
+    pub pasted: bool,
     /// 关窗口时选了“结束传输并关闭”：主程序结束这台设备上还没传完的任务。
     pub stop_transfers: bool,
 }
@@ -499,7 +498,7 @@ impl Viewer {
             peer_id: self.peer_id.clone(),
             open_files: false,
             open_terminal: false,
-            paste_files: Vec::new(),
+            pasted: false,
             stop_transfers: false,
         };
         for event in self.handle.poll() {
@@ -983,7 +982,9 @@ impl Viewer {
                 self.overlay = false;
             }
         }
-        outcome.paste_files = self.forward_input(ctx, picture);
+        outcome.pasted = matches!(self.phase, ViewPhase::Connected { .. })
+            && ctx.input(|i| i.events.iter().any(super::input::is_paste));
+        self.forward_input(ctx, picture);
         if ctx.input(|i| i.viewport().close_requested()) {
             if super::paste::ask_on_close(self.busy_transfers) {
                 // 这台设备上还有文件在传：先问继续在后台传，还是结束
@@ -1016,19 +1017,7 @@ impl Viewer {
         outcome
     }
 
-    /// 在对方电脑上按一次粘贴键（Command+V 或 Ctrl+V，按对方系统）：用户点了“在对方电脑上粘贴”才发。
-    pub fn paste_on_remote(&self) {
-        for event in super::input::paste_chord(self.peer_os) {
-            let _ = self.handle.send(event);
-        }
-    }
-
-    /// 把这一帧的键鼠发给远程。返回走文件通道的粘贴要传的文件（这次粘贴的事件不发给远程）。
-    fn forward_input(
-        &mut self,
-        ctx: &egui::Context,
-        picture: Option<Rect>,
-    ) -> Vec<std::path::PathBuf> {
+    fn forward_input(&mut self, ctx: &egui::Context, picture: Option<Rect>) {
         let (mut events, modifiers, pointer) =
             ctx.input(|i| (i.events.clone(), i.modifiers, i.pointer.latest_pos()));
         // 指针在助手、菜单、详情窗口上时，移动、按下和滚轮是给它们的，不能再发给远程
@@ -1051,17 +1040,6 @@ impl Viewer {
             }
         });
         let live = matches!(self.phase, ViewPhase::Connected { .. });
-        // 粘贴：本机剪贴板里是带不动的文件就走文件通道，这次粘贴键不发给远程
-        // （对方剪贴板还是旧内容，发过去会把旧东西粘出去）
-        let mut paste_files = Vec::new();
-        if live && events.iter().any(super::input::is_paste) {
-            if let Some(files) = super::paste::channel_files(
-                peerdesk_platform::read_clipboard_files().unwrap_or_default(),
-            ) {
-                let _ = super::input::strip_paste(&mut events);
-                paste_files = files;
-            }
-        }
         let translated = self
             .input
             .translate(&events, modifiers, picture.filter(|_| live));
@@ -1078,7 +1056,6 @@ impl Viewer {
             // 不打开本机输入法：按键原样发给远程，由远程自己的输入法处理（和 ToDesk、Parsec 一样）。
             // 以前打开本机输入法在本机组字再发文字，结果在远程画面上打字会弹出本机的候选窗。
         }
-        paste_files
     }
 }
 

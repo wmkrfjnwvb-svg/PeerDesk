@@ -61,15 +61,6 @@ pub fn read_clipboard_text() -> Result<Option<String>, String> {
     }
 }
 
-/// 把这些文件和文件夹放进剪贴板，粘贴时就是它们（小文件的剪贴板同步、大文件粘贴传完以后都用这一处）。
-///
-/// # Errors
-/// 打不开剪贴板，或系统不让写。
-pub fn write_clipboard_files(paths: &[std::path::PathBuf]) -> Result<(), String> {
-    let mut clip = arboard::Clipboard::new().map_err(|e| format!("打不开剪贴板：{e}"))?;
-    clip.set().file_list(paths).map_err(|e| e.to_string())
-}
-
 /// 剪贴板里复制的文件和文件夹（路径）；没有文件时为空。粘贴到远程画面时，主程序据此决定要不要走文件通道。
 ///
 /// # Errors
@@ -214,14 +205,9 @@ impl SystemClipboard for SystemClip {
                             .map_or(0, |d| d.as_millis())
                     ));
                 let top = unpack_to(&clip.data, &dir)?;
-                drop(board);
-                write_clipboard_files(&top)
+                board.set().file_list(&top).map_err(|e| e.to_string())
             }
         }
-    }
-
-    fn write_files(&self, paths: &[std::path::PathBuf]) -> Result<(), String> {
-        write_clipboard_files(paths)
     }
 
     fn note(&self, note: ClipNote) {

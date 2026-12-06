@@ -73,59 +73,15 @@ pub fn split_text(text: &str) -> Vec<String> {
     parts
 }
 
-/// 这个事件是不是“粘贴”。
-///
-/// 读过 egui-winit 0.32.3 的源码（`on_keyboard_input`，`is_paste_command`）：按下 Ctrl/Cmd+V 或 Paste 键时，
-/// 它**不论剪贴板里有什么都不再发 `Event::Key`**（直接 return），只在剪贴板里有非空文字时发 `Event::Paste(文字)`。
-/// 所以复制的只有文件（Windows 资源管理器就是这样）时，按下这一下什么事件都没有，只有抬起时才有
-/// `Key { V, pressed: false }`。因此“粘贴”的判定是三种之一：`Paste` 事件、`Key::Paste`、V 抬起且按着 command。
-/// （V 按下且按着 command 在真实窗口里不会出现，测试里的合成事件可能有，也算。）
+/// 这个事件是不是“粘贴”：egui 在剪贴板里有文字时把 Ctrl/Cmd+V 变成 `Paste`，否则（例如复制的是文件）
+/// 留着按键本身。两种都算：粘贴文件走哪条取决于剪贴板里有没有文字。
 #[must_use]
 pub fn is_paste(event: &Event) -> bool {
     matches!(event, Event::Paste(_))
         || matches!(
             event,
-            Event::Key {
-                key: Key::Paste,
-                ..
-            }
+            Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command
         )
-        || matches!(
-            event,
-            Event::Key { key: Key::V, modifiers, .. } if modifiers.command
-        )
-}
-
-/// 走文件通道的那次粘贴不能发给远程（对方的剪贴板还是旧内容，会把旧东西粘出去）：
-/// 把这一帧里的粘贴事件（`Paste`、V 的按下和抬起、Paste 键）去掉。返回去掉了几个。
-pub fn strip_paste(events: &mut Vec<Event>) -> usize {
-    let before = events.len();
-    events.retain(|e| !is_paste(e));
-    before - events.len()
-}
-
-/// 在对方电脑上按一次“粘贴”要发的按键：对方是 macOS 用 Command+V，否则 Ctrl+V（HID 码，不走本机的 Ctrl/Command 对调）。
-#[must_use]
-pub fn paste_chord(peer: PeerOs) -> Vec<InputEvent> {
-    const V: u16 = 0x19;
-    let modifier = if peer == PeerOs::Mac { 0xE3 } else { 0xE0 };
-    let key = |code, down| InputEvent::Key { code, down };
-    vec![
-        key(modifier, true),
-        key(V, true),
-        key(V, false),
-        key(modifier, false),
-    ]
-}
-
-/// 粘贴键的名字（给用户看）。
-#[must_use]
-pub fn paste_key_name(peer: PeerOs) -> &'static str {
-    if peer == PeerOs::Mac {
-        "⌘V"
-    } else {
-        "Ctrl+V"
-    }
 }
 
 /// 跨系统的修饰键对调：Windows、Linux 的 Ctrl 相当于 macOS 的 Command。
@@ -385,7 +341,7 @@ mod tests {
     use eframe::egui::{pos2, vec2};
 
     #[test]
-    fn paste_is_the_paste_event_the_paste_key_or_the_v_release() {
+    fn paste_is_the_paste_event_or_the_chord() {
         let chord = |key, pressed, modifiers| Event::Key {
             key,
             physical_key: Some(key),
@@ -394,42 +350,11 @@ mod tests {
             modifiers,
         };
         assert!(is_paste(&Event::Paste("x".into())));
-        // 只有文件没有文字：按下没有事件，抬起才有
-        assert!(is_paste(&chord(Key::V, false, Modifiers::COMMAND)));
         assert!(is_paste(&chord(Key::V, true, Modifiers::COMMAND)));
-        assert!(is_paste(&chord(Key::Paste, true, Modifiers::NONE)));
-        assert!(!is_paste(&chord(Key::V, false, Modifiers::NONE)));
-        assert!(!is_paste(&chord(Key::C, false, Modifiers::COMMAND)));
+        assert!(!is_paste(&chord(Key::V, false, Modifiers::COMMAND)));
+        assert!(!is_paste(&chord(Key::V, true, Modifiers::NONE)));
+        assert!(!is_paste(&chord(Key::C, true, Modifiers::COMMAND)));
         assert!(!is_paste(&Event::Copy));
-        let mut events = vec![
-            Event::Paste("x".into()),
-            chord(Key::V, true, Modifiers::COMMAND),
-            chord(Key::V, false, Modifiers::COMMAND),
-            chord(Key::A, true, Modifiers::NONE),
-            Event::Copy,
-        ];
-        assert_eq!(strip_paste(&mut events), 3);
-        assert_eq!(events.len(), 2);
-        assert_eq!(strip_paste(&mut events), 0);
-    }
-
-    #[test]
-    fn remote_paste_chord_follows_the_peer_system() {
-        let key = |code, down| InputEvent::Key { code, down };
-        assert_eq!(
-            paste_chord(PeerOs::Mac),
-            vec![
-                key(0xE3, true),
-                key(0x19, true),
-                key(0x19, false),
-                key(0xE3, false)
-            ]
-        );
-        for os in [PeerOs::Windows, PeerOs::Linux, PeerOs::Unknown] {
-            assert_eq!(paste_chord(os).first(), Some(&key(0xE0, true)));
-        }
-        assert_eq!(paste_key_name(PeerOs::Mac), "⌘V");
-        assert_eq!(paste_key_name(PeerOs::Windows), "Ctrl+V");
     }
 
     fn key(key: Key, pressed: bool) -> Event {

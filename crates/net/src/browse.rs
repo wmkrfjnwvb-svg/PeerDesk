@@ -429,119 +429,13 @@ pub async fn serve(
     serve_with(send, recv, allowed, progress, Caps(0)).await
 }
 
-/// 粘贴大文件的暂存根目录：临时目录下的 `PeerDesk-clipboard`（小文件的剪贴板同步也解到这里）。
-#[must_use]
-pub fn staging_root() -> PathBuf {
-    std::env::temp_dir().join("PeerDesk-clipboard")
-}
-
-/// 在暂存根目录下新建一个子文件夹（毫秒时间戳命名，重名加后缀），返回它。
-fn stage() -> Reply {
-    let root = staging_root();
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    for n in 0..100u32 {
-        let name = if n == 0 {
-            millis.to_string()
-        } else {
-            format!("{millis}-{n}")
-        };
-        let dir = root.join(name);
-        if dir.exists() {
-            continue;
-        }
-        return match std::fs::create_dir_all(&dir) {
-            Ok(()) => Reply::Dir(dir.display().to_string()),
-            Err(e) => Reply::Failed(format!("建暂存文件夹失败：{}", reason(&e))),
-        };
-    }
-    Reply::Failed("建暂存文件夹失败：重名太多".into())
-}
-
-/// `dir` 是不是暂存根目录之下的目录（不许有 `..`，免得借暂存目录碰别处）。
-fn under_staging(dir: &Path, root: &Path) -> bool {
-    dir.starts_with(root)
-        && dir != root
-        && !dir
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-}
-
-/// 把暂存目录 `dir` 下的 `names` 放进剪贴板。
-fn place_in_clipboard(
-    clipboard: Option<&crate::clipsync::ClipboardHandle>,
-    dir: &str,
-    names: &[String],
-    root: &Path,
-) -> Reply {
-    let Some(clipboard) = clipboard else {
-        return Reply::Failed("这台电脑没有开剪贴板同步，没法把文件放进剪贴板".into());
-    };
-    let dir = Path::new(dir);
-    if !under_staging(dir, root) {
-        return Reply::Failed("只能把暂存文件夹里的文件放进剪贴板".into());
-    }
-    if names.is_empty() {
-        return Reply::Failed("没有要放进剪贴板的文件".into());
-    }
-    let mut paths = Vec::new();
-    for name in names {
-        let path = dir.join(name);
-        if !path.exists() {
-            return Reply::Failed(format!("暂存文件夹里没有 {name}（传输没有完成？）"));
-        }
-        paths.push(path);
-    }
-    match clipboard.0.write_files(&paths) {
-        Ok(()) => Reply::Done,
-        Err(why) => Reply::Failed(format!("放进剪贴板失败：{why}")),
-    }
-}
-
-/// 删掉暂存根目录下超过 `max_age` 没动过的子文件夹（被控端启动时调用）。返回删掉了几个。
-pub fn clean_staging(max_age: std::time::Duration) -> usize {
-    clean_dir(&staging_root(), max_age)
-}
-
-fn clean_dir(root: &Path, max_age: std::time::Duration) -> usize {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return 0;
-    };
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age >= max_age);
-        if old && std::fs::remove_dir_all(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
-    removed
-}
-
 /// 同 [`serve`]，并带上会话协商出的能力（有 `FILE_CONFLICT` 时用新的线上格式：同名文件问对方、逐个文件拒绝、可取消）。
 pub async fn serve_with(
-    send: SendStream,
-    recv: RecvStream,
-    allowed: bool,
-    progress: &Progress,
-    caps: Caps,
-) -> Result<Vec<FileResult>, NetError> {
-    serve_full(send, recv, allowed, progress, caps, None).await
-}
-
-/// 同 [`serve_with`]，并带上本机剪贴板（粘贴大文件：传完把暂存的文件放进剪贴板）。
-pub async fn serve_full(
     mut send: SendStream,
     mut recv: RecvStream,
     allowed: bool,
     progress: &Progress,
     caps: Caps,
-    clipboard: Option<&crate::clipsync::ClipboardHandle>,
 ) -> Result<Vec<FileResult>, NetError> {
     let request = Request::decode(&read_body(&mut recv).await?)?;
     let reply = |r: Reply| r.frame().map_err(NetError::from);
@@ -567,10 +461,6 @@ pub async fn serve_full(
             names,
             to_dir,
         } => gated(caps, || move_items(from_dir, names, to_dir)),
-        Request::Stage => gated(caps, stage),
-        Request::Clipboard { dir, names } => gated(caps, || {
-            place_in_clipboard(clipboard, dir, names, &staging_root())
-        }),
         Request::Places => Reply::Places(places()),
         Request::List { path } => list(path),
         Request::MakeDir { dir, name } => make(dir, name, true),
@@ -630,7 +520,7 @@ pub async fn request(link: &Link, request: &Request) -> Result<Reply, NetError> 
 fn refused(reply: Reply) -> NetError {
     match reply {
         Reply::Failed(why) => NetError::Connect(why),
-        Reply::Places(_) | Reply::List { .. } | Reply::Done | Reply::Ready | Reply::Dir(_) => {
+        Reply::Places(_) | Reply::List { .. } | Reply::Done | Reply::Ready => {
             NetError::Protocol("文件管理：对方的答复不对")
         }
     }
@@ -806,9 +696,7 @@ mod tests {
                 assert!(dir.join("a.txt").exists() && dir.join("夹/子/b").exists());
                 assert!(why.contains("永久删除"), "{why}");
             }
-            Reply::Places(_) | Reply::List { .. } | Reply::Ready | Reply::Dir(_) => {
-                panic!("{reply:?}")
-            }
+            Reply::Places(_) | Reply::List { .. } | Reply::Ready => panic!("{reply:?}"),
         }
     }
 
@@ -1002,74 +890,5 @@ mod tests {
         };
         assert!(why.contains("升级"), "{why}");
         assert_eq!(summarize("删除", 2, &[]), Reply::Done);
-    }
-
-    #[test]
-    fn staging_clipboard_and_cleanup() {
-        use crate::clipsync::{ClipboardHandle, MemClipboard};
-        use std::sync::Arc;
-        let root = std::env::temp_dir().join(format!("peerdesk-stage-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let mem = Arc::new(MemClipboard::default());
-        let handle = ClipboardHandle(mem.clone());
-        let dir = root.join("1");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.bin"), b"x").unwrap();
-        let d = dir.display().to_string();
-        let names = vec!["a.bin".to_owned()];
-        // 正常：放进剪贴板
-        assert_eq!(
-            place_in_clipboard(Some(&handle), &d, &names, &root),
-            Reply::Done
-        );
-        assert_eq!(mem.files(), vec![dir.join("a.bin")]);
-        // 没有剪贴板、暂存目录之外、根目录自己、带 ..、没有名字、文件还没传到：都拒绝，剪贴板不动
-        let reject = |c: Option<&ClipboardHandle>, dir: &str, names: &[String]| {
-            matches!(place_in_clipboard(c, dir, names, &root), Reply::Failed(_))
-        };
-        assert!(reject(None, &d, &names));
-        assert!(reject(Some(&handle), "/etc", &names));
-        assert!(reject(Some(&handle), &root.display().to_string(), &names));
-        assert!(reject(Some(&handle), &format!("{d}/../1"), &names));
-        assert!(reject(Some(&handle), &d, &[]));
-        assert!(reject(Some(&handle), &d, &["no.bin".to_owned()]));
-        // 默认的剪贴板不支持放文件：说原因
-        struct Plain;
-        impl crate::clipsync::SystemClipboard for Plain {
-            fn change_count(&self) -> u64 {
-                0
-            }
-            fn read(&self) -> Option<crate::clipsync::Copied> {
-                None
-            }
-            fn write(&self, _: &peerdesk_core::clipboard::Clip) -> Result<(), String> {
-                Ok(())
-            }
-        }
-        let plain = ClipboardHandle(Arc::new(Plain));
-        assert!(
-            matches!(place_in_clipboard(Some(&plain), &d, &names, &root), Reply::Failed(w) if w.contains("放进剪贴板失败"))
-        );
-        // 清理：新的留着，老的（0 秒以上）删掉
-        assert_eq!(clean_dir(&root, std::time::Duration::from_secs(3600)), 0);
-        assert!(dir.exists());
-        assert_eq!(clean_dir(&root, std::time::Duration::ZERO), 1);
-        assert!(!dir.exists());
-        assert_eq!(clean_dir(&root.join("none"), std::time::Duration::ZERO), 0);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn stage_makes_a_fresh_folder_each_time() {
-        let (a, b) = (stage(), stage());
-        let (Reply::Dir(a), Reply::Dir(b)) = (a, b) else {
-            panic!("应该给出目录");
-        };
-        assert_ne!(a, b);
-        assert!(under_staging(Path::new(&a), &staging_root()));
-        assert!(Path::new(&a).is_dir() && Path::new(&b).is_dir());
-        let _ = std::fs::remove_dir(&a);
-        let _ = std::fs::remove_dir(&b);
     }
 }

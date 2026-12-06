@@ -1087,8 +1087,6 @@ struct ToolContext {
     input: bool,
     /// 对端指纹的前 8 位（电源操作写日志用）。
     peer: String,
-    /// 本机剪贴板（对方粘贴大文件时，传完把暂存的文件放进去）；没有或没允许剪贴板同步时为 `None`。
-    clipboard: Option<ClipboardHandle>,
 }
 
 impl ToolContext {
@@ -1108,10 +1106,6 @@ impl ToolContext {
                 .get(..8)
                 .unwrap_or_default()
                 .to_owned(),
-            clipboard: opts
-                .clipboard
-                .clone()
-                .filter(|_| opts.permissions.clipboard),
         }
     }
 }
@@ -1135,13 +1129,12 @@ async fn serve_tool_stream(
         StreamKind::File => receive_files(send, recv, &tools.root, tools.caps).await,
         // 文件管理：和文件传输用同一个权限开关
         StreamKind::Browse => {
-            crate::browse::serve_full(
+            crate::browse::serve_with(
                 send,
                 recv,
                 tools.files,
                 &crate::files::Progress::default(),
                 tools.caps,
-                tools.clipboard.as_ref(),
             )
             .await
         }
