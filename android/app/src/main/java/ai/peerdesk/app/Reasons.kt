@@ -24,6 +24,7 @@ enum class Reason(val code: String, val cause: Int, val fix: Int, val actions: L
     PeerQuit("peer_quit", R.string.reason_peer_quit_cause, R.string.reason_peer_quit_fix, listOf(ReasonAction.Retry)),
     NetworkLost("network_lost", R.string.reason_network_lost_cause, R.string.reason_network_lost_fix, listOf(ReasonAction.Retry, ReasonAction.Diagnostics)),
     RelayQuota("relay_quota", R.string.reason_relay_quota_cause, R.string.reason_relay_quota_fix, listOf(ReasonAction.Retry)),
+    RelayDeclined("relay_declined", R.string.reason_relay_declined_cause, R.string.reason_relay_declined_fix, listOf(ReasonAction.Retry)),
     PortInUse("port_in_use", R.string.reason_port_in_use_cause, R.string.reason_port_in_use_fix, listOf()),
     Cancelled("cancelled", R.string.reason_cancelled_cause, R.string.reason_cancelled_fix, listOf()),
     Other("other", R.string.reason_other_cause, R.string.reason_other_fix, listOf(ReasonAction.Retry, ReasonAction.Diagnostics));

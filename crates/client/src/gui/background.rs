@@ -143,7 +143,7 @@ impl Background {
                 // 关闭请求下一帧到来时 `life` 已经是退出状态，会放行
                 WindowAction::Exit => {
                     // 退出前先告诉对端“我退出了”，对端不用等超时
-                    let told = super::session::say_goodbye();
+                    let told = super::session::say_goodbye(|_| true);
                     log::info!("退出，已通知 {told} 个会话的对端");
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -173,7 +173,7 @@ impl Background {
                 }
                 CloseAction::Quit => {
                     // 没有托盘时关窗口就是退出：同样先通知对端
-                    let told = super::session::say_goodbye();
+                    let told = super::session::say_goodbye(|_| true);
                     log::info!("关闭窗口即退出，已通知 {told} 个会话的对端");
                 }
             }

@@ -23,9 +23,10 @@ use peerdesk_net::clipsync::{ClipNote, ClipboardHandle};
 use peerdesk_net::controller::{self, LinkHook, ScreenSink};
 use peerdesk_net::host::{self, HostOptions, ScreenSource};
 use peerdesk_net::identity::to_hex;
+use peerdesk_net::meter::{Counts, VisitMeter};
 use peerdesk_net::netcheck::{prepare_host, NetReport};
-use peerdesk_net::rendezvous::{register_with, Path as Route, Server};
-use peerdesk_net::viewer::{self, ViewEnv};
+use peerdesk_net::rendezvous::{register_with, Path as Route, RelayConsent, Rtts, Server};
+use peerdesk_net::viewer::{self, ViewEnv, VisitOptions};
 pub use peerdesk_net::viewer::{
     free_limit_text, network_lost, server_order, Summary, RECONNECT_TRIES,
 };
@@ -85,13 +86,9 @@ where
     }
 }
 
-/// 等到界面要求停止（或者句柄被丢弃）。
+/// 等到界面要求停止（或者句柄被丢弃：发送端没了，`wait_for` 返回错误，也算停止）。
 async fn stopped(stop: &mut watch::Receiver<bool>) {
-    while !*stop.borrow_and_update() {
-        if stop.changed().await.is_err() {
-            return;
-        }
-    }
+    let _ = stop.wait_for(|stop| *stop).await;
 }
 
 /// 退出时最多等多久让关闭帧发出去（用户点了退出，不能拖）。
@@ -99,13 +96,9 @@ const QUIT_GRACE: Duration = Duration::from_millis(300);
 
 /// 用户退出程序之前：给所有正在进行的会话（被控端、控制端都算）发带原因的关闭，对端马上知道
 /// “对方退出了 PeerDesk”，不用等超时。最多等 [`QUIT_GRACE`]。任何线程都能调用，不依赖界面刷新。
+/// 只处理本端指纹满足 `mine` 的端点：退出程序时传 `|_| true`；测试里同一进程有多个身份，只处理自己的。
 /// 返回通知了几个有连接的端点。
-pub fn say_goodbye() -> usize {
-    say_goodbye_where(|_| true)
-}
-
-/// 同 [`say_goodbye`]，只处理本端指纹满足条件的端点（测试里同一进程有多个身份）。
-pub fn say_goodbye_where(mine: impl Fn(&peerdesk_net::Fingerprint) -> bool) -> usize {
+pub fn say_goodbye(mine: impl Fn(&peerdesk_net::Fingerprint) -> bool) -> usize {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build();
@@ -878,6 +871,8 @@ pub enum ViewEvent {
         route: Route,
         /// 路径的具体说明（种类和往返时间），直接连地址时为空。
         detail: String,
+        /// 连接时测得的直连和中继往返（工具条的建议用，见 [`Rtts::relay_faster`]）。
+        rtts: Rtts,
     },
     /// 会话结束。
     Ended(Result<Summary, NetError>),
@@ -909,11 +904,13 @@ impl From<viewer::ViewEvent> for ViewEvent {
                 remote,
                 route,
                 detail,
+                rtts,
             } => Self::Connected {
                 peer,
                 remote,
                 route,
                 detail,
+                rtts,
             },
             viewer::ViewEvent::Reconnecting {
                 attempt,
@@ -980,9 +977,16 @@ pub struct ViewHandle {
     sound: watch::Sender<bool>,
     view: watch::Sender<(u16, u16)>,
     files: FilesLink,
+    meter: Arc<VisitMeter>,
 }
 
 impl ViewHandle {
+    /// 这次访问到现在的累计数：当前路径、最近往返、画面字节、本次中继字节（工具条显示）。
+    #[must_use]
+    pub fn counts(&self) -> Counts {
+        self.meter.counts()
+    }
+
     /// 打开或关闭远程声音（默认关）。
     pub fn set_sound(&self, on: bool) {
         let _ = self.sound.send(on);
@@ -1072,6 +1076,7 @@ pub fn start_view_for(
     let (sound, sound_rx) = watch::channel(false);
     let (view, view_rx) = watch::channel((0, 0));
     let files = FilesLink::default();
+    let meter = Arc::new(VisitMeter::new());
     let sink = GuiSink {
         slot: Arc::clone(&slot),
         repaint: Arc::clone(&emitter.repaint),
@@ -1088,6 +1093,7 @@ pub fn start_view_for(
         input_rx,
         stop_rx,
         emitter.clone(),
+        Arc::clone(&meter),
     );
     spawn("peerdesk-view", emitter, task, ViewEvent::Ended);
     ViewHandle {
@@ -1098,6 +1104,7 @@ pub fn start_view_for(
         sound,
         view,
         files,
+        meter,
     }
 }
 
@@ -1111,6 +1118,7 @@ async fn view_main(
     input: tokio::sync::mpsc::Receiver<InputEvent>,
     mut stop: watch::Receiver<bool>,
     ev: Emitter<ViewEvent>,
+    meter: Arc<VisitMeter>,
 ) -> Result<Summary, NetError> {
     let policy = Policy::recommended();
     let identity = Identity::load_or_create(&data_dir)?;
@@ -1125,22 +1133,32 @@ async fn view_main(
         data_dir,
     });
     let started = Instant::now();
-    let result = tokio::select! {
-        () = stopped(&mut stop) => Ok(Summary {
-            cancelled: true,
-            elapsed: started.elapsed(),
-            ..Summary::default()
-        }),
-        r = viewer::drive(&node, &identity, &policy, target, auth, env, input) => r,
+    let options = VisitOptions {
+        consent: RelayConsent::Allow,
+        meter: Arc::clone(&meter),
     };
+    let finished = tokio::select! {
+        () = stopped(&mut stop) => None,
+        r = viewer::drive_with(&node, &identity, &policy, target, auth, env, input, options) => Some(r),
+    };
+    // 用户关窗口：会话在上面被丢掉，汇总从整次访问的计数取（不是一份空汇总）
+    let result = finished.unwrap_or_else(|| {
+        Ok(Summary::of(
+            meter.counts(),
+            String::new(),
+            true,
+            started.elapsed(),
+        ))
+    });
     close_nodes(&[node]).await;
     match &result {
         Ok(summary) => peerdesk_net::note!(
             info,
-            "控制：会话结束（{:?}），时长 {:?}，画面 {} KB，RTT {:?}",
+            "控制：会话结束（{:?}），时长 {:?}，画面 {} KB，中继 {} KB，RTT {:?}",
             summary.end,
             summary.elapsed,
             summary.video_bytes / 1024,
+            summary.relay_bytes / 1024,
             summary.rtt
         ),
         Err(e) => peerdesk_net::note!(warn, "控制：连接或会话失败：{e}"),

@@ -28,6 +28,8 @@ pub enum NetError {
     Timeout(&'static str),
     /// 连不上服务器（集群里的节点都试过了），附上最后一次的原因。
     Unreachable(String),
+    /// 直连打不通，用户没同意用中继（拒绝了、60 秒没回答，或者是没人能回答的连接），附上原因。
+    RelayDeclined(String),
 }
 
 impl fmt::Display for NetError {
@@ -46,6 +48,9 @@ impl fmt::Display for NetError {
             NetError::Timeout(what) => write!(f, "超时：{what}"),
             NetError::Unreachable(why) => {
                 write!(f, "{}：{why}", crate::reason::SERVER_UNREACHABLE)
+            }
+            NetError::RelayDeclined(why) => {
+                write!(f, "{}：{why}", crate::reason::RELAY_DECLINED)
             }
         }
     }
@@ -78,6 +83,7 @@ mod tests {
             NetError::Protocol("x"),
             NetError::Timeout("x"),
             NetError::Unreachable("x".into()),
+            NetError::RelayDeclined("x".into()),
         ];
         for e in all {
             assert!(!e.to_string().is_empty());

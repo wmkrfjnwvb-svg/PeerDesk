@@ -79,6 +79,10 @@ const fn zh(reason: Reason) -> ReasonText {
             "免费中继的流量额度暂时用完了。",
             "过几分钟再试；直连不受这个限制。",
         ),
+        Reason::RelayDeclined => t(
+            "直连打不通，这次没有用中继。",
+            "重试时选“使用中继连接”，或者在设置的网络里把“打不通时”改成自动用中继；换个网络也可能直连。",
+        ),
         Reason::PortInUse => t(
             "本机的端口被占用了（也许另一个 PeerDesk 正在运行）。",
             "关掉另一个 PeerDesk，或者在设置里换一个端口。",
@@ -145,6 +149,10 @@ const fn en(reason: Reason) -> ReasonText {
         Reason::RelayQuota => t(
             "The free relay traffic allowance is used up for now.",
             "Try again in a few minutes. Direct connections are not limited.",
+        ),
+        Reason::RelayDeclined => t(
+            "A direct connection could not be made, and the relay was not used this time.",
+            "Try again and choose “Connect via relay”, or set “When direct fails” to use the relay automatically in Network settings. Another network may connect directly.",
         ),
         Reason::PortInUse => t(
             "The port on this computer is in use (maybe another PeerDesk is running).",

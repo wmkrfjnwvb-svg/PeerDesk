@@ -5,8 +5,9 @@
 //! 双方的 NAT 都会为对方的地址开门。pong 带回发送时间，得到每条路径的往返时间，
 //! 选最好的一条再建 QUIC 连接，整个过程限定在几秒内。
 //!
-//! 选路规则：直连优先；几条直连都通时选往返时间最短的；中继要比最好的直连快
-//! [`RELAY_PENALTY_US`] 以上才选中继（中继占服务器带宽，是成本）。
+//! 选路规则：只在直连之间选，几条直连都通时选往返时间最短的。中继也参加探测，但只测往返、不参与选：
+//! 中继占服务器带宽，是我们的成本，用不用由用户决定（打不通时问用户，或用户在工具条上主动改用，
+//! 见 `docs/design/peerdesk/pages/relay.md`）。中继比直连快 [`RELAY_HINT_US`] 以上时只给建议（[`relay_faster`]）。
 
 use std::net::SocketAddr;
 
@@ -14,8 +15,8 @@ use std::net::SocketAddr;
 pub const PING_MAGIC: &[u8; 8] = b"PDPING01";
 /// 探测包长度：开头 8 + 暗号 16 + 类型 1 + 序号 4 + 时间 8。
 pub const PING_LEN: usize = 37;
-/// 中继的额外代价（微秒）：直连只要不比中继慢这么多，就用直连。
-pub const RELAY_PENALTY_US: u64 = 30_000;
+/// 中继比直连快这么多（微秒）以上时，工具条建议改用中继。只是建议，不自动换（用的是用户的中继额度）。
+pub const RELAY_HINT_US: u64 = 15_000;
 /// 穿过 NAT 的 IPv4 直连（映射端口、打洞、对端反射地址）比 IPv6 直连多算的代价（微秒）。
 /// IPv6 没有 NAT：映射不会过期，路由器不会换端口，长时间会话更稳；海外 IPv6 普及，优先用它。
 pub const NAT_PENALTY_US: u64 = 10_000;
@@ -24,9 +25,11 @@ pub const NAT_PENALTY_US: u64 = 10_000;
 pub struct Limits {
     /// 第一条直连回应之后，再等这么久看有没有更好的。
     pub settle_us: u64,
-    /// 只有中继通时，最多等直连这么久。
+    /// 一条直连都没回应时，最多等这么久就放弃（交给多端口打洞）。中继回应了也一样等：中继不参与选路，
+    /// 它先回应不能让探测提前结束。被控端开始多端口打洞的时间和它一致（`rendezvous` 的
+    /// `PLAIN_FALLBACK`、`HARD_HEAD_START`）。
     pub direct_wait_us: u64,
-    /// 总时限：到时还没有任何回应就放弃。
+    /// 总时限：有直连回应时，最晚到这时选定。
     pub budget_us: u64,
     /// 穿过 NAT 的 IPv4 直连比 IPv6 多算的代价（微秒），见 [`NAT_PENALTY_US`]；0 表示只比延迟。
     pub nat_penalty_us: u64,
@@ -222,30 +225,41 @@ pub struct Measured {
     pub first_us: u64,
 }
 
-/// 路径的综合代价：往返时间，中继再加上 [`RELAY_PENALTY_US`]，穿过 NAT 的 IPv4 直连加上
-/// [`NAT_PENALTY_US`]；相同时按种类排（局域网优先，其次 IPv6）。
-fn score(m: &Measured, nat_penalty_us: u64) -> (u64, PathKind) {
+/// 直连的综合代价：往返时间，穿过 NAT 的 IPv4 直连加上 `nat_penalty_us`（见 [`NAT_PENALTY_US`]）；
+/// 相同时按种类排（局域网优先，其次 IPv6）。中继不参与选路，没有代价（`None`）。
+fn score(m: &Measured, nat_penalty_us: u64) -> Option<(u64, PathKind)> {
     let penalty = match m.candidate.kind {
         PathKind::Lan | PathKind::Ipv6 => 0,
         PathKind::Mapped | PathKind::Public | PathKind::PeerReflexive => nat_penalty_us,
-        PathKind::Relay => RELAY_PENALTY_US,
+        PathKind::Relay => return None,
     };
-    (m.rtt_us.saturating_add(penalty), m.candidate.kind)
+    Some((m.rtt_us.saturating_add(penalty), m.candidate.kind))
 }
 
-/// 已测到的路径里最好的一条。
+/// 已测到的直连里最好的一条（中继再快也不选它）；穿过 NAT 的 IPv4 直连多算 `nat_penalty_us`。
 #[must_use]
-pub fn best(measured: &[Measured]) -> Option<Measured> {
-    best_with(measured, NAT_PENALTY_US)
-}
-
-/// 同 [`best`]，穿过 NAT 的 IPv4 直连多算 `nat_penalty_us`。
-#[must_use]
-pub fn best_with(measured: &[Measured], nat_penalty_us: u64) -> Option<Measured> {
+pub fn best_direct(measured: &[Measured], nat_penalty_us: u64) -> Option<Measured> {
     measured
         .iter()
-        .min_by_key(|m| score(m, nat_penalty_us))
-        .copied()
+        .filter_map(|m| Some((score(m, nat_penalty_us)?, *m)))
+        .min_by_key(|(s, _)| *s)
+        .map(|(_, m)| m)
+}
+
+/// 探测时测到的中继往返（微秒）；中继没回应、或没有中继时为 `None`。
+#[must_use]
+pub fn relay_rtt_us(measured: &[Measured]) -> Option<u64> {
+    measured
+        .iter()
+        .filter(|m| m.candidate.kind == PathKind::Relay)
+        .map(|m| m.rtt_us)
+        .min()
+}
+
+/// 中继是不是比直连快 [`RELAY_HINT_US`] 以上：是的话工具条建议改用中继（只建议，由用户选）。
+#[must_use]
+pub const fn relay_faster(direct_us: u64, relay_us: u64) -> bool {
+    direct_us.saturating_sub(relay_us) >= RELAY_HINT_US
 }
 
 /// 探测进行到 `elapsed_us` 时该怎么办。
@@ -253,14 +267,16 @@ pub fn best_with(measured: &[Measured], nat_penalty_us: u64) -> Option<Measured>
 pub enum Decision {
     /// 继续等。
     Wait,
-    /// 就用这一条。
+    /// 就用这一条直连。
     Pick(Measured),
-    /// 时间到了，一条都不通。
+    /// 没有直连可用：等到时限也没有直连回应（中继回应了也一样），或者候选里根本没有直连（只走中继）。
     GiveUp,
 }
 
-/// 根据已测到的路径决定：有直连回应后再等 `settle_us` 看有没有更好的；只有中继通时最多等
-/// `direct_wait_us`；所有候选都回应了就不必再等；到 `budget_us` 还没有回应就放弃。
+/// 根据已测到的路径决定，只在直连之间选（中继只测往返）：
+/// - 有直连回应后再等 `settle_us` 看有没有更好的，最晚到 `budget_us`；
+/// - 一条直连都没回应时最多等 `direct_wait_us`，中继先回应也照样等，不提前结束；
+/// - 所有候选（含中继）都回应了就不必再等。
 #[must_use]
 pub fn decide(
     measured: &[Measured],
@@ -268,24 +284,23 @@ pub fn decide(
     elapsed_us: u64,
     limits: Limits,
 ) -> Decision {
-    let Some(top) = best_with(measured, limits.nat_penalty_us) else {
-        return if elapsed_us >= limits.budget_us {
-            Decision::GiveUp
-        } else {
-            Decision::Wait
-        };
-    };
+    let all_in = measured.len() >= candidates;
     let first_direct = measured
         .iter()
         .filter(|m| m.candidate.kind.direct())
         .map(|m| m.first_us)
         .min();
-    let all_in = measured.len() >= candidates;
-    let ready = match first_direct {
-        Some(t) => elapsed_us >= t.saturating_add(limits.settle_us),
-        None => elapsed_us >= limits.direct_wait_us,
+    let Some((top, first)) = best_direct(measured, limits.nat_penalty_us).zip(first_direct) else {
+        return if all_in || elapsed_us >= limits.direct_wait_us {
+            Decision::GiveUp
+        } else {
+            Decision::Wait
+        };
     };
-    if all_in || ready || elapsed_us >= limits.budget_us {
+    if all_in
+        || elapsed_us >= first.saturating_add(limits.settle_us)
+        || elapsed_us >= limits.budget_us
+    {
         Decision::Pick(top)
     } else {
         Decision::Wait
@@ -294,7 +309,7 @@ pub fn decide(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
 
     fn addr(s: &str) -> SocketAddr {
@@ -355,16 +370,23 @@ mod tests {
     }
 
     #[test]
-    fn direct_wins_unless_relay_is_much_faster() {
+    fn only_direct_paths_are_picked() {
+        let best = |m: &[Measured]| best_direct(m, NAT_PENALTY_US);
         assert_eq!(best(&[]), None);
+        // 中继再快也不选：中继是成本，用不用由用户决定
         let pick = best(&[m(PathKind::Relay, 30, 0), m(PathKind::Public, 50, 0)]).unwrap();
+        assert_eq!(pick.candidate.kind, PathKind::Public);
+        let pick = best(&[m(PathKind::Relay, 5, 0), m(PathKind::Public, 90, 0)]).unwrap();
         assert_eq!(
             pick.candidate.kind,
             PathKind::Public,
-            "直连只慢 20 ms，用直连"
+            "中继快 85 ms 也用直连"
         );
-        let pick = best(&[m(PathKind::Relay, 30, 0), m(PathKind::Public, 90, 0)]).unwrap();
-        assert_eq!(pick.candidate.kind, PathKind::Relay, "直连慢 60 ms，用中继");
+        assert_eq!(
+            best(&[m(PathKind::Relay, 5, 0)]),
+            None,
+            "只有中继：没有可选的"
+        );
         let pick = best(&[m(PathKind::Public, 5, 0), m(PathKind::Lan, 5, 0)]).unwrap();
         assert_eq!(pick.candidate.kind, PathKind::Lan, "一样快时局域网优先");
         let pick = best(&[m(PathKind::Public, 20, 0), m(PathKind::Ipv6, 12, 0)]).unwrap();
@@ -377,18 +399,32 @@ mod tests {
         let pick = best(&[m(PathKind::Lan, 5, 0), m(PathKind::Ipv6, 5, 0)]).unwrap();
         assert_eq!(pick.candidate.kind, PathKind::Lan, "局域网仍然最优先");
         // 不偏向 IPv6 时只比延迟
-        let pick = best_with(&[m(PathKind::Public, 20, 0), m(PathKind::Ipv6, 28, 0)], 0).unwrap();
+        let pick = best_direct(&[m(PathKind::Public, 20, 0), m(PathKind::Ipv6, 28, 0)], 0).unwrap();
         assert_eq!(pick.candidate.kind, PathKind::Public);
+    }
+
+    #[test]
+    fn relay_rtt_and_hint() {
+        assert_eq!(relay_rtt_us(&[m(PathKind::Public, 50, 0)]), None);
+        assert_eq!(
+            relay_rtt_us(&[m(PathKind::Public, 50, 0), m(PathKind::Relay, 22, 0)]),
+            Some(22_000)
+        );
+        // 中继快 15 ms 以上才建议
+        assert!(relay_faster(58_000, 22_000));
+        assert!(relay_faster(37_000, 22_000));
+        assert!(!relay_faster(36_999, 22_000));
+        assert!(!relay_faster(10_000, 22_000), "中继更慢");
     }
 
     #[test]
     fn decisions_over_time() {
         let n = Limits::NORMAL;
-        // 什么都没有：等到时限再放弃
+        // 什么都没有：等到直连的时限再放弃
         assert_eq!(decide(&[], 3, 100_000, n), Decision::Wait);
-        assert_eq!(decide(&[], 3, n.budget_us, n), Decision::GiveUp);
+        assert_eq!(decide(&[], 3, n.direct_wait_us, n), Decision::GiveUp);
         assert_eq!(
-            decide(&[], 3, Limits::HARD.budget_us, Limits::HARD),
+            decide(&[], 3, Limits::HARD.direct_wait_us, Limits::HARD),
             Decision::GiveUp
         );
         // 第一条直连在 40 ms 到：再等 300 ms
@@ -397,22 +433,37 @@ mod tests {
         assert!(matches!(decide(&one, 3, 340_000, n), Decision::Pick(_)));
         // 所有候选都回应了：不用等
         assert!(matches!(decide(&one, 1, 50_000, n), Decision::Pick(_)));
-        // 只有中继：等直连到 1.5 秒（难打洞时 1 秒）
-        let relay = [m(PathKind::Relay, 30, 30)];
-        assert_eq!(decide(&relay, 3, 1_000_000, n), Decision::Wait);
-        assert!(matches!(
-            decide(&relay, 3, n.direct_wait_us, n),
-            Decision::Pick(_)
-        ));
-        assert!(matches!(
-            decide(&relay, 3, 1_000_000, Limits::HARD),
-            Decision::Pick(_)
-        ));
-        // 时限到了，有什么用什么
+        // 时限到了，有什么直连用什么
         let late = [m(PathKind::Public, 40, 1_900)];
         assert!(matches!(
             decide(&late, 3, n.budget_us, n),
             Decision::Pick(_)
         ));
+    }
+
+    /// 中继先回应不能让探测提前结束：和没有中继时一样等直连；直连在时限内回应了就用直连，
+    /// 中继再快也不选。
+    #[test]
+    fn a_relay_answering_first_does_not_end_the_wait() {
+        let n = Limits::NORMAL;
+        let relay = m(PathKind::Relay, 5, 5);
+        // 只有中继回应：等到直连的时限，和什么都没回应时一样，然后放弃（不选中继）
+        for at in [10_000, 500_000, n.direct_wait_us - 1] {
+            assert_eq!(decide(&[relay], 3, at, n), Decision::Wait, "{at}");
+            assert_eq!(decide(&[], 3, at, n), Decision::Wait, "{at}");
+        }
+        assert_eq!(decide(&[relay], 3, n.direct_wait_us, n), Decision::GiveUp);
+        assert_eq!(
+            decide(&[relay], 3, Limits::HARD.direct_wait_us, Limits::HARD),
+            Decision::GiveUp
+        );
+        // 直连在 1.4 秒才回应，比中继慢 85 ms：照样用直连
+        let both = [relay, m(PathKind::Public, 90, 1_400)];
+        assert_eq!(decide(&both, 3, 1_600_000, n), Decision::Wait);
+        assert_eq!(decide(&both, 3, 1_700_000, n), Decision::Pick(both[1]));
+        // 所有候选都回应了：马上选，选的仍是直连
+        assert_eq!(decide(&both, 2, 1_400_000, n), Decision::Pick(both[1]));
+        // 只走中继（候选里没有直连）：中继回应了就结束，没有直连可选
+        assert_eq!(decide(&[relay], 1, 10_000, n), Decision::GiveUp);
     }
 }

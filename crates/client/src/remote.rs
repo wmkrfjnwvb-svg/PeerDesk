@@ -1089,22 +1089,26 @@ mod tests {
         );
 
         // 诊断记录默认开：两端都在自己数据目录的 records/ 里写了一份，会话号相同、都有结束记录
+        // 记录写完（改名成 .pdsr）可能比命令返回稍晚：每次先等 50 ms 再看，最多 10 秒。
+        // 先等再看，这几行每次都执行，覆盖率不随机器快慢变。
+        let finished = |dir: &Path| {
+            let paths: Vec<PathBuf> = std::fs::read_dir(dir.join("records"))
+                .map(|d| d.filter_map(Result::ok).map(|e| e.path()).collect())
+                .unwrap_or_default();
+            let done = paths.len() == 1
+                && paths
+                    .iter()
+                    .all(|p| p.extension().is_some_and(|e| e == "pdsr"));
+            paths.into_iter().next().filter(|_| done)
+        };
         let read = |dir: &Path| {
-            for _ in 0..200 {
-                let files: Vec<_> = std::fs::read_dir(dir.join("records"))
-                    .map(|d| d.filter_map(Result::ok).collect())
-                    .unwrap_or_default();
-                if let [file] = files.as_slice() {
-                    if file.file_name().to_string_lossy().ends_with(".pdsr") {
-                        return peerdesk_core::record::Recording::parse(
-                            &std::fs::read(file.path()).unwrap(),
-                        )
-                        .unwrap();
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            panic!("{} 里没有写完的记录", dir.display());
+            let path = (0..200)
+                .find_map(|_| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    finished(dir)
+                })
+                .unwrap_or_else(|| panic!("{} 里没有写完的记录", dir.display()));
+            peerdesk_core::record::Recording::parse(&std::fs::read(path).unwrap()).unwrap()
         };
         let (host_rec, ctrl_rec) = (read(&host_dir), read(&ctrl_dir));
         assert!(host_rec.end().is_some() && ctrl_rec.end().is_some());

@@ -49,6 +49,8 @@ mod host_record;
 pub mod ice;
 pub mod identity;
 pub mod logfile;
+#[cfg(feature = "media")]
+pub mod meter;
 pub mod netcheck;
 pub mod node;
 #[cfg(feature = "portmap")]

@@ -47,6 +47,8 @@ pub enum Reason {
     NetworkLost,
     /// 免费中继的流量额度暂时用完了（服务器的通知）。
     RelayQuota,
+    /// 直连打不通，用户没同意用中继（拒绝、60 秒没回答，或者没人能回答的连接按设置不用中继）。
+    RelayDeclined,
     /// 本机端口被占用（例如另一个 PeerDesk 正在运行）。
     PortInUse,
     /// 本机用户自己断开的（不是问题）。
@@ -94,6 +96,8 @@ pub const fn reject_text(reason: RejectReason) -> &'static str {
 
 /// 服务器连不上时错误原文的开头（见 [`NetError::Unreachable`]）。
 pub const SERVER_UNREACHABLE: &str = "连不上服务器";
+/// 没同意用中继时错误原文的开头（见 [`NetError::RelayDeclined`]）。
+pub const RELAY_DECLINED: &str = "没有用中继";
 /// 免费额度用完的通知原文的开头（见 `viewer::free_limit_text`）。
 pub const FREE_LIMIT: &str = "免费服务器拥挤";
 /// 对端发来 Bye（正常结束会话）时，会话报告里的结束原因。
@@ -110,7 +114,7 @@ const NETWORK_LOST: [&str; 5] = [
 
 impl Reason {
     /// 全部原因（测试、界面文字表逐个核对用）。
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::NoRoute,
         Self::DeviceOffline,
         Self::ServerUnreachable,
@@ -125,6 +129,7 @@ impl Reason {
         Self::PeerQuit,
         Self::NetworkLost,
         Self::RelayQuota,
+        Self::RelayDeclined,
         Self::PortInUse,
         Self::Cancelled,
         Self::Other,
@@ -148,6 +153,7 @@ impl Reason {
             Self::PeerQuit => "peer_quit",
             Self::NetworkLost => "network_lost",
             Self::RelayQuota => "relay_quota",
+            Self::RelayDeclined => "relay_declined",
             Self::PortInUse => "port_in_use",
             Self::Cancelled => "cancelled",
             Self::Other => "other",
@@ -179,7 +185,8 @@ impl Reason {
             | Self::HostPermission
             | Self::PeerClosed
             | Self::PeerQuit
-            | Self::RelayQuota => &[Action::Retry],
+            | Self::RelayQuota
+            | Self::RelayDeclined => &[Action::Retry],
             // 指纹不符：不鼓励重试，交给开发者看详情
             Self::IdentityMismatch => &[Action::Diagnostics],
             // 要对方升级、换端口：重试没用
@@ -193,6 +200,7 @@ impl Reason {
         match e {
             NetError::Timeout(_) => Self::NoRoute,
             NetError::Unreachable(_) => Self::ServerUnreachable,
+            NetError::RelayDeclined(_) => Self::RelayDeclined,
             NetError::PinMismatch { .. } => Self::IdentityMismatch,
             NetError::Core(
                 peerdesk_core::Error::UnsupportedVersion(_)
@@ -224,6 +232,9 @@ impl Reason {
             Self::PeerQuit
         } else if text.starts_with(FREE_LIMIT) {
             Self::RelayQuota
+        } else if has(&[RELAY_DECLINED]) {
+            // 先认它：原文里带着直连失败的原因（超时、NAT……），不能被后面的关键词认成别的
+            Self::RelayDeclined
         } else if has(&[SERVER_UNREACHABLE, "找不到服务器", "没有配置服务器"]) {
             Self::ServerUnreachable
         } else if has(&[PEER_ENDED, "对端在握手阶段结束了会话"]) {
@@ -335,6 +346,10 @@ mod tests {
             (crate::node::END_PEER_QUIT, Reason::PeerQuit),
             ("closed by peer: 3 (peerdesk-quit)", Reason::PeerQuit),
             ("免费服务器拥挤，请约 2 分钟后重试", Reason::RelayQuota),
+            (
+                "连接失败：没有用中继：60 秒没有回答；直连不通：超时：多端口打洞没有撞上",
+                Reason::RelayDeclined,
+            ),
             ("连不上服务器：超时：握手", Reason::ServerUnreachable),
             ("找不到服务器 x.invalid：dns", Reason::ServerUnreachable),
             (PEER_ENDED, Reason::PeerClosed),
@@ -383,6 +398,10 @@ mod tests {
             (
                 NetError::Unreachable("超时：握手".into()),
                 Reason::ServerUnreachable,
+            ),
+            (
+                NetError::RelayDeclined("用户没有同意；直连不通：超时：直连".into()),
+                Reason::RelayDeclined,
             ),
             (
                 NetError::PinMismatch {

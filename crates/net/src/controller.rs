@@ -147,6 +147,8 @@ pub struct LinkQuality {
     pub reaction_next_frame_ms: Option<u32>,
     /// 这一秒收到的画面码率（kbps）。
     pub recv_kbps: u32,
+    /// 这次会话到现在一共收到的画面字节（访问的计数、关窗口时的汇总从这里取）。
+    pub video_bytes: u64,
     /// 这一秒最慢的一次解码（毫秒）。
     pub decode_ms: u32,
     /// 显示的画面分辨率。
@@ -786,6 +788,7 @@ pub async fn run(
                         reaction_next_frame_ms: (!window.reaction.next_frame().is_empty())
                             .then(|| u32::try_from(reaction_summary(window.reaction.next_frame()).0).unwrap_or(u32::MAX)),
                         recv_kbps: u32::try_from(stats.video_bytes.saturating_sub(window.bytes) * 8 / 1000).unwrap_or(u32::MAX),
+                        video_bytes: stats.video_bytes,
                         decode_ms: u32::try_from(window.decode_us / 1000).unwrap_or(u32::MAX),
                         width: shown_size.0,
                         height: shown_size.1,

@@ -925,6 +925,44 @@ fn relay_session_upgrades_to_direct() {
     }
 }
 
+/// 用户关窗口结束会话：汇总从整次访问的计数取，画面字节、中继字节大于 0，往返有值
+/// （12-05 的日志写“画面 0 KB，RTT None”：关窗口时会话被直接丢掉，换了一份空汇总）。
+/// 会话期间工具条也从同一份计数读当前路径和本次中继流量。
+#[test]
+fn closing_the_window_keeps_the_counts() {
+    let (server_dir, host_dir, ctrl_dir) = (temp_dir("s7"), temp_dir("h7"), temp_dir("c7"));
+    let server = TestServer::start(&server_dir);
+    let (h, _, v, mut seen) = relay_session(&server, &host_dir, &ctrl_dir);
+    // 每秒一次的链路质量带着这次会话到现在的画面字节
+    wait_for(
+        || v.poll(),
+        &mut seen,
+        |e| matches!(e, ViewEvent::Quality(q) if q.video_bytes > 0),
+    );
+    let during = v.counts();
+    assert_eq!(during.route, Some(Route::Relay));
+    assert!(
+        during.video_bytes > 0 && during.relay_bytes > 0,
+        "{during:?}"
+    );
+    assert!(
+        during.rtt.is_some() && during.rtts.relay_us.is_some(),
+        "{during:?}"
+    );
+    v.stop();
+    let summary = ended(&v, &mut seen).unwrap();
+    assert!(summary.cancelled);
+    assert!(summary.video_bytes >= during.video_bytes, "{summary:?}");
+    assert!(summary.relay_bytes >= during.relay_bytes, "{summary:?}");
+    assert!(summary.rtt.is_some(), "{summary:?}");
+    drop(v);
+    drop(h);
+    drop(server);
+    for dir in [server_dir, host_dir, ctrl_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[test]
 fn free_relay_quota_ends_the_session_with_a_notice() {
     let (server_dir, host_dir, ctrl_dir) = (temp_dir("s4"), temp_dir("h4"), temp_dir("c4"));
@@ -1027,7 +1065,7 @@ fn quit_test(host_quits: bool) {
 
     let quitter = if host_quits { host_fp } else { ctrl_fp };
     let started = Instant::now();
-    let told = say_goodbye_where(|fp| *fp == quitter);
+    let told = say_goodbye(|fp| *fp == quitter);
     assert!(told >= 1, "没有通知到任何会话");
     assert!(
         started.elapsed() < Duration::from_millis(500),

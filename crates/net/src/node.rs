@@ -443,6 +443,28 @@ pub async fn quit_matching(grace: Duration, mine: impl Fn(&Fingerprint) -> bool)
     endpoints.len()
 }
 
+/// 读一条连接统计的句柄：会话把 [`Link`] 拿走之后，访问的计数（`crate::meter`）靠它读往返和线上字节。
+///
+/// 它也是连接的一个句柄：所有句柄都丢掉连接才会自动关闭，所以只能在会话期间的局部变量里持有
+/// （`viewer::one_session`），会话一结束就丢掉，不能存进长期存在的结构里。
+#[cfg(feature = "media")]
+#[derive(Debug, Clone)]
+pub(crate) struct LinkTap(quinn::Connection);
+
+#[cfg(feature = "media")]
+impl LinkTap {
+    /// 网络上实际发出和收到的字节数之和（同 [`Link::wire_bytes`]）。
+    pub(crate) fn wire_bytes(&self) -> u64 {
+        let stats = self.0.stats();
+        stats.udp_tx.bytes.saturating_add(stats.udp_rx.bytes)
+    }
+
+    /// 当前估计的往返延迟。
+    pub(crate) fn rtt(&self) -> Duration {
+        self.0.rtt()
+    }
+}
+
 /// 一条已建立的连接。
 #[derive(Debug)]
 pub struct Link {
@@ -554,6 +576,12 @@ impl Link {
             .export_keying_material(&mut out, b"peerdesk session record", b"")
             .map_err(|_| NetError::Protocol("无法导出会话号"))?;
         Ok(out)
+    }
+
+    /// 一个只读统计的句柄（往返、线上字节），会话交出连接之后还能读（见 [`LinkTap`]）。
+    #[cfg(feature = "media")]
+    pub(crate) fn tap(&self) -> LinkTap {
+        LinkTap(self.conn.clone())
     }
 
     /// 这条连接在网络上实际发出和收到的字节数（含握手、保活、确认等一切开销）。

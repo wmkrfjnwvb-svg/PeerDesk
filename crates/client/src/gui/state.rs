@@ -308,6 +308,7 @@ impl ViewPhase {
                 remote,
                 route,
                 detail,
+                ..
             } => ViewPhase::Connected {
                 peer: peer.clone(),
                 remote: *remote,
@@ -927,6 +928,7 @@ mod tests {
                 remote: addr(),
                 route: Route::Relay,
                 detail: "中继 30.0 ms".into(),
+                rtts: peerdesk_net::rendezvous::Rtts::default(),
             },
             s,
         );

@@ -19,6 +19,8 @@
 
 ## 已定
 
+- 中继同意：手机端暂时按“允许”（打不通直接用中继，`viewer::drive`），手机界面做好弹框再改成问用户
+  （网络层的接口是 `viewer::drive_with` 加 `RelayConsent::Ask`，见 `docs/design/peerdesk/pages/relay.md`）。
 - 我们自己的 D3D11 解码器**默认打开**（8824bb8，`PEERDESK_D3D11_DECODE=0` 关掉）：产品负责人要实测，降级链出错会自己换回系统解码器。
 
 ## 预览版要有的（按先后）

@@ -5,6 +5,10 @@
 //! - 走中继时在后台反复试直连，通了就在直连上重新开始（不算重连）；
 //! - 中继发来通知（例如免费额度用完）就结束，并把原因告诉用户。
 //!
+//! 直连打不通时按调用方给的 [`RelayConsent`] 决定用不用中继（问用户、直接用、不用）；同一次访问里
+//! 同意过一次，断线重连时不再问。整次访问的累计数（画面字节、中继字节、往返、当前路径）放在调用方也拿着的
+//! [`VisitMeter`] 里，工具条和结束汇总都从它读。
+//!
 //! 和界面有关的东西（画面画到哪、剪贴板、声音、显示区域、文件管理要的连接、会话记录的开关）都由调用方通过
 //! [`ViewEnv`] 提供；这里只管连接和会话的先后。
 
@@ -25,10 +29,12 @@ use crate::audio::AudioOut;
 use crate::clipsync::{ClipNote, ClipboardHandle};
 use crate::controller::{self, ControllerOptions, LinkHook, LinkQuality, ScreenSink};
 use crate::identity::to_hex;
+use crate::meter::{Counts, VisitMeter};
 use crate::reason::{Failure, Reason};
 use crate::recorder::{new_visit_id, RecordSetup, ViewRecordSetup};
 use crate::rendezvous::{
-    dial_via, fetch_nodes, Dialed, Lookup, Path as Route, PathPolicy, Server, Shim,
+    dial_via, dial_with, fetch_nodes, Dialed, Lookup, Path as Route, PathPolicy, RelayConsent,
+    Rtts, Server, Shim,
 };
 use crate::stream::FRAME_DEADLINE_US;
 use crate::{Fingerprint, Identity, NetError, Node};
@@ -37,8 +43,8 @@ use crate::{Fingerprint, Identity, NetError, Node};
 pub const RECONNECT_TRIES: u32 = 3;
 /// 两次重连之间等多久。
 const RECONNECT_GAP: Duration = Duration::from_secs(1);
-/// 多久看一次中继有没有发来通知。
-const NOTICE_POLL: Duration = Duration::from_millis(500);
+/// 会话中多久量一次往返和中继字节（给工具条和汇总），顺便看一次中继有没有发来通知。
+const WATCH_EVERY: Duration = Duration::from_millis(500);
 /// 走中继时，过多久试一次直连（中继是成本，直连更快）：先试得勤一些，之后每 5 分钟一次。
 /// 打洞失败多半是 NAT 本身的限制，频繁重试没用，也给服务器添负担。
 const UPGRADE_SCHEDULE: [Duration; 3] = [
@@ -83,12 +89,50 @@ pub struct Summary {
     pub end: String,
     /// 是不是本端主动断开的。
     pub cancelled: bool,
-    /// 结束时的往返延迟。
+    /// 结束时（最近量到）的往返延迟。
     pub rtt: Option<Duration>,
-    /// 收到的画面字节数。
+    /// 收到的画面字节数（整次访问）。
     pub video_bytes: u64,
-    /// 会话时长。
+    /// 经过中继的线上字节数（整次访问，见 [`Counts::relay_bytes`]）。
+    pub relay_bytes: u64,
+    /// 访问时长。
     pub elapsed: Duration,
+}
+
+impl Summary {
+    /// 结束汇总：整次访问的累计数（[`VisitMeter::counts`]）加上为什么结束、是不是本端断开的、时长。
+    /// 用户关窗口时调用方也用它，不再是一份空汇总。
+    #[must_use]
+    pub const fn of(counts: Counts, end: String, cancelled: bool, elapsed: Duration) -> Self {
+        Self {
+            end,
+            cancelled,
+            rtt: counts.rtt,
+            video_bytes: counts.video_bytes,
+            relay_bytes: counts.relay_bytes,
+            elapsed,
+        }
+    }
+}
+
+/// 一次访问的选项（[`drive_with`]）。
+#[derive(Debug, Clone)]
+pub struct VisitOptions {
+    /// 通过服务器连接、[`PathPolicy::Auto`] 时直连打不通怎么办。同意过一次（走了中继）之后，
+    /// 这次访问里断线重连不再问。
+    pub consent: RelayConsent,
+    /// 整次访问的累计数：调用方留一份同样的，工具条和结束汇总从它读。
+    pub meter: Arc<VisitMeter>,
+}
+
+impl Default for VisitOptions {
+    /// 打不通时直接用中继（和以前一样），计数是新的一份。
+    fn default() -> Self {
+        Self {
+            consent: RelayConsent::Allow,
+            meter: Arc::new(VisitMeter::new()),
+        }
+    }
 }
 
 /// 访问过程中发给界面的事件（结束由 [`drive`] 的返回值给出）。
@@ -104,6 +148,9 @@ pub enum ViewEvent {
         route: Route,
         /// 路径的具体说明（种类和往返时间），直接连地址时为空。
         detail: String,
+        /// 连接时测得的直连和中继往返（测不到为空；中继的见 [`Counts::rtts`]）。中继快 15 ms 以上时
+        /// 工具条建议改用中继（[`Rtts::relay_faster`]）。
+        rtts: Rtts,
     },
     /// 网络断了，正在换通道重连（第几次，断开的原因）。
     Reconnecting {
@@ -296,13 +343,28 @@ impl Default for Visit {
     }
 }
 
-/// 一次会话的结果：正常结束、网络断了（可以重连）、服务器通知（例如免费额度用完）。
+/// 一次访问里跨会话的状态：会话记录的串联、打不通时用不用中继、累计数。
+struct VisitState {
+    visit: Mutex<Visit>,
+    /// 走了中继（同意过）之后改成 [`RelayConsent::Allow`]：断线重连时不再问。
+    consent: Mutex<RelayConsent>,
+    meter: Arc<VisitMeter>,
+}
+
+/// 一次会话的结果：正常结束（结束原因）、网络断了（可以重连）、服务器通知（例如免费额度用完）。
 enum Outcome {
-    Done(Summary),
+    Done(String),
     Lost(String),
     Notice(String),
     /// 走中继时在后台打通了直连：结束这一次（中继）会话，在这条直连上重新开始。
     Upgrade(Box<Dialed>),
+}
+
+/// 走了中继（同意过，或者本来就允许）：这次访问里断线重连时不再问。
+fn remember_consent(consent: &Mutex<RelayConsent>, path: Route) {
+    if path == Route::Relay {
+        *consent.lock().unwrap_or_else(PoisonError::into_inner) = RelayConsent::Allow;
+    }
 }
 
 /// 走中继时在后台反复试直连，通了就交出这条连接（不返回就是一直没通）。
@@ -322,8 +384,9 @@ async fn find_direct(
     loop {
         let wait = waits.next().unwrap_or(UPGRADE_EVERY);
         tokio::time::sleep(wait).await;
+        // 只试直连：成功的一定是直连（不碰中继，也就不用问用户）
         match dial_via(node, servers, device, PathPolicy::DirectOnly, account).await {
-            Ok(dialed) if dialed.shim.is_none() => {
+            Ok(dialed) => {
                 crate::note!(
                     info,
                     "控制：直连打通了（{}），从中继切过去",
@@ -331,7 +394,6 @@ async fn find_direct(
                 );
                 return dialed;
             }
-            Ok(_) => {}
             Err(e) => crate::note!(info, "控制：试直连没通（{e}），继续走中继"),
         }
     }
@@ -339,6 +401,7 @@ async fn find_direct(
 
 /// 跑一次访问：连上、跑会话；网络断了重连，走中继时打通直连就切过去，直到正常结束、
 /// 收到服务器通知或重连次数用完。`input` 里的事件转给当前这一次会话（重连后转给新会话）。
+/// 打不通时直接用中继，计数不交给调用方（见 [`drive_with`]）。
 ///
 /// # Errors
 /// 第一次就连不上，或者重连次数用完。
@@ -350,6 +413,25 @@ pub async fn drive(
     auth: Auth,
     env: Arc<dyn ViewEnv>,
     input: mpsc::Receiver<InputEvent>,
+) -> Result<Summary, NetError> {
+    let options = VisitOptions::default();
+    drive_with(node, identity, policy, target, auth, env, input, options).await
+}
+
+/// 同 [`drive`]，打不通时按 `options.consent` 决定用不用中继，累计数写进 `options.meter`。
+///
+/// # Errors
+/// 第一次就连不上、用户没同意用中继，或者重连次数用完。
+#[allow(clippy::too_many_arguments)]
+pub async fn drive_with(
+    node: &Node,
+    identity: &Identity,
+    policy: &Policy,
+    target: ViewTarget,
+    auth: Auth,
+    env: Arc<dyn ViewEnv>,
+    input: mpsc::Receiver<InputEvent>,
+    options: VisitOptions,
 ) -> Result<Summary, NetError> {
     let current: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>> = Arc::new(Mutex::new(None));
     let forward = Arc::clone(&current);
@@ -369,7 +451,11 @@ pub async fn drive(
     let mut attempt = 0u32;
     let mut upgraded: Option<Box<Dialed>> = None;
     // 一次访问（从点连接到最终断开）：升级直连和断线重连换了连接，记录靠它串起来
-    let visit = Mutex::new(Visit::new());
+    let state = VisitState {
+        visit: Mutex::new(Visit::new()),
+        consent: Mutex::new(options.consent),
+        meter: options.meter,
+    };
     let result = loop {
         let (tx, rx) = mpsc::channel(256);
         *current.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
@@ -382,14 +468,22 @@ pub async fn drive(
             &env,
             rx,
             upgraded.take(),
-            &visit,
+            &state,
         )
         .await;
         match outcome {
-            Ok(Outcome::Done(summary)) => break Ok(summary),
+            Ok(Outcome::Done(end)) => {
+                break Ok(Summary::of(
+                    state.meter.counts(),
+                    end,
+                    false,
+                    started.elapsed(),
+                ))
+            }
             // 换到直连：不算重连次数
             Ok(Outcome::Upgrade(dialed)) => {
-                visit
+                state
+                    .visit
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .note_upgrade();
@@ -397,15 +491,17 @@ pub async fn drive(
             }
             Ok(Outcome::Notice(text)) => {
                 env.event(ViewEvent::Notice(text.clone()));
-                break Ok(Summary {
-                    end: text,
-                    elapsed: started.elapsed(),
-                    ..Summary::default()
-                });
+                break Ok(Summary::of(
+                    state.meter.counts(),
+                    text,
+                    false,
+                    started.elapsed(),
+                ));
             }
             Ok(Outcome::Lost(why)) if attempt < RECONNECT_TRIES => {
                 attempt += 1;
-                visit
+                state
+                    .visit
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .note_lost();
@@ -419,7 +515,12 @@ pub async fn drive(
             }
             Ok(Outcome::Lost(why)) => break Err(NetError::Closed(why)),
             // 第一次就连不上：直接报错；重连时连不上：再试，用完次数再报错。
-            Err(e) if attempt > 0 && attempt < RECONNECT_TRIES => {
+            // 用户没同意用中继也直接结束：再试只会再问一遍。
+            Err(e)
+                if attempt > 0
+                    && attempt < RECONNECT_TRIES
+                    && !matches!(e, NetError::RelayDeclined(_)) =>
+            {
                 attempt += 1;
                 env.event(ViewEvent::Reconnecting {
                     attempt,
@@ -446,18 +547,19 @@ async fn one_session(
     env: &Arc<dyn ViewEnv>,
     input: mpsc::Receiver<InputEvent>,
     upgraded: Option<Box<Dialed>>,
-    visit: &Mutex<Visit>,
+    state: &VisitState,
 ) -> Result<Outcome, NetError> {
     let data_dir = env.data_dir();
     // 走中继时，会话中在后台试直连（用户没要求只走中继时）
     let mut direct_search = None;
     // 走中继时的本机转发器要保持到会话结束。
-    let (link, shim, route, detail): (_, Option<Shim>, _, _) = match target {
+    let (link, shim, route, detail, rtts): (_, Option<Shim>, _, _, _) = match target {
         ViewTarget::Addr { addr, pin } => (
             node.connect(*addr, pin.as_ref()).await?,
             None,
             Route::Direct,
             String::new(),
+            Rtts::default(),
         ),
         ViewTarget::Device {
             server,
@@ -468,8 +570,16 @@ async fn one_session(
             let servers = server_order(*server, load_nodes(data_dir));
             let dialed = match upgraded {
                 Some(dialed) => *dialed,
-                None => dial_via(node, &servers, device, *policy, account).await?,
+                None => {
+                    let consent = state
+                        .consent
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    dial_with(node, &servers, device, *policy, account, &consent).await?
+                }
             };
+            remember_consent(&state.consent, dialed.path);
             if dialed.shim.is_some() && policy.upgrades() {
                 direct_search = Some((servers.clone(), *device, *policy, account.clone()));
             }
@@ -491,7 +601,7 @@ async fn one_session(
                 String::new()
             };
             let detail = format!("{}{rtt}{note}", dialed.route.label());
-            (dialed.link, dialed.shim, dialed.path, detail)
+            (dialed.link, dialed.shim, dialed.path, detail, dialed.rtts)
         }
     };
     crate::note!(
@@ -502,15 +612,21 @@ async fn one_session(
             .get(..16)
             .unwrap_or_default()
     );
+    // 计数：会话把连接拿走之后靠这个句柄量往返和中继字节；它只活到这次会话结束
+    let tap = link.tap();
+    state.meter.begin(route, rtts);
+    state.meter.sample(&tap, route);
     env.event(ViewEvent::Connected {
         peer: to_hex(link.peer_fingerprint()),
         remote: link.remote_addr(),
         route,
         detail,
+        // 和计数里的一致：升级成直连时没量中继，沿用这次访问里之前量到的
+        rtts: state.meter.counts().rtts,
     });
-    let started = Instant::now();
     // 会话记录：会话号在 link 交给会话之前取
-    let record = visit
+    let record = state
+        .visit
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .begin(link.session_id().ok(), env.record());
@@ -521,7 +637,7 @@ async fn one_session(
         }))
     };
     let purpose = env.purpose();
-    // 两种会话收成同一个结果：为什么结束、往返时间、收到的画面字节数
+    // 两种会话收成同一个结果：为什么结束、收到的画面字节数
     let session = async {
         if purpose.picture() {
             let report = controller::run(
@@ -536,8 +652,9 @@ async fn one_session(
                     on_established: Some(established),
                     on_link: env.on_link(),
                     on_quality: {
-                        let env = Arc::clone(env);
+                        let (env, meter) = (Arc::clone(env), Arc::clone(&state.meter));
                         Some(controller::QualityHook(Arc::new(move |q| {
+                            meter.video(q.video_bytes);
                             env.event(ViewEvent::Quality(q));
                         })))
                     },
@@ -549,7 +666,7 @@ async fn one_session(
                 None,
             )
             .await?;
-            Ok((report.end, report.rtt, report.video_bytes))
+            Ok((report.end, report.video_bytes))
         } else {
             // 没有画面：不要解码器、剪贴板、声音、显示区域，会话记录也没有可记的画面
             let _ = (record, input);
@@ -563,13 +680,15 @@ async fn one_session(
                 },
             )
             .await?;
-            Ok::<_, NetError>((report.end, report.rtt, 0))
+            Ok::<_, NetError>((report.end, 0))
         }
     };
-    // 走中继时盯着中继的通知：免费额度用完就结束会话并告诉用户原因。
-    let notice = async {
+    // 定时量往返和中继字节（工具条、关窗口时的汇总要用）；走中继时盯着中继的通知：
+    // 免费额度用完就结束会话并告诉用户原因。
+    let watch = async {
         loop {
-            tokio::time::sleep(NOTICE_POLL).await;
+            tokio::time::sleep(WATCH_EVERY).await;
+            state.meter.sample(&tap, route);
             if let Some((_, retry)) = shim.as_ref().and_then(Shim::notice) {
                 return free_limit_text(retry);
             }
@@ -583,24 +702,23 @@ async fn one_session(
             None => std::future::pending().await,
         }
     };
-    tokio::select! {
+    let outcome = tokio::select! {
         // 旧连接随会话一起放开；被控端看到同一个控制端的新连接就结束旧会话（见 host_main）
         dialed = upgrade => Ok(Outcome::Upgrade(Box::new(dialed))),
-        report = session => {
-            let (end, rtt, video_bytes) = report?;
+        report = session => report.map(|(end, video_bytes)| {
+            state.meter.video(video_bytes);
             if network_lost(&end) {
-                return Ok(Outcome::Lost(end));
+                Outcome::Lost(end)
+            } else {
+                Outcome::Done(end)
             }
-            Ok(Outcome::Done(Summary {
-                end,
-                cancelled: false,
-                rtt: Some(rtt),
-                video_bytes,
-                elapsed: started.elapsed(),
-            }))
-        }
-        text = notice => Ok(Outcome::Notice(text)),
-    }
+        }),
+        text = watch => Ok(Outcome::Notice(text)),
+    };
+    // 会话结束（不论原因）：最后量一次，这次会话的数并入整次访问
+    state.meter.sample(&tap, route);
+    state.meter.end();
+    outcome
 }
 
 #[cfg(test)]
@@ -661,6 +779,60 @@ mod tests {
             ..Visit::default()
         };
         assert!(broken.begin(Some([8; 16]), setup()).is_none());
+    }
+
+    /// 同一次访问里同意过一次（走了中继），之后断线重连时不再问；还没走过中继时照样问。
+    #[test]
+    fn consent_is_asked_once_per_visit() {
+        let ask = crate::rendezvous::AskRelay(Arc::new(|_| tokio::sync::oneshot::channel().1));
+        let consent = Mutex::new(RelayConsent::Ask(ask));
+        remember_consent(&consent, Route::Direct);
+        assert!(matches!(*consent.lock().unwrap(), RelayConsent::Ask(_)));
+        remember_consent(&consent, Route::Relay);
+        assert!(matches!(*consent.lock().unwrap(), RelayConsent::Allow));
+        // 访问的默认选项：打不通直接用中继（和以前一样），计数从 0 开始
+        let options = VisitOptions::default();
+        assert!(matches!(options.consent, RelayConsent::Allow));
+        assert_eq!(options.meter.counts(), Counts::default());
+        // 汇总从计数来
+        let counts = Counts {
+            video_bytes: 5,
+            relay_bytes: 7,
+            rtt: Some(Duration::from_millis(3)),
+            ..Counts::default()
+        };
+        let summary = Summary::of(counts, "完".into(), true, Duration::from_secs(2));
+        assert_eq!(
+            summary,
+            Summary {
+                end: "完".into(),
+                cancelled: true,
+                rtt: Some(Duration::from_millis(3)),
+                video_bytes: 5,
+                relay_bytes: 7,
+                elapsed: Duration::from_secs(2),
+            }
+        );
+    }
+
+    /// 走中继时在后台试直连：没通（这里是设备不在线）就照常走中继，过一会儿再试，不会返回。
+    #[tokio::test]
+    async fn failed_upgrade_attempts_keep_the_relay() {
+        let policy = Policy::recommended();
+        let any: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let server_id = Identity::generate().unwrap();
+        let server_node = Arc::new(Node::bind(any, &server_id, &policy).unwrap());
+        let server = Server {
+            addr: server_node.local_addr().unwrap(),
+            pin: Some(server_id.fingerprint()),
+        };
+        let _signal = crate::service::SignalService::start(server_node, None);
+        let ctrl = Node::bind(any, &Identity::generate().unwrap(), &policy).unwrap();
+        let device = Lookup::Code(123_456_789);
+        let servers = [server];
+        let search = find_direct(&ctrl, &servers, &device, PathPolicy::RelayFirst, "");
+        let waited = RELAY_FIRST_UPGRADE + Duration::from_millis(800);
+        assert!(tokio::time::timeout(waited, search).await.is_err());
     }
 
     #[test]

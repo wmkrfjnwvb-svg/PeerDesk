@@ -1,0 +1,357 @@
+//! 中继要用户同意（`docs/design/peerdesk/pages/relay.md`）：只在直连之间选路；打不通时按“打不通时”的设置
+//! 问用户、直接用或不用中继。全部用真实的 QUIC、UDP 和中继跑在回环上。
+//!
+//! 测试扮演信令服务器（按需要给出对方地址、打洞方式和一张真的中继票据）和被控端（接上中继、回应探测、
+//! 接受连接）。“直连打不通”是让服务器给一个不回应的地址；“中继比直连快”是在直连前面放一个加延迟的转发器。
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use peerdesk_core::billing::PUBLIC_ACCOUNT;
+use peerdesk_core::crypto::Policy;
+use peerdesk_core::paths::PING_LEN;
+use peerdesk_core::proto::Channel;
+use peerdesk_core::relay::RELAY_HEADER;
+use peerdesk_core::signal::{Nat, PunchInfo, PunchPlan, RelayGrant, SignalMsg};
+use peerdesk_net::node::Subscription;
+use peerdesk_net::reason::Reason;
+use peerdesk_net::rendezvous::{
+    dial_with, AskRelay, Dialed, Lookup, Path, PathPolicy, RelayAnswer, RelayConsent,
+    RelayQuestion, Server, Shim,
+};
+use peerdesk_net::service::{sign_ticket, RelayService};
+use peerdesk_net::stream::{read_kind, read_signal, write_signal};
+use peerdesk_net::{Fingerprint, Identity, Link, NetError, Node};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, oneshot};
+
+fn any() -> SocketAddr {
+    ([127, 0, 0, 1], 0).into()
+}
+
+/// 服务器对中继的说明（原样交给问题）。
+const NOTE: &str = "免费通道";
+
+/// 一个假信令服务器：对每个请求都回 `reply`。
+fn fake_server(reply: SignalMsg) -> Server {
+    let id = Identity::generate().unwrap();
+    let node = Node::bind(any(), &id, &Policy::recommended()).unwrap();
+    let server = Server {
+        addr: node.local_addr().unwrap(),
+        pin: Some(id.fingerprint()),
+    };
+    tokio::spawn(async move {
+        while let Some(Ok(link)) = node.accept().await {
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let (mut send, mut recv) = link.accept_stream().await.unwrap();
+                read_kind(&mut recv).await.unwrap();
+                while read_signal(&mut recv).await.is_ok() {
+                    write_signal(&mut send, &reply).await.unwrap();
+                }
+            });
+        }
+    });
+    server
+}
+
+/// 被控端、中继和控制端。
+struct Lab {
+    relay: Arc<RelayService>,
+    host_fp: Fingerprint,
+    host_addr: SocketAddr,
+    /// 被控端接受到的连接。
+    accepted: mpsc::Receiver<Link>,
+    /// 控制端这一侧的中继票据（服务器交给控制端的）。
+    grant: RelayGrant,
+    ctrl: Node,
+    nonce: [u8; 16],
+    _host: Arc<Node>,
+    _host_shim: Shim,
+    _host_sub: Subscription,
+}
+
+/// 起中继和被控端：被控端接上中继（像 `rendezvous::answer` 那样），为这次的暗号回应探测，接受连接。
+/// 每个测试用自己的暗号：测试并行运行，探测包可能落到别的测试的端口上。
+async fn lab(nonce: [u8; 16]) -> Lab {
+    let policy = Policy::recommended();
+    let relay = Arc::new(RelayService::start(any(), None).await.unwrap());
+    let ctrl_id = Identity::generate().unwrap();
+    let ctrl = Node::bind(any(), &ctrl_id, &policy).unwrap();
+    let (session, ticket) = sign_ticket(relay.key(), &ctrl_id.fingerprint(), PUBLIC_ACCOUNT, false);
+    let relay_addr = relay.addr();
+    let grant = |side| RelayGrant {
+        addr: relay_addr,
+        session,
+        side,
+        ticket,
+    };
+    let host_id = Identity::generate().unwrap();
+    let host = Arc::new(Node::bind(any(), &host_id, &policy).unwrap());
+    let host_addr = host.local_addr().unwrap();
+    let host_sub = host.subscribe(nonce);
+    let host_shim = Shim::start(grant(1), Some(host_addr)).await.unwrap();
+    let (tx, accepted) = mpsc::channel(4);
+    let keep = Arc::clone(&host);
+    tokio::spawn(async move {
+        while let Some(link) = keep.accept().await {
+            if let Ok(link) = link {
+                let _ = tx.send(link).await;
+            }
+        }
+    });
+    Lab {
+        relay,
+        host_fp: host_id.fingerprint(),
+        host_addr,
+        accepted,
+        grant: grant(0),
+        ctrl,
+        nonce,
+        _host: host,
+        _host_shim: host_shim,
+        _host_sub: host_sub,
+    }
+}
+
+impl Lab {
+    /// 服务器告诉控制端：对方的公网地址是 `addr`，两端的 NAT 是 `nat`，中继用这张票据。
+    fn server(&self, addr: SocketAddr, nat: Nat) -> Server {
+        fake_server(SignalMsg::Peer {
+            device: self.host_fp,
+            addr,
+            locals: vec![],
+            // 和被控端的 IP 不同：不试局域网地址
+            you: "127.0.0.2:1".parse().unwrap(),
+            punch: PunchInfo {
+                nonce: self.nonce,
+                me: nat,
+                peer: nat,
+            },
+            relay: Some(self.grant),
+            note: NOTE.into(),
+        })
+    }
+
+    /// 直连打不通：服务器给的地址上的端口什么都不回（两端都是难打洞的 NAT，不试多端口打洞）。
+    /// 返回服务器和那个端口（要留着它）。
+    async fn blocked(&self) -> (Server, UdpSocket) {
+        let silent = UdpSocket::bind(any()).await.unwrap();
+        let server = self.server(silent.local_addr().unwrap(), Nat::Hard);
+        (server, silent)
+    }
+
+    async fn dial(
+        &self,
+        server: &Server,
+        policy: PathPolicy,
+        consent: &RelayConsent,
+    ) -> Result<Dialed, NetError> {
+        dial_with(
+            &self.ctrl,
+            &[*server],
+            &Lookup::Device(self.host_fp),
+            policy,
+            "",
+            consent,
+        )
+        .await
+    }
+
+    /// 中继为这次会话转发的包数和字节数。
+    fn relayed(&self) -> (u64, u64) {
+        self.relay
+            .usage(&self.grant.session)
+            .map_or((0, 0), |u| (u.packets, u.bytes))
+    }
+
+    /// 被控端在 `within` 内有没有接受到连接。
+    async fn host_accepts(&mut self, within: Duration) -> Option<Link> {
+        tokio::time::timeout(within, self.accepted.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+/// 问用户的回调：记下问题，按 `answer` 回答；`None` 表示不回答就走了（发送端丢掉）。
+fn asker(answer: Option<RelayAnswer>) -> (RelayConsent, Arc<Mutex<Vec<RelayQuestion>>>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    let ask = AskRelay(Arc::new(move |question| {
+        log.lock().unwrap().push(question);
+        let (tx, rx) = oneshot::channel();
+        if let Some(answer) = answer {
+            tx.send(answer).unwrap();
+        }
+        rx
+    }));
+    (RelayConsent::Ask(ask), asked)
+}
+
+/// 一个加延迟的 UDP 转发器（模拟绕远的直连）：发到它的包过 `delay` 转给 `target`，回包同样延迟后转回。
+async fn slow_path(target: SocketAddr, delay: Duration) -> SocketAddr {
+    let front = Arc::new(UdpSocket::bind(any()).await.unwrap());
+    let back = Arc::new(UdpSocket::bind(any()).await.unwrap());
+    let addr = front.local_addr().unwrap();
+    let client = Arc::new(Mutex::new(None::<SocketAddr>));
+    let later = move |socket: Arc<UdpSocket>, data: Vec<u8>, to: SocketAddr| {
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = socket.send_to(&data, to).await;
+        });
+    };
+    let (f, b, c) = (Arc::clone(&front), Arc::clone(&back), Arc::clone(&client));
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        while let Ok((n, from)) = f.recv_from(&mut buf).await {
+            *c.lock().unwrap() = Some(from);
+            later(Arc::clone(&b), buf[..n].to_vec(), target);
+        }
+    });
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        while let Ok((n, _)) = back.recv_from(&mut buf).await {
+            let to = *client.lock().unwrap();
+            if let Some(to) = to {
+                later(Arc::clone(&front), buf[..n].to_vec(), to);
+            }
+        }
+    });
+    addr
+}
+
+async fn echo(dialed: &Dialed, host_link: &Link) {
+    dialed.link.send(Channel::Video, b"ping").unwrap();
+    assert_eq!(host_link.recv().await.unwrap().1, b"ping");
+    host_link.send(Channel::Video, &[7u8; 1000]).unwrap();
+    assert_eq!(dialed.link.recv().await.unwrap().1, vec![7u8; 1000]);
+}
+
+/// 中继比直连快得多（以前快 30 ms 以上就自动换中继）：默认仍选直连，两个往返都带出来给工具条提建议。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_faster_relay_does_not_win_over_direct() {
+    let mut lab = lab([31; 16]).await;
+    // 直连单程多 40 ms（往返约 80 ms），中继在回环上不到 1 ms
+    let slow = slow_path(lab.host_addr, Duration::from_millis(40)).await;
+    let server = lab.server(slow, Nat::Unknown);
+    let (consent, asked) = asker(Some(RelayAnswer::Use));
+    let dialed = lab.dial(&server, PathPolicy::Auto, &consent).await.unwrap();
+    assert_eq!(dialed.path, Path::Direct, "{}", dialed.report);
+    assert_eq!(dialed.link.remote_addr(), slow);
+    assert!(dialed.shim.is_none() && dialed.relay_session.is_none());
+    let (direct, relay) = (
+        dialed.rtts.direct_us.unwrap(),
+        dialed.rtts.relay_us.unwrap(),
+    );
+    assert!(direct >= 70_000, "直连往返 {direct} us");
+    assert!(relay + 30_000 < direct, "中继 {relay} us，直连 {direct} us");
+    assert!(dialed.rtts.relay_faster(), "工具条该建议改用中继");
+    assert_eq!(dialed.rtt_us, Some(direct));
+    assert!(asked.lock().unwrap().is_empty(), "直连通了，不问");
+    let host_link = lab.host_accepts(Duration::from_secs(5)).await.unwrap();
+    echo(&dialed, &host_link).await;
+}
+
+/// 打不通时问用户：同意就走中继。问题里带着设备、直连失败的原因、中继往返和服务器的说明。
+#[tokio::test(flavor = "multi_thread")]
+async fn blocked_then_asked_and_agreed_uses_the_relay() {
+    let mut lab = lab([32; 16]).await;
+    let (server, _silent) = lab.blocked().await;
+    let (consent, asked) = asker(Some(RelayAnswer::Use));
+    let dialed = lab.dial(&server, PathPolicy::Auto, &consent).await.unwrap();
+    assert_eq!(dialed.path, Path::Relay);
+    assert_eq!(dialed.relay_session, Some(lab.grant.session));
+    assert_eq!(dialed.rtts.direct_us, None);
+    assert!(dialed.rtts.relay_us.is_some() && !dialed.rtts.relay_faster());
+    assert_eq!(dialed.rtt_us, dialed.rtts.relay_us);
+    let questions = asked.lock().unwrap().clone();
+    assert_eq!(questions.len(), 1, "只问一次");
+    let q = &questions[0];
+    assert_eq!(q.device, lab.host_fp);
+    assert!(q.direct_error.contains("对称型"), "{}", q.direct_error);
+    assert_eq!(q.plan, PunchPlan::Skip);
+    assert_eq!(q.relay_rtt_us, dialed.rtts.relay_us);
+    assert_eq!(q.relay_note, NOTE);
+    assert!(
+        dialed.direct_error.as_deref() == Some(q.direct_error.as_str()),
+        "{:?}",
+        dialed.direct_error
+    );
+    let host_link = lab.host_accepts(Duration::from_secs(5)).await.unwrap();
+    echo(&dialed, &host_link).await;
+}
+
+/// 打不通时问用户：拒绝、或者没回答就走了（关了窗口），都结束这次连接，失败分类是“没同意用中继”，
+/// 没有建立中继连接（中继只转发过探测包）。
+#[tokio::test(flavor = "multi_thread")]
+async fn declining_the_relay_ends_the_attempt_without_a_relay_connection() {
+    for (answer, nonce) in [(Some(RelayAnswer::Decline), 33), (None, 34)] {
+        let mut lab = lab([nonce; 16]).await;
+        let (server, _silent) = lab.blocked().await;
+        let (consent, asked) = asker(answer);
+        let e = lab
+            .dial(&server, PathPolicy::Auto, &consent)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, NetError::RelayDeclined(_)), "{e:?}");
+        assert_eq!(Reason::of_error(&e), Reason::RelayDeclined);
+        let text = e.to_string();
+        assert!(
+            text.contains("用户没有同意") && text.contains("对称型"),
+            "原因写清楚：{text}"
+        );
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert!(lab.host_accepts(Duration::from_millis(500)).await.is_none());
+        // 中继只转发过探测包（ping、pong 每个都是固定长度），没有 QUIC 握手（握手包至少 1200 字节）
+        let (packets, bytes) = lab.relayed();
+        assert!(packets > 0, "探测时量了中继往返");
+        let probe = u64::try_from(RELAY_HEADER + PING_LEN).unwrap();
+        assert!(bytes <= packets * probe, "{packets} 个包 {bytes} 字节");
+    }
+}
+
+/// 设置成“不用中继”（只走直连）和没人能回答的连接（命令行、MCP 设成“每次询问”）：都不碰中继。
+/// 前者报直连失败的原因；后者报“没同意用中继”，并说明怎么打开。
+#[tokio::test(flavor = "multi_thread")]
+async fn refusing_the_relay_does_not_touch_it() {
+    let lab = lab([35; 16]).await;
+    let (server, _silent) = lab.blocked().await;
+    let e = lab
+        .dial(&server, PathPolicy::DirectOnly, &RelayConsent::Allow)
+        .await
+        .unwrap_err();
+    assert_eq!(Reason::of_error(&e), Reason::NoRoute, "{e}");
+    let hint = "命令行可以加参数允许中继，或在设置里改成自动用中继";
+    let e = lab
+        .dial(&server, PathPolicy::Auto, &RelayConsent::Deny(hint.into()))
+        .await
+        .unwrap_err();
+    assert_eq!(Reason::of_error(&e), Reason::RelayDeclined, "{e}");
+    let text = e.to_string();
+    assert!(text.contains(hint) && text.contains("对称型"), "{text}");
+    assert_eq!(lab.relayed(), (0, 0), "控制端没有接上中继");
+}
+
+/// 用户要求只走中继时不用问；允许（设置成自动用中继）时打不通直接用中继。
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_only_and_allow_do_not_ask() {
+    let (consent, asked) = asker(Some(RelayAnswer::Decline));
+    for (policy, consent, nonce) in [
+        (PathPolicy::RelayOnly, consent, 36),
+        (PathPolicy::Auto, RelayConsent::Allow, 37),
+    ] {
+        let mut lab = lab([nonce; 16]).await;
+        let (server, _silent) = lab.blocked().await;
+        let dialed = lab.dial(&server, policy, &consent).await.unwrap();
+        assert_eq!(dialed.path, Path::Relay, "{policy:?}");
+        let host_link = lab.host_accepts(Duration::from_secs(5)).await.unwrap();
+        echo(&dialed, &host_link).await;
+        if policy == PathPolicy::RelayOnly {
+            assert_eq!(dialed.direct_error.as_deref(), Some("要求只走中继"));
+        }
+    }
+    assert!(asked.lock().unwrap().is_empty());
+}

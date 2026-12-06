@@ -1,4 +1,5 @@
-//! 并行探测所有候选路径，测出往返时间，选最好的一条（核心逻辑在 `peerdesk_core::paths`）。
+//! 并行探测所有候选路径，测出往返时间，在直连之间选最好的一条（核心逻辑在 `peerdesk_core::paths`）。
+//! 中继也参加探测，只测往返（打不通时问用户、工具条的建议要用），不参与选路。
 //!
 //! 两端同时进行：每 [`PING_EVERY`] 向对方的每个候选地址发一个 ping；对方的端口自动回 pong
 //! （见 [`crate::sidechannel`]）。控制端根据 pong 算往返时间并选路；被控端只负责发 ping
@@ -8,7 +9,9 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use peerdesk_core::paths::{decide, Candidate, Decision, Limits, Measured, PathKind, Ping};
+use peerdesk_core::paths::{
+    decide, relay_rtt_us, Candidate, Decision, Limits, Measured, PathKind, Ping,
+};
 
 use crate::node::Subscription;
 use crate::sidechannel::canonical;
@@ -20,7 +23,7 @@ pub const PING_EVERY: Duration = Duration::from_millis(50);
 /// 一次探测的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Race {
-    /// 选中的路径；`None` 表示到时限一条都没通。
+    /// 选中的直连；`None` 表示到时限一条直连都没通（中继通不通都一样，中继不参与选）。
     pub picked: Option<Measured>,
     /// 测到的所有路径（写日志、给用户看）。
     pub measured: Vec<Measured>,
@@ -28,6 +31,14 @@ pub struct Race {
     pub candidates: Vec<Candidate>,
     /// 用时。
     pub elapsed: Duration,
+}
+
+impl Race {
+    /// 探测时测到的中继往返（微秒）；中继没回应或没有中继时为 `None`。
+    #[must_use]
+    pub fn relay_rtt_us(&self) -> Option<u64> {
+        relay_rtt_us(&self.measured)
+    }
 }
 
 /// 探测进行中的状态（不做 IO，便于测试）。
@@ -228,7 +239,7 @@ pub fn describe(race: &Race) -> String {
         .map(|c| format!("{} {} 不通", c.kind.label(), c.addr));
     parts.extend(silent);
     let picked = race.picked.map_or_else(
-        || "没有可用路径".to_owned(),
+        || "没有通的直连".to_owned(),
         |m| format!("选 {} {}", m.candidate.kind.label(), m.candidate.addr),
     );
     format!("探测 {:?}：{}；{picked}", race.elapsed, parts.join("，"))
@@ -299,6 +310,16 @@ mod tests {
             picked: None,
             ..race
         };
-        assert!(describe(&none).contains("没有可用路径"));
+        assert!(describe(&none).contains("没有通的直连"));
+        assert_eq!(none.relay_rtt_us(), None);
+        let with_relay = Race {
+            measured: vec![Measured {
+                candidate: c("127.0.0.1:7", PathKind::Relay),
+                rtt_us: 9,
+                first_us: 1,
+            }],
+            ..none
+        };
+        assert_eq!(with_relay.relay_rtt_us(), Some(9));
     }
 }

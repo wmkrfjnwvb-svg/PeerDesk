@@ -1,5 +1,8 @@
 //! 通过信令服务器找到对方并建立连接：先试直连（打洞），不通再走中继。
 //!
+//! 默认只用直连：中继是我们的带宽成本，打不通时要用户同意（或设置成自动）才用，见
+//! `docs/design/peerdesk/pages/relay.md` 和 [`RelayConsent`]。中继更快只给建议，不自动换。
+//!
 //! 标准的 QUIC 库不能给一条已有的连接换对端地址，所以直连和中继是两条独立的连接尝试，
 //! 这里选能用的那条。会话建立之后从中继切换到直连在应用层做（另建连接后把会话搬过去）。
 
@@ -13,7 +16,7 @@ use peerdesk_core::signal::{
     format_code, observe_packet, PunchInfo, PunchPlan, RelayGrant, SignalMsg,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::stream::{read_signal, write_kind, write_signal, StreamKind};
@@ -72,7 +75,9 @@ pub const OFFICIAL_SERVER: Server = Server {
 /// 指纹不符不改：那是服务器身份的问题，不能说成网络问题。
 fn unreachable(e: NetError) -> NetError {
     match e {
-        e @ (NetError::PinMismatch { .. } | NetError::Unreachable(_)) => e,
+        e @ (NetError::PinMismatch { .. }
+        | NetError::Unreachable(_)
+        | NetError::RelayDeclined(_)) => e,
         e @ (NetError::Core(_)
         | NetError::Io(_)
         | NetError::Tls(_)
@@ -95,7 +100,7 @@ pub enum Path {
 /// 允许走哪些路。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathPolicy {
-    /// 先直连，不通再中继。
+    /// 只在直连之间选；都打不通时，按 [`RelayConsent`] 决定用不用中继。
     Auto,
     /// 只允许直连。
     DirectOnly,
@@ -116,6 +121,111 @@ impl PathPolicy {
     #[must_use]
     pub const fn upgrades(self) -> bool {
         matches!(self, PathPolicy::Auto | PathPolicy::RelayFirst)
+    }
+}
+
+/// 打不通时最多等用户回答多久；不答按拒绝处理。
+pub const RELAY_ASK_WAIT: Duration = Duration::from_secs(60);
+
+/// 打不通时用不用中继（只对 [`PathPolicy::Auto`] 有意义：用户要求只走中继时不用问）。
+/// 设置成“不用中继”时调用方直接用 [`PathPolicy::DirectOnly`]，不碰中继。
+#[derive(Debug, Clone)]
+pub enum RelayConsent {
+    /// 直接用中继：设置成“自动用中继”时；现有测试、压力测试（[`dial_via`]）也是这样，行为不变。
+    Allow,
+    /// 问用户：调用回调，最多等 [`RELAY_ASK_WAIT`]。拒绝、不答都结束这次连接（[`NetError::RelayDeclined`]）。
+    Ask(AskRelay),
+    /// 没人能回答（命令行、MCP 这类连接，而设置是“每次询问”）：等于拒绝，不碰中继。
+    /// 服务器提供了中继时报 [`NetError::RelayDeclined`]，原因里带上这句说明（怎么打开中继）。
+    Deny(String),
+}
+
+/// 打不通时问用户的问题（弹框里显示）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayQuestion {
+    /// 要连的设备的指纹（界面据此找设备名）。
+    pub device: Fingerprint,
+    /// 直连失败的原因（原文）。
+    pub direct_error: String,
+    /// 按两端 NAT 类型选的打洞方式（界面可据此说“两端都是难打洞的网络”）。
+    pub plan: PunchPlan,
+    /// 连接时测得的中继往返（微秒）；中继没回应时为 `None`。
+    pub relay_rtt_us: Option<u64>,
+    /// 服务器对中继的说明（会员通道、免费通道）。
+    pub relay_note: String,
+}
+
+/// 用户的回答。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayAnswer {
+    /// 使用中继连接。
+    Use,
+    /// 不用（取消、Esc）。
+    Decline,
+}
+
+/// 问用户的回调：给出问题，返回等回答的通道。界面弹框，用户点了按钮就把回答发回来；
+/// 发送端没发就丢掉（例如窗口关了）等于拒绝。回调本身不能阻塞。
+#[derive(Clone)]
+pub struct AskRelay(pub Arc<dyn Fn(RelayQuestion) -> oneshot::Receiver<RelayAnswer> + Send + Sync>);
+
+impl std::fmt::Debug for AskRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AskRelay")
+    }
+}
+
+/// 等用户回答，最多 `wait`：`None` 表示没答；发送端丢掉等于拒绝。
+async fn hear(answer: oneshot::Receiver<RelayAnswer>, wait: Duration) -> Option<RelayAnswer> {
+    match tokio::time::timeout(wait, answer).await {
+        Ok(Ok(answer)) => Some(answer),
+        Ok(Err(_)) => Some(RelayAnswer::Decline),
+        Err(_) => None,
+    }
+}
+
+/// 问用户要不要用中继；同意时 `Ok`，拒绝、不答时是 [`NetError::RelayDeclined`]（原因写清楚）。
+async fn ask_user(ask: &AskRelay, question: RelayQuestion, wait: Duration) -> Result<(), NetError> {
+    let direct = question.direct_error.clone();
+    crate::note!(info, "直连不通（{direct}），问用户要不要用中继");
+    match hear((ask.0)(question), wait).await {
+        Some(RelayAnswer::Use) => {
+            crate::note!(info, "用户同意用中继");
+            Ok(())
+        }
+        Some(RelayAnswer::Decline) => {
+            crate::note!(info, "用户没有同意用中继");
+            Err(NetError::RelayDeclined(format!(
+                "用户没有同意；直连不通：{direct}"
+            )))
+        }
+        None => {
+            crate::note!(info, "{} 秒没有回答，按不用中继处理", wait.as_secs());
+            Err(NetError::RelayDeclined(format!(
+                "{} 秒没有回答，按不用处理；直连不通：{direct}",
+                wait.as_secs()
+            )))
+        }
+    }
+}
+
+/// 连接时测得的往返（微秒）：直连的和中继的，测不到为 `None`。工具条据此判断中继是否快
+/// [`peerdesk_core::paths::RELAY_HINT_US`] 以上，给“改用中继”的建议（见 [`Rtts::relay_faster`]）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rtts {
+    /// 直连（选中的那条；多端口打洞时是握手测得的）。没有直连时为 `None`。
+    pub direct_us: Option<u64>,
+    /// 中继（探测时测得的）。中继没回应、没有中继时为 `None`。
+    pub relay_us: Option<u64>,
+}
+
+impl Rtts {
+    /// 两条都测到了，且中继比直连快 [`peerdesk_core::paths::RELAY_HINT_US`] 以上。
+    #[must_use]
+    pub fn relay_faster(&self) -> bool {
+        self.direct_us
+            .zip(self.relay_us)
+            .is_some_and(|(direct, relay)| peerdesk_core::paths::relay_faster(direct, relay))
     }
 }
 
@@ -430,8 +540,10 @@ pub struct Dialed {
     pub path: Path,
     /// 具体是哪种路径（局域网、IPv6、打洞、中继……）。
     pub route: PathKind,
-    /// 探测时测到的这条路径的往返时间（微秒）。
+    /// 这条路径的往返时间（微秒）：探测时测的；多端口打洞的直连是握手测得的。
     pub rtt_us: Option<u64>,
+    /// 连接时测得的直连和中继往返（工具条据此给建议）。
+    pub rtts: Rtts,
     /// 探测结果的说明：每条路径通不通、多快。
     pub report: String,
     /// 服务器对中继的说明：会员通道、免费通道，或者为什么没有中继。
@@ -479,7 +591,7 @@ pub struct DialTiming {
     pub relay: Duration,
 }
 
-/// 控制端：通过服务器连接 `lookup` 指定的设备。
+/// 控制端：通过服务器连接 `lookup` 指定的设备（打不通时直接用中继，见 [`dial_via`]）。
 pub async fn dial(
     node: &Node,
     server: &Server,
@@ -494,13 +606,25 @@ const SERVER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 依次试 `servers`（集群里的节点），用第一个连得上的建立连接。某个节点连不上（崩溃、网络不通）
 /// 就换下一个；连上了之后的结果（例如“设备不在线”）不再换节点重试。`account` 是会员令牌
-/// （空表示免费用户），走中继时记在这个账户上。
+/// （空表示免费用户），走中继时记在这个账户上。打不通时直接用中继（[`RelayConsent::Allow`]）。
 pub async fn dial_via(
     node: &Node,
     servers: &[Server],
     lookup: &Lookup,
     policy: PathPolicy,
     account: &str,
+) -> Result<Dialed, NetError> {
+    dial_with(node, servers, lookup, policy, account, &RelayConsent::Allow).await
+}
+
+/// 同 [`dial_via`]，打不通时按 `consent` 决定用不用中继（问用户、直接用、不用）。
+pub async fn dial_with(
+    node: &Node,
+    servers: &[Server],
+    lookup: &Lookup,
+    policy: PathPolicy,
+    account: &str,
+    consent: &RelayConsent,
 ) -> Result<Dialed, NetError> {
     let started = Instant::now();
     let mut last = NetError::Connect("没有配置服务器".into());
@@ -514,7 +638,12 @@ pub async fn dial_via(
                     server_connect: started.elapsed(),
                     ..DialTiming::default()
                 };
-                return dial_on(node, server, signal, timing, lookup, policy, account).await;
+                let wants = Wants {
+                    policy,
+                    account,
+                    consent,
+                };
+                return dial_on(node, server, signal, timing, lookup, wants).await;
             }
             Err(e) => {
                 crate::note!(warn, "服务器 {} 连不上，换下一个：{e}", server.addr);
@@ -547,16 +676,45 @@ pub async fn fetch_nodes(node: &Node, server: &Server) -> Result<Vec<Server>, Ne
         .collect())
 }
 
+/// 一次拨号要什么：允许的路径、会员令牌、打不通时用不用中继。
+#[derive(Debug, Clone, Copy)]
+struct Wants<'a> {
+    policy: PathPolicy,
+    account: &'a str,
+    consent: &'a RelayConsent,
+}
+
+/// 直连都不通、又没有中继可用时报什么：没人能回答的连接（[`RelayConsent::Deny`]）在服务器提供了中继时
+/// 报“没同意用中继”，说明怎么打开；其余报直连失败的原因（或者服务器没有中继）。
+fn without_relay(
+    consent: &RelayConsent,
+    offered: bool,
+    direct_error: Option<NetError>,
+) -> NetError {
+    let direct = direct_error.unwrap_or_else(|| NetError::Connect("服务器没有提供中继".into()));
+    match consent {
+        RelayConsent::Deny(hint) if offered => {
+            NetError::RelayDeclined(format!("{hint}；直连不通：{direct}"))
+        }
+        RelayConsent::Deny(_) | RelayConsent::Allow | RelayConsent::Ask(_) => direct,
+    }
+}
+
 /// 在已经连上的信令连接上完成一次连接。
+#[allow(clippy::too_many_lines)]
 async fn dial_on(
     node: &Node,
     server: &Server,
     signal: Link,
     mut timing: DialTiming,
     lookup: &Lookup,
-    policy: PathPolicy,
-    account: &str,
+    wants: Wants<'_>,
 ) -> Result<Dialed, NetError> {
+    let Wants {
+        policy,
+        account,
+        consent,
+    } = wants;
     let (mut send, mut recv) = signal.open_stream().await?;
     write_kind(&mut send, StreamKind::Signal).await?;
     let mine = crate::candidates::local_candidates(
@@ -654,8 +812,11 @@ async fn dial_on(
     // 拿到对方地址立刻先发一轮 ping（不等中继转发器准备好）：本端路由器先为对方开门，
     // 对方的包到达时就不会被本端路由器当成陌生来客（见 `ice::HOST_PING_DELAY`）。
     crate::ice::ping_all(node, nonce, u32::MAX, &remotes);
+    // 中继也参加探测（量往返，打不通时问用户要用）。没人能回答的连接（Deny）不会用中继，不碰它。
+    let deny = policy == PathPolicy::Auto && matches!(consent, RelayConsent::Deny(_));
     let shim = match (policy, relay) {
         (PathPolicy::DirectOnly, _) | (_, None) => None,
+        (PathPolicy::Auto, Some(_)) if deny => None,
         (PathPolicy::Auto | PathPolicy::RelayOnly | PathPolicy::RelayFirst, Some(grant)) => {
             Some(Shim::start(grant, None).await?)
         }
@@ -684,6 +845,7 @@ async fn dial_on(
     let report = crate::ice::describe(&race);
     crate::note!(info, "{report}");
     let any_direct = race.measured.iter().any(|m| m.candidate.kind.direct());
+    let relay_us = race.relay_rtt_us();
 
     let mut direct_error = None;
     if let Some(m) = race.picked.filter(|m| m.candidate.kind.direct()) {
@@ -699,6 +861,10 @@ async fn dial_on(
                     path: Path::Direct,
                     route: m.candidate.kind,
                     rtt_us: Some(m.rtt_us),
+                    rtts: Rtts {
+                        direct_us: Some(m.rtt_us),
+                        relay_us,
+                    },
                     report,
                     relay_note: relay_note.clone(),
                     device,
@@ -722,17 +888,24 @@ async fn dial_on(
         timing.direct = tried.elapsed();
         match found {
             Ok(link) => {
+                // 多端口打洞没有经过探测：往返用握手测得的
+                let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
                 crate::note!(
                     info,
-                    "多端口打洞直连 {} 成功，用时 {:?}",
+                    "多端口打洞直连 {} 成功，用时 {:?}，往返 {:.1} ms",
                     link.remote_addr(),
-                    timing.direct
+                    timing.direct,
+                    link.rtt().as_secs_f64() * 1000.0
                 );
                 return Ok(Dialed {
                     link,
                     path: Path::Direct,
                     route: PathKind::PeerReflexive,
-                    rtt_us: None,
+                    rtt_us: Some(rtt),
+                    rtts: Rtts {
+                        direct_us: Some(rtt),
+                        relay_us,
+                    },
                     report,
                     relay_note: relay_note.clone(),
                     device,
@@ -753,30 +926,41 @@ async fn dial_on(
     }
 
     let (Some(shim), Some(grant)) = (shim, relay) else {
-        return Err(direct_error.unwrap_or_else(|| NetError::Connect("服务器没有提供中继".into())));
+        return Err(without_relay(consent, relay.is_some(), direct_error));
     };
+    // 不走直连的原因：直连失败的原因；没试直连是因为用户要求只走中继
+    let why = direct_error
+        .as_ref()
+        .map_or_else(|| "要求只走中继".to_owned(), ToString::to_string);
+    // 直连都不通：用户要求只走中继时直接用；否则（Auto）按设置，要问时问用户
+    if let (PathPolicy::Auto, RelayConsent::Ask(asker)) = (policy, consent) {
+        let question = RelayQuestion {
+            device,
+            direct_error: why.clone(),
+            plan,
+            relay_rtt_us: relay_us,
+            relay_note: relay_note.clone(),
+        };
+        ask_user(asker, question, RELAY_ASK_WAIT).await?;
+    }
     let tried = Instant::now();
     let link = node.connect(shim.local_addr(), Some(target)).await?;
     timing.relay = tried.elapsed();
-    let why = direct_error
-        .as_ref()
-        .map_or_else(|| "中继更快".to_owned(), ToString::to_string);
     crate::note!(
         info,
         "经中继 {} 连上，用时 {:?}；不走直连的原因：{why}",
         grant.addr,
         timing.relay
     );
-    let rtt_us = race
-        .measured
-        .iter()
-        .find(|m| m.candidate.kind == PathKind::Relay)
-        .map(|m| m.rtt_us);
     Ok(Dialed {
         link,
         path: Path::Relay,
         route: PathKind::Relay,
-        rtt_us,
+        rtt_us: relay_us,
+        rtts: Rtts {
+            direct_us: None,
+            relay_us,
+        },
         report,
         relay_note: relay_note.clone(),
         device,
@@ -861,6 +1045,88 @@ mod tests {
         assert!(prefer_ipv6());
         set_prefer_ipv6(true);
         assert!(prefer_ipv6());
+    }
+
+    fn question() -> RelayQuestion {
+        RelayQuestion {
+            device: [1; 32],
+            direct_error: "两端的 NAT 都是对称型".into(),
+            plan: PunchPlan::Skip,
+            relay_rtt_us: Some(22_000),
+            relay_note: "免费通道".into(),
+        }
+    }
+
+    /// 等用户回答：同意、拒绝、没回答就走了（等于拒绝）、一直不回答（到时限按拒绝，原因里写明）。
+    /// 真实的时限是 [`RELAY_ASK_WAIT`]（60 秒），这里用短的时限测同一段逻辑。
+    #[tokio::test]
+    async fn answers_and_silence() {
+        let wait = Duration::from_millis(30);
+        let answered = |answer| {
+            AskRelay(Arc::new(move |_| {
+                let (tx, rx) = oneshot::channel();
+                tx.send(answer).unwrap();
+                rx
+            }))
+        };
+        assert_eq!(
+            ask_user(&answered(RelayAnswer::Use), question(), wait).await,
+            Ok(())
+        );
+        let no = ask_user(&answered(RelayAnswer::Decline), question(), wait).await;
+        assert!(
+            matches!(&no, Err(NetError::RelayDeclined(why)) if why.contains("用户没有同意") && why.contains("对称型")),
+            "{no:?}"
+        );
+        // 问的一方没回答就丢掉了发送端（例如关了窗口）：等于拒绝
+        let gone = AskRelay(Arc::new(|_| oneshot::channel().1));
+        assert!(matches!(
+            ask_user(&gone, question(), wait).await,
+            Err(NetError::RelayDeclined(_))
+        ));
+        // 一直不回答：到时限按拒绝处理
+        let senders = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep = Arc::clone(&senders);
+        let silent = AskRelay(Arc::new(move |q: RelayQuestion| {
+            assert_eq!(q, question());
+            let (tx, rx) = oneshot::channel();
+            keep.lock().unwrap().push(tx);
+            rx
+        }));
+        let started = Instant::now();
+        let quiet = ask_user(&silent, question(), wait).await;
+        assert!(started.elapsed() >= wait);
+        assert!(
+            matches!(&quiet, Err(NetError::RelayDeclined(why)) if why.contains("秒没有回答")),
+            "{quiet:?}"
+        );
+        assert_eq!(senders.lock().unwrap().len(), 1, "只问了一次");
+        assert_eq!(format!("{silent:?}"), "AskRelay");
+        assert_eq!(RELAY_ASK_WAIT, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn relay_hint_needs_both_rtts() {
+        let both = Rtts {
+            direct_us: Some(58_000),
+            relay_us: Some(22_000),
+        };
+        assert!(both.relay_faster());
+        assert!(!Rtts {
+            relay_us: None,
+            ..both
+        }
+        .relay_faster());
+        assert!(!Rtts {
+            direct_us: None,
+            ..both
+        }
+        .relay_faster());
+        assert!(!Rtts {
+            relay_us: Some(50_000),
+            ..both
+        }
+        .relay_faster());
     }
 
     #[test]

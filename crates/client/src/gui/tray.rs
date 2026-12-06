@@ -250,7 +250,7 @@ mod native {
     #[cfg(windows)]
     pub fn quit_now() {
         // 先告诉所有会话的对端“我退出了”（最多等 300 毫秒让关闭帧发出去），再立即退出
-        let told = crate::gui::session::say_goodbye();
+        let told = crate::gui::session::say_goodbye(|_| true);
         log::info!("退出（托盘菜单或窗口请求），已通知 {told} 个会话的对端");
         ICON.with(|icon| drop(icon.borrow_mut().take()));
         std::process::exit(i32::from(crate::EXIT_OK));

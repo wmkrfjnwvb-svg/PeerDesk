@@ -94,6 +94,8 @@
     <string name="reason_network_lost_fix">Check the network and try again. PeerDesk reconnects automatically a few times first.</string>
     <string name="reason_relay_quota_cause">The free relay traffic allowance is used up for now.</string>
     <string name="reason_relay_quota_fix">Try again in a few minutes. Direct connections are not limited.</string>
+    <string name="reason_relay_declined_cause">A direct connection could not be made, and the relay was not used this time.</string>
+    <string name="reason_relay_declined_fix">Try again and choose “Connect via relay”, or set “When direct fails” to use the relay automatically in Network settings. Another network may connect directly.</string>
     <string name="reason_port_in_use_cause">The port on this computer is in use (maybe another PeerDesk is running).</string>
     <string name="reason_port_in_use_fix">Close the other PeerDesk, or pick another port in Settings.</string>
     <string name="reason_cancelled_cause">You disconnected.</string>
