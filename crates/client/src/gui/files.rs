@@ -216,7 +216,10 @@ mod tests {
             loading: true,
             ..Pane::default()
         };
-        pane.navigate("/d", list(vec![e("夹", true), e("a", false), e("b", false)]));
+        pane.navigate(
+            "/d",
+            list(vec![e("夹", true), e("a", false), e("b", false)]),
+        );
         assert_eq!(pane.path, "/d");
         assert!(!pane.loading);
         assert_eq!(pane.rows().len(), 3);

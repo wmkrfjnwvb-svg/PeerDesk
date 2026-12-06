@@ -38,8 +38,7 @@ async fn connected(allowed: bool, host_caps: Caps) -> (Link, Node, Node) {
     tokio::spawn(async move {
         while let Ok((send, mut recv)) = host_link.accept_stream().await {
             assert_eq!(read_kind(&mut recv).await.unwrap(), StreamKind::Browse);
-            let _ =
-                browse::serve_with(send, recv, allowed, &Progress::default(), host_caps).await;
+            let _ = browse::serve_with(send, recv, allowed, &Progress::default(), host_caps).await;
         }
     });
     let link = c.unwrap();
@@ -128,7 +127,9 @@ async fn host_without_the_capability_refuses_gracefully() {
     assert_eq!(std::fs::read(root.join("a")).unwrap(), b"A");
     // 老功能照常
     assert!(matches!(
-        browse::request(&link, &Request::List { path: dir }).await.unwrap(),
+        browse::request(&link, &Request::List { path: dir })
+            .await
+            .unwrap(),
         Reply::List { .. }
     ));
 }

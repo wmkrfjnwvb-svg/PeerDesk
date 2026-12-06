@@ -356,7 +356,10 @@ fn menu_paste_reads_the_clipboard_once_when_clicked_and_pastes_without_focus() {
     assert_eq!(h.rec.take(), b"menu");
     // 程序打开了括号粘贴：和键盘粘贴一样加标记
     h.output(b"\x1b[?2004h");
-    assert_eq!(paste_from_menu(&mut h.view, || Ok(Some("x".into()))), Ok(()));
+    assert_eq!(
+        paste_from_menu(&mut h.view, || Ok(Some("x".into()))),
+        Ok(())
+    );
     assert_eq!(h.rec.take(), b"\x1b[200~x\x1b[201~");
 }
 

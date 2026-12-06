@@ -179,10 +179,15 @@ const fn on_windows() -> bool {
 fn check_dir(dir: &str) -> Result<&Path, String> {
     let path = Path::new(dir);
     if !path.is_absolute() {
-        return Err(format!("路径不是绝对路径：{dir}。请从“位置”里选，或输入完整路径"));
+        return Err(format!(
+            "路径不是绝对路径：{dir}。请从“位置”里选，或输入完整路径"
+        ));
     }
     // 按文本逐段看：`Path::components` 会悄悄吃掉中间的 `.`
-    if dir.split(['/', '\\']).any(|part| part == "." || part == "..") {
+    if dir
+        .split(['/', '\\'])
+        .any(|part| part == "." || part == "..")
+    {
         return Err(format!("路径里不能有 . 或 ..：{dir}。请改成完整路径"));
     }
     Ok(path)
@@ -202,7 +207,10 @@ fn summarize(verb: &str, total: usize, failed: &[(String, String)]) -> Reply {
         return Reply::Done;
     }
     let done = total.saturating_sub(failed.len());
-    let list: Vec<String> = failed.iter().map(|(n, why)| format!("{n}（{why}）")).collect();
+    let list: Vec<String> = failed
+        .iter()
+        .map(|(n, why)| format!("{n}（{why}）"))
+        .collect();
     let head = if done == 0 {
         format!("{verb}失败")
     } else {
@@ -711,7 +719,10 @@ mod tests {
         // 一部分不存在：其余照常，说清哪个失败
         std::fs::write(dir.join("ok"), b"1").unwrap();
         let why = failed(delete(&s(&dir), &["ok".into(), "没有".into()], true));
-        assert!(why.contains("删除了 1 项") && why.contains("没有（不存在）"), "{why}");
+        assert!(
+            why.contains("删除了 1 项") && why.contains("没有（不存在）"),
+            "{why}"
+        );
         assert!(!dir.join("ok").exists());
         let why = failed(delete(&s(&dir), &["没有".into()], true));
         assert!(why.starts_with("删除失败"), "{why}");
@@ -732,16 +743,25 @@ mod tests {
             Reply::Done
         );
         assert!(std::fs::symlink_metadata(dir.join("到外面")).is_err());
-        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"important");
+        assert_eq!(
+            std::fs::read(outside.join("keep.txt")).unwrap(),
+            b"important"
+        );
         // 进回收站：同样不动链接指向的东西
         std::os::unix::fs::symlink(&outside, dir.join("again")).unwrap();
         let _ = delete(&s(&dir), &["again".into()], false);
-        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"important");
+        assert_eq!(
+            std::fs::read(outside.join("keep.txt")).unwrap(),
+            b"important"
+        );
         // 文件夹里的链接：永久删除外层文件夹时也不跟进去
         std::fs::create_dir_all(dir.join("box")).unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("box/out")).unwrap();
         assert_eq!(delete(&s(&dir), &["box".into()], true), Reply::Done);
-        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"important");
+        assert_eq!(
+            std::fs::read(outside.join("keep.txt")).unwrap(),
+            b"important"
+        );
     }
 
     #[test]
@@ -749,11 +769,25 @@ mod tests {
         let dir = sandbox("bad");
         std::fs::write(dir.join("a"), b"1").unwrap();
         // 目录：相对路径、带 .. 的都拒绝
-        for bad in ["relative/dir", "", &format!("{}/../x", s(&dir)), &format!("{}/./x", s(&dir))] {
-            assert!(failed(delete(bad, &["a".into()], true)).contains("路径"), "{bad}");
+        for bad in [
+            "relative/dir",
+            "",
+            &format!("{}/../x", s(&dir)),
+            &format!("{}/./x", s(&dir)),
+        ] {
+            assert!(
+                failed(delete(bad, &["a".into()], true)).contains("路径"),
+                "{bad}"
+            );
             assert!(failed(rename(bad, "a", "b")).contains("路径"), "{bad}");
-            assert!(failed(move_items(bad, &["a".into()], &s(&dir))).contains("路径"), "{bad}");
-            assert!(failed(move_items(&s(&dir), &["a".into()], bad)).contains("路径"), "{bad}");
+            assert!(
+                failed(move_items(bad, &["a".into()], &s(&dir))).contains("路径"),
+                "{bad}"
+            );
+            assert!(
+                failed(move_items(&s(&dir), &["a".into()], bad)).contains("路径"),
+                "{bad}"
+            );
         }
         // 名字：穿越、分隔符都拒绝，文件原样还在
         for bad in ["..", "../a", "x/y", "x\\y", ""] {
@@ -763,7 +797,9 @@ mod tests {
         }
         assert!(dir.join("a").exists());
         std::fs::create_dir_all(dir.join("sub")).unwrap();
-        assert!(failed(move_items(&s(&dir), &["../a".into()], &s(&dir.join("sub")))).contains("失败"));
+        assert!(
+            failed(move_items(&s(&dir), &["../a".into()], &s(&dir.join("sub")))).contains("失败")
+        );
     }
 
     #[test]
@@ -808,7 +844,9 @@ mod tests {
             Reply::Done
         );
         // 目标不存在、目标就是原目录、没选东西
-        assert!(failed(move_items(&s(&dir), &["src".into()], &s(&dir.join("无")))).contains("不存在"));
+        assert!(
+            failed(move_items(&s(&dir), &["src".into()], &s(&dir.join("无")))).contains("不存在")
+        );
         assert!(failed(move_items(&s(&dir), &["src".into()], &s(&dir))).contains("已经在"));
         assert!(failed(move_items(&s(&dir), &[], &s(&dir.join("dst")))).contains("没有选中"));
     }
@@ -831,7 +869,8 @@ mod tests {
         let dir = sandbox("perm-denied");
         std::fs::create_dir_all(dir.join("locked")).unwrap();
         std::fs::write(dir.join("locked/f"), b"1").unwrap();
-        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
         // root 不受权限限制：这时无从验证，跳过断言
         if std::fs::write(dir.join("locked/probe"), b"").is_err() {
             let why = failed(delete(&s(&dir.join("locked")), &["f".into()], true));
@@ -839,7 +878,8 @@ mod tests {
             let why = failed(rename(&s(&dir.join("locked")), "f", "g"));
             assert!(why.contains("没有权限"), "{why}");
         }
-        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
     }
 
     #[test]

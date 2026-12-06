@@ -737,10 +737,10 @@ fn picture_and_files_run_side_by_side_on_their_own_connections() {
         host_seen.all
     );
     assert!(
-        !picture_seen.all.iter().any(|e| matches!(
-            e,
-            ViewEvent::Ended(_) | ViewEvent::Reconnecting { .. }
-        )),
+        !picture_seen
+            .all
+            .iter()
+            .any(|e| matches!(e, ViewEvent::Ended(_) | ViewEvent::Reconnecting { .. })),
         "{:?}",
         picture_seen.all
     );

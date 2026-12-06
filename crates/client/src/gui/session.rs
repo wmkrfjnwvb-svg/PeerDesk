@@ -675,7 +675,10 @@ impl Serving<'_> {
     }
 
     /// 一条连接的任务结束了：这个控制端最后一条连接才报告会话结束。
-    fn finished(&mut self, joined: Result<(tokio::task::Id, (u64, Served)), tokio::task::JoinError>) {
+    fn finished(
+        &mut self,
+        joined: Result<(tokio::task::Id, (u64, Served)), tokio::task::JoinError>,
+    ) {
         let (task, served) = match joined {
             Ok((task, (_, served))) => (task, Some(served)),
             Err(e) => {

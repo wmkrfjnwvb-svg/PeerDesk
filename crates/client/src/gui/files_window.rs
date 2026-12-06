@@ -13,7 +13,9 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, CursorIcon, Key, Modifiers, RichText, ViewportBuilder, ViewportId};
+use eframe::egui::{
+    self, Align2, CursorIcon, Key, Modifiers, RichText, ViewportBuilder, ViewportId,
+};
 use num_traits::ToPrimitive;
 use peerdesk_core::browse::{Reply, Request};
 use peerdesk_core::proto::PeerOs;
@@ -563,18 +565,18 @@ impl FilesWindow {
         let Some(mut edit) = pane.rename.take() else {
             return;
         };
-        let listing = pane.tree.listing(&edit.dir).map(<[_]>::to_vec).unwrap_or_default();
+        let listing = pane
+            .tree
+            .listing(&edit.dir)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
         let exists = |n: &str| listing.iter().any(|e| e.name == n);
         match edit.commit(windows, &exists) {
             Commit::Unchanged => {}
             Commit::Invalid => pane.rename = Some(edit),
             Commit::Do { dir, from, to } => {
                 let keep = child(&dir, &to);
-                self.edit(
-                    side,
-                    Request::Rename { dir, from, to },
-                    link,
-                );
+                self.edit(side, Request::Rename { dir, from, to }, link);
                 self.pane(side).selection.select_only(&keep);
             }
         }
@@ -590,7 +592,9 @@ impl FilesWindow {
                         names,
                         permanent,
                     } => peerdesk_net::browse::delete(dir, names, *permanent),
-                    Request::Rename { dir, from, to } => peerdesk_net::browse::rename(dir, from, to),
+                    Request::Rename { dir, from, to } => {
+                        peerdesk_net::browse::rename(dir, from, to)
+                    }
                     Request::Move {
                         from_dir,
                         names,
@@ -662,7 +666,11 @@ impl FilesWindow {
 
     /// 新建文件夹或文件：先起一个不重名的名字建出来，列表更新后进入重命名（和资源管理器一样）。
     fn new_item(&mut self, side: Side, folder: bool, link: Option<&Arc<Link>>) {
-        let base = if folder { "新建文件夹" } else { "新建文件.txt" };
+        let base = if folder {
+            "新建文件夹"
+        } else {
+            "新建文件.txt"
+        };
         let dir = self.pane_ref(side).path.clone();
         let listing = self.pane_ref(side).tree.root_entries().to_vec();
         let name = unique_name(base, &|n| listing.iter().any(|e| e.name == n));
@@ -754,7 +762,11 @@ impl FilesWindow {
                 let text = if items.is_empty() {
                     self.pane_ref(side).path.clone()
                 } else {
-                    items.iter().map(Picked::path).collect::<Vec<_>>().join("\n")
+                    items
+                        .iter()
+                        .map(Picked::path)
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 };
                 ctx.copy_text(text);
             }
@@ -1035,8 +1047,10 @@ impl FilesWindow {
                     );
                 } else if !Self::ops(Side::Remote, link) {
                     ui.label(
-                        RichText::new("对方版本较旧：不能在对方删除、重命名、移动（升级对方后可用）")
-                            .color(p.relay.text),
+                        RichText::new(
+                            "对方版本较旧：不能在对方删除、重命名、移动（升级对方后可用）",
+                        )
+                        .color(p.relay.text),
                     );
                 }
                 if let Some(note) = &self.note {
@@ -1121,7 +1135,13 @@ impl FilesWindow {
 }
 
 impl FilesWindow {
-    fn pane_header(&mut self, ui: &mut egui::Ui, p: &Palette, side: Side, link: Option<&Arc<Link>>) {
+    fn pane_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        side: Side,
+        link: Option<&Arc<Link>>,
+    ) {
         let title = match side {
             Side::Local => "本机",
             Side::Remote => "对方",
@@ -1279,7 +1299,9 @@ impl FilesWindow {
                     egui::FontId::proportional(font::SMALL),
                     color,
                 );
-                if r.on_hover_text("点一下按这一列排序，再点一下反过来").clicked() {
+                if r.on_hover_text("点一下按这一列排序，再点一下反过来")
+                    .clicked()
+                {
                     events.push(RowEvent::Sort(key));
                 }
             }
@@ -1311,7 +1333,10 @@ impl FilesWindow {
             rows.iter()
                 .position(|r| r.item().is_some_and(|i| i.path == path))
         }) {
-            let (y, h) = (self.pane_ui_state(side).scroll_y, self.pane_ui_state(side).view_h);
+            let (y, h) = (
+                self.pane_ui_state(side).scroll_y,
+                self.pane_ui_state(side).view_h,
+            );
             let top = idx.to_f32().unwrap_or(0.0) * ROW_H;
             if top < y {
                 area = area.vertical_scroll_offset(top);
@@ -1358,9 +1383,10 @@ impl FilesWindow {
                 let mut x = rect.left() + 6.0 + item.depth.to_f32().unwrap_or(0.0) * INDENT;
                 // 底色：选中、悬停、可以放的文件夹
                 let mut stroke = None;
-                if let Some(d) = dragged.as_deref().filter(|_| {
-                    item.entry.dir && ui.rect_contains_pointer(rect)
-                }) {
+                if let Some(d) = dragged
+                    .as_deref()
+                    .filter(|_| item.entry.dir && ui.rect_contains_pointer(rect))
+                {
                     match drop_on(d, side, &item.path, ops) {
                         DropPlan::Transfer { .. } | DropPlan::Move { .. } => {
                             hovered_folder = Some((item.path.clone(), true));
@@ -1428,7 +1454,11 @@ impl FilesWindow {
                         icon::FILE
                     },
                     egui::FontId::proportional(font::BODY),
-                    if item.entry.dir { p.relay.solid } else { p.muted },
+                    if item.entry.dir {
+                        p.relay.solid
+                    } else {
+                        p.muted
+                    },
                 );
                 x += 22.0;
                 let name_right = rect.left() + name_w - 8.0;
@@ -1445,10 +1475,12 @@ impl FilesWindow {
                         let mut state =
                             egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
                         let n = edit.select_len(item.entry.dir);
-                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            egui::text::CCursor::new(n),
-                        )));
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(n),
+                            )));
                         state.store(ui.ctx(), id);
                     }
                     let resp = ui.put(
@@ -1557,7 +1589,11 @@ impl FilesWindow {
                         let ctrl = ui.input(|i| i.modifiers.command);
                         new_band = Some(Some(Band {
                             start: egui::pos2(pos.x, pos.y - content_top),
-                            base: if ctrl { sel.snapshot() } else { BTreeSet::new() },
+                            base: if ctrl {
+                                sel.snapshot()
+                            } else {
+                                BTreeSet::new()
+                            },
                         }));
                         events.push(RowEvent::Focus);
                     }
@@ -1607,7 +1643,12 @@ impl FilesWindow {
                 egui::Stroke::new(1.0_f32, p.direct.solid),
                 egui::StrokeKind::Inside,
             );
-            if let Some(base) = self.pane_ui_state(side).band.as_ref().map(|b| b.base.clone()) {
+            if let Some(base) = self
+                .pane_ui_state(side)
+                .band
+                .as_ref()
+                .map(|b| b.base.clone())
+            {
                 self.pane(side).selection.set_from_hits(&rows, &hits, &base);
             }
         }
@@ -1726,7 +1767,12 @@ impl FilesWindow {
                 }
                 RowEvent::Focus => {
                     self.focus = side;
-                    if self.pane_ui_state(side).band.as_ref().is_some_and(|b| b.base.is_empty()) {
+                    if self
+                        .pane_ui_state(side)
+                        .band
+                        .as_ref()
+                        .is_some_and(|b| b.base.is_empty())
+                    {
                         self.pane(side).selection.clear();
                     }
                 }
@@ -1780,7 +1826,9 @@ impl FilesWindow {
                                 why_not,
                             } => {
                                 let button = egui::Button::new(label(act, side, os))
-                                    .shortcut_text(RichText::new(shortcut(act, mac())).color(p.muted))
+                                    .shortcut_text(
+                                        RichText::new(shortcut(act, mac())).color(p.muted),
+                                    )
                                     .frame(false)
                                     .min_size(egui::vec2(ui.available_width(), 24.0));
                                 let mut r = ui.add_enabled(enabled, button);
@@ -1827,7 +1875,11 @@ impl FilesWindow {
                 for item in prompt.items.iter().take(6) {
                     ui.label(format!(
                         "{}  {}",
-                        if item.is_dir { icon::FOLDER } else { icon::FILE },
+                        if item.is_dir {
+                            icon::FOLDER
+                        } else {
+                            icon::FILE
+                        },
                         item.name
                     ));
                 }
@@ -1843,10 +1895,10 @@ impl FilesWindow {
                         DeleteStage::Permanent => (p.danger_fill, egui::Color32::WHITE),
                     };
                     if ui
-                        .add(egui::Button::new(
-                            RichText::new(prompt.confirm_label()).color(text),
+                        .add(
+                            egui::Button::new(RichText::new(prompt.confirm_label()).color(text))
+                                .fill(fill),
                         )
-                        .fill(fill))
                         .clicked()
                     {
                         confirm = true;

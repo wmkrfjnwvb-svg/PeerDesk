@@ -177,8 +177,7 @@ pub fn is_inside(path: &str, ancestor: &str) -> bool {
     let Some(rest) = path.strip_prefix(ancestor) else {
         return false;
     };
-    !rest.is_empty()
-        && (ancestor.ends_with(['/', '\\']) || rest.starts_with(['/', '\\']))
+    !rest.is_empty() && (ancestor.ends_with(['/', '\\']) || rest.starts_with(['/', '\\']))
 }
 
 /// 一栏的目录树：根目录和它下面展开的文件夹。展开时才去列子目录（懒加载），列出来的结果留着，
@@ -296,8 +295,7 @@ impl Tree {
 
     /// 折叠文件夹（它下面展开的也一起折叠；列过的缓存留着）。
     pub fn collapse(&mut self, path: &str) {
-        self.open
-            .retain(|p, _| p != path && !is_inside(p, path));
+        self.open.retain(|p, _| p != path && !is_inside(p, path));
     }
 
     /// 刷新时要重新列的目录：根和所有展开的文件夹。
@@ -328,7 +326,11 @@ impl Tree {
         };
         for entry in entries {
             let path = child(dir, &entry.name);
-            let load = if entry.dir { self.open.get(&path) } else { None };
+            let load = if entry.dir {
+                self.open.get(&path)
+            } else {
+                None
+            };
             out.push(Row::Item(Item {
                 path: path.clone(),
                 dir: dir.to_owned(),
@@ -906,14 +908,9 @@ pub fn shortcut(act: Act, mac: bool) -> &'static str {
         (Act::Delete, false) => "Delete",
         (Act::Delete, true) => "⌘⌫",
         (Act::Refresh, _) => "F5",
-        (
-            Act::SendToOther
-            | Act::NewFolder
-            | Act::NewFile
-            | Act::CopyPath
-            | Act::Properties,
-            _,
-        ) => "",
+        (Act::SendToOther | Act::NewFolder | Act::NewFile | Act::CopyPath | Act::Properties, _) => {
+            ""
+        }
     }
 }
 
@@ -932,7 +929,11 @@ impl Dragged {
     /// 拖动时跟着鼠标的“拖影”文字：第一项的名字，多于一项时带个数。
     #[must_use]
     pub fn image_text(&self) -> String {
-        let first = self.items.first().map(|i| i.name.as_str()).unwrap_or_default();
+        let first = self
+            .items
+            .first()
+            .map(|i| i.name.as_str())
+            .unwrap_or_default();
         match self.items.len() {
             0 | 1 => first.to_owned(),
             n => format!("{first} 等 {n} 项"),
@@ -1100,7 +1101,10 @@ pub fn unique_name(base: &str, exists: &dyn Fn(&str) -> bool) -> String {
         return base.to_owned();
     }
     let (stem, ext) = match base.rfind('.') {
-        Some(dot) if dot > 0 => (base.get(..dot).unwrap_or(base), base.get(dot..).unwrap_or("")),
+        Some(dot) if dot > 0 => (
+            base.get(..dot).unwrap_or(base),
+            base.get(dot..).unwrap_or(""),
+        ),
         Some(_) | None => (base, ""),
     };
     (2..)
@@ -1146,12 +1150,7 @@ impl DeletePrompt {
     }
 
     fn names(&self) -> String {
-        let names: Vec<&str> = self
-            .items
-            .iter()
-            .take(3)
-            .map(|i| i.name.as_str())
-            .collect();
+        let names: Vec<&str> = self.items.iter().take(3).map(|i| i.name.as_str()).collect();
         let joined = names.join("、");
         if self.items.len() > 3 {
             format!("{joined} 等 {} 项", self.items.len())

@@ -652,7 +652,10 @@ mod tests {
     fn new_requests_check_every_name() {
         let evil = |req: Request| {
             let framed = req.frame().unwrap();
-            assert!(Request::decode(framed.get(4..).unwrap()).is_err(), "{req:?}");
+            assert!(
+                Request::decode(framed.get(4..).unwrap()).is_err(),
+                "{req:?}"
+            );
         };
         evil(Request::Delete {
             dir: "/".into(),
@@ -690,7 +693,15 @@ mod tests {
 
     #[test]
     fn names_are_checked_for_the_target_system() {
-        for ok in ["报告 2026.docx", "a:b", "x?", "CONSOLE", "COM10", ".hidden", "end."] {
+        for ok in [
+            "报告 2026.docx",
+            "a:b",
+            "x?",
+            "CONSOLE",
+            "COM10",
+            ".hidden",
+            "end.",
+        ] {
             assert_eq!(name_problem(ok, false), None, "{ok}");
         }
         for bad in ["", ".", "..", "a/b", "a\\b", "t\u{7}"] {
@@ -699,11 +710,14 @@ mod tests {
         }
         assert!(name_problem(&"n".repeat(MAX_NAME + 1), false).is_some());
         for bad in [
-            "a:b", "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "end.", "end ", "CON", "con", "Nul.txt",
-            "COM1", "lpt9.log", "aux .x",
+            "a:b", "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "end.", "end ", "CON", "con",
+            "Nul.txt", "COM1", "lpt9.log", "aux .x",
         ] {
             let why = name_problem(bad, true).unwrap();
-            assert!(why.contains("Windows") || why.contains("请"), "{bad}: {why}");
+            assert!(
+                why.contains("Windows") || why.contains("请"),
+                "{bad}: {why}"
+            );
         }
         for ok in ["COM0", "COM10", "CONSOLE", "报告.docx", "a b", "x.y.z"] {
             assert_eq!(name_problem(ok, true), None, "{ok}");

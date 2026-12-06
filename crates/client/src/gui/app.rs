@@ -562,7 +562,13 @@ impl App {
             let (target, password, purpose) = (target.clone(), password.clone(), intent.purpose());
             let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
             Box::new(move || {
-                start_view_for(purpose, target.clone(), &password, dir.clone(), Arc::clone(&repaint))
+                start_view_for(
+                    purpose,
+                    target.clone(),
+                    &password,
+                    dir.clone(),
+                    Arc::clone(&repaint),
+                )
             })
         };
         let handle = start_view_for(
@@ -576,9 +582,8 @@ impl App {
         // 只开终端、文件的连接没有观看窗口，进度和失败原因由它的窗口自己说
         self.form_error = None;
         let book_addr = remember.as_ref().map(|r| r.addr.clone());
-        let mut viewer =
-            Viewer::with_purpose(self.serial, title.clone(), handle, intent.purpose())
-                .with_origin(super::launch::Origin { target, password });
+        let mut viewer = Viewer::with_purpose(self.serial, title.clone(), handle, intent.purpose())
+            .with_origin(super::launch::Origin { target, password });
         viewer.set_reconnect(again, book_addr);
         self.views.push((viewer, remember));
         self.open_tool(intent, &title);
