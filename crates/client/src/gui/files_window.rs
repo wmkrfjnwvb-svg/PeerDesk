@@ -22,15 +22,16 @@ use peerdesk_core::proto::PeerOs;
 use peerdesk_net::Link;
 
 use super::explorer::{
-    self, arrow_left, arrow_right, drop_on, group_by_dir, label, menu, shortcut, unique_name, Act,
-    ClipState, Commit, DeletePrompt, DeleteStage, Dragged, DropPlan, MenuCtx, MenuEntry, Mods, Nav,
-    Note, Picked, RenameEdit, Row, Side, SortKey, Step,
+    self, arrow_left, arrow_right, drop_on, focus_dir, group_by_dir, label, landed_names, menu,
+    shortcut, target_dir, unique_name, Act, ClipState, Commit, DeletePrompt, DeleteStage, Dragged,
+    DropPlan, MenuCtx, MenuEntry, Mods, Nav, Note, Picked, RenameEdit, Reveal, Row, Side, SortKey,
+    Step,
 };
 use super::files::{child, parent, size_text, time_text, Pane};
 use super::i18n::Strings;
 use super::paste::{self, CloseChoice, Job};
 use super::paste_window;
-use super::theme::{font, icon, pad, size, space, text, Palette, Weight};
+use super::theme::{font, icon, pad, radius, size, space, text, Palette, Weight};
 use super::transfers::{Direction, Queue, Runner, State};
 
 /// 一行的高度。
@@ -52,6 +53,7 @@ enum Pending {
     },
     /// 新建文件夹或文件：成功后让新建的项进入重命名。
     Made {
+        dir: String,
         name: String,
         rx: Receiver<Result<Reply, String>>,
     },
@@ -93,6 +95,15 @@ struct MenuState {
     target: Option<String>,
     /// 刚打开的那一帧：不因为同一次点击关掉。
     fresh: bool,
+}
+
+/// 一次传输的落点：任务传完后，在 `side` 栏的 `dir` 里选中 `names`。
+#[derive(Debug, Clone)]
+struct Landing {
+    task: u64,
+    side: Side,
+    dir: String,
+    names: Vec<String>,
 }
 
 /// 框选。
@@ -158,6 +169,8 @@ pub struct FilesWindow {
     link_seen: Option<usize>,
     pending: Vec<Pending>,
     note: Option<String>,
+    /// 在传的东西落到哪一栏哪个文件夹：传完后选中（粘贴、上传、下载后看得到结果）。
+    landing: Vec<Landing>,
     /// 键盘操作的是哪一栏（最后点过的）。
     focus: Side,
     clip: Option<FileClip>,
@@ -216,6 +229,7 @@ impl FilesWindow {
             link_seen: None,
             pending: Vec::new(),
             note: None,
+            landing: Vec::new(),
             focus: Side::Local,
             clip: None,
             menu: None,
@@ -545,19 +559,33 @@ impl FilesWindow {
         }
     }
 
-    /// 列表更新后：刚新建的项进入重命名。
+    /// 列表更新后：兑现要定位的项（新建的进入重命名，粘贴的选中），并滚动到它。
     fn after_listed(&mut self, side: Side) {
-        let pane = self.pane(side);
-        let Some(name) = pane.rename_when_listed.clone() else {
-            return;
-        };
-        let root = pane.tree.root.clone();
-        if pane.tree.root_entries().iter().any(|e| e.name == name) {
-            pane.rename_when_listed = None;
-            pane.selection.select_only(&child(&root, &name));
-            pane.rename = Some(RenameEdit::new(&root, &name));
-            self.pane_ui_state(side).scroll_to = Some(child(&root, &name));
+        if let Some(path) = self.pane(side).apply_reveal() {
+            self.pane_ui_state(side).scroll_to = Some(path);
         }
+    }
+
+    /// 之后列表里出现 `dir` 下的这些名字时选中它们（`rename`：新建的，选中后进入重命名）。
+    /// `dir` 在子文件夹里就先把它展开，不然选中了也看不到。
+    fn reveal(
+        &mut self,
+        side: Side,
+        dir: &str,
+        names: Vec<String>,
+        rename: bool,
+        link: Option<&Arc<Link>>,
+    ) {
+        self.pane(side).reveal = Some(Reveal {
+            dir: dir.to_owned(),
+            names,
+            rename,
+        });
+        if dir != self.pane_ref(side).tree.root {
+            self.expand(side, dir, link);
+        }
+        // 列表可能已经是最新的（本机新建、缓存里就有）：先试一次
+        self.after_listed(side);
     }
 
     fn expand(&mut self, side: Side, path: &str, link: Option<&Arc<Link>>) {
@@ -613,14 +641,14 @@ impl FilesWindow {
                         self.remote.error = Some(self.s.fm_no_answer.into());
                     }
                 },
-                Pending::Made { name, rx } => match rx.try_recv() {
+                Pending::Made { dir, name, rx } => match rx.try_recv() {
                     Ok(Ok(Reply::Done)) => {
-                        self.remote.rename_when_listed = Some(name);
+                        self.reveal(Side::Remote, &dir, vec![name], true, link);
                         relist = true;
                     }
                     Ok(Ok(Reply::Failed(why)) | Err(why)) => self.remote.error = Some(why),
                     Ok(Ok(_)) => {}
-                    Err(Empty) => still.push(Pending::Made { name, rx }),
+                    Err(Empty) => still.push(Pending::Made { dir, name, rx }),
                     Err(Disconnected) => {}
                 },
                 Pending::Edit(rx) => match rx.try_recv() {
@@ -650,9 +678,9 @@ impl FilesWindow {
         local_dir: &str,
         remote_dir: &str,
         names: Vec<String>,
-    ) {
+    ) -> Option<u64> {
         if names.is_empty() || remote_dir.is_empty() || local_dir.is_empty() {
-            return;
+            return None;
         }
         let id = self.queue.add(
             direction,
@@ -664,16 +692,41 @@ impl FilesWindow {
         if let Some(device) = self.session.clone() {
             self.queue.set_device(id, &device);
         }
+        Some(id)
     }
 
-    /// 把 `from` 栏的这些项（按所在目录分组）传到另一栏的 `to_dir`。
+    /// 把 `from` 栏的这些项（按所在目录分组）传到另一栏的 `to_dir`。传完后另一栏里选中落下来的东西。
     fn transfer(&mut self, from: Side, groups: Vec<(String, Vec<String>)>, to_dir: &str) {
         for (dir, names) in groups {
-            match from {
-                Side::Local => self.enqueue(Direction::Upload, &dir, to_dir, names),
-                Side::Remote => self.enqueue(Direction::Download, to_dir, &dir, names),
+            let id = match from {
+                Side::Local => self.enqueue(Direction::Upload, &dir, to_dir, names.clone()),
+                Side::Remote => self.enqueue(Direction::Download, to_dir, &dir, names.clone()),
+            };
+            if let Some(task) = id {
+                self.landing.push(Landing {
+                    task,
+                    side: from.other(),
+                    dir: to_dir.to_owned(),
+                    names,
+                });
             }
         }
+    }
+
+    /// 传完了的任务：在目的栏选中落下来的东西（刷新由调用方做）；失败、取消的不管。
+    fn settle_landings(&mut self, link: Option<&Arc<Link>>) {
+        let mut waiting = Vec::new();
+        for l in std::mem::take(&mut self.landing) {
+            match self.queue.get(l.task).map(|t| (&t.state, t)) {
+                Some((State::Done(_), task)) => {
+                    let names = landed_names(&l.names, &task.saved_as);
+                    self.reveal(l.side, &l.dir, names, false, link);
+                }
+                Some((State::Queued | State::Running, _)) => waiting.push(l),
+                Some((State::Failed(_) | State::Cancelled, _)) | None => {}
+            }
+        }
+        self.landing = waiting;
     }
 
     fn copy(&mut self, ctx: &egui::Context, side: Side) {
@@ -699,19 +752,28 @@ impl FilesWindow {
         }
     }
 
-    /// 粘贴：把另一栏复制的传到 `side` 栏的 `into`（默认是当前目录）。
-    fn paste(&mut self, side: Side, into: Option<String>) {
+    /// 粘贴：把另一栏复制的传到 `side` 栏的 `into`。
+    fn paste(&mut self, side: Side, into: &str) {
         let Some(clip) = self.clip.clone().filter(|c| c.side != side) else {
             return;
         };
-        let to = into.unwrap_or_else(|| self.pane_ref(side).path.clone());
-        self.transfer(clip.side, group_by_dir(&clip.items), &to);
+        self.transfer(clip.side, group_by_dir(&clip.items), into);
     }
 
-    /// 选中的发到另一栏的当前目录。
+    /// 动作针对哪个文件夹：右键点了条目就按点的位置（见 [`target_dir`]），否则是这一栏当前所在的文件夹（见 [`focus_dir`]）。
+    fn dir_for(&self, side: Side, target: Option<&str>) -> String {
+        let pane = self.pane_ref(side);
+        let rows = pane.rows();
+        match target {
+            Some(_) => target_dir(&rows, target, &pane.path),
+            None => focus_dir(&rows, &pane.selection, &pane.path),
+        }
+    }
+
+    /// 选中的发到另一栏当前所在的文件夹（工具条的上传、下载）。
     fn send_selection(&mut self, side: Side) {
         let items = self.pane_ref(side).picked();
-        let to = self.pane_ref(side.other()).path.clone();
+        let to = self.dir_for(side.other(), None);
         self.transfer(side, group_by_dir(&items), &to);
     }
 
@@ -830,38 +892,52 @@ impl FilesWindow {
         }
     }
 
-    /// 新建文件夹或文件：先起一个不重名的名字建出来，列表更新后进入重命名（和资源管理器一样）。
-    fn new_item(&mut self, side: Side, folder: bool, link: Option<&Arc<Link>>) {
+    /// 新建文件夹或文件：在 `target`（右键点的）所在的文件夹里，没有就在这一栏当前所在的文件夹里。
+    /// 先起一个不重名的名字建出来，列表更新后选中它并进入重命名（和资源管理器一样）。
+    fn new_item(
+        &mut self,
+        side: Side,
+        folder: bool,
+        target: Option<&str>,
+        link: Option<&Arc<Link>>,
+    ) {
         let base = if folder {
             self.s.fm_new_folder
         } else {
             self.s.fm_new_file_txt
         };
-        let dir = self.pane_ref(side).path.clone();
-        let listing = self.pane_ref(side).tree.root_entries().to_vec();
+        let dir = self.dir_for(side, target);
+        let listing = self
+            .pane_ref(side)
+            .tree
+            .listing(&dir)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
         let name = unique_name(base, &|n| listing.iter().any(|e| e.name == n));
         match side {
             Side::Local => match peerdesk_net::browse::make(&dir, &name, folder) {
                 Reply::Failed(why) => self.local.error = Some(why),
                 Reply::Places(_) | Reply::List { .. } | Reply::Done | Reply::Ready => {
-                    self.local.rename_when_listed = Some(name);
+                    self.reveal(Side::Local, &dir, vec![name], true, link);
                     self.refresh(Side::Local, link);
                 }
             },
             Side::Remote => {
                 let request = if folder {
                     Request::MakeDir {
-                        dir,
+                        dir: dir.clone(),
                         name: name.clone(),
                     }
                 } else {
                     Request::MakeFile {
-                        dir,
+                        dir: dir.clone(),
                         name: name.clone(),
                     }
                 };
                 if let Some(rx) = self.ask(link, request) {
-                    self.pending.push(Pending::Made { name, rx });
+                    self.pending.push(Pending::Made { dir, name, rx });
+                } else {
+                    self.remote.error = Some(self.s.fm_not_connected_retry.into());
                 }
             }
         }
@@ -911,22 +987,13 @@ impl FilesWindow {
             Act::SendToOther => self.send_selection(side),
             Act::Copy => self.copy(ctx, side),
             Act::Paste => {
-                // 右键点在文件夹上：粘贴到那个文件夹里
-                let into = target
-                    .filter(|t| {
-                        self.pane_ref(side)
-                            .rows()
-                            .iter()
-                            .filter_map(Row::item)
-                            .any(|i| i.path == *t && i.entry.dir)
-                    })
-                    .map(str::to_owned);
-                self.paste(side, into);
+                let into = self.dir_for(side, target);
+                self.paste(side, &into);
             }
             Act::Rename => self.start_rename(side),
             Act::Delete => self.ask_delete(side, link),
-            Act::NewFolder => self.new_item(side, true, link),
-            Act::NewFile => self.new_item(side, false, link),
+            Act::NewFolder => self.new_item(side, true, target, link),
+            Act::NewFile => self.new_item(side, false, target, link),
             Act::Refresh => self.refresh(side, link),
             Act::CopyPath => {
                 let items = self.pane_ref(side).picked();
@@ -1168,8 +1235,11 @@ impl FilesWindow {
                 }
                 // 传完了：刷新两栏
                 if self.open {
+                    self.settle_landings(link.as_ref());
                     self.refresh(Side::Local, link.as_ref());
                     self.refresh(Side::Remote, link.as_ref());
+                } else {
+                    self.landing.clear();
                 }
             }
         }
@@ -1550,23 +1620,46 @@ impl FilesWindow {
         egui::TopBottomPanel::bottom("files-transfers")
             .resizable(true)
             .default_height(200.0)
+            // 传输列表是一层独立的面（面色、上沿一条重线），和上面灰底上的两张白卡分得开
             .frame(
                 egui::Frame::new()
-                    .fill(p.bg)
-                    .stroke(egui::Stroke::new(size::LINE, p.line))
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(size::LINE, p.line_strong))
                     .inner_margin(pad(space::S16, space::S10)),
             )
             .show(ctx, |ui| self.transfers_ui(ui, &p));
 
         self.drop_why = None;
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.columns(2, |cols| {
-                if let [left, right] = cols {
-                    self.pane_ui(left, &p, Side::Local, link);
-                    self.pane_ui(right, &p, Side::Remote, link);
-                }
+        // 底色是灰的，两栏各是一张带边框的面（拿着键盘焦点的那栏边框是主色），栏与栏、栏与传输列表之间有空隙
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(pad(space::S8, space::S8)),
+            )
+            .show(ctx, |ui| {
+                ui.columns(2, |cols| {
+                    if let [left, right] = cols {
+                        for (col, side) in [(left, Side::Local), (right, Side::Remote)] {
+                            let stroke = if self.focus == side {
+                                p.accent.solid
+                            } else {
+                                p.line
+                            };
+                            let height = col.available_height();
+                            egui::Frame::new()
+                                .fill(p.surface)
+                                .stroke(egui::Stroke::new(size::LINE, stroke))
+                                .corner_radius(radius::CONTROL)
+                                .inner_margin(pad(space::S10, space::S8))
+                                .show(col, |ui| {
+                                    ui.set_min_height(height - 2.0 * space::S8 - 2.0 * size::LINE);
+                                    self.pane_ui(ui, &p, side, link);
+                                });
+                        }
+                    }
+                });
             });
-        });
 
         self.menu_ui(ctx, &p, link);
         self.delete_ui(ctx, &p, link);
@@ -1662,14 +1755,14 @@ impl FilesWindow {
                 .on_hover_text(self.s.fm_new_folder)
                 .clicked()
             {
-                self.new_item(side, true, link);
+                self.new_item(side, true, None, link);
             }
             if ui
                 .button(icon::FILE_PLUS)
                 .on_hover_text(self.s.fm_new_file)
                 .clicked()
             {
-                self.new_item(side, false, link);
+                self.new_item(side, false, None, link);
             }
         });
         // 路径（可以手输，回车跳过去）
@@ -2219,10 +2312,13 @@ impl FilesWindow {
                 }
                 RowEvent::Menu(target, pos) => {
                     self.focus = side;
-                    if let Some(t) = &target {
-                        if !self.pane_ref(side).selection.contains(t) {
+                    match &target {
+                        Some(t) if !self.pane_ref(side).selection.contains(t) => {
                             self.pane(side).selection.select_only(t);
                         }
+                        Some(_) => {}
+                        // 点在空白处：和资源管理器一样先取消选择，操作针对这一栏的当前目录
+                        None => self.pane(side).selection.clear(),
                     }
                     menu_target = Some((target, pos));
                 }
@@ -2293,7 +2389,8 @@ impl FilesWindow {
             .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(230.0);
+                    // 固定宽度：Area 给内容的可用宽度是整个屏幕剩下的部分，按钮撑满它菜单就几百像素宽
+                    ui.set_width(explorer::MENU_WIDTH);
                     for entry in menu(&mctx, self.s) {
                         match entry {
                             MenuEntry::Separator => {
@@ -2309,7 +2406,10 @@ impl FilesWindow {
                                         RichText::new(shortcut(act, mac())).color(p.muted),
                                     )
                                     .frame(false)
-                                    .min_size(egui::vec2(ui.available_width(), 24.0));
+                                    .min_size(egui::vec2(
+                                        ui.available_width(),
+                                        explorer::MENU_ROW_H,
+                                    ));
                                 let mut r = ui.add_enabled(enabled, button);
                                 if let Some(why) = &why_not {
                                     r = r.on_disabled_hover_text(why);

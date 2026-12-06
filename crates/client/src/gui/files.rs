@@ -25,8 +25,8 @@ pub struct Pane {
     pub rename: Option<RenameEdit>,
     /// 按字母跳转的输入。
     pub ahead: TypeAhead,
-    /// 列表回来后接着对这个名字开始重命名（刚新建的文件夹、文件）。
-    pub rename_when_listed: Option<String>,
+    /// 列表回来后要定位到的项（刚新建的文件夹、文件进入重命名；粘贴、传完的东西选中）。
+    pub reveal: Option<super::explorer::Reveal>,
 }
 
 /// 路径用哪个分隔符。
@@ -106,6 +106,37 @@ impl Pane {
         self.selection.prune(&rows);
     }
 
+    /// 列表更新后兑现 `reveal`：它要的项都出现在列表里了，就选中（新建的进入重命名），返回要滚动到的路径。
+    /// 项还没出现（列表是更早发出的请求的回答）就继续等；文件夹没展开、看不到时也只能等它展开。
+    pub fn apply_reveal(&mut self) -> Option<String> {
+        let reveal = self.reveal.clone()?;
+        let listing = self.tree.listing(&reveal.dir)?;
+        let found: Vec<String> = reveal
+            .names
+            .iter()
+            .filter(|n| listing.iter().any(|e| &e.name == *n))
+            .cloned()
+            .collect();
+        if found.is_empty() || (reveal.rename && found.len() != reveal.names.len()) {
+            return None;
+        }
+        let paths: Vec<String> = found.iter().map(|n| child(&reveal.dir, n)).collect();
+        // 在折叠着的文件夹里，选了也看不到：等它展开（行里有这一项才算兑现）
+        let rows = self.tree.rows();
+        let visible = |p: &String| rows.iter().filter_map(Row::item).any(|i| i.path == *p);
+        if !paths.iter().all(visible) {
+            return None;
+        }
+        self.reveal = None;
+        self.selection.select_many(&paths);
+        if reveal.rename {
+            if let Some(name) = found.first() {
+                self.rename = Some(RenameEdit::new(&reveal.dir, name));
+            }
+        }
+        paths.into_iter().next()
+    }
+
     /// 当前的所有行。
     #[must_use]
     pub fn rows(&self) -> Vec<Row> {
@@ -182,6 +213,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::gui::explorer::Reveal;
     use peerdesk_core::browse::Entry;
 
     #[test]
@@ -250,6 +282,102 @@ mod tests {
         pane.navigate("/e", list(vec![]));
         assert!(pane.rows().is_empty() && pane.selection.is_empty() && pane.rename.is_none());
         assert!(!pane.tree.is_open("/d/夹"));
+    }
+
+    fn named(name: &str, dir: bool) -> Entry {
+        Entry {
+            name: name.into(),
+            dir,
+            size: 0,
+            modified: 0,
+        }
+    }
+
+    fn list(entries: Vec<Entry>) -> Reply {
+        Reply::List {
+            entries,
+            truncated: false,
+        }
+    }
+
+    fn two_level_pane() -> Pane {
+        let mut pane = Pane::default();
+        pane.navigate("/d", list(vec![named("夹", true), named("a", false)]));
+        assert!(pane.tree.expand("/d/夹"));
+        pane.listed("/d/夹", list(vec![named("里", false)]));
+        pane
+    }
+
+    fn reveal(dir: &str, names: &[&str], rename: bool) -> Option<Reveal> {
+        Some(Reveal {
+            dir: dir.into(),
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            rename,
+        })
+    }
+
+    #[test]
+    fn new_item_in_a_subfolder_is_selected_and_renamed() {
+        let mut pane = two_level_pane();
+        pane.reveal = reveal("/d/夹", &["新建文件夹"], true);
+        // 列表还是旧的：继续等
+        assert_eq!(pane.apply_reveal(), None);
+        assert!(pane.reveal.is_some());
+        pane.listed(
+            "/d/夹",
+            list(vec![named("里", false), named("新建文件夹", true)]),
+        );
+        assert_eq!(pane.apply_reveal(), Some("/d/夹/新建文件夹".into()));
+        assert!(pane.reveal.is_none());
+        assert_eq!(pane.picked().len(), 1);
+        assert_eq!(pane.rename.as_ref().map(|r| r.dir.as_str()), Some("/d/夹"));
+        assert_eq!(
+            pane.rename.as_ref().map(|r| r.from.as_str()),
+            Some("新建文件夹")
+        );
+    }
+
+    #[test]
+    fn pasted_items_are_selected_without_rename() {
+        let mut pane = two_level_pane();
+        pane.listed(
+            "/d",
+            list(vec![
+                named("夹", true),
+                named("a", false),
+                named("b", false),
+            ]),
+        );
+        pane.reveal = reveal("/d", &["a", "b", "还没到"], false);
+        // 到了的先选中，没到的不挡着
+        assert_eq!(pane.apply_reveal(), Some("/d/a".into()));
+        assert_eq!(pane.picked().len(), 2);
+        assert!(pane.rename.is_none());
+    }
+
+    #[test]
+    fn reveal_waits_for_a_collapsed_folder_and_an_unlisted_dir() {
+        let mut pane = two_level_pane();
+        // 夹被折叠了：里面的项看不到，等展开
+        pane.tree.collapse("/d/夹");
+        pane.reveal = reveal("/d/夹", &["里"], false);
+        assert_eq!(pane.apply_reveal(), None);
+        assert!(pane.tree.expand("/d/夹"));
+        assert_eq!(pane.apply_reveal(), Some("/d/夹/里".into()));
+        // 目录根本没列过：等
+        pane.reveal = reveal("/没列过", &["x"], false);
+        assert_eq!(pane.apply_reveal(), None);
+        // 没有要定位的：什么都不做
+        pane.reveal = None;
+        assert_eq!(pane.apply_reveal(), None);
+    }
+
+    #[test]
+    fn new_item_rename_needs_the_item_itself() {
+        let mut pane = two_level_pane();
+        pane.reveal = reveal("/d", &["新的"], true);
+        assert_eq!(pane.apply_reveal(), None);
+        assert!(pane.rename.is_none() && pane.selection.is_empty());
     }
 
     #[test]

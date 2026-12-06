@@ -490,6 +490,16 @@ impl Selection {
         self.cursor = Some(path.to_owned());
     }
 
+    /// 选中这些项（第一项是锚点和光标）；`paths` 为空时什么都不改。
+    pub fn select_many(&mut self, paths: &[String]) {
+        let Some(first) = paths.first() else {
+            return;
+        };
+        self.paths = paths.iter().cloned().collect();
+        self.anchor = Some(first.clone());
+        self.cursor = Some(first.clone());
+    }
+
     /// 点了一项。Ctrl/Cmd：加选或取消；Shift：从锚点到这里（Ctrl+Shift 在原来的基础上加）；都没按：只选它。
     pub fn click(&mut self, rows: &[Row], path: &str, mods: Mods) {
         let list = items(rows);
@@ -674,7 +684,69 @@ impl TypeAhead {
     }
 }
 
+// ───────────────────────────── 操作的目标文件夹 ─────────────────────────────
+
+/// 右键点中的位置对应的文件夹：点在文件夹上就是它，点在文件上是文件所在的文件夹，空白处是这一栏的当前目录 `root`。
+/// 新建、粘贴都用它（和资源管理器一样：在哪个文件夹上点的，就在哪个文件夹里做）。
+#[must_use]
+pub fn target_dir(rows: &[Row], target: Option<&str>, root: &str) -> String {
+    let Some(item) = target.and_then(|t| items(rows).into_iter().find(|i| i.path == t)) else {
+        return root.to_owned();
+    };
+    if item.entry.dir {
+        item.path.clone()
+    } else {
+        item.dir.clone()
+    }
+}
+
+/// 这一栏“当前所在的文件夹”（没有右键点哪里时：工具条的上传/下载、快捷键粘贴）：
+/// 只选了一个文件夹就是它；选的东西都在同一个文件夹里就是那个文件夹；其余（没选、跨文件夹）是根目录 `root`。
+#[must_use]
+pub fn focus_dir(rows: &[Row], selection: &Selection, root: &str) -> String {
+    let picked: Vec<&Item> = items(rows)
+        .into_iter()
+        .filter(|i| selection.contains(&i.path))
+        .collect();
+    match picked.as_slice() {
+        [one] if one.entry.dir => one.path.clone(),
+        [first, rest @ ..] if rest.iter().all(|i| i.dir == first.dir) => first.dir.clone(),
+        _ => root.to_owned(),
+    }
+}
+
+/// 传完以后，对方（或本机）那一栏里实际出现的名字：同名时“两个都留”会改名（`a.txt` → `a (2).txt`），
+/// `saved_as` 是（原来的相对路径，最终的相对路径）；只看顶层的项。
+#[must_use]
+pub fn landed_names(names: &[String], saved_as: &[(String, String)]) -> Vec<String> {
+    names
+        .iter()
+        .map(|name| {
+            saved_as
+                .iter()
+                .find(|(from, to)| from == name && !to.contains(['/', '\\']))
+                .map_or_else(|| name.clone(), |(_, to)| to.clone())
+        })
+        .collect()
+}
+
+/// 列表更新后要定位到的项：新建的文件夹或文件（还要进入重命名），粘贴、传输完成后落下来的东西（选中）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reveal {
+    /// 项所在的文件夹。
+    pub dir: String,
+    /// 名字。
+    pub names: Vec<String>,
+    /// 新建的：选中后马上进入重命名。
+    pub rename: bool,
+}
+
 // ───────────────────────────── 右键菜单 ─────────────────────────────
+
+/// 右键菜单的宽度（逻辑像素）：和资源管理器的菜单差不多，放得下最长的“删除（移到回收站）”和快捷键。
+pub const MENU_WIDTH: f32 = 232.0;
+/// 右键菜单每一项的高度。
+pub const MENU_ROW_H: f32 = 24.0;
 
 /// 右键菜单（和工具栏、快捷键）能做的事。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
