@@ -921,11 +921,8 @@ impl TerminalWindow {
         if let Some(response) = &shown.response {
             response.context_menu(|ui| {
                 let selected = entry.view.selection_text();
-                let hint = clip::copy_hint(
-                    s,
-                    selected.is_some(),
-                    entry.view.mouse_modes().reporting(),
-                );
+                let hint =
+                    clip::copy_hint(s, selected.is_some(), entry.view.mouse_modes().reporting());
                 let copy = ui.add_enabled(selected.is_some(), egui::Button::new(s.term_copy));
                 if let Some(hint) = hint {
                     // 点不了时直接写在菜单里说为什么、怎么选（悬停才出的说明容易看不到）

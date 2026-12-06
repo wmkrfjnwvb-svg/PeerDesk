@@ -134,7 +134,11 @@ mod tests;
 /// `mouse_taken`：对方程序要了鼠标事件，直接拖动会交给它，按住 Shift 拖动才是选文字。
 /// 有选中的文字时返回 `None`（可以复制，不用说明）。
 #[must_use]
-pub const fn copy_hint(s: &Strings, has_selection: bool, mouse_taken: bool) -> Option<&'static str> {
+pub const fn copy_hint(
+    s: &Strings,
+    has_selection: bool,
+    mouse_taken: bool,
+) -> Option<&'static str> {
     if has_selection {
         None
     } else if mouse_taken {

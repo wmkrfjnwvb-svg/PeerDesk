@@ -539,6 +539,11 @@ fn handle_input(
                         view.select_press(opts.now, col, row, side, modifiers.shift);
                     } else {
                         view.select_release();
+                        // 选中即复制（PuTTY、Xshell、iTerm2 的习惯，运维常用：选中一段输出，到别处直接粘贴）。
+                        // 只记下请求，由窗口走同一个系统剪贴板写入；单击没拖出东西时选择已清掉，不复制。
+                        if let Some(text) = view.selection_text() {
+                            shown.copy = Some(text);
+                        }
                     }
                 }
             }

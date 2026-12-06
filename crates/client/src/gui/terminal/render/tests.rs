@@ -415,7 +415,7 @@ fn mouse_selects_or_reports() {
         none,
         false,
     );
-    h.frame(
+    let (shown, _) = h.frame(
         vec![
             Event::PointerMoved(b),
             Event::PointerButton {
@@ -429,6 +429,20 @@ fn mouse_selects_or_reports() {
         false,
     );
     assert_eq!(h.view.selection_text().as_deref(), Some("hello"));
+    // 选中即复制：松开时把选中的文字交给窗口写系统剪贴板
+    assert_eq!(shown.copy.as_deref(), Some("hello"));
+    // 单击没拖出东西：选择清掉，不复制
+    let click = |pressed| Event::PointerButton {
+        pos: a,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: none,
+    };
+    h.now += std::time::Duration::from_secs(1);
+    h.frame(vec![Event::PointerMoved(a), click(true)], none, false);
+    let (shown, _) = h.frame(vec![click(false)], none, false);
+    assert_eq!(shown.copy, None);
+    assert_eq!(h.view.selection_text(), None);
     // 程序打开鼠标上报：交给程序
     h.output(b"\x1b[?1000h\x1b[?1006h");
     h.rec.take();
