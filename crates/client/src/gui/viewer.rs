@@ -982,7 +982,8 @@ impl Viewer {
                 self.overlay = false;
             }
         }
-        outcome.pasted = matches!(self.phase, ViewPhase::Connected { .. })
+        outcome.pasted = super::paste::FILE_CHANNEL_PASTE
+            && matches!(self.phase, ViewPhase::Connected { .. })
             && ctx.input(|i| i.events.iter().any(super::input::is_paste));
         self.forward_input(ctx, picture);
         if ctx.input(|i| i.viewport().close_requested()) {

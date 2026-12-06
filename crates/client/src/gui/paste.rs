@@ -20,6 +20,15 @@ use super::launch::banner;
 use super::state::ViewPhase;
 use super::transfers::{State, Task};
 
+/// 粘贴大文件走文件通道的总开关（1.0 暂时关闭）。
+///
+/// 关闭时粘贴键照常转发给远程，小文件靠剪贴板同步，大文件仍提示“请用文件传输”。
+/// 原因：粘贴大文件要做到“按一次 Ctrl+V 就粘进用户所在的窗口”，需要拦截粘贴键、被控端自动粘贴、
+/// 判断最近一次复制在哪边，这些还没做完，先做文件以外的部分。
+/// 进度和做到哪、还差什么，见分支 `claude/paste-wip`（最后一次提交的说明）；以后在那个分支接着做，
+/// 做完把这里改成 `true`。
+pub const FILE_CHANNEL_PASTE: bool = false;
+
 /// 等文件通道连上的最长时间。
 pub const CONNECT_LIMIT: Duration = Duration::from_secs(60);
 /// 等对方回答“放哪里”的最长时间。
