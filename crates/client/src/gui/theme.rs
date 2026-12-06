@@ -1147,6 +1147,132 @@ mod tests {
         });
     }
 
+    /// 在一个持续的 egui 上下文里跑几帧：第一帧排版，之后每帧可以送事件。
+    fn frames<R>(events: Vec<Vec<egui::Event>>, mut f: impl FnMut(&mut Ui) -> R) -> Vec<R> {
+        let ctx = egui::Context::default();
+        let _ = install(&ctx);
+        ctx.set_theme(Theme::Light);
+        let mut out = Vec::new();
+        for evs in events {
+            let raw = egui::RawInput {
+                events: evs,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| out.push(f(ui)));
+            });
+        }
+        out
+    }
+
+    fn click_at(pos: Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn a_click_on_a_radio_selects_it_and_the_others_stay() {
+        let mut chosen = 0;
+        let mut rect = None;
+        // 第一帧量出第二个单选项在哪里
+        let _ = frames(vec![vec![]], |ui| {
+            let p = Palette::of(ui.ctx());
+            let _ = radio(ui, &p, &mut chosen, 0, "每次询问");
+            rect = Some(radio(ui, &p, &mut chosen, 1, "自动用中继").rect);
+        });
+        let target = rect.map(|r| r.center()).unwrap();
+        let mut chosen = 0;
+        let changed = frames(vec![vec![], click_at(target), vec![]], |ui| {
+            let p = Palette::of(ui.ctx());
+            let first = radio(ui, &p, &mut chosen, 0, "每次询问");
+            let second = radio(ui, &p, &mut chosen, 1, "自动用中继");
+            first.changed() || second.changed()
+        });
+        assert_eq!(chosen, 1, "点了第二项，选中值变成它");
+        assert!(changed.iter().any(|c| *c), "点的那一帧报告了变化");
+        assert!(!changed.last().copied().unwrap_or(true), "之后没有再变");
+    }
+
+    #[test]
+    fn the_resting_row_button_has_the_same_size_as_the_hot_one() {
+        // 悬停时从描边变实心，大小不能变，否则界面会跳
+        for size in [ControlSize::Large, ControlSize::Medium, ControlSize::Small] {
+            let mut sizes = Vec::new();
+            frame(false, |ui| {
+                let p = Palette::of(ui.ctx());
+                for hot in [false, true] {
+                    sizes.push(
+                        row_primary_button(ui, &p, "远程控制", size, hot)
+                            .rect
+                            .size(),
+                    );
+                }
+            });
+            assert_eq!(sizes.len(), 2);
+            assert_eq!(sizes[0], sizes[1], "{size:?}：悬停和不悬停一样大");
+            assert_eq!(sizes[1], {
+                let mut one = Vec2::ZERO;
+                frame(false, |ui| {
+                    let p = Palette::of(ui.ctx());
+                    one = primary_button(ui, &p, "远程控制", size, true).rect.size();
+                });
+                one
+            });
+        }
+    }
+
+    #[test]
+    fn clicking_a_row_button_in_either_style_reports_the_click() {
+        for hot in [false, true] {
+            let mut rect = None;
+            let _ = frames(vec![vec![]], |ui| {
+                let p = Palette::of(ui.ctx());
+                rect = Some(row_primary_button(ui, &p, "远程控制", ControlSize::Small, hot).rect);
+            });
+            let target = rect.map(|r| r.center()).unwrap();
+            let clicks = frames(vec![vec![], click_at(target), vec![]], |ui| {
+                let p = Palette::of(ui.ctx());
+                row_primary_button(ui, &p, "远程控制", ControlSize::Small, hot).clicked()
+            });
+            assert_eq!(
+                clicks.iter().filter(|c| **c).count(),
+                1,
+                "hot={hot}：点一次报告一次"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_pill_is_narrower_than_the_full_one_and_keeps_the_dot() {
+        let mut widths = Vec::new();
+        frame(false, |ui| {
+            let p = Palette::of(ui.ctx());
+            widths.push(
+                pill_within(
+                    ui,
+                    &p,
+                    "已连接 · 直连 · 丢包 6%",
+                    Signal::Relay,
+                    f32::INFINITY,
+                )
+                .rect
+                .width(),
+            );
+            widths.push(
+                pill_within(ui, &p, "已连接 · 直连 · 丢包 6%", Signal::Relay, 60.0)
+                    .rect
+                    .width(),
+            );
+        });
+        assert!(widths[1] < widths[0], "截断后更窄：{widths:?}");
+        assert!(widths[1] <= 60.0 + space::S12 * 2.0 + size::DOT + space::S8 + 1.0);
+    }
+
     #[test]
     fn palettes_follow_the_theme_and_widgets_render() {
         for dark in [false, true] {

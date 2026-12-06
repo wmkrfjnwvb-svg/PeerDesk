@@ -259,6 +259,39 @@ mod tests {
     const REPLY: &str = r#"{"url":"https://api.github.com/x","html_url":"https://github.com/peerdesk/peerdesk/releases/tag/v1.0.1","tag_name": "v1.0.1","name":"PeerDesk \"1.0.1\"","draft":false}"#;
 
     #[test]
+    fn check_reads_a_real_reply_from_a_local_server() {
+        use std::io::{Read, Write};
+        // 本机起一个只答一次的小服务，走一遍真的取页面、读版本、比版本
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REPLY}",
+                REPLY.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        let state = check(&format!("http://127.0.0.1:{port}/"), "1.0.0", &ZH);
+        server.join().unwrap();
+        let State::Available { version, .. } = state else {
+            panic!("服务说有 1.0.1，当前 1.0.0，应该是有新版本：{state:?}");
+        };
+        assert_eq!(version, "1.0.1");
+    }
+
+    #[test]
+    fn check_reports_a_failed_fetch_instead_of_saying_up_to_date() {
+        // 本机没有服务在听的端口：取不到页面，结果必须是失败（并带原因），不能当成“已是最新”
+        let State::Failed(why) = check("http://127.0.0.1:9/", "1.0.0", &ZH) else {
+            panic!("取不到页面应该是失败");
+        };
+        assert!(!why.is_empty());
+    }
+
+    #[test]
     fn reads_the_version_and_page_from_the_github_reply() {
         let release = parse_release(REPLY).unwrap();
         assert_eq!(release.version, "1.0.1");
