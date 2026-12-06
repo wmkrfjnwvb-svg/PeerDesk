@@ -352,6 +352,10 @@ fn apply(status: &mut Status, event: HostEvent) -> Result<(), String> {
         HostEvent::Stopped(why) => {
             return Err(why.map_or_else(|| "被控已停止".to_owned(), |e| e.to_string()));
         }
+        // 没有界面可以提示：写进日志（电源操作本身在 net 层已经记了日志）
+        HostEvent::PowerRequested { action, peer } => {
+            log::warn!("无人值守：{peer} 要求{action:?}这台电脑");
+        }
         HostEvent::Network(_) | HostEvent::Peer { .. } | HostEvent::HandshakeFailed(_) => {}
     }
     Ok(())

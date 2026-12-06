@@ -557,6 +557,14 @@ impl App {
                 !stale
             });
         }
+        // 重启对方电脑后自动连回要用的：原来的目标、用途和连接时用的密码（保存的密码，或者这次填的）
+        let again: Box<dyn Fn() -> super::session::ViewHandle> = {
+            let (target, password, purpose) = (target.clone(), password.clone(), intent.purpose());
+            let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
+            Box::new(move || {
+                start_view_for(purpose, target.clone(), &password, dir.clone(), Arc::clone(&repaint))
+            })
+        };
         let handle = start_view_for(
             intent.purpose(),
             target.clone(),
@@ -567,8 +575,11 @@ impl App {
         // 进度和失败原因显示在连接表单下面（见 `connect_feedback`），不再另外写一条状态；
         // 只开终端、文件的连接没有观看窗口，进度和失败原因由它的窗口自己说
         self.form_error = None;
-        let viewer = Viewer::with_purpose(self.serial, title.clone(), handle, intent.purpose())
-            .with_origin(super::launch::Origin { target, password });
+        let book_addr = remember.as_ref().map(|r| r.addr.clone());
+        let mut viewer =
+            Viewer::with_purpose(self.serial, title.clone(), handle, intent.purpose())
+                .with_origin(super::launch::Origin { target, password });
+        viewer.set_reconnect(again, book_addr);
         self.views.push((viewer, remember));
         self.open_tool(intent, &title);
     }
@@ -708,6 +719,16 @@ impl App {
             }
             if let HostEvent::Network(report) = &event {
                 self.net = Some(report.clone());
+            }
+            // 对方要重启、关闭这台电脑：让电脑前的人看到（窗口里的提示，加系统通知——窗口可能收在托盘里）
+            if let HostEvent::PowerRequested { action, peer } = &event {
+                let text = match action {
+                    peerdesk_core::proto::PowerAction::Restart => self.s.power_notice_restart,
+                    peerdesk_core::proto::PowerAction::Shutdown => self.s.power_notice_shutdown,
+                }
+                .replace("{who}", peer);
+                let _ = super::tray::notify("PeerDesk", &text);
+                self.toast = Some((text, Instant::now()));
             }
             let (phase, status) = self.phase.apply(&event, self.s);
             self.phase = phase;
@@ -1130,6 +1151,27 @@ impl App {
         });
         if changed {
             self.set_terminal_allowed(on);
+        }
+    }
+
+    /// 设置页的“远程重启、关机”：一个开关（默认开）和说明。
+    fn power_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let mut on =
+            super::power_host::switch(&self.data_dir).load(std::sync::atomic::Ordering::Relaxed);
+        let mut changed = false;
+        panel(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S10;
+                changed = toggle(ui, p, &mut on, s.allow_power, true).changed();
+                ui.label(text(s.allow_power, font::BODY, Weight::Semibold));
+            });
+            ui.add(egui::Label::new(RichText::new(s.allow_power_hint).color(p.muted)).wrap());
+        });
+        if changed {
+            if let Err(e) = super::power_host::set_allowed(&self.data_dir, on) {
+                self.status = Status::error(e.to_string());
+            }
         }
     }
 
@@ -1999,6 +2041,8 @@ impl App {
         ui.add_space(space::S12);
         self.terminal_settings(ui, p);
         ui.add_space(space::S12);
+        self.power_settings(ui, p);
+        ui.add_space(space::S12);
 
         panel(ui, p, |ui| {
             section_title(ui, s.section_network, |ui| {
@@ -2539,6 +2583,18 @@ impl eframe::App for App {
         let mut remembered = Vec::new();
         let mut open_files = None;
         let mut open_terminal = None;
+        // 重启对方电脑后在等它回来的窗口：把订阅看到的对方状态交给它
+        for (viewer, _) in &mut self.views {
+            if viewer.power_waiting() {
+                let state = viewer
+                    .book_addr()
+                    .and_then(|addr| self.book.device_at(addr))
+                    .map_or(super::power::Peer::Unknown, |d| {
+                        super::power::peer_of(&self.presence.status(d))
+                    });
+                viewer.set_peer_state(state);
+            }
+        }
         self.views.retain_mut(|(viewer, remember)| {
             let outcome = viewer.show(ctx, s);
             if outcome.open_files {

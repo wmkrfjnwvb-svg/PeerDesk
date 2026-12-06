@@ -218,6 +218,20 @@ mod tests {
         dir
     }
 
+    /// 产品负责人 12-06 给的例子：昨天依次连 A、B、C 显示 C B A；今天又连 B，显示 B C A。
+    #[test]
+    fn connecting_again_moves_the_device_to_the_top() {
+        let dir = temp_dir("mru-example");
+        let mut store = RecentStore::load(&dir);
+        for addr in ["a:1", "b:1", "c:1"] {
+            store.remember(addr, "", PeerOs::Unknown, "").unwrap();
+        }
+        let order = |s: &RecentStore| s.items().iter().map(|r| r.addr.clone()).collect::<Vec<_>>();
+        assert_eq!(order(&store), ["c:1", "b:1", "a:1"]);
+        store.remember("b:1", "", PeerOs::Unknown, "").unwrap();
+        assert_eq!(order(&RecentStore::load(&dir)), ["b:1", "c:1", "a:1"]);
+    }
+
     #[test]
     fn remembers_most_recent_first_without_duplicates() {
         let dir = temp_dir("mru");

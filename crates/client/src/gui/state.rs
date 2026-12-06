@@ -201,6 +201,8 @@ impl HostPhase {
                 HostPhase::Off,
                 Some(Status::error(format!("{}（{why}）", s.host_unavailable))),
             ),
+            // 电源请求不改变被控端的阶段（提示由界面单独显示，见 app.rs）
+            HostEvent::PowerRequested { .. } => (self.clone(), None),
             // 只拒绝了这一次，仍在等待连接
             HostEvent::Refused(why) => (self.clone(), Some(Status::error(why.clone()))),
             HostEvent::SessionEnded(Ok(end)) => {

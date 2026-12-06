@@ -851,7 +851,9 @@ pub async fn run(
                     | Control::Ping { .. }
                     | Control::Pong { .. }
                     | Control::AuthStart { .. }
-                    | Control::AuthProof { .. },
+                    | Control::AuthProof { .. }
+                    | Control::PowerRequest { .. }
+                    | Control::PowerReply { .. },
                 ) => {}
             },
         }
@@ -1031,7 +1033,9 @@ pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, Ne
                     | Control::Reject { .. }
                     | Control::Pong { .. }
                     | Control::AuthStart { .. }
-                    | Control::AuthProof { .. },
+                    | Control::AuthProof { .. }
+                    | Control::PowerRequest { .. }
+                    | Control::PowerReply { .. },
                 ) => {}
             },
             _ = watch.tick() => {

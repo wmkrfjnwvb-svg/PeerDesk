@@ -703,6 +703,52 @@ pub struct Strings {
     pub terminal_in_use: &'static str,
     /// 关闭远程终端。
     pub terminal_turn_off: &'static str,
+    /// 电源菜单（观看窗口工具条）。
+    pub power_menu: &'static str,
+    /// 菜单项：重启对方电脑。
+    pub power_restart: &'static str,
+    /// 菜单项：关闭对方电脑。
+    pub power_shutdown: &'static str,
+    /// 对方版本太旧时菜单项的说明。
+    pub power_unsupported: &'static str,
+    /// 重启确认框的正文，{name} 是对方电脑名。
+    pub power_confirm_restart: &'static str,
+    /// 关机确认框的正文。
+    pub power_confirm_shutdown: &'static str,
+    /// 确认按钮：重启。
+    pub power_do_restart: &'static str,
+    /// 确认按钮：关机。
+    pub power_do_shutdown: &'static str,
+    /// 确认框的取消按钮。
+    pub power_cancel: &'static str,
+    /// 请求已发出，等对方回复。
+    pub power_asking: &'static str,
+    /// 重启后等对方回来，{elapsed} 是已等的时间。
+    pub power_waiting: &'static str,
+    /// 看不到对方在线状态时多说的一句。
+    pub power_waiting_blind: &'static str,
+    /// 对方重启后不会自己上线。
+    pub power_no_comeback: &'static str,
+    /// 关机完成的提示。
+    pub power_shut_down: &'static str,
+    /// 等了 5 分钟没等到。
+    pub power_gave_up: &'static str,
+    /// 对方拒绝，{why} 是原因。
+    pub power_refused: &'static str,
+    /// 对方做的时候失败了，{why} 是原因。
+    pub power_failed: &'static str,
+    /// 重连成功。
+    pub power_back: &'static str,
+    /// 关闭提示。
+    pub power_dismiss: &'static str,
+    /// 设置：允许对方远程重启、关机。
+    pub allow_power: &'static str,
+    /// 设置说明。
+    pub allow_power_hint: &'static str,
+    /// 被控端的提示，{who} 是对方设备的编号（前 8 位）。
+    pub power_notice_restart: &'static str,
+    /// 被控端的提示。
+    pub power_notice_shutdown: &'static str,
 }
 
 /// 中文。
@@ -1049,6 +1095,29 @@ pub const ZH: Strings = Strings {
     terminal_sessions: "这台电脑上有 {n} 个终端会话在运行（没人连着也不会结束）。",
     terminal_in_use: "对方正在用这台电脑的终端（命令以你的身份运行）",
     terminal_turn_off: "关闭远程终端",
+    power_menu: "电源",
+    power_restart: "重启对方电脑",
+    power_shutdown: "关闭对方电脑",
+    power_unsupported: "对方的 PeerDesk 版本不支持远程重启、关机，请先升级对方",
+    power_confirm_restart: "要重启“{name}”？\n对方没保存的工作会丢失：所有程序会被强制关闭。",
+    power_confirm_shutdown: "要关闭“{name}”？\n对方没保存的工作会丢失：所有程序会被强制关闭。关机后要有人在那台电脑上按电源键才能再开机。",
+    power_do_restart: "重启",
+    power_do_shutdown: "关机",
+    power_cancel: "取消",
+    power_asking: "正在向对方发出请求…",
+    power_waiting: "正在重启，等对方回来…（已等 {elapsed}）",
+    power_waiting_blind: "看不到对方的在线状态，每 10 秒试着连一次。",
+    power_no_comeback: "已重启。重启后要有人登录，PeerDesk 才会上线；到时请手动连接。",
+    power_shut_down: "已关机，要在那台电脑上按电源键开机。",
+    power_gave_up: "等了 5 分钟，对方还没有回来。可能卡在开机、要输入磁盘密码或没有网络，请到那台电脑旁看看。",
+    power_refused: "对方没有做：{why}",
+    power_failed: "没有成功：{why}",
+    power_back: "对方回来了，已重新连接。",
+    power_dismiss: "知道了",
+    allow_power: "允许对方远程重启、关机",
+    allow_power_hint: "默认打开：能完全控制这台电脑的人本来就能从开始菜单重启它。关掉后，对方的重启、关机请求会被拒绝并说明原因。只能看的连接始终不能重启、关机。",
+    power_notice_restart: "对方（{who}）正在重启这台电脑，几秒后开始。",
+    power_notice_shutdown: "对方（{who}）正在关闭这台电脑，几秒后开始。",
 };
 
 /// 英文。
@@ -1396,6 +1465,29 @@ pub const EN: Strings = Strings {
     terminal_sessions: "Terminal sessions running on this computer: {n} (they keep running when nobody is connected).",
     terminal_in_use: "Someone is using this computer's terminal (commands run as you)",
     terminal_turn_off: "Turn off remote terminal",
+    power_menu: "Power",
+    power_restart: "Restart remote computer",
+    power_shutdown: "Shut down remote computer",
+    power_unsupported: "The remote PeerDesk is too old to restart or shut down; update it first",
+    power_confirm_restart: "Restart “{name}”?\nUnsaved work on that computer will be lost: every program is closed by force.",
+    power_confirm_shutdown: "Shut down “{name}”?\nUnsaved work on that computer will be lost: every program is closed by force. Someone has to press its power button to turn it on again.",
+    power_do_restart: "Restart",
+    power_do_shutdown: "Shut down",
+    power_cancel: "Cancel",
+    power_asking: "Asking the remote computer…",
+    power_waiting: "Restarting, waiting for it to come back… ({elapsed} so far)",
+    power_waiting_blind: "Its online status is not visible, so we try to connect every 10 seconds.",
+    power_no_comeback: "Restarting. PeerDesk only comes online after someone logs in there; connect again by hand then.",
+    power_shut_down: "Shut down. Press the power button on that computer to turn it on.",
+    power_gave_up: "It has not come back after 5 minutes. It may be stuck booting, waiting for a disk password or offline; check it in person.",
+    power_refused: "Not done: {why}",
+    power_failed: "Failed: {why}",
+    power_back: "It is back; reconnected.",
+    power_dismiss: "OK",
+    allow_power: "Allow the other side to restart or shut down this computer",
+    allow_power_hint: "On by default: anyone with full control can already restart this computer from the Start menu. When off, restart and shutdown requests are refused with a reason. View-only connections can never restart or shut down.",
+    power_notice_restart: "The other side ({who}) is restarting this computer in a few seconds.",
+    power_notice_shutdown: "The other side ({who}) is shutting this computer down in a few seconds.",
 };
 
 #[cfg(test)]

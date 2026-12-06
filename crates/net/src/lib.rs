@@ -53,6 +53,7 @@ pub mod netcheck;
 pub mod node;
 #[cfg(feature = "portmap")]
 pub mod portmap;
+pub mod power;
 pub mod punch;
 pub mod reason;
 pub mod recorder;

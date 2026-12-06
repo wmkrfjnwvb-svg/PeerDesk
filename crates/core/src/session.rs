@@ -296,6 +296,8 @@ impl Session {
                 self.mark_closed(now, tracer);
                 Ok(Vec::new())
             }
+            // 电源消息只在自己的流上走（`StreamKind::Power`），不该出现在握手后的控制流里
+            Control::PowerRequest { .. } | Control::PowerReply { .. } => Err(self.unexpected(msg)),
         }
     }
 

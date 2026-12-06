@@ -264,6 +264,13 @@ pub enum HostEvent {
     SessionEnded(Result<String, NetError>),
     /// 连接握手失败。
     HandshakeFailed(NetError),
+    /// 对方要重启或关闭这台电脑，已经接受，几秒后执行：界面要让这台电脑前的人看到。
+    PowerRequested {
+        /// 重启还是关机。
+        action: peerdesk_core::proto::PowerAction,
+        /// 对方设备的简短标识。
+        peer: String,
+    },
     /// 不再接受连接。出错退出时带着原因。
     Stopped(Option<NetError>),
 }
@@ -625,6 +632,21 @@ impl Serving<'_> {
                 self.data_dir.join("received"),
             )
         };
+        // 远程重启、关机：执行器在这里（也只在这里）装上；开关是进程里共用的那一个，界面改了马上生效
+        opts.power = Some(super::power_host::setup(
+            super::power_host::shipped(),
+            super::power_host::switch(&self.data_dir),
+            super::power_host::comes_back(),
+            {
+                let ev = self.ev.clone();
+                Arc::new(move |action, who| {
+                    ev.send(HostEvent::PowerRequested {
+                        action,
+                        peer: who.to_owned(),
+                    });
+                })
+            },
+        ));
         // 终端：每次连接都放行，由“允许远程终端”开关（`TermHost::set_enabled`）实时把关——
         // 连接建立后才打开开关也能马上用，关掉时正在用的立刻断开（见 gui/terminal/host.rs）。
         opts.permissions.terminal = true;

@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use peerdesk_core::frame::Picture;
-use peerdesk_core::proto::{PeerOs, Purpose};
+use peerdesk_core::proto::{PeerOs, PowerAction, Purpose};
 
 use super::assistant::{os_label, Shortcut};
 use super::theme::{font, icon, icon_button, pill, space, ControlSize, Palette, Signal};
@@ -88,6 +88,20 @@ pub struct Viewer {
     display: DisplayLog,
     /// 连谁、密码：工具条上打开终端、文件时另连一条不要画面的连接用。
     origin: Option<super::launch::Origin>,
+    /// 重启、关机对方电脑的流程（见 `power.rs`）。
+    power: super::power::PowerFlow,
+    /// 后台发电源请求的任务交回来的消息。
+    power_rx: Option<std::sync::mpsc::Receiver<super::power::Msg>>,
+    /// 订阅看到的对方现在的状态（主窗口每帧更新，只在等对方回来时用）。
+    peer_state: super::power::Peer,
+    /// 等对方回来时：已经看到会话断开了（之后再连上才算“回来了”）。
+    power_dropped: bool,
+    /// 正在试连（等结论）。
+    power_attempt: bool,
+    /// 重新连接对方的办法（用原来的目标和保存的密码）；主窗口在发起连接时给。
+    reconnect: Option<Box<dyn Fn() -> ViewHandle>>,
+    /// 设备簿里这台设备的地址（查在线状态用）。
+    book_addr: Option<String>,
 }
 
 /// 界面这边显示远程画面的耗时，每 [`DISPLAY_LOG_EVERY`] 写一行日志，和解码线程那边的“解码 ms”、
@@ -195,6 +209,203 @@ impl Viewer {
             original: false,
             display: DisplayLog::new(Instant::now()),
             origin: None,
+            power: super::power::PowerFlow::new(),
+            power_rx: None,
+            peer_state: super::power::Peer::Unknown,
+            power_dropped: false,
+            power_attempt: false,
+            reconnect: None,
+            book_addr: None,
+        }
+    }
+
+    /// 告诉窗口怎么重新连接对方、它在设备簿里的地址（重启后自动连回用）。
+    pub fn set_reconnect(&mut self, again: Box<dyn Fn() -> ViewHandle>, book_addr: Option<String>) {
+        self.reconnect = Some(again);
+        self.book_addr = book_addr;
+    }
+
+    /// 是否在等对方重启后回来；主窗口据此给它在线状态。
+    #[must_use]
+    pub const fn power_waiting(&self) -> bool {
+        self.power.waiting()
+    }
+
+    /// 设备簿里的地址。
+    #[must_use]
+    pub fn book_addr(&self) -> Option<&str> {
+        self.book_addr.as_deref()
+    }
+
+    /// 订阅看到的对方状态。
+    pub fn set_peer_state(&mut self, state: super::power::Peer) {
+        self.peer_state = state;
+    }
+
+    /// 重启、关机流程每帧的推进：收后台消息、判断回来了没有、该试连就试连。
+    fn power_step(&mut self, ctx: &egui::Context, s: &'static Strings, live: bool) {
+        let now = super::home::unix_now();
+        if let Some(rx) = &self.power_rx {
+            for msg in rx.try_iter() {
+                match msg {
+                    super::power::Msg::Outcome(outcome) => self.power.on_outcome(outcome, now),
+                    super::power::Msg::Error(why) => self.power.on_request_error(why),
+                }
+            }
+        }
+        if self.power.waiting() {
+            if !live {
+                self.power_dropped = true;
+            } else if self.power_dropped {
+                // 断开之后又连上了：对方回来了（自己的重连或试连）
+                self.power_dropped = false;
+                self.power_attempt = false;
+                if self.power.on_connected() {
+                    self.clip_toast = Some((s.power_back.to_owned(), Instant::now()));
+                }
+            }
+            if self.power_attempt && self.phase.is_ended() {
+                self.power_attempt = false;
+                self.power.on_attempt_failed();
+            }
+            if self.power.tick(now, self.peer_state) == super::power::Step::Reconnect {
+                match &self.reconnect {
+                    Some(again) => {
+                        self.handle.stop();
+                        self.handle = again();
+                        self.phase = ViewPhase::Connecting;
+                        self.power_attempt = true;
+                    }
+                    None => self.power.on_attempt_failed(),
+                }
+            }
+            // 等待中每秒刷新一次（计时、试连）
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else {
+            self.power_dropped = false;
+            self.power_attempt = false;
+        }
+    }
+
+    /// 重启、关机的确认框和进度提示。
+    fn power_ui(&mut self, ctx: &egui::Context, s: &'static Strings, p: &Palette) {
+        if let Some(action) = self.power.confirming() {
+            let name = if self.peer_name.is_empty() {
+                self.title.trim_start_matches("PeerDesk — ").to_owned()
+            } else {
+                self.peer_name.clone()
+            };
+            let (body, go) = match action {
+                PowerAction::Restart => (s.power_confirm_restart, s.power_do_restart),
+                PowerAction::Shutdown => (s.power_confirm_shutdown, s.power_do_shutdown),
+            };
+            let mut choice = None;
+            egui::Window::new(
+                RichText::new(match action {
+                    PowerAction::Restart => s.power_restart,
+                    PowerAction::Shutdown => s.power_shutdown,
+                })
+                .strong(),
+            )
+            .id(egui::Id::new(("power-confirm", self.id)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_max_width(380.0);
+                ui.add(egui::Label::new(body.replace("{name}", &name)).wrap());
+                ui.add_space(space::S10);
+                ui.horizontal(|ui| {
+                    // 危险操作用红色按钮，“取消”在旁边；按钮写明做什么，不用“确定/取消”
+                    let danger = egui::Button::new(RichText::new(go).color(Color32::WHITE))
+                        .fill(p.danger_fill)
+                        .corner_radius(12);
+                    if ui.add(danger).clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button(s.power_cancel).clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+            // Esc 等于取消
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                choice = Some(false);
+            }
+            match choice {
+                Some(true) => self.send_power(ctx),
+                Some(false) => self.power.cancel(),
+                None => {}
+            }
+        }
+        let now = super::home::unix_now();
+        if let Some(banner) = self.power.banner(now, s) {
+            let colors = p.signal(banner.signal);
+            let mut dismiss = false;
+            egui::Area::new(egui::Id::new(("power-banner", self.id)))
+                .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -24.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, colors.solid))
+                        .corner_radius(14)
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_max_width(520.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if banner.busy {
+                                    ui.add(egui::Spinner::new().size(font::SUBTITLE).color(p.ink));
+                                }
+                                ui.label(RichText::new(&banner.text).color(p.ink));
+                                if banner.dismissible && ui.button(s.power_dismiss).clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                });
+            if dismiss {
+                self.power.dismiss();
+            }
+        }
+    }
+
+    /// 确认之后：在这条连接上向对方发电源请求（后台线程，结果从通道回来）。
+    fn send_power(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.power.confirm() else {
+            return;
+        };
+        let Some(link) = self.handle.files_link() else {
+            self.power
+                .on_request_error("和对方的连接已经断开".to_owned());
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.power_rx = Some(rx);
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("peerdesk-power".into())
+            .spawn(move || {
+                let outcome_tx = tx.clone();
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())
+                    .and_then(|rt| {
+                        rt.block_on(peerdesk_net::power::request(&link, action, |o| {
+                            let _ = outcome_tx.send(super::power::Msg::Outcome(o));
+                            ctx.request_repaint();
+                        }))
+                        .map_err(|e| e.to_string())
+                    });
+                if let Err(why) = result {
+                    let _ = tx.send(super::power::Msg::Error(why));
+                }
+                ctx.request_repaint();
+            });
+        if let Err(e) = spawned {
+            self.power.on_request_error(e.to_string());
         }
     }
 
@@ -348,6 +559,7 @@ impl Viewer {
         let p = Palette::of(ctx);
         let mut picture = None;
         let live = matches!(self.phase, ViewPhase::Connected { .. });
+        self.power_step(ctx, s, live);
         // 远程画面上的悬浮工具条（助手）：快捷键、声音、全屏、统计、断开。默认在顶部居中，
         // 按住空白处或左边的把手可以拖到任何位置；收起后是一个小图标，也能拖。
         // 位置自己记：按住左边的把手拖（egui 的可拖动区域会被按钮、文字盖住，拖不动）
@@ -488,6 +700,34 @@ impl Viewer {
                                 },
                             );
                         });
+                        // 电源：重启、关闭对方电脑（对方版本支持才能点；只在连着时）
+                        let power_ok = self
+                            .handle
+                            .files_link()
+                            .is_some_and(|l| l.peer_caps().has(peerdesk_core::proto::Caps::POWER));
+                        let idle = self.power.can_ask();
+                        let menu = ui.add_enabled_ui(live && power_ok && idle, |ui| {
+                            ui.menu_button(
+                                RichText::new(format!(
+                                    "{}  {}",
+                                    icon::ARROWS_CLOCKWISE,
+                                    s.power_menu
+                                )),
+                                |ui| {
+                                    if ui.button(s.power_restart).clicked() {
+                                        self.power.ask(PowerAction::Restart);
+                                        ui.close();
+                                    }
+                                    if ui.button(s.power_shutdown).clicked() {
+                                        self.power.ask(PowerAction::Shutdown);
+                                        ui.close();
+                                    }
+                                },
+                            );
+                        });
+                        if live && !power_ok {
+                            let _ = menu.response.on_hover_text(s.power_unsupported);
+                        }
                         // 声音：默认关
                         let sound = self.handle.sound();
                         let (glyph, tip) = if sound {
@@ -589,6 +829,8 @@ impl Viewer {
                     }
                 }
             });
+
+        self.power_ui(ctx, s, &p);
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(Color32::BLACK))

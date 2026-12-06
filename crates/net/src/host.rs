@@ -32,6 +32,7 @@ use crate::files::{receive_files, FileResult};
 use crate::host_record::{
     encoded_info, end_reason, frame_record, wall_now_us, HostJournal, Params as RecordParams,
 };
+use crate::power::PowerSetup;
 use crate::recorder::RecordSetup;
 use crate::stream::{
     control_reader, read_control, read_kind, write_control, write_file_msg, StreamKind,
@@ -164,6 +165,9 @@ pub struct HostOptions {
     pub policy: ContentPolicy,
     /// 会话记录（见 [`crate::recorder`]）：`None` 表示不记录。打不开时写日志说明原因，会话照常进行。
     pub record: Option<RecordSetup>,
+    /// 远程重启、关机（见 [`crate::power`]）：`None` 表示这个被控端做不了（命令行被控、测试），
+    /// 握手时不声明 `Caps::POWER`。默认 `None`：只有随发布的客户端启动被控端的代码才会放进真的执行器。
+    pub power: Option<PowerSetup>,
 }
 
 impl HostOptions {
@@ -185,6 +189,7 @@ impl HostOptions {
             pacing: peerdesk_core::pacer::enabled(),
             policy: ContentPolicy::OFFICE,
             record: None,
+            power: None,
         }
     }
 }
@@ -363,6 +368,12 @@ where
         EstimatorKind::parse(&name).map_err(NetError::Connect)?;
     }
     config.binding = link.channel_binding()?;
+    // 远程电源只在有执行器时才声明（没有执行器却声明了，控制端会显示一个永远被拒绝的按钮）
+    config.caps = if opts.power.is_some() {
+        config.caps.with(Caps::POWER)
+    } else {
+        Caps(config.caps.0 & !Caps::POWER.0)
+    };
     if opts.trusted.contains(link.peer_fingerprint()) {
         config.auth = Auth::Open;
     }
@@ -701,7 +712,7 @@ impl Accepted {
                         let mut clip_stopped = clip_stopped.clone();
                         file_tasks.push(tokio::spawn(async move {
                             match read_kind(&mut recv).await? {
-                                kind @ (StreamKind::File | StreamKind::Browse | StreamKind::Terminal) => {
+                                kind @ (StreamKind::File | StreamKind::Browse | StreamKind::Terminal | StreamKind::Power) => {
                                     serve_tool_stream(kind, send, recv, &tools).await
                                 }
                                 StreamKind::Clipboard => {
@@ -760,7 +771,9 @@ impl Accepted {
                         | Control::Reject { .. }
                         | Control::Pong { .. }
                         | Control::AuthStart { .. }
-                        | Control::AuthProof { .. },
+                        | Control::AuthProof { .. }
+                        | Control::PowerRequest { .. }
+                        | Control::PowerReply { .. },
                     ) => {}
                 },
                 // 编码线程交回一帧：切片发出。
@@ -1055,7 +1068,7 @@ impl Accepted {
     }
 }
 
-/// 文件、文件管理、终端这三种流的服务所需：都不依赖画面，画面会话和不要画面的会话共用。
+/// 文件、文件管理、终端、电源这几种流的服务所需：都不依赖画面，画面会话和不要画面的会话共用。
 struct ToolContext {
     /// 收到的文件放哪。
     root: PathBuf,
@@ -1068,13 +1081,17 @@ struct ToolContext {
     #[cfg(feature = "terminal")]
     device: String,
     caps: Caps,
+    /// 远程重启、关机的执行器和开关（没有就拒绝）。
+    power: Option<PowerSetup>,
+    /// 是否允许对方操作键鼠：重启、关机要求有这个权限。
+    input: bool,
+    /// 对端指纹的前 8 位（电源操作写日志用）。
+    peer: String,
 }
 
 impl ToolContext {
     fn new(opts: &HostOptions, link: &Link, caps: Caps) -> Self {
         // 没有终端功能的构建里这个参数没有用到
-        #[cfg(not(feature = "terminal"))]
-        let _ = link;
         Self {
             root: opts.recv_root.clone(),
             files: opts.permissions.files,
@@ -1083,11 +1100,17 @@ impl ToolContext {
             #[cfg(feature = "terminal")]
             device: crate::identity::to_hex(link.peer_fingerprint()),
             caps,
+            power: opts.power.clone(),
+            input: opts.permissions.input,
+            peer: crate::identity::to_hex(link.peer_fingerprint())
+                .get(..8)
+                .unwrap_or_default()
+                .to_owned(),
         }
     }
 }
 
-/// 服务一条文件、文件管理或终端的流（权限在这里检查）。
+/// 服务一条文件、文件管理、终端或电源的流（权限在这里检查）。
 async fn serve_tool_stream(
     kind: StreamKind,
     mut send: quinn::SendStream,
@@ -1122,6 +1145,19 @@ async fn serve_tool_stream(
         }
         #[cfg(not(feature = "terminal"))]
         StreamKind::Terminal => Err(NetError::Protocol("这个构建没有终端功能")),
+        // 远程重启、关机：权限、开关、等待、执行都在 `power::serve`
+        StreamKind::Power => {
+            crate::power::serve(
+                send,
+                recv,
+                tools.power.as_ref(),
+                tools.caps.has(Caps::POWER),
+                tools.input,
+                &tools.peer,
+            )
+            .await?;
+            Ok(Vec::new())
+        }
         StreamKind::Control
         | StreamKind::Signal
         | StreamKind::Crash
@@ -1216,14 +1252,16 @@ impl Accepted {
                                 | StreamKind::Crash
                                 | StreamKind::Clipboard
                                 | StreamKind::Audio
-                                | StreamKind::View => None,
+                                | StreamKind::View
+                                // 重启、关机要有键鼠权限，只在远程画面里提供（设备列表上直接重启以后再做）
+                                | StreamKind::Power => None,
                             };
                             match wanted {
                                 Some(need) if purpose.has(need) => {
                                     serve_tool_stream(kind, send, recv, &tools).await
                                 }
                                 Some(_) => Err(NetError::Protocol("这次会话没有要这项功能")),
-                                None => Err(NetError::Protocol("这次会话没有画面，不提供画面、声音、剪贴板")),
+                                None => Err(NetError::Protocol("这次会话没有画面，不提供画面、声音、剪贴板、重启和关机")),
                             }
                         }));
                     }
@@ -1243,7 +1281,9 @@ impl Accepted {
                         | Control::Reject { .. }
                         | Control::Pong { .. }
                         | Control::AuthStart { .. }
-                        | Control::AuthProof { .. },
+                        | Control::AuthProof { .. }
+                        | Control::PowerRequest { .. }
+                        | Control::PowerReply { .. },
                     ) => {}
                 },
                 () = &mut stop => break STOPPED_BY_HOST.to_owned(),

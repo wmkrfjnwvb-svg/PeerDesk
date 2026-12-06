@@ -31,12 +31,19 @@ pub const MAX_NAME_LEN: usize = 64;
 /// 把电脑名截到 [`MAX_NAME_LEN`] 字节以内，不切断字符。
 #[must_use]
 pub fn clip_name(name: &str) -> String {
-    let mut end = name.len().min(MAX_NAME_LEN);
-    while !name.is_char_boundary(end) {
+    clip(name, MAX_NAME_LEN)
+}
+
+/// 把 `text` 截到 `max` 字节以内，不切断字符。
+fn clip(text: &str, max: usize) -> String {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
         end = end.saturating_sub(1);
     }
-    name.get(..end).unwrap_or_default().to_owned()
+    text.get(..end).unwrap_or_default().to_owned()
 }
+/// 远程电源答复里原因的最长字节数（UTF-8）。更长的在字符边界截断。
+pub const MAX_POWER_REASON_LEN: usize = 240;
 /// 一条 Hello 最多携带的套件数。
 pub const MAX_SUITES: usize = 16;
 
@@ -279,6 +286,13 @@ impl Caps {
     /// 远程终端（见 `docs/research/T-terminal-design.md`）。用第 13 位（第 14 位已被 `FILE_CONFLICT` 占用）。
     pub const TERMINAL: Caps = Caps(1 << 13);
 
+    /// 被控端支持远程重启、关机（见 [`PowerAction`]）：控制端只在对方有这一位时才显示“重启对方电脑”“关闭对方电脑”，
+    /// 也只在有这一位时才开 `StreamKind::Power` 流。这一位只表示“这台电脑能做”，不表示“现在允许”：
+    /// 被控端的人关掉了“允许对方远程重启、关机”时，请求会收到带原因的拒绝（比藏起按钮诚实）。
+    /// 用第 12 位：第 4–15 位原本留给编码格式，一直没用过；13、14、15 已被终端、文件冲突、输入序号占用，
+    /// 16 起是功能位，24–26 是系统，27–31 在别的分支上已经占了。
+    pub const POWER: Caps = Caps(1 << 12);
+
     // 第 16 位起是功能能力位。老版本不发这些位，协商后的交集里也就没有，对应功能自动关闭。
     /// 剪贴板同步。
     pub const CLIPBOARD: Caps = Caps(1 << 16);
@@ -344,7 +358,8 @@ impl Caps {
             | Self::PROBE_TRAIN.0
             | Self::PROBE_ID.0
             | Self::INPUT_STAMP.0
-            | Self::TERMINAL.0,
+            | Self::TERMINAL.0
+            | Self::POWER.0,
     );
 
     /// 并集。
@@ -513,6 +528,56 @@ impl Default for Purpose {
     }
 }
 
+/// 控制端要求被控端做的电源操作（要求 [`Caps::POWER`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    /// 重启。
+    Restart,
+    /// 关机。
+    Shutdown,
+}
+
+impl PowerAction {
+    /// 线上编号。
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        match self {
+            PowerAction::Restart => 1,
+            PowerAction::Shutdown => 2,
+        }
+    }
+
+    /// 从线上编号还原。
+    pub const fn from_id(id: u8) -> Result<Self, Error> {
+        match id {
+            1 => Ok(PowerAction::Restart),
+            2 => Ok(PowerAction::Shutdown),
+            _ => Err(Error::InvalidArgument("未知的电源操作")),
+        }
+    }
+}
+
+/// 被控端对电源请求的答复（可以连发两条：先“接受”，等了几秒真去做时失败了再发“失败”）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PowerOutcome {
+    /// 接受：几秒后执行。`returns` 表示重启之后 PeerDesk 会自己上线（装了无人值守服务、开机就启动），
+    /// 控制端据此决定是等对方回来，还是告诉用户“重启后要有人登录”。关机时没有意义（填 `false`）。
+    Accepted {
+        /// 重启后 PeerDesk 是否会自己回来。
+        returns: bool,
+    },
+    /// 拒绝：没有执行，也不会执行。原因是给人看的一句话（权限、没打开开关、对方不支持）。
+    Refused {
+        /// 原因。
+        reason: String,
+    },
+    /// 已接受，但真去做时系统不让（没有权限、策略禁止、系统接口报错）。原因是给人看的一句话。
+    Failed {
+        /// 原因。
+        reason: String,
+    },
+}
+
 /// 控制消息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Control {
@@ -571,6 +636,16 @@ pub enum Control {
         /// HMAC-SHA256 确认码。
         proof: [u8; 32],
     },
+    /// 控制端要求重启或关闭被控端的电脑。只在 `StreamKind::Power` 流上发，且对方有 [`Caps::POWER`]。
+    PowerRequest {
+        /// 要做什么。
+        action: PowerAction,
+    },
+    /// 被控端对 [`Control::PowerRequest`] 的答复。
+    PowerReply {
+        /// 答复。
+        outcome: PowerOutcome,
+    },
 }
 
 impl Control {
@@ -586,6 +661,8 @@ impl Control {
             Control::Bye => "Bye",
             Control::AuthStart { .. } => "AuthStart",
             Control::AuthProof { .. } => "AuthProof",
+            Control::PowerRequest { .. } => "PowerRequest",
+            Control::PowerReply { .. } => "PowerReply",
         }
     }
 
@@ -660,6 +737,25 @@ impl Control {
             }
             Control::AuthProof { proof } => {
                 w.u8(8).bytes(proof);
+            }
+            Control::PowerRequest { action } => {
+                w.u8(9).u8(action.id());
+            }
+            Control::PowerReply { outcome } => {
+                w.u8(10);
+                match outcome {
+                    PowerOutcome::Accepted { returns } => {
+                        w.u8(1).u8(u8::from(*returns));
+                    }
+                    PowerOutcome::Refused { reason } => {
+                        w.u8(2)
+                            .string(&clip(reason, MAX_POWER_REASON_LEN), MAX_POWER_REASON_LEN)?;
+                    }
+                    PowerOutcome::Failed { reason } => {
+                        w.u8(3)
+                            .string(&clip(reason, MAX_POWER_REASON_LEN), MAX_POWER_REASON_LEN)?;
+                    }
+                }
             }
         }
         Ok(w.into_vec())
@@ -737,6 +833,23 @@ impl Control {
                 proof.copy_from_slice(r.take(32)?);
                 Control::AuthProof { proof }
             }
+            9 => Control::PowerRequest {
+                action: PowerAction::from_id(r.u8()?)?,
+            },
+            10 => Control::PowerReply {
+                outcome: match r.u8()? {
+                    1 => PowerOutcome::Accepted {
+                        returns: r.u8()? != 0,
+                    },
+                    2 => PowerOutcome::Refused {
+                        reason: r.string(MAX_POWER_REASON_LEN)?,
+                    },
+                    3 => PowerOutcome::Failed {
+                        reason: r.string(MAX_POWER_REASON_LEN)?,
+                    },
+                    _ => return Err(Error::InvalidArgument("未知的电源答复")),
+                },
+            },
             other => return Err(Error::UnknownMessage(other)),
         };
         // 握手消息可以带扩展字段：老版本读到自己认识的部分就够了，后面的忽略。
@@ -759,6 +872,7 @@ mod tests {
             ("AV1", Caps::AV1),
             ("YUV444", Caps::YUV444),
             ("TERMINAL", Caps::TERMINAL),
+            ("POWER", Caps::POWER),
             ("FILE_CONFLICT", Caps::FILE_CONFLICT),
             ("INPUT_STAMP", Caps::INPUT_STAMP),
             ("CLIPBOARD", Caps::CLIPBOARD),
@@ -879,6 +993,28 @@ mod tests {
             Control::AuthStart { msg: vec![7; 33] },
             Control::AuthStart { msg: vec![] },
             Control::AuthProof { proof: [9; 32] },
+            Control::PowerRequest {
+                action: PowerAction::Restart,
+            },
+            Control::PowerRequest {
+                action: PowerAction::Shutdown,
+            },
+            Control::PowerReply {
+                outcome: PowerOutcome::Accepted { returns: true },
+            },
+            Control::PowerReply {
+                outcome: PowerOutcome::Accepted { returns: false },
+            },
+            Control::PowerReply {
+                outcome: PowerOutcome::Refused {
+                    reason: "对方没有打开“允许远程重启、关机”".into(),
+                },
+            },
+            Control::PowerReply {
+                outcome: PowerOutcome::Failed {
+                    reason: "Access denied".into(),
+                },
+            },
         ]
     }
 
@@ -902,7 +1038,13 @@ mod tests {
                 "Bye",
                 "AuthStart",
                 "AuthStart",
-                "AuthProof"
+                "AuthProof",
+                "PowerRequest",
+                "PowerRequest",
+                "PowerReply",
+                "PowerReply",
+                "PowerReply",
+                "PowerReply"
             ]
         );
         assert!(matches!(
@@ -921,6 +1063,49 @@ mod tests {
             Control::decode(&[8, 1, 2]),
             Err(Error::Truncated { .. })
         ));
+    }
+
+    #[test]
+    fn power_messages_reject_bad_values_and_clip_long_reasons() {
+        // 未知的操作、未知的答复种类、字符串截断
+        assert!(matches!(
+            Control::decode(&[9, 0]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            Control::decode(&[9, 3]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            Control::decode(&[10, 9]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            Control::decode(&[10, 1]),
+            Err(Error::Truncated { .. })
+        ));
+        assert!(matches!(
+            Control::decode(&[9, 1, 0]),
+            Err(Error::TrailingBytes(1))
+        ));
+        // 原因太长：在字符边界截断，不报错、不切坏字符
+        let long = "原因".repeat(100);
+        let wire = Control::PowerReply {
+            outcome: PowerOutcome::Failed { reason: long },
+        };
+        let back = Control::decode(&wire.encode().unwrap()).unwrap();
+        let Control::PowerReply {
+            outcome: PowerOutcome::Failed { reason },
+        } = back
+        else {
+            panic!("不是 Failed");
+        };
+        assert_eq!(reason.len(), MAX_POWER_REASON_LEN);
+        assert!(reason.starts_with("原因原因"));
+        // 编号一一对应
+        for action in [PowerAction::Restart, PowerAction::Shutdown] {
+            assert_eq!(PowerAction::from_id(action.id()).unwrap(), action);
+        }
     }
 
     #[test]
