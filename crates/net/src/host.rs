@@ -1217,6 +1217,8 @@ impl Accepted {
         let mut receiver = InputReceiver::new();
         let (mut input_denied, mut bad_datagrams) = (0u64, 0u64);
         let mut file_tasks: Vec<JoinHandle<Result<Vec<FileResult>, NetError>>> = Vec::new();
+        // F4 的测量：这条连接上的往返和排队估计，每秒一行日志（docs/research/F4-flow-control.md）
+        let watcher = tokio::spawn(crate::flow::watch(Arc::clone(&link), purpose_text(purpose)));
         let end = loop {
             tokio::select! {
                 biased;
@@ -1289,6 +1291,7 @@ impl Accepted {
                 () = &mut stop => break STOPPED_BY_HOST.to_owned(),
             }
         };
+        watcher.abort();
         let end = if link.peer_quit() {
             crate::node::END_PEER_QUIT.to_owned()
         } else {

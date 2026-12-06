@@ -9,6 +9,8 @@
 模型（每个方向各一条）：速率 R 的链路，前面一个先进先出的队列，上限按排队时间算（超了就丢，和路由器的
 尾丢弃一样），后面是固定的传播时延 d（往返的一半）。包长按 IP 包算（UDP 载荷 + 28 字节）。
   包在 t 到达：排队 q = max(0, busy - t)；q 超过上限就丢；否则 busy = t + q + 包长×8/R，送达时刻 = busy + d。
+随机丢包（--loss-pct，模拟 Wi-Fi 这类最后一跳的干扰）：包照常占用瓶颈，出了瓶颈按概率丢掉，和排队无关；
+随机数有固定种子（--seed），同样的参数每次丢的是同样序号的包。
 画面、终端、文件三条连接各从自己的前端端口进来（像 NAT 一样，每个控制端地址对应一个连被控端的端口），
 共用同一个瓶颈队列。
 
@@ -24,6 +26,7 @@
 import argparse
 import collections
 import json
+import random
 import select
 import signal
 import socket
@@ -52,16 +55,19 @@ class Flow:
         self.bytes = collections.defaultdict(int)
         self.pkts = collections.defaultdict(int)
         self.drops = collections.defaultdict(int)
+        # 出了瓶颈被随机丢掉的包（占了瓶颈，但没送到）
+        self.lost = collections.defaultdict(int)
         # 格子 → {排队毫秒: 包数}
         self.queue = collections.defaultdict(collections.Counter)
 
     def dump(self):
-        cells = sorted(set(self.bytes) | set(self.drops) | set(self.queue))
+        cells = sorted(set(self.bytes) | set(self.drops) | set(self.queue) | set(self.lost))
         return {
             "bins": cells,
             "bytes": [self.bytes.get(c, 0) for c in cells],
             "pkts": [self.pkts.get(c, 0) for c in cells],
             "drops": [self.drops.get(c, 0) for c in cells],
+            "lost": [self.lost.get(c, 0) for c in cells],
             "queue_ms": [sorted(self.queue.get(c, {}).items()) for c in cells],
         }
 
@@ -69,8 +75,10 @@ class Flow:
 class Link:
     """一个方向的瓶颈。"""
 
-    def __init__(self, rate_bps, delay_s, limit_s, t0):
+    def __init__(self, rate_bps, delay_s, limit_s, t0, loss, seed):
         self.rate = rate_bps
+        self.loss = loss
+        self.rng = random.Random(seed)
         self.delay = delay_s
         self.limit = limit_s
         self.t0 = t0
@@ -92,6 +100,10 @@ class Link:
             return
         flow.queue[cell][int(queued * 1000)] += 1
         self.busy = now + queued + size * 8 / self.rate
+        if self.loss and self.rng.random() < self.loss:
+            # 占了瓶颈，出来以后丢了：按离开瓶颈的时刻记
+            flow.lost[self.cell(self.busy)] += 1
+            return
         self.fifo.append((self.busy + self.delay, sock, dest, data, name))
 
     def due(self):
@@ -139,6 +151,9 @@ def main():
     ap.add_argument("--up-rate-mbps", type=float, default=0, help="控制端 → 被控端方向的速率（默认同上）")
     ap.add_argument("--rtt-ms", type=float, required=True, help="基础往返时间（两个方向各一半）")
     ap.add_argument("--buffer-ms", type=float, default=200, help="瓶颈队列上限（按排队时间算）")
+    ap.add_argument("--loss-pct", type=float, default=0, help="被控端 → 控制端方向出了瓶颈的随机丢包（百分比）")
+    ap.add_argument("--up-loss-pct", type=float, default=None, help="控制端 → 被控端方向的随机丢包（默认同上）")
+    ap.add_argument("--seed", type=int, default=1, help="随机丢包的种子")
     ap.add_argument("--ready", required=True, help="开始监听后把各前端端口写到这个文件（JSON）")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -148,8 +163,10 @@ def main():
     t0 = time.monotonic()
     wall0 = time.time()
     delay = args.rtt_ms / 2000
-    down = Link(args.rate_mbps * 1e6, delay, args.buffer_ms / 1000, t0)
-    up = Link((args.up_rate_mbps or args.rate_mbps) * 1e6, delay, args.buffer_ms / 1000, t0)
+    up_loss = args.loss_pct if args.up_loss_pct is None else args.up_loss_pct
+    down = Link(args.rate_mbps * 1e6, delay, args.buffer_ms / 1000, t0, args.loss_pct / 100, args.seed)
+    up = Link((args.up_rate_mbps or args.rate_mbps) * 1e6, delay, args.buffer_ms / 1000, t0, up_loss / 100,
+              args.seed + 1)
 
     ep = select.epoll()
     fronts = {}  # fd → (名字, 套接字)
@@ -227,6 +244,8 @@ def main():
         "up_rate_mbps": args.up_rate_mbps or args.rate_mbps,
         "rtt_ms": args.rtt_ms,
         "buffer_ms": args.buffer_ms,
+        "loss_pct": args.loss_pct,
+        "up_loss_pct": up_loss,
         "ports": ports,
         "down": {n: f.dump() for n, f in down.flows.items()},
         "up": {n: f.dump() for n, f in up.flows.items()},

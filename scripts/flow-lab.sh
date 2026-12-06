@@ -4,7 +4,7 @@
 # 真实二进制：一个被控端（--terminal，采集 Xvfb 里的真实屏幕、注入真实键鼠），同一个控制端身份开三条连接：
 #   画面  peerdesk connect --type-every 100   每 100 ms 往 xterm 里打一个字母，量“操作到画面”和卡顿
 #   终端  peerdesk connect --terminal-echo 200 每 200 ms 在远程终端里打一个字母，量回显
-#   文件  peerdesk connect --get <大文件>      下载，每秒报告进度
+#   文件  peerdesk connect --get <大文件>      下载，每秒报告进度；--put 上传（同一条文件连接上可以同时上传、下载）
 # 三条连接各从瓶颈链路（scripts/flow-link.py）的一个前端端口进去，共用一个先进先出的瓶颈队列。
 # 为什么不用 tc：这台开发机的内核没有 netem 和 fq（加不了延迟），而且要量每个包在瓶颈里排了多久，
 # 见 flow-link.py 的说明。整个实验在自己的网络命名空间里跑（干净的回环，不和别的会话抢端口）。
@@ -23,9 +23,14 @@
 #   file        只有文件 0–15                       验收 2：吞吐、排队
 #   term+file   文件 0–13，终端 2–12                验收 3：传文件时打字
 #   switch      文件 0–30，画面 10–20               验收 4：中途开、关画面后多久让出、还回
+#   up          只上传 0–15                         控制端限上传（第 3 步）：上行的吞吐、排队
+#   up+down     同一条文件连接同时上传、下载 0–15   用往返做延迟控制时两个方向会互相让，量出来
+#   pic+up      上传 0–18，画面 2–17                输入走上行：上传排满上行时操作到画面变慢多少
+# 默认只跑前 6 个（第 1 步的基线）；上传的 3 个用 CASES 指定。
 #
 # 用法：sudo scripts/flow-lab.sh [peerdesk 二进制，默认 target/release/peerdesk]
-#   NETS="10:20 50:50 200:100"   速率 Mbps:往返 ms（默认 10/50/200 × 20/50/100 共 9 种）
+#   NETS="10:20 50:50 200:100"   速率 Mbps:往返 ms[:上行 Mbps[:随机丢包 %]]（默认 10/50/200 × 20/50/100 共 9 种）
+#                                例如 50:50:10 上行只有 10 Mbps；50:50::2 两个方向出了瓶颈各随机丢 2%（Wi-Fi 那种）
 #   CASES="pic file"             只跑这些场景
 #   REPEAT=3                     每种跑几次（看噪声）
 #   BUF_MS=200                   瓶颈队列上限（按排队时间算）
@@ -64,7 +69,7 @@ ip link set lo up
 rm -rf "$OUT" && mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 SHM=/dev/shm/pdflow-$$
-mkdir -p "$SHM/dl"
+mkdir -p "$SHM/dl" "$SHM/up"
 pids=()
 cleanup() {
   for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
@@ -102,9 +107,9 @@ controller() {
   waits+=($!)
 }
 
-run_case() { # 速率 往返 场景 第几次
-  local rate=$1 rtt=$2 case=$3 rep=$4
-  W="$OUT/${rate}M-${rtt}ms/$case-$rep"
+run_case() { # 速率 往返 上行速率 随机丢包 场景 第几次
+  local rate=$1 rtt=$2 up=$3 loss=$4 case=$5 rep=$6
+  W="$OUT/${rate}M-${rtt}ms${up:+-up${up}M}${loss:+-loss${loss}}/$case-$rep"
   mkdir -p "$W"
   PEERDESK_DATA_DIR="$W/host" DISPLAY=$DISPLAY_NUM nice -n -10 "$BIN" host --listen 127.0.0.1:0 \
     --data-dir "$W/host" --open --terminal --source screen >"$W/host.log" 2>&1 &
@@ -116,7 +121,8 @@ run_case() { # 速率 往返 场景 第几次
   pin=$(sed -n 's/^指纹 //p' "$W/host.log")
   if [ -z "$addr" ]; then echo "被控端没有启动（$W）："; tail -5 "$W/host.log"; kill $host 2>/dev/null || true; return; fi
   chrt -f 10 python3 -I scripts/flow-link.py --to "$addr" --front pic --front term --front file \
-    --rate-mbps "$rate" --rtt-ms "$rtt" --buffer-ms "$BUF_MS" --ready "$W/ports.json" --out "$W/link.json" &
+    --rate-mbps "$rate" --up-rate-mbps "${up:-0}" --loss-pct "${loss:-0}" --seed "$rep" \
+    --rtt-ms "$rtt" --buffer-ms "$BUF_MS" --ready "$W/ports.json" --out "$W/link.json" &
   local link=$!
   pids+=($link)
   for _ in $(seq 40); do [ -s "$W/ports.json" ] && break; sleep 0.1; done
@@ -127,7 +133,8 @@ run_case() { # 速率 往返 场景 第几次
   local load
   load=$(cut -d' ' -f1 /proc/loadavg)
   waits=()
-  local big="$SHM/big.bin" dl="$SHM/dl/$$-$RANDOM"
+  local big="$SHM/big.bin" dl="$SHM/dl/$$-$RANDOM" upto="$SHM/up/$$-$RANDOM"
+  mkdir -p "$upto"
   case $case in
     term) controller term 0 --terminal-echo 200 --seconds 10 ;;
     pic) controller pic 0 --type-every 100 --seconds 15 ;;
@@ -141,6 +148,11 @@ run_case() { # 速率 往返 场景 第几次
     switch)
       controller file 0 --get "$big" --into "$dl" --seconds 30
       controller pic 10 --type-every 100 --seconds 10 ;;
+    up) controller file 0 --put "$big" --put-to "$upto" --seconds 15 ;;
+    up+down) controller file 0 --get "$big" --into "$dl" --put "$big" --put-to "$upto" --seconds 15 ;;
+    pic+up)
+      controller file 0 --put "$big" --put-to "$upto" --seconds 18
+      controller pic 2 --type-every 100 --seconds 15 ;;
     *) echo "未知场景 $case"; return ;;
   esac
   for w in "${waits[@]}"; do wait "$w" 2>/dev/null || true; done
@@ -148,20 +160,20 @@ run_case() { # 速率 往返 场景 第几次
   wait $link 2>/dev/null || true
   kill $host 2>/dev/null || true
   wait $host 2>/dev/null || true
-  rm -rf "$dl"
+  rm -rf "$dl" "$upto"
   local codes=""
   for who in pic term file; do
     [ -f "$W/$who.code" ] && codes="$codes\"$who\": $(cat "$W/$who.code"),"
   done
-  printf '{"rate": "%s", "rtt": "%s", "case": "%s", "rep": %s, "buffer_ms": %s, "load": %s, "exit": {%s}}\n' \
-    "$rate" "$rtt" "$case" "$rep" "$BUF_MS" "$load" "${codes%,}" >"$W/meta.json"
+  printf '{"rate": "%s", "rtt": "%s", "up": "%s", "loss": "%s", "case": "%s", "rep": %s, "buffer_ms": %s, "load": %s, "exit": {%s}}\n' \
+    "$rate" "$rtt" "${up:-$rate}" "${loss:-0}" "$case" "$rep" "$BUF_MS" "$load" "${codes%,}" >"$W/meta.json"
   python3 -I scripts/flow-summary.py run "$W" | tee -a "$OUT/rows.jsonl"
 }
 
 for spec in $NETS; do
-  IFS=: read -r rate rtt <<<"$spec"
+  IFS=: read -r rate rtt up loss <<<"$spec"
   for rep in $(seq "$REPEAT"); do
-    for c in $CASES; do run_case "$rate" "$rtt" "$c" "$rep"; done
+    for c in $CASES; do run_case "$rate" "$rtt" "${up:-}" "${loss:-}" "$c" "$rep"; done
   done
 done
 python3 -I scripts/flow-summary.py table "$OUT/rows.jsonl" | tee "$OUT/summary.md"

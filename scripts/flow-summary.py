@@ -12,9 +12,17 @@
   见 peerdesk_core::reaction）的中位、p95、最大；超过 200 ms 的算一次卡顿（和 e2e 的 FREEZE_US 一样：
   画面变了到显示出来等了多久），没等到画面的另算。最长停顿是控制端两次显示新画面之间最长隔了多久。
 - 终端回显：`--terminal-echo` 每 200 ms 打一个字母，收到回显的中位、p95、最大。
+- 上传（up、up+down、pic+up）：控制端 `--put` 的“上传进度”行算应用层吞吐，占上行速率的比例；上行的排队、丢包同上。
+- 随机丢包：瓶颈出来以后按概率丢掉的包（flow-link.py --loss-pct），和排满了丢的分开数。
+- 往返测量（被控端日志里每秒一行“流控测量（文件|终端）”）：和瓶颈里真实的排队逐秒对比。
+  基准偏差 = 量到的基准 − 设定的往返；原始抖动 = 一秒里“往返 − 基准”的 p95 − 中位；
+  估计误差 = 一秒里排队估计的中位 − 真实排队的中位（两个方向各自的中位相加），给各秒的中位和绝对值的 p95；
+  前 2 秒（排队从无到有）不算。
 - 再分配：画面连接第一个包到最后一个包是“画面开着”。文件的速率按 500 ms 滑动平均；开画面后多久降到 0.25 C 以下、
   关画面后多久回到 0.85 C 以上（毫秒）；`null` 表示这次运行里没做到。
 """
+import datetime
+import glob
 import json
 import math
 import os
@@ -74,6 +82,8 @@ class Series:
         d = d or {"bins": [], "bytes": [], "pkts": [], "drops": [], "queue_ms": []}
         self.bytes = dict(zip(d["bins"], d["bytes"]))
         self.drops = dict(zip(d["bins"], d["drops"]))
+        # 随机丢包是后来加的，旧的结果里没有
+        self.lost = dict(zip(d["bins"], d.get("lost", [0] * len(d["bins"]))))
         self.queue = {b: q for b, q in zip(d["bins"], d["queue_ms"])}
         active = [b for b, n in zip(d["bins"], d["pkts"]) if n] + [b for b, q in self.queue.items() if q]
         self.first = min(active) if active else None
@@ -95,6 +105,64 @@ class Series:
     def drop_count(self, a, b):
         return sum(self.drops.get(i, 0) for i in range(a, b))
 
+    def lost_count(self, a, b):
+        return sum(self.lost.get(i, 0) for i in range(a, b))
+
+
+PROBE = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)Z .*流控测量（(.+?)）：往返样本 (\d+) 个，基准 ([\d.]+) ms；"
+    r"往返−基准 中位 ([\d.]+) p95 ([\d.]+) 最大 ([\d.]+) ms；排队估计 中位 ([\d.]+) p95 ([\d.]+) 最大 ([\d.]+) ms"
+)
+
+
+def probe_lines(path):
+    """被控端日志里的“流控测量”行：[(墙上时间秒, 哪条连接, 字段…)]。"""
+    out = []
+    for log in sorted(glob.glob(os.path.join(path, "host", "logs", "*.log"))):
+        for line in read(log).splitlines():
+            m = PROBE.match(line)
+            if not m:
+                continue
+            at = datetime.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S.%f")
+            wall = at.replace(tzinfo=datetime.timezone.utc).timestamp()
+            n, base, r50, r95, rmax, e50, e95, emax = (float(x) for x in m.groups()[2:])
+            out.append((wall, m.group(2), {"n": n, "base": base, "r50": r50, "r95": r95, "e50": e50, "e95": e95}))
+    return out
+
+
+def probe_summary(path, link, down, up):
+    """往返测量和真实排队的逐秒对比（见文件开头的定义）。"""
+    name_of = {"文件": "file", "终端": "term"}
+    result = {}
+    for what in name_of:
+        # 前 2 秒是排队从无到有（每秒的中位对不上，是过渡不是噪声），不算
+        secs = [(w, d) for w, wh, d in probe_lines(path) if wh == what and d["n"] > 0][2:]
+        flow = name_of[what]
+        errs, spreads, bases = [], [], []
+        for wall, d in secs:
+            end = int((wall - link["wall0"]) / BIN)
+            a = end - int(1 / BIN)
+            # 往返里有两个方向的排队：各自的中位相加（没有包的方向算 0）
+            d50 = percentile(down[flow].queue_hist(a, end), 50)
+            u50 = percentile(up[flow].queue_hist(a, end), 50)
+            if d50 is None and u50 is None:
+                continue
+            t50 = (d50 or 0) + (u50 or 0)
+            errs.append(d["e50"] - t50)
+            spreads.append(d["r95"] - d["r50"])
+            bases.append(d["base"])
+        if not errs:
+            continue
+        abs_errs = sorted(abs(e) for e in errs)
+        result[what] = {
+            "secs": len(errs),
+            "base_bias_ms": round(statistics.median(bases) - link["rtt_ms"], 1),
+            "raw_spread_ms": round(statistics.median(spreads), 1),
+            "est_err_p50_ms": round(statistics.median(errs), 1),
+            "est_err_abs_p95_ms": round(abs_errs[max(0, math.ceil(len(abs_errs) * 0.95) - 1)], 1),
+        }
+    return result
+
 
 def merge(*hists):
     h = {}
@@ -104,11 +172,11 @@ def merge(*hists):
     return list(h.items())
 
 
-def goodput(file_log, start_s, end_s):
-    """`--get` 的进度行（毫秒、字节）在 [start_s, end_s] 里的应用层速率（比特每秒）。"""
+def goodput(file_log, start_s, end_s, head="进度"):
+    """`--get` 的“进度”行（`--put` 的是“上传进度”；毫秒、字节）在 [start_s, end_s] 里的应用层速率（比特每秒）。"""
     pts = []
     for line in file_log.splitlines():
-        if line.startswith("进度"):
+        if line.startswith(head):
             v = nums(line)
             pts.append((v[0] / 1000, v[1]))
     pts = [p for p in pts if start_s <= p[0] <= end_s]
@@ -134,7 +202,9 @@ def run(path):
         return row
     link = json.loads(link_text)
     c = link["rate_mbps"] * 1e6
+    c_up = link.get("up_rate_mbps", link["rate_mbps"]) * 1e6
     down = {n: Series(link["down"].get(n)) for n in ("pic", "term", "file")}
+    up = {n: Series(link["up"].get(n)) for n in ("pic", "term", "file")}
     case = meta.get("case")
 
     # 链路本身可信吗：本程序晚到的 p99、各端口接收缓冲溢出
@@ -145,7 +215,7 @@ def run(path):
     f = down["file"]
     p = down["pic"]
     file_log = read(os.path.join(path, "file.log"))
-    if f.first is not None:
+    if case in DOWNLOADS and f.first is not None:
         # 文件的稳态：开始 3 秒后；画面打开时只算画面打开前
         a = f.first + 30
         b = f.last
@@ -161,6 +231,19 @@ def run(path):
             row["queue_p95_ms"] = percentile(q, 95)
             row["queue_p50_ms"] = percentile(q, 50)
             row["drops_down"] = sum(down[n].drop_count(a, b) for n in down)
+            row["lost_down"] = sum(down[n].lost_count(a, b) for n in down)
+    fu = up["file"]
+    if case in UPLOADS and fu.first is not None:
+        # 上传的稳态，算法同上（上行速率 c_up）
+        a, b = fu.first + 30, fu.last
+        if b > a:
+            row["up_util"] = round(fu.rate_bps(a, b) / c_up, 3)
+            gp = goodput(file_log, (a + 20 - fu.first) * BIN, (b - fu.first) * BIN, head="上传进度")
+            row["up_goodput"] = round(gp / c_up, 3) if gp else None
+            q = merge(*(up[n].queue_hist(a, b) for n in up))
+            row["up_queue_p95_ms"] = percentile(q, 95)
+            row["drops_up"] = sum(up[n].drop_count(a, b) for n in up)
+            row["lost_up"] = sum(up[n].lost_count(a, b) for n in up)
     if p.first is not None:
         # 画面开着的时段（第一秒是握手和第一个关键帧，不算）
         a, b = p.first + 10, p.last
@@ -169,7 +252,7 @@ def run(path):
             # 画面的峰值（100 ms 一格里最多的一格）：桌面大部分时间静止、突然爆发，峰值和均值差很多
             row["pic_peak_mbps"] = round(max(p.rate_bps(i, i + 1) for i in range(a, b)) / 1e6, 1)
             row["pic_queue_p95_ms"] = percentile(p.queue_hist(a, b), 95)
-            if f.first is not None and case != "switch":
+            if f.first is not None and case in DOWNLOADS and case != "switch":
                 fb = min(b, f.last)
                 if fb > a:
                     row["file_util_with_pic"] = round(f.rate_bps(a, fb) / c, 3)
@@ -182,6 +265,10 @@ def run(path):
         row["realloc_open_ms"] = round((opened + 1 - on) * BIN * 1000) if opened is not None else "没做到"
         row["realloc_close_ms"] = round((closed + 1 - off) * BIN * 1000) if closed is not None else "没做到"
 
+    probe = probe_summary(path, link, down, up)
+    if probe:
+        row["probe"] = probe
+
     pic = read(os.path.join(path, "pic.log"))
     if pic:
         row["input"] = spread(line_of(pic, "操作到画面"))
@@ -193,6 +280,11 @@ def run(path):
     if errors:
         row["errors"] = errors
     return row
+
+
+# 文件连接往哪个方向传
+DOWNLOADS = {"file", "pic+file", "term+file", "switch", "up+down"}
+UPLOADS = {"up", "up+down", "pic+up"}
 
 
 def mean_sd(values):
@@ -209,6 +301,10 @@ COLUMNS = [
     ("线上/C", lambda r: r.get("file_util")),
     ("排队p95", lambda r: r.get("queue_p95_ms")),
     ("丢包", lambda r: r.get("drops_down")),
+    ("随机丢", lambda r: r.get("lost_down")),
+    ("上传/C上行", lambda r: r.get("up_goodput")),
+    ("上行排队p95", lambda r: r.get("up_queue_p95_ms")),
+    ("上行丢包", lambda r: r.get("drops_up")),
     ("开画面时文件/C", lambda r: r.get("file_util_with_pic")),
     ("画面Mbps", lambda r: r.get("pic_mbps")),
     ("画面峰值Mbps", lambda r: r.get("pic_peak_mbps")),
@@ -234,10 +330,16 @@ def table(path):
     rows = [r for r in rows if "rate" in r]
     groups = {}
     for r in rows:
-        groups.setdefault((r["rate"], r["rtt"], r["case"]), []).append(r)
+        # 上行速率、随机丢包是后来加的：旧的结果按对称、不丢包算
+        key = (r["rate"], r["rtt"], r.get("up", r["rate"]), r.get("loss", "0"), r["case"])
+        groups.setdefault(key, []).append(r)
     out = ["| 网络 | 场景 | 次数 | " + " | ".join(c for c, _ in COLUMNS) + " | 出错 |",
            "|" + "---|" * (len(COLUMNS) + 4)]
-    for (rate, rtt, case), rs in sorted(groups.items(), key=lambda kv: (float(kv[0][0]), float(kv[0][1]), kv[0][2])):
+    def order(kv):
+        rate, rtt, up_rate, loss, case = kv[0]
+        return (float(rate), float(rtt), float(up_rate), float(loss), case)
+
+    for (rate, rtt, up_rate, loss, case), rs in sorted(groups.items(), key=order):
         cells = []
         for _, get in COLUMNS:
             vals = [get(r) for r in rs]
@@ -248,7 +350,12 @@ def table(path):
                 cell = f"{cell}（{failed}/{len(rs)} 次没做到）" if cell else f"没做到（{failed}/{len(rs)}）"
             cells.append(cell)
         errs = sum(1 for r in rs if r.get("errors"))
-        out.append(f"| {rate}M/{rtt}ms | {case} | {len(rs)} | " + " | ".join(cells) + f" | {errs or ''} |")
+        net = f"{rate}M/{rtt}ms"
+        if up_rate != rate:
+            net += f" 上行{up_rate}M"
+        if float(loss):
+            net += f" 丢{loss}%"
+        out.append(f"| {net} | {case} | {len(rs)} | " + " | ".join(cells) + f" | {errs or ''} |")
     print("\n".join(out))
 
 

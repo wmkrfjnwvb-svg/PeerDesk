@@ -29,6 +29,8 @@ use peerdesk_net::term::{TermConfig, TermHost};
 use peerdesk_net::{bench, Fingerprint, Identity, Link, NetError, Node};
 use peerdesk_platform::CaptureOptions;
 
+mod lab;
+
 use crate::gui::host_slots::{Arrive, Gone, Slot, Slots};
 use crate::source::{Opener, SourceKind, Sources};
 use crate::{parse_number, usage_error, EXIT_FAILED, EXIT_OK};
@@ -618,36 +620,15 @@ fn parse_device(flag: &str, value: Option<&String>) -> Result<Lookup, String> {
         .map_err(|_| format!("{flag} 要么是 9 位设备码，要么是 64 位十六进制指纹"))
 }
 
-/// 连上以后做什么。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Task {
-    /// 远程画面（默认）。
-    Picture,
-    /// 只开文件连接（不要画面），把被控端上 `dir` 里的 `name`（文件或文件夹）下载到本机的目录里。
-    Get {
-        /// 被控端上的目录。
-        dir: String,
-        /// 要下载的文件或文件夹的名字。
-        name: String,
-        /// 本机的目录。
-        into: PathBuf,
-    },
-    /// 只开终端连接（不要画面），每隔这么久打一个字，量回显用了多久。
-    Echo(Duration),
-}
-
 /// 看到第一帧以后往被控端输入什么（测试输入链路、量操作到画面用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Typing {
     /// 一行字，后面回车。
     Line(String),
-    /// 每隔这么久打一个字母，每 [`LETTERS_PER_LINE`] 个回车一次（被控端开着 shell 时这一行会被执行，
+    /// 每隔这么久打一个字母，每 [`lab::LETTERS_PER_LINE`] 个回车一次（被控端开着 shell 时这一行会被执行，
     /// 量的时候被控端开一个 `cat`）。
     Every(Duration),
 }
-
-/// `--type-every` 每打多少个字母回车一次：行不会越来越长（终端的行缓冲有上限，满了就不再回显）。
-const LETTERS_PER_LINE: u32 = 40;
 
 /// 没给 `--seconds` 时画面会话、终端回显测量跑多久（秒）；下载没给时一直到下载完。
 const DEFAULT_SECONDS: u64 = 5;
@@ -664,18 +645,9 @@ struct ConnectArgs {
     /// 看到第一帧之后往被控端输入什么。
     typing: Option<Typing>,
     /// 连上以后做什么。
-    task: Task,
+    task: lab::Task,
     /// 会员令牌（空表示免费用户）。
     account: String,
-}
-
-/// `--type-every`、`--terminal-echo` 的间隔：1 到 10000 毫秒。
-fn parse_interval(flag: &str, value: Option<&String>) -> Result<Duration, String> {
-    let ms: u64 = parse_number(flag, value)?;
-    if ms == 0 || ms > 10_000 {
-        return Err(format!("{flag} 的范围是 1 到 10000 毫秒"));
-    }
-    Ok(Duration::from_millis(ms))
 }
 
 fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
@@ -700,9 +672,9 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
         snapshot: None,
         account: String::new(),
         typing: None,
-        task: Task::Picture,
+        task: lab::Task::Picture,
     };
-    let (mut typing, mut get, mut into, mut echo) = (Vec::new(), None, None, None);
+    let (mut typing, mut lab) = (Vec::new(), lab::Flags::default());
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -727,45 +699,27 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
                     it.next().ok_or("--type-line 需要一个值")?.clone(),
                 ));
             }
-            "--type-every" => typing.push(Typing::Every(parse_interval(flag, it.next())?)),
-            "--get" => get = Some(it.next().ok_or("--get 需要一个值")?.clone()),
-            "--into" => into = Some(PathBuf::from(it.next().ok_or("--into 需要一个值")?)),
-            "--terminal-echo" => echo = Some(parse_interval(flag, it.next())?),
-            other => return Err(format!("未知选项：{other}")),
+            "--type-every" => {
+                typing.push(Typing::Every(lab::parse_interval(flag, it.next())?));
+            }
+            other => {
+                if !lab.take(other, &mut it)? {
+                    return Err(format!("未知选项：{other}"));
+                }
+            }
         }
     }
     if typing.len() > 1 {
         return Err("--type-line 和 --type-every 只能用一个".into());
     }
     parsed.typing = typing.pop();
-    parsed.task = match (get, echo, into) {
-        (Some(_), Some(_), _) => return Err("--get 和 --terminal-echo 一次只能用一个".into()),
-        (Some(remote), None, into) => {
-            let path = Path::new(&remote);
-            let (Some(dir), Some(name)) = (
-                path.parent().and_then(Path::to_str),
-                path.file_name().and_then(|n| n.to_str()),
-            ) else {
-                return Err(format!(
-                    "--get 要给被控端上一个文件或文件夹的完整路径：{remote}"
-                ));
-            };
-            Task::Get {
-                dir: dir.to_owned(),
-                name: name.to_owned(),
-                into: into.unwrap_or_else(|| PathBuf::from(".")),
-            }
-        }
-        (None, Some(every), None) => Task::Echo(every),
-        (None, Some(_) | None, Some(_)) => return Err("--into 只能和 --get 一起用".into()),
-        (None, None, None) => Task::Picture,
-    };
+    parsed.task = lab.task()?;
     let picture_only =
         parsed.send.is_some() || parsed.snapshot.is_some() || parsed.typing.is_some();
-    if parsed.task != Task::Picture && picture_only {
+    if parsed.task != lab::Task::Picture && picture_only {
         return Err(
             "--send、--snapshot、--type-line、--type-every 只能用在远程画面里，\
-             不能和 --get、--terminal-echo 一起用"
+             不能和 --get、--put、--terminal-echo 一起用"
                 .into(),
         );
     }
@@ -930,250 +884,10 @@ async fn connect_session(
         );
     }
     let _ = out.flush();
-    if args.task == Task::Picture {
+    if args.task == lab::Task::Picture {
         picture_session(link, identity, policy, args, upload, out).await
     } else {
-        quiet_session(link, identity, policy, &args, out).await
-    }
-}
-
-/// 不要画面的会话：`--get` 只开文件连接下载，`--terminal-echo` 只开终端连接量回显
-/// （和图形界面点“文件”“终端”时一样，被控端不采集、不编码）。
-async fn quiet_session(
-    link: Link,
-    identity: &Identity,
-    policy: &Policy,
-    args: &ConnectArgs,
-    out: &mut dyn Write,
-) -> Result<u8, NetError> {
-    let purpose = match args.task {
-        Task::Echo(_) => Purpose::TERMINAL,
-        Task::Get { .. } | Task::Picture => Purpose::FILES,
-    };
-    let (tx, mut handed) = tokio::sync::mpsc::unbounded_channel();
-    let session = tokio::spawn(controller::run_quiet(
-        link,
-        controller::QuietOptions {
-            session: session(identity, policy, args.auth.clone()),
-            purpose,
-            on_established: None,
-            on_link: Some(controller::LinkHook(Arc::new(move |link| {
-                if let Some(link) = link {
-                    let _ = tx.send(link);
-                }
-            }))),
-        },
-    ));
-    // 握手完成后会话交出连接；握手失败时会话先结束（通道随之关闭），报它的错
-    let Some(link) = handed.recv().await else {
-        let report = session
-            .await
-            .map_err(|e| NetError::Io(format!("会话任务意外结束：{e}")))??;
-        return Err(NetError::Connect(format!("会话没有建立：{}", report.end)));
-    };
-    let limit = args.seconds.map(Duration::from_secs);
-    let done = match &args.task {
-        Task::Get { dir, name, into } => get(&link, dir, name, into, limit, out).await,
-        Task::Echo(every) => {
-            let total = limit.unwrap_or(Duration::from_secs(DEFAULT_SECONDS));
-            echo(&link, *every, total).await.map(|line| {
-                let _ = writeln!(out, "{line}");
-            })
-        }
-        Task::Picture => Ok(()),
-    };
-    // 做完了：关掉连接，会话随之结束（被控端看到连接关闭，结束这条连接）
-    link.close("bye");
-    let report = session
-        .await
-        .map_err(|e| NetError::Io(format!("会话任务意外结束：{e}")))??;
-    let _ = writeln!(out, "会话结束      {}", report.end);
-    let _ = writeln!(out, "往返延迟      {} us", report.rtt.as_micros());
-    done.map(|()| EXIT_OK)
-}
-
-/// 下载进度多久报一次。
-const PROGRESS_EVERY: Duration = Duration::from_secs(1);
-
-/// `--get`：把被控端 `dir` 里的 `name`（文件或文件夹）下载到本机的 `into`；每秒报一次进度，
-/// 到了时长上限就取消（没传完的 `.part` 会删掉）。
-async fn get(
-    link: &Link,
-    dir: &str,
-    name: &str,
-    into: &Path,
-    limit: Option<Duration>,
-    out: &mut dyn Write,
-) -> Result<(), NetError> {
-    std::fs::create_dir_all(into)
-        .map_err(|e| NetError::Io(format!("建不了目录 {}：{e}", into.display())))?;
-    let progress = peerdesk_net::files::Progress::default();
-    let names = [name.to_owned()];
-    let started = std::time::Instant::now();
-    let download = peerdesk_net::browse::download(link, dir, &names, into, &progress);
-    tokio::pin!(download);
-    let mut tick = tokio::time::interval(PROGRESS_EVERY);
-    tick.tick().await;
-    let deadline = async {
-        match limit {
-            Some(limit) => tokio::time::sleep(limit).await,
-            None => std::future::pending().await,
-        }
-    };
-    tokio::pin!(deadline);
-    let results = loop {
-        tokio::select! {
-            results = &mut download => break results?,
-            _ = tick.tick() => {
-                let _ = writeln!(
-                    out,
-                    "进度          {} ms {} 字节",
-                    started.elapsed().as_millis(),
-                    progress.get().0
-                );
-                let _ = out.flush();
-            }
-            () = &mut deadline, if !progress.is_cancelled() => {
-                let _ = writeln!(out, "到达时长上限，取消下载");
-                progress.cancel();
-            }
-        }
-    };
-    let (bytes, took) = (progress.get().0, started.elapsed());
-    let mbps = bytes as f64 * 8.0 / took.as_secs_f64().max(1e-3) / 1e6;
-    let _ = writeln!(
-        out,
-        "下载          {bytes} 字节，用时 {} ms，平均 {mbps:.1} Mbps",
-        took.as_millis()
-    );
-    for file in &results {
-        let _ = writeln!(out, "  {} {:?}", file.path, file.outcome);
-    }
-    Ok(())
-}
-
-/// 一次回显最多等多久；等不到算“没等到”。
-const ECHO_LIMIT: Duration = Duration::from_secs(2);
-/// 打开终端后，输出停下来这么久才开始量（提示符、登录脚本的输出都出完了）。
-const ECHO_SETTLE: Duration = Duration::from_millis(500);
-/// 打开终端后最多等多久第一次输出（提示符）。
-const ECHO_FIRST: Duration = Duration::from_secs(10);
-
-/// 终端事件里有多少字节输出、要确认到哪里（不确认主机就认为本机跟不上，跳到最新屏幕）。
-/// 终端结束、被拒绝时返回原因。
-fn output_of(
-    event: Option<peerdesk_net::term::TermEvent>,
-) -> Result<(usize, Option<u64>), NetError> {
-    use peerdesk_net::term::TermEvent;
-    match event {
-        Some(TermEvent::Output { at, bytes }) => {
-            let len = bytes.len();
-            Ok((
-                len,
-                Some(at.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))),
-            ))
-        }
-        Some(TermEvent::Snapshot { at, bytes, .. }) => Ok((bytes.len(), Some(at))),
-        Some(TermEvent::Opened { .. }) => Ok((0, None)),
-        Some(TermEvent::Refused { reason, .. }) => Err(NetError::Connect(reason)),
-        Some(TermEvent::Exit { code }) => {
-            Err(NetError::Closed(format!("终端里的 shell 退出了（{code}）")))
-        }
-        Some(TermEvent::Closed(why)) => Err(NetError::Closed(why)),
-        None => Err(NetError::Closed("终端的事件通道关了".into())),
-    }
-}
-
-/// 读一个终端事件：确认输出，返回字节数（见 [`output_of`]）。
-fn take_output(
-    event: Option<peerdesk_net::term::TermEvent>,
-    input: &peerdesk_net::term::TermInput,
-) -> Result<usize, NetError> {
-    let (len, ack) = output_of(event)?;
-    if let Some(at) = ack {
-        input.ack(at);
-    }
-    Ok(len)
-}
-
-/// `--terminal-echo`：开一个终端，等提示符出完，然后每隔 `every` 打一个字母，量从发出到收到回显
-/// 用了多久，一共量 `total` 这么久；返回汇总的一行。每 [`LETTERS_PER_LINE`] 个字母清一次这一行（Ctrl+U），
-/// 清行的输出不算回显。
-async fn echo(link: &Link, every: Duration, total: Duration) -> Result<String, NetError> {
-    use peerdesk_term::proto::{CellSize, Theme};
-    let cell = CellSize {
-        width: 9,
-        height: 18,
-    };
-    let mut term = peerdesk_net::term::open(link, 100, 30, cell, Theme::default()).await?;
-    let input = term.input.clone();
-    // 等提示符，再等输出停下来
-    let first = tokio::time::timeout(ECHO_FIRST, term.events.recv())
-        .await
-        .map_err(|_| NetError::Timeout("等终端的提示符"))?;
-    take_output(first, &input)?;
-    drain(&mut term.events, &input, ECHO_SETTLE).await?;
-    let (mut samples, mut lost) = (Vec::new(), 0u32);
-    let end = tokio::time::Instant::now() + total;
-    let mut tick = tokio::time::interval(every);
-    // 一次回显等得比间隔久时，下一次在它之后隔一个间隔再打，不连着补
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut n = 0u32;
-    loop {
-        tick.tick().await;
-        if tokio::time::Instant::now() >= end {
-            break;
-        }
-        // 上一次等回显时没读完的输出先读掉
-        drain(&mut term.events, &input, Duration::ZERO).await?;
-        let letter = char::from(b'a'.saturating_add(u8::try_from(n % 26).unwrap_or(0)));
-        let sent = tokio::time::Instant::now();
-        input.input(letter.to_string().as_bytes());
-        let mut echoed = false;
-        while let Ok(event) = tokio::time::timeout_at(sent + ECHO_LIMIT, term.events.recv()).await {
-            if take_output(event, &input)? > 0 {
-                echoed = true;
-                break;
-            }
-        }
-        if echoed {
-            samples.push(u64::try_from(sent.elapsed().as_micros()).unwrap_or(u64::MAX));
-        } else {
-            lost = lost.saturating_add(1);
-        }
-        if n % LETTERS_PER_LINE == LETTERS_PER_LINE - 1 {
-            // Ctrl+U：清掉这一行，行不会越来越长
-            input.input(&[0x15]);
-        }
-        n = n.wrapping_add(1);
-    }
-    input.close();
-    Ok(format!(
-        "终端回显      {}，没等到 {lost} 次",
-        Spread::of(&samples).describe()
-    ))
-}
-
-/// 读掉终端事件，直到 `quiet` 这么久没有新事件（`quiet` 为 0 时只读已经到了的）。
-async fn drain(
-    events: &mut tokio::sync::mpsc::Receiver<peerdesk_net::term::TermEvent>,
-    input: &peerdesk_net::term::TermInput,
-    quiet: Duration,
-) -> Result<(), NetError> {
-    loop {
-        let event = if quiet.is_zero() {
-            match events.try_recv() {
-                Ok(event) => Some(event),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(()),
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
-            }
-        } else {
-            match tokio::time::timeout(quiet, events.recv()).await {
-                Ok(event) => event,
-                Err(_) => return Ok(()),
-            }
-        };
-        take_output(event, input)?;
+        lab::quiet_session(link, identity, policy, &args, out).await
     }
 }
 
@@ -1216,7 +930,7 @@ async fn picture_session(
                 let mut n = 0u32;
                 loop {
                     tick.tick().await;
-                    for event in letter_events(n) {
+                    for event in lab::letter_events(n) {
                         if input_tx.send(event).await.is_err() {
                             return input_tx;
                         }
@@ -1271,7 +985,7 @@ async fn picture_session(
                 .map_or_else(|| "没有".to_owned(), |d| format!("{} ms", d.as_millis()))
         ),
         format!("最长停顿      {} ms", report.max_gap.as_millis()),
-        reaction_line(&report.reactions_us, report.reactions_unanswered),
+        lab::reaction_line(&report.reactions_us, report.reactions_unanswered),
         format!("画面数据      {} 字节", report.video_bytes),
         format!("往返延迟      {} us", report.rtt.as_micros()),
         format!("异常数据报    {}", report.bad_datagrams),
@@ -1326,78 +1040,6 @@ fn type_line_events(line: &str) -> Vec<InputEvent> {
     let mut events = vec![to_center(), InputEvent::Text(line.to_owned())];
     events.extend(enter());
     events
-}
-
-/// `--type-every` 第 `n` 次打的字：a 到 z 轮着打，每 [`LETTERS_PER_LINE`] 个后面回车。
-fn letter_events(n: u32) -> Vec<InputEvent> {
-    let letter = char::from(b'a'.saturating_add(u8::try_from(n % 26).unwrap_or(0)));
-    let mut events = vec![InputEvent::Text(letter.to_string())];
-    if n % LETTERS_PER_LINE == LETTERS_PER_LINE - 1 {
-        events.extend(enter());
-    }
-    events
-}
-
-/// 超过这么久才看到的画面算一次卡顿（微秒），和端到端测试的定义一样（`peerdesk_e2e::FREEZE_US`）。
-const SLOW_US: u64 = 200_000;
-
-/// 一组延迟（微秒）：次数、中位、p95、最大，超过 [`SLOW_US`] 的次数。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Spread {
-    count: usize,
-    p50: u64,
-    p95: u64,
-    max: u64,
-    slow: usize,
-}
-
-impl Spread {
-    fn of(samples: &[u64]) -> Self {
-        let mut sorted = samples.to_vec();
-        sorted.sort_unstable();
-        Self {
-            count: sorted.len(),
-            p50: percentile(&sorted, 50),
-            p95: percentile(&sorted, 95),
-            max: sorted.last().copied().unwrap_or(0),
-            slow: sorted.iter().filter(|us| **us > SLOW_US).count(),
-        }
-    }
-
-    /// “N 次，中位 X ms，p95 Y ms，最大 Z ms，超过 200 ms 的 K 次”。
-    fn describe(&self) -> String {
-        format!(
-            "{} 次，中位 {} ms，p95 {} ms，最大 {} ms，超过 {} ms 的 {} 次",
-            self.count,
-            tenth_ms(self.p50),
-            tenth_ms(self.p95),
-            tenth_ms(self.max),
-            SLOW_US / 1000,
-            self.slow
-        )
-    }
-}
-
-/// 排好序的样本的第 `pct` 百分位（最近秩法）；没有样本时为 0。
-fn percentile(sorted: &[u64], pct: usize) -> u64 {
-    let rank = sorted.len().saturating_mul(pct).div_ceil(100);
-    sorted.get(rank.saturating_sub(1)).copied().unwrap_or(0)
-}
-
-/// 微秒写成带一位小数的毫秒。
-fn tenth_ms(us: u64) -> String {
-    format!("{}.{}", us / 1000, us % 1000 / 100)
-}
-
-/// 报告里操作到画面的那一行（对方老版本、没有操作时说清楚）。
-fn reaction_line(samples: &[u64], unanswered: u32) -> String {
-    if samples.is_empty() && unanswered == 0 {
-        return "操作到画面    没有（没有操作，或者对方不随帧带输入序号）".to_owned();
-    }
-    format!(
-        "操作到画面    {}，没等到画面 {unanswered} 次",
-        Spread::of(samples).describe()
-    )
 }
 
 /// `peerdesk connect`。
@@ -2471,50 +2113,28 @@ mod tests {
         let parse = |args: &[&str]| parse_connect(&strings(args));
         let p = parse(&["127.0.0.1:1", "--type-every", "100"]).unwrap();
         assert_eq!(p.typing, Some(Typing::Every(Duration::from_millis(100))));
-        assert_eq!((p.task, p.seconds), (Task::Picture, None));
-        let p = parse(&[
-            "127.0.0.1:1",
-            "--get",
-            "/srv/a.bin",
-            "--into",
-            "dl",
-            "--seconds",
-            "3",
-        ])
-        .unwrap();
-        let get = |into: &str| Task::Get {
-            dir: "/srv".into(),
-            name: "a.bin".into(),
-            into: PathBuf::from(into),
-        };
-        assert_eq!((p.task, p.seconds), (get("dl"), Some(3)));
-        assert_eq!(
-            parse(&["127.0.0.1:1", "--get", "/srv/a.bin"]).unwrap().task,
-            get(".")
-        );
+        assert_eq!((p.task, p.seconds), (lab::Task::Picture, None));
+        // 测量任务的选项交给 lab 读（各种组合在那里测），这里只看接上了
+        let p = parse(&["127.0.0.1:1", "--get", "/srv/a.bin", "--seconds", "3"]).unwrap();
+        assert!(matches!(p.task, lab::Task::Files(_)));
+        assert_eq!(p.seconds, Some(3));
         assert_eq!(
             parse(&["127.0.0.1:1", "--terminal-echo", "50"])
                 .unwrap()
                 .task,
-            Task::Echo(Duration::from_millis(50))
+            lab::Task::Echo(Duration::from_millis(50))
         );
         for bad in [
             &["--type-every"][..],
             &["--type-every", "0"],
-            &["--type-every", "10001"],
             &["--type-every", "x"],
             &["--type-line", "ls", "--type-every", "5"],
-            &["--get"],
             &["--get", "/"],
-            &["--into"],
-            &["--terminal-echo"],
-            &["--terminal-echo", "0"],
-            &["--get", "/a", "--terminal-echo", "5"],
-            &["--into", "d"],
-            &["--terminal-echo", "5", "--into", "d"],
+            &["--bogus"],
             &["--get", "/a", "--snapshot", "x.bmp"],
             &["--terminal-echo", "5", "--send", "f"],
             &["--get", "/a", "--type-every", "5"],
+            &["--put", "a", "--put-to", "/x", "--type-line", "ls"],
         ] {
             let mut args = vec!["127.0.0.1:1"];
             args.extend_from_slice(bad);
@@ -2533,70 +2153,6 @@ mod tests {
                 .permissions
                 .terminal
         );
-    }
-
-    #[test]
-    fn letters_cycle_and_a_line_ends_every_forty() {
-        assert_eq!(letter_events(0), vec![InputEvent::Text("a".into())]);
-        assert_eq!(letter_events(27), vec![InputEvent::Text("b".into())]);
-        let end = letter_events(LETTERS_PER_LINE - 1);
-        assert_eq!(end.len(), 3);
-        assert_eq!(end[1..], enter());
-    }
-
-    #[test]
-    fn spreads_are_nearest_rank_percentiles_in_tenths_of_ms() {
-        let s = Spread::of(&[300_000, 1_000, 2_000, 150_000]);
-        assert_eq!(
-            (s.count, s.p50, s.p95, s.max, s.slow),
-            (4, 2_000, 300_000, 300_000, 1)
-        );
-        assert_eq!(
-            s.describe(),
-            "4 次，中位 2.0 ms，p95 300.0 ms，最大 300.0 ms，超过 200 ms 的 1 次"
-        );
-        let twenty: Vec<u64> = (1..=20).collect();
-        assert_eq!(percentile(&twenty, 95), 19);
-        assert_eq!(percentile(&twenty, 50), 10);
-        assert_eq!(percentile(&[], 95), 0);
-        assert_eq!(tenth_ms(12_345), "12.3");
-        assert!(reaction_line(&[], 0).contains("没有"));
-        assert!(reaction_line(&[], 2).ends_with("没等到画面 2 次"));
-    }
-
-    #[test]
-    fn terminal_events_say_how_much_output_and_where_to_ack() {
-        use peerdesk_net::term::TermEvent;
-        use peerdesk_term::proto::RefuseCode;
-        let output = TermEvent::Output {
-            at: 10,
-            bytes: vec![1, 2],
-        };
-        assert_eq!(output_of(Some(output)).unwrap(), (2, Some(12)));
-        let snapshot = TermEvent::Snapshot {
-            at: 7,
-            skipped_lines: 0,
-            bytes: vec![1],
-        };
-        assert_eq!(output_of(Some(snapshot)).unwrap(), (1, Some(7)));
-        let opened = TermEvent::Opened {
-            id: 1,
-            shell: "sh".into(),
-        };
-        assert_eq!(output_of(Some(opened)).unwrap(), (0, None));
-        let refused = TermEvent::Refused {
-            code: RefuseCode::NoPermission,
-            reason: "不行".into(),
-        };
-        assert!(matches!(output_of(Some(refused)), Err(NetError::Connect(r)) if r == "不行"));
-        assert!(
-            matches!(output_of(Some(TermEvent::Exit { code: 3 })), Err(NetError::Closed(r)) if r.contains('3'))
-        );
-        assert!(matches!(
-            output_of(Some(TermEvent::Closed("断了".into()))),
-            Err(NetError::Closed(_))
-        ));
-        assert!(matches!(output_of(None), Err(NetError::Closed(_))));
     }
 
     /// 起一个命令行控制端（在另一个线程里），返回退出码和输出。
@@ -2676,22 +2232,21 @@ mod tests {
         }
     }
 
-    /// 下载到了时长上限就取消，没传完的删掉。
+    /// 同一条文件连接上同时下载、上传，两个方向都传完；各自报进度和结果。
     #[test]
-    fn a_download_stops_at_the_time_limit() {
-        let (host_dir, ctrl_dir, dl) = (
-            temp_dir("get-host"),
-            temp_dir("get-ctrl"),
-            temp_dir("get-dl"),
+    fn a_download_and_an_upload_share_one_files_connection() {
+        let (host_dir, ctrl_dir, dl, up) = (
+            temp_dir("both-host"),
+            temp_dir("both-ctrl"),
+            temp_dir("both-dl"),
+            temp_dir("both-up"),
         );
         let (host_out, host_thread, addr, pin) = start_host(&["--open"], &host_dir);
+        let there = host_dir.join("there.bin");
+        std::fs::write(&there, vec![7u8; 2_000_000]).unwrap();
+        let here = ctrl_dir.join("here.bin");
+        std::fs::write(&here, vec![5u8; 1_500_000]).unwrap();
         let c = ctrl_dir.to_str().unwrap();
-        // 文件比一秒能传的大得多（覆盖率构建里也是）：到时取消，.part 删掉
-        let big = host_dir.join("huge.bin");
-        std::fs::File::create(&big)
-            .unwrap()
-            .set_len(4_000_000_000)
-            .unwrap();
         let (code, text) = run(&[
             "connect",
             &addr,
@@ -2700,24 +2255,93 @@ mod tests {
             "--data-dir",
             c,
             "--get",
-            big.to_str().unwrap(),
+            there.to_str().unwrap(),
             "--into",
             dl.to_str().unwrap(),
+            "--put",
+            here.to_str().unwrap(),
+            "--put-to",
+            up.to_str().unwrap(),
+        ]);
+        assert_eq!(code, EXIT_OK, "{text}");
+        assert!(text.contains("下载          2000000 字节"), "{text}");
+        assert!(text.contains("上传          1500000 字节"), "{text}");
+        assert_eq!(
+            std::fs::read(dl.join("there.bin")).unwrap().len(),
+            2_000_000
+        );
+        assert_eq!(std::fs::read(up.join("here.bin")).unwrap().len(), 1_500_000);
+        assert_eq!(host_thread.join().unwrap(), EXIT_OK);
+        assert!(host_out.text().contains("会话结束"));
+        for dir in [host_dir, ctrl_dir, dl, up] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// 下载、上传到了时长上限就取消，控制端这边没传完的删掉。
+    #[test]
+    fn transfers_stop_at_the_time_limit() {
+        let (host_dir, ctrl_dir, dl, up) = (
+            temp_dir("get-host"),
+            temp_dir("get-ctrl"),
+            temp_dir("get-dl"),
+            temp_dir("get-up"),
+        );
+        let (host_out, host_thread, addr, pin) = start_host(&["--open"], &host_dir);
+        let c = ctrl_dir.to_str().unwrap();
+        // 文件比一秒能传的大得多（覆盖率构建里也是）：到时取消，.part 删掉
+        let huge = |path: &Path| {
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len(4_000_000_000)
+                .unwrap();
+        };
+        let (there, here) = (host_dir.join("huge.bin"), ctrl_dir.join("huge-up.bin"));
+        huge(&there);
+        huge(&here);
+        let (code, text) = run(&[
+            "connect",
+            &addr,
+            "--pin",
+            &pin,
+            "--data-dir",
+            c,
+            "--get",
+            there.to_str().unwrap(),
+            "--into",
+            dl.to_str().unwrap(),
+            "--put",
+            here.to_str().unwrap(),
+            "--put-to",
+            up.to_str().unwrap(),
             "--seconds",
             "2",
         ]);
         assert_eq!(code, EXIT_OK, "{text}");
         assert!(
-            text.contains("进度") && text.contains("到达时长上限，取消下载"),
+            text.contains("\n进度")
+                && text.contains("上传进度")
+                && text.contains("到达时长上限，取消传输"),
             "{text}"
         );
         assert!(
             std::fs::read_dir(&dl).unwrap().next().is_none(),
-            "没传完的删掉了"
+            "下载没传完的删掉了"
         );
         assert_eq!(host_thread.join().unwrap(), EXIT_OK);
+        // 上传方取消后只等对方的结果 0.3 秒（见 net::files），被控端写盘慢时还没读到 Cancel，
+        // 会话就结束了，它那边的 .part 按连接中断处理、留着（实测 7 次里有 1 次）。
+        // 能保证的是：不会留下一个看起来传完了的文件。
+        let left: Vec<_> = std::fs::read_dir(&up)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            left.iter().all(|name| name == "huge-up.bin.part"),
+            "上传没传完，被控端没有留下完整的文件：{left:?}"
+        );
         assert!(host_out.text().contains("会话结束"));
-        for dir in [host_dir, ctrl_dir, dl] {
+        for dir in [host_dir, ctrl_dir, dl, up] {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
