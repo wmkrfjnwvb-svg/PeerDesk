@@ -267,8 +267,10 @@ for c in $CASES; do
     code=$(sed -n 's/^设备码 //p' "$w/host.log" | tr -d ' ')
     result="失败"; path="-"; plan="-"; route="-"; rtt="-"; t="- | - | - | - | -"; why="-"
     if [ -n "$code" ]; then
+      # --relay auto：打不通时直接用中继（量的是“打不通的组合能不能靠中继连上”）。命令行默认按设置“询问”，
+      # 没人回答就报错，这里不能用默认
       if timeout 30 ip netns exec "$P-b" "$BIN_DIR/peerdesk" connect --server 203.0.113.1:4433 --server-pin "$FP" \
-        --device "$code" --seconds 1 --data-dir "$w/ctrl" >"$w/ctrl.log" 2>&1; then
+        --device "$code" --seconds 1 --data-dir "$w/ctrl" --relay auto >"$w/ctrl.log" 2>&1; then
         result="成功"
       fi
       path=$(sed -n 's/^连接路径 *//p' "$w/ctrl.log")
