@@ -215,7 +215,7 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
     ui.painter().hline(
         rect.x_range(),
         ui.cursor().top(),
-        egui::Stroke::new(1.0_f32, p.line_soft),
+        egui::Stroke::new(1.0_f32, p.line),
     );
     acts
 }

@@ -1087,3 +1087,80 @@ fn error_hints_say_what_to_do() {
         .contains("上一级"));
     assert_eq!(error_hint("磁盘坏了", Side::Local, &ZH), None);
 }
+
+// ── 操作的目标文件夹（右键点的文件夹、当前所在的文件夹）──
+
+#[test]
+fn right_click_target_folder_is_where_you_clicked() {
+    let mut t = tree();
+    expand_a(&mut t);
+    let rows = t.rows();
+    // 点在文件夹节点上：就是它（子文件夹也一样，不是根）
+    assert_eq!(target_dir(&rows, Some("/r/A"), "/r"), "/r/A");
+    assert_eq!(target_dir(&rows, Some("/r/A/S"), "/r"), "/r/A/S");
+    // 点在文件上：文件所在的文件夹
+    assert_eq!(target_dir(&rows, Some("/r/A/x.txt"), "/r"), "/r/A");
+    assert_eq!(target_dir(&rows, Some("/r/a.txt"), "/r"), "/r");
+    // 空白处、列表里已经没有的路径：这一栏的当前目录
+    assert_eq!(target_dir(&rows, None, "/r"), "/r");
+    assert_eq!(target_dir(&rows, Some("/r/gone"), "/r"), "/r");
+}
+
+#[test]
+fn current_folder_follows_the_selection() {
+    let mut t = tree();
+    expand_a(&mut t);
+    let rows = t.rows();
+    let mut s = Selection::default();
+    assert_eq!(focus_dir(&rows, &s, "/r"), "/r", "没选：根目录");
+    // 选了一个文件夹（报告第 8 条：左栏选文件夹，下载应该落进去）
+    s.select_only("/r/B");
+    assert_eq!(focus_dir(&rows, &s, "/r"), "/r/B");
+    // 选了一个文件：它所在的文件夹
+    s.select_only("/r/A/x.txt");
+    assert_eq!(focus_dir(&rows, &s, "/r"), "/r/A");
+    s.select_only("/r/a.txt");
+    assert_eq!(focus_dir(&rows, &s, "/r"), "/r");
+    // 多选：都在同一个文件夹里就是它；跨文件夹回到根
+    s.select_many(&["/r/A/x.txt".into(), "/r/A/S".into()]);
+    assert_eq!(focus_dir(&rows, &s, "/r"), "/r/A");
+    s.select_many(&["/r/A/x.txt".into(), "/r/a.txt".into()]);
+    assert_eq!(focus_dir(&rows, &s, "/r"), "/r");
+    // 选了两个文件夹：不猜，根目录
+    s.select_many(&["/r/A".into(), "/r/B".into()]);
+    assert_eq!(focus_dir(&rows, &s, "/r"), "/r");
+}
+
+#[test]
+fn select_many_sets_anchor_and_ignores_empty() {
+    let t = tree();
+    let rows = t.rows();
+    let mut s = Selection::default();
+    s.select_many(&[]);
+    assert!(s.is_empty());
+    s.select_many(&["/r/a.txt".into(), "/r/b.txt".into()]);
+    assert_eq!(s.len(), 2);
+    assert_eq!(s.cursor(), Some("/r/a.txt"));
+    assert_eq!(sel_paths(&s, &rows), ["/r/a.txt", "/r/b.txt"]);
+}
+
+#[test]
+fn landed_names_follow_conflict_renames() {
+    let names = vec!["a.txt".to_owned(), "夹".to_owned()];
+    assert_eq!(landed_names(&names, &[]), names);
+    let saved = [
+        ("a.txt".to_owned(), "a (2).txt".to_owned()),
+        // 夹里面的文件改了名，夹本身的名字不变
+        ("夹/x.txt".to_owned(), "夹/x (2).txt".to_owned()),
+    ];
+    assert_eq!(landed_names(&names, &saved), ["a (2).txt", "夹"]);
+    // 最终路径带目录的不是顶层改名
+    let nested = [("a.txt".to_owned(), "d/a.txt".to_owned())];
+    assert_eq!(landed_names(&names, &nested), names);
+}
+
+#[test]
+fn context_menu_is_as_wide_as_explorers() {
+    const { assert!(MENU_WIDTH >= 200.0 && MENU_WIDTH <= 260.0) };
+    const { assert!(MENU_ROW_H >= 22.0) };
+}
