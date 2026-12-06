@@ -8,7 +8,8 @@
 //! 环境变量：
 //! - `PEERDESK_LOAD_DEVICES`：登记的被控端数量，默认 200；
 //! - `PEERDESK_LOAD_SESSIONS`：同时连接的控制端数量，默认 50（不超过设备数）；
-//! - `PEERDESK_LOAD_SECONDS`：每个会话推送数据的秒数，默认 5。
+//! - `PEERDESK_LOAD_SECONDS`：每个会话推送数据的秒数，默认 5；
+//! - `PEERDESK_LOAD_OUT`：汇总 summary.md 写到的目录，默认仓库的 target/load。
 //!
 //! 说明：服务端和模拟客户端在同一个进程里，所以 CPU 时间是两者之和，只能用来比较前后变化，
 //! 不能当成服务端单独的占用。环回网络没有丢包和时延，吞吐是服务端转发能力的上限参考。
@@ -167,7 +168,12 @@ fn server_cluster_under_load() {
     let summary = runtime.block_on(run(devices, sessions, seconds));
     runtime.shutdown_background();
 
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/load");
+    // 汇总写到哪里：默认仓库的 target/load；测试程序拷到别的机器上跑时（CI 的 [nbg] 任务）用 PEERDESK_LOAD_OUT 指定，
+    // 编译时的源码路径在那台机器上不存在。
+    let dir = std::env::var_os("PEERDESK_LOAD_OUT").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/load"),
+        PathBuf::from,
+    );
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("summary.md"), &summary.table).unwrap();
     println!("{}", summary.table);

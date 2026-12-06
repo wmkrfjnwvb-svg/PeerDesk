@@ -144,6 +144,75 @@ jobs:
           $out -split "`n" | Where-Object { $_ -notmatch '^(running|test |\s*$)' } | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           exit $code
 
+  # 纽伦堡的 Hetzner 机器（自托管运行程序，标签 self-hosted + Linux + X64 + nuremberg）：量一台小机器能扛多少路中继，
+  # 以后也当欧洲节点（docs/research/F-relay-hosting-us.md 第 8 节）。
+  # 安全和 [qsv] 一样：仓库是公开的，只有我们自己的推送、提交信息带 [nbg] 时才跑；拉取请求一律不碰那台机器。
+  # 那台机器内存小，不编译：GitHub 的 Ubuntu 22.04 编好（glibc 旧，新系统也能跑），传过去只跑。
+  # 现在的压力测试里服务端和模拟客户端在同一进程，CPU 是两者之和，所以结论偏保守；以后客户端挪到别的机器上量。
+  nbg-build:
+    name: nbg load test build (ubuntu-22.04)
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[nbg]') }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nbg
+      - name: Build the load test
+        run: |
+          exe=$(cargo test --release -p peerdesk-server --test load --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "load" and .executable != null) | .executable' | tail -1)
+          echo "测试程序：$exe"
+          mkdir -p nbg && cp "$exe" nbg/load
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nbg-load
+          path: nbg/load
+          retention-days: 3
+
+  nbg-run:
+    name: load on the Nuremberg machine (self-hosted Linux)
+    needs: nbg-build
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[nbg]') }}
+    runs-on: [self-hosted, Linux, X64, nuremberg]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nbg-load
+          path: nbg
+      - name: Machine
+        run: |
+          {
+            echo "## 纽伦堡机器"
+            echo
+            echo '```'
+            echo "CPU 核数：$(nproc)"
+            grep -m1 'model name' /proc/cpuinfo || true
+            free -m
+            uname -sr
+            grep PRETTY_NAME /etc/os-release || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # 由小到大，前一档没过就不再加：机器小，一下子开太多会把内存用光，量不出拐点。
+      - name: Load (25, 50, 100 sessions)
+        run: |
+          chmod +x nbg/load
+          for sessions in 25 50 100; do
+            echo "### $sessions 路" | tee -a "$GITHUB_STEP_SUMMARY"
+            out="$PWD/nbg/out-$sessions"
+            mkdir -p "$out"
+            if PEERDESK_LOAD_DEVICES=200 PEERDESK_LOAD_SESSIONS=$sessions PEERDESK_LOAD_SECONDS=10 PEERDESK_LOAD_OUT="$out" \
+              ./nbg/load --ignored --nocapture --test-threads 1; then
+              cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            else
+              if [ -f "$out/summary.md" ]; then cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"; fi
+              echo "$sessions 路没过，不再加。" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          done
+
   # 端到端测试：真实编码器 + 仿真网络 + 接近真实的桌面画面。每次都跑，
   # 这次推送改没改到会影响端到端结果的代码：传输、编解码、网络（core、media、net）、仿真本身（e2e）、
   # 真实二进制闭环和打洞要用的服务端（server）、采集和输入（platform）、这两个脚本、依赖版本（Cargo.lock）和本工作流。用 git diff 看改动的文件，不用第三方 paths filter action：job 级别没有
