@@ -694,6 +694,10 @@ pub struct Strings {
     pub term_more: &'static str,
     /// 复制。
     pub term_copy: &'static str,
+    /// 右键菜单“复制”点不了：还没选中文字。
+    pub term_copy_select_first: &'static str,
+    /// 右键菜单“复制”点不了：对方程序接管了鼠标，要按住 Shift 拖动才能选。
+    pub term_copy_shift_drag: &'static str,
     /// 粘贴。
     pub term_paste: &'static str,
     /// 右键菜单粘贴时剪贴板里没有文字。
@@ -1588,6 +1592,8 @@ pub const ZH: Strings = Strings {
     term_reattach_menu: "接回其他会话…",
     term_more: "更多",
     term_copy: "复制",
+    term_copy_select_first: "先拖动鼠标选中要复制的文字",
+    term_copy_shift_drag: "对方程序接管了鼠标：按住 Shift 拖动来选中文字",
     term_paste: "粘贴",
     term_paste_empty: "没有可粘贴的：剪贴板里没有文字",
     term_paste_unreadable: "粘贴失败：{why}",
@@ -2190,6 +2196,8 @@ pub const EN: Strings = Strings {
     term_reattach_menu: "Reattach a session…",
     term_more: "More",
     term_copy: "Copy",
+    term_copy_select_first: "Drag to select the text you want to copy first",
+    term_copy_shift_drag: "The program is using the mouse: hold Shift and drag to select text",
     term_paste: "Paste",
     term_paste_empty: "Nothing to paste: the clipboard has no text",
     term_paste_unreadable: "Paste failed: {why}",

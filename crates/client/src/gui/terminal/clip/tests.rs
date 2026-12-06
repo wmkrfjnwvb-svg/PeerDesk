@@ -249,3 +249,14 @@ fn notes_are_in_the_users_language() {
         "Paste failed: busy"
     );
 }
+
+#[test]
+fn copy_says_why_it_is_greyed_out() {
+    for s in [&ZH, &EN] {
+        assert_eq!(copy_hint(s, true, false), None);
+        assert_eq!(copy_hint(s, true, true), None);
+        assert_eq!(copy_hint(s, false, false), Some(s.term_copy_select_first));
+        assert_eq!(copy_hint(s, false, true), Some(s.term_copy_shift_drag));
+        assert!(s.term_copy_shift_drag.contains("Shift"));
+    }
+}

@@ -921,10 +921,17 @@ impl TerminalWindow {
         if let Some(response) = &shown.response {
             response.context_menu(|ui| {
                 let selected = entry.view.selection_text();
-                if ui
-                    .add_enabled(selected.is_some(), egui::Button::new(s.term_copy))
-                    .clicked()
-                {
+                let hint = clip::copy_hint(
+                    s,
+                    selected.is_some(),
+                    entry.view.mouse_modes().reporting(),
+                );
+                let copy = ui.add_enabled(selected.is_some(), egui::Button::new(s.term_copy));
+                if let Some(hint) = hint {
+                    // 点不了时直接写在菜单里说为什么、怎么选（悬停才出的说明容易看不到）
+                    ui.label(egui::RichText::new(hint).small().weak());
+                }
+                if copy.clicked() {
                     // 和键盘复制、粘贴同一个系统剪贴板，当场写、读回核对（见 terminal/clip.rs）
                     if let Some(result) = clip::copy_selection(&entry.view, &mut SystemTermClip) {
                         copy_note = Some(result);
