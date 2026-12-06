@@ -9,6 +9,7 @@ pub mod assistant;
 mod background;
 pub mod book;
 pub mod coords;
+pub mod explorer;
 pub mod files;
 pub mod files_window;
 pub mod fonts;

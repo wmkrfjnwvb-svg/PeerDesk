@@ -73,6 +73,7 @@ pub(crate) fn session(identity: &Identity, policy: &Policy, auth: Auth) -> Sessi
             .with(Caps::HOST_STATS)
             .with(Caps::FILE_BROWSE)
             .with(Caps::FILE_CONFLICT)
+            .with(Caps::FILE_OPS)
             .with(Caps::VIEW_SIZE)
             .with(Caps::TRANSPORT_CC)
             .with(Caps::PROBE_TRAIN)

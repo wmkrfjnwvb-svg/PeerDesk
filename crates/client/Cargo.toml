@@ -9,7 +9,7 @@ rust-version.workspace = true
 [dependencies]
 log = "0.4"
 peerdesk-core.workspace = true
-peerdesk-net = { workspace = true, features = ["media", "soft", "portmap", "terminal"] }
+peerdesk-net = { workspace = true, features = ["media", "soft", "portmap", "terminal", "trash"] }
 # 远程终端：控制端的仿真器（和被控端同一个 alacritty_terminal）、协议里的配色和格子大小。
 peerdesk-term.workspace = true
 peerdesk-media = { workspace = true, features = ["source"] }

@@ -2,27 +2,31 @@
 //!
 //! 对方的路径用对方系统的分隔符：路径里有反斜杠（例如 `C:\Users`）就当 Windows，否则用 `/`。
 
-use std::collections::BTreeSet;
+use peerdesk_core::browse::{Place, Reply};
 
-use peerdesk_core::browse::{Entry, Place, Reply};
+use super::explorer::{Landed, RenameEdit, Row, Selection, Tree, TypeAhead};
 
 /// 一栏（本机或对方）。
 #[derive(Debug, Default, Clone)]
 pub struct Pane {
     /// 当前路径（可以手输）。
     pub path: String,
-    /// 列表。
-    pub entries: Vec<Entry>,
-    /// 列表被截断了（文件太多）。
-    pub truncated: bool,
-    /// 选中的名字。
-    pub selected: BTreeSet<String>,
+    /// 目录树（根目录和展开的文件夹）。
+    pub tree: Tree,
+    /// 选择。
+    pub selection: Selection,
     /// 出错原因（列不出来、新建失败……）。
     pub error: Option<String>,
     /// 预置位置。
     pub places: Vec<Place>,
     /// 正在等对方回答。
     pub loading: bool,
+    /// 正在行内重命名。
+    pub rename: Option<RenameEdit>,
+    /// 按字母跳转的输入。
+    pub ahead: TypeAhead,
+    /// 列表回来后接着对这个名字开始重命名（刚新建的文件夹、文件）。
+    pub rename_when_listed: Option<String>,
 }
 
 /// 路径用哪个分隔符。
@@ -65,16 +69,18 @@ pub fn parent(path: &str) -> Option<String> {
 }
 
 impl Pane {
-    /// 收到列表（或失败）：换掉内容，清掉选择。
-    pub fn set_listing(&mut self, path: &str, reply: Reply) {
+    /// 去了一个新目录（输入路径、双击进入、上一级）：收到它的列表（或失败）。
+    /// 成功就换掉整棵树、清掉选择；失败保留原来的内容，显示原因。
+    pub fn navigate(&mut self, path: &str, reply: Reply) {
         self.loading = false;
         match reply {
-            Reply::List { entries, truncated } => {
+            Reply::List { .. } => {
                 path.clone_into(&mut self.path);
-                self.entries = entries;
-                self.truncated = truncated;
-                self.selected.clear();
+                self.tree.reset(path);
+                self.selection.clear();
+                self.rename = None;
                 self.error = None;
+                let _ = self.tree.set_listing(path, reply);
             }
             Reply::Failed(why) => self.error = Some(why),
             Reply::Places(_) | Reply::Done | Reply::Ready => {
@@ -83,35 +89,33 @@ impl Pane {
         }
     }
 
-    /// 点了一项：`add` 为真（按着 Ctrl/Cmd）时加选或取消，否则只选它。
-    pub fn click(&mut self, name: &str, add: bool) {
-        if add {
-            if !self.selected.remove(name) {
-                self.selected.insert(name.to_owned());
+    /// 收到当前树里某个目录的列表（刷新根目录，或展开的文件夹）。
+    pub fn listed(&mut self, dir: &str, reply: Reply) {
+        match self.tree.set_listing(dir, reply) {
+            Landed::Root => {
+                self.loading = false;
+                self.error = None;
             }
-        } else {
-            self.selected.clear();
-            self.selected.insert(name.to_owned());
+            Landed::RootFailed(why) => {
+                self.loading = false;
+                self.error = Some(why);
+            }
+            Landed::Child => {}
         }
+        let rows = self.tree.rows();
+        self.selection.prune(&rows);
     }
 
-    /// 双击的那一项如果是文件夹，返回它的路径（进入）。
+    /// 当前的所有行。
     #[must_use]
-    pub fn open(&self, name: &str) -> Option<String> {
-        self.entries
-            .iter()
-            .find(|e| e.name == name && e.dir)
-            .map(|_| child(&self.path, name))
+    pub fn rows(&self) -> Vec<Row> {
+        self.tree.rows()
     }
 
-    /// 选中的名字（按列表顺序）。
+    /// 选中的项（按列表里的顺序）。
     #[must_use]
-    pub fn selected_names(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .filter(|e| self.selected.contains(&e.name))
-            .map(|e| e.name.clone())
-            .collect()
+    pub fn picked(&self) -> Vec<super::explorer::Picked> {
+        self.selection.picked(&self.rows())
     }
 }
 
@@ -178,6 +182,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use peerdesk_core::browse::Entry;
 
     #[test]
     fn paths_in_both_styles() {
@@ -196,37 +201,52 @@ mod tests {
     }
 
     #[test]
-    fn listing_selection_and_open() {
+    fn navigate_and_refresh() {
         let e = |name: &str, dir| Entry {
             name: name.into(),
             dir,
             size: 1,
             modified: 0,
         };
-        let mut pane = Pane::default();
-        pane.set_listing(
-            "/d",
-            Reply::List {
-                entries: vec![e("夹", true), e("a", false), e("b", false)],
-                truncated: false,
-            },
-        );
+        let list = |entries| Reply::List {
+            entries,
+            truncated: false,
+        };
+        let mut pane = Pane {
+            loading: true,
+            ..Pane::default()
+        };
+        pane.navigate("/d", list(vec![e("夹", true), e("a", false), e("b", false)]));
         assert_eq!(pane.path, "/d");
-        pane.click("b", false);
-        pane.click("a", true);
-        assert_eq!(pane.selected_names(), ["a", "b"]);
-        pane.click("a", true);
-        assert_eq!(pane.selected_names(), ["b"]);
-        pane.click("夹", false);
-        assert_eq!(pane.selected_names(), ["夹"]);
-        assert_eq!(pane.open("夹"), Some("/d/夹".into()));
-        assert_eq!(pane.open("a"), None);
+        assert!(!pane.loading);
+        assert_eq!(pane.rows().len(), 3);
+        pane.selection.select_only("/d/a");
+        assert_eq!(pane.picked().len(), 1);
+        // 刷新：选择保留，消失的项从选择里去掉
+        pane.listed("/d", list(vec![e("夹", true), e("a", false)]));
+        assert_eq!(pane.picked().len(), 1);
+        pane.listed("/d", list(vec![e("夹", true)]));
+        assert!(pane.picked().is_empty());
         // 失败：保留原来的列表，显示原因
-        pane.set_listing("/x", Reply::Failed("没有权限".into()));
+        pane.navigate("/x", Reply::Failed("没有权限".into()));
         assert_eq!(pane.path, "/d");
         assert_eq!(pane.error.as_deref(), Some("没有权限"));
-        pane.set_listing("/x", Reply::Done);
+        pane.navigate("/x", Reply::Done);
         assert!(pane.error.is_some());
+        // 刷新根目录失败：显示原因，列表还在
+        pane.listed("/d", Reply::Failed("磁盘不在了".into()));
+        assert_eq!(pane.error.as_deref(), Some("磁盘不在了"));
+        assert_eq!(pane.rows().len(), 1);
+        // 展开的文件夹读完不动根目录的状态
+        assert!(pane.tree.expand("/d/夹"));
+        pane.listed("/d/夹", list(vec![e("里", false)]));
+        assert_eq!(pane.rows().len(), 2);
+        // 去新目录：展开状态、选择、重命名都清掉
+        pane.selection.select_only("/d/夹/里");
+        pane.rename = Some(RenameEdit::new("/d", "夹"));
+        pane.navigate("/e", list(vec![]));
+        assert!(pane.rows().is_empty() && pane.selection.is_empty() && pane.rename.is_none());
+        assert!(!pane.tree.is_open("/d/夹"));
     }
 
     #[test]
