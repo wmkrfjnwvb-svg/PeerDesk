@@ -48,6 +48,8 @@ use crate::{EXIT_FAILED, EXIT_OK};
 /// 自测模式：启动后自动开启被控、再连接本机。值为 `host` 时只开启被控。CI 用它截图。
 const SELFTEST_ENV: &str = "PEERDESK_GUI_SELFTEST";
 /// 页面内容最宽这么多（再宽，一行字太长不好读）。
+/// 主窗口的固定大小（宽、高）。
+const MAIN_WINDOW: [f32; 2] = [960.0, 680.0];
 const PAGE_MAX_WIDTH: f32 = 1060.0;
 /// 设置页左边分组导航的宽度和右边内容的最大宽度。
 const SETTINGS_NAV_WIDTH: f32 = 180.0;
@@ -60,6 +62,10 @@ const HOME_CARD_HEIGHT: f32 = 292.0;
 /// 内容区至少这么宽，两张卡片才并排。
 const HOME_CARDS_WIDE: f32 = 700.0;
 /// 最近连接的搜索框宽度。
+/// 搜索框最窄多少。
+const SEARCH_MIN_WIDTH: f32 = 90.0;
+/// 标题行里放数量至少要剩多少宽度。
+const COUNT_MIN_ROOM: f32 = 90.0;
 const SEARCH_WIDTH: f32 = 220.0;
 /// 最近连接的列表最矮多少。
 const LIST_MIN_HEIGHT: f32 = 208.0;
@@ -121,8 +127,12 @@ pub fn run() -> u8 {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(s.app_title)
         .with_app_id("peerdesk")
-        .with_inner_size([1280.0, 800.0])
-        .with_min_inner_size([860.0, 600.0]);
+        // 主窗口固定 960×680，不能缩放也不能最大化：所有页面按这个尺寸排版，不再有“宽窗口”“窄窗口”两套
+        .with_inner_size(MAIN_WINDOW)
+        .with_min_inner_size(MAIN_WINDOW)
+        .with_max_inner_size(MAIN_WINDOW)
+        .with_resizable(false)
+        .with_maximize_button(false);
     // 窗口图标（品牌标志，见 packaging/icons/README.md）。解码失败时不设图标，记日志
     match eframe::icon_data::from_png_bytes(include_bytes!("../../assets/window-icon.png")) {
         Ok(icon) => viewport = viewport.with_icon(icon),
@@ -927,6 +937,10 @@ impl App {
                     for item in order {
                         match item {
                             HeadItem::Count => {
+                                // 只剩一点宽度时（窄窗口）不显示数量，免得压到页签上
+                                if ui.available_width() < COUNT_MIN_ROOM {
+                                    continue;
+                                }
                                 ui.label(
                                     text(
                                         history::count_text(total, shown, s),
@@ -944,7 +958,11 @@ impl App {
                                         .hint_text(RichText::new(hint).color(p.muted))
                                         .margin(pad(space::S10, space::S6))
                                         .min_size(egui::vec2(0.0, size::CONTROL))
-                                        .desired_width(SEARCH_WIDTH),
+                                        // 窗口窄时搜索框让出宽度（至少 90），数量放不下就不显示
+                                        .desired_width(
+                                            (ui.available_width() - space::S12)
+                                                .clamp(SEARCH_MIN_WIDTH, SEARCH_WIDTH),
+                                        ),
                                 );
                                 search.widget_info(|| {
                                     egui::WidgetInfo::labeled(

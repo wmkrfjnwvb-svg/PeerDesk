@@ -1106,7 +1106,7 @@ pub fn segmented<T: Copy + PartialEq>(
                         .stroke(Stroke::NONE)
                         .corner_radius(radius::CONTROL);
                     let response =
-                        add_button(ui, button, Vec2::new(0.0, size::SEGMENT), space::S14, true);
+                        add_button(ui, button, Vec2::new(0.0, size::SEGMENT), space::S10, true);
                     response.widget_info(|| {
                         WidgetInfo::selected(WidgetType::RadioButton, true, selected, *label)
                     });
