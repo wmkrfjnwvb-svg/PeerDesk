@@ -3,6 +3,55 @@
 会话没了也能接上：每一项写了分支、最后的提交、做到哪、下一步。决定和方案的详细内容在各自的文档里，这里只是索引。
 分工照 CLAUDE.md：主会话调度、审查、合并、做产品；diskagent 会话做仿真框架；指纹（`crates/e2e/golden/fingerprints.txt`）只由主会话改。
 
+## 0. 现状（2026-12-05 晚）
+
+- `v1` = b39fa71（#107 修复已合，Linux CI 过；144 次无显著退步，PSNR p10 +0.3 dB 显著；大屏 Wi-Fi 过）。
+- **测试包候选 `claude/pkg-1205`** = v1 + 显卡纹理编码 + Chrome 编码器移植（NVIDIA 不跳过、SPS 按接收端能力检查）+ 解码测量 + FineTimer + 解码读回 0b。
+  - 6644d9d 的 [qsv] 实机：Intel 编码画质和移植前逐项相同；按显卡 MFTEnum2 找到编码器。Android 任务失败是外部 Gradle 插件（paparazzi 2.0.0-alpha05）解析不到，和改动无关。
+  - **解码实测（Iris Xe）**：DXVA 确实在用、当次交出不攒帧；但解码 0.9 ms、Lock2D 读回 13.1 ms（2240×1400；1080p 6.7 ms），比纯 CPU 解码还慢。
+    Windows 控制端“慢”的根因是读回，不是软解。0b（暂存纹理读回，FFmpeg 做法）已合进 d9d3924，[qsv][win] 在跑：看三条读回路径逐字节一致、读回降到多少。
+  - 下一步：实机数据好 → `[mac]` → 合进 v1 → `[pkg]` 打包给产品负责人。
+- **解码移植**（`claude/win-decode`，本地提交未推送，已有备份分支 `claude/win-decode-wip`）：步骤 1 DXVA 数据层（57045b4）、步骤 2 解码状态机（7a8bd0a、4fa574d：丢包只请求关键帧、等关键帧不换解码器、consumed 防重复解码、解出就交不攒帧、B 片报错）、0b（793cca2）。
+  步骤 3（D3D11 后端 + 和 MfDecoder 逐字节比较）等 0b 数据回来再做。合并时 THIRD_PARTY_NOTICES 有两个 Chromium 节要并成一节；无特性的 cros-codecs 在 macOS/Android 目标没验证过能编。
+- **Fable**（`claude/wifi-txop`）：发送闸门仿真（TickGate）、12-05 复刻和对照做完（对照证明闸门是原因）；正在：rebase 到 v1、复刻加到 12 个种子、改码率估计（只有够大的包串能把容量往下拉，和 #107 同一规矩）。
+- 待做：仿真测量表加“PSNR 中位数”和“升回原尺寸的时刻”两列；Quick Sync 动起来时只用两成预算（QP 42–43，边缘 PSNR 约 16 dB）是动态清晰度最大的提升空间（#87）；VUI 改写（WebRTC SpsVuiRewriter）实测各编码器码流有没有写重排信息。
+
+## 00. 现状（2026-12-05 傍晚，额度用尽前）
+
+分支（都已推送）：
+- `claude/v1-107`（b39fa71）：#107 修复。一个包、发得太快的关键帧只当下限（WebRTC 探测规矩：≥5 包、≥15 ms）；指纹 14 个假编码器场景变（原来卡半分辨率，现在升回原尺寸，冻结 2→2）。
+  **待办**：本地 144 次测量（`scripts/bench-ms144.sh`）和大屏 Wi-Fi（`light_activity_on_wifi_keeps_the_rate -- --ignored`）跑完、没退步，再推到 `v1`。
+- `claude/chrome-port`（9e900e9）：Chrome MF 编码器移植（gpu_quirks.rs 清单 15 条、按显卡 MFTEnum2、sps.rs 接收端能力检查），Chromium 版本 b620a43。
+  **审查结论**：不采用 Chrome 跳过 NVIDIA 的规则（那是 WebRTC 要受约束 Baseline 才有的问题）；实测 OpenH264 0.9.10 对 Main/High（CABAC、8×8、多参考、加权预测）逐字节解对，只有 B 帧不行。所有厂商请求 Base（同移植前）。非 Intel 的场景设置按 Chrome，未上实机。
+- `claude/win-decode`（307eba2）：解码测量 `hw_quality/decode_latency`（d3df341，带 [qsv]）+ 移植计划 `docs/research/P-win-d3d11-decoder.md`。步骤 1（DXVA 数据层）有 Sonnet 代理在本地做，可能有未推送提交。
+- `claude/wifi-txop`：Fable 的发送闸门仿真、FineTimer、估计修正（本地提交，未推送）。
+
+下一步顺序：
+1. v1-107 门槛过 → 推 `v1`（Linux CI）→ `[mac][win]`。
+2. mf-texture-v1 + chrome-port + win-decode 的 d3df341 合成一个分支，推一次 `[qsv]`：确认 Intel 编码不变、量解码（是不是真走 DXVA、当次交出比例、读回耗时，按计划第 4 节判据）。
+3. 合进 v1，`[pkg]` 打 Windows/Mac 包给产品负责人测（NVIDIA、AMD 由他找机器测；Mac→Win 局域网和公网各一次）。
+4. 新发现待做：WebRTC 在发出和收到的关键帧上改写 SPS 的 VUI（`common_video/h264/sps_vui_rewriter.cc`，max_num_reorder_frames=0、max_dec_frame_buffering），
+   逼解码器解出就交、不攒帧。我们没做。OpenH264 编码器自己写了；VT、MF、QSV、NVIDIA 的码流有没有要实测（decode_latency 里加一列读 VUI）。
+   Chrome 的 H264Decoder 在没有 VUI 时按 DPB 大小推断重排帧数（会晚交帧），D3D11 解码移植的状态机要按“我们的码流无 B 帧”处理。
+5. B 帧：Chrome 的 MF 编码器只对 Qualcomm 显式设 BPictureCount=0（crbug 343748806），其余靠低延迟模式；Mac 用 AllowFrameReordering=false（不支持就报错）；D3D12 编码 PPicturePeriod=1。
+   我们 MF 显式设 0、VT 设 false。还没有运行时检查 B 片（slice_qp.rs 遇 B 片返回 None），出现就该当硬件失败。
+
+## 000. 现状（2026-12-05 下午，主会话）——恢复从这里开始，下面 §00 是上午的
+
+- **v1 = `2c6c447`**（#107 合成一个提交，指纹已更新）。CI 47495023603 **没过**：真实二进制回环会话停在 640×360，
+  不升回 1280×720（`crates/client/tests/binary.rs:168`），是 #107 的回退；`remote::tests` 也有失败，待查。
+  线索：起步探测把容量拉到约 29 Mbps，但日志里没有“编码分辨率 500‰ → 1000‰”；半尺寸关键帧只有 0–1 KB、回环 RTT≈0，
+  查 `scale.rs` 的 `on_key_delivered` / `affords_full` / `full_transfer_us` / `decide` 在这种情况下为什么不升。修好前 v1 不出包。
+- **Windows 显卡直接交编码器（`claude/mf-texture-v1` 3409738）**：CI 47493533710 全过，办公室 QSV 实测准备画面 p50 0.58 ms
+  （读回 6.65 ms），准备加编码 10.38 ms（读回 18.33 ms），PSNR 相同。已审查通过，等 v1 绿了 rebase 合进去，`[mac][win]` 后出 `[pkg]`。
+- **10 ms 发送闸门**：见 `V1-sendgate.md`。Fable 在 worktree `wifi-txop`（分支 `claude/wifi-txop`）做 `[qsv]` 定位实验
+  （`crates/e2e/tests/hw_quality/send_gate.rs`），之后做仿真按拍放行部件和 12-05 复刻场景（默认不开，指纹不变），再改估计算法。
+  仿真导出工具备份在远端 `claude/sim-pdsr-wip`（e1be089）。
+- **手机控 Mac 98 分 vs Mac 控 Windows 80 分**：对比和修法见 `V1-sendgate.md` §3。下次实测分开测局域网和公网。
+- **#111**：运动中静止区域的 QP 被 `refine_floor` 的代价上限卡在 28（滚动前起步粗时），等下次带硬件 QP 的实测再定。
+- **Folio（#108）暂停**（产品负责人 12-05：先把核心解决）：WIP 在 `claude/folio-stage0`（8cc18d3），备份 `claude/folio-stage0-save`。
+- 远端备份分支：`claude/folio-stage0-save`、`claude/mf-texture-v1-save`、`claude/sim-pdsr-wip`、本分支 `claude/docs-1205`（只有文档）。
+
 ## 00. 现状（2026-12-05，主会话，产品负责人额度用完要求保存）——恢复从这里开始
 
 目标不变（12-04 定）：清晰度达标，画面和操作延迟流畅，行业第一；全自动测，额度用到 80% 时出 1.0。界面等非核心先不管。
