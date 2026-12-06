@@ -13,14 +13,14 @@ egui 不在它的 stack 列表里，桌面规则参考 winui / wpf：焦点环�
 
 | 推荐值 | 处理 | 理由 |
 |---|---|---|
-| 主色 #6366F1，字上用 #000 | **改**：浅色 `#4F46E5`、深色 `#8B93FF`；按钮字浅色用白、深色用 `#111318` | 白字配 #6366F1 只有 4.47:1，不到 4.5；#4F46E5 是 6.29:1。黑字配靛蓝在界面里很怪 |
+| 主色 #6366F1，字上用 #000 | **改**：科技蓝，浅色 `#1667E8`、深色 `#4D9BFF`；按钮字浅色用白、深色用 `#111318` | 产品负责人 12-06 定：靛蓝“有点飘”，在稳重蓝、科技蓝、品牌青、靛蓝四套里选了科技蓝。白字配 #1667E8 是 5.07:1 |
 | 背景 #F5F3FF、边框 #E0E7FF（带紫） | **不用**，沿用现有冷灰中性色（theme.rs） | 桌面工具长时间看，中性底更不累；紫调底会让状态绿、警告黄偏色；现有灰已过对比度 |
 | 强调绿 #059669 | **改**为 `#047857`（浅）/ `#34D399`（深），只用于“在线”和成功 | 绿在白底 #059669 只有 3.8:1，当文字不够 |
 | Inter | **保留**，加中文回退 | 客户端已自带 Inter + Noto Sans SC（fonts.rs），终端用 JetBrains Mono，不引入新字体 |
 | 滚动淡入动效、页面最大宽 1200 | **不用** | 桌面应用，不是网页；动效只用于状态变化（见 §6） |
 | 触屏 44 px 目标 | **改为桌面密度**：控件 36/32 px，行 44 px | 对标 Parsec、ToDesk；密度 7 |
 
-产品负责人要决定的：主色是否从现有青绿（#0B7A75）换成靛蓝。见文末“待决定”。设计稿按靛蓝做，青绿对照列在 §8。
+主色已定（产品负责人 12-06）：科技蓝。logo 里的青色点缀不变（它是品牌标志，不是界面主色）。
 
 ## 1. 原则（给每个界面用）
 
@@ -49,11 +49,11 @@ egui 不在它的 stack 列表里，桌面规则参考 winui / wpf：焦点环�
 | line-strong | #B9C0C9 | #4B525E | 输入框边框、按钮边框 |
 | hover | #EEF0F3 | #272B33 | 悬停 |
 | track | #E7EAEE | #2A2F38 | 进度条底、开关底 |
-| accent **改值** | #4F46E5 | #8B93FF | 主按钮底、选中、进度。白字 6.29；深色字 #111318 6.83 |
-| accent-text **新** | #4338CA | #A5B4FC | 链接、选中行文字，7.9 / 8.5 |
-| accent-soft **新** | #EEF0FF | #232650 | 选中行底、徽标底 |
+| accent **改值** | #1667E8 | #4D9BFF | 主按钮底、选中、进度。白字 5.07；深色字 #111318 6.59 |
+| accent-text **新** | #1257C7 | #8CC0FF | 链接、选中行文字；对白底 6.53，对 accent-soft 5.74；深色对 surface 9.12 |
+| accent-soft **新** | #E8F1FF | #13294A | 选中行底、徽标底 |
 | on-accent | #FFFFFF | #111318 | 主按钮字 |
-| ring **新** | #4F46E5 | #A5B4FC | 焦点环，对 surface ≥ 3:1 |
+| ring **新** | #1667E8 | #8CC0FF | 焦点环，对 surface ≥ 3:1 |
 | ok / ok-soft / ok-text | #047857 / #E6F6EE / #065F46 | #34D399 / #12332A / #6EE7B7 | 在线、成功。状态点在白底 5.5:1 |
 | warn / warn-soft / warn-text | #B45309 / #FFF6EA / #8A4A06 | #F0A44B / #3A2A14 / #F5BD7A | 网络差、要处理，文字 6.4 / 8.2 |
 | danger / danger-soft / danger-text | #C2362F / #FDEEEC / #A3241E | #F0786F / #3D1B19 / #F7A099 | 失败、重启关机确认。danger 底白字 5.44 |
@@ -136,9 +136,9 @@ egui 不在它的 stack 列表里，桌面规则参考 winui / wpf：焦点环�
 | theme.rs 现有 | 设计稿 | 变化 |
 |---|---|---|
 | bg / surface / ink / on_ink / muted / disabled / line / line_strong / line_soft / hover / row_hover / track | 同值 | 不变 |
-| accent.solid #0B7A75 / #3CC5B8（青绿） | #4F46E5 / #8B93FF | **改值**（待决定；保留青绿的话，所有“accent*”令牌改回现值，其余设计不变，青绿 solid 与白字对比 5.2:1） |
-| accent.soft #E3F2F1 / #123331 | #EEF0FF / #232650 | **改值** |
-| accent.text #075955 / #6FD9CF | #4338CA / #A5B4FC | **改值** |
+| accent.solid #0B7A75 / #3CC5B8（青绿） | #1667E8 / #4D9BFF | **改值**（科技蓝，已定） |
+| accent.soft #E3F2F1 / #123331 | #E8F1FF / #13294A | **改值** |
+| accent.text #075955 / #6FD9CF | #1257C7 / #8CC0FF | **改值** |
 | 状态色：success（绿）、warning、danger、neutral 四组 solid/soft/text | ok、warn、danger、neutral 同结构 | **改值**：ok solid 浅色 → #047857 / 深 #34D399（对比度）；warn、danger、neutral 不变 |
 | danger_fill、ON_DANGER | 同 | 不变 |
 | shadow | 同 | 不变 |
