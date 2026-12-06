@@ -105,7 +105,8 @@ fn ended(v: &ViewHandle, seen: &mut Log<ViewEvent>) -> Result<Summary, NetError>
         | ViewEvent::Notice(_)
         | ViewEvent::Clipboard(_)
         | ViewEvent::Quality(_)
-        | ViewEvent::Peer(..) => {
+        | ViewEvent::Peer(..)
+        | ViewEvent::SwitchFailed { .. } => {
             panic!("不是 Ended")
         }
     }
@@ -444,6 +445,11 @@ impl TestServer {
             pin,
         }
     }
+
+    /// 信令停了（服务器连不上），中继照常转发：已经走中继的会话不受影响，新的拨号都失败。
+    fn stop_signaling(&self) {
+        self.node.close();
+    }
 }
 
 impl Drop for TestServer {
@@ -619,6 +625,7 @@ fn a_session_without_a_picture_works_while_the_screen_is_locked_and_can_be_kicke
         local(port, None),
         "pw",
         ctrl_dir.clone(),
+        RelayPolicy::Ask,
         repaint,
     );
     let mut seen = Log::new();
@@ -713,8 +720,10 @@ fn picture_and_files_run_side_by_side_on_their_own_connections() {
         local(port, None),
         "pw",
         ctrl_dir.clone(),
+        RelayPolicy::Never,
         repaint,
     );
+    assert_eq!(files.relay_setting(), RelayPolicy::Never);
     let mut files_seen = Log::new();
     wait_for(
         || files.poll(),
@@ -925,6 +934,193 @@ fn relay_session_upgrades_to_direct() {
     }
 }
 
+/// 等到下一帧画面（之前的丢掉），没有就带上两边的事件报错。
+fn next_frame(v: &ViewHandle, h: &HostHandle, seen: &mut Log<ViewEvent>, when: &str) {
+    let _ = v.frames().take();
+    let deadline = Instant::now() + WAIT;
+    while v.frames().take().is_none() {
+        if Instant::now() >= deadline {
+            let mut hs = Log::new();
+            hs.all.extend(h.poll());
+            seen.all.extend(v.poll());
+            panic!("{when}没有画面\nview {:?}\nhost {:?}", seen.all, hs.all);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn connected_on(route: Route) -> impl Fn(&ViewEvent) -> bool {
+    move |e| matches!(e, ViewEvent::Connected { route: r, .. } if *r == route)
+}
+
+/// 用户在工具条上换路径（`docs/design/peerdesk/pages/relay.md` 的“用户切换路径”）：改用中继、改回直连
+/// 都在后台建好新连接再换，画面接着来，不算断线重连；改用中继之后这次访问不再自动升级回直连。
+#[test]
+fn switching_paths_both_ways_keeps_the_session() {
+    let (server_dir, host_dir, ctrl_dir) = (temp_dir("s-sw"), temp_dir("h-sw"), temp_dir("c-sw"));
+    let server = TestServer::start(&server_dir);
+    // 先走中继、1 秒后自动升级成直连：用来证明改用中继之后不再自动升级
+    let (h, _, v, mut seen) =
+        relay_session_with(&server, &host_dir, &ctrl_dir, PathPolicy::RelayFirst);
+    wait_for(|| v.poll(), &mut seen, connected_on(Route::Direct));
+    assert_eq!(v.counts().route, Some(Route::Direct));
+    // 没在问用户（打不通才问），回答无效
+    assert_eq!(v.relay_question(), None);
+    assert!(!v.answer_relay(RelayAnswer::Use));
+    assert!(!v.relay_expired());
+    // 要求换到正在用的路径：不用换，既没有新连接也不报失败
+    let mark = seen.all.len();
+    v.switch_path(Route::Direct);
+    std::thread::sleep(Duration::from_millis(300));
+    seen.all.extend(v.poll());
+    assert!(
+        !seen.all.iter().skip(mark).any(|e| matches!(
+            e,
+            ViewEvent::Connected { .. } | ViewEvent::SwitchFailed { .. }
+        )),
+        "{:?}",
+        seen.all
+    );
+    seen.next = seen.all.len();
+
+    // 改用中继：换成功是一个新的 Connected（走中继），画面接着来
+    v.switch_path(Route::Relay);
+    wait_for(|| v.poll(), &mut seen, connected_on(Route::Relay));
+    next_frame(&v, &h, &mut seen, "改用中继后");
+    let counts = v.counts();
+    assert_eq!(counts.route, Some(Route::Relay));
+    assert!(
+        counts.rtts.direct_us.is_some(),
+        "只拨了中继，直连的往返沿用之前的（工具条据此建议改回直连）：{counts:?}"
+    );
+    // 自动升级在 1 秒后就会试：等 3 秒，还在中继上
+    std::thread::sleep(Duration::from_secs(3));
+    let mark = seen.all.len();
+    seen.all.extend(v.poll());
+    assert!(
+        !seen.all.iter().skip(mark).any(connected_on(Route::Direct)),
+        "用户选了中继，不再自动升级：{:?}",
+        seen.all
+    );
+    assert_eq!(v.counts().route, Some(Route::Relay));
+    // 会话还活着：每秒的链路质量照常来（测试画面的脚本几秒就放完、之后静止，静止时不发帧，所以这里不等新画面）
+    seen.next = seen.all.len();
+    wait_for(
+        || v.poll(),
+        &mut seen,
+        |e| matches!(e, ViewEvent::Quality(_)),
+    );
+
+    // 改回直连
+    v.switch_path(Route::Direct);
+    wait_for(|| v.poll(), &mut seen, connected_on(Route::Direct));
+    next_frame(&v, &h, &mut seen, "改回直连后");
+    seen.all.extend(v.poll());
+    assert!(
+        !seen.all.iter().any(|e| matches!(
+            e,
+            ViewEvent::Reconnecting { .. } | ViewEvent::Ended(_) | ViewEvent::SwitchFailed { .. }
+        )),
+        "换路径不算断线重连：{:?}",
+        seen.all
+    );
+    drop(v);
+    drop(h);
+    drop(server);
+    for dir in [server_dir, host_dir, ctrl_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 改回直连没成功（这里是服务器连不上）：告诉界面原因，会话留在中继上，画面照常。
+#[test]
+fn a_failed_switch_back_to_direct_keeps_the_relay_session() {
+    let (server_dir, host_dir, ctrl_dir) = (temp_dir("s-sf"), temp_dir("h-sf"), temp_dir("c-sf"));
+    let server = TestServer::start(&server_dir);
+    let (h, _, v, mut seen) = relay_session(&server, &host_dir, &ctrl_dir);
+    next_frame(&v, &h, &mut seen, "走中继时");
+    server.stop_signaling();
+    v.switch_path(Route::Direct);
+    let failed = wait_for(
+        || v.poll(),
+        &mut seen,
+        |e| matches!(e, ViewEvent::SwitchFailed { .. }),
+    );
+    let ViewEvent::SwitchFailed { to, why, reason } = failed else {
+        panic!("{failed:?}")
+    };
+    assert_eq!(to, Route::Direct);
+    assert!(!why.is_empty());
+    assert_ne!(reason, Reason::Cancelled, "{why}");
+    // 会话还在中继上，画面照常；界面状态不变（还是连着）
+    next_frame(&v, &h, &mut seen, "改回直连失败后");
+    assert_eq!(v.counts().route, Some(Route::Relay));
+    seen.all.extend(v.poll());
+    assert!(
+        !seen
+            .all
+            .iter()
+            .any(|e| matches!(e, ViewEvent::Ended(_) | ViewEvent::Reconnecting { .. })),
+        "{:?}",
+        seen.all
+    );
+    let phase = crate::gui::state::ViewPhase::Connecting;
+    let phase = seen
+        .all
+        .iter()
+        .fold(phase, |p, e| p.apply(e, &crate::gui::i18n::ZH));
+    assert!(
+        matches!(
+            phase,
+            crate::gui::state::ViewPhase::Connected {
+                route: Route::Relay,
+                ..
+            }
+        ),
+        "{phase:?}"
+    );
+    drop(v);
+    drop(h);
+    drop(server);
+    for dir in [server_dir, host_dir, ctrl_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 直接连地址的会话不经过服务器，没有别的路径可换：说明原因，会话照常。
+#[test]
+fn a_direct_address_session_has_no_other_path() {
+    let (host_dir, ctrl_dir) = (temp_dir("h-addr-sw"), temp_dir("c-addr-sw"));
+    let (h, port, _) = host(&host_dir, "pw", None);
+    let (repaint, _) = counter();
+    let v = start_view(local(port, None), "pw", ctrl_dir.clone(), repaint);
+    let mut seen = Log::new();
+    wait_for(|| v.poll(), &mut seen, connected_on(Route::Direct));
+    v.switch_path(Route::Relay);
+    let failed = wait_for(
+        || v.poll(),
+        &mut seen,
+        |e| matches!(e, ViewEvent::SwitchFailed { .. }),
+    );
+    assert!(
+        matches!(
+            failed,
+            ViewEvent::SwitchFailed {
+                to: Route::Relay,
+                reason: Reason::Other,
+                ..
+            }
+        ),
+        "{failed:?}"
+    );
+    next_frame(&v, &h, &mut seen, "换路径失败后");
+    drop(v);
+    drop(h);
+    for dir in [host_dir, ctrl_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// 一次只服务一个控制端：另一个控制端（另一个身份）连上来先排队，第一个断开后接着服务它。
 #[test]
 fn a_second_controller_waits_until_the_first_leaves() {
@@ -1080,7 +1276,8 @@ fn server_crash_shows_reconnecting_then_gives_up() {
             | ViewEvent::Notice(_)
             | ViewEvent::Clipboard(_)
             | ViewEvent::Quality(_)
-            | ViewEvent::Peer(..)) => panic!("{other:?}"),
+            | ViewEvent::Peer(..)
+            | ViewEvent::SwitchFailed { .. }) => panic!("{other:?}"),
         }
     };
     assert_eq!(

@@ -1493,12 +1493,14 @@ impl App {
         let again: Box<dyn Fn() -> super::session::ViewHandle> = {
             let (target, password, purpose) = (target.clone(), password.clone(), intent.purpose());
             let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
+            let relay = self.relay_policy;
             Box::new(move || {
                 start_view_for(
                     purpose,
                     target.clone(),
                     &password,
                     dir.clone(),
+                    relay,
                     Arc::clone(&repaint),
                 )
             })
@@ -1508,6 +1510,7 @@ impl App {
             target.clone(),
             &password,
             self.data_dir.clone(),
+            self.relay_policy,
             Arc::clone(&self.repaint),
         );
         // 进度和失败原因显示在连接表单下面（见 `connect_feedback`），不再另外写一条状态；
@@ -2928,7 +2931,7 @@ impl App {
         ui.add_space(space::S12);
     }
 
-    /// “打不通时”：每次询问、自动用中继、不用中继。先做界面和配置项，网络层接入后按它决定。
+    /// “打不通时”：每次询问、自动用中继、不用中继。新连接按它决定（见 `relay::plan`）。
     fn relay_policy_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         panel(ui, p, |ui| {
@@ -2946,8 +2949,6 @@ impl App {
                     Err(e) => Status::error(e.to_string()),
                 };
             }
-            ui.add_space(space::S6);
-            let _ = muted(ui, p, s.relay_pending);
         });
     }
 
@@ -3218,7 +3219,7 @@ impl App {
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             ui.spacing_mut().item_spacing.y = space::S2;
             ui.add_space(space::S8);
-            // 从下往上排：品牌块、语言和外观、分隔线、网络、服务器
+            // 从下往上排：品牌块、语言和外观、中继额度、分隔线、网络、服务器
             let brand = ui
                 .horizontal(|ui| {
                     ui.add_space(space::S4);
@@ -3262,6 +3263,17 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     self.appearance_switch(ui, p);
                 });
+            });
+            // 语言、外观那一行上面：中继额度（1.0 预览版不计费；连的是自建服务器时写“自建服务器”）
+            ui.add_space(space::S4);
+            ui.horizontal(|ui| {
+                ui.add_space(space::S10);
+                let line = super::relay::sidebar_line(self.server.is_custom(), s);
+                ui.add(
+                    egui::Label::new(text(line, font::CAPTION, Weight::Regular).color(p.muted))
+                        .wrap(),
+                )
+                .on_hover_text(s.relay_hint);
             });
             ui.add_space(space::S6);
             ui.separator();
@@ -3448,6 +3460,7 @@ impl eframe::App for App {
         let mut open_terminal = None;
         let mut pasted = None;
         let mut stopped: Vec<String> = Vec::new();
+        let mut relay_auto = false;
         // 重启对方电脑后在等它回来的窗口：把订阅看到的对方状态交给它
         for (viewer, _) in &mut self.views {
             // 关画面窗口时要问“还有文件在传，继续在后台吗”：告诉它这台设备上还有几个没传完
@@ -3480,6 +3493,7 @@ impl eframe::App for App {
             if outcome.stop_transfers {
                 stopped.push(viewer.title().to_owned());
             }
+            relay_auto |= outcome.relay_auto;
             // 认证通过、握手完成（对方的系统和电脑名到了）才记进最近连接：以前链路一通就记，
             // 那时名字还没到，记录里一直没有电脑名；密码输错的连接也被记了进去
             if outcome.established {
@@ -3491,6 +3505,13 @@ impl eframe::App for App {
         });
         for title in stopped {
             self.files.stop_device(&title);
+        }
+        // 弹框里勾了“以后打不通时自动用中继”：设置跟着改（设置页的“打不通时”也变成自动）
+        if relay_auto && self.relay_policy != super::settings::RelayPolicy::Auto {
+            self.relay_policy = super::settings::RelayPolicy::Auto;
+            if let Err(e) = self.relay_policy.save(&self.data_dir) {
+                self.status = Status::error(e.to_string());
+            }
         }
         if let Some((title, origin, name)) = pasted {
             self.on_paste(&title, origin, &name);

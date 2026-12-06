@@ -150,7 +150,8 @@ impl Event {
 
 impl Event {
     /// 访问驱动的事件换成给界面的事件。剪贴板事件没有对应的（手机端第一版不同步剪贴板，
-    /// `ViewEnv::clipboard` 给的是 `None`，不会有这个事件），为 `None`。
+    /// `ViewEnv::clipboard` 给的是 `None`，不会有这个事件），为 `None`；换路径没换成也是（手机端还没有
+    /// 换路径的按钮，不会发出要求）。
     #[must_use]
     pub fn from_view(event: viewer::ViewEvent) -> Option<Self> {
         Some(match event {
@@ -176,7 +177,9 @@ impl Event {
                 reason: Reason::of_text(&text),
                 text,
             },
-            viewer::ViewEvent::Clipboard(_) => return None,
+            viewer::ViewEvent::Clipboard(_) | viewer::ViewEvent::SwitchFailed { .. } => {
+                return None
+            }
         })
     }
 

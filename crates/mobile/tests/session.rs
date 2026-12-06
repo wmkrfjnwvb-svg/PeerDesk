@@ -496,6 +496,14 @@ fn view_events_become_ui_events() {
         None
     );
     assert_eq!(
+        Event::from_view(ViewEvent::SwitchFailed {
+            to: peerdesk_net::rendezvous::Path::Direct,
+            why: "打不通".into(),
+            reason: Reason::NoRoute,
+        }),
+        None
+    );
+    assert_eq!(
         Event::from_view(ViewEvent::Reconnecting {
             attempt: 1,
             why: "timed out".into(),

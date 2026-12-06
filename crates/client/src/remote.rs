@@ -22,12 +22,13 @@ use peerdesk_net::host::{self, HostOptions, InputSink, Permissions};
 use peerdesk_net::identity::{parse_hex, to_hex};
 use peerdesk_net::netcheck::prepare_host;
 use peerdesk_net::rendezvous::{
-    answer, dial_via, fetch_nodes, register_with, Incoming, Lookup, Path as PathKind, PathPolicy,
-    Registration, Server,
+    answer, dial_with, fetch_nodes, register_with, Incoming, Lookup, Path as PathKind, PathPolicy,
+    Registration, RelayConsent, Server,
 };
 use peerdesk_net::{bench, Fingerprint, Identity, NetError, Node};
 use peerdesk_platform::CaptureOptions;
 
+use crate::gui::settings::RelayPolicy;
 use crate::source::{Opener, SourceKind, Sources};
 use crate::{parse_number, usage_error, EXIT_FAILED, EXIT_OK};
 
@@ -505,6 +506,40 @@ struct ConnectArgs {
     type_line: Option<String>,
     /// 会员令牌（空表示免费用户）。
     account: String,
+    /// 直连打不通时怎么办：`--relay`，没给时按设置文件（和桌面界面的“打不通时”是同一个）。
+    relay: RelayPolicy,
+}
+
+/// 命令行没人能点弹框：设置是“每次询问”时等于不用中继，报错里说明怎么打开。
+const CLI_RELAY_HINT: &str =
+    "命令行没人回答要不要用中继（设置里“打不通时”是每次询问），这次没有用中继；\
+     加 --relay auto 允许这次用中继，或者在设置的网络里把“打不通时”改成自动用中继";
+
+/// “打不通时”的设置用在命令行的连接上：自动用中继 → 打不通时直接用；每次询问 → 没人回答，等于不用，
+/// 报错说明怎么打开；不用中继 → 只走直连（[`relay_path`]），不碰中继。
+fn relay_consent(setting: RelayPolicy) -> RelayConsent {
+    match setting {
+        RelayPolicy::Auto | RelayPolicy::Never => RelayConsent::Allow,
+        RelayPolicy::Ask => RelayConsent::Deny(CLI_RELAY_HINT.to_owned()),
+    }
+}
+
+/// 设置成不用中继时只走直连；`--relay-only`、`--direct-only` 是这次明确要的路径，照用。
+const fn relay_path(setting: RelayPolicy, policy: PathPolicy) -> PathPolicy {
+    match setting {
+        RelayPolicy::Never => match policy {
+            PathPolicy::Auto | PathPolicy::RelayFirst => PathPolicy::DirectOnly,
+            PathPolicy::DirectOnly | PathPolicy::RelayOnly => policy,
+        },
+        RelayPolicy::Ask | RelayPolicy::Auto => policy,
+    }
+}
+
+/// `--relay` 的值：auto、ask、never。
+fn parse_relay(value: Option<&str>) -> Result<RelayPolicy, String> {
+    let text = value.ok_or("--relay 需要一个值：auto、ask 或 never")?;
+    RelayPolicy::from_code(text)
+        .ok_or_else(|| format!("--relay 只能是 auto、ask 或 never，不是 {text}"))
 }
 
 fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
@@ -519,6 +554,7 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
     };
     let (mut server, mut server_pin, mut device) = (None, None, None);
     let (mut relay_only, mut direct_only) = (false, false);
+    let mut relay = None;
     let mut parsed = ConnectArgs {
         target: Target::Addr(([0, 0, 0, 0], 0).into()),
         pin: None,
@@ -529,6 +565,7 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
         snapshot: None,
         account: String::new(),
         type_line: None,
+        relay: RelayPolicy::default(),
     };
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
@@ -538,6 +575,10 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
             "--server-pin" => server_pin = Some(parse_fingerprint(flag, it.next())?),
             "--device" => device = Some(parse_device(flag, it.next())?),
             "--relay-only" => relay_only = true,
+            "--relay" => relay = Some(parse_relay(it.next().map(String::as_str))?),
+            other if other.starts_with("--relay=") => {
+                relay = Some(parse_relay(other.strip_prefix("--relay="))?);
+            }
             "--account" => parsed.account = it.next().ok_or("--account 需要一个值")?.clone(),
             "--direct-only" => direct_only = true,
             "--data-dir" => parsed.data_dir = it.next().ok_or("--data-dir 需要一个值")?.into(),
@@ -561,6 +602,8 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
         (false, true) => PathPolicy::DirectOnly,
         (false, false) => PathPolicy::Auto,
     };
+    // 没给 --relay 时按设置文件（数据目录可能在后面的 --data-dir 里，所以放到最后读）
+    parsed.relay = relay.unwrap_or_else(|| RelayPolicy::load(&parsed.data_dir));
     parsed.target = match (addr, server_of(server, server_pin)?, device) {
         (Some(addr), None, None) if policy == PathPolicy::Auto => Target::Addr(addr),
         (None, Some(server), Some(device)) if parsed.pin.is_none() => {
@@ -571,7 +614,7 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
             Target::Device {
                 server,
                 device,
-                policy,
+                policy: relay_path(parsed.relay, policy),
             }
         }
         (None, None, None) => {
@@ -663,7 +706,9 @@ async fn connect_session(
                     .into_iter()
                     .filter(|n| n.addr != server.addr),
             );
-            let dialed = dial_via(node, &servers, &device, policy, &args.account).await?;
+            let consent = relay_consent(args.relay);
+            let dialed =
+                dial_with(node, &servers, &device, policy, &args.account, &consent).await?;
             if let Ok(nodes) = fetch_nodes(node, &server).await {
                 if !nodes.is_empty() {
                     let _ = save_nodes(&args.data_dir, &nodes);
@@ -1420,7 +1465,8 @@ mod tests {
             (Some("--relay-only"), PathPolicy::RelayOnly),
             (Some("--direct-only"), PathPolicy::DirectOnly),
         ] {
-            let mut args = strings(&["--server", "127.0.0.1:7", "--device", &fp]);
+            // 给了 --relay：不受这台电脑上设置文件的影响
+            let mut args = strings(&["--server", "127.0.0.1:7", "--device", &fp, "--relay", "ask"]);
             args.extend(flag.map(str::to_owned));
             let parsed = parse_connect(&args).unwrap();
             // 设备的指纹同时是要核对的指纹
@@ -1434,6 +1480,68 @@ mod tests {
             parse_connect(&strings(&["127.0.0.1:7"])).unwrap().target,
             Target::Addr(_)
         ));
+    }
+
+    /// “打不通时”的设置接到命令行：没给 --relay 时按设置文件；不用中继只走直连（明确的 --relay-only 照用）；
+    /// 每次询问在命令行等于不用中继，报错说明怎么打开。
+    #[test]
+    fn the_relay_setting_reaches_the_command_line() {
+        let fp = "cd".repeat(32);
+        let dir = temp_dir("relay-setting");
+        let parse = |extra: &[&str]| {
+            let mut args = strings(&["--server", "127.0.0.1:7", "--device", &fp]);
+            args.extend(strings(extra));
+            args.extend(strings(&["--data-dir", dir.to_str().unwrap()]));
+            parse_connect(&args)
+        };
+        let on = |parsed: &ConnectArgs, want: PathPolicy| matches!(parsed.target, Target::Device { policy, .. } if policy == want);
+        // 没有设置文件：每次询问
+        let parsed = parse(&[]).unwrap();
+        assert_eq!(parsed.relay, RelayPolicy::Ask);
+        assert!(on(&parsed, PathPolicy::Auto));
+        // 设置成不用中继：只走直连
+        RelayPolicy::Never.save(&dir).unwrap();
+        let parsed = parse(&[]).unwrap();
+        assert_eq!(parsed.relay, RelayPolicy::Never);
+        assert!(on(&parsed, PathPolicy::DirectOnly));
+        assert!(on(
+            &parse(&["--relay-only"]).unwrap(),
+            PathPolicy::RelayOnly
+        ));
+        // 参数比设置文件优先，两种写法都认
+        let parsed = parse(&["--relay", "auto"]).unwrap();
+        assert_eq!(parsed.relay, RelayPolicy::Auto);
+        assert!(on(&parsed, PathPolicy::Auto));
+        assert_eq!(parse(&["--relay=ask"]).unwrap().relay, RelayPolicy::Ask);
+        for bad in [&["--relay", "maybe"][..], &["--relay"], &["--relay="]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(matches!(
+            relay_consent(RelayPolicy::Auto),
+            RelayConsent::Allow
+        ));
+        assert!(matches!(
+            relay_consent(RelayPolicy::Never),
+            RelayConsent::Allow
+        ));
+        // 命令行没人能回答：每次询问等于不用中继，错误里写怎么打开
+        assert!(matches!(
+            relay_consent(RelayPolicy::Ask),
+            RelayConsent::Deny(hint) if hint.contains("--relay auto") && hint.contains("自动用中继")
+        ));
+        assert_eq!(
+            relay_path(RelayPolicy::Never, PathPolicy::RelayFirst),
+            PathPolicy::DirectOnly
+        );
+        assert_eq!(
+            relay_path(RelayPolicy::Never, PathPolicy::DirectOnly),
+            PathPolicy::DirectOnly
+        );
+        assert_eq!(
+            relay_path(RelayPolicy::Auto, PathPolicy::RelayFirst),
+            PathPolicy::RelayFirst
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 把节点列表固定为 `nodes` 的目录，中继交给单机目录。
@@ -1763,6 +1871,9 @@ mod tests {
             &pin,
             "--data-dir",
             ctrl_dir.to_str().unwrap(),
+            // 不用中继：只走直连（本机上直连通）
+            "--relay",
+            "never",
             // 足够解出第一帧：覆盖率构建（插桩、未优化）里第一帧要一两秒。
             "--seconds",
             "3",
