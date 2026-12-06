@@ -62,6 +62,7 @@ pub mod recorder;
 pub mod rendezvous;
 pub mod safety;
 pub mod service;
+pub mod side;
 pub mod sidechannel;
 pub mod stream;
 #[cfg(feature = "terminal")]
