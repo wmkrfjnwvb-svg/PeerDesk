@@ -88,6 +88,13 @@ const MIN_BPS: u64 = 64_000;
 /// 但每次换编码器要出一个关键帧，不能试得太勤。RustDesk 是连续失败 3 次才停用硬件（`P-industry.md` 主题 2）。
 #[cfg(feature = "soft")]
 const HW_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+/// 硬件编码器丢帧之后学到的码率下限，每这么久没再丢帧就减半一次，减到按尺寸算的下限以下就不要了。
+///
+/// 丢帧可能只是一时的：VideoToolbox 的低延迟码控在一个大关键帧之后要“还债”，紧接着的几帧会被丢（2026-12-06
+/// Mac 日志：原尺寸关键帧之后在 6.4 Mbps、25 Mbps 下都丢过帧）。下限只升不降的话，开头一次丢帧就让整场会话按
+/// 30 Mbps 编，传输层的码率管不住帧的大小，窄带上一帧要送几百毫秒。减半而不是清零：下限真的需要时，
+/// 回落一档只多丢一帧，就又翻回来。
+const HW_FLOOR_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
 /// 一场会话里最多再试这么多次，还出错就一直用软件编码。
 const HW_RETRY_MAX: u32 = 3;
 /// 硬件编码器的码率不能低到放不下一帧：每个像素至少按这么多分之一字节算一帧的量（0.02 比特每像素，
@@ -1175,6 +1182,10 @@ pub struct H264Encoder {
     hw_floor: u64,
     /// 上一次交给硬件编码器的码率。
     hw_last_bps: u64,
+    /// 学到的下限上次抬高、确认（按它编还丢帧）或减半的时刻；`None`：没有学到的下限。
+    hw_floor_at: Option<std::time::Instant>,
+    /// 学到的下限多久没再丢帧就减半（见 [`HW_FLOOR_HOLD`]；测试里改）。
+    hw_floor_hold: std::time::Duration,
     hw_open: HardwareOpener,
     /// 硬件编码器的输入（NV12），每帧复用。
     nv12: Vec<u8>,
@@ -1198,8 +1209,8 @@ pub struct H264Encoder {
     resize_reason: Option<&'static str>,
     /// 这一次编码各步骤的耗时（见 [`EncodeTiming`]）。
     timing: EncodeTiming,
-    /// 交给硬件编码器、还没取回的帧：每帧是否要求了关键帧（按顺序；异步编码器会攒帧）。
-    hw_sent: std::collections::VecDeque<bool>,
+    /// 交给硬件编码器、还没取回的帧：每帧是否要求了关键帧、交给它的码率（按顺序；异步编码器会攒帧）。
+    hw_sent: std::collections::VecDeque<(bool, u64)>,
     /// 和 `hw_sent` 一一对应：逐帧给 QP 的编码器，这一帧的种类和要的 QP（编码器自己管码控时为 `None`）。
     hw_sent_qp: std::collections::VecDeque<Option<(qp::Kind, u8)>>,
     /// 刚取回的这一帧交的时候要的 QP（交给 `finish`）。
@@ -1316,6 +1327,8 @@ impl H264Encoder {
             hw_retry_after: HW_RETRY_AFTER,
             hw_floor: 0,
             hw_last_bps: 0,
+            hw_floor_at: None,
+            hw_floor_hold: HW_FLOOR_HOLD,
             hw_open: open_system_hardware,
             nv12: Vec::new(),
             encoded_size: None,
@@ -1481,25 +1494,12 @@ impl H264Encoder {
                 return Hw::Off;
             }
         }
-        let asked = self.hw_sent.pop_front().unwrap_or(true);
+        let (asked, given) = self.hw_sent.pop_front().unwrap_or((true, 0));
         self.hw_out_qp = self.hw_sent_qp.pop_front().flatten();
-        // 编码器把这一帧丢了（码控放不下）：告诉发送端，这是预算不够，不是没东西要发；
-        // 同时把给它的码率下限翻倍——丢帧必须有出口，不能一直丢下去（每丢一次翻一倍，几帧之内一定放得下）
+        // 编码器把这一帧丢了（码控放不下）：告诉发送端，这是预算不够，不是没东西要发；同时抬码率下限
         self.timing.dropped = data.is_empty();
-        if data.is_empty() && self.hw_last_bps > 0 {
-            let raised = self
-                .hw_floor
-                .max(self.hw_last_bps)
-                .saturating_mul(2)
-                .min(self.max_bps);
-            if raised > self.hw_floor {
-                log::info!(
-                    "视频编码：硬件编码器在 {} kbps 下把帧丢了（码控放不下一帧），给它的码率下限抬到 {} kbps",
-                    self.hw_last_bps / 1000,
-                    raised / 1000
-                );
-                self.hw_floor = raised;
-            }
+        if data.is_empty() {
+            self.hardware_dropped(given);
         }
         // 要了关键帧、编码器却交出空帧（码率控制把它丢了：2026-11-25 CI 实测 VideoToolbox 低延迟码控
         // 300 kbps 时丢掉了强制要的关键帧）：要求还没满足，下一帧接着要；否则接收端一直等不到关键帧。
@@ -1547,6 +1547,7 @@ impl H264Encoder {
             }
         }
         let size = (u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0));
+        self.relax_hw_floor(w, h);
         // 码率不能低到放不下一帧（见 HW_FRAME_FLOOR_PIXELS_PER_BYTE）
         let bps = self.hw_bps(bps, w, h);
         let reopen = self.hw.as_ref().is_none_or(|e| e.size() != size);
@@ -1556,6 +1557,7 @@ impl H264Encoder {
             self.hw_sent_qp.clear();
             // 学到的下限是这个尺寸的，换了尺寸重新学
             self.hw_floor = 0;
+            self.hw_floor_at = None;
             match (self.hw_open)(size.0, size.1, self.fps, bps) {
                 Ok(e) => {
                     log::info!("视频编码：硬件 {}（{}×{}）", e.name(), size.0, size.1);
@@ -1598,11 +1600,66 @@ impl H264Encoder {
         Some(reopen)
     }
 
-    /// 交给硬件之后：记下要求了关键帧没有，取回的帧对上号；出错时改用软件编码。
+    /// 硬件编码器把一帧丢了（码控放不下一帧）：把给它的码率下限翻倍。丢帧必须有出口，不能一直丢下去：
+    /// 每丢一次翻一倍，几帧之内一定放得下；之后不再丢帧，下限按 [`HW_FLOOR_HOLD`] 逐步回落。
+    ///
+    /// 只看这一帧交进去时给的码率（`given`）。低于现在的下限，说明它是抬高之前交的、还在编码器流水线里的帧，
+    /// 抬高还没生效，不算新的证据（2026-12-06 Mac 日志：流水线里按旧码率交的帧被丢，下限 17 ms 内连翻两次，
+    /// 650 ms 从 629 kbps 爬到 30 Mbps，之后整场不回落）。
+    fn hardware_dropped(&mut self, given: u64) {
+        if given == 0 || given < self.hw_floor {
+            return;
+        }
+        // 按现在的下限（或更高）编还丢：下限不够。已经到顶时也记下“还在丢”，不回落
+        self.hw_floor_at = Some(std::time::Instant::now());
+        let raised = given.saturating_mul(2).min(self.max_bps);
+        if raised > self.hw_floor {
+            log::info!(
+                "视频编码：硬件编码器在 {} kbps 下把帧丢了（码控放不下一帧），给它的码率下限抬到 {} kbps",
+                given / 1000,
+                raised / 1000
+            );
+            self.hw_floor = raised;
+        }
+    }
+
+    /// 学到的码率下限每 [`HW_FLOOR_HOLD`] 没再丢帧就减半一次；减到按尺寸算的下限（`hw_floor_bps`）以下就不要了。
+    fn relax_hw_floor(&mut self, w: usize, h: usize) {
+        let Some(at) = self.hw_floor_at else {
+            return;
+        };
+        let held = at.elapsed();
+        if held < self.hw_floor_hold {
+            return;
+        }
+        // 没丢帧的时间里有几个整段（等待时长为 0 时一次清掉）
+        let halvings = held
+            .as_micros()
+            .checked_div(self.hw_floor_hold.as_micros())
+            .map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX));
+        let old = self.hw_floor;
+        let halved = old.checked_shr(halvings).unwrap_or(0);
+        if halved > hw_floor_bps(w, h).max(MIN_BPS) {
+            self.hw_floor = halved;
+            self.hw_floor_at = Some(std::time::Instant::now());
+        } else {
+            self.hw_floor = 0;
+            self.hw_floor_at = None;
+        }
+        log::info!(
+            "视频编码：硬件编码器 {} ms 没再丢帧，学到的码率下限 {} → {} kbps",
+            held.as_millis(),
+            old / 1000,
+            self.hw_floor / 1000
+        );
+    }
+
+    /// 交给硬件之后：记下要求了关键帧没有、给的码率，取回的帧对上号；出错时改用软件编码。
     fn hardware_result(
         &mut self,
         reopen: bool,
         force_key: bool,
+        bps: u64,
         plan: Option<(qp::Kind, u8)>,
         got: Result<Option<(Vec<u8>, bool)>, String>,
     ) -> Hw {
@@ -1612,7 +1669,7 @@ impl H264Encoder {
                     // 编码器没收这一帧：不会有它的输出；关键帧要求留到下一帧
                     self.force_key = force_key;
                 } else {
-                    self.hw_sent.push_back(force_key);
+                    self.hw_sent.push_back((force_key, bps));
                     self.hw_sent_qp.push_back(plan);
                     // 要求已经交给编码器了：不再对后面的帧重复要求
                     self.force_key = false;
@@ -1653,7 +1710,7 @@ impl H264Encoder {
             .hw
             .as_mut()
             .map_or(Ok(None), |enc| enc.encode(nv12, bps, force_key));
-        self.hardware_result(reopen, force_key, plan, got)
+        self.hardware_result(reopen, force_key, bps, plan, got)
     }
 
     /// 宽带、连上以后变化帧的 QP 上限（产品负责人 11-30：“刚连接上可以模糊变清晰，但是连接成功后不应该这样”）。
@@ -1779,7 +1836,7 @@ impl H264Encoder {
             match got.is_err().then(|| self.gpu_input(&handle)) {
                 Some(now @ GpuInput::Readback(_)) => self.note_gpu_input(&now),
                 Some(GpuInput::AsIs | GpuInput::GpuCopy) | None => {
-                    return Ok(self.hardware_result(reopen, force_key, plan, got));
+                    return Ok(self.hardware_result(reopen, force_key, bps, plan, got));
                 }
             }
         }
@@ -1793,7 +1850,7 @@ impl H264Encoder {
             .hw
             .as_mut()
             .map_or(Ok(None), |enc| enc.encode(nv12.data(), bps, force_key));
-        Ok(self.hardware_result(reopen, force_key, plan, got))
+        Ok(self.hardware_result(reopen, force_key, bps, plan, got))
     }
 
     /// 这一帧显卡画面怎么交给现在的硬件编码器。
@@ -3920,10 +3977,102 @@ mod tests {
         // 学到的下限留着：之后预算再小也不低于它
         assert!(enc.encode(9, &screen, true, 100).unwrap().is_some());
         assert_eq!(LAST_BPS.load(Ordering::Relaxed), 1_024_000);
+        // 2 秒没再丢帧就减半（2026-12-06 Mac 日志：下限只升不降，整场会话按 30 Mbps 编）：4 秒是两次，1024 → 256 kbps；
+        // 256 kbps 又被丢，按它翻回 512 kbps
+        enc.hw_floor_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(4));
+        assert!(enc.encode(10, &screen, true, 100).unwrap().is_none());
+        assert_eq!(LAST_BPS.load(Ordering::Relaxed), 256_000);
+        assert!(enc.timing().dropped);
+        assert_eq!(enc.hw_floor, 512_000);
+        // 很久没丢帧：减到按尺寸算的下限以下，学到的不要了，回到最低码率
+        enc.hw_floor_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60));
+        assert!(enc.encode(11, &screen, true, 100).unwrap().is_none());
+        assert_eq!(LAST_BPS.load(Ordering::Relaxed), 64_000);
+        // 等待时长为 0：一次清掉（不除以 0）
+        enc.hw_floor_hold = std::time::Duration::ZERO;
+        enc.hw_floor_at = Some(std::time::Instant::now());
+        assert!(enc.encode(12, &screen, true, 100).unwrap().is_none());
+        assert_eq!(LAST_BPS.load(Ordering::Relaxed), 64_000);
         // 按尺寸算的下限：码控的 100 ms 窗口里放得下 0.02 比特每像素的一帧
         assert_eq!(hw_floor_bps(2880, 1800), 1_036_800);
         assert_eq!(hw_floor_bps(1920, 1080), 414_720);
         assert_eq!(hw_floor_bps(0, 0), 0);
+    }
+
+    /// 回归（2026-12-06 Mac 日志）：异步的硬件编码器流水线里攒着几帧，下限抬高之前按旧码率交的帧取回来时也是
+    /// 被丢的。它们不是“新码率也放不下”的证据，不能再翻倍：下限每次生效只翻一次，停在第一个放得下的档位。
+    #[test]
+    fn frames_dropped_before_the_raised_floor_applied_do_not_raise_it_again() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static MAX_BPS: AtomicU64 = AtomicU64::new(0);
+        /// 晚两帧才交出结果、码率不到 1 Mbps 就丢帧的硬件编码器（像 VideoToolbox 的流水线）。
+        #[derive(Debug)]
+        struct Piped {
+            inner: FakeHw,
+            queue: std::collections::VecDeque<(Vec<u8>, bool)>,
+        }
+        impl HardwareEncoder for Piped {
+            fn name(&self) -> &str {
+                "流水线里攒两帧"
+            }
+            fn size(&self) -> (u32, u32) {
+                self.inner.size
+            }
+            fn encode(
+                &mut self,
+                nv12: &[u8],
+                bps: u64,
+                force_key: bool,
+            ) -> Result<Option<(Vec<u8>, bool)>, String> {
+                MAX_BPS.fetch_max(bps, Ordering::Relaxed);
+                let out = if bps < 1_000_000 {
+                    (Vec::new(), false)
+                } else {
+                    self.inner
+                        .encode(nv12, bps, force_key)?
+                        .unwrap_or((Vec::new(), false))
+                };
+                self.queue.push_back(out);
+                Ok(if self.queue.len() > 2 {
+                    self.queue.pop_front()
+                } else {
+                    None
+                })
+            }
+        }
+        fn piped(w: u32, h: u32, fps: u32, _: u64) -> Result<Box<dyn HardwareEncoder>, String> {
+            Ok(Box::new(Piped {
+                inner: FakeHw {
+                    size: (w, h),
+                    frames: 0,
+                    fail_at: 0,
+                    soft: H264Encoder::new(fps).with_hardware(fake_none),
+                    always_key: false,
+                    hold_back: false,
+                    held: None,
+                    ready: None,
+                    poll_error: false,
+                    drop_keys: 0,
+                },
+                queue: std::collections::VecDeque::new(),
+            }))
+        }
+        let mut enc = H264Encoder::new(30).with_hardware(piped);
+        let screen = picture(64, 64);
+        let mut out = None;
+        for id in 1..=40 {
+            if let Some(f) = enc.encode(id, &screen, true, 100).unwrap() {
+                out = Some(f);
+                break;
+            }
+        }
+        assert!(
+            out.is_some_and(|f| f.key),
+            "最后出帧，带着一直没满足的关键帧要求"
+        );
+        // 64 → 128 → 256 → 512 → 1024 kbps，每档只翻一次；改前流水线里的旧帧每丢一帧都翻，冲过 1 Mbps 好几倍
+        assert_eq!(MAX_BPS.load(Ordering::Relaxed), 1_024_000);
+        assert_eq!(enc.hw_floor, 1_024_000);
     }
 
     /// 读回显卡画面的时间单独记（等显卡，不是 CPU 在算）；CPU 上转换的画面没有这一项。
