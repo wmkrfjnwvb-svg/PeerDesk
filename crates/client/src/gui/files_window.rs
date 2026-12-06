@@ -138,6 +138,8 @@ pub struct FilesWindow {
     runner: Result<Runner, String>,
     /// 在远程画面里粘贴文件的几次传输（和文件管理共用上面的队列）。
     jobs: Vec<Job>,
+    /// 展开了详情的传输任务。
+    expanded: BTreeSet<u64>,
     next_job: u64,
     /// 向对方要“放哪里”的请求（任务编号，回答）。
     job_asks: Vec<(u64, Receiver<Result<Reply, String>>)>,
@@ -202,6 +204,7 @@ impl FilesWindow {
             queue: Queue::load(&data_dir),
             runner: Runner::new().map_err(|e| format!("起不了传输线程：{e}")),
             jobs: Vec::new(),
+            expanded: BTreeSet::new(),
             next_job: 0,
             job_asks: Vec::new(),
             up: Vec::new(),
@@ -517,7 +520,7 @@ impl FilesWindow {
                     }
                     self.pending.push(Pending::List { path, nav, rx });
                 } else {
-                    self.remote.error = Some("还没连上对方，等连接好再试".into());
+                    self.remote.error = Some(self.s.fm_not_connected_retry.into());
                 }
             }
         }
@@ -584,7 +587,9 @@ impl FilesWindow {
                         go_home = places.first().map(|home| home.path.clone());
                         self.remote.places = places;
                     }
-                    Ok(Ok(other)) => self.remote.error = Some(format!("对方的答复不对：{other:?}")),
+                    Ok(Ok(other)) => {
+                        self.remote.error = Some(format!("{}: {other:?}", explorer::ODD_REPLY))
+                    }
                     Ok(Err(why)) => self.remote.error = Some(why),
                     Err(Empty) => still.push(Pending::Places(rx)),
                     Err(Disconnected) => {}
@@ -605,7 +610,7 @@ impl FilesWindow {
                     Err(Empty) => still.push(Pending::List { path, nav, rx }),
                     Err(Disconnected) => {
                         self.remote.loading = false;
-                        self.remote.error = Some("对方没有回答，连接可能断了".into());
+                        self.remote.error = Some(self.s.fm_no_answer.into());
                     }
                 },
                 Pending::Made { name, rx } => match rx.try_recv() {
@@ -721,6 +726,7 @@ impl FilesWindow {
     /// 回车提交行内重命名。
     fn commit_rename(&mut self, side: Side, link: Option<&Arc<Link>>) {
         let windows = self.is_windows(side, link);
+        let strings = self.s;
         let pane = self.pane(side);
         let Some(mut edit) = pane.rename.take() else {
             return;
@@ -731,7 +737,7 @@ impl FilesWindow {
             .map(<[_]>::to_vec)
             .unwrap_or_default();
         let exists = |n: &str| listing.iter().any(|e| e.name == n);
-        match edit.commit(windows, &exists) {
+        match edit.commit(windows, &exists, strings) {
             Commit::Unchanged => {}
             Commit::Invalid => pane.rename = Some(edit),
             Commit::Do { dir, from, to } => {
@@ -776,7 +782,7 @@ impl FilesWindow {
                 if let Some(rx) = self.ask(link, request) {
                     self.pending.push(Pending::Edit(rx));
                 } else {
-                    self.remote.error = Some("还没连上对方，等连接好再试".into());
+                    self.remote.error = Some(self.s.fm_not_connected_retry.into());
                 }
             }
         }
@@ -827,9 +833,9 @@ impl FilesWindow {
     /// 新建文件夹或文件：先起一个不重名的名字建出来，列表更新后进入重命名（和资源管理器一样）。
     fn new_item(&mut self, side: Side, folder: bool, link: Option<&Arc<Link>>) {
         let base = if folder {
-            "新建文件夹"
+            self.s.fm_new_folder
         } else {
-            "新建文件.txt"
+            self.s.fm_new_file_txt
         };
         let dir = self.pane_ref(side).path.clone();
         let listing = self.pane_ref(side).tree.root_entries().to_vec();
@@ -867,10 +873,15 @@ impl FilesWindow {
             self.go(side, path.to_owned(), link);
         } else if side == Side::Local {
             if let Err(why) = super::app::open_folder(std::path::Path::new(path)) {
-                self.local.error = Some(format!("打不开 {path}：{why}"));
+                self.local.error = Some(
+                    self.s
+                        .fm_cant_open
+                        .replace("{path}", path)
+                        .replace("{why}", &why),
+                );
             }
         } else {
-            self.note = Some("对方的文件不能直接打开：选中后点“下载到本机”".into());
+            self.note = Some(self.s.fm_open_remote_hint.into());
         }
     }
 
@@ -932,7 +943,7 @@ impl FilesWindow {
             }
             Act::Properties => {
                 let pane = self.pane_ref(side);
-                self.props = Some(explorer::properties(&pane.rows(), &pane.selection));
+                self.props = Some(explorer::properties(&pane.rows(), &pane.selection, self.s));
             }
         }
     }
@@ -1170,7 +1181,7 @@ impl FilesWindow {
             || self.jobs.iter().any(Job::preparing);
         if self.open {
             let builder = ViewportBuilder::default()
-                .with_title("PeerDesk — 文件管理")
+                .with_title(self.s.fm_title)
                 .with_inner_size([1100.0, 760.0])
                 .with_min_inner_size([640.0, 420.0]);
             ctx.show_viewport_immediate(self.id, builder, |ctx, _| {
@@ -1339,6 +1350,7 @@ impl FilesWindow {
             now: Instant::now(),
             up: &is_up,
             name_of: &name_of,
+            expanded: &self.expanded,
         };
         let mut acts = Vec::new();
         for job in self.jobs.iter().filter(|j| !j.dismissed) {
@@ -1368,6 +1380,7 @@ impl FilesWindow {
             now: Instant::now(),
             up: &is_up,
             name_of: &name_of,
+            expanded: &self.expanded,
         };
         let tasks: Vec<&super::transfers::Task> = self.queue.tasks().iter().collect();
         let acts = paste_window::list(ui, &view, &tasks);
@@ -1382,6 +1395,13 @@ impl FilesWindow {
                 Action::Cancel(id) => {
                     if let Ok(r) = &mut self.runner {
                         r.cancel(&mut self.queue, id);
+                    }
+                }
+                Action::ToTop(id) => self.queue.to_top(id),
+                Action::MoveUp(id) => self.queue.move_up(id),
+                Action::Toggle(id) => {
+                    if !self.expanded.remove(&id) {
+                        self.expanded.insert(id);
                     }
                 }
                 Action::CancelAll(ids) => {
@@ -1474,11 +1494,13 @@ impl FilesWindow {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::S10;
-                    ui.label(text("对方设备", font::SMALL, Weight::Medium).color(p.muted));
+                    ui.label(
+                        text(self.s.fm_peer_device, font::SMALL, Weight::Medium).color(p.muted),
+                    );
                     let current = self
                         .session
                         .clone()
-                        .unwrap_or_else(|| "（没有远程会话）".into());
+                        .unwrap_or_else(|| self.s.fm_no_session.into());
                     egui::ComboBox::from_id_salt("files-session")
                         .selected_text(current)
                         .show_ui(ui, |ui| {
@@ -1495,22 +1517,11 @@ impl FilesWindow {
                             }
                         });
                     if sessions.is_empty() {
-                        ui.label(
-                            RichText::new("先连上一台设备：文件管理走远程会话的连接")
-                                .color(p.muted),
-                        );
+                        ui.label(RichText::new(self.s.fm_need_session).color(p.muted));
                     } else if link.is_none() {
-                        ui.label(
-                            RichText::new("对方版本太旧（不支持文件管理）或还没连上")
-                                .color(p.relay.text),
-                        );
+                        ui.label(RichText::new(self.s.fm_old_or_offline).color(p.relay.text));
                     } else if !Self::ops(Side::Remote, link) {
-                        ui.label(
-                            RichText::new(
-                                "对方版本较旧：不能在对方删除、重命名、移动（升级对方后可用）",
-                            )
-                            .color(p.relay.text),
-                        );
+                        ui.label(RichText::new(self.s.fm_old_ops).color(p.relay.text));
                     }
                     if let Some(note) = &self.note {
                         ui.label(RichText::new(note).color(p.relay.text));
@@ -1580,7 +1591,7 @@ impl FilesWindow {
                     ui.horizontal(|ui| {
                         let first_dir = dragged.items.first().is_some_and(|i| i.is_dir);
                         ui.label(if first_dir { icon::FOLDER } else { icon::FILE });
-                        ui.label(dragged.image_text());
+                        ui.label(dragged.image_text(self.s));
                         if let Some(why) = self.drop_why {
                             ui.label(RichText::new(why).color(p.problem.text));
                         }
@@ -1607,8 +1618,8 @@ impl FilesWindow {
         link: Option<&Arc<Link>>,
     ) {
         let title = match side {
-            Side::Local => "本机",
-            Side::Remote => "对方",
+            Side::Local => self.s.fm_local,
+            Side::Remote => self.s.fm_remote,
         };
         ui.horizontal(|ui| {
             let focused = self.focus == side;
@@ -1621,7 +1632,7 @@ impl FilesWindow {
             // 预置位置
             let places = self.pane(side).places.clone();
             egui::ComboBox::from_id_salt(("places", title))
-                .selected_text("位置")
+                .selected_text(self.s.fm_places)
                 .show_ui(ui, |ui| {
                     for place in &places {
                         if ui
@@ -1634,28 +1645,28 @@ impl FilesWindow {
                 });
             if ui
                 .button(icon::ARROW_UP)
-                .on_hover_text("上一级（Backspace）")
+                .on_hover_text(self.s.fm_up_tip)
                 .clicked()
             {
                 self.go_parent(side, link);
             }
             if ui
                 .button(icon::ARROWS_CLOCKWISE)
-                .on_hover_text("刷新（F5）")
+                .on_hover_text(self.s.fm_refresh_tip)
                 .clicked()
             {
                 self.refresh(side, link);
             }
             if ui
                 .button(icon::FOLDER_PLUS)
-                .on_hover_text("新建文件夹")
+                .on_hover_text(self.s.fm_new_folder)
                 .clicked()
             {
                 self.new_item(side, true, link);
             }
             if ui
                 .button(icon::FILE_PLUS)
-                .on_hover_text("新建文件")
+                .on_hover_text(self.s.fm_new_file)
                 .clicked()
             {
                 self.new_item(side, false, link);
@@ -1670,10 +1681,14 @@ impl FilesWindow {
         if let Some(err) = self.pane(side).error.clone() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(&err).color(p.problem.text));
-                if let Some(hint) = explorer::error_hint(&err, side) {
+                if let Some(hint) = explorer::error_hint(&err, side, self.s) {
                     ui.label(RichText::new(hint).color(p.muted));
                 }
-                if ui.small_button(icon::X).on_hover_text("关闭").clicked() {
+                if ui
+                    .small_button(icon::X)
+                    .on_hover_text(self.s.xfer_close)
+                    .clicked()
+                {
                     self.pane(side).error = None;
                 }
             });
@@ -1682,12 +1697,12 @@ impl FilesWindow {
         let selected = self.pane(side).picked();
         let (label_text, tip) = match side {
             Side::Local => (
-                format!("{}  上传到对方", icon::UPLOAD_SIMPLE),
-                "把选中的传到对方当前打开的文件夹",
+                format!("{}  {}", icon::UPLOAD_SIMPLE, self.s.fm_upload),
+                self.s.fm_upload_tip,
             ),
             Side::Remote => (
-                format!("{}  下载到本机", icon::DOWNLOAD_SIMPLE),
-                "把选中的传到本机当前打开的文件夹",
+                format!("{}  {}", icon::DOWNLOAD_SIMPLE, self.s.fm_download),
+                self.s.fm_download_tip,
             ),
         };
         let can = !selected.is_empty() && link.is_some() && !self.remote.path.is_empty();
@@ -1703,7 +1718,7 @@ impl FilesWindow {
                 ui.add(egui::Spinner::new());
             }
             if self.pane(side).tree.truncated {
-                ui.label(RichText::new("文件太多，只显示了前 20000 项").color(p.relay.text));
+                ui.label(RichText::new(self.s.fm_too_many).color(p.relay.text));
             }
         });
     }
@@ -1711,8 +1726,8 @@ impl FilesWindow {
     #[allow(clippy::too_many_lines)]
     fn pane_ui(&mut self, ui: &mut egui::Ui, p: &Palette, side: Side, link: Option<&Arc<Link>>) {
         let title = match side {
-            Side::Local => "本机",
-            Side::Remote => "对方",
+            Side::Local => self.s.fm_local,
+            Side::Remote => self.s.fm_remote,
         };
         let pane_rect = ui.max_rect();
         if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(pane_rect) {
@@ -1737,9 +1752,9 @@ impl FilesWindow {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             for (key, text, w) in [
-                (SortKey::Name, "名称", name_w),
-                (SortKey::Size, "大小", SIZE_W),
-                (SortKey::Modified, "修改时间", TIME_W),
+                (SortKey::Name, self.s.fm_col_name, name_w),
+                (SortKey::Size, self.s.fm_col_size, SIZE_W),
+                (SortKey::Modified, self.s.fm_col_modified, TIME_W),
             ] {
                 let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::click());
                 let mark = sort.mark(key).map(|asc| {
@@ -1763,9 +1778,7 @@ impl FilesWindow {
                     egui::FontId::proportional(font::SMALL),
                     color,
                 );
-                if r.on_hover_text("点一下按这一列排序，再点一下反过来")
-                    .clicked()
-                {
+                if r.on_hover_text(self.s.fm_sort_tip).clicked() {
                     events.push(RowEvent::Sort(key));
                 }
             }
@@ -1823,9 +1836,11 @@ impl FilesWindow {
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(row_w, ROW_H), egui::Sense::hover());
                         let (text, color) = match note {
-                            Note::Loading => ("加载中…".to_owned(), p.muted),
-                            Note::Empty => ("（空文件夹）".to_owned(), p.muted),
-                            Note::Failed(why) => (format!("打不开：{why}"), p.problem.text),
+                            Note::Loading => (self.s.fm_loading.to_owned(), p.muted),
+                            Note::Empty => (self.s.fm_empty_folder.to_owned(), p.muted),
+                            Note::Failed(why) => {
+                                (self.s.fm_open_failed.replace("{why}", why), p.problem.text)
+                            }
                         };
                         ui.painter().text(
                             egui::pos2(
@@ -1851,7 +1866,7 @@ impl FilesWindow {
                     .as_deref()
                     .filter(|_| item.entry.dir && ui.rect_contains_pointer(rect))
                 {
-                    match drop_on(d, side, &item.path, ops) {
+                    match drop_on(d, side, &item.path, ops, self.s) {
                         DropPlan::Transfer { .. } | DropPlan::Move { .. } => {
                             hovered_folder = Some((item.path.clone(), true));
                             ui.painter().rect_filled(rect, 0.0, p.direct.soft);
@@ -1959,7 +1974,7 @@ impl FilesWindow {
                     }
                     if resp.changed() {
                         let exists = |n: &str| listing_for_rename.iter().any(|e| e.name == n);
-                        edit.check(windows, &exists);
+                        edit.check(windows, &exists, self.s);
                     }
                     if resp.lost_focus() {
                         if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -2132,11 +2147,11 @@ impl FilesWindow {
         // 空文件夹、加载中的提示（根目录）
         if rows.is_empty() && !loading && self.pane_ref(side).error.is_none() {
             let text = if self.pane_ref(side).tree.has_root() {
-                "这个文件夹是空的"
+                self.s.fm_empty_big
             } else if side == Side::Remote && link.is_none() {
-                "还没连上对方"
+                self.s.fm_not_connected_big
             } else {
-                "没有内容"
+                self.s.fm_nothing
             };
             ui.painter().text(
                 list_rect.center(),
@@ -2154,7 +2169,7 @@ impl FilesWindow {
                 Some((path, ok)) => (path.clone(), *ok),
                 None => (root.clone(), true),
             };
-            let plan = drop_on(d, side, &target, ops);
+            let plan = drop_on(d, side, &target, ops, self.s);
             let valid = ok && matches!(plan, DropPlan::Transfer { .. } | DropPlan::Move { .. });
             if valid && hovered_folder.is_none() {
                 ui.painter().rect_stroke(
@@ -2279,7 +2294,7 @@ impl FilesWindow {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_min_width(230.0);
-                    for entry in menu(&mctx) {
+                    for entry in menu(&mctx, self.s) {
                         match entry {
                             MenuEntry::Separator => {
                                 ui.separator();
@@ -2289,7 +2304,7 @@ impl FilesWindow {
                                 enabled,
                                 why_not,
                             } => {
-                                let button = egui::Button::new(label(act, side, os))
+                                let button = egui::Button::new(label(act, side, os, self.s))
                                     .shortcut_text(
                                         RichText::new(shortcut(act, mac())).color(p.muted),
                                     )
@@ -2327,14 +2342,14 @@ impl FilesWindow {
         let mut confirm = false;
         let mut cancel = false;
         let mut escalate = false;
-        egui::Window::new(prompt.title())
+        egui::Window::new(prompt.title(self.s))
             .id(egui::Id::new("files-delete"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.set_max_width(440.0);
-                ui.label(prompt.body());
+                ui.label(prompt.body(self.s));
                 ui.add_space(space::S6);
                 for item in prompt.items.iter().take(6) {
                     ui.label(format!(
@@ -2349,7 +2364,12 @@ impl FilesWindow {
                 }
                 if prompt.items.len() > 6 {
                     ui.label(
-                        RichText::new(format!("……等共 {} 项", prompt.items.len())).color(p.muted),
+                        RichText::new(
+                            self.s
+                                .fm_more_items
+                                .replace("{n}", &prompt.items.len().to_string()),
+                        )
+                        .color(p.muted),
                     );
                 }
                 ui.add_space(space::S8);
@@ -2360,21 +2380,25 @@ impl FilesWindow {
                     };
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(prompt.confirm_label()).color(text))
-                                .fill(fill),
+                            egui::Button::new(
+                                RichText::new(prompt.confirm_label(self.s)).color(text),
+                            )
+                            .fill(fill),
                         )
                         .clicked()
                     {
                         confirm = true;
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.button(self.s.cancel).clicked() {
                         cancel = true;
                     }
                     if prompt.stage == DeleteStage::Trash {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .small_button(RichText::new("永久删除…").color(p.muted))
-                                .on_hover_text("不进回收站，删除后找不回来；还会再确认一次")
+                                .small_button(
+                                    RichText::new(self.s.fm_delete_perm_btn).color(p.muted),
+                                )
+                                .on_hover_text(self.s.fm_delete_perm_tip)
                                 .clicked()
                             {
                                 escalate = true;
@@ -2406,7 +2430,7 @@ impl FilesWindow {
             return;
         };
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
-        egui::Window::new("属性")
+        egui::Window::new(self.s.fm_properties)
             .id(egui::Id::new("files-props"))
             .collapsible(false)
             .resizable(false)
@@ -2423,7 +2447,7 @@ impl FilesWindow {
                         }
                     });
                 ui.add_space(space::S8);
-                if ui.button("关闭").clicked() {
+                if ui.button(self.s.xfer_close).clicked() {
                     close = true;
                 }
             });

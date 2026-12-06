@@ -7,7 +7,9 @@ use peerdesk_core::frame::Picture;
 use peerdesk_core::proto::{PeerOs, PowerAction, Purpose};
 
 use super::assistant::{os_label, Shortcut};
-use super::theme::{font, icon, icon_button, pill, space, ControlSize, Palette, Signal};
+use super::theme::{
+    font, icon, icon_button, pill, space, text, ControlSize, Palette, Signal, Weight,
+};
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Frame, Pos2, Rect, RichText, TextureHandle,
@@ -344,7 +346,7 @@ impl Viewer {
                 choice = Some(false);
             }
             match choice {
-                Some(true) => self.send_power(ctx),
+                Some(true) => self.send_power(ctx, s),
                 Some(false) => self.power.cancel(),
                 None => {}
             }
@@ -382,13 +384,12 @@ impl Viewer {
     }
 
     /// 确认之后：在这条连接上向对方发电源请求（后台线程，结果从通道回来）。
-    fn send_power(&mut self, ctx: &egui::Context) {
+    fn send_power(&mut self, ctx: &egui::Context, s: &'static Strings) {
         let Some(action) = self.power.confirm() else {
             return;
         };
         let Some(link) = self.handle.files_link() else {
-            self.power
-                .on_request_error("和对方的连接已经断开".to_owned());
+            self.power.on_request_error(s.link_closed.to_owned());
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -639,6 +640,14 @@ impl Viewer {
                             }
                             return;
                         }
+                        // 设备名；后面是连接状态（直连 / 中继的徽标在状态里，中继的详细信息等网络层的类型）
+                        let name = self.title().to_owned();
+                        ui.add(
+                            egui::Label::new(text(&name, font::BODY, Weight::Semibold))
+                                .truncate()
+                                .selectable(false),
+                        )
+                        .on_hover_text(&name);
                         // 连接状态
                         let mut net_hint: Option<String> = None;
                         let (state, color) = match &self.phase {
@@ -745,6 +754,7 @@ impl Viewer {
                         if live && !power_ok {
                             let _ = menu.response.on_hover_text(s.power_unsupported);
                         }
+                        ui.separator();
                         // 声音：默认关
                         let sound = self.handle.sound();
                         let (glyph, tip) = if sound {
@@ -787,10 +797,18 @@ impl Viewer {
                         {
                             self.overlay = !self.overlay;
                         }
+                        ui.separator();
                         // 文件管理（对方支持时可点）
                         let files_ok = self.handle.files_link().is_some();
-                        if toolbar_toggle(ui, &p, icon::FOLDER_OPEN, "文件管理", false, files_ok)
-                            .clicked()
+                        if toolbar_toggle(
+                            ui,
+                            &p,
+                            icon::FOLDER_OPEN,
+                            s.fm_toolbar_files,
+                            false,
+                            files_ok,
+                        )
+                        .clicked()
                         {
                             outcome.open_files = true;
                         }

@@ -25,8 +25,8 @@ use super::terminal::texts::{
 };
 use super::terminal::view::{Io, TermView};
 use super::theme::{
-    empty_state, font, icon, icon_button, notice, primary_button, secondary_button, space, text,
-    ControlSize, Palette, Signal, Weight,
+    empty_state, font, icon, icon_button, notice, primary_button, radius, secondary_button, space,
+    text, ControlSize, Palette, Signal, Weight,
 };
 
 /// 一个远程会话（观看窗口）：标题、连接、状态。
@@ -355,7 +355,7 @@ impl TerminalWindow {
                 Err(TryRecvError::Disconnected) => {
                     picker.listing = Listing::Failed(ListFailure {
                         code: None,
-                        details: "后台连接线程结束了".into(),
+                        details: self.s.term_thread_gone.into(),
                     });
                 }
             },
@@ -406,7 +406,9 @@ impl TerminalWindow {
                     }
                     Err(TryRecvError::Empty) => {}
                     Err(TryRecvError::Disconnected) => {
-                        entry.view.request_failed(now, "后台连接线程结束了".into());
+                        entry
+                            .view
+                            .request_failed(now, self.s.term_thread_gone.into());
                         entry.pending = None;
                     }
                 }
@@ -429,10 +431,10 @@ impl TerminalWindow {
                 };
                 match (link, connector) {
                     (Some(link), Some(c)) => entry.pending = Some(c.open(link, open)),
-                    (None, _) => entry
+                    (None, _) => entry.view.request_failed(now, self.s.term_link_gone.into()),
+                    (_, None) => entry
                         .view
-                        .request_failed(now, "远程会话的连接不在了".into()),
-                    (_, None) => entry.view.request_failed(now, "后台连接线程起不来".into()),
+                        .request_failed(now, self.s.term_thread_fail.into()),
                 }
             }
         }
@@ -567,24 +569,78 @@ impl TerminalWindow {
                 if several_devices {
                     label = format!("{label} · {}", e.view.device);
                 }
-                let dot = match e.view.tab().phase() {
-                    Phase::Live => "",
-                    Phase::Connecting | Phase::Reconnecting { .. } => "◌ ",
-                    Phase::Disconnected(_) | Phase::Refused(_) | Phase::Exited(_) => "○ ",
+                let live = matches!(e.view.tab().phase(), Phase::Live);
+                let busy = matches!(
+                    e.view.tab().phase(),
+                    Phase::Connecting | Phase::Reconnecting { .. }
+                );
+                // 一个标签 = 状态点 + 名称 + 关闭：画在同一块圆角底上（选中 = 主色浅底）
+                let font = super::theme::font_id(font::BODY, Weight::Medium);
+                let color = if i == self.active {
+                    p.accent.text
+                } else {
+                    p.ink
                 };
-                let r = ui
-                    .selectable_label(i == self.active, format!("{dot}{label}"))
-                    .on_hover_text(&e.view.device);
-                if r.clicked() {
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(label.clone(), font.clone(), color);
+                let width = galley.size().x + space::S12 + space::S16 + space::S8 + 26.0;
+                let (rect, tab) = ui
+                    .allocate_exact_size(egui::vec2(width.min(260.0), 28.0), egui::Sense::click());
+                let close_rect = egui::Rect::from_center_size(
+                    egui::pos2(rect.right() - 16.0, rect.center().y),
+                    egui::Vec2::splat(20.0),
+                );
+                let close_hit = ui.interact(close_rect, tab.id.with("close"), egui::Sense::click());
+                let fill = if i == self.active {
+                    p.accent.soft
+                } else if tab.hovered() {
+                    p.hover
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(rect, radius::CONTROL, fill);
+                let dot_color = if live {
+                    p.direct.solid
+                } else if busy {
+                    p.relay.solid
+                } else {
+                    p.idle.solid
+                };
+                let dot_at = egui::pos2(rect.left() + space::S12, rect.center().y);
+                if live || busy {
+                    ui.painter().circle_filled(dot_at, 4.0, dot_color);
+                } else {
+                    ui.painter()
+                        .circle_stroke(dot_at, 3.5, egui::Stroke::new(1.5_f32, dot_color));
+                }
+                ui.painter()
+                    .with_clip_rect(rect.with_max_x(close_rect.left()))
+                    .text(
+                        egui::pos2(rect.left() + space::S12 + space::S12, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        font,
+                        color,
+                    );
+                if close_hit.hovered() {
+                    ui.painter()
+                        .rect_filled(close_rect, radius::CONTROL, p.hover);
+                }
+                ui.painter().text(
+                    close_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    icon::X,
+                    super::theme::font_id(font::SMALL, Weight::Regular),
+                    p.muted,
+                );
+                let _ = close_hit.clone().on_hover_text(s.term_close_tab);
+                let _ = tab.clone().on_hover_text(&e.view.device);
+                if close_hit.clicked() {
+                    close = Some(i);
+                } else if tab.clicked() {
                     self.active = i;
                     self.focus_terminal = true;
-                }
-                if ui
-                    .small_button(icon::X)
-                    .on_hover_text(s.term_close_tab)
-                    .clicked()
-                {
-                    close = Some(i);
                 }
             }
             if let Some(i) = close {

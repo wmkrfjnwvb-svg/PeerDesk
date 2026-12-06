@@ -959,6 +959,220 @@ pub struct Strings {
     pub xfer_empty: &'static str,
     /// 传输窗口的关闭按钮。
     pub xfer_close: &'static str,
+    /// 设备页底部状态条：在线数。
+    pub devices_online_count: &'static str,
+    /// 设备页底部状态条：服务器没连上。
+    pub devices_status_unknown: &'static str,
+    /// 设置·网络：直连打不通时怎么办。
+    pub relay_title: &'static str,
+    /// 设置·网络：中继说明。
+    pub relay_hint: &'static str,
+    /// 打不通时：每次询问。
+    pub relay_ask: &'static str,
+    /// 打不通时：自动用中继。
+    pub relay_auto: &'static str,
+    /// 打不通时：不用中继。
+    pub relay_never: &'static str,
+    /// 设置·网络：说明选项还没接入网络层。
+    pub relay_pending: &'static str,
+    /// 设置·这台电脑：权限清单标题。
+    pub perm_check_title: &'static str,
+    /// 设置·这台电脑：权限清单的按钮。
+    pub perm_check_fix: &'static str,
+    /// 传输行：排到最前。
+    pub xfer_to_top: &'static str,
+    /// 传输行：往前挪一位。
+    pub xfer_move_up: &'static str,
+    /// 传输行：展开。
+    pub xfer_expand: &'static str,
+    /// 传输行：收起。
+    pub xfer_collapse: &'static str,
+    /// 传输详情：本机目录。
+    pub xfer_local_dir: &'static str,
+    /// 传输详情：对方目录。
+    pub xfer_remote_dir: &'static str,
+    /// 终端：后台线程没了。
+    pub term_thread_gone: &'static str,
+    /// 终端：连接不在了。
+    pub term_link_gone: &'static str,
+    /// 终端：线程起不来。
+    pub term_thread_fail: &'static str,
+    /// 连接已断开。
+    pub link_closed: &'static str,
+    /// 文件管理：对方版本太旧。
+    pub fm_old: &'static str,
+    /// 文件管理：没选中东西。
+    pub fm_none: &'static str,
+    /// 文件管理：没连上。
+    pub fm_offline: &'static str,
+    /// 文件管理：打开多项。
+    pub fm_open_one: &'static str,
+    /// 文件管理：打开对方的文件。
+    pub fm_open_remote_file: &'static str,
+    /// 文件管理：粘贴时没有复制过。
+    pub fm_paste_empty: &'static str,
+    /// 文件管理：同栏粘贴。
+    pub fm_paste_same: &'static str,
+    /// 文件管理：重命名多项。
+    pub fm_rename_one: &'static str,
+    /// macOS 的回收站名。
+    pub fm_trash_mac: &'static str,
+    /// Windows、Linux 的回收站名。
+    pub fm_trash_other: &'static str,
+    /// 菜单：打开。
+    pub fm_open: &'static str,
+    /// 菜单：上传。
+    pub fm_upload: &'static str,
+    /// 菜单：下载。
+    pub fm_download: &'static str,
+    /// 菜单：复制。
+    pub fm_copy: &'static str,
+    /// 菜单：粘贴。
+    pub fm_paste: &'static str,
+    /// 菜单：重命名。
+    pub fm_rename: &'static str,
+    /// 菜单：删除。
+    pub fm_delete_to: &'static str,
+    /// 菜单：新建文件夹。
+    pub fm_new_folder: &'static str,
+    /// 菜单：新建文件。
+    pub fm_new_file: &'static str,
+    /// 新建文件的默认名。
+    pub fm_new_file_txt: &'static str,
+    /// 菜单：刷新。
+    pub fm_refresh: &'static str,
+    /// 菜单：复制路径。
+    pub fm_copy_path: &'static str,
+    /// 菜单和窗口：属性。
+    pub fm_properties: &'static str,
+    /// 拖影、确认框里多项的写法。
+    pub fm_and_more: &'static str,
+    /// 拖放：放进自己里面。
+    pub fm_drop_into_self: &'static str,
+    /// 拖放：对方不支持移动。
+    pub fm_drop_old: &'static str,
+    /// 重命名：重名。
+    pub fm_name_exists: &'static str,
+    /// 删除确认：本机。
+    pub fm_whose_local: &'static str,
+    /// 删除确认：对方电脑。
+    pub fm_whose_remote: &'static str,
+    /// 删除确认标题。
+    pub fm_delete_q: &'static str,
+    /// 永久删除确认标题。
+    pub fm_delete_perm_q: &'static str,
+    /// 删除确认正文：本机。
+    pub fm_body_trash_local: &'static str,
+    /// 删除确认正文：对方。
+    pub fm_body_trash_remote: &'static str,
+    /// 永久删除确认正文。
+    pub fm_body_perm: &'static str,
+    /// 确认按钮：移到回收站。
+    pub fm_move_to: &'static str,
+    /// 确认按钮：永久删除。
+    pub fm_delete_forever: &'static str,
+    /// 属性：文件夹。
+    pub fm_p_folder: &'static str,
+    /// 属性：某种扩展名的文件。
+    pub fm_p_file_ext: &'static str,
+    /// 属性：文件。
+    pub fm_p_file: &'static str,
+    /// 属性：名称。
+    pub fm_p_name: &'static str,
+    /// 属性：位置。
+    pub fm_p_where: &'static str,
+    /// 属性：类型。
+    pub fm_p_kind: &'static str,
+    /// 属性：大小。
+    pub fm_p_size: &'static str,
+    /// 属性：大小的值。
+    pub fm_p_bytes: &'static str,
+    /// 属性：修改时间。
+    pub fm_p_modified: &'static str,
+    /// 属性：未知。
+    pub fm_p_unknown: &'static str,
+    /// 属性：时间带时区。
+    pub fm_p_utc: &'static str,
+    /// 属性：已选。
+    pub fm_p_selected: &'static str,
+    /// 属性：已选的值。
+    pub fm_p_selected_val: &'static str,
+    /// 属性：总大小。
+    pub fm_p_total: &'static str,
+    /// 属性：总大小的值。
+    pub fm_p_total_val: &'static str,
+    /// 读不了本机文件夹的办法。
+    pub fm_hint_denied_local: &'static str,
+    /// 读不了对方文件夹的办法。
+    pub fm_hint_denied_remote: &'static str,
+    /// 文件夹不存在的办法。
+    pub fm_hint_gone: &'static str,
+    /// 文件管理窗口标题。
+    pub fm_title: &'static str,
+    /// 文件管理顶栏：设备标签。
+    pub fm_peer_device: &'static str,
+    /// 文件管理顶栏：没有会话。
+    pub fm_no_session: &'static str,
+    /// 文件管理顶栏：提示先连设备。
+    pub fm_need_session: &'static str,
+    /// 文件管理顶栏：连不上。
+    pub fm_old_or_offline: &'static str,
+    /// 文件管理顶栏：对方不支持改动。
+    pub fm_old_ops: &'static str,
+    /// 栏标题：本机。
+    pub fm_local: &'static str,
+    /// 栏标题：对方。
+    pub fm_remote: &'static str,
+    /// 位置下拉。
+    pub fm_places: &'static str,
+    /// 按钮提示。
+    pub fm_up_tip: &'static str,
+    /// 按钮提示。
+    pub fm_refresh_tip: &'static str,
+    /// 按钮提示。
+    pub fm_upload_tip: &'static str,
+    /// 按钮提示。
+    pub fm_download_tip: &'static str,
+    /// 目录太大。
+    pub fm_too_many: &'static str,
+    /// 列：名称。
+    pub fm_col_name: &'static str,
+    /// 列：大小。
+    pub fm_col_size: &'static str,
+    /// 列：修改时间。
+    pub fm_col_modified: &'static str,
+    /// 列头提示。
+    pub fm_sort_tip: &'static str,
+    /// 目录加载中。
+    pub fm_loading: &'static str,
+    /// 空文件夹。
+    pub fm_empty_folder: &'static str,
+    /// 目录打不开。
+    pub fm_open_failed: &'static str,
+    /// 空状态。
+    pub fm_empty_big: &'static str,
+    /// 空状态：没连上。
+    pub fm_not_connected_big: &'static str,
+    /// 空状态：没有内容。
+    pub fm_nothing: &'static str,
+    /// 删除确认：列表后的总数。
+    pub fm_more_items: &'static str,
+    /// 删除确认：升级到永久删除。
+    pub fm_delete_perm_btn: &'static str,
+    /// 提示。
+    pub fm_delete_perm_tip: &'static str,
+    /// 错误：没连上。
+    pub fm_not_connected_retry: &'static str,
+    /// 错误：没回答。
+    pub fm_no_answer: &'static str,
+    /// 错误：答复不对。
+    pub fm_reply_odd: &'static str,
+    /// 提示。
+    pub fm_open_remote_hint: &'static str,
+    /// 错误：打不开本机的东西。
+    pub fm_cant_open: &'static str,
+    /// 远程画面工具条：文件管理。
+    pub fm_toolbar_files: &'static str,
     /// 文件通道连接失败。
     pub xfer_why_ended: &'static str,
     /// 对方不支持。
@@ -1435,6 +1649,113 @@ pub const ZH: Strings = Strings {
     xfer_failed_why: "失败：{why}",
     xfer_empty: "没有传输任务。把文件拖进文件管理窗口，或在远程画面里粘贴文件。",
     xfer_close: "关闭",
+    devices_online_count: "在线 {on}/{total}",
+    devices_status_unknown: "在线状态暂不可用",
+    relay_title: "打不通时",
+    relay_hint: "直连打不通时，流量会经过中继服务器：能连上，但延迟和速度可能变差。",
+    relay_ask: "每次询问",
+    relay_auto: "自动用中继",
+    relay_never: "不用中继",
+    relay_pending: "选择已保存；网络层接入前暂不起作用。",
+    perm_check_title: "权限检查",
+    perm_check_fix: "去授权",
+    xfer_to_top: "置顶",
+    xfer_move_up: "往前挪",
+    xfer_expand: "展开",
+    xfer_collapse: "收起",
+    xfer_local_dir: "本机：{dir}",
+    xfer_remote_dir: "对方：{dir}",
+    term_thread_gone: "后台连接线程结束了",
+    term_link_gone: "远程会话的连接不在了",
+    term_thread_fail: "后台连接线程起不来",
+    link_closed: "和对方的连接已经断开",
+    fm_old: "对方的版本太旧，不支持这个操作。升级对方的 PeerDesk 后可用",
+    fm_none: "先选中文件或文件夹",
+    fm_offline: "还没连上对方。等连接好再试",
+    fm_open_one: "一次只能打开一项",
+    fm_open_remote_file: "对方的文件不能直接打开：用“下载到本机”再打开",
+    fm_paste_empty: "先在另一栏选中文件，复制一下",
+    fm_paste_same: "同一栏里暂不支持复制。拖到文件夹上是移动；要复制到另一边，请到另一栏粘贴",
+    fm_rename_one: "一次只能重命名一项",
+    fm_trash_mac: "废纸篓",
+    fm_trash_other: "回收站",
+    fm_open: "打开",
+    fm_upload: "上传到对方",
+    fm_download: "下载到本机",
+    fm_copy: "复制",
+    fm_paste: "粘贴",
+    fm_rename: "重命名",
+    fm_delete_to: "删除（移到{trash}）",
+    fm_new_folder: "新建文件夹",
+    fm_new_file: "新建文件",
+    fm_new_file_txt: "新建文件.txt",
+    fm_refresh: "刷新",
+    fm_copy_path: "复制路径",
+    fm_properties: "属性",
+    fm_and_more: "{first} 等 {n} 项",
+    fm_drop_into_self: "不能把文件夹移到它自己里面",
+    fm_drop_old: "对方的版本太旧，不支持移动。升级对方的 PeerDesk 后可用",
+    fm_name_exists: "这里已经有叫 {name} 的项目，请换一个名字",
+    fm_whose_local: "本机",
+    fm_whose_remote: "对方电脑",
+    fm_delete_q: "删除 {names}？",
+    fm_delete_perm_q: "永久删除 {names}？",
+    fm_body_trash_local: "将移到本机的{trash}，需要时可以从{trash}里找回。",
+    fm_body_trash_remote: "将移到对方电脑的{trash}，需要时可以在对方电脑的{trash}里找回。",
+    fm_body_perm: "将直接从{whose}上永久删除，不经过{trash}，删除后找不回来。文件夹里的内容也会一起删除。",
+    fm_move_to: "移到{trash}",
+    fm_delete_forever: "永久删除",
+    fm_p_folder: "文件夹",
+    fm_p_file_ext: "{ext} 文件",
+    fm_p_file: "文件",
+    fm_p_name: "名称",
+    fm_p_where: "位置",
+    fm_p_kind: "类型",
+    fm_p_size: "大小",
+    fm_p_bytes: "{size}（{bytes} 字节）",
+    fm_p_modified: "修改时间",
+    fm_p_unknown: "未知",
+    fm_p_utc: "{when}（UTC）",
+    fm_p_selected: "已选",
+    fm_p_selected_val: "{n} 项（{folders} 个文件夹，{files} 个文件）",
+    fm_p_total: "文件总大小",
+    fm_p_total_val: "{size}（不含文件夹里的内容）",
+    fm_hint_denied_local: "没有权限读这个文件夹：换一个位置，或在系统设置里给 PeerDesk 开“完全磁盘访问”",
+    fm_hint_denied_remote: "对方的系统不让 PeerDesk 读这个文件夹：换一个位置，或让对方在系统设置里给 PeerDesk 授权",
+    fm_hint_gone: "这个位置没有了：点“上一级”，或从“位置”里重新选",
+    fm_title: "PeerDesk — 文件管理",
+    fm_peer_device: "对方设备",
+    fm_no_session: "（没有远程会话）",
+    fm_need_session: "先连上一台设备：文件管理走远程会话的连接",
+    fm_old_or_offline: "对方版本太旧（不支持文件管理）或还没连上",
+    fm_old_ops: "对方版本较旧：不能在对方删除、重命名、移动（升级对方后可用）",
+    fm_local: "本机",
+    fm_remote: "对方",
+    fm_places: "位置",
+    fm_up_tip: "上一级（Backspace）",
+    fm_refresh_tip: "刷新（F5）",
+    fm_upload_tip: "把选中的传到对方当前打开的文件夹",
+    fm_download_tip: "把选中的传到本机当前打开的文件夹",
+    fm_too_many: "文件太多，只显示了前 20000 项",
+    fm_col_name: "名称",
+    fm_col_size: "大小",
+    fm_col_modified: "修改时间",
+    fm_sort_tip: "点一下按这一列排序，再点一下反过来",
+    fm_loading: "加载中…",
+    fm_empty_folder: "（空文件夹）",
+    fm_open_failed: "打不开：{why}",
+    fm_empty_big: "这个文件夹是空的",
+    fm_not_connected_big: "还没连上对方",
+    fm_nothing: "没有内容",
+    fm_more_items: "……等共 {n} 项",
+    fm_delete_perm_btn: "永久删除…",
+    fm_delete_perm_tip: "不进回收站，删除后找不回来；还会再确认一次",
+    fm_not_connected_retry: "还没连上对方，等连接好再试",
+    fm_no_answer: "对方没有回答，连接可能断了",
+    fm_reply_odd: "对方的答复不对",
+    fm_open_remote_hint: "对方的文件不能直接打开：选中后点“下载到本机”",
+    fm_cant_open: "打不开 {path}：{why}",
+    fm_toolbar_files: "文件管理",
     xfer_why_ended: "连不上 {name} 的文件通道：{why}",
     xfer_why_old: "{name} 的 PeerDesk 版本太旧，不支持文件传输。请把对方升级到最新版后重试。",
     xfer_why_timeout: "等了 {secs} 秒，还没连上 {name} 的文件通道。请确认对方在线、网络通畅后重新粘贴。",
@@ -1894,6 +2215,113 @@ pub const EN: Strings = Strings {
     xfer_failed_why: "Failed: {why}",
     xfer_empty: "No transfers. Drag files into the file manager, or paste files in the remote view.",
     xfer_close: "Close",
+    devices_online_count: "{on}/{total} online",
+    devices_status_unknown: "Online status unavailable",
+    relay_title: "When a direct connection fails",
+    relay_hint: "If a direct connection can't be made, traffic goes through a relay server: it connects, but latency and speed may suffer.",
+    relay_ask: "Ask every time",
+    relay_auto: "Use the relay automatically",
+    relay_never: "Never use the relay",
+    relay_pending: "Your choice is saved; it takes effect once the network layer supports it.",
+    perm_check_title: "Permission check",
+    perm_check_fix: "Grant access",
+    xfer_to_top: "Move to top",
+    xfer_move_up: "Move up",
+    xfer_expand: "Show details",
+    xfer_collapse: "Hide details",
+    xfer_local_dir: "This computer: {dir}",
+    xfer_remote_dir: "Other computer: {dir}",
+    term_thread_gone: "The background connection thread ended",
+    term_link_gone: "The remote session's connection is gone",
+    term_thread_fail: "Could not start the background connection thread",
+    link_closed: "The connection to the other computer has closed",
+    fm_old: "The other PeerDesk is too old for this. Update it and try again.",
+    fm_none: "Select files or folders first.",
+    fm_offline: "Not connected yet. Try again once connected.",
+    fm_open_one: "Only one item can be opened at a time.",
+    fm_open_remote_file: "Files on the other computer can't be opened directly: download them first.",
+    fm_paste_empty: "Select files in the other pane and copy them first.",
+    fm_paste_same: "Copying within the same pane isn't supported. Dragging onto a folder moves; to copy across, paste in the other pane.",
+    fm_rename_one: "Only one item can be renamed at a time.",
+    fm_trash_mac: "Trash",
+    fm_trash_other: "Recycle Bin",
+    fm_open: "Open",
+    fm_upload: "Upload to the other computer",
+    fm_download: "Download to this computer",
+    fm_copy: "Copy",
+    fm_paste: "Paste",
+    fm_rename: "Rename",
+    fm_delete_to: "Delete (move to {trash})",
+    fm_new_folder: "New folder",
+    fm_new_file: "New file",
+    fm_new_file_txt: "New file.txt",
+    fm_refresh: "Refresh",
+    fm_copy_path: "Copy path",
+    fm_properties: "Properties",
+    fm_and_more: "{first} and {n} items",
+    fm_drop_into_self: "A folder can't be moved into itself.",
+    fm_drop_old: "The other PeerDesk is too old to move files. Update it first.",
+    fm_name_exists: "There is already an item named {name} here. Choose another name.",
+    fm_whose_local: "this computer",
+    fm_whose_remote: "the other computer",
+    fm_delete_q: "Delete {names}?",
+    fm_delete_perm_q: "Permanently delete {names}?",
+    fm_body_trash_local: "Will be moved to the {trash} on this computer. You can restore it from there.",
+    fm_body_trash_remote: "Will be moved to the {trash} on the other computer. You can restore it from there.",
+    fm_body_perm: "Will be permanently deleted from {whose}, bypassing the {trash}. This can't be undone, and folder contents are deleted too.",
+    fm_move_to: "Move to {trash}",
+    fm_delete_forever: "Delete permanently",
+    fm_p_folder: "Folder",
+    fm_p_file_ext: "{ext} file",
+    fm_p_file: "File",
+    fm_p_name: "Name",
+    fm_p_where: "Location",
+    fm_p_kind: "Type",
+    fm_p_size: "Size",
+    fm_p_bytes: "{size} ({bytes} bytes)",
+    fm_p_modified: "Modified",
+    fm_p_unknown: "Unknown",
+    fm_p_utc: "{when} (UTC)",
+    fm_p_selected: "Selected",
+    fm_p_selected_val: "{n} items ({folders} folders, {files} files)",
+    fm_p_total: "Total file size",
+    fm_p_total_val: "{size} (excluding folder contents)",
+    fm_hint_denied_local: "No permission to read this folder: pick another place, or give PeerDesk Full Disk Access in System Settings.",
+    fm_hint_denied_remote: "The other system doesn't let PeerDesk read this folder: pick another place, or ask them to grant PeerDesk access in System Settings.",
+    fm_hint_gone: "This place no longer exists: click Up, or pick again from Places.",
+    fm_title: "PeerDesk — File manager",
+    fm_peer_device: "Remote device",
+    fm_no_session: "(no remote session)",
+    fm_need_session: "Connect to a device first: the file manager uses a remote session's connection.",
+    fm_old_or_offline: "The other PeerDesk is too old (no file manager) or not connected yet.",
+    fm_old_ops: "The other PeerDesk is older: it can't delete, rename or move there (update it to enable).",
+    fm_local: "This computer",
+    fm_remote: "Remote",
+    fm_places: "Places",
+    fm_up_tip: "Up (Backspace)",
+    fm_refresh_tip: "Refresh (F5)",
+    fm_upload_tip: "Send the selection to the folder open on the other computer",
+    fm_download_tip: "Send the selection to the folder open on this computer",
+    fm_too_many: "Too many files: showing the first 20000",
+    fm_col_name: "Name",
+    fm_col_size: "Size",
+    fm_col_modified: "Modified",
+    fm_sort_tip: "Click to sort by this column; click again to reverse",
+    fm_loading: "Loading…",
+    fm_empty_folder: "(empty folder)",
+    fm_open_failed: "Can't open: {why}",
+    fm_empty_big: "This folder is empty",
+    fm_not_connected_big: "Not connected yet",
+    fm_nothing: "Nothing here",
+    fm_more_items: "…and {n} items in total",
+    fm_delete_perm_btn: "Delete permanently…",
+    fm_delete_perm_tip: "Bypasses the Recycle Bin and can't be undone; you'll be asked once more",
+    fm_not_connected_retry: "Not connected yet. Try again once connected.",
+    fm_no_answer: "No answer from the other computer; the connection may be down.",
+    fm_reply_odd: "The other side sent an unexpected reply",
+    fm_open_remote_hint: "Files on the other computer can't be opened directly: select them and click Download.",
+    fm_cant_open: "Can't open {path}: {why}",
+    fm_toolbar_files: "File manager",
     xfer_why_ended: "Cannot reach the file channel of {name}: {why}",
     xfer_why_old: "The PeerDesk on {name} is too old for file transfer. Update it and try again.",
     xfer_why_timeout: "Waited {secs} s but the file channel to {name} is not up. Check that it is online, then paste again.",

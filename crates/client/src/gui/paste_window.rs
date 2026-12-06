@@ -33,6 +33,12 @@ pub enum Action {
     CloseJob(u64),
     /// 一次粘贴失败后重来。
     RetryJob(u64),
+    /// 排到队伍最前。
+    ToTop(u64),
+    /// 往前挪一位。
+    MoveUp(u64),
+    /// 展开或收起这一行的详情。
+    Toggle(u64),
 }
 
 /// 画列表需要的上下文。
@@ -47,6 +53,8 @@ pub struct View<'a> {
     pub up: &'a dyn Fn(&str) -> bool,
     /// 设备的名字（给人看）。
     pub name_of: &'a dyn Fn(&str) -> String,
+    /// 展开了详情的任务。
+    pub expanded: &'a std::collections::BTreeSet<u64>,
 }
 
 const ROW_HEIGHT: f32 = 56.0;
@@ -89,6 +97,15 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
             Direction::Upload => icon::UPLOAD_SIMPLE,
             Direction::Download => icon::DOWNLOAD_SIMPLE,
         };
+        let open = v.expanded.contains(&t.id);
+        let (caret, tip) = if open {
+            (icon::CARET_UP, s.xfer_collapse)
+        } else {
+            (icon::CARET_DOWN, s.xfer_expand)
+        };
+        if icon_button(ui, p, caret, tip, ControlSize::Small).clicked() {
+            acts.push(Action::Toggle(t.id));
+        }
         ui.label(text(arrow, font::ICON, Weight::Regular).color(p.muted));
         let left = (ui.available_width() - RIGHT_WIDTH).max(120.0);
         ui.vertical(|ui| {
@@ -136,6 +153,24 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
                 if icon_button(ui, p, icon::X, s.xfer_cancel, ControlSize::Small).clicked() {
                     acts.push(Action::Cancel(t.id));
                 }
+                if matches!(t.state, State::Queued) {
+                    if icon_button(ui, p, icon::CARET_UP, s.xfer_move_up, ControlSize::Small)
+                        .clicked()
+                    {
+                        acts.push(Action::MoveUp(t.id));
+                    }
+                    if icon_button(
+                        ui,
+                        p,
+                        icon::ARROW_LINE_UP,
+                        s.xfer_to_top,
+                        ControlSize::Small,
+                    )
+                    .clicked()
+                    {
+                        acts.push(Action::ToTop(t.id));
+                    }
+                }
                 if let RowState::Running { speed, eta, .. } = &state {
                     let line = paste::speed_eta_text(*speed, *eta, s);
                     ui.label(
@@ -163,6 +198,19 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
             }
         });
     });
+    if v.expanded.contains(&t.id) {
+        ui.indent(("xfer-names", t.id), |ui| {
+            let dim = |t: String| text(t, font::SMALL, Weight::Regular).color(p.muted);
+            ui.label(dim(s
+                .xfer_local_dir
+                .replace("{dir}", &t.local_dir.display().to_string())));
+            ui.label(dim(s.xfer_remote_dir.replace("{dir}", &t.remote_dir)));
+            for n in &t.names {
+                ui.label(text(n, font::SMALL, Weight::Regular));
+            }
+            ui.add_space(space::S6);
+        });
+    }
     let rect = ui.min_rect();
     ui.painter().hline(
         rect.x_range(),

@@ -21,8 +21,8 @@ use super::book::{Book, Device, Id, Row};
 use super::form::{parse_pin, parse_port, ConnectForm, Target, DEFAULT_PORT};
 use super::history::{self, Undo};
 use super::home::{
-    ago, book_error, connect_line, host_badge, nat_hint, server_badge, unix_now, Editing,
-    HostBadge, KnownDevice, LineAction, Tab,
+    book_error, connect_line, host_badge, nat_hint, server_badge, unix_now, Editing, HostBadge,
+    KnownDevice, LineAction, Tab,
 };
 use super::i18n::{effective_lang, save_lang_choice, saved_lang, strings, LangChoice, Strings};
 use super::launch::{Intent, Known, Plan, Quiet, Tool};
@@ -52,14 +52,7 @@ const PAGE_MAX_WIDTH: f32 = 1060.0;
 /// 设置页左边分组导航的宽度和右边内容的最大宽度。
 const SETTINGS_NAV_WIDTH: f32 = 180.0;
 const SETTINGS_CONTENT_WIDTH: f32 = 640.0;
-/// 设备表：设备码、上次连接、操作三列的宽度（名称用剩下的）。
-const COL_CODE: f32 = 150.0;
-const COL_LAST: f32 = 110.0;
-const COL_ACTIONS: f32 = 270.0;
-/// 设备表的行高：设备（两行字）、分组（一行字）、表头。
-const ROW_HEIGHT: f32 = 56.0;
 const GROUP_ROW_HEIGHT: f32 = 40.0;
-const HEADER_HEIGHT: f32 = 40.0;
 /// 就地编辑的输入框宽度。
 const EDIT_WIDTH: f32 = 260.0;
 /// 首页两张卡片的最小高度（并排时一样高）。
@@ -304,6 +297,8 @@ struct App {
     focus_search: bool,
     /// 设置页现在看哪一组。
     settings_group: SettingsGroup,
+    /// 直连打不通时怎么办（设置·网络）。
+    relay_policy: super::settings::RelayPolicy,
     /// 检查更新的状态，和后台线程交回结果的通道。
     update: update::State,
     update_rx: Option<std::sync::mpsc::Receiver<update::State>>,
@@ -971,6 +966,9 @@ impl App {
                 self.reason_of = None;
             }
         }
+        if devices_tab.is_some() {
+            self.rename_bar(ui, p, &mut acts);
+        }
         match content {
             history::Content::Empty if devices_tab.is_some() => {
                 let tab = devices_tab.unwrap_or(Tab::Recent);
@@ -1280,6 +1278,7 @@ impl App {
             history_undo: None,
             reason_of: None,
             focus_search: false,
+            relay_policy: super::settings::RelayPolicy::load(&default_data_dir()),
             // 截图用：PEERDESK_GUI_SETTINGS=pc|network|about
             settings_group: match std::env::var("PEERDESK_GUI_SETTINGS").as_deref() {
                 Ok("pc") => SettingsGroup::ThisPc,
@@ -2168,9 +2167,52 @@ impl App {
         }
     }
 
-    /// 设备的“更多操作”菜单（“…”按钮和右键是同一份）。
-    fn device_menu(&self, ui: &mut egui::Ui, device: &Device, acts: &mut Vec<Act>) {
-        device_menu_ui(ui, self.s, device, &self.book.group_list(), acts);
+    /// 改名：设备行的菜单点了“改名”，列表上方出现输入框（回车确定，失焦取消）。
+    fn rename_bar(&mut self, ui: &mut egui::Ui, p: &Palette, acts: &mut Vec<Act>) {
+        let s = self.s;
+        let Some(Editing::RenameDevice(id)) = self.editing.as_ref().map(|(e, ..)| e.clone()) else {
+            return;
+        };
+        let title = self.book.device(id).map(Device::title).unwrap_or_default();
+        notice(ui, p, Signal::Idle, |ui, colors| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    text(format!("{}  {title}", s.rename), font::BODY, Weight::Medium)
+                        .color(colors.text),
+                );
+                self.edit_field(ui, p, s.device_name_hint, acts);
+            });
+        });
+        ui.add_space(space::S8);
+    }
+
+    /// 设备页底部的状态条：在线数；服务器没连上时说在线状态不可用。
+    fn devices_status_line(&self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let devices = self.book.devices();
+        let known: Vec<_> = devices.iter().filter(|d| d.via_server()).collect();
+        let online = known
+            .iter()
+            .filter(|d| self.presence.status(d) == super::presence::Presence::Online)
+            .count();
+        let registered = self.device_code.is_some()
+            || self
+                .service
+                .as_ref()
+                .is_some_and(|st| st.running && st.code.is_some());
+        let (state, _) = server_badge(self.server.server(s).is_ok(), registered, s);
+        let line = if registered {
+            format!(
+                "{state} · {}",
+                s.devices_online_count
+                    .replace("{on}", &online.to_string())
+                    .replace("{total}", &known.len().to_string())
+            )
+        } else {
+            format!("{state} · {}", s.devices_status_unknown)
+        };
+        ui.add_space(space::S8);
+        let _ = muted(ui, p, &line);
     }
 }
 
@@ -2198,6 +2240,12 @@ fn device_menu_ui(
             .clicked()
         {
             acts.push(Act::Terminal(id));
+        }
+        if ui
+            .button(format!("{}  {}", icon::FOLDER, s.row_files))
+            .clicked()
+        {
+            acts.push(Act::Files(id));
         }
         if ui.button(s.rename).clicked() {
             acts.push(Act::Edit(Editing::RenameDevice(id)));
@@ -2243,130 +2291,6 @@ fn device_menu_ui(
 }
 
 impl App {
-    /// 设备表里的一行：名称（下面是系统）、设备码、上次连接；鼠标停在这一行或用键盘走到它时，右边出现操作。
-    fn device_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        device: &Device,
-        depth: usize,
-        acts: &mut Vec<Act>,
-    ) {
-        let s = self.s;
-        let id = device.id;
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), ROW_HEIGHT),
-            egui::Sense::click(),
-        );
-        let editing = matches!(&self.editing, Some((Editing::RenameDevice(e), ..)) if *e == id);
-        // 两行交界的那一个像素只算下面那一行
-        let active = ui.rect_contains_pointer(rect.with_max_y(rect.bottom() - 1.0))
-            || response.has_focus()
-            || response.context_menu_opened()
-            || self.menu_open == Some(id);
-        if active {
-            ui.painter().rect_filled(rect, 0.0, p.row_hover);
-        }
-        ui.painter().hline(
-            rect.x_range(),
-            rect.bottom(),
-            egui::Stroke::new(size::LINE, p.line_soft),
-        );
-        let cols = columns(rect);
-        let indent = space::S16 + indent_of(depth);
-        // 名称
-        let mut cell = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(
-                    cols.name
-                        .shrink2(egui::vec2(0.0, space::S8))
-                        .with_min_x(cols.name.left() + indent),
-                )
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        cell.label(text(os_icon(device.os), font::ICON, Weight::Regular).color(p.muted));
-        if editing {
-            self.edit_field(&mut cell, p, s.device_name_hint, acts);
-        } else {
-            let title = device.title();
-            let name = if device.favorite {
-                format!("{title}  {}", icon::STAR)
-            } else {
-                title
-            };
-            let name = egui::Label::new(text(name, font::BODY, Weight::Medium)).truncate();
-            // 名字下面一行：在线状态（圆点加文字，不只靠颜色；原来这里写系统名，图标已经表示了）
-            let status = self.presence.status(device);
-            let label = status.text(unix_now(), s);
-            cell.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add(name);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = space::S6;
-                    let _ = dot(ui, p, status.signal());
-                    let line = ui.add(
-                        egui::Label::new(text(&label, font::SMALL, Weight::Regular).color(p.muted))
-                            .truncate(),
-                    );
-                    // 状态未知的原因可能比这一行长，停在上面能看全
-                    let _ = line.on_hover_text(&label);
-                });
-            });
-        }
-        // 设备码、上次连接
-        let (code, _) = device.code();
-        let mut cell = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(cols.code)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        cell.add(egui::Label::new(code).truncate());
-        let mut cell = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(cols.last)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        cell.label(RichText::new(ago(unix_now(), device.last_used, s)).color(p.muted));
-        // 操作
-        if active && !editing {
-            let mut cell = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(cols.actions)
-                    .layout(Layout::right_to_left(Align::Center)),
-            );
-            cell.spacing_mut().item_spacing.x = space::S6;
-            let tip = s.more_actions.replace("{name}", &device.title());
-            let more = icon_button(&mut cell, p, icon::DOTS_THREE, &tip, ControlSize::Medium);
-            let open = egui::Popup::menu(&more)
-                .show(|ui| self.device_menu(ui, device, acts))
-                .is_some();
-            self.menu_open = if open {
-                Some(id)
-            } else {
-                self.menu_open.filter(|m| *m != id)
-            };
-            if secondary_button(&mut cell, p, s.row_terminal, ControlSize::Medium, true)
-                .on_hover_text(s.terminal_after_connect)
-                .clicked()
-            {
-                acts.push(Act::Terminal(id));
-            }
-            if secondary_button(&mut cell, p, s.row_files, ControlSize::Medium, true).clicked() {
-                acts.push(Act::Files(id));
-            }
-            if primary_button(&mut cell, p, s.connect_this, ControlSize::Medium, true).clicked() {
-                acts.push(Act::Connect(id));
-            }
-        }
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, device.title())
-        });
-        if response.double_clicked() {
-            acts.push(Act::Connect(id));
-        }
-        response.context_menu(|ui| self.device_menu(ui, device, acts));
-    }
-
     /// 分组那一行：折叠箭头、名称、里面有几台；点一下折叠或展开，菜单里新建下级、改名、删除。
     fn group_row(
         &mut self,
@@ -2465,39 +2389,6 @@ impl App {
         self.edit_field(&mut cell, p, hint, acts);
     }
 
-    /// 表头。
-    fn table_header(&self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
-        let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), HEADER_HEIGHT),
-            egui::Sense::hover(),
-        );
-        ui.painter().hline(
-            rect.x_range(),
-            rect.bottom(),
-            egui::Stroke::new(size::LINE, p.line),
-        );
-        let cols = columns(rect);
-        let name = cols.name.with_min_x(cols.name.left() + space::S16);
-        for (rect, label, layout) in [
-            (name, s.col_name, Layout::left_to_right(Align::Center)),
-            (
-                cols.code,
-                s.device_code,
-                Layout::left_to_right(Align::Center),
-            ),
-            (cols.last, s.col_last, Layout::left_to_right(Align::Center)),
-            (
-                cols.actions,
-                s.col_actions,
-                Layout::right_to_left(Align::Center),
-            ),
-        ] {
-            let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
-            cell.label(text(label, font::SMALL, Weight::Medium).color(p.muted));
-        }
-    }
-
     /// “设备”：最近、收藏、分组（树）、同一网络。
     fn devices_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
@@ -2530,16 +2421,20 @@ impl App {
                 self.apply(ui, act);
             }
             self.recent_section(ui, p, Some(self.tab));
+            self.devices_status_line(ui, p);
             return;
         }
         let rows: Vec<Row> = match self.tab {
             Tab::Groups => self.book.tree(),
             Tab::Recent | Tab::Favorites | Tab::Network => Vec::new(),
         };
+        let groups = self.book.group_list();
+        let wide = ui.available_width() >= HISTORY_WIDE;
         let new_group = match &self.editing {
             Some((Editing::NewGroup { parent }, ..)) if self.tab == Tab::Groups => Some(*parent),
             Some(_) | None => None,
         };
+        self.rename_bar(ui, p, &mut acts);
         egui::Frame::new()
             .fill(p.surface)
             .stroke(egui::Stroke::new(size::LINE, p.line))
@@ -2557,7 +2452,6 @@ impl App {
                     empty_state(ui, p, glyph, self.tab.empty(s));
                     return;
                 }
-                self.table_header(ui, p);
                 if new_group == Some(None) {
                     self.new_group_row(ui, p, 0, &mut acts);
                 }
@@ -2602,9 +2496,14 @@ impl App {
                                 egui::Stroke::new(size::LINE, p.line_soft),
                             );
                         }
-                        Row::Device { id, depth } => {
+                        Row::Device { id, .. } => {
                             if let Some(device) = self.book.device(*id).cloned() {
-                                self.device_row(ui, p, &device, *depth, &mut acts);
+                                let status = self.presence.status(&device);
+                                let row = history::row(&device, &status, unix_now(), s);
+                                let menu = Some((&device, groups.as_slice()));
+                                ui.push_id(*id, |ui| {
+                                    history_row(ui, p, s, &row, wide, menu, &mut acts);
+                                });
                             }
                         }
                     }
@@ -2613,6 +2512,7 @@ impl App {
         for act in acts {
             self.apply(ui, act);
         }
+        self.devices_status_line(ui, p);
     }
 
     /// 首页：这台电脑、连接远程电脑，下面是最近连接（列表自己滚动）。
@@ -2755,15 +2655,49 @@ impl App {
 
     /// 设置·这台电脑：允许远程终端、远程重启和关机。
     fn settings_this_pc(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        self.refresh_permissions(ui.ctx());
+        panel(ui, p, |ui| {
+            section_title(ui, s.perm_check_title, |_| {});
+            for (what, ok, glyph) in [
+                (s.perm_screen_what, self.perms.screen_capture, icon::MONITOR),
+                (
+                    s.perm_input_what,
+                    self.perms.input_injection,
+                    icon::CURSOR_CLICK,
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(text(glyph, font::ICON, Weight::Regular).color(p.muted));
+                    ui.label(text(what, font::BODY, Weight::Regular));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ok {
+                            let _ = pill(ui, p, s.perm_granted, Signal::Direct);
+                        } else {
+                            if secondary_button(ui, p, s.perm_check_fix, ControlSize::Small, true)
+                                .clicked()
+                            {
+                                self.page = Page::Permissions;
+                            }
+                            let _ = pill(ui, p, s.perm_missing, Signal::Relay);
+                        }
+                    });
+                });
+                ui.add_space(space::S4);
+            }
+        });
+        ui.add_space(space::S12);
         self.terminal_settings(ui, p);
         ui.add_space(space::S12);
         self.power_settings(ui, p);
         ui.add_space(space::S12);
     }
 
-    /// 设置·网络：服务器、端口和本机地址。
+    /// 设置·网络：服务器、打不通时、端口和本机地址。
     fn settings_network(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
+        self.relay_policy_card(ui, p);
+        ui.add_space(space::S12);
         panel(ui, p, |ui| {
             section_title(ui, s.section_server, |_| {});
             let _ = muted(ui, p, s.via_server);
@@ -2905,6 +2839,29 @@ impl App {
             }
         });
         ui.add_space(space::S12);
+    }
+
+    /// “打不通时”：每次询问、自动用中继、不用中继。先做界面和配置项，网络层接入后按它决定。
+    fn relay_policy_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        panel(ui, p, |ui| {
+            section_title(ui, s.relay_title, |_| {});
+            let _ = muted(ui, p, s.relay_hint);
+            ui.add_space(space::S8);
+            let mut chosen = self.relay_policy;
+            for policy in super::settings::RelayPolicy::ALL {
+                ui.radio_value(&mut chosen, policy, policy.label(s));
+            }
+            if chosen != self.relay_policy {
+                self.relay_policy = chosen;
+                self.status = match chosen.save(&self.data_dir) {
+                    Ok(()) => Status::info(s.saved),
+                    Err(e) => Status::error(e.to_string()),
+                };
+            }
+            ui.add_space(space::S6);
+            let _ = muted(ui, p, s.relay_pending);
+        });
     }
 
     /// 设置·关于：版本、指纹。
@@ -3634,7 +3591,7 @@ fn history_row(
                 acts.push(Act::Terminal(row.id));
             }
         }
-    } else {
+    } else if menu.is_none() {
         let f = icon_button(&mut cell, p, icon::FOLDER, s.row_files, ControlSize::Small);
         let t = icon_button(
             &mut cell,
@@ -3710,31 +3667,6 @@ const fn os_icon(os: PeerOs) -> &'static str {
         PeerOs::Mac => icon::APPLE_LOGO,
         PeerOs::Linux => icon::LINUX_LOGO,
         PeerOs::Unknown => icon::DESKTOP_TOWER,
-    }
-}
-
-/// 设备表各列的位置。名称用剩下的宽度，其余几列固定。
-struct Columns {
-    name: egui::Rect,
-    code: egui::Rect,
-    last: egui::Rect,
-    actions: egui::Rect,
-}
-
-/// 把一行切成几列（表头和每一行用同一个切法，才对得齐）。
-fn columns(row: egui::Rect) -> Columns {
-    let right = row.right() - space::S16;
-    let actions_left = right - COL_ACTIONS;
-    let last_left = actions_left - COL_LAST;
-    let code_left = last_left - COL_CODE;
-    let slice = |from: f32, to: f32| {
-        egui::Rect::from_min_max(egui::pos2(from, row.top()), egui::pos2(to, row.bottom()))
-    };
-    Columns {
-        name: slice(row.left(), code_left - space::S16),
-        code: slice(code_left, last_left - space::S16),
-        last: slice(last_left, actions_left),
-        actions: slice(actions_left, right),
     }
 }
 

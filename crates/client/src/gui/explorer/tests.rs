@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 use super::*;
+use crate::gui::i18n::ZH;
 
 fn e(name: &str, dir: bool, size: u64, modified: u64) -> Entry {
     Entry {
@@ -534,7 +535,7 @@ fn acts(entries: &[MenuEntry]) -> Vec<Option<Act>> {
 
 #[test]
 fn menu_layout_for_items_and_blank_space() {
-    let on_item = menu(&ctx(Side::Local));
+    let on_item = menu(&ctx(Side::Local), &ZH);
     assert_eq!(
         acts(&on_item),
         [
@@ -554,12 +555,15 @@ fn menu_layout_for_items_and_blank_space() {
             Some(Act::Properties),
         ]
     );
-    let blank = menu(&MenuCtx {
-        on_item: false,
-        count: 0,
-        single_file: false,
-        ..ctx(Side::Remote)
-    });
+    let blank = menu(
+        &MenuCtx {
+            on_item: false,
+            count: 0,
+            single_file: false,
+            ..ctx(Side::Remote)
+        },
+        &ZH,
+    );
     assert_eq!(
         acts(&blank),
         [
@@ -577,7 +581,7 @@ fn menu_layout_for_items_and_blank_space() {
 #[test]
 fn menu_enabled_by_selection_and_capability() {
     // 本机一个文件：全能用，粘贴要看剪贴板
-    let m = menu(&ctx(Side::Local));
+    let m = menu(&ctx(Side::Local), &ZH);
     for act in [
         Act::Open,
         Act::SendToOther,
@@ -591,7 +595,7 @@ fn menu_enabled_by_selection_and_capability() {
     let (ok, why) = state(&m, Act::Paste);
     assert!(!ok && why.unwrap().contains("复制"));
     // 对方一个文件：不能“打开”，要用下载
-    let (ok, why) = state(&menu(&ctx(Side::Remote)), Act::Open);
+    let (ok, why) = state(&menu(&ctx(Side::Remote), &ZH), Act::Open);
     assert!(!ok && why.unwrap().contains("下载"));
     // 对方是文件夹：可以进入
     let dir = MenuCtx {
@@ -599,14 +603,14 @@ fn menu_enabled_by_selection_and_capability() {
         single_file: false,
         ..ctx(Side::Remote)
     };
-    assert_eq!(state(&menu(&dir), Act::Open), (true, None));
+    assert_eq!(state(&menu(&dir, &ZH), Act::Open), (true, None));
     // 多选：不能打开、不能重命名，能删除、复制、发送
     let many = MenuCtx {
         count: 3,
         single_file: false,
         ..ctx(Side::Local)
     };
-    let m = menu(&many);
+    let m = menu(&many, &ZH);
     assert!(!state(&m, Act::Open).0);
     assert!(!state(&m, Act::Rename).0);
     assert!(state(&m, Act::Delete).0 && state(&m, Act::Copy).0 && state(&m, Act::SendToOther).0);
@@ -615,7 +619,7 @@ fn menu_enabled_by_selection_and_capability() {
         ops: false,
         ..ctx(Side::Remote)
     };
-    let m = menu(&old);
+    let m = menu(&old, &ZH);
     for act in [Act::Delete, Act::Rename] {
         let (ok, why) = state(&m, act);
         assert!(!ok && why.unwrap().contains("升级"), "{act:?}");
@@ -626,14 +630,14 @@ fn menu_enabled_by_selection_and_capability() {
         ops: false,
         ..ctx(Side::Local)
     };
-    assert!(state(&menu(&local_old), Act::Delete).0);
+    assert!(state(&menu(&local_old, &ZH), Act::Delete).0);
     // 没选中东西
     let none = MenuCtx {
         count: 0,
         single_file: false,
         ..ctx(Side::Local)
     };
-    let m = menu(&none);
+    let m = menu(&none, &ZH);
     for act in [
         Act::Delete,
         Act::Copy,
@@ -649,7 +653,7 @@ fn menu_enabled_by_selection_and_capability() {
         connected: false,
         ..ctx(Side::Remote)
     };
-    let m = menu(&off);
+    let m = menu(&off, &ZH);
     for act in [
         Act::Delete,
         Act::Rename,
@@ -664,10 +668,13 @@ fn menu_enabled_by_selection_and_capability() {
     }
     assert!(
         state(
-            &menu(&MenuCtx {
-                connected: false,
-                ..ctx(Side::Local)
-            }),
+            &menu(
+                &MenuCtx {
+                    connected: false,
+                    ..ctx(Side::Local)
+                },
+                &ZH
+            ),
             Act::Delete
         )
         .0
@@ -679,10 +686,13 @@ fn menu_enabled_by_selection_and_capability() {
 fn paste_depends_on_where_the_clipboard_came_from() {
     let with = |clip| {
         state(
-            &menu(&MenuCtx {
-                clip,
-                ..ctx(Side::Remote)
-            }),
+            &menu(
+                &MenuCtx {
+                    clip,
+                    ..ctx(Side::Remote)
+                },
+                &ZH,
+            ),
             Act::Paste,
         )
     };
@@ -695,19 +705,19 @@ fn paste_depends_on_where_the_clipboard_came_from() {
 #[test]
 fn menu_labels_and_shortcuts() {
     assert_eq!(
-        label(Act::Delete, Side::Local, PeerOs::Mac),
+        label(Act::Delete, Side::Local, PeerOs::Mac, &ZH),
         "删除（移到废纸篓）"
     );
     assert_eq!(
-        label(Act::Delete, Side::Remote, PeerOs::Windows),
+        label(Act::Delete, Side::Remote, PeerOs::Windows, &ZH),
         "删除（移到回收站）"
     );
     assert_eq!(
-        label(Act::SendToOther, Side::Local, PeerOs::Linux),
+        label(Act::SendToOther, Side::Local, PeerOs::Linux, &ZH),
         "上传到对方"
     );
     assert_eq!(
-        label(Act::SendToOther, Side::Remote, PeerOs::Linux),
+        label(Act::SendToOther, Side::Remote, PeerOs::Linux, &ZH),
         "下载到本机"
     );
     for act in [
@@ -721,7 +731,7 @@ fn menu_labels_and_shortcuts() {
         Act::CopyPath,
         Act::Properties,
     ] {
-        assert!(!label(act, Side::Local, PeerOs::Unknown).is_empty());
+        assert!(!label(act, Side::Local, PeerOs::Unknown, &ZH).is_empty());
     }
     assert_eq!(shortcut(Act::Copy, false), "Ctrl+C");
     assert_eq!(shortcut(Act::Copy, true), "⌘C");
@@ -753,7 +763,7 @@ fn drag_image_text_counts_items() {
         side: Side::Local,
         items: vec![pick("/r", "a.txt", false)],
     };
-    assert_eq!(one.image_text(), "a.txt");
+    assert_eq!(one.image_text(&ZH), "a.txt");
     let three = Dragged {
         side: Side::Local,
         items: vec![
@@ -762,13 +772,13 @@ fn drag_image_text_counts_items() {
             pick("/q", "c", true),
         ],
     };
-    assert_eq!(three.image_text(), "a 等 3 项");
+    assert_eq!(three.image_text(&ZH), "a 等 3 项");
     assert_eq!(
         Dragged {
             side: Side::Local,
             items: vec![]
         }
-        .image_text(),
+        .image_text(&ZH),
         ""
     );
 }
@@ -783,7 +793,7 @@ fn drop_across_panes_transfers_into_the_target_folder() {
         ],
     };
     assert_eq!(
-        drop_on(&d, Side::Remote, "C:\\Users\\x\\docs", false),
+        drop_on(&d, Side::Remote, "C:\\Users\\x\\docs", false, &ZH),
         DropPlan::Transfer {
             to_dir: "C:\\Users\\x\\docs".into(),
             groups: vec![
@@ -801,7 +811,8 @@ fn drop_across_panes_transfers_into_the_target_folder() {
             },
             Side::Remote,
             "/x",
-            true
+            true,
+            &ZH
         ),
         DropPlan::No(None)
     );
@@ -815,7 +826,7 @@ fn drop_within_a_pane_moves_into_folders() {
     };
     // 放到同栏的文件夹上：移动
     assert_eq!(
-        drop_on(&d, Side::Local, "/r/A", true),
+        drop_on(&d, Side::Local, "/r/A", true, &ZH),
         DropPlan::Move {
             to_dir: "/r/A".into(),
             groups: vec![("/r".into(), vec!["a.txt".into(), "S".into()])],
@@ -824,13 +835,13 @@ fn drop_within_a_pane_moves_into_folders() {
     // 放到自己身上或里面
     for target in ["/r/S", "/r/S/deep"] {
         assert_eq!(
-            drop_on(&d, Side::Local, target, true),
+            drop_on(&d, Side::Local, target, true, &ZH),
             DropPlan::No(Some("不能把文件夹移到它自己里面"))
         );
     }
     // 名字相近的不算里面
     assert!(matches!(
-        drop_on(&d, Side::Local, "/r/SS", true),
+        drop_on(&d, Side::Local, "/r/SS", true, &ZH),
         DropPlan::Move { .. }
     ));
     // 本来就在那个文件夹里：什么也不做，不高亮
@@ -839,7 +850,7 @@ fn drop_within_a_pane_moves_into_folders() {
         items: vec![pick("/r/A", "x", false)],
     };
     assert_eq!(
-        drop_on(&inside, Side::Local, "/r/A", true),
+        drop_on(&inside, Side::Local, "/r/A", true, &ZH),
         DropPlan::No(None)
     );
     // 一部分已经在目标里：只移其余的
@@ -848,7 +859,7 @@ fn drop_within_a_pane_moves_into_folders() {
         items: vec![pick("/r/A", "x", false), pick("/r", "y", false)],
     };
     assert_eq!(
-        drop_on(&mixed, Side::Local, "/r/A", true),
+        drop_on(&mixed, Side::Local, "/r/A", true, &ZH),
         DropPlan::Move {
             to_dir: "/r/A".into(),
             groups: vec![("/r".into(), vec!["y".into()])],
@@ -859,7 +870,7 @@ fn drop_within_a_pane_moves_into_folders() {
         side: Side::Remote,
         items: vec![pick("/r", "a.txt", false)],
     };
-    let DropPlan::No(Some(why)) = drop_on(&remote, Side::Remote, "/r/A", false) else {
+    let DropPlan::No(Some(why)) = drop_on(&remote, Side::Remote, "/r/A", false, &ZH) else {
         panic!("应当说明原因");
     };
     assert!(why.contains("升级"));
@@ -878,13 +889,13 @@ fn rename_validation_and_commit() {
     let mut r = RenameEdit::new("/r", "a.txt");
     assert!(r.fresh && r.text == "a.txt");
     // 没改：直接结束
-    assert_eq!(r.commit(false, &exists), Commit::Unchanged);
+    assert_eq!(r.commit(false, &exists, &ZH), Commit::Unchanged);
     // 合格的新名字
     r.text = "报告.txt".into();
-    r.check(false, &exists);
+    r.check(false, &exists, &ZH);
     assert_eq!(r.error, None);
     assert_eq!(
-        r.commit(false, &exists),
+        r.commit(false, &exists, &ZH),
         Commit::Do {
             dir: "/r".into(),
             from: "a.txt".into(),
@@ -902,7 +913,7 @@ fn rename_validation_and_commit() {
         ("end.", true, "结尾"),
     ] {
         r.text = text.into();
-        assert_eq!(r.commit(windows, &exists), Commit::Invalid, "{text}");
+        assert_eq!(r.commit(windows, &exists, &ZH), Commit::Invalid, "{text}");
         assert!(
             r.error.as_deref().unwrap().contains(hint),
             "{text}: {:?}",
@@ -911,21 +922,21 @@ fn rename_validation_and_commit() {
     }
     // 改回去：错误消失
     r.text = "a.txt".into();
-    r.check(false, &exists);
+    r.check(false, &exists, &ZH);
     assert_eq!(r.error, None);
     // Windows 上只改大小写不算撞名
     let upper = ["a.txt"];
     let mut r = RenameEdit::new("C:\\x", "a.txt");
     r.text = "A.txt".into();
     assert!(matches!(
-        r.commit(true, &exists_in(&upper)),
+        r.commit(true, &exists_in(&upper), &ZH),
         Commit::Do { .. }
     ));
     // 别的系统上 a.txt 和 A.txt 是两个文件
     let both = ["A.txt"];
     let mut r = RenameEdit::new("/x", "a.txt");
     r.text = "A.txt".into();
-    assert_eq!(r.commit(false, &exists_in(&both)), Commit::Invalid);
+    assert_eq!(r.commit(false, &exists_in(&both), &ZH), Commit::Invalid);
 }
 
 #[test]
@@ -955,30 +966,30 @@ fn new_names_are_unique() {
 fn delete_prompt_says_where_things_go() {
     let items = vec![pick("/r", "a.txt", false), pick("/r", "夹", true)];
     let mut p = DeletePrompt::new(Side::Remote, items.clone(), PeerOs::Windows);
-    assert_eq!(p.title(), "删除 a.txt、夹？");
-    assert!(p.body().contains("对方电脑的回收站"), "{}", p.body());
-    assert_eq!(p.confirm_label(), "移到回收站");
+    assert_eq!(p.title(&ZH), "删除 a.txt、夹？");
+    assert!(p.body(&ZH).contains("对方电脑的回收站"), "{}", p.body(&ZH));
+    assert_eq!(p.confirm_label(&ZH), "移到回收站");
     assert!(!p.permanent());
     // 永久删除要再确认一次，并且说清楚找不回来
     p.escalate();
     assert!(p.permanent());
-    assert!(p.title().starts_with("永久删除"));
-    assert!(p.body().contains("找不回来") && p.body().contains("对方电脑"));
-    assert_eq!(p.confirm_label(), "永久删除");
+    assert!(p.title(&ZH).starts_with("永久删除"));
+    assert!(p.body(&ZH).contains("找不回来") && p.body(&ZH).contains("对方电脑"));
+    assert_eq!(p.confirm_label(&ZH), "永久删除");
     // 本机 + macOS：废纸篓
     let p = DeletePrompt::new(Side::Local, items, PeerOs::Mac);
-    assert!(p.body().contains("本机的废纸篓"));
-    assert_eq!(p.confirm_label(), "移到废纸篓");
+    assert!(p.body(&ZH).contains("本机的废纸篓"));
+    assert_eq!(p.confirm_label(&ZH), "移到废纸篓");
     // 很多项：只列前三个
     let many: Vec<Picked> = (0..5)
         .map(|i| pick("/r", &format!("f{i}"), false))
         .collect();
     let p = DeletePrompt::new(Side::Local, many, PeerOs::Linux);
-    assert_eq!(p.title(), "删除 f0、f1、f2 等 5 项？");
+    assert_eq!(p.title(&ZH), "删除 f0、f1、f2 等 5 项？");
     let mut p2 = p.clone();
     p2.escalate();
-    assert!(p2.body().contains("本机"));
-    assert_eq!(trash_name(PeerOs::Unknown), "回收站");
+    assert!(p2.body(&ZH).contains("本机"));
+    assert_eq!(trash_name(PeerOs::Unknown, &ZH), "回收站");
 }
 
 #[test]
@@ -987,9 +998,9 @@ fn properties_for_one_and_many() {
     expand_a(&mut t);
     let rows = t.rows();
     let mut s = Selection::default();
-    assert!(properties(&rows, &s).is_empty());
+    assert!(properties(&rows, &s, &ZH).is_empty());
     s.select_only("/r/a.txt");
-    let p = properties(&rows, &s);
+    let p = properties(&rows, &s, &ZH);
     assert_eq!(p[0], ("名称".into(), "a.txt".into()));
     assert_eq!(p[1], ("位置".into(), "/r".into()));
     assert_eq!(p[2], ("类型".into(), "TXT 文件".into()));
@@ -997,7 +1008,7 @@ fn properties_for_one_and_many() {
     assert!(p[4].1.contains("1970-01-01"), "{p:?}");
     // 文件夹没有大小；没有修改时间说未知；没扩展名
     s.select_only("/r/B");
-    let p = properties(&rows, &s);
+    let p = properties(&rows, &s, &ZH);
     assert_eq!(p[2].1, "文件夹");
     assert!(!p.iter().any(|(k, _)| k == "大小"));
     let mut t2 = Tree::default();
@@ -1008,14 +1019,14 @@ fn properties_for_one_and_many() {
     );
     let rows2 = t2.rows();
     s.select_only("/q/Makefile");
-    let p = properties(&rows2, &s);
+    let p = properties(&rows2, &s, &ZH);
     assert_eq!(p[2].1, "文件");
     assert_eq!(p.last().unwrap().1, "未知");
     s.select_only("/q/.env");
-    assert_eq!(properties(&rows2, &s)[2].1, "文件");
+    assert_eq!(properties(&rows2, &s, &ZH)[2].1, "文件");
     // 多项
     s.select_all(&rows);
-    let p = properties(&rows, &s);
+    let p = properties(&rows, &s, &ZH);
     assert_eq!(p[0].1, "6 项（3 个文件夹，3 个文件）");
     assert!(p[1].1.starts_with("31 B"), "{p:?}");
 }
@@ -1065,14 +1076,14 @@ fn arrow_keys_expand_collapse_and_walk_the_tree() {
 
 #[test]
 fn error_hints_say_what_to_do() {
-    assert!(error_hint("打不开 /x：没有权限", Side::Local)
+    assert!(error_hint("打不开 /x：没有权限", Side::Local, &ZH)
         .unwrap()
         .contains("完全磁盘访问"));
-    assert!(error_hint("没有权限", Side::Remote)
+    assert!(error_hint("没有权限", Side::Remote, &ZH)
         .unwrap()
         .contains("对方"));
-    assert!(error_hint("打不开 /x：不存在", Side::Remote)
+    assert!(error_hint("打不开 /x：不存在", Side::Remote, &ZH)
         .unwrap()
         .contains("上一级"));
-    assert_eq!(error_hint("磁盘坏了", Side::Local), None);
+    assert_eq!(error_hint("磁盘坏了", Side::Local, &ZH), None);
 }

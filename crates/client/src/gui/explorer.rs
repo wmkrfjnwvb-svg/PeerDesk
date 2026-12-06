@@ -11,6 +11,10 @@ use peerdesk_core::browse::{name_problem, Entry, Reply};
 use peerdesk_core::proto::PeerOs;
 
 use super::files::{child, size_text, time_text};
+use super::i18n::Strings;
+
+/// 对方的答复和请求对不上（协议错误，正常用不到）：给开发者看的技术信息，不翻译。
+pub const ODD_REPLY: &str = "unexpected reply from the other side (protocol error)";
 
 /// 哪一栏。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,7 +256,7 @@ impl Tree {
             }
             Reply::Failed(why) => self.failed(dir, why, is_root),
             Reply::Places(_) | Reply::Done | Reply::Ready => {
-                self.failed(dir, "对方的答复不对".into(), is_root)
+                self.failed(dir, ODD_REPLY.into(), is_root)
             }
         }
     }
@@ -748,8 +752,8 @@ pub struct MenuCtx {
 }
 
 impl MenuCtx {
-    fn item(&self, act: Act) -> MenuEntry {
-        let (enabled, why) = self.check(act);
+    fn item(&self, act: Act, s: &'static Strings) -> MenuEntry {
+        let (enabled, why) = self.check(act, s);
         MenuEntry::Item {
             act,
             enabled,
@@ -759,16 +763,14 @@ impl MenuCtx {
 
     /// 动作能不能做；不能时说原因和办法。
     #[must_use]
-    pub fn check(&self, act: Act) -> (bool, Option<&'static str>) {
-        const OLD: &str = "对方的版本太旧，不支持这个操作。升级对方的 PeerDesk 后可用";
-        const NONE: &str = "先选中文件或文件夹";
-        const OFFLINE: &str = "还没连上对方。等连接好再试";
+    pub fn check(&self, act: Act, s: &'static Strings) -> (bool, Option<&'static str>) {
+        let (old, none, offline) = (s.fm_old, s.fm_none, s.fm_offline);
         let no = |why| (false, Some(why));
         let remote_op = || {
             if self.side == Side::Remote && !self.connected {
-                no(OFFLINE)
+                no(offline)
             } else if self.side == Side::Remote && !self.ops {
-                no(OLD)
+                no(old)
             } else {
                 (true, None)
             }
@@ -776,51 +778,49 @@ impl MenuCtx {
         match act {
             Act::Open => {
                 if self.count != 1 {
-                    no("一次只能打开一项")
+                    no(s.fm_open_one)
                 } else if self.single_file && self.side == Side::Remote {
-                    no("对方的文件不能直接打开：用“下载到本机”再打开")
+                    no(s.fm_open_remote_file)
                 } else {
                     (true, None)
                 }
             }
             Act::SendToOther | Act::Copy => {
                 if self.count == 0 {
-                    no(NONE)
+                    no(none)
                 } else if !self.connected {
-                    no(OFFLINE)
+                    no(offline)
                 } else {
                     (true, None)
                 }
             }
             Act::Paste => {
                 if !self.connected {
-                    return no(OFFLINE);
+                    return no(offline);
                 }
                 match self.clip {
-                    ClipState::Empty => no("先在另一栏选中文件，复制一下"),
-                    ClipState::FromSame => no(
-                        "同一栏里暂不支持复制。拖到文件夹上是移动；要复制到另一边，请到另一栏粘贴",
-                    ),
+                    ClipState::Empty => no(s.fm_paste_empty),
+                    ClipState::FromSame => no(s.fm_paste_same),
                     ClipState::FromOther => (true, None),
                 }
             }
             Act::Rename => {
                 if self.count != 1 {
-                    no("一次只能重命名一项")
+                    no(s.fm_rename_one)
                 } else {
                     remote_op()
                 }
             }
             Act::Delete => {
                 if self.count == 0 {
-                    no(NONE)
+                    no(none)
                 } else {
                     remote_op()
                 }
             }
             Act::NewFolder | Act::NewFile | Act::Refresh => {
                 if self.side == Side::Remote && !self.connected {
-                    no(OFFLINE)
+                    no(offline)
                 } else {
                     (true, None)
                 }
@@ -828,7 +828,7 @@ impl MenuCtx {
             Act::CopyPath => (true, None),
             Act::Properties => {
                 if self.count == 0 {
-                    no(NONE)
+                    no(none)
                 } else {
                     (true, None)
                 }
@@ -839,7 +839,7 @@ impl MenuCtx {
 
 /// 右键菜单：点在条目上和点在空白处的项不一样。
 #[must_use]
-pub fn menu(ctx: &MenuCtx) -> Vec<MenuEntry> {
+pub fn menu(ctx: &MenuCtx, s: &'static Strings) -> Vec<MenuEntry> {
     let mut out = Vec::new();
     let groups: &[&[Act]] = if ctx.on_item {
         &[
@@ -860,38 +860,38 @@ pub fn menu(ctx: &MenuCtx) -> Vec<MenuEntry> {
         if n > 0 {
             out.push(MenuEntry::Separator);
         }
-        out.extend(group.iter().map(|act| ctx.item(*act)));
+        out.extend(group.iter().map(|act| ctx.item(*act, s)));
     }
     out
 }
 
 /// 回收站叫什么：macOS 叫废纸篓。
 #[must_use]
-pub fn trash_name(os: PeerOs) -> &'static str {
+pub fn trash_name(os: PeerOs, s: &'static Strings) -> &'static str {
     match os {
-        PeerOs::Mac => "废纸篓",
-        PeerOs::Windows | PeerOs::Linux | PeerOs::Unknown => "回收站",
+        PeerOs::Mac => s.fm_trash_mac,
+        PeerOs::Windows | PeerOs::Linux | PeerOs::Unknown => s.fm_trash_other,
     }
 }
 
 /// 菜单项的文字。`os` 是这一栏所在系统（删除那一项说“移到回收站”还是“废纸篓”）。
 #[must_use]
-pub fn label(act: Act, side: Side, os: PeerOs) -> String {
+pub fn label(act: Act, side: Side, os: PeerOs, s: &'static Strings) -> String {
     match act {
-        Act::Open => "打开".into(),
+        Act::Open => s.fm_open.into(),
         Act::SendToOther => match side {
-            Side::Local => "上传到对方".into(),
-            Side::Remote => "下载到本机".into(),
+            Side::Local => s.fm_upload.into(),
+            Side::Remote => s.fm_download.into(),
         },
-        Act::Copy => "复制".into(),
-        Act::Paste => "粘贴".into(),
-        Act::Rename => "重命名".into(),
-        Act::Delete => format!("删除（移到{}）", trash_name(os)),
-        Act::NewFolder => "新建文件夹".into(),
-        Act::NewFile => "新建文件".into(),
-        Act::Refresh => "刷新".into(),
-        Act::CopyPath => "复制路径".into(),
-        Act::Properties => "属性".into(),
+        Act::Copy => s.fm_copy.into(),
+        Act::Paste => s.fm_paste.into(),
+        Act::Rename => s.fm_rename.into(),
+        Act::Delete => s.fm_delete_to.replace("{trash}", trash_name(os, s)),
+        Act::NewFolder => s.fm_new_folder.into(),
+        Act::NewFile => s.fm_new_file.into(),
+        Act::Refresh => s.fm_refresh.into(),
+        Act::CopyPath => s.fm_copy_path.into(),
+        Act::Properties => s.fm_properties.into(),
     }
 }
 
@@ -928,7 +928,7 @@ pub struct Dragged {
 impl Dragged {
     /// 拖动时跟着鼠标的“拖影”文字：第一项的名字，多于一项时带个数。
     #[must_use]
-    pub fn image_text(&self) -> String {
+    pub fn image_text(&self, s: &'static Strings) -> String {
         let first = self
             .items
             .first()
@@ -936,7 +936,10 @@ impl Dragged {
             .unwrap_or_default();
         match self.items.len() {
             0 | 1 => first.to_owned(),
-            n => format!("{first} 等 {n} 项"),
+            n => s
+                .fm_and_more
+                .replace("{first}", first)
+                .replace("{n}", &n.to_string()),
         }
     }
 }
@@ -965,7 +968,13 @@ pub enum DropPlan {
 /// 把 `dragged` 放到 `target_side` 栏的 `target_dir` 目录上会怎样。`target_dir` 是被指的文件夹，
 /// 指在空白处时是这一栏的根目录。`ops` 是这一栏所在的设备支持移动。
 #[must_use]
-pub fn drop_on(dragged: &Dragged, target_side: Side, target_dir: &str, ops: bool) -> DropPlan {
+pub fn drop_on(
+    dragged: &Dragged,
+    target_side: Side,
+    target_dir: &str,
+    ops: bool,
+    s: &'static Strings,
+) -> DropPlan {
     if dragged.items.is_empty() {
         return DropPlan::No(None);
     }
@@ -981,7 +990,7 @@ pub fn drop_on(dragged: &Dragged, target_side: Side, target_dir: &str, ops: bool
         .iter()
         .any(|i| i.is_dir && (i.path() == target_dir || is_inside(target_dir, &i.path())))
     {
-        return DropPlan::No(Some("不能把文件夹移到它自己里面"));
+        return DropPlan::No(Some(s.fm_drop_into_self));
     }
     let moving: Vec<Picked> = dragged
         .items
@@ -993,9 +1002,7 @@ pub fn drop_on(dragged: &Dragged, target_side: Side, target_dir: &str, ops: bool
         return DropPlan::No(None);
     }
     if !ops {
-        return DropPlan::No(Some(
-            "对方的版本太旧，不支持移动。升级对方的 PeerDesk 后可用",
-        ));
+        return DropPlan::No(Some(s.fm_drop_old));
     }
     DropPlan::Move {
         to_dir: target_dir.to_owned(),
@@ -1065,24 +1072,29 @@ impl RenameEdit {
     }
 
     /// 输入时就检查：不合格的立刻写上原因（回车时再查一遍）。`windows` 是这个名字所在的系统。
-    pub fn check(&mut self, windows: bool, exists: &dyn Fn(&str) -> bool) {
+    pub fn check(&mut self, windows: bool, exists: &dyn Fn(&str) -> bool, s: &'static Strings) {
         self.error = if self.text == self.from {
             None
         } else if let Some(why) = name_problem(&self.text, windows) {
             Some(why)
         } else if exists(&self.text) && !(windows && self.text.eq_ignore_ascii_case(&self.from)) {
-            Some(format!("这里已经有叫 {} 的项目，请换一个名字", self.text))
+            Some(s.fm_name_exists.replace("{name}", &self.text))
         } else {
             None
         };
     }
 
     /// 回车：能提交就给出要做的事，不能就保留输入框并写上原因。
-    pub fn commit(&mut self, windows: bool, exists: &dyn Fn(&str) -> bool) -> Commit {
+    pub fn commit(
+        &mut self,
+        windows: bool,
+        exists: &dyn Fn(&str) -> bool,
+        s: &'static Strings,
+    ) -> Commit {
         if self.text == self.from {
             return Commit::Unchanged;
         }
-        self.check(windows, exists);
+        self.check(windows, exists, s);
         if self.error.is_some() {
             return Commit::Invalid;
         }
@@ -1149,56 +1161,56 @@ impl DeletePrompt {
         }
     }
 
-    fn names(&self) -> String {
+    fn names(&self, s: &'static Strings) -> String {
         let names: Vec<&str> = self.items.iter().take(3).map(|i| i.name.as_str()).collect();
         let joined = names.join("、");
         if self.items.len() > 3 {
-            format!("{joined} 等 {} 项", self.items.len())
+            s.fm_and_more
+                .replace("{first}", &joined)
+                .replace("{n}", &self.items.len().to_string())
         } else {
             joined
         }
     }
 
-    fn whose(&self) -> &'static str {
+    fn whose(&self, s: &'static Strings) -> &'static str {
         match self.side {
-            Side::Local => "本机",
-            Side::Remote => "对方电脑",
+            Side::Local => s.fm_whose_local,
+            Side::Remote => s.fm_whose_remote,
         }
     }
 
     /// 标题。
     #[must_use]
-    pub fn title(&self) -> String {
+    pub fn title(&self, s: &'static Strings) -> String {
         match self.stage {
-            DeleteStage::Trash => format!("删除 {}？", self.names()),
-            DeleteStage::Permanent => format!("永久删除 {}？", self.names()),
+            DeleteStage::Trash => s.fm_delete_q.replace("{names}", &self.names(s)),
+            DeleteStage::Permanent => s.fm_delete_perm_q.replace("{names}", &self.names(s)),
         }
     }
 
     /// 正文：东西会去哪、找不找得回来。
     #[must_use]
-    pub fn body(&self) -> String {
-        let trash = trash_name(self.os);
+    pub fn body(&self, s: &'static Strings) -> String {
+        let trash = trash_name(self.os, s);
         match self.stage {
             DeleteStage::Trash => match self.side {
-                Side::Local => format!("将移到本机的{trash}，需要时可以从{trash}里找回。"),
-                Side::Remote => {
-                    format!("将移到对方电脑的{trash}，需要时可以在对方电脑的{trash}里找回。")
-                }
+                Side::Local => s.fm_body_trash_local.replace("{trash}", trash),
+                Side::Remote => s.fm_body_trash_remote.replace("{trash}", trash),
             },
-            DeleteStage::Permanent => format!(
-                "将直接从{}上永久删除，不经过{trash}，删除后找不回来。文件夹里的内容也会一起删除。",
-                self.whose()
-            ),
+            DeleteStage::Permanent => s
+                .fm_body_perm
+                .replace("{whose}", self.whose(s))
+                .replace("{trash}", trash),
         }
     }
 
     /// 确认按钮的字。
     #[must_use]
-    pub fn confirm_label(&self) -> String {
+    pub fn confirm_label(&self, s: &'static Strings) -> String {
         match self.stage {
-            DeleteStage::Trash => format!("移到{}", trash_name(self.os)),
-            DeleteStage::Permanent => "永久删除".into(),
+            DeleteStage::Trash => s.fm_move_to.replace("{trash}", trash_name(self.os, s)),
+            DeleteStage::Permanent => s.fm_delete_forever.into(),
         }
     }
 
@@ -1216,7 +1228,11 @@ impl DeletePrompt {
 
 /// 属性：（名称，值）若干行。选一项时给名称、位置、类型、大小、修改时间；多项时给个数和总大小。
 #[must_use]
-pub fn properties(rows: &[Row], selection: &Selection) -> Vec<(String, String)> {
+pub fn properties(
+    rows: &[Row],
+    selection: &Selection,
+    s: &'static Strings,
+) -> Vec<(String, String)> {
     let picked: Vec<&Item> = items(rows)
         .into_iter()
         .filter(|i| selection.contains(&i.path))
@@ -1226,33 +1242,35 @@ pub fn properties(rows: &[Row], selection: &Selection) -> Vec<(String, String)> 
         [one] => {
             let e = &one.entry;
             let kind = if e.dir {
-                "文件夹".to_owned()
+                s.fm_p_folder.to_owned()
             } else {
                 match e.name.rsplit_once('.') {
                     Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
-                        format!("{} 文件", ext.to_uppercase())
+                        s.fm_p_file_ext.replace("{ext}", &ext.to_uppercase())
                     }
-                    Some(_) | None => "文件".to_owned(),
+                    Some(_) | None => s.fm_p_file.to_owned(),
                 }
             };
             let mut out = vec![
-                ("名称".to_owned(), e.name.clone()),
-                ("位置".to_owned(), one.dir.clone()),
-                ("类型".to_owned(), kind),
+                (s.fm_p_name.to_owned(), e.name.clone()),
+                (s.fm_p_where.to_owned(), one.dir.clone()),
+                (s.fm_p_kind.to_owned(), kind),
             ];
             if !e.dir {
                 out.push((
-                    "大小".to_owned(),
-                    format!("{}（{} 字节）", size_text(e.size), e.size),
+                    s.fm_p_size.to_owned(),
+                    s.fm_p_bytes
+                        .replace("{size}", &size_text(e.size))
+                        .replace("{bytes}", &e.size.to_string()),
                 ));
             }
             let when = time_text(e.modified);
             out.push((
-                "修改时间".to_owned(),
+                s.fm_p_modified.to_owned(),
                 if when.is_empty() {
-                    "未知".to_owned()
+                    s.fm_p_unknown.to_owned()
                 } else {
-                    format!("{when}（UTC）")
+                    s.fm_p_utc.replace("{when}", &when)
                 },
             ));
             out
@@ -1266,12 +1284,15 @@ pub fn properties(rows: &[Row], selection: &Selection) -> Vec<(String, String)> 
                 .fold(0u64, |sum, i| sum.saturating_add(i.entry.size));
             vec![
                 (
-                    "已选".to_owned(),
-                    format!("{} 项（{folders} 个文件夹，{files} 个文件）", many.len()),
+                    s.fm_p_selected.to_owned(),
+                    s.fm_p_selected_val
+                        .replace("{n}", &many.len().to_string())
+                        .replace("{folders}", &folders.to_string())
+                        .replace("{files}", &files.to_string()),
                 ),
                 (
-                    "文件总大小".to_owned(),
-                    format!("{}（不含文件夹里的内容）", size_text(total)),
+                    s.fm_p_total.to_owned(),
+                    s.fm_p_total_val.replace("{size}", &size_text(total)),
                 ),
             ]
         }
@@ -1334,14 +1355,14 @@ pub fn arrow_left(rows: &[Row], cursor: &str) -> Nav {
 
 /// 列不出目录时给用户的办法（原因本身已经在前面）。
 #[must_use]
-pub fn error_hint(why: &str, side: Side) -> Option<&'static str> {
+pub fn error_hint(why: &str, side: Side, s: &'static Strings) -> Option<&'static str> {
     if why.contains("没有权限") {
         Some(match side {
-            Side::Local => "没有权限读这个文件夹：换一个位置，或在系统设置里给 PeerDesk 开“完全磁盘访问”",
-            Side::Remote => "对方的系统不让 PeerDesk 读这个文件夹：换一个位置，或让对方在系统设置里给 PeerDesk 授权",
+            Side::Local => s.fm_hint_denied_local,
+            Side::Remote => s.fm_hint_denied_remote,
         })
     } else if why.contains("不存在") {
-        Some("这个位置没有了：点“上一级”，或从“位置”里重新选")
+        Some(s.fm_hint_gone)
     } else {
         None
     }
