@@ -11,7 +11,7 @@ use super::i18n::Strings;
 use super::paste::{self, CloseChoice, Job, RowState, Stage, Summary};
 use super::reasons::transfer_failed;
 use super::theme::{
-    self, danger_button, font, icon, icon_button, link_button, muted, notice, pad, primary_button,
+    self, danger_button, font, icon, icon_button, link_button, notice, pad, primary_button,
     secondary_button, space, text, ControlSize, Palette, Signal, Weight,
 };
 use super::transfers::{Direction, State, Task};
@@ -33,6 +33,8 @@ pub enum Action {
     CloseJob(u64),
     /// 一次粘贴失败后重来。
     RetryJob(u64),
+    /// 在对方电脑上按一次粘贴键（文件已经在对方剪贴板里）。
+    PasteRemote(u64),
 }
 
 /// 画列表需要的上下文。
@@ -45,6 +47,8 @@ pub struct View<'a> {
     pub now: Instant,
     /// 这台设备的文件连接现在连着。
     pub up: &'a dyn Fn(&str) -> bool,
+    /// 每行写“→ 设备：目录”（传输页要写，粘贴窗口标题已经说过了就不写）。
+    pub show_route: bool,
     /// 设备的名字（给人看）。
     pub name_of: &'a dyn Fn(&str) -> String,
 }
@@ -66,6 +70,9 @@ fn title_of(t: &Task, s: &Strings) -> String {
 
 /// 一个任务的第二行：去哪里（上传）或从哪里来（下载）。
 fn route_of(t: &Task, v: &View<'_>) -> String {
+    if !v.show_route {
+        return String::new();
+    }
     let name = (v.name_of)(&t.device);
     match t.direction {
         Direction::Upload => v.s.xfer_to,
@@ -83,8 +90,15 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
         State::Failed(f) => transfer_failed(f, s),
         State::Queued | State::Running | State::Done(_) | State::Cancelled => String::new(),
     });
+    let with_route = |route: String, tail: String| {
+        if route.is_empty() {
+            tail
+        } else {
+            format!("{route} · {tail}")
+        }
+    };
     ui.horizontal(|ui| {
-        ui.set_min_height(ROW_HEIGHT);
+        ui.set_min_height(ROW_HEIGHT - 10.0);
         let arrow = match t.direction {
             Direction::Upload => icon::UPLOAD_SIMPLE,
             Direction::Download => icon::DOWNLOAD_SIMPLE,
@@ -101,15 +115,20 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
                     bytes: (done, total),
                     ..
                 } => (
-                    format!(
-                        "{} · {} / {}",
+                    with_route(
                         route_of(t, v),
-                        super::files::size_text(*done),
-                        super::files::size_text(*total)
+                        format!(
+                            "{} / {}",
+                            super::files::size_text(*done),
+                            super::files::size_text(*total)
+                        ),
                     ),
                     p.muted,
                 ),
-                RowState::Queued => (format!("{} · {}", route_of(t, v), s.xfer_queued), p.muted),
+                RowState::Queued => (
+                    with_route(route_of(t, v), s.xfer_queued.to_owned()),
+                    p.muted,
+                ),
                 RowState::WaitingLink => (s.xfer_waiting_link.to_owned(), p.relay.text),
                 RowState::Done(_) => (
                     format!("{} · {}", s.xfer_done, super::files::size_text(t.bytes().1)),
@@ -122,14 +141,6 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
                 egui::Label::new(text(&line, font::SMALL, Weight::Regular).color(color)).truncate(),
             )
             .on_hover_text(&line);
-            if let Some(fraction) = state.fraction() {
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_height(6.0)
-                        .desired_width(left)
-                        .fill(p.accent.solid),
-                );
-            }
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if state.active() {
@@ -163,6 +174,16 @@ fn row(ui: &mut egui::Ui, v: &View<'_>, t: &Task) -> Vec<Action> {
             }
         });
     });
+    // 进度条占满整行
+    if let Some(fraction) = state.fraction() {
+        ui.add(
+            egui::ProgressBar::new(fraction)
+                .desired_height(6.0)
+                .desired_width(ui.available_width())
+                .fill(p.accent.solid),
+        );
+    }
+    ui.add_space(space::S6);
     let rect = ui.min_rect();
     ui.painter().hline(
         rect.x_range(),
@@ -283,19 +304,55 @@ pub fn job_window(ctx: &egui::Context, v: &View<'_>, job: &Job, tasks: &[&Task])
                         font::SUBTITLE,
                         Weight::Semibold,
                     ));
-                    if let (Some(dest), true) = (&job.dest, matches!(job.stage, Stage::Queued)) {
-                        let line = s
-                            .xfer_to
-                            .replace("{name}", &job.name)
-                            .replace("{dir}", dest);
-                        muted(ui, p, &line);
-                    }
                     ui.add_space(space::S12);
                     match &job.stage {
-                        Stage::Connecting { .. } | Stage::Asking { .. } => {
+                        Stage::Connecting { .. } | Stage::Staging { .. } => {
                             ui.horizontal(|ui| {
                                 ui.add(egui::Spinner::new().color(p.accent.solid));
-                                muted(ui, p, s.xfer_big_note);
+                                ui.add(
+                                    egui::Label::new(
+                                        text(s.xfer_big_note, font::SMALL, Weight::Regular)
+                                            .color(p.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
+                        Stage::Placing { .. } => {
+                            ui.add(egui::Spinner::new().color(p.accent.solid));
+                        }
+                        Stage::Placed => {
+                            let key = super::input::paste_key_name(job.peer_os);
+                            notice(ui, p, Signal::Direct, |ui, colors| {
+                                ui.label(
+                                    text(
+                                        s.xfer_placed_note
+                                            .replace("{name}", &job.name)
+                                            .replace("{key}", key),
+                                        font::BODY,
+                                        Weight::Regular,
+                                    )
+                                    .color(colors.text),
+                                );
+                            });
+                            ui.add_space(space::S12);
+                            ui.horizontal(|ui| {
+                                if primary_button(
+                                    ui,
+                                    p,
+                                    s.xfer_paste_remote,
+                                    ControlSize::Medium,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    acts.push(Action::PasteRemote(job.id));
+                                }
+                                if secondary_button(ui, p, s.xfer_close, ControlSize::Medium, true)
+                                    .clicked()
+                                {
+                                    acts.push(Action::CloseJob(job.id));
+                                }
                             });
                         }
                         Stage::Failed(why) => {

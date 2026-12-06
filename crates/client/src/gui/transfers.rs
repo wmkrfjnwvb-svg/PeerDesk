@@ -453,11 +453,9 @@ impl Queue {
         }
     }
 
-    /// 失败或取消的任务重新排队（文件协议会从断点续传）。
-    pub fn retry(&mut self, id: u64) {
-        let Some(task) = self.tasks.iter().find(|t| t.id == id) else {
-            return;
-        };
+    /// 失败或取消的任务重新排队（文件协议会从断点续传）。返回新任务的编号（不是失败或取消的返回 `None`）。
+    pub fn retry(&mut self, id: u64) -> Option<u64> {
+        let task = self.tasks.iter().find(|t| t.id == id)?;
         if matches!(task.state, State::Failed(_) | State::Cancelled) {
             let (d, l, r, n, device) = (
                 task.direction,
@@ -469,7 +467,9 @@ impl Queue {
             self.tasks.retain(|t| t.id != id);
             let new = self.add(d, l, r, n);
             self.set_device(new, &device);
+            return Some(new);
         }
+        None
     }
 
     /// 清空结束的记录。

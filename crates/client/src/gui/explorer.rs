@@ -251,7 +251,7 @@ impl Tree {
                 }
             }
             Reply::Failed(why) => self.failed(dir, why, is_root),
-            Reply::Places(_) | Reply::Done | Reply::Ready => {
+            Reply::Places(_) | Reply::Done | Reply::Ready | Reply::Dir(_) => {
                 self.failed(dir, "对方的答复不对".into(), is_root)
             }
         }

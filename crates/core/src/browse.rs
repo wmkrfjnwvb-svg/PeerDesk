@@ -112,6 +112,17 @@ pub enum Request {
         /// 目标目录。
         to_dir: String,
     },
+    /// 要一个暂存目录：被控端在临时目录的 `PeerDesk-clipboard` 下新建一个子文件夹，回 [`Reply::Dir`]。
+    /// 粘贴大文件时先传到这里。需要 `FILE_OPS`。只追加，不改已有编号。
+    Stage,
+    /// 把暂存目录 `dir` 下的这些条目放进被控端的剪贴板（和小文件的剪贴板同步一样，对方粘贴时就是这些文件）。
+    /// `dir` 必须是 [`Request::Stage`] 给的暂存目录之下，别的目录被拒绝。需要 `FILE_OPS`。
+    Clipboard {
+        /// 暂存目录。
+        dir: String,
+        /// 条目名字（最上层）。
+        names: Vec<String>,
+    },
 }
 
 /// 被控端的答复。
@@ -130,6 +141,8 @@ pub enum Reply {
     Done,
     /// 可以开始传了（上传、下载）。
     Ready,
+    /// 一个目录的绝对路径（[`Request::Stage`] 的答复）。
+    Dir(String),
     /// 拒绝或失败，带原因（给用户看）。
     Failed(String),
 }
@@ -344,6 +357,17 @@ impl Request {
                     w.string16(name, MAX_NAME)?;
                 }
             }
+            Request::Stage => {
+                w.u8(10);
+            }
+            Request::Clipboard { dir, names } => {
+                w.u8(11)
+                    .string16(dir, MAX_PATH)?
+                    .u32(count(names.len(), MAX_ITEMS)?);
+                for name in names {
+                    w.string16(name, MAX_NAME)?;
+                }
+            }
         }
         framed(w.into_vec())
     }
@@ -411,6 +435,12 @@ impl Request {
                     to_dir,
                 }
             }
+            10 => Request::Stage,
+            11 => {
+                let dir = r.string16(MAX_PATH)?;
+                let names = read_names(&mut r)?;
+                Request::Clipboard { dir, names }
+            }
             other => return Err(Error::UnknownMessage(other)),
         };
         r.finish()?;
@@ -449,6 +479,9 @@ impl Reply {
             }
             Reply::Ready => {
                 w.u8(4);
+            }
+            Reply::Dir(path) => {
+                w.u8(6).string16(path, MAX_PATH)?;
             }
             Reply::Failed(why) => {
                 let mut end = why.len().min(MAX_REASON);
@@ -497,6 +530,7 @@ impl Reply {
             3 => Reply::Done,
             4 => Reply::Ready,
             5 => Reply::Failed(r.string16(MAX_REASON)?),
+            6 => Reply::Dir(r.string16(MAX_PATH)?),
             other => return Err(Error::UnknownMessage(other)),
         };
         r.finish()?;
@@ -536,6 +570,11 @@ mod tests {
     fn requests_roundtrip() {
         for req in [
             Request::Places,
+            Request::Stage,
+            Request::Clipboard {
+                dir: "/tmp/PeerDesk-clipboard/1".into(),
+                names: vec!["a".into(), "文件夹 b".into()],
+            },
             Request::List {
                 path: "C:\\Users\\李".into(),
             },
@@ -595,6 +634,7 @@ mod tests {
             },
             Reply::Done,
             Reply::Ready,
+            Reply::Dir("/tmp/PeerDesk-clipboard/1".into()),
             Reply::Failed("没有权限".into()),
         ] {
             let framed = reply.frame().unwrap();

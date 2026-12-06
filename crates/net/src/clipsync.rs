@@ -65,6 +65,13 @@ pub trait SystemClipboard: Send + Sync {
     fn read(&self) -> Option<Copied>;
     /// 写入。
     fn write(&self, clip: &Clip) -> Result<(), String>;
+    /// 把这些文件和文件夹（本机路径）放进剪贴板，用户粘贴时就是它们。默认不支持。
+    ///
+    /// # Errors
+    /// 不支持、或剪贴板打不开。
+    fn write_files(&self, _paths: &[std::path::PathBuf]) -> Result<(), String> {
+        Err("这个剪贴板不支持放文件".into())
+    }
     /// 剪贴板事件（给界面提示用）。默认不处理。
     fn note(&self, _note: ClipNote) {}
 }
@@ -88,6 +95,8 @@ pub struct MemClipboard {
     state: Mutex<MemState>,
     /// 接下来这么多次写入失败（模拟剪贴板被别的程序占着）。
     failing: std::sync::atomic::AtomicU32,
+    /// 最近一次 [`SystemClipboard::write_files`] 放进来的路径。
+    files: Mutex<Vec<std::path::PathBuf>>,
 }
 
 impl MemClipboard {
@@ -118,6 +127,15 @@ impl MemClipboard {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .1
+            .clone()
+    }
+
+    /// 最近一次放进剪贴板的文件路径。
+    #[must_use]
+    pub fn files(&self) -> Vec<std::path::PathBuf> {
+        self.files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
@@ -153,6 +171,10 @@ impl SystemClipboard for MemClipboard {
             return Err("剪贴板被占用".into());
         }
         self.copy(clip.clone());
+        Ok(())
+    }
+    fn write_files(&self, paths: &[std::path::PathBuf]) -> Result<(), String> {
+        *self.files.lock().unwrap_or_else(PoisonError::into_inner) = paths.to_vec();
         Ok(())
     }
     fn note(&self, note: ClipNote) {

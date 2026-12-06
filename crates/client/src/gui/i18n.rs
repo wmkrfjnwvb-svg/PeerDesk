@@ -965,10 +965,6 @@ pub struct Strings {
     pub xfer_why_old: &'static str,
     /// 连接超时。
     pub xfer_why_timeout: &'static str,
-    /// 取不到对方目录。
-    pub xfer_why_places: &'static str,
-    /// 没有位置。
-    pub xfer_why_empty: &'static str,
     /// 粘贴窗口里的说明。
     pub xfer_big_note: &'static str,
     /// 关窗口时的提示标题。
@@ -982,6 +978,18 @@ pub struct Strings {
     /// 回到窗口。
     pub close_xfer_back: &'static str,
     /// 一个任务有多个条目时的名字。
+    /// 传完后请对方放进剪贴板。
+    pub xfer_placing: &'static str,
+    /// 有失败或取消的任务。
+    pub xfer_not_placed: &'static str,
+    /// 完成状态的说明。
+    pub xfer_placed_note: &'static str,
+    /// 点了才给对方发一次粘贴键。
+    pub xfer_paste_remote: &'static str,
+    /// 要暂存文件夹失败。
+    pub xfer_why_stage: &'static str,
+    /// 放进剪贴板失败。
+    pub xfer_why_place: &'static str,
     pub xfer_and_more: &'static str,
     /// 粘贴失败时的头部（原因在下面的提示条里）。
     pub xfer_failed_head: &'static str,
@@ -1417,7 +1425,7 @@ pub const ZH: Strings = Strings {
     transfers_count: "{n} 个进行中",
     xfer_title: "传输",
     xfer_paste_head: "正在把 {n} 个文件粘贴到 {name}",
-    xfer_pasted_head: "已把 {n} 个文件粘贴到 {name}",
+    xfer_pasted_head: "{n} 个文件已放进「{name}」的剪贴板",
     xfer_connecting: "正在连接 {name} 的文件通道…",
     xfer_summary: "{n} 个进行中 · {speed} · 剩余 {eta}",
     xfer_speed_eta: "{speed} · 剩余 {eta}",
@@ -1438,14 +1446,18 @@ pub const ZH: Strings = Strings {
     xfer_why_ended: "连不上 {name} 的文件通道：{why}",
     xfer_why_old: "{name} 的 PeerDesk 版本太旧，不支持文件传输。请把对方升级到最新版后重试。",
     xfer_why_timeout: "等了 {secs} 秒，还没连上 {name} 的文件通道。请确认对方在线、网络通畅后重新粘贴。",
-    xfer_why_places: "连上了，但取不到 {name} 上放文件的位置：{why}",
-    xfer_why_empty: "{name} 上没有可以放文件的文件夹（没有下载、主目录）。请在文件管理里选一个文件夹再传。",
-    xfer_big_note: "文件超过 20 MB，改用文件通道传输，不经过剪贴板。",
+    xfer_big_note: "文件超过 20 MB，剪贴板同步带不动：改走文件通道传到对方电脑，传完放进对方的剪贴板。",
     close_xfer_title: "还有 {n} 个文件正在传输",
     close_xfer_body: "继续在后台传吗？关闭窗口后传输会在后台继续，可以在主窗口“传输”里看进度。",
     close_xfer_keep: "继续在后台传",
     close_xfer_stop: "结束传输并关闭",
     close_xfer_back: "取消",
+    xfer_placing: "正在把 {n} 个文件放进「{name}」的剪贴板…",
+    xfer_not_placed: "有文件没传完或没传成，没有放进「{name}」的剪贴板",
+    xfer_placed_note: "已放进「{name}」的剪贴板。在对方电脑上粘贴到想放的位置（{key}，按对方系统）。",
+    xfer_paste_remote: "在对方电脑上粘贴",
+    xfer_why_stage: "连上了，但没能在 {name} 上建暂存文件夹：{why}。请确认对方磁盘有空间，再重新粘贴。",
+    xfer_why_place: "文件传完了，但没能放进 {name} 的剪贴板：{why}。可以在对方的“下载”或临时文件夹里找到，或重新粘贴。",
     xfer_and_more: "{first} 等 {n} 项",
     xfer_failed_head: "没能把 {n} 个文件粘贴到 {name}",
     xfer_from: "← {name}：{dir}",
@@ -1876,7 +1888,7 @@ pub const EN: Strings = Strings {
     transfers_count: "{n} in progress",
     xfer_title: "Transfers",
     xfer_paste_head: "Pasting {n} files to {name}",
-    xfer_pasted_head: "Pasted {n} files to {name}",
+    xfer_pasted_head: "{n} files are on the clipboard of {name}",
     xfer_connecting: "Connecting the file channel to {name}…",
     xfer_summary: "{n} active · {speed} · {eta} left",
     xfer_speed_eta: "{speed} · {eta} left",
@@ -1897,14 +1909,18 @@ pub const EN: Strings = Strings {
     xfer_why_ended: "Cannot reach the file channel of {name}: {why}",
     xfer_why_old: "The PeerDesk on {name} is too old for file transfer. Update it and try again.",
     xfer_why_timeout: "Waited {secs} s but the file channel to {name} is not up. Check that it is online, then paste again.",
-    xfer_why_places: "Connected, but could not find a place on {name} to put the files: {why}",
-    xfer_why_empty: "{name} has no folder to receive files (no Downloads or home). Pick a folder in the file manager.",
-    xfer_big_note: "Over 20 MB: sent through the file channel instead of the clipboard.",
+    xfer_big_note: "Over 20 MB, too big for clipboard sync: sent through the file channel, then put on the other computer's clipboard.",
     close_xfer_title: "{n} files are still transferring",
     close_xfer_body: "Keep transferring in the background? Transfers continue after the window closes; see them under Transfers in the main window.",
     close_xfer_keep: "Keep transferring in background",
     close_xfer_stop: "Stop transfers and close",
     close_xfer_back: "Cancel",
+    xfer_placing: "Putting {n} files on the clipboard of {name}…",
+    xfer_not_placed: "Some files did not finish, so nothing was put on the clipboard of {name}",
+    xfer_placed_note: "On the clipboard of {name}. Paste where you want the files on that computer ({key}, by its system).",
+    xfer_paste_remote: "Paste on the remote computer",
+    xfer_why_stage: "Connected, but could not create a staging folder on {name}: {why}. Check its disk space and paste again.",
+    xfer_why_place: "The files arrived, but could not be put on the clipboard of {name}: {why}. Paste again to retry.",
     xfer_and_more: "{first} and {n} more",
     xfer_failed_head: "Could not paste {n} files to {name}",
     xfer_from: "← {name}: {dir}",

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use num_traits::ToPrimitive;
-use peerdesk_core::browse::Place;
+use peerdesk_core::proto::PeerOs;
 
 use super::files::{duration_text, size_text};
 use super::i18n::Strings;
@@ -22,8 +22,8 @@ use super::transfers::{State, Task};
 
 /// 等文件通道连上的最长时间。
 pub const CONNECT_LIMIT: Duration = Duration::from_secs(60);
-/// 等对方回答“放哪里”的最长时间。
-pub const PLACES_LIMIT: Duration = Duration::from_secs(15);
+/// 等对方回答（暂存文件夹、放进剪贴板）的最长时间。
+pub const ASK_LIMIT: Duration = Duration::from_secs(15);
 
 /// 复制的这些文件有多大。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,6 +59,17 @@ pub fn scan(paths: &[PathBuf], limit: u64, max_files: usize) -> Scan {
     out
 }
 
+/// 复制的这些路径要不要走文件通道：有文件、而且剪贴板同步带不动（超过 20 MB 或 1000 个）才要；
+/// 带得动的由剪贴板同步推到对方剪贴板，不在这里处理。
+#[must_use]
+pub fn channel_files(paths: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
+    use peerdesk_core::clipboard::{FILES_LIMIT, MAX_FILES};
+    if paths.is_empty() {
+        return None;
+    }
+    needs_channel(scan(&paths, FILES_LIMIT, MAX_FILES), FILES_LIMIT, MAX_FILES).then_some(paths)
+}
+
 /// 剪贴板同步带得动吗：带得动就由它推到对方剪贴板（对方自己粘贴），带不动才走文件通道。
 #[must_use]
 pub const fn needs_channel(scan: Scan, limit: u64, max_files: usize) -> bool {
@@ -83,19 +94,6 @@ pub fn group_paths(paths: &[PathBuf]) -> Vec<(String, Vec<String>)> {
         }
     }
     groups
-}
-
-/// 粘贴的文件放到对方哪里：“下载”优先，没有就用第一个位置（主目录）。
-/// 磁盘（C:、根目录）不选：不能把文件扔进别人的磁盘根目录。
-#[must_use]
-pub fn pick_destination(places: &[Place]) -> Option<String> {
-    let roots = |p: &&Place| !p.label.ends_with(':') && !p.label.starts_with("根目录");
-    places
-        .iter()
-        .filter(roots)
-        .find(|p| p.label == "下载")
-        .or_else(|| places.iter().find(roots))
-        .map(|p| p.path.clone())
 }
 
 /// 文件通道现在的样子（由界面从会话状态里取）。
@@ -142,10 +140,10 @@ pub enum Why {
     TooOld,
     /// 等太久。
     Timeout(u64),
-    /// 取对方位置失败。
-    Places(String),
-    /// 对方没有能放文件的文件夹。
-    NoDest,
+    /// 对方没能建暂存文件夹。
+    Stage(String),
+    /// 文件传完了，但对方没能把它们放进剪贴板。
+    Place(String),
 }
 
 impl Why {
@@ -162,11 +160,14 @@ impl Why {
                 .xfer_why_timeout
                 .replace("{name}", name)
                 .replace("{secs}", &secs.to_string()),
-            Why::Places(why) => s
-                .xfer_why_places
+            Why::Stage(why) => s
+                .xfer_why_stage
                 .replace("{name}", name)
                 .replace("{why}", why),
-            Why::NoDest => s.xfer_why_empty.replace("{name}", name),
+            Why::Place(why) => s
+                .xfer_why_place
+                .replace("{name}", name)
+                .replace("{why}", why),
         }
     }
 }
@@ -179,24 +180,58 @@ pub enum Stage {
         /// 从什么时候开始等。
         since: Instant,
     },
-    /// 已经问了对方位置，等回答。
-    Asking {
+    /// 已经向对方要暂存文件夹，等回答。
+    Staging {
         /// 从什么时候开始等。
         since: Instant,
     },
-    /// 任务已经入队（编号见 [`Job::tasks`]）。
+    /// 任务已经入队、在传（编号见 [`Job::tasks`]）。
     Queued,
+    /// 全部传完，已经请对方把文件放进它的剪贴板，等回答。
+    Placing {
+        /// 从什么时候开始等。
+        since: Instant,
+    },
+    /// 文件已经在对方的剪贴板里，等用户在对方电脑上粘贴。
+    Placed,
     /// 失败了。
     Failed(Why),
 }
 
-/// [`Job::step`] 要界面做的事。
+/// [`Job::step`] 和 [`Job::settle`] 要界面做的事。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// 什么都不用做。
     Wait,
-    /// 向对方要位置（`Request::Places`）。
-    AskPlaces,
+    /// 向对方要暂存文件夹（`Request::Stage`）。
+    AskStage,
+    /// 请对方把暂存的文件放进剪贴板（`Request::Clipboard`，`dir` 和 `names` 见 [`Job`]）。
+    Place,
+}
+
+/// 这次粘贴的传输任务现在怎么样。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// 还有没结束的（或还没有任务）。
+    Running,
+    /// 全部传完了。
+    AllDone,
+    /// 都结束了，但有失败或取消的：不放进剪贴板，留在传输页重试。
+    Problem,
+}
+
+impl Outcome {
+    /// 按任务状态算。`tasks` 为空（任务还没建出来）算还在进行。
+    #[must_use]
+    pub fn of(tasks: &[&Task]) -> Self {
+        if tasks.is_empty() || tasks.iter().any(|t| !t.state.finished()) {
+            Outcome::Running
+        } else if tasks.iter().all(|t| matches!(t.state, State::Done(_))) {
+            Outcome::AllDone
+        } else {
+            Outcome::Problem
+        }
+    }
 }
 
 /// 一次粘贴：哪台设备、粘了哪些文件、走到哪一步、对应哪些传输任务。
@@ -210,16 +245,20 @@ pub struct Job {
     pub name: String,
     /// 粘贴的路径。
     pub paths: Vec<PathBuf>,
-    /// 粘贴的文件个数（文件夹里的也算）。
+    /// 粘贴的条目个数（用户复制了几个文件或文件夹）。
     pub files: usize,
     /// 当前步骤。
     pub stage: Stage,
-    /// 传到对方哪里（取到位置后才有）。
+    /// 对方的暂存文件夹（要到以后才有）。
     pub dest: Option<String>,
+    /// 放进对方剪贴板的条目名（最上层）。
+    pub names: Vec<String>,
     /// 对应的传输任务。
     pub tasks: Vec<u64>,
     /// 用户关掉了这个窗口（任务照常，列表里仍能看到）。
     pub dismissed: bool,
+    /// 对方的系统（“在对方电脑上粘贴”发 Command+V 还是 Ctrl+V）。
+    pub peer_os: PeerOs,
 }
 
 impl Job {
@@ -241,21 +280,33 @@ impl Job {
             files,
             stage: Stage::Connecting { since: now },
             dest: None,
+            names: Vec::new(),
             tasks: Vec::new(),
             dismissed: false,
+            peer_os: PeerOs::Unknown,
         }
     }
 
-    /// 还在路上（连接、取位置）：窗口要显示“正在连接”。
+    /// 记下对方的系统。
+    #[must_use]
+    pub const fn with_os(mut self, os: PeerOs) -> Self {
+        self.peer_os = os;
+        self
+    }
+
+    /// 还在路上（连接、要暂存文件夹、放进剪贴板）：窗口要显示进行中的说明。
     #[must_use]
     pub const fn preparing(&self) -> bool {
-        matches!(self.stage, Stage::Connecting { .. } | Stage::Asking { .. })
+        matches!(
+            self.stage,
+            Stage::Connecting { .. } | Stage::Staging { .. } | Stage::Placing { .. }
+        )
     }
 
     /// 每帧调用：按文件通道的状态往前走一步。每个状态都有出口：断开、版本旧、超时都转成失败。
     pub fn step(&mut self, now: Instant, link: &LinkState) -> Step {
         match (&self.stage, link) {
-            (Stage::Queued | Stage::Failed(_), _) => Step::Wait,
+            (Stage::Queued | Stage::Placed | Stage::Failed(_), _) => Step::Wait,
             (_, LinkState::Ended(why)) => {
                 self.stage = Stage::Failed(Why::Ended(why.clone()));
                 Step::Wait
@@ -265,8 +316,8 @@ impl Job {
                 Step::Wait
             }
             (Stage::Connecting { .. }, LinkState::Ready { files: true }) => {
-                self.stage = Stage::Asking { since: now };
-                Step::AskPlaces
+                self.stage = Stage::Staging { since: now };
+                Step::AskStage
             }
             (Stage::Connecting { since }, LinkState::Connecting) => {
                 if now.saturating_duration_since(*since) >= CONNECT_LIMIT {
@@ -274,40 +325,81 @@ impl Job {
                 }
                 Step::Wait
             }
-            (Stage::Asking { since }, LinkState::Connecting | LinkState::Ready { .. }) => {
-                if now.saturating_duration_since(*since) >= PLACES_LIMIT {
-                    self.stage = Stage::Failed(Why::Places(String::new()));
+            (Stage::Staging { since }, LinkState::Connecting | LinkState::Ready { .. }) => {
+                if now.saturating_duration_since(*since) >= ASK_LIMIT {
+                    self.stage = Stage::Failed(Why::Stage(String::new()));
+                }
+                Step::Wait
+            }
+            (Stage::Placing { since }, LinkState::Connecting | LinkState::Ready { .. }) => {
+                if now.saturating_duration_since(*since) >= ASK_LIMIT {
+                    self.stage = Stage::Failed(Why::Place(String::new()));
                 }
                 Step::Wait
             }
         }
     }
 
-    /// 对方回答了位置：选好目的地并按文件夹分组，界面据此入队；选不出来或出错就失败。
-    pub fn on_places(
+    /// 对方给了暂存文件夹：记下，按文件夹分组交给界面入队（传到暂存文件夹里）；出错就失败。
+    pub fn on_stage(
         &mut self,
-        reply: Result<Vec<Place>, String>,
+        reply: Result<String, String>,
     ) -> Option<Vec<(String, Vec<String>)>> {
-        if !matches!(self.stage, Stage::Asking { .. }) {
+        if !matches!(self.stage, Stage::Staging { .. }) {
             return None;
         }
         match reply {
             Err(why) => {
-                self.stage = Stage::Failed(Why::Places(why));
+                self.stage = Stage::Failed(Why::Stage(why));
                 None
             }
-            Ok(places) => match pick_destination(&places) {
-                None => {
-                    self.stage = Stage::Failed(Why::NoDest);
-                    None
+            Ok(dir) if dir.is_empty() => {
+                self.stage = Stage::Failed(Why::Stage(String::new()));
+                None
+            }
+            Ok(dir) => {
+                let groups = group_paths(&self.paths);
+                // 放进剪贴板的是最上层的条目名（不同文件夹里同名的只放一次）
+                self.names.clear();
+                for (_, names) in &groups {
+                    for name in names {
+                        if !self.names.contains(name) {
+                            self.names.push(name.clone());
+                        }
+                    }
                 }
-                Some(dest) => {
-                    self.dest = Some(dest);
-                    let groups = group_paths(&self.paths);
-                    self.stage = Stage::Queued;
-                    Some(groups)
-                }
-            },
+                self.dest = Some(dir);
+                self.stage = Stage::Queued;
+                Some(groups)
+            }
+        }
+    }
+
+    /// 每帧调用：传输任务都成功了就请对方把文件放进剪贴板；有失败或取消的不放（留在传输页重试）。
+    pub fn settle(&mut self, now: Instant, outcome: Outcome) -> Step {
+        if matches!(self.stage, Stage::Queued) && outcome == Outcome::AllDone {
+            self.stage = Stage::Placing { since: now };
+            return Step::Place;
+        }
+        Step::Wait
+    }
+
+    /// 对方回答了“放进剪贴板”。
+    pub fn on_placed(&mut self, reply: Result<(), String>) {
+        if matches!(self.stage, Stage::Placing { .. }) {
+            self.stage = match reply {
+                Ok(()) => Stage::Placed,
+                Err(why) => Stage::Failed(Why::Place(why)),
+            };
+        }
+    }
+
+    /// 重试了一个任务（旧任务换成新的编号）：这次粘贴改跟新的。
+    pub fn replace_task(&mut self, old: u64, new: u64) {
+        for id in &mut self.tasks {
+            if *id == old {
+                *id = new;
+            }
         }
     }
 
@@ -317,10 +409,11 @@ impl Job {
         self.device == device && self.paths == paths
     }
 
-    /// 重新开始（失败后用户再粘一次或点重试时，从连接起重走）。
+    /// 重新开始（失败后用户点重试时，从连接起重走）。
     pub fn restart(&mut self, now: Instant) {
         self.stage = Stage::Connecting { since: now };
         self.dest = None;
+        self.names.clear();
         self.tasks.clear();
         self.dismissed = false;
     }
@@ -506,7 +599,7 @@ pub fn speed_eta_text(speed: Option<f64>, eta: Option<u64>, s: &Strings) -> Stri
     }
 }
 
-/// 窗口头部那一句：连接中、正在粘贴、粘完了、失败。
+/// 窗口头部那一句：连接中、正在传、放进剪贴板、完成、失败。
 #[must_use]
 pub fn head(job: &Job, summary: &Summary, s: &Strings) -> String {
     let fill = |text: &str| {
@@ -514,11 +607,11 @@ pub fn head(job: &Job, summary: &Summary, s: &Strings) -> String {
             .replace("{name}", &job.name)
     };
     match &job.stage {
-        Stage::Connecting { .. } | Stage::Asking { .. } => fill(s.xfer_connecting),
+        Stage::Connecting { .. } | Stage::Staging { .. } => fill(s.xfer_connecting),
+        Stage::Placing { .. } => fill(s.xfer_placing),
+        Stage::Placed => fill(s.xfer_pasted_head),
         Stage::Failed(_) => fill(s.xfer_failed_head),
-        Stage::Queued if summary.finished() && summary.failed == 0 && summary.cancelled == 0 => {
-            fill(s.xfer_pasted_head)
-        }
+        Stage::Queued if summary.finished() => fill(s.xfer_not_placed),
         Stage::Queued => fill(s.xfer_paste_head),
     }
 }
@@ -571,13 +664,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    fn place(label: &str, path: &str) -> Place {
-        Place {
-            label: label.into(),
-            path: path.into(),
-        }
     }
 
     fn job(now: Instant) -> Job {
@@ -655,28 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn destination_prefers_downloads_and_never_a_disk_root() {
-        let places = [
-            place("主目录", "/home/u"),
-            place("桌面", "/home/u/Desktop"),
-            place("下载", "/home/u/Downloads"),
-            place("根目录 /", "/"),
-        ];
-        assert_eq!(
-            pick_destination(&places).as_deref(),
-            Some("/home/u/Downloads")
-        );
-        assert_eq!(pick_destination(&places[..2]).as_deref(), Some("/home/u"));
-        assert_eq!(
-            pick_destination(&[place("C:", "C:\\"), place("D:", "D:\\")]),
-            None
-        );
-        assert_eq!(pick_destination(&[place("根目录 /", "/")]), None);
-        assert_eq!(pick_destination(&[]), None);
-    }
-
-    #[test]
-    fn connecting_walks_to_asking_then_queued() {
+    fn staging_transfer_then_clipboard() {
         let t0 = Instant::now();
         let mut j = job(t0);
         assert!(j.preparing());
@@ -684,30 +749,44 @@ mod tests {
         assert!(j.preparing());
         assert_eq!(
             j.step(t0, &LinkState::Ready { files: true }),
-            Step::AskPlaces
+            Step::AskStage
         );
-        assert!(matches!(j.stage, Stage::Asking { .. }));
+        assert!(matches!(j.stage, Stage::Staging { .. }));
         // 问了以后不会重复问
         assert_eq!(j.step(t0, &LinkState::Ready { files: true }), Step::Wait);
-        let groups = j
-            .on_places(Ok(vec![
-                place("主目录", "/h"),
-                place("下载", "/h/Downloads"),
-            ]))
-            .unwrap();
+        let groups = j.on_stage(Ok("/tmp/PeerDesk-clipboard/1".into())).unwrap();
         assert_eq!(groups.len(), 2);
-        assert_eq!(j.dest.as_deref(), Some("/h/Downloads"));
+        assert_eq!(j.dest.as_deref(), Some("/tmp/PeerDesk-clipboard/1"));
+        assert_eq!(j.names, vec!["x.bin", "y.bin", "z"]);
         assert_eq!(j.stage, Stage::Queued);
         assert!(!j.preparing());
-        // 入队后不再动
+        // 入队后断开不算失败（任务自己显示等待连接）
         assert_eq!(j.step(t0, &LinkState::Ended("x".into())), Step::Wait);
         assert_eq!(j.stage, Stage::Queued);
-        assert!(j.on_places(Ok(vec![])).is_none());
+        assert!(j.on_stage(Ok("/x".into())).is_none());
+        // 传输还没完、或有失败：不放进剪贴板
+        assert_eq!(j.settle(t0, Outcome::Running), Step::Wait);
+        assert_eq!(j.settle(t0, Outcome::Problem), Step::Wait);
+        assert_eq!(j.stage, Stage::Queued);
+        // 全部传完：请对方放进剪贴板，只请一次
+        assert_eq!(j.settle(t0, Outcome::AllDone), Step::Place);
+        assert!(j.preparing());
+        assert_eq!(j.settle(t0, Outcome::AllDone), Step::Wait);
+        j.on_placed(Ok(()));
+        assert_eq!(j.stage, Stage::Placed);
+        assert!(!j.preparing());
+        j.on_placed(Err("晚了".into()));
+        assert_eq!(j.stage, Stage::Placed);
+        // 重试换了任务编号
+        j.tasks = vec![1, 2];
+        j.replace_task(2, 7);
+        assert_eq!(j.tasks, vec![1, 7]);
     }
 
     #[test]
     fn every_stage_has_an_exit() {
         let t0 = Instant::now();
+        let ready = LinkState::Ready { files: true };
         // 断开
         let mut j = job(t0);
         j.step(t0, &LinkState::Ended("密码不对".into()));
@@ -725,36 +804,46 @@ mod tests {
         assert!(j.preparing());
         j.step(t0 + CONNECT_LIMIT, &LinkState::Connecting);
         assert_eq!(j.stage, Stage::Failed(Why::Timeout(60)));
-        // 取位置超时
+        // 要暂存文件夹：超时、断开、出错、空路径、没问过就来了回答
         let mut j = job(t0);
-        j.step(t0, &LinkState::Ready { files: true });
-        j.step(
-            t0 + PLACES_LIMIT - Duration::from_secs(1),
-            &LinkState::Ready { files: true },
-        );
+        j.step(t0, &ready);
+        j.step(t0 + ASK_LIMIT - Duration::from_secs(1), &ready);
         assert!(j.preparing());
-        j.step(t0 + PLACES_LIMIT, &LinkState::Ready { files: true });
-        assert!(matches!(j.stage, Stage::Failed(Why::Places(_))));
-        // 取位置时断开
+        j.step(t0 + ASK_LIMIT, &ready);
+        assert!(matches!(j.stage, Stage::Failed(Why::Stage(_))));
         let mut j = job(t0);
-        j.step(t0, &LinkState::Ready { files: true });
+        j.step(t0, &ready);
         j.step(t0, &LinkState::Ended("断了".into()));
         assert_eq!(j.stage, Stage::Failed(Why::Ended("断了".into())));
-        // 取位置出错、没有位置
         let mut j = job(t0);
-        j.step(t0, &LinkState::Ready { files: true });
-        assert!(j.on_places(Err("拒绝".into())).is_none());
-        assert_eq!(j.stage, Stage::Failed(Why::Places("拒绝".into())));
+        j.step(t0, &ready);
+        assert!(j.on_stage(Err("拒绝".into())).is_none());
+        assert_eq!(j.stage, Stage::Failed(Why::Stage("拒绝".into())));
         let mut j = job(t0);
-        j.step(t0, &LinkState::Ready { files: true });
-        assert!(j.on_places(Ok(vec![place("C:", "C:\\")])).is_none());
-        assert_eq!(j.stage, Stage::Failed(Why::NoDest));
-        // 没问过就来了回答：不理
+        j.step(t0, &ready);
+        assert!(j.on_stage(Ok(String::new())).is_none());
+        assert_eq!(j.stage, Stage::Failed(Why::Stage(String::new())));
         let mut j = job(t0);
-        assert!(j.on_places(Ok(vec![place("下载", "/d")])).is_none());
+        assert!(j.on_stage(Ok("/d".into())).is_none());
         assert!(j.preparing());
+        // 放进剪贴板：超时、断开、出错
+        let placing = |t0: Instant| {
+            let mut j = job(t0);
+            j.step(t0, &ready);
+            let _ = j.on_stage(Ok("/d".into()));
+            assert_eq!(j.settle(t0, Outcome::AllDone), Step::Place);
+            j
+        };
+        let mut j = placing(t0);
+        j.step(t0 + ASK_LIMIT, &ready);
+        assert!(matches!(j.stage, Stage::Failed(Why::Place(_))));
+        let mut j = placing(t0);
+        j.step(t0, &LinkState::Ended("断了".into()));
+        assert_eq!(j.stage, Stage::Failed(Why::Ended("断了".into())));
+        let mut j = placing(t0);
+        j.on_placed(Err("被占用".into()));
+        assert_eq!(j.stage, Stage::Failed(Why::Place("被占用".into())));
         // 失败后重新开始
-        j.stage = Stage::Failed(Why::TooOld);
         j.tasks.push(9);
         j.dismissed = true;
         j.restart(t0);
@@ -768,8 +857,8 @@ mod tests {
                 Why::Ended("x".into()),
                 Why::TooOld,
                 Why::Timeout(60),
-                Why::Places("y".into()),
-                Why::NoDest,
+                Why::Stage("y".into()),
+                Why::Place("z".into()),
             ] {
                 let text = why.text("Mac mini", s);
                 assert!(text.contains("Mac mini"), "{text}");
@@ -780,6 +869,52 @@ mod tests {
         assert!(Why::Ended("密码不对".into())
             .text("m", &ZH)
             .contains("密码不对"));
+    }
+
+    #[test]
+    fn outcome_of_the_tasks() {
+        let (mut q, ids) = queue_with(2);
+        assert_eq!(Outcome::of(&[]), Outcome::Running);
+        assert_eq!(
+            Outcome::of(&q.tasks().iter().collect::<Vec<_>>()),
+            Outcome::Running
+        );
+        q.finish(ids[0], State::Done(1));
+        assert_eq!(
+            Outcome::of(&q.tasks().iter().collect::<Vec<_>>()),
+            Outcome::Running
+        );
+        q.finish(ids[1], State::Done(1));
+        assert_eq!(
+            Outcome::of(&q.tasks().iter().collect::<Vec<_>>()),
+            Outcome::AllDone
+        );
+        let (mut q, ids) = queue_with(2);
+        q.finish(ids[0], State::Done(1));
+        q.finish(ids[1], State::Cancelled);
+        assert_eq!(
+            Outcome::of(&q.tasks().iter().collect::<Vec<_>>()),
+            Outcome::Problem
+        );
+    }
+
+    #[test]
+    fn only_files_the_clipboard_cannot_carry_use_the_channel() {
+        use peerdesk_core::clipboard::FILES_LIMIT;
+        assert_eq!(channel_files(vec![]), None);
+        let dir = scratch("channel");
+        let small = dir.join("small");
+        std::fs::write(&small, b"x").unwrap();
+        assert_eq!(channel_files(vec![small.clone()]), None);
+        let big = dir.join("big");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(FILES_LIMIT + 1)
+            .unwrap();
+        assert_eq!(
+            channel_files(vec![small.clone(), big.clone()]),
+            Some(vec![small, big])
+        );
     }
 
     fn queue_with(n: usize) -> (Queue, Vec<u64>) {
@@ -901,12 +1036,25 @@ mod tests {
         assert_eq!(head(&j, &running, &EN), "Pasting 3 files to Mac mini");
         q.finish(ids[0], State::Done(3));
         let done = Summary::of(q.tasks(), t0);
-        assert_eq!(head(&j, &done, &ZH), "已把 3 个文件粘贴到 Mac mini");
+        assert_eq!(
+            head(&j, &done, &ZH),
+            "有文件没传完或没传成，没有放进「Mac mini」的剪贴板"
+        );
         q.clear_finished();
         let (mut q, ids) = queue_with(1);
         q.finish(ids[0], State::Cancelled);
         let cancelled = Summary::of(q.tasks(), t0);
-        assert_eq!(head(&j, &cancelled, &ZH), "正在把 3 个文件粘贴到 Mac mini");
+        assert_eq!(
+            head(&j, &cancelled, &ZH),
+            "有文件没传完或没传成，没有放进「Mac mini」的剪贴板"
+        );
+        j.stage = Stage::Placing { since: t0 };
+        assert_eq!(
+            head(&j, &done, &ZH),
+            "正在把 3 个文件放进「Mac mini」的剪贴板…"
+        );
+        j.stage = Stage::Placed;
+        assert_eq!(head(&j, &done, &ZH), "3 个文件已放进「Mac mini」的剪贴板");
         j.stage = Stage::Failed(Why::TooOld);
         assert_eq!(head(&j, &none, &ZH), "没能把 3 个文件粘贴到 Mac mini");
         assert!(j.same_as(
