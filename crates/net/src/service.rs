@@ -13,7 +13,8 @@ use peerdesk_core::relay::{
     unwrap, FreePolicy, Record, Relay, SessionId, Ticket, Usage, TICKET_LEN, TICKET_MAGIC,
 };
 use peerdesk_core::signal::{
-    format_code, parse_observe, Caller, DeviceId, Registry, SignalMsg, FEATURE_WATCH,
+    format_code, parse_observe, Caller, DeviceId, Nat, RegisterCheck, Registry, SignalMsg,
+    FEATURE_WATCH,
 };
 use peerdesk_core::Time;
 use tokio::net::UdpSocket;
@@ -39,8 +40,8 @@ pub struct RelayService {
     addr: SocketAddr,
     relay: Arc<Mutex<Relay>>,
     records: Arc<Mutex<Vec<Record>>>,
-    /// NAT 探测：每台设备最近一次在这个端口上被看到的地址。
-    observed: Arc<Mutex<BTreeMap<DeviceId, SocketAddr>>>,
+    /// NAT 探测的记录。
+    probes: Arc<Mutex<Probes>>,
     /// 验证中继票据的密钥（集群共享）。
     key: Vec<u8>,
     started: Instant,
@@ -109,17 +110,36 @@ fn handle(
     None
 }
 
-/// 记下一台设备的探测结果；表满了就清空重来（只影响打洞方法的选择，下次探测又会补上）。
-fn remember(
-    seen: &mut BTreeMap<DeviceId, SocketAddr>,
-    device: DeviceId,
-    from: SocketAddr,
-    max: usize,
-) {
-    if seen.len() >= max {
-        seen.clear();
+/// NAT 探测的记录：每台设备最近一次的探测地址（控制端判 NAT 用），和正在判 NAT 的登记（被控端用）。
+#[derive(Debug, Default)]
+struct Probes {
+    /// 每台设备最近一次在探测端口上被看到的地址。
+    last: BTreeMap<DeviceId, SocketAddr>,
+    /// 正在判的登记：（设备，登记连接）→ 收到的探测包。
+    checks: BTreeMap<(DeviceId, u64), RegisterCheck>,
+}
+
+impl Probes {
+    /// 记下一个探测包：更新最近一次的地址，也记进这台设备正在判的登记。表满了就清空重来
+    /// （只影响打洞方法的选择，下次探测又会补上）。
+    fn note(&mut self, device: DeviceId, from: SocketAddr, max: usize) {
+        if self.last.len() >= max {
+            self.last.clear();
+        }
+        self.last.insert(device, from);
+        for (_, check) in self.checks.range_mut((device, 0)..=(device, u64::MAX)) {
+            check.note(from);
+        }
     }
-    seen.insert(device, from);
+
+    /// 开始判一次登记；正在判的太多（不会发生，除非有人刷登记）时不判，返回 `false`。
+    fn expect(&mut self, device: DeviceId, conn: u64, addr: SocketAddr, max: usize) -> bool {
+        if self.checks.len() >= max {
+            return false;
+        }
+        self.checks.insert((device, conn), RegisterCheck::new(addr));
+        true
+    }
 }
 
 /// 等控制端探测包的步数和每步时长（最多 200 毫秒）。
@@ -127,6 +147,11 @@ const PROBE_WAIT_STEPS: u32 = 20;
 const PROBE_WAIT_STEP: Duration = Duration::from_millis(10);
 /// 最多记住这么多台设备的探测结果；满了就清空重来（只影响打洞方法的选择）。
 const MAX_OBSERVED: usize = 100_000;
+/// 同时在判 NAT 的登记最多这么多。
+const MAX_CHECKS: usize = 10_000;
+/// 登记后最多等多久被控端口的探测包（步数，每步 [`PROBE_WAIT_STEP`]，共 1 秒）。
+/// 收到和登记地址相同的包就提前结束；难打洞的设备要等满，防止它控制端端口的包先到、被误判。
+const JUDGE_STEPS: u32 = 100;
 
 impl RelayService {
     /// 在 `bind` 上启动（单机：随机票据密钥，免费通道不限额）。`advertise` 是告诉客户端的地址
@@ -149,11 +174,11 @@ impl RelayService {
         ));
         let records = Arc::new(Mutex::new(Vec::new()));
         let started = Instant::now();
-        let observed = Arc::new(Mutex::new(BTreeMap::new()));
-        let (relay2, records2, observed2, key) = (
+        let probes = Arc::new(Mutex::new(Probes::default()));
+        let (relay2, records2, probes2, key) = (
             Arc::clone(&relay),
             Arc::clone(&records),
-            Arc::clone(&observed),
+            Arc::clone(&probes),
             options.key.clone(),
         );
         let task = tokio::spawn(async move {
@@ -175,7 +200,10 @@ impl RelayService {
                         let Ok((len, from)) = received else { continue };
                         let packet = buf.get(..len).unwrap_or_default();
                         if let Some(device) = parse_observe(packet) {
-                            remember(&mut lock(&observed2), device, from, MAX_OBSERVED);
+                            // 和信令连接的地址（`Link::remote_addr`，已去掉 IPv4 映射）同一种写法才比得上：
+                            // 中继绑在双栈端口上时，IPv4 来的包是 ::ffff:a.b.c.d
+                            let from = crate::sidechannel::canonical(from);
+                            lock(&probes2).note(device, from, MAX_OBSERVED);
                             continue;
                         }
                         let (to, notices) = {
@@ -196,7 +224,7 @@ impl RelayService {
             addr,
             relay,
             records,
-            observed,
+            probes,
             key: options.key,
             started,
             task,
@@ -220,12 +248,31 @@ impl RelayService {
     /// 设备 `device` 最近一次的 NAT 探测包是从哪个地址来的。
     #[must_use]
     pub fn observed(&self, device: &DeviceId) -> Option<SocketAddr> {
-        lock(&self.observed).get(device).copied()
+        lock(&self.probes).last.get(device).copied()
     }
 
     /// 忘掉设备 `device` 的探测结果（马上要重新探测）。
     pub fn forget(&self, device: &DeviceId) {
-        let _ = lock(&self.observed).remove(device);
+        let _ = lock(&self.probes).last.remove(device);
+    }
+
+    /// 开始判设备 `device` 这次登记（连接 `conn`，服务器看到的地址 `addr`）的 NAT 类型：
+    /// 之后它发来的探测包都记下来。要在回复登记之前调用，否则探测包可能先到。
+    fn expect(&self, device: DeviceId, conn: u64, addr: SocketAddr) -> bool {
+        lock(&self.probes).expect(device, conn, addr, MAX_CHECKS)
+    }
+
+    /// 到目前为止能不能下结论（收到了和登记地址相同的探测包）。
+    fn settled(&self, device: DeviceId, conn: u64) -> bool {
+        lock(&self.probes)
+            .checks
+            .get(&(device, conn))
+            .is_some_and(RegisterCheck::settled)
+    }
+
+    /// 结束判这次登记，返回收到的探测包的情况。
+    fn finish(&self, device: DeviceId, conn: u64) -> Option<RegisterCheck> {
+        lock(&self.probes).checks.remove(&(device, conn))
     }
 
     /// 客户端应当使用的中继地址。
@@ -538,20 +585,26 @@ async fn introduce(
         addr: link.remote_addr(),
         locals,
     };
-    let mut intro = lock(&state.registry).connect(&caller, &target, relay, nonce, &probe_of);
+    let (mut intro, judged) = {
+        let registry = lock(&state.registry);
+        let intro = registry.connect(&caller, &target, relay, nonce, &probe_of);
+        (intro, registry.nat_of(&target).is_some())
+    };
     if let SignalMsg::Peer { note, .. } = &mut intro.to_controller {
         note.clone_from(&plan.note);
     }
     let plan = intro
         .to_controller
         .punch()
-        .map(|p| format!("控制端 {:?}、被控端 {:?}", p.me, p.peer))
+        .map(|p| format!("控制端 {:?}、被控端 {:?}，打洞方式 {:?}", p.me, p.peer, p.plan()))
         .unwrap_or_default();
+    let probe = probe_of(&me).map_or_else(|| "没收到".to_owned(), |a| a.to_string());
     crate::note!(
         info,
-        "牵线 {} → {}（NAT：{plan}），中继{}",
+        "牵线 {} → {}（NAT：{plan}；控制端探测包来自 {probe}；被控端的 NAT {}），中继{}",
         link.remote_addr(),
         to_hex(&target).get(..16).unwrap_or_default(),
+        if judged { "是登记时判的" } else { "还没判完，按探测表现比" },
         if relay.is_some() {
             "已分配"
         } else {
@@ -565,6 +618,41 @@ async fn introduce(
         }
     }
     write_signal(send, &intro.to_controller).await
+}
+
+/// 判一台设备这次登记作为被控端的 NAT 类型（规则见 [`RegisterCheck`]），存进登记表，写日志。
+/// 收到和登记地址相同的探测包就结束；否则等满 [`JUDGE_STEPS`] 步。
+async fn judge_nat(
+    state: Arc<SignalState>,
+    relay: Arc<RelayService>,
+    device: DeviceId,
+    conn: u64,
+    addr: SocketAddr,
+) {
+    let started = Instant::now();
+    for _ in 0..JUDGE_STEPS {
+        if relay.settled(device, conn) {
+            break;
+        }
+        tokio::time::sleep(PROBE_WAIT_STEP).await;
+    }
+    let Some(check) = relay.finish(device, conn) else {
+        return;
+    };
+    let nat = check.verdict();
+    let kept = lock(&state.registry).set_nat(&device, conn, nat);
+    let why = match (nat, check.other()) {
+        (Nat::Easy, _) => "探测包和登记连接是同一个地址".to_owned(),
+        (Nat::Hard, Some(other)) => format!("探测包来自 {other}，换目的地就换端口"),
+        (Nat::Hard | Nat::Unknown, _) => "没收到同一地址族的探测包".to_owned(),
+    };
+    crate::note!(
+        info,
+        "设备 {} 被控端口的 NAT：{nat:?}（登记地址 {addr}，{why}，用时 {} ms）{}",
+        to_hex(&device).get(..16).unwrap_or_default(),
+        started.elapsed().as_millis(),
+        if kept { "" } else { "；已重新登记，不用这次的结论" },
+    );
 }
 
 /// 把设备的上线、下线推给订阅了它的连接。在持有登记表的锁时调用：同一台设备的两次变化
@@ -661,7 +749,12 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
                         let registry = lock(&state.registry);
                         push_presence(&registry, &state.outboxes, &[(device, true)]);
                     }
+                    // 回复登记之前开始收它的探测包（回复后它马上从同一个端口发探测包）
+                    let judging = state.relay.as_ref().filter(|r| r.expect(device, conn, link.remote_addr())).cloned();
                     if let Err(e) = write_signal(&mut send, &done.reply).await { break Err(e); }
+                    if let Some(relay) = judging {
+                        tokio::spawn(judge_nat(Arc::clone(&state), relay, device, conn, link.remote_addr()));
+                    }
                 }
                 Ok(SignalMsg::Check) => {
                     let me = *link.peer_fingerprint();
@@ -799,6 +892,12 @@ impl SignalService {
         lock(&self.state.registry).online()
     }
 
+    /// 设备登记时判出的、作为被控端的 NAT 类型；不在线或还没判完时为 `None`。
+    #[must_use]
+    pub fn nat_of(&self, device: &DeviceId) -> Option<Nat> {
+        lock(&self.state.registry).nat_of(device)
+    }
+
     /// 正在订阅在线状态的连接数。
     #[must_use]
     pub fn watching(&self) -> usize {
@@ -865,15 +964,26 @@ mod tests {
     }
 
     #[test]
-    fn remember_clears_when_full() {
+    fn probes_clear_when_full_and_feed_pending_checks() {
         let a: SocketAddr = "1.2.3.4:5"
             .parse()
             .unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)));
-        let mut seen = BTreeMap::new();
-        remember(&mut seen, [1; 32], a, 2);
-        remember(&mut seen, [2; 32], a, 2);
-        remember(&mut seen, [3; 32], a, 2);
-        assert_eq!(seen.len(), 1);
-        assert_eq!(seen.get(&[3; 32]), Some(&a));
+        let b = SocketAddr::from(([1, 2, 3, 4], 6));
+        let mut probes = Probes::default();
+        probes.note([1; 32], a, 2);
+        probes.note([2; 32], a, 2);
+        probes.note([3; 32], a, 2);
+        assert_eq!(probes.last.len(), 1);
+        assert_eq!(probes.last.get(&[3; 32]), Some(&a));
+        // 正在判的登记只收自己这台设备的包，同一台设备的两次登记各记各的
+        assert!(probes.expect([1; 32], 1, a, 3));
+        assert!(probes.expect([1; 32], 2, b, 3));
+        assert!(probes.expect([2; 32], 3, a, 3));
+        assert!(!probes.expect([4; 32], 4, a, 3), "满了不再判");
+        probes.note([1; 32], b, 10);
+        let verdict = |p: &Probes, k| p.checks.get(&k).map(RegisterCheck::verdict);
+        assert_eq!(verdict(&probes, ([1; 32], 1)), Some(Nat::Hard));
+        assert_eq!(verdict(&probes, ([1; 32], 2)), Some(Nat::Easy));
+        assert_eq!(verdict(&probes, ([2; 32], 3)), Some(Nat::Unknown));
     }
 }

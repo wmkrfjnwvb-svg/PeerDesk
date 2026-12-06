@@ -593,7 +593,13 @@ impl Serving<'_> {
         let id = match arrive {
             Arrive::Wait => return Some(link),
             Arrive::First(id) => {
-                peerdesk_net::note!(info, "被控：{} 连上来（{short}）", link.remote_addr());
+                peerdesk_net::note!(
+                    info,
+                    "被控：{} 连上来（{short}，{}，握手往返 {:.1} ms）",
+                    link.remote_addr(),
+                    peerdesk_net::rendezvous::inbound_route(link.remote_addr()).label(),
+                    link.rtt().as_secs_f64() * 1000.0
+                );
                 self.ev.send(HostEvent::Peer {
                     addr: link.remote_addr(),
                     fingerprint: to_hex(&who),
@@ -604,8 +610,9 @@ impl Serving<'_> {
             Arrive::Joined(id) => {
                 peerdesk_net::note!(
                     info,
-                    "被控：{short} 又连上来一条（{}），和已有的连接同时服务",
-                    link.remote_addr()
+                    "被控：{short} 又连上来一条（{}，{}），和已有的连接同时服务",
+                    link.remote_addr(),
+                    peerdesk_net::rendezvous::inbound_route(link.remote_addr()).label()
                 );
                 id
             }

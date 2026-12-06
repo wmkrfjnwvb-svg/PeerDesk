@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use peerdesk_core::paths::{Candidate, Limits, PathKind, NAT_PENALTY_US};
 use peerdesk_core::relay::{parse_notice, unwrap, wrap, SessionId, RELAY_HEADER};
 use peerdesk_core::signal::{
-    format_code, observe_packet, PunchInfo, PunchPlan, RelayGrant, SignalMsg,
+    format_code, observe_packet, Nat, PunchInfo, PunchPlan, RelayGrant, SignalMsg,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
@@ -405,6 +405,7 @@ pub async fn register_with(
         node.local_addr()?,
         &crate::candidates::lan_addresses(),
     ));
+    let reported = locals.clone();
     write_signal(&mut send, &SignalMsg::Register { locals }).await?;
     let SignalMsg::Registered {
         observed,
@@ -417,6 +418,18 @@ pub async fn register_with(
     if let Some(probe) = probe {
         observe(node, probe);
     }
+    crate::note!(
+        info,
+        "登记到服务器 {}：服务器看到的本机地址 {observed}，设备码 {}；报告的候选：{}（{}）；{}",
+        server.addr,
+        format_code(code),
+        list_candidates(&reported),
+        v6_note("本机", &reported),
+        probe.map_or_else(
+            || "服务器没有探测地址，判不了本机 NAT".to_owned(),
+            |p| format!("向探测地址 {p} 发了 {OBSERVE_COPIES} 个探测包（服务器据此判本机 NAT）"),
+        ),
+    );
     let (tx, incoming) = mpsc::channel(8);
     let task = tokio::spawn(async move {
         // send 留在这里：流的发送端被丢弃会让服务器认为我们下线了。
@@ -460,6 +473,64 @@ fn observe(node: &Node, probe: SocketAddr) {
     }
 }
 
+/// 候选地址写进日志：种类和地址，逗号分开。
+fn list_candidates(list: &[Candidate]) -> String {
+    if list.is_empty() {
+        return "无".to_owned();
+    }
+    list.iter()
+        .map(|c| format!("{} {}", c.kind.label(), c.addr))
+        .collect::<Vec<_>>()
+        .join("，")
+}
+
+/// 候选里有没有全局 IPv6 地址（IPv6 直连不经过 NAT，是蜂窝网络上最可能通的直连）。
+fn has_v6(list: &[Candidate]) -> bool {
+    list.iter().any(|c| c.kind == PathKind::Ipv6)
+}
+
+/// “本机有 / 没有 IPv6 地址”，写日志用。
+fn v6_note(who: &str, list: &[Candidate]) -> String {
+    let n = list.iter().filter(|c| c.kind == PathKind::Ipv6).count();
+    if n == 0 {
+        format!("{who}没有 IPv6 地址")
+    } else {
+        format!("{who}有 {n} 个 IPv6 地址")
+    }
+}
+
+/// 打洞方式是怎么来的，写日志用（规则见 [`PunchInfo::plan`]）。
+fn plan_reason(me: Nat, peer: Nat) -> &'static str {
+    match (me, peer) {
+        (Nat::Hard, Nat::Hard) => "两端都换目的地就换端口，不打洞，只试快路径",
+        (Nat::Hard, Nat::Easy | Nat::Unknown) => "本端难打洞：本端开很多端口",
+        (Nat::Easy | Nat::Unknown, Nat::Hard) => "对方难打洞：本端撒包",
+        (Nat::Easy | Nat::Unknown, Nat::Easy | Nat::Unknown) => "两端都不难：普通打洞",
+    }
+}
+
+/// 被控端看到的一条连进来的连接走的是哪种路径（写日志用）：回环地址是本机的中继转发器，
+/// 全局 IPv6 是 IPv6 直连，私网 IPv4 和 IPv6 唯一本地地址是局域网，其余是公网直连（打洞）。
+#[must_use]
+pub fn inbound_route(addr: SocketAddr) -> PathKind {
+    let ip = addr.ip().to_canonical();
+    if ip.is_loopback() {
+        return PathKind::Relay;
+    }
+    match ip {
+        // 私网（RFC 1918）、运营商级 NAT（100.64.0.0/10）、链路本地
+        std::net::IpAddr::V4(v4)
+            if v4.is_private()
+                || v4.is_link_local()
+                || matches!(v4.octets(), [100, b, ..] if b & 0xc0 == 64) =>
+        {
+            PathKind::Lan
+        }
+        std::net::IpAddr::V4(_) => PathKind::Public,
+        std::net::IpAddr::V6(_) => peerdesk_core::paths::local_kind(&SocketAddr::new(ip, addr.port())),
+    }
+}
+
 /// 被控端：响应一次连接请求——按两端的 NAT 类型打洞，并接上中继通道。返回的转发器要保持到会话结束。
 /// 本端是难打洞的一端时，在后台开很多端口找通路，找到后主动连接控制端，这条连接和普通接受到的
 /// 连接一样从 [`Node::accept`] 出来。
@@ -479,10 +550,14 @@ pub async fn answer(node: &Arc<Node>, incoming: &Incoming) -> Result<Option<Shim
     let plan = incoming.punch.plan();
     crate::note!(
         info,
-        "被控：{} 要连本机，打洞方式 {plan:?}（本机 NAT {:?}，对方 {:?}）",
+        "被控：{} 要连本机，打洞方式 {plan:?}（本机 NAT {:?}，对方 {:?}，{}）；对方候选：{}（{}）；中继{}",
         incoming.addr,
         incoming.punch.me,
-        incoming.punch.peer
+        incoming.punch.peer,
+        plan_reason(incoming.punch.me, incoming.punch.peer),
+        list_candidates(&incoming.locals),
+        v6_note("对方", &incoming.locals),
+        if incoming.relay.is_some() { "已分配" } else { "没有" },
     );
     // 两端同时互相探测：向控制端的每个候选地址不停发 ping，让本机的 NAT 为它开门；
     // 控制端发来的 ping 由端口自动回 pong，控制端据此测每条路径并选路。
@@ -721,6 +796,8 @@ async fn dial_on(
         node.local_addr()?,
         &crate::candidates::lan_addresses(),
     );
+    let mine_text = format!("{}（{}）", list_candidates(&mine), v6_note("本机", &mine));
+    let mine_v6 = has_v6(&mine);
     let ask = match lookup {
         Lookup::Device(target) => SignalMsg::Connect {
             target: *target,
@@ -781,17 +858,24 @@ async fn dial_on(
     let plan = punch_info.plan();
     crate::note!(
         info,
-        "服务器 {}：连上 {:?}，查到对方 {addr}（{:?}），本机公网地址 {you}，打洞方式 {plan:?}（本机 NAT {:?}，对方 {:?}），中继{}",
+        "服务器 {}：连上 {:?}，查到对方 {addr}（{:?}），本机公网地址 {you}，打洞方式 {plan:?}（本机 NAT {:?}，对方 {:?}，{}），中继{}",
         server.addr,
         timing.server_connect,
         timing.lookup,
         punch_info.me,
         punch_info.peer,
+        plan_reason(punch_info.me, punch_info.peer),
         if relay.is_some() {
             "可用"
         } else {
             "未开启"
         }
+    );
+    crate::note!(
+        info,
+        "候选：本机 {mine_text}；对方 {}（{}）",
+        list_candidates(&locals),
+        v6_note("对方", &locals),
     );
     let target = &device;
     let nonce = punch_info.nonce;
@@ -845,6 +929,11 @@ async fn dial_on(
     let report = crate::ice::describe(&race);
     crate::note!(info, "{report}");
     let any_direct = race.measured.iter().any(|m| m.candidate.kind.direct());
+    let direct_tried = format!(
+        "直连候选试了 {} 条，通了 {} 条",
+        race.candidates.iter().filter(|c| c.kind.direct()).count(),
+        race.measured.iter().filter(|m| m.candidate.kind.direct()).count(),
+    );
     let relay_us = race.relay_rtt_us();
 
     let mut direct_error = None;
@@ -920,9 +1009,11 @@ async fn dial_on(
             Err(e) => direct_error = Some(e),
         }
     } else if !any_direct && !policy.relay_only() {
-        direct_error = Some(NetError::Connect(
-            "两端的 NAT 都是对称型（换目的地就换端口），打洞几乎不可能成功，直接走中继".into(),
-        ));
+        direct_error = Some(NetError::Connect(format!(
+            "两端的 NAT 都是对称型（换目的地就换端口），打洞几乎不可能成功；快路径也没通（本机{} IPv6 地址，对方{}），直接走中继",
+            if mine_v6 { "有" } else { "没有" },
+            if has_v6(&locals) { "报告了 IPv6 地址" } else { "没有报告 IPv6 地址" },
+        )));
     }
 
     let (Some(shim), Some(grant)) = (shim, relay) else {
@@ -948,7 +1039,7 @@ async fn dial_on(
     timing.relay = tried.elapsed();
     crate::note!(
         info,
-        "经中继 {} 连上，用时 {:?}；不走直连的原因：{why}",
+        "经中继 {} 连上，用时 {:?}；不走直连的原因：{why}；{direct_tried}",
         grant.addr,
         timing.relay
     );
@@ -1127,6 +1218,42 @@ mod tests {
             ..both
         }
         .relay_faster());
+    }
+
+    #[test]
+    fn p2p_log_helpers_describe_candidates_and_routes() {
+        let c = |a: &str, kind| Candidate {
+            addr: a.parse().unwrap(),
+            kind,
+        };
+        assert_eq!(list_candidates(&[]), "无");
+        let both = [
+            c("192.168.1.5:4433", PathKind::Lan),
+            c("[2001:db8::5]:4433", PathKind::Ipv6),
+        ];
+        assert_eq!(
+            list_candidates(&both),
+            "局域网直连 192.168.1.5:4433，IPv6 直连 [2001:db8::5]:4433"
+        );
+        assert!(has_v6(&both) && !has_v6(&both[..1]));
+        assert_eq!(v6_note("本机", &both), "本机有 1 个 IPv6 地址");
+        assert_eq!(v6_note("对方", &both[..1]), "对方没有 IPv6 地址");
+        assert!(plan_reason(Nat::Hard, Nat::Hard).contains("不打洞"));
+        assert!(plan_reason(Nat::Hard, Nat::Unknown).contains("本端开很多端口"));
+        assert!(plan_reason(Nat::Easy, Nat::Hard).contains("本端撒包"));
+        assert!(plan_reason(Nat::Unknown, Nat::Easy).contains("普通打洞"));
+        let route = |a: &str| inbound_route(a.parse().unwrap());
+        assert_eq!(route("127.0.0.1:5000"), PathKind::Relay);
+        assert_eq!(route("[::1]:5000"), PathKind::Relay);
+        assert_eq!(route("[::ffff:127.0.0.1]:5000"), PathKind::Relay, "双栈端口看到的 IPv4");
+        assert_eq!(route("192.168.1.9:5000"), PathKind::Lan);
+        assert_eq!(route("[::ffff:10.0.0.9]:5000"), PathKind::Lan);
+        assert_eq!(route("100.72.1.2:5000"), PathKind::Lan, "运营商级 NAT 的内侧");
+        assert_eq!(route("169.254.1.2:5000"), PathKind::Lan);
+        assert_eq!(route("100.128.1.2:5000"), PathKind::Public);
+        assert_eq!(route("203.0.113.9:5000"), PathKind::Public);
+        assert_eq!(route("[2001:db8::9]:5000"), PathKind::Ipv6);
+        assert_eq!(route("[fd00::9]:5000"), PathKind::Lan);
     }
 
     #[test]

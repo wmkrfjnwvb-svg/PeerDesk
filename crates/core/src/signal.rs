@@ -231,6 +231,68 @@ impl Nat {
     }
 }
 
+/// 设备登记时判它作为被控端的 NAT 类型：登记连接的地址 `expect`，和登记后它从同一个端口发到探测地址的包比。
+///
+/// 为什么登记时判、判完存下来（12-06 用户实测）：探测结果原来只按设备记、每次连接时现比。
+/// 同一台设备去控制别人时另开端口，控制端的探测包会把被控端那条覆盖掉，之后它再被连时就被当成
+/// “难打洞”；对方是手机（运营商 NAT 本来就难）时凑成两边都难，直接走中继。
+/// 登记后的一小段时间里只收这台设备的探测包，有一个和登记地址相同就是容易打洞，
+/// 只有别的地址就是难打洞；控制端端口发来的包最多是“别的地址”，不会把容易打洞判成难。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisterCheck {
+    /// 登记连接的地址（服务器看到的）。
+    expect: SocketAddr,
+    /// 收到过和登记地址相同的探测包。
+    matched: bool,
+    /// 最近一个同一地址族、地址不同的探测包的来源。
+    other: Option<SocketAddr>,
+}
+
+impl RegisterCheck {
+    /// 开始判：`expect` 是登记连接的地址。
+    #[must_use]
+    pub const fn new(expect: SocketAddr) -> Self {
+        Self {
+            expect,
+            matched: false,
+            other: None,
+        }
+    }
+
+    /// 记下一个探测包的来源。地址族不同的不算（例如登记走 IPv6、探测地址是 IPv4，本来就比不了）。
+    pub fn note(&mut self, from: SocketAddr) {
+        if from == self.expect {
+            self.matched = true;
+        } else if from.is_ipv4() == self.expect.is_ipv4() {
+            self.other = Some(from);
+        }
+    }
+
+    /// 已经能下结论（收到和登记地址相同的包，再等也不会变）。
+    #[must_use]
+    pub const fn settled(&self) -> bool {
+        self.matched
+    }
+
+    /// 结论：有相同的是容易打洞；只有不同的是难打洞；什么都没收到是不知道。
+    #[must_use]
+    pub const fn verdict(&self) -> Nat {
+        if self.matched {
+            Nat::Easy
+        } else if self.other.is_some() {
+            Nat::Hard
+        } else {
+            Nat::Unknown
+        }
+    }
+
+    /// 最近一个和登记地址不同的探测包从哪来（写日志用）。
+    #[must_use]
+    pub const fn other(&self) -> Option<SocketAddr> {
+        self.other
+    }
+}
+
 /// 一次连接的打洞方式：两端的 NAT 类型和这次的随机暗号（探测包里带上，收到时核对）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PunchInfo {
@@ -716,6 +778,8 @@ struct Online {
     conn: u64,
     observed: SocketAddr,
     locals: Vec<Candidate>,
+    /// 登记时判出的 NAT 类型（见 [`RegisterCheck`]）；还没判完时为 `None`。
+    nat: Option<Nat>,
 }
 
 /// 发起连接的一端：指纹、服务器看到的地址、它自己报告的候选地址。
@@ -839,6 +903,7 @@ impl Registry {
                     conn,
                     observed,
                     locals,
+                    nat: None,
                 },
             )
             .is_none();
@@ -852,6 +917,24 @@ impl Registry {
             new_code,
             came_online,
         })
+    }
+
+    /// 记下设备登记时判出的 NAT 类型。只在 `conn` 仍是它当前的登记连接时记，返回是否记上
+    /// （判的过程中设备换了连接重新登记，旧的结论不用，新登记会重新判）。
+    pub fn set_nat(&mut self, device: &DeviceId, conn: u64, nat: Nat) -> bool {
+        match self.devices.get_mut(device) {
+            Some(online) if online.conn == conn => {
+                online.nat = Some(nat);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 设备登记时判出的 NAT 类型；不在线或还没判完时为 `None`。
+    #[must_use]
+    pub fn nat_of(&self, device: &DeviceId) -> Option<Nat> {
+        self.devices.get(device).and_then(|d| d.nat)
     }
 
     /// 设备是否在线。
@@ -956,7 +1039,10 @@ impl Registry {
         };
         let (controller, controller_addr) = (caller.device, caller.addr);
         let ctrl_nat = Nat::classify(controller_addr, probe_of(&controller));
-        let host_nat = Nat::classify(host.observed, probe_of(target));
+        // 被控端用登记时判好的；刚登记、还没判完的那一小会儿才现比
+        let host_nat = host
+            .nat
+            .unwrap_or_else(|| Nat::classify(host.observed, probe_of(target)));
         Introduction {
             to_controller: SignalMsg::Peer {
                 device: *target,
@@ -1610,6 +1696,91 @@ mod tests {
         assert_eq!(host_punch.map(PunchInfo::plan), Some(PunchPlan::Spray));
         assert_eq!(host_punch.map(|p| p.nonce), Some([9; 16]));
         assert_eq!(SignalMsg::NotFound.punch(), None);
+    }
+
+    #[test]
+    fn register_check_judges_the_host_port_only() {
+        let reg = addr("198.51.100.1:5000");
+        // 什么都没收到：不知道
+        let check = RegisterCheck::new(reg);
+        assert_eq!(check.verdict(), Nat::Unknown);
+        assert!(!check.settled());
+        // 和登记地址相同：容易打洞，马上能下结论
+        let mut check = RegisterCheck::new(reg);
+        check.note(reg);
+        assert!(check.settled());
+        assert_eq!(check.verdict(), Nat::Easy);
+        // 只有别的端口：难打洞，但还不能下结论（相同的包可能还在路上）
+        let mut check = RegisterCheck::new(reg);
+        check.note(addr("198.51.100.1:5999"));
+        assert!(!check.settled());
+        assert_eq!(check.verdict(), Nat::Hard);
+        assert_eq!(check.other(), Some(addr("198.51.100.1:5999")));
+        // 先到的是同一设备控制端端口的包，后到的是登记端口的：仍是容易打洞
+        check.note(reg);
+        assert!(check.settled());
+        assert_eq!(check.verdict(), Nat::Easy);
+        // 地址族不同的比不了，不算难打洞
+        let mut check = RegisterCheck::new(reg);
+        check.note(addr("[2001:db8::9]:5000"));
+        assert_eq!(check.verdict(), Nat::Unknown);
+        let mut check = RegisterCheck::new(addr("[2001:db8::9]:5000"));
+        check.note(addr("198.51.100.1:5000"));
+        assert_eq!(check.verdict(), Nat::Unknown);
+    }
+
+    /// 12-06 用户实测的回归：Mac 先去控制别的设备（控制端端口的探测包覆盖了 Mac 被控端的那条），
+    /// 再被手机连。被控端要用登记时判出的类型，不能被控制端端口的探测结果带偏。
+    #[test]
+    fn host_nat_judged_at_registration_survives_its_controller_probes() {
+        let mut reg = Registry::new();
+        let (host, phone) = ([1; 32], [2; 32]);
+        let host_seen = addr("198.51.100.1:5000");
+        let mut next = || 1;
+        reg.register(7, host, host_seen, &[], None, &mut next)
+            .unwrap();
+        assert_eq!(reg.nat_of(&host), None);
+        assert!(reg.set_nat(&host, 7, Nat::Easy));
+        assert_eq!(reg.nat_of(&host), Some(Nat::Easy));
+        // 探测表里这台设备的最新记录来自它的控制端端口；手机是运营商 NAT（难打洞）
+        let probes = |d: &DeviceId| match d {
+            [1, ..] => Some(addr("198.51.100.1:6123")),
+            _ => Some(addr("192.0.2.7:7001")),
+        };
+        let intro = reg.connect(
+            &caller(phone, addr("192.0.2.7:7000")),
+            &host,
+            None,
+            [3; 16],
+            &probes,
+        );
+        let ctrl = intro.to_controller.punch();
+        assert_eq!(ctrl.map(|p| (p.me, p.peer)), Some((Nat::Hard, Nat::Easy)));
+        assert_eq!(ctrl.map(PunchInfo::plan), Some(PunchPlan::Sockets));
+        let host_punch = intro.to_host.as_ref().and_then(|(_, m)| m.punch());
+        assert_eq!(host_punch.map(PunchInfo::plan), Some(PunchPlan::Spray));
+
+        // 没存结论时（刚登记）才按探测表现比：同样的输入会判成两边都难、不打洞
+        reg.register(8, host, host_seen, &[], None, &mut next)
+            .unwrap();
+        assert_eq!(reg.nat_of(&host), None, "重新登记要重新判");
+        let intro = reg.connect(
+            &caller(phone, addr("192.0.2.7:7000")),
+            &host,
+            None,
+            [3; 16],
+            &probes,
+        );
+        let plan = intro.to_controller.punch().map(PunchInfo::plan);
+        assert_eq!(plan, Some(PunchPlan::Skip));
+
+        // 判的过程中换了登记连接：旧连接的结论不记
+        assert!(!reg.set_nat(&host, 7, Nat::Easy));
+        assert_eq!(reg.nat_of(&host), None);
+        assert!(!reg.set_nat(&[9; 32], 8, Nat::Easy), "不在线的设备不记");
+        assert_eq!(reg.nat_of(&[9; 32]), None);
+        assert!(reg.set_nat(&host, 8, Nat::Hard));
+        assert_eq!(reg.nat_of(&host), Some(Nat::Hard));
     }
 
     #[test]

@@ -20,6 +20,9 @@
 #         路由器给内网主机换端口，只能靠“探测中发现的新地址”接上。
 #   *-v6  IPv4 照旧走 NAT，另外两边都有全局 IPv6（路由器不做 NAT，只有状态防火墙，
 #         和光猫的 IPv6 防火墙一样）。两边都是对称型时，应当靠 IPv6 直连。
+#   *-busy 被控端先用同一个身份去控制另一台设备（控制端另开端口），再被连。12-06 用户实测：Mac 控制过
+#         别的电脑后，服务器把它控制端端口的探测结果当成了被控端的，判成难打洞，手机（运营商 NAT）
+#         连它时两边都“难”，直接走了中继。被控端的 NAT 应当按登记时判的，照样直连。
 #
 # 用法：sudo scripts/nat-lab.sh [二进制目录，默认 target/release] [每种组合跑几次，默认 3]
 # 需要 root（命名空间、nftables、tc）。结果在 $OUT（默认 target/nat-lab）的 summary.md。
@@ -29,7 +32,7 @@ BIN_DIR=${1:-target/release}
 RUNS=${2:-3}
 OUT=${OUT:-target/nat-lab}
 WAN_DELAY=${WAN_DELAY:-15ms}
-CASES=${CASES:-"open-open cone-cone cone-open open-cone cone-sym sym-cone sym-sym same cgnat-cone leaky-cone cone-leaky leaky-leaky sym-sym-v6"}
+CASES=${CASES:-"open-open cone-cone cone-open open-cone cone-sym sym-cone sym-sym same cgnat-cone leaky-cone cone-leaky leaky-leaky sym-sym-v6 cone-sym-busy"}
 BIN_DIR=$(cd "$BIN_DIR" && pwd)
 # 内核没有 IPv6 时跳过 IPv6 的组合（结果里注明）；GitHub 的 Ubuntu 主机有。
 NO_V6=""
@@ -218,6 +221,11 @@ build_case() {
       ns a ip addr add 10.0.1.2/24 dev eth0; ns a ip route add default via 10.0.1.1
       place b "${c#cgnat-}" 203.0.113.12 10.0.2
       ;;
+    *-busy)
+      local base=${c%-busy}
+      place a "${base%-*}" 203.0.113.11 10.0.1
+      place b "${base#*-}" 203.0.113.12 10.0.2
+      ;;
     *-v6)
       local base=${c%-v6}
       place a "${base%-*}" 203.0.113.11 10.0.1
@@ -266,6 +274,19 @@ for c in $CASES; do
     for _ in $(seq 40); do grep -q '^设备码' "$w/host.log" && break; sleep 0.25; done
     code=$(sed -n 's/^设备码 //p' "$w/host.log" | tr -d ' ')
     result="失败"; path="-"; plan="-"; route="-"; rtt="-"; t="- | - | - | - | -"; why="-"
+    if [ -n "$code" ] && [ "${c%-busy}" != "$c" ]; then
+      # 被控端先去控制另一台设备：另一台放在控制端的路由器后面，被控端用自己的身份（同一个数据目录）
+      # 从另一个端口连它。连没连上不要紧，要的是服务器收到这个身份从控制端端口发的探测包。
+      ns b "$BIN_DIR/peerdesk" host --listen [::]:0 --server 203.0.113.1:4433 --server-pin "$FP" \
+        --source demo --open --once --data-dir "$w/other" >"$w/other.log" 2>&1 &
+      otherpid=$!; pids+=($otherpid)
+      for _ in $(seq 40); do grep -q '^设备码' "$w/other.log" && break; sleep 0.25; done
+      ocode=$(sed -n 's/^设备码 //p' "$w/other.log" | tr -d ' ')
+      timeout 30 ip netns exec "$P-a" "$BIN_DIR/peerdesk" connect --server 203.0.113.1:4433 --server-pin "$FP" \
+        --device "$ocode" --seconds 1 --data-dir "$w/host" --relay auto >"$w/busy.log" 2>&1 || true
+      kill "$otherpid" 2>/dev/null || true
+      wait "$otherpid" 2>/dev/null || true
+    fi
     if [ -n "$code" ]; then
       # --relay auto：打不通时直接用中继（量的是“打不通的组合能不能靠中继连上”）。命令行默认按设置“询问”，
       # 没人回答就报错，这里不能用默认

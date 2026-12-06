@@ -1,5 +1,17 @@
 # 下次继续（2026-11-23 中断点）
 
+## 12-06 交接（主会话周额度快用完时写）
+- 分支 `claude/nat-probe-role`（基于 v1 698c74c）：被控端 NAT 登记时判（见 `research/F-nat.md` 第 11 节）。
+  测试全过，本地还没跑覆盖率门槛。下一步：合进 v1，跑覆盖率，推送带 `[pkg]`，
+  把 Linux 服务器包交给产品负责人重新部署（客户端不用升级）。
+- 分支 `claude/fm-tweaks`（29922bc，基于旧的 v1 1a26de2）：文件管理窗口的修改，截图看过，代码还没审。
+  要先合 v1 再审（和 v1 的差异里 side.rs 的删除只是因为基点旧）。
+- 子代理“手机蜂窝卡顿”（mobile-narrow，529886b 起）：影子令牌桶、超大帧、vt-floor。交回后审查再合，
+  合前在本地跑 144 次 `microsoft_traces`、大屏 Wi-Fi（`-- --ignored`）和手机量尺。
+- 蜂窝直连调研报告：在主目录 `docs/research/reports/蜂窝网络 P2P 直连方案.md` 和 research_notes 里，还没提交。
+- 之后：文件和终端连接没有中继候选（“没有可用路径”）；手机自己的 IPv6 没进日志；
+  顺序分配端口的运营商 NAT 做端口预测；V3 第 2 步。
+
 ## Windows 系统服务 / 无人值守（2026-11-24，设计见 research/G 第 1.2–1.4、6.2 节）
 已完成：
 - `crates/client/src/unattended.rs`：`peerdesk service install|uninstall|status|password|run`、`peerdesk agent`。
