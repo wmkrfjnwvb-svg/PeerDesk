@@ -287,8 +287,13 @@ mod tests {
     }
 
     fn device(addr: &str, id: Option<DeviceId>, last_seen: u64) -> Device {
-        let dir =
-            std::env::temp_dir().join(format!("peerdesk-presence-{}-{addr}", std::process::id()));
+        // 每次调用一个新目录：几个测试同时用同一个地址时，一个删目录会让另一个读写失败（CI 上出过）
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "peerdesk-presence-{}-{n}-{addr}",
+            std::process::id()
+        ));
         let mut book = crate::gui::book::Book::load(&dir, 0);
         let book_id = book.remember(addr, "", PeerOs::Unknown, "", 1).unwrap();
         let mut device = book.device(book_id).unwrap().clone();
