@@ -48,6 +48,8 @@ use crate::{EXIT_FAILED, EXIT_OK};
 /// 自测模式：启动后自动开启被控、再连接本机。值为 `host` 时只开启被控。CI 用它截图。
 const SELFTEST_ENV: &str = "PEERDESK_GUI_SELFTEST";
 /// 页面内容最宽这么多（再宽，一行字太长不好读）。
+/// 内容区左右的留白。960 宽下首页两栏要放得下，所以比以前的 44 小。
+const MAIN_MARGIN: i8 = 32;
 /// 主窗口的固定大小（宽、高）。
 const MAIN_WINDOW: [f32; 2] = [960.0, 680.0];
 const PAGE_MAX_WIDTH: f32 = 1060.0;
@@ -60,7 +62,9 @@ const EDIT_WIDTH: f32 = 260.0;
 /// 首页两张卡片的最小高度（并排时一样高）。
 const HOME_CARD_HEIGHT: f32 = 292.0;
 /// 内容区至少这么宽，两张卡片才并排。
-const HOME_CARDS_WIDE: f32 = 700.0;
+/// 首页右卡“连接远程电脑”最宽多少（中文下三个按钮一行放得下；英文更长，会换行）。
+const HOME_CONNECT_WIDTH: f32 = 372.0;
+const HOME_CARDS_WIDE: f32 = 640.0;
 /// 最近连接的搜索框宽度。
 /// 搜索框最窄多少。
 const SEARCH_MIN_WIDTH: f32 = 90.0;
@@ -661,18 +665,15 @@ impl App {
                 ui.spacing_mut().item_spacing.x = space::S10;
                 ui.label(text(s.this_pc, font::SUBTITLE, Weight::Semibold));
                 let _ = pill(ui, p, badge.label, badge.signal);
-                if service.is_none() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        toggled = toggle(ui, p, &mut on, s.allow_incoming, enabled).changed();
-                        ui.add(
-                            egui::Label::new(
-                                text(s.allow_incoming, font::SMALL, Weight::Regular).color(p.muted),
-                            )
-                            .truncate(),
-                        );
-                    });
-                }
             });
+            // 开关另起一行：卡片窄时标签不用被截断
+            if service.is_none() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = space::S8;
+                    ui.label(text(s.allow_incoming, font::SMALL, Weight::Regular).color(p.muted));
+                    toggled = toggle(ui, p, &mut on, s.allow_incoming, enabled).changed();
+                });
+            }
             if !self.name.is_empty() {
                 ui.add(
                     egui::Label::new(text(&self.name, font::SMALL, Weight::Regular).color(p.muted))
@@ -825,8 +826,9 @@ impl App {
                 remote |= enter(&r, ui);
             }
             ui.add_space(space::S4);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S8;
+            // 窄（英文文字长）时三个按钮换到第二行，不撑破卡片
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(space::S8, space::S8);
                 let label = format!("{}  {}", icon::DESKTOP, s.remote_control);
                 remote |= primary_button(ui, p, &label, ControlSize::Large, true).clicked();
                 let label = format!("{}  {}", icon::TERMINAL_WINDOW, s.row_terminal);
@@ -2585,11 +2587,33 @@ impl App {
         self.page_header(ui, p, s.home_title);
         self.permission_guide(ui, p);
         if ui.available_width() >= HOME_CARDS_WIDE {
-            ui.columns(2, |columns| {
-                if let [left, right] = columns {
-                    self.this_pc_card(left, p);
-                    self.connect_card(right, p);
-                }
+            // 左窄右宽：右边“连接远程电脑”的三个按钮一行放得下才不撑破页宽
+            let gap = space::S12;
+            // 中文三个按钮一行放得下（右卡 372）；英文字更长，右卡窄一点、按钮换行，左卡的标题行才放得下
+            let share = match s.lang {
+                super::i18n::Lang::Zh => 0.55,
+                super::i18n::Lang::En => 0.47,
+            };
+            let right_w = HOME_CONNECT_WIDTH.min((ui.available_width() - gap) * share);
+            let left_w = ui.available_width() - gap - right_w;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(left_w);
+                        self.this_pc_card(ui, p);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(right_w);
+                        self.connect_card(ui, p);
+                    },
+                );
             });
         } else {
             self.this_pc_card(ui, p);
@@ -3379,23 +3403,15 @@ impl eframe::App for App {
                 );
                 self.sidebar(ui, &p);
             });
-        egui::TopBottomPanel::bottom("status")
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(pad(space::S44, space::S8)),
-            )
-            .show(ctx, |ui| {
-                ui.set_min_height(20.0);
-                self.status_line(ui, &p);
-            });
+        // 中央区域的范围（侧栏之后）：状态行画在它底部的留白里，不另占一条
+        let body = ctx.available_rect();
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(pad(space::S44, space::S36)),
-            )
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
+                left: MAIN_MARGIN,
+                right: MAIN_MARGIN,
+                top: 36,
+                bottom: 28,
+            }))
             .show(ctx, |ui| {
                 self.panel_height = ui.available_height();
                 // 每页只留一个滚动区域：设备页和传输页的列表自己滚，外层不再套一层；
@@ -3404,6 +3420,8 @@ impl eframe::App for App {
                     Page::Devices => self.devices_page(ui, &p),
                     Page::Transfers => self.transfers_page(ui, &p),
                     Page::Home | Page::Settings | Page::Permissions => {
+                        // 滚动条占自己的一条（不浮在卡片上），不压卡片边
+                        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                         egui::ScrollArea::vertical().show(ui, |ui| match self.page {
                             Page::Home => self.home_page(ui, &p),
                             Page::Settings => self.settings_page(ui, &p),
@@ -3414,6 +3432,14 @@ impl eframe::App for App {
                 }
             });
 
+        // 状态行：中央区域底部的留白里（没有状态时什么都不画）
+        egui::Area::new(egui::Id::new("status-line"))
+            .fixed_pos(egui::pos2(
+                body.left() + f32::from(MAIN_MARGIN),
+                body.bottom() - 26.0,
+            ))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| self.status_line(ui, &p));
         self.show_toast(ctx, &p);
         self.show_history_undo(ctx, &p);
         let s = self.s;
@@ -3739,7 +3765,7 @@ enum HeadItem {
 }
 
 /// 设备页列表下面那行状态条占的高度（含上面的间距）。
-const STATUS_LINE_HEIGHT: f32 = 32.0;
+const STATUS_LINE_HEIGHT: f32 = 28.0;
 
 /// 设备行“…”菜单要的东西：设备和现有分组（编号、深度、名字）。
 type RowMenu<'a> = (&'a Device, &'a [(Id, usize, String)]);
