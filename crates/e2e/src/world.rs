@@ -260,7 +260,16 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         byte_model,
         byte_noise,
         encode_time,
+        views,
+        hidpi,
+        hw,
     } = s;
+    // 控制端画面区域的时间表、高分屏内容是后来加的，还没定世界文件里的写法：有的话如实说写不出来，不悄悄丢掉
+    if !views.is_empty() || *hidpi != 1 || *hw != crate::HwModel::None {
+        return Err(WorldError::Format(
+            "控制端画面区域的时间表（views）、高分屏（hidpi）和硬件编码器模型（hw）还不能写进世界文件".into(),
+        ));
+    }
     check_byte_model(*codec, *byte_model)?;
     check_byte_noise(*byte_model, *byte_noise)?;
     let named = |what: &str, found: Option<&str>| {
@@ -997,6 +1006,16 @@ mod tests {
 
     #[test]
     fn writing_rejects_what_the_file_cannot_hold() {
+        // 画面区域的时间表、高分屏还写不进文件
+        let mut v = Scenario::fixed("v", phases());
+        v.views = vec![(0, (1080, 607))];
+        assert!(to_text(&v).unwrap_err().to_string().contains("views"));
+        let mut r = Scenario::fixed("r", phases());
+        r.hidpi = 2;
+        assert!(to_text(&r).unwrap_err().to_string().contains("hidpi"));
+        r.hidpi = 1;
+        r.hw = crate::HwModel::VtLike;
+        assert!(to_text(&r).unwrap_err().to_string().contains("hw"));
         let mut s = Scenario::fixed("a\nb", phases());
         assert!(to_text(&s).unwrap_err().to_string().contains("name"));
         s.name = " 前面有空格".into();

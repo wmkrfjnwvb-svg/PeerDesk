@@ -30,7 +30,9 @@ use crate::transport::{
     fragment, parity_for, rs_parity_for, Fec, Reassembler, VideoPacket, PROGRESS, RS_PARITY_PREFIX,
     WHOLE_FRAME,
 };
-use crate::video::{Codec, EncodedFrame, FrameHeader, Pace, VideoDecoder, VideoEncoder};
+use crate::video::{
+    Codec, EncodeTiming, EncodedFrame, FrameHeader, Pace, VideoDecoder, VideoEncoder,
+};
 use crate::wire::{Reader, Writer};
 
 pub use crate::desktop_sim::FLAG_PARITY;
@@ -1063,6 +1065,13 @@ impl MediaSender {
     #[must_use]
     pub const fn stats(&self) -> SenderStats {
         self.stats
+    }
+
+    /// 编码器上一次任务的情况（关键帧的原因、QP、编出来的尺寸、预算）。只读，仿真的逐帧记录用；
+    /// 编码器不在发送端里（产品里它在自己的线程上，走 [`Self::start_frame`]、[`encode_job`]）时为 `None`。
+    #[must_use]
+    pub fn encoder_timing(&self) -> Option<EncodeTiming> {
+        self.encoder.as_ref().map(|e| e.timing())
     }
 
     /// 当前帧率（CPU 跟不上或内容装不进预算时会低于设定值）。
@@ -2845,6 +2854,17 @@ mod tests {
             decode_feedback_v2(&buf),
             Err(Error::TooManyItems { .. })
         ));
+    }
+
+    /// 编码器上一次任务的情况：编码器在发送端里时交得出来，不在（产品的编码线程）时没有。
+    #[test]
+    fn encoder_timing_is_there_only_when_the_encoder_is() {
+        let detached = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        assert_eq!(detached.encoder_timing(), None);
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.on_frame(Time(0), &Screen::new(64, 48, 0), true, 10_000)
+            .unwrap();
+        assert_eq!(tx.encoder_timing(), Some(EncodeTiming::default()));
     }
 
     #[test]
