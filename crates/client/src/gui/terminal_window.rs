@@ -853,6 +853,7 @@ impl TerminalWindow {
             now,
         };
         let shown = render::show(ui, area, &mut entry.view, &mut entry.cache, s, opts);
+        let mut refocus = false;
         if let Some(response) = &shown.response {
             response.context_menu(|ui| {
                 let selected = entry.view.selection_text();
@@ -870,16 +871,31 @@ impl TerminalWindow {
                     .add_enabled(entry.view.tab().can_type(), egui::Button::new(s.term_paste))
                     .clicked()
                 {
-                    entry.cache.request_paste(ui.ctx(), Instant::now());
+                    // 点了才读剪贴板，读到就贴进这个终端；贴完把焦点还给终端，接着能打字
+                    match render::paste_from_menu(
+                        &mut entry.view,
+                        peerdesk_platform::read_clipboard_text,
+                    ) {
+                        Ok(()) => refocus = true,
+                        Err(render::PasteFailure::Empty) => {
+                            self.note = Some((s.term_paste_empty.to_owned(), Instant::now()));
+                        }
+                        Err(render::PasteFailure::Unreadable(why)) => {
+                            self.note = Some((
+                                s.term_paste_unreadable.replace("{why}", &why),
+                                Instant::now(),
+                            ));
+                        }
+                    }
                     ui.close();
                 }
             });
         }
+        if refocus {
+            self.focus_terminal = true;
+        }
         if shown.copied {
             self.note = Some((s.term_copied.to_owned(), Instant::now()));
-        }
-        if shown.paste_failed {
-            self.note = Some((s.term_paste_empty.to_owned(), Instant::now()));
         }
         if shown.busy {
             ui.ctx().request_repaint();

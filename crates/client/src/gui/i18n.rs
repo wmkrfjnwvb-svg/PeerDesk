@@ -621,10 +621,12 @@ pub struct Strings {
     pub term_copy: &'static str,
     /// 粘贴。
     pub term_paste: &'static str,
+    /// 右键菜单粘贴时剪贴板里没有文字。
+    pub term_paste_empty: &'static str,
+    /// 右键菜单粘贴时读不出剪贴板，`{why}` 是系统给的原因。
+    pub term_paste_unreadable: &'static str,
     /// 复制好了。
     pub term_copied: &'static str,
-    /// 右键菜单粘贴，但剪贴板里没有文字（或读不出来）。
-    pub term_paste_empty: &'static str,
     /// 终端窗口里没有远程会话。
     pub term_no_remote: &'static str,
     /// 等远程会话连上。
@@ -1006,8 +1008,9 @@ pub const ZH: Strings = Strings {
     term_more: "更多",
     term_copy: "复制",
     term_paste: "粘贴",
+    term_paste_empty: "没有可粘贴的：剪贴板里没有文字",
+    term_paste_unreadable: "粘贴失败：{why}",
     term_copied: "已复制",
-    term_paste_empty: "粘贴失败：剪贴板里没有文字，或者系统读不出来剪贴板",
     term_no_remote: "先连接一台电脑：终端走远程会话的连接。",
     term_waiting_remote: "正在等 {device} 连上…",
     term_no_tabs: "没有打开的终端",
@@ -1352,8 +1355,9 @@ pub const EN: Strings = Strings {
     term_more: "More",
     term_copy: "Copy",
     term_paste: "Paste",
+    term_paste_empty: "Nothing to paste: the clipboard has no text",
+    term_paste_unreadable: "Paste failed: {why}",
     term_copied: "Copied",
-    term_paste_empty: "Paste failed: the clipboard has no text, or the system could not read it",
     term_no_remote: "Connect to a computer first: the terminal runs over the remote session.",
     term_waiting_remote: "Waiting for {device} to connect…",
     term_no_tabs: "No terminals open",

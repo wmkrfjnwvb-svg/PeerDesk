@@ -46,6 +46,21 @@ impl SystemClip {
     }
 }
 
+/// 读一次剪贴板里的文字：只在用户点“粘贴”时调用，平时不读（不碰用户的剪贴板）。
+/// 剪贴板里没有文字返回 `Ok(None)`。
+///
+/// # Errors
+/// 打不开剪贴板、或者系统读不出来（原因给用户看）。
+pub fn read_clipboard_text() -> Result<Option<String>, String> {
+    let mut clip = arboard::Clipboard::new().map_err(|e| format!("打不开剪贴板：{e}"))?;
+    match clip.get_text() {
+        Ok(text) if text.is_empty() => Ok(None),
+        Ok(text) => Ok(Some(text)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(e) => Err(format!("读不出剪贴板：{e}")),
+    }
+}
+
 /// 密码管理器把内容标成敏感时不同步。
 #[cfg(windows)]
 fn concealed() -> bool {
