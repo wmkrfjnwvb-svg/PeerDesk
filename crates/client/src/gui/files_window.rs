@@ -1894,9 +1894,20 @@ impl FilesWindow {
             .as_ref()
             .and_then(|r| self.pane_ref(side).tree.listing(&r.dir).map(<[_]>::to_vec))
             .unwrap_or_default();
+        // 列表整块背景：先于行和滚动区注册，行在它上面；空白处的点击、右键、框选都落在它上
+        let bg = ui.interact(
+            ui.available_rect_before_wrap(),
+            egui::Id::new(("list-bg", title)),
+            egui::Sense::click_and_drag(),
+        );
         let mut area = egui::ScrollArea::vertical()
             .id_salt(("list", title))
-            .auto_shrink([false, false]);
+            .auto_shrink([false, false])
+            // 拖动内容不滚动：空白处按住拖是框选（滚轮和滚动条照常）
+            .scroll_source(
+                egui::scroll_area::ScrollSource::MOUSE_WHEEL
+                    | egui::scroll_area::ScrollSource::SCROLL_BAR,
+            );
         // 方向键、按字母跳转选中的项要滚到看得见
         let want = self.pane_ui_state(side).scroll_to.take();
         if let Some(idx) = want.and_then(|path| {
@@ -2145,15 +2156,15 @@ impl FilesWindow {
                 }
             }
             // 列表下面的空白：点一下取消选择、右键是“空白处”菜单、按住拖出框选
-            if range.end >= rows.len() {
-                let h = ui.available_height().max(28.0);
-                let (rect, r) =
-                    ui.allocate_exact_size(egui::vec2(row_w, h), egui::Sense::click_and_drag());
+            // （背景在行的下面先注册：点在行上是行的事，其余整块空白都归它。以前只在最后一行下面
+            // 分出 28 像素高的一条，再往下点右键什么都不发生）
+            {
+                let r = &bg;
                 if r.clicked() {
                     events.push(RowEvent::ClearSelection);
                 }
                 if r.secondary_clicked() {
-                    let pos = r.interact_pointer_pos().unwrap_or(rect.center());
+                    let pos = r.interact_pointer_pos().unwrap_or(r.rect.center());
                     events.push(RowEvent::Menu(None, pos));
                 }
                 if r.drag_started() && dragged.is_none() {
