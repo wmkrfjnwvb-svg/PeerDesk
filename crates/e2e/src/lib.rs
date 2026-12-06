@@ -794,6 +794,11 @@ pub struct FrameRecord {
     pub assembly_us: Option<u64>,
     /// 控制端显示这一帧的时刻；没显示（作废、跳过、等关键帧）为 `None`。
     pub shown_us: Option<u64>,
+    /// 编完交给节奏器的时刻（有编码耗时模型时比 `at_us` 晚）。
+    pub queued_us: Option<u64>,
+    /// 这一帧第一个、最后一个数据分片（不算校验分片、重传）发出的时刻；还没发为 `None`。
+    pub first_sent_us: Option<u64>,
+    pub last_sent_us: Option<u64>,
 }
 
 /// 一次等待的明细（[`Outcome::wait_log`]）。
@@ -1539,9 +1544,18 @@ fn send_ready(
     net: &mut session::Tagged<'_, impl Network<Packet>>,
     now: Time,
     seq: &mut u32,
+    sent: &mut Vec<u32>,
 ) -> Result<u64, Error> {
     let mut bytes = 0u64;
     for o in pacer.pop_ready(now, tx.pacing_bps(pacing)) {
+        // 记下发了哪几帧的数据分片（量尺拆“编完到发完”用；校验分片的编号是组号，不是帧号）
+        if o.kind == peerdesk_core::cc::report::PacketKind::Media
+            && o.flags & peerdesk_core::media::FLAG_PARITY == 0
+        {
+            if let Some((frame, _)) = o.fragment {
+                sent.push(frame);
+            }
+        }
         let header = Header {
             channel: Channel::Video,
             flags: o.flags,

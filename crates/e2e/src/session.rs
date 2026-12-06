@@ -333,6 +333,8 @@ struct Pair<'a> {
     /// 逐帧记录、等待明细（见 `Outcome::frame_log`、`Outcome::wait_log`）。
     frame_log: Vec<FrameRecord>,
     wait_log: Vec<WaitRecord>,
+    /// 这一轮发出的数据分片属于哪几帧（[`crate::send_ready`] 填，记进 `frame_log` 后清空）。
+    sent_frames: Vec<u32>,
     /// 开始等的时候在做什么（和 `waiting_since` 一起设）。
     waiting_action: Action,
     /// 控制端画面区域的时间表（`Scenario::views`）走到第几项了。
@@ -483,6 +485,7 @@ impl<'a> Pair<'a> {
             waits_us: Vec::new(),
             frame_log: Vec::new(),
             wait_log: Vec::new(),
+            sent_frames: Vec::new(),
             waiting_action: Action::Idle,
             next_view: 0,
         })
@@ -665,6 +668,9 @@ impl<'a> Pair<'a> {
                     changed,
                     assembly_us: None,
                     shown_us: None,
+                    queued_us: None,
+                    first_sent_us: None,
+                    last_sent_us: None,
                 });
             }
             let before = before.frames;
@@ -685,12 +691,21 @@ impl<'a> Pair<'a> {
                 }
             }
             // 和产品一样经发送节奏控制发出（见 peerdesk_core::pacer）；有编码耗时模型时编完才交给节奏器
-            match self.encode_time.as_mut() {
+            let queued = match self.encode_time.as_mut() {
                 Some(clock) => {
                     let done = now.plus(clock.next_us());
                     self.held.push_back((done, out));
+                    done
                 }
-                None => self.pacer.push(out),
+                None => {
+                    self.pacer.push(out);
+                    now
+                }
+            };
+            if self.tx.stats().frames != before {
+                if let Some(r) = self.frame_log.last_mut() {
+                    r.queued_us = Some(queued.micros());
+                }
             }
             self.send(net)?;
         }
@@ -714,7 +729,19 @@ impl<'a> Pair<'a> {
             &mut tagged,
             self.now,
             &mut self.seq,
+            &mut self.sent_frames,
         )?;
+        let at = self.now.micros();
+        for frame in self.sent_frames.drain(..) {
+            if let Some(r) = usize::try_from(frame)
+                .ok()
+                .and_then(|id| id.checked_sub(1))
+                .and_then(|i| self.frame_log.get_mut(i))
+            {
+                r.first_sent_us.get_or_insert(at);
+                r.last_sent_us = Some(at);
+            }
+        }
         if tagged.packets > 0 {
             self.flow.sent(self.now, tagged.packets, wire);
         }

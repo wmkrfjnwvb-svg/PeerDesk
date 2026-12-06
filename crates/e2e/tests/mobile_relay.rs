@@ -109,7 +109,8 @@ impl Saved {
 
     /// 读回 [`Self::encode`] 写的一行；别的行（或者行的格式对不上，例如汇总项改过）是 `None`。
     fn decode(line: &str) -> Option<Self> {
-        let f: Vec<&str> = line.trim_end().split('\t').collect();
+        // 只去掉换行：没有关键帧时最后一栏是空的，行尾的制表符不能去掉
+        let f: Vec<&str> = line.trim_end_matches(['\n', '\r']).split('\t').collect();
         let [tag, variant, seed, pair, max_bps, values, causes, keys] = f.as_slice() else {
             return None;
         };
@@ -420,6 +421,46 @@ fn mobile_relay() {
                                 st.action,
                                 st.cause.name(),
                                 st.detail
+                            )
+                            .unwrap();
+                        }
+                        // 离线拆“操作到画面”和编码器丢帧用的逐条记录（制表符分隔，没有的值写 -）
+                        let opt = |v: Option<u64>| v.map_or("-".to_owned(), |v| v.to_string());
+                        for x in &r.inputs {
+                            writeln!(
+                                text,
+                                "IN\t{}\t{}\t{i}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                                job.variant,
+                                job.seed,
+                                x.action,
+                                x.since_us,
+                                x.wait_us,
+                                opt(x.encoded_us),
+                                opt(x.queued_us),
+                                opt(x.first_sent_us),
+                                opt(x.last_sent_us),
+                                x.drops,
+                                opt(x.first_drop_us),
+                                x.bytes,
+                                u8::from(x.key)
+                            )
+                            .unwrap();
+                        }
+                        for d in &r.drops {
+                            writeln!(
+                                text,
+                                "DROP\t{}\t{}\t{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}x{}",
+                                job.variant,
+                                job.seed,
+                                d.at_us,
+                                d.bps,
+                                d.qp,
+                                d.max_qp,
+                                d.predicted,
+                                d.fill,
+                                d.window,
+                                d.size.0,
+                                d.size.1
                             )
                             .unwrap();
                         }

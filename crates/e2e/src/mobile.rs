@@ -431,6 +431,63 @@ pub struct Report {
     pub vt: (u64, u64, u64, u64, u64),
     /// 每次卡顿。
     pub stalls: Vec<Stall>,
+    /// 每次输入（打字、指针、开关）的等待拆开（[`split_input`]）。
+    pub inputs: Vec<InputSplit>,
+    /// 硬件编码器整帧丢掉的每一次（看为什么丢）。
+    pub drops: Vec<VtEvent>,
+}
+
+/// 一次输入等待拆成几段（都从画面变的那一刻算起，微秒）：
+/// 画面变了 → 显示它的那一帧从编码器出来（`encoded`）→ 交给节奏器（`queued`）→ 第一个、最后一个数据分片发出
+/// （`first_sent`、`last_sent`）→ 显示（`wait`）。没有的段为 `None`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputSplit {
+    /// 当时的操作。
+    pub action: Action,
+    /// 画面变的时刻。
+    pub since_us: u64,
+    /// 等了多久。
+    pub wait_us: u64,
+    pub encoded_us: Option<u64>,
+    pub queued_us: Option<u64>,
+    pub first_sent_us: Option<u64>,
+    pub last_sent_us: Option<u64>,
+    /// 其间硬件编码器整帧丢了几次，第一次丢在什么时候（从画面变的时刻算）。
+    pub drops: u32,
+    pub first_drop_us: Option<u64>,
+    /// 显示它的那一帧：字节、是不是关键帧。
+    pub bytes: u64,
+    pub key: bool,
+}
+
+/// 把一次等待按 [`InputSplit`] 拆开。`vt` 是这一对的交帧记录。
+#[must_use]
+pub fn split_input(o: &Outcome, vt: &[VtEvent], w: &crate::WaitRecord) -> InputSplit {
+    let since = w.since_us;
+    let frame = usize::try_from(w.frame_id)
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| o.frame_log.get(i));
+    let rel = |t: Option<u64>| t.map(|t| t.saturating_sub(since));
+    let end = frame.map_or(since.saturating_add(w.wait_us), |f| f.at_us);
+    let dropped: Vec<u64> = vt
+        .iter()
+        .filter(|e| e.dropped && e.at_us >= since && e.at_us <= end)
+        .map(|e| e.at_us)
+        .collect();
+    InputSplit {
+        action: w.action,
+        since_us: since,
+        wait_us: w.wait_us,
+        encoded_us: rel(frame.map(|f| f.at_us)),
+        queued_us: rel(frame.and_then(|f| f.queued_us)),
+        first_sent_us: rel(frame.and_then(|f| f.first_sent_us)),
+        last_sent_us: rel(frame.and_then(|f| f.last_sent_us)),
+        drops: u32::try_from(dropped.len()).unwrap_or(u32::MAX),
+        first_drop_us: rel(dropped.first().copied()),
+        bytes: frame.map_or(0, |f| f.bytes),
+        key: frame.is_some_and(|f| f.key),
+    }
 }
 
 /// 估计的时间线：（时刻, 容量估计），取自记录里的测量。
@@ -575,6 +632,13 @@ pub fn analyse(o: &Outcome, record: &[u8], vt: &[VtEvent], truth_bps: u64, end_u
             .filter(|w| w.wait_us > FREEZE_US)
             .map(|w| classify(o, vt, w.since_us, w.wait_us, w.action, w.frame_id))
             .collect(),
+        inputs: o
+            .wait_log
+            .iter()
+            .filter(|w| INPUT.contains(&w.action))
+            .map(|w| split_input(o, vt, w))
+            .collect(),
+        drops: vt.iter().copied().filter(|e| e.dropped).collect(),
     }
 }
 
@@ -696,6 +760,9 @@ mod tests {
             changed: true,
             assembly_us: Some(20_000),
             shown_us: None,
+            queued_us: None,
+            first_sent_us: None,
+            last_sent_us: None,
         }
     }
 
@@ -816,6 +883,11 @@ mod tests {
             dropped: true,
             bytes: 0,
             key: false,
+            qp: 30,
+            max_qp: 30,
+            predicted: 0,
+            fill: 0,
+            window: 0,
         }];
         let r = analyse(&o, b"", &vt, 4_000_000, 10_000_000);
         let causes: Vec<Cause> = r.stalls.iter().map(|s| s.cause).collect();

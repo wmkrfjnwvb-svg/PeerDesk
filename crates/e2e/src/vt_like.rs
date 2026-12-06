@@ -81,6 +81,13 @@ pub struct VtEvent {
     pub bytes: u64,
     /// 是关键帧。
     pub key: bool,
+    /// 这一帧定的 QP 和当时的 QP 上限。
+    pub qp: u8,
+    pub max_qp: u8,
+    /// 按这个 QP 预测的字节、交帧前窗口里已有的字节、窗口能放的字节（丢不丢就看这三个）。
+    pub predicted: u64,
+    pub fill: u64,
+    pub window: u64,
 }
 
 thread_local! {
@@ -282,6 +289,11 @@ impl VtLike {
             dropped: false,
             bytes: 0,
             key: false,
+            qp,
+            max_qp: hi,
+            predicted,
+            fill: self.fill,
+            window,
         };
         if self.fill > 0 && self.fill.saturating_add(predicted) > window {
             self.dropped += 1;
