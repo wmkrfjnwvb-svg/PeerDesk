@@ -490,6 +490,8 @@ pub struct Strings {
     pub password_input_hint: &'static str,
     /// “记住密码”勾选框。
     pub remember_password: &'static str,
+    /// 记住密码的悬停说明。
+    pub remember_password_tip: &'static str,
     /// 高级选项
     pub advanced: &'static str,
     /// 显示密码
@@ -1407,7 +1409,8 @@ pub const ZH: Strings = Strings {
     this_device_hint: "把设备码和密码告诉对方，对方就能连接本机",
     code_hint: "输入对方设备码或 IP 地址",
     password_input_hint: "连接密码",
-    remember_password: "记住密码（加密保存在本机）",
+    remember_password: "记住密码",
+    remember_password_tip: "加密保存在本机",
     advanced: "高级选项",
     show_password: "显示密码",
     hide_password: "隐藏密码",
@@ -1607,7 +1610,7 @@ pub const ZH: Strings = Strings {
     home_password_note: "密码重启后不变，点刷新才换；换了以后旧密码马上失效，已经连着的会话不受影响。",
     home_connect_title: "连接远程电脑",
     home_code_or_addr: "设备码或地址",
-    home_password_hint: "对方信任这台电脑时可不填",
+    home_password_hint: "信任这台电脑时可不填",
     remote_control: "远程控制",
     recent_title: "最近连接",
     recent_count: "{n} 台",
@@ -1975,7 +1978,8 @@ pub const EN: Strings = Strings {
     this_device_hint: "Share this code and password so others can connect",
     code_hint: "Enter a device code or IP address",
     password_input_hint: "Password",
-    remember_password: "Remember password (encrypted on this computer)",
+    remember_password: "Remember password",
+    remember_password_tip: "Encrypted on this computer",
     advanced: "Advanced",
     show_password: "Show password",
     hide_password: "Hide password",
@@ -2175,7 +2179,7 @@ pub const EN: Strings = Strings {
     home_password_note: "The password stays the same after a restart; refresh it to change it. The old one stops working at once, but sessions already connected are not affected.",
     home_connect_title: "Connect to a remote computer",
     home_code_or_addr: "Device code or address",
-    home_password_hint: "Leave empty if that computer trusts this one",
+    home_password_hint: "Optional for trusted computers",
     remote_control: "Remote control",
     recent_title: "Recent connections",
     recent_count: "{n} devices",

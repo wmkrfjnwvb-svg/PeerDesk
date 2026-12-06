@@ -60,10 +60,8 @@ const GROUP_ROW_HEIGHT: f32 = 40.0;
 /// 就地编辑的输入框宽度。
 const EDIT_WIDTH: f32 = 260.0;
 /// 首页两张卡片的最小高度（并排时一样高）。
-const HOME_CARD_HEIGHT: f32 = 292.0;
+const HOME_CARD_HEIGHT: f32 = 330.0;
 /// 内容区至少这么宽，两张卡片才并排。
-/// 首页右卡“连接远程电脑”最宽多少（中文下三个按钮一行放得下；英文更长，会换行）。
-const HOME_CONNECT_WIDTH: f32 = 372.0;
 const HOME_CARDS_WIDE: f32 = 640.0;
 /// 最近连接的搜索框宽度。
 /// 搜索框最窄多少。
@@ -804,7 +802,7 @@ impl App {
                 r.request_focus();
             }
             // 记住密码：加密保存在本机（系统钥匙串用不了时不能勾，悬停说明原因）；直连地址可以核对指纹
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 let blocked = match &self.vault {
                     Some(Err(e)) => Some(e.to_string()),
                     Some(Ok(_)) | None => None,
@@ -813,12 +811,20 @@ impl App {
                     blocked.is_none(),
                     egui::Checkbox::new(&mut self.remember_password, s.remember_password),
                 );
-                if let Some(why) = blocked {
-                    let _ = r.on_disabled_hover_text(why);
+                match blocked {
+                    Some(why) => {
+                        let _ = r.on_disabled_hover_text(why);
+                    }
+                    None => {
+                        let _ = r.on_hover_text(s.remember_password_tip);
+                    }
                 }
-                if !self.show_pin && link_button(ui, p, s.verify_fingerprint).clicked() {
-                    self.show_pin = true;
-                }
+                // “核对指纹”和它同一行，靠右
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.show_pin && link_button(ui, p, s.verify_fingerprint).clicked() {
+                        self.show_pin = true;
+                    }
+                });
             });
             if self.show_pin || !self.form.pin.is_empty() {
                 let _ = muted(ui, p, s.pin);
@@ -826,19 +832,27 @@ impl App {
                 remote |= enter(&r, ui);
             }
             ui.add_space(space::S4);
-            // 窄（英文文字长）时三个按钮换到第二行，不撑破卡片
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(space::S8, space::S8);
+            // 远程控制是主按钮；终端、文件是图标按钮（和下面列表行里一样），悬停有说明。三个一行
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S8;
                 let label = format!("{}  {}", icon::DESKTOP, s.remote_control);
                 remote |= primary_button(ui, p, &label, ControlSize::Large, true).clicked();
-                let label = format!("{}  {}", icon::TERMINAL_WINDOW, s.row_terminal);
-                terminal = secondary_button(ui, p, &label, ControlSize::Large, true)
-                    .on_hover_text(s.terminal_after_connect)
-                    .clicked();
-                let label = format!("{}  {}", icon::FOLDER, s.row_files);
-                files = secondary_button(ui, p, &label, ControlSize::Large, true)
-                    .on_hover_text(s.files_after_connect)
-                    .clicked();
+                terminal = icon_button(
+                    ui,
+                    p,
+                    icon::TERMINAL_WINDOW,
+                    s.terminal_after_connect,
+                    ControlSize::Large,
+                )
+                .clicked();
+                files = icon_button(
+                    ui,
+                    p,
+                    icon::FOLDER,
+                    s.files_after_connect,
+                    ControlSize::Large,
+                )
+                .clicked();
             });
             ui.add_space(space::S6);
             self.connect_feedback(ui, p);
@@ -912,30 +926,21 @@ impl App {
             ui.set_min_height(size::CONTROL);
             if on_devices_page {
                 self.device_tabs(ui, p, &mut acts);
+            } else {
+                ui.label(text(s.recent_title, font::SUBTITLE, Weight::Semibold));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !on_devices_page && total > 0 && link_button(ui, p, s.recent_clear).clicked() {
                     acts.push(Act::ClearHistory);
                 }
-                let inner = if on_devices_page {
-                    Layout::right_to_left(Align::Center)
-                } else {
-                    Layout::left_to_right(Align::Center)
-                };
-                ui.with_layout(inner, |ui| {
+                // 首页和设备页一样：标题（或页签）靠左，清空、筛选、搜索框靠右；
+                // 右对齐时倒着放，看到的顺序是：数量、搜索框、筛选
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = space::S12;
-                    if !on_devices_page {
-                        ui.label(text(s.recent_title, font::SUBTITLE, Weight::Semibold));
-                    }
                     if total == 0 {
                         return;
                     }
-                    // 右对齐时倒着放，看到的顺序是：数量、搜索框、筛选
-                    let order = if on_devices_page {
-                        [HeadItem::Filter, HeadItem::Search, HeadItem::Count]
-                    } else {
-                        [HeadItem::Count, HeadItem::Search, HeadItem::Filter]
-                    };
+                    let order = [HeadItem::Filter, HeadItem::Search, HeadItem::Count];
                     for item in order {
                         match item {
                             HeadItem::Count => {
@@ -2587,14 +2592,9 @@ impl App {
         self.page_header(ui, p, s.home_title);
         self.permission_guide(ui, p);
         if ui.available_width() >= HOME_CARDS_WIDE {
-            // 左窄右宽：右边“连接远程电脑”的三个按钮一行放得下才不撑破页宽
+            // 两栏同一个比例（中英文一样）：左 52%、右 48%
             let gap = space::S12;
-            // 中文三个按钮一行放得下（右卡 372）；英文字更长，右卡窄一点、按钮换行，左卡的标题行才放得下
-            let share = match s.lang {
-                super::i18n::Lang::Zh => 0.55,
-                super::i18n::Lang::En => 0.47,
-            };
-            let right_w = HOME_CONNECT_WIDTH.min((ui.available_width() - gap) * share);
+            let right_w = (ui.available_width() - gap) * 0.48;
             let left_w = ui.available_width() - gap - right_w;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
