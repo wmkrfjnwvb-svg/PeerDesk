@@ -13,6 +13,11 @@
 //! 免费额度：免费通道按设备和按公网 IP 各自统计一个时间窗口（例如 10 分钟）里的流量，
 //! 超过额度就停止转发，并给两端发一个通知包，客户端据此提示“免费服务器拥挤，请稍后重试”。
 //!
+//! 每路会话的码率上限：中继知道自己出口的带宽（配置项 `relay_capacity_mbps`）时，按“带宽 ÷ 正在转发的会话数”
+//! 告诉每个会话的两端每路最多能用多少（[`rate_cap`]），会话数变了就重新告诉，并定期补发（通知走 UDP，会丢）。
+//! 发送端把容量估计封在这里：中继出口是令牌桶式的限速（超了就丢、不排队），估计器自己认不出来
+//! （`docs/research/V2-mobile-relay.md`）。
+//!
 //! 防滥用：
 //! - 不认识的会话号一律丢弃，中继从不主动回包，不能被当作放大器。
 //! - 每一端的地址在它发来第一个包时锁定，之后只有这个地址能以这一端的身份发包。
@@ -37,6 +42,9 @@ pub const TICKET_LEN: usize = 65;
 pub const NOTICE_MAGIC: &[u8; 8] = b"PDNOTE01";
 /// 通知：免费额度用完，过一会儿再试。
 pub const NOTICE_FREE_LIMIT: u8 = 1;
+/// 每路会话上限的开头（中继发给转发器）。不用 [`NOTICE_MAGIC`]：老版本的控制端把任何通知都当成
+/// “免费额度用完”结束会话；换个开头，老版本的转发器认不出，当普通包交给 QUIC，QUIC 解不开就丢掉。
+pub const RATE_CAP_MAGIC: &[u8; 8] = b"PDRATE01";
 
 /// 一张中继票据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +139,21 @@ pub fn parse_notice(payload: &[u8]) -> Option<(u8, u32)> {
     Some((*kind, u32::from_be_bytes(secs.try_into().ok()?)))
 }
 
+/// 每路会话上限的内容：`开头 | 每路最多多少 kbps(4)`。
+#[must_use]
+pub fn rate_cap(kbps: u32) -> Vec<u8> {
+    let mut out = RATE_CAP_MAGIC.to_vec();
+    out.extend_from_slice(&kbps.to_be_bytes());
+    out
+}
+
+/// 解析每路会话上限：每路最多多少 kbps。
+#[must_use]
+pub fn parse_rate_cap(payload: &[u8]) -> Option<u32> {
+    let rest = payload.strip_prefix(RATE_CAP_MAGIC.as_slice())?;
+    Some(u32::from_be_bytes(rest.try_into().ok()?))
+}
+
 /// 免费通道的额度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FreePolicy {
@@ -223,7 +246,27 @@ struct Session {
     subject: [u8; 8],
     /// 免费额度用完，停止转发。
     blocked: bool,
+    /// 上次告诉两端的每路上限（kbps，0 表示还没告诉过）。
+    told_kbps: u32,
+    /// 上次转发包的时间（保活包不算）。
+    forwarded_at: Option<Time>,
 }
+
+impl Session {
+    /// 正在转发、分中继的带宽：两端都到了、没被停掉、最近 [`FORWARDING_US`] 内转发过包。
+    fn forwarding(&self, now: Time) -> bool {
+        self.addrs.iter().all(Option::is_some)
+            && !self.blocked
+            && self
+                .forwarded_at
+                .is_some_and(|at| now.since(at) < FORWARDING_US)
+    }
+}
+
+/// 会话多久没转发包就不再算“正在转发”、不再分中继的带宽（微秒）。进行中的 QUIC 连接至少每 2 秒有一个保活包
+/// （`peerdesk_net` 的连接配置），给 3 个周期。只有转发器保活（[`Relay::touch`]）的待命会话不算：
+/// 直连成功后被控端还留着转发器，它们不该分走正在中继的会话的带宽。
+pub const FORWARDING_US: u64 = 6_000_000;
 
 /// 一笔账：某个会话自上次记账以来新增的用量。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +301,8 @@ pub struct Relay {
     by_ip: BTreeMap<std::net::IpAddr, Window>,
     notices: Vec<(SocketAddr, Vec<u8>)>,
     limited: u64,
+    /// 中继出口的带宽（比特每秒），0 表示不知道（不告诉两端上限）。
+    capacity_bps: u64,
 }
 
 impl Relay {
@@ -278,6 +323,55 @@ impl Relay {
             by_ip: BTreeMap::new(),
             notices: Vec::new(),
             limited: 0,
+            capacity_bps: 0,
+        }
+    }
+
+    /// 设置中继出口的带宽（比特每秒，0 表示不知道）。知道时按“带宽 ÷ 正在转发的会话数”告诉两端每路上限
+    /// （见 [`Self::announce`]）。
+    #[must_use]
+    pub const fn with_capacity(mut self, capacity_bps: u64) -> Self {
+        self.capacity_bps = capacity_bps;
+        self
+    }
+
+    /// 正在转发的会话数（两端都到了、没被停掉、最近转发过包）。
+    #[must_use]
+    pub fn forwarding(&self, now: Time) -> usize {
+        self.sessions.values().filter(|s| s.forwarding(now)).count()
+    }
+
+    /// 现在每路会话的上限（kbps）：带宽 ÷ 正在转发的会话数；不知道带宽、没有会话时为 `None`。
+    #[must_use]
+    pub fn per_session_kbps(&self, now: Time) -> Option<u32> {
+        if self.capacity_bps == 0 {
+            return None;
+        }
+        let n = u64::try_from(self.forwarding(now)).ok().filter(|n| *n > 0)?;
+        Some(u32::try_from((self.capacity_bps / n / 1000).max(1)).unwrap_or(u32::MAX))
+    }
+
+    /// 告诉正在转发的会话的两端每路上限：只告诉上限变了的；`again` 为真时每个会话都再告诉一遍
+    /// （定期补发：通知走 UDP，会丢）。通知放进 [`Self::take_notices`]。
+    ///
+    /// 要把会话走一遍，不能每个包都调：[`Self::on_packet`] 只在有会话开始转发、被免费额度停掉时调用；
+    /// 会话安静下来、作废没有包来报信，要定时调用（例如每秒一次）才能发现。
+    pub fn announce(&mut self, now: Time, again: bool) {
+        let Some(kbps) = self.per_session_kbps(now) else {
+            return;
+        };
+        for (id, s) in &mut self.sessions {
+            if !s.forwarding(now) || (s.told_kbps == kbps && !again) {
+                continue;
+            }
+            s.told_kbps = kbps;
+            for (side, addr) in s.addrs.iter().enumerate() {
+                if let Some(addr) = addr {
+                    // 方向写成“对端”：转发器只收对端方向的包。
+                    let other = u8::from(side == 0);
+                    self.notices.push((*addr, wrap(id, other, &rate_cap(kbps))));
+                }
+            }
         }
     }
 
@@ -367,6 +461,8 @@ impl Relay {
                     .push((*addr, wrap(&id, other, &notice(NOTICE_FREE_LIMIT, retry))));
             }
         }
+        // 这个会话不再分带宽：剩下的每路能多用一些
+        self.announce(now, false);
         false
     }
 
@@ -386,6 +482,8 @@ impl Relay {
                 vip: true,
                 subject: [0; 8],
                 blocked: false,
+                told_kbps: 0,
+                forwarded_at: None,
             },
         );
         true
@@ -400,12 +498,19 @@ impl Relay {
             self.dropped = self.dropped.saturating_add(1);
             return None;
         };
+        let mut started = false;
         if let Some(session) = self.sessions.get_mut(&id) {
+            started = !session.forwarding(now);
+            session.forwarded_at = Some(now);
             session.usage.bytes = session.usage.bytes.saturating_add(bytes);
             session.usage.packets = session.usage.packets.saturating_add(1);
         }
         self.total.bytes = self.total.bytes.saturating_add(bytes);
         self.total.packets = self.total.packets.saturating_add(1);
+        if started {
+            // 这个会话开始（或者安静之后又开始）转发：会话数变了，各会话的每路上限跟着变
+            self.announce(now, false);
+        }
         Some(to)
     }
 
@@ -760,5 +865,128 @@ mod tests {
         assert!(full.admit(Time(0), &ticket(1, 1, true)));
         assert!(!full.admit(Time(0), &ticket(2, 1, true)));
         assert_eq!(full.limited_now(Time(0)), 0, "不限额时没有被限流的");
+    }
+
+    /// 每路会话上限的格式：和免费额度的通知开头不同（老版本的控制端把任何通知都当成额度用完）。
+    #[test]
+    fn rate_caps_have_their_own_magic() {
+        assert_eq!(parse_rate_cap(&rate_cap(1500)), Some(1500));
+        assert_eq!(parse_rate_cap(&rate_cap(u32::MAX)), Some(u32::MAX));
+        assert_eq!(parse_rate_cap(b"PDRATE01"), None, "没有值");
+        assert_eq!(parse_rate_cap(&notice(NOTICE_FREE_LIMIT, 1500)), None);
+        assert_eq!(parse_notice(&rate_cap(1500)), None);
+    }
+
+    /// 取走通知里的每路上限：（目的地址, 方向, kbps），按地址排好。别的通知（免费额度用完）不算。
+    fn caps(relay: &mut Relay) -> Vec<(SocketAddr, u8, u32)> {
+        let mut out: Vec<(SocketAddr, u8, u32)> = relay
+            .take_notices()
+            .iter()
+            .filter_map(|(to, packet)| {
+                let (_, side, payload) = unwrap(packet).unwrap();
+                parse_rate_cap(payload).map(|kbps| (*to, side, kbps))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// 按“带宽 ÷ 正在转发的会话数”告诉两端：开始转发才算（两端到齐、只有保活的待命会话不算）；
+    /// 会话数变了重新告诉，没变不重复，定期补发时都再告诉一遍；安静下来的、被免费额度停掉的、
+    /// 作废的会话不再分带宽。
+    #[test]
+    fn the_capacity_is_split_among_forwarding_sessions() {
+        let policy = FreePolicy {
+            window_us: 1_000_000,
+            device_bytes: 100,
+            ip_bytes: 0,
+        };
+        let mut relay = Relay::new(1_000_000, 10)
+            .with_capacity(3_000_000)
+            .with_free_policy(policy);
+        let (a, b, c, d) = (
+            addr("10.0.0.1:1"),
+            addr("10.0.0.2:2"),
+            addr("10.0.0.3:3"),
+            addr("10.0.0.4:4"),
+        );
+        let (one, two) = ([1; 16], [2; 16]);
+        relay.allocate(Time(0), one, ACCOUNT);
+        let free = Ticket {
+            session: two,
+            account: ACCOUNT,
+            vip: false,
+            subject: [5; 8],
+            expires_ms: u64::MAX,
+        };
+        assert!(relay.admit(Time(0), &free));
+        assert_eq!(relay.on_packet(Time(1), a, &wrap(&one, 0, b"x")), None);
+        assert_eq!(relay.per_session_kbps(Time(1)), None, "一端还没到，不算转发");
+        assert!(caps(&mut relay).is_empty());
+        assert_eq!(relay.on_packet(Time(2), b, &wrap(&one, 1, b"x")), Some(a));
+        assert_eq!(relay.forwarding(Time(2)), 1);
+        // 方向写成对端的：转发器只收对端方向的包
+        assert_eq!(caps(&mut relay), vec![(a, 1, 3000), (b, 0, 3000)]);
+        relay.on_packet(Time(3), b, &wrap(&one, 1, b"x"));
+        relay.announce(Time(3), false);
+        assert!(caps(&mut relay).is_empty(), "没变不重复");
+
+        // 第二个会话：两端到齐但只有保活（待命），不分带宽；开始转发了，两个会话都改成一半
+        relay.touch(Time(4), c, &wrap(&two, 0, b"x"));
+        relay.touch(Time(4), d, &wrap(&two, 1, b"x"));
+        relay.announce(Time(4), false);
+        assert_eq!(relay.forwarding(Time(4)), 1);
+        assert!(caps(&mut relay).is_empty());
+        assert_eq!(relay.on_packet(Time(5), c, &wrap(&two, 0, &[0; 40])), Some(d));
+        assert_eq!(
+            caps(&mut relay),
+            vec![(a, 1, 1500), (b, 0, 1500), (c, 1, 1500), (d, 0, 1500)]
+        );
+        relay.announce(Time(5), true);
+        assert_eq!(caps(&mut relay).len(), 4, "定期补发");
+
+        // 第二个会话安静下来（只剩保活）：定时检查时发现，第一个会话回到全部
+        let quiet = Time(5 + FORWARDING_US);
+        relay.on_packet(Time(FORWARDING_US), a, &wrap(&one, 0, b"x"));
+        relay.touch(quiet, c, &wrap(&two, 0, b"x"));
+        assert!(caps(&mut relay).is_empty());
+        relay.announce(quiet, false);
+        assert_eq!(relay.forwarding(quiet), 1);
+        assert_eq!(caps(&mut relay), vec![(a, 1, 3000), (b, 0, 3000)]);
+        // 又开始转发（新的额度窗口）：又是一半。第二个会话的两端手里还是一半，不用重复告诉
+        let again = Time(quiet.0 + 1);
+        assert_eq!(relay.on_packet(again, c, &wrap(&two, 0, &[0; 40])), Some(d));
+        assert_eq!(caps(&mut relay), vec![(a, 1, 1500), (b, 0, 1500)]);
+
+        // 第二个会话（免费通道）用完额度（100 字节）被停掉：不再分带宽，第一个会话回到全部
+        let over = Time(quiet.0 + 2);
+        assert_eq!(relay.on_packet(over, c, &wrap(&two, 0, &[0; 40])), None);
+        assert!(relay.knows(&two));
+        assert_eq!(relay.forwarding(over), 1);
+        assert_eq!(caps(&mut relay), vec![(a, 1, 3000), (b, 0, 3000)]);
+
+        // 作废：没有转发的会话，什么也不告诉
+        let _ = relay.expire(Time(quiet.0 + 10_000_000));
+        relay.announce(Time(quiet.0 + 10_000_000), false);
+        assert_eq!(relay.per_session_kbps(Time(quiet.0 + 10_000_000)), None);
+        assert!(caps(&mut relay).is_empty());
+    }
+
+    /// 不知道带宽时不告诉；带宽太小，每路至少 1 kbps。
+    #[test]
+    fn no_capacity_no_caps_and_at_least_one_kbps() {
+        let (a, b) = (addr("10.0.0.1:1"), addr("10.0.0.2:2"));
+        let mut relay = Relay::new(1_000_000, 10);
+        relay.allocate(Time(0), ID, ACCOUNT);
+        relay.on_packet(Time(1), a, &wrap(&ID, 0, b"x"));
+        assert_eq!(relay.on_packet(Time(1), b, &wrap(&ID, 1, b"x")), Some(a));
+        relay.announce(Time(1), true);
+        assert_eq!(relay.forwarding(Time(1)), 1);
+        assert_eq!(relay.per_session_kbps(Time(1)), None);
+        assert!(relay.take_notices().is_empty());
+        let mut tiny = relay.with_capacity(500);
+        assert_eq!(tiny.per_session_kbps(Time(1)), Some(1));
+        tiny.announce(Time(1), true);
+        assert_eq!(caps(&mut tiny), vec![(a, 1, 1), (b, 0, 1)]);
     }
 }

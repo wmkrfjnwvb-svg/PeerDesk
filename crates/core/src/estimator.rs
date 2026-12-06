@@ -660,6 +660,10 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     fn profile(&self) -> &Profile;
     /// 换一套网络画像。
     fn set_profile(&mut self, profile: Profile);
+    /// 外面告诉的上限（比特每秒）：容量估计封在这里，`None` 取消。用在经过我们中继的会话：中继知道自己出口的带宽，
+    /// 按会话数平分后告诉两端（`crate::relay`）；中继出口是令牌桶式的限速，估计器自己认不出来。
+    /// 取消时估计留在原处，之后按测量照常升降。
+    fn set_ceiling(&mut self, ceiling_bps: Option<u64>);
     /// 取走最近的码率变化说明（诊断日志用：真实会话里码率掉下来、升上去时要知道为什么）。
     fn take_notes(&mut self) -> Vec<String> {
         Vec::new()
@@ -998,11 +1002,15 @@ mod tests {
         fn set_profile(&mut self, profile: Profile) {
             self.0 = profile;
         }
+        // 码率是定值，没有可封的估计
+        fn set_ceiling(&mut self, _ceiling_bps: Option<u64>) {}
     }
 
     #[test]
     fn observation_hooks_default_to_nothing() {
         let mut e = Bare(Profile::STABLE);
+        e.set_ceiling(Some(500_000));
+        assert_eq!(e.rate_bps(), 1_000_000);
         assert!(e.take_measures().is_empty());
         assert!(e.take_notes().is_empty());
         assert_eq!(e.take_frame_bound(), None);

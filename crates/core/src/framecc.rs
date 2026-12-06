@@ -170,6 +170,8 @@ pub struct FrameCc {
     profile: Profile,
     min_bps: u64,
     max_bps: u64,
+    /// 外面告诉的上限（比特每秒，见 [`RateEstimator::set_ceiling`]）。
+    ceiling_bps: Option<u64>,
     /// 可用容量的估计（比特每秒）。
     capacity_bps: u64,
     /// 连着几个容量样本明显低于估计（连着 [`JUMP_AFTER`] 个才直接降到样本，之前照常平滑：单帧的抖动不来回大降）。
@@ -210,6 +212,7 @@ impl FrameCc {
             profile,
             min_bps,
             max_bps,
+            ceiling_bps: None,
             capacity_bps: start_bps.clamp(min_bps, max_bps),
             lows: 0,
             samples: 0,
@@ -264,6 +267,13 @@ impl FrameCc {
         self.capacity_bps
     }
 
+    /// 容量估计的上限：配置的最大值，外面告诉了上限时取小的（不低于最小值）。
+    fn upper_bps(&self) -> u64 {
+        self.ceiling_bps
+            .map_or(self.max_bps, |c| c.min(self.max_bps))
+            .max(self.min_bps)
+    }
+
     /// 一帧测完：按结果调整估计。
     pub fn on_sample(&mut self, sample: Sample) {
         let before = self.capacity_bps;
@@ -299,7 +309,7 @@ impl FrameCc {
                 };
             }
         }
-        self.capacity_bps = self.capacity_bps.clamp(self.min_bps, self.max_bps);
+        self.capacity_bps = self.capacity_bps.clamp(self.min_bps, self.upper_bps());
         if self.capacity_bps != before {
             self.notes.push(format!(
                 "容量 {} → {} kbps：{}",
@@ -522,6 +532,19 @@ impl RateEstimator for FrameCc {
 
     fn profile(&self) -> &Profile {
         &self.profile
+    }
+
+    fn set_ceiling(&mut self, ceiling_bps: Option<u64>) {
+        self.ceiling_bps = ceiling_bps;
+        let before = self.capacity_bps;
+        self.capacity_bps = self.capacity_bps.min(self.upper_bps());
+        if self.capacity_bps != before {
+            self.notes.push(format!(
+                "容量 {} → {} kbps：外面告诉的上限",
+                before / 1000,
+                self.capacity_bps / 1000
+            ));
+        }
     }
 
     fn set_profile(&mut self, profile: Profile) {
@@ -895,6 +918,37 @@ mod tests {
         let mut c = cc();
         frame(&mut c, 1, 1, 0, 0, None);
         assert_eq!(c.capacity_bps(), 2_000_000, "一个包的帧没有跨度，不算");
+    }
+
+    /// 外面告诉的上限（中继告诉每路最多多少）：估计马上封住，下界样本和探测都推不过去，容量样本照常往下；
+    /// 取消后照常往上推；上限低于最小值时按最小值。
+    #[test]
+    fn a_ceiling_caps_the_estimate_until_lifted() {
+        let mut c = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 200_000_000);
+        c.set_ceiling(Some(3_000_000));
+        assert_eq!(c.capacity_bps(), 3_000_000);
+        assert_eq!(
+            c.take_notes(),
+            vec!["容量 20000 → 3000 kbps：外面告诉的上限"]
+        );
+        c.on_sample(Sample::AtLeast(30_000_000 / 8));
+        c.on_sample(Sample::Probed(30_000_000 / 8));
+        assert_eq!(c.capacity_bps(), 3_000_000);
+        c.on_sample(Sample::Capacity(1_000_000 / 8, DECISIVE_STRETCH_US));
+        assert_eq!(c.capacity_bps(), 1_000_000);
+        let _ = c.take_notes();
+        c.set_ceiling(Some(3_000_000));
+        assert_eq!(c.capacity_bps(), 1_000_000, "估计在上限以下：不动");
+        assert!(c.take_notes().is_empty());
+        c.set_ceiling(None);
+        c.on_sample(Sample::AtLeast(30_000_000 / 8));
+        assert_eq!(
+            c.capacity_bps(),
+            1_500_000,
+            "取消之后照常推，一次最多 1.5 倍"
+        );
+        c.set_ceiling(Some(10));
+        assert_eq!(c.capacity_bps(), 100_000, "不低于最小值");
     }
 
     #[test]

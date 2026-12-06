@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use peerdesk_core::paths::{Candidate, Limits, PathKind, NAT_PENALTY_US};
-use peerdesk_core::relay::{parse_notice, unwrap, wrap, SessionId, RELAY_HEADER};
+use peerdesk_core::relay::{parse_notice, parse_rate_cap, unwrap, wrap, SessionId, RELAY_HEADER};
 use peerdesk_core::signal::{
     format_code, observe_packet, PunchInfo, PunchPlan, RelayGrant, SignalMsg,
 };
@@ -247,6 +247,8 @@ pub struct Shim {
     local: SocketAddr,
     task: JoinHandle<()>,
     notice: Arc<std::sync::Mutex<Option<(u8, u32)>>>,
+    /// 中继告诉的每路会话上限（比特每秒，0 是还没听到）。
+    cap: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Shim {
@@ -261,12 +263,32 @@ impl Shim {
         let port = socket.local_addr().map_err(io)?.port();
         let local = SocketAddr::new(local_ip(v6, true), port);
         let notice = Arc::new(std::sync::Mutex::new(None));
-        let task = tokio::spawn(run_shim(socket, grant, endpoint, Arc::clone(&notice)));
+        let cap = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let task = tokio::spawn(run_shim(
+            socket,
+            grant,
+            endpoint,
+            Arc::clone(&notice),
+            Arc::clone(&cap),
+        ));
         Ok(Self {
             local,
             task,
             notice,
+            cap,
         })
+    }
+
+    /// 中继告诉的每路会话上限（比特每秒）：中继按“出口带宽 ÷ 正在转发的会话数”算，会话数变了会重新告诉
+    /// （`peerdesk_core::relay`）。没听到（中继不知道自己的带宽，或者是老版本）时为 `None`。
+    #[must_use]
+    pub fn rate_cap(&self) -> Option<u64> {
+        Some(self.cap.load(std::sync::atomic::Ordering::Relaxed)).filter(|bps| *bps > 0)
+    }
+
+    /// 每路会话上限的句柄（[`Node::watch_relay`] 用）。
+    pub(crate) const fn cap(&self) -> &Arc<std::sync::atomic::AtomicU64> {
+        &self.cap
     }
 
     /// 中继发来的通知（类别、建议多少秒后重试），例如免费额度用完；没有时为 `None`。
@@ -296,6 +318,7 @@ async fn run_shim(
     grant: RelayGrant,
     mut endpoint: Option<SocketAddr>,
     notice: Arc<std::sync::Mutex<Option<(u8, u32)>>>,
+    cap: Arc<std::sync::atomic::AtomicU64>,
 ) {
     // 登记和保活的包里带着票据：中继凭它开通道（只认集群签发的票据）。
     let hello = wrap(&grant.session, grant.side, &grant.ticket);
@@ -312,6 +335,13 @@ async fn run_shim(
                     // 中继来的：只接受本会话、对方方向的包。
                     let Some((session, side, payload)) = unwrap(packet) else { continue };
                     if session != grant.session || side == grant.side || payload.is_empty() {
+                        continue;
+                    }
+                    if let Some(kbps) = parse_rate_cap(payload) {
+                        let bps = u64::from(kbps).saturating_mul(1000);
+                        if cap.swap(bps, std::sync::atomic::Ordering::Relaxed) != bps {
+                            crate::note!(info, "中继告诉：每路会话最多 {kbps} kbps（中继的带宽按正在转发的会话平分）");
+                        }
                         continue;
                     }
                     if let Some(n) = parse_notice(payload) {
@@ -472,7 +502,10 @@ pub async fn answer(node: &Arc<Node>, incoming: &Incoming) -> Result<Option<Shim
                 // 用 IPv4 回环地址把包交给它。
                 endpoint.set_ip(local_ip(endpoint.is_ipv6() && grant.addr.is_ipv6(), true));
             }
-            Some(Shim::start(grant, Some(endpoint)).await?)
+            let shim = Shim::start(grant, Some(endpoint)).await?;
+            // 经这个转发器来的连接能读到中继告诉的每路上限（会话据此封码率估计）
+            node.watch_relay(&shim);
+            Some(shim)
         }
         None => None,
     };
@@ -1171,6 +1204,25 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert_eq!(shim.notice(), Some((1, 300)));
+        // 中继告诉的每路上限：记下（同一个值再来不算变化），不当成额度用完，也不交给端点
+        assert_eq!(shim.rate_cap(), None);
+        for _ in 0..2 {
+            relay
+                .send_to(
+                    &wrap(&[3; 16], 1, &peerdesk_core::relay::rate_cap(1500)),
+                    shim_addr,
+                )
+                .await
+                .unwrap();
+        }
+        for _ in 0..100 {
+            if shim.rate_cap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(shim.rate_cap(), Some(1_500_000));
         assert_eq!(shim.notice(), Some((1, 300)));
         // 端点还没出现：中继来的包没处可交
         relay

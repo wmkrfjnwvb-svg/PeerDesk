@@ -21,6 +21,10 @@ use crate::{Fingerprint, Identity, NetError};
 /// 握手的时间上限。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// 本机的中继转发器：转发器的地址（经它来的连接的对端地址）→ 它听到的每路会话上限（比特每秒，0 是没听到）。
+/// 只留弱引用：转发器丢了（会话结束、被新的请求挤掉）就不算了。见 [`Node::watch_relay`]、[`Link::relay_cap`]。
+type RelayCaps = Arc<Mutex<Vec<(SocketAddr, std::sync::Weak<AtomicU64>)>>>;
+
 /// 在 `socket` 上开一个 QUIC 端点，接受到的连接在后台完成握手后放进 `tx`。
 /// 一个端点和它的兄弟端点共享的东西：接受队列、探测任务登记、最近接受过的对端。
 #[derive(Debug, Clone)]
@@ -28,6 +32,7 @@ struct Shared {
     tx: mpsc::Sender<Result<Link, NetError>>,
     listeners: Listeners,
     recent: Arc<Mutex<Vec<(Fingerprint, Instant)>>>,
+    relays: RelayCaps,
 }
 
 fn endpoint_on(
@@ -57,7 +62,10 @@ fn endpoint_on(
                 let result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
                     Err(_) => Err(NetError::Timeout("握手")),
                     Ok(Err(e)) => Err(NetError::Connect(e.to_string())),
-                    Ok(Ok(conn)) => Link::new(conn),
+                    Ok(Ok(conn)) => Link::new(conn).map(|mut link| {
+                        link.relays = Some(Arc::clone(&shared.relays));
+                        link
+                    }),
                 };
                 if let Ok(link) = &result {
                     note_accepted(&shared.recent, link.peer);
@@ -170,6 +178,8 @@ pub struct Node {
     recent: Arc<Mutex<Vec<(Fingerprint, Instant)>>>,
     /// 端口是不是 IPv6（双栈）的：往 IPv4 地址发包时要换成映射地址。
     v6: bool,
+    /// 本机的中继转发器听到的每路会话上限（见 [`Node::watch_relay`]）。
+    relays: RelayCaps,
     /// 时钟起点（探测包里的时间）。
     epoch: Instant,
 }
@@ -218,10 +228,12 @@ impl Node {
         let (tx, rx) = mpsc::channel(64);
         let listeners = Listeners::default();
         let recent = Arc::new(Mutex::new(Vec::new()));
+        let relays: RelayCaps = Arc::new(Mutex::new(Vec::new()));
         let shared = Shared {
             tx,
             listeners: Arc::clone(&listeners),
             recent: Arc::clone(&recent),
+            relays: Arc::clone(&relays),
         };
         let endpoint = endpoint_on(socket, &server, &client, &shared).map_err(bind_err)?;
         let live = register_live(identity.fingerprint(), &endpoint);
@@ -238,6 +250,7 @@ impl Node {
             listeners,
             recent,
             v6,
+            relays,
             epoch: Instant::now(),
         })
     }
@@ -261,6 +274,7 @@ impl Node {
             tx,
             listeners: Arc::clone(&self.listeners),
             recent: Arc::clone(&self.recent),
+            relays: Arc::clone(&self.relays),
         };
         let endpoint =
             endpoint_on(socket, &self.server_config, &self.client_config, &shared).map_err(io)?;
@@ -328,6 +342,14 @@ impl Node {
     #[must_use]
     pub fn at_us(&self, at: Instant) -> u64 {
         u64::try_from(at.saturating_duration_since(self.epoch).as_micros()).unwrap_or(u64::MAX)
+    }
+
+    /// 盯着本机的一个中继转发器：经它接受到的连接（对端地址是转发器的地址）从 [`Link::relay_cap`] 读到
+    /// 中继告诉的每路会话上限。被控端接上中继时调用（[`crate::rendezvous::answer`]）。
+    pub fn watch_relay(&self, shim: &crate::rendezvous::Shim) {
+        let mut relays = self.relays.lock().unwrap_or_else(PoisonError::into_inner);
+        relays.retain(|(_, cap)| cap.strong_count() > 0);
+        relays.push((canonical(shim.local_addr()), Arc::downgrade(shim.cap())));
     }
 
     /// 最近 `within` 内是否接受过 `peer` 的连接。
@@ -478,6 +500,8 @@ pub struct Link {
     /// 会话协商出的能力（握手完成后由会话设置；没握手过的连接是 0，即老版本的格式）。
     /// 文件传输的流不带能力，靠它知道对端支不支持新格式。
     peer_caps: AtomicU32,
+    /// 接受这条连接的端点的中继转发器表（见 [`Link::relay_cap`]）；主动连出去的连接没有。
+    relays: Option<RelayCaps>,
 }
 
 /// 一条连接的 QUIC 层统计（累计值），诊断日志用：把“网络丢的”和“我们自己这一层丢的”分开。
@@ -528,6 +552,7 @@ impl Link {
             app_too_large: AtomicU64::new(0),
             app_read: AtomicU64::new(0),
             peer_caps: AtomicU32::new(0),
+            relays: None,
         })
     }
 
@@ -552,6 +577,21 @@ impl Link {
     #[must_use]
     pub fn remote_addr(&self) -> SocketAddr {
         canonical(self.conn.remote_address())
+    }
+
+    /// 这条连接现在经过我们的中继时，中继告诉的每路会话上限（比特每秒）；直连、局域网、还没听到时为 `None`。
+    /// 按对端地址认：经中继时对端地址是本机转发器的地址；连接换到直连后对端地址变了，自然就是 `None`。
+    #[must_use]
+    pub fn relay_cap(&self) -> Option<u64> {
+        let relays = self.relays.as_ref()?;
+        let remote = self.remote_addr();
+        let relays = relays.lock().unwrap_or_else(PoisonError::into_inner);
+        relays
+            .iter()
+            .filter(|(addr, _)| *addr == remote)
+            .find_map(|(_, cap)| cap.upgrade())
+            .map(|cap| cap.load(Ordering::Relaxed))
+            .filter(|bps| *bps > 0)
     }
 
     /// 通道绑定：由这条连接的 TLS 密钥导出的一段字节，两端相同，别的连接无法得到。

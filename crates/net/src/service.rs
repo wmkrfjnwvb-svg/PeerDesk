@@ -54,8 +54,11 @@ pub struct RelayOptions {
     pub key: Vec<u8>,
     /// 免费通道的额度。
     pub free: FreePolicy,
-    /// 记账间隔。
+    /// 记账间隔。每次记账时也把每路会话上限再告诉一遍（通知走 UDP，会丢）。
     pub bill_every: Duration,
+    /// 中继出口的带宽（比特每秒），0 表示不知道。知道时按“带宽 ÷ 正在转发的会话数”告诉每个会话的两端
+    /// 每路最多能用多少（`peerdesk_core::relay`）。
+    pub capacity_bps: u64,
 }
 
 impl RelayOptions {
@@ -72,6 +75,7 @@ impl RelayOptions {
             key,
             free: FreePolicy::UNLIMITED,
             bill_every: BILL_EVERY,
+            capacity_bps: 0,
         }
     }
 }
@@ -145,7 +149,9 @@ impl RelayService {
         let socket = UdpSocket::bind(bind).await.map_err(io)?;
         let addr = advertise.unwrap_or(socket.local_addr().map_err(io)?);
         let relay = Arc::new(Mutex::new(
-            Relay::new(RELAY_IDLE_US, RELAY_MAX_SESSIONS).with_free_policy(options.free),
+            Relay::new(RELAY_IDLE_US, RELAY_MAX_SESSIONS)
+                .with_free_policy(options.free)
+                .with_capacity(options.capacity_bps),
         ));
         let records = Arc::new(Mutex::new(Vec::new()));
         let started = Instant::now();
@@ -164,12 +170,28 @@ impl RelayService {
             loop {
                 tokio::select! {
                     _ = sweep.tick() => {
-                        let ended = lock(&relay2).expire(now());
+                        let (ended, notices) = {
+                            let mut relay = lock(&relay2);
+                            let ended = relay.expire(now());
+                            // 会话作废了、安静下来了（没有包来报信，只能定时看）：剩下的每路能多用一些
+                            relay.announce(now(), false);
+                            (ended, relay.take_notices())
+                        };
                         lock(&records2).extend(ended);
+                        for (to, notice) in notices {
+                            let _ = socket.send_to(&notice, to).await;
+                        }
                     }
                     _ = bill.tick() => {
-                        let deltas = lock(&relay2).bill();
+                        let (deltas, notices) = {
+                            let mut relay = lock(&relay2);
+                            relay.announce(now(), true);
+                            (relay.bill(), relay.take_notices())
+                        };
                         lock(&records2).extend(deltas);
+                        for (to, notice) in notices {
+                            let _ = socket.send_to(&notice, to).await;
+                        }
                     }
                     received = socket.recv_from(&mut buf) => {
                         let Ok((len, from)) = received else { continue };
@@ -180,7 +202,9 @@ impl RelayService {
                         }
                         let (to, notices) = {
                             let mut relay = lock(&relay2);
-                            (handle(&mut relay, &key, now(), from, packet), relay.take_notices())
+                            // 有会话开始转发、被停掉时，中继顺带算好新的每路上限（通知）
+                            let to = handle(&mut relay, &key, now(), from, packet);
+                            (to, relay.take_notices())
                         };
                         if let Some(to) = to {
                             let _ = socket.send_to(packet, to).await;

@@ -26,11 +26,15 @@ pub enum Action {
     /// 小动静：鼠标指针每帧移一点（光标、悬停效果、时钟这类），每帧只变一小块。
     /// 真实桌面很少完全静止：2026-11-26 用户日志里轻操作时每秒 22–28 帧、每帧 0–3 KB，发送端远用不满码率。
     Pointer,
+    /// 来回切窗口：从别的操作进入这个操作的第一帧，把弹出的窗口切到最前面，或者把它收起（露出底下的窗口），之后不动。
+    /// 和 [`Action::Switching`] 的区别：`Switching` 只有整场第一次有变化（弹窗出来以后再切也不变，老场景都按这个量的，
+    /// 不改它）；一场里要切好几次窗口（点另一个窗口、切应用）用这个。连着两段 `Toggle` 算一次。
+    Toggle,
 }
 
 impl Action {
     /// 全部操作，（名字，值），世界文件读写用。
-    pub const ALL: [(&'static str, Action); 7] = [
+    pub const ALL: [(&'static str, Action); 8] = [
         ("idle", Action::Idle),
         ("typing", Action::Typing),
         ("scrolling", Action::Scrolling),
@@ -38,6 +42,7 @@ impl Action {
         ("switching", Action::Switching),
         ("video", Action::Video),
         ("pointer", Action::Pointer),
+        ("toggle", Action::Toggle),
     ];
 
     /// 名字，用于报告。
@@ -51,6 +56,7 @@ impl Action {
             Action::Switching => "switching",
             Action::Video => "video",
             Action::Pointer => "pointer",
+            Action::Toggle => "toggle",
         }
     }
 }
@@ -255,6 +261,10 @@ pub struct RealisticDesktop {
     screen: Screen,
     /// 最近一步画了哪里、搬了哪里（相对上一步的画面）。
     last: Changes,
+    /// 上一步的操作（[`Action::Toggle`] 按“从别的操作进来”切一次）。
+    prev: Option<Action>,
+    /// 每个逻辑像素画成几乘几个物理像素（1 是普通屏，2 是 Retina）。`w`、`h` 和窗口、字、指针都是逻辑像素。
+    scale: u32,
 }
 
 /// 鼠标指针的外框：宽 12、高 19（和 [`draw_pointer`] 画的一致）。
@@ -340,7 +350,24 @@ const POPUP: usize = 3;
 impl RealisticDesktop {
     /// 创建。
     pub fn new(width: u16, height: u16, seed: u64) -> Result<Self, Error> {
-        let (w, h) = (u32::from(width), u32::from(height));
+        Self::with_scale(width, height, seed, 1)
+    }
+
+    /// 高分屏（HiDPI、Retina）的桌面：按 `width / scale × height / scale` 的逻辑尺寸排版（窗口、字、指针都是逻辑像素），
+    /// 每个逻辑像素画成 `scale × scale` 个物理像素，画面是 `width × height`。
+    ///
+    /// 为什么要有：2880×1800 的 Mac 是 2 倍屏，系统按 1440×900 排版，一行字约 28 个物理像素高。按普通屏的排版直接画
+    /// 2880×1800（一行 14 个像素），同样面积里的字是真实 Retina 屏的 4 倍，编出来的帧会被高估。
+    /// 近似：一个逻辑像素整块放大（真实 Retina 的字按物理像素抗锯齿，边缘比整块放大的细一些）。
+    ///
+    /// # Errors
+    /// `scale` 为 0、画面尺寸不是 `scale` 的整数倍，或者逻辑尺寸小于 320×240。
+    pub fn with_scale(width: u16, height: u16, seed: u64, scale: u16) -> Result<Self, Error> {
+        let k = u32::from(scale);
+        if k == 0 || u32::from(width) % k != 0 || u32::from(height) % k != 0 {
+            return Err(Error::InvalidArgument("画面尺寸要是放大倍数的整数倍"));
+        }
+        let (w, h) = (u32::from(width) / k, u32::from(height) / k);
         if w < 320 || h < 240 {
             return Err(Error::InvalidArgument("画面至少 320×240"));
         }
@@ -434,6 +461,8 @@ impl RealisticDesktop {
             rng,
             screen: Screen::new(width, height, 0),
             last: Changes::empty((width, height)),
+            prev: None,
+            scale: k,
         };
         desk.render_video();
         desk.compose()?;
@@ -456,8 +485,12 @@ impl RealisticDesktop {
         &self.last
     }
 
+    /// 逻辑尺寸（排版、算区域用；普通屏就是画面尺寸）。
     fn size(&self) -> (u16, u16) {
-        (self.screen.width(), self.screen.height())
+        (
+            u16::try_from(self.w).unwrap_or(u16::MAX),
+            u16::try_from(self.h).unwrap_or(u16::MAX),
+        )
     }
 
     /// 窗口下标比 `below` 大的（在它上面的）、看得见的窗口：它们会整块盖住 `below` 那个窗口的一部分。
@@ -543,7 +576,11 @@ impl RealisticDesktop {
         if let Some((px, py)) = self.pointer {
             draw_pointer(&mut out, self.w, px, py);
         }
-        let (w, h) = (u16::try_from(self.w), u16::try_from(self.h));
+        let k = self.scale;
+        if k > 1 {
+            out = enlarge(&out, self.w, k);
+        }
+        let (w, h) = (u16::try_from(self.w * k), u16::try_from(self.h * k));
         if let (Ok(w), Ok(h)) = (w, h) {
             self.screen = Screen::from_pixels(w, h, out)?;
         }
@@ -653,6 +690,16 @@ impl RealisticDesktop {
                 ));
                 true
             }
+            Action::Toggle => match self.windows.get_mut(POPUP) {
+                // 从别的操作进来的第一帧：弹窗出来或收起；之后不动
+                Some(popup) if self.prev != Some(Action::Toggle) => {
+                    popup.visible = !popup.visible;
+                    ch.dirty
+                        .extend(Rect::clip(popup.x, popup.y, popup.w, popup.h, size));
+                    true
+                }
+                Some(_) | None => false,
+            },
             Action::Pointer => {
                 // 在屏幕中间一块区域里来回移动
                 let old = self.pointer;
@@ -679,8 +726,56 @@ impl RealisticDesktop {
         if changed {
             self.compose()?;
         }
-        self.last = ch;
+        self.prev = Some(action);
+        self.last = scale_changes(&ch, self.scale);
         Ok(changed)
+    }
+}
+
+/// 一行一行把逻辑像素放大成 `k × k` 的物理像素（`w` 是逻辑宽度）。
+fn enlarge(logical: &[u32], w: u32, k: u32) -> Vec<u32> {
+    let (w, k) = (
+        usize::try_from(w).unwrap_or(0),
+        usize::try_from(k).unwrap_or(1),
+    );
+    let mut out = Vec::with_capacity(logical.len() * k * k);
+    for row in logical.chunks(w.max(1)) {
+        let start = out.len();
+        for p in row {
+            out.extend(std::iter::repeat_n(*p, k));
+        }
+        let end = out.len();
+        for _ in 1..k {
+            out.extend_from_within(start..end);
+        }
+    }
+    out
+}
+
+/// 逻辑像素的区域换成物理像素（乘以 `k`）；`k` 是 1 时原样。
+fn scale_changes(ch: &Changes, k: u32) -> Changes {
+    let k16 = u16::try_from(k).unwrap_or(1);
+    if k16 <= 1 {
+        return ch.clone();
+    }
+    let up = |v: u16| v.saturating_mul(k16);
+    let rect = |r: &Rect| Rect {
+        x: up(r.x),
+        y: up(r.y),
+        w: up(r.w),
+        h: up(r.h),
+    };
+    Changes {
+        size: (up(ch.size.0), up(ch.size.1)),
+        dirty: ch.dirty.iter().map(rect).collect(),
+        moves: ch
+            .moves
+            .iter()
+            .map(|m| Move {
+                from: (up(m.from.0), up(m.from.1)),
+                to: rect(&m.to),
+            })
+            .collect(),
     }
 }
 
@@ -710,6 +805,7 @@ mod tests {
             Action::Switching,
             Action::Video,
             Action::Pointer,
+            Action::Toggle,
         ] {
             assert!(!action.name().is_empty());
             let before = d.screen().clone();
@@ -723,13 +819,16 @@ mod tests {
             match action {
                 Action::Idle => assert!(changed == 0 && !differs),
                 Action::Typing => assert!(changed == 2 && differs, "每 3 帧一个字"),
-                Action::Switching => assert!(changed == 1 && differs, "只在第一帧突变"),
+                Action::Switching | Action::Toggle => {
+                    assert!(changed == 1 && differs, "只在第一帧突变");
+                }
                 Action::Scrolling | Action::Dragging | Action::Video | Action::Pointer => {
                     assert!(changed == 6 && differs);
                 }
             }
         }
-        // 再切换一次：已经在最前面了，不变
+        // 弹窗被最后的开合收起了：再切换会把它放回最前面；已经在最前面时不变
+        assert!(d.step(Action::Switching).unwrap());
         assert!(!d.step(Action::Switching).unwrap());
         // 来回拖：方向会反过来
         for _ in 0..200 {
@@ -860,6 +959,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 来回切窗口：每次从别的操作进来切一次（出来、收起交替），连着的不再切；区域盖得住每个变了的像素。
+    #[test]
+    fn toggle_flips_the_popup_once_per_entry() {
+        let mut d = RealisticDesktop::new(320, 240, 4).unwrap();
+        let log = walk(
+            &mut d,
+            &[
+                (Action::Toggle, 3),
+                (Action::Idle, 1),
+                (Action::Toggle, 2),
+                (Action::Typing, 3),
+                (Action::Toggle, 1),
+            ],
+        );
+        let flips: Vec<bool> = log
+            .iter()
+            .filter(|(a, _, _)| *a == Action::Toggle)
+            .map(|(_, _, c)| *c > 0)
+            .collect();
+        assert_eq!(flips, [true, false, false, true, false, true]);
+        // 收起之后和最开始一样
+        let fresh = RealisticDesktop::new(320, 240, 4).unwrap();
+        let mut e = RealisticDesktop::new(320, 240, 4).unwrap();
+        e.step(Action::Toggle).unwrap();
+        e.step(Action::Idle).unwrap();
+        e.step(Action::Toggle).unwrap();
+        assert_eq!(e.screen(), fresh.screen());
+    }
+
+    /// 高分屏：画面是逻辑排版的整块放大，区域换成物理像素后照样盖得住每个变了的像素；倍数和尺寸不合法时报错。
+    #[test]
+    fn hidpi_enlarges_logical_pixels_and_scales_the_regions() {
+        let plain = RealisticDesktop::new(320, 240, 5).unwrap();
+        let mut d = RealisticDesktop::with_scale(640, 480, 5, 2).unwrap();
+        assert_eq!((d.screen().width(), d.screen().height()), (640, 480));
+        let (p, q) = (plain.screen().pixels(), d.screen().pixels());
+        for (y, x) in [(0usize, 0usize), (17, 33), (239, 319), (100, 200)] {
+            let v = p[y * 320 + x];
+            for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                assert_eq!(q[(2 * y + dy) * 640 + 2 * x + dx], v, "({x}, {y})");
+            }
+        }
+        let script = [
+            (Action::Typing, 6),
+            (Action::Scrolling, 5),
+            (Action::Dragging, 5),
+            (Action::Pointer, 5),
+            (Action::Toggle, 1),
+            (Action::Video, 1),
+        ];
+        let log = walk(&mut d, &script);
+        assert!(log.iter().filter(|(_, _, c)| *c > 0).count() > 15);
+        assert!(RealisticDesktop::with_scale(641, 480, 1, 2).is_err());
+        assert!(RealisticDesktop::with_scale(640, 480, 1, 0).is_err());
+        assert!(
+            RealisticDesktop::with_scale(640, 470, 1, 2).is_err(),
+            "逻辑 320×235 太小"
+        );
+        assert_eq!(enlarge(&[1, 2, 3, 4], 2, 1), vec![1, 2, 3, 4]);
     }
 
     /// 滚动绕过文档末尾回到开头：内容按文档高度取余，移动区域照样是真的拷贝。

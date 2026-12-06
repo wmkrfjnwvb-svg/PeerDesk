@@ -14,15 +14,17 @@ pub mod encode_time;
 pub mod flow;
 pub mod gate_stats;
 pub mod homes;
+pub mod mobile;
 pub mod nettype;
 pub mod pdsr_join;
 pub mod population;
 pub mod report;
 pub mod rfc8867;
 mod session;
-pub use session::{run_multi, MultiScenario, Packet, PairSpec};
+pub use session::{run_multi, run_multi_recorded, MultiScenario, Packet, PairSpec};
 pub mod timeline;
 pub mod traces;
+pub mod vt_like;
 pub mod world;
 
 use peerdesk_core::adaptive::Profile;
@@ -312,7 +314,10 @@ impl CodecKind {
                 Box::new(
                     H264Encoder::with_max_bps(fps, max_bps)
                         .with_policy(policy)
-                        .with_hardware(software_only),
+                        .with_hardware(match s.hw {
+                            HwModel::None => software_only,
+                            HwModel::VtLike => vt_like::open,
+                        }),
                 ),
                 Box::new(H264Decoder::new()?),
             ),
@@ -407,6 +412,24 @@ pub struct Scenario {
     pub byte_noise: ByteNoise,
     /// 编码耗时（帧出发时刻）模型，默认按 0 算（见 [`encode_time`]）。
     pub encode_time: encode_time::EncodeTime,
+    /// 控制端报告的画面区域（像素）的时间表：（会话开始后多少微秒，宽高），按时间排好。到了时刻交给发送端
+    /// （`MediaSender::set_view`，和产品的被控端每一轮做的一样）。手机双指缩放时，控制端在手势停稳后报告新的区域。
+    /// 默认空（不限，和以前的场景一样）。
+    pub views: Vec<(u64, (u16, u16))>,
+    /// 被控端屏幕的放大倍数（Retina 是 2，见 `RealisticDesktop::with_scale`）。默认 1（普通屏，和以前的场景一样）。
+    pub hidpi: u16,
+    /// 硬件编码器的模型：默认不用（仿真只用软件编码）；[`HwModel::VtLike`] 用仿 VideoToolbox 的编码器（[`vt_like`]）。
+    pub hw: HwModel,
+}
+
+/// 仿真里的硬件编码器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HwModel {
+    /// 不用硬件编码（默认，和以前的场景一样）。
+    #[default]
+    None,
+    /// 仿 VideoToolbox（见 [`vt_like`]）。
+    VtLike,
 }
 
 impl Scenario {
@@ -450,6 +473,9 @@ impl Scenario {
             byte_model: ByteModelKind::Default,
             byte_noise: ByteNoise::Default,
             encode_time: encode_time::EncodeTime::Zero,
+            views: Vec::new(),
+            hidpi: 1,
+            hw: HwModel::None,
         }
     }
 }
@@ -737,6 +763,50 @@ pub struct Outcome {
     /// 每次画面变化到显示出来等了多久（微秒，按显示的先后；第一幅画面不算）。A3 的“卡顿”和“画面延迟”从它算
     /// （`docs/research/Q-redesign/a3-plan.md` 第 15 节）。**不进指纹**。
     pub waits_us: Vec<u64>,
+    /// 逐帧记录：发送端编出的每一帧（下标是帧号减一）。**不进指纹**，量尺查卡顿原因用。
+    pub frame_log: Vec<FrameRecord>,
+    /// 和 [`Self::waits_us`] 一一对应的明细：什么时候开始等、等了多久、当时在做什么、哪一帧结束了等待。**不进指纹**。
+    pub wait_log: Vec<WaitRecord>,
+}
+
+/// 一帧的记录（[`Outcome::frame_log`]）。时间都是这一对的本地时钟（微秒）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameRecord {
+    /// 编这一帧的时刻。
+    pub at_us: u64,
+    /// 编出来的画面字节（发送端计数的增量，不含纠错和数据报头）。
+    pub bytes: u64,
+    /// 是关键帧。
+    pub key: bool,
+    /// 关键帧的原因（编码器给的，见 `EncodeTiming::key_reason`）；不是关键帧、编码器不说时为空。
+    pub key_reason: &'static str,
+    /// 这一帧的 QP（编码器给的）。
+    pub qp: Option<u8>,
+    /// 编出来的尺寸。
+    pub size: (u16, u16),
+    /// 这一帧的字节预算。
+    pub budget: u32,
+    /// 编这一帧时的码率（比特每秒）。
+    pub rate_bps: u64,
+    /// 画面变了（不是补清晰、按新尺寸重编这类画面没变的帧）。
+    pub changed: bool,
+    /// 控制端从收到这一帧的第一个包到收齐用了多久；没收齐为 `None`。
+    pub assembly_us: Option<u64>,
+    /// 控制端显示这一帧的时刻；没显示（作废、跳过、等关键帧）为 `None`。
+    pub shown_us: Option<u64>,
+}
+
+/// 一次等待的明细（[`Outcome::wait_log`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitRecord {
+    /// 画面在这个时刻变了（本地时钟，微秒）。
+    pub since_us: u64,
+    /// 等了多久才显示出包含这次变化的画面（微秒）。
+    pub wait_us: u64,
+    /// 开始等的时候在做什么。
+    pub action: Action,
+    /// 结束等待的那一帧（帧号）。
+    pub frame_id: u32,
 }
 
 /// 两秒一个窗口（对账时比每个窗口发了多少字节，见 `a1-plan.md` 第 4 节）。

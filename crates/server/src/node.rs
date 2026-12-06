@@ -499,6 +499,8 @@ impl Node {
             key: billing_key.clone(),
             free: cfg.free_policy(),
             bill_every,
+            // 知道出口带宽时，按会话数平分后告诉两端每路上限（发送端把码率估计封在这里）
+            capacity_bps: cfg.relay_capacity_mbps.saturating_mul(1_000_000),
         };
         let directory = ClusterDirectory {
             cluster: Arc::clone(&cluster),

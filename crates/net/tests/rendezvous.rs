@@ -6,12 +6,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use peerdesk_core::crypto::Policy;
+use peerdesk_core::input::InputEvent;
 use peerdesk_core::paths::{Candidate, PathKind};
-use peerdesk_core::proto::Channel;
+use peerdesk_core::proto::{Caps, Channel};
+use peerdesk_core::session::SessionConfig;
+use peerdesk_net::controller::{self, ControllerOptions, ControllerReport};
+use peerdesk_net::demo::{CountSink, DemoDesktop};
+use peerdesk_net::host::{self, HostOptions, HostReport, InputSink};
 use peerdesk_core::signal::{Nat, PunchInfo, SignalMsg};
 use peerdesk_net::reason::Reason;
-use peerdesk_net::rendezvous::{answer, dial, register, Dialed, Lookup, Path, PathPolicy, Server};
-use peerdesk_net::service::{RelayService, SignalService};
+use peerdesk_net::rendezvous::{
+    answer, dial, register, Dialed, Lookup, Path, PathPolicy, Server, Shim,
+};
+use peerdesk_net::service::{RelayOptions, RelayService, SignalService};
 use peerdesk_net::stream::{read_kind, read_signal, write_kind, write_signal, StreamKind};
 use peerdesk_net::{Identity, Link, NetError, Node};
 
@@ -27,6 +34,8 @@ struct World {
     host_id: Identity,
     ctrl: Node,
     ctrl_id: Identity,
+    /// 被控端为每个连接请求接上的中继转发器。
+    host_shims: Arc<std::sync::Mutex<Vec<Shim>>>,
 }
 
 async fn world(with_relay: bool) -> World {
@@ -35,15 +44,25 @@ async fn world(with_relay: bool) -> World {
 
 /// `server_bind` 是服务器、中继和控制端绑定的地址，`host_bind` 是被控端绑定的地址。
 async fn world_on(with_relay: bool, server_bind: SocketAddr, host_bind: SocketAddr) -> World {
+    world_with(with_relay.then(RelayOptions::local), server_bind, host_bind).await
+}
+
+/// 同 [`world_on`]，指定中继的选项（`None` 表示没有中继）。
+async fn world_with(
+    relay: Option<RelayOptions>,
+    server_bind: SocketAddr,
+    host_bind: SocketAddr,
+) -> World {
     let policy = Policy::recommended();
     let server_id = Identity::generate().unwrap();
     let server_node = Arc::new(Node::bind(server_bind, &server_id, &policy).unwrap());
-    let relay = if with_relay {
-        Some(Arc::new(
-            RelayService::start(server_bind, None).await.unwrap(),
-        ))
-    } else {
-        None
+    let relay = match relay {
+        Some(options) => Some(Arc::new(
+            RelayService::start_with(server_bind, None, options)
+                .await
+                .unwrap(),
+        )),
+        None => None,
     };
     let server = Server {
         addr: server_node.local_addr().unwrap(),
@@ -59,6 +78,7 @@ async fn world_on(with_relay: bool, server_bind: SocketAddr, host_bind: SocketAd
         ctrl: Node::bind(server_bind, &ctrl_id, &policy).unwrap(),
         host_id,
         ctrl_id,
+        host_shims: Arc::default(),
     }
 }
 
@@ -66,6 +86,7 @@ async fn world_on(with_relay: bool, server_bind: SocketAddr, host_bind: SocketAd
 fn spawn_host(w: &World) -> tokio::sync::mpsc::Receiver<Link> {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     let (node, server) = (Arc::clone(&w.host), w.server);
+    let shims = Arc::clone(&w.host_shims);
     tokio::spawn(async move {
         let mut registration = register(&node, &server).await.unwrap();
         assert_eq!(
@@ -73,11 +94,11 @@ fn spawn_host(w: &World) -> tokio::sync::mpsc::Receiver<Link> {
             node.local_addr().unwrap().port(),
             "回环上没有 NAT，服务器看到的端口就是本机端口"
         );
-        let mut shims = Vec::new();
         loop {
             tokio::select! {
                 Some(incoming) = registration.incoming.recv() => {
-                    shims.push(answer(&node, &incoming).await.unwrap());
+                    let shim = answer(&node, &incoming).await.unwrap();
+                    shims.lock().unwrap().extend(shim);
                 }
                 Some(link) = node.accept() => {
                     if tx.send(link.unwrap()).await.is_err() { break; }
@@ -333,6 +354,144 @@ async fn relay_works_with_a_wildcard_ipv4_host() {
     .unwrap();
     let host_link = accepted.recv().await.unwrap();
     echo(&dialed, &host_link).await;
+}
+
+/// 中继出口带宽（每路上限测试用）：比起步码率低得多。
+const RELAY_CAPACITY_BPS: u64 = 600_000;
+
+fn capped_relay() -> RelayOptions {
+    RelayOptions {
+        capacity_bps: RELAY_CAPACITY_BPS,
+        ..RelayOptions::local()
+    }
+}
+
+/// 等到 `ready` 成立（最多 3 秒）。
+async fn wait_for(what: &str, ready: impl Fn() -> bool) {
+    for _ in 0..300 {
+        if ready() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("等不到：{what}");
+}
+
+struct NoInput;
+impl InputSink for NoInput {
+    fn inject(&mut self, _: &InputEvent) {}
+}
+
+/// 在这对连接上跑 2 秒会话（块编码，起步码率远高于中继的每路上限），交回被控端和控制端的结果。
+async fn run_session(w: &World, host_link: Link, ctrl_link: Link) -> (HostReport, ControllerReport) {
+    let policy = Policy::recommended();
+    let session = |id: &Identity| SessionConfig {
+        device_id: id.device_id(),
+        region: "test".into(),
+        caps: Caps(0).with(Caps::TRANSPORT_CC),
+        policy: policy.clone(),
+        auth: peerdesk_core::auth::Auth::Open,
+        binding: Vec::new(),
+    };
+    let dir = std::env::temp_dir().join(format!("peerdesk-relay-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut opts = HostOptions::new(session(&w.host_id), 30, dir);
+    opts.start_bps = 3_000_000;
+    opts.max_bps = 10_000_000;
+    let host_task = tokio::spawn(host::serve(
+        host_link,
+        opts,
+        Box::new(DemoDesktop::new(640, 360, 1)),
+        Box::new(NoInput),
+    ));
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let report = controller::run(
+        ctrl_link,
+        ControllerOptions {
+            decoder: None,
+            record: None,
+            session: session(&w.ctrl_id),
+            deadline_us: host::FRAME_DEADLINE_US,
+            duration: Some(Duration::from_secs(2)),
+            clipboard: None,
+            on_established: None,
+            on_link: None,
+            view: None,
+            on_quality: None,
+            audio: None,
+        },
+        Box::new(CountSink::new()),
+        rx,
+        None,
+    )
+    .await
+    .unwrap();
+    (host_task.await.unwrap().unwrap(), report)
+}
+
+/// 中继知道自己的出口带宽：按正在转发的会话数平分，告诉两端；被控端把码率估计封在这里。
+/// 全部是真实的中继、转发器和会话（`docs/research/V2-mobile-relay.md` 7.2）。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_caps_each_session_and_the_host_keeps_under_it() {
+    let w = world_with(Some(capped_relay()), any(), any()).await;
+    let mut accepted = spawn_host(&w);
+    wait_online(&w).await;
+    let dialed = dial(
+        &w.ctrl,
+        &w.server,
+        &Lookup::Device(w.host_id.fingerprint()),
+        PathPolicy::RelayOnly,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dialed.path, Path::Relay);
+    let host_link = accepted.recv().await.unwrap();
+    let shim = dialed.shim.as_ref().unwrap();
+    wait_for("两端都听到中继的每路上限", || {
+        shim.rate_cap() == Some(RELAY_CAPACITY_BPS)
+            && host_link.relay_cap() == Some(RELAY_CAPACITY_BPS)
+    })
+    .await;
+    assert_eq!(shim.notice(), None, "每路上限不是免费额度用完");
+    assert_eq!(dialed.link.relay_cap(), None, "控制端不发画面，不查上限");
+    let (host, ctrl) = run_session(&w, host_link, dialed.link).await;
+    assert!(ctrl.frames_delivered > 0, "{ctrl:?}");
+    assert!(
+        host.final_rate_bps <= RELAY_CAPACITY_BPS,
+        "起步 3 Mbps，封在中继告诉的 {RELAY_CAPACITY_BPS}：{host:?}"
+    );
+}
+
+/// 直连不受中继的每路上限影响：被控端的转发器听到了上限（测速时中继转发过探测包），
+/// 但连接不经过它，码率照常。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_session_ignores_the_relay_cap() {
+    let w = world_with(Some(capped_relay()), any(), any()).await;
+    let mut accepted = spawn_host(&w);
+    wait_online(&w).await;
+    let dialed = dial(
+        &w.ctrl,
+        &w.server,
+        &Lookup::Device(w.host_id.fingerprint()),
+        PathPolicy::Auto,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dialed.path, Path::Direct);
+    let host_link = accepted.recv().await.unwrap();
+    let shims = Arc::clone(&w.host_shims);
+    wait_for("被控端的转发器听到中继的每路上限", || {
+        shims
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.rate_cap() == Some(RELAY_CAPACITY_BPS))
+    })
+    .await;
+    assert_eq!(host_link.relay_cap(), None);
+    let (host, ctrl) = run_session(&w, host_link, dialed.link).await;
+    assert!(ctrl.frames_delivered > 0, "{ctrl:?}");
+    assert!(host.final_rate_bps > RELAY_CAPACITY_BPS, "{host:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

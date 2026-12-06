@@ -30,7 +30,9 @@ use crate::transport::{
     fragment, parity_for, rs_parity_for, Fec, Reassembler, VideoPacket, PROGRESS, RS_PARITY_PREFIX,
     WHOLE_FRAME,
 };
-use crate::video::{Codec, EncodedFrame, FrameHeader, Pace, VideoDecoder, VideoEncoder};
+use crate::video::{
+    Codec, EncodeTiming, EncodedFrame, FrameHeader, Pace, VideoDecoder, VideoEncoder,
+};
 use crate::wire::{Reader, Writer};
 
 pub use crate::desktop_sim::FLAG_PARITY;
@@ -552,6 +554,8 @@ pub struct MediaSender {
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
     refine: bool,
     rate: Box<dyn RateEstimator>,
+    /// 外面告诉的上限（比特每秒，见 [`Self::set_ceiling`]）。
+    ceiling_bps: Option<u64>,
     /// 已发出、还没有定论的帧：(帧号, 发出时间, 线上字节数)。
     unacked: VecDeque<(u32, Time, u64)>,
     last_frame: u32,
@@ -644,6 +648,7 @@ impl MediaSender {
             rate: cfg
                 .estimator
                 .build(cfg.profile, cfg.start_bps, cfg.min_bps, cfg.max_bps),
+            ceiling_bps: None,
             cfg,
             encoder: None,
             codec,
@@ -822,7 +827,7 @@ impl MediaSender {
                     .rate
                     .rate_bps()
                     .saturating_mul(IDLE_PROBE_SCALE)
-                    .clamp(self.cfg.min_bps, self.cfg.max_bps),
+                    .clamp(self.cfg.min_bps, self.max_bps()),
                 packets: IDLE_PROBE_PACKETS,
             });
             self.probing = Some(id);
@@ -898,7 +903,7 @@ impl MediaSender {
             .rate
             .rate_bps()
             .saturating_mul(START_PROBE_FIRST_SCALE)
-            .clamp(self.cfg.min_bps, self.cfg.max_bps);
+            .clamp(self.cfg.min_bps, self.max_bps());
         self.start_cluster(now, target);
     }
 
@@ -986,11 +991,11 @@ impl MediaSender {
         };
         let further = p.round_bps.saturating_mul(1000)
             >= p.target_bps.saturating_mul(START_PROBE_FURTHER_PERMILLE);
-        if further && p.target_bps < self.cfg.max_bps {
+        if further && p.target_bps < self.max_bps() {
             let next = p
                 .round_bps
                 .saturating_mul(START_PROBE_STEP)
-                .min(self.cfg.max_bps);
+                .min(self.max_bps());
             self.start_cluster(now, next);
         } else {
             self.finish_start_probe(now);
@@ -1063,6 +1068,13 @@ impl MediaSender {
     #[must_use]
     pub const fn stats(&self) -> SenderStats {
         self.stats
+    }
+
+    /// 编码器上一次任务的情况（关键帧的原因、QP、编出来的尺寸、预算）。只读，仿真的逐帧记录用；
+    /// 编码器不在发送端里（产品里它在自己的线程上，走 [`Self::start_frame`]、[`encode_job`]）时为 `None`。
+    #[must_use]
+    pub fn encoder_timing(&self) -> Option<EncodeTiming> {
+        self.encoder.as_ref().map(|e| e.timing())
     }
 
     /// 当前帧率（CPU 跟不上或内容装不进预算时会低于设定值）。
@@ -1234,6 +1246,26 @@ impl MediaSender {
         if max_payload > 0 {
             self.cfg.max_payload = max_payload;
         }
+    }
+
+    /// 外面告诉的上限（比特每秒），`None` 取消：容量估计封在这里（[`RateEstimator::set_ceiling`]），探测也不超过它。
+    /// 用在经过我们中继的会话：中继按“出口带宽 ÷ 正在转发的会话数”告诉两端每路最多能用多少（`crate::relay`）。
+    /// 中继出口是令牌桶式的限速（超了就丢、不排队），估计器认不出来，会把估计推到几倍于真实
+    /// （`docs/research/V2-mobile-relay.md`）。返回上限变没变（会话据此写日志）。
+    pub fn set_ceiling(&mut self, ceiling_bps: Option<u64>) -> bool {
+        if self.ceiling_bps == ceiling_bps {
+            return false;
+        }
+        self.ceiling_bps = ceiling_bps;
+        self.rate.set_ceiling(ceiling_bps);
+        true
+    }
+
+    /// 现在的上限：配置的最大码率，外面告诉了上限时取小的（不低于最小码率）。
+    fn max_bps(&self) -> u64 {
+        self.ceiling_bps
+            .map_or(self.cfg.max_bps, |c| c.min(self.cfg.max_bps))
+            .max(self.cfg.min_bps)
     }
 
     /// 设置纠错方式（握手后按双方能力：都支持 RS 时用 RS）。
@@ -2847,6 +2879,17 @@ mod tests {
         ));
     }
 
+    /// 编码器上一次任务的情况：编码器在发送端里时交得出来，不在（产品的编码线程）时没有。
+    #[test]
+    fn encoder_timing_is_there_only_when_the_encoder_is() {
+        let detached = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        assert_eq!(detached.encoder_timing(), None);
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.on_frame(Time(0), &Screen::new(64, 48, 0), true, 10_000)
+            .unwrap();
+        assert_eq!(tx.encoder_timing(), Some(EncodeTiming::default()));
+    }
+
     #[test]
     fn a_new_view_size_asks_for_a_frame() {
         let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
@@ -3467,6 +3510,32 @@ mod tests {
                 .pixels()[0],
             6
         );
+    }
+
+    /// 外面告诉的上限（中继告诉每路最多多少）：码率封住，静止时的探测也不超过它；一样的值不算变；
+    /// 取消后估计留在原处，探测回到按码率的倍数。
+    #[test]
+    fn a_ceiling_caps_the_rate_and_the_probes() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_idle_probe(true);
+        let screen = Screen::new(64, 64, 1);
+        assert!(!tx
+            .on_frame(Time(0), &screen, true, 10_000)
+            .unwrap()
+            .is_empty());
+        let ceiling = tx.rate_bps() / 2;
+        assert!(tx.set_ceiling(Some(ceiling)));
+        assert!(!tx.set_ceiling(Some(ceiling)), "一样的值不算变");
+        assert_eq!(tx.rate_bps(), ceiling * 7 / 10, "码率是容量的七成");
+        tx.on_tick(Time(2_000_000));
+        let probes = tx.take_probes();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].target_bps, ceiling, "探测不超过上限");
+        assert!(tx.set_ceiling(None));
+        assert_eq!(tx.rate_bps(), ceiling * 7 / 10, "取消时估计留在原处");
+        assert_eq!(tx.max_bps(), cfg().max_bps);
+        tx.set_ceiling(Some(1));
+        assert_eq!(tx.max_bps(), cfg().min_bps, "上限低于最小码率时按最小码率");
     }
 
     #[test]

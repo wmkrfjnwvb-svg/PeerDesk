@@ -193,7 +193,8 @@ pub struct ServerConfig {
     /// 付费节点的负载（千分比）超过这个值就算“不够用”，会员改用免费节点。默认 900。
     #[serde(default = "default_paid_load_limit")]
     pub paid_load_limit_permille: u16,
-    /// 本节点中继的带宽（Mbps），用来算负载；0 表示按会话数算（每 100 个会话算满）。
+    /// 本节点中继出口的带宽（Mbps），0 表示不知道。用来算负载（0 时按会话数算，每 100 个会话算满），
+    /// 也按“带宽 ÷ 正在转发的会话数”告诉每个会话的两端每路最多能用多少（发送端把码率估计封在这里）。
     #[serde(default)]
     pub relay_capacity_mbps: u64,
     /// 记账间隔（毫秒），默认 10000：中继用量每隔这么久写进账本、报告给其他节点，

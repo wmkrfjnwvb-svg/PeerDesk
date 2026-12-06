@@ -209,6 +209,23 @@ fn send_paced(
     Ok(())
 }
 
+/// 经我们的中继时，把中继告诉的每路会话上限交给发送端（码率估计封在这里，见 [`MediaSender::set_ceiling`]）；
+/// 不经中继（直连、局域网，或者换到了直连）时取消。变了就写一行日志。
+fn apply_relay_cap(link: &Link, media: &mut MediaSender) {
+    let cap = link.relay_cap();
+    if !media.set_ceiling(cap) {
+        return;
+    }
+    match cap {
+        Some(bps) => crate::note!(
+            info,
+            "经中继：中继告诉每路会话最多 {} kbps，码率估计封在这里",
+            bps / 1000
+        ),
+        None => crate::note!(info, "不经中继了：取消中继告诉的码率上限"),
+    }
+}
+
 /// 网络控制器的定时任务间隔（WebRTC GoogCC 的 `kUpdateIntervalMs`）。
 const CC_TICK: Duration = Duration::from_millis(25);
 
@@ -828,6 +845,8 @@ impl Accepted {
                     tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
                 }
                 _ = cc_tick.tick() => {
+                    // 经我们的中继时，中继告诉的每路上限封住码率估计；直连、局域网没有上限
+                    apply_relay_cap(&link, &mut media);
                     // 网络控制器的定时任务：应用受限的预算、定期探测；要探测时交给节奏器发
                     media.on_tick(link.now());
                     if let Some(j) = &journal {

@@ -85,6 +85,28 @@ pub fn run_multi(m: &MultiScenario) -> Result<Vec<Outcome>, Error> {
     Ok(out.into_iter().map(|f| f.outcome).collect())
 }
 
+/// 和 [`run_multi`] 一样，另外交回每一对被控端的会话记录（`.pdsr` 的字节，见 [`crate::run_recorded`]）。不写指纹。
+///
+/// # Errors
+/// 同 [`run_multi`]。
+pub fn run_multi_recorded(m: &MultiScenario) -> Result<Vec<(Outcome, Vec<u8>)>, Error> {
+    let specs: Vec<Spec<'_>> = m
+        .pairs
+        .iter()
+        .map(|p| Spec {
+            s: &p.scenario,
+            start: Time(p.start_us),
+            reverse: p.reverse,
+            extra: p.extra_delay_us,
+        })
+        .collect();
+    let out = with_network(&m.network, m.seed, &specs, true)?;
+    Ok(out
+        .into_iter()
+        .map(|f| (f.outcome, f.recorded.unwrap_or_default()))
+        .collect())
+}
+
 /// 一对跑完的结果（内部用）：结果、会话记录、墙上耗时、仿真结束的本地时刻。
 pub(crate) struct Finished {
     pub(crate) outcome: Outcome,
@@ -308,6 +330,13 @@ struct Pair<'a> {
     held: std::collections::VecDeque<(Time, Vec<peerdesk_core::media::Outgoing>)>,
     /// 每次画面变化到显示的等待（见 `Outcome::waits_us`）。
     waits_us: Vec<u64>,
+    /// 逐帧记录、等待明细（见 `Outcome::frame_log`、`Outcome::wait_log`）。
+    frame_log: Vec<FrameRecord>,
+    wait_log: Vec<WaitRecord>,
+    /// 开始等的时候在做什么（和 `waiting_since` 一起设）。
+    waiting_action: Action,
+    /// 控制端画面区域的时间表（`Scenario::views`）走到第几项了。
+    next_view: usize,
 }
 
 impl<'a> Pair<'a> {
@@ -323,6 +352,9 @@ impl<'a> Pair<'a> {
         let (encoder, decoder) = s.codec.make(s, &tag, &feed)?;
         // L1 在收包的当场解码；L0.5、L0 走控制端用的延后解码（解码器交给量尺里的 DecodeWorker）
         let (stage, inline): (Box<dyn Stage>, Option<Box<dyn VideoDecoder>>) = match s.codec {
+            CodecKind::H264L0 if s.hidpi != 1 => {
+                return Err(Error::InvalidArgument("L0 的操作时间线还不支持高分屏内容"));
+            }
             CodecKind::H264L0 => {
                 // 导出时间线要画一遍像素（有缓存）；它不算进会话的计时，单独报
                 let preparing = profile.start();
@@ -342,7 +374,7 @@ impl<'a> Pair<'a> {
             }
             CodecKind::H264L05 => (
                 Box::new(DescribedStage {
-                    desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
+                    desk: RealisticDesktop::with_scale(s.width, s.height, s.seed, s.hidpi)?,
                     feed,
                     version: 0,
                     tag,
@@ -353,7 +385,7 @@ impl<'a> Pair<'a> {
             ),
             CodecKind::Tile | CodecKind::H264 => (
                 Box::new(PixelStage {
-                    desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
+                    desk: RealisticDesktop::with_scale(s.width, s.height, s.seed, s.hidpi)?,
                     shown: None,
                     current: None,
                     sources: std::collections::VecDeque::new(),
@@ -449,6 +481,10 @@ impl<'a> Pair<'a> {
             first_received: None,
             flow: flow::FlowLog::default(),
             waits_us: Vec::new(),
+            frame_log: Vec::new(),
+            wait_log: Vec::new(),
+            waiting_action: Action::Idle,
+            next_view: 0,
         })
     }
 
@@ -556,6 +592,16 @@ impl<'a> Pair<'a> {
         self.frames_left = self.frames_left.saturating_sub(1);
         // 被控端：这一帧。
         steps.apply_due(&mut net.inner, self.global(now));
+        // 控制端报告的画面区域到了：交给发送端（产品的被控端每一轮都把最新的交过去，见 `peerdesk_net::host`）
+        while let Some((_, view)) = self
+            .s
+            .views
+            .get(self.next_view)
+            .filter(|(at, _)| *at <= now.micros())
+        {
+            self.tx.set_view(Some(*view));
+            self.next_view += 1;
+        }
         // 第一帧总要发：控制端还什么都没有。
         let rendering = self.profile.start();
         let moved = self.stage.step(phase.action)?;
@@ -563,6 +609,7 @@ impl<'a> Pair<'a> {
         let changed = moved || std::mem::take(&mut self.first);
         if changed && self.waiting_since.is_none() {
             self.waiting_since = Some(now);
+            self.waiting_action = phase.action;
         }
         self.pending |= changed;
         // 和产品一样：画面变了就告诉发送端（编不编这一帧另说），判断画面是不是停下了
@@ -595,11 +642,30 @@ impl<'a> Pair<'a> {
             let before = self.tx.stats();
             let changed = std::mem::take(&mut self.pending);
             let encoding = self.profile.start();
+            // 仿 VideoToolbox 的编码器按仿真时钟算码控窗口漏掉多少（其他编码器不看）
+            vt_like::set_now(now.micros(), self.index);
             let out = self.stage.encode(&mut self.tx, now, changed, rtt)?;
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             self.profile.stop(Part::Encode, encoding);
             if let Some(j) = self.journal.as_mut() {
                 j.frame(now, &self.tx, before, changed);
+            }
+            let after = self.tx.stats();
+            if after.frames != before.frames {
+                let timing = self.tx.encoder_timing().unwrap_or_default();
+                self.frame_log.push(FrameRecord {
+                    at_us: now.micros(),
+                    bytes: after.video_bytes.saturating_sub(before.video_bytes),
+                    key: after.keyframes != before.keyframes,
+                    key_reason: timing.key_reason,
+                    qp: timing.qp,
+                    size: (timing.width, timing.height),
+                    budget: timing.budget_bytes,
+                    rate_bps: self.tx.rate_bps(),
+                    changed,
+                    assembly_us: None,
+                    shown_us: None,
+                });
             }
             let before = before.frames;
             if self.tx.stats().frames != before {
@@ -827,11 +893,13 @@ impl<'a> Pair<'a> {
         // 这个包让几帧收齐了：每帧到齐要多久（收齐的帧数和用时之和的增量；一次收齐几帧时取平均）
         let after = self.rx.stats();
         let frames = after.assembled.saturating_sub(before.assembled);
+        let mut assembly = None;
         if frames > 0 {
             let us = after.assembly_us_sum.saturating_sub(before.assembly_us_sum);
             for _ in 0..frames {
                 self.flow.assembled(us / u64::from(frames));
             }
+            assembly = Some(us / u64::from(frames));
         }
         self.profile.stop(
             if got.is_some() {
@@ -844,6 +912,14 @@ impl<'a> Pair<'a> {
         let Some(frame_id) = got else {
             return Ok(());
         };
+        if let Some(r) = usize::try_from(frame_id)
+            .ok()
+            .and_then(|id| id.checked_sub(1))
+            .and_then(|i| self.frame_log.get_mut(i))
+        {
+            r.shown_us = Some(now.micros());
+            r.assembly_us = assembly;
+        }
         let at = self
             .captured
             .get(usize::try_from(frame_id).unwrap_or(usize::MAX))
@@ -869,6 +945,12 @@ impl<'a> Pair<'a> {
             } else {
                 acc.max_wait = acc.max_wait.max(wait);
                 self.waits_us.push(wait);
+                self.wait_log.push(WaitRecord {
+                    since_us: since.micros(),
+                    wait_us: wait,
+                    action: self.waiting_action,
+                    frame_id,
+                });
                 if wait > FREEZE_US {
                     acc.freezes += 1;
                     if self.trace_events {
@@ -1065,6 +1147,8 @@ impl<'a> Pair<'a> {
             first_received_us: self.first_received.map(Time::micros),
             flow: std::mem::take(&mut self.flow),
             waits_us: std::mem::take(&mut self.waits_us),
+            frame_log: std::mem::take(&mut self.frame_log),
+            wait_log: std::mem::take(&mut self.wait_log),
         };
         if self.profile.on {
             use std::io::Write as _;
