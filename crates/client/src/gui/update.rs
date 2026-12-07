@@ -9,6 +9,17 @@ use std::process::Command;
 
 use super::i18n::Strings;
 
+/// 版本说明：`v0.1.0 · a0607b6`。提交号编译时写入，拿不到时是 `dev`。
+#[must_use]
+pub fn version_caption() -> String {
+    caption(env!("CARGO_PKG_VERSION"), env!("PEERDESK_COMMIT"))
+}
+
+/// 拼版本和提交号。
+fn caption(version: &str, commit: &str) -> String {
+    format!("v{version} · {commit}")
+}
+
 /// 官网（产品负责人 12-06 定）。侧栏左下角的 logo 和“更多 → 官网”都打开它；地址只放在这一个常量里，
 /// 以后要换（例如由官网下发的配置覆盖）只改这里。
 pub const WEBSITE: &str = "https://peerdesk.ai";
@@ -255,6 +266,13 @@ pub fn check(url: &str, current: &str, s: &Strings) -> State {
 mod tests {
     use super::super::i18n::{EN, ZH};
     use super::*;
+
+    #[test]
+    fn version_caption_has_version_and_commit() {
+        assert_eq!(caption("0.1.0", "a0607b6"), "v0.1.0 · a0607b6");
+        let c = version_caption();
+        assert!(c.starts_with('v') && c.contains(env!("PEERDESK_COMMIT")));
+    }
 
     const REPLY: &str = r#"{"url":"https://api.github.com/x","html_url":"https://github.com/peerdesk/peerdesk/releases/tag/v1.0.1","tag_name": "v1.0.1","name":"PeerDesk \"1.0.1\"","draft":false}"#;
 

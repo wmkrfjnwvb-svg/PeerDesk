@@ -3429,6 +3429,7 @@ dependencies = [
  "egui-phosphor",
  "embed-resource",
  "epaint_default_fonts",
+ "flate2",
  "getrandom 0.2.17",
  "keyring",
  "ksni",

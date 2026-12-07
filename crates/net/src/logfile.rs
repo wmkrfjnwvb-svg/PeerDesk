@@ -147,7 +147,7 @@ pub fn format_line(
 }
 
 /// 1970-01-01 起的天数 → 公历年月日（Howard Hinnant 的算法）。
-fn civil_from_days(days: u64) -> (u64, u64, u64) {
+pub(crate) fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let era = z / 146_097;
     let doe = z % 146_097;

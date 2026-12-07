@@ -48,6 +48,8 @@ pub enum StreamKind {
     Terminal,
     /// 远程重启、关机：控制端发一条电源请求，被控端回答（双方协商出 `Caps::POWER` 才有，见 [`crate::power`]）。
     Power,
+    /// 客户端 → 服务器：会话结束后上传日志（见 [`peerdesk_core::sessionlog`]）。老服务器不认识这个类型，会直接关连接。
+    SessionLog,
 }
 
 impl StreamKind {
@@ -63,6 +65,7 @@ impl StreamKind {
             StreamKind::View => 8,
             StreamKind::Terminal => 9,
             StreamKind::Power => 10,
+            StreamKind::SessionLog => 11,
         }
     }
 
@@ -78,6 +81,7 @@ impl StreamKind {
             8 => Some(StreamKind::View),
             9 => Some(StreamKind::Terminal),
             10 => Some(StreamKind::Power),
+            11 => Some(StreamKind::SessionLog),
             _ => None,
         }
     }
@@ -197,6 +201,47 @@ pub async fn read_crash(recv: &mut RecvStream) -> Result<peerdesk_core::crash::R
     peerdesk_core::crash::Report::decode(&bytes).map_err(NetError::Core)
 }
 
+/// 读服务器回的状态字节（会话日志上传、更新请求的第一步）。
+pub async fn read_status(recv: &mut RecvStream) -> Result<u8, NetError> {
+    let mut byte = [0u8; 1];
+    recv.read_exact(&mut byte).await.map_err(closed)?;
+    Ok(byte[0])
+}
+
+/// 写状态字节。
+pub async fn write_status(send: &mut SendStream, status: u8) -> Result<(), NetError> {
+    send.write_all(&[status]).await.map_err(closed)
+}
+
+/// 写“已保存”确认：1 字节 + 存下的编号。
+pub async fn write_log_ack(send: &mut SendStream, id: &str) -> Result<(), NetError> {
+    let mut w = peerdesk_core::wire::Writer::new();
+    w.u8(1);
+    w.string16(id, 256).map_err(NetError::Core)?;
+    send.write_all(&w.into_vec()).await.map_err(closed)
+}
+
+/// 读“已保存”确认，返回存下的编号。
+pub async fn read_log_ack(recv: &mut RecvStream) -> Result<String, NetError> {
+    let bytes = recv.read_to_end(512).await.map_err(closed)?;
+    let mut r = peerdesk_core::wire::Reader::new(&bytes);
+    if r.u8().map_err(NetError::Core)? != 1 {
+        return Err(NetError::Protocol("服务器没有确认保存日志"));
+    }
+    r.string16(256).map_err(NetError::Core)
+}
+
+/// 读一份会话日志上传（不可信输入，限长）。
+pub async fn read_session_log(
+    recv: &mut RecvStream,
+) -> Result<peerdesk_core::sessionlog::Upload, NetError> {
+    let bytes = recv
+        .read_to_end(peerdesk_core::sessionlog::MAX_MESSAGE)
+        .await
+        .map_err(closed)?;
+    peerdesk_core::sessionlog::Upload::decode(&bytes).map_err(NetError::Core)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,10 +259,11 @@ mod tests {
             StreamKind::View,
             StreamKind::Terminal,
             StreamKind::Power,
+            StreamKind::SessionLog,
         ] {
             assert_eq!(StreamKind::from_id(kind.id()), Some(kind));
         }
         assert_eq!(StreamKind::from_id(0), None);
-        assert_eq!(StreamKind::from_id(11), None);
+        assert_eq!(StreamKind::from_id(12), None);
     }
 }

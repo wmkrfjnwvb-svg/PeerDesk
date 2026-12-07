@@ -33,6 +33,8 @@ num-traits = "0.2"
 # 只用图标的码位常量；字体用自己裁的子集（assets/fonts/phosphor-subset.ttf），整套字体不会打进程序。
 egui-phosphor = "=0.10.0"
 ab_glyph = "0.2.32"
+# 会话日志上传前压缩（gzip，MIT OR Apache-2.0；已在依赖树里，png 等用它）
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 # 保存的连接密码加密（XChaCha20-Poly1305，见 src/vault.rs）
 chacha20poly1305 = "0.10"
 # 托盘图标是 PNG（packaging/icons/tray-*.png），解码成 RGBA 交给系统托盘。png 已被 eframe 间接依赖。
