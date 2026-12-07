@@ -69,6 +69,7 @@ pub mod stream;
 pub mod term;
 mod tls;
 mod tls_verifier;
+pub mod updates;
 #[cfg(feature = "media")]
 mod view_record;
 #[cfg(feature = "media")]

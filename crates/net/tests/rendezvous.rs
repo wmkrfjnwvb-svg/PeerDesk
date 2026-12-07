@@ -658,11 +658,18 @@ async fn controlling_another_device_keeps_the_host_easy_to_punch() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(w.signal.nat_of(&host_fp), Some(Nat::Easy), "登记时判出容易打洞");
+    assert_eq!(
+        w.signal.nat_of(&host_fp),
+        Some(Nat::Easy),
+        "登记时判出容易打洞"
+    );
 
     // 本机去控制另一台电脑：控制端另开一个端口，身份和被控端相同
     let host_as_ctrl = Node::bind(any(), &w.host_id, &Policy::recommended()).unwrap();
-    assert_ne!(host_as_ctrl.local_addr().unwrap(), w.host.local_addr().unwrap());
+    assert_ne!(
+        host_as_ctrl.local_addr().unwrap(),
+        w.host.local_addr().unwrap()
+    );
     let to_other = dial(
         &host_as_ctrl,
         &w.server,
@@ -674,12 +681,20 @@ async fn controlling_another_device_keeps_the_host_easy_to_punch() {
     assert_eq!(to_other.path, Path::Direct);
     // 探测表里这台设备的最新记录已经是控制端端口
     let relay = w.relay.as_ref().unwrap();
-    assert_eq!(relay.observed(&host_fp), Some(host_as_ctrl.local_addr().unwrap()));
+    assert_eq!(
+        relay.observed(&host_fp),
+        Some(host_as_ctrl.local_addr().unwrap())
+    );
 
     // 再被连：被控端仍是容易打洞，两端都容易，普通打洞，直连
-    let dialed = dial(&w.ctrl, &w.server, &Lookup::Device(host_fp), PathPolicy::Auto)
-        .await
-        .unwrap();
+    let dialed = dial(
+        &w.ctrl,
+        &w.server,
+        &Lookup::Device(host_fp),
+        PathPolicy::Auto,
+    )
+    .await
+    .unwrap();
     assert_eq!(dialed.plan, PunchPlan::Plain, "{}", dialed.report);
     assert_eq!(dialed.path, Path::Direct);
     assert_eq!(w.signal.nat_of(&host_fp), Some(Nat::Easy));

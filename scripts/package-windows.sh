@@ -28,6 +28,8 @@ if [ -n "$iscc" ]; then
   # Git Bash 会把以 / 开头的参数当成路径改写，对 iscc 的 /D 参数要关掉。
   MSYS2_ARG_CONV_EXCL='*' "$iscc" -Q "/DAppVersion=$version" "/DSourceDir=$(cygpath -w "$PWD/$stage")" \
     "/DOutputDir=$(cygpath -w "$out")" "/DOutputName=$name-setup" "$(cygpath -w "$PWD/packaging/windows/peerdesk.iss")"
+  # 应用内更新：清单写在安装程序旁边，运营者把这两个文件拷进服务器的更新目录
+  scripts/write-update-manifest.sh windows-x64 "$out/$name-setup.exe"
 else
   echo "没有找到 Inno Setup（iscc），跳过安装程序。"
 fi

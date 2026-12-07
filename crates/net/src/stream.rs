@@ -48,6 +48,8 @@ pub enum StreamKind {
     Terminal,
     /// 远程重启、关机：控制端发一条电源请求，被控端回答（双方协商出 `Caps::POWER` 才有，见 [`crate::power`]）。
     Power,
+    /// 客户端 → 服务器：应用内更新，查询有没有新版本、下载安装包（见 [`peerdesk_core::update`]）。
+    Update,
 }
 
 impl StreamKind {
@@ -63,6 +65,7 @@ impl StreamKind {
             StreamKind::View => 8,
             StreamKind::Terminal => 9,
             StreamKind::Power => 10,
+            StreamKind::Update => 12,
         }
     }
 
@@ -78,6 +81,7 @@ impl StreamKind {
             8 => Some(StreamKind::View),
             9 => Some(StreamKind::Terminal),
             10 => Some(StreamKind::Power),
+            12 => Some(StreamKind::Update),
             _ => None,
         }
     }
@@ -214,10 +218,13 @@ mod tests {
             StreamKind::View,
             StreamKind::Terminal,
             StreamKind::Power,
+            StreamKind::Update,
         ] {
             assert_eq!(StreamKind::from_id(kind.id()), Some(kind));
         }
         assert_eq!(StreamKind::from_id(0), None);
         assert_eq!(StreamKind::from_id(11), None);
+        assert_eq!(StreamKind::Update.id(), 12);
+        assert_eq!(StreamKind::from_id(13), None);
     }
 }

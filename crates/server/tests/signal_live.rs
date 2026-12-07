@@ -151,3 +151,83 @@ fn launch_prints_the_server_fingerprint() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 更新目录：没配置时是 `<data_dir>/updates`，启动时自动创建；配置了就用配置的。
+/// 运营者往里拷进安装包和清单，客户端就查得到、下得到。
+#[test]
+fn update_directory_defaults_to_data_dir_and_serves_what_the_operator_copies() {
+    use peerdesk_core::update::{Hasher, Manifest, Request, MANIFEST_SUFFIX};
+    use peerdesk_net::updates::{check, download, Found};
+
+    let dir = temp_dir("updates");
+    let default_dir = dir.join("updates");
+    assert!(!default_dir.exists());
+    let node = start("", &dir).unwrap();
+    assert!(default_dir.is_dir(), "启动时创建默认的更新目录");
+    node.stop();
+
+    // 写了 update_dir 就用它，默认目录不用管
+    let custom = dir.join("elsewhere").join("up");
+    let node = start(
+        &format!("update_dir = {:?}\n", custom.to_str().unwrap()),
+        &dir,
+    )
+    .unwrap();
+    assert!(custom.is_dir());
+    // 运营者按日期文件夹拷进来：安装包加清单；服务器每分钟扫一次，这里等不了，重启一次就扫
+    node.stop();
+    let body = b"installer bytes".to_vec();
+    let mut hasher = Hasher::new();
+    hasher.update(&body);
+    let manifest = Manifest {
+        platform: "windows-x64".into(),
+        version: "0.1.0".into(),
+        commit: "abc1234".into(),
+        commit_time: 2_000,
+        file: "peerdesk-abc1234-windows-x64-setup.exe".into(),
+        size: body.len() as u64,
+        sha256: hasher.finish_hex(),
+    };
+    let day = custom.join("2026-12-07");
+    std::fs::create_dir_all(&day).unwrap();
+    std::fs::write(day.join(&manifest.file), &body).unwrap();
+    std::fs::write(
+        day.join(format!("{}{MANIFEST_SUFFIX}", manifest.file)),
+        manifest.to_toml(),
+    )
+    .unwrap();
+    let node = start(
+        &format!("update_dir = {:?}\n", custom.to_str().unwrap()),
+        &dir,
+    )
+    .unwrap();
+    let info = node.signal().unwrap();
+    let server = Server {
+        addr: info.addr,
+        pin: Some(info.fingerprint),
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let me = NetNode::bind(
+            ([127, 0, 0, 1], 0).into(),
+            &Identity::generate().unwrap(),
+            &Policy::recommended(),
+        )
+        .unwrap();
+        let ask = Request::Check {
+            platform: "windows-x64".into(),
+            version: "0.0.1".into(),
+            commit: "old0000".into(),
+            commit_time: 1_000,
+        };
+        let found = check(&me, &server, &ask).await.unwrap();
+        assert_eq!(found, Found::Newest(manifest.clone()));
+        let saved = dir.join("downloaded.exe");
+        download(&me, &server, &manifest, &saved, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), body);
+    });
+    drop(rt);
+    node.stop();
+}

@@ -4,7 +4,7 @@
 //!   文件名、大小、sha256。服务器只信清单里写的，并在提供前核对文件的大小和 sha256。
 //! - 线上格式（一条专用的 QUIC 流，一条流一次请求）：
 //!   - 查询：`版本(1) | 1 | 平台 | 版本号 | 提交号 | 提交时间(u64)`，回答 `0`（没有更新）或 `1 | 清单`。
-//!   - 下载：`版本(1) | 2 | 平台 | 提交号`，回答 `0`（没有这个包）或 `1 | 大小(u64)` 后面跟文件内容。
+//!   - 下载：`版本(1) | 2 | 平台 | 提交号`，回答 `0`（没有这个包）、`2`（服务器忙）或 `1 | 大小(u64)` 后面跟文件内容。
 //! - “新”的定义：提交号不同，**并且**提交时间比自己的新。提交时间是 0（编译时拿不到 git）的客户端不提示。
 
 use std::fmt::Write as _;
@@ -342,6 +342,13 @@ impl Answer {
     }
 }
 
+/// 下载回答的第一个字节：没有这个包。
+pub const DOWNLOAD_MISSING: u8 = 0;
+/// 下载回答的第一个字节：有，后面跟大小（u64）和文件内容。
+pub const DOWNLOAD_OK: u8 = 1;
+/// 下载回答的第一个字节：服务器正忙（同时下载的人太多），稍后再试。
+pub const DOWNLOAD_BUSY: u8 = 2;
+
 /// 查询回答最长多少字节（客户端读流时用）。
 pub const MAX_ANSWER: usize = 2048;
 
@@ -419,7 +426,10 @@ mod tests {
         assert_eq!(pick_newest(&tie, "windows-x64").unwrap().commit, "c");
         assert_eq!(pick_newest(&rev, "windows-x64").unwrap().commit, "c");
         // 按提交号找
-        assert_eq!(find_commit(&list, "windows-x64", "a3").unwrap().commit, "a3");
+        assert_eq!(
+            find_commit(&list, "windows-x64", "a3").unwrap().commit,
+            "a3"
+        );
         assert_eq!(find_commit(&list, "windows-x64", "m1"), None);
         assert_eq!(find_commit(&list, "windows-x64", "zzz"), None);
     }

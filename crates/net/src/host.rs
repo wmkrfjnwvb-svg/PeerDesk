@@ -760,7 +760,7 @@ impl Accepted {
                                     drop(send);
                                     Ok(Vec::new())
                                 }
-                                StreamKind::Control | StreamKind::Signal | StreamKind::Crash => {
+                                StreamKind::Control | StreamKind::Signal | StreamKind::Crash | StreamKind::Update => {
                                     Err(NetError::Protocol("会话里不该出现这种流"))
                                 }
                             }
@@ -1172,6 +1172,7 @@ async fn serve_tool_stream(
         StreamKind::Control
         | StreamKind::Signal
         | StreamKind::Crash
+        | StreamKind::Update
         | StreamKind::Clipboard
         | StreamKind::Audio
         | StreamKind::View => Err(NetError::Protocol("这条流不是文件或终端")),
@@ -1261,6 +1262,7 @@ impl Accepted {
                                 StreamKind::Control
                                 | StreamKind::Signal
                                 | StreamKind::Crash
+                                | StreamKind::Update
                                 | StreamKind::Clipboard
                                 | StreamKind::Audio
                                 | StreamKind::View

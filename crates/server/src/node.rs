@@ -101,6 +101,11 @@ impl Services {
                 ))
             })
             .map_err(fail)?;
+        {
+            // 更新目录的后台扫描要在运行时里启动
+            let _in_runtime = runtime.enter();
+            signal.serve_updates(cfg.update_dir.clone());
+        }
         Ok(Self {
             info: SignalInfo {
                 addr,
