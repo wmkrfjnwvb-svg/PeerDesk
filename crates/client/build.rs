@@ -2,16 +2,25 @@
 //! Windows 上还把图标编进 exe（资源管理器、任务栏、开始菜单、卸载列表都用它），图标由
 //! `scripts/make-icons.py` 生成，见 `packaging/icons/README.md`。
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let commit = std::process::Command::new("git")
-        .args(["rev-parse", "--short=7", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    // 提交号：先问 git；打包机上拿不到 git（或不是仓库）时用 CI 的 GITHUB_SHA，最后才是 "dev"
+    let commit = git_output(&["rev-parse", "--short=7", "HEAD"])
+        .or_else(|| {
+            std::env::var("GITHUB_SHA")
+                .ok()
+                .map(|s| s.trim().chars().take(7).collect::<String>())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "dev".to_owned());
+    // 提交时间（Unix 秒）：自动更新靠它判断谁新；拿不到记 0，表示"不知道"，不会触发更新提示
+    let commit_time = git_output(&["log", "-1", "--format=%ct"])
+        .filter(|s| s.parse::<u64>().is_ok())
+        .or_else(|| std::env::var("PEERDESK_COMMIT_TIME").ok())
+        .filter(|s| s.parse::<u64>().is_ok())
+        .unwrap_or_else(|| "0".to_owned());
     println!("cargo:rustc-env=PEERDESK_COMMIT={commit}");
+    println!("cargo:rustc-env=PEERDESK_COMMIT_TIME={commit_time}");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-env-changed=PEERDESK_COMMIT_TIME");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/refs/heads");
     #[cfg(windows)]
@@ -19,6 +28,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         windows_icon()?;
     }
     Ok(())
+}
+
+/// 运行 git 取一行输出；失败（没装 git、不是仓库）返回 None。
+fn git_output(args: &[&str]) -> Option<String> {
+    std::process::Command::new("git")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// 生成只含图标的资源脚本（用绝对路径，不依赖资源编译器的当前目录）并编进 exe。

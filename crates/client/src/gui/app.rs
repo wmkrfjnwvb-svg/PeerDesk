@@ -3092,11 +3092,7 @@ impl App {
     fn settings_about(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         panel(ui, p, |ui| {
-            ui.label(format!(
-                "PeerDesk {} {}",
-                s.version,
-                env!("CARGO_PKG_VERSION")
-            ));
+            ui.label(format!("PeerDesk {} {}", s.version, update::version_caption()));
             match self.fingerprint.clone() {
                 Ok(fp) => {
                     ui.horizontal(|ui| {
@@ -3363,7 +3359,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(text("PeerDesk", font::BODY, Weight::Semibold));
-                        let version = s.brand_site.replace("{version}", env!("CARGO_PKG_VERSION"));
+                        let version = s.brand_site.replace("{version}", &update::version_caption());
                         ui.label(text(version, font::CAPTION, Weight::Regular).color(p.muted));
                     });
                 })
