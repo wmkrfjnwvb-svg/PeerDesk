@@ -651,8 +651,11 @@ impl Accepted {
             HostJournal::open(setup, &params, link.now(), last_quic)
         });
         let mut failed = false;
+        // 画面的状态给同一条连接上的旁路流量（剪贴板）看：画面在发时它让路（见 crate::side）
+        let video_share = Arc::new(crate::side::VideoShare::default());
 
         let end = loop {
+            video_share.set(encoding || !pacer.is_empty());
             tokio::select! {
                 // 按顺序检查：先处理收到的数据报（输入、反馈）和控制消息，最后才采集、编码下一帧。
                 // 编码可能要好几毫秒；不这样排，编码期间到达的输入要排在后面。
@@ -709,6 +712,7 @@ impl Accepted {
                         let audio = audio.clone();
                         let view = Arc::clone(&view);
                         let link = Arc::clone(&link);
+                        let video_share = Arc::clone(&video_share);
                         let mut clip_stopped = clip_stopped.clone();
                         file_tasks.push(tokio::spawn(async move {
                             match read_kind(&mut recv).await? {
@@ -720,7 +724,14 @@ impl Accepted {
                                         return Err(NetError::Protocol("没有协商剪贴板，或者本机不允许"));
                                     };
                                     tokio::select! {
-                                        r = crate::clipsync::run(send, recv, clipboard.0, Limits::DEFAULT, files) => r?,
+                                        r = crate::clipsync::run(
+                                            send,
+                                            recv,
+                                            clipboard.0,
+                                            Limits::DEFAULT,
+                                            files,
+                                            crate::side::SideGate::new(link, Some(video_share)),
+                                        ) => r?,
                                         _ = clip_stopped.wait_for(|stop| *stop) => {}
                                     }
                                     Ok(Vec::new())

@@ -410,6 +410,8 @@ pub async fn run(
                 clipboard.0,
                 peerdesk_core::clipboard::Limits::DEFAULT,
                 caps.has(Caps::CLIPBOARD_FILES),
+                // 控制端没有画面的估计器（画面方向相反），只靠延迟控制，免得把输入和反馈挤在后面
+                crate::side::SideGate::new(Arc::<Link>::clone(&link), None),
             )))
         }
         None => None,

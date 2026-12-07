@@ -11,6 +11,26 @@ use super::i18n::Strings;
 use super::state::{HostPhase, ViewPhase};
 use super::theme::Signal;
 
+/// 首页上下两部分的分配：最近连接（标题行加列表）占内容高度的这一份，上面的两张卡片和标题占其余。
+/// 2/5：历史记录一眼能看到四五行，又不挤掉上面“这台电脑”和“连接远程电脑”。
+pub const HISTORY_SHARE: f32 = 0.4;
+/// 页面标题行占的高度（实测：标题行 36、下面的间距和控件间距，到卡片顶共 66）。
+const HOME_HEADER: f32 = 66.0;
+/// 卡片和“最近连接”之间的间距。
+const HOME_GAP: f32 = 20.0;
+/// 卡片外框占的高度：上下内边距各 16，上下边线各 1。
+const CARD_CHROME: f32 = 2.0 * 16.0 + 2.0;
+/// 卡片内容最矮这么高（内容区很矮时，两张卡片至少放得下表单）。
+const CARD_MIN: f32 = 200.0;
+
+/// 卡片内部的最小高度：内容区高度减去历史记录的份额、标题和间距，再减去卡片自己的边。
+/// 两张卡片用同一个值，并排时一样高；内容更多时卡片会自己撑高，不会截断。
+#[must_use]
+pub fn card_min_height(content_height: f32) -> f32 {
+    let top = content_height * (1.0 - HISTORY_SHARE) - HOME_HEADER - HOME_GAP - CARD_CHROME;
+    top.max(CARD_MIN)
+}
+
 /// 设备列表上面的切换。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -616,5 +636,21 @@ mod tests {
         let id = book.add_group(None, "x", 0).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         id
+    }
+
+    #[test]
+    fn home_cards_leave_two_fifths_for_history() {
+        // 主窗口 960×680：中央区域上下留白 36 + 28，内容高 616
+        let content = 616.0;
+        let cards = card_min_height(content) + CARD_CHROME;
+        let history = content - HOME_HEADER - cards - HOME_GAP;
+        assert!(
+            (history / content - HISTORY_SHARE).abs() < 0.01,
+            "{history}"
+        );
+        // 窗口很矮时卡片不会小到放不下表单
+        assert!((card_min_height(100.0) - CARD_MIN).abs() < f32::EPSILON);
+        // 更高的窗口：卡片跟着变高，份额不变
+        assert!(card_min_height(800.0) > card_min_height(616.0));
     }
 }

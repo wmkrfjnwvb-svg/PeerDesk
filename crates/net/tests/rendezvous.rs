@@ -8,7 +8,7 @@ use std::time::Duration;
 use peerdesk_core::crypto::Policy;
 use peerdesk_core::paths::{Candidate, PathKind};
 use peerdesk_core::proto::Channel;
-use peerdesk_core::signal::{Nat, PunchInfo, SignalMsg};
+use peerdesk_core::signal::{Nat, PunchInfo, PunchPlan, SignalMsg};
 use peerdesk_net::reason::Reason;
 use peerdesk_net::rendezvous::{answer, dial, register, Dialed, Lookup, Path, PathPolicy, Server};
 use peerdesk_net::service::{RelayService, SignalService};
@@ -64,8 +64,12 @@ async fn world_on(with_relay: bool, server_bind: SocketAddr, host_bind: SocketAd
 
 /// 被控端：登记，然后对每个连接请求打洞并接上中继，把接受到的连接交出来。
 fn spawn_host(w: &World) -> tokio::sync::mpsc::Receiver<Link> {
+    spawn_device(Arc::clone(&w.host), w.server)
+}
+
+/// 任意一台被控设备：登记，然后对每个连接请求打洞并接上中继，把接受到的连接交出来。
+fn spawn_device(node: Arc<Node>, server: Server) -> tokio::sync::mpsc::Receiver<Link> {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let (node, server) = (Arc::clone(&w.host), w.server);
     tokio::spawn(async move {
         let mut registration = register(&node, &server).await.unwrap();
         assert_eq!(
@@ -635,6 +639,52 @@ async fn registration_survives_a_closed_inbox() {
 /// 网络体检：回环上没有 NAT，服务器在两个端口看到的地址一样，判为容易打洞；
 /// 服务器没开中继时判断不了；没有服务器时只测本机部分。被控端准备时还会请求端口映射
 /// （这里没有路由器，映射失败但给出原因）。
+/// 12-06 用户实测的回归：Mac 既被手机连，也去控制别的电脑。控制别人时用另一个端口（同一个身份），
+/// 服务器原来按设备只记最近一次的探测包，控制端端口的包把被控端那条覆盖了，Mac 之后被连时
+/// 就被当成“难打洞”；对方是手机（运营商 NAT）时两边都难，直接走了中继。
+/// 回环上没有 NAT，两端都该是容易打洞，打洞方式是普通打洞。
+#[tokio::test(flavor = "multi_thread")]
+async fn controlling_another_device_keeps_the_host_easy_to_punch() {
+    let w = world(true).await;
+    let _host = spawn_host(&w);
+    // 另一台电脑，等会儿被本机（被控端的同一个身份）控制
+    let other_id = Identity::generate().unwrap();
+    let other = Arc::new(Node::bind(any(), &other_id, &Policy::recommended()).unwrap());
+    let _other = spawn_device(Arc::clone(&other), w.server);
+    let host_fp = w.host_id.fingerprint();
+    for _ in 0..200 {
+        if w.signal.online() == 2 && w.signal.nat_of(&host_fp).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(w.signal.nat_of(&host_fp), Some(Nat::Easy), "登记时判出容易打洞");
+
+    // 本机去控制另一台电脑：控制端另开一个端口，身份和被控端相同
+    let host_as_ctrl = Node::bind(any(), &w.host_id, &Policy::recommended()).unwrap();
+    assert_ne!(host_as_ctrl.local_addr().unwrap(), w.host.local_addr().unwrap());
+    let to_other = dial(
+        &host_as_ctrl,
+        &w.server,
+        &Lookup::Device(other_id.fingerprint()),
+        PathPolicy::Auto,
+    )
+    .await
+    .unwrap();
+    assert_eq!(to_other.path, Path::Direct);
+    // 探测表里这台设备的最新记录已经是控制端端口
+    let relay = w.relay.as_ref().unwrap();
+    assert_eq!(relay.observed(&host_fp), Some(host_as_ctrl.local_addr().unwrap()));
+
+    // 再被连：被控端仍是容易打洞，两端都容易，普通打洞，直连
+    let dialed = dial(&w.ctrl, &w.server, &Lookup::Device(host_fp), PathPolicy::Auto)
+        .await
+        .unwrap();
+    assert_eq!(dialed.plan, PunchPlan::Plain, "{}", dialed.report);
+    assert_eq!(dialed.path, Path::Direct);
+    assert_eq!(w.signal.nat_of(&host_fp), Some(Nat::Easy));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn netcheck_reports_nat_type_and_latency() {
     use peerdesk_core::signal::Nat;
