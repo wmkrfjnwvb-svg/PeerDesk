@@ -183,14 +183,11 @@ fn list_manifests(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
+        if entry.file_type().is_ok_and(|k| k.is_dir()) {
             if depth < MAX_DEPTH {
                 list_manifests(&path, depth + 1, out);
             }
-        } else if kind.is_file()
+        } else if path.is_file()
             && path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -258,14 +255,17 @@ fn judge(path: &Path, before: Option<&(Stamp, Verdict)>) -> (Stamp, Verdict) {
             )),
         );
     }
-    let verdict = match hash_file(&package) {
-        Ok(hex) if hex == manifest.sha256 => Ok(Entry {
+    let verdict = if hash_file(&package).is_ok_and(|hex| hex == manifest.sha256) {
+        Ok(Entry {
             manifest,
             path: package,
             stamp: stamp.clone(),
-        }),
-        Ok(_) => Err(format!("安装包 {} 的 sha256 和清单不符", manifest.file)),
-        Err(e) => Err(format!("读不了安装包 {}：{e}", manifest.file)),
+        })
+    } else {
+        Err(format!(
+            "安装包 {} 的 sha256 和清单不符（或读不了）",
+            manifest.file
+        ))
     };
     (stamp, verdict)
 }
@@ -828,6 +828,16 @@ mod tests {
         drop(slots);
         assert_eq!(count.load(Ordering::Acquire), 0);
         assert!(Slot::take(&count).is_some());
+    }
+
+    #[test]
+    fn judging_a_manifest_that_cannot_be_read() {
+        let tmp = Tmp::new("judge");
+        // 不存在、是个文件夹：读不了，给出原因，不 panic
+        for path in [tmp.0.join("none.manifest.toml"), tmp.0.clone()] {
+            let (_, verdict) = judge(&path, None);
+            assert!(verdict.unwrap_err().contains("读不了清单"));
+        }
     }
 
     #[test]

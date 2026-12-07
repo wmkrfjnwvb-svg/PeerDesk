@@ -237,18 +237,21 @@ pub struct Job {
     pub server: Server,
 }
 
+/// 用本机身份开一个端点（和登记、订阅用同一个身份，服务器看到的是同一台设备）。
+fn bind(job: &Job) -> Result<Node, NetError> {
+    let identity = Identity::load_or_create(&job.data_dir)?;
+    let addr = crate::remote::any_for(job.server.addr);
+    Node::bind(addr, &identity, &Policy::recommended())
+}
+
 /// 查询一次（会等网络，在后台线程里调用）。
 ///
 /// # Errors
 /// 连不上服务器、等回答超时、回答看不懂。
 pub fn run_check(job: &Job, ours: &Ours) -> Result<Found, NetError> {
-    let identity = Identity::load_or_create(&job.data_dir)?;
-    crate::remote::runtime()?.block_on(async {
-        let node = Node::bind(
-            crate::remote::any_for(job.server.addr),
-            &identity,
-            &Policy::recommended(),
-        )?;
+    let runtime = crate::remote::runtime()?;
+    runtime.block_on(async {
+        let node = bind(job)?;
         let result = check(&node, &job.server, &ours.request()).await;
         node.close();
         result
@@ -265,14 +268,9 @@ pub fn run_download(
     dest: &Path,
     progress: impl FnMut(u64) + Send,
 ) -> Result<(), DownloadError> {
-    let identity = Identity::load_or_create(&job.data_dir)?;
-    let rt = crate::remote::runtime()?;
-    rt.block_on(async {
-        let node = Node::bind(
-            crate::remote::any_for(job.server.addr),
-            &identity,
-            &Policy::recommended(),
-        )?;
+    let runtime = crate::remote::runtime()?;
+    runtime.block_on(async {
+        let node = bind(job)?;
         let result = download(&node, &job.server, manifest, dest, progress).await;
         node.close();
         result

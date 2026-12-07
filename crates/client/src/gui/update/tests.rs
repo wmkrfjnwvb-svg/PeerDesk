@@ -329,9 +329,33 @@ fn stray_messages_do_not_corrupt_the_state() {
             pin: None,
         },
     };
-    up.start_install(dummy, &ZH, repaint());
+    up.start_install(dummy.clone(), &ZH, repaint());
     assert_eq!(up.state, before);
     assert!(!up.busy());
+    // 有新版本但后台正在做别的（自动检查还没回来）：不另起线程
+    up.state = State::Available(manifest("new1111", 2_000));
+    let (_tx, rx) = channel::<Msg>();
+    up.rx = Some(rx);
+    up.start_install(dummy, &ZH, repaint());
+    assert!(matches!(up.state, State::Available(_)));
+}
+
+#[test]
+fn an_unusable_data_directory_fails_cleanly() {
+    // 数据目录是个文件：拿不到本机身份，查询和下载都直接失败，不 panic
+    let tmp = Tmp::new("baddata");
+    let file = tmp.0.join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let job = Job {
+        data_dir: file,
+        server: Server {
+            addr: ([127, 0, 0, 1], 9).into(),
+            pin: None,
+        },
+    };
+    assert!(run_check(&job, &ours()).is_err());
+    let r = run_download(&job, &manifest("abc", 5), &tmp.0.join("x"), |_| {});
+    assert!(matches!(r, Err(DownloadError::Net(_))), "{r:?}");
 }
 
 // ---- 真的连一个服务器 ----
@@ -543,6 +567,21 @@ fn a_failed_download_is_explained_and_can_be_retried() {
         why.contains(&good.file) && why.contains("没有程序能打开"),
         "{why}"
     );
+
+    // 改名失败（要放的位置已经有一个同名的文件夹）：说明位置和原因，半成品不留
+    let downloads_now = tmp.0.join("home").join("Downloads");
+    std::fs::remove_file(downloads_now.join(&good.file)).unwrap();
+    std::fs::create_dir_all(downloads_now.join(&good.file).join("sub")).unwrap();
+    up.opener = record_open;
+    up.state = State::Available(good.clone());
+    up.start_install(job.clone(), &ZH, repaint());
+    wait(&mut up, "改名失败");
+    let State::DownloadFailed { why, .. } = &up.state else {
+        panic!("{:?}", up.state);
+    };
+    assert!(why.contains(&good.file), "{why}");
+    assert!(!downloads_now.join(format!("{}.part", good.file)).exists());
+    std::fs::remove_dir_all(downloads_now.join(&good.file)).unwrap();
 
     // 没地方存（“下载”文件夹被换成了一个文件）
     up.opener = record_open;
