@@ -1,5 +1,5 @@
 #!/bin/bash
-# 编 Android 控制端 APK（debug）：先编 Rust 核心 .so，拷进 jniLibs，再跑 Gradle。
+# 编 Android 控制端 APK：设了 PEERDESK_KEYSTORE 时编 release（固定密钥签名，可覆盖安装），否则编 debug。先编 Rust 核心 .so，拷进 jniLibs，再跑 Gradle。
 # 前提：已跑过 scripts/android-setup.sh（SDK、NDK、Rust 的 Android 目标）。失败时说明原因并以非零退出，不静默。
 # 用法：scripts/android-build.sh [--skip-rust]   （--skip-rust：.so 已经编好，只跑 Gradle）
 set -euo pipefail
@@ -33,10 +33,19 @@ echo "已拷贝 .so（$(du -h "$JNI_DIR/libpeerdesk_mobile.so" | cut -f1)）到 
 # local.properties 不进仓库，sdk.dir 每次由这里写
 printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$ROOT/android/local.properties"
 
-echo "== Gradle assembleDebug =="
-(cd "$ROOT/android" && ./gradlew --no-daemon assembleDebug) \
+if [ -n "${PEERDESK_KEYSTORE:-}" ]; then
+  [ -f "$PEERDESK_KEYSTORE" ] || fail "PEERDESK_KEYSTORE 指向的文件不存在：$PEERDESK_KEYSTORE。"
+  [ -n "${PEERDESK_KEYSTORE_PASSWORD:-}" ] || fail "设了 PEERDESK_KEYSTORE 但没有 PEERDESK_KEYSTORE_PASSWORD。"
+  TASK=assembleRelease
+  APK="$ROOT/android/app/build/outputs/apk/release/app-release.apk"
+  echo "== Gradle assembleRelease（release，固定密钥签名）=="
+else
+  TASK=assembleDebug
+  APK="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
+  echo "== Gradle assembleDebug（debug，每台机器的调试密钥，不能覆盖安装别处编的包）=="
+fi
+(cd "$ROOT/android" && ./gradlew --no-daemon "$TASK") \
   || fail "Gradle 构建失败（见上面的输出）。首次构建要联网下载依赖；离线时会失败。"
 
-APK="$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
 [ -f "$APK" ] || fail "Gradle 说成功了，但没有找到 $APK。"
 echo "APK：$APK（$(du -h "$APK" | cut -f1)）"

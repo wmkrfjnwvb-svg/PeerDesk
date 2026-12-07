@@ -24,8 +24,10 @@ pub fn data_dir() -> std::path::PathBuf {
 }
 mod hwcheck;
 mod local;
+mod redact;
 mod remote;
 mod screen_check;
+pub mod sessionlog;
 mod source;
 pub mod unattended;
 pub mod vault;

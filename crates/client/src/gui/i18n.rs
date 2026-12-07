@@ -306,6 +306,10 @@ pub struct Strings {
     pub diag_records: &'static str,
     /// 连接记录开关的说明：记什么、不记什么、放在哪、存几份。
     pub diag_records_hint: &'static str,
+    /// 设置里“会话结束后上传诊断日志”开关的名字。
+    pub log_upload: &'static str,
+    /// 上传诊断日志的说明：上传什么、为什么、传到哪、去掉了什么、可以关。
+    pub log_upload_hint: &'static str,
     /// 没找到兜底用的系统中文字体：原因和办法。
     pub font_fallback_missing: &'static str,
     /// 主窗口：“这台电脑”。
@@ -1423,6 +1427,8 @@ pub const ZH: Strings = Strings {
     open_logs: "打开日志文件夹",
     diag_records: "连接记录",
     diag_records_hint: "每次连接在本机记下一份小记录（延迟、码率、帧率、丢包等数字），用来改进连接质量。不记画面、键盘鼠标内容、地址、设备码和电脑名。只存在本机的 records 文件夹里，最近 20 次或 200 MB。",
+    log_upload: "会话结束后上传诊断日志",
+    log_upload_hint: "每次远程会话结束后，自动把这次会话的日志行和会话记录上传到这台设备用的 PeerDesk 服务器（设置里填了自己的服务器就传给它，没填就是官方服务器），用来找出并修复卡顿和连接问题。上传前会去掉 IP 地址、MAC 地址和 Wi-Fi 名称。不含画面、键盘鼠标内容和密码。不需要的话可以随时关掉，关掉后不再上传。",
     font_fallback_missing:
         "系统里没找到中文字体，文件名里的生僻字会显示成方框。装上思源黑体（Linux 上是 fonts-noto-cjk 包）再重新打开程序。",
     this_pc: "这台电脑",
@@ -2046,6 +2052,8 @@ pub const EN: Strings = Strings {
     open_logs: "Open log folder",
     diag_records: "Diagnostic records",
     diag_records_hint: "Keeps a small record of each connection on this computer (latency, bitrate, frame rate, packet loss and similar numbers) to help improve connection quality. It never contains the screen, keyboard or mouse content, addresses, device codes or the computer name. Stored only in the records folder here: the last 20 sessions or 200 MB.",
+    log_upload: "Upload diagnostic logs when a session ends",
+    log_upload_hint: "When a remote session ends, this session's log lines and connection record are uploaded to the PeerDesk server this device uses (your own server if you set one in the settings, otherwise the official server), so lag and connection problems can be found and fixed. IP addresses, MAC addresses and Wi-Fi names are removed before upload. The screen, keyboard and mouse content and passwords are never included. You can turn this off at any time; nothing is uploaded once it is off.",
     font_fallback_missing:
         "No system CJK font was found, so rare characters in file names show as boxes. Install Noto Sans CJK (fonts-noto-cjk on Linux), then reopen the app.",
     this_pc: "This computer",

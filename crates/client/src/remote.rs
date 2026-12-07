@@ -464,6 +464,26 @@ pub(crate) fn upload_crash(
     })
 }
 
+/// 把会话日志传给服务器（用本机身份连接，整次上传最多 [`crate::sessionlog::TIMEOUT`]）。
+pub(crate) fn upload_session_log(
+    data_dir: &Path,
+    server: &Server,
+    upload: &peerdesk_core::sessionlog::Upload,
+) -> Result<peerdesk_net::rendezvous::LogUpload, NetError> {
+    let identity = Identity::load_or_create(data_dir)?;
+    runtime()?.block_on(async {
+        let node = Node::bind(any_for(server.addr), &identity, &Policy::recommended())?;
+        let result = tokio::time::timeout(
+            crate::sessionlog::TIMEOUT,
+            peerdesk_net::rendezvous::upload_session_log(&node, server, upload),
+        )
+        .await
+        .unwrap_or(Err(NetError::Timeout("上传会话日志")));
+        node.close();
+        result
+    })
+}
+
 /// `peerdesk host`。
 pub fn host(args: &[String], out: &mut dyn Write) -> u8 {
     let parsed = match parse_host(args) {

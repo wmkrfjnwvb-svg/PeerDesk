@@ -300,19 +300,57 @@ jobs:
           set -euo pipefail
           echo "ANDROID_HOME=$ANDROID_HOME"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865" > /dev/null
+      # 固定签名：密钥在 GitHub secrets 里，每次构建都用同一把，新包才能覆盖安装旧包（说明见 docs/android-signing.md）。
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::warning::没有配置 Android 签名密钥（ANDROID_KEYSTORE_B64、ANDROID_KEYSTORE_PASSWORD；复刻仓库、拉取请求或还没配置时会这样）。这个 APK 用每次运行新生成的调试签名，无法覆盖安装更早的版本。"
+            exit 0
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/peerdesk.jks"
+          echo "::add-mask::$KEYSTORE_PASSWORD"
+          {
+            echo "PEERDESK_KEYSTORE=$RUNNER_TEMP/peerdesk.jks"
+            echo "PEERDESK_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "PEERDESK_VERSION_CODE=${{ github.run_number }}"
+            echo "PEERDESK_COMMIT=$(git rev-parse --short=7 HEAD)"
+          } >> "$GITHUB_ENV"
       - name: Build APK
         run: scripts/android-build.sh
+      # 确认走了发布签名：只打印证书的 SHA-256 摘要，不涉及密钥和密码。
+      - name: Verify signature
+        run: |
+          set -euo pipefail
+          if [ -z "${PEERDESK_KEYSTORE:-}" ]; then
+            echo "调试签名（没有配置密钥），跳过校验"
+            exit 0
+          fi
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs android/app/build/outputs/apk/release/app-release.apk | grep -E "certificate SHA-256 digest"
       - name: Unit tests (JVM)
         run: ./gradlew --no-daemon testDebugUnitTest
         working-directory: android
       - name: Name
         if: ${{ contains(github.event.head_commit.message, '[android]') || contains(github.event.head_commit.message, '[pkg]') }}
-        run: echo "SHORT=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+        run: |
+          SHORT=$(git rev-parse --short=7 HEAD)
+          echo "SHORT=$SHORT" >> "$GITHUB_ENV"
+          if [ -n "${PEERDESK_KEYSTORE:-}" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk "peerdesk-$SHORT-android-arm64.apk"
+            echo "APK_PATH=peerdesk-$SHORT-android-arm64.apk" >> "$GITHUB_ENV"
+            echo "APK_NAME=peerdesk-$SHORT-android-arm64" >> "$GITHUB_ENV"
+          else
+            echo "APK_PATH=android/app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+            echo "APK_NAME=peerdesk-$SHORT-android-arm64-debug" >> "$GITHUB_ENV"
+          fi
       - uses: actions/upload-artifact@v4
         if: ${{ contains(github.event.head_commit.message, '[android]') || contains(github.event.head_commit.message, '[pkg]') }}
         with:
-          name: peerdesk-${{ env.SHORT }}-android-arm64-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: ${{ env.APK_NAME }}
+          path: ${{ env.APK_PATH }}
           if-no-files-found: error
           retention-days: 7
 
