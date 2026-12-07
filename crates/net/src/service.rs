@@ -635,6 +635,15 @@ async fn introduce(
     write_signal(send, &intro.to_controller).await
 }
 
+/// 登记时 NAT 结论的理由（写进日志）：`other` 是收到的、和登记地址不同的同一地址族探测包来源。
+fn nat_reason(nat: Nat, other: Option<SocketAddr>) -> String {
+    match (nat, other) {
+        (Nat::Easy, _) => "探测包和登记连接是同一个地址".to_owned(),
+        (Nat::Hard, Some(other)) => format!("探测包来自 {other}，换目的地就换端口"),
+        (Nat::Hard | Nat::Unknown, _) => "没收到同一地址族的探测包".to_owned(),
+    }
+}
+
 /// 判一台设备这次登记作为被控端的 NAT 类型（规则见 [`RegisterCheck`]），存进登记表，写日志。
 /// 收到和登记地址相同的探测包就结束；否则等满 [`JUDGE_STEPS`] 步。
 async fn judge_nat(
@@ -656,11 +665,7 @@ async fn judge_nat(
     };
     let nat = check.verdict();
     let kept = lock(&state.registry).set_nat(&device, conn, nat);
-    let why = match (nat, check.other()) {
-        (Nat::Easy, _) => "探测包和登记连接是同一个地址".to_owned(),
-        (Nat::Hard, Some(other)) => format!("探测包来自 {other}，换目的地就换端口"),
-        (Nat::Hard | Nat::Unknown, _) => "没收到同一地址族的探测包".to_owned(),
-    };
+    let why = nat_reason(nat, check.other());
     crate::note!(
         info,
         "设备 {} 被控端口的 NAT：{nat:?}（登记地址 {addr}，{why}，用时 {} ms）{}",
@@ -1003,6 +1008,40 @@ mod tests {
         // 没订阅的设备没有人收到
         push_presence(&registry, &outboxes, &[([9; 32], true)]);
         assert!(ok_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn nat_reasons_say_why() {
+        let other = SocketAddr::from(([1, 2, 3, 4], 6));
+        assert_eq!(nat_reason(Nat::Easy, None), "探测包和登记连接是同一个地址");
+        assert_eq!(
+            nat_reason(Nat::Hard, Some(other)),
+            "探测包来自 1.2.3.4:6，换目的地就换端口"
+        );
+        assert_eq!(nat_reason(Nat::Hard, None), "没收到同一地址族的探测包");
+        assert_eq!(nat_reason(Nat::Unknown, None), "没收到同一地址族的探测包");
+    }
+
+    /// 这次登记没在判（或者已经判完取走了）：等满之后什么也不改，登记表里没有结论。
+    #[tokio::test]
+    async fn judging_without_a_pending_check_changes_nothing() -> Result<(), NetError> {
+        let relay = RelayService::start(SocketAddr::from(([127, 0, 0, 1], 0)), None).await?;
+        let relay = Arc::new(relay);
+        let state = Arc::new(SignalState {
+            registry: Mutex::new(Registry::new()),
+            outboxes: Mutex::new(BTreeMap::new()),
+            relay: Some(Arc::clone(&relay)),
+            directory: Arc::new(LocalDirectory::new(Some(Arc::clone(&relay)), None)),
+            next_conn: AtomicU64::new(1),
+            codes: None,
+            crash_seen: Mutex::new(BTreeMap::new()),
+        });
+        let device = [7; 32];
+        let addr = SocketAddr::from(([1, 2, 3, 4], 5));
+        judge_nat(Arc::clone(&state), Arc::clone(&relay), device, 1, addr).await;
+        assert_eq!(lock(&state.registry).nat_of(&device), None);
+        assert!(relay.finish(device, 1).is_none());
+        Ok(())
     }
 
     #[test]
