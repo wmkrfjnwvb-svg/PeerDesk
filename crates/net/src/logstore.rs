@@ -265,7 +265,10 @@ mod tests {
         );
         let stored = store(&root, "0123456789abcdef", &up, DAY0 + 5).unwrap();
         assert_eq!(stored.bytes, 65);
-        assert_eq!(stored.id, "2026-12-07/0123456789abcdef-20261207T103045Z-host");
+        assert_eq!(
+            stored.id,
+            "2026-12-07/0123456789abcdef-20261207T103045Z-host"
+        );
         let names: Vec<String> = stored
             .files
             .iter()

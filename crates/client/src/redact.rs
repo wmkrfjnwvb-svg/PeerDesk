@@ -91,10 +91,9 @@ impl Redactor {
             .map_or(rest.len(), |(i, _)| i);
         let value_area = rest.get(sep_len..).unwrap_or_default();
         let (open, body) = match value_area.chars().next() {
-            Some(c @ ('"' | '\'' | '“' | '「' | '『')) => (
-                Some(c),
-                value_area.get(c.len_utf8()..).unwrap_or_default(),
-            ),
+            Some(c @ ('"' | '\'' | '“' | '「' | '『')) => {
+                (Some(c), value_area.get(c.len_utf8()..).unwrap_or_default())
+            }
             _ => (None, value_area),
         };
         let end = match open {
@@ -138,7 +137,7 @@ impl Redactor {
                 } else if c == ' '
                     && digits.len() < 9
                     && !digits.is_empty()
-                    && digits.len() % 3 == 0
+                    && digits.len().is_multiple_of(3)
                     && chars.peek().is_some_and(|(_, n)| n.is_ascii_digit())
                 {
                     // 组间空格，继续
@@ -209,7 +208,12 @@ impl Redactor {
     }
 
     /// 从 `start` 起是不是一个地址；是的话返回占位符和地址之后的位置。
-    fn address_at(&mut self, chars: &[char], start: usize, bracket: bool) -> Option<(String, usize)> {
+    fn address_at(
+        &mut self,
+        chars: &[char],
+        start: usize,
+        bracket: bool,
+    ) -> Option<(String, usize)> {
         let word_after = |at: usize| {
             chars
                 .get(at)
@@ -463,10 +467,7 @@ mod tests {
             r.line("Wi-Fi 名称：“咖啡馆”，信号弱"),
             "Wi-Fi 名称：“<Wi-Fi名3>”，信号弱"
         );
-        assert_eq!(
-            r.line("SSID: 老王家的WiFi, 5GHz"),
-            "SSID: <Wi-Fi名1>, 5GHz"
-        );
+        assert_eq!(r.line("SSID: 老王家的WiFi, 5GHz"), "SSID: <Wi-Fi名1>, 5GHz");
         // 只有关键字没有名字：原样
         assert_eq!(r.line("读取 SSID 失败"), "读取 SSID 失败");
         assert_eq!(r.line("ssid: "), "ssid: ");

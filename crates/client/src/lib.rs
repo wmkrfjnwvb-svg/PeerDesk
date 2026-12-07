@@ -23,8 +23,8 @@ pub fn data_dir() -> std::path::PathBuf {
     remote::default_data_dir()
 }
 mod hwcheck;
-mod redact;
 mod local;
+mod redact;
 mod remote;
 mod screen_check;
 pub mod sessionlog;

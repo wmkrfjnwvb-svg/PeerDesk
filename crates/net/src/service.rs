@@ -707,7 +707,14 @@ async fn introduce(
     let plan = intro
         .to_controller
         .punch()
-        .map(|p| format!("控制端 {:?}、被控端 {:?}，打洞方式 {:?}", p.me, p.peer, p.plan()))
+        .map(|p| {
+            format!(
+                "控制端 {:?}、被控端 {:?}，打洞方式 {:?}",
+                p.me,
+                p.peer,
+                p.plan()
+            )
+        })
         .unwrap_or_default();
     let probe = probe_of(&me).map_or_else(|| "没收到".to_owned(), |a| a.to_string());
     crate::note!(
@@ -715,7 +722,11 @@ async fn introduce(
         "牵线 {} → {}（NAT：{plan}；控制端探测包来自 {probe}；被控端的 NAT {}），中继{}",
         link.remote_addr(),
         to_hex(&target).get(..16).unwrap_or_default(),
-        if judged { "是登记时判的" } else { "还没判完，按探测表现比" },
+        if judged {
+            "是登记时判的"
+        } else {
+            "还没判完，按探测表现比"
+        },
         if relay.is_some() {
             "已分配"
         } else {
@@ -762,7 +773,11 @@ async fn judge_nat(
         "设备 {} 被控端口的 NAT：{nat:?}（登记地址 {addr}，{why}，用时 {} ms）{}",
         to_hex(&device).get(..16).unwrap_or_default(),
         started.elapsed().as_millis(),
-        if kept { "" } else { "；已重新登记，不用这次的结论" },
+        if kept {
+            ""
+        } else {
+            "；已重新登记，不用这次的结论"
+        },
     );
 }
 

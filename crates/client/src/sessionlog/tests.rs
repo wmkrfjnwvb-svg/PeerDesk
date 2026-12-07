@@ -79,7 +79,10 @@ fn only_lines_in_the_window_are_taken() {
     assert!(!got.contains("太早") && !got.contains("太晚") && !got.contains("很久以前"));
     assert_eq!(read_log(&dir.join("none"), &window()), "");
     // 续行出现在窗口外的行后面：一起丢掉
-    assert_eq!(lines_in_window("2026-12-07 08:30:00.000Z x\n续\n", 0, 1), "");
+    assert_eq!(
+        lines_in_window("2026-12-07 08:30:00.000Z x\n续\n", 0, 1),
+        ""
+    );
     assert_eq!(lines_in_window("乱七八糟\n", 0, u64::MAX), "");
     assert_eq!(
         line_time_ms("2026-12-07 08:30:00.250Z INFO"),
@@ -337,16 +340,16 @@ fn background_upload_runs_and_old_servers_are_remembered() {
             .unwrap(),
         );
         let accept = Arc::clone(&node);
-        let _ = tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             while let Some(Ok(link)) = accept.accept().await {
-                let _ = tokio::spawn(async move {
+                drop(tokio::spawn(async move {
                     if let Ok((_s, mut r)) = link.accept_stream().await {
                         let _ = peerdesk_net::stream::read_kind(&mut r).await;
                     }
                     link.close("unknown");
-                });
+                }));
             }
-        });
+        }));
         (
             Server {
                 addr: node.local_addr().unwrap(),

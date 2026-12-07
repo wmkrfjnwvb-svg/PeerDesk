@@ -187,7 +187,7 @@ fn fit_log(text: &str, budget: usize) -> Vec<u8> {
         if packed.len() <= budget {
             return packed;
         }
-        if lines.is_empty() {
+        if lines.len() <= 1 {
             return Vec::new();
         }
         lines = lines.split_off(lines.len() / 2);

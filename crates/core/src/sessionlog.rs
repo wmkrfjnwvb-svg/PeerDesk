@@ -262,7 +262,13 @@ mod tests {
         assert_eq!(Role::Controller.name(), "controller");
         assert_eq!(PartKind::Log.extension(), "log.gz");
         assert_eq!(PartKind::Record.extension(), "pdsr.gz");
-        for s in [STATUS_OK, STATUS_TOO_OFTEN, STATUS_FULL, STATUS_DISABLED, 99] {
+        for s in [
+            STATUS_OK,
+            STATUS_TOO_OFTEN,
+            STATUS_FULL,
+            STATUS_DISABLED,
+            99,
+        ] {
             assert!(!status_text(s).is_empty());
         }
     }

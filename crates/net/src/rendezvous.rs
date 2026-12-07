@@ -419,8 +419,7 @@ pub async fn upload_session_log(
         send.write_all(&body)
             .await
             .map_err(|e| NetError::Closed(e.to_string()))?;
-        send.finish()
-            .map_err(|e| NetError::Closed(e.to_string()))?;
+        send.finish().map_err(|e| NetError::Closed(e.to_string()))?;
         crate::stream::read_log_ack(&mut recv)
             .await
             .map(LogUpload::Stored)
@@ -574,7 +573,9 @@ pub fn inbound_route(addr: SocketAddr) -> PathKind {
             PathKind::Lan
         }
         std::net::IpAddr::V4(_) => PathKind::Public,
-        std::net::IpAddr::V6(_) => peerdesk_core::paths::local_kind(&SocketAddr::new(ip, addr.port())),
+        std::net::IpAddr::V6(_) => {
+            peerdesk_core::paths::local_kind(&SocketAddr::new(ip, addr.port()))
+        }
     }
 }
 
@@ -979,7 +980,10 @@ async fn dial_on(
     let direct_tried = format!(
         "直连候选试了 {} 条，通了 {} 条",
         race.candidates.iter().filter(|c| c.kind.direct()).count(),
-        race.measured.iter().filter(|m| m.candidate.kind.direct()).count(),
+        race.measured
+            .iter()
+            .filter(|m| m.candidate.kind.direct())
+            .count(),
     );
     let relay_us = race.relay_rtt_us();
 
@@ -1292,10 +1296,18 @@ mod tests {
         let route = |a: &str| inbound_route(a.parse().unwrap());
         assert_eq!(route("127.0.0.1:5000"), PathKind::Relay);
         assert_eq!(route("[::1]:5000"), PathKind::Relay);
-        assert_eq!(route("[::ffff:127.0.0.1]:5000"), PathKind::Relay, "双栈端口看到的 IPv4");
+        assert_eq!(
+            route("[::ffff:127.0.0.1]:5000"),
+            PathKind::Relay,
+            "双栈端口看到的 IPv4"
+        );
         assert_eq!(route("192.168.1.9:5000"), PathKind::Lan);
         assert_eq!(route("[::ffff:10.0.0.9]:5000"), PathKind::Lan);
-        assert_eq!(route("100.72.1.2:5000"), PathKind::Lan, "运营商级 NAT 的内侧");
+        assert_eq!(
+            route("100.72.1.2:5000"),
+            PathKind::Lan,
+            "运营商级 NAT 的内侧"
+        );
         assert_eq!(route("169.254.1.2:5000"), PathKind::Lan);
         assert_eq!(route("100.128.1.2:5000"), PathKind::Public);
         assert_eq!(route("203.0.113.9:5000"), PathKind::Public);

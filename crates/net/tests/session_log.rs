@@ -45,7 +45,12 @@ fn start(data: Option<&std::path::Path>) -> (Server, SignalService) {
 }
 
 fn client() -> Node {
-    Node::bind(any(), &Identity::generate().unwrap(), &Policy::recommended()).unwrap()
+    Node::bind(
+        any(),
+        &Identity::generate().unwrap(),
+        &Policy::recommended(),
+    )
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
