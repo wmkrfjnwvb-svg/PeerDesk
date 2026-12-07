@@ -255,6 +255,26 @@ fn report_texts() {
 }
 
 #[test]
+fn too_big_records_are_left_out_but_the_log_still_goes() {
+    let dir = temp("bigrun");
+    let client = dir.join("client");
+    write_logs(&client);
+    let records = client.join(crate::diag_record::DIR);
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(
+        records.join("20261207T083100Z-0a0b0c0d-host.pdsr"),
+        noise(MAX_UPLOAD + 1024, 5),
+    )
+    .unwrap();
+    let (server, _signal, _rt) = start_server(&dir.join("server"));
+    assert!(matches!(
+        run(&client, &server, Role::Host, &window()),
+        Outcome::Uploaded(..)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn size_texts() {
     assert_eq!(size_text(0), "1 KB");
     assert_eq!(size_text(2048), "2 KB");
