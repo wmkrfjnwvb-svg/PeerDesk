@@ -354,7 +354,7 @@ fn an_unusable_data_directory_fails_cleanly() {
         },
     };
     assert!(run_check(&job, &ours()).is_err());
-    let r = run_download(&job, &manifest("abc", 5), &tmp.0.join("x"), |_| {});
+    let r = run_download(&job, &manifest("abc", 5), &tmp.0.join("x"), &mut |_| {});
     assert!(matches!(r, Err(DownloadError::Net(_))), "{r:?}");
 }
 

@@ -527,7 +527,22 @@ pub async fn download(
     dest: &Path,
     mut progress: impl FnMut(u64) + Send,
 ) -> Result<(), DownloadError> {
-    let result = download_inner(node, server, manifest, dest, &mut progress).await;
+    // 真正的逻辑不带泛型：同一份代码只生成一份，不会因为每个调用方的闭包类型不同而复制
+    download_dyn(node, server, manifest, dest, &mut progress).await
+}
+
+/// 同 [`download`]，进度回调用 trait 对象。
+///
+/// # Errors
+/// 见 [`DownloadError`]。
+pub async fn download_dyn(
+    node: &Node,
+    server: &Server,
+    manifest: &Manifest,
+    dest: &Path,
+    progress: &mut (dyn FnMut(u64) + Send),
+) -> Result<(), DownloadError> {
+    let result = download_inner(node, server, manifest, dest, progress).await;
     if result.is_err() {
         let _ = tokio::fs::remove_file(dest).await;
     }
@@ -539,7 +554,7 @@ async fn download_inner(
     server: &Server,
     manifest: &Manifest,
     dest: &Path,
-    progress: &mut (impl FnMut(u64) + Send),
+    progress: &mut (dyn FnMut(u64) + Send),
 ) -> Result<(), DownloadError> {
     let link = node.connect(server.addr, server.pin.as_ref()).await?;
     let (mut send, mut recv) = link.open_stream().await?;

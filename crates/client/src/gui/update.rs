@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use peerdesk_core::crypto::Policy;
 use peerdesk_core::update::{Manifest, Request};
 use peerdesk_net::rendezvous::Server;
-use peerdesk_net::updates::{check, download, DownloadError, Found};
+use peerdesk_net::updates::{check, download_dyn, DownloadError, Found};
 use peerdesk_net::{Identity, NetError, Node};
 
 use super::i18n::Strings;
@@ -266,12 +266,12 @@ pub fn run_download(
     job: &Job,
     manifest: &Manifest,
     dest: &Path,
-    progress: impl FnMut(u64) + Send,
+    progress: &mut (dyn FnMut(u64) + Send),
 ) -> Result<(), DownloadError> {
     let runtime = crate::remote::runtime()?;
     runtime.block_on(async {
         let node = bind(job)?;
-        let result = download(&node, &job.server, manifest, dest, progress).await;
+        let result = download_dyn(&node, &job.server, manifest, dest, progress).await;
         node.close();
         result
     })
@@ -382,7 +382,7 @@ impl Updater {
         let opener = self.opener;
         let dir = download_dir(self.home.as_deref(), &std::env::temp_dir());
         std::thread::spawn(move || {
-            let result = install(&job, &manifest, &dir, s, opener, |done| {
+            let result = install(&job, &manifest, &dir, s, opener, &mut |done| {
                 let _ = tx.send(Msg::Progress(done));
                 repaint();
             });
@@ -468,14 +468,14 @@ fn install(
     dir: &Path,
     s: &Strings,
     opener: fn(&Path) -> Result<(), String>,
-    mut progress: impl FnMut(u64) + Send,
+    progress: &mut (dyn FnMut(u64) + Send),
 ) -> Result<PathBuf, String> {
     let final_path = dir.join(&manifest.file);
     let part = dir.join(format!("{}.part", manifest.file));
     // 只在百分比变了才通知界面，不要每个数据块都唤醒一次
     let mut last = u64::MAX;
     let total = manifest.size;
-    run_download(job, manifest, &part, |done| {
+    run_download(job, manifest, &part, &mut |done| {
         let now = percent(done, total);
         if now != last {
             last = now;
