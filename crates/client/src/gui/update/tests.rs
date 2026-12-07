@@ -105,7 +105,7 @@ fn every_state_has_a_label_and_a_click() {
             "已是最新版本 0.1.0",
             Click::Check,
         ),
-        (State::NoUpdates, "这台服务器不提供更新", Click::Check),
+        (State::NoUpdates, "这台服务器不支持更新", Click::Check),
         (
             State::Available(m.clone()),
             "有新版本 v0.1.0 · abc1234 · 下载并安装",
@@ -584,7 +584,7 @@ fn automatic_checks_stay_quiet_but_clicks_report_problems() {
     assert!(up.poll(Instant::now(), &ZH));
     assert_eq!(up.state, State::Failed("连不上".into()));
 
-    // 旧版服务器不认识更新请求：自动检查静默，手动检查说“不提供更新”
+    // 旧版服务器不认识更新请求：自动检查静默，手动检查说“不支持更新”
     let old = {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let server = rt.block_on(async {

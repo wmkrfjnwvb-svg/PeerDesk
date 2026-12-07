@@ -98,7 +98,7 @@ pub enum State {
     Checking,
     /// 已是最新（带着当前版本号）。
     UpToDate(String),
-    /// 服务器不提供更新（旧版服务器）。
+    /// 服务器没有更新功能（旧版服务器）。
     NoUpdates,
     /// 有新版本，等用户点下载。
     Available(Manifest),

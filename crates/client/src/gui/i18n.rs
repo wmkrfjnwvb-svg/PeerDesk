@@ -864,7 +864,7 @@ pub struct Strings {
     pub update_failed: &'static str,
     /// 服务器的回复看不懂。
     pub update_bad_reply: &'static str,
-    /// 旧版服务器不认识更新请求。
+    /// 旧版服务器没有更新功能。
     pub update_none: &'static str,
     /// 主窗口里的提示：有新版本，{version} 是“v0.1.0 · abc1234”。
     pub update_notice: &'static str,
@@ -886,7 +886,7 @@ pub struct Strings {
     pub update_err_hash: &'static str,
     /// 下载失败的原因：服务器上已经没有这个包。
     pub update_err_missing: &'static str,
-    /// 下载失败的原因：服务器正忙。
+    /// 下载失败的原因：同时下载的人太多。
     pub update_err_busy: &'static str,
     /// 更多菜单：官网。
     pub website: &'static str,
@@ -1712,7 +1712,7 @@ pub const ZH: Strings = Strings {
     update_available: "有新版本 {version} · 下载并安装",
     update_failed: "连不上更新服务器：{why}",
     update_bad_reply: "更新服务器的回复看不懂",
-    update_none: "这台服务器不提供更新",
+    update_none: "这台服务器不支持更新",
     update_notice: "有新版本 {version}",
     update_install: "下载并安装",
     update_downloading: "正在下载新版本 {percent}%",
@@ -1722,8 +1722,8 @@ pub const ZH: Strings = Strings {
     update_open_failed: "新版本已下载到 {path}，但打不开：{why}",
     update_err_size: "下载的文件大小不对，已删除",
     update_err_hash: "下载的文件没通过校验（传输出错或被改动），已删除",
-    update_err_missing: "服务器上已经没有这个安装包，请稍后再检查更新",
-    update_err_busy: "服务器正忙，请稍后重试",
+    update_err_missing: "服务器上已经没有这个安装包，请重新检查更新",
+    update_err_busy: "下载的人太多了，请再试一次",
     website: "官网",
     home_title: "首页",
     home_this_hint: "把设备码和密码告诉对方，对方就能连接这台电脑。",

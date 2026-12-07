@@ -35,7 +35,7 @@ pub const MAX_DEPTH: usize = 2;
 pub const MAX_DOWNLOADS: usize = 8;
 /// 查询等回答最多多久。
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
-/// 下载时，这么久收不到一点数据就放弃。
+/// 下载时，这么久收不到（或发不出）一点数据就放弃。
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// 每次读写的块大小。
 const CHUNK: usize = 64 * 1024;
@@ -414,7 +414,11 @@ async fn send_file(
         let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
             break;
         };
-        send.write_all(chunk).await.map_err(closed)?;
+        // 对方不读了（流量控制卡住）：放弃，别让这个下载名额一直被占着
+        tokio::time::timeout(STALL_TIMEOUT, send.write_all(chunk))
+            .await
+            .map_err(|_| NetError::Timeout("发送更新包时对方不再接收"))?
+            .map_err(closed)?;
         sent = sent.saturating_add(n as u64);
     }
     send.finish().map_err(closed)?;
