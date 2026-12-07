@@ -20,6 +20,29 @@ pub const FILE: &str = "peerdesk.log";
 /// 轮换出去的旧文件名。
 pub const OLD_FILE: &str = "peerdesk.1.log";
 
+/// 预览期间我们自己的代码按 Debug 级别写日志（第三方库仍然只到 Info，见 [`debug_allowed`]）。
+///
+/// 1.0 发布前改成 `false`：Debug 日志量大，8 MB 的轮换文件会很快被冲掉，只有预览期排查问题才值得。
+pub const PREVIEW_DEBUG: bool = true;
+
+/// 日志器的最高级别：预览期是 Debug，否则 Info。
+#[must_use]
+pub const fn max_level() -> log::LevelFilter {
+    if PREVIEW_DEBUG {
+        log::LevelFilter::Debug
+    } else {
+        log::LevelFilter::Info
+    }
+}
+
+/// 这个目标的 Debug 记录要不要写？只有我们自己的：模块路径（`peerdesk_net::host`，
+/// 即各 crate 的名字 `peerdesk-*`）和自定义目标（`peerdesk::stats`）。
+/// 第三方库（`quinn_proto`、`rustls`）的 Debug 是协议内部细节，会把日志冲掉。
+#[must_use]
+fn debug_allowed(target: &str) -> bool {
+    target == "peerdesk" || target.starts_with("peerdesk_") || target.starts_with("peerdesk::")
+}
+
 /// 写文件的日志器。
 #[derive(Debug)]
 pub struct FileLog {
@@ -82,7 +105,13 @@ impl FileLog {
 impl log::Log for FileLog {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
         // 只记我们自己的日志；第三方库（QUIC、TLS）的调试信息太多。
-        metadata.target().starts_with("peerdesk") && metadata.level() <= log::Level::Info
+        let level = metadata.level();
+        let target = metadata.target();
+        if level <= log::Level::Info {
+            target.starts_with("peerdesk")
+        } else {
+            PREVIEW_DEBUG && level == log::Level::Debug && debug_allowed(target)
+        }
     }
 
     fn log(&self, record: &log::Record<'_>) {
@@ -108,7 +137,7 @@ pub fn init(dir: &Path, echo: bool) {
 pub fn init_with(dir: &Path, max_bytes: u64, echo: bool) {
     let logger = Box::new(FileLog::new(dir, max_bytes, echo));
     if log::set_boxed_logger(logger).is_ok() {
-        log::set_max_level(log::LevelFilter::Info);
+        log::set_max_level(max_level());
         log::info!(
             "PeerDesk {} 启动，系统 {} {}",
             env!("CARGO_PKG_VERSION"),
@@ -194,7 +223,10 @@ mod tests {
         let log = FileLog::new(&dir, 40, true);
         let meta = |target, level| log::Metadata::builder().target(target).level(level).build();
         assert!(log.enabled(&meta("peerdesk::stats", log::Level::Info)));
-        assert!(!log.enabled(&meta("peerdesk", log::Level::Debug)));
+        assert!(log.enabled(&meta("peerdesk", log::Level::Debug)));
+        assert!(log.enabled(&meta("peerdesk_net::host", log::Level::Debug)));
+        assert!(!log.enabled(&meta("peerdesk", log::Level::Trace)));
+        assert!(!log.enabled(&meta("quinn_proto::connection", log::Level::Debug)));
         assert!(!log.enabled(&meta("quinn_proto", log::Level::Info)));
         let record = log::Record::builder()
             .target("peerdesk::stats")
@@ -220,6 +252,22 @@ mod tests {
         let blocked = FileLog::new(&dir.join(FILE), 40, false);
         blocked.write_line("lost");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_only_for_our_targets() {
+        for ours in [
+            "peerdesk",
+            "peerdesk_net::host",
+            "peerdesk_core",
+            "peerdesk::stats",
+        ] {
+            assert!(debug_allowed(ours), "{ours}");
+        }
+        for theirs in ["quinn_proto::connection", "rustls::client", "peerdeskx", ""] {
+            assert!(!debug_allowed(theirs), "{theirs}");
+        }
+        assert_eq!(max_level(), log::LevelFilter::Debug);
     }
 
     /// 打开全局日志：第二次调用不起作用。之后这个测试进程里其他测试的日志也写进这个目录。
