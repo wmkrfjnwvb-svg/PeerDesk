@@ -27,11 +27,12 @@ use super::explorer::{
     DropPlan, MenuCtx, MenuEntry, Mods, Nav, Note, Picked, RenameEdit, Reveal, Row, Side, SortKey,
     Step,
 };
-use super::files::{child, parent, size_text, time_text, Pane};
+use super::files::{child, parent, size_text, time_text, window_title, Pane};
+use super::files_paths::{self, Fallback, FilePaths};
 use super::i18n::Strings;
 use super::paste::{self, CloseChoice, Job};
 use super::paste_window;
-use super::theme::{font, icon, pad, radius, size, space, text, Palette, Weight};
+use super::theme::{font, icon, pad, radius, size, space, Palette};
 use super::transfers::{Direction, Queue, Runner, State};
 
 /// 一行的高度。
@@ -66,6 +67,14 @@ const DEMO_ENV: &str = "PEERDESK_GUI_XFER_DEMO";
 /// 截图台场景里的那台设备。
 const DEMO_DEVICE: &str = "demo-mac-mini";
 
+/// 一个会话在窗口里的样子。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seat {
+    title: String,
+    name: String,
+    os: PeerOs,
+}
+
 #[derive(Debug)]
 /// 一个可以连的会话：标题和连接（对方不支持文件管理或还没连上时为 `None`）。
 pub struct Session {
@@ -73,6 +82,8 @@ pub struct Session {
     pub title: String,
     /// 连接。
     pub link: Option<Arc<Link>>,
+    /// 对方的电脑名（握手后才知道；不知道时是设备码）。
+    pub name: String,
     /// 会话的状态：窗口自己说连接进度和没连上的原因（点“文件”不弹远程画面窗口）。
     pub phase: super::state::ViewPhase,
 }
@@ -165,6 +176,14 @@ pub struct FilesWindow {
     data_dir: PathBuf,
     /// 选中的会话（标题）。
     session: Option<String>,
+    /// 记住的路径（本机一个，对方每台设备一个）。
+    paths: FilePaths,
+    /// 对方栏起点（记的路径）打不开时退回哪里。
+    fallback: Option<Fallback>,
+    /// 现有的会话（标题、电脑名、系统）：窗口标题和换设备的下拉用，每帧更新。
+    roster: Vec<Seat>,
+    /// 窗口标题现在是什么（变了才发给系统）。
+    title_shown: String,
     /// 这个会话的连接（换了连接要重新列对方的目录）。
     link_seen: Option<usize>,
     pending: Vec<Pending>,
@@ -193,6 +212,11 @@ impl std::fmt::Debug for FilesWindow {
     }
 }
 
+/// 会话标题里的设备码（或地址）：`PeerDesk — 123 456 789` → `123 456 789`。记路径时用它认设备。
+fn device_code(title: &str) -> &str {
+    title.trim_start_matches("PeerDesk — ")
+}
+
 fn mac() -> bool {
     cfg!(target_os = "macos")
 }
@@ -201,13 +225,22 @@ impl FilesWindow {
     /// 创建（读回上次的传输记录，本机栏打开主目录）。
     #[must_use]
     pub fn new(data_dir: PathBuf, s: &'static Strings) -> Self {
+        let paths = FilePaths::load(&data_dir);
         let mut local = Pane {
             places: peerdesk_net::browse::places(),
             ..Pane::default()
         };
-        if let Some(home) = local.places.first().map(|p| p.path.clone()) {
-            let reply = peerdesk_net::browse::list(&home);
-            local.navigate(&home, reply);
+        // 起点：上次的路径（还在就去），否则桌面（没有桌面用主目录）
+        let start = [
+            paths.local().map(str::to_owned),
+            files_paths::default_start(&local.places).map(|p| p.path.clone()),
+            local.places.first().map(|p| p.path.clone()),
+        ];
+        for path in start.into_iter().flatten() {
+            let reply = peerdesk_net::browse::list(&path);
+            if local.navigate(&path, reply) {
+                break;
+            }
         }
         let mut window = Self {
             open: false,
@@ -226,6 +259,10 @@ impl FilesWindow {
             demo: None,
             data_dir,
             session: None,
+            paths,
+            fallback: None,
+            roster: Vec::new(),
+            title_shown: String::new(),
             link_seen: None,
             pending: Vec::new(),
             note: None,
@@ -527,7 +564,9 @@ impl FilesWindow {
             Side::Local => {
                 let reply = peerdesk_net::browse::list(&path);
                 if nav {
-                    self.local.navigate(&path, reply);
+                    if self.local.navigate(&path, reply) && self.paths.set_local(&path) {
+                        self.save_paths();
+                    }
                 } else {
                     self.local.listed(&path, reply);
                 }
@@ -607,18 +646,32 @@ impl FilesWindow {
         pane.selection.prune(&rows);
     }
 
+    /// 把记住的路径存进数据目录（存不了只记日志：记路径只是方便）。
+    fn save_paths(&self) {
+        if let Err(e) = self.paths.save(&self.data_dir) {
+            log::warn!("保存文件管理的路径失败：{e}");
+        }
+    }
+
     /// 收对方的回答。
     fn collect(&mut self, link: Option<&Arc<Link>>) {
         use std::sync::mpsc::TryRecvError::{Disconnected, Empty};
         let mut still = Vec::new();
         let mut relist = false;
-        let mut go_home = None;
+        let mut go_to = None;
         for p in std::mem::take(&mut self.pending) {
             match p {
                 Pending::Places(rx) => match rx.try_recv() {
                     Ok(Ok(Reply::Places(places))) => {
-                        // 对方的主目录（第一个位置）作为起点
-                        go_home = places.first().map(|home| home.path.clone());
+                        // 起点：这台设备上次的路径，没有（或已经没了）就是对方说的桌面
+                        let saved = self
+                            .session
+                            .as_deref()
+                            .and_then(|t| self.paths.remote(device_code(t)));
+                        if let Some((path, fallback)) = files_paths::remote_start(saved, &places) {
+                            go_to = Some(path);
+                            self.fallback = fallback;
+                        }
                         self.remote.places = places;
                     }
                     Ok(Ok(other)) => {
@@ -631,7 +684,19 @@ impl FilesWindow {
                 Pending::List { path, nav, rx } => match rx.try_recv() {
                     Ok(Ok(reply)) => {
                         if nav {
-                            self.remote.navigate(&path, reply);
+                            // 记的路径打不开（删了、改名了）：退回桌面，不报错
+                            let failed = !matches!(reply, Reply::List { .. });
+                            if let Some(then) = Fallback::settle(&mut self.fallback, &path, failed)
+                            {
+                                self.remote.loading = false;
+                                go_to = Some(then);
+                            } else if self.remote.navigate(&path, reply) {
+                                let key =
+                                    self.session.as_deref().map(device_code).unwrap_or_default();
+                                if self.paths.set_remote(key, &path) {
+                                    self.save_paths();
+                                }
+                            }
                         } else {
                             self.remote.listed(&path, reply);
                         }
@@ -669,8 +734,8 @@ impl FilesWindow {
             }
         }
         self.pending.extend(still);
-        if let Some(home) = go_home {
-            self.go(Side::Remote, home, link);
+        if let Some(path) = go_to {
+            self.go(Side::Remote, path, link);
         } else if relist {
             self.refresh(Side::Remote, link);
         }
@@ -839,6 +904,7 @@ impl FilesWindow {
                     | Request::MakeDir { .. }
                     | Request::MakeFile { .. }
                     | Request::Put { .. }
+                    | Request::EmptyDirs { .. }
                     | Request::Get { .. } => Reply::Done,
                 };
                 if let Reply::Failed(why) = reply {
@@ -923,7 +989,11 @@ impl FilesWindow {
         match side {
             Side::Local => match peerdesk_net::browse::make(&dir, &name, folder) {
                 Reply::Failed(why) => self.local.error = Some(why),
-                Reply::Places(_) | Reply::List { .. } | Reply::Done | Reply::Ready => {
+                Reply::Places(_)
+                | Reply::Dirs(_)
+                | Reply::List { .. }
+                | Reply::Done
+                | Reply::Ready => {
                     self.reveal(Side::Local, &dir, vec![name], true, link);
                     self.refresh(Side::Local, link);
                 }
@@ -1201,6 +1271,17 @@ impl FilesWindow {
             self.session = sessions.first().map(|s| s.title.clone());
         }
         let link = self.link(sessions).cloned();
+        self.roster = sessions
+            .iter()
+            .map(|s| Seat {
+                title: s.title.clone(),
+                name: s.name.clone(),
+                os: s
+                    .link
+                    .as_ref()
+                    .map_or(PeerOs::Unknown, |l| l.peer_caps().os()),
+            })
+            .collect();
         self.up = sessions
             .iter()
             .filter(|s| s.link.is_some())
@@ -1214,6 +1295,9 @@ impl FilesWindow {
             let key = link.as_ref().map(|l| Arc::as_ptr(l) as usize);
             if key != self.link_seen {
                 self.link_seen = key;
+                // 上一台设备还没回的请求不能落到这台的栏里
+                self.pending.clear();
+                self.fallback = None;
                 self.remote = Pane::default();
                 self.remote_ui = PaneUi::default();
                 self.clip = self.clip.take().filter(|c| c.side == Side::Local);
@@ -1257,7 +1341,7 @@ impl FilesWindow {
             || self.jobs.iter().any(Job::preparing);
         if self.open {
             let builder = ViewportBuilder::default()
-                .with_title(self.s.fm_title)
+                .with_title(self.window_title())
                 .with_inner_size([1100.0, 760.0])
                 .with_min_inner_size([640.0, 420.0]);
             ctx.show_viewport_immediate(self.id, builder, |ctx, _| {
@@ -1561,49 +1645,12 @@ impl FilesWindow {
         }
         self.keys(ctx, link);
 
-        egui::TopBottomPanel::top("files-top")
-            .frame(
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .inner_margin(pad(space::S16, space::S10)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = space::S10;
-                    ui.label(
-                        text(self.s.fm_peer_device, font::SMALL, Weight::Medium).color(p.muted),
-                    );
-                    let current = self
-                        .session
-                        .clone()
-                        .unwrap_or_else(|| self.s.fm_no_session.into());
-                    egui::ComboBox::from_id_salt("files-session")
-                        .selected_text(current)
-                        .show_ui(ui, |ui| {
-                            for s in sessions {
-                                if ui
-                                    .selectable_label(
-                                        self.session.as_deref() == Some(&s.title),
-                                        &s.title,
-                                    )
-                                    .clicked()
-                                {
-                                    self.session = Some(s.title.clone());
-                                }
-                            }
-                        });
-                    if sessions.is_empty() {
-                        ui.label(RichText::new(self.s.fm_need_session).color(p.muted));
-                    } else if link.is_none() {
-                        ui.label(RichText::new(self.s.fm_old_or_offline).color(p.relay.text));
-                    } else if !Self::ops(Side::Remote, link) {
-                        ui.label(RichText::new(self.s.fm_old_ops).color(p.relay.text));
-                    }
-                    if let Some(note) = &self.note {
-                        ui.label(RichText::new(note).color(p.relay.text));
-                    }
-                });
-            });
+        // 窗口标题跟着当前会话：对方的名字、系统、设备码
+        let title = self.window_title();
+        if title != self.title_shown {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title_shown = title;
+        }
 
         // 连接进度、没连上的原因：点“文件”不弹远程画面窗口，用户只能在这里看到
         if let Some(current) = self
@@ -1673,6 +1720,24 @@ impl FilesWindow {
         self.drag_image(ctx, &p);
     }
 
+    /// 现在的窗口标题：选中了会话就带上对方的名字、系统和设备码，没有就是原来的“PeerDesk — 文件管理”。
+    fn window_title(&self) -> String {
+        let Some(title) = self.session.as_deref() else {
+            return self.s.fm_title.to_owned();
+        };
+        let seat = self.roster.iter().find(|s| s.title == title);
+        let os = seat
+            .filter(|s| s.os != PeerOs::Unknown)
+            .map(|s| super::assistant::os_label(s.os, self.s));
+        window_title(
+            self.s.fm_title_peer,
+            seat.map_or("", |s| s.name.as_str()),
+            os,
+            device_code(title),
+            (self.s.fm_os_open, self.s.fm_os_close),
+        )
+    }
+
     /// 拖动时跟着鼠标的“拖影”：图标、第一项的名字，多于一项时带个数。
     fn drag_image(&self, ctx: &egui::Context, p: &Palette) {
         let Some(dragged) = egui::DragAndDrop::payload::<Dragged>(ctx) else {
@@ -1722,12 +1787,16 @@ impl FilesWindow {
         };
         ui.horizontal(|ui| {
             let focused = self.focus == side;
-            ui.label(
-                RichText::new(title)
-                    .strong()
-                    .size(font::SUBTITLE)
-                    .color(if focused { p.ink } else { p.muted }),
-            );
+            let heading = RichText::new(title)
+                .strong()
+                .size(font::SUBTITLE)
+                .color(if focused { p.ink } else { p.muted });
+            if side == Side::Remote && self.roster.len() > 1 {
+                // 连着好几台设备时，“对方”是个下拉：在这里换设备（窗口标题跟着变）
+                self.peer_picker(ui, heading);
+            } else {
+                ui.label(heading);
+            }
             // 预置位置
             let places = self.pane(side).places.clone();
             egui::ComboBox::from_id_salt(("places", title))
@@ -1771,11 +1840,31 @@ impl FilesWindow {
                 self.new_item(side, false, None, link);
             }
         });
-        // 路径（可以手输，回车跳过去）
-        let mut path = self.pane(side).path.clone();
-        let edit = ui.add(egui::TextEdit::singleline(&mut path).desired_width(f32::INFINITY));
-        if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            self.go(side, path, link);
+        // 位置栏：可以手输。回车跳过去；路径不存在就在下面报错、输入留着让用户改；Esc 放弃，回到当前路径
+        let mut typed = self.pane(side).addr_text().to_owned();
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut typed)
+                .id_salt(("address", title))
+                .desired_width(f32::INFINITY),
+        );
+        if edit.changed() {
+            self.pane(side).edit_addr(typed.clone());
+        }
+        let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+        if esc && (edit.has_focus() || edit.lost_focus()) {
+            self.pane(side).cancel_addr();
+            edit.surrender_focus();
+        } else if edit.lost_focus() && enter {
+            let target = typed.trim().to_owned();
+            if !target.is_empty() {
+                self.go(side, target, link);
+            }
+            // 本机栏当场就知道结果：去不了就把光标留在栏里
+            if self.pane(side).addr.is_some() && self.pane(side).error.is_some() {
+                edit.request_focus();
+            }
+        } else if !edit.has_focus() {
+            self.pane(side).addr_blurred();
         }
         if let Some(err) = self.pane(side).error.clone() {
             ui.horizontal_wrapped(|ui| {
@@ -1819,7 +1908,70 @@ impl FilesWindow {
             if self.pane(side).tree.truncated {
                 ui.label(RichText::new(self.s.fm_too_many).color(p.relay.text));
             }
+            if side == Side::Remote {
+                self.remote_notice(ui, p, link);
+            }
         });
+    }
+
+    /// 对方栏的提示：没有会话、连接还没好或对方不支持、对方版本旧（原来在窗口顶栏，现在跟着对方栏）。
+    fn remote_notice(&self, ui: &mut egui::Ui, p: &Palette, link: Option<&Arc<Link>>) {
+        let notice = if self.roster.is_empty() {
+            Some((self.s.fm_need_session, p.muted))
+        } else if link.is_none() {
+            Some((self.s.fm_old_or_offline, p.relay.text))
+        } else if !Self::ops(Side::Remote, link) {
+            Some((self.s.fm_old_ops, p.relay.text))
+        } else {
+            None
+        };
+        if let Some((message, color)) = notice {
+            ui.add(egui::Label::new(RichText::new(message).color(color)).truncate());
+        }
+        if let Some(note) = &self.note {
+            ui.add(egui::Label::new(RichText::new(note).color(p.relay.text)).truncate());
+        }
+    }
+
+    /// 一台会话在下拉里的写法：名字（系统）设备码。
+    fn seat_text(&self, seat: &Seat) -> String {
+        let os = (seat.os != PeerOs::Unknown).then(|| super::assistant::os_label(seat.os, self.s));
+        window_title(
+            "",
+            &seat.name,
+            os,
+            device_code(&seat.title),
+            (self.s.fm_os_open, self.s.fm_os_close),
+        )
+        .trim_start_matches(" - ")
+        .trim()
+        .to_owned()
+    }
+
+    /// 对方栏标题上的下拉：连着好几台设备时在这里换。
+    fn peer_picker(&mut self, ui: &mut egui::Ui, heading: RichText) {
+        let current = self
+            .roster
+            .iter()
+            .find(|s| Some(s.title.as_str()) == self.session.as_deref())
+            .map(|s| self.seat_text(s))
+            .unwrap_or_default();
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("files-session")
+            .selected_text(heading)
+            .show_ui(ui, |ui| {
+                for seat in &self.roster {
+                    let on = Some(seat.title.as_str()) == self.session.as_deref();
+                    if ui.selectable_label(on, self.seat_text(seat)).clicked() {
+                        chosen = Some(seat.title.clone());
+                    }
+                }
+            })
+            .response
+            .on_hover_text(format!("{}：{current}", self.s.fm_peer_device));
+        if let Some(title) = chosen {
+            self.session = Some(title);
+        }
     }
 
     #[allow(clippy::too_many_lines)]

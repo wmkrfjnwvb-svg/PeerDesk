@@ -1193,7 +1193,13 @@ pub struct Strings {
     pub fm_hint_gone: &'static str,
     /// 文件管理窗口标题。
     pub fm_title: &'static str,
-    /// 文件管理顶栏：设备标签。
+    /// 选中了一台设备时的窗口标题开头（后面接“ - 名字（系统）设备码”）。
+    pub fm_title_peer: &'static str,
+    /// 窗口标题里系统两边的括号。
+    pub fm_os_open: &'static str,
+    /// 同上（右边）。
+    pub fm_os_close: &'static str,
+    /// 对方栏标题上换设备的提示（有多台设备时标题是个下拉）。
     pub fm_peer_device: &'static str,
     /// 文件管理顶栏：没有会话。
     pub fm_no_session: &'static str,
@@ -1852,7 +1858,10 @@ pub const ZH: Strings = Strings {
     fm_hint_denied_remote: "对方的系统不让 PeerDesk 读这个文件夹：换一个位置，或让对方在系统设置里给 PeerDesk 授权",
     fm_hint_gone: "这个位置没有了：点“上一级”，或从“位置”里重新选",
     fm_title: "PeerDesk — 文件管理",
-    fm_peer_device: "对方设备",
+    fm_title_peer: "文件管理",
+    fm_os_open: "（",
+    fm_os_close: "）",
+    fm_peer_device: "换一台对方设备",
     fm_no_session: "（没有远程会话）",
     fm_need_session: "先连上一台设备：文件管理走远程会话的连接",
     fm_old_or_offline: "对方版本太旧（不支持文件管理）或还没连上",
@@ -2462,7 +2471,10 @@ pub const EN: Strings = Strings {
     fm_hint_denied_remote: "The other system doesn't let PeerDesk read this folder: pick another place, or ask them to grant PeerDesk access in System Settings.",
     fm_hint_gone: "This place no longer exists: click Up, or pick again from Places.",
     fm_title: "PeerDesk — File manager",
-    fm_peer_device: "Remote device",
+    fm_title_peer: "File manager",
+    fm_os_open: " (",
+    fm_os_close: ") ",
+    fm_peer_device: "Switch the remote device",
     fm_no_session: "(no remote session)",
     fm_need_session: "Connect to a device first: the file manager uses a remote session's connection.",
     fm_old_or_offline: "The other PeerDesk is too old (no file manager) or not connected yet.",

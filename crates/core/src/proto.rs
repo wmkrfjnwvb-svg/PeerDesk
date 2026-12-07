@@ -288,6 +288,11 @@ impl Caps {
     /// 老被控端不认识这三个请求（读到不认识的类型就关掉流），所以控制端只在协商出这一位时才显示和发送这些操作。
     pub const FILE_OPS: Caps = Caps(1 << 11);
 
+    /// 下载文件夹时能问被控端有哪些空文件夹（[`crate::browse::Request::EmptyDirs`]），让控制端在本机建出来。
+    /// 用第 10 位：第 4–15 位原本留给编码格式，一直没用过，11–15 已被占用。老被控端不认识这个请求
+    /// （读到不认识的类型就关掉流），所以控制端只在协商出这一位时才发；没有时空文件夹不会传过来。
+    pub const FILE_DIRS: Caps = Caps(1 << 10);
+
     /// 远程终端（见 `docs/research/T-terminal-design.md`）。用第 13 位（第 14 位已被 `FILE_CONFLICT` 占用）。
     pub const TERMINAL: Caps = Caps(1 << 13);
 
@@ -359,6 +364,7 @@ impl Caps {
             | Self::FILE_BROWSE.0
             | Self::FILE_CONFLICT.0
             | Self::FILE_OPS.0
+            | Self::FILE_DIRS.0
             | Self::VIEW_SIZE.0
             | Self::TRANSPORT_CC.0
             | Self::PROBE_TRAIN.0
@@ -881,6 +887,7 @@ mod tests {
             ("POWER", Caps::POWER),
             ("FILE_CONFLICT", Caps::FILE_CONFLICT),
             ("FILE_OPS", Caps::FILE_OPS),
+            ("FILE_DIRS", Caps::FILE_DIRS),
             ("INPUT_STAMP", Caps::INPUT_STAMP),
             ("CLIPBOARD", Caps::CLIPBOARD),
             ("AUDIO", Caps::AUDIO),

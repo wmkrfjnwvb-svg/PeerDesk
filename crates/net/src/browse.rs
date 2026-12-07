@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 
 use peerdesk_core::browse::{
-    name_problem, sort_entries, Entry, Place, Reply, Request, MAX_ENTRIES, MAX_MSG,
+    name_problem, sort_entries, Entry, Place, Reply, Request, DESKTOP_LABEL, MAX_ENTRIES,
+    MAX_ITEMS, MAX_MSG,
 };
-use peerdesk_core::file::{ConflictMode, FileMeta};
+use peerdesk_core::file::{check_path_safe, ConflictMode, FileMeta, Outcome};
 use peerdesk_core::proto::Caps;
 use quinn::{RecvStream, SendStream};
 
@@ -51,7 +52,7 @@ fn home_places(home: Option<&Path>) -> Vec<Place> {
     let mut out = vec![place("主目录", home)];
     out.extend(
         [
-            ("桌面", "Desktop"),
+            (DESKTOP_LABEL, "Desktop"),
             ("下载", "Downloads"),
             ("文档", "Documents"),
         ]
@@ -91,6 +92,9 @@ fn disks() -> Vec<Place> {
     out
 }
 
+/// “已经存在”的说法（新建时同名已有；建空文件夹时靠它认出“本来就在”）。
+const EXISTS: &str = "已经存在";
+
 fn reason(e: &std::io::Error) -> String {
     use std::io::ErrorKind::{AlreadyExists, NotFound, PermissionDenied};
     let kind = e.kind();
@@ -99,7 +103,7 @@ fn reason(e: &std::io::Error) -> String {
     } else if kind == PermissionDenied {
         "没有权限".into()
     } else if kind == AlreadyExists {
-        "已经存在".into()
+        EXISTS.into()
     } else {
         e.to_string()
     }
@@ -365,6 +369,33 @@ fn gated(caps: Caps, run: impl FnOnce() -> Reply) -> Reply {
     }
 }
 
+/// 同 [`gated`]，要的是 `cap`（空文件夹用 `FILE_DIRS`）。
+fn gated_with(caps: Caps, cap: Caps, run: impl FnOnce() -> Reply) -> Reply {
+    if caps.has(cap) {
+        run()
+    } else {
+        Reply::Failed("这次连接没有协商空文件夹，没有执行。请把两端都升级到新版本".into())
+    }
+}
+
+/// `dir` 下这些条目里的空文件夹（相对 `dir`）。超过一条答复装得下的数量时，只报前面的，其余记日志。
+fn empty_dirs(dir: &str, names: &[String]) -> Reply {
+    match manifest(Path::new(dir), names) {
+        Ok(Manifest { mut empty_dirs, .. }) => {
+            if empty_dirs.len() > MAX_ITEMS {
+                crate::note!(
+                    warn,
+                    "文件管理：空文件夹有 {} 个，只告诉对方前 {MAX_ITEMS} 个",
+                    empty_dirs.len()
+                );
+                empty_dirs.truncate(MAX_ITEMS);
+            }
+            Reply::Dirs(empty_dirs)
+        }
+        Err(e) => Reply::Failed(e.to_string()),
+    }
+}
+
 /// 对端（被控端）协商出了删除、重命名、移动吗。没有时界面隐藏这些操作。
 #[must_use]
 pub fn file_ops_supported(link: &Link) -> bool {
@@ -376,6 +407,8 @@ pub fn file_ops_supported(link: &Link) -> bool {
 pub struct Manifest {
     /// 能传的文件，路径相对所在目录。
     pub files: Vec<FileMeta>,
+    /// 空文件夹，路径相对所在目录（文件传输只传文件，它们要另外建）。
+    pub empty_dirs: Vec<String>,
     /// 跳过的。
     pub skipped: Vec<Skipped>,
 }
@@ -390,6 +423,7 @@ pub fn manifest(dir: &Path, names: &[String]) -> Result<Manifest, NetError> {
     for name in names {
         let scan = scan_report(dir, name)?;
         out.files.extend(scan.files);
+        out.empty_dirs.extend(scan.empty_dirs);
         out.skipped.extend(scan.skipped);
     }
     Ok(out)
@@ -464,6 +498,9 @@ pub async fn serve_with(
             names,
             to_dir,
         } => gated(caps, || move_items(from_dir, names, to_dir)),
+        Request::EmptyDirs { dir, names } => {
+            gated_with(caps, Caps::FILE_DIRS, || empty_dirs(dir, names))
+        }
         Request::Places => Reply::Places(places()),
         Request::List { path } => list(path),
         Request::MakeDir { dir, name } => make(dir, name, true),
@@ -478,7 +515,7 @@ pub async fn serve_with(
             Reply::Failed(format!("目标文件夹不存在：{dir}"))
         }
         Request::Get { dir, names } => match manifest(Path::new(dir), names) {
-            Ok(Manifest { files, skipped }) => {
+            Ok(Manifest { files, skipped, .. }) => {
                 for s in &skipped {
                     // 控制端看不到被控端跳过了什么：至少写进被控端的日志
                     crate::note!(warn, "文件管理：下载时跳过 {s}");
@@ -523,7 +560,7 @@ pub async fn request(link: &Link, request: &Request) -> Result<Reply, NetError> 
 fn refused(reply: Reply) -> NetError {
     match reply {
         Reply::Failed(why) => NetError::Connect(why),
-        Reply::Places(_) | Reply::List { .. } | Reply::Done | Reply::Ready => {
+        Reply::Places(_) | Reply::Dirs(_) | Reply::List { .. } | Reply::Done | Reply::Ready => {
             NetError::Protocol("文件管理：对方的答复不对")
         }
     }
@@ -557,7 +594,11 @@ pub async fn upload_with(
     progress: &Progress,
     ask: Option<&ConflictAsk>,
 ) -> Result<Vec<FileResult>, NetError> {
-    let Manifest { files, skipped } = manifest(local_dir, names)?;
+    let Manifest {
+        files,
+        empty_dirs,
+        skipped,
+    } = manifest(local_dir, names)?;
     let request = Request::Put {
         dir: remote_dir.to_owned(),
     };
@@ -569,6 +610,10 @@ pub async fn upload_with(
     let (mut results, _, aborted) =
         send_checked(send, recv, local_dir, files, &opts, Ok(())).await?;
     results.extend(skipped_results(skipped));
+    // 空文件夹：文件传完、没被取消、对方没中止才建（取消了就不该留下半截结构）
+    if aborted.is_none() && !stopped(&results, progress) {
+        results.extend(make_remote_dirs(link, remote_dir, &empty_dirs).await);
+    }
     // 对方中止了（磁盘满了、不允许传文件……）：说出对方的原因
     finished(results, aborted)
 }
@@ -609,15 +654,181 @@ pub async fn download_with(
         return Err(refused(reply));
     }
     let opts = TransferOpts::for_link(progress, link).with_ask(ask);
-    let (results, aborted) =
+    let (mut results, aborted) =
         receive_checked(send, recv, local_dir, &opts, ConflictMode::Local).await?;
+    if aborted.is_none() && !stopped(&results, progress) {
+        results.extend(make_local_empty_dirs(link, remote_dir, names, local_dir).await);
+    }
     finished(results, aborted)
+}
+
+/// 传输被取消了吗（本机用户按了取消，或对方取消、有文件记着“已取消”）：取消了就不建空文件夹，不留半截结构。
+fn stopped(results: &[FileResult], progress: &Progress) -> bool {
+    progress.is_cancelled()
+        || results
+            .iter()
+            .any(|r| matches!(r.outcome, Some(Outcome::Cancelled)))
+}
+
+/// 空文件夹没建出来的结果记录（路径后面带 `/`，界面当“没传”显示，说明里有原因）。
+fn dir_failure(rel: &str, why: &str) -> FileResult {
+    FileResult {
+        path: format!("{rel}/"),
+        outcome: Some(Outcome::NotSent),
+        saved_as: None,
+        note: Some(format!("空文件夹没建出来：{why}")),
+    }
+}
+
+/// 把相对路径（`/` 分隔）接到 `dir` 后面，分隔符跟着 `dir` 走（对方是 Windows 时用反斜杠）。
+fn join_remote(dir: &str, rel: &str) -> String {
+    let sep = if dir.contains('\\') && !dir.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let base = dir.trim_end_matches(sep);
+    let rel = rel.replace('/', &sep.to_string());
+    format!("{base}{sep}{rel}")
+}
+
+/// 这些空文件夹和它们的上级（相对路径），上级在前、不重复。
+fn with_parents(dirs: &[String]) -> std::collections::BTreeSet<String> {
+    let mut all = std::collections::BTreeSet::new();
+    for dir in dirs {
+        let mut end = 0;
+        for part in dir.split('/') {
+            end += part.len();
+            all.insert(dir.get(..end).unwrap_or(dir).to_owned());
+            end += 1;
+        }
+    }
+    all
+}
+
+/// 在对方的 `remote_dir` 下建这些空文件夹（一层一层建，已经存在的算成功：文件夹合并是正常的）。
+async fn make_remote_dirs(link: &Link, remote_dir: &str, dirs: &[String]) -> Vec<FileResult> {
+    let mut failed = Vec::new();
+    let mut broken: Vec<String> = Vec::new();
+    for rel in with_parents(dirs) {
+        // 上级没建出来，下面的就不用试了（原因已经记过）
+        if broken.iter().any(|b| rel.starts_with(&format!("{b}/"))) {
+            continue;
+        }
+        let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
+        let at = if parent.is_empty() {
+            remote_dir.to_owned()
+        } else {
+            join_remote(remote_dir, parent)
+        };
+        let request = Request::MakeDir {
+            dir: at,
+            name: name.to_owned(),
+        };
+        let why = match self::request(link, &request).await {
+            Ok(Reply::Done) => continue,
+            Ok(Reply::Failed(why)) if why.ends_with(EXISTS) => continue,
+            Ok(Reply::Failed(why)) => why,
+            Ok(_) => "对方的答复不对".to_owned(),
+            Err(e) => e.to_string(),
+        };
+        failed.push(dir_failure(&rel, &why));
+        broken.push(rel);
+    }
+    failed
+}
+
+/// 问对方有哪些空文件夹，在本机 `local_dir` 下建出来。对方是老版本（没有 `FILE_DIRS`）时没法知道，
+/// 只写日志：空文件夹不会出现，要靠升级对方。
+async fn make_local_empty_dirs(
+    link: &Link,
+    remote_dir: &str,
+    names: &[String],
+    local_dir: &Path,
+) -> Vec<FileResult> {
+    if !link.peer_caps().has(Caps::FILE_DIRS) {
+        crate::note!(info, "文件管理：对方是老版本，下载的空文件夹不会建出来");
+        return Vec::new();
+    }
+    let request = Request::EmptyDirs {
+        dir: remote_dir.to_owned(),
+        names: names.to_vec(),
+    };
+    match self::request(link, &request).await {
+        Ok(Reply::Dirs(dirs)) => make_local_dirs(local_dir, &dirs),
+        Ok(Reply::Failed(why)) => vec![dir_failure("", &why)],
+        Ok(_) => vec![dir_failure("", "对方的答复不对")],
+        Err(e) => vec![dir_failure("", &e.to_string())],
+    }
+}
+
+/// 在 `root` 下建这些空文件夹（相对路径）。名字本机放不下的、路径不合格的、已有同名文件的，记成失败。
+fn make_local_dirs(root: &Path, dirs: &[String]) -> Vec<FileResult> {
+    let mut failed = Vec::new();
+    for rel in dirs {
+        let bad = check_path_safe(rel)
+            .err()
+            .map(|e| e.to_string())
+            .or_else(|| {
+                rel.split('/').find_map(|part| {
+                    name_problem(part, on_windows()).map(|why| format!("{part}：{why}"))
+                })
+            });
+        if let Some(why) = bad {
+            failed.push(dir_failure(rel, &why));
+            continue;
+        }
+        let path = rel
+            .split('/')
+            .fold(root.to_path_buf(), |p, part| p.join(part));
+        if let Err(e) = std::fs::create_dir_all(&path) {
+            failed.push(dir_failure(rel, &reason(&e)));
+        }
+    }
+    failed
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn remote_paths_follow_the_peer_separator() {
+        assert_eq!(join_remote("/home/u", "a/b"), "/home/u/a/b");
+        assert_eq!(join_remote("/home/u/", "a"), "/home/u/a");
+        assert_eq!(join_remote("C:\\Users\\u", "a/b"), "C:\\Users\\u\\a\\b");
+        assert_eq!(join_remote("C:\\", "a"), "C:\\a");
+        assert_eq!(join_remote("/", "a"), "/a");
+    }
+
+    #[test]
+    fn parents_come_before_children_without_repeats() {
+        let all = with_parents(&["a/b/c".into(), "a/d".into(), "e".into()]);
+        let all: Vec<_> = all.iter().map(String::as_str).collect();
+        assert_eq!(all, ["a", "a/b", "a/b/c", "a/d", "e"]);
+        assert!(with_parents(&[]).is_empty());
+    }
+
+    #[test]
+    fn local_empty_dirs_are_made_and_bad_names_reported() {
+        let root = std::env::temp_dir().join(format!("peerdesk-mld-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("file"), b"x").unwrap();
+        let failed = make_local_dirs(
+            &root,
+            &["a/b".into(), "../逃".into(), "file/sub".into(), "ok".into()],
+        );
+        assert!(root.join("a/b").is_dir() && root.join("ok").is_dir());
+        assert!(!root.parent().unwrap().join("逃").exists());
+        let paths: Vec<_> = failed.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["../逃/", "file/sub/"], "{failed:?}");
+        assert!(failed
+            .iter()
+            .all(|r| r.outcome == Some(Outcome::NotSent) && r.note.is_some()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn reasons_and_odd_replies() {
@@ -699,7 +910,9 @@ mod tests {
                 assert!(dir.join("a.txt").exists() && dir.join("夹/子/b").exists());
                 assert!(why.contains("永久删除"), "{why}");
             }
-            Reply::Places(_) | Reply::List { .. } | Reply::Ready => panic!("{reply:?}"),
+            Reply::Places(_) | Reply::Dirs(_) | Reply::List { .. } | Reply::Ready => {
+                panic!("{reply:?}")
+            }
         }
     }
 

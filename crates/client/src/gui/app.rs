@@ -3669,6 +3669,7 @@ impl eframe::App for App {
             .map(|(viewer, _)| super::files_window::Session {
                 title: viewer.title().to_owned(),
                 link: viewer.files_link(),
+                name: viewer.peer_label(),
                 phase: viewer.phase().clone(),
             })
             .collect();
