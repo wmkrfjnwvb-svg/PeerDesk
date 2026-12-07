@@ -448,26 +448,33 @@ pub enum Found {
 pub async fn check(node: &Node, server: &Server, request: &Request) -> Result<Found, NetError> {
     let work = async {
         let link = node.connect(server.addr, server.pin.as_ref()).await?;
-        let (mut send, mut recv) = link.open_stream().await?;
-        write_kind(&mut send, StreamKind::Update).await?;
-        send.write_all(&request.encode().map_err(NetError::Core)?)
-            .await
-            .map_err(closed)?;
-        send.finish().map_err(closed)?;
-        let reply = recv.read_to_end(MAX_ANSWER).await;
+        let exchange = ask(&link, request).await;
         link.close("done");
-        Ok::<_, NetError>(reply)
+        Ok::<_, NetError>(exchange)
     };
-    let reply = tokio::time::timeout(CHECK_TIMEOUT, work)
+    let exchange = tokio::time::timeout(CHECK_TIMEOUT, work)
         .await
         .map_err(|_| NetError::Timeout("等更新服务器回答"))??;
-    match reply {
-        Ok(bytes) => Ok(match Answer::decode(&bytes).map_err(NetError::Core)? {
-            Answer::Nothing => Found::Nothing,
-            Answer::Newest(m) => Found::Newest(m),
-        }),
-        Err(_) => Ok(Found::Unsupported),
-    }
+    // 连上了、握手也对（指纹核对过），却在这条流上被关掉：服务器不认识这种流（旧版）
+    let bytes = match exchange {
+        Err(NetError::Closed(_)) => return Ok(Found::Unsupported),
+        other => other?,
+    };
+    Ok(match Answer::decode(&bytes).map_err(NetError::Core)? {
+        Answer::Nothing => Found::Nothing,
+        Answer::Newest(m) => Found::Newest(m),
+    })
+}
+
+/// 在已连上的 `link` 上发查询，读回答的原始字节。
+async fn ask(link: &crate::Link, request: &Request) -> Result<Vec<u8>, NetError> {
+    let (mut send, mut recv) = link.open_stream().await?;
+    write_kind(&mut send, StreamKind::Update).await?;
+    send.write_all(&request.encode().map_err(NetError::Core)?)
+        .await
+        .map_err(closed)?;
+    send.finish().map_err(closed)?;
+    recv.read_to_end(MAX_ANSWER).await.map_err(closed)
 }
 
 /// 下载失败的原因。
