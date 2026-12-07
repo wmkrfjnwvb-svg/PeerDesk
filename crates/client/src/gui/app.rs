@@ -290,6 +290,8 @@ struct App {
     auto_host: bool,
     /// 诊断记录开关（见 `crate::diag_record`）。
     diag_records: bool,
+    /// 会话结束后上传诊断日志的开关（见 `crate::sessionlog`，默认开）。
+    log_upload: bool,
     /// 无人值守服务的状态（每 2 秒读一次；没装为 `None`）。
     service: Option<crate::unattended::Status>,
     service_checked: Option<Instant>,
@@ -1318,6 +1320,7 @@ impl App {
         let status = tray_status.unwrap_or(status);
         let auto_host = !data_dir.join(HOST_OFF_FILE).exists();
         let diag_records = crate::diag_record::enabled(&data_dir);
+        let log_upload = crate::sessionlog::enabled(&data_dir);
         // PEERDESK_GUI_PREVIEW_MAC=15：在任何系统上预览 macOS 15 的授权引导（截图、设计评审用）
         let preview = std::env::var(PREVIEW_MAC_ENV)
             .ok()
@@ -1410,6 +1413,7 @@ impl App {
             appearance,
             auto_host,
             diag_records,
+            log_upload,
             service: None,
             service_checked: None,
             name: crate::local::device_name(),
@@ -2875,6 +2879,19 @@ impl App {
                     Err(e) => self.status = Status::error(e.to_string()),
                 }
             }
+            let mut upload = self.log_upload;
+            if ui
+                .checkbox(&mut upload, s.log_upload)
+                .on_hover_text(s.log_upload_hint)
+                .changed()
+            {
+                match crate::sessionlog::set_enabled(&self.data_dir, upload) {
+                    Ok(()) => self.log_upload = upload,
+                    Err(e) => self.status = Status::error(e.to_string()),
+                }
+            }
+            // 说明直接写在开关下面（不只在悬停提示里）：用户要看得到传什么、传到哪、怎么关
+            let _ = muted(ui, p, s.log_upload_hint);
         });
         ui.add_space(space::S12);
     }

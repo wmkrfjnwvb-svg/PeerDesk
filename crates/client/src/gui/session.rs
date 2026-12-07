@@ -500,6 +500,7 @@ async fn host_main(
         limiter: Arc::new(Mutex::new(Limiter::default())),
         table: Arc::new(Mutex::new(Table::default())),
         running: tokio::task::JoinSet::new(),
+        visit_start: None,
         ids: std::collections::HashMap::new(),
     };
     // 别的控制端的连接：等现在这个控制端的连接全断了，按到达顺序服务
@@ -575,6 +576,8 @@ struct Serving<'a> {
     limiter: Arc<Mutex<Limiter>>,
     table: Arc<Mutex<Table>>,
     running: tokio::task::JoinSet<(u64, Served)>,
+    /// 这一次被控（从第一条连接到最后一条断开）的开始时间，结束时用来上传日志。
+    visit_start: Option<std::time::SystemTime>,
     /// 任务编号 → 连接编号（任务意外结束时也能认出是哪条连接）。
     ids: std::collections::HashMap<tokio::task::Id, u64>,
 }
@@ -605,6 +608,7 @@ impl Serving<'_> {
                     fingerprint: to_hex(&who),
                 });
                 self.shared.kicked.store(false, Ordering::Relaxed);
+                self.visit_start = Some(std::time::SystemTime::now());
                 id
             }
             Arrive::Joined(id) => {
@@ -710,6 +714,9 @@ impl Serving<'_> {
             Err(e) => peerdesk_net::note!(warn, "被控：连接出错：{e}"),
         }
         if gone == Gone::Last {
+            if let Some(start) = self.visit_start.take() {
+                upload_logs(&self.data_dir, peerdesk_core::sessionlog::Role::Host, start);
+            }
             self.ev.send(HostEvent::SessionEnded(result));
         }
     }
@@ -1185,6 +1192,18 @@ pub fn start_view_for(
     }
 }
 
+/// 会话结束后上传日志给本机用的服务器（设置里自己填的，没填是官方服务器；填错了不传，不悄悄换成官方服务器）。
+fn upload_logs(
+    data_dir: &std::path::Path,
+    role: peerdesk_core::sessionlog::Role,
+    start: std::time::SystemTime,
+) {
+    let server = super::settings::ServerSettings::load(data_dir)
+        .server(&super::i18n::ZH)
+        .ok();
+    crate::sessionlog::upload_in_background(data_dir, server, role, start);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn view_main(
     purpose: Purpose,
@@ -1203,6 +1222,7 @@ async fn view_main(
     // 系统不支持 IPv6 时退回 IPv4。
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let node = Arc::new(Node::bind_first(&[bind, v4], &identity, &policy)?);
+    let upload_dir = data_dir.clone();
     let env: Arc<dyn ViewEnv> = Arc::new(GuiEnv {
         purpose,
         sink,
@@ -1210,6 +1230,7 @@ async fn view_main(
         data_dir,
     });
     let started = Instant::now();
+    let started_at = std::time::SystemTime::now();
     let meter = Arc::clone(&options.meter);
     let finished = tokio::select! {
         () = stopped(&mut stop) => None,
@@ -1237,6 +1258,12 @@ async fn view_main(
         ),
         Err(e) => peerdesk_net::note!(warn, "控制：连接或会话失败：{e}"),
     }
+    // 会话结束：后台上传这次的日志（立刻返回，不挡收尾；开关、超时、失败都在 sessionlog 里处理）
+    upload_logs(
+        &upload_dir,
+        peerdesk_core::sessionlog::Role::Controller,
+        started_at,
+    );
     result
 }
 

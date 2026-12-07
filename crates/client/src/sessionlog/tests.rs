@@ -1,0 +1,385 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+use super::*;
+use std::sync::Arc;
+
+fn temp(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("peerdesk-sesslog-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// 2026-12-07 08:30:00 UTC
+const T0: u64 = 1_796_632_200;
+
+fn at(secs: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+fn window() -> Window {
+    Window {
+        start: at(T0),
+        end: at(T0 + 120),
+    }
+}
+
+fn log_line(secs: u64, text: &str) -> String {
+    let (h, m, s) = ((secs % 86_400) / 3600, secs / 60 % 60, secs % 60);
+    format!("2026-12-07 {h:02}:{m:02}:{s:02}.250Z INFO 控制: {text}\n")
+}
+
+fn write_logs(data: &Path) {
+    let logs = data.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join(crate::logfile::OLD_FILE),
+        log_line(T0 - 3000, "很久以前"),
+    )
+    .unwrap();
+    let mut now = String::new();
+    now.push_str(&log_line(T0 - 40, "太早"));
+    now.push_str(&log_line(T0 - 20, "候选 1.2.3.4:22670 和 192.168.1.5:1"));
+    now.push_str(&log_line(T0 + 60, "已连上 203.0.113.9:51234"));
+    now.push_str("    续行 1.2.3.4\n");
+    now.push_str(&log_line(T0 + 123, "结束后 3 秒"));
+    now.push_str(&log_line(T0 + 130, "太晚"));
+    std::fs::write(logs.join(crate::logfile::FILE), now).unwrap();
+}
+
+#[test]
+fn the_switch_defaults_to_on() {
+    let dir = temp("switch");
+    assert!(enabled(&dir));
+    set_enabled(&dir, false).unwrap();
+    assert!(!enabled(&dir));
+    set_enabled(&dir, true).unwrap();
+    assert!(enabled(&dir));
+    set_enabled(&dir, true).unwrap();
+    set_enabled(&dir.join("fresh"), false).unwrap();
+    assert!(!enabled(&dir.join("fresh")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn window_id_and_range() {
+    assert_eq!(window().id(Role::Host), "20261207T083000Z-host");
+    assert_eq!(window().id(Role::Controller), "20261207T083000Z-controller");
+    let (from, to) = window().log_range_ms();
+    assert_eq!(from, (T0 - 30) * 1000);
+    assert_eq!(to, (T0 + 125) * 1000);
+}
+
+#[test]
+fn only_lines_in_the_window_are_taken() {
+    let dir = temp("lines");
+    write_logs(&dir);
+    let got = read_log(&dir.join("logs"), &window());
+    assert!(got.contains("候选") && got.contains("已连上") && got.contains("结束后 3 秒"));
+    assert!(got.contains("续行"), "没有时间戳的续行跟着上一行走");
+    assert!(!got.contains("太早") && !got.contains("太晚") && !got.contains("很久以前"));
+    assert_eq!(read_log(&dir.join("none"), &window()), "");
+    // 续行出现在窗口外的行后面：一起丢掉
+    assert_eq!(lines_in_window("2026-12-07 08:30:00.000Z x\n续\n", 0, 1), "");
+    assert_eq!(lines_in_window("乱七八糟\n", 0, u64::MAX), "");
+    assert_eq!(
+        line_time_ms("2026-12-07 08:30:00.250Z INFO"),
+        Some(T0 * 1000 + 250)
+    );
+    for bad in [
+        "",
+        "short",
+        "2026-12-07 08:30:00.250 no z",
+        "2026-13-07 08:30:00.250Z",
+        "2026-12-07 aa:30:00.250Z",
+    ] {
+        assert_eq!(line_time_ms(bad), None, "{bad}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn records_are_picked_by_their_start_time() {
+    let dir = temp("records");
+    let records = dir.join(crate::diag_record::DIR);
+    std::fs::create_dir_all(&records).unwrap();
+    for name in [
+        "20261207T082950Z-0a0b0c0d-host.pdsr",       // 开始前 10 秒：要
+        "20261207T083100Z-00000000-controller.pdsr", // 会话中：要
+        "20261207T083100Z-11111111-host.pdsr.part",  // 没写完：不要
+        "20261207T075000Z-0a0b0c0d-host.pdsr",       // 太早
+        "20261207T090000Z-0a0b0c0d-host.pdsr",       // 太晚
+        "notes.txt",
+        "20261207X083100Z-0a0b0c0d-host.pdsr",
+    ] {
+        std::fs::write(records.join(name), b"x").unwrap();
+    }
+    let names: Vec<String> = records_in_window(&records, &window())
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "20261207T082950Z-0a0b0c0d-host.pdsr",
+            "20261207T083100Z-00000000-controller.pdsr"
+        ]
+    );
+    assert!(records_in_window(&dir.join("none"), &window()).is_empty());
+    assert_eq!(
+        record_start_secs("20261207T083000Z-00000000-host.pdsr"),
+        Some(T0)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn gunzip(data: &[u8]) -> String {
+    use std::io::Read;
+    let mut out = String::new();
+    flate2::read::GzDecoder::new(data)
+        .read_to_string(&mut out)
+        .unwrap();
+    out
+}
+
+#[test]
+fn prepare_redacts_compresses_and_attaches_records() {
+    let dir = temp("prepare");
+    write_logs(&dir);
+    let records = dir.join(crate::diag_record::DIR);
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(
+        records.join("20261207T083100Z-0a0b0c0d-host.pdsr"),
+        b"RECORD",
+    )
+    .unwrap();
+    let prepared = prepare(&dir, Role::Host, &window()).unwrap();
+    assert_eq!(prepared.skipped_records, 0);
+    let up = &prepared.upload;
+    assert_eq!(up.id, "20261207T083000Z-host");
+    assert_eq!(up.parts.len(), 2);
+    let log = gunzip(&up.parts[0].data);
+    assert!(
+        log.contains("<公网1>:22670") && log.contains("<私网1>:1") && log.contains("<公网2>:51234")
+    );
+    assert!(log.contains("续行 <公网1>"));
+    assert!(!log.contains("1.2.3.4") && !log.contains("203.0.113.9"));
+    assert_eq!(up.parts[1].kind, PartKind::Record);
+    assert_eq!(gunzip(&up.parts[1].data), "RECORD");
+    // 窗口里什么都没有：不传
+    let empty = Window {
+        start: at(T0 + 10_000),
+        end: at(T0 + 10_010),
+    };
+    assert!(prepare(&dir, Role::Host, &empty).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn noise(len: usize, mut x: u32) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            x.to_be_bytes()[0]
+        })
+        .collect()
+}
+
+#[test]
+fn oversized_material_is_trimmed_or_skipped() {
+    // 日志装不下：丢最早的一半，直到装得下；一行都装不下就空
+    let text: String = (0..64)
+        .map(|i| {
+            let line: String = noise(200, 7 + i)
+                .iter()
+                .map(|b| char::from(b'a' + b % 26))
+                .collect();
+            format!("{i:04} {line}\n")
+        })
+        .collect();
+    let small = fit_log(&text, 1500);
+    assert!(small.len() <= 1500);
+    let text_back = gunzip(&small);
+    assert!(text_back.contains("0063 ") && !text_back.contains("0000 "));
+    assert!(fit_log("abc\n", 1).is_empty());
+    assert!(fit_log("", 1000).len() > 1, "空文本也是合法的 gzip");
+
+    // 会话记录太大：跳过（随机数据压不下去）
+    let dir = temp("big");
+    write_logs(&dir);
+    let records = dir.join(crate::diag_record::DIR);
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(
+        records.join("20261207T083100Z-0a0b0c0d-host.pdsr"),
+        noise(MAX_UPLOAD + 1024, 99),
+    )
+    .unwrap();
+    let prepared = prepare(&dir, Role::Controller, &window()).unwrap();
+    assert_eq!(prepared.skipped_records, 1);
+    assert_eq!(prepared.upload.parts.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn size_texts() {
+    assert_eq!(size_text(0), "1 KB");
+    assert_eq!(size_text(2048), "2 KB");
+    assert_eq!(size_text(1024 * 1024 * 3 / 2), "1.5 MB");
+}
+
+#[test]
+fn report_lines_do_not_panic() {
+    for o in [
+        Outcome::Off,
+        Outcome::Nothing,
+        Outcome::SkippedUnsupported,
+        Outcome::Uploaded(2048, "d/x".into()),
+        Outcome::Unsupported,
+        Outcome::Refused("太频繁"),
+        Outcome::Failed("超时".into()),
+    ] {
+        report(&o, "id");
+    }
+}
+
+fn start_server(
+    data: &Path,
+) -> (
+    Server,
+    peerdesk_net::service::SignalService,
+    tokio::runtime::Runtime,
+) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (server, signal) = rt.block_on(async {
+        let id = peerdesk_net::Identity::generate().unwrap();
+        let node = Arc::new(
+            peerdesk_net::Node::bind(
+                ([127, 0, 0, 1], 0).into(),
+                &id,
+                &peerdesk_core::crypto::Policy::recommended(),
+            )
+            .unwrap(),
+        );
+        let server = Server {
+            addr: node.local_addr().unwrap(),
+            pin: Some(id.fingerprint()),
+        };
+        let signal = peerdesk_net::service::SignalService::start_with_codes(
+            node,
+            None,
+            Some(data.join("device-codes.txt")),
+        );
+        (server, signal)
+    });
+    (server, signal, rt)
+}
+
+#[test]
+fn uploads_to_a_real_server_and_obeys_the_switch() {
+    let dir = temp("e2e");
+    let client = dir.join("client");
+    write_logs(&client);
+    let (server, _signal, rt) = start_server(&dir.join("server"));
+
+    // 关着：不传
+    set_enabled(&client, false).unwrap();
+    assert_eq!(run(&client, &server, Role::Host, &window()), Outcome::Off);
+    upload_in_background(&client, Some(server), Role::Host, at(T0));
+    set_enabled(&client, true).unwrap();
+    // 没有服务器：不传
+    upload_in_background(&client, None, Role::Host, at(T0));
+
+    // 没有可传的东西
+    let empty = Window {
+        start: at(T0 + 10_000),
+        end: at(T0 + 10_010),
+    };
+    assert_eq!(run(&client, &server, Role::Host, &empty), Outcome::Nothing);
+
+    // 传上去：服务器的 logs/<日期>/ 里有这次的日志，内容是脱敏过的
+    let Outcome::Uploaded(size, id) = run(&client, &server, Role::Host, &window()) else {
+        panic!("应该传上去");
+    };
+    assert!(size > 0 && id.contains("20261207T083000Z-host"), "{id}");
+    let (day, stem) = id.split_once('/').unwrap();
+    let stored = dir
+        .join("server")
+        .join("logs")
+        .join(day)
+        .join(format!("{stem}.log.gz"));
+    let text = gunzip(&std::fs::read(stored).unwrap());
+    assert!(text.contains("<公网1>") && !text.contains("203.0.113.9"));
+
+    // 马上再传：服务器限频，说明原因
+    assert!(
+        matches!(run(&client, &server, Role::Host, &window()), Outcome::Refused(why) if why.contains("太频繁"))
+    );
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_upload_runs_and_old_servers_are_remembered() {
+    let dir = temp("bg");
+    let client = dir.join("client");
+    write_logs(&client);
+    let (server, _signal, rt) = start_server(&dir.join("server"));
+    // 后台线程用“现在”做结束时间，这里只验证它能跑完不出事；内容由上面的测试验证
+    upload_in_background(&client, Some(server), Role::Controller, SystemTime::now());
+
+    // 老服务器：接受连接、读到流类型就关掉
+    let old = rt.block_on(async {
+        let id = peerdesk_net::Identity::generate().unwrap();
+        let node = Arc::new(
+            peerdesk_net::Node::bind(
+                ([127, 0, 0, 1], 0).into(),
+                &id,
+                &peerdesk_core::crypto::Policy::recommended(),
+            )
+            .unwrap(),
+        );
+        let accept = Arc::clone(&node);
+        let _ = tokio::spawn(async move {
+            while let Some(Ok(link)) = accept.accept().await {
+                let _ = tokio::spawn(async move {
+                    if let Ok((_s, mut r)) = link.accept_stream().await {
+                        let _ = peerdesk_net::stream::read_kind(&mut r).await;
+                    }
+                    link.close("unknown");
+                });
+            }
+        });
+        (
+            Server {
+                addr: node.local_addr().unwrap(),
+                pin: Some(id.fingerprint()),
+            },
+            node,
+        )
+    });
+    assert_eq!(
+        run(&client, &old.0, Role::Host, &window()),
+        Outcome::Unsupported
+    );
+    // 第二次不再连：直接跳过，没有重试风暴
+    assert_eq!(
+        run(&client, &old.0, Role::Host, &window()),
+        Outcome::SkippedUnsupported
+    );
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wrong_server_identity_fails_with_a_reason() {
+    let dir = temp("pin");
+    write_logs(&dir);
+    let (mut server, _signal, rt) = start_server(&dir.join("server"));
+    // 指纹对不上：连接就被拒绝，不会把日志交给冒充的服务器
+    server.pin = Some(peerdesk_net::Identity::generate().unwrap().fingerprint());
+    let outcome = run(&dir, &server, Role::Host, &window());
+    assert!(
+        matches!(&outcome, Outcome::Failed(why) if !why.is_empty()),
+        "{outcome:?}"
+    );
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}

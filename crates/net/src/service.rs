@@ -319,6 +319,8 @@ struct SignalState {
     codes: Option<PathBuf>,
     /// 每台设备上一次传崩溃报告的时间（限频）。
     crash_seen: Mutex<BTreeMap<[u8; 32], Instant>>,
+    /// 每台设备上一次传会话日志的时间（限频）。
+    log_seen: Mutex<BTreeMap<[u8; 32], Instant>>,
 }
 
 /// 同一条连接上，两次订阅在线状态至少隔这么久；更频繁的订阅被忽略（不回应）。
@@ -384,6 +386,115 @@ async fn serve_crash(
         .map_err(|e| NetError::Closed(e.to_string()))?;
     let _ = send.finish();
     // 等确认送到再返回：返回后连接随之关闭，没送到的确认会被丢掉
+    let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+    Ok(())
+}
+
+/// 同一台设备两次会话日志上传至少隔这么久（一次会话通常远比这长；防的是写满磁盘和刷接口）。
+const LOG_INTERVAL: Duration = Duration::from_secs(30);
+/// 限频表最多记这么多台设备，超了先清掉已经过期的。
+const LOG_SEEN_MAX: usize = 4096;
+
+/// 决定收不收这次会话日志上传，返回状态字节（见 [`peerdesk_core::sessionlog`]）；收的话记下这次的时间。
+fn admit_log(
+    seen: &Mutex<BTreeMap<[u8; 32], Instant>>,
+    device: &[u8; 32],
+    now: Instant,
+    root: Option<&std::path::Path>,
+    limits: crate::logstore::Limits,
+) -> u8 {
+    use peerdesk_core::sessionlog::{STATUS_DISABLED, STATUS_FULL, STATUS_OK, STATUS_TOO_OFTEN};
+    let Some(root) = root else {
+        return STATUS_DISABLED;
+    };
+    let mut seen = lock(seen);
+    if seen
+        .get(device)
+        .is_some_and(|t| now.duration_since(*t) < LOG_INTERVAL)
+    {
+        return STATUS_TOO_OFTEN;
+    }
+    if crate::logstore::total_bytes(root) > limits.max_bytes {
+        return STATUS_FULL;
+    }
+    if seen.len() >= LOG_SEEN_MAX {
+        seen.retain(|_, t| now.duration_since(*t) < LOG_INTERVAL);
+    }
+    let _ = seen.insert(*device, now);
+    STATUS_OK
+}
+
+/// 收一份会话日志：先回状态，收下就存到 `logs/<日期>/` 里、清理旧的，再回存下的编号。
+async fn serve_session_log(
+    state: &SignalState,
+    link: &Link,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+) -> Result<(), NetError> {
+    use peerdesk_core::sessionlog::{status_text, STATUS_OK};
+    let device = *link.peer_fingerprint();
+    let short: String = to_hex(&device).chars().take(16).collect();
+    let root = state
+        .codes
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(|d| d.join("logs"));
+    let limits = crate::logstore::Limits::default();
+    let status = admit_log(
+        &state.log_seen,
+        &device,
+        Instant::now(),
+        root.as_deref(),
+        limits,
+    );
+    crate::stream::write_status(&mut send, status).await?;
+    let (Some(root), STATUS_OK) = (root, status) else {
+        crate::note!(
+            warn,
+            "拒绝会话日志上传：设备 {short}（{}）：{}",
+            link.remote_addr(),
+            status_text(status)
+        );
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+        return Ok(());
+    };
+    let upload = crate::stream::read_session_log(&mut recv).await?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (stored, pruned) = {
+        let (dir, short) = (root.clone(), short.clone());
+        tokio::task::spawn_blocking(move || {
+            let stored = crate::logstore::store(&dir, &short, &upload, now_secs)?;
+            let pruned = crate::logstore::prune(&dir, now_secs, limits);
+            Ok::<_, std::io::Error>((stored, pruned))
+        })
+        .await
+        .map_err(|e| NetError::Io(format!("保存会话日志的任务意外结束：{e}")))?
+        .map_err(|e| NetError::Io(format!("保存会话日志 {}：{e}", root.display())))?
+    };
+    let paths: Vec<String> = stored
+        .files
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    crate::note!(
+        info,
+        "收到会话日志：设备 {short}，{} 字节，保存到 {}",
+        stored.bytes,
+        paths.join("、")
+    );
+    if pruned.files > 0 {
+        crate::note!(
+            info,
+            "清理旧的会话日志：删了 {} 个文件、{} 字节",
+            pruned.files,
+            pruned.bytes
+        );
+    }
+    crate::stream::write_log_ack(&mut send, &stored.id).await?;
+    let _ = send.finish();
     let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
     Ok(())
 }
@@ -687,6 +798,7 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
     match read_kind(&mut recv).await? {
         StreamKind::Signal => {}
         StreamKind::Crash => return serve_crash(&state, &link, send, recv).await,
+        StreamKind::SessionLog => return serve_session_log(&state, &link, send, recv).await,
         StreamKind::Control
         | StreamKind::File
         | StreamKind::Clipboard
@@ -874,6 +986,7 @@ impl SignalService {
             next_conn: AtomicU64::new(1),
             codes,
             crash_seen: Mutex::new(BTreeMap::new()),
+            log_seen: Mutex::new(BTreeMap::new()),
         });
         let accept_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -961,6 +1074,58 @@ mod tests {
         // 没订阅的设备没有人收到
         push_presence(&registry, &outboxes, &[([9; 32], true)]);
         assert!(ok_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn session_log_admission_rules() {
+        use peerdesk_core::sessionlog::{
+            STATUS_DISABLED, STATUS_FULL, STATUS_OK, STATUS_TOO_OFTEN,
+        };
+        let dir = std::env::temp_dir().join(format!("peerdesk-admit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let seen = Mutex::new(BTreeMap::new());
+        let limits = crate::logstore::Limits::default();
+        let t0 = Instant::now();
+        let a = [1; 32];
+        // 没有数据目录：不存
+        assert_eq!(admit_log(&seen, &a, t0, None, limits), STATUS_DISABLED);
+        // 第一次收，马上第二次太频繁，别的设备不受影响，隔够久又可以
+        assert_eq!(admit_log(&seen, &a, t0, Some(&dir), limits), STATUS_OK);
+        assert_eq!(
+            admit_log(&seen, &a, t0, Some(&dir), limits),
+            STATUS_TOO_OFTEN
+        );
+        assert_eq!(
+            admit_log(&seen, &[2; 32], t0, Some(&dir), limits),
+            STATUS_OK
+        );
+        let later = t0 + LOG_INTERVAL;
+        assert_eq!(admit_log(&seen, &a, later, Some(&dir), limits), STATUS_OK);
+        // 存满了：不收，也不占限频
+        std::fs::create_dir_all(dir.join("2026-12-07")).unwrap();
+        std::fs::write(dir.join("2026-12-07").join("x"), [0u8; 10]).unwrap();
+        let tiny = crate::logstore::Limits {
+            max_bytes: 5,
+            ..limits
+        };
+        assert_eq!(
+            admit_log(&seen, &[3; 32], later, Some(&dir), tiny),
+            STATUS_FULL
+        );
+        assert!(!lock(&seen).contains_key(&[3; 32]));
+        // 限频表太大时清掉过期的
+        for i in 0..LOG_SEEN_MAX {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&u64::try_from(i).unwrap().to_be_bytes());
+            let _ = lock(&seen).insert(id, t0);
+        }
+        let much_later = later + LOG_INTERVAL * 2;
+        assert_eq!(
+            admit_log(&seen, &[9; 32], much_later, Some(&dir), limits),
+            STATUS_OK
+        );
+        assert_eq!(lock(&seen).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

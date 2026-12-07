@@ -383,6 +383,53 @@ pub async fn upload_crash(
     result
 }
 
+/// 会话日志上传的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogUpload {
+    /// 服务器存下了，附上存下的编号。
+    Stored(String),
+    /// 服务器不认识这种上传（老版本），需要更新服务器。
+    Unsupported,
+    /// 服务器认识但这次不收，附上原因。
+    Refused(&'static str),
+}
+
+/// 把会话日志传给服务器：先等服务器说收不收（状态字节），再发数据，最后等它回存下的编号。
+/// 老服务器不认识流类型，会直接关连接——这在读状态字节时表现为“连接已关闭”，返回 [`LogUpload::Unsupported`]。
+///
+/// # Errors
+/// 连不上服务器、数据传到一半断了、服务器的回答不合规矩。
+pub async fn upload_session_log(
+    node: &Node,
+    server: &Server,
+    upload: &peerdesk_core::sessionlog::Upload,
+) -> Result<LogUpload, NetError> {
+    use peerdesk_core::sessionlog::{status_text, STATUS_OK};
+    let body = upload.encode().map_err(NetError::Core)?;
+    let link = node.connect(server.addr, server.pin.as_ref()).await?;
+    let result = async {
+        let (mut send, mut recv) = link.open_stream().await?;
+        write_kind(&mut send, StreamKind::SessionLog).await?;
+        match crate::stream::read_status(&mut recv).await {
+            Ok(STATUS_OK) => {}
+            Ok(status) => return Ok(LogUpload::Refused(status_text(status))),
+            Err(NetError::Closed(_)) => return Ok(LogUpload::Unsupported),
+            Err(e) => return Err(e),
+        }
+        send.write_all(&body)
+            .await
+            .map_err(|e| NetError::Closed(e.to_string()))?;
+        send.finish()
+            .map_err(|e| NetError::Closed(e.to_string()))?;
+        crate::stream::read_log_ack(&mut recv)
+            .await
+            .map(LogUpload::Stored)
+    }
+    .await;
+    link.close("done");
+    result
+}
+
 pub async fn register(node: &Node, server: &Server) -> Result<Registration, NetError> {
     register_with(node, server, Vec::new()).await
 }

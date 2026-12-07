@@ -49,6 +49,7 @@ mod host_record;
 pub mod ice;
 pub mod identity;
 pub mod logfile;
+pub mod logstore;
 #[cfg(feature = "media")]
 pub mod meter;
 pub mod netcheck;
