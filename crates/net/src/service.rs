@@ -1035,6 +1035,7 @@ mod tests {
             next_conn: AtomicU64::new(1),
             codes: None,
             crash_seen: Mutex::new(BTreeMap::new()),
+            updates: Mutex::new(None),
         });
         let device = [7; 32];
         let addr = SocketAddr::from(([1, 2, 3, 4], 5));
