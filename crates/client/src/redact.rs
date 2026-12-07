@@ -4,7 +4,8 @@
 //! - 占位符带地址的类别（公网、私网、CGNAT……），排查网络问题要看类别，不要看具体地址；
 //! - 同一个值在一次上传里总是换成同一个占位符（`<公网1>` 一直是同一个地址），日志里的对应关系不变；
 //! - 端口保留：`1.2.3.4:22670` → `<公网1>:22670`，`[2001:db8::1]:443` → `<IPv6公网1>:443`；
-//! - 不动：回环地址（127.0.0.1、::1）、0.0.0.0、组播和广播，以及会话号、设备指纹（服务器日志要靠它们对上会话）。
+//! - 不动：回环地址（127.0.0.1、::1）、0.0.0.0、组播和广播，以及 8 位的会话号、7 位的提交号；
+//! - 设备指纹（16 到 64 位的小写十六进制）换成 `<指纹N>`，不上传原始编号；服务器仍然知道是哪台设备传的（文件名里有设备指纹前缀）。
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -50,7 +51,33 @@ impl Redactor {
         let line = self.device_code(&line);
         let line = home_dir(&line);
         let line = self.macs(&line);
-        self.addresses(&line)
+        let line = self.addresses(&line);
+        self.fingerprints(&line)
+    }
+
+    /// 设备指纹：连续 16 到 64 位十六进制、全是小写、至少有一个 a-f（纯数字的当时间戳，不动）→ `<指纹N>`。
+    fn fingerprints(&mut self, line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut run = String::new();
+        for c in line.chars().chain(std::iter::once('\n')) {
+            if c.is_ascii_hexdigit() {
+                run.push(c);
+                continue;
+            }
+            let is_print = (16..=64).contains(&run.len())
+                && !run.bytes().any(|b| b.is_ascii_uppercase())
+                && run.bytes().any(|b| b.is_ascii_lowercase());
+            if is_print {
+                out.push_str(&self.token("指纹", &run));
+            } else {
+                out.push_str(&run);
+            }
+            run.clear();
+            out.push(c);
+        }
+        // 末尾补的换行去掉
+        out.pop();
+        out
     }
 
     /// Wi-Fi 名称：`SSID: 名字`、`ssid=名字`、`Wi-Fi 名称：“名字”` 等，名字换成 `<Wi-Fi名N>`。
@@ -414,7 +441,7 @@ mod tests {
             "2026-12-07 01:55:56.123Z INFO net: 版本 0.1.0 · a0607b6",
             "本机 127.0.0.1:22670 和 0.0.0.0:0 广播 255.255.255.255 组播 224.0.0.251",
             "码率 4.5 Mbps，延迟 57.3 ms，第 1.2.3 版",
-            "会话 0123456789abcdef0123456789abcdef 设备 abcdef0123456789",
+            "会话 0a0b0c0d 设备 DEADBEEFDEADBEEF",
             "std::fmt 和 net::host: 内容",
             "1.2.3.4.5 不是地址 999.1.1.1 也不是",
         ] {
@@ -439,6 +466,37 @@ mod tests {
         );
         let stats = "2026-12-07 08:30:07.000Z INFO 控制: 统计 帧 30 码率 4096 kbps 目标 5000 kbps RTT 22.5 ms 丢包 0.3% 最长卡顿 80 ms";
         assert_eq!(red(stats), stats);
+    }
+
+    #[test]
+    fn fingerprints_are_replaced_with_stable_tokens() {
+        let mut r = Redactor::new();
+        let a = "9a7b1ba95740aed51122334455667788990011223344556677889900aabbccdd";
+        assert_eq!(
+            r.line("已连上 对方（9a7b1ba95740aed5）"),
+            "已连上 对方（<指纹1>）"
+        );
+        assert_eq!(r.line("再次 9a7b1ba95740aed5 完"), "再次 <指纹1> 完");
+        assert_eq!(r.line(&format!("长的 {a}")), "长的 <指纹2>");
+        assert_eq!(r.line("结尾 0123456789abcdef"), "结尾 <指纹3>");
+        // 纯数字（微秒时间戳）、8 位会话号、7 位提交号、大写、太短、太长都不动
+        for same in [
+            "时间 1796632200123456 好",
+            "会话 0a0b0c0d 好",
+            "提交 a0607b6 好",
+            "大写 9A7B1BA95740AED5 好",
+            "混合 9a7b1ba95740AED5 好",
+            "短 9a7b1ba95740aed 好",
+        ] {
+            assert_eq!(r.line(same), same);
+        }
+        let long = "a".repeat(65);
+        assert_eq!(r.line(&long), long);
+        // IPv6 照常由地址那一步处理，不被当成指纹
+        assert_eq!(
+            r.line("地址 [2001:db8::1]:443 指纹 9a7b1ba95740aed5"),
+            "地址 <IPv6公网1>:443 指纹 <指纹1>"
+        );
     }
 
     #[test]
