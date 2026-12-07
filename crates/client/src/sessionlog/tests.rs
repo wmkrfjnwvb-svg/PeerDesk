@@ -222,6 +222,39 @@ fn oversized_material_is_trimmed_or_skipped() {
 }
 
 #[test]
+fn unreadable_and_malformed_records_are_ignored() {
+    let dir = temp("badrec");
+    write_logs(&dir);
+    let records = dir.join(crate::diag_record::DIR);
+    std::fs::create_dir_all(&records).unwrap();
+    // 月份不存在：不是记录
+    std::fs::write(records.join("20261399T083100Z-aa-host.pdsr"), b"x").unwrap();
+    // 名字对但读不了（是个目录）：跳过，不影响日志
+    std::fs::create_dir_all(records.join("20261207T083100Z-0a0b0c0d-host.pdsr")).unwrap();
+    let prepared = prepare(&dir, Role::Controller, &window()).unwrap();
+    assert_eq!(prepared.upload.parts.len(), 1);
+    assert_eq!(prepared.skipped_records, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn report_texts() {
+    let (level, text) = report_line(&Outcome::Uploaded(2048, "d/x".into()), "id1").unwrap();
+    assert_eq!(level, log::Level::Info);
+    assert!(text.starts_with("会话日志已上传：2 KB，编号 id1"), "{text}");
+    assert!(report_line(&Outcome::Off, "i").is_none());
+    assert!(report_line(&Outcome::Unsupported, "i")
+        .unwrap()
+        .1
+        .contains("需要更新服务器"));
+    assert_eq!(
+        report_line(&Outcome::Failed("超时".into()), "i").unwrap().0,
+        log::Level::Warn
+    );
+    assert!(skipped_text(2).contains("2 份"));
+}
+
+#[test]
 fn size_texts() {
     assert_eq!(size_text(0), "1 KB");
     assert_eq!(size_text(2048), "2 KB");

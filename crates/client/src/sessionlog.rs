@@ -289,10 +289,8 @@ pub fn run(data_dir: &Path, server: &Server, role: Role, window: &Window) -> Out
         return Outcome::Nothing;
     };
     if prepared.skipped_records > 0 {
-        log::info!(
-            "会话日志：{} 份会话记录太大，没有带上（一次上传压缩后最多 8 MB）",
-            prepared.skipped_records
-        );
+        let note = skipped_text(prepared.skipped_records);
+        log::info!("{note}");
     }
     let size = prepared.upload.payload_len();
     match crate::remote::upload_session_log(data_dir, server, &prepared.upload) {
@@ -317,19 +315,37 @@ pub fn size_text(bytes: usize) -> String {
     }
 }
 
-/// 把结局写进日志。
-pub fn report(outcome: &Outcome, id: &str) {
+/// 有会话记录太大没带上时写的一行。
+fn skipped_text(count: usize) -> String {
+    format!("会话日志：{count} 份会话记录太大，没有带上（一次上传压缩后最多 8 MB）")
+}
+
+/// 结局要写的日志：级别和文字；什么都不用写（没开、没东西、已知老服务器）返回 `None`。
+#[must_use]
+pub fn report_line(outcome: &Outcome, id: &str) -> Option<(log::Level, String)> {
+    let info = log::Level::Info;
     match outcome {
-        Outcome::Off | Outcome::Nothing | Outcome::SkippedUnsupported => {}
-        Outcome::Uploaded(size, server_id) => {
-            log::info!(
+        Outcome::Off | Outcome::Nothing | Outcome::SkippedUnsupported => None,
+        Outcome::Uploaded(size, server_id) => Some((
+            info,
+            format!(
                 "会话日志已上传：{}，编号 {id}（服务器存为 {server_id}）",
                 size_text(*size)
-            );
-        }
-        Outcome::Unsupported => log::info!("服务器不支持上传日志，需要更新服务器"),
-        Outcome::Refused(why) => log::info!("会话日志没有上传（编号 {id}）：{why}"),
-        Outcome::Failed(why) => log::warn!("会话日志没传成（编号 {id}）：{why}"),
+            ),
+        )),
+        Outcome::Unsupported => Some((info, "服务器不支持上传日志，需要更新服务器".to_owned())),
+        Outcome::Refused(why) => Some((info, format!("会话日志没有上传（编号 {id}）：{why}"))),
+        Outcome::Failed(why) => Some((
+            log::Level::Warn,
+            format!("会话日志没传成（编号 {id}）：{why}"),
+        )),
+    }
+}
+
+/// 把结局写进日志。
+pub fn report(outcome: &Outcome, id: &str) {
+    if let Some((level, text)) = report_line(outcome, id) {
+        log::log!(level, "{text}");
     }
 }
 

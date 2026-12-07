@@ -59,6 +59,10 @@ async fn session_logs_are_stored_and_rate_limited() {
     let _ = std::fs::remove_dir_all(&dir);
     let (server, _signal) = start(Some(&dir));
     let node = client();
+    // 很久以前的日志：这次存完顺手清掉
+    let old = dir.join("logs").join("2000-01-01");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("a-b.log.gz"), b"old").unwrap();
 
     let LogUpload::Stored(id) = upload_session_log(&node, &server, &sample("s1-host"))
         .await
@@ -87,6 +91,7 @@ async fn session_logs_are_stored_and_rate_limited() {
         "{again:?}"
     );
     assert_eq!(std::fs::read_dir(&day_dir).unwrap().count(), 2);
+    assert!(!old.join("a-b.log.gz").exists(), "超期的应该被清掉");
 
     // 另一台设备不受影响
     let other = client();
@@ -174,4 +179,39 @@ async fn server_drops_a_body_that_lies_about_its_size() {
         !dir.join("logs").exists() || std::fs::read_dir(dir.join("logs")).unwrap().count() == 0
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_does_not_confirm_the_save_is_an_error() {
+    let policy = Policy::recommended();
+    let id = Identity::generate().unwrap();
+    let node = Arc::new(Node::bind(any(), &id, &policy).unwrap());
+    let server = Server {
+        addr: node.local_addr().unwrap(),
+        pin: Some(id.fingerprint()),
+    };
+    let accept = Arc::clone(&node);
+    let _bad = tokio::spawn(async move {
+        while let Some(Ok(link)) = accept.accept().await {
+            tokio::spawn(async move {
+                let Ok((mut send, mut recv)) = link.accept_stream().await else {
+                    return;
+                };
+                let _ = peerdesk_net::stream::read_kind(&mut recv).await;
+                let _ = peerdesk_net::stream::write_status(
+                    &mut send,
+                    peerdesk_core::sessionlog::STATUS_OK,
+                )
+                .await;
+                let _ = recv.read_to_end(1 << 20).await;
+                // 回一个“没存”的确认
+                let _ = send.write_all(&[0]).await;
+                let _ = send.finish();
+                let _ = send.stopped().await;
+            });
+        }
+    });
+    assert!(upload_session_log(&client(), &server, &sample("x"))
+        .await
+        .is_err());
 }

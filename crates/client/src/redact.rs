@@ -471,6 +471,13 @@ mod tests {
         // 只有关键字没有名字：原样
         assert_eq!(r.line("读取 SSID 失败"), "读取 SSID 失败");
         assert_eq!(r.line("ssid: "), "ssid: ");
+        // 各种引号
+        let mut q = Redactor::new();
+        assert_eq!(q.line("ssid='home' ok"), "ssid='<Wi-Fi名1>' ok");
+        assert_eq!(q.line("ssid=「书房」 ok"), "ssid=「<Wi-Fi名2>」 ok");
+        assert_eq!(q.line("ssid=『客厅』 ok"), "ssid=『<Wi-Fi名3>』 ok");
+        // 小写化会改变字节长度的字符：不按位置替换，原样
+        assert_eq!(q.line("İ ssid: x"), "İ ssid: x");
     }
 
     #[test]

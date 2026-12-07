@@ -413,8 +413,8 @@ pub async fn upload_session_log(
         match crate::stream::read_status(&mut recv).await {
             Ok(STATUS_OK) => {}
             Ok(status) => return Ok(LogUpload::Refused(status_text(status))),
-            Err(NetError::Closed(_)) => return Ok(LogUpload::Unsupported),
-            Err(e) => return Err(e),
+            // 读状态字节只会因为连接关了而失败：老服务器不认识这种流
+            Err(_) => return Ok(LogUpload::Unsupported),
         }
         send.write_all(&body)
             .await

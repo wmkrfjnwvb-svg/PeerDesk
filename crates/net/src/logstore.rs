@@ -106,10 +106,10 @@ fn list(root: &Path) -> Vec<Entry> {
         let Ok(files) = std::fs::read_dir(day.path()) else {
             continue;
         };
-        for file in files.flatten() {
-            let Ok(meta) = file.metadata() else {
-                continue;
-            };
+        for (file, meta) in files
+            .flatten()
+            .filter_map(|f| f.metadata().ok().map(|m| (f, m)))
+        {
             if meta.is_file() {
                 out.push(Entry {
                     path: file.path(),
@@ -166,13 +166,10 @@ pub fn prune(root: &Path, now_secs: u64, limits: Limits) -> Pruned {
     let mut entries = list(root);
     let mut done = Pruned::default();
     let remove = |e: &Entry, done: &mut Pruned| {
-        if std::fs::remove_file(&e.path).is_ok() {
-            done.files += 1;
-            done.bytes += e.size;
-            true
-        } else {
-            false
-        }
+        let removed = std::fs::remove_file(&e.path).is_ok();
+        done.files += usize::from(removed);
+        done.bytes += if removed { e.size } else { 0 };
+        removed
     };
     // 超期：按日期目录名判断（名字不是日期的不动）
     entries.retain(|e| {
