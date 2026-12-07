@@ -17,15 +17,31 @@ android {
         applicationId = "ai.peerdesk.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        // CI 传入 PEERDESK_VERSION_CODE（运行序号）：同一个签名下，新包的 versionCode 必须更大才能覆盖安装
+        versionCode = System.getenv("PEERDESK_VERSION_CODE")?.toIntOrNull() ?: 1
+        versionName = "0.1.0" + (System.getenv("PEERDESK_COMMIT")?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "")
         // 只打 arm64：Rust 核心只编了 aarch64-linux-android
         ndk { abiFilters += "arm64-v8a" }
+    }
+
+    // 发布签名：固定的一把密钥（CI 里来自 GitHub Actions 的 secrets），所以新包能覆盖安装旧包。
+    // 没设 PEERDESK_KEYSTORE 时不签名（本地构建照旧可用）。别名固定 peerdesk，库密码和密钥密码相同。
+    val keystorePath = System.getenv("PEERDESK_KEYSTORE")?.takeIf { it.isNotBlank() }
+    if (keystorePath != null) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("PEERDESK_KEYSTORE_PASSWORD")
+                keyAlias = "peerdesk"
+                keyPassword = System.getenv("PEERDESK_KEYSTORE_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (keystorePath != null) signingConfig = signingConfigs.getByName("release")
         }
     }
 
