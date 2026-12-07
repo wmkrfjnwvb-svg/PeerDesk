@@ -17,6 +17,9 @@ DefaultGroupName=PeerDesk
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+; 覆盖安装时如果 PeerDesk 还开着，安装程序会请用户关掉它（更新后不自动重启）
+CloseApplications=yes
+RestartApplications=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}

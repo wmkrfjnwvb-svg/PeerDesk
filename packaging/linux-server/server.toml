@@ -24,6 +24,10 @@ signal_listen = "0.0.0.0:4433"
 # 不要删除：删除后服务器指纹会变，所有客户端都要重新填指纹。
 data_dir = "/var/lib/peerdesk"
 
+# 应用内更新：把安装包和它旁边的清单拷进这个目录，客户端就会提示更新（见 docs/deploy-server.md）。
+# 不写时用 data_dir 下的 updates，目录不存在会在启动时自动创建。
+# update_dir = "/var/lib/peerdesk/updates"
+
 # 中继（UDP）：两台电脑直连不通时，数据经服务器转发。会占用服务器的带宽。
 # 防火墙和云安全组要放行 UDP 3478。
 relay_listen = "0.0.0.0:3478"

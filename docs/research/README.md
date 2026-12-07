@@ -204,6 +204,7 @@ fpsfix 第 2、3 步暂停，等设计定了再决定保留什么。和对手（
 | 握手、能力位、新旧版本兼容（快照测试） | ✅ | `core/session.rs`、`core/proto.rs`、`docs/compat.md` | |
 | 双因素、审计日志、访问控制列表 | ⬜ | | 见报告 G 第 5 节 |
 | 崩溃日志自动上传（默认服务器，打包可关） | ✅ | `client/crashreport.rs`、`net/service.rs` | 服务端需要更新才收得到 |
+| 应用内更新（服务器更新目录里有更新的包，客户端提示、下载、核对、打开；产品负责人决定，取代 I-release 里的自动更新方案） | ✅ | `core/update.rs`、`net/updates.rs`、`client/gui/update.rs`、`docs/deploy-server.md` 6.2 | 只是提示和下载安装包，还不是静默升级；签名、公证见下一行 |
 
 ### 采集、输入、声音、剪贴板、文件
 

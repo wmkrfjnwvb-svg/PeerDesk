@@ -319,6 +319,8 @@ struct SignalState {
     codes: Option<PathBuf>,
     /// 每台设备上一次传崩溃报告的时间（限频）。
     crash_seen: Mutex<BTreeMap<[u8; 32], Instant>>,
+    /// 更新目录（服务器配置了才有，见 [`SignalService::serve_updates`]）。
+    updates: Mutex<Option<Arc<crate::updates::UpdateStore>>>,
     /// 每台设备上一次传会话日志的时间（限频）。
     log_seen: Mutex<BTreeMap<[u8; 32], Instant>>,
 }
@@ -633,6 +635,8 @@ fn save_codes(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 pub struct SignalService {
     state: Arc<SignalState>,
     task: JoinHandle<()>,
+    /// 更新目录的定时重新扫描。
+    rescan: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for SignalService {
@@ -818,6 +822,10 @@ async fn serve_device(state: Arc<SignalState>, link: Link) -> Result<(), NetErro
     match read_kind(&mut recv).await? {
         StreamKind::Signal => {}
         StreamKind::Crash => return serve_crash(&state, &link, send, recv).await,
+        StreamKind::Update => {
+            let store = lock(&state.updates).clone();
+            return crate::updates::serve(store, link.remote_addr(), send, recv).await;
+        }
         StreamKind::SessionLog => return serve_session_log(&state, &link, send, recv).await,
         StreamKind::Control
         | StreamKind::File
@@ -1006,6 +1014,7 @@ impl SignalService {
             next_conn: AtomicU64::new(1),
             codes,
             crash_seen: Mutex::new(BTreeMap::new()),
+            updates: Mutex::new(None),
             log_seen: Mutex::new(BTreeMap::new()),
         });
         let accept_state = Arc::clone(&state);
@@ -1016,7 +1025,22 @@ impl SignalService {
                 }
             }
         });
-        Self { state, task }
+        Self {
+            state,
+            task,
+            rescan: Mutex::new(None),
+        }
+    }
+
+    /// 开始提供应用内更新：`dir` 是更新目录（不存在就创建），之后每分钟重新扫一次。
+    /// 要在异步运行时里调用（后台扫描用它的任务）。第一次扫描在这里同步做完，返回时已经能回答查询。
+    pub fn serve_updates(&self, dir: PathBuf) {
+        let store = crate::updates::UpdateStore::open(dir);
+        let rescan = store.spawn_rescan(crate::updates::RESCAN_EVERY);
+        if let Some(old) = lock(&self.rescan).replace(rescan) {
+            old.abort();
+        }
+        *lock(&self.state.updates) = Some(store);
     }
 
     /// 在线设备数。
@@ -1041,6 +1065,9 @@ impl SignalService {
 impl Drop for SignalService {
     fn drop(&mut self) {
         self.task.abort();
+        if let Some(rescan) = lock(&self.rescan).take() {
+            rescan.abort();
+        }
     }
 }
 
@@ -1173,6 +1200,7 @@ mod tests {
             next_conn: AtomicU64::new(1),
             codes: None,
             crash_seen: Mutex::new(BTreeMap::new()),
+            updates: Mutex::new(None),
             log_seen: Mutex::new(BTreeMap::new()),
         });
         let device = [7; 32];

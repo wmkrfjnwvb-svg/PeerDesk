@@ -49,6 +49,8 @@ ln -s /Applications "$stage/Applications"
 
 rm -f "$out/$name.dmg"
 hdiutil create -volname "PeerDesk" -srcfolder "$stage" -ov -format UDZO "$out/$name.dmg"
+# 应用内更新：清单写在 .dmg 旁边，运营者把这两个文件拷进服务器的更新目录
+scripts/write-update-manifest.sh macos-universal "$out/$name.dmg"
 ls -l "$out"
 
 # 服务端：通用二进制（本机签名）加说明，单独一个压缩包

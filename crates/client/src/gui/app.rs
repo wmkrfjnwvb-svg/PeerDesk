@@ -313,9 +313,8 @@ struct App {
     /// 设置页现在看哪一组。
     /// 直连打不通时怎么办（设置·网络）。
     relay_policy: super::settings::RelayPolicy,
-    /// 检查更新的状态，和后台线程交回结果的通道。
-    update: update::State,
-    update_rx: Option<std::sync::mpsc::Receiver<update::State>>,
+    /// 应用内更新：状态、后台线程、什么时候自动查（逻辑都在 `update.rs`）。
+    updater: update::Updater,
     /// 语言菜单现在选的（跟随系统 / 简体中文 / English）。
     lang_choice: LangChoice,
     /// 内容区的高度（首页让最近连接的列表占满剩下的高度）。
@@ -513,16 +512,23 @@ impl App {
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_min_width(260.0);
-                let (glyph, color) = match &self.update {
+                let (glyph, color) = match &self.updater.state {
                     update::State::Idle | update::State::Checking => {
                         (icon::ARROWS_CLOCKWISE, p.ink)
                     }
-                    update::State::UpToDate(_) => (icon::CHECK_CIRCLE, p.direct.text),
-                    update::State::Available { .. } => (icon::DOWNLOAD_SIMPLE, p.accent.text),
-                    update::State::Failed(_) => (icon::WARNING, p.problem.text),
+                    update::State::UpToDate(_) | update::State::Opened(_) => {
+                        (icon::CHECK_CIRCLE, p.direct.text)
+                    }
+                    update::State::NoUpdates => (icon::ARROWS_CLOCKWISE, p.ink),
+                    update::State::Available(_) | update::State::Downloading { .. } => {
+                        (icon::DOWNLOAD_SIMPLE, p.accent.text)
+                    }
+                    update::State::Failed(_) | update::State::DownloadFailed { .. } => {
+                        (icon::WARNING, p.problem.text)
+                    }
                 };
-                let click = self.update.click();
-                let label = format!("{glyph}  {}", self.update.label(s));
+                let click = self.updater.state.click();
+                let label = format!("{glyph}  {}", self.updater.state.label(s));
                 let item = egui::Button::new(RichText::new(label).color(color)).wrap();
                 if ui
                     .add_enabled(click != update::Click::Nothing, item)
@@ -534,12 +540,8 @@ impl App {
                 website = ui.button(item).clicked();
             });
         match check {
-            Some(update::Click::Check) => self.start_update_check(),
-            Some(update::Click::Download) => {
-                if let update::State::Available { url, .. } = &self.update {
-                    open_url(url);
-                }
-            }
+            Some(update::Click::Check) => self.start_update_check(true),
+            Some(update::Click::Install) => self.start_update_install(),
             Some(update::Click::Nothing) | None => {}
         }
         if website {
@@ -547,36 +549,110 @@ impl App {
         }
     }
 
-    /// 后台查一次最新版本（会等网络，不能在界面线程里做）。
-    fn start_update_check(&mut self) {
-        self.update = update::State::Checking;
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.update_rx = Some(rx);
-        let (s, repaint) = (self.s, Arc::clone(&self.repaint));
-        std::thread::spawn(move || {
-            let state = update::check(update::LATEST_API, env!("CARGO_PKG_VERSION"), s);
-            let _ = tx.send(state);
-            repaint();
-        });
+    /// 更新用的服务器：和登记、订阅用同一个。设置里的自定义服务器填错时没有。
+    fn update_job(&self) -> Option<update::Job> {
+        self.server.server(self.s).ok().map(|server| update::Job {
+            data_dir: self.data_dir.clone(),
+            server,
+        })
     }
 
-    /// 取检查更新的结果。
+    /// 后台查一次有没有新版本（`user` 是用户点的；自动检查失败不打扰用户）。
+    fn start_update_check(&mut self, user: bool) {
+        match self.update_job() {
+            Some(job) => {
+                self.updater
+                    .start_check(Instant::now(), job, user, Arc::clone(&self.repaint));
+            }
+            None if user => {
+                let why = self.server.server(self.s).err().unwrap_or_default();
+                self.updater.state = update::State::Failed(why);
+            }
+            None => {}
+        }
+    }
+
+    /// 下载新版本、核对、打开安装程序。
+    fn start_update_install(&mut self) {
+        if let Some(job) = self.update_job() {
+            self.updater
+                .start_install(job, self.s, Arc::clone(&self.repaint));
+        }
+    }
+
+    /// 取更新线程的结果，到了时间就自动查（登记之后、之后每 6 小时；有会话时不查）。
     fn poll_update(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.update_rx else {
+        let now = Instant::now();
+        if self.updater.poll(now, self.s) {
+            ctx.request_repaint();
+        }
+        let registered = self.device_code.is_some();
+        if !self.selftest
+            && self
+                .updater
+                .auto_due(now, registered, !self.views.is_empty())
+        {
+            self.start_update_check(false);
+        }
+        if self.updater.busy() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        } else {
+            // 睡着时也要在下一次自动检查的时间醒来
+            ctx.request_repaint_after(Duration::from_secs(60));
+        }
+    }
+
+    /// 首页顶上的更新提示：有新版本、下载中、下载失败、已打开安装程序。会话进行中不显示。
+    fn update_notice(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        if !self.views.is_empty() {
             return;
+        }
+        let (signal, glyph, line, button) = match &self.updater.state {
+            update::State::Available(m) => (
+                Signal::Direct,
+                icon::DOWNLOAD_SIMPLE,
+                s.update_notice
+                    .replace("{version}", &update::offer_caption(m)),
+                Some(s.update_install),
+            ),
+            update::State::Downloading { .. } => (
+                Signal::Direct,
+                icon::DOWNLOAD_SIMPLE,
+                self.updater.state.label(s),
+                None,
+            ),
+            update::State::DownloadFailed { why, .. } => (
+                Signal::Problem,
+                icon::WARNING,
+                s.update_download_failed.replace("{why}", why),
+                Some(s.update_retry),
+            ),
+            update::State::Opened(_) => (
+                Signal::Direct,
+                icon::CHECK_CIRCLE,
+                s.update_opened.to_owned(),
+                Some(s.update_install),
+            ),
+            update::State::Idle
+            | update::State::Checking
+            | update::State::UpToDate(_)
+            | update::State::NoUpdates
+            | update::State::Failed(_) => return,
         };
-        match rx.try_recv() {
-            Ok(state) => {
-                self.update = state;
-                self.update_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(200));
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.update = update::State::Failed(self.s.update_aborted.to_owned());
-                self.update_rx = None;
-            }
+        let mut clicked = false;
+        notice(ui, p, signal, |ui, colors| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(glyph).size(font::ICON).color(colors.text));
+                ui.label(text(&line, font::BODY, Weight::Semibold).color(colors.text));
+                if let Some(label) = button {
+                    clicked = primary_button(ui, p, label, ControlSize::Medium, true).clicked();
+                }
+            });
+        });
+        ui.add_space(space::S12);
+        if clicked {
+            self.start_update_install();
         }
     }
 
@@ -1425,8 +1501,7 @@ impl App {
             reason_of: None,
             focus_search: false,
             relay_policy: super::settings::RelayPolicy::load(&default_data_dir()),
-            update: update::State::Idle,
-            update_rx: None,
+            updater: update::Updater::new(Instant::now(), update::Ours::current()),
             lang_choice: LangChoice::of(saved_lang(&default_data_dir())),
             panel_height: 600.0,
             presence_demo: std::env::var_os(PRESENCE_DEMO_ENV).is_some(),
@@ -2738,6 +2813,7 @@ impl App {
         let s = self.s;
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
         self.page_header(ui, p, s.home_title);
+        self.update_notice(ui, p);
         self.permission_guide(ui, p);
         // 新的一帧：上一帧两张卡片里较高的那个，是这一帧的最小高度（见 `card`）
         ui.data_mut(|d| {

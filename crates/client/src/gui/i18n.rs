@@ -862,16 +862,36 @@ pub struct Strings {
     pub update_checking: &'static str,
     /// 检查结果：已是最新。
     pub update_latest: &'static str,
-    /// 检查结果：有新版本，点了打开下载页。
+    /// 检查结果：有新版本（菜单项），点了下载并安装。{version} 是“v0.1.0 · abc1234”。
     pub update_available: &'static str,
     /// 检查失败。
     pub update_failed: &'static str,
-    /// GitHub 返回 404：还没发布。
-    pub update_no_release: &'static str,
-    /// 没有 curl。
-    pub update_no_curl: &'static str,
-    /// 回复里找不到版本号。
+    /// 服务器的回复看不懂。
     pub update_bad_reply: &'static str,
+    /// 旧版服务器没有更新功能。
+    pub update_none: &'static str,
+    /// 主窗口里的提示：有新版本，{version} 是“v0.1.0 · abc1234”。
+    pub update_notice: &'static str,
+    /// 提示旁的按钮：下载并安装。
+    pub update_install: &'static str,
+    /// 正在下载，{percent} 是百分比。
+    pub update_downloading: &'static str,
+    /// 下载没成功，{why} 是原因。
+    pub update_download_failed: &'static str,
+    /// 下载失败后的按钮：重试。
+    pub update_retry: &'static str,
+    /// 已经打开了安装程序。
+    pub update_opened: &'static str,
+    /// 下好了，但打不开安装包，{path} 是文件位置，{why} 是原因。
+    pub update_open_failed: &'static str,
+    /// 下载失败的原因：收到的大小和清单不符。
+    pub update_err_size: &'static str,
+    /// 下载失败的原因：sha256 校验不符。
+    pub update_err_hash: &'static str,
+    /// 下载失败的原因：服务器上已经没有这个包。
+    pub update_err_missing: &'static str,
+    /// 下载失败的原因：同时下载的人太多。
+    pub update_err_busy: &'static str,
     /// 更多菜单：官网。
     pub website: &'static str,
     /// 首页标题。
@@ -1695,11 +1715,21 @@ pub const ZH: Strings = Strings {
     check_update: "检查更新",
     update_checking: "正在检查…",
     update_latest: "已是最新版本 {version}",
-    update_available: "有新版本 {version} · 下载",
+    update_available: "有新版本 {version} · 下载并安装",
     update_failed: "连不上更新服务器：{why}",
-    update_no_release: "项目还没有发布正式版本",
-    update_no_curl: "找不到系统自带的下载工具 curl",
     update_bad_reply: "更新服务器的回复看不懂",
+    update_none: "这台服务器不支持更新",
+    update_notice: "有新版本 {version}",
+    update_install: "下载并安装",
+    update_downloading: "正在下载新版本 {percent}%",
+    update_download_failed: "新版本没有下载成功：{why}",
+    update_retry: "重试下载",
+    update_opened: "已打开安装程序，按提示完成安装",
+    update_open_failed: "新版本已下载到 {path}，但打不开：{why}",
+    update_err_size: "下载的文件大小不对，已删除",
+    update_err_hash: "下载的文件没通过校验（传输出错或被改动），已删除",
+    update_err_missing: "服务器上已经没有这个安装包，请重新检查更新",
+    update_err_busy: "下载的人太多了，请再试一次",
     website: "官网",
     home_title: "首页",
     home_this_hint: "把设备码和密码告诉对方，对方就能连接这台电脑。",
@@ -2310,11 +2340,21 @@ pub const EN: Strings = Strings {
     check_update: "Check for updates",
     update_checking: "Checking…",
     update_latest: "You have the latest version, {version}",
-    update_available: "New version {version} · Download",
+    update_available: "New version {version} · Download and install",
     update_failed: "Cannot reach the update server: {why}",
-    update_no_release: "No release has been published yet",
-    update_no_curl: "The system download tool curl was not found",
     update_bad_reply: "The update server sent a reply we cannot read",
+    update_none: "This server does not provide updates",
+    update_notice: "New version {version} is available",
+    update_install: "Download and install",
+    update_downloading: "Downloading the new version, {percent}%",
+    update_download_failed: "The new version was not downloaded: {why}",
+    update_retry: "Retry download",
+    update_opened: "The installer is open. Follow its steps to finish",
+    update_open_failed: "The new version was saved to {path} but could not be opened: {why}",
+    update_err_size: "The downloaded file has the wrong size and was deleted",
+    update_err_hash: "The downloaded file failed its check (transfer error or changed) and was deleted",
+    update_err_missing: "The server no longer has this installer. Check for updates again later",
+    update_err_busy: "The server is busy. Try again in a moment",
     website: "Website",
     home_title: "Home",
     home_this_hint: "Give the device code and password to the other person and they can connect to this computer.",

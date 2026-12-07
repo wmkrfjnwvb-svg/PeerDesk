@@ -763,7 +763,8 @@ impl Accepted {
                                 StreamKind::Control
                                 | StreamKind::Signal
                                 | StreamKind::Crash
-                                | StreamKind::SessionLog => {
+                                | StreamKind::SessionLog
+                                | StreamKind::Update => {
                                     Err(NetError::Protocol("会话里不该出现这种流"))
                                 }
                             }
@@ -1175,6 +1176,7 @@ async fn serve_tool_stream(
         StreamKind::Control
         | StreamKind::Signal
         | StreamKind::Crash
+        | StreamKind::Update
         | StreamKind::SessionLog
         | StreamKind::Clipboard
         | StreamKind::Audio
@@ -1265,6 +1267,7 @@ impl Accepted {
                                 StreamKind::Control
                                 | StreamKind::Signal
                                 | StreamKind::Crash
+                                | StreamKind::Update
                                 | StreamKind::SessionLog
                                 | StreamKind::Clipboard
                                 | StreamKind::Audio

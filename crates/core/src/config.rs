@@ -164,6 +164,10 @@ pub struct ServerConfig {
     /// 保存服务器身份（证书和私钥）的目录。开启信令时必须设置。
     #[serde(default)]
     pub data_dir: Option<String>,
+    /// 应用内更新的目录：运营者把安装包和它旁边的清单拷进来，客户端就会下载更新。
+    /// 不写时用 `<data_dir>/updates`；目录不存在时服务器启动时创建。
+    #[serde(default)]
+    pub update_dir: Option<String>,
     /// 客户端连接本节点信令的公网地址（集群里的其他节点把它告诉客户端，用于故障切换）。
     /// 不写时用 signal_listen（监听在“所有地址”上时，客户端只能用自己配置的地址连本节点）。
     #[serde(default)]
@@ -228,6 +232,8 @@ pub struct SignalConfig {
     pub listen: SocketAddr,
     /// 保存服务器身份的目录。
     pub data_dir: PathBuf,
+    /// 更新目录：配置的 `update_dir`，没写时是 `data_dir/updates`。
+    pub update_dir: PathBuf,
     /// 中继；`None` 表示不提供。
     pub relay: Option<RelayConfig>,
 }
@@ -267,9 +273,14 @@ impl ServerConfig {
             .data_dir
             .as_ref()
             .ok_or_else(|| Error::Config("开启信令时必须设置 data_dir（保存服务器身份）".into()))?;
+        let data_dir = PathBuf::from(data_dir);
         Ok(Some(SignalConfig {
             listen,
-            data_dir: PathBuf::from(data_dir),
+            update_dir: self
+                .update_dir
+                .as_ref()
+                .map_or_else(|| data_dir.join("updates"), PathBuf::from),
+            data_dir,
             relay,
         }))
     }
@@ -504,6 +515,17 @@ preset = "fips"
             .unwrap();
         assert_eq!(signal.listen, "0.0.0.0:4433".parse().unwrap());
         assert_eq!(signal.data_dir, PathBuf::from("/var/lib/pd"));
+        // 更新目录：没写时在数据目录下，写了就用写的
+        assert_eq!(
+            signal.update_dir,
+            PathBuf::from("/var/lib/pd").join("updates")
+        );
+        let custom = ServerConfig::from_toml(&format!("update_dir = \"/srv/up\"\n{only}"))
+            .unwrap()
+            .signal()
+            .unwrap()
+            .unwrap();
+        assert_eq!(custom.update_dir, PathBuf::from("/srv/up"));
         assert_eq!(signal.relay, None);
         // 信令加中继，中继有对外地址
         let full = format!(

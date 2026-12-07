@@ -66,6 +66,7 @@ pub mod stats;
 pub mod time;
 pub mod trace;
 pub mod transport;
+pub mod update;
 pub mod video;
 pub mod wire;
 
