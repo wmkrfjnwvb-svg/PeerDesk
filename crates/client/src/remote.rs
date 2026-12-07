@@ -436,7 +436,7 @@ async fn host_async(args: HostArgs, out: &mut dyn Write) -> Result<u8, NetError>
 }
 
 /// 连 `addr` 时本机绑定的地址：同一地址族的任意地址、任意端口。
-fn any_for(addr: SocketAddr) -> SocketAddr {
+pub(crate) fn any_for(addr: SocketAddr) -> SocketAddr {
     if addr.is_ipv6() {
         ([0u16; 8], 0).into()
     } else {

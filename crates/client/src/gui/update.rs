@@ -1,13 +1,25 @@
-//! 检查更新：问项目 GitHub Releases 的最新版本，和本程序的版本比。只检查，不自动安装
-//! （自动安装等 Velopack 接入后再做，见 `docs/design/peerdesk/pages/home.md`）。
+//! 应用内更新：向自己连的服务器问有没有比本程序新的安装包，有就下载、核对、打开。
 //!
-//! 取网页用系统自带的 `curl`（Windows 10 1803 起、macOS 和主流 Linux 都有）：客户端里没有 HTTPS 客户端，
-//! 为一次查询引进一整套（TLS 根证书、HTTP 栈）不划算；`curl` 缺了或连不上时，菜单里如实写原因，
-//! 不静默当成“已是最新”。发给 GitHub 的只有固定的请求头，不带任何设备信息。
+//! 服务器的更新目录里放着安装包和清单（见 `docs/deploy-server.md`，协议见 `peerdesk_core::update`）。
+//! - 什么时候查：登记到服务器之后查一次，之后每 6 小时一次，用户点“检查更新”时马上查。
+//!   后台自动查失败只写日志、不打扰用户；用户自己点的检查才把失败原因写在菜单里。
+//! - 什么算新：提交号不同并且提交时间更晚（本程序的提交号和时间在编译时写入，见 `build.rs`）。
+//! - 旧版服务器不认识更新请求：记一行日志，当作没有更新，不报错。
+//! - 下载：存到用户的“下载”文件夹（没有就用临时目录），先写成 `.part`，核对大小和 sha256 都对了才改名；
+//!   不对或出错就删掉，界面上给原因和重试按钮。核对对的才打开（Windows 运行安装程序，macOS 打开 .dmg）。
 
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use peerdesk_core::crypto::Policy;
+use peerdesk_core::update::{Manifest, Request};
+use peerdesk_net::rendezvous::Server;
+use peerdesk_net::updates::{check, download, DownloadError, Found};
+use peerdesk_net::{Identity, NetError, Node};
 
 use super::i18n::Strings;
+use super::session::Repaint;
 
 /// 版本说明：`v0.1.0 · a0607b6`。提交号编译时写入，拿不到时是 `dev`。
 #[must_use]
@@ -24,16 +36,59 @@ fn caption(version: &str, commit: &str) -> String {
 /// 以后要换（例如由官网下发的配置覆盖）只改这里。
 pub const WEBSITE: &str = "https://peerdesk.ai";
 
-/// 查最新版本的接口：项目 GitHub Releases 的最新一个正式版本。
-pub const LATEST_API: &str = "https://api.github.com/repos/peerdesk/peerdesk/releases/latest";
+/// 自动检查的间隔。
+pub const RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
+/// 自动检查失败后多久再试。
+pub const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(5 * 60);
+/// 程序启动后，登记还没成功也开始检查前等多久（只作控制端用、没开被控端的情况）。
+pub const REGISTER_GRACE: Duration = Duration::from_secs(20);
 
-/// 有新版本时“下载”打开的页面（接口没给出地址时用）。官网还没上线，检查更新暂时仍走 GitHub Releases。
-pub const RELEASES_PAGE: &str = "https://github.com/peerdesk/peerdesk/releases/latest";
+/// 本程序是哪一版：问服务器和判断谁新都用它。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ours {
+    /// 平台，和安装包清单里的 `platform` 对应。
+    pub platform: String,
+    /// 版本号。
+    pub version: String,
+    /// 提交号。
+    pub commit: String,
+    /// 提交时间（Unix 秒），0 表示不知道（不会提示更新）。
+    pub commit_time: u64,
+}
 
-/// 查询最长等多久（秒）。
-const TIMEOUT_SECS: &str = "10";
+/// 平台名：Windows x64 是 `windows-x64`，macOS 是通用包 `macos-universal`，其他是 `系统-架构`。
+#[must_use]
+pub fn platform_for(os: &str, arch: &str) -> String {
+    match (os, arch) {
+        ("windows", "x86_64") => "windows-x64".to_owned(),
+        ("macos", _) => "macos-universal".to_owned(),
+        _ => format!("{os}-{arch}"),
+    }
+}
 
-/// 检查更新的状态：菜单里就地显示，不弹窗。
+impl Ours {
+    /// 编译进本程序的版本。
+    #[must_use]
+    pub fn current() -> Self {
+        Self {
+            platform: platform_for(std::env::consts::OS, std::env::consts::ARCH),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            commit: env!("PEERDESK_COMMIT").to_owned(),
+            commit_time: env!("PEERDESK_COMMIT_TIME").parse().unwrap_or(0),
+        }
+    }
+
+    fn request(&self) -> Request {
+        Request::Check {
+            platform: self.platform.clone(),
+            version: self.version.clone(),
+            commit: self.commit.clone(),
+            commit_time: self.commit_time,
+        }
+    }
+}
+
+/// 检查更新的状态：菜单里就地显示，有新版本时主窗口里还有一条提示。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum State {
     /// 还没查过。
@@ -43,15 +98,45 @@ pub enum State {
     Checking,
     /// 已是最新（带着当前版本号）。
     UpToDate(String),
-    /// 有新版本：版本号和下载页。
-    Available {
-        /// 新版本号。
-        version: String,
-        /// 下载页。
-        url: String,
+    /// 服务器不提供更新（旧版服务器）。
+    NoUpdates,
+    /// 有新版本，等用户点下载。
+    Available(Manifest),
+    /// 正在下载。
+    Downloading {
+        /// 要下载的包。
+        manifest: Manifest,
+        /// 已下载的字节数。
+        done: u64,
     },
+    /// 下载没成功（原因已经翻译成界面语言），可以重试。
+    DownloadFailed {
+        /// 要下载的包。
+        manifest: Manifest,
+        /// 原因。
+        why: String,
+    },
+    /// 下好了，已经打开安装程序。
+    Opened(Manifest),
     /// 没查成：原因（已经翻译成界面语言）。
     Failed(String),
+}
+
+/// 点这个菜单项会做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Click {
+    /// 开始（重新）检查。
+    Check,
+    /// 下载并安装。
+    Install,
+    /// 正在做事，什么都不做。
+    Nothing,
+}
+
+/// 版本号和提交号：`v0.1.0 · abc1234`。
+#[must_use]
+pub fn offer_caption(m: &Manifest) -> String {
+    caption(&m.version, &m.commit)
 }
 
 impl State {
@@ -62,7 +147,13 @@ impl State {
             Self::Idle => s.check_update.to_owned(),
             Self::Checking => s.update_checking.to_owned(),
             Self::UpToDate(version) => s.update_latest.replace("{version}", version),
-            Self::Available { version, .. } => s.update_available.replace("{version}", version),
+            Self::NoUpdates => s.update_none.to_owned(),
+            Self::Available(m) => s.update_available.replace("{version}", &offer_caption(m)),
+            Self::Downloading { manifest, done } => s
+                .update_downloading
+                .replace("{percent}", &percent(*done, manifest.size).to_string()),
+            Self::DownloadFailed { why, .. } => s.update_download_failed.replace("{why}", why),
+            Self::Opened(_) => s.update_opened.to_owned(),
             Self::Failed(why) => s.update_failed.replace("{why}", why),
         }
     }
@@ -71,379 +162,342 @@ impl State {
     #[must_use]
     pub const fn click(&self) -> Click {
         match self {
-            Self::Checking => Click::Nothing,
-            Self::Available { .. } => Click::Download,
-            Self::Idle | Self::UpToDate(_) | Self::Failed(_) => Click::Check,
+            Self::Checking | Self::Downloading { .. } => Click::Nothing,
+            Self::Available(_) | Self::DownloadFailed { .. } | Self::Opened(_) => Click::Install,
+            Self::Idle | Self::UpToDate(_) | Self::NoUpdates | Self::Failed(_) => Click::Check,
         }
     }
 }
 
-/// 点“检查更新”菜单项的结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Click {
-    /// 开始（重新）检查。
-    Check,
-    /// 打开下载页。
-    Download,
-    /// 正在检查，什么都不做。
-    Nothing,
-}
-
-/// 最新发布的版本。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Release {
-    /// 版本号（去掉了开头的 v）。
-    pub version: String,
-    /// 发布页地址。
-    pub url: String,
-}
-
-/// 读 JSON 里某个键的字符串值（顶层、第一处出现的）。只处理 GitHub 回复里用到的写法：
-/// 引号里的反斜杠转义（`\"` `\\` `\/` `\n` `\t` 和 `\uXXXX` 里的基本字符）。找不到、不是字符串时返回 `None`。
+/// 百分比（0 到 100）。
 #[must_use]
-fn json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let after = json.split_once(&needle)?.1;
-    let after = after.trim_start().strip_prefix(':')?.trim_start();
-    let mut chars = after.strip_prefix('"')?.chars();
-    let mut out = String::new();
-    loop {
-        match chars.next()? {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    out.push(
-                        u32::from_str_radix(&hex, 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .unwrap_or('\u{FFFD}'),
-                    );
-                }
-                other => out.push(other),
-            },
-            c => out.push(c),
+pub fn percent(done: u64, total: u64) -> u64 {
+    (done.saturating_mul(100) / total.max(1)).min(100)
+}
+
+/// 把查询结果变成状态。`user` 是用户自己点的检查；后台自动检查失败或服务器不支持时返回 `None`，
+/// 表示不改界面（只写日志），不打扰用户。
+#[must_use]
+pub fn decide(found: Result<Found, String>, user: bool, ours: &Ours) -> Option<State> {
+    match found {
+        Ok(Found::Newest(m)) if m.is_newer_than(&ours.commit, ours.commit_time) => {
+            Some(State::Available(m))
         }
+        Ok(Found::Newest(_) | Found::Nothing) => Some(State::UpToDate(ours.version.clone())),
+        Ok(Found::Unsupported) => user.then_some(State::NoUpdates),
+        Err(why) => user.then_some(State::Failed(why)),
     }
 }
 
-/// 从 GitHub 的 `releases/latest` 回复里取版本号和发布页；看不懂时 `None`。
+/// 下载失败的原因，翻成界面语言。
 #[must_use]
-pub fn parse_release(json: &str) -> Option<Release> {
-    let tag = json_string(json, "tag_name")?;
-    let version = tag.trim().trim_start_matches(['v', 'V']).to_owned();
-    if version.is_empty() {
-        return None;
+pub fn explain_download(e: &DownloadError, s: &Strings) -> String {
+    match e {
+        DownloadError::Missing => s.update_err_missing.to_owned(),
+        DownloadError::Busy => s.update_err_busy.to_owned(),
+        DownloadError::SizeMismatch { .. } => s.update_err_size.to_owned(),
+        DownloadError::HashMismatch => s.update_err_hash.to_owned(),
+        DownloadError::Net(e) => e.to_string(),
+        DownloadError::Io(e) => e.clone(),
     }
-    let url = json_string(json, "html_url")
-        .filter(|u| u.starts_with("https://"))
-        .unwrap_or_else(|| RELEASES_PAGE.to_owned());
-    Some(Release { version, url })
 }
 
-/// 版本号拆成数字段：`1.0.1`、`v1.0.1`、`1.0.1-rc1`、`1.0.1+abc` 都取前面的数字；
-/// 某一段不是数字（或为空）当作 0。
-fn parts(version: &str) -> Vec<u64> {
-    version
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split(['-', '+'])
-        .next()
-        .unwrap_or_default()
-        .split('.')
-        .map(|p| p.parse().unwrap_or(0))
-        .collect()
-}
-
-/// `latest` 比 `current` 新吗。按数字段逐段比，缺的段当 0（`1.0` 和 `1.0.0` 一样）。
-/// 带预发布后缀的（`1.1.0-rc1`）当作它前面的数字比：比当前新就提示；相同时不提示。
+/// 存安装包的文件夹：用户的“下载”文件夹，没有就用临时目录。
 #[must_use]
-pub fn is_newer(latest: &str, current: &str) -> bool {
-    let (a, b) = (parts(latest), parts(current));
-    let n = a.len().max(b.len());
-    for i in 0..n {
-        let (x, y) = (
-            a.get(i).copied().unwrap_or(0),
-            b.get(i).copied().unwrap_or(0),
-        );
-        if x != y {
-            return x > y;
-        }
-    }
-    false
+pub fn download_dir(home: Option<&Path>, temp: &Path) -> PathBuf {
+    home.map(|h| h.join("Downloads"))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(|| temp.to_path_buf())
 }
 
-/// 把取回的网页内容变成检查结果。`current` 是本程序的版本。
+/// 当前用户的主目录（Windows 是 `USERPROFILE`，其余是 `HOME`）。
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// 打开安装包用哪个系统程序：Windows 的 `explorer`（会按安装程序的要求弹出系统授权框），macOS 的 `open`。
 #[must_use]
-pub fn decide(body: &str, current: &str, s: &Strings) -> State {
-    match parse_release(body) {
-        Some(release) if is_newer(&release.version, current) => State::Available {
-            version: release.version,
-            url: release.url,
-        },
-        Some(_) => State::UpToDate(current.to_owned()),
-        None => State::Failed(s.update_bad_reply.to_owned()),
+pub const fn opener_for(os: &str) -> &'static str {
+    // 字符串在 const fn 里不能直接比较，逐个字节比
+    match os.as_bytes() {
+        b"windows" => "explorer",
+        b"macos" => "open",
+        _ => "xdg-open",
     }
 }
 
-/// `curl` 失败的原因，翻成一句话。`code` 是退出码（被信号杀掉时没有），`stderr` 是它的错误输出。
-/// `-f` 让服务器返回 4xx 时退出码为 22：404 是项目还没有发布正式版本，其余照实写。
-#[must_use]
-pub fn explain_failure(code: Option<i32>, stderr: &str, s: &Strings) -> String {
-    let line = stderr
-        .lines()
-        .map(str::trim)
-        .rfind(|l| !l.is_empty())
-        .unwrap_or_default();
-    if code == Some(22) && line.contains("404") {
-        return s.update_no_release.to_owned();
-    }
-    if line.is_empty() {
-        format!(
-            "curl {}",
-            code.map_or_else(|| "?".to_owned(), |c| c.to_string())
-        )
-    } else {
-        line.trim_start_matches("curl: ").to_owned()
-    }
+/// 一次网络操作要知道的：数据目录（本机身份）和服务器。
+#[derive(Debug, Clone)]
+pub struct Job {
+    /// 数据目录。
+    pub data_dir: PathBuf,
+    /// 服务器。
+    pub server: Server,
 }
 
-/// 用 `curl` 取一个网址的内容。失败时返回写好的原因（已翻译）。
+/// 查询一次（会等网络，在后台线程里调用）。
 ///
 /// # Errors
-/// 找不到 `curl`、连不上、服务器返回错误时返回原因。
-pub fn fetch(url: &str, s: &Strings) -> Result<String, String> {
-    run("curl", url, s)
+/// 连不上服务器、等回答超时、回答看不懂。
+pub fn run_check(job: &Job, ours: &Ours) -> Result<Found, NetError> {
+    let identity = Identity::load_or_create(&job.data_dir)?;
+    crate::remote::runtime()?.block_on(async {
+        let node = Node::bind(
+            crate::remote::any_for(job.server.addr),
+            &identity,
+            &Policy::recommended(),
+        )?;
+        let result = check(&node, &job.server, &ours.request()).await;
+        node.close();
+        result
+    })
 }
 
-/// [`fetch`] 用哪个程序取由调用方给（测试里换成别的程序，走一遍各种结果）。
-fn run(program: &str, url: &str, s: &Strings) -> Result<String, String> {
-    let output = Command::new(program)
-        .args([
-            "--silent",
-            "--show-error",
-            "--fail",
-            "--location",
-            "--max-time",
-            TIMEOUT_SECS,
-            "--header",
-            "Accept: application/vnd.github+json",
-            "--header",
-            "User-Agent: PeerDesk",
-            url,
-        ])
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                s.update_no_curl.to_owned()
-            } else {
-                e.to_string()
+/// 下载 `manifest` 到 `dest`（会等网络，在后台线程里调用）。失败时 `dest` 已被删掉。
+///
+/// # Errors
+/// 见 [`DownloadError`]。
+pub fn run_download(
+    job: &Job,
+    manifest: &Manifest,
+    dest: &Path,
+    progress: impl FnMut(u64) + Send,
+) -> Result<(), DownloadError> {
+    let identity = Identity::load_or_create(&job.data_dir)?;
+    let rt = crate::remote::runtime()?;
+    rt.block_on(async {
+        let node = Node::bind(
+            crate::remote::any_for(job.server.addr),
+            &identity,
+            &Policy::recommended(),
+        )?;
+        let result = download(&node, &job.server, manifest, dest, progress).await;
+        node.close();
+        result
+    })
+}
+
+/// 后台线程交回来的消息。
+enum Msg {
+    Checked(Result<Found, String>),
+    Progress(u64),
+    Downloaded(Result<PathBuf, String>),
+}
+
+/// 检查更新的整个过程：状态、后台线程、什么时候自动查。界面只管读 [`Updater::state`]、调这几个方法。
+#[derive(Debug)]
+pub struct Updater {
+    /// 现在的状态。
+    pub state: State,
+    ours: Ours,
+    rx: Option<Receiver<Msg>>,
+    /// 正在做的检查是用户点的吗。
+    user_check: bool,
+    started: Instant,
+    next_auto: Option<Instant>,
+    /// 下载中的包（下载线程在跑时有）。
+    target: Option<Manifest>,
+    /// 下好之后怎么打开安装包（测试里换成不真打开的）。
+    opener: fn(&Path) -> Result<(), String>,
+    /// 用户的主目录：“下载”文件夹在里面。
+    home: Option<PathBuf>,
+}
+
+impl Updater {
+    /// 新的。`now` 是程序启动的时刻。
+    #[must_use]
+    pub fn new(now: Instant, ours: Ours) -> Self {
+        Self {
+            state: State::Idle,
+            ours,
+            rx: None,
+            user_check: false,
+            started: now,
+            next_auto: None,
+            target: None,
+            opener: super::update_sys::open_installer,
+            home: home_dir(),
+        }
+    }
+
+    /// 后台线程在跑（检查或下载）。
+    #[must_use]
+    pub const fn busy(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// 现在该不该自动查一次：不在会话里、没在忙、没在下载、到了时间，并且已经登记到服务器
+    /// （或者程序启动超过 [`REGISTER_GRACE`]）。
+    #[must_use]
+    pub fn auto_due(&self, now: Instant, registered: bool, in_session: bool) -> bool {
+        !in_session
+            && !self.busy()
+            && (registered || now.saturating_duration_since(self.started) >= REGISTER_GRACE)
+            && self.next_auto.is_none_or(|at| now >= at)
+    }
+
+    /// 开始检查。`user` 是用户点的。已经在忙时什么都不做。
+    pub fn start_check(&mut self, now: Instant, job: Job, user: bool, repaint: Repaint) {
+        if self.busy() {
+            return;
+        }
+        self.next_auto = Some(now + RECHECK);
+        self.user_check = user;
+        if user {
+            self.state = State::Checking;
+        }
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        let ours = self.ours.clone();
+        std::thread::spawn(move || {
+            let found = run_check(&job, &ours).map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Checked(found));
+            repaint();
+        });
+    }
+
+    /// 开始下载并安装当前提供的新版本。状态不是“有新版本”“下载失败”“已打开”时什么都不做。
+    pub fn start_install(&mut self, job: Job, s: &'static Strings, repaint: Repaint) {
+        let manifest = match &self.state {
+            State::Available(m) | State::DownloadFailed { manifest: m, .. } | State::Opened(m) => {
+                m.clone()
             }
-        })?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(explain_failure(
-            output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
-            s,
-        ))
+            State::Idle
+            | State::Checking
+            | State::UpToDate(_)
+            | State::NoUpdates
+            | State::Downloading { .. }
+            | State::Failed(_) => return,
+        };
+        if self.busy() {
+            return;
+        }
+        self.state = State::Downloading {
+            manifest: manifest.clone(),
+            done: 0,
+        };
+        self.target = Some(manifest.clone());
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        let opener = self.opener;
+        let dir = download_dir(self.home.as_deref(), &std::env::temp_dir());
+        std::thread::spawn(move || {
+            let result = install(&job, &manifest, &dir, s, opener, |done| {
+                let _ = tx.send(Msg::Progress(done));
+                repaint();
+            });
+            let _ = tx.send(Msg::Downloaded(result));
+            repaint();
+        });
+    }
+
+    /// 取后台线程交回的结果；状态变了返回 `true`。
+    pub fn poll(&mut self, now: Instant, s: &Strings) -> bool {
+        let mut changed = false;
+        loop {
+            let Some(rx) = &self.rx else {
+                return changed;
+            };
+            let msg = match rx.try_recv() {
+                Ok(msg) => msg,
+                Err(TryRecvError::Empty) => return changed,
+                Err(TryRecvError::Disconnected) => {
+                    // 线程没交结果就没了
+                    self.rx = None;
+                    let why = s.update_aborted.to_owned();
+                    self.state = match self.target.take() {
+                        Some(manifest) => State::DownloadFailed { manifest, why },
+                        None => State::Failed(why),
+                    };
+                    return true;
+                }
+            };
+            match msg {
+                Msg::Progress(got) => {
+                    if let State::Downloading { done, .. } = &mut self.state {
+                        *done = got;
+                        changed = true;
+                    }
+                }
+                Msg::Checked(found) => {
+                    self.rx = None;
+                    match &found {
+                        Ok(Found::Unsupported) => {
+                            log::info!("更新服务器不认识更新请求（旧版服务器），当作没有更新");
+                        }
+                        Ok(Found::Newest(m)) => {
+                            log::info!("服务器上有更新：{}（提交 {}）", m.version, m.commit);
+                        }
+                        Ok(Found::Nothing) => log::info!("检查更新：已是最新"),
+                        Err(why) => log::info!("检查更新没成功：{why}"),
+                    }
+                    if found.is_err() && !self.user_check {
+                        self.next_auto = Some(now + RETRY_AFTER_FAILURE);
+                    }
+                    if let Some(state) = decide(found, self.user_check, &self.ours) {
+                        self.state = state;
+                        changed = true;
+                    }
+                }
+                Msg::Downloaded(result) => {
+                    self.rx = None;
+                    let manifest = self.target.take();
+                    self.state = match (result, manifest) {
+                        (Ok(path), Some(m)) => {
+                            log::info!("新版本已下载并打开：{}", path.display());
+                            State::Opened(m)
+                        }
+                        (Err(why), Some(manifest)) => {
+                            log::warn!("下载新版本没成功：{why}");
+                            State::DownloadFailed { manifest, why }
+                        }
+                        (Ok(_), None) => State::Idle,
+                        (Err(why), None) => State::Failed(why),
+                    };
+                    changed = true;
+                }
+            }
+        }
     }
 }
 
-/// 检查一次：取最新版本、和 `current` 比，给出结果状态。在后台线程里调用（会等网络）。
-#[must_use]
-pub fn check(url: &str, current: &str, s: &Strings) -> State {
-    match fetch(url, s) {
-        Ok(body) => decide(&body, current, s),
-        Err(why) => State::Failed(why),
-    }
+/// 下载线程做的事：下载到 `.part`，核对通过后改名，再打开。返回最终的文件位置；失败返回给用户看的原因。
+fn install(
+    job: &Job,
+    manifest: &Manifest,
+    dir: &Path,
+    s: &Strings,
+    opener: fn(&Path) -> Result<(), String>,
+    mut progress: impl FnMut(u64) + Send,
+) -> Result<PathBuf, String> {
+    let final_path = dir.join(&manifest.file);
+    let part = dir.join(format!("{}.part", manifest.file));
+    // 只在百分比变了才通知界面，不要每个数据块都唤醒一次
+    let mut last = u64::MAX;
+    let total = manifest.size;
+    run_download(job, manifest, &part, |done| {
+        let now = percent(done, total);
+        if now != last {
+            last = now;
+            progress(done);
+        }
+    })
+    .map_err(|e| explain_download(&e, s))?;
+    // 下载过程中核对过了（大小和 sha256）才走到这里；改成正式名字再打开
+    let _ = std::fs::remove_file(&final_path);
+    std::fs::rename(&part, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("{}：{e}", final_path.display())
+    })?;
+    opener(&final_path).map_err(|why| {
+        s.update_open_failed
+            .replace("{path}", &final_path.display().to_string())
+            .replace("{why}", &why)
+    })?;
+    Ok(final_path)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::i18n::{EN, ZH};
-    use super::*;
-
-    #[test]
-    fn version_caption_has_version_and_commit() {
-        assert_eq!(caption("0.1.0", "a0607b6"), "v0.1.0 · a0607b6");
-        let c = version_caption();
-        assert!(c.starts_with('v') && c.contains(env!("PEERDESK_COMMIT")));
-    }
-
-    const REPLY: &str = r#"{"url":"https://api.github.com/x","html_url":"https://github.com/peerdesk/peerdesk/releases/tag/v1.0.1","tag_name": "v1.0.1","name":"PeerDesk \"1.0.1\"","draft":false}"#;
-
-    #[test]
-    fn check_reads_a_real_reply_from_a_local_server() {
-        use std::io::{Read, Write};
-        // 本机起一个只答一次的小服务，走一遍真的取页面、读版本、比版本
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request).unwrap();
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{REPLY}",
-                REPLY.len()
-            );
-            stream.write_all(reply.as_bytes()).unwrap();
-        });
-        let state = check(&format!("http://127.0.0.1:{port}/"), "1.0.0", &ZH);
-        // 先判结果再等小服务：取页面没连上时它一直等连接，先等它测试就卡住（判失败时直接结束，不等）
-        let State::Available { version, .. } = state else {
-            panic!("服务说有 1.0.1，当前 1.0.0，应该是有新版本：{state:?}");
-        };
-        server.join().unwrap();
-        assert_eq!(version, "1.0.1");
-    }
-
-    #[test]
-    fn check_reports_a_failed_fetch_instead_of_saying_up_to_date() {
-        // 本机没有服务在听的端口：取不到页面，结果必须是失败（并带原因），不能当成“已是最新”
-        let State::Failed(why) = check("http://127.0.0.1:9/", "1.0.0", &ZH) else {
-            panic!("取不到页面应该是失败");
-        };
-        assert!(!why.is_empty());
-    }
-
-    #[test]
-    fn reads_the_version_and_page_from_the_github_reply() {
-        let release = parse_release(REPLY).unwrap();
-        assert_eq!(release.version, "1.0.1");
-        assert_eq!(
-            release.url,
-            "https://github.com/peerdesk/peerdesk/releases/tag/v1.0.1"
-        );
-        // 没有发布页地址（或不是 https）时用固定的发布页
-        let bare = parse_release(r#"{"tag_name":"V2.0"}"#).unwrap();
-        assert_eq!(
-            (bare.version.as_str(), bare.url.as_str()),
-            ("2.0", RELEASES_PAGE)
-        );
-        let odd = parse_release(r#"{"tag_name":"1.2","html_url":"javascript:alert(1)"}"#).unwrap();
-        assert_eq!(odd.url, RELEASES_PAGE);
-        // 看不懂的回复
-        for bad in [
-            "",
-            "not json",
-            r#"{"tag_name":""}"#,
-            r#"{"tag_name":42}"#,
-            r#"{"tag_name":"v"}"#,
-        ] {
-            assert_eq!(parse_release(bad), None, "{bad:?}");
-        }
-        // 转义
-        assert_eq!(
-            json_string(r#"{"a":"x\"y\\z\/w\n\tAé"}"#, "a").as_deref(),
-            Some("x\"y\\z/w\n\tAé")
-        );
-        assert_eq!(
-            json_string(r#"{"a":"\uZZZZ"}"#, "a").as_deref(),
-            Some("\u{FFFD}")
-        );
-        assert_eq!(json_string(r#"{"a":"unterminated"#, "a"), None);
-        assert_eq!(json_string(r#"{"a" "no colon"}"#, "a"), None);
-    }
-
-    #[test]
-    fn versions_compare_by_number_not_by_text() {
-        for (latest, current, newer) in [
-            ("1.0.1", "1.0.0", true),
-            ("1.0.0", "1.0.0", false),
-            ("1.0.0", "1.0.1", false),
-            ("1.10.0", "1.9.0", true),
-            ("2.0", "1.9.9", true),
-            ("1.0", "1.0.0", false),
-            ("1.0.0.1", "1.0.0", true),
-            ("v1.1.0", "1.0.5", true),
-            ("1.1.0-rc1", "1.0.5", true),
-            ("1.0.0-rc1", "1.0.0", false),
-            ("x", "1.0.0", false),
-            ("1.0.0", "x", true),
-        ] {
-            assert_eq!(is_newer(latest, current), newer, "{latest} vs {current}");
-        }
-    }
-
-    #[test]
-    fn the_reply_becomes_a_state_in_the_menu() {
-        let up = decide(REPLY, "1.0.1", &ZH);
-        assert_eq!(up, State::UpToDate("1.0.1".to_owned()));
-        assert_eq!(up.label(&ZH), "已是最新版本 1.0.1");
-        assert_eq!(up.click(), Click::Check);
-        let new = decide(REPLY, "1.0.0", &ZH);
-        assert!(matches!(&new, State::Available { version, .. } if version == "1.0.1"));
-        assert_eq!(new.label(&ZH), "有新版本 1.0.1 · 下载");
-        assert_eq!(new.label(&EN), "New version 1.0.1 · Download");
-        assert_eq!(new.click(), Click::Download);
-        let bad = decide("<html>", "1.0.0", &ZH);
-        assert_eq!(bad, State::Failed("更新服务器的回复看不懂".to_owned()));
-        assert_eq!(bad.label(&ZH), "连不上更新服务器：更新服务器的回复看不懂");
-        assert_eq!(bad.click(), Click::Check);
-        assert_eq!(State::Idle.label(&ZH), "检查更新");
-        assert_eq!(State::Idle.click(), Click::Check);
-        assert_eq!(State::Checking.label(&ZH), "正在检查…");
-        assert_eq!(State::Checking.click(), Click::Nothing);
-        assert_eq!(State::default(), State::Idle);
-    }
-
-    #[test]
-    fn curl_failures_are_explained() {
-        let e = "curl: (22) The requested URL returned error: 404\n";
-        assert_eq!(explain_failure(Some(22), e, &ZH), "项目还没有发布正式版本");
-        assert_eq!(
-            explain_failure(
-                Some(6),
-                "curl: (6) Could not resolve host: api.github.com\n",
-                &ZH
-            ),
-            "(6) Could not resolve host: api.github.com"
-        );
-        assert_eq!(
-            explain_failure(
-                Some(22),
-                "curl: (22) The requested URL returned error: 403",
-                &ZH
-            ),
-            "(22) The requested URL returned error: 403"
-        );
-        assert_eq!(explain_failure(Some(28), "", &ZH), "curl 28");
-        assert_eq!(explain_failure(None, "\n", &ZH), "curl ?");
-    }
-
-    /// 真的跑一次 curl，连一个没人监听的本机端口：一定失败，并且是一句原因，不是“已是最新”。
-    /// （机器上没有 curl 时失败的原因是“找不到 curl”，同样是失败。）
-    #[test]
-    fn a_failing_fetch_reports_why() {
-        let state = check("http://127.0.0.1:9/releases/latest", "1.0.0", &ZH);
-        assert!(
-            matches!(&state, State::Failed(why) if !why.is_empty()),
-            "{state:?}"
-        );
-        assert!(fetch("http://127.0.0.1:9/", &EN).is_err());
-    }
-
-    /// 取网页的各种结局：程序找不到、起不来、成功、失败（用系统里现成的小程序代替 curl）。
-    #[cfg(unix)]
-    #[test]
-    fn running_the_download_tool_covers_every_outcome() {
-        let missing = run("peerdesk-no-such-tool", "http://x", &ZH);
-        assert_eq!(missing, Err("找不到系统自带的下载工具 curl".to_owned()));
-        // 路径是个文件夹：起不来，但不是“找不到”
-        let refused = run("/", "http://x", &EN).unwrap_err();
-        assert!(!refused.is_empty() && !refused.contains("curl was not found"));
-        assert_eq!(run("true", "http://x", &ZH), Ok(String::new()));
-        assert_eq!(run("false", "http://x", &ZH), Err("curl 1".to_owned()));
-    }
-
-    #[test]
-    fn the_constants_point_at_the_project() {
-        assert!(LATEST_API.starts_with("https://api.github.com/repos/"));
-        assert!(RELEASES_PAGE.starts_with("https://github.com/peerdesk/peerdesk/"));
-        assert_eq!(WEBSITE, "https://peerdesk.ai");
-    }
-}
+mod tests;

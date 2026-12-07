@@ -46,6 +46,7 @@ pub mod transfers;
 mod tray;
 pub mod tray_logic;
 pub mod update;
+mod update_sys;
 mod viewer;
 pub mod viewsize;
 mod yuv;

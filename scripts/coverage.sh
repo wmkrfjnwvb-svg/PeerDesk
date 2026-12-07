@@ -22,6 +22,9 @@
 #   终端的按键编码、配色、画法（在没有窗口的 egui 上下文里画、送输入事件测）、标签状态机、连接都在 gui/terminal/ 里。
 # - 平台层的 winshell.rs（注册表、窗口消息、提示框）、macshell.rs（程序坞重新打开事件）：只调系统接口，由 crates/client/tests/gui_live.rs
 #   在 Windows、macOS 的真实桌面上验证（CI 的 platform live 任务）；
+# - gui/update_sys.rs：下载好的安装包交给系统程序打开（Windows 的 explorer 运行安装程序，macOS 的 open 挂载 .dmg），
+#   只调系统程序，测试不能真的打开安装程序；选哪个程序在 gui/update.rs 的 `opener_for`，下载、核对、状态机都在 gui/update.rs，
+#   用真实服务器和换成不真打开的 opener 测试，照常计入覆盖率。
 # - gui/tray.rs、gui/background.rs：系统托盘（菜单栏）图标和系统通知的接线，只调用托盘库（Windows、macOS 的 tray-icon，Linux 的 ksni），
 #   要有桌面的托盘宿主才能运行。关闭退到托盘、退出、首次提示、图标状态的逻辑在 gui/tray_logic.rs，开机自启和进程守护在
 #   autostart.rs、guard.rs，单实例在 instance.rs，这些照常计入覆盖率。
@@ -35,4 +38,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo llvm-cov --workspace --exclude peerdesk-e2e --fail-under-lines 99 --summary-only \
-  --ignore-filename-regex 'crates/net/src/tls_verifier\.rs|crates/platform/src/(x11|windows|wingpu|winsession|winservice|winshell|winpower|power_sys|macpower|linuxpower|macos|macshell|clipboard_sys|audio_sys)\.rs|crates/media/src/(mf|vt|vaapi|vadl|gl)\.rs|crates/client/src/gui/(app|viewer|files_window|paste_window|terminal_window|tool_banner|yuv|tray|background)\.rs|crates/client/src/keychain\.rs|crates/term/src/pty\.rs' "$@"
+  --ignore-filename-regex 'crates/net/src/tls_verifier\.rs|crates/platform/src/(x11|windows|wingpu|winsession|winservice|winshell|winpower|power_sys|macpower|linuxpower|macos|macshell|clipboard_sys|audio_sys)\.rs|crates/media/src/(mf|vt|vaapi|vadl|gl)\.rs|crates/client/src/gui/(app|viewer|files_window|paste_window|terminal_window|tool_banner|yuv|tray|background|update_sys)\.rs|crates/client/src/keychain\.rs|crates/term/src/pty\.rs' "$@"
