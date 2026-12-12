@@ -237,6 +237,24 @@ impl Receiver {
 #[derive(Debug, Default)]
 pub struct ToneCapture;
 
+fn tone_frame(n: usize) -> Vec<i16> {
+    let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
+    for i in n..n + FRAME {
+        // 两个声道各一个三角波（约 440 Hz 和 660 Hz），振幅 ±8000，整数运算
+        for period in [109usize, 73] {
+            let phase = i % period;
+            let tri = if phase < period / 2 {
+                phase
+            } else {
+                period - phase
+            };
+            let v = tri * 32_000 / period;
+            pcm.push(i16::try_from(v).unwrap_or(0).saturating_sub(8000));
+        }
+    }
+    pcm
+}
+
 impl AudioCapture for ToneCapture {
     fn start(&self) -> Result<mpsc::Receiver<Vec<i16>>, String> {
         let (tx, rx) = mpsc::channel(8);
@@ -246,20 +264,7 @@ impl AudioCapture for ToneCapture {
             let mut n = 0usize;
             loop {
                 tick.tick().await;
-                let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
-                for i in n..n + FRAME {
-                    // 两个声道各一个三角波（约 440 Hz 和 660 Hz），振幅 ±8000，整数运算
-                    for period in [109usize, 73] {
-                        let phase = i % period;
-                        let tri = if phase < period / 2 {
-                            phase
-                        } else {
-                            period - phase
-                        };
-                        let v = tri * 32_000 / period;
-                        pcm.push(i16::try_from(v).unwrap_or(0).saturating_sub(8000));
-                    }
-                }
+                let pcm = tone_frame(n);
                 n += FRAME;
                 if tx.send(pcm).await.is_err() {
                     break;
@@ -384,3 +389,6 @@ mod tests {
         assert!(format!("{out:?}").contains("on: false"));
     }
 }
+
+#[cfg(test)]
+mod timing;

@@ -119,8 +119,10 @@ pub struct AudioStats {
     pub decelerated: u64,
     /// 迟到（已经过了播放时刻）而丢弃的包数。
     pub late: u64,
-    /// 缓冲见底、播放静音等待的次数。
+    /// 缓冲见底进入等待的次数。
     pub underruns: u64,
+    /// 见底后等水位回升的节拍数，不含起播。不计作丢包，也不依赖最终输出的能量。
+    pub refill_waits: u64,
     /// 靠冗余副本补回来的帧数。
     pub recovered: u64,
 }
@@ -165,6 +167,7 @@ impl JitterBuffer {
                 decelerated: 0,
                 late: 0,
                 underruns: 0,
+                refill_waits: 0,
                 recovered: 0,
             },
         }
@@ -257,6 +260,9 @@ impl JitterBuffer {
         if self.refilling {
             // 攒到目标再开始（开头、见底之后）
             if self.level_ms() < self.target_ms {
+                if self.next.is_some() {
+                    self.stats.refill_waits = self.stats.refill_waits.saturating_add(1);
+                }
                 return Play::Wait;
             }
             self.refilling = false;
