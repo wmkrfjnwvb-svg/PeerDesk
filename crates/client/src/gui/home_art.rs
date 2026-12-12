@@ -134,4 +134,48 @@ mod tests {
         assert_ne!(day, host_texture(&ctx, true));
         assert_eq!(day, host_texture(&ctx, false));
     }
+
+    #[test]
+    fn background_fills_only_the_credential_panel_with_the_selected_texture() {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_size(egui::pos2(34., 15.), vec2(324., 208.));
+        for dark in [false, true] {
+            let shape = backdrop(&ctx, bounds, dark);
+            assert!(matches!(shape, Shape::Rect(ref panel)
+                if panel.rect == bounds
+                && panel.brush.as_ref().is_some_and(|b|
+                    b.fill_texture_id == host_texture(&ctx, dark)
+                    && b.uv == Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)))));
+        }
+    }
+
+    #[test]
+    fn transfer_art_stays_in_its_slot_and_shows_both_directions() {
+        for palette in [Palette::LIGHT, Palette::DARK] {
+            let ctx = egui::Context::default();
+            let slot = Rect::from_min_size(egui::pos2(30., 41.), vec2(152., 130.));
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                folder(&ctx.debug_painter(), slot.min, &palette);
+            });
+            let mut arrows = Vec::new();
+            let mut heads = 0;
+            for clipped in output.shapes {
+                assert!(slot.contains_rect(clipped.shape.visual_bounding_rect()));
+                match clipped.shape {
+                    Shape::LineSegment {
+                        points: [from, to],
+                        stroke,
+                    } => {
+                        assert_eq!(stroke.color, palette.on_accent);
+                        arrows.push(to.x > from.x);
+                    }
+                    Shape::Path(_) => heads += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(heads, 2);
+            arrows.sort_unstable();
+            assert_eq!(arrows, [false, true]);
+        }
+    }
 }
