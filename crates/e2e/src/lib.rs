@@ -1988,7 +1988,7 @@ pub struct Startup {
     /// 原尺寸首帧的指定 QP。
     pub qp: u8,
     /// 首图在传输过程中根据分片到达报告改变节奏。
-    pub early_feedback: bool,
+    pub early_feedback: Option<peerdesk_core::media::FlightPolicy>,
     /// 两端均为当前软件后端时，独立测量 H.264 Main/CABAC。
     pub main_cabac: bool,
 }

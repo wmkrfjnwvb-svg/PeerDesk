@@ -1,5 +1,5 @@
 //! desktop_metrics <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
-//! 可选 --first-flight=prefix24|cabac24|cabac25 只用于实验，输出追加实验组名。
+//! 可选 --first-flight=prefix24|cabac24|cabac25|retry24 只用于实验，输出追加实验组名。
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
 //! 码率含数据报头、纠错、重传、探测。时长按仿真时钟，阶段按实际显示、发送时刻计数。
 //! PSNR 为亮度 dB，shown 分位按仿真器抽样。NA 表示不适用或未测到。
@@ -9,6 +9,7 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+use peerdesk_core::media::FlightPolicy;
 use peerdesk_e2e::world::World;
 use peerdesk_e2e::{CodecKind, Outcome, Startup};
 
@@ -73,13 +74,17 @@ fn rows(world: &World, outcome: &Outcome) -> Vec<String> {
 fn experiment(name: &str) -> Result<Startup, &'static str> {
     let (qp, main_cabac) = match name {
         "prefix24" => (24, false),
-        "cabac24" => (24, true),
+        "cabac24" | "retry24" => (24, true),
         "cabac25" => (25, true),
         _ => return Err("未知首图实验组"),
     };
     Ok(Startup {
         qp,
-        early_feedback: true,
+        early_feedback: Some(if name == "retry24" {
+            FlightPolicy::Reprobe
+        } else {
+            FlightPolicy::Prefix
+        }),
         main_cabac,
     })
 }
@@ -157,11 +162,17 @@ mod tests {
     fn experiment_names_cannot_silently_select_a_different_arm() -> Result<(), &'static str> {
         assert!(experiment("").is_err());
         assert!(experiment("cabac26").is_err());
+        assert_eq!(
+            experiment("retry24")?.early_feedback,
+            Some(FlightPolicy::Reprobe)
+        );
         let base = experiment("prefix24")?;
-        assert!(base.early_feedback && !base.main_cabac && base.qp == 24);
+        assert!(
+            base.early_feedback == Some(FlightPolicy::Prefix) && !base.main_cabac && base.qp == 24
+        );
         for (name, qp) in [("cabac24", 24), ("cabac25", 25)] {
             let s = experiment(name)?;
-            assert!(s.early_feedback && s.main_cabac && s.qp == qp);
+            assert!(s.early_feedback == Some(FlightPolicy::Prefix) && s.main_cabac && s.qp == qp);
         }
         Ok(())
     }

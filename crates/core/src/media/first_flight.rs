@@ -3,11 +3,20 @@
 use crate::cc::report::PacketResult;
 use crate::Time;
 
+/// 独立实验中的首图控制器。只有两端协商逐包报告时才启用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlightPolicy {
+    /// 固定在第一次发现的瓶颈处，供旧实验复验。
+    Prefix,
+    /// 每一轮只依据新发出的原始分片重新判断。
+    Reprobe,
+}
+
 #[derive(Debug, Default)]
 pub(super) enum Start {
     #[default]
     Off,
-    Armed,
+    Armed(FlightPolicy),
     Sending(FirstFlight),
 }
 
@@ -15,18 +24,24 @@ pub(super) enum Start {
 pub(super) struct FirstFlight {
     pub pace: u64,
     ceiling: u64,
+    policy: FlightPolicy,
+    constrained: bool,
+    window_loss: bool,
     since: Time,
     newest_ack: Option<Time>,
     samples: Vec<(Time, Time, u32)>,
 }
 
 impl FirstFlight {
-    pub fn new(wire: u64, start: u64, limit: u64) -> Self {
+    pub fn new(wire: u64, start: u64, limit: u64, policy: FlightPolicy) -> Self {
         // 按实际分片量算出 200 ms 发完需要的速率。它只是探测上界。
         let ceiling = wire.saturating_mul(40).min(limit).max(1);
         Self {
             pace: (start.saturating_mul(5) / 4).min(ceiling).max(1),
             ceiling,
+            policy,
+            constrained: false,
+            window_loss: false,
             since: Time::ZERO,
             newest_ack: None,
             samples: Vec::new(),
@@ -50,7 +65,7 @@ impl FirstFlight {
             .map(|r| r.sent.send_time)
             .max();
         self.newest_ack = self.newest_ack.max(ack);
-        if self.pace >= self.ceiling {
+        if self.policy == FlightPolicy::Prefix && self.pace >= self.ceiling {
             return;
         }
         for result in results {
@@ -59,6 +74,11 @@ impl FirstFlight {
                 continue;
             }
             let Some(arrived) = result.recv_time else {
+                if self.policy == FlightPolicy::Reprobe {
+                    // 缺包与队列增长分开处理。只在取得有效跨度后重估，避免同一轮连续减半。
+                    self.window_loss = true;
+                    continue;
+                }
                 self.pace = (self.pace / 2).max(1);
                 self.ceiling = self.pace;
                 return;
@@ -69,17 +89,34 @@ impl FirstFlight {
         let Some((sent, received, bps)) = self.window() else {
             return;
         };
-        // 单程时钟不对齐，只比跨度。若接收慢于发送，停止探测。
+        // 单程时钟不对齐，只比较跨度。确认瓶颈后，只有下一轮实际发送的包可证明恢复。
         if received > sent.saturating_mul(11) / 10 {
             self.pace = self.pace.min(bps.saturating_mul(95) / 100).max(1);
-            self.ceiling = self.pace;
+            self.constrained = true;
+            if self.policy == FlightPolicy::Prefix {
+                self.ceiling = self.pace;
+            }
         } else {
-            self.pace = self
-                .ceiling
-                .min(self.pace.max(bps.min(self.pace).saturating_mul(3)));
+            self.grow(bps);
         }
         self.samples.clear();
+        self.window_loss = false;
         self.since = now;
+    }
+
+    fn grow(&mut self, delivered: u64) {
+        let proven = delivered.min(self.pace);
+        // 瓶颈刚消退时先探 1/4。丢包但没有持续排队时只用有效交付量小步探测，
+        // 保留原有起步上界，不发额外填充包，也不直接修改稳态容量估计。
+        let target = if self.constrained {
+            proven.saturating_mul(5) / 4
+        } else if self.window_loss {
+            proven.saturating_mul(3) / 2
+        } else {
+            proven.saturating_mul(3)
+        };
+        self.constrained = false;
+        self.pace = self.pace.max(target).min(self.ceiling);
     }
 
     fn window(&self) -> Option<(u64, u64, u64)> {
@@ -127,7 +164,7 @@ mod tests {
 
     #[test]
     fn only_new_delivery_can_raise_the_pace() {
-        let mut f = FirstFlight::new(240_000, 700_000, 2_000_000);
+        let mut f = FirstFlight::new(240_000, 700_000, 2_000_000, FlightPolicy::Prefix);
         let initial = f.pace;
         let mut ignored = report(10_000);
         for p in &mut ignored {
@@ -145,7 +182,7 @@ mod tests {
 
     #[test]
     fn a_burst_does_not_inflate_the_send_span_or_prove_tail_loss() {
-        let mut f = FirstFlight::new(240_000, 700_000, 30_000_000);
+        let mut f = FirstFlight::new(240_000, 700_000, 30_000_000, FlightPolicy::Prefix);
         let initial = f.pace;
         let mut sample = report(10_000);
         for p in &mut sample {
@@ -160,7 +197,7 @@ mod tests {
 
     #[test]
     fn a_send_burst_can_arrive_as_separate_packets() {
-        let mut f = FirstFlight::new(240_000, 700_000, 30_000_000);
+        let mut f = FirstFlight::new(240_000, 700_000, 30_000_000, FlightPolicy::Prefix);
         let mut sample = report(15_000);
         for p in &mut sample {
             p.sent.send_time = Time(p.sent.send_time.micros().saturating_sub(30_000));
@@ -171,9 +208,61 @@ mod tests {
     }
 
     #[test]
+    fn a_clean_later_window_reopens_a_shrunken_path_without_replaying_old_reports() {
+        let mut flight = FirstFlight::new(240_000, 700_000, 30_000_000, FlightPolicy::Reprobe);
+        let slow = report(40_000);
+        flight.report(Time(400_000), &slow);
+        let low = flight.pace;
+        assert!(low <= 240_000);
+        flight.report(Time(500_000), &slow);
+        assert_eq!(flight.pace, low);
+        let mut next = report(42_000);
+        for (i, p) in next.iter_mut().enumerate() {
+            let offset = u64::try_from(i).unwrap() * 42_000;
+            p.sent.send_time = Time(600_000 + offset);
+            p.recv_time = Some(Time(3_000_000 + offset));
+            p.sent.seq += 8;
+        }
+        flight.report(Time(1_100_000), &next);
+        assert!(flight.pace > low);
+        let reopened = flight.pace;
+        flight.report(Time(1_200_000), &next);
+        assert_eq!(flight.pace, reopened);
+    }
+
+    #[test]
+    fn loss_does_not_create_capacity_and_a_full_speed_sender_still_detects_a_drop() {
+        let mut f = FirstFlight::new(240_000, 700_000, 875_000, FlightPolicy::Reprobe);
+        let mut lost = report(10_000);
+        for p in &mut lost {
+            p.recv_time = None;
+        }
+        f.report(Time(200_000), &lost);
+        assert_eq!(f.pace, 875_000);
+        let mut stretched = report(40_000);
+        for p in &mut stretched {
+            p.sent.send_time = p.sent.send_time.plus(200_000);
+            p.sent.seq += 8;
+        }
+        f.report(Time(600_000), &stretched);
+        assert_eq!(f.pace, 228_000);
+        assert!(!f.window_loss);
+    }
+
+    #[test]
+    fn random_loss_bounds_growth_using_only_delivered_bytes() {
+        let mut f = FirstFlight::new(240_000, 700_000, 30_000_000, FlightPolicy::Reprobe);
+        let mut sample = report(10_000);
+        sample.get_mut(2).unwrap().recv_time = None;
+        f.report(Time(300_000), &sample);
+        let delivered = 6_u64 * 1200 * 8_000_000 / 70_000;
+        assert_eq!(f.pace, delivered * 3 / 2);
+    }
+
+    #[test]
     fn bottleneck_or_loss_ends_acceleration() {
         for lost in [false, true] {
-            let mut f = FirstFlight::new(240_000, 700_000, 30_000_000);
+            let mut f = FirstFlight::new(240_000, 700_000, 30_000_000, FlightPolicy::Prefix);
             let initial = f.pace;
             let mut sample = report(if lost { 10_000 } else { 15_000 });
             if lost {

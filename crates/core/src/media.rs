@@ -8,6 +8,7 @@
 //!   生成反馈。
 
 mod first_flight;
+pub use first_flight::FlightPolicy;
 use first_flight::{FirstFlight, Start};
 
 use std::collections::{BTreeMap, VecDeque};
@@ -1198,12 +1199,12 @@ impl MediaSender {
     }
 
     /// 实验：在首帧之前选择原尺寸，可选按分片的实际到达情况探测。
-    pub fn start_native(&mut self, early_feedback: bool) {
+    pub fn start_native(&mut self, policy: Option<FlightPolicy>) {
         if self.last_frame == 0 && self.codec == Codec::H264 {
             self.scale = ScalePolicy::full();
-            if early_feedback && self.reports {
-                self.startup = Start::Armed;
-            }
+            self.startup = policy
+                .filter(|_| self.reports)
+                .map_or(Start::Off, Start::Armed);
         }
     }
 
@@ -1808,12 +1809,13 @@ impl MediaSender {
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
         let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
-        if matches!(self.startup, Start::Armed) {
+        if let Start::Armed(policy) = self.startup {
             let bytes = wire_total.saturating_add(HEADER_LEN.saturating_mul(out.len()));
             let flight = FirstFlight::new(
                 u64::try_from(bytes).unwrap_or(u64::MAX),
                 job.link_bps,
                 self.cfg.max_bps,
+                policy,
             );
             self.event(format!("首图探测：{bytes} B，起步 {} bps", flight.pace));
             self.startup = Start::Sending(flight);
@@ -1985,7 +1987,7 @@ impl MediaSender {
                             Start::Sending(flight) if frame == 1 => {
                                 flight.resend_delay(at, self.rtt_us)
                             }
-                            Start::Sending(_) | Start::Off | Start::Armed => 0,
+                            Start::Sending(_) | Start::Off | Start::Armed(_) => 0,
                         }) =>
                 {
                     self.stats.resend_skipped = self.stats.resend_skipped.saturating_add(1);

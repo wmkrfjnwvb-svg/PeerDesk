@@ -1,6 +1,7 @@
 //! cargo run --release -p peerdesk-e2e --example startup_flight > flight.csv
 //! 只改首图。实际解码后比较像素。整场的队列峰值取自帧末采样，探测决策写标准错误。
 
+use peerdesk_core::media::FlightPolicy::{Prefix, Reprobe};
 use peerdesk_e2e::{run_startup, world::World, Outcome, Startup};
 use std::io::{self, Write};
 use std::path::Path;
@@ -52,13 +53,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         row(&world, "baseline", world.run()?)?;
         world.scenario.trace = true;
         for (arm, qp, early_feedback, main_cabac) in [
-            ("native24", 24, false, false),
-            ("prefix24", 24, true, false),
-            ("prefix15", 15, true, false),
-            ("prefix25", 25, true, false),
-            ("cabac24", 24, true, true),
-            ("cabac25", 25, true, true),
-            ("cabac15", 15, true, true),
+            ("native24", 24, None, false),
+            ("prefix24", 24, Some(Prefix), false),
+            ("prefix15", 15, Some(Prefix), false),
+            ("prefix25", 25, Some(Prefix), false),
+            ("cabac24", 24, Some(Prefix), true),
+            ("cabac25", 25, Some(Prefix), true),
+            ("retry24", 24, Some(Reprobe), true),
+            ("cabac15", 15, Some(Prefix), true),
         ] {
             row(
                 &world,
