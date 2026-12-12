@@ -28,7 +28,12 @@ impl Sample {
 
 impl MediaSender {
     pub(super) fn observe_queue_for_repair(&mut self, now: Time, feedback: &Feedback) {
-        if !self.reports || matches!(self.startup, Start::Sending(_)) {
+        // 未交付过画面时仍按原有起步策略恢复。近期画面全未交付时也不延迟重试。
+        if !self.reports
+            || matches!(self.startup, Start::Sending(_))
+            || feedback.floor == 0
+            || feedback.delivered == 0
+        {
             self.retry_sample = None;
         } else if feedback.recv_bytes_per_s != 0 {
             self.retry_sample = Sample::from_report(
