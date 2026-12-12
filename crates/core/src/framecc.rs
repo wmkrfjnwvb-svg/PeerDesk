@@ -514,11 +514,12 @@ impl FrameCc {
         Some((send, recv, rate, sent_rate))
     }
 
-    /// 这一帧证明链路至少多宽（比特每秒）：和下界样本同样的条件（至少 [`MIN_ARRIVED_TO_RAISE`] 个包），
-    /// 不和当前估计比。
+    /// 新增流量需要完整的原包送达证据。纠错能恢复画面，但不能证明丢失的原包经过了瓶颈。
+    /// 仍由 classify 用实际收到的字节估计吞吐，随机丢包不应抹掉已经测得的速率。
     fn bound(span: &Span) -> Option<u64> {
         let (_, _, rate, sent_rate) = Self::rates(span)?;
-        (span.arrived >= MIN_ARRIVED_TO_RAISE).then(|| rate.min(sent_rate).saturating_mul(8))
+        (span.lost == 0 && span.arrived >= MIN_ARRIVED_TO_RAISE)
+            .then(|| rate.min(sent_rate).saturating_mul(8))
     }
 
     fn service_key(service: &ClosedService) -> (u128, Time, ServiceIdentityOrder) {
@@ -808,6 +809,48 @@ impl RateEstimator for FrameCc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ms-02560 / seed 6 的首份反馈。序号 1 比 0 先到，3 未到，纠错包不算原始画面。
+    fn first_report(missing: bool) -> FrameCc {
+        let mut cc = FrameCc::new(Profile::WIRELESS, 1_000_000, 100_000, 30_000_000);
+        let arrivals = [28_500, 28_000, 29_250, 29_250, 29_250];
+        let report = arrivals.map(Time);
+        let mut results = Vec::new();
+        for (i, arrival) in report.into_iter().enumerate() {
+            let seq = u32::try_from(i).unwrap();
+            let sent = SentPacket {
+                seq,
+                send_time: Time::ZERO,
+                size: 1180,
+                kind: PacketKind::Media,
+                frame: Some(1),
+            };
+            cc.on_sent(sent.send_time, &sent);
+            cc.on_frame_packet_count(1, std::num::NonZeroU32::new(5).unwrap());
+            results.push(PacketResult {
+                sent,
+                recv_time: (!(missing && seq == 3)).then_some(arrival),
+            });
+        }
+        cc.on_report(Time(65_919), &results, 50_000);
+        cc
+    }
+
+    #[test]
+    fn a_missing_original_is_measured_but_cannot_arm_a_startup_probe() {
+        let mut cc = first_report(true);
+        let samples = cc.take_measures();
+        assert_eq!(samples.len(), 1);
+        assert_eq!((samples[0].arrived, samples[0].lost), (4, 1));
+        assert!(cc.capacity_bps() > 1_000_000);
+        assert_eq!(cc.take_frame_bound(), None);
+    }
+
+    #[test]
+    fn a_reordered_but_complete_frame_can_still_arm_a_probe() {
+        let mut cc = first_report(false);
+        assert_eq!(cc.take_frame_bound(), Some(1_750_000));
+    }
 
     #[test]
     fn declaring_a_packet_count_does_not_create_an_unsent_span() {
