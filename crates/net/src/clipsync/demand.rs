@@ -196,16 +196,32 @@ impl Demand {
             FileAction::Receipt { id, ok } => {
                 if self.source.as_ref().is_some_and(|s| s.id == id) {
                     if let Some((_, t)) = self.inline.take_if(|(sending, _)| *sending) {
-                        t.finish(if ok {
+                        let _ = t.finish(if ok {
                             Ok(())
                         } else {
                             Err("对方未能保存文件，请检查磁盘空间和写入权限".into())
                         });
+                        if t.cancelled() {
+                            self.send(FileAction::Withdraw { id })?;
+                        }
                     }
                 }
             }
             FileAction::Stop { id } => {
                 if self.source.as_ref().is_some_and(|s| s.id == id) {
+                    // 对方停止读取的消息可能赶在下一次 tick 前到达，本地已经
+                    // 撤销的分享不能因此重新生效。
+                    if self
+                        .inline
+                        .as_ref()
+                        .is_some_and(|(sending, task)| *sending && task.cancelled())
+                        || self
+                            .bulk
+                            .as_ref()
+                            .is_some_and(|b| b.upload && b.task.cancelled())
+                    {
+                        self.send(FileAction::Withdraw { id })?;
+                    }
                     sender.discard();
                     self.expire();
                 }
@@ -235,20 +251,24 @@ impl Demand {
                 if matches!(self.side, Some(Side::Host { .. }))
                     && self.pending.as_ref().is_some_and(|p| p.pull.id == id)
                 {
-                    let ok = self.done_dir();
+                    let ok = self.done_dir(None);
                     self.send(FileAction::Receipt { id, ok })?;
                 }
             }
         }
         Ok(())
     }
-    fn done_dir(&mut self) -> bool {
+    fn done_dir(&mut self, task: Option<&FileTransfer>) -> bool {
         let Some(wait) = &self.pending else {
             return false;
         };
         let files = staged_files(&wait.dir)
             .map_err(|e| e.to_string())
             .and_then(|files| self.verify_count(files));
+        let files = match task {
+            Some(task) => task.finish(files),
+            None => files,
+        };
         let ok = files.is_ok();
         self.finish(files);
         ok
@@ -372,25 +392,18 @@ impl Demand {
         }
         if let Some(mut b) = self.bulk.take_if(|b| b.result.is_finished()) {
             let result = (&mut b.result).await.unwrap_or_else(|e| Err(e.to_string()));
-            if b.upload && result.is_ok() {
-                self.inline = Some((true, b.task.clone()));
-            } else if b.upload || result.is_err() {
-                b.task.finish(result.clone());
-            }
             if b.upload {
-                self.send(if result.is_ok() {
-                    FileAction::Uploaded { id: b.id }
+                if result.is_ok() && !b.task.cancelled() {
+                    self.inline = Some((true, b.task));
+                    self.send(FileAction::Uploaded { id: b.id })?;
                 } else {
-                    FileAction::Withdraw { id: b.id }
-                })?;
+                    let _ = b.task.finish(result);
+                    self.send(FileAction::Withdraw { id: b.id })?;
+                }
             } else if let Err(e) = result {
-                self.finish(Err(e));
+                self.finish(b.task.finish(Err(e)));
             } else {
-                b.task.finish(if self.done_dir() {
-                    Ok(())
-                } else {
-                    Err("文件未全部送达".into())
-                });
+                self.done_dir(Some(&b.task));
             }
         }
         Ok(())
@@ -441,13 +454,14 @@ impl Demand {
                     .await?
                     .and_then(|paths| self.verify_count(paths))
             };
+            let result = match self.inline.take() {
+                Some((_, task)) => task.finish(result),
+                None => result,
+            };
             self.send(FileAction::Receipt {
                 id,
                 ok: result.is_ok(),
             })?;
-            if let Some((_, task)) = self.inline.take() {
-                task.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
-            }
             self.finish(result);
         }
         Ok(())

@@ -98,7 +98,7 @@ async fn unavailable_or_denied_offers_never_become_fetchable() {
 #[test]
 fn staging_failure_and_oversized_lists_fail_without_publishing() {
     let mut d = host();
-    assert!(!d.done_dir());
+    assert!(!d.done_dir(None));
     d.changed(
         7,
         vec![PathBuf::from("a"); peerdesk_core::browse::MAX_ITEMS + 1],
@@ -161,7 +161,7 @@ fn a_symlink_is_not_a_staged_file() {
     let mut d = host();
     let (dir, answer) = request(&mut d, false);
     std::os::unix::fs::symlink("absent", dir.join("alias")).unwrap();
-    assert!(!d.done_dir());
+    assert!(!d.done_dir(None));
     assert_eq!(answer.try_recv().unwrap(), Err("暂存项类型无效".into()));
     assert!(!dir.exists());
 }
@@ -313,6 +313,32 @@ async fn revoked_source_cannot_be_replayed_even_if_the_clipboard_is_unchanged() 
 }
 
 #[tokio::test]
+async fn cancellation_before_bulk_publication_discards_complete_staging() {
+    let mut d = host();
+    let (dir, answer) = request(&mut d, false);
+    std::fs::write(dir.join("complete"), b"ready").unwrap();
+    let task = transfer();
+    let result = tokio::spawn(async { Ok(()) });
+    while !result.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    d.bulk = Some(Bulk {
+        id: 3,
+        upload: false,
+        task: task.clone(),
+        result,
+    });
+    task.cancel();
+    d.tick(&mut sender()).await.unwrap();
+    assert_eq!(answer.try_recv().unwrap(), Err("已取消".into()));
+    assert_eq!(task.result(), Some(Err("已取消".into())));
+    assert!(!dir.exists());
+    let (pull, _retry) = Pull::for_test(3, false);
+    d.request(pull).unwrap();
+    assert!(matches!(take(&mut d), FileAction::Fetch { id: 3, .. }));
+}
+
+#[tokio::test]
 async fn bulk_failures_propagate_to_the_correct_end_without_success() {
     for (upload, result) in [
         (true, Err("读取失败")),
@@ -367,6 +393,62 @@ async fn delayed_cancellation_cannot_discard_a_new_text_or_request() {
     d.inline = Some((true, send));
     d.tick(&mut s).await.unwrap();
     assert!(d.next_msg().is_none());
+}
+
+#[tokio::test]
+async fn a_peer_stop_allows_reuse_only_if_the_sender_did_not_revoke() {
+    for revoked in [false, true] {
+        let mut d = host();
+        d.changed(7, vec!["a".into()], &mut sender()).unwrap();
+        assert_eq!(take(&mut d), FileAction::List { id: 1, count: 1 });
+        let task = transfer();
+        if revoked {
+            task.cancel();
+        }
+        d.inline = Some((true, task.clone()));
+        control(&mut d, FileAction::Stop { id: 1 }).await.unwrap();
+        assert!(task.cancelled());
+        if revoked {
+            assert_eq!(take(&mut d), FileAction::Withdraw { id: 1 });
+            assert!(d.source.is_none());
+        } else {
+            assert!(d.next_msg().is_none());
+            assert_eq!(d.source.as_ref().unwrap().id, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelled_upload_is_not_published_even_if_the_worker_or_receipt_was_ready() {
+    for receipt in [false, true] {
+        let mut d = host();
+        let mut s = sender();
+        d.changed(7, vec!["a".into()], &mut s).unwrap();
+        assert_eq!(take(&mut d), FileAction::List { id: 1, count: 1 });
+        let task = transfer();
+        task.cancel();
+        if receipt {
+            d.inline = Some((true, task.clone()));
+            control(&mut d, FileAction::Receipt { id: 1, ok: true })
+                .await
+                .unwrap();
+        } else {
+            let result = tokio::spawn(async { Ok(()) });
+            while !result.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            d.bulk = Some(Bulk {
+                id: 1,
+                upload: true,
+                task: task.clone(),
+                result,
+            });
+            d.tick(&mut s).await.unwrap();
+        }
+        assert_eq!(take(&mut d), FileAction::Withdraw { id: 1 });
+        assert!(d.source.is_none() && d.next_msg().is_none());
+        assert_eq!(task.result(), Some(Err("已取消".into())));
+    }
 }
 
 #[tokio::test]

@@ -31,6 +31,8 @@ struct Board {
     version: AtomicU64,
     reads: AtomicU64,
     cancel: AtomicBool,
+    cancel_after_write: AtomicBool,
+    cancelled_dir: Mutex<Option<PathBuf>>,
     fail: AtomicBool,
     paths: Mutex<Vec<PathBuf>>,
     offered: Mutex<Option<FileOffer>>,
@@ -83,7 +85,13 @@ impl SystemClipboard for Board {
         if self.fail.swap(false, Ordering::SeqCst) {
             return Err("磁盘空间不足".into());
         }
-        unpack_to(&clip.data, dir)
+        let files = unpack_to(&clip.data, dir)?;
+        // 确定性模拟界面在磁盘写完、系统提供器拿到路径之前取消。
+        if self.cancel_after_write.swap(false, Ordering::SeqCst) {
+            *self.cancelled_dir.lock().unwrap() = Some(dir.to_owned());
+            self.tasks.lock().unwrap().last().unwrap().cancel();
+        }
+        Ok(files)
     }
     fn note(&self, n: ClipNote) {
         if let ClipNote::Transfer(task) = n {
@@ -256,6 +264,52 @@ async fn progress_counts_each_source_folder_once() {
                 (total, total)
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cancelling_during_save_allows_a_new_paste_of_the_same_complete_selection() {
+    let (h, c) = (Arc::new(Board::default()), Arc::new(Board::default()));
+    with_session(h.clone(), c.clone(), async {
+        let root = std::env::temp_dir().join(format!("pd-repaste-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.bin");
+        std::fs::write(&a, b"first").unwrap();
+        std::fs::write(&b, vec![7; 2_100_000]).unwrap();
+        h.copy(vec![a, b]);
+        let offer = c.offer().await;
+        assert_eq!(offer.count(), 2);
+        assert_eq!(h.reads.load(Ordering::SeqCst), 0);
+        assert!(c.tasks.lock().unwrap().is_empty());
+
+        c.cancel_after_write.store(true, Ordering::SeqCst);
+        assert!(fetch(offer.clone()).await.is_err());
+        let discarded = c.cancelled_dir.lock().unwrap().take().unwrap();
+        assert!(!discarded.exists());
+        let first = c.tasks.lock().unwrap()[0].clone();
+        assert!(first.cancelled() && matches!(first.result(), Some(Err(_))));
+        assert_eq!(h.reads.load(Ordering::SeqCst), 1);
+
+        // 不再复制。第二次系统读取才可重传，成功后同一批的后续格式读取走缓存。
+        let files = fetch(offer.clone()).await.unwrap();
+        assert_eq!(files.len(), 2);
+        let dir = files[0].parent().unwrap();
+        assert_ne!(dir, discarded.as_path());
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"first");
+        assert_eq!(
+            std::fs::read(dir.join("b.bin")).unwrap(),
+            vec![7; 2_100_000]
+        );
+        assert_eq!(fetch(offer).await.unwrap(), files);
+        assert_eq!(h.reads.load(Ordering::SeqCst), 2);
+        let tasks = c.tasks.lock().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_ne!(tasks[0], tasks[1]);
+        assert_eq!(tasks[1].result(), Some(Ok(())));
+        std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     })
     .await;
