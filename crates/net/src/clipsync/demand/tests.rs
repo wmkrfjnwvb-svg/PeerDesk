@@ -74,7 +74,7 @@ fn request(d: &mut Demand, expired: bool) -> (PathBuf, Answer) {
     (path, reply)
 }
 fn transfer() -> FileTransfer {
-    FileTransfer::new(vec!["a".into()], false, 3)
+    FileTransfer::inline(vec!["a".into()], 3)
 }
 
 #[tokio::test]

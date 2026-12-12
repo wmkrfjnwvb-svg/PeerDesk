@@ -28,6 +28,12 @@ impl PartialEq for FileTransfer {
 impl Eq for FileTransfer {}
 
 impl FileTransfer {
+    /// 记录走已有剪贴板流的文件进度，无须另开文件管理连接。
+    #[must_use]
+    pub fn inline(names: Vec<String>, size: u64) -> Self {
+        Self::new(names, false, size)
+    }
+
     pub(super) fn new(names: Vec<String>, channel: bool, size: u64) -> Self {
         let progress = Progress::default();
         progress.total.store(size, Ordering::Relaxed);
