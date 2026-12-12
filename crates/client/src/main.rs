@@ -23,6 +23,18 @@ fn main() -> ExitCode {
     };
     peerdesk::logfile::init(&logs, false);
     peerdesk::crashreport::install_panic_hook(logs);
+    #[cfg(target_os = "macos")]
+    if matches!(args.as_slice(), [arg] if arg == peerdesk::autostart::MAC_LOGIN_ARG) {
+        use peerdesk::autostart::{Env, MacLogin};
+        let login = Env::detect().map_or_else(
+            |why| {
+                log::warn!("无法核对登录项，停止自动启动：{why}");
+                MacLogin::Off
+            },
+            |env| env.mac_login(&peerdesk::data_dir()),
+        );
+        return ExitCode::from(login.run(peerdesk::gui::run));
+    }
     if args.is_empty() {
         return ExitCode::from(peerdesk::gui::run());
     }
