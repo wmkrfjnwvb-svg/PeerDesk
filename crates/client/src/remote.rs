@@ -1172,6 +1172,7 @@ pub fn bench(args: &[String], out: &mut dyn Write) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    pub(super) mod tools;
     use super::*;
 
     /// 发布的客户端握手时要声明文件管理改动、空文件夹和远程重启、关机，否则协商结果里没有，功能在真实使用里是死的

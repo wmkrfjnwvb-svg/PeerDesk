@@ -1,0 +1,111 @@
+//! 独立进程只用临时身份、随机测试密码和回环演示桌面。避免并发修改全局环境。
+use super::*;
+use serde_json::{json, Value};
+
+pub(in crate::remote) fn isolated(name: &str, test: impl FnOnce(&Path)) {
+    const CHILD: &str = "PEERDESK_TEST_TOOL_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        let dir = default_data_dir();
+        assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("peerdesk-tools-"));
+        assert!(dir.read_dir().unwrap().next().is_none());
+        test(&dir);
+        return;
+    }
+    let id = Identity::generate().unwrap();
+    let dir = std::env::temp_dir().join(format!("peerdesk-tools-{}", to_hex(&id.fingerprint())));
+    std::fs::create_dir(&dir).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .env("PEERDESK_DATA_DIR", &dir)
+        .env(
+            "PEERDESK_PASSWORD",
+            to_hex(&Identity::generate().unwrap().fingerprint()),
+        )
+        .stdin(std::process::Stdio::null())
+        .output();
+    std::fs::remove_dir_all(dir).unwrap();
+    let output = child.unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{name} 执行失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn screenshot_and_mcp_use_only_the_authorized_demo_target() {
+    isolated(
+        "remote::tests::tools::screenshot_and_mcp_use_only_the_authorized_demo_target",
+        |dir| {
+            let (host_out, host, addr, pin) =
+                start_host(&["--no-input", "--no-files"], &dir.join("demo"));
+            let path = dir.join("snapshot.bmp");
+            let capture = |fp: &str| {
+                run(&[
+                    "connect",
+                    &addr,
+                    "--json",
+                    "--seconds",
+                    "4",
+                    "--pin",
+                    fp,
+                    "--snapshot",
+                    path.to_str().unwrap(),
+                    "--region",
+                    "15,20,8,3",
+                ])
+            };
+
+            // 启动仅授予一次许可。stdin 已关闭，应直接退出，不触发连接。
+            assert_eq!(
+                run(&["mcp", "--allow-screenshot", &addr, "--pin", &pin]),
+                (EXIT_OK, String::new())
+            );
+            assert_eq!(
+                run(&["mcp", "--allow-screenshot", "--password", "private"]),
+                (crate::EXIT_USAGE, String::new())
+            );
+            assert!(!host_out.text().contains("已连接"));
+
+            let (code, error) = capture(&"00".repeat(32));
+            assert_eq!(code, EXIT_FAILED);
+            assert_eq!(
+                serde_json::from_str::<Value>(&error).unwrap(),
+                json!({"version":1,"ok":false,"error":"pin_mismatch"})
+            );
+            let mut denied = screenshot_args(
+                &strings(&["--allow-screenshot", &addr, "--pin", &pin]),
+                ScreenshotOutput::Mcp,
+            )
+            .unwrap();
+            denied.auth = Auth::Password("invalid-password".into());
+            assert!(matches!(
+                runtime().unwrap().block_on(capture_snapshot(denied)),
+                Err(Failure::Session)
+            ));
+            assert!(!path.exists());
+
+            let (code, text) = capture(&pin);
+            assert_eq!(code, EXIT_OK, "{text}");
+            assert_eq!(host.join().unwrap(), EXIT_OK);
+            let bmp = std::fs::read(path).unwrap();
+            assert_eq!(bmp.len(), 54 + 8 * 3 * 3);
+            assert_eq!(&bmp[..2], b"BM");
+            assert_eq!(&bmp[18..26], &[8, 0, 0, 0, 3, 0, 0, 0]);
+            assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap(),
+                json!({
+                    "version":1,"ok":true,"source":"remote","display":null,
+                    "frame_width":1280,"frame_height":720,"x":15,"y":20,"width":8,"height":3,
+                    "format":"bmp","bytes":bmp.len(),"all_black":false
+                })
+            );
+        },
+    );
+}
