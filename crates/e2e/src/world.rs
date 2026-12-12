@@ -389,7 +389,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
         let text = kv.take("encode_time")?;
         EncodeTime::parse(&text).ok_or_else(|| {
             WorldError::Format(format!(
-                "encode_time 认不出：{text}（只能是 zero 或 openh264-office/<中位微秒>）"
+                "encode_time 认不出：{text}（支持 zero、openh264-office、qsv-windows 或 office-cold、qsv-cold，时间单位为微秒）"
             ))
         })?
     } else {
