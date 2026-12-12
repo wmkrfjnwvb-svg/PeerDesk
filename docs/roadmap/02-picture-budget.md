@@ -70,3 +70,7 @@ cargo run --release --locked -p peerdesk-e2e --example picture_budget -- 1920 10
 主样本的背景准备 CPU 包括缩放、RGB→I420、滤波和分配，排除色层、编解码和画质检查。用 Linux `/proc/thread-self/schedstat` 累积运行时间，固定逻辑核 1、nice 12，正反顺序各预热一次并循环 20 次。平均用时 Base 3.04 ms、Soft 9.98 ms、Chroma 15.07 ms、ThreeQuarters 12.54 ms、Half 7.04 ms。夹具 CSV 的 `prep_us` 为每次墙钟时间，受共享机争用影响。缩放输出还需接收端上采样。组合方案另需支付上轮临时索引编解码成本。
 
 19 项单线程测试和直接 clippy-driver 检查通过。四幅输入各七种组合均成功还原下一帧，未见显示副本污染解码参考。整幅缩放回到原尺寸要重新发独立帧。即使没有切换尺寸，强滤波也会使下一帧承担恢复细节的成本。一次滚动不能覆盖丢帧、长期参考和重传。保留现有 38 dB 核验与失败回退，不启用默认改动。
+
+## Cargo 独立复验
+
+在 `3bf2b5b` 以 release 配置实际编译 `picture_budget`，19 测通过。执行 `cargo run --locked --release -p peerdesk-e2e --example picture_budget -- 1440 900 1`，另将末尾种子替换为 7、12。每种输出 7 行。种子 1 跑出原片 43,571 B 和 38.118398 dB，强滤波后 39,030 B、38.002637 dB，下一帧从 98 B 增至 2,527 B。该例不包含临时的索引试验或模拟网络。未以减损颜色换取默认首图达标。
