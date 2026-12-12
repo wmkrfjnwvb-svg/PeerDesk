@@ -282,7 +282,7 @@ async fn mcp_single_file_one_fixed_zero_argument_action() {
         (Direction::Download, "download_file"),
     ] {
         let mut s = Session {
-            file: Some(direction),
+            tool: Tool::File(direction),
             ..Session::default()
         };
         reply(&mut s, init());
@@ -359,4 +359,54 @@ async fn mcp_single_file_cancel_drops_job_and_burns_the_permit() {
     let lines = String::from_utf8(out).unwrap();
     assert!(!lines.contains("\"id\":2"));
     assert!(lines.contains("authorization_used"));
+}
+
+#[tokio::test]
+async fn mcp_scroll_one_has_no_parameters_or_retries() {
+    let mut session = Session {
+        tool: Tool::Scroll,
+        ..Session::default()
+    };
+    reply(&mut session, init());
+    session.handle(ready());
+    let list = reply(&mut session, request(2, "tools/list", json!({})));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "scroll_once");
+    assert_eq!(tools[0]["inputSchema"]["additionalProperties"], false);
+    let fire = |id, args| {
+        request(
+            id,
+            "tools/call",
+            json!({"name":"scroll_once","arguments":args}),
+        )
+    };
+    for (id, bad) in (3..).zip([
+        json!({"region":{}}),
+        json!({"click":true}),
+        json!({"host":"private"}),
+        json!({"direction":"up"}),
+        json!({"repeat":2}),
+        json!({"command":"private"}),
+    ]) {
+        let err = reply(&mut session, fire(id, bad));
+        assert!(err["error"].is_object());
+        assert!(!err.to_string().contains("private"));
+    }
+    assert!(reply(&mut session, call(9, json!({})))["error"].is_object());
+    assert!(matches!(
+        session.handle(fire(10, json!({}))),
+        Action::Run(_, None)
+    ));
+    assert_eq!(
+        reply(&mut session, fire(11, json!({})))["result"]["structuredContent"]["error"],
+        "authorization_used"
+    );
+    let answer = scroll_reply(json!(10), async { Ok(()) }).await;
+    assert_eq!(
+        answer["result"]["structuredContent"],
+        json!({"tool":"scroll_once","sent":true})
+    );
+    let err = scroll_reply(json!(10), async { Err(Failure::Session) }).await;
+    assert_eq!(err["result"]["isError"], true);
 }

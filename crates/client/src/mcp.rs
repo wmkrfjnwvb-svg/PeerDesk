@@ -8,6 +8,8 @@ use crate::{remote, EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 pub(crate) fn run(args: &[String], out: &mut dyn Write) -> u8 {
     let permit = if args.iter().any(|s| s == "--allow-screenshot") {
         remote::mcp_capture(args).map(|job| protocol::Permit::Screen(Box::pin(job)))
+    } else if args.iter().any(|s| s == "--allow-scroll") {
+        remote::scroll::prepare(args).map(|job| protocol::Permit::Scroll(Box::pin(job)))
     } else {
         remote::transfer::prepare(args)
             .map(|(direction, job)| protocol::Permit::File(direction, Box::pin(job)))
