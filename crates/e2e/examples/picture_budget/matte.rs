@@ -97,29 +97,38 @@ fn planes(src: &Screen, mask: &Layer, mode: Mode) -> Result<Planes> {
 }
 
 // 与 first_frame_cost 同一原图梯度口径，文字以外的高对比边缘也计入。
-fn edge_mse(src: &Screen, shown: &Screen) -> Result<f64> {
-    let y = |p: u32| {
-        0.299 * f64::from((p >> 16) & 255)
-            + 0.587 * f64::from((p >> 8) & 255)
-            + 0.114 * f64::from(p & 255)
-    };
+fn y(p: u32) -> f64 {
+    0.299 * f64::from((p >> 16) & 255)
+        + 0.587 * f64::from((p >> 8) & 255)
+        + 0.114 * f64::from(p & 255)
+}
+
+fn edges(src: &Screen) -> Result<Vec<usize>> {
     let w = usize::from(src.width());
-    let mut sum = 0.;
-    let mut n = 0u32;
+    let mut points = Vec::new();
     let at = |i: usize| src.pixels().get(i).copied().map(y).ok_or("缺少原稿像素");
-    for (i, (&a, &b)) in src.pixels().iter().zip(shown.pixels()).enumerate() {
-        if i < w || i + w >= src.pixels().len() || i % w == 0 || i % w == w - 1 {
-            continue;
-        }
-        if (at(i + 1)? - at(i - 1)?).abs() + (at(i + w)? - at(i - w)?).abs() > 64. {
-            sum += (y(a) - y(b)).powi(2);
-            n += 1;
+    for i in w..src.pixels().len() - w {
+        if i % w != 0
+            && i % w != w - 1
+            && (at(i + 1)? - at(i - 1)?).abs() + (at(i + w)? - at(i - w)?).abs() > 64.
+        {
+            points.push(i);
         }
     }
-    if n == 0 {
+    if points.is_empty() {
         return Err("没有高对比边缘".into());
     }
-    Ok(sum / f64::from(n))
+    Ok(points)
+}
+
+fn edge_mse(src: &Screen, shown: &Screen, points: &[usize]) -> Result<f64> {
+    let mut sum = 0.;
+    for &i in points {
+        let a = *src.pixels().get(i).ok_or("缺少原稿像素")?;
+        let b = *shown.pixels().get(i).ok_or("缺少回解像素")?;
+        sum += (y(a) - y(b)).powi(2);
+    }
+    Ok(sum / points.len() as f64)
 }
 
 struct Pair {
@@ -217,58 +226,87 @@ impl Scores {
     }
 }
 
-fn trial(images: &Samples, pair: &Pair, mode: Mode, qp: u8) -> Result<[Scores; 2]> {
+fn trial(
+    images: &Samples,
+    pair: &Pair,
+    mode: Mode,
+    qp: u8,
+    edges: &[Vec<usize>; 2],
+) -> Result<[Scores; 2]> {
+    let [first_edges, next_edges] = edges;
     let mut enc = OpenH264Backend::experimental_main_cabac();
     let mut decoder = H264Decoder::new()?;
     let mut control = H264Decoder::new()?;
     let mut slice = SliceQp::new();
-    let mut frame =
-        |src: &Screen, bg: &Screen, layer: &Layer, cost: usize, token, desired| -> Result<Scores> {
-            let input = planes(bg, layer, mode)?;
-            let encoded = input.encode(&mut enc, desired, token)?;
-            if encoded.key != (token == 1) || slice.frame(&encoded.data).qp != Some(desired) {
-                return Err("关键帧或实际片头 QP 不符".into());
-            }
-            let raw = decode(&mut decoder, &encoded, input.size)?;
-            let untouched = decode(&mut control, &encoded, input.size)?;
-            let scaled = input.size != (src.width(), src.height());
-            let background = if scaled {
-                raw.upscale(src.width(), src.height())?
-            } else {
-                raw
-            };
-            let shown = layer.apply(&background)?;
-            if decoder.screen() != Some(&untouched) {
-                return Err("叠加污染了内部参考".into());
-            }
-            let h264 = encoded.data.len();
-            // 沿用 picture_budget 的封装，缩放时每帧另算原宽高。
-            let wire =
-                original_bytes(h264 + cost + FRAME_HEADER_LEN + 14 + if scaled { 4 } else { 0 });
-            Ok(Scores {
-                h264,
-                wire,
-                db: luma_psnr(&shown, src),
-                rgb: rgb_db(&shown, src),
-                edge: edge_mse(src, &shown)?,
-            })
+    let mut frame = |src: &Screen,
+                     bg: &Screen,
+                     layer: &Layer,
+                     cost: usize,
+                     token,
+                     desired,
+                     points: &[usize]|
+     -> Result<Scores> {
+        let input = planes(bg, layer, mode)?;
+        let encoded = input.encode(&mut enc, desired, token)?;
+        if encoded.key != (token == 1) || slice.frame(&encoded.data).qp != Some(desired) {
+            return Err("关键帧或实际片头 QP 不符".into());
+        }
+        let raw = decode(&mut decoder, &encoded, input.size)?;
+        let untouched = decode(&mut control, &encoded, input.size)?;
+        let scaled = input.size != (src.width(), src.height());
+        let background = if scaled {
+            raw.upscale(src.width(), src.height())?
+        } else {
+            raw
         };
+        let shown = layer.apply(&background)?;
+        if decoder.screen() != Some(&untouched) {
+            return Err("叠加污染了内部参考".into());
+        }
+        let h264 = encoded.data.len();
+        // 沿用 picture_budget 的封装，缩放时每帧另算原宽高。
+        let wire = original_bytes(h264 + cost + FRAME_HEADER_LEN + 14 + if scaled { 4 } else { 0 });
+        Ok(Scores {
+            h264,
+            wire,
+            db: luma_psnr(&shown, src),
+            rgb: rgb_db(&shown, src),
+            edge: edge_mse(src, &shown, points)?,
+        })
+    };
     let [first, next] = pair.layer_bytes;
     Ok([
-        frame(&images.source, &pair.first_bg, &pair.first, first, 1, qp)?,
-        frame(&images.moved, &pair.next_bg, &pair.next, next, 2, 30)?,
+        frame(
+            &images.source,
+            &pair.first_bg,
+            &pair.first,
+            first,
+            1,
+            qp,
+            first_edges,
+        )?,
+        frame(
+            &images.moved,
+            &pair.next_bg,
+            &pair.next,
+            next,
+            2,
+            30,
+            next_edges,
+        )?,
     ])
 }
 
 pub(super) fn measure(w: u16, h: u16, seed: u64) -> Result<()> {
     let images = Samples::new(w, h, seed)?;
+    let points = [edges(&images.source)?, edges(&images.moved)?];
     let old = Pair::new(&images, false)?;
     let exact = Pair::new(&images, true)?;
     let mut out = io::stdout().lock();
     writeln!(out,"width,height,seed,mode,qp,layer_b,delta_b,h264_b,wire_b,y_db,rgb_db,edge_mse,next_h264_b,next_wire_b,next_y_db,next_rgb_db,next_edge_mse,pass")?;
     let mut reference = None;
     let mut record = |mode: Mode, qp: u8, pair: &Pair, upper: f64| -> Result<()> {
-        let result = trial(&images, pair, mode, qp)?;
+        let result = trial(&images, pair, mode, qp, &points)?;
         let [first, next] = &result;
         assert!(first.db <= upper + 1e-9);
         let [layer, delta] = pair.layer_bytes;
@@ -319,6 +357,15 @@ pub(super) fn measure(w: u16, h: u16, seed: u64) -> Result<()> {
         writeln!(
             io::stderr().lock(),
             "半尺寸不压缩拟合 {ideal:.6} dB，固定遮罩与双线性放大的亮度上界 {upper:.6} dB"
+        )?;
+        let edge = points.first().ok_or("无首图边缘位置")?;
+        let minimum = fit::edge_floor(&images.source, &fit.first, edge)?;
+        let uncompressed = edge_mse(&images.source, &shown, edge)?;
+        assert!(uncompressed + 1e-9 >= minimum);
+        writeln!(
+            io::stderr().lock(),
+            "首图边缘 {} 点，不压缩拟合边缘误差 {uncompressed:.6}，任意半尺寸背景边缘误差下界 {minimum:.6}",
+            edge.len()
         )?;
         fit.first_bg = first;
         fit.next_bg = next;

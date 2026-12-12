@@ -13,7 +13,7 @@ fn axis(i: usize, n: usize) -> [(usize, i64); 2] {
     [(p / 4, 4 - frac), ((p / 4 + 1).min(n - 1), frac)]
 }
 
-pub(super) fn solve(src: &Screen, layer: &Layer) -> Result<(Screen, f64)> {
+fn fit(src: &Screen, layer: &Layer) -> Result<(Screen, i64)> {
     let half = reduced(src, layer, 2)?;
     let (w, h) = (usize::from(half.width()), usize::from(half.height()));
     if layer.size != (2 * w, 2 * h) || src.pixels().len() != layer.indices.len() {
@@ -65,11 +65,6 @@ pub(super) fn solve(src: &Screen, layer: &Layer) -> Result<(Screen, f64)> {
         }
         best = best.max(bound);
     }
-    let upper = if best > 0 {
-        10. * (255_000_f64.powi(2) * src.pixels().len() as f64 / best as f64).log10()
-    } else {
-        f64::INFINITY
-    };
     let mut pixels = Vec::with_capacity(z.len());
     for (&pixel, y) in half.pixels().iter().zip(z) {
         let adjust = (y - luma(pixel) + 500).div_euclid(1000);
@@ -82,8 +77,36 @@ pub(super) fn solve(src: &Screen, layer: &Layer) -> Result<(Screen, f64)> {
     }
     Ok((
         Screen::from_pixels(half.width(), half.height(), pixels)?,
-        upper,
+        best,
     ))
+}
+
+pub(super) fn solve(src: &Screen, layer: &Layer) -> Result<(Screen, f64)> {
+    let (image, best) = fit(src, layer)?;
+    let upper = if best > 0 {
+        10. * (255_000_f64.powi(2) * src.pixels().len() as f64 / best as f64).log10()
+    } else {
+        f64::INFINITY
+    };
+    Ok((image, upper))
+}
+
+// 只约束有高对比边缘的位置。遮罩内边缘精确恢复，仍计入分母。
+pub(super) fn edge_floor(src: &Screen, layer: &Layer, edges: &[usize]) -> Result<f64> {
+    if edges.is_empty() {
+        return Err("边缘样本为空".into());
+    }
+    let mut sparse = Layer {
+        size: layer.size,
+        colors: layer.colors.clone(),
+        indices: vec![1; layer.indices.len()],
+    };
+    for &i in edges {
+        *sparse.indices.get_mut(i).ok_or("边缘位置越界")? =
+            *layer.indices.get(i).ok_or("遮罩位置越界")?;
+    }
+    let (_, best) = fit(src, &sparse)?;
+    Ok(best as f64 / (1_000_000. * edges.len() as f64))
 }
 
 #[cfg(test)]
@@ -106,6 +129,10 @@ mod tests {
         )?;
         let (fit, upper) = solve(&check, &layer)?;
         assert!(upper < 10.0 && luma_psnr(&fit.upscale(4, 4)?, &check) <= upper);
+        let all: Vec<_> = (0..16).collect();
+        let mse = 255.0_f64.powi(2) / 10.0_f64.powf(upper / 10.);
+        assert!((edge_floor(&check, &layer, &all)? - mse).abs() < 1e-8);
+        assert_eq!(edge_floor(&check, &layer, &[0])?, 0.);
         Ok(())
     }
 }
