@@ -2,11 +2,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 type Files = Result<Vec<PathBuf>, String>;
+type Attempt = Arc<OnceLock<Files>>;
 
 /// 允许慢链路长时间传输，只有连续两分钟没收到文件数据才停止等待。
 const IDLE: Duration = Duration::from_secs(120);
@@ -128,7 +129,7 @@ pub struct FileOffer {
     id: u32,
     count: usize,
     requests: mpsc::Sender<Pull>,
-    cache: Arc<Mutex<Option<Vec<PathBuf>>>>,
+    attempt: Arc<Mutex<Attempt>>,
 }
 
 impl FileOffer {
@@ -137,7 +138,7 @@ impl FileOffer {
             id,
             count: usize::from(count),
             requests,
-            cache: Arc::default(),
+            attempt: Arc::default(),
         }
     }
 
@@ -149,10 +150,19 @@ impl FileOffer {
 
     /// 在系统提供器线程处理真实的文件读取。拒绝在 UI 线程和 QUIC 运行时中轮询。
     pub fn fetch(&self) -> Files {
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(paths) = cache.as_ref() {
-            return Ok(paths.clone());
-        }
+        // 只在加入或切换轮次时锁本清单。等待结果期间不持锁，同轮的格式请求
+        // 共享成功或失败。失败之后新来的系统读取才可重试，旧等待者不会重新拉取。
+        let attempt = {
+            let mut current = self.attempt.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(current.get(), Some(Err(_))) {
+                *current = Attempt::default();
+            }
+            Arc::clone(&current)
+        };
+        attempt.get_or_init(|| self.pull()).clone()
+    }
+
+    fn pull(&self) -> Files {
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
         let activity = Arc::new(Activity::new(Instant::now()));
         self.requests
@@ -166,7 +176,6 @@ impl FileOffer {
         if files.len() != self.count {
             return Err("粘贴文件数量与清单不符".into());
         }
-        *cache = Some(files.clone());
         Ok(files)
     }
 }
@@ -189,6 +198,50 @@ mod tests {
         worker.join().unwrap();
         assert_eq!(offer.clone().fetch().unwrap(), first);
     }
+    #[test]
+    fn concurrent_format_readers_share_one_failure_and_only_a_new_read_retries() {
+        for failure in [Some("已取消"), Some("写入失败"), Some("等待超时"), None] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let offer = FileOffer::new(7, 2, tx);
+            let read = || {
+                let o = offer.clone();
+                std::thread::spawn(move || o.fetch())
+            };
+            let first = read();
+            let pull = rx.blocking_recv().unwrap();
+            let second = read();
+            // 同一轮有清单和两个读取者三个持有者，确认两人都已加入才结束本次读取。
+            let start = Instant::now();
+            while Arc::strong_count(&*offer.attempt.lock().unwrap()) < 3 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "第二个读取者未加入"
+                );
+                std::thread::yield_now();
+            }
+            match failure {
+                Some(error) => pull.reply.send(Err(error.into())).unwrap(),
+                None => drop(pull),
+            }
+            let expected = Err(failure.unwrap_or("文件粘贴中断，请重新复制").to_owned());
+            assert_eq!(first.join().unwrap(), expected);
+            assert_eq!(second.join().unwrap(), expected);
+            assert!(rx.try_recv().is_err(), "排队中的读取者不应偷偷重传");
+
+            // 后续明确读取可以发起一轮新请求。已成功的整批文件继续复用。
+            let retry = read();
+            let files = vec![PathBuf::from("a"), PathBuf::from("b")];
+            rx.blocking_recv()
+                .unwrap()
+                .reply
+                .send(Ok(files.clone()))
+                .unwrap();
+            assert_eq!(retry.join().unwrap().unwrap(), files);
+            assert_eq!(offer.fetch().unwrap(), files);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn cancelled_incomplete_and_disconnected_offers_are_not_cached() {
         let (tx, mut rx) = mpsc::channel(1);
