@@ -299,3 +299,30 @@ fn high_rate_history_keeps_half_a_second_without_changing_legacy_limits() {
             .is_none());
     }
 }
+
+#[cfg(feature = "receiver-drain")]
+#[test]
+fn queued_work_requires_an_unbroken_submitted_chain() {
+    let mut ring = IdentityRing::default();
+    let delta = |frame: u32| {
+        let mut id = identity(frame);
+        id.header.key = false;
+        id.reference = frame - 1;
+        id
+    };
+    assert_eq!(ring.submitted_successors(delta(10)), 0);
+    for i in 10..=13 {
+        ring.register(delta(i));
+        if i != 12 {
+            ring.submitted(i, Time(u64::from(i)));
+        }
+    }
+    assert_eq!(ring.submitted_successors(delta(10)), 1);
+    ring.submitted(12, Time(15));
+    assert_eq!(ring.submitted_successors(delta(10)), 3);
+    ring.register(identity(14));
+    ring.submitted(14, Time(17));
+    assert_eq!(ring.submitted_successors(delta(10)), 3);
+    ring.cancel(11);
+    assert_eq!(ring.submitted_successors(delta(10)), 0);
+}

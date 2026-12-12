@@ -402,6 +402,30 @@ impl IdentityRing {
     pub fn cancel(&mut self, frame: u32) {
         self.frames.retain(|x| x.identity.frame != frame);
     }
+    /// 只认已提交的连续参考链，不把未提交、撤销、跨格式或新关键帧当作排队工作。
+    #[cfg(feature = "receiver-drain")]
+    pub(crate) fn submitted_successors(&self, id: Identity) -> u32 {
+        let mut frames = self.frames.iter();
+        if !frames.any(|x| x.identity == id && x.first_submit.is_some()) {
+            return 0;
+        }
+        let mut count = 0;
+        let mut reference = id.frame;
+        for frame in frames {
+            let next = frame.identity;
+            if frame.first_submit.is_none()
+                || next.reference != reference
+                || next.header != id.header
+                || next.header.key
+            {
+                break;
+            }
+            reference = next.frame;
+            count += 1;
+        }
+        count
+    }
+
     pub fn known_submitted(&self, identity: Identity) -> Option<SentIdentity> {
         self.frames
             .iter()

@@ -1891,6 +1891,8 @@ impl MediaSender {
                             _submitted,
                             envelope.record,
                             envelope.report_age,
+                            #[cfg(feature = "receiver-drain")]
+                            self.stage_identities.as_ref(),
                         ) {
                             self.event(note);
                         }

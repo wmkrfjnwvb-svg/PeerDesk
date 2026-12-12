@@ -164,6 +164,7 @@ impl FpsGovernor {
         submitted: Time,
         record: Record,
         age: DurationUs,
+        #[cfg(feature = "receiver-drain")] sent: Option<&crate::stage_feedback::IdentityRing>,
     ) -> Option<String> {
         // 身份环允许旧画面延迟完成，包括 A → B → A 后的第一个 A。
         if record
@@ -185,6 +186,18 @@ impl FpsGovernor {
             self.local_fps(),
             self.last_frame.unwrap_or(submitted),
         );
+        // 反馈到达时，发送端往往已交出若干后继帧。按同一串行解码器估计
+        // 它们的完成时刻，留一帧给采集取整和抖动。只在刚开始限速时消化一次，
+        // 以本机提交时间为原点。未知后继与断链不延长现有等待。
+        #[cfg(feature = "receiver-drain")]
+        if let (false, Some(history), Some(c)) = (was_limited, sent, &mut self.receiver.cadence) {
+            let later = history.submitted_successors(record.identity());
+            if later > 0 {
+                let after_queue = submitted.plus(u64::from(sample.queue));
+                let until = after_queue.plus(u64::from(later) * u64::from(c.interval));
+                c.next = c.next.max(until.min(sample.expires));
+            }
+        }
         match (was_limited, self.receiver.cadence) {
             (false, Some(c)) => Some(format!(
                 "解码积压：排队 {} µs，按每帧 {} µs 控制节拍",
