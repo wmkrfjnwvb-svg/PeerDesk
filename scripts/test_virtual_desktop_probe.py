@@ -22,6 +22,7 @@ class Lifecycle(unittest.TestCase):
         self.responses = {"info": {"host": self.host}, "create": CID,
                           "inspect": [self.spec], "start": "desktop_ready", "rm": CID}
         self.addCleanup(patch.stopall)
+        patch("os.readlink", side_effect=lambda path: str(path).split("/")[-1] + ":[1]").start()
         patch.object(probe, "prerequisites", return_value=[]).start()
         patch.object(subprocess, "run", side_effect=self.podman).start()
 
@@ -102,3 +103,52 @@ class Lifecycle(unittest.TestCase):
         compile(probe.GUEST, "<guest>", "exec")
         self.assertEqual(probe.check(IMAGE), [])
         self.assertIn("--dns=none", self.steps[1])
+
+
+class GuestPolicy(unittest.TestCase):
+    """仅执行只读前置检查，替代全部系统读操作，不执行 Xvfb 或终端。"""
+
+    def setUp(self):
+        self.mounts = ("1 0 0:1 / /tmp rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n"
+                       "2 0 0:2 / /dev/shm rw,nosuid,nodev,noexec - tmpfs tmpfs rw")
+        self.files = {
+            "/proc/self/status": "NoNewPrivs: 1\nSeccomp: 2\nCapEff: 0\nCapPrm: 0\nCapBnd: 0\nCapAmb: 0\nCapInh: 0",
+            "/sys/fs/cgroup/memory.max": "536870912",
+            "/sys/fs/cgroup/memory.swap.max": "0",
+            "/sys/fs/cgroup/pids.max": "64",
+            "/sys/fs/cgroup/cpu.max": "100000 100000",
+        }
+        self.host_ns = [f"{key}:[1]" for key in probe.NAMESPACES.values()]
+
+    def verify(self, size=64):
+        from types import SimpleNamespace
+        self.files["/proc/self/mountinfo"] = self.mounts
+        argv = ["-c", "python", str(size), *self.host_ns]
+        with patch("sys.argv", argv), patch("os.getpid", return_value=1), \
+             patch("os.getuid", return_value=1000), patch("os.getgid", return_value=1000), \
+             patch("os.readlink", side_effect=lambda path: path.split("/")[-1] + ":[2]"), \
+             patch("os.listdir", return_value=["lo"]), patch("pathlib.Path.exists", return_value=False), \
+             patch("pathlib.Path.read_text", autospec=True, side_effect=lambda path: self.files[str(path)]), \
+             patch("os.statvfs", side_effect=lambda path: SimpleNamespace(
+                 f_flag=1, f_blocks=64 if path == "/tmp" else 32, f_frsize=1024**2)):
+            exec(probe.GUEST_PREFLIGHT, {})
+
+    def test_correct_limits(self):
+        self.verify()
+        with self.assertRaises(SystemExit):
+            self.verify(size=32)
+
+    def test_shared_namespace(self):
+        self.host_ns[-1] = "cgroup:[2]"
+        with self.assertRaises(SystemExit):
+            self.verify()
+
+    def test_unexpected_socket_mount(self):
+        self.mounts += "\n3 0 0:3 / /dev/host-socket rw - tmpfs tmpfs rw"
+        with self.assertRaises(SystemExit):
+            self.verify()
+
+    def test_swap_not_limited(self):
+        self.files["/sys/fs/cgroup/memory.swap.max"] = "1024"
+        with self.assertRaises(SystemExit):
+            self.verify()
