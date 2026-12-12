@@ -5,7 +5,7 @@
 //!
 //! 这个后端的脾气（都写在 [`BackendTraits`] 里，调用方按属性处理，不按“是不是 openh264”）：
 //! - 新开的编码器第一帧只能按默认 QP（[`DEFAULT_LAYER_QP`]）编：Rust 封装到第一次编码时才真正初始化编码器，
-//!   之前取不到、也改不了参数。调用方要别的 QP 时，这里先多编一次让它初始化（结果丢掉），再按要的 QP 编成关键帧，
+//!   之前取不到、也改不了参数。调用方要别的 QP 时，先用同尺寸黑帧初始化（结果丢掉），再按要的 QP 编成关键帧，
 //!   多出来的时间记在 [`Timing::setup_us`]；
 //! - 同步：交一帧当场出一帧，从不攒帧、从不丢帧；
 //! - 屏幕内容模式自带场景切换检测：整屏突变的帧会自己编成关键帧，即使没要求；
@@ -38,6 +38,9 @@ pub struct OpenH264Backend {
     /// 编码器现在用的每层固定 QP（没变就不再设，省一次取参数、设参数）。
     layer_qp: Option<u8>,
     rates: Rates,
+    /// 测试只替换本实例的 QP 设置步骤，真实编码和 submit 路径照常执行。
+    #[cfg(test)]
+    qp_setter: Option<fn(&mut Encoder, u8) -> bool>,
 }
 
 impl std::fmt::Debug for OpenH264Backend {
@@ -84,7 +87,17 @@ impl OpenH264Backend {
             first: true,
             layer_qp: None,
             rates: Rates { bps: 0, fps: 1 },
+            #[cfg(test)]
+            qp_setter: None,
         }
+    }
+
+    fn apply_layer_qp(&self, enc: &mut Encoder, qp: u8) -> bool {
+        #[cfg(test)]
+        if let Some(setter) = self.qp_setter {
+            return setter(enc, qp);
+        }
+        set_layer_qp(enc, qp)
     }
 
     /// 打开编码器：关掉 openh264 自己的码控，每帧的 QP 由调用方定。
@@ -175,9 +188,12 @@ impl EncoderBackend for OpenH264Backend {
         }
         let mut timing = Timing::default();
         if first && want != DEFAULT_LAYER_QP {
-            // 先编一次让编码器初始化（结果丢掉），再按要的 QP 重新编成关键帧。
+            // 这里只需要初始化，不能把复杂桌面白编两次。随后强制 IDR，黑帧不进入对外参考链。
             let setup = Instant::now();
-            enc.encode(&yuv).map_err(failed)?;
+            let black_y = vec![16u8; w * h];
+            let black_c = vec![128u8; w / 2 * (h / 2)];
+            let blank = YUVSlices::new((&black_y, &black_c, &black_c), (w, h), (w, w / 2, w / 2));
+            enc.encode(&blank).map_err(failed)?;
             enc.force_intra_frame();
             timing.setup_us = micros_since(setup);
         }
@@ -185,7 +201,15 @@ impl EncoderBackend for OpenH264Backend {
         if first {
             self.layer_qp = Some(DEFAULT_LAYER_QP);
         }
-        if self.layer_qp != Some(want) && set_layer_qp(&mut enc, want) {
+        if self.layer_qp != Some(want) {
+            if !self.apply_layer_qp(&mut enc, want) {
+                // enc 已从本实例取出：设置失败时直接丢弃，不能按旧 QP 编帧却报告 want。
+                self.first = true;
+                self.layer_qp = None;
+                return Err(BackendError::Failed(format!(
+                    "设置 H.264 编码器的 QP {want} 失败"
+                )));
+            }
             self.layer_qp = Some(want);
         }
         let (key, data) = enc
@@ -408,5 +432,152 @@ mod tests {
         let r = coarse.reconfigure((64, 64), RATES).unwrap();
         assert!(r.keyframe_next);
         assert!(frame(coarse.submit(input, ask(2, DEFAULT_LAYER_QP, false))).key);
+    }
+    /// QP 设置失败不能把旧 QP 的帧冒充成这次要的画质；失败后重开可恢复。
+    /// 只替换当前实例的系统设置结果，仍调用真实 submit、真实编码和真实解码。
+    #[test]
+    fn qp_setting_failure_returns_an_error_and_allows_reconfiguration() {
+        use crate::H264Decoder;
+        use peerdesk_core::video::{Codec, FrameHeader, VideoDecoder};
+
+        let (y, u, v) = planes(0);
+        let input = FrameInput::I420 {
+            y: &y,
+            u: &u,
+            v: &v,
+        };
+        for already_encoded in [false, true] {
+            let mut backend = OpenH264Backend::new();
+            backend.reconfigure((64, 64), RATES).unwrap();
+            if already_encoded {
+                let _ = frame(backend.submit(input, ask(1, DEFAULT_LAYER_QP, true)));
+            }
+            backend.qp_setter = Some(|_, _| false);
+            let rejected = backend.submit(input, ask(2, 12, false));
+            assert!(
+                matches!(rejected, Err(BackendError::Failed(ref why)) if why.contains("QP")),
+                "设置失败必须明确报错，不能产出冒充 QP 12 的帧：{rejected:?}"
+            );
+            assert_eq!(backend.size(), None, "出错后不能保留状态不明的编码器");
+            assert_eq!(backend.poll().unwrap(), None, "失败任务不能留下待取的帧");
+
+            backend.qp_setter = None;
+            backend.reconfigure((64, 64), RATES).unwrap();
+            let recovered = frame(backend.submit(input, ask(3, 12, true)));
+            assert!(recovered.key && recovered.qp == Some(12));
+            let header = FrameHeader {
+                codec: Codec::H264,
+                key: recovered.key,
+                width: 64,
+                height: 64,
+            };
+            let mut decoder = H264Decoder::new().unwrap();
+            let picture = decoder
+                .decode_picture(&header, &recovered.data)
+                .unwrap()
+                .unwrap();
+            assert_eq!(picture.size(), (64, 64), "恢复后的帧必须真的可解码");
+        }
+    }
+
+    /// 换成黑帧初始化只能省计算，不能改变实际桌面的首帧、后续参考或换尺寸后的码流。
+    /// 参考端手动走旧的“用真实源初始化”流程，两端都使用真实编码器与解码器。
+    #[test]
+    fn blank_setup_preserves_bitstream_across_qp_and_reconfiguration() {
+        use crate::H264Decoder;
+        use peerdesk_core::video::{Codec, FrameHeader, VideoDecoder};
+
+        for qp in [12, DEFAULT_LAYER_QP, 40, 51] {
+            let mut backend = OpenH264Backend::new();
+            for (width, height) in [(64u16, 64u16), (128, 64)] {
+                let (w, h) = (usize::from(width), usize::from(height));
+                let base: Vec<u8> = (0..w * h)
+                    .map(|i| u8::try_from((i % w) * 3 % 200).unwrap())
+                    .collect();
+                let chroma = vec![128; w / 2 * (h / 2)];
+                let initial = YUVSlices::new((&base, &chroma, &chroma), (w, h), (w, w / 2, w / 2));
+                let mut legacy = OpenH264Backend::open(RATES).unwrap();
+                if qp != DEFAULT_LAYER_QP {
+                    legacy.encode(&initial).unwrap();
+                    legacy.force_intra_frame();
+                    assert!(set_layer_qp(&mut legacy, qp));
+                }
+                backend.reconfigure((width, height), RATES).unwrap();
+                let mut decoder = H264Decoder::new().unwrap();
+                for token in 0..3 {
+                    let mut y = base.clone();
+                    if token == 1 {
+                        for row in y.chunks_mut(w).take(8) {
+                            row.iter_mut().take(8).for_each(|value| *value = 180);
+                        }
+                    }
+                    let input = FrameInput::I420 {
+                        y: &y,
+                        u: &chroma,
+                        v: &chroma,
+                    };
+                    let out = frame(backend.submit(input, ask(token, qp, false)));
+                    let real = YUVSlices::new((&y, &chroma, &chroma), (w, h), (w, w / 2, w / 2));
+                    let expected = legacy.encode(&real).unwrap();
+                    assert_eq!(
+                        out.key,
+                        matches!(expected.frame_type(), FrameType::IDR | FrameType::I)
+                    );
+                    assert_eq!(
+                        out.data,
+                        expected.to_vec(),
+                        "QP {qp}，{width}×{height}，帧 {token}"
+                    );
+                    let header = FrameHeader {
+                        codec: Codec::H264,
+                        key: out.key,
+                        width,
+                        height,
+                    };
+                    let picture = decoder.decode_picture(&header, &out.data).unwrap().unwrap();
+                    assert_eq!(picture.size(), (width, height));
+                }
+            }
+        }
+    }
+
+    /// 固定版本的 OpenH264 在此小尺寸、高熵、低 QP 输入上原本就会返回 Native:3。
+    /// 失败不能留下参考状态或冒充正常帧，重新配置后必须能真实编解码恢复。
+    #[test]
+    fn native_encoding_failure_discards_state_and_allows_reconfiguration() {
+        use crate::H264Decoder;
+        use peerdesk_core::video::{Codec, FrameHeader, VideoDecoder};
+
+        let y: Vec<u8> = (0..128usize * 64)
+            .map(|i| u8::try_from((i * 73 + i / 128 * 17) % 220 + 16).unwrap())
+            .collect();
+        let chroma = vec![128; 64 * 32];
+        let input = FrameInput::I420 {
+            y: &y,
+            u: &chroma,
+            v: &chroma,
+        };
+        let mut backend = OpenH264Backend::new();
+        backend.reconfigure((128, 64), RATES).unwrap();
+        let rejected = backend.submit(input, ask(1, 12, true));
+        assert!(matches!(rejected, Err(BackendError::Failed(_))));
+        assert_eq!(backend.size(), None, "失败后不能沿用未知的编码参考");
+        assert_eq!(backend.poll().unwrap(), None, "失败不能遗留待取的帧");
+
+        backend.reconfigure((128, 64), RATES).unwrap();
+        let recovered = frame(backend.submit(input, ask(2, DEFAULT_LAYER_QP, true)));
+        assert!(recovered.key);
+        let header = FrameHeader {
+            codec: Codec::H264,
+            key: recovered.key,
+            width: 128,
+            height: 64,
+        };
+        let mut decoder = H264Decoder::new().unwrap();
+        let picture = decoder
+            .decode_picture(&header, &recovered.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(picture.size(), (128, 64));
     }
 }

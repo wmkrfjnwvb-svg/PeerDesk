@@ -1,0 +1,24 @@
+# PeerDesk 世界文件：一次仿真会话的全部输入（格式见 crates/e2e/src/world.rs）。
+# 文件名是内容哈希；结果只由这里的内容决定，不受环境变量影响。
+world 1
+name wan-linux-zero-time
+width 1440
+height 900
+fps 30
+codec h264
+byte_model default
+rng_layout 1
+seed 1
+estimator frame-v1
+profile stable
+policy office
+start_bps 1000000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 1
+phase.0 action=idle frames=300
+links 1
+link.0 at=0 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=20000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-

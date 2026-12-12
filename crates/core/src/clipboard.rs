@@ -317,10 +317,8 @@ pub enum Offered {
 pub struct Sender {
     limits: Limits,
     seq: u32,
-    /// 最近一次从对方收到、写进本机剪贴板的内容。
-    echo: Option<[u8; 32]>,
-    /// 最近一次发出去的内容。
-    last: Option<[u8; 32]>,
+    /// 最近一次观察到的本机内容；本机复制和远端成功写入共用同一个事实。
+    current: Option<[u8; 32]>,
     queue: VecDeque<ClipMsg>,
 }
 
@@ -331,8 +329,7 @@ impl Sender {
         Self {
             limits,
             seq: 0,
-            echo: None,
-            last: None,
+            current: None,
             queue: VecDeque::new(),
         }
     }
@@ -340,10 +337,10 @@ impl Sender {
     /// 本机剪贴板有了新内容。没发完的旧内容作废。
     pub fn offer(&mut self, clip: &Clip) -> Offered {
         let hash = clip.hash();
-        if self.echo == Some(hash) || self.last == Some(hash) {
+        if self.current == Some(hash) {
             return Offered::Skip;
         }
-        self.last = Some(hash);
+        self.current = Some(hash);
         self.seq = self.seq.wrapping_add(1);
         self.queue.clear();
         let seq = self.seq;
@@ -384,7 +381,7 @@ impl Sender {
 
     /// 刚把对方的内容写进本机剪贴板：之后本机读到同样的内容不再发回去。
     pub fn applied_remote(&mut self, clip: &Clip) {
-        self.echo = Some(clip.hash());
+        self.current = Some(clip.hash());
     }
 
     /// 本机剪贴板里已经是这份内容（刚发出去的，或刚从对方收到的）：不用再写一遍。
@@ -392,7 +389,7 @@ impl Sender {
     #[must_use]
     pub fn is_local(&self, clip: &Clip) -> bool {
         let hash = clip.hash();
-        self.last == Some(hash) || self.echo == Some(hash)
+        self.current == Some(hash)
     }
 
     /// 下一条要发的消息（不取出）。
@@ -656,6 +653,71 @@ mod tests {
         assert_eq!(s.offer(&Clip::text("y")), Offered::Sending);
         drain(&mut s);
         assert_eq!(s.offer(&Clip::text("y")), Offered::Skip);
+    }
+
+    fn returning_content() -> Vec<Clip> {
+        vec![
+            Clip::text(&"文字\n".repeat(CHUNK)),
+            Clip {
+                kind: ClipKind::Files,
+                data: pack_files(&[PackedFile {
+                    path: "folder/data.bin".into(),
+                    data: vec![7; CHUNK * 2 + 1],
+                }])
+                .unwrap(),
+            },
+        ]
+    }
+
+    #[test]
+    fn copying_earlier_local_content_after_remote_content_sends_again() {
+        for original in returning_content() {
+            let mut s = Sender::new(Limits::DEFAULT);
+            let mut r = Receiver::new(Limits::DEFAULT);
+            assert_eq!(s.offer(&original), Offered::Sending);
+            assert_eq!(
+                deliver(&drain(&mut s), &mut r, 997),
+                vec![Received::Clip(original.clone())]
+            );
+            let remote = Clip::text("远端的新内容");
+            s.applied_remote(&remote);
+            assert_eq!(s.offer(&remote), Offered::Skip);
+            assert!(!s.is_local(&original));
+            assert_eq!(s.offer(&original), Offered::Sending);
+            assert_eq!(
+                deliver(&drain(&mut s), &mut r, 997),
+                vec![Received::Clip(original.clone())]
+            );
+            assert_eq!(s.offer(&original), Offered::Skip);
+            assert_eq!(s.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn copying_earlier_remote_content_after_local_content_sends_again() {
+        for original in returning_content() {
+            let mut s = Sender::new(Limits::DEFAULT);
+            let mut r = Receiver::new(Limits::DEFAULT);
+            s.applied_remote(&original);
+            assert_eq!(s.offer(&original), Offered::Skip);
+            let local = Clip::text("本机的新内容");
+            assert_eq!(s.offer(&local), Offered::Sending);
+            assert_eq!(
+                deliver(&drain(&mut s), &mut r, 997),
+                vec![Received::Clip(local)]
+            );
+            assert!(!s.is_local(&original));
+            assert_eq!(s.offer(&original), Offered::Sending);
+            assert_eq!(
+                deliver(&drain(&mut s), &mut r, 997),
+                vec![Received::Clip(original.clone())]
+            );
+            // 远端回来的相同内容和紧随其后的系统采样都不能形成回声。
+            assert!(s.is_local(&original));
+            s.applied_remote(&original);
+            assert_eq!(s.offer(&original), Offered::Skip);
+            assert_eq!(s.pending(), 0);
+        }
     }
 
     #[test]

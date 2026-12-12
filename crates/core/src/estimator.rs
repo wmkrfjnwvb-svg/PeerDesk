@@ -650,12 +650,48 @@ pub struct FrameMeasure {
     pub rate_after_bps: u64,
 }
 
+/// policy年龄窗口内的历史已完成服务观测；不是当前容量硬保证或另一套容量估计。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosedService {
+    /// 事实所属的画面或探测组；两个序号域不混用。
+    pub source: ServiceSource,
+    /// 已确认到达的原包线字节，包含第一个；不含lost/parity/RTX/重复。
+    pub arrived_bytes: u64,
+    /// 同一组最早实际发送时刻，作为保守本地窗口起点。
+    pub first_send: Time,
+    /// 已确认到达的原包中，最后实际发送的本地时刻；未确认发送不能刷新年龄。
+    pub last_arrived_send: Time,
+    /// 只有本份报告确实新增arrived原包才更新的本地可用时刻。
+    pub available_at: Time,
+    /// 已确认原包最后的对端接收时刻；仅用于同一对端时钟域内排序。
+    pub last_recv: Time,
+}
+
+/// 画面与探测组分别拥有原始包身份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceSource {
+    /// 原始画面分片。
+    Frame(u32),
+    /// 探测组。
+    Probe(u32),
+}
+
 /// 码率估计器：产品只有 [`EstimatorKind::FrameV1`]；以后的 AI 模型也实现它，在同一套端到端测试里和它比较。
 pub trait RateEstimator: Send + std::fmt::Debug {
     /// 名字，用在报告和特征记录里。
     fn name(&self) -> &'static str;
     /// 当前码率（比特每秒）。
     fn rate_bps(&self) -> u64;
+    /// 只读查询policy年龄窗口内保留的历史已完成服务，不保证当前容量。
+    /// 资格要求available_at <= now、last_arrived_send <= now，年龄为now-last_arrived_send；
+    /// 精确max_age_us边界有效，完整本地窗口available_at-first_send必须为正。
+    /// 多来源由FrameCc唯一选择：最高整数closed_bps=bytes*8e6/完整本地窗，同值优先更近last_arrived_send。
+    /// 再同值按(Frame先于Probe、source id、first_send、available_at、last_recv、arrived_bytes)升序选首项；
+    /// 完全相同的事实等价。查询不改变事实，Scale不能另挑来源或另建预算缓存。
+    /// 默认未提供此能力；None不构成Legacy/Unmeasured/Stale授权，接Scale须另行有类型区分。
+    fn closed_service(&self, _now: Time, _max_age_us: u64) -> Option<ClosedService> {
+        None
+    }
     /// 网络画像（决定纠错比例、预算折扣）。
     fn profile(&self) -> &Profile;
     /// 换一套网络画像。
@@ -672,6 +708,10 @@ pub trait RateEstimator: Send + std::fmt::Debug {
 
     /// 发出了一个包（含重传、探测）。
     fn on_sent(&mut self, _now: Time, _packet: &SentPacket) {}
+
+    /// 已有原始数据包发出的一帧，其分片总数；不含校验/重传，不表示全部已发完。
+    /// 在 on_sent 之后通知；旧估计器不使用这份身份信息。
+    fn on_frame_packet_count(&mut self, _frame: u32, _total: std::num::NonZeroU32) {}
 
     /// 一份到达报告（已对账）。
     fn on_report(&mut self, _now: Time, _packets: &[PacketResult], _rtt_us: u64) {}

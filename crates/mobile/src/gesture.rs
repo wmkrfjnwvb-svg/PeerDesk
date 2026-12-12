@@ -23,8 +23,6 @@
 
 use peerdesk_core::input::InputEvent;
 
-/// 点击最长多久（毫秒）：按下到抬起超过它就不算点击。
-pub const TAP_MS: u64 = 250;
 /// 长按多久（毫秒）：到点震一下，之后松开是右键、拖动是拖拽。
 pub const LONG_PRESS_MS: u64 = 500;
 /// 双指点：第二根手指要在第一根按下后这么久内按下（毫秒）。
@@ -385,8 +383,13 @@ impl Gestures {
                 State::One { f, moved }
             }
             Phase::Up => {
-                if !moved && t.t_ms.saturating_sub(f.down_ms) <= TAP_MS {
-                    self.click(LEFT, f.start, out);
+                if !moved {
+                    let button = if t.t_ms.saturating_sub(f.down_ms) >= LONG_PRESS_MS {
+                        RIGHT
+                    } else {
+                        LEFT
+                    };
+                    self.click(button, f.start, out);
                 }
                 State::Idle
             }
@@ -733,11 +736,72 @@ mod tests {
             s.touch(&t(2, Phase::Up, -50.0, 50.0, 1100)).first(),
             Some(&mv(0, 0))
         );
-        // 慢慢松开（没到长按）不算点击
-        s.touch(&t(1, Phase::Down, 500.0, 350.0, 2000));
-        assert!(s
-            .touch(&t(1, Phase::Up, 500.0, 350.0, 2000 + TAP_MS + 1))
-            .is_empty());
+    }
+
+    fn center_click(button: u8) -> Vec<Action> {
+        vec![
+            mv(32768, 32768),
+            btn(button, true),
+            btn(button, false),
+            Action::Tap {
+                x: 500.0,
+                y: 350.0,
+                button,
+            },
+        ]
+    }
+
+    #[test]
+    fn stationary_release_before_long_press_is_a_left_click() {
+        // 250–499 ms 仍未到长按，不能把这段稳定按压静默丢掉。
+        for held_ms in [0, 249, 250, 251, 300, 499] {
+            let mut s = g();
+            assert!(s.touch(&t(1, Phase::Down, 500.0, 350.0, 1000)).is_empty());
+            assert!(s.tick(1000 + held_ms).is_empty());
+            assert_eq!(
+                s.touch(&t(1, Phase::Up, 500.0, 350.0, 1000 + held_ms)),
+                center_click(LEFT),
+                "按压 {held_ms} ms 必须有正确坐标和完整的左键按下、抬起"
+            );
+            assert!(
+                s.tick(1000 + LONG_PRESS_MS).is_empty(),
+                "抬起后不能变成长按"
+            );
+            assert_eq!(s.state, State::Idle);
+        }
+    }
+
+    #[test]
+    fn long_press_release_is_right_click_regardless_of_tick_order() {
+        // 500 ms 已是现有长按右键语义，不能因同刻 tick 尚未执行而吞掉输入。
+        for held_ms in [500, 501, 650] {
+            for tick_first in [false, true] {
+                let mut s = g();
+                assert!(s.touch(&t(1, Phase::Down, 500.0, 350.0, 1000)).is_empty());
+                if tick_first {
+                    assert_eq!(s.tick(1000 + held_ms), vec![Action::Haptic]);
+                }
+                assert_eq!(
+                    s.touch(&t(1, Phase::Up, 500.0, 350.0, 1000 + held_ms)),
+                    center_click(RIGHT),
+                    "按压 {held_ms} ms，tick_first={tick_first}"
+                );
+                assert!(
+                    s.tick(1000 + held_ms).is_empty(),
+                    "抬起后不补震动或重复点击"
+                );
+                assert_eq!(s.state, State::Idle);
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_during_the_tap_gap_does_not_click() {
+        let mut s = g();
+        s.touch(&t(1, Phase::Down, 500.0, 350.0, 1000));
+        assert!(s.touch(&t(1, Phase::Cancel, 500.0, 350.0, 1300)).is_empty());
+        assert!(s.touch(&t(1, Phase::Up, 500.0, 350.0, 1400)).is_empty());
+        assert!(s.tick(1500).is_empty());
     }
 
     #[test]

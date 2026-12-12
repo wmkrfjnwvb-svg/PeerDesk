@@ -196,6 +196,18 @@ impl ScalePolicy {
     /// 画面停下时调用（例如每次收到反馈）：停够了、原尺寸关键帧也送得完，就升回原尺寸。
     /// 返回真表示要编一帧（调用方让编码器出原尺寸的关键帧）。
     pub fn on_idle(&mut self, now: Time, rate_bps: u64, key_pending: bool) -> bool {
+        self.on_idle_with_receipt(now, rate_bps, key_pending, None)
+    }
+
+    /// 在原码率和静止条件下，允许这次确认的实际传输反证小关键帧的耗时推算。
+    /// 收据只用一次，不改容量估计、丢包判断或下一帧的预算。
+    pub(crate) fn on_idle_with_receipt(
+        &mut self,
+        now: Time,
+        rate_bps: u64,
+        key_pending: bool,
+        receipt: Option<(u64, u64)>,
+    ) -> bool {
         let still = self.last_change.map(|t| now.since(t));
         let long = still.is_some_and(|t| t >= LONG_IDLE_US);
         let within = if long {
@@ -207,7 +219,7 @@ impl ScalePolicy {
             && (long || self.affords_full(rate_bps))
             && self
                 .full_transfer_us(rate_bps, key_pending)
-                .is_some_and(|t| t <= within)
+                .is_some_and(|t| t <= within || self.recent_frame_fits(receipt))
         {
             self.permille = FULL_PERMILLE;
             self.since = Some(now);
@@ -229,6 +241,19 @@ impl ScalePolicy {
         self.since = Some(now);
         self.held = true;
         true
+    }
+
+    /// 首个关键帧不足五包时，等 ACK 的时间可能远大于传输时间。只有后续
+    /// 同等或更大的画面连同排队、往返和反馈都在短暂停顿期限内完成才采信。
+    fn recent_frame_fits(&self, receipt: Option<(u64, u64)>) -> bool {
+        let (Some((_, bytes, _)), Some((sent, elapsed))) = (self.last_key, receipt) else {
+            return false;
+        };
+        !self.held
+            && bytes > 0
+            && bytes.div_ceil(crate::proto::MAX_DATAGRAM as u64) < KEY_MEASURE_MIN_PACKETS
+            && sent >= bytes.saturating_mul(UP_KEY_GROWTH_PERMILLE) / 1000
+            && (1..=QUICK_IDLE_UP_WITHIN_US).contains(&elapsed)
     }
 
     /// 推算按原尺寸出关键帧要传多久（微秒）。已经是原尺寸、有关键帧没送到、还没有这个比例的关键帧时为 `None`。

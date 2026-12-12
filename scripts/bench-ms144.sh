@@ -11,5 +11,5 @@ out=$(mktemp -d)
 cargo build --release -p peerdesk-e2e --example batch
 target/release/examples/batch --jobs "${JOBS:-4}" --out "$out/now.csv" crates/e2e/bench/ms144/worlds
 python3 -I scripts/paired-compare.py "$base" "$out/now.csv" --by-name
-echo
-echo "这次的结果：$out/now.csv（正式改进合并时用它换掉基线，见 README）"
+echo "这次的结果在 $out/now.csv"
+python3 -I scripts/paired-compare.py "$base" "$out/now.csv" --strict

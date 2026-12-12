@@ -6,22 +6,19 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use peerdesk_core::clipboard::FILES_LIMIT;
 use peerdesk_core::clipboard::{Clip, ClipKind};
 use peerdesk_net::clipsync::{ClipNote, ClipboardHandle, Copied, SystemClipboard};
 
-use crate::clipboard::{pack_paths, png_to_rgba, rgba_to_png, unpack_to};
+use crate::clipboard::poll::{ClipboardReader, PollClipboard};
+use crate::clipboard::{png_to_rgba, unpack_to};
 
 /// 剪贴板事件的回调（界面提示用）。
 pub type OnNote = Box<dyn Fn(ClipNote) + Send + Sync>;
 
 /// 系统剪贴板。
 pub struct SystemClip {
-    inner: Mutex<arboard::Clipboard>,
+    inner: PollClipboard<arboard::Clipboard>,
     on_note: OnNote,
-    /// Linux 上用内容哈希当计数：（上次的哈希，计数）。
-    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
-    hashed: Mutex<(u64, u64)>,
 }
 
 impl std::fmt::Debug for SystemClip {
@@ -35,14 +32,13 @@ impl SystemClip {
     pub fn open(on_note: OnNote) -> Result<Self, String> {
         let inner = arboard::Clipboard::new().map_err(|e| format!("打不开剪贴板：{e}"))?;
         Ok(Self {
-            inner: Mutex::new(inner),
+            inner: PollClipboard::new(inner),
             on_note,
-            hashed: Mutex::new((0, 0)),
         })
     }
 
     fn clipboard(&self) -> std::sync::MutexGuard<'_, arboard::Clipboard> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.board()
     }
 }
 
@@ -138,24 +134,7 @@ impl SystemClipboard for SystemClip {
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            match self.clipboard().get_text() {
-                Ok(text) => text.hash(&mut h),
-                // 没有文本时看图片的尺寸和开头的像素（读整张图太贵）
-                Err(_) => {
-                    if let Ok(img) = self.clipboard().get_image() {
-                        (img.width, img.height).hash(&mut h);
-                        img.bytes.get(..4096).hash(&mut h);
-                    }
-                }
-            }
-            let hash = h.finish();
-            let mut state = self.hashed.lock().unwrap_or_else(PoisonError::into_inner);
-            if state.0 != hash {
-                *state = (hash, state.1.wrapping_add(1));
-            }
-            state.1
+            self.inner.change_count()
         }
     }
 
@@ -164,42 +143,7 @@ impl SystemClipboard for SystemClip {
             peerdesk_net::note!(info, "剪贴板：内容被标为敏感（密码管理器），不同步");
             return None;
         }
-        let mut board = self.clipboard();
-        // 复制了文件：先看文件（同时还会有文件名文本、图标图片，不用它们）
-        if let Ok(paths) = board.get().file_list() {
-            if !paths.is_empty() {
-                drop(board);
-                return Some(match pack_paths(&paths, FILES_LIMIT) {
-                    Ok(data) => Copied::Clip(Clip {
-                        kind: ClipKind::Files,
-                        data,
-                    }),
-                    Err(size) => Copied::TooLarge {
-                        kind: ClipKind::Files,
-                        size,
-                    },
-                });
-            }
-        }
-        // 同时有文本和图片时（例如从网页复制）用文本
-        if let Ok(text) = board.get_text() {
-            if !text.is_empty() {
-                return Some(Copied::Clip(Clip::text(&text)));
-            }
-        }
-        let img = board.get_image().ok()?;
-        let width = u32::try_from(img.width).ok()?;
-        let height = u32::try_from(img.height).ok()?;
-        match rgba_to_png(width, height, &img.bytes) {
-            Ok(data) => Some(Copied::Clip(Clip {
-                kind: ClipKind::Png,
-                data,
-            })),
-            Err(e) => {
-                peerdesk_net::note!(warn, "剪贴板：图片转 PNG 失败：{e}");
-                None
-            }
-        }
+        self.inner.read()
     }
 
     fn write(&self, clip: &Clip) -> Result<(), String> {
@@ -248,5 +192,19 @@ pub fn open_clipboard(on_note: OnNote) -> Option<ClipboardHandle> {
             peerdesk_net::note!(warn, "剪贴板不可用，不同步：{e}");
             None
         }
+    }
+}
+
+impl ClipboardReader for arboard::Clipboard {
+    fn text(&mut self) -> Option<String> {
+        self.get_text().ok()
+    }
+
+    fn image(&mut self) -> Option<arboard::ImageData<'static>> {
+        self.get_image().ok()
+    }
+
+    fn files(&mut self) -> Vec<std::path::PathBuf> {
+        self.get().file_list().unwrap_or_default()
     }
 }

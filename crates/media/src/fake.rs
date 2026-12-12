@@ -2195,6 +2195,12 @@ mod tests {
         let mut worker = DecodeWorker::new(Box::new(FakeDecoder::new()));
         let job = |frame_id: u32, (header, data): (FrameHeader, Vec<u8>)| DecodeJob {
             frame_id,
+            ref_frame: if header.key {
+                frame_id
+            } else {
+                frame_id.saturating_sub(1)
+            },
+            assembled_at: peerdesk_core::Time::ZERO,
             header,
             data,
             first_seen: peerdesk_core::Time::ZERO,

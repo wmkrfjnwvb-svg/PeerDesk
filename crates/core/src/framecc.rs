@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 use crate::adaptive::Profile;
 use crate::cc::report::{PacketKind, PacketResult, SentPacket};
-use crate::estimator::{FrameMeasure, RateEstimator};
+use crate::estimator::{ClosedService, FrameMeasure, RateEstimator, ServiceSource};
 use crate::record::{MeasureVerdict, UnusedWhy};
 use crate::time::Time;
 
@@ -91,11 +91,15 @@ const MEASURES_MAX: usize = 2_048;
 /// 一帧发出和到达的记录。
 #[derive(Debug, Clone, Copy, Default)]
 struct Span {
+    /// 编码输出已定的原始数据分片总数；实际已发数仍由 sent 单独累计。
+    known_total: Option<std::num::NonZeroU32>,
     sent: u32,
     resolved: u32,
     lost: u32,
     first_send: Option<Time>,
     last_send: Option<Time>,
+    /// 仅新确认arrived的原包才更新；未确认发送不刷新服务年龄，Time0合法。
+    last_arrived_send: Option<Time>,
     first_recv: Option<Time>,
     last_recv: Option<Time>,
     /// 收到的字节（不算第一个包：跨度从第一个包到最后一个包，中间收到的是除第一个以外的包）。
@@ -132,6 +136,7 @@ impl Span {
         }
         match recv {
             Some(at) => {
+                self.last_arrived_send = Some(self.last_arrived_send.map_or(send, |t| t.max(send)));
                 self.arrived = self.arrived.saturating_add(1);
                 if self.first_recv.is_none_or(|t| at < t) {
                     // 新的第一个包：之前算作“第一个”的那个包改算进收到的字节
@@ -150,6 +155,25 @@ impl Span {
             None => self.lost = self.lost.saturating_add(1),
         }
     }
+
+    /// 本次报告新增原包后的历史服务快照；窗口保守地从整个span首次发送算。
+    fn closed_service(&self, source: ServiceSource, now: Time) -> Option<ClosedService> {
+        let (first_send, last_arrived_send, last_recv) =
+            (self.first_send?, self.last_arrived_send?, self.last_recv?);
+        let arrived_bytes = self.received.saturating_add(self.first_size);
+        (self.arrived >= MIN_ARRIVED_TO_RAISE
+            && arrived_bytes >= MIN_LENGTH
+            && first_send < now
+            && last_arrived_send <= now)
+            .then_some(ClosedService {
+                source,
+                arrived_bytes,
+                first_send,
+                last_arrived_send,
+                available_at: now,
+                last_recv,
+            })
+    }
 }
 
 /// 一帧测出来的结果。
@@ -164,6 +188,9 @@ pub enum Sample {
     Probed(u64),
 }
 
+/// 同速率、同已达发送时刻时，按原始事实身份升序打破平局。
+type ServiceIdentityOrder = std::cmp::Reverse<(u8, u32, Time, Time, Time, u64)>;
+
 /// 按帧的码率控制。
 #[derive(Debug, Clone)]
 pub struct FrameCc {
@@ -172,6 +199,9 @@ pub struct FrameCc {
     max_bps: u64,
     /// 可用容量的估计（比特每秒）。
     capacity_bps: u64,
+    /// 统一事实的两个有界槽：较强历史服务与较新弱服务；不是完整历史前沿或另一容量后验。
+    support: Option<ClosedService>,
+    recent_lower: Option<ClosedService>,
     /// 连着几个容量样本明显低于估计（连着 [`JUMP_AFTER`] 个才直接降到样本，之前照常平滑：单帧的抖动不来回大降）。
     lows: u32,
     /// 估计背后有几次测量（容量样本、下界样本、探测都算）：容量样本按 max(λ, 1/次数) 平滑（照 NDTC），
@@ -211,6 +241,8 @@ impl FrameCc {
             min_bps,
             max_bps,
             capacity_bps: start_bps.clamp(min_bps, max_bps),
+            support: None,
+            recent_lower: None,
             lows: 0,
             samples: 0,
             frames: BTreeMap::new(),
@@ -466,6 +498,45 @@ impl FrameCc {
         (span.arrived >= MIN_ARRIVED_TO_RAISE).then(|| rate.min(sent_rate).saturating_mul(8))
     }
 
+    fn service_key(service: &ClosedService) -> (u128, Time, ServiceIdentityOrder) {
+        let (kind, id) = match service.source {
+            ServiceSource::Frame(id) => (0, id),
+            ServiceSource::Probe(id) => (1, id),
+        };
+        let elapsed = service.available_at.since(service.first_send).max(1);
+        let bps = u128::from(service.arrived_bytes) * 8_000_000 / u128::from(elapsed);
+        (
+            bps,
+            service.last_arrived_send,
+            std::cmp::Reverse((
+                kind,
+                id,
+                service.first_send,
+                service.available_at,
+                service.last_recv,
+                service.arrived_bytes,
+            )),
+        )
+    }
+
+    fn remember_service(&mut self, next: ClosedService) {
+        // 同一份报告的逐包快照合成一次事实，不能把中间快照占作第二个历史槽。
+        let prior =
+            |s: ClosedService| s.source != next.source || s.available_at != next.available_at;
+        let facts = [
+            self.support.filter(|s| prior(*s)),
+            self.recent_lower.filter(|s| prior(*s)),
+            Some(next),
+        ];
+        let strongest = facts.into_iter().flatten().max_by_key(Self::service_key);
+        self.support = strongest;
+        self.recent_lower = facts
+            .into_iter()
+            .flatten()
+            .filter(|s| Some(*s) != strongest)
+            .max_by_key(|s| (s.last_arrived_send, Self::service_key(s)));
+    }
+
     /// 探测组：包都对上了、最后一个包发出去已经 [`PROBE_SETTLE_US`]（这一组不会再有包）就测完。
     /// 收到报告时和定时（[`RateEstimator::on_tick`]）都查：只在报告里查的话，最后一份报告比“最后一个包之后
     /// 30 ms”早到时，这一组要等下一份报告才测完；可探测时不出帧，接收端没有新包就不发反馈，结果一直等到
@@ -518,6 +589,19 @@ impl RateEstimator for FrameCc {
 
     fn rate_bps(&self) -> u64 {
         (self.capacity_bps.saturating_mul(UTIL_PERMILLE) / 1000).max(self.min_bps)
+    }
+
+    fn closed_service(&self, now: Time, max_age_us: u64) -> Option<ClosedService> {
+        [self.support, self.recent_lower]
+            .into_iter()
+            .flatten()
+            .filter(|s| {
+                s.available_at <= now
+                    && s.first_send < s.available_at
+                    && s.last_arrived_send <= now
+                    && now.since(s.last_arrived_send) <= max_age_us
+            })
+            .max_by_key(Self::service_key)
     }
 
     fn profile(&self) -> &Profile {
@@ -579,25 +663,38 @@ impl RateEstimator for FrameCc {
         }
     }
 
+    fn on_frame_packet_count(&mut self, frame: u32, total: std::num::NonZeroU32) {
+        // 总数信息只能附在已实际发出过包的 span 上；不能预先创建在途/测量状态。
+        if let Some(span) = self.frames.get_mut(&frame) {
+            span.known_total.get_or_insert(total);
+        }
+    }
+
     fn on_report(&mut self, now: Time, packets: &[PacketResult], _rtt_us: u64) {
         for p in packets {
-            let size = u64::from(p.sent.size);
-            match (p.sent.kind, p.sent.frame) {
-                (PacketKind::Probe(id), _) => {
-                    if let Some(span) = self.probes.get_mut(&id) {
-                        span.record(p.sent.send_time, p.recv_time, size);
-                    }
-                }
-                (PacketKind::Media, Some(frame)) => {
-                    let Some(span) = self.frames.get_mut(&frame) else {
-                        continue;
-                    };
-                    span.record(p.sent.send_time, p.recv_time, size);
-                }
-                (PacketKind::Media | PacketKind::Retransmit, _) => {}
+            let source_span = match (p.sent.kind, p.sent.frame) {
+                (PacketKind::Probe(id), _) => self
+                    .probes
+                    .get_mut(&id)
+                    .map(|s| (ServiceSource::Probe(id), s)),
+                (PacketKind::Media, Some(frame)) => self
+                    .frames
+                    .get_mut(&frame)
+                    .map(|s| (ServiceSource::Frame(frame), s)),
+                (PacketKind::Media | PacketKind::Retransmit, _) => None,
+            };
+            let Some((source, span)) = source_span else {
+                continue;
+            };
+            // packets已经由SentHistory.resolve去重；未报告的新发送、空报告、loss均不新增服务。
+            span.record(p.sent.send_time, p.recv_time, u64::from(p.sent.size));
+            let service = p.recv_time.and_then(|_| span.closed_service(source, now));
+            if let Some(service) = service {
+                self.remember_service(service);
             }
         }
-        // 这一帧的包都对上了，而且之后的帧已经开始发（这一帧不会再有包）：测完。
+        // 已知原始分片总数时，必须全部实际发出且逐包有了结论，才结束这一帧。
+        // 没有总数的旧调用仍等之后的帧开始发，不能把已发前缀当成完整一帧。
         // 要扫全部在记的帧，不能只看这份报告里出现的帧：局域网上一帧的报告在下一帧发出之前就到了
         // （这时“之后的帧已经开始发”还不成立），这一帧之后再没有包被报告，只按报告里的帧找就永远测不到它——
         // 局域网上容量一直停在起步值（办公场景 tile 编码 5/5 次停下后不到 0.5 秒清晰失败）。
@@ -605,7 +702,13 @@ impl RateEstimator for FrameCc {
         let done: Vec<u32> = self
             .frames
             .iter()
-            .filter(|(&frame, s)| s.resolved >= s.sent && newest.is_some_and(|n| n > frame))
+            .filter(|(&frame, s)| {
+                s.resolved >= s.sent
+                    && match s.known_total {
+                        Some(total) => s.sent == total.get(),
+                        None => newest.is_some_and(|n| n > frame),
+                    }
+            })
             .map(|(&frame, _)| frame)
             .collect();
         let spans: Vec<(u32, Span)> = done
@@ -677,6 +780,15 @@ impl RateEstimator for FrameCc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declaring_a_packet_count_does_not_create_an_unsent_span() {
+        let mut c = cc();
+        let total = std::num::NonZeroU32::new(3).unwrap();
+        c.on_frame_packet_count(7, total);
+        assert!(!c.frames.contains_key(&7), "声明总数不是实际发包");
+        assert!(c.take_measures().is_empty());
+    }
 
     fn cc() -> FrameCc {
         FrameCc::new(Profile::STABLE, 2_000_000, 100_000, 200_000_000)

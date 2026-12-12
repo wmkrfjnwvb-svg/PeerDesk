@@ -782,9 +782,27 @@ impl Grabber for DxgiGrabber {
     }
 
     fn set_target(&mut self, size: (u16, u16)) -> Result<(), PlatformError> {
-        // 下一帧按新尺寸建转换器（见 converter）
+        // 有新画面时在 stage 里按新尺寸转换；桌面静止时见 refresh_static。
         self.target = Some(size);
         Ok(())
+    }
+
+    fn refresh_static(&mut self) -> Result<bool, PlatformError> {
+        let (Some(cached), Some(target)) = (&self.gpu, self.target) else {
+            return Ok(false);
+        };
+        if GPU_OFF.get().is_some() {
+            return Ok(false);
+        }
+        // 转换器持有 ReleaseFrame 之前复制的原始 BGRA 纹理。只换输出尺寸，
+        // 不读回 CPU，也不使用已经缩小且可能仍被编码器引用的 NV12 画面。
+        let resized = cached.resized(target).map_err(|why| {
+            gpu_off(&why);
+            E::Os(format!("显卡重新转换静止桌面失败：{why}"))
+        })?;
+        self.gpu = Some(resized);
+        self.pending = Pending::Gpu;
+        Ok(true)
     }
 
     fn native_size(&self) -> Option<(u16, u16)> {

@@ -143,7 +143,7 @@ fn a_phone_session_sees_frames_and_its_taps_reach_the_host() {
             .next_event(Duration::from_millis(50))
             .map(|e| seen.push(e));
     }
-    // 在画面正中点一下：手势状态机给出的事件原样发给被控端
+    // 在画面正中点按：80/300/499ms 左键，正好 500ms 抬起的右键。
     let view = View {
         left: 0.0,
         top: 0.0,
@@ -151,52 +151,94 @@ fn a_phone_session_sees_frames_and_its_taps_reach_the_host() {
         height: 220.0,
     };
     let mut g = Gestures::new(view, 8.0, 40.0);
-    let mut actions = g.touch(&Touch {
+    let mut actions = Vec::new();
+    for (down_ms, up_ms) in [(0, 80), (1_000, 1_300), (2_000, 2_499)] {
+        actions.extend(g.touch(&Touch {
+            id: 1,
+            phase: Phase::Down,
+            x: 195.0,
+            y: 110.0,
+            t_ms: down_ms,
+        }));
+        actions.extend(g.touch(&Touch {
+            id: 1,
+            phase: Phase::Up,
+            x: 195.0,
+            y: 110.0,
+            t_ms: up_ms,
+        }));
+    }
+    actions.extend(g.touch(&Touch {
         id: 1,
         phase: Phase::Down,
         x: 195.0,
         y: 110.0,
-        t_ms: 0,
-    });
+        t_ms: 3_000,
+    }));
+    // 在 500ms 边界先收到抬起，不调用 tick；仍必须是右键。
     actions.extend(g.touch(&Touch {
         id: 1,
         phase: Phase::Up,
         x: 195.0,
         y: 110.0,
-        t_ms: 80,
+        t_ms: 3_500,
     }));
+    assert!(g.tick(3_501).is_empty(), "抬起后不再触发长按");
     for a in actions {
         if let Action::Input(e) = a {
             assert!(session.send(e));
         }
     }
+    let expected: Vec<_> = [0u8, 0, 0, 1]
+        .into_iter()
+        .flat_map(|button| {
+            [
+                InputEvent::MouseMove { x: 32768, y: 32768 },
+                InputEvent::MouseButton { button, down: true },
+                InputEvent::MouseButton {
+                    button,
+                    down: false,
+                },
+            ]
+        })
+        .collect();
     let deadline = Instant::now() + WAIT;
     loop {
         let got = inputs.0.lock().unwrap().clone();
-        if got.contains(&InputEvent::MouseButton {
-            button: 0,
-            down: false,
-        }) {
+        if got.len() >= expected.len() {
             assert_eq!(
-                got,
-                vec![
-                    InputEvent::MouseMove { x: 32768, y: 32768 },
-                    InputEvent::MouseButton {
-                        button: 0,
-                        down: true
-                    },
-                    InputEvent::MouseButton {
-                        button: 0,
-                        down: false
-                    },
-                ],
-                "被控端按顺序收到移动、按下、抬起"
+                got, expected,
+                "被控端按序收到每次移动、按下、抬起和对应按钮"
             );
             break;
         }
-        assert!(Instant::now() < deadline, "被控端没收到点击：{got:?}");
+        assert!(
+            Instant::now() < deadline,
+            "被控端没收到完整点击序列：{got:?}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
+    // 取消在手势时钟中生效：不发送任何额外输入，也不等待真实 500ms。
+    let before_cancel = inputs.0.lock().unwrap().clone();
+    assert!(g
+        .touch(&Touch {
+            id: 1,
+            phase: Phase::Down,
+            x: 195.0,
+            y: 110.0,
+            t_ms: 4_000,
+        })
+        .is_empty());
+    assert!(g
+        .touch(&Touch {
+            id: 1,
+            phase: Phase::Cancel,
+            x: 195.0,
+            y: 110.0,
+            t_ms: 4_500,
+        })
+        .is_empty());
+    assert_eq!(inputs.0.lock().unwrap().clone(), before_cancel);
     // 每秒一次的链路质量
     wait(&session, &mut seen, |s| {
         s.iter().any(|e| matches!(e, Event::Quality(_)))

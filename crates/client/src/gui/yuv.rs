@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::{egui, egui_glow, glow};
-use peerdesk_core::frame::Nv12;
+use peerdesk_core::frame::{Nv12, Picture};
 use peerdesk_media::gl::Nv12Renderer;
 use peerdesk_net::diag::Stat;
 
@@ -22,6 +22,21 @@ struct Shared {
     failed: Option<String>,
     /// 绘制回调里上传 NV12 纹理用的时间（微秒），查看窗口定期取走写日志。
     upload: Stat,
+}
+
+impl Shared {
+    fn init_failed(&mut self, why: String) {
+        log::warn!("远程画面改在 CPU 上转颜色：{why}");
+        self.failed = Some(why);
+    }
+
+    fn take_upload_frame(&mut self) -> Option<Arc<Nv12>> {
+        if self.failed.is_some() {
+            None
+        } else {
+            self.pending.take()
+        }
+    }
 }
 
 /// 一个查看窗口的显卡画面。
@@ -41,6 +56,19 @@ impl YuvView {
         self.lock().failed.clone()
     }
 
+    /// 显卡初始化失败时，把还没显示的画面交回 CPU；不需要等下一帧。
+    fn take_fallback(&self) -> Option<Arc<Nv12>> {
+        let mut s = self.lock();
+        s.failed.as_ref()?;
+        s.pending.take()
+    }
+
+    /// 优先显示新画面；没有新帧时也能取回初始化失败留下的画面。
+    pub fn next_picture(&self, latest: Option<Picture>) -> Option<Picture> {
+        let fallback = self.take_fallback().map(Picture::Nv12);
+        latest.or(fallback)
+    }
+
     /// 取走上次以来上传纹理的耗时统计。
     pub fn take_upload(&self) -> Stat {
         std::mem::take(&mut self.lock().upload)
@@ -53,6 +81,7 @@ impl YuvView {
     /// 在 `rect` 里画最新的画面。
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect) {
         let shared = Arc::clone(&self.shared);
+        let ctx = painter.ctx().clone();
         let callback = egui_glow::CallbackFn::new(move |info, glow_painter| {
             let gl: &glow::Context = glow_painter.gl();
             for old in TRASH
@@ -78,12 +107,13 @@ impl YuvView {
                         s.renderer = Some(r);
                     }
                     Err(why) => {
-                        log::warn!("远程画面改在 CPU 上转颜色：{why}");
-                        s.failed = Some(why);
+                        s.init_failed(why);
+                        // 静止桌面可能没有下一帧；马上让界面把这一帧改走 CPU。
+                        ctx.request_repaint();
                     }
                 }
             }
-            let pending = s.pending.take();
+            let pending = s.take_upload_frame();
             let mut took = None;
             if let Some(r) = s.renderer.as_mut() {
                 if let Some(frame) = pending {
@@ -110,5 +140,72 @@ impl Drop for YuvView {
         if let Some(r) = self.lock().renderer.take() {
             TRASH.lock().unwrap_or_else(PoisonError::into_inner).push(r);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peerdesk_core::screen::Screen;
+
+    fn patterned_frame() -> Arc<Nv12> {
+        // 中性色度下，有限范围亮度 16、235 分别是黑、白。
+        Arc::new(Nv12::new(2, 2, vec![16, 235, 235, 16, 128, 128]).unwrap())
+    }
+
+    #[test]
+    fn failed_initialization_returns_the_only_frame_for_cpu_display() {
+        let view = YuvView::default();
+        let frame = patterned_frame();
+        view.set(Arc::clone(&frame));
+        {
+            let mut s = view.lock();
+            s.init_failed("测试：着色器初始化失败".into());
+            // 绘制回调也经过这个入口；失败后不会再有网络帧。
+            assert!(s.take_upload_frame().is_none());
+        }
+        let fallback = view.next_picture(None).unwrap();
+        assert!(matches!(&fallback, Picture::Nv12(nv12) if Arc::ptr_eq(nv12, &frame)));
+        let screen = fallback.to_screen().unwrap();
+        assert_eq!(screen.pixels(), &[0, 0x00ff_ffff, 0x00ff_ffff, 0]);
+        assert!(view.next_picture(None).is_none(), "同一帧只能回退一次");
+    }
+
+    #[test]
+    fn healthy_gpu_path_keeps_the_frame_for_upload() {
+        let view = YuvView::default();
+        let frame = patterned_frame();
+        view.set(Arc::clone(&frame));
+        assert!(
+            view.next_picture(None).is_none(),
+            "没有失败时不取走显卡画面"
+        );
+        let upload = view.lock().take_upload_frame().unwrap();
+        assert!(Arc::ptr_eq(&upload, &frame));
+        let screen = Picture::Nv12(upload).to_screen().unwrap();
+        assert_eq!(screen.pixels(), &[0, 0x00ff_ffff, 0x00ff_ffff, 0]);
+        assert!(view.lock().take_upload_frame().is_none());
+    }
+
+    #[test]
+    fn newer_picture_wins_and_discards_the_stale_fallback() {
+        let view = YuvView::default();
+        view.set(patterned_frame());
+        {
+            let mut s = view.lock();
+            s.init_failed("测试：着色器初始化失败".into());
+            assert!(s.take_upload_frame().is_none());
+        }
+        let newer = Screen::new(2, 2, 0x0012_3456);
+        let shown = view
+            .next_picture(Some(Picture::Rgb(Arc::new(newer.clone()))))
+            .unwrap()
+            .to_screen()
+            .unwrap();
+        assert_eq!(shown, newer);
+        assert!(
+            view.next_picture(None).is_none(),
+            "下一次重绘不能退回旧画面"
+        );
     }
 }

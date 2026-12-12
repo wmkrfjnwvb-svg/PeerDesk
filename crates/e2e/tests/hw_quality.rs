@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use peerdesk_core::policy::ContentPolicy;
 use peerdesk_core::screen::Screen;
-use peerdesk_core::video::{FrameHeader, VideoDecoder, VideoEncoder};
+use peerdesk_core::video::{EncodeTiming, FrameHeader, VideoDecoder, VideoEncoder};
 use peerdesk_e2e::{Action, RealisticDesktop};
 use peerdesk_media::slice_qp::SliceQp;
 use peerdesk_media::{H264Decoder, H264Encoder, HardwareEncoder, HardwareOpener};
@@ -74,6 +74,37 @@ struct Out {
     filler: usize,
     /// 离线解码之后填：整幅 PSNR、边缘 PSNR。
     psnr: (f64, f64),
+    /// `encode` 返回这个输出时的诊断快照；异步硬件输出未必对应当前输入帧。
+    timing: EncodeTiming,
+    /// 完整 `VideoEncoder::encode` 调用耗时，仅对返回 `Some(frame)` 的调用记录。
+    call_wall_us: u64,
+}
+
+#[derive(Clone, Copy)]
+struct TimingSample {
+    timing: EncodeTiming,
+    call_wall_us: u64,
+}
+
+impl Out {
+    const fn timing_sample(&self) -> TimingSample {
+        TimingSample {
+            timing: self.timing,
+            call_wall_us: self.call_wall_us,
+        }
+    }
+}
+
+fn collect_timing(
+    label: &str,
+    outs: &[Out],
+    first: &mut Vec<(String, TimingSample)>,
+    rest: &mut Vec<TimingSample>,
+) {
+    if let Some((startup, remaining)) = outs.split_first() {
+        first.push((label.to_owned(), startup.timing_sample()));
+        rest.extend(remaining.iter().map(Out::timing_sample));
+    }
 }
 
 /// 按真实时间节拍把时间线交给编码器。返回编出的帧和实际用的后端名字。
@@ -90,11 +121,13 @@ fn run(open: HardwareOpener, size: (u16, u16), steps: &[Step]) -> (Vec<Out>, Str
         for _ in 0..step.ticks {
             // 第一拍是会话的第一帧：画面“变了”
             let changed = desk.step(step.action).unwrap() || tick == 0;
-            if let Some(frame) = enc
-                .encode(id + 1, desk.screen(), changed, step.budget)
-                .unwrap()
-            {
+            let call_started = Instant::now();
+            let result = enc.encode(id + 1, desk.screen(), changed, step.budget);
+            let call_wall_us =
+                u64::try_from(call_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if let Some(frame) = result.unwrap() {
                 id += 1;
+                let timing = enc.timing();
                 let (_, data) = FrameHeader::parse(&frame.payload).unwrap();
                 let read = parser.frame(data);
                 outs.push(Out {
@@ -106,6 +139,8 @@ fn run(open: HardwareOpener, size: (u16, u16), steps: &[Step]) -> (Vec<Out>, Str
                     filler: read.filler_bytes,
                     payload: frame.payload,
                     psnr: (0.0, 0.0),
+                    timing,
+                    call_wall_us,
                 });
             }
             tick += 1;
@@ -212,6 +247,64 @@ fn quantile(mut v: Vec<f64>, p: usize) -> f64 {
     v[p * (v.len() - 1) / 100]
 }
 
+fn p50_p95(samples: &[TimingSample], value: impl Fn(&TimingSample) -> u64) -> (f64, f64) {
+    let values: Vec<f64> = samples.iter().map(|sample| value(sample) as f64).collect();
+    (quantile(values.clone(), 50), quantile(values, 95))
+}
+
+fn timing_summary(first: &[(String, TimingSample)], rest: &[TimingSample]) -> String {
+    let mut text = String::from(
+        "\n计时（μs）：仅统计返回 Some(frame) 的 encode 调用；setup 与纯 codec-only 时间不可从 EncodeTiming 单独取得。\n",
+    );
+    for (label, sample) in first {
+        let mode = if sample.timing.hardware {
+            "hardware (hardware=true)"
+        } else {
+            "software (hardware=false)"
+        };
+        let _ = writeln!(
+            text,
+            "  首个输出 {label} [{mode}, {}]：setup=不可测，scale_us={}，convert_us={}，wait_us={}（已包含于 convert_us），encode_us={}（按 EncodeTiming 字段，不等同纯 codec-only），call_wall_us={}",
+            sample.timing.input.describe(),
+            sample.timing.scale_us,
+            sample.timing.convert_us,
+            sample.timing.wait_us,
+            sample.timing.encode_us,
+            sample.call_wall_us,
+        );
+    }
+    for hardware in [false, true] {
+        let samples: Vec<_> = rest
+            .iter()
+            .copied()
+            .filter(|sample| sample.timing.hardware == hardware)
+            .collect();
+        if samples.is_empty() {
+            continue;
+        }
+        let mode = if hardware {
+            "hardware (hardware=true)"
+        } else {
+            "software (hardware=false)"
+        };
+        let input = samples[0].timing.input.describe();
+        let (scale_50, scale_95) = p50_p95(&samples, |s| s.timing.scale_us);
+        let (convert_50, convert_95) = p50_p95(&samples, |s| s.timing.convert_us);
+        let (encode_50, encode_95) = p50_p95(&samples, |s| s.timing.encode_us);
+        let (wait_50, wait_95) = p50_p95(&samples, |s| s.timing.wait_us);
+        let (wall_50, wall_95) = p50_p95(&samples, |s| s.call_wall_us);
+        let _ = writeln!(
+            text,
+            "  其余实际输出 n={} [{mode}, {input}]：scale_us p50/p95={scale_50:.0}/{scale_95:.0}，convert_us={convert_50:.0}/{convert_95:.0}，encode_us 字段={encode_50:.0}/{encode_95:.0}，wait_us={wait_50:.0}/{wait_95:.0}，call_wall_us={wall_50:.0}/{wall_95:.0}",
+            samples.len(),
+        );
+    }
+    text.push_str(
+        "  encode_us 是 EncodeTiming 原字段：软件 fresh prime 可能是后端 compute_us；硬件 RGB 路径可含 NV12 打包并与 convert_us 重叠。setup/pure codec-only 无独立字段。异步硬件样本对应返回输出的调用，不保证是产生该帧的输入调用；字段不相加。\n",
+    );
+    text
+}
+
 fn qp_text(qp: Option<u8>) -> String {
     qp.map_or_else(|| "?".to_owned(), |q| q.to_string())
 }
@@ -266,6 +359,8 @@ fn measure(
 ) -> (String, String) {
     let sec = |s: f64| (s * f64::from(FPS)) as u32;
     let mut text = String::new();
+    let mut timing_first = Vec::new();
+    let mut timing_rest = Vec::new();
     let mut table = String::from("scene,tick,key,changed,bytes,budget,qp,filler,psnr,psnr_edge\n");
     let mut dump = |scene: &str, outs: &[Out]| {
         for o in outs {
@@ -300,6 +395,7 @@ fn measure(
     ];
     let marks = [0, sec(0.5), sec(1.0), sec(2.0), sec(3.0)];
     let (mut outs, name) = run(open, size, &steps);
+    collect_timing("A 开头静止", &outs, &mut timing_first, &mut timing_rest);
     let at = replay(size, &steps, &mut outs, &marks);
     let first = &outs[0];
     let _ = writeln!(
@@ -340,6 +436,7 @@ fn measure(
         stop + sec(3.0) - 1,
     ];
     let (mut outs, _) = run(open, size, &steps);
+    collect_timing("B 打字后停下", &outs, &mut timing_first, &mut timing_rest);
     let at = replay(size, &steps, &mut outs, &marks);
     let typing: Vec<&Out> = outs
         .iter()
@@ -365,6 +462,12 @@ fn measure(
             budget: per_frame,
         }];
         let (mut outs, _) = run(open, size, &steps);
+        collect_timing(
+            &format!("C 连续滚动 {label}"),
+            &outs,
+            &mut timing_first,
+            &mut timing_rest,
+        );
         let _ = replay(size, &steps, &mut outs, &[]);
         // 头半秒是开头（关键帧、码控还没稳），不算
         let steady: Vec<&Out> = outs
@@ -398,6 +501,7 @@ fn measure(
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(dir.join(format!("hwq-{file}.csv")), table);
     }
+    text.push_str(&timing_summary(&timing_first, &timing_rest));
     (text, name)
 }
 

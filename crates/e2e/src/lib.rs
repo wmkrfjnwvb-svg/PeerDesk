@@ -10,6 +10,8 @@
 //! 同一个场景同一个种子，结果逐字节相同，可以放进 CI 当回归门槛。
 
 pub mod content;
+mod decode_clock;
+pub mod decode_time;
 pub mod encode_time;
 pub mod flow;
 pub mod gate_stats;
@@ -69,8 +71,8 @@ pub const SHARP_DB: f64 = 38.0;
 /// “明显发糊”的线（dB）：比 [`SHARP_DB`] 低 6 dB，噪声功率是清晰线的 4 倍。
 pub const BLURRY_DB: f64 = SHARP_DB - 6.0;
 
-/// 逐帧清晰度每隔几个显示的帧量一次。一次亮度 PSNR 要扫整幅画面（720p 约 3 ms），每帧都量会让
-/// 仿真慢一截；隔一帧量一次，两次之间沿用上一次的值，30 fps 下一次间隔只有 66 ms，不影响百分位和发糊时间。
+/// 逐帧清晰度百分位每隔几个实际显示的帧收集一次样本。
+/// 发糊时间独立按每次实际显示的 PSNR 积分，不能沿用未抽样前的旧画质。
 pub const SHOWN_SAMPLE_EVERY: u32 = 2;
 
 /// 两次画面更新间隔超过这么久算一次卡顿（微秒）。
@@ -407,6 +409,8 @@ pub struct Scenario {
     pub byte_noise: ByteNoise,
     /// 编码耗时（帧出发时刻）模型，默认按 0 算（见 [`encode_time`]）。
     pub encode_time: encode_time::EncodeTime,
+    /// 接收端服务时钟；Zero 保持原有 L1 同步解码路径。
+    pub decode_time: decode_time::DecodeTime,
 }
 
 impl Scenario {
@@ -450,6 +454,7 @@ impl Scenario {
             byte_model: ByteModelKind::Default,
             byte_noise: ByteNoise::Default,
             encode_time: encode_time::EncodeTime::Zero,
+            decode_time: decode_time::DecodeTime::Zero,
         }
     }
 }
@@ -679,6 +684,8 @@ pub struct PhaseResult {
 /// 一个场景的结果。
 #[derive(Debug, Clone)]
 pub struct Outcome {
+    /// 接收端服务观测；编解码开销不重复计入。
+    pub decode: decode_time::DecodeSummary,
     /// 场景名。
     pub name: String,
     /// 调试记录（[`Scenario::trace`] 打开时）：发送端各模块的决定、每秒的状态。
@@ -703,6 +710,9 @@ pub struct Outcome {
     pub max_wait_ms: f64,
     /// 会话开始到看到第一幅画面（毫秒）；一直没看到时为 `None`。
     pub first_picture_ms: Option<f64>,
+    /// 第一幅实际显示画面与其采集源的亮度 PSNR。没有显示为 None，无法比较像素为 NaN。
+    /// 不用此后到达的清晰画面替换首图。
+    pub first_shown_psnr: Option<f64>,
     /// 全程卡顿次数。
     pub freezes: u32,
     /// 发送端重传的分片数（和 `net.lost` 比：重传远多于丢包说明接收端在要还在路上的分片）。
@@ -1079,6 +1089,33 @@ impl PhaseAcc {
     }
 }
 
+/// 编码任务提交时的源；同时留作完成后显示画质的参照，不能在完成时改采最新画面。
+enum CapturedInput {
+    Pixels(Arc<Screen>),
+    Described(Arc<peerdesk_core::frame::ContentDesc>),
+}
+
+impl CapturedInput {
+    fn encode(
+        &self,
+        encoder: &mut dyn VideoEncoder,
+        job: &peerdesk_core::media::FrameJob,
+        changed: bool,
+    ) -> Result<(Option<peerdesk_core::video::EncodedFrame>, bool), Error> {
+        match self {
+            Self::Pixels(screen) => peerdesk_core::media::encode_job(
+                encoder,
+                job,
+                &peerdesk_core::frame::Frame::Rgb(Arc::clone(screen)),
+                changed,
+            ),
+            Self::Described(content) => {
+                peerdesk_core::media::encode_described_job(encoder, job, content, changed)
+            }
+        }
+    }
+}
+
 /// 画面来源和显示端量尺：会话循环只认这个接口，不碰像素。
 ///
 /// 两样放在一起，是因为“显示得对不对、清不清晰”只能拿显示端的画面和源画面比。现在只有像素版（[`PixelStage`]：
@@ -1097,6 +1134,14 @@ trait Stage {
         rtt_us: u64,
     ) -> Result<Vec<peerdesk_core::media::Outgoing>, Error>;
 
+    /// 非零编码耗时的任务在提交时固定源，不随之后的 step 改变。
+    fn capture_input(&mut self) -> Result<CapturedInput, Error>;
+
+    /// 完成且确实有输出时才把任务源关联到已完成的帧号；描述版没有像素参照。
+    fn remember_input(&mut self, _frame_id: u32, _input: CapturedInput) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// 控制端收到一个画面数据报。收齐并显示了一帧时返回它的帧号。
     fn receive(
         &mut self,
@@ -1105,6 +1150,13 @@ trait Stage {
         header: &Header,
         body: &[u8],
     ) -> Option<u32>;
+
+    /// 接收端解码完成后的交付观测，不代表显示器实际扫描呈现。
+    fn present_decoded(&mut self, _frame_id: u32, _picture: Picture) -> Result<(), Error> {
+        Err(Error::InvalidArgument(
+            "delayed decode requires an L1 pixel stage",
+        ))
+    }
 
     /// 控制端显示的画面和被控端现在的画面比，算不算清晰（还什么都没显示时不算）。
     fn sharp(&self) -> bool;
@@ -1132,7 +1184,37 @@ struct PixelStage {
     sources: std::collections::VecDeque<(u32, Arc<Screen>)>,
 }
 
+impl PixelStage {
+    fn source(&mut self) -> Arc<Screen> {
+        match &self.current {
+            Some(s) => Arc::clone(s),
+            None => {
+                let s = Arc::new(self.desk.screen().clone());
+                self.current = Some(Arc::clone(&s));
+                s
+            }
+        }
+    }
+}
+
 impl Stage for PixelStage {
+    fn present_decoded(&mut self, _frame_id: u32, picture: Picture) -> Result<(), Error> {
+        self.shown = Some(picture.to_screen()?);
+        Ok(())
+    }
+
+    fn capture_input(&mut self) -> Result<CapturedInput, Error> {
+        Ok(CapturedInput::Pixels(self.source()))
+    }
+
+    fn remember_input(&mut self, frame_id: u32, input: CapturedInput) -> Result<(), Error> {
+        let CapturedInput::Pixels(source) = input else {
+            return Err(Error::Inconsistent("像素量尺收到描述任务的源"));
+        };
+        self.sources.push_back((frame_id, source));
+        Ok(())
+    }
+
     fn step(&mut self, action: Action) -> Result<bool, Error> {
         let moved = self.desk.step(action)?;
         if moved {
@@ -1142,14 +1224,7 @@ impl Stage for PixelStage {
     }
 
     fn remember_source(&mut self, frame_id: u32) {
-        let source = match &self.current {
-            Some(s) => Arc::clone(s),
-            None => {
-                let s = Arc::new(self.desk.screen().clone());
-                self.current = Some(Arc::clone(&s));
-                s
-            }
-        };
+        let source = self.source();
         self.sources.push_back((frame_id, source));
     }
 
@@ -1222,6 +1297,10 @@ struct DescribedStage {
 }
 
 impl Stage for DescribedStage {
+    fn capture_input(&mut self) -> Result<CapturedInput, Error> {
+        Ok(CapturedInput::Pixels(Arc::new(self.desk.screen().clone())))
+    }
+
     fn step(&mut self, action: Action) -> Result<bool, Error> {
         let moved = self.desk.step(action)?;
         if moved {
@@ -1312,6 +1391,13 @@ struct TimelineStage {
 }
 
 impl Stage for TimelineStage {
+    fn capture_input(&mut self) -> Result<CapturedInput, Error> {
+        self.content
+            .as_ref()
+            .map(|c| CapturedInput::Described(Arc::clone(c)))
+            .ok_or(Error::InvalidArgument("还没走第一拍就要编码"))
+    }
+
     /// 时间线是按场景的阶段导出的，这里只管往前走一拍（`_action` 已经体现在时间线里）。
     fn step(&mut self, _action: Action) -> Result<bool, Error> {
         let (moved, content) = self
@@ -1496,9 +1582,9 @@ pub fn run(s: &Scenario) -> Result<Outcome, Error> {
     run_inner(s, false).map(|(outcome, _)| outcome)
 }
 
-/// 结果的指纹：除了调试记录（`trace`，开不开看环境变量）以外的每一个字段，连同每个阶段结束时两端的画面像素。
-/// 重构时用它证明“行为逐字节不变”（见 `scripts/e2e-fingerprints.sh`）。同一提交、同一场景，指纹相同；
-/// 指纹和编码器的每个字节有关，所以只在同一种系统和处理器上可比。
+/// 会话行为的指纹，包含主要计数、等待和每个阶段结束时两端的画面像素。
+/// 不覆盖所有指标：显示 PSNR 百分位、模糊时长等仍须逐字段比较，不能仅凭指纹认定零退化。
+/// 重构时用它辅助核对行为（见 `scripts/e2e-fingerprints.sh`）；仅在同一种系统和处理器上可比。
 #[must_use]
 pub fn fingerprint(o: &Outcome) -> u64 {
     fn eat(h: &mut u64, bytes: &[u8]) {
@@ -1775,6 +1861,25 @@ impl Journal {
 
     /// 一个编码任务结束。`before` 是调用 `on_frame` 之前的计数。
     fn frame(&mut self, now: Time, tx: &MediaSender, before: SenderStats, changed: bool) {
+        self.completed(
+            now,
+            now,
+            before.frames.saturating_add(1),
+            tx,
+            before,
+            changed,
+        );
+    }
+
+    fn completed(
+        &mut self,
+        now: Time,
+        captured: Time,
+        frame_id: u32,
+        tx: &MediaSender,
+        before: SenderStats,
+        changed: bool,
+    ) {
         let after = tx.stats();
         let key = after.keyframes != before.keyframes;
         // 出了帧就是出了帧；没出帧时仿真取不到编码器的内部状态（是被预算丢了，还是没东西要发），
@@ -1788,8 +1893,8 @@ impl Journal {
             }
         };
         let f = record::Frame {
-            frame_id: before.frames.saturating_add(1),
-            captured_ago_us: Some(0),
+            frame_id,
+            captured_ago_us: Some(now.since(captured)),
             class: record::FrameClass::of(key, changed),
             key_reason: std::borrow::Cow::Borrowed(""),
             budget_bytes: None,

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """两个版本在同一批世界文件上的配对比较（批量运行器 `crates/e2e/examples/batch.rs` 的两份 CSV）。
 
-用法：scripts/paired-compare.py 改前.csv 改后.csv [--by-name]
+用法：scripts/paired-compare.py 改前.csv 改后.csv [--by-name] [--strict]
 
 按 world_hash 配对（同一个世界、同一个种子），每个量报：两版的均值、差的均值和两倍标准误、
-改后更好 / 更差 / 一样的会话数。判断照 CLAUDE.md：差的均值加减两倍标准误不跨 0 才算有差别。
+改后更好 / 更差 / 一样的会话数。统计列只用于定位。
+--strict 独立检查每个世界、种子和阶段，任一退化或结果不完整都以非零状态退出。
 --by-name 另外按场景名分组，每组报冻结、最长等待、码率 5% 分位的差。
 """
+from decimal import Decimal, InvalidOperation
 import csv
 import math
 import sys
@@ -32,6 +34,93 @@ METRICS = [
     ("sharp_count", False, "停下后变清晰的阶段数"),
     ("sharp_fast_count", False, "停下后 0.5 秒内变清晰的阶段数"),
 ]
+
+
+# 图像、延迟和网络门槛逐场逐种子比较。单独核对总流量和探测开销，墙钟时间只用于排查仿真运行速度。
+LOWER = ("freezes max_wait_ms first_picture_ms skipped bad recoveries keyframes sent_bytes probe_bytes "
+         "retransmitted net_lost net_queue_dropped rate_cuts rate_deep_cuts "
+         "fps_changes seg_mean_queue_ms seg_max_queue_ms picture_latency_p50_ms "
+         "picture_latency_p95_ms stalls blurry_ms").split()
+HIGHER = ("rate_p50_kbps rate_p5_kbps rate_time_p50_kbps rate_time_p5_kbps "
+          "frames shown_psnr_p10_min shown_psnr_p10_mean").split()
+IDENTITY = ("name seed codec byte_model sim_s estimator byte_noise rng_layout "
+            "source_hash base_one_way_ms").split()
+
+
+def load_strict(path):
+    rows = {}
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        required = set(LOWER + HIGHER + IDENTITY + ["error", "world_hash", "sharp_ms"])
+        missing = required.difference(reader.fieldnames or [])
+        if reader.fieldnames and len(reader.fieldnames) != len(set(reader.fieldnames)):
+            raise ValueError(f"{path} 重复列名")
+        if missing:
+            raise ValueError(f"{path} 缺列 {sorted(missing)}")
+        for row in reader:
+            key = row["world_hash"]
+            if (not key or key in rows or row["error"] or None in row.values()
+                    or None in row or not all(row[c] for c in IDENTITY)):
+                raise ValueError(f"{path} 第 {reader.line_num} 行不完整、重复或运行失败")
+            rows[key] = row
+    if not rows:
+        raise ValueError(f"{path} 没有可比较的场景")
+    return rows
+
+
+def metric(value):
+    if value == "-":
+        return None
+    try:
+        number = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError(f"无效指标 {value!r}") from exc
+    if not number.is_finite():
+        raise ValueError(f"非有限指标 {value!r}")
+    return number
+
+
+def worse(old, new, lower):
+    a, b = metric(old), metric(new)
+    if a is None:
+        return False
+    if b is None:
+        return True
+    return b > a if lower else b < a
+
+
+def regressions(before, after):
+    if before.keys() != after.keys():
+        raise ValueError(f"两边场景不一致，差 {len(before.keys() ^ after.keys())} 场")
+    for key, a in before.items():
+        b = after[key]
+        if any(a[c] != b[c] for c in IDENTITY):
+            raise ValueError(f"{key} 的场景参数不一致")
+        case = f"{a['name']} seed={a['seed']}"
+        # 长度必须一致。逐段对比，不能用另一段更快抵消本段变慢或未恢复。
+        for name in LOWER + HIGHER + ["sharp_ms"]:
+            lower = name not in HIGHER
+            if name in ("sharp_ms", "seg_mean_queue_ms", "seg_max_queue_ms"):
+                left, right = a[name].split(";"), b[name].split(";")
+                if len(left) != len(right):
+                    raise ValueError(f"{case} {name} 的阶段数不一致")
+                for i, (x, y) in enumerate(zip(left, right)):
+                    if worse(x, y, lower):
+                        yield f"{case} {name}[{i}] {x} → {y}"
+            elif worse(a[name], b[name], lower):
+                yield f"{case} {name} {a[name]} → {b[name]}"
+
+
+def check_strict(old_path, new_path):
+    try:
+        before, after = load_strict(old_path), load_strict(new_path)
+        failed = list(regressions(before, after))
+    except ValueError as exc:
+        sys.exit(str(exc))
+    if failed:
+        print(*failed, sep="\n", file=sys.stderr)
+        sys.exit(f"{len(failed)} 项退化，拒绝通过")
+    print(f"{len(before)} 场逐项零退化")
 
 
 def num(row, col):
@@ -87,6 +176,8 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if len(args) != 2:
         sys.exit(__doc__)
+    if "--strict" in sys.argv:
+        return check_strict(*args)
     before, after = load(args[0]), load(args[1])
     keys = sorted(set(before) & set(after))
     missing = (set(before) ^ set(after))

@@ -248,6 +248,50 @@ enum Clock {
     Done,
 }
 
+/// 非零模型只有一个任务占有编码器；任务完成之前不发布网络发送状态。
+enum Encoding {
+    Inline,
+    Delayed {
+        encoder: Box<dyn VideoEncoder>,
+        clock: encode_time::Sampler,
+        pending: Option<Box<PendingEncode>>,
+        captures: BTreeMap<u32, Time>,
+    },
+}
+
+struct PendingEncode {
+    ready: Time,
+    job: peerdesk_core::media::FrameJob,
+    input: CapturedInput,
+    encoded: Option<peerdesk_core::video::EncodedFrame>,
+    refine: bool,
+    changed: bool,
+    timing: peerdesk_core::video::EncodeTiming,
+}
+
+impl Encoding {
+    fn busy(&self) -> bool {
+        match self {
+            Self::Inline => false,
+            Self::Delayed { pending, .. } => pending.is_some(),
+        }
+    }
+
+    fn ready(&self) -> Option<Time> {
+        match self {
+            Self::Inline => None,
+            Self::Delayed { pending, .. } => pending.as_ref().map(|p| p.ready),
+        }
+    }
+
+    fn take_ready(&mut self, now: Time) -> Option<PendingEncode> {
+        match self {
+            Self::Inline => None,
+            Self::Delayed { pending, .. } => pending.take_if(|p| p.ready <= now).map(|p| *p),
+        }
+    }
+}
+
 /// 一对端点的全部状态。字段和拆分之前的单个会话的局部变量一一对应。
 struct Pair<'a> {
     s: &'a Scenario,
@@ -258,6 +302,8 @@ struct Pair<'a> {
     extra: u64,
     interval: u64,
     profile: Stopwatch,
+    decode_summary: decode_time::DecodeSummary,
+    decoding: Option<decode_clock::Decoder>,
     stage: Box<dyn Stage>,
     tx: MediaSender,
     rx: MediaReceiver,
@@ -265,8 +311,11 @@ struct Pair<'a> {
     route_changes: Vec<u64>,
     seg_queue: Vec<(u128, u64)>,
     captured: Vec<Time>,
-    /// 屏幕上现在的画面最近一次量到的 PSNR 和它开始显示的时刻（逐帧清晰度，跨阶段延续）。
+    /// 最近一个百分位样本；只给抽样分布和无新帧阶段的历史回填。
     shown_last: Option<f64>,
+    /// 最近实际显示且可测的画质；不受百分位抽样控制，只给时间积分。
+    displayed_psnr: Option<f64>,
+    /// 时间积分已经结算到的时刻，跨阶段延续。
     shown_since: Time,
     results: Vec<PhaseResult>,
     seq: u32,
@@ -278,6 +327,7 @@ struct Pair<'a> {
     gate: (u32, u32, u32),
     waiting_since: Option<Time>,
     first_picture: Option<u64>,
+    first_shown_psnr: Option<f64>,
     first: bool,
     pending: bool,
     overall_freezes: u32,
@@ -302,10 +352,7 @@ struct Pair<'a> {
     received_bytes: u64,
     first_received: Option<Time>,
     flow: flow::FlowLog,
-    /// 编码耗时（帧出发时刻）抽样器；模型按 0 算时为 `None`（见 [`crate::encode_time`]）。
-    encode_time: Option<encode_time::Sampler>,
-    /// 编好了、还在“编码中”的帧：（编完的本地时刻，分片），到时间才交给节奏器。
-    held: std::collections::VecDeque<(Time, Vec<peerdesk_core::media::Outgoing>)>,
+    encoding: Encoding,
     /// 每次画面变化到显示的等待（见 `Outcome::waits_us`）。
     waits_us: Vec<u64>,
 }
@@ -313,6 +360,11 @@ struct Pair<'a> {
 impl<'a> Pair<'a> {
     fn new(spec: &Spec<'a>, index: usize, record: bool) -> Result<Self, Error> {
         let s = spec.s;
+        if s.decode_time != decode_time::DecodeTime::Zero && s.codec != CodecKind::H264 {
+            return Err(Error::InvalidArgument(
+                "nonzero decode clock currently supports L1 H264 only",
+            ));
+        }
         if s.fps == 0 || s.phases.is_empty() {
             return Err(Error::InvalidArgument("帧率和阶段都不能为空"));
         }
@@ -371,10 +423,28 @@ impl<'a> Pair<'a> {
             policy: s.policy,
             ..SenderConfig::default()
         };
-        let mut tx = MediaSender::new(cfg, encoder);
-        let mut rx = match inline {
-            Some(decoder) => MediaReceiver::new(Time::ZERO, cfg.deadline_us, decoder),
-            None => MediaReceiver::detached(Time::ZERO, cfg.deadline_us),
+        let (mut tx, encoding) = match encode_time::Sampler::new(s.encode_time, s.seed, index) {
+            Some(clock) => (
+                MediaSender::detached(cfg, encoder.codec()),
+                Encoding::Delayed {
+                    encoder,
+                    clock,
+                    pending: None,
+                    captures: BTreeMap::new(),
+                },
+            ),
+            None => (MediaSender::new(cfg, encoder), Encoding::Inline),
+        };
+        let (mut rx, decoding) = match (inline, s.decode_time) {
+            (Some(decoder), decode_time::DecodeTime::Fixed { floor_us }) => (
+                MediaReceiver::detached(Time::ZERO, cfg.deadline_us),
+                Some(decode_clock::Decoder::new(decoder, floor_us)),
+            ),
+            (Some(decoder), decode_time::DecodeTime::Zero) => (
+                MediaReceiver::new(Time::ZERO, cfg.deadline_us, decoder),
+                None,
+            ),
+            (None, _) => (MediaReceiver::detached(Time::ZERO, cfg.deadline_us), None),
         };
         rx.set_keyframe_grace(s.codec.is_h264());
         rx.set_fec(s.fec);
@@ -398,18 +468,20 @@ impl<'a> Pair<'a> {
             extra: spec.extra,
             interval,
             profile,
+            decode_summary: decode_time::DecodeSummary::default(),
+            decoding,
             stage,
             tx,
             rx,
             wall,
             route_changes: Vec::new(),
-            encode_time: encode_time::Sampler::new(s.encode_time, s.seed, index),
-            held: std::collections::VecDeque::new(),
+            encoding,
             // 分段路径每段正向排队：（时间加权的和 微秒·微秒，最大 微秒），按帧末采样
             seg_queue: Vec::new(),
             // 每一帧的采集时间，按帧号。
             captured: vec![Time::ZERO],
             shown_last: None,
+            displayed_psnr: None,
             shown_since: Time::ZERO,
             results: Vec::new(),
             seq: 0,
@@ -424,6 +496,7 @@ impl<'a> Pair<'a> {
             waiting_since: None,
             // 会话开始到看到第一幅画面用了多久。
             first_picture: None,
+            first_shown_psnr: None,
             first: true,
             // 画面变了但还没编（在途数据满了）。
             pending: false,
@@ -485,7 +558,10 @@ impl<'a> Pair<'a> {
             Some(self.next_tick),
             self.pacer
                 .next_due(self.now, self.tx.pacing_bps(self.pacing)),
-            self.held.front().map(|(t, _)| *t),
+            self.encoding.ready(),
+            self.decoding
+                .as_ref()
+                .and_then(decode_clock::Decoder::ready),
         ]
         .into_iter()
         .flatten()
@@ -552,7 +628,7 @@ impl<'a> Pair<'a> {
         let now = self.now;
         self.clock = Clock::InFrame(now.plus(self.interval));
         // 上一帧的编码耗时超过一个帧间隔时，到这里才编完
-        self.release_encoded();
+        self.release_encoded()?;
         self.frames_left = self.frames_left.saturating_sub(1);
         // 被控端：这一帧。
         steps.apply_due(&mut net.inner, self.global(now));
@@ -587,44 +663,65 @@ impl<'a> Pair<'a> {
         let wanted = self.pending || self.tx.wants_frame();
         let pacer_busy = self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us);
         // 和产品一样：上一帧还在编码时这一帧不编（产品的 `encoding`，不问 frame_gate）
-        if self.held.is_empty() && self.tx.frame_gate(now, wanted, pacer_busy) {
+        if !self.encoding.busy() && self.tx.frame_gate(now, wanted, pacer_busy) {
             let rtt = net
                 .inner
                 .nominal_rtt_us()
                 .saturating_add(self.extra.saturating_mul(2));
-            let before = self.tx.stats();
-            let changed = std::mem::take(&mut self.pending);
-            let encoding = self.profile.start();
-            let out = self.stage.encode(&mut self.tx, now, changed, rtt)?;
-            self.counter.after(self.tx.rate_bps(), self.tx.fps());
-            self.profile.stop(Part::Encode, encoding);
-            if let Some(j) = self.journal.as_mut() {
-                j.frame(now, &self.tx, before, changed);
-            }
-            let before = before.frames;
-            if self.tx.stats().frames != before {
-                self.captured.push(now);
-                let id = u32::try_from(self.captured.len().saturating_sub(1)).unwrap_or(u32::MAX);
-                self.stage.remember_source(id);
-                if self.trace_events {
-                    let bytes: usize = out.iter().map(|o| o.body.len()).sum();
-                    if bytes > 4_000 {
-                        self.trace.push(format!(
-                            "[{:>6} ms] 大帧 {bytes} B（关键帧累计 {}），码率 {} kbps",
-                            now.micros() / 1000,
-                            self.tx.stats().keyframes,
-                            self.tx.rate_bps() / 1000
-                        ));
+            if let Encoding::Delayed {
+                encoder,
+                clock,
+                pending,
+                ..
+            } = &mut self.encoding
+            {
+                let job = self.tx.start_frame(now, rtt);
+                let changed = std::mem::take(&mut self.pending);
+                let input = self.stage.capture_input()?;
+                let encoding = self.profile.start();
+                let (encoded, refine) = input.encode(encoder.as_mut(), &job, changed)?;
+                // 使用当前任务自己的元数据，不读取后续任务或编码器后端报告的值。
+                let timing = encoder.timing();
+                self.profile.stop(Part::Encode, encoding);
+                // 无输出也占用同一次模型耗时，和旧 held 空分片任务的语义一致。
+                *pending = Some(Box::new(PendingEncode {
+                    ready: now.plus(clock.next_us()),
+                    job,
+                    input,
+                    encoded,
+                    refine,
+                    changed,
+                    timing,
+                }));
+            } else {
+                let before = self.tx.stats();
+                let changed = std::mem::take(&mut self.pending);
+                let encoding = self.profile.start();
+                let out = self.stage.encode(&mut self.tx, now, changed, rtt)?;
+                self.counter.after(self.tx.rate_bps(), self.tx.fps());
+                self.profile.stop(Part::Encode, encoding);
+                if let Some(j) = self.journal.as_mut() {
+                    j.frame(now, &self.tx, before, changed);
+                }
+                let before = before.frames;
+                if self.tx.stats().frames != before {
+                    self.captured.push(now);
+                    let id =
+                        u32::try_from(self.captured.len().saturating_sub(1)).unwrap_or(u32::MAX);
+                    self.stage.remember_source(id);
+                    if self.trace_events {
+                        let bytes: usize = out.iter().map(|o| o.body.len()).sum();
+                        if bytes > 4_000 {
+                            self.trace.push(format!(
+                                "[{:>6} ms] 大帧 {bytes} B（关键帧累计 {}），码率 {} kbps",
+                                now.micros() / 1000,
+                                self.tx.stats().keyframes,
+                                self.tx.rate_bps() / 1000
+                            ));
+                        }
                     }
                 }
-            }
-            // 和产品一样经发送节奏控制发出（见 peerdesk_core::pacer）；有编码耗时模型时编完才交给节奏器
-            match self.encode_time.as_mut() {
-                Some(clock) => {
-                    let done = now.plus(clock.next_us());
-                    self.held.push_back((done, out));
-                }
-                None => self.pacer.push(out),
+                self.pacer.push(out);
             }
             self.send(net)?;
         }
@@ -669,13 +766,51 @@ impl<'a> Pair<'a> {
         route_changed(&mut self.tx, &mut self.rx, at);
     }
 
-    /// 编完了的帧交给节奏器（按编完的先后）。
-    fn release_encoded(&mut self) {
-        while self.held.front().is_some_and(|(t, _)| *t <= self.now) {
-            if let Some((_, out)) = self.held.pop_front() {
-                self.pacer.push(out);
+    /// 到模型完成时刻才登记关键帧、在途字节、ACK 计时和下一次静止探测。
+    fn release_encoded(&mut self) -> Result<bool, Error> {
+        let Some(pending) = self.encoding.take_ready(self.now) else {
+            return Ok(false);
+        };
+        // 使用任务预定服务时间，不计入晚唤醒额外造成的调度延迟。
+        // 压力模型的服务时间是假设，不代表硬件 CPU 实测。
+        let service_us = pending.ready.since(pending.job.started);
+        self.tx
+            .set_encode_time(pending.timing.busy_us(service_us), pending.timing.hardware);
+        let before = self.tx.stats();
+        let out = self
+            .tx
+            .finish_frame(self.now, &pending.job, pending.encoded, pending.refine)?;
+        self.counter.after(self.tx.rate_bps(), self.tx.fps());
+        if let Some(j) = self.journal.as_mut() {
+            j.completed(
+                self.now,
+                pending.job.started,
+                pending.job.frame_id,
+                &self.tx,
+                before,
+                pending.changed,
+            );
+        }
+        if self.tx.stats().frames != before.frames {
+            if let Encoding::Delayed { captures, .. } = &mut self.encoding {
+                captures.insert(pending.job.frame_id, pending.job.started);
+            }
+            self.stage
+                .remember_input(pending.job.frame_id, pending.input)?;
+            if self.trace_events {
+                let bytes: usize = out.iter().map(|o| o.body.len()).sum();
+                if bytes > 4_000 {
+                    self.trace.push(format!(
+                        "[{:>6} ms] 大帧 {bytes} B（关键帧累计 {}），码率 {} kbps",
+                        self.now.micros() / 1000,
+                        self.tx.stats().keyframes,
+                        self.tx.rate_bps() / 1000,
+                    ));
+                }
             }
         }
+        self.pacer.push(out);
+        Ok(true)
     }
 
     /// 醒来：网络控制器的定时任务、发出、该发反馈就发。
@@ -683,7 +818,8 @@ impl<'a> Pair<'a> {
         if !self.active() {
             return Ok(());
         }
-        self.release_encoded();
+        self.release_encoded()?;
+        self.release_decoded()?;
         let now = self.now;
         let controlling = self.profile.start();
         if self.next_tick <= now {
@@ -823,7 +959,18 @@ impl<'a> Pair<'a> {
         self.flow.received(now, size, now.since(header.send_time));
         let receiving = self.profile.start();
         let before = self.rx.stats();
-        let got = self.stage.receive(&mut self.rx, now, header, body);
+        let got = if let Some(decoding) = self.decoding.as_mut() {
+            // 保持产品语义：现在完成组帧并记录 ACK，CPU 队列稍后才完成。
+            if let Ok(jobs) =
+                self.rx
+                    .on_datagram_deferred(now, header.send_time, header.seq, header.flags, body)
+            {
+                decoding.enqueue(now, jobs);
+            }
+            None
+        } else {
+            self.stage.receive(&mut self.rx, now, header, body)
+        };
         // 这个包让几帧收齐了：每帧到齐要多久（收齐的帧数和用时之和的增量；一次收齐几帧时取平均）
         let after = self.rx.stats();
         let frames = after.assembled.saturating_sub(before.assembled);
@@ -841,14 +988,72 @@ impl<'a> Pair<'a> {
             },
             receiving,
         );
+        self.start_decode();
         let Some(frame_id) = got else {
             return Ok(());
         };
-        let at = self
-            .captured
-            .get(usize::try_from(frame_id).unwrap_or(usize::MAX))
-            .copied()
-            .unwrap_or(now);
+        self.note_display(frame_id)
+    }
+
+    fn start_decode(&mut self) {
+        if self.decoding.is_none() {
+            return;
+        }
+        let profiling = self.profile.start();
+        if let Some(record) = self.decoding.as_mut().and_then(|d| d.start(self.now)) {
+            self.decode_summary.records.push(record);
+        }
+        // 仅记录墙钟诊断数据，不额外计入逻辑 CPU 负载。
+        self.profile.stop(Part::Decode, profiling);
+    }
+
+    fn release_decoded(&mut self) -> Result<(), Error> {
+        let completion = self.decoding.as_mut().and_then(|d| d.complete(self.now));
+        if let Some((frame_id, result)) = completion {
+            if let Some(record) = self
+                .decode_summary
+                .records
+                .iter_mut()
+                .find(|r| r.frame_id == frame_id)
+            {
+                record.completed = true;
+            }
+            match result {
+                Ok(Some(picture)) => {
+                    self.rx.decode_succeeded();
+                    self.stage.present_decoded(frame_id, picture)?;
+                    self.note_display(frame_id)?;
+                    if let Some(record) = self
+                        .decode_summary
+                        .records
+                        .iter_mut()
+                        .find(|r| r.frame_id == frame_id)
+                    {
+                        record.shown = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => self.rx.decode_failed(),
+            }
+            // 当前任务的逻辑服务时间结束后，才开始下一个真实解码任务。
+            self.start_decode();
+        }
+        Ok(())
+    }
+
+    fn note_display(&mut self, frame_id: u32) -> Result<(), Error> {
+        let now = self.now;
+        let at = match &self.encoding {
+            Encoding::Inline => self
+                .captured
+                .get(usize::try_from(frame_id).unwrap_or(usize::MAX))
+                .copied()
+                .unwrap_or(now),
+            Encoding::Delayed { captures, .. } => captures
+                .get(&frame_id)
+                .copied()
+                .ok_or(Error::Inconsistent("显示的非零耗时帧没有采集时刻"))?,
+        };
         let Some(acc) = self.acc.as_mut() else {
             return Ok(());
         };
@@ -886,11 +1091,13 @@ impl<'a> Pair<'a> {
         if acc.sharp_at.is_none() && self.stage.sharp() {
             acc.sharp_at = Some(now);
         }
-        // 逐帧清晰度：上一幅画面一直显示到现在，先按它的 PSNR 结算发糊的时间；再隔一帧量一次新画面
-        acc.close_interval(self.shown_last, self.shown_since, now);
-        if (acc.shown - 1) % SHOWN_SAMPLE_EVERY == 0 {
-            let p = self.stage.shown_psnr(frame_id);
-            if p.is_finite() {
+        // 时间积分跟随每次实际显示；百分位独立抽样，不能把未抽中的画面继续当作旧图。
+        acc.close_interval(self.displayed_psnr, self.shown_since, now);
+        let p = self.stage.shown_psnr(frame_id);
+        self.first_shown_psnr.get_or_insert(p);
+        if p.is_finite() {
+            self.displayed_psnr = Some(p);
+            if (acc.shown - 1) % SHOWN_SAMPLE_EVERY == 0 {
                 acc.shown_psnr.push(p);
                 self.shown_last = Some(p);
             }
@@ -906,6 +1113,10 @@ impl<'a> Pair<'a> {
         net: &mut Shared<N>,
         steps: &mut Steps<N::Step>,
     ) -> Result<(), Error> {
+        if self.release_encoded()? {
+            self.send(net)?;
+        }
+        self.release_decoded()?;
         match self.clock {
             Clock::Before(_) => {
                 self.clock = Clock::InFrame(Time::ZERO);
@@ -977,10 +1188,10 @@ impl<'a> Pair<'a> {
             }
         }
         // 最后一幅画面显示到阶段末的时间；下一阶段从这里接着算
-        acc.close_interval(self.shown_last, self.shown_since, now);
+        acc.close_interval(self.displayed_psnr, self.shown_since, now);
         self.shown_since = now;
-        // 整个阶段没有新画面（例如滚动结束时已经清晰，静止阶段不用再发）：屏幕上一直是上一阶段留下的那幅，
-        // 这一阶段显示的清晰度就是它的。和发糊时间同一个口径（`close_interval` 也接着上一幅算）。
+        // 没有新的百分位样本时，保留沿用上一阶段最后一个样本的历史定义。
+        // 时间积分独立接着实际显示画质，不能拿抽样分布的回填来更新它。
         if acc.shown_psnr.is_empty() {
             acc.shown_psnr.extend(self.shown_last);
         }
@@ -1007,7 +1218,7 @@ impl<'a> Pair<'a> {
                 .map(|t| ms(t.since(acc.start))),
             shown_psnr_p10: acc.psnr_percentile(10),
             shown_psnr_p50: acc.psnr_percentile(50),
-            blurry_ms: if acc.shown_psnr.is_empty() && self.shown_last.is_none() {
+            blurry_ms: if self.displayed_psnr.is_none() {
                 f64::NAN
             } else {
                 ms(acc.blurry_us)
@@ -1025,7 +1236,11 @@ impl<'a> Pair<'a> {
         let sent_bytes = results.iter().map(|p| p.bytes).sum();
         self.drain_journal(true);
         let recorded = self.journal.take().map(|j| j.finish(now, tx_stats));
+        if let Some(decoding) = &self.decoding {
+            self.decode_summary.unfinished = decoding.unfinished();
+        }
         let outcome = Outcome {
+            decode: std::mem::take(&mut self.decode_summary),
             name: s.name.clone(),
             codec: s.codec,
             phases: results,
@@ -1037,6 +1252,7 @@ impl<'a> Pair<'a> {
             net: net.stats(),
             max_wait_ms: ms(self.overall_wait),
             first_picture_ms: self.first_picture.map(ms),
+            first_shown_psnr: self.first_shown_psnr,
             freezes: self.overall_freezes,
             retransmitted: tx_stats.retransmitted,
             states: self.states,
@@ -1221,6 +1437,317 @@ mod tests {
             delay: Delay::Fixed(delay_us),
             ..DirConfig::default()
         }
+    }
+
+    /// 编码完成之前，发送端还没有一帧可等待 ACK；模拟会话应和产品 detached 路径一致。
+    #[test]
+    fn modeled_encoding_does_not_publish_sender_state_before_ready() {
+        let mut s = Scenario::fixed(
+            "completion-state",
+            vec![Phase {
+                action: Action::Idle,
+                frames: 30,
+            }],
+        );
+        s.width = 1440;
+        s.height = 900;
+        s.encode_time = encode_time::EncodeTime::Openh264Office { median_us: 150_000 };
+        let ready = encode_time::Sampler::new(s.encode_time, s.seed, 0)
+            .unwrap()
+            .next_us();
+        let spec = Spec {
+            s: &s,
+            start: Time::ZERO,
+            reverse: false,
+            extra: 0,
+        };
+        let mut p = Pair::new(&spec, 0, false).unwrap();
+        let mut net = Shared::new(Net::new(s.seed), vec![0]);
+        let mut steps = Steps::new(vec![(
+            0,
+            Link {
+                rate_bps: Some(20_000_000),
+                delay_us: 90_000,
+                jitter_us: 3_000,
+                ..Link::lan()
+            },
+        )]);
+        p.on_boundary(&mut net, &mut steps).unwrap();
+        for at in [0, ready - 1] {
+            p.arrive_at(Time(at));
+            p.wake(&mut net).unwrap();
+            assert_eq!(
+                p.tx.stats().frames,
+                0,
+                "{at}us：任务尚未完成，不能登记已完成帧"
+            );
+            assert_eq!(
+                p.tx.stats().keyframes,
+                0,
+                "{at}us：不能提前开始首关键帧 ACK 计时"
+            );
+            assert!(
+                !p.tx.key_pending(),
+                "{at}us：在编码中，不是在等待关键帧 ACK"
+            );
+            assert_eq!(
+                p.tx.in_flight(),
+                0,
+                "{at}us：未完成的任务不能占网络在途字节"
+            );
+            assert_eq!(net.stats().sent, 0);
+        }
+        p.arrive_at(Time(ready));
+        p.wake(&mut net).unwrap();
+        assert_eq!(p.tx.stats().frames, 1);
+        assert_eq!(p.tx.stats().keyframes, 1);
+        assert!(p.tx.key_pending() && p.tx.in_flight() > 0 && net.stats().sent > 0);
+    }
+
+    fn completion_scenario(name: &str, phases: Vec<Phase>, median_us: u32) -> Scenario {
+        let mut s = Scenario::fixed(name, phases);
+        s.width = 320;
+        s.height = 240;
+        s.encode_time = encode_time::EncodeTime::Openh264Office { median_us };
+        s.network = NetworkPlan::Layout1(vec![(
+            0,
+            Link {
+                rate_bps: Some(20_000_000),
+                ..Link::lan()
+            },
+        )]);
+        s
+    }
+
+    fn first_completion_us(s: &Scenario) -> u64 {
+        encode_time::Sampler::new(s.encode_time, s.seed, 0)
+            .unwrap()
+            .next_us()
+    }
+
+    /// 已有参考的真实 TileEncoder 对同一幅图正常返回 None；仍独占 worker 到模型完成。
+    #[test]
+    fn no_output_task_keeps_the_worker_until_ready_without_sending() {
+        let mut s = completion_scenario(
+            "no-output-completion",
+            vec![
+                Phase {
+                    action: Action::Idle,
+                    frames: 1,
+                },
+                Phase {
+                    action: Action::Switching,
+                    frames: 30,
+                },
+            ],
+            150_000,
+        );
+        s.codec = CodecKind::Tile;
+        let spec = Spec {
+            s: &s,
+            start: Time::ZERO,
+            reverse: false,
+            extra: 0,
+        };
+        let mut p = Pair::new(&spec, 0, true).unwrap();
+        let source = p.stage.snapshot().1 .0;
+        let mut tile = TileEncoder::new();
+        assert!(tile
+            .encode(1, &source, true, usize::MAX / 2)
+            .unwrap()
+            .is_some());
+        tile.on_feedback(1, 1);
+        // 相同像素 + 已确认参考，使这次编码自然没有新包；不是用空实现顶替编码器。
+        if let Encoding::Delayed { encoder, .. } = &mut p.encoding {
+            *encoder = Box::new(tile);
+        }
+        let mut net = Shared::new(Net::new(s.seed), vec![0]);
+        let mut steps = Steps::new(vec![(
+            0,
+            Link {
+                rate_bps: Some(20_000_000),
+                ..Link::lan()
+            },
+        )]);
+        p.on_boundary(&mut net, &mut steps).unwrap();
+        let ready = first_completion_us(&s);
+        let boundary = 1_000_000 / u64::from(s.fps);
+        // 正常阶段边界带来新源；不能把仍在进行的 None 任务替换成这个变化任务。
+        net.advance_to(Time(boundary));
+        p.arrive_at(Time(boundary));
+        p.on_boundary(&mut net, &mut steps).unwrap();
+        assert_ne!(p.stage.snapshot().1 .0, source, "切窗必须真实改变像素");
+        for at in [boundary, ready - 1] {
+            net.advance_to(Time(at));
+            p.arrive_at(Time(at));
+            p.wake(&mut net).unwrap();
+            assert_eq!(p.tx.stats().frames, 0);
+            assert_eq!(p.tx.in_flight(), 0);
+            assert_eq!(net.stats().sent, 0);
+        }
+        net.advance_to(Time(ready));
+        p.arrive_at(Time(ready));
+        p.wake(&mut net).unwrap();
+        assert_eq!(p.tx.stats().frames, 0);
+        assert_eq!(p.tx.stats().keyframes, 0);
+        assert_eq!(p.tx.in_flight(), 0);
+        assert_eq!(net.stats().sent, 0, "None 完成也不能发送或启动 ACK 等待");
+        assert!(!p.tx.key_pending());
+        assert!(p.pending, "编码中的新变化要留给下一次任务");
+        let stats = p.tx.stats();
+        let bytes = p.journal.take().unwrap().finish(Time(ready), stats);
+        let r = record::Recording::parse(&bytes).unwrap();
+        let completed: Vec<_> = r.frames().collect();
+        assert_eq!(
+            completed.len(),
+            1,
+            "不能在 None 完成前另起任务，也不能遗漏 None 任务"
+        );
+        assert_eq!(completed[0].0, ready);
+        assert_eq!(completed[0].1.captured_ago_us, Some(ready));
+        assert_eq!(completed[0].1.outcome, record::FrameOutcome::NoFrameUnknown);
+    }
+
+    /// 真 H.264 在旧图编码中切窗；逐帧质量对旧源，阶段末质量对新源，不能混淆。
+    #[test]
+    fn a_frame_completed_after_a_source_change_keeps_its_capture_reference() {
+        let s = completion_scenario(
+            "capture-before-switch",
+            vec![
+                Phase {
+                    action: Action::Idle,
+                    frames: 1,
+                },
+                Phase {
+                    action: Action::Switching,
+                    frames: 3,
+                },
+            ],
+            150_000,
+        );
+        let (o, bytes) = run_recorded(&s).unwrap();
+        assert_eq!(o.bad, 0);
+        assert_eq!(
+            o.frames, 1,
+            "本用例在第二个任务完成前结束，只展示跨阶段的首任务"
+        );
+        assert_eq!(o.phases[0].frames_shown, 0);
+        assert_eq!(o.phases[0].bytes, 0, "编码未完成的第一阶段没有画面发送");
+        let after = &o.phases[1];
+        assert!(after.bytes > 0 && after.frames_shown == 1);
+        let original = RealisticDesktop::new(s.width, s.height, s.seed).unwrap();
+        let (current, shown) = &after.snapshot;
+        assert_ne!(original.screen(), current, "切窗必须真实改变源");
+        let captured_psnr = luma_psnr(shown, original.screen());
+        let current_psnr = luma_psnr(shown, current);
+        assert!(captured_psnr.is_finite() && current_psnr.is_finite());
+        assert!(
+            (captured_psnr - current_psnr).abs() > 0.1,
+            "旧/新参照必须能被质量量尺区分"
+        );
+        assert!(
+            (after.shown_psnr_p50 - captured_psnr).abs() < 1e-9,
+            "完成时重新取源会把旧图错误地按切窗后的像素计分"
+        );
+        assert!((after.end_psnr - current_psnr).abs() < 1e-9);
+        let r = record::Recording::parse(&bytes).unwrap();
+        let (completed_at, f) = r.frames().find(|(_, f)| f.sent_bytes().is_some()).unwrap();
+        assert_eq!(completed_at, first_completion_us(&s));
+        assert_eq!(
+            f.captured_ago_us,
+            Some(completed_at),
+            "跨阶段仍保留 0us 的采集起点"
+        );
+        assert!(o
+            .first_picture_ms
+            .is_some_and(|ms| ms >= completed_at as f64 / 1000.0));
+    }
+
+    /// ready 与阶段边界相同：完成、发送记在关闭的阶段，不能等到下一阶段才公布。
+    #[test]
+    fn completion_exactly_on_a_phase_boundary_belongs_to_the_closing_phase() {
+        let mut s = completion_scenario(
+            "completion-on-boundary",
+            vec![
+                Phase {
+                    action: Action::Idle,
+                    frames: 1,
+                },
+                Phase {
+                    action: Action::Idle,
+                    frames: 5,
+                },
+            ],
+            44_385,
+        );
+        s.codec = CodecKind::Tile;
+        let boundary = 1_000_000 / u64::from(s.fps);
+        assert_eq!(
+            first_completion_us(&s),
+            boundary,
+            "固定首任务恰好在边界完成"
+        );
+        let (o, bytes) = run_recorded(&s).unwrap();
+        assert!(o.frames > 0 && o.phases[0].bytes > 0);
+        assert!(o.first_picture_ms.is_some());
+        let r = record::Recording::parse(&bytes).unwrap();
+        let (at, f) = r.frames().find(|(_, f)| f.sent_bytes().is_some()).unwrap();
+        assert_eq!(at, boundary);
+        assert_eq!(f.captured_ago_us, Some(boundary));
+    }
+
+    /// 结束会话不加速尚未完成的工作，也不把未完成任务算作已发首图。
+    #[test]
+    fn terminal_boundary_does_not_force_an_unfinished_task_to_complete() {
+        let s = completion_scenario(
+            "terminal-pending",
+            vec![Phase {
+                action: Action::Idle,
+                frames: 1,
+            }],
+            150_000,
+        );
+        let end = 1_000_000 / u64::from(s.fps);
+        assert!(first_completion_us(&s) > end);
+        let (o, bytes) = run_recorded(&s).unwrap();
+        assert_eq!(
+            (o.frames, o.keyframes, o.sent_bytes, o.received_bytes),
+            (0, 0, 0, 0)
+        );
+        assert!(o.first_picture_ms.is_none());
+        assert!(o.first_shown_psnr.is_none());
+        let r = record::Recording::parse(&bytes).unwrap();
+        assert_eq!(r.frames().count(), 0);
+        assert_eq!(
+            r.end().unwrap().duration_us,
+            end,
+            "不能为了完成任务延长会话"
+        );
+    }
+
+    #[test]
+    fn terminal_boundary_includes_a_task_that_is_ready_exactly_then() {
+        let s = completion_scenario(
+            "terminal-ready",
+            vec![Phase {
+                action: Action::Idle,
+                frames: 1,
+            }],
+            44_385,
+        );
+        let end = 1_000_000 / u64::from(s.fps);
+        assert_eq!(first_completion_us(&s), end);
+        let (o, bytes) = run_recorded(&s).unwrap();
+        assert_eq!((o.frames, o.keyframes), (1, 1));
+        assert!(o.sent_bytes > 0);
+        let r = record::Recording::parse(&bytes).unwrap();
+        assert_eq!(
+            r.frames()
+                .filter(|(at, f)| *at == end && f.sent_bytes().is_some())
+                .count(),
+            1
+        );
+        assert_eq!(r.end().unwrap().duration_us, end);
     }
 
     /// 额外延迟只加在那一对的包上，两个方向都加；额外延迟为 0 的那一对和里面的网络一样。
@@ -1429,4 +1956,165 @@ mod tests {
         bad.phases.clear();
         assert!(run(&bad).is_err());
     }
+    /// Feed genuine lossless Tile pixels through the normal Pair delivery/PixelStage path.
+    /// Only event timing is prescribed: this observer test models neither a network nor CPU.
+    fn two_picture_display_results(clear_first: bool, cross_phase: bool) -> Vec<PhaseResult> {
+        let phase = Phase {
+            action: Action::Idle,
+            frames: 30,
+        };
+        let mut scenario = Scenario::fixed(
+            "display-interval-integration",
+            if cross_phase {
+                vec![phase, phase]
+            } else {
+                vec![phase]
+            },
+        );
+        scenario.codec = CodecKind::Tile;
+        scenario.width = 320;
+        scenario.height = 240;
+        let spec = Spec {
+            s: &scenario,
+            start: Time::ZERO,
+            reverse: false,
+            extra: 0,
+        };
+        let mut pair = Pair::new(&spec, 0, false).unwrap();
+        pair.clock = Clock::InFrame(Time(1_000_000));
+        pair.begin_phase();
+        let CapturedInput::Pixels(source) = pair.stage.capture_input().unwrap() else {
+            panic!("this test requires real pixel references");
+        };
+        let blurred = Screen::new(scenario.width, scenario.height, 0x00_80_80_80);
+        assert!(
+            luma_psnr(&blurred, &source) < BLURRY_DB,
+            "the first fixture must actually differ in luma"
+        );
+        assert!(luma_psnr(&source, &source) >= BLURRY_DB);
+        let mut net = Shared::new(Net::new(scenario.seed), vec![0]);
+        let mut seq = 0;
+        for (index, at) in [100_000u64, 200_000].into_iter().enumerate() {
+            let frame_id = u32::try_from(index + 1).unwrap();
+            let clear = (index == 0) == clear_first;
+            let picture = if clear { source.as_ref() } else { &blurred };
+            // A new independent encoder produces a real Key for either displayed picture.
+            let mut encoder = TileEncoder::new();
+            let encoded = encoder
+                .encode(frame_id, picture, true, usize::MAX)
+                .unwrap()
+                .unwrap();
+            assert!(encoded.key);
+            pair.stage
+                .remember_input(frame_id, CapturedInput::Pixels(Arc::clone(&source)))
+                .unwrap();
+            pair.captured.push(Time(at - 10_000));
+            pair.now = Time(at);
+            for packet in
+                peerdesk_core::transport::fragment(frame_id, frame_id, &encoded.payload, 1100)
+                    .unwrap()
+            {
+                let mut body = peerdesk_core::wire::Writer::new();
+                packet.header.encode(&mut body);
+                body.bytes(&packet.data);
+                let body = body.into_vec();
+                let header = Header {
+                    channel: Channel::Video,
+                    flags: 0,
+                    conn_id: 0,
+                    seq,
+                    send_time: Time(at - 10_000),
+                };
+                let viewer = pair.viewer;
+                pair.deliver(
+                    &mut net,
+                    viewer,
+                    body.len() + peerdesk_core::proto::HEADER_LEN,
+                    &header,
+                    &body,
+                )
+                .unwrap();
+                seq += 1;
+            }
+            assert_eq!(pair.rx.stats().decoded, frame_id);
+            assert_eq!(pair.acc.as_ref().unwrap().shown, frame_id);
+            let (actual_psnr, _) = pair.stage.snapshot();
+            assert_eq!(
+                actual_psnr >= BLURRY_DB,
+                clear,
+                "the requested quality must really be displayed"
+            );
+        }
+        pair.now = Time(if cross_phase { 500_000 } else { 1_000_000 });
+        pair.end_phase();
+        let first_picture = if clear_first {
+            source.as_ref()
+        } else {
+            &blurred
+        };
+        let first_psnr = luma_psnr(first_picture, &source);
+        assert_eq!(pair.first_shown_psnr, Some(first_psnr));
+        assert_eq!(pair.results[0].shown_psnr_p10, first_psnr);
+        assert_eq!(pair.results[0].shown_psnr_p50, first_psnr);
+        if cross_phase {
+            pair.phase += 1;
+            pair.begin_phase();
+            pair.now = Time(1_000_000);
+            pair.end_phase();
+        }
+        std::mem::take(&mut pair.results)
+    }
+
+    #[test]
+    fn blurry_time_stops_at_an_unsampled_clear_presentation() {
+        let results = two_picture_display_results(false, false);
+        assert_eq!(results[0].frames_shown, 2);
+        assert_eq!(
+            results[0].blurry_ms, 100.0,
+            "100–200ms is blurry; the second actual picture clears it without a third frame"
+        );
+    }
+
+    #[test]
+    fn blurry_time_starts_at_an_unsampled_blurry_presentation() {
+        let results = two_picture_display_results(true, false);
+        assert_eq!(
+            results[0].blurry_ms, 800.0,
+            "200–1000ms is blurry even when the second frame is not a percentile sample"
+        );
+    }
+
+    #[test]
+    fn blurry_time_carries_the_last_actual_clear_picture_across_phases() {
+        let results = two_picture_display_results(false, true);
+        assert_eq!(results[0].frames_shown, 2);
+        assert_eq!(results[1].frames_shown, 0);
+        assert_eq!(
+            results[1].shown_psnr_p10, results[0].shown_psnr_p10,
+            "no-frame percentile fallback keeps the original sampled quality"
+        );
+        assert_eq!(results[1].shown_psnr_p50, results[0].shown_psnr_p50);
+        assert_eq!(
+            results[1].blurry_ms, 0.0,
+            "a no-frame phase inherits the actual clear display, not an older sampled blur"
+        );
+    }
+
+    #[test]
+    fn blurry_time_carries_unsampled_blur_into_a_no_frame_phase() {
+        let results = two_picture_display_results(true, true);
+        assert_eq!(results[1].frames_shown, 0);
+        assert_eq!(
+            results[1].shown_psnr_p10, results[0].shown_psnr_p10,
+            "no-frame percentile fallback keeps the original sampled quality"
+        );
+        assert_eq!(results[1].shown_psnr_p50, results[0].shown_psnr_p50);
+        assert_eq!(
+            results[1].blurry_ms, 500.0,
+            "the actual blurry picture remains on screen throughout phase two"
+        );
+    }
+    mod decode_clock_tests;
+
+    mod encode_governor_tests;
 }

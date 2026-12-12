@@ -285,7 +285,7 @@ pub struct Summary {
     pub no_picture: usize,
     /// 每次等待（微秒，从画面变了到包含这次变化的画面显示出来），不含第一幅画面。
     pub waits_us: Vec<u64>,
-    /// 第一幅画面的等待（会话开始，不算卡顿）。
+    /// 最早一次采集任务到第一幅画面显示的等待（会话开始，不算卡顿）。
     pub first_picture_us: Option<u64>,
     /// 等待超过 [`FREEZE_US`] 的次数。
     pub over_freeze: usize,
@@ -299,7 +299,8 @@ pub struct Summary {
 
 /// 汇总。等待的算法和仿真一样：画面变了（被控端的编码任务类别是“内容变化”，不管最后有没有出帧）开始等待，
 /// 等到一个**采集时间不早于这次变化**的帧显示出来才结束；等待中的再次变化不重新计时；
-/// 关键帧和补清晰帧不开始等待，但显示出来时可以结束等待。第一次等待算“第一幅画面”，不进等待列表。
+/// 起步从最早一次采集任务开始等待，第一幅实际显示的画面结束起步等待（即使它是关键帧、没有后续内容变化）。
+/// 之后关键帧和补清晰帧不开始等待，但显示出来时可以结束等待。起步等待不进卡顿列表。
 #[must_use]
 pub fn summarize(host: &Recording, ctrl: Option<&Recording>, rows: &[FrameRow]) -> Summary {
     enum Ev {
@@ -312,6 +313,18 @@ pub fn summarize(host: &Recording, ctrl: Option<&Recording>, rows: &[FrameRow]) 
             let captured = f.captured_ago_us.map_or(signed(at), |a| host_time(at, a));
             events.push((captured, 0, Ev::Change(captured)));
         }
+    }
+    // 第一幅通常是 Key，不是 Content；只等第一次 Content 会漏掉静态连接的整个起步过程，
+    // 还会把之后第一次操作的等待误写成首图耗时。起始帧丢了也继续从原采集时刻等。
+    if let Some(captured) = host
+        .frames()
+        .map(|(at, f)| {
+            f.captured_ago_us
+                .map_or(signed(at), |ago| host_time(at, ago))
+        })
+        .min()
+    {
+        events.push((captured, 0, Ev::Change(captured)));
     }
     let mut latency_us = Vec::new();
     for r in rows {
@@ -855,6 +868,66 @@ mod tests {
         let rows = join(&host, None, 0);
         let s = summarize(&host, None, &rows);
         assert_eq!((s.shown, s.never_shown, s.waits_us.len()), (None, None, 0));
+    }
+
+    #[test]
+    fn startup_counts_the_initial_keyframe_before_any_content_change() {
+        let mut host = empty(Role::Host);
+        let mut ctrl = empty(Role::Controller);
+        push(
+            &mut host,
+            100_000,
+            frame(1, FrameClass::Key, 100_000, 5_000, 40),
+        );
+        push(
+            &mut ctrl,
+            299_000,
+            view(1, ViewResult::Shown, 10_000, 1_000),
+        );
+        let rows = join(&host, Some(&ctrl), 0);
+        let summary = summarize(&host, Some(&ctrl), &rows);
+        assert_eq!(summary.first_picture_us, Some(300_000));
+        assert!(summary.waits_us.is_empty());
+
+        push(
+            &mut host,
+            510_000,
+            frame(2, FrameClass::Content, 10_000, 2_000, 30),
+        );
+        push(
+            &mut ctrl,
+            599_000,
+            view(2, ViewResult::Shown, 10_000, 1_000),
+        );
+        let rows = join(&host, Some(&ctrl), 0);
+        let summary = summarize(&host, Some(&ctrl), &rows);
+        assert_eq!(summary.first_picture_us, Some(300_000));
+        assert_eq!(summary.waits_us, vec![100_000]);
+    }
+
+    #[test]
+    fn startup_keeps_waiting_when_the_initial_keyframe_is_lost() {
+        let mut host = empty(Role::Host);
+        let mut ctrl = empty(Role::Controller);
+        push(
+            &mut host,
+            100_000,
+            frame(1, FrameClass::Key, 100_000, 5_000, 40),
+        );
+        push(
+            &mut host,
+            310_000,
+            frame(2, FrameClass::Key, 10_000, 5_000, 30),
+        );
+        push(
+            &mut ctrl,
+            599_000,
+            view(2, ViewResult::Shown, 10_000, 1_000),
+        );
+        let rows = join(&host, Some(&ctrl), 0);
+        let summary = summarize(&host, Some(&ctrl), &rows);
+        assert_eq!(summary.first_picture_us, Some(600_000));
+        assert!(summary.waits_us.is_empty());
     }
 
     #[test]

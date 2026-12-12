@@ -77,6 +77,11 @@ pub(crate) trait Grabber {
         Ok(())
     }
 
+    /// 升分辨率时桌面仍静止。用保存的原始桌面准备一次 grab，不能放大旧的小图。
+    fn refresh_static(&mut self) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+
     /// 原始画面尺寸（像素，例如 Retina 屏 2880×1800）；不知道时为 `None`。
     fn native_size(&self) -> Option<(u16, u16)> {
         None
@@ -289,6 +294,28 @@ fn retry_delay(failures: u32) -> Duration {
     RETRY_MIN.saturating_mul(1 << shift).min(RETRY_MAX)
 }
 
+/// 升档时优先取新桌面。系统只在重画时才出帧，静止时改用缓存的原图。
+/// 只在目标尺寸改变时调用一次，普通轮询和 CPU 采集不额外出帧。
+fn wait_for_frame(
+    g: &mut dyn Grabber,
+    shared: &Shared,
+    target: Option<(u16, u16)>,
+) -> Result<bool, PlatformError> {
+    if let Some(size) = target {
+        g.set_target(size)?;
+        let upgrade = matches!(shared.lock().latest.as_ref(), Some(Frame::Gpu(f))
+            if size.0 > f.size().0 || size.1 > f.size().1);
+        if upgrade {
+            return if g.wait(Duration::ZERO)? {
+                Ok(true)
+            } else {
+                g.refresh_static()
+            };
+        }
+    }
+    g.wait(POLL)
+}
+
 /// 采集线程的主循环。
 fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
     let mut grabber: Option<Box<dyn Grabber>> = None;
@@ -323,12 +350,9 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
         }
         // 会话要的采集尺寸变了：先交给系统（失败按读取出错处理：重新打开、之后再交）
         let wanted = shared.lock().target;
-        let retarget = match wanted.filter(|_| wanted != applied) {
-            Some(size) => g.set_target(size),
-            None => Ok(()),
-        };
+        let retarget = wanted.filter(|_| wanted != applied);
         applied = wanted;
-        let result = retarget.and_then(|()| g.wait(POLL)).and_then(|changed| {
+        let result = wait_for_frame(g.as_mut(), shared, retarget).and_then(|changed| {
             if !changed {
                 return Ok(None);
             }
@@ -645,6 +669,10 @@ mod tests {
             Ok(())
         }
 
+        fn refresh_static(&mut self) -> Result<bool, PlatformError> {
+            Ok(self.0.gpu)
+        }
+
         fn native_size(&self) -> Option<(u16, u16)> {
             Some((16, 8))
         }
@@ -943,6 +971,30 @@ mod tests {
         assert_eq!(Arc::strong_count(&s), 1);
     }
 
+    /// 直连会话的第 33 帧已要求原尺寸，交来的仍是半宽半高。
+    /// DXGI 静止时不会再给一帧，升档不能依赖下一次鼠标操作或桌面重画。
+    #[test]
+    fn static_gpu_restores_native_size_without_a_desktop_update() {
+        let s = Arc::new(Script {
+            gpu: true,
+            ..Script::default()
+        });
+        push(&s, &[Step::Color(100)]);
+        let mut cap = ScreenCapture::start(1000, opener(&s), Duration::from_secs(5)).unwrap();
+        assert_eq!(cap.frame().unwrap().size(), (8, 4));
+        let old = cap.snapshot().unwrap().pixels()[0];
+        cap.set_target_size((16, 8));
+        let until = Instant::now() + Duration::from_secs(1);
+        while cap.frame().unwrap().size() != (16, 8) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cap.frame().unwrap().size(), (16, 8));
+        assert_eq!(cap.snapshot().unwrap().pixels()[0], old);
+        cap.set_target_size((16, 8));
+        drain(&s);
+        assert_eq!(cap.stats().frames, 2, "只重新转换一次");
+    }
+
     /// 显卡画面：会话要的尺寸交给系统（重新打开后再交一次），交来的画面就是这个尺寸；
     /// 内容比较不了，系统交来就算变了；诊断日志写明 CPU 不碰像素。
     #[test]
@@ -982,7 +1034,7 @@ mod tests {
         assert_eq!(cap.frame().unwrap().size(), (4, 2));
     }
 
-    /// 不能在采集时缩放的系统（X11、Windows 目前）：改尺寸什么都不做，不知道原始尺寸。
+    /// 不能在采集时缩放的系统（例如 X11）：改尺寸什么都不做，不知道原始尺寸。
     #[test]
     fn grabbers_ignore_the_target_by_default() {
         struct Plain;

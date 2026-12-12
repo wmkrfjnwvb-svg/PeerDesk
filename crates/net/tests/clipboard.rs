@@ -328,3 +328,54 @@ async fn a_large_copy_survives_writes_that_take_longer_than_a_poll() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alternating_owners_can_copy_the_first_value_again() {
+    session_with(
+        Caps::CLIPBOARD.with(Caps::CLIPBOARD_FILES),
+        true,
+        true,
+        |host, ctrl| async move {
+            for value in [Clip::text("再次复制"), packed(&[("a.txt", 37)])] {
+                let other = Clip::text("中间内容");
+                host.copy(value.clone());
+                arrives(&ctrl, &value).await;
+                ctrl.copy(other.clone());
+                arrives(&host, &other).await;
+                host.copy(value.clone());
+                arrives(&ctrl, &value).await;
+            }
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_remote_write_does_not_mark_a_later_local_copy_as_echo() {
+    session_with(Caps::CLIPBOARD, true, true, |host, ctrl| async move {
+        let value = Clip::text("可重试");
+        host.fail_next_writes(5);
+        ctrl.copy(value.clone());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(host.get().is_none());
+        // 控制端本地又复制了不参与传输的大对象，被控端随后手动复制同一文本。
+        ctrl.copy_too_large(ClipKind::Png, 64 << 20);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        host.copy(value);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            ctrl.notes()
+                .iter()
+                .filter(|n| matches!(
+                    n,
+                    ClipNote::Received {
+                        kind: ClipKind::Text,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+    })
+    .await;
+}

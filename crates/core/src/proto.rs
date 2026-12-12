@@ -276,6 +276,8 @@ impl Caps {
     /// 用第 15 位：第 16–23 位用完了，24–26 是被控端的系统，27–31 在这个分支和其他分支上都占了（见 `PROBE_ID`）；
     /// 第 4–15 位原本留给编码格式，一直没用过，协商同样是取交集，老版本没有这一位。
     pub const INPUT_STAMP: Caps = Caps(1 << 15);
+    /// 双方认证完成后交换有界任务阶段快照。
+    pub const STAGE_TIMING: Caps = Caps(1 << 9);
 
     /// 文件传输不静默覆盖、逐个文件拒绝、可取消（见 [`crate::file`]）：同名文件时接收方答复 `Exists`、
     /// 发送方回 `Resolve`；名字放不下的只拒绝那一个（`Refuse`）；用户取消发 `Cancel`；
@@ -361,6 +363,7 @@ impl Caps {
             | Self::CLIPBOARD_FILES.0
             | Self::FEC_RS.0
             | Self::HOST_STATS.0
+            | Self::STAGE_TIMING.0
             | Self::FILE_BROWSE.0
             | Self::FILE_CONFLICT.0
             | Self::FILE_OPS.0
@@ -883,6 +886,7 @@ mod tests {
             ("H265", Caps::H265),
             ("AV1", Caps::AV1),
             ("YUV444", Caps::YUV444),
+            ("STAGE_TIMING", Caps::STAGE_TIMING),
             ("TERMINAL", Caps::TERMINAL),
             ("POWER", Caps::POWER),
             ("FILE_CONFLICT", Caps::FILE_CONFLICT),

@@ -19,6 +19,7 @@
 mod layout2;
 
 use crate::content::Action;
+use crate::decode_time::DecodeTime;
 use crate::encode_time::EncodeTime;
 use crate::{
     ByteModelKind, ByteNoise, CodecKind, EstimatorKind, NetworkPlan, Outcome, Phase, Scenario,
@@ -260,6 +261,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         byte_model,
         byte_noise,
         encode_time,
+        decode_time,
     } = s;
     check_byte_model(*codec, *byte_model)?;
     check_byte_noise(*byte_model, *byte_noise)?;
@@ -288,6 +290,9 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     // 编码耗时也是后来加的键，同样只在不是默认（按 0 算）时写
     if *encode_time != EncodeTime::Zero {
         w.put("encode_time", &encode_time.name())?;
+    }
+    if *decode_time != DecodeTime::Zero {
+        w.put("decode_time", &decode_time.name())?;
     }
     w.put_display("rng_layout", network.layout())?;
     w.put_display("seed", seed)?;
@@ -386,6 +391,13 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     } else {
         EncodeTime::Zero
     };
+    let decode_time = if kv.has("decode_time") {
+        let text = kv.take("decode_time")?;
+        DecodeTime::parse(&text)
+            .ok_or_else(|| WorldError::Format(format!("decode_time invalid: {text}")))?
+    } else {
+        DecodeTime::Zero
+    };
     let rng_layout = kv.take_u32("rng_layout")?;
     if !RNG_LAYOUTS.contains(&rng_layout) {
         return bad(format!(
@@ -479,6 +491,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.byte_model = byte_model;
     s.byte_noise = byte_noise;
     s.encode_time = encode_time;
+    s.decode_time = decode_time;
     Ok(s)
 }
 

@@ -232,6 +232,8 @@ const STATS_EVERY: Duration = Duration::from_secs(1);
 /// 控制端会话的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerReport {
+    /// 阶段观测实际提交的应用协议字节（含20B头，合并时只算新增部分）。
+    pub stage_added_wire_bytes: u64,
     /// 对端指纹。
     pub peer: Fingerprint,
     /// 选中的加密套件。
@@ -278,25 +280,56 @@ type Decoded = (
     Result<Option<Picture>, peerdesk_core::Error>,
     u64,
     peerdesk_core::time::Time,
+    peerdesk_core::stage_feedback::Record,
+    peerdesk_core::time::Time,
 );
+
+/// 入线程队列时冻结；不是first_seen到完成的混合延迟。
+struct DecodeTask {
+    job: DecodeJob,
+    enqueued: std::time::Instant,
+}
 
 /// 启动解码线程。解码一帧要好几毫秒到几十毫秒，放在会话循环里会让本地的键鼠输入排队等它。
 /// 任务通道关闭（会话结束）时线程退出。
 fn spawn_decoder(
     decoder: Box<dyn VideoDecoder>,
     backend: Arc<std::sync::Mutex<String>>,
+    clock: Arc<Link>,
 ) -> (
-    std::sync::mpsc::Sender<DecodeJob>,
+    std::sync::mpsc::Sender<DecodeTask>,
     mpsc::UnboundedReceiver<Decoded>,
 ) {
-    let (jobs, job_rx) = std::sync::mpsc::channel::<DecodeJob>();
+    let (jobs, job_rx) = std::sync::mpsc::channel::<DecodeTask>();
     let (done_tx, done_rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         let mut worker = DecodeWorker::new(decoder);
-        while let Ok(job) = job_rx.recv() {
+        while let Ok(task) = job_rx.recv() {
+            let dequeued = std::time::Instant::now();
+            let queued = u64::try_from(dequeued.duration_since(task.enqueued).as_micros())
+                .unwrap_or(u64::MAX);
+            let job = task.job;
             let started = std::time::Instant::now();
             let result = worker.decode(&job);
             let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let completed = clock.now();
+            use peerdesk_core::stage_feedback::{DecodeResult, Identity, Record};
+            let outcome = match &result {
+                Ok(Some(_)) => DecodeResult::Picture,
+                Ok(None) => DecodeResult::NoPicture,
+                Err(_) => DecodeResult::Failed,
+            };
+            let snapshot = Record::receive_done(
+                Identity {
+                    frame: job.frame_id,
+                    reference: job.ref_frame,
+                    header: job.header,
+                },
+                outcome,
+                Some(job.assembled_at.since(job.first_seen)),
+                Some(queued),
+                Some(took),
+            );
             // 解码器可能中途从硬件换成软件：每帧记下现在用的是哪个
             let name = worker.backend();
             if let Ok(mut b) = backend.lock() {
@@ -305,7 +338,14 @@ fn spawn_decoder(
                 }
             }
             if done_tx
-                .send((job.frame_id, result, took, job.first_seen))
+                .send((
+                    job.frame_id,
+                    result,
+                    took,
+                    job.first_seen,
+                    snapshot,
+                    completed,
+                ))
                 .is_err()
             {
                 break;
@@ -480,7 +520,11 @@ pub async fn run(
     } else {
         peerdesk_core::transport::Fec::Xor
     });
-    let (decode_jobs, mut decoded_rx) = spawn_decoder(decoder, Arc::clone(&decoder_name));
+    let (decode_jobs, mut decoded_rx) =
+        spawn_decoder(decoder, Arc::clone(&decoder_name), Arc::clone(&link));
+    let stage_on = caps.has(Caps::STAGE_TIMING);
+    let mut stage_outbox = peerdesk_core::stage_feedback::Outbox::default();
+    let mut stage_added_wire_bytes = 0u64;
     // 最后一幅画面（会话结束时转成 RGB 交给报告，测试据此核对内容）
     let mut last_picture: Option<Picture> = None;
     // 反馈只在有新情况时发；什么都没发生时每秒一次，证明自己还在。
@@ -526,7 +570,10 @@ pub async fn run(
             () = &mut time_limit, if !time_up => time_up = true,
             // 解码线程交回一帧：显示。
             done = decoded_rx.recv() => match done {
-                Some((frame_id, Ok(Some(picture)), took, first_packet)) => {
+                Some((frame_id, Ok(Some(picture)), took, first_packet, stage, completed)) => {
+                    if stage_on {
+                        stage_outbox.offer(stage, completed);
+                    }
                     window.decode_us = window.decode_us.max(took);
                     window.decode.add(took);
                     shown_size = picture.size();
@@ -565,13 +612,19 @@ pub async fn run(
                     }
                     last_picture = Some(picture);
                 }
-                Some((frame_id, Ok(None), took, first_packet)) => {
+                Some((frame_id, Ok(None), took, first_packet, stage, completed)) => {
+                    if stage_on {
+                        stage_outbox.offer(stage, completed);
+                    }
                     if let Some(j) = &journal {
                         let now = link.now();
                         j.frame(now, view_frame(frame_id, ViewResult::NoPicture, took, 0, now.since(first_packet)));
                     }
                 }
-                Some((frame_id, Err(_), took, first_packet)) => {
+                Some((frame_id, Err(_), took, first_packet, stage, completed)) => {
+                    if stage_on {
+                        stage_outbox.offer(stage, completed);
+                    }
                     media.decode_failed();
                     if let Some(j) = &journal {
                         let now = link.now();
@@ -672,7 +725,7 @@ pub async fn run(
                         video_since_feedback = video_since_feedback.saturating_add(1);
                         match media.on_datagram_deferred(now, header.send_time, header.seq, header.flags, &payload) {
                             Ok(jobs) => {
-                                if jobs.into_iter().any(|job| decode_jobs.send(job).is_err()) {
+                                if jobs.into_iter().any(|job| decode_jobs.send(DecodeTask{job,enqueued:std::time::Instant::now()}).is_err()) {
                                     failed = true;
                                     break "解码线程结束".to_owned();
                                 }
@@ -841,12 +894,46 @@ pub async fn run(
                     tracer.record(now, trace, Stage::FrameExpired, u64::from(frame_id));
                 }
                 let news = video_since_feedback > 0 || floor != reported_floor || media.wants_nack(now);
-                if news || now.since(last_feedback) >= IDLE_FEEDBACK_US {
+                let send_feedback = news || now.since(last_feedback) >= IDLE_FEEDBACK_US;
+                let feedback = if send_feedback {
                     video_since_feedback = 0;
                     reported_floor = floor;
                     last_feedback = now;
-                    let feedback = media.feedback_datagram(now);
-                    if let Err(e) = link.send(Channel::Control, &feedback) { break e.to_string(); }
+                    Some(media.feedback_datagram(now))
+                } else {
+                    None
+                };
+                if stage_on && stage_outbox.dirty() {
+                    let limit = link.max_payload();
+                    let combined = stage_outbox.envelope(now, feedback.clone())
+                        .and_then(|envelope| envelope.encode(limit));
+                    if let Some(bytes) = combined {
+                        let prior = feedback.as_ref()
+                            .map_or(0, |body| body.len() + peerdesk_core::proto::HEADER_LEN);
+                        if let Err(e) = link.send_flags(Channel::Control, peerdesk_core::stage_feedback::CONTROL_FLAG, &bytes) {
+                            break e.to_string();
+                        }
+                        let added = u64::try_from(bytes.len() + peerdesk_core::proto::HEADER_LEN - prior)
+                            .unwrap_or(u64::MAX);
+                        stage_added_wire_bytes = stage_added_wire_bytes.saturating_add(added);
+                        stage_outbox.submitted();
+                    } else {
+                        // 原反馈/到达报告完整先发；不为阶段快照截短网络证据。
+                        if let Some(bytes) = feedback {
+                            if let Err(e) = link.send(Channel::Control, &bytes) { break e.to_string(); }
+                        }
+                        if let Some(bytes) = stage_outbox.envelope(now, None).and_then(|envelope| envelope.encode(limit)) {
+                            if let Err(e) = link.send_flags(Channel::Control, peerdesk_core::stage_feedback::CONTROL_FLAG, &bytes) {
+                                break e.to_string();
+                            }
+                            let added = u64::try_from(bytes.len() + peerdesk_core::proto::HEADER_LEN)
+                                .unwrap_or(u64::MAX);
+                            stage_added_wire_bytes = stage_added_wire_bytes.saturating_add(added);
+                            stage_outbox.submitted();
+                        }
+                    }
+                } else if let Some(bytes) = feedback {
+                    if let Err(e) = link.send(Channel::Control, &bytes) { break e.to_string(); }
                 }
                 if sender.pending() > 0 {
                     let failed = sender.packet()?.and_then(|p| link.send(Channel::Input, &p).err());
@@ -923,6 +1010,7 @@ pub async fn run(
         None => (Vec::new(), 0),
     };
     Ok(ControllerReport {
+        stage_added_wire_bytes,
         peer: *link.peer_fingerprint(),
         suite,
         frames_delivered: u64::from(media.stats().decoded),

@@ -690,10 +690,15 @@ impl Viewer {
 
     fn ui(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
         let mut outcome = self.pump(s);
-        // 只有新画面到了才上传纹理。
-        if let Some(picture) = self.handle.frames().take() {
+        let latest = self.handle.frames().take();
+        let new_frame = latest.is_some();
+        // 只有新画面或显卡初始化失败留下的画面需要上传；后者不等下一帧。
+        if let Some(picture) = self.yuv.next_picture(latest) {
             let started = Instant::now();
-            self.display.frame(started);
+            // GL 失败时回退的是已经计数的同一帧，不制造额外的帧率或间隔样本。
+            if new_frame {
+                self.display.frame(started);
+            }
             let (w, h) = picture.size();
             self.size = [w, h];
             // NV12 交给显卡转颜色；显卡用不了（OpenGL 太老）时才在 CPU 上转（日志写明原因）

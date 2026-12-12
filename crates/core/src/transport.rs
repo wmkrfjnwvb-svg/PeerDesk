@@ -629,20 +629,26 @@ impl Reassembler {
             self.held.insert(frame.frame_id, frame);
             return Ok(None);
         }
-        let mut last = frame.frame_id;
-        self.deliver(last);
-        // 等着这一帧的帧按顺序跟着交出
+        let ready_start = self.ready.len();
+        self.deliver(frame.frame_id);
+        // 根帧与本批新增ready共同组成已交出集合，兄弟分支按帧号跟着交出。
         while let Some(next) = self
             .held
             .iter()
-            .find(|(_, f)| f.ref_frame == last)
+            .find(|(_, f)| {
+                f.ref_frame == frame.frame_id
+                    || self
+                        .ready
+                        .iter()
+                        .skip(ready_start)
+                        .any(|parent| parent.frame_id == f.ref_frame)
+            })
             .map(|(id, _)| *id)
         {
             if let Some(f) = self.held.remove(&next) {
                 self.deliver(next);
                 self.ready.push_back(f);
             }
-            last = next;
         }
         self.drop_orphans();
         Ok(Some(frame))
@@ -1307,5 +1313,109 @@ mod tests {
         assert_eq!(r.floor(), None);
         r.expire(Time(60_000));
         assert_eq!(r.floor(), Some(2));
+    }
+
+    #[test]
+    fn complete_siblings_share_a_late_base_in_either_arrival_order() {
+        let one: &[u8] = b"shared-base-one";
+        let two: &[u8] = b"dependent-two";
+        let three: &[u8] = b"dependent-three";
+        for order in [[(2, two), (3, three)], [(3, three), (2, two)]] {
+            let mut r = Reassembler::new(50_000, 8);
+            r.set_keyframe_grace(true);
+            let mut base = fragment(1, 1, one, 3).unwrap().into_iter();
+            assert_eq!(r.push(Time(0), base.next().unwrap()).unwrap(), None);
+            // 两个完整分支都只依赖尚未补齐的1，彼此没有依赖关系。
+            for (id, data) in order {
+                for packet in fragment(id, 1, data, 3).unwrap() {
+                    assert_eq!(r.push(Time(1), packet).unwrap(), None);
+                }
+            }
+            assert_eq!(r.stats().held, 2);
+            assert_eq!(r.stats().delivered, 0);
+            assert_eq!(r.take_ready(), None);
+
+            let mut delivered = Vec::new();
+            for packet in base {
+                if let Some(frame) = r.push(Time(2), packet).unwrap() {
+                    delivered.push(frame);
+                }
+            }
+            while let Some(frame) = r.take_ready() {
+                delivered.push(frame);
+            }
+            assert_eq!(
+                delivered.iter().map(|f| f.frame_id).collect::<Vec<_>>(),
+                vec![1, 2, 3],
+                "迟到base补齐后必须释放两个完整兄弟，不能只沿一条链前进"
+            );
+            assert_eq!(
+                delivered
+                    .into_iter()
+                    .map(|f| (f.frame_id, f.ref_frame, f.data))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (1, 1, one.to_vec()),
+                    (2, 1, two.to_vec()),
+                    (3, 1, three.to_vec())
+                ]
+            );
+            assert_eq!(r.stats().expired, 0);
+            assert_eq!(r.stats().delivered, 3);
+            assert_eq!(r.floor(), Some(3));
+            assert_eq!(r.take_ready(), None);
+        }
+    }
+
+    #[test]
+    fn a_ready_grandchild_does_not_discard_its_complete_sibling_branch() {
+        let one: &[u8] = b"shared-base-one";
+        let two: &[u8] = b"dependent-two";
+        let three: &[u8] = b"dependent-three";
+        let four: &[u8] = b"grandchild-four";
+        let mut r = Reassembler::new(50_000, 8);
+        r.set_keyframe_grace(true);
+        let mut base = fragment(1, 1, one, 3).unwrap().into_iter();
+        assert_eq!(r.push(Time(0), base.next().unwrap()).unwrap(), None);
+        // 4依赖2，3与2都依赖1；完整孙链不能提前提高floor误杀兄弟3。
+        for (id, reference, data) in [(2, 1, two), (4, 2, four), (3, 1, three)] {
+            for packet in fragment(id, reference, data, 3).unwrap() {
+                assert_eq!(r.push(Time(1), packet).unwrap(), None);
+            }
+        }
+        assert_eq!(r.stats().held, 3);
+        assert_eq!(r.stats().delivered, 0);
+        assert_eq!(r.take_ready(), None);
+
+        let mut delivered = Vec::new();
+        for packet in base {
+            if let Some(frame) = r.push(Time(2), packet).unwrap() {
+                delivered.push(frame);
+            }
+        }
+        while let Some(frame) = r.take_ready() {
+            delivered.push(frame);
+        }
+        assert_eq!(
+            delivered.iter().map(|f| f.frame_id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4],
+            "应先释放两个可用兄弟再释放孙链，不能丢掉完整分支3"
+        );
+        assert_eq!(
+            delivered
+                .into_iter()
+                .map(|f| (f.frame_id, f.ref_frame, f.data))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, 1, one.to_vec()),
+                (2, 1, two.to_vec()),
+                (3, 1, three.to_vec()),
+                (4, 2, four.to_vec())
+            ]
+        );
+        assert_eq!(r.stats().expired, 0);
+        assert_eq!(r.stats().delivered, 4);
+        assert_eq!(r.floor(), Some(4));
+        assert_eq!(r.take_ready(), None);
     }
 }

@@ -168,9 +168,9 @@ fn get_varint(r: &mut Reader<'_>) -> Result<u64, Error> {
 /// 接收端：记每个视频通道数据报的到达时间，攒成报告。
 #[derive(Debug, Clone, Default)]
 pub struct ArrivalRecorder {
-    /// 下一份报告的起始序号（`None`：还没收到过）。
+    /// 已发布报告之后的下一起始序号；首报告前为 `None`，起点由尚未报告的包派生。
     next_base: Option<u32>,
-    /// 从 `next_base` 起收到的包：序号偏移 → 到达时刻。
+    /// 尚未报告的包：(原始序号，到达时刻)。
     pending: Vec<(u32, Time)>,
 }
 
@@ -186,11 +186,12 @@ impl ArrivalRecorder {
 
     /// 收到序号 `seq` 的包。
     pub fn on_packet(&mut self, now: Time, seq: u32) {
-        let base = *self.next_base.get_or_insert(seq);
-        // 比已经报告过的还早（乱序、迟到）：不再报（数据本身照样交给重组）
-        let offset = seq.wrapping_sub(base);
-        if offset >= u32::MAX / 2 {
-            return;
+        // 只有已发布的报告才固定下界。首报告前乱序到达的更早包仍应参与对账。
+        if let Some(base) = self.next_base {
+            let offset = seq.wrapping_sub(base);
+            if offset >= u32::MAX / 2 {
+                return;
+            }
         }
         if self.pending.iter().all(|(s, _)| *s != seq) {
             self.pending.push((seq, now));
@@ -205,7 +206,15 @@ impl ArrivalRecorder {
 
     /// 取一份报告：从上次报告到最新收到的包；中间没收到的报“没收到”。没有新包时为 `None`。
     pub fn report(&mut self) -> Option<ArrivalReport> {
-        let base = self.next_base?;
+        let base = self.next_base.or_else(|| {
+            self.pending.iter().map(|(seq, _)| *seq).reduce(|a, b| {
+                if a.wrapping_sub(b) < (1u32 << 31) {
+                    b
+                } else {
+                    a
+                }
+            })
+        })?;
         let highest = self
             .pending
             .iter()
@@ -354,6 +363,142 @@ mod tests {
         for v in [0i64, 1, -1, 63, -64, i64::MAX / 4, i64::MIN / 4] {
             assert_eq!(unzigzag(zigzag(v)), v);
         }
+    }
+
+    #[test]
+    fn bootstrap_reordering_before_the_first_report_resolves_every_sent_packet() {
+        let mut r = ArrivalRecorder::new();
+        for (at, seq) in [
+            (203_843, 1),
+            (204_252, 0),
+            (206_554, 3),
+            (206_892, 4),
+            (206_894, 2),
+        ] {
+            r.on_packet(Time(at), seq);
+        }
+        let report = r.report().unwrap();
+        assert_eq!(
+            report.base_seq, 0,
+            "首到 seq1 不是已发布下界；晚409us的seq0仍在首报告内"
+        );
+        assert_eq!(
+            report.arrivals,
+            vec![
+                Some(Time(204_252)),
+                Some(Time(203_843)),
+                Some(Time(206_894)),
+                Some(Time(206_554)),
+                Some(Time(206_892))
+            ]
+        );
+        let mut h = SendHistory::new();
+        for seq in 0..5 {
+            h.on_sent(SentPacket {
+                seq,
+                send_time: Time(112_650),
+                size: 1200,
+                kind: PacketKind::Media,
+                frame: Some(1),
+            });
+        }
+        let resolved = h.resolve(&report);
+        assert_eq!(
+            resolved.len(),
+            5,
+            "接收端完整收到的首Key不能永久留下未报告的发送包"
+        );
+        assert!(resolved.iter().all(|p| p.recv_time.is_some()));
+        assert_eq!(h.in_flight(), 0);
+    }
+
+    #[test]
+    fn bootstrap_reordering_works_across_sequence_wraparound() {
+        let mut r = ArrivalRecorder::new();
+        r.on_packet(Time(1000), 0);
+        r.on_packet(Time(1200), u32::MAX);
+        r.on_packet(Time(1400), 1);
+        let report = r.report().unwrap();
+        assert_eq!(report.base_seq, u32::MAX);
+        assert_eq!(
+            report.arrivals,
+            vec![Some(Time(1200)), Some(Time(1000)), Some(Time(1400))]
+        );
+        assert!(!r.has_pending() && r.report().is_none());
+    }
+
+    #[test]
+    fn a_published_report_never_moves_back_for_late_packets() {
+        let mut r = ArrivalRecorder::new();
+        r.on_packet(Time(1000), 41);
+        let first = r.report().unwrap();
+        assert_eq!((first.base_seq, first.arrivals.len()), (41, 1));
+        r.on_packet(Time(1200), 40);
+        r.on_packet(Time(1300), 41);
+        assert!(
+            !r.has_pending() && r.report().is_none(),
+            "已发布后不能重复报旧包或补写此前未覆盖的旧序号"
+        );
+        r.on_packet(Time(1400), 42);
+        let next = r.report().unwrap();
+        assert_eq!((next.base_seq, next.arrivals), (42, vec![Some(Time(1400))]));
+    }
+
+    #[test]
+    fn bootstrap_report_keeps_the_existing_finite_window_and_remaining_packets() {
+        let n = u32::try_from(MAX_REPORT_PACKETS).unwrap();
+        let mut r = ArrivalRecorder::new();
+        for seq in 1..n + 5 {
+            r.on_packet(Time(u64::from(seq)), seq);
+        }
+        r.on_packet(Time(9000), 0);
+        let first = r.report().unwrap();
+        assert_eq!(first.base_seq, 0);
+        assert_eq!(first.arrivals.len(), MAX_REPORT_PACKETS);
+        assert!(first.arrivals.iter().all(Option::is_some));
+        let rest = r.report().unwrap();
+        assert_eq!((rest.base_seq, rest.arrivals.len()), (n, 5));
+        assert!(rest.arrivals.iter().all(Option::is_some));
+        assert!(!r.has_pending() && r.report().is_none());
+    }
+
+    #[test]
+    fn bootstrap_uses_received_sequence_numbers_instead_of_inventing_a_zero_prefix() {
+        let mut r = ArrivalRecorder::new();
+        r.on_packet(Time(1000), 600);
+        r.on_packet(Time(1100), 599);
+        let report = r.report().unwrap();
+        assert_eq!((report.base_seq, report.arrivals.len()), (599, 2));
+        assert!(report.arrivals.iter().all(Option::is_some));
+    }
+
+    /// 合法 serial 跨度 half-1：报告分段有界，不要求扫描整个稀疏序号空间。
+    fn assert_bootstrap_near_half_range(first: u32, second: u32) {
+        let mut r = ArrivalRecorder::new();
+        r.on_packet(Time(1000), first);
+        r.on_packet(Time(1200), second);
+        let report = r.report().unwrap();
+        assert_eq!(report.base_seq, 0, "合法跨度2^31-1的起点不能取决于到达顺序");
+        assert_eq!(
+            report.arrivals.len(),
+            MAX_REPORT_PACKETS,
+            "稀疏大跨度仍只分配一个有限报告窗口"
+        );
+        assert_eq!(
+            report.arrivals[0],
+            Some(Time(if first == 0 { 1000 } else { 1200 }))
+        );
+        assert!(r.has_pending(), "远端序号留给后续有限窗口，不能丢掉");
+    }
+
+    #[test]
+    fn bootstrap_half_minus_one_span_rebases_when_high_sequence_arrives_first() {
+        assert_bootstrap_near_half_range((1u32 << 31) - 1, 0);
+    }
+
+    #[test]
+    fn bootstrap_half_minus_one_span_keeps_low_base_when_low_sequence_arrives_first() {
+        assert_bootstrap_near_half_range(0, (1u32 << 31) - 1);
     }
 
     #[test]

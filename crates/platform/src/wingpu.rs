@@ -114,6 +114,29 @@ impl GpuConverter {
         src: (u32, u32),
         dst: (u16, u16),
     ) -> Result<Self, String> {
+        Self::with_desktop(device, ctx, luid, src, dst, None)
+    }
+
+    /// 同一设备上切换输出尺寸时保留原始 BGRA，不重新申请整屏纹理。
+    pub(crate) fn resized(&self, dst: (u16, u16)) -> Result<Self, String> {
+        Self::with_desktop(
+            &self.device,
+            &self.ctx,
+            self.luid,
+            self.src,
+            dst,
+            Some(self.copy.clone()),
+        )
+    }
+
+    fn with_desktop(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        luid: u64,
+        src: (u32, u32),
+        dst: (u16, u16),
+        desktop: Option<ID3D11Texture2D>,
+    ) -> Result<Self, String> {
         // 驱动问题清单（移植自 Chromium `gpu/config/gpu_driver_bug_list.json`，BSD-3-Clause，见 THIRD_PARTY_NOTICES.md）：
         // 这块显卡的视频处理器做颜色转换或缩放有问题时不用，调用方改在 CPU 上转（并写日志）
         if luid != 0 {
@@ -208,13 +231,16 @@ impl GpuConverter {
             video_ctx.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
             video_ctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
         }
-        let copy = texture(
-            device,
-            src,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0,
-            0,
-        )?;
+        let copy = match desktop {
+            Some(copy) => copy,
+            None => texture(
+                device,
+                src,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0,
+                0,
+            )?,
+        };
         Ok(Self {
             device: device.clone(),
             ctx: ctx.clone(),
@@ -591,5 +617,31 @@ impl TextureSource {
         }
         self.converter.copy_desktop(&self.desktop);
         Ok(Frame::Gpu(Arc::new(self.converter.convert()?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 只上传一次原图。来回切换分辨率后，逐像素对比原尺寸画面，不能从半尺寸插值。
+    #[test]
+    #[ignore = "需要 Windows D3D11 硬件视频处理器"]
+    #[allow(clippy::unwrap_used)]
+    fn static_desktop_retains_native_detail() {
+        let native = (1440, 900);
+        let source = TextureSource::open(native).unwrap();
+        let mut screen = Screen::new(native.0, native.1, 0);
+        for x in (0..native.0).step_by(2) {
+            screen.fill(x, 0, 1, native.1, 0x00ff_ffff);
+        }
+        let original = source.frame(&screen).unwrap().to_screen().unwrap();
+        let half = source.converter.resized((720, 450)).unwrap();
+        assert_eq!(half.convert().unwrap().size(), (720, 450));
+        let restored = half.resized(native).unwrap();
+        let frame = Frame::Gpu(Arc::new(restored.convert().unwrap()));
+        assert_eq!(frame.size(), native);
+        assert!(original.pixels().iter().any(|&p| p != 0));
+        assert_eq!(original.diff(&frame.to_screen().unwrap()), 0);
     }
 }

@@ -215,6 +215,8 @@ const CC_TICK: Duration = Duration::from_millis(25);
 /// 被控端会话的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostReport {
+    /// 本单元接入后最后真实远端完成快照；不是解码/显示的独立证明。
+    pub peer_stage: Option<peerdesk_core::stage_feedback::Observation>,
     /// 对端指纹。
     pub peer: Fingerprint,
     /// 选中的加密套件。
@@ -590,6 +592,11 @@ impl Accepted {
         );
         crate::note!(info, "内容策略：{}", opts.policy.name);
         media.set_reports(true);
+        let stage_on = caps.has(Caps::STAGE_TIMING);
+        if stage_on {
+            media.enable_stage_timing();
+        }
+        let mut peer_stage = peerdesk_core::stage_feedback::Latest::default();
         // 画面静止时定期探测链路，会话开始先探测再出第一幅画面（对端能测填充包的包串速率时）
         media.set_idle_probe(caps.has(Caps::PROBE_TRAIN));
         // 环境变量 PEERDESK_START_PROBE=0 关掉起步探测（真实程序平台做对照用，见 scripts/trace-lab.py）
@@ -684,18 +691,27 @@ impl Accepted {
                             Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
                         },
                         // 控制通道的数据报是观看端的反馈：哪些帧到了、链路有没有积压。
-                        Channel::Control => match media.on_feedback_datagram(link.now(), &payload) {
-                            Ok(again) => {
-                                if let Some(j) = &journal {
-                                    j.feedback(link.now(), &media);
-                                    j.measures(&mut media);
+                        Channel::Control => {
+                            match media.on_control_feedback(link.now(), header.flags, &payload, &mut peer_stage) {
+                                Ok(result) => {
+                                    if result.stage == peerdesk_core::media::StageDisposition::Rejected {
+                                        bad_datagrams = bad_datagrams.saturating_add(1);
+                                    }
+                                    if let Some(again) = result.network {
+                                        if let Some(j) = &journal {
+                                            j.feedback(link.now(), &media);
+                                            j.measures(&mut media);
+                                        }
+                                        // 阶段快照拒绝也不能吞掉已消费网络反馈产生的重传。
+                                        pacer.retain(|o| media.wanted(o));
+                                        pacer.push_front(again);
+                                        if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) {
+                                            break e.to_string();
+                                        }
+                                    }
                                 }
-                                // 已经有定论的帧（送到了、或接收端放弃了）的包不再发
-                                pacer.retain(|o| media.wanted(o));
-                                pacer.push_front(again);
-                                if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                                Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
                             }
-                            Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
                         },
                         Channel::Cursor | Channel::Video | Channel::Clipboard | Channel::File | Channel::Audio => {
                             bad_datagrams = bad_datagrams.saturating_add(1);
@@ -1066,6 +1082,7 @@ impl Accepted {
         }
         link.close("bye");
         Ok(HostReport {
+            peer_stage: peer_stage.get(),
             peer: *link.peer_fingerprint(),
             suite: Some(suite),
             frames_sent: media.stats().frames,
@@ -1319,6 +1336,7 @@ impl Accepted {
         let files = drain_file_tasks(file_tasks).await;
         link.close("bye");
         Ok(HostReport {
+            peer_stage: None,
             peer: *link.peer_fingerprint(),
             suite: Some(suite),
             frames_sent: 0,

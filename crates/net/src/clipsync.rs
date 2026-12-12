@@ -224,24 +224,29 @@ pub async fn run(
                             let hash = clip.hash();
                             let current = blocking(&clipboard, |c| c.read()).await?;
                             let same_now = matches!(&current, Some(Copied::Clip(c)) if c.hash() == hash);
-                            if same_now || sender.is_local(&clip) {
+                            if same_now {
+                                sender.applied_remote(&clip);
                                 // 本机已经是这份内容（例如另一个同步工具已经同步过来），不再写
                                 crate::note!(info, "剪贴板：收到 {kind:?} {size} 字节，和本机相同，不再写入");
                                 continue;
                             }
-                            sender.applied_remote(&clip);
                             let started = std::time::Instant::now();
-                            let written = blocking(&clipboard, move |c| write_with_retry(c, &clip)).await?;
+                            let (clip, written) = blocking(&clipboard, move |c| {
+                                let result = write_with_retry(c, &clip).map(|()| c.change_count());
+                                (clip, result)
+                            }).await?;
                             let took = started.elapsed().as_millis();
                             match written {
-                                Ok(()) => {
+                                Ok(count) => {
+                                    // 系统可能转换图片格式。只有写入成功才更新已读版本和防回声状态。
+                                    seen = count;
+                                    sender.applied_remote(&clip);
                                     crate::note!(info, "剪贴板：收到 {kind:?} {size} 字节，写入用时 {took} ms");
                                     clipboard.note(ClipNote::Received { kind, size });
                                 }
                                 // 写不进去（剪贴板被别的程序占着）：记下原因，继续同步后面的内容
                                 Err(e) => crate::note!(warn, "剪贴板：收到 {kind:?} {size} 字节，写入失败（{took} ms）：{e}"),
                             }
-                            seen = blocking(&clipboard, |c| c.change_count()).await?;
                         }
                         Some(Received::TooLarge { kind, size }) => {
                             crate::note!(info, "剪贴板：对方复制的 {kind:?} {size} 字节超过上限，没有同步");
