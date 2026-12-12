@@ -113,3 +113,6 @@ fn measure(mode: UsageMode) -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "feedback.rs"]
+mod feedback;
