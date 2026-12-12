@@ -19,7 +19,7 @@ fn fixture() -> Device {
     }
 }
 
-fn press(key: Key) -> Event {
+pub(super) fn press(key: Key) -> Event {
     Event::Key {
         key,
         physical_key: None,
@@ -29,7 +29,7 @@ fn press(key: Key) -> Event {
     }
 }
 
-fn click(pos: Pos2, button: PointerButton) -> Vec<Event> {
+pub(super) fn click(pos: Pos2, button: PointerButton) -> Vec<Event> {
     let mouse = |pressed| Event::PointerButton {
         pos,
         button,

@@ -3,6 +3,10 @@
 //! 只画控件、把操作交给会话线程；逻辑在同目录的其他模块里。
 
 mod appearance;
+mod book_dialog;
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod device_flow;
 mod device_list;
 mod device_menu;
 #[cfg(test)]
@@ -65,8 +69,6 @@ const MAIN_WINDOW: [f32; 2] = [960.0, 680.0];
 const PAGE_MAX_WIDTH: f32 = 1060.0;
 const SETTINGS_NAV_WIDTH: f32 = 152.;
 const GROUP_ROW_HEIGHT: f32 = 40.0;
-/// 就地编辑的输入框宽度。
-const EDIT_WIDTH: f32 = 260.0;
 /// 内容区至少这么宽，两张卡片才并排。
 const HOME_CARDS_WIDE: f32 = 740.0;
 /// 最近连接的搜索框宽度。
@@ -207,12 +209,8 @@ enum Act {
     RemoveHistory(Id),
     /// 清空最近连接（可撤销）。
     ClearHistory,
-    /// 开始就地编辑（新建分组、改名）。
+    /// 新建分组、改名。
     Edit(Editing),
-    /// 保存正在编辑的内容。
-    Commit,
-    /// 放弃正在编辑的内容。
-    Cancel,
 }
 
 struct App {
@@ -251,8 +249,8 @@ struct App {
     watched: Vec<peerdesk_core::signal::DeviceId>,
     /// 设备列表现在看哪一栏。
     tab: Tab,
-    /// 正在就地编辑的东西、输入框里的字、要不要把光标放进去。
-    editing: Option<(Editing, String, bool)>,
+    /// 当前设备或分组的名称草稿。
+    editing: Option<book_dialog::Editor>,
     /// 设备列表上一次操作失败的原因（显示在表格上面）。
     book_error: Option<String>,
     /// 哪一行的“更多操作”菜单开着（鼠标移开后这一行的按钮也要留着）。
@@ -1358,9 +1356,6 @@ impl App {
             if close {
                 self.reason_of = None;
             }
-        }
-        if devices_tab.is_some() {
-            self.rename_bar(ui, p, &mut acts);
         }
         match content {
             history::Content::Empty if devices_tab.is_some() => {
@@ -2730,89 +2725,26 @@ impl App {
             }
             Act::Collapse(id, collapsed) => self.book.set_collapsed(id, collapsed),
             Act::Edit(editing) => {
-                let current = match &editing {
-                    Editing::NewGroup { .. } => String::new(),
-                    Editing::RenameGroup(id) => self
-                        .book
-                        .group(*id)
-                        .map(|g| g.name.clone())
-                        .unwrap_or_default(),
-                    Editing::RenameDevice(id) => {
-                        self.book.device(*id).map(Device::title).unwrap_or_default()
-                    }
-                };
-                // 新建分组只在“分组”那一栏看得见
                 if matches!(editing, Editing::NewGroup { .. }) {
                     self.tab = Tab::Groups;
                 }
-                self.editing = Some((editing, current, true));
-                Ok(())
-            }
-            Act::Commit => match self.editing.take() {
-                Some((editing, value, _)) => {
-                    let result = match &editing {
-                        Editing::NewGroup { parent } => {
-                            self.book.add_group(*parent, &value, now).map(drop)
-                        }
-                        Editing::RenameGroup(id) => self.book.rename_group(*id, &value, now),
-                        Editing::RenameDevice(id) => self.book.rename_device(*id, &value, now),
-                    };
-                    // 没存上：留在编辑状态，让用户改了再试
-                    if result.is_err() {
-                        self.editing = Some((editing, value, true));
-                    }
-                    result
-                }
-                None => Ok(()),
-            },
-            Act::Cancel => {
-                self.editing = None;
+                self.editing = Some(book_dialog::Editor::new(editing, &self.book));
                 Ok(())
             }
         };
         self.book_error = result.err().map(|e| book_error(&e, s));
     }
 
-    /// 就地编辑的输入框（新建分组、改名）：回车保存，Esc 或点到别处取消。
-    fn edit_field(&mut self, ui: &mut egui::Ui, p: &Palette, hint: &str, acts: &mut Vec<Act>) {
-        let Some((_, value, focus)) = &mut self.editing else {
-            return;
-        };
-        let r = ui.add(
-            TextEdit::singleline(value)
-                .hint_text(RichText::new(hint).color(p.muted))
-                .margin(pad(space::S10, space::S6))
-                .desired_width(EDIT_WIDTH),
-        );
-        if std::mem::take(focus) {
-            r.request_focus();
+    fn book_or_update_prompt(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.removal.is_some() {
+            self.removal_prompt(ctx, p);
+        } else if let Some(editor) = &mut self.editing {
+            if editor.finished(ctx, p, self.s, &mut self.book) {
+                self.editing = None;
+            }
+        } else {
+            self.update_prompt(ctx, p);
         }
-        if r.lost_focus() {
-            acts.push(if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                Act::Commit
-            } else {
-                Act::Cancel
-            });
-        }
-    }
-
-    /// 改名：设备行的菜单点了“改名”，列表上方出现输入框（回车确定，失焦取消）。
-    fn rename_bar(&mut self, ui: &mut egui::Ui, p: &Palette, acts: &mut Vec<Act>) {
-        let s = self.s;
-        let Some(Editing::RenameDevice(id)) = self.editing.as_ref().map(|(e, ..)| e.clone()) else {
-            return;
-        };
-        let title = self.book.device(id).map(Device::title).unwrap_or_default();
-        notice(ui, p, Signal::Idle, |ui, colors| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    text(format!("{}  {title}", s.rename), font::BODY, Weight::Medium)
-                        .color(colors.text),
-                );
-                self.edit_field(ui, p, s.device_name_hint, acts);
-            });
-        });
-        ui.add_space(space::S8);
     }
 
     /// 分组那一行：折叠箭头、名称、里面有几台；点一下折叠或展开，菜单里新建下级、改名、删除。
@@ -2829,7 +2761,6 @@ impl App {
             egui::vec2(ui.available_width(), GROUP_ROW_HEIGHT),
             egui::Sense::click(),
         );
-        let editing = matches!(&self.editing, Some((Editing::RenameGroup(e), ..)) if *e == id);
         // 两行交界的那一个像素只算下面那一行
         let active = ui.rect_contains_pointer(rect.with_max_y(rect.bottom() - 1.0))
             || response.has_focus()
@@ -2867,7 +2798,7 @@ impl App {
                 .max_rect(rect.shrink2(egui::vec2(space::S16, 0.0)))
                 .layout(Layout::right_to_left(Align::Center)),
         );
-        if active && !editing {
+        if active {
             let tip = s.more_actions.replace("{name}", name);
             let more = theme::quiet_icon(&mut cell, p, icon::DOTS_THREE, &tip);
             let open = egui::Popup::menu(&more).show(|ui| menu(ui, acts)).is_some();
@@ -2878,6 +2809,8 @@ impl App {
             };
         }
         cell.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            // 组名和图标属于整行的点击区；可选文字会截走折叠动作与右键菜单。
+            ui.style_mut().interaction.selectable_labels = false;
             ui.add_space(indent_of(depth));
             let caret = if collapsed {
                 icon::CARET_RIGHT
@@ -2886,38 +2819,17 @@ impl App {
             };
             ui.label(text(caret, font::BODY, Weight::Regular).color(p.muted));
             ui.label(text(icon::FOLDER, font::ICON, Weight::Regular).color(p.muted));
-            if editing {
-                self.edit_field(ui, p, s.group_name_hint, acts);
-            } else {
-                ui.add(egui::Label::new(text(name, font::BODY, Weight::Medium)).truncate());
-                let _ = muted(ui, p, &s.device_count.replace("{n}", &count.to_string()));
-            }
+            ui.add(egui::Label::new(text(name, font::BODY, Weight::Medium)).truncate())
+                .on_hover_text(name);
+            let _ = muted(ui, p, &s.device_count.replace("{n}", &count.to_string()));
         });
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, !collapsed, name)
         });
-        if response.clicked() && !editing {
+        if response.clicked() {
             acts.push(Act::Collapse(id, !collapsed));
         }
         response.context_menu(|ui| menu(ui, acts));
-    }
-
-    /// 新建分组时的那一行输入框（出现在上级分组下面；顶层的出现在最上面）。
-    fn new_group_row(&mut self, ui: &mut egui::Ui, p: &Palette, depth: usize, acts: &mut Vec<Act>) {
-        let hint = self.s.group_name_hint;
-        let (rect, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), GROUP_ROW_HEIGHT),
-            egui::Sense::hover(),
-        );
-        ui.painter().rect_filled(rect, 0.0, p.row_hover);
-        let mut cell = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(rect.shrink2(egui::vec2(space::S16, 0.0)))
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        cell.add_space(indent_of(depth) + space::S20);
-        cell.label(text(icon::FOLDER_PLUS, font::ICON, Weight::Regular).color(p.muted));
-        self.edit_field(&mut cell, p, hint, acts);
     }
 
     /// “设备”：最近、收藏、分组（树）、同一网络。
@@ -2952,11 +2864,6 @@ impl App {
         let groups = self.book.group_list();
         let wide = ui.available_width() >= HISTORY_WIDE;
         let snapshot = self.open_snapshot();
-        let new_group = match &self.editing {
-            Some((Editing::NewGroup { parent }, ..)) if self.tab == Tab::Groups => Some(*parent),
-            Some(_) | None => None,
-        };
-        self.rename_bar(ui, p, &mut acts);
         egui::Frame::new()
             .fill(p.surface)
             .stroke(egui::Stroke::new(size::LINE, p.line))
@@ -2964,7 +2871,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
-                if rows.is_empty() && new_group.is_none() {
+                if rows.is_empty() {
                     let glyph = match self.tab {
                         Tab::Recent => icon::CLOCK_COUNTER_CLOCKWISE,
                         Tab::Favorites => icon::STAR,
@@ -2973,9 +2880,6 @@ impl App {
                     };
                     empty_state(ui, p, glyph, self.tab.empty(s));
                     return;
-                }
-                if new_group == Some(None) {
-                    self.new_group_row(ui, p, 0, &mut acts);
                 }
                 for row in &rows {
                     match row {
@@ -2992,9 +2896,6 @@ impl App {
                                 (*id, *depth, name, *count, *collapsed),
                                 &mut acts,
                             );
-                            if new_group == Some(Some(*id)) {
-                                self.new_group_row(ui, p, depth + 1, &mut acts);
-                            }
                         }
                         Row::Ungrouped { count } => {
                             let (rect, _) = ui.allocate_exact_size(
@@ -4018,11 +3919,7 @@ impl eframe::App for App {
             })
             .collect();
         self.terminal.show(ctx, &remotes);
-        if self.removal.is_some() {
-            self.removal_prompt(ctx, &p);
-        } else {
-            self.update_prompt(ctx, &p);
-        }
+        self.book_or_update_prompt(ctx, &p);
         self.run_focus_queue(ctx);
         self.close_idle_quiet();
         for (r, os, name, peer_id) in remembered {

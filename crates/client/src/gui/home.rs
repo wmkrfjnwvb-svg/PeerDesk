@@ -343,7 +343,7 @@ pub fn book_error(e: &BookError, s: &Strings) -> String {
     }
 }
 
-/// 表格里正在就地编辑的东西。
+/// 设备簿里正在编辑名称的对象。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Editing {
     /// 新建分组；`parent` 是上级分组。

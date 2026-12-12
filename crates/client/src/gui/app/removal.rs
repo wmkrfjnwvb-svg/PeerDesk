@@ -1,8 +1,8 @@
 //! 从设备簿删除与清空最近连接有不同的后果。只在明确确认后修改设备簿和凭据。
 use super::{
     book_error, danger_button, egui, font, icon, muted, os_icon, pad, radius, secondary_button,
-    size, space, text, theme, Align, App, Book, ControlSize, Id, Instant, Layout, Palette, Status,
-    Strings, Weight,
+    space, text, Align, App, Book, ControlSize, Id, Instant, Layout, Palette, Status, Strings,
+    Weight,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -153,23 +153,7 @@ fn dialog(
     let modal = egui::Modal::new(egui::Id::new("device-book-removal"))
         .frame(egui::Frame::window(&ctx.style()).inner_margin(pad(space::S24, space::S24)))
         .show(ctx, |ui| {
-            ui.set_width(392.);
-            ui.horizontal(|ui| {
-                let (area, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(size::CONTROL), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(area.center(), area.width() / 2., p.problem.soft);
-                ui.painter().text(
-                    area.center(),
-                    egui::Align2::CENTER_CENTER,
-                    icon::TRASH,
-                    theme::font_id(font::ICON, Weight::Regular),
-                    p.problem.text,
-                );
-                ui.add_space(space::S4);
-                ui.label(text(content.title, font::HEADING, Weight::Semibold));
-            });
-            ui.add_space(space::S12);
+            super::book_dialog::heading(ui, p.problem, icon::TRASH, content.title);
             identity(ui, p, content);
             ui.add_space(space::S8);
             ui.add(egui::Label::new(text(content.hint, font::BODY, Weight::Regular)).wrap());
@@ -200,6 +184,7 @@ mod tests {
     use super::*;
     use crate::gui::app::MAIN_WINDOW;
     use crate::gui::i18n::{EN, ZH};
+    use crate::gui::theme;
     use egui::{Event, Key, Modifiers, PointerButton};
 
     fn key(key: Key) -> Vec<Event> {
