@@ -571,10 +571,16 @@ impl App {
         });
     }
 
-    /// 右上角“更多”：检查更新（结果就地显示在菜单里，不弹窗）和官网。
+    /// 右上角“更多”：检查更新和官网。
     fn more_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         let response = theme::quiet_icon(ui, p, icon::DOTS_THREE, s.more_menu);
+        if let update::State::Available(_) = self.updater.state {
+            ui.painter().circle_filled(
+                response.rect.right_top() + egui::vec2(-space::S4, space::S6),
+                space::S4, p.accent.solid,
+            );
+        }
         let mut check = None;
         let mut website = false;
         let _ = egui::Popup::menu(&response)
@@ -650,6 +656,60 @@ impl App {
         }
     }
 
+    fn in_session(&self) -> bool {
+        !self.views.is_empty()
+            || matches!(self.phase, HostPhase::Busy { .. })
+            || self.files.active_transfers() > 0
+    }
+
+    fn update_prompt(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(package) = self.updater.prompt(self.in_session()) else {
+            return;
+        };
+        let s = self.s;
+        let title = s
+            .update_notice
+            .replace("{version}", &update::offer_caption(package));
+        let details = format!(
+            "{}  {}    ·    {}",
+            s.update_current,
+            update::version_caption(),
+            super::files::size_text(package.size)
+        );
+        let modal = egui::Modal::new(egui::Id::new("update-prompt"))
+            .frame(egui::Frame::window(&ctx.style()).inner_margin(pad(space::S28, space::S24)))
+            .show(ctx, |ui| {
+                ui.set_width(408.);
+                ui.horizontal(|ui| {
+                    let mut blue = *p;
+                    blue.ink = p.accent.solid;
+                    let _ = brand_mark(ui, &blue, space::S28);
+                    ui.label(text("PeerDesk", font::SUBTITLE, Weight::Semibold));
+                });
+                ui.add_space(space::S12);
+                ui.label(text(title, font::HEADING, Weight::Semibold));
+                let _ = muted(ui, p, &details);
+                ui.add_space(space::S8);
+                ui.label(text(s.update_prompt_hint, font::BODY, Weight::Regular));
+                ui.add_space(space::S20);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let install =
+                        primary_button(ui, p, s.update_install, ControlSize::Large, true).clicked();
+                    if secondary_button(ui, p, s.update_later, ControlSize::Large, true).clicked() {
+                        ui.close();
+                    }
+                    install
+                })
+                .inner
+            });
+        if modal.inner || modal.should_close() {
+            self.updater.dismiss_prompt();
+        }
+        if modal.inner {
+            self.start_update_install();
+        }
+    }
+
     /// 取更新线程的结果，到了时间就自动查（登记之后、之后每 6 小时；有会话时不查）。
     fn poll_update(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
@@ -657,11 +717,7 @@ impl App {
             ctx.request_repaint();
         }
         let registered = self.device_code.is_some();
-        if !self.selftest
-            && self
-                .updater
-                .auto_due(now, registered, !self.views.is_empty())
-        {
+        if !self.selftest && self.updater.auto_due(now, registered, self.in_session()) {
             self.start_update_check(false);
         }
         if self.updater.busy() {
@@ -672,20 +728,14 @@ impl App {
         }
     }
 
-    /// 首页顶上的更新提示：有新版本、下载中、下载失败、已打开安装程序。会话进行中不显示。
+    /// 首页只提示下载和安装状态。用户推迟安装后，入口留在“更多”和“关于”。会话进行中不显示。
     fn update_notice(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        if !self.views.is_empty() {
+        if self.in_session() {
             return;
         }
         let (signal, glyph, line, button) = match &self.updater.state {
-            update::State::Available(m) => (
-                Signal::Direct,
-                icon::DOWNLOAD_SIMPLE,
-                s.update_notice
-                    .replace("{version}", &update::offer_caption(m)),
-                Some(s.update_install),
-            ),
+            update::State::Available(_) => return,
             update::State::Downloading { .. } => (
                 Signal::Direct,
                 icon::DOWNLOAD_SIMPLE,
@@ -3490,11 +3540,60 @@ impl App {
     fn settings_about(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         panel(ui, p, |ui| {
-            ui.label(format!(
-                "PeerDesk {} {}",
-                s.version,
-                update::version_caption()
-            ));
+            ui.horizontal(|ui| {
+                let mut blue = *p;
+                blue.ink = p.accent.solid;
+                let _ = brand_mark(ui, &blue, space::S44);
+                ui.vertical(|ui| {
+                    ui.label(text("PeerDesk", font::TITLE, Weight::Semibold));
+                    let _ = muted(
+                        ui,
+                        p,
+                        &format!("{}  {}", s.version, update::version_caption()),
+                    );
+                });
+            });
+            ui.add_space(space::S12);
+            ui.horizontal_wrapped(|ui| {
+                let click = self.updater.state.click();
+                let label = match self.updater.state {
+                    update::State::Failed(_) => s.check_update.to_owned(),
+                    update::State::DownloadFailed { .. } => s.update_retry.to_owned(),
+                    update::State::Opened(_) => s.update_install.to_owned(),
+                    _ => self.updater.state.label(s),
+                };
+                if primary_button(
+                    ui,
+                    p,
+                    &label,
+                    ControlSize::Medium,
+                    click != update::Click::Nothing,
+                )
+                .clicked()
+                {
+                    match click {
+                        update::Click::Check => self.start_update_check(true),
+                        update::Click::Install => self.start_update_install(),
+                        update::Click::Nothing => {}
+                    }
+                }
+                if link_button(ui, p, &format!("{}  {}", s.website, icon::ARROW_SQUARE_OUT))
+                    .clicked()
+                {
+                    open_url(update::WEBSITE);
+                }
+            });
+            if matches!(
+                self.updater.state,
+                update::State::Failed(_)
+                    | update::State::DownloadFailed { .. }
+                    | update::State::Opened(_)
+            ) {
+                let _ = muted(ui, p, &self.updater.state.label(s));
+            }
+            ui.add_space(space::S16);
+            ui.separator();
+            ui.add_space(space::S8);
             match self.fingerprint.clone() {
                 Ok(fp) => {
                     ui.horizontal(|ui| {
@@ -4008,6 +4107,7 @@ impl eframe::App for App {
             })
             .collect();
         self.terminal.show(ctx, &remotes);
+        self.update_prompt(ctx, &p);
         self.run_focus_queue(ctx);
         self.close_idle_quiet();
         for (r, os, name, peer_id) in remembered {

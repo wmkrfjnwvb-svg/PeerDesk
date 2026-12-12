@@ -871,6 +871,9 @@ pub struct Strings {
     /// 主窗口里的提示：有新版本，{version} 是“v0.1.0 · abc1234”。
     pub update_notice: &'static str,
     /// 提示旁的按钮：下载并安装。
+    pub update_later: &'static str,
+    pub update_prompt_hint: &'static str,
+    pub update_current: &'static str,
     pub update_install: &'static str,
     /// 正在下载，{percent} 是百分比。
     pub update_downloading: &'static str,
@@ -1746,6 +1749,9 @@ pub const ZH: Strings = Strings {
     update_bad_reply: "更新服务器的回复看不懂",
     update_none: "这台服务器不支持更新",
     update_notice: "有新版本 {version}",
+    update_later: "稍后再说",
+    update_prompt_hint: "下载完成后会校验安装包，再打开安装程序。",
+    update_current: "当前版本",
     update_install: "下载并安装",
     update_downloading: "正在下载新版本 {percent}%",
     update_download_failed: "新版本没有下载成功：{why}",
@@ -2386,6 +2392,9 @@ pub const EN: Strings = Strings {
     update_bad_reply: "The update server sent a reply we cannot read",
     update_none: "This server does not provide updates",
     update_notice: "New version {version} is available",
+    update_later: "Later",
+    update_prompt_hint: "PeerDesk will verify the download before opening the installer.",
+    update_current: "Current version",
     update_install: "Download and install",
     update_downloading: "Downloading the new version, {percent}%",
     update_download_failed: "The new version was not downloaded: {why}",

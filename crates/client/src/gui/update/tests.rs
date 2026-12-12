@@ -670,3 +670,24 @@ fn a_server_without_updates_says_up_to_date() {
     wait(&mut up, "空服务器");
     assert_eq!(up.state, State::UpToDate("0.0.9".into()));
 }
+
+#[test]
+fn popup_waits_for_idle_and_stays_dismissed_for_the_same_package() {
+    let mut updater = Updater::new(Instant::now(), ours());
+    assert!(updater.prompt(false).is_none());
+    let package = manifest("aaa1234", 2000);
+    updater.state = State::Available(package.clone());
+    assert!(updater.prompt(true).is_none());
+    assert_eq!(updater.prompt(false), Some(&package));
+    updater.dismiss_prompt();
+    assert!(updater.prompt(false).is_none());
+    assert_eq!(updater.state.click(), Click::Install);
+    updater.state = State::Checking;
+    updater.dismiss_prompt();
+    updater.state = State::Available(package);
+    assert!(updater.prompt(false).is_none());
+    let mut next = manifest("bbb1234", 3000);
+    next.sha256 = "01".repeat(32);
+    updater.state = State::Available(next.clone());
+    assert_eq!(updater.prompt(false), Some(&next));
+}
