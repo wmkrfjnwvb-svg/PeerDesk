@@ -16,7 +16,6 @@ final class Session: ObservableObject {
     @Published private(set) var controls = SessionControls()
     var connected: Bool { controls.authenticated }
     @Published private(set) var mac = false
-    @Published var typing = false
     @Published private(set) var history = DeviceHistory(data: UserDefaults.standard.data(forKey: "recent"))
     private var handle: OpaquePointer?
     private var timer: Timer?
@@ -92,7 +91,6 @@ final class Session: ObservableObject {
         handle = nil
         timer?.invalidate()
         timer = nil
-        typing = false
         controls = SessionControls()
         video = nil
         notice = message
@@ -123,14 +121,13 @@ final class Session: ObservableObject {
             case .quality(let rtt, let fps):
                 if connected { metrics = "\(route)  ·  \(rtt) ms  ·  \(fps) fps" }
             case .reconnecting(let attempt):
-                typing = false
                 metrics = String(localized: "Reconnecting…") + " \(attempt)"
             case .notice(let text):
                 notice = text
             case .ended(let ok, let text):
                 stop(ok ? "" : text ?? String(localized: "Session ended"))
                 return
-            case .display, .unknown: break
+            case .display, .viewOnly, .unknown: break
             }
         }
     }
@@ -140,6 +137,16 @@ final class Session: ObservableObject {
         return controls.change(change) { pd_display(handle, $0, $1) }
     }
 
+    func setViewOnly(_ enabled: Bool) -> Bool {
+        guard let handle else { return false }
+        return controls.setViewOnly(enabled) { pd_view_only(handle, $0) }
+    }
+
+    func setTyping(_ enabled: Bool, from inputID: UUID) {
+        guard inputID == controls.inputID else { return }
+        controls.setTyping(enabled)
+    }
+
     func setView(_ rect: CGRect, scale: CGFloat) {
         guard let handle, !rect.isEmpty else { return }
         pd_view(handle, Float(rect.minX), Float(rect.minY), Float(rect.width), Float(rect.height),
@@ -147,18 +154,19 @@ final class Session: ObservableObject {
                 UInt16(clamping: Int((rect.height * scale).rounded())))
     }
 
-    func touch(_ phase: Int32, _ points: [PDFinger], time: TimeInterval) -> [GestureChange] {
-        guard connected, let handle else { return [] }
+    func touch(_ phase: Int32, _ points: [PDFinger], time: TimeInterval, from inputID: UUID) -> [GestureChange] {
+        // 仅观看时核心仍需原始触点来识别本地缩放和平移，远端输入由核心统一丢弃。
+        guard controls.access != .pending, inputID == controls.inputID, let handle else { return [] }
         return points.withUnsafeBufferPointer { buffer in
             let json = pd_touch(handle, phase, buffer.baseAddress, buffer.count, UInt64(max(0, time) * 1000))
             return read(json, as: [GestureChange].self) ?? []
         }
     }
 
-    func type(_ text: String) {
-        guard connected, let handle else { return }
+    func type(_ text: String, from inputID: UUID) {
+        guard controls.acceptsKey(from: inputID), let handle else { return }
         if text == "\n" {
-            press(0x28)
+            press(0x28, from: inputID)
             return
         }
         for packet in text.inputPackets {
@@ -169,14 +177,14 @@ final class Session: ObservableObject {
         }
     }
 
-    func shortcut(_ action: RemoteShortcut) {
-        guard connected, let handle else { return }
+    func shortcut(_ action: RemoteShortcut, from inputID: UUID) {
+        guard controls.acceptsKey(from: inputID), let handle else { return }
         let sent = action.send(mac: mac) { code, down in pd_key(handle, code, down) }
         if !sent { stop(String(localized: "Input interrupted. Please retry.")) }
     }
 
-    func press(_ key: UInt16) {
-        guard connected, let handle, pd_key(handle, key, true) else { return }
+    func press(_ key: UInt16, from inputID: UUID) {
+        guard controls.acceptsKey(from: inputID), let handle, pd_key(handle, key, true) else { return }
         if !pd_key(handle, key, false) {
             stop(String(localized: "Input interrupted. Please retry."))
         }

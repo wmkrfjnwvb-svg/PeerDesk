@@ -6,12 +6,13 @@ enum SessionEvent: Decodable {
     case quality(Int, Int)
     case reconnecting(Int)
     case display(DisplayAvailability)
+    case viewOnly(Bool)
     case notice(String)
     case ended(Bool, String?)
     case unknown
 
     private enum Key: String, CodingKey {
-        case type, name, os, text, route, rtt_ms, fps, attempt, ok
+        case type, name, os, text, route, rtt_ms, fps, attempt, ok, restricted
     }
 
     init(from decoder: Decoder) throws {
@@ -27,6 +28,8 @@ enum SessionEvent: Decodable {
                             try fields.decodeIfPresent(Int.self, forKey: .fps) ?? 0)
         case "reconnecting":
             self = .reconnecting(try fields.decodeIfPresent(Int.self, forKey: .attempt) ?? 1)
+        case "view_only":
+            self = .viewOnly(try fields.decode(Bool.self, forKey: .restricted))
         case "display":
             // 此处 fps 是能力位，quality 中的同名字段才是实际帧率。
             self = .display(try DisplayAvailability(from: decoder))
@@ -70,8 +73,23 @@ enum DisplayChange {
     case mode(PictureMode)
 }
 
+enum RemoteAccess {
+    case pending, control, viewOnly, restricted
+}
+
 struct SessionControls {
     private(set) var authenticated = false
+    private var restricted: Bool?
+    private var localViewOnly = false
+    private(set) var inputID = UUID()
+    private(set) var typing = false
+
+    var access: RemoteAccess {
+        guard authenticated, let restricted else { return .pending }
+        if restricted { return .restricted }
+        return localViewOnly ? .viewOnly : .control
+    }
+
     private var advertised = DisplayAvailability.none
     var available: DisplayAvailability { authenticated ? advertised : .none }
     private(set) var frameRate = FrameRate.auto
@@ -85,11 +103,41 @@ struct SessionControls {
             // 换路也会重新握手。Rust 负责重发本次会话的偏好。
             authenticated = false
             advertised = .none
+            restricted = nil
+            resetInput()
+        case .viewOnly(let required):
+            if restricted != required {
+                restricted = required
+                resetInput()
+            }
         case .peer: authenticated = true
         case .display(let snapshot): advertised = snapshot
         case .ended: self = Self()
         case .quality, .notice, .unknown: break
         }
+    }
+
+    // 同一轮轮询可能包含断线和完整的新握手。即使最终权限相同，旧触点和按键也不能跨连接。
+    private mutating func resetInput() {
+        inputID = UUID()
+        typing = false
+    }
+
+    mutating func setTyping(_ enabled: Bool) {
+        typing = enabled && access == .control
+    }
+
+    func acceptsKey(from id: UUID) -> Bool {
+        id == inputID && typing && access == .control
+    }
+
+    mutating func setViewOnly(_ enabled: Bool, send: (Bool) -> Bool) -> Bool {
+        guard authenticated, restricted == false else { return false }
+        if enabled == localViewOnly { return true }
+        guard send(enabled) else { return false }
+        localViewOnly = enabled
+        resetInput()
+        return true
     }
 
     /// 仅记录核心接受的请求，不把请求值当作实测值。

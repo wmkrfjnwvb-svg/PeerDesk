@@ -11,8 +11,8 @@ struct RemoteScreen: View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 if !collapsed { toolbar }
-                DesktopCanvas(session: session, video: video, keyboardActive: session.typing && !showDisplay)
-                if session.typing { shortcuts }
+                DesktopCanvas(session: session, video: video, keyboardActive: session.controls.typing && !showDisplay)
+                if session.controls.typing { shortcuts }
             }
             .accessibilityHidden(!session.connected)
             .allowsHitTesting(session.connected)
@@ -66,7 +66,8 @@ struct RemoteScreen: View {
     }
 
     private var toolbar: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let inputID = session.controls.inputID
+        return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Text(verbatim: session.name).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
@@ -77,11 +78,13 @@ struct RemoteScreen: View {
                     }
                     .accessibilityLabel("Display")
                 }
-                Button { session.typing.toggle() } label: {
-                    Image(systemName: "keyboard").frame(width: 44, height: 44)
-                        .background(session.typing ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                if session.controls.access == .control {
+                    Button { session.setTyping(!session.controls.typing, from: inputID) } label: {
+                        Image(systemName: "keyboard").frame(width: 44, height: 44)
+                            .background(session.controls.typing ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .accessibilityLabel("Keyboard")
                 }
-                .accessibilityLabel("Keyboard")
                 Button { collapsed = true } label: {
                     Image(systemName: "chevron.up").frame(width: 44, height: 44)
                 }
@@ -106,23 +109,24 @@ struct RemoteScreen: View {
     }
 
     private var shortcuts: some View {
-        HStack(spacing: 6) {
+        let inputID = session.controls.inputID
+        return HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(RemoteShortcut.allCases, id: \.self) { action in
-                        Button { session.shortcut(action) } label: {
+                        Button { session.shortcut(action, from: inputID) } label: {
                             keyLabel(action.label(mac: session.mac))
                         }
                         .accessibilityLabel(action == .copy ? Text("Copy on remote computer") : Text("Paste on remote computer"))
                     }
                     ForEach(Array(["Esc", "Tab", "←", "↑", "↓", "→", "⌫"].enumerated()), id: \.offset) { index, title in
-                        Button { session.press([0x29, 0x2B, 0x50, 0x52, 0x51, 0x4F, 0x2A][index]) } label: {
+                        Button { session.press([0x29, 0x2B, 0x50, 0x52, 0x51, 0x4F, 0x2A][index], from: inputID) } label: {
                             keyLabel(title)
                         }
                     }
                 }
             }
-            Button { session.typing = false } label: {
+            Button { session.setTyping(false, from: inputID) } label: {
                 Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44)
             }
             .accessibilityLabel("Hide keyboard")
