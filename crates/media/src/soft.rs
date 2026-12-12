@@ -121,10 +121,14 @@ impl OpenH264Backend {
 
     /// 打开编码器：关掉 openh264 自己的码控，每帧的 QP 由调用方定。
     fn open(rates: Rates) -> Result<Encoder, BackendError> {
-        Self::open_with_complexity(rates, Complexity::Low)
+        Self::open_for_content(rates, Complexity::Low, true)
     }
 
-    fn open_with_complexity(rates: Rates, complexity: Complexity) -> Result<Encoder, BackendError> {
+    fn open_for_content(
+        rates: Rates,
+        complexity: Complexity,
+        detect_scene: bool,
+    ) -> Result<Encoder, BackendError> {
         let bps = u32::try_from(rates.bps).unwrap_or(u32::MAX);
         let fps = u16::try_from(rates.fps).unwrap_or(u16::MAX);
         let config = EncoderConfig::new()
@@ -142,6 +146,7 @@ impl OpenH264Backend {
             .qp(QpRange::new(qp::MIN_QP, qp::MAX_QP))
             // 级别决定码率上限；不指定时按分辨率自动选，小画面的上限很低。
             .level(Level::Level_5_2)
+            .scene_change_detect(detect_scene)
             .complexity(complexity)
             .debug(false);
         Encoder::with_api_config(OpenH264API::from_source(), config)
@@ -295,7 +300,15 @@ impl Reference {
     fn rebuild(&self, (w, h): (u16, u16), input: FrameInput<'_>) -> Option<OpenH264Backend> {
         let mut candidate = OpenH264Backend::new();
         candidate.rates = self.rates;
-        let enc = OpenH264Backend::open_with_complexity(self.rates, Complexity::High).ok()?;
+        // 上游在初始化时同时检查屏幕内容、场景检测和复杂度。
+        // 对照实验仅换第二种禁用 SCDPskip 的方式。重建的 IDR 仍必须字节匹配。
+        // 新编码器后续也会沿用场景检测选项，需单独验证运动和整屏切换。
+        let (complexity, detect_scene) = if cfg!(feature = "detail-cost") {
+            (Complexity::Low, false)
+        } else {
+            (Complexity::High, true)
+        };
+        let enc = OpenH264Backend::open_for_content(self.rates, complexity, detect_scene).ok()?;
         candidate.enc = Some((w, h, enc));
         let key = candidate.ready(
             input,
