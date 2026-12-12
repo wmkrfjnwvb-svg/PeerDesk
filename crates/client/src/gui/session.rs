@@ -943,9 +943,14 @@ pub struct FrameSlot {
     monitors: Mutex<(Option<Monitor>, Vec<Monitor>)>,
     frames: AtomicU64,
     size: AtomicU32,
+    view_limit: AtomicBool,
 }
 
 impl FrameSlot {
+    pub(super) fn supports_view_limit(&self) -> bool {
+        self.view_limit.load(Ordering::Relaxed)
+    }
+
     /// 取走最新的画面（没有新画面时为 `None`）。
     pub fn take(&self) -> Option<Picture> {
         self.image
@@ -1019,6 +1024,11 @@ impl ScreenSink for GuiSink {
         let index = peerdesk_net::monitors::choose(list, selection.0)?;
         *selection = (list.get(usize::from(index)).copied(), list.to_vec());
         Ok(index)
+    }
+
+    fn view_limit_supported(&mut self, supported: bool) {
+        self.slot.view_limit.store(supported, Ordering::Relaxed);
+        (self.repaint)();
     }
 
     fn present(&mut self, picture: &Picture) {
@@ -1488,6 +1498,8 @@ impl ViewEnv for GuiEnv {
     }
 
     fn sink(&self) -> Box<dyn ScreenSink> {
+        // 自动重连沿用 FrameSlot。新一轮协商前不沿用上一个对端的能力。
+        self.sink.slot.view_limit.store(false, Ordering::Relaxed);
         Box::new(self.sink.clone())
     }
 

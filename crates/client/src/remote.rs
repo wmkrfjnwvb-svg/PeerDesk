@@ -84,6 +84,7 @@ pub(crate) fn session(identity: &Identity, policy: &Policy, auth: Auth) -> Sessi
             // 被控端没有执行器时自己去掉这一位（见 peerdesk_net::host）
             .with(Caps::POWER)
             .with(Caps::VIEW_SIZE)
+            .with(Caps::VIEW_LIMIT)
             .with(Caps::TRANSPORT_CC)
             .with(Caps::PROBE_TRAIN)
             .with(Caps::PROBE_ID)

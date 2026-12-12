@@ -108,6 +108,8 @@ pub struct Viewer {
     fullscreen: bool,
     /// 按原始大小显示（最清楚）；默认放大铺满窗口。
     original: bool,
+    /// 传输上限跟随观看窗口，重连不重置。
+    resolution: super::viewsize::Resolution,
     /// 界面这边显示远程画面的耗时（每 5 秒一行日志）。
     display: DisplayLog,
     /// 连谁、密码：工具条上打开终端、文件时另连一条不要画面的连接用。
@@ -327,6 +329,7 @@ impl Viewer {
             assistant_at: None,
             fullscreen: false,
             original: false,
+            resolution: super::viewsize::Resolution::default(),
             display: DisplayLog::new(Instant::now()),
             origin: None,
             power: super::power::PowerFlow::new(),
@@ -765,6 +768,7 @@ impl Viewer {
                 self.quality = Some(q.clone());
             }
             if let super::session::ViewEvent::Connected { peer, route, .. } = &event {
+                self.resend_resolution();
                 self.peer_id.clone_from(peer);
                 outcome.peer_id.clone_from(peer);
                 self.mover.connected(*route);
@@ -864,6 +868,7 @@ impl Viewer {
         let ready = live && (self.showing_yuv || self.texture.is_some());
         let mut control = ready && !self.handle.view_only();
         let mut switch_monitor = None;
+        let mut local_resolution = false;
         let at = self
             .assistant_at
             .unwrap_or_else(|| screen.center_top() + vec2(0.0, 8.0));
@@ -1286,19 +1291,18 @@ impl Viewer {
                                 self.fullscreen,
                             ));
                         }
-                        // 原始大小：一个远程像素对应一个屏幕像素，字最清楚；铺满窗口时放大会变软
-                        if toolbar_toggle(
+                        let button = toolbar_menu(
                             ui,
                             &p,
                             icon::NUMBER_SQUARE_ONE,
-                            s.original_size,
-                            self.original,
+                            s.stream_resolution,
                             true,
-                        )
-                        .clicked()
-                        {
-                            self.original = !self.original;
-                        }
+                        );
+                        let menu = egui::Popup::menu(&button);
+                        local_resolution = button.clicked()
+                            || button.is_pointer_button_down_on()
+                            || menu.is_open();
+                        local_resolution |= menu.show(|ui| self.resolution_menu(ui, s)).is_some();
                         if toolbar_toggle(ui, &p, icon::CHART_BAR, s.stats, self.overlay, true)
                             .clicked()
                         {
@@ -1397,13 +1401,12 @@ impl Viewer {
             .frame(Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| {
                 let avail = ui.max_rect();
-                // 告诉被控端显示区域多大（像素），它按这个大小编码；原始大小时不限
-                let want = if self.original {
-                    (0, 0)
-                } else {
-                    super::viewsize::pixels(avail.width(), avail.height(), ctx.pixels_per_point())
-                };
-                if let Some(size) = self.sizer.update(Instant::now(), want) {
+                let viewport =
+                    super::viewsize::pixels(avail.width(), avail.height(), ctx.pixels_per_point());
+                if let Some(size) =
+                    self.sizer
+                        .request(Instant::now(), viewport, self.original, self.resolution)
+                {
                     self.handle.set_view(size);
                 }
                 if self.sizer.is_pending() {
@@ -1617,6 +1620,13 @@ impl Viewer {
         }
         // 恢复控制的点击本身、同一帧的触摸和粘贴仍留在本机。
         control &= matches!(self.phase, ViewPhase::Connected { .. });
+        // 选择尺寸或点击画面关闭菜单时，触摸、键盘和粘贴也留在本机。
+        if control && local_resolution {
+            if let Some(event) = self.input.release_all() {
+                let _ = self.handle.send(event);
+            }
+            control = false;
+        }
         outcome.pasted = super::paste::FILE_CHANNEL_PASTE
             && control
             && ctx.input(|i| i.events.iter().any(super::input::is_paste));
@@ -1778,6 +1788,43 @@ impl Viewer {
             let _ = self.handle.answer_relay(answer);
         }
         outcome.relay_auto |= answer == RelayAnswer::Use && self.relay_remember;
+    }
+
+    /// 同一个窗口可能换了新的 ViewHandle，不能等下次调整窗口才恢复请求。
+    fn resend_resolution(&self) {
+        if let Some(size) = self.sizer.sent() {
+            self.handle.set_view(size);
+        }
+    }
+
+    fn resolution_menu(&mut self, ui: &mut egui::Ui, s: &Strings) {
+        use super::viewsize::Resolution;
+        let supported = self.handle.frames().supports_view_limit();
+        let active = self.resolution.active(supported);
+        ui.set_width(245.0);
+        ui.strong(s.stream_resolution);
+        let mut option = |ui: &mut egui::Ui, choice, text: &str| {
+            if ui.selectable_label(active == choice, text).clicked() {
+                self.resolution = choice;
+                ui.close();
+            }
+        };
+        option(ui, Resolution::Auto, s.resolution_auto);
+        option(ui, Resolution::Native, s.resolution_native);
+        ui.add_enabled_ui(supported, |ui| {
+            for limit in peerdesk_core::scale::ViewLimit::ALL {
+                let (w, h) = limit.size();
+                option(ui, Resolution::Limit(limit), &format!("{w} × {h}"));
+            }
+        });
+        ui.separator();
+        let _ = ui.checkbox(&mut self.original, s.original_size);
+        let hint = if supported {
+            s.resolution_hint
+        } else {
+            s.resolution_unsupported
+        };
+        ui.add(egui::Label::new(RichText::new(hint).small()).wrap());
     }
 
     fn forward_input(&mut self, ctx: &egui::Context, picture: Option<Rect>, control: bool) {
