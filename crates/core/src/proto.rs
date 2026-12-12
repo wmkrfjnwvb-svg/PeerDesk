@@ -329,6 +329,8 @@ impl Caps {
     pub const VIEW_SIZE: Caps = Caps(1 << 22);
     /// 在 View 流使用明确的分辨率上限（见 [`crate::scale::ViewLimit`]）。
     pub const VIEW_LIMIT: Caps = Caps(1 << 5);
+    /// 在 View 流请求单次会话帧率上限，在被控端统计末尾报告实际采用的档位。
+    pub const VIEW_FPS: Caps = Caps(1 << 4);
     /// 发送端的网络控制器（见 [`crate::cc`]）：接收端在反馈里发到达报告、能收探测的填充包。
     pub const TRANSPORT_CC: Caps = Caps(1 << 23);
     /// 接收端按组测填充包的包串速率（包里带组号）、随反馈带回：给以后画面静止时的低成本探测用（链路在静止时
@@ -382,6 +384,7 @@ impl Caps {
             | Self::FILE_DIRS.0
             | Self::VIEW_SIZE.0
             | Self::VIEW_LIMIT.0
+            | Self::VIEW_FPS.0
             | Self::TRANSPORT_CC.0
             | Self::PROBE_TRAIN.0
             | Self::PROBE_ID.0
@@ -412,6 +415,17 @@ impl Caps {
     #[must_use]
     pub const fn supports_view_limit(self) -> bool {
         self.has(Self::H264.with(Self::VIEW_SIZE).with(Self::VIEW_LIMIT))
+    }
+
+    /// 需要有序的 View 记录和实际调节上限的反馈。
+    #[must_use]
+    pub const fn supports_view_fps(self) -> bool {
+        self.has(
+            Self::H264
+                .with(Self::VIEW_SIZE)
+                .with(Self::HOST_STATS)
+                .with(Self::VIEW_FPS),
+        )
     }
 
     /// 在收发边界检查协商结果，防止重连老端时复用上一条连接的预设编号。
@@ -932,6 +946,7 @@ mod tests {
             ("VIEW_SIZE", Caps::VIEW_SIZE),
             ("MONITORS", Caps::MONITORS),
             ("VIEW_LIMIT", Caps::VIEW_LIMIT),
+            ("VIEW_FPS", Caps::VIEW_FPS),
             ("TRANSPORT_CC", Caps::TRANSPORT_CC),
             ("PROBE_TRAIN", Caps::PROBE_TRAIN),
             ("PROBE_ID", Caps::PROBE_ID),

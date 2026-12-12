@@ -2,6 +2,7 @@
 //! 逻辑在 `coords`、`input`、`state`、`stats`、`session` 里。
 
 mod connecting;
+mod frame_rate;
 
 use std::time::{Duration, Instant};
 
@@ -396,12 +397,14 @@ impl Viewer {
             return;
         };
         let sound = self.handle.sound();
+        let rate = self.handle.view_fps();
         let _ = self
             .handle
             .send(peerdesk_core::input::InputEvent::ReleaseAll);
         self.handle.stop();
         self.handle = again(monitor);
         self.handle.set_sound(sound);
+        self.handle.set_view_fps(rate);
         self.phase = ViewPhase::Connecting;
         self.connection = 0;
         self.clear_picture();
@@ -795,6 +798,7 @@ impl Viewer {
             }
             if let super::session::ViewEvent::Connected { peer, route, .. } = &event {
                 self.resend_resolution();
+                self.quality = None;
                 self.peer_id.clone_from(peer);
                 outcome.peer_id.clone_from(peer);
                 self.mover.connected(*route);
@@ -900,7 +904,7 @@ impl Viewer {
         let ready = live && (self.showing_yuv || self.texture.is_some());
         let mut control = ready && !self.handle.view_only();
         let mut switch_monitor = None;
-        let mut local_resolution = false;
+        let mut local_display_menu = false;
         let at = self
             .assistant_at
             .unwrap_or_else(|| screen.center_top() + vec2(0.0, 8.0));
@@ -1326,18 +1330,26 @@ impl Viewer {
                                 self.fullscreen,
                             ));
                         }
-                        let button = toolbar_menu(
-                            ui,
-                            &p,
-                            icon::NUMBER_SQUARE_ONE,
-                            s.stream_resolution,
-                            true,
-                        );
-                        let menu = egui::Popup::menu(&button);
-                        local_resolution = button.clicked()
+                        let button =
+                            toolbar_menu(ui, &p, icon::NUMBER_SQUARE_ONE, s.stream_settings, true);
+                        // 调帧率后保持菜单打开，看得到下一次被控端报告，也可连续切换。
+                        let menu = egui::Popup::menu(&button)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                        local_display_menu = button.clicked()
                             || button.is_pointer_button_down_on()
                             || menu.is_open();
-                        local_resolution |= menu.show(|ui| self.resolution_menu(ui, s)).is_some();
+                        local_display_menu |= menu
+                            .show(|ui| {
+                                ui.set_width(245.0);
+                                egui::ScrollArea::vertical()
+                                    .max_height((screen.height() - 84.0).max(100.0))
+                                    .show(ui, |ui| {
+                                        frame_rate::show(ui, self, s);
+                                        ui.separator();
+                                        self.resolution_menu(ui, s);
+                                    });
+                            })
+                            .is_some();
                         if toolbar_toggle(ui, &p, icon::CHART_BAR, s.stats, self.overlay, true)
                             .clicked()
                         {
@@ -1631,8 +1643,8 @@ impl Viewer {
         }
         // 恢复控制的点击本身、同一帧的触摸和粘贴仍留在本机。
         control &= matches!(self.phase, ViewPhase::Connected { .. });
-        // 选择尺寸或点击画面关闭菜单时，触摸、键盘和粘贴也留在本机。
-        if control && local_resolution {
+        // 选择帧率、尺寸或点击画面关闭菜单时，触摸、键盘和粘贴也留在本机。
+        if control && local_display_menu {
             if let Some(event) = self.input.release_all() {
                 let _ = self.handle.send(event);
             }
@@ -1819,7 +1831,6 @@ impl Viewer {
         use super::viewsize::Resolution;
         let supported = self.handle.frames().supports_view_limit();
         let active = self.resolution.active(supported);
-        ui.set_width(245.0);
         ui.strong(s.stream_resolution);
         let mut option = |ui: &mut egui::Ui, choice, text: &str| {
             if ui.selectable_label(active == choice, text).clicked() {
@@ -1836,7 +1847,9 @@ impl Viewer {
             }
         });
         ui.separator();
-        let _ = ui.checkbox(&mut self.original, s.original_size);
+        if ui.checkbox(&mut self.original, s.original_size).changed() {
+            ui.close();
+        }
         let hint = if supported {
             s.resolution_hint
         } else {

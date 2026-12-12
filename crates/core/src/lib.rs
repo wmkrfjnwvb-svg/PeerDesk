@@ -69,6 +69,7 @@ pub mod trace;
 pub mod transport;
 pub mod update;
 pub mod video;
+pub mod view_fps;
 pub mod wire;
 
 pub use error::Error;

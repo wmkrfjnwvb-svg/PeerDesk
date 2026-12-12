@@ -16,6 +16,7 @@ use peerdesk_core::screen::Screen;
 use peerdesk_core::session::{Session, SessionConfig, State};
 use peerdesk_core::trace::{Stage, TraceId, Tracer};
 use peerdesk_core::video::{TileDecoder, VideoDecoder};
+use peerdesk_core::view_fps::ViewFps;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
@@ -39,6 +40,11 @@ const SILENCE_LOST_US: u64 = 3_000_000;
 pub trait ScreenSink: Send {
     /// 握手后通知观看窗口能否请求固定传输上限，与文件管理权限无关。
     fn view_limit_supported(&mut self, _supported: bool) {}
+
+    /// 仅协商通过后订阅本次观看的帧率请求。没有观看窗口的调用方无需提供。
+    fn view_fps(&mut self) -> Option<tokio::sync::watch::Receiver<ViewFps>> {
+        None
+    }
 
     /// 画面有更新。`picture` 是解码器给的格式（NV12 或 RGB）：界面把 NV12 交给显卡转颜色。
     fn present(&mut self, picture: &Picture);
@@ -415,6 +421,26 @@ async fn handshake(
     Ok((ctrl_send, ctrl_recv, suite, caps))
 }
 
+/// 尺寸与帧率共用有序 View 流，避免并发开流让旧请求覆盖后一次选择。
+async fn send_view_record(
+    link: &Link,
+    stream: &mut Option<quinn::SendStream>,
+    (w, h): (u16, u16),
+) -> Result<(), NetError> {
+    let send = match stream {
+        Some(send) => send,
+        None => {
+            let (mut send, _recv) = link.open_stream().await?;
+            write_kind(&mut send, StreamKind::View).await?;
+            stream.insert(send)
+        }
+    };
+    let packed = (u32::from(w) << 16) | u32::from(h);
+    send.write_all(&packed.to_be_bytes())
+        .await
+        .map_err(|e| NetError::Closed(e.to_string()))
+}
+
 /// 在一条已建立的连接上运行控制端会话。
 #[allow(clippy::too_many_lines)]
 pub async fn run(
@@ -481,10 +507,19 @@ pub async fn run(
     };
 
     // 画面区域：变了就写给被控端（第一次写时开流）。一开始就发一次当前值。
-    sink.view_limit_supported(caps.supports_view_limit());
     let mut view_rx = opts.view.clone().filter(|_| caps.has(Caps::VIEW_SIZE));
     let mut view_stream: Option<quinn::SendStream> = None;
     let mut view_pending = view_rx.is_some();
+    let mut fps_rx = if caps.supports_view_fps() {
+        sink.view_fps()
+    } else {
+        None
+    };
+    sink.view_limit_supported(caps.supports_view_limit());
+    // 每次重新握手都订阅当前值。新会话默认自适应，无需发送多余记录。
+    let mut fps_pending = fps_rx
+        .as_mut()
+        .is_some_and(|rx| *rx.borrow_and_update() != ViewFps::Adaptive);
 
     // 声音：开关打开时开一条声音流（开着被控端就发），关掉时关流。
     let mut audio_switch = opts.audio.clone().filter(|_| caps.has(Caps::AUDIO));
@@ -682,22 +717,27 @@ pub async fn run(
                     continue;
                 };
                 let (w, h) = caps.view_request(*rx.borrow());
-                if view_stream.is_none() {
-                    let (mut send, _recv) = link.open_stream().await?;
-                    write_kind(&mut send, StreamKind::View).await?;
-                    view_stream = Some(send);
+                send_view_record(&link, &mut view_stream, (w, h)).await?;
+                if let Some(limit) = peerdesk_core::scale::ViewLimit::from_request((w, h)) {
+                    crate::note!(info, "传输分辨率上限 {:?}", limit.size());
+                } else {
+                    crate::note!(info, "画面区域 {w}×{h}（0×0 表示不限）");
                 }
-                if let Some(send) = view_stream.as_mut() {
-                    let packed = (u32::from(w) << 16) | u32::from(h);
-                    send.write_all(&packed.to_be_bytes())
-                        .await
-                        .map_err(|e| NetError::Closed(e.to_string()))?;
-                    if let Some(limit) = peerdesk_core::scale::ViewLimit::from_request((w, h)) {
-                        crate::note!(info, "传输分辨率上限 {:?}", limit.size());
-                    } else {
-                        crate::note!(info, "画面区域 {w}×{h}（0×0 表示不限）");
-                    }
+            }
+            ok = async {
+                match fps_rx.as_mut() {
+                    Some(_) if fps_pending => true,
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending().await,
                 }
+            }, if fps_rx.is_some() => {
+                fps_pending = false;
+                let Some(rx) = fps_rx.as_mut().filter(|_| ok) else {
+                    fps_rx = None;
+                    continue;
+                };
+                let request = *rx.borrow_and_update();
+                send_view_record(&link, &mut view_stream, (0, request.code())).await?;
             }
             changed = async {
                 match audio_switch.as_mut() {
@@ -778,7 +818,10 @@ pub async fn run(
                     }
                     // 被控端每秒的状态（详情面板）
                     Channel::Control => match peerdesk_core::stats::HostStats::decode(&payload) {
-                        Ok(stats) => {
+                        Ok(mut stats) => {
+                            if !caps.supports_view_fps() {
+                                stats.view_fps = None;
+                            }
                             host_stats = Some(stats);
                             host_fresh = true;
                         }
