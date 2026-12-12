@@ -1,0 +1,113 @@
+import Foundation
+
+enum SessionEvent: Decodable {
+    case connected(String?)
+    case peer(String?, String?)
+    case quality(Int, Int)
+    case reconnecting(Int)
+    case display(DisplayAvailability)
+    case notice(String)
+    case ended(Bool, String?)
+    case unknown
+
+    private enum Key: String, CodingKey {
+        case type, name, os, text, route, rtt_ms, fps, attempt, ok
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Key.self)
+        switch try fields.decode(String.self, forKey: .type) {
+        case "connected":
+            self = .connected(try fields.decodeIfPresent(String.self, forKey: .route))
+        case "peer":
+            self = .peer(try fields.decodeIfPresent(String.self, forKey: .name),
+                         try fields.decodeIfPresent(String.self, forKey: .os))
+        case "quality":
+            self = .quality(try fields.decode(Int.self, forKey: .rtt_ms),
+                            try fields.decode(Int.self, forKey: .fps))
+        case "reconnecting":
+            self = .reconnecting(try fields.decodeIfPresent(Int.self, forKey: .attempt) ?? 1)
+        case "display":
+            // 此处 fps 是能力位，quality 中的同名字段才是实际帧率。
+            self = .display(try DisplayAvailability(from: decoder))
+        case "notice":
+            self = .notice(try fields.decodeIfPresent(String.self, forKey: .text) ?? "")
+        case "ended":
+            self = .ended(try fields.decodeIfPresent(Bool.self, forKey: .ok) ?? false,
+                          try fields.decodeIfPresent(String.self, forKey: .text))
+        default:
+            self = .unknown
+        }
+    }
+}
+
+struct DisplayAvailability: Decodable, Equatable {
+    let fps, picture, resolution: Bool
+    static let none = Self(fps: false, picture: false, resolution: false)
+    var any: Bool { fps || picture || resolution }
+}
+
+enum FrameRate: Int32, CaseIterable {
+    case auto = 0, fps30 = 30, fps60 = 60, fps144 = 144, fps240 = 240, fps360 = 360
+}
+
+enum StreamResolution: Int32, CaseIterable {
+    case auto = 0, native = 1, p720 = 720, p1080 = 1080, p1440 = 1440, p2160 = 2160
+}
+
+enum PictureQuality: Int32, CaseIterable {
+    case auto = 0, smooth, hd, ultra, original
+}
+
+enum PictureMode: Int32, CaseIterable {
+    case everyday = 0, design = 16
+}
+
+enum DisplayChange {
+    case frameRate(FrameRate)
+    case resolution(StreamResolution)
+    case quality(PictureQuality)
+    case mode(PictureMode)
+}
+
+struct SessionControls {
+    private(set) var authenticated = false
+    private var advertised = DisplayAvailability.none
+    var available: DisplayAvailability { authenticated ? advertised : .none }
+    private(set) var frameRate = FrameRate.auto
+    private(set) var resolution = StreamResolution.auto
+    private(set) var quality = PictureQuality.auto
+    private(set) var mode = PictureMode.everyday
+
+    mutating func receive(_ event: SessionEvent) {
+        switch event {
+        case .connected, .reconnecting:
+            // 换路也会重新握手。Rust 负责重发本次会话的偏好。
+            authenticated = false
+            advertised = .none
+        case .peer: authenticated = true
+        case .display(let snapshot): advertised = snapshot
+        case .ended: self = Self()
+        case .quality, .notice, .unknown: break
+        }
+    }
+
+    /// 仅记录核心接受的请求，不把请求值当作实测值。
+    mutating func change(_ change: DisplayChange, send: (Int32, Int32) -> Bool) -> Bool {
+        switch change {
+        case .frameRate(let next):
+            guard available.fps, send(1, next.rawValue) else { return false }
+            frameRate = next
+        case .resolution(let next):
+            guard available.resolution, send(3, next.rawValue) else { return false }
+            resolution = next
+        case .quality(let next):
+            guard available.picture, send(2, mode.rawValue + next.rawValue) else { return false }
+            quality = next
+        case .mode(let next):
+            guard available.picture, send(2, next.rawValue + quality.rawValue) else { return false }
+            mode = next
+        }
+        return true
+    }
+}
