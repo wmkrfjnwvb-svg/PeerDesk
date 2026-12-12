@@ -135,18 +135,19 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     // —— 连接页 ——
 
-    fun setServer(v: String) = _ui.update { it.copy(server = v) }
+    fun setServer(v: String) = _ui.update { it.editTarget(server = v) }
     fun toggleAdvanced() = _ui.update { it.copy(advancedOpen = !it.advancedOpen) }
 
     /** 失败提示里的“服务器设置”：展开高级设置，让用户核对自己的服务器地址。 */
     fun openAdvanced() = _ui.update { it.copy(advancedOpen = true) }
-    fun setCode(v: String) = _ui.update { it.copy(code = sanitizeCode(v)) }
+    fun setCode(v: String) = _ui.update { it.editTarget(code = v) }
     fun setPassword(v: String) = _ui.update { it.copy(password = v) }
 
     /** 点 Connect（或失败提示里的“重试”）：记住服务器地址，进会话页（真正连接在 SurfaceView 创建后）。
      *  服务器空着就用官方服务器；以前存过自己的服务器的用户照常用自己的。 */
     fun connect() {
         val s = _ui.value
+        if (s.phase != Phase.Connect || !canStartConnection(s.code, s.password)) return
         // 记住服务器、设备码和密码（密码加密后再存），下次不用重输
         val sealed = s.password.takeIf { it.isNotEmpty() }?.let(SecretStore::encrypt)
         prefs.edit()
