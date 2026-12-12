@@ -1,6 +1,6 @@
 # 02　首幅颜色表的逐行预测实验
 
-2026-12-12。旧 [map.rs](../../crates/e2e/src/palette/map.rs) 对照取 `4ffd54407ea224023497b927f520ee2f122c311c`，文件对象 `06baeb696c57abb9373da3c061bb2080cc25e2e1`。独立候选 `b61a032b356571f78b1e5f3ff19202bf28283d23`。只测色层与软件首幅 IDR，未接入默认编码、传输或产品协议。
+2026-12-12。旧 [map.rs](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/4ffd54407ea224023497b927f520ee2f122c311c/crates/e2e/src/palette/map.rs) 对照取 `4ffd54407ea224023497b927f520ee2f122c311c`，文件对象 `06baeb696c57abb9373da3c061bb2080cc25e2e1`。独立候选 `b61a032b356571f78b1e5f3ff19202bf28283d23`。只测色层与软件首幅 IDR，未接入默认编码、传输或产品协议。
 
 **结论**　在 1440×900 的 RealisticDesktop 种子 1 至 12 上，四个已测固定 QP 中，令所有样本达到 38 dB 且平均封包最小的选择，旧方案为 QP 28、53009.92 B，候选为 QP 30、44876.75 B，节约 15.34%。候选最低 38.095590 dB，低于旧方案 QP 28 的最低值 38.373354 dB。同 QP 30 对照，平均多花 675 B，达标数由 0 变成 12。1920×1080 有反例，不能据此默认启用或取消实际回解校验。
 
@@ -49,7 +49,7 @@
 ## 工作记录和复验
 
 - 种子 1、1440×900、QP 29 先单独增减颜色。精确计数只保留前两种非背景色得到 105336 B、36.339029 dB。第四种非背景色加入原表，固定底色得到 47929 B、37.978531 dB，仅对两端同色的水平段改用该色填充得到 47679 B、37.998023 dB，均失败。索引横向分列或按块反转也没有减小主样本。改用同列三点线性检测后才观察到跨 QP 收益。
-- 独立单核 Rust 1.97.0，`-O -Ccodegen-units=1`。对照与候选分别作为同一临时基准的两个模块，共用该分支 indices 和只读的项目 rlib。以 [first_frame_cost.rs](../../crates/e2e/examples/first_frame_cost.rs) 的 direct 函数为基础，将后端改为 `OpenH264Backend::experimental_main_cabac()`，固定 30 fps、20 Mbps 初始化、无限制帧预算，逐点强制 IDR。此处只测编码结果，无网络限额推断。对每幅输入按 28、29、30、31 顺序，对两模块各执行 `Layer::split → compress → direct → FrameHeader::parse → H264Decoder::decode → Layer::read → apply`。每个新模式包另送旧模块，确认被拒绝。128 个完整测点均返回结果。
+- 独立单核 Rust 1.97.0，`-O -Ccodegen-units=1`。对照与候选分别作为同一临时基准的两个模块，共用该分支 indices 和只读的项目 rlib。以 [first_frame_cost.rs](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/4ffd54407ea224023497b927f520ee2f122c311c/crates/e2e/examples/first_frame_cost.rs) 的 direct 函数为基础，将后端改为 `OpenH264Backend::experimental_main_cabac()`，固定 30 fps、20 Mbps 初始化、无限制帧预算，逐点强制 IDR。此处只测编码结果，无网络限额推断。对每幅输入按 28、29、30、31 顺序，对两模块各执行 `Layer::split → compress → direct → FrameHeader::parse → H264Decoder::decode → Layer::read → apply`。每个新模式包另送旧模块，确认被拒绝。128 个完整测点均返回结果。
 - 平均 CPU 时间取逻辑核 2 的 Linux `/proc/thread-self/schedstat` 首字段累计运行纳秒。1440×900 种子 1、QP 30，预热一次，每组分别循环 50 次色层操作、12 次编码或回解，两种先后顺序各四组。下表为主调用线程每次平均微秒，含分配，不含源生成和 PSNR。编码器工作线程若存在不在此值内。共享机顺序对编解码计时影响明显，无法据此宣称整体提速。色层拆分加压缩从 8680 到 9472 微秒，增加 792 微秒。
 
 |方案|拆分|压缩|仅色层读回和叠加|I420 与 IDR 编码|含色层的完整回解|

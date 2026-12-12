@@ -1,6 +1,6 @@
 # 00　容量估计与帧反馈的边界
 
-2026-12-12。起点 `45aa54e`。本次只分离按帧码控中的容量更新。仍由同一个 [FrameCc](../../crates/core/src/framecc.rs) 依次处理包、帧和探测组。没有更改采样判据、网络策略、编解码器、世界或验收门槛。
+2026-12-12。起点 `45aa54e`。本次只分离按帧码控中的容量更新。仍由同一个 [FrameCc](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/e0dedda19e4bd00e538c34e9cdd083d7fca06a5c/crates/core/src/framecc.rs) 依次处理包、帧和探测组。没有更改采样判据、网络策略、编解码器、世界或验收门槛。
 
 ## 先修复倒置的码率上下限
 
@@ -10,7 +10,7 @@
 
 ## 数据和职责
 
-提交 `74a96466d5a779291a3b5ca6259cec6fba3e6ee1` 增加内部 [CapacityEstimate](../../crates/core/src/framecc/capacity.rs)，保留 `framecc::Sample` 和 `FrameCc` 的公开入口。
+提交 `74a96466d5a779291a3b5ca6259cec6fba3e6ee1` 增加内部 [CapacityEstimate](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/e0dedda19e4bd00e538c34e9cdd083d7fca06a5c/crates/core/src/framecc/capacity.rs)，保留 `framecc::Sample` 和 `FrameCc` 的公开入口。
 
 - `FrameCc` 持有帧、探测组、逐包交付证据和抖动。它按原顺序分类、结算、记录，再向调用者提供码率和节奏。按字节比较时仍先把容量整数除以 8，避免改变边界舍入。
 - `CapacityEstimate` 只持有当前容量、上下限、测量次数和连续偏低次数。构造与重配共用 `set_bounds`，收紧后裁到允许范围，放宽不自动升速。重配不清空历史。
@@ -28,7 +28,7 @@
 
 使用单线程 rustc 在独立目录编译本树的 framecc 与 estimator 模块，其他模块只读复用预编译依赖。改前 41 项通过，修复构造后 42 项，拆分后 45 项。rustfmt 检查通过。原画质重配测试仅调整私有计数的访问位置，预期不变。
 
-[常驻回归](../../crates/core/src/framecc/capacity_tests.rs) 保留拆分前 11 步实际整数输出，包含一次收紧和一次放宽。每步分别检查容量、目标码率和发送节奏，另测饱和乘法及重配历史。示例中 1000003 bps 收到强下界后输出依次为 1500004、1050002、2625007 bps。
+[常驻回归](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/e0dedda19e4bd00e538c34e9cdd083d7fca06a5c/crates/core/src/framecc/capacity_tests.rs) 保留拆分前 11 步实际整数输出，包含一次收紧和一次放宽。每步分别检查容量、目标码率和发送节奏，另测饱和乘法及重配历史。示例中 1000003 bps 收到强下界后输出依次为 1500004、1050002、2625007 bps。
 
 另用临时双实现测试把 `5c7f0b1` 与拆分版放入同一进程。三种网络画像各跑普通、上下限倒置、固定上限及极大整数四种初态。每组 2048 轮，以固定种子的同一序列输入三类样本、动态边界、起步探测、1 至 8 个原包或探测包、分两次返回的报告和时钟事件。每轮在样本或配置变更后、两次报告后及定时处理后各检查一次。加上每组初态，合计 98316 个检查点。容量、目标码率、节奏、抖动、状态行、逐帧速率样本、最近受限帧、已闭合服务、下界、测量记录、探测结果及日志均一致。
 
