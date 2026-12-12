@@ -1,6 +1,6 @@
 //! 观看窗口的帧率选项。展示上次收到的调节上限，不能把刚选择的目标当成已生效。
 
-use super::{Strings, Viewer};
+use super::{options, Palette, Strings};
 use eframe::egui;
 use peerdesk_core::stats::HostStats;
 use peerdesk_core::view_fps::ViewFps;
@@ -29,37 +29,34 @@ fn status_line(choice: ViewFps, stats: Option<&HostStats>, s: &Strings) -> Strin
     line
 }
 
-pub(super) fn show(ui: &mut egui::Ui, viewer: &Viewer, s: &Strings) {
-    let supported = viewer.handle.frames().supports_view_fps();
-    let stats = viewer.quality.as_ref().and_then(|q| q.host.as_ref());
-    let mut choice = if supported {
-        viewer.handle.view_fps()
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    s: &Strings,
+    stats: Option<&HostStats>,
+    supported: bool,
+    choice: &mut ViewFps,
+) {
+    options::heading(ui, p, s.fps_limit);
+    let rates = ViewFps::ALL.map(|rate| {
+        let label = rate
+            .cap()
+            .map_or_else(|| s.fps_adaptive.to_owned(), |cap| cap.to_string());
+        (rate, label, supported && available(rate, stats))
+    });
+    let active = if supported {
+        *choice
     } else {
         ViewFps::Adaptive
     };
-    ui.strong(s.fps_limit);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for rate in ViewFps::ALL {
-            let label = rate
-                .cap()
-                .map_or_else(|| s.fps_adaptive.to_owned(), |cap| cap.to_string());
-            let button = egui::Button::selectable(choice == rate, label);
-            if ui
-                .add_enabled(supported && available(rate, stats), button)
-                .clicked()
-            {
-                viewer.handle.set_view_fps(rate);
-                choice = rate;
-            }
-        }
-    });
-    let status = if supported {
-        status_line(choice, stats, s)
+    if let Some(rate) = options::grid(ui, p, &rates, Some(active), 3) {
+        *choice = rate;
+    }
+    if supported {
+        options::note(ui, p, &status_line(*choice, stats, s));
     } else {
-        s.fps_unsupported.to_owned()
-    };
-    ui.add(egui::Label::new(egui::RichText::new(status).small()).wrap());
+        options::note(ui, p, s.fps_unsupported);
+    }
 }
 
 #[cfg(test)]
