@@ -176,45 +176,69 @@ mod tests {
     }
 
     #[test]
+    fn padded_desktop_reuses_both_buffers_with_fresh_pixels() {
+        // 笔记本常见的 1366 像素宽度，色度行和亮度行都带填充。
+        // 两条路径交替先跑，每帧都改变源像素，防止沿用旧输出也能通过。
+        let samples = paired_frames(1366, 768, 1408, 3, true);
+        assert_eq!(samples.map(|lane| lane.len()), [3, 3]);
+    }
+
+    #[test]
     #[ignore = "release only, compare identical pixels on the same CPU"]
     fn paired_cost() {
-        type Converter = fn(&[u8], &[u8], usize, usize, usize, &mut Vec<u32>);
         for (w, h, pitch) in [
             (1280, 720, 1280),
             (1440, 900, 1536),
             (1920, 1080, 2048),
             (3840, 2160, 3840),
         ] {
-            let mut s = 127u32;
-            let y: Vec<u8> = (0..pitch * h)
-                .map(|_| {
-                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    s.to_be_bytes()[0]
-                })
-                .collect();
-            let uv = &y[..pitch * h / 2];
-            let mut a = Vec::new();
-            let mut b = Vec::new();
-            let mut samples = [vec![], vec![]];
-            for round in 0..27 {
-                for index in [round % 2, 1 - round % 2] {
-                    let (convert, out): (Converter, _) = if index == 0 {
-                        (original, &mut a)
-                    } else {
-                        (nv12_to_rgb, &mut b)
-                    };
-                    let start = Instant::now();
-                    convert(black_box(y.as_slice()), black_box(uv), pitch, w, h, out);
-                    if round > 1 {
-                        samples[index].push(start.elapsed().as_micros());
-                    }
-                }
-                assert_eq!(a, b);
-            }
-            for lane in &mut samples {
-                lane.sort_unstable();
-            }
+            let samples = paired_frames(w, h, pitch, 25, false);
             eprintln!("{w}x{h} median_us {} -> {}", samples[0][12], samples[1][12]);
         }
+    }
+
+    fn paired_frames(
+        w: usize,
+        h: usize,
+        pitch: usize,
+        count: usize,
+        change: bool,
+    ) -> [Vec<u128>; 2] {
+        type Converter = fn(&[u8], &[u8], usize, usize, usize, &mut Vec<u32>);
+        let mut s = 127u32;
+        let mut y: Vec<u8> = (0..pitch * h)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                s.to_be_bytes()[0]
+            })
+            .collect();
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        let mut samples = [vec![], vec![]];
+        for round in 0..count + 2 {
+            if change {
+                for row in y.chunks_exact_mut(pitch) {
+                    row[w - 1] = if round % 2 == 0 { 16 } else { 235 };
+                }
+            }
+            let uv = &y[..pitch * h / 2];
+            for index in [round % 2, 1 - round % 2] {
+                let (convert, out): (Converter, _) = if index == 0 {
+                    (original, &mut a)
+                } else {
+                    (nv12_to_rgb, &mut b)
+                };
+                let start = Instant::now();
+                convert(black_box(y.as_slice()), black_box(uv), pitch, w, h, out);
+                if round > 1 {
+                    samples[index].push(start.elapsed().as_micros());
+                }
+            }
+            assert_eq!(a, b);
+        }
+        for lane in &mut samples {
+            lane.sort_unstable();
+        }
+        samples
     }
 }
