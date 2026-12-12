@@ -14,6 +14,7 @@ mod decode_clock;
 pub mod decode_time;
 pub mod encode_time;
 pub mod flow;
+pub mod frame_timeline;
 pub mod gate_stats;
 pub mod homes;
 pub mod nettype;
@@ -711,6 +712,8 @@ pub struct PhaseResult {
 /// 一个场景的结果。
 #[derive(Debug, Clone)]
 pub struct Outcome {
+    /// 打开事件跟踪才记录。同步与模型耗时使用同一个帧号。
+    pub timeline: Option<frame_timeline::Timeline>,
     /// 接收端服务观测；编解码开销不重复计入。
     pub decode: decode_time::DecodeSummary,
     /// 场景名。
@@ -1582,6 +1585,7 @@ fn send_ready(
     net: &mut session::Tagged<'_, impl Network<Packet>>,
     now: Time,
     seq: &mut u32,
+    mut timeline: Option<&mut frame_timeline::Timeline>,
 ) -> Result<u64, Error> {
     let mut bytes = 0u64;
     for o in pacer.pop_ready(now, tx.pacing_bps(pacing)) {
@@ -1597,6 +1601,9 @@ fn send_ready(
         let datagram = encode_datagram(&header, &o.body)?;
         let len = u64::try_from(datagram.len()).unwrap_or(u64::MAX);
         bytes = bytes.saturating_add(len);
+        if let Some(t) = timeline.as_deref_mut() {
+            t.sent(now, header.seq, &o, len);
+        }
         net.send(datagram.len(), datagram);
     }
     Ok(bytes)

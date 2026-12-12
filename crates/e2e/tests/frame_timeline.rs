@@ -27,7 +27,7 @@ fn inline_and_delayed_visits_have_a_complete_optional_timeline(
         assert_eq!(fingerprint(&off), fingerprint(&on));
         assert_eq!(off.waits_us, on.waits_us);
         assert_eq!(off.sent_bytes, on.sent_bytes);
-        assert_eq!(off.window_bytes, on.window_bytes);
+        assert_eq!(off.tally.window_bytes, on.tally.window_bytes);
         let rows = on.timeline.as_ref().ok_or("没有帧表")?.rows();
         assert_eq!(rows.len(), usize::try_from(on.frames)?);
         assert_eq!(
