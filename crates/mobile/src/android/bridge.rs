@@ -117,9 +117,17 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_nextEvent<'local>(
     timeout_ms: jint,
 ) -> jstring {
     let timeout = Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0));
-    let json = handle(h)
-        .and_then(|h| h.session.next_event(timeout))
-        .map(|e| e.to_json());
+    let json = handle(h).and_then(|h| {
+        let event = h.session.next_event(timeout)?;
+        if event.resets_gestures() {
+            let _ = h
+                .gestures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .reset();
+        }
+        Some(event.to_json())
+    });
     new_string(&mut env, json)
 }
 
@@ -275,6 +283,23 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_setView<'local>(
             u16::try_from(view_h).unwrap_or(0),
         );
     }
+}
+
+/// 与触控状态在同一临界区切换，禁止沿用上一轮长按和拖拽。
+#[no_mangle]
+pub extern "system" fn Java_ai_peerdesk_app_Native_viewOnly<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    h: jlong,
+    enabled: jboolean,
+) -> jboolean {
+    let Some(h) = handle(h) else { return 0 };
+    let mut gestures = h.gestures.lock().unwrap_or_else(PoisonError::into_inner);
+    if !h.session.set_view_only(enabled == JNI_TRUE) {
+        return 0;
+    }
+    let _ = gestures.reset();
+    JNI_TRUE
 }
 
 /// 仅受理本次连接已协商的显示设置。

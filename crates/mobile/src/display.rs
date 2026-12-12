@@ -8,6 +8,7 @@ use peerdesk_net::{monitors::Monitor, NetError};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
+mod input;
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +24,7 @@ struct Support {
 #[derive(Debug, Default)]
 struct State {
     connection: u64,
+    input: input::Input,
     support: Support,
     viewport: Size,
     preset: Option<Size>,
@@ -68,6 +70,30 @@ impl Display {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(super) fn established(&self) {
+        self.state().input.established();
+    }
+
+    pub(super) fn send(
+        &self,
+        tx: &tokio::sync::mpsc::Sender<crate::InputEvent>,
+        event: crate::InputEvent,
+    ) -> bool {
+        self.state().input.send(tx, event)
+    }
+
+    pub(super) fn watch_only(
+        &self,
+        tx: &tokio::sync::mpsc::Sender<crate::InputEvent>,
+        enabled: bool,
+    ) -> bool {
+        self.state().input.set(tx, enabled)
+    }
+
+    pub(super) fn watching(&self) -> bool {
+        self.state().input.watching()
+    }
+
     pub(super) fn view(&self) -> watch::Receiver<Size> {
         self.size.subscribe()
     }
@@ -80,6 +106,7 @@ impl Display {
         let mut state = self.state();
         state.connection = state.connection.wrapping_add(1);
         state.support = Support::default();
+        state.input.disconnect();
         update(&self.size, state.requested());
         Connection {
             display: Arc::clone(self),
@@ -174,6 +201,11 @@ impl Connection {
 impl ScreenSink for Connection {
     fn host_view_only(&mut self, restricted: bool) {
         self.sink.host_view_only(restricted);
+        let mut state = self.display.state();
+        if state.connection == self.id {
+            state.input.host(restricted);
+            let _ = self.events.send(Event::ViewOnly { restricted });
+        }
     }
 
     fn view_limit_supported(&mut self, supported: bool) {
@@ -205,6 +237,7 @@ impl Drop for Connection {
         let mut state = self.display.state();
         if state.connection == self.id {
             state.support = Support::default();
+            state.input.disconnect();
             update(&self.display.size, state.requested());
         }
     }

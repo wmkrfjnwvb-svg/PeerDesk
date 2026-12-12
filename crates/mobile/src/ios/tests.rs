@@ -100,6 +100,7 @@ fn missing_password_cannot_open_an_unauthenticated_session() {
         assert!(h.is_null());
         // 启动失败后 Swift 的视窗更新、触摸和输入都应被忽略。
         assert!(!pd_display(h, 1, 60));
+        assert!(!pd_view_only(h, true));
         pd_view(h, 0., 0., 1., 1., 1, 1);
         assert!(pd_touch(h, 1, ptr::null(), 0, 5).is_null());
         assert!(!pd_text(h, dir.as_ptr()));
@@ -119,7 +120,7 @@ fn polling_and_input_are_safe_after_failure() {
     };
     let h = Box::into_raw(Box::new(Handle {
         session: Session::failed("test".into()),
-        gestures: Gestures::new(view, 8., 36.),
+        gestures: Gestures::new(view, 8., 36.).into(),
     }));
     let text = CString::new("example").unwrap();
     // SAFETY: h is owned exclusively by this test and all returned strings are freed once.
@@ -130,6 +131,7 @@ fn polling_and_input_are_safe_after_failure() {
         pd_free_string(event);
         assert!(pd_poll(h).is_null());
         assert!(!pd_display(h, 1, 60));
+        assert!(!pd_view_only(h, true));
         pd_view(h, 0., 0., 640., 360., 1280, 720);
         assert!(!pd_text(h, text.as_ptr()));
         assert!(!pd_key(h, 0x2a, false));

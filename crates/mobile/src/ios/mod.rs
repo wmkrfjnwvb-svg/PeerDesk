@@ -13,6 +13,7 @@ use decoder::Packet;
 use decoder::{AppleDecoder, Output, Present, Release};
 use peerdesk_core::frame::Picture;
 use peerdesk_core::input::{InputEvent, MAX_TEXT_LEN};
+use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::path::PathBuf;
 use std::ptr;
@@ -26,7 +27,7 @@ impl ScreenSink for Direct {
 
 struct Handle {
     session: Session,
-    gestures: Gestures,
+    gestures: RefCell<Gestures>,
 }
 
 // SAFETY contract for each entry point below: the caller owns all C strings through the call,
@@ -97,14 +98,20 @@ unsafe extern "C" fn pd_start(
     };
     Box::into_raw(Box::new(Handle {
         session,
-        gestures: Gestures::new(view, 8., 36.),
+        gestures: RefCell::new(Gestures::new(view, 8., 36.)),
     }))
 }
 
 #[no_mangle]
 unsafe extern "C" fn pd_poll(h: *const Handle) -> *mut c_char {
     // SAFETY: No other call mutates or frees this handle while polling.
-    let event = unsafe { h.as_ref() }.and_then(|h| h.session.next_event(Duration::ZERO));
+    let Some(h) = (unsafe { h.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let event = h.session.next_event(Duration::ZERO);
+    if event.as_ref().is_some_and(crate::Event::resets_gestures) {
+        let _ = h.gestures.borrow_mut().reset();
+    }
     response(event.map(|event| event.to_json()))
 }
 
@@ -114,6 +121,19 @@ unsafe extern "C" fn pd_free_string(s: *mut c_char) {
         // SAFETY: Only pointers returned by response() are passed back, once per allocation.
         drop(unsafe { CString::from_raw(s) });
     }
+}
+
+#[no_mangle]
+unsafe extern "C" fn pd_view_only(h: *mut Handle, enabled: bool) -> bool {
+    // SAFETY: The UI thread exclusively owns the live handle for this call.
+    let Some(h) = (unsafe { h.as_mut() }) else {
+        return false;
+    };
+    if !h.session.set_view_only(enabled) {
+        return false;
+    }
+    let _ = h.gestures.get_mut().reset();
+    true
 }
 
 #[no_mangle]
@@ -137,7 +157,7 @@ unsafe extern "C" fn pd_view(
         return;
     };
     if [left, top, width, height].iter().all(|n| n.is_finite()) && width > 0. && height > 0. {
-        h.gestures.set_view(View {
+        h.gestures.get_mut().set_view(View {
             left,
             top,
             width,
@@ -167,7 +187,7 @@ unsafe extern "C" fn pd_touch(
         return ptr::null_mut();
     };
     if count == 0 {
-        return response(apply(&h.session, h.gestures.tick(time_ms)));
+        return response(apply(&h.session, h.gestures.get_mut().tick(time_ms)));
     }
     let Some(phase) = Phase::from_code(phase) else {
         return ptr::null_mut();
@@ -189,9 +209,12 @@ unsafe extern "C" fn pd_touch(
         })
         .collect();
     let actions = if phase == Phase::Move {
-        h.gestures.moves(&touches)
+        h.gestures.get_mut().moves(&touches)
     } else {
-        touches.iter().flat_map(|t| h.gestures.touch(t)).collect()
+        touches
+            .iter()
+            .flat_map(|t| h.gestures.get_mut().touch(t))
+            .collect()
     };
     response(apply(&h.session, actions))
 }
