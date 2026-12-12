@@ -137,15 +137,20 @@ impl FileTransfer {
                 }
             }
             .map_err(|e| e.to_string())?;
-            if self.cancelled() {
-                return Err("已取消".into());
-            }
-            if let Some(bad) = files
-                .iter()
-                .find(|f| !matches!(f.outcome, Some(Outcome::Done)))
-            {
-                return Err(bad.note.clone().unwrap_or_else(|| "文件传输未完成".into()));
-            }
+            self.check_batch(&files)?;
+        }
+        Ok(())
+    }
+
+    fn check_batch(&self, files: &[crate::files::FileResult]) -> Result<(), String> {
+        if self.cancelled() {
+            return Err("已取消".into());
+        }
+        if let Some(bad) = files
+            .iter()
+            .find(|f| !matches!(f.outcome, Some(Outcome::Done)))
+        {
+            return Err(bad.note.clone().unwrap_or_else(|| "文件传输未完成".into()));
         }
         Ok(())
     }
@@ -168,5 +173,68 @@ impl Direction {
             }
         }
         groups
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::FileResult;
+
+    #[test]
+    fn one_progress_handle_per_paste_even_with_identical_names() {
+        let a = FileTransfer::inline(vec!["x".into()], 10);
+        let b = FileTransfer::inline(vec!["x".into()], 10);
+        let same = a.clone();
+        assert_eq!(a, same);
+        assert_ne!(a, b);
+        same.advance(4);
+        assert_eq!(a.names(), ["x"]);
+        assert_eq!(a.bytes(), (4, 10));
+        assert_eq!(b.bytes(), (0, 10));
+        assert!(!a.needs_link());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconnected_transfer_observes_timeout_and_early_cancel() {
+        let task = FileTransfer::new(vec!["a".into()], true, 0);
+        assert!(task.needs_link());
+        assert_eq!(task.wait_link().await.unwrap_err(), "连接文件通道超时");
+        task.cancel();
+        assert_eq!(task.wait_link().await.unwrap_err(), "已取消");
+        assert!(!task.needs_link());
+    }
+
+    #[test]
+    fn preserves_batch_order_within_each_source_directory() {
+        let paths = vec![
+            ("docs".into(), "b".into()),
+            ("src".into(), "a".into()),
+            ("docs".into(), "c".into()),
+        ];
+        let send = Direction::Send(paths.clone(), "dest".into());
+        let receive = Direction::Receive(paths, PathBuf::from("dir"));
+        assert_eq!(send.groups(), receive.groups());
+        assert_eq!(
+            send.groups(),
+            [
+                ("docs".into(), vec!["b".into(), "c".into()]),
+                ("src".into(), vec!["a".into()])
+            ]
+        );
+    }
+
+    #[test]
+    fn cancellation_and_failed_files_override_apparent_batch_completion() {
+        let task = FileTransfer::new(vec!["a".into(), "b".into()], true, 0);
+        let mut batch = vec![FileResult::new("a", Some(Outcome::Done))];
+        assert_eq!(task.check_batch(&batch), Ok(()));
+        let mut bad = FileResult::new("b", None);
+        batch.push(bad.clone());
+        assert_eq!(task.check_batch(&batch), Err("文件传输未完成".into()));
+        bad.note = Some("disk full".into());
+        assert_eq!(task.check_batch(&[bad]), Err("disk full".into()));
+        task.cancel();
+        assert_eq!(task.check_batch(&batch), Err("已取消".into()));
     }
 }
