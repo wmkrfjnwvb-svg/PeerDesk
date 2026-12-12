@@ -156,7 +156,7 @@ final class Session: ObservableObject {
 
     func touch(_ phase: Int32, _ points: [PDFinger], time: TimeInterval, from inputID: UUID) -> [GestureChange] {
         // 仅观看时核心仍需原始触点来识别本地缩放和平移，远端输入由核心统一丢弃。
-        guard controls.access != .pending, inputID == controls.inputID, let handle else { return [] }
+        guard controls.acceptsTouch(from: inputID), let handle else { return [] }
         return points.withUnsafeBufferPointer { buffer in
             let json = pd_touch(handle, phase, buffer.baseAddress, buffer.count, UInt64(max(0, time) * 1000))
             return read(json, as: [GestureChange].self) ?? []

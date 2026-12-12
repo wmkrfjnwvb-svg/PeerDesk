@@ -29,7 +29,7 @@ final class DisplayTests: XCTestCase {
         else { return XCTFail("会话事件兼容性") }
     }
 
-    func testEachCapabilityCanExposeThePanelOnItsOwn() {
+    func testEachDisplayOptionCanBeNegotiatedOnItsOwn() {
         for single in [
             DisplayAvailability(fps: true, picture: false, resolution: false),
             DisplayAvailability(fps: false, picture: true, resolution: false),
@@ -38,7 +38,6 @@ final class DisplayTests: XCTestCase {
             var state = SessionControls()
             state.receive(.peer(nil, nil))
             state.receive(.display(single))
-            XCTAssertTrue(state.available.any)
             XCTAssertEqual(state.available, single)
         }
     }
@@ -47,7 +46,7 @@ final class DisplayTests: XCTestCase {
         var state = SessionControls()
         let refuse: (Int32, Int32) -> Bool = { _, _ in XCTFail("不应发送"); return true }
         state.receive(.display(.init(fps: true, picture: false, resolution: false)))
-        XCTAssertFalse(state.available.any)
+        XCTAssertEqual(state.available, .none)
         XCTAssertFalse(state.change(.frameRate(.fps60), send: refuse))
         state.receive(.peer(nil, nil))
         XCTAssertTrue(state.available.fps)
@@ -103,22 +102,22 @@ final class DisplayTests: XCTestCase {
     func testReconnectForgetsSupportButKeepsPreferencesUntilEnd() {
         var state = SessionControls()
         state.receive(.peer(nil, nil))
-        XCTAssertFalse(state.available.any)
+        XCTAssertEqual(state.available, .none)
         state.receive(.display(.init(fps: true, picture: true, resolution: true)))
         XCTAssertTrue(state.change(.mode(.design)) { _, _ in true })
         XCTAssertTrue(state.change(.frameRate(.fps144)) { _, _ in true })
         state.receive(.reconnecting(1))
         XCTAssertFalse(state.authenticated)
-        XCTAssertFalse(state.available.any)
+        XCTAssertEqual(state.available, .none)
         state.receive(.peer(nil, nil))
-        XCTAssertFalse(state.available.any)
+        XCTAssertEqual(state.available, .none)
         state.receive(.display(.init(fps: true, picture: true, resolution: false)))
         XCTAssertEqual(state.mode, .design)
         XCTAssertEqual(state.frameRate, .fps144)
         state.receive(.connected("Direct"))
         XCTAssertFalse(state.authenticated)
         state.receive(.peer(nil, nil))
-        XCTAssertFalse(state.available.any)
+        XCTAssertEqual(state.available, .none)
         state.receive(.ended(true, nil))
         XCTAssertFalse(state.authenticated)
         XCTAssertEqual(state.mode, .everyday)

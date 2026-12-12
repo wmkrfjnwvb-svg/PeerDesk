@@ -46,12 +46,37 @@ final class ViewOnlyTests: XCTestCase {
         XCTAssertEqual(controls.access, .control)
     }
 
+    func testOnlyCurrentGesturesCanReachTheLocalRecognizer() {
+        var controls = SessionControls()
+        controls.receive(.connected("Relay"))
+        XCTAssertFalse(controls.acceptsTouch(from: controls.inputID))
+        controls.receive(.viewOnly(false))
+        controls.receive(.peer(nil, nil))
+        controls.setTyping(true)
+        let first = controls.inputID
+        XCTAssertTrue(controls.acceptsTouch(from: first))
+        controls.receive(.viewOnly(true))
+        XCTAssertFalse(controls.acceptsTouch(from: first))
+        XCTAssertFalse(controls.typing)
+        XCTAssertTrue(controls.acceptsTouch(from: controls.inputID))
+        controls.receive(.connected("Direct"))
+        controls.receive(.viewOnly(false))
+        controls.receive(.peer(nil, nil))
+        XCTAssertTrue(controls.setViewOnly(true) { _ in true })
+        let second = controls.inputID
+        XCTAssertTrue(controls.acceptsTouch(from: second))
+        XCTAssertTrue(controls.setViewOnly(false) { _ in true })
+        XCTAssertFalse(controls.acceptsTouch(from: second))
+    }
+
     func testFailedToggleDoesNotChangeModeOrInterruptInput() {
         var controls = SessionControls()
         controls.receive(.viewOnly(false))
         controls.receive(.peer(nil, nil))
         controls.setTyping(true)
         let before = controls.inputID
+        XCTAssertTrue(controls.setViewOnly(false) { _ in XCTFail("重复设置"); return false })
+        XCTAssertEqual(controls.inputID, before)
         XCTAssertFalse(controls.setViewOnly(true) { _ in false })
         XCTAssertEqual(controls.access, .control)
         XCTAssertTrue(controls.acceptsKey(from: before))
@@ -63,6 +88,7 @@ final class ViewOnlyTests: XCTestCase {
         XCTAssertEqual(controls.access, .viewOnly)
         XCTAssertTrue(controls.setViewOnly(false) { !$0 })
         XCTAssertFalse(controls.typing)
+        XCTAssertFalse(controls.acceptsKey(from: controls.inputID))
         controls.setTyping(true)
         XCTAssertFalse(controls.acceptsKey(from: before))
         XCTAssertTrue(controls.acceptsKey(from: controls.inputID))

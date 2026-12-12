@@ -40,7 +40,7 @@
 "Copy on remote computer" = "在远程电脑上复制";
 "Paste on remote computer" = "在远程电脑上粘贴";
 
-"Display" = "显示";
+"Display and control" = "显示与控制";
 "Done" = "完成";
 "Usage mode" = "使用模式";
 "Quality" = "画质";
@@ -50,8 +50,8 @@
 "Frame rate limit" = "帧率上限";
 "These limits only affect the stream. Actual values depend on the network and both devices." = "上限只影响传输画面。实际表现取决于网络和两端设备。";
 "Live connection" = "实时连接状态";
-"Preferences last until you disconnect." = "显示偏好仅在本次会话中保留。";
-"Couldn’t send display preference" = "未能发送显示偏好";
+"Preferences last until you disconnect." = "设置仅在本次会话中保留。";
+"Couldn’t change session settings" = "未能更改会话设置";
 "Your previous choice is unchanged. Please try again." = "已保留之前的选择，请重试。";
 "OK" = "好";
 "Auto" = "自动";
@@ -63,3 +63,10 @@
 "Original" = "原画";
 "Design" = "设计";
 "Everyday" = "日常";
+
+"View only" = "仅观看";
+"View only · host" = "对方仅允许观看";
+"Checking access…" = "正在确认权限…";
+"Input is paused until the remote computer confirms access." = "对方确认权限前，暂时无法进行远程操作。";
+"Only the remote computer can allow control. You can still pinch to zoom and swipe to pan." = "只能由对方开放控制权限。你仍可双指捏合缩放、单指滑动画面。";
+"View only pauses remote input. You can still pinch to zoom and swipe to pan." = "开启后不会向对方发送操作。你仍可双指捏合缩放、单指滑动画面。";
