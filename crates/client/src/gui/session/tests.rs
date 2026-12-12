@@ -1865,6 +1865,8 @@ fn viewer_fps_reapplies_after_switch_and_clears_on_adaptive() {
     };
     reported(&mut seen, ViewFps::Adaptive);
     assert!(v.frames().supports_view_fps());
+    assert!(v.frames().supports_view_limit());
+    assert_eq!(v.view_fps(), ViewFps::Adaptive);
     for request in [ViewFps::Fps30, ViewFps::Fps60, ViewFps::Fps30] {
         v.set_view_fps(request);
     }
@@ -1872,7 +1874,9 @@ fn viewer_fps_reapplies_after_switch_and_clears_on_adaptive() {
     v.switch_path(Route::Direct);
     wait_for(|| v.poll(), &mut seen, connected_on(Route::Direct));
     reported(&mut seen, ViewFps::Fps30);
+    assert_eq!(v.view_fps(), ViewFps::Fps30);
     v.set_view_fps(ViewFps::Adaptive);
+    assert_eq!(v.view_fps(), ViewFps::Adaptive);
     reported(&mut seen, ViewFps::Adaptive);
     drop(v);
     drop(h);
@@ -1921,7 +1925,9 @@ fn viewer_picture_survives_a_route_switch_and_can_be_cancelled() {
     v.switch_path(Route::Direct);
     wait_for(|| v.poll(), &mut seen, connected_on(Route::Direct));
     reported(&mut seen, lower, 4_000_000, 30);
+    assert_eq!(v.view_picture(), lower);
     v.set_view_picture(ViewPicture::default());
+    assert_eq!(v.view_picture(), ViewPicture::default());
     reported(&mut seen, ViewPicture::default(), 30_000_000, 60);
     drop(v);
     drop(h);
@@ -1966,4 +1972,163 @@ fn host_view_only_is_not_a_controller_pause_and_cannot_be_resumed() {
         |e| matches!(e, HostEvent::Stopped(None)),
     );
     v.stop();
+}
+
+/// 两个端点只绑定回环。保留双方 Node 到用例结束，避免连接跟着端点提前关闭。
+async fn loopback_links(
+    identity: &Identity,
+    viewer_id: &Identity,
+    policy: &Policy,
+) -> (Node, Node, peerdesk_net::Link, peerdesk_net::Link) {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let host = Node::bind(addr, identity, policy).unwrap();
+    let viewer = Node::bind(addr, viewer_id, policy).unwrap();
+    let pin = identity.fingerprint();
+    let (ctrl, server) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            viewer.connect(host.local_addr().unwrap(), Some(&pin)),
+            host.accept()
+        )
+    })
+    .await
+    .unwrap();
+    (host, viewer, server.unwrap().unwrap(), ctrl.unwrap())
+}
+
+#[tokio::test]
+async fn losing_a_monitor_releases_input_and_the_old_binding_cannot_reopen() {
+    let dir = temp_dir("binding-loss");
+    let marker = dir.join(monitors::TEST_FILE);
+    std::fs::write(&marker, b"").unwrap();
+    let (_host, _viewer, link, _ctrl) = loopback_links(
+        &Identity::generate().unwrap(),
+        &Identity::generate().unwrap(),
+        &Policy::recommended(),
+    )
+    .await;
+    let display = monitors::inventory(&dir).pop().unwrap();
+    let binding = Arc::new(monitors::Binding::new(display, &dir, Arc::new(link)));
+    let tap = Arc::new(Tap::default());
+    let (_source, mut input) = binding.open(30, Arc::clone(&tap), false).unwrap();
+    input.inject(&InputEvent::MouseRelative { dx: 7, dy: -5 });
+    assert_eq!(tap.count(), 0, "相对移动不可越过选定屏幕");
+    let key = InputEvent::Key {
+        code: 4,
+        down: true,
+    };
+    input.inject(&key);
+    assert_eq!(tap.last(), Some(key.clone()));
+    std::fs::remove_file(&marker).unwrap();
+    input.inject(&InputEvent::Text("blocked".into()));
+    assert_eq!(tap.last(), Some(InputEvent::ReleaseAll));
+    std::fs::write(&marker, b"").unwrap();
+    input.inject(&key);
+    assert_eq!(tap.count(), 2, "失效后的旧输入不可随显示器重现而恢复");
+    assert!(!binding.check());
+    assert!(binding.open(30, Arc::clone(&tap), false).is_err());
+    input.inject(&InputEvent::Key {
+        code: 4,
+        down: false,
+    });
+    assert_eq!(tap.count(), 3, "抬键始终允许");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn aborted_host_connection_releases_its_slot_and_only_reports_its_own_failure() {
+    let dir = temp_dir("aborted-connection");
+    crate::sessionlog::set_enabled(&dir, false).unwrap();
+    let policy = Policy::recommended();
+    let id = Identity::generate().unwrap();
+    let (_host, _viewer, link, _ctrl) =
+        loopback_links(&id, &Identity::generate().unwrap(), &policy).await;
+    let (tx, rx) = mpsc::channel();
+    let mut serving = Serving {
+        identity: &id,
+        policy: &policy,
+        data_dir: dir.clone(),
+        fps: 30,
+        shared: Arc::new(HostShared {
+            view_only: true,
+            changing_permissions: AtomicBool::new(false),
+            next: Mutex::new(NextSession {
+                auth: Auth::Password("test".into()),
+                frame_rate: HostFrameRate::default(),
+                picture: HostPicture::default(),
+            }),
+            kicked: AtomicBool::new(false),
+            tap: Arc::default(),
+        }),
+        ev: Emitter {
+            tx,
+            repaint: counter().0,
+        },
+        limiter: Arc::default(),
+        table: Arc::default(),
+        running: tokio::task::JoinSet::new(),
+        visit_start: None,
+        ids: Default::default(),
+    };
+    assert!(serving.start(link).is_none());
+    assert!(matches!(rx.try_recv(), Ok(HostEvent::Peer { .. })));
+    assert!(!serving.idle());
+    // 没有在本次访问里登记的任务结束，不能让正在等待握手的连接失去槽位。
+    serving
+        .running
+        .spawn(async { (0, Served::Refused("过时的任务".into())) });
+    let stale = serving.running.join_next_with_id().await.unwrap();
+    serving.finished(stale);
+    assert!(!serving.idle());
+    assert!(rx.try_recv().is_err());
+    serving.running.abort_all();
+    let done = serving.running.join_next_with_id().await.unwrap();
+    serving.finished(done);
+    assert!(serving.idle());
+    assert!(serving.table.lock().unwrap().links.is_empty());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HostEvent::SessionEnded(Err(NetError::Protocol(
+            "服务连接的任务意外结束"
+        ))))
+    ));
+    assert!(rx.try_recv().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn multi_monitor_capture_failure_returns_to_listening_without_showing_a_frame() {
+    let dir = temp_dir("selected-locked-host");
+    let ctrl = temp_dir("selected-locked-controller");
+    for path in [&dir, &ctrl] {
+        crate::sessionlog::set_enabled(path, false).unwrap();
+    }
+    std::fs::write(dir.join(monitors::TEST_FILE), b"").unwrap();
+    let (h, port, mut seen) = host(&dir, "secret-pw", None);
+    let fixed = HostFrameRate::ALL
+        .into_iter()
+        .find(|r| r.resolve(60).0 == 30)
+        .unwrap();
+    h.set_frame_rate(fixed);
+    std::fs::write(dir.join(crate::local::TEST_LOCK_FILE), b"").unwrap();
+    let v = start_view(local(port, None), "secret-pw", ctrl.clone(), counter().0);
+    let refused = wait_for(
+        || h.poll(),
+        &mut seen,
+        |e| matches!(e, HostEvent::Refused(_)),
+    );
+    assert!(matches!(refused, HostEvent::Refused(why) if why.contains("屏幕已锁定")));
+    assert!(!seen.all.contains(&HostEvent::Established));
+    assert_eq!(v.frames().frames(), 0);
+    assert_eq!(h.tap().count(), 0);
+    v.stop();
+    h.stop();
+    wait_for(
+        || h.poll(),
+        &mut seen,
+        |e| matches!(e, HostEvent::Stopped(_)),
+    );
+    let _ = ended(&v, &mut Log::new());
+    for path in [dir, ctrl] {
+        let _ = std::fs::remove_dir_all(path);
+    }
 }
