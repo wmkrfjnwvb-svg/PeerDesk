@@ -1,4 +1,4 @@
-//! 无人值守（Windows 系统服务）：锁屏、登录界面、UAC 提示时也能远程。
+//! 无人值守（Windows 系统服务）。锁屏、登录和系统安全提示时能否共享屏幕取决于系统。
 //!
 //! 结构（设计见 `docs/research/G-unattended.md` 第 1.2–1.4 节）：
 //! - `peerdesk service run`：由服务管理器以 SYSTEM 身份启动，在 Session 0 里。它看不到桌面，
@@ -6,7 +6,7 @@
 //!   会话换了（切换用户、远程登录）就结束旧代理、在新会话重拉；代理退出了就重拉。
 //!   看到代理写的 `sas.request` 就删掉并代发 Ctrl+Alt+Del（只有服务调用才有效）。
 //! - `peerdesk agent`：SYSTEM 身份、在用户的会话里，采集和注入线程跟着“当前输入桌面”走，
-//!   所以锁屏和 UAC 安全桌面也能看到、能操作。被控逻辑和图形界面的被控完全一样。
+//!   桌面可用性和权限由系统决定。被控逻辑和图形界面的被控完全一样。
 //! - `peerdesk service install|uninstall`：管理员运行（安装包调用），用系统自带的 `sc`、`reg`、
 //!   `icacls` 注册服务、允许服务模拟 SAS、把代理的数据目录收紧到只有 SYSTEM 和管理员能读
 //!   （里面有设备身份和无人值守密码）。
@@ -91,7 +91,7 @@ pub fn install_commands(exe: &str, agent: &Path) -> Vec<Command> {
             "sc",
             "description",
             SERVICE,
-            "PeerDesk 远程桌面：锁屏和登录界面也能远程",
+            "PeerDesk 无人值守远程桌面服务",
         ]),
         // 异常退出后 5 秒重启，一天后清零计数
         cmd(&[
@@ -408,7 +408,11 @@ fn apply(status: &mut Status, event: HostEvent) -> Result<(), String> {
         HostEvent::RegisterFailed(e) => status.detail = format!("登记失败：{e}"),
         HostEvent::Established => status.detail = "正在被远程".into(),
         HostEvent::SessionEnded(_) => status.detail = "等待连接".into(),
-        HostEvent::Unavailable(why) | HostEvent::Refused(why) => {
+        HostEvent::Refused(why) => {
+            log::warn!("无人值守：{why}");
+            status.detail = format!("等待连接（{why}）");
+        }
+        HostEvent::Unavailable(why) => {
             log::warn!("无人值守：{why}");
             status.detail = why;
         }

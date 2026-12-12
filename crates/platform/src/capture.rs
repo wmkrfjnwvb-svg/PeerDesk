@@ -149,7 +149,7 @@ pub(crate) type Opener = Box<dyn FnMut() -> Result<Box<dyn Grabber>, PlatformErr
 /// 采集的统计数据。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CaptureStats {
-    /// 内容有变化、放进槽位的帧数（等于当前的变化计数）。
+    /// 放进槽位的帧数，包含每次重开后拿到的第一帧（等于当前的变化计数）。
     pub frames: u64,
     /// 读取次数（包括读出来和上一帧一样的）。
     pub grabs: u64,
@@ -247,15 +247,19 @@ impl Shared {
         true
     }
 
-    /// 放进一帧。内容和上一帧一样时不放，计数不变。返回可以复用的缓冲区。
-    fn publish(&self, frame: Frame, took: Duration) -> Option<Screen> {
+    /// 同一读取器内去重。读取器重开后即使桌面没变，第一帧也要唤醒会话。
+    fn publish(&self, frame: Frame, took: Duration, resumed: bool) -> Option<Screen> {
         let previous = {
             let mut st = self.lock();
             st.stats.grabs = st.stats.grabs.saturating_add(1);
             st.stats.last_grab = took;
             st.stats.total_grab = st.stats.total_grab.saturating_add(took);
             st.window_max = st.window_max.max(took);
-            st.latest.clone()
+            if resumed {
+                None
+            } else {
+                st.latest.clone()
+            }
         };
         // 比较在锁外进行：只有采集线程会改 `latest`，会话取画面不会被整屏比较挡住。
         // 显卡画面比较不了：系统交来就算变了。
@@ -364,9 +368,9 @@ fn run(shared: &Shared, mut opener: Opener, interval: Duration) {
         }
         match result {
             Ok(Some((frame, started))) => {
-                failures = 0;
                 next = started + read_gap(interval, g.paced_by_system());
-                spare = shared.publish(frame, started.elapsed());
+                spare = shared.publish(frame, started.elapsed(), failures != 0);
+                failures = 0;
             }
             Ok(None) => {}
             Err(e) => {
@@ -823,6 +827,25 @@ mod tests {
             line.ends_with("合成到拿到最长 3.0 ms，两次问最长隔 4.0 ms"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn a_reopened_reader_publishes_one_frame_even_if_the_desktop_is_unchanged() {
+        let s = script(&[Step::Color(1)]);
+        let mut cap = ScreenCapture::start(1000, opener(&s), Duration::from_secs(5)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        cap.on_new_frame(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        push(&s, &[Step::WaitFails, Step::Idle]);
+        drain(&s);
+        assert!(rx.try_recv().is_err(), "还没有读到画面，不能通知会话");
+        push(&s, &[Step::Color(1), Step::Color(1)]);
+        drain(&s);
+        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(color(&mut cap), 1);
+        assert_eq!(cap.change_seq(), Some(2));
+        assert_eq!(cap.stats().reopens, 1);
     }
 
     #[test]

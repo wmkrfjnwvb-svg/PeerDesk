@@ -138,9 +138,7 @@ pub fn check_local_in(data_dir: &std::path::Path, view_only: bool) -> Result<(),
 
 /// Windows 上锁屏、登录界面、管理员权限提示（安全桌面）时普通程序采集不到屏幕。
 const LOCKED_HINT: &str = if cfg!(windows) {
-    "。如果这台电脑已锁屏、在登录界面或弹出了管理员权限提示，当前版本还不能远程这些界面\
-     ，请先在本机解锁；\
-     要远程这些界面，请以管理员身份安装并勾选“无人值守”（或运行 peerdesk service install）"
+    "。锁屏、登录界面或系统安全提示期间，屏幕共享可能暂时不可用。请在本机解锁或完成提示后重试。"
 } else {
     ""
 };

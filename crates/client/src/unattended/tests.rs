@@ -555,7 +555,7 @@ fn host_events_update_the_status() {
     apply(&mut st, HostEvent::SessionEnded(Ok(String::new()))).unwrap();
     assert_eq!(st.detail, "等待连接");
     apply(&mut st, HostEvent::Refused("屏幕已锁定".into())).unwrap();
-    assert_eq!(st.detail, "屏幕已锁定");
+    assert_eq!(st.detail, "等待连接（屏幕已锁定）");
     apply(&mut st, HostEvent::Network(Default::default())).unwrap();
     apply(&mut st, HostEvent::Established).unwrap();
     apply(

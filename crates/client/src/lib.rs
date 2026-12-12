@@ -86,7 +86,7 @@ const USAGE: &str = "\
   screen-check [选项]     采集一帧本机屏幕，报告尺寸和耗时
   hw-check                编码器体检：软件和硬件编码的耗时、关键帧，结果存到日志目录
   service install|uninstall|status|password <密码>
-                          Windows 无人值守：注册系统服务，锁屏和登录界面也能远程（需管理员）
+                          Windows 无人值守：注册系统服务（需管理员）。锁屏或登录时系统可能限制共享
   guard                   守护模式：运行图形界面，被杀或崩溃（退出码非 0）就重启，用户从托盘退出（退出码 0）则不重启
   autostart on|off        开启/关闭开机自启和崩溃自动恢复
   window show|close|quit  对正在运行的界面：显示窗口、关窗口（有托盘时隐藏）、退出（安装程序、更新脚本用）

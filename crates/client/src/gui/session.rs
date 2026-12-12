@@ -265,7 +265,7 @@ pub enum HostEvent {
     Established,
     /// 本机屏幕或键鼠打不开（多半是没有权限）：不提供远程，被控已关闭。带着原因。
     Unavailable(String),
-    /// 有人来连，但这时屏幕打不开（例如锁屏、登录界面）：拒绝这一次，继续等待下一次。带着原因。
+    /// 拒绝了这次连接（如屏幕打不开），且已无其他连接，继续等待下一次。带着原因。
     Refused(String),
     /// 会话结束：结束原因，或者失败原因（例如密码错误）。
     SessionEnded(Result<String, NetError>),
@@ -815,7 +815,11 @@ impl Serving<'_> {
         };
         let result = match served {
             Some(Served::Refused(why)) => {
-                self.ev.send(HostEvent::Refused(why));
+                // 若仍有文件或终端连接，界面应保持忙碌，控制端会从该连接收到拒绝原因。
+                if gone == Gone::Last {
+                    self.visit_start = None;
+                    self.ev.send(HostEvent::Refused(why));
+                }
                 return;
             }
             Some(Served::Done(r)) => r,
