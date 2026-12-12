@@ -221,4 +221,53 @@ mod tests {
             .message()
             .is_err());
     }
+
+    #[test]
+    fn inline_list_respects_the_wire_limit_in_both_directions() {
+        // 控制消息头含种类、代号和条目数，每个名字前还有两字节长度。
+        let available = CHUNK - 7;
+        let entries = available / (MAX_NAME + 2);
+        let mut names = vec!["a".repeat(MAX_NAME); entries];
+        names.push("z".repeat(available % (MAX_NAME + 2) - 2));
+        let at_limit = FileAction::Inline {
+            id: 7,
+            names: names.clone(),
+        };
+        let ClipMsg::Files(mut bytes) = at_limit.message().unwrap() else {
+            panic!("文件清单应是单独的控制消息")
+        };
+        assert_eq!(bytes.len(), CHUNK);
+        assert_eq!(FileAction::decode(&bytes), Ok(at_limit));
+        let reason = Error::PayloadTooLarge {
+            len: CHUNK + 1,
+            max: CHUNK,
+        };
+        bytes.push(b'x');
+        assert_eq!(FileAction::decode(&bytes), Err(reason.clone()));
+        names.last_mut().unwrap().push('x');
+        assert_eq!(FileAction::Inline { id: 7, names }.message(), Err(reason));
+    }
+
+    #[test]
+    fn an_ambiguous_or_extended_receipt_never_acknowledges_the_paste() {
+        let ClipMsg::Files(mut bytes) =
+            (FileAction::Receipt { id: 9, ok: true }).message().unwrap()
+        else {
+            panic!("文件回执应是单独的控制消息")
+        };
+        let flag = bytes.pop().unwrap();
+        for invalid in [2, 255] {
+            bytes.push(invalid);
+            assert_eq!(
+                FileAction::decode(&bytes),
+                Err(Error::Inconsistent("文件粘贴确认无效"))
+            );
+            let _ = bytes.pop();
+        }
+        bytes.extend([flag, 0]);
+        assert_eq!(
+            FileAction::decode(&bytes),
+            Err(Error::Inconsistent("文件剪贴板消息有多余数据"))
+        );
+    }
 }
