@@ -273,6 +273,20 @@ mod tool_tests {
     }
 
     #[test]
+    fn snapshot_json_missing_remote_frame_has_no_output_file() {
+        let path =
+            std::env::temp_dir().join(format!("peerdesk-no-frame-{}.bmp", std::process::id()));
+        let mut out = Vec::new();
+        let result = save_new(None, None, &path, Source::Remote);
+        assert_eq!(emit(&mut out, result), crate::EXIT_FAILED);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!({"version":1,"ok":false,"error":"no_frame"})
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn snapshot_json_remote_identifies_unknown_display_and_black_pixels() {
         let mut out = Vec::new();
         let data = Saved {

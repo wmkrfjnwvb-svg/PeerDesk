@@ -113,24 +113,34 @@ fn capture_once(opts: CaptureOptions) -> Result<Captured, PlatformError> {
     let started = Instant::now();
     let mut capture = ScreenCapture::open(opts)?;
     let first_frame = started.elapsed();
-    let screen = capture.snapshot();
-    let screen = screen.ok_or_else(|| PlatformError::Os("没有采集到画面".into()))?;
-    Ok(Captured {
-        screen,
-        first_frame,
-        stats: capture.stats(),
-    })
+    Captured::from_frame(capture.snapshot(), first_frame, || capture.stats())
+}
+
+impl Captured {
+    fn from_frame(
+        screen: Option<Screen>,
+        first_frame: Duration,
+        stats: impl FnOnce() -> CaptureStats,
+    ) -> Result<Self, PlatformError> {
+        let screen = screen.ok_or_else(|| PlatformError::Os("没有采集到画面".into()))?;
+        Ok(Self {
+            screen,
+            first_frame,
+            stats: stats(),
+        })
+    }
 }
 
 /// `peerdesk screen-check`。
 pub fn screen_check(args: &[String], out: &mut dyn Write) -> u8 {
-    check_with(args, out, capture_once)
+    check_with(args, out, capture_once, displays)
 }
 
 fn check_with(
     args: &[String],
     out: &mut dyn Write,
     capture: fn(CaptureOptions) -> Result<Captured, PlatformError>,
+    list_displays: fn() -> Vec<DisplayInfo>,
 ) -> u8 {
     if args.iter().any(|arg| arg == "--json") {
         let result = (|| {
@@ -171,7 +181,7 @@ fn check_with(
                     }
                 }
             }
-            report(&displays(), &captured, parsed.out.as_deref(), out)
+            report(&list_displays(), &captured, parsed.out.as_deref(), out)
         }
         Err(e) => {
             let _ = writeln!(out, "错误：无法采集屏幕：{e}");
@@ -233,14 +243,19 @@ mod tests {
         }
         let args = ["--json", "--display", "2", "--out", "private.bmp"].map(str::to_owned);
         let mut out = Vec::new();
-        assert_eq!(check_with(&args, &mut out, fake), EXIT_FAILED);
+        assert_eq!(check_with(&args, &mut out, fake, Vec::new), EXIT_FAILED);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "{\"version\":1,\"ok\":false,\"error\":\"capture_failed\"}\n"
         );
         let mut out = Vec::new();
         assert_eq!(
-            check_with(&["--json".into()], &mut out, |_| panic!("不应采集")),
+            check_with(
+                &["--json".into()],
+                &mut out,
+                |_| panic!("不应采集"),
+                Vec::new
+            ),
             crate::EXIT_USAGE
         );
         assert!(String::from_utf8(out)
@@ -260,9 +275,96 @@ mod tests {
         }
         let args: Vec<String> = ["--display", "2"].iter().map(|s| (*s).to_owned()).collect();
         let mut out = Vec::new();
-        assert_eq!(check_with(&args, &mut out, fake), EXIT_OK);
+        assert_eq!(check_with(&args, &mut out, fake, Vec::new), EXIT_OK);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("画面          3x3"), "{text}");
+    }
+
+    #[test]
+    fn screen_check_missing_frame_never_reports_a_successful_grab() {
+        let result = Captured::from_frame(None, Duration::ZERO, || panic!("无画面不读取采集统计"));
+        assert!(
+            matches!(result,Err(PlatformError::Os(reason)) if reason.contains("没有采集到画面"))
+        );
+    }
+
+    #[test]
+    fn screen_check_region_is_exact_and_failures_do_not_replace_the_image() {
+        fn frame(opts: CaptureOptions) -> Result<Captured, PlatformError> {
+            assert_eq!((opts.display, opts.max_fps), (2, 60));
+            Captured::from_frame(
+                Some(Screen::from_pixels(3, 2, (1..=6).collect()).unwrap()),
+                Duration::from_millis(11),
+                CaptureStats::default,
+            )
+        }
+        let dir = std::env::temp_dir().join(format!("peerdesk-crop-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let check = |path: &Path, region: &str, json: bool, out: &mut dyn Write| {
+            let mut args = [
+                "--display",
+                "2",
+                "--out",
+                path.to_str().unwrap(),
+                "--region",
+                region,
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            if json {
+                args.push("--json".into());
+            }
+            check_with(&args, out, frame, Vec::new)
+        };
+        let path = dir.join("private.bmp");
+        let mut out = Vec::new();
+        assert_eq!(check(&path, "2,1,2,1", false, &mut out), EXIT_FAILED);
+        assert!(String::from_utf8(out).unwrap().contains("超出实际画面"));
+        assert!(!path.exists());
+        let mut out = Vec::new();
+        assert_eq!(check(&path, "1,1,2,1", false, &mut out), EXIT_OK);
+        let report = String::from_utf8(out).unwrap();
+        assert!(report.contains("2x1") && report.contains("11.0 ms"));
+        let selected = to_bmp(&Screen::from_pixels(2, 1, vec![5, 6]).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), selected);
+
+        let other = dir.join("other.bmp");
+        let missing = dir.join("missing/private.bmp");
+        for (file, region, why) in [
+            (&path, "0,0,1,1", "output_exists"),
+            (&other, "0,1,1,2", "region_out_of_bounds"),
+            (&missing, "1,1,1,1", "write_failed"),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(check(file, region, true, &mut out), EXIT_FAILED);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+                serde_json::json!({"version":1,"ok":false,"error":why})
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), selected);
+        assert!(!other.exists());
+        assert!(!missing.exists());
+        let mut out = Vec::new();
+        assert_eq!(check(&other, "1,1,2,1", true, &mut out), EXIT_OK);
+        let info: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            info,
+            serde_json::json!({
+                "version":1,"ok":true,"source":"local","display":2,
+                "frame_width":3,"frame_height":2,"x":1,"y":1,"width":2,"height":1,
+                "format":"bmp","bytes":selected.len(),"all_black":false
+            })
+        );
+        assert_eq!(std::fs::read(&other).unwrap(), selected);
+        // 写完文件才发现 stdout 断开，不能向调用者报成功，也不能清除已写的文件。
+        let saved = dir.join("saved.bmp");
+        assert_eq!(
+            check(&saved, "1,1,2,1", true, &mut &mut [][..]),
+            EXIT_FAILED
+        );
+        assert_eq!(std::fs::read(saved).unwrap(), selected);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
