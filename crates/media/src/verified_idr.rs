@@ -25,7 +25,14 @@ impl ClearStart {
     /// 先确定发送端采用的尺寸和节奏，首个画面只发送原有媒体分片。
     pub fn prepare(self, sender: &mut peerdesk_core::media::MediaSender) {
         if self.0 {
-            sender.start_native(Some(peerdesk_core::media::FlightPolicy::Stalled));
+            sender.start_native(Some(peerdesk_core::media::FlightPolicy::Windowed));
+        }
+    }
+
+    /// 接收端重复携带首图的部分逐包报告，已经确认的原片不会再次计费或结算。
+    pub fn receiver(self, rx: &mut peerdesk_core::media::MediaReceiver) {
+        if self.0 {
+            rx.protect_startup_reports();
         }
     }
 
@@ -50,7 +57,7 @@ impl crate::H264Encoder {
             width: rgb.width(),
             height: rgb.height(),
         };
-        for qp in [24, 20, crate::qp::MIN_QP] {
+        for qp in [25, 24, 20, crate::qp::MIN_QP] {
             let mut key = self.submit_soft(None, budget, qp, true)?;
             if !key.key {
                 return Err(Error::Inconsistent("首图重试必须是独立关键帧"));
@@ -304,5 +311,34 @@ mod tests {
         source.fill(0, 60, 63, 1, 0xffffff);
         let both = verify_first_idr(&source, &packet).unwrap();
         assert!(both.luma_psnr() < column.luma_psnr());
+    }
+
+    #[test]
+    fn startup_scores_the_published_idr_and_never_repeats_for_a_delta() {
+        let mut encoder = ClearStart(true).encoder(
+            H264Encoder::new(30).with_hardware(|_, _, _, _| Err("software reference".into())),
+        );
+        let mut rgb = Screen::new(127, 95, 0x383838);
+        for x in 0..127 {
+            for y in 0..95 {
+                let sample = (u32::from(x) * 19 + u32::from(y) * 37) % 256;
+                rgb.fill(x, y, 1, 1, sample * 0x010101);
+            }
+        }
+        let first = encoder.encode(1, &rgb, true, 1_000).unwrap().unwrap();
+        assert!(verify_first_idr(&rgb, &first.payload).unwrap().is_sharp());
+        assert!(!encoder.verify_start);
+        rgb.fill(1, 1, 6, 6, 0xeeeeee);
+        let next = encoder.encode(2, &rgb, true, 10_000).unwrap().unwrap();
+        assert!(!next.key);
+        assert!(verify_first_idr(&rgb, &next.payload).is_err());
+    }
+
+    #[test]
+    fn no_transport_report_means_no_opt_in() {
+        let encoder = ClearStart::negotiated(false).encoder(H264Encoder::new(30));
+        assert!(!encoder.verify_start);
+        let encoder = ClearStart::negotiated(true).encoder(H264Encoder::new(30));
+        assert_eq!(encoder.verify_start, cfg!(feature = "clear-start"));
     }
 }

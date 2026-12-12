@@ -7,6 +7,7 @@
 //! - 接收端：重组分片，只把解得了的帧交给解码器（缺了参考帧就等关键帧，不显示花屏），
 //!   生成反馈。
 
+mod early_reports;
 mod first_flight;
 pub use first_flight::FlightPolicy;
 use first_flight::{FirstFlight, Start};
@@ -1817,7 +1818,8 @@ impl MediaSender {
                 self.cfg.max_bps,
                 policy,
             )
-            .from_capture(job.started);
+            .from_capture(job.started)
+            .initial_window(self.rtt_us, self.cfg.start_bps);
             self.event(format!("首图探测：{bytes} B，起步 {} bps", flight.pace));
             self.startup = Start::Sending(flight);
         }
@@ -2391,6 +2393,7 @@ pub struct MediaReceiver {
     /// 发到达报告（双方都支持 [`crate::proto::Caps::TRANSPORT_CC`]）。
     reports: bool,
     arrivals: ArrivalRecorder,
+    early_reports: Option<early_reports::EarlyReports>,
     /// 反馈里的探测结果带组号（见 [`Self::set_probe_ids`]）。
     probe_ids: bool,
 }
@@ -2428,6 +2431,7 @@ impl MediaReceiver {
             last_feedback: None,
             reports: false,
             arrivals: ArrivalRecorder::new(),
+            early_reports: None,
             probe_ids: false,
         }
     }
@@ -2435,6 +2439,16 @@ impl MediaReceiver {
     /// 打开到达报告（握手时双方都支持 [`crate::proto::Caps::TRANSPORT_CC`]）。
     pub fn set_reports(&mut self, on: bool) {
         self.reports = on;
+        if !on {
+            self.early_reports = None;
+        }
+    }
+
+    /// 首图实验。只有已经启用逐包报告时才为第一幅图留一段重叠历史。
+    pub fn protect_startup_reports(&mut self) {
+        if self.reports && self.last_feedback.is_none() {
+            self.early_reports = Some(early_reports::EarlyReports::default());
+        }
     }
 
     /// 计数。
@@ -2678,6 +2692,17 @@ impl MediaReceiver {
         }
         if self.reports {
             let report = self.arrivals.report();
+            let extra = self
+                .early_reports
+                .as_mut()
+                .zip(report.as_ref())
+                .and_then(|(history, current)| history.extend(&feedback, &nacks, current));
+            if feedback.floor != 0 {
+                self.early_reports = None;
+            }
+            if let Some(packet) = extra {
+                return packet;
+            }
             return encode_feedback_v2(&feedback, &nacks, report.as_ref());
         }
         let ext = self.metrics.report();

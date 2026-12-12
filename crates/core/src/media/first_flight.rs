@@ -20,13 +20,20 @@ pub enum FlightPolicy {
     ColdLoss,
     /// 即使按当前发送速度不丢包也赶不及时，才用持续丢包证据探测。
     Stalled,
+    /// 起步阶段额外按握手 RTT 限定首批探测。
+    Windowed,
 }
 
 impl FlightPolicy {
     fn observes_deadline(self) -> bool {
         matches!(
             self,
-            Self::Deadline | Self::Wire | Self::Paced | Self::ColdLoss | Self::Stalled
+            Self::Deadline
+                | Self::Wire
+                | Self::Paced
+                | Self::ColdLoss
+                | Self::Stalled
+                | Self::Windowed
         )
     }
 }
@@ -80,6 +87,23 @@ impl FirstFlight {
         self
     }
 
+    // 按 RFC 9002 §7.2 的初始窗口和 §7.7 的节奏计算。这里只取其数量级作首图原片探测上限，
+    // 不增加传输层的拥塞窗口。原速率已能在一次往返送完初始窗口时，保留它直接观察交付。
+    pub fn initial_window(mut self, rtt_us: u64, start_bps: u64) -> Self {
+        if self.policy != FlightPolicy::Windowed || rtt_us == 0 {
+            return self;
+        }
+        let mtu = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
+        let window = (10 * mtu).min((2 * mtu).max(14_720));
+        let per_rtt = window.saturating_mul(8_000_000) / rtt_us;
+        if self.pace < per_rtt {
+            let bound = start_bps.saturating_mul(super::START_PROBE_FIRST_SCALE);
+            let probe = per_rtt.saturating_mul(2).min(bound).min(self.ceiling);
+            self.pace = self.pace.max(probe);
+        }
+        self
+    }
+
     // 按同一发送时钟计时。已确认字节之外的部分一律算尚待发送，包含排队、在途和可能丢失的原片。
     // 只用于选择探测动作。未收到回执不视作交付，超时也不能替代实际解码验收。
     fn fits(&self, now: Time) -> bool {
@@ -117,6 +141,7 @@ impl FirstFlight {
                     | FlightPolicy::Paced
                     | FlightPolicy::ColdLoss
                     | FlightPolicy::Stalled
+                    | FlightPolicy::Windowed
             ) && result.sent.kind == PacketKind::Retransmit;
             if !original && !repair {
                 continue;
@@ -151,7 +176,9 @@ impl FirstFlight {
         self.saw_stretch |= stretched;
         let can_probe = self.policy == FlightPolicy::Paced
             || (self.policy == FlightPolicy::ColdLoss && !self.saw_stretch)
-            || (self.policy == FlightPolicy::Stalled && !self.saw_stretch && !self.fits(now));
+            || (matches!(self.policy, FlightPolicy::Stalled | FlightPolicy::Windowed)
+                && !self.saw_stretch
+                && !self.fits(now));
         if stretched {
             self.pace = self.pace.min(bps.saturating_mul(95) / 100).max(1);
             self.constrained = true;
@@ -522,5 +549,26 @@ mod tests {
             }
         }
         assert_eq!(flight.pace, 984_375);
+    }
+
+    #[test]
+    fn first_window_uses_rtt_and_is_bounded_by_picture_and_session() {
+        let pace = |wire, limit, rtt, policy| {
+            FirstFlight::new(wire, 700_000, limit, policy)
+                .initial_window(rtt, 1_000_000)
+                .pace
+        };
+        let large = 199_439;
+        let policy = FlightPolicy::Windowed;
+        assert_eq!(pace(large, 30_000_000, 0, policy), 875_000);
+        assert_eq!(pace(large, 30_000_000, 180_000, policy), 875_000);
+        assert_eq!(pace(large, 30_000_000, 50_000, policy), 3_840_000);
+        assert_eq!(pace(large, 30_000_000, 5_000, policy), 4_000_000);
+        assert_eq!(pace(large, 2_000_000, 5_000, policy), 2_000_000);
+        assert_eq!(pace(1_000, 30_000_000, 5_000, policy), 40_000);
+        assert_eq!(
+            pace(large, 30_000_000, 50_000, FlightPolicy::Stalled),
+            875_000
+        );
     }
 }

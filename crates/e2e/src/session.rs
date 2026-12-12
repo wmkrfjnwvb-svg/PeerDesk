@@ -460,6 +460,10 @@ impl<'a> Pair<'a> {
                 .prepare(&mut tx);
         }
         rx.set_reports(tx.reports());
+        peerdesk_media::verified_idr::ClearStart::negotiated(
+            spec.startup.is_none() && s.codec == CodecKind::H264,
+        )
+        .receiver(&mut rx);
         // 静止时探测（产品里由握手的 PROBE_TRAIN 决定；新版本之间都打开）
         tx.set_idle_probe(true);
         tx.set_start_probe(s.start_probe);
