@@ -140,7 +140,7 @@ mod tests {
             }],
         );
         s.width = 320;
-        s.height = 180;
+        s.height = 240;
         s.trace = true;
         let o = peerdesk_e2e::run(&s)?;
         let csv = frame_csv(o.timeline.as_ref().ok_or("没有时刻")?);
