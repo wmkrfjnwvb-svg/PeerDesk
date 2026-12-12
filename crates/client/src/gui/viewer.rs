@@ -3,6 +3,7 @@
 
 mod connecting;
 mod frame_rate;
+mod options;
 mod quality;
 
 use std::time::{Duration, Instant};
@@ -1344,34 +1345,20 @@ impl Viewer {
                             ));
                         }
                         let button =
-                            toolbar_menu(ui, &p, icon::NUMBER_SQUARE_ONE, s.stream_settings, true);
+                            toolbar_menu(ui, &p, icon::SLIDERS_HORIZONTAL, s.stream_settings, true);
                         // 调帧率后保持菜单打开，看得到下一次被控端报告，也可连续切换。
                         let menu = egui::Popup::menu(&button)
+                            .frame(
+                                Frame::popup(ui.style())
+                                    .inner_margin(super::theme::pad(space::S14, space::S14)),
+                            )
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
                         local_display_menu = button.clicked()
                             || button.is_pointer_button_down_on()
                             || menu.is_open();
                         local_display_menu |= menu
                             .show(|ui| {
-                                ui.set_width(245.0);
-                                let _ = super::theme::segmented(
-                                    ui,
-                                    &p,
-                                    &mut self.quality_tab,
-                                    &[(false, s.display_tab), (true, s.quality_tab)],
-                                );
-                                egui::ScrollArea::vertical()
-                                    .id_salt(("display-options", self.quality_tab))
-                                    .max_height((screen.height() - 126.0).max(80.0))
-                                    .show(ui, |ui| {
-                                        if self.quality_tab {
-                                            quality::show(ui, self, s);
-                                        } else {
-                                            frame_rate::show(ui, self, s);
-                                            ui.separator();
-                                            self.resolution_menu(ui, s);
-                                        }
-                                    });
+                                options::show(ui, self, s, &p, screen.size());
                             })
                             .is_some();
                         if toolbar_toggle(ui, &p, icon::CHART_BAR, s.stats, self.overlay, true)
@@ -1849,37 +1836,6 @@ impl Viewer {
         if let Some(size) = self.sizer.sent() {
             self.handle.set_view(size);
         }
-    }
-
-    fn resolution_menu(&mut self, ui: &mut egui::Ui, s: &Strings) {
-        use super::viewsize::Resolution;
-        let supported = self.handle.frames().supports_view_limit();
-        let active = self.resolution.active(supported);
-        ui.strong(s.stream_resolution);
-        let mut option = |ui: &mut egui::Ui, choice, text: &str| {
-            if ui.selectable_label(active == choice, text).clicked() {
-                self.resolution = choice;
-                ui.close();
-            }
-        };
-        option(ui, Resolution::Auto, s.resolution_auto);
-        option(ui, Resolution::Native, s.resolution_native);
-        ui.add_enabled_ui(supported, |ui| {
-            for limit in peerdesk_core::scale::ViewLimit::ALL {
-                let (w, h) = limit.size();
-                option(ui, Resolution::Limit(limit), &format!("{w} × {h}"));
-            }
-        });
-        ui.separator();
-        if ui.checkbox(&mut self.original, s.original_size).changed() {
-            ui.close();
-        }
-        let hint = if supported {
-            s.resolution_hint
-        } else {
-            s.resolution_unsupported
-        };
-        ui.add(egui::Label::new(RichText::new(hint).small()).wrap());
     }
 
     fn forward_input(&mut self, ctx: &egui::Context, picture: Option<Rect>, control: bool) {

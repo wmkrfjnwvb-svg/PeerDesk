@@ -1,17 +1,21 @@
 //! 画质与模式调节，和帧率、尺寸共用观看窗口的显示菜单。
 
-use super::{Strings, Viewer};
+use super::{options, Palette, Strings};
 use crate::gui::picture::HostPicture;
 use eframe::egui;
 use peerdesk_core::policy::UsageMode;
-use peerdesk_core::stats::ViewPictureStatus;
+use peerdesk_core::stats::{HostStats, ViewPictureStatus};
 use peerdesk_core::view_picture::ViewPicture;
 
 fn allows_mode(report: Option<ViewPictureStatus>, mode: UsageMode) -> bool {
     report.is_some_and(|r| mode == UsageMode::Design || r.host.mode == UsageMode::Everyday)
 }
 
-fn summary(report: ViewPictureStatus, choice: ViewPicture, s: &Strings) -> String {
+fn summary(
+    report: ViewPictureStatus,
+    choice: ViewPicture,
+    s: &Strings,
+) -> Vec<(&'static str, String)> {
     let name = |picture: ViewPicture| {
         format!(
             "{} · {}",
@@ -19,76 +23,86 @@ fn summary(report: ViewPictureStatus, choice: ViewPicture, s: &Strings) -> Strin
             HostPicture::mode_label(picture.mode, s)
         )
     };
-    let mut line = s
-        .picture_report
-        .replace("{host}", &name(report.host))
-        .replace("{active}", &name(report.effective))
-        .replace(
-            "{max}",
-            &format!("{:.1}", f64::from(report.max_bps) / 1_000_000.0),
-        );
+    let mut rows = vec![
+        (s.picture_host, name(report.host)),
+        (s.picture_applied, name(report.effective)),
+        (
+            s.picture_budget,
+            format!("{:.1} Mbps", f64::from(report.max_bps) / 1_000_000.0),
+        ),
+    ];
     if report.request != choice {
-        line.push('\n');
-        line.push_str(s.picture_pending);
+        rows.push((s.picture_pending, String::new()));
     }
-    line
+    rows
 }
 
-pub(super) fn show(ui: &mut egui::Ui, viewer: &Viewer, s: &Strings) {
-    let stats = viewer.quality.as_ref().and_then(|q| q.host.as_ref());
-    let report = stats
-        .and_then(|host| host.view_picture)
-        .filter(|_| viewer.established);
-    let mut choice = viewer.handle.view_picture();
-    let before = choice;
-    ui.strong(s.host_quality);
+fn report_row(ui: &mut egui::Ui, p: &Palette, field: &str, value: &str) {
     ui.horizontal_wrapped(|ui| {
-        for (quality, _) in HostPicture::QUALITIES {
-            let button = egui::Button::selectable(
-                report.is_some() && choice.quality == quality,
-                HostPicture::label(quality, s),
-            );
-            if ui
-                .add_enabled(report.is_some_and(|r| r.host.allows(quality)), button)
-                .clicked()
-            {
-                choice.quality = quality;
-            }
+        options::note(ui, p, field);
+        if value.is_empty() {
+            return;
+        }
+        let value = super::text(value, super::font::SMALL, super::Weight::Medium).color(p.ink);
+        if ui.available_width() > 175.0 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(value);
+            });
+        } else {
+            ui.label(value);
         }
     });
-    ui.separator();
-    ui.strong(s.host_mode);
-    ui.horizontal_wrapped(|ui| {
-        for (mode, _) in HostPicture::MODES {
-            let button = egui::Button::selectable(
-                report.is_some_and(|r| {
-                    if r.host.mode == UsageMode::Design {
-                        mode == UsageMode::Design
-                    } else {
-                        mode == choice.mode
-                    }
-                }),
-                HostPicture::mode_label(mode, s),
-            );
-            if ui.add_enabled(allows_mode(report, mode), button).clicked() {
-                choice.mode = mode;
-            }
+}
+
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    s: &Strings,
+    stats: Option<&HostStats>,
+    pending: bool,
+    choice: &mut ViewPicture,
+) {
+    let report = stats.and_then(|host| host.view_picture);
+    options::heading(ui, p, s.host_quality);
+    let qualities = HostPicture::QUALITIES.map(|(value, _)| {
+        (
+            value,
+            HostPicture::label(value, s).to_owned(),
+            report.is_some_and(|r| r.host.allows(value)),
+        )
+    });
+    if let Some(next) = options::grid(ui, p, &qualities, report.map(|_| choice.quality), 5) {
+        choice.quality = next;
+    }
+    options::heading(ui, p, s.host_mode);
+    let modes = HostPicture::MODES.map(|(value, _)| {
+        (
+            value,
+            HostPicture::mode_label(value, s).to_owned(),
+            allows_mode(report, value),
+        )
+    });
+    let active = report.map(|r| {
+        if r.host.mode == UsageMode::Design {
+            UsageMode::Design
+        } else {
+            choice.mode
         }
     });
-    if choice != before {
-        viewer.handle.set_view_picture(choice);
+    if let Some(next) = options::grid(ui, p, &modes, active, 2) {
+        choice.mode = next;
     }
     ui.separator();
-    let line = match report {
-        Some(r) => summary(r, choice, s),
-        None if stats.is_none() && viewer.handle.frames().supports_view_fps() => {
-            s.picture_pending.to_owned()
+    if let Some(applied) = report {
+        for (field, value) in summary(applied, *choice, s) {
+            report_row(ui, p, field, &value);
         }
-        None => s.picture_unsupported.to_owned(),
-    };
-    ui.add(egui::Label::new(line).wrap());
-    if report.is_some() {
-        ui.add(egui::Label::new(egui::RichText::new(s.picture_session_hint).small()).wrap());
+        ui.add_space(super::space::S2);
+        options::note(ui, p, s.picture_session_hint);
+    } else if stats.is_none() && pending {
+        options::note(ui, p, s.picture_pending);
+    } else {
+        options::note(ui, p, s.picture_unsupported);
     }
 }
 
@@ -111,10 +125,17 @@ mod tests {
             max_bps: 10_000_000,
         };
         for s in [&ZH, &EN] {
-            let line = summary(report, ViewPicture::default(), s);
+            let describe = |selection| {
+                summary(report, selection, s)
+                    .into_iter()
+                    .map(|(label, v)| format!("{label} {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let line = describe(ViewPicture::default());
             assert!(line.contains(s.quality_hd) && line.contains(s.mode_design));
             assert!(line.contains("10.0 Mbps") && !line.contains(s.picture_pending));
-            assert!(summary(report, applied, s).contains(s.picture_pending));
+            assert!(describe(applied).contains(s.picture_pending));
             assert!(!allows_mode(Some(report), UsageMode::Everyday));
             assert!(allows_mode(Some(report), UsageMode::Design));
             assert!(!allows_mode(None, UsageMode::Design));
