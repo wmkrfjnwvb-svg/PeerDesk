@@ -29,6 +29,8 @@ use crate::record::{MeasureVerdict, UnusedWhy};
 use crate::time::Time;
 
 mod capacity;
+#[cfg(feature = "pair-service")]
+mod repair_witness;
 pub use capacity::Sample;
 use capacity::{CapacityEstimate, DROP_PERMILLE};
 
@@ -174,6 +176,8 @@ type ServiceIdentityOrder = std::cmp::Reverse<(u8, u32, Time, Time, Time, u64)>;
 pub struct FrameCc {
     profile: Profile,
     capacity: CapacityEstimate,
+    #[cfg(feature = "pair-service")]
+    witness: repair_witness::Witness,
     /// 统一事实的两个有界槽：较强历史服务与较新弱服务；不是完整历史前沿或另一容量后验。
     support: Option<ClosedService>,
     recent_lower: Option<ClosedService>,
@@ -208,6 +212,8 @@ impl FrameCc {
         Self {
             profile,
             capacity: CapacityEstimate::new(start_bps, min_bps, max_bps),
+            #[cfg(feature = "pair-service")]
+            witness: repair_witness::Witness::default(),
             support: None,
             recent_lower: None,
             frames: BTreeMap::new(),
@@ -640,6 +646,8 @@ impl RateEstimator for FrameCc {
 
     fn on_report(&mut self, now: Time, packets: &[PacketResult], _rtt_us: u64) {
         for p in packets {
+            #[cfg(feature = "pair-service")]
+            self.observe_existing_repair(now, p);
             let source_span = match (p.sent.kind, p.sent.frame) {
                 (PacketKind::Probe(id), _) => self
                     .probes
@@ -1581,5 +1589,25 @@ mod repair_witness_tests {
         assert!(cc.frame_rate_sample().is_none());
         assert!(cc.take_probe_result().is_none());
         assert_eq!(cc.last_limited_frame(), Some(172));
+    }
+
+    #[test]
+    fn ambiguous_or_discontinuous_repairs_cannot_verify_capacity() {
+        for (frame, gap, limited) in [
+            (187, 0, true),
+            (187, 3_999, true),
+            (187, 20_000, true),
+            (189, 5_000, true),
+            (187, 5_000, false),
+        ] {
+            let mut cc = after_bottleneck();
+            if !limited {
+                cc.last_limited = None;
+            }
+            send_pair(&mut cc, 186, 327, 5_000);
+            send_pair(&mut cc, frame, 415, gap);
+            send_pair(&mut cc, frame + 1, 718, 11_000);
+            assert_eq!(cc.capacity_bps(), 219_780);
+        }
     }
 }
