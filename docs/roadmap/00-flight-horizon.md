@@ -50,3 +50,17 @@ done
 python3 -IB scripts/paired-compare.py --strict scratch/plain.csv scratch/window.csv
 python3 -IB scripts/compare_desktop_metrics.py scratch/plain-phases.csv scratch/window-phases.csv
 ```
+
+## 扩展回放与未通过项
+
+同一提交开启 `flight-horizon,pair-service` 跑完仓库固定 144 个世界，运行错误为零。对照桌面包 55 场发生变化，50 场至少有一项退步，共 245 项。对照冻结表为 866 项。冻结总数 265 → 247，其中 10 场减少、11 场增加。18 场最长等待变长，18 场画面延迟 P95 升高，30 场显示帧减少。总体冻结减少掩盖了个别场景的损失，不能启用。
+
+三个定位世界另跑 `desktop_metrics`，每个 22 个阶段，合计 66 对。首个缺测在 ms-02560 种子 6 的第 12 阶段。连续静止期间没有新的显示帧，不能由上一阶段推断这次完整的帧率、画质和时延。原工具在首个缺测退出，定位时看不到后面的退步。
+
+`v1-codex-phase-diagnostics` 的 `de52762` 先复现两项失败，`32b8d60` 增加可选的 `--explain`。在原工具已判定证据不足后，单独报告未配对、缺测和其余可核对行的差异。仍返回 2，保留所有原门槛。26 项测试通过。运行以下命令时使用前文导出的两份逐阶段表。
+
+```bash
+python3 -IB scripts/compare_desktop_metrics.py scratch/plain-phases.csv scratch/window-phases.csv --explain
+```
+
+31 对缺少新帧或静止阶段未达到清晰门槛。35 对可逐行核对，其中有 10 项退步，均在 ms-02683 种子 4。第 10、15 阶段的画面延迟中位及发送开销上升，第 17 阶段末帧 PSNR 下降。第 21 阶段画质 P10、P50 与末帧值下降，P95 时延从 96.793 增至 101.537 ms，发送量从 193.469 增至 256.752 kbps。即便三场汇总通过，这组结果仍拒绝。
