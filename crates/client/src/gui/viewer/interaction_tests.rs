@@ -267,12 +267,39 @@ impl Window {
         assert!(egui::Popup::is_any_open(&self.ctx));
     }
 
+    fn geometry(&self, header: Rect) -> String {
+        let popup = egui::Id::new(("display-settings", self.viewer.id));
+        let bounds = self.ctx.memory(|m| m.area_rect(popup));
+        let dims = |r: Rect| {
+            [
+                r.left(),
+                r.top(),
+                r.right(),
+                r.bottom(),
+                r.width(),
+                r.height(),
+            ]
+        };
+        let tab = if self.viewer.quality_tab {
+            self.strings.quality_tab
+        } else {
+            self.strings.display_tab
+        };
+        format!("screen={}×{} points, scale={}, tab={tab}, [left,top,right,bottom,width,height] popup={:?} header={:?} anchor={:?}",
+            self.area.x, self.area.y, self.ctx.pixels_per_point(), bounds.map(dims), dims(header), self.viewer.display_anchor.map(dims))
+    }
+
     fn menu_rect(&mut self) -> Rect {
         let frame = self.live_frame(vec![]);
-        let pos = locate(&frame, self.strings.display_tab).center();
+        let header = locate(&frame, self.strings.display_tab);
+        let pos = header.center();
         let layer = self.ctx.layer_id_at(pos).unwrap();
         let menu = self.ctx.memory(|m| m.area_rect(layer.id)).unwrap();
-        assert!(Rect::from_min_size(egui::Pos2::ZERO, self.area).contains_rect(menu));
+        assert!(
+            Rect::from_min_size(egui::Pos2::ZERO, self.area).contains_rect(menu),
+            "{} hit_layer={layer:?}, hit_area={menu:?}",
+            self.geometry(header)
+        );
         menu
     }
 }
@@ -370,9 +397,15 @@ fn wheel_reaches_the_last_note_without_moving_the_tabs_or_changing_a_setting() {
     ]);
     // egui 将滚轮输入分到后续帧，直到滚动到底、说明文字全部可见。
     let mut visible = false;
-    for _ in 0..24 {
+    for tick in 0..24 {
         let frame = w.live_frame(vec![]);
-        assert_eq!(locate(&frame, EN.display_tab), header);
+        let current = locate(&frame, EN.display_tab);
+        assert_eq!(
+            current,
+            header,
+            "wheel frame {tick}, {}",
+            w.geometry(current)
+        );
         visible = frame.shapes.iter().any(|entry| {
             let Shape::Text(t) = &entry.shape else {
                 return false;
