@@ -62,6 +62,7 @@ fn host(rt: &tokio::runtime::Runtime, pw: &str) -> (SocketAddr, [u8; 32], Record
             .with(Caps::FEC_RS)
             .with(Caps::VIEW_SIZE)
             .with(Caps::TRANSPORT_CC),
+        (640, 360),
     )
 }
 
@@ -69,6 +70,7 @@ fn host_with_caps(
     rt: &tokio::runtime::Runtime,
     pw: &str,
     caps: Caps,
+    size: (u16, u16),
 ) -> (SocketAddr, [u8; 32], Recorder) {
     let id = Identity::generate().unwrap();
     let policy = Policy::recommended();
@@ -90,7 +92,7 @@ fn host_with_caps(
     rt.spawn(async move {
         while let Some(Ok(link)) = node.accept().await {
             let desktop =
-                DemoDesktop::new(640, 360, 1).with_script(vec![(Workload::Typing, 100_000)]);
+                DemoDesktop::new(size.0, size.1, 1).with_script(vec![(Workload::Typing, 100_000)]);
             let _ = host::serve(
                 link,
                 HostOptions::new(session.clone(), 30, recv.clone()),
@@ -593,10 +595,12 @@ fn phone_display_options_require_peer_support_and_reach_real_host() {
         .with(Caps::FEC_RS)
         .with(Caps::VIEW_SIZE)
         .with(Caps::TRANSPORT_CC)
+        .with(Caps::PROBE_TRAIN)
+        .with(Caps::PROBE_ID)
         .with(Caps::VIEW_FPS)
         .with(Caps::VIEW_LIMIT)
         .with(Caps::HOST_STATS);
-    let (addr, pin, _) = host_with_caps(&rt, "pw", caps);
+    let (addr, pin, _) = host_with_caps(&rt, "pw", caps, (1440, 810));
     let (sink, frames) = counting();
     let session = Session::start(
         temp_dir("display"),
@@ -637,7 +641,7 @@ fn phone_display_options_require_peer_support_and_reach_real_host() {
     assert!(session.set_display(1, 144));
     assert!(session.set_display(2, 0x12));
     assert!(session.set_display(3, 720));
-    let received = |events: &[Event], fps, picture| {
+    let received = |events: &[Event], fps, picture, dimension| {
         events.iter().any(|event| {
             let Event::Quality(quality) = event else {
                 return false;
@@ -645,21 +649,22 @@ fn phone_display_options_require_peer_support_and_reach_real_host() {
             let Some(stats) = &quality.host else {
                 return false;
             };
-            stats.view_fps.is_some_and(|s| s.request == fps)
+            (quality.width, quality.height) == dimension
+                && stats.view_fps.is_some_and(|s| s.request == fps)
                 && stats
                     .view_picture
                     .is_some_and(|s| Some(s.request) == ViewPicture::from_code(picture))
         })
     };
     wait(&session, &mut seen, |events| {
-        received(events, ViewFps::Fps144, 0xf212)
+        received(events, ViewFps::Fps144, 0xf212, (1280, 720))
     });
     seen.clear();
     assert!(session.set_display(1, 0));
     assert!(session.set_display(2, 0));
     assert!(session.set_display(3, 0));
     wait(&session, &mut seen, |events| {
-        received(events, ViewFps::Adaptive, 0xf200)
+        received(events, ViewFps::Adaptive, 0xf200, (1440, 810))
     });
     assert!(frames.load(Ordering::Relaxed) > 0);
     session.stop();

@@ -117,6 +117,12 @@ unsafe extern "C" fn pd_free_string(s: *mut c_char) {
 }
 
 #[no_mangle]
+unsafe extern "C" fn pd_display(h: *mut Handle, kind: i32, value: i32) -> bool {
+    // SAFETY: 与 pd_view 共用同一存活句柄，调用由 Swift 主线程串行执行。
+    unsafe { h.as_ref() }.is_some_and(|h| h.session.set_display(kind, value))
+}
+
+#[no_mangle]
 unsafe extern "C" fn pd_view(
     h: *mut Handle,
     left: f32,

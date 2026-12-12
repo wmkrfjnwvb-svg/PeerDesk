@@ -11,6 +11,7 @@
 #[cfg(target_os = "android")]
 mod android;
 pub mod decoder_setup;
+mod display;
 pub mod gesture;
 #[cfg(any(test, target_os = "ios"))]
 mod ios;
@@ -65,6 +66,12 @@ pub enum Event {
         /// 电脑名（老版本为空）。
         name: String,
     },
+    /// 本次连接已确认的观看设置能力，每次携带完整快照。
+    Display {
+        fps: bool,
+        picture: bool,
+        resolution: bool,
+    },
     /// 每秒一次的链路质量。
     Quality(LinkQuality),
     /// 网络断了，正在重连（第几次，原因）。
@@ -108,6 +115,9 @@ impl Event {
                 "{{\"type\":\"peer\",\"os\":{},\"name\":{}}}",
                 json_string(os),
                 json_string(name)
+            ),
+            Self::Display { fps, picture, resolution } => format!(
+                r#"{{"type":"display","fps":{fps},"picture":{picture},"resolution":{resolution}}}"#
             ),
             Self::Quality(q) => format!(
                 "{{\"type\":\"quality\",\"rtt_ms\":{},\"loss_permille\":{},\"queue_ms\":{},\"fps\":{},\
@@ -260,7 +270,7 @@ struct MobileEnv {
     events: mpsc::Sender<Event>,
     sink: SinkFactory,
     decoder: Option<DecoderFactory>,
-    view: watch::Receiver<(u16, u16)>,
+    display: Arc<display::Display>,
     data_dir: PathBuf,
 }
 
@@ -270,6 +280,8 @@ fn caps() -> Caps {
         .with(Caps::FEC_RS)
         .with(Caps::HOST_STATS)
         .with(Caps::VIEW_SIZE)
+        .with(Caps::VIEW_FPS)
+        .with(Caps::VIEW_LIMIT)
         .with(Caps::TRANSPORT_CC)
         .with(Caps::PROBE_TRAIN)
         .with(Caps::PROBE_ID)
@@ -284,7 +296,7 @@ impl ViewEnv for MobileEnv {
     }
 
     fn sink(&self) -> Box<dyn ScreenSink> {
-        (self.sink)()
+        Box::new(self.display.attach((self.sink)(), self.events.clone()))
     }
 
     fn session(&self, identity: &Identity, policy: &Policy, auth: Auth) -> SessionConfig {
@@ -307,7 +319,7 @@ impl ViewEnv for MobileEnv {
     }
 
     fn view(&self) -> Option<watch::Receiver<(u16, u16)>> {
-        Some(self.view.clone())
+        Some(self.display.view())
     }
 
     fn on_link(&self) -> Option<LinkHook> {
@@ -339,7 +351,7 @@ pub struct Session {
     events: Mutex<mpsc::Receiver<Event>>,
     input: tokio::sync::mpsc::Sender<InputEvent>,
     stop: watch::Sender<bool>,
-    view: watch::Sender<(u16, u16)>,
+    display: Arc<display::Display>,
 }
 
 /// 手机端日志文件的大小上限（轮换一份，最多占两份）。比桌面端小：手机空间紧，导出时也要打进压缩包。
@@ -392,7 +404,7 @@ impl Session {
         let (tx, events) = mpsc::channel();
         let (input, input_rx) = tokio::sync::mpsc::channel(INPUT_QUEUE);
         let (stop, stop_rx) = watch::channel(false);
-        let (view, view_rx) = watch::channel((0, 0));
+        let display = Arc::new(display::Display::new());
         let auth = if password.is_empty() {
             Auth::Open
         } else {
@@ -402,7 +414,7 @@ impl Session {
             events: tx.clone(),
             sink,
             decoder,
-            view: view_rx,
+            display: Arc::clone(&display),
             data_dir,
         };
         let spawned = std::thread::Builder::new()
@@ -432,7 +444,7 @@ impl Session {
             events: Mutex::new(events),
             input,
             stop,
-            view,
+            display,
         }
     }
 
@@ -444,12 +456,12 @@ impl Session {
         let _ = tx.send(Event::failed(text));
         let (input, _) = tokio::sync::mpsc::channel(1);
         let (stop, _) = watch::channel(false);
-        let (view, _) = watch::channel((0, 0));
+        let display = Arc::new(display::Display::new());
         Self {
             events: Mutex::new(events),
             input,
             stop,
-            view,
+            display,
         }
     }
 
@@ -470,11 +482,14 @@ impl Session {
 
     /// 显示画面的区域变了（像素）：被控端按这个大小编码，手机屏幕小就不用传大画面。0×0 表示不限。
     pub fn set_view(&self, width: u16, height: u16) {
-        let _ = self.view.send_if_modified(|v| {
-            let changed = *v != (width, height);
-            *v = (width, height);
-            changed
-        });
+        self.display.viewport(width, height);
+    }
+
+    /// 请求当前会话的帧率上限、画质和模式或分辨率。返回值表示本机已受理，
+    /// 远端实际帧率、画质与尺寸仍受被控端策略、网络及编解码资源限制。
+    #[must_use]
+    pub fn set_display(&self, kind: i32, value: i32) -> bool {
+        !*self.stop.borrow() && self.display.set(kind, value)
     }
 
     /// 断开。之后会收到 [`Event::Ended`]。
