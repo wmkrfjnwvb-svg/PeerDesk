@@ -71,6 +71,7 @@ pub fn run_multi(m: &MultiScenario) -> Result<Vec<Outcome>, Error> {
         .pairs
         .iter()
         .map(|p| Spec {
+            startup: None,
             s: &p.scenario,
             start: Time(p.start_us),
             reverse: p.reverse,
@@ -95,6 +96,7 @@ pub(crate) struct Finished {
 
 /// 一对的参数（内部用）。
 pub(crate) struct Spec<'a> {
+    pub(crate) startup: Option<Startup>,
     pub(crate) s: &'a Scenario,
     pub(crate) start: Time,
     pub(crate) reverse: bool,
@@ -372,7 +374,7 @@ impl<'a> Pair<'a> {
         let mut profile = Stopwatch::from_env();
         let tag = Arc::new(AtomicU64::new(0));
         let feed = ChangeFeed::default();
-        let (encoder, decoder) = s.codec.make(s, &tag, &feed)?;
+        let (encoder, decoder) = s.codec.make(s, &tag, &feed, spec.startup)?;
         // L1 在收包的当场解码；L0.5、L0 走控制端用的延后解码（解码器交给量尺里的 DecodeWorker）
         let (stage, inline): (Box<dyn Stage>, Option<Box<dyn VideoDecoder>>) = match s.codec {
             CodecKind::H264L0 => {
@@ -451,6 +453,9 @@ impl<'a> Pair<'a> {
         tx.set_fec(s.fec);
         // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
         tx.set_reports(true);
+        if let Some(startup) = spec.startup {
+            tx.start_native(startup.early_feedback);
+        }
         rx.set_reports(tx.reports());
         // 静止时探测（产品里由握手的 PROBE_TRAIN 决定；新版本之间都打开）
         tx.set_idle_probe(true);
@@ -1492,6 +1497,7 @@ mod tests {
             .unwrap()
             .next_us();
         let spec = Spec {
+            startup: None,
             s: &s,
             start: Time::ZERO,
             reverse: false,
@@ -1580,6 +1586,7 @@ mod tests {
         );
         s.codec = CodecKind::Tile;
         let spec = Spec {
+            startup: None,
             s: &s,
             start: Time::ZERO,
             reverse: false,
@@ -2011,6 +2018,7 @@ mod tests {
         scenario.width = 320;
         scenario.height = 240;
         let spec = Spec {
+            startup: None,
             s: &scenario,
             start: Time::ZERO,
             reverse: false,

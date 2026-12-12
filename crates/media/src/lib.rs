@@ -1236,6 +1236,7 @@ pub struct H264Encoder {
     wide: bool,
     /// 下一帧强制用的 QP（见 [`H264Encoder::coarse_next`]）。
     coarse_qp: Option<u8>,
+    startup_qp: Option<u8>,
     /// 软件编码刚编完的一帧：补清晰补完了没有（交给 `finish` 定还要不要补）。
     soft_converged: Option<bool>,
     /// 大帧规则的时限（微秒）：关键帧要在这么久里按目标码率发得完。0：不限。
@@ -1348,6 +1349,7 @@ impl H264Encoder {
             frame_id: 0,
             wide: false,
             coarse_qp: None,
+            startup_qp: None,
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
@@ -1371,6 +1373,13 @@ impl H264Encoder {
     #[must_use]
     pub const fn with_big_frame_us(mut self, us: u64) -> Self {
         self.big_frame_us = us;
+        self
+    }
+
+    /// 实验：只在首个软件 IDR 使用指定 QP，允许为此初始化一次。默认不覆盖。
+    #[must_use]
+    pub fn with_startup_qp(mut self, qp: Option<u8>) -> Self {
+        self.startup_qp = qp.map(|q| q.clamp(MIN_QP, qp::MAX_QP));
         self
     }
 
@@ -2076,6 +2085,7 @@ impl H264Encoder {
             Some(default) if fresh && qp < default.saturating_add(PRIME_ABOVE) => default,
             Some(_) | None => qp,
         };
+        let qp = self.startup_qp.take().unwrap_or(qp);
         let first = self.submit_soft(source, budget, qp, self.force_key || fresh)?;
         // 多编的那一次是初始化的开销（和打开编码器一样），不算进编码耗时：帧率调节按编码耗时判断 CPU
         // 跟不跟得上，算进去的话每次新开编码器都像 CPU 过载（实测 100 帧时被降到 50 帧）。
