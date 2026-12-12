@@ -158,6 +158,7 @@ fn view_a_host_send_input_and_get_kicked() {
         ctrl_dir.clone(),
         repaint,
     );
+    assert!(!v.selecting_route);
     let mut seen = Log::new();
     let connected = wait_for(
         || v.poll(),
@@ -193,7 +194,7 @@ fn view_a_host_send_input_and_get_kicked() {
     // 画面到了
     let deadline = Instant::now() + WAIT;
     let image = loop {
-        if let Some(image) = v.frames().take() {
+        if let Some(image) = v.frames().take_for(1) {
             break image;
         }
         assert!(Instant::now() < deadline);
@@ -1040,10 +1041,11 @@ fn relay_session_upgrades_to_direct() {
             )
         },
     );
-    // 换过去之后画面还在来
-    let _ = v.frames().take();
+    // 换过去之后画面还在来，且已切到新连接的帧。
+    assert!(v.frames().take_for(1).is_none());
+    let _ = v.frames().take_for(2);
     let deadline = Instant::now() + WAIT;
-    while v.frames().take().is_none() {
+    while v.frames().take_for(2).is_none() {
         if Instant::now() >= deadline {
             let mut hs = Log::new();
             hs.all.extend(h.poll());
@@ -1807,4 +1809,20 @@ fn monitors_reconnect_selects_the_second_screen_and_rejects_a_missing_target() {
     assert!(ended(&missing, &mut Log::new()).is_err());
     assert_eq!(missing.frames().frames(), 0);
     host.stop();
+}
+
+#[test]
+fn reconnect_discards_old_frame_without_consuming_new_first_frame() {
+    let slot = FrameSlot::default();
+    slot.begin_connection();
+    slot.put(Picture::Rgb(Arc::new(Screen::new(2, 1, 0))));
+    slot.begin_connection();
+    assert!(slot.take_for(2).is_none());
+    assert_eq!(slot.size(), [0, 0]);
+    slot.put(Picture::Rgb(Arc::new(Screen::new(3, 2, 0))));
+    // 重绘和收事件之间换过连接，老窗口不能拿走新连接的首帧。
+    assert!(slot.take_for(1).is_none());
+    assert_eq!(slot.take_for(2).unwrap().size(), (3, 2));
+    assert!(slot.take_for(2).is_none());
+    assert_eq!(slot.frames(), 2);
 }

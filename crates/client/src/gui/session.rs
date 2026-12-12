@@ -936,10 +936,16 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, mut opts: HostOptions, ctx: &C
 
 // ---------------------------------------------------------------- 控制端
 
+#[derive(Debug, Default)]
+struct PendingPicture {
+    connection: u64,
+    picture: Option<Picture>,
+}
+
 /// 最新一帧画面，界面取走后清空。存解码器给的格式（NV12 或 RGB），界面在显卡上转颜色。
 #[derive(Debug, Default)]
 pub struct FrameSlot {
-    image: Mutex<Option<Picture>>,
+    image: Mutex<PendingPicture>,
     monitors: Mutex<(Option<Monitor>, Vec<Monitor>)>,
     frames: AtomicU64,
     size: AtomicU32,
@@ -956,6 +962,7 @@ impl FrameSlot {
         self.image
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .picture
             .take()
     }
 
@@ -976,8 +983,28 @@ impl FrameSlot {
         let [h0, h1] = h.to_be_bytes();
         self.size
             .store(u32::from_be_bytes([w0, w1, h0, h1]), Ordering::Relaxed);
-        *self.image.lock().unwrap_or_else(PoisonError::into_inner) = Some(picture);
+        self.image
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .picture = Some(picture);
         self.frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 会话线程在发布 Connected 之前切换编号。旧窗口可能已收完事件、还没取帧。
+    fn begin_connection(&self) {
+        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
+        image.connection = image.connection.wrapping_add(1);
+        image.picture = None;
+        self.size.store(0, Ordering::Relaxed);
+    }
+
+    /// 界面只取自己已处理过握手事件的连接的帧；新连接首帧留给下一次重绘。
+    pub(super) fn take_for(&self, connection: u64) -> Option<Picture> {
+        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
+        if image.connection != connection {
+            return None;
+        }
+        image.picture.take()
     }
 }
 
@@ -1162,6 +1189,8 @@ fn test_playback() -> peerdesk_net::audio::PlaybackHandle {
 /// 控制端会话的句柄。丢弃时断开。
 #[derive(Debug)]
 pub struct ViewHandle {
+    /// 按“打不通时”设置修正后的实际拨号策略。
+    pub(super) selecting_route: bool,
     mode: ViewMode,
     events: Receiver<ViewEvent>,
     input: tokio::sync::mpsc::Sender<InputEvent>,
@@ -1364,6 +1393,13 @@ pub(super) fn start_view_in_mode(
     let ask = Arc::new(AskSlot::default());
     let (target, consent) =
         super::relay::plan(relay, target, ask.asker(Arc::clone(&emitter.repaint)));
+    let selecting_route = matches!(
+        target,
+        Target::Device {
+            policy: peerdesk_net::rendezvous::PathPolicy::Auto,
+            ..
+        }
+    );
     let options = VisitOptions {
         consent,
         meter: Arc::clone(&meter),
@@ -1390,6 +1426,7 @@ pub(super) fn start_view_in_mode(
     );
     spawn("peerdesk-view", emitter, task, ViewEvent::Ended);
     ViewHandle {
+        selecting_route,
         mode,
         events,
         input,
@@ -1494,6 +1531,9 @@ impl ViewEnv for GuiEnv {
     }
 
     fn event(&self, event: viewer::ViewEvent) {
+        if matches!(event, viewer::ViewEvent::Connected { .. }) {
+            self.sink.slot.begin_connection();
+        }
         self.ev.send(ViewEvent::from(event));
     }
 
