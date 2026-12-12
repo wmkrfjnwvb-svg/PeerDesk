@@ -92,6 +92,25 @@ fn screenshot_and_mcp_use_only_the_authorized_demo_target() {
             );
             assert!(!host_out.text().contains("已连接"));
 
+            // 单步动作也必须在建立应用层会话前停止，不能把指纹错误混同为普通断线。
+            let (code, error) = run(&[
+                "action",
+                "--allow-scroll",
+                "down",
+                "--connect",
+                &addr,
+                "--pin",
+                &"00".repeat(32),
+                "--screen",
+                "1280x720",
+                "--region",
+                "1,2,32,8",
+            ]);
+            assert_eq!(code, EXIT_FAILED);
+            assert_eq!(
+                serde_json::from_str::<Value>(&error).unwrap(),
+                json!({"version":1,"ok":false,"error":"pin_mismatch"})
+            );
             let (code, error) = capture(&"00".repeat(32));
             assert_eq!(code, EXIT_FAILED);
             assert_eq!(
@@ -180,7 +199,25 @@ fn transfer_checks_pin_and_never_replaces() {
                 assert!(out.text().contains("发出 0 帧"));
                 std::fs::remove_file(&target).unwrap();
             }
-            std::fs::write(&target, b"keep").unwrap();
+            // 数据已落盘但结果管道不可写。命令必须报错，随后重试也不能覆盖刚保存的文件。
+            let (_, host, addr, pin) = start_host(&["--no-input"], &dir.join("demo"));
+            let args = strings(&[
+                "transfer",
+                "--allow-upload",
+                &addr,
+                "--pin",
+                &pin,
+                "--source",
+                source.to_str().unwrap(),
+                "--destination",
+                target.to_str().unwrap(),
+                "--max-bytes",
+                "4",
+            ]);
+            assert_eq!(crate::run(&args, &mut &mut [][..]), EXIT_FAILED);
+            assert_eq!(host.join().unwrap(), EXIT_OK);
+            assert_eq!(std::fs::read(&target).unwrap(), b"data");
+            std::fs::write(&source, b"next").unwrap();
             let (_, host, addr, pin) = start_host(&["--no-input"], &dir.join("demo"));
             let (code, text) = run(&[
                 "transfer",
@@ -200,7 +237,7 @@ fn transfer_checks_pin_and_never_replaces() {
                 serde_json::from_str::<Value>(&text).unwrap(),
                 json!({"version":1,"ok":false,"error":"session_failed"})
             );
-            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+            assert_eq!(std::fs::read(&target).unwrap(), b"data");
             assert_eq!(host.join().unwrap(), EXIT_OK);
         },
     );
