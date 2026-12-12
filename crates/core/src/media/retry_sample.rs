@@ -63,6 +63,28 @@ impl MediaSender {
 mod tests {
     use super::*;
     #[test]
+    fn a_delta_frame_has_no_keyframe_grace_period() {
+        let mut tx = MediaSender::detached(Default::default(), crate::video::Codec::H264);
+        tx.rtt_us = 52_000;
+        tx.set_reports(true);
+        let obs = Feedback {
+            floor: 168,
+            delivered: 1,
+            queue_delay_us: 234_328,
+            loss_permille: 0,
+            recv_bytes_per_s: 19566,
+        };
+        tx.observe_queue_for_repair(Time(1), &obs);
+        tx.resent.insert((169, 0), Some(Time(1)));
+        tx.resent.insert((170, 0), Some(Time(2)));
+        tx.key_sent = Some((169, Time(0)));
+        assert_eq!(tx.retry_interval(Time(60_000), (169, 0)), 286_328);
+        assert_eq!(tx.retry_interval(Time(60_000), (170, 0)), 52_000);
+        tx.key_sent = None;
+        assert_eq!(tx.retry_interval(Time(60_000), (169, 0)), 52_000);
+    }
+
+    #[test]
     fn startup_without_a_reference_keeps_its_own_recovery_schedule() {
         let mut tx = MediaSender::detached(Default::default(), crate::video::Codec::H264);
         tx.rtt_us = 52_000;
