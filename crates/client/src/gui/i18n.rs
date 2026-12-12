@@ -929,6 +929,8 @@ pub struct Strings {
     pub home_password_note: &'static str,
     /// 右卡标题。
     pub home_connect_title: &'static str,
+    /// 剪贴板内容无法作为连接目标。
+    pub paste_no_target: &'static str,
     /// 输入框标签。
     pub home_code_or_addr: &'static str,
     /// 密码输入框占位。
@@ -1780,6 +1782,7 @@ pub const ZH: Strings = Strings {
     security_only: "只允许使用安全密码连接",
     home_password_note: "重启或刷新后临时密码会更换，已连接的会话不受影响。",
     home_connect_title: "连接远程电脑",
+    paste_no_target: "剪贴板里没有可用的设备码或 IP 地址",
     home_code_or_addr: "设备码或地址",
     home_password_hint: "临时密码或安全密码",
     remote_control: "远程控制",
@@ -2423,6 +2426,7 @@ pub const EN: Strings = Strings {
     security_only: "Security password required",
     home_password_note: "A new password is generated on restart or refresh. Existing sessions stay connected.",
     home_connect_title: "Connect to a remote computer",
+    paste_no_target: "Copy a device code or IP address first.",
     home_code_or_addr: "Device code or address",
     home_password_hint: "Temporary password or security password",
     remote_control: "Remote control",

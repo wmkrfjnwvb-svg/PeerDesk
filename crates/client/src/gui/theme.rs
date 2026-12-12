@@ -1154,6 +1154,17 @@ pub fn big_input(
     hint: &str,
     secret: bool,
 ) -> Response {
+    field(ui, p, value, hint, secret, pad(space::S14, space::S10))
+}
+
+fn field(
+    ui: &mut Ui,
+    p: &Palette,
+    value: &mut String,
+    hint: &str,
+    secret: bool,
+    margin: Margin,
+) -> Response {
     // 输入框的边框比面板的线重一档
     let old = ui.visuals().widgets.inactive.bg_stroke;
     ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(size::LINE, p.line_strong);
@@ -1162,13 +1173,53 @@ pub fn big_input(
             .hint_text(RichText::new(hint).size(font::BODY).color(p.muted))
             .password(secret)
             .font(font_id(font::SUBTITLE, Weight::Regular))
-            .margin(pad(space::S14, space::S10))
+            .margin(margin)
             .vertical_align(Align::Center)
             .min_size(Vec2::new(0.0, size::CONTROL_LARGE))
             .desired_width(f32::INFINITY),
     );
     ui.visuals_mut().widgets.inactive.bg_stroke = old;
     response
+}
+
+/// 校验结果与字段标签共用一行，报错时后面的控件保持原位。
+pub(super) fn field_label(ui: &mut Ui, p: &Palette, label: &str, error: Option<&str>) {
+    if let Some(error) = error {
+        let message = text(
+            format!("{}  {error}", icon::WARNING),
+            font::SMALL,
+            Weight::Regular,
+        );
+        ui.add(egui::Label::new(message.color(p.problem.text)).truncate())
+            .on_hover_text(error);
+    } else {
+        let _ = muted(ui, p, label);
+    }
+}
+
+/// 设备码输入框尾部的操作与文本热区分开，内容存在时可以一次清空。
+pub(super) fn target_input(
+    ui: &mut Ui,
+    p: &Palette,
+    value: &mut String,
+    hint: &str,
+    action: &str,
+) -> (Response, bool) {
+    let mut margin = pad(space::S14, space::S10);
+    margin.right = 64;
+    let edit = field(ui, p, value, hint, false, margin);
+    let center = edit.rect.right_center() - Vec2::new(space::S36, 0.);
+    let rect = egui::Rect::from_center_size(center, Vec2::new(56., size::CONTROL_SMALL));
+    let button = egui::Button::new(text(action, font::SMALL, Weight::Medium).color(p.link()))
+        .corner_radius(radius::CONTROL)
+        .frame_when_inactive(false);
+    let padding = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = Vec2::new(space::S4, 0.);
+    let click = ui
+        .place(rect, button.wrap_mode(egui::TextWrapMode::Extend))
+        .clicked();
+    ui.spacing_mut().button_padding = padding;
+    (edit, click)
 }
 
 /// 搜索框（首页“最近连接”和设备页共用）：放大镜加提示字，高度和旁边的筛选、按钮一致（`CONTROL`），
@@ -1392,6 +1443,36 @@ mod tests {
         let rect = frames(vec![vec![]], draw)[0].rect;
         let click = rect.right_center() - Vec2::new(space::S6, 0.);
         assert!(frames(vec![vec![], click_at(click)], draw)[1].clicked());
+    }
+
+    #[test]
+    fn validation_does_not_move_the_field_or_its_actions() {
+        let mut error = None;
+        let results = frames(vec![vec![], vec![]], |ui| {
+            let p = Palette::of(ui.ctx());
+            ui.set_width(320.);
+            field_label(ui, &p, "Password", error);
+            error = Some("A long validation error that would otherwise move the connect button to a new position");
+            big_input(ui, &p, &mut String::new(), "Password", true).rect
+        });
+        assert_eq!(results[0], results[1]);
+    }
+
+    #[test]
+    fn address_action_is_clickable_without_moving_or_editing_the_input() {
+        for action in ["Paste", "清空"] {
+            let draw = |ui: &mut Ui| {
+                let p = Palette::of(ui.ctx());
+                ui.set_width(340.);
+                target_input(ui, &p, &mut String::new(), "Device code", action)
+            };
+            let rect = frames(vec![vec![]], draw)[0].0.rect;
+            let click = rect.right_center() - Vec2::new(space::S36, 0.);
+            let events = frames(vec![vec![], click_at(click)], draw);
+            assert!(events[1].1);
+            assert!(!events[1].0.changed());
+            assert_eq!(events[1].0.rect, rect);
+        }
     }
 
     #[test]

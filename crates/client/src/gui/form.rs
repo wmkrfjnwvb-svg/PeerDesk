@@ -32,6 +32,18 @@ pub fn require_password(password: &str, s: &Strings) -> Result<(), String> {
     }
 }
 
+/// 只接受完整的设备码或直连地址。剪贴板里的其他内容不填进明文输入框。
+pub(super) fn pasted_target(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.len() > 128 {
+        return None;
+    }
+    if let Some(code) = parse_code(value) {
+        return Some(peerdesk_core::signal::format_code(code));
+    }
+    parse_addr(value, "").ok().map(|_| value.to_owned())
+}
+
 /// 地址改变时，只沿用设备簿中与当前设备码或直连地址匹配的指纹。
 pub fn saved_pin(addr: &str, known: &[(&str, &str)], s: &Strings) -> Option<String> {
     if let Some(code) = parse_code(addr.trim()) {
@@ -244,6 +256,26 @@ mod tests {
             EN.home_password_hint,
             "Temporary password or security password"
         );
+    }
+
+    #[test]
+    fn paste_only_accepts_a_whole_device_code_or_direct_address() {
+        assert_eq!(
+            pasted_target(" 123-456-789\r\n").as_deref(),
+            Some("123 456 789")
+        );
+        assert_eq!(pasted_target("[::1]:4433").as_deref(), Some("[::1]:4433"));
+        assert_eq!(pasted_target(" 10.0.0.1 ").as_deref(), Some("10.0.0.1"));
+        for invalid in [
+            "",
+            "a private note",
+            "123456789\nsecret",
+            "12345678",
+            "not-an-ip:4433",
+            &"a".repeat(200),
+        ] {
+            assert_eq!(pasted_target(invalid), None);
+        }
     }
 
     #[test]

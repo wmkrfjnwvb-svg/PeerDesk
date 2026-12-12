@@ -279,9 +279,9 @@ struct App {
     repaint: Repaint,
     page: Page,
     settings_group: SettingsGroup,
-    show_password: bool,
+    password_visible_since: Option<Instant>,
     toast: Option<(String, Instant)>,
-    /// 连接表单的错误（显示在连接按钮下面，改了输入就消失）。
+    /// 连接表单的错误原位显示在输入框标签处，编辑后消失。
     form_error: Option<String>,
     /// 连接密码缺失时的错误（显示在密码框下面）。
     password_error: Option<String>,
@@ -971,7 +971,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = space::S8;
                         ui.set_min_height(size::CONTROL);
-                        let shown = if self.show_password {
+                        let shown = if self.password_visible_since.is_some() {
                             password.clone()
                         } else {
                             "•".repeat(password.chars().count())
@@ -983,13 +983,14 @@ impl App {
                             font::SECRET_TRACKING,
                             p.ink,
                         ));
-                        let (eye, tip) = if self.show_password {
+                        let (eye, tip) = if self.password_visible_since.is_some() {
                             (icon::EYE_SLASH, s.hide_password)
                         } else {
                             (icon::EYE, s.show_password)
                         };
                         if theme::quiet_icon(ui, p, eye, tip).clicked() {
-                            self.show_password = !self.show_password;
+                            self.password_visible_since =
+                                self.password_visible_since.is_none().then(Instant::now);
                         }
                         if theme::quiet_icon(ui, p, icon::COPY, s.copy_password).clicked() {
                             self.copy(ui, &password);
@@ -1028,13 +1029,82 @@ impl App {
         }
     }
 
+    fn address_entry(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        theme::field_label(ui, p, s.home_code_or_addr, self.form_error.as_deref());
+        let action = if self.form.addr.is_empty() {
+            s.sc_paste
+        } else {
+            s.recent_clear
+        };
+        let (edit, clicked) = theme::target_input(ui, p, &mut self.form.addr, s.code_hint, action);
+        if edit.changed() || (clicked && self.paste_or_clear_target()) {
+            self.target_changed();
+        }
+        if edit.lost_focus() {
+            if let Some(code) = peerdesk_core::signal::parse_code(self.form.addr.trim()) {
+                self.form.addr = format_code(code);
+            }
+            if !clicked && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.focus_password = true;
+            }
+        }
+        if std::mem::take(&mut self.focus_addr) {
+            edit.request_focus();
+        }
+    }
+
+    fn paste_or_clear_target(&mut self) -> bool {
+        if !self.form.addr.is_empty() {
+            self.form.addr.clear();
+            self.focus_addr = true;
+            return true;
+        }
+        let target = peerdesk_platform::read_clipboard_text()
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(super::form::pasted_target);
+        let Some(addr) = target else {
+            self.form_error = Some(self.s.paste_no_target.to_owned());
+            self.focus_addr = true;
+            return false;
+        };
+        self.form.addr = addr;
+        self.focus_password = true;
+        true
+    }
+
+    fn target_changed(&mut self) {
+        self.form_error = None;
+        self.password_error = None;
+        self.form_password.clear();
+        let known = self
+            .book
+            .devices()
+            .iter()
+            .map(|d| (d.addr.as_str(), d.pin.as_str()))
+            .collect::<Vec<_>>();
+        self.form.pin = super::form::saved_pin(&self.form.addr, &known, self.s).unwrap_or_default();
+    }
+
+    fn password_entry(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
+        let s = self.s;
+        theme::field_label(ui, p, s.password, self.password_error.as_deref());
+        let edit = big_input(ui, p, &mut self.form_password, s.home_password_hint, true);
+        if edit.changed() {
+            self.password_error = None;
+        }
+        if std::mem::take(&mut self.focus_password) {
+            edit.request_focus();
+        }
+        edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+    }
+
     /// 首页右卡“连接远程电脑”：设备码或地址、密码、远程控制 / 终端 / 文件三个按钮。
     /// 终端、文件各走自己的连接（见 `launch.rs`），不要求先开远程画面。
     fn connect_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        let enter = |r: &egui::Response, ui: &egui::Ui| {
-            r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-        };
         let (mut remote, mut terminal, mut files) = (false, false, false);
         // 表单里填的这台设备上哪些功能已经开着：按钮显示“已打开”，点它是切到那个窗口
         let form_title = super::launch::title_of_device(self.form.addr.trim(), &self.form.pin, s)
@@ -1050,60 +1120,9 @@ impl App {
                     ui.label(text(s.home_connect_title, font::SUBTITLE, Weight::Semibold));
                 });
                 ui.add_space(space::S4);
-                let _ = muted(ui, p, s.home_code_or_addr);
-                let r = big_input(ui, p, &mut self.form.addr, s.code_hint, false);
-                if enter(&r, ui) {
-                    self.focus_password = true;
-                }
-                if r.changed() {
-                    self.form_error = None;
-                    self.password_error = None;
-                    self.form_password.clear();
-                    let known = self
-                        .book
-                        .devices()
-                        .iter()
-                        .map(|d| (d.addr.as_str(), d.pin.as_str()))
-                        .collect::<Vec<_>>();
-                    self.form.pin =
-                        super::form::saved_pin(&self.form.addr, &known, s).unwrap_or_default();
-                }
-                // 填错了（空的、不是设备码）：错误就写在输入框下面，不弹窗
-                if let Some(e) = &self.form_error {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::WARNING).color(p.problem.solid));
-                        ui.add(egui::Label::new(RichText::new(e).color(p.problem.text)).wrap());
-                    });
-                }
-                // 填好设备码离开输入框时，按三位一组的样子显示
-                if r.lost_focus() {
-                    if let Some(code) = peerdesk_core::signal::parse_code(self.form.addr.trim()) {
-                        if !self.form.addr.contains(':') {
-                            self.form.addr = format_code(code);
-                        }
-                    }
-                }
-                if self.focus_addr {
-                    self.focus_addr = false;
-                    r.request_focus();
-                }
+                self.address_entry(ui, p);
                 ui.add_space(space::S4);
-                let _ = muted(ui, p, s.password);
-                let r = big_input(ui, p, &mut self.form_password, s.home_password_hint, true);
-                remote |= enter(&r, ui);
-                if r.changed() {
-                    self.password_error = None;
-                }
-                if let Some(e) = &self.password_error {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::WARNING).color(p.problem.solid));
-                        ui.add(egui::Label::new(RichText::new(e).color(p.problem.text)).wrap());
-                    });
-                }
-                if self.focus_password {
-                    self.focus_password = false;
-                    r.request_focus();
-                }
+                remote = self.password_entry(ui, p);
                 ui.add_space(space::S2);
                 // 记住密码：加密保存在本机（系统钥匙串用不了时不能勾，悬停说明原因）
                 ui.horizontal(|ui| {
@@ -1179,7 +1198,7 @@ impl App {
                 self.connect_feedback(ui, p);
             },
         );
-        // 没填就点：错误写在输入框下面，光标放回输入框（按钮一直是能点的，不做“灰色提交”）
+        // 没填就点：错误显示在输入框标签处，光标放回输入框（按钮一直是能点的，不做“灰色提交”）
         if (remote || terminal || files) && self.form.addr.trim().is_empty() {
             self.form_error = Some(s.err_need_target.to_owned());
             self.focus_addr = true;
@@ -1699,7 +1718,7 @@ impl App {
                 _ => SettingsGroup::General,
             },
             // 密码默认遮住（1.0 设计），旁边的按钮可以显示
-            show_password: false,
+            password_visible_since: None,
             toast: None,
             form_error: None,
             password_error: None,
@@ -2275,7 +2294,7 @@ impl App {
 
     /// 更新下一次握手的凭据。已经建立的会话继续保持。
     fn apply_access(&mut self) {
-        self.show_password = false;
+        self.password_visible_since = None;
         if let (Some(host), Ok(access)) = (&self.host, &self.access) {
             host.set_auth(access.auth());
         }
@@ -2369,7 +2388,7 @@ impl App {
                         match result {
                             Ok(()) => {
                                 *editor = Editor::new(access.mode);
-                                self.show_password = false;
+                                self.password_visible_since = None;
                                 if let Some(host) = &self.host {
                                     host.set_auth(access.auth());
                                 }
@@ -2468,8 +2487,8 @@ impl App {
     /// 连接表单下面那一行：连接进度、没连上的原因（都在原地说，不弹窗）。
     fn connect_feedback(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        // 表单的错误写在输入框下面（见 connect_card），这里不重复
-        if self.form_error.is_some() {
+        // 表单的错误显示在输入框标签处（见 connect_card），这里不重复
+        if self.form_error.is_some() || self.password_error.is_some() {
             return;
         }
         // 最近发起的那一次连接
@@ -3947,6 +3966,14 @@ impl eframe::App for App {
                 ..
             }
         );
+        if let Some(start) = self.password_visible_since {
+            let left = Duration::from_secs(12).saturating_sub(start.elapsed());
+            if left.is_zero() || self.page != Page::Home || !ctx.input(|i| i.focused) {
+                self.password_visible_since = None;
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
         let host = self.host.as_ref();
         if let Some(status) = self.bg.update(ctx, self.s, connected, || {
             if let Some(host) = host {
