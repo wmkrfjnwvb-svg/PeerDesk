@@ -14,6 +14,8 @@ receiver-drain = ["receiver-budget"]
 # 独立验证持续完成的回报与旧反馈分离，队列时间不得当成网络滞后。
 receiver-fresh = ["receiver-budget"]
 receiver-work = ["receiver-drain", "receiver-fresh"]
+# 后继只在已收到完整组帧确认时计入解码积压。
+receiver-confirmed = ["receiver-drain"]
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }

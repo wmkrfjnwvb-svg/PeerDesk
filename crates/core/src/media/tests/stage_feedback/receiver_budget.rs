@@ -364,6 +364,16 @@ fn decoder_backlog_releases_before_it_starves_and_expires_after_silence() {
             i == 0,
         )
     });
+    tx.acknowledge(
+        Time(127_000),
+        &Feedback {
+            floor: ids[15].frame,
+            delivered: 65535,
+            queue_delay_us: 0,
+            loss_permille: 0,
+            recv_bytes_per_s: 0,
+        },
+    );
     let mut latest = Latest::default();
     for (index, &id) in ids.iter().take(4).enumerate() {
         let n = u64::try_from(index).unwrap();
@@ -422,4 +432,31 @@ fn only_a_live_budget_can_distinguish_local_queue_from_late_feedback() {
         );
         assert_eq!(tx.fps(), 120);
     }
+}
+
+#[cfg(feature = "receiver-confirmed")]
+#[test]
+fn packet_submission_does_not_prove_there_is_decoder_work_waiting() {
+    let mut tx = sender();
+    let ids: [Identity; 16] = std::array::from_fn(|i| {
+        submit(
+            &mut tx,
+            Time(u64::try_from(i).unwrap() * 8_334),
+            1280,
+            i == 0,
+        )
+    });
+    // 第五帧开始仍可能滞留网络或已经丢失。只有前四帧完成解码。
+    let mut latest = Latest::default();
+    for (index, &id) in ids.iter().take(4).enumerate() {
+        let n = u64::try_from(index).unwrap();
+        report(
+            &mut tx,
+            &mut latest,
+            Time(130_000 + n * 20_000),
+            picture(id, n * 11_666, 20_000),
+        );
+    }
+    assert_eq!(tx.fps(), 50);
+    assert!(tx.due(Time(190_000)));
 }
