@@ -824,6 +824,23 @@ mod tests {
         assert_eq!(flight.resend_delay(Time(10_000), u64::MAX), u64::MAX);
     }
 
+    #[test]
+    fn assembly_budget_limits_only_the_extra_wait_granted_for_progress() {
+        // 首次实收反映的是对端在发送后迟来的反馈。长往返已经耗尽组帧余量，
+        // 不应再以进展为由延后原本要发的重传。
+        let grace = |rtt, at| {
+            let mut flight =
+                FirstFlight::new(51_987, 700_000, 30_000_000, FlightPolicy::ArrivalProgress)
+                    .with_capture_time(Time::ZERO)
+                    .initial_window(rtt, 1_000_000);
+            flight.report(Time(at), &simultaneous(52_000)[..2]);
+            flight.resend_delay(Time::ZERO, rtt)
+        };
+        assert_eq!(grace(180_000, 480_000), 360_000);
+        assert_eq!(grace(51_000, 230_000), 199_000);
+        assert!(grace(51_000, 170_000) > 102_000);
+    }
+
     fn calibrated_flight(limit: u64) -> FirstFlight {
         FirstFlight::new(35_709, 700_000, limit, FlightPolicy::Calibrated)
             .with_capture_time(Time::ZERO)
