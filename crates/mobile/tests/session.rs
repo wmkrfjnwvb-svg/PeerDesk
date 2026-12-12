@@ -55,6 +55,21 @@ impl ScreenSink for Counter {
 
 /// 起一个只接一条连接的被控端，密码 `pw`。返回地址、指纹、收到的输入。
 fn host(rt: &tokio::runtime::Runtime, pw: &str) -> (SocketAddr, [u8; 32], Recorder) {
+    host_with_caps(
+        rt,
+        pw,
+        Caps::H264
+            .with(Caps::FEC_RS)
+            .with(Caps::VIEW_SIZE)
+            .with(Caps::TRANSPORT_CC),
+    )
+}
+
+fn host_with_caps(
+    rt: &tokio::runtime::Runtime,
+    pw: &str,
+    caps: Caps,
+) -> (SocketAddr, [u8; 32], Recorder) {
     let id = Identity::generate().unwrap();
     let policy = Policy::recommended();
     let node = rt
@@ -66,15 +81,12 @@ fn host(rt: &tokio::runtime::Runtime, pw: &str) -> (SocketAddr, [u8; 32], Record
     let session = SessionConfig {
         device_id: id.device_id(),
         region: "test".into(),
-        caps: Caps::H264
-            .with(Caps::FEC_RS)
-            .with(Caps::VIEW_SIZE)
-            .with(Caps::TRANSPORT_CC),
+        caps,
         policy,
         auth: Auth::Password(pw.to_owned()),
         binding: Vec::new(),
     };
-    let recv = temp_dir("recv");
+    let recv = temp_dir(&format!("recv-{}", addr.port()));
     rt.spawn(async move {
         while let Some(Ok(link)) = node.accept().await {
             let desktop =
@@ -131,6 +143,10 @@ fn a_phone_session_sees_frames_and_its_taps_reach_the_host() {
         s.iter().any(|e| matches!(e, Event::Connected { .. }))
             && s.iter().any(|e| matches!(e, Event::Peer { .. }))
     });
+    // 老端只有窗口提示能力，不能向它发新的预设编号。
+    assert!(!session.set_display(1, 60));
+    assert!(!session.set_display(2, 0x12));
+    assert!(!session.set_display(3, 720));
     // 连续出画面
     let deadline = Instant::now() + WAIT;
     while frames.load(Ordering::Relaxed) < 10 {
@@ -566,4 +582,89 @@ fn view_events_become_ui_events() {
             reason: Reason::NetworkLost,
         })
     );
+}
+
+#[test]
+fn phone_display_options_require_peer_support_and_reach_real_host() {
+    use peerdesk_core::view_fps::ViewFps;
+    use peerdesk_core::view_picture::ViewPicture;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let caps = Caps::H264
+        .with(Caps::FEC_RS)
+        .with(Caps::VIEW_SIZE)
+        .with(Caps::TRANSPORT_CC)
+        .with(Caps::VIEW_FPS)
+        .with(Caps::VIEW_LIMIT)
+        .with(Caps::HOST_STATS);
+    let (addr, pin, _) = host_with_caps(&rt, "pw", caps);
+    let (sink, frames) = counting();
+    let session = Session::start(
+        temp_dir("display"),
+        ViewTarget::Addr {
+            addr,
+            pin: Some(pin),
+        },
+        "pw",
+        sink,
+        None,
+    );
+    session.set_view(390, 844);
+    let mut seen = Vec::new();
+    wait(&session, &mut seen, |events| {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                Event::Display {
+                    fps: true,
+                    picture: true,
+                    resolution: true
+                }
+            )
+        })
+    });
+    assert!(
+        seen.iter()
+            .position(|e| matches!(e, Event::Peer { .. }))
+            .unwrap()
+            < seen
+                .iter()
+                .position(|e| matches!(e, Event::Display { .. }))
+                .unwrap()
+    );
+    assert!(seen.iter().any(
+        |e| e.to_json() == r#"{"type":"display","fps":true,"picture":true,"resolution":true}"#
+    ));
+    assert!(session.set_display(1, 144));
+    assert!(session.set_display(2, 0x12));
+    assert!(session.set_display(3, 720));
+    let received = |events: &[Event], fps, picture| {
+        events.iter().any(|event| {
+            let Event::Quality(quality) = event else {
+                return false;
+            };
+            let Some(stats) = &quality.host else {
+                return false;
+            };
+            stats.view_fps.is_some_and(|s| s.request == fps)
+                && stats
+                    .view_picture
+                    .is_some_and(|s| Some(s.request) == ViewPicture::from_code(picture))
+        })
+    };
+    wait(&session, &mut seen, |events| {
+        received(events, ViewFps::Fps144, 0xf212)
+    });
+    seen.clear();
+    assert!(session.set_display(1, 0));
+    assert!(session.set_display(2, 0));
+    assert!(session.set_display(3, 0));
+    wait(&session, &mut seen, |events| {
+        received(events, ViewFps::Adaptive, 0xf200)
+    });
+    assert!(frames.load(Ordering::Relaxed) > 0);
+    session.stop();
+    wait(&session, &mut seen, |events| {
+        events.iter().any(|e| matches!(e, Event::Ended { .. }))
+    });
+    assert!(!session.set_display(1, 60));
 }
