@@ -639,6 +639,17 @@ impl World {
         }
         crate::run(&self.scenario).map_err(WorldError::Run)
     }
+
+    /// 用同一世界和环境约束验证独立首图策略。
+    ///
+    /// # Errors
+    /// 运行环境不同、首图参数无效或真实编解码失败。
+    pub fn run_startup(&self, startup: crate::Startup) -> Result<Outcome, WorldError> {
+        if let Some(why) = env_conflict(&self.scenario) {
+            return bad(why);
+        }
+        crate::run_startup(&self.scenario, startup).map_err(WorldError::Run)
+    }
 }
 
 #[cfg(test)]
