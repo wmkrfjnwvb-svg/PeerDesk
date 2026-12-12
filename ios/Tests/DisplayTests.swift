@@ -18,7 +18,7 @@ final class DisplayTests: XCTestCase {
     }
 
     func testSessionEventsAndOlderPayloads() throws {
-        guard case .connected("Relay") = try event(#"{"type":"connected","route":"Relay"}"#),
+        guard case .connected("Relay", nil) = try event(#"{"type":"connected","route":"Relay"}"#),
               case .peer("Studio", "Mac") = try event(#"{"type":"peer","name":"Studio","os":"Mac"}"#),
               case .peer(nil, nil) = try event(#"{"type":"peer"}"#),
               case .quality(18, 0) = try event(#"{"type":"quality","rtt_ms":18}"#),

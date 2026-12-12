@@ -108,7 +108,7 @@ final class Session: ObservableObject {
             guard let handle, let event = read(pd_poll(handle), as: SessionEvent.self) else { return }
             controls.receive(event)
             switch event {
-            case .connected(let path):
+            case .connected(let path, _):
                 switch path {
                 case "Direct": route = String(localized: "Direct")
                 case "Relay": route = String(localized: "Relay")
@@ -127,9 +127,20 @@ final class Session: ObservableObject {
             case .ended(let ok, let text):
                 stop(ok ? "" : text ?? String(localized: "Session ended"))
                 return
-            case .display, .viewOnly, .unknown: break
+            case .display, .viewOnly, .monitors, .unknown: break
             }
         }
+    }
+
+    func selectMonitor(generation: Int64, index: Int) -> Bool {
+        guard let handle else { return false }
+        return controls.selectMonitor(generation: generation, index: index) {
+            pd_select_monitor(handle, $0, $1)
+        }
+    }
+
+    func activateFrame(_ generation: Int64) {
+        if controls.awaitingFrame { controls.activateFrame(generation) }
     }
 
     func changeDisplay(_ change: DisplayChange) -> Bool {
