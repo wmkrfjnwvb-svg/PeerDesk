@@ -420,6 +420,14 @@ impl Reassembler {
         self.floor = Some(self.floor.map_or(frame_id, |f| f.max(frame_id)));
     }
 
+    /// 下一帧全无分片，却已收齐了直接引用它的后继。部分缺片沿用原有逐片请求。
+    #[cfg(feature = "held-nack")]
+    pub(crate) fn blocking_reference(&self) -> Option<u32> {
+        let missing = self.floor?.checked_add(1)?;
+        let next = self.held.get(&missing.checked_add(1)?)?;
+        (next.ref_frame == missing && self.wanted.contains_key(&missing)).then_some(missing)
+    }
+
     /// 等了至少 `min_age_us` 仍然缺失的数据分片，最多返回 `limit` 个 `(帧号, 分片序号)`。
     /// 接收端据此请求重传。
     #[must_use]

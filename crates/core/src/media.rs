@@ -2757,6 +2757,20 @@ impl MediaReceiver {
     pub fn feedback_datagram(&mut self, now: Time) -> Vec<u8> {
         let feedback = self.feedback(now);
         let mut nacks = self.nacks(now, MAX_NACKS);
+        let report = self.reports.then(|| self.arrivals.report()).flatten();
+        // 仅借用本来就要发的报告。两个连续缺口之后又有两个包抵达，且组帧器
+        // 确认完整后继正等着这整帧。乱序补到或只有部分缺片时不提前请求。
+        #[cfg(feature = "held-nack")]
+        if nacks.is_empty()
+            && self.decoded == Some(feedback.floor)
+            && report.as_ref().is_some_and(|r| {
+                matches!(r.arrivals.as_slice(), [None, None, Some(_), Some(_), ..])
+            })
+        {
+            if let Some(frame) = self.reassembler.blocking_reference() {
+                nacks.push((frame, WHOLE_FRAME));
+            }
+        }
         self.stats.nacks_sent = self
             .stats
             .nacks_sent
@@ -2769,7 +2783,6 @@ impl MediaReceiver {
             nacks = list;
         }
         if self.reports {
-            let report = self.arrivals.report();
             let extra = self
                 .early_reports
                 .as_mut()
@@ -2838,6 +2851,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    mod held_nack;
     mod idle_restore;
     mod stage_feedback;
     mod tail_repair;
