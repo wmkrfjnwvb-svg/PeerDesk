@@ -341,9 +341,18 @@ pub fn system_runner(command: &Command) -> Result<(bool, String), String> {
 #[cfg(windows)]
 fn registry(args: &[String]) -> Result<(), String> {
     use peerdesk_platform::winshell;
+    registry_with(args, winshell::set_run_value, winshell::delete_run_value)
+}
+
+#[cfg(any(windows, test))]
+fn registry_with(
+    args: &[String],
+    set: impl FnOnce(&str, &str) -> Result<(), String>,
+    delete: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["set", name, value] => winshell::set_run_value(name, value),
-        ["delete", name] => winshell::delete_run_value(name),
+        ["set", name, value] => set(name, value),
+        ["delete", name] => delete(name),
         _ => Err(format!("看不懂的注册表命令：{args:?}")),
     }
 }
@@ -570,24 +579,91 @@ mod tests {
         assert!(disable(&env, &mut |_| Ok((false, "拒绝访问".to_owned()))).is_err());
     }
 
+    fn registry_round_trip(run: Runner<'_>) {
+        let name = "PeerDesk-test-delete-me";
+        let set = cmd(&[REGISTRY_PROGRAM, "set", name, "y"]);
+        assert_eq!(run(&set), Ok((true, String::new())));
+        let del = cmd(&[REGISTRY_PROGRAM, "delete", name]);
+        assert_eq!(run(&del), Ok((true, String::new())));
+        assert_eq!(run(&del), Ok((true, String::new())), "值不存在不算错");
+        assert!(run(&cmd(&[REGISTRY_PROGRAM, "bogus"])).is_err());
+    }
+
     #[test]
     fn registry_commands_only_work_on_windows() {
-        let set = cmd(&[REGISTRY_PROGRAM, "set", "PeerDesk-test-delete-me", "y"]);
-        let result = system_runner(&set);
         if cfg!(windows) {
-            // 真的写了当前用户的注册表：清理掉
-            assert_eq!(result, Ok((true, String::new())));
-            let del = cmd(&[REGISTRY_PROGRAM, "delete", "PeerDesk-test-delete-me"]);
-            assert_eq!(system_runner(&del), Ok((true, String::new())));
-            assert_eq!(
-                system_runner(&del),
-                Ok((true, String::new())),
-                "值不存在不算错"
-            );
-            assert!(system_runner(&cmd(&[REGISTRY_PROGRAM, "bogus"])).is_err());
+            registry_round_trip(&mut system_runner);
         } else {
-            assert!(result.unwrap_err().contains("没有注册表"));
+            let set = cmd(&[REGISTRY_PROGRAM, "set", "PeerDesk-test-delete-me", "y"]);
+            assert!(system_runner(&set).unwrap_err().contains("没有注册表"));
         }
+    }
+
+    #[test]
+    fn registry_dispatches_to_the_right_value_and_never_mutates_on_invalid_arguments() {
+        use std::cell::RefCell;
+        let changes = RefCell::new(Vec::new());
+        let mut run = |command: &Command| {
+            let (program, args) = command.split_first().unwrap();
+            assert_eq!(program, REGISTRY_PROGRAM);
+            registry_with(
+                args,
+                |name, value| {
+                    changes
+                        .borrow_mut()
+                        .push((name.to_owned(), Some(value.to_owned())));
+                    Ok(())
+                },
+                |name| {
+                    changes.borrow_mut().push((name.to_owned(), None));
+                    Ok(())
+                },
+            )
+            .map(|()| (true, String::new()))
+        };
+        registry_round_trip(&mut run);
+        assert!(run(&cmd(&[REGISTRY_PROGRAM, "set", "missing-value"])).is_err());
+        assert!(run(&cmd(&[REGISTRY_PROGRAM, "delete", RUN_VALUE, "extra"])).is_err());
+        let key = "PeerDesk-test-delete-me".to_owned();
+        assert_eq!(
+            changes.into_inner(),
+            [
+                (key.clone(), Some("y".to_owned())),
+                (key.clone(), None),
+                (key, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_writes_leave_the_existing_choice_and_blocking_files_untouched() {
+        let mac = env(Kind::MacOs, "blocked-plist");
+        let dir = mac.home.join("data");
+        remember_choice(&dir, false).unwrap();
+        let blocker = mac.home.join("Library");
+        std::fs::write(&blocker, b"existing file").unwrap();
+        let check_failure = |blocked: &Path| {
+            let mut out = Vec::new();
+            let result = autostart_with(
+                &["on".into()],
+                &mut out,
+                Ok(mac.clone()),
+                &mut |_| Err("不应运行系统命令".into()),
+                &dir,
+            );
+            assert_eq!(result, EXIT_FAILED);
+            assert!(String::from_utf8(out)
+                .unwrap()
+                .contains(&blocked.display().to_string()));
+            assert!(user_disabled(&dir));
+        };
+        check_failure(&blocker);
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"existing file");
+        std::fs::remove_file(&blocker).unwrap();
+        std::fs::create_dir_all(mac.plist()).unwrap();
+        check_failure(&mac.plist());
+        assert!(mac.plist().is_dir());
+        std::fs::remove_dir_all(mac.home).unwrap();
     }
 
     #[test]
