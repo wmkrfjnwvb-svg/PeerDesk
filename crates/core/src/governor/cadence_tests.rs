@@ -113,3 +113,19 @@ fn default_timing_still_uses_each_actual_start_with_early_and_late_wakes() {
         }
     }
 }
+
+/// 理想的周期定时器仅在下一整数毫秒唤醒。保留每拍原始相位，不假定平台一定能达到它。
+#[test]
+fn millisecond_timer_quantization_does_not_skip_regular_high_refresh_frames() {
+    for fps in RATES {
+        let mut g = FpsGovernor::with_policy(fps, &ContentPolicy::FIXED_TARGET);
+        for i in 0..u64::from(fps) * 10 {
+            let deadline = i * 1_000_000 / u64::from(fps);
+            let wake = Time(deadline.div_ceil(1000) * 1000);
+            assert!(
+                capture(&mut g, wake),
+                "{fps} fps 第 {i} 拍在 {wake:?} 被跳过"
+            );
+        }
+    }
+}
