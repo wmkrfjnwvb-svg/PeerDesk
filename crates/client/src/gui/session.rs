@@ -1690,3 +1690,31 @@ impl ViewEnv for GuiEnv {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl ViewHandle {
+    /// 在内存里构建观看窗口，不启动拨号、采集、日志上传或任何系统输入。
+    pub(super) fn offline_viewer() -> Self {
+        Self {
+            selecting_route: true,
+            mode: ViewMode::default(),
+            events: mpsc::channel().1,
+            input: tokio::sync::mpsc::channel(1).0,
+            stop: watch::channel(false).0,
+            slot: Arc::new(FrameSlot {
+                view_limit: AtomicBool::new(true),
+                view_fps: AtomicBool::new(true),
+                ..FrameSlot::default()
+            }),
+            sound: watch::channel(false).0,
+            view: watch::channel((0, 0)).0,
+            view_fps: watch::channel(ViewFps::Adaptive).0,
+            view_picture: watch::channel(ViewPicture::default()).0,
+            files: FilesLink::default(),
+            meter: Arc::new(VisitMeter::new()),
+            switch: Arc::new(PathSwitch::new()),
+            ask: Arc::new(AskSlot::default()),
+            relay: RelayPolicy::Ask,
+        }
+    }
+}
