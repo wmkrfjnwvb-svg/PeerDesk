@@ -2,7 +2,8 @@
 mod options;
 
 use std::future::Future;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use peerdesk_net::{Identity, NetError, Node};
 
 use super::{
     authorize_tool, bind_client, default_data_dir, dial_client, parse_connect, parse_host, runtime,
-    session, CloseOnDrop, ConnectArgs,
+    session, CloseOnDrop, ConnectArgs, HostArgs,
 };
 use crate::snapshot::{self, Failure};
 use crate::{EXIT_FAILED, EXIT_OK, EXIT_USAGE};
@@ -90,10 +91,7 @@ pub(crate) fn run(args: &[String], out: &mut dyn Write) -> u8 {
     }
 }
 
-fn consent(args: &Options, pid: u32, out: &mut dyn Write) -> bool {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return false;
-    }
+fn consent(args: &Options, pid: u32, out: &mut dyn Write, mut input: impl BufRead) -> bool {
     let direction = match args.step.direction() {
         scroll::Direction::Up => "向上",
         scroll::Direction::Down => "向下",
@@ -106,7 +104,7 @@ fn consent(args: &Options, pid: u32, out: &mut dyn Write) -> bool {
     let _=writeln!(out,"确认后有 5 秒切换到对应的记事本或 Word 正文，将鼠标停在授权区内，保持画面不变。移动鼠标或按键将取消授权。");
     let _ = writeln!(out, "同意请在本机输入 SCROLL 并回车，其他输入取消。");
     let mut answer = String::new();
-    out.flush().is_ok() && io::stdin().read_line(&mut answer).is_ok() && answer.trim() == "SCROLL"
+    out.flush().is_ok() && input.read_line(&mut answer).is_ok() && answer.trim() == "SCROLL"
 }
 
 pub(super) fn host(args: &[String], out: &mut dyn Write) -> u8 {
@@ -125,18 +123,43 @@ pub(super) fn host(args: &[String], out: &mut dyn Write) -> u8 {
         let _ = writeln!(out, "请通过 PEERDESK_PASSWORD 设置至少 8 个字符的密码。");
         return EXIT_USAGE;
     };
+    host_once(
+        parsed,
+        grant,
+        out,
+        |args, pid, out| {
+            io::stdin().is_terminal()
+                && io::stdout().is_terminal()
+                && consent(args, pid, out, io::stdin().lock())
+        },
+        |step, pid| {
+            std::thread::sleep(Duration::from_secs(5));
+            peerdesk_platform::scroll::approve(step, pid)
+        },
+        Node::bind,
+    )
+}
+
+// 本机确认、平台授权、绑定端口按此顺序进行，任何一步未成功都不能启动下一步。
+fn host_once(
+    parsed: HostArgs,
+    grant: Options,
+    out: &mut dyn Write,
+    confirm: impl FnOnce(&Options, u32, &mut dyn Write) -> bool,
+    approve: impl FnOnce(scroll::Step, u32) -> Option<peerdesk_platform::scroll::LocalApproval>,
+    bind: impl FnOnce(SocketAddr, &Identity, &Policy) -> Result<Node, NetError>,
+) -> u8 {
     let Some(pid) = grant.pid else {
         return EXIT_USAGE;
     };
     let Ok(rt) = runtime() else {
         return EXIT_FAILED;
     };
-    if !consent(&grant, pid, out) {
+    if !confirm(&grant, pid, out) {
         let _ = writeln!(out, "没有收到本机交互确认，未开始监听。");
         return EXIT_FAILED;
     }
-    std::thread::sleep(Duration::from_secs(5));
-    let Some(approval) = peerdesk_platform::scroll::approve(grant.step, pid) else {
+    let Some(approval) = approve(grant.step, pid) else {
         let _ = writeln!(out, "未确认单屏、当前解锁桌面和指定文档正文，未开始监听。");
         return EXIT_FAILED;
     };
@@ -149,7 +172,7 @@ pub(super) fn host(args: &[String], out: &mut dyn Write) -> u8 {
     let serve = async {
         let policy = Policy::recommended();
         let identity = Identity::load_or_create(&parsed.data_dir)?;
-        let node = Node::bind(parsed.listen, &identity, &policy)?;
+        let node = bind(parsed.listen, &identity, &policy)?;
         let _closing = CloseOnDrop(&node);
         let link = node
             .accept()
@@ -180,17 +203,4 @@ pub(super) fn host(args: &[String], out: &mut dyn Write) -> u8 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn scroll_one_cli_never_echoes_unknown_options_or_credentials() {
-        let mut out = Vec::new();
-        let args = ["--allow-scroll", "down", "--password", "private"].map(str::to_owned);
-        assert_eq!(run(&args, &mut out), EXIT_USAGE);
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "{\"version\":1,\"ok\":false,\"error\":\"invalid_arguments\"}\n"
-        );
-        assert!(prepare(&["--fingerprint".to_owned()]).is_err());
-    }
-}
+mod tests;
