@@ -1371,4 +1371,85 @@ mod tests {
             FileProblem::Checksum
         );
     }
+
+    #[test]
+    fn runner_distinguishes_a_cancelled_transfer_from_a_lost_worker() {
+        let mut runner = Runner::new().unwrap();
+        let mut queue = Queue::default();
+        for lost in [false, true] {
+            let id = queue.add(
+                Direction::Upload,
+                "local".into(),
+                "remote".into(),
+                vec!["note.txt".into()],
+            );
+            queue.start(id, Instant::now()).unwrap();
+            let worker = if lost {
+                let handle = runner.rt.spawn(std::future::pending());
+                handle.abort();
+                handle
+            } else {
+                runner.rt.spawn(std::future::ready(Ok(Finished::Cancelled)))
+            };
+            runner.current = Some((id, worker));
+            let start = Instant::now();
+            while !runner.tick(&mut queue, &|_| None) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            assert!(!runner.busy());
+            let outcome = &queue.get(id).unwrap().state;
+            if lost {
+                assert!(matches!(outcome, State::Failed(error)
+                    if error.file == "note.txt" && !error.details.is_empty()));
+            } else {
+                assert_eq!(outcome, &State::Cancelled);
+            }
+            assert!(!runner.tick(&mut queue, &|_| None), "收尾只能报告一次");
+        }
+    }
+
+    #[test]
+    fn an_unresponsive_worker_is_released_without_cancelling_the_next_transfer() {
+        use std::sync::mpsc;
+        let mut runner = Runner::new().unwrap();
+        let mut queue = Queue::default();
+        let [first, next] = ["old", "next"].map(|name| {
+            queue.add(
+                Direction::Download,
+                "local".into(),
+                "remote".into(),
+                vec![name.into()],
+            )
+        });
+        queue.start(first, Instant::now()).unwrap();
+        // 后台任务持有发送端，故意不响应取消。强制中止后接收端应该断开。
+        let (tx, rx) = mpsc::channel::<()>();
+        let worker = runner.rt.spawn(async move {
+            let _keep = tx;
+            std::future::pending().await
+        });
+        runner.current = Some((first, worker));
+        runner.cancel(&mut queue, first);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(!runner.busy());
+        let old = queue.get(first).unwrap();
+        assert!(old.progress.is_cancelled());
+        assert_eq!(old.state, State::Cancelled);
+        queue.to_top(first);
+        assert_eq!(ids(&queue), [next, first]);
+        assert_eq!(queue.next(), Some(next));
+        assert!(!queue.get(next).unwrap().progress.is_cancelled());
+    }
+
+    #[test]
+    fn unknown_transfer_states_never_restore_as_finished_records() {
+        let row = "1\tdown\tinterrupted\t1\t0\t0\tlocal\tremote\tfile\t";
+        assert!(decode(row).is_none());
+        let cancelled = row.replace("interrupted", "cancelled");
+        assert_eq!(decode(&cancelled).unwrap().state, State::Cancelled);
+    }
 }
