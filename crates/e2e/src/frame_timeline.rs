@@ -41,16 +41,32 @@ pub struct Frame {
     pub shown: Option<Time>,
 }
 
+/// 只保留发送元数据，不复制载荷。序号标识一次发送，分片号标识多次尝试的同一数据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Datagram {
+    pub identity: Trigger,
+    pub fragment: u16,
+    pub sent: Time,
+    pub received: Option<Time>,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Timeline {
     frames: BTreeMap<u32, Frame>,
-    pending: BTreeMap<u32, Trigger>,
+    pending: BTreeMap<u32, usize>,
+    packets: Vec<Datagram>,
 }
 
 impl Timeline {
     #[must_use]
     pub fn rows(&self) -> &BTreeMap<u32, Frame> {
         &self.frames
+    }
+
+    #[must_use]
+    pub fn packets(&self) -> &[Datagram] {
+        &self.packets
     }
 
     pub(crate) fn encoded(&mut self, id: u32, captured: Time, encoded: Time, key: bool) {
@@ -66,7 +82,7 @@ impl Timeline {
     }
 
     pub(crate) fn sent(&mut self, now: Time, seq: u32, packet: &Outgoing, bytes: u64) {
-        let Some((frame, _)) = packet.fragment else {
+        let Some((frame, fragment)) = packet.fragment else {
             return;
         };
         let Some(row) = self.frames.get_mut(&frame) else {
@@ -74,15 +90,20 @@ impl Timeline {
         };
         let retransmit = packet.kind == PacketKind::Retransmit;
         let parity = packet.flags & FLAG_PARITY != 0;
-        self.pending.insert(
+        let identity = Trigger {
+            frame,
             seq,
-            Trigger {
-                frame,
-                seq,
-                retransmit,
-                parity,
-            },
-        );
+            retransmit,
+            parity,
+        };
+        self.pending.insert(seq, self.packets.len());
+        self.packets.push(Datagram {
+            identity,
+            fragment,
+            sent: now,
+            received: None,
+            bytes,
+        });
         row.first_send.get_or_insert(now);
         row.wire_bytes = row.wire_bytes.saturating_add(bytes);
         if retransmit {
@@ -94,7 +115,10 @@ impl Timeline {
     }
 
     pub(crate) fn received(&mut self, now: Time, seq: u32, bytes: u64) -> Option<Trigger> {
-        let packet = self.pending.remove(&seq)?;
+        let index = self.pending.remove(&seq)?;
+        let stamp = self.packets.get_mut(index)?;
+        stamp.received = Some(now);
+        let packet = stamp.identity;
         let row = self.frames.get_mut(&packet.frame)?;
         row.first_receive.get_or_insert(now);
         row.received_bytes = row.received_bytes.saturating_add(bytes);
@@ -172,5 +196,36 @@ mod tests {
         packet.fragment = None;
         trace.sent(Time(11), 52, &packet, 1200);
         assert!(trace.received(Time(12), 52, 1200).is_none());
+    }
+
+    #[test]
+    fn retry_and_original_are_joined_by_individual_sequence_even_if_reordered() {
+        let mut log = Timeline::default();
+        log.encoded(1, Time(0), Time(0), false);
+        let mut p = Outgoing {
+            kind: PacketKind::Media,
+            flags: 0,
+            fragment: Some((1, 0)),
+            body: vec![],
+        };
+        log.sent(Time(0), 7, &p, 1100);
+        p.kind = PacketKind::Retransmit;
+        log.sent(Time(20), 8, &p, 1100);
+        assert!(log.received(Time(30), 8, 1100).unwrap().retransmit);
+        assert!(!log.received(Time(40), 7, 1100).unwrap().retransmit);
+        p.kind = PacketKind::Media;
+        p.flags = FLAG_PARITY;
+        log.sent(Time(50), 9, &p, 1106);
+        log.finish(&[]);
+        let stamps = log.packets();
+        assert_eq!(stamps.len(), 3);
+        assert_eq!(stamps.first().unwrap().received, Some(Time(40)));
+        assert_eq!(stamps.get(1).unwrap().received, Some(Time(30)));
+        assert_eq!(stamps.last().unwrap().received, None);
+        assert!(stamps.last().unwrap().identity.parity);
+        let row = log.rows().get(&1).unwrap();
+        assert_eq!(row.first_receive, Some(Time(30)));
+        assert_eq!(row.last_original, Some(Time(0)));
+        assert_eq!(row.wire_bytes, 3306);
     }
 }
