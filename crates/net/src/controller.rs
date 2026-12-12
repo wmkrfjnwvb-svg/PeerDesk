@@ -1,5 +1,8 @@
 //! 控制端的一次会话：握手，接收并重组画面，发送输入，发送文件。
 
+mod queued;
+pub use queued::{InputQueue, QueuedInput};
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -451,12 +454,26 @@ async fn send_view_record(
 }
 
 /// 在一条已建立的连接上运行控制端会话。
-#[allow(clippy::too_many_lines)]
 pub async fn run(
     link: Link,
     opts: ControllerOptions,
+    sink: Box<dyn ScreenSink>,
+    input: mpsc::Receiver<InputEvent>,
+    upload: Option<Upload>,
+) -> Result<ControllerReport, NetError> {
+    run_with_input(link, opts, sink, InputQueue::Plain(input), upload).await
+}
+
+/// 与 [`run`] 相同，支持从界面入队时就开始计时的 [`QueuedInput`]。
+///
+/// # Errors
+/// 握手失败、协议错误或连接关闭时返回会话错误。
+#[allow(clippy::too_many_lines)]
+pub async fn run_with_input(
+    link: Link,
+    opts: ControllerOptions,
     mut sink: Box<dyn ScreenSink>,
-    mut input: mpsc::Receiver<InputEvent>,
+    mut input: InputQueue,
     upload: Option<Upload>,
 ) -> Result<ControllerReport, NetError> {
     let link = Arc::new(link);
@@ -889,8 +906,9 @@ pub async fn run(
             },
             event = input.recv(), if input_open => match event {
                 Some(_) if view_only => continue,
-                Some(event) => {
-                    queue_input(&mut sender, event, &mut waiting_input, stamped.then_some(&mut tracker), || link.now());
+                Some(QueuedInput { event, at }) => {
+                    queue_input(&mut sender, event, &mut waiting_input, stamped.then_some(&mut tracker),
+                        || at.map_or_else(|| link.now(), |instant| link.time_of(instant)));
                     input_sent = input_sent.saturating_add(1);
                     let failed = sender.packet()?.and_then(|p| link.send(Channel::Input, &p).err());
              if let Some(e) = failed { break e.to_string(); }

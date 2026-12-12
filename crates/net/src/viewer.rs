@@ -572,7 +572,36 @@ pub async fn drive_with(
     input: mpsc::Receiver<InputEvent>,
     options: VisitOptions,
 ) -> Result<Summary, NetError> {
-    let current: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>> = Arc::new(Mutex::new(None));
+    drive_queued(
+        node,
+        identity,
+        policy,
+        target,
+        auth,
+        env,
+        controller::InputQueue::Plain(input),
+        options,
+    )
+    .await
+}
+
+/// 与 [`drive_with`] 相同，允许界面传入已记录本地入队时间的操作。
+///
+/// # Errors
+/// 第一次就连不上、用户没同意用中继，或者重连次数用完。
+#[allow(clippy::too_many_arguments)]
+pub async fn drive_queued(
+    node: &Node,
+    identity: &Identity,
+    policy: &Policy,
+    target: ViewTarget,
+    auth: Auth,
+    env: Arc<dyn ViewEnv>,
+    input: controller::InputQueue,
+    options: VisitOptions,
+) -> Result<Summary, NetError> {
+    let current: Arc<Mutex<Option<mpsc::Sender<controller::QueuedInput>>>> =
+        Arc::new(Mutex::new(None));
     let forward = Arc::clone(&current);
     let mut input = input;
     let forwarder = tokio::spawn(async move {
@@ -690,7 +719,7 @@ async fn one_session(
     target: &ViewTarget,
     auth: &Auth,
     env: &Arc<dyn ViewEnv>,
-    input: mpsc::Receiver<InputEvent>,
+    input: mpsc::Receiver<controller::QueuedInput>,
     upgraded: Option<Box<Dialed>>,
     state: &VisitState,
 ) -> Result<Outcome, NetError> {
@@ -794,7 +823,7 @@ async fn one_session(
     // 两种会话收成同一个结果：为什么结束、收到的画面字节数
     let session = async {
         if purpose.picture() {
-            let report = controller::run(
+            let report = controller::run_with_input(
                 link,
                 ControllerOptions {
                     decoder: env.decoder(),
@@ -816,7 +845,7 @@ async fn one_session(
                     view: env.view(),
                 },
                 env.sink(),
-                input,
+                controller::InputQueue::Timed(input),
                 None,
             )
             .await?;

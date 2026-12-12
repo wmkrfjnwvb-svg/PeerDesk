@@ -198,7 +198,7 @@ async fn run(ctrl_caps: Caps, keys: u16) -> Run {
     let hook = Arc::clone(&quality);
     let (tx, rx) = mpsc::channel(8);
     let total = Duration::from_millis(1500 + 1250 * u64::from(keys) + 1250 + 1200);
-    let ctrl_task = tokio::spawn(controller::run(
+    let ctrl_task = tokio::spawn(controller::run_with_input(
         ctrl_link,
         ControllerOptions {
             decoder: None,
@@ -214,7 +214,7 @@ async fn run(ctrl_caps: Caps, keys: u16) -> Run {
             audio: None,
         },
         Box::new(Watch(Arc::clone(&seen))),
-        rx,
+        controller::InputQueue::Timed(rx),
         None,
     ));
 
@@ -231,22 +231,31 @@ async fn run(ctrl_caps: Caps, keys: u16) -> Run {
         }
         tokio::time::sleep(BEFORE).await;
         sent.push(Instant::now());
-        if i < keys {
-            tx.send(InputEvent::Key {
+        let event = if i < keys {
+            InputEvent::Key {
                 code: 4,
                 down: true,
-            })
-            .await
-            .unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            tx.send(InputEvent::Key {
-                code: 4,
-                down: false,
-            })
-            .await
-            .unwrap();
+            }
         } else {
-            tx.send(InputEvent::Text("好".into())).await.unwrap();
+            InputEvent::Text("好".into())
+        };
+        let queued = controller::QueuedInput::from(event);
+        // 显式压住一个按键和一次打字，排队耗时必须计入原有的像素真值比较。
+        if i == 0 || i == keys {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tx.send(queued).await.unwrap();
+        if i < keys {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send(
+                InputEvent::Key {
+                    code: 4,
+                    down: false,
+                }
+                .into(),
+            )
+            .await
+            .unwrap();
         }
     }
     let report = ctrl_task.await.unwrap().unwrap();
@@ -287,7 +296,7 @@ async fn reaction_is_counted_at_the_first_frame_that_shows_the_input() {
         new.truth_ms, new.reaction_ms, new.next_frame_ms
     );
     // 新算法：每次操作（6 次按键、1 次打字）都算到了，而且就是字块显示出来的那一刻
-    // （毫秒取整，加上测试线程记发出时刻和会话循环收到之间的一点点差）
+    // （毫秒取整，加上测试线程记发出时刻和输入入队打戳之间的一点点差）
     assert_eq!(new.reaction_ms.len(), usize::from(keys) + 1);
     for (got, truth) in new.reaction_ms.iter().zip(&new.truth_ms) {
         assert!(
