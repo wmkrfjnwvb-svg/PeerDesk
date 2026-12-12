@@ -19,6 +19,7 @@ use openh264::encoder::{
 };
 use openh264::formats::YUVSlices;
 use openh264::OpenH264API;
+use peerdesk_core::policy::UsageMode;
 
 use crate::backend::{
     BackendError, BackendInfo, BackendKind, BackendTraits, EncodedOut, EncoderBackend, Finished,
@@ -163,13 +164,28 @@ impl EncoderBackend for OpenH264Backend {
         size: (u16, u16),
         rates: Rates,
     ) -> Result<Reconfigured, BackendError> {
+        self.reconfigure_for_mode(size, rates, UsageMode::Everyday)
+    }
+
+    fn reconfigure_for_mode(
+        &mut self,
+        size: (u16, u16),
+        rates: Rates,
+        mode: UsageMode,
+    ) -> Result<Reconfigured, BackendError> {
         // 换尺寸只能重建；先丢掉旧的，打不开时保持“没配置”
         self.enc = None;
         self.reference = None;
         self.first = true;
         self.layer_qp = None;
         self.rates = rates;
-        self.enc = Some((size.0, size.1, Self::open(rates)?));
+        // WelsInitSCDPskipFunc 在初始化时决定能否跳过低 QP 的静态块。
+        // High 只提高编码搜索复杂度，不改变 H.264 Profile、色度抽样或码率预算。
+        let encoder = match mode {
+            UsageMode::Everyday => Self::open(rates)?,
+            UsageMode::Design => Self::open_with_complexity(rates, Complexity::High)?,
+        };
+        self.enc = Some((size.0, size.1, encoder));
         Ok(Reconfigured {
             rebuilt: true,
             keyframe_next: true,

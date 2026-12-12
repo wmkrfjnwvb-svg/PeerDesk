@@ -82,6 +82,8 @@ pub struct EncoderLimits {
     pub max_bps: u64,
     pub big_frame_us: u64,
     pub manual: bool,
+    /// 30 fps 也可以是日常档，不能据此猜测编码搜索策略。
+    pub mode: UsageMode,
 }
 
 impl EncoderLimits {
@@ -92,6 +94,7 @@ impl EncoderLimits {
             max_bps: policy.limit_bps(max_bps),
             big_frame_us: policy.big_frame_us,
             manual: policy.quality != Quality::Auto,
+            mode: policy.mode,
         }
     }
 }
@@ -148,6 +151,10 @@ mod tests {
         }
         let lower = ask(Quality::Smooth);
         assert_eq!(lower.mode, UsageMode::Design);
+        assert_eq!(
+            EncoderLimits::new(&lower, 60, base.max_bps).mode,
+            UsageMode::Design
+        );
         assert_eq!(lower.max_bps, 4_000_000);
         assert_eq!(lower.big_frame_us, 50_000);
         assert_eq!(lower.fps_steps, base.fps_steps);

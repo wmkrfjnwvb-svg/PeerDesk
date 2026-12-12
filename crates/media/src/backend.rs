@@ -319,6 +319,17 @@ pub trait EncoderBackend: Send + std::fmt::Debug {
     fn reconfigure(&mut self, size: (u16, u16), rates: Rates)
         -> Result<Reconfigured, BackendError>;
 
+    /// 与 `reconfigure` 的契约相同，仅在原本需要重建时选择搜索策略。
+    /// 不区分内容模式的后端保持原配置。
+    fn reconfigure_for_mode(
+        &mut self,
+        size: (u16, u16),
+        rates: Rates,
+        _mode: peerdesk_core::policy::UsageMode,
+    ) -> Result<Reconfigured, BackendError> {
+        self.reconfigure(size, rates)
+    }
+
     /// 改码率、帧率：不重建、不出关键帧，下一帧生效（契约第 5 条）。
     ///
     /// # Errors

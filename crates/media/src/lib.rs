@@ -1150,6 +1150,8 @@ pub struct H264Encoder {
     max_bps: u64,
     /// 手动画质时，按像素估算的硬件下限也不能突破已选上限。
     limit_hw_floor: bool,
+    /// 下次自然重建软件编码器时使用，切换模式本身不动参考帧。
+    soft_mode: peerdesk_core::policy::UsageMode,
     /// 软件编码后端（现在是 openh264；硬件编码器搬到同一个接口之后，硬件、软件走同一条路）。
     soft: Box<dyn EncoderBackend>,
     /// 交给软件后端的帧的编号（对号用）。
@@ -1308,6 +1310,7 @@ impl H264Encoder {
             fps: fps.max(1),
             max_bps: max_bps.clamp(MIN_BPS, u64::from(u32::MAX)),
             limit_hw_floor: false,
+            soft_mode: peerdesk_core::policy::UsageMode::Everyday,
             soft: Box::new(soft::OpenH264Backend::new()),
             soft_token: 0,
             bps: 0,
@@ -1405,6 +1408,7 @@ impl H264Encoder {
     pub fn with_policy(mut self, policy: &ContentPolicy) -> Self {
         self.fps = policy.sending_fps(self.fps);
         self.max_bps = policy.limit_bps(self.max_bps).max(MIN_BPS);
+        self.soft_mode = policy.mode;
         self.limit_hw_floor = policy.quality != peerdesk_core::policy::Quality::Auto;
         self.with_max_qp(policy.max_qp)
             .with_big_frame_us(policy.big_frame_us)
@@ -2003,7 +2007,7 @@ impl H264Encoder {
         };
         if fresh {
             self.soft
-                .reconfigure(coded, rates)
+                .reconfigure_for_mode(coded, rates, self.soft_mode)
                 .map_err(|_| Error::Inconsistent("创建 H.264 编码器失败"))?;
         } else {
             self.soft
@@ -2517,6 +2521,7 @@ impl VideoEncoder for H264Encoder {
         }
         self.fps = limits.fps.max(1);
         self.max_bps = limits.max_bps.clamp(MIN_BPS, u64::from(u32::MAX));
+        self.soft_mode = limits.mode;
         self.limit_hw_floor = limits.manual;
         self.big_frame_us = limits.big_frame_us;
     }
@@ -4032,6 +4037,40 @@ mod tests {
         let policy = ContentPolicy::OFFICE.with_mode(peerdesk_core::policy::UsageMode::Design);
         let enc = H264Encoder::with_max_bps(120, policy.max_bps).with_policy(&policy);
         assert_eq!(enc.encode_bps(10_000), 10_000 * 8 * 30);
+        assert_eq!(enc.soft_mode, policy.mode);
+    }
+
+    #[test]
+    fn design_mode_preserves_the_live_p_chain_and_baseline_profile() {
+        use peerdesk_core::policy::UsageMode;
+        use peerdesk_core::view_picture::EncoderLimits;
+        let office = ContentPolicy::OFFICE;
+        let design = office.with_mode(UsageMode::Design);
+        let mut live = H264Encoder::new(60).with_hardware(fake_none);
+        let mut decoder = H264Decoder::new().unwrap();
+        for (id, policy, width, key) in [
+            (1, office, 320, true),
+            (2, design, 320, false),
+            (3, design, 480, true),
+            (4, office, 480, false),
+            (5, office, 320, true),
+        ] {
+            live.set_picture(EncoderLimits::new(&policy, 60, office.max_bps));
+            let mut input = picture(width, 192);
+            input.fill(12, 12, u16::try_from(id).unwrap(), 4, 0x0000888f);
+            let frame = live.encode(id, &input, true, 50_000).unwrap().unwrap();
+            assert_eq!(frame.key, key);
+            assert_eq!(decode(&mut decoder, &frame).unwrap().width(), width);
+            if key {
+                let (_, data) = FrameHeader::parse(&frame.payload).unwrap();
+                let sps = annexb::nal_units(data)
+                    .into_iter()
+                    .find(|n| annexb::nal_type(n) == annexb::NAL_SPS)
+                    .unwrap();
+                assert_eq!(sps[1], 66);
+                assert_ne!(sps[2] & 0x40, 0);
+            }
+        }
     }
 
     #[test]
@@ -5648,10 +5687,12 @@ mod view_picture_tests {
         assert_eq!(enc.encode_bps(100_000), 4_000_000);
         assert_eq!(enc.hw_bps(100_000, 7680, 4320), 4_000_000);
         assert_eq!(enc.fps, 30);
+        assert_eq!(enc.soft_mode, UsageMode::Design);
         assert_eq!(enc.big_frame_us, 50_000);
         enc.set_picture(EncoderLimits::new(&base, 144, base.max_bps));
         assert_eq!(enc.encode_bps(100_000), base.max_bps);
         assert_eq!(enc.fps, 144);
+        assert_eq!(enc.soft_mode, UsageMode::Everyday);
         assert_eq!(enc.big_frame_us, base.big_frame_us);
         assert!(!enc.limit_hw_floor);
     }
