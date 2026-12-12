@@ -12,7 +12,7 @@ use std::path::Path;
 
 use peerdesk_core::media::FlightPolicy;
 use peerdesk_e2e::world::World;
-use peerdesk_e2e::{CodecKind, Outcome, Startup};
+use peerdesk_e2e::{CodecKind, LayerMode, Outcome, Startup};
 
 const HEADER: &str =
     "world_hash,name,seed,codec,width,height,phase,phase_count,action,requested_source_fps,\
@@ -79,6 +79,7 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             (24, true)
         }
         "cabac25" => (25, true),
+        "verified-layer" => (30, true),
         "carry25" => (25, true),
         "carry27" => (27, true),
         "carry28" => (28, true),
@@ -98,13 +99,17 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             "paced24" => FlightPolicy::Paced,
             "cold24" => FlightPolicy::ColdLoss,
             "stall24" => FlightPolicy::Stalled,
-            "carry25" | "carry27" | "carry28" | "carry29" | "palette25" | "palette27"
-            | "palette28" | "palette29" => FlightPolicy::Windowed,
+            "verified-layer" | "carry25" | "carry27" | "carry28" | "carry29" | "palette25"
+            | "palette27" | "palette28" | "palette29" => FlightPolicy::Windowed,
             _ => FlightPolicy::Prefix,
         }),
         main_cabac,
-        palette: name.starts_with("palette") || name.starts_with("carry"),
-        carry: name.starts_with("carry"),
+        layer: match name {
+            "verified-layer" => LayerMode::Checked,
+            _ if name.starts_with("carry") => LayerMode::Continuous,
+            _ if name.starts_with("palette") => LayerMode::First,
+            _ => LayerMode::Off,
+        },
     })
 }
 

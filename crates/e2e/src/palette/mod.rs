@@ -4,6 +4,9 @@ mod carry;
 mod delta;
 mod indices;
 mod map;
+mod verify;
+use crate::LayerMode;
+pub(super) use verify::Trials;
 
 use carry::Reference;
 use map::Layer;
@@ -18,8 +21,15 @@ use peerdesk_media::{H264Decoder, H264Encoder};
 const INVALID: Error = Error::Inconsistent("首图颜色层封装不完整");
 const SIGNATURE: &[u8] = b"PDPA\x02";
 
-pub(super) fn codecs(inner: H264Encoder, carry: bool) -> Result<super::Codecs, Error> {
+pub(super) fn codecs(
+    inner: H264Encoder,
+    mode: LayerMode,
+    trials: Trials,
+) -> Result<super::Codecs, Error> {
+    let carry = matches!(mode, LayerMode::Continuous | LayerMode::Checked);
     let encoder = Encoder {
+        trials,
+        checked: mode == LayerMode::Checked,
         inner,
         first: true,
         replace: false,
@@ -32,6 +42,8 @@ pub(super) fn codecs(inner: H264Encoder, carry: bool) -> Result<super::Codecs, E
 }
 
 struct Encoder {
+    checked: bool,
+    trials: Trials,
     inner: H264Encoder,
     first: bool,
     replace: bool,
@@ -103,7 +115,13 @@ impl VideoEncoder for Encoder {
         changed: bool,
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
-        let candidate = if std::mem::take(&mut self.first) {
+        let candidate = if self.first {
+            if self.checked {
+                let accepted = self.checked_key(id, source, budget)?;
+                self.first = false;
+                return Ok(Some(accepted));
+            }
+            self.first = false;
             Layer::split(source)?
         } else if let Some(last) = self.previous.as_ref() {
             let (bg, layer) = Layer::extract(source, self.base, &last.layer.colors)?;
@@ -281,7 +299,8 @@ mod tests {
             H264Encoder::new(30)
                 .with_hardware(software_only)
                 .with_startup_qp(Some(24)),
-            false,
+            LayerMode::First,
+            Trials::default(),
         )?;
         let desktop = RealisticDesktop::new(640, 360, 1)?;
         let original = desktop.screen();

@@ -1,7 +1,7 @@
 //! 在原有 150 kbps 发送上限与滚动时间窗上，比较独立 IDR 和附带颜色索引的实验。
 //! 每个 QP 都运行完整会话，不按第一幅图像的好坏筛选输出。
 use peerdesk_core::media::FlightPolicy;
-use peerdesk_e2e::{run_startup, Action, CodecKind, Phase, Scenario, Startup};
+use peerdesk_e2e::{run_startup, Action, CodecKind, LayerMode, Phase, Scenario, Startup};
 use std::io::{self, Write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         scenario.start_bps = 150_000;
         scenario.max_bps = 150_000;
         for (arm, palette, main_cabac, qps) in [
+            ("verified-layer", true, true, &[30][..]),
             ("carry", true, true, &[30, 28, 25][..]),
             ("idr", false, false, &[25, 24][..]),
             ("palette", true, false, &[30, 29, 28, 27, 26, 25, 24][..]),
@@ -44,8 +45,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for &qp in qps {
                 let experiment = Startup {
                     qp,
-                    palette,
-                    carry: arm.starts_with("carry"),
+                    layer: match arm {
+                        "verified-layer" => LayerMode::Checked,
+                        "carry" => LayerMode::Continuous,
+                        _ if palette => LayerMode::First,
+                        _ => LayerMode::Off,
+                    },
                     main_cabac,
                     early_feedback: Some(FlightPolicy::Windowed),
                 };

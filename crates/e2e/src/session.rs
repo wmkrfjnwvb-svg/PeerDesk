@@ -256,6 +256,7 @@ enum Encoding {
     Delayed {
         encoder: Box<dyn VideoEncoder>,
         clock: encode_time::Sampler,
+        trials: palette::Trials,
         pending: Option<Box<PendingEncode>>,
         captures: BTreeMap<u32, Time>,
     },
@@ -374,7 +375,8 @@ impl<'a> Pair<'a> {
         let mut profile = Stopwatch::from_env();
         let tag = Arc::new(AtomicU64::new(0));
         let feed = ChangeFeed::default();
-        let (encoder, decoder) = s.codec.make(s, &tag, &feed, spec.startup)?;
+        let trials = palette::Trials::for_start(spec.startup);
+        let (encoder, decoder) = s.codec.make(s, &tag, &feed, spec.startup, trials.clone())?;
         // L1 在收包的当场解码；L0.5、L0 走控制端用的延后解码（解码器交给量尺里的 DecodeWorker）
         let (stage, inline): (Box<dyn Stage>, Option<Box<dyn VideoDecoder>>) = match s.codec {
             CodecKind::H264L0 => {
@@ -431,6 +433,7 @@ impl<'a> Pair<'a> {
                 Encoding::Delayed {
                     encoder,
                     clock,
+                    trials,
                     pending: None,
                     captures: BTreeMap::new(),
                 },
@@ -680,6 +683,7 @@ impl<'a> Pair<'a> {
             if let Encoding::Delayed {
                 encoder,
                 clock,
+                trials,
                 pending,
                 ..
             } = &mut self.encoding
@@ -694,7 +698,7 @@ impl<'a> Pair<'a> {
                 self.profile.stop(Part::Encode, encoding);
                 // 无输出也占用同一次模型耗时，和旧 held 空分片任务的语义一致。
                 *pending = Some(Box::new(PendingEncode {
-                    ready: now.plus(clock.next_us()),
+                    ready: now.plus(trials.service_us(|| clock.next_us(), self.s.decode_time)),
                     job,
                     input,
                     encoded,

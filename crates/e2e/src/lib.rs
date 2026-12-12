@@ -281,6 +281,7 @@ impl CodecKind {
         tag: &Arc<AtomicU64>,
         feed: &ChangeFeed,
         startup: Option<Startup>,
+        trials: palette::Trials,
     ) -> Result<Codecs, Error> {
         let (fps, max_bps, policy) = (s.sender_fps(), s.max_bps, &s.policy);
         let (byte_model, byte_noise) = (s.byte_model, s.byte_noise);
@@ -335,8 +336,8 @@ impl CodecKind {
                     let backend = peerdesk_media::soft::OpenH264Backend::experimental_main_cabac();
                     encoder = encoder.with_soft_backend(Box::new(backend));
                 }
-                if startup.is_some_and(|a| a.palette) {
-                    return palette::codecs(encoder, startup.is_some_and(|a| a.carry));
+                if let Some(config) = startup.filter(|s| s.layer != LayerMode::Off) {
+                    return palette::codecs(encoder, config.layer, trials);
                 }
                 (Box::new(encoder), Box::new(H264Decoder::new()?))
             }
@@ -1994,6 +1995,19 @@ impl Journal {
     }
 }
 
+/// 仿真两端共同选择颜色层，不更改线上码流。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerMode {
+    /// 普通 H.264。
+    Off,
+    /// 只有第一幅包含颜色索引。
+    First,
+    /// 后续帧继续携带索引或变更。
+    Continuous,
+    /// 第一次先用本地解码器验证完整封包，达标才发送。
+    Checked,
+}
+
 /// 仅用于真实软件 H.264 的独立对照，不进入世界文件、产品默认值或基线指纹。
 #[derive(Debug, Clone, Copy)]
 pub struct Startup {
@@ -2003,16 +2017,13 @@ pub struct Startup {
     pub early_feedback: Option<peerdesk_core::media::FlightPolicy>,
     /// 两端均为当前软件后端时，独立测量 H.264 Main/CABAC。
     pub main_cabac: bool,
-    /// 仅供仿真双方联合试验，在 H.264 首幅背景外附无损索引层。
-    pub palette: bool,
-    /// 后续帧继续独立保留文字层，用于检查首幅到稳态的画质突变。
-    pub carry: bool,
+    /// 首图颜色层和本地核验方式。
+    pub layer: LayerMode,
 }
 
 /// 只改首图策略，复用完整的网络、收发、解码与显示量尺。
 pub fn run_startup(s: &Scenario, startup: Startup) -> Result<Outcome, Error> {
     if s.codec != CodecKind::H264
-        || (startup.carry && !startup.palette)
         || !(peerdesk_media::qp::MIN_QP..=peerdesk_media::qp::MAX_QP).contains(&startup.qp)
     {
         return Err(Error::InvalidArgument("首图实验需要真实 H.264 和有效 QP"));
@@ -2213,8 +2224,7 @@ mod tests {
             qp: 24,
             early_feedback: None,
             main_cabac: false,
-            palette: false,
-            carry: false,
+            layer: LayerMode::Off,
         });
         let size = |codec: CodecKind, experiment| {
             let mut tx =
