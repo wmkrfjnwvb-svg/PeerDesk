@@ -242,6 +242,23 @@ fn column_count(width: f32, required: f32, count: usize, limit: usize) -> usize 
     }
 }
 
+fn option_outline(ui: &Ui, p: &Palette, response: &egui::Response) {
+    reveal_focus(response);
+    if response.hovered() || response.has_focus() {
+        let edge = if response.has_focus() {
+            size::LINE_STRONG
+        } else {
+            size::LINE
+        };
+        ui.painter().rect_stroke(
+            response.rect,
+            radius::CONTROL,
+            Stroke::new(edge, p.ring),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 pub(super) fn grid<T: Copy + Eq>(
     ui: &mut Ui,
     p: &Palette,
@@ -293,23 +310,10 @@ pub(super) fn grid<T: Copy + Eq>(
                         ui.add_sized(vec2(width, size::CONTROL_SMALL), button)
                     })
                     .inner;
-                reveal_focus(&response);
+                option_outline(ui, p, &response);
                 response.widget_info(|| {
                     WidgetInfo::selected(WidgetType::RadioButton, *enabled, active, label)
                 });
-                if response.hovered() || response.has_focus() {
-                    let edge = if response.has_focus() {
-                        size::LINE_STRONG
-                    } else {
-                        size::LINE
-                    };
-                    ui.painter().rect_stroke(
-                        response.rect,
-                        radius::CONTROL,
-                        Stroke::new(edge, p.ring),
-                        egui::StrokeKind::Inside,
-                    );
-                }
                 if response.on_hover_text(label).clicked() && *enabled && !active {
                     changed = Some(*v);
                 }

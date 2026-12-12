@@ -334,6 +334,9 @@ fn tab_scrolls_to_native_resolution_and_escape_releases_the_popup_focus() {
                 && item.clip_rect.contains_rect(label)
         });
         if reached {
+            assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape,
+                Shape::Rect(r) if r.rect == response.rect && r.stroke.width == theme::size::LINE_STRONG
+            )));
             break;
         }
     }
@@ -348,4 +351,41 @@ fn tab_scrolls_to_native_resolution_and_escape_releases_the_popup_focus() {
     assert!(w.ctx.memory(|m| m.focused()).is_none());
     w.live_key(egui::Key::Space);
     assert_eq!(w.viewer.resolution, Resolution::Native);
+}
+
+#[test]
+fn wheel_reaches_the_last_note_without_moving_the_tabs_or_changing_a_setting() {
+    let mut w = Window::new(false, vec2(320., 240.));
+    w.open_display_panel();
+    let first = w.live_frame(vec![]);
+    let header = locate(&first, EN.display_tab);
+    let inside = locate(&first, EN.fps_limit).center();
+    w.live_frame(vec![
+        Event::PointerMoved(inside),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Page,
+            delta: vec2(0., -4.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    // egui 将滚轮输入分到后续帧，直到滚动到底、说明文字全部可见。
+    let mut visible = false;
+    for _ in 0..24 {
+        let frame = w.live_frame(vec![]);
+        assert_eq!(locate(&frame, EN.display_tab), header);
+        visible = frame.shapes.iter().any(|entry| {
+            let Shape::Text(t) = &entry.shape else {
+                return false;
+            };
+            let rect = Rect::from_min_size(t.pos, t.galley.size());
+            t.galley.text() == EN.resolution_hint && entry.clip_rect.contains_rect(rect)
+        });
+        if visible {
+            break;
+        }
+    }
+    assert!(visible);
+    assert_eq!(w.viewer.resolution, Resolution::Auto);
+    assert!(!w.viewer.original);
+    assert_eq!(w.viewer.handle.view_fps(), ViewFps::Adaptive);
 }
