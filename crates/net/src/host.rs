@@ -309,6 +309,19 @@ type EncodeDone = (
     Time,
 );
 
+/// 采集先结束时，仍须区分「编码器没有输出」和「编码或分片失败」。
+/// 这里只处理已经派发的任务，通道提前关闭也是错误。
+fn finish_pending(
+    media: &mut MediaSender,
+    now: Time,
+    last: Option<EncodeDone>,
+) -> Result<Vec<peerdesk_core::media::Outgoing>, String> {
+    let (job, result, ..) = last.ok_or("编码线程结束")?;
+    result
+        .and_then(|(frame, refine)| media.finish_frame(now, &job, frame, refine))
+        .map_err(|error| error.to_string())
+}
+
 /// 启动编码线程。编码要好几毫秒到几十毫秒，放在会话循环里会让输入和反馈排队等它。
 /// 任务通道关闭（会话结束）时线程退出。
 fn spawn_encoder(
@@ -1148,15 +1161,24 @@ impl Accepted {
                     let seq = source.change_seq();
                     let Some(frame) = source.frame() else {
                         // 画面来源结束：正在编的那一帧编完发出去再结束。
-                        let last = if encoding { encoded_rx.recv().await } else { None };
-                        if let (Some(j), Some((job, r, took, _, timing, changed, captured_at))) = (&journal, &last) {
-                            let now = link.now();
-                            j.frame(now, frame_record(job, *took, timing, encoded_info(r), *changed, now.since(*captured_at)));
+                        if encoding {
+                            let last = encoded_rx.recv().await;
+                            if let (Some(j), Some((job, r, took, _, timing, changed, captured_at))) = (&journal, &last) {
+                                let now = link.now();
+                                j.frame(now, frame_record(job, *took, timing, encoded_info(r), *changed, now.since(*captured_at)));
+                            }
+                            media.set_max_payload(link.max_payload());
+                            let packets = match finish_pending(&mut media, link.now(), last) {
+                                Ok(packets) => packets,
+                                Err(reason) => {
+                                    failed = true;
+                                    break reason;
+                                }
+                            };
+                            if let Err(e) = packets.iter().try_for_each(|o| link.send_flags(Channel::Video, o.flags, &o.body).map(|_| ())) {
+                                break e.to_string();
+                            }
                         }
-                        let last = last.and_then(|(job, r, _, _, _, _, _)| r.ok().map(|(e, f)| (job, e, f)));
-                        media.set_max_payload(link.max_payload());
-                        let out = last.map(|(job, e, f)| media.finish_frame(link.now(), &job, e, f).unwrap_or_default());
-                        out.unwrap_or_default().iter().for_each(|o| drop(link.send_flags(Channel::Video, o.flags, &o.body)));
                         break "画面来源结束".to_owned();
                     };
                     screen_size = frame.size();
@@ -1567,5 +1589,44 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
         (false, true, true) => "终端和文件",
         (false, true, false) => "终端",
         (false, false, _) => "文件",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peerdesk_core::Error;
+
+    #[test]
+    fn source_end_keeps_first_frame_failures_distinct_from_delayed_output() {
+        let mut media = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        let job = media.start_frame(Time(0), 10_000);
+        let last = |result| Some((job.clone(), result, 1, 0, Default::default(), true, Time(0)));
+        let now = Time(1);
+        let rejected = Error::Inconsistent("原尺寸 H.264 首图回解未达到 38 dB");
+        assert_eq!(
+            finish_pending(&mut media, now, last(Err(rejected.clone()))).unwrap_err(),
+            rejected.to_string()
+        );
+        assert_eq!(
+            finish_pending(&mut media, now, None).unwrap_err(),
+            "编码线程结束"
+        );
+        // 硬件仍在攒帧时，编码器合法返回“暂无输出”。
+        assert!(finish_pending(&mut media, now, last(Ok((None, true))))
+            .unwrap()
+            .is_empty());
+        assert_eq!(media.stats().frames, 0);
+
+        // 已经编出数据，分片却失败，也不能按正常结束记账。
+        media.set_max_payload(1);
+        let encoded = EncodedFrame {
+            payload: vec![1, 2, 3],
+            key: true,
+            qp: Some(25),
+        };
+        let result = finish_pending(&mut media, now, last(Ok((Some(encoded), false))));
+        assert!(result.unwrap_err().contains("max_payload"));
+        assert_eq!(media.stats().frames, 0);
     }
 }
