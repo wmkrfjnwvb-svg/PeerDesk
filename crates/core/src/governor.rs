@@ -28,6 +28,37 @@ const OVER_BUDGET_TIMES: usize = 2;
 /// M3（清晰度底线 QP_text）量出我们自己的数以后换掉。
 pub const QP_QUALITY_SPENT: u8 = 37;
 
+/// 上一帧的计划起点和不足一微秒的余数（分母为固定帧率）。
+/// 例如 360 → 144 时交替等 3、2 个源帧，不能把每次迟到都加到下一拍。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FixedClock {
+    at: Time,
+    remainder: u64,
+}
+
+impl FixedClock {
+    fn advance(previous: Option<Self>, start: Time, fps: u32) -> Self {
+        let reset = Self {
+            at: start,
+            remainder: 0,
+        };
+        let Some(last) = previous else {
+            return reset;
+        };
+        let divisor = u64::from(fps);
+        let numerator = 1_000_000 + last.remainder;
+        let at = last.at.plus(numerator / divisor);
+        // 已错过一整拍时重新起算。停顿期间的帧不补发。
+        if start.since(at) >= 1_000_000 / divisor {
+            return reset;
+        }
+        Self {
+            at,
+            remainder: numerator % divisor,
+        }
+    }
+}
+
 /// 帧率调节器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FpsGovernor {
@@ -36,7 +67,7 @@ pub struct FpsGovernor {
     host_target: Option<u32>,
     fixed_cap: Option<u32>,
     /// 两端共用一条固定节拍，防止每帧提前 10% 持续超发。
-    ideal_start: Option<Time>,
+    ideal_start: Option<FixedClock>,
     /// 帧率档位（从高到低，来自内容策略）。
     steps: &'static [u32],
     quality: Quality,
@@ -128,13 +159,20 @@ impl FpsGovernor {
             .min(self.cadence_target().unwrap_or(self.max_fps))
     }
 
-    /// 到时间编下一帧了吗（离上一帧至少一个帧间隔；留 10% 余量，免得定时器稍早几毫秒就错过一拍）。
+    /// 判断下一拍，留 10% 提前唤醒余量。固定节拍以计划时间为准，自动档沿用实际起点。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
-        let interval = 1_000_000 / u64::from(self.fps().max(1));
-        self.ideal_start
-            .or(self.last_frame)
-            .is_none_or(|t| now.since(t) >= interval.saturating_mul(9) / 10)
+        let fps = u64::from(self.fps().max(1));
+        let interval = 1_000_000 / fps;
+        let Some(last) = self.last_frame else {
+            return true;
+        };
+        let Some(clock) = self.ideal_start else {
+            return now.since(last) >= interval * 9 / 10;
+        };
+        // 合并上拍的余数与本拍的 90% 后再取整。迟到接近一整拍时禁止立即追发。
+        let threshold = (900_000 + clock.remainder).div_ceil(fps);
+        now.since(clock.at) >= threshold && now.since(last) >= interval / 2
     }
 
     /// 开始编一帧（帧间隔从这里算）。
@@ -161,18 +199,13 @@ impl FpsGovernor {
         qp: Option<u8>,
     ) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
-        // 保留单帧提早唤醒的余量，但提前量不能累积。静止过后从实际开编时刻重算。
-        self.ideal_start = self
-            .cadence_target()
-            .filter(|cap| *cap <= self.fit_fps.min(self.cpu_fps))
-            .map(|cap| {
-                let interval = 1_000_000_u64.div_ceil(u64::from(cap));
-                self.ideal_start
-                    .map_or(start, |t| start.max(t.plus(interval)))
-            });
         self.last_frame = Some(start);
         self.on_cpu(now, start, encode_us, hardware);
         self.on_fit(now, size, budget, qp);
+        self.ideal_start = self
+            .cadence_target()
+            .filter(|cap| *cap <= self.fit_fps.min(self.cpu_fps))
+            .map(|cap| FixedClock::advance(self.ideal_start, start, cap));
         self.fps()
     }
 
@@ -751,3 +784,6 @@ mod picture_tests {
         assert_eq!(g.fps(), 10);
     }
 }
+
+#[cfg(test)]
+mod cadence_tests;
