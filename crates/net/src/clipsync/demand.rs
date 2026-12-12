@@ -267,7 +267,7 @@ impl Demand {
             if c.change_count() != version || c.file_paths() != paths {
                 return None;
             }
-            let result = c.read();
+            let result = c.read_files(&paths);
             (c.change_count() == version).then_some(result).flatten()
         })
         .await?;

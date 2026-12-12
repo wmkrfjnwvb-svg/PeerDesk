@@ -4,6 +4,8 @@
 
 mod demand;
 mod offer;
+mod selection;
+pub use selection::requested_files;
 mod transfer;
 pub(crate) use demand::Side;
 pub use offer::FileOffer;
@@ -76,6 +78,10 @@ pub trait SystemClipboard: Send + Sync {
     /// 只读本机复制的路径，不扫描目录或读取文件。
     fn file_paths(&self) -> Vec<PathBuf> {
         Vec::new()
+    }
+    /// 实际粘贴时只读取已经核对过的文件清单。
+    fn read_files(&self, paths: &[PathBuf]) -> Option<Copied> {
+        requested_files(paths)
     }
     /// 把文件格式注册给系统。系统不会在这里读取内容。
     fn publish(&self, _offer: FileOffer) -> Result<(), String> {

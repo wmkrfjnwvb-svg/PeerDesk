@@ -6,7 +6,7 @@
     clippy::indexing_slicing
 )]
 use peerdesk_core::auth::Auth;
-use peerdesk_core::clipboard::{Clip, ClipKind, FILES_LIMIT};
+use peerdesk_core::clipboard::Clip;
 use peerdesk_core::crypto::Policy;
 use peerdesk_core::proto::Caps;
 use peerdesk_core::session::SessionConfig;
@@ -17,7 +17,7 @@ use peerdesk_net::controller::{self, ControllerOptions};
 use peerdesk_net::demo::{CountSink, DemoDesktop};
 use peerdesk_net::host::{self, HostOptions, InputSink};
 use peerdesk_net::{Identity, Link, Node};
-use peerdesk_platform::clipboard::{pack_paths, unpack_to};
+use peerdesk_platform::clipboard::unpack_to;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -64,17 +64,11 @@ impl SystemClipboard for Board {
         self.paths.lock().unwrap().clone()
     }
     fn read(&self) -> Option<Copied> {
+        None
+    }
+    fn read_files(&self, paths: &[PathBuf]) -> Option<Copied> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        Some(match pack_paths(&self.file_paths(), FILES_LIMIT) {
-            Ok(data) => Copied::Clip(Clip {
-                kind: ClipKind::Files,
-                data,
-            }),
-            Err(size) => Copied::TooLarge {
-                kind: ClipKind::Files,
-                size,
-            },
-        })
+        peerdesk_net::clipsync::requested_files(paths)
     }
     fn publish(&self, offer: FileOffer) -> Result<(), String> {
         self.paths.lock().unwrap().clear();
@@ -298,6 +292,25 @@ async fn x11_application_can_list_then_paste_without_premature_fetch() {
         std::fs::remove_dir_all(files[0].parent().unwrap()).unwrap();
         std::fs::remove_dir_all(paths[0].parent().unwrap()).unwrap();
         std::fs::remove_file(src).unwrap();
+    })
+    .await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn folders_keep_empty_children_in_both_directions() {
+    let (h, c) = (Arc::new(Board::default()), Arc::new(Board::default()));
+    with_session(h.clone(), c.clone(), async {
+        let path = std::env::temp_dir().join(format!("paste-dir-{}", std::process::id()));
+        std::fs::create_dir_all(path.join("empty/nested")).unwrap();
+        std::fs::write(path.join("sibling"), b"keep").unwrap();
+        for (source, destination) in [(&h, &c), (&c, &h)] {
+            source.copy(vec![path.clone()]);
+            let output = fetch(destination.offer().await).await.unwrap();
+            assert_eq!(output.len(), 1);
+            assert_eq!(std::fs::read(output[0].join("sibling")).unwrap(), b"keep");
+            assert!(output[0].join("empty/nested").is_dir());
+            std::fs::remove_dir_all(output[0].parent().unwrap()).unwrap();
+        }
+        std::fs::remove_dir_all(path).unwrap();
     })
     .await;
 }
