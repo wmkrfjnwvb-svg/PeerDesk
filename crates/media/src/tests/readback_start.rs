@@ -98,6 +98,8 @@ fn readback_start_retries_the_same_native_picture_without_another_read() {
         enc.soft_token,
         "合格载荷后不得再次重编"
     );
+    // 只有首图使用极小的大帧时限。恢复普通时限，避免下一张变化帧主动重编 IDR。
+    let mut enc = enc.with_big_frame_us(BIG_FRAME_US);
     let next = enc.encode_frame(2, &frame, true, 100_000).unwrap().unwrap();
     assert!(!next.key);
     assert!(db(&source, &display(&mut dec, &next)) >= SHARP_DB);
@@ -154,4 +156,75 @@ fn readback_start_reuses_the_read_after_hardware_submission_fails() {
     assert!(frame.key && !enc.timing().hardware);
     assert_eq!(gpu.reads(), 1);
     assert!(!enc.verify_start);
+}
+
+#[test]
+fn readback_start_leaves_hardware_alone() {
+    for (open, reads) in [(fake_direct as HardwareOpener, 0), (fake_ok, 1)] {
+        let gpu = gpu_frame(320, 192);
+        let input = Frame::Gpu(gpu.clone());
+        let mut enc = software(true).with_hardware(open);
+        let first = enc.encode_frame(1, &input, true, 50_000).unwrap().unwrap();
+        assert!(first.key && enc.timing().hardware);
+        assert_eq!(enc.soft_token, 0);
+        assert_eq!(gpu.reads(), reads);
+        let control = software(false)
+            .with_hardware(open)
+            .encode_frame(1, &input, true, 50_000)
+            .unwrap()
+            .unwrap();
+        assert!(first.payload == control.payload);
+    }
+}
+
+#[test]
+fn readback_start_failed_verification_cannot_escape_on_resubmission() {
+    use crate::fake::{FakeBackend, FakeConfig, ManualClock};
+    let fake =
+        FakeBackend::with_default_model(FakeConfig::like_openh264(), Arc::new(ManualClock::new()));
+    let mut enc = software(true).with_soft_backend(Box::new(fake));
+    let gpu = gpu_frame(320, 192);
+    let input = Frame::Gpu(gpu.clone());
+    for id in 1..=2 {
+        assert!(enc.encode_frame(id, &input, true, 1_000).is_err());
+        assert_eq!(enc.encoded_size, None);
+        assert!(enc.verify_start);
+    }
+    let mut recovered = enc.with_soft_backend(Box::new(soft::OpenH264Backend::new()));
+    let output = recovered
+        .encode_frame(3, &input, true, 1_000)
+        .unwrap()
+        .unwrap();
+    assert!(output.key);
+    assert_eq!(gpu.reads(), 3);
+    assert!(!recovered.verify_start);
+}
+
+#[test]
+#[ignore = "共享机上只报告实测开销，不用墙钟作验收"]
+fn readback_start_cost() {
+    use std::io::Write;
+    for (name, nv12) in [
+        ("noise", noisy(320, 192)),
+        ("texture", gpu_frame(1280, 720).read_nv12().unwrap()),
+    ] {
+        let rgb = Picture::Nv12(nv12.clone().into()).to_screen().unwrap();
+        let gpu = Arc::new(TestGpuFrame::new(nv12));
+        let input = Frame::Gpu(gpu.clone());
+        for round in 0..8 {
+            for enabled in [round % 2 == 0, round % 2 != 0] {
+                let mut enc = software(enabled);
+                let reads = gpu.reads();
+                let start = std::time::Instant::now();
+                let f = enc.encode_frame(1, &input, true, 1_000).unwrap().unwrap();
+                let wall = micros_since(start);
+                assert_eq!(gpu.reads(), reads + 1);
+                let score = db(&rgb, &display(&mut H264Decoder::new().unwrap(), &f));
+                assert!(!enabled || score >= SHARP_DB);
+                if round > 0 {
+                    writeln!(std::io::stdout().lock(),"{name} enabled={enabled} pictures={} qp={} bytes={} db={score:.6} us={wall} convert_us={}",enc.soft_token,f.qp.unwrap(),f.payload.len(),enc.timing().convert_us).unwrap();
+                }
+            }
+        }
+    }
 }
