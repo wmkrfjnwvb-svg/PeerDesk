@@ -773,7 +773,10 @@ impl Accepted {
                                 StreamKind::View => {
                                     let mut buf = [0u8; 4];
                                     while recv.read_exact(&mut buf).await.is_ok() {
-                                        view.store(u32::from_be_bytes(buf), std::sync::atomic::Ordering::Relaxed);
+                                        let [a, b, c, d] = buf;
+                                        let size = (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]));
+                                        let (w, h) = caps.view_request(size);
+                                        view.store((u32::from(w) << 16) | u32::from(h), std::sync::atomic::Ordering::Relaxed);
                                     }
                                     drop(send);
                                     Ok(Vec::new())

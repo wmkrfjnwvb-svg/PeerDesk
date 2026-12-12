@@ -871,9 +871,14 @@ pub struct FrameSlot {
     image: Mutex<Option<Picture>>,
     frames: AtomicU64,
     size: AtomicU32,
+    view_limit: AtomicBool,
 }
 
 impl FrameSlot {
+    pub(super) fn supports_view_limit(&self) -> bool {
+        self.view_limit.load(Ordering::Relaxed)
+    }
+
     /// 取走最新的画面（没有新画面时为 `None`）。
     pub fn take(&self) -> Option<Picture> {
         self.image
@@ -938,6 +943,11 @@ struct GuiSink {
 type FilesLink = Arc<Mutex<Option<Arc<peerdesk_net::Link>>>>;
 
 impl ScreenSink for GuiSink {
+    fn view_limit_supported(&mut self, supported: bool) {
+        self.slot.view_limit.store(supported, Ordering::Relaxed);
+        (self.repaint)();
+    }
+
     fn present(&mut self, picture: &Picture) {
         // 只是多一个引用，不拷贝像素、不转颜色
         self.slot.put(picture.clone());
@@ -1391,6 +1401,8 @@ impl ViewEnv for GuiEnv {
     }
 
     fn sink(&self) -> Box<dyn ScreenSink> {
+        // 自动重连沿用 FrameSlot。新一轮协商前不沿用上一个对端的能力。
+        self.sink.slot.view_limit.store(false, Ordering::Relaxed);
         Box::new(self.sink.clone())
     }
 

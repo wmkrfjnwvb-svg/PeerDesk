@@ -2518,7 +2518,7 @@ impl VideoEncoder for H264Encoder {
     }
 
     fn set_view(&mut self, view: Option<(u16, u16)>) {
-        let view = view.filter(|(w, h)| *w > 0 && *h > 0);
+        let view = view.and_then(peerdesk_core::scale::valid_view);
         if view != self.view && self.encoded_size.is_some() {
             self.resize_reason = Some("控制端窗口大小变了");
         }
@@ -3093,6 +3093,26 @@ mod tests {
             poll_error: true,
             drop_keys: 0,
         }))
+    }
+
+    #[test]
+    fn explicit_limit_resizes_static_h264_and_restores_native() {
+        let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+        let screen = picture(1280, 800);
+        for (seq, view, expected) in [
+            (1, None, (1280, 800)),
+            (2, Some((0, 0xf001)), (1152, 720)),
+            (3, Some((0, 0)), (1280, 800)),
+        ] {
+            enc.set_view(view);
+            let frame = enc
+                .encode(seq, &screen, seq == 1, 500_000)
+                .unwrap()
+                .unwrap();
+            assert!(frame.key);
+            let (header, _) = FrameHeader::parse(&frame.payload).unwrap();
+            assert_eq!((header.width, header.height), expected);
+        }
     }
 
     /// 原尺寸时不看控制端窗口（控制端显卡缩放，文字最清楚）；按比例缩小时再放进窗口；尺寸真的变了才出关键帧。

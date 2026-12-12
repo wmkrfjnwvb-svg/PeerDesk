@@ -1257,15 +1257,23 @@ impl MediaSender {
         crate::scale::encode_size(native, self.scale.permille(), self.view)
     }
 
-    /// 控制端报告了显示画面的区域（像素）；`(0, 0)` 或 `None` 表示不限（例如“原始大小”）。
+    /// 控制端报告视口或协商后的传输上限。`(0, 0)` 或 `None` 表示不限。
     pub fn set_view(&mut self, view: Option<(u16, u16)>) {
-        let view = view.filter(|(w, h)| *w > 0 && *h > 0);
+        let view = view.and_then(crate::scale::valid_view);
         // 变了：画面不动也要按新尺寸编一帧（否则停着的画面一直是旧尺寸）
         if view != self.view {
             self.scale_up = true;
+            let describe = |size| match size {
+                Some((w, h)) => match crate::scale::ViewLimit::from_request((w, h)) {
+                    Some(limit) => format!("传输上限 {:?}", limit.size()),
+                    None => format!("视口 {w}×{h}"),
+                },
+                None => String::from("不限"),
+            };
             self.event(format!(
-                "控制端显示区域 {:?} → {view:?}（像素，None 表示不限）",
-                self.view
+                "控制端 {} → {}",
+                describe(self.view),
+                describe(view)
             ));
         }
         self.view = view;
@@ -3032,6 +3040,10 @@ mod tests {
         tx.set_view(Some((0, 0)));
         assert!(tx.wants_frame(), "原始大小：不限");
         assert_eq!(tx.start_frame(Time(1), 10_000).view, None);
+        tx.set_view(Some((0, 0xf001)));
+        assert!(tx.wants_frame(), "静止时也应用手动上限");
+        assert_eq!(tx.start_frame(Time(2), 10_000).view, Some((0, 0xf001)));
+        assert_eq!(tx.encode_size((3840, 2160)), (1280, 720));
     }
 
     /// 编码尺寸：开始半分辨率时放进控制端窗口；原尺寸时不看窗口。

@@ -325,6 +325,8 @@ impl Caps {
     pub const FILE_BROWSE: Caps = Caps(1 << 21);
     /// 控制端告诉被控端自己显示画面的区域有多大（像素），被控端按这个大小编码（见 [`crate::scale::fit`]）。
     pub const VIEW_SIZE: Caps = Caps(1 << 22);
+    /// 在 View 流使用明确的分辨率上限（见 [`crate::scale::ViewLimit`]）。
+    pub const VIEW_LIMIT: Caps = Caps(1 << 5);
     /// 发送端的网络控制器（见 [`crate::cc`]）：接收端在反馈里发到达报告、能收探测的填充包。
     pub const TRANSPORT_CC: Caps = Caps(1 << 23);
     /// 接收端按组测填充包的包串速率（包里带组号）、随反馈带回：给以后画面静止时的低成本探测用（链路在静止时
@@ -376,6 +378,7 @@ impl Caps {
             | Self::FILE_OPS.0
             | Self::FILE_DIRS.0
             | Self::VIEW_SIZE.0
+            | Self::VIEW_LIMIT.0
             | Self::TRANSPORT_CC.0
             | Self::PROBE_TRAIN.0
             | Self::PROBE_ID.0
@@ -400,6 +403,21 @@ impl Caps {
     #[must_use]
     pub const fn has(self, other: Caps) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    /// 双方同时支持可缩放编码和明确的传输上限。
+    #[must_use]
+    pub const fn supports_view_limit(self) -> bool {
+        self.has(Self::H264.with(Self::VIEW_SIZE).with(Self::VIEW_LIMIT))
+    }
+
+    /// 在收发边界检查协商结果，防止重连老端时复用上一条连接的预设编号。
+    #[must_use]
+    pub fn view_request(self, size: (u16, u16)) -> (u16, u16) {
+        if size.0 == 0 && !self.supports_view_limit() {
+            return (0, 0);
+        }
+        crate::scale::valid_view(size).unwrap_or_default()
     }
 }
 
@@ -909,6 +927,7 @@ mod tests {
             ("HOST_STATS", Caps::HOST_STATS),
             ("FILE_BROWSE", Caps::FILE_BROWSE),
             ("VIEW_SIZE", Caps::VIEW_SIZE),
+            ("VIEW_LIMIT", Caps::VIEW_LIMIT),
             ("TRANSPORT_CC", Caps::TRANSPORT_CC),
             ("PROBE_TRAIN", Caps::PROBE_TRAIN),
             ("PROBE_ID", Caps::PROBE_ID),

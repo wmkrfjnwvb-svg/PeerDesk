@@ -37,6 +37,9 @@ const SILENCE_LOST_US: u64 = 3_000_000;
 
 /// 画面去向。窗口显示实现这个接口。
 pub trait ScreenSink: Send {
+    /// 握手后通知观看窗口能否请求固定传输上限，与文件管理权限无关。
+    fn view_limit_supported(&mut self, _supported: bool) {}
+
     /// 画面有更新。`picture` 是解码器给的格式（NV12 或 RGB）：界面把 NV12 交给显卡转颜色。
     fn present(&mut self, picture: &Picture);
 }
@@ -460,6 +463,7 @@ pub async fn run(
     };
 
     // 画面区域：变了就写给被控端（第一次写时开流）。一开始就发一次当前值。
+    sink.view_limit_supported(caps.supports_view_limit());
     let mut view_rx = opts.view.clone().filter(|_| caps.has(Caps::VIEW_SIZE));
     let mut view_stream: Option<quinn::SendStream> = None;
     let mut view_pending = view_rx.is_some();
@@ -659,7 +663,7 @@ pub async fn run(
                     view_rx = None;
                     continue;
                 };
-                let (w, h) = *rx.borrow();
+                let (w, h) = caps.view_request(*rx.borrow());
                 if view_stream.is_none() {
                     let (mut send, _recv) = link.open_stream().await?;
                     write_kind(&mut send, StreamKind::View).await?;
@@ -670,7 +674,11 @@ pub async fn run(
                     send.write_all(&packed.to_be_bytes())
                         .await
                         .map_err(|e| NetError::Closed(e.to_string()))?;
-                    crate::note!(info, "画面区域 {w}×{h}（0×0 表示不限）");
+                    if let Some(limit) = peerdesk_core::scale::ViewLimit::from_request((w, h)) {
+                        crate::note!(info, "传输分辨率上限 {:?}", limit.size());
+                    } else {
+                        crate::note!(info, "画面区域 {w}×{h}（0×0 表示不限）");
+                    }
                 }
             }
             changed = async {

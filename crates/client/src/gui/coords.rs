@@ -150,6 +150,24 @@ mod tests {
     }
 
     #[test]
+    fn pointer_tracks_the_received_picture_across_stream_limits() {
+        let window = rect(0.0, 0.0, 1200.0, 900.0);
+        for limit in peerdesk_core::scale::ViewLimit::ALL {
+            let size = peerdesk_core::scale::encode_size((2880, 1800), 1000, Some(limit.request()));
+            for original in [true, false] {
+                let picture = fit(window, [size.0, size.1], 2.0, original);
+                assert_eq!(normalize(window.center(), picture), Some((32768, 32768)));
+                assert_eq!(normalize(picture.max, picture), Some((65535, 65535)));
+                assert_eq!(
+                    normalize(window.center_top(), picture),
+                    None,
+                    "黑边不发点击"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn pointer_mapping() {
         let pic = rect(100.0, 50.0, 400.0, 200.0);
         assert_eq!(normalize(pos2(100.0, 50.0), pic), Some((0, 0)));

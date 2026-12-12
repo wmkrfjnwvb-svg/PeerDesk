@@ -308,11 +308,74 @@ pub fn fit(size: (u16, u16), view: Option<(u16, u16)>) -> (u16, u16) {
     (even(nw, size.0), even(nh, size.1))
 }
 
+/// 用户选择的传输上限。复用 View 流的四字节，宽为 0 原本没有有效视口语义。
+/// 只有协商出 VIEW_LIMIT、VIEW_SIZE 和 H.264 才使用。普通视口仍是提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewLimit {
+    code: u16,
+    size: (u16, u16),
+}
+
+impl ViewLimit {
+    /// 线上的编号固定，不能随菜单顺序改变。
+    pub const ALL: [Self; 4] = [
+        Self {
+            code: 0xf001,
+            size: (1280, 720),
+        },
+        Self {
+            code: 0xf002,
+            size: (1920, 1080),
+        },
+        Self {
+            code: 0xf003,
+            size: (2560, 1440),
+        },
+        Self {
+            code: 0xf004,
+            size: (3840, 2160),
+        },
+    ];
+
+    /// 传输边界（像素）。实际编码尺寸可更小。
+    #[must_use]
+    pub const fn size(self) -> (u16, u16) {
+        self.size
+    }
+
+    /// 经 View 传输的编号，宽为零以区别于普通窗口提示。
+    #[must_use]
+    pub const fn request(self) -> (u16, u16) {
+        (0, self.code)
+    }
+
+    /// 普通窗口和未知编号不构成传输上限。
+    #[must_use]
+    pub fn from_request(view: (u16, u16)) -> Option<Self> {
+        if view.0 != 0 {
+            return None;
+        }
+        Self::ALL.into_iter().find(|limit| view == limit.request())
+    }
+}
+
+/// 编码器和采集端用同一套规则解释视口。尺寸缺一边、未知编号仍按不限处理。
+#[must_use]
+pub fn valid_view(view: (u16, u16)) -> Option<(u16, u16)> {
+    ((view.0 > 0 && view.1 > 0) || ViewLimit::from_request(view).is_some()).then_some(view)
+}
+
 /// 编码尺寸。默认按原尺寸（业内主流：按被控端原分辨率传，控制端显卡缩放到窗口，文字最清楚，
 /// 见 `docs/research/K-pipeline.md` P15）；网络不够、按比例缩小时（最后手段）再等比缩到放得进控制端窗口：
 /// 窗口里看不到的像素不必传。
 #[must_use]
 pub fn encode_size(native: (u16, u16), permille: u16, view: Option<(u16, u16)>) -> (u16, u16) {
+    if let Some(limit) = view.and_then(ViewLimit::from_request) {
+        return fit(
+            scaled_size(native.0, native.1, permille),
+            Some(limit.size()),
+        );
+    }
     if permille >= FULL_PERMILLE {
         return native;
     }
@@ -538,6 +601,30 @@ mod tests {
         assert!(p.on_idle(Time(600_000), 10_000_000, false));
         assert_eq!(p.permille(), FULL_PERMILLE);
         assert!(p.down(Time(700_000)));
+    }
+
+    #[test]
+    fn only_explicit_limits_apply_at_full_scale() {
+        let native = (2880, 1800);
+        let request = Some((0, 0xf002));
+        assert_eq!(encode_size(native, 1000, request), (1728, 1080));
+        assert_eq!(encode_size(native, 500, request), (1440, 900));
+        assert_eq!(encode_size((1280, 720), 1000, request), (1280, 720));
+        assert_eq!(encode_size((1440, 2560), 1000, request), (606, 1080));
+        assert_eq!(encode_size(native, 1000, Some((1920, 1080))), native);
+        assert_eq!(encode_size(native, 1000, Some((0, 0xffff))), native);
+        for limit in ViewLimit::ALL {
+            assert_eq!(valid_view(limit.request()), Some(limit.request()));
+            assert_eq!(ViewLimit::from_request(limit.request()), Some(limit));
+            assert_eq!(
+                encode_size((7680, 4320), 1000, Some(limit.request())),
+                limit.size()
+            );
+        }
+        assert_eq!(valid_view((0, 0)), None);
+        assert_eq!(valid_view((0, 0xf005)), None);
+        assert_eq!(valid_view((1280, 0)), None);
+        assert_eq!(valid_view((1280, 720)), Some((1280, 720)));
     }
 
     #[test]

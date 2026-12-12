@@ -441,3 +441,21 @@ fn file_ops_capability_is_negotiated_away_for_old_peers() {
     // 两端都有才开
     assert!(Caps::ALL.common(Caps::FILE_OPS).has(Caps::FILE_OPS));
 }
+
+#[test]
+fn explicit_limits_require_view_and_h264_on_both_ends() {
+    let old = Caps::H264.with(Caps::VIEW_SIZE);
+    let new = old.with(Caps::VIEW_LIMIT);
+    assert_eq!(Caps::VIEW_LIMIT.0, 1 << 5);
+    for caps in [
+        old.common(new),
+        Caps::H264.with(Caps::VIEW_LIMIT),
+        Caps::VIEW_SIZE.with(Caps::VIEW_LIMIT),
+    ] {
+        assert!(!caps.supports_view_limit());
+        assert_eq!(caps.view_request((0, 0xf001)), (0, 0));
+        assert_eq!(caps.view_request((1280, 720)), (1280, 720));
+    }
+    assert_eq!(new.view_request((0, 0xf001)), (0, 0xf001));
+    assert_eq!(new.view_request((0, 0xffff)), (0, 0));
+}
