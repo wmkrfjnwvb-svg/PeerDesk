@@ -15,6 +15,9 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(not(test))]
+pub(crate) mod scroll;
+
 use std::collections::HashSet;
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -610,69 +613,73 @@ impl DxgiGrabber {
 
     /// 用 GDI 读整个显示器（DXGI 还没有呈现过画面时）。
     fn read_gdi(&self, spare: Option<Screen>) -> Result<Screen, PlatformError> {
-        let r = self.rect;
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let (width, height) = (
-            usize::try_from(w).unwrap_or(0),
-            usize::try_from(h).unwrap_or(0),
-        );
-        screen_size(width, height)?;
-        let mut buf = vec![0u8; width * height * BYTES_PER_PIXEL];
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(0),
-                biWidth: w,
-                // 负数表示自上而下的行序，与 Screen 一致
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        // SAFETY: 标准的 GDI 截屏流程：屏幕 DC → 兼容位图 → BitBlt → GetDIBits，
-        // 每个创建出来的对象都在本块末尾释放；`buf` 的大小正好是 宽 × 高 × 4 字节。
-        let lines = unsafe {
-            let screen = GetDC(None);
-            let mem = CreateCompatibleDC(Some(screen));
-            let bitmap = CreateCompatibleBitmap(screen, w, h);
-            let old = SelectObject(mem, bitmap.into());
-            let blit = BitBlt(
-                mem,
-                0,
-                0,
-                w,
-                h,
-                Some(screen),
-                r.left,
-                r.top,
-                SRCCOPY | CAPTUREBLT,
-            );
-            let lines = if blit.is_ok() {
-                GetDIBits(
-                    mem,
-                    bitmap,
-                    0,
-                    u32::try_from(h).unwrap_or(0),
-                    Some(buf.as_mut_ptr().cast()),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                )
-            } else {
-                0
-            };
-            SelectObject(mem, old);
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
-            lines
-        };
-        if lines != h {
-            return Err(E::Os("GDI 读取屏幕失败".into()));
-        }
-        bgra_to_screen(spare, width, height, &buf, width * BYTES_PER_PIXEL)
+        capture_gdi(self.rect, spare)
     }
+}
+
+// 单步操作每次同步读取可见画面，不能从上一帧或无人值守的采集线程取。
+fn capture_gdi(r: RECT, spare: Option<Screen>) -> Result<Screen, PlatformError> {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let (width, height) = (
+        usize::try_from(w).unwrap_or(0),
+        usize::try_from(h).unwrap_or(0),
+    );
+    screen_size(width, height)?;
+    let mut buf = vec![0u8; width * height * BYTES_PER_PIXEL];
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(0),
+            biWidth: w,
+            // 负数表示自上而下的行序，与 Screen 一致
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: 标准的 GDI 截屏流程：屏幕 DC → 兼容位图 → BitBlt → GetDIBits，
+    // 每个创建出来的对象都在本块末尾释放；`buf` 的大小正好是 宽 × 高 × 4 字节。
+    let lines = unsafe {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bitmap.into());
+        let blit = BitBlt(
+            mem,
+            0,
+            0,
+            w,
+            h,
+            Some(screen),
+            r.left,
+            r.top,
+            SRCCOPY | CAPTUREBLT,
+        );
+        let lines = if blit.is_ok() {
+            GetDIBits(
+                mem,
+                bitmap,
+                0,
+                u32::try_from(h).unwrap_or(0),
+                Some(buf.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+        SelectObject(mem, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        lines
+    };
+    if lines != h {
+        return Err(E::Os("GDI 读取屏幕失败".into()));
+    }
+    bgra_to_screen(spare, width, height, &buf, width * BYTES_PER_PIXEL)
 }
 
 impl Grabber for DxgiGrabber {
