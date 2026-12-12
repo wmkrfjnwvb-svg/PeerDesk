@@ -988,9 +988,29 @@ impl MediaSender {
     /// 下界可信时，允许它反证旧关键帧的完成速率。只授予当前关键帧，不重置测量年龄。
     fn on_frame_bound(&mut self, now: Time, bound_bps: u64) {
         let sent_at = self.rate.frame_rate_sample().map_or(now, |s| s.sent_at);
-        self.scale
-            .confirm_link(bound_bps, sent_at.plus(self.cfg.policy.rate_stale_after_us));
+        // ACK 偏慢可以被新下界反证。逐包实测出的瓶颈则需要一整幅图的服务量，
+        // 不能让某一小段突发速度证明原尺寸大帧也会及时到达。
+        let limited = self
+            .rate
+            .last_limited_frame()
+            .filter(|&id| id >= self.last_key);
+        if limited.is_none_or(|id| self.has_full_key_service(now, id)) {
+            self.scale
+                .confirm_link(bound_bps, sent_at.plus(self.cfg.policy.rate_stale_after_us));
+        }
         self.probe_on_bound(now, bound_bps);
+    }
+
+    fn has_full_key_service(&self, now: Time, limited: u32) -> bool {
+        let receipt = self
+            .rate
+            .closed_service(now, self.cfg.policy.rate_stale_after_us);
+        receipt.is_some_and(|s| {
+            matches!(s.source, crate::estimator::ServiceSource::Frame(id) if id > limited)
+                && self
+                    .scale
+                    .covers_full_key(s.arrived_bytes, s.available_at.since(s.first_send))
+        })
     }
 
     /// 探测允许使用同批收发的计划节奏。升回原尺寸则只采信该关键帧之后的新独立测量，
@@ -3590,6 +3610,28 @@ mod tests {
             500,
             "Observed标签不等于硬下界，平滑后的高预算不能淹没raw窄带观测"
         );
+    }
+
+    /// 微软 00098。首幅分片确实被瓶颈拉长，后续变化帧的短包串不能单独抹掉这个测量。
+    #[test]
+    fn a_short_lower_bound_cannot_dismiss_a_measured_key_bottleneck() {
+        let mut cc =
+            crate::framecc::FrameCc::new(Profile::WIRELESS, 1_000_000, 100_000, 30_000_000);
+        let sample = ownership_reported_frame(&mut cc, 1, 5, (0, 5_000), (30_000, 40_000), 220_000);
+        assert_eq!(sample.verdict, crate::record::MeasureVerdict::Capacity);
+        assert_eq!(sample.sample_bps, 240_000);
+        let mut sender = MediaSender::detached(cfg(), Codec::H264);
+        sender.last_key = 1;
+        sender.rate = Box::new(cc);
+        sender.scale.on_change(Time(0));
+        sender
+            .scale
+            .on_keyframe(500, 6_421, (640, 360), Some(1_750_000));
+        sender.scale.on_key_delivered(248_000, 50_000);
+        sender.on_frame_bound(Time(1_546_000), 1_119_000);
+        assert_eq!(sender.scale.decide(Time(1_546_000), 760_000, false), 500);
+        // 持续静止仍按原策略补清晰。
+        assert!(sender.scale.on_idle(Time(3_100_000), 760_000, false));
     }
 
     #[test]
