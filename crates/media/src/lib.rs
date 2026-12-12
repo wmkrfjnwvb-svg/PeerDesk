@@ -52,6 +52,8 @@ mod va_libs;
 mod vaapi;
 #[cfg(target_os = "linux")]
 mod vadl;
+#[cfg(feature = "soft")]
+pub mod verified_idr;
 use backend::{EncoderBackend, Finished, FrameAsk, FrameInput, Rates, Submitted};
 use peerdesk_core::error::Error;
 #[cfg(feature = "soft")]

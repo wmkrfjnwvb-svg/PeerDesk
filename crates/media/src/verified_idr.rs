@@ -1,0 +1,250 @@
+//! 本机发送首帧前可选的一次性核验。只用于同次采集的原尺寸 RGB 和本机软件编码器
+//! 刚输出的单片 IDR。此模块不接收远端码流，不缓存原图，不改变默认编码和发送路径。
+
+use peerdesk_core::screen::Screen;
+use peerdesk_core::video::{Codec, FrameHeader, VideoDecoder};
+use peerdesk_core::Error;
+
+use crate::H264Decoder;
+
+/// 与仿真首帧清晰门槛一致（示例用独立回解交叉检查）。
+pub const SHARP_DB: f64 = 38.0;
+const MAX_PACKET: usize = 8 * 1024 * 1024;
+const MAX_PIXELS: u32 = 3840 * 2160;
+
+/// 单张原尺寸 RGB 亮度对照的结果。不能证明采集时间、链路交付或真实显示。
+#[derive(Debug, Clone, Copy)]
+#[must_use]
+pub struct Verification(f64);
+
+impl Verification {
+    /// 未舍入的亮度峰值信噪比，单位 dB。
+    #[must_use]
+    pub const fn luma_psnr(self) -> f64 {
+        self.0
+    }
+
+    /// 必须用未舍入结果比较门槛，非有限值不通过。
+    #[must_use]
+    pub fn is_sharp(self) -> bool {
+        self.0.is_finite() && self.0 >= SHARP_DB
+    }
+}
+
+/// 对照**同一次采集、缩放之前**的完整 RGB 和含 [`FrameHeader`] 的待发送载荷。
+/// 调用方负责配对；没有原图时不要用缩小后的帧、NV12 或稍后重采的图代替。
+///
+/// # Errors
+/// 非本机支持的单片 IDR、缩放、超限或解码失败均返回错误。成功只表示完成了测量，
+/// 是否达到 38 dB 还要看 [`Verification::is_sharp`]。
+pub fn verify_first_idr(source: &Screen, payload: &[u8]) -> Result<Verification, Error> {
+    let size = (source.width(), source.height());
+    let count = u32::from(size.0) * u32::from(size.1);
+    if !(1..=MAX_PIXELS).contains(&count) || size.0.max(size.1) > 4096 || payload.len() > MAX_PACKET
+    {
+        return Err(Error::Inconsistent("首帧核验超出资源限制"));
+    }
+    let (header, data) = FrameHeader::parse(payload)?;
+    if header.codec != Codec::H264
+        || !header.key
+        || (header.width, header.height) != size
+        || !one_idr(data, size)
+    {
+        return Err(Error::Inconsistent("首帧不是支持的原尺寸单片 H.264 IDR"));
+    }
+    let mut decoder = H264Decoder::new()?;
+    let image = decoder
+        .decode(&header, data)?
+        .ok_or(Error::Inconsistent("首帧没有解码输出"))?;
+    if (image.width(), image.height()) != size || image.pixels().len() != source.pixels().len() {
+        return Err(Error::Inconsistent("首帧与原图尺寸不符"));
+    }
+    // 与 peerdesk_e2e::luma_psnr 保持相同的逐像素运算和求和顺序，不能改用编码器内部 Y 平面。
+    let luma = |p: u32| {
+        0.299 * f64::from((p >> 16) & 255)
+            + 0.587 * f64::from((p >> 8) & 255)
+            + 0.114 * f64::from(p & 255)
+    };
+    let sse: f64 = image
+        .pixels()
+        .iter()
+        .zip(source.pixels())
+        .map(|(&x, &y)| (luma(x) - luma(y)).powi(2))
+        .sum();
+    let mse = sse / f64::from(count);
+    Ok(Verification(if mse <= 1e-9 {
+        99.0
+    } else {
+        10.0 * (255.0 * 255.0 / mse).log10()
+    }))
+}
+
+fn one_idr(data: &[u8], size: (u16, u16)) -> bool {
+    if !data.starts_with(&[0, 0, 1]) && !data.starts_with(&[0, 0, 0, 1]) {
+        return false;
+    }
+    // 流式取前三个 NAL。遇到额外分隔符立即拒绝，不按输入中起始码的数量分配数组。
+    let mut units = openh264::nal_units(data).filter_map(|n| n.strip_prefix(&[0, 0, 1]));
+    let (Some(sps), Some(pps), Some(idr), None) =
+        (units.next(), units.next(), units.next(), units.next())
+    else {
+        return false;
+    };
+    // 本机 OpenH264 输出 SPS、PPS 和从宏块 0 开始的一片 IDR。
+    matches!(sps, [0x67, 66 | 77, ..])
+        && sps.len() <= 256
+        && matches!(pps, [0x68, _, _, ..])
+        && pps.len() <= 256
+        && matches!(idr, [0x65, first, _, ..] if first & 0x80 != 0)
+        && native_sps(sps, size) == Some(true)
+}
+
+// 仅解析本机 Baseline / Main 使用的短无符号指数哥伦布码。
+fn ue(bits: &mut impl Iterator<Item = u8>) -> Option<u32> {
+    let zeros = (0..=16).find(|_| bits.next() == Some(1))?;
+    let mut value = 1;
+    for _ in 0..zeros {
+        value = value * 2 + u32::from(bits.next()?);
+    }
+    Some(value - 1)
+}
+
+// 通用解码器会按帧头截取左上角。调用前还须核对 SPS 确定实际分配及可见区域，
+// 只允许偶数对齐时复制末列、末行；不允许拿较大码流重新包装或靠裁切隐藏缩放。
+fn native_sps(sps: &[u8], (width, height): (u16, u16)) -> Option<bool> {
+    let mut zeros = 0;
+    let mut bits = sps
+        .get(4..)?
+        .iter()
+        .copied()
+        .filter(|&b| {
+            let escaped = zeros >= 2 && b == 3;
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            !escaped
+        })
+        .flat_map(|b| (0..8).rev().map(move |n| (b >> n) & 1));
+    if ue(&mut bits)? > 31 || ue(&mut bits)? > 12 {
+        return None;
+    }
+    match ue(&mut bits)? {
+        0 if ue(&mut bits)? <= 12 => {}
+        2 => {}
+        _ => return None,
+    }
+    // 最大参考帧数，限制回解时需要保留的帧。
+    if ue(&mut bits)? > 4 {
+        return None;
+    }
+    bits.next()?; // gaps_in_frame_num_value_allowed_flag
+    let w = (ue(&mut bits)? + 1) * 16;
+    let h = (ue(&mut bits)? + 1) * 16;
+    let (width, height) = (u32::from(width), u32::from(height));
+    if bits.next()? != 1 || w != width.next_multiple_of(16) || h != height.next_multiple_of(16) {
+        return None;
+    }
+    bits.next()?; // direct_8x8_inference_flag
+    let (right, bottom) = if bits.next()? == 1 {
+        if ue(&mut bits)? != 0 {
+            return None;
+        }
+        let right = ue(&mut bits)?;
+        if ue(&mut bits)? != 0 {
+            return None;
+        }
+        (right, ue(&mut bits)?)
+    } else {
+        (0, 0)
+    };
+    Some(w == width.next_multiple_of(2) + right * 2 && h == height.next_multiple_of(2) + bottom * 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::H264Encoder;
+    use peerdesk_core::video::VideoEncoder;
+
+    #[test]
+    fn verified_idr_cutoff_is_not_rounded() {
+        assert!(!Verification(37.999999999).is_sharp());
+        assert!(Verification(38.0).is_sharp());
+        assert!(!Verification(f64::NAN).is_sharp());
+        assert!(!Verification(f64::INFINITY).is_sharp());
+    }
+
+    fn encode(source: &Screen) -> Vec<u8> {
+        H264Encoder::new(30)
+            .encode(1, source, true, 1_000_000)
+            .unwrap()
+            .unwrap()
+            .payload
+    }
+
+    #[test]
+    fn verified_idr_requires_a_single_native_idr_and_the_original_rgb() {
+        let image = Screen::new(64, 64, 0);
+        let packet = encode(&image);
+        assert!(verify_first_idr(&image, &packet).unwrap().is_sharp());
+        assert!(!verify_first_idr(&Screen::new(64, 64, 0xffffff), &packet)
+            .unwrap()
+            .is_sharp());
+        assert!(verify_first_idr(&Screen::new(128, 128, 0), &packet).is_err());
+        let (mut header, nals) = FrameHeader::parse(&packet).unwrap();
+        for bytes in [
+            vec![],
+            header.frame(&[]),
+            header.frame(&[0, 0, 1, 0x65, 0x88]),
+            header.frame(&nals[..nals.len() / 2]),
+            header.frame(&[nals, nals].concat()),
+            header.frame(&[nals, &[0, 0, 1, 0x61, 0x88]].concat()),
+        ] {
+            assert!(verify_first_idr(&image, &bytes).is_err());
+        }
+        header.codec = Codec::Tile;
+        assert!(verify_first_idr(&image, &header.frame(nals)).is_err());
+        header.codec = Codec::H264;
+        header.key = false;
+        assert!(verify_first_idr(&image, &header.frame(nals)).is_err());
+        header.key = true;
+        header.width = 62;
+        assert!(verify_first_idr(&Screen::new(62, 64, 0), &header.frame(nals)).is_err());
+        header.width = 32;
+        assert!(verify_first_idr(&Screen::new(32, 64, 0), &header.frame(nals)).is_err());
+    }
+
+    #[test]
+    fn verified_idr_rejects_resource_and_sps_anomalies_before_decoding() {
+        let err = Error::Inconsistent("首帧核验超出资源限制");
+        assert_eq!(
+            verify_first_idr(&Screen::new(4097, 1, 0), &[]).unwrap_err(),
+            err
+        );
+        assert_eq!(
+            verify_first_idr(&Screen::new(0, 1, 0), &[]).unwrap_err(),
+            err
+        );
+        assert_eq!(
+            verify_first_idr(&Screen::new(1, 1, 0), &vec![0; MAX_PACKET + 1]).unwrap_err(),
+            err
+        );
+        assert!(native_sps(&[0x67, 66, 0, 52, 0, 0, 3, 0], (16, 16)).is_none());
+        assert!(native_sps(&[0x67, 66, 0, 52, 0xff], (16, 16)).is_none());
+        assert!(!one_idr(
+            &[0, 0, 1, 0x67, 66, 0, 0, 1, 0x68, 1, 1, 0, 0, 1, 0x65, 0x80, 2],
+            (16, 16)
+        ));
+    }
+
+    #[test]
+    fn verified_idr_counts_the_last_visible_row_and_column() {
+        let mut source = Screen::new(63, 61, 0);
+        let packet = encode(&source);
+        assert!(verify_first_idr(&source, &packet).unwrap().is_sharp());
+        source.fill(62, 0, 1, 61, 0xffffff);
+        let column = verify_first_idr(&source, &packet).unwrap();
+        assert!(!column.is_sharp());
+        source.fill(0, 60, 63, 1, 0xffffff);
+        let both = verify_first_idr(&source, &packet).unwrap();
+        assert!(both.luma_psnr() < column.luma_psnr());
+    }
+}
