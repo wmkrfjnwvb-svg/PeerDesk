@@ -212,7 +212,11 @@ impl Retry {
 
 /// 非正常退出可能留下上线状态。代理已写出的具体失败原因要保留。
 fn mark_offline(base: &Path, reason: &str) {
-    if read_status(base).is_some_and(|s| s.running) {
+    persist_offline(base, reason, read_status(base));
+}
+
+fn persist_offline(base: &Path, reason: &str, observed: Option<Status>) {
+    if observed.is_some_and(|s| s.running) {
         if let Err(e) = write_status(base, &Status::failed(reason)) {
             log::warn!("无人值守：更新离线状态失败：{e}");
         }
@@ -428,6 +432,16 @@ fn apply(status: &mut Status, event: HostEvent) -> Result<(), String> {
     Ok(())
 }
 
+fn agent_server(agent: &Path) -> peerdesk_net::rendezvous::Server {
+    // 没填自己的服务器时用官方服务器；填错了也退回官方服务器（代理没有界面可以报错），并写进日志
+    ServerSettings::load(agent)
+        .server(&crate::gui::i18n::ZH)
+        .unwrap_or_else(|e| {
+            log::warn!("无人值守：服务器设置有误（{e}），改用官方服务器");
+            peerdesk_net::rendezvous::OFFICIAL_SERVER
+        })
+}
+
 /// 代理：用 `agent` 目录里的身份、服务器设置和密码当被控端，状态写到 `base`。
 /// 直到 `stop` 置位或被控停止。返回停止的原因。
 pub fn run_agent(base: &Path, agent: &Path, port: u16, stop: &AtomicBool) -> Result<(), String> {
@@ -437,13 +451,7 @@ pub fn run_agent(base: &Path, agent: &Path, port: u16, stop: &AtomicBool) -> Res
         }
     };
     let password = load_password(agent).inspect_err(|e| report(&Status::failed(e)))?;
-    // 没填自己的服务器时用官方服务器；填错了也退回官方服务器（代理没有界面可以报错），并写进日志
-    let server = ServerSettings::load(agent)
-        .server(&crate::gui::i18n::ZH)
-        .unwrap_or_else(|e| {
-            log::warn!("无人值守：服务器设置有误（{e}），改用官方服务器");
-            peerdesk_net::rendezvous::OFFICIAL_SERVER
-        });
+    let server = agent_server(agent);
     let config = HostConfig {
         port,
         data_dir: agent.to_path_buf(),
