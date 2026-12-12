@@ -4,7 +4,7 @@
 
 ## 参考与范围
 
-[Microsoft MMSys 2024 Azure 仿真数据](../../crates/e2e/traces/mmsys24/README.md)由 Microsoft 提供，Khairy 等，arXiv:2403.06324，按 CC BY 4.0 使用。只分析开发集的 75 个量化摘录，名义 60 ms 步长、窗口起点和来源许可见[网络仿真记录](00-network.md)。沿用同一通话的容量与丢包，不引入混合或合成链路。RTT 180 ms、抖动及软件编码耗时为合成条件。
+[Microsoft MMSys 2024 Azure 仿真数据](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/a5a904c/crates/e2e/traces/mmsys24/README.md)由 Microsoft 提供，Khairy 等，arXiv:2403.06324，按 CC BY 4.0 使用。只分析开发集的 75 个量化摘录，名义 60 ms 步长、窗口起点和来源许可见[网络仿真记录](00-network.md)。沿用同一通话的容量与丢包，不引入混合或合成链路。RTT 180 ms、抖动及软件编码耗时为合成条件。
 
 固定一个 1440×900 合成办公桌面，种子 1、30 fps、静止 300 帧。实测 IDR 大小来自[原始单帧测量](02-first-frame.md)和[熵编码实验](02-h264-entropy.md)。以下字节仅为完整 H.264 首个 IDR 的码流，不含 PeerDesk 帧头、传输封装、纠错、重试或后续画面。不可推广到其他分辨率、内容、编码器或不同首图策略。程序检查实验标签，但 CSV 没有内嵌码流，改变预设后必须重新核对实际 IDR 成本。
 
@@ -50,7 +50,7 @@ cabac24 按目录中的整段中位容量档分层。每场预算仍逐段积分
 
 ## 复验与工作记录
 
-用现有 `peerdesk_core::kv::content_hash` 独立读取 75 个原世界，逐一和结果中的 BLAKE3 前 16 位十六进制值对齐。[固定索引](../../crates/e2e/bench/mmsys-startup/worlds.csv)另存逐文件 SHA-256 供离线复核。工具按 `cases.csv`、`links.csv` 和原始参数重建预期文本，核对清单、磁盘字节、索引和测量身份。未修改旧基线或比较器。先用空实现复现积分和缺帧核算失败，后通过 3 组测试，含微秒边界、部分字节累计、门槛精度、缺行、混臂、错哈希及改写世界。没有执行大型构建。
+用现有 `peerdesk_core::kv::content_hash` 独立读取 75 个原世界，逐一和结果中的 BLAKE3 前 16 位十六进制值对齐。[固定索引](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/a5a904c/crates/e2e/bench/mmsys-startup/worlds.csv)另存逐文件 SHA-256 供离线复核。工具按 `cases.csv`、`links.csv` 和原始参数重建预期文本，核对清单、磁盘字节、索引和测量身份。未修改旧基线或比较器。先用空实现复现积分和缺帧核算失败，后通过 3 组测试，含微秒边界、部分字节累计、门槛精度、缺行、混臂、错哈希及改写世界。没有执行大型构建。
 
 ```sh
 python3 -I scripts/test_mmsys_startup_budget.py
