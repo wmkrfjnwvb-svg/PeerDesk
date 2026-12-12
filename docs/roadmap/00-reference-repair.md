@@ -1,6 +1,6 @@
 # 00　单片 H.264 参考帧的校验发送时机
 
-默认关闭。实验开关为 `peerdesk-core/reference-repair`。对照来自 [91bf80d 的逐包回放](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/91bf80d50dbda23fa42bb6c2a67f770af177e29c/scripts/frame_waits.py)，Microsoft ms-02560 种子 6，世界 `00f9a3aeb2f4423d`，布局 1，软件 H.264，指纹 `2b029efb55c6b8ce`。以下微秒均相对同一次会话起点。
+**三场回放有 28 项退步，拒绝启用。** 实验开关为 `peerdesk-core/reference-repair`，默认关闭。对照来自 [91bf80d 的逐包回放](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/91bf80d50dbda23fa42bb6c2a67f770af177e29c/scripts/frame_waits.py)，Microsoft ms-02560 种子 6，世界 `00f9a3aeb2f4423d`，布局 1，软件 H.264，指纹 `2b029efb55c6b8ce`。以下微秒均相对同一次会话起点。
 
 ## 研究记录
 
@@ -36,8 +36,9 @@ cargo run --locked --release -p peerdesk-e2e --example trace -- "$world" target/
 cargo run --locked --release -p peerdesk-e2e --features peerdesk-core/reference-repair --example trace -- "$world" target/after
 python3 -IB scripts/frame_waits.py target/before --top 4
 python3 -IB scripts/frame_waits.py target/after --top 4
-cargo run --locked --release -p peerdesk-e2e --example batch -- --jobs 1 --out target/before.csv "$world"
-cargo run --locked --release -p peerdesk-e2e --features peerdesk-core/reference-repair --example batch -- --jobs 1 --out target/after.csv "$world"
+set -- "$world" crates/e2e/bench/ms144/worlds/513f2901ec789db8.world crates/e2e/bench/ms144/worlds/c8699f6bd667384b.world
+cargo run --locked --release -p peerdesk-e2e --example batch -- --jobs 1 --out target/before.csv "$@"
+cargo run --locked --release -p peerdesk-e2e --features peerdesk-core/reference-repair --example batch -- --jobs 1 --out target/after.csv "$@"
 python3 -IB scripts/paired-compare.py --strict target/before.csv target/after.csv
 ```
 
@@ -45,4 +46,35 @@ python3 -IB scripts/paired-compare.py --strict target/before.csv target/after.cs
 
 - 用 Python 按帧、分片及触发序号复核基础五份输出，又用 `frame_waits.py` 检查两个最长等待。定向测试 `b5270ef` 在单个发送批次全部丢失时失败，首次取出 2 包，期望为 1。
 - 加入节奏器等待及对照，验证校验独立恢复出的解码任务、后续帧和重传的优先级、撤销、多片帧、关键帧及令牌限制。测试使用模拟编码载荷，画质需看真实软件 H.264 回放。修改文件通过 `rustfmt --check` 及 `git diff --check`。
-- 在独立验证工作树对 `b32dd4b` 启用开关运行整个核心库单元测试，607 项通过，含新增 4 项，无跳过或失败。尚未据此接受任何端到端指标。
+- 在独立验证工作树对 `b32dd4b` 启用开关运行整个核心库单元测试，607 项通过，含新增 4 项，无跳过或失败。实际画面由下列独立回放核对。
+
+## 软件 H.264 结果
+
+以同一世界配对。时间为 ms，发送量为 B。对比两侧 3 条记录，严格脚本按 11、5、12 项退化拒绝通过。没有继续放大到 144 场，未改冻结基线、门槛或默认设置。
+
+|场景 / 种子|冻结|最长等待|发送量|重传|画面延迟 P95|最低阶段 PSNR P10（dB）|
+|---|---:|---:|---:|---:|---:|---:|
+|ms-02560 / 6|2 → 1|327.0 → 207.5|6484851 → 6685861|417 → 487|94.1 → 93.9|21.03 → 21.03|
+|ms-02683 / 4|16 → 14|906.2 → 371.9|802111 → 808144|226 → 208|207.5 → 215.2|14.85 → 14.71|
+|ms-05729 / 11|6 → 7|575.8 → 287.2|1930788 → 1868621|395 → 424|149.7 → 135.2|17.20 → 17.04|
+
+ms-02560 的探测量均为 60000 B。按 packets.csv 中的实际重传包长求和，467176 → 542482 B，增加 75306 B。其余非探测包共增加 125704 B。拖动阶段最长等待 33 → 137 ms，切窗 98 → 177 ms。逐阶段恢复时间 `sharp_ms[8]` 从 36 变成 73，`sharp_ms[11]` 从 6 变成 18。ms-02683 的 stalls 从 4 增至 6，ms-05729 的模糊时间从 18138 增至 18336 ms。
+
+### 两次变化如何交付
+
+候选 ms-02560 的 trace 和 batch 指纹均为 `b7cb948bc1978003`。逐行比较首个改变的包是帧 27 的校验 495，发送由 1366653 延至 1386653，抵达由 1395545 延至 1414771。原片 494 两边都于 1392654 抵达，先触发显示。校验跨过 1400000 的反馈时刻，1426 ms 的反馈样本中接收速率从 15140 变为 7540 B/s，随后多出一份 1446 ms 的反馈。帧 28 的原片 496 在同一时刻发出，到达时间已不同，1493259 → 1493201。到旧冻结位置，发包与抽样已经分叉。
+
+- 2366643 的变化仍为帧 37，原包 514 在 2394355 触发显示，校验 515 到达时已是 2412090。
+- 9966567 的变化变成帧 185，原包 1150 在 9993805 触发显示，校验 1151 在 10014359 到达。候选的帧 184 在 9933234 采集，原包 1148 没有到达记录，靠校验 1149 于 9979287 交付。若按相同帧号匹配会把前一次变化误当作修复。
+
+### 两包均未到达的变化
+
+候选共有 68 对单原片和校验。66 对相隔 20000 µs，帧 137、177 的校验因队首重传先行，分别在 1111、7841 µs 时就发出。54 对均到，4 对只有数据到，7 对只有校验到，3 对都未观测到达。后 3 对都确实隔开了 20000 µs。
+
+|变化帧|数据及校验序号|数据发出|校验发出|重传序号|重传到达并触发显示|显示帧|等待 µs|
+|---|---|---:|---:|---:|---:|---:|---:|
+|48|536、537|3466632|3486632|540|3674144|49|207512|
+|134|1029、1030|8266584|8286584|1036|8394918|137|128334|
+|174|1127、1128|9599904|9619904|1134|9736495|177|136591|
+
+这次试验说明时间分离能让定向用例中的校验躲过一次整批丢失。实际两处原始变化都由原包直接交付，无法归因于校验修复。固定概率逐包抽样下，错开发送本身没有消除两包双失。继续调整间隔以寻找恰好通过的随机序列缺少依据。后续若检验突发丢失，需要另有带时间相关性证据的对照，同时保留现有世界逐项检查。
