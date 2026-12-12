@@ -176,4 +176,77 @@ mod tests {
             assert_eq!(click(s, egui::pos2(240., 35.)), Appearance::Dark);
         }
     }
+
+    /// 用键盘从尚无焦点的设置页进入控件，核对绘图命令中的实际边框和激活时机。
+    fn keyboard_choice(
+        kind: StrokeKind,
+        width: f32,
+        mut draw: impl FnMut(&mut Ui, &Palette) -> bool,
+    ) {
+        use super::super::device_tests::press;
+        use egui::{Key, Shape};
+        let ctx = egui::Context::default();
+        let _ = theme::install(&ctx);
+        ctx.set_theme(egui::Theme::Dark);
+        let p = Palette::DARK;
+        let mut frame = |events| {
+            let mut activated = false;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    activated |= draw(ui, &p);
+                });
+            });
+            (output, activated)
+        };
+        assert!(!frame(vec![]).1);
+        assert!(!frame(vec![press(Key::Tab)]).1);
+        let (focused, changed) = frame(vec![]);
+        assert!(!changed);
+        let id = ctx.memory(|m| m.focused()).unwrap();
+        let rect = ctx.read_response(id).unwrap().rect;
+        let ring = match kind {
+            StrokeKind::Outside => rect.expand(space::S2),
+            _ => rect,
+        };
+        let painted = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|entry| {
+                matches!(&entry.shape, Shape::Rect(shape)
+                if shape.stroke == Stroke::new(width, p.ring)
+                && shape.stroke_kind == kind && shape.rect == ring)
+            })
+        };
+        assert!(painted(&focused));
+        assert!(frame(vec![press(Key::Space)]).1);
+        let (blurred, changed) = frame(vec![press(Key::Escape)]);
+        assert!(!changed && !painted(&blurred));
+    }
+
+    #[test]
+    fn settings_draw_a_focus_ring_and_only_change_on_keyboard_activation() {
+        keyboard_choice(StrokeKind::Inside, size::LINE_STRONG, |ui, p| {
+            theme::settings_item(ui, p, icon::DESKTOP, "This PC", false).clicked()
+        });
+        let mut checked = false;
+        keyboard_choice(StrokeKind::Outside, size::LINE_STRONG, |ui, p| {
+            theme::checkbox(ui, p, &mut checked, "Remember", true).changed()
+        });
+        assert!(checked);
+        let mut mode = false;
+        keyboard_choice(StrokeKind::Inside, size::LINE_STRONG, |ui, p| {
+            theme::segmented(ui, p, &mut mode, &[(true, "On"), (false, "Off")])
+        });
+        assert!(mode);
+        let mut current = Appearance::Dark;
+        keyboard_choice(StrokeKind::Outside, size::LINE, |ui, p| {
+            let next = picker(ui, p, &EN, current);
+            let changed = next != current;
+            current = next;
+            changed
+        });
+        assert_eq!(current, Appearance::System);
+    }
 }
