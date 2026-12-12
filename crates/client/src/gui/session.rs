@@ -39,7 +39,9 @@ use super::host_slots::{Arrive, Gone, Slot, Slots};
 use super::relay::{AskSlot, Asked};
 use super::settings::RelayPolicy;
 use crate::local::{check_local_in, local_input, local_screen_in, Tap};
-use crate::remote::{join_cluster, runtime, session, stay_registered};
+use crate::remote::{
+    join_cluster, registration_error_is_transient, runtime, session, stay_registered_with,
+};
 
 /// 请求界面重绘。
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
@@ -441,7 +443,7 @@ async fn host_main(
                 peerdesk_net::note!(info, "网络体检 {item}：{value}");
             }
             ev.send(HostEvent::Network(report));
-            match register_with(node, &server, extra.clone()).await {
+            let (initial, retry) = match register_with(node, &server, extra.clone()).await {
                 Ok(registration) => {
                     peerdesk_net::note!(
                         info,
@@ -454,23 +456,33 @@ async fn host_main(
                         observed: registration.observed,
                         code: registration.code,
                     });
-                    tokio::spawn(stay_registered(
-                        Arc::clone(node),
-                        server,
-                        Some(registration),
-                        extra.clone(),
-                    ));
-                    tokio::spawn(join_cluster(
-                        Arc::clone(node),
-                        server,
-                        extra,
-                        config.data_dir.clone(),
-                    ));
+                    (Some(registration), true)
                 }
                 Err(e) => {
                     peerdesk_net::note!(warn, "在服务器 {} 登记失败：{e}", server.addr);
+                    let retry = registration_error_is_transient(&e);
                     ev.send(HostEvent::RegisterFailed(e));
+                    (None, retry)
                 }
+            };
+            if retry {
+                let registered = ev.clone();
+                tokio::spawn(stay_registered_with(
+                    Arc::clone(node),
+                    server,
+                    initial,
+                    extra.clone(),
+                    move |observed, code| {
+                        registered.send(HostEvent::Registered { observed, code });
+                    },
+                ));
+                // 主节点暂时不可达时，也可以通过已经缓存的集群节点上线。
+                tokio::spawn(join_cluster(
+                    Arc::clone(node),
+                    server,
+                    extra,
+                    config.data_dir.clone(),
+                ));
             }
         }
     }

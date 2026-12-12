@@ -544,6 +544,71 @@ fn connect_through_a_signaling_server() {
     }
 }
 
+#[test]
+fn host_retries_an_initial_server_registration_after_the_server_returns() {
+    let host_dir = temp_dir("retry-initial-registration");
+    let policy = Policy::recommended();
+    let server_identity = Identity::generate().unwrap();
+    let reserved = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let server_addr = reserved.local_addr().unwrap();
+    drop(reserved);
+    let server = Server {
+        addr: server_addr,
+        pin: Some(server_identity.fingerprint()),
+    };
+
+    let (h, _, mut events) = host(&host_dir, "secret-pw", Some(server));
+    wait_for(
+        || h.poll(),
+        &mut events,
+        |event| matches!(event, HostEvent::RegisterFailed(_)),
+    );
+
+    // 首次失败之后再启动服务器；同一台仍在运行的客户端应再次登记成功。
+    let server_rt = runtime().unwrap();
+    let (server_node, signal) = server_rt.block_on(async {
+        let node = Arc::new(Node::bind(server_addr, &server_identity, &policy).unwrap());
+        let signal = SignalService::start(Arc::clone(&node), None);
+        (node, signal)
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while signal.online() == 0 {
+        assert!(Instant::now() < deadline, "首次失败后没有重新登记");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(signal.online(), 1);
+    assert!(matches!(
+        wait_for(
+            || h.poll(),
+            &mut events,
+            |event| matches!(event, HostEvent::Registered { .. }),
+        ),
+        HostEvent::Registered { .. }
+    ));
+
+    drop(signal);
+    server_node.close();
+    let _ = server_rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), server_node.wait_idle()).await
+    });
+    drop(h);
+    let _ = std::fs::remove_dir_all(host_dir);
+}
+
+#[test]
+fn registration_retry_does_not_mask_a_server_identity_or_protocol_error() {
+    assert!(registration_error_is_transient(&NetError::Unreachable(
+        "握手超时".into()
+    )));
+    assert!(!registration_error_is_transient(&NetError::PinMismatch {
+        expected: "expected".into(),
+        actual: "actual".into(),
+    }));
+    assert!(!registration_error_is_transient(&NetError::Protocol(
+        "服务器没有确认登记"
+    )));
+}
+
 /// 开启被控时屏幕就打不开（没有权限等）：不提供远程，说明原因。
 #[test]
 fn host_that_cannot_open_the_screen_says_why() {

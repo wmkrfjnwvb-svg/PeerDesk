@@ -1860,6 +1860,7 @@ impl App {
         for event in events {
             if let HostEvent::Registered { code, .. } = event {
                 self.device_code = Some(code);
+                self.register_failed = false;
             }
             if let HostEvent::RegisterFailed(_) = &event {
                 self.register_failed = true;

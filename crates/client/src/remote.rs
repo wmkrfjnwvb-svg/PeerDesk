@@ -225,6 +225,17 @@ async fn next_request(registration: &mut Option<Registration>) -> Option<Incomin
     registration.as_mut()?.incoming.recv().await
 }
 
+/// 只对可能因网络恢复而自行消失的错误重试；指纹和协议错误需要用户处理。
+pub(crate) fn registration_error_is_transient(error: &NetError) -> bool {
+    matches!(
+        error,
+        NetError::Unreachable(_)
+            | NetError::Timeout(_)
+            | NetError::Closed(_)
+            | NetError::Connect(_)
+    )
+}
+
 /// 保持在服务器上的登记：对每个连接请求打洞并接上中继；断开后定期重新登记，直到成功。
 /// 中继转发器留在这里，直到被更新的请求挤掉。
 pub(crate) async fn stay_registered(
@@ -232,6 +243,17 @@ pub(crate) async fn stay_registered(
     server: Server,
     registration: Option<Registration>,
     extra: Vec<Candidate>,
+) {
+    stay_registered_with(node, server, registration, extra, |_, _| {}).await;
+}
+
+/// 与 [`stay_registered`] 相同，重新登记成功时通知调用方。
+pub(crate) async fn stay_registered_with(
+    node: Arc<Node>,
+    server: Server,
+    registration: Option<Registration>,
+    extra: Vec<Candidate>,
+    on_registered: impl Fn(SocketAddr, u32) + Send + Sync + 'static,
 ) {
     let mut registration = registration;
     let mut shims = VecDeque::new();
@@ -242,7 +264,17 @@ pub(crate) async fn stay_registered(
             let _ = shims.drain(..shims.len().saturating_sub(MAX_SHIMS));
         }
         tokio::time::sleep(REREGISTER_EVERY).await;
-        registration = register_with(&node, &server, extra.clone()).await.ok();
+        registration = match register_with(&node, &server, extra.clone()).await {
+            Ok(registration) => {
+                on_registered(registration.observed, registration.code);
+                Some(registration)
+            }
+            Err(e) if registration_error_is_transient(&e) => None,
+            Err(e) => {
+                peerdesk_net::note!(warn, "服务器身份或协议异常，停止重新登记：{e}");
+                break;
+            }
+        };
     }
 }
 
