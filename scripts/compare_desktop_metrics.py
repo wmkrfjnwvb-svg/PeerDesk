@@ -7,6 +7,8 @@ and probes. It measures total traffic cost, not link capacity, useful payload
 goodput or waste in isolation. No improvement offsets any regression.
 First-flight experiments must use the same arm. For an explicit comparison
 between startup arms, use mmsys_startup_compare.py.
+Optionally pair the two receiver report files to check decoder completions,
+unfinished work, queue time and reverse traffic once per world.
 
 Exit 0 on pass, 1 on a failed gate, 2 on incomplete or incomparable evidence.
 """
@@ -61,6 +63,15 @@ def desktop(row, where):
     return target, quality, mode, sender
 
 
+def unsigned(value, field, bits, where):
+    if not re.fullmatch(r"0|[1-9][0-9]{0,19}", value):
+        raise ValueError(f"{where} invalid {field}")
+    n = int(value)
+    if n >= 1 << bits:
+        raise ValueError(f"{where} {field} out of range")
+    return n
+
+
 def parse(row, where):
     # The experiment override is chosen after loading the world, outside its hash.
     arm = row.get("first_flight")
@@ -70,11 +81,7 @@ def parse(row, where):
     if not row["world_hash"].strip() or row["codec"] != "h264" or row["action"] not in ACTIONS:
         raise ValueError(f"{where} invalid world, codec or action")
     for field, bits in INTEGER_BITS.items():
-        if not re.fullmatch(r"0|[1-9][0-9]{0,19}", row[field]):
-            raise ValueError(f"{where} invalid {field}")
-        row[field] = int(row[field])
-        if row[field] >= 1 << bits:
-            raise ValueError(f"{where} {field} out of range")
+        row[field] = unsigned(row[field], field, bits, where)
     if row["session_bad"] or not row["frames_shown"]:
         raise ValueError(f"{where} decode errors or no displayed frames")
     for field in HIGHER + LOWER:
@@ -105,9 +112,11 @@ def validate(row, where):
         raise ValueError(f"{where} inverted percentiles")
 
 
-def load(path):
+def load(path, supplied=None):
     data, sessions = {}, {}
-    for row, where in rows(path, FIELDS):
+    if supplied is None:
+        supplied = rows(path, FIELDS)
+    for row, where in supplied:
         where += f" {row['name']!r} seed={row['seed']} phase={row['phase']}"
         parse(row, where)
         validate(row, where)
@@ -123,6 +132,86 @@ def load(path):
     if not data or len(data) != sum(r["phase_count"] for r in sessions.values()):
         raise ValueError(f"{path} empty run or missing phases")
     return data
+
+
+# desktop_metrics --receiver-reports writes one row per world, never per phase.
+PEER_HEADER = ("world_hash offered completed unfinished queue_max_us reverse_bytes "
+               "extra_bytes reports accepted ignored rejected").split()
+PEER_LOWER = ("unfinished", "queue_max_us", "reverse_bytes", "extra_bytes")
+
+
+def paired_metrics(baseline, candidate):
+    # Retain the original no-display rejection, but name all affected worlds at once.
+    runs = [list(rows(path, FIELDS)) for path in (baseline, candidate)]
+    affected = set()
+    for label, run in zip(("baseline", "candidate"), runs):
+        empty = [row["world_hash"] for row, _ in run if row["frames_shown"] == "0"]
+        if empty:
+            worlds = set(empty)
+            affected.update(worlds)
+            print(f"{label} zero_display_worlds={len(worlds)} zero_display_phases={len(empty)} "
+                  f"hashes={','.join(sorted(worlds))}", file=sys.stderr)
+    if affected:
+        raise ValueError(f"no displayed frames in one or more phases, affected_worlds={len(affected)}")
+    return load(baseline, runs[0]), load(candidate, runs[1])
+
+
+def load_peers(path, metrics):
+    sessions = {}
+    for (world, seed, _), row in metrics.items():
+        if "first_flight" in row:
+            raise ValueError("receiver reports cannot accompany first-flight experiments")
+        identity, source, shown, duration = sessions.get(world, (seed, 0, 0, 0))
+        if seed != identity:
+            raise ValueError(f"{world} cannot pair one receiver row with multiple seeds")
+        sessions[world] = (seed, source + row["source_frames"], shown + row["frames_shown"],
+                           duration + row["duration_us"])
+
+    data = {}
+    with open(path, encoding="utf-8", newline="") as stream:
+        reader = csv.reader(stream, strict=True)
+        if next(reader, None) != PEER_HEADER:
+            raise ValueError(f"{path} expected exact receiver report header")
+        for values in reader:
+            where = f"{path} line {reader.line_num}"
+            if len(values) != len(PEER_HEADER):
+                raise ValueError(f"{where} malformed receiver row")
+            world = values[0]
+            if not re.fullmatch("[0-9a-f]{16}", world) or world not in sessions or world in data:
+                raise ValueError(f"{where} invalid, unexpected or duplicate receiver world {world!r}")
+            where += f" {world}"
+            r = {field: unsigned(value, field, 64, where)
+                 for field, value in zip(PEER_HEADER[1:], values[1:])}
+            _, source, shown, duration = sessions[world]
+            if (r["offered"] != r["completed"] + r["unfinished"] or
+                    not shown <= r["completed"] <= r["offered"] <= source or
+                    r["queue_max_us"] > duration):
+                raise ValueError(f"{where} inconsistent decoder counts or queue time")
+            # The final reports may still be in flight. Extra bytes are part of reverse bytes.
+            if (r["rejected"] or not 0 < r["reports"] <= r["completed"] or
+                    r["accepted"] + r["ignored"] > r["reports"] or
+                    not r["reports"] <= r["extra_bytes"] <= r["reverse_bytes"]):
+                raise ValueError(f"{where} rejected or inconsistent receiver feedback")
+            data[world] = r
+    if missing := sessions.keys() - data.keys():
+        raise ValueError(f"{path} missing receiver worlds {sorted(missing)}")
+    return data
+
+
+def report_peers(before, after):
+    failures = 0
+    for world, old in before.items():
+        new = after[world]
+        for field in ("completed", *PEER_LOWER):
+            if (new[field] < old[field] if field == "completed" else new[field] > old[field]):
+                print(f"receiver {world} {field} {old[field]} -> {new[field]}")
+                failures += 1
+    for field in ("offered", "reports", "accepted", "ignored"):
+        up = sum(after[k][field] > v[field] for k, v in before.items())
+        down = sum(after[k][field] < v[field] for k, v in before.items())
+        print(f"receiver diagnostic {field} up={up} down={down}")
+    print("receiver", "FAIL" if failures else "PASS", f"worlds={len(before)} regressions={failures}")
+    return failures
 
 
 def check_manifest(path, data):
@@ -205,9 +294,19 @@ def main():
     parser.add_argument("--manifest", help="Require the exact world list by unique name")
     parser.add_argument("--startup", action="store_true",
                         help="Also require a clear first picture within 1 s on each idle start")
+    parser.add_argument("--receiver-reports", metavar=("BASELINE_CSV", "CANDIDATE_CSV"),
+                        nargs=2, action="append", help="Also require paired per-world receiver evidence")
     args = parser.parse_args()
+    peers = None
     try:
-        before, after = load(args.baseline), load(args.candidate)
+        if args.receiver_reports:
+            if len(args.receiver_reports) != 1:
+                raise ValueError("provide --receiver-reports once with both files")
+            before, after = paired_metrics(args.baseline, args.candidate)
+            old, new = args.receiver_reports[0]
+            peers = load_peers(old, before), load_peers(new, after)
+        else:
+            before, after = load(args.baseline), load(args.candidate)
         if args.manifest:
             check_manifest(args.manifest, before)
         failures = list(regressions(before, after))
@@ -219,7 +318,8 @@ def main():
         startup = list(startup_failures(after))
         report("startup", startup)
         failures.extend(startup)
-    return int(bool(failures))
+    peer_failures = report_peers(*peers) if peers else 0
+    return int(bool(failures or peer_failures))
 
 
 if __name__ == "__main__":
