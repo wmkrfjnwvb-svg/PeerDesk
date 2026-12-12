@@ -10,6 +10,8 @@ pub enum FlightPolicy {
     Prefix,
     /// 每一轮只依据新发出的原始分片重新判断。
     Reprobe,
+    /// 实测瓶颈降速后，只在剩余字节将超出时间预算时再增速。
+    Deadline,
 }
 
 #[derive(Debug, Default)]
@@ -28,6 +30,8 @@ pub(super) struct FirstFlight {
     constrained: bool,
     window_loss: bool,
     since: Time,
+    remaining: u64,
+    deadline: Time,
     newest_ack: Option<Time>,
     samples: Vec<(Time, Time, u32)>,
 }
@@ -43,9 +47,23 @@ impl FirstFlight {
             constrained: false,
             window_loss: false,
             since: Time::ZERO,
+            remaining: wire,
+            deadline: Time::ZERO,
             newest_ack: None,
             samples: Vec::new(),
         }
+    }
+
+    pub fn from_capture(mut self, started: Time) -> Self {
+        self.deadline = started.plus(3_000_000);
+        self
+    }
+
+    // 按同一发送时钟计时。已确认字节之外的部分一律算尚待发送，包含排队、在途和可能丢失的原片。
+    // 只用于选择探测动作。未收到回执不视作交付，超时也不能替代实际解码验收。
+    fn fits(&self, now: Time) -> bool {
+        let budget = self.deadline.since(now);
+        u128::from(self.remaining) * 8_000_000 <= u128::from(budget) * u128::from(self.pace)
     }
 
     // 接收端请求所有尚未收到的分片，可能包括仍在路上的尾部。等更晚发的原包
@@ -70,11 +88,17 @@ impl FirstFlight {
         }
         for result in results {
             // 发送历史只结算一次。frame 已排除重传、纠错和填充。
-            if result.sent.frame != Some(1) || result.sent.send_time < self.since {
+            if result.sent.frame != Some(1) {
+                continue;
+            }
+            if self.policy == FlightPolicy::Deadline && result.recv_time.is_some() {
+                self.remaining = self.remaining.saturating_sub(u64::from(result.sent.size));
+            }
+            if result.sent.send_time < self.since {
                 continue;
             }
             let Some(arrived) = result.recv_time else {
-                if self.policy == FlightPolicy::Reprobe {
+                if self.policy != FlightPolicy::Prefix {
                     // 缺包与队列增长分开处理。只在取得有效跨度后重估，避免同一轮连续减半。
                     self.window_loss = true;
                     continue;
@@ -96,7 +120,7 @@ impl FirstFlight {
             if self.policy == FlightPolicy::Prefix {
                 self.ceiling = self.pace;
             }
-        } else {
+        } else if self.policy != FlightPolicy::Deadline || !self.constrained || !self.fits(now) {
             self.grow(bps);
         }
         self.samples.clear();
@@ -108,13 +132,18 @@ impl FirstFlight {
         let proven = delivered.min(self.pace);
         // 瓶颈刚消退时先探 1/4。丢包但没有持续排队时只用有效交付量小步探测，
         // 保留原有起步上界，不发额外填充包，也不直接修改稳态容量估计。
-        let target = if self.constrained {
-            proven.saturating_mul(5) / 4
-        } else if self.window_loss {
-            proven.saturating_mul(3) / 2
-        } else {
-            proven.saturating_mul(3)
-        };
+        let target =
+            if self.constrained && self.policy == FlightPolicy::Deadline && !self.window_loss {
+                // 正常的新窗口已经排除了持续拉长，当前速度又赶不上截止时间。
+                // 探测倍率仍不超过起步时的三倍。
+                proven.saturating_mul(3)
+            } else if self.constrained {
+                proven.saturating_mul(5) / 4
+            } else if self.window_loss {
+                proven.saturating_mul(3) / 2
+            } else {
+                proven.saturating_mul(3)
+            };
         self.constrained = false;
         self.pace = self.pace.max(target).min(self.ceiling);
     }
@@ -257,6 +286,51 @@ mod tests {
         f.report(Time(300_000), &sample);
         let delivered = 6_u64 * 1200 * 8_000_000 / 70_000;
         assert_eq!(f.pace, delivered * 3 / 2);
+    }
+
+    #[test]
+    fn measured_service_that_fits_the_budget_does_not_need_another_burst() {
+        let mut f = FirstFlight::new(200_000, 700_000, 30_000_000, FlightPolicy::Deadline)
+            .from_capture(Time(5_000_000));
+        f.constrained = true;
+        f.pace = 640_000;
+        assert!(f.fits(Time(5_500_000)));
+        assert!(!f.fits(Time(5_500_001)));
+        let mut sample = report(15_000);
+        for p in &mut sample {
+            p.sent.send_time = Time(5_000_000 + u64::from(p.sent.seq) * 15_000);
+        }
+        f.report(Time(5_620_000), &sample);
+        assert_eq!(f.remaining, 190_400);
+        assert_eq!(f.pace, 640_000);
+        assert!(f.constrained);
+        for p in &mut sample {
+            p.sent.seq += 8;
+            p.sent.send_time = p.sent.send_time.plus(900_000);
+            p.recv_time = p.recv_time.map(|t| t.plus(900_000));
+        }
+        f.report(Time(6_100_000), &sample);
+        assert_eq!(f.remaining, 180_800);
+        assert!(f.pace > 640_000);
+    }
+
+    #[test]
+    fn the_budget_only_removes_delivered_original_bytes() {
+        let mut f = FirstFlight::new(50_000, 700_000, 30_000_000, FlightPolicy::Deadline)
+            .from_capture(Time(10_000_000));
+        let mut sample = report(15_000);
+        for p in &mut sample {
+            p.sent.frame = None;
+        }
+        f.report(Time(10_200_000), &sample);
+        assert_eq!(f.remaining, 50_000);
+        for p in &mut sample {
+            p.sent.frame = Some(1);
+            p.recv_time = None;
+        }
+        f.report(Time(10_400_000), &sample);
+        assert_eq!(f.remaining, 50_000);
+        assert!(!f.fits(Time(13_000_000)));
     }
 
     #[test]

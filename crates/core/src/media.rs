@@ -1709,7 +1709,8 @@ impl MediaSender {
                 job.link_bps,
                 self.cfg.max_bps,
                 policy,
-            );
+            )
+            .from_capture(job.started);
             self.event(format!("首图探测：{bytes} B，起步 {} bps", flight.pace));
             self.startup = Start::Sending(flight);
         }
