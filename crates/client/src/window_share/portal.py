@@ -1,6 +1,7 @@
 """PeerDesk 内嵌的 Linux 窗口采集子进程。只往管道写固定尺寸 RGBA。"""
 import os
 import secrets
+import select
 import sys
 
 from gi.repository import Gio, GLib
@@ -65,6 +66,11 @@ def request(proxy, method, signature, args, **options):
 
 
 def select_window(proxy, authorize):
+    # 门户崩溃时不保证发送 Session.Closed。名字改由另一个进程持有时也要重新授权。
+    owner = proxy.get_name_owner()
+    if not owner:
+        raise ValueError("桌面门户不可用")
+    proxy.connect("notify::g-name-owner", lambda *_: os._exit(0))
     result = request(proxy, "CreateSession", "(a{sv})", (), session_handle_token=V("s", token()))
     session = field(result, "session_handle", "s").unpack()
     proxy.get_connection().signal_subscribe(
@@ -75,6 +81,8 @@ def select_window(proxy, authorize):
     result = request(proxy, "Start", "(osa{sv})", (session, ""))
     serial = window_serial(field(result, "streams", "a(ua{sv})"))
     authorize()
+    if proxy.get_name_owner() != owner:
+        raise ValueError("桌面门户已更换，请重新选窗")
     reply, fds = proxy.call_with_unix_fd_list_sync(
         "OpenPipeWireRemote", V("(oa{sv})", (session, {})), Gio.DBusCallFlags.NONE,
         10000, None, None)
@@ -106,6 +114,7 @@ def show_stop(gtk, viewer):
     # 退出进程同时断开门户连接和像素管道。不能等下一帧，窗口可能静止。
     dialog.connect("response", lambda *_: os._exit(0))
     dialog.connect("destroy", lambda *_: os._exit(0))
+    dialog.connect("unmap", lambda *_: os._exit(0))
     dialog.show_all()
     if not dialog.get_mapped():
         raise ValueError("无法显示停止共享按钮")
@@ -134,7 +143,7 @@ def capture():
         raise ValueError("缺少观看设备指纹")
 
     # 隔开插件的标准输出，避免任何日志进入像素管道。
-    output = os.fdopen(os.dup(1), "wb")
+    output = os.fdopen(os.dup(1), "wb", buffering=0)
     os.dup2(2, 1)
     Gst.init(None)
     # 父进程被终止时即使窗口静止也要释放门户。
@@ -152,11 +161,31 @@ def capture():
         'videoconvert ! videoscale add-borders=true ! '
         f'video/x-raw,format=RGBA,width={width},height={height},pixel-aspect-ratio=1/1 ! '
         'appsink name=frames sync=false max-buffers=1 drop=true')
-    stop = show_stop(Gtk, viewer)
-    try:
-        forward_frames(pipeline, output, width, height)
-    finally:
-        stop.hide()
+    # 保留对话框引用直至进程结束。主动隐藏同样会触发停止回调。
+    _stop = show_stop(Gtk, viewer)
+    forward_frames(pipeline, output, width, height)
+
+
+def check_session(context, bus, end):
+    while context.pending():
+        context.iteration(False)
+    if bus.pop_filtered(end):
+        raise ValueError("窗口采集已中止")
+
+
+def write_frame(output, check, pixels):
+    # 管道只能放下一帧的一小部分。反压时仍要处理停止、撤权、父进程断开。
+    remaining = memoryview(pixels)
+    while remaining:
+        check()
+        try:
+            count = os.write(output.fileno(), remaining)
+        except BlockingIOError:
+            select.select([], [output], [], 0.02)
+            continue
+        if not count:
+            raise BrokenPipeError("像素管道已关闭")
+        remaining = remaining[count:]
 
 
 def forward_frames(pipeline, output, width, height):
@@ -165,22 +194,28 @@ def forward_frames(pipeline, output, width, height):
     bus = pipeline.get_bus()
     context = GLib.MainContext.default()
     size = width * height * 4
+
+    def check():
+        check_session(context, bus, Gst.MessageType.ERROR | Gst.MessageType.EOS)
+
     try:
+        os.set_blocking(output.fileno(), False)
         if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             raise ValueError("无法启动窗口采集")
         while True:
-            while context.pending():
-                context.iteration(False)
-            if bus.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS):
-                raise ValueError("窗口采集已中止")
+            check()
             sample = sink.emit("try-pull-sample", Gst.SECOND // 10)
             if sample is None:
                 continue
             buf = sample.get_buffer()
             check_layout(GstVideo.buffer_get_video_meta(buf), buf.get_size(), width, height)
-            output.write(buf.extract_dup(0, size))
-            output.flush()
+            pixels = buf.extract_dup(0, size)
+            if len(pixels) != size:
+                raise ValueError("单窗口画面不完整")
+            write_frame(output, check, pixels)
     finally:
+        # 先令读取方收到 EOF，不能让 GStreamer 清理延误断开连接。
+        output.close()
         pipeline.set_state(Gst.State.NULL)
 
 
