@@ -233,7 +233,7 @@ mod tests {
         set_hide_wallpaper(&first, true).unwrap();
         assert!(hide_wallpaper(&first).unwrap());
         assert!(!hide_wallpaper(&second).unwrap());
-        assert!(local_screen_in(&first, 30).is_ok());
+        assert!(local_screen_in(&first, 30, None).is_ok());
         set_hide_wallpaper(&first, false).unwrap();
         set_hide_wallpaper(&first, false).unwrap();
         assert!(!hide_wallpaper(&first).unwrap());
