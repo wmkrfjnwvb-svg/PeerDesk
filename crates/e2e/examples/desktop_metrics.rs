@@ -1,4 +1,5 @@
 //! desktop_metrics <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
+//! 在实验组选项之后加 --startup-events 可将首图发送节奏记录到标准错误。
 //! 可选 --first-flight=prefix24|cabac24|cabac25|retry24|guard24 只用于实验，输出追加实验组名。
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
 //! 码率含数据报头、纠错、重传、探测。时长按仿真时钟，阶段按实际显示、发送时刻计数。
@@ -100,13 +101,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if startup.is_some() {
         paths.next();
     }
+    let events = paths.next_if(|v| v == "--startup-events").is_some();
+    if events && startup.is_none() {
+        return Err("只允许对明确指定的首图实验记录节奏".into());
+    }
     if paths.peek().is_none() {
         return Err("用法：desktop_metrics <文件.world>...".into());
     }
     let mut output = io::stdout().lock();
     let mut desktop = None;
     for path in paths {
-        let world = World::load(Path::new(&path))?;
+        let mut world = World::load(Path::new(&path))?;
+        if events {
+            world.scenario.trace = true;
+        }
         if world.scenario.codec != CodecKind::H264 {
             return Err(format!("{}：只接受真实 H.264 世界", world.scenario.name).into());
         }
@@ -143,6 +151,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(setting) => world.run_startup(setting)?,
             None => world.run()?,
         };
+        if events {
+            for event in outcome
+                .trace
+                .iter()
+                .filter(|line| line.contains("首图探测"))
+            {
+                eprintln!("{} {}", s.name, event);
+            }
+        }
         let label = arm.as_ref().map_or_else(String::new, |s| format!(",{s}"));
         for row in rows(&world, &outcome) {
             writeln!(output, "{row}{suffix}{label}")?;
