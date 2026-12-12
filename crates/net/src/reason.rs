@@ -239,6 +239,9 @@ impl Reason {
             Self::ServerUnreachable
         } else if has(&[PEER_ENDED, "对端在握手阶段结束了会话"]) {
             Self::PeerClosed
+        } else if has(&["无法采集本机屏幕", "屏幕已锁定"]) {
+            // 读取器报错也可能含“超时”或“锁定”。保留采集失败的语义，避免误报网络或认证锁定。
+            Self::HostPermission
         } else if has(&NETWORK_LOST) {
             Self::NetworkLost
         } else if has(&["密码"]) {
@@ -374,6 +377,16 @@ mod tests {
                 "对方拒绝了连接：无法控制本机键鼠：x",
                 Reason::HostPermission,
             ),
+            ("对方拒绝了连接：屏幕已锁定", Reason::HostPermission),
+            (
+                "对方拒绝了连接：无法采集本机屏幕：屏幕已锁定（测试）",
+                Reason::HostPermission,
+            ),
+            (
+                "对方拒绝了连接：无法采集本机屏幕：超时",
+                Reason::HostPermission,
+            ),
+            ("被控端因多次认证失败暂时锁定", Reason::Locked),
             ("对方拒绝了连接：别的原因", Reason::Declined),
             (
                 "设备码 123 456 789 不存在或设备不在线",

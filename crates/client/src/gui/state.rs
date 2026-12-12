@@ -204,7 +204,7 @@ impl HostPhase {
             // 电源请求不改变被控端的阶段（提示由界面单独显示，见 app.rs）
             HostEvent::PowerRequested { .. } => (self.clone(), None),
             // 只拒绝了这一次，仍在等待连接
-            HostEvent::Refused(why) => (self.clone(), Some(Status::error(why.clone()))),
+            HostEvent::Refused(why) => (listening(), Some(Status::error(why.clone()))),
             HostEvent::SessionEnded(Ok(end)) => {
                 (listening(), Some(Status::ended(Failure::of_text(end), s)))
             }
@@ -926,7 +926,14 @@ mod tests {
             ipv6: false,
         };
         // 只拒绝这一次（例如锁屏）：仍在等待连接，状态栏说明原因
-        let (still, why) = listening.apply(&HostEvent::Refused("locked".into()), s);
+        let (busy, _) = listening.apply(
+            &HostEvent::Peer {
+                addr: "127.0.0.1:1000".parse().unwrap(),
+                fingerprint: "test".into(),
+            },
+            s,
+        );
+        let (still, why) = busy.apply(&HostEvent::Refused("locked".into()), s);
         assert_eq!(still, listening);
         assert!(why.unwrap().error);
         let (phase, status) =
