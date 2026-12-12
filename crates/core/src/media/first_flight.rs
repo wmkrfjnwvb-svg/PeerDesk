@@ -46,6 +46,13 @@ pub(super) enum Start {
     Sending(FirstFlight),
 }
 
+impl Start {
+    /// 逐包交付已经承担了首图探测，不可再启动独立的填充包探测。
+    pub(super) fn owns_probe(&self) -> bool {
+        matches!(self, Self::Sending(flight) if flight.policy == FlightPolicy::Windowed)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct FirstFlight {
     pub pace: u64,

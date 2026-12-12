@@ -901,6 +901,12 @@ impl MediaSender {
             self.idle_verdict(ProbeVerdict::TimedOut, "到时间没有结果");
         }
         if self.idle_probe && self.next_probe.is_some_and(|t| now >= t) {
+            // 首图尚在排队或补洞时，静止计时到期也不代表链路空闲。
+            // 延后这轮，保留既有实验及普通会话的探测时序。
+            if self.startup.owns_probe() && self.key_pending() {
+                self.next_probe = None;
+                return;
+            }
             self.stats.probes.idle_sent = self.stats.probes.idle_sent.saturating_add(1);
             self.probing_at = now;
             self.probing_late = false;
@@ -1905,6 +1911,9 @@ impl MediaSender {
         }
         self.observe(now, &feedback, ext);
         if matches!(self.startup, Start::Sending(_)) && !self.key_pending() {
+            if self.startup.owns_probe() && self.next_probe.is_none() {
+                self.next_probe = Some(now.plus(IDLE_PROBE_FIRST_US));
+            }
             self.startup = Start::Off;
         }
         // 容量测量已由估计器处理；先执行真实 ACK/loss，再决定本次触发是否获准探测。
@@ -5628,6 +5637,35 @@ mod tests {
                 .pixels()[0],
             6
         );
+    }
+
+    #[test]
+    fn first_picture_in_transit_is_not_an_idle_probe_opportunity() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_idle_probe(true);
+        tx.set_reports(true);
+        tx.start_native(Some(FlightPolicy::Windowed));
+        let screen = Screen::new(64, 64, 1);
+        let out = tx.on_frame(Time::ZERO, &screen, true, 180_000).unwrap();
+        assert!(!out.is_empty());
+        assert!(tx.key_pending());
+        tx.on_tick(Time(IDLE_PROBE_FIRST_US));
+        assert!(tx.take_probes().is_empty());
+        assert_eq!(tx.stats().probes.idle_sent, 0);
+        let ack = Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        let packet = encode_feedback_v2(&ack, &[], None);
+        let at = Time(IDLE_PROBE_FIRST_US + 400_000);
+        tx.on_feedback_datagram(at, &packet).unwrap();
+        assert!(!tx.key_pending());
+        tx.on_tick(at);
+        assert!(tx.take_probes().is_empty());
+        tx.on_tick(at.plus(IDLE_PROBE_FIRST_US));
+        assert_eq!(tx.take_probes().len(), 1);
+        assert_eq!(tx.stats().probes.idle_sent, 1);
     }
 
     #[test]
