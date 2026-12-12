@@ -417,6 +417,10 @@ pub(crate) async fn handshake(
     Ok((ctrl_send, ctrl_recv, suite, caps))
 }
 
+fn current_view(caps: Caps, rx: &mut tokio::sync::watch::Receiver<(u16, u16)>) -> (u16, u16) {
+    caps.view_request(*rx.borrow())
+}
+
 /// 尺寸与帧率共用有序 View 流，避免并发开流让旧请求覆盖后一次选择。
 async fn send_view_record(
     link: &Link,
@@ -743,11 +747,11 @@ pub async fn run_with_input(
                 }
             } => {
                 view_pending = false;
-                let Some(rx) = view_rx.as_ref().filter(|_| ok) else {
+                let Some(rx) = view_rx.as_mut().filter(|_| ok) else {
                     view_rx = None;
                     continue;
                 };
-                let (w, h) = caps.view_request(*rx.borrow());
+                let (w, h) = current_view(caps, rx);
                 send_view_record(&link, &mut view_stream, (w, h)).await?;
                 if let Some(limit) = peerdesk_core::scale::ViewLimit::from_request((w, h)) {
                     crate::note!(info, "传输分辨率上限 {:?}", limit.size());
@@ -1305,6 +1309,23 @@ fn queue_input(
 #[cfg(test)]
 mod tests {
     use super::reaction_summary;
+
+    #[test]
+    fn first_view_consumes_the_latest_size_without_replaying_it() {
+        use peerdesk_core::{proto::Caps, scale::ViewLimit};
+        let (tx, mut rx) = tokio::sync::watch::channel((390, 844));
+        let size = ViewLimit::ALL[0].request();
+        // 连接握手期间收到新尺寸。首次无条件发送必须同时确认这个版本。
+        tx.send_replace(size);
+        assert_eq!(super::current_view(Caps::ALL, &mut rx), size);
+        assert_eq!(rx.has_changed().ok(), Some(false));
+        tx.send_replace((844, 390));
+        assert_eq!(rx.has_changed().ok(), Some(true));
+        assert_eq!(super::current_view(Caps::ALL, &mut rx), (844, 390));
+        tx.send_replace(size);
+        assert_eq!(super::current_view(Caps::VIEW_SIZE, &mut rx), (0, 0));
+        assert_eq!(rx.has_changed().ok(), Some(false));
+    }
 
     #[test]
     fn two_input_measurements_share_one_timestamp_across_a_millisecond_boundary() {
