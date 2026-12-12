@@ -59,7 +59,11 @@ struct RemoteScreen: View {
                     .font(.title2.monospacedDigit()).lineLimit(1).truncationMode(.middle)
                 HStack(spacing: 10) {
                     ProgressView().tint(.cyan).controlSize(.small)
-                    Text(verbatim: session.metrics).font(.callout)
+                    if session.controls.switching {
+                        Text("Switching display…").font(.callout)
+                    } else {
+                        Text(verbatim: session.metrics).font(.callout)
+                    }
                 }
                 .foregroundStyle(.secondary)
                 if !session.notice.isEmpty {

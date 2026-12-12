@@ -93,6 +93,23 @@ final class MonitorTests: XCTestCase {
         XCTAssertFalse(state.typing)
     }
 
+    func testRepeatedGenerationCannotRevealThePreviousScreen() throws {
+        var state = SessionControls()
+        state.receive(.connected("Direct", generation: 7))
+        state.receive(.viewOnly(false))
+        state.receive(try event(7))
+        state.receive(.peer(nil, nil))
+        XCTAssertTrue(state.selectMonitor(generation: 7, index: 1) { _, _ in true })
+        state.receive(.connected("Direct", generation: 7))
+        state.receive(.viewOnly(false))
+        state.receive(.peer(nil, nil))
+        state.activateFrame(7)
+        XCTAssertTrue(state.switching)
+        XCTAssertFalse(state.authenticated)
+        state.receive(.ended(false, "offline"))
+        XCTAssertFalse(state.switching)
+    }
+
     func testViewOnlyCanSwitchAndNeverRestoresControl() throws {
         for forced in [true, false] {
             var state = SessionControls()

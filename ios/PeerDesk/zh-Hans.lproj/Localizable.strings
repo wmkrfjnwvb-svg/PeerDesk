@@ -70,3 +70,10 @@
 "Input is paused until the remote computer confirms access." = "对方确认权限前，暂时无法进行远程操作。";
 "Only the remote computer can allow control. You can still pinch to zoom and swipe to pan." = "只能由对方开放控制权限。你仍可双指捏合缩放、单指滑动画面。";
 "View only pauses remote input. You can still pinch to zoom and swipe to pan." = "开启后不会向对方发送操作。你仍可双指捏合缩放、单指滑动画面。";
+
+"Switch display" = "切换显示器";
+"Switching display…" = "正在切换显示器…";
+"Display %lld" = "显示器 %lld";
+"Viewing display %lld of %lld" = "正在查看第 %1$lld 台，共 %2$lld 台";
+"Switching reconnects the session. Tap the target window before typing." = "切换时会重新连接。输入前请先轻点目标窗口。";
+"Switching reconnects the session." = "切换时会重新连接。";
