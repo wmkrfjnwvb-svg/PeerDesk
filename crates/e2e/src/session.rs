@@ -1429,13 +1429,49 @@ impl<N: Network<Packet>> Tagged<'_, N> {
     }
 }
 
+/// 只消费首幅诊断所需的事件，仍使用原来的世界、帧边界、网络和接收端。
+pub(super) fn startup_prefix(spec: Spec<'_>) -> Result<StartupPrefix, Error> {
+    let NetworkPlan::Layout1(links) = &spec.s.network else {
+        return Err(Error::InvalidArgument("首幅快速诊断只接受原始布局一"));
+    };
+    let net = Shared::new(Net::new(spec.s.seed), vec![spec.extra]);
+    let mut pairs = play(net, links.clone(), &[spec], false, |pairs| {
+        pairs.first().is_some_and(|p| p.first_shown_psnr.is_some())
+    })?;
+    let mut p = pairs.pop().ok_or(Error::Inconsistent("首图没有会话"))?;
+    let trace = if let Some(completed) = p.outcome.take() {
+        completed.outcome.trace
+    } else {
+        p.trace_decisions();
+        p.first_packets.append(&mut p.trace);
+        p.trace
+    };
+    Ok(StartupPrefix {
+        visible: p.first_visible,
+        bad: p.rx.stats().bad,
+        until_us: p.now.micros(),
+        trace,
+    })
+}
+
 /// 跑完全部对。
 fn drive<N: Wire>(
-    mut net: Shared<N>,
+    net: Shared<N>,
     steps: Vec<(u64, N::Step)>,
     specs: &[Spec<'_>],
     record: bool,
 ) -> Result<Vec<Finished>, Error> {
+    let pairs = play(net, steps, specs, record, |_| false)?;
+    Ok(pairs.into_iter().filter_map(|p| p.outcome).collect())
+}
+
+fn play<'a, N: Wire>(
+    mut net: Shared<N>,
+    steps: Vec<(u64, N::Step)>,
+    specs: &[Spec<'a>],
+    record: bool,
+    stop: impl Fn(&[Pair<'a>]) -> bool,
+) -> Result<Vec<Pair<'a>>, Error> {
     let mut steps = Steps::new(steps);
     let mut pairs = specs
         .iter()
@@ -1443,7 +1479,7 @@ fn drive<N: Wire>(
         .map(|(i, spec)| Pair::new(spec, i, record))
         .collect::<Result<Vec<_>, _>>()?;
     let mut now = Time::ZERO;
-    loop {
+    while !stop(&pairs) {
         let boundary = pairs.iter().filter_map(Pair::boundary).min();
         let other = [net.peek_time(), net.next_event_time()]
             .into_iter()
@@ -1495,10 +1531,7 @@ fn drive<N: Wire>(
             }
         }
     }
-    Ok(pairs
-        .into_iter()
-        .filter_map(|mut p| p.outcome.take())
-        .collect())
+    Ok(pairs)
 }
 
 #[cfg(test)]

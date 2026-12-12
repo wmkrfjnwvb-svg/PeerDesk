@@ -1,4 +1,5 @@
 //! desktop_metrics <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
+//! --until-first 只观察到首次呈现或场景结束，输出单独的错误计数与停止时刻，不能代替整场。
 //! 在实验组选项之后加 --startup-events 可将首图发送节奏记录到标准错误。
 //! 可选 --first-flight=prefix24|cabac24|cabac25|retry24|guard24|wire24|paced24|cold24|stall24|verified 只用于实验，输出追加实验组名。
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
@@ -12,7 +13,7 @@ use std::path::Path;
 
 use peerdesk_core::media::FlightPolicy;
 use peerdesk_e2e::world::World;
-use peerdesk_e2e::{CodecKind, LayerMode, Outcome, Startup};
+use peerdesk_e2e::{CodecKind, FirstVisible, LayerMode, Outcome, Startup};
 
 const HEADER: &str =
     "world_hash,name,seed,codec,width,height,phase,phase_count,action,requested_source_fps,\
@@ -137,10 +138,16 @@ fn override_for(arm: Option<&str>) -> Result<Option<Startup>, &'static str> {
 // 一行一个世界，不能把缺少首次显示当作 0 ms 或用后一幅图代替。
 const FIRST_HEADER: &str = "world_hash,name,seed,codec,width,height,frame_id,captured_us,displayed_us,last_change_us,capture_psnr,current_psnr,session_bad";
 
+const PREFIX_HEADER: &str = "world_hash,name,seed,codec,width,height,frame_id,captured_us,displayed_us,last_change_us,capture_psnr,current_psnr,prefix_bad,until_us";
+
 fn first_display_row(world: &World, outcome: &Outcome) -> String {
+    display_evidence(world, outcome.first_visible, outcome.bad)
+}
+
+fn display_evidence(world: &World, visible: Option<FirstVisible>, bad: u32) -> String {
     let s = &world.scenario;
     let name = s.name.replace('"', "\"\"");
-    let sample = outcome.first_visible.map_or_else(
+    let sample = visible.map_or_else(
         || String::from("NA,NA,NA,NA,NA,NA"),
         |p| {
             format!(
@@ -158,11 +165,22 @@ fn first_display_row(world: &World, outcome: &Outcome) -> String {
         "{},\"{name}\",{},{},{},{},{sample},{}",
         world.hash,
         s.seed,
-        outcome.codec.name(),
+        s.codec.name(),
         s.width,
         s.height,
-        outcome.bad
+        bad
     )
+}
+
+fn startup_events(name: &str, trace: &[String]) -> io::Result<()> {
+    let mut log = io::stderr().lock();
+    for event in trace
+        .iter()
+        .filter(|line| line.contains("首图探测") || line.contains("首图网络入口"))
+    {
+        writeln!(log, "{name} {event}")?;
+    }
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -183,6 +201,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let events = paths.next_if(|v| v == "--startup-events").is_some();
     let first_only = paths.next_if(|v| v == "--first-visible").is_some();
+    let prefix = paths.next_if(|v| v == "--until-first").is_some();
+    if prefix && (first_only || integrated.is_some() || startup.is_none()) {
+        return Err("快速诊断须单独指定布局一的首图实验，不能与整场输出或容量积分混用".into());
+    }
     if events && arm.is_none() {
         return Err("只允许对明确指定的首图实验记录节奏".into());
     }
@@ -217,7 +239,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ""
                 };
                 let arm_key = if arm.is_some() { ",first_flight" } else { "" };
-                let heading = if first_only { FIRST_HEADER } else { HEADER };
+                let heading = if prefix {
+                    PREFIX_HEADER
+                } else if first_only {
+                    FIRST_HEADER
+                } else {
+                    HEADER
+                };
                 writeln!(output, "{heading}{keys}{arm_key}")?;
                 desktop = Some(explicit);
             }
@@ -225,20 +253,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let suffix = settings.map_or_else(String::new, |[target, quality, mode]| {
             format!(",{target},{quality},{mode},{}", s.sender_fps())
         });
+        let label = arm.as_ref().map_or_else(String::new, |s| format!(",{s}"));
+        if prefix {
+            let observed = world.startup_prefix(startup.ok_or("快速诊断缺少实验设置")?)?;
+            if events {
+                startup_events(&s.name, &observed.trace)?;
+            }
+            let sample = display_evidence(&world, observed.visible, observed.bad);
+            writeln!(output, "{sample},{}{suffix}{label}", observed.until_us)?;
+            continue;
+        }
         let outcome = match startup {
             Some(setting) => world.run_startup_model(setting, integrated.is_some())?,
             None => world.run()?,
         };
         if events {
-            for event in outcome
-                .trace
-                .iter()
-                .filter(|line| line.contains("首图探测") || line.contains("首图网络入口"))
-            {
-                writeln!(io::stderr().lock(), "{} {}", s.name, event)?;
-            }
+            startup_events(&s.name, &outcome.trace)?;
         }
-        let label = arm.as_ref().map_or_else(String::new, |s| format!(",{s}"));
         if first_only {
             writeln!(
                 output,
@@ -285,6 +316,11 @@ mod tests {
         )]);
         let outcome = world.run_startup_model(experiment("arrival-rows")?, false)?;
         let first = outcome.first_visible.ok_or("未记录首次呈现")?;
+        let prefix = world.startup_prefix(experiment("arrival-rows")?)?;
+        assert_eq!(prefix.until_us, first.displayed_us);
+        assert_eq!(prefix.visible, outcome.first_visible);
+        assert_eq!(prefix.bad, 0);
+        assert!(prefix.trace.iter().any(|e| e.contains("首图网络入口")));
         assert!(first.current_psnr < first.capture_psnr);
         let row = first_display_row(&world, &outcome);
         assert_eq!(row.split(',').count(), FIRST_HEADER.split(',').count());
@@ -312,7 +348,27 @@ mod tests {
         )]);
         let outage = world.run()?;
         assert!(outage.first_visible.is_none());
+        let prefix = world.startup_prefix(experiment("short-progress")?)?;
+        assert!(prefix.visible.is_none());
+        assert_eq!(
+            prefix.until_us,
+            8 * (1_000_000 / u64::from(world.scenario.fps))
+        );
         assert!(first_display_row(&world, &outage).ends_with(",NA,NA,NA,NA,NA,NA,0"));
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_requires_the_original_h264_network_and_valid_encoder_parameters(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut world = fixture();
+        let mut startup = experiment("arrival-progress")?;
+        let full = world.run_startup(startup)?;
+        assert_eq!(world.startup_prefix(startup)?.visible, full.first_visible);
+        world.scenario.network = world.scenario.network.to_layout2(false);
+        assert!(world.startup_prefix(startup).is_err());
+        startup.qp = u8::MAX;
+        assert!(fixture().startup_prefix(startup).is_err());
         Ok(())
     }
 

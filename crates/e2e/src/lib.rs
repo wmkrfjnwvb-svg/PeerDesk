@@ -714,7 +714,7 @@ pub struct PhaseResult {
 }
 
 /// 首次呈现只记录一次，分开回答还原是否清晰、画面是否已过时。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FirstVisible {
     /// 第一幅真正呈现的帧号。
     pub frame_id: u32,
@@ -728,6 +728,19 @@ pub struct FirstVisible {
     pub capture_psnr: f64,
     /// 显示内容与呈现时的源桌面相比。
     pub current_psnr: f64,
+}
+
+/// 首次呈现即停止的诊断。没有整场统计，不能据此判定后续性能。
+#[derive(Debug)]
+pub struct StartupPrefix {
+    /// 第一幅实际画面。没有显示或缺少像素依据时为空。
+    pub visible: Option<FirstVisible>,
+    /// 截至停止时刻观察到的解码错误数。
+    pub bad: u32,
+    /// 运行到的虚拟时刻，未显示时为场景终点。
+    pub until_us: u64,
+    /// 截止到上述时间的事件。
+    pub trace: Vec<String>,
 }
 
 /// 一个场景的结果。
@@ -2064,19 +2077,23 @@ pub fn run_startup(s: &Scenario, startup: Startup) -> Result<Outcome, Error> {
     startup_run(s, startup, false)
 }
 
-fn startup_run(s: &Scenario, startup: Startup, integrate: bool) -> Result<Outcome, Error> {
+fn startup_spec(s: &Scenario, startup: Startup) -> Result<session::Spec<'_>, Error> {
     if s.codec != CodecKind::H264
         || !(peerdesk_media::qp::MIN_QP..=peerdesk_media::qp::MAX_QP).contains(&startup.qp)
     {
         return Err(Error::InvalidArgument("首图实验需要真实 H.264 和有效 QP"));
     }
-    let spec = session::Spec {
+    Ok(session::Spec {
         s,
         start: Time::ZERO,
         reverse: false,
         extra: 0,
         startup: Some(startup),
-    };
+    })
+}
+
+fn startup_run(s: &Scenario, startup: Startup, integrate: bool) -> Result<Outcome, Error> {
+    let spec = startup_spec(s, startup)?;
     let mut done = if integrate {
         session::with_service(spec)?
     } else {

@@ -648,6 +648,21 @@ impl World {
         self.run_startup_model(startup, false)
     }
 
+    /// 只取首次呈现的取证数据。不会生成可冒充整场结果的 Outcome。
+    ///
+    /// # Errors
+    /// 参数或环境冲突、非第一种网络布局、非真实 H.264 或仿真出错。
+    pub fn startup_prefix(
+        &self,
+        startup: crate::Startup,
+    ) -> Result<crate::StartupPrefix, WorldError> {
+        if let Some(why) = env_conflict(&self.scenario) {
+            return bad(why);
+        }
+        let spec = crate::startup_spec(&self.scenario, startup).map_err(WorldError::Run)?;
+        crate::session::startup_prefix(spec).map_err(WorldError::Run)
+    }
+
     /// 独立实验。必须在输出中保留容量模型标签，禁止与历史世界直接作回归比较。
     pub fn run_startup_model(
         &self,
