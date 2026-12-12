@@ -95,6 +95,9 @@ const PACKET_BYTES: u64 = 1200;
 #[derive(Debug, Clone)]
 pub struct Pacer {
     queue: VecDeque<Outgoing>,
+    /// 仅当队列只剩单片增量帧的校验时等待。重传和新画面可以提前结束等待。
+    #[cfg(feature = "reference-repair")]
+    parity_due: Option<Time>,
     /// 当前可发的字节数（可以为负：一个包超出额度时先发出，欠的下次补）。
     tokens: i64,
     last: Time,
@@ -108,6 +111,8 @@ impl Pacer {
     pub const fn new(now: Time) -> Self {
         Self {
             queue: VecDeque::new(),
+            #[cfg(feature = "reference-repair")]
+            parity_due: None,
             tokens: i64::MAX,
             last: now,
             probes: VecDeque::new(),
@@ -192,6 +197,10 @@ impl Pacer {
     pub fn retain(&mut self, mut keep: impl FnMut(&Outgoing) -> bool) -> usize {
         let before = self.queue.len();
         self.queue.retain(|o| keep(o));
+        #[cfg(feature = "reference-repair")]
+        if self.queue.len() != before {
+            self.parity_due = None;
+        }
         before - self.queue.len()
     }
 
@@ -216,6 +225,11 @@ impl Pacer {
         self.last = now;
     }
 
+    #[cfg(feature = "reference-repair")]
+    fn parity_wait(&self) -> Option<Time> {
+        self.parity_due.filter(|_| self.queue.len() == 1)
+    }
+
     /// 取出现在可以发的分片（`rate_bps` 是发送速率）。有探测组时先发探测包。
     pub fn pop_ready(&mut self, now: Time, rate_bps: u64) -> Vec<Outgoing> {
         self.refill(now, rate_bps);
@@ -224,9 +238,22 @@ impl Pacer {
             return out;
         }
         while self.tokens > 0 {
+            #[cfg(feature = "reference-repair")]
+            if self.parity_wait().is_some_and(|due| now < due) {
+                break;
+            }
             let Some(o) = self.queue.pop_front() else {
                 break;
             };
+            #[cfg(feature = "reference-repair")]
+            {
+                // 用一个常规反馈周期分开两个发送机会。校验仍留在原队列，已确认时可以撤销。
+                self.parity_due = self
+                    .queue
+                    .front()
+                    .filter(|p| self.queue.len() == 1 && o.protected_delta(p))
+                    .map(|_| now.plus(20_000));
+            }
             self.tokens = self
                 .tokens
                 .saturating_sub(i64::try_from(o.body.len()).unwrap_or(i64::MAX));
@@ -244,14 +271,21 @@ impl Pacer {
         if self.queue.is_empty() {
             return None;
         }
+        let due = self.token_due(now, rate_bps);
+        #[cfg(feature = "reference-repair")]
+        let due = self.parity_wait().map_or(due, |parity| due.max(parity));
+        Some(due)
+    }
+
+    fn token_due(&self, now: Time, rate_bps: u64) -> Time {
         if self.tokens > 0 {
-            return Some(now);
+            return now;
         }
         let deficit =
             u64::try_from(self.tokens.saturating_neg().saturating_add(1)).unwrap_or(u64::MAX);
         let bps = rate_bps.max(1);
         let wait = deficit.saturating_mul(8_000_000).div_ceil(bps);
-        Some(self.last.plus(wait.max(1)))
+        self.last.plus(wait.max(1))
     }
 }
 

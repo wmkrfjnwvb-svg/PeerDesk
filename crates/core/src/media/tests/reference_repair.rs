@@ -68,3 +68,68 @@ fn a_single_burst_loss_does_not_hide_the_last_change_until_another_frame() {
     assert_eq!((jobs[0].frame_id, jobs[0].ref_frame), (2, 1));
     assert_eq!(jobs[0].data, data);
 }
+
+fn held_parity() -> (Pacer, Vec<Outgoing>) {
+    let mut tx = sender();
+    let _key = frame(&mut tx, Time::ZERO, true, &[1; 256]);
+    let pair = frame(&mut tx, Time(80_000), false, &[2; 512]);
+    let mut pacer = Pacer::new(Time(80_000));
+    pacer.push(pair.clone());
+    assert_eq!(pacer.pop_ready(Time(80_000), RATE), pair[..1]);
+    (pacer, pair)
+}
+
+#[test]
+fn new_data_or_a_retry_never_waits_for_the_parity_timer() {
+    let now = Time(81_000);
+    let (mut pacer, pair) = held_parity();
+    let key = frame(&mut sender(), now, true, &[1; 256]);
+    pacer.push(key.clone());
+    assert_eq!(pacer.next_due(now, RATE), Some(now));
+    let mut expected = vec![pair[1].clone()];
+    expected.extend(key);
+    assert_eq!(pacer.pop_ready(now, RATE), expected);
+
+    let (mut pacer, pair) = held_parity();
+    let retry = Outgoing {
+        kind: PacketKind::Retransmit,
+        ..pair[0].clone()
+    };
+    pacer.push_front(vec![retry.clone()]);
+    assert_eq!(pacer.next_due(now, RATE), Some(now));
+    assert_eq!(pacer.pop_ready(now, RATE), [retry, pair[1].clone()]);
+}
+
+#[test]
+fn settled_parity_is_cancelled_and_larger_frames_keep_their_pacing() {
+    let (mut pacer, _) = held_parity();
+    assert_eq!(pacer.retain(|_| false), 1);
+    let now = Time(82_000);
+    assert_eq!(pacer.next_due(now, RATE), None);
+    let mut tx = sender();
+    let _key = frame(&mut tx, Time::ZERO, true, &[1; 256]);
+    let large = frame(&mut tx, now, false, &[2; 2048]);
+    assert!(large.len() > 2);
+    pacer.push(large.clone());
+    assert_eq!(pacer.pop_ready(now, RATE), large);
+    assert!(pacer.pop_ready(now.plus(20_000), RATE).is_empty());
+}
+
+#[test]
+fn delayed_parity_still_obeys_token_debt() {
+    let mut pacer = Pacer::new(Time::ZERO);
+    let mut tx = sender();
+    // 先耗掉大部分突发额度，增量原片发出后，令牌恢复需要超过一个反馈周期。
+    let rate = 10_000;
+    for _ in 0..2 {
+        pacer.push(frame(&mut tx, Time::ZERO, true, &[1; 1100]));
+    }
+    let pair = frame(&mut tx, Time::ZERO, false, &[2; 512]);
+    pacer.push(pair.clone());
+    let burst = pacer.pop_ready(Time::ZERO, rate);
+    assert_eq!(burst.last(), pair.first());
+    let due = pacer.next_due(Time::ZERO, rate).unwrap();
+    assert!(due > Time(20_000));
+    assert!(pacer.pop_ready(Time(20_000), rate).is_empty());
+    assert_eq!(pacer.pop_ready(due, rate), pair[1..]);
+}

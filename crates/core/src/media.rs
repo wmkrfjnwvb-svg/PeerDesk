@@ -288,6 +288,27 @@ pub struct Outgoing {
     pub fragment: Option<(u32, u16)>,
 }
 
+#[cfg(feature = "reference-repair")]
+impl Outgoing {
+    /// 单片增量帧，后面正好跟着它自己的校验。关键帧和块编码都参考自己。
+    pub(crate) fn protected_delta(&self, parity: &Self) -> bool {
+        if self.kind != PacketKind::Media
+            || self.flags != 0
+            || parity.kind != PacketKind::Media
+            || parity.flags != FLAG_PARITY
+            || self.fragment != parity.fragment
+        {
+            return false;
+        }
+        VideoHeader::decode(&mut Reader::new(&self.body)).is_ok_and(|h| {
+            h.frag_count == 1
+                && h.ref_frame != 0
+                && h.ref_frame != h.frame_id
+                && self.fragment == Some((h.frame_id, 0))
+        })
+    }
+}
+
 /// 控制数据报中的网络反馈与阶段快照分别结算。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlFeedback {
