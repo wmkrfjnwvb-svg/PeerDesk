@@ -79,6 +79,10 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             (24, true)
         }
         "cabac25" => (25, true),
+        "carry25" => (25, true),
+        "carry27" => (27, true),
+        "carry28" => (28, true),
+        "carry29" => (29, true),
         "palette25" => (25, true),
         "palette27" => (27, true),
         "palette28" => (28, true),
@@ -94,11 +98,13 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             "paced24" => FlightPolicy::Paced,
             "cold24" => FlightPolicy::ColdLoss,
             "stall24" => FlightPolicy::Stalled,
-            "palette25" | "palette27" | "palette28" | "palette29" => FlightPolicy::Windowed,
+            "carry25" | "carry27" | "carry28" | "carry29" | "palette25" | "palette27"
+            | "palette28" | "palette29" => FlightPolicy::Windowed,
             _ => FlightPolicy::Prefix,
         }),
         main_cabac,
-        palette: name.starts_with("palette"),
+        palette: name.starts_with("palette") || name.starts_with("carry"),
+        carry: name.starts_with("carry"),
     })
 }
 

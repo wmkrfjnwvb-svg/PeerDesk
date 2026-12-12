@@ -8,11 +8,11 @@ const MAX_COLORS: usize = 8;
 const MAX_PIXELS: usize = 3840 * 2160;
 const INVALID: Error = Error::Inconsistent("首图颜色层不完整或超限");
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Layer {
-    colors: Vec<u32>,
-    indices: Vec<u8>,
-    size: (usize, usize),
+    pub(super) colors: Vec<u32>,
+    pub(super) indices: Vec<u8>,
+    pub(super) size: (usize, usize),
 }
 
 fn palette(pixels: &[u32]) -> Vec<u32> {
@@ -37,7 +37,7 @@ fn palette(pixels: &[u32]) -> Vec<u32> {
 }
 
 impl Layer {
-    pub(super) fn split(source: &Screen) -> Result<Option<(Screen, Self)>, Error> {
+    pub(super) fn split(source: &Screen) -> Result<Option<(Screen, Self, u32)>, Error> {
         let pixels = source.pixels();
         if pixels.is_empty() || pixels.len() > MAX_PIXELS {
             return Ok(None);
@@ -49,31 +49,41 @@ impl Layer {
         if colors.is_empty() {
             return Ok(None);
         }
+        let (image, layer) = Self::extract(source, base, colors)?;
+        let replaced = layer.indices.iter().filter(|&&code| code != 0).count();
+        Ok((replaced * 100 >= pixels.len()).then_some((image, layer, base)))
+    }
+
+    pub(super) fn extract(
+        source: &Screen,
+        base: u32,
+        colors: &[u32],
+    ) -> Result<(Screen, Self), Error> {
+        let pixels = source.pixels();
+        if pixels.is_empty() || pixels.len() > MAX_PIXELS {
+            return Err(INVALID);
+        }
         let mut indices = Vec::with_capacity(pixels.len());
         let mut background = Vec::with_capacity(pixels.len());
-        let mut replaced = 0;
+
         for &pixel in pixels {
             if let Some(slot) = colors.iter().position(|&c| c == pixel) {
                 indices.push(u8::try_from(slot + 1).map_err(|_| INVALID)?);
                 background.push(base);
-                replaced += 1;
             } else {
                 indices.push(0);
                 background.push(pixel);
             }
         }
-        if replaced * 100 < pixels.len() {
-            return Ok(None);
-        }
         let image = Screen::from_pixels(source.width(), source.height(), background)?;
-        Ok(Some((
+        Ok((
             image,
             Self {
                 colors: colors.to_vec(),
                 indices,
                 size: (usize::from(source.width()), usize::from(source.height())),
             },
-        )))
+        ))
     }
 
     pub(super) fn compress(&self) -> Result<Vec<u8>, Error> {
@@ -86,7 +96,7 @@ impl Layer {
         Ok(bytes)
     }
 
-    pub(super) fn restore(bytes: &[u8], decoded: &Screen) -> Result<Screen, Error> {
+    pub(super) fn read(bytes: &[u8], decoded: &Screen) -> Result<Self, Error> {
         let pixels = decoded.pixels();
         if pixels.is_empty() || pixels.len() > MAX_PIXELS {
             return Err(INVALID);
@@ -108,10 +118,23 @@ impl Layer {
             usize::from(decoded.height()),
         )
         .ok_or(INVALID)?;
-        let mut image = pixels.to_vec();
-        for (pixel, code) in image.iter_mut().zip(indices) {
+        Ok(Self {
+            colors,
+            indices,
+            size: (usize::from(decoded.width()), usize::from(decoded.height())),
+        })
+    }
+
+    pub(super) fn apply(&self, decoded: &Screen) -> Result<Screen, Error> {
+        if self.size != (usize::from(decoded.width()), usize::from(decoded.height()))
+            || self.indices.len() != decoded.pixels().len()
+        {
+            return Err(INVALID);
+        }
+        let mut image = decoded.pixels().to_vec();
+        for (pixel, &code) in image.iter_mut().zip(&self.indices) {
             if let Some(n) = code.checked_sub(1) {
-                *pixel = *colors.get(usize::from(n)).ok_or(INVALID)?;
+                *pixel = *self.colors.get(usize::from(n)).ok_or(INVALID)?;
             }
         }
         Screen::from_pixels(decoded.width(), decoded.height(), image)
@@ -121,6 +144,9 @@ impl Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn restore(bytes: &[u8], decoded: &Screen) -> Result<Screen, Error> {
+        Layer::read(bytes, decoded)?.apply(decoded)
+    }
 
     #[test]
     fn restored_pixels_match_every_color_and_a_single_copy_has_no_layer() -> Result<(), Error> {
@@ -136,9 +162,9 @@ mod tests {
             })
             .collect();
         let original = Screen::from_pixels(32, 32, pixels)?;
-        let (background, layer) = Layer::split(&original)?.ok_or(INVALID)?;
+        let (background, layer, _) = Layer::split(&original)?.ok_or(INVALID)?;
         let encoded = layer.compress()?;
-        let restored = Layer::restore(&encoded, &background)?;
+        let restored = restore(&encoded, &background)?;
         assert_eq!(restored.pixels(), original.pixels());
         assert!(Layer::split(&background)?.is_none());
         Ok(())
@@ -154,14 +180,14 @@ mod tests {
         };
         let mut encoded = layer.compress()?;
         for end in 0..encoded.len() {
-            assert!(Layer::restore(encoded.get(..end).ok_or(INVALID)?, &image).is_err());
+            assert!(restore(encoded.get(..end).ok_or(INVALID)?, &image).is_err());
         }
-        assert!(Layer::restore(&encoded, &Screen::new(16, 15, 0)).is_err());
-        assert!(Layer::restore(&encoded, &Screen::new(16, 17, 0)).is_err());
+        assert!(restore(&encoded, &Screen::new(16, 15, 0)).is_err());
+        assert!(restore(&encoded, &Screen::new(16, 17, 0)).is_err());
         encoded.push(0);
-        assert!(Layer::restore(&encoded, &image).is_err());
+        assert!(restore(&encoded, &image).is_err());
         layer.indices.fill(2);
-        assert!(Layer::restore(&layer.compress()?, &image).is_err());
+        assert!(restore(&layer.compress()?, &image).is_err());
         Ok(())
     }
 }

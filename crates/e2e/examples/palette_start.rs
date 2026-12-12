@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         scenario.start_bps = 150_000;
         scenario.max_bps = 150_000;
         for (arm, palette, main_cabac, qps) in [
+            ("carry", true, true, &[30, 28, 25][..]),
             ("idr", false, false, &[25, 24][..]),
             ("palette", true, false, &[30, 29, 28, 27, 26, 25, 24][..]),
             (
@@ -44,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let experiment = Startup {
                     qp,
                     palette,
+                    carry: arm.starts_with("carry"),
                     main_cabac,
                     early_feedback: Some(FlightPolicy::Windowed),
                 };

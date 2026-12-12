@@ -74,6 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         early_feedback,
                         main_cabac,
                         palette: false,
+                        carry: false,
                     },
                 )?,
             )?;

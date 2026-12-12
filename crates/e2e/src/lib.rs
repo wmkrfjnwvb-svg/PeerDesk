@@ -336,7 +336,7 @@ impl CodecKind {
                     encoder = encoder.with_soft_backend(Box::new(backend));
                 }
                 if startup.is_some_and(|a| a.palette) {
-                    return palette::codecs(encoder);
+                    return palette::codecs(encoder, startup.is_some_and(|a| a.carry));
                 }
                 (Box::new(encoder), Box::new(H264Decoder::new()?))
             }
@@ -2005,11 +2005,14 @@ pub struct Startup {
     pub main_cabac: bool,
     /// 仅供仿真双方联合试验，在 H.264 首幅背景外附无损索引层。
     pub palette: bool,
+    /// 后续帧继续独立保留文字层，用于检查首幅到稳态的画质突变。
+    pub carry: bool,
 }
 
 /// 只改首图策略，复用完整的网络、收发、解码与显示量尺。
 pub fn run_startup(s: &Scenario, startup: Startup) -> Result<Outcome, Error> {
     if s.codec != CodecKind::H264
+        || (startup.carry && !startup.palette)
         || !(peerdesk_media::qp::MIN_QP..=peerdesk_media::qp::MAX_QP).contains(&startup.qp)
     {
         return Err(Error::InvalidArgument("首图实验需要真实 H.264 和有效 QP"));
@@ -2211,6 +2214,7 @@ mod tests {
             early_feedback: None,
             main_cabac: false,
             palette: false,
+            carry: false,
         });
         let size = |codec: CodecKind, experiment| {
             let mut tx =

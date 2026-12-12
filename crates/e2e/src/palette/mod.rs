@@ -1,8 +1,10 @@
 //! 只在命名的首图实验使用。外层容器由仿真两端同时安装，绝不直接发送给普通 H.264 对端。
 //! 首幅颜色层只改显示副本，不写入 H.264 参考帧。下一次编码须从真实已发送的背景引用。
+mod carry;
 mod indices;
 mod map;
 
+use carry::Reference;
 use map::Layer;
 use peerdesk_core::{
     screen::Screen,
@@ -15,26 +17,30 @@ use peerdesk_media::{H264Decoder, H264Encoder};
 const INVALID: Error = Error::Inconsistent("首图颜色层封装不完整");
 const SIGNATURE: &[u8] = b"PDPA\x02";
 
-pub(super) fn codecs(inner: H264Encoder) -> Result<super::Codecs, Error> {
+pub(super) fn codecs(inner: H264Encoder, carry: bool) -> Result<super::Codecs, Error> {
     let encoder = Encoder {
         inner,
         first: true,
         replace: false,
+        carry,
+        previous: None,
+        base: 0,
     };
-    Ok((Box::new(encoder), Box::new(Decoder::new()?)))
+    Ok((Box::new(encoder), Box::new(Decoder::new(carry)?)))
 }
 
 struct Encoder {
     inner: H264Encoder,
     first: bool,
     replace: bool,
+    carry: bool,
+    previous: Option<Reference>,
+    base: u32,
 }
 
 fn attach(frame: &mut EncodedFrame, layer: &[u8], source: &Screen) -> Result<(), Error> {
     let (header, h264) = FrameHeader::parse(&frame.payload)?;
-    if !header.key
-        || !frame.key
-        || (header.width, header.height) != (source.width(), source.height())
+    if header.key != frame.key || (header.width, header.height) != (source.width(), source.height())
     {
         return Err(INVALID);
     }
@@ -72,16 +78,32 @@ impl VideoEncoder for Encoder {
         changed: bool,
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
-        if std::mem::take(&mut self.first) {
-            if let Some((bg, layer)) = Layer::split(source)? {
-                let mut frame = self
-                    .inner
-                    .encode(id, &bg, changed, budget)?
-                    .ok_or(INVALID)?;
+        let candidate = if std::mem::take(&mut self.first) {
+            Layer::split(source)?
+        } else if let Some(last) = self.previous.as_ref() {
+            let (bg, layer) = Layer::extract(source, self.base, &last.layer.colors)?;
+            Some((bg, layer, self.base))
+        } else {
+            None
+        };
+        if let Some((bg, layer, base)) = candidate {
+            let Some(mut frame) = self.inner.encode(id, &bg, changed, budget)? else {
+                return Ok(None);
+            };
+            if self.carry {
+                self.base = base;
+                let current = Reference { id, layer };
+                let data = current.pack(self.previous.as_ref(), frame.key)?;
+                attach(&mut frame, &data, source)?;
+                self.previous = Some(current);
+            } else {
+                if !frame.key {
+                    return Err(INVALID);
+                }
                 attach(&mut frame, &layer.compress()?, source)?;
                 self.replace = true;
-                return Ok(Some(frame));
             }
+            return Ok(Some(frame));
         }
         // 下一帧是完整桌面。即使应用没有变化，也必须让编码器看见与背景的差异。
         let frame = self
@@ -105,9 +127,15 @@ impl VideoEncoder for Encoder {
         self.inner.set_picture(limits);
     }
     fn set_scale(&mut self, scale: u16) {
+        if scale != 1000 && self.previous.take().is_some() {
+            self.replace = true;
+        }
         self.inner.set_scale(scale);
     }
     fn set_view(&mut self, view: Option<(u16, u16)>) {
+        if view.is_some() && self.previous.take().is_some() {
+            self.replace = true;
+        }
         self.inner.set_view(view);
     }
     fn set_rate_stale(&mut self, stale: bool) {
@@ -130,13 +158,17 @@ impl VideoEncoder for Encoder {
 struct Decoder {
     inner: H264Decoder,
     overlay: Option<Screen>,
+    carry: bool,
+    previous: Option<Reference>,
 }
 
 impl Decoder {
-    fn new() -> Result<Self, Error> {
+    fn new(carry: bool) -> Result<Self, Error> {
         Ok(Self {
             inner: H264Decoder::new()?,
             overlay: None,
+            carry,
+            previous: None,
         })
     }
 }
@@ -144,7 +176,7 @@ impl Decoder {
 impl VideoDecoder for Decoder {
     fn decode(&mut self, header: &FrameHeader, data: &[u8]) -> Result<Option<&Screen>, Error> {
         let (h264, layer) = separate(data)?;
-        if layer.is_some() && (!header.key || header.codec != Codec::H264) {
+        if layer.is_some() && ((!header.key && !self.carry) || header.codec != Codec::H264) {
             return Err(INVALID);
         }
         let Some(background) = self.inner.decode(header, h264)? else {
@@ -153,9 +185,20 @@ impl VideoDecoder for Decoder {
             }
             return Ok(None);
         };
-        self.overlay = layer
-            .map(|bytes| Layer::restore(bytes, background))
-            .transpose()?;
+        self.overlay = match layer {
+            Some(data) if self.carry => {
+                let received =
+                    Reference::unpack(data, background, self.previous.take(), header.key)?;
+                let image = received.layer.apply(background)?;
+                self.previous = Some(received);
+                Some(image)
+            }
+            Some(data) => Some(Layer::read(data, background)?.apply(background)?),
+            None => {
+                self.previous = None;
+                None
+            }
+        };
         Ok(self.overlay.as_ref().or(Some(background)))
     }
     fn screen(&self) -> Option<&Screen> {
@@ -188,6 +231,7 @@ mod tests {
             H264Encoder::new(30)
                 .with_hardware(software_only)
                 .with_startup_qp(Some(24)),
+            false,
         )?;
         let desktop = RealisticDesktop::new(640, 360, 1)?;
         let original = desktop.screen();
