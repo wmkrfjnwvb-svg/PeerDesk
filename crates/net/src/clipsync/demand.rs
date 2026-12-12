@@ -73,6 +73,11 @@ impl Demand {
         self.queue.pop_front()
     }
     fn send(&mut self, action: FileAction) -> Result<(), NetError> {
+        // Withdraw 是共享方对整代文件的撤销。迟到的 Fetch 不能再读这一代，
+        // 也不能因为答复了旧请求而撤销新一代。粘贴方的 Stop 只结束本次读取。
+        if let FileAction::Withdraw { id } = &action {
+            let _ = self.source.take_if(|source| source.id == *id);
+        }
         self.queue.push_back(action.message()?);
         Ok(())
     }
