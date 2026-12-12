@@ -1,4 +1,4 @@
-//! 由本机客户端显式拉起，一次授权、一次截图。标准输出只写协议消息。
+//! 由本机客户端显式拉起，一次授权、一次操作。标准输出只写协议消息。
 mod protocol;
 
 use std::io::{self, Write};
@@ -6,12 +6,18 @@ use std::io::{self, Write};
 use crate::{remote, EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 
 pub(crate) fn run(args: &[String], out: &mut dyn Write) -> u8 {
-    let capture = match remote::mcp_capture(args) {
+    let permit = if args.iter().any(|s| s == "--allow-screenshot") {
+        remote::mcp_capture(args).map(|job| protocol::Permit::Screen(Box::pin(job)))
+    } else {
+        remote::transfer::prepare(args)
+            .map(|(direction, job)| protocol::Permit::File(direction, Box::pin(job)))
+    };
+    let capture = match permit {
         Ok(capture) => capture,
         Err(_) => {
             let _ = writeln!(
                 io::stderr().lock(),
-                "MCP 未启动。请检查 --allow-screenshot、设备和服务器指纹及 PEERDESK_PASSWORD。"
+                "MCP 未启动。请检查单次授权选项、设备和服务器指纹及 PEERDESK_PASSWORD。"
             );
             return EXIT_USAGE;
         }

@@ -1,5 +1,7 @@
 //! 真实连接的命令：`host`、`connect`、`bench-transport`。
 
+pub(crate) mod transfer;
+
 use std::collections::VecDeque;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -567,7 +569,7 @@ struct ConnectArgs {
     send: Option<PathBuf>,
     auth: Auth,
     snapshot: Option<PathBuf>,
-    snapshot_tool: bool,
+    restricted_tool: bool,
     region: Option<snapshot::Rect>,
     /// 看到第一帧之后输入的一行字（后面自动回车）。
     type_line: Option<String>,
@@ -629,7 +631,7 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
         send: None,
         auth: password_from_env().map_or(Auth::Open, Auth::Password),
         snapshot: None,
-        snapshot_tool: false,
+        restricted_tool: false,
         region: None,
         account: String::new(),
         type_line: None,
@@ -730,18 +732,7 @@ fn skipped_lines(skipped: &[Skipped]) -> Vec<String> {
     skipped.iter().map(|s| format!("跳过：{s}")).collect()
 }
 
-async fn connect_async(args: ConnectArgs, out: &mut dyn Write) -> Result<Option<Screen>, NetError> {
-    let policy = Policy::recommended();
-    let identity = Identity::load_or_create(&args.data_dir)?;
-    let upload = match args.send.as_deref().map(plan_upload).transpose()? {
-        Some((upload, skipped)) => {
-            for line in skipped_lines(&skipped) {
-                let _ = writeln!(out, "{line}");
-            }
-            Some(upload)
-        }
-        None => None,
-    };
+fn bind_client(args: &ConnectArgs, identity: &Identity, policy: &Policy) -> Result<Node, NetError> {
     // 通过服务器连接时用双栈端口（IPv6 的候选路径也能探测）；直接连地址时跟它同一地址族。
     // 系统不支持 IPv6 时退回 IPv4。
     let v4: SocketAddr = ([0, 0, 0, 0], 0).into();
@@ -749,32 +740,24 @@ async fn connect_async(args: ConnectArgs, out: &mut dyn Write) -> Result<Option<
         Target::Addr(addr) if addr.is_ipv4() => v4,
         Target::Addr(_) | Target::Device { .. } => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
     };
-    let node = Node::bind_first(&[bind, v4], &identity, &policy)?;
-    // 取消截图会直接丢弃 future，不能只依赖 await 后面的正常收尾路径。
-    struct CloseOnDrop<'a>(&'a Node);
-    impl Drop for CloseOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.close();
-        }
-    }
-    let closing = CloseOnDrop(&node);
-    let result = connect_session(&node, &identity, &policy, args, upload, out).await;
-    drop(closing);
-    // 常规收尾等关闭通知送达，避免对端一直等到超时。
-    let _ = tokio::time::timeout(Duration::from_millis(500), node.wait_idle()).await;
-    result
+    Node::bind_first(&[bind, v4], identity, policy)
 }
 
-async fn connect_session(
+// 取消操作会直接丢弃 future，不能只依赖 await 后面的正常收尾路径。
+struct CloseOnDrop<'a>(&'a Node);
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+async fn dial_client(
     node: &Node,
-    identity: &Identity,
-    policy: &Policy,
-    args: ConnectArgs,
-    upload: Option<Upload>,
+    args: &ConnectArgs,
     out: &mut dyn Write,
-) -> Result<Option<Screen>, NetError> {
+) -> Result<(peerdesk_net::Link, Option<peerdesk_net::rendezvous::Shim>), NetError> {
     // 走中继时的本机转发器要保持到会话结束。
-    let (link, _shim) = match args.target {
+    Ok(match args.target {
         Target::Addr(addr) => (node.connect(addr, args.pin.as_ref()).await?, None),
         Target::Device {
             server,
@@ -784,8 +767,8 @@ async fn connect_session(
             warn_unpinned_server(out, &server);
             // 配置的服务器在前，缓存的其他集群节点在后：前面的连不上就换下一个。
             let mut servers = vec![server];
-            // 截图工具只访问显式指定且校验指纹的信令服务器。
-            if !args.snapshot_tool {
+            // 授权工具只访问显式指定且校验指纹的信令服务器。
+            if !args.restricted_tool {
                 servers.extend(
                     load_nodes(&args.data_dir)
                         .into_iter()
@@ -795,7 +778,7 @@ async fn connect_session(
             let consent = relay_consent(args.relay);
             let dialed =
                 dial_with(node, &servers, &device, policy, &args.account, &consent).await?;
-            if !args.snapshot_tool {
+            if !args.restricted_tool {
                 if let Ok(nodes) = fetch_nodes(node, &server).await {
                     if !nodes.is_empty() {
                         let _ = save_nodes(&args.data_dir, &nodes);
@@ -839,7 +822,39 @@ async fn connect_session(
             let _ = writeln!(out, "直连失败原因  {why}");
             (dialed.link, dialed.shim)
         }
+    })
+}
+
+async fn connect_async(args: ConnectArgs, out: &mut dyn Write) -> Result<Option<Screen>, NetError> {
+    let policy = Policy::recommended();
+    let identity = Identity::load_or_create(&args.data_dir)?;
+    let upload = match args.send.as_deref().map(plan_upload).transpose()? {
+        Some((upload, skipped)) => {
+            for line in skipped_lines(&skipped) {
+                let _ = writeln!(out, "{line}");
+            }
+            Some(upload)
+        }
+        None => None,
     };
+    let node = bind_client(&args, &identity, &policy)?;
+    let closing = CloseOnDrop(&node);
+    let result = connect_session(&node, &identity, &policy, args, upload, out).await;
+    drop(closing);
+    // 常规收尾等关闭通知送达，避免对端一直等到超时。
+    let _ = tokio::time::timeout(Duration::from_millis(500), node.wait_idle()).await;
+    result
+}
+
+async fn connect_session(
+    node: &Node,
+    identity: &Identity,
+    policy: &Policy,
+    args: ConnectArgs,
+    upload: Option<Upload>,
+    out: &mut dyn Write,
+) -> Result<Option<Screen>, NetError> {
+    let (link, _shim) = dial_client(node, &args, out).await?;
     let _ = writeln!(out, "已连接 {}", link.remote_addr());
     let _ = writeln!(out, "对端指纹 {}", to_hex(link.peer_fingerprint()));
     if args.pin.is_none() {
@@ -901,7 +916,7 @@ async fn connect_session(
         task.abort();
     }
 
-    if args.snapshot_tool {
+    if args.restricted_tool {
         return Ok(report.screen);
     }
     let lines = [
@@ -966,9 +981,9 @@ fn type_line_events(line: &str) -> Vec<InputEvent> {
     ]
 }
 
-/// 截图工具只从环境读取密码，沿用控制端握手和被控端的授权决定。
+/// 授权工具只从环境读取密码，沿用控制端握手和被控端的授权决定。
 /// 设备码要依赖服务器给出设备身份，工具模式要求调用方直接提供预期指纹。
-fn authorize_snapshot(args: &ConnectArgs) -> Result<(), Failure> {
+fn authorize_tool(args: &ConnectArgs) -> Result<(), Failure> {
     if args.send.is_some()
         || args.type_line.is_some()
         || !args.account.is_empty()
@@ -1012,8 +1027,8 @@ fn screenshot_args(args: &[String], output: ScreenshotOutput) -> Result<ConnectA
     };
     let values = snapshot::tool_args(args, marker, &allowed)?;
     let mut parsed = parse_connect(&values).map_err(|_| Failure::Usage)?;
-    authorize_snapshot(&parsed)?;
-    parsed.snapshot_tool = true;
+    authorize_tool(&parsed)?;
+    parsed.restricted_tool = true;
     Ok(parsed)
 }
 
@@ -1306,11 +1321,11 @@ mod tests {
         let mut args =
             parse_connect(&strings(&["127.0.0.1:1", "--snapshot", "image.bmp"])).unwrap();
         args.auth = Auth::Password("test-password".into());
-        assert_eq!(authorize_snapshot(&args), Err(Failure::PinRequired));
+        assert_eq!(authorize_tool(&args), Err(Failure::PinRequired));
         args.pin = Some([1; 32]);
-        assert!(authorize_snapshot(&args).is_ok());
+        assert!(authorize_tool(&args).is_ok());
         args.auth = Auth::Open;
-        assert_eq!(authorize_snapshot(&args), Err(Failure::AuthRequired));
+        assert_eq!(authorize_tool(&args), Err(Failure::AuthRequired));
         let mut args = parse_connect(&strings(&[
             "--server",
             "127.0.0.1:1",
@@ -1321,17 +1336,17 @@ mod tests {
         ]))
         .unwrap();
         args.auth = Auth::Password("test-password".into());
-        assert_eq!(authorize_snapshot(&args), Err(Failure::PinRequired));
+        assert_eq!(authorize_tool(&args), Err(Failure::PinRequired));
         if let Target::Device { server, .. } = &mut args.target {
             server.pin = Some([2; 32]);
         }
-        assert!(authorize_snapshot(&args).is_ok());
+        assert!(authorize_tool(&args).is_ok());
         if let Target::Device { device, .. } = &mut args.target {
             *device = Lookup::Code(123_456_789);
         }
-        assert_eq!(authorize_snapshot(&args), Err(Failure::PinRequired));
+        assert_eq!(authorize_tool(&args), Err(Failure::PinRequired));
         args.seconds = 0;
-        assert_eq!(authorize_snapshot(&args), Err(Failure::Usage));
+        assert_eq!(authorize_tool(&args), Err(Failure::Usage));
     }
 
     #[test]
