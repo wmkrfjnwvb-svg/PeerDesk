@@ -105,12 +105,13 @@ class ScreenshotsTest {
         var s = UiState(
             phase = Phase.Session, route = Route.Direct,
             peer = CoreEvent.Peer(PeerOs.Windows, "Office-PC"),
+            displaySupport = CoreEvent.Display(), hostViewOnly = false,
             quality = quality(),
             containerW = e.wPx.toFloat(), containerH = e.hPx.toFloat(),
             mouseSizes = e.sizes,
             // 工具条下沿：大约两行（按钮行加状态行）
             toolbarBottom = e.dp(if (landscape) 96f else 104f),
-        ).mod()
+        ).resetInput(0).mod()
         // 和真实流程一样：按边距夹住平移
         s = s.copy(view = clampState(s.view, s.containerW, s.containerH, s.aspect, s.insets))
         return s
@@ -172,12 +173,16 @@ class ScreenshotsTest {
         add(Shot("toolbar-normal", "session") { e ->
             Remote(e, session(e) { copy(displaySupport = display) })
         })
-        add(Shot("display-options", "session") {
+        add(Shot("view-only-host", "session") { e ->
+            Remote(e, session(e) { hostRestriction(true, 0) })
+        })
+        add(Shot("display-options", "session") { e ->
+            val state = session(e) { copy(
+                displaySupport = display, quality = quality(fps = 28),
+                display = DisplayPreferences(FpsLimit.F60, PictureQuality.Hd, PictureMode.Design, ResolutionLimit.P1080),
+            ) }
             Box(Modifier.fillMaxSize().background(Color(0xFF101C30)), contentAlignment = Alignment.Center) {
-                DisplayPanel(
-                    display, DisplayPreferences(FpsLimit.F60, PictureQuality.Hd, PictureMode.Design, ResolutionLimit.P1080),
-                    quality(fps = 28), change = { false }, close = {},
-                )
+                DisplayPanel(state, change = { false }, viewOnly = { false }, close = {})
             }
         })
         add(Shot("toolbar-network-router", "session") { e ->
@@ -191,10 +196,10 @@ class ScreenshotsTest {
         })
         add(Shot("toolbar-hidden", "session") { e -> Remote(e, session(e) { copy(toolbarVisible = false) }) })
         add(Shot("reconnecting", "session") { e ->
-            Remote(e, session(e) { copy(reconnecting = CoreEvent.Reconnecting(2, "connection lost：10 秒没有收到对端的数据", Reason.NetworkLost)) })
+            Remote(e, session(e) { retrying(CoreEvent.Reconnecting(2, "connection lost：10 秒没有收到对端的数据", Reason.NetworkLost)) })
         })
         add(Shot("reconnecting-device-offline", "session") { e ->
-            Remote(e, session(e) { copy(reconnecting = CoreEvent.Reconnecting(3, "连接失败：设备不在线", Reason.DeviceOffline)) })
+            Remote(e, session(e) { retrying(CoreEvent.Reconnecting(3, "连接失败：设备不在线", Reason.DeviceOffline)) })
         })
         add(Shot("connecting-no-picture", "session") { e ->
             Remote(e, session(e) { copy(code = "123456789", quality = null, peer = null, route = Route.Unknown) }, placeholder = false)

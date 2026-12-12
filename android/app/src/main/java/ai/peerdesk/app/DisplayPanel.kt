@@ -14,15 +14,19 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -34,7 +38,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -47,28 +50,30 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
 @Composable
-internal fun DisplayButton(ui: UiState, change: (DisplayChoice) -> Boolean) {
-    val support = ui.displaySupport?.takeIf { it.available } ?: return
+internal fun DisplayButton(ui: UiState, change: (DisplayChoice) -> Boolean, viewOnly: (Boolean) -> Boolean) {
+    if (!ui.verified) return
     var open by remember { mutableStateOf(false) }
     IconButton(onClick = { open = true }) {
-        Icon(painterResource(R.drawable.ic_desktop), stringResource(R.string.display_title), tint = Color.White)
+        Icon(Icons.Filled.Settings, stringResource(R.string.display_title), tint = Color.White)
     }
     if (open) {
         // 单独的窗口接管触摸和返回键，避免滚动选项时误操作远端桌面。
         Dialog(onDismissRequest = { open = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            DisplayPanel(support, ui.display, ui.quality, change) { open = false }
+            DisplayPanel(ui, change, viewOnly) { open = false }
         }
     }
 }
 
 @Composable
 internal fun DisplayPanel(
-    support: CoreEvent.Display,
-    current: DisplayPreferences,
-    stream: CoreEvent.Quality?,
+    ui: UiState,
     change: (DisplayChoice) -> Boolean,
+    viewOnly: (Boolean) -> Boolean,
     close: () -> Unit,
 ) {
+    val support = ui.displaySupport ?: return
+    val current = ui.display
+    val stream = ui.quality
     val colors = MaterialTheme.colorScheme
     val styles = MaterialTheme.typography
     Surface(
@@ -93,7 +98,8 @@ internal fun DisplayPanel(
                 Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                InputSetting(ui, viewOnly)
+                if (support.available) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (stream != null && stream.width > 0 && stream.height > 0) {
                         Text(
                             stringResource(R.string.display_sample, stream.width, stream.height, stream.fps),
@@ -115,6 +121,49 @@ internal fun DisplayPanel(
                     Note(R.string.display_resolution_hint)
                 }
             }
+        }
+    }
+}
+
+/** 仅主机明确允许时提供开关。限制提示不可点击，避免暗示能在本机解除。 */
+@Composable
+private fun InputSetting(ui: UiState, change: (Boolean) -> Boolean) {
+    val colors = MaterialTheme.colorScheme
+    var failed by remember(ui.hostViewOnly, ui.localViewOnly) { mutableStateOf(false) }
+    val toggle = if (ui.hostViewOnly == false) {
+        Modifier.toggleable(value = ui.localViewOnly, role = Role.Switch) { failed = !change(it) }
+    } else Modifier
+    val title = when (ui.hostViewOnly) {
+        true -> R.string.view_only_host
+        false -> R.string.view_only
+        null -> R.string.view_only_pending
+    }
+    val hint = when (ui.hostViewOnly) {
+        true -> R.string.view_only_restricted
+        false -> R.string.view_only_hint
+        null -> R.string.view_only_wait
+    }
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .background(colors.surfaceVariant.copy(alpha = 0.55f)).then(toggle)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(stringResource(title), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            if (ui.hostViewOnly == false) {
+                Switch(checked = ui.localViewOnly, onCheckedChange = null)
+            } else {
+                Icon(Icons.Filled.Lock, null, tint = colors.primary)
+            }
+        }
+        Note(hint)
+        if (failed) {
+            Text(
+                stringResource(R.string.view_only_failed),
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = colors.error, style = MaterialTheme.typography.bodyMedium,
+            )
         }
     }
 }

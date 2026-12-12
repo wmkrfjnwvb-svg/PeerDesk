@@ -22,9 +22,17 @@
     <string name="toolbar_hide">收起工具条</string>
     <string name="toolbar_show">展开工具条</string>
 
-    <!-- 会话显示偏好 -->
-    <string name="display_title">显示偏好</string>
-    <string name="display_close">关闭显示偏好</string>
+    <!-- 会话设置 -->
+    <string name="display_title">会话设置</string>
+    <string name="display_close">关闭会话设置</string>
+    <string name="view_only">仅观看</string>
+    <string name="view_only_active">仅观看 · 可在会话设置中恢复控制</string>
+    <string name="view_only_hint">暂停本次会话的远程输入。仍可拖动画面、双指缩放。</string>
+    <string name="view_only_host">对方仅允许观看</string>
+    <string name="view_only_restricted">只有对方能开放控制权限。仍可拖动画面、双指缩放。</string>
+    <string name="view_only_pending">正在等待对方确认控制权限</string>
+    <string name="view_only_wait">等待期间仍可拖动画面、双指缩放。</string>
+    <string name="view_only_failed">未能切换模式，请重试。</string>
     <string name="display_sample">最近画面 · %1$d × %2$d · %3$d fps</string>
     <string name="display_hint">仅限本次会话。实际画面受被控端设置和网络限制。</string>
     <string name="display_failed">偏好发送失败，请重试。</string>

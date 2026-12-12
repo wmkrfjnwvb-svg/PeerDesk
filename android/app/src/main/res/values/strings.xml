@@ -24,9 +24,17 @@
     <string name="toolbar_hide">Hide toolbar</string>
     <string name="toolbar_show">Show toolbar</string>
 
-    <!-- 会话显示偏好 -->
-    <string name="display_title">Display preferences</string>
-    <string name="display_close">Close display preferences</string>
+    <!-- 会话设置 -->
+    <string name="display_title">Session settings</string>
+    <string name="display_close">Close session settings</string>
+    <string name="view_only">View only</string>
+    <string name="view_only_active">View only · Resume control in session settings</string>
+    <string name="view_only_hint">Pause remote input for this session. You can still drag to pan and pinch to zoom.</string>
+    <string name="view_only_host">View only · Set by host</string>
+    <string name="view_only_restricted">Only the host can allow control. You can still drag to pan and pinch to zoom.</string>
+    <string name="view_only_pending">Waiting for input permission</string>
+    <string name="view_only_wait">You can pan and zoom while the host confirms your access.</string>
+    <string name="view_only_failed">Couldn’t switch modes. Try again.</string>
     <string name="display_sample">Last sample · %1$d × %2$d · %3$d fps</string>
     <string name="display_hint">For this session only. The host and network may limit what you receive.</string>
     <string name="display_failed">Couldn’t send your preference. Try again.</string>
