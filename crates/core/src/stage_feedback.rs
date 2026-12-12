@@ -269,6 +269,15 @@ impl Latest {
         )
     }
 }
+/// 按顺序发出普通控制包及带阶段记录的控制包。合并时只有后者。
+#[derive(Debug, Default)]
+pub struct ControlBatch {
+    pub network: Option<Vec<u8>>,
+    pub stage: Option<Vec<u8>>,
+    /// 相对单发原反馈增加的数据报字节，计入额外的包头。
+    pub added: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct Outbox {
     pending: Option<(Record, Time)>,
@@ -298,6 +307,39 @@ impl Outbox {
             report_age: DurationUs::measured(now.since(at)),
         })
     }
+    /// 同一份网络反馈只能消费一次。合并超长时先发原包，再试单独发送耗时记录。
+    /// 只有调用方确实提交了阶段包，才调用 submitted 清除待发状态。
+    #[must_use]
+    pub fn prepare(&self, now: Time, network: Option<Vec<u8>>, limit: usize) -> ControlBatch {
+        use crate::proto::HEADER_LEN;
+        if !self.dirty() {
+            return ControlBatch {
+                network,
+                ..ControlBatch::default()
+            };
+        }
+        if let Some(bytes) = self
+            .envelope(now, network.clone())
+            .and_then(|e| e.encode(limit))
+        {
+            let original = network
+                .as_ref()
+                .map_or(0, |packet| packet.len() + HEADER_LEN);
+            return ControlBatch {
+                network: None,
+                added: bytes.len() + HEADER_LEN - original,
+                stage: Some(bytes),
+            };
+        }
+        let stage = self.envelope(now, None).and_then(|e| e.encode(limit));
+        let added = stage.as_ref().map_or(0, |packet| packet.len() + HEADER_LEN);
+        ControlBatch {
+            network,
+            stage,
+            added,
+        }
+    }
+
     pub fn submitted(&mut self) {
         self.dirty = false;
     }
