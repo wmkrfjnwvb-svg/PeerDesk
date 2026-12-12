@@ -1628,7 +1628,7 @@ impl Viewer {
                     ui.label(text(quota, font::SMALL, Weight::Medium).color(p.accent.text));
                 }
                 ui.add_space(space::S6);
-                ui.checkbox(&mut self.relay_remember, s.relay_remember);
+                super::theme::checkbox(ui, &p, &mut self.relay_remember, s.relay_remember, true);
                 ui.add_space(space::S10);
                 ui.horizontal(|ui| {
                     ui.label(text(&d.countdown, font::CAPTION, Weight::Regular).color(p.muted));

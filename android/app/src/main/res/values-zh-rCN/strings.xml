@@ -92,8 +92,8 @@
     <string name="reason_network_lost_fix">检查网络后重试；PeerDesk 会先自动重连几次。</string>
     <string name="reason_relay_quota_cause">免费中继的流量额度暂时用完了。</string>
     <string name="reason_relay_quota_fix">过几分钟再试；直连不受这个限制。</string>
-    <string name="reason_relay_declined_cause">直连打不通，这次没有用中继。</string>
-    <string name="reason_relay_declined_fix">重试时选“使用中继连接”，或者在设置的网络里把“打不通时”改成自动用中继；换个网络也可能直连。</string>
+    <string name="reason_relay_declined_cause">本次直连失败，未使用中继。</string>
+    <string name="reason_relay_declined_fix">重试时选择“使用中继连接”，或在设置的网络页选择“自动中继”。</string>
     <string name="reason_port_in_use_cause">本机的端口被占用了（也许另一个 PeerDesk 正在运行）。</string>
     <string name="reason_port_in_use_fix">关掉另一个 PeerDesk，或者在设置里换一个端口。</string>
     <string name="reason_cancelled_cause">你断开了连接。</string>

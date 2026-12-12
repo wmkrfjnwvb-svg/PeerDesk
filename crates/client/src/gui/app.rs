@@ -578,7 +578,8 @@ impl App {
         if let update::State::Available(_) = self.updater.state {
             ui.painter().circle_filled(
                 response.rect.right_top() + egui::vec2(-space::S4, space::S6),
-                space::S4, p.accent.solid,
+                space::S4,
+                p.accent.solid,
             );
         }
         let mut check = None;
@@ -1108,9 +1109,12 @@ impl App {
                         Some(Err(e)) => Some(e.to_string()),
                         Some(Ok(_)) | None => None,
                     };
-                    let r = ui.add_enabled(
+                    let r = theme::checkbox(
+                        ui,
+                        p,
+                        &mut self.remember_password,
+                        s.remember_password,
                         blocked.is_none(),
-                        egui::Checkbox::new(&mut self.remember_password, s.remember_password),
                     );
                     match blocked {
                         Some(why) => {
@@ -3523,8 +3527,13 @@ impl App {
             let _ = muted(ui, p, s.relay_hint);
             ui.add_space(space::S8);
             let mut chosen = self.relay_policy;
-            for policy in super::settings::RelayPolicy::ALL {
-                theme::radio(ui, p, &mut chosen, policy, policy.label(s));
+            let options = super::settings::RelayPolicy::ALL.map(|policy| (policy, policy.label(s)));
+            if ui.available_width() >= 410.0 {
+                segmented(ui, p, &mut chosen, &options);
+            } else {
+                for (policy, label) in options {
+                    theme::radio(ui, p, &mut chosen, policy, label);
+                }
             }
             if chosen != self.relay_policy {
                 self.relay_policy = chosen;

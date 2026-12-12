@@ -889,6 +889,56 @@ pub fn primary_button_width(
     response
 }
 
+/// 使用原生复选框，保留键盘、标签热区和读屏支持。仅在控件内部设置颜色。
+pub fn checkbox(
+    ui: &mut Ui,
+    p: &Palette,
+    value: &mut bool,
+    label: &str,
+    enabled: bool,
+) -> Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().icon_width = space::S16;
+        ui.spacing_mut().icon_width_inner = space::S10;
+        ui.spacing_mut().icon_spacing = space::S8;
+        let w = &mut ui.visuals_mut().widgets;
+        for (style, hot) in [
+            (&mut w.inactive, false),
+            (&mut w.hovered, true),
+            (&mut w.active, true),
+        ] {
+            style.corner_radius = CornerRadius::same(4);
+            style.fg_stroke = Stroke::new(size::LINE_STRONG, p.on_accent);
+            style.bg_fill = match (*value, hot) {
+                (true, true) => lerp(p.accent.solid, p.ink, 0.12),
+                (true, false) => p.accent.solid,
+                (false, true) => p.accent.soft,
+                (false, false) => p.surface,
+            };
+            style.bg_stroke = if *value {
+                Stroke::NONE
+            } else {
+                Stroke::new(size::LINE, if hot { p.ring } else { p.muted })
+            };
+        }
+        let caption = text(label, font::SMALL, Weight::Regular).color(p.ink);
+        let response = ui.add_enabled(enabled, egui::Checkbox::new(value, caption));
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect.expand(space::S2),
+                radius::CONTROL,
+                Stroke::new(size::LINE_STRONG, p.ring),
+                StrokeKind::Outside,
+            );
+        }
+        if response.changed() {
+            ui.ctx().request_repaint();
+        }
+        response
+    })
+    .inner
+}
+
 /// 单选项：圆圈的边框用 `muted` 色，在面色底上对比度不低于 3:1（WCAG 非文字对比度），
 /// 没选中的圈在浅色、深色两套里都看得清。
 pub fn radio<T: PartialEq>(
@@ -1216,7 +1266,11 @@ pub fn segmented<T: Copy + PartialEq>(
 ) -> bool {
     let mut changed = false;
     Frame::new()
-        .fill(p.track)
+        .fill(if p.dark {
+            p.track
+        } else {
+            lerp(p.surface, p.track, 0.62)
+        })
         .corner_radius(radius::TRACK)
         .inner_margin(pad(size::TRACK_INSET, size::TRACK_INSET))
         .show(ui, |ui| {
@@ -1231,19 +1285,37 @@ pub fn segmented<T: Copy + PartialEq>(
                 for (value, label) in ordered {
                     let selected = *current == *value;
                     let (fill, color, weight) = if selected {
-                        (p.accent.soft, p.accent.text, Weight::Medium)
+                        (p.surface, p.accent.text, Weight::Semibold)
                     } else {
-                        (Color32::TRANSPARENT, p.muted, Weight::Regular)
+                        (Color32::TRANSPARENT, p.muted, Weight::Medium)
                     };
                     let button = egui::Button::new(text(*label, font::BODY, weight).color(color))
                         .fill(fill)
-                        .stroke(Stroke::NONE)
+                        .stroke(if selected {
+                            Stroke::new(size::LINE, p.line)
+                        } else {
+                            Stroke::NONE
+                        })
                         .corner_radius(radius::CONTROL);
                     let response =
                         add_button(ui, button, Vec2::new(0.0, size::SEGMENT), space::S10, true);
                     response.widget_info(|| {
                         WidgetInfo::selected(WidgetType::RadioButton, true, selected, *label)
                     });
+                    if response.has_focus() {
+                        ui.painter().rect_stroke(
+                            response.rect,
+                            radius::CONTROL,
+                            Stroke::new(size::LINE_STRONG, p.ring),
+                            StrokeKind::Inside,
+                        );
+                    } else if !selected && response.hovered() {
+                        ui.painter().rect_filled(
+                            response.rect,
+                            radius::CONTROL,
+                            p.ink.gamma_multiply(0.045),
+                        );
+                    }
                     if response.clicked() && !selected {
                         *current = *value;
                         changed = true;
@@ -1320,6 +1392,26 @@ mod tests {
         let rect = frames(vec![vec![]], draw)[0].rect;
         let click = rect.right_center() - Vec2::new(space::S6, 0.);
         assert!(frames(vec![vec![], click_at(click)], draw)[1].clicked());
+    }
+
+    #[test]
+    fn checkboxes_share_the_label_hit_area_and_respect_disabled_state() {
+        for enabled in [true, false] {
+            let mut selected = false;
+            let mut draw = |ui: &mut Ui| {
+                let p = Palette::of(ui.ctx());
+                let before = ui.spacing().icon_width;
+                let r = checkbox(ui, &p, &mut selected, "Remember password", enabled);
+                assert_eq!(ui.spacing().icon_width, before);
+                r
+            };
+            let rect = frames(vec![vec![]], &mut draw)[0].rect;
+            let click = rect.right_center() - Vec2::new(space::S6, 0.);
+            let responses = frames(vec![vec![], click_at(click), vec![]], draw);
+            assert_eq!(selected, enabled);
+            assert_eq!(responses[1].changed(), enabled);
+            assert!(!responses[2].changed());
+        }
     }
 
     #[test]

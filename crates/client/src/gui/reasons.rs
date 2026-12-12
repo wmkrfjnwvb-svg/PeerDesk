@@ -80,8 +80,8 @@ const fn zh(reason: Reason) -> ReasonText {
             "过几分钟再试；直连不受这个限制。",
         ),
         Reason::RelayDeclined => t(
-            "直连打不通，这次没有用中继。",
-            "重试时选“使用中继连接”，或者在设置的网络里把“打不通时”改成自动用中继；换个网络也可能直连。",
+            "本次直连失败，未使用中继。",
+            "重试时选择“使用中继连接”，或在设置的网络页选择“自动中继”。",
         ),
         Reason::PortInUse => t(
             "本机的端口被占用了（也许另一个 PeerDesk 正在运行）。",
@@ -152,7 +152,7 @@ const fn en(reason: Reason) -> ReasonText {
         ),
         Reason::RelayDeclined => t(
             "A direct connection could not be made, and the relay was not used this time.",
-            "Try again and choose “Connect via relay”, or set “When direct fails” to use the relay automatically in Network settings. Another network may connect directly.",
+            "Try again and choose “Connect via relay”, or select “Auto relay” in Network settings.",
         ),
         Reason::PortInUse => t(
             "The port on this computer is in use (maybe another PeerDesk is running).",
