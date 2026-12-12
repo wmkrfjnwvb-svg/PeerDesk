@@ -1,7 +1,8 @@
 import Foundation
 
 enum SessionEvent: Decodable {
-    case connected(String?)
+    case connected(String?, generation: Int64? = nil)
+    case monitors(MonitorList)
     case peer(String?, String?)
     case quality(Int, Int)
     case reconnecting(Int)
@@ -12,14 +13,17 @@ enum SessionEvent: Decodable {
     case unknown
 
     private enum Key: String, CodingKey {
-        case type, name, os, text, route, rtt_ms, fps, attempt, ok, restricted
+        case type, name, os, text, route, rtt_ms, fps, attempt, ok, restricted, generation
     }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: Key.self)
         switch try fields.decode(String.self, forKey: .type) {
         case "connected":
-            self = .connected(try fields.decodeIfPresent(String.self, forKey: .route))
+            self = .connected(try fields.decodeIfPresent(String.self, forKey: .route),
+                              generation: try fields.decodeIfPresent(Int64.self, forKey: .generation))
+        case "monitors":
+            self = .monitors(try MonitorList(from: decoder))
         case "peer":
             self = .peer(try fields.decodeIfPresent(String.self, forKey: .name),
                          try fields.decodeIfPresent(String.self, forKey: .os))
@@ -40,6 +44,30 @@ enum SessionEvent: Decodable {
                           try fields.decodeIfPresent(String.self, forKey: .text))
         default:
             self = .unknown
+        }
+    }
+}
+
+struct MonitorList: Decodable {
+    struct Screen: Decodable {
+        let x, y: Int32
+        let width, height: UInt32
+    }
+
+    let generation: Int64
+    let active: Int
+    let screens: [Screen]
+
+    private enum Key: CodingKey { case generation, active, screens }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Key.self)
+        generation = try fields.decode(Int64.self, forKey: .generation)
+        active = try fields.decode(Int.self, forKey: .active)
+        screens = try fields.decode([Screen].self, forKey: .screens)
+        guard generation > 0, (2...16).contains(screens.count), screens.indices.contains(active),
+              screens.allSatisfy({ $0.width > 0 && $0.height > 0 }) else {
+            throw DecodingError.dataCorruptedError(forKey: .screens, in: fields, debugDescription: "无效的显示器列表")
         }
     }
 }
@@ -77,7 +105,14 @@ enum RemoteAccess {
 }
 
 struct SessionControls {
-    private(set) var authenticated = false
+    private var verified = false
+    private(set) var generation: Int64?
+    private var offered: MonitorList?
+    private var switchingFrom: Int64?
+    var switching: Bool { switchingFrom != nil }
+    var awaitingFrame: Bool { switching && verified && restricted != nil }
+    var authenticated: Bool { verified && !switching }
+    var monitors: MonitorList? { access == .pending ? nil : offered }
     private var restricted: Bool?
     private var localViewOnly = false
     private(set) var inputID = UUID()
@@ -98,22 +133,43 @@ struct SessionControls {
 
     mutating func receive(_ event: SessionEvent) {
         switch event {
-        case .connected, .reconnecting:
-            // 换路也会重新握手。Rust 负责重发本次会话的偏好。
-            authenticated = false
-            advertised = .none
-            restricted = nil
-            resetInput()
+        case .connected(_, let generation): beginConnection(generation)
+        case .reconnecting: beginConnection(nil)
+        case .monitors(let list):
+            if list.generation == generation { offered = list }
         case .viewOnly(let required):
             if restricted != required {
                 restricted = required
                 resetInput()
             }
-        case .peer: authenticated = true
+        case .peer: verified = true
         case .display(let snapshot): advertised = snapshot
         case .ended: self = Self()
         case .quality, .notice, .unknown: break
         }
+    }
+
+    private mutating func beginConnection(_ next: Int64?) {
+        generation = next
+        verified = false
+        offered = nil
+        advertised = .none
+        restricted = nil
+        resetInput()
+    }
+
+    mutating func selectMonitor(generation: Int64, index: Int, send: (Int64, Int32) -> Bool) -> Bool {
+        guard let monitors, generation == monitors.generation, index != monitors.active,
+              monitors.screens.indices.contains(index), send(generation, Int32(index)) else { return false }
+        switchingFrom = generation
+        beginConnection(nil)
+        return true
+    }
+
+    /// 画布只报告已经挂载的图层。握手和首帧可以任意先后到达。
+    mutating func activateFrame(_ id: Int64) {
+        guard awaitingFrame, let previous = switchingFrom, id > previous, id == generation else { return }
+        switchingFrom = nil
     }
 
     // 同一轮轮询可能包含断线和完整的新握手。即使最终权限相同，旧触点和按键也不能跨连接。
