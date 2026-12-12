@@ -6,10 +6,10 @@ mod disk;
 #[cfg(not(target_os = "linux"))]
 mod disk {
     use std::io;
-    pub(super) fn read(_: &str, _: u32) -> io::Result<Vec<u8>> {
+    pub(super) async fn load(_: String, _: u32) -> io::Result<Vec<u8>> {
         Err(io::ErrorKind::Unsupported.into())
     }
-    pub(super) fn publish(_: &str, _: &[u8]) -> io::Result<()> {
+    pub(super) async fn save(_: String, _: Vec<u8>) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }
@@ -129,7 +129,7 @@ impl Transfer {
         }
         let bytes = match self.direction {
             Direction::Upload => {
-                let data = disk::read(&self.source, self.limit).map_err(failed)?;
+                let data = disk::load(self.source, self.limit).await.map_err(failed)?;
                 wire::send(&mut tx, &data).await.map_err(failed)?;
                 if rx.read_u8().await.map_err(failed)? != SAVED {
                     return Err(NetError::Protocol("未确认对方保存成功"));
@@ -140,9 +140,9 @@ impl Transfer {
             Direction::Download => {
                 tx.shutdown().await.map_err(failed)?;
                 let data = wire::receive(&mut rx, self.limit).await.map_err(failed)?;
-                tokio::task::yield_now().await;
-                disk::publish(&self.destination, &data).map_err(failed)?;
-                data.len()
+                let size = data.len();
+                disk::save(self.destination, data).await.map_err(failed)?;
+                size
             }
         };
         u32::try_from(bytes).map_err(|_| NetError::Protocol("单文件过大"))
@@ -164,14 +164,13 @@ pub(crate) async fn serve(link: &Link, allowed: bool, caps: Caps) -> Result<(), 
         match direction {
             Direction::Upload => {
                 let data = wire::receive(&mut rx, limit).await.map_err(failed)?;
-                tokio::task::yield_now().await;
-                disk::publish(&path, &data).map_err(failed)?;
+                disk::save(path, data).await.map_err(failed)?;
                 tx.write_u8(SAVED).await.map_err(failed)?;
                 tx.shutdown().await.map_err(failed)?;
             }
             Direction::Download => {
                 wire::end(&mut rx).await.map_err(failed)?;
-                let data = disk::read(&path, limit).map_err(failed)?;
+                let data = disk::load(path, limit).await.map_err(failed)?;
                 wire::send(&mut tx, &data).await.map_err(failed)?;
             }
         }
