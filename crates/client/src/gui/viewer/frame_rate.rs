@@ -2,6 +2,7 @@
 
 use super::{options, Palette, Strings};
 use eframe::egui;
+use peerdesk_core::policy::UsageMode;
 use peerdesk_core::stats::HostStats;
 use peerdesk_core::view_fps::ViewFps;
 
@@ -14,19 +15,36 @@ fn available(choice: ViewFps, stats: Option<&HostStats>) -> bool {
 }
 
 fn status_line(choice: ViewFps, stats: Option<&HostStats>, s: &Strings) -> String {
-    let Some((cap, report)) = stats.and_then(|stats| stats.view_fps.map(|v| (stats.fps_cap, v)))
+    let Some(HostStats {
+        view_fps: Some(report),
+        view_picture,
+        fps_cap,
+        ..
+    }) = stats
     else {
         return s.fps_pending.to_owned();
     };
-    let mut line = s
-        .fps_report
+    // 高亮只代表本地选择。即使回报的请求与选择一致，调节上限仍可低于目标。
+    let target = |rate: ViewFps| {
+        rate.cap()
+            .map_or_else(|| s.fps_adaptive.to_owned(), |n| format!("{n} fps"))
+    };
+    let confirmation = if choice == report.request {
+        s.fps_confirmed.replace("{target}", &target(report.request))
+    } else {
+        s.fps_changing
+            .replace("{selected}", &target(choice))
+            .replace("{target}", &target(report.request))
+    };
+    let limits = if view_picture.is_some_and(|p| p.effective.mode == UsageMode::Design) {
+        s.fps_design_report
+    } else {
+        s.fps_report
+    };
+    let limits = limits
         .replace("{host}", &report.host_cap.to_string())
-        .replace("{current}", &cap.to_string());
-    if choice != report.request {
-        line.push('\n');
-        line.push_str(s.fps_pending);
-    }
-    line
+        .replace("{current}", &fps_cap.to_string());
+    format!("{confirmation}\n{limits}")
 }
 
 pub(super) fn show(
@@ -90,7 +108,85 @@ pub(super) fn show(
 mod tests {
     use super::*;
     use crate::gui::i18n::{EN, ZH};
-    use peerdesk_core::stats::ViewFpsStatus;
+    use peerdesk_core::stats::{ViewFpsStatus, ViewPictureStatus};
+    use peerdesk_core::view_picture::ViewPicture;
+
+    #[test]
+    fn high_rate_requests_show_both_the_selected_and_last_reported_targets() {
+        let stats = HostStats {
+            fps_cap: 72,
+            view_fps: Some(ViewFpsStatus {
+                host_cap: 360,
+                request: ViewFps::Fps144,
+            }),
+            ..HostStats::default()
+        };
+        for (s, waiting, confirmed, reset) in [
+            (
+                &ZH,
+                "待确认 240 fps · 上次确认目标 144 fps",
+                "上次确认目标 360 fps",
+                "待确认 自适应",
+            ),
+            (
+                &EN,
+                "Pending 240 fps · Last confirmed target 144 fps",
+                "Last confirmed target 360 fps",
+                "Pending Adaptive",
+            ),
+        ] {
+            let first = status_line(ViewFps::Fps240, Some(&stats), s);
+            assert!(first.contains(waiting) && first.contains("72 fps"));
+            let next = status_line(ViewFps::Fps360, Some(&stats), s);
+            assert!(!next.contains("240") && next.contains("144 fps"));
+            assert!(!next.contains(confirmed));
+            let latest = HostStats {
+                view_fps: Some(ViewFpsStatus {
+                    host_cap: 360,
+                    request: ViewFps::Fps360,
+                }),
+                ..stats.clone()
+            };
+            assert!(status_line(ViewFps::Fps360, Some(&latest), s).contains(confirmed));
+            let reverting = status_line(ViewFps::Adaptive, Some(&latest), s);
+            assert!(reverting.contains(reset) && reverting.contains(confirmed));
+        }
+    }
+
+    #[test]
+    fn only_the_effective_picture_mode_can_label_the_host_limit_as_design() {
+        let design = ViewPicture {
+            mode: UsageMode::Design,
+            ..ViewPicture::default()
+        };
+        let mut picture = ViewPictureStatus {
+            host: ViewPicture::default(),
+            request: design,
+            effective: ViewPicture::default(),
+            max_bps: 10_000_000,
+        };
+        let mut stats = HostStats {
+            fps_cap: 30,
+            view_fps: Some(ViewFpsStatus {
+                host_cap: 30,
+                request: ViewFps::Fps144,
+            }),
+            view_picture: Some(picture),
+            ..HostStats::default()
+        };
+        for s in [&ZH, &EN] {
+            assert!(!status_line(ViewFps::Fps144, Some(&stats), s).contains(s.mode_design));
+        }
+        picture.effective = design;
+        stats.view_picture = Some(picture);
+        stats.fps_cap = 24;
+        for s in [&ZH, &EN] {
+            let line = status_line(ViewFps::Fps144, Some(&stats), s);
+            assert!(line.contains(s.mode_design) && line.contains("144 fps"));
+            assert!(line.contains("30 fps") && line.contains("24 fps"));
+            assert!(!available(ViewFps::Fps144, Some(&stats)));
+        }
+    }
 
     #[test]
     fn viewer_fps_labels_use_the_last_report_and_distinguish_pending() {
@@ -107,7 +203,11 @@ mod tests {
             let summary = status_line(selected, Some(&stats), s);
             assert!(summary.contains("24") && summary.contains("60"));
             assert!(!summary.contains(s.fps_pending));
-            assert!(status_line(ViewFps::Adaptive, Some(&stats), s).contains(s.fps_pending));
+            let pending = s
+                .fps_changing
+                .replace("{selected}", s.fps_adaptive)
+                .replace("{target}", "30 fps");
+            assert!(status_line(ViewFps::Adaptive, Some(&stats), s).contains(&pending));
             assert_eq!(status_line(selected, None, s), s.fps_pending);
         }
         assert!(!available(ViewFps::Fps144, Some(&stats)));

@@ -202,9 +202,16 @@ fn viewer_offline_picks_only_supported_settings_and_shows_pending_requests() {
         .fps_report
         .replace("{host}", "144")
         .replace("{current}", "60");
-    assert!(locate(&display, &caps).is_positive());
+    let confirmed = ZH.fps_confirmed.replace("{target}", ZH.fps_adaptive);
+    assert!(locate(&display, &format!("{confirmed}\n{caps}")).is_positive());
     w.click(true, "144");
     assert_eq!(w.viewer.handle.view_fps(), ViewFps::Fps144);
+    let (changing, _) = w.draw(true, Vec::new());
+    let pending = ZH
+        .fps_changing
+        .replace("{selected}", "144 fps")
+        .replace("{target}", ZH.fps_adaptive);
+    assert!(locate(&changing, &format!("{pending}\n{caps}")).is_positive());
     w.click(true, "240");
     assert_eq!(w.viewer.handle.view_fps(), ViewFps::Fps144);
     w.click(true, ZH.resolution_native);
