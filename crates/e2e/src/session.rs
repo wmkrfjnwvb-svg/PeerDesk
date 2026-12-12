@@ -1289,6 +1289,7 @@ impl<'a> Pair<'a> {
             max_wait_ms: ms(self.overall_wait),
             first_picture_ms: self.first_picture.map(ms),
             first_shown_psnr: self.first_shown_psnr,
+            first_visible: None,
             freezes: self.overall_freezes,
             retransmitted: tx_stats.retransmitted,
             states: self.states,

@@ -713,6 +713,23 @@ pub struct PhaseResult {
     pub snapshot: (Screen, Screen),
 }
 
+/// 首次呈现只记录一次，分开回答还原是否清晰、画面是否已过时。
+#[derive(Debug, Clone, Copy)]
+pub struct FirstVisible {
+    /// 第一幅真正呈现的帧号。
+    pub frame_id: u32,
+    /// 该帧采集时刻，相对会话开始。
+    pub captured_us: u64,
+    /// 接收端首次显示时刻。
+    pub displayed_us: u64,
+    /// 首次显示时，源桌面最近一次实际变化的时刻。
+    pub last_change_us: u64,
+    /// 显示内容与同一帧原稿相比。
+    pub capture_psnr: f64,
+    /// 显示内容与呈现时的源桌面相比。
+    pub current_psnr: f64,
+}
+
 /// 一个场景的结果。
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -745,6 +762,8 @@ pub struct Outcome {
     /// 第一幅实际显示画面与其采集源的亮度 PSNR。没有显示为 None，无法比较像素为 NaN。
     /// 不用此后到达的清晰画面替换首图。
     pub first_shown_psnr: Option<f64>,
+    /// 仅真实像素且能配到首帧原稿时提供，不用后续帧代替。
+    pub first_visible: Option<FirstVisible>,
     /// 全程卡顿次数。
     pub freezes: u32,
     /// 发送端重传的分片数（和 `net.lost` 比：重传远多于丢包说明接收端在要还在路上的分片）。
