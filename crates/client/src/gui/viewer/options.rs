@@ -22,7 +22,7 @@ struct Panel<'a> {
     limits: bool,
     stats: Option<&'a HostStats>,
     size: [u16; 2],
-    received: Option<usize>,
+    rates: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -92,7 +92,12 @@ pub(super) fn show(ui: &mut Ui, viewer: &mut Viewer, s: &Strings, p: &Palette, s
             .and_then(|q| q.host.as_ref())
             .filter(|_| viewer.established),
         size: viewer.size,
-        received: (viewer.established && !viewer.size.contains(&0)).then_some(viewer.received),
+        rates: (viewer.established && !viewer.size.contains(&0)).then(|| {
+            (
+                viewer.received,
+                viewer.submissions.sample(std::time::Instant::now()),
+            )
+        }),
     };
     let before = Choices {
         fps: viewer.handle.view_fps(),
@@ -165,15 +170,7 @@ impl Panel<'_> {
                 if *quality_tab {
                     quality::show(ui, p, s, self.stats, self.fps, &mut picked.picture);
                 } else {
-                    frame_rate::show(
-                        ui,
-                        p,
-                        s,
-                        self.stats,
-                        self.fps,
-                        self.received,
-                        &mut picked.fps,
-                    );
+                    frame_rate::show(ui, p, s, self.stats, self.fps, self.rates, &mut picked.fps);
                     ui.separator();
                     self.resolution(ui, p, s, picked);
                 }
@@ -352,7 +349,7 @@ mod tests {
             limits: false,
             stats: None,
             size: [3840, 2160],
-            received: None,
+            rates: None,
         };
         let before = Choices {
             fps: ViewFps::Fps144,
