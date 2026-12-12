@@ -204,3 +204,99 @@ fn invalid_strings_and_failed_identity_creation_release_the_renderer_once_per_st
     drop(file);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn a_decoder_finishing_after_reconnect_keeps_the_original_connection_number() {
+    use std::sync::atomic::AtomicI64;
+    static PRESENTED: AtomicI64 = AtomicI64::new(0);
+    extern "C" fn remember(_: usize, packet: *const Packet) -> bool {
+        // SAFETY: The callback runs synchronously, while the decoder owns the packet.
+        PRESENTED.store(unsafe { (*packet).generation }, Ordering::Relaxed);
+        true
+    }
+    let display = Arc::new(crate::display::Display::new());
+    let factory = video_decoder(
+        Arc::clone(&display),
+        Arc::new(Output {
+            context: 0,
+            show: remember,
+            release,
+        }),
+    );
+    display.begin();
+    let mut old = (factory.0)().unwrap();
+    display.begin();
+    let mut current = (factory.0)().unwrap();
+    let header = FrameHeader {
+        codec: Codec::H264,
+        key: true,
+        width: 640,
+        height: 480,
+    };
+    let bytes = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 0x88];
+    current.decode_picture(&header, &bytes).unwrap();
+    assert_eq!(PRESENTED.load(Ordering::Relaxed), 2);
+    old.decode_picture(&header, &bytes).unwrap();
+    assert_eq!(PRESENTED.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn swift_calls_pause_resume_then_retire_the_original_input_queue() {
+    use peerdesk_net::monitors::Monitor;
+    let display = Arc::new(crate::display::Display::new());
+    let restart = display.restart();
+    let mut input = display.open_input();
+    let (events, rx) = std::sync::mpsc::channel();
+    let generation = display.begin();
+    let mut sink = display.attach(Box::new(Direct), events);
+    sink.host_view_only(false);
+    sink.select_monitor(&[
+        Monitor::new("one", 0, 0, 640, 360, 1.),
+        Monitor::new("two", 640, 0, 640, 360, 1.),
+    ])
+    .unwrap();
+    display.established();
+    let (stop, _stopped) = tokio::sync::watch::channel(false);
+    let session = Session {
+        events: std::sync::Mutex::new(rx),
+        stop,
+        display,
+    };
+    let view = View {
+        left: 0.,
+        top: 0.,
+        width: 640.,
+        height: 360.,
+    };
+    let h = Box::into_raw(Box::new(Handle {
+        session,
+        gestures: RefCell::new(Gestures::new(view, 8., 36.)),
+    }));
+    // SAFETY: This test owns the handle, calls on one thread and stops exactly once.
+    unsafe {
+        for kind in ["view_only", "monitors"] {
+            let json = pd_poll(h);
+            assert!(!json.is_null());
+            assert!(CStr::from_ptr(json).to_str().unwrap().contains(kind));
+            pd_free_string(json);
+        }
+        assert!(pd_key(h, 0x2a, true));
+        assert!(pd_view_only(h, true));
+        assert!(!pd_key(h, 0x2a, false));
+        assert!(pd_view_only(h, false));
+        assert!(pd_select_monitor(h, generation, 1));
+        assert!(!pd_key(h, 0x2a, true));
+        pd_stop(h);
+    }
+    assert_eq!(
+        input.try_recv().unwrap(),
+        InputEvent::Key {
+            code: 0x2a,
+            down: true
+        }
+    );
+    assert_eq!(input.try_recv().unwrap(), InputEvent::ReleaseAll);
+    assert_eq!(input.try_recv().unwrap(), InputEvent::ReleaseAll);
+    assert!(input.is_closed() && input.is_empty());
+    assert!(restart.has_changed().unwrap());
+}

@@ -49,6 +49,16 @@ fn response(value: Option<String>) -> *mut c_char {
         .map_or(ptr::null_mut(), CString::into_raw)
 }
 
+fn video_decoder(connection: Arc<crate::display::Display>, output: Arc<Output>) -> DecoderFactory {
+    // 创建解码器时固定连接号，不能在回调时查询，旧解码线程可能仍在退场。
+    DecoderFactory(Arc::new(move || {
+        Ok(Box::new(AppleDecoder::new(
+            Arc::clone(&output),
+            connection.generation(),
+        )))
+    }))
+}
+
 #[no_mangle]
 unsafe extern "C" fn pd_start(
     directory: *const c_char,
@@ -80,14 +90,7 @@ unsafe extern "C" fn pd_start(
         return ptr::null_mut();
     }
     let display = Arc::new(crate::display::Display::new());
-    let connection = Arc::clone(&display);
-    // 创建解码器时固定连接号，不能在回调时查询，旧解码线程可能仍在退场。
-    let decoder = DecoderFactory(Arc::new(move || {
-        Ok(Box::new(AppleDecoder::new(
-            Arc::clone(&output),
-            connection.generation(),
-        )))
-    }));
+    let decoder = video_decoder(Arc::clone(&display), output);
     let sink: SinkFactory = Arc::new(|| Box::new(Direct));
     let session = Session::start_on(
         PathBuf::from(dir),
