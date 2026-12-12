@@ -65,6 +65,30 @@ const PROGRESS_FRAMES: usize = 4;
 /// 分片缺了多久才请求重传（微秒）：短于这个时间可能只是乱序。
 const NACK_AFTER_US: u64 = 10_000;
 
+/// 对端按下标从小到大请求全部缺片。若已到 n 片且最小缺片是 n，
+/// 就已收齐前缀，尚无任何后发片越过缺口。只在前缀确实增加的这轮延期。
+/// 不改变确认、在途字节或原始请求计数。停止推进、缺口和整帧请求原样保留。
+#[cfg(feature = "progress-repair")]
+fn defer_advancing_tails(
+    requests: &mut Vec<(u32, u16)>,
+    advanced: &[u32],
+    progress: &BTreeMap<u32, u16>,
+) {
+    for &id in advanced {
+        let Some(&arrived) = progress.get(&id).filter(|&&n| n > 0) else {
+            continue;
+        };
+        let missing = requests
+            .iter()
+            .filter(|(frame, _)| *frame == id)
+            .map(|(_, frag)| *frag)
+            .min();
+        if missing == Some(arrived) {
+            requests.retain(|(frame, _)| *frame != id);
+        }
+    }
+}
+
 /// 反馈数据报：[`Feedback`]、扩展测量（[`Extension`]），后面跟着重传请求（个数 + 每个的帧号和分片序号）。
 #[must_use]
 pub fn encode_feedback(feedback: &Feedback, ext: &Extension, nacks: &[(u32, u16)]) -> Vec<u8> {
@@ -1974,6 +1998,14 @@ impl MediaSender {
             .stats
             .nack_requests
             .saturating_add(u32::try_from(nacks.len()).unwrap_or(u32::MAX));
+        #[cfg(feature = "progress-repair")]
+        let nacks = {
+            let mut requests = nacks;
+            if self.reports {
+                defer_advancing_tails(&mut requests, &alive, &self.progress);
+            }
+            requests
+        };
         for (i, (frame, frag)) in nacks.iter().copied().enumerate() {
             if resent_bytes >= allowance.max(1) {
                 // 有要补的分片这一轮发不出去：网络受限。只是“接收端在要重传”不算：要补的马上就发了，发送端没被拦着；
@@ -5772,6 +5804,27 @@ mod tests {
         assert_eq!(retry.len(), 2);
         assert_eq!(retry.first().and_then(|o| o.fragment), Some((1, 3)));
         assert_eq!(tx.stats().retransmitted, 2);
+    }
+
+    #[cfg(feature = "progress-repair")]
+    #[test]
+    fn advancing_one_frame_does_not_hide_a_hole_in_another() {
+        let progress = BTreeMap::from([(1, 4), (2, 2), (3, 1)]);
+        let mut requests = vec![(1, 4), (2, 2), (2, 0), (3, 1), (1, 5), (4, 5)];
+        defer_advancing_tails(&mut requests, &[1, 2, 4], &progress);
+        assert_eq!(requests, [(2, 2), (2, 0), (3, 1), (4, 5)]);
+        let mut tx = sent_key();
+        tx.set_reports(false);
+        let old = encode_feedback_ids(
+            &Feedback::default(),
+            &Extension::default(),
+            &[(1, PROGRESS | 2), (1, 2)],
+            None,
+        );
+        assert_eq!(
+            tx.on_feedback_datagram(Time(300_000), &old).unwrap().len(),
+            1
+        );
     }
 
     #[cfg(feature = "progress-repair")]
