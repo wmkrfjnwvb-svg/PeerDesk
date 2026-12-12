@@ -66,6 +66,8 @@ pub enum Event {
         /// 电脑名（老版本为空）。
         name: String,
     },
+    /// 本轮握手中被控端给出的强制观看限制，不能用本地开关取消。
+    ViewOnly { restricted: bool },
     /// 本次连接已确认的观看设置能力，每次携带完整快照。
     Display {
         fps: bool,
@@ -102,6 +104,17 @@ pub enum Event {
 }
 
 impl Event {
+    #[cfg(any(test, target_os = "android", target_os = "ios"))]
+    fn resets_gestures(&self) -> bool {
+        matches!(
+            self,
+            Self::Connected { .. }
+                | Self::Reconnecting { .. }
+                | Self::ViewOnly { .. }
+                | Self::Ended { .. }
+        )
+    }
+
     /// 写成一行 JSON 给界面（Kotlin、Swift 解析）。字段名固定，界面按 `type` 分。
     #[must_use]
     pub fn to_json(&self) -> String {
@@ -115,6 +128,9 @@ impl Event {
                 "{{\"type\":\"peer\",\"os\":{},\"name\":{}}}",
                 json_string(os),
                 json_string(name)
+            ),
+            Self::ViewOnly { restricted } => format!(
+                r#"{{"type":"view_only","restricted":{restricted}}}"#
             ),
             Self::Display { fps, picture, resolution } => format!(
                 r#"{{"type":"display","fps":{fps},"picture":{picture},"resolution":{resolution}}}"#
@@ -290,6 +306,9 @@ fn caps() -> Caps {
 
 impl ViewEnv for MobileEnv {
     fn event(&self, event: viewer::ViewEvent) {
+        if matches!(event, viewer::ViewEvent::Peer(..)) {
+            self.display.established();
+        }
         if let Some(event) = Event::from_view(event) {
             let _ = self.events.send(event);
         }
@@ -477,7 +496,13 @@ impl Session {
 
     /// 发一个输入事件。队列满或会话已结束时返回 `false`（事件丢弃）。
     pub fn send(&self, event: InputEvent) -> bool {
-        self.input.try_send(event).is_ok()
+        !*self.stop.borrow() && self.display.send(&self.input, event)
+    }
+
+    /// 本机暂停输入，不影响显示设置。必须成功排入释放事件才切换。
+    #[must_use]
+    pub fn set_view_only(&self, enabled: bool) -> bool {
+        !*self.stop.borrow() && self.display.watch_only(&self.input, enabled)
     }
 
     /// 显示画面的区域变了（像素）：被控端按这个大小编码，手机屏幕小就不用传大画面。0×0 表示不限。
@@ -534,6 +559,8 @@ pub fn apply(session: &Session, actions: Vec<gesture::Action>) -> Option<String>
             )),
             gesture::Action::Pan { dx, dy } => {
                 view.push(format!("{{\"type\":\"pan\",\"dx\":{dx},\"dy\":{dy}}}"));
+            }
+            gesture::Action::Haptic | gesture::Action::Tap { .. } if session.display.watching() => {
             }
             gesture::Action::Haptic => view.push("{\"type\":\"haptic\"}".to_owned()),
             gesture::Action::Tap { x, y, button } => view.push(format!(

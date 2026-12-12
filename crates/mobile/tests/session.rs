@@ -677,7 +677,7 @@ fn mobile_view_only_keeps_video_and_cannot_overrule_host() {
     let (addr, pin, inputs) = host_with_caps(
         &rt,
         "pw",
-        Caps::H264.with(Caps::VIEW_SIZE),
+        Caps::H264.with(Caps::VIEW_SIZE).with(Caps::TRANSPORT_CC),
         (640, 360),
         true,
     );
@@ -694,7 +694,12 @@ fn mobile_view_only_keeps_video_and_cannot_overrule_host() {
     );
     let mut seen = Vec::new();
     wait(&session, &mut seen, |events| {
-        events.iter().any(|e| matches!(e, Event::Quality(_)))
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Ended { .. })),
+            "{events:?}"
+        );
+        // 状态回报和首帧解码走不同路径，两者都必须实际到达。
+        frames.load(Ordering::Relaxed) > 0 && events.iter().any(|e| matches!(e, Event::Quality(_)))
     });
     let index = |select: fn(&Event) -> bool| seen.iter().position(select).unwrap();
     let start = index(|e| matches!(e, Event::Connected { .. }));
