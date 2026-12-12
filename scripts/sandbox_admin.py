@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 
+import sandbox_preview as preview
 import virtual_desktop_probe as probe
 from virtual_desktop import invalid_constant, unique_object
 
@@ -56,7 +57,7 @@ def catalog():
 
 def configure(args):
     if args.template is not None:
-        if any(value is not None for value in (args.preset, args.workspace_mib, args.ttl_seconds)):
+        if args.local_preview or any(value is not None for value in (args.preset, args.workspace_mib, args.ttl_seconds)):
             raise Rejected("template_override")
         entry = catalog().get(args.template)
         if entry is None:
@@ -91,6 +92,8 @@ def managed(raw, cid):
             item = {"id": cid, "preset": preset, "workspace_mib": int(size), "state": state}
             if ttl is not None:
                 item["ttl_seconds"] = int(ttl)
+            if labels.get(preview.LABEL) == "xwd-v1":
+                item["local_preview"] = True
             return item
     except (KeyError, TypeError, ValueError):
         return None
@@ -107,7 +110,8 @@ def remove(cid):
 
 def create(args):
     name = "peerdesk-sandbox-" + secrets.token_hex(16)
-    cid = probe.create(args.image, preset=args.preset, mib=args.workspace_mib, name=name, ttl=args.ttl_seconds)
+    cid = probe.create(args.image, preset=args.preset, mib=args.workspace_mib, name=name,
+                       ttl=args.ttl_seconds, local_preview=args.local_preview)
     if not CID.fullmatch(cid):
         raise Rejected("unknown_container_id")
     ready = False
@@ -116,7 +120,8 @@ def create(args):
         item = managed(raw, cid)
         if (not item or not probe.container_ok(raw, cid) or json.loads(raw)[0]["Name"] != name
                 or item["preset"] != args.preset or item["workspace_mib"] != args.workspace_mib
-                or item.get("ttl_seconds") != args.ttl_seconds):
+                or item.get("ttl_seconds") != args.ttl_seconds
+                or item.get("local_preview", False) != args.local_preview):
             raise Rejected("container_policy")
         probe.podman("start", cid)
         result = probe.podman("exec", "--user=1000:1000", cid, "/usr/bin/python3",
@@ -124,8 +129,8 @@ def create(args):
         if result != "ready":
             raise Rejected("desktop_not_ready")
         ready = True
-        return {"id": cid, "preset": args.preset, "workspace_mib": args.workspace_mib,
-                "ttl_seconds": args.ttl_seconds}
+        del item["state"]
+        return item
     finally:
         if not ready:
             try:
@@ -220,7 +225,8 @@ def dispatch(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    new = commands.add_parser("create", help="创建并启动临时实例")
+    new = commands.add_parser("create", help="创建并启动临时实例", allow_abbrev=False)
+    new.add_argument("--local-preview", action="store_true", help="允许本机预览，占用约 3.52 MiB 临时空间")
     commands.add_parser("templates", help="从标准输入读取并离线校验预装应用模板清单")
     source = new.add_mutually_exclusive_group(required=True)
     source.add_argument("--template", help="从标准输入的清单中选择一个模板")

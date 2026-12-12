@@ -2,6 +2,7 @@
 
 import struct
 
+LABEL = "org.peerdesk.preview"
 WIDTH, HEIGHT = 1280, 720
 HEADER = struct.pack(">25I", 160, 7, 2, 24, WIDTH, HEIGHT, 0, 0, 32, 0, 32, 32,
                      WIDTH * 4, 4, 0xff0000, 0xff00, 0xff, 8, 256, 256, WIDTH, HEIGHT, 0, 0, 0)
@@ -19,7 +20,7 @@ def ppm(frame):
 
 
 # 只在来宾中使用。PID 1 在启动应用前固定原文件、立即移除目录项。
-FILE = f"FRAME_SIZE = {FRAME_SIZE}\n" + r"""
+FILE = f"FRAME_SIZE = {FRAME_SIZE}\nframe_fd = 42\n" + r"""
 import os
 import stat
 
