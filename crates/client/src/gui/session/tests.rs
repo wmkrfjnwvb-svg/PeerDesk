@@ -1609,6 +1609,12 @@ fn rotating_a_temporary_password_preserves_the_session_and_revokes_the_old_passw
         &mut seen,
         |e| matches!(e, ViewEvent::Connected { .. }),
     );
+    // 控制端 Connected 仅表示 QUIC 连接已建立。等被控端完成认证，才有可操作的会话。
+    wait_for(
+        || h.poll(),
+        &mut host_seen,
+        |e| *e == HostEvent::Established,
+    );
     h.set_auth(Auth::Either {
         temporary: "abcdefgh".into(),
         security: "another-secret".into(),
@@ -1642,6 +1648,12 @@ fn rotating_a_temporary_password_preserves_the_session_and_revokes_the_old_passw
         || new.poll(),
         &mut current,
         |e| matches!(e, ViewEvent::Connected { .. }),
+    );
+    // 旧密码被拒绝后，新密码必须真正通过验证，不能只连上端口就算成功。
+    wait_for(
+        || h.poll(),
+        &mut host_seen,
+        |e| *e == HostEvent::Established,
     );
     h.kick();
     ended(&new, &mut current).unwrap();
