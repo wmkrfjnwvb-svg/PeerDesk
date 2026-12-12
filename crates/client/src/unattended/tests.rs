@@ -615,3 +615,81 @@ fn sas_request_file() {
     // 目录不存在：只记日志
     sas_requester(base.join("missing").join(SAS_FILE))();
 }
+
+#[test]
+fn unavailable_reason_survives_power_notifications_without_changing_identity() {
+    use peerdesk_core::proto::PowerAction;
+    let mut status = Status {
+        running: true,
+        code: Some(42),
+        detail: "等待连接".into(),
+    };
+    apply(&mut status, HostEvent::Unavailable("模拟画面不可用".into())).unwrap();
+    assert_eq!(status.detail, "模拟画面不可用");
+    assert_eq!(status.code, Some(42));
+    let expected = status.clone();
+    // 只向状态归约函数送通知，不启动代理或调用电源执行器。
+    for action in [PowerAction::Restart, PowerAction::Shutdown] {
+        apply(
+            &mut status,
+            HostEvent::PowerRequested {
+                action,
+                peer: "test-viewer".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(status, expected);
+    }
+}
+
+#[test]
+fn offline_persistence_preserves_specific_failures_and_handles_replaced_paths() {
+    let dir = temp("offline-race");
+    let failure = Status::failed("模拟入口错误");
+    write_status(&dir, &failure).unwrap();
+    mark_offline(&dir, "通用退出原因");
+    assert_eq!(read_status(&dir), Some(failure));
+    let online = Status {
+        running: true,
+        code: Some(42),
+        detail: "等待连接".into(),
+    };
+    write_status(&dir, &online).unwrap();
+    let observed = read_status(&dir);
+    let path = dir.join(STATUS_FILE);
+    // 读取后、状态落盘前，原文件路径已被目录占用。即使以高权限运行也能稳定模拟。
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    persist_offline(&dir, "模拟中断", observed);
+    assert!(path.is_dir());
+    assert_eq!(read_status(&dir), None);
+    std::fs::remove_dir(&path).unwrap();
+    write_status(&dir, &online).unwrap();
+    mark_offline(&dir, "模拟中断");
+    assert_eq!(read_status(&dir), Some(Status::failed("模拟中断")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn agent_server_uses_saved_settings_without_opening_a_connection() {
+    use peerdesk_net::rendezvous::OFFICIAL_SERVER;
+    let dir = temp("server-settings");
+    let mut settings = ServerSettings {
+        addr: "127.0.0.1:9".into(),
+        pin: "01".repeat(32),
+        ..ServerSettings::default()
+    };
+    settings.save(&dir).unwrap();
+    let server = agent_server(&dir);
+    assert_eq!(server.addr.to_string(), settings.addr);
+    assert_eq!(server.pin, Some([1; 32]));
+    settings.pin = "invalid-pin".into();
+    settings.save(&dir).unwrap();
+    assert_eq!(agent_server(&dir), OFFICIAL_SERVER);
+    assert_eq!(ServerSettings::load(&dir).pin, settings.pin);
+    settings.addr = "invalid-address".into();
+    settings.pin.clear();
+    settings.save(&dir).unwrap();
+    assert_eq!(agent_server(&dir), OFFICIAL_SERVER);
+    std::fs::remove_dir_all(dir).unwrap();
+}
