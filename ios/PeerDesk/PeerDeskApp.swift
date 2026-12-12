@@ -16,6 +16,7 @@ struct PeerDeskApp: App {
                 }
             }
             .tint(Color(red: 0.09, green: 0.40, blue: 0.91))
+            .modifier(StoreUpdate(idle: session.video == nil && scene == .active))
             .onChange(of: scene) { _, phase in
                 if phase == .background {
                     session.stop(String(localized: "Session ended in the background."))

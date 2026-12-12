@@ -81,4 +81,24 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(history.devices.last?.code, "100000008")
         XCTAssertTrue(DeviceHistory(data: Data("bad".utf8)).devices.isEmpty)
     }
+
+    func testStoreReleaseMustBeNewerAndMatchBothIdentifiers() {
+        func lookup(_ version: String, installed: String = "1.9.9", id: UInt64 = 45, bundle: String = "app") -> StoreRelease? {
+            let body = #"{"results":[{"trackId":45,"bundleId":"app","version":"\#(version)","trackViewUrl":"https://example.org/untrusted"}]}"#
+            return StoreRelease.available(Data(body.utf8), appID: id, bundle: bundle, installed: installed)
+        }
+        XCTAssertEqual(lookup("1.10.0")?.url?.absoluteString, "https://apps.apple.com/app/id45")
+        XCTAssertNotNil(lookup("1.9.10"))
+        XCTAssertNotNil(lookup("2"))
+        XCTAssertNil(lookup("1.9", installed: "1.9.0"))
+        XCTAssertNil(lookup("1.9.9"))
+        XCTAssertNil(lookup("1.8.99"))
+        XCTAssertNil(lookup("1.10", id: 89))
+        XCTAssertNil(lookup("1.10", bundle: "another"))
+        XCTAssertNil(lookup("1.10", installed: "draft"))
+        for value in ["1.", "", ".10", "-2", "2..0", "2.1.0.0", "2.0beta", String(repeating: "9", count: 50)] {
+            XCTAssertNil(lookup(value))
+        }
+        XCTAssertNil(StoreRelease.available(Data(), appID: 45, bundle: "app", installed: "1"))
+    }
 }
