@@ -14,7 +14,7 @@ use peerdesk_platform::{CaptureOptions, PlatformError};
 use crate::unattended::SasDetector;
 
 type OpenScreen = fn(CaptureOptions) -> Result<Box<dyn ScreenSource>, PlatformError>;
-type OpenInput = fn() -> Result<Box<dyn InputSink>, PlatformError>;
+type OpenInput = fn(usize) -> Result<Box<dyn InputSink>, PlatformError>;
 
 /// 系统的屏幕采集和键鼠注入；测试构建里换成合成桌面和只记录的输入。
 const SYSTEM: (OpenScreen, OpenInput) = if cfg!(test) {
@@ -22,13 +22,18 @@ const SYSTEM: (OpenScreen, OpenInput) = if cfg!(test) {
 } else {
     (
         peerdesk_platform::open_screen,
-        peerdesk_platform::open_input,
+        peerdesk_platform::open_input_on,
     )
 };
 
 fn test_screen(opts: CaptureOptions) -> Result<Box<dyn ScreenSource>, PlatformError> {
     opts.validate()?;
-    Ok(Box::new(peerdesk_net::demo::DemoDesktop::new(1280, 720, 1)))
+    let (w, h) = if opts.display == 1 {
+        (640, 480)
+    } else {
+        (1280, 720)
+    };
+    Ok(Box::new(peerdesk_net::demo::DemoDesktop::new(w, h, 1)))
 }
 
 /// 测试用：数据目录里有这个文件时，这个被控端的屏幕打不开（模拟锁屏）。按数据目录区分，
@@ -40,19 +45,28 @@ pub const TEST_LOCK_FILE: &str = "test-screen-locked";
 pub fn local_screen_in(
     data_dir: &std::path::Path,
     max_fps: u32,
+    selected: Option<&peerdesk_platform::DisplayInfo>,
 ) -> Result<Box<dyn ScreenSource>, String> {
     #[cfg(test)]
     if data_dir.join(TEST_LOCK_FILE).exists() {
         return opened_screen(Err(PlatformError::Os("屏幕已锁定（测试）".into())));
     }
     let _ = data_dir;
-    opened_screen((SYSTEM.0)(CaptureOptions {
+    let opts = CaptureOptions {
         max_fps,
-        ..CaptureOptions::default()
-    }))
+        display: selected.map_or(0, |d| d.index),
+    };
+    #[cfg(not(test))]
+    if let Some(d) = selected {
+        return opened_screen(
+            peerdesk_platform::ScreenCapture::open_bound(opts, Some(d.clone()))
+                .map(|s| -> Box<dyn ScreenSource> { Box::new(s) }),
+        );
+    }
+    opened_screen((SYSTEM.0)(opts))
 }
 
-fn test_input() -> Result<Box<dyn InputSink>, PlatformError> {
+fn test_input(_: usize) -> Result<Box<dyn InputSink>, PlatformError> {
     Ok(Box::new(Discard))
 }
 
@@ -69,6 +83,7 @@ pub fn check_local_in(data_dir: &std::path::Path) -> Result<(), String> {
     drop(local_screen_in(
         data_dir,
         CaptureOptions::default().max_fps,
+        None,
     )?);
     drop(local_input(Arc::new(Tap::default()))?);
     Ok(())
@@ -97,7 +112,11 @@ fn opened_screen(
 /// 本机的输入注入：先交给 `tap` 记录（界面上显示收到了什么），再注入系统。
 /// 打不开时返回给用户看的原因。
 pub fn local_input(tap: Arc<Tap>) -> Result<Box<dyn InputSink>, String> {
-    opened_input(tap, (SYSTEM.1)())
+    local_input_on(tap, 0)
+}
+
+pub fn local_input_on(tap: Arc<Tap>, display: usize) -> Result<Box<dyn InputSink>, String> {
+    opened_input(tap, (SYSTEM.1)(display))
 }
 
 fn opened_input(
@@ -176,8 +195,8 @@ mod tests {
     fn opens_or_explains_why_not() {
         check_local_in(std::path::Path::new("")).unwrap();
         let dir = std::path::Path::new("");
-        assert!(local_screen_in(dir, 360).is_ok());
-        assert!(local_screen_in(dir, 361).is_err());
+        assert!(local_screen_in(dir, 360, None).is_ok());
+        assert!(local_screen_in(dir, 361, None).is_err());
         let mut screen = local_screen().unwrap();
         assert!(screen.frame().is_some());
 

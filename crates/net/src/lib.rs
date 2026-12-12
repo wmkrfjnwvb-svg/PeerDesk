@@ -52,6 +52,8 @@ pub mod logfile;
 pub mod logstore;
 #[cfg(feature = "media")]
 pub mod meter;
+#[cfg(feature = "media")]
+pub mod monitors;
 pub mod netcheck;
 pub mod node;
 #[cfg(feature = "portmap")]

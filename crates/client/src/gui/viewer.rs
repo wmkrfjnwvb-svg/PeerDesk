@@ -14,6 +14,7 @@ use super::theme::{
 };
 use peerdesk_core::signal::PunchPlan;
 use peerdesk_net::meter::Counts;
+use peerdesk_net::monitors::Monitor;
 use peerdesk_net::rendezvous::{Path as Route, RelayAnswer, RelayQuestion, Rtts};
 
 use eframe::egui::{
@@ -55,6 +56,8 @@ pub struct Outcome {
     /// 打不通时的弹框里勾了“以后打不通时自动用中继”并选了用中继：主程序把设置改成自动用中继。
     pub relay_auto: bool,
 }
+
+pub(super) type Reconnect = Box<dyn Fn(Option<Monitor>) -> ViewHandle>;
 
 /// 一个观看窗口。
 pub struct Viewer {
@@ -120,7 +123,7 @@ pub struct Viewer {
     /// 正在试连（等结论）。
     power_attempt: bool,
     /// 重新连接对方的办法（用原来的目标和保存的密码）；主窗口在发起连接时给。
-    reconnect: Option<Box<dyn Fn() -> ViewHandle>>,
+    reconnect: Option<Reconnect>,
     /// 设备簿里这台设备的地址（查在线状态用）。
     book_addr: Option<String>,
     /// 连的是哪种服务器（官方、自建、直接连地址）：决定额度行、能不能换路径。
@@ -374,15 +377,69 @@ impl Viewer {
     /// 重试：用原来的目标和密码重新连一次（窗口不关，画面区回到“连接中”）。
     /// 没有重连办法（不是从设备列表发起的）时什么都不做；界面上也不画“重试”按钮。
     fn retry(&mut self) {
-        if let Some(again) = &self.reconnect {
-            self.handle.stop();
-            self.handle = again();
-            self.phase = ViewPhase::Connecting;
+        self.reconnect_to(self.handle.monitors().0);
+    }
+
+    // 换一条画面连接，独立的输入队列、解码线程和帧槽。旧屏的按键与画面不会进入新连接。
+    fn reconnect_to(&mut self, monitor: Option<Monitor>) {
+        let Some(again) = &self.reconnect else {
+            return;
+        };
+        let sound = self.handle.sound();
+        let _ = self
+            .handle
+            .send(peerdesk_core::input::InputEvent::ReleaseAll);
+        self.handle.stop();
+        self.handle = again(monitor);
+        self.handle.set_sound(sound);
+        self.phase = ViewPhase::Connecting;
+        self.input = InputState::new();
+        self.texture = None;
+        self.yuv = super::yuv::YuvView::default();
+        self.showing_yuv = false;
+        self.size = [0, 0];
+        self.sizer = super::viewsize::ViewSizer::default();
+        self.fps = FpsMeter::default();
+        self.frames_seen = 0;
+        self.quality = None;
+        self.net = NetMeter::default();
+        self.mover = Mover::default();
+        self.display = DisplayLog::new(Instant::now());
+    }
+
+    fn monitor_menu(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings) -> Option<Monitor> {
+        let (active, list) = self.handle.monitors();
+        if self.reconnect.is_none() || list.len() < 2 {
+            return None;
         }
+        let mut chosen = None;
+        let button = toolbar_menu(ui, p, icon::MONITOR, s.switch_monitor, true);
+        let _ = egui::Popup::menu(&button).show(|ui| {
+            ui.set_max_width(300.0);
+            ui.label(s.switch_monitor);
+            let _ = muted(ui, p, s.switch_monitor_hint);
+            ui.separator();
+            for (i, d) in list.iter().enumerate() {
+                let name = if i == 0 {
+                    s.primary_monitor.to_owned()
+                } else {
+                    format!("{} {}", s.monitor_label, i + 1)
+                };
+                let label = format!("{name}  ·  {}×{}  ({}, {})", d.width, d.height, d.x, d.y);
+                let current = Some(*d) == active;
+                if ui.selectable_label(current, label).clicked() {
+                    if !current {
+                        chosen = Some(*d);
+                    }
+                    ui.close();
+                }
+            }
+        });
+        chosen
     }
 
     /// 告诉窗口怎么重新连接对方、它在设备簿里的地址（重启后自动连回用）。
-    pub fn set_reconnect(&mut self, again: Box<dyn Fn() -> ViewHandle>, book_addr: Option<String>) {
+    pub fn set_reconnect(&mut self, again: Reconnect, book_addr: Option<String>) {
         self.reconnect = Some(again);
         self.book_addr = book_addr;
     }
@@ -431,14 +488,11 @@ impl Viewer {
                 self.power.on_attempt_failed();
             }
             if self.power.tick(now, self.peer_state) == super::power::Step::Reconnect {
-                match &self.reconnect {
-                    Some(again) => {
-                        self.handle.stop();
-                        self.handle = again();
-                        self.phase = ViewPhase::Connecting;
-                        self.power_attempt = true;
-                    }
-                    None => self.power.on_attempt_failed(),
+                if self.reconnect.is_some() {
+                    self.retry();
+                    self.power_attempt = true;
+                } else {
+                    self.power.on_attempt_failed();
                 }
             }
             // 等待中每秒刷新一次（计时、试连）
@@ -719,6 +773,9 @@ impl Viewer {
                 self.mover.failed(*to, *reason, why.clone(), Instant::now());
             }
             if let super::session::ViewEvent::Peer(os, name) = &event {
+                if self.handle.monitors().0.is_some() && !self.handle.view_only() {
+                    self.clip_toast = Some((s.monitor_focus.to_owned(), Instant::now()));
+                }
                 self.peer_os = *os;
                 self.peer_name.clone_from(name);
                 outcome.established = true;
@@ -803,7 +860,10 @@ impl Viewer {
         // 按住空白处或左边的把手可以拖到任何位置；收起后是一个小图标，也能拖。
         // 位置自己记：按住左边的把手拖（egui 的可拖动区域会被按钮、文字盖住，拖不动）
         let screen = ctx.screen_rect();
-        let mut control = live && !self.handle.view_only();
+        // 切屏时刚收到 Connected 还没有新画面，不能把键鼠送到尚未显示的屏幕。
+        let ready = live && (self.showing_yuv || self.texture.is_some());
+        let mut control = ready && !self.handle.view_only();
+        let mut switch_monitor = None;
         let at = self
             .assistant_at
             .unwrap_or_else(|| screen.center_top() + vec2(0.0, 8.0));
@@ -1132,6 +1192,9 @@ impl Viewer {
                         }
                         let rest_from = ui.min_rect().max.x;
                         ui.separator();
+                        if ready {
+                            switch_monitor = self.monitor_menu(ui, &p, s);
+                        }
                         // 快捷键菜单（按被控端系统选键）
                         let keys = toolbar_menu(ui, &p, icon::KEYBOARD, s.shortcuts, control);
                         let _ = egui::Popup::menu(&keys).show(|ui| {
@@ -1473,7 +1536,10 @@ impl Viewer {
                     do_retry = true;
                 }
             });
-        if do_retry {
+        if let Some(target) = switch_monitor {
+            self.reconnect_to(Some(target));
+            ctx.request_repaint();
+        } else if do_retry {
             self.retry();
         }
 

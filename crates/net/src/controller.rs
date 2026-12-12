@@ -39,6 +39,10 @@ const SILENCE_LOST_US: u64 = 3_000_000;
 pub trait ScreenSink: Send {
     /// 画面有更新。`picture` 是解码器给的格式（NV12 或 RGB）：界面把 NV12 交给显卡转颜色。
     fn present(&mut self, picture: &Picture);
+    /// 认证后选择显示器，未协商时列表为空。默认只看主屏。
+    fn select_monitor(&mut self, _list: &[crate::monitors::Monitor]) -> Result<u8, NetError> {
+        Ok(0)
+    }
 }
 
 /// 要上传的文件。
@@ -425,8 +429,22 @@ pub async fn run(
     let mut config = opts.session.clone();
     config.binding = link.channel_binding()?;
     let mut session = Session::controller(config, trace);
-    let (mut ctrl_send, ctrl_recv, suite, caps) =
+    let (mut ctrl_send, mut ctrl_recv, suite, caps) =
         handshake(&link, &mut session, &mut tracer).await?;
+    if caps.has(Caps::MONITORS) {
+        tokio::time::timeout(HELLO_TIMEOUT, async {
+            let list = crate::monitors::read_list(&mut ctrl_recv).await?;
+            let index = sink.select_monitor(&list)?;
+            ctrl_send
+                .write_all(&[index])
+                .await
+                .map_err(|e| NetError::Closed(e.to_string()))
+        })
+        .await
+        .map_err(|_| NetError::Timeout("等待显示器列表"))??;
+    } else {
+        sink.select_monitor(&[])?;
+    }
     let mut ctrl_rx = control_reader(ctrl_recv);
     // 文件传输的流不带能力：记在连接上，文件管理、上传按它决定用哪种线上格式
     link.set_peer_caps(caps);

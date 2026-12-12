@@ -1720,3 +1720,82 @@ fn rotating_a_temporary_password_preserves_the_session_and_revokes_the_old_passw
     let _ = std::fs::remove_dir_all(host_dir);
     let _ = std::fs::remove_dir_all(ctrl_dir);
 }
+
+#[test]
+fn monitors_reconnect_selects_the_second_screen_and_rejects_a_missing_target() {
+    let dir = temp_dir("monitor-host");
+    let viewer_dir = temp_dir("monitor-controller");
+    std::fs::write(dir.join(monitors::TEST_FILE), "").unwrap();
+    let (host, port, _) = host(&dir, "secret-pw", None);
+    let connect = |monitor| {
+        start_view_in_mode(
+            Purpose::PICTURE,
+            local(port, None),
+            "secret-pw",
+            viewer_dir.clone(),
+            RelayPolicy::Auto,
+            counter().0,
+            ViewMode::default(),
+            monitor,
+        )
+    };
+    let first = connect(None);
+    let wait = |v: &ViewHandle| {
+        let deadline = Instant::now() + WAIT;
+        while v.frames().frames() == 0 {
+            assert!(Instant::now() < deadline, "{:?}", v.poll());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&first);
+    let (selected, available) = first.monitors();
+    assert_eq!(selected, available.first().copied());
+    assert_eq!(available.len(), 2);
+    let second = available.last().copied();
+    first.stop();
+    let next = connect(second);
+    wait(&next);
+    assert_eq!(next.monitors().0, second);
+    assert!(matches!(next.frames().size(), [640, 480] | [320, 240]));
+    // 新屏尚未点击，旧窗口可能还拥有键盘焦点。无定位点击和键盘都不能透传。
+    let before = host.tap().count();
+    assert!(next.send(InputEvent::Key {
+        code: 4,
+        down: true
+    }));
+    assert!(next.send(InputEvent::MouseButton {
+        button: 0,
+        down: true
+    }));
+    let point = InputEvent::MouseMove { x: 10, y: 30 };
+    assert!(next.send(point.clone()));
+    let deadline = Instant::now() + WAIT;
+    while host.tap().last() != Some(point.clone()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.tap().count(), before + 1);
+    assert!(next.send(InputEvent::MouseButton {
+        button: 0,
+        down: true
+    }));
+    assert!(next.send(InputEvent::MouseButton {
+        button: 0,
+        down: false
+    }));
+    let key = InputEvent::Key {
+        code: 5,
+        down: true,
+    };
+    assert!(next.send(key.clone()));
+    while host.tap().last() != Some(key.clone()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_file(dir.join(monitors::TEST_FILE)).unwrap();
+    let _ = ended(&next, &mut Log::new());
+    let missing = connect(second);
+    assert!(ended(&missing, &mut Log::new()).is_err());
+    assert_eq!(missing.frames().frames(), 0);
+    host.stop();
+}
