@@ -1610,4 +1610,41 @@ mod repair_witness_tests {
             assert_eq!(cc.capacity_bps(), 219_780);
         }
     }
+
+    fn compact_group(cc: &mut FrameCc, seq: u32, frame: u32, gaps: &[(u32, u64)]) {
+        let at = Time(u64::from(frame) * 100_000);
+        let mut results = Vec::new();
+        let count = u32::try_from(gaps.len() - 1).unwrap();
+        for (index, &(size, delta)) in (0_u32..).zip(gaps) {
+            let sent = SentPacket {
+                seq: seq + index,
+                send_time: at,
+                size,
+                kind: PacketKind::Media,
+                frame: (index < count).then_some(frame),
+            };
+            cc.on_sent(at, &sent);
+            if index < count {
+                cc.on_frame_packet_count(frame, NonZeroU32::new(count).unwrap());
+            }
+            results.push(PacketResult {
+                sent,
+                recv_time: Some(at.plus(40_000 + delta)),
+            });
+        }
+        cc.on_report(at.plus(99_000), &results, 52_000);
+    }
+
+    #[test]
+    fn interrupted_single_packet_streak_can_use_the_whole_protected_group() {
+        let mut cc = after_bottleneck();
+        // 204 和 206 只有两个原片，夹着 205 的一个原片。三组都有一个校验。
+        compact_group(&mut cc, 622, 204, &[(1194, 0), (441, 7750), (1200, 23250)]);
+        compact_group(&mut cc, 625, 205, &[(1087, 0), (1093, 15750)]);
+        assert_eq!(cc.capacity_bps(), 219_780);
+        compact_group(&mut cc, 627, 206, &[(1194, 0), (354, 5250), (1200, 21750)]);
+        assert_eq!(cc.capacity_bps(), 329_670);
+        assert!(cc.frame_rate_sample().is_none());
+        assert!(cc.take_frame_bound().is_none());
+    }
 }
