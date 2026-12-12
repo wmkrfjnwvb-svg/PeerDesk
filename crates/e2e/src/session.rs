@@ -455,6 +455,9 @@ impl<'a> Pair<'a> {
         tx.set_reports(true);
         if let Some(startup) = spec.startup {
             tx.start_native(startup.early_feedback);
+        } else {
+            peerdesk_media::verified_idr::ClearStart::negotiated(s.codec == CodecKind::H264)
+                .prepare(&mut tx);
         }
         rx.set_reports(tx.reports());
         // 静止时探测（产品里由握手的 PROBE_TRAIN 决定；新版本之间都打开）

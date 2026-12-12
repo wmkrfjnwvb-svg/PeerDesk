@@ -12,6 +12,64 @@ pub const SHARP_DB: f64 = 38.0;
 const MAX_PACKET: usize = 8 * 1024 * 1024;
 const MAX_PIXELS: u32 = 3840 * 2160;
 
+/// 产品与仿真共享同一个显式开关，未协商到达报告、老编码器和独立对照保留原设置。
+#[derive(Clone, Copy, Debug)]
+pub struct ClearStart(bool);
+
+impl ClearStart {
+    /// 仅适用于具备到达报告的真实 H.264 会话。
+    pub const fn negotiated(eligible: bool) -> Self {
+        Self(eligible && cfg!(feature = "clear-start"))
+    }
+
+    /// 先确定发送端采用的尺寸和节奏，首个画面只发送原有媒体分片。
+    pub fn prepare(self, sender: &mut peerdesk_core::media::MediaSender) {
+        if self.0 {
+            sender.start_native(Some(peerdesk_core::media::FlightPolicy::Stalled));
+        }
+    }
+
+    /// 不覆盖硬件路径。软件 RGB 首图在同一编码线程核验。
+    pub fn encoder(self, mut enc: crate::H264Encoder) -> crate::H264Encoder {
+        enc.verify_start = self.0;
+        enc
+    }
+}
+
+impl crate::H264Encoder {
+    /// 失败的关键帧不进入参考传输链。重试仍须是独立 IDR，不允许增量帧引用未发送的数据。
+    pub(super) fn verified_start(
+        &mut self,
+        rgb: &Screen,
+        budget: usize,
+    ) -> Result<(crate::backend::EncodedOut, u8), Error> {
+        let start = std::time::Instant::now();
+        let header = FrameHeader {
+            codec: Codec::H264,
+            key: true,
+            width: rgb.width(),
+            height: rgb.height(),
+        };
+        for qp in [24, 20, crate::qp::MIN_QP] {
+            let mut key = self.submit_soft(None, budget, qp, true)?;
+            if !key.key {
+                return Err(Error::Inconsistent("首图重试必须是独立关键帧"));
+            }
+            let verified = verify_first_idr(rgb, &header.frame(&key.data))?;
+            log::debug!(
+                "首图回解 QP {qp}，{} B，亮度 {:.4} dB",
+                key.data.len(),
+                verified.luma_psnr()
+            );
+            if verified.is_sharp() {
+                key.timing.compute_us = crate::micros_since(start);
+                return Ok((key, qp));
+            }
+        }
+        Err(Error::Inconsistent("原尺寸 H.264 首图回解未达到 38 dB"))
+    }
+}
+
 /// 单张原尺寸 RGB 亮度对照的结果。不能证明采集时间、链路交付或真实显示。
 #[derive(Debug, Clone, Copy)]
 #[must_use]

@@ -735,8 +735,13 @@ impl Accepted {
         let mut input_denied = 0u64;
         let rtt_us = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
         // 两端都支持 H.264 就用它，否则用块编码。
+        let clear = peerdesk_media::verified_idr::ClearStart::negotiated(
+            caps.has(Caps::TRANSPORT_CC) && caps.common(Caps::H264) == Caps::H264,
+        );
         let encoder: Box<dyn VideoEncoder> = if caps.common(Caps::H264) == Caps::H264 {
-            Box::new(H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy))
+            Box::new(clear.encoder(
+                H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy),
+            ))
         } else {
             Box::new(TileEncoder::new())
         };
@@ -754,6 +759,7 @@ impl Accepted {
         let mut view_picture = view_fps.map(|_| media.set_view_picture(Default::default()));
         crate::note!(info, "内容策略：{}", opts.policy.display_name());
         media.set_reports(true);
+        clear.prepare(&mut media);
         let stage_on = caps.has(Caps::STAGE_TIMING);
         if stage_on {
             media.enable_stage_timing();

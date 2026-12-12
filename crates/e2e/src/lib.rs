@@ -322,6 +322,8 @@ impl CodecKind {
                     .with_policy(policy)
                     .with_startup_qp(startup.map(|a| a.qp))
                     .with_hardware(software_only);
+                let clear = peerdesk_media::verified_idr::ClearStart::negotiated(startup.is_none());
+                encoder = clear.encoder(encoder);
                 if startup.is_some_and(|a| a.main_cabac) {
                     let backend = peerdesk_media::soft::OpenH264Backend::experimental_main_cabac();
                     encoder = encoder.with_soft_backend(Box::new(backend));
