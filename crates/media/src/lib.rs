@@ -1389,6 +1389,7 @@ impl H264Encoder {
     /// 按内容策略设 QP 上限和大帧时限（见 [`ContentPolicy`]）。
     #[must_use]
     pub fn with_policy(mut self, policy: &ContentPolicy) -> Self {
+        self.fps = policy.sending_fps(self.fps);
         self.max_bps = policy.limit_bps(self.max_bps).max(MIN_BPS);
         self.limit_hw_floor = policy.quality != peerdesk_core::policy::Quality::Auto;
         self.with_max_qp(policy.max_qp)
@@ -3934,6 +3935,13 @@ mod tests {
         assert_eq!(hw_floor_bps(2880, 1800), 1_036_800);
         assert_eq!(hw_floor_bps(1920, 1080), 414_720);
         assert_eq!(hw_floor_bps(0, 0), 0);
+    }
+
+    #[test]
+    fn design_uses_the_sender_cadence_to_convert_a_frame_budget() {
+        let policy = ContentPolicy::OFFICE.with_mode(peerdesk_core::policy::UsageMode::Design);
+        let enc = H264Encoder::with_max_bps(120, policy.max_bps).with_policy(&policy);
+        assert_eq!(enc.encode_bps(10_000), 10_000 * 8 * 30);
     }
 
     #[test]

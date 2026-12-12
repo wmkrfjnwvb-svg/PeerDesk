@@ -1832,7 +1832,7 @@ impl Journal {
         let mut meta = Meta::new(Role::Host, 0);
         meta.codec = Some(s.codec.name().to_owned());
         meta.estimator = Some(estimator.to_owned());
-        meta.policy = Some(s.policy.name.to_owned());
+        meta.policy = Some(s.policy.display_name().to_owned());
         meta.fps = Some(s.fps);
         meta.start_bps = Some(s.start_bps);
         meta.max_bps = Some(s.max_bps);

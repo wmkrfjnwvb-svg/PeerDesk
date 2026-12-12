@@ -11,7 +11,7 @@
 //! 不做 IO，时间由调用方传入。
 
 use crate::cpu::{CpuOveruse, Verdict};
-use crate::policy::{ContentPolicy, Quality};
+use crate::policy::{ContentPolicy, Quality, UsageMode};
 use crate::time::Time;
 
 /// 连续多少帧装不进才降一档。
@@ -35,6 +35,7 @@ pub struct FpsGovernor {
     /// 帧率档位（从高到低，来自内容策略）。
     steps: &'static [u32],
     quality: Quality,
+    mode: UsageMode,
     /// “装得进预算”允许的帧率。
     fit_fps: u32,
     /// CPU 允许的帧率。
@@ -62,11 +63,12 @@ impl FpsGovernor {
     /// 创建，从 `max_fps` 开始，档位按内容策略 `policy`。
     #[must_use]
     pub fn with_policy(max_fps: u32, policy: &ContentPolicy) -> Self {
-        let max_fps = max_fps.max(1);
+        let max_fps = policy.sending_fps(max_fps).max(1);
         Self {
             max_fps,
             steps: policy.fps_steps,
             quality: policy.quality,
+            mode: policy.mode,
             fit_fps: max_fps,
             cpu_fps: max_fps,
             cpu: CpuOveruse::new(),
@@ -105,7 +107,7 @@ impl FpsGovernor {
     /// 下一拍离“编完”不到 90% 的帧间隔，每隔一拍就跳过一拍（实测 100 帧只编出 50 帧；1080p 软件编码
     /// 15 ms、30 帧时会掉到 15 帧）。没调用过 `on_start` 时按编完的时刻算。
     ///
-    /// `qp` 是这一帧编码用的 QP（硬件编码器不知道为 `None`）：帧超过预算、但 QP 还没到 [`QP_QUALITY_SPENT`]，
+    /// `qp` 是这一帧编码用的 QP（硬件编码器不知道为 `None`）：帧超过预算、但 QP 还没到降帧阈值（默认 [`QP_QUALITY_SPENT`]），
     /// 说明画质还有余地，先让码率控制把 QP 抬上去，不降帧率；不知道 QP 时照旧按大小判断。
     pub fn on_frame(
         &mut self,
@@ -152,8 +154,9 @@ impl FpsGovernor {
 
     /// “装不进预算”信号：反应快（帧级），装得下一阵子再升。
     fn on_fit(&mut self, now: Time, size: usize, budget: usize, qp: Option<u8>) {
-        // 原画更早让帧率，给每帧留出预算。硬件不报告 QP 时也只根据实际超支降档。
+        // 设计和原画更早让帧率，给每帧留出预算。硬件不报告 QP 时也只根据实际超支降档。
         let (limit, spent) = match self.quality {
+            _ if self.mode == UsageMode::Design => (budget.saturating_add(budget / 4), 22),
             Quality::Auto | Quality::Smooth => {
                 (budget.saturating_mul(OVER_BUDGET_TIMES), QP_QUALITY_SPENT)
             }
@@ -535,5 +538,31 @@ mod tests {
         assert_eq!(run(Quality::Original, None, 1600), 30);
         assert_eq!(run(Quality::Original, None, 1000), 60);
         assert_eq!(run(Quality::Smooth, None, 1600), 60);
+    }
+
+    #[test]
+    fn design_trades_cadence_for_detail_only_on_sustained_overshoot() {
+        let run = |mode, qp, size| {
+            let policy = ContentPolicy::OFFICE.with_mode(mode);
+            let target = if mode == UsageMode::Design { 120 } else { 30 };
+            let mut g = FpsGovernor::with_policy(target, &policy);
+            for i in 1..=DOWN_AFTER {
+                assert_eq!(g.fps(), 30);
+                g.on_frame(
+                    Time::from_millis(u64::from(i) * 34),
+                    1000,
+                    false,
+                    size,
+                    1000,
+                    qp,
+                );
+            }
+            g.fps()
+        };
+        assert_eq!(run(UsageMode::Everyday, Some(25), 1400), 30);
+        assert_eq!(run(UsageMode::Design, Some(25), 1400), 20);
+        assert_eq!(run(UsageMode::Design, Some(20), 1400), 30);
+        assert_eq!(run(UsageMode::Design, None, 1400), 20);
+        assert_eq!(run(UsageMode::Design, None, 1250), 30);
     }
 }
