@@ -3147,6 +3147,21 @@ impl App {
                     });
             });
             let _ = muted(ui, p, s.host_quality_hint);
+            ui.add_space(space::S12);
+            section_title(ui, s.host_mode, |ui| {
+                egui::ComboBox::from_id_salt("host-usage")
+                    .selected_text(HostPicture::mode_label(chosen.mode, s))
+                    .show_ui(ui, |ui| {
+                        for (mode, _) in HostPicture::MODES {
+                            ui.selectable_value(
+                                &mut chosen.mode,
+                                mode,
+                                HostPicture::mode_label(mode, s),
+                            );
+                        }
+                    });
+            });
+            let _ = muted(ui, p, s.host_mode_hint);
             if chosen != self.host_picture {
                 if let Err(e) = chosen.save(&self.data_dir) {
                     self.status = Status::error(e.to_string());

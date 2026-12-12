@@ -703,7 +703,8 @@ impl Serving<'_> {
             picture,
         } = self.shared.next_session();
         let (fps, policy) = frame_rate.resolve(self.fps);
-        let policy = policy.with_quality(picture.quality);
+        let policy = policy.with_quality(picture.quality).with_mode(picture.mode);
+        let fps = policy.sending_fps(fps);
         let mut opts = HostOptions {
             start_bps: policy.start_bps,
             max_bps: policy.max_bps,

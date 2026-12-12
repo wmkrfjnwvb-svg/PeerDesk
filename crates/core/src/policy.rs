@@ -16,6 +16,14 @@ pub enum Quality {
     Original,
 }
 
+/// 日常按既有帧率发送。设计优先给单帧分配更多预算。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UsageMode {
+    #[default]
+    Everyday,
+    Design,
+}
+
 /// 一个模式的参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentPolicy {
@@ -23,6 +31,7 @@ pub struct ContentPolicy {
     pub name: &'static str,
     /// 手动档只收紧带宽和大帧时限。自动保留调用方原先的策略。
     pub quality: Quality,
+    pub mode: UsageMode,
     /// 帧率档位，从高到低：帧率调节只在这些档位里升降，最后一档是下限。
     pub fps_steps: &'static [u32],
     /// 起步码率（bps）：连接时还不知道链路多快，第一个关键帧按它编；之后按第一个关键帧的包串测得的
@@ -45,6 +54,7 @@ impl ContentPolicy {
     pub const OFFICE: Self = Self {
         name: "办公",
         quality: Quality::Auto,
+        mode: UsageMode::Everyday,
         fps_steps: &[60, 30, 20, 15, 10, 8, 5],
         // 1 Mbps（原来 4 Mbps）：窄带上按 4 Mbps 编第一个关键帧，微软 8 条真实轨迹首帧平均 935 ms、最慢 2.2 秒；
         // 1 Mbps 时平均 295 ms，卡顿也最少（500 kbps 首帧 74 ms 但卡顿多，2 Mbps 556 ms）；快链路上没有代价
@@ -98,6 +108,34 @@ impl ContentPolicy {
             existing
         } else {
             existing.min(self.max_bps)
+        }
+    }
+
+    #[must_use]
+    pub fn with_mode(self, mode: UsageMode) -> Self {
+        Self { mode, ..self }
+    }
+
+    #[must_use]
+    pub fn sending_fps(&self, target: u32) -> u32 {
+        match self.mode {
+            UsageMode::Everyday => target,
+            UsageMode::Design => target.min(30),
+        }
+    }
+
+    /// 日志和录制元数据同时区分画质与模式。
+    #[must_use]
+    pub fn display_name(&self) -> &'static str {
+        if self.mode == UsageMode::Everyday {
+            return self.name;
+        }
+        match self.quality {
+            Quality::Auto => "设计·自动",
+            Quality::Smooth => "设计·流畅",
+            Quality::Hd => "设计·高清",
+            Quality::Ultra => "设计·超清",
+            Quality::Original => "设计·原画",
         }
     }
 
@@ -159,6 +197,28 @@ mod tests {
                     (limited.start_bps, limited.max_bps, limited.big_frame_us),
                     (700_000, 700_000, 30_000)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn design_caps_cadence_without_raising_any_budget() {
+        for quality in [
+            Quality::Auto,
+            Quality::Smooth,
+            Quality::Hd,
+            Quality::Ultra,
+            Quality::Original,
+        ] {
+            let base = ContentPolicy::FIXED_TARGET.with_quality(quality);
+            assert_eq!(base.with_mode(UsageMode::Everyday), base);
+            let design = base.with_mode(UsageMode::Design);
+            assert_ne!(design.display_name(), base.display_name());
+            assert_eq!(design.max_bps, base.max_bps);
+            assert_eq!(design.big_frame_us, base.big_frame_us);
+            for fps in [15, 30, 60, 360] {
+                assert_eq!(base.sending_fps(fps), fps);
+                assert_eq!(design.sending_fps(fps), fps.min(30));
             }
         }
     }

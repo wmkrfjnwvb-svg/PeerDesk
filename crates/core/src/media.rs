@@ -679,6 +679,7 @@ impl MediaSender {
     /// 创建，编码器放在别的地方（见类型说明）。
     #[must_use]
     pub fn detached(mut cfg: SenderConfig, codec: Codec) -> Self {
+        cfg.fps = cfg.policy.sending_fps(cfg.fps);
         cfg.max_bps = cfg.policy.limit_bps(cfg.max_bps);
         cfg.min_bps = cfg.min_bps.min(cfg.max_bps);
         Self {

@@ -124,7 +124,10 @@ fn host_frame_rate_only_changes_new_sessions() {
         assert!(matches!(next.auth, Auth::Password(ref password) if password == "secret-pw"));
     }
     for (quality, _) in HostPicture::QUALITIES {
-        let picture = HostPicture { quality };
+        let picture = HostPicture {
+            quality,
+            mode: peerdesk_core::policy::UsageMode::Design,
+        };
         h.set_picture(picture);
         assert_eq!(h.shared.next_session().picture, picture);
         assert_eq!(before.picture, HostPicture::default());
