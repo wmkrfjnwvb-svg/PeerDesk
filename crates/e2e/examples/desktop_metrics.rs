@@ -1,6 +1,6 @@
 //! desktop_metrics <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
 //! 在实验组选项之后加 --startup-events 可将首图发送节奏记录到标准错误。
-//! 可选 --first-flight=prefix24|cabac24|cabac25|retry24|guard24|wire24|paced24|cold24|stall24 只用于实验，输出追加实验组名。
+//! 可选 --first-flight=prefix24|cabac24|cabac25|retry24|guard24|wire24|paced24|cold24|stall24|verified 只用于实验，输出追加实验组名。
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
 //! 码率含数据报头、纠错、重传、探测。时长按仿真时钟，阶段按实际显示、发送时刻计数。
 //! PSNR 为亮度 dB，shown 分位按仿真器抽样。NA 表示不适用或未测到。
@@ -96,6 +96,16 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
     })
 }
 
+// verified 只标注同一次正常调用，不可替换成固定 QP 实验，否则会绕过像素回解。
+fn override_for(arm: Option<&str>) -> Result<Option<Startup>, &'static str> {
+    match arm {
+        None => Ok(None),
+        Some("verified") if cfg!(feature = "clear-start") => Ok(None),
+        Some("verified") => Err("verified 需要启用 peerdesk-e2e/clear-start"),
+        Some(name) => experiment(name).map(Some),
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut paths = std::env::args_os().skip(1).peekable();
     let arm = paths
@@ -103,12 +113,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.to_str())
         .and_then(|s| s.strip_prefix("--first-flight="))
         .map(str::to_owned);
-    let startup = arm.as_deref().map(experiment).transpose()?;
-    if startup.is_some() {
+    let startup = override_for(arm.as_deref())?;
+    if arm.is_some() {
         paths.next();
     }
     let events = paths.next_if(|v| v == "--startup-events").is_some();
-    if events && startup.is_none() {
+    if events && arm.is_none() {
         return Err("只允许对明确指定的首图实验记录节奏".into());
     }
     if paths.peek().is_none() {
@@ -141,11 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     ""
                 };
-                let arm_key = if startup.is_some() {
-                    ",first_flight"
-                } else {
-                    ""
-                };
+                let arm_key = if arm.is_some() { ",first_flight" } else { "" };
                 writeln!(output, "{HEADER}{keys}{arm_key}")?;
                 desktop = Some(explicit);
             }
@@ -183,6 +189,13 @@ mod tests {
 
     #[test]
     fn experiment_names_cannot_silently_select_a_different_arm() -> Result<(), &'static str> {
+        assert!(override_for(None)?.is_none());
+        assert!(override_for(Some("wire24"))?.is_some());
+        if cfg!(feature = "clear-start") {
+            assert!(override_for(Some("verified"))?.is_none());
+        } else {
+            assert!(override_for(Some("verified")).is_err());
+        }
         assert!(experiment("").is_err());
         assert!(experiment("cabac26").is_err());
         assert_eq!(

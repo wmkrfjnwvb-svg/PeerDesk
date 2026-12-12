@@ -46,3 +46,22 @@ fn switching_after_the_first_picture_keeps_the_broadband_deadline() {
         1000.0,
     );
 }
+
+/// 每次改变首图编码，都要核对离线容量计算使用的净载荷。
+#[test]
+fn recorded_payload_matches_the_startup_capacity_model() {
+    use peerdesk_core::{record::Recording, video::FRAME_HEADER_LEN};
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("bench/user-startup-2026-12-10/worlds/9d01761e1ce7a25d.world");
+    let world = World::load(&file).unwrap();
+    let (_, bytes) = peerdesk_e2e::run_recorded(&world.scenario).unwrap();
+    let record = Recording::parse(&bytes).unwrap();
+    let (at, frame) = record
+        .frames()
+        .find(|(_, f)| f.sent_bytes().is_some())
+        .unwrap();
+    assert_eq!(at, 112_650);
+    assert_eq!(frame.frame_id, 1);
+    let len = usize::try_from(frame.sent_bytes().unwrap()).unwrap();
+    assert_eq!(len, 227_436 + FRAME_HEADER_LEN);
+}

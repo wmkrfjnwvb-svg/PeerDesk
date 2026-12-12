@@ -18,6 +18,8 @@ GEN = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("mmsys_world
 INDEX = Path(__file__).resolve().parents[1] / "crates/e2e/bench/mmsys-startup/worlds.csv"
 # Measured H.264 IDR payload only, one 1440x900 seed-1 desktop. No FEC, headers or retries.
 IDR_BYTES = {
+    # The fixed verified_first_picture recording includes a six-byte frame header.
+    "verified": 227436,
     "prefix24": 239412,
     "cabac25": 204580,
     **dict.fromkeys(("cabac24", "retry24", "guard24", "wire24", "paced24", "cold24", "stall24"), 214605),
