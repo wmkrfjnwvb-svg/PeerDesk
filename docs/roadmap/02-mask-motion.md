@@ -6,7 +6,7 @@
 
 滚动后，许多文字块能在前帧同列另一行找到，固定区域则仍在原位。参考 RFB CopyRect 的同坐标系复制思想，允许每个水平块独立选择来源。与逐个尝试所有位移相比，固定哈希表可把搜索成本限制在线性范围。
 
-- [delta.rs](../../crates/e2e/src/palette/delta.rs) 提供 `compress(previous, current, width, height)` 和 `decompress(previous, data, width, height)`，均返回 `Option<Vec<u8>>`。两幅图尺寸相同，每像素一个 0 至 8 的索引。外层负责帧身份、色表解释、相同帧跳过和全帧回退。
+- [delta.rs](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/f8c659f50b8f0ae8e0b97049709d973ec62f0afd/crates/e2e/src/palette/delta.rs) 提供 `compress(previous, current, width, height)` 和 `decompress(previous, data, width, height)`，均返回 `Option<Vec<u8>>`。两幅图尺寸相同，每像素一个 0 至 8 的索引。外层负责帧身份、色表解释、相同帧跳过和全帧回退。
 - 每行按 32 像素分块，尾块按实际长度。只索引变化位置的非空前帧块，以列和内容为键，32768 个槽各保留一行。对当前变化的非空块查表，逐字节核对后才为源行减目标行的偏移投票。最终只用一个得票最多的偏移。碰撞可漏掉匹配，复制前仍须精确相等。高度超过 65535 行时跳过搜索，仍支持原位复制和写新值。
 - 逐块选择原位、滚动、清空或新值。多个来源都匹配时尽量延续滚动段。以 [原索引编码](02-index-coding.md) 分别压缩每行 `ceil(width / 32)` 项的模式图和按扫描顺序串接的一行新索引。没有新索引就省略该流。没有硬编码图案、滚动步幅或窗口位置。
 - 差分包依次为小端 i32 偏移、u32 模式流字节数、模式流、可选新索引流、u64 校验值。校验值以宽高和包正文的 CRC32 为初值，按小端八字节字混入前帧全部索引，尾部逐字节混入。原型用逐字节 CRC 扫描前帧，整屏上移 17 行时解码约 3.3 ms。换成按字混合并改进滚动段选择后约 1.1 ms。指纹有碰撞风险，不能用于认证或替代协议的引用帧编号。
