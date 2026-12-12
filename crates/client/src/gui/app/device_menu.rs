@@ -59,7 +59,7 @@ impl DeviceMenu<'_> {
         });
         ui.separator();
         if ui.add(remove(p, s.forget_device)).clicked() {
-            acts.push(Act::Forget(id));
+            acts.push(Act::AskRemove(super::removal::Target::Device(id)));
         }
     }
 

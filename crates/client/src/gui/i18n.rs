@@ -389,6 +389,14 @@ pub struct Strings {
     pub copy_address: &'static str,
     /// 菜单：删除这条设备记录。
     pub forget_device: &'static str,
+    /// 移除设备的影响。
+    pub forget_hint: &'static str,
+    /// 设备记录已删除。
+    pub device_removed: &'static str,
+    /// 删除记录后无法删除保存的密码。
+    pub password_remove_failed: &'static str,
+    /// 删除分组的影响。
+    pub delete_group_hint: &'static str,
     /// 删除分组后的提示。
     pub group_deleted: &'static str,
     /// 输入框提示：分组名称。
@@ -1501,7 +1509,11 @@ pub const ZH: Strings = Strings {
     new_subgroup: "新建下级分组",
     delete_group: "删除分组",
     copy_address: "复制设备码",
-    forget_device: "删除这条记录",
+    forget_device: "移除设备",
+    forget_hint: "这台电脑上的设备记录和已保存的密码会一起删除。对方电脑上的文件不受影响。",
+    device_removed: "已移除设备记录",
+    password_remove_failed: "设备记录已移除，未能删除保存的密码。",
+    delete_group_hint: "组内设备会回到“未分组”，下级分组会移到上一级。设备和密码会保留。",
     group_deleted: "分组已删除，里面的设备回到“未分组”",
     group_name_hint: "分组名称，按回车保存",
     device_name_hint: "给这台设备起个名字，按回车保存",
@@ -2145,7 +2157,11 @@ pub const EN: Strings = Strings {
     new_subgroup: "New subgroup",
     delete_group: "Delete group",
     copy_address: "Copy device code",
-    forget_device: "Remove this device",
+    forget_device: "Remove device",
+    forget_hint: "This removes the device entry and its saved password from this computer. Files on the remote computer are unaffected.",
+    device_removed: "Device entry removed",
+    password_remove_failed: "Device entry removed. Could not delete the saved password.",
+    delete_group_hint: "Devices move to Ungrouped and subgroups move up one level. Devices and saved passwords are kept.",
     group_deleted: "Group deleted. Its devices are now under Ungrouped",
     group_name_hint: "Group name, press Enter to save",
     device_name_hint: "Name this device, press Enter to save",

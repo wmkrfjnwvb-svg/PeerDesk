@@ -7,6 +7,7 @@ mod device_menu;
 #[cfg(test)]
 mod device_tests;
 mod recent_cards;
+mod removal;
 
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
@@ -199,12 +200,10 @@ enum Act {
     Move(Id, Option<Id>),
     /// 复制设备码或地址。
     Copy(Id),
-    /// 删除设备记录。
-    Forget(Id),
+    /// 提示用户核对设备或分组，再处理不可撤销的删除。
+    AskRemove(removal::Target),
     /// 折叠或展开分组。
     Collapse(Id, bool),
-    /// 删除分组。
-    DeleteGroup(Id),
     /// 最近连接里点了离线设备的“查看原因”。
     Reason(Id),
     /// 从最近连接中删除一条（设备留着）。
@@ -261,6 +260,7 @@ struct App {
     book_error: Option<String>,
     /// 哪一行的“更多操作”菜单开着（鼠标移开后这一行的按钮也要留着）。
     menu_open: Option<Id>,
+    removal: Option<removal::Prompt>,
     /// 下一帧把光标放进地址框、密码框。
     focus_addr: bool,
     focus_password: bool,
@@ -1667,6 +1667,7 @@ impl App {
             editing: None,
             book_error: None,
             menu_open: None,
+            removal: None,
             focus_addr,
             focus_password: false,
             server: ServerSettings::load(&data_dir),
@@ -2730,25 +2731,14 @@ impl App {
                 }
                 Ok(())
             }
-            Act::Forget(id) => {
-                let addr = self.book.device(id).map(|d| d.addr.clone());
-                let result = self.book.forget(id, now);
-                // 删掉记录时一起删掉保存的密码
-                if let (Ok(()), Some(addr), Ok(v)) = (&result, addr, self.vault()) {
-                    if let Err(e) = v.remove(&addr) {
-                        self.status = Status::error(e.to_string());
-                    }
-                }
-                result
+            Act::AskRemove(target) => {
+                self.removal = Some(removal::Prompt {
+                    target,
+                    fresh: true,
+                });
+                Ok(())
             }
             Act::Collapse(id, collapsed) => self.book.set_collapsed(id, collapsed),
-            Act::DeleteGroup(id) => {
-                let result = self.book.delete_group(id, now);
-                if result.is_ok() {
-                    self.toast = Some((s.group_deleted.to_owned(), Instant::now()));
-                }
-                result
-            }
             Act::Edit(editing) => {
                 let current = match &editing {
                     Editing::NewGroup { .. } => String::new(),
@@ -2910,7 +2900,7 @@ impl App {
             }
             ui.separator();
             if ui.add(device_menu::remove(p, s.delete_group)).clicked() {
-                acts.push(Act::DeleteGroup(id));
+                acts.push(Act::AskRemove(removal::Target::Group(id)));
             }
         };
         let mut cell = ui.new_child(
@@ -4071,7 +4061,11 @@ impl eframe::App for App {
             })
             .collect();
         self.terminal.show(ctx, &remotes);
-        self.update_prompt(ctx, &p);
+        if self.removal.is_some() {
+            self.removal_prompt(ctx, &p);
+        } else {
+            self.update_prompt(ctx, &p);
+        }
         self.run_focus_queue(ctx);
         self.close_idle_quiet();
         for (r, os, name, peer_id) in remembered {
