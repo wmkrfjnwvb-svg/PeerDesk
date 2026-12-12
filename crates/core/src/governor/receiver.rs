@@ -45,10 +45,15 @@ impl ReceiverBudget {
 
     pub(super) fn sent(&mut self, start: Time) {
         if let Some(c) = &mut self.cadence {
-            // 采集拍未必整除解码节拍。保持相位，不让 120 → 50 因逐次取整掉到 40。
-            // 静止后最多保留一拍余量，不能攒出一串突发。
+            // 采集拍可能长于半个解码周期。只要没错过下一整拍，就按原时限推进，
+            // 否则 60 fps 采集、20 ms 解码会每秒少发约 5 帧。错过整拍后从实际开始重算。
             let interval = u64::from(c.interval);
-            c.next = c.next.plus(interval).max(start.plus(interval / 2));
+            let next = c.next.plus(interval);
+            c.next = if start >= next {
+                start.plus(interval)
+            } else {
+                next
+            };
         }
     }
 
@@ -216,5 +221,45 @@ mod tests {
         assert_eq!(g.fps(), 30);
         g.cpu_fps = 120;
         assert_eq!(g.fps(), 90);
+    }
+
+    #[test]
+    fn sampling_more_than_half_a_decode_interval_preserves_each_deadline() {
+        // 两种目标都不整除采集拍。持续有画面且没有其他阻塞时，
+        // 每个解码节拍都应由不早于它的第一拍采集兑现。
+        for (fps, interval) in [(60, 20_000), (360, 4_000)] {
+            let mut g = FpsGovernor::with_policy(fps, &ContentPolicy::FIXED_TARGET);
+            g.receiver.cadence = Some(Cadence {
+                interval,
+                next: Time::ZERO,
+            });
+            g.receiver.expires = Time(2_000_000);
+            let capture = 1_000_000 / u64::from(fps);
+            let mut deadline = Time::ZERO;
+            for n in 0..2 * fps {
+                let now = Time(u64::from(n) * capture);
+                assert_eq!(g.due(now), now >= deadline, "{fps} fps 第 {n} 拍");
+                if now >= deadline {
+                    g.on_frame(now, 0, false, 1, 100, None);
+                    deadline = deadline.plus(u64::from(interval));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_missed_decode_interval_cannot_fund_a_burst() {
+        for start in [40_000, 160_000] {
+            let mut g = FpsGovernor::with_policy(120, &ContentPolicy::FIXED_TARGET);
+            g.receiver.cadence = Some(Cadence {
+                interval: 20_000,
+                next: Time(20_000),
+            });
+            g.receiver.expires = Time(250_000);
+            assert!(g.due(Time(start)));
+            g.on_frame(Time(start), 0, false, 1, 100, None);
+            assert!(!g.due(Time(start + 19_999)));
+            assert!(g.due(Time(start + 20_000)));
+        }
     }
 }
