@@ -10,7 +10,7 @@
 |03|[目标帧率](03-display-options.md)|[手机回环、协商与恢复](03-mobile-core.md)，[Android](03-android-view.md) 和 [iOS](03-ios-view.md) 原生观看选项已完成离线检查，真机待验。[帧率目标和实际回报](03-rate-readout.md)、本机和[观看端协商](03-viewer-preferences.md) 已开发，切屏回环与恢复自适应通过。[显示面板](03-display-panel.md)已检查深浅两色，[窄窗口与键盘焦点](03-display-ux.md)独立离屏验收通过，[帧率统计](03-frame-telemetry.md)区分接收与绘制，[高刷时钟与 54 场对照](03-frame-replay.md)实测部分手动档增加出帧和流量，未放行|
 |04|[五档发送画质](04-quality.md)|本机与[观看窗口](04-viewer-quality.md)均可选自动、流畅、高清、超清和原画。码率上限与大帧时限已接入，需测实际文字细节与运动性能|
 |05|[分辨率](05-resolution.md)|自动、原生与四档上限已开发。[持续打字时固定 720p 恢复](05-limit-sim.md) 在 700 kbps 完成真实编码红绿对照。保留本地 1:1，需验证跨屏和在途帧|
-|06|[多屏](06-monitors.md)|同一窗口切换远端屏幕并重新认证。[位置预览和滚动选屏](06-display-map.md)已加离线测试。[旧屏释放与取消清理](06-monitor-lifecycle.md) 已复现并修正。已验证 QUIC 回环和 X11 壁纸遮罩组合，待三平台实机热插拔|
+|06|[多屏](06-monitors.md)|同一窗口切换远端屏幕并重新认证。[手机切屏](06-mobile.md)三轮回环通过，[安卓](06-android-view.md)和 [iOS](06-ios-view.md) 原生层已离线测试。[位置预览和滚动选屏](06-display-map.md)已加离线测试。[旧屏释放与取消清理](06-monitor-lifecycle.md) 已复现并修正。已验证 QUIC 回环和 X11 壁纸遮罩组合，待三平台实机热插拔|
 |07|[隐藏壁纸](07-wallpaper.md)|已在 X11 分享副本中处理可识别的根窗口壁纸，隔离 Xvfb 像素测试通过。[Windows 遮罩](07-wallpaper-windows.md)限单屏且桌面图标已隐藏，尚无实机验证|
 |08|[仅观看](08-view-only.md)|本窗口暂停输入和双向剪贴板。[被控端强制仅观看](08-host-view-only.md) 已验证拒绝越权输入及旁路工具。独立服务须另行管理。[Android](08-android-view.md) 和 [iOS](08-ios-view.md) 已接入本地开关和强制提示，[手机输入隔离](03-mobile-core.md)通过回环，原生界面待联调。|
 |09|[日常与设计模式](09-design-mode.md)|[设计模式](04-viewer-quality.md)可在会话中启用，将目标帧率限制到 30，为单帧保留预算。[H.264 设计稿实测](09-design-pixels.md)首轮六场过三场，第二轮过四场，[3 Mbps 两场](09-low-rate.md)未恢复到参考细节，已核对预算与实发片头|
