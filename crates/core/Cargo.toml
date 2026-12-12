@@ -9,6 +9,8 @@ rust-version.workspace = true
 [features]
 # 独立验证对端解码积压调节，仍需双方协商 STAGE_TIMING。
 receiver-budget = []
+# 实验性地按已提交帧估算串行解码积压，仅能在解码节拍保护下启用。
+receiver-drain = ["receiver-budget"]
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }

@@ -349,3 +349,31 @@ fn unsubmitted_and_conflicting_samples_do_not_complete_an_overload_trend() {
     );
     assert_eq!(tx.fps(), 50);
 }
+
+#[cfg(feature = "receiver-drain")]
+#[test]
+fn decoder_backlog_releases_before_it_starves_and_expires_after_silence() {
+    // 第 4 帧在 25002 µs 提交，排队 34998 µs；后续 12 帧已提交。
+    // 预计到第 16 帧完成还需要 13 拍。预留一拍避免空闲，300000 µs 恢复提交。
+    let mut tx = sender();
+    let ids: [Identity; 16] = std::array::from_fn(|i| {
+        submit(
+            &mut tx,
+            Time(u64::try_from(i).unwrap() * 8_334),
+            1280,
+            i == 0,
+        )
+    });
+    let mut latest = Latest::default();
+    for (index, &id) in ids.iter().take(4).enumerate() {
+        let n = u64::try_from(index).unwrap();
+        let record = picture(id, n * 11_666, 20_000);
+        report(&mut tx, &mut latest, Time(130_000 + n * 20_000), record);
+    }
+    assert_eq!(tx.fps(), 50);
+    assert!(!tx.due(Time(299_999)));
+    assert!(tx.due(Time(300_000)));
+    tx.on_tick(Time(450_000));
+    assert!(tx.due(Time(450_000)));
+    assert_eq!(tx.fps(), 120);
+}
