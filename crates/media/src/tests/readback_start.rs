@@ -57,12 +57,22 @@ fn db(input: &Screen, seen: &Screen) -> f64 {
 }
 
 fn software(enabled: bool) -> H264Encoder {
-    ClearStart::negotiated(enabled).encoder(
+    let mut encoder = ClearStart::negotiated(enabled).encoder(
         H264Encoder::new(30)
             .with_hardware(fake_none)
             .with_startup_qp(Some(25))
             .with_big_frame_us(1),
-    )
+    );
+    // 默认构建也要验证同一份软件回退逻辑。先检查真实协商状态，
+    // 再只在测试对象上启用内层核验，不能让编译开关失效而测试仍然通过。
+    assert_eq!(
+        encoder.verify_start,
+        enabled && cfg!(feature = "clear-start")
+    );
+    if !cfg!(feature = "clear-start") {
+        encoder.verify_start = enabled;
+    }
+    encoder
 }
 
 #[test]
@@ -309,6 +319,7 @@ fn readback_start_failed_verification_cannot_escape_on_resubmission() {
     assert!(!recovered.verify_start);
 }
 
+#[cfg(feature = "clear-start")]
 #[test]
 #[ignore = "共享机上只报告实测开销，不用墙钟作验收"]
 fn readback_start_cost() {
