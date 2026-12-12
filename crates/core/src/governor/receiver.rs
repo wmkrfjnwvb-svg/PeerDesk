@@ -199,20 +199,33 @@ impl FpsGovernor {
             self.last_frame.unwrap_or(submitted),
         );
         // 反馈到达时，发送端往往已交出若干后继帧。按同一串行解码器估计
-        // 它们的完成时刻，留一帧给采集取整和抖动。只在刚开始限速时消化一次，
+        // 它们的完成时刻，留一帧给采集取整和抖动。
         // 以本机提交时间为原点。未知后继与断链不延长现有等待。
         #[cfg(feature = "receiver-drain")]
-        if let (false, Some(history), Some(c)) = (was_limited, sent, &mut self.receiver.cadence) {
+        if let (Some(history), Some(c)) = (sent, &mut self.receiver.cadence) {
+            // 组帧确认可比首次判定积压晚到。按已知服务时长和绝对时刻更新，
+            // 不能从收到新报告的时刻再等整个队列。服务变化时先让原策略重新取样。
+            if was_limited
+                && (!cfg!(feature = "receiver-progress")
+                    || sample.service != c.interval
+                    || sample.queue < c.interval)
+            {
+                return None;
+            }
             let (submitted_frames, confirmed) = history.successors(record.identity());
             let later = if cfg!(feature = "receiver-confirmed") {
                 confirmed
             } else {
                 submitted_frames
             };
+            let before = c.next;
             if later > 0 {
                 let after_queue = submitted.plus(u64::from(sample.queue));
                 let until = after_queue.plus(u64::from(later) * u64::from(c.interval));
                 c.next = c.next.max(until.min(sample.expires));
+            }
+            if was_limited && before == c.next {
+                return None;
             }
             return Some(format!(
                 "解码积压：帧 {}，后继提交 {submitted_frames}，已组帧 {confirmed}，排队 {} µs，节拍 {} µs，下次 {} µs",
