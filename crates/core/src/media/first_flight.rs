@@ -25,7 +25,7 @@ impl FirstFlight {
         // 按实际分片量算出 200 ms 发完需要的速率。它只是探测上界。
         let ceiling = wire.saturating_mul(40).min(limit).max(1);
         Self {
-            pace: (start.saturating_mul(3) / 2).min(ceiling).max(1),
+            pace: (start.saturating_mul(5) / 4).min(ceiling).max(1),
             ceiling,
             since: Time::ZERO,
             newest_ack: None,
@@ -71,7 +71,7 @@ impl FirstFlight {
         };
         // 单程时钟不对齐，只比跨度。若接收慢于发送，停止探测。
         if received > sent.saturating_mul(11) / 10 {
-            self.pace = self.pace.min(bps).max(1);
+            self.pace = self.pace.min(bps.saturating_mul(95) / 100).max(1);
             self.ceiling = self.pace;
         } else {
             self.pace = self
@@ -86,30 +86,22 @@ impl FirstFlight {
         if self.samples.len() < 6 {
             return None;
         }
-        let first = self.samples.iter().min_by_key(|s| s.0)?;
-        let sent = self.samples.iter().map(|s| s.0).max()?.since(first.0);
-        let received = self
-            .samples
-            .iter()
-            .map(|s| s.1)
-            .max()?
-            .since(self.samples.iter().map(|s| s.1).min()?);
-        // 忽略批读和节奏器的一次突发。
-        if sent < 30_000 || received < 4_000 {
-            return None;
-        }
-        // 一次发出一批时，起点整批的序列化时间都没计入发送跨度。
-        let bytes = self
-            .samples
-            .iter()
-            .filter(|s| s.0 > first.0)
-            .map(|s| u64::from(s.2))
-            .sum::<u64>();
-        Some((
-            sent,
-            received,
-            bytes.saturating_mul(8_000_000) / sent.max(received),
-        ))
+        // 起点一批的字节没有占用该时钟的后续跨度。发包可能同刻，但收包逐个串行，
+        // 收发必须各自扣除起点字节。
+        let span = |time: fn(&(Time, Time, u32)) -> Time| {
+            let first = self.samples.iter().map(time).min()?;
+            let us = self.samples.iter().map(time).max()?.since(first);
+            let bytes = self
+                .samples
+                .iter()
+                .filter(|s| time(s) > first)
+                .map(|s| u64::from(s.2))
+                .sum::<u64>();
+            Some((us, bytes.saturating_mul(8_000_000).checked_div(us)?))
+        };
+        let (sent, send_bps) = span(|s| s.0)?;
+        let (received, recv_bps) = span(|s| s.1)?;
+        (sent >= 30_000 && received >= 4_000).then_some((sent, received, send_bps.min(recv_bps)))
     }
 }
 
@@ -154,15 +146,28 @@ mod tests {
     #[test]
     fn a_burst_does_not_inflate_the_send_span_or_prove_tail_loss() {
         let mut f = FirstFlight::new(240_000, 700_000, 30_000_000);
+        let initial = f.pace;
         let mut sample = report(10_000);
         for p in &mut sample {
             p.sent.send_time = Time(p.sent.send_time.micros().saturating_sub(30_000));
             p.recv_time = Some(p.sent.send_time.plus(800_000));
         }
         f.report(Time(200_000), &sample);
-        assert_eq!(f.pace, 3 * 960_000);
+        assert_eq!(f.pace, 3 * 960_000.min(initial));
         assert_eq!(f.resend_delay(Time(30_000), 180_000), 0);
         assert_eq!(f.resend_delay(Time(40_000), 180_000), 180_000);
+    }
+
+    #[test]
+    fn a_send_burst_can_arrive_as_separate_packets() {
+        let mut f = FirstFlight::new(240_000, 700_000, 30_000_000);
+        let mut sample = report(15_000);
+        for p in &mut sample {
+            p.sent.send_time = Time(p.sent.send_time.micros().saturating_sub(30_000));
+        }
+        f.report(Time(200_000), &sample);
+        // 接收跨度 105 ms 含七个 1200 B 包，不是四个。
+        assert_eq!(f.pace, 640_000 * 95 / 100);
     }
 
     #[test]
