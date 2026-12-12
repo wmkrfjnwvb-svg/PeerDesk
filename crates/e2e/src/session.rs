@@ -1013,27 +1013,19 @@ impl<'a> Pair<'a> {
         }
         let completion = self.decoding.as_mut().and_then(|d| d.complete(self.now));
         if let Some((frame_id, result)) = completion {
-            if let Some(record) = self
+            // 单线程服务只允许一个活动任务，完成时它仍是最后一条记录。
+            let record = self
                 .decode_summary
                 .records
-                .iter_mut()
-                .find(|r| r.frame_id == frame_id)
-            {
-                record.completed = true;
-            }
+                .last_mut()
+                .filter(|r| r.frame_id == frame_id && !r.completed)
+                .ok_or(Error::Inconsistent("解码完成与活动任务不匹配"))?;
+            record.completed = true;
             match result {
                 Ok(Some(picture)) => {
                     self.rx.decode_succeeded();
                     self.stage.present_decoded(frame_id, picture)?;
                     self.note_display(frame_id)?;
-                    if let Some(record) = self
-                        .decode_summary
-                        .records
-                        .iter_mut()
-                        .find(|r| r.frame_id == frame_id)
-                    {
-                        record.shown = true;
-                    }
                 }
                 Ok(None) => {}
                 Err(_) => self.rx.decode_failed(),
@@ -1057,15 +1049,28 @@ impl<'a> Pair<'a> {
                 .copied()
                 .ok_or(Error::Inconsistent("显示的非零耗时帧没有采集时刻"))?,
         };
+        // 等待到“包含这次变化的画面”显示出来才算结束：采集时间早于变化的帧（例如变化之前编的补清晰帧
+        // 还在路上）显示出来时，用户看到的还是旧画面。以前任何一帧显示就算结束，切换窗口时一个 100 KB 的帧
+        // 要传 700 ms，前面一个补清晰帧先到，就只记了 169 ms（2026-11 微软轨迹 ms-09401 实测）。
+        let done = self.waiting_since.filter(|since| at >= *since);
+        if let Some(r) = self
+            .decode_summary
+            .records
+            .last_mut()
+            .filter(|r| r.frame_id == frame_id)
+        {
+            r.shown = true;
+            r.display = Some(decode_time::DisplayTime {
+                change: done,
+                captured: at,
+                at: now,
+            });
+        }
         let Some(acc) = self.acc.as_mut() else {
             return Ok(());
         };
         acc.latencies.push(now.since(at));
         acc.shown += 1;
-        // 等待到“包含这次变化的画面”显示出来才算结束：采集时间早于变化的帧（例如变化之前编的补清晰帧
-        // 还在路上）显示出来时，用户看到的还是旧画面。以前任何一帧显示就算结束，切换窗口时一个 100 KB 的帧
-        // 要传 700 ms，前面一个补清晰帧先到，就只记了 169 ms（2026-11 微软轨迹 ms-09401 实测）。
-        let done = self.waiting_since.filter(|since| at >= *since);
         if done.is_some() {
             self.waiting_since = None;
         }

@@ -49,6 +49,15 @@ impl DecodeTime {
     }
 }
 
+/// 实际显示时的因果链。未显示的任务没有这一条，不能用解码就绪时刻代替。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayTime {
+    /// 最早尚未响应的变化起点。只让真正包含该变化的首个显示帧认领。
+    pub change: Option<Time>,
+    pub captured: Time,
+    pub at: Time,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeRecord {
     pub frame_id: u32,
@@ -61,6 +70,7 @@ pub struct DecodeRecord {
     pub charged_us: u64,
     pub completed: bool,
     pub shown: bool,
+    pub display: Option<DisplayTime>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecodeSummary {
