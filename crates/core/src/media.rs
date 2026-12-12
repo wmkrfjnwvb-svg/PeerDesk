@@ -6368,6 +6368,31 @@ mod view_picture_tests {
     use crate::policy::{Quality, UsageMode};
 
     #[test]
+    fn reducing_quality_limits_a_queued_probe_before_it_reaches_the_pacer() {
+        let cfg = SenderConfig {
+            max_bps: 12_000_000,
+            ..SenderConfig::default()
+        };
+        let mut sender = MediaSender::detached(cfg, Codec::H264);
+        sender.pending_probe = Some(ProbeCluster {
+            id: 3,
+            target_bps: 10_000_000,
+            packets: 5,
+        });
+        let smooth = ViewPicture {
+            quality: Quality::Smooth,
+            mode: UsageMode::Design,
+        };
+        let applied = sender.set_view_picture(smooth);
+        assert_eq!(applied.max_bps, 4_000_000);
+        sender.set_view_picture(ViewPicture::default());
+        let probe = sender.take_probes().pop().unwrap();
+        assert_eq!(probe.id, 3);
+        assert_eq!(probe.target_bps, u64::from(applied.max_bps));
+        assert!(sender.take_probes().is_empty());
+    }
+
+    #[test]
     fn viewer_picture_applies_at_frame_boundaries_and_restores_without_rate_jump() {
         let cfg = SenderConfig {
             fps: 144,
