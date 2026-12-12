@@ -49,6 +49,7 @@ impl Drop for Open {
 /// 系统解码器，画面直接画到 `window`（界面的 SurfaceView）。
 pub struct SurfaceDecoder {
     window: NativeWindow,
+    lease: crate::surface::Lease,
     open: Option<Open>,
     pts_us: u64,
     /// 打开失败的原因（日志和工具条用）。
@@ -66,9 +67,10 @@ impl std::fmt::Debug for SurfaceDecoder {
 impl SurfaceDecoder {
     /// 画到 `window` 上。解码器在第一个关键帧来时才打开。
     #[must_use]
-    pub const fn new(window: NativeWindow) -> Self {
+    pub(super) const fn new(window: NativeWindow, lease: crate::surface::Lease) -> Self {
         Self {
             window,
+            lease,
             open: None,
             pts_us: 0,
             last_error: None,
@@ -114,16 +116,18 @@ impl SurfaceDecoder {
     }
 
     /// 取出所有已经解完的帧画到屏幕上，返回画了几帧。第一次等一小会儿，之后不等。
-    fn drain(open: &Open) -> Result<u32, String> {
+    fn drain(&self, open: &Open) -> Result<u32, String> {
         let mut shown = 0u32;
         let mut wait = OUTPUT_WAIT;
         loop {
             match open.codec.dequeue_output_buffer(wait) {
                 Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
-                    open.codec
-                        .release_output_buffer(buffer, true)
-                        .map_err(|e| format!("画到屏幕失败：{e:?}"))?;
-                    shown = shown.saturating_add(1);
+                    let rendered = self.lease.submit(|active| {
+                        open.codec
+                            .release_output_buffer(buffer, active)
+                            .map_err(|e| format!("画到屏幕失败：{e:?}"))
+                    })?;
+                    shown = shown.saturating_add(u32::from(rendered));
                     wait = Duration::ZERO;
                 }
                 Ok(DequeuedOutputBufferInfoResult::TryAgainLater) => return Ok(shown),
@@ -164,7 +168,7 @@ impl SurfaceDecoder {
             }
             Err(e) => return Err(format!("取输入缓冲失败：{e:?}")),
         }
-        Self::drain(open)
+        self.drain(open)
     }
 }
 

@@ -16,6 +16,8 @@ pub mod gesture;
 #[cfg(any(test, target_os = "ios"))]
 mod ios;
 pub mod keymap;
+#[cfg(any(test, target_os = "android"))]
+mod surface;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};

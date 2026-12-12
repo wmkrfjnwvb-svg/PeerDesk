@@ -81,9 +81,13 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_start<'local>(
     else {
         return 0;
     };
+    let output = Arc::new(crate::surface::Surface::default());
     let decoder = DecoderFactory(Arc::new(
         move || -> Result<Box<dyn VideoDecoder>, NetError> {
-            Ok(Box::new(SurfaceDecoder::new(window.clone())))
+            Ok(Box::new(SurfaceDecoder::new(
+                window.clone(),
+                output.claim(),
+            )))
         },
     ));
     let sink: SinkFactory = Arc::new(|| -> Box<dyn ScreenSink> { Box::new(NoSink) });
