@@ -17,6 +17,7 @@
 
 #[cfg(not(test))]
 pub(crate) mod scroll;
+pub(crate) mod wallpaper;
 
 use std::collections::HashSet;
 use std::sync::Once;
@@ -242,6 +243,7 @@ enum Pending {
 }
 
 struct DxgiGrabber {
+    wallpaper: Option<wallpaper::Wallpaper>,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     dup: IDXGIOutputDuplication,
@@ -429,6 +431,10 @@ pub(crate) fn adapter_device() -> Result<(ID3D11Device, ID3D11DeviceContext, u64
 }
 
 pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, PlatformError> {
+    Ok(Box::new(open_dxgi(opts)?))
+}
+
+fn open_dxgi(opts: &CaptureOptions) -> Result<DxgiGrabber, PlatformError> {
     // 代理模式：先切到当前输入桌面（锁屏、登录界面时是 Winlogon），桌面复制才能打开。
     // 切换桌面会让旧的复制报 ACCESS_LOST，采集线程随后重新打开，又走到这里。
     crate::winsession::follow_input_desktop();
@@ -478,7 +484,8 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
             .y
             .saturating_add(i32::try_from(i.height).unwrap_or(i32::MAX)),
     };
-    Ok(Box::new(DxgiGrabber {
+    Ok(DxgiGrabber {
+        wallpaper: None,
         device,
         ctx,
         dup,
@@ -494,7 +501,7 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
         last_ask: None,
         qpc_hz: qpc_hz(),
         _awake: awake,
-    }))
+    })
 }
 
 impl DxgiGrabber {
@@ -555,7 +562,7 @@ impl DxgiGrabber {
     /// 显卡转换器（桌面 `w`×`h` → 编码尺寸）；尺寸变了重建。显卡做不了时返回 `None`，
     /// 之后一直在 CPU 上转（原因写一次日志）。
     fn converter(&mut self, w: u32, h: u32) -> Option<&crate::wingpu::GpuConverter> {
-        if GPU_OFF.get().is_some() {
+        if self.wallpaper.is_some() || GPU_OFF.get().is_some() {
             return None;
         }
         let dst = peerdesk_core::scale::even_size(self.target.unwrap_or(self.native));
@@ -619,6 +626,11 @@ impl DxgiGrabber {
 
 // 单步操作每次同步读取可见画面，不能从上一帧或无人值守的采集线程取。
 fn capture_gdi(r: RECT, spare: Option<Screen>) -> Result<Screen, PlatformError> {
+    gdi_image(r, spare, false)
+}
+
+// PaintDesktop 只画到兼容内存位图，绝不向屏幕 DC 绘制。
+fn gdi_image(r: RECT, spare: Option<Screen>, background: bool) -> Result<Screen, PlatformError> {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     let (width, height) = (
         usize::try_from(w).unwrap_or(0),
@@ -646,18 +658,27 @@ fn capture_gdi(r: RECT, spare: Option<Screen>) -> Result<Screen, PlatformError> 
         let mem = CreateCompatibleDC(Some(screen));
         let bitmap = CreateCompatibleBitmap(screen, w, h);
         let old = SelectObject(mem, bitmap.into());
-        let blit = BitBlt(
-            mem,
-            0,
-            0,
-            w,
-            h,
-            Some(screen),
-            r.left,
-            r.top,
-            SRCCOPY | CAPTUREBLT,
-        );
-        let lines = if blit.is_ok() {
+        let copied =
+            if screen.is_invalid() || mem.is_invalid() || bitmap.is_invalid() || old.is_invalid() {
+                false
+            } else if background {
+                windows::Win32::Graphics::Gdi::PaintDesktop(mem).as_bool()
+            } else {
+                BitBlt(
+                    mem,
+                    0,
+                    0,
+                    w,
+                    h,
+                    Some(screen),
+                    r.left,
+                    r.top,
+                    SRCCOPY | CAPTUREBLT,
+                )
+                .is_ok()
+            };
+        SelectObject(mem, old);
+        let lines = if copied {
             GetDIBits(
                 mem,
                 bitmap,
@@ -670,7 +691,6 @@ fn capture_gdi(r: RECT, spare: Option<Screen>) -> Result<Screen, PlatformError> 
         } else {
             0
         };
-        SelectObject(mem, old);
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
@@ -779,11 +799,14 @@ impl Grabber for DxgiGrabber {
                 }
             };
         }
-        let screen = match pending {
+        let mut screen = match pending {
             Pending::Staged(w, h) => self.read_staged(w, h, spare)?,
             Pending::Gdi => self.read_gdi(spare)?,
             Pending::Nothing | Pending::Gpu => return Err(E::Os("没有可读的画面".into())),
         };
+        if let Some(wallpaper) = &mut self.wallpaper {
+            wallpaper.apply(&mut screen)?;
+        }
         self.first = false;
         Ok(Frame::rgb(screen))
     }
