@@ -109,3 +109,80 @@ fn screenshot_and_mcp_use_only_the_authorized_demo_target() {
         },
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn transfer_checks_pin_and_never_replaces() {
+    isolated(
+        "remote::tests::tools::transfer_checks_pin_and_never_replaces",
+        |dir| {
+            let dir = dir.canonicalize().unwrap();
+            let source = dir.join("source");
+            let target = dir.join("target");
+            std::fs::write(&source, b"data").unwrap();
+            for (marker, tool) in [
+                ("--allow-upload", "upload_file"),
+                ("--allow-download", "download_file"),
+            ] {
+                let (out, host, addr, pin) = start_host(&["--no-input"], &dir.join("demo"));
+                let invoke = |cmd: &str, fingerprint: &str| {
+                    run(&[
+                        cmd,
+                        marker,
+                        &addr,
+                        "--pin",
+                        fingerprint,
+                        "--source",
+                        source.to_str().unwrap(),
+                        "--destination",
+                        target.to_str().unwrap(),
+                        "--max-bytes",
+                        "4",
+                    ])
+                };
+                assert_eq!(invoke("mcp", &pin), (EXIT_OK, String::new()));
+                assert!(!out.text().contains("已连接"));
+                let (code, text) = invoke("transfer", &"00".repeat(32));
+                assert_eq!(code, EXIT_FAILED);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&text).unwrap(),
+                    json!({"version":1,"ok":false,"error":"pin_mismatch"})
+                );
+                assert!(!target.exists());
+
+                let (code, text) = invoke("transfer", &pin);
+                assert_eq!(code, EXIT_OK, "{text}");
+                assert_eq!(host.join().unwrap(), EXIT_OK);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&text).unwrap(),
+                    json!({"version":1,"ok":true,"tool":tool,"bytes":4})
+                );
+                assert_eq!(std::fs::read(&target).unwrap(), b"data");
+                assert!(out.text().contains("发出 0 帧"));
+                std::fs::remove_file(&target).unwrap();
+            }
+            std::fs::write(&target, b"keep").unwrap();
+            let (_, host, addr, pin) = start_host(&["--no-input"], &dir.join("demo"));
+            let (code, text) = run(&[
+                "transfer",
+                "--allow-upload",
+                &addr,
+                "--pin",
+                &pin,
+                "--source",
+                source.to_str().unwrap(),
+                "--destination",
+                target.to_str().unwrap(),
+                "--max-bytes",
+                "4",
+            ]);
+            assert_eq!(code, EXIT_FAILED);
+            assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap(),
+                json!({"version":1,"ok":false,"error":"session_failed"})
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+            assert_eq!(host.join().unwrap(), EXIT_OK);
+        },
+    );
+}
