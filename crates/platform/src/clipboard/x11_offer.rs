@@ -75,25 +75,29 @@ fn serve(
     OWNER.store(window, Ordering::Release);
     ready.send(Ok(()))?;
     loop {
-        match conn.wait_for_event()? {
-            Event::SelectionClear(_) => return Ok(()),
-            Event::SelectionRequest(r) if r.owner == window && r.selection == atoms.CLIPBOARD => {
-                let property = respond(&conn, &r, &atoms, offer).unwrap_or(NONE);
-                let event = SelectionNotifyEvent {
-                    response_type: SELECTION_NOTIFY_EVENT,
-                    sequence: 0,
-                    time: r.time,
-                    requestor: r.requestor,
-                    selection: r.selection,
-                    target: r.target,
-                    property,
-                };
-                conn.send_event(false, r.requestor, 0u32.into(), event)?
-                    .ignore_error();
-                conn.flush()?;
-            }
-            _ => {}
+        let event = conn.wait_for_event()?;
+        if matches!(event, Event::SelectionClear(_)) {
+            return Ok(());
         }
+        let Event::SelectionRequest(r) = event else {
+            continue;
+        };
+        if r.owner != window || r.selection != atoms.CLIPBOARD {
+            continue;
+        }
+        let property = respond(&conn, &r, &atoms, offer).unwrap_or(NONE);
+        let event = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: r.time,
+            requestor: r.requestor,
+            selection: r.selection,
+            target: r.target,
+            property,
+        };
+        conn.send_event(false, r.requestor, 0u32.into(), event)?
+            .ignore_error();
+        conn.flush()?;
     }
 }
 
