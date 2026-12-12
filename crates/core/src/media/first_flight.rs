@@ -95,6 +95,7 @@ pub(super) struct FirstFlight {
     newest_ack: Option<Time>,
     report_lag: u64,
     // 两端时钟只和自身比较。前者用于去掉旧报告，后者用于计算本地等待。
+    // (最新接收端时戳，本地预计可见下一份报告的时间)
     last_arrival: Option<(Time, Time)>,
     samples: Vec<(Time, Time, u32)>,
 }
@@ -188,20 +189,18 @@ impl FirstFlight {
 
     // 接收端请求所有尚未收到的分片，可能包括仍在路上的尾部。等更晚发的原包
     // 确实到了再补洞。包串实验在没有更晚证据时参考最近实际回报耗时，
-    // 其中包括发包排队及反馈聚合。额外等待限制在一到两个往返之间。
+    // 其中包括发包排队及反馈聚合。只在观察到原片持续交付的实验中额外等待下一片。
     pub fn resend_delay(&self, sent: Time, rtt: u64) -> u64 {
         if self.newest_ack.is_some_and(|at| at > sent) {
             0
         } else if self.policy.measures_train() {
             let delay = self.report_lag.clamp(rtt, rtt.saturating_mul(2));
-            let Some((_, reported)) = self.last_arrival else {
+            let Some((_, expected)) = self.last_arrival else {
                 return delay;
             };
             // NACK 会同时列出在途尾片。只有原片继续交付才等下一片的串行化时间，
             // 等待不能超过起步预算。调用方另计往返和队列时延。
-            let wire = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
-            let interval = wire.saturating_mul(8_000_000) / self.pace.max(1);
-            let progress = reported.plus(interval).since(sent);
+            let progress = expected.since(sent);
             delay.max(progress.min(self.deadline.since(sent).saturating_sub(rtt)))
         } else {
             rtt
@@ -217,7 +216,10 @@ impl FirstFlight {
                 .max();
             if let Some(at) = latest {
                 if self.last_arrival.is_none_or(|(prior, _)| at > prior) {
-                    self.last_arrival = Some((at, now));
+                    // 将等待时限固定在进展发生时。重复或过期的反馈不能修改旧时限。
+                    let wire = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
+                    let interval = wire.saturating_mul(8_000_000) / self.pace.max(1);
+                    self.last_arrival = Some((at, now.plus(interval)));
                 }
             }
         }
