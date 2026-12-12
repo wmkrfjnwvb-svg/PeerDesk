@@ -22,7 +22,7 @@ import re
 
 CATALOG = Path(__file__).resolve().parents[1] / "crates/e2e/traces/mmsys24"
 ACTIONS = {"startup": ("idle",), "office": ("idle", "typing", "scrolling", "dragging"),
-           "motion": ("video",)}
+           "motion": ("video",), "scroll": ("scrolling",)}
 MAX_WORLDS = 4096
 STEP_MS = 60
 
@@ -173,7 +173,7 @@ def desktop_settings(args):
                         choices("usage-mode", args.usage_mode, ["everyday", "design"])))
 
 
-def world(net, fps, size_px, rtt, seed, workload, encode, ceiling, settings, seconds):
+def world(net, fps, size_px, rtt, seed, workload, encode, ceiling, settings, seconds, decode=None):
     w, h = size_px
     name = (f"{net.name}-{workload}-{w}x{h}-{fps}fps-rtt{rtt}-s{seed}"
             f"-enc{encode}-max{ceiling}-{seconds}s")
@@ -182,6 +182,8 @@ def world(net, fps, size_px, rtt, seed, workload, encode, ceiling, settings, sec
         target, quality, mode = settings
         name += f"-target{target}-{quality}-{mode}"
         policy = ["policy desktop", f"target_fps {target}", f"quality {quality}", f"usage_mode {mode}"]
+    if decode is not None:
+        name += f"-dec{decode}"
     actions = ACTIONS[workload]
     row = dict(name=name, file=name + ".world", source=net.source,
                capacity_case=net.capacity_case, loss_case=net.loss_case, split=net.split,
@@ -189,11 +191,15 @@ def world(net, fps, size_px, rtt, seed, workload, encode, ceiling, settings, sec
                encode_us=encode, max_bps=ceiling, seconds=seconds, phases=len(actions))
     if settings:
         row.update(target_fps=target, quality=quality, usage_mode=mode)
+    if decode is not None:
+        row["decode_us"] = decode
     lines = [f"# {net.source}, synthetic base RTT and jitter, requested source FPS",
              "world 1", f"name {name}", f"width {w}", f"height {h}", f"fps {fps}",
              "codec h264", "byte_model default"]
     if encode:
         lines.append(f"encode_time openh264-office/{encode}")
+    if decode is not None:
+        lines.append(f"decode_time model/{decode}")
     lines.extend(["rng_layout 1", f"seed {seed}", "estimator frame-v1", "profile wireless",
                   *policy, f"start_bps {min(1_000_000, ceiling)}", f"max_bps {ceiling}",
                   "pacing 0", "fec rs", "start_probe 1", "probe_ids 1", f"phases {len(actions)}"])
@@ -222,7 +228,10 @@ def generate(args):
             items(args.seed, lambda x: number(x, "seed", 0, 2**64 - 1)), loads,
             items(args.encode_us, lambda x: number(x, "encode-us", 0, 1_000_000)),
             items(args.max_bps, lambda x: number(x, "max-bps", 100_000, 1_000_000_000)),
-            desktop_settings(args)]
+            desktop_settings(args),
+            [args.seconds],
+            items(args.decode_us, lambda x: number(x, "decode-us", 1, 1_000_000))
+            if args.decode_us is not None else [None]]
     variants = prod(map(len, axes))
     count = len(sources) * variants
     if count > MAX_WORLDS or sum(len(n.links) for n in sources) * variants > 500_000:
@@ -230,7 +239,7 @@ def generate(args):
     args.out.mkdir(parents=True, exist_ok=False)
     with (args.out / "manifest.csv").open("x", encoding="utf-8", newline="") as f:
         for i, params in enumerate(product(sources, *axes)):
-            row, text = world(*params, args.seconds)
+            row, text = world(*params)
             if i == 0:
                 writer = csv.DictWriter(f, fieldnames=list(row), lineterminator="\n")
                 writer.writeheader()
@@ -254,8 +263,9 @@ def main():
     p.add_argument("--sizes", default="1280x720", help="WIDTHxHEIGHT (1280x720)")
     p.add_argument("--rtt-ms", default="50", help="base RTT in ms (50)")
     p.add_argument("--seed", default="1", help="simulation seed (1)")
-    p.add_argument("--workload", default="office", help="startup, office (default), motion")
+    p.add_argument("--workload", default="office", help="startup, office (default), motion, scroll")
     p.add_argument("--encode-us", default="0", help="openh264-office median us, 0 disables modeled delay")
+    p.add_argument("--decode-us", help="modeled serial decoder service times in us, omit for legacy clock")
     p.add_argument("--max-bps", default="30000000", help="sender ceiling in bps (30000000)")
     args = p.parse_args()
     try:

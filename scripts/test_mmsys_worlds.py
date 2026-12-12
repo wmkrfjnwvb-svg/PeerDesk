@@ -56,6 +56,23 @@ class WorldTests(unittest.TestCase):
             self.assertEqual(world(folder / row["file"])["name"], row["name"])
         return rows
 
+    def test_service_clock_varies_independently_of_capacity_and_source(self):
+        base = ("--cases", "ms24-00098", "--seconds", "2", "--workload", "scroll",
+                "--target-fps", "144", "--fps", "144", "--encode-us", "10000")
+        rows = self.generate(*base, "--decode-us", "2000,20000")
+        self.assertEqual([r["decode_us"] for r in rows], ["2000", "20000"])
+        old, = self.generate(*base, out="legacy")
+        self.assertNotIn("decode_us", old)
+        reference = world(self.root / "legacy" / old["file"])
+        self.assertEqual(reference["phase.0"], "action=scrolling frames=288")
+        for row in rows:
+            case = world(self.root / "worlds" / row["file"])
+            self.assertEqual(case.pop("decode_time"), "model/" + row["decode_us"])
+            self.assertEqual(case.pop("name"), old["name"] + "-dec" + row["decode_us"])
+            self.assertEqual(case, {k: v for k, v in reference.items() if k != "name"})
+        for value in ("0", "1000001", "-1"):
+            self.generate(*base, "--decode-us", value, out="invalid", error="decode-us")
+
     def test_desktop_settings_leave_source_work_and_legacy_files_intact(self):
         base = ("--pressure-mbps", "20", "--fps", "360", "--workload", "motion", "--seconds", "1")
         old, = self.generate(*base, out="old")
