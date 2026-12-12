@@ -15,15 +15,15 @@
 ## 研究依据
 
 1. 按[兼容规则](../compat.md)检查全仓库能力声明及移动端。第 4 位在此基线上空闲。现有[分辨率](05-resolution.md)经有序 View 流发送四字节记录。普通窗口提示和明确尺寸上限共用同一尺寸状态，直接把帧率当新尺寸会覆盖原选择。
-2. [被控端会话](../../crates/net/src/host.rs)在采集变化或节拍到达时检查能否开始编码。[发送器](../../crates/core/src/media.rs)的 `frame_gate` 还会检查在途数据和节奏器。帧率由[调节器](../../crates/core/src/governor.rs)给出，预算同时参考实测帧间隔。[既有实测](../research/P-fps-bitrate.md)说明提高请求值不能保证控制端解码和显示跟上。
+2. [被控端会话](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/eab7eed/crates/net/src/host.rs)在采集变化或节拍到达时检查能否开始编码。[发送器](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/eab7eed/crates/core/src/media.rs)的 `frame_gate` 还会检查在途数据和节奏器。帧率由[调节器](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/eab7eed/crates/core/src/governor.rs)给出，预算同时参考实测帧间隔。[既有实测](../research/P-fps-bitrate.md)说明提高请求值不能保证控制端解码和显示跟上。
 3. 原调节器允许单帧提前约 10%，避免系统计时器微小偏差导致整拍跳过。高频唤醒时可以连续提前。用虚拟时间每 100 微秒检查一次，10 秒里请求 30 fps 的初版允许开始 334 帧，本机固定 360 时允许 4000 帧。由此确认只对上限数值取小仍会积累偏差。
-4. [统计载荷](../../crates/core/src/stats.rs)已有实际调节上限 `fps_cap`，但无法据此推断对方允许的最高档，也无法区分请求尚未送达和已经因预算降档。因此将两项缺失的信息随原有统计返回。此次依据仓库源码、工程记录与本地虚拟时间实验，未重新测量外部产品。
+4. [统计载荷](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/eab7eed/crates/core/src/stats.rs)已有实际调节上限 `fps_cap`，但无法据此推断对方允许的最高档，也无法区分请求尚未送达和已经因预算降档。因此将两项缺失的信息随原有统计返回。此次依据仓库源码、工程记录与本地虚拟时间实验，未重新测量外部产品。
 
 ## 设计
 
 - 双方认证后的能力交集必须同时包含 `VIEW_FPS`（第 4 位）、`H264`、`VIEW_SIZE`、`HOST_STATS`。不升协议版本。未协商不发送帧率请求，不追加统计字段。自动初值不产生额外 View 记录。
-- [帧率编号](../../crates/core/src/view_fps.rs)固定为宽 0、高 `0xf100` 到 `0xf105` 的两个大端 u16，依次表示自适应、30、60、144、240、360。只有这六种编号有效。保留的 `0xf1xx` 未知编号和未协商请求不会更改帧率或清除尺寸。尺寸仍使用原有记录。
-- [控制端](../../crates/net/src/controller.rs)用独立 watch 通道合并连续选择，通过同一个有序 View 流发送尺寸和帧率。[接收端](../../crates/net/src/host/view.rs)分开保存两个最新值。已经开始编码的任务先完成，下一次检查能否编码前应用帧率请求。高频路径不增加堆分配。重连会清空旧能力与旧调节报告，重新订阅当前选择。
+- [帧率编号](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/eab7eed/crates/core/src/view_fps.rs)固定为宽 0、高 `0xf100` 到 `0xf105` 的两个大端 u16，依次表示自适应、30、60、144、240、360。只有这六种编号有效。保留的 `0xf1xx` 未知编号和未协商请求不会更改帧率或清除尺寸。尺寸仍使用原有记录。
+- [控制端](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/eab7eed/crates/net/src/controller.rs)用独立 watch 通道合并连续选择，通过同一个有序 View 流发送尺寸和帧率。[接收端](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/eab7eed/crates/net/src/host/view.rs)分开保存两个最新值。已经开始编码的任务先完成，下一次检查能否编码前应用帧率请求。高频路径不增加堆分配。重连会清空旧能力与旧调节报告，重新订阅当前选择。
 - 本机手动目标与会话请求取较小者，共用一个理想开编时刻。固定上限起约束作用时，下一次按上次理想时刻加目标间隔计算，实际开编更晚则从实际时刻重新起算。保留单帧提早唤醒容差，静止后不补发。CPU、超预算保护仍独立运行，切换请求不会初始化这些状态。两端都自动时沿用原有计时。
 - 协商后在原有每秒统计载荷末尾追加两个大端 u16，分别为已经应用的档位编号和被控端本机策略上限。原字段顺序和含义不变。缺失、未知、截断或与动态上限相矛盾的扩展被忽略。界面沿用原显示菜单的输入隔离，较矮的窗口可滚动。
 

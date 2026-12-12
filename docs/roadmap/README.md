@@ -6,7 +6,7 @@
 |---|---|---|
 |00|[网络仿真与传输架构](00-network.md)|Azure 全集已校验，已抽样和实跑。[升档决策](00-network-policy.md) 已复现并修复 5 条单元失败，[首报重排对照](00-replay.md) 确认探测时刻分歧，第一轮候选未通过严格回归。[档位仿真](00-mode-matrix.md) 拆开发送目标与源刷新率，另见[历史基线来源](00-historical-baseline.md)、[乱序组合试验](00-reorder-factor.md)和[首图预算](00-startup-budget.md)|
 |01|[崩溃恢复与锁屏](01-host-health.md)|Linux 用户服务和崩溃摘要已开发。[Windows 代理恢复](01-session-recovery.md) 独立测试通过，[锁屏会话恢复](01-lock-session.md)已通过本机回环，三端待实机验收|
-|02|[首幅清晰画面](02-first-frame.md)|[独立实验](02-first-frame-experiments.md) 在 20 Mbps 两条启动场景通过媒体首图条件，早期 700 kbps 未过，[Main 档实验](02-h264-entropy.md) 降至 2.834 s 但部分场景成本上升，[解码核验](02-first-frame-verification.md) 找到 5 个原生指标误报。[重新探测](02-reprobe.md)使三秒通过数由 19 增至 28，仍有退化。[连接界面](02-connecting.md) 已区分选路、握手与等待首帧，默认放行策略未变|
+|02|[首幅清晰画面](02-first-frame.md)|[独立实验](02-first-frame-experiments.md) 在 20 Mbps 两条启动场景通过媒体首图条件，早期 700 kbps 未过，[Main 档实验](02-h264-entropy.md) 降至 2.834 s 但部分场景成本上升，[解码核验](02-first-frame-verification.md) 找到 5 个原生指标误报。[重新探测](02-reprobe.md)使三秒通过数由 19 增至 28，[分层诊断](00-startup-loss.md)和[重传测量](02-wire.md)进一步增至 34，仍有退化。[连接界面](02-connecting.md) 已区分选路、握手与等待首帧，默认放行策略未变|
 |03|[目标帧率](03-display-options.md)|本机和[观看端协商](03-viewer-preferences.md) 已开发，切屏回环与恢复自适应通过。[显示面板](03-display-panel.md)已检查深浅两色，实际高刷待测|
 |04|[五档发送画质](04-quality.md)|本机与[观看窗口](04-viewer-quality.md)均可选自动、流畅、高清、超清和原画。码率上限与大帧时限已接入，需测实际文字细节与运动性能|
 |05|[分辨率](05-resolution.md)|自动、原生与四档上限已开发。保留本地 1:1，需验证跨屏和在途帧|
@@ -15,7 +15,7 @@
 |08|[仅观看](08-view-only.md)|本窗口暂停输入和双向剪贴板。[被控端强制仅观看](08-host-view-only.md) 已验证拒绝越权输入及旁路工具。独立服务须另行管理|
 |09|[日常与设计模式](09-design-mode.md)|[设计模式](04-viewer-quality.md)可在会话中启用，将目标帧率限制到 30，为单帧保留预算。仍需 H.264 色度与边缘实测|
 |10|[CLI、API 与 MCP](10-agent-tools.md)|受限区域截图和 JSON 输出已接入。[本地 MCP](10-mcp.md) 支持单次授权截图。[单文件传输](10-agent-transfer.md) 已接入受限 Linux 上传下载，[单步滚动](10-agent-actions.md)限明确授权的 Windows 文档，待实机复验|
-|11|[隔离桌面](11-virtual-desktop.md)|Linux 预检和本地图形自检已开发。当前环境没有 Podman，真实容器、分享和 GPU 待验收|
+|11|[隔离桌面](11-virtual-desktop.md)|Linux 预检、本地图形自检和[短时实例管理](11-sandbox-admin.md)已开发。当前环境没有 Podman，真实容器、分享和 GPU 待验收|
 |12|[单应用共享](12-app-share.md)|Linux Wayland 单窗口只读实验，[本机确认和停止](12-window-share.md)，指定观看端，拒绝屏幕源。待真实门户验收，未开放窗口输入|
 
 ## 合并和复现
@@ -63,3 +63,5 @@
 
 
 `2a0d8da` 先跑通了客户端 24 项、网络 10 项、平台 2 项。静默会话回归发现滚动拒绝理由覆盖仅观看，修复后 16 项静默会话、13 项兼容通过。单窗口增强 `eecef1a` 的 9 项门户离线和 14 项客户端测试通过。锁屏恢复 `c47e0af` 已跑通 2 项客户端回环、5 项网络分类和 18 项采集测试。壁纸 `0947578` 的 11 项客户端、3 项平台测试通过，2 项独立 X11 测试需隔离运行。
+
+`b2f8084` 将第三版网络修复放到独立验收线 `v1-codex-validation`。客户端 617、核心 571、媒体 307、网络 235、平台 88、兼容 13、静默会话 16、隔离 X11 粘贴与输入 5、独立 X11 壁纸 2 项通过。未跑手动终端性能基准。重新构建 Linux 客户端，检查了首页、这台电脑和通用设置三个 960×680 截图。管理实验 `4006c8e` 单独通过 27 项离线测试。当前无实际 Podman 环境。
