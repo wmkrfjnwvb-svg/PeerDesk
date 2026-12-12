@@ -10,10 +10,10 @@
 
 #[cfg(target_os = "android")]
 mod android;
-#[cfg(any(test, target_os = "ios"))]
-mod ios;
 pub mod decoder_setup;
 pub mod gesture;
+#[cfg(any(test, target_os = "ios"))]
+mod ios;
 pub mod keymap;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
