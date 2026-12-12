@@ -1,6 +1,9 @@
 //! 被控端的一次会话：握手，按帧率发送画面，接收输入，接收文件。
 
+mod startup;
 mod view;
+
+pub use startup::{serve_verified_startup, StartupReport};
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -199,6 +202,20 @@ impl HostOptions {
     }
 }
 
+fn sender_config(opts: &HostOptions, link: &Link, rtt_us: u64) -> SenderConfig {
+    SenderConfig {
+        fps: opts.fps,
+        start_bps: opts.start_bps,
+        min_bps: MIN_BPS,
+        max_bps: opts.max_bps,
+        profile: Profile::select(rtt_us, false, false),
+        deadline_us: FRAME_DEADLINE_US,
+        max_payload: link.max_payload(),
+        estimator: EstimatorKind::PRODUCT,
+        policy: opts.policy,
+    }
+}
+
 /// 把发送队列里现在可以发的视频分片（和探测包）发出去。节奏器是唯一出口：发送速率由网络控制器给
 /// （老的估计器按 `PEERDESK_PACE` 开关）。每个发出的包记进发送历史，等到达报告对账。
 fn send_paced(
@@ -367,10 +384,24 @@ pub async fn admit<T, F>(
 where
     F: std::future::Future<Output = Result<T, String>>,
 {
+    admit_at(link, opts, open, None).await
+}
+
+// 常规会话在 Hello 时打开本机资源。独立首图验收要求在认证和能力协商成功后、发 Accept 前准备。
+async fn admit_at<T, F>(
+    link: impl Into<Arc<Link>>,
+    opts: HostOptions,
+    open: impl FnOnce(Purpose) -> F,
+    after_auth: Option<Caps>,
+) -> Result<Admission<T>, NetError>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
     if opts.fps == 0 {
         return Err(NetError::Protocol("帧率不能为 0"));
     }
     let mut open = Some(open);
+    let mut deferred = open.take_if(|_| after_auth.is_some());
     let mut opened = None;
     let link: Arc<Link> = link.into();
     let trace = TraceId(opts.session.device_id);
@@ -449,6 +480,21 @@ where
             }
         }
         for reply in session.on_control(link.now(), &msg, &mut tracer)? {
+            if let (Control::Accept { caps, purpose, .. }, Some(required)) = (&reply, after_auth) {
+                if !caps.has(required) {
+                    let why = "首图验收需要 H.264、到达报告和解码反馈";
+                    link.close(why);
+                    return Ok(Admission::Refused(why.into()));
+                }
+                let prepare = deferred.take().ok_or(NetError::Protocol("重复接受连接"))?;
+                match prepare(*purpose).await {
+                    Ok(ready) => opened = Some(ready),
+                    Err(why) => {
+                        link.close(&why);
+                        return Ok(Admission::Refused(why));
+                    }
+                }
+            }
             write_control(&mut ctrl_send, &reply).await?;
         }
         match session.state() {
@@ -624,20 +670,7 @@ impl Accepted {
         let router_task =
             send_stats.then(|| tokio::spawn(crate::gateway::watch_router(Arc::clone(&router_ms))));
         let mut screen_size = (0u16, 0u16);
-        let mut media = MediaSender::detached(
-            SenderConfig {
-                fps: opts.fps,
-                start_bps: opts.start_bps,
-                min_bps: MIN_BPS,
-                max_bps: opts.max_bps,
-                profile: Profile::select(rtt_us, false, false),
-                deadline_us: FRAME_DEADLINE_US,
-                max_payload: link.max_payload(),
-                estimator: EstimatorKind::PRODUCT,
-                policy: opts.policy,
-            },
-            codec,
-        );
+        let mut media = MediaSender::detached(sender_config(&opts, &link, rtt_us), codec);
         crate::note!(info, "内容策略：{}", opts.policy.display_name());
         media.set_reports(true);
         let stage_on = caps.has(Caps::STAGE_TIMING);
