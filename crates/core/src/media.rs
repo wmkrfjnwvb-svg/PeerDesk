@@ -5019,6 +5019,61 @@ mod tests {
             .is_empty());
     }
 
+    // ms-02683 种子 4，帧 169。相对原片发送时刻平移，保留两次请求的间隔。
+    #[cfg(feature = "queue-evidence")]
+    #[test]
+    fn empty_feedback_cannot_erase_the_queue_in_front_of_an_in_flight_repair() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_profile(Profile {
+            fec_permille: 0,
+            ..Profile::STABLE
+        });
+        tx.set_reports(true);
+        let packets = tx
+            .on_frame(Time::ZERO, &Screen::new(16, 16, 3), true, 52_000)
+            .unwrap();
+        for (seq, packet) in (0u32..).zip(&packets) {
+            tx.on_packet_sent(Time::ZERO, seq, packet);
+        }
+        let feedback = |queue, rate| {
+            encode_feedback_v2(
+                &Feedback {
+                    floor: 0,
+                    delivered: 0,
+                    queue_delay_us: queue,
+                    loss_permille: 0,
+                    recv_bytes_per_s: rate,
+                },
+                &[(1, 0)],
+                None,
+            )
+        };
+        let retry = tx
+            .on_feedback_datagram(Time(334_406), &feedback(234_328, 19_566))
+            .unwrap();
+        assert_eq!(retry.len(), 1, "不延迟首个已过期的请求");
+        tx.on_packet_sent(Time(334_406), 100, &retry[0]);
+        let empty = feedback(0, 0);
+        assert!(
+            tx.on_feedback_datagram(Time(393_892), &empty)
+                .unwrap()
+                .is_empty(),
+            "59.486 ms 时补包还在排队"
+        );
+        assert_eq!(tx.stats().retransmitted, 1);
+        assert!(tx
+            .on_feedback_datagram(Time(620_733), &empty)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            tx.on_feedback_datagram(Time(620_734), &empty)
+                .unwrap()
+                .len(),
+            1,
+            "持续空反馈不能阻断下一次重试"
+        );
+    }
+
     #[test]
     fn lost_fragments_are_retransmitted_once_per_rtt() {
         let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));

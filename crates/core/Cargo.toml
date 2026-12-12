@@ -18,5 +18,8 @@ sha2 = "0.10"
 # 会话记录文件的块校验（已在依赖树里：flate2、png 等用它）
 crc32fast = "1"
 
+[features]
+queue-evidence = []
+
 [lints]
 workspace = true

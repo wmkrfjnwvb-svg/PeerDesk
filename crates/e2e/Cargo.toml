@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [features]
+queue-evidence = ["peerdesk-core/queue-evidence"]
 clear-start = ["peerdesk-media/clear-start"]
 
 [dependencies]
