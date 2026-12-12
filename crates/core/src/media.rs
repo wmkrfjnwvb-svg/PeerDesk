@@ -2573,6 +2573,9 @@ impl MediaReceiver {
         self.tracker.on_packet(now, send_time, seq, body.len());
         if self.reports {
             self.arrivals.on_packet(now, seq);
+            if let Some(window) = &mut self.early_reports {
+                window.record(seq);
+            }
         }
         // 探测用的填充包：记到达时间；开头 4 字节是组号，按组测包串速率（见 Caps::PROBE_TRAIN），
         // 第 9–12 字节是这一组一共几个包（老版本发的是 0：不知道）
@@ -2736,7 +2739,11 @@ impl MediaReceiver {
             floor,
             delivered,
             queue_delay_us: sample.queue_delay_us,
-            loss_permille: sample.loss_permille,
+            loss_permille: self
+                .early_reports
+                .as_ref()
+                .and_then(early_reports::EarlyReports::loss)
+                .unwrap_or(sample.loss_permille),
             recv_bytes_per_s: sample.recv_bytes_per_s,
         };
         self.last_feedback = Some(feedback);
