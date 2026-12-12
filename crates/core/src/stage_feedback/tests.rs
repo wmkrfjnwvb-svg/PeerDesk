@@ -269,3 +269,33 @@ fn keep_original_feedback_intact_and_count_only_extra_wire_bytes() -> Result<(),
     assert_eq!(out.prepare(Time(65), None, 150).added, 0);
     Ok(())
 }
+
+#[test]
+fn high_rate_history_keeps_half_a_second_without_changing_legacy_limits() {
+    for (fps, limit) in [
+        (0, 64),
+        (30, 64),
+        (60, 64),
+        (144, 73),
+        (240, 121),
+        (360, 181),
+        (u32::MAX, 181),
+    ] {
+        let mut ring = IdentityRing::for_sender(fps);
+        let start = u32::MAX - 8;
+        for step in 0..limit {
+            let frame = start.wrapping_add(step);
+            ring.register(identity(frame));
+            ring.submitted(frame, Time(u64::from(step)));
+        }
+        assert!(ring.known_submitted(identity(start)).is_some());
+        ring.register(identity(start.wrapping_add(limit)));
+        assert!(ring.known_submitted(identity(start)).is_none());
+        assert!(ring
+            .known_submitted(identity(start.wrapping_add(1)))
+            .is_some());
+        assert!(ring
+            .known_submitted(identity(start.wrapping_add(limit)))
+            .is_none());
+    }
+}
