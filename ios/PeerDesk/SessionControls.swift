@@ -23,8 +23,8 @@ enum SessionEvent: Decodable {
             self = .peer(try fields.decodeIfPresent(String.self, forKey: .name),
                          try fields.decodeIfPresent(String.self, forKey: .os))
         case "quality":
-            self = .quality(try fields.decode(Int.self, forKey: .rtt_ms),
-                            try fields.decode(Int.self, forKey: .fps))
+            self = .quality(try fields.decodeIfPresent(Int.self, forKey: .rtt_ms) ?? 0,
+                            try fields.decodeIfPresent(Int.self, forKey: .fps) ?? 0)
         case "reconnecting":
             self = .reconnecting(try fields.decodeIfPresent(Int.self, forKey: .attempt) ?? 1)
         case "display":
