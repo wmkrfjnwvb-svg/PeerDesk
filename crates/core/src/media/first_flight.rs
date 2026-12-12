@@ -67,6 +67,7 @@ pub(super) struct FirstFlight {
     session_limit: u64,
     policy: FlightPolicy,
     initial_train: bool,
+    measured_train: bool,
     constrained: bool,
     window_loss: bool,
     loss_without_stretch: bool,
@@ -88,6 +89,7 @@ impl FirstFlight {
             session_limit: limit.max(1),
             policy,
             initial_train: false,
+            measured_train: false,
             constrained: false,
             window_loss: false,
             loss_without_stretch: false,
@@ -127,11 +129,11 @@ impl FirstFlight {
             let probe = per_rtt.saturating_mul(2).min(bound).min(self.ceiling);
             self.pace = self.pace.max(probe);
         }
-        // 令牌桶开场已经发出一小串，接下来一个 RTT 只补回这批的额度。
+        // 令牌桶按包体扣费且能透支一包。给首轮空出的头部和欠账留出一个包。
         // 仍按正速率发送，首批回报全部丢失也能继续。局域网短往返保留原行为。
         if self.policy == FlightPolicy::ArrivalClock && rtt_us > crate::pacer::BURST_US {
             let refill = mtu
-                .saturating_mul(crate::pacer::MIN_BURST_PACKETS)
+                .saturating_mul(crate::pacer::MIN_BURST_PACKETS.saturating_sub(1))
                 .saturating_mul(8_000_000)
                 / rtt_us;
             self.pace = self.pace.min(refill.max(1));
@@ -204,7 +206,13 @@ impl FirstFlight {
         }
         if self.initial_train {
             if let Some(rate) = self.train_rate() {
-                self.pace = rate.min(self.ceiling).max(1);
+                // 令牌桶按包体付费，首图速率按数据报长度测量，须扣去外层头。
+                let mtu = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
+                let header = u64::try_from(super::HEADER_LEN).unwrap_or_default();
+                self.pace = (rate.saturating_mul(mtu.saturating_sub(header)) / mtu)
+                    .min(self.ceiling)
+                    .max(1);
+                self.measured_train = true;
                 self.initial_train = false;
                 self.since = now;
                 self.window_loss = false;
@@ -234,6 +242,16 @@ impl FirstFlight {
             self.constrained = true;
             if self.policy == FlightPolicy::Prefix {
                 self.ceiling = self.pace;
+            }
+        } else if self.measured_train {
+            // 满速交付只能证明能维持，不足以证明链路还能接住三倍突发。
+            // 若截止时间确实紧张，每次在干净的观测窗只增一个包的余量。
+            if !self.window_loss && !self.fits(now) {
+                let n = u64::try_from(self.samples.len()).unwrap_or(u64::MAX);
+                self.pace = self
+                    .pace
+                    .saturating_add(bps.min(self.pace) / n)
+                    .min(self.ceiling);
             }
         } else if can_probe && persistent_loss {
             self.probe_after_loss(now, bps);
@@ -669,22 +687,28 @@ mod tests {
                 .initial_window(180000, 1000000)
         };
         let mut s = init(30000000);
-        assert_eq!(s.pace, 213333);
+        assert_eq!(s.pace, 160000);
         let mut batch = report(48000);
         for packet in &mut batch {
             packet.sent.send_time = Time(160);
         }
         s.report(Time(200000), &batch[..2]);
-        assert_eq!(s.pace, 213333);
+        assert_eq!(s.pace, 160000);
         s.report(Time(300000), &batch[2..3]);
-        assert_eq!(s.pace, 200000);
+        assert_eq!(s.pace, 196666);
         assert!(!s.initial_train);
         assert_eq!(s.remaining, 63000 - 3 * 1200);
         s.report(Time(400000), &batch[3..]);
-        assert_eq!(s.pace, 200000);
+        assert_eq!(s.pace, 196666);
         let mut cap = init(130000);
         cap.report(Time(300000), &batch);
         assert_eq!(cap.pace, 130000);
+        let mut later = report(48_000);
+        for (i, r) in later.iter_mut().enumerate() {
+            r.sent.send_time = Time(400_000 + 48_000 * i as u64);
+        }
+        s.report(Time(950_000), &later);
+        assert!(s.pace < 230_000, "已知包间距之后不许三倍加速");
     }
 
     #[test]
@@ -696,7 +720,7 @@ mod tests {
             packet.sent.send_time = Time::ZERO;
         }
         s.report(Time(300000), &same);
-        assert_eq!(s.pace, 213333);
+        assert_eq!(s.pace, 160000);
         assert!(s.initial_train);
         let later = report(20000);
         s.report(Time(500000), &later);
