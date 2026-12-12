@@ -2,6 +2,8 @@
 //! PEERDESK_DESIGN_OUT 指向一个新目录可留存逐帧 CSV 和原尺寸 PNG。
 #[path = "design_pixels/chart.rs"]
 mod chart;
+#[path = "design_pixels/low_rate.rs"]
+mod low_rate;
 #[path = "design_pixels/pipe.rs"]
 mod pipe;
 
@@ -54,7 +56,7 @@ fn every_mode_must_recover_the_edited_design() -> Result<()> {
         .ok_or("缺少 720p 档位")?;
     for (bps, view) in [
         (20_000_000, None),
-        (3_000_000, None),
+        (low_rate::BPS, None),
         (20_000_000, Some(hd)),
     ] {
         for mode in [UsageMode::Everyday, UsageMode::Design] {
@@ -109,7 +111,7 @@ fn baselines(source: &Screen, target: (u16, u16), dir: Option<&Path>) -> Result<
     save(dir, "edited.png", source)?;
     let input = source.downscale(target.0, target.1)?;
     let sampled = pipe::sampled(&input)?;
-    let reference = pipe::reference(&input)?;
+    let (reference, _) = pipe::reference(&input, 12)?;
     save(dir, "i420.png", &sampled)?;
     save(dir, "reference.png", &reference)?;
     Ok((
@@ -156,6 +158,7 @@ fn run(
     let mut desktop = RealisticDesktop::new(WIDTH, HEIGHT, 1)?;
     let mut source = desktop.screen().clone();
     let mut readings = Vec::new();
+    let mut trace = (bps == low_rate::BPS && view.is_none()).then(low_rate::Trace::default);
     let mut last = None;
     let target = view.map_or((WIDTH, HEIGHT), ViewLimit::size);
     for tick in 0..=END {
@@ -168,6 +171,9 @@ fn run(
         let Some(frame) = pipe.step(tick, &source, tick <= STOP)? else {
             continue;
         };
+        if let Some(trace) = &mut trace {
+            trace.record(name, tick, &source, &frame, &pipe)?;
+        }
         if tick >= STOP && last.is_none() {
             save(dir, "first-edit.png", &frame)?;
         }
@@ -181,6 +187,9 @@ fn run(
         if tick >= STOP {
             last = Some(frame);
         }
+    }
+    if let Some(trace) = trace {
+        trace.finish(name, &source)?;
     }
     let (sampled, reference) = baselines(&source, target, dir)?;
     save(dir, "last.png", &last.ok_or("编辑后没有新画面")?)?;

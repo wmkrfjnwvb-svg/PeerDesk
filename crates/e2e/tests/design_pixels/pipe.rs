@@ -30,6 +30,8 @@ pub(super) struct Pipe {
     // 记录真实码流中的片头。只用于排查停补位置，不参与质量评分。
     reader: SliceQp,
     pub slice_qp: Option<u8>,
+    pub payload_bytes: usize,
+    pub key: bool,
     seq: u32,
     dirty: bool,
 }
@@ -56,6 +58,8 @@ impl Pipe {
             decode: DecodeWorker::new(Box::new(H264Decoder::new()?)),
             reader: SliceQp::new(),
             slice_qp: None,
+            payload_bytes: 0,
+            key: false,
             seq: 0,
             dirty: false,
         })
@@ -86,6 +90,8 @@ impl Pipe {
                 if shown.is_some() || job.frame_id != self.tx.stats().frames {
                     return Err("同步回送帧号与当前原稿不匹配".into());
                 }
+                self.payload_bytes = job.data.len();
+                self.key = job.header.key;
                 self.slice_qp = self.reader.frame(&job.data).qp;
                 let picture = self.decode.decode(&job)?.ok_or("软件回解未交出画面")?;
                 shown = Some(picture.to_screen()?);
@@ -115,21 +121,24 @@ pub(super) fn sampled(input: &Screen) -> Result<Screen> {
 }
 
 /// 独立单帧参照，不与会话共享参考帧或改变会话的码控。
-pub(super) fn reference(input: &Screen) -> Result<Screen> {
+pub(super) fn reference(input: &Screen, qp: u8) -> Result<(Screen, usize)> {
     let mut encoder = H264Encoder::new(u32::from(HZ))
         .with_hardware(software_only)
-        .with_startup_qp(Some(12));
+        .with_startup_qp(Some(qp));
     let frame = encoder
         .encode(1, input, true, 1_000_000)?
         .ok_or("独立参考缺帧")?;
     let (header, data) = FrameHeader::parse(&frame.payload)?;
     if !nal_units(data).iter().any(|nal| nal_type(nal) == NAL_IDR)
-        || SliceQp::new().frame(data).qp != Some(12)
+        || SliceQp::new().frame(data).qp != Some(qp)
     {
-        return Err("独立参考未实际产生 QP12 IDR".into());
+        return Err(format!("独立参考未实际产生 QP{qp} IDR").into());
     }
-    Ok(H264Decoder::new()?
-        .decode_picture(&header, data)?
-        .ok_or("参考解码失败")?
-        .to_screen()?)
+    Ok((
+        H264Decoder::new()?
+            .decode_picture(&header, data)?
+            .ok_or("参考解码失败")?
+            .to_screen()?,
+        data.len(),
+    ))
 }

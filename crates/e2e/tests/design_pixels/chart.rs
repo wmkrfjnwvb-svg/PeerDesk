@@ -85,10 +85,10 @@ impl Chart {
             (source.width(), source.height()),
             (shown.width(), shown.height())
         );
-        let (text, _) = self.band(source, shown, 0);
-        let (_, line) = self.band(source, shown, 1);
-        let (_, edge) = self.band(source, shown, 2);
-        let (gray, tint) = self.band(source, shown, 3);
+        let (text, _) = self.band(source, shown, 0, |_, _, _, _| {});
+        let (_, line) = self.band(source, shown, 1, |_, _, _, _| {});
+        let (_, edge) = self.band(source, shown, 2, |_, _, _, _| {});
+        let (gray, tint) = self.band(source, shown, 3, |_, _, _, _| {});
         Errors {
             text,
             line,
@@ -98,15 +98,26 @@ impl Chart {
         }
     }
 
+    // 沿用验收掩码和亮度误差，额外访问边缘的源坐标和解码颜色。
+    pub fn text_edges(&self, src: &Screen, dst: &Screen, visit: impl FnMut(usize, u16, u32, f64)) {
+        self.band(src, dst, 0, visit);
+    }
+
     // 双侧一像素边缘，跳过各区交界。灰阶包含平坦区域，保留完整 0..255。
-    fn band(&self, src: &Screen, dst: &Screen, band: u16) -> (f64, f64) {
+    fn band(
+        &self,
+        src: &Screen,
+        dst: &Screen,
+        band: u16,
+        mut visit: impl FnMut(usize, u16, u32, f64),
+    ) -> (f64, f64) {
         let (mut luma, mut chroma, mut count) = (0.0, 0.0, 0u32);
         let top = TOP + BAND * band;
         for y in top + 2..top + BAND - 2 {
             let row = src.row(self.x, y, W);
             let above = src.row(self.x, y - 1, W);
             let below = src.row(self.x, y + 1, W);
-            for (x, (&a, &b)) in row.iter().zip(dst.row(self.x, y, W)).enumerate() {
+            for (x, (&a, &pixel)) in row.iter().zip(dst.row(self.x, y, W)).enumerate() {
                 if band != 3
                     && (x < 2
                         || x + 2 >= row.len()
@@ -119,9 +130,10 @@ impl Chart {
                 }
                 // BT.601 满量程码值差。直接对 RGB 差做线性变换，两个色差分量独立于亮度。
                 let diff =
-                    |shift: u32| f64::from((a >> shift) & 255) - f64::from((b >> shift) & 255);
+                    |shift: u32| f64::from((a >> shift) & 255) - f64::from((pixel >> shift) & 255);
                 let (r, g, b) = (diff(16), diff(8), diff(0));
                 let dy = g + 0.299 * (r - g) + 0.114 * (b - g);
+                visit(usize::from(self.x) + x, y, pixel, dy * dy);
                 luma += dy * dy;
                 chroma += (((b - dy) / 1.772).powi(2) + ((r - dy) / 1.402).powi(2)) / 2.0;
                 count += 1;
