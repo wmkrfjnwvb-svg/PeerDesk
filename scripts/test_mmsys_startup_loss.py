@@ -12,6 +12,16 @@ class StartupLoss(unittest.TestCase):
     def setUpClass(cls):
         cls.tool = runpy.run_path(str(SCRIPT))
 
+    def test_distinct_pacing_policies_share_only_the_measured_cabac_payload(self):
+        budget = self.tool["B"]
+        for arm in ("wire24", "paced24", "cold24"):
+            self.assertEqual(budget.IDR_BYTES[arm], 214605)
+            row = dict(budget.FIXED, name="id", world_hash="h", first_flight=arm, frames_shown="1",
+                       first_picture_ms="1", first_shown_psnr="38", sharp_ms="1", blurry_ms="0", session_bad="0")
+            self.assertEqual(budget.measurement(row, arm, "h", 3000), (True, False))
+            with self.assertRaises(ValueError):
+                budget.measurement(row, "cabac24", "h", 3000)
+
     def test_wire_cost_and_603k_deadline(self):
         data, rs = self.tool["packet_bytes"](214605)
         self.assertEqual((data, rs), (220531, 33600))

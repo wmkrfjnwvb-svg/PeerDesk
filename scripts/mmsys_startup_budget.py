@@ -17,7 +17,11 @@ from types import SimpleNamespace
 GEN = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("mmsys_worlds.py"))))
 INDEX = Path(__file__).resolve().parents[1] / "crates/e2e/bench/mmsys-startup/worlds.csv"
 # Measured H.264 IDR payload only, one 1440x900 seed-1 desktop. No FEC, headers or retries.
-IDR_BYTES = {"prefix24": 239412, "cabac24": 214605, "cabac25": 204580, "retry24": 214605, "guard24": 214605, "wire24": 214605}
+IDR_BYTES = {
+    "prefix24": 239412,
+    "cabac25": 204580,
+    **dict.fromkeys(("cabac24", "retry24", "guard24", "wire24", "paced24", "cold24"), 214605),
+}
 FIXED = dict(seed="1", codec="h264", width="1440", height="900", phase="1", phase_count="1",
              action="idle", requested_source_fps="30", source_frames="300", duration_us="9999900")
 PICTURE = "first_picture_ms first_shown_psnr sharp_ms blurry_ms".split()
