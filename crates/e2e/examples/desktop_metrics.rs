@@ -215,6 +215,56 @@ mod tests {
     use peerdesk_e2e::{Action, NetworkPlan, Phase, Scenario};
 
     #[test]
+    fn first_visible_pairs_original_with_the_current_desktop(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut world = fixture();
+        world.scenario.trace = true;
+        world.scenario.phases = vec![
+            Phase {
+                action: Action::Idle,
+                frames: 1,
+            },
+            Phase {
+                action: Action::Scrolling,
+                frames: 29,
+            },
+        ];
+        world.scenario.network = NetworkPlan::Layout1(vec![(
+            0,
+            Link {
+                delay_us: 140_000,
+                ..Link::lan()
+            },
+        )]);
+        let outcome = world.run_startup_model(experiment("arrival-rows")?, false)?;
+        let first = outcome.first_visible.ok_or("未记录首次呈现")?;
+        assert!(first.current_psnr < first.capture_psnr);
+        assert!(first.capture_psnr >= 38.0);
+        assert_eq!(Some(first.capture_psnr), outcome.first_shown_psnr);
+        assert_eq!(first.captured_us, 0);
+        assert!(first.displayed_us >= 140_000);
+        assert!(first.displayed_us >= first.last_change_us);
+        assert!(first.last_change_us > first.captured_us);
+        assert!(outcome.bad == 0);
+        Ok(())
+    }
+
+    #[test]
+    fn first_visible_is_absent_when_there_is_no_display() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut world = fixture();
+        world.scenario.network = NetworkPlan::Layout1(vec![(
+            0,
+            Link {
+                up: false,
+                ..Link::lan()
+            },
+        )]);
+        assert!(world.run()?.first_visible.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn experiment_names_cannot_silently_select_a_different_arm() -> Result<(), &'static str> {
         assert!(override_for(None)?.is_none());
         assert!(override_for(Some("wire24"))?.is_some());
