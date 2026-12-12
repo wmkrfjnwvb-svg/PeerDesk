@@ -6,19 +6,21 @@
 use crate::vault::KeyStore;
 
 const SERVICE: &str = "PeerDesk";
-const ACCOUNT: &str = "saved-passwords-key";
+/// 连接别人的凭据和本机被控密码使用独立密钥。
+pub const SAVED: SystemKeyStore = SystemKeyStore("saved-passwords-key");
+pub const HOST: SystemKeyStore = SystemKeyStore("host-access-key");
 
 /// 系统钥匙串。
-#[derive(Debug, Default)]
-pub struct SystemKeyStore;
+#[derive(Debug)]
+pub struct SystemKeyStore(&'static str);
 
-fn entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SERVICE, ACCOUNT).map_err(|e| e.to_string())
+fn entry(account: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(SERVICE, account).map_err(|e| e.to_string())
 }
 
 impl KeyStore for SystemKeyStore {
     fn load(&self) -> Result<Option<[u8; 32]>, String> {
-        match entry()?.get_password() {
+        match entry(self.0)?.get_password() {
             Ok(text) => {
                 let bytes: Vec<u8> = (0..text.len())
                     .step_by(2)
@@ -38,6 +40,8 @@ impl KeyStore for SystemKeyStore {
 
     fn store(&self, key: &[u8; 32]) -> Result<(), String> {
         let text: String = key.iter().map(|b| format!("{b:02x}")).collect();
-        entry()?.set_password(&text).map_err(|e| e.to_string())
+        entry(self.0)?
+            .set_password(&text)
+            .map_err(|e| e.to_string())
     }
 }

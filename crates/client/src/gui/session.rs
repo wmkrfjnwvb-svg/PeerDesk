@@ -274,9 +274,9 @@ pub enum HostEvent {
 }
 
 /// 界面和被控端线程共享的东西。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct HostShared {
-    password: Mutex<String>,
+    auth: Mutex<Auth>,
     kicked: AtomicBool,
     tap: Arc<Tap>,
 }
@@ -307,13 +307,15 @@ impl HostHandle {
 
     /// 换密码。只影响之后的连接。
     pub fn set_password(&self, password: &str) {
-        password.clone_into(
-            &mut self
-                .shared
-                .password
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
+        self.set_auth(Auth::Password(password.to_owned()));
+    }
+
+    pub(super) fn set_auth(&self, auth: Auth) {
+        *self
+            .shared
+            .auth
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = auth;
     }
 
     /// 收到的输入。
@@ -331,15 +333,17 @@ impl Drop for HostHandle {
 
 /// 开始作为被控端等待连接。
 pub fn start_host(config: HostConfig, password: &str, repaint: Repaint) -> HostHandle {
+    start_host_with(config, Auth::Password(password.into()), repaint)
+}
+
+pub(super) fn start_host_with(config: HostConfig, auth: Auth, repaint: Repaint) -> HostHandle {
     let (tx, events) = mpsc::channel();
     let (stop, stop_rx) = watch::channel(false);
-    let shared = Arc::new(HostShared::default());
-    password.clone_into(
-        &mut shared
-            .password
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-    );
+    let shared = Arc::new(HostShared {
+        auth: Mutex::new(auth),
+        kicked: AtomicBool::new(false),
+        tap: Arc::default(),
+    });
     let emitter = Emitter { tx, repaint };
     let task = host_main(config, Arc::clone(&shared), stop_rx, emitter.clone());
     spawn("peerdesk-host", emitter, task, |r| {
@@ -633,9 +637,9 @@ impl Serving<'_> {
                 id
             }
         };
-        let password = self
+        let auth = self
             .shared
-            .password
+            .auth
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
@@ -646,7 +650,7 @@ impl Serving<'_> {
             audio: SYSTEM_AUDIO.0(),
             name: crate::local::device_name(),
             ..HostOptions::new(
-                session(self.identity, self.policy, Auth::Password(password)),
+                session(self.identity, self.policy, auth),
                 self.fps,
                 self.data_dir.join("received"),
             )

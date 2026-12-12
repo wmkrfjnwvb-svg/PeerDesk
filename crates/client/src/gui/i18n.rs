@@ -897,6 +897,34 @@ pub struct Strings {
     /// 这台电脑卡片的说明。
     pub home_this_hint: &'static str,
     /// 密码说明。
+    /// 访问密码
+    pub access_title: &'static str,
+    /// 临时密码
+    pub temporary: &'static str,
+    /// 安全密码
+    pub security: &'static str,
+    /// 两种都可用
+    pub either_password: &'static str,
+    /// 保存后将移除安全密码，并生成新的临时密码。
+    pub access_remove: &'static str,
+    /// 无法读取访问密码，已暂停被控。请解锁系统钥匙串后重试。
+    pub access_locked: &'static str,
+    /// 重新读取
+    pub access_retry: &'static str,
+    /// 仅使用安全密码。密码加密保存在本机，重启后仍可使用。
+    pub security_description: &'static str,
+    /// 临时密码或安全密码均可连接。旧版控制端请使用临时密码。
+    pub either_description: &'static str,
+    /// 留空保留原安全密码
+    pub security_keep: &'static str,
+    /// 安全密码须为 10 至 128 个字符
+    pub security_length: &'static str,
+    /// 再次输入安全密码
+    pub security_confirm: &'static str,
+    /// 两次输入的密码不一致
+    pub security_mismatch: &'static str,
+    /// 只允许使用安全密码连接
+    pub security_only: &'static str,
     pub home_password_note: &'static str,
     /// 右卡标题。
     pub home_connect_title: &'static str,
@@ -1728,7 +1756,21 @@ pub const ZH: Strings = Strings {
     update_err_busy: "下载的人太多了，请再试一次",
     website: "官网",
     home_this_hint: "把设备码和密码告诉对方，对方就能连接这台电脑。",
-    home_password_note: "密码重启后不变，点刷新才换；换了以后旧密码马上失效，已经连着的会话不受影响。",
+    access_title: "访问密码",
+    temporary: "临时密码",
+    security: "安全密码",
+    either_password: "两种都可用",
+    access_remove: "保存后将移除安全密码，并生成新的临时密码。",
+    access_locked: "无法读取访问密码，已暂停被控。请解锁系统钥匙串后重试。",
+    access_retry: "重新读取",
+    security_description: "仅使用安全密码。密码加密保存在本机，重启后仍可使用。",
+    either_description: "临时密码或安全密码均可连接。旧版控制端请使用临时密码。",
+    security_keep: "留空保留原安全密码",
+    security_length: "安全密码须为 10 至 128 个字符",
+    security_confirm: "再次输入安全密码",
+    security_mismatch: "两次输入的密码不一致",
+    security_only: "只允许使用安全密码连接",
+    home_password_note: "重启或刷新后临时密码会更换，已连接的会话不受影响。",
     home_connect_title: "连接远程电脑",
     home_code_or_addr: "设备码或地址",
     home_password_hint: "临时密码或安全密码",
@@ -2350,7 +2392,21 @@ pub const EN: Strings = Strings {
     update_err_busy: "The server is busy. Try again in a moment",
     website: "Website",
     home_this_hint: "Give the device code and password to the other person and they can connect to this computer.",
-    home_password_note: "The password stays the same after a restart; refresh it to change it. The old one stops working at once, but sessions already connected are not affected.",
+    access_title: "Access password",
+    temporary: "Temporary password",
+    security: "Security password",
+    either_password: "Allow either",
+    access_remove: "Saving removes the security password and generates a new temporary password.",
+    access_locked: "Incoming access is paused. Unlock the system keychain and try again.",
+    access_retry: "Try again",
+    security_description: "Only the security password is accepted. It stays encrypted on this computer across restarts.",
+    either_description: "Both passwords work. Use the temporary password with older controllers.",
+    security_keep: "Leave blank to keep your current password",
+    security_length: "Use 10 to 128 characters",
+    security_confirm: "Confirm the security password",
+    security_mismatch: "The passwords do not match",
+    security_only: "Security password required",
+    home_password_note: "A new password is generated on restart or refresh. Existing sessions stay connected.",
     home_connect_title: "Connect to a remote computer",
     home_code_or_addr: "Device code or address",
     home_password_hint: "Temporary password or security password",

@@ -1595,3 +1595,57 @@ fn watch_thread_says_why_it_could_not_start() {
         "{lost:?}"
     );
 }
+
+#[test]
+fn rotating_a_temporary_password_preserves_the_session_and_revokes_the_old_password() {
+    let host_dir = temp_dir("rotate-live-host");
+    let ctrl_dir = temp_dir("rotate-live-controller");
+    let (h, port, mut host_seen) = host(&host_dir, "abcde234", None);
+    let open = |password| start_view(local(port, None), password, ctrl_dir.clone(), counter().0);
+    let v = open("abcde234");
+    let mut seen = Log::new();
+    wait_for(
+        || v.poll(),
+        &mut seen,
+        |e| matches!(e, ViewEvent::Connected { .. }),
+    );
+    h.set_auth(Auth::Either {
+        temporary: "abcdefgh".into(),
+        security: "another-secret".into(),
+    });
+    assert!(v.send(InputEvent::Key {
+        code: 4,
+        down: false
+    }));
+    let deadline = Instant::now() + WAIT;
+    while h.tap().count() == 0 {
+        assert!(Instant::now() < deadline, "刷新密码后当前会话不再可用");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.kick();
+    ended(&v, &mut seen).unwrap();
+    wait_for(
+        || h.poll(),
+        &mut host_seen,
+        |e| matches!(e, HostEvent::SessionEnded(_)),
+    );
+    let old = open("abcde234");
+    let failure = ended(&old, &mut Log::new()).unwrap_err();
+    assert_eq!(
+        peerdesk_net::reason::Reason::of_error(&failure),
+        peerdesk_net::reason::Reason::WrongPassword
+    );
+    drop(old);
+    let new = open("another-secret");
+    let mut current = Log::new();
+    wait_for(
+        || new.poll(),
+        &mut current,
+        |e| matches!(e, ViewEvent::Connected { .. }),
+    );
+    h.kick();
+    ended(&new, &mut current).unwrap();
+    drop(h);
+    let _ = std::fs::remove_dir_all(host_dir);
+    let _ = std::fs::remove_dir_all(ctrl_dir);
+}

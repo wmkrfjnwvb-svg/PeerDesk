@@ -16,6 +16,7 @@ use peerdesk_net::netcheck::NetReport;
 use peerdesk_net::Identity;
 use peerdesk_platform::guide::{guide, mac_settings_names, Action, Guide, Os};
 
+use super::access::{Access, Editor, Mode};
 use super::background::{self, Background, Startup};
 use super::book::{Book, Device, Id, Row};
 use super::form::{parse_pin, parse_port, ConnectForm, Target, DEFAULT_PORT};
@@ -29,7 +30,7 @@ use super::launch::{Intent, Known, Plan, Quiet, Tool};
 use super::netinfo::lan_addresses;
 use super::open_state::OpenState;
 use super::session::{
-    start_host, start_view_for, start_watch, HostConfig, HostEvent, HostHandle, Repaint,
+    start_host_with, start_view_for, start_watch, HostConfig, HostEvent, HostHandle, Repaint,
 };
 use super::settings::ServerSettings;
 use super::state::{HostPhase, Status};
@@ -42,7 +43,7 @@ use super::theme::{
 };
 use super::update;
 use super::viewer::Viewer;
-use super::{guide_art, password, theme};
+use super::{guide_art, theme};
 use crate::remote::default_data_dir;
 use crate::{EXIT_FAILED, EXIT_OK};
 
@@ -217,7 +218,8 @@ struct App {
     s: &'static Strings,
     data_dir: PathBuf,
     fingerprint: Result<String, String>,
-    password: String,
+    access: Result<Access, String>,
+    editor: Editor,
     port: String,
     server: ServerSettings,
     device_code: Option<u32>,
@@ -807,7 +809,8 @@ impl App {
             .map(|st| st.code);
         let mut on = self.phase.is_on();
         // 权限不全时不能开启被控（关闭总是可以）。
-        let enabled = !matches!(self.phase, HostPhase::Stopping | HostPhase::Starting)
+        let enabled = self.access.is_ok()
+            && !matches!(self.phase, HostPhase::Stopping | HostPhase::Starting)
             && (self.guide.ready || self.phase.is_on());
         let mut toggled = false;
         let badge = match service {
@@ -905,13 +908,19 @@ impl App {
                         }
                     }
                 });
-                if service.is_none() {
+                if let Some(password) = self
+                    .access
+                    .as_ref()
+                    .ok()
+                    .filter(|_| service.is_none())
+                    .and_then(Access::temporary)
+                    .map(str::to_owned)
+                {
                     ui.add_space(space::S4);
-                    let _ = muted(ui, p, s.password);
+                    let _ = muted(ui, p, s.temporary);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = space::S8;
                         ui.set_min_height(size::CONTROL);
-                        let password = self.password.clone();
                         let shown = if self.show_password {
                             password.clone()
                         } else {
@@ -941,6 +950,24 @@ impl App {
                             self.renew_password();
                         }
                     });
+                } else if service.is_none() {
+                    ui.add_space(space::S12);
+                    let label = if self.access.is_ok() {
+                        s.security_only
+                    } else {
+                        s.access_locked
+                    };
+                    ui.label(
+                        text(
+                            format!("{}  {label}", icon::LOCK_SIMPLE),
+                            font::BODY,
+                            Weight::Medium,
+                        )
+                        .color(p.ink),
+                    );
+                    if link_button(ui, p, s.go_settings).clicked() {
+                        self.page = Page::Settings;
+                    }
                 }
                 ui.add_space(space::S8);
                 self.host_status_detail(ui, p, &badge);
@@ -1456,9 +1483,12 @@ impl App {
         let fingerprint = Identity::load_or_create(&data_dir)
             .map(|id| to_hex(&id.fingerprint()))
             .map_err(|e| format!("{}：{e}", s.err_identity));
-        let (password, status) = match password::load_or_create(&data_dir) {
-            Ok(p) => (p, Status::info(s.ready)),
-            Err(e) => (String::new(), Status::error(e)),
+        let access = Access::load(&data_dir, &crate::keychain::HOST);
+        let editor = Editor::new(access.as_ref().map_or(Mode::Temporary, |a| a.mode));
+        let status = if access.is_ok() {
+            Status::info(s.ready)
+        } else {
+            Status::error(s.access_locked)
         };
         // 上次崩溃了：后台把日志传给服务器（填了自己的服务器就传给它，否则传给官方服务器）
         let server = ServerSettings::load(&data_dir);
@@ -1534,7 +1564,8 @@ impl App {
             guide_checked: Instant::now(),
             data_dir,
             fingerprint,
-            password,
+            access,
+            editor,
             port: DEFAULT_PORT.to_string(),
             host: None,
             phase: HostPhase::Off,
@@ -1649,9 +1680,13 @@ impl App {
             server,
             fps: 60,
         };
-        self.host = Some(start_host(
+        let Ok(access) = &self.access else {
+            self.status = Status::error(s.access_locked);
+            return;
+        };
+        self.host = Some(start_host_with(
             config,
-            &self.password,
+            access.auth(),
             Arc::clone(&self.repaint),
         ));
         self.phase = HostPhase::Starting;
@@ -1670,9 +1705,7 @@ impl App {
     fn vault(&mut self) -> Result<&mut crate::vault::Vault, crate::vault::VaultError> {
         let data_dir = self.data_dir.clone();
         self.vault
-            .get_or_insert_with(|| {
-                crate::vault::Vault::open(&data_dir, &crate::keychain::SystemKeyStore)
-            })
+            .get_or_insert_with(|| crate::vault::Vault::open(&data_dir, &crate::keychain::SAVED))
             .as_mut()
             .map_err(|e| e.clone())
     }
@@ -1987,12 +2020,19 @@ impl App {
                     if !self.selftest_connect {
                         continue;
                     }
-                    self.form_password = self.password.clone();
                     let target = Target::Addr {
                         addr: SocketAddr::from(([127, 0, 0, 1], port)),
                         pin: None,
                     };
-                    self.connect(target, None);
+                    if let Ok(access) = &self.access {
+                        self.start_session(
+                            target,
+                            access.self_password().to_owned(),
+                            Intent::Remote,
+                            None,
+                            true,
+                        );
+                    }
                 }
             }
         }
@@ -2132,20 +2172,117 @@ impl App {
         }
     }
 
-    /// 用户点了“换一个密码”：生成并保存（重启后还是这个），正在被控时立刻生效。
-    fn renew_password(&mut self) {
-        match password::generate().and_then(|pw| {
-            password::save(&self.data_dir, &pw)?;
-            Ok(pw)
-        }) {
-            Ok(pw) => {
-                if let Some(host) = &self.host {
-                    host.set_password(&pw);
-                }
-                self.password = pw;
-            }
-            Err(e) => self.status = Status::error(e),
+    /// 更新下一次握手的凭据。已经建立的会话继续保持。
+    fn apply_access(&mut self) {
+        self.show_password = false;
+        if let (Some(host), Ok(access)) = (&self.host, &self.access) {
+            host.set_auth(access.auth());
         }
+    }
+
+    fn renew_password(&mut self) {
+        if let Ok(access) = &mut self.access {
+            match access.renew() {
+                Ok(()) => self.apply_access(),
+                Err(e) => self.status = Status::error(e),
+            }
+        }
+    }
+
+    fn access_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        panel(ui, p, |ui| {
+            section_title(ui, s.access_title, |_| {});
+            let Ok(access) = &mut self.access else {
+                ui.colored_label(p.problem.text, s.access_locked);
+                if let Err(why) = &self.access {
+                    let _ = muted(ui, p, why);
+                }
+                if secondary_button(ui, p, s.access_retry, ControlSize::Small, true).clicked() {
+                    self.access = Access::load(&self.data_dir, &crate::keychain::HOST);
+                    if let Ok(access) = &self.access {
+                        self.editor = Editor::new(access.mode);
+                        self.status = Status::info(s.ready);
+                    }
+                }
+                return;
+            };
+            let editor = &mut self.editor;
+            let modes = [
+                (Mode::Temporary, s.temporary),
+                (Mode::Security, s.security),
+                (Mode::Both, s.either_password),
+            ];
+            ui.horizontal(|ui| {
+                if segmented(ui, p, &mut editor.mode, &modes) {
+                    *editor = Editor::new(editor.mode);
+                }
+            });
+            let has_secret = access.mode != Mode::Temporary;
+            let hint = match editor.mode {
+                Mode::Temporary if has_secret => s.access_remove,
+                Mode::Temporary => s.home_password_note,
+                Mode::Security => s.security_description,
+                Mode::Both => s.either_description,
+            };
+            let _ = muted(ui, p, hint);
+            if editor.mode != Mode::Temporary {
+                let hint = if has_secret {
+                    s.security_keep
+                } else {
+                    s.security_length
+                };
+                ui.columns(2, |cols| {
+                    for (i, col) in cols.iter_mut().enumerate() {
+                        let (value, hint) = if i == 0 {
+                            (&mut editor.secret, hint)
+                        } else {
+                            (&mut editor.confirm, s.security_confirm)
+                        };
+                        if big_input(col, p, value, hint, true).changed() {
+                            editor.error = None;
+                        }
+                    }
+                });
+            }
+            let dirty = editor.mode != access.mode
+                || !editor.secret.is_empty()
+                || !editor.confirm.is_empty();
+            if let Some(e) = &editor.error {
+                ui.colored_label(p.problem.text, e);
+            }
+            if dirty {
+                ui.horizontal(|ui| {
+                    if primary_button(ui, p, s.save, ControlSize::Medium, true).clicked() {
+                        let result = editor
+                            .validate(has_secret, s)
+                            .map_err(str::to_owned)
+                            .and_then(|()| {
+                                access.save(
+                                    &self.data_dir,
+                                    &crate::keychain::HOST,
+                                    editor.mode,
+                                    &editor.secret,
+                                )
+                            });
+                        match result {
+                            Ok(()) => {
+                                *editor = Editor::new(access.mode);
+                                self.show_password = false;
+                                if let Some(host) = &self.host {
+                                    host.set_auth(access.auth());
+                                }
+                                self.status = Status::info(s.saved);
+                            }
+                            Err(e) => editor.error = Some(e),
+                        }
+                    }
+                    if secondary_button(ui, p, s.cancel, ControlSize::Medium, true).clicked() {
+                        *editor = Editor::new(access.mode);
+                    }
+                });
+            }
+        });
     }
 
     /// 有人正在用这台电脑的终端：一直显示，被控端的人知道，并且一键就能关掉。
@@ -3080,6 +3217,8 @@ impl App {
     fn settings_this_pc(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         self.refresh_permissions(ui.ctx());
+        self.access_settings(ui, p);
+        ui.add_space(space::S12);
         panel(ui, p, |ui| {
             section_title(ui, s.perm_check_title, |_| {});
             for (what, ok, glyph) in [
@@ -3310,7 +3449,6 @@ impl App {
             }
             if let HostPhase::Listening { port, .. } = self.phase {
                 if ui.button(s.connect_self).clicked() {
-                    self.form_password = self.password.clone();
                     let target = Target::Addr {
                         addr: SocketAddr::from(([127, 0, 0, 1], port)),
                         pin: self
@@ -3319,7 +3457,15 @@ impl App {
                             .ok()
                             .and_then(|fp| parse_pin(fp, s).ok().flatten()),
                     };
-                    self.connect(target, None);
+                    if let Ok(access) = &self.access {
+                        self.start_session(
+                            target,
+                            access.self_password().to_owned(),
+                            Intent::Remote,
+                            None,
+                            true,
+                        );
+                    }
                 }
             }
         });
