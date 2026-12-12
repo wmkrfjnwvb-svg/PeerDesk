@@ -11,6 +11,8 @@ rust-version.workspace = true
 # 可以静态链接 musl 发布。
 default = ["media", "soft", "portmap", "terminal", "trash"]
 media = ["dep:peerdesk-media"]
+# 回环测试的合成音源时序观测，普通构建不编译。
+audio-observe = ["media"]
 # 软件 H.264（OpenH264）：被控端编码、控制端默认的解码器都要它。手机端不带：用系统的硬件解码器，
 # 由调用方通过 `ControllerOptions::decoder` 提供（见 docs/research/R-android.md）。
 soft = ["media", "peerdesk-media/source"]
