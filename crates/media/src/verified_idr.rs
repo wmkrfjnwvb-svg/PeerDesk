@@ -39,6 +39,18 @@ impl ClearStart {
     /// 不覆盖硬件路径。软件首图在同一编码线程核验，GPU 只使用已读回的画面。
     pub fn encoder(self, mut enc: crate::H264Encoder) -> crate::H264Encoder {
         enc.verify_start = self.0;
+        #[cfg(feature = "clear-start")]
+        {
+            enc.verify_hardware = false;
+        }
+        enc
+    }
+
+    /// 额外启用硬件首图核验实验。仅用于已协商到达报告的新会话。
+    #[cfg(feature = "clear-start")]
+    pub fn encoder_with_hardware_proof(self, mut enc: crate::H264Encoder) -> crate::H264Encoder {
+        enc.verify_start = self.0;
+        enc.verify_hardware = self.0;
         enc
     }
 }

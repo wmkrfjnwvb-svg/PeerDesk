@@ -1243,6 +1243,8 @@ pub struct H264Encoder {
     startup_qp: Option<u8>,
     #[cfg(feature = "soft")]
     verify_start: bool,
+    #[cfg(feature = "clear-start")]
+    verify_hardware: bool,
     /// 软件编码刚编完的一帧：补清晰补完了没有（交给 `finish` 定还要不要补）。
     soft_converged: Option<bool>,
     /// 大帧规则的时限（微秒）：关键帧要在这么久里按目标码率发得完。0：不限。
@@ -1358,6 +1360,8 @@ impl H264Encoder {
             coarse_qp: None,
             startup_qp: None,
             verify_start: false,
+            #[cfg(feature = "clear-start")]
+            verify_hardware: false,
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
@@ -2761,6 +2765,8 @@ impl VideoDecoder for H264Decoder {
 #[cfg(all(test, feature = "soft"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    #[cfg(feature = "clear-start")]
+    mod hardware_proof;
     #[cfg(feature = "clear-start")]
     mod readback_start;
     use super::*;
