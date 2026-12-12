@@ -402,6 +402,49 @@ impl Palette {
     }
 }
 
+/// 两行操作靠右对齐，显隐和换密码时图标留在原位。遮住时只排版圆点。
+const PASSWORD_WIDTH: f32 = 8. * font::SECRET;
+const LOCAL_CODE_WIDTH: f32 = PASSWORD_WIDTH + 2. * (size::CONTROL_SMALL + space::S8);
+
+fn credential(ui: &mut Ui, width: f32, job: egui::text::LayoutJob) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, size::CONTROL),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.add(egui::Label::new(job).extend());
+        },
+    );
+}
+
+pub(super) fn local_code(ui: &mut Ui, p: &Palette, code: &str) {
+    credential(
+        ui,
+        LOCAL_CODE_WIDTH,
+        spaced(
+            code,
+            font::CODE,
+            Weight::Semibold,
+            font::CODE_TRACKING,
+            p.ink,
+        ),
+    );
+}
+
+pub(super) fn local_secret(ui: &mut Ui, p: &Palette, shown: &str) {
+    credential(
+        ui,
+        PASSWORD_WIDTH,
+        spaced(
+            shown,
+            font::SECRET,
+            Weight::Medium,
+            font::SECRET_TRACKING,
+            p.ink,
+        ),
+    );
+}
+
 /// 两个颜色的对比度（WCAG 2.x 的相对亮度公式），1 到 21。
 #[must_use]
 pub fn contrast(a: Color32, b: Color32) -> f32 {
@@ -1475,6 +1518,29 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn revealing_or_rotating_the_password_keeps_the_eye_under_the_pointer() {
+        for dark in [false, true] {
+            frame(dark, |ui| {
+                let p = Palette::of(ui.ctx());
+                let mut first = None;
+                for shown in ["••••••••", "jjjjjjjj", "mmmmmmmm", "8sn2e35z"] {
+                    ui.horizontal(|ui| {
+                        ui.set_width(396.);
+                        ui.spacing_mut().item_spacing.x = space::S8;
+                        local_secret(ui, &p, shown);
+                        let eye = quiet_icon(ui, &p, icon::EYE, "Show");
+                        let _ = quiet_icon(ui, &p, icon::COPY, "Copy");
+                        let renew = quiet_icon(ui, &p, icon::ARROWS_CLOCKWISE, "Renew");
+                        assert!(renew.rect.right() <= ui.max_rect().right());
+                        let position = eye.rect.center().x;
+                        assert_eq!(position, *first.get_or_insert(position));
+                    });
+                }
+            });
+        }
     }
 
     #[test]

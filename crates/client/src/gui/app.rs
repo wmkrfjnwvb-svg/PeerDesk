@@ -41,12 +41,11 @@ use super::theme::{
     big_input, brand_mark, danger_button, dot, empty_state, font, icon, icon_button, link_button,
     muted, nav_item, notice, open_button, open_icon_button, pad, panel, pill, primary_button,
     radius, row_primary_button, search_input, secondary_button, section_title, segmented,
-    settings_item, size, space, spaced, text, toggle, Appearance, ControlSize, Palette, Signal,
-    Weight,
+    settings_item, size, space, text, toggle, Appearance, ControlSize, Palette, Signal, Weight,
 };
 use super::update;
 use super::viewer::Viewer;
-use super::{guide_art, theme};
+use super::{guide_art, home_art, theme};
 use crate::remote::default_data_dir;
 use crate::{EXIT_FAILED, EXIT_OK};
 
@@ -63,7 +62,7 @@ const GROUP_ROW_HEIGHT: f32 = 40.0;
 /// 就地编辑的输入框宽度。
 const EDIT_WIDTH: f32 = 260.0;
 /// 内容区至少这么宽，两张卡片才并排。
-const HOME_CARDS_WIDE: f32 = 640.0;
+const HOME_CARDS_WIDE: f32 = 740.0;
 /// 最近连接的搜索框宽度。
 /// 搜索框最窄多少。
 const SEARCH_MIN_WIDTH: f32 = 90.0;
@@ -781,13 +780,13 @@ impl App {
         }
     }
 
-    /// 首页的卡片：面色底、细边框、圆角 10。`min_height` 让并排的两张一样高。
-    fn card<R>(
+    /// 首页的卡片。`min_height` 让并排的两张一样高。
+    fn card(
         ui: &mut egui::Ui,
-        p: &Palette,
+        frame: egui::Frame,
         min_height: f32,
-        add: impl FnOnce(&mut egui::Ui) -> R,
-    ) -> R {
+        add: impl FnOnce(&mut egui::Ui),
+    ) -> egui::Rect {
         // 两张卡片并排时一样高：把这一张实际用掉的高度记下来，下一帧两张都至少这么高
         // （内容比最小高度多的那张撑高，另一张跟上；不会截断）
         let (cur, want) = (
@@ -796,9 +795,7 @@ impl App {
         );
         let wanted = ui.data(|d| d.get_temp::<f32>(want)).unwrap_or(0.0);
         let min_height = min_height.max(wanted);
-        let result = egui::Frame::new()
-            .fill(p.surface)
-            .stroke(egui::Stroke::new(size::LINE, p.line))
+        frame
             .corner_radius(radius::PANEL)
             .inner_margin(pad(space::S20, space::S16))
             .show(ui, |ui| {
@@ -807,17 +804,16 @@ impl App {
                 // 卡片里行与行靠得紧一点（首页上下 3:2 分，卡片不能太高）
                 ui.spacing_mut().item_spacing.y = space::S4;
                 let top = ui.cursor().top();
-                let out = add(ui);
+                add(ui);
                 let used = ui.cursor().top() - top;
                 let seen = ui.data(|d| d.get_temp::<f32>(cur)).unwrap_or(0.0);
                 ui.data_mut(|d| d.insert_temp(cur, seen.max(used)));
                 if used > min_height + 0.5 {
                     ui.ctx().request_repaint();
                 }
-                out
             })
-            .inner;
-        result
+            .response
+            .rect
     }
 
     /// 状态那一组下面的说明（现在是什么情况、怎么办）；正在被控时写明是谁，可以断开。
@@ -888,14 +884,19 @@ impl App {
         let code = service.unwrap_or(self.device_code);
         let waiting = service.is_some()
             || (self.phase.is_on() && self.server.server(s).is_ok() && !self.register_failed);
-        let mut local = *p;
-        local.surface = theme::lerp(p.surface, p.accent.solid, if p.dark { 0.09 } else { 0.045 });
-        local.line = theme::lerp(p.surface, p.accent.solid, if p.dark { 0.3 } else { 0.15 });
-        Self::card(
+        let background = ui.painter().add(egui::Shape::Noop);
+        let rect = Self::card(
             ui,
-            &local,
+            egui::Frame::new().stroke(egui::Stroke::new(size::LINE, egui::Color32::TRANSPARENT)),
             super::home::card_min_height(self.panel_height),
             |ui| {
+                let p = &home_art::host_palette(p);
+                let widgets = &mut ui.visuals_mut().widgets;
+                widgets.noninteractive.fg_stroke.color = p.ink;
+                widgets.hovered.weak_bg_fill = p.hover;
+                widgets.hovered.bg_stroke.color = p.line;
+                widgets.active.weak_bg_fill = p.track;
+                widgets.active.bg_stroke.color = p.ring;
                 ui.horizontal(|ui| {
                     ui.set_height(space::S28);
                     ui.spacing_mut().item_spacing.x = space::S10;
@@ -930,28 +931,14 @@ impl App {
                     )
                     .on_hover_text(&self.name);
                 }
-                ui.add_space(space::S12);
-                if ui.available_width() >= 380.0 {
-                    let origin = ui.cursor().right_top();
-                    super::home_art::devices(
-                        ui.painter(),
-                        egui::pos2(ui.max_rect().right(), origin.y + space::S6),
-                        &local,
-                    );
-                }
+                ui.add_space(space::S20);
                 let _ = muted(ui, p, s.device_code);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::S8;
                     ui.set_min_height(size::CONTROL_LARGE);
                     match code {
                         Some(code) => {
-                            ui.label(spaced(
-                                &format_code(code),
-                                font::CODE_COMPACT + space::S4,
-                                Weight::Semibold,
-                                font::CODE_TRACKING,
-                                p.ink,
-                            ));
+                            theme::local_code(ui, p, &format_code(code));
                             if theme::quiet_icon(ui, p, icon::COPY, s.copy_address).clicked() {
                                 self.copy(ui, &code.to_string());
                             }
@@ -962,7 +949,7 @@ impl App {
                         }
                         None => {
                             ui.label(
-                                text("—", font::CODE_COMPACT, Weight::Semibold).color(p.idle.solid),
+                                text("—", font::CODE_COMPACT, Weight::Semibold).color(p.muted),
                             );
                         }
                     }
@@ -975,7 +962,7 @@ impl App {
                     .and_then(Access::temporary)
                     .map(str::to_owned)
                 {
-                    ui.add_space(space::S4);
+                    ui.add_space(space::S8);
                     let _ = muted(ui, p, s.temporary);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = space::S8;
@@ -985,13 +972,7 @@ impl App {
                         } else {
                             "•".repeat(password.chars().count())
                         };
-                        ui.label(spaced(
-                            &shown,
-                            font::SECRET,
-                            Weight::Medium,
-                            font::SECRET_TRACKING,
-                            p.ink,
-                        ));
+                        theme::local_secret(ui, p, &shown);
                         let (eye, tip) = if self.password_visible_since.is_some() {
                             (icon::EYE_SLASH, s.hide_password)
                         } else {
@@ -1029,16 +1010,18 @@ impl App {
                         self.go_to_settings(SettingsGroup::ThisPc);
                     }
                 }
-                ui.add_space(space::S8);
+                ui.add_space(space::S12);
                 ui.painter().hline(
                     ui.max_rect().x_range(),
                     ui.cursor().top(),
-                    egui::Stroke::new(size::LINE, local.line),
+                    egui::Stroke::new(size::LINE, p.line),
                 );
                 ui.add_space(space::S12);
                 self.host_status_detail(ui, p, &badge);
             },
         );
+        ui.painter()
+            .set(background, home_art::backdrop(ui.ctx(), rect, p.dark));
         if toggled {
             self.set_hosting(on);
         }
@@ -1127,7 +1110,9 @@ impl App {
         let open = self.open_snapshot().of(&form_title);
         Self::card(
             ui,
-            p,
+            egui::Frame::new()
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(size::LINE, p.line)),
             super::home::card_min_height(self.panel_height),
             |ui| {
                 ui.horizontal(|ui| {
@@ -1581,7 +1566,7 @@ impl App {
         ui.add_space(((ui.available_height() - 260.) * 0.42).max(0.));
         ui.vertical_centered(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(152., 132.), egui::Sense::hover());
-            super::home_art::folder(ui.painter(), rect.min, p);
+            home_art::folder(ui.painter(), rect.min, p);
             ui.add_space(space::S8);
             ui.label(text(s.xfer_none, font::HEADING, Weight::Semibold));
             let _ = muted(ui, p, hint);
