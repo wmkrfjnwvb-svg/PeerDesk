@@ -1,6 +1,5 @@
 # PeerDesk 世界文件：一次仿真会话的全部输入（格式见 crates/e2e/src/world.rs）。
-# 固定网络、内容和服务模型输入；非零解码服务还保留本机实测开销下界。
-# 独立算法候选的开关和源码身份另行记录，不能只凭本文件宣称相同算法或产品通过。
+# 文件名是内容哈希；结果只由这里的内容决定，不受环境变量影响。
 world 1
 name wan-linux-slow-software-postvisible-switch
 width 1440
