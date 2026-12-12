@@ -2,7 +2,7 @@
 use super::{
     feedback::{adjust, Strategy},
     pipe, play, screen_to_i420,
-    selected::{clipped_rgb, scroll, select},
+    selected::{clipped_rgb, scroll, select, Region},
     Chain, Chart, FrameInput, H264Decoder, Picture, Result, Screen, UsageMode, BPS, HEIGHT, HZ,
     MIN_QP, STEP, STOP, WIDTH,
 };
@@ -20,8 +20,7 @@ enum Plan {
     One,
     Sparse,
     Reserve,
-    Split,
-    Tones,
+    Partition(Region),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -119,7 +118,7 @@ impl Trial {
             } else {
                 Strategy::One
             };
-            if matches!(self.plan, Plan::Split | Plan::Tones) {
+            if let Plan::Partition(region) = self.plan {
                 qp = MIN_QP;
                 changed = select(
                     &mut y,
@@ -127,7 +126,7 @@ impl Trial {
                     &mut v,
                     previous,
                     usize::from(requested % 2),
-                    matches!(self.plan, Plan::Tones),
+                    region,
                 )?;
             } else {
                 changed = adjust(&mut y, &u, &v, previous, strategy)?;
@@ -161,7 +160,26 @@ fn feedback_replay() -> Result<()> {
 
 #[test]
 fn feedback_partition() -> Result<()> {
-    replay([Plan::Control, Plan::Split, Plan::Tones], 18)
+    replay(
+        [
+            Plan::Control,
+            Plan::Partition(Region::Split),
+            Plan::Partition(Region::Tones),
+        ],
+        18,
+    )
+}
+
+#[test]
+fn feedback_neutral() -> Result<()> {
+    replay(
+        [
+            Plan::Control,
+            Plan::Partition(Region::Hybrid),
+            Plan::Partition(Region::Neutral),
+        ],
+        18,
+    )
 }
 
 fn replay<const N: usize>(plans: [Plan; N], start: u8) -> Result<()> {
