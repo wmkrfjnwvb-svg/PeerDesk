@@ -57,6 +57,31 @@ class DesktopGate(unittest.TestCase):
             self.assertNotIn("Traceback", output)
             return output
 
+    def test_explain_keeps_missing_idle_invalid_and_finds_later_regressions(self):
+        hold = dict(FIRST, frames_shown=0, displayed_fps=0, sharp_ms="NA",
+                    shown_psnr_p10="NA", shown_psnr_p50="NA", end_psnr="NA",
+                    capture_to_display_p50_ms="NA", capture_to_display_p95_ms="NA")
+        bad = dict(SECOND, freezes=2, capture_to_display_p95_ms=63)
+        output = self.check([hold, SECOND], [hold, bad], 2, "--explain")
+        self.assertIn("invalid evidence", output)
+        self.assertIn("not compared", output)
+        self.assertIn("phase=2 freezes 1 -> 2", output)
+        self.assertIn("phase=2 capture_to_display_p95_ms 62 -> 63", output)
+        self.assertNotIn("PASS", output)
+
+    def test_explain_does_not_compare_ambiguous_or_mismatched_evidence(self):
+        bad = dict(SECOND, freezes=2)
+        for new in [[FIRST, bad, SECOND], [FIRST, dict(bad, action="typing")],
+                    [FIRST, dict(bad, name="changed")], [FIRST], []]:
+            output = self.check([FIRST, SECOND], new, 2, "--explain")
+            self.assertNotIn("freezes 1 -> 2", output)
+            self.assertNotIn("PASS", output)
+
+    def test_explain_has_no_effect_on_valid_evidence(self):
+        for status, new in [(0, BASE), (1, dict(BASE, freezes=2))]:
+            self.assertEqual(self.check([BASE], [new], status),
+                             self.check([BASE], [new], status, "--explain"))
+
     def test_receiver_pairing_does_not_count_a_session_twice(self):
         primary = [dict(r, world_hash=HASH) for r in (FIRST, SECOND)]
         primary.append(dict(BASE, world_hash=OTHER, name="other", seed=12))
