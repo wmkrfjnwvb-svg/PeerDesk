@@ -278,6 +278,9 @@ impl Caps {
     pub const INPUT_STAMP: Caps = Caps(1 << 15);
     /// 复制时注册文件格式，系统读取时才传输。旧端不声明这个位。
     pub const CLIPBOARD_PULL: Caps = Caps(1 << 8);
+    /// Hello 的密码类型提示。仅被控端允许两种口令时使用，旧控制端默认尝试临时密码。
+    /// 不携带口令、摘要或派生密钥，必须通过原有的 SPAKE2 双向证明。
+    pub const SECURITY_PASSWORD: Caps = Caps(1 << 7);
     /// 双方认证完成后交换有界任务阶段快照。
     pub const STAGE_TIMING: Caps = Caps(1 << 9);
 
@@ -364,6 +367,7 @@ impl Caps {
             | Self::AUDIO.0
             | Self::CLIPBOARD_FILES.0
             | Self::CLIPBOARD_PULL.0
+            | Self::SECURITY_PASSWORD.0
             | Self::FEC_RS.0
             | Self::HOST_STATS.0
             | Self::STAGE_TIMING.0
@@ -900,6 +904,7 @@ mod tests {
             ("AUDIO", Caps::AUDIO),
             ("CLIPBOARD_FILES", Caps::CLIPBOARD_FILES),
             ("CLIPBOARD_PULL", Caps::CLIPBOARD_PULL),
+            ("SECURITY_PASSWORD", Caps::SECURITY_PASSWORD),
             ("FEC_RS", Caps::FEC_RS),
             ("HOST_STATS", Caps::HOST_STATS),
             ("FILE_BROWSE", Caps::FILE_BROWSE),

@@ -678,3 +678,38 @@ fn an_old_controller_gets_the_default_purpose() {
     assert_eq!(h.peer_purpose(), Purpose::PICTURE);
     assert!(matches!(&accept, Control::Accept { purpose, .. } if *purpose == Purpose::PICTURE));
 }
+
+#[test]
+fn both_passwords_require_a_bound_proof_and_neither_is_logged() {
+    let host = Auth::Either {
+        temporary: "abcdef23".into(),
+        security: "correct-security".into(),
+    };
+    assert!(!format!("{host:?}").contains("abcdef23"));
+    assert!(!format!("{host:?}").contains("correct-security"));
+    for (secret, succeeds) in [
+        ("abcdef23", true),
+        ("correct-security", true),
+        ("badpass1", false),
+        ("wrong-security", false),
+    ] {
+        let (mut c, mut h, mut t) = auth_pair(pw(secret), host.clone());
+        drive(&mut c, &mut h, &mut t);
+        assert_eq!(h.suite().is_some(), succeeds);
+        assert_eq!(c.suite().is_some(), succeeds);
+        assert_eq!(t.count(H, Stage::AuthRequested), 1);
+        assert_eq!(t.count(H, Stage::AuthPassed), usize::from(succeeds));
+    }
+    let (mut c, mut h, mut t) = auth_pair(Auth::Open, host);
+    drive(&mut c, &mut h, &mut t);
+    assert!(c.suite().is_none() && h.suite().is_none());
+}
+
+#[test]
+fn one_password_hosts_ignore_the_selector_in_both_directions() {
+    for secret in ["abcdefgh", "old-long-password"] {
+        let (mut c, mut h, mut t) = auth_pair(pw(secret), pw(secret));
+        drive(&mut c, &mut h, &mut t);
+        assert!(h.suite().is_some() && c.suite().is_some());
+    }
+}

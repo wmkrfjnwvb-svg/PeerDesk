@@ -221,10 +221,16 @@ impl Session {
             (Role::Controller, State::Idle | State::HelloSent) => {
                 self.state = State::HelloSent;
                 tracer.record(now, self.trace, Stage::HelloSent, 0);
+                // 单密码被控端总是用原密码。双密码被控端按提示选择一个，不做第二次猜测。
+                let mut caps = Caps(self.cfg.caps.0 & !Caps::SECURITY_PASSWORD.0);
+                if matches!(&self.cfg.auth, Auth::Password(p) if p.len() > crate::auth::TEMPORARY_LEN)
+                {
+                    caps = caps.with(Caps::SECURITY_PASSWORD);
+                }
                 Ok(Control::Hello {
                     version: VERSION,
                     device_id: self.cfg.device_id,
-                    caps: self.cfg.caps,
+                    caps,
                     region: self.cfg.region.clone(),
                     suites: self.cfg.policy.suites().to_vec(),
                     purpose: self.purpose,
@@ -397,18 +403,30 @@ impl Session {
             purpose,
         };
         self.peer_purpose = purpose;
-        match &self.cfg.auth {
-            Auth::Open => Ok(vec![self.establish(now, pending, tracer)]),
-            Auth::Password(password) => {
-                let (pake, pake_msg) = Pake::start(Side::Host, password);
-                self.pake = Some(pake);
-                self.pending = Some(pending);
-                self.auth_start = Some(pake_msg.clone());
-                self.state = State::AwaitAuth;
-                tracer.record(now, self.trace, Stage::AuthRequested, device_id);
-                Ok(vec![Control::AuthStart { msg: pake_msg }])
+        let password = match &self.cfg.auth {
+            Auth::Open => return Ok(vec![self.establish(now, pending, tracer)]),
+            Auth::Password(password) => password,
+            Auth::Either {
+                temporary,
+                security,
+            } => {
+                if caps.has(Caps::SECURITY_PASSWORD) {
+                    security
+                } else {
+                    temporary
+                }
             }
+        };
+        if password.is_empty() {
+            return Ok(vec![self.reject(now, RejectReason::Unauthorized, tracer)]);
         }
+        let (pake, pake_msg) = Pake::start(Side::Host, password);
+        self.pake = Some(pake);
+        self.pending = Some(pending);
+        self.auth_start = Some(pake_msg.clone());
+        self.state = State::AwaitAuth;
+        tracer.record(now, self.trace, Stage::AuthRequested, device_id);
+        Ok(vec![Control::AuthStart { msg: pake_msg }])
     }
 
     fn on_auth_start(

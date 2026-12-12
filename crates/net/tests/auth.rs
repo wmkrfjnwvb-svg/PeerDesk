@@ -295,3 +295,25 @@ async fn view_only_and_no_files_permissions_are_enforced() {
         }
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn temporary_and_security_passwords_share_the_failure_limit() {
+    let w = world(Limiter::new(2, 60_000_000, 60_000_000));
+    let access = Auth::Either {
+        temporary: "abcdefgh".into(),
+        security: "a-long-password".into(),
+    };
+    for good in ["abcdefgh", "a-long-password"] {
+        let (c, h, injected) = attempt(&w, access.clone(), pw(good), |_| {}, None).await;
+        assert!(c.is_ok() && h.is_ok());
+        assert_eq!(injected, 2);
+    }
+    for bad in ["bad-short", "badshort"] {
+        let (c, _, injected) = attempt(&w, access.clone(), pw(bad), |_| {}, None).await;
+        assert_eq!(Reason::of_error(&c.unwrap_err()), Reason::WrongPassword);
+        assert_eq!(injected, 0);
+    }
+    let (c, _, injected) = attempt(&w, access, pw("abcdefgh"), |_| {}, None).await;
+    assert_eq!(Reason::of_error(&c.unwrap_err()), Reason::Locked);
+    assert_eq!(injected, 0);
+}

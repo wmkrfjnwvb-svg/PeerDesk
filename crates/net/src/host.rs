@@ -379,7 +379,7 @@ where
     if opts.trusted.contains(link.peer_fingerprint()) {
         config.auth = Auth::Open;
     }
-    let needs_password = matches!(config.auth, Auth::Password(_));
+    let needs_password = !matches!(config.auth, Auth::Open);
     let mut session = Session::host(config, trace);
     session.set_name(&opts.name);
 

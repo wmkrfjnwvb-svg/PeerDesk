@@ -24,7 +24,17 @@ pub enum Auth {
     Open,
     /// 被控端：要求这个密码。控制端：被问到时提供这个密码。
     Password(String),
+    /// 仅被控端使用。每次握手只允许尝试其中一个密码，共享同一个限流器。
+    Either {
+        /// 重启后失效的 8 位密码。
+        temporary: String,
+        /// 用户在本机保存的长期密码。
+        security: String,
+    },
 }
+
+/// 桌面端生成的临时密码固定为 8 个 ASCII 字符，安全密码更长。
+pub const TEMPORARY_LEN: usize = 8;
 
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -32,6 +42,7 @@ impl std::fmt::Debug for Auth {
         f.write_str(match self {
             Auth::Open => "Open",
             Auth::Password(_) => "Password(***)",
+            Auth::Either { .. } => "Either(***)",
         })
     }
 }

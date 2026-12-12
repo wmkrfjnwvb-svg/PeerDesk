@@ -207,6 +207,7 @@ fn parse_host(args: &[String]) -> Result<HostArgs, String> {
                     .into(),
             );
         }
+        (Auth::Either { .. }, _) => return Err("命令行被控端只接受一个密码".into()),
         (Auth::Password(_) | Auth::Open, _) => {}
     }
     if parsed.open {
