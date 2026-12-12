@@ -29,6 +29,7 @@ use peerdesk_net::{bench, Fingerprint, Identity, NetError, Node};
 use peerdesk_platform::CaptureOptions;
 
 use crate::gui::settings::RelayPolicy;
+use crate::snapshot;
 use crate::source::{Opener, SourceKind, Sources};
 use crate::{parse_number, usage_error, EXIT_FAILED, EXIT_OK};
 
@@ -564,6 +565,7 @@ struct ConnectArgs {
     send: Option<PathBuf>,
     auth: Auth,
     snapshot: Option<PathBuf>,
+    region: Option<snapshot::Rect>,
     /// 看到第一帧之后输入的一行字（后面自动回车）。
     type_line: Option<String>,
     /// 会员令牌（空表示免费用户）。
@@ -624,6 +626,7 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
         send: None,
         auth: password_from_env().map_or(Auth::Open, Auth::Password),
         snapshot: None,
+        region: None,
         account: String::new(),
         type_line: None,
         relay: RelayPolicy::default(),
@@ -645,6 +648,11 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
             "--data-dir" => parsed.data_dir = it.next().ok_or("--data-dir 需要一个值")?.into(),
             "--seconds" => parsed.seconds = parse_number(flag, it.next())?,
             "--send" => parsed.send = Some(it.next().ok_or("--send 需要一个值")?.into()),
+            "--region" if parsed.region.is_none() => {
+                parsed.region = Some(snapshot::parse_region(
+                    it.next().ok_or("--region 需要一个值")?,
+                )?);
+            }
             "--snapshot" => {
                 parsed.snapshot = Some(it.next().ok_or("--snapshot 需要一个值")?.into());
             }
@@ -656,6 +664,9 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
             }
             other => return Err(format!("未知选项：{other}")),
         }
+    }
+    if parsed.region.is_some() && parsed.snapshot.is_none() {
+        return Err("--region 需要 --snapshot 指定截图文件".into());
     }
     let policy = match (relay_only, direct_only) {
         (true, true) => return Err("--relay-only 和 --direct-only 只能用一个".into()),
@@ -898,11 +909,13 @@ async fn connect_session(
     }
     if let Some(screen) = &report.screen {
         let _ = writeln!(out, "画面尺寸      {}×{}", screen.width(), screen.height());
-        if let Some(path) = &args.snapshot {
-            std::fs::write(path, to_bmp(screen))
-                .map_err(|e| NetError::Io(format!("写入 {} 失败：{e}", path.display())))?;
-            let _ = writeln!(out, "画面已保存    {}", path.display());
-        }
+    }
+    if let Some(path) = &args.snapshot {
+        let image = snapshot::select(report.screen.as_ref(), args.region)
+            .map_err(|why| NetError::Io(why.into()))?;
+        std::fs::write(path, to_bmp(&image))
+            .map_err(|e| NetError::Io(format!("写入 {} 失败：{e}", path.display())))?;
+        let _ = writeln!(out, "画面已保存    {}", path.display());
     }
     if !report.files.is_empty() {
         let _ = writeln!(out, "上传          {} 字节", report.file_bytes);
@@ -1470,6 +1483,15 @@ mod tests {
             vec!["connect", "127.0.0.1:1", "--seconds", "x"],
             vec!["connect", "127.0.0.1:1", "--send"],
             vec!["connect", "127.0.0.1:1", "--snapshot"],
+            vec!["connect", "127.0.0.1:1", "--region", "1,1,2,2"],
+            vec![
+                "connect",
+                "127.0.0.1:1",
+                "--region",
+                "1,1,0,1",
+                "--snapshot",
+                "test.bmp",
+            ],
             vec!["connect", "127.0.0.1:1", "--bogus"],
             vec!["bench-transport", "--packets", "0"],
             vec!["host", "--open", "--server"],

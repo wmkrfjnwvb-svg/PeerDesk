@@ -11,25 +11,36 @@ use peerdesk_platform::{
     PermissionStatus, PlatformError, ScreenCapture,
 };
 
+use crate::snapshot;
 use crate::{parse_number, usage_error, EXIT_FAILED, EXIT_OK};
 
 struct Args {
     out: Option<PathBuf>,
     display: usize,
+    region: Option<snapshot::Rect>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut parsed = Args {
         out: None,
         display: 0,
+        region: None,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--out" => parsed.out = Some(it.next().ok_or("--out 需要一个值")?.into()),
             "--display" => parsed.display = parse_number(flag, it.next())?,
+            "--region" if parsed.region.is_none() => {
+                parsed.region = Some(snapshot::parse_region(
+                    it.next().ok_or("--region 需要一个值")?,
+                )?);
+            }
             other => return Err(format!("未知选项：{other}")),
         }
+    }
+    if parsed.region.is_some() && parsed.out.is_none() {
+        return Err("--region 需要 --out 指定截图文件".into());
     }
     Ok(parsed)
 }
@@ -130,7 +141,18 @@ fn check_with(
         max_fps: 60,
     };
     match capture(opts) {
-        Ok(captured) => report(&displays(), &captured, parsed.out.as_deref(), out),
+        Ok(mut captured) => {
+            if let Some(rect) = parsed.region {
+                match snapshot::select(Some(&captured.screen), Some(rect)) {
+                    Ok(image) => captured.screen = image.into_owned(),
+                    Err(why) => {
+                        let _ = writeln!(out, "错误：{why}");
+                        return EXIT_FAILED;
+                    }
+                }
+            }
+            report(&displays(), &captured, parsed.out.as_deref(), out)
+        }
         Err(e) => {
             let _ = writeln!(out, "错误：无法采集屏幕：{e}");
             print_hints(check_permissions(), out);
@@ -154,6 +176,9 @@ mod tests {
     fn bad_arguments() {
         for bad in [
             vec!["--bogus"],
+            vec!["--region", "0,0,1,1"],
+            vec!["--out", "result.bmp", "--region"],
+            vec!["--out", "result.bmp", "--region", "0,0,0,1"],
             vec!["--out"],
             vec!["--display"],
             vec!["--display", "x"],
