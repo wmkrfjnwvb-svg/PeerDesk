@@ -77,3 +77,21 @@ fn late_feedback_cannot_travel_back_in_time() -> Result<(), peerdesk_core::Error
 fn legacy_zero_time_has_no_decoder_events() {
     assert!(run_with_reports(&scrolling(0, 1)).is_err());
 }
+
+#[test]
+fn high_fps_keeps_submitted_ids_for_a_long_rtt() -> Result<(), peerdesk_core::Error> {
+    let mut s = scrolling(2_000, 90_000);
+    s.fps = 360;
+    s.target = FrameTarget::Fixed(s.fps);
+    s.phases = vec![Phase {
+        action: Action::Scrolling,
+        frames: 720,
+    }];
+    let (out, reports) = run_with_reports(&s)?;
+    assert!(out.decode.records.len() > 360);
+    assert!(reports.sent > 50);
+    // 不把仍在反向链路上的报告视为失败。无乱序与丢包时，每份已到达的报告均有效。
+    assert_eq!((reports.rejected, reports.ignored), (0, 0), "{reports:?}");
+    assert!(reports.accepted > 50);
+    Ok(())
+}
