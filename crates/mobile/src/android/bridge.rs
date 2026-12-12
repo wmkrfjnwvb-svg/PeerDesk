@@ -277,6 +277,18 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_setView<'local>(
     }
 }
 
+/// 仅受理本次连接已协商的显示设置。
+#[no_mangle]
+pub extern "system" fn Java_ai_peerdesk_app_Native_display<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    h: jlong,
+    kind: jint,
+    value: jint,
+) -> jboolean {
+    jboolean::from(handle(h).is_some_and(|h| h.session.set_display(kind, value)))
+}
+
 /// 大鼠标的箭头尖到了界面上的 (`x`, `y`)（像素，和触点同一个坐标系）：把被控端的指针移过去。
 #[no_mangle]
 pub extern "system" fn Java_ai_peerdesk_app_Native_pointAt<'local>(
