@@ -24,7 +24,7 @@ fn devices(ui: &mut Ui, p: &Palette, elapsed: Duration) {
     for x in [-64.0, 64.0] {
         let at = center + vec2(x, 0.0);
         let screen = Rect::from_center_size(at, vec2(54.0, 36.0));
-        let outline = Stroke::new(2.0, p.accent.text);
+        let outline = Stroke::new(2.0_f32, p.accent.text);
         draw.circle_filled(at, 30.0, p.accent.soft);
         draw.rect_filled(screen, 6, p.surface);
         draw.rect_stroke(screen, 6, outline, StrokeKind::Inside);
