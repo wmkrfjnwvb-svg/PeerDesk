@@ -44,7 +44,7 @@ use super::open_state::OpenState;
 use super::session::{
     start_host_with, start_view_for, start_watch, HostConfig, HostEvent, HostHandle, Repaint,
 };
-use super::settings::ServerSettings;
+use super::settings::{HostFrameRate, ServerSettings};
 use super::state::{HostPhase, Status};
 use super::stats::short_fingerprint;
 use super::theme::{
@@ -221,6 +221,7 @@ struct App {
     editor: Editor,
     port: String,
     server: ServerSettings,
+    frame_rate: HostFrameRate,
     device_code: Option<u32>,
     /// 这次开启被控时在服务器上登记失败了（连不上服务器）：不再显示“正在获取设备码”，原因在状态栏。
     register_failed: bool,
@@ -1656,6 +1657,7 @@ impl App {
             focus_addr,
             focus_password: false,
             server: ServerSettings::load(&data_dir),
+            frame_rate: HostFrameRate::load(&data_dir),
             device_code: std::env::var(CODE_DEMO_ENV)
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
@@ -1795,6 +1797,7 @@ impl App {
         self.host = Some(start_host_with(
             config,
             access.auth(),
+            self.frame_rate,
             Arc::clone(&self.repaint),
         ));
         self.phase = HostPhase::Starting;
@@ -3113,11 +3116,47 @@ impl App {
         ui.add_space(space::S12);
     }
 
-    /// 设置·这台电脑：允许远程终端、远程重启和关机。
+    /// 桌面程序当被控端时使用。无人值守服务有单独的身份和配置目录。
+    fn frame_rate_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        panel(ui, p, |ui| {
+            if self.service.as_ref().is_some_and(|st| st.running) {
+                section_title(ui, s.host_frame_rate, |_| {});
+                let _ = muted(ui, p, s.host_frame_rate_service);
+                return;
+            }
+            let mut chosen = self.frame_rate;
+            section_title(ui, s.host_frame_rate, |ui| {
+                egui::ComboBox::from_id_salt("host-frame-rate")
+                    .selected_text(chosen.label(s))
+                    .show_ui(ui, |ui| {
+                        for rate in HostFrameRate::ALL {
+                            ui.selectable_value(&mut chosen, rate, rate.label(s));
+                        }
+                    });
+            });
+            let _ = muted(ui, p, s.host_frame_rate_hint);
+            if chosen != self.frame_rate {
+                if let Err(e) = chosen.save(&self.data_dir) {
+                    self.status = Status::error(e.to_string());
+                    return;
+                }
+                if let Some(host) = &self.host {
+                    host.set_frame_rate(chosen);
+                }
+                self.frame_rate = chosen;
+                self.status = Status::info(s.saved);
+            }
+        });
+    }
+
+    /// 设置·这台电脑：被控权限、发送帧率、远程终端、远程重启和关机。
     fn settings_this_pc(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         self.refresh_permissions(ui.ctx());
         self.access_settings(ui, p);
+        ui.add_space(space::S12);
+        self.frame_rate_settings(ui, p);
         ui.add_space(space::S12);
         panel(ui, p, |ui| {
             section_title(ui, s.perm_check_title, |_| {});

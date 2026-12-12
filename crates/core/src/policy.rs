@@ -45,6 +45,13 @@ impl ContentPolicy {
         rate_stale_after_us: 2_000_000,
     };
 
+    /// 手动指定目标：保持办公的码率、画质和降档条件。高刷逐级回退，
+    /// 60、30 帧也有相邻的保护档；恢复时调节器仍以用户指定的目标为上限。
+    pub const FIXED_TARGET: Self = Self {
+        fps_steps: &[360, 240, 144, 120, 90, 60, 48, 30, 24, 20, 15, 10, 8, 5],
+        ..Self::OFFICE
+    };
+
     /// 帧率下限（档位的最后一档）。
     #[must_use]
     pub fn min_fps(&self) -> u32 {
