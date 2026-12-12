@@ -6,6 +6,7 @@
 //! - `trace.txt`：事件（降码率、状态切换、探测、冻结……），每行带仿真时刻；
 //! - `features.csv`：每份反馈一行（码率、排队、送达速率、状态，以及仿真知道的真实容量和真实排队）；
 //! - `frames.csv`：逐帧微秒时刻、线上字节、解码就绪和实际显示。未观察到的时刻留空。
+//! - `packets.csv`：每次媒体分片的发送和首次到达。未观测到达不能直接推断丢失。
 //! - `phases.txt`：每个阶段的开始时刻、操作、冻结次数、最长等待。
 //!
 //! 只读，不改会话：和批量运行器跑同一个世界，结果逐字节相同（指纹一样）。
@@ -58,6 +59,7 @@ fn run(world: &Path, out: &Path) -> Result<(), String> {
     write(&out.join("features.csv"), &csv)?;
     let timeline = o.timeline.as_ref().ok_or("未打开帧跟踪")?;
     write(&out.join("frames.csv"), &frame_csv(timeline))?;
+    write(&out.join("packets.csv"), &packet_csv(timeline))?;
     let interval_us = 1_000_000 / u64::from(w.scenario.fps.max(1));
     let mut start_us = 0u64;
     let mut phases = String::from("开始ms\t操作\t冻结\t最长等待ms\t千比特每秒\n");
@@ -84,6 +86,26 @@ fn run(world: &Path, out: &Path) -> Result<(), String> {
 
 fn instant(at: Option<peerdesk_core::Time>) -> String {
     at.map(|v| v.micros().to_string()).unwrap_or_default()
+}
+
+fn packet_csv(timeline: &peerdesk_e2e::frame_timeline::Timeline) -> String {
+    let mut out = String::from("seq,frame,fragment,retry,parity,sent_us,received_us,bytes\n");
+    for packet in timeline.packets() {
+        let id = packet.identity;
+        let fields = [
+            id.seq.to_string(),
+            id.frame.to_string(),
+            packet.fragment.to_string(),
+            id.retransmit.to_string(),
+            id.parity.to_string(),
+            packet.sent.micros().to_string(),
+            instant(packet.received),
+            packet.bytes.to_string(),
+        ];
+        out.push_str(&fields.join(","));
+        out.push('\n');
+    }
+    out
 }
 
 fn frame_csv(timeline: &peerdesk_e2e::frame_timeline::Timeline) -> String {
@@ -144,6 +166,11 @@ mod tests {
         s.trace = true;
         let o = peerdesk_e2e::run(&s)?;
         let csv = frame_csv(o.timeline.as_ref().ok_or("没有时刻")?);
+        let packets = packet_csv(o.timeline.as_ref().ok_or("没有发送")?);
+        let data = packets.lines().skip(1);
+        assert!(data.clone().count() >= usize::try_from(o.frames)?);
+        assert!(data.clone().all(|r| r.split(',').count() == 8));
+        assert!(data.clone().any(|r| r.split(',').nth(5) == Some("0")));
         let mut lines = csv.lines();
         let fields = lines.next().ok_or("空表")?.split(',').count();
         assert_eq!(fields, 20);
