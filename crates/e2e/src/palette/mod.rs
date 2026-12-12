@@ -1,5 +1,6 @@
 //! 只在命名的首图实验使用。外层容器由仿真两端同时安装，绝不直接发送给普通 H.264 对端。
 //! 首幅颜色层只改显示副本，不写入 H.264 参考帧。下一次编码须从真实已发送的背景引用。
+mod indices;
 mod map;
 
 use map::Layer;
@@ -12,7 +13,7 @@ use peerdesk_core::{
 use peerdesk_media::{H264Decoder, H264Encoder};
 
 const INVALID: Error = Error::Inconsistent("首图颜色层封装不完整");
-const SIGNATURE: &[u8] = b"PDPA\x01";
+const SIGNATURE: &[u8] = b"PDPA\x02";
 
 pub(super) fn codecs(inner: H264Encoder) -> Result<super::Codecs, Error> {
     let encoder = Encoder {
@@ -170,10 +171,10 @@ mod tests {
     #[test]
     fn invalid_wrapper_is_never_interpreted_as_a_decodable_background() {
         for bad in [
-            &b"PDPA\x01"[..],
-            b"PDPA\x01\0\0\0\0x",
-            b"PDPA\x01\0\0\0\x01x",
-            b"PDPA\x01\xff\xff\xff\xff",
+            &b"PDPA\x02"[..],
+            b"PDPA\x02\0\0\0\0x",
+            b"PDPA\x02\0\0\0\x01x",
+            b"PDPA\x02\xff\xff\xff\xff",
         ] {
             assert!(separate(bad).is_err());
         }

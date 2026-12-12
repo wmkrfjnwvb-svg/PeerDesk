@@ -1,8 +1,7 @@
 //! 仅供仿真。精确颜色索引，0 表示使用 H.264 的解码结果。
+use super::indices;
 use std::collections::BTreeMap;
-use std::io::Write;
 
-use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
 use peerdesk_core::{screen::Screen, Error};
 
 const MAX_COLORS: usize = 8;
@@ -13,6 +12,7 @@ const INVALID: Error = Error::Inconsistent("首图颜色层不完整或超限");
 pub(super) struct Layer {
     colors: Vec<u32>,
     indices: Vec<u8>,
+    size: (usize, usize),
 }
 
 fn palette(pixels: &[u32]) -> Vec<u32> {
@@ -71,6 +71,7 @@ impl Layer {
             Self {
                 colors: colors.to_vec(),
                 indices,
+                size: (usize::from(source.width()), usize::from(source.height())),
             },
         )))
     }
@@ -80,9 +81,9 @@ impl Layer {
         for color in &self.colors {
             bytes.extend_from_slice(&color.to_be_bytes());
         }
-        let mut encoder = ZlibEncoder::new(bytes, Compression::default());
-        encoder.write_all(&self.indices).map_err(|_| INVALID)?;
-        encoder.finish().map_err(|_| INVALID)
+        let data = indices::compress(&self.indices, self.size.0, self.size.1).ok_or(INVALID)?;
+        bytes.extend_from_slice(&data);
+        Ok(bytes)
     }
 
     pub(super) fn restore(bytes: &[u8], decoded: &Screen) -> Result<Screen, Error> {
@@ -101,18 +102,12 @@ impl Layer {
             .chunks_exact(4)
             .map(|a| Ok(u32::from_be_bytes(a.try_into().map_err(|_| INVALID)?)))
             .collect::<Result<_, Error>>()?;
-        // 多留一个字节检测超长输出，压缩数据不能控制分配量。
-        let mut indices = vec![0; pixels.len() + 1];
-        let mut decoder = Decompress::new(true);
-        let status = decoder
-            .decompress(compressed, &mut indices, FlushDecompress::Finish)
-            .map_err(|_| INVALID)?;
-        if status != Status::StreamEnd
-            || decoder.total_in() != compressed.len() as u64
-            || decoder.total_out() != pixels.len() as u64
-        {
-            return Err(INVALID);
-        }
+        let indices = indices::decompress(
+            compressed,
+            usize::from(decoded.width()),
+            usize::from(decoded.height()),
+        )
+        .ok_or(INVALID)?;
         let mut image = pixels.to_vec();
         for (pixel, code) in image.iter_mut().zip(indices) {
             if let Some(n) = code.checked_sub(1) {
@@ -155,6 +150,7 @@ mod tests {
         let mut layer = Layer {
             colors: vec![0],
             indices: vec![1; 256],
+            size: (16, 16),
         };
         let mut encoded = layer.compress()?;
         for end in 0..encoded.len() {

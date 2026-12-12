@@ -3470,7 +3470,6 @@ dependencies = [
 name = "peerdesk-e2e"
 version = "0.1.0"
 dependencies = [
- "flate2",
  "log",
  "peerdesk-core",
  "peerdesk-media",
