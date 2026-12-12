@@ -348,6 +348,8 @@ impl Outbox {
 pub struct SentIdentity {
     pub identity: Identity,
     pub first_submit: Option<Time>,
+    #[cfg(feature = "receiver-drain")]
+    assembled: bool,
 }
 #[derive(Debug)]
 pub struct IdentityRing {
@@ -384,6 +386,8 @@ impl IdentityRing {
         self.frames.push_back(SentIdentity {
             identity,
             first_submit: None,
+            #[cfg(feature = "receiver-drain")]
+            assembled: false,
         });
         while self.frames.len() > self.limit {
             self.frames.pop_front();
@@ -402,14 +406,27 @@ impl IdentityRing {
     pub fn cancel(&mut self, frame: u32) {
         self.frames.retain(|x| x.identity.frame != frame);
     }
+    /// 组帧确认只能来自发送端在途表本次实际结算的 delivered 位。
+    #[cfg(feature = "receiver-drain")]
+    pub(crate) fn assembled(&mut self, id: u32) {
+        if let Some(frame) = self
+            .frames
+            .iter_mut()
+            .rev()
+            .find(|f| f.identity.frame == id)
+        {
+            frame.assembled = frame.first_submit.is_some();
+        }
+    }
+
     /// 只认已提交的连续参考链，不把未提交、撤销、跨格式或新关键帧当作排队工作。
     #[cfg(feature = "receiver-drain")]
-    pub(crate) fn submitted_successors(&self, id: Identity) -> u32 {
+    pub(crate) fn successors(&self, id: Identity) -> (u32, u32) {
         let mut frames = self.frames.iter();
         if !frames.any(|x| x.identity == id && x.first_submit.is_some()) {
-            return 0;
+            return (0, 0);
         }
-        let mut count = 0;
+        let (mut count, mut confirmed) = (0, 0);
         let mut reference = id.frame;
         for frame in frames {
             let next = frame.identity;
@@ -421,9 +438,12 @@ impl IdentityRing {
                 break;
             }
             reference = next.frame;
+            if frame.assembled && confirmed == count {
+                confirmed += 1;
+            }
             count += 1;
         }
-        count
+        (count, confirmed)
     }
 
     pub fn known_submitted(&self, identity: Identity) -> Option<SentIdentity> {

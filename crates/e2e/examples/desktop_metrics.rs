@@ -118,6 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let peer_trace = report.is_some() && paths.next_if(|v| v == "--decoder-events").is_some();
     let arm = paths
         .peek()
         .and_then(|v| v.to_str())
@@ -145,7 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut desktop = None;
     for path in paths {
         let mut world = World::load(Path::new(&path))?;
-        if events {
+        if events || peer_trace {
             world.scenario.trace = true;
         }
         if world.scenario.codec != CodecKind::H264 {
@@ -183,6 +184,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => world.run()?,
             },
         };
+        if peer_trace {
+            for event in outcome.trace.iter().filter(|s| {
+                s.contains("解码积压") || s.contains("解码核对") || s.contains("解码反馈过期")
+            }) {
+                writeln!(io::stderr().lock(), "{} {}", world.hash, event)?;
+            }
+        }
         if events {
             for event in outcome
                 .trace

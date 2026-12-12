@@ -310,19 +310,25 @@ fn queued_work_requires_an_unbroken_submitted_chain() {
         id.reference = frame - 1;
         id
     };
-    assert_eq!(ring.submitted_successors(delta(10)), 0);
+    assert_eq!(ring.successors(delta(10)).0, 0);
     for i in 10..=13 {
         ring.register(delta(i));
         if i != 12 {
             ring.submitted(i, Time(u64::from(i)));
         }
     }
-    assert_eq!(ring.submitted_successors(delta(10)), 1);
+    assert_eq!(ring.successors(delta(10)).0, 1);
     ring.submitted(12, Time(15));
-    assert_eq!(ring.submitted_successors(delta(10)), 3);
+    assert_eq!(ring.successors(delta(10)).0, 3);
     ring.register(identity(14));
     ring.submitted(14, Time(17));
-    assert_eq!(ring.submitted_successors(delta(10)), 3);
+    assert_eq!(ring.successors(delta(10)).0, 3);
+    ring.assembled(12);
+    assert_eq!(ring.successors(delta(10)), (3, 0));
+    ring.assembled(11);
+    assert_eq!(ring.successors(delta(10)), (3, 2));
+    ring.assembled(13);
+    assert_eq!(ring.successors(delta(10)), (3, 3));
     ring.cancel(11);
-    assert_eq!(ring.submitted_successors(delta(10)), 0);
+    assert_eq!(ring.successors(delta(10)).0, 0);
 }

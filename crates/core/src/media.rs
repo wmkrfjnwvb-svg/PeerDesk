@@ -1484,6 +1484,8 @@ impl MediaSender {
         if frame_id == 1 {
             self.startup = Start::Off;
         }
+        #[cfg(feature = "receiver-drain")]
+        self.event(format!("解码核对：判丢帧 {frame_id}"));
         if let Some(ring) = &mut self.stage_identities {
             ring.cancel(frame_id);
         }
@@ -2305,6 +2307,12 @@ impl MediaSender {
             let delivered = age < 32 && feedback.delivered >> age & 1 == 1;
             if !delivered {
                 self.lost(id);
+            }
+            #[cfg(feature = "receiver-drain")]
+            if delivered {
+                if let Some(ring) = &mut self.stage_identities {
+                    ring.assembled(id);
+                }
             }
             // 关键帧送到了：从发出到确认用了多久，是这条链路真实速度的直接测量（见 crate::scale）
             if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == id) {

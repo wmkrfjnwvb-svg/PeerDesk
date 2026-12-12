@@ -203,12 +203,21 @@ impl FpsGovernor {
         // 以本机提交时间为原点。未知后继与断链不延长现有等待。
         #[cfg(feature = "receiver-drain")]
         if let (false, Some(history), Some(c)) = (was_limited, sent, &mut self.receiver.cadence) {
-            let later = history.submitted_successors(record.identity());
+            let (submitted_frames, confirmed) = history.successors(record.identity());
+            let later = if cfg!(feature = "receiver-confirmed") {
+                confirmed
+            } else {
+                submitted_frames
+            };
             if later > 0 {
                 let after_queue = submitted.plus(u64::from(sample.queue));
                 let until = after_queue.plus(u64::from(later) * u64::from(c.interval));
                 c.next = c.next.max(until.min(sample.expires));
             }
+            return Some(format!(
+                "解码积压：帧 {}，后继提交 {submitted_frames}，已组帧 {confirmed}，排队 {} µs，节拍 {} µs，下次 {} µs",
+                record.identity().frame, sample.queue, c.interval, c.next.micros()
+            ));
         }
         match (was_limited, self.receiver.cadence) {
             (false, Some(c)) => Some(format!(
