@@ -24,3 +24,9 @@
 "Disconnect" = "断开";
 "Disconnect?" = "断开远程连接？";
 "Cancel" = "取消";
+
+"Recent devices" = "最近连接";
+"Show all" = "查看全部";
+"Show less" = "收起";
+"More actions" = "更多操作";
+"Remove from recent devices" = "从最近连接中移除";

@@ -49,4 +49,36 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(pieces.joined(), text)
         XCTAssertEqual("".inputPackets, [])
     }
+
+    func testRecentDevicesAreScopedAndExcludePasswords() throws {
+        var form = ConnectionForm()
+        form.code = "123456789"
+        form.password = "never-persist"
+        let one = RecentDevice(form: form, name: " Work\nMac ", os: "Mac")
+        XCTAssertEqual(one.formattedCode, "123 456 789")
+        XCTAssertEqual(one.os, "macOS")
+        XCTAssertEqual(one.name, "WorkMac")
+        var history = DeviceHistory()
+        history.record(one)
+        form.server = "local:4433"
+        let two = RecentDevice(form: form, name: "PC", os: "Windows")
+        history.record(two)
+        history.record(one)
+        XCTAssertEqual(history.devices, [one, two])
+        let data = try XCTUnwrap(history.data)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("never-persist"))
+        XCTAssertEqual(DeviceHistory(data: data).devices, history.devices)
+        history.remove(two)
+        XCTAssertEqual(history.devices, [one])
+        form.code = "987"
+        history.record(RecentDevice(form: form, name: nil, os: nil))
+        XCTAssertEqual(history.devices, [one])
+        for n in 100000000...100000015 {
+            form.code = String(n)
+            history.record(RecentDevice(form: form, name: nil, os: nil))
+        }
+        XCTAssertEqual(history.devices.count, 8)
+        XCTAssertEqual(history.devices.last?.code, "100000008")
+        XCTAssertTrue(DeviceHistory(data: Data("bad".utf8)).devices.isEmpty)
+    }
 }

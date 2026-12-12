@@ -53,6 +53,7 @@ private struct ConnectScreen: View {
     @ObservedObject var session: Session
     @State private var reveal = false
     @State private var serverOpen = false
+    @State private var expanded = false
     @FocusState private var field: Field?
     private enum Field { case password, code, server }
 
@@ -65,6 +66,7 @@ private struct ConnectScreen: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 credentials
+                if !session.history.devices.isEmpty { recent }
                 options
                 Text("Leaving PeerDesk ends the session.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -122,6 +124,65 @@ private struct ConnectScreen: View {
             .accessibilityIdentifier("connect")
         }
         .card()
+    }
+
+    private var recent: some View {
+        let devices = session.history.devices
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Recent devices").font(.headline)
+                Spacer()
+                if devices.count > 3 {
+                    Button { expanded.toggle() } label: {
+                        if expanded { Text("Show less") } else { Text("Show all") }
+                    }
+                }
+            }
+            VStack(spacing: 8) {
+                ForEach(devices.prefix(expanded ? devices.count : 3)) { device in
+                    if device.id != devices.first?.id { Divider().padding(.leading, 52) }
+                    HStack(spacing: 4) {
+                        Button {
+                            session.select(device)
+                            serverOpen = false
+                            field = .password
+                        } label: {
+                            deviceLabel(device)
+                        }
+                        .buttonStyle(.plain)
+                        Menu {
+                            Button("Remove from recent devices", role: .destructive) { session.remove(device) }
+                        } label: {
+                            Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("More actions")
+                    }
+                }
+            }
+            .card()
+        }
+    }
+
+    private func deviceLabel(_ device: RecentDevice) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "desktopcomputer").foregroundStyle(.tint)
+                .frame(width: 40, height: 40)
+                .background(.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: device.name.isEmpty ? device.formattedCode : device.name)
+                    .font(.subheadline.bold()).lineLimit(1).truncationMode(.middle)
+                let details = [device.name.isEmpty ? "" : device.formattedCode, device.os]
+                    .filter { !$0.isEmpty }.joined(separator: "  ·  ")
+                if !details.isEmpty { Text(verbatim: details).font(.caption).foregroundStyle(.secondary) }
+                if !device.server.isEmpty {
+                    Text(verbatim: device.server).lineLimit(1).truncationMode(.middle)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 48)
+        .contentShape(Rectangle())
     }
 
     private var options: some View {

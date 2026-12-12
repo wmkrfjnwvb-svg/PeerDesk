@@ -95,3 +95,48 @@ struct DesktopGeometry {
         rect.origin.y = edge(rect.minY, rect.height, canvas.height)
     }
 }
+
+struct RecentDevice: Codable, Equatable, Identifiable {
+    let server: String
+    let code: String
+    let name: String
+    let os: String
+
+    struct ID: Hashable {
+        let server, code: String
+    }
+    var id: ID { ID(server: server, code: code) }
+    var formattedCode: String {
+        [code.prefix(3), code.dropFirst(3).prefix(3), code.suffix(3)].joined(separator: " ")
+    }
+
+    init(form: ConnectionForm, name: String?, os: String?) {
+        server = form.endpoint
+        code = form.code
+        let cleaned = (name ?? "").components(separatedBy: .controlCharacters).joined()
+        self.name = String(cleaned.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
+        self.os = os == "Mac" ? "macOS" : (os == "Windows" || os == "Linux" ? os ?? "" : "")
+    }
+}
+
+struct DeviceHistory {
+    private(set) var devices: [RecentDevice] = []
+
+    init(data: Data? = nil) {
+        guard let data, let saved = try? JSONDecoder().decode([RecentDevice].self, from: data) else { return }
+        for item in saved.prefix(8).reversed() { record(item) }
+    }
+
+    var data: Data? { try? JSONEncoder().encode(devices) }
+
+    mutating func record(_ device: RecentDevice) {
+        guard device.code.count == 9, device.code.allSatisfy({ $0.isASCII && $0.isNumber }) else { return }
+        remove(device)
+        devices.insert(device, at: 0)
+        if devices.count > 8 { devices.removeLast() }
+    }
+
+    mutating func remove(_ device: RecentDevice) {
+        devices.removeAll { $0.id == device.id }
+    }
+}

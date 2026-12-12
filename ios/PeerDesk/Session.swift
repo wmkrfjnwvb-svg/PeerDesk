@@ -4,6 +4,7 @@ import UIKit
 private struct SessionEvent: Decodable {
     let type: String
     let name: String?
+    let os: String?
     let text: String?
     let route: String?
     let rtt_ms: Int?
@@ -26,6 +27,7 @@ final class Session: ObservableObject {
     @Published private(set) var notice = ""
     @Published private(set) var connected = false
     @Published var typing = false
+    @Published private(set) var history = DeviceHistory(data: UserDefaults.standard.data(forKey: "recent"))
     private var handle: OpaquePointer?
     private var timer: Timer?
     private var route = ""
@@ -34,6 +36,37 @@ final class Session: ObservableObject {
     init() {
         form.server = UserDefaults.standard.string(forKey: "server") ?? ""
         form.code = UserDefaults.standard.string(forKey: "code") ?? ""
+    }
+
+    func select(_ device: RecentDevice) {
+        guard handle == nil else { return }
+        form.server = device.server
+        form.code = device.code
+        notice = ""
+    }
+
+    func remove(_ device: RecentDevice) {
+        guard handle == nil else { return }
+        history.remove(device)
+        let defaults = UserDefaults.standard
+        defaults.set(history.data, forKey: "recent")
+        if form.code == device.code && form.endpoint == device.server { form.code = "" }
+        if defaults.string(forKey: "code") == device.code && defaults.string(forKey: "server") == device.server {
+            defaults.removeObject(forKey: "code")
+            defaults.removeObject(forKey: "server")
+        }
+    }
+
+    private func authenticated(_ event: SessionEvent) {
+        connected = true
+        metrics = route
+        let target = RecentDevice(form: form, name: event.name, os: event.os)
+        name = target.name.isEmpty ? target.formattedCode : target.name
+        history.record(target)
+        let defaults = UserDefaults.standard
+        defaults.set(history.data, forKey: "recent")
+        defaults.set(target.server, forKey: "server")
+        defaults.set(target.code, forKey: "code")
     }
 
     func start() {
@@ -52,8 +85,6 @@ final class Session: ObservableObject {
             return
         }
         handle = h
-        UserDefaults.standard.set(form.endpoint, forKey: "server")
-        UserDefaults.standard.set(form.code, forKey: "code")
         notice = ""
         route = ""
         name = "PeerDesk"
@@ -89,12 +120,10 @@ final class Session: ObservableObject {
             guard let handle, let event = read(pd_poll(handle), as: SessionEvent.self) else { return }
             switch event.type {
             case "connected":
-                connected = true
                 route = event.route ?? ""
-                metrics = route
                 notice = ""
             case "peer":
-                if let label = event.name, !label.isEmpty { name = label }
+                authenticated(event)
             case "quality":
                 if connected { metrics = "\(route)  ·  \(event.rtt_ms ?? 0) ms  ·  \(event.fps ?? 0) fps" }
             case "reconnecting":
