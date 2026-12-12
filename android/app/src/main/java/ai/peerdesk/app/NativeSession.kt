@@ -19,6 +19,7 @@ class NativeSession(private val handle: Long) {
 
     fun display(kind: Int, value: Int): Boolean = use(false) { Native.display(it, kind, value) }
     fun viewOnly(enabled: Boolean): Boolean = use(false) { Native.viewOnly(it, enabled) }
+    fun selectMonitor(generation: Long, index: Int): Boolean = use(false) { Native.selectMonitor(it, generation, index) }
     fun nextEvent(timeoutMs: Int): String? = use(null) { Native.nextEvent(it, timeoutMs) }
     fun touch(id: Int, phase: Int, x: Float, y: Float, tMs: Long): String? =
         use(null) { Native.touch(it, id, phase, x, y, tMs) }
