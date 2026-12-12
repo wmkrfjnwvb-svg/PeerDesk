@@ -465,4 +465,106 @@ mod tests {
             ));
         }
     }
+
+    fn label_position(frame: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        frame
+            .shapes
+            .iter()
+            .find_map(|entry| {
+                let egui::Shape::Text(t) = &entry.shape else {
+                    return None;
+                };
+                (t.galley.text() == label).then(|| t.visual_bounding_rect().center())
+            })
+            .unwrap_or_else(|| panic!("未画出 {label}"))
+    }
+
+    #[test]
+    fn unnamed_device_menu_acts_on_the_card_without_connecting_or_copying_twice() {
+        use super::super::device_tests::click as pointer_click;
+        use crate::gui::{book::Device, presence::Presence};
+        let p = Palette::LIGHT;
+        for (s, os, glyph, tile, copy) in [
+            (&ZH, PeerOs::Mac, icon::APPLE_LOGO, p.hover, true),
+            (&EN, PeerOs::Linux, icon::LINUX_LOGO, p.relay.soft, false),
+            (&ZH, PeerOs::Unknown, icon::DESKTOP_TOWER, p.track, false),
+            (
+                &EN,
+                PeerOs::Windows,
+                icon::WINDOWS_LOGO,
+                p.accent.soft,
+                true,
+            ),
+        ] {
+            let device = Device {
+                id: Id::parse("c").unwrap(),
+                addr: "123456789".into(),
+                os,
+                name: String::new(),
+                alias: String::new(),
+                pin: String::new(),
+                favorite: false,
+                group: None,
+                last_used: 100,
+                modified: 100,
+                fingerprint: String::new(),
+                last_seen: 0,
+            };
+            let row = history::row(&device, &Presence::Online, 700, s);
+            assert!(row.address.is_empty());
+            let ctx = egui::Context::default();
+            let _ = theme::install(&ctx);
+            let mut acts = Vec::new();
+            let mut draw = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360., 360.))),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        grid(
+                            ui,
+                            &p,
+                            s,
+                            std::slice::from_ref(&row),
+                            HEIGHT,
+                            |_| OpenState::default(),
+                            &mut acts,
+                        );
+                    });
+                })
+            };
+            let card = draw(vec![]);
+            // 标题已是设备码，次行应只有上次连接时间，不应留下分隔符。
+            let title = label_position(&card, &row.title);
+            assert!(label_position(&card, &row.last).y > title.y);
+            let logo = label_position(&card, glyph);
+            assert!(card.shapes.iter().any(|item| matches!(&item.shape,
+                egui::Shape::Rect(r) if r.fill == tile && r.rect.contains(logo)
+                    && r.rect.size() == egui::Vec2::splat(size::CONTROL_SMALL)
+            )));
+            let click_label = |out, text: &str| {
+                pointer_click(label_position(out, text), egui::PointerButton::Primary)
+            };
+            draw(click_label(&card, icon::DOTS_THREE));
+            // 弹出层先测量，在定位后的帧点击实际菜单文字。
+            draw(vec![]);
+            let menu = draw(vec![]);
+            assert!(egui::Popup::is_any_open(&ctx));
+            let action = if copy {
+                format!("{}  {}", icon::COPY, s.copy_address)
+            } else {
+                format!("{}  {}", icon::X, s.recent_remove_tip)
+            };
+            draw(click_label(&menu, &action));
+            draw(vec![]);
+            assert!(!egui::Popup::is_any_open(&ctx));
+            if copy {
+                assert!(matches!(acts.as_slice(), [Act::Copy(id)] if *id == row.id));
+            } else {
+                assert!(matches!(acts.as_slice(), [Act::RemoveHistory(id)] if *id == row.id));
+            }
+        }
+    }
 }
