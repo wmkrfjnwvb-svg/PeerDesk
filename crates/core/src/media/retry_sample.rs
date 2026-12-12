@@ -47,7 +47,11 @@ impl MediaSender {
 
     pub(super) fn retry_interval(&self, now: Time, fragment: (u32, u16)) -> u64 {
         let base = self.resend_after_us();
-        if !self.resent.contains_key(&fragment)
+        // 仅 H.264 正在补的关键帧在接收端享有更长的无进展时限。
+        // 普通增量帧可能在这次额外等待结束前作废，仍按原时钟恢复。
+        if self.codec != crate::video::Codec::H264
+            || self.key_sent.is_none_or(|(id, _)| id != fragment.0)
+            || !self.resent.contains_key(&fragment)
             || self
                 .last_obs
                 .is_some_and(|o| o.feedback.recv_bytes_per_s != 0)
