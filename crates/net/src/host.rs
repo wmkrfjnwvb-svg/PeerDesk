@@ -85,6 +85,16 @@ pub trait ScreenSource: Send {
     fn on_new_frame(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
 }
 
+/// 手选高刷时，先截到整微秒再叠加定时器的毫秒唤醒偏差，会让某些拍过早。
+/// 保留纳秒并向上取整，避免采集定时器跑得比配置目标快。旧策略维持原周期。
+fn capture_period(fps: u32, policy: &ContentPolicy) -> Duration {
+    if fps > 60 && policy.has_fixed_target() {
+        Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(fps)))
+    } else {
+        Duration::from_micros(1_000_000 / u64::from(fps))
+    }
+}
+
 /// 等下一个节拍，或者来源说有新画面了，先到先算。两者都不会丢：节拍错过了按 `Skip` 补一次，
 /// `Notify::notify_one` 在没人等时留一张票，下次一等就到。
 async fn tick_or_wake(ticker: &mut tokio::time::Interval, wake: &tokio::sync::Notify) {
@@ -719,8 +729,7 @@ impl Accepted {
         // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
         let mut frame_log = crate::framelog::FrameLog::from_env();
 
-        let mut ticker =
-            tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(opts.fps)));
+        let mut ticker = tokio::time::interval(capture_period(opts.fps, &opts.policy));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // 画面一变就取、就编，不等节拍（节拍平均多等半个间隔，60 Hz 时约 8 ms、最多 16.7 ms：
         // 2026-11-29 Windows 被控实测，“注入→画面变了”里就含着这一段）。节拍还在：补清晰、检查超时照旧按它走。
@@ -1601,6 +1610,37 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
 mod tests {
     use super::*;
     use peerdesk_core::Error;
+
+    #[test]
+    fn high_refresh_periods_survive_millisecond_wake_rounding() {
+        use peerdesk_core::governor::FpsGovernor;
+
+        let policy = ContentPolicy::FIXED_TARGET;
+        for fps in [144, 240, 360] {
+            let period = capture_period(fps, &policy);
+            let mut g = FpsGovernor::with_policy(fps, &policy);
+            // 用实际配置的周期推进十秒，每次向上取到整数毫秒才唤醒。
+            for i in 0..u64::from(10 * fps) {
+                let ns = i * u64::from(period.subsec_nanos());
+                let now = Time(ns.div_ceil(1_000_000) * 1000);
+                assert!(g.due(now), "{fps} fps, 第 {i} 拍, {period:?}, {now:?}");
+                g.on_start(now);
+                g.on_frame(now.plus(100), 100, false, 1, 100, None);
+                assert!(!g.due(now.plus(100)), "同一拍的采集通知不能重复触发");
+            }
+        }
+    }
+
+    #[test]
+    fn default_capture_period_stays_in_microseconds() {
+        for fps in [30, 60, 144, 240, 360] {
+            let before = Duration::from_micros(1_000_000 / u64::from(fps));
+            assert_eq!(capture_period(fps, &ContentPolicy::OFFICE), before);
+            if fps <= 60 {
+                assert_eq!(capture_period(fps, &ContentPolicy::FIXED_TARGET), before);
+            }
+        }
+    }
 
     #[test]
     fn clear_start_requires_local_opt_in_and_current_session_caps() {
