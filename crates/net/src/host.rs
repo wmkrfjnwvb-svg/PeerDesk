@@ -151,6 +151,8 @@ pub struct HostOptions {
     pub max_bps: u64,
     /// 帧率。
     pub fps: u32,
+    /// 可选择的显示器。非空时调用者必须按 Accepted::monitor 打开同一快照中的采集和输入。
+    pub monitors: Vec<crate::monitors::Monitor>,
     /// 收到的文件放在哪个目录。
     pub recv_root: PathBuf,
     /// 本机剪贴板；`None` 表示不同步剪贴板。
@@ -182,6 +184,7 @@ impl HostOptions {
             start_bps: DEFAULT_START_BPS,
             max_bps: DEFAULT_MAX_BPS,
             fps,
+            monitors: Vec::new(),
             recv_root,
             clipboard: None,
             audio: None,
@@ -309,6 +312,7 @@ pub struct Accepted {
     suite: Suite,
     caps: Caps,
     purpose: Purpose,
+    monitor: usize,
     tracer: Tracer,
     trace: TraceId,
 }
@@ -332,6 +336,12 @@ pub enum Admission<T> {
 }
 
 impl Accepted {
+    /// 认证后选中的显示器序号，旧端和单屏为 0。
+    #[must_use]
+    pub const fn monitor(&self) -> usize {
+        self.monitor
+    }
+
     /// 控制端这次要什么。
     #[must_use]
     pub const fn purpose(&self) -> Purpose {
@@ -380,6 +390,11 @@ where
         config.auth = Auth::Open;
     }
     let needs_password = !matches!(config.auth, Auth::Open);
+    config.caps = if (2..=crate::monitors::MAX_MONITORS).contains(&opts.monitors.len()) {
+        config.caps.with(Caps::MONITORS)
+    } else {
+        Caps(config.caps.0 & !Caps::MONITORS.0)
+    };
     let mut session = Session::host(config, trace);
     session.set_name(&opts.name);
 
@@ -469,6 +484,16 @@ where
             .unwrap_or_else(PoisonError::into_inner)
             .success();
     }
+    let monitor = if purpose.picture() && caps.has(Caps::MONITORS) {
+        tokio::time::timeout(
+            HELLO_TIMEOUT,
+            crate::monitors::offer(&mut ctrl_send, &mut ctrl_recv, &opts.monitors),
+        )
+        .await
+        .map_err(|_| NetError::Timeout("等待选择显示器"))??
+    } else {
+        0
+    };
     let ctrl_rx = control_reader(ctrl_recv);
     // 到这里一定读到过 Hello（否则握不成手），`open` 一定调用过
     let ready = opened.ok_or(NetError::Protocol("握手完成了但没有读到 Hello"))?;
@@ -482,6 +507,7 @@ where
             suite,
             caps,
             purpose,
+            monitor,
             tracer,
             trace,
         }),
@@ -499,6 +525,11 @@ pub async fn serve(
     source: Box<dyn ScreenSource>,
     sink: Box<dyn InputSink>,
 ) -> Result<HostReport, NetError> {
+    if !opts.monitors.is_empty() {
+        return Err(NetError::Protocol(
+            "预先打开的画面来源不能协商选屏，请使用 admit",
+        ));
+    }
     match admit(link, opts, |_| std::future::ready(Ok::<(), String>(()))).await? {
         Admission::Accepted(accepted, ()) if accepted.purpose().picture() => {
             accepted.serve_picture(source, sink).await
@@ -527,6 +558,7 @@ impl Accepted {
             mut tracer,
             trace,
             purpose: _,
+            monitor: _,
         } = self;
         // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
         let mut frame_log = crate::framelog::FrameLog::from_env();
@@ -1242,6 +1274,7 @@ impl Accepted {
             caps,
             mut tracer,
             purpose,
+            monitor: _,
             trace: _,
         } = self;
         crate::note!(

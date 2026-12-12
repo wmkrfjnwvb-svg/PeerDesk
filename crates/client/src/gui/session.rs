@@ -3,6 +3,7 @@
 //! 界面线程和会话线程之间只有通道：会话线程发事件过来并请求重绘，界面每帧取走；
 //! 界面通过句柄发输入、断开或停止。句柄被丢弃时会话自己结束。
 
+mod monitors;
 mod view_clipboard;
 mod view_mode;
 pub(super) use view_mode::ViewMode;
@@ -28,6 +29,7 @@ use peerdesk_net::controller::{self, LinkHook, ScreenSink};
 use peerdesk_net::host::{self, HostOptions, ScreenSource};
 use peerdesk_net::identity::to_hex;
 use peerdesk_net::meter::{Counts, VisitMeter};
+use peerdesk_net::monitors::Monitor;
 use peerdesk_net::netcheck::{prepare_host, NetReport};
 use peerdesk_net::reason::Reason;
 use peerdesk_net::rendezvous::{register_with, Path as Route, RelayAnswer, Rtts, Server};
@@ -42,7 +44,7 @@ use super::form::Target;
 use super::host_slots::{Arrive, Gone, Slot, Slots};
 use super::relay::{AskSlot, Asked};
 use super::settings::{HostFrameRate, RelayPolicy};
-use crate::local::{check_local_in, local_input, local_screen_in, Tap};
+use crate::local::{check_local_in, local_input_on, local_screen_in, Tap};
 use crate::remote::{
     join_cluster, registration_error_is_transient, runtime, session, stay_registered_with,
 };
@@ -416,6 +418,7 @@ fn bind_nodes(
 /// 画面来源的包装：第一次取画面时告诉界面“验证通过了”；界面要求断开时返回 `None` 结束会话。
 struct Watched {
     inner: Box<dyn ScreenSource>,
+    binding: Option<Arc<monitors::Binding>>,
     shared: Arc<HostShared>,
     announce: Option<Emitter<HostEvent>>,
 }
@@ -444,6 +447,9 @@ impl ScreenSource for Watched {
     }
 
     fn stats_line(&mut self) -> Option<String> {
+        if let Some(binding) = &self.binding {
+            binding.check();
+        }
         self.inner.stats_line()
     }
 
@@ -801,13 +807,29 @@ enum Served {
 }
 
 /// 服务一条连接：握手，再按它这次要什么服务。
-async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) -> Served {
+async fn serve_one(link: Arc<peerdesk_net::Link>, mut opts: HostOptions, ctx: &Ctx) -> Served {
+    let displays = monitors::inventory(&ctx.data_dir);
+    let multiple = displays.len() > 1;
+    if multiple {
+        opts.monitors = displays
+            .iter()
+            .take(peerdesk_net::monitors::MAX_MONITORS)
+            .map(monitors::describe)
+            .collect();
+    }
     let fps = opts.fps;
     let manual = opts.policy == peerdesk_core::policy::ContentPolicy::FIXED_TARGET;
     let open = |purpose: Purpose| async move {
         // 同一个控制端在同一位置上的旧连接（换了通道）：关掉它，等它放开屏幕再开新的
         for mut done in take_over(&ctx.table, ctx.id, Slot::of(purpose)) {
-            let _ = tokio::time::timeout(RELEASE_WAIT, done.wait_for(|d| *d)).await;
+            if tokio::time::timeout(RELEASE_WAIT, done.wait_for(|d| *d))
+                .await
+                .is_err()
+                && multiple
+                && purpose.picture()
+            {
+                return Err("上一条画面连接还未释放键鼠，请稍后重试".to_owned());
+            }
         }
         if !purpose.picture() {
             return Ok(None);
@@ -818,19 +840,43 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
                 "被控：发送目标上限 {fps} fps，设备过载或带宽不足时降档"
             );
         }
-        let screen = local_screen_in(&ctx.data_dir, fps)?;
-        let input = local_input(Arc::clone(&ctx.shared.tap))?;
+        // 多屏必须等认证后选定再打开；单屏沿用握手前的权限检查和拒绝路径。
+        if multiple {
+            return Ok(None);
+        }
+        let screen = local_screen_in(&ctx.data_dir, fps, None)?;
+        let input = local_input_on(Arc::clone(&ctx.shared.tap), 0)?;
         Ok(Some((screen, input)))
     };
-    let admitted = match host::admit(link, opts, open).await {
+    let admitted = match host::admit(Arc::clone(&link), opts, open).await {
         Ok(admitted) => admitted,
         Err(e) => return Served::Done(Err(e)),
     };
     match admitted {
         host::Admission::Refused(why) => Served::Refused(why),
-        host::Admission::Accepted(accepted, Some((screen, input))) => {
+        host::Admission::Accepted(accepted, ready) if accepted.purpose().picture() => {
+            let (screen, input, binding) = if let Some((screen, input)) = ready {
+                (screen, input, None)
+            } else {
+                let Some(d) = displays.get(accepted.monitor()) else {
+                    return Served::Refused("显示器序号越界".into());
+                };
+                let binding = Arc::new(monitors::Binding::new(
+                    d.clone(),
+                    &ctx.data_dir,
+                    Arc::clone(&link),
+                ));
+                match binding.open(fps, Arc::clone(&ctx.shared.tap)) {
+                    Ok((screen, input)) => (screen, input, Some(binding)),
+                    Err(why) => {
+                        link.close(&why);
+                        return Served::Refused(why);
+                    }
+                }
+            };
             let source = Watched {
                 inner: screen,
+                binding,
                 shared: Arc::clone(&ctx.shared),
                 announce: Some(ctx.ev.clone()),
             };
@@ -841,7 +887,7 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
                     .map(|report| report.end),
             )
         }
-        host::Admission::Accepted(accepted, None) => {
+        host::Admission::Accepted(accepted, _) => {
             // 没有画面，也就没有“第一帧”可以报告：握手完成就是“有人在用了”
             ctx.ev.send(HostEvent::Established);
             let kicked = {
@@ -869,6 +915,7 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
 #[derive(Debug, Default)]
 pub struct FrameSlot {
     image: Mutex<Option<Picture>>,
+    monitors: Mutex<(Option<Monitor>, Vec<Monitor>)>,
     frames: AtomicU64,
     size: AtomicU32,
 }
@@ -938,6 +985,17 @@ struct GuiSink {
 type FilesLink = Arc<Mutex<Option<Arc<peerdesk_net::Link>>>>;
 
 impl ScreenSink for GuiSink {
+    fn select_monitor(&mut self, list: &[Monitor]) -> Result<u8, NetError> {
+        let mut selection = self
+            .slot
+            .monitors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let index = peerdesk_net::monitors::choose(list, selection.0)?;
+        *selection = (list.get(usize::from(index)).copied(), list.to_vec());
+        Ok(index)
+    }
+
     fn present(&mut self, picture: &Picture) {
         // 只是多一个引用，不拷贝像素、不转颜色
         self.slot.put(picture.clone());
@@ -1084,6 +1142,14 @@ pub struct ViewHandle {
 }
 
 impl ViewHandle {
+    pub(super) fn monitors(&self) -> (Option<Monitor>, Vec<Monitor>) {
+        self.slot
+            .monitors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// 开始这次会话时的“打不通时”设置（工具条据此决定给不给“改用中继”）。
     #[must_use]
     pub const fn relay_setting(&self) -> RelayPolicy {
@@ -1226,10 +1292,12 @@ pub fn start_view_for(
         relay,
         repaint,
         ViewMode::default(),
+        None,
     )
 }
 
 // 手动重试也在后台线程启动前绑定原窗口的模式，避免重连时短暂打开剪贴板。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start_view_in_mode(
     purpose: Purpose,
     target: Target,
@@ -1238,11 +1306,15 @@ pub(super) fn start_view_in_mode(
     relay: RelayPolicy,
     repaint: Repaint,
     mode: ViewMode,
+    monitor: Option<Monitor>,
 ) -> ViewHandle {
     let (tx, events) = mpsc::channel();
     let (stop, stop_rx) = watch::channel(false);
     let (input, input_rx) = tokio::sync::mpsc::channel(1024);
-    let slot = Arc::new(FrameSlot::default());
+    let slot = Arc::new(FrameSlot {
+        monitors: Mutex::new((monitor, Vec::new())),
+        ..FrameSlot::default()
+    });
     let auth = if password.is_empty() {
         Auth::Open
     } else {
@@ -1395,7 +1467,11 @@ impl ViewEnv for GuiEnv {
     }
 
     fn session(&self, identity: &Identity, policy: &Policy, auth: Auth) -> SessionConfig {
-        session(identity, policy, auth)
+        let mut config = session(identity, policy, auth);
+        if self.purpose.picture() {
+            config.caps = config.caps.with(peerdesk_core::proto::Caps::MONITORS);
+        }
+        config
     }
 
     fn clipboard(&self) -> Option<ClipboardHandle> {

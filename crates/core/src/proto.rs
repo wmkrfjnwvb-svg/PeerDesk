@@ -276,6 +276,8 @@ impl Caps {
     /// 用第 15 位：第 16–23 位用完了，24–26 是被控端的系统，27–31 在这个分支和其他分支上都占了（见 `PROBE_ID`）；
     /// 第 4–15 位原本留给编码格式，一直没用过，协商同样是取交集，老版本没有这一位。
     pub const INPUT_STAMP: Caps = Caps(1 << 15);
+    /// 桌面画面连接认证后协商显示器，旧端不读写选屏数据。
+    pub const MONITORS: Caps = Caps(1 << 6);
     /// 复制时注册文件格式，系统读取时才传输。旧端不声明这个位。
     pub const CLIPBOARD_PULL: Caps = Caps(1 << 8);
     /// Hello 的密码类型提示。仅被控端允许两种口令时使用，旧控制端默认尝试临时密码。
@@ -367,6 +369,7 @@ impl Caps {
             | Self::AUDIO.0
             | Self::CLIPBOARD_FILES.0
             | Self::CLIPBOARD_PULL.0
+            | Self::MONITORS.0
             | Self::SECURITY_PASSWORD.0
             | Self::FEC_RS.0
             | Self::HOST_STATS.0
@@ -909,6 +912,7 @@ mod tests {
             ("HOST_STATS", Caps::HOST_STATS),
             ("FILE_BROWSE", Caps::FILE_BROWSE),
             ("VIEW_SIZE", Caps::VIEW_SIZE),
+            ("MONITORS", Caps::MONITORS),
             ("TRANSPORT_CC", Caps::TRANSPORT_CC),
             ("PROBE_TRAIN", Caps::PROBE_TRAIN),
             ("PROBE_ID", Caps::PROBE_ID),

@@ -410,10 +410,28 @@ pub struct ScreenCapture {
 impl ScreenCapture {
     /// 开始采集，等到第一帧画面到手才返回（最多 [`FIRST_FRAME_TIMEOUT`]）。
     pub fn open(opts: CaptureOptions) -> Result<Self, PlatformError> {
+        Self::open_bound(opts, None)
+    }
+
+    /// 指定过显示器时，每次打开（包括采集线程错误重试）都要检查同一屏幕仍占这个位置。
+    pub fn open_bound(
+        opts: CaptureOptions,
+        expected: Option<crate::DisplayInfo>,
+    ) -> Result<Self, PlatformError> {
         opts.validate()?;
         Self::start_with_timer(
             opts.max_fps,
-            Box::new(move || crate::sys::open_grabber(&opts)),
+            Box::new(move || {
+                let grabber = crate::sys::open_grabber(&opts)?;
+                if let Some(d) = &expected {
+                    if crate::sys::displays()?.get(opts.display) != Some(d) {
+                        return Err(PlatformError::Lost(
+                            "显示器已断开或布局已变，请重新连接".into(),
+                        ));
+                    }
+                }
+                Ok(grabber)
+            }),
             FIRST_FRAME_TIMEOUT,
             FineTimer::hold(),
         )

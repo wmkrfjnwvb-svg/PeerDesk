@@ -494,17 +494,18 @@ struct X11Grabber {
 }
 
 pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, PlatformError> {
-    open_with_background(opts, false)
+    open_with_background(opts, false, None)
 }
 
 /// 只在分享副本中遮盖 X11 根窗口背景。重新打开采集时保留选择，无法分层时报错。
 pub fn open_screen_without_wallpaper(
     opts: CaptureOptions,
+    expected: Option<DisplayInfo>,
 ) -> Result<Box<dyn peerdesk_net::host::ScreenSource>, PlatformError> {
     opts.validate()?;
     let screen = crate::ScreenCapture::start_with_timer(
         opts.max_fps,
-        Box::new(move || open_with_background(&opts, true)),
+        Box::new(move || open_with_background(&opts, true, expected.as_ref())),
         crate::capture::FIRST_FRAME_TIMEOUT,
         crate::FineTimer::hold(),
     )?;
@@ -514,10 +515,14 @@ pub fn open_screen_without_wallpaper(
 fn open_with_background(
     opts: &CaptureOptions,
     hide: bool,
+    expected: Option<&DisplayInfo>,
 ) -> Result<Box<dyn Grabber>, PlatformError> {
     let x = X11::connect()?;
     x.check_format()?;
     let mon = pick_display(x.monitors()?, opts.display)?;
+    if expected.is_some_and(|d| *d != mon) {
+        return Err(E::Lost("显示器已断开或布局已变，请重新连接".into()));
+    }
     let rect = (
         i16::try_from(mon.x).map_err(|_| E::Os("显示器位置超出范围".into()))?,
         i16::try_from(mon.y).map_err(|_| E::Os("显示器位置超出范围".into()))?,
@@ -956,6 +961,19 @@ impl InputSink for X11Input {
 mod wallpaper_tests {
     use super::*;
     use x11rb::wrapper::ConnectionExt as _;
+
+    #[test]
+    #[ignore = "单独的 Xvfb，PEERDESK_XVFB_TEST=1"]
+    fn wallpaper_mask_rejects_a_replaced_monitor() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(std::env::var("PEERDESK_XVFB_TEST").as_deref(), Ok("1"));
+        let mut old = pick_display(displays()?, 0)?;
+        old.x = old.x.saturating_add(1);
+        assert!(matches!(
+            open_with_background(&CaptureOptions::default(), true, Some(&old)),
+            Err(E::Lost(_))
+        ));
+        Ok(())
+    }
 
     // 仅在明确指定的隔离 Xvfb 里运行。操作的背景和属性都属于测试窗口。
     #[test]

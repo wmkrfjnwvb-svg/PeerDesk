@@ -1873,12 +1873,12 @@ impl App {
             });
         }
         // 重启对方电脑后自动连回要用的：原来的目标、用途和连接时用的密码（保存的密码，或者这次填的）
-        let again: Box<dyn Fn() -> super::session::ViewHandle> = {
+        let again: super::viewer::Reconnect = {
             let (target, password, purpose) = (target.clone(), password.clone(), intent.purpose());
             let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
             let relay = self.relay_policy;
             let mode = super::session::ViewMode::default();
-            Box::new(move || {
+            Box::new(move |monitor| {
                 start_view_in_mode(
                     purpose,
                     target.clone(),
@@ -1887,10 +1887,11 @@ impl App {
                     relay,
                     Arc::clone(&repaint),
                     mode.clone(),
+                    monitor,
                 )
             })
         };
-        let handle = again();
+        let handle = again(None);
         // 进度和失败原因显示在连接表单下面（见 `connect_feedback`），不再另外写一条状态；
         // 只开终端、文件的连接没有观看窗口，进度和失败原因由它的窗口自己说
         self.form_error = None;

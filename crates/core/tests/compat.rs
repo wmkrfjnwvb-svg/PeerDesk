@@ -311,6 +311,11 @@ fn feature_bits_are_stable_and_negotiated_away_for_old_peers() {
     assert_eq!(Caps::AUDIO.0, 1 << 17);
     assert_eq!(Caps::CLIPBOARD_FILES.0, 1 << 18);
     assert_eq!(Caps::POWER.0, 1 << 12);
+    assert_eq!(Caps::MONITORS.0, 1 << 6);
+    let legacy = Caps(Caps::ALL.0 & !Caps::MONITORS.0);
+    assert!(!legacy.common(Caps::ALL).has(Caps::MONITORS));
+    assert!(!Caps::ALL.common(legacy).has(Caps::MONITORS));
+    assert!(Caps::ALL.common(Caps::ALL).has(Caps::MONITORS));
     // 被控端的系统放在第 24–26 位，老版本收到也只看能力位
     use peerdesk_core::proto::PeerOs;
     for os in [PeerOs::Windows, PeerOs::Mac, PeerOs::Linux, PeerOs::Unknown] {

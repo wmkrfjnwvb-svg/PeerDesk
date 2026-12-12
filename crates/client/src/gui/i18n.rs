@@ -565,6 +565,12 @@ pub struct Strings {
     pub view_only_hint: &'static str,
     /// 恢复控制
     pub view_only_resume: &'static str,
+    /// 桌面控制端多屏选择。
+    pub switch_monitor: &'static str,
+    pub switch_monitor_hint: &'static str,
+    pub primary_monitor: &'static str,
+    pub monitor_label: &'static str,
+    pub monitor_focus: &'static str,
     /// 收起工具条
     pub collapse: &'static str,
     /// 展开工具条
@@ -1622,6 +1628,11 @@ pub const ZH: Strings = Strings {
     shortcuts: "快捷键",
     view_only: "仅观看",
     view_only_hint: "仅观看：本窗口不再发送键鼠输入，暂停双向剪贴板同步。其他窗口不受影响。",
+    switch_monitor: "切换显示器",
+    switch_monitor_hint: "切换会重新连接画面。请先点击目标窗口，再输入文字。",
+    primary_monitor: "主显示器",
+    monitor_label: "显示器",
+    monitor_focus: "多屏控制已连接。请先左键点击目标窗口，再使用键盘。",
     view_only_resume: "仅观看已开启。点击恢复本窗口的远程控制和剪贴板同步。",
     collapse: "收起工具条",
     expand: "展开工具条",
@@ -2285,6 +2296,11 @@ pub const EN: Strings = Strings {
     shortcuts: "Shortcuts",
     view_only: "View only",
     view_only_hint: "Stop sending input and pause clipboard sync both ways in this window. Other windows are unaffected.",
+    switch_monitor: "Switch display",
+    switch_monitor_hint: "Switching reconnects the video session. Click the target window before typing.",
+    primary_monitor: "Primary display",
+    monitor_label: "Display",
+    monitor_focus: "Multiple displays connected. Left-click the target window to enable keyboard input.",
     view_only_resume: "View only is on. Click to resume remote control and clipboard sync in this window.",
     collapse: "Hide toolbar",
     expand: "Show toolbar",
