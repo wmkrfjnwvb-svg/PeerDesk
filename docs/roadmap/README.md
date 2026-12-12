@@ -11,7 +11,7 @@
 |04|[五档发送画质](04-quality.md)|本机与[观看窗口](04-viewer-quality.md)均可选自动、流畅、高清、超清和原画。码率上限与大帧时限已接入，需测实际文字细节与运动性能|
 |05|[分辨率](05-resolution.md)|自动、原生与四档上限已开发。[持续打字时固定 720p 恢复](05-limit-sim.md) 在 700 kbps 完成真实编码红绿对照。保留本地 1:1，需验证跨屏和在途帧|
 |06|[多屏](06-monitors.md)|同一窗口切换远端屏幕并重新认证。[手机切屏](06-mobile.md)三轮回环通过，[安卓](06-android-view.md)和 [iOS](06-ios-view.md) 原生层已离线测试。[位置预览和滚动选屏](06-display-map.md)已加离线测试。[旧屏释放与取消清理](06-monitor-lifecycle.md) 已复现并修正。已验证 QUIC 回环和 X11 壁纸遮罩组合，待三平台实机热插拔|
-|07|[隐藏壁纸](07-wallpaper.md)|已在 X11 分享副本中处理可识别的根窗口壁纸，隔离 Xvfb 像素测试通过。[Windows 遮罩](07-wallpaper-windows.md)限单屏且桌面图标已隐藏，尚无实机验证|
+|07|[隐藏壁纸](07-wallpaper.md)|已在 X11 分享副本中处理可识别的根窗口壁纸，隔离 Xvfb 像素测试通过。[Windows 遮罩](07-wallpaper-windows.md)限单屏且桌面图标已隐藏，尚无实机验证。[macOS 接口与像素验收](07-wallpaper-mac.md) 已核对，仍保留原桌面|
 |08|[仅观看](08-view-only.md)|本窗口暂停输入和双向剪贴板。[被控端强制仅观看](08-host-view-only.md) 已验证拒绝越权输入及旁路工具。独立服务须另行管理。[Android](08-android-view.md) 和 [iOS](08-ios-view.md) 已接入本地开关和强制提示，[手机输入隔离](03-mobile-core.md)通过回环，原生界面待联调。|
 |09|[日常与设计模式](09-design-mode.md)|[回解后文字、色度与滚动成本](09-feedback.md)、[设计模式](04-viewer-quality.md)可在会话中启用，将目标帧率限制到 30，为单帧保留预算。[H.264 设计稿实测](09-design-pixels.md)首轮六场过三场，第二轮过四场，[3 Mbps 两场](09-low-rate.md)未恢复到参考细节，已核对预算与实发片头|
 |10|[CLI、API 与 MCP](10-agent-tools.md)|受限区域截图和 JSON 输出已接入。[本地 MCP](10-mcp.md) 支持单次授权截图。[子进程回归](10-process.md) 检查协议和授权边界。[单文件传输](10-agent-transfer.md) 已接入受限 Linux 上传下载，[单步滚动](10-agent-actions.md)限明确授权的 Windows 文档，待实机复验|
