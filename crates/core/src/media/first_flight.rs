@@ -24,11 +24,17 @@ pub enum FlightPolicy {
     Windowed,
     /// 独立对照。首次真实回报前按首轮小包串估算节奏，收到包间隔后重定速率。
     ArrivalClock,
+    /// 保留三片同批原始数据测量，在收到速率证据前限制额外发送。
+    ShortTrain,
 }
 
 impl FlightPolicy {
+    fn measures_train(self) -> bool {
+        matches!(self, Self::ArrivalClock | Self::ShortTrain)
+    }
+
     fn owns_probe(self) -> bool {
-        matches!(self, Self::Windowed | Self::ArrivalClock)
+        matches!(self, Self::Windowed | Self::ArrivalClock | Self::ShortTrain)
     }
 
     fn observes_deadline(self) -> bool {
@@ -41,6 +47,7 @@ impl FlightPolicy {
                 | Self::Stalled
                 | Self::Windowed
                 | Self::ArrivalClock
+                | Self::ShortTrain
         )
     }
 }
@@ -133,7 +140,7 @@ impl FirstFlight {
         }
         // 令牌桶按包体扣费且能透支一包。给首轮空出的头部和欠账留出一个包。
         // 仍按正速率发送，首批回报全部丢失也能继续。局域网短往返保留原行为。
-        if self.policy == FlightPolicy::ArrivalClock && rtt_us > crate::pacer::BURST_US {
+        if self.policy.measures_train() && rtt_us > crate::pacer::BURST_US {
             let refill = mtu
                 .saturating_mul(crate::pacer::MIN_BURST_PACKETS.saturating_sub(1))
                 .saturating_mul(8_000_000)
@@ -146,6 +153,14 @@ impl FirstFlight {
 
     // 按同一发送时钟计时。已确认字节之外的部分一律算尚待发送，包含排队、在途和可能丢失的原片。
     // 只用于选择探测动作。未收到回执不视作交付，超时也不能替代实际解码验收。
+    pub(super) fn take_ready(
+        &self,
+        now: Time,
+        pacer: &mut crate::pacer::Pacer,
+    ) -> Vec<super::Outgoing> {
+        pacer.pop_ready(now, self.pace)
+    }
+
     fn fits(&self, now: Time) -> bool {
         let budget = self.deadline.since(now);
         u128::from(self.remaining) * 8_000_000 <= u128::from(budget) * u128::from(self.pace)
@@ -157,7 +172,7 @@ impl FirstFlight {
     pub fn resend_delay(&self, sent: Time, rtt: u64) -> u64 {
         if self.newest_ack.is_some_and(|at| at > sent) {
             0
-        } else if self.policy == FlightPolicy::ArrivalClock {
+        } else if self.policy.measures_train() {
             self.report_lag.clamp(rtt, rtt.saturating_mul(2))
         } else {
             rtt
@@ -170,7 +185,7 @@ impl FirstFlight {
             .filter(|r| r.sent.frame == Some(1) && r.recv_time.is_some())
             .map(|r| r.sent.send_time)
             .max();
-        if self.policy == FlightPolicy::ArrivalClock && ack > self.newest_ack {
+        if self.policy.measures_train() && ack > self.newest_ack {
             if let Some(at) = ack {
                 self.report_lag = now.since(at);
             }
@@ -191,6 +206,7 @@ impl FirstFlight {
                     | FlightPolicy::Stalled
                     | FlightPolicy::Windowed
                     | FlightPolicy::ArrivalClock
+                    | FlightPolicy::ShortTrain
             ) && result.sent.kind == PacketKind::Retransmit;
             if !original && !repair {
                 continue;
@@ -244,7 +260,10 @@ impl FirstFlight {
             || (self.policy == FlightPolicy::ColdLoss && !self.saw_stretch)
             || (matches!(
                 self.policy,
-                FlightPolicy::Stalled | FlightPolicy::Windowed | FlightPolicy::ArrivalClock
+                FlightPolicy::Stalled
+                    | FlightPolicy::Windowed
+                    | FlightPolicy::ArrivalClock
+                    | FlightPolicy::ShortTrain
             ) && !self.saw_stretch
                 && !self.fits(now));
         if stretched {
@@ -688,6 +707,34 @@ mod tests {
             pace(large, 30_000_000, 50_000, FlightPolicy::Stalled),
             875_000
         );
+    }
+
+    #[test]
+    fn short_train_keeps_a_measurable_group_without_spending_two_extra_packets_at_zero() {
+        // ms-02683 种子 4 的首图。每个完整原片 1194 字节，首批第三片到达前不再攒整组额度。
+        let mut first = FirstFlight::new(35_709, 700_000, 30_000_000, FlightPolicy::ShortTrain)
+            .initial_window(51_000, 1_000_000);
+        let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+        let packets = (0..26)
+            .map(|i| super::super::Outgoing {
+                flags: 0,
+                kind: PacketKind::Media,
+                fragment: Some((1, i)),
+                body: vec![0; 1194 - super::super::HEADER_LEN],
+            })
+            .collect();
+        pacer.push(packets);
+        assert_eq!(first.take_ready(Time::ZERO, &mut pacer).len(), 3);
+        assert!(first.take_ready(Time(10_000), &mut pacer).is_empty());
+        assert_eq!(first.take_ready(Time(51_000), &mut pacer).len(), 1);
+        assert!(pacer.next_due(Time(51_000), first.pace).unwrap() > Time(51_000));
+        let mut batch = report(48_000);
+        for packet in &mut batch {
+            packet.sent.send_time = Time::ZERO;
+        }
+        first.report(Time(208_000), &batch[..3]);
+        assert!(first.measured_train);
+        assert_eq!(first.pace, 196_666);
     }
 
     #[test]
