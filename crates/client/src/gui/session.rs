@@ -972,6 +972,7 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, mut opts: HostOptions, ctx: &C
 
 #[derive(Debug, Default)]
 struct PendingPicture {
+    received: super::stats::FpsMeter,
     connection: u64,
     picture: Option<Picture>,
 }
@@ -1017,16 +1018,15 @@ impl FrameSlot {
         [u16::from_be_bytes([w0, w1]), u16::from_be_bytes([h0, h1])]
     }
 
-    fn put(&self, picture: Picture) {
+    pub(super) fn put(&self, picture: Picture) {
         let (w, h) = picture.size();
         let [w0, w1] = w.to_be_bytes();
         let [h0, h1] = h.to_be_bytes();
         self.size
             .store(u32::from_be_bytes([w0, w1, h0, h1]), Ordering::Relaxed);
-        self.image
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .picture = Some(picture);
+        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
+        image.received.mark(Instant::now());
+        image.picture = Some(picture);
         self.frames.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1035,16 +1035,22 @@ impl FrameSlot {
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
         image.connection = image.connection.wrapping_add(1);
         image.picture = None;
+        image.received = super::stats::FpsMeter::default();
         self.size.store(0, Ordering::Relaxed);
     }
 
     /// 界面只取自己已处理过握手事件的连接的帧；新连接首帧留给下一次重绘。
     pub(super) fn take_for(&self, connection: u64) -> Option<Picture> {
+        self.take_and_fps(connection).0
+    }
+
+    /// 替换的帧也算接收。与取帧共用一把锁和连接编号。
+    pub(super) fn take_and_fps(&self, connection: u64) -> (Option<Picture>, usize) {
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
         if image.connection != connection {
-            return None;
+            return (None, 0);
         }
-        image.picture.take()
+        (image.picture.take(), image.received.sample(Instant::now()))
     }
 }
 

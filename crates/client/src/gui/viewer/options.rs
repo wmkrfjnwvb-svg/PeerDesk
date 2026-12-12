@@ -92,8 +92,7 @@ pub(super) fn show(ui: &mut Ui, viewer: &mut Viewer, s: &Strings, p: &Palette, s
             .and_then(|q| q.host.as_ref())
             .filter(|_| viewer.established),
         size: viewer.size,
-        received: (viewer.established && !viewer.size.contains(&0))
-            .then(|| viewer.fps.fps(viewer.started.elapsed())),
+        received: (viewer.established && !viewer.size.contains(&0)).then_some(viewer.received),
     };
     let before = Choices {
         fps: viewer.handle.view_fps(),
