@@ -590,10 +590,7 @@ pub async fn run(
     // 双方都支持时在反馈里带到达报告（发送端的网络控制器用）
     media.set_reports(caps.has(Caps::TRANSPORT_CC));
     #[cfg(feature = "soft")]
-    peerdesk_media::verified_idr::ClearStart::negotiated(
-        caps.has(Caps::TRANSPORT_CC) && caps.common(Caps::H264) == Caps::H264,
-    )
-    .receiver(&mut media);
+    crate::host::clear_start(caps).receiver(&mut media);
     // 只看 PROBE_ID：控制端拿到的能力里第 24–26 位是被控端的系统，PROBE_TRAIN（第 24 位）在这边读不准
     // （被控端是 Mac 时是 0）。被控端只在自己也支持 PROBE_TRAIN 时才用新格式，见 host.rs
     media.set_probe_ids(caps.has(Caps::PROBE_ID));
