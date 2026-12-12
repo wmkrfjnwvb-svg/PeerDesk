@@ -4,14 +4,15 @@ import UIKit
 struct DesktopCanvas: UIViewRepresentable {
     @ObservedObject var session: Session
     let video: PDVideo
+    let keyboardActive: Bool
 
     func makeUIView(context: Context) -> DesktopView {
         DesktopView(session: session, video: video)
     }
 
     func updateUIView(_ view: DesktopView, context: Context) {
-        if session.typing && !view.isFirstResponder { view.becomeFirstResponder() }
-        if !session.typing && view.isFirstResponder { view.resignFirstResponder() }
+        if keyboardActive && !view.isFirstResponder { view.becomeFirstResponder() }
+        if !keyboardActive && view.isFirstResponder { view.resignFirstResponder() }
     }
 
     static func dismantleUIView(_ view: DesktopView, coordinator: ()) {

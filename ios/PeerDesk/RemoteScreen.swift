@@ -5,12 +5,13 @@ struct RemoteScreen: View {
     let video: PDVideo
     @State private var collapsed = false
     @State private var confirm = false
+    @State private var showDisplay = false
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 if !collapsed { toolbar }
-                DesktopCanvas(session: session, video: video)
+                DesktopCanvas(session: session, video: video, keyboardActive: session.typing && !showDisplay)
                 if session.typing { shortcuts }
             }
             .accessibilityHidden(!session.connected)
@@ -30,6 +31,12 @@ struct RemoteScreen: View {
         .background(Color.black.ignoresSafeArea())
         .foregroundStyle(.white)
         .statusBarHidden()
+        .sheet(isPresented: $showDisplay) {
+            DisplayPanel(session: session)
+        }
+        .onChange(of: session.controls.available.any) { _, available in
+            if !available { showDisplay = false }
+        }
         .confirmationDialog("Disconnect?", isPresented: $confirm) {
             Button("Disconnect", role: .destructive) { session.stop() }
             Button("Cancel", role: .cancel) {}
@@ -63,6 +70,13 @@ struct RemoteScreen: View {
             HStack(spacing: 4) {
                 Text(verbatim: session.name).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
+                if session.controls.available.any {
+                    Button { showDisplay = true } label: {
+                        Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Display")
+                }
                 Button { session.typing.toggle() } label: {
                     Image(systemName: "keyboard").frame(width: 44, height: 44)
                         .background(session.typing ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
@@ -72,8 +86,12 @@ struct RemoteScreen: View {
                     Image(systemName: "chevron.up").frame(width: 44, height: 44)
                 }
                 .accessibilityLabel("Hide toolbar")
-                Button("Disconnect") { confirm = true }
-                    .foregroundStyle(.pink).buttonStyle(.bordered).tint(.red)
+                Button { confirm = true } label: {
+                    Image(systemName: "phone.down.fill").frame(width: 44, height: 44)
+                        .background(.red.opacity(0.18), in: RoundedRectangle(cornerRadius: 10))
+                }
+                .foregroundStyle(.pink)
+                .accessibilityLabel("Disconnect")
             }
             HStack {
                 Circle().fill(Color.mint).frame(width: 7, height: 7)
