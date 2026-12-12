@@ -1647,4 +1647,20 @@ mod repair_witness_tests {
         assert!(cc.frame_rate_sample().is_none());
         assert!(cc.take_frame_bound().is_none());
     }
+
+    #[test]
+    fn incomplete_invalid_or_reordered_groups_break_the_streak() {
+        for (last_size, last_at) in [(1199, 19900), (1200, 4500), (1200, 4750)] {
+            let mut cc = after_bottleneck();
+            compact_group(&mut cc, 622, 204, &[(1194, 0), (441, 7750), (1200, 23250)]);
+            compact_group(
+                &mut cc,
+                625,
+                205,
+                &[(1194, 0), (415, 4750), (last_size, last_at)],
+            );
+            compact_group(&mut cc, 628, 206, &[(1194, 0), (354, 5250), (1200, 21750)]);
+            assert_eq!(cc.capacity_bps(), 219_780);
+        }
+    }
 }
