@@ -126,9 +126,11 @@ async fn fetch(offer: FileOffer) -> Result<Vec<PathBuf>, String> {
     .unwrap()
     .unwrap()
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn only_pasting_transfers_files_in_both_directions() {
-    let (h, c) = (Arc::new(Board::default()), Arc::new(Board::default()));
+async fn with_session(
+    h: Arc<dyn SystemClipboard>,
+    c: Arc<Board>,
+    script: impl std::future::Future<Output = ()>,
+) {
     let host_id = Identity::generate().unwrap();
     let ctrl_id = Identity::generate().unwrap();
     let policy = Policy::recommended();
@@ -172,51 +174,96 @@ async fn only_pasting_transfers_files_in_both_directions() {
         None,
     ));
     tokio::time::sleep(Duration::from_millis(350)).await;
-    let root = std::env::temp_dir().join(format!("pd-paste-test-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let a = root.join("第一项.txt");
-    let b = root.join("b.bin");
-    std::fs::write(&a, b"one").unwrap();
-    std::fs::write(&b, vec![7; 2_100_000]).unwrap();
-    h.copy(vec![a.clone(), b.clone()]);
-    let discarded = c.offer().await;
-    assert_eq!(discarded.count(), 2);
-    h.copy(vec![a.clone()]);
-    let current = c.offer().await;
-    assert!(fetch(discarded).await.is_err());
-    assert_eq!(h.reads.load(Ordering::SeqCst), 0);
-    let one = fetch(current.clone()).await.unwrap();
-    assert_eq!(std::fs::read(&one[0]).unwrap(), b"one");
-    assert_eq!(fetch(current).await.unwrap(), one);
-    assert_eq!(h.reads.load(Ordering::SeqCst), 1);
-    std::fs::remove_dir_all(one[0].parent().unwrap()).unwrap();
-    c.copy(vec![a.clone(), b.clone()]);
-    let two = h.offer().await;
-    assert_eq!(c.reads.load(Ordering::SeqCst), 0);
-    let out = fetch(two).await.unwrap();
-    assert_eq!(out.len(), 2);
-    assert_eq!(
-        std::fs::read(out[0].parent().unwrap().join("b.bin")).unwrap(),
-        vec![7; 2_100_000]
-    );
-    std::fs::remove_dir_all(out[0].parent().unwrap()).unwrap();
-    assert_eq!(c.tasks.lock().unwrap().len(), 1);
-    let big = root.join("large.bin");
-    std::fs::write(&big, vec![9; 20 * 1024 * 1024 + 1]).unwrap();
-    for (src, dst) in [(&h, &c), (&c, &h)] {
-        let before = src.reads.load(Ordering::SeqCst);
-        src.copy(vec![big.clone()]);
-        let next = dst.offer().await;
-        assert_eq!(src.reads.load(Ordering::SeqCst), before);
-        let large = fetch(next).await.unwrap();
-        assert_eq!(
-            std::fs::read(&large[0]).unwrap(),
-            std::fs::read(&big).unwrap()
-        );
-        std::fs::remove_dir_all(large[0].parent().unwrap()).unwrap();
-    }
-    assert_eq!(c.tasks.lock().unwrap().len(), 3);
-    std::fs::remove_dir_all(root).unwrap();
+    script.await;
     ctrl_task.abort();
     host_task.abort();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn only_pasting_transfers_files_in_both_directions() {
+    let (h, c) = (Arc::new(Board::default()), Arc::new(Board::default()));
+    with_session(h.clone(), c.clone(), async {
+        let root = std::env::temp_dir().join(format!("pd-paste-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let a = root.join("第一项.txt");
+        let b = root.join("b.bin");
+        std::fs::write(&a, b"one").unwrap();
+        std::fs::write(&b, vec![7; 2_100_000]).unwrap();
+        h.copy(vec![a.clone(), b.clone()]);
+        let discarded = c.offer().await;
+        assert_eq!(discarded.count(), 2);
+        h.copy(vec![a.clone()]);
+        let current = c.offer().await;
+        assert!(fetch(discarded).await.is_err());
+        assert_eq!(h.reads.load(Ordering::SeqCst), 0);
+        let one = fetch(current.clone()).await.unwrap();
+        assert_eq!(std::fs::read(&one[0]).unwrap(), b"one");
+        assert_eq!(fetch(current).await.unwrap(), one);
+        assert_eq!(h.reads.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(one[0].parent().unwrap()).unwrap();
+        c.copy(vec![a.clone(), b.clone()]);
+        let two = h.offer().await;
+        assert_eq!(c.reads.load(Ordering::SeqCst), 0);
+        let out = fetch(two).await.unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            std::fs::read(out[0].parent().unwrap().join("b.bin")).unwrap(),
+            vec![7; 2_100_000]
+        );
+        std::fs::remove_dir_all(out[0].parent().unwrap()).unwrap();
+        assert_eq!(c.tasks.lock().unwrap().len(), 1);
+        let big = root.join("large.bin");
+        std::fs::write(&big, vec![9; 20 * 1024 * 1024 + 1]).unwrap();
+        for (src, dst) in [(&h, &c), (&c, &h)] {
+            let before = src.reads.load(Ordering::SeqCst);
+            src.copy(vec![big.clone()]);
+            let next = dst.offer().await;
+            assert_eq!(src.reads.load(Ordering::SeqCst), before);
+            let large = fetch(next).await.unwrap();
+            assert_eq!(
+                std::fs::read(&large[0]).unwrap(),
+                std::fs::read(&big).unwrap()
+            );
+            std::fs::remove_dir_all(large[0].parent().unwrap()).unwrap();
+        }
+        assert_eq!(c.tasks.lock().unwrap().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "使用隔离的 Xvfb 选择区"]
+async fn x11_application_can_list_then_paste_without_premature_fetch() {
+    assert_eq!(std::env::var("PEERDESK_TEST_XVFB").as_deref(), Ok("1"));
+    let mut app = arboard::Clipboard::new().unwrap();
+    app.set_text("old").unwrap();
+    let host = peerdesk_platform::open_clipboard(Box::new(|_| {}))
+        .unwrap()
+        .0;
+    let ctrl = Arc::new(Board::default());
+    with_session(host.clone(), ctrl.clone(), async {
+        let src = std::env::temp_dir().join("含空格 #1.txt");
+        std::fs::write(&src, b"right-click").unwrap();
+        ctrl.copy(vec![src.clone()]);
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        let version = host.change_count();
+        assert!(app.get_text().is_err());
+        assert_eq!(ctrl.reads.load(Ordering::SeqCst), 0);
+        let paths = app.get().file_list().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].file_name(), src.file_name());
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"right-click");
+        assert_eq!(app.get().file_list().unwrap(), paths);
+        assert_eq!(ctrl.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(host.change_count(), version);
+        app.set().file_list(std::slice::from_ref(&src)).unwrap();
+        let back = ctrl.offer().await;
+        let files = fetch(back).await.unwrap();
+        assert_eq!(std::fs::read(&files[0]).unwrap(), b"right-click");
+        std::fs::remove_dir_all(files[0].parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(paths[0].parent().unwrap()).unwrap();
+        std::fs::remove_file(src).unwrap();
+    })
+    .await;
 }

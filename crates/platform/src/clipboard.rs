@@ -2,7 +2,13 @@
 //!
 //! 系统剪贴板的读写和变化检测在 `clipboard_sys.rs`（系统胶水，测试构建不碰开发者电脑的剪贴板）。
 
+#[cfg(target_os = "macos")]
+pub(crate) mod mac_offer;
 pub(crate) mod poll;
+#[cfg(windows)]
+pub(crate) mod windows_offer;
+#[cfg(target_os = "linux")]
+pub(crate) mod x11_offer;
 
 /// 图片最多这么多像素（防止解压炸弹：一个很小的 PNG 声称有几十亿像素）。8K 是 3300 万。
 pub const MAX_PIXELS: u64 = 64 * 1024 * 1024;

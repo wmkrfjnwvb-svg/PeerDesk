@@ -7,7 +7,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use peerdesk_core::clipboard::{Clip, ClipKind};
-use peerdesk_net::clipsync::{ClipNote, ClipboardHandle, Copied, SystemClipboard};
+use peerdesk_net::clipsync::{ClipNote, ClipboardHandle, Copied, FileOffer, SystemClipboard};
 
 use crate::clipboard::poll::{ClipboardReader, PollClipboard};
 use crate::clipboard::{png_to_rgba, unpack_to};
@@ -120,10 +120,33 @@ const fn concealed() -> bool {
     false
 }
 
+// 一个进程可以同时控制几台设备。另一条会话的轮询也不能读取虚拟文件。
+fn is_virtual_file_list() -> bool {
+    #[cfg(windows)]
+    {
+        crate::clipboard::windows_offer::owns_clipboard()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::clipboard::x11_offer::owner() != 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::clipboard::mac_offer::owns_clipboard()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
 impl SystemClipboard for SystemClip {
     fn change_count(&self) -> u64 {
         #[cfg(windows)]
         {
+            if crate::clipboard::windows_offer::owns_clipboard() {
+                return u64::MAX;
+            }
             // SAFETY: 只读一个计数，没有参数。
             u64::from(unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() })
         }
@@ -134,16 +157,60 @@ impl SystemClipboard for SystemClip {
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
+            // 自己持有虚拟选择区时不能查询内容，否则轮询本身就会被误认成粘贴。
+            #[cfg(target_os = "linux")]
+            {
+                let owner = crate::clipboard::x11_offer::owner();
+                if owner != 0 {
+                    return u64::MAX - u64::from(owner);
+                }
+            }
             self.inner.change_count()
         }
     }
 
     fn read(&self) -> Option<Copied> {
+        if is_virtual_file_list() {
+            return None;
+        }
         if concealed() {
             peerdesk_net::note!(info, "剪贴板：内容被标为敏感（密码管理器），不同步");
             return None;
         }
         self.inner.read()
+    }
+
+    fn file_paths(&self) -> Vec<std::path::PathBuf> {
+        if is_virtual_file_list() || concealed() {
+            return Vec::new();
+        }
+        self.clipboard().files()
+    }
+
+    fn publish(&self, offer: FileOffer) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        use crate::clipboard::mac_offer as provider;
+        #[cfg(windows)]
+        use crate::clipboard::windows_offer as provider;
+        #[cfg(target_os = "linux")]
+        use crate::clipboard::x11_offer as provider;
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        {
+            provider::publish(offer)
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            let _ = offer;
+            Err("系统不支持文件提供器".into())
+        }
+    }
+
+    fn materialize(
+        &self,
+        clip: &Clip,
+        dir: &std::path::Path,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        unpack_to(&clip.data, dir)
     }
 
     fn write(&self, clip: &Clip) -> Result<(), String> {
