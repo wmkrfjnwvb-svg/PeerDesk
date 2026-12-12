@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 /// 只在Control通道且协商出STAGE_TIMING时解释；Video的标志/序号空间不变。
 pub const CONTROL_FLAG: u8 = 4;
 pub const MAX_RECORD: usize = 128;
-/// 只保身份不保载荷：约64×32B；60fps约一秒，超窗合法晚完成也只能Unknown。
+/// 只保身份不保载荷。低帧率保持原有 64 条记录；高帧率按时间换算条数。
 pub const IDENTITIES: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DurationUs(Option<u32>);
@@ -307,11 +307,30 @@ pub struct SentIdentity {
     pub identity: Identity,
     pub first_submit: Option<Time>,
 }
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct IdentityRing {
     frames: VecDeque<SentIdentity>,
+    limit: usize,
 }
+
+impl Default for IdentityRing {
+    fn default() -> Self {
+        Self::for_sender(0)
+    }
+}
+
 impl IdentityRing {
+    /// 保留半秒的发送历史，另留一格给恰好越过边界的新帧。采用本端允许的
+    /// 帧率上限，防止临时降帧时淘汰仍在途的旧记录。外部参数不能无限扩容。
+    pub(crate) fn for_sender(fps: u32) -> Self {
+        let max = crate::view_fps::ViewFps::Fps360.cap().unwrap_or_default();
+        let recent = fps.min(max).div_ceil(2) + 1;
+        Self {
+            frames: VecDeque::new(),
+            limit: IDENTITIES.max(usize::try_from(recent).unwrap_or(IDENTITIES)),
+        }
+    }
+
     pub fn register(&mut self, identity: Identity) {
         if self
             .frames
@@ -324,12 +343,17 @@ impl IdentityRing {
             identity,
             first_submit: None,
         });
-        while self.frames.len() > IDENTITIES {
+        while self.frames.len() > self.limit {
             self.frames.pop_front();
         }
     }
     pub fn submitted(&mut self, frame: u32, at: Time) {
-        if let Some(x) = self.frames.iter_mut().find(|x| x.identity.frame == frame) {
+        if let Some(x) = self
+            .frames
+            .iter_mut()
+            .rev()
+            .find(|x| x.identity.frame == frame)
+        {
             x.first_submit.get_or_insert(at);
         }
     }

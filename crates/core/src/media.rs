@@ -772,9 +772,9 @@ impl MediaSender {
 
     /// 只保已编码/提交身份，不是新的网络容量cache。每认证会话独占。
     pub fn enable_stage_timing(&mut self) {
-        let _ = self
-            .stage_identities
-            .get_or_insert_with(crate::stage_feedback::IdentityRing::default);
+        let fps = self.cfg.fps;
+        self.stage_identities
+            .get_or_insert_with(|| crate::stage_feedback::IdentityRing::for_sender(fps));
     }
     /// 与接收端报告同帧、同参考、同格式的第一片交给网络的本机时间。
     /// 未协商、身份已过期或尚未提交时均不可据此归因。
