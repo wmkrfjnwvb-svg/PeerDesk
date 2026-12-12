@@ -1988,6 +1988,8 @@ impl MediaSender {
         // 又丢一大半（窄带宽上大关键帧就是这样反复丢、半天收不齐）。没补到的下一轮还会再要。
         let allowance = self.rate.rate_bps().saturating_mul(RESEND_WINDOW_US) / 8_000_000;
         let mut resent_bytes = 0u64;
+        let base_wait = self.resend_after_us();
+        let room = self.cfg.deadline_us.saturating_sub(base_wait);
         self.stats.nack_requests = self
             .stats
             .nack_requests
@@ -2020,9 +2022,9 @@ impl MediaSender {
                 }
                 Some(at)
                     if now.since(at)
-                        < self.resend_after_us().saturating_add(match &self.startup {
+                        < base_wait.saturating_add(match &self.startup {
                             Start::Sending(flight) if frame == 1 => {
-                                flight.resend_delay(at, self.rtt_us)
+                                flight.resend_delay(at, self.rtt_us, room)
                             }
                             Start::Sending(_) | Start::Off | Start::Armed(_) => 0,
                         }) =>

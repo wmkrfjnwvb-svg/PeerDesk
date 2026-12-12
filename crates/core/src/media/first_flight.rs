@@ -34,6 +34,8 @@ pub enum FlightPolicy {
     Calibrated,
     /// 同样按实收调整上限，保留原有首批，用于分离起步大小的影响。
     CalibratedWide,
+    /// 保留原首批，只在当前组帧时限中有余量时根据新到达延长等待。
+    BoundedProgress,
 }
 
 impl FlightPolicy {
@@ -49,7 +51,10 @@ impl FlightPolicy {
     }
 
     fn follows_progress(self) -> bool {
-        matches!(self, Self::ShortProgress | Self::ArrivalProgress) || self.calibrated()
+        matches!(
+            self,
+            Self::ShortProgress | Self::ArrivalProgress | Self::BoundedProgress
+        ) || self.calibrated()
     }
 
     fn measures_train(self) -> bool {
@@ -208,7 +213,7 @@ impl FirstFlight {
     // 接收端请求所有尚未收到的分片，可能包括仍在路上的尾部。等更晚发的原包
     // 确实到了再补洞。包串实验在没有更晚证据时参考最近实际回报耗时，
     // 其中包括发包排队及反馈聚合。只在观察到原片持续交付的实验中额外等待下一片。
-    pub fn resend_delay(&self, sent: Time, rtt: u64) -> u64 {
+    pub fn resend_delay(&self, sent: Time, rtt: u64, room: u64) -> u64 {
         if self.newest_ack.is_some_and(|at| at > sent) {
             0
         } else if self.policy.measures_train() {
@@ -218,7 +223,11 @@ impl FirstFlight {
             };
             // NACK 会同时列出在途尾片。只有原片继续交付才等下一片的串行化时间，
             // 等待不能超过起步预算。调用方另计往返和队列时延。
-            let progress = expected.since(sent);
+            // 先扣除发送方原有的往返与实测排队。只限制新增保护，不能缩短旧等待。
+            let mut progress = expected.since(sent);
+            if self.policy == FlightPolicy::BoundedProgress {
+                progress = progress.min(room);
+            }
             delay.max(progress.min(self.deadline.since(sent).saturating_sub(rtt)))
         } else {
             rtt
@@ -509,8 +518,8 @@ mod tests {
         }
         f.report(Time(200_000), &sample);
         assert_eq!(f.pace, 3 * 960_000.min(initial));
-        assert_eq!(f.resend_delay(Time(30_000), 180_000), 0);
-        assert_eq!(f.resend_delay(Time(40_000), 180_000), 180_000);
+        assert_eq!(f.resend_delay(Time(30_000), 180_000, u64::MAX), 0);
+        assert_eq!(f.resend_delay(Time(40_000), 180_000, u64::MAX), 180_000);
     }
 
     #[test]
@@ -798,14 +807,14 @@ mod tests {
         flight.report(Time(118_000), &packets[..1]);
         flight.report(Time(170_000), &packets[1..2]);
         // 两次有效进展。第三片尚在路上，当前不能重复排队。
-        let grace = flight.resend_delay(Time::ZERO, 51_000);
+        let grace = flight.resend_delay(Time::ZERO, 51_000, u64::MAX);
         assert!(51_000 + grace > 222_000, "额外等待只有 {grace} us");
         // 重复反馈不能无限延长等待。见到后发原片后立即恢复补洞。
         flight.report(Time(300_000), &packets[1..2]);
-        assert_eq!(flight.resend_delay(Time::ZERO, 51_000), grace);
+        assert_eq!(flight.resend_delay(Time::ZERO, 51_000, u64::MAX), grace);
         assert!(grace < 300_000);
         flight.report(Time(310_000), &packets[3..4]);
-        assert_eq!(flight.resend_delay(Time::ZERO, 51_000), 0);
+        assert_eq!(flight.resend_delay(Time::ZERO, 51_000, u64::MAX), 0);
     }
 
     #[test]
@@ -819,26 +828,41 @@ mod tests {
         flight.report(Time(190_000), &batch[..1]);
         assert_eq!(flight.last_arrival, None);
         flight.report(Time(2_996_000), &batch[1..2]);
-        assert_eq!(flight.resend_delay(Time(10_000), 51_000), 2_939_000);
-        assert_eq!(flight.resend_delay(Time(3_000_000), 51_000), 102_000);
-        assert_eq!(flight.resend_delay(Time(10_000), u64::MAX), u64::MAX);
+        assert_eq!(
+            flight.resend_delay(Time(10_000), 51_000, u64::MAX),
+            2_939_000
+        );
+        assert_eq!(
+            flight.resend_delay(Time(3_000_000), 51_000, u64::MAX),
+            102_000
+        );
+        assert_eq!(
+            flight.resend_delay(Time(10_000), u64::MAX, u64::MAX),
+            u64::MAX
+        );
     }
 
     #[test]
     fn assembly_budget_limits_only_the_extra_wait_granted_for_progress() {
         // 首次实收反映的是对端在发送后迟来的反馈。长往返已经耗尽组帧余量，
         // 不应再以进展为由延后原本要发的重传。
-        let grace = |rtt, at| {
+        let grace = |rtt: u64, at, queue| {
             let mut flight =
-                FirstFlight::new(51_987, 700_000, 30_000_000, FlightPolicy::ArrivalProgress)
+                FirstFlight::new(51_987, 700_000, 30_000_000, FlightPolicy::BoundedProgress)
                     .with_capture_time(Time::ZERO)
                     .initial_window(rtt, 1_000_000);
             flight.report(Time(at), &simultaneous(52_000)[..2]);
-            flight.resend_delay(Time::ZERO, rtt)
+            flight.resend_delay(
+                Time::ZERO,
+                rtt,
+                super::super::FRAME_DEADLINE_US.saturating_sub(rtt.saturating_add(queue)),
+            )
         };
-        assert_eq!(grace(180_000, 480_000), 360_000);
-        assert_eq!(grace(51_000, 230_000), 199_000);
-        assert!(grace(51_000, 170_000) > 102_000);
+        assert_eq!(grace(180_000, 480_000, 0), 360_000);
+        assert_eq!(grace(51_000, 230_000, 0), 199_000);
+        assert!(grace(51_000, 170_000, 0) > 102_000);
+        assert_eq!(grace(51_000, 230_000, 39_000), 160_000);
+        assert_eq!(grace(51_000, 230_000, u64::MAX), 102_000);
     }
 
     fn calibrated_flight(limit: u64) -> FirstFlight {
@@ -981,14 +1005,14 @@ mod tests {
     fn an_unconfirmed_tail_observes_report_lag_but_an_actual_hole_does_not_wait() {
         let mut s = FirstFlight::new(63000, 700000, 30000000, FlightPolicy::ArrivalClock);
         let batch = report(48000);
-        assert_eq!(s.resend_delay(Time::ZERO, 180000), 180000);
+        assert_eq!(s.resend_delay(Time::ZERO, 180000, u64::MAX), 180000);
         s.report(Time(400000), &batch[..3]);
-        assert_eq!(s.resend_delay(Time(20000), 180000), 360000);
-        assert_eq!(s.resend_delay(Time(10000), 180000), 0);
+        assert_eq!(s.resend_delay(Time(20000), 180000, u64::MAX), 360000);
+        assert_eq!(s.resend_delay(Time(10000), 180000, u64::MAX), 0);
         s.report(Time(410000), &batch[7..8]);
-        assert_eq!(s.resend_delay(Time(70000), 180000), 340000);
+        assert_eq!(s.resend_delay(Time(70000), 180000, u64::MAX), 340000);
         s.report(Time(510000), &batch[..2]);
-        assert_eq!(s.resend_delay(Time(70000), 180000), 340000);
-        assert_eq!(s.resend_delay(Time(70000), u64::MAX), u64::MAX);
+        assert_eq!(s.resend_delay(Time(70000), 180000, u64::MAX), 340000);
+        assert_eq!(s.resend_delay(Time(70000), u64::MAX, u64::MAX), u64::MAX);
     }
 }

@@ -20,7 +20,7 @@ BENCH = Path(__file__).resolve().parents[1] / "crates/e2e/bench/ms144"
 PIN = "7b7b01862d1f19515463b6d54852d258b21d181ff48bfba8ccacbc54fe826b23"
 EXPERIMENTS = set(("prefix24 cabac24 cabac25 retry24 guard24 wire24 paced24 cold24 stall24 "
                    "arrival-rows short-rows arrival-progress short-progress arrival-ramp "
-                   "calibrated-rows calibrated-wide "
+                   "calibrated-rows calibrated-wide bounded-progress "
                    "verified-ramp verified-layer arrival28 carry25 carry27 carry28 carry29 "
                    "palette25 palette27 palette28 palette29").split())
 IDENTITY = "world_hash name seed codec width height".split()
