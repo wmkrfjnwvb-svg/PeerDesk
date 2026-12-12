@@ -2,14 +2,23 @@
 use super::*;
 use crate::verified_idr::{ClearStart, SHARP_DB};
 
-fn noisy(w: u16, h: u16) -> Nv12 {
+fn noisy(w: u16, h: u16, full_entropy: bool) -> Nv12 {
     let n = usize::from(w) * usize::from(h);
     let mut seed = 7u32;
     let data = (0..n + n / 2)
         .map(|i| {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             let r = seed.to_be_bytes()[0];
-            if i < n {
+            if !full_entropy {
+                // 彩色条带上的亮度噪声，给低 QP 的切片留出空间。
+                if i < n {
+                    96 + r / 4
+                } else if (i / 32 + i % 2) % 2 == 0 {
+                    96
+                } else {
+                    160
+                }
+            } else if i < n {
                 16 + r % 220
             } else {
                 96 + r % 65
@@ -58,7 +67,7 @@ fn software(enabled: bool) -> H264Encoder {
 
 #[test]
 fn readback_start_retries_the_same_native_picture_without_another_read() {
-    let nv12 = noisy(320, 192);
+    let nv12 = noisy(320, 192, false);
     let source = Picture::Nv12(nv12.clone().into()).to_screen().unwrap();
     let gpu = Arc::new(TestGpuFrame::new(nv12));
     let frame = Frame::Gpu(gpu.clone());
@@ -106,6 +115,103 @@ fn readback_start_retries_the_same_native_picture_without_another_read() {
     assert_eq!(gpu.reads(), 3);
 }
 
+// 直接复演软件后端，用编码器已经准备好的同一份 I420 区分编码失败和亮度不达标。
+fn replay(enc: &H264Encoder, name: &str) -> Option<u8> {
+    use std::io::Write;
+    let mut backend = soft::OpenH264Backend::new();
+    let _ = backend
+        .reconfigure(
+            (320, 192),
+            Rates {
+                bps: enc.bps,
+                fps: enc.fps,
+            },
+        )
+        .unwrap();
+    let (y, u, v) = &enc.planes;
+    for qp in [25, 24, 20, 12] {
+        let ask = FrameAsk {
+            token: u64::from(qp),
+            budget: 1_000,
+            qp: Some(qp),
+            keyframe: true,
+        };
+        match backend.submit(FrameInput::I420 { y, u, v }, ask) {
+            Ok(Submitted::Ready(Finished::Frame(out))) => {
+                assert!(out.key);
+                writeln!(
+                    std::io::stdout().lock(),
+                    "{name} qp={qp} bytes={}",
+                    out.data.len()
+                )
+                .unwrap();
+            }
+            other => {
+                assert!(matches!(other, Err(backend::BackendError::Failed(_))));
+                writeln!(std::io::stdout().lock(), "{name} qp={qp} error={other:?}").unwrap();
+                return Some(qp);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn readback_start_native_error_rejects_the_picture_then_checks_a_new_capture() {
+    use std::io::Write;
+    let nv12 = noisy(320, 192, true);
+    let rgb = Picture::Nv12(nv12.clone().into()).to_screen().unwrap();
+    let gpu = Arc::new(TestGpuFrame::new(nv12));
+    let mut enc = software(true);
+    assert!(matches!(
+        enc.encode_frame(1, &Frame::Gpu(gpu.clone()), true, 1_000),
+        Err(Error::Inconsistent("H.264 编码失败"))
+    ));
+    assert_eq!(gpu.reads(), 1);
+    assert_eq!(enc.encoded_size, None);
+    assert!(enc.verify_start && enc.soft_token > 1);
+    let failed_qp = replay(&enc, "NV12");
+    assert_eq!(
+        failed_qp,
+        [25, 24, 20, 12]
+            .into_iter()
+            .take(usize::try_from(enc.soft_token).unwrap())
+            .last()
+    );
+
+    // 对照同一来源经 RGB 线路重新转色的画面，不能假定回转后 I420 仍逐字节相同。
+    let mut plain = software(true);
+    let output = plain.encode(1, &rgb, true, 1_000);
+    let rgb_qp = replay(&plain, "RGB");
+    writeln!(
+        std::io::stdout().lock(),
+        "RGB same_planes={} submits={} failed_qp={rgb_qp:?} result={:?}",
+        enc.planes == plain.planes,
+        plain.soft_token,
+        output.as_ref().map(|f| f.as_ref().and_then(|f| f.qp))
+    )
+    .unwrap();
+
+    let next = noisy(320, 192, false);
+    let reference = Picture::Nv12(next.clone().into()).to_screen().unwrap();
+    let recovered = enc
+        .encode_frame(
+            2,
+            &Frame::Gpu(Arc::new(TestGpuFrame::new(next))),
+            true,
+            1_000,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(recovered.key && !enc.verify_start);
+    assert!(
+        db(
+            &reference,
+            &display(&mut H264Decoder::new().unwrap(), &recovered)
+        ) >= SHARP_DB
+    );
+}
+
 #[derive(Debug)]
 struct WrongSize;
 impl GpuFrame for WrongSize {
@@ -116,7 +222,7 @@ impl GpuFrame for WrongSize {
         GpuHandle::None
     }
     fn read_nv12(&self) -> Result<Nv12, Error> {
-        Ok(noisy(192, 320))
+        Ok(noisy(192, 320, false))
     }
 }
 
@@ -206,7 +312,7 @@ fn readback_start_failed_verification_cannot_escape_on_resubmission() {
 fn readback_start_cost() {
     use std::io::Write;
     for (name, nv12) in [
-        ("noise", noisy(320, 192)),
+        ("noise", noisy(320, 192, false)),
         ("texture", gpu_frame(1280, 720).read_nv12().unwrap()),
     ] {
         let rgb = Picture::Nv12(nv12.clone().into()).to_screen().unwrap();
