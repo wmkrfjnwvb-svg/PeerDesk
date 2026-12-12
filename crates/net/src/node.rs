@@ -616,7 +616,13 @@ impl Link {
     /// 连接建立以来的时间，作为数据报的发送时间戳。
     #[must_use]
     pub fn now(&self) -> Time {
-        Time(u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX))
+        self.time_of(Instant::now())
+    }
+
+    /// 只转换本机时刻。换连接时，早于本次连接的时间最多回溯到连接起点。
+    pub(crate) fn time_of(&self, instant: Instant) -> Time {
+        let elapsed = instant.saturating_duration_since(self.started);
+        Time(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX))
     }
 
     /// 进程级的单调时间（微秒），用于跨连接的计时，例如认证失败的锁定。

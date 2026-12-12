@@ -1257,7 +1257,7 @@ pub struct ViewHandle {
     pub(super) selecting_route: bool,
     mode: ViewMode,
     events: Receiver<ViewEvent>,
-    input: tokio::sync::mpsc::Sender<InputEvent>,
+    input: tokio::sync::mpsc::Sender<controller::QueuedInput>,
     stop: watch::Sender<bool>,
     slot: Arc<FrameSlot>,
     sound: watch::Sender<bool>,
@@ -1389,7 +1389,7 @@ impl ViewHandle {
         self.mode.toggle(|| {
             // 即使本地没有按键记录也放开：工具条直发的快捷键不经过输入翻译器。
             // 若上一次 ReleaseAll 仍占着最后一个位置，此后还没有输入能入队。
-            let _ = self.input.try_send(InputEvent::ReleaseAll);
+            let _ = self.input.try_send(InputEvent::ReleaseAll.into());
         });
     }
 
@@ -1397,7 +1397,7 @@ impl ViewHandle {
     pub fn send(&self, event: InputEvent) -> bool {
         !self.host_view_only()
             && self.mode.can_send(self.input.capacity())
-            && self.input.try_send(event).is_ok()
+            && self.input.try_send(event.into()).is_ok()
     }
 
     /// 断开。线程结束时发 [`ViewEvent::Ended`]。
@@ -1567,7 +1567,7 @@ async fn view_main(
     auth: Auth,
     data_dir: PathBuf,
     sink: GuiSink,
-    input: tokio::sync::mpsc::Receiver<InputEvent>,
+    input: tokio::sync::mpsc::Receiver<controller::QueuedInput>,
     mut stop: watch::Receiver<bool>,
     ev: Emitter<ViewEvent>,
     options: VisitOptions,
@@ -1590,7 +1590,7 @@ async fn view_main(
     let meter = Arc::clone(&options.meter);
     let finished = tokio::select! {
         () = stopped(&mut stop) => None,
-        r = viewer::drive_with(&node, &identity, &policy, target, auth, env, input, options) => Some(r),
+        r = viewer::drive_queued(&node, &identity, &policy, target, auth, env, controller::InputQueue::Timed(input), options) => Some(r),
     };
     // 用户关窗口：会话在上面被丢掉，汇总从整次访问的计数取（不是一份空汇总）
     let result = finished.unwrap_or_else(|| {
