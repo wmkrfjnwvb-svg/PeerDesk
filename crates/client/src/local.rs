@@ -102,7 +102,20 @@ fn test_input(_: usize) -> Result<Box<dyn InputSink>, PlatformError> {
     Ok(Box::new(Discard))
 }
 
-/// 测试构建里的“系统”输入：什么都不做（外面的 [`TapSink`] 负责记录）。
+/// 仅观看连接不打开系统输入设备，连测试记录器也不经过。
+pub fn host_input(
+    tap: Arc<Tap>,
+    display: usize,
+    view_only: bool,
+) -> Result<Box<dyn InputSink>, String> {
+    if view_only {
+        Ok(Box::new(Discard))
+    } else {
+        local_input_on(tap, display)
+    }
+}
+
+/// 仅观看和测试共用的空输入设备。
 struct Discard;
 
 impl InputSink for Discard {
@@ -111,13 +124,15 @@ impl InputSink for Discard {
 
 /// 检查本机屏幕和键鼠能不能用（打开后马上关掉）。开启被控之前调用。
 /// 屏幕按被控端的数据目录打开（测试用来模拟锁屏）。
-pub fn check_local_in(data_dir: &std::path::Path) -> Result<(), String> {
+pub fn check_local_in(data_dir: &std::path::Path, view_only: bool) -> Result<(), String> {
     drop(local_screen_in(
         data_dir,
         CaptureOptions::default().max_fps,
         None,
     )?);
-    drop(local_input(Arc::new(Tap::default()))?);
+    if !view_only {
+        drop(local_input(Arc::new(Tap::default()))?);
+    }
     Ok(())
 }
 
@@ -242,7 +257,7 @@ mod tests {
 
     #[test]
     fn opens_or_explains_why_not() {
-        check_local_in(std::path::Path::new("")).unwrap();
+        check_local_in(std::path::Path::new(""), false).unwrap();
         let dir = std::path::Path::new("");
         assert!(local_screen_in(dir, 360, None).is_ok());
         assert!(local_screen_in(dir, 361, None).is_err());

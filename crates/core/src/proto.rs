@@ -541,6 +541,8 @@ impl Purpose {
     pub const FILES: Purpose = Purpose(1 << 2);
     /// 只开一条受限单文件流。必须完整回显 0x0c；老版本只认 FILES，控制端在发送路径前拒绝降级。
     pub const SINGLE_FILE: Purpose = Purpose(Self::FILES.0 | (1 << 3));
+    /// 仅被控端在 Accept 中标记只读画面。旧控制端忽略第 4 位，照常解码画面。
+    pub const VIEW_ONLY: Purpose = Purpose(Self::PICTURE.0 | (1 << 4));
     /// 常规会话认识的位。单文件用途不能和其他位组合。
     const KNOWN: u8 = 0b111;
 
@@ -549,6 +551,9 @@ impl Purpose {
     pub const fn from_bits(bits: u8) -> Self {
         if bits == Self::SINGLE_FILE.0 {
             return Self::SINGLE_FILE;
+        }
+        if bits == Self::VIEW_ONLY.0 {
+            return Self::VIEW_ONLY;
         }
         let known = bits & Self::KNOWN;
         if known == 0 {
@@ -574,7 +579,11 @@ impl Purpose {
     /// 其他的要包含对应的位。
     #[must_use]
     pub const fn covers(self, need: Purpose) -> bool {
-        if self.0 == Self::SINGLE_FILE.0 || need.0 == Self::SINGLE_FILE.0 {
+        if self.0 == Self::SINGLE_FILE.0
+            || need.0 == Self::SINGLE_FILE.0
+            || self.0 == Self::VIEW_ONLY.0
+            || need.0 == Self::VIEW_ONLY.0
+        {
             return self.0 == need.0;
         }
         self.picture() || self.has(need)

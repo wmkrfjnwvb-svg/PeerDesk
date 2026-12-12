@@ -97,12 +97,13 @@ impl Binding {
         self: &Arc<Self>,
         fps: u32,
         tap: Arc<crate::local::Tap>,
+        view_only: bool,
     ) -> Result<crate::source::Opened, String> {
         if !self.check() {
             return Err("显示器布局已变，请重新连接".to_owned());
         }
         let screen = crate::local::local_screen_in(&self.dir, fps, Some(&self.display))?;
-        let input = crate::local::local_input_on(tap, self.display.index)?;
+        let input = crate::local::host_input(tap, self.display.index, view_only)?;
         if !self.check() {
             return Err("显示器布局已变，请重新连接".to_owned());
         }
