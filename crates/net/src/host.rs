@@ -481,16 +481,16 @@ where
             .map_err(|_| NetError::Timeout("等待握手消息"))??;
         // 第一条 Hello：先看这次要什么、本机做不做得了，再回应
         if let (Control::Hello { purpose, .. }, Some(open)) = (&mut msg, open.take()) {
-            if scroll_only != (*purpose == Purpose::SCROLL) {
-                link.close("scroll not authorized");
-                return Ok(Admission::Refused("本机没有批准这个会话用途".into()));
-            }
             // VIEW_ONLY 是被控端的决定，不能由 Hello 指定。拒绝混合用途和独立工具连接，
             // 不让它们占用现有会话的位置，也不打开输入或文件资源。
             if *purpose == Purpose::VIEW_ONLY || (opts.view_only && *purpose != Purpose::PICTURE) {
                 let why = "被控端仅允许观看画面";
                 link.close(why);
                 return Ok(Admission::Refused(why.into()));
+            }
+            if scroll_only != (*purpose == Purpose::SCROLL) {
+                link.close("scroll not authorized");
+                return Ok(Admission::Refused("本机没有批准这个会话用途".into()));
             }
             if opts.view_only {
                 *purpose = Purpose::VIEW_ONLY;
