@@ -389,8 +389,28 @@ impl Accepted {
 /// （见 `gui/host_slots.rs`）。`link` 可以是共享的：被控端留一份，好在被替换时关掉它。
 pub async fn admit<T, F>(
     link: impl Into<Arc<Link>>,
+    opts: HostOptions,
+    open: impl FnOnce(Purpose) -> F,
+) -> Result<Admission<T>, NetError>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    admit_inner(link, opts, open, false).await
+}
+
+// 只有本机单步授权入口能启用 SCROLL，双向禁止降级。拒绝发生在打开屏幕或输入之前。
+pub(crate) async fn admit_scroll(
+    link: Arc<Link>,
+    opts: HostOptions,
+) -> Result<Admission<()>, NetError> {
+    admit_inner(link, opts, |_| std::future::ready(Ok(())), true).await
+}
+
+async fn admit_inner<T, F>(
+    link: impl Into<Arc<Link>>,
     mut opts: HostOptions,
     open: impl FnOnce(Purpose) -> F,
+    scroll_only: bool,
 ) -> Result<Admission<T>, NetError>
 where
     F: std::future::Future<Output = Result<T, String>>,
@@ -461,6 +481,10 @@ where
             .map_err(|_| NetError::Timeout("等待握手消息"))??;
         // 第一条 Hello：先看这次要什么、本机做不做得了，再回应
         if let (Control::Hello { purpose, .. }, Some(open)) = (&mut msg, open.take()) {
+            if scroll_only != (*purpose == Purpose::SCROLL) {
+                link.close("scroll not authorized");
+                return Ok(Admission::Refused("本机没有批准这个会话用途".into()));
+            }
             // VIEW_ONLY 是被控端的决定，不能由 Hello 指定。拒绝混合用途和独立工具连接，
             // 不让它们占用现有会话的位置，也不打开输入或文件资源。
             if *purpose == Purpose::VIEW_ONLY || (opts.view_only && *purpose != Purpose::PICTURE) {

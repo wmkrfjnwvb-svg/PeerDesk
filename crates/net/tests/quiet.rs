@@ -781,6 +781,7 @@ async fn host_view_only_rejects_tools_before_open_even_for_trusted_devices() {
         Purpose::SINGLE_FILE,
         Purpose::FILES.union(Purpose::PICTURE),
         Purpose::VIEW_ONLY,
+        Purpose::SCROLL,
     ] {
         let rig = rig().await;
         let mut opts = HostOptions::new(config(&rig.host_id), 30, temp_dir("no-tools"));
@@ -890,4 +891,47 @@ async fn host_view_only_keeps_picture_and_rejects_raw_input_and_side_streams() {
     assert_eq!(report.input_denied, 2);
     assert!(input.0.lock().unwrap().is_empty());
     assert_eq!(std::fs::read_dir(dst).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn scroll_one_needs_matching_approvals_and_input_permission() {
+    use peerdesk_core::changes::Rect;
+    use peerdesk_net::scroll::{self, Approval, Direction, Step};
+    let step = Step::new((1280, 720), Rect::new(0, 1, 32, 8), Direction::Down).unwrap();
+    let other = Step::new(step.size(), Rect::new(0, 1, 32, 8), Direction::Up).unwrap();
+    for (allowed, requested, digest, stable, ok) in [
+        (false, step, None, true, false),
+        (true, other, None, true, false),
+        (true, step, Some([7; 32]), true, false),
+        (true, step, None, false, false),
+        (true, step, Some([9; 32]), true, true),
+    ] {
+        let rig = rig().await;
+        let mut cfg = config(&rig.host_id);
+        cfg.auth = Auth::Password("authorized".into());
+        let mut opts = HostOptions::new(cfg, 30, PathBuf::new());
+        opts.permissions.input = allowed;
+        let mut ctrl = config(&rig.ctrl_id);
+        ctrl.auth = Auth::Password("authorized".into());
+        let calls = std::cell::Cell::new(0);
+        let grant = Approval::new(step, [9; 32], || {
+            if stable {
+                calls.set(calls.get() + 1);
+            }
+            stable
+        });
+        let (host, client) = tokio::join!(
+            scroll::serve(rig.host_link, opts, rig.ctrl_id.fingerprint(), grant),
+            scroll::request(
+                rig.ctrl_link,
+                ctrl,
+                rig.host_id.fingerprint(),
+                requested,
+                digest
+            )
+        );
+        assert_eq!(client.is_ok(), ok, "{client:?}");
+        assert_eq!(host.is_ok(), ok, "{host:?}");
+        assert_eq!(calls.get(), i32::from(ok));
+    }
 }
