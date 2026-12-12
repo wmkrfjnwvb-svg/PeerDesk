@@ -10,6 +10,8 @@
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(test, target_os = "ios"))]
+mod ios;
 pub mod decoder_setup;
 pub mod gesture;
 pub mod keymap;

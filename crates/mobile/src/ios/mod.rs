@@ -1,0 +1,216 @@
+//! Main-thread C ABI for Swift. The session and decoder run on Rust workers. No worker borrows
+//! the Swift session handle. The renderer is separately retained until the last decoder exits.
+#![allow(unsafe_code)]
+
+mod decoder;
+#[cfg(test)]
+mod tests;
+
+use crate::gesture::{Gestures, Phase, Touch, View};
+use crate::{apply, device_target, DecoderFactory, ScreenSink, Session, SinkFactory};
+#[cfg(test)]
+use decoder::Packet;
+use decoder::{AppleDecoder, Output, Present, Release};
+use peerdesk_core::frame::Picture;
+use peerdesk_core::input::{InputEvent, MAX_TEXT_LEN};
+use std::ffi::{c_char, CStr, CString};
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::Arc;
+use std::time::Duration;
+
+struct Direct;
+impl ScreenSink for Direct {
+    fn present(&mut self, _: &Picture) {}
+}
+
+struct Handle {
+    session: Session,
+    gestures: Gestures,
+}
+
+// SAFETY contract for each entry point below: the caller owns all C strings through the call,
+// passes live handles serially on the UI thread, and never reuses a pointer after pd_stop.
+unsafe fn copy_string(s: *const c_char) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    // SAFETY: The caller supplies a NUL-terminated string that lives for this call.
+    unsafe { CStr::from_ptr(s) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
+fn response(value: Option<String>) -> *mut c_char {
+    value
+        .and_then(|v| CString::new(v).ok())
+        .map_or(ptr::null_mut(), CString::into_raw)
+}
+
+#[no_mangle]
+unsafe extern "C" fn pd_start(
+    directory: *const c_char,
+    server: *const c_char,
+    code: *const c_char,
+    password: *const c_char,
+    context: usize,
+    show: Present,
+    release: Release,
+) -> *mut Handle {
+    // Take ownership before validation, so every call balances the caller's retain exactly once.
+    let output = Arc::new(Output {
+        context,
+        show,
+        release,
+    });
+    // SAFETY: All four pointers have the call-scoped lifetime described above.
+    let (Some(dir), Some(server), Some(code), Some(password)) = (unsafe {
+        (
+            copy_string(directory),
+            copy_string(server),
+            copy_string(code),
+            copy_string(password),
+        )
+    }) else {
+        return ptr::null_mut();
+    };
+    if dir.is_empty() || password.is_empty() || peerdesk_core::signal::parse_code(&code).is_none() {
+        return ptr::null_mut();
+    }
+    let decoder = DecoderFactory(Arc::new(move || {
+        Ok(Box::new(AppleDecoder::new(Arc::clone(&output))))
+    }));
+    let sink: SinkFactory = Arc::new(|| Box::new(Direct));
+    let session = Session::start_with(
+        PathBuf::from(dir),
+        move || device_target(&server, &code),
+        &password,
+        sink,
+        Some(decoder),
+    );
+    let view = View {
+        left: 0.,
+        top: 0.,
+        width: 0.,
+        height: 0.,
+    };
+    Box::into_raw(Box::new(Handle {
+        session,
+        gestures: Gestures::new(view, 8., 36.),
+    }))
+}
+
+#[no_mangle]
+unsafe extern "C" fn pd_poll(h: *const Handle) -> *mut c_char {
+    // SAFETY: No other call mutates or frees this handle while polling.
+    let event = unsafe { h.as_ref() }.and_then(|h| h.session.next_event(Duration::ZERO));
+    response(event.map(|event| event.to_json()))
+}
+
+#[no_mangle]
+unsafe extern "C" fn pd_free_string(s: *mut c_char) {
+    if !s.is_null() {
+        // SAFETY: Only pointers returned by response() are passed back, once per allocation.
+        drop(unsafe { CString::from_raw(s) });
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn pd_view(
+    h: *mut Handle,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    pixels_w: u16,
+    pixels_h: u16,
+) {
+    // SAFETY: The Swift view owns the call exclusively on the UI thread.
+    let Some(h) = (unsafe { h.as_mut() }) else {
+        return;
+    };
+    if [left, top, width, height].iter().all(|n| n.is_finite()) && width > 0. && height > 0. {
+        h.gestures.set_view(View {
+            left,
+            top,
+            width,
+            height,
+        });
+        h.session.set_view(pixels_w, pixels_h);
+    }
+}
+
+#[repr(C)]
+struct Finger {
+    id: u32,
+    x: f32,
+    y: f32,
+}
+
+#[no_mangle]
+unsafe extern "C" fn pd_touch(
+    h: *mut Handle,
+    phase: i32,
+    fingers: *const Finger,
+    count: usize,
+    time_ms: u64,
+) -> *mut c_char {
+    // SAFETY: The main thread delivers touches serially to a live handle.
+    let Some(h) = (unsafe { h.as_mut() }) else {
+        return ptr::null_mut();
+    };
+    if count == 0 {
+        return response(apply(&h.session, h.gestures.tick(time_ms)));
+    }
+    let Some(phase) = Phase::from_code(phase) else {
+        return ptr::null_mut();
+    };
+    if fingers.is_null() || count > 16 {
+        return ptr::null_mut();
+    }
+    // SAFETY: The Swift array supplies exactly count initialized elements for the call.
+    let points = unsafe { std::slice::from_raw_parts(fingers, count) };
+    let touches: Vec<_> = points
+        .iter()
+        .filter(|p| p.x.is_finite() && p.y.is_finite())
+        .map(|p| Touch {
+            id: p.id,
+            phase,
+            x: p.x,
+            y: p.y,
+            t_ms: time_ms,
+        })
+        .collect();
+    let actions = if phase == Phase::Move {
+        h.gestures.moves(&touches)
+    } else {
+        touches.iter().flat_map(|t| h.gestures.touch(t)).collect()
+    };
+    response(apply(&h.session, actions))
+}
+
+#[no_mangle]
+unsafe extern "C" fn pd_text(h: *const Handle, text: *const c_char) -> bool {
+    // SAFETY: Both arguments are valid until this call returns.
+    let (Some(h), Some(text)) = (unsafe { (h.as_ref(), copy_string(text)) }) else {
+        return false;
+    };
+    !text.is_empty() && text.len() <= MAX_TEXT_LEN && h.session.send(InputEvent::Text(text))
+}
+
+#[no_mangle]
+unsafe extern "C" fn pd_key(h: *const Handle, code: u16, down: bool) -> bool {
+    // SAFETY: The caller holds a live handle for this call.
+    unsafe { h.as_ref() }.is_some_and(|h| h.session.send(InputEvent::Key { code, down }))
+}
+
+#[no_mangle]
+unsafe extern "C" fn pd_stop(h: *mut Handle) {
+    if !h.is_null() {
+        // SAFETY: pd_start created this box. Swift invalidates the handle before this call.
+        let h = unsafe { Box::from_raw(h) };
+        let _ = h.session.send(InputEvent::ReleaseAll);
+        h.session.stop();
+    }
+}
