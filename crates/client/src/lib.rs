@@ -28,6 +28,7 @@ mod redact;
 mod remote;
 mod screen_check;
 pub mod sessionlog;
+mod snapshot;
 mod source;
 pub mod unattended;
 pub mod vault;
@@ -107,6 +108,7 @@ connect 的选项：
   --seconds <N>           会话时长（默认 5 秒）
   --send <路径>           上传一个文件或目录
   --snapshot <文件.bmp>   会话结束时把看到的画面存成图片
+  --region <x,y,w,h>      只保存指定区域（配合 --snapshot，按最后解码画面的像素，左上角为 0,0）
   --type-line <文字>      看到第一帧后把指针移到画面中央，输入这行字并回车（测试输入链路用）
   被控端需要密码时，通过环境变量 PEERDESK_PASSWORD 提供。
 
@@ -116,6 +118,7 @@ connect 的选项：
 
 screen-check 的选项：
   --out <文件.bmp>        把采集到的画面存成图片
+  --region <x,y,w,h>      只保存指定区域（配合 --out，按所选屏幕的像素，左上角为 0,0）
   --display <N>           采集第几个显示器（默认 0）
 
 sim 的选项：
