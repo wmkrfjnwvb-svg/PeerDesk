@@ -7,6 +7,11 @@
 //! desktop 世界另带 target_fps、quality、usage_mode、sender_fps（模式生效后的配置值）。
 //! 没有新显示时仍保留等待和冻结记录，不能用上阶段的画质或空样本的零延迟判达标。
 
+//! --receiver-reports <新文件.csv> 显式回放解码反馈，附表一场仅一行，阶段表不变。
+
+#[path = "desktop_metrics/peer.rs"]
+mod peer;
+
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -108,6 +113,11 @@ fn override_for(arm: Option<&str>) -> Result<Option<Startup>, &'static str> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut paths = std::env::args_os().skip(1).peekable();
+    let report = if paths.next_if(|v| v == "--receiver-reports").is_some() {
+        Some(paths.next().ok_or("缺少回报文件名")?)
+    } else {
+        None
+    };
     let arm = paths
         .peek()
         .and_then(|v| v.to_str())
@@ -123,6 +133,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if paths.peek().is_none() {
         return Err("用法：desktop_metrics <文件.world>...".into());
+    }
+    if report.is_some() && arm.is_some() {
+        return Err("解码反馈与首图实验需要分别运行".into());
+    }
+    let mut feedback = report.map(std::fs::File::create_new).transpose()?;
+    if let Some(log) = &mut feedback {
+        writeln!(log, "{}", peer::HEADER)?;
     }
     let mut output = io::stdout().lock();
     let mut desktop = None;
@@ -161,7 +178,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         let outcome = match startup {
             Some(setting) => world.run_startup(setting)?,
-            None => world.run()?,
+            None => match &mut feedback {
+                Some(log) => peer::record(&world, log)?,
+                None => world.run()?,
+            },
         };
         if events {
             for event in outcome
@@ -214,6 +234,36 @@ mod tests {
             let s = experiment(name)?;
             assert!(s.early_feedback == Some(FlightPolicy::Prefix) && s.main_cabac && s.qp == qp);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_log_bills_one_session_and_preserves_phase_count(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut input = fixture();
+        let mut log = Vec::new();
+        assert!(peer::record(&input, &mut log).is_err());
+        assert!(log.is_empty());
+        input.scenario.decode_time =
+            peerdesk_e2e::decode_time::DecodeTime::model(20_000).ok_or("invalid service")?;
+        let result = peer::record(&input, &mut log)?;
+        assert_eq!(rows(&input, &result).len(), 2);
+        let text = std::str::from_utf8(&log)?;
+        assert_eq!(text.lines().count(), 1);
+        let mut fields = text.trim_end().split(',');
+        assert_eq!(fields.next(), Some("abc"));
+        let data = fields.map(str::parse).collect::<Result<Vec<u64>, _>>()?;
+        let [offered, completed, pending, _, reverse, extra, reports, accepted, ignored, rejected] =
+            data[..]
+        else {
+            return Err("回报字段不完整".into());
+        };
+        assert_eq!(peer::HEADER.split(',').count(), data.len() + 1);
+        assert_eq!(offered, completed + pending);
+        assert!(completed > 0 && reports > 0 && reports <= completed);
+        assert_eq!(result.flow.feedback_bytes, reverse);
+        assert!(extra > 0 && extra < reverse);
+        assert!(accepted > 0 && accepted + ignored + rejected <= reports);
         Ok(())
     }
 
