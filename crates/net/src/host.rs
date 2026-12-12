@@ -1304,6 +1304,7 @@ impl Accepted {
         let end = loop {
             tokio::select! {
                 biased;
+                () = &mut stop => break STOPPED_BY_HOST.to_owned(),
                 datagram = link.recv() => match datagram {
                     Ok((header, payload)) => match header.channel {
                         // 输入：数一数，不注入、不确认。正常的控制端在这种会话里不会发。
@@ -1375,7 +1376,6 @@ impl Accepted {
                         | Control::PowerReply { .. },
                     ) => {}
                 },
-                () = &mut stop => break STOPPED_BY_HOST.to_owned(),
             }
         };
         let end = if link.peer_quit() {
