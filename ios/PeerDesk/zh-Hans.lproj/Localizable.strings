@@ -39,3 +39,27 @@
 "Relay" = "中继";
 "Copy on remote computer" = "在远程电脑上复制";
 "Paste on remote computer" = "在远程电脑上粘贴";
+
+"Display" = "显示";
+"Done" = "完成";
+"Usage mode" = "使用模式";
+"Quality" = "画质";
+"Design favors detail at up to 30 fps. Switch to Everyday to restore your frame rate preference." = "设计模式优先保留细节，最高 30 fps。切回日常后恢复之前的帧率设置。";
+"Auto uses the remote quality setting. Smooth saves data. Original still uses lossy compression." = "自动沿用被控端画质，流畅更省流量。原画仍使用有损压缩。";
+"Resolution limit" = "分辨率上限";
+"Frame rate limit" = "帧率上限";
+"These limits only affect the stream. Actual values depend on the network and both devices." = "上限只影响传输画面。实际表现取决于网络和两端设备。";
+"Live connection" = "实时连接状态";
+"Preferences last until you disconnect." = "显示偏好仅在本次会话中保留。";
+"Couldn’t send display preference" = "未能发送显示偏好";
+"Your previous choice is unchanged. Please try again." = "已保留之前的选择，请重试。";
+"OK" = "好";
+"Auto" = "自动";
+"Fit screen" = "自适应屏幕";
+"Remote native" = "跟随被控端";
+"Smooth" = "流畅";
+"HD" = "高清";
+"Ultra HD" = "超清";
+"Original" = "原画";
+"Design" = "设计";
+"Everyday" = "日常";
