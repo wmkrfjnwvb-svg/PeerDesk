@@ -41,6 +41,7 @@ use super::i18n::{effective_lang, save_lang_choice, saved_lang, strings, LangCho
 use super::launch::{Intent, Known, Plan, Quiet, Tool};
 use super::netinfo::lan_addresses;
 use super::open_state::OpenState;
+use super::picture::HostPicture;
 use super::session::{
     start_host_with, start_view_in_mode, start_watch, HostConfig, HostEvent, HostHandle, Repaint,
 };
@@ -222,6 +223,7 @@ struct App {
     port: String,
     server: ServerSettings,
     frame_rate: HostFrameRate,
+    host_picture: HostPicture,
     #[cfg(target_os = "linux")]
     hide_wallpaper: bool,
     device_code: Option<u32>,
@@ -1664,6 +1666,7 @@ impl App {
             focus_password: false,
             server: server.unwrap_or_default(),
             frame_rate: HostFrameRate::load(&data_dir),
+            host_picture: HostPicture::load(&data_dir),
             #[cfg(target_os = "linux")]
             hide_wallpaper: crate::local::hide_wallpaper(&data_dir).unwrap_or_default(),
             device_code: std::env::var(CODE_DEMO_ENV)
@@ -1806,6 +1809,7 @@ impl App {
             config,
             access.auth(),
             self.frame_rate,
+            self.host_picture,
             Arc::clone(&self.repaint),
         ));
         self.phase = HostPhase::Starting;
@@ -3120,6 +3124,43 @@ impl App {
         ui.add_space(space::S12);
     }
 
+    fn picture_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        panel(ui, p, |ui| {
+            if self.service.as_ref().is_some_and(|st| st.running) {
+                section_title(ui, s.host_quality, |_| {});
+                let _ = muted(ui, p, s.host_quality_service);
+                return;
+            }
+            let mut chosen = self.host_picture;
+            section_title(ui, s.host_quality, |ui| {
+                egui::ComboBox::from_id_salt("host-quality")
+                    .selected_text(HostPicture::label(chosen.quality, s))
+                    .show_ui(ui, |ui| {
+                        for (quality, _) in HostPicture::QUALITIES {
+                            ui.selectable_value(
+                                &mut chosen.quality,
+                                quality,
+                                HostPicture::label(quality, s),
+                            );
+                        }
+                    });
+            });
+            let _ = muted(ui, p, s.host_quality_hint);
+            if chosen != self.host_picture {
+                if let Err(e) = chosen.save(&self.data_dir) {
+                    self.status = Status::error(e.to_string());
+                    return;
+                }
+                if let Some(host) = &self.host {
+                    host.set_picture(chosen);
+                }
+                self.host_picture = chosen;
+                self.status = Status::info(s.saved);
+            }
+        });
+    }
+
     /// 桌面程序当被控端时使用。无人值守服务有单独的身份和配置目录。
     fn frame_rate_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
@@ -3187,6 +3228,8 @@ impl App {
         self.access_settings(ui, p);
         ui.add_space(space::S12);
         self.frame_rate_settings(ui, p);
+        ui.add_space(space::S12);
+        self.picture_settings(ui, p);
         ui.add_space(space::S12);
         #[cfg(target_os = "linux")]
         {

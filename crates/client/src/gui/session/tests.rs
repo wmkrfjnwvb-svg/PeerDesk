@@ -123,6 +123,12 @@ fn host_frame_rate_only_changes_new_sessions() {
         assert_eq!(next.frame_rate, rate);
         assert!(matches!(next.auth, Auth::Password(ref password) if password == "secret-pw"));
     }
+    for (quality, _) in HostPicture::QUALITIES {
+        let picture = HostPicture { quality };
+        h.set_picture(picture);
+        assert_eq!(h.shared.next_session().picture, picture);
+        assert_eq!(before.picture, HostPicture::default());
+    }
     h.set_password("new-password");
     assert_eq!(h.shared.next_session().frame_rate.resolve(60).0, 360);
     assert_eq!(before.frame_rate.resolve(60).0, 60);

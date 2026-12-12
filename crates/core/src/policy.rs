@@ -1,15 +1,28 @@
-//! 内容策略：一个使用模式（现在只有办公；以后的游戏、电影、音乐模式）就是一张参数表。
+//! 内容策略：帧率档位、画质偏好和传输预算。
 //! 发送端、帧率调节、编码器都从这里读参数，不各自写死常量；框架不变，加一个模式就是加一张表
 //! （`docs/research/L-framework.md` 4.5 节；对应 WebRTC 的 `DegradationPreference` 和 W3C `contentHint`）。
 //!
 //! 只收现在真正用到的参数。游戏模式要的“保帧率”降级顺序、帧内刷新代替关键帧、电影模式的缓冲，
 //! 做的时候再加字段，并在 e2e 里加对应的场景（例如 4K144、100 Mbps）守住。
 
+/// 发送画质。自动保持原来的办公策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Quality {
+    #[default]
+    Auto,
+    Smooth,
+    Hd,
+    Ultra,
+    Original,
+}
+
 /// 一个模式的参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentPolicy {
     /// 名字（日志、详情面板用）。
     pub name: &'static str,
+    /// 手动档只收紧带宽和大帧时限。自动保留调用方原先的策略。
+    pub quality: Quality,
     /// 帧率档位，从高到低：帧率调节只在这些档位里升降，最后一档是下限。
     pub fps_steps: &'static [u32],
     /// 起步码率（bps）：连接时还不知道链路多快，第一个关键帧按它编；之后按第一个关键帧的包串测得的
@@ -31,6 +44,7 @@ impl ContentPolicy {
     /// 办公：看的是文字，清晰度最后让步（画质 → 帧率 → 分辨率），帧率 5–60。
     pub const OFFICE: Self = Self {
         name: "办公",
+        quality: Quality::Auto,
         fps_steps: &[60, 30, 20, 15, 10, 8, 5],
         // 1 Mbps（原来 4 Mbps）：窄带上按 4 Mbps 编第一个关键帧，微软 8 条真实轨迹首帧平均 935 ms、最慢 2.2 秒；
         // 1 Mbps 时平均 295 ms，卡顿也最少（500 kbps 首帧 74 ms 但卡顿多，2 Mbps 556 ms）；快链路上没有代价
@@ -51,6 +65,41 @@ impl ContentPolicy {
         fps_steps: &[360, 240, 144, 120, 90, 60, 48, 30, 24, 20, 15, 10, 8, 5],
         ..Self::OFFICE
     };
+
+    /// 从原有策略派生一次。选择画质不改变帧率档位，也不强制起步码率或编码 QP。
+    #[must_use]
+    pub fn with_quality(self, quality: Quality) -> Self {
+        let (name, ceiling, deadline) = match quality {
+            Quality::Auto => return self,
+            Quality::Smooth => ("流畅", 4_000_000, 50_000),
+            Quality::Hd => ("高清", 10_000_000, 75_000),
+            Quality::Ultra => ("超清", 18_000_000, 90_000),
+            Quality::Original => ("原画", 30_000_000, 100_000),
+        };
+        let max_bps = self.max_bps.min(ceiling);
+        Self {
+            name,
+            quality,
+            max_bps,
+            start_bps: self.start_bps.min(max_bps),
+            big_frame_us: if self.big_frame_us == 0 {
+                deadline
+            } else {
+                self.big_frame_us.min(deadline)
+            },
+            ..self
+        }
+    }
+
+    /// 自动档不覆盖实验世界或已有调用方的显式上限。
+    #[must_use]
+    pub fn limit_bps(&self, existing: u64) -> u64 {
+        if self.quality == Quality::Auto {
+            existing
+        } else {
+            existing.min(self.max_bps)
+        }
+    }
 
     /// 帧率下限（档位的最后一档）。
     #[must_use]
@@ -84,5 +133,33 @@ mod tests {
             ..ContentPolicy::OFFICE
         };
         assert_eq!(empty.min_fps(), 1);
+    }
+
+    #[test]
+    fn quality_never_relaxes_the_link_or_keyframe_budget() {
+        for base in [ContentPolicy::OFFICE, ContentPolicy::FIXED_TARGET] {
+            assert_eq!(base.with_quality(Quality::Auto), base);
+            for (q, ceiling, deadline) in [
+                (Quality::Smooth, 4_000_000, 50_000),
+                (Quality::Hd, 10_000_000, 75_000),
+                (Quality::Ultra, 18_000_000, 90_000),
+                (Quality::Original, 30_000_000, 100_000),
+            ] {
+                let p = base.with_quality(q);
+                assert_eq!((p.max_bps, p.big_frame_us), (ceiling, deadline));
+                assert_eq!(p.fps_steps, base.fps_steps);
+                assert_eq!((p.start_bps, p.max_qp), (base.start_bps, base.max_qp));
+                let limited = ContentPolicy {
+                    max_bps: 700_000,
+                    big_frame_us: 30_000,
+                    ..base
+                }
+                .with_quality(q);
+                assert_eq!(
+                    (limited.start_bps, limited.max_bps, limited.big_frame_us),
+                    (700_000, 700_000, 30_000)
+                );
+            }
+        }
     }
 }

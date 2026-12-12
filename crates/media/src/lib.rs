@@ -1146,6 +1146,8 @@ impl MfDecodeProbe {
 pub struct H264Encoder {
     fps: u32,
     max_bps: u64,
+    /// 手动画质时，按像素估算的硬件下限也不能突破已选上限。
+    limit_hw_floor: bool,
     /// 软件编码后端（现在是 openh264；硬件编码器搬到同一个接口之后，硬件、软件走同一条路）。
     soft: Box<dyn EncoderBackend>,
     /// 交给软件后端的帧的编号（对号用）。
@@ -1300,6 +1302,7 @@ impl H264Encoder {
         Self {
             fps: fps.max(1),
             max_bps: max_bps.clamp(MIN_BPS, u64::from(u32::MAX)),
+            limit_hw_floor: false,
             soft: Box::new(soft::OpenH264Backend::new()),
             soft_token: 0,
             bps: 0,
@@ -1385,7 +1388,9 @@ impl H264Encoder {
 
     /// 按内容策略设 QP 上限和大帧时限（见 [`ContentPolicy`]）。
     #[must_use]
-    pub fn with_policy(self, policy: &ContentPolicy) -> Self {
+    pub fn with_policy(mut self, policy: &ContentPolicy) -> Self {
+        self.max_bps = policy.limit_bps(self.max_bps).max(MIN_BPS);
+        self.limit_hw_floor = policy.quality != peerdesk_core::policy::Quality::Auto;
         self.with_max_qp(policy.max_qp)
             .with_big_frame_us(policy.big_frame_us)
     }
@@ -1409,7 +1414,12 @@ impl H264Encoder {
 
     /// 交给硬件编码器的码率：不低于“放得下一帧”的下限（按尺寸算的，和丢过帧之后学到的，取大的）。
     fn hw_bps(&self, bps: u64, w: usize, h: usize) -> u64 {
-        bps.max(hw_floor_bps(w, h)).max(self.hw_floor)
+        let requested = bps.max(hw_floor_bps(w, h)).max(self.hw_floor);
+        if self.limit_hw_floor {
+            requested.min(self.max_bps)
+        } else {
+            requested
+        }
     }
 
     /// 硬件出错：改用软件编码（从关键帧开始）；过一阵再试硬件，试够了次数就一直用软件。
@@ -3924,6 +3934,18 @@ mod tests {
         assert_eq!(hw_floor_bps(2880, 1800), 1_036_800);
         assert_eq!(hw_floor_bps(1920, 1080), 414_720);
         assert_eq!(hw_floor_bps(0, 0), 0);
+    }
+
+    #[test]
+    fn manual_quality_bounds_both_software_and_hardware_requests() {
+        let policy = ContentPolicy::OFFICE.with_quality(peerdesk_core::policy::Quality::Smooth);
+        for cap in [700_000, 30_000_000] {
+            let enc = H264Encoder::with_max_bps(60, cap).with_policy(&policy);
+            let expected = cap.min(4_000_000);
+            assert_eq!(enc.encode_bps(1_000_000), expected);
+            assert_eq!(enc.hw_bps(100_000, 7680, 4320), expected);
+            assert_eq!(enc.big_frame_us, 50_000);
+        }
     }
 
     /// 读回显卡画面的时间单独记（等显卡，不是 CPU 在算）；CPU 上转换的画面没有这一项。
