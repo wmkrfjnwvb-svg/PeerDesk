@@ -20,11 +20,18 @@ struct RemoteScreen: View {
                 connectionProgress
             } else if collapsed {
                 Button { collapsed = false } label: {
-                    Image(systemName: "chevron.down").frame(width: 44, height: 44)
-                        .background(.ultraThinMaterial, in: Circle())
+                    HStack(spacing: 0) {
+                        if session.controls.access != .control {
+                            AccessLabel(access: session.controls.access)
+                                .font(.caption.bold()).padding(.leading, 12)
+                        }
+                        Image(systemName: "chevron.down").frame(width: 44, height: 44)
+                            .accessibilityLabel("Show toolbar")
+                    }
+                    .background(.ultraThinMaterial, in: Capsule())
                 }
                 .padding(8)
-                .accessibilityLabel("Show toolbar")
+                .accessibilityElement(children: .combine)
             }
         }
         .preferredColorScheme(.dark)
@@ -34,8 +41,8 @@ struct RemoteScreen: View {
         .sheet(isPresented: $showDisplay) {
             DisplayPanel(session: session)
         }
-        .onChange(of: session.controls.available.any) { _, available in
-            if !available { showDisplay = false }
+        .onChange(of: session.connected) { _, connected in
+            if !connected { showDisplay = false }
         }
         .confirmationDialog("Disconnect?", isPresented: $confirm) {
             Button("Disconnect", role: .destructive) { session.stop() }
@@ -71,13 +78,11 @@ struct RemoteScreen: View {
             HStack(spacing: 4) {
                 Text(verbatim: session.name).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
-                if session.controls.available.any {
-                    Button { showDisplay = true } label: {
-                        Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Display")
+                Button { showDisplay = true } label: {
+                    Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("Display and control")
                 if session.controls.access == .control {
                     Button { session.setTyping(!session.controls.typing, from: inputID) } label: {
                         Image(systemName: "keyboard").frame(width: 44, height: 44)
@@ -96,16 +101,32 @@ struct RemoteScreen: View {
                 .foregroundStyle(.pink)
                 .accessibilityLabel("Disconnect")
             }
-            HStack {
-                Circle().fill(Color.mint).frame(width: 7, height: 7)
-                Text(verbatim: session.metrics).font(.caption.monospacedDigit())
-            }
+            connectionStatus
             if !session.notice.isEmpty {
                 Text(verbatim: session.notice).font(.footnote).foregroundStyle(.yellow)
             }
         }
         .padding(.horizontal, 14).padding(.bottom, 10)
         .background(Color(red: 0.07, green: 0.12, blue: 0.19))
+    }
+
+    private var connectionStatus: some View {
+        let route = HStack {
+            Circle().fill(Color.mint).frame(width: 7, height: 7)
+            Text(verbatim: session.metrics).font(.caption.monospacedDigit())
+        }
+        let status = AccessLabel(access: session.controls.access).font(.caption.bold())
+        return ViewThatFits(in: .horizontal) {
+            HStack {
+                route.fixedSize()
+                Spacer(minLength: 4)
+                status.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                status
+                route
+            }
+        }
     }
 
     private var shortcuts: some View {

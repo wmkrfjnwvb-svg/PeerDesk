@@ -47,7 +47,6 @@ enum SessionEvent: Decodable {
 struct DisplayAvailability: Decodable, Equatable {
     let fps, picture, resolution: Bool
     static let none = Self(fps: false, picture: false, resolution: false)
-    var any: Bool { fps || picture || resolution }
 }
 
 enum FrameRate: Int32, CaseIterable {
@@ -125,6 +124,10 @@ struct SessionControls {
 
     mutating func setTyping(_ enabled: Bool) {
         typing = enabled && access == .control
+    }
+
+    func acceptsTouch(from id: UUID) -> Bool {
+        id == inputID && access != .pending
     }
 
     func acceptsKey(from id: UUID) -> Bool {

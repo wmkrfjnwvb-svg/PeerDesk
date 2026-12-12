@@ -10,6 +10,7 @@ struct DisplayPanel: View {
     var body: some View {
         NavigationStack {
             Form {
+                inputSection
                 if controls.available.picture {
                     Section {
                         option("Usage mode", icon: "slider.horizontal.3", controls.mode, DisplayChange.mode)
@@ -55,14 +56,14 @@ struct DisplayPanel: View {
                     Text("Preferences last until you disconnect.")
                 }
             }
-            .navigationTitle("Display")
+            .navigationTitle("Display and control")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
-            .alert("Couldn’t send display preference", isPresented: $rejected) {
+            .alert("Couldn’t change session settings", isPresented: $rejected) {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text("Your previous choice is unchanged. Please try again.")
@@ -71,6 +72,33 @@ struct DisplayPanel: View {
         .tint(.cyan)
         .preferredColorScheme(.dark)
         .presentationDragIndicator(.visible)
+    }
+
+    private var inputSection: some View {
+        Section {
+            switch controls.access {
+            case .restricted, .pending:
+                AccessLabel(access: controls.access)
+                    .frame(minHeight: 44)
+            case .control, .viewOnly:
+                Toggle(isOn: Binding(
+                    get: { controls.access == .viewOnly },
+                    set: { if !session.setViewOnly($0) { rejected = true } }
+                )) {
+                    Label("View only", systemImage: "eye")
+                }
+                .frame(minHeight: 44)
+            }
+        } footer: {
+            switch controls.access {
+            case .pending:
+                Text("Input is paused until the remote computer confirms access.")
+            case .restricted:
+                Text("Only the remote computer can allow control. You can still pinch to zoom and swipe to pan.")
+            case .control, .viewOnly:
+                Text("View only pauses remote input. You can still pinch to zoom and swipe to pan.")
+            }
+        }
     }
 
     private func option<Value: DisplayOption>(
@@ -109,6 +137,23 @@ struct DisplayPanel: View {
         }
         .accessibilityLabel(Text(title))
         .accessibilityValue(Text(verbatim: current.title))
+    }
+}
+
+struct AccessLabel: View {
+    let access: RemoteAccess
+
+    var body: some View {
+        switch access {
+        case .control:
+            EmptyView()
+        case .viewOnly:
+            Label("View only", systemImage: "eye.fill").foregroundStyle(.cyan)
+        case .restricted:
+            Label("View only · host", systemImage: "lock.fill").foregroundStyle(.orange)
+        case .pending:
+            Label("Checking access…", systemImage: "hourglass").foregroundStyle(.secondary)
+        }
     }
 }
 
