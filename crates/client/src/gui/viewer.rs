@@ -48,6 +48,8 @@ pub struct Outcome {
     pub open_terminal: bool,
     /// 这一帧里按了粘贴（Ctrl/Cmd+V）：剪贴板里是文件时，由主程序决定要不要走文件通道。
     pub pasted: bool,
+    /// 来自系统文件提供器的实际粘贴，需要文件管理连接。
+    pub need_files: bool,
     /// 关窗口时选了“结束传输并关闭”：主程序结束这台设备上还没传完的任务。
     pub stop_transfers: bool,
     /// 打不通时的弹框里勾了“以后打不通时自动用中继”并选了用中继：主程序把设置改成自动用中继。
@@ -79,6 +81,8 @@ pub struct Viewer {
     show_upgrade: bool,
     /// 剪贴板提示和它出现的时刻（显示几秒后消失）。
     clip_toast: Option<(String, Instant)>,
+    paste_window: Option<super::clipboard_window::PasteWindow>,
+    keep_files: bool,
     /// 这台设备上还没传完的文件数（主程序每帧告诉它）：关窗口时要问“继续在后台传吗”。
     busy_transfers: usize,
     /// 正在问“继续在后台传吗”。
@@ -307,6 +311,8 @@ impl Viewer {
             started: Instant::now(),
             show_upgrade: false,
             clip_toast: None,
+            paste_window: None,
+            keep_files: false,
             busy_transfers: 0,
             closing: false,
             peer_os: PeerOs::Unknown,
@@ -624,6 +630,28 @@ impl Viewer {
         self.handle.files_link()
     }
 
+    /// 首次用到文件管理后，在同一画面会话存活期间保留连接。
+    pub fn keeps_file_session(&self) -> bool {
+        self.keep_files && !self.is_quiet() && super::launch::alive(self.phase())
+    }
+
+    /// 只接受与画面同设备的文件连接，网络层会再次核对认证指纹。
+    pub fn supply_file_link(&self, sessions: &[super::files_window::Session]) {
+        let Some(window) = &self.paste_window else {
+            return;
+        };
+        if !window.task.needs_link() {
+            return;
+        }
+        if let Some(link) = sessions
+            .iter()
+            .filter(|s| s.title == self.title)
+            .find_map(|s| s.link.clone())
+        {
+            window.task.attach(link);
+        }
+    }
+
     /// 这台设备上还没传完的文件数（关窗口时用）。
     pub fn set_busy_transfers(&mut self, n: usize) {
         self.busy_transfers = n;
@@ -656,11 +684,20 @@ impl Viewer {
             open_files: false,
             open_terminal: false,
             pasted: false,
+            need_files: false,
             stop_transfers: false,
             relay_auto: false,
         };
         for event in self.handle.poll() {
             if let super::session::ViewEvent::Clipboard(note) = &event {
+                if let peerdesk_net::clipsync::ClipNote::Transfer(task) = note {
+                    if task.needs_link() {
+                        outcome.need_files = true;
+                        self.keep_files = true;
+                    }
+                    self.paste_window =
+                        Some(super::clipboard_window::PasteWindow::new(task.clone()));
+                }
                 if let Some(text) = super::state::clip_message(note, s) {
                     self.clip_toast = Some((text, Instant::now()));
                 }
@@ -1453,6 +1490,11 @@ impl Viewer {
                 });
             if !open {
                 self.overlay = false;
+            }
+        }
+        if let Some(window) = &mut self.paste_window {
+            if !window.show(ctx, s, &self.peer_name) {
+                self.paste_window = None;
             }
         }
         outcome.pasted = super::paste::FILE_CHANNEL_PASTE

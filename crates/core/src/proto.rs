@@ -363,6 +363,7 @@ impl Caps {
             | Self::CLIPBOARD.0
             | Self::AUDIO.0
             | Self::CLIPBOARD_FILES.0
+            | Self::CLIPBOARD_PULL.0
             | Self::FEC_RS.0
             | Self::HOST_STATS.0
             | Self::STAGE_TIMING.0
@@ -898,6 +899,7 @@ mod tests {
             ("CLIPBOARD", Caps::CLIPBOARD),
             ("AUDIO", Caps::AUDIO),
             ("CLIPBOARD_FILES", Caps::CLIPBOARD_FILES),
+            ("CLIPBOARD_PULL", Caps::CLIPBOARD_PULL),
             ("FEC_RS", Caps::FEC_RS),
             ("HOST_STATS", Caps::HOST_STATS),
             ("FILE_BROWSE", Caps::FILE_BROWSE),

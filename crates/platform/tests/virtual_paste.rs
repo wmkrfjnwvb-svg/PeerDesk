@@ -20,7 +20,7 @@ use peerdesk_net::{Identity, Link, Node};
 use peerdesk_platform::clipboard::{pack_paths, unpack_to};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -30,6 +30,8 @@ use tokio::sync::mpsc;
 struct Board {
     version: AtomicU64,
     reads: AtomicU64,
+    cancel: AtomicBool,
+    fail: AtomicBool,
     paths: Mutex<Vec<PathBuf>>,
     offered: Mutex<Option<FileOffer>>,
     link: Mutex<Option<Arc<Link>>>,
@@ -84,10 +86,16 @@ impl SystemClipboard for Board {
         panic!("按需文件不能覆盖原生剪贴板")
     }
     fn materialize(&self, clip: &Clip, dir: &Path) -> Result<Vec<PathBuf>, String> {
+        if self.fail.swap(false, Ordering::SeqCst) {
+            return Err("磁盘空间不足".into());
+        }
         unpack_to(&clip.data, dir)
     }
     fn note(&self, n: ClipNote) {
         if let ClipNote::Transfer(task) = n {
+            if self.cancel.swap(false, Ordering::SeqCst) {
+                task.cancel();
+            }
             if task.needs_link() {
                 task.attach(self.link.lock().unwrap().clone().unwrap());
             }
@@ -227,6 +235,32 @@ async fn only_pasting_transfers_files_in_both_directions() {
         }
         assert_eq!(c.tasks.lock().unwrap().len(), 3);
         std::fs::remove_dir_all(root).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cancelled_and_failed_pastes_never_report_success_and_do_not_break_the_next_copy() {
+    let (h, c) = (Arc::new(Board::default()), Arc::new(Board::default()));
+    with_session(h.clone(), c.clone(), async {
+        let path = std::env::temp_dir().join(format!("paste-cancel-{}.txt", std::process::id()));
+        std::fs::write(&path, vec![1; 2_100_000]).unwrap();
+        h.fail.store(true, Ordering::SeqCst);
+        c.copy(vec![path.clone()]);
+        assert!(fetch(h.offer().await).await.is_err());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(matches!(c.tasks.lock().unwrap()[0].result(), Some(Err(_))));
+        for (source, dest) in [(&h, &c), (&c, &h)] {
+            c.cancel.store(true, Ordering::SeqCst);
+            source.copy(vec![path.clone()]);
+            assert!(fetch(dest.offer().await).await.is_err());
+        }
+        std::fs::write(&path, b"recovered").unwrap();
+        c.copy(vec![path.clone()]);
+        let out = fetch(h.offer().await).await.unwrap();
+        assert_eq!(std::fs::read(&out[0]).unwrap(), b"recovered");
+        std::fs::remove_dir_all(out[0].parent().unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
     })
     .await;
 }

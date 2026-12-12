@@ -22,6 +22,8 @@ pub enum FileAction {
     },
     /// 控制端已将文件传到被控端自己创建的暂存目录。
     Uploaded { id: u32 },
+    /// 暂存与完整性检查已结束。不能把本机写入 QUIC 队列当作对方成功。
+    Receipt { id: u32, ok: bool },
     /// 接收方取消读取。
     Stop { id: u32 },
     /// 源端取消或替换了这次复制。
@@ -77,6 +79,9 @@ impl FileAction {
             Self::Uploaded { id } => {
                 w.u8(5).u32(*id);
             }
+            Self::Receipt { id, ok } => {
+                w.u8(8).u32(*id).u8(u8::from(*ok));
+            }
             Self::Stop { id } => {
                 w.u8(6).u32(*id);
             }
@@ -130,6 +135,14 @@ impl FileAction {
             5 => Self::Uploaded { id },
             6 => Self::Stop { id },
             7 => Self::Withdraw { id },
+            8 => Self::Receipt {
+                id,
+                ok: match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::Inconsistent("文件粘贴确认无效")),
+                },
+            },
             other => return Err(Error::UnknownMessage(other)),
         };
         if r.remaining() != 0 {
@@ -163,6 +176,8 @@ mod tests {
                 paths: vec![("/a".into(), "目录".into())],
             },
             FileAction::Uploaded { id: 7 },
+            FileAction::Receipt { id: 7, ok: true },
+            FileAction::Receipt { id: 7, ok: false },
             FileAction::Stop { id: 7 },
             FileAction::Withdraw { id: 7 },
         ];

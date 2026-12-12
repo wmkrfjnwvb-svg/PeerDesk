@@ -1528,7 +1528,14 @@ impl App {
                 purpose: v.purpose(),
             })
             .collect();
-        let idle = super::launch::idle(&list, &self.terminal.devices(), &self.files.devices());
+        let mut files = self.files.devices();
+        files.extend(
+            self.views
+                .iter()
+                .filter(|(v, _)| v.keeps_file_session())
+                .map(|(v, _)| v.title().to_owned()),
+        );
+        let idle = super::launch::idle(&list, &self.terminal.devices(), &files);
         let gone: Vec<usize> = idle.iter().filter_map(|i| quiet.get(*i).copied()).collect();
         // 从后往前删，下标不乱；丢掉 Viewer 就断开连接
         for i in gone.into_iter().rev() {
@@ -3664,6 +3671,7 @@ impl eframe::App for App {
         let mut open_files = None;
         let mut open_terminal = None;
         let mut pasted = None;
+        let mut file_requests = Vec::new();
         let mut stopped: Vec<String> = Vec::new();
         let mut relay_auto = false;
         // 重启对方电脑后在等它回来的窗口：把订阅看到的对方状态交给它
@@ -3687,6 +3695,9 @@ impl eframe::App for App {
             }
             if outcome.open_terminal {
                 open_terminal = Some((viewer.title().to_owned(), viewer.origin().cloned()));
+            }
+            if outcome.need_files {
+                file_requests.push((viewer.title().to_owned(), viewer.origin().cloned()));
             }
             if outcome.pasted {
                 pasted = Some((
@@ -3718,6 +3729,9 @@ impl eframe::App for App {
                 self.status = Status::error(e.to_string());
             }
         }
+        for (title, origin) in file_requests {
+            let _ = self.ensure_beside(&title, origin, Intent::Files, false);
+        }
         if let Some((title, origin, name)) = pasted {
             self.on_paste(&title, origin, &name);
         }
@@ -3736,6 +3750,9 @@ impl eframe::App for App {
                 phase: viewer.phase().clone(),
             })
             .collect();
+        for (viewer, _) in &self.views {
+            viewer.supply_file_link(&sessions);
+        }
         self.files.show(ctx, &sessions);
         // 终端：走这台设备自己的终端连接（所有标签共用一条）
         if let Some((title, origin)) = open_terminal {

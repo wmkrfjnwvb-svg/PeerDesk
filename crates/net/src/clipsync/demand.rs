@@ -33,13 +33,6 @@ struct Bulk {
     task: FileTransfer,
     result: tokio::task::JoinHandle<Result<(), String>>,
 }
-impl Drop for Bulk {
-    fn drop(&mut self) {
-        if self.task.result().is_none() {
-            self.task.cancel();
-        }
-    }
-}
 
 pub(super) struct Demand {
     side: Option<Side>,
@@ -185,6 +178,17 @@ impl Demand {
                 }
             }
             FileAction::Fetch { id, destination } => self.serve(id, destination, sender).await?,
+            FileAction::Receipt { id, ok } => {
+                if self.source.as_ref().is_some_and(|s| s.id == id) {
+                    if let Some((_, t)) = self.inline.take_if(|(sending, _)| *sending) {
+                        t.finish(if ok {
+                            Ok(())
+                        } else {
+                            Err("对方未能保存文件，请检查磁盘空间和写入权限".into())
+                        });
+                    }
+                }
+            }
             FileAction::Stop { id } => {
                 if self.source.as_ref().is_some_and(|s| s.id == id) {
                     sender.discard();
@@ -216,15 +220,29 @@ impl Demand {
                 if matches!(self.side, Some(Side::Host { .. }))
                     && self.pending.as_ref().is_some_and(|p| p.pull.id == id)
                 {
-                    self.done_dir();
+                    let ok = self.done_dir();
+                    self.send(FileAction::Receipt { id, ok })?;
                 }
             }
         }
         Ok(())
     }
-    fn done_dir(&mut self) {
-        if let Some(wait) = &self.pending {
-            self.finish(staged_files(&wait.dir).map_err(|e| e.to_string()));
+    fn done_dir(&mut self) -> bool {
+        let Some(wait) = &self.pending else {
+            return false;
+        };
+        let files = staged_files(&wait.dir)
+            .map_err(|e| e.to_string())
+            .and_then(|files| self.verify_count(files));
+        let ok = files.is_ok();
+        self.finish(files);
+        ok
+    }
+    fn verify_count(&self, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+        if self.remote.map(|r| usize::from(r.1)) == Some(paths.len()) {
+            Ok(paths)
+        } else {
+            Err("文件未全部送达".into())
         }
     }
     async fn serve(
@@ -337,7 +355,11 @@ impl Demand {
         }
         if let Some(mut b) = self.bulk.take_if(|b| b.result.is_finished()) {
             let result = (&mut b.result).await.unwrap_or_else(|e| Err(e.to_string()));
-            b.task.finish(result.clone());
+            if b.upload && result.is_ok() {
+                self.inline = Some((true, b.task.clone()));
+            } else if b.upload || result.is_err() {
+                b.task.finish(result.clone());
+            }
             if b.upload {
                 self.send(if result.is_ok() {
                     FileAction::Uploaded { id: b.id }
@@ -347,7 +369,11 @@ impl Demand {
             } else if let Err(e) = result {
                 self.finish(Err(e));
             } else {
-                self.done_dir();
+                b.task.finish(if self.done_dir() {
+                    Ok(())
+                } else {
+                    Err("文件未全部送达".into())
+                });
             }
         }
         Ok(())
@@ -376,16 +402,27 @@ impl Demand {
             if let ClipMsg::Chunk { data, .. } = msg {
                 t.advance(u64::try_from(data.len()).unwrap_or(0));
             }
-            if sending && matches!(msg, ClipMsg::Done { .. }) {
-                t.finish(Ok(()));
-                self.inline = None;
-            }
         }
     }
     pub async fn materialize(&mut self, clip: Clip) -> Result<(), NetError> {
         if let Some(wait) = self.pending.as_ref().filter(|w| !w.names.is_empty()) {
+            let id = wait.pull.id;
             let dir = wait.dir.clone();
-            let result = blocking(&self.clipboard, move |c| c.materialize(&clip, &dir)).await?;
+            let result = if self
+                .inline
+                .as_ref()
+                .is_some_and(|(_, task)| task.cancelled())
+            {
+                Err("已取消".into())
+            } else {
+                blocking(&self.clipboard, move |c| c.materialize(&clip, &dir))
+                    .await?
+                    .and_then(|paths| self.verify_count(paths))
+            };
+            self.send(FileAction::Receipt {
+                id,
+                ok: result.is_ok(),
+            })?;
             if let Some((_, task)) = self.inline.take() {
                 task.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
             }

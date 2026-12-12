@@ -224,6 +224,7 @@ pub(crate) async fn negotiated(
     let mut transfer: Option<(std::time::Instant, u64)> = None;
     loop {
         if outgoing.is_none() {
+            demand.tick(&mut sender).await?;
             outgoing = demand.next_msg().or_else(||sender.next_msg()).map(|msg| {
                 demand.observe(&msg,true);
                 match &msg {
@@ -307,7 +308,6 @@ pub(crate) async fn negotiated(
             }
             Some(pull) = demand.pulls.recv() => { demand.request(pull)?; }
             _ = tick.tick() => {
-                demand.tick(&mut sender).await?;
                 let count = blocking(&clipboard, |c| c.change_count()).await?;
                 if count != seen {
                     seen = count;
