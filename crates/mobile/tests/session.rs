@@ -519,6 +519,15 @@ fn events_become_one_line_of_json() {
 }
 
 #[test]
+fn mac_event_matches_the_phone_shortcut_fixture() {
+    let event =
+        peerdesk_net::viewer::ViewEvent::Peer(peerdesk_core::proto::PeerOs::Mac, "mini".into());
+    let json = Event::from_view(event).unwrap().to_json();
+    let fixture = include_str!("../../../android/app/src/test/resources/mac-peer.json");
+    assert_eq!(json, fixture.trim());
+}
+
+#[test]
 fn view_events_become_ui_events() {
     use peerdesk_net::viewer::ViewEvent;
     // 免费额度的通知：带上原因代号

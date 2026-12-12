@@ -49,7 +49,7 @@ fun parseEvent(line: String?): CoreEvent? {
             "peer" -> CoreEvent.Peer(
                 os = when (o.optString("os")) {
                     "Windows" -> PeerOs.Windows
-                    "MacOs" -> PeerOs.MacOs
+                    "Mac", "MacOs" -> PeerOs.MacOs
                     "Linux" -> PeerOs.Linux
                     else -> PeerOs.Unknown
                 },

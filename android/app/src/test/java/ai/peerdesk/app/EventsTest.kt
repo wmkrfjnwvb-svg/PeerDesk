@@ -1,5 +1,6 @@
 package ai.peerdesk.app
 
+import android.view.KeyEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -14,6 +15,17 @@ class EventsTest {
     @Test fun peerMac() {
         val e = parseEvent("""{"type":"peer","os":"MacOs","name":"mini"}""")
         assertEquals(CoreEvent.Peer(PeerOs.MacOs, "mini"), e)
+    }
+
+    @Test fun rustMacPeerUsesCommandForCopyAndPaste() {
+        val json = requireNotNull(javaClass.getResourceAsStream("/mac-peer.json")).bufferedReader().use { it.readText() }
+        val event = parseEvent(json) as CoreEvent.Peer
+        assertTrue(metaLabelIsCmd(event.os))
+        for (key in listOf(KeyEvent.KEYCODE_C, KeyEvent.KEYCODE_V)) {
+            val chord = ShortcutBarState.shortcut(event.os, key)
+            assertEquals(KeyAction(KeyEvent.KEYCODE_META_LEFT, true), chord.first())
+            assertEquals(KeyAction(KeyEvent.KEYCODE_META_LEFT, false), chord.last())
+        }
     }
 
     @Test fun peerUnknownOs() {
