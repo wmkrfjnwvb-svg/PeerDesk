@@ -474,3 +474,77 @@ fn wheel_reaches_the_last_note_without_moving_the_tabs_or_changing_a_setting() {
     assert!(!w.viewer.original);
     assert_eq!(w.viewer.handle.view_fps(), ViewFps::Adaptive);
 }
+
+#[test]
+fn monitor_preview_is_read_only_and_only_the_scrolled_row_selects_its_identity() {
+    use super::{monitor_map, Monitor};
+    // 同一位置、尺寸，只有输出身份不同。用位置或尺寸反查会选错。
+    let monitor = |i: u8| Monitor::new(&format!("panel-{i}"), -800, 0, 800, 600, 1.);
+    let list: Vec<_> = (1..=16).map(monitor).collect();
+    for zh in [true, false] {
+        let w = Window::new(zh, vec2(320., 240.));
+        let s = w.strings;
+        let draw = |events| {
+            let mut selected = None;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, w.area)),
+                events,
+                ..Default::default()
+            };
+            let frame = w.ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    selected =
+                        monitor_map::show(ui, &w.palette, s, w.area, Some(monitor(1)), &list);
+                    assert!(ui.min_rect().bottom() <= w.area.y);
+                });
+            });
+            (frame, selected)
+        };
+        let click = |pos| {
+            let mut result = None;
+            for pressed in [true, false] {
+                let (_, chosen) = draw(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+                result = result.or(chosen);
+            }
+            result
+        };
+        let (first, _) = draw(vec![]);
+        let key = locate(&first, "16");
+        assert!(key.is_positive());
+        assert!(click(key.center()).is_none());
+        let active = locate(
+            &first,
+            &format!("{} 1  ·  800×600  (-800, 0)", s.primary_monitor),
+        );
+        assert!(active.is_positive());
+        assert!(click(active.center()).is_none());
+        let (_, chosen) = draw(vec![
+            Event::PointerMoved(active.center()),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Page,
+                delta: vec2(0., -32.),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert!(chosen.is_none());
+        for _ in 0..24 {
+            assert!(draw(vec![]).1.is_none());
+        }
+        let (last, _) = draw(vec![]);
+        assert_eq!(locate(&last, "16"), key);
+        let row = locate(
+            &last,
+            &format!("{} 16  ·  800×600  (-800, 0)", s.monitor_label),
+        );
+        assert!(row.is_positive());
+        assert_eq!(click(row.center()), Some(monitor(16)));
+    }
+}

@@ -45,41 +45,38 @@ impl MenuInput {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
     }
-}
 
-pub(super) fn popup(
-    ui: &Ui,
-    button: &egui::Response,
-    viewer: &mut Viewer,
-    s: &Strings,
-    p: &Palette,
-) -> MenuInput {
-    let ctx = ui.ctx();
-    let menu = egui::Popup::menu(button)
-        .id(egui::Id::new(("display-settings", viewer.id)))
-        .sense(egui::Sense::CLICK)
-        .frame(egui::Frame::popup(ui.style()).inner_margin(theme::pad(space::S14, space::S14)))
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    let id = menu.get_id();
-    let mut input = MenuInput {
-        local: button.clicked() || button.is_pointer_button_down_on() || menu.is_open(),
-        layer: None,
-    };
-    if !input.local {
-        return input;
-    }
-    if button.clicked() {
-        viewer.display_anchor = menu.get_anchor_rect();
-    }
-    let menu = menu.anchor(viewer.display_anchor.unwrap_or(button.rect));
-    if let Some(shown) = menu.show(|ui| show(ui, viewer, s, p, ctx.screen_rect().size())) {
-        if egui::Popup::is_id_open(ctx, id) {
-            let layer = shown.response.layer_id;
-            ctx.memory_mut(|m| m.set_modal_layer(layer));
-            input.layer = Some(layer);
+    // 显示设置与切屏共用一个菜单输入边界，包含打开、菜单外关闭和按键选择的那一帧。
+    pub(super) fn popup(
+        &mut self,
+        ui: &Ui,
+        button: &egui::Response,
+        viewer: &mut Viewer,
+        id: egui::Id,
+        show: impl FnOnce(&mut Ui, &mut Viewer, egui::Vec2),
+    ) {
+        let ctx = ui.ctx();
+        let menu = egui::Popup::menu(button)
+            .id(id)
+            .sense(egui::Sense::CLICK)
+            .frame(egui::Frame::popup(ui.style()).inner_margin(theme::pad(space::S14, space::S14)))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        if !button.clicked() && !button.is_pointer_button_down_on() && !menu.is_open() {
+            return;
+        }
+        self.local = true;
+        if button.clicked() {
+            viewer.display_anchor = menu.get_anchor_rect();
+        }
+        let menu = menu.anchor(viewer.display_anchor.unwrap_or(button.rect));
+        if let Some(shown) = menu.show(|ui| show(ui, viewer, ctx.screen_rect().size())) {
+            if egui::Popup::is_id_open(ctx, id) {
+                let layer = shown.response.layer_id;
+                ctx.memory_mut(|m| m.set_modal_layer(layer));
+                self.layer = Some(layer);
+            }
         }
     }
-    input
 }
 
 pub(super) fn show(ui: &mut Ui, viewer: &mut Viewer, s: &Strings, p: &Palette, screen: egui::Vec2) {
@@ -117,6 +114,23 @@ pub(super) fn show(ui: &mut Ui, viewer: &mut Viewer, s: &Strings, p: &Palette, s
     viewer.original = picked.original;
 }
 
+// 小窗口给工具条、边框和内边距留出余量，大窗口也只占一张设置卡的高度。
+pub(super) fn panel_size(screen: egui::Vec2) -> egui::Vec2 {
+    vec2(
+        (screen.x - space::S16 * 2.0).clamp(1.0, 344.0),
+        (screen.y - 80.).clamp(120., 460.),
+    )
+}
+
+pub(super) fn scroll_gutter(ui: &mut Ui) -> f32 {
+    // 为展开的浮动滚动条一次留足空间。若按出现动画逐帧扣减列宽，
+    // 正文取整后会反过来撑宽弹层，贴右边时连页签都跟着晃动。
+    let bar = &mut ui.spacing_mut().scroll;
+    let gutter = bar.bar_width + bar.bar_outer_margin;
+    bar.floating_allocated_width = 0.;
+    gutter
+}
+
 impl Panel<'_> {
     fn render(
         &self,
@@ -127,11 +141,10 @@ impl Panel<'_> {
         quality_tab: &mut bool,
         screen: egui::Vec2,
     ) {
-        let width = (screen.x - space::S16 * 2.0).clamp(1.0, 344.0);
-        ui.set_width(width);
+        let panel = panel_size(screen);
+        ui.set_width(panel.x);
         // 页签、待确认说明和回报都会改变正文高度。固定外框，只滚动分隔线以下的内容。
-        // 小窗口给工具条、边框和内边距留出余量，大窗口也只占一张设置卡的高度。
-        ui.set_height((screen.y - 80.).clamp(120., 460.));
+        ui.set_height(panel.y);
         ui.spacing_mut().item_spacing.y = space::S8;
         ui.horizontal_wrapped(|ui| {
             let _ = theme::segmented(
@@ -155,11 +168,7 @@ impl Panel<'_> {
             }
         });
         ui.separator();
-        // 为展开的浮动滚动条一次留足空间。若按出现动画逐帧扣减列宽，
-        // 正文取整后会反过来撑宽弹层，贴右边时连页签都跟着晃动。
-        let bar = &mut ui.spacing_mut().scroll;
-        let gutter = bar.bar_width + bar.bar_outer_margin;
-        bar.floating_allocated_width = 0.;
+        let gutter = scroll_gutter(ui);
         egui::ScrollArea::vertical()
             .id_salt(("display-options", *quality_tab))
             .auto_shrink([false, false])
@@ -244,9 +253,9 @@ fn column_count(width: f32, required: f32, count: usize, limit: usize) -> usize 
     }
 }
 
-fn option_outline(ui: &Ui, p: &Palette, response: &egui::Response) {
+pub(super) fn option_outline(ui: &Ui, p: &Palette, response: &egui::Response, preview: bool) {
     reveal_focus(response);
-    if response.hovered() || response.has_focus() {
+    if preview || response.hovered() || response.has_focus() {
         let edge = if response.has_focus() {
             size::LINE_STRONG
         } else {
@@ -312,7 +321,7 @@ pub(super) fn grid<T: Copy + Eq>(
                         ui.add_sized(vec2(width, size::CONTROL_SMALL), button)
                     })
                     .inner;
-                option_outline(ui, p, &response);
+                option_outline(ui, p, &response, false);
                 response.widget_info(|| {
                     WidgetInfo::selected(WidgetType::RadioButton, *enabled, active, label)
                 });
