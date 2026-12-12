@@ -60,6 +60,8 @@ pub mod winsession;
 pub mod winshell;
 #[cfg(target_os = "linux")]
 mod x11;
+#[cfg(target_os = "linux")]
+pub use x11::{check_root_wallpaper, open_screen_without_wallpaper};
 
 #[cfg(target_os = "macos")]
 use macos as sys;
