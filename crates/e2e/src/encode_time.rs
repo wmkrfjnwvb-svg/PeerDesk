@@ -43,12 +43,25 @@ pub const QSV_SHAPE_PERMILLE: [u32; 21] = [
 /// Windows QSV 的编码耗时中位（微秒），见 [`QSV_SHAPE_PERMILLE`]。
 pub const QSV_MEDIAN_US: u32 = 17_107;
 
+/// 冷启动之后的分位形状。仿真仍运行真实软件编解码，形状只控制出发时间。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmShape {
+    Office,
+    Qsv,
+}
+
 /// 编码耗时模型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EncodeTime {
     /// 按 0 算：帧严格按帧时钟出发（默认，和以前逐字节相同）。
     #[default]
     Zero,
+    /// 第一个编码任务独立计时，此后采用既有的逐帧形状。
+    Cold {
+        shape: WarmShape,
+        first_us: u32,
+        median_us: u32,
+    },
     /// openh264 办公内容的逐帧形状（[`SHAPE_PERMILLE`]），按这个中位（微秒）缩放。
     Openh264Office {
         /// 中位（微秒）。
@@ -62,11 +75,22 @@ pub enum EncodeTime {
 }
 
 impl EncodeTime {
-    /// 世界文件里的写法：`zero`、`openh264-office/<中位微秒>` 或 `qsv-windows/<中位微秒>`。
+    /// 世界文件用微秒。带冷启动的模型在稳态中位数前写入首任务耗时。
     #[must_use]
     pub fn name(self) -> String {
         match self {
             Self::Zero => "zero".to_owned(),
+            Self::Cold {
+                shape,
+                first_us,
+                median_us,
+            } => {
+                let tag = match shape {
+                    WarmShape::Office => "office-cold",
+                    WarmShape::Qsv => "qsv-cold",
+                };
+                format!("{tag}/{first_us}/{median_us}")
+            }
             Self::Openh264Office { median_us } => format!("openh264-office/{median_us}"),
             Self::QsvWindows { median_us } => format!("qsv-windows/{median_us}"),
         }
@@ -83,8 +107,24 @@ impl EncodeTime {
                 median_us: m.parse().ok()?,
             });
         }
-        let median_us = text.strip_prefix("qsv-windows/")?.parse().ok()?;
-        Some(Self::QsvWindows { median_us })
+        if let Some(m) = text.strip_prefix("qsv-windows/") {
+            return Some(Self::QsvWindows {
+                median_us: m.parse().ok()?,
+            });
+        }
+        let (kind, times) = text.split_once('/')?;
+        let shape = match kind {
+            "office-cold" => WarmShape::Office,
+            "qsv-cold" => WarmShape::Qsv,
+            _ => return None,
+        };
+        let (first, median) = times.split_once('/')?;
+        let duration = |s: &str| s.parse::<u32>().ok().filter(|us| *us != 0);
+        Some(Self::Cold {
+            shape,
+            first_us: duration(first)?,
+            median_us: duration(median)?,
+        })
     }
 }
 
@@ -92,6 +132,7 @@ impl EncodeTime {
 #[derive(Debug, Clone)]
 pub struct Sampler {
     rng: Rng,
+    first_us: Option<u32>,
     median_us: u32,
     shape: &'static [u32; 21],
 }
@@ -100,33 +141,39 @@ impl Sampler {
     /// `model` 是 [`EncodeTime::Zero`] 时为 `None`（不抽，不占随机数）。
     #[must_use]
     pub fn new(model: EncodeTime, seed: u64, pair: usize) -> Option<Self> {
-        match model {
-            EncodeTime::Zero => None,
-            EncodeTime::Openh264Office { median_us } => Some(Self {
-                rng: Rng::new(stream_seed(
-                    seed,
-                    Dir::Forward,
-                    &format!("encode-time/{pair}"),
-                )),
+        let (shape, median_us, first_us) = match model {
+            EncodeTime::Zero => return None,
+            EncodeTime::Openh264Office { median_us } => (WarmShape::Office, median_us, None),
+            EncodeTime::QsvWindows { median_us } => (WarmShape::Qsv, median_us, None),
+            EncodeTime::Cold {
+                shape,
+                first_us,
                 median_us,
-                shape: &SHAPE_PERMILLE,
-            }),
-            EncodeTime::QsvWindows { median_us } => Some(Self {
-                rng: Rng::new(stream_seed(
-                    seed,
-                    Dir::Forward,
-                    &format!("encode-time/{pair}"),
-                )),
-                median_us,
-                shape: &QSV_SHAPE_PERMILLE,
-            }),
-        }
+            } => (shape, median_us, Some(first_us)),
+        };
+        Some(Self {
+            rng: Rng::new(stream_seed(
+                seed,
+                Dir::Forward,
+                &format!("encode-time/{pair}"),
+            )),
+            median_us,
+            first_us,
+            shape: match shape {
+                WarmShape::Office => &SHAPE_PERMILLE,
+                WarmShape::Qsv => &QSV_SHAPE_PERMILLE,
+            },
+        })
     }
 
     /// 抽一帧的编码耗时（微秒）：均匀抽分位，在表里线性插值，乘中位。只用整数，跨平台逐位相同。
     pub fn next_us(&mut self) -> u64 {
         // 分位按 1/1_000_000 的精度抽：落在第 i 档和第 i+1 档之间（每档 50_000）
         let u = self.rng.below(1_000_000);
+        // 首任务也消费同一个分位，否则修改首图会同时改变后续每一帧的随机成本。
+        if let Some(first) = self.first_us.take() {
+            return u64::from(first);
+        }
         let i = usize::try_from(u / 50_000).unwrap_or(0);
         let frac = u % 50_000;
         let lo = self.shape.get(i).copied().unwrap_or(0);
@@ -140,6 +187,49 @@ impl Sampler {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn only_the_first_draw_changes_with_a_cold_start() {
+        for (name, ordinary, first) in [
+            (
+                "qsv-cold/207402/8184",
+                EncodeTime::QsvWindows { median_us: 8184 },
+                207402,
+            ),
+            (
+                "office-cold/29577/136787",
+                EncodeTime::Openh264Office { median_us: 136787 },
+                29577,
+            ),
+            (
+                "office-cold/51889/8575",
+                EncodeTime::Openh264Office { median_us: 8575 },
+                51889,
+            ),
+        ] {
+            let model = EncodeTime::parse(name).unwrap();
+            assert_eq!(model.name(), name);
+            for pair in 0..3 {
+                let mut cold = Sampler::new(model, 7, pair).unwrap();
+                let mut warm = Sampler::new(ordinary, 7, pair).unwrap();
+                assert_eq!(cold.next_us(), first);
+                warm.next_us();
+                for _ in 0..128 {
+                    assert_eq!(cold.next_us(), warm.next_us());
+                }
+            }
+        }
+        for name in [
+            "qsv-cold/1",
+            "qsv-cold/0/1",
+            "office-cold/4/0",
+            "qsv-cold/1/2/3",
+            "qsv-cold/4294967296/3",
+            "unknown/2/3",
+        ] {
+            assert!(EncodeTime::parse(name).is_none());
+        }
+    }
 
     #[test]
     fn names_round_trip() {

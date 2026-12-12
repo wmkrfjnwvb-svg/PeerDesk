@@ -56,6 +56,25 @@ class WorldTests(unittest.TestCase):
             self.assertEqual(world(folder / row["file"])["name"], row["name"])
         return rows
 
+    def test_first_job_and_warm_median_are_distinct_per_profile(self):
+        data = ("--cases", "ms24-00098", "--encode-profile", "win-dec12,linux-dec12,mac-dec12")
+        rows = self.generate(*data)
+        expected = [
+            ("win-dec12", "qsv-cold/207402/8184"),
+            ("linux-dec12", "office-cold/29577/136787"),
+            ("mac-dec12", "office-cold/51889/8575"),
+        ]
+        self.assertEqual(len(rows), len(expected))
+        for row, (profile, model) in zip(rows, expected):
+            self.assertIn(profile, row["name"])
+            self.assertEqual(row["encode_profile"], profile)
+            self.assertEqual(row["first_encode_us"], model.split("/")[1])
+            self.assertEqual(row["encode_us"], model.split("/")[2])
+            self.assertEqual(world(self.root / "worlds" / row["file"])["encode_time"], model)
+        self.generate(*data, "--encode-us", "0", out="conflict", error="not allowed")
+        self.generate("--pressure-mbps", "5", "--encode-profile", "missing",
+                      out="unknown", error="unknown encoder profile")
+
     def test_desktop_settings_leave_source_work_and_legacy_files_intact(self):
         base = ("--pressure-mbps", "20", "--fps", "360", "--workload", "motion", "--seconds", "1")
         old, = self.generate(*base, out="old")

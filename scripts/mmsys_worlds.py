@@ -173,6 +173,24 @@ def desktop_settings(args):
                         choices("usage-mode", args.usage_mode, ["everyday", "design"])))
 
 
+# 2026-12-12 user sessions. The first encoded key picture and the session median
+# of positive Content samples have different costs. Only aggregate timings are used.
+ENCODER_PROFILES = {
+    "win-dec12": ("qsv-cold", 207402, 8184),
+    "linux-dec12": ("office-cold", 29577, 136787),
+    "mac-dec12": ("office-cold", 51889, 8575),
+}
+
+
+def encoders(args):
+    if args.encode_profile is None:
+        return items("0" if args.encode_us is None else args.encode_us, lambda x: number(x, "encode-us", 0, 1_000_000))
+    profiles = items(args.encode_profile)
+    if not set(profiles) <= ENCODER_PROFILES.keys():
+        raise ValueError("unknown encoder profile")
+    return profiles
+
+
 def world(net, fps, size_px, rtt, seed, workload, encode, ceiling, settings, seconds):
     w, h = size_px
     name = (f"{net.name}-{workload}-{w}x{h}-{fps}fps-rtt{rtt}-s{seed}"
@@ -187,13 +205,19 @@ def world(net, fps, size_px, rtt, seed, workload, encode, ceiling, settings, sec
                capacity_case=net.capacity_case, loss_case=net.loss_case, split=net.split,
                workload=workload, width=w, height=h, source_fps=fps, rtt_ms=rtt, seed=seed,
                encode_us=encode, max_bps=ceiling, seconds=seconds, phases=len(actions))
+    if encode in ENCODER_PROFILES:
+        shape, first, median = ENCODER_PROFILES[encode]
+        model = f"{shape}/{first}/{median}"
+        row.update(encode_profile=encode, first_encode_us=first, encode_us=median)
+    else:
+        model = f"openh264-office/{encode}" if encode else None
     if settings:
         row.update(target_fps=target, quality=quality, usage_mode=mode)
     lines = [f"# {net.source}, synthetic base RTT and jitter, requested source FPS",
              "world 1", f"name {name}", f"width {w}", f"height {h}", f"fps {fps}",
              "codec h264", "byte_model default"]
-    if encode:
-        lines.append(f"encode_time openh264-office/{encode}")
+    if model:
+        lines.append(f"encode_time {model}")
     lines.extend(["rng_layout 1", f"seed {seed}", "estimator frame-v1", "profile wireless",
                   *policy, f"start_bps {min(1_000_000, ceiling)}", f"max_bps {ceiling}",
                   "pacing 0", "fec rs", "start_probe 1", "probe_ids 1", f"phases {len(actions)}"])
@@ -220,7 +244,7 @@ def generate(args):
     axes = [items(args.fps, lambda x: number(x, "fps", 4, 480)), items(args.sizes, size),
             items(args.rtt_ms, lambda x: number(x, "rtt-ms", 0, 2000)),
             items(args.seed, lambda x: number(x, "seed", 0, 2**64 - 1)), loads,
-            items(args.encode_us, lambda x: number(x, "encode-us", 0, 1_000_000)),
+            encoders(args),
             items(args.max_bps, lambda x: number(x, "max-bps", 100_000, 1_000_000_000)),
             desktop_settings(args)]
     variants = prod(map(len, axes))
@@ -255,7 +279,9 @@ def main():
     p.add_argument("--rtt-ms", default="50", help="base RTT in ms (50)")
     p.add_argument("--seed", default="1", help="simulation seed (1)")
     p.add_argument("--workload", default="office", help="startup, office (default), motion")
-    p.add_argument("--encode-us", default="0", help="openh264-office median us, 0 disables modeled delay")
+    encoding = p.add_mutually_exclusive_group()
+    encoding.add_argument("--encode-us", help="openh264-office median us, 0 disables modeled delay")
+    encoding.add_argument("--encode-profile", help="cold then warm costs: win-dec12,linux-dec12,mac-dec12")
     p.add_argument("--max-bps", default="30000000", help="sender ceiling in bps (30000000)")
     args = p.parse_args()
     try:
