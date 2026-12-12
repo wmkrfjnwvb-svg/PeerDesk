@@ -120,6 +120,20 @@ struct Span {
 }
 
 impl Span {
+    // 同一批原包发生缺失，领头包又被后面的包超越，此时很短的到达跨度
+    // 可能只是重排把包挤到一起。保留速率样本和服务字节，但暂不能授权额外探测。
+    // 单独丢包、实际发送有间隔、收包被拉长时沿用原判定。
+    fn incomplete_burst(&self, send: u64, recv: u64) -> bool {
+        self.lost > 0
+            && send < PACER_TICK_US
+            && recv < MIN_SPAN_US
+            && self
+                .lead
+                .and_then(|(_, arrival)| arrival)
+                .zip(self.first_recv)
+                .is_some_and(|(lead, first)| lead > first)
+    }
+
     fn sent_at(&mut self, now: Time, pace: u64, size: u32) {
         if self.sent == 0 {
             self.pace = pace;
@@ -523,8 +537,9 @@ impl FrameCc {
     /// 这一帧证明链路至少多宽（比特每秒）：和下界样本同样的条件（至少 [`MIN_ARRIVED_TO_RAISE`] 个包），
     /// 不和当前估计比。
     fn bound(span: &Span) -> Option<u64> {
-        let (_, _, rate, sent_rate) = Self::rates(span)?;
-        (span.arrived >= MIN_ARRIVED_TO_RAISE).then(|| rate.min(sent_rate).saturating_mul(8))
+        let (send, recv, rate, sent_rate) = Self::rates(span)?;
+        (span.arrived >= MIN_ARRIVED_TO_RAISE && !span.incomplete_burst(send, recv))
+            .then(|| rate.min(sent_rate).saturating_mul(8))
     }
 
     fn service_key(service: &ClosedService) -> (u128, Time, ServiceIdentityOrder) {
@@ -1043,6 +1058,62 @@ mod tests {
         let mut c = cc();
         frame(&mut c, 1, 1, 0, 0, None);
         assert_eq!(c.capacity_bps(), 2_000_000, "一个包的帧没有跨度，不算");
+    }
+
+    /// ms-02560，种子 6。重放原包到达顺序和时刻，包长为构造值。
+    #[test]
+    fn a_lossy_reordered_burst_does_not_authorize_probe_traffic() {
+        let mut c = FrameCc::new(Profile::WIRELESS, 1_000_000, 100_000, 30_000_000);
+        let mut packets = Vec::new();
+        for (seq, recv) in [
+            (0, Some(28_500)),
+            (1, Some(28_000)),
+            (2, Some(29_250)),
+            (3, None),
+            (4, Some(29_250)),
+        ] {
+            let sent = SentPacket {
+                seq,
+                send_time: Time::ZERO,
+                size: if seq == 4 { 465 } else { 1194 },
+                kind: PacketKind::Media,
+                frame: Some(1),
+            };
+            c.on_sent(Time::ZERO, &sent);
+            c.on_frame_packet_count(1, std::num::NonZeroU32::new(5).unwrap());
+            packets.push(PacketResult {
+                sent,
+                recv_time: recv.map(Time),
+            });
+        }
+        c.on_report(Time(65_919), &packets, 51_000);
+        let measured = measures_of(&mut c, false);
+        assert_eq!(measured.len(), 1);
+        assert_eq!((measured[0].arrived, measured[0].lost), (4, 1));
+        assert_eq!(measured[0].verdict, MeasureVerdict::AtLeast);
+        assert_eq!(c.capacity_bps(), 1_500_000);
+        assert_eq!(c.take_frame_bound(), None);
+        assert!(c.closed_service(Time(65_919), 100_000).is_some());
+    }
+
+    #[test]
+    fn burst_filter_needs_both_loss_and_reordering_and_no_reliable_span() {
+        let mut span = Span {
+            lost: 1,
+            first_recv: Some(Time(15_000)),
+            lead: Some((Time::ZERO, Some(Time(15_250)))),
+            ..Span::default()
+        };
+        assert!(span.incomplete_burst(PACER_TICK_US - 1, MIN_SPAN_US - 1));
+        assert!(!span.incomplete_burst(PACER_TICK_US, MIN_SPAN_US - 1));
+        assert!(!span.incomplete_burst(PACER_TICK_US - 1, MIN_SPAN_US));
+        span.lost = 0;
+        assert!(!span.incomplete_burst(0, 500));
+        span.lost = 1;
+        span.lead = Some((Time::ZERO, Some(Time(15_000))));
+        assert!(!span.incomplete_burst(0, 500));
+        span.lead = Some((Time::ZERO, None));
+        assert!(!span.incomplete_burst(0, 500));
     }
 
     #[test]
