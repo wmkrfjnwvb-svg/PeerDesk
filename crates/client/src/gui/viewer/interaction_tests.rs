@@ -194,3 +194,145 @@ fn viewer_offline_picks_only_supported_settings_and_shows_pending_requests() {
     w.click(true, ZH.original_size);
     assert_ne!(w.viewer.original, before);
 }
+
+// 在真实工具条上打开弹层，包含窗口末尾的输入转发和焦点清理。
+impl Window {
+    fn live_frame(&mut self, events: Vec<Event>) -> FullOutput {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.area)),
+            events,
+            ..Default::default()
+        };
+        self.ctx.run(input, |ctx| {
+            let outcome = self.viewer.ui(ctx, self.strings);
+            assert!(outcome.open && !outcome.pasted);
+        })
+    }
+
+    fn live_click(&mut self, label: &str) -> FullOutput {
+        let bounds = locate(&self.live_frame(vec![]), label);
+        assert!(bounds.is_positive(), "{label}");
+        let pos = bounds.center();
+        for pressed in [true, false] {
+            self.live_frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        self.live_frame(vec![])
+    }
+
+    fn live_key(&mut self, key: egui::Key) -> FullOutput {
+        let event = |pressed| Event::Key {
+            key,
+            pressed,
+            physical_key: Some(key),
+            modifiers: Modifiers::NONE,
+            repeat: false,
+        };
+        self.live_frame(vec![event(true)]);
+        self.live_frame(vec![event(false)])
+    }
+
+    fn open_display_panel(&mut self) {
+        self.connected();
+        self.ctx.set_theme(if self.palette.dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+        self.viewer.size = [1440, 900];
+        self.viewer.texture = Some(self.ctx.load_texture(
+            "offline picture",
+            egui::ColorImage::filled([16, 10], egui::Color32::BLACK),
+            egui::TextureOptions::LINEAR,
+        ));
+        self.live_frame(vec![]);
+        self.live_frame(vec![]);
+        self.live_click(theme::icon::SLIDERS_HORIZONTAL);
+        assert!(egui::Popup::is_any_open(&self.ctx));
+    }
+
+    fn menu_rect(&mut self) -> Rect {
+        let frame = self.live_frame(vec![]);
+        let pos = locate(&frame, self.strings.display_tab).center();
+        let layer = self.ctx.layer_id_at(pos).unwrap();
+        let menu = self.ctx.memory(|m| m.area_rect(layer.id)).unwrap();
+        assert!(Rect::from_min_size(egui::Pos2::ZERO, self.area).contains_rect(menu));
+        menu
+    }
+}
+
+#[test]
+fn display_popup_keeps_its_bounds_when_switching_tabs_or_receiving_stats() {
+    for (zh, area) in [(false, vec2(320., 240.)), (true, vec2(960., 780.))] {
+        let mut w = Window::new(zh, area);
+        let s = w.strings;
+        w.open_display_panel();
+        let display = w.menu_rect();
+        assert!(display.width() > 260. && display.height() > 120.);
+        // 路径、延迟文字变化可能让工具条重新排版。打开的菜单不要跟着按钮漂移。
+        w.viewer.assistant_at = Some(pos2(area.x * 0.4, area.y * 0.25));
+        w.live_click(s.quality_tab);
+        assert!(w.viewer.quality_tab);
+        assert_eq!(w.menu_rect(), display);
+        w.viewer.quality = Some(LinkQuality {
+            host: Some(HostStats {
+                view_picture: Some(ViewPictureStatus {
+                    host: ViewPicture::default(),
+                    request: ViewPicture::default(),
+                    effective: ViewPicture::default(),
+                    max_bps: 10_000_000,
+                }),
+                ..HostStats::default()
+            }),
+            ..LinkQuality::default()
+        });
+        assert_eq!(w.menu_rect(), display);
+        w.live_click(s.display_tab);
+        assert!(!w.viewer.quality_tab);
+        assert_eq!(w.menu_rect(), display);
+    }
+}
+
+#[test]
+fn tab_scrolls_to_native_resolution_and_escape_releases_the_popup_focus() {
+    let mut w = Window::new(false, vec2(320., 240.));
+    w.open_display_panel();
+    let mut reached = false;
+    for _ in 0..24 {
+        let frame = w.live_key(egui::Key::Tab);
+        let Some(id) = w.ctx.memory(|m| m.focused()) else {
+            continue;
+        };
+        let response = w.ctx.read_response(id).unwrap();
+        reached = frame.shapes.iter().any(|item| {
+            let Shape::Text(t) = &item.shape else {
+                return false;
+            };
+            let label = Rect::from_min_size(t.pos, t.galley.size());
+            t.galley.text() == EN.resolution_native
+                && response.rect.contains(label.center())
+                && item.clip_rect.contains_rect(label)
+        });
+        if reached {
+            break;
+        }
+    }
+    assert!(reached, "Tab 未将原生尺寸按钮滚入可视区域");
+    assert_eq!(w.viewer.resolution, Resolution::Auto);
+    w.live_key(egui::Key::Space);
+    assert_eq!(w.viewer.resolution, Resolution::Native);
+    assert!(egui::Popup::is_any_open(&w.ctx));
+    assert!(!w.viewer.input.anything_down());
+    w.live_key(egui::Key::Escape);
+    assert!(!egui::Popup::is_any_open(&w.ctx));
+    assert!(w.ctx.memory(|m| m.focused()).is_none());
+    w.live_key(egui::Key::Space);
+    assert_eq!(w.viewer.resolution, Resolution::Native);
+}

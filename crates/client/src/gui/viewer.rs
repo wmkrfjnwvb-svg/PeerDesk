@@ -121,6 +121,8 @@ pub struct Viewer {
     /// 传输上限跟随观看窗口，重连不重置。
     resolution: super::viewsize::Resolution,
     quality_tab: bool,
+    /// 打开显示菜单时的按钮位置，避免状态文字变宽时带着菜单一起移动。
+    display_anchor: Option<Rect>,
     /// 界面这边显示远程画面的耗时（每 5 秒一行日志）。
     display: DisplayLog,
     /// 连谁、密码：工具条上打开终端、文件时另连一条不要画面的连接用。
@@ -344,6 +346,7 @@ impl Viewer {
             original: false,
             resolution: super::viewsize::Resolution::default(),
             quality_tab: false,
+            display_anchor: None,
             display: DisplayLog::new(Instant::now()),
             origin: None,
             power: super::power::PowerFlow::new(),
@@ -912,7 +915,7 @@ impl Viewer {
         let ready = live && (self.showing_yuv || self.texture.is_some());
         let mut control = ready && !self.handle.view_only();
         let mut switch_monitor = None;
-        let mut local_display_menu = false;
+        let mut display_menu = options::MenuInput::default();
         let at = self
             .assistant_at
             .unwrap_or_else(|| screen.center_top() + vec2(0.0, 8.0));
@@ -1348,21 +1351,7 @@ impl Viewer {
                         }
                         let button =
                             toolbar_menu(ui, &p, icon::SLIDERS_HORIZONTAL, s.stream_settings, true);
-                        // 调帧率后保持菜单打开，看得到下一次被控端报告，也可连续切换。
-                        let menu = egui::Popup::menu(&button)
-                            .frame(
-                                Frame::popup(ui.style())
-                                    .inner_margin(super::theme::pad(space::S14, space::S14)),
-                            )
-                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-                        local_display_menu = button.clicked()
-                            || button.is_pointer_button_down_on()
-                            || menu.is_open();
-                        local_display_menu |= menu
-                            .show(|ui| {
-                                options::show(ui, self, s, &p, screen.size());
-                            })
-                            .is_some();
+                        display_menu = options::popup(ui, &button, self, s, &p);
                         if toolbar_toggle(ui, &p, icon::CHART_BAR, s.stats, self.overlay, true)
                             .clicked()
                         {
@@ -1657,7 +1646,7 @@ impl Viewer {
         // 恢复控制的点击本身、同一帧的触摸和粘贴仍留在本机。
         control &= matches!(self.phase, ViewPhase::Connected { .. });
         // 选择帧率、尺寸或点击画面关闭菜单时，触摸、键盘和粘贴也留在本机。
-        if control && local_display_menu {
+        if control && display_menu.local {
             if let Some(event) = self.input.release_all() {
                 let _ = self.handle.send(event);
             }
@@ -1666,6 +1655,7 @@ impl Viewer {
         outcome.pasted = super::paste::FILE_CHANNEL_PASTE
             && control
             && ctx.input(|i| i.events.iter().any(super::input::is_paste));
+        display_menu.clear_unrelated_focus(ctx);
         self.forward_input(ctx, picture, control);
         if cancel || ctx.input(|i| i.viewport().close_requested()) {
             if super::paste::ask_on_close(self.busy_transfers) {
@@ -1855,12 +1845,6 @@ impl Viewer {
                 || matches!(event, egui::Event::PointerButton { pos, pressed: true, .. } if over_ui(*pos))
                 || (wheel_blocked && matches!(event, egui::Event::MouseWheel { .. }));
             !blocked
-        });
-        // 工具栏的按钮不留键盘焦点，否则空格、回车会同时按下按钮。
-        ctx.memory_mut(|m| {
-            if let Some(id) = m.focused() {
-                m.surrender_focus(id);
-            }
         });
         let translated = self.input.for_view(&events, modifiers, picture, control);
         for _ in 0..translated.overlay_toggles {

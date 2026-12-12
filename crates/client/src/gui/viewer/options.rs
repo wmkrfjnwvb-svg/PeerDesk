@@ -24,6 +24,63 @@ struct Panel<'a> {
     size: [u16; 2],
 }
 
+#[derive(Default)]
+pub(super) struct MenuInput {
+    // 关闭弹层的那次点击也只能留在本地。
+    pub(super) local: bool,
+    layer: Option<egui::LayerId>,
+}
+
+impl MenuInput {
+    // 显示菜单里允许连续 Tab。其余按钮不留焦点，防止远程的空格和回车同时触发本地动作。
+    pub(super) fn clear_unrelated_focus(&self, ctx: &egui::Context) {
+        let Some(id) = ctx.memory(|m| m.focused()) else {
+            return;
+        };
+        if !self
+            .layer
+            .is_some_and(|layer| ctx.read_response(id).is_some_and(|r| r.layer_id == layer))
+        {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
+}
+
+pub(super) fn popup(
+    ui: &Ui,
+    button: &egui::Response,
+    viewer: &mut Viewer,
+    s: &Strings,
+    p: &Palette,
+) -> MenuInput {
+    let ctx = ui.ctx();
+    let menu = egui::Popup::menu(button)
+        .id(egui::Id::new(("display-settings", viewer.id)))
+        .sense(egui::Sense::CLICK)
+        .frame(egui::Frame::popup(ui.style()).inner_margin(theme::pad(space::S14, space::S14)))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let id = menu.get_id();
+    let mut input = MenuInput {
+        local: button.clicked() || button.is_pointer_button_down_on() || menu.is_open(),
+        layer: None,
+    };
+    if !input.local {
+        return input;
+    }
+    if button.clicked() {
+        viewer.display_anchor = menu.get_anchor_rect();
+    }
+    let menu = menu.anchor(viewer.display_anchor.unwrap_or(button.rect));
+    if let Some(shown) = menu.show(|ui| show(ui, viewer, s, p, ctx.screen_rect().size())) {
+        if egui::Popup::is_id_open(ctx, id) {
+            let layer = shown.response.layer_id;
+            ctx.memory_mut(|m| m.set_modal_layer(layer));
+            input.layer = Some(layer);
+        }
+    }
+    input
+}
+
 pub(super) fn show(ui: &mut Ui, viewer: &mut Viewer, s: &Strings, p: &Palette, screen: egui::Vec2) {
     let panel = Panel {
         fps: viewer.established && viewer.handle.frames().supports_view_fps(),
@@ -65,6 +122,9 @@ impl Panel<'_> {
     ) {
         let width = (screen.x - space::S16 * 2.0).clamp(1.0, 344.0);
         ui.set_width(width);
+        // 页签、待确认说明和回报都会改变正文高度。固定外框，只滚动分隔线以下的内容。
+        // 小窗口给工具条、边框和内边距留出余量，大窗口也只占一张设置卡的高度。
+        ui.set_height((screen.y - 80.).clamp(120., 460.));
         ui.spacing_mut().item_spacing.y = space::S8;
         ui.horizontal_wrapped(|ui| {
             let _ = theme::segmented(
@@ -90,7 +150,9 @@ impl Panel<'_> {
         ui.separator();
         egui::ScrollArea::vertical()
             .id_salt(("display-options", *quality_tab))
-            .max_height((screen.y - 132.0).max(size::CONTROL_LARGE))
+            .auto_shrink([false, false])
+            .min_scrolled_height(size::CONTROL_SMALL)
+            .animated(false)
             .show(ui, |ui| {
                 if *quality_tab {
                     quality::show(ui, p, s, self.stats, self.fps, &mut picked.picture);
@@ -119,10 +181,11 @@ impl Panel<'_> {
         ui.horizontal(|ui| {
             let label = text(s.original_size, font::SMALL, Weight::Medium).color(p.ink);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let _ = theme::toggle(ui, p, &mut picked.original, s.original_size, true);
+                let toggle = theme::toggle(ui, p, &mut picked.original, s.original_size, true);
+                reveal_focus(&toggle);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     if ui
-                        .add(egui::Label::new(label).wrap().sense(egui::Sense::click()))
+                        .add(egui::Label::new(label).wrap().sense(egui::Sense::CLICK))
                         .clicked()
                     {
                         picked.original = !picked.original;
@@ -139,6 +202,13 @@ impl Panel<'_> {
                 s.resolution_unsupported
             },
         );
+    }
+}
+
+// 用键盘走到滚动区外的选项时让它立即可见。鼠标滚动时不抢回位置。
+fn reveal_focus(response: &egui::Response) {
+    if response.gained_focus() {
+        response.scroll_to_me(None);
     }
 }
 
@@ -212,6 +282,7 @@ pub(super) fn grid<T: Copy + Eq>(
                         ui.add_sized(vec2(width, size::CONTROL_SMALL), button)
                     })
                     .inner;
+                reveal_focus(&response);
                 response.widget_info(|| {
                     WidgetInfo::selected(WidgetType::RadioButton, *enabled, active, label)
                 });
