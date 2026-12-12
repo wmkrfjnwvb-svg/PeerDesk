@@ -42,7 +42,7 @@ use super::launch::{Intent, Known, Plan, Quiet, Tool};
 use super::netinfo::lan_addresses;
 use super::open_state::OpenState;
 use super::session::{
-    start_host_with, start_view_for, start_watch, HostConfig, HostEvent, HostHandle, Repaint,
+    start_host_with, start_view_in_mode, start_watch, HostConfig, HostEvent, HostHandle, Repaint,
 };
 use super::settings::{HostFrameRate, ServerSettings};
 use super::state::{HostPhase, Status};
@@ -1873,25 +1873,20 @@ impl App {
             let (target, password, purpose) = (target.clone(), password.clone(), intent.purpose());
             let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
             let relay = self.relay_policy;
+            let mode = super::session::ViewMode::default();
             Box::new(move || {
-                start_view_for(
+                start_view_in_mode(
                     purpose,
                     target.clone(),
                     &password,
                     dir.clone(),
                     relay,
                     Arc::clone(&repaint),
+                    mode.clone(),
                 )
             })
         };
-        let handle = start_view_for(
-            intent.purpose(),
-            target.clone(),
-            &password,
-            self.data_dir.clone(),
-            self.relay_policy,
-            Arc::clone(&self.repaint),
-        );
+        let handle = again();
         // 进度和失败原因显示在连接表单下面（见 `connect_feedback`），不再另外写一条状态；
         // 只开终端、文件的连接没有观看窗口，进度和失败原因由它的窗口自己说
         self.form_error = None;
