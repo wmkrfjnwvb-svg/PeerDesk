@@ -1,6 +1,6 @@
 //! desktop_metrics <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
 //! 在实验组选项之后加 --startup-events 可将首图发送节奏记录到标准错误。
-//! 可选 --first-flight=prefix24|cabac24|cabac25|retry24|guard24|wire24|paced24|cold24 只用于实验，输出追加实验组名。
+//! 可选 --first-flight=prefix24|cabac24|cabac25|retry24|guard24|wire24|paced24|cold24|stall24 只用于实验，输出追加实验组名。
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
 //! 码率含数据报头、纠错、重传、探测。时长按仿真时钟，阶段按实际显示、发送时刻计数。
 //! PSNR 为亮度 dB，shown 分位按仿真器抽样。NA 表示不适用或未测到。
@@ -75,7 +75,9 @@ fn rows(world: &World, outcome: &Outcome) -> Vec<String> {
 fn experiment(name: &str) -> Result<Startup, &'static str> {
     let (qp, main_cabac) = match name {
         "prefix24" => (24, false),
-        "cabac24" | "retry24" | "guard24" | "wire24" | "paced24" | "cold24" => (24, true),
+        "cabac24" | "retry24" | "guard24" | "wire24" | "paced24" | "cold24" | "stall24" => {
+            (24, true)
+        }
         "cabac25" => (25, true),
         _ => return Err("未知首图实验组"),
     };
@@ -87,6 +89,7 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             "wire24" => FlightPolicy::Wire,
             "paced24" => FlightPolicy::Paced,
             "cold24" => FlightPolicy::ColdLoss,
+            "stall24" => FlightPolicy::Stalled,
             _ => FlightPolicy::Prefix,
         }),
         main_cabac,

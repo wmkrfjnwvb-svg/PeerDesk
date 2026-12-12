@@ -18,13 +18,15 @@ pub enum FlightPolicy {
     Paced,
     /// 只在还没有量到排队瓶颈的起步阶段采用小步探测。
     ColdLoss,
+    /// 即使按当前发送速度不丢包也赶不及时，才用持续丢包证据探测。
+    Stalled,
 }
 
 impl FlightPolicy {
     fn observes_deadline(self) -> bool {
         matches!(
             self,
-            Self::Deadline | Self::Wire | Self::Paced | Self::ColdLoss
+            Self::Deadline | Self::Wire | Self::Paced | Self::ColdLoss | Self::Stalled
         )
     }
 }
@@ -111,7 +113,10 @@ impl FirstFlight {
             let original = result.sent.frame == Some(1);
             let repair = matches!(
                 self.policy,
-                FlightPolicy::Wire | FlightPolicy::Paced | FlightPolicy::ColdLoss
+                FlightPolicy::Wire
+                    | FlightPolicy::Paced
+                    | FlightPolicy::ColdLoss
+                    | FlightPolicy::Stalled
             ) && result.sent.kind == PacketKind::Retransmit;
             if !original && !repair {
                 continue;
@@ -145,7 +150,8 @@ impl FirstFlight {
         self.loss_without_stretch = steady_loss;
         self.saw_stretch |= stretched;
         let can_probe = self.policy == FlightPolicy::Paced
-            || (self.policy == FlightPolicy::ColdLoss && !self.saw_stretch);
+            || (self.policy == FlightPolicy::ColdLoss && !self.saw_stretch)
+            || (self.policy == FlightPolicy::Stalled && !self.saw_stretch && !self.fits(now));
         if stretched {
             self.pace = self.pace.min(bps.saturating_mul(95) / 100).max(1);
             self.constrained = true;
@@ -493,5 +499,28 @@ mod tests {
             flight.report(Time(round * 600_000 + 500_000), &sample);
         }
         assert_eq!(flight.pace, low);
+    }
+
+    #[test]
+    fn losses_do_not_replace_delivery_evidence_until_even_the_nominal_pace_is_late() {
+        let mut flight = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::Stalled)
+            .from_capture(Time::ZERO);
+        for round in 0..3u32 {
+            let mut packets = report(10_000);
+            for packet in &mut packets {
+                let seq = packet.sent.seq;
+                packet.sent.seq += round * 8;
+                packet.sent.send_time = Time(u64::from(round) * 400_000 + u64::from(seq) * 20_000);
+                packet.recv_time =
+                    (seq != 1 && seq != 4).then(|| packet.sent.send_time.plus(90_000));
+            }
+            let now = Time(250_000 + 400_000 * u64::from(round));
+            flight.report(now, &packets);
+            if round < 2 {
+                assert!(flight.fits(now));
+                assert_eq!(flight.pace, 875_000);
+            }
+        }
+        assert_eq!(flight.pace, 984_375);
     }
 }
