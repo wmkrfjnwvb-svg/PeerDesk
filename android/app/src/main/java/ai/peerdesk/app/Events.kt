@@ -5,7 +5,9 @@ import org.json.JSONObject
 
 /** Rust 核心发来的事件（见 crates/mobile/src/lib.rs 的 `Event::to_json`）。 */
 sealed interface CoreEvent {
-    data class Connected(val route: Route, val detail: String) : CoreEvent
+    data class Connected(val route: Route, val detail: String, val generation: Long? = null) : CoreEvent
+    data class Monitors(val generation: Long, val active: Int, val screens: List<Monitor>) : CoreEvent
+    data class Presented(val generation: Long, val width: Int, val height: Int) : CoreEvent
     data class Peer(val os: PeerOs, val name: String) : CoreEvent
     /** 当前连接已协商的控制项快照。 */
     data class Display(
@@ -55,7 +57,10 @@ fun parseEvent(line: String?): CoreEvent? {
                     else -> Route.Unknown
                 },
                 detail = o.optString("detail"),
+                generation = o.generation(),
             )
+            "monitors" -> o.monitors()
+            "presented" -> o.presented()
             "peer" -> CoreEvent.Peer(
                 os = when (o.optString("os")) {
                     "Windows" -> PeerOs.Windows

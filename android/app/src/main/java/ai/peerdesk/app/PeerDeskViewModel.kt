@@ -47,6 +47,11 @@ data class UiState(
     val route: Route = Route.Unknown,
     val peer: CoreEvent.Peer? = null,
     val quality: CoreEvent.Quality? = null,
+    val connectionGeneration: Long? = null,
+    val monitors: CoreEvent.Monitors? = null,
+    /** 已请求换屏时记录原连接代次，直到新屏首次提交。 */
+    val switchingFrom: Long? = null,
+    val firstPicture: CoreEvent.Presented? = null,
     val display: DisplayPreferences = DisplayPreferences(),
     val hostViewOnly: Boolean? = null,
     val localViewOnly: Boolean = false,
@@ -86,9 +91,12 @@ data class UiState(
 ) {
     // QUIC 握手仅表示链路已通。收到 Peer 后才能开始操作桌面。
     val connected: Boolean get() = peer != null
-    internal fun routeReady(path: Route) = copy(route = path, displaySupport = null, hostViewOnly = null).resetInput(0)
-    internal fun retrying(event: CoreEvent.Reconnecting) =
-        copy(reconnecting = event, displaySupport = null, hostViewOnly = null).resetInput(0)
+    internal fun routeReady(path: Route, generation: Long? = null) = copy(
+        route = path, connectionGeneration = generation, monitors = null, displaySupport = null, hostViewOnly = null,
+    ).resetInput(0)
+    internal fun retrying(event: CoreEvent.Reconnecting) = copy(
+        reconnecting = event, connectionGeneration = null, monitors = null, displaySupport = null, hostViewOnly = null,
+    ).resetInput(0)
     internal fun acceptDisplay(event: CoreEvent.Display) =
         if (displaySupport == null) this else copy(displaySupport = event)
 
@@ -103,7 +111,9 @@ data class UiState(
     /** 画面平移时要避开的边距：工具条（显示时）和刘海。键盘由 imeShift 处理，不在这里。 */
     val insets: Edges get() = safeInsets(toolbarVisible, toolbarBottom, cutout)
     val peerOs: PeerOs get() = peer?.os ?: PeerOs.Unknown
-    val aspect: Float get() = aspectOf(quality?.width ?: 0, quality?.height ?: 0)
+    val aspect: Float get() = aspectOf(
+        quality?.width ?: firstPicture?.width ?: 0, quality?.height ?: firstPicture?.height ?: 0,
+    )
     /** 没有被键盘顶起时画面的矩形（缩放、平移的计算都以它为准）。 */
     val rect: ViewRect get() = rectOf(view, containerW, containerH, aspect)
     /** 实际显示的矩形：向上顶起 [imeShift]。SurfaceView 的位置和 setView 都用它。 */
@@ -213,6 +223,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
                 phase = Phase.Session, notice = null, route = Route.Unknown,
                 peer = null, quality = null, reconnecting = null, coreNotice = null,
                 display = DisplayPreferences(), displaySupport = null,
+                connectionGeneration = null, monitors = null, switchingFrom = null, firstPicture = null,
                 view = ViewState(),
             ).endInput()
         }
@@ -273,6 +284,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
                 password = if (it.rememberPassword || (it.peer == null && !backgroundEnd)) it.password else "",
                 peer = null, reconnecting = null, coreNotice = null,
                 display = DisplayPreferences(), displaySupport = null,
+                connectionGeneration = null, monitors = null, switchingFrom = null, firstPicture = null,
             ).endInput()
         }
     }
@@ -280,22 +292,13 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     private fun handleEvent(ev: CoreEvent) {
         when (ev) {
             is CoreEvent.Connected ->
-                inputBoundary { it.routeReady(ev.route) }
+                inputBoundary { it.routeReady(ev.route, ev.generation) }
+            is CoreEvent.Monitors -> _ui.update { it.acceptMonitors(ev) }
+            is CoreEvent.Presented -> inputBoundary { it.acceptPresented(ev, SystemClock.uptimeMillis()) }
             is CoreEvent.ViewOnly -> inputBoundary { it.hostRestriction(ev.restricted, SystemClock.uptimeMillis()) }
             is CoreEvent.Peer -> authenticated(ev)
             is CoreEvent.Display -> _ui.update { it.acceptDisplay(ev) }
-            is CoreEvent.Quality -> {
-                _ui.update { s ->
-                    val sizeChanged = ev.width != s.quality?.width || ev.height != s.quality.height
-                    var next = s.copy(quality = ev, reconnecting = null)
-                    if (sizeChanged) {
-                        // 画面宽高比变了：按新比例重新夹住平移
-                        next = next.copy(view = clampState(next.view, next.containerW, next.containerH, next.aspect, next.insets))
-                    }
-                    next
-                }
-                pushView()
-            }
+            is CoreEvent.Quality -> inputBoundary { it.acceptQuality(ev, SystemClock.uptimeMillis()) }
             is CoreEvent.Reconnecting -> inputBoundary { it.retrying(ev) }
             is CoreEvent.Notice -> _ui.update { it.copy(coreNotice = ev) }
             is CoreEvent.Ended -> Unit
@@ -315,6 +318,15 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     private fun inputBoundary(change: (UiState) -> UiState) {
         _ui.update(change)
         pushView()
+    }
+
+    /** 请求和封闭旧输入连续执行；界面回调带上打开列表时的代次。 */
+    @Synchronized
+    fun selectMonitor(generation: Long, index: Int): Boolean {
+        val ns = session ?: return false
+        if (!_ui.value.requestMonitor(generation, index, ns::selectMonitor)) return false
+        inputBoundary { if (session === ns) it.startSwitch(generation) else it }
+        return session === ns
     }
 
     @Synchronized

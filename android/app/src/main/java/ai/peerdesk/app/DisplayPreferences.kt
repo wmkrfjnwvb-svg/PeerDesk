@@ -26,6 +26,7 @@ enum class ResolutionLimit(val value: Int) : DisplayChoice {
 
 /** 按点击时的能力重新检查。画质和模式是同一条请求，始终携带完整的一对值。 */
 internal fun UiState.requestDisplay(choice: DisplayChoice, send: (Int, Int) -> Boolean): DisplayPreferences? {
+    if (!verified) return null
     val support = displaySupport ?: return null
     val next = when (choice) {
         is FpsLimit -> display.copy(fps = choice)
