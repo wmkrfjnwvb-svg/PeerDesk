@@ -11,6 +11,18 @@ use super::i18n::Strings;
 use super::state::{HostPhase, ViewPhase};
 use super::theme::Signal;
 
+/// 首页只滚动列表本身，初始位置始终留出完整的设备行。
+pub(super) fn whole_rows(available: f32, row: f32, minimum: f32) -> f32 {
+    ((available / row).floor() * row).max(minimum)
+}
+
+#[test]
+fn list_starts_with_whole_rows_even_with_a_warning_visible() {
+    assert_eq!(whole_rows(171., 52., 104.), 156.);
+    assert_eq!(whole_rows(208., 52., 104.), 208.);
+    assert_eq!(whole_rows(-5., 52., 104.), 104.);
+}
+
 /// 首页上下两部分的分配：最近连接（标题行加列表）占内容高度的这一份，上面的两张卡片和标题占其余。
 /// 2/5：历史记录一眼能看到四五行，又不挤掉上面“这台电脑”和“连接远程电脑”。
 pub const HISTORY_SHARE: f32 = 0.4;

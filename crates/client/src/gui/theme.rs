@@ -678,7 +678,7 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, enabled: boo
     response
 }
 
-fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+pub(super) fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     let mix = |x: u8, y: u8| {
         let v = f32::from(x) + (f32::from(y) - f32::from(x)) * t.clamp(0.0, 1.0);
         // 夹在 0..=255 之内
@@ -881,7 +881,7 @@ pub fn radio<T: PartialEq>(
     .inner
 }
 
-/// 列表行里的主动作按钮：悬停或选中的那一行是实心主按钮，其余行是描边样式。
+/// 列表行里的主动作按钮：悬停或选中的那一行是实心主按钮，其余行是淡蓝底。
 /// 字重、内边距和高度和 `primary_button` 完全一样，悬停时界面不会跳动。
 pub fn row_primary_button(
     ui: &mut Ui,
@@ -894,8 +894,8 @@ pub fn row_primary_button(
         return primary_button(ui, p, label, size, true);
     }
     let button = egui::Button::new(text(label, size.font(), Weight::Semibold).color(p.accent.text))
-        .fill(p.surface)
-        .stroke(Stroke::new(size::LINE, p.accent.solid))
+        .fill(p.accent.soft)
+        .stroke(Stroke::NONE)
         .corner_radius(radius::CONTROL);
     add_button(
         ui,

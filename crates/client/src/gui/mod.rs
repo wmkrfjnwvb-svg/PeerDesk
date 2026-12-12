@@ -20,6 +20,7 @@ pub mod form;
 pub mod guide_art;
 pub mod history;
 pub mod home;
+mod home_art;
 pub mod host_slots;
 pub mod i18n;
 pub mod input;
