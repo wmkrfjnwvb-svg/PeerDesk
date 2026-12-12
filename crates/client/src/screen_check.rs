@@ -11,7 +11,7 @@ use peerdesk_platform::{
     PermissionStatus, PlatformError, ScreenCapture,
 };
 
-use crate::snapshot;
+use crate::snapshot::{self, Failure};
 use crate::{parse_number, usage_error, EXIT_FAILED, EXIT_OK};
 
 struct Args {
@@ -132,6 +132,26 @@ fn check_with(
     out: &mut dyn Write,
     capture: fn(CaptureOptions) -> Result<Captured, PlatformError>,
 ) -> u8 {
+    if args.iter().any(|arg| arg == "--json") {
+        let result = (|| {
+            let values = snapshot::tool_args(args, &["--out", "--display", "--region"])?;
+            let parsed = parse(&values).map_err(|_| Failure::Usage)?;
+            let path = snapshot::output(parsed.out.as_deref())?;
+            let display = parsed.display;
+            let captured = capture(CaptureOptions {
+                display,
+                max_fps: 60,
+            })
+            .map_err(|_| Failure::Capture)?;
+            snapshot::save_new(
+                Some(&captured.screen),
+                parsed.region,
+                path,
+                snapshot::Source::Display(display),
+            )
+        })();
+        return snapshot::emit(out, result);
+    }
     let parsed = match parse(args) {
         Ok(parsed) => parsed,
         Err(why) => return usage_error(out, &why),
@@ -203,6 +223,29 @@ mod tests {
         let (code, text) = run(&["--display", "999"]);
         assert_eq!(code, EXIT_FAILED);
         assert!(text.contains("无法采集屏幕"), "{text}");
+    }
+
+    #[test]
+    fn snapshot_json_local_uses_selected_display_and_sanitizes_errors() {
+        fn fake(opts: CaptureOptions) -> Result<Captured, PlatformError> {
+            assert_eq!(opts.display, 2);
+            Err(PlatformError::Os("private".into()))
+        }
+        let args = ["--json", "--display", "2", "--out", "private.bmp"].map(str::to_owned);
+        let mut out = Vec::new();
+        assert_eq!(check_with(&args, &mut out, fake), EXIT_FAILED);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"version\":1,\"ok\":false,\"error\":\"capture_failed\"}\n"
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            check_with(&["--json".into()], &mut out, |_| panic!("不应采集")),
+            crate::EXIT_USAGE
+        );
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("invalid_arguments"));
     }
 
     #[test]

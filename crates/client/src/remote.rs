@@ -13,6 +13,7 @@ use peerdesk_core::crypto::Policy;
 use peerdesk_core::input::InputEvent;
 use peerdesk_core::paths::Candidate;
 use peerdesk_core::proto::Caps;
+use peerdesk_core::screen::Screen;
 use peerdesk_core::session::SessionConfig;
 use peerdesk_core::signal::{format_code, parse_code};
 use peerdesk_net::controller::{self, ControllerOptions, Upload};
@@ -29,7 +30,7 @@ use peerdesk_net::{bench, Fingerprint, Identity, NetError, Node};
 use peerdesk_platform::CaptureOptions;
 
 use crate::gui::settings::RelayPolicy;
-use crate::snapshot;
+use crate::snapshot::{self, Failure};
 use crate::source::{Opener, SourceKind, Sources};
 use crate::{parse_number, usage_error, EXIT_FAILED, EXIT_OK};
 
@@ -565,6 +566,7 @@ struct ConnectArgs {
     send: Option<PathBuf>,
     auth: Auth,
     snapshot: Option<PathBuf>,
+    snapshot_tool: bool,
     region: Option<snapshot::Rect>,
     /// 看到第一帧之后输入的一行字（后面自动回车）。
     type_line: Option<String>,
@@ -626,6 +628,7 @@ fn parse_connect(args: &[String]) -> Result<ConnectArgs, String> {
         send: None,
         auth: password_from_env().map_or(Auth::Open, Auth::Password),
         snapshot: None,
+        snapshot_tool: false,
         region: None,
         account: String::new(),
         type_line: None,
@@ -726,7 +729,7 @@ fn skipped_lines(skipped: &[Skipped]) -> Vec<String> {
     skipped.iter().map(|s| format!("跳过：{s}")).collect()
 }
 
-async fn connect_async(args: ConnectArgs, out: &mut dyn Write) -> Result<u8, NetError> {
+async fn connect_async(args: ConnectArgs, out: &mut dyn Write) -> Result<Option<Screen>, NetError> {
     let policy = Policy::recommended();
     let identity = Identity::load_or_create(&args.data_dir)?;
     let upload = match args.send.as_deref().map(plan_upload).transpose()? {
@@ -761,7 +764,7 @@ async fn connect_session(
     args: ConnectArgs,
     upload: Option<Upload>,
     out: &mut dyn Write,
-) -> Result<u8, NetError> {
+) -> Result<Option<Screen>, NetError> {
     // 走中继时的本机转发器要保持到会话结束。
     let (link, _shim) = match args.target {
         Target::Addr(addr) => (node.connect(addr, args.pin.as_ref()).await?, None),
@@ -773,17 +776,22 @@ async fn connect_session(
             warn_unpinned_server(out, &server);
             // 配置的服务器在前，缓存的其他集群节点在后：前面的连不上就换下一个。
             let mut servers = vec![server];
-            servers.extend(
-                load_nodes(&args.data_dir)
-                    .into_iter()
-                    .filter(|n| n.addr != server.addr),
-            );
+            // 截图工具只访问显式指定且校验指纹的信令服务器。
+            if !args.snapshot_tool {
+                servers.extend(
+                    load_nodes(&args.data_dir)
+                        .into_iter()
+                        .filter(|n| n.addr != server.addr),
+                );
+            }
             let consent = relay_consent(args.relay);
             let dialed =
                 dial_with(node, &servers, &device, policy, &args.account, &consent).await?;
-            if let Ok(nodes) = fetch_nodes(node, &server).await {
-                if !nodes.is_empty() {
-                    let _ = save_nodes(&args.data_dir, &nodes);
+            if !args.snapshot_tool {
+                if let Ok(nodes) = fetch_nodes(node, &server).await {
+                    if !nodes.is_empty() {
+                        let _ = save_nodes(&args.data_dir, &nodes);
+                    }
                 }
             }
             let _ = writeln!(
@@ -885,6 +893,9 @@ async fn connect_session(
         task.abort();
     }
 
+    if args.snapshot_tool {
+        return Ok(report.screen);
+    }
     let lines = [
         format!("会话结束      {}", report.end),
         format!("加密套件      {}", report.suite),
@@ -923,7 +934,7 @@ async fn connect_session(
             let _ = writeln!(out, "  {} {:?}", file.path, file.outcome);
         }
     }
-    Ok(EXIT_OK)
+    Ok(None)
 }
 
 /// `--type-line` 发出的事件：指针移到画面中央（让那里的窗口收到键盘输入），输入文字，回车。
@@ -947,14 +958,72 @@ fn type_line_events(line: &str) -> Vec<InputEvent> {
     ]
 }
 
+/// 截图工具只从环境读取密码，沿用控制端握手和被控端的授权决定。
+/// 设备码要依赖服务器给出设备身份，工具模式要求调用方直接提供预期指纹。
+fn authorize_snapshot(args: &ConnectArgs) -> Result<&Path, Failure> {
+    if args.send.is_some()
+        || args.type_line.is_some()
+        || !args.account.is_empty()
+        || !(1..=60).contains(&args.seconds)
+    {
+        return Err(Failure::Usage);
+    }
+    let path = snapshot::output(args.snapshot.as_deref())?;
+    let pin = args.pin.ok_or(Failure::PinRequired)?;
+    if let Target::Device { server, device, .. } = args.target {
+        if server.pin.is_none() || device != Lookup::Device(pin) {
+            return Err(Failure::PinRequired);
+        }
+    }
+    if !matches!(&args.auth, Auth::Password(password) if !password.is_empty()) {
+        return Err(Failure::AuthRequired);
+    }
+    Ok(path)
+}
+
+fn remote_snapshot(args: &[String]) -> Result<snapshot::Saved, Failure> {
+    let values = snapshot::tool_args(
+        args,
+        &[
+            "--pin",
+            "--server",
+            "--server-pin",
+            "--device",
+            "--direct-only",
+            "--relay",
+            "--seconds",
+            "--snapshot",
+            "--region",
+        ],
+    )?;
+    let mut parsed = parse_connect(&values).map_err(|_| Failure::Usage)?;
+    let path = authorize_snapshot(&parsed)?.to_owned();
+    let region = parsed.region;
+    parsed.snapshot_tool = true;
+    // 普通 CLI 会输出地址、指纹和诊断文字。工具只取解码后的画面。
+    let screen = runtime()
+        .and_then(|rt| rt.block_on(connect_async(parsed, &mut std::io::sink())))
+        .map_err(|err| {
+            if matches!(err, NetError::PinMismatch { .. }) {
+                Failure::PinMismatch
+            } else {
+                Failure::Session
+            }
+        })?;
+    snapshot::save_new(screen.as_ref(), region, &path, snapshot::Source::Remote)
+}
+
 /// `peerdesk connect`。
 pub fn connect(args: &[String], out: &mut dyn Write) -> u8 {
+    if args.iter().any(|arg| arg == "--json") {
+        return snapshot::emit(out, remote_snapshot(args));
+    }
     let parsed = match parse_connect(args) {
         Ok(parsed) => parsed,
         Err(why) => return usage_error(out, &why),
     };
     let result = runtime().and_then(|rt| rt.block_on(connect_async(parsed, out)));
-    finish(out, result)
+    finish(out, result.map(|_| EXIT_OK))
 }
 
 /// `peerdesk bench-transport`。
@@ -1140,6 +1209,66 @@ mod tests {
         let parse = |fps| parse_host(&strings(&["--password", "secret-pw", "--fps", fps]));
         assert_eq!(parse("360").unwrap().fps, 360);
         assert!(parse("361").is_err());
+    }
+
+    #[test]
+    fn snapshot_json_remote_rejects_side_effects_and_does_not_echo_arguments() {
+        for denied in [
+            "--type-line",
+            "--send",
+            "--password",
+            "--account",
+            "--data-dir",
+        ] {
+            let (code, text) = run(&[
+                "connect",
+                "127.0.0.1:1",
+                "--json",
+                "--snapshot",
+                "private.bmp",
+                denied,
+                "private",
+            ]);
+            assert_eq!(code, crate::EXIT_USAGE);
+            assert_eq!(
+                text,
+                "{\"version\":1,\"ok\":false,\"error\":\"invalid_arguments\"}\n"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_json_remote_requires_auth_and_pinned_target_before_dial() {
+        let fp = "ab".repeat(32);
+        let mut args =
+            parse_connect(&strings(&["127.0.0.1:1", "--snapshot", "image.bmp"])).unwrap();
+        args.auth = Auth::Password("test-password".into());
+        assert_eq!(authorize_snapshot(&args), Err(Failure::PinRequired));
+        args.pin = Some([1; 32]);
+        assert!(authorize_snapshot(&args).is_ok());
+        args.auth = Auth::Open;
+        assert_eq!(authorize_snapshot(&args), Err(Failure::AuthRequired));
+        let mut args = parse_connect(&strings(&[
+            "--server",
+            "127.0.0.1:1",
+            "--device",
+            &fp,
+            "--snapshot",
+            "image.bmp",
+        ]))
+        .unwrap();
+        args.auth = Auth::Password("test-password".into());
+        assert_eq!(authorize_snapshot(&args), Err(Failure::PinRequired));
+        if let Target::Device { server, .. } = &mut args.target {
+            server.pin = Some([2; 32]);
+        }
+        assert!(authorize_snapshot(&args).is_ok());
+        if let Target::Device { device, .. } = &mut args.target {
+            *device = Lookup::Code(123_456_789);
+        }
+        assert_eq!(authorize_snapshot(&args), Err(Failure::PinRequired));
+        args.seconds = 0;
+        assert_eq!(authorize_snapshot(&args), Err(Failure::Usage));
     }
 
     #[test]
