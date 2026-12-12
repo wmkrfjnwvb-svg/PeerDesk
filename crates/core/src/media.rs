@@ -9,6 +9,8 @@
 
 mod early_reports;
 mod first_flight;
+#[cfg(feature = "queue-evidence")]
+mod retry_sample;
 pub use first_flight::FlightPolicy;
 use first_flight::{FirstFlight, Start};
 
@@ -621,6 +623,8 @@ pub struct MediaSender {
     /// 节奏器里全是重复的重传（2026-11 微软轨迹 ms-05729 实测：关键帧早送到了，节奏器里还有 164 KB 重传）。
     resent: BTreeMap<(u32, u16), Option<Time>>,
     rtt_us: u64,
+    #[cfg(feature = "queue-evidence")]
+    retry_sample: Option<retry_sample::Sample>,
     last_obs: Option<Observation>,
     /// 最近一次测量证实码率估计的时刻（见 [`Self::rate_stale`]）。
     rate_seen: Option<Time>,
@@ -720,6 +724,8 @@ impl MediaSender {
             stage_identities: None,
             resent: BTreeMap::new(),
             rtt_us: 0,
+            #[cfg(feature = "queue-evidence")]
+            retry_sample: None,
             last_obs: None,
             rate_seen: None,
             lossy_feedbacks: 0,
@@ -1997,6 +2003,10 @@ impl MediaSender {
                 None => kept.and_then(|k| k.sent.get(usize::from(frag)).copied().flatten()),
             };
             let packet = kept.and_then(|k| k.packets.get(usize::from(frag)));
+            #[cfg(feature = "queue-evidence")]
+            let interval = self.retry_interval(now, (frame, frag));
+            #[cfg(not(feature = "queue-evidence"))]
+            let interval = self.resend_after_us();
             let again = match last_sent {
                 None => {
                     self.stats.resend_unsent = self.stats.resend_unsent.saturating_add(1);
@@ -2004,7 +2014,7 @@ impl MediaSender {
                 }
                 Some(at)
                     if now.since(at)
-                        < self.resend_after_us().saturating_add(match &self.startup {
+                        < interval.saturating_add(match &self.startup {
                             Start::Sending(flight) if frame == 1 => {
                                 flight.resend_delay(at, self.rtt_us)
                             }
@@ -2204,6 +2214,8 @@ impl MediaSender {
         if ext.train_bytes_per_s > 0 || delivered_bps.saturating_mul(2) >= self.rate.rate_bps() {
             self.rate_seen = Some(now);
         }
+        #[cfg(feature = "queue-evidence")]
+        self.observe_queue_for_repair(now, feedback);
         self.last_obs = Some(obs);
         let delivered = self.latest_idle_delivery(now, feedback);
         self.acknowledge(now, feedback);
@@ -5071,6 +5083,50 @@ mod tests {
                 .len(),
             1,
             "持续空反馈不能阻断下一次重试"
+        );
+    }
+
+    #[cfg(feature = "queue-evidence")]
+    #[test]
+    fn first_retry_still_runs_and_real_zero_queue_revokes_stale_backlog() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_reports(true);
+        let packets = tx
+            .on_frame(Time::ZERO, &Screen::new(16, 16, 3), true, 52_000)
+            .unwrap();
+        for (seq, packet) in (0u32..).zip(&packets) {
+            tx.on_packet_sent(Time::ZERO, seq, packet);
+        }
+        let report = |queue, rate, requests: &[(u32, u16)]| {
+            encode_feedback_v2(
+                &Feedback {
+                    floor: 0,
+                    delivered: 0,
+                    queue_delay_us: queue,
+                    loss_permille: 0,
+                    recv_bytes_per_s: rate,
+                },
+                requests,
+                None,
+            )
+        };
+        let request = [(1, 0)];
+        tx.on_feedback_datagram(Time(50_000), &report(190_000, 12000, &[]))
+            .unwrap();
+        let retry = tx
+            .on_feedback_datagram(Time(52_010), &report(0, 0, &request))
+            .unwrap();
+        assert_eq!(retry.len(), 1);
+        tx.on_packet_sent(Time(52_010), 100, retry.first().unwrap());
+        assert!(tx
+            .on_feedback_datagram(Time(105_000), &report(0, 0, &request))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            tx.on_feedback_datagram(Time(105_001), &report(0, 9000, &request))
+                .unwrap()
+                .len(),
+            1
         );
     }
 
