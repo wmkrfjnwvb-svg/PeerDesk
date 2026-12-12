@@ -39,9 +39,17 @@ pub struct OpenH264Backend {
     /// 编码器现在用的每层固定 QP（没变就不再设，省一次取参数、设参数）。
     layer_qp: Option<u8>,
     rates: Rates,
+    // 只保留新编码器第一幅图，任何后续提交都会使它失效。
+    reference: Option<Reference>,
     /// 测试只替换本实例的 QP 设置步骤，真实编码和 submit 路径照常执行。
     #[cfg(test)]
     qp_setter: Option<fn(&mut Encoder, u8) -> bool>,
+}
+
+struct Reference {
+    rates: Rates,
+    qp: u8,
+    idr: Vec<u8>,
 }
 
 impl std::fmt::Debug for OpenH264Backend {
@@ -89,6 +97,7 @@ impl OpenH264Backend {
             first: true,
             layer_qp: None,
             rates: Rates { bps: 0, fps: 1 },
+            reference: None,
             #[cfg(test)]
             qp_setter: None,
         }
@@ -112,6 +121,10 @@ impl OpenH264Backend {
 
     /// 打开编码器：关掉 openh264 自己的码控，每帧的 QP 由调用方定。
     fn open(rates: Rates) -> Result<Encoder, BackendError> {
+        Self::open_with_complexity(rates, Complexity::Low)
+    }
+
+    fn open_with_complexity(rates: Rates, complexity: Complexity) -> Result<Encoder, BackendError> {
         let bps = u32::try_from(rates.bps).unwrap_or(u32::MAX);
         let fps = u16::try_from(rates.fps).unwrap_or(u16::MAX);
         let config = EncoderConfig::new()
@@ -129,7 +142,7 @@ impl OpenH264Backend {
             .qp(QpRange::new(qp::MIN_QP, qp::MAX_QP))
             // 级别决定码率上限；不指定时按分辨率自动选，小画面的上限很低。
             .level(Level::Level_5_2)
-            .complexity(Complexity::Low)
+            .complexity(complexity)
             .debug(false);
         Encoder::with_api_config(OpenH264API::from_source(), config)
             .map_err(|e| BackendError::Failed(format!("创建 H.264 编码器失败：{e}")))
@@ -152,6 +165,7 @@ impl EncoderBackend for OpenH264Backend {
     ) -> Result<Reconfigured, BackendError> {
         // 换尺寸只能重建；先丢掉旧的，打不开时保持“没配置”
         self.enc = None;
+        self.reference = None;
         self.first = true;
         self.layer_qp = None;
         self.rates = rates;
@@ -166,6 +180,24 @@ impl EncoderBackend for OpenH264Backend {
         // 码控关着，码率、帧率只在打开时用来填静态参数：记下来，下次重建时用，现在什么都不用动
         self.rates = rates;
         Ok(())
+    }
+
+    fn try_refine(&mut self, input: FrameInput<'_>, ask: FrameAsk) -> Option<EncodedOut> {
+        let reference = self.reference.take()?;
+        // 先用首帧大小排除窄链路，最终仍按真实编码大小决定能否提交。
+        if ask.keyframe || ask.qp? >= reference.qp || ask.budget < reference.idr.len() {
+            return None;
+        }
+        let start = Instant::now();
+        let mut candidate = reference.rebuild(self.size()?, input)?;
+        let mut frame = candidate.ready(input, ask)?;
+        if frame.key || frame.data.len() > ask.budget {
+            return None;
+        }
+        frame.timing.compute_us = micros_since(start);
+        candidate.rates = self.rates;
+        *self = candidate;
+        Some(frame)
     }
 
     fn submit(&mut self, input: FrameInput<'_>, ask: FrameAsk) -> Result<Submitted, BackendError> {
@@ -237,6 +269,13 @@ impl EncoderBackend for OpenH264Backend {
                 "首帧未使用请求的 H.264 Main CABAC".into(),
             ));
         }
+        self.reference =
+            (first && key && !self.main_cabac && want > qp::MIN_QP && want <= DEFAULT_LAYER_QP)
+                .then(|| Reference {
+                    rates: self.rates,
+                    qp: want,
+                    idr: data.clone(),
+                });
         timing.compute_us = micros_since(computing);
         self.first = false;
         self.enc = Some((width, height, enc));
@@ -247,6 +286,36 @@ impl EncoderBackend for OpenH264Backend {
             qp: Some(want),
             timing,
         })))
+    }
+}
+
+impl Reference {
+    // OpenH264 的 MdInterSCDPskipProcess 允许跳过参考 QP ≤ 26 的静态块。
+    // 该开关只在初始化时选取。隔离重建，逐字节匹配已发 IDR 后才可沿用接收端的参考。
+    fn rebuild(&self, (w, h): (u16, u16), input: FrameInput<'_>) -> Option<OpenH264Backend> {
+        let mut candidate = OpenH264Backend::new();
+        candidate.rates = self.rates;
+        let enc = OpenH264Backend::open_with_complexity(self.rates, Complexity::High).ok()?;
+        candidate.enc = Some((w, h, enc));
+        let key = candidate.ready(
+            input,
+            FrameAsk {
+                token: 0,
+                budget: self.idr.len(),
+                qp: Some(self.qp),
+                keyframe: true,
+            },
+        )?;
+        (key.key && key.data == self.idr).then_some(candidate)
+    }
+}
+
+impl OpenH264Backend {
+    fn ready(&mut self, input: FrameInput<'_>, ask: FrameAsk) -> Option<EncodedOut> {
+        match self.submit(input, ask).ok()? {
+            Submitted::Ready(Finished::Frame(out)) => Some(out),
+            Submitted::Ready(Finished::Dropped { .. }) | Submitted::Pending => None,
+        }
     }
 }
 
@@ -361,6 +430,95 @@ mod tests {
                 assert_eq!(crate::slice_qp::is_main_cabac(&second.data), cabac);
             }
         }
+    }
+
+    fn seeded(input: FrameInput<'_>) -> OpenH264Backend {
+        let mut backend = OpenH264Backend::new();
+        backend.reconfigure((64, 64), RATES).unwrap();
+        let key = frame(backend.submit(input, ask(1, DEFAULT_LAYER_QP, true)));
+        assert!(key.key);
+        backend
+    }
+
+    #[test]
+    fn refined_picture_follows_the_original_idr_and_cannot_reuse_it() {
+        let (y, u, v) = planes(0);
+        let source = FrameInput::I420 {
+            y: &y,
+            u: &u,
+            v: &v,
+        };
+        let mut backend = seeded(source);
+        let detail = ask(2, qp::MIN_QP, false);
+        let accepted = backend.try_refine(source, detail).unwrap();
+        assert!(!accepted.key);
+        assert_eq!(accepted.token, 2);
+        assert_eq!(accepted.qp, Some(qp::MIN_QP));
+        assert!(accepted.data.len() <= detail.budget);
+        assert!(backend.try_refine(source, detail).is_none());
+        let next = frame(backend.submit(source, ask(3, 18, false)));
+        assert!(!next.key);
+    }
+
+    #[test]
+    fn a_changed_source_or_small_allowance_keeps_the_live_reference_intact() {
+        let (y, u, v) = planes(0);
+        let original = FrameInput::I420 {
+            y: &y,
+            u: &u,
+            v: &v,
+        };
+        let (changed_y, _, _) = planes(235);
+        let changed = FrameInput::I420 {
+            y: &changed_y,
+            u: &u,
+            v: &v,
+        };
+        let detail = ask(2, qp::MIN_QP, false);
+        let mut control = seeded(original);
+        let regular = ask(2, 21, false);
+        let expected = frame(control.submit(original, regular));
+        for (source, request) in [
+            (changed, detail),
+            (
+                original,
+                FrameAsk {
+                    budget: 1,
+                    ..detail
+                },
+            ),
+            (
+                original,
+                FrameAsk {
+                    keyframe: true,
+                    ..detail
+                },
+            ),
+            (original, ask(2, DEFAULT_LAYER_QP, false)),
+        ] {
+            let mut backend = seeded(original);
+            assert!(backend.try_refine(source, request).is_none());
+            assert!(backend.try_refine(original, detail).is_none());
+            let fallback = frame(backend.submit(original, regular));
+            assert_eq!(fallback.data, expected.data);
+        }
+    }
+
+    #[test]
+    fn a_reconfiguration_or_intervening_frame_expires_the_first_reference() {
+        let (y, u, v) = planes(0);
+        let source = FrameInput::I420 {
+            y: &y,
+            u: &u,
+            v: &v,
+        };
+        let detail = ask(3, qp::MIN_QP, false);
+        let mut backend = seeded(source);
+        backend.reconfigure((64, 64), RATES).unwrap();
+        assert!(backend.try_refine(source, detail).is_none());
+        let mut backend = seeded(source);
+        let _ = frame(backend.submit(source, ask(2, 23, false)));
+        assert!(backend.try_refine(source, detail).is_none());
     }
 
     /// 契约逐条：每帧有下落并带回编号、同步不攒帧、要关键帧就给、改码率不重建不出关键帧、

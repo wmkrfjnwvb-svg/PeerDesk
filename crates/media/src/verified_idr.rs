@@ -58,7 +58,7 @@ impl crate::H264Encoder {
             height: rgb.height(),
         };
         for qp in [25, 24, 20, crate::qp::MIN_QP] {
-            let mut key = self.submit_soft(None, budget, qp, true)?;
+            let mut key = self.submit_soft(None, budget, qp, true, None)?;
             if !key.key {
                 return Err(Error::Inconsistent("首图重试必须是独立关键帧"));
             }

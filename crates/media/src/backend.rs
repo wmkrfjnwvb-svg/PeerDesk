@@ -330,6 +330,12 @@ pub trait EncoderBackend: Send + std::fmt::Debug {
         false
     }
 
+    /// 静止后尝试一次有硬字节上限的细化。只允许返回与现有参考链连续的增量帧。
+    /// 返回 None 时不能改变解码所依赖的参考，调用方继续按常规预算提交该帧。
+    fn try_refine(&mut self, _input: FrameInput<'_>, _ask: FrameAsk) -> Option<EncodedOut> {
+        None
+    }
+
     /// 交一帧（契约第 1–4、7 条）。
     ///
     /// # Errors
