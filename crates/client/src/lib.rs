@@ -32,6 +32,8 @@ mod snapshot;
 mod source;
 pub mod unattended;
 pub mod vault;
+#[cfg(target_os = "linux")]
+mod window_share;
 
 use peerdesk_core::config::ClientConfig;
 use peerdesk_core::crypto::{Policy, Suite};
@@ -61,6 +63,8 @@ const USAGE: &str = "\
   check-config <文件>     检查客户端配置，并显示服务器的选择顺序
   sim [选项]              在仿真网络上跑一次完整会话
   host [选项]             作为被控端等待连接
+  share-window --viewer-id  显示本机作为观看设备的证书指纹（Linux）
+  share-window <监听地址:端口> <观看设备指纹>  Linux Wayland 单次只读共享一个窗口（实验）
   connect <地址> [选项]   作为控制端直接连接被控端
   connect --server <地址> --device <设备码> [选项]
   netcheck [--server <地址> [--server-pin <指纹>]]
@@ -322,6 +326,8 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
         }
         "sim" => cmd_sim(rest, out),
         "host" => return remote::host(rest, out),
+        #[cfg(target_os = "linux")]
+        "share-window" => return window_share::run(rest, out),
         "connect" => return remote::connect(rest, out),
         "bench-transport" => return remote::bench(rest, out),
         "netcheck" => return remote::netcheck(rest, out),
