@@ -456,10 +456,9 @@ impl FrameCc {
         (span.arrived >= MIN_ARRIVED_TO_RAISE).then(|| rate.min(sent_rate).saturating_mul(8))
     }
 
-    /// 稀疏组比常规探测短得多。逐包确认发送、到达都有间隔；
-    /// 还要用包含回报等待的本机整段服务给下界封顶。
+    /// 稀疏组比常规探测短得多。逐包确认发送、到达都有间隔。
     #[cfg(feature = "sparse-probe")]
-    pub(crate) fn sparse_bound(now: Time, packets: &[PacketResult]) -> Option<u64> {
+    fn sparse_span(packets: &[PacketResult]) -> Option<Span> {
         use crate::cc::probe::{PROBE_PACKET_BYTES, SPARSE_ID};
         if packets.len() != MIN_ARRIVED_TO_RAISE as usize {
             return None;
@@ -483,6 +482,19 @@ impl FrameCc {
         {
             return None;
         }
+        Some(span)
+    }
+
+    #[cfg(feature = "sparse-probe")]
+    pub(crate) fn sparse_rate(packets: &[PacketResult]) -> Option<u64> {
+        Self::bound(&Self::sparse_span(packets)?)
+    }
+
+    /// 近端还要用包含回报等待的本机整段服务给下界封顶。
+    #[cfg(feature = "sparse-probe")]
+    pub(crate) fn sparse_bound(now: Time, packets: &[PacketResult]) -> Option<u64> {
+        use crate::cc::probe::SPARSE_ID;
+        let span = Self::sparse_span(packets)?;
         let service = span.closed_service(ServiceSource::Probe(SPARSE_ID), now)?;
         Some(Self::bound(&span)?.min(u64::try_from(service.delivered_bps()).ok()?))
     }

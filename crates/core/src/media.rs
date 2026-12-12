@@ -661,6 +661,8 @@ pub struct MediaSender {
     start_probe: Option<StartProbe>,
     #[cfg(feature = "sparse-probe")]
     sparse: sparse::Sparse,
+    #[cfg(feature = "sparse-probe")]
+    cadence: sparse::Cadence,
     /// 发出的包，等到达报告对账（见 [`crate::cc::report`]）。
     history: SendHistory,
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
@@ -747,6 +749,8 @@ impl MediaSender {
             start_probe: None,
             #[cfg(feature = "sparse-probe")]
             sparse: sparse::Sparse::Watching(0),
+            #[cfg(feature = "sparse-probe")]
+            cadence: sparse::Cadence::default(),
             history: SendHistory::new(),
             alr: Alr::new(cfg.start_bps),
             net_limited: None,
@@ -1940,7 +1944,7 @@ impl MediaSender {
             }
             self.rate.on_report(now, &results, self.rtt_us);
             #[cfg(feature = "sparse-probe")]
-            self.sparse_report(now, &results);
+            self.sparse_report(now, &results, &feedback);
             self.drain_notes(now);
             self.take_probe_results(now);
         }

@@ -17,7 +17,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[test]
 fn wan_typing_with_an_ordinary_view_needs_evidence_across_the_round_trip() -> Result<()> {
-    run(Link::Paced, true)
+    run(Link::Paced, true)?;
+    run(Link::Finite, true)
 }
 
 #[test]
@@ -42,6 +43,8 @@ enum Link {
     LowMtu,
     Stopped,
     Interrupted,
+    MissingReport,
+    Finite,
 }
 
 #[test]
@@ -70,6 +73,7 @@ fn wan_requires_continued_changes_timely_reports_and_a_clean_train() -> Result<(
         Link::LowMtu,
         Link::Stopped,
         Link::Interrupted,
+        Link::MissingReport,
     ] {
         run(link, true)?;
     }
@@ -85,7 +89,8 @@ fn run(link: Link, wan: bool) -> Result<()> {
     let half = if wan { (720, 450) } else { (720, 404) };
     let propagation = if wan { 90_000 } else { 2_000 };
     let batch = link == Link::Batch;
-    let expected = cfg!(feature = "sparse-probe") && link == Link::Paced;
+    let first_evidence = if wan { 2295 } else { 2000 };
+    let expected = cfg!(feature = "sparse-probe") && matches!(link, Link::Paced | Link::Finite);
     let mut cfg = SenderConfig {
         profile: Profile::select(propagation * 2, false, false),
         ..SenderConfig::default()
@@ -123,6 +128,7 @@ fn run(link: Link, wan: bool) -> Result<()> {
     let mut full_key = false;
     let mut train = Vec::new();
     let mut wire = Time::ZERO;
+    let mut shown = vec![];
     // 暂停对照结束于下一次静止探测之前。真实节奏器逐包出队，远程组每两毫秒唤醒。
     let stop = match link {
         Link::Stopped => 2000,
@@ -134,7 +140,9 @@ fn run(link: Link, wan: bool) -> Result<()> {
         | Link::Narrow
         | Link::NoId
         | Link::AlreadyQueued
-        | Link::LowMtu => 3600,
+        | Link::LowMtu
+        | Link::MissingReport
+        | Link::Finite => 3600,
     };
     for ms in 0..3600 {
         let now = Time::from_millis(ms);
@@ -185,11 +193,16 @@ fn run(link: Link, wan: bool) -> Result<()> {
                 let bytes = u64::try_from(packet.body.len() + HEADER_LEN)?;
                 wire = wire.plus((bytes * 8_000_000).div_ceil(600_000));
             }
+            if link == Link::Finite {
+                let bytes = u64::try_from(packet.body.len() + HEADER_LEN)?;
+                wire = wire.plus((bytes * 8_000_000).div_ceil(20_000_000));
+            }
             video.push_back((wire.plus(propagation), now, seq, packet));
         }
+        // 远端把三包留到末包到达再一起读，立即回报，让回报新鲜度独立通过。
         if !batch
             || if wan {
-                !(2110..2140).contains(&ms)
+                !(2110..2128).contains(&ms)
             } else {
                 ms % 25 == 24
             }
@@ -202,13 +215,14 @@ fn run(link: Link, wan: bool) -> Result<()> {
                     rx.decode_succeeded();
                     assert_eq!(job.header.key, has_idr(&job.data));
                     decoded += 1;
+                    shown.push(ms);
                     assert_eq!(job.frame_id, decoded);
                     size = Some(pic.size());
                     if !full_key && pic.size() == full {
                         assert!(job.header.key);
                         if wan {
-                            assert!((2300..2600).contains(&ms));
-                            assert!(tx.rate_bps() >= 842_400);
+                            assert!((2390..2400).contains(&ms));
+                            assert_eq!(tx.rate_bps(), 875_000);
                         } else {
                             assert!((2100..2200).contains(&ms));
                             assert_eq!(tx.rate_bps(), 840_000);
@@ -221,7 +235,7 @@ fn run(link: Link, wan: bool) -> Result<()> {
                 }
             }
         }
-        if dirty && ms % 20 == 5 {
+        if dirty && (ms % 20 == 5 || (batch && wan && ms == 2128)) {
             let delay = if link == Link::LateReport
                 && (2025 + propagation / 1000..2100 + propagation / 1000).contains(&ms)
             {
@@ -233,10 +247,13 @@ fn run(link: Link, wan: bool) -> Result<()> {
             } else {
                 propagation
             };
-            control.push_back((now.plus(delay), rx.feedback_datagram(now)));
+            let report = rx.feedback_datagram(now);
+            if link != Link::MissingReport || ms != 2125 {
+                control.push_back((now.plus(delay), report));
+            }
             dirty = false;
         }
-        if ms < 2000 || !expected {
+        if ms < first_evidence || !expected {
             assert_eq!(tx.rate_bps(), 700_000, "第 {ms} ms");
         }
     }
@@ -259,6 +276,12 @@ fn run(link: Link, wan: bool) -> Result<()> {
     );
 
     let bytes = tx.stats().probes.bytes();
+    if wan {
+        assert!(
+            shown.windows(2).all(|w| matches!(w, [a,b] if b-a <= 200)),
+            "{link:?} {shown:?}"
+        );
+    }
     assert_eq!(
         full_key,
         expected,
@@ -287,10 +310,10 @@ fn run(link: Link, wan: bool) -> Result<()> {
         let probes = tx.stats().probes;
         assert_eq!((probes.run_sent, probes.run_bytes), (1, 3600));
         let verdict = match link {
-            Link::Paced => ProbeVerdict::Confirmed,
+            Link::Paced | Link::Finite => ProbeVerdict::Confirmed,
             Link::Batch => ProbeVerdict::Denied,
             Link::Drop | Link::Narrow => ProbeVerdict::Aborted,
-            Link::LateReport | Link::Interrupted => ProbeVerdict::TimedOut,
+            Link::LateReport | Link::Interrupted | Link::MissingReport => ProbeVerdict::TimedOut,
             Link::NoId | Link::AlreadyQueued | Link::LowMtu | Link::Stopped => {
                 return Err("不应探测".into())
             }

@@ -288,6 +288,12 @@ impl SendHistory {
         out
     }
 
+    /// 按实际提交顺序检查未对账的包；短组必须排除未决重传、旧帧和缺失的报告。
+    #[cfg(feature = "sparse-probe")]
+    pub(crate) fn pending(&self) -> impl ExactSizeIterator<Item = &SentPacket> {
+        self.packets.iter()
+    }
+
     /// 已发出、还没有报告的字节数（在途量）。
     #[must_use]
     pub fn in_flight(&self) -> u64 {
