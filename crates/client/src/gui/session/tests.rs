@@ -2132,3 +2132,166 @@ fn multi_monitor_capture_failure_returns_to_listening_without_showing_a_frame() 
         let _ = std::fs::remove_dir_all(path);
     }
 }
+
+/// 用回环协议取得真正的按需文件和进度对象，不打开系统剪贴板。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_view_rejects_late_file_offers_writes_and_progress() {
+    use peerdesk_core::clipboard::Clip;
+    use peerdesk_core::proto::Caps;
+    use peerdesk_net::clipsync::{Copied, FileOffer, SystemClipboard};
+    use peerdesk_net::demo::{CountSink, DemoDesktop};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Board {
+        version: AtomicU64,
+        baseline: Notify,
+        paths: Mutex<Vec<PathBuf>>,
+        offer: Mutex<Option<FileOffer>>,
+        published: Notify,
+        notes: Mutex<Vec<ClipNote>>,
+        writes: AtomicUsize,
+    }
+
+    impl SystemClipboard for Board {
+        fn change_count(&self) -> u64 {
+            let version = self.version.load(Ordering::Acquire);
+            self.baseline.notify_one();
+            version
+        }
+
+        fn file_paths(&self) -> Vec<PathBuf> {
+            self.paths.lock().unwrap().clone()
+        }
+
+        fn read(&self) -> Option<Copied> {
+            None
+        }
+
+        fn write(&self, _: &Clip) -> Result<u64, String> {
+            Err("虚拟文件不应直接写入剪贴板".into())
+        }
+
+        fn publish(&self, offer: FileOffer) -> Result<(), String> {
+            *self.offer.lock().unwrap() = Some(offer);
+            self.version.fetch_add(1, Ordering::Release);
+            self.published.notify_one();
+            Ok(())
+        }
+
+        fn materialize(&self, clip: &Clip, dir: &Path) -> Result<Vec<PathBuf>, String> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            peerdesk_platform::clipboard::unpack_to(&clip.data, dir)
+        }
+
+        fn note(&self, note: ClipNote) {
+            self.notes.lock().unwrap().push(note);
+        }
+    }
+
+    let dir = temp_dir("guarded-paste");
+    let file = dir.join("progress.bin");
+    let bytes = vec![41; 2 * 1024 * 1024];
+    std::fs::write(&file, &bytes).unwrap();
+    let source = Arc::new(Board::default());
+    let local = Arc::new(Board::default());
+    let mode = ViewMode::default();
+    let guarded = view_clipboard::guarded(ClipboardHandle(local.clone()), mode.clone());
+    let policy = Policy::recommended();
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let (_host, _viewer, server, client) = loopback_links(&server_id, &client_id, &policy).await;
+    let config = |id: &Identity| {
+        let mut cfg = session(id, &policy, Auth::Password("test-paste".into()));
+        cfg.caps = Caps::TRANSPORT_CC
+            .with(Caps::CLIPBOARD)
+            .with(Caps::CLIPBOARD_FILES)
+            .with(Caps::CLIPBOARD_PULL);
+        cfg
+    };
+    let mut opts = HostOptions::new(config(&server_id), 30, dir.clone());
+    opts.clipboard = Some(ClipboardHandle(source.clone()));
+    let host_task = tokio::spawn(host::serve(
+        server,
+        opts,
+        Box::new(DemoDesktop::new(320, 180, 1)),
+        host_input(Arc::default(), 0, true).unwrap(),
+    ));
+    let (_tx, rx) = tokio::sync::mpsc::channel(4);
+    let viewer_task = tokio::spawn(controller::run(
+        client,
+        controller::ControllerOptions {
+            session: config(&client_id),
+            deadline_us: 200_000,
+            clipboard: Some(guarded.clone()),
+            decoder: None,
+            record: None,
+            duration: None,
+            on_established: None,
+            on_link: None,
+            view: None,
+            on_quality: None,
+            audio: None,
+        },
+        Box::new(CountSink::new()),
+        rx,
+        None,
+    ));
+    // 等两端都已记录启动时的版本，不用延时猜测握手进度。
+    let (offer, paths) = tokio::time::timeout(WAIT, async {
+        source.baseline.notified().await;
+        local.baseline.notified().await;
+        source.paths.lock().unwrap().push(file);
+        source.version.fetch_add(1, Ordering::Release);
+        local.published.notified().await;
+        let offer = local.offer.lock().unwrap().take().unwrap();
+        assert_eq!(offer.count(), 1);
+        assert_eq!(local.writes.load(Ordering::Relaxed), 0);
+        let pending = offer.clone();
+        let paths = tokio::task::spawn_blocking(move || pending.fetch())
+            .await
+            .unwrap()
+            .unwrap();
+        (offer, paths)
+    })
+    .await
+    .unwrap();
+    viewer_task.abort();
+    host_task.abort();
+    let _ = tokio::join!(viewer_task, host_task);
+    let [pasted] = paths.as_slice() else {
+        panic!("应只收到一个文件")
+    };
+    assert_eq!(std::fs::read(pasted).unwrap(), bytes);
+    assert_eq!(local.writes.load(Ordering::Relaxed), 1);
+    let note = local.notes.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        ViewEvent::from(viewer::ViewEvent::Clipboard(note.clone())),
+        ViewEvent::Clipboard(note.clone())
+    );
+    let ClipNote::Transfer(task) = note else {
+        panic!("应报告文件进度")
+    };
+    assert_eq!(task.result(), Some(Ok(())));
+    assert!(!task.cancelled());
+
+    // 模拟已经排队的回调在暂停后才到达。既不可再落盘，也不可弹窗或登记文件。
+    mode.toggle(|| {});
+    let clip = &guarded.0;
+    let paused = clip.change_count();
+    local.version.fetch_add(1, Ordering::Release);
+    assert_eq!(clip.change_count(), paused);
+    assert!(clip.publish(offer.clone()).is_err());
+    assert!(clip.materialize(&Clip::text("late"), &dir).is_err());
+    clip.note(ClipNote::Transfer(task.clone()));
+    assert!(task.cancelled());
+    assert!(local.notes.lock().unwrap().is_empty());
+    assert_eq!(local.writes.load(Ordering::Relaxed), 1);
+    mode.toggle(|| {});
+    assert!(clip.publish(offer).is_err());
+    assert!(local.offer.lock().unwrap().is_none());
+    assert_ne!(clip.change_count(), paused);
+    std::fs::remove_file(pasted).unwrap();
+    std::fs::remove_dir(pasted.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
