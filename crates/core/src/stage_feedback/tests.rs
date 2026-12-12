@@ -224,3 +224,48 @@ fn legacy_feedback_vectors_and_cap_intersection_stay_explicit() {
         assert_eq!(hex, expected);
     }
 }
+
+#[test]
+fn keep_original_feedback_intact_and_count_only_extra_wire_bytes() -> Result<(), Error> {
+    use crate::proto::HEADER_LEN;
+    let mut out = Outbox::default();
+    let network = Some(vec![9; 90]);
+    let ordinary = out.prepare(Time(50), network.clone(), 90);
+    assert_eq!(ordinary.network, network);
+    assert!(ordinary.stage.is_none());
+    assert_eq!(ordinary.added, 0);
+
+    out.offer(record(1), Time(10));
+    let merged = out.prepare(Time(50), network.clone(), 150);
+    assert!(merged.network.is_none());
+    let body = merged
+        .stage
+        .as_deref()
+        .ok_or(Error::Inconsistent("未合并"))?;
+    let len = body.len();
+    assert_eq!(Envelope::decode(body)?.feedback, network);
+    assert_eq!(merged.added, len - 90);
+    assert!(out.dirty());
+    let separate = out.prepare(Time(55), network.clone(), len - 1);
+    assert_eq!(separate.network, network);
+    let body = separate
+        .stage
+        .as_deref()
+        .ok_or(Error::Inconsistent("未单发"))?;
+    assert_eq!(separate.added, HEADER_LEN + body.len());
+    let envelope = Envelope::decode(body)?;
+    assert_eq!(envelope.feedback, None);
+    assert_eq!(envelope.report_age.get(), Some(45));
+    assert_eq!(envelope.record, record(1));
+
+    let tiny = out.prepare(Time(56), network.clone(), 1);
+    assert_eq!(tiny.network, network);
+    assert!(tiny.stage.is_none());
+    assert_eq!(tiny.added, 0);
+    let retry = out.prepare(Time(60), None, body.len());
+    assert_eq!(retry.added, separate.added);
+    assert!(retry.stage.is_some());
+    out.submitted();
+    assert_eq!(out.prepare(Time(65), None, 150).added, 0);
+    Ok(())
+}

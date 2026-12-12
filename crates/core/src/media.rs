@@ -2341,6 +2341,34 @@ pub struct DecodeJob {
     pub first_seen: Time,
 }
 
+impl DecodeJob {
+    /// 用同一任务的接收端本地时钟生成回报。调用方只在解码完成时交给发件箱。
+    pub fn completion(
+        &self,
+        decoded: &Result<Option<Picture>, Error>,
+        queued_us: u64,
+        service_us: u64,
+    ) -> crate::stage_feedback::Record {
+        use crate::stage_feedback::{DecodeResult, Identity, Record};
+        let result = match decoded {
+            Ok(Some(_)) => DecodeResult::Picture,
+            Ok(None) => DecodeResult::NoPicture,
+            Err(_) => DecodeResult::Failed,
+        };
+        Record::receive_done(
+            Identity {
+                frame: self.frame_id,
+                reference: self.ref_frame,
+                header: self.header,
+            },
+            result,
+            Some(self.assembled_at.since(self.first_seen)),
+            Some(queued_us),
+            Some(service_us),
+        )
+    }
+}
+
 /// 解码线程上的解码器。自己也记着有没有失败过：失败之后、关键帧到来之前的帧都不解，
 /// 免得把接不上的帧交给解码器（接收端知道失败之前可能已经派出了几帧）。
 pub struct DecodeWorker {
