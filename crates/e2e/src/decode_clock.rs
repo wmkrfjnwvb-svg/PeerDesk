@@ -5,6 +5,7 @@ use peerdesk_core::{
     frame::Picture,
     media::{DecodeJob, DecodeWorker},
     screen::Screen,
+    stage_feedback::Record,
     video::{FrameHeader, VideoDecoder},
     Error, Time,
 };
@@ -29,6 +30,7 @@ struct Waiting {
     enqueued: Time,
 }
 struct Pending {
+    snapshot: Record,
     frame_id: u32,
     ready: Time,
     result: Result<Option<Picture>, Error>,
@@ -63,6 +65,7 @@ impl Decoder {
         let charged_us = self.floor_us.get().max(wall_us);
         let ready = now.plus(charged_us);
         self.pending = Some(Pending {
+            snapshot: job.completion(&result, now.since(enqueued), charged_us),
             frame_id: job.frame_id,
             ready,
             result,
@@ -80,6 +83,11 @@ impl Decoder {
     }
     pub(crate) fn ready(&self) -> Option<Time> {
         self.pending.as_ref().map(|p| p.ready)
+    }
+    /// 已执行真实解码并不表示虚拟时钟已经走完。回报和画面遵守同一就绪时刻。
+    pub(crate) fn snapshot(&self, now: Time) -> Option<(Time, Record)> {
+        let pending = self.pending.as_ref().filter(|job| job.ready <= now)?;
+        Some((pending.ready, pending.snapshot))
     }
     pub(crate) fn complete(&mut self, now: Time) -> Option<(u32, Result<Option<Picture>, Error>)> {
         if !self.pending.as_ref().is_some_and(|p| p.ready <= now) {

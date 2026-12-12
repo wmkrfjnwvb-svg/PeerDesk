@@ -22,7 +22,7 @@ pub mod population;
 pub mod report;
 pub mod rfc8867;
 mod session;
-pub use session::{run_multi, MultiScenario, Packet, PairSpec};
+pub use session::{run_multi, run_with_reports, MultiScenario, Packet, PairSpec, PeerReports};
 pub mod desktop;
 pub mod timeline;
 pub mod traces;

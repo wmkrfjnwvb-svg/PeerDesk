@@ -26,7 +26,9 @@
 
 use std::collections::BTreeMap;
 
+mod peer_reports;
 use super::*;
+pub use peer_reports::{run_with_reports, PeerReports};
 use peerdesk_core::sim::Delivery;
 
 /// 共享网络里的一个数据报：属于哪一对，内容。
@@ -304,6 +306,7 @@ struct Pair<'a> {
     extra: u64,
     interval: u64,
     profile: Stopwatch,
+    peer: Option<peer_reports::Exchange>,
     decode_summary: decode_time::DecodeSummary,
     decoding: Option<decode_clock::Decoder>,
     stage: Box<dyn Stage>,
@@ -477,6 +480,7 @@ impl<'a> Pair<'a> {
             extra: spec.extra,
             interval,
             profile,
+            peer: None,
             decode_summary: decode_time::DecodeSummary::default(),
             decoding,
             stage,
@@ -864,7 +868,8 @@ impl<'a> Pair<'a> {
         self.profile.stop(Part::Control, controlling);
         self.send(net)?;
         let controlling = self.profile.start();
-        let feedback_due = self.next_feedback <= now && {
+        let feedback_tick = self.next_feedback <= now;
+        let feedback_due = feedback_tick && {
             self.next_feedback = now.plus(FEEDBACK_US);
             let (floor, _) = self.rx.settle(now);
             let news = self.video_since_feedback > 0
@@ -878,28 +883,9 @@ impl<'a> Pair<'a> {
             }
             due
         };
-        if feedback_due {
-            let fb = self.rx.feedback_datagram(now);
-            let header = Header {
-                channel: Channel::Control,
-                flags: 0,
-                conn_id: 0,
-                seq: self.fb_seq,
-                send_time: now,
-            };
-            self.fb_seq = self.fb_seq.wrapping_add(1);
-            let datagram = encode_datagram(&header, &fb)?;
-            self.flow
-                .feedback(u64::try_from(datagram.len()).unwrap_or(u64::MAX));
-            net.send(
-                self.viewer,
-                self.host,
-                datagram.len(),
-                Packet {
-                    pair: self.index,
-                    bytes: datagram,
-                },
-            );
+        if feedback_tick {
+            let network = feedback_due.then(|| self.rx.feedback_datagram(now));
+            self.return_feedback(net, network)?;
         }
         self.profile.stop(Part::Control, controlling);
         Ok(())
@@ -921,8 +907,16 @@ impl<'a> Pair<'a> {
         if to == self.host {
             // 反馈；顺便按请求重传丢了的分片。
             let controlling = self.profile.start();
-            let again = self.tx.on_feedback_datagram(now, body).unwrap_or_default();
+            let network = if let Some(peer) = self.peer.as_mut() {
+                peer.receive(&mut self.tx, now, header.flags, body)?
+            } else {
+                Some(self.tx.on_feedback_datagram(now, body).unwrap_or_default())
+            };
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
+            let Some(again) = network else {
+                self.profile.stop(Part::Control, controlling);
+                return Ok(());
+            };
             let tx = &self.tx;
             self.pacer.retain(|o| tx.wanted(o));
             self.pacer.push_front(again);
@@ -1008,6 +1002,11 @@ impl<'a> Pair<'a> {
     }
 
     fn release_decoded(&mut self) -> Result<(), Error> {
+        if let (Some(peer), Some(decoder)) = (&mut self.peer, &self.decoding) {
+            if let Some((ready, record)) = decoder.snapshot(self.now) {
+                peer.outbox.offer(record, ready);
+            }
+        }
         let completion = self.decoding.as_mut().and_then(|d| d.complete(self.now));
         if let Some((frame_id, result)) = completion {
             if let Some(record) = self
@@ -1366,17 +1365,29 @@ impl<N: Network<Packet>> Tagged<'_, N> {
 
 /// 跑完全部对。
 fn drive<N: Wire>(
-    mut net: Shared<N>,
+    net: Shared<N>,
     steps: Vec<(u64, N::Step)>,
     specs: &[Spec<'_>],
     record: bool,
 ) -> Result<Vec<Finished>, Error> {
-    let mut steps = Steps::new(steps);
     let mut pairs = specs
         .iter()
         .enumerate()
         .map(|(i, spec)| Pair::new(spec, i, record))
         .collect::<Result<Vec<_>, _>>()?;
+    advance_all(net, steps, &mut pairs)?;
+    Ok(pairs
+        .into_iter()
+        .filter_map(|mut p| p.outcome.take())
+        .collect())
+}
+
+fn advance_all<N: Wire>(
+    mut net: Shared<N>,
+    steps: Vec<(u64, N::Step)>,
+    pairs: &mut [Pair<'_>],
+) -> Result<(), Error> {
+    let mut steps = Steps::new(steps);
     let mut now = Time::ZERO;
     loop {
         let boundary = pairs.iter().filter_map(Pair::boundary).min();
@@ -1391,17 +1402,17 @@ fn drive<N: Wire>(
             // 全部对都做完了；网络里剩下的包没人收了
             (None, _) => break,
         };
-        for p in &mut pairs {
+        for p in pairs.iter_mut() {
             p.account(&net, when);
         }
         net.advance_to(when);
         now = now.max(when);
-        for p in &mut pairs {
+        for p in pairs.iter_mut() {
             p.arrive_at(now);
         }
         if boundary == Some(when) {
             // 帧边界先做（按对的顺序）；同一时刻的定时器和送达留给下一轮
-            for p in &mut pairs {
+            for p in pairs.iter_mut() {
                 if p.boundary() == Some(when) {
                     p.on_boundary(&mut net, &mut steps)?;
                 }
@@ -1409,11 +1420,11 @@ fn drive<N: Wire>(
             continue;
         }
         while let Some(event) = net.pop_event() {
-            for p in &mut pairs {
+            for p in pairs.iter_mut() {
                 p.route_event(p.local(event.at()));
             }
         }
-        for p in &mut pairs {
+        for p in pairs.iter_mut() {
             p.wake(&mut net)?;
         }
         while net.peek_time().is_some_and(|t| t <= now) {
@@ -1430,10 +1441,7 @@ fn drive<N: Wire>(
             }
         }
     }
-    Ok(pairs
-        .into_iter()
-        .filter_map(|mut p| p.outcome.take())
-        .collect())
+    Ok(())
 }
 
 #[cfg(test)]
