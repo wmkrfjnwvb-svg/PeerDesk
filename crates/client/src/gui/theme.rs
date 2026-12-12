@@ -618,7 +618,7 @@ pub fn panel<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
         .fill(p.surface)
         .stroke(Stroke::new(size::LINE, p.line))
         .corner_radius(radius::PANEL)
-        .inner_margin(pad(space::S28, space::S24))
+        .inner_margin(pad(space::S24, space::S16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
@@ -658,7 +658,6 @@ pub fn section_title(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
             });
         });
     });
-    ui.add_space(space::S6);
 }
 
 /// 设置分组的整行均可点击，切换时图标和文字保持对齐。

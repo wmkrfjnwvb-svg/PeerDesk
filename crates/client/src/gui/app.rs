@@ -2,6 +2,7 @@
 //! “连接远程电脑”两张卡片加最近连接。
 //! 只画控件、把操作交给会话线程；逻辑在同目录的其他模块里。
 
+mod appearance;
 mod recent_cards;
 
 use std::io::Write;
@@ -398,8 +399,7 @@ impl App {
             icon::CARET_DOWN
         );
         let button = egui::Button::new(text(label, font::SMALL, Weight::Regular).color(p.ink))
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE)
+            .frame_when_inactive(false)
             .corner_radius(radius::CONTROL);
         let response = ui.add(button.min_size(egui::vec2(0.0, size::SEGMENT)));
         let name = format!("{}: {}", s.language, current.full(s));
@@ -427,7 +427,7 @@ impl App {
         let current = self.appearance;
         let mut chosen = current;
         egui::Frame::new()
-            .fill(p.track)
+            .fill(theme::lerp(p.surface, p.track, 0.65))
             .corner_radius(radius::TRACK)
             .inner_margin(pad(size::TRACK_INSET, size::TRACK_INSET))
             .show(ui, |ui| {
@@ -445,16 +445,11 @@ impl App {
                     }
                     for (mode, glyph, label) in modes {
                         let selected = current == mode;
-                        let (fill, color) = if selected {
-                            (p.accent.soft, p.accent.text)
-                        } else {
-                            (egui::Color32::TRANSPARENT, p.muted)
-                        };
+                        let color = if selected { p.link() } else { p.muted };
                         let button = egui::Button::new(
                             text(glyph, font::ICON, Weight::Regular).color(color),
                         )
-                        .fill(fill)
-                        .stroke(egui::Stroke::NONE)
+                        .frame_when_inactive(selected)
                         .corner_radius(radius::CONTROL)
                         .min_size(egui::vec2(space::S24, space::S24));
                         let response = ui.add(button).on_hover_text(label);
@@ -472,12 +467,17 @@ impl App {
                     }
                 });
             });
-        if chosen != current {
-            self.appearance = chosen;
-            chosen.apply(ui.ctx());
-            if let Err(e) = chosen.save(&self.data_dir) {
-                self.status = Status::error(e.to_string());
-            }
+        self.set_appearance(ui.ctx(), chosen);
+    }
+
+    fn set_appearance(&mut self, ctx: &egui::Context, chosen: Appearance) {
+        if chosen == self.appearance {
+            return;
+        }
+        self.appearance = chosen;
+        chosen.apply(ctx);
+        if let Err(e) = chosen.save(&self.data_dir) {
+            self.status = Status::error(e.to_string());
         }
     }
 
@@ -3307,24 +3307,11 @@ impl App {
                 ui.add_space(space::S8);
             }
             section_title(ui, s.language, |ui| self.language_menu(ui, p));
+            ui.separator();
+            ui.add_space(space::S4);
             section_title(ui, s.appearance, |ui| {
-                let mut chosen = self.appearance;
-                if segmented(
-                    ui,
-                    p,
-                    &mut chosen,
-                    &[
-                        (Appearance::System, s.appearance_system),
-                        (Appearance::Light, s.appearance_light),
-                        (Appearance::Dark, s.appearance_dark),
-                    ],
-                ) {
-                    self.appearance = chosen;
-                    chosen.apply(ui.ctx());
-                    if let Err(e) = chosen.save(&self.data_dir) {
-                        self.status = Status::error(e.to_string());
-                    }
-                }
+                let chosen = appearance::picker(ui, p, s, self.appearance);
+                self.set_appearance(ui.ctx(), chosen);
             });
         });
         ui.add_space(space::S12);
@@ -3346,6 +3333,7 @@ impl App {
                     Err(e) => self.status = Status::error(e.to_string()),
                 }
             }
+            ui.separator();
             let mut upload = self.log_upload;
             section_title(ui, s.log_upload, |ui| {
                 let _ = toggle(ui, p, &mut upload, s.log_upload, true);
@@ -3886,7 +3874,13 @@ impl App {
                 .iter()
                 .filter_map(|(v, _)| v.relay_usage_bytes())
                 .fold(0_u64, u64::saturating_add);
-            ui.add_space(space::S8);
+            let (rule, _) =
+                ui.allocate_exact_size(egui::vec2(space::S12, space::S16), egui::Sense::hover());
+            ui.painter().vline(
+                rule.center().x,
+                rule.y_range(),
+                egui::Stroke::new(size::LINE, p.line),
+            );
             ui.label(
                 text(
                     format!(
