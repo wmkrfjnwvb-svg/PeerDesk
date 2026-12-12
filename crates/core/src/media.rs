@@ -1872,7 +1872,15 @@ impl MediaSender {
                     self.stats.resend_unsent = self.stats.resend_unsent.saturating_add(1);
                     false
                 }
-                Some(at) if now.since(at) < self.resend_after_us() => {
+                Some(at)
+                    if now.since(at)
+                        < self.resend_after_us().saturating_add(match &self.startup {
+                            Start::Sending(flight) if frame == 1 => {
+                                flight.resend_delay(at, self.rtt_us)
+                            }
+                            Start::Sending(_) | Start::Off | Start::Armed => 0,
+                        }) =>
+                {
                     self.stats.resend_skipped = self.stats.resend_skipped.saturating_add(1);
                     false
                 }
