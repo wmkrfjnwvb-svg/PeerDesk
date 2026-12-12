@@ -64,7 +64,7 @@ class Admin(unittest.TestCase):
         self.assertTrue(any(s.startswith("--tmpfs=/tmp:") and "size=32m," in s for s in options))
         self.assertEqual([s[0] for s in self.steps], ["info", "create", "inspect", "start", "exec"])
         self.assertEqual(self.cli("list")["items"], [
-            {"id": CID, "preset": "python", "workspace_mib": 32, "state": "running"}])
+            {"id": CID, "preset": "python", "workspace_mib": 32, "state": "running", "ttl_seconds": 900}])
         self.cli("delete", CID)
         self.assertEqual(self.steps[-1], ["rm", "--force", "--ignore", CID])
 
@@ -101,3 +101,48 @@ class Admin(unittest.TestCase):
         self.spec["Id"] = "c" * 64
         self.cli("delete", CID, code=2)
         self.assertNotIn("rm", [s[0] for s in self.steps])
+
+    def from_catalog(self, catalog, *args, code=0):
+        raw = catalog if isinstance(catalog, bytes) else json.dumps(catalog).encode()
+        with patch.object(admin.sys, "stdin", io.TextIOWrapper(io.BytesIO(raw))):
+            return self.cli(*args, code=code)
+
+    def test_template_drives_the_runtime_and_cannot_be_overridden(self):
+        entry = {"image": IMAGE, "preset": "nano", "workspace_mib": 32, "ttl_seconds": 90}
+        catalog = {"notes": entry}
+        self.assertEqual(self.from_catalog(catalog, "templates")["templates"], catalog)
+        self.assertFalse(self.steps)
+        for option, value in [("--preset", "shell"), ("--workspace-mib", "128"),
+                              ("--ttl-seconds", "900")]:
+            self.from_catalog(catalog, "create", "--template", "notes", option, value, code=2)
+        self.from_catalog(catalog, "create", "--template", "missing", code=2)
+        self.assertFalse(self.steps)
+        created = self.from_catalog(catalog, "create", "--template", "notes")
+        self.assertEqual(created["ttl_seconds"], 90)
+        options = self.steps[1]
+        for flag in (IMAGE, "--timeout=90", "--network=none", "--read-only", "--pull=never",
+                     "--label=org.peerdesk.preset=nano", "--label=org.peerdesk.workspace=32"):
+            self.assertIn(flag, options)
+        self.assertEqual(options[options.index(IMAGE) + 5:options.index(IMAGE) + 8], ["nano", "32", "90"])
+        self.assertEqual(self.cli("list")["items"][0]["ttl_seconds"], 90)
+
+    def test_reject_catalog_extensions_and_ambiguous_input_before_runtime(self):
+        entry = {"image": IMAGE, "preset": "python", "workspace_mib": 64, "ttl_seconds": 60}
+        for key, value in [("argv", ["sh"]), ("mounts", ["/home"]), ("network", "host"),
+                           ("image", "example.org/lab:latest"), ("preset", "/bin/sh"),
+                           ("workspace_mib", 64.0), ("workspace_mib", 256),
+                           ("ttl_seconds", True), ("ttl_seconds", 59), ("ttl_seconds", 901)]:
+            with self.subTest(key=key, value=value):
+                bad = dict(entry, **{key: value})
+                self.from_catalog({"ok": entry, "bad": bad}, "create", "--template", "ok", code=2)
+        for malformed in [b'{"dup":{},"dup":{}}', b'{"x":NaN}', b'\xff', b'[]', b'{}',
+                          b' '*65537, {"../bad": entry}, {"ok": {}}]:
+            self.from_catalog(malformed, "templates", code=2)
+        self.assertFalse(self.steps)
+
+    def test_direct_ttl_can_only_be_shortened_from_fifteen_minutes(self):
+        for seconds in ("0", "-1", "901"):
+            self.cli("create", "--image", IMAGE, "--ttl-seconds", seconds, code=2)
+        self.assertFalse(self.steps)
+        self.cli("create", "--image", IMAGE, "--ttl-seconds", "60")
+        self.assertIn("--timeout=60", self.steps[1])

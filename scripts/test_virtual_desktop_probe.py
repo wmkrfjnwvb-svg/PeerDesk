@@ -120,10 +120,10 @@ class GuestPolicy(unittest.TestCase):
         }
         self.host_ns = [f"{key}:[1]" for key in probe.NAMESPACES.values()]
 
-    def verify(self, size=64, inodes=4096):
+    def verify(self, size=64, inodes=4096, preset="python", ttl=900):
         from types import SimpleNamespace
         self.files["/proc/self/mountinfo"] = self.mounts
-        argv = ["-c", "python", str(size), *self.host_ns]
+        argv = ["-c", preset, str(size), str(ttl), *self.host_ns]
         with patch("sys.argv", argv), patch("os.getpid", return_value=1), \
              patch("os.getuid", return_value=1000), patch("os.getgid", return_value=1000), \
              patch("os.readlink", side_effect=lambda path: path.split("/")[-1] + ":[2]"), \
@@ -142,6 +142,12 @@ class GuestPolicy(unittest.TestCase):
         for count in (0, 4097):
             with self.subTest(count=count), self.assertRaises(SystemExit):
                 self.verify(inodes=count)
+
+    def test_guest_rechecks_program_and_deadline(self):
+        self.verify(preset="nano", ttl=60)
+        for preset, ttl in (("python", 901), ("shell", 0), ("probe", 900), ("/bin/sh", 60)):
+            with self.subTest(preset=preset, ttl=ttl), self.assertRaises(SystemExit):
+                self.verify(preset=preset, ttl=ttl)
 
     def test_shared_namespace(self):
         self.host_ns[-1] = "cgroup:[2]"

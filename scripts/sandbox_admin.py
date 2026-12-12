@@ -1,4 +1,4 @@
-"""管理本机 15 分钟私有桌面实验。没有远程入口，删除时丢弃整个临时工作区。"""
+"""管理本机最长 15 分钟私有桌面实验。没有远程入口，删除时丢弃整个临时工作区。"""
 
 import argparse
 import json
@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 import virtual_desktop_probe as probe
+from virtual_desktop import invalid_constant, unique_object
 
 
 CID = re.compile("[0-9a-f]{64}")
@@ -28,18 +29,67 @@ class Rejected(Exception):
     pass
 
 
+def catalog():
+    # 只读标准输入，配置项不能指定文件路径、程序参数或容器选项。
+    try:
+        data = sys.stdin.buffer.read(65537)
+        if len(data) > 65536:
+            raise ValueError
+        entries = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
+                             parse_constant=invalid_constant)
+        if not isinstance(entries, dict) or not 1 <= len(entries) <= 64:
+            raise ValueError
+        for name, entry in entries.items():
+            if (not re.fullmatch("[a-z][a-z0-9_-]{0,31}", name) or not isinstance(entry, dict)
+                    or set(entry) != {"image", "preset", "workspace_mib", "ttl_seconds"}
+                    or not probe.IMAGE.fullmatch(entry["image"]) or entry["preset"] not in probe.PRESETS
+                    or type(entry["workspace_mib"]) is not int or entry["workspace_mib"] not in probe.SIZES
+                    or type(entry["ttl_seconds"]) is not int
+                    or not probe.MIN_TTL <= entry["ttl_seconds"] <= probe.MAX_TTL):
+                raise ValueError
+        return entries
+    except (ValueError, TypeError, RecursionError, OSError) as error:
+        raise Rejected("invalid_catalog") from error
+
+
+def configure(args):
+    if args.template is not None:
+        if any(value is not None for value in (args.preset, args.workspace_mib, args.ttl_seconds)):
+            raise Rejected("template_override")
+        entry = catalog().get(args.template)
+        if entry is None:
+            raise Rejected("unknown_template")
+        vars(args).update(entry)
+    else:
+        if not probe.IMAGE.fullmatch(args.image):
+            raise Rejected("image_reference")
+        args.preset = args.preset or "shell"
+        args.workspace_mib = args.workspace_mib or 64
+        if args.ttl_seconds is None:
+            args.ttl_seconds = probe.MAX_TTL
+        if not probe.MIN_TTL <= args.ttl_seconds <= probe.MAX_TTL:
+            raise Rejected("invalid_ttl")
+
+
 def managed(raw, cid):
     try:
         spec, = json.loads(raw)
         labels = spec["Config"]["Labels"]
         preset, size = labels["org.peerdesk.preset"], labels["org.peerdesk.workspace"]
         state = spec["State"]["Status"]
+        ttl = labels.get(probe.TTL_LABEL)
+        if ttl is not None and (not re.fullmatch("[1-9][0-9]{1,2}", ttl)
+                                or not probe.MIN_TTL <= int(ttl) <= probe.MAX_TTL):
+            return None
         if (spec["Id"] == cid and NAME.fullmatch(spec["Name"])
                 and labels[probe.SANDBOX_LABEL] == "v1" and preset in probe.PRESETS
                 and size in tuple(map(str, probe.SIZES))
                 and state in ("configured", "created", "running", "paused", "stopped",
                               "stopping", "exited", "removing", "initialized", "unknown")):
-            return {"id": cid, "preset": preset, "workspace_mib": int(size), "state": state}
+            item = {"id": cid, "preset": preset, "workspace_mib": int(size), "state": state}
+            if ttl is not None:
+                item["ttl_seconds"] = int(ttl)
+            return item
     except (KeyError, TypeError, ValueError):
         return None
     return None
@@ -55,7 +105,7 @@ def remove(cid):
 
 def create(args):
     name = "peerdesk-sandbox-" + secrets.token_hex(16)
-    cid = probe.create(args.image, preset=args.preset, mib=args.workspace_mib, name=name)
+    cid = probe.create(args.image, preset=args.preset, mib=args.workspace_mib, name=name, ttl=args.ttl_seconds)
     if not CID.fullmatch(cid):
         raise Rejected("unknown_container_id")
     ready = False
@@ -63,7 +113,8 @@ def create(args):
         raw = inspect(cid)
         item = managed(raw, cid)
         if (not item or not probe.container_ok(raw, cid) or json.loads(raw)[0]["Name"] != name
-                or item["preset"] != args.preset or item["workspace_mib"] != args.workspace_mib):
+                or item["preset"] != args.preset or item["workspace_mib"] != args.workspace_mib
+                or item.get("ttl_seconds") != args.ttl_seconds):
             raise Rejected("container_policy")
         probe.podman("start", cid)
         result = probe.podman("exec", "--user=1000:1000", cid, "/usr/bin/python3",
@@ -71,7 +122,8 @@ def create(args):
         if result != "ready":
             raise Rejected("desktop_not_ready")
         ready = True
-        return {"id": cid, "preset": args.preset, "workspace_mib": args.workspace_mib}
+        return {"id": cid, "preset": args.preset, "workspace_mib": args.workspace_mib,
+                "ttl_seconds": args.ttl_seconds}
     finally:
         if not ready:
             try:
@@ -81,8 +133,10 @@ def create(args):
 
 
 def dispatch(args):
-    if args.command == "create" and not probe.IMAGE.fullmatch(args.image):
-        raise Rejected("image_reference")
+    if args.command == "templates":
+        return {"templates": catalog()}
+    if args.command == "create":
+        configure(args)
     if args.command == "delete" and not CID.fullmatch(args.id):
         raise Rejected("invalid_id")
     issues = probe.prerequisites()
@@ -118,9 +172,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     new = commands.add_parser("create", help="创建并启动临时实例")
-    new.add_argument("--image", required=True, help="本地已审核镜像的完整域名/仓库@sha256:摘要")
-    new.add_argument("--preset", choices=probe.PRESETS, default="shell", help="预装终端程序")
-    new.add_argument("--workspace-mib", type=int, choices=probe.SIZES, default=64, help="临时工作区容量上限")
+    commands.add_parser("templates", help="从标准输入读取并离线校验预装应用模板清单")
+    source = new.add_mutually_exclusive_group(required=True)
+    source.add_argument("--template", help="从标准输入的清单中选择一个模板")
+    source.add_argument("--image", help="本地已审核镜像的完整域名/仓库@sha256:摘要")
+    new.add_argument("--preset", choices=probe.PRESETS, help="预装终端程序")
+    new.add_argument("--workspace-mib", type=int, choices=probe.SIZES, help="临时工作区容量上限")
+    new.add_argument("--ttl-seconds", type=int, help="运行时限 60 到 900 秒，默认 900 秒")
     commands.add_parser("list", help="列出本地实验实例")
     commands.add_parser("delete", help="删除指定实例和临时文件").add_argument("id", help="完整实例 ID")
     try:
