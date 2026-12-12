@@ -4,10 +4,10 @@
 
 |编号|专题|当前证据和下一项验收|
 |---|---|---|
-|00|[网络仿真与传输架构](00-network.md)|Azure 全集已校验，已抽样和实跑。[升档决策](00-network-policy.md) 已复现并修复 5 条单元失败，[首报重排对照](00-replay.md) 确认探测时刻分歧，第一轮候选未通过严格回归。[档位仿真](00-mode-matrix.md) 拆开发送目标与源刷新率，另见[历史基线来源](00-historical-baseline.md)、[乱序组合试验](00-reorder-factor.md)、[首图预算](00-startup-budget.md)、[逐世界核验](00-first-compare.md)和[音频断供](00-audio-timing.md)|
-|01|[崩溃恢复与锁屏](01-host-health.md)|Linux 用户服务和崩溃摘要已开发。[Windows 代理恢复](01-session-recovery.md) 独立测试通过，[锁屏会话恢复](01-lock-session.md)已通过本机回环，三端待实机验收|
+|00|[网络仿真与传输架构](00-network.md)|Azure 全集已校验，已抽样和实跑。[升档决策](00-network-policy.md) 已复现并修复 5 条单元失败，[首报重排对照](00-replay.md) 确认探测时刻分歧，第一轮候选未通过严格回归。[档位仿真](00-mode-matrix.md) 拆开发送目标与源刷新率，另见[历史基线来源](00-historical-baseline.md)、[乱序组合试验](00-reorder-factor.md)、[首图预算](00-startup-budget.md)、[逐世界核验](00-first-compare.md)、[音频断供](00-audio-timing.md)和[144 场与稳态复测](00-round-check.md)|
+|01|[崩溃恢复与锁屏](01-host-health.md)|Linux 用户服务和崩溃摘要已开发。[Windows 代理恢复](01-session-recovery.md) 独立测试通过，[锁屏会话恢复](01-lock-session.md)已通过本机回环，[macOS 登录恢复](01-mac-recovery.md)已离线测试，三端待实机验收|
 |02|[首幅清晰画面](02-first-frame.md)|[独立实验](02-first-frame-experiments.md) 在 20 Mbps 两条启动场景通过媒体首图条件，早期 700 kbps 未过，[Main 档实验](02-h264-entropy.md) 降至 2.834 s 但部分场景成本上升，[解码核验](02-first-frame-verification.md) 找到 5 个原生指标误报。[重新探测](02-reprobe.md)使三秒通过数由 19 增至 28，[分层诊断](00-startup-loss.md)和[重传测量](02-wire.md)进一步增至 34，[丢包探测](02-cold-loss.md)增至 35，仍有退化。[像素核验](02-verified-idr.md)与[授权首图](02-startup-host.md)已回环。[静态文字](02-static-detail.md)复现跳过宏块，像素回归已通过，字节仍有退化。[连接界面](02-connecting.md) 已区分选路、握手与等待首帧，[首幅核验与反馈修复](02-clear-start.md)在 4 条用户启动回放首次显示达到 38.04 dB。[重试与兼容处理](02-first-compat.md)已独立提交，默认放行策略未变|
-|03|[目标帧率](03-display-options.md)|本机和[观看端协商](03-viewer-preferences.md) 已开发，切屏回环与恢复自适应通过。[显示面板](03-display-panel.md)已检查深浅两色，[窄窗口与键盘焦点](03-display-ux.md)独立离屏验收通过，实际高刷待测|
+|03|[目标帧率](03-display-options.md)|本机和[观看端协商](03-viewer-preferences.md) 已开发，切屏回环与恢复自适应通过。[显示面板](03-display-panel.md)已检查深浅两色，[窄窗口与键盘焦点](03-display-ux.md)独立离屏验收通过，[帧率统计](03-frame-telemetry.md)区分接收与绘制，实际高刷待测|
 |04|[五档发送画质](04-quality.md)|本机与[观看窗口](04-viewer-quality.md)均可选自动、流畅、高清、超清和原画。码率上限与大帧时限已接入，需测实际文字细节与运动性能|
 |05|[分辨率](05-resolution.md)|自动、原生与四档上限已开发。保留本地 1:1，需验证跨屏和在途帧|
 |06|[多屏](06-monitors.md)|同一窗口切换远端屏幕并重新认证。已验证 QUIC 回环和 X11 壁纸遮罩组合，待三平台实机热插拔|
@@ -45,7 +45,7 @@
 
 `71db302` 已将连接状态与重连帧隔离接入集成分支，含 7 项定向回归。客户端 600、媒体 306、网络 225、平台 80、协议兼容 11 项通过。隔离图形会话中按需粘贴通过，X11 的 3 项测试中有 1 项报告交替复制后文本未送达，正在单独复现。上述数字不包括核心库、手动基准与真实机器验证。
 
-[交替复制回归](clipboard-replay.md) 已固定失败顺序。修复 `0904df8` 后，剪贴板、仅观看和相关权限定向 47 项、按需粘贴 4 项通过。另以新建 Xvfb 重复 3 轮，每轮 1 项按需粘贴和 4 项 X11 交互通过。未延长超时。Windows、macOS 系统剪贴板仍待实机复验。
+[交替复制回归](clipboard-replay.md) 已固定失败顺序。修复 `0904df8` 后，剪贴板、仅观看和相关权限定向 47 项、按需粘贴 4 项通过。另以新建 Xvfb 重复 3 轮，每轮 1 项按需粘贴和 4 项 X11 交互通过。未延长超时。[剪贴板并发取消与重试](clipboard-queue-check.md)已补充离线验证，Windows、macOS 系统剪贴板仍待实机复验。
 
 `cf4e6ec` 已把 Azure 样本、生成工具、逐场景配对和首图成本分析合入桌面集成分支。30 项 Python 测试通过，重新读取私有数据归档的操作计入覆盖率，3 个仿真脚本的 516 个可执行语句全部覆盖。该数字不代表 Rust 或整个项目覆盖率。
 
