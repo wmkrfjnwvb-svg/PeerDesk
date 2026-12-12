@@ -170,4 +170,16 @@ mod tests {
         fn implements<T: PathClock>() {}
         implements::<Link>();
     }
+
+    #[test]
+    fn diagnostics_include_the_video_and_rate_but_not_the_underlying_path() {
+        let video = Arc::new(VideoShare::default());
+        video.set(true);
+        let gate = SideGate::new(fake(), Some(video));
+        let before = gate.state();
+        let text = format!("{gate:?}");
+        assert!(text.contains("busy: true") && text.contains("rate: SideRate"));
+        assert!(!text.contains("path:") && !text.contains("Fake"));
+        assert_eq!(before, gate.state());
+    }
 }

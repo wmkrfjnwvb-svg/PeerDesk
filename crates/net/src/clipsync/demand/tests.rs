@@ -347,3 +347,39 @@ async fn matching_negative_receipt_finishes_only_the_outgoing_task() {
     control(&mut d, receipt).await.unwrap();
     assert!(send.result().unwrap().is_err() && d.inline.is_none());
 }
+
+#[tokio::test]
+async fn replacing_the_source_cancels_the_old_task_before_advertising_the_new_one() {
+    let mut d = host();
+    let mut s = sender();
+    d.changed(7, vec!["first".into()], &mut s).unwrap();
+    assert_eq!(take(&mut d), FileAction::List { id: 1, count: 1 });
+    let task = transfer();
+    d.inline = Some((true, task.clone()));
+    let _ = s.offer(&files());
+    assert!(s.pending() > 0);
+    d.changed(8, vec!["next".into(), "other".into()], &mut s)
+        .unwrap();
+    assert!(task.cancelled());
+    assert_eq!(s.pending(), 0);
+    assert_eq!(take(&mut d), FileAction::Withdraw { id: 1 });
+    assert_eq!(take(&mut d), FileAction::List { id: 2, count: 2 });
+    control(&mut d, FileAction::Stop { id: 1 }).await.unwrap();
+    assert_eq!(d.source.as_ref().unwrap().version, 8);
+}
+
+#[tokio::test]
+async fn repeated_download_cannot_replace_a_transfer_waiting_for_a_file_link() {
+    let (peer, _remote, _control_node, _host_node) = crate::files::tests::loopback().await;
+    let clip = Arc::new(crate::clipsync::MemClipboard::default());
+    let mut d = Demand::new(Some(Side::Controller(Arc::new(peer))), clip.clone());
+    let download = || Direction::Receive(vec![("docs".into(), "item".into())], PathBuf::new());
+    d.start_bulk(8, download()).unwrap();
+    let first = d.bulk.as_ref().unwrap().task.clone();
+    d.start_bulk(8, download()).unwrap();
+    assert_eq!(clip.notes(), [ClipNote::Transfer(first.clone())]);
+    let bulk = d.bulk.take().unwrap();
+    assert_eq!(bulk.task, first);
+    first.cancel();
+    assert_eq!(bulk.result.await.unwrap(), Err("已取消".to_owned()));
+}
