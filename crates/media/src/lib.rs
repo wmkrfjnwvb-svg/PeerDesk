@@ -1995,6 +1995,10 @@ impl H264Encoder {
             u16::try_from(h).unwrap_or(u16::MAX),
         );
         let fresh = self.soft.size() != Some(coded);
+        // 首图可能编完却没通过回解。后端已更新参考，接收端却一帧都没有。
+        // 同尺寸重交也须重建参考，按关键帧核验，不能按变化帧再次粗编。
+        #[cfg(feature = "soft")]
+        let fresh = fresh || (self.verify_start && self.encoded_size.is_none());
         // 尺寸变了（或上一帧出错复位了）：重新配置，从关键帧开始；否则只告诉后端现在的码率、帧率。
         self.bps = self.encode_bps(budget);
         let rates = Rates {
@@ -2100,7 +2104,6 @@ impl H264Encoder {
             Input::Rgb(rgb)
                 if self.verify_start
                     && self.encoded_size.is_none()
-                    && fresh
                     && size == (rgb.width(), rgb.height()) =>
             {
                 let verified = self.verified_start(rgb, budget)?;

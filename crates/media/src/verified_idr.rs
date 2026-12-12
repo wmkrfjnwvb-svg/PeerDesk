@@ -335,6 +335,36 @@ mod tests {
     }
 
     #[test]
+    fn failed_verification_cannot_be_bypassed_by_a_same_size_retry() {
+        use crate::fake::{FakeBackend, FakeConfig, ManualClock};
+        use std::sync::Arc;
+
+        // 这个同步后端按要求生成相应大小的字节、记住参考帧，但不产生合法 H.264。
+        let invalid = FakeBackend::with_default_model(
+            FakeConfig::like_openh264(),
+            Arc::new(ManualClock::new()),
+        );
+        let mut encoder = ClearStart(true).encoder(
+            H264Encoder::new(30)
+                .with_hardware(|_, _, _, _| Err("只测软件".into()))
+                .with_soft_backend(Box::new(invalid)),
+        );
+        let rgb = Screen::new(128, 96, 0x303030);
+        for id in [1, 2] {
+            let err = encoder.encode(id, &rgb, true, 30_000).unwrap_err();
+            assert_eq!(
+                err,
+                Error::Inconsistent("首帧不是支持的原尺寸单片 H.264 IDR")
+            );
+        }
+        // 在任何帧实际交给上层之前换成正常后端，首个可发布的画面可以单独回解。
+        let mut recovered =
+            encoder.with_soft_backend(Box::new(crate::soft::OpenH264Backend::new()));
+        let picture = recovered.encode(3, &rgb, true, 30_000).unwrap().unwrap();
+        assert!(verify_first_idr(&rgb, &picture.payload).unwrap().is_sharp());
+    }
+
+    #[test]
     fn no_transport_report_means_no_opt_in() {
         let encoder = ClearStart::negotiated(false).encoder(H264Encoder::new(30));
         assert!(!encoder.verify_start);
