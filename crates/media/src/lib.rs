@@ -2451,6 +2451,20 @@ fn micros_since(t: std::time::Instant) -> u64 {
 }
 
 impl VideoEncoder for H264Encoder {
+    fn set_picture(&mut self, limits: peerdesk_core::view_picture::EncoderLimits) {
+        // 不重建编码器或清空参考帧。更宽的细节预算允许静止桌面再补一帧。
+        if limits.big_frame_us > self.big_frame_us
+            || limits.max_bps > self.max_bps
+            || limits.fps < self.fps
+        {
+            self.refine_left = self.refine_left.max(1);
+        }
+        self.fps = limits.fps.max(1);
+        self.max_bps = limits.max_bps.clamp(MIN_BPS, u64::from(u32::MAX));
+        self.limit_hw_floor = limits.manual;
+        self.big_frame_us = limits.big_frame_us;
+    }
+
     fn codec(&self) -> Codec {
         Codec::H264
     }
@@ -5558,5 +5572,31 @@ mod sps_profile {
             0,
             "constraint_set1_flag：和 Main 兼容"
         );
+    }
+}
+
+#[cfg(test)]
+mod view_picture_tests {
+    use super::*;
+    use peerdesk_core::policy::{Quality, UsageMode};
+    use peerdesk_core::view_picture::EncoderLimits;
+
+    #[test]
+    fn viewer_picture_updates_both_encoder_paths_and_restores_auto() {
+        let base = ContentPolicy::OFFICE;
+        let lower = base
+            .with_quality(Quality::Smooth)
+            .with_mode(UsageMode::Design);
+        let mut enc = H264Encoder::with_max_bps(144, base.max_bps).with_policy(&base);
+        enc.set_picture(EncoderLimits::new(&lower, 144, base.max_bps));
+        assert_eq!(enc.encode_bps(100_000), 4_000_000);
+        assert_eq!(enc.hw_bps(100_000, 7680, 4320), 4_000_000);
+        assert_eq!(enc.fps, 30);
+        assert_eq!(enc.big_frame_us, 50_000);
+        enc.set_picture(EncoderLimits::new(&base, 144, base.max_bps));
+        assert_eq!(enc.encode_bps(100_000), base.max_bps);
+        assert_eq!(enc.fps, 144);
+        assert_eq!(enc.big_frame_us, base.big_frame_us);
+        assert!(!enc.limit_hw_floor);
     }
 }

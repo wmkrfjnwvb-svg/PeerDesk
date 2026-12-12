@@ -17,6 +17,7 @@ use peerdesk_core::session::{Session, SessionConfig, State};
 use peerdesk_core::trace::{Stage, TraceId, Tracer};
 use peerdesk_core::video::{TileDecoder, VideoDecoder};
 use peerdesk_core::view_fps::ViewFps;
+use peerdesk_core::view_picture::ViewPicture;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
@@ -43,6 +44,11 @@ pub trait ScreenSink: Send {
 
     /// 仅协商通过后订阅本次观看的帧率请求。没有观看窗口的调用方无需提供。
     fn view_fps(&mut self) -> Option<tokio::sync::watch::Receiver<ViewFps>> {
+        None
+    }
+
+    /// 收到被控端明确的画质公告后才订阅。老版本从不发送这项请求。
+    fn view_picture(&mut self) -> Option<tokio::sync::watch::Receiver<ViewPicture>> {
         None
     }
 
@@ -510,6 +516,9 @@ pub async fn run(
     let mut view_rx = opts.view.clone().filter(|_| caps.has(Caps::VIEW_SIZE));
     let mut view_stream: Option<quinn::SendStream> = None;
     let mut view_pending = view_rx.is_some();
+    let mut picture_rx: Option<tokio::sync::watch::Receiver<ViewPicture>> = None;
+    let mut picture_advertised = false;
+    let mut picture_pending = false;
     let mut fps_rx = if caps.supports_view_fps() {
         sink.view_fps()
     } else {
@@ -739,6 +748,21 @@ pub async fn run(
                 let request = *rx.borrow_and_update();
                 send_view_record(&link, &mut view_stream, (0, request.code())).await?;
             }
+            ok = async {
+                match picture_rx.as_mut() {
+                    Some(_) if picture_pending => true,
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            }, if picture_rx.is_some() => {
+                picture_pending = false;
+                let Some(rx) = picture_rx.as_mut().filter(|_| ok) else {
+                    picture_rx = None;
+                    continue;
+                };
+                let request = *rx.borrow_and_update();
+                send_view_record(&link, &mut view_stream, (0, request.code())).await?;
+            }
             changed = async {
                 match audio_switch.as_mut() {
                     Some(sw) if !audio_changed => sw.on.changed().await.is_ok(),
@@ -821,6 +845,14 @@ pub async fn run(
                         Ok(mut stats) => {
                             if !caps.supports_view_fps() {
                                 stats.view_fps = None;
+                                stats.view_picture = None;
+                            } else if !picture_advertised && stats.view_picture.is_some() {
+                                // 老的 VIEW_FPS 对端会把未知尺寸当作不限，绝不能提前发送。
+                                picture_advertised = true;
+                                picture_rx = sink.view_picture();
+                                picture_pending = picture_rx.as_mut().is_some_and(|rx| {
+                                    *rx.borrow_and_update() != ViewPicture::default()
+                                });
                             }
                             host_stats = Some(stats);
                             host_fresh = true;

@@ -25,12 +25,14 @@ use crate::policy::ContentPolicy;
 use crate::proto::{VideoHeader, MAX_DATAGRAM};
 use crate::scale::ScalePolicy;
 use crate::screen::Screen;
+use crate::stats::ViewPictureStatus;
 use crate::time::Time;
 use crate::transport::{
     fragment, parity_for, rs_parity_for, Fec, Reassembler, VideoPacket, PROGRESS, RS_PARITY_PREFIX,
     WHOLE_FRAME,
 };
 use crate::video::{Codec, EncodedFrame, FrameHeader, Pace, VideoDecoder, VideoEncoder};
+use crate::view_picture::{EncoderLimits, ViewPicture};
 use crate::wire::{Reader, Writer};
 
 pub use crate::desktop_sim::FLAG_PARITY;
@@ -433,6 +435,8 @@ impl ProbeStats {
 /// 编码器先处理它们再编码（见 [`encode_job`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameJob {
+    /// 上一个任务之后变更的会话画质参数。
+    pub picture: Option<EncoderLimits>,
     /// 帧号。
     pub frame_id: u32,
     /// 字节预算。
@@ -484,6 +488,9 @@ pub fn encode_described_job(
 
 /// 编码前把任务里的丢帧、确认、比例、控制端窗口交给编码器。
 fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
+    if let Some(limits) = job.picture {
+        encoder.set_picture(limits);
+    }
     for id in &job.lost {
         encoder.on_lost(*id);
     }
@@ -583,6 +590,10 @@ const OVERFLOW_DOWN_US: u64 = 2_000_000;
 ///   编码器线程用 [`encode_job`] 执行，结果交回 [`MediaSender::finish_frame`]。编码期间会话循环照常处理输入。
 pub struct MediaSender {
     cfg: SenderConfig,
+    /// 本机快照始终保留。会话只能收紧这一范围，恢复时也不重建网络控制器。
+    host_bounds: (u64, u64),
+    active_picture: ViewPicture,
+    pending_picture: Option<EncoderLimits>,
     /// 编码器在这里时为 `Some`；放在别的线程时为 `None`，对它的通知攒在 `notes` 里随下一个任务带过去。
     encoder: Option<Box<dyn VideoEncoder>>,
     codec: Codec,
@@ -686,6 +697,9 @@ impl MediaSender {
             rate: cfg
                 .estimator
                 .build(cfg.profile, cfg.start_bps, cfg.min_bps, cfg.max_bps),
+            host_bounds: (cfg.min_bps, cfg.max_bps),
+            active_picture: ViewPicture::of(&cfg.policy),
+            pending_picture: None,
             cfg,
             encoder: None,
             codec,
@@ -1142,6 +1156,32 @@ impl MediaSender {
         self.stats
     }
 
+    /// 仅在两次编码任务之间调用。上限由本机快照计算，恢复自动档不重置估计值。
+    pub fn set_view_picture(&mut self, request: ViewPicture) -> ViewPictureStatus {
+        let host = self.cfg.policy;
+        let policy = request.apply(host);
+        let effective = ViewPicture::of(&policy);
+        if effective != self.active_picture {
+            let (min, max) = self.host_bounds;
+            let limits = EncoderLimits::new(&policy, self.cfg.fps, max);
+            self.cfg.max_bps = limits.max_bps;
+            self.cfg.min_bps = min.min(limits.max_bps);
+            self.rate.set_bounds(self.cfg.min_bps, limits.max_bps);
+            if let Some(probe) = &mut self.pending_probe {
+                probe.target_bps = probe.target_bps.min(limits.max_bps);
+            }
+            self.governor.set_picture(&policy);
+            self.active_picture = effective;
+            self.pending_picture = Some(limits);
+        }
+        ViewPictureStatus {
+            host: ViewPicture::of(&host),
+            request,
+            effective,
+            max_bps: u32::try_from(self.cfg.max_bps).unwrap_or(u32::MAX),
+        }
+    }
+
     /// 本次观看额外要求的上限。沿用同一调节器，保留已有网络和 CPU 保护。
     pub fn set_view_fps(&mut self, request: crate::view_fps::ViewFps) {
         self.governor.set_view_fps(request);
@@ -1309,7 +1349,7 @@ impl MediaSender {
             .encoder
             .as_ref()
             .map_or(self.refine, |e| e.wants_refine());
-        encoder || !self.notes.0.is_empty() || self.scale_up
+        encoder || !self.notes.0.is_empty() || self.scale_up || self.pending_picture.is_some()
     }
 
     /// 网络画像。
@@ -1460,6 +1500,7 @@ impl MediaSender {
         self.scale_up = false;
         let interval_us = self.frame_interval(now);
         FrameJob {
+            picture: self.pending_picture.take(),
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: self.budget_for(interval_us),
             lost,
@@ -6150,5 +6191,48 @@ mod tests {
             assert!(first.link_bps <= max_bps.min(4_000_000));
             assert!(first.rate_bps <= first.link_bps);
         }
+    }
+}
+
+#[cfg(test)]
+mod view_picture_tests {
+    use super::*;
+    use crate::policy::{Quality, UsageMode};
+
+    #[test]
+    fn viewer_picture_applies_at_frame_boundaries_and_restores_without_rate_jump() {
+        let cfg = SenderConfig {
+            fps: 144,
+            max_bps: 12_000_000,
+            start_bps: 12_000_000,
+            ..SenderConfig::default()
+        };
+        let mut tx = MediaSender::detached(cfg, Codec::H264);
+        let base = tx.set_view_picture(ViewPicture::default());
+        assert_eq!(base.max_bps, 12_000_000);
+        assert!(tx.pending_picture.is_none());
+        let request = ViewPicture {
+            quality: Quality::Smooth,
+            mode: UsageMode::Design,
+        };
+        let applied = tx.set_view_picture(request);
+        assert_eq!(applied.effective, request);
+        assert_eq!(applied.max_bps, 4_000_000);
+        assert_eq!(tx.fps(), 30);
+        assert!(tx.wants_frame());
+        let job = tx.start_frame(Time::ZERO, 0);
+        assert!(job.link_bps <= 4_000_000);
+        let limits = job.picture.unwrap();
+        assert_eq!(limits.max_bps, 4_000_000);
+        assert_eq!(limits.fps, 30);
+        assert_eq!(limits.big_frame_us, 50_000);
+        assert!(limits.manual);
+        tx.set_view_picture(request);
+        assert!(tx.pending_picture.is_none());
+        assert_eq!(tx.set_view_picture(ViewPicture::default()), base);
+        assert_eq!(tx.fps(), 144);
+        let restored = tx.start_frame(Time::from_millis(40), 0);
+        assert_eq!(restored.link_bps, job.link_bps);
+        assert_eq!(restored.picture.unwrap().max_bps, 12_000_000);
     }
 }

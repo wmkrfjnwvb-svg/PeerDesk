@@ -24,6 +24,16 @@ pub enum UsageMode {
     Design,
 }
 
+impl UsageMode {
+    #[must_use]
+    pub fn sending_fps(self, target: u32) -> u32 {
+        match self {
+            Self::Everyday => target,
+            Self::Design => target.min(30),
+        }
+    }
+}
+
 /// 一个模式的参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentPolicy {
@@ -124,10 +134,7 @@ impl ContentPolicy {
 
     #[must_use]
     pub fn sending_fps(&self, target: u32) -> u32 {
-        match self.mode {
-            UsageMode::Everyday => target,
-            UsageMode::Design => target.min(30),
-        }
+        self.mode.sending_fps(target)
     }
 
     /// 日志和录制元数据同时区分画质与模式。

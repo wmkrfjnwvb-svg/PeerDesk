@@ -6,6 +6,7 @@
 
 use crate::error::Error;
 use crate::view_fps::ViewFps;
+use crate::view_picture::ViewPicture;
 use crate::wire::{Reader, Writer};
 
 /// 标记字节。
@@ -30,6 +31,35 @@ impl ViewFpsStatus {
         (1..=bound)
             .contains(&u32::from(fps_cap))
             .then_some(Self { host_cap, request })
+    }
+}
+
+/// 被控端以明确版本公告支持的画质设置，随每次状态报告重复发送。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewPictureStatus {
+    pub host: ViewPicture,
+    pub request: ViewPicture,
+    pub effective: ViewPicture,
+    pub max_bps: u32,
+}
+
+impl ViewPictureStatus {
+    const VERSION: u16 = 0xf201;
+
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        if r.u16().ok()? != Self::VERSION {
+            return None;
+        }
+        let host = ViewPicture::from_code(r.u16().ok()?)?;
+        let request = ViewPicture::from_code(r.u16().ok()?)?;
+        let effective = ViewPicture::from_code(r.u16().ok()?)?;
+        let max_bps = r.u32().ok()?;
+        (max_bps > 0).then_some(Self {
+            host,
+            request,
+            effective,
+            max_bps,
+        })
     }
 }
 
@@ -60,6 +90,8 @@ pub struct HostStats {
     pub router_ms: u16,
     /// 仅双方协商了 VIEW_FPS 时追加。
     pub view_fps: Option<ViewFpsStatus>,
+    /// 可选的画质与模式扩展，紧跟已协商的帧率扩展。
+    pub view_picture: Option<ViewPictureStatus>,
 }
 
 fn clip(s: &str) -> &str {
@@ -91,6 +123,13 @@ impl HostStats {
         w.u16(self.router_ms);
         if let Some(status) = self.view_fps {
             w.u16(status.request.code()).u16(status.host_cap);
+            if let Some(picture) = self.view_picture {
+                w.u16(ViewPictureStatus::VERSION)
+                    .u16(picture.host.code())
+                    .u16(picture.request.code())
+                    .u16(picture.effective.code())
+                    .u32(picture.max_bps);
+            }
         }
         Ok(w.into_vec())
     }
@@ -144,9 +183,13 @@ impl HostStats {
             profile: r.string(MAX_TEXT)?,
             router_ms: r.u16()?,
             view_fps: None,
+            view_picture: None,
         };
         if r.remaining() >= 4 {
             stats.view_fps = ViewFpsStatus::read(&mut r, stats.fps_cap);
+            if stats.view_fps.is_some() {
+                stats.view_picture = ViewPictureStatus::read(&mut r);
+            }
         }
         Ok(stats)
     }
@@ -171,6 +214,7 @@ mod tests {
             profile: "wireless".into(),
             router_ms: 3,
             view_fps: None,
+            view_picture: None,
         };
         assert_eq!(
             s.line(),
@@ -232,6 +276,50 @@ mod view_fps_tests {
             let mut malformed = legacy.clone();
             malformed.extend_from_slice(tail);
             assert_eq!(HostStats::decode(&malformed).unwrap().view_fps, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+    use crate::policy::{Quality, UsageMode};
+
+    #[test]
+    fn viewer_picture_extension_needs_fps_and_survives_truncation() {
+        let mut stats = HostStats {
+            fps_cap: 30,
+            ..HostStats::default()
+        };
+        let legacy = stats.encode().unwrap();
+        let request = ViewPicture {
+            quality: Quality::Smooth,
+            mode: UsageMode::Design,
+        };
+        stats.view_picture = Some(ViewPictureStatus {
+            host: ViewPicture::default(),
+            request,
+            effective: request,
+            max_bps: 4_000_000,
+        });
+        assert_eq!(stats.encode().unwrap(), legacy);
+        stats.view_fps = Some(ViewFpsStatus {
+            host_cap: 30,
+            request: ViewFps::Adaptive,
+        });
+        let bytes = stats.encode().unwrap();
+        let mut previous = stats.clone();
+        previous.view_picture = None;
+        let old = previous.encode().unwrap();
+        assert!(bytes.starts_with(&old));
+        for len in old.len()..bytes.len() {
+            assert_eq!(HostStats::decode(&bytes[..len]).unwrap(), previous);
+        }
+        assert_eq!(HostStats::decode(&bytes).unwrap(), stats);
+        for offset in [1, 3, 5, 7] {
+            let mut future = bytes.clone();
+            future[old.len() + offset] = 0xff;
+            assert_eq!(HostStats::decode(&future).unwrap(), previous);
         }
     }
 }

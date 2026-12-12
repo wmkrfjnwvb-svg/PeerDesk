@@ -284,6 +284,7 @@ mod tests {
 
     fn job() -> FrameJob {
         FrameJob {
+            picture: None,
             frame_id: 7,
             budget: 40_000,
             lost: Vec::new(),

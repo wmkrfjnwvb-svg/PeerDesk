@@ -638,6 +638,8 @@ impl Accepted {
             },
             codec,
         );
+        // 只有已协商 VIEW_FPS 的画面连接会公告画质扩展。首份状态使用被控端快照。
+        let mut view_picture = view_fps.map(|_| media.set_view_picture(Default::default()));
         crate::note!(info, "内容策略：{}", opts.policy.display_name());
         media.set_reports(true);
         let stage_on = caps.has(Caps::STAGE_TIMING);
@@ -1009,6 +1011,7 @@ impl Accepted {
                             fec_permille: media.fec_permille(),
                             profile: media.profile_name().to_owned(),
                             view_fps,
+                            view_picture,
                             router_ms: u16::try_from(router_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(peerdesk_core::stats::UNKNOWN),
                         };
                         if let Ok(bytes) = stats.encode() {
@@ -1065,8 +1068,6 @@ impl Accepted {
                     }
                     // 在途数据超过上限：这一帧不编，变化攒着，等确认之后编最新的画面。
                     // （被在途上限、节奏器拦下时 frame_gate 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
-                    let pacer_busy = pacer.busy(media.pacing_bps(pacing), 1_000_000 / u64::from(opts.fps.max(1)));
-                    let wanted = pending_change || media.wants_frame();
                     if encoding {
                         continue;
                     }
@@ -1078,6 +1079,17 @@ impl Accepted {
                             status.request = request;
                         }
                     }
+                    if let (Some(picture), Some(fps)) = (&mut view_picture, &mut view_fps) {
+                        let request = view.picture();
+                        if request != picture.request {
+                            *picture = media.set_view_picture(request);
+                            let target = picture.effective.mode.sending_fps(opts.fps);
+                            fps.host_cap = u16::try_from(target).unwrap_or(u16::MAX);
+                            crate::note!(info, "会话画质 {:?}，模式 {:?}，预算上限 {} kbps", picture.effective.quality, picture.effective.mode, picture.max_bps / 1000);
+                        }
+                    }
+                    let pacer_busy = pacer.busy(media.pacing_bps(pacing), 1_000_000 / u64::from(opts.fps.max(1)));
+                    let wanted = pending_change || media.wants_frame();
                     if !media.frame_gate(link.now(), wanted, pacer_busy) {
                         // 有带输入的变化等着却被网络挡住：记下（没有等着的时候这是空操作）
                         stamper.gated();

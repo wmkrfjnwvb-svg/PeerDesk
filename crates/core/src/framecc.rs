@@ -608,6 +608,12 @@ impl RateEstimator for FrameCc {
         &self.profile
     }
 
+    fn set_bounds(&mut self, min_bps: u64, max_bps: u64) {
+        self.min_bps = min_bps.min(max_bps);
+        self.max_bps = max_bps;
+        self.capacity_bps = self.capacity_bps.clamp(self.min_bps, self.max_bps);
+    }
+
     fn set_profile(&mut self, profile: Profile) {
         self.profile = profile;
     }
@@ -1519,5 +1525,26 @@ mod tests {
             });
         }
         c.on_report(Time(100_000), &results, 20_000);
+    }
+}
+
+#[cfg(test)]
+mod view_picture_tests {
+    use super::*;
+
+    #[test]
+    fn viewer_picture_limits_preserve_history_and_restore_room_without_a_jump() {
+        let mut cc = FrameCc::new(Profile::STABLE, 12_000_000, 100_000, 12_000_000);
+        cc.on_sample(Sample::AtLeast(2_000_000));
+        let samples = cc.samples;
+        cc.set_bounds(100_000, 4_000_000);
+        assert_eq!(cc.capacity_bps(), 4_000_000);
+        assert_eq!(cc.samples, samples);
+        cc.on_sample(Sample::Probed(2_000_000));
+        assert_eq!(cc.capacity_bps(), 4_000_000);
+        cc.set_bounds(100_000, 12_000_000);
+        assert_eq!(cc.capacity_bps(), 4_000_000);
+        cc.on_sample(Sample::AtLeast(2_000_000));
+        assert!(cc.capacity_bps() > 4_000_000);
     }
 }

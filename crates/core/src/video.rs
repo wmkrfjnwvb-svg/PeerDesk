@@ -131,6 +131,9 @@ pub struct Pace {
 
 /// 视频编码器。
 pub trait VideoEncoder: Send {
+    /// 本次会话调整画质。未协商这项功能的编码器不接收请求。
+    fn set_picture(&mut self, _limits: crate::view_picture::EncoderLimits) {}
+
     /// 编码格式。
     fn codec(&self) -> Codec;
 
