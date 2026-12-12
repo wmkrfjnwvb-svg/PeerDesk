@@ -2076,7 +2076,12 @@ impl H264Encoder {
             Some(default) if fresh && qp < default.saturating_add(PRIME_ABOVE) => default,
             Some(_) | None => qp,
         };
-        let first = self.submit_soft(source, budget, qp, self.force_key || fresh)?;
+        let refine_budget = (kind == qp::Kind::Refine && !self.rate_stale)
+            .then(|| self.refine_step())
+            .flatten()
+            .and_then(|n| usize::try_from(n).ok());
+        let first = self.submit_soft(source, budget, qp, self.force_key || fresh, refine_budget)?;
+        let qp = first.qp.unwrap_or(qp);
         // 多编的那一次是初始化的开销（和打开编码器一样），不算进编码耗时：帧率调节按编码耗时判断 CPU
         // 跟不跟得上，算进去的话每次新开编码器都像 CPU 过载（实测 100 帧时被降到 50 帧）。
         let primed = first.timing.setup_us > 0;
@@ -2094,7 +2099,7 @@ impl H264Encoder {
             .flatten()
             .filter(|q| self.qp.allows(*q))
         {
-            let again = self.submit_soft(source, budget, q, true)?;
+            let again = self.submit_soft(source, budget, q, true, None)?;
             computed = computed.saturating_add(again.timing.compute_us);
             (key, data) = (again.key, again.data);
             qp = q;
@@ -2388,6 +2393,7 @@ impl H264Encoder {
         budget: usize,
         qp: u8,
         keyframe: bool,
+        refine_budget: Option<usize>,
     ) -> Result<backend::EncodedOut, Error> {
         self.soft_token = self.soft_token.wrapping_add(1);
         let ask = FrameAsk {
@@ -2409,6 +2415,24 @@ impl H264Encoder {
                 v: &self.planes.2,
             },
         };
+        if let Some(limit) = refine_budget {
+            let detail = FrameAsk {
+                budget: limit,
+                qp: Some(qp::MIN_QP),
+                ..ask
+            };
+            if let Some(frame) = self.soft.try_refine(input, detail) {
+                if frame.token != ask.token
+                    || frame.key
+                    || frame.qp != detail.qp
+                    || frame.data.is_empty()
+                    || frame.data.len() > limit
+                {
+                    return Err(Error::Inconsistent("静态补帧违反提交约定"));
+                }
+                return Ok(frame);
+            }
+        }
         match self.soft.submit(input, ask) {
             Ok(Submitted::Ready(Finished::Frame(frame))) if frame.token == ask.token => Ok(frame),
             // 软件后端按 QP 同步编：不攒帧、不丢帧。别的回答都是后端违约
