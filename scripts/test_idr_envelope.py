@@ -1,5 +1,5 @@
 """不需要会话或桌面。只在有本地探针依赖时运行最后一组真实 H.264 测试。"""
-import ctypes.util
+import ctypes
 import importlib.util
 import math
 import platform
@@ -7,7 +7,21 @@ import struct
 import unittest
 import zlib
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import idr_envelope as lab
+
+
+def installed():
+    if platform.machine() != "x86_64" or platform.system() != "Linux":
+        return False
+    try:
+        ctypes.CDLL("libopenh264.so.8")
+    except OSError:
+        return False
+    return True
 
 
 class Envelope(unittest.TestCase):
@@ -42,6 +56,19 @@ class Envelope(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lab.unpack(valid[:4] + struct.pack(">I", size) + valid[8:])
 
+    def test_one_byte_and_last_legal_size(self):
+        for data in (b"A", bytes(8 * 1024 * 1024 - 6)):
+            self.assertEqual(lab.unpack(lab.pack(data)), data)
+        prefix = lab.pack(b"A")[:8]
+        with self.assertRaisesRegex(ValueError, "外封长度"):
+            lab.unpack(prefix)
+        with self.assertRaisesRegex(ValueError, "标记"):
+            lab.unpack(prefix[:4] + bytes(4) + zlib.compress(b""))
+        with self.assertRaisesRegex(ValueError, "标记"):
+            lab.unpack(bytes(lab.MAX_PACKET))
+        with self.assertRaisesRegex(ValueError, "外封长度"):
+            lab.unpack(bytes(lab.MAX_PACKET + 1))
+
     def test_cutoff_is_not_display_rounding(self):
         self.assertTrue(lab.sharp(38.0))
         for score in (math.nextafter(38.0, 0), math.nan, math.inf, -math.inf):
@@ -49,7 +76,7 @@ class Envelope(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    platform.machine() == "x86_64" and ctypes.util.find_library("openh264") == "libopenh264.so.8"
+    installed()
     and all(importlib.util.find_spec(package) for package in ("numpy", "PIL")),
     "需要 Linux x86_64 的 OpenH264 2.6.0、NumPy 与 Pillow",
 )
@@ -66,6 +93,23 @@ class RealIDR(unittest.TestCase):
             self.assertEqual(row["raw_wire"], lab.wire(row["idr"]))
             self.assertEqual(row["zip_wire"], lab.wire(row["wrapped"]))
             self.assertEqual(row["chosen"], lab.choose(profile, row["raw_wire"], row["zip_wire"]))
+
+    def test_invalid_pitch_and_frame_type(self):
+        import numpy as np
+        import idr_probe_codec as codec
+        yuv = codec.planes(np.zeros((64, 64, 3), np.uint8))
+        for broken in (yuv[:2], (yuv[0][:, ::-1], *yuv[1:]), (yuv[0], yuv[1][:-1], yuv[2])):
+            with self.assertRaises(ValueError):
+                codec.encode(broken, 66, 25)
+        for profile, qp in ((100, 25), (66, 40)):
+            with self.assertRaises(ValueError):
+                codec.encode(yuv, profile, qp)
+        encoded = codec.encode(yuv, 66, 25)
+        with self.assertRaises(ValueError):
+            codec.decode(encoded, (32, 32))
+        for data in (b"", encoded + encoded, encoded.replace(b"\x67\x42", b"\x67\x4d", 1)):
+            with self.assertRaises(ValueError):
+                codec.check_layout(data, 66)
 
     def test_dimensions_and_limited_range(self):
         import numpy as np
