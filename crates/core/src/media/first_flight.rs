@@ -777,6 +777,60 @@ mod tests {
         assert_eq!(flight.resend_delay(Time(10_000), u64::MAX), u64::MAX);
     }
 
+    fn calibrated_flight(limit: u64) -> FirstFlight {
+        FirstFlight::new(35_709, 700_000, limit, FlightPolicy::ShortProgress)
+            .with_capture_time(Time::ZERO)
+            .initial_window(51_000, 1_000_000)
+    }
+
+    fn simultaneous(spacing: u64) -> Vec<PacketResult> {
+        let mut packets = report(spacing);
+        for packet in &mut packets {
+            packet.sent.send_time = Time::ZERO;
+        }
+        packets
+    }
+
+    #[test]
+    fn calibrated_pair_can_restore_the_probe_but_cannot_claim_a_completed_train() {
+        // 首批只回两片。不能继续用 188 kbps 走完一个窗口，也不能以一对包定容。
+        let mut f = calibrated_flight(30_000_000);
+        let batch = simultaneous(1_250);
+        let start = f.pace;
+        f.report(Time(67_000), &batch[..2]);
+        assert!(f.initial_train && !f.measured_train);
+        assert!(f.pace > start && f.pace <= 3 * start);
+        let next = f.pace;
+        f.report(Time(77_000), &[]);
+        assert_eq!(f.pace, next);
+        let mut narrow = calibrated_flight(30_000_000);
+        narrow.report(Time(170_000), &simultaneous(52_000)[..2]);
+        assert_eq!(narrow.pace, start);
+        let mut tied = calibrated_flight(30_000_000);
+        tied.report(Time(67_000), &simultaneous(0)[..2]);
+        assert_eq!(tied.pace, start);
+        let mut limited = calibrated_flight(250_000);
+        limited.report(Time(67_000), &batch[..2]);
+        assert_eq!(limited.pace, 250_000);
+    }
+
+    #[test]
+    fn calibrated_train_can_exceed_the_blind_budget_only_inside_the_window_and_session_limit() {
+        let batch = simultaneous(1_250);
+        let mut f = calibrated_flight(30_000_000);
+        let blind = f.ceiling;
+        f.report(Time(67_000), &batch[..3]);
+        assert!(f.measured_train && !f.initial_train);
+        assert!(f.pace > blind, "仍然按空链路预算 {} bps 发送", f.pace);
+        assert!(f.pace <= 2 * 12_000 * 8_000_000 / 51_000);
+        let mut capped = calibrated_flight(1_700_000);
+        capped.report(Time(67_000), &batch[..3]);
+        assert_eq!(capped.pace, 1_700_000);
+        let mut narrow = calibrated_flight(30_000_000);
+        narrow.report(Time(233_000), &simultaneous(52_000)[..3]);
+        assert_eq!(narrow.pace, 181_538);
+    }
+
     #[test]
     fn short_train_keeps_a_measurable_group_without_spending_two_extra_packets_at_zero() {
         // ms-02683 种子 4 的首图。每个完整原片 1194 字节，首批第三片到达前不再攒整组额度。
