@@ -256,3 +256,6 @@ fn unwrapped_control_is_exactly_the_original_legacy_and_report_parser() {
         );
     }
 }
+
+#[cfg(feature = "receiver-budget")]
+mod receiver_budget;

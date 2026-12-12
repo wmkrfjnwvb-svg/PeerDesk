@@ -10,6 +10,9 @@
 //!
 //! 不做 IO，时间由调用方传入。
 
+#[cfg(feature = "receiver-budget")]
+mod receiver;
+
 use crate::cpu::{CpuOveruse, Verdict};
 use crate::policy::{ContentPolicy, Quality, UsageMode};
 use crate::time::Time;
@@ -46,6 +49,8 @@ pub struct FpsGovernor {
     /// CPU 允许的帧率。
     cpu_fps: u32,
     cpu: CpuOveruse,
+    #[cfg(feature = "receiver-budget")]
+    receiver: receiver::ReceiverBudget,
     strained: u32,
     /// 从什么时候起一直装得下。
     calm_since: Option<Time>,
@@ -81,6 +86,8 @@ impl FpsGovernor {
             fit_fps: max_fps,
             cpu_fps: max_fps,
             cpu: CpuOveruse::new(),
+            #[cfg(feature = "receiver-budget")]
+            receiver: receiver::ReceiverBudget::default(),
             strained: 0,
             calm_since: None,
             last_frame: None,
@@ -120,9 +127,21 @@ impl FpsGovernor {
             .or_else(|| (ceiling < self.max_fps).then_some(ceiling))
     }
 
-    /// 当前帧率：本机策略、CPU、内容预算和观看窗口的上限共同约束。
+    /// 当前帧率：本机策略、CPU、内容预算、观看窗口和可选的解码上限共同约束。
     #[must_use]
     pub fn fps(&self) -> u32 {
+        #[cfg(feature = "receiver-budget")]
+        {
+            self.receiver.limit(self.local_fps())
+        }
+        #[cfg(not(feature = "receiver-budget"))]
+        {
+            self.local_fps()
+        }
+    }
+
+    // 解码预算不参与本机 CPU、内容或缩放的降档判定，避免过期后仍被其他档位锁住。
+    fn local_fps(&self) -> u32 {
         self.fit_fps
             .min(self.cpu_fps)
             .min(self.cadence_target().unwrap_or(self.max_fps))
@@ -131,7 +150,11 @@ impl FpsGovernor {
     /// 到时间编下一帧了吗（离上一帧至少一个帧间隔；留 10% 余量，免得定时器稍早几毫秒就错过一拍）。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
-        let interval = 1_000_000 / u64::from(self.fps().max(1));
+        #[cfg(feature = "receiver-budget")]
+        if !self.receiver.due(now) {
+            return false;
+        }
+        let interval = 1_000_000 / u64::from(self.local_fps().max(1));
         self.ideal_start
             .or(self.last_frame)
             .is_none_or(|t| now.since(t) >= interval.saturating_mul(9) / 10)
@@ -171,6 +194,8 @@ impl FpsGovernor {
                     .map_or(start, |t| start.max(t.plus(interval)))
             });
         self.last_frame = Some(start);
+        #[cfg(feature = "receiver-budget")]
+        self.receiver.sent(start);
         self.on_cpu(now, start, encode_us, hardware);
         self.on_fit(now, size, budget, qp);
         self.fps()
@@ -179,23 +204,23 @@ impl FpsGovernor {
     /// CPU 信号：5 秒检查一次（见 [`crate::cpu`]）。
     fn on_cpu(&mut self, now: Time, start: Time, encode_us: u64, hardware: bool) {
         self.cpu.on_frame(start, encode_us, hardware);
-        let from = self.fps();
+        let from = self.local_fps();
         match self.cpu.check(now) {
             Some(Verdict::Overuse(usage)) => {
                 self.cpu_fps = self.step_from(from, false);
-                if self.fps() != from {
+                if self.local_fps() != from {
                     self.change = Some(format!(
                         "帧率 {from} → {}：CPU 跟不上（最近 5 秒编码占用 {usage}%）",
-                        self.fps()
+                        self.local_fps()
                     ));
                 }
             }
             Some(Verdict::Underuse(usage)) if self.cpu_fps < self.max_fps => {
                 self.cpu_fps = self.step_from(self.cpu_fps, true);
-                if self.fps() != from {
+                if self.local_fps() != from {
                     self.change = Some(format!(
                         "帧率 {from} → {}：CPU 轻松了（最近 5 秒编码占用 {usage}%）",
-                        self.fps()
+                        self.local_fps()
                     ));
                 }
             }
@@ -231,17 +256,17 @@ impl FpsGovernor {
         } else if !over {
             self.overflow_since = None;
         }
-        let from = self.fps();
+        let from = self.local_fps();
         if over {
             self.calm_since = None;
             self.strained = self.strained.saturating_add(1);
             if self.strained >= DOWN_AFTER {
                 self.strained = 0;
                 self.fit_fps = self.step_from(from, false);
-                if self.fps() != from {
+                if self.local_fps() != from {
                     self.change = Some(format!(
                         "帧率 {from} → {}：内容装不进预算（这帧 {size} 字节，预算 {budget}）",
-                        self.fps()
+                        self.local_fps()
                     ));
                 }
             }
@@ -256,10 +281,10 @@ impl FpsGovernor {
         if now.since(since) >= UP_AFTER_US && self.fit_fps < self.max_fps {
             self.calm_since = Some(now);
             self.fit_fps = self.step_from(self.fit_fps, true);
-            if self.fps() != from {
+            if self.local_fps() != from {
                 self.change = Some(format!(
                     "帧率 {from} → {}：装得下预算 {} 秒了",
-                    self.fps(),
+                    self.local_fps(),
                     UP_AFTER_US / 1_000_000
                 ));
             }
@@ -275,7 +300,7 @@ impl FpsGovernor {
     /// 帧率是不是已经在最低档。
     #[must_use]
     pub fn at_floor(&self) -> bool {
-        self.step_from(self.fps(), false) == self.fps()
+        self.step_from(self.local_fps(), false) == self.local_fps()
     }
 
     /// 帧率已经在最低档、帧还一直装不进预算多久了（微秒）；不是这种情况为 0。
