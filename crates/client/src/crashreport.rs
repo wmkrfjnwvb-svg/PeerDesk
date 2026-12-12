@@ -1,11 +1,13 @@
-//! 崩溃报告：发布版遇到 panic 会直接退出，来不及联网。所以崩溃时只在日志目录留一个标记，
-//! 下次启动时把标记里的原因和日志的最后一段传给服务器（测试版默认打开，见 `crash-upload` 特性）。
+//! 崩溃报告：原始 panic 仅供本机排查。下次启动时，按诊断开关只发构建信息和源码行列号。
 
 use std::path::Path;
 
 use peerdesk_core::crash::Report;
+use peerdesk_net::rendezvous::Server;
 
-/// 崩溃标记文件（在日志目录里）。第一行是失败次数，后面是崩溃原因。
+/// 只保留最近一次原始错误，和会话上传会读取的滚动日志分开。
+const LOCAL: &str = "last-crash.txt";
+/// 第一行是失败次数，后面是行列号。旧版标记可能含任意文字。
 pub const MARKER: &str = "crash-pending.txt";
 /// 传失败这么多次就放弃（删掉标记），不一直重试。
 pub const MAX_ATTEMPTS: u32 = 3;
@@ -22,33 +24,47 @@ pub fn build_info() -> String {
     )
 }
 
-/// 发布版遇到 panic 直接退出（`panic = "abort"`）：退出前把原因写进日志、留下崩溃标记，
-/// 下次启动时上报。原来的处理（打印到标准错误）照常执行。
+/// 发布版遇到 panic 直接退出。原来的处理（打印到标准错误）照常执行。
 pub fn install_panic_hook(logs: std::path::PathBuf) {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        log::error!("程序崩溃：{info}");
-        record(&logs, &info.to_string());
+        log::error!("程序崩溃，详情见本机日志目录里的 {LOCAL}");
+        let _ = std::fs::create_dir_all(&logs);
+        let _ = std::fs::write(logs.join(LOCAL), info.to_string());
+        let site = info.location().map_or_else(String::new, |p| {
+            format!("site-v1:{}:{}", p.line(), p.column())
+        });
+        record(&logs, &site);
         default_hook(info);
     }));
 }
 
 /// 崩溃时调用：留下标记。写不成也不要紧（只是这次不上报）。
 pub fn record(logs: &Path, why: &str) {
+    if !logs.parent().is_some_and(crate::sessionlog::enabled) {
+        return;
+    }
     let _ = std::fs::create_dir_all(logs);
     let _ = std::fs::write(logs.join(MARKER), format!("0\n{why}"));
 }
 
-/// 有待上报的崩溃时，组装报告（原因 + 日志最后一段，含上一份滚动出去的日志）。
+/// 只解析固定格式的数字，避免把路径、口令、旧标记或日志片段带进报告。
+fn site_numbers(text: &str) -> Option<(u32, u32)> {
+    let (line, column) = text.strip_prefix("site-v1:")?.split_once(':')?;
+    Some((line.parse().ok()?, column.parse().ok()?))
+}
+
+/// 从标记组装报告。旧版标记只提供重试次数。
 #[must_use]
 pub fn pending(logs: &Path) -> Option<(u32, Report)> {
     let marker = std::fs::read_to_string(logs.join(MARKER)).ok()?;
     let (attempts, why) = marker.split_once('\n').unwrap_or(("0", marker.as_str()));
     let attempts = attempts.trim().parse().unwrap_or(0);
-    let mut log = std::fs::read(logs.join(crate::logfile::OLD_FILE)).unwrap_or_default();
-    log.extend(std::fs::read(logs.join(crate::logfile::FILE)).unwrap_or_default());
-    let summary = format!("{}\n{why}", build_info());
-    Some((attempts, Report::new(&summary, &log)))
+    let mut summary = build_info();
+    if let Some((line, column)) = site_numbers(why) {
+        summary.push_str(&format!("\nline={line} column={column}"));
+    }
+    Some((attempts, Report::new(&summary, &[])))
 }
 
 /// 上报结束：成功或者失败太多次就删掉标记，否则记下失败次数下次再试。
@@ -62,23 +78,37 @@ pub fn finish(logs: &Path, attempts: u32, ok: bool) {
     }
 }
 
-/// 在后台线程里把待上报的崩溃传给 `server`（自己的服务器填错了、读不出来时传给官方服务器
-/// [`peerdesk_net::rendezvous::OFFICIAL_SERVER`]）。
-/// 关掉 `crash-upload` 特性时什么都不做。
-pub fn upload_in_background(data_dir: &Path, server: Option<peerdesk_net::rendezvous::Server>) {
+fn for_upload(data_dir: &Path, server: Option<Server>) -> Option<(Server, u32, Report)> {
     let logs = data_dir.join("logs");
-    let Some((attempts, report)) = pending(&logs).filter(|_| cfg!(feature = "crash-upload")) else {
+    if !cfg!(feature = "crash-upload") || !crate::sessionlog::enabled(data_dir) {
+        let _ = std::fs::remove_file(logs.join(MARKER));
+        return None;
+    }
+    let server = server?;
+    let (attempts, report) = pending(&logs)?;
+    Some((server, attempts, report))
+}
+
+/// 只向已确定的服务器发送摘要，设置错误时保留标记。
+pub fn upload_in_background(data_dir: &Path, server: Option<Server>) {
+    let Some((server, attempts, report)) = for_upload(data_dir, server) else {
         return;
     };
-    let server = server.unwrap_or(peerdesk_net::rendezvous::OFFICIAL_SERVER);
+    let logs = data_dir.join("logs");
     let data_dir = data_dir.to_path_buf();
     let _ = std::thread::Builder::new()
         .name("peerdesk-crash-upload".into())
         .spawn(move || {
+            if !crate::sessionlog::enabled(&data_dir) {
+                return;
+            }
             let result = crate::remote::upload_crash(&data_dir, &server, &report);
             match &result {
-                Ok(()) => log::info!("上次崩溃的日志已传给服务器 {}", server.addr),
-                Err(e) => log::warn!("上次崩溃的日志没传成（第 {} 次）：{e}", attempts + 1),
+                Ok(()) => log::info!("上次崩溃的摘要已上传"),
+                Err(e) => log::warn!(
+                    "崩溃摘要没传成（第 {} 次）：{e}",
+                    attempts.saturating_add(1)
+                ),
             }
             finish(&logs, attempts, result.is_ok());
         });
@@ -99,16 +129,13 @@ mod tests {
         record(&dir, "panicked at src/x.rs:1");
         let (attempts, report) = pending(&dir).unwrap();
         assert_eq!(attempts, 0);
-        assert!(
-            report.summary.starts_with("PeerDesk ")
-                && report.summary.ends_with("panicked at src/x.rs:1")
-        );
-        assert_eq!(report.log, b"old\nnew\n");
+        assert_eq!(report.summary, build_info());
+        assert!(report.log.is_empty());
         // 失败：记次数，原因保留
         finish(&dir, 0, false);
         let (attempts, report) = pending(&dir).unwrap();
         assert_eq!(attempts, 1);
-        assert!(report.summary.ends_with("panicked at src/x.rs:1"));
+        assert_eq!(report.summary, build_info());
         // 失败太多次：放弃
         finish(&dir, MAX_ATTEMPTS - 1, false);
         assert!(pending(&dir).is_none());
@@ -123,6 +150,58 @@ mod tests {
     }
 
     #[test]
+    fn disabled_upload_drops_old_markers_and_invalid_server_never_falls_back() {
+        let dir =
+            std::env::temp_dir().join(format!("peerdesk-crash-choice-{}", std::process::id()));
+        let logs = dir.join("logs");
+        let server = Some(peerdesk_net::rendezvous::OFFICIAL_SERVER);
+        crate::sessionlog::set_enabled(&dir, false).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join(MARKER), "0\nold").unwrap();
+        assert!(for_upload(&dir, server).is_none());
+        assert!(!logs.join(MARKER).exists());
+        record(&logs, "disabled");
+        assert!(pending(&logs).is_none());
+        crate::sessionlog::set_enabled(&dir, true).unwrap();
+        record(&logs, "site-v1:23:5");
+        assert!(for_upload(&dir, None).is_none());
+        let prepared = for_upload(&dir, server);
+        assert_eq!(prepared.is_some(), cfg!(feature = "crash-upload"));
+        if let Some((_, _, report)) = prepared {
+            assert_eq!(
+                report.summary,
+                format!("{}\nline=23 column=5", build_info())
+            );
+        }
+        record(&logs, "site-v1:23:5");
+        crate::sessionlog::set_enabled(&dir, false).unwrap();
+        crate::sessionlog::set_enabled(&dir, true).unwrap();
+        assert!(pending(&logs).is_none(), "重新开启后不补发已关闭时的报告");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_marker_and_logs_cannot_add_free_text_to_report() {
+        let dir = std::env::temp_dir().join(format!("peerdesk-minimal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = "token=test-only password=example /home/example/private";
+        std::fs::write(dir.join(crate::logfile::FILE), secret).unwrap();
+        std::fs::write(dir.join(MARKER), format!("1\n{secret}")).unwrap();
+        let (attempts, report) = pending(&dir).unwrap();
+        assert_eq!(attempts, 1);
+        assert_eq!(report.summary, build_info());
+        assert!(report.log.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(crate::logfile::FILE)).unwrap(),
+            secret
+        );
+        record(&dir, &format!("site-v1:23:5\n{secret}"));
+        assert_eq!(pending(&dir).unwrap().1.summary, build_info());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(feature = "crash-upload")]
     fn uploads_to_a_real_server_in_the_background() {
         use std::sync::Arc;
         let dir = std::env::temp_dir().join(format!("peerdesk-crashup-{}", std::process::id()));
@@ -184,11 +263,11 @@ mod tests {
         let _ = std::panic::take_hook();
         assert!(caught.is_err());
         let (_, report) = pending(&dir).unwrap();
-        assert!(
-            report.summary.contains("测试用的崩溃"),
-            "{}",
-            report.summary
-        );
+        assert!(report.summary.contains("line="));
+        assert!(!report.summary.contains("测试用的崩溃"));
+        assert!(std::fs::read_to_string(dir.join(LOCAL))
+            .unwrap()
+            .contains("测试用的崩溃"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

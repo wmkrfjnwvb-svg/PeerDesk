@@ -356,13 +356,7 @@ async fn serve_crash(
         let _ = seen.insert(device, now);
     }
     let report = crate::stream::read_crash(&mut recv).await?;
-    crate::note!(
-        warn,
-        "收到崩溃报告：{}（{}，日志 {} 字节）",
-        link.remote_addr(),
-        report.summary.lines().next().unwrap_or_default(),
-        report.log.len()
-    );
+    crate::note!(warn, "收到崩溃报告（日志 {} 字节）", report.log.len());
     if let Some(dir) = state
         .codes
         .as_ref()
@@ -377,7 +371,7 @@ async fn serve_crash(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let path = dir.join(peerdesk_core::crash::file_name(secs, &device));
-        let mut text = format!("{}\n来自 {}\n\n", report.summary, link.remote_addr()).into_bytes();
+        let mut text = format!("{}\n\n", report.summary).into_bytes();
         text.extend_from_slice(&report.log);
         std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(&path, text))

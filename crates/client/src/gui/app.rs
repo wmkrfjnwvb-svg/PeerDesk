@@ -293,7 +293,7 @@ struct App {
     auto_host: bool,
     /// 诊断记录开关（见 `crate::diag_record`）。
     diag_records: bool,
-    /// 会话结束后上传诊断日志的开关（见 `crate::sessionlog`，默认开）。
+    /// 上传会话日志和崩溃摘要的开关（见 `crate::sessionlog`，默认开）。
     log_upload: bool,
     /// 无人值守服务的状态（每 2 秒读一次；没装为 `None`）。
     service: Option<crate::unattended::Status>,
@@ -1591,9 +1591,13 @@ impl App {
         } else {
             Status::error(s.access_locked)
         };
-        // 上次崩溃了：后台把日志传给服务器（填了自己的服务器就传给它，否则传给官方服务器）
-        let server = ServerSettings::load(&data_dir);
-        crate::crashreport::upload_in_background(&data_dir, server.server(s).ok());
+        // 上次崩溃了：服务器设置读不出或无效时跳过报告，不能改发给其他服务器。
+        let server = ServerSettings::try_load(&data_dir);
+        let destination = server
+            .as_ref()
+            .ok()
+            .and_then(|config| config.server(s).ok());
+        crate::crashreport::upload_in_background(&data_dir, destination);
         let ctx2 = ctx.clone();
         let ctx3 = ctx.clone();
         let term_host = super::terminal::host::install(&data_dir);
@@ -1655,7 +1659,7 @@ impl App {
             removal: None,
             focus_addr,
             focus_password: false,
-            server: ServerSettings::load(&data_dir),
+            server: server.unwrap_or_default(),
             device_code: std::env::var(CODE_DEMO_ENV)
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
