@@ -920,7 +920,7 @@ impl host::ScreenSource for GpuSource {
     }
 }
 
-/// 显卡画面整条链路：被控端把编码尺寸告诉采集端（开始半分辨率、之后原尺寸），交来的显卡画面直接编
+/// 显卡画面整条链路：被控端把编码尺寸告诉采集端（默认从半分辨率升至原尺寸），交来的显卡画面直接编
 /// （这里没有硬件编码器：软件编码读回一次 NV12），控制端看到原尺寸的画面。
 #[tokio::test(flavor = "multi_thread")]
 async fn gpu_frames_are_captured_at_the_encode_size() {
@@ -965,7 +965,12 @@ async fn gpu_frames_are_captured_at_the_encode_size() {
     .unwrap();
     let host_report = host_task.await.unwrap().unwrap();
     let asked = targets.lock().unwrap().clone();
-    assert_eq!(asked.first(), Some(&(320, 180)), "开始半分辨率：{asked:?}");
+    let first = if cfg!(feature = "clear-start") {
+        (640, 360)
+    } else {
+        (320, 180)
+    };
+    assert_eq!(asked.first(), Some(&first), "首个采集尺寸：{asked:?}");
     assert!(asked.contains(&(640, 360)), "之后原尺寸：{asked:?}");
     assert!(
         report.frames_delivered > 5,
@@ -1099,11 +1104,13 @@ async fn the_host_session_writes_a_recording_that_matches_its_report() {
         .collect();
     assert_eq!(sent.len(), usize::try_from(report.frames_sent).unwrap());
     assert!(sent.len() > 10, "{}", sent.len());
-    // 第一帧是开始的半分辨率阶段（见上面的测试），之后按原尺寸
-    assert_eq!(
-        (sent[0].size, sent[0].scale_permille),
+    // 第一帧默认半分辨率，显式开启原尺寸起步时直接按原尺寸。
+    let first = if cfg!(feature = "clear-start") {
+        (Some((640, 360)), Some(1000))
+    } else {
         (Some((320, 180)), Some(500))
-    );
+    };
+    assert_eq!((sent[0].size, sent[0].scale_permille), first);
     assert!(sent[1..]
         .iter()
         .all(|f| f.size == Some((640, 360)) && f.scale_permille == Some(1000)));

@@ -106,6 +106,13 @@ pub const PEER_TOO_OLD: &str =
 本机的码率控制必须靠它。请先把对方升级到最新版再连接";
 pub use crate::stream::FRAME_DEADLINE_US;
 
+/// 两端分别按本地开关和本次握手交集决定。旧端不必理解新的能力位。
+pub(crate) const fn clear_start(caps: Caps) -> peerdesk_media::verified_idr::ClearStart {
+    peerdesk_media::verified_idr::ClearStart::negotiated(
+        cfg!(feature = "clear-start") && caps.has(Caps::H264.with(Caps::TRANSPORT_CC)),
+    )
+}
+
 /// 输入去向。M1 的系统输入注入实现这个接口。
 pub trait InputSink: Send {
     /// 注入一个输入事件。
@@ -748,9 +755,7 @@ impl Accepted {
         let mut input_denied = 0u64;
         let rtt_us = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
         // 两端都支持 H.264 就用它，否则用块编码。
-        let clear = peerdesk_media::verified_idr::ClearStart::negotiated(
-            caps.has(Caps::TRANSPORT_CC) && caps.common(Caps::H264) == Caps::H264,
-        );
+        let clear = clear_start(caps);
         let encoder: Box<dyn VideoEncoder> = if caps.common(Caps::H264) == Caps::H264 {
             Box::new(clear.encoder(
                 H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy),
@@ -1596,6 +1601,32 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
 mod tests {
     use super::*;
     use peerdesk_core::Error;
+
+    #[test]
+    fn clear_start_requires_local_opt_in_and_current_session_caps() {
+        let native = (3200, 1800);
+        let half = (1600, 900);
+        let start = |caps: Caps| {
+            let mut media = MediaSender::detached(SenderConfig::default(), Codec::H264);
+            media.set_reports(caps.has(Caps::TRANSPORT_CC));
+            clear_start(caps).prepare(&mut media);
+            media
+        };
+        let both = Caps::H264.with(Caps::TRANSPORT_CC);
+        let mut media = start(both.with(Caps::VIEW_SIZE).with(Caps::VIEW_LIMIT));
+        let expected = if cfg!(feature = "clear-start") {
+            native
+        } else {
+            half
+        };
+        assert_eq!(media.encode_size(native), expected);
+        media.set_view(Some(peerdesk_core::scale::ViewLimit::ALL[0].request()));
+        assert_eq!(media.encode_size(native), (1280, 720));
+        for legacy in [Caps::H264, Caps::TRANSPORT_CC, Caps::VIEW_SIZE] {
+            assert_eq!(start(legacy).encode_size(native), half);
+        }
+        assert_eq!(start(both).encode_size(native), expected);
+    }
 
     #[test]
     fn source_end_keeps_first_frame_failures_distinct_from_delayed_output() {

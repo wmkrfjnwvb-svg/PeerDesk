@@ -14,6 +14,8 @@ media = ["dep:peerdesk-media"]
 # 软件 H.264（OpenH264）：被控端编码、控制端默认的解码器都要它。手机端不带：用系统的硬件解码器，
 # 由调用方通过 `ControllerOptions::decoder` 提供（见 docs/research/R-android.md）。
 soft = ["media", "peerdesk-media/source"]
+# 单独启用仿真的同名特性时，Cargo 会合并媒体依赖的特性，实际会话仍须在这里明确开启。
+clear-start = ["soft", "peerdesk-media/clear-start"]
 # 请家里的路由器为本机映射端口（UPnP、NAT-PMP、PCP）。
 portmap = ["dep:igd-next"]
 # 远程终端（被控端起 shell、控制端收发）。服务端只做信令和中继，不需要它，也就不用编译伪终端库。
