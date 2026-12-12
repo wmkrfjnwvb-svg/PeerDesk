@@ -94,7 +94,7 @@ pub struct Viewer {
     show_upgrade: bool,
     /// 剪贴板提示和它出现的时刻（显示几秒后消失）。
     clip_toast: Option<(String, Instant)>,
-    paste_window: Option<super::clipboard_window::PasteWindow>,
+    pastes: super::clipboard_window::Pastes,
     keep_files: bool,
     /// 这台设备上还没传完的文件数（主程序每帧告诉它）：关窗口时要问“继续在后台传吗”。
     busy_transfers: usize,
@@ -331,7 +331,7 @@ impl Viewer {
             started: Instant::now(),
             show_upgrade: false,
             clip_toast: None,
-            paste_window: None,
+            pastes: super::clipboard_window::Pastes::default(),
             keep_files: false,
             busy_transfers: 0,
             closing: false,
@@ -724,10 +724,8 @@ impl Viewer {
 
     /// 只接受与画面同设备的文件连接，网络层会再次核对认证指纹。
     pub fn supply_file_link(&self, sessions: &[super::files_window::Session]) {
-        let Some(window) = &self.paste_window else {
-            return;
-        };
-        if !window.task.needs_link() {
+        let mut waiting = self.pastes.waiting().peekable();
+        if self.handle.view_only() || waiting.peek().is_none() {
             return;
         }
         if let Some(link) = sessions
@@ -735,7 +733,9 @@ impl Viewer {
             .filter(|s| s.title == self.title)
             .find_map(|s| s.link.clone())
         {
-            window.task.attach(link);
+            for task in waiting {
+                task.attach(std::sync::Arc::clone(&link));
+            }
         }
     }
 
@@ -796,8 +796,7 @@ impl Viewer {
                         outcome.need_files = true;
                         self.keep_files = true;
                     }
-                    self.paste_window =
-                        Some(super::clipboard_window::PasteWindow::new(task.clone()));
+                    self.pastes.push(task.clone());
                 }
                 if let Some(text) = super::state::clip_message(note, s) {
                     self.clip_toast = Some((text, Instant::now()));
@@ -1016,11 +1015,7 @@ impl Viewer {
                             control = false;
                             if self.handle.view_only() {
                                 outcome.need_files = false;
-                                if let Some(window) = &self.paste_window {
-                                    if window.task.needs_link() {
-                                        window.task.cancel();
-                                    }
-                                }
+                                self.pastes.cancel_all();
                             }
                             ctx.request_repaint();
                         }
@@ -1641,11 +1636,7 @@ impl Viewer {
                 self.overlay = false;
             }
         }
-        if let Some(window) = &mut self.paste_window {
-            if !window.show(ctx, s, &self.peer_name) {
-                self.paste_window = None;
-            }
-        }
+        self.pastes.show(ctx, s, &self.peer_name);
         // 恢复控制的点击本身、同一帧的触摸和粘贴仍留在本机。
         control &= matches!(self.phase, ViewPhase::Connected { .. });
         // 选择帧率、尺寸或点击画面关闭菜单时，触摸、键盘和粘贴也留在本机。
