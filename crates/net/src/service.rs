@@ -1070,6 +1070,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_valid_ticket_cannot_evict_an_active_relay_session() {
+        let mut relay = Relay::new(RELAY_IDLE_US, 1);
+        let key = b"loopback relay";
+        let addr = SocketAddr::from(([127, 0, 0, 1], 4000));
+        for session in [[1; 16], [2; 16]] {
+            let ticket = Ticket {
+                session,
+                account: PUBLIC_ACCOUNT,
+                vip: true,
+                subject: [8; 8],
+                expires_ms: u64::MAX,
+            };
+            let packet = peerdesk_core::relay::wrap(&session, 0, &ticket.seal(key));
+            assert_eq!(handle(&mut relay, key, Time::ZERO, addr, &packet), None);
+        }
+        assert_eq!(relay.sessions(), 1);
+        assert!(relay.knows(&[1; 16]));
+        assert!(!relay.knows(&[2; 16]));
+    }
+
+    #[test]
     fn codes_derive_from_the_fingerprint() {
         assert_eq!(code_candidate(&[1; 32], 1), code_candidate(&[1; 32], 1));
         assert_ne!(code_candidate(&[1; 32], 1), code_candidate(&[1; 32], 2));
