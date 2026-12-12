@@ -1184,6 +1184,8 @@ pub struct H264Encoder {
     nv12: Vec<u8>,
     /// 上一次编出来的尺寸（不管用的哪个编码器）。
     encoded_size: Option<(u16, u16)>,
+    /// 上一帧由硬件产出时，软件后端保存的参考已和接收端不一致。
+    last_hardware: bool,
     /// 上一帧颜色转换的耗时（微秒）。
     convert_us: u64,
     /// 硬件编码器连续出了几个没要求的关键帧。
@@ -1327,6 +1329,7 @@ impl H264Encoder {
             hw_open: open_system_hardware,
             nv12: Vec::new(),
             encoded_size: None,
+            last_hardware: false,
             convert_us: 0,
             unasked_keys: 0,
             hw_profile_checked: false,
@@ -1968,7 +1971,8 @@ impl H264Encoder {
                 self.timing.convert_us = self.convert_us.saturating_sub(self.timing.scale_us);
                 return Ok(None);
             }
-            Hw::Off => {}
+            // 重试过硬件后切回软件，旧的软件后端可能恰好仍是这个尺寸。
+            Hw::Off => self.force_key |= self.last_hardware,
         }
         if let Input::Gpu(frame) = input {
             // 软件编码：显卡画面读回一次（只拷贝、拆平面，不转颜色、不缩放）
@@ -2213,7 +2217,12 @@ impl H264Encoder {
                 "编码器自己出的"
             };
         }
-        self.force_key = false;
+        // 硬件在接收任务时已消费关键帧要求（hardware_result），取回旧帧
+        // 不能清掉此后提出的要求，例如硬件退役后下一帧须改用软件关键帧。
+        self.last_hardware = qp.is_none();
+        if !self.last_hardware {
+            self.force_key = false;
+        }
         self.encoded_size = Some(size);
         let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
         // 硬件编码：QP 不是我们给的（或者要核对给的有没有照办），从码流里读
@@ -3429,6 +3438,52 @@ mod tests {
         }
         decode(&mut dec, &last.expect("最后一帧要取出来")).unwrap();
         assert_eq!(enc.backend_name(), "硬件 假硬件");
+    }
+
+    #[test]
+    fn returning_to_an_existing_software_encoder_needs_an_independent_frame() {
+        let screen = picture(320, 192);
+        for resize in [false, true] {
+            let mut enc = H264Encoder::new(30).with_hardware(fake_failing);
+            // 第三帧硬件失败，留下这个尺寸的软件参考帧。
+            for id in 1..=3 {
+                let frame = enc.encode(id, &screen, true, 50_000).unwrap().unwrap();
+                assert_eq!(enc.timing().hardware, id < 3);
+                if id == 3 {
+                    assert!(frame.key);
+                }
+            }
+            enc.hw_retry_at = Some(std::time::Instant::now());
+            let next = if resize {
+                // 重试成功。切回原来的尺寸时硬件却打不开。
+                enc = enc.with_hardware(fake_ok);
+                enc.encode(4, &picture(640, 384), true, 50_000)
+                    .unwrap()
+                    .unwrap();
+                assert!(enc.timing().hardware);
+                enc = enc.with_hardware(fake_none);
+                5
+            } else {
+                // 不切尺寸。硬件连续报告没要求的关键帧，发完最后一帧才放弃硬件。
+                enc = enc.with_hardware(fake_always_key);
+                for id in 4..=4 + UNASKED_KEY_LIMIT {
+                    let frame = enc.encode(id, &screen, true, 50_000).unwrap().unwrap();
+                    assert!(frame.key && enc.timing().hardware);
+                }
+                5 + UNASKED_KEY_LIMIT
+            };
+            let frame = enc.encode(next, &screen, true, 50_000).unwrap().unwrap();
+            assert!(!enc.timing().hardware);
+            assert!(frame.key, "不能依赖切换前的软件参考帧，切尺寸={resize}");
+            let mut decoder = H264Decoder::new().unwrap();
+            decode(&mut decoder, &frame).unwrap();
+            let delta = enc
+                .encode(next + 1, &screen, true, 50_000)
+                .unwrap()
+                .unwrap();
+            assert!(!delta.key);
+            decode(&mut decoder, &delta).unwrap();
+        }
     }
 
     #[test]
