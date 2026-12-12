@@ -35,9 +35,25 @@ pub(super) fn show(
     s: &Strings,
     stats: Option<&HostStats>,
     supported: bool,
+    received: Option<usize>,
     choice: &mut ViewFps,
 ) {
-    options::heading(ui, p, s.fps_limit);
+    ui.horizontal(|ui| {
+        options::heading(ui, p, s.fps_limit);
+        if let Some(fps) = received {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = s.fps_received.replace("{fps}", &fps.to_string());
+                let value = super::text(label, super::font::SMALL, super::Weight::Medium);
+                ui.label(value.color(p.muted))
+                    .on_hover_text(s.fps_received_hint);
+            });
+            // 静止后也要让最后一批帧滑出统计窗口。归零后不再额外唤醒界面。
+            if fps > 0 {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            }
+        }
+    });
     let rates = ViewFps::ALL.map(|rate| {
         let label = rate
             .cap()
