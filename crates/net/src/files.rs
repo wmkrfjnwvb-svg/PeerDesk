@@ -1072,6 +1072,7 @@ pub(super) mod tests {
         let (ctrl, host, _c, _h) = loopback().await;
         let (mut send, _) = ctrl.open_stream().await.unwrap();
         send.finish().unwrap();
+        assert!(!write_within_grace(&mut send, &FileMsg::Cancel).await);
         let mut stopped = true;
         answer(&mut send, &FileMsg::Cancel, &mut stopped)
             .await
@@ -1264,5 +1265,101 @@ pub(super) mod tests {
         assert!(matches!(result, Err(NetError::Closed(_))));
         assert_eq!(progress.done.load(Ordering::Relaxed), 0);
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backlogged_dialog_still_delivers_the_selected_choice() {
+        use peerdesk_core::file::FileStat;
+        let (tx, mut rx) = mpsc::channel(1);
+        let progress = Progress::default();
+        let opts = TransferOpts::new(&progress).with_ask(Some(&tx));
+        let (prior, _wait) = oneshot::channel();
+        tx.try_send((vec![], prior)).unwrap();
+        let stat = FileStat { size: 3, mtime: 7 };
+        let conflict = Conflict {
+            index: 0,
+            path: "item".into(),
+            sender: stat,
+            receiver: stat,
+        };
+        let ui = async {
+            // 留出多个检查取消状态的周期，再让上一份对话结束。
+            tokio::time::sleep(POLL * 3).await;
+            let (old, _) = rx.recv().await.unwrap();
+            assert!(old.is_empty());
+            let (items, answer) = rx.recv().await.unwrap();
+            assert_eq!(items.as_slice(), std::slice::from_ref(&conflict));
+            answer.send(vec![Choice::Skip]).unwrap();
+        };
+        let ask = ask_user(&opts, vec![conflict.clone()]);
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(ask, ui) })
+                .await
+                .unwrap();
+        assert!(matches!(result, Ok(Asked::Choices(choices)) if choices == [Choice::Skip]));
+    }
+
+    #[tokio::test]
+    async fn a_peer_eof_after_the_last_byte_does_not_acknowledge_the_file() {
+        use peerdesk_core::file::MemStore;
+        let (ctrl, host, _c, _h) = loopback().await;
+        let root = temp_root("missing-receipt");
+        std::fs::write(root.join("a"), b"abc").unwrap();
+        let progress = Progress::default();
+        let opts = TransferOpts::new(&progress);
+        let (send, recv) = ctrl.open_stream().await.unwrap();
+        let peer = async {
+            let (mut back, mut incoming) = host.accept_stream().await.unwrap();
+            let mut decoder = Deframer::new();
+            let mut store = MemStore::default();
+            let mut receiver = FileReceiver::default();
+            loop {
+                let messages = read_file_msgs(&mut incoming, &mut decoder).await.unwrap();
+                assert!(!messages.is_empty());
+                for msg in messages {
+                    for response in receiver.on_msg(msg, &mut store).unwrap() {
+                        if let FileMsg::Result { ok, .. } = response {
+                            assert!(ok);
+                            assert_eq!(store.finished["a"].0, b"abc");
+                            // 接收端已落盘，但在发回逐文件确认之前断开写端。
+                            back.finish().unwrap();
+                            return;
+                        }
+                        write_file_msg(&mut back, &response).await.unwrap();
+                    }
+                }
+            }
+        };
+        let transfer = send_checked(send, recv, &root, vec![meta("a")], &opts, Ok(()));
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(transfer, peer)
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let (files, bytes, abort) = result.unwrap();
+        assert_eq!((bytes, abort), (3, None));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].outcome, None);
+        assert!(files[0].note.as_ref().unwrap().contains("断点继续"));
+    }
+
+    #[tokio::test]
+    async fn all_rejected_legacy_batch_finishes_without_opening_any_files() {
+        let (ctrl, host, _c, _h) = loopback().await;
+        let (send, recv) = ctrl.open_stream().await.unwrap();
+        let root = temp_root("all-rejected");
+        let progress = Progress::default();
+        let opts = TransferOpts::new(&progress);
+        let (reports, bytes, abort) =
+            send_checked(send, recv, &root, vec![meta("bad:name")], &opts, Ok(()))
+                .await
+                .unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!((bytes, abort), (0, None));
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].outcome, Some(Outcome::NotSent));
+        let (_, mut incoming) = host.accept_stream().await.unwrap();
+        assert!(incoming.read_to_end(1).await.unwrap().is_empty());
     }
 }
