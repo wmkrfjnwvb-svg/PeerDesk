@@ -655,6 +655,14 @@ pub fn settings_item(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// egui 的弹出菜单有独立的默认间距，和标题栏、设备卡片保持同样的点击高度。
+pub(super) fn menu_spacing(ui: &mut Ui) {
+    let spacing = ui.spacing_mut();
+    spacing.button_padding = Vec2::new(space::S10, space::S4);
+    spacing.item_spacing.y = space::S2;
+    spacing.interact_size.y = size::CONTROL_SMALL;
+}
+
 /// 页面标题。
 pub fn page_title(ui: &mut Ui, title: &str) -> Response {
     ui.label(text(title, font::TITLE, Weight::Semibold))

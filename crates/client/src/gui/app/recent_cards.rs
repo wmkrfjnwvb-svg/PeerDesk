@@ -78,16 +78,31 @@ fn card_background(ui: &Ui, p: &Palette, rect: Rect, os: PeerOs, hot: bool) {
         Stroke::new(size::LINE, border),
         StrokeKind::Inside,
     );
-    let tile = Rect::from_min_size(rect.min + vec2(space::S14, space::S12), vec2(32., 32.));
+    device_icon(ui, p, rect.min + vec2(space::S14, space::S12), os);
+}
+
+/// 不采集桌面缩略图。用系统图标和不同的桌面底色区分常用电脑。
+fn device_icon(ui: &Ui, p: &Palette, origin: egui::Pos2, os: PeerOs) {
+    let painter = ui.painter();
     let (base, ink) = match os {
         PeerOs::Windows => (p.accent.soft, p.accent.text),
         PeerOs::Mac => (p.hover, p.ink),
         PeerOs::Linux => (p.relay.soft, p.relay.text),
         PeerOs::Unknown => (p.track, p.muted),
     };
-    painter.rect_filled(tile, radius::TRACK, base);
+    let screen = Rect::from_min_size(origin, vec2(40., 27.));
+    let rim = theme::lerp(base, ink, 0.5);
+    painter.rect_filled(screen, 5., base);
+    painter.rect_stroke(screen, 5., Stroke::new(size::LINE, rim), StrokeKind::Inside);
+    let foot = screen.center_bottom();
+    painter.line_segment([foot, foot + vec2(0., 4.)], Stroke::new(3.0_f32, rim));
+    painter.rect_filled(
+        Rect::from_center_size(foot + vec2(0., 4.), vec2(18., 2.)),
+        1.,
+        rim,
+    );
     painter.text(
-        tile.center(),
+        screen.center(),
         egui::Align2::CENTER_CENTER,
         os_icon(os),
         theme::font_id(font::ICON_LARGE, Weight::Regular),
@@ -106,7 +121,7 @@ fn header(
     let at = |x, y| rect.min + vec2(x, y);
     let right = rect.right() - space::S14;
     let top = Rect::from_min_max(
-        at(56., 12.),
+        at(64., 12.),
         pos2(rect.right() - space::S6, rect.top() + 44.),
     );
     let mut head = ui.new_child(
@@ -121,11 +136,19 @@ fn header(
         &s.more_actions.replace("{name}", &row.title),
     );
     let _ = egui::Popup::menu(&more).show(|ui| {
-        if ui.button(s.copy_address).clicked() {
+        theme::menu_spacing(ui);
+        ui.set_min_width(150.);
+        if ui
+            .button(format!("{}  {}", icon::COPY, s.copy_address))
+            .clicked()
+        {
             acts.push(Act::Copy(row.id));
         }
         ui.separator();
-        if ui.button(s.recent_remove_tip).clicked() {
+        if ui
+            .button(format!("{}  {}", icon::X, s.recent_remove_tip))
+            .clicked()
+        {
             acts.push(Act::RemoveHistory(row.id));
         }
     });

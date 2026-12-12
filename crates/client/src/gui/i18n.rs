@@ -953,8 +953,10 @@ pub struct Strings {
     pub recent_filter_online: &'static str,
     /// 筛选：离线和状态未知。
     pub recent_filter_offline: &'static str,
-    /// 清空历史。
+    /// 清空输入内容。
     pub recent_clear: &'static str,
+    /// 清空所有最近连接，包含当前筛选隐藏的设备。
+    pub clear_all_recent: &'static str,
     /// 清空后的提示。
     pub recent_cleared: &'static str,
     /// 撤销。
@@ -1795,11 +1797,12 @@ pub const ZH: Strings = Strings {
     recent_filter_online: "在线",
     recent_filter_offline: "不在线",
     recent_clear: "清空",
+    clear_all_recent: "清空全部连接记录",
     recent_cleared: "已清空最近连接",
     undo: "撤销",
     recent_remove_tip: "从最近连接中删除（不会删除设备）",
     recent_empty_title: "还没有连接记录",
-    recent_empty_body: "输入对方的设备码开始第一次连接",
+    recent_empty_body: "成功连接后，下次可以在这里快速连接。",
     recent_no_match: "没有符合条件的记录",
     recent_clear_filters: "清除搜索和筛选",
     recent_read_failed: "最近连接读取失败：{why}",
@@ -2439,11 +2442,12 @@ pub const EN: Strings = Strings {
     recent_filter_online: "Online",
     recent_filter_offline: "Not online",
     recent_clear: "Clear",
+    clear_all_recent: "Clear all recent connections",
     recent_cleared: "Recent connections cleared",
     undo: "Undo",
     recent_remove_tip: "Remove from recent connections (the device is kept)",
     recent_empty_title: "No connections yet",
-    recent_empty_body: "Enter the other computer's device code to connect for the first time",
+    recent_empty_body: "Computers you connect to will appear here for quick access.",
     recent_no_match: "Nothing matches",
     recent_clear_filters: "Clear search and filter",
     recent_read_failed: "Could not read recent connections: {why}",
@@ -2509,7 +2513,7 @@ pub const EN: Strings = Strings {
     badge_relay: "Relay",
     relay_preview_short: "Preview · relay is free",
     relay_own_server: "Self-hosted server",
-    relay_sidebar_usage: "Open session relay {size}",
+    relay_sidebar_usage: "Relay usage  {size}",
     relay_sidebar_usage_hint: "Includes open sessions only. Closing a session removes its usage.",
     relay_used: "Relayed {size}",
     suggest_relay_chip: "Relay is faster",

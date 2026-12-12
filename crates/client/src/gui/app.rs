@@ -407,6 +407,7 @@ impl App {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
         let mut chosen = None;
         let _ = egui::Popup::menu(&response).show(|ui| {
+            theme::menu_spacing(ui);
             ui.set_min_width(160.0);
             for choice in LangChoice::ALL {
                 let mark = if choice == current { icon::CHECK } else { "  " };
@@ -590,6 +591,7 @@ impl App {
             // 点了“检查更新”菜单不关：结果马上出现在同一个菜单项上
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
+                theme::menu_spacing(ui);
                 ui.set_min_width(260.0);
                 let (glyph, color) = match &self.updater.state {
                     update::State::Idle | update::State::Checking => {
@@ -824,8 +826,15 @@ impl App {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = space::S6;
             ui.add(
-                egui::Label::new(text(badge.hint, font::SMALL, Weight::Regular).color(p.muted))
-                    .wrap(),
+                egui::Label::new(
+                    text(
+                        format!("{}  {}", icon::INFO, badge.hint),
+                        font::SMALL,
+                        Weight::Regular,
+                    )
+                    .color(p.muted),
+                )
+                .wrap(),
             );
             if self.server.server(s).is_err()
                 && self.service.is_none()
@@ -1021,6 +1030,12 @@ impl App {
                     }
                 }
                 ui.add_space(space::S8);
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.cursor().top(),
+                    egui::Stroke::new(size::LINE, local.line),
+                );
+                ui.add_space(space::S12);
                 self.host_status_detail(ui, p, &badge);
             },
         );
@@ -1225,8 +1240,64 @@ impl App {
         }
     }
 
-    /// 最近连接：标题行（数量、搜索、筛选、清空）加一个自己滚动的列表。
-    /// 设备页的“最近”“收藏”用同一个列表（`devices_tab` 有值）：没有标题和“清空”，每行多一个“…”菜单，在线的排前面。
+    fn history_search(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let width = (ui.available_width() - space::S12).clamp(SEARCH_MIN_WIDTH, SEARCH_WIDTH);
+        let search = search_input(
+            ui,
+            p,
+            &mut self.history_query,
+            self.s.recent_search_hint,
+            width,
+        );
+        search.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, self.s.recent_search_label)
+        });
+        let shortcut = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+        if shortcut || self.focus_search {
+            self.focus_search = false;
+            search.request_focus();
+        }
+    }
+
+    fn recent_filter_menu(&mut self, ui: &mut egui::Ui, p: &Palette, acts: &mut Vec<Act>) {
+        let s = self.s;
+        let label = format!(
+            "{}  {}  {}",
+            icon::SLIDERS_HORIZONTAL,
+            self.history_filter.label(s),
+            icon::CARET_DOWN
+        );
+        let filter = secondary_button(ui, p, &label, ControlSize::Medium, true);
+        let _ = egui::Popup::menu(&filter).show(|ui| {
+            ui.set_min_width(176.);
+            theme::menu_spacing(ui);
+            for option in history::Filter::ALL {
+                let mark = if option == self.history_filter {
+                    icon::CHECK
+                } else {
+                    "    "
+                };
+                let caption = format!("{mark}  {}", option.label(s));
+                if ui
+                    .selectable_value(&mut self.history_filter, option, caption)
+                    .clicked()
+                {
+                    ui.close();
+                }
+            }
+            ui.separator();
+            let clear = format!("{}  {}", icon::TRASH, s.clear_all_recent);
+            if ui
+                .button(RichText::new(clear).color(p.problem.text))
+                .clicked()
+            {
+                acts.push(Act::ClearHistory);
+                ui.close();
+            }
+        });
+    }
+
+    /// 首页按连接时间展示。设备页保留分组与常驻筛选，优先展示在线设备。
     fn recent_section(&mut self, ui: &mut egui::Ui, p: &Palette, devices_tab: Option<Tab>) {
         let s = self.s;
         let now = unix_now();
@@ -1267,7 +1338,6 @@ impl App {
             ui.add_space(space::S8);
         }
         let content = history::content(total, shown);
-        // 标题行。设备页：页签靠左，搜索框和在线筛选靠右，同一行；首页：标题、数量、搜索、筛选、清空
         let on_devices_page = devices_tab.is_some();
         ui.horizontal(|ui| {
             ui.set_min_height(size::CONTROL);
@@ -1275,69 +1345,25 @@ impl App {
                 self.device_tabs(ui, p, &mut acts);
             } else {
                 ui.label(text(s.recent_title, font::SUBTITLE, Weight::Semibold));
+                if total > 0 {
+                    let _ = muted(ui, p, &history::count_text(total, shown, s));
+                }
+            }
+            if total == 0 {
+                return;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !on_devices_page && total > 0 && link_button(ui, p, s.recent_clear).clicked() {
-                    acts.push(Act::ClearHistory);
+                ui.spacing_mut().item_spacing.x = space::S12;
+                if on_devices_page {
+                    let options = history::Filter::ALL.map(|f| (f, f.label(s)));
+                    let _ = segmented(ui, p, &mut self.history_filter, &options);
+                } else {
+                    self.recent_filter_menu(ui, p, &mut acts);
                 }
-                // 首页和设备页一样：标题（或页签）靠左，清空、筛选、搜索框靠右；
-                // 右对齐时倒着放，看到的顺序是：数量、搜索框、筛选
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = space::S12;
-                    if total == 0 {
-                        return;
-                    }
-                    let order = [HeadItem::Filter, HeadItem::Search, HeadItem::Count];
-                    for item in order {
-                        match item {
-                            HeadItem::Count => {
-                                // 只剩一点宽度时（窄窗口）不显示数量，免得压到页签上
-                                if ui.available_width() < COUNT_MIN_ROOM {
-                                    continue;
-                                }
-                                ui.label(
-                                    text(
-                                        history::count_text(total, shown, s),
-                                        font::SMALL,
-                                        Weight::Regular,
-                                    )
-                                    .color(p.muted),
-                                );
-                            }
-                            HeadItem::Search => {
-                                // 窗口窄时搜索框让出宽度（至少 90），数量放不下就不显示
-                                let width = (ui.available_width() - space::S12)
-                                    .clamp(SEARCH_MIN_WIDTH, SEARCH_WIDTH);
-                                let search = search_input(
-                                    ui,
-                                    p,
-                                    &mut self.history_query,
-                                    s.recent_search_hint,
-                                    width,
-                                );
-                                search.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::WidgetType::TextEdit,
-                                        true,
-                                        s.recent_search_label,
-                                    )
-                                });
-                                // Ctrl/Cmd+F 聚焦搜索框
-                                if ui.input_mut(|i| {
-                                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)
-                                }) || self.focus_search
-                                {
-                                    self.focus_search = false;
-                                    search.request_focus();
-                                }
-                            }
-                            HeadItem::Filter => {
-                                let options = history::Filter::ALL.map(|f| (f, f.label(s)));
-                                let _ = segmented(ui, p, &mut self.history_filter, &options);
-                            }
-                        }
-                    }
-                });
+                self.history_search(ui, p);
+                if on_devices_page && ui.available_width() >= COUNT_MIN_ROOM {
+                    let _ = muted(ui, p, &history::count_text(total, shown, s));
+                }
             });
         });
         ui.add_space(space::S6);
@@ -1382,16 +1408,22 @@ impl App {
                 Self::list_frame(ui, p, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(space::S24);
-                        ui.label(
-                            text(
-                                icon::CLOCK_COUNTER_CLOCKWISE,
-                                font::ICON_HERO,
-                                Weight::Regular,
-                            )
-                            .color(p.idle.solid),
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::Vec2::splat(space::S44),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter()
+                            .circle_filled(rect.center(), space::S44 / 2., p.accent.soft);
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            icon::CLOCK_COUNTER_CLOCKWISE,
+                            theme::font_id(space::S24, Weight::Regular),
+                            p.link(),
                         );
                         ui.add_space(space::S6);
                         ui.label(text(s.recent_empty_title, font::BODY, Weight::Semibold));
+                        ui.add_space(space::S4);
                         let _ = muted(ui, p, s.recent_empty_body);
                         ui.add_space(space::S24);
                     });
@@ -2874,6 +2906,7 @@ fn device_menu_ui(
     open: OpenState,
     acts: &mut Vec<Act>,
 ) {
+    theme::menu_spacing(ui);
     {
         let id = device.id;
         let favorite = if device.favorite {
@@ -3913,7 +3946,7 @@ impl App {
             self.status_since = Instant::now();
         }
         let faded = !self.status.error && self.status_since.elapsed() > STATUS_FADE;
-        if self.status.text.is_empty() || faded {
+        if self.status.text.is_empty() || self.status.text == self.s.ready || faded {
             return;
         }
         ui.ctx().request_repaint_after(STATUS_FADE);
@@ -4438,14 +4471,6 @@ fn history_row(
     if response.double_clicked() && row.primary == history::Primary::Connect {
         acts.push(Act::Connect(row.id));
     }
-}
-
-/// 列表标题行里能放的几样东西。
-#[derive(Clone, Copy)]
-enum HeadItem {
-    Count,
-    Search,
-    Filter,
 }
 
 /// 设备页列表下面那行状态条占的高度（含上面的间距）。
