@@ -133,8 +133,8 @@ pub mod size {
     pub const TRACK_INSET: f32 = 3.0;
     /// 导航项的高度。
     pub const NAV_ITEM: f32 = 38.0;
-    /// 侧边栏的宽度。
-    pub const SIDEBAR: f32 = 220.0;
+    /// 窗口顶栏高度，含四个页签和系统按钮。
+    pub const TITLE_BAR: f32 = 56.0;
     /// 状态圆点的直径。
     pub const DOT: f32 = 8.0;
     /// 细线、边框。
@@ -829,6 +829,18 @@ pub fn primary_button(
     size: ControlSize,
     enabled: bool,
 ) -> Response {
+    primary_button_width(ui, p, label, size, enabled, 0.)
+}
+
+/// 指定主操作在表单中独占的宽度。
+pub fn primary_button_width(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    size: ControlSize,
+    enabled: bool,
+    width: f32,
+) -> Response {
     let (fill, color) = if enabled {
         (p.accent.solid, p.on_accent)
     } else {
@@ -841,7 +853,7 @@ pub fn primary_button(
     let response = add_button(
         ui,
         button,
-        Vec2::new(0.0, size.height()),
+        Vec2::new(width, size.height()),
         size.padding(),
         enabled,
     );
@@ -990,6 +1002,16 @@ pub fn link_button(ui: &mut Ui, p: &Palette, label: &str) -> Response {
     )
 }
 
+/// 紧邻数值或设备名称的操作。光标进入时才显示按钮背景。
+pub fn quiet_icon(ui: &mut Ui, p: &Palette, glyph: &str, hint: &str) -> Response {
+    let b = egui::Button::new(text(glyph, font::ICON, Weight::Regular).color(p.muted))
+        .corner_radius(radius::CONTROL)
+        .frame_when_inactive(false);
+    let r = add_button(ui, b, Vec2::splat(size::CONTROL_SMALL), 0.0, true);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, hint));
+    r.on_hover_text(hint)
+}
+
 /// 只有图标的方形按钮，细边框。`tip` 是鼠标停留时的说明，也是读屏软件念的名字。
 pub fn icon_button(
     ui: &mut Ui,
@@ -1005,12 +1027,12 @@ pub fn icon_button(
     response.on_hover_text(tip)
 }
 
-/// 侧边栏的导航项：图标加文字。选中的是主色浅底加蓝字，没选中的是次要文字色。
+/// 标题栏页签。相同的点击范围，选中时增加底部指示线。
 pub fn nav_item(ui: &mut Ui, p: &Palette, glyph: &str, label: &str, selected: bool) -> Response {
-    let (fill, color, weight) = if selected {
-        (p.accent.soft, p.accent.text, Weight::Medium)
+    let (color, weight) = if selected {
+        (p.accent.text, Weight::Semibold)
     } else {
-        (Color32::TRANSPARENT, p.muted, Weight::Regular)
+        (p.muted, Weight::Regular)
     };
     let mut job = egui::text::LayoutJob::default();
     let part = |size: f32, weight: Weight| egui::TextFormat {
@@ -1021,23 +1043,27 @@ pub fn nav_item(ui: &mut Ui, p: &Palette, glyph: &str, label: &str, selected: bo
     };
     job.append(glyph, 0.0, part(font::ICON, Weight::Regular));
     job.append(label, space::S10, part(font::BODY, weight));
-    let width = ui.available_width();
     let button = egui::Button::new(job)
-        .fill(fill)
-        .stroke(Stroke::NONE)
-        .corner_radius(radius::CONTROL)
-        .selected(false);
-    let response = ui
-        .with_layout(Layout::top_down(Align::LEFT), |ui| {
-            add_button(
-                ui,
-                button,
-                Vec2::new(width, size::NAV_ITEM),
-                space::S10,
-                true,
-            )
-        })
-        .inner;
+        .frame_when_inactive(false)
+        .corner_radius(radius::CONTROL);
+    let response = add_button(
+        ui,
+        button,
+        Vec2::new(space::S44 + space::S36, size::NAV_ITEM),
+        space::S12,
+        true,
+    );
+    if selected {
+        let line = egui::Rect::from_center_size(
+            response.rect.center_bottom()
+                + Vec2::new(
+                    0.,
+                    (size::TITLE_BAR - size::NAV_ITEM - size::LINE_STRONG) / 2.,
+                ),
+            Vec2::new(space::S36, size::LINE_STRONG),
+        );
+        ui.painter().rect_filled(line, radius::PILL, p.accent.solid);
+    }
     response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, label));
     response
 }
@@ -1055,7 +1081,7 @@ pub fn big_input(
     ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(size::LINE, p.line_strong);
     let response = ui.add(
         egui::TextEdit::singleline(value)
-            .hint_text(RichText::new(hint).color(p.muted))
+            .hint_text(RichText::new(hint).size(font::BODY).color(p.muted))
             .password(secret)
             .font(font_id(font::SUBTITLE, Weight::Regular))
             .margin(pad(space::S14, space::S10))

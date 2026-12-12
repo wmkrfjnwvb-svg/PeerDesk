@@ -8,6 +8,7 @@ mod app;
 pub mod assistant;
 mod background;
 pub mod book;
+mod chrome;
 mod clipboard_window;
 pub mod coords;
 pub mod explorer;
