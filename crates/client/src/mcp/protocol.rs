@@ -1,4 +1,4 @@
-//! MCP 2025-11-25 的 stdio 子集。协议层只接收一次性截图任务，拿不到连接参数或文件路径。
+//! MCP 2025-11-25 的 stdio 子集。协议层只接收一次性任务，拿不到连接参数或文件路径。
 use std::collections::BTreeSet;
 use std::future::{pending, Future};
 use std::io::{self, BufRead, Read, Write};
@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use peerdesk_core::screen::Screen;
+use peerdesk_net::single::Direction;
 use peerdesk_platform::clipboard::rgba_to_png;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -17,7 +18,7 @@ const VERSION: &str = "2025-11-25";
 const MAX_PIXELS: u64 = 3840 * 2160;
 const MAX_LINE: usize = 64 * 1024;
 const MAX_PNG: usize = 6 * 1024 * 1024;
-const CAPTURE_TIMEOUT: Duration = Duration::from_secs(90);
+const TOOL_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Default, PartialEq, Eq)]
 enum Phase {
@@ -30,6 +31,7 @@ enum Phase {
 
 #[derive(Default)]
 struct Session {
+    file: Option<Direction>,
     phase: Phase,
     ids: BTreeSet<String>,
 }
@@ -37,7 +39,7 @@ struct Session {
 enum Action {
     Ignore,
     Reply(Value),
-    Capture(Value, Option<Rect>),
+    Run(Value, Option<Rect>),
     Cancel(Value),
 }
 
@@ -57,7 +59,22 @@ fn failure(id: &Value, kind: &str, message: &str) -> Value {
     )
 }
 
-fn tool() -> Value {
+fn file_name(direction: Direction) -> &'static str {
+    match direction {
+        Direction::Upload => "upload_file",
+        Direction::Download => "download_file",
+    }
+}
+
+fn tool(file: Option<Direction>) -> Value {
+    if let Some(direction) = file {
+        return json!({
+            "name":file_name(direction),
+            "description":"Transfer the one locally authorized file to its fixed new destination. Never overwrites. One attempt only.",
+            "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true},
+            "inputSchema":{"type":"object","additionalProperties":false,"properties":{}}
+        });
+    }
     let origin = json!({"type":"integer","minimum":0,"maximum":65534});
     let size = json!({"type":"integer","minimum":1,"maximum":65535});
     json!({
@@ -172,7 +189,7 @@ impl Session {
             {
                 error(id, -32002, "Not initialized")
             }
-            "tools/list" => result(id, json!({"tools":[tool()]})),
+            "tools/list" => result(id, json!({"tools":[tool(self.file)]})),
             "tools/call" => return self.call(id, params),
             _ => error(id, -32601, "Method not found"),
         };
@@ -180,7 +197,8 @@ impl Session {
     }
 
     fn call(&mut self, id: &Value, params: &Value) -> Action {
-        if params.get("name").and_then(Value::as_str) != Some("screenshot")
+        if params.get("name").and_then(Value::as_str)
+            != Some(self.file.map_or("screenshot", file_name))
             || !params.as_object().is_some_and(|p| {
                 p.keys()
                     .all(|k| matches!(k.as_str(), "name" | "arguments" | "_meta"))
@@ -192,8 +210,15 @@ impl Session {
             return Action::Reply(failure(
                 id,
                 "authorization_used",
-                "Start a new authorized session for another screenshot.",
+                "Start a new authorized session for another operation.",
             ));
+        }
+        if self.file.is_some()
+            && params
+                .get("arguments")
+                .is_some_and(|args| !args.as_object().is_some_and(|fields| fields.is_empty()))
+        {
+            return Action::Reply(error(id, -32602, "This tool takes no arguments"));
         }
         let Ok(rect) = region(params.get("arguments")) else {
             return Action::Reply(failure(
@@ -203,7 +228,7 @@ impl Session {
             ));
         };
         self.phase = Phase::Used;
-        Action::Capture(id.clone(), rect)
+        Action::Run(id.clone(), rect)
     }
 }
 
@@ -309,6 +334,40 @@ async fn capture_reply(
     answer
 }
 
+async fn file_reply(
+    id: Value,
+    direction: Direction,
+    job: impl Future<Output = Result<u32, Failure>>,
+) -> Value {
+    match tokio::time::timeout(TOOL_TIMEOUT, job).await {
+        Ok(Ok(bytes)) => {
+            let data = json!({"tool":file_name(direction),"bytes":bytes});
+            result(
+                &id,
+                json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data}),
+            )
+        }
+        Ok(Err(_)) => failure(
+            &id,
+            "transfer_failed",
+            "Check authorization, permissions, size and destination before trying again.",
+        ),
+        Err(_) => failure(
+            &id,
+            "timeout",
+            "Check whether the destination was created before trying again.",
+        ),
+    }
+}
+
+pub(super) enum Permit {
+    Screen(Pin<Box<dyn Future<Output = Result<Screen, Failure>>>>),
+    File(
+        Direction,
+        Pin<Box<dyn Future<Output = Result<u32, Failure>>>>,
+    ),
+}
+
 type Active = (Value, Pin<Box<dyn Future<Output = Value>>>);
 
 fn send(out: &mut dyn Write, value: Value) -> io::Result<()> {
@@ -317,14 +376,21 @@ fn send(out: &mut dyn Write, value: Value) -> io::Result<()> {
     out.flush()
 }
 
-/// 不向后台分离截图任务。取消、断管、超时和 EOF 均销毁仍持有会话的 future。
+/// 不向后台分离任务。取消、断管、超时和 EOF 均销毁仍持有会话的 future。
 pub(super) async fn serve(
     mut rx: mpsc::Receiver<Input>,
     out: &mut dyn Write,
-    capture: impl Future<Output = Result<Screen, Failure>> + 'static,
+    job: Permit,
 ) -> io::Result<()> {
-    let mut session = Session::default();
-    let mut permit = Some(capture);
+    let file = match &job {
+        Permit::Screen(_) => None,
+        Permit::File(direction, _) => Some(*direction),
+    };
+    let mut session = Session {
+        file,
+        ..Session::default()
+    };
+    let mut permit = Some(job);
     let mut active: Option<Active> = None;
     let deadline = tokio::time::sleep(Duration::from_secs(300));
     tokio::pin!(deadline);
@@ -342,7 +408,7 @@ pub(super) async fn serve(
                     Some(Input::Malformed) => {
                         if let Some((id, task)) = active.take() {
                             drop(task);
-                            send(out, failure(&id, "invalid_input", "Capture interrupted by malformed input."))?;
+                            send(out, failure(&id, "invalid_input", "Operation interrupted by malformed input."))?;
                         }
                         Action::Reply(error(&Value::Null, -32700, "Parse error"))
                     }
@@ -356,9 +422,12 @@ pub(super) async fn serve(
                         }
                     }
                     Action::Reply(value) => send(out, value)?,
-                    Action::Capture(id, rect) => {
+                    Action::Run(id, rect) => {
                         if let Some(task) = permit.take() {
-                            active = Some((id.clone(), Box::pin(capture_reply(CAPTURE_TIMEOUT, id, rect, task))));
+                            active=Some((id.clone(),match task {
+                                Permit::Screen(capture)=>Box::pin(capture_reply(TOOL_TIMEOUT,id,rect,capture)),
+                                Permit::File(direction,job)=>Box::pin(file_reply(id,direction,job)),
+                            }));
                         }
                     }
                 }

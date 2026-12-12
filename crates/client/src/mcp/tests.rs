@@ -51,7 +51,7 @@ fn mcp_handshake_and_discovery_do_not_use_the_permit() {
     assert_eq!(tools[0]["inputSchema"]["additionalProperties"], false);
     assert!(matches!(
         session.handle(call(3, json!({}))),
-        Action::Capture(_, None)
+        Action::Run(_, None)
     ));
     assert_eq!(
         reply(&mut session, call(4, json!({})))["result"]["isError"],
@@ -83,7 +83,7 @@ fn mcp_rejects_bad_regions_and_extra_fields_before_connecting() {
         assert!(!value.to_string().contains("private"));
     }
     let valid = call(31, json!({"region":{"x":1,"y":2,"width":3,"height":4}}));
-    assert!(matches!(session.handle(valid), Action::Capture(_,Some(r)) if r==Rect::new(1,2,3,4)));
+    assert!(matches!(session.handle(valid), Action::Run(_,Some(r)) if r==Rect::new(1,2,3,4)));
 }
 
 #[test]
@@ -161,7 +161,10 @@ async fn mcp_cancel_eof_and_limits_drop_a_pending_capture() {
                 tx.send(event).await.unwrap();
             }
         };
-        let (status, ()) = tokio::join!(serve(rx, &mut out, capture), write);
+        let (status, ()) = tokio::join!(
+            serve(rx, &mut out, Permit::Screen(Box::pin(capture))),
+            write
+        );
         status.unwrap();
         assert!(closed.load(Ordering::SeqCst));
         let lines = String::from_utf8(out).unwrap();
@@ -213,7 +216,11 @@ async fn mcp_round_trip_accepts_one_call_and_keeps_stdout_clean() {
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
-            serve(rx, &mut out, async { Ok(Screen::new(3, 2, 0x12_34_56)) }),
+            serve(
+                rx,
+                &mut out,
+                Permit::Screen(Box::pin(async { Ok(Screen::new(3, 2, 0x12_34_56)) }))
+            ),
             client
         )
     })
@@ -248,7 +255,7 @@ fn mcp_invalid_requests_and_notifications_do_not_start_a_capture() {
     );
     assert!(matches!(
         session.handle(call(12, json!({}))),
-        Action::Capture(_, None)
+        Action::Run(_, None)
     ));
 }
 
@@ -261,9 +268,95 @@ async fn mcp_session_errors_and_timeout_do_not_return_pixels() {
         (Failure::NoFrame, "no_frame"),
         (Failure::Session, "session_failed"),
     ] {
-        let reply = capture_reply(CAPTURE_TIMEOUT, json!(3), None, async { Err(failure) }).await;
+        let reply = capture_reply(TOOL_TIMEOUT, json!(3), None, async { Err(failure) }).await;
         assert_eq!(reply["result"]["structuredContent"]["error"], kind);
         assert_eq!(reply["result"]["isError"], true);
         assert!(!reply.to_string().contains("image/png"));
     }
+}
+
+#[tokio::test]
+async fn mcp_single_file_one_fixed_zero_argument_action() {
+    for (direction, name) in [
+        (Direction::Upload, "upload_file"),
+        (Direction::Download, "download_file"),
+    ] {
+        let mut s = Session {
+            file: Some(direction),
+            ..Session::default()
+        };
+        reply(&mut s, init());
+        s.handle(ready());
+        let list = reply(&mut s, request(2, "tools/list", json!({})));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], name);
+        assert_eq!(tools[0]["inputSchema"]["properties"], json!({}));
+        assert!(reply(&mut s, call(3, json!({})))["error"].is_object());
+        for (id, bad) in (4..).zip([
+            json!({"path":"secret"}),
+            json!({"region":{}}),
+            json!({"host":"secret"}),
+            json!({"overwrite":true}),
+            json!(null),
+            json!([]),
+        ]) {
+            let failure = reply(
+                &mut s,
+                request(id, "tools/call", json!({"name":name,"arguments":bad})),
+            );
+            assert!(failure["error"].is_object());
+            assert!(!failure.to_string().contains("secret"));
+        }
+        let fire = |id| request(id, "tools/call", json!({"name":name,"arguments":{}}));
+        assert!(matches!(s.handle(fire(10)), Action::Run(_, None)));
+        assert_eq!(
+            reply(&mut s, fire(11))["result"]["structuredContent"]["error"],
+            "authorization_used"
+        );
+        let result = file_reply(json!(10), direction, async { Ok(9) }).await;
+        assert_eq!(
+            result["result"]["structuredContent"],
+            json!({"tool":name,"bytes":9})
+        );
+        let failed = file_reply(json!(12), direction, async { Err(Failure::Session) }).await;
+        assert_eq!(failed["result"]["isError"], true);
+    }
+}
+
+#[tokio::test]
+async fn mcp_single_file_cancel_drops_job_and_burns_the_permit() {
+    let (tx, rx) = mpsc::channel(8);
+    let (triggered, started) = tokio::sync::oneshot::channel();
+    let (guard, dropped) = tokio::sync::oneshot::channel::<()>();
+    let job = async move {
+        let _guard = guard;
+        triggered.send(()).unwrap();
+        pending().await
+    };
+    let permit = Permit::File(Direction::Download, Box::pin(job));
+    let client = async move {
+        let fire = |id| request(id, "tools/call", json!({"name":"download_file"}));
+        for value in [init(), ready(), fire(2)] {
+            tx.send(Input::Message(value)).await.unwrap();
+        }
+        started.await.unwrap();
+        tx.send(Input::Message(
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
+        ))
+        .await
+        .unwrap();
+        assert!(dropped.await.is_err());
+        tx.send(Input::Message(fire(3))).await.unwrap();
+    };
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (status, ()) = tokio::join!(serve(rx, &mut out, permit), client);
+        status.unwrap()
+    })
+    .await
+    .unwrap();
+    let lines = String::from_utf8(out).unwrap();
+    assert!(!lines.contains("\"id\":2"));
+    assert!(lines.contains("authorization_used"));
 }

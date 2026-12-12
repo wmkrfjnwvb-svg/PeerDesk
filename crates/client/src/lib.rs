@@ -71,6 +71,9 @@ const USAGE: &str = "\
   mcp --allow-screenshot <地址> --pin <设备指纹>
   mcp --allow-screenshot --server <地址> --server-pin <服务器指纹> --device <设备指纹>
                           本地标准输入输出，只授权上面指定的设备截图一次，密码从 PEERDESK_PASSWORD 读取
+  transfer --allow-upload|--allow-download <地址> --pin <设备指纹> --source <绝对路径> --destination <绝对路径> --max-bytes <字节数>
+                          双端 Linux，单文件不覆盖，1..16777216 字节上限。也支持上面的双指纹服务器连接。
+                          密码从 PEERDESK_PASSWORD 读取，返回 JSON。将 transfer 换成 mcp 可仅授权本次文件操作。
   netcheck [--server <地址> [--server-pin <指纹>]]
                           网络体检：NAT 类型、本机到路由器和服务器的延迟、IPv6
                           通过服务器找到被控端：先试直连（打洞），不通再走中继
@@ -333,6 +336,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
         #[cfg(target_os = "linux")]
         "share-window" => return window_share::run(rest, out),
         "connect" => return remote::connect(rest, out),
+        "transfer" => return remote::transfer::run(rest, out),
         "mcp" => return mcp::run(rest, out),
         "bench-transport" => return remote::bench(rest, out),
         "netcheck" => return remote::netcheck(rest, out),
