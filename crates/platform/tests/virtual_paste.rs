@@ -76,7 +76,7 @@ impl SystemClipboard for Board {
         self.version.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    fn write(&self, _: &Clip) -> Result<(), String> {
+    fn write(&self, _: &Clip) -> Result<u64, String> {
         panic!("按需文件不能覆盖原生剪贴板")
     }
     fn materialize(&self, clip: &Clip, dir: &Path) -> Result<Vec<PathBuf>, String> {
