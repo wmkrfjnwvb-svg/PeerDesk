@@ -16,6 +16,8 @@ receiver-fresh = ["receiver-budget"]
 receiver-work = ["receiver-drain", "receiver-fresh"]
 # 后继只在已收到完整组帧确认时计入解码积压。
 receiver-confirmed = ["receiver-drain"]
+# 正在限速时继续核对后到的整帧确认。
+receiver-progress = ["receiver-confirmed", "receiver-fresh"]
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }

@@ -460,3 +460,53 @@ fn packet_submission_does_not_prove_there_is_decoder_work_waiting() {
     assert_eq!(tx.fps(), 50);
     assert!(tx.due(Time(190_000)));
 }
+
+#[cfg(feature = "receiver-progress")]
+#[test]
+fn later_assembly_evidence_keeps_the_same_absolute_release_time() {
+    let mut tx = sender();
+    let ids: [Identity; 16] = std::array::from_fn(|i| {
+        submit(
+            &mut tx,
+            Time(u64::try_from(i).unwrap() * 8_334),
+            1280,
+            i == 0,
+        )
+    });
+    let mut latest = Latest::default();
+    for (index, &id) in ids.iter().take(4).enumerate() {
+        let n = u64::try_from(index).unwrap();
+        report(
+            &mut tx,
+            &mut latest,
+            Time(130_000 + n * 20_000),
+            picture(id, n * 11_666, 20_000),
+        );
+    }
+    assert!(
+        tx.due(Time(190_000)),
+        "没有收到组帧确认不能假定在途帧都要解码"
+    );
+    tx.acknowledge(
+        Time(195_000),
+        &Feedback {
+            floor: ids[15].frame,
+            delivered: 65535,
+            queue_delay_us: 0,
+            loss_permille: 0,
+            recv_bytes_per_s: 0,
+        },
+    );
+    // 新证据晚到，不漏掉已收齐的后继，也不在每份新报告上重新叠加同一批工作。
+    for (index, &id) in ids.iter().enumerate().take(9).skip(4) {
+        let n = u64::try_from(index).unwrap();
+        report(
+            &mut tx,
+            &mut latest,
+            Time(130_000 + n * 20_000),
+            picture(id, n * 11_666, 20_000),
+        );
+        assert!(!tx.due(Time(299_999)), "第 {index} 份回报遗漏已收齐的后继");
+        assert!(tx.due(Time(300_000)), "第 {index} 份回报重复计算同一段等待");
+    }
+}
