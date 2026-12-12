@@ -1,0 +1,165 @@
+import SwiftUI
+
+@main
+struct PeerDeskApp: App {
+    @StateObject private var session = Session()
+    @Environment(\.scenePhase) private var scene
+
+    var body: some Scene {
+        WindowGroup {
+            Group {
+                if let video = session.video {
+                    RemoteScreen(session: session, video: video)
+                        .id(ObjectIdentifier(video))
+                } else {
+                    ConnectScreen(session: session)
+                }
+            }
+            .tint(Color(red: 0.09, green: 0.40, blue: 0.91))
+            .onChange(of: scene) { _, phase in
+                if phase == .background {
+                    session.stop(String(localized: "Session ended in the background."))
+                    session.form.password = ""
+                }
+            }
+        }
+    }
+}
+
+private struct Brand: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            Canvas { context, size in
+                context.scaleBy(x: size.width / 20, y: size.height / 20)
+                for point in [CGPoint(x: 2.4, y: 7), CGPoint(x: 12.6, y: 8)] {
+                    let circle = CGRect(origin: point, size: CGSize(width: 5, height: 5))
+                    context.stroke(Path(ellipseIn: circle), with: .color(.blue), lineWidth: 2.4)
+                }
+                for point in [CGPoint(x: 1.2, y: 9.2), CGPoint(x: 16.4, y: 1.2)] {
+                    let stem = CGRect(origin: point, size: CGSize(width: 2.4, height: 9.6))
+                    context.fill(Path(roundedRect: stem, cornerRadius: 1.2), with: .color(.blue))
+                }
+                let dot = CGRect(x: 8.8, y: 8.8, width: 2.4, height: 2.4)
+                context.fill(Path(ellipseIn: dot), with: .color(.teal))
+            }
+            .frame(width: 28, height: 28)
+            .accessibilityHidden(true)
+            Text(verbatim: "PeerDesk").font(.title2.bold())
+        }
+    }
+}
+
+private struct ConnectScreen: View {
+    @ObservedObject var session: Session
+    @State private var reveal = false
+    @State private var serverOpen = false
+    @FocusState private var field: Field?
+    private enum Field { case password, code, server }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Brand()
+                if !session.notice.isEmpty {
+                    Label(session.notice, systemImage: "info.circle")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                credentials
+                options
+                Text("Leaving PeerDesk ends the session.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: 510)
+            .padding(20)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .scrollDismissesKeyboard(.interactively)
+        .onChange(of: session.form.code) { _, value in
+            reveal = false
+            if value.count == 9 && field == .code { field = .password }
+        }
+        .onChange(of: session.form.endpoint) { _, _ in reveal = false }
+    }
+
+    private var credentials: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Connect to a computer").font(.title3.bold())
+            TextField("Device code", text: $session.form.code)
+                .keyboardType(.numberPad).textContentType(.none)
+                .font(.body.monospacedDigit()).tracking(1.4)
+                .focused($field, equals: .code).fieldStyle(field == .code)
+            HStack {
+                Group {
+                    if reveal {
+                        TextField("Password", text: $session.form.password)
+                    } else {
+                        SecureField("Password", text: $session.form.password)
+                    }
+                }
+                .textContentType(.password)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .focused($field, equals: .password)
+                .submitLabel(.go)
+                .onSubmit { session.start() }
+                Button { reveal.toggle() } label: {
+                    Image(systemName: reveal ? "eye.slash" : "eye")
+                        .frame(width: 44, height: 44)
+                }
+                .foregroundStyle(.secondary)
+                .accessibilityLabel(reveal ? Text("Hide password") : Text("Show password"))
+            }
+            .fieldStyle(field == .password)
+            Text("Use a temporary or security password.").font(.footnote).foregroundStyle(.secondary)
+            Button(action: session.start) {
+                Label("Connect", systemImage: "desktopcomputer").font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 34)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.roundedRectangle(radius: 12))
+            .disabled(!session.form.ready)
+            .accessibilityIdentifier("connect")
+        }
+        .card()
+    }
+
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            DisclosureGroup(isExpanded: $serverOpen) {
+                TextField("Server address", text: $session.form.server)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .keyboardType(.URL).focused($field, equals: .server)
+                    .fieldStyle(field == .server).padding(.top, 12)
+                Text("Leave blank to use the PeerDesk server.").font(.footnote).foregroundStyle(.secondary)
+            } label: {
+                Label {
+                    if session.form.endpoint.isEmpty { Text("PeerDesk server") }
+                    else { Text(verbatim: session.form.endpoint).lineLimit(1).truncationMode(.middle) }
+                } icon: { Image(systemName: "server.rack").foregroundStyle(.tint) }
+                .frame(minHeight: 32)
+            }
+            Divider()
+            DisclosureGroup {
+                Text("Touch instructions").font(.callout).foregroundStyle(.secondary).padding(.top, 10)
+            } label: {
+                Label("Touch gestures", systemImage: "hand.tap").frame(minHeight: 32)
+            }
+        }
+        .card()
+    }
+}
+
+private extension View {
+    func fieldStyle(_ focused: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return self.padding(.horizontal, 14).frame(minHeight: 54)
+            .overlay(shape.stroke(focused ? Color.blue : Color.secondary.opacity(0.45), lineWidth: focused ? 1.6 : 1))
+    }
+
+    func card() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return self.padding(18).background(Color(uiColor: .secondarySystemGroupedBackground), in: shape)
+            .overlay(shape.stroke(.secondary.opacity(0.16)))
+    }
+}
