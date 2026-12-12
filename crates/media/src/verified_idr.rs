@@ -157,7 +157,7 @@ fn checked_pixels(size: (u16, u16)) -> Result<u32, Error> {
 }
 
 impl Reference<'_> {
-    fn verify(&self, payload: &[u8]) -> Result<Verification, Error> {
+    pub(super) fn verify(&self, payload: &[u8]) -> Result<Verification, Error> {
         let source = self.screen();
         let size = (source.width(), source.height());
         let count = checked_pixels(size)?;
