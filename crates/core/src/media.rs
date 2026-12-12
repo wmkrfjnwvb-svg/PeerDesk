@@ -621,6 +621,8 @@ pub struct MediaSender {
     /// 节奏器里全是重复的重传（2026-11 微软轨迹 ms-05729 实测：关键帧早送到了，节奏器里还有 164 KB 重传）。
     resent: BTreeMap<(u32, u16), Option<Time>>,
     rtt_us: u64,
+    #[cfg(feature = "flight-horizon")]
+    recent_queue: Option<(Time, u64)>,
     last_obs: Option<Observation>,
     /// 最近一次测量证实码率估计的时刻（见 [`Self::rate_stale`]）。
     rate_seen: Option<Time>,
@@ -720,6 +722,8 @@ impl MediaSender {
             stage_identities: None,
             resent: BTreeMap::new(),
             rtt_us: 0,
+            #[cfg(feature = "flight-horizon")]
+            recent_queue: None,
             last_obs: None,
             rate_seen: None,
             lossy_feedbacks: 0,
@@ -1311,6 +1315,30 @@ impl MediaSender {
         self.encode_hw = hardware;
     }
 
+    // 只调整仍须计入在途预算的时间，不改窗口字节数、重传时钟或丢失判定。
+    #[cfg(feature = "flight-horizon")]
+    fn observe_flight(&mut self, now: Time, report: &Feedback) {
+        if !self.reports || self.codec != Codec::H264 || report.delivered == 0 {
+            self.recent_queue = None;
+        } else if report.recv_bytes_per_s != 0 {
+            let queue = u64::from(report.queue_delay_us);
+            let horizon = queue
+                .saturating_add(IN_FLIGHT_EXTRA_US)
+                .min(self.cfg.deadline_us);
+            self.recent_queue = (queue > IN_FLIGHT_RECENT_US)
+                .then_some((now.plus(self.rtt_us.saturating_add(horizon)), horizon));
+        }
+    }
+
+    #[cfg(feature = "flight-horizon")]
+    fn recent_flight_us(&self, now: Time) -> u64 {
+        let margin = self
+            .recent_queue
+            .filter(|(expires, _)| self.reports && now < *expires)
+            .map_or(IN_FLIGHT_RECENT_US, |(_, q)| q.max(IN_FLIGHT_RECENT_US));
+        self.rtt_us.saturating_add(margin)
+    }
+
     /// 在途数据有没有超过上限。超过时不要编下一帧：画面的变化先攒着，等在途数据被确认之后
     /// 编最新的那一幅（跳到最新，不排队）。上限约等于码率 ×（往返 + 50 ms），至少两帧的预算。
     ///
@@ -1326,6 +1354,9 @@ impl MediaSender {
         let floor = u64::try_from(self.frame_budget())
             .unwrap_or(u64::MAX)
             .saturating_mul(2);
+        #[cfg(feature = "flight-horizon")]
+        let recent_us = self.recent_flight_us(now);
+        #[cfg(not(feature = "flight-horizon"))]
         let recent_us = self.rtt_us.saturating_add(IN_FLIGHT_RECENT_US);
         let recent: u64 = self
             .unacked
@@ -2204,6 +2235,8 @@ impl MediaSender {
         if ext.train_bytes_per_s > 0 || delivered_bps.saturating_mul(2) >= self.rate.rate_bps() {
             self.rate_seen = Some(now);
         }
+        #[cfg(feature = "flight-horizon")]
+        self.observe_flight(now, feedback);
         self.last_obs = Some(obs);
         let delivered = self.latest_idle_delivery(now, feedback);
         self.acknowledge(now, feedback);
@@ -6673,6 +6706,20 @@ mod flight_window_tests {
         // ms-02683 种子 4。此刻 166 的首包尚未到达，167 已经准备发送。
         assert!(tx.in_flight_full(Time(17_233_161)));
         assert!(!tx.in_flight_full(Time(17_400_000)));
+    }
+
+    #[test]
+    fn no_traffic_does_not_renew_or_clear_a_real_sample() {
+        let mut tx = waiting_for_166();
+        tx.on_feedback(Time(0), &report(u32::MAX, 12000));
+        tx.on_feedback(Time(151_000), &report(0, 0));
+        assert_eq!(tx.recent_flight_us(Time(301_999)), 302_000);
+        assert_eq!(tx.recent_flight_us(Time(302_000)), 152_000);
+        tx.on_feedback(Time(310_000), &report(100_000, 9000));
+        assert_eq!(tx.recent_flight_us(Time(311_000)), 152_000);
+        tx.set_reports(false);
+        tx.on_feedback(Time(315_000), &report(180_000, 9000));
+        assert_eq!(tx.recent_flight_us(Time(316_000)), 152_000);
     }
 
     #[test]
