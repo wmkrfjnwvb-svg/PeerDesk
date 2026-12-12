@@ -7,6 +7,9 @@
 //! - 接收端：重组分片，只把解得了的帧交给解码器（缺了参考帧就等关键帧，不显示花屏），
 //!   生成反馈。
 
+mod first_flight;
+use first_flight::{FirstFlight, Start};
+
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::adaptive::{DelayTracker, DeliveryLog, Feedback, Profile};
@@ -593,6 +596,7 @@ pub struct MediaSender {
     /// 已发出、还没有定论的帧：(帧号, 发出时间, 线上字节数)。
     unacked: VecDeque<(u32, Time, u64)>,
     last_frame: u32,
+    startup: Start,
     last_key: u32,
     stats: SenderStats,
     /// 还没有定论的帧的数据分片，留着重传。
@@ -693,6 +697,7 @@ impl MediaSender {
             refine: false,
             unacked: VecDeque::new(),
             last_frame: 0,
+            startup: Start::Off,
             last_key: 0,
             stats: SenderStats::default(),
             recent: VecDeque::new(),
@@ -1114,10 +1119,25 @@ impl MediaSender {
         self.pending_probe.take().into_iter().collect()
     }
 
+    /// 实验：在首帧之前选择原尺寸，可选按分片的实际到达情况探测。
+    pub fn start_native(&mut self, early_feedback: bool) {
+        if self.last_frame == 0 && self.codec == Codec::H264 {
+            self.scale = ScalePolicy::full();
+            if early_feedback && self.reports {
+                self.startup = Start::Armed;
+            }
+        }
+    }
+
     /// 节奏器的发送速率：网络控制器给的（目标的 1.1 倍）；老的估计器按老规则（`legacy_pacing` 是
     /// `PEERDESK_PACE` 开关，见 [`crate::pacer::rate_for`]）。
     #[must_use]
     pub fn pacing_bps(&self, legacy_pacing: bool) -> u64 {
+        if let Start::Sending(flight) = &self.startup {
+            if self.last_frame == 1 && self.key_pending() {
+                return flight.pace;
+            }
+        }
         self.rate
             .pacing_bps()
             .filter(|_| self.reports)
@@ -1342,6 +1362,9 @@ impl MediaSender {
     }
 
     fn lost(&mut self, frame_id: u32) {
+        if frame_id == 1 {
+            self.startup = Start::Off;
+        }
         if let Some(ring) = &mut self.stage_identities {
             ring.cancel(frame_id);
         }
@@ -1678,6 +1701,16 @@ impl MediaSender {
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
         let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
+        if matches!(self.startup, Start::Armed) {
+            let bytes = wire_total.saturating_add(HEADER_LEN.saturating_mul(out.len()));
+            let flight = FirstFlight::new(
+                u64::try_from(bytes).unwrap_or(u64::MAX),
+                job.link_bps,
+                self.cfg.max_bps,
+            );
+            self.event(format!("首图探测：{bytes} B，起步 {} bps", flight.pace));
+            self.startup = Start::Sending(flight);
+        }
         self.unacked
             .push_back((frame_id, now, u64::try_from(wire_total).unwrap_or(u64::MAX)));
         self.stats.frames = self.stats.frames.saturating_add(1);
@@ -1746,11 +1779,22 @@ impl MediaSender {
         };
         if let Some(report) = report {
             let results = self.history.resolve(&report);
+            if let Start::Sending(flight) = &mut self.startup {
+                let before = flight.pace;
+                flight.report(now, &results);
+                let after = flight.pace;
+                if before != after {
+                    self.event(format!("首图探测：{before} → {after} bps"));
+                }
+            }
             self.rate.on_report(now, &results, self.rtt_us);
             self.drain_notes(now);
             self.take_probe_results(now);
         }
         self.observe(now, &feedback, ext);
+        if matches!(self.startup, Start::Sending(_)) && !self.key_pending() {
+            self.startup = Start::Off;
+        }
         // 容量测量已由估计器处理；先执行真实 ACK/loss，再决定本次触发是否获准探测。
         if let Some(bound) = self.rate.take_frame_bound() {
             self.on_frame_bound(now, bound);
