@@ -254,6 +254,15 @@ impl Session {
 }
 
 fn image(id: &Value, frame: &Screen, region: Option<Rect>) -> Value {
+    image_with(id, frame, region, rgba_to_png)
+}
+
+fn image_with(
+    id: &Value,
+    frame: &Screen,
+    region: Option<Rect>,
+    encode: impl FnOnce(u32, u32, &[u8]) -> Result<Vec<u8>, String>,
+) -> Value {
     let full = (frame.width(), frame.height());
     let rect = region.unwrap_or_else(|| Rect::whole(full));
     let limit = || {
@@ -281,7 +290,7 @@ fn image(id: &Value, frame: &Screen, region: Option<Rect>) -> Value {
             [r, g, b, 255]
         })
         .collect();
-    let Ok(png) = rgba_to_png(u32::from(rect.w), u32::from(rect.h), &rgba) else {
+    let Ok(png) = encode(u32::from(rect.w), u32::from(rect.h), &rgba) else {
         return failure(id, "encoding_failed", "PNG encoding failed.");
     };
     if png.len() > MAX_PNG {
@@ -356,11 +365,12 @@ async fn capture_reply(
 }
 
 async fn file_reply(
+    timeout: Duration,
     id: Value,
     direction: Direction,
     job: impl Future<Output = Result<u32, Failure>>,
 ) -> Value {
-    match tokio::time::timeout(TOOL_TIMEOUT, job).await {
+    match tokio::time::timeout(timeout, job).await {
         Ok(Ok(bytes)) => {
             let data = json!({"tool":file_name(direction),"bytes":bytes});
             result(
@@ -467,7 +477,7 @@ pub(super) async fn serve(
                             active=Some((id.clone(),match task {
                                 Permit::Scroll(job)=>Box::pin(scroll_reply(id,job)),
                                 Permit::Screen(capture)=>Box::pin(capture_reply(TOOL_TIMEOUT,id,rect,capture)),
-                                Permit::File(direction,job)=>Box::pin(file_reply(id,direction,job)),
+                                Permit::File(direction,job)=>Box::pin(file_reply(TOOL_TIMEOUT,id,direction,job)),
                             }));
                         }
                     }

@@ -314,12 +314,15 @@ async fn mcp_single_file_one_fixed_zero_argument_action() {
             reply(&mut s, fire(11))["result"]["structuredContent"]["error"],
             "authorization_used"
         );
-        let result = file_reply(json!(10), direction, async { Ok(9) }).await;
+        let result = file_reply(TOOL_TIMEOUT, json!(10), direction, async { Ok(9) }).await;
         assert_eq!(
             result["result"]["structuredContent"],
             json!({"tool":name,"bytes":9})
         );
-        let failed = file_reply(json!(12), direction, async { Err(Failure::Session) }).await;
+        let failed = file_reply(TOOL_TIMEOUT, json!(12), direction, async {
+            Err(Failure::Session)
+        })
+        .await;
         assert_eq!(failed["result"]["isError"], true);
     }
 }
@@ -409,4 +412,133 @@ async fn mcp_scroll_one_has_no_parameters_or_retries() {
     );
     let err = scroll_reply(json!(10), async { Err(Failure::Session) }).await;
     assert_eq!(err["result"]["isError"], true);
+}
+
+#[test]
+fn mcp_bad_handshakes_and_cancels_cannot_change_the_session() {
+    let mut session = Session::default();
+    for (id, params) in [(2, json!([])), (3, json!({"capabilities":{}}))] {
+        let response = reply(&mut session, request(id, "initialize", params));
+        assert_eq!(response["error"]["code"], -32602);
+        assert_eq!(response["id"], id);
+    }
+    session.handle(ready());
+    assert_eq!(
+        reply(&mut session, call(4, json!({})))["error"]["code"],
+        -32002
+    );
+    assert!(reply(&mut session, init())["result"].is_object());
+    session.handle(ready());
+    assert_eq!(
+        reply(&mut session, request(5, "initialize", json!({})))["error"]["code"],
+        -32600
+    );
+    for id in [json!(null), json!("x".repeat(129)), json!(false)] {
+        let message =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}});
+        assert!(matches!(session.handle(message), Action::Ignore));
+    }
+    assert!(matches!(
+        session.handle(call(6, json!({}))),
+        Action::Run(_, None)
+    ));
+}
+
+#[test]
+fn mcp_reader_rejects_incomplete_records_and_stops_on_disconnect() {
+    let (tx, mut rx) = mpsc::channel(2);
+    read_lines(&b"{}\n{}"[..], tx);
+    assert!(matches!(rx.try_recv(),Ok(Input::Message(value)) if value==json!({})));
+    assert!(matches!(rx.try_recv(), Ok(Input::Malformed)));
+    assert!(rx.is_closed());
+
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    let mut input = &b"{}\n{}\n"[..];
+    read_lines(&mut input, tx);
+    assert_eq!(input, b"{}\n");
+
+    let (tx, mut rx) = mpsc::channel(257);
+    read_lines(io::Cursor::new(b"{}\n".repeat(257)), tx);
+    for _ in 0..256 {
+        assert!(matches!(rx.try_recv(), Ok(Input::Message(_))));
+    }
+    assert!(matches!(rx.try_recv(), Ok(Input::Limit)));
+}
+
+#[tokio::test]
+async fn mcp_malformed_input_aborts_scroll_and_prevents_a_second_attempt() {
+    let (tx, rx) = mpsc::channel(8);
+    let fire = |id| Input::Message(request(id, "tools/call", json!({"name":"scroll_once"})));
+    for event in [
+        Input::Message(init()),
+        Input::Message(ready()),
+        fire(2),
+        Input::Malformed,
+        fire(3),
+    ] {
+        tx.try_send(event).unwrap();
+    }
+    drop(tx);
+    let mut out = Vec::new();
+    let job = async { panic!("损坏输入后不应触发滚动") };
+    serve(rx, &mut out, Permit::Scroll(Box::pin(job)))
+        .await
+        .unwrap();
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&out)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(replies.len(), 4);
+    assert_eq!(replies[1]["id"], 2);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["error"],
+        "invalid_input"
+    );
+    assert_eq!(replies[2]["error"]["code"], -32700);
+    assert_eq!(
+        replies[3]["result"]["structuredContent"]["error"],
+        "authorization_used"
+    );
+}
+
+#[tokio::test]
+async fn mcp_file_timeout_returns_no_byte_count_and_drops_the_job() {
+    let (guard, done) = tokio::sync::oneshot::channel::<()>();
+    let job = async move {
+        let _guard = guard;
+        pending().await
+    };
+    let answer = file_reply(Duration::ZERO, json!(42), Direction::Upload, job).await;
+    assert!(done.await.is_err());
+    assert_eq!(answer["id"], 42);
+    assert_eq!(
+        answer["result"]["structuredContent"],
+        json!({"error":"timeout"})
+    );
+}
+
+#[test]
+fn mcp_failed_encoding_and_oversized_images_never_return_pixels() {
+    let large = Screen::new(3841, 2160, 0);
+    let response = image(&json!(8), &large, None);
+    assert_eq!(
+        response["result"]["structuredContent"]["error"],
+        "image_limit"
+    );
+    let frame = Screen::new(1, 1, 0x123456);
+    for (encoded, expected) in [
+        (Err("private".to_owned()), "encoding_failed"),
+        (Ok(vec![0; MAX_PNG + 1]), "image_limit"),
+    ] {
+        let answer = image_with(&json!(9), &frame, None, |w, h, pixels| {
+            assert_eq!((w, h), (1, 1));
+            assert_eq!(pixels, [0x12, 0x34, 0x56, 255]);
+            encoded
+        });
+        assert_eq!(answer["result"]["structuredContent"]["error"], expected);
+        assert_eq!(answer["result"]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(answer["result"]["content"][0]["type"], "text");
+        assert!(!answer.to_string().contains("private"));
+    }
 }
