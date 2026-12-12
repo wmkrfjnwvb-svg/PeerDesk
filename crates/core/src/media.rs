@@ -5744,6 +5744,68 @@ mod tests {
         assert!(off.take_probes().is_empty());
     }
 
+    #[cfg(feature = "progress-repair")]
+    #[test]
+    fn advancing_tail_is_not_a_hole_but_stalled_progress_does_not_block_repair() {
+        let mut tx = sent_key();
+        // 同一反馈明示已收到前两片，最早请求也是第 2 号。3 至 7 尚无越过缺口的证据。
+        let partial = encode_feedback_v2(
+            &Feedback::default(),
+            &[(1, PROGRESS | 2), (1, 2), (1, 3), (1, 4)],
+            None,
+        );
+        let early = tx.on_feedback_datagram(Time(300_000), &partial).unwrap();
+        assert!(early.is_empty(), "尚在推进时不抢发后续片");
+        assert_eq!(tx.stats().nack_requests, 3);
+        assert_eq!(tx.stats().retransmitted, 0);
+        assert_eq!(tx.stats().resend_capped, 0);
+        let more = encode_feedback_v2(
+            &Feedback::default(),
+            &[(1, PROGRESS | 3), (1, 3), (1, 4)],
+            None,
+        );
+        assert!(tx
+            .on_feedback_datagram(Time(320_000), &more)
+            .unwrap()
+            .is_empty());
+        let retry = tx.on_feedback_datagram(Time(340_000), &more).unwrap();
+        assert_eq!(retry.len(), 2);
+        assert_eq!(retry.first().and_then(|o| o.fragment), Some((1, 3)));
+        assert_eq!(tx.stats().retransmitted, 2);
+    }
+
+    #[cfg(feature = "progress-repair")]
+    fn sent_key() -> MediaSender {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_probe_ids(true);
+        tx.set_reports(true);
+        let key = tx
+            .on_frame(Time(0), &Screen::new(64, 64, 1), true, 10_000)
+            .unwrap();
+        assert!(key.iter().filter(|o| o.flags & FLAG_PARITY == 0).count() > 4);
+        for (seq, out) in key.iter().enumerate() {
+            tx.on_packet_sent(Time(0), u32::try_from(seq).unwrap(), out);
+        }
+        tx
+    }
+
+    #[cfg(feature = "progress-repair")]
+    #[test]
+    fn hole_whole_or_absent_progress_uses_the_existing_repair_budget() {
+        for marks in [
+            vec![(1, PROGRESS | 3), (1, 1), (1, 4)],
+            vec![(1, WHOLE_FRAME)],
+            vec![(1, 2)],
+            vec![(2, PROGRESS | 2), (1, 2)],
+            vec![(1, PROGRESS), (1, 0)],
+        ] {
+            let mut tx = sent_key();
+            let fb = encode_feedback_v2(&Feedback::default(), &marks, None);
+            let out = tx.on_feedback_datagram(Time(300_000), &fb).unwrap();
+            assert!(!out.is_empty(), "不应推迟 {marks:?}");
+        }
+    }
+
     /// “这一帧还活着”和“要重传”是两个信号：接收端报进度，发送端按进度增加刷新这一帧的存活时间，
     /// 进度标记不当成重传请求；对端是老版本时不发进度。
     #[test]
