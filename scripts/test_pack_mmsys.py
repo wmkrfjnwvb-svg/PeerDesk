@@ -46,6 +46,13 @@ class ExportTests(unittest.TestCase):
             self.assertIn(b"CC BY 4.0", z.read("NOTICE.txt"))
             return [json.loads(z.read(name)) for name in z.namelist() if name.endswith(".json")]
 
+    def test_english_scripts_and_help(self):
+        for path in [SCRIPT, SCRIPT.with_name("upload_mmsys.sh")]:
+            self.assertTrue(path.read_bytes().isascii(), path)
+        help_text = subprocess.check_output([sys.executable, "-I", str(SCRIPT), "--help"])
+        self.assertIn(b"sample", help_text)
+        self.assertTrue(help_text.isascii())
+
     def test_preview_and_full(self):
         self.run_script()
         folder = self.root / "mmsys-export"

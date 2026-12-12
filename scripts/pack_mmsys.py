@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""微软 MMSys 2024 emulated 真值打包。Python 3.8+，仅用标准库，无需安装 PeerDesk。
+"""Pack ground truth from the Microsoft MMSys 2024 emulated dataset using Python 3.8+.
 
-把本文件放到 3 个 ZIP 旁边，或 emulated_dataset 的上一级。
+Place this script next to the three ZIP files or one level above emulated_dataset.
   Windows   py -3 pack_mmsys.py
   mac/Linux python3 pack_mmsys.py
-也可以指定路径，例如 python3 pack_mmsys.py /data/emulated_dataset --sample-only
-默认先出小样再写全量。只读原包，不联网、不解压到磁盘、不上传。
+To specify a directory, run python3 pack_mmsys.py /data/emulated_dataset --sample-only
+The script writes a sample first, then the full dataset. It reads the original ZIPs
+without extracting them to disk or connecting to the network. No dependencies required.
 """
 import argparse
 import hashlib
@@ -37,32 +38,32 @@ def locate(folder):
     for base in (folder, folder / "emulated_dataset"):
         if any((base / name).is_file() for name in NAMES):
             return base
-    raise ValueError(f"在 {folder} 及 emulated_dataset 下找不到 {NAMES[0]}，请检查下载目录")
+    raise ValueError(f"Cannot find {NAMES[0]} in {folder} or its emulated_dataset subdirectory")
 
 
 def inspect_archive(path):
     if not path.is_file():
-        raise ValueError(f"缺少 {path}，请确认下载命令已经执行")
+        raise ValueError(f"Missing file {path}. Check that the download completed.")
     try:
         with ZipFile(path) as z:
             calls = [f for f in z.infolist() if f.filename.lower().endswith(".json")
                      and not f.filename.startswith("__MACOSX/")]
     except BadZipFile as e:
-        raise ValueError(f"{path} 不是完整 ZIP，请检查下载是否完成") from e
+        raise ValueError(f"Invalid or incomplete ZIP file {path}. Check the download.") from e
     if not calls:
-        raise ValueError(f"{path.name} 没有 JSON")
-    print(f"{path.name}  {path.stat().st_size / MIB:.1f} MiB  {len(calls)} 个 JSON", flush=True)
+        raise ValueError(f"No JSON files found in {path.name}")
+    print(f"{path.name}  {path.stat().st_size / MIB:.1f} MiB  {len(calls)} JSON files", flush=True)
     return sorted(calls, key=lambda f: f.filename)
 
 
 def clean(values, field):
     if not isinstance(values, list) or not values:
-        raise ValueError(f"{field} 不是非空数组")
+        raise ValueError(f"{field} must be a nonempty array")
     for i, value in enumerate(values):
         if value is None or type(value) is int:
             continue
         if type(value) is not float:
-            raise ValueError(f"{field}[{i}] 不是数值")
+            raise ValueError(f"{field}[{i}] is not a number")
         if not math.isfinite(value):
             values[i] = None
     return values
@@ -71,21 +72,21 @@ def clean(values, field):
 def reduce_record(z, info):
     try:
         if info.file_size > 128 * MIB:
-            raise ValueError("单条 JSON 超过 128 MiB，请先核对格式")
-        raw = z.read(info)  # 完整读取单个成员，zipfile 同时校验 CRC32
+            raise ValueError("JSON file exceeds 128 MiB. Check the input format.")
+        raw = z.read(info)  # Reading the complete member also verifies its CRC32.
         doc = json.loads(raw)
         if not isinstance(doc, dict):
-            raise ValueError("JSON 顶层不是对象")
+            raise ValueError("Expected a JSON object at the top level")
         cap = clean(doc.get("true_capacity"), "true_capacity")
         loss = clean(doc.get("true_loss_rate"), "true_loss_rate")
         if len(cap) != len(loss):
-            raise ValueError(f"容量和丢包长度不同 ({len(cap)}, {len(loss)})")
+            raise ValueError(f"Capacity and loss arrays differ in length ({len(cap)}, {len(loss)})")
         record = dict(archive=Path(z.filename).name, member=info.filename,
                       sha256=hashlib.sha256(raw).hexdigest(),
                       true_capacity=cap, true_loss_rate=loss)
         return json.dumps(record, separators=(",", ":"), allow_nan=False).encode("utf-8")
     except (BadZipFile, ValueError, RuntimeError, OSError, zlib.error) as e:
-        raise ValueError(f"{z.filename} / {info.filename} 读取失败，{e}") from e
+        raise ValueError(f"Could not read {z.filename} / {info.filename} ({e})") from e
 
 
 def records(archives, preview):
@@ -97,12 +98,12 @@ def records(archives, preview):
             for i in indices:
                 if not preview and i % 100 == 0:
                     print(f"{path.name}  {i}/{count}", flush=True)
-                # 原名仅写入元数据。不同目录里的同名通话不会相互覆盖。
+                # Preserve source names in metadata only to avoid filename collisions.
                 yield f"chunk_{n}/{i:07d}.json", reduce_record(z, calls[i])
 
 
 def write_part(path, rows, first):
-    # 写完一条立即释放。用已压缩的大小加下一条的原始大小保守估算边界。
+    # Reserve room for the next record at its uncompressed size.
     temp = path.with_suffix(".zip.partial")
     used, count = 4096, 0
     item = first
@@ -124,15 +125,15 @@ def verify_part(temp, path, count):
     with ZipFile(temp) as z:
         bad = z.testzip()
         if bad:
-            raise ValueError(f"{temp} 校验失败，成员 {bad}")
+            raise ValueError(f"Verification failed for {bad} in {temp}")
     size = temp.stat().st_size
     if size > LIMIT:
-        raise ValueError(f"{temp} 超过分包上限")
+        raise ValueError(f"{temp} exceeds the part size limit")
     sha = hashlib.sha256(temp.read_bytes()).hexdigest()
     temp.rename(path)
     with (path.parent / "SHA256SUMS.txt").open("a", encoding="ascii") as f:
         print(sha, path.name, sep="  ", file=f)
-    print(f"已校验 {path.name}  {count} 条  {size / 1024:.1f} KiB", flush=True)
+    print(f"Verified {path.name}  {count} records  {size / 1024:.1f} KiB", flush=True)
 
 
 def export(out, archives, preview):
@@ -143,7 +144,7 @@ def export(out, archives, preview):
         index += 1
         name = "mmsys-sample.zip" if preview else f"mmsys-part-{index:03d}.zip"
         if preview and index > 1:
-            raise ValueError("小样超过单个分包限制，请检查原始数据格式")
+            raise ValueError("Sample exceeds the part size limit. Check the input format.")
         item, count = write_part(out / name, rows, item)
         total += count
     return total
@@ -152,7 +153,7 @@ def export(out, archives, preview):
 def run():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("folder", type=Path, nargs="?", default=Path(__file__).resolve().parent)
-    ap.add_argument("--sample-only", action="store_true", help="每个 ZIP 最多取 5 条，只生成小样")
+    ap.add_argument("--sample-only", action="store_true", help="Export only a sample of up to 5 records per ZIP")
     args = ap.parse_args()
     folder = args.folder.expanduser().resolve()
     base = locate(folder)
@@ -163,18 +164,18 @@ def run():
         seq += 1
         out = folder / f"mmsys-export-{seq}"
     out.mkdir()
-    print(f"输出目录 {out}", flush=True)
+    print(f"Output directory: {out}", flush=True)
     export(out, archives, True)
-    print("小样可先发送。请保留三个原 ZIP。", flush=True)
+    print("Sample ready to share. Keep all three original ZIP files.", flush=True)
     if args.sample_only:
         return
     total = export(out, archives, False)
-    print(f"全量完成，共 {total} 条。上传 mmsys-part-*.zip 和 SHA256SUMS.txt 即可。")
+    print(f"Export complete. Wrote {total} records. Upload mmsys-part-*.zip and SHA256SUMS.txt.")
 
 
 if __name__ == "__main__":
     try:
         run()
     except (BadZipFile, ValueError, OSError, RuntimeError, zlib.error) as error:
-        print(f"停止，{error}", file=sys.stderr)
+        print(f"Export stopped: {error}", file=sys.stderr)
         sys.exit(1)
