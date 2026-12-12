@@ -266,7 +266,13 @@ impl CodecKind {
     }
 
     /// 造一对编码器和解码器。`tag` 是源画面的内容版本，只有 L0.5 用（假后端每交一帧读一次）。
-    fn make(self, s: &Scenario, tag: &Arc<AtomicU64>, feed: &ChangeFeed) -> Result<Codecs, Error> {
+    fn make(
+        self,
+        s: &Scenario,
+        tag: &Arc<AtomicU64>,
+        feed: &ChangeFeed,
+        startup: Option<Startup>,
+    ) -> Result<Codecs, Error> {
         let (fps, max_bps, policy) = (s.fps, s.max_bps, &s.policy);
         let (byte_model, byte_noise) = (s.byte_model, s.byte_noise);
         Ok(match self {
@@ -314,6 +320,7 @@ impl CodecKind {
                 Box::new(
                     H264Encoder::with_max_bps(fps, max_bps)
                         .with_policy(policy)
+                        .with_startup_qp(startup.map(|a| a.qp))
                         .with_hardware(software_only),
                 ),
                 Box::new(H264Decoder::new()?),
@@ -1963,8 +1970,38 @@ impl Journal {
     }
 }
 
+/// 仅用于真实软件 H.264 的独立对照，不进入世界文件、产品默认值或基线指纹。
+#[derive(Debug, Clone, Copy)]
+pub struct Startup {
+    /// 原尺寸首帧的指定 QP。
+    pub qp: u8,
+    /// 首图在传输过程中根据分片到达报告改变节奏。
+    pub early_feedback: bool,
+}
+
+/// 只改首图策略，复用完整的网络、收发、解码与显示量尺。
+pub fn run_startup(s: &Scenario, startup: Startup) -> Result<Outcome, Error> {
+    if s.codec != CodecKind::H264
+        || !(peerdesk_media::qp::MIN_QP..=peerdesk_media::qp::MAX_QP).contains(&startup.qp)
+    {
+        return Err(Error::InvalidArgument("首图实验需要真实 H.264 和有效 QP"));
+    }
+    let spec = session::Spec {
+        s,
+        start: Time::ZERO,
+        reverse: false,
+        extra: 0,
+        startup: Some(startup),
+    };
+    let mut done = session::with_network(&s.network, s.seed, &[spec], false)?;
+    done.pop()
+        .map(|one| one.outcome)
+        .ok_or(Error::InvalidArgument("会话没有结果"))
+}
+
 fn run_inner(s: &Scenario, record: bool) -> Result<(Outcome, Option<Vec<u8>>), Error> {
     let spec = session::Spec {
+        startup: None,
         s,
         start: Time::ZERO,
         reverse: false,
