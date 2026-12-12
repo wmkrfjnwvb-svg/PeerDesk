@@ -13,6 +13,7 @@ mod device_menu;
 mod device_tests;
 mod recent_cards;
 mod removal;
+mod sending;
 
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
@@ -3124,90 +3125,41 @@ impl App {
         ui.add_space(space::S12);
     }
 
+    /// 只在下次被控时读取。无人值守代理有独立的身份和配置目录。
     fn picture_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
+        let mut picture = self.host_picture;
+        let mut rate = self.frame_rate;
         panel(ui, p, |ui| {
             if self.service.as_ref().is_some_and(|st| st.running) {
-                section_title(ui, s.host_quality, |_| {});
+                section_title(ui, s.host_mode, |_| {});
                 let _ = muted(ui, p, s.host_quality_service);
                 return;
             }
-            let mut chosen = self.host_picture;
-            section_title(ui, s.host_quality, |ui| {
-                egui::ComboBox::from_id_salt("host-quality")
-                    .selected_text(HostPicture::label(chosen.quality, s))
-                    .show_ui(ui, |ui| {
-                        for (quality, _) in HostPicture::QUALITIES {
-                            ui.selectable_value(
-                                &mut chosen.quality,
-                                quality,
-                                HostPicture::label(quality, s),
-                            );
-                        }
-                    });
-            });
-            let _ = muted(ui, p, s.host_quality_hint);
-            ui.add_space(space::S12);
-            section_title(ui, s.host_mode, |ui| {
-                egui::ComboBox::from_id_salt("host-usage")
-                    .selected_text(HostPicture::mode_label(chosen.mode, s))
-                    .show_ui(ui, |ui| {
-                        for (mode, _) in HostPicture::MODES {
-                            ui.selectable_value(
-                                &mut chosen.mode,
-                                mode,
-                                HostPicture::mode_label(mode, s),
-                            );
-                        }
-                    });
-            });
-            let _ = muted(ui, p, s.host_mode_hint);
-            if chosen != self.host_picture {
-                if let Err(e) = chosen.save(&self.data_dir) {
-                    self.status = Status::error(e.to_string());
-                    return;
-                }
-                if let Some(host) = &self.host {
-                    host.set_picture(chosen);
-                }
-                self.host_picture = chosen;
-                self.status = Status::info(s.saved);
-            }
+            sending::controls(ui, p, s, &mut picture, &mut rate);
         });
-    }
-
-    /// 桌面程序当被控端时使用。无人值守服务有单独的身份和配置目录。
-    fn frame_rate_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
-        panel(ui, p, |ui| {
-            if self.service.as_ref().is_some_and(|st| st.running) {
-                section_title(ui, s.host_frame_rate, |_| {});
-                let _ = muted(ui, p, s.host_frame_rate_service);
+        if picture != self.host_picture {
+            if let Err(e) = picture.save(&self.data_dir) {
+                self.status = Status::error(e.to_string());
                 return;
             }
-            let mut chosen = self.frame_rate;
-            section_title(ui, s.host_frame_rate, |ui| {
-                egui::ComboBox::from_id_salt("host-frame-rate")
-                    .selected_text(chosen.label(s))
-                    .show_ui(ui, |ui| {
-                        for rate in HostFrameRate::ALL {
-                            ui.selectable_value(&mut chosen, rate, rate.label(s));
-                        }
-                    });
-            });
-            let _ = muted(ui, p, s.host_frame_rate_hint);
-            if chosen != self.frame_rate {
-                if let Err(e) = chosen.save(&self.data_dir) {
-                    self.status = Status::error(e.to_string());
-                    return;
-                }
-                if let Some(host) = &self.host {
-                    host.set_frame_rate(chosen);
-                }
-                self.frame_rate = chosen;
-                self.status = Status::info(s.saved);
+            if let Some(host) = &self.host {
+                host.set_picture(picture);
             }
-        });
+            self.host_picture = picture;
+            self.status = Status::info(s.saved);
+        }
+        if rate != self.frame_rate {
+            if let Err(e) = rate.save(&self.data_dir) {
+                self.status = Status::error(e.to_string());
+                return;
+            }
+            if let Some(host) = &self.host {
+                host.set_frame_rate(rate);
+            }
+            self.frame_rate = rate;
+            self.status = Status::info(s.saved);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -3241,8 +3193,6 @@ impl App {
         let s = self.s;
         self.refresh_permissions(ui.ctx());
         self.access_settings(ui, p);
-        ui.add_space(space::S12);
-        self.frame_rate_settings(ui, p);
         ui.add_space(space::S12);
         self.picture_settings(ui, p);
         ui.add_space(space::S12);
