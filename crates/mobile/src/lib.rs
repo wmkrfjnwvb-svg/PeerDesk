@@ -54,6 +54,8 @@ pub type SinkFactory = Arc<dyn Fn() -> Box<dyn ScreenSink> + Send + Sync>;
 pub enum Event {
     /// 连上了，开始握手。`route` 是直连还是中继，`detail` 是路径的说明（种类和往返时间）。
     Connected {
+        /// 本次访问中递增的连接序号。
+        generation: i64,
         /// 直连还是中继。
         route: String,
         /// 路径说明。
@@ -73,6 +75,18 @@ pub enum Event {
         fps: bool,
         picture: bool,
         resolution: bool,
+    },
+    /// 当前认证连接提供的显示器列表。界面仅得到序号和几何位置。
+    Monitors {
+        generation: i64,
+        active: u8,
+        screens: Vec<peerdesk_net::monitors::Monitor>,
+    },
+    /// 首幅图交给本轮显示器，独立于接收统计。
+    Presented {
+        generation: i64,
+        width: u16,
+        height: u16,
     },
     /// 每秒一次的链路质量。
     Quality(LinkQuality),
@@ -119,11 +133,14 @@ impl Event {
     #[must_use]
     pub fn to_json(&self) -> String {
         match self {
-            Self::Connected { route, detail } => format!(
-                "{{\"type\":\"connected\",\"route\":{},\"detail\":{}}}",
-                json_string(route),
-                json_string(detail)
-            ),
+            Self::Connected{generation,route,detail}=>format!(
+                r#"{{"type":"connected","generation":{generation},"route":{},"detail":{}}}"#,
+                json_string(route),json_string(detail)),
+            Self::Monitors{generation,active,screens}=>format!(
+                r#"{{"type":"monitors","generation":{generation},"active":{active},"screens":[{}]}}"#,
+                display::screens::json(screens)),
+            Self::Presented{generation,width,height}=>format!(
+                r#"{{"type":"presented","generation":{generation},"width":{width},"height":{height}}}"#),
             Self::Peer { os, name } => format!(
                 "{{\"type\":\"peer\",\"os\":{},\"name\":{}}}",
                 json_string(os),
@@ -184,6 +201,7 @@ impl Event {
     pub fn from_view(event: viewer::ViewEvent) -> Option<Self> {
         Some(match event {
             viewer::ViewEvent::Connected { route, detail, .. } => Self::Connected {
+                generation: 1,
                 route: format!("{route:?}"),
                 detail,
             },
@@ -295,6 +313,7 @@ fn caps() -> Caps {
     Caps::H264
         .with(Caps::FEC_RS)
         .with(Caps::HOST_STATS)
+        .with(Caps::MONITORS)
         .with(Caps::VIEW_SIZE)
         .with(Caps::VIEW_FPS)
         .with(Caps::VIEW_LIMIT)
@@ -309,7 +328,10 @@ impl ViewEnv for MobileEnv {
         if matches!(event, viewer::ViewEvent::Peer(..)) {
             self.display.established();
         }
-        if let Some(event) = Event::from_view(event) {
+        if let Some(mut event) = Event::from_view(event) {
+            if let Event::Connected { generation, .. } = &mut event {
+                *generation = self.display.begin();
+            }
             let _ = self.events.send(event);
         }
     }
@@ -368,7 +390,6 @@ impl ViewEnv for MobileEnv {
 pub struct Session {
     /// 放在锁里：界面可能从不同的线程调句柄（取事件在后台线程、触控在界面线程）。
     events: Mutex<mpsc::Receiver<Event>>,
-    input: tokio::sync::mpsc::Sender<InputEvent>,
     stop: watch::Sender<bool>,
     display: Arc<display::Display>,
 }
@@ -419,11 +440,27 @@ impl Session {
         sink: SinkFactory,
         decoder: Option<DecoderFactory>,
     ) -> Self {
+        Self::start_on(
+            data_dir,
+            resolve,
+            password,
+            sink,
+            decoder,
+            Arc::new(display::Display::new()),
+        )
+    }
+
+    fn start_on(
+        data_dir: PathBuf,
+        resolve: impl FnOnce() -> Result<ViewTarget, String> + Send + 'static,
+        password: &str,
+        sink: SinkFactory,
+        decoder: Option<DecoderFactory>,
+        display: Arc<display::Display>,
+    ) -> Self {
         init_logging(&data_dir);
         let (tx, events) = mpsc::channel();
-        let (input, input_rx) = tokio::sync::mpsc::channel(INPUT_QUEUE);
         let (stop, stop_rx) = watch::channel(false);
-        let display = Arc::new(display::Display::new());
         let auth = if password.is_empty() {
             Auth::Open
         } else {
@@ -442,7 +479,7 @@ impl Session {
                 let event = match resolve() {
                     Ok(target) => {
                         peerdesk_net::note!(info, "手机端会话开始：{}", describe_target(&target));
-                        ended(run(target, auth, env, input_rx, stop_rx))
+                        ended(run(target, auth, env, stop_rx))
                     }
                     Err(text) => Event::failed(text),
                 };
@@ -461,7 +498,6 @@ impl Session {
         }
         Self {
             events: Mutex::new(events),
-            input,
             stop,
             display,
         }
@@ -473,12 +509,10 @@ impl Session {
     pub fn failed(text: String) -> Self {
         let (tx, events) = mpsc::channel();
         let _ = tx.send(Event::failed(text));
-        let (input, _) = tokio::sync::mpsc::channel(1);
         let (stop, _) = watch::channel(false);
         let display = Arc::new(display::Display::new());
         Self {
             events: Mutex::new(events),
-            input,
             stop,
             display,
         }
@@ -496,13 +530,19 @@ impl Session {
 
     /// 发一个输入事件。队列满或会话已结束时返回 `false`（事件丢弃）。
     pub fn send(&self, event: InputEvent) -> bool {
-        !*self.stop.borrow() && self.display.send(&self.input, event)
+        !*self.stop.borrow() && self.display.send(event)
+    }
+
+    /// 请求重连到本轮清单内的另一屏。只有新握手确认身份并实际出图后切换才完成。
+    #[must_use]
+    pub fn select_monitor(&self, generation: i64, index: i32) -> bool {
+        !*self.stop.borrow() && self.display.select(generation, index)
     }
 
     /// 本机暂停输入，不影响显示设置。必须成功排入释放事件才切换。
     #[must_use]
     pub fn set_view_only(&self, enabled: bool) -> bool {
-        !*self.stop.borrow() && self.display.watch_only(&self.input, enabled)
+        !*self.stop.borrow() && self.display.watch_only(enabled)
     }
 
     /// 显示画面的区域变了（像素）：被控端按这个大小编码，手机屏幕小就不用传大画面。0×0 表示不限。
@@ -595,7 +635,6 @@ fn run(
     target: ViewTarget,
     auth: Auth,
     env: MobileEnv,
-    input: tokio::sync::mpsc::Receiver<InputEvent>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<Summary, NetError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -609,20 +648,26 @@ fn run(
         let bind = viewer::bind_for(&target);
         // 系统不支持 IPv6 时退回 IPv4
         let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let node = Arc::new(Node::bind_first(&[bind, v4], &identity, &policy)?);
+        let display=Arc::clone(&env.display);
+        let mut restart=display.restart();
         let env: Arc<dyn ViewEnv> = Arc::new(env);
-        let started = Instant::now();
-        let result = tokio::select! {
-            () = stopped(&mut stop) => Ok(Summary {
-                cancelled: true,
-                elapsed: started.elapsed(),
-                ..Summary::default()
-            }),
-            r = viewer::drive(&node, &identity, &policy, target, auth, env, input) => r,
-        };
-        node.close();
-        let _ = tokio::time::timeout(Duration::from_millis(500), node.wait_idle()).await;
-        result
+        let started=Instant::now();
+        loop{
+            // 每次主动切屏用新的连接和输入队列。旧队列尚未转发的输入只能到旧连接。
+            let node=Arc::new(Node::bind_first(&[bind,v4],&identity,&policy)?);
+            let input=display.open_input();
+            let result=tokio::select!{
+                biased;
+                ()=stopped(&mut stop)=>Some(Ok(Summary{
+                    cancelled:true,elapsed:started.elapsed(),..Summary::default()
+                })),
+                _=restart.changed()=>None,
+                r=viewer::drive(&node,&identity,&policy,target.clone(),auth.clone(),Arc::clone(&env),input)=>Some(r),
+            };
+            node.close();
+            let _=tokio::time::timeout(Duration::from_millis(500),node.wait_idle()).await;
+            if let Some(result)=result{return result;}
+        }
     })
 }
 

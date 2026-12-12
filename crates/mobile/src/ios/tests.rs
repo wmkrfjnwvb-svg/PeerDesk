@@ -13,6 +13,7 @@ extern "C" fn show(context: usize, packet: *const Packet) -> bool {
         && content == [0, 0, 0, 2, 0x65, 0x88]
         && packet.sps_len == 2
         && packet.pps_len == 2
+        && packet.generation == 7
     {
         FRAMES.fetch_add(1, Ordering::Relaxed);
         true
@@ -33,7 +34,7 @@ fn decoder_waits_for_a_keyframe_and_owns_the_renderer_until_the_last_user_leaves
         show,
         release,
     });
-    let mut decoder = AppleDecoder::new(Arc::clone(&output));
+    let mut decoder = AppleDecoder::new(Arc::clone(&output), 7);
     drop(output);
     assert_eq!(RELEASED.load(Ordering::Relaxed), 0);
     let mut header = FrameHeader {
@@ -101,6 +102,8 @@ fn missing_password_cannot_open_an_unauthenticated_session() {
         // 启动失败后 Swift 的视窗更新、触摸和输入都应被忽略。
         assert!(!pd_display(h, 1, 60));
         assert!(!pd_view_only(h, true));
+        assert!(!pd_select_monitor(h, 1, 0));
+        assert!(!pd_select_monitor(ptr::null_mut(), 1, 0));
         pd_view(h, 0., 0., 1., 1., 1, 1);
         assert!(pd_touch(h, 1, ptr::null(), 0, 5).is_null());
         assert!(!pd_text(h, dir.as_ptr()));
@@ -132,6 +135,8 @@ fn polling_and_input_are_safe_after_failure() {
         assert!(pd_poll(h).is_null());
         assert!(!pd_display(h, 1, 60));
         assert!(!pd_view_only(h, true));
+        assert!(!pd_select_monitor(h, 1, 0));
+        assert!(!pd_select_monitor(ptr::null_mut(), 1, 0));
         pd_view(h, 0., 0., 640., 360., 1280, 720);
         assert!(!pd_text(h, text.as_ptr()));
         assert!(!pd_key(h, 0x2a, false));

@@ -79,16 +79,23 @@ unsafe extern "C" fn pd_start(
     if dir.is_empty() || password.is_empty() || peerdesk_core::signal::parse_code(&code).is_none() {
         return ptr::null_mut();
     }
+    let display = Arc::new(crate::display::Display::new());
+    let connection = Arc::clone(&display);
+    // 创建解码器时固定连接号，不能在回调时查询，旧解码线程可能仍在退场。
     let decoder = DecoderFactory(Arc::new(move || {
-        Ok(Box::new(AppleDecoder::new(Arc::clone(&output))))
+        Ok(Box::new(AppleDecoder::new(
+            Arc::clone(&output),
+            connection.generation(),
+        )))
     }));
     let sink: SinkFactory = Arc::new(|| Box::new(Direct));
-    let session = Session::start_with(
+    let session = Session::start_on(
         PathBuf::from(dir),
         move || device_target(&server, &code),
         &password,
         sink,
         Some(decoder),
+        display,
     );
     let view = View {
         left: 0.,
@@ -121,6 +128,19 @@ unsafe extern "C" fn pd_free_string(s: *mut c_char) {
         // SAFETY: Only pointers returned by response() are passed back, once per allocation.
         drop(unsafe { CString::from_raw(s) });
     }
+}
+
+#[no_mangle]
+unsafe extern "C" fn pd_select_monitor(h: *mut Handle, generation: i64, index: i32) -> bool {
+    // SAFETY: The UI thread exclusively owns the live handle for this call.
+    let Some(h) = (unsafe { h.as_mut() }) else {
+        return false;
+    };
+    if !h.session.select_monitor(generation, index) {
+        return false;
+    }
+    let _ = h.gestures.get_mut().reset();
+    true
 }
 
 #[no_mangle]

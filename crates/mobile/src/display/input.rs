@@ -24,6 +24,10 @@ impl Input {
         self.ready = true;
     }
 
+    pub(super) fn authenticated(&self) -> bool {
+        self.ready && self.restricted.is_some()
+    }
+
     pub(super) fn watching(&self) -> bool {
         self.local || self.restricted == Some(true)
     }

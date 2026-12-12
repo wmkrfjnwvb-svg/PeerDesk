@@ -285,6 +285,24 @@ pub extern "system" fn Java_ai_peerdesk_app_Native_setView<'local>(
     }
 }
 
+/// 只有与最新列表匹配且确认重连时才丢弃手势。
+#[no_mangle]
+pub extern "system" fn Java_ai_peerdesk_app_Native_selectMonitor<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    h: jlong,
+    generation: jlong,
+    index: jint,
+) -> jboolean {
+    let Some(h) = handle(h) else { return 0 };
+    let mut gestures = h.gestures.lock().unwrap_or_else(PoisonError::into_inner);
+    if !h.session.select_monitor(generation, index) {
+        return 0;
+    }
+    let _ = gestures.reset();
+    JNI_TRUE
+}
+
 /// 与触控状态在同一临界区切换，禁止沿用上一轮长按和拖拽。
 #[no_mangle]
 pub extern "system" fn Java_ai_peerdesk_app_Native_viewOnly<'local>(

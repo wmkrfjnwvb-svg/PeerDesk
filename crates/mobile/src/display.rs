@@ -9,6 +9,9 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
 mod input;
+pub(crate) mod screens;
+use crate::InputEvent;
+use tokio::sync::mpsc as queue;
 #[cfg(test)]
 mod tests;
 
@@ -23,7 +26,9 @@ struct Support {
 
 #[derive(Debug, Default)]
 struct State {
-    connection: u64,
+    connection: i64,
+    screens: screens::Screens,
+    controls: Option<queue::Sender<InputEvent>>,
     input: input::Input,
     support: Support,
     viewport: Size,
@@ -43,6 +48,7 @@ impl State {
 #[derive(Debug)]
 pub(super) struct Display {
     state: Mutex<State>,
+    restart: watch::Sender<()>,
     size: watch::Sender<Size>,
     fps: watch::Sender<ViewFps>,
     picture: watch::Sender<ViewPicture>,
@@ -60,6 +66,7 @@ impl Display {
     pub(super) fn new() -> Self {
         Self {
             state: Mutex::default(),
+            restart: watch::channel(()).0,
             size: watch::channel((0, 0)).0,
             fps: watch::channel(ViewFps::Adaptive).0,
             picture: watch::channel(ViewPicture::default()).0,
@@ -74,20 +81,71 @@ impl Display {
         self.state().input.established();
     }
 
-    pub(super) fn send(
-        &self,
-        tx: &tokio::sync::mpsc::Sender<crate::InputEvent>,
-        event: crate::InputEvent,
-    ) -> bool {
-        self.state().input.send(tx, event)
+    pub(super) fn begin(&self) -> i64 {
+        let mut state = self.state();
+        state.connection = state.connection.saturating_add(1);
+        state.support = Support::default();
+        state.input.disconnect();
+        state.screens.clear();
+        update(&self.size, state.requested());
+        state.connection
     }
 
-    pub(super) fn watch_only(
-        &self,
-        tx: &tokio::sync::mpsc::Sender<crate::InputEvent>,
-        enabled: bool,
-    ) -> bool {
-        self.state().input.set(tx, enabled)
+    #[cfg(any(test, target_os = "ios"))]
+    pub(super) fn generation(&self) -> i64 {
+        self.state().connection
+    }
+
+    pub(super) fn restart(&self) -> watch::Receiver<()> {
+        self.restart.subscribe()
+    }
+
+    pub(super) fn select(&self, generation: i64, index: i32) -> bool {
+        let mut state = self.state();
+        if state.connection != generation || !state.input.authenticated() {
+            return false;
+        }
+        let Some(target) = state.screens.requested(index) else {
+            return false;
+        };
+        if !state.input.watching() {
+            let Some(tx) = state.controls.as_ref() else {
+                return false;
+            };
+            if tx.try_send(InputEvent::ReleaseAll).is_err() {
+                return false;
+            }
+        }
+        if self.restart.send(()).is_err() {
+            return false;
+        }
+        state.screens.reserve(target);
+        state.input.disconnect();
+        state.controls = None;
+        state.support = Support::default();
+        true
+    }
+
+    pub(super) fn open_input(&self) -> queue::Receiver<InputEvent> {
+        let (tx, rx) = queue::channel(crate::INPUT_QUEUE);
+        self.state().controls = Some(tx);
+        rx
+    }
+
+    pub(super) fn send(&self, event: InputEvent) -> bool {
+        let state = self.state();
+        state
+            .controls
+            .as_ref()
+            .is_some_and(|tx| state.input.send(tx, event))
+    }
+
+    pub(super) fn watch_only(&self, enabled: bool) -> bool {
+        let mut state = self.state();
+        let State {
+            input, controls, ..
+        } = &mut *state;
+        controls.as_ref().is_some_and(|tx| input.set(tx, enabled))
     }
 
     pub(super) fn watching(&self) -> bool {
@@ -103,14 +161,10 @@ impl Display {
         sink: Box<dyn ScreenSink>,
         events: mpsc::Sender<Event>,
     ) -> impl ScreenSink {
-        let mut state = self.state();
-        state.connection = state.connection.wrapping_add(1);
-        state.support = Support::default();
-        state.input.disconnect();
-        update(&self.size, state.requested());
         Connection {
             display: Arc::clone(self),
-            id: state.connection,
+            id: self.state().connection,
+            first: true,
             sink,
             events,
         }
@@ -168,7 +222,8 @@ impl Display {
 
 struct Connection {
     display: Arc<Display>,
-    id: u64,
+    id: i64,
+    first: bool,
     sink: Box<dyn ScreenSink>,
     events: mpsc::Sender<Event>,
 }
@@ -224,11 +279,33 @@ impl ScreenSink for Connection {
     }
 
     fn select_monitor(&mut self, list: &[Monitor]) -> Result<u8, NetError> {
-        self.sink.select_monitor(list)
+        let initial = self.sink.select_monitor(list)?;
+        let mut state = self.display.state();
+        if state.connection != self.id {
+            return Err(NetError::Connect("选屏已过期".into()));
+        }
+        let active = state.screens.accept(list, initial)?;
+        if list.len() >= 2 {
+            let _ = self.events.send(Event::Monitors {
+                generation: self.id,
+                active,
+                screens: list.to_vec(),
+            });
+        }
+        Ok(active)
     }
 
     fn present(&mut self, picture: &Picture) {
         self.sink.present(picture);
+        if self.first {
+            self.first = false;
+            let (width, height) = picture.size();
+            let _ = self.events.send(Event::Presented {
+                generation: self.id,
+                width,
+                height,
+            });
+        }
     }
 }
 
@@ -238,6 +315,7 @@ impl Drop for Connection {
         if state.connection == self.id {
             state.support = Support::default();
             state.input.disconnect();
+            state.screens.clear();
             update(&self.display.size, state.requested());
         }
     }
