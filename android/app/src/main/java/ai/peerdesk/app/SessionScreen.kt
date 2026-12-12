@@ -9,6 +9,7 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewConfiguration
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.ui.text.style.TextOverflow
@@ -151,7 +153,8 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
     // 返回键：第一次显示工具条并提示，2 秒内再按一次才断开（边缘滑动手势操作时容易误触）
     val backHint = stringResource(R.string.back_again_to_disconnect)
     BackHandler {
-        if (vm.onBackPressed() == BackAction.ShowHint) Toast.makeText(ctx, backHint, Toast.LENGTH_SHORT).show()
+        if (!ui.connected) vm.disconnect()
+        else if (vm.onBackPressed() == BackAction.ShowHint) Toast.makeText(ctx, backHint, Toast.LENGTH_SHORT).show()
     }
 
     // 有手指按着时每 50 ms 调一次 tick，手势识别靠它判断长按
@@ -169,7 +172,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                 .fillMaxSize()
                 .clipToBounds()
                 .onSizeChanged { vm.onContainerSize(it.width.toFloat(), it.height.toFloat()) },
-        ) {
+        ) desktop@{
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { c ->
@@ -186,6 +189,8 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                     it.place(ui.shownRect, bw, bh)
                 },
             )
+            // 保留 Surface 接收首帧，认证通过前不创建输入层。
+            if (!ui.connected) return@desktop
             // 触摸层盖在整个会话页上
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
@@ -218,12 +223,9 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
             if (ui.ripples.isNotEmpty()) RippleLayer(ui.ripples, onIdle = vm::pruneRipples)
         }
 
-        if (!ui.connected && ui.quality == null) {
-            Text(
-                stringResource(R.string.session_connecting),
-                color = Color.White,
-                modifier = Modifier.align(Alignment.Center),
-            )
+        if (!ui.connected) {
+            ConnectionProgress(ui, vm::disconnect)
+            return@Box
         }
 
         Toolbar(ui, vm, imeVisible, onBottom = { toolbarBottom = it }, onKeyboard = {
@@ -257,6 +259,39 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                 ui, vm,
                 Modifier.align(Alignment.BottomCenter).imePadding().onSizeChanged { barH = it.height },
             )
+        }
+    }
+}
+
+@Composable
+private fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
+    val message = when {
+        ui.reconnecting != null -> stringResource(R.string.session_retrying, ui.reconnecting.attempt)
+        ui.route != Route.Unknown -> stringResource(R.string.session_verifying)
+        else -> stringResource(R.string.session_connecting)
+    }
+    Box(
+        Modifier.fillMaxSize().background(Color(0xFF101C30)).windowInsetsPadding(WindowInsets.displayCutout),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Image(painterResource(R.drawable.ic_remote_pair), contentDescription = null)
+            if (ui.code.isNotEmpty()) {
+                Text(formatCode(ui.code), style = MaterialTheme.typography.headlineSmall, color = Color.White)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                CircularProgressIndicator(Modifier.size(16.dp), color = Color(0xFF85BCFF), strokeWidth = 2.dp)
+                Text(message, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFD4E1F3))
+            }
+            TextButton(
+                onClick = cancel,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.textButtonColors(containerColor = Color(0xFF263852), contentColor = Color.White),
+                contentPadding = PaddingValues(horizontal = 26.dp, vertical = 10.dp),
+            ) { Text(stringResource(R.string.session_cancel)) }
         }
     }
 }

@@ -44,7 +44,6 @@ data class UiState(
     val advancedOpen: Boolean = false,
 
     // 会话
-    val connected: Boolean = false,
     val route: Route = Route.Unknown,
     val peer: CoreEvent.Peer? = null,
     val quality: CoreEvent.Quality? = null,
@@ -79,6 +78,17 @@ data class UiState(
     val containerH: Float = 0f,
     val view: ViewState = ViewState(),
 ) {
+    // QUIC 握手仅表示链路已通。收到 Peer 后才能开始操作桌面。
+    val connected: Boolean get() = peer != null
+    internal fun routeReady(path: Route) = copy(route = path)
+
+    internal fun acceptPeer(verified: CoreEvent.Peer) = copy(
+        peer = verified, reconnecting = null, recent = RecentDevices.record(recent, this, verified),
+    )
+
+    internal fun failure(reason: Reason, text: String): EndNotice =
+        if (connected) EndNotice.Ended(reason, text) else EndNotice.ConnectFailed(reason, text)
+
     /** 画面平移时要避开的边距：工具条（显示时）和刘海。键盘由 imeShift 处理，不在这里。 */
     val insets: Edges get() = safeInsets(toolbarVisible, toolbarBottom, cutout)
     val peerOs: PeerOs get() = peer?.os ?: PeerOs.Unknown
@@ -169,14 +179,16 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     // Rust 在握手验证后才发 Peer。失败的尝试不能覆盖上一次可用的设备和凭据。
     private fun authenticated(peer: CoreEvent.Peer) {
+        val established = _ui.value.connected
+        _ui.update { it.acceptPeer(peer) }
+        // 中继升级到直连、断线重连时也会再次收到 Peer。
+        if (established) return
         val state = _ui.value
-        val recent = RecentDevices.record(state.recent, state, peer)
         val sealed = state.password.takeIf { state.rememberPassword && it.isNotEmpty() }?.let(SecretStore::encrypt)
         prefs.edit().putString(KEY_SERVER, state.server.trim()).putString(KEY_CODE, state.code)
-            .putString(KEY_RECENT, RecentDevices.encode(recent))
+            .putString(KEY_RECENT, RecentDevices.encode(state.recent))
             .apply { if (sealed == null) remove(KEY_PASSWORD) else putString(KEY_PASSWORD, sealed) }
             .apply()
-        _ui.update { it.copy(peer = peer, recent = recent) }
     }
 
     fun setPassword(v: String) = _ui.update { it.copy(password = v) }
@@ -188,7 +200,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         if (s.phase != Phase.Connect || !canStartConnection(s.code, s.password)) return
         _ui.update {
             it.copy(
-                phase = Phase.Session, notice = null, connected = false, route = Route.Unknown,
+                phase = Phase.Session, notice = null, route = Route.Unknown,
                 peer = null, quality = null, reconnecting = null, coreNotice = null,
                 buttonsDown = emptySet(), view = ViewState(), locked = emptySet(),
             )
@@ -242,14 +254,13 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         val notice: EndNotice? = when {
             backgroundEnd -> EndNotice.Background
             userDisconnect -> null
-            end == null -> EndNotice.Ended(Reason.Other, "")
+            end == null -> _ui.value.failure(Reason.Other, "")
             end.text.isBlank() && end.ok -> null
-            _ui.value.connected -> EndNotice.Ended(end.reason, end.text)
-            else -> EndNotice.ConnectFailed(end.reason, end.text)
+            else -> _ui.value.failure(end.reason, end.text)
         }
         _ui.update {
             it.copy(
-                phase = Phase.Connect, notice = notice, connected = false, quality = null,
+                phase = Phase.Connect, notice = notice, quality = null,
                 password = if (it.rememberPassword || (it.peer == null && !backgroundEnd)) it.password else "",
                 peer = null, reconnecting = null, coreNotice = null,
             )
@@ -259,7 +270,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     private fun handleEvent(ev: CoreEvent) {
         when (ev) {
             is CoreEvent.Connected ->
-                _ui.update { it.copy(connected = true, route = ev.route, reconnecting = null) }
+                _ui.update { it.routeReady(ev.route) }
             is CoreEvent.Peer -> authenticated(ev)
             is CoreEvent.Quality -> {
                 _ui.update { s ->
@@ -281,6 +292,10 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 用户点 Disconnect。 */
     fun disconnect() {
+        if (session == null) {
+            _ui.update { it.copy(phase = Phase.Connect) }
+            return
+        }
         userDisconnect = true
         stopSession()
     }

@@ -16,6 +16,9 @@
 
     <!-- 会话页 -->
     <string name="session_connecting">Connecting…</string>
+    <string name="session_verifying">Verifying access…</string>
+    <string name="session_retrying">Retrying (attempt %1$d)…</string>
+    <string name="session_cancel">Cancel</string>
     <string name="toolbar_disconnect">Disconnect</string>
     <string name="toolbar_keyboard">Keyboard</string>
     <string name="toolbar_hide">Hide toolbar</string>

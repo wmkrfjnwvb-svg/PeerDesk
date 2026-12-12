@@ -14,6 +14,9 @@
     <string name="connect_no_surface">显示面不可用。请关闭应用后重新打开。</string>
 
     <string name="session_connecting">正在连接…</string>
+    <string name="session_verifying">正在验证密码…</string>
+    <string name="session_retrying">正在重试（第 %1$d 次）…</string>
+    <string name="session_cancel">取消连接</string>
     <string name="toolbar_disconnect">断开</string>
     <string name="toolbar_keyboard">键盘</string>
     <string name="toolbar_hide">收起工具条</string>

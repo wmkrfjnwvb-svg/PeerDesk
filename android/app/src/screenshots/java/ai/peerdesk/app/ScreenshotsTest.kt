@@ -103,7 +103,7 @@ class ScreenshotsTest {
     private fun session(e: Env, mod: UiState.() -> UiState = { this }): UiState {
         val landscape = e.wPx > e.hPx
         var s = UiState(
-            phase = Phase.Session, connected = true, route = Route.Direct,
+            phase = Phase.Session, route = Route.Direct,
             peer = CoreEvent.Peer(PeerOs.Windows, "Office-PC"),
             quality = quality(),
             containerW = e.wPx.toFloat(), containerH = e.hPx.toFloat(),
@@ -186,7 +186,10 @@ class ScreenshotsTest {
             Remote(e, session(e) { copy(reconnecting = CoreEvent.Reconnecting(3, "连接失败：设备不在线", Reason.DeviceOffline)) })
         })
         add(Shot("connecting-no-picture", "session") { e ->
-            Remote(e, session(e) { copy(connected = false, quality = null, peer = null, route = Route.Unknown) }, placeholder = false)
+            Remote(e, session(e) { copy(code = "123456789", quality = null, peer = null, route = Route.Unknown) }, placeholder = false)
+        })
+        add(Shot("verifying-access", "session") { e ->
+            Remote(e, session(e) { copy(code = "123456789", quality = null, peer = null) }, placeholder = false)
         })
         add(Shot("keyboard-shortcut-bar", "session") { e ->
             val kb = if (e.wPx > e.hPx) 180f else 300f // 横屏的键盘矮一些
