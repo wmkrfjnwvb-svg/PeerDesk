@@ -51,6 +51,11 @@ fn decoder_waits_for_a_keyframe_and_owns_the_renderer_until_the_last_user_leaves
         .decode_picture(&header, &[0, 0, 1, 0x65, 1])
         .is_err());
     let bytes = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 0x88];
+    // 解码接口只把画面交给渲染器，不向调用者返回或保留可读的屏幕副本。
+    assert_eq!(decoder.backend(), "AVFoundation H.264");
+    assert!(decoder.decode(&header, &bytes).unwrap().is_none());
+    assert!(decoder.screen().is_none());
+    assert_eq!(FRAMES.load(Ordering::Relaxed), 1);
     let frame = decoder.decode_picture(&header, &bytes).unwrap();
     assert!(matches!(
         frame,
@@ -69,8 +74,10 @@ fn decoder_waits_for_a_keyframe_and_owns_the_renderer_until_the_last_user_leaves
     assert!(decoder.decode_picture(&header, &bytes).unwrap().is_none());
     header.codec = Codec::Tile;
     assert!(decoder.decode_picture(&header, &bytes).is_err());
+    let mut direct = Direct;
+    direct.present(&frame.unwrap());
     drop(decoder);
-    assert_eq!(FRAMES.load(Ordering::Relaxed), 1);
+    assert_eq!(FRAMES.load(Ordering::Relaxed), 2);
     assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
 }
 
@@ -91,6 +98,11 @@ fn missing_password_cannot_open_an_unauthenticated_session() {
             release,
         );
         assert!(h.is_null());
+        // 启动失败后 Swift 的视窗更新、触摸和输入都应被忽略。
+        pd_view(h, 0., 0., 1., 1., 1, 1);
+        assert!(pd_touch(h, 1, ptr::null(), 0, 5).is_null());
+        assert!(!pd_text(h, dir.as_ptr()));
+        assert!(!pd_key(h, 0x2a, true));
         pd_stop(h);
         pd_free_string(pd_poll(h));
     }
@@ -132,6 +144,54 @@ fn polling_and_input_are_safe_after_failure() {
         assert!(CStr::from_ptr(tap).to_str().unwrap().contains("tap"));
         pd_free_string(tap);
         assert!(pd_touch(h, 0, ptr::null(), 0, 100).is_null());
+        assert!(pd_touch(h, 0, &finger, 1, 200).is_null());
+        let moved = Finger { x: 120., ..finger };
+        let pan = pd_touch(h, 1, &moved, 1, 220);
+        assert!(!pan.is_null());
+        assert!(CStr::from_ptr(pan).to_str().unwrap().contains("pan"));
+        pd_free_string(pan);
         pd_stop(h);
     }
+}
+
+#[test]
+fn invalid_strings_and_failed_identity_creation_release_the_renderer_once_per_start() {
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn count_drop(_: usize) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+    // 用普通文件代替数据目录。创建身份时会在绑定端点之前失败，目标也只写回环数字地址。
+    let path = std::env::temp_dir().join(format!("pd-ios-no-directory-{}", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    let dir = CString::new(path.to_str().unwrap()).unwrap();
+    let server = CString::new("127.0.0.1:0").unwrap();
+    let code = CString::new("123456789").unwrap();
+    let password = CString::new("test-password").unwrap();
+    // SAFETY: 非空字符串在调用期间有效。主线程独占句柄，释放一次，回调只递增本测试计数器。
+    unsafe {
+        let start = |server| {
+            pd_start(
+                dir.as_ptr(),
+                server,
+                code.as_ptr(),
+                password.as_ptr(),
+                0,
+                show,
+                count_drop,
+            )
+        };
+        assert!(start(ptr::null()).is_null());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+        let h = start(server.as_ptr());
+        assert!(!h.is_null());
+        let event = (*h).session.next_event(Duration::from_secs(5));
+        pd_stop(h);
+        assert!(
+            matches!(event, Some(crate::Event::Ended {ok:false, ref text,..}) if text.contains("创建目录")),
+            "{event:?}"
+        );
+    }
+    assert_eq!(DROPS.load(Ordering::SeqCst), 2);
+    drop(file);
+    std::fs::remove_file(path).unwrap();
 }

@@ -595,3 +595,45 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_end_keeps_the_peer_reason_and_local_stop_reports_cancelled() {
+        let text = peerdesk_net::reason::PEER_ENDED;
+        let summary = Summary {
+            end: text.into(),
+            ..Summary::default()
+        };
+        assert_eq!(
+            ended(Ok(summary.clone())),
+            Event::Ended {
+                ok: true,
+                text: text.into(),
+                reason: Reason::PeerClosed
+            }
+        );
+        assert_eq!(
+            ended(Ok(Summary {
+                cancelled: true,
+                ..summary
+            })),
+            Event::Ended {
+                ok: true,
+                text: "已断开".into(),
+                reason: Reason::Cancelled
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn losing_the_ui_handle_also_stops_a_waiting_session() {
+        let (stop, mut rx) = watch::channel(false);
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(1), stopped(&mut rx))
+            .await
+            .unwrap();
+    }
+}
