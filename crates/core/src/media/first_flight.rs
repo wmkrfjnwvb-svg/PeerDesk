@@ -14,11 +14,13 @@ pub enum FlightPolicy {
     Deadline,
     /// 在首个 IDR 未完成期间，允许修复流量证明链路交付速度，不增加已完成的画面字节。
     Wire,
+    /// 连续丢包而接收端没有排队拉伸时，按剩余交付需求小步探测。
+    Paced,
 }
 
 impl FlightPolicy {
     fn observes_deadline(self) -> bool {
-        matches!(self, Self::Deadline | Self::Wire)
+        matches!(self, Self::Deadline | Self::Wire | Self::Paced)
     }
 }
 
@@ -37,6 +39,7 @@ pub(super) struct FirstFlight {
     policy: FlightPolicy,
     constrained: bool,
     window_loss: bool,
+    loss_without_stretch: bool,
     since: Time,
     remaining: u64,
     deadline: Time,
@@ -54,6 +57,7 @@ impl FirstFlight {
             policy,
             constrained: false,
             window_loss: false,
+            loss_without_stretch: false,
             since: Time::ZERO,
             remaining: wire,
             deadline: Time::ZERO,
@@ -98,8 +102,8 @@ impl FirstFlight {
             // 只在首个 IDR 未闭合时存在。此时重传也经过同一节奏器和路径。
             // 每个发送序号由历史结算一次。重传只提供速度证据，不消除未确认的原图字节。
             let original = result.sent.frame == Some(1);
-            let repair =
-                self.policy == FlightPolicy::Wire && result.sent.kind == PacketKind::Retransmit;
+            let repair = matches!(self.policy, FlightPolicy::Wire | FlightPolicy::Paced)
+                && result.sent.kind == PacketKind::Retransmit;
             if !original && !repair {
                 continue;
             }
@@ -126,18 +130,34 @@ impl FirstFlight {
             return;
         };
         // 单程时钟不对齐，只比较跨度。确认瓶颈后，只有下一轮实际发送的包可证明恢复。
-        if received > sent.saturating_mul(11) / 10 {
+        let stretched = received > sent.saturating_mul(11) / 10;
+        let steady_loss = self.window_loss && !stretched;
+        let persistent_loss = self.loss_without_stretch && steady_loss;
+        self.loss_without_stretch = steady_loss;
+        if stretched {
             self.pace = self.pace.min(bps.saturating_mul(95) / 100).max(1);
             self.constrained = true;
             if self.policy == FlightPolicy::Prefix {
                 self.ceiling = self.pace;
             }
+        } else if self.policy == FlightPolicy::Paced && persistent_loss {
+            self.probe_after_loss(now, bps);
         } else if !self.policy.observes_deadline() || !self.constrained || !self.fits(now) {
             self.grow(bps);
         }
         self.samples.clear();
         self.window_loss = false;
         self.since = now;
+    }
+
+    // 丢包使有效交付率低于发送速率。两个独立窗口都没有被拉长时，
+    // 若照此交付率会超时，只提升 1/8。下一轮重新判断，不能用缺包量反推带宽。
+    fn probe_after_loss(&mut self, now: Time, delivered: u64) {
+        let time = self.deadline.since(now);
+        let need = u128::from(self.remaining) * 8_000_000;
+        if time != 0 && need > u128::from(delivered) * u128::from(time) {
+            self.pace = self.pace.saturating_add(self.pace / 8).min(self.ceiling);
+        }
     }
 
     fn grow(&mut self, delivered: u64) {
@@ -406,5 +426,36 @@ mod tests {
         assert_eq!(flight.newest_ack, None);
         flight.report(Time(1_140_000), &repairs);
         assert_eq!(flight.pace, 276_657);
+    }
+    /// 按 07984 的首批到达顺序构造两组原包，间隔均取 10.74 ms。
+    /// 丢包造成有效速率很低。单独一次报告不能授权加速，连续两个无拉伸窗口可以小步试探。
+    #[test]
+    fn sustained_losses_without_queue_growth_can_probe_before_the_deadline() {
+        let mut flight = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::Paced)
+            .from_capture(Time::ZERO);
+        let mut sample: Vec<_> = (0..16u32)
+            .map(|seq| {
+                let sent = Time(197_628 + u64::from(seq) * 10_740);
+                PacketResult {
+                    sent: SentPacket {
+                        seq,
+                        send_time: sent,
+                        size: 1194,
+                        kind: PacketKind::Media,
+                        frame: Some(1),
+                    },
+                    recv_time: matches!(seq, 0 | 6 | 7 | 10 | 13 | 15).then(|| sent.plus(100_000)),
+                }
+            })
+            .collect();
+        flight.report(Time(553_992), &sample);
+        assert_eq!(flight.pace, 875_000);
+        for p in &mut sample {
+            p.sent.send_time = p.sent.send_time.plus(400_000);
+            p.sent.seq += 16;
+            p.recv_time = p.recv_time.map(|t| t.plus(400_000));
+        }
+        flight.report(Time(953_992), &sample);
+        assert!(flight.pace > 875_000 && flight.pace <= 984_375);
     }
 }
