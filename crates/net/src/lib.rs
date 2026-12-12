@@ -67,6 +67,8 @@ pub mod safety;
 pub mod service;
 pub mod side;
 pub mod sidechannel;
+#[cfg(feature = "soft")]
+pub mod single;
 pub mod stream;
 #[cfg(feature = "terminal")]
 pub mod term;

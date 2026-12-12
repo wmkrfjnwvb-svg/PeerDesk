@@ -135,6 +135,7 @@ fn purpose_extension_is_frozen() {
     for (purpose, byte) in [
         (Purpose::TERMINAL, "02"),
         (Purpose::FILES, "04"),
+        (Purpose::SINGLE_FILE, "0c"),
         (Purpose::TERMINAL.union(Purpose::FILES), "06"),
     ] {
         let msg = Control::Hello {
@@ -159,6 +160,15 @@ fn purpose_extension_is_frozen() {
         assert_eq!(hex(&echoed.encode().unwrap()), bytes);
         assert_eq!(Control::decode(&unhex(&bytes)).unwrap(), echoed);
     }
+    for bits in 0..=u8::MAX {
+        assert_eq!(
+            Purpose::from_bits(bits) == Purpose::SINGLE_FILE,
+            bits == 0x0c
+        );
+    }
+    assert!(!Purpose::PICTURE.covers(Purpose::SINGLE_FILE));
+    assert!(!Purpose::SINGLE_FILE.covers(Purpose::FILES));
+    assert!(!Purpose::FILES.covers(Purpose::SINGLE_FILE));
     // 老版本发的 Hello（没有这个字节）读出来是默认用途；不认识的位忽略，一个认识的位都没有也按默认
     assert_eq!(Control::decode(&unhex(HELLO)).unwrap(), hello());
     let future = Control::decode(&unhex(&format!("{HELLO}f2"))).unwrap();
