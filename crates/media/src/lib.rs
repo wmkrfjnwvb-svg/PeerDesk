@@ -1964,7 +1964,7 @@ impl H264Encoder {
             input if proving => {
                 let (w, h, source) = self.proof_input(input, size)?;
                 self.convert_us = micros_since(converting);
-                let output = self.encode_hardware(w, h, bps, changed);
+                let output = self.first_submission(w, h, bps, changed);
                 let hw = self.proof_output(output, &source, size);
                 self.timing.encode_us = micros_since(converting).saturating_sub(self.convert_us);
                 reference = Some(source);

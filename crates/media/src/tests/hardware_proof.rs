@@ -117,10 +117,12 @@ fn no_reports_preserve_the_original_hardware_bytes() {
 
 #[test]
 fn one_readback_for_hardware_or_fallback_and_none_on_legacy_direct() {
-    let cases: [(HardwareOpener, bool); 4] = [
+    let cases: [(HardwareOpener, bool); 6] = [
         (hardware::<20>, true),
         (hardware::<48>, false),
         (fake_rejects_first, false),
+        (fake_poll_fails, false),
+        (fake_high10_profile, false),
         (fake_none, false),
     ];
     for (open, stays) in cases {
@@ -273,5 +275,36 @@ fn hardware_proof_cost() {
                 }
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "只测首图试交给延迟硬件再退回软件的额外代价"]
+fn pending_cost_against_software_only() {
+    use std::io::Write;
+    let rgb = picture(1280, 720);
+    for round in 0..8 {
+        let mut results = Vec::new();
+        for delayed in [round % 2 == 0, round % 2 != 0] {
+            let mut enc = strict(if delayed { fake_holds_back } else { fake_none });
+            let start = std::time::Instant::now();
+            let first = enc.encode(1, &rgb, true, 100_000).unwrap().unwrap();
+            let elapsed = micros_since(start);
+            let score = verify_first_idr(&rgb, &first.payload).unwrap();
+            assert!(score.is_sharp() && !enc.timing().hardware && !enc.verify_start);
+            assert!(enc.hw_sent.is_empty() && enc.hw_sent_qp.is_empty());
+            if round > 0 {
+                writeln!(
+                    std::io::stdout().lock(),
+                    "delayed={delayed} soft={} bytes={} db={:.6} us={elapsed}",
+                    enc.soft_token,
+                    first.payload.len(),
+                    score.luma_psnr()
+                )
+                .unwrap();
+            }
+            results.push((first.payload, enc.soft_token));
+        }
+        assert!(results[0] == results[1]);
     }
 }

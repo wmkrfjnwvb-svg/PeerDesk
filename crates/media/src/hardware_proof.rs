@@ -1,4 +1,4 @@
-//! 仅显式实验。一个新硬件实例的首个、同步完成的提交才有可证明的输入身份。
+//! 仅显式实验。只接收新硬件实例唯一一次提交的即时输出或紧接着的一次轮询结果。
 //! 异步接口没有输出 token，不能拿下一次采集去给队首帧评分。
 
 use crate::verified_idr::{checked_pixels, Reference, MAX_PACKET};
@@ -43,6 +43,27 @@ impl H264Encoder {
         }
     }
 
+    /// 不等下一次采集，不调用可能阻塞的 drain，也不对同一个开局反复尝试硬件。
+    pub(super) fn first_submission(&mut self, w: usize, h: usize, bps: u64, changed: bool) -> Hw {
+        if self.hw_off {
+            // 软件还未发布首图时不受重试计时器影响。核验成功后恢复常规硬件重试。
+            return Hw::Off(None);
+        }
+        if self.hw.is_some() || !self.hw_sent.is_empty() || !self.hw_sent_qp.is_empty() {
+            return self.reject_first("启用硬件首图核验时已有旧实例或未取出的帧");
+        }
+        let output = self.encode_hardware(w, h, bps, changed);
+        if !matches!(output, Hw::Pending) || self.hw_sent.len() != 1 {
+            return output;
+        }
+        // 新实例只收了一次输入。现在取得的输出也只能属于这一帧。
+        match self.hw.as_mut().map(|hw| hw.poll()) {
+            Some(Ok(Some((data, key)))) => self.hardware_output(data, key, true),
+            Some(Err(why)) => self.reject_first(&why),
+            Some(Ok(None)) | None => Hw::Pending,
+        }
+    }
+
     /// 保留成功的硬件参考。其他情况丢弃整个硬件参考链，再由原有软件首图流程决定能否发布。
     pub(super) fn proof_output(
         &mut self,
@@ -64,10 +85,14 @@ impl H264Encoder {
                 }
             }
             Hw::Frame(..) | Hw::Pending | Hw::Skipped => {
-                "硬件首图没有可配对的同步独立关键帧".to_owned()
+                "硬件首图没有可立即配对的独立关键帧".to_owned()
             }
         };
-        self.hardware_failed(&reason);
+        self.reject_first(&reason)
+    }
+
+    fn reject_first(&mut self, reason: &str) -> Hw {
+        self.hardware_failed(reason);
         self.hw_out_qp = None;
         self.timing.dropped = false;
         Hw::Off(None)
