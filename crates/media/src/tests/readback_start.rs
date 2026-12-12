@@ -13,7 +13,7 @@ fn noisy(w: u16, h: u16, full_entropy: bool) -> Nv12 {
                 // 彩色条带上的亮度噪声，给低 QP 的切片留出空间。
                 if i < n {
                     96 + r / 4
-                } else if (i / 32 + i % 2) % 2 == 0 {
+                } else if (i / 32 + i % 2).is_multiple_of(2) {
                     96
                 } else {
                     160
@@ -69,6 +69,7 @@ fn software(enabled: bool) -> H264Encoder {
 fn readback_start_retries_the_same_native_picture_without_another_read() {
     let nv12 = noisy(320, 192, false);
     let source = Picture::Nv12(nv12.clone().into()).to_screen().unwrap();
+    let reference = crate::verified_idr::Reference::readback(&nv12, (320, 192)).unwrap();
     let gpu = Arc::new(TestGpuFrame::new(nv12));
     let frame = Frame::Gpu(gpu.clone());
     let mut ordinary = software(false);
@@ -93,6 +94,11 @@ fn readback_start_retries_the_same_native_picture_without_another_read() {
         first.key && score >= SHARP_DB,
         "首帧回解 {score} dB，未核验 {before} dB"
     );
+    // 允许求和次序的末位差异，不能把编码 Y 平面或另一条颜色转换的分数当作观看端分数。
+    for (payload, expected) in [(&control.payload, before), (&first.payload, score)] {
+        let measured = reference.verify(payload).unwrap().luma_psnr();
+        assert!((measured - expected).abs() < 1e-6);
+    }
     assert!(!enc.verify_start);
     let (_, data) = FrameHeader::parse(&first.payload).unwrap();
     assert_eq!(slice_qp::SliceQp::new().frame(data).qp, first.qp);
@@ -116,81 +122,77 @@ fn readback_start_retries_the_same_native_picture_without_another_read() {
 }
 
 // 直接复演软件后端，用编码器已经准备好的同一份 I420 区分编码失败和亮度不达标。
-fn replay(enc: &H264Encoder, name: &str) -> Option<u8> {
+fn replay(
+    enc: &H264Encoder,
+    name: &str,
+    result: Result<Option<EncodedFrame>, Error>,
+) -> Option<EncodedFrame> {
     use std::io::Write;
     let mut backend = soft::OpenH264Backend::new();
-    let _ = backend
-        .reconfigure(
-            (320, 192),
-            Rates {
-                bps: enc.bps,
-                fps: enc.fps,
-            },
-        )
-        .unwrap();
+    let rates = Rates {
+        bps: enc.bps,
+        fps: enc.fps,
+    };
+    let _ = backend.reconfigure((320, 192), rates).unwrap();
     let (y, u, v) = &enc.planes;
-    for qp in [25, 24, 20, 12] {
+    // 只锁定已实测的源码版环境。其他平台若能正常编码，仍要求独立回解达标。
+    let pinned = cfg!(all(
+        feature = "source",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ));
+    assert!((2..=4).contains(&enc.soft_token));
+    for (token, qp) in (1..=enc.soft_token).zip([25, 24, 20, 12]) {
         let ask = FrameAsk {
-            token: u64::from(qp),
+            token,
             budget: 1_000,
             qp: Some(qp),
             keyframe: true,
         };
-        match backend.submit(FrameInput::I420 { y, u, v }, ask) {
-            Ok(Submitted::Ready(Finished::Frame(out))) => {
-                assert!(out.key);
-                writeln!(
-                    std::io::stdout().lock(),
-                    "{name} qp={qp} bytes={}",
-                    out.data.len()
-                )
-                .unwrap();
+        let submitted = backend.submit(FrameInput::I420 { y, u, v }, ask);
+        if let Err(backend::BackendError::Failed(why)) = &submitted {
+            writeln!(std::io::stdout().lock(), "{name} qp={qp} error={why}").unwrap();
+            if pinned {
+                assert_eq!(qp, 20);
+                assert!(why.contains("Native:3"));
             }
-            other => {
-                assert!(matches!(other, Err(backend::BackendError::Failed(_))));
-                writeln!(std::io::stdout().lock(), "{name} qp={qp} error={other:?}").unwrap();
-                return Some(qp);
-            }
+            assert_eq!(token, enc.soft_token);
+            assert!(matches!(result, Err(Error::Inconsistent("H.264 编码失败"))));
+            assert_eq!(enc.encoded_size, None);
+            assert!(enc.verify_start);
+            return None;
         }
+        let out = submitted.unwrap();
+        assert!(matches!(out, Submitted::Ready(Finished::Frame(ref f)) if f.key));
     }
-    None
+    assert!(!pinned, "锁定版本应复现高熵编码失败");
+    let first = result.unwrap().unwrap();
+    assert!(first.key && !enc.verify_start);
+    Some(first)
 }
 
 #[test]
 fn readback_start_native_error_rejects_the_picture_then_checks_a_new_capture() {
-    use std::io::Write;
     let nv12 = noisy(320, 192, true);
     let rgb = Picture::Nv12(nv12.clone().into()).to_screen().unwrap();
     let gpu = Arc::new(TestGpuFrame::new(nv12));
     let mut enc = software(true);
-    assert!(matches!(
-        enc.encode_frame(1, &Frame::Gpu(gpu.clone()), true, 1_000),
-        Err(Error::Inconsistent("H.264 编码失败"))
-    ));
+    let result = enc.encode_frame(1, &Frame::Gpu(gpu.clone()), true, 1_000);
     assert_eq!(gpu.reads(), 1);
-    assert_eq!(enc.encoded_size, None);
-    assert!(enc.verify_start && enc.soft_token > 1);
-    let failed_qp = replay(&enc, "NV12");
-    assert_eq!(
-        failed_qp,
-        [25, 24, 20, 12]
-            .into_iter()
-            .take(usize::try_from(enc.soft_token).unwrap())
-            .last()
-    );
 
     // 对照同一来源经 RGB 线路重新转色的画面，不能假定回转后 I420 仍逐字节相同。
     let mut plain = software(true);
     let output = plain.encode(1, &rgb, true, 1_000);
-    let rgb_qp = replay(&plain, "RGB");
-    writeln!(
-        std::io::stdout().lock(),
-        "RGB same_planes={} submits={} failed_qp={rgb_qp:?} result={:?}",
-        enc.planes == plain.planes,
-        plain.soft_token,
-        output.as_ref().map(|f| f.as_ref().and_then(|f| f.qp))
-    )
-    .unwrap();
+    assert!(enc.planes != plain.planes);
+    if let Some(first) = replay(&plain, "RGB", output) {
+        assert!(crate::verified_idr::verify_first_idr(&rgb, &first.payload)
+            .unwrap()
+            .is_sharp());
+    }
+    if let Some(first) = replay(&enc, "NV12", result) {
+        assert!(db(&rgb, &display(&mut H264Decoder::new().unwrap(), &first)) >= SHARP_DB);
+        return;
+    }
 
     let next = noisy(320, 192, false);
     let reference = Picture::Nv12(next.clone().into()).to_screen().unwrap();
