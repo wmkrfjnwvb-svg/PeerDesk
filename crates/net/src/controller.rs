@@ -818,8 +818,10 @@ pub async fn run_with_input(
                     audio_rx = None;
                 }
             }
-            _ = audio_tick.tick(), if audio_rx.is_some() => {
+            _audio_due = audio_tick.tick(), if audio_rx.is_some() => {
                 if let Some(rx) = audio_rx.as_mut() {
+                    #[cfg(feature = "audio-observe")]
+                    rx.note_tick(_audio_due);
                     rx.tick();
                     // 每 500 ms 把丢包率报告给被控端（它据此决定带不带冗余）
                     audio_ticks = audio_ticks.wrapping_add(1);

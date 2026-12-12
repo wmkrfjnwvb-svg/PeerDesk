@@ -64,6 +64,17 @@ async fn session_with_capture(
     host_caps: Caps,
     capture: Option<CaptureHandle>,
 ) -> (Arc<Recorder>, watch::Sender<bool>, impl FnOnce()) {
+    let recorder = Arc::new(Recorder::default());
+    let (switch, stop) =
+        session_with_io(host_caps, capture, PlaybackHandle(recorder.clone())).await;
+    (recorder, switch, stop)
+}
+
+async fn session_with_io(
+    host_caps: Caps,
+    capture: Option<CaptureHandle>,
+    playback: PlaybackHandle,
+) -> (watch::Sender<bool>, impl FnOnce()) {
     let any: SocketAddr = ([127, 0, 0, 1], 0).into();
     let (host_id, ctrl_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
     let policy = Policy::recommended();
@@ -82,7 +93,6 @@ async fn session_with_capture(
         Box::new(DemoDesktop::new(320, 180, 1)),
         Box::new(NoInput),
     ));
-    let recorder = Arc::new(Recorder::default());
     let (switch, on) = watch::channel(false);
     let (tx, rx) = mpsc::channel(4);
     let ctrl = tokio::spawn(controller::run(
@@ -98,10 +108,7 @@ async fn session_with_capture(
             on_link: None,
             view: None,
             on_quality: None,
-            audio: Some(AudioOut {
-                playback: PlaybackHandle(recorder.clone()),
-                on,
-            }),
+            audio: Some(AudioOut { playback, on }),
         },
         Box::new(CountSink::new()),
         rx,
@@ -113,25 +120,47 @@ async fn session_with_capture(
         host_task.abort();
         drop((host_node, ctrl_node));
     };
-    (recorder, switch, stop)
+    (switch, stop)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sound_is_off_by_default_then_plays_continuously() {
-    let (recorder, switch, stop) = session_with(Caps::AUDIO, true).await;
+    #[cfg(not(feature = "audio-observe"))]
+    let (recorder, switch, stop, probe) = {
+        let (recorder, switch, stop) = session_with(Caps::AUDIO, true).await;
+        (recorder, switch, stop, "")
+    };
+    #[cfg(feature = "audio-observe")]
+    let (recorder, switch, stop, probe) = {
+        let recorder = Arc::new(Recorder::default());
+        let probe = Arc::new(peerdesk_net::audio::observe::Probe::new(recorder.clone()));
+        let (switch, stop) = session_with_io(
+            Caps::AUDIO,
+            Some(CaptureHandle(probe.clone())),
+            PlaybackHandle(probe.clone()),
+        )
+        .await;
+        (recorder, switch, stop, probe)
+    };
     // 默认关：什么都不播
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(recorder.frames().is_empty());
+    assert!(recorder.frames().is_empty(), "开关默认关闭时已播放{probe}");
 
     // 打开：开始播放
     switch.send(true).unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let frames = recorder.frames();
     // 1.5 秒应播约 150 帧（每 10 ms 一帧）
-    assert!(frames.len() >= 120, "只播了 {} 帧", frames.len());
+    assert!(frames.len() >= 120, "只播了 {} 帧{probe}", frames.len());
     // 起步缓冲之后应当一直有声音：静音帧（缓冲等待）只出现在开头
-    let first_sound = frames.iter().position(|f| energy(f) > 1e5).unwrap();
-    assert!(first_sound <= 10, "开头等了 {first_sound} 帧才有声音");
+    let first_sound = frames
+        .iter()
+        .position(|f| energy(f) > 1e5)
+        .unwrap_or_else(|| panic!("全程没有声音{probe}"));
+    assert!(
+        first_sound <= 10,
+        "开头等了 {first_sound} 帧才有声音{probe}"
+    );
     let silent_later = frames[first_sound..]
         .iter()
         .filter(|f| energy(f) < 1e5)
@@ -140,7 +169,7 @@ async fn sound_is_off_by_default_then_plays_continuously() {
     let played = frames.len() - first_sound;
     assert!(
         silent_later * 50 <= played,
-        "有声音以后出现 {silent_later}/{played} 帧静音"
+        "有声音以后出现 {silent_later}/{played} 帧静音{probe}"
     );
 
     // 关闭：不再播放新的帧
@@ -148,7 +177,7 @@ async fn sound_is_off_by_default_then_plays_continuously() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let after_off = recorder.frames().len();
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(recorder.frames().len(), after_off, "关掉以后还在播");
+    assert_eq!(recorder.frames().len(), after_off, "关掉以后还在播{probe}");
     stop();
 }
 
