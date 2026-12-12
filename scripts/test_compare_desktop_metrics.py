@@ -23,7 +23,7 @@ SECOND = dict(FIRST, phase=2, action="video", sharp_ms="NA")
 
 
 class DesktopGate(unittest.TestCase):
-    def check(self, before, after, status, *flags, manifest=None, header=None):
+    def check(self, before, after, status, *flags, manifest=None, header=None, old_header=None):
         with tempfile.TemporaryDirectory() as directory:
             def write(name, rows, fields):
                 path = Path(directory) / name
@@ -36,7 +36,7 @@ class DesktopGate(unittest.TestCase):
                     writer.writerows(rows)
                 return path
 
-            args = [sys.executable, "-B", SCRIPT, write("old.csv", before, BASE),
+            args = [sys.executable, "-B", SCRIPT, write("old.csv", before, old_header or BASE),
                     write("new.csv", after, header or BASE), *flags]
             if manifest is not None:
                 args.extend(["--manifest", write("plan.csv", manifest, manifest[0])])
@@ -45,6 +45,22 @@ class DesktopGate(unittest.TestCase):
             self.assertEqual(run.returncode, status, output)
             self.assertNotIn("Traceback", output)
             return output
+
+    def test_pair_only_the_same_real_sender_settings(self):
+        settings = dict(target_fps="144", quality="hd", usage_mode="design")
+        new = dict(BASE, **settings, sender_fps="30")
+        headers = dict(old_header=new, header=new)
+        self.check([new], [new], 0, manifest=[dict(name=BASE["name"], **settings)], **headers)
+        self.check([BASE], [new], 2, header=new)
+        missing = dict(new, sharp_ms="NA")
+        self.check([missing], [missing], 2, **headers)
+        self.check([new], [new], 2, manifest=[dict(name=BASE["name"])], **headers)
+        for bad in [dict(quality="smooth"), dict(target_fps="30"),
+                    dict(usage_mode="everyday", sender_fps="144"), dict(sender_fps="144")]:
+            self.check([new], [dict(new, **bad)], 2, **headers)
+        for bad in [dict(quality="nope"), dict(target_fps="120"), dict(usage_mode="custom")]:
+            row = dict(new, **bad)
+            self.check([row], [row], 2, **headers)
 
     def test_exact_pairs_in_any_order_and_improvements(self):
         self.check([FIRST, SECOND], [SECOND, FIRST], 0, "--startup")

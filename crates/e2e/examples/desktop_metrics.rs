@@ -2,6 +2,7 @@
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
 //! 码率含数据报头、纠错、重传、探测。时长按仿真时钟，阶段按实际显示、发送时刻计数。
 //! PSNR 为亮度 dB，shown 分位按仿真器抽样。NA 表示不适用或未测到。
+//! desktop 世界另带 target_fps、quality、usage_mode、sender_fps（模式生效后的配置值）。
 //! 没有新显示时仍保留等待和冻结记录，不能用上阶段的画质或空样本的零延迟判达标。
 
 use std::io::{self, Write};
@@ -74,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("用法：desktop_metrics <文件.world>...".into());
     }
     let mut output = io::stdout().lock();
-    writeln!(output, "{HEADER}")?;
+    let mut desktop = None;
     for path in paths {
         let world = World::load(Path::new(&path))?;
         if world.scenario.codec != CodecKind::H264 {
@@ -83,9 +84,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if world.scenario.fps > 1_000_000 {
             return Err("源帧间隔小于仿真时钟精度".into());
         }
+        let s = &world.scenario;
+        let settings = s.target.settings(s.policy)?;
+        let explicit = settings.is_some();
+        match desktop {
+            Some(first) if first != explicit => {
+                return Err("请分开导出历史世界和桌面档位世界".into())
+            }
+            Some(_) => {}
+            None => {
+                let keys = if explicit {
+                    ",target_fps,quality,usage_mode,sender_fps"
+                } else {
+                    ""
+                };
+                writeln!(output, "{HEADER}{keys}")?;
+                desktop = Some(explicit);
+            }
+        }
+        let suffix = settings.map_or_else(String::new, |[target, quality, mode]| {
+            format!(",{target},{quality},{mode},{}", s.sender_fps())
+        });
         let outcome = world.run()?;
         for row in rows(&world, &outcome) {
-            writeln!(output, "{row}")?;
+            writeln!(output, "{row}{suffix}")?;
         }
     }
     output.flush()?;

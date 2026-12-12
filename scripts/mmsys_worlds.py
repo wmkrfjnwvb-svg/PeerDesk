@@ -158,22 +158,44 @@ def networks(args):
                       [(0, mbps * 1_000_000, 0)])
 
 
-def world(net, fps, size_px, rtt, seed, workload, encode, ceiling, seconds):
+def desktop_settings(args):
+    if args.target_fps is None and args.quality is None and args.usage_mode is None:
+        return [None]  # Keep archived names, world bytes and manifests unchanged.
+
+    def choices(key, value, allowed):
+        selected = items(value if value is not None else allowed[0])
+        if not set(selected) <= set(allowed):
+            raise ValueError(f"--{key} must be one of {', '.join(allowed)}")
+        return selected
+
+    return list(product(choices("target-fps", args.target_fps, ["auto", "30", "60", "144", "240", "360"]),
+                        choices("quality", args.quality, ["auto", "smooth", "hd", "ultra", "original"]),
+                        choices("usage-mode", args.usage_mode, ["everyday", "design"])))
+
+
+def world(net, fps, size_px, rtt, seed, workload, encode, ceiling, settings, seconds):
     w, h = size_px
     name = (f"{net.name}-{workload}-{w}x{h}-{fps}fps-rtt{rtt}-s{seed}"
             f"-enc{encode}-max{ceiling}-{seconds}s")
+    policy = ["policy office"]
+    if settings:
+        target, quality, mode = settings
+        name += f"-target{target}-{quality}-{mode}"
+        policy = ["policy desktop", f"target_fps {target}", f"quality {quality}", f"usage_mode {mode}"]
     actions = ACTIONS[workload]
     row = dict(name=name, file=name + ".world", source=net.source,
                capacity_case=net.capacity_case, loss_case=net.loss_case, split=net.split,
                workload=workload, width=w, height=h, source_fps=fps, rtt_ms=rtt, seed=seed,
                encode_us=encode, max_bps=ceiling, seconds=seconds, phases=len(actions))
+    if settings:
+        row.update(target_fps=target, quality=quality, usage_mode=mode)
     lines = [f"# {net.source}, synthetic base RTT and jitter, requested source FPS",
              "world 1", f"name {name}", f"width {w}", f"height {h}", f"fps {fps}",
              "codec h264", "byte_model default"]
     if encode:
         lines.append(f"encode_time openh264-office/{encode}")
     lines.extend(["rng_layout 1", f"seed {seed}", "estimator frame-v1", "profile wireless",
-                  "policy office", f"start_bps {min(1_000_000, ceiling)}", f"max_bps {ceiling}",
+                  *policy, f"start_bps {min(1_000_000, ceiling)}", f"max_bps {ceiling}",
                   "pacing 0", "fec rs", "start_probe 1", "probe_ids 1", f"phases {len(actions)}"])
     total = fps * seconds
     for i, action in enumerate(actions):
@@ -199,7 +221,8 @@ def generate(args):
             items(args.rtt_ms, lambda x: number(x, "rtt-ms", 0, 2000)),
             items(args.seed, lambda x: number(x, "seed", 0, 2**64 - 1)), loads,
             items(args.encode_us, lambda x: number(x, "encode-us", 0, 1_000_000)),
-            items(args.max_bps, lambda x: number(x, "max-bps", 100_000, 1_000_000_000))]
+            items(args.max_bps, lambda x: number(x, "max-bps", 100_000, 1_000_000_000)),
+            desktop_settings(args)]
     variants = prod(map(len, axes))
     count = len(sources) * variants
     if count > MAX_WORLDS or sum(len(n.links) for n in sources) * variants > 500_000:
@@ -225,6 +248,9 @@ def main():
     p.add_argument("--pressure-mbps", help="synthetic constant link capacities in Mbps, loss-free")
     p.add_argument("--seconds", default="4", help="nominal whole seconds from the window start (4)")
     p.add_argument("--fps", default="30", help="source FPS (30)")
+    p.add_argument("--target-fps", help="desktop sender target: auto,30,60,144,240,360")
+    p.add_argument("--quality", help="desktop quality: auto,smooth,hd,ultra,original")
+    p.add_argument("--usage-mode", help="desktop mode: everyday,design. Omit all three options for legacy worlds")
     p.add_argument("--sizes", default="1280x720", help="WIDTHxHEIGHT (1280x720)")
     p.add_argument("--rtt-ms", default="50", help="base RTT in ms (50)")
     p.add_argument("--seed", default="1", help="simulation seed (1)")

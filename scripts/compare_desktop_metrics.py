@@ -28,6 +28,7 @@ INTEGER_BITS = {
     "duration_us": 64, "seed": 64, "sent_datagram_bytes": 64,
 }
 FIELDS = set(WORKLOAD + HIGHER + LOWER + ["world_hash"]).union(INTEGER_BITS)
+SETTINGS = ("target_fps", "quality", "usage_mode")
 ACTIONS = "idle typing scrolling dragging switching video pointer".split()
 
 
@@ -43,7 +44,23 @@ def rows(path, required):
             yield row, f"{path} line {reader.line_num}"
 
 
+def desktop(row, where):
+    fields = (*SETTINGS, "sender_fps")
+    if not any(k in row for k in fields):
+        return None  # Historical CSV without desktop settings.
+    target, quality, mode, sender = (row.get(k) for k in fields)
+    if (target not in ("auto", "30", "60", "144", "240", "360") or
+            quality not in ("auto", "smooth", "hd", "ultra", "original") or
+            mode not in ("everyday", "design")):
+        raise ValueError(f"{where} incomplete or invalid desktop settings")
+    expected = "30" if mode == "design" else ("60" if target == "auto" else target)
+    if sender != expected:
+        raise ValueError(f"{where} inconsistent sender_fps")
+    return target, quality, mode, sender
+
+
 def parse(row, where):
+    row["desktop"] = desktop(row, where)
     if not row["world_hash"].strip() or row["codec"] != "h264" or row["action"] not in ACTIONS:
         raise ValueError(f"{where} invalid world, codec or action")
     for field, bits in INTEGER_BITS.items():
@@ -94,7 +111,7 @@ def load(path):
             raise ValueError(f"{where} duplicate {key}")
         data[key] = row
         first = sessions.setdefault(world, row)
-        if any(first[k] != row[k] for k in WORLD + SESSION):
+        if any(first[k] != row[k] for k in WORLD + SESSION + ["desktop"]):
             raise ValueError(f"{where} inconsistent session {world}")
     # Every phase is unique and already in 1..phase_count.
     if not data or len(data) != sum(r["phase_count"] for r in sessions.values()):
@@ -113,6 +130,8 @@ def check_manifest(path, data):
         raise ValueError(f"{path} world coverage mismatch")
     for row in starts:
         item = expected[row["name"]]
+        if any(item.get(key) != row.get(key) for key in SETTINGS):
+            raise ValueError(f"{path} {row['name']} mismatched desktop settings")
         for field, key in (("seed", "seed"), ("phases", "phase_count"), ("width", "width"),
                            ("height", "height"), ("source_fps", "requested_source_fps")):
             if field in item and item[field] != str(row[key]):
@@ -124,7 +143,7 @@ def regressions(before, after):
         raise ValueError(f"unpaired world, seed or phase {min(before.keys() ^ after.keys())}")
     for key, old in before.items():
         new = after[key]
-        for field in WORKLOAD:
+        for field in WORKLOAD + ["desktop"]:
             if old[field] != new[field]:
                 raise ValueError(f"{key} mismatched {field}")
         # Equal durations make the byte ceiling exact even if two f64 rates coincide.
