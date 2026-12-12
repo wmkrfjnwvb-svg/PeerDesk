@@ -76,6 +76,7 @@ pub(super) struct FirstFlight {
     remaining: u64,
     deadline: Time,
     newest_ack: Option<Time>,
+    report_lag: u64,
     samples: Vec<(Time, Time, u32)>,
 }
 
@@ -98,6 +99,7 @@ impl FirstFlight {
             remaining: wire,
             deadline: Time::ZERO,
             newest_ack: None,
+            report_lag: 0,
             samples: Vec::new(),
         }
     }
@@ -150,10 +152,13 @@ impl FirstFlight {
     }
 
     // 接收端请求所有尚未收到的分片，可能包括仍在路上的尾部。等更晚发的原包
-    // 确实到了再补洞。尾包没有更晚的证据，最多多等一个往返。
+    // 确实到了再补洞。包串实验在没有更晚证据时参考最近实际回报耗时，
+    // 其中包括发包排队及反馈聚合。额外等待限制在一到两个往返之间。
     pub fn resend_delay(&self, sent: Time, rtt: u64) -> u64 {
         if self.newest_ack.is_some_and(|at| at > sent) {
             0
+        } else if self.policy == FlightPolicy::ArrivalClock {
+            self.report_lag.clamp(rtt, rtt.saturating_mul(2))
         } else {
             rtt
         }
@@ -165,6 +170,11 @@ impl FirstFlight {
             .filter(|r| r.sent.frame == Some(1) && r.recv_time.is_some())
             .map(|r| r.sent.send_time)
             .max();
+        if self.policy == FlightPolicy::ArrivalClock && ack > self.newest_ack {
+            if let Some(at) = ack {
+                self.report_lag = now.since(at);
+            }
+        }
         self.newest_ack = self.newest_ack.max(ack);
         if self.policy == FlightPolicy::Prefix && self.pace >= self.ceiling {
             return;
@@ -732,5 +742,20 @@ mod tests {
                 .pace
                 > 0
         );
+    }
+
+    #[test]
+    fn an_unconfirmed_tail_observes_report_lag_but_an_actual_hole_does_not_wait() {
+        let mut s = FirstFlight::new(63000, 700000, 30000000, FlightPolicy::ArrivalClock);
+        let batch = report(48000);
+        assert_eq!(s.resend_delay(Time::ZERO, 180000), 180000);
+        s.report(Time(400000), &batch[..3]);
+        assert_eq!(s.resend_delay(Time(20000), 180000), 360000);
+        assert_eq!(s.resend_delay(Time(10000), 180000), 0);
+        s.report(Time(410000), &batch[7..8]);
+        assert_eq!(s.resend_delay(Time(70000), 180000), 340000);
+        s.report(Time(510000), &batch[..2]);
+        assert_eq!(s.resend_delay(Time(70000), 180000), 340000);
+        assert_eq!(s.resend_delay(Time(70000), u64::MAX), u64::MAX);
     }
 }
