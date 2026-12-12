@@ -49,8 +49,10 @@ jobs:
         working-directory: web
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+        if: ${{ !cancelled() }}
       - name: Tests with coverage gate (99% lines)
-        run: ./scripts/coverage.sh --show-missing-lines
+        if: ${{ !cancelled() }}
+        run: ./scripts/coverage.sh --no-fail-fast --show-missing-lines
 
   # Windows / macOS 跑全部测试和发布构建的冒烟测试（Linux 的测试已经在覆盖率任务里跑过）。按需触发。
   platforms:
@@ -75,6 +77,7 @@ jobs:
       - run: cargo test --workspace --no-fail-fast --exclude peerdesk-e2e
       # 硬件编码器的测量（关键帧大小、码率上限设没设上）：测试通过时输出被吞掉，单独再跑一次写进运行摘要
       - name: Hardware encoder measurements
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           cargo test -p peerdesk-media --lib keyframe -- --nocapture --test-threads 1 2>&1 \
@@ -82,12 +85,15 @@ jobs:
       # 真编码器的画质测量（docs/research/H-hw-encoder-quality.md）：会话开头、停下后补清晰、连续滚动三个场景的逐帧字节数、QP、PSNR。
       # 现在只量不判（门槛等修法定了再加）；按真实时间跑，每个后端约 1 分钟。
       - name: Hardware encoder quality
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           cargo test --release -p peerdesk-e2e --test hw_quality -- --ignored --nocapture 2>&1 \
             | grep -v -E "^(running|test |$)|Compiling|Finished|Running" | tee -a "$GITHUB_STEP_SUMMARY" || true
       - run: cargo build --release -p peerdesk -p peerdesk-server
+        if: ${{ !cancelled() }}
       - name: Smoke test the binaries
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           ./target/release/peerdesk version
@@ -354,6 +360,53 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # 完整测试另跑耗时的固定世界和手动测量，已失败的检查不会跳过后续用例。
+  regression:
+    name: H.264 fixed worlds and extended tests
+    if: ${{ inputs.scope == 'full' || contains(github.event.head_commit.message, '[full]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: regression
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev libva-dev libgbm-dev libdrm-dev libclang-dev libegl1 libgl1-mesa-dri python3-venv
+      - name: Strict comparator tests
+        run: python3 -I scripts/test_paired_compare.py
+      - name: Display motion on software EGL
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/display"
+          "$RUNNER_TEMP/display/bin/pip" install numpy Pillow moderngl
+          LIBGL_ALWAYS_SOFTWARE=1 "$RUNNER_TEMP/display/bin/python" scripts/test_display_motion.py
+      - name: Fixed 144 worlds and strict baseline
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build --locked --release -p peerdesk-e2e --example batch
+          target/release/examples/batch --jobs 4 --out target/ms144.csv crates/e2e/bench/ms144/worlds
+          python3 -I scripts/paired-compare.py crates/e2e/bench/ms144/baseline.csv target/ms144.csv --strict
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ms144-${{ github.sha }}
+          path: target/ms144.csv
+          if-no-files-found: error
+          retention-days: 7
+      - name: Additional software codec and network cases
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo test --locked --release -p peerdesk-e2e --no-fail-fast
+          --lib --test bigframe --test e2e --test lan_replica --test loss_sweep --test ms_traces
+          -- --ignored --test-threads 1
+      - name: Terminal timing and reconnect
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --release -p peerdesk-net --test terminal -- --ignored --test-threads 1
+      - name: Terminal performance
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --release -p peerdesk-term --test bench -- --ignored --test-threads 1
+
   # 截图和指标作为构建产物上传，表格贴到运行摘要里。
   e2e:
     name: e2e (simulated network, real codec)
@@ -370,6 +423,7 @@ jobs:
         run: cargo test --release -p peerdesk-e2e --no-fail-fast -- --nocapture --test-threads 2
       # 真实二进制的闭环：虚拟桌面上真采集、真注入，经回环网络和加了延迟丢包的网络各跑一次。
       - name: Live loop (real binaries, X11, netem)
+        if: ${{ !cancelled() }}
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xterm
           cargo build --release -p peerdesk
@@ -446,12 +500,15 @@ jobs:
       - name: Start a virtual X11 display
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xterm libasound2-dev libva-dev libgbm-dev libdrm-dev libclang-dev
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb xauth xterm libasound2-dev libva-dev libgbm-dev libdrm-dev libclang-dev
           Xvfb :99 -screen 0 1920x1080x24 &
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
           sleep 2
       - name: Live tests
         run: cargo test -p peerdesk-platform --test live -- --ignored --test-threads 1 --nocapture
+      - name: X11 clipboard and secondary click over QUIC
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: scripts/test-x11-regression.sh
       # 图形界面常驻后台的回归测试（真机反馈：启动闪一下、关闭后托盘点不开、退出慢、程序坞点不开）：
       # 真的启动 peerdesk，Windows 发 WM_CLOSE、第二次启动、window show/quit 请求并看窗口状态和退出码，
       # macOS 装一个最小的 .app，关窗口后再 open -a（等同点程序坞图标）并看日志。只发窗口消息和请求，不动键鼠。
