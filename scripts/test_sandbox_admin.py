@@ -58,6 +58,7 @@ class Admin(unittest.TestCase):
         options = self.steps[1]
         self.assertIn("--timeout=900", options)
         self.assertIn("--rm", options)
+        self.assertTrue(any(s.startswith("--tmpfs=/tmp:") and "nr_inodes=4096," in s for s in options))
         self.assertIn("--network=none", options)
         self.assertIn("--pull=never", options)
         self.assertTrue(any(s.startswith("--tmpfs=/tmp:") and "size=32m," in s for s in options))

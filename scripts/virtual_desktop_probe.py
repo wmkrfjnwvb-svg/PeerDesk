@@ -13,13 +13,14 @@ from virtual_desktop import NAMESPACES, host_issues
 PODMAN = "/usr/bin/podman"
 PRESETS = ("shell", "python")
 SIZES = (32, 64, 128)
+MAX_INODES = 4096
 SANDBOX_LABEL = "org.peerdesk.sandbox"
 # 只接受带域名的本地镜像摘要，不让 Podman 将输入解释成传输协议、标签或路径。
 IMAGE = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]{1,5})?"
                    r"(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}")
 
 # 固定来宾程序仅作为参数传给容器内的解释器。不可在宿主直接运行。
-GUEST_PREFLIGHT = r"""
+GUEST_PREFLIGHT = f"MAX_INODES = {MAX_INODES}\n" + r"""
 import os
 from pathlib import Path
 import subprocess
@@ -55,6 +56,7 @@ for line in Path("/proc/self/mountinfo").read_text().splitlines():
 kind, flags = mounts["/tmp"]
 require(kind == "tmpfs" and {"noexec", "nodev", "nosuid", "rw"} <= flags)
 space = os.statvfs("/tmp")
+require(0 < space.f_files <= MAX_INODES)
 require(space.f_blocks * space.f_frsize == int(mib) * 1024**2)
 kind, flags = mounts["/dev/shm"]
 require(kind == "tmpfs" and {"nodev", "nosuid", "noexec"} <= flags)
@@ -142,7 +144,7 @@ def create(image, *, preset="probe", mib=64, name=None):
         "--uts=private", "--cgroupns=private", "--cap-drop=ALL",
         "--security-opt=no-new-privileges", "--systemd=false", "--no-healthcheck",
         "--read-only", "--read-only-tmpfs=false", "--image-volume=ignore",
-        f"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={mib}m,mode=1777,notmpcopyup",
+        f"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={mib}m,nr_inodes={MAX_INODES},mode=1777,notmpcopyup",
         "--shm-size=32m", "--memory=512m", "--memory-swap=512m", "--pids-limit=64",
         "--cpus=1", "--log-driver=none", "--unsetenv-all", "--http-proxy=false",
         "--no-hosts", "--dns=none", "--workdir=/", "--entrypoint=/usr/bin/python3", image,

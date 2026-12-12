@@ -120,7 +120,7 @@ class GuestPolicy(unittest.TestCase):
         }
         self.host_ns = [f"{key}:[1]" for key in probe.NAMESPACES.values()]
 
-    def verify(self, size=64):
+    def verify(self, size=64, inodes=4096):
         from types import SimpleNamespace
         self.files["/proc/self/mountinfo"] = self.mounts
         argv = ["-c", "python", str(size), *self.host_ns]
@@ -130,13 +130,18 @@ class GuestPolicy(unittest.TestCase):
              patch("os.listdir", return_value=["lo"]), patch("pathlib.Path.exists", return_value=False), \
              patch("pathlib.Path.read_text", autospec=True, side_effect=lambda path: self.files[str(path)]), \
              patch("os.statvfs", side_effect=lambda path: SimpleNamespace(
-                 f_flag=1, f_blocks=64 if path == "/tmp" else 32, f_frsize=1024**2)):
+                 f_flag=1, f_files=inodes, f_blocks=64 if path == "/tmp" else 32, f_frsize=1024**2)):
             exec(probe.GUEST_PREFLIGHT, {})
 
     def test_correct_limits(self):
         self.verify()
         with self.assertRaises(SystemExit):
             self.verify(size=32)
+
+    def test_workspace_rejects_unlimited_or_oversized_inode_pool(self):
+        for count in (0, 4097):
+            with self.subTest(count=count), self.assertRaises(SystemExit):
+                self.verify(inodes=count)
 
     def test_shared_namespace(self):
         self.host_ns[-1] = "cgroup:[2]"
