@@ -40,6 +40,8 @@ pub struct Translated {
 pub struct InputState {
     modifiers: BTreeSet<u16>,
     keys: BTreeSet<u16>,
+    shortcuts: BTreeSet<u16>,
+    unfocused: bool,
     buttons: BTreeSet<u8>,
     composing: bool,
     pointer: Option<Pos2>,
@@ -135,13 +137,25 @@ impl InputState {
     ) -> Translated {
         let mut out = Translated::default();
         for event in events {
-            self.one(event, modifiers, picture, &mut out);
+            if !self.unfocused || matches!(event, Event::WindowFocused(true)) {
+                self.one(event, modifiers, picture, &mut out);
+            }
         }
-        self.sync_modifiers(modifiers, &mut out.events);
+        // 窗口失焦时 winit 可能仍保留上一帧的修饰键快照。不能在 ReleaseAll 后再次按下。
+        if !self.unfocused {
+            self.sync_modifiers(modifiers, &mut out.events);
+        }
         out
     }
 
     fn sync_modifiers(&mut self, modifiers: Modifiers, out: &mut Vec<InputEvent>) {
+        // 系统菜单有时吃掉快捷键的抬起事件。只补齐由 Copy/Cut/Paste 合成的键，
+        // 不改变用户按住普通物理键时的重复输入和组合键顺序。
+        if !modifiers.mac_cmd && !modifiers.ctrl && !self.shortcuts.is_empty() {
+            for code in std::mem::take(&mut self.shortcuts) {
+                self.key_up(code, out);
+            }
+        }
         for (pressed, code) in MODIFIERS {
             let want = pressed(&modifiers);
             let has = self.modifiers.contains(&code);
@@ -162,6 +176,7 @@ impl InputState {
 
     fn key_up(&mut self, code: u16, out: &mut Vec<InputEvent>) {
         // 只抬起自己按下过的键：组字时按下、或者获得焦点前就按着的键不发。
+        self.shortcuts.remove(&code);
         if self.keys.remove(&code) {
             out.push(InputEvent::Key { code, down: false });
         }
@@ -231,6 +246,7 @@ impl InputState {
             }
             self.sync_modifiers(chord, out);
             if let Some(code) = hid_of(key) {
+                self.shortcuts.insert(code);
                 self.key_down(code, out);
             }
         }
@@ -333,6 +349,7 @@ impl InputState {
                     self.reset();
                     out.events.push(InputEvent::ReleaseAll);
                 }
+                self.unfocused = !*focused;
             }
             Event::MouseMoved(_)
             | Event::Zoom(_)
@@ -773,6 +790,53 @@ mod tests {
             pic(),
         );
         assert_eq!(t.events, vec![InputEvent::Wheel { dx: 0, dy: 32767 }]);
+    }
+
+    #[test]
+    fn changing_windows_does_not_press_command_again_from_a_stale_snapshot() {
+        let mut input = InputState::new();
+        let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+        let _ = input.translate(&[Event::Copy], cmd, None);
+        let lost = input.translate(&[Event::WindowFocused(false)], cmd, None);
+        assert_eq!(lost.events, vec![InputEvent::ReleaseAll]);
+        assert!(input.translate(&[], cmd, None).events.is_empty());
+        assert!(!input.anything_down());
+        let regained = input.translate(
+            &[
+                Event::WindowFocused(true),
+                key(Key::Delete, true),
+                key(Key::Delete, false),
+            ],
+            Modifiers::NONE,
+            None,
+        );
+        assert_eq!(regained.events, vec![down(0x4C), up(0x4C)]);
+    }
+
+    #[test]
+    fn a_consumed_clipboard_key_up_does_not_latch_the_shortcut() {
+        for (event, hid) in [
+            (Event::Copy, 0x06),
+            (Event::Cut, 0x1b),
+            (Event::Paste("a".into()), 0x19),
+        ] {
+            let mut input = InputState::new();
+            let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+            let _ = input.translate(&[event], cmd, None);
+            let released = input.translate(&[], Modifiers::NONE, None);
+            assert_eq!(released.events, vec![up(hid), up(0xE3)]);
+            assert!(!input.anything_down());
+        }
+    }
+
+    #[test]
+    fn releasing_command_does_not_release_a_regular_physical_key() {
+        let mut input = InputState::new();
+        let _ = input.translate(&[key(Key::A, true)], Modifiers::MAC_CMD, None);
+        let released = input.translate(&[], Modifiers::NONE, None);
+        assert_eq!(released.events, vec![up(0xE3)]);
+        let end = input.translate(&[key(Key::A, false)], Modifiers::NONE, None);
+        assert_eq!(end.events, vec![up(0x04)]);
     }
 
     #[test]
