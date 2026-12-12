@@ -43,11 +43,11 @@ pub(super) fn grid(
                             ui.push_id(row.id, |ui| {
                                 let (rect, hit) = ui
                                     .allocate_exact_size(vec2(width, HEIGHT), egui::Sense::click());
-                                let hot = ui.rect_contains_pointer(rect);
+                                let hot = ui.rect_contains_pointer(rect) || hit.has_focus();
                                 card_background(ui, p, rect, row.os, hot);
                                 header(ui, p, s, rect, row, acts);
                                 let state = open(row.id);
-                                actions(ui, p, s, rect, row, (hot, state), acts);
+                                actions(ui, p, s, rect, row, state, acts);
                                 hit.widget_info(|| {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::Button,
@@ -55,10 +55,15 @@ pub(super) fn grid(
                                         &row.title,
                                     )
                                 });
-                                if hit.double_clicked()
-                                    && (state.remote || row.primary == history::Primary::Connect)
-                                {
-                                    acts.push(Act::Connect(row.id));
+                                // 鼠标保持双击打开。Tab 选中卡片后，回车、空格和读屏激活走同一个主动作。
+                                let keyboard =
+                                    hit.clicked() && !hit.clicked_by(egui::PointerButton::Primary);
+                                if keyboard || hit.double_clicked() {
+                                    if state.remote || row.primary == history::Primary::Connect {
+                                        acts.push(Act::Connect(row.id));
+                                    } else if keyboard {
+                                        acts.push(Act::Reason(row.id));
+                                    }
                                 }
                             });
                         }
@@ -71,17 +76,27 @@ pub(super) fn grid(
 fn card_background(ui: &Ui, p: &Palette, rect: Rect, os: PeerOs, hot: bool) {
     let painter = ui.painter();
     let border = if hot { p.ring } else { p.line };
-    painter.rect_filled(rect, radius::PANEL, p.surface);
+    let fill = if hot {
+        theme::lerp(p.surface, p.accent.soft, 0.26)
+    } else {
+        p.surface
+    };
+    painter.rect_filled(rect, radius::PANEL, fill);
     painter.rect_stroke(
         rect,
         radius::PANEL,
         Stroke::new(size::LINE, border),
         StrokeKind::Inside,
     );
+    painter.hline(
+        rect.shrink(space::S14).x_range(),
+        rect.bottom() - space::S48,
+        Stroke::new(size::LINE, p.line_soft),
+    );
     device_icon(ui, p, rect.min + vec2(space::S14, space::S12), os);
 }
 
-/// 不采集桌面缩略图。用系统图标和不同的桌面底色区分常用电脑。
+/// 不采集桌面缩略图。用系统图标和不同的底色区分常用电脑。
 fn device_icon(ui: &Ui, p: &Palette, origin: egui::Pos2, os: PeerOs) {
     let painter = ui.painter();
     let (base, ink) = match os {
@@ -90,19 +105,10 @@ fn device_icon(ui: &Ui, p: &Palette, origin: egui::Pos2, os: PeerOs) {
         PeerOs::Linux => (p.relay.soft, p.relay.text),
         PeerOs::Unknown => (p.track, p.muted),
     };
-    let screen = Rect::from_min_size(origin, vec2(40., 27.));
-    let rim = theme::lerp(base, ink, 0.5);
-    painter.rect_filled(screen, 5., base);
-    painter.rect_stroke(screen, 5., Stroke::new(size::LINE, rim), StrokeKind::Inside);
-    let foot = screen.center_bottom();
-    painter.line_segment([foot, foot + vec2(0., 4.)], Stroke::new(3.0_f32, rim));
-    painter.rect_filled(
-        Rect::from_center_size(foot + vec2(0., 4.), vec2(18., 2.)),
-        1.,
-        rim,
-    );
+    let tile = Rect::from_min_size(origin, egui::Vec2::splat(size::CONTROL_SMALL));
+    painter.rect_filled(tile, space::S8, base);
     painter.text(
-        screen.center(),
+        tile.center(),
         egui::Align2::CENTER_CENTER,
         os_icon(os),
         theme::font_id(font::ICON_LARGE, Weight::Regular),
@@ -121,7 +127,7 @@ fn header(
     let at = |x, y| rect.min + vec2(x, y);
     let right = rect.right() - space::S14;
     let top = Rect::from_min_max(
-        at(64., 12.),
+        at(56., 12.),
         pos2(rect.right() - space::S6, rect.top() + 44.),
     );
     let mut head = ui.new_child(
@@ -195,12 +201,12 @@ fn actions(
     s: &Strings,
     rect: Rect,
     row: &history::Row,
-    (hot, open): (bool, OpenState),
+    open: OpenState,
     acts: &mut Vec<Act>,
 ) {
-    let bottom = rect.bottom() - space::S12;
+    let bottom = rect.bottom() - space::S8;
     let area = Rect::from_min_max(
-        pos2(rect.left() + space::S14, bottom - size::CONTROL_SMALL),
+        pos2(rect.left() + space::S6, bottom - size::CONTROL_SMALL),
         pos2(rect.right() - space::S10, bottom),
     );
     let mut line = ui.new_child(
@@ -264,15 +270,25 @@ fn actions(
         {
             acts.push(Act::Connect(row.id));
         }
-    } else if row.primary == history::Primary::ViewReason {
-        if theme::secondary_button(&mut main, p, s.view_reason, small, true).clicked() {
-            acts.push(Act::Reason(row.id));
-        }
-    } else if theme::row_primary_button(&mut main, p, label, small, hot)
-        .on_hover_text(s.remote_control)
-        .clicked()
-    {
-        acts.push(Act::Connect(row.id));
+        return;
+    }
+    let (caption, color, action) = match row.primary {
+        history::Primary::ViewReason => (s.view_reason, p.muted, Act::Reason(row.id)),
+        history::Primary::Connect => (label, p.link(), Act::Connect(row.id)),
+    };
+    let button = egui::Button::new(text(caption, small.font(), Weight::Semibold).color(color))
+        .frame_when_inactive(false)
+        .corner_radius(radius::CONTROL)
+        .min_size(vec2(0., small.height()));
+    main.spacing_mut().button_padding.x = space::S8;
+    let response = main.add(button);
+    let tip = if row.primary == history::Primary::Connect {
+        s.remote_control
+    } else {
+        &row.status_detail
+    };
+    if response.on_hover_text(tip).clicked() {
+        acts.push(action);
     }
 }
 
@@ -300,6 +316,30 @@ mod tests {
     }
 
     fn click(x: f32, s: &Strings, online: bool, open: OpenState) -> Vec<Act> {
+        let pos = pos2(x, HEIGHT - 28.);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        interact(
+            s,
+            online,
+            open,
+            vec![
+                vec![egui::Event::PointerMoved(pos), button(true)],
+                vec![button(false)],
+            ],
+        )
+    }
+
+    fn interact(
+        s: &Strings,
+        online: bool,
+        open: OpenState,
+        frames: Vec<Vec<egui::Event>>,
+    ) -> Vec<Act> {
         let ctx = egui::Context::default();
         let _ = theme::install(&ctx);
         let row = history::Row {
@@ -328,19 +368,8 @@ mod tests {
             },
             side_enabled: online,
         };
-        let pos = pos2(x, HEIGHT - 28.);
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
         let mut acts = Vec::new();
-        for events in [
-            vec![],
-            vec![egui::Event::PointerMoved(pos), button(true)],
-            vec![button(false)],
-        ] {
+        for events in std::iter::once(vec![]).chain(frames) {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -367,6 +396,45 @@ mod tests {
             });
         }
         acts
+    }
+
+    #[test]
+    fn focused_cards_accept_keyboard_activation_but_a_single_pointer_click_is_safe() {
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let activate = |key, online, open| {
+            interact(
+                &ZH,
+                online,
+                open,
+                vec![vec![press(egui::Key::Tab)], vec![], vec![press(key)]],
+            )
+        };
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            let closed = OpenState::default();
+            assert!(matches!(
+                &activate(key, true, closed)[..],
+                [Act::Connect(_)]
+            ));
+            assert!(matches!(
+                &activate(key, false, closed)[..],
+                [Act::Reason(_)]
+            ));
+            let running = OpenState {
+                remote: true,
+                ..closed
+            };
+            assert!(matches!(
+                &activate(key, false, running)[..],
+                [Act::Connect(_)]
+            ));
+        }
+        assert!(click(3., &ZH, true, OpenState::default()).is_empty());
     }
 
     #[test]
