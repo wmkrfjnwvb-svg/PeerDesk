@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
@@ -206,7 +207,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                 },
             )
             // 保留 Surface 接收首帧，认证通过前不创建输入层。
-            if (!ui.connected) return@desktop
+            if (!ui.connected || ui.switchingFrom != null) return@desktop
             if (grant == null) {
                 Box(Modifier.fillMaxSize().pointerInput(Unit) {
                     detectTransformGestures { center, pan, zoom, _ ->
@@ -245,7 +246,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
             if (ui.ripples.isNotEmpty()) RippleLayer(ui.ripples, onIdle = vm::pruneRipples)
         }
 
-        if (!ui.connected) {
+        if (!ui.connected || ui.switchingFrom != null) {
             ConnectionProgress(ui, vm::disconnect)
             return@Box
         }
@@ -287,6 +288,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
 @Composable
 private fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
     val message = when {
+        ui.switchingFrom != null -> stringResource(R.string.monitor_switching)
         ui.reconnecting != null -> stringResource(R.string.session_retrying, ui.reconnecting.attempt)
         ui.route != Route.Unknown -> stringResource(R.string.session_verifying)
         else -> stringResource(R.string.session_connecting)
@@ -296,23 +298,29 @@ private fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Image(painterResource(R.drawable.ic_remote_pair), contentDescription = null)
-            if (ui.code.isNotEmpty()) {
+            if (ui.switchingFrom == null && ui.code.isNotEmpty()) {
                 Text(formatCode(ui.code), style = MaterialTheme.typography.headlineSmall, color = Color.White)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 CircularProgressIndicator(Modifier.size(16.dp), color = Color(0xFF85BCFF), strokeWidth = 2.dp)
-                Text(message, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFD4E1F3))
+                Text(
+                    message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodyMedium, color = Color(0xFFD4E1F3),
+                )
             }
             TextButton(
                 onClick = cancel,
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.textButtonColors(containerColor = Color(0xFF263852), contentColor = Color.White),
                 contentPadding = PaddingValues(horizontal = 26.dp, vertical = 10.dp),
-            ) { Text(stringResource(R.string.session_cancel)) }
+            ) {
+                Text(stringResource(if (ui.switchingFrom != null) R.string.toolbar_disconnect else R.string.session_cancel))
+            }
         }
     }
 }
@@ -364,7 +372,7 @@ private fun SessionControls(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        DisplayButton(ui, vm::changeDisplay, vm::changeViewOnly)
+        DisplayButton(ui, vm::changeDisplay, vm::changeViewOnly, vm::selectMonitor)
         if (ui.input != null) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }) {
             Box(
                 Modifier.background(if (imeVisible) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))

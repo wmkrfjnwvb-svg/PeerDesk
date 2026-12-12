@@ -176,13 +176,17 @@ class ScreenshotsTest {
         add(Shot("view-only-host", "session") { e ->
             Remote(e, session(e) { hostRestriction(true, 0) })
         })
+        add(Shot("monitor-switching", "session") { e ->
+            Remote(e, session(e) { startSwitch(1) }, placeholder = false)
+        })
         add(Shot("display-options", "session") { e ->
             val state = session(e) { copy(
-                displaySupport = display, quality = quality(fps = 28),
+                displaySupport = display, quality = quality(fps = 28), connectionGeneration = 1,
+                monitors = CoreEvent.Monitors(1, 0, listOf(Monitor(0, 0, 1920, 1080), Monitor(-1280, 0, 1280, 720))),
                 display = DisplayPreferences(FpsLimit.F60, PictureQuality.Hd, PictureMode.Design, ResolutionLimit.P1080),
             ) }
             Box(Modifier.fillMaxSize().background(Color(0xFF101C30)), contentAlignment = Alignment.Center) {
-                DisplayPanel(state, change = { false }, viewOnly = { false }, close = {})
+                DisplayPanel(state, change = { false }, viewOnly = { false }, selectMonitor = { _, _ -> false }, close = {})
             }
         })
         add(Shot("toolbar-network-router", "session") { e ->

@@ -25,6 +25,13 @@
     <!-- 会话设置 -->
     <string name="display_title">会话设置</string>
     <string name="display_close">关闭会话设置</string>
+    <string name="monitor_current">屏幕 %1$d / %2$d</string>
+    <string name="monitor_main">主屏幕 · %1$d</string>
+    <string name="monitor_number">屏幕 %1$d</string>
+    <string name="monitor_detail">%1$d × %2$d · (%3$d, %4$d)</string>
+    <string name="monitor_hint">切换屏幕时会短暂重连。</string>
+    <string name="monitor_failed">未能切换屏幕，请重试。</string>
+    <string name="monitor_switching">正在切换屏幕…</string>
     <string name="view_only">仅观看</string>
     <string name="view_only_active">仅观看 · 可在会话设置中恢复控制</string>
     <string name="view_only_hint">暂停本次会话的远程输入。仍可拖动画面、双指缩放。</string>

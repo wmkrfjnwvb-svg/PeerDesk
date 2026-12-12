@@ -27,6 +27,13 @@
     <!-- 会话设置 -->
     <string name="display_title">Session settings</string>
     <string name="display_close">Close session settings</string>
+    <string name="monitor_current">Screen %1$d of %2$d</string>
+    <string name="monitor_main">Main screen · %1$d</string>
+    <string name="monitor_number">Screen %1$d</string>
+    <string name="monitor_detail">%1$d × %2$d · (%3$d, %4$d)</string>
+    <string name="monitor_hint">Switching screens briefly reconnects this session.</string>
+    <string name="monitor_failed">Couldn’t switch screens. Try again.</string>
+    <string name="monitor_switching">Switching screens…</string>
     <string name="view_only">View only</string>
     <string name="view_only_active">View only · Resume control in session settings</string>
     <string name="view_only_hint">Pause remote input for this session. You can still drag to pan and pinch to zoom.</string>
