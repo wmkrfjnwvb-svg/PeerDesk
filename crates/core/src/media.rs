@@ -776,6 +776,13 @@ impl MediaSender {
             .stage_identities
             .get_or_insert_with(crate::stage_feedback::IdentityRing::default);
     }
+    /// 与接收端报告同帧、同参考、同格式的第一片交给网络的本机时间。
+    /// 未协商、身份已过期或尚未提交时均不可据此归因。
+    #[must_use]
+    pub fn stage_submitted_at(&self, identity: crate::stage_feedback::Identity) -> Option<Time> {
+        self.stage_identity(identity)?.first_submit
+    }
+
     fn stage_identity(
         &self,
         identity: crate::stage_feedback::Identity,

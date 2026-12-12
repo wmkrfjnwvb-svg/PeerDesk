@@ -1,8 +1,10 @@
 //! 被控端的一次会话：握手，按帧率发送画面，接收输入，接收文件。
 
+mod first_timing;
 mod startup;
 mod view;
 
+pub use first_timing::FirstFrameTiming;
 pub use startup::{serve_verified_startup, StartupReport};
 
 use std::path::PathBuf;
@@ -272,6 +274,8 @@ const CC_TICK: Duration = Duration::from_millis(25);
 /// 被控端会话的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostReport {
+    /// 首帧的本地阶段与匹配的对端解码报告。无反馈时不使用后续帧代填。
+    pub first_frame: Option<FirstFrameTiming>,
     /// 本单元接入后最后真实远端完成快照；不是解码/显示的独立证明。
     pub peer_stage: Option<peerdesk_core::stage_feedback::Observation>,
     /// 对端指纹。
@@ -782,6 +786,7 @@ impl Accepted {
         if stage_on {
             media.enable_stage_timing();
         }
+        let mut first_frame = first_timing::FirstFrame::new(link.now(), rtt_us);
         let mut peer_stage = peerdesk_core::stage_feedback::Latest::default();
         // 画面静止时定期探测链路，会话开始先探测再出第一幅画面（对端能测填充包的包串速率时）
         media.set_idle_probe(caps.has(Caps::PROBE_TRAIN));
@@ -882,6 +887,9 @@ impl Accepted {
                                 Ok(result) => {
                                     if result.stage == peerdesk_core::media::StageDisposition::Rejected {
                                         bad_datagrams = bad_datagrams.saturating_add(1);
+                                    }
+                                    if result.stage == peerdesk_core::media::StageDisposition::Accepted {
+                                        first_frame.accepted(&peer_stage, &media);
                                     }
                                     if let Some(again) = result.network {
                                         if let Some(j) = &journal {
@@ -1033,6 +1041,17 @@ impl Accepted {
                             break e.to_string();
                         }
                     };
+                    if stage_on && job.frame_id == 1 && !out.is_empty() {
+                        if let Some((bytes, _, _)) = info {
+                            first_frame.encoded(first_timing::Local {
+                                captured: captured_at,
+                                started: job.started,
+                                ready: link.now(),
+                                worker_us: took,
+                                bytes,
+                            });
+                        }
+                    }
                     if let Some(j) = &journal {
                         let now = link.now();
                         j.frame(now, frame_record(&job, took, &timing, info, changed, now.since(captured_at)));
@@ -1299,7 +1318,11 @@ impl Accepted {
             }
         }
         link.close("bye");
+        if let Some(timing) = first_frame.report() {
+            crate::note!(info, "首帧阶段（微秒，至解码报告返回）：{timing:?}");
+        }
         Ok(HostReport {
+            first_frame: first_frame.report(),
             peer_stage: peer_stage.get(),
             peer: *link.peer_fingerprint(),
             suite: Some(suite),
@@ -1561,6 +1584,7 @@ impl Accepted {
         let files = drain_file_tasks(file_tasks).await;
         link.close("bye");
         Ok(HostReport {
+            first_frame: None,
             peer_stage: None,
             peer: *link.peer_fingerprint(),
             suite: Some(suite),

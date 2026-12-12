@@ -209,8 +209,23 @@ async fn actual_session(mode: usize, stage_enabled: bool) -> TestResult {
     }
     if !stage_enabled {
         assert!(hr.peer_stage.is_none());
+        assert!(hr.first_frame.is_none());
         assert_eq!(cr.stage_added_wire_bytes, 0);
         return Ok(());
+    }
+    if mode == 0 {
+        let t = hr.first_frame.ok_or("首图没有解码反馈")?;
+        assert_eq!(t.result, DecodeResult::Picture);
+        assert!(t.encoded_bytes > 0);
+        assert!(t.decoder_worker_us.is_some());
+        assert_eq!(
+            t.media_to_report_us,
+            t.media_to_capture_us
+                + t.capture_to_job_us
+                + t.job_to_ready_us
+                + t.ready_to_submit_us
+                + t.submit_to_report_us
+        );
     }
     let observed = hr.peer_stage.ok_or("没有收到远端实际解码完成快照")?;
     let Record::ReceiveDone {
