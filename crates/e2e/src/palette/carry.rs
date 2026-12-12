@@ -8,6 +8,23 @@ pub(super) struct Reference {
 }
 
 impl Reference {
+    /// 独立首图只替换完整索引的编码；帧号、色表、后续引用和差分不变。
+    pub(super) fn rows_key(&self) -> Result<Vec<u8>, Error> {
+        let mut out = self.id.to_be_bytes().to_vec();
+        out.push(0);
+        out.extend(self.layer.compress_rows()?);
+        Ok(out)
+    }
+
+    pub(super) fn read_rows_key(bytes: &[u8], background: &Screen) -> Result<Self, Error> {
+        let (id, rest) = bytes.split_first_chunk::<4>().ok_or(INVALID)?;
+        let body = rest.strip_prefix(&[0]).ok_or(INVALID)?;
+        Ok(Self {
+            id: u32::from_be_bytes(*id),
+            layer: Layer::read_rows(body, background)?,
+        })
+    }
+
     pub(super) fn pack(&self, previous: Option<&Self>, key: bool) -> Result<Vec<u8>, Error> {
         let mut out = self.id.to_be_bytes().to_vec();
         let compatible = previous.filter(|last| {

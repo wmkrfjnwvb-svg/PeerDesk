@@ -46,7 +46,7 @@ impl Trials {
     }
 }
 
-fn sharp(source: &Screen, frame: &EncodedFrame) -> Result<bool, Error> {
+fn sharp(source: &Screen, frame: &EncodedFrame, mode: LayerMode) -> Result<bool, Error> {
     let (header, data) = FrameHeader::parse(&frame.payload)?;
     if !frame.key
         || !header.key
@@ -54,7 +54,7 @@ fn sharp(source: &Screen, frame: &EncodedFrame) -> Result<bool, Error> {
     {
         return Err(INVALID);
     }
-    let mut decoder = Decoder::new(true)?;
+    let mut decoder = Decoder::new(mode)?;
     let restored = decoder.decode(&header, data)?.ok_or(INVALID)?;
     let db = luma_psnr(restored, source);
     Ok(db.is_finite() && db >= SHARP_DB)
@@ -67,12 +67,19 @@ impl Encoder {
         source: &Screen,
         budget: usize,
     ) -> Result<EncodedFrame, Error> {
-        let split = Layer::split(source, self.mode == LayerMode::CheckedRamp)?;
+        let split = Layer::split(
+            source,
+            matches!(self.mode, LayerMode::CheckedRamp | LayerMode::CheckedRows),
+        )?;
         let (bg, reference, base) = match split {
             Some((bg, layer, base)) => (Some(bg), Some(Reference { id, layer }), base),
             None => (None, None, 0),
         };
-        let packed = reference.as_ref().map(|r| r.pack(None, true)).transpose()?;
+        let packed = match reference.as_ref() {
+            Some(r) if self.mode == LayerMode::CheckedRows => Some(r.rows_key()?),
+            Some(r) => Some(r.pack(None, true)?),
+            None => None,
+        };
         let mut fallback = [28, 25, 20, peerdesk_media::qp::MIN_QP].into_iter();
         loop {
             let mut frame = self
@@ -83,7 +90,7 @@ impl Encoder {
             if let Some(data) = &packed {
                 attach(&mut frame, data, source)?;
             }
-            if sharp(source, &frame)? {
+            if sharp(source, &frame, self.mode)? {
                 self.recovery.key(frame.qp);
                 self.base = base;
                 self.previous = reference;
@@ -136,7 +143,7 @@ mod tests {
         let (header, data) = FrameHeader::parse(&key.payload)?;
         let first = dec.decode(&header, data)?.ok_or(INVALID)?;
         assert!(luma_psnr(first, original) >= SHARP_DB);
-        assert!(sharp(&Screen::new(4, 4, 0), &key).is_err());
+        assert!(sharp(&Screen::new(4, 4, 0), &key, LayerMode::Checked).is_err());
         // 明确制造下一帧。无变化时允许编码器主动结束补细节。
         let mut moved = original.clone();
         moved.fill(48, 48, 96, 48, 0x101010);
@@ -151,6 +158,43 @@ mod tests {
     }
 
     #[test]
+    fn rows_shrink_the_key_without_changing_any_decoded_pixel_or_following_frame(
+    ) -> Result<(), Error> {
+        fn encode_pair(
+            original: &Screen,
+            mode: LayerMode,
+        ) -> Result<(Vec<u8>, Screen, Screen), Error> {
+            let encoder = H264Encoder::new(30)
+                .with_hardware(software_only)
+                .with_soft_backend(Box::new(
+                    peerdesk_media::soft::OpenH264Backend::experimental_main_cabac(),
+                ))
+                .with_startup_qp(Some(30));
+            let (mut enc, mut dec) = super::super::codecs(encoder, mode, Trials::default())?;
+            let key = enc.encode(1, original, true, 5000)?.ok_or(INVALID)?;
+            let (h, body) = FrameHeader::parse(&key.payload)?;
+            let first = dec.decode(&h, body)?.ok_or(INVALID)?.clone();
+            let mut moved = original.clone();
+            moved.fill(48, 48, 96, 48, 0x101010);
+            let next = enc.encode(2, &moved, true, 60000)?.ok_or(INVALID)?;
+            let (h, body) = FrameHeader::parse(&next.payload)?;
+            let second = dec.decode(&h, body)?.ok_or(INVALID)?.clone();
+            Ok((key.payload, first, second))
+        }
+        let desk = RealisticDesktop::new(1440, 900, 1)?;
+        let source = desk.screen();
+        let (old, first, second) = encode_pair(source, LayerMode::CheckedRamp)?;
+        let (rows, restored, following) = encode_pair(source, LayerMode::CheckedRows)?;
+        assert!(rows.len() < old.len());
+        assert!(first == restored && second == following);
+        assert!(luma_psnr(&restored, source) >= SHARP_DB);
+        let (h, body) = FrameHeader::parse(&rows)?;
+        let mut old_decoder = Decoder::new(LayerMode::CheckedRamp)?;
+        assert!(old_decoder.decode(&h, body).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn solid_color_without_indices_is_also_verified() -> Result<(), Error> {
         let encoder = H264Encoder::new(30)
             .with_hardware(software_only)
@@ -160,7 +204,7 @@ mod tests {
         let key = enc.encode(1, &source, true, 3000)?.ok_or(INVALID)?;
         let (_, data) = FrameHeader::parse(&key.payload)?;
         assert!(super::super::separate(data)?.1.is_none());
-        assert!(sharp(&source, &key)?);
+        assert!(sharp(&source, &key, LayerMode::Checked)?);
         Ok(())
     }
 }

@@ -79,7 +79,7 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             (24, true)
         }
         "cabac25" => (25, true),
-        "arrival-ramp" | "verified-ramp" | "verified-layer" => (30, true),
+        "arrival-rows" | "arrival-ramp" | "verified-ramp" | "verified-layer" => (30, true),
         "arrival28" => (28, true),
         "carry25" => (25, true),
         "carry27" => (27, true),
@@ -94,7 +94,7 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
     Ok(Startup {
         qp,
         early_feedback: Some(match name {
-            "arrival-ramp" | "arrival28" => FlightPolicy::ArrivalClock,
+            "arrival-rows" | "arrival-ramp" | "arrival28" => FlightPolicy::ArrivalClock,
             "retry24" => FlightPolicy::Reprobe,
             "guard24" => FlightPolicy::Deadline,
             "wire24" => FlightPolicy::Wire,
@@ -109,6 +109,7 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
         layer: match name {
             "verified-layer" => LayerMode::Checked,
             "arrival-ramp" | "verified-ramp" => LayerMode::CheckedRamp,
+            "arrival-rows" => LayerMode::CheckedRows,
             "arrival28" => LayerMode::Continuous,
             _ if name.starts_with("carry") => LayerMode::Continuous,
             _ if name.starts_with("palette") => LayerMode::First,
@@ -224,6 +225,10 @@ mod tests {
         }
         assert!(experiment("").is_err());
         assert!(experiment("cabac26").is_err());
+        let rows = experiment("arrival-rows")?;
+        assert_eq!(rows.layer, LayerMode::CheckedRows);
+        assert_eq!(rows.early_feedback, Some(FlightPolicy::ArrivalClock));
+        assert!(rows.main_cabac && rows.qp == 30);
         assert_eq!(
             experiment("retry24")?.early_feedback,
             Some(FlightPolicy::Reprobe)

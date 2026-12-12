@@ -38,7 +38,7 @@ pub(super) fn codecs(
         base: 0,
         recovery: Recovery::default(),
     };
-    Ok((Box::new(encoder), Box::new(Decoder::new(carry)?)))
+    Ok((Box::new(encoder), Box::new(Decoder::new(mode)?)))
 }
 
 struct Encoder {
@@ -208,16 +208,16 @@ impl VideoEncoder for Encoder {
 struct Decoder {
     inner: H264Decoder,
     overlay: Option<Screen>,
-    carry: bool,
+    mode: LayerMode,
     previous: Option<Reference>,
 }
 
 impl Decoder {
-    fn new(carry: bool) -> Result<Self, Error> {
+    fn new(mode: LayerMode) -> Result<Self, Error> {
         Ok(Self {
             inner: H264Decoder::new()?,
             overlay: None,
-            carry,
+            mode,
             previous: None,
         })
     }
@@ -226,7 +226,9 @@ impl Decoder {
 impl VideoDecoder for Decoder {
     fn decode(&mut self, header: &FrameHeader, data: &[u8]) -> Result<Option<&Screen>, Error> {
         let (h264, layer) = separate(data)?;
-        if layer.is_some() && ((!header.key && !self.carry) || header.codec != Codec::H264) {
+        if layer.is_some()
+            && ((!header.key && self.mode == LayerMode::First) || header.codec != Codec::H264)
+        {
             return Err(INVALID);
         }
         let Some(background) = self.inner.decode(header, h264)? else {
@@ -236,9 +238,12 @@ impl VideoDecoder for Decoder {
             return Ok(None);
         };
         self.overlay = match layer {
-            Some(data) if self.carry => {
-                let received =
-                    Reference::unpack(data, background, self.previous.take(), header.key)?;
+            Some(data) if self.mode != LayerMode::First => {
+                let received = if self.mode == LayerMode::CheckedRows && header.key {
+                    Reference::read_rows_key(data, background)?
+                } else {
+                    Reference::unpack(data, background, self.previous.take(), header.key)?
+                };
                 let image = received.layer.apply(background)?;
                 self.previous = Some(received);
                 Some(image)

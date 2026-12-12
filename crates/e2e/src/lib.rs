@@ -2008,11 +2008,13 @@ pub enum LayerMode {
     Checked,
     /// 核验整幅回解，另外允许以各通道的行增量描述渐变色。
     CheckedRamp,
+    /// 渐变色与整幅回解不变，在首张独立色表上另试无损行复制。
+    CheckedRows,
 }
 
 impl LayerMode {
     fn checked(self) -> bool {
-        matches!(self, Self::Checked | Self::CheckedRamp)
+        matches!(self, Self::Checked | Self::CheckedRamp | Self::CheckedRows)
     }
 }
 
