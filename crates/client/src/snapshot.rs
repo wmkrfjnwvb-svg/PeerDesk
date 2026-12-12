@@ -54,7 +54,11 @@ pub(crate) fn select(
 }
 
 /// 工具只接受显式列出的参数。解析失败也不能把参数或底层错误回显给调用方。
-pub(crate) fn tool_args(args: &[String], allowed: &[&str]) -> Result<Vec<String>, Failure> {
+pub(crate) fn tool_args(
+    args: &[String],
+    marker: &str,
+    allowed: &[&str],
+) -> Result<Vec<String>, Failure> {
     let mut seen = std::collections::BTreeSet::new();
     let mut filtered = Vec::new();
     for arg in args {
@@ -62,7 +66,7 @@ pub(crate) fn tool_args(args: &[String], allowed: &[&str]) -> Result<Vec<String>
             if !seen.insert(arg.as_str()) {
                 return Err(Failure::Usage);
             }
-            if arg == "--json" {
+            if arg == marker {
                 continue;
             }
             if !allowed.contains(&arg.as_str()) {
@@ -71,7 +75,7 @@ pub(crate) fn tool_args(args: &[String], allowed: &[&str]) -> Result<Vec<String>
         }
         filtered.push(arg.clone());
     }
-    if !seen.contains("--json") {
+    if !seen.contains(marker) {
         return Err(Failure::Usage);
     }
     Ok(filtered)
@@ -246,6 +250,7 @@ mod tool_tests {
         let args = |s: &str| {
             tool_args(
                 &s.split_whitespace().map(str::to_owned).collect::<Vec<_>>(),
+                "--json",
                 &["--out"],
             )
         };

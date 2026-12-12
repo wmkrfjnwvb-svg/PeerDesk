@@ -24,6 +24,7 @@ pub fn data_dir() -> std::path::PathBuf {
 }
 mod hwcheck;
 mod local;
+mod mcp;
 mod redact;
 mod remote;
 mod screen_check;
@@ -63,6 +64,9 @@ const USAGE: &str = "\
   host [选项]             作为被控端等待连接
   connect <地址> [选项]   作为控制端直接连接被控端
   connect --server <地址> --device <设备码> [选项]
+  mcp --allow-screenshot <地址> --pin <设备指纹>
+  mcp --allow-screenshot --server <地址> --server-pin <服务器指纹> --device <设备指纹>
+                          本地标准输入输出，只授权上面指定的设备截图一次，密码从 PEERDESK_PASSWORD 读取
   netcheck [--server <地址> [--server-pin <指纹>]]
                           网络体检：NAT 类型、本机到路由器和服务器的延迟、IPv6
                           通过服务器找到被控端：先试直连（打洞），不通再走中继
@@ -323,6 +327,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
         "sim" => cmd_sim(rest, out),
         "host" => return remote::host(rest, out),
         "connect" => return remote::connect(rest, out),
+        "mcp" => return mcp::run(rest, out),
         "bench-transport" => return remote::bench(rest, out),
         "netcheck" => return remote::netcheck(rest, out),
         "screen-check" => return screen_check::screen_check(rest, out),

@@ -134,7 +134,7 @@ fn check_with(
 ) -> u8 {
     if args.iter().any(|arg| arg == "--json") {
         let result = (|| {
-            let values = snapshot::tool_args(args, &["--out", "--display", "--region"])?;
+            let values = snapshot::tool_args(args, "--json", &["--out", "--display", "--region"])?;
             let parsed = parse(&values).map_err(|_| Failure::Usage)?;
             let path = snapshot::output(parsed.out.as_deref())?;
             let display = parsed.display;

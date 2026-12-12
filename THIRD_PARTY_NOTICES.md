@@ -478,3 +478,37 @@ SOFTWARE.
 `crates/media/src/vadl.rs` 用“转发桩 + `dlopen`/`dlsym` 填槽”的办法让 libva、libgbm 在运行时才加载，思路来自
 [Implib.so](https://github.com/yugr/Implib.so)（MIT）。桩的汇编和加载代码是本仓库自己写的，没有使用它的代码，所以不需要附带它的许可证文本；
 在这里写明出处。
+
+## 本地 MCP 的消息和图片编码
+
+| 依赖 | 用途 | 使用的许可证 |
+|---|---|---|
+| [serde_json](https://github.com/serde-rs/json) 1.0 | JSON-RPC 消息解析与生成 | MIT OR Apache-2.0，采用 Apache-2.0 |
+| [base64](https://github.com/marshallpierce/rust-base64) 0.22 | 编码 PNG 图片内容 | MIT OR Apache-2.0，采用 Apache-2.0 |
+| [zmij](https://github.com/dtolnay/zmij) 1.0 | serde_json 的数字转换依赖 | MIT，原文如下 |
+
+```text
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
