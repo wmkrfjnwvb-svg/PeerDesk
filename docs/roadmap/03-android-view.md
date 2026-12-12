@@ -4,9 +4,9 @@
 
 桌面端把使用模式、画质、帧率和分辨率放在观看会话里。手机原有 `SessionScreen` 只能看链路统计、开键盘和操作工具栏。把菜单放在本次远程会话里，可以在换网时及时降档，也能避免把一个设备的设置误用到下一台。
 
-- [桌面画质菜单](../../crates/client/src/gui/viewer/quality.rs) 区分观看端请求、被控端设置和实际结果。[核心策略](../../crates/core/src/view_picture.rs) 同时处理模式和画质，受被控端预算约束。手机当前能知道哪些选项可用，不能从一次 JNI 返回推断被控端已经采用哪一档。
-- [链路质量](../../crates/net/src/controller.rs) 的 `LinkQuality` 每秒报告显示帧数和尺寸。面板单列最近画面统计。画面静止时帧率可为零，没有有效尺寸时省去这行。
-- [会话事件](../../crates/net/src/viewer.rs) 中，`Connected` 先于验证成功的 `Peer`。原有 `UiState.connected` 在迁移中保留旧桌面和设备名，不能直接拿它判断新连接是否支持显示控制。
+- [桌面画质菜单](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/4d3d80f8ac78a470d83cb7aad644f664857c26f2/crates/client/src/gui/viewer/quality.rs) 区分观看端请求、被控端设置和实际结果。[核心策略](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/4d3d80f8ac78a470d83cb7aad644f664857c26f2/crates/core/src/view_picture.rs) 同时处理模式和画质，受被控端预算约束。手机当前能知道哪些选项可用，不能从一次 JNI 返回推断被控端已经采用哪一档。
+- [链路质量](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/4d3d80f8ac78a470d83cb7aad644f664857c26f2/crates/net/src/controller.rs) 的 `LinkQuality` 每秒报告显示帧数和尺寸。面板单列最近画面统计。画面静止时帧率可为零，没有有效尺寸时省去这行。
+- [会话事件](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/4d3d80f8ac78a470d83cb7aad644f664857c26f2/crates/net/src/viewer.rs) 中，`Connected` 先于验证成功的 `Peer`。原有 `UiState.connected` 在迁移中保留旧桌面和设备名，不能直接拿它判断新连接是否支持显示控制。
 - 界面参考 UI/UX Pro Max 的移动触控目标、失败提示、Compose 主题与无障碍建议。用 [Compose 单选语义](https://developer.android.com/develop/ui/compose/components/radio-button) 让整块选项可以触发和朗读，选中项同时有底色和勾号。
 
 ## 交互和数据
@@ -19,7 +19,7 @@
 | 画质与模式 · 2 | 自动、流畅、高清、超清、原画依次为 0–4，设计模式加 16 | 每次带完整组合。原画仍有损压缩。 |
 | 传输尺寸 · 3 | 0 适应屏幕，1 跟随被控端原始，720、1080、1440、2160 为上限 | 只调整传输画面，不改变远程显示器分辨率。 |
 
-`Connected` 和 `Reconnecting` 清掉显示能力，保留本次会话选择。`Peer` 开始一轮空能力，之后按 `display` 的三个布尔值更新快照。缺字段、类型错误、旧端没有公告均不开放对应项目。用户点击时由 [DisplayPreferences.kt](../../android/app/src/main/java/ai/peerdesk/app/DisplayPreferences.kt) 再核对能力。核心拒绝时，保留此前选择并在对应行下提示失败，可再次点击重试。核心接收请求后才更新勾选，重连重发由核心负责。结束会话清空选择，不写本地存储。
+`Connected` 和 `Reconnecting` 清掉显示能力，保留本次会话选择。`Peer` 开始一轮空能力，之后按 `display` 的三个布尔值更新快照。缺字段、类型错误、旧端没有公告均不开放对应项目。用户点击时由 [DisplayPreferences.kt](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/4d3d80f8ac78a470d83cb7aad644f664857c26f2/android/app/src/main/java/ai/peerdesk/app/DisplayPreferences.kt) 再核对能力。核心拒绝时，保留此前选择并在对应行下提示失败，可再次点击重试。核心接收请求后才更新勾选，重连重发由核心负责。结束会话清空选择，不写本地存储。
 
 ## 2026-12-12 实施与验证记录
 
