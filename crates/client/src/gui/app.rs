@@ -254,8 +254,6 @@ struct App {
     book_error: Option<String>,
     /// 哪一行的“更多操作”菜单开着（鼠标移开后这一行的按钮也要留着）。
     menu_open: Option<Id>,
-    /// 连接表单里显示指纹核对那一行。
-    show_pin: bool,
     /// 下一帧把光标放进地址框、密码框。
     focus_addr: bool,
     focus_password: bool,
@@ -280,6 +278,8 @@ struct App {
     toast: Option<(String, Instant)>,
     /// 连接表单的错误（显示在连接按钮下面，改了输入就消失）。
     form_error: Option<String>,
+    /// 连接密码缺失时的错误（显示在密码框下面）。
+    password_error: Option<String>,
     status_text: String,
     status_since: Instant,
     perms: peerdesk_platform::PermissionStatus,
@@ -955,6 +955,16 @@ impl App {
                 remote |= enter(&r, ui);
                 if r.changed() {
                     self.form_error = None;
+                    self.password_error = None;
+                    self.form_password.clear();
+                    let known = self
+                        .book
+                        .devices()
+                        .iter()
+                        .map(|d| (d.addr.as_str(), d.pin.as_str()))
+                        .collect::<Vec<_>>();
+                    self.form.pin =
+                        super::form::saved_pin(&self.form.addr, &known, s).unwrap_or_default();
                 }
                 // 填错了（空的、不是设备码）：错误就写在输入框下面，不弹窗
                 if let Some(e) = &self.form_error {
@@ -979,11 +989,20 @@ impl App {
                 let _ = muted(ui, p, s.password);
                 let r = big_input(ui, p, &mut self.form_password, s.home_password_hint, true);
                 remote |= enter(&r, ui);
+                if r.changed() {
+                    self.password_error = None;
+                }
+                if let Some(e) = &self.password_error {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::WARNING).color(p.problem.solid));
+                        ui.add(egui::Label::new(RichText::new(e).color(p.problem.text)).wrap());
+                    });
+                }
                 if self.focus_password {
                     self.focus_password = false;
                     r.request_focus();
                 }
-                // 记住密码：加密保存在本机（系统钥匙串用不了时不能勾，悬停说明原因）；直连地址可以核对指纹
+                // 记住密码：加密保存在本机（系统钥匙串用不了时不能勾，悬停说明原因）
                 ui.horizontal(|ui| {
                     let blocked = match &self.vault {
                         Some(Err(e)) => Some(e.to_string()),
@@ -1001,18 +1020,7 @@ impl App {
                             let _ = r.on_hover_text(s.remember_password_tip);
                         }
                     }
-                    // “核对指纹”和它同一行，靠右
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !self.show_pin && link_button(ui, p, s.verify_fingerprint).clicked() {
-                            self.show_pin = true;
-                        }
-                    });
                 });
-                if self.show_pin || !self.form.pin.is_empty() {
-                    let _ = muted(ui, p, s.pin);
-                    let r = big_input(ui, p, &mut self.form.pin, "", false);
-                    remote |= enter(&r, ui);
-                }
                 // 远程控制是主按钮；终端、文件是图标按钮（和下面列表行里一样），悬停有说明。三个一行
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = space::S8;
@@ -1483,7 +1491,6 @@ impl App {
             editing: None,
             book_error: None,
             menu_open: None,
-            show_pin: false,
             focus_addr,
             focus_password: false,
             server: ServerSettings::load(&data_dir),
@@ -1533,6 +1540,7 @@ impl App {
             show_password: false,
             toast: None,
             form_error: None,
+            password_error: None,
             status_text: String::new(),
             status_since: Instant::now(),
             perms,
@@ -1709,6 +1717,7 @@ impl App {
         // 进度和失败原因显示在连接表单下面（见 `connect_feedback`），不再另外写一条状态；
         // 只开终端、文件的连接没有观看窗口，进度和失败原因由它的窗口自己说
         self.form_error = None;
+        self.password_error = None;
         let book_addr = remember.as_ref().map(|r| r.addr.clone());
         let mut viewer = Viewer::with_purpose(self.serial, title.clone(), handle, intent.purpose())
             .with_origin(super::launch::Origin { target, password });
@@ -1819,8 +1828,15 @@ impl App {
     }
 
     fn connect_from_form(&mut self) {
+        self.password_error = None;
         match self.form.target(self.s, self.server.server(self.s)) {
             Ok(mut target) => {
+                if let Err(e) = super::form::require_password(&self.form_password, self.s) {
+                    self.password_error = Some(e);
+                    self.focus_password = true;
+                    return;
+                }
+
                 if let Target::Device { account, .. } = &mut target {
                     account.clone_from(&self.server.account);
                 }
@@ -2349,6 +2365,7 @@ impl App {
         self.form.addr = device.code().0;
         self.form.pin = device.pin;
         self.form_error = None;
+        self.password_error = None;
         // 终端、文件：已经有能用的会话就直接用它（不用再输密码、再连一次）
         if intent != Intent::Remote && self.reuse_session(intent) {
             return;
@@ -2360,6 +2377,7 @@ impl App {
             self.launch.set(&device.addr, intent);
         }
         if self.form_password.is_empty() {
+            self.page = Page::Home;
             self.focus_password = true;
         } else {
             self.connect_from_form();

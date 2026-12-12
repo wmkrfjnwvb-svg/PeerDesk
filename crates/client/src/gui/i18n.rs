@@ -197,7 +197,6 @@ pub struct Strings {
     pub registered: &'static str,
     pub connect_title: &'static str,
     pub remote_addr: &'static str,
-    pub pin: &'static str,
     pub connect: &'static str,
     pub recent: &'static str,
     pub via_server: &'static str,
@@ -296,6 +295,8 @@ pub struct Strings {
     pub err_bad_pin: &'static str,
     pub err_bad_server: &'static str,
     pub err_need_target: &'static str,
+    /// 直接连接时必须填写密码。
+    pub err_need_password: &'static str,
     /// 设备码。
     pub device_code: &'static str,
     /// 保存。
@@ -340,8 +341,6 @@ pub struct Strings {
     pub connect_heading: &'static str,
     /// 按钮：连上以后打开文件管理。
     pub send_files: &'static str,
-    /// 文字按钮：指纹核对等高级选项。
-    pub verify_fingerprint: &'static str,
     /// 连接进度：`{target}` 是设备码或名字。
     pub connecting_to: &'static str,
     /// 没连上的开头：`{target}` 是设备码或名字，后面接原因。
@@ -1357,7 +1356,6 @@ pub const ZH: Strings = Strings {
     registered: "已在服务器登记，设备码",
     connect_title: "连接",
     remote_addr: "对方设备码或地址",
-    pin: "核对指纹（可选）",
     connect: "连接",
     recent: "最近连接",
     via_server: "本机在服务器上登记、得到设备码；连接别人时也用它按设备码查找。默认用官方服务器，什么都不用填。",
@@ -1421,6 +1419,7 @@ pub const ZH: Strings = Strings {
     err_bad_pin: "指纹应当是 64 个十六进制字符（可以从对方界面上复制）",
     err_bad_server: "服务器地址的格式应当是 IP:端口",
     err_need_target: "请输入设备码或地址",
+    err_need_password: "请输入临时密码或安全密码",
     device_code: "设备码",
     save: "保存",
     saved: "服务器设置已保存",
@@ -1443,7 +1442,6 @@ pub const ZH: Strings = Strings {
     go_settings: "去设置",
     connect_heading: "连接另一台电脑",
     send_files: "传文件",
-    verify_fingerprint: "核对指纹",
     connecting_to: "正在连接 {target}",
     connect_failed: "没连上 {target}：",
     cancel: "取消",
@@ -1733,7 +1731,7 @@ pub const ZH: Strings = Strings {
     home_password_note: "密码重启后不变，点刷新才换；换了以后旧密码马上失效，已经连着的会话不受影响。",
     home_connect_title: "连接远程电脑",
     home_code_or_addr: "设备码或地址",
-    home_password_hint: "信任这台电脑时可不填",
+    home_password_hint: "临时密码或安全密码",
     remote_control: "远程控制",
     recent_title: "最近连接",
     recent_count: "{n} 台",
@@ -1980,7 +1978,6 @@ pub const EN: Strings = Strings {
     registered: "Registered on the server, device code",
     connect_title: "Connect",
     remote_addr: "Device code or address",
-    pin: "Pin fingerprint (optional)",
     connect: "Connect",
     recent: "Recent",
     via_server: "This device registers on the server to get a device code, and looks up other devices by code there. The official server is used by default; nothing to fill in.",
@@ -2044,6 +2041,7 @@ pub const EN: Strings = Strings {
     err_bad_pin: "A fingerprint is 64 hex characters (copy it from the other device)",
     err_bad_server: "Use the form IP:port for the server",
     err_need_target: "Enter the other device's code or address",
+    err_need_password: "Enter a temporary or security password",
     device_code: "Device code",
     save: "Save",
     saved: "Server settings saved",
@@ -2066,7 +2064,6 @@ pub const EN: Strings = Strings {
     go_settings: "Open settings",
     connect_heading: "Connect to another computer",
     send_files: "Send files",
-    verify_fingerprint: "Verify fingerprint",
     connecting_to: "Connecting to {target}",
     connect_failed: "Could not connect to {target}: ",
     cancel: "Cancel",
@@ -2356,7 +2353,7 @@ pub const EN: Strings = Strings {
     home_password_note: "The password stays the same after a restart; refresh it to change it. The old one stops working at once, but sessions already connected are not affected.",
     home_connect_title: "Connect to a remote computer",
     home_code_or_addr: "Device code or address",
-    home_password_hint: "Optional for trusted computers",
+    home_password_hint: "Temporary password or security password",
     remote_control: "Remote control",
     recent_title: "Recent connections",
     recent_count: "{n} devices",

@@ -23,6 +23,30 @@ pub fn parse_port(text: &str, s: &Strings) -> Result<u16, String> {
     }
 }
 
+/// 通过连接表单直接发起连接时，必须提供对端的密码。
+pub fn require_password(password: &str, s: &Strings) -> Result<(), String> {
+    if password.is_empty() {
+        Err(s.err_need_password.to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+/// 地址改变时，只沿用设备簿中与当前设备码或直连地址匹配的指纹。
+pub fn saved_pin(addr: &str, known: &[(&str, &str)], s: &Strings) -> Option<String> {
+    if let Some(code) = parse_code(addr.trim()) {
+        return known
+            .iter()
+            .find(|(known_addr, _)| parse_code(known_addr) == Some(code))
+            .map(|(_, pin)| (*pin).to_owned());
+    }
+    let addr = parse_addr(addr, s.err_bad_addr).ok()?;
+    known
+        .iter()
+        .find(|(known_addr, _)| parse_addr(known_addr, s.err_bad_addr).ok() == Some(addr))
+        .map(|(_, pin)| (*pin).to_owned())
+}
+
 /// `IP:端口`，或者只有 IP（用默认端口）。IPv6 写成 `[::1]:4433` 或者不带端口的 `::1`。
 pub fn parse_addr(text: &str, bad: &str) -> Result<SocketAddr, String> {
     let text = text.trim();
@@ -51,30 +75,21 @@ pub fn parse_pin(text: &str, s: &Strings) -> Result<Option<Fingerprint>, String>
 /// 连接表单。
 #[derive(Debug, Clone, Default)]
 pub struct ConnectForm {
-    /// 对方的设备码，或者 `地址:端口`，或者设备指纹。
+    /// 对方的设备码或 `地址:端口`。
     pub addr: String,
     /// 要核对的指纹（直连地址时可选）。
     pub pin: String,
 }
 
 impl ConnectForm {
-    /// 解析成连接目标。设备码和指纹要通过 `server` 查找（没填自己的服务器时是官方服务器；
+    /// 解析成连接目标。设备码要通过 `server` 查找（没填自己的服务器时是官方服务器；
     /// 自己的服务器填错了是错误说明，只有按设备码连接时才报，直接连 IP 不受影响）。
     pub fn target(&self, s: &Strings, server: Result<Server, String>) -> Result<Target, String> {
         let text = self.addr.trim();
         if text.is_empty() {
             return Err(s.err_need_target.to_owned());
         }
-        let lookup = parse_code(text).map(Lookup::Code).or_else(|| {
-            let hex: String = text
-                .chars()
-                .filter(|c| !c.is_whitespace() && *c != ':')
-                .collect();
-            (hex.len() == 64)
-                .then(|| parse_hex(&hex.to_ascii_lowercase()).ok())
-                .flatten()
-                .map(Lookup::Device)
-        });
+        let lookup = parse_code(text).map(Lookup::Code);
         match lookup {
             Some(device) => Ok(Target::Device {
                 server: server?,
@@ -195,17 +210,58 @@ mod tests {
                 account: String::new(),
             })
         );
-        // 指纹也可以
+        // 指纹只能在后台核对身份，不能当作用户输入的连接地址。
         form.addr = fp.to_uppercase();
-        assert_eq!(form.remembered(), fp.to_uppercase());
         assert_eq!(
             form.target(&EN, Ok(server)),
-            Ok(Target::Device {
-                server,
-                device: Lookup::Device([0xCD; 32]),
-                policy: PathPolicy::Auto,
-                account: String::new(),
+            Err(EN.err_bad_addr.to_owned())
+        );
+        form.addr = "10.0.0.2".into();
+        form.pin = fp;
+        assert_eq!(
+            form.target(&EN, Ok(server)),
+            Ok(Target::Addr {
+                addr: "10.0.0.2:4433".parse().unwrap(),
+                pin: Some([0xCD; 32]),
             })
         );
+    }
+
+    #[test]
+    fn direct_connection_requires_password() {
+        assert_eq!(
+            require_password("", &ZH),
+            Err(ZH.err_need_password.to_owned())
+        );
+        assert_eq!(
+            require_password("", &EN),
+            Err(EN.err_need_password.to_owned())
+        );
+        assert_eq!(require_password("temporary", &ZH), Ok(()));
+        assert_eq!(require_password("security", &EN), Ok(()));
+        assert_eq!(ZH.home_password_hint, "临时密码或安全密码");
+        assert_eq!(
+            EN.home_password_hint,
+            "Temporary password or security password"
+        );
+    }
+
+    #[test]
+    fn changing_target_reuses_only_its_saved_fingerprint() {
+        let known = [
+            ("10.0.0.2", "aa".repeat(32)),
+            ("123456789", "bb".repeat(32)),
+        ];
+        let known: Vec<(&str, &str)> = known
+            .iter()
+            .map(|(addr, pin)| (*addr, pin.as_str()))
+            .collect();
+
+        assert_eq!(
+            saved_pin("10.0.0.2:4433", &known, &ZH),
+            Some("aa".repeat(32))
+        );
+        assert_eq!(saved_pin("123 456 789", &known, &ZH), Some("bb".repeat(32)));
+        assert_eq!(saved_pin("10.0.0.3", &known, &ZH), None);
     }
 }
