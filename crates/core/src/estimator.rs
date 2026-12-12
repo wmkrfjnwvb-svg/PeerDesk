@@ -820,9 +820,12 @@ impl EstimatorKind {
         max_bps: u64,
     ) -> Box<dyn RateEstimator> {
         match self {
-            Self::FrameV1 => Box::new(crate::framecc::FrameCc::new(
-                profile, start_bps, min_bps, max_bps,
-            )),
+            Self::FrameV1 => {
+                let cc = crate::framecc::FrameCc::new(profile, start_bps, min_bps, max_bps);
+                #[cfg(feature = "defer-steady-frame")]
+                let cc = cc.defer_steady_frame();
+                Box::new(cc)
+            }
         }
     }
 }

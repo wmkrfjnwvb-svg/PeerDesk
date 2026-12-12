@@ -193,6 +193,41 @@ pub enum Sample {
 /// 同速率、同已达发送时刻时，按原始事实身份升序打破平局。
 type ServiceIdentityOrder = std::cmp::Reverse<(u8, u32, Time, Time, Time, u64)>;
 
+/// 实验只保留一个已经完整对账的最新帧。先发出的帧若迟到，不能倒退最新帧号。
+#[derive(Debug, Clone, Default)]
+struct SteadyDelay {
+    latest: Option<u32>,
+    has_predecessor: bool,
+    pending: Option<(u32, Span, Time)>,
+}
+
+impl SteadyDelay {
+    fn sent(&mut self, frame: u32) {
+        if let Some(last) = self.latest {
+            if !(1..(1 << 31)).contains(&frame.wrapping_sub(last)) {
+                return;
+            }
+            self.has_predecessor = true;
+        }
+        self.latest = Some(frame);
+    }
+
+    fn hold(&mut self, now: Time, frame: u32, span: Span, rtt_us: u64) -> bool {
+        if !self.has_predecessor || self.latest != Some(frame) || span.known_total.is_none() {
+            return false;
+        }
+        // 无 RTT 不等待；迟到的报告不能把保留时间延长到原有过期边界以外。
+        let deadline = now
+            .plus(rtt_us)
+            .min(span.last_send.unwrap_or(now).plus(KEEP_US));
+        if deadline <= now {
+            return false;
+        }
+        self.pending = Some((frame, span, deadline));
+        true
+    }
+}
+
 /// 按帧的码率控制。
 #[derive(Debug, Clone)]
 pub struct FrameCc {
@@ -224,6 +259,7 @@ pub struct FrameCc {
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
+    steady_delay: Option<Box<SteadyDelay>>,
     /// 路径的抖动（微秒，见 [`Self::track_jitter`]）。
     jitter_us: u64,
     /// 上一个测完的帧最早发出的包的（发出时刻, 到达时刻）。
@@ -257,6 +293,7 @@ impl FrameCc {
             last_limited: None,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
+            steady_delay: None,
             jitter_us: 0,
             last_start: None,
             jitter_samples: 0,
@@ -599,6 +636,37 @@ impl FrameCc {
         }
     }
 
+    #[cfg(any(feature = "defer-steady-frame", test))]
+    pub(crate) fn defer_steady_frame(mut self) -> Self {
+        self.steady_delay = Some(Box::default());
+        self
+    }
+
+    fn release_steady(&mut self, now: Time, report: bool) {
+        let Some(delay) = self.steady_delay.as_mut() else {
+            return;
+        };
+        let Some((frame, span, deadline)) = delay.pending else {
+            return;
+        };
+        if now >= deadline || (report && delay.latest != Some(frame)) {
+            delay.pending = None;
+            self.finish_frame(now, frame, span);
+        }
+    }
+
+    fn finish_frame(&mut self, now: Time, frame: u32, span: Span) {
+        let before = (self.capacity_bps, self.jitter_us);
+        let result = self.classify(&span);
+        if let Ok(sample) = result {
+            self.remember_sample(now, frame, &span, sample);
+            self.on_sample(sample);
+        }
+        let outcome = Self::outcome_of(result, &span, false);
+        self.note_measure(now, false, frame, &span, outcome, before);
+        self.track_jitter(&span);
+    }
+
     fn next_pace(&mut self) {
         // xorshift：只要在范围里分散开，不需要好的随机数
         self.rng ^= self.rng << 13;
@@ -677,6 +745,9 @@ impl RateEstimator for FrameCc {
         let (PacketKind::Media, Some(frame)) = (packet.kind, packet.frame) else {
             return;
         };
+        if let Some(delay) = &mut self.steady_delay {
+            delay.sent(frame);
+        }
         if self.newest_frame.is_none_or(|n| frame > n) {
             self.newest_frame = Some(frame);
             self.next_pace();
@@ -711,7 +782,7 @@ impl RateEstimator for FrameCc {
         }
     }
 
-    fn on_report(&mut self, now: Time, packets: &[PacketResult], _rtt_us: u64) {
+    fn on_report(&mut self, now: Time, packets: &[PacketResult], rtt_us: u64) {
         for p in packets {
             let source_span = match (p.sent.kind, p.sent.frame) {
                 (PacketKind::Probe(id), _) => self
@@ -757,19 +828,19 @@ impl RateEstimator for FrameCc {
             .filter_map(|frame| self.frames.remove(&frame).map(|span| (frame, span)))
             .collect();
         self.finish_probes(now);
+        self.release_steady(now, true);
         for (frame, span) in spans {
             if let Some(bound) = Self::bound(&span) {
                 self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
             }
-            let before = (self.capacity_bps, self.jitter_us);
-            let result = self.classify(&span);
-            if let Ok(sample) = result {
-                self.remember_sample(now, frame, &span, sample);
-                self.on_sample(sample);
+            // 探测下界仍由本次真实反馈消费。定时器只补容量结算，不能再提出探测。
+            if !self
+                .steady_delay
+                .as_mut()
+                .is_some_and(|delay| delay.hold(now, frame, span, rtt_us))
+            {
+                self.finish_frame(now, frame, span);
             }
-            let outcome = Self::outcome_of(result, &span, false);
-            self.note_measure(now, false, frame, &span, outcome, before);
-            self.track_jitter(&span);
         }
     }
 
@@ -783,6 +854,7 @@ impl RateEstimator for FrameCc {
 
     fn on_tick(&mut self, now: Time) {
         self.finish_probes(now);
+        self.release_steady(now, false);
     }
 
     fn take_frame_bound(&mut self) -> Option<u64> {
@@ -821,6 +893,7 @@ impl RateEstimator for FrameCc {
 
 #[cfg(test)]
 mod tests {
+    mod deferred_tests;
     use super::*;
 
     #[test]
