@@ -7,12 +7,14 @@ use std::time::Instant;
 pub(super) struct Submissions {
     meter: FpsMeter,
     pending: bool,
+    pub(super) startup: Option<crate::gui::session::Selection>,
     attempt: Option<(u64, Instant)>,
 }
 
 impl Submissions {
     /// 替换尚未提交的画面时，只保留最新一幅。显卡回退 CPU 用的还是原画面。
-    pub(super) fn replace(&mut self) {
+    pub(super) fn replace(&mut self, startup: Option<crate::gui::session::Selection>) {
+        self.startup = startup;
         self.pending = true;
     }
 
@@ -49,7 +51,7 @@ mod tests {
     fn discarded_pass_and_repaints_do_not_add_frames() {
         let ctx = egui::Context::default();
         let mut draws = Submissions::default();
-        draws.replace();
+        draws.replace(None);
         let mut passes = 0;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             passes += 1;
@@ -74,15 +76,15 @@ mod tests {
     #[test]
     fn replaced_and_discarded_pictures_never_reach_the_counter() {
         let mut draws = Submissions::default();
-        draws.replace();
+        draws.replace(None);
         draws.paint(1);
         assert_eq!(draws.advance(1), None);
         assert_eq!(draws.advance(2), None);
-        draws.replace();
+        draws.replace(None);
         draws.paint(2);
         let now = draws.advance(3).unwrap();
         assert_eq!(draws.sample(now), 1);
-        draws.replace();
+        draws.replace(None);
         draws.paint(3);
         let next = draws.advance(4).unwrap();
         assert_eq!(draws.sample(next), 2);
