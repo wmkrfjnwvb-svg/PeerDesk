@@ -717,6 +717,29 @@ mod tests {
     }
 
     #[test]
+    fn advancing_train_does_not_resend_the_tail_while_each_original_is_arriving() {
+        // ms-02683，51 ms 往返。186 kbps 上仅一片的串行化就需约 52 ms。
+        let mut flight = FirstFlight::new(35_709, 700_000, 30_000_000, FlightPolicy::ShortTrain)
+            .with_capture_time(Time::ZERO)
+            .initial_window(51_000, 1_000_000);
+        let mut packets = report(52_000);
+        for packet in &mut packets[..3] {
+            packet.sent.send_time = Time::ZERO;
+        }
+        flight.report(Time(118_000), &packets[..1]);
+        flight.report(Time(170_000), &packets[1..2]);
+        // 两次有效进展。第三片尚在路上，当前不能重复排队。
+        let grace = flight.resend_delay(Time::ZERO, 51_000);
+        assert!(51_000 + grace > 222_000, "额外等待只有 {grace} us");
+        // 重复反馈不能无限延长等待。见到后发原片后立即恢复补洞。
+        flight.report(Time(300_000), &packets[1..2]);
+        assert_eq!(flight.resend_delay(Time::ZERO, 51_000), grace);
+        assert!(grace < 300_000);
+        flight.report(Time(310_000), &packets[3..4]);
+        assert_eq!(flight.resend_delay(Time::ZERO, 51_000), 0);
+    }
+
+    #[test]
     fn short_train_keeps_a_measurable_group_without_spending_two_extra_packets_at_zero() {
         // ms-02683 种子 4 的首图。每个完整原片 1194 字节，首批第三片到达前不再攒整组额度。
         let mut first = FirstFlight::new(35_709, 700_000, 30_000_000, FlightPolicy::ShortTrain)
