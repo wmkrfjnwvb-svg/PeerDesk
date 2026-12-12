@@ -960,9 +960,44 @@ impl MediaSender {
         self.start_probe.is_some()
     }
 
-    /// 测完一帧，链路至少 `bound_bps`：还在等的起步探测，这一帧证明链路是起步码率的 2 倍以上就开始探。
-    /// 证明不了的帧不下结论（可能是抖动拉长了一帧），接着等下一帧，到 [`START_PROBE_WAIT_MAX_US`] 为止。
+    // 新关键帧只有整帧 ACK 而未取得新测量时，上一帧的原始样本只在其本地有效期内提供依据。
+    // 这里只影响动态升档，不改变码率、重传、探测和静止画面的兜底刷新。
+    fn active_scale_rate(&self, now: Time) -> u64 {
+        let target = self.rate.rate_bps();
+        let Some(sample) = self.rate.frame_rate_sample() else {
+            return target;
+        };
+        if !self.reports || sample.frame >= self.last_key {
+            return target;
+        }
+        if now.since(sample.sent_at) > self.cfg.policy.rate_stale_after_us {
+            return 0;
+        }
+        target.min(sample.bps)
+    }
+
+    /// 下界可信时，允许它反证旧关键帧的完成速率。只授予当前关键帧，不重置测量年龄。
     fn on_frame_bound(&mut self, now: Time, bound_bps: u64) {
+        let sent_at = self.rate.frame_rate_sample().map_or(now, |s| s.sent_at);
+        self.scale
+            .confirm_link(bound_bps, sent_at.plus(self.cfg.policy.rate_stale_after_us));
+        self.probe_on_bound(now, bound_bps);
+    }
+
+    /// 探测允许使用同批收发的计划节奏。升回原尺寸则只采信该关键帧之后的新独立测量，
+    /// 不能将报告中另一帧的较大值、先前报告或同帧重传当成新的可用带宽。
+    fn on_report_bound(&mut self, now: Time, bound: u64) {
+        if self.rate.frame_rate_sample().is_some_and(|s| {
+            s.measured_send && s.frame > self.last_key && s.accepted_at == now && s.bps == bound
+        }) {
+            self.on_frame_bound(now, bound);
+        } else {
+            self.probe_on_bound(now, bound);
+        }
+    }
+
+    /// 还在等的起步探测，一帧证明链路是起步码率的 2 倍以上就开始探。
+    fn probe_on_bound(&mut self, now: Time, bound_bps: u64) {
         let Some(p) = self.start_probe.filter(|p| p.started.is_none()) else {
             return;
         };
@@ -1490,7 +1525,9 @@ impl MediaSender {
         let (lost, feedback) = std::mem::take(&mut self.notes);
         let key_pending = self.key_pending();
         let before = self.scale.permille();
-        let scale_permille = self.scale.decide(now, self.rate.rate_bps(), key_pending);
+        let scale_permille = self
+            .scale
+            .decide(now, self.active_scale_rate(now), key_pending);
         if scale_permille != before {
             self.event(format!(
                 "编码分辨率 {before}‰ → {scale_permille}‰：原尺寸关键帧按码率 {} kbps 估计送得完",
@@ -1794,7 +1831,7 @@ impl MediaSender {
         self.observe(now, &feedback, ext);
         // 容量测量已由估计器处理；先执行真实 ACK/loss，再决定本次触发是否获准探测。
         if let Some(bound) = self.rate.take_frame_bound() {
-            self.on_frame_bound(now, bound);
+            self.on_report_bound(now, bound);
         }
         // 整帧重传（接收端一个分片都没收到这一帧）：展开成这一帧的全部数据分片，按同样的规则补发
         let nacks: Vec<(u32, u16)> = nacks
