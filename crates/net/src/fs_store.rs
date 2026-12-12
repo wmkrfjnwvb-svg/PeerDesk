@@ -1036,7 +1036,7 @@ mod tests {
         let locked = root.join("d/locked");
         fs::create_dir_all(&locked).unwrap();
         fs::write(root.join("d/keep"), b"ok").unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         let top = scan_report(&root, "d/locked");
         let nested = scan_report(&root, "d");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();

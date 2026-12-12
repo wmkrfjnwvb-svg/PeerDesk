@@ -82,7 +82,7 @@ impl FirstFlight {
         }
     }
 
-    pub fn from_capture(mut self, started: Time) -> Self {
+    pub fn with_capture_time(mut self, started: Time) -> Self {
         self.deadline = started.plus(3_000_000);
         self
     }
@@ -367,7 +367,7 @@ mod tests {
     #[test]
     fn measured_service_that_fits_the_budget_does_not_need_another_burst() {
         let mut f = FirstFlight::new(200_000, 700_000, 30_000_000, FlightPolicy::Deadline)
-            .from_capture(Time(5_000_000));
+            .with_capture_time(Time(5_000_000));
         f.constrained = true;
         f.pace = 640_000;
         assert!(f.fits(Time(5_500_000)));
@@ -393,7 +393,7 @@ mod tests {
     #[test]
     fn the_budget_only_removes_delivered_original_bytes() {
         let mut f = FirstFlight::new(50_000, 700_000, 30_000_000, FlightPolicy::Deadline)
-            .from_capture(Time(10_000_000));
+            .with_capture_time(Time(10_000_000));
         let mut sample = report(15_000);
         for p in &mut sample {
             p.sent.frame = None;
@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn repair_service_can_restart_a_blocked_flight_without_claiming_image_progress() {
         let mut flight = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::Wire)
-            .from_capture(Time::ZERO);
+            .with_capture_time(Time::ZERO);
         flight.constrained = true;
         flight.since = Time(604_442);
         flight.pace = 221_326;
@@ -457,7 +457,7 @@ mod tests {
             })
             .collect();
         let mut control = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::Deadline)
-            .from_capture(Time::ZERO);
+            .with_capture_time(Time::ZERO);
         control.pace = flight.pace;
         control.constrained = true;
         control.report(Time(1_094_377), &repairs);
@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn sustained_losses_without_queue_growth_can_probe_before_the_deadline() {
         let mut flight = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::ColdLoss)
-            .from_capture(Time::ZERO);
+            .with_capture_time(Time::ZERO);
         let mut sample: Vec<_> = (0..16u32)
             .map(|seq| {
                 let sent = Time(197_628 + u64::from(seq) * 10_740);
@@ -506,7 +506,7 @@ mod tests {
     #[test]
     fn consecutive_loss_does_not_displace_a_recent_bottleneck_measurement() {
         let mut flight = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::ColdLoss)
-            .from_capture(Time::ZERO);
+            .with_capture_time(Time::ZERO);
         let mut sample = report(20_000);
         flight.report(Time(300_000), &sample);
         let low = flight.pace;
@@ -531,7 +531,7 @@ mod tests {
     #[test]
     fn losses_do_not_replace_delivery_evidence_until_even_the_nominal_pace_is_late() {
         let mut flight = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::Stalled)
-            .from_capture(Time::ZERO);
+            .with_capture_time(Time::ZERO);
         for round in 0..3u32 {
             let mut packets = report(10_000);
             for packet in &mut packets {
