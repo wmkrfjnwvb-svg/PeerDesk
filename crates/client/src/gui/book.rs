@@ -228,7 +228,7 @@ fn field(s: &str) -> &str {
 }
 
 /// 设备簿。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Book {
     path: PathBuf,
     devices: Vec<Device>,
@@ -694,15 +694,30 @@ impl Book {
         ids
     }
 
+    /// 手动编辑只在写盘成功后生效。若写入失败，保留原来的名称、归属、折叠状态和墓碑，
+    /// 否则下次保存会写进一次用户以为已取消的修改，重试新建也会误报重名。
+    fn edit<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T, BookError>,
+    ) -> Result<T, BookError> {
+        let mut draft = self.clone();
+        let result = change(&mut draft)?;
+        draft.save()?;
+        *self = draft;
+        Ok(result)
+    }
+
     /// 删掉一台设备（留下墓碑）。
     pub fn forget(&mut self, id: Id, now: u64) -> Result<(), BookError> {
-        let before = self.devices.len();
-        self.devices.retain(|d| d.id != id);
-        if self.devices.len() == before {
-            return Err(BookError::NotFound);
-        }
-        self.bury(id, now);
-        self.save()
+        self.edit(|draft| {
+            let before = draft.devices.len();
+            draft.devices.retain(|d| d.id != id);
+            if draft.devices.len() == before {
+                return Err(BookError::NotFound);
+            }
+            draft.bury(id, now);
+            Ok(())
+        })
     }
 
     fn bury(&mut self, id: Id, now: u64) {
@@ -713,10 +728,12 @@ impl Book {
 
     /// 收藏或取消收藏。
     pub fn set_favorite(&mut self, id: Id, on: bool, now: u64) -> Result<(), BookError> {
-        let d = self.device_mut(id)?;
-        d.favorite = on;
-        d.modified = now;
-        self.save()
+        self.edit(|draft| {
+            let d = draft.device_mut(id)?;
+            d.favorite = on;
+            d.modified = now;
+            Ok(())
+        })
     }
 
     /// 给设备起名字；空的表示去掉别名，显示电脑名。
@@ -725,10 +742,12 @@ impl Book {
         if alias.chars().count() > MAX_NAME {
             return Err(BookError::NameTooLong);
         }
-        let d = self.device_mut(id)?;
-        d.alias = alias;
-        d.modified = now;
-        self.save()
+        self.edit(|draft| {
+            let d = draft.device_mut(id)?;
+            d.alias = alias;
+            d.modified = now;
+            Ok(())
+        })
     }
 
     /// 把设备移到分组里；`None` 是移到未分组。
@@ -736,10 +755,12 @@ impl Book {
         if group.is_some_and(|g| self.group(g).is_none()) {
             return Err(BookError::NotFound);
         }
-        let d = self.device_mut(id)?;
-        d.group = group;
-        d.modified = now;
-        self.save()
+        self.edit(|draft| {
+            let d = draft.device_mut(id)?;
+            d.group = group;
+            d.modified = now;
+            Ok(())
+        })
     }
 
     /// 检查分组名：去掉首尾空白和控制字符后不能空、不能太长、同一层不能重名。
@@ -776,53 +797,60 @@ impl Book {
             }
         }
         let name = self.check_name(name, parent, None)?;
-        let id = self.new_id();
-        self.groups.push(Group {
-            id,
-            parent,
-            name,
-            collapsed: false,
-            modified: now,
-        });
-        // 在折叠的分组里新建：展开它，新分组才看得见
-        if let Some(p) = parent {
-            self.group_mut(p)?.collapsed = false;
-        }
-        self.save()?;
-        Ok(id)
+        self.edit(|draft| {
+            let id = draft.new_id();
+            draft.groups.push(Group {
+                id,
+                parent,
+                name,
+                collapsed: false,
+                modified: now,
+            });
+            // 在折叠的分组里新建：展开它，新分组才看得见
+            if let Some(p) = parent {
+                draft.group_mut(p)?.collapsed = false;
+            }
+            Ok(id)
+        })
     }
 
     /// 给分组改名。
     pub fn rename_group(&mut self, id: Id, name: &str, now: u64) -> Result<(), BookError> {
         let parent = self.group(id).ok_or(BookError::NotFound)?.parent;
         let name = self.check_name(name, parent, Some(id))?;
-        let g = self.group_mut(id)?;
-        g.name = name;
-        g.modified = now;
-        self.save()
+        self.edit(|draft| {
+            let g = draft.group_mut(id)?;
+            g.name = name;
+            g.modified = now;
+            Ok(())
+        })
     }
 
     /// 删除分组（留下墓碑）。不删设备：直接放在里面的设备回到未分组；
     /// 下级分组不跟着删，上移一层（接到被删分组的上级下面）。
     pub fn delete_group(&mut self, id: Id, now: u64) -> Result<(), BookError> {
         let parent = self.group(id).ok_or(BookError::NotFound)?.parent;
-        self.groups.retain(|g| g.id != id);
-        for d in self.devices.iter_mut().filter(|d| d.group == Some(id)) {
-            d.group = None;
-            d.modified = now;
-        }
-        for g in self.groups.iter_mut().filter(|g| g.parent == Some(id)) {
-            g.parent = parent;
-            g.modified = now;
-        }
-        self.bury(id, now);
-        self.save()
+        self.edit(|draft| {
+            draft.groups.retain(|g| g.id != id);
+            for d in draft.devices.iter_mut().filter(|d| d.group == Some(id)) {
+                d.group = None;
+                d.modified = now;
+            }
+            for g in draft.groups.iter_mut().filter(|g| g.parent == Some(id)) {
+                g.parent = parent;
+                g.modified = now;
+            }
+            draft.bury(id, now);
+            Ok(())
+        })
     }
 
     /// 折叠或展开分组。只是这台电脑上的显示状态，不改修改时间。
     pub fn set_collapsed(&mut self, id: Id, collapsed: bool) -> Result<(), BookError> {
-        self.group_mut(id)?.collapsed = collapsed;
-        self.save()
+        self.edit(|draft| {
+            draft.group_mut(id)?.collapsed = collapsed;
+            Ok(())
+        })
     }
 
     /// 文件内容。
@@ -1066,6 +1094,43 @@ mod tests {
         assert_eq!(loaded.groups(), book.groups());
         assert_eq!(titles(&loaded), titles(&book));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_edits_leave_the_device_list_unchanged_and_can_be_retried() {
+        let dir = dir("edit-retry");
+        let mut book = Book::load(&dir, 0);
+        let id = book
+            .remember("123456789", "", PeerOs::Mac, "Studio", 1)
+            .unwrap();
+        let parent = book.add_group(None, "Work", 2).unwrap();
+        book.move_device(id, Some(parent), 3).unwrap();
+        book.set_collapsed(parent, true).unwrap();
+        let original = book.text();
+        let path = book.path.clone();
+        // 把普通文件当成目录，每次写入都必须失败，不依赖测试进程的文件权限。
+        book.path = path.join(FILE);
+        assert!(matches!(
+            book.add_group(Some(parent), "Team", 4),
+            Err(BookError::Io(_))
+        ));
+        assert_eq!(book.text(), original);
+        for result in [
+            book.rename_device(id, "Desk", 5),
+            book.rename_group(parent, "Other", 6),
+            book.set_favorite(id, true, 7),
+            book.move_device(id, None, 8),
+            book.set_collapsed(parent, false),
+            book.delete_group(parent, 9),
+            book.forget(id, 10),
+        ] {
+            assert!(matches!(result, Err(BookError::Io(_))));
+        }
+        assert_eq!(book.text(), original);
+        book.path = path;
+        let child = book.add_group(Some(parent), "Team", 11).unwrap();
+        assert!(Book::load(&dir, 12).group(child).is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
