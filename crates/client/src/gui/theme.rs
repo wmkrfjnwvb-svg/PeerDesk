@@ -1338,24 +1338,69 @@ pub(super) fn target_input(
     (edit, click)
 }
 
-/// 搜索框（首页“最近连接”和设备页共用）：放大镜加提示字，高度和旁边的筛选、按钮一致（`CONTROL`），
-/// 输入的文字和提示字都在框里上下居中。
+/// 通过查找快捷键进入输入框时，下一次输入替换原文。普通点击仍由系统定位光标。
+pub(super) fn select_all(edit: &Response, value: &str) {
+    let mut state = egui::TextEdit::load_state(&edit.ctx, edit.id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(value.chars().count()),
+        )));
+    state.store(&edit.ctx, edit.id);
+    edit.request_focus();
+}
+
+/// 搜索框保持图标、输入起点与外框位置不变；尾部按钮只清空关键词。
 pub fn search_input(
     ui: &mut Ui,
     p: &Palette,
     value: &mut String,
-    hint: &str,
+    s: &super::i18n::Strings,
     width: f32,
 ) -> Response {
-    let hint = format!("{}  {}", icon::MAGNIFYING_GLASS, hint);
-    ui.add(
+    let margin = MarginF32 {
+        left: size::CONTROL_SMALL,
+        right: if value.is_empty() {
+            space::S10
+        } else {
+            size::CONTROL
+        },
+        top: space::S6,
+        bottom: space::S6,
+    };
+    let inner = width + 2. * space::S10 - margin.left - margin.right;
+    let mut edit = ui.add(
         egui::TextEdit::singleline(value)
-            .hint_text(RichText::new(hint).color(p.muted))
-            .margin(pad(space::S10, space::S6))
+            .hint_text(RichText::new(s.recent_search_hint).color(p.muted))
+            .margin(margin)
             .vertical_align(Align::Center)
-            .min_size(Vec2::new(0.0, size::CONTROL))
-            .desired_width(width),
-    )
+            .min_size(Vec2::new(0., size::CONTROL))
+            .desired_width(inner),
+    );
+    edit.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, s.recent_search_label));
+    ui.painter().text(
+        edit.rect.left_center() + Vec2::new(space::S16, 0.),
+        egui::Align2::CENTER_CENTER,
+        icon::MAGNIFYING_GLASS,
+        font_id(font::BODY, Weight::Regular),
+        if edit.has_focus() { p.link() } else { p.muted },
+    );
+    if !value.is_empty() {
+        let center = edit.rect.right_center() - Vec2::new(size::CONTROL / 2., 0.);
+        let area = egui::Rect::from_center_size(center, Vec2::splat(size::CONTROL_SMALL));
+        let mut action = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(area)
+                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        );
+        if quiet_icon(&mut action, p, icon::X, s.clear_search).clicked() {
+            value.clear();
+            edit.mark_changed();
+            edit.request_focus();
+        }
+    }
+    edit
 }
 
 /// 品牌标志（小写的 p 和 d，中间一个青绿的点表示直连）。几何照 `packaging/icons/peerdesk-mark.svg`
@@ -1546,6 +1591,58 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn finding_again_replaces_the_whole_multilingual_query() {
+        let mut query = String::from("设计 Studio");
+        let mut first = true;
+        let _ = frames(vec![vec![], vec![egui::Event::Text("782".into())]], |ui| {
+            let p = Palette::of(ui.ctx());
+            let edit = search_input(ui, &p, &mut query, &crate::gui::i18n::ZH, 220.);
+            if std::mem::take(&mut first) {
+                select_all(&edit, &query);
+            }
+        });
+        assert_eq!(query, "782");
+    }
+
+    #[test]
+    fn clearing_a_search_keeps_its_width_and_accepts_typing_immediately() {
+        for rtl in [false, true] {
+            let mut query = String::from("Studio");
+            let mut draw = |ui: &mut Ui| {
+                let p = Palette::of(ui.ctx());
+                let layout = if rtl {
+                    Layout::right_to_left(Align::Center)
+                } else {
+                    Layout::left_to_right(Align::Center)
+                };
+                ui.set_width(330.);
+                ui.horizontal(|ui| {
+                    ui.with_layout(layout, |ui| {
+                        let edit = search_input(ui, &p, &mut query, &crate::gui::i18n::EN, 220.);
+                        (edit.rect, edit.changed(), edit.has_focus(), query.clone())
+                    })
+                    .inner
+                })
+                .inner
+            };
+            let rect = frames(vec![vec![]], &mut draw)[0].0;
+            let target = rect.right_center() - Vec2::new(18., 0.);
+            let steps = frames(
+                vec![
+                    vec![],
+                    click_at(target),
+                    vec![egui::Event::Text("a".into())],
+                ],
+                draw,
+            );
+            assert_eq!(steps[1].3, "");
+            assert!(steps[1].1 && steps[1].2);
+            assert_eq!(steps[2].3, "a");
+            assert!(steps.iter().all(|step| step.0 == rect));
+        }
     }
 
     #[test]

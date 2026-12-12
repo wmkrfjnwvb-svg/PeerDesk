@@ -953,6 +953,8 @@ pub struct Strings {
     pub recent_count_of: &'static str,
     /// 搜索框占位。
     pub recent_search_hint: &'static str,
+    /// 只清空关键字，保留筛选。
+    pub clear_search: &'static str,
     /// 搜索框的无障碍名称。
     pub recent_search_label: &'static str,
     /// 筛选。
@@ -1803,6 +1805,7 @@ pub const ZH: Strings = Strings {
     recent_title: "最近连接",
     recent_count: "{n} 台",
     recent_count_of: "{shown} / {total} 台",
+    clear_search: "清除搜索内容",
     recent_search_hint: "搜索名字、设备码、IP",
     recent_search_label: "搜索最近连接",
     recent_filter_all: "全部",
@@ -2452,6 +2455,7 @@ pub const EN: Strings = Strings {
     recent_title: "Recent connections",
     recent_count: "{n} devices",
     recent_count_of: "{shown} of {total} devices",
+    clear_search: "Clear search text",
     recent_search_hint: "Search name, code or IP",
     recent_search_label: "Search recent connections",
     recent_filter_all: "All",

@@ -1227,20 +1227,14 @@ impl App {
 
     fn history_search(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let width = (ui.available_width() - space::S12).clamp(SEARCH_MIN_WIDTH, SEARCH_WIDTH);
-        let search = search_input(
-            ui,
-            p,
-            &mut self.history_query,
-            self.s.recent_search_hint,
-            width,
-        );
-        search.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, self.s.recent_search_label)
-        });
+        let search = search_input(ui, p, &mut self.history_query, self.s, width);
+        if ui.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ui.ctx()) {
+            return;
+        }
         let shortcut = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
         if shortcut || self.focus_search {
             self.focus_search = false;
-            search.request_focus();
+            theme::select_all(&search, &self.history_query);
         }
     }
 
