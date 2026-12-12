@@ -4,7 +4,7 @@
 
 |编号|专题|当前证据和下一项验收|
 |---|---|---|
-|00|[网络仿真与传输架构](00-network.md)|Azure 全集已校验，已抽样和实跑。[容量估计拆分](00-capacity-components.md) 逐事件对照 98,316 次一致。[升档决策](00-network-policy.md) 已复现并修复 5 条单元失败，[首报重排对照](00-replay.md) 确认探测时刻分歧，第一轮候选未通过严格回归。[档位仿真](00-mode-matrix.md) 拆开发送目标与源刷新率，另见[历史基线来源](00-historical-baseline.md)、[乱序组合试验](00-reorder-factor.md)、[首图预算](00-startup-budget.md)、[逐世界核验](00-first-compare.md)、[音频断供](00-audio-timing.md)和[144 场与稳态复测](00-round-check.md)|
+|00|[网络仿真与传输架构](00-network.md)|Azure 全集已校验，已抽样和实跑。[输入两级排队计时](00-input-clock.md) 三轮像素核验通过。[容量估计拆分](00-capacity-components.md) 逐事件对照 98,316 次一致。[升档决策](00-network-policy.md) 已复现并修复 5 条单元失败，[首报重排对照](00-replay.md) 确认探测时刻分歧，第一轮候选未通过严格回归。[档位仿真](00-mode-matrix.md) 拆开发送目标与源刷新率，另见[历史基线来源](00-historical-baseline.md)、[乱序组合试验](00-reorder-factor.md)、[首图预算](00-startup-budget.md)、[逐世界核验](00-first-compare.md)、[音频断供](00-audio-timing.md)和[144 场与稳态复测](00-round-check.md)|
 |01|[崩溃恢复与锁屏](01-host-health.md)|Linux 用户服务和崩溃摘要已开发。[Windows 代理恢复](01-session-recovery.md) 独立测试通过，[锁屏会话恢复](01-lock-session.md)已通过本机回环，[macOS 登录恢复](01-mac-recovery.md)已离线测试，三端待实机验收|
 |02|[首幅清晰画面](02-first-frame.md)|[首幅分段计时](02-first-timing.md) 已验证回解反馈与原包关联。[独立实验](02-first-frame-experiments.md) 在 20 Mbps 两条启动场景通过媒体首图条件，早期 700 kbps 未过，[Main 档实验](02-h264-entropy.md) 降至 2.834 s 但部分场景成本上升，[解码核验](02-first-frame-verification.md) 找到 5 个原生指标误报。[重新探测](02-reprobe.md)使三秒通过数由 19 增至 28，[分层诊断](00-startup-loss.md)和[重传测量](02-wire.md)进一步增至 34，[丢包探测](02-cold-loss.md)增至 35，仍有退化。[像素核验](02-verified-idr.md)与[授权首图](02-startup-host.md)已回环。[静态文字](02-static-detail.md)复现跳过宏块，像素回归已通过，字节仍有退化。[连接界面](02-connecting.md) 已区分选路、握手与等待首帧，[首幅核验与反馈修复](02-clear-start.md)在 4 条用户启动回放首次显示达到 38.04 dB。[重试与兼容处理](02-first-compat.md)已独立提交，默认放行策略未变|
 |03|[目标帧率](03-display-options.md)|本机和[观看端协商](03-viewer-preferences.md) 已开发，切屏回环与恢复自适应通过。[显示面板](03-display-panel.md)已检查深浅两色，[窄窗口与键盘焦点](03-display-ux.md)独立离屏验收通过，[帧率统计](03-frame-telemetry.md)区分接收与绘制，[高刷时钟与 54 场对照](03-frame-replay.md)实测部分手动档增加出帧和流量，未放行|
@@ -16,7 +16,7 @@
 |09|[日常与设计模式](09-design-mode.md)|[设计模式](04-viewer-quality.md)可在会话中启用，将目标帧率限制到 30，为单帧保留预算。[H.264 设计稿实测](09-design-pixels.md)首轮六场过三场，第二轮过四场，3 Mbps 两场未恢复到参考细节|
 |10|[CLI、API 与 MCP](10-agent-tools.md)|受限区域截图和 JSON 输出已接入。[本地 MCP](10-mcp.md) 支持单次授权截图。[单文件传输](10-agent-transfer.md) 已接入受限 Linux 上传下载，[单步滚动](10-agent-actions.md)限明确授权的 Windows 文档，待实机复验|
 |11|[隔离桌面](11-virtual-desktop.md)|Linux 预检、本地图形自检和[短时实例管理](11-sandbox-admin.md)已开发。[模板、配额与过期清理](11-local-lifecycle.md)的 35 项离线验证通过。当前环境没有 Podman，真实容器、分享和 GPU 待验收|
-|12|[单应用共享](12-app-share.md)|Linux Wayland 单窗口只读实验，[本机确认和停止](12-window-share.md)，指定观看端，拒绝屏幕源。待真实门户验收，未开放窗口输入|
+|12|[单应用共享](12-app-share.md)|Linux Wayland 单窗口只读实验，[本机确认和停止](12-window-share.md)，指定观看端，拒绝屏幕源。[管道拥塞时停止与撤权](12-window-lifecycle.md) 离线通过。待真实门户验收，未开放窗口输入|
 
 ## 合并和复现
 
