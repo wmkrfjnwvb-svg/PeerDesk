@@ -1,14 +1,107 @@
 //! 一个不可变的文件清单世代。系统可能为同一次粘贴反复索取格式，所有条目共用一次下载。
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 type Files = Result<Vec<PathBuf>, String>;
 
+/// 允许慢链路长时间传输，只有连续两分钟没收到文件数据才停止等待。
+const IDLE: Duration = Duration::from_secs(120);
+
+#[derive(Debug)]
+pub(crate) struct Activity {
+    start: Instant,
+    last_ms: AtomicU64,
+    expired: AtomicBool,
+}
+
+impl Activity {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            last_ms: AtomicU64::new(0),
+            expired: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn progress(&self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.start);
+        self.last_ms.store(
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn remaining(&self, now: Instant) -> Duration {
+        let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+        IDLE.saturating_sub(
+            now.saturating_duration_since(self.start)
+                .saturating_sub(last),
+        )
+    }
+
+    pub(super) fn expired(&self) -> bool {
+        self.expired.load(Ordering::Relaxed)
+    }
+
+    fn wait(&self, answer: &std::sync::mpsc::Receiver<Files>) -> Files {
+        use std::sync::mpsc::RecvTimeoutError;
+        loop {
+            match answer.recv_timeout(self.remaining(Instant::now())) {
+                Ok(files) => return files,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("文件粘贴中断，请重新复制".into())
+                }
+                Err(RecvTimeoutError::Timeout) if self.remaining(Instant::now()).is_zero() => {
+                    self.expired.store(true, Ordering::Relaxed);
+                    return Err("文件粘贴长时间没有进度，请重新复制".into());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+// 文件管理与剪贴板是独立会话。按本地随机暂存目录关联，不传额外的网络心跳。
+// 仅注册和打开文件流时查表。写盘时使用自己的计时器，不拿全局锁。
+static ACTIVE: Mutex<BTreeMap<PathBuf, Arc<Activity>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn destination_activity(dir: &Path) -> Option<Arc<Activity>> {
+    ACTIVE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(dir)
+        .cloned()
+}
+
+pub(super) struct Destination(PathBuf);
+
+impl Destination {
+    pub(super) fn register(dir: &Path, activity: &Arc<Activity>) -> Self {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.to_owned(), Arc::clone(activity));
+        Self(dir.to_owned())
+    }
+}
+
+impl Drop for Destination {
+    fn drop(&mut self) {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Pull {
     pub id: u32,
+    pub activity: Arc<Activity>,
     pub reply: std::sync::mpsc::SyncSender<Files>,
 }
 
@@ -44,12 +137,15 @@ impl FileOffer {
             return Ok(paths.clone());
         }
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        let activity = Arc::new(Activity::new(Instant::now()));
         self.requests
-            .try_send(Pull { id: self.id, reply })
+            .try_send(Pull {
+                id: self.id,
+                reply,
+                activity: Arc::clone(&activity),
+            })
             .map_err(|_| "文件复制已失效，请重新复制".to_owned())?;
-        let files = answer
-            .recv_timeout(Duration::from_secs(120))
-            .map_err(|_| "文件粘贴中断，请重新复制".to_owned())??;
+        let files = activity.wait(&answer)?;
         if files.len() != self.count {
             return Err("粘贴文件数量与清单不符".into());
         }
@@ -89,5 +185,46 @@ mod tests {
         assert!(offer.fetch().is_err());
         worker.join().unwrap();
         assert!(offer.fetch().is_err());
+    }
+}
+
+#[cfg(test)]
+mod slow_link {
+    use super::*;
+
+    #[test]
+    fn continuous_progress_keeps_the_observed_232_second_paste_alive() {
+        let start = Instant::now();
+        let timer = Activity::new(start);
+        let at = |secs| start + Duration::from_secs(secs);
+        for second in 1..=232 {
+            assert!(
+                !timer.remaining(at(second)).is_zero(),
+                "stopped at {second}s"
+            );
+            timer.progress(at(second));
+        }
+        assert_eq!(timer.remaining(at(351)), Duration::from_secs(1));
+        assert!(timer.remaining(at(352)).is_zero());
+    }
+
+    #[test]
+    fn stalled_provider_notifies_the_transfer_to_cancel() {
+        let start = Instant::now() - IDLE;
+        let timer = Activity::new(start);
+        let (_tx, rx) = std::sync::mpsc::sync_channel(1);
+        assert!(timer.wait(&rx).is_err());
+        assert!(timer.expired());
+    }
+
+    #[test]
+    fn only_the_requested_destination_can_extend_a_paste() {
+        let timer = Arc::new(Activity::new(Instant::now()));
+        let dest = PathBuf::from("paste-watch-test");
+        let watch = Destination::register(&dest, &timer);
+        assert!(destination_activity(&dest.join("different")).is_none());
+        assert!(Arc::ptr_eq(&destination_activity(&dest).unwrap(), &timer));
+        drop(watch);
+        assert!(destination_activity(&dest).is_none());
     }
 }

@@ -817,6 +817,7 @@ pub async fn receive_checked(
 ) -> Result<(Vec<FileResult>, Option<String>), NetError> {
     let progress = opts.progress;
     let new_peer = opts.new_peer();
+    let paste = crate::clipsync::destination_activity(root);
     let mut store = FsStore::new(root);
     let mut receiver = FileReceiver::with_options(ReceiverOptions {
         mode,
@@ -865,8 +866,12 @@ pub async fn receive_checked(
                         files.clone_from(offered);
                     }
                     advance(progress, &msg);
+                    let received = matches!(&msg, FileMsg::Data { data, .. } if !data.is_empty());
                     match receiver.on_msg(msg, &mut store) {
                         Ok(replies) => {
+                            if let Some(timer) = paste.as_ref().filter(|_| received) {
+                                timer.progress(std::time::Instant::now());
+                            }
                             for reply in &replies {
                                 credit_answer(progress, &files, reply);
                                 answer(&mut send, reply, &mut peer_stopped).await?;

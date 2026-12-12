@@ -1,5 +1,5 @@
 //! 文件复制与粘贴是两个动作。只有系统提供器发来的 Pull 才能建立接收目录、消费内容。
-use super::offer::Pull;
+use super::offer::{Destination, Pull};
 use super::transfer::{Direction, Paths};
 use super::{blocking, ClipNote, Copied, FileOffer, FileTransfer, SystemClipboard};
 use crate::{Link, NetError};
@@ -24,6 +24,7 @@ struct Local {
 }
 struct Waiting {
     pull: Pull,
+    _destination: Destination,
     dir: PathBuf,
     names: Vec<String>,
 }
@@ -139,6 +140,7 @@ impl Demand {
             String::new()
         };
         self.pending = Some(Waiting {
+            _destination: Destination::register(&dir, &pull.activity),
             pull,
             dir,
             names: Vec::new(),
@@ -340,6 +342,10 @@ impl Demand {
     }
 
     pub async fn tick(&mut self, sender: &mut Sender) -> Result<(), NetError> {
+        if let Some(wait) = self.pending.as_ref().filter(|w| w.pull.activity.expired()) {
+            self.send(FileAction::Stop { id: wait.pull.id })?;
+            self.expire();
+        }
         if self.inline.as_ref().is_some_and(|(_, t)| t.cancelled()) {
             if let Some((sending, _)) = self.inline.take() {
                 if sending {
@@ -387,6 +393,11 @@ impl Demand {
     }
     pub fn observe(&mut self, msg: &ClipMsg, sending: bool) {
         if !sending && self.pending.as_ref().is_some_and(|w| !w.names.is_empty()) {
+            if matches!(msg, ClipMsg::Chunk { data, .. } if !data.is_empty()) {
+                if let Some(wait) = &self.pending {
+                    wait.pull.activity.progress(std::time::Instant::now());
+                }
+            }
             if let ClipMsg::Offer {
                 kind: ClipKind::Files,
                 size,

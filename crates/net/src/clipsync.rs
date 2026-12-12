@@ -8,6 +8,7 @@ mod selection;
 pub use selection::requested_files;
 mod transfer;
 pub(crate) use demand::Side;
+pub(crate) use offer::destination_activity;
 pub use offer::FileOffer;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
