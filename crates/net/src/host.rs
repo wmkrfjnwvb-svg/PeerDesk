@@ -1100,13 +1100,12 @@ impl Accepted {
                 }
                 _ = cc_tick.tick() => {
                     // 网络控制器的定时任务：应用受限的预算、定期探测；要探测时交给节奏器发
-                    media.on_tick(link.now());
+                    let now = link.now();
+                    media.on_tick(now);
                     if let Some(j) = &journal {
                         j.measures(&mut media);
                     }
-                    for cluster in media.take_probes() {
-                        pacer.push_probe(cluster);
-                    }
+                    media.queue_tick_packets(now, &mut pacer, pacing, pending_change || encoding);
                     if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
                 }
                 _ = pace_tick.tick(), if !pacer.is_empty() => {

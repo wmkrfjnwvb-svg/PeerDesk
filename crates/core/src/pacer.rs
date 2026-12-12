@@ -206,13 +206,21 @@ impl Pacer {
         i64::try_from(by_time.max(MIN_BURST_PACKETS * PACKET_BYTES)).unwrap_or(i64::MAX)
     }
 
-    fn refill(&mut self, now: Time, rate_bps: u64) {
+    fn available(&self, now: Time, rate_bps: u64) -> i64 {
         let cap = Self::burst_bytes(rate_bps);
         let earned = rate_bps.saturating_mul(now.since(self.last)) / 8_000_000;
-        self.tokens = self
-            .tokens
+        self.tokens
             .saturating_add(i64::try_from(earned).unwrap_or(i64::MAX))
-            .min(cap);
+            .min(cap)
+    }
+
+    #[cfg(feature = "tail-repair")]
+    pub(crate) fn can_send_immediately(&self, now: Time, rate_bps: u64) -> bool {
+        self.is_empty() && self.available(now, rate_bps) > 0
+    }
+
+    fn refill(&mut self, now: Time, rate_bps: u64) {
+        self.tokens = self.available(now, rate_bps);
         self.last = now;
     }
 

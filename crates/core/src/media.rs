@@ -9,6 +9,8 @@
 
 mod early_reports;
 mod first_flight;
+#[cfg(feature = "tail-repair")]
+mod tail_repair;
 pub use first_flight::FlightPolicy;
 use first_flight::{FirstFlight, Start};
 
@@ -338,7 +340,7 @@ pub struct SenderStats {
     pub wire_bytes: u64,
     /// 判定丢失、让编码器恢复的帧数。
     pub lost: u32,
-    /// 按接收端的请求重传的分片数。
+    /// 重传的分片数，含启用尾帧实验时的主动补发。
     pub retransmitted: u32,
     /// 因为持续丢包从“稳定”换成“无线”画像的次数。
     pub profile_switches: u32,
@@ -614,6 +616,8 @@ pub struct MediaSender {
     stats: SenderStats,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
+    #[cfg(feature = "tail-repair")]
+    tail: Option<tail_repair::Tail>,
     stage_identities: Option<crate::stage_feedback::IdentityRing>,
     /// 每个分片的重传状态：`None` 还在节奏器里排队（不再排第二份），`Some(t)` 在 `t` 实际发出
     /// （之后一个往返加排队之内不重复重传）。照 WebRTC `RtpPacketHistory`：按实际发出的时间算，
@@ -717,6 +721,8 @@ impl MediaSender {
             last_key: 0,
             stats: SenderStats::default(),
             recent: VecDeque::new(),
+            #[cfg(feature = "tail-repair")]
+            tail: None,
             stage_identities: None,
             resent: BTreeMap::new(),
             rtt_us: 0,
@@ -798,6 +804,10 @@ impl MediaSender {
 
     /// 一个数据报交给了网络（`seq` 是数据报头里的序号）。到达报告据此对账。
     pub fn on_packet_sent(&mut self, now: Time, seq: u32, out: &Outgoing) {
+        #[cfg(feature = "tail-repair")]
+        if let Some(tail) = &mut self.tail {
+            tail.sent(now, seq, out);
+        }
         if out.kind == PacketKind::Media && out.flags & FLAG_PARITY == 0 {
             if let (Some(ring), Some((frame, _))) = (&mut self.stage_identities, out.fragment) {
                 ring.submitted(frame, now);
@@ -1212,6 +1222,25 @@ impl MediaSender {
         self.pending_probe.take().into_iter().collect()
     }
 
+    /// 定时任务后的出包，紧接着按原速率从节奏器取包。编码中或已有新画面时传入 `busy`。
+    pub fn queue_tick_packets(
+        &mut self,
+        now: Time,
+        pacer: &mut crate::pacer::Pacer,
+        pacing: bool,
+        busy: bool,
+    ) {
+        for cluster in self.take_probes() {
+            pacer.push_probe(cluster);
+        }
+        #[cfg(feature = "tail-repair")]
+        if !busy {
+            self.queue_tail(now, pacer, pacing);
+        }
+        #[cfg(not(feature = "tail-repair"))]
+        let _ = (now, pacing, busy);
+    }
+
     /// 实验：在首帧之前选择原尺寸，可选按分片的实际到达情况探测。
     pub fn start_native(&mut self, policy: Option<FlightPolicy>) {
         if self.last_frame == 0 && self.codec == Codec::H264 {
@@ -1394,6 +1423,10 @@ impl MediaSender {
     /// 采集到的画面变了（编码器在别的线程时由会话循环调用；[`Self::on_frame`] 自己会调）。
     /// 用来判断画面是不是停下了（见 [`crate::scale`]）。
     pub fn screen_changed(&mut self, now: Time) {
+        #[cfg(feature = "tail-repair")]
+        {
+            self.tail = None;
+        }
         self.touch(now);
         self.scale.on_change(now);
     }
@@ -1817,6 +1850,15 @@ impl MediaSender {
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
             sent: vec![None; data_count],
         });
+        #[cfg(feature = "tail-repair")]
+        {
+            self.tail = (self.reports
+                && self.codec == Codec::H264
+                && !encoded.key
+                && self.last_frame != 0
+                && data_count == 1)
+                .then(|| tail_repair::Tail::new(frame_id));
+        }
         self.last_frame = frame_id;
         if encoded.key {
             self.last_key = frame_id;
@@ -1885,6 +1927,10 @@ impl MediaSender {
                 Err(_) => StageDisposition::Rejected,
             }
         };
+        #[cfg(feature = "tail-repair")]
+        if stage == StageDisposition::Accepted {
+            self.cancel_tail(envelope.record.identity().frame);
+        }
         Ok(ControlFeedback { network, stage })
     }
 
@@ -1902,6 +1948,13 @@ impl MediaSender {
             let (f, e, n) = decode_feedback(buf)?;
             (f, e, n, None)
         };
+        #[cfg(feature = "tail-repair")]
+        if self
+            .tail
+            .is_some_and(|t| t.answered(report.as_ref(), &nacks))
+        {
+            self.tail = None;
+        }
         if let Some(report) = report {
             let results = self.history.resolve(&report);
             if let Start::Sending(flight) = &mut self.startup {
@@ -1965,15 +2018,19 @@ impl MediaSender {
                 *at = now;
             }
         }
+        self.stats.nack_requests = self
+            .stats
+            .nack_requests
+            .saturating_add(u32::try_from(nacks.len()).unwrap_or(u32::MAX));
+        Ok(self.retransmit(now, &nacks))
+    }
+
+    fn retransmit(&mut self, now: Time, nacks: &[(u32, u16)]) -> Vec<Outgoing> {
         let mut out = Vec::new();
         // 一轮重传不超过约两个反馈间隔能送完的量：一次全部补发会再次挤爆瓶颈的缓冲区，
         // 又丢一大半（窄带宽上大关键帧就是这样反复丢、半天收不齐）。没补到的下一轮还会再要。
         let allowance = self.rate.rate_bps().saturating_mul(RESEND_WINDOW_US) / 8_000_000;
         let mut resent_bytes = 0u64;
-        self.stats.nack_requests = self
-            .stats
-            .nack_requests
-            .saturating_add(u32::try_from(nacks.len()).unwrap_or(u32::MAX));
         for (i, (frame, frag)) in nacks.iter().copied().enumerate() {
             if resent_bytes >= allowance.max(1) {
                 // 有要补的分片这一轮发不出去：网络受限。只是“接收端在要重传”不算：要补的马上就发了，发送端没被拦着；
@@ -2033,7 +2090,7 @@ impl MediaSender {
             .stats
             .wire_bytes
             .saturating_add(u64::try_from(wire).unwrap_or(u64::MAX));
-        Ok(out)
+        out
     }
 
     /// 记一条决定（最多攒 64 条，会话每秒取走），时间是最近一次交进来的时间（见 `clock`）。
@@ -2277,6 +2334,8 @@ impl MediaSender {
                 break;
             }
             self.unacked.pop_front();
+            #[cfg(feature = "tail-repair")]
+            self.cancel_tail(id);
             let age = feedback.floor.wrapping_sub(id);
             let delivered = age < 32 && feedback.delivered >> age & 1 == 1;
             if !delivered {
@@ -2781,6 +2840,7 @@ mod tests {
 
     mod idle_restore;
     mod stage_feedback;
+    mod tail_repair;
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。
     struct HugeEncoder;
