@@ -145,6 +145,8 @@ mod tests {
             assert_eq!(split(&down).unwrap().0, Direction::Download);
             assert!(split(&down[1..]).is_err());
             assert!(split(&down[..6]).is_err());
+            down[1] = "invalid-address".into();
+            assert!(matches!(prepare(&down), Err(Failure::Usage)));
         }
         for extra in [
             &["--allow-download"][..],
