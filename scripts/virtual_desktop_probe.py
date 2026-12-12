@@ -8,24 +8,34 @@ import re
 import subprocess
 import sys
 
-from virtual_desktop import host_issues
+from virtual_desktop import NAMESPACES, host_issues
 
 PODMAN = "/usr/bin/podman"
+PRESETS = ("shell", "python")
+SIZES = (32, 64, 128)
+SANDBOX_LABEL = "org.peerdesk.sandbox"
 # 只接受带域名的本地镜像摘要，不让 Podman 将输入解释成传输协议、标签或路径。
 IMAGE = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]{1,5})?"
                    r"(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}")
 
 # 固定来宾程序仅作为参数传给容器内的解释器。不可在宿主直接运行。
-GUEST = r"""
+GUEST_PREFLIGHT = r"""
 import os
 from pathlib import Path
 import subprocess
 import time
+import sys
 
 def require(ok):
     if not ok:
         raise SystemExit(1)
 
+preset, mib, *host_ns = sys.argv[1:]
+require(preset in ("probe", "shell", "python") and mib in ("32", "64", "128"))
+require(len(host_ns) == 7)
+for link in host_ns:
+    kind = link.split(":", 1)[0]
+    require(os.readlink("/proc/self/ns/" + kind) != link)
 require(os.getpid() == 1 and os.getuid() == os.getgid() == 1000)
 status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
 require(status["NoNewPrivs"].strip() == "1" and status["Seccomp"].strip() == "2")
@@ -38,18 +48,28 @@ mounts = {}
 for line in Path("/proc/self/mountinfo").read_text().splitlines():
     fields, extra = line.split(" - ", 1)
     target, options = fields.split()[4:6]
-    require(target in {"/", "/dev", "/proc", "/sys", "/tmp", "/etc/hostname", "/run/.containerenv"}
-            or target.startswith(("/proc/", "/sys/", "/dev/")))
+    require(target in {"/", "/dev", "/dev/pts", "/dev/shm", "/dev/mqueue", "/proc", "/sys",
+                       "/tmp", "/etc/hostname", "/run/.containerenv"}
+            or target.startswith(("/proc/", "/sys/")))
     mounts[target] = (extra.split()[0], set(options.split(",")))
 kind, flags = mounts["/tmp"]
 require(kind == "tmpfs" and {"noexec", "nodev", "nosuid", "rw"} <= flags)
-require(os.statvfs("/tmp").f_blocks * os.statvfs("/tmp").f_frsize <= 64 * 1024**2)
+space = os.statvfs("/tmp")
+require(space.f_blocks * space.f_frsize == int(mib) * 1024**2)
+kind, flags = mounts["/dev/shm"]
+require(kind == "tmpfs" and {"nodev", "nosuid", "noexec"} <= flags)
+shared = os.statvfs("/dev/shm")
+require(0 < shared.f_blocks * shared.f_frsize <= 32 * 1024**2)
 cg = Path("/sys/fs/cgroup")
+require(int((cg / "memory.swap.max").read_text()) == 0)
 require(0 < int((cg / "memory.max").read_text()) <= 536870912)
 require(0 < int((cg / "pids.max").read_text()) <= 64)
 quota, period = map(int, (cg / "cpu.max").read_text().split())
 require(0 < quota <= period)
 
+"""
+
+GUEST = GUEST_PREFLIGHT + r"""
 home = Path("/tmp/guest")
 home.mkdir(mode=0o700)
 os.environ.clear()
@@ -69,13 +89,21 @@ def wait_for(child, ready):
 
 wait_for(server, lambda: Path("/tmp/.X11-unix/X77").is_socket())
 # 只有图形终端实际分配了 PTY 并打开可写家目录，才会出现标记。
+program = {"probe": ["sleep", "10"], "shell": ["/bin/sh", "-i"],
+           "python": ["/usr/bin/python3", "-I", "-B", "-q"]}[preset]
 term = subprocess.Popen(["/usr/bin/xterm", "-title", "PeerDeskProbe", "-e", "/bin/sh",
-                         "-c", "test -t 0 && test -t 1 && echo ready > .probe && sleep 10"], **quiet)
+                         "-c", 'test -t 0 && test -t 1 && echo ready > .probe && exec "$@"',
+                         "peerdesk", *program], **quiet)
 wait_for(term, lambda: Path(".probe").is_file())
 require(Path(".probe").read_text() == "ready\n")
 tree = subprocess.check_output(["/usr/bin/xwininfo", "-root", "-tree"], timeout=2)
 require(b"PeerDeskProbe" in tree and term.poll() is None and server.poll() is None)
-print("desktop_ready", flush=True)
+if preset == "probe":
+    print("desktop_ready", flush=True)
+else:
+    Path(".ready").touch(exist_ok=False)
+    while term.poll() is None and server.poll() is None:
+        time.sleep(0.25)
 # PID 1 退出时，私有 PID 空间中的所有进程由内核终止。
 """
 
@@ -99,17 +127,26 @@ def podman(*args, timeout=15):
     ).stdout.strip()
 
 
-def create(image):
+def create(image, *, preset="probe", mib=64, name=None):
+    if not IMAGE.fullmatch(image) or preset not in ("probe", *PRESETS) or mib not in SIZES:
+        raise ValueError
+    meta = []
+    if name:
+        meta = ["--name=" + name, f"--label={SANDBOX_LABEL}=v1",
+                "--label=org.peerdesk.preset=" + preset, f"--label=org.peerdesk.workspace={mib}"]
+    lifetime = 30 if preset == "probe" else 900
+    host_ns = [os.readlink("/proc/self/ns/" + key) for key in NAMESPACES.values()]
     return podman(
-        "create", "--pull=never", "--rm", "--timeout=30", "--network=none",
+        "create", "--pull=never", "--rm", f"--timeout={lifetime}", "--network=none", *meta,
         "--userns=auto:size=65536", "--user=1000:1000", "--pid=private", "--ipc=private",
         "--uts=private", "--cgroupns=private", "--cap-drop=ALL",
         "--security-opt=no-new-privileges", "--systemd=false", "--no-healthcheck",
         "--read-only", "--read-only-tmpfs=false", "--image-volume=ignore",
-        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777,notmpcopyup",
+        f"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={mib}m,mode=1777,notmpcopyup",
         "--shm-size=32m", "--memory=512m", "--memory-swap=512m", "--pids-limit=64",
         "--cpus=1", "--log-driver=none", "--unsetenv-all", "--http-proxy=false",
-        "--no-hosts", "--dns=none", "--workdir=/", "--entrypoint=/usr/bin/python3", image, "-I", "-B", "-c", GUEST,
+        "--no-hosts", "--dns=none", "--workdir=/", "--entrypoint=/usr/bin/python3", image,
+        "-I", "-B", "-c", GUEST, preset, str(mib), *host_ns,
     )
 
 
