@@ -651,8 +651,23 @@ struct Table {
     links: Vec<(u64, Arc<peerdesk_net::Link>, watch::Receiver<bool>)>,
 }
 
-/// 被换掉的旧连接最多等多久放开屏幕：等不到也照样开新的（旧连接已经关了，只是还没收尾）。
+/// 所有旧画面共用同一个交接时限。
 const RELEASE_WAIT: Duration = Duration::from_secs(3);
+
+async fn wait_for_release(
+    previous: Vec<watch::Receiver<bool>>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    for mut done in previous {
+        if !matches!(
+            tokio::time::timeout_at(deadline, done.wait_for(|released| *released)).await,
+            Ok(Ok(_))
+        ) {
+            return false;
+        }
+    }
+    true
+}
 
 /// 连接 `id` 握手读到用途、占 `slot`：关掉同一位置上的旧连接，返回它们的结束信号。
 fn take_over(table: &Mutex<Table>, id: u64, slot: Slot) -> Vec<watch::Receiver<bool>> {
@@ -880,18 +895,14 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, mut opts: HostOptions, ctx: &C
     let manual = opts.policy.has_fixed_target();
     let open = |purpose: Purpose| async move {
         // 同一个控制端在同一位置上的旧连接（换了通道）：关掉它，等它放开屏幕再开新的
-        for mut done in take_over(&ctx.table, ctx.id, Slot::of(purpose)) {
-            if tokio::time::timeout(RELEASE_WAIT, done.wait_for(|d| *d))
-                .await
-                .is_err()
-                && multiple
-                && purpose.picture()
-            {
-                return Err("上一条画面连接还未释放键鼠，请稍后重试".to_owned());
-            }
-        }
+        let previous = take_over(&ctx.table, ctx.id, Slot::of(purpose));
+        let released = wait_for_release(previous, tokio::time::Instant::now() + RELEASE_WAIT).await;
         if !purpose.picture() {
             return Ok(None);
+        }
+        // 拔掉副屏后本次清单可能只剩一个显示器，仍须等旧画面放开它按下的键鼠。
+        if !released {
+            return Err("上一条画面连接还未释放键鼠，请稍后重试".to_owned());
         }
         if manual {
             peerdesk_net::note!(
