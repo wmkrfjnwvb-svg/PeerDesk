@@ -1840,11 +1840,22 @@ fn reconnect_discards_old_frame_without_consuming_new_first_frame() {
     // 重绘和收事件之间换过连接，老窗口不能拿走新连接的首帧。
     assert!(slot.take_for(1).is_none());
     assert_eq!(slot.take_and_fps(1).1, 0);
-    let (frame, received) = slot.take_and_fps(2);
+    slot.submitted(1);
+    let (frame, received, selected) = slot.take_and_fps(2);
+    assert!(selected
+        .unwrap()
+        .summary(2, Instant::now())
+        .contains("选用第 1 幅"));
+    assert!(slot.take_and_fps(2).2.is_none());
     assert_eq!(received, 1);
     assert_eq!(frame.unwrap().size(), (3, 2));
     assert!(slot.take_for(2).is_none());
     assert_eq!(slot.frames(), 2);
+    slot.submitted(2);
+    slot.put(Picture::Rgb(Arc::new(Screen::new(3, 2, 0))));
+    let (frame, _, selection) = slot.take_and_fps(2);
+    assert!(frame.is_some());
+    assert!(selection.is_none());
 }
 
 /// 真实回环：连续请求只关心最后的选择。换路径创建新会话时须重发，随后可以取消。

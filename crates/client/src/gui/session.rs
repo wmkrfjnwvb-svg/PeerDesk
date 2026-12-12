@@ -3,9 +3,11 @@
 //! 界面线程和会话线程之间只有通道：会话线程发事件过来并请求重绘，界面每帧取走；
 //! 界面通过句柄发输入、断开或停止。句柄被丢弃时会话自己结束。
 
+mod first_picture;
 mod monitors;
 mod view_clipboard;
 mod view_mode;
+pub(super) use first_picture::Selection;
 pub(super) use view_mode::ViewMode;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -972,6 +974,7 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, mut opts: HostOptions, ctx: &C
 
 #[derive(Debug, Default)]
 struct PendingPicture {
+    startup: first_picture::FirstPicture,
     received: super::stats::FpsMeter,
     connection: u64,
     picture: Option<Picture>,
@@ -1025,7 +1028,9 @@ impl FrameSlot {
         self.size
             .store(u32::from_be_bytes([w0, w1, h0, h1]), Ordering::Relaxed);
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
-        image.received.mark(Instant::now());
+        let now = Instant::now();
+        image.received.mark(now);
+        image.startup.receive(now);
         image.picture = Some(picture);
         self.frames.fetch_add(1, Ordering::Relaxed);
     }
@@ -1034,6 +1039,7 @@ impl FrameSlot {
     fn begin_connection(&self) {
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
         image.connection = image.connection.wrapping_add(1);
+        image.startup.connect(Instant::now());
         image.picture = None;
         image.received = super::stats::FpsMeter::default();
         self.size.store(0, Ordering::Relaxed);
@@ -1045,12 +1051,27 @@ impl FrameSlot {
     }
 
     /// 替换的帧也算接收。与取帧共用一把锁和连接编号。
-    pub(super) fn take_and_fps(&self, connection: u64) -> (Option<Picture>, usize) {
+    pub(super) fn take_and_fps(
+        &self,
+        connection: u64,
+    ) -> (Option<Picture>, usize, Option<Selection>) {
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
         if image.connection != connection {
-            return (None, 0);
+            return (None, 0, None);
         }
-        (image.picture.take(), image.received.sample(Instant::now()))
+        let now = Instant::now();
+        let selection = image
+            .picture
+            .as_ref()
+            .and_then(|_| image.startup.select(now));
+        (image.picture.take(), image.received.sample(now), selection)
+    }
+
+    pub(super) fn submitted(&self, connection: u64) {
+        let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
+        if image.connection == connection {
+            image.startup.finish();
+        }
     }
 }
 
@@ -1476,6 +1497,10 @@ pub(super) fn start_view_in_mode(
     let (stop, stop_rx) = watch::channel(false);
     let (input, input_rx) = tokio::sync::mpsc::channel(1024);
     let slot = Arc::new(FrameSlot {
+        image: Mutex::new(PendingPicture {
+            startup: first_picture::FirstPicture::requested(Instant::now()),
+            ..PendingPicture::default()
+        }),
         monitors: Mutex::new((monitor, Vec::new())),
         ..FrameSlot::default()
     });

@@ -840,18 +840,23 @@ impl Viewer {
     }
 
     fn ui(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
-        let mut outcome = self.pump(s);
         let frame_nr = ctx.cumulative_frame_nr();
         if let Some(at) = self.submissions.advance(frame_nr) {
             self.display.frame(at);
+            if let Some(selected) = self.submissions.startup.take() {
+                self.handle.frames().submitted(self.connection);
+                log::info!("{}", selected.summary(self.connection, at));
+            }
         }
+        // 先确认上轮实际保留的指令，再处理可能清空旧连接的事件。
+        let mut outcome = self.pump(s);
         if let Some(line) = self.display.take_line(Instant::now(), &self.yuv) {
             log::info!("{line}");
         }
-        let (latest, received) = if self.established {
+        let (latest, received, selection) = if self.established {
             self.handle.frames().take_and_fps(self.connection)
         } else {
-            (None, 0)
+            (None, 0, None)
         };
         self.received = received;
         let new_frame = latest.is_some();
@@ -864,7 +869,7 @@ impl Viewer {
             let cpu = match picture {
                 Picture::Nv12(frame) if self.yuv.failed().is_none() => {
                     self.yuv.set(frame);
-                    self.submissions.replace();
+                    self.submissions.replace(selection);
                     self.showing_yuv = true;
                     None
                 }
@@ -886,7 +891,7 @@ impl Viewer {
                 }
                 // 着色器失败后由 CPU 重提同一帧，不记为第二幅新画面。
                 if new_frame {
-                    self.submissions.replace();
+                    self.submissions.replace(selection);
                 }
                 self.display
                     .convert
