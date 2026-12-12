@@ -43,14 +43,16 @@ pub const TEST_LOCK_FILE: &str = "test-screen-locked";
 
 #[cfg(target_os = "linux")]
 const HIDE_WALLPAPER: &str = "hide-x11-root-wallpaper";
+#[cfg(windows)]
+const HIDE_WALLPAPER: &str = "hide-windows-wallpaper-tiles";
 
 /// 只记住本程序的采集选择。读不出设置时拒绝采集，避免在用户不知情时传原图。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn hide_wallpaper(dir: &std::path::Path) -> std::io::Result<bool> {
     dir.join(HIDE_WALLPAPER).try_exists()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn set_hide_wallpaper(dir: &std::path::Path, hide: bool) -> std::io::Result<()> {
     let path = dir.join(HIDE_WALLPAPER);
     if hide {
@@ -78,7 +80,7 @@ pub fn local_screen_in(
         max_fps,
         display: selected.map_or(0, |d| d.index),
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if hide_wallpaper(data_dir).map_err(|e| format!("读取隐藏壁纸设置失败：{e}"))? && !cfg!(test)
     {
         return opened_screen(peerdesk_platform::open_screen_without_wallpaper(
@@ -86,7 +88,7 @@ pub fn local_screen_in(
             selected.cloned(),
         ));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = data_dir;
     #[cfg(not(test))]
     if let Some(d) = selected {
@@ -236,7 +238,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn wallpaper_preference_is_opt_in_and_per_host() {
         let dir = std::env::temp_dir().join(format!("peerdesk-wall-{}", std::process::id()));

@@ -1983,9 +1983,18 @@ pub const ZH: Strings = Strings {
     fps_adaptive: "自适应",
     host_frame_rate_hint: "自适应最高 60 fps。实际帧率受画面变化、设备和网络影响。",
     host_design_rate_hint: "设计模式最高 30 fps。切回日常后会恢复之前的帧率设置。",
+    #[cfg(not(windows))]
     hide_wallpaper: "对远端隐藏桌面壁纸",
+    #[cfg(windows)]
+    hide_wallpaper: "对远端隐藏部分壁纸",
+    #[cfg(not(windows))]
     hide_wallpaper_hint: "下次连接生效，本机壁纸不变。仅支持可单独读取壁纸的 X11 桌面，窗口内的背景仍会显示。",
+    #[cfg(windows)]
+    hide_wallpaper_hint: "下次连接生效，本机不变。仅限单屏，需已隐藏桌面图标并露出部分壁纸。验证失败会暂停采集。此项仅减少背景干扰，无法保护隐私，帧率可能降低。",
+    #[cfg(not(windows))]
     hide_wallpaper_unavailable: "当前桌面无法单独隐藏壁纸，已保留原设置。",
+    #[cfg(windows)]
+    hide_wallpaper_unavailable: "无法核对壁纸。请确认只有一个显示器、桌面图标已隐藏且壁纸可见。设置未更改。",
     relay_title: "直连失败时",
     relay_hint: "中继通过服务器转发流量，可能提高延迟并消耗中继额度。",
     relay_ask: "每次询问",
@@ -2692,9 +2701,18 @@ pub const EN: Strings = Strings {
     fps_adaptive: "Adaptive",
     host_frame_rate_hint: "Adaptive allows up to 60 fps. Actual rates depend on screen activity, hardware and network conditions.",
     host_design_rate_hint: "Design limits the frame rate to 30 fps. Switching back to Everyday restores your previous setting.",
+    #[cfg(not(windows))]
     hide_wallpaper: "Hide wallpaper for viewers",
+    #[cfg(windows)]
+    hide_wallpaper: "Hide parts of the wallpaper for viewers",
+    #[cfg(not(windows))]
     hide_wallpaper_hint: "Applies to new connections. Your wallpaper stays visible locally. Requires a separate X11 root wallpaper. Window backgrounds remain visible.",
+    #[cfg(windows)]
+    hide_wallpaper_hint: "New connections only. Requires one monitor, hidden desktop icons and visible wallpaper. Capture pauses if verification fails. Reduces distractions only. Privacy is not guaranteed and frame rate may drop.",
+    #[cfg(not(windows))]
     hide_wallpaper_unavailable: "This desktop cannot separate the wallpaper. Your setting is unchanged.",
+    #[cfg(windows)]
+    hide_wallpaper_unavailable: "Could not verify the wallpaper. Check for one monitor, hidden desktop icons and some visible wallpaper. The setting is unchanged.",
     relay_title: "When a direct connection fails",
     relay_hint: "Relaying routes traffic through a server. It may increase latency and use your relay quota.",
     relay_ask: "Always ask",

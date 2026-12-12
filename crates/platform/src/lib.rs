@@ -46,8 +46,13 @@ mod macpower;
 pub mod macshell;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod unsupported;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/wallpaper/mask.rs"]
+mod wallpaper_mask;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::wallpaper::{check_root_wallpaper, open_screen_without_wallpaper};
 #[cfg(windows)]
 mod wingpu;
 #[cfg(windows)]

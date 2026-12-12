@@ -227,7 +227,7 @@ struct App {
     host_picture: HostPicture,
     host_view_only: bool,
     confirm_view_only: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     hide_wallpaper: bool,
     device_code: Option<u32>,
     /// 这次开启被控时在服务器上登记失败了（连不上服务器）：不再显示“正在获取设备码”，原因在状态栏。
@@ -1695,7 +1695,7 @@ impl App {
             host_picture: HostPicture::load(&data_dir),
             host_view_only,
             confirm_view_only: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             hide_wallpaper: crate::local::hide_wallpaper(&data_dir).unwrap_or_default(),
             device_code: std::env::var(CODE_DEMO_ENV)
                 .ok()
@@ -3274,7 +3274,7 @@ impl App {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn wallpaper_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         let mut chosen = self.hide_wallpaper;
@@ -3310,7 +3310,7 @@ impl App {
         ui.add_space(space::S12);
         self.picture_settings(ui, p);
         ui.add_space(space::S12);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.wallpaper_settings(ui, p);
             ui.add_space(space::S12);
