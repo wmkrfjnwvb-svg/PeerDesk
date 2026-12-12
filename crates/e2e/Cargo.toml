@@ -9,6 +9,7 @@ publish = false
 
 [features]
 flight-horizon = ["peerdesk-core/flight-horizon"]
+pair-service = ["peerdesk-core/pair-service"]
 clear-start = ["peerdesk-media/clear-start"]
 
 [dependencies]

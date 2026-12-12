@@ -29,6 +29,8 @@ use crate::record::{MeasureVerdict, UnusedWhy};
 use crate::time::Time;
 
 mod capacity;
+#[cfg(feature = "pair-service")]
+mod repair_witness;
 pub use capacity::Sample;
 use capacity::{CapacityEstimate, DROP_PERMILLE};
 
@@ -174,6 +176,8 @@ type ServiceIdentityOrder = std::cmp::Reverse<(u8, u32, Time, Time, Time, u64)>;
 pub struct FrameCc {
     profile: Profile,
     capacity: CapacityEstimate,
+    #[cfg(feature = "pair-service")]
+    witness: repair_witness::Witness,
     /// 统一事实的两个有界槽：较强历史服务与较新弱服务；不是完整历史前沿或另一容量后验。
     support: Option<ClosedService>,
     recent_lower: Option<ClosedService>,
@@ -208,6 +212,8 @@ impl FrameCc {
         Self {
             profile,
             capacity: CapacityEstimate::new(start_bps, min_bps, max_bps),
+            #[cfg(feature = "pair-service")]
+            witness: repair_witness::Witness::default(),
             support: None,
             recent_lower: None,
             frames: BTreeMap::new(),
@@ -640,6 +646,8 @@ impl RateEstimator for FrameCc {
 
     fn on_report(&mut self, now: Time, packets: &[PacketResult], _rtt_us: u64) {
         for p in packets {
+            #[cfg(feature = "pair-service")]
+            self.observe_existing_repair(now, p);
             let source_span = match (p.sent.kind, p.sent.frame) {
                 (PacketKind::Probe(id), _) => self
                     .probes
@@ -1527,5 +1535,79 @@ mod view_picture_tests {
         assert_eq!(cc.capacity_bps(), 4_000_000);
         cc.on_sample(Sample::AtLeast(2_000_000));
         assert!(cc.capacity_bps() > 4_000_000);
+    }
+}
+
+#[cfg(all(test, feature = "pair-service"))]
+mod repair_witness_tests {
+    use super::*;
+    use std::num::NonZeroU32;
+
+    fn send_pair(cc: &mut FrameCc, frame: u32, size: u32, gap: u64) {
+        let sent_at = Time(u64::from(frame) * 133333);
+        let data = SentPacket {
+            seq: frame * 2,
+            send_time: sent_at,
+            size,
+            kind: PacketKind::Media,
+            frame: Some(frame),
+        };
+        let redundant = SentPacket {
+            seq: data.seq + 1,
+            size: size + 6,
+            frame: None,
+            ..data
+        };
+        cc.on_sent(sent_at, &data);
+        cc.on_frame_packet_count(frame, NonZeroU32::new(1).unwrap());
+        cc.on_sent(sent_at, &redundant);
+        for (sent, offset) in [(data, 0), (redundant, gap)] {
+            let pkt = PacketResult {
+                sent,
+                recv_time: Some(sent_at.plus(30_000 + offset)),
+            };
+            cc.on_report(sent_at.plus(80_000 + offset), &[pkt], 52_000);
+        }
+    }
+
+    fn after_bottleneck() -> FrameCc {
+        let mut cc = FrameCc::new(Profile::STABLE, 219_780, 100_000, 10_000_000);
+        cc.last_limited = Some(172);
+        cc
+    }
+
+    #[test]
+    fn existing_parity_can_verify_a_recovery_without_an_extra_probe() {
+        let mut cc = after_bottleneck();
+        // ms-02683 种子 4，收包间隔按现有报告的 250 微秒刻度取整。
+        send_pair(&mut cc, 186, 327, 5_000);
+        send_pair(&mut cc, 187, 415, 5_250);
+        assert_eq!(cc.capacity_bps(), 219_780);
+        send_pair(&mut cc, 188, 718, 11_000);
+        assert_eq!(cc.capacity_bps(), 329_670);
+        assert!(cc.take_frame_bound().is_none());
+        assert!(cc.frame_rate_sample().is_none());
+        assert!(cc.take_probe_result().is_none());
+        assert_eq!(cc.last_limited_frame(), Some(172));
+    }
+
+    #[test]
+    fn ambiguous_or_discontinuous_repairs_cannot_verify_capacity() {
+        for (frame, gap, limited) in [
+            (187, 0, true),
+            (187, 3_999, true),
+            (187, 20_000, true),
+            (189, 5_000, true),
+            (187, 5_000, false),
+        ] {
+            let mut cc = after_bottleneck();
+            if !limited {
+                cc.last_limited = None;
+            }
+            send_pair(&mut cc, 186, 327, 5_000);
+            send_pair(&mut cc, frame, 415, gap);
+            send_pair(&mut cc, frame + 1, 718, 11_000);
+            assert_eq!(cc.capacity_bps(), 219_780);
+        }
     }
 }

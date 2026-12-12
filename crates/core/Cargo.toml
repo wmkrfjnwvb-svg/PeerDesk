@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [features]
 flight-horizon = []
+pair-service = []
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
