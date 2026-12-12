@@ -337,6 +337,8 @@ struct Pair<'a> {
     waiting_since: Option<Time>,
     first_picture: Option<u64>,
     first_shown_psnr: Option<f64>,
+    first_visible: Option<FirstVisible>,
+    last_source_change: Time,
     first: bool,
     pending: bool,
     overall_freezes: u32,
@@ -521,6 +523,8 @@ impl<'a> Pair<'a> {
             // 会话开始到看到第一幅画面用了多久。
             first_picture: None,
             first_shown_psnr: None,
+            first_visible: None,
+            last_source_change: Time::ZERO,
             first: true,
             // 画面变了但还没编（在途数据满了）。
             pending: false,
@@ -659,6 +663,9 @@ impl<'a> Pair<'a> {
         // 第一帧总要发：控制端还什么都没有。
         let rendering = self.profile.start();
         let moved = self.stage.step(phase.action)?;
+        if moved && self.first_shown_psnr.is_none() {
+            self.last_source_change = now;
+        }
         self.profile.stop(Part::Render, rendering);
         let changed = moved || std::mem::take(&mut self.first);
         if changed && self.waiting_since.is_none() {
@@ -1063,17 +1070,19 @@ impl<'a> Pair<'a> {
 
     fn note_display(&mut self, frame_id: u32) -> Result<(), Error> {
         let now = self.now;
-        let at = match &self.encoding {
-            Encoding::Inline => self
-                .captured
-                .get(usize::try_from(frame_id).unwrap_or(usize::MAX))
-                .copied()
-                .unwrap_or(now),
-            Encoding::Delayed { captures, .. } => captures
-                .get(&frame_id)
-                .copied()
-                .ok_or(Error::Inconsistent("显示的非零耗时帧没有采集时刻"))?,
+        let capture = match &self.encoding {
+            Encoding::Inline => usize::try_from(frame_id)
+                .ok()
+                .and_then(|id| self.captured.get(id))
+                .copied(),
+            Encoding::Delayed { captures, .. } => Some(
+                *captures
+                    .get(&frame_id)
+                    .ok_or(Error::Inconsistent("显示的非零耗时帧没有采集时刻"))?,
+            ),
         };
+        // 沿用历史时延记录的缺省处理；缺失时刻绝不能用来证明首幅画面是新的。
+        let at = capture.unwrap_or(now);
         let Some(acc) = self.acc.as_mut() else {
             return Ok(());
         };
@@ -1108,12 +1117,31 @@ impl<'a> Pair<'a> {
             }
         }
         let gauging = self.profile.start();
-        if acc.sharp_at.is_none() && self.stage.sharp() {
+        // 只在实际呈现时取一次像素。采集后源可能已经改变，首幅不能由下一次刷新替代。
+        let first = self.first_shown_psnr.is_none();
+        let live = if first {
+            self.stage.current_psnr()
+        } else {
+            None
+        };
+        if acc.sharp_at.is_none() && live.map_or_else(|| self.stage.sharp(), |db| db >= SHARP_DB) {
             acc.sharp_at = Some(now);
         }
-        // 时间积分跟随每次实际显示；百分位独立抽样，不能把未抽中的画面继续当作旧图。
         acc.close_interval(self.displayed_psnr, self.shown_since, now);
         let p = self.stage.shown_psnr(frame_id);
+        if let Some((sample, current_psnr)) = capture
+            .zip(live)
+            .filter(|(t, db)| *t <= now && db.is_finite() && p.is_finite())
+        {
+            self.first_visible = Some(FirstVisible {
+                frame_id,
+                captured_us: sample.micros(),
+                displayed_us: now.micros(),
+                last_change_us: self.last_source_change.micros(),
+                capture_psnr: p,
+                current_psnr,
+            });
+        }
         self.first_shown_psnr.get_or_insert(p);
         if p.is_finite() {
             self.displayed_psnr = Some(p);
@@ -1289,7 +1317,7 @@ impl<'a> Pair<'a> {
             max_wait_ms: ms(self.overall_wait),
             first_picture_ms: self.first_picture.map(ms),
             first_shown_psnr: self.first_shown_psnr,
-            first_visible: None,
+            first_visible: self.first_visible,
             freezes: self.overall_freezes,
             retransmitted: tx_stats.retransmitted,
             states: self.states,

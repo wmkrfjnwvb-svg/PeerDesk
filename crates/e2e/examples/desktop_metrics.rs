@@ -128,6 +128,37 @@ fn override_for(arm: Option<&str>) -> Result<Option<Startup>, &'static str> {
     }
 }
 
+// 一行一个世界，不能把缺少首次显示当作 0 ms 或用后一幅图代替。
+const FIRST_HEADER: &str = "world_hash,name,seed,codec,width,height,frame_id,captured_us,displayed_us,last_change_us,capture_psnr,current_psnr,session_bad";
+
+fn first_display_row(world: &World, outcome: &Outcome) -> String {
+    let s = &world.scenario;
+    let name = s.name.replace('"', "\"\"");
+    let sample = outcome.first_visible.map_or_else(
+        || String::from("NA,NA,NA,NA,NA,NA"),
+        |p| {
+            format!(
+                "{},{},{},{},{},{}",
+                p.frame_id,
+                p.captured_us,
+                p.displayed_us,
+                p.last_change_us,
+                p.capture_psnr,
+                p.current_psnr
+            )
+        },
+    );
+    format!(
+        "{},\"{name}\",{},{},{},{},{sample},{}",
+        world.hash,
+        s.seed,
+        outcome.codec.name(),
+        s.width,
+        s.height,
+        outcome.bad
+    )
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut paths = std::env::args_os().skip(1).peekable();
     let arm = paths
@@ -145,6 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         paths.next();
     }
     let events = paths.next_if(|v| v == "--startup-events").is_some();
+    let first_only = paths.next_if(|v| v == "--first-visible").is_some();
     if events && arm.is_none() {
         return Err("只允许对明确指定的首图实验记录节奏".into());
     }
@@ -179,7 +211,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ""
                 };
                 let arm_key = if arm.is_some() { ",first_flight" } else { "" };
-                writeln!(output, "{HEADER}{keys}{arm_key}")?;
+                let heading = if first_only { FIRST_HEADER } else { HEADER };
+                writeln!(output, "{heading}{keys}{arm_key}")?;
                 desktop = Some(explicit);
             }
         }
@@ -200,6 +233,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let label = arm.as_ref().map_or_else(String::new, |s| format!(",{s}"));
+        if first_only {
+            writeln!(
+                output,
+                "{}{suffix}{label}",
+                first_display_row(&world, &outcome)
+            )?;
+            continue;
+        }
         for row in rows(&world, &outcome) {
             writeln!(output, "{row}{suffix}{label}")?;
         }
@@ -239,6 +280,9 @@ mod tests {
         let outcome = world.run_startup_model(experiment("arrival-rows")?, false)?;
         let first = outcome.first_visible.ok_or("未记录首次呈现")?;
         assert!(first.current_psnr < first.capture_psnr);
+        let row = first_display_row(&world, &outcome);
+        assert_eq!(row.split(',').count(), FIRST_HEADER.split(',').count());
+        assert!(row.ends_with(&format!(",{},{},0", first.capture_psnr, first.current_psnr)));
         assert!(first.capture_psnr >= 38.0);
         assert_eq!(Some(first.capture_psnr), outcome.first_shown_psnr);
         assert_eq!(first.captured_us, 0);
@@ -260,7 +304,9 @@ mod tests {
                 ..Link::lan()
             },
         )]);
-        assert!(world.run()?.first_visible.is_none());
+        let outage = world.run()?;
+        assert!(outage.first_visible.is_none());
+        assert!(first_display_row(&world, &outage).ends_with(",NA,NA,NA,NA,NA,NA,0"));
         Ok(())
     }
 

@@ -1212,6 +1212,11 @@ trait Stage {
     /// 控制端显示的画面和被控端现在的画面比，算不算清晰（还什么都没显示时不算）。
     fn sharp(&self) -> bool;
 
+    /// 只有真实的显示像素才能与此刻的桌面作比较。
+    fn current_psnr(&self) -> Option<f64> {
+        None
+    }
+
     /// 阶段结束：（显示的画面和源画面的亮度信噪比，（源画面，显示的画面））。
     fn snapshot(&self) -> (f64, (Screen, Screen));
 
@@ -1315,9 +1320,13 @@ impl Stage for PixelStage {
     }
 
     fn sharp(&self) -> bool {
+        self.current_psnr().is_some_and(|db| db >= SHARP_DB)
+    }
+
+    fn current_psnr(&self) -> Option<f64> {
         self.shown
             .as_ref()
-            .is_some_and(|d| luma_psnr(d, self.desk.screen()) >= SHARP_DB)
+            .map(|d| luma_psnr(d, self.desk.screen()))
     }
 
     fn snapshot(&self) -> (f64, (Screen, Screen)) {
