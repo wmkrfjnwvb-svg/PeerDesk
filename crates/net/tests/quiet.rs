@@ -760,3 +760,46 @@ async fn single_file_and_regular_browse_are_not_interchangeable() {
     assert!(recv.read_exact(&mut [0]).await.is_err());
     regular.finish().await;
 }
+
+#[tokio::test]
+async fn scroll_one_needs_matching_approvals_and_input_permission() {
+    use peerdesk_core::changes::Rect;
+    use peerdesk_net::scroll::{self, Approval, Direction, Step};
+    let step = Step::new((1280, 720), Rect::new(0, 1, 32, 8), Direction::Down).unwrap();
+    let other = Step::new(step.size(), Rect::new(0, 1, 32, 8), Direction::Up).unwrap();
+    for (allowed, requested, digest, stable, ok) in [
+        (false, step, None, true, false),
+        (true, other, None, true, false),
+        (true, step, Some([7; 32]), true, false),
+        (true, step, None, false, false),
+        (true, step, Some([9; 32]), true, true),
+    ] {
+        let rig = rig().await;
+        let mut cfg = config(&rig.host_id);
+        cfg.auth = Auth::Password("authorized".into());
+        let mut opts = HostOptions::new(cfg, 30, PathBuf::new());
+        opts.permissions.input = allowed;
+        let mut ctrl = config(&rig.ctrl_id);
+        ctrl.auth = Auth::Password("authorized".into());
+        let calls = std::cell::Cell::new(0);
+        let grant = Approval::new(step, [9; 32], || {
+            if stable {
+                calls.set(calls.get() + 1);
+            }
+            stable
+        });
+        let (host, client) = tokio::join!(
+            scroll::serve(rig.host_link, opts, rig.ctrl_id.fingerprint(), grant),
+            scroll::request(
+                rig.ctrl_link,
+                ctrl,
+                rig.host_id.fingerprint(),
+                requested,
+                digest
+            )
+        );
+        assert_eq!(client.is_ok(), ok, "{client:?}");
+        assert_eq!(host.is_ok(), ok, "{host:?}");
+        assert_eq!(calls.get(), i32::from(ok));
+    }
+}

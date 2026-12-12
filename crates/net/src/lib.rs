@@ -64,6 +64,8 @@ pub mod reason;
 pub mod recorder;
 pub mod rendezvous;
 pub mod safety;
+#[cfg(feature = "soft")]
+pub mod scroll;
 pub mod service;
 pub mod side;
 pub mod sidechannel;

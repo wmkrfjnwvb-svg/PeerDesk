@@ -367,6 +367,26 @@ pub async fn admit<T, F>(
 where
     F: std::future::Future<Output = Result<T, String>>,
 {
+    admit_inner(link, opts, open, false).await
+}
+
+// 只有本机单步授权入口能启用 SCROLL，双向禁止降级。拒绝发生在打开屏幕或输入之前。
+pub(crate) async fn admit_scroll(
+    link: Arc<Link>,
+    opts: HostOptions,
+) -> Result<Admission<()>, NetError> {
+    admit_inner(link, opts, |_| std::future::ready(Ok(())), true).await
+}
+
+async fn admit_inner<T, F>(
+    link: impl Into<Arc<Link>>,
+    opts: HostOptions,
+    open: impl FnOnce(Purpose) -> F,
+    scroll_only: bool,
+) -> Result<Admission<T>, NetError>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
     if opts.fps == 0 {
         return Err(NetError::Protocol("帧率不能为 0"));
     }
@@ -430,6 +450,10 @@ where
             .map_err(|_| NetError::Timeout("等待握手消息"))??;
         // 第一条 Hello：先看这次要什么、本机做不做得了，再回应
         if let (Control::Hello { purpose, .. }, Some(open)) = (&msg, open.take()) {
+            if scroll_only != (*purpose == Purpose::SCROLL) {
+                link.close("scroll not authorized");
+                return Ok(Admission::Refused("本机没有批准这个会话用途".into()));
+            }
             if *purpose == Purpose::SINGLE_FILE
                 && (!cfg!(target_os = "linux")
                     || (!needs_password && !opts.trusted.contains(link.peer_fingerprint())))

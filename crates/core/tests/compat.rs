@@ -136,6 +136,7 @@ fn purpose_extension_is_frozen() {
         (Purpose::TERMINAL, "02"),
         (Purpose::FILES, "04"),
         (Purpose::SINGLE_FILE, "0c"),
+        (Purpose::SCROLL, "21"),
         (Purpose::TERMINAL.union(Purpose::FILES), "06"),
     ] {
         let msg = Control::Hello {
@@ -161,11 +162,14 @@ fn purpose_extension_is_frozen() {
         assert_eq!(Control::decode(&unhex(&bytes)).unwrap(), echoed);
     }
     for bits in 0..=u8::MAX {
+        assert_eq!(Purpose::from_bits(bits) == Purpose::SCROLL, bits == 0x21);
         assert_eq!(
             Purpose::from_bits(bits) == Purpose::SINGLE_FILE,
             bits == 0x0c
         );
     }
+    assert!(!Purpose::PICTURE.covers(Purpose::SCROLL));
+    assert!(!Purpose::SCROLL.covers(Purpose::PICTURE));
     assert!(!Purpose::PICTURE.covers(Purpose::SINGLE_FILE));
     assert!(!Purpose::SINGLE_FILE.covers(Purpose::FILES));
     assert!(!Purpose::FILES.covers(Purpose::SINGLE_FILE));
