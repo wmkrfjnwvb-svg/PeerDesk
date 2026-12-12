@@ -287,6 +287,44 @@ def report(label, failures):
     print(label, "FAIL" if failures else "PASS")
 
 
+def diagnostic_rows(path):
+    """Collect individually usable phase rows only after the strict gate has failed."""
+    data, sessions = {}, {}
+    for row, where in rows(path, FIELDS):
+        phase = unsigned(row["phase"], "phase", 64, where)
+        seed = unsigned(row["seed"], "seed", 64, where)
+        world = row["world_hash"], seed
+        key = *world, phase
+        if key in data:
+            raise ValueError(f"{where} duplicate {key}")
+        identity = tuple(row.get(k) for k in WORLD + SESSION + [*SETTINGS, "sender_fps", "first_flight"])
+        if sessions.setdefault(world, identity) != identity:
+            raise ValueError(f"{where} inconsistent session {world}")
+        try:
+            parse(row, where)
+            validate(row, where)
+        except ValueError as issue:
+            data[key] = str(issue)
+        else:
+            data[key] = row
+    return data
+
+
+def explain_incomplete(baseline, candidate):
+    # A diagnostic never yields a pass or substitutes a measured value for a missing one.
+    runs = [diagnostic_rows(path) for path in (baseline, candidate)]
+    for key in sorted(runs[0].keys() | runs[1].keys()):
+        world, seed, phase = key
+        label = f"diagnostic {world} seed={seed} phase={phase}"
+        old, new = [run.get(key, "missing phase") for run in runs]
+        if isinstance(old, str) or isinstance(new, str):
+            reasons = [msg for msg in (old, new) if isinstance(msg, str)]
+            print(f"{label} not compared: {' / '.join(reasons)}", file=sys.stderr)
+            continue
+        for _, detail in regressions({key: old}, {key: new}):
+            print(f"{label} {detail}", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline")
@@ -296,6 +334,8 @@ def main():
                         help="Also require a clear first picture within 1 s on each idle start")
     parser.add_argument("--receiver-reports", metavar=("BASELINE_CSV", "CANDIDATE_CSV"),
                         nargs=2, action="append", help="Also require paired per-world receiver evidence")
+    parser.add_argument("--explain", action="store_true",
+                        help="On invalid evidence, also diagnose readable phase pairs. Still exits 2.")
     args = parser.parse_args()
     peers = None
     try:
@@ -312,6 +352,11 @@ def main():
         failures = list(regressions(before, after))
     except (OSError, csv.Error, ValueError) as error:
         print(f"invalid evidence: {error}", file=sys.stderr)
+        if args.explain:
+            try:
+                explain_incomplete(args.baseline, args.candidate)
+            except (OSError, csv.Error, ValueError) as issue:
+                print(f"diagnostic stopped: {issue}", file=sys.stderr)
         return 2
     report("relative", failures)
     if args.startup:
