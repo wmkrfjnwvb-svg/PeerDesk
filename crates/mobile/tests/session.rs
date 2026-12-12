@@ -588,6 +588,7 @@ fn view_events_become_ui_events() {
 
 #[test]
 fn phone_display_options_require_peer_support_and_reach_real_host() {
+    // 有意不启用主动探测。低流量打字时仍须按协商目标核算升档。
     use peerdesk_core::view_fps::ViewFps;
     use peerdesk_core::view_picture::ViewPicture;
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -595,8 +596,6 @@ fn phone_display_options_require_peer_support_and_reach_real_host() {
         .with(Caps::FEC_RS)
         .with(Caps::VIEW_SIZE)
         .with(Caps::TRANSPORT_CC)
-        .with(Caps::PROBE_TRAIN)
-        .with(Caps::PROBE_ID)
         .with(Caps::VIEW_FPS)
         .with(Caps::VIEW_LIMIT)
         .with(Caps::HOST_STATS);
