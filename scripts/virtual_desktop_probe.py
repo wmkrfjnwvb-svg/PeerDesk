@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 
+import sandbox_preview as preview
 from virtual_desktop import NAMESPACES, host_issues
 
 PODMAN = "/usr/bin/podman"
@@ -27,7 +28,7 @@ IMAGE = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]{1,5})?"
                    r"(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}")
 
 # 固定来宾程序仅作为参数传给容器内的解释器。不可在宿主直接运行。
-GUEST_PREFLIGHT = (
+ISOLATION = (
     f"MAX_INODES = {MAX_INODES}\nPROGRAMS = {PROGRAMS!r}\nSIZES = {SIZES!r}\n"
     f"MIN_TTL, MAX_TTL = {MIN_TTL}, {MAX_TTL}\n"
 ) + r"""
@@ -49,7 +50,7 @@ require(len(host_ns) == 7)
 for link in host_ns:
     kind = link.split(":", 1)[0]
     require(os.readlink("/proc/self/ns/" + kind) != link)
-require(os.getpid() == 1 and os.getuid() == os.getgid() == 1000)
+require(os.getuid() == os.getgid() == 1000)
 status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
 require(status["NoNewPrivs"].strip() == "1" and status["Seccomp"].strip() == "2")
 require(all(int(status[key], 16) == 0 for key in ("CapEff", "CapPrm", "CapBnd", "CapAmb", "CapInh")))
@@ -83,7 +84,8 @@ require(0 < quota <= period)
 
 """
 
-GUEST = GUEST_PREFLIGHT + r"""
+GUEST_PREFLIGHT = ISOLATION + "require(os.getpid() == 1)\n"
+DESKTOP = r"""
 home = Path("/tmp/guest")
 home.mkdir(mode=0o700)
 os.environ.clear()
@@ -91,7 +93,7 @@ os.environ.update(HOME=str(home), PATH="/usr/bin:/bin", DISPLAY=":77", LANG="C")
 os.chdir(home)
 quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 server = subprocess.Popen(["/usr/bin/Xvfb", ":77", "-screen", "0", "1280x720x24",
-                           "-nolisten", "tcp", "-noreset"], **quiet)
+                           "-nolisten", "tcp", "-noreset", *fb_options], **quiet)
 
 def wait_for(child, ready):
     for _ in range(80):
@@ -102,6 +104,12 @@ def wait_for(child, ready):
     raise SystemExit(1)
 
 wait_for(server, lambda: Path("/tmp/.X11-unix/X77").is_socket())
+if fb_options:
+    import fcntl
+    # 等服务器初始化完毕。此时还没有运行应用，目录由 PID 1 独占。
+    subprocess.run(["/usr/bin/xwininfo", "-root"], timeout=2, check=True, **quiet)
+    with pin(home / "Xvfb_screen0") as source:
+        require(fcntl.fcntl(source, fcntl.F_DUPFD_CLOEXEC, frame_fd) == frame_fd)
 # 只有图形终端实际分配了 PTY 并打开可写家目录，才会出现标记。
 program = ["/usr/bin/sleep", "10"] if preset == "probe" else PROGRAMS[preset]
 require(os.access(program[0], os.X_OK))
@@ -127,6 +135,11 @@ else:
 """
 
 
+GUEST = GUEST_PREFLIGHT + "fb_options = []\n" + DESKTOP
+PREVIEW_GUEST = (GUEST_PREFLIGHT + preview.PIN
+                 + 'fb_options = ["-fbdir", "/tmp/guest"]\n' + DESKTOP)
+
+
 def prerequisites():
     issues = host_issues()
     if sys.platform == "linux":
@@ -146,7 +159,11 @@ def podman(*args, timeout=15):
     ).stdout.strip()
 
 
-def create(image, *, preset="probe", mib=64, name=None, ttl=MAX_TTL):
+def host_namespaces():
+    return [os.readlink("/proc/self/ns/" + key) for key in NAMESPACES.values()]
+
+
+def create_args(image, *, preset="probe", mib=64, name=None, ttl=MAX_TTL, local_preview=False):
     if not IMAGE.fullmatch(image) or preset not in ("probe", *PRESETS) or mib not in SIZES:
         raise ValueError
     if type(ttl) is not int or not MIN_TTL <= ttl <= MAX_TTL:
@@ -156,9 +173,12 @@ def create(image, *, preset="probe", mib=64, name=None, ttl=MAX_TTL):
         meta = ["--name=" + name, f"--label={SANDBOX_LABEL}=v1",
                 "--label=org.peerdesk.preset=" + preset, f"--label=org.peerdesk.workspace={mib}",
                 f"--label={TTL_LABEL}={ttl}"]
+    if local_preview:
+        if not name or preset == "probe":
+            raise ValueError
+        meta.append(f"--label={preview.LABEL}=xwd-v1")
     lifetime = 30 if preset == "probe" else ttl
-    host_ns = [os.readlink("/proc/self/ns/" + key) for key in NAMESPACES.values()]
-    return podman(
+    return (
         "create", "--pull=never", "--rm", f"--timeout={lifetime}", "--network=none", *meta,
         "--userns=auto:size=65536", "--user=1000:1000", "--pid=private", "--ipc=private",
         "--uts=private", "--cgroupns=private", "--cap-drop=ALL",
@@ -168,8 +188,13 @@ def create(image, *, preset="probe", mib=64, name=None, ttl=MAX_TTL):
         "--shm-size=32m", "--memory=512m", "--memory-swap=512m", "--pids-limit=64",
         "--cpus=1", "--log-driver=none", "--unsetenv-all", "--http-proxy=false",
         "--no-hosts", "--dns=none", "--workdir=/", "--entrypoint=/usr/bin/python3", image,
-        "-I", "-B", "-c", GUEST, preset, str(mib), str(lifetime), *host_ns,
+        "-I", "-B", "-c", PREVIEW_GUEST if local_preview else GUEST,
+        preset, str(mib), str(lifetime), *host_namespaces(),
     )
+
+
+def create(image, **options):
+    return podman(*create_args(image, **options))
 
 
 def runtime_ok(raw):

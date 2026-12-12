@@ -115,6 +115,7 @@ class Admin(unittest.TestCase):
         for option, value in [("--preset", "shell"), ("--workspace-mib", "128"),
                               ("--ttl-seconds", "900")]:
             self.from_catalog(catalog, "create", "--template", "notes", option, value, code=2)
+        self.from_catalog(catalog, "create", "--template", "notes", "--local-preview", code=2)
         self.from_catalog(catalog, "create", "--template", "missing", code=2)
         self.assertFalse(self.steps)
         created = self.from_catalog(catalog, "create", "--template", "notes")
@@ -198,3 +199,18 @@ class Admin(unittest.TestCase):
         report = self.cli("reap", "--apply", code=2)
         self.assertEqual(report["failed"], [CID])
         self.assertFalse(report["removed"])
+
+    def test_only_explicit_creation_enables_framebuffer(self):
+        plain = self.cli("create", "--image", IMAGE)
+        plain_argv = self.steps[1]
+        self.assertNotIn("local_preview", plain)
+        self.assertNotIn("--label=org.peerdesk.preview=xwd-v1", plain_argv)
+        self.steps.clear()
+        created = self.cli("create", "--image", IMAGE, "--local-preview")
+        argv = self.steps[1]
+        self.assertTrue(created["local_preview"])
+        self.assertIn("--label=org.peerdesk.preview=xwd-v1", argv)
+        self.assertEqual([s for s in argv if s.startswith("--") and not s.startswith(("--name", "--label"))],
+                         [s for s in plain_argv if s.startswith("--") and not s.startswith(("--name", "--label"))])
+        compile(argv[argv.index("-c") + 1], "<preview guest>", "exec")
+        self.assertTrue(self.cli("list")["items"][0]["local_preview"])
