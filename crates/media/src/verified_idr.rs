@@ -335,7 +335,30 @@ mod tests {
     }
 
     #[test]
-    fn failed_verification_cannot_be_bypassed_by_a_same_size_retry() {
+    fn a_limited_first_picture_is_never_proof_of_native_quality() -> Result<(), Error> {
+        let mut encoder = ClearStart(true)
+            .encoder(H264Encoder::new(30).with_hardware(|_, _, _, _| Err("只测软件".into())));
+        let rgb = Screen::new(1280, 800, 0x383838);
+        encoder.set_view(Some(peerdesk_core::scale::ViewLimit::ALL[0].request()));
+        let limited = encoder
+            .encode(1, &rgb, true, 500_000)?
+            .ok_or(Error::Inconsistent("缺少限尺寸首帧"))?;
+        let (header, _) = FrameHeader::parse(&limited.payload)?;
+        assert!(header.key);
+        assert_eq!((header.width, header.height), (1152, 720));
+        assert!(verify_first_idr(&rgb, &limited.payload).is_err());
+
+        // 不需要桌面再次变化，解除上限也应能恢复独立的原尺寸帧。
+        encoder.set_view(None);
+        let native = encoder
+            .encode(2, &rgb, false, 500_000)?
+            .ok_or(Error::Inconsistent("缺少恢复原尺寸的关键帧"))?;
+        assert!(verify_first_idr(&rgb, &native.payload)?.is_sharp());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_verification_cannot_be_bypassed_by_a_same_size_retry() -> Result<(), Error> {
         use crate::fake::{FakeBackend, FakeConfig, ManualClock};
         use std::sync::Arc;
 
@@ -351,17 +374,19 @@ mod tests {
         );
         let rgb = Screen::new(128, 96, 0x303030);
         for id in [1, 2] {
-            let err = encoder.encode(id, &rgb, true, 30_000).unwrap_err();
-            assert_eq!(
-                err,
-                Error::Inconsistent("首帧不是支持的原尺寸单片 H.264 IDR")
-            );
+            assert!(matches!(
+                encoder.encode(id, &rgb, true, 30_000),
+                Err(Error::Inconsistent("首帧不是支持的原尺寸单片 H.264 IDR"))
+            ));
         }
         // 在任何帧实际交给上层之前换成正常后端，首个可发布的画面可以单独回解。
         let mut recovered =
             encoder.with_soft_backend(Box::new(crate::soft::OpenH264Backend::new()));
-        let picture = recovered.encode(3, &rgb, true, 30_000).unwrap().unwrap();
-        assert!(verify_first_idr(&rgb, &picture.payload).unwrap().is_sharp());
+        let picture = recovered
+            .encode(3, &rgb, true, 30_000)?
+            .ok_or(Error::Inconsistent("恢复后没有独立首帧"))?;
+        assert!(verify_first_idr(&rgb, &picture.payload)?.is_sharp());
+        Ok(())
     }
 
     #[test]
