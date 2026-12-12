@@ -151,12 +151,18 @@ impl Panel<'_> {
             }
         });
         ui.separator();
+        // 为展开的浮动滚动条一次留足空间。若按出现动画逐帧扣减列宽，
+        // 正文取整后会反过来撑宽弹层，贴右边时连页签都跟着晃动。
+        let bar = &mut ui.spacing_mut().scroll;
+        let gutter = bar.bar_width + bar.bar_outer_margin;
+        bar.floating_allocated_width = 0.;
         egui::ScrollArea::vertical()
             .id_salt(("display-options", *quality_tab))
             .auto_shrink([false, false])
             .min_scrolled_height(size::CONTROL_SMALL)
             .animated(false)
             .show(ui, |ui| {
+                ui.set_width((ui.available_width() - gutter).max(1.));
                 if *quality_tab {
                     quality::show(ui, p, s, self.stats, self.fps, &mut picked.picture);
                 } else {
