@@ -1409,6 +1409,8 @@ impl MediaSender {
         let view = view.and_then(crate::scale::valid_view);
         // 变了：画面不动也要按新尺寸编一帧（否则停着的画面一直是旧尺寸）
         if view != self.view {
+            self.scale
+                .set_limit(view.and_then(crate::scale::ViewLimit::from_request));
             self.scale_up = true;
             let describe = |size| match size {
                 Some((w, h)) => match crate::scale::ViewLimit::from_request((w, h)) {
