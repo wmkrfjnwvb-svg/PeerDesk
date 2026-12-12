@@ -57,6 +57,7 @@ impl Start {
 pub(super) struct FirstFlight {
     pub pace: u64,
     ceiling: u64,
+    session_limit: u64,
     policy: FlightPolicy,
     constrained: bool,
     window_loss: bool,
@@ -76,6 +77,7 @@ impl FirstFlight {
         Self {
             pace: (start.saturating_mul(5) / 4).min(ceiling).max(1),
             ceiling,
+            session_limit: limit.max(1),
             policy,
             constrained: false,
             window_loss: false,
@@ -102,6 +104,14 @@ impl FirstFlight {
         }
         let mtu = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
         let window = (10 * mtu).min((2 * mtu).max(14_720));
+        // 一个节奏器突发周期内能往返，且整幅图不超过初始两窗口时，
+        // 可直接按窗口发送。已经能一次发完的图无须提速。仍遵守会话和探测上限。
+        if rtt_us <= crate::pacer::BURST_US
+            && self.remaining > mtu * crate::pacer::MIN_BURST_PACKETS
+            && self.remaining <= 2 * window
+        {
+            self.ceiling = self.session_limit;
+        }
         let per_rtt = window.saturating_mul(8_000_000) / rtt_us;
         if self.pace < per_rtt {
             let bound = start_bps.saturating_mul(super::START_PROBE_FIRST_SCALE);
@@ -272,6 +282,29 @@ mod tests {
                 recv_time: Some(Time(2_000_000 + u64::from(n) * spacing)),
             })
             .collect()
+    }
+
+    #[test]
+    fn short_lan_flight_can_use_the_initial_rtt_window() {
+        // 320×240 的已核验首图。编码完成后只剩 20.682 ms，旧的 200 ms 目标把发送卡在 531240。
+        let initial = |rtt, limit, mode| {
+            FirstFlight::new(13_281, 700_000, limit, mode)
+                .initial_window(rtt, 1_000_000)
+                .pace
+        };
+        let mode = FlightPolicy::Windowed;
+        assert_eq!(initial(600, 30_000_000, mode), 4_000_000);
+        assert_eq!(initial(600, 150_000, mode), 150_000);
+        assert_eq!(initial(600, 0, mode), 1);
+        assert_eq!(initial(0, 30_000_000, mode), 531_240);
+        assert_eq!(initial(180_000, 30_000_000, mode), 531_240);
+        assert_eq!(initial(600, 30_000_000, FlightPolicy::Stalled), 531_240);
+        assert_eq!(
+            FirstFlight::new(24_001, 700_000, 30_000_000, mode)
+                .initial_window(600, 1_000_000)
+                .pace,
+            960_040
+        );
     }
 
     #[test]
