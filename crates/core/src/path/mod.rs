@@ -97,6 +97,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::sim::{Delivery, NetStats, Network};
 use crate::Time;
 
+pub use bottleneck::fluid::{FluidLink, Serialization};
 pub use bottleneck::{Aqm, Bottleneck, BottleneckConfig, Capacity, QueueLimit, Trace, Verdict};
 pub use codel::Codel;
 pub use cross::{BurstRecord, CrossOptions, CrossSpec, CrossStats};
