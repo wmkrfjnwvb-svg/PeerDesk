@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 
@@ -22,6 +23,7 @@ struct DesktopCanvas: UIViewRepresentable {
 final class DesktopView: UIView, UIKeyInput {
     private weak var session: Session?
     private let video: PDVideo
+    private var stream: PDStream?
     private var geometry = DesktopGeometry()
     private var inputID: UUID
     private var touchIDs = [ObjectIdentifier: UInt32]()
@@ -36,7 +38,6 @@ final class DesktopView: UIView, UIKeyInput {
         clipsToBounds = true
         isMultipleTouchEnabled = true
         backgroundColor = .black
-        layer.addSublayer(video.layer)
         let link = CADisplayLink(target: self, selector: #selector(tick))
         link.preferredFramesPerSecond = 30
         link.add(to: .main, forMode: .common)
@@ -51,6 +52,7 @@ final class DesktopView: UIView, UIKeyInput {
             touchIDs.removeAll()
             if isFirstResponder { resignFirstResponder() }
             inputID = id
+            refresh()
         }
         if keyboardActive && !isFirstResponder { becomeFirstResponder() }
         if !keyboardActive && isFirstResponder { resignFirstResponder() }
@@ -59,7 +61,8 @@ final class DesktopView: UIView, UIKeyInput {
     func invalidate() {
         ticker?.invalidate()
         ticker = nil
-        video.layer.removeFromSuperlayer()
+        stream?.layer.removeFromSuperlayer()
+        stream = nil
     }
 
     override func layoutSubviews() {
@@ -69,23 +72,36 @@ final class DesktopView: UIView, UIKeyInput {
 
     @objc private func tick() {
         refresh()
+        if let stream, session?.controls.switching == true, stream.layer.sampleBufferRenderer.status == .rendering {
+            session?.activateFrame(stream.generation)
+        }
         if !touchIDs.isEmpty && session?.controls.access == .control {
             forward(0, [], ProcessInfo.processInfo.systemUptime)
         }
     }
 
     private func refresh() {
-        let size = video.pictureSize
-        if size == .zero { return }
+        guard let next = video.stream, next.generation == session?.controls.generation else {
+            stream?.layer.removeFromSuperlayer()
+            stream = nil
+            return
+        }
+        let changed = stream !== next
+        if changed {
+            stream?.layer.removeFromSuperlayer()
+            stream = next
+            if session?.controls.switching == true { geometry = DesktopGeometry() }
+            layer.addSublayer(next.layer)
+        }
         let before = geometry.rect
-        geometry.resize(canvas: bounds.size, video: size)
-        if geometry.rect != before { placeVideo() }
+        geometry.resize(canvas: bounds.size, video: next.pictureSize)
+        if changed || geometry.rect != before { placeVideo() }
     }
 
     private func placeVideo() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        video.layer.frame = geometry.rect
+        stream?.layer.frame = geometry.rect
         CATransaction.commit()
         session?.setView(geometry.rect, scale: traitCollection.displayScale)
     }
