@@ -213,7 +213,7 @@ mod tests {
             let node = Arc::new(
                 peerdesk_net::Node::bind(([127, 0, 0, 1], 0).into(), &id, &policy).unwrap(),
             );
-            let server = peerdesk_net::rendezvous::Server {
+            let server = Server {
                 addr: node.local_addr().unwrap(),
                 pin: Some(id.fingerprint()),
             };
