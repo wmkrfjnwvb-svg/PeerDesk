@@ -14,7 +14,7 @@ pub enum FileAction {
     /// 收到系统读取请求。只有被控端需要提供上传暂存位置。
     Fetch { id: u32, destination: String },
     /// 紧随其后的是原有 Offer / Chunk / Done，按旧协议做哈希校验。
-    Inline { id: u32 },
+    Inline { id: u32, names: Vec<String> },
     /// 被控端同意从文件通道下载。每项是被控端目录与单层名称。
     Download {
         id: u32,
@@ -46,8 +46,19 @@ impl FileAction {
             Self::Fetch { id, destination } => {
                 w.u8(2).u32(*id).string16(destination, MAX_PATH)?;
             }
-            Self::Inline { id } => {
-                w.u8(3).u32(*id);
+            Self::Inline { id, names } => {
+                let count = count_ok(u16::try_from(names.len()).unwrap_or(u16::MAX))?;
+                w.u8(3).u32(*id).u16(count);
+                for name in names {
+                    check_name(name)?;
+                    w.string16(name, MAX_NAME)?;
+                    if w.len() > CHUNK {
+                        return Err(Error::PayloadTooLarge {
+                            len: w.len(),
+                            max: CHUNK,
+                        });
+                    }
+                }
             }
             Self::Download { id, paths } => {
                 let n = count_ok(u16::try_from(paths.len()).unwrap_or(u16::MAX))?;
@@ -96,7 +107,15 @@ impl FileAction {
                 id,
                 destination: r.string16(MAX_PATH)?,
             },
-            3 => Self::Inline { id },
+            3 => {
+                let mut names = Vec::new();
+                for _ in 0..count_ok(r.u16()?)? {
+                    let name = r.string16(MAX_NAME)?;
+                    check_name(&name)?;
+                    names.push(name);
+                }
+                Self::Inline { id, names }
+            }
             4 => {
                 let n = count_ok(r.u16()?)?;
                 let mut paths = Vec::new();
@@ -135,7 +154,10 @@ mod tests {
                 id: 7,
                 destination: "/temp".into(),
             },
-            FileAction::Inline { id: 7 },
+            FileAction::Inline {
+                id: 7,
+                names: vec!["a".into(), "b".into()],
+            },
             FileAction::Download {
                 id: 7,
                 paths: vec![("/a".into(), "目录".into())],

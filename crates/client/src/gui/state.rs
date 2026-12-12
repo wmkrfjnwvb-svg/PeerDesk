@@ -268,6 +268,15 @@ pub fn clip_message(note: &peerdesk_net::clipsync::ClipNote, s: &Strings) -> Opt
     use peerdesk_net::clipsync::ClipNote;
     let mb = |size: u64| format!("{:.1}", size as f64 / 1_048_576.0);
     match note {
+        // 旧端仍会在复制文件时报告上限。用户可能只在该机器内粘贴。
+        ClipNote::LocalTooLarge {
+            kind: peerdesk_core::clipboard::ClipKind::Files,
+            ..
+        }
+        | ClipNote::RemoteTooLarge {
+            kind: peerdesk_core::clipboard::ClipKind::Files,
+            ..
+        } => None,
         ClipNote::LocalTooLarge { size, .. } => {
             Some(s.clip_local_too_large.replace("{mb}", &mb(*size)))
         }
@@ -275,7 +284,7 @@ pub fn clip_message(note: &peerdesk_net::clipsync::ClipNote, s: &Strings) -> Opt
             Some(s.clip_remote_too_large.replace("{mb}", &mb(*size)))
         }
         ClipNote::FilesUnsupported => Some(s.clip_files_unsupported.to_owned()),
-        ClipNote::Received { .. } => None,
+        ClipNote::Received { .. } | ClipNote::Transfer(_) => None,
     }
 }
 
@@ -728,6 +737,18 @@ mod tests {
         use peerdesk_core::clipboard::ClipKind;
         use peerdesk_net::clipsync::ClipNote;
         let s = &ZH;
+        for note in [
+            ClipNote::LocalTooLarge {
+                kind: ClipKind::Files,
+                size: 25_682_170,
+            },
+            ClipNote::RemoteTooLarge {
+                kind: ClipKind::Files,
+                size: 25_682_170,
+            },
+        ] {
+            assert_eq!(clip_message(&note, s), None);
+        }
         let big = ClipNote::LocalTooLarge {
             kind: ClipKind::Png,
             size: 20 * 1_048_576,

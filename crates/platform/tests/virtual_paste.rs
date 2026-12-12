@@ -1,0 +1,222 @@
+//! 实际 QUIC、文件管理与本机文件系统。模拟桌面应用先列格式、稍后才索取文件。
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+use peerdesk_core::auth::Auth;
+use peerdesk_core::clipboard::{Clip, ClipKind, FILES_LIMIT};
+use peerdesk_core::crypto::Policy;
+use peerdesk_core::proto::Caps;
+use peerdesk_core::session::SessionConfig;
+use peerdesk_net::clipsync::{
+    ClipNote, ClipboardHandle, Copied, FileOffer, FileTransfer, SystemClipboard,
+};
+use peerdesk_net::controller::{self, ControllerOptions};
+use peerdesk_net::demo::{CountSink, DemoDesktop};
+use peerdesk_net::host::{self, HostOptions, InputSink};
+use peerdesk_net::{Identity, Link, Node};
+use peerdesk_platform::clipboard::{pack_paths, unpack_to};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+#[derive(Default)]
+struct Board {
+    version: AtomicU64,
+    reads: AtomicU64,
+    paths: Mutex<Vec<PathBuf>>,
+    offered: Mutex<Option<FileOffer>>,
+    link: Mutex<Option<Arc<Link>>>,
+    tasks: Mutex<Vec<FileTransfer>>,
+}
+impl Board {
+    fn copy(&self, paths: Vec<PathBuf>) {
+        self.offered.lock().unwrap().take();
+        *self.paths.lock().unwrap() = paths;
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+    async fn offer(&self) -> FileOffer {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Some(o) = self.offered.lock().unwrap().take() {
+                    return o;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("系统没有收到文件格式")
+    }
+}
+impl SystemClipboard for Board {
+    fn change_count(&self) -> u64 {
+        self.version.load(Ordering::SeqCst)
+    }
+    fn file_paths(&self) -> Vec<PathBuf> {
+        self.paths.lock().unwrap().clone()
+    }
+    fn read(&self) -> Option<Copied> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Some(match pack_paths(&self.file_paths(), FILES_LIMIT) {
+            Ok(data) => Copied::Clip(Clip {
+                kind: ClipKind::Files,
+                data,
+            }),
+            Err(size) => Copied::TooLarge {
+                kind: ClipKind::Files,
+                size,
+            },
+        })
+    }
+    fn publish(&self, offer: FileOffer) -> Result<(), String> {
+        self.paths.lock().unwrap().clear();
+        *self.offered.lock().unwrap() = Some(offer);
+        self.version.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn write(&self, _: &Clip) -> Result<(), String> {
+        panic!("按需文件不能覆盖原生剪贴板")
+    }
+    fn materialize(&self, clip: &Clip, dir: &Path) -> Result<Vec<PathBuf>, String> {
+        unpack_to(&clip.data, dir)
+    }
+    fn note(&self, n: ClipNote) {
+        if let ClipNote::Transfer(task) = n {
+            if task.needs_link() {
+                task.attach(self.link.lock().unwrap().clone().unwrap());
+            }
+            self.tasks.lock().unwrap().push(task);
+        } else {
+            panic!("复制文件不该提示超限：{n:?}");
+        }
+    }
+}
+struct NoInput;
+impl InputSink for NoInput {
+    fn inject(&mut self, _: &peerdesk_core::input::InputEvent) {}
+}
+fn session(id: &Identity) -> SessionConfig {
+    SessionConfig {
+        device_id: id.device_id(),
+        region: "test".into(),
+        caps: Caps::CLIPBOARD
+            .with(Caps::CLIPBOARD_FILES)
+            .with(Caps::CLIPBOARD_PULL)
+            .with(Caps::TRANSPORT_CC)
+            .with(Caps::FILE_BROWSE)
+            .with(Caps::FILE_CONFLICT)
+            .with(Caps::FILE_DIRS),
+        policy: Policy::recommended(),
+        auth: Auth::Open,
+        binding: Vec::new(),
+    }
+}
+async fn fetch(offer: FileOffer) -> Result<Vec<PathBuf>, String> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || offer.fetch()),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn only_pasting_transfers_files_in_both_directions() {
+    let (h, c) = (Arc::new(Board::default()), Arc::new(Board::default()));
+    let host_id = Identity::generate().unwrap();
+    let ctrl_id = Identity::generate().unwrap();
+    let policy = Policy::recommended();
+    let any = ([127, 0, 0, 1], 0).into();
+    let host_node = Node::bind(any, &host_id, &policy).unwrap();
+    let ctrl_node = Node::bind(any, &ctrl_id, &policy).unwrap();
+    let pin = host_id.fingerprint();
+    let (client, server) = tokio::join!(
+        ctrl_node.connect(host_node.local_addr().unwrap(), Some(&pin)),
+        host_node.accept()
+    );
+    let mut opts = HostOptions::new(session(&host_id), 30, std::env::temp_dir());
+    opts.clipboard = Some(ClipboardHandle(h.clone()));
+    let host_task = tokio::spawn(host::serve(
+        server.unwrap().unwrap(),
+        opts,
+        Box::new(DemoDesktop::new(320, 180, 1)),
+        Box::new(NoInput),
+    ));
+    let (_tx, rx) = mpsc::channel(4);
+    let board = c.clone();
+    let ctrl_task = tokio::spawn(controller::run(
+        client.unwrap(),
+        ControllerOptions {
+            session: session(&ctrl_id),
+            deadline_us: 200_000,
+            clipboard: Some(ClipboardHandle(c.clone())),
+            decoder: None,
+            record: None,
+            duration: None,
+            on_established: None,
+            on_link: Some(controller::LinkHook(Arc::new(move |link| {
+                *board.link.lock().unwrap() = link
+            }))),
+            view: None,
+            on_quality: None,
+            audio: None,
+        },
+        Box::new(CountSink::new()),
+        rx,
+        None,
+    ));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let root = std::env::temp_dir().join(format!("pd-paste-test-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let a = root.join("第一项.txt");
+    let b = root.join("b.bin");
+    std::fs::write(&a, b"one").unwrap();
+    std::fs::write(&b, vec![7; 2_100_000]).unwrap();
+    h.copy(vec![a.clone(), b.clone()]);
+    let discarded = c.offer().await;
+    assert_eq!(discarded.count(), 2);
+    h.copy(vec![a.clone()]);
+    let current = c.offer().await;
+    assert!(fetch(discarded).await.is_err());
+    assert_eq!(h.reads.load(Ordering::SeqCst), 0);
+    let one = fetch(current.clone()).await.unwrap();
+    assert_eq!(std::fs::read(&one[0]).unwrap(), b"one");
+    assert_eq!(fetch(current).await.unwrap(), one);
+    assert_eq!(h.reads.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(one[0].parent().unwrap()).unwrap();
+    c.copy(vec![a.clone(), b.clone()]);
+    let two = h.offer().await;
+    assert_eq!(c.reads.load(Ordering::SeqCst), 0);
+    let out = fetch(two).await.unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(
+        std::fs::read(out[0].parent().unwrap().join("b.bin")).unwrap(),
+        vec![7; 2_100_000]
+    );
+    std::fs::remove_dir_all(out[0].parent().unwrap()).unwrap();
+    assert_eq!(c.tasks.lock().unwrap().len(), 1);
+    let big = root.join("large.bin");
+    std::fs::write(&big, vec![9; 20 * 1024 * 1024 + 1]).unwrap();
+    for (src, dst) in [(&h, &c), (&c, &h)] {
+        let before = src.reads.load(Ordering::SeqCst);
+        src.copy(vec![big.clone()]);
+        let next = dst.offer().await;
+        assert_eq!(src.reads.load(Ordering::SeqCst), before);
+        let large = fetch(next).await.unwrap();
+        assert_eq!(
+            std::fs::read(&large[0]).unwrap(),
+            std::fs::read(&big).unwrap()
+        );
+        std::fs::remove_dir_all(large[0].parent().unwrap()).unwrap();
+    }
+    assert_eq!(c.tasks.lock().unwrap().len(), 3);
+    std::fs::remove_dir_all(root).unwrap();
+    ctrl_task.abort();
+    host_task.abort();
+}

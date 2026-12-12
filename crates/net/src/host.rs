@@ -725,6 +725,7 @@ impl Accepted {
                         let tools = ToolContext::new(&opts, &link, caps);
                         let clipboard = clipboard.clone();
                         let files = caps.has(Caps::CLIPBOARD_FILES);
+                        let file_permission=opts.permissions.files;
                         let audio = audio.clone();
                         let view = Arc::clone(&view);
                         let link = Arc::clone(&link);
@@ -740,13 +741,14 @@ impl Accepted {
                                         return Err(NetError::Protocol("没有协商剪贴板，或者本机不允许"));
                                     };
                                     tokio::select! {
-                                        r = crate::clipsync::run(
+                                        r = crate::clipsync::negotiated(
                                             send,
                                             recv,
                                             clipboard.0,
                                             Limits::DEFAULT,
                                             files,
                                             crate::side::SideGate::new(link, Some(video_share)),
+                                            (files && caps.has(Caps::CLIPBOARD_PULL)).then_some(crate::clipsync::Side::Host { files:file_permission }),
                                         ) => r?,
                                         _ = clip_stopped.wait_for(|stop| *stop) => {}
                                     }

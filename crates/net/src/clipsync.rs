@@ -2,8 +2,15 @@
 //!
 //! 只有握手协商出 [`peerdesk_core::proto::Caps::CLIPBOARD`] 才开启：控制端打开这条流，被控端接受。
 
+mod demand;
+mod offer;
+mod transfer;
+pub(crate) use demand::Side;
+pub use offer::FileOffer;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+pub use transfer::FileTransfer;
 
 use peerdesk_core::clipboard::{
     Clip, ClipKind, ClipMsg, Deframer, Limits, Offered, Received, Receiver, Sender,
@@ -19,6 +26,8 @@ pub const POLL: Duration = Duration::from_millis(100);
 /// 给界面看的剪贴板事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipNote {
+    /// 已收到实际文件粘贴请求，显示进度并在需要时取得文件连接。
+    Transfer(FileTransfer),
     /// 本机复制的内容太大，没有同步过去。
     LocalTooLarge {
         /// 种类。
@@ -64,6 +73,18 @@ pub trait SystemClipboard: Send + Sync {
     fn change_count(&self) -> u64;
     /// 读当前内容（文件、文本或图片）；空的、读不了或是别的格式时为 `None`。
     fn read(&self) -> Option<Copied>;
+    /// 只读本机复制的路径，不扫描目录或读取文件。
+    fn file_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    /// 把文件格式注册给系统。系统不会在这里读取内容。
+    fn publish(&self, _offer: FileOffer) -> Result<(), String> {
+        Err("没有文件提供器".into())
+    }
+    /// 小文件写进私有暂存目录，不能再次写入系统剪贴板。
+    fn materialize(&self, _clip: &Clip, _dir: &Path) -> Result<Vec<PathBuf>, String> {
+        Err("无法暂存文件".into())
+    }
     /// 写入。
     fn write(&self, clip: &Clip) -> Result<(), String>;
     /// 剪贴板事件（给界面提示用）。默认不处理。
@@ -169,13 +190,26 @@ impl SystemClipboard for MemClipboard {
 /// `files`：对方支持复制文件（[`Caps::CLIPBOARD_FILES`](peerdesk_core::proto::Caps::CLIPBOARD_FILES)）。
 /// `gate`：发送闸门，给画面和输入让路（见 [`crate::side`]）。
 pub async fn run(
+    send: SendStream,
+    recv: RecvStream,
+    clipboard: Arc<dyn SystemClipboard>,
+    limits: Limits,
+    files: bool,
+    gate: SideGate,
+) -> Result<(), NetError> {
+    negotiated(send, recv, clipboard, limits, files, gate, None).await
+}
+
+pub(crate) async fn negotiated(
     mut send: SendStream,
     mut recv: RecvStream,
     clipboard: Arc<dyn SystemClipboard>,
     limits: Limits,
     files: bool,
     mut gate: SideGate,
+    side: Option<Side>,
 ) -> Result<(), NetError> {
+    let mut demand = demand::Demand::new(side, Arc::clone(&clipboard));
     let mut sender = Sender::new(limits);
     let mut receiver = Receiver::new(limits);
     let mut deframer = Deframer::default();
@@ -190,7 +224,8 @@ pub async fn run(
     let mut transfer: Option<(std::time::Instant, u64)> = None;
     loop {
         if outgoing.is_none() {
-            outgoing = sender.next_msg().map(|msg| {
+            outgoing = demand.next_msg().or_else(||sender.next_msg()).map(|msg| {
+                demand.observe(&msg,true);
                 match &msg {
                     ClipMsg::Offer { size, .. } => transfer = Some((std::time::Instant::now(), *size)),
                     ClipMsg::Done { .. } => {
@@ -217,12 +252,26 @@ pub async fn run(
                     return Ok(());
                 };
                 for msg in deframer.push(buf.get(..n).unwrap_or_default())? {
+                    if let ClipMsg::Files(bytes) = &msg {
+                        demand.control(bytes, &mut sender, &mut seen).await?;
+                        continue;
+                    }
+                    demand.observe(&msg,false);
                     match receiver.on_msg(msg)? {
+                        Some(Received::Clip(clip)) if demand.enabled() && clip.kind == ClipKind::Files => {
+                            demand.materialize(clip).await?;
+                        }
                         Some(Received::Clip(clip)) => {
                             let (kind, size) = (clip.kind, len64(&clip));
                             // 和本机剪贴板现在的内容比一下（对方的内容可能比本机这边的轮询先到）
                             let hash = clip.hash();
-                            let current = blocking(&clipboard, |c| c.read()).await?;
+                            // 已登记的虚拟文件若在这里读出来，就会反过来向本条流要数据。
+                            let current = if demand.enabled() {
+                                demand.changed(seen, Vec::new(), &mut sender)?;
+                                None
+                            } else {
+                                blocking(&clipboard, |c| c.read()).await?
+                            };
                             let same_now = matches!(&current, Some(Copied::Clip(c)) if c.hash() == hash);
                             if same_now {
                                 sender.applied_remote(&clip);
@@ -256,13 +305,25 @@ pub async fn run(
                     }
                 }
             }
+            Some(pull) = demand.pulls.recv() => { demand.request(pull)?; }
             _ = tick.tick() => {
+                demand.tick(&mut sender).await?;
                 let count = blocking(&clipboard, |c| c.change_count()).await?;
                 if count != seen {
                     seen = count;
+                    if demand.enabled() {
+                        let paths = blocking(&clipboard, |c| c.file_paths()).await?;
+                        let is_file = !paths.is_empty();
+                        demand.changed(count, paths, &mut sender)?;
+                        if is_file { continue; }
+                    }
                     let started = std::time::Instant::now();
                     match blocking(&clipboard, |c| c.read()).await? {
                         None => {}
+                        Some(Copied::TooLarge { kind:ClipKind::Files,.. } | Copied::Clip(Clip {kind:ClipKind::Files,..})) if demand.enabled() => {
+                            // 格式查询与读取之间剪贴板变成文件，下一次轮询重新取这一代。
+                            seen=count.wrapping_sub(1);
+                        }
                         Some(Copied::TooLarge { kind, size }) => {
                             crate::note!(info, "剪贴板：本机复制的 {kind:?} {size} 字节超过上限，没有同步");
                             sender.announce_too_large(kind, size);

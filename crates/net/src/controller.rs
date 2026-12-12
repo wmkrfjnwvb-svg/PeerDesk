@@ -444,7 +444,7 @@ pub async fn run(
         Some(clipboard) => {
             let (mut send, recv) = link.open_stream().await?;
             write_kind(&mut send, StreamKind::Clipboard).await?;
-            Some(tokio::spawn(crate::clipsync::run(
+            Some(tokio::spawn(crate::clipsync::negotiated(
                 send,
                 recv,
                 clipboard.0,
@@ -452,6 +452,8 @@ pub async fn run(
                 caps.has(Caps::CLIPBOARD_FILES),
                 // 控制端没有画面的估计器（画面方向相反），只靠延迟控制，免得把输入和反馈挤在后面
                 crate::side::SideGate::new(Arc::<Link>::clone(&link), None),
+                (caps.has(Caps::CLIPBOARD_PULL) && caps.has(Caps::CLIPBOARD_FILES))
+                    .then(|| crate::clipsync::Side::Controller(Arc::clone(&link))),
             )))
         }
         None => None,
