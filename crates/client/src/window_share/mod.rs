@@ -63,16 +63,11 @@ fn start(
     tx: watch::Sender<Option<Frame>>,
     stopped: oneshot::Sender<()>,
     viewer: Fingerprint,
+    portal: &'static str,
 ) -> Result<(Capture, ChildStdin), NetError> {
     let mut child = Capture(
         Command::new("/usr/bin/python3")
-            .args([
-                "-I",
-                "-c",
-                include_str!("portal.py"),
-                &WIDTH.to_string(),
-                &HEIGHT.to_string(),
-            ])
+            .args(["-I", "-c", portal, &WIDTH.to_string(), &HEIGHT.to_string()])
             .env_remove("PEERDESK_PASSWORD")
             .env("GDK_BACKEND", "wayland")
             .stdin(Stdio::piped())
@@ -217,7 +212,12 @@ async fn serve(
     Ok(())
 }
 
-async fn share(addr: SocketAddr, viewer: Fingerprint, out: &mut dyn Write) -> Result<(), NetError> {
+async fn share(
+    addr: SocketAddr,
+    viewer: Fingerprint,
+    out: &mut dyn Write,
+    portal: &'static str,
+) -> Result<(), NetError> {
     let _ = writeln!(
         out,
         "请在系统中选择一个窗口，再确认允许 {} 观看。点击停止共享或按 Ctrl+C 结束。",
@@ -226,7 +226,7 @@ async fn share(addr: SocketAddr, viewer: Fingerprint, out: &mut dyn Write) -> Re
     let _ = out.flush();
     let (tx, mut rx) = watch::channel(None);
     let (done, stopped) = oneshot::channel();
-    let (_capture, mut status) = start(tx, done, viewer)?;
+    let (_capture, mut status) = start(tx, done, viewer, portal)?;
     tokio::time::timeout(Duration::from_secs(120), rx.changed())
         .await
         .map_err(|_| NetError::Timeout("等待窗口授权和首帧"))?
@@ -235,8 +235,18 @@ async fn share(addr: SocketAddr, viewer: Fingerprint, out: &mut dyn Write) -> Re
 }
 
 pub(crate) fn run(args: &[String], out: &mut dyn Write) -> u8 {
+    run_with(args, out, crate::data_dir, include_str!("portal.py"))
+}
+
+// 生产入口固定使用内嵌门户，不接受命令行或环境变量指定脚本。
+fn run_with(
+    args: &[String],
+    out: &mut dyn Write,
+    data_dir: impl FnOnce() -> std::path::PathBuf,
+    portal: &'static str,
+) -> u8 {
     if args == ["--viewer-id"] {
-        return match Identity::load_or_create(&crate::data_dir()) {
+        return match Identity::load_or_create(&data_dir()) {
             Ok(identity) => {
                 let _ = writeln!(out, "{}", to_hex(&identity.fingerprint()));
                 EXIT_OK
@@ -256,7 +266,7 @@ pub(crate) fn run(args: &[String], out: &mut dyn Write) -> u8 {
     let (Ok(addr), Ok(viewer)) = (listen.parse(), parse_hex(trust)) else {
         return usage_error(out, "请提供有效的监听地址和 64 位十六进制观看设备指纹");
     };
-    match remote::runtime().and_then(|rt| rt.block_on(share(addr, viewer, out))) {
+    match remote::runtime().and_then(|rt| rt.block_on(share(addr, viewer, out, portal))) {
         Ok(()) => EXIT_OK,
         Err(e) => {
             let _ = writeln!(out, "无法共享窗口：{e}");
@@ -384,3 +394,6 @@ mod tests {
         assert!(opts.record.is_none() && opts.name.is_empty());
     }
 }
+
+#[cfg(test)]
+mod offline;
