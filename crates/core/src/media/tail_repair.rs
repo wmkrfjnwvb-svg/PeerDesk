@@ -12,15 +12,18 @@ pub(super) struct Tail {
     original: Option<u32>,
     parity: Option<u32>,
     last_sent: Time,
+    /// 相邻两幅实际产帧的编码开始间隔。没有新画面的空编码不计入。
+    gap: u64,
 }
 
 impl Tail {
-    pub(super) const fn new(frame: u32) -> Self {
+    pub(super) const fn new(frame: u32, gap: u64) -> Self {
         Self {
             frame,
             original: None,
             parity: None,
             last_sent: Time::ZERO,
+            gap,
         }
     }
 
@@ -67,6 +70,14 @@ impl MediaSender {
         let frame = tail.frame;
         let &(unacked, _, _) = self.unacked.front()?;
         let age = now.since(tail.last_sent);
+        // 稀疏更新时，沉默一个往返仍可能处于两次正常变化之间。
+        // 给下一次变化预留上个间隔，最多两个往返；然后仍留一个反馈周期。
+        let wait = if cfg!(feature = "tail-confirm") {
+            self.resend_after_us()
+                .max(tail.gap.min(self.rtt_us.saturating_mul(2)))
+        } else {
+            self.resend_after_us()
+        };
         (tail.original.is_some()
             && self.reports
             && self.rtt_us > 0
@@ -74,7 +85,7 @@ impl MediaSender {
             && unacked == frame
             && self.last_frame == frame
             && !self.resent.contains_key(&(frame, 0))
-            && age >= self.resend_after_us().saturating_add(FEEDBACK_US)
+            && age >= wait.saturating_add(FEEDBACK_US)
             && age < self.cfg.deadline_us)
             .then_some(frame)
     }

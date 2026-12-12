@@ -281,3 +281,80 @@ mod enabled {
         assert_eq!(tick(&mut tx, &mut p, Time(105_000), false).len(), 1);
     }
 }
+
+#[cfg(feature = "tail-confirm")]
+mod cadence {
+    use super::*;
+
+    fn after_gap(sent: u64, gap: u64, wire: usize) -> MediaSender {
+        let mut tx = connection();
+        let key = publish(&mut tx, Time(sent - gap), 334, true);
+        tx.on_packet_sent(Time(sent - gap), 10, &key[0]);
+        tx.on_feedback(
+            Time(sent - 1),
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                ..Feedback::default()
+            },
+        );
+        let data = publish(&mut tx, Time(sent), wire, false);
+        for (seq, packet) in (11..).zip(&data) {
+            tx.on_packet_sent(Time(sent), seq, packet);
+        }
+        tx
+    }
+
+    #[test]
+    fn sparse_changes_get_their_next_frame_chance_before_a_blind_retry() {
+        for (sent, wire, tick_at) in [
+            (2_366_643, 334, 2_450_000),
+            (3_566_631, 328, 3_650_000),
+            (3_866_628, 323, 3_950_000),
+        ] {
+            let mut p = Pacer::new(Time::ZERO);
+            let gap = 99_999;
+            let mut tx = after_gap(sent, gap, wire);
+            // 未见确认，发送端在这里区分不了是哪个方向丢了。
+            assert!(tick(&mut tx, &mut p, Time(tick_at), false).is_empty());
+            tx.screen_changed(Time(sent + gap));
+            assert!(tick(&mut tx, &mut p, Time(tick_at + 50_000), false).is_empty());
+            assert_eq!(tx.stats().retransmitted, 0);
+        }
+    }
+
+    #[test]
+    fn dense_motion_stopping_and_a_long_idle_gap_still_have_bounded_repair() {
+        for (gap, wait) in [(33_333, 71_000), (99_999, 119_999), (2_000_000, 122_000)] {
+            let sent = 9_966_567;
+            let mut tx = after_gap(sent, gap, 603);
+            let mut p = Pacer::new(Time::ZERO);
+            let empty = tx.start_frame(Time(sent + 33_333), 51_000);
+            assert!(tx
+                .finish_frame(Time(sent + 33_333), &empty, None, true)
+                .unwrap()
+                .is_empty());
+            assert!(tick(&mut tx, &mut p, Time(sent + wait - 1), false).is_empty());
+            let out = tick(&mut tx, &mut p, Time(sent + wait), false);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].fragment, Some((2, 0)));
+            assert_eq!(out[0].kind, PacketKind::Retransmit);
+        }
+    }
+
+    #[test]
+    fn a_late_ack_cancels_before_the_extended_deadline() {
+        let mut tx = after_gap(100_000, 100_000, 334);
+        let mut p = Pacer::new(Time::ZERO);
+        assert!(tick(&mut tx, &mut p, Time(185_000), false).is_empty());
+        tx.on_feedback(
+            Time(205_000),
+            &Feedback {
+                floor: 2,
+                delivered: 1,
+                ..Feedback::default()
+            },
+        );
+        assert!(tick(&mut tx, &mut p, Time(225_000), false).is_empty());
+    }
+}

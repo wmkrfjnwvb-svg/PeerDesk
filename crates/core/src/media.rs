@@ -1747,6 +1747,8 @@ impl MediaSender {
             return Ok(Vec::new());
         };
         // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
+        #[cfg(feature = "tail-repair")]
+        let gap = self.sent_start.map_or(0, |last| job.started.since(last));
         self.sent_start = Some(job.started);
         self.frame_interval_us = job.interval_us;
         // 发了一帧：静止探测从头排（停下 2 秒后第一次），之前那一组的结果不再认（包串速率可能是这一帧的）
@@ -1857,7 +1859,7 @@ impl MediaSender {
                 && !encoded.key
                 && self.last_frame != 0
                 && data_count == 1)
-                .then(|| tail_repair::Tail::new(frame_id));
+                .then(|| tail_repair::Tail::new(frame_id, gap));
         }
         self.last_frame = frame_id;
         if encoded.key {

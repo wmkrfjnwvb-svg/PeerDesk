@@ -9,6 +9,8 @@ rust-version.workspace = true
 [features]
 # 仅用于对照实验，默认不提前补发尾帧。
 tail-repair = []
+# 稀疏产帧时给下一次变化预留机会，单独启用即包含主动补发。
+tail-confirm = ["tail-repair"]
 # 仅在完整后继等待整帧参考且本轮有对应缺口时，提前附带正常重传请求。
 held-nack = []
 
