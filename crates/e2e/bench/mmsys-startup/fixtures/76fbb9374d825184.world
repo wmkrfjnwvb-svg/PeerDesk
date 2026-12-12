@@ -1,0 +1,40 @@
+# mmsys24, synthetic base RTT and jitter, requested source FPS
+world 1
+name ms24-00859-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s
+width 1440
+height 900
+fps 30
+codec h264
+byte_model default
+encode_time openh264-office/150000
+rng_layout 1
+seed 1
+estimator frame-v1
+profile wireless
+policy office
+start_bps 1000000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 1
+phase.0 action=idle frames=300
+links 17
+link.0 at=0 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=2000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.1 at=6000000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=250340 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.2 at=6120000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=292000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.3 at=6720000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=507282 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.4 at=7980000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=330332 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.5 at=8820000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=584000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.6 at=9000000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=523241 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.7 at=9060000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=500000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.8 at=9180000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=658058 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.9 at=9240000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=750000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.10 at=9360000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=697857 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.11 at=9420000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=667000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.12 at=9600000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=616391 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.13 at=9660000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=584000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.14 at=9780000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=613220 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.15 at=9840000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=625000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.16 at=9960000 delay_us=90000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=591277 max_queue_us=200000 up=1 spikes=- doze=- busy=-
