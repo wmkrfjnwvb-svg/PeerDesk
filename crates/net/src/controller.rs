@@ -418,7 +418,7 @@ pub(crate) async fn handshake(
 }
 
 fn current_view(caps: Caps, rx: &mut tokio::sync::watch::Receiver<(u16, u16)>) -> (u16, u16) {
-    caps.view_request(*rx.borrow())
+    caps.view_request(*rx.borrow_and_update())
 }
 
 /// 尺寸与帧率共用有序 View 流，避免并发开流让旧请求覆盖后一次选择。
