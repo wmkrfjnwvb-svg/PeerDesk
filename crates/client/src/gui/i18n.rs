@@ -559,6 +559,12 @@ pub struct Strings {
     pub no_recent: &'static str,
     /// 快捷键
     pub shortcuts: &'static str,
+    /// 仅观看
+    pub view_only: &'static str,
+    /// 开启仅观看
+    pub view_only_hint: &'static str,
+    /// 恢复控制
+    pub view_only_resume: &'static str,
     /// 收起工具条
     pub collapse: &'static str,
     /// 展开工具条
@@ -1606,6 +1612,9 @@ pub const ZH: Strings = Strings {
     version: "版本",
     no_recent: "还没有连接过的设备。连接一次后会出现在这里。",
     shortcuts: "快捷键",
+    view_only: "仅观看",
+    view_only_hint: "仅观看：本窗口不再发送键鼠输入，暂停双向剪贴板同步。其他窗口不受影响。",
+    view_only_resume: "仅观看已开启。点击恢复本窗口的远程控制和剪贴板同步。",
     collapse: "收起工具条",
     expand: "展开工具条",
     lan_addresses: "局域网地址",
@@ -2259,6 +2268,9 @@ pub const EN: Strings = Strings {
     version: "Version",
     no_recent: "No devices yet. Devices you connect to will appear here.",
     shortcuts: "Shortcuts",
+    view_only: "View only",
+    view_only_hint: "Stop sending input and pause clipboard sync both ways in this window. Other windows are unaffected.",
+    view_only_resume: "View only is on. Click to resume remote control and clipboard sync in this window.",
     collapse: "Hide toolbar",
     expand: "Show toolbar",
     lan_addresses: "LAN addresses",

@@ -127,6 +127,37 @@ impl InputState {
         !(self.keys.is_empty() && self.modifiers.is_empty() && self.buttons.is_empty())
     }
 
+    /// 仅观看和模式切换当帧只处理本地统计开关。清空按键、拖动、滚轮余量和组字，
+    /// 防止下次控制时补发；不依赖指针是否在画面内（触摸也会生成指针事件）。
+    pub(super) fn for_view(
+        &mut self,
+        events: &[Event],
+        modifiers: Modifiers,
+        picture: Option<Rect>,
+        control: bool,
+    ) -> Translated {
+        if control {
+            return self.translate(events, modifiers, picture);
+        }
+        self.reset();
+        let mut out = Translated::default();
+        for event in events {
+            if let Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                repeat: false,
+                ..
+            } = event
+            {
+                if physical_key.unwrap_or(*key) == OVERLAY_KEY {
+                    out.overlay_toggles += 1;
+                }
+            }
+        }
+        out
+    }
+
     /// 翻译一帧的事件。`modifiers` 是这一帧结束时的修饰键状态，`picture` 是画面显示的位置
     /// （还没有画面时为 `None`，鼠标事件全部忽略）。
     pub fn translate(
@@ -410,6 +441,43 @@ mod tests {
 
     fn pic() -> Option<Rect> {
         Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0)))
+    }
+
+    #[test]
+    fn view_only_keeps_local_stats_without_arming_input() {
+        let mut state = InputState::new();
+        let press = Event::PointerButton {
+            pos: pos2(10.0, 10.0),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        let held = [key(Key::A, true), press.clone()];
+        assert!(!state
+            .for_view(&held, Modifiers::CTRL, pic(), true)
+            .events
+            .is_empty());
+        assert!(state.anything_down());
+        let events = [
+            key(OVERLAY_KEY, true),
+            key(Key::B, true),
+            press,
+            Event::Paste("private".into()),
+            Event::Ime(ImeEvent::Commit("本机".into())),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0.0, 1.0),
+                modifiers: Modifiers::CTRL,
+            },
+        ];
+        let local = state.for_view(&events, Modifiers::CTRL, pic(), false);
+        assert!(local.events.is_empty());
+        assert_eq!(local.overlay_toggles, 1);
+        assert!(!state.anything_down());
+        assert!(state
+            .for_view(&[], Modifiers::NONE, pic(), true)
+            .events
+            .is_empty());
     }
 
     #[test]
