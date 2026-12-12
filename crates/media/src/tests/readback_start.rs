@@ -160,7 +160,8 @@ fn readback_start_reuses_the_read_after_hardware_submission_fails() {
 
 #[test]
 fn readback_start_leaves_hardware_alone() {
-    for (open, reads) in [(fake_direct as HardwareOpener, 0), (fake_ok, 1)] {
+    let cases: [(HardwareOpener, u32); 2] = [(fake_direct, 0), (fake_ok, 1)];
+    for (open, reads) in cases {
         let gpu = gpu_frame(320, 192);
         let input = Frame::Gpu(gpu.clone());
         let mut enc = software(true).with_hardware(open);
