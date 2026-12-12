@@ -890,20 +890,7 @@ pub async fn run(
             event = input.recv(), if input_open => match event {
                 Some(_) if view_only => continue,
                 Some(event) => {
-                    // 按下键或鼠标键：记下时间，等下一幅画面
-                    let press = matches!(
-                        event,
-                        InputEvent::Key { down: true, .. } | InputEvent::MouseButton { down: true, .. }
-                    );
-                    if press && waiting_input.is_none() {
-                        waiting_input = Some(link.now());
-                    }
-                    // 新算法：每次按键、点击、打的字都记序号，等第一幅带上它的画面
-                    let counted = peerdesk_core::reaction::counts(&event);
-                    sender.push(event);
-                    if stamped && counted {
-                        tracker.sent(link.now(), sender.next_seq().wrapping_sub(1));
-                    }
+                    queue_input(&mut sender, event, &mut waiting_input, stamped.then_some(&mut tracker), || link.now());
                     input_sent = input_sent.saturating_add(1);
                     let failed = sender.packet()?.and_then(|p| link.send(Channel::Input, &p).err());
              if let Some(e) = failed { break e.to_string(); }
@@ -1310,9 +1297,96 @@ pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, Ne
     })
 }
 
+// 在输入入队之前取时间。两个统计必须使用同一次读数，否则入队跨过毫秒边界时，
+// 更早到达的下一帧也会被记得比带有这次操作的画面更晚。
+fn queue_input(
+    sender: &mut InputSender,
+    event: InputEvent,
+    waiting: &mut Option<peerdesk_core::time::Time>,
+    tracker: Option<&mut ReactionTracker>,
+    clock: impl FnOnce() -> peerdesk_core::time::Time,
+) {
+    let at = peerdesk_core::reaction::counts(&event).then(clock);
+    if !matches!(event, InputEvent::Text(_)) && waiting.is_none() {
+        *waiting = at;
+    }
+    sender.push(event);
+    if let (Some(tracker), Some(at)) = (tracker, at) {
+        tracker.sent(at, sender.next_seq().wrapping_sub(1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::reaction_summary;
+
+    #[test]
+    fn two_input_measurements_share_one_timestamp_across_a_millisecond_boundary() {
+        use super::{queue_input, FrameStamp, InputEvent, InputSender, ReactionTracker, Shown};
+        use peerdesk_core::time::Time;
+        let mut sender = InputSender::new();
+        let mut tracker = ReactionTracker::new();
+        let mut waiting = None;
+        let press = InputEvent::Key {
+            code: 4,
+            down: true,
+        };
+        let mut tick = 0;
+        queue_input(&mut sender, press, &mut waiting, Some(&mut tracker), || {
+            tick += 1;
+            Time(1000 + (tick - 1) * 20)
+        });
+        assert_eq!(tick, 1);
+        assert_eq!(waiting, Some(Time(1000)));
+        let _ = tracker.stamp(FrameStamp {
+            frame_id: 1,
+            inputs: 1,
+            ..FrameStamp::default()
+        });
+        let done = tracker.shown(Shown {
+            frame_id: 1,
+            first_packet: Time(85_500),
+            decoded: Time(90_000),
+            shown: Time(90_009),
+        });
+        assert_eq!(done.first().map(|r| r.total_us), Some(89_009));
+        assert_eq!(waiting.map(|t| Time(90_000).since(t)), Some(89_000));
+
+        let release = InputEvent::Key {
+            code: 4,
+            down: false,
+        };
+        queue_input(
+            &mut sender,
+            release,
+            &mut waiting,
+            Some(&mut tracker),
+            || {
+                tick += 1;
+                Time(90_010)
+            },
+        );
+        assert_eq!(tick, 1);
+        assert_eq!(tracker.waiting(), 0);
+        assert_eq!(waiting, Some(Time(1000)));
+        waiting = None;
+        queue_input(
+            &mut sender,
+            InputEvent::Text("x".into()),
+            &mut waiting,
+            Some(&mut tracker),
+            || Time(90_020),
+        );
+        assert_eq!(waiting, None);
+        assert_eq!(tracker.waiting(), 1);
+        let press = InputEvent::Key {
+            code: 4,
+            down: true,
+        };
+        queue_input(&mut sender, press, &mut waiting, None, || Time(90_030));
+        assert_eq!(waiting, Some(Time(90_030)));
+        assert_eq!(sender.next_seq(), 4);
+    }
 
     #[test]
     fn reaction_summary_is_median_and_max_in_ms() {
