@@ -36,6 +36,29 @@ fn test_screen(opts: CaptureOptions) -> Result<Box<dyn ScreenSource>, PlatformEr
 #[cfg(test)]
 pub const TEST_LOCK_FILE: &str = "test-screen-locked";
 
+#[cfg(target_os = "linux")]
+const HIDE_WALLPAPER: &str = "hide-x11-root-wallpaper";
+
+/// 只记住本程序的采集选择。读不出设置时拒绝采集，避免在用户不知情时传原图。
+#[cfg(target_os = "linux")]
+pub(crate) fn hide_wallpaper(dir: &std::path::Path) -> std::io::Result<bool> {
+    dir.join(HIDE_WALLPAPER).try_exists()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_hide_wallpaper(dir: &std::path::Path, hide: bool) -> std::io::Result<()> {
+    let path = dir.join(HIDE_WALLPAPER);
+    if hide {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(path, b"")
+    } else {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
 /// 被控端用的屏幕：`data_dir` 是被控端的数据目录（测试用来模拟锁屏）。
 pub fn local_screen_in(
     data_dir: &std::path::Path,
@@ -45,11 +68,18 @@ pub fn local_screen_in(
     if data_dir.join(TEST_LOCK_FILE).exists() {
         return opened_screen(Err(PlatformError::Os("屏幕已锁定（测试）".into())));
     }
-    let _ = data_dir;
-    opened_screen((SYSTEM.0)(CaptureOptions {
+    let opts = CaptureOptions {
         max_fps,
         ..CaptureOptions::default()
-    }))
+    };
+    #[cfg(target_os = "linux")]
+    if hide_wallpaper(data_dir).map_err(|e| format!("读取隐藏壁纸设置失败：{e}"))? && !cfg!(test)
+    {
+        return opened_screen(peerdesk_platform::open_screen_without_wallpaper(opts));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = data_dir;
+    opened_screen((SYSTEM.0)(opts))
 }
 
 fn test_input() -> Result<Box<dyn InputSink>, PlatformError> {
@@ -171,6 +201,23 @@ impl InputSink for TapSink {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wallpaper_preference_is_opt_in_and_per_host() {
+        let dir = std::env::temp_dir().join(format!("peerdesk-wall-{}", std::process::id()));
+        let first = dir.join("a");
+        let second = dir.join("b");
+        assert!(!hide_wallpaper(&first).unwrap());
+        set_hide_wallpaper(&first, true).unwrap();
+        assert!(hide_wallpaper(&first).unwrap());
+        assert!(!hide_wallpaper(&second).unwrap());
+        assert!(local_screen_in(&first, 30).is_ok());
+        set_hide_wallpaper(&first, false).unwrap();
+        set_hide_wallpaper(&first, false).unwrap();
+        assert!(!hide_wallpaper(&first).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn opens_or_explains_why_not() {

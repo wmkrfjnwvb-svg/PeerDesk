@@ -305,7 +305,183 @@ impl Drop for Shm {
     }
 }
 
+/// 仅对把壁纸画在根窗口的非合成 X11 桌面可用。副本和 GC 都由本次采集的独立连接持有，
+/// 连接关闭（包括崩溃）时 X 服务器自动回收。绝不改根窗口内容、窗口层次或输入焦点。
+struct Wallpaper {
+    pixmap: xproto::Pixmap,
+    copy: xproto::Gcontext,
+    clear: xproto::Gcontext,
+    compositor: xproto::Atom,
+    background: xproto::Atom,
+    reference: xproto::Pixmap,
+    rect: (i16, i16, u16, u16),
+}
+
+impl Wallpaper {
+    fn new(
+        conn: &RustConnection,
+        root: Window,
+        depth: u8,
+        compositor: xproto::Atom,
+        rect: (i16, i16, u16, u16),
+    ) -> Result<Self, PlatformError> {
+        let background = conn
+            .intern_atom(true, b"_XROOTPMAP_ID")
+            .map_err(lost)?
+            .reply()
+            .map_err(lost)?
+            .atom;
+        let mut layer = Self {
+            pixmap: conn.generate_id().map_err(lost)?,
+            copy: conn.generate_id().map_err(lost)?,
+            clear: conn.generate_id().map_err(lost)?,
+            compositor,
+            background,
+            reference: x11rb::NONE,
+            rect,
+        };
+        layer.reference = layer.check(conn, root)?;
+        layer.check_geometry(conn, depth)?;
+        layer.allocate(conn, root, depth)?;
+        Ok(layer)
+    }
+
+    fn check_geometry(&self, conn: &RustConnection, depth: u8) -> Result<(), PlatformError> {
+        let rect = self.rect;
+        let geometry = conn
+            .get_geometry(self.reference)
+            .map_err(lost)?
+            .reply()
+            .map_err(|e| os("读取根窗口壁纸尺寸失败", e))?;
+        if geometry.depth != depth
+            || i32::from(rect.0) + i32::from(rect.2) > i32::from(geometry.width)
+            || i32::from(rect.1) + i32::from(rect.3) > i32::from(geometry.height)
+        {
+            return Err(E::Unsupported("壁纸与屏幕尺寸或颜色深度不匹配".into()));
+        }
+        Ok(())
+    }
+
+    fn allocate(
+        &self,
+        conn: &RustConnection,
+        root: Window,
+        depth: u8,
+    ) -> Result<(), PlatformError> {
+        let rect = self.rect;
+        conn.create_pixmap(depth, self.pixmap, root, rect.2, rect.3)
+            .map_err(lost)?
+            .check()
+            .map_err(lost)?;
+        for (id, mode, function) in [
+            (
+                self.copy,
+                xproto::SubwindowMode::INCLUDE_INFERIORS,
+                xproto::GX::COPY,
+            ),
+            (
+                self.clear,
+                xproto::SubwindowMode::CLIP_BY_CHILDREN,
+                xproto::GX::CLEAR,
+            ),
+        ] {
+            let attrs = xproto::CreateGCAux::new()
+                .graphics_exposures(0u32)
+                .subwindow_mode(mode)
+                .function(function);
+            conn.create_gc(id, root, &attrs)
+                .map_err(lost)?
+                .check()
+                .map_err(lost)?;
+        }
+        // 只订阅本连接的通知。若窗口在两次 CopyArea 之间移位，整帧重取。
+        let events = xproto::ChangeWindowAttributesAux::new()
+            .event_mask(xproto::EventMask::SUBSTRUCTURE_NOTIFY);
+        conn.change_window_attributes(root, &events)
+            .map_err(lost)?
+            .check()
+            .map_err(lost)?;
+        Ok(())
+    }
+
+    fn check(&self, conn: &RustConnection, root: Window) -> Result<xproto::Pixmap, PlatformError> {
+        let unsupported =
+            || E::Unsupported("仅支持不使用合成器、独立提供根窗口壁纸的 X11 桌面".into());
+        if self.background == x11rb::NONE {
+            return Err(unsupported());
+        }
+        let owner = conn.get_selection_owner(self.compositor).map_err(lost)?;
+        let property = conn
+            .get_property(false, root, self.background, xproto::AtomEnum::PIXMAP, 0, 1)
+            .map_err(lost)?;
+        if owner.reply().map_err(lost)?.owner != x11rb::NONE {
+            return Err(unsupported());
+        }
+        let property = property.reply().map_err(lost)?;
+        if property.bytes_after != 0 {
+            return Err(unsupported());
+        }
+        property
+            .value32()
+            .and_then(|mut v| v.next())
+            .filter(|id| *id != x11rb::NONE)
+            .ok_or_else(unsupported)
+    }
+
+    fn snapshot(
+        &self,
+        conn: &RustConnection,
+        root: Window,
+    ) -> Result<xproto::Pixmap, PlatformError> {
+        // 同一批发出。先复制可见桌面，再让 X 服务器只清除未被子窗口覆盖的根窗口区域。
+        // 即使窗口、图标和壁纸颜色一样也能保留。两次复制的目标都是离屏副本。
+        let (x, y, w, h) = self.rect;
+        let copy = conn
+            .copy_area(root, self.pixmap, self.copy, x, y, 0, 0, w, h)
+            .map_err(lost)?;
+        let clear = conn
+            .copy_area(root, self.pixmap, self.clear, x, y, 0, 0, w, h)
+            .map_err(lost)?;
+        if self.check(conn, root)? != self.reference {
+            return Err(E::Lost("根窗口壁纸已切换，重新确认采集条件".into()));
+        }
+        copy.check().map_err(lost)?;
+        clear.check().map_err(lost)?;
+        Ok(self.pixmap)
+    }
+}
+
+impl X11 {
+    fn wallpaper(&self, rect: (i16, i16, u16, u16)) -> Result<Wallpaper, PlatformError> {
+        let (index, screen) = self
+            .conn
+            .setup()
+            .roots
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.root == self.root)
+            .ok_or_else(|| E::Os("找不到根窗口所在的屏幕".into()))?;
+        let name = format!("_NET_WM_CM_S{index}");
+        let cm = self
+            .conn
+            .intern_atom(false, name.as_bytes())
+            .map_err(lost)?
+            .reply()
+            .map_err(lost)?
+            .atom;
+        Wallpaper::new(&self.conn, self.root, screen.root_depth, cm, rect)
+    }
+}
+
+/// 开启设置时只核对分层条件，不读取桌面像素。
+pub fn check_root_wallpaper() -> Result<(), PlatformError> {
+    let x = X11::connect()?;
+    x.check_format()?;
+    x.wallpaper((0, 0, x.width, x.height)).map(drop)
+}
+
 struct X11Grabber {
+    wallpaper: Option<Wallpaper>,
     x: X11,
     index: usize,
     mon: DisplayInfo,
@@ -318,6 +494,27 @@ struct X11Grabber {
 }
 
 pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, PlatformError> {
+    open_with_background(opts, false)
+}
+
+/// 只在分享副本中遮盖 X11 根窗口背景。重新打开采集时保留选择，无法分层时报错。
+pub fn open_screen_without_wallpaper(
+    opts: CaptureOptions,
+) -> Result<Box<dyn peerdesk_net::host::ScreenSource>, PlatformError> {
+    opts.validate()?;
+    let screen = crate::ScreenCapture::start_with_timer(
+        opts.max_fps,
+        Box::new(move || open_with_background(&opts, true)),
+        crate::capture::FIRST_FRAME_TIMEOUT,
+        crate::FineTimer::hold(),
+    )?;
+    Ok(Box::new(screen))
+}
+
+fn open_with_background(
+    opts: &CaptureOptions,
+    hide: bool,
+) -> Result<Box<dyn Grabber>, PlatformError> {
     let x = X11::connect()?;
     x.check_format()?;
     let mon = pick_display(x.monitors()?, opts.display)?;
@@ -360,6 +557,7 @@ pub(crate) fn open_grabber(opts: &CaptureOptions) -> Result<Box<dyn Grabber>, Pl
     };
     x.sync()?;
     Ok(Box::new(X11Grabber {
+        wallpaper: hide.then(|| x.wallpaper(rect)).transpose()?,
         x,
         index: opts.display,
         mon,
@@ -381,15 +579,38 @@ fn intersects(r: (i16, i16, u16, u16), area: &xproto::Rectangle) -> bool {
 
 impl X11Grabber {
     /// 处理已经到达的事件，不阻塞。
-    fn drain(&mut self) -> Result<(), PlatformError> {
+    fn drain(&mut self) -> Result<bool, PlatformError> {
+        let mut changed = false;
         while let Some(event) = self.x.conn.poll_for_event().map_err(lost)? {
             if let Event::DamageNotify(e) = event {
                 if intersects(self.rect, &e.area) {
                     self.dirty = true;
                 }
+            } else if matches!(
+                event,
+                Event::ConfigureNotify(_)
+                    | Event::MapNotify(_)
+                    | Event::UnmapNotify(_)
+                    | Event::ReparentNotify(_)
+                    | Event::DestroyNotify(_)
+            ) {
+                changed = true;
             }
         }
-        Ok(())
+        Ok(changed)
+    }
+
+    fn drawable(&mut self) -> Result<(xproto::Drawable, i16, i16), PlatformError> {
+        for _ in 0..3 {
+            let Some(layer) = &self.wallpaper else {
+                return Ok((self.x.root, self.rect.0, self.rect.1));
+            };
+            let pixmap = layer.snapshot(&self.x.conn, self.x.root)?;
+            if !self.drain()? {
+                return Ok((pixmap, 0, 0));
+            }
+        }
+        Err(E::Lost("窗口层次持续变化，暂缓共享".into()))
     }
 }
 
@@ -430,7 +651,8 @@ impl X11Grabber {
                 .map_err(lost)?;
         }
         self.dirty = false;
-        let (x, y, w, h) = self.rect;
+        let (_, _, w, h) = self.rect;
+        let (drawable, x, y) = self.drawable()?;
         let (width, height) = (usize::from(w), usize::from(h));
         let stride = width * BYTES_PER_PIXEL;
         let format = u8::from(ImageFormat::Z_PIXMAP);
@@ -438,7 +660,7 @@ impl X11Grabber {
             Some(s) => {
                 self.x
                     .conn
-                    .shm_get_image(self.x.root, x, y, w, h, !0, format, s.seg, 0)
+                    .shm_get_image(drawable, x, y, w, h, !0, format, s.seg, 0)
                     .map_err(lost)?
                     .reply()
                     .map_err(|e| os("ShmGetImage", e))?;
@@ -448,7 +670,7 @@ impl X11Grabber {
                 let reply = self
                     .x
                     .conn
-                    .get_image(ImageFormat::Z_PIXMAP, self.x.root, x, y, w, h, !0)
+                    .get_image(ImageFormat::Z_PIXMAP, drawable, x, y, w, h, !0)
                     .map_err(lost)?
                     .reply()
                     .map_err(|e| os("GetImage", e))?;
@@ -727,5 +949,100 @@ impl InputSink for X11Input {
         if self.apply(event).is_err() {
             self.conn = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod wallpaper_tests {
+    use super::*;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    // 仅在明确指定的隔离 Xvfb 里运行。操作的背景和属性都属于测试窗口。
+    #[test]
+    #[ignore = "单独的 Xvfb，PEERDESK_XVFB_TEST=1"]
+    fn wallpaper_mask_preserves_children() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(std::env::var("PEERDESK_XVFB_TEST").as_deref(), Ok("1"));
+        let (conn, screen) = x11rb::connect(None)?;
+        let s = conn.setup().roots.get(screen).ok_or("缺少 X11 测试屏幕")?;
+        let (root, depth) = (s.root, s.root_depth);
+        let focus = conn.get_input_focus()?.reply()?.focus;
+        let window = |parent, x, width, color| -> Result<_, Box<dyn std::error::Error>> {
+            let id = conn.generate_id()?;
+            conn.create_window(
+                depth,
+                id,
+                parent,
+                x,
+                0,
+                width,
+                100,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                0,
+                &xproto::CreateWindowAux::new()
+                    .override_redirect(1u32)
+                    .background_pixel(color),
+            )?
+            .check()?;
+            conn.map_window(id)?.check()?;
+            Ok(id)
+        };
+        let desktop = window(root, 0, 200, 0x227733u32)?;
+        let app = window(desktop, 50, 50, 0x5566bbu32)?;
+        // 图标与壁纸同色，按颜色替换会误伤它。
+        let _icon = window(desktop, 110, 10, 0x227733u32)?;
+        let atom = conn.intern_atom(false, b"_XROOTPMAP_ID")?.reply()?.atom;
+        let cm = conn.intern_atom(false, b"PEERDESK_TEST_CM")?.reply()?.atom;
+        let reference = conn.generate_id()?;
+        conn.create_pixmap(depth, reference, desktop, 200, 100)?
+            .check()?;
+        let new_copy = || Wallpaper::new(&conn, desktop, depth, cm, (0, 0, 200, 100));
+        assert!(new_copy().is_err(), "没有独立壁纸标记时拒绝");
+        let publish = |pixmap| -> Result<(), Box<dyn std::error::Error>> {
+            conn.change_property32(
+                xproto::PropMode::REPLACE,
+                desktop,
+                atom,
+                xproto::AtomEnum::PIXMAP,
+                &[pixmap],
+            )?
+            .check()?;
+            Ok(())
+        };
+        publish(reference)?;
+        let read = |drawable, x| -> Result<_, Box<dyn std::error::Error>> {
+            Ok(conn
+                .get_image(ImageFormat::Z_PIXMAP, drawable, x, 50, 1, 1, !0)?
+                .reply()?
+                .data)
+        };
+        let a = new_copy()?;
+        let b = new_copy()?;
+        let first = a.snapshot(&conn, desktop)?;
+        assert_eq!(read(first, 25)?, [0, 0, 0, 0]);
+        assert_eq!(read(first, 60)?, [0xbb, 0x66, 0x55, 0]);
+        assert_eq!(read(first, 115)?, [0x33, 0x77, 0x22, 0]);
+        conn.configure_window(app, &xproto::ConfigureWindowAux::new().x(130))?
+            .check()?;
+        let second = b.snapshot(&conn, desktop)?;
+        assert_ne!(first, second);
+        assert_eq!(read(second, 60)?, [0, 0, 0, 0]);
+        assert_eq!(read(second, 140)?, [0xbb, 0x66, 0x55, 0]);
+        assert_eq!(read(desktop, 25)?, [0x33, 0x77, 0x22, 0]);
+        assert_eq!(conn.get_input_focus()?.reply()?.focus, focus);
+        conn.delete_property(desktop, atom)?.check()?;
+        assert!(a.snapshot(&conn, desktop).is_err(), "壁纸层消失时停止");
+        let replacement = conn.generate_id()?;
+        conn.create_pixmap(depth, replacement, desktop, 200, 100)?
+            .check()?;
+        publish(replacement)?;
+        assert!(matches!(b.snapshot(&conn, desktop), Err(E::Lost(_))));
+        let fresh = new_copy()?;
+        assert_eq!(read(fresh.snapshot(&conn, desktop)?, 25)?, [0, 0, 0, 0]);
+        assert_eq!(fresh.check(&conn, desktop)?, replacement);
+        conn.set_selection_owner(app, cm, x11rb::CURRENT_TIME)?
+            .check()?;
+        assert!(fresh.snapshot(&conn, desktop).is_err(), "有合成器时拒绝");
+        Ok(())
     }
 }

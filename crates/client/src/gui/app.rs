@@ -222,6 +222,8 @@ struct App {
     port: String,
     server: ServerSettings,
     frame_rate: HostFrameRate,
+    #[cfg(target_os = "linux")]
+    hide_wallpaper: bool,
     device_code: Option<u32>,
     /// 这次开启被控时在服务器上登记失败了（连不上服务器）：不再显示“正在获取设备码”，原因在状态栏。
     register_failed: bool,
@@ -1662,6 +1664,8 @@ impl App {
             focus_password: false,
             server: server.unwrap_or_default(),
             frame_rate: HostFrameRate::load(&data_dir),
+            #[cfg(target_os = "linux")]
+            hide_wallpaper: crate::local::hide_wallpaper(&data_dir).unwrap_or_default(),
             device_code: std::env::var(CODE_DEMO_ENV)
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
@@ -3149,6 +3153,32 @@ impl App {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    fn wallpaper_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let mut chosen = self.hide_wallpaper;
+        panel(ui, p, |ui| {
+            section_title(ui, s.hide_wallpaper, |ui| {
+                let _ = toggle(ui, p, &mut chosen, s.hide_wallpaper, true);
+            });
+            let _ = muted(ui, p, s.hide_wallpaper_hint);
+        });
+        if chosen == self.hide_wallpaper {
+            return;
+        }
+        if chosen && peerdesk_platform::check_root_wallpaper().is_err() {
+            self.status = Status::error(s.hide_wallpaper_unavailable);
+            return;
+        }
+        match crate::local::set_hide_wallpaper(&self.data_dir, chosen) {
+            Ok(()) => {
+                self.hide_wallpaper = chosen;
+                self.status = Status::info(s.saved);
+            }
+            Err(e) => self.status = Status::error(e.to_string()),
+        }
+    }
+
     /// 设置·这台电脑：被控权限、发送帧率、远程终端、远程重启和关机。
     fn settings_this_pc(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
@@ -3157,6 +3187,11 @@ impl App {
         ui.add_space(space::S12);
         self.frame_rate_settings(ui, p);
         ui.add_space(space::S12);
+        #[cfg(target_os = "linux")]
+        {
+            self.wallpaper_settings(ui, p);
+            ui.add_space(space::S12);
+        }
         panel(ui, p, |ui| {
             section_title(ui, s.perm_check_title, |_| {});
             for (what, ok, glyph) in [
