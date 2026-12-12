@@ -22,8 +22,16 @@ FIRST = dict(BASE, phase_count=2)
 SECOND = dict(FIRST, phase=2, action="video", sharp_ms="NA")
 
 
+HASH = "1234567890abcdef"
+OTHER = "fedcba0987654321"
+PRIMARY = dict(BASE, world_hash=HASH)
+RECEIVER = dict(world_hash=HASH, offered=27, completed=25, unfinished=2,
+                queue_max_us=4500, reverse_bytes=1000, extra_bytes=370,
+                reports=10, accepted=7, ignored=2, rejected=0)
+
+
 class DesktopGate(unittest.TestCase):
-    def check(self, before, after, status, *flags, manifest=None, header=None, old_header=None):
+    def check(self, before, after, status, *flags, manifest=None, header=None, old_header=None, peers=None):
         with tempfile.TemporaryDirectory() as directory:
             def write(name, rows, fields):
                 path = Path(directory) / name
@@ -40,11 +48,110 @@ class DesktopGate(unittest.TestCase):
                     write("new.csv", after, header or BASE), *flags]
             if manifest is not None:
                 args.extend(["--manifest", write("plan.csv", manifest, manifest[0])])
+            if peers is not None:
+                args.append("--receiver-reports")
+                args.extend(write(f"peers-{i}.csv", rows, RECEIVER) for i, rows in enumerate(peers))
             run = subprocess.run(args, text=True, capture_output=True, check=False)
             output = run.stdout + run.stderr
             self.assertEqual(run.returncode, status, output)
             self.assertNotIn("Traceback", output)
             return output
+
+    def test_receiver_pairing_does_not_count_a_session_twice(self):
+        primary = [dict(r, world_hash=HASH) for r in (FIRST, SECOND)]
+        primary.append(dict(BASE, world_hash=OTHER, name="other", seed=12))
+        spare = dict(RECEIVER, world_hash=OTHER)
+        better = dict(RECEIVER, accepted=8, ignored=0, unfinished=1, offered=26)
+        log = self.check(primary, primary[::-1], 0, "--startup",
+                         peers=([RECEIVER, spare], [spare, better]))
+        self.assertIn("receiver PASS", log)
+        self.assertIn("accepted up=1", log)
+        self.assertIn("startup PASS", log)
+
+        worse = dict(RECEIVER, queue_max_us=4501, extra_bytes=371, reverse_bytes=999)
+        improved = dict(spare, queue_max_us=1000, extra_bytes=300)
+        log = self.check(primary, primary, 1, peers=([RECEIVER, spare], [worse, improved]))
+        self.assertIn("relative PASS", log)
+        self.assertIn("receiver FAIL", log)
+        self.assertEqual(log.count("queue_max_us 4500 -> 4501"), 1)
+        self.assertEqual(log.count("extra_bytes 370 -> 371"), 1)
+
+    def test_receiver_and_primary_failures_are_independent(self):
+        changed = dict(RECEIVER, completed=24, unfinished=3, reverse_bytes=1001,
+                       extra_bytes=371, queue_max_us=4501)
+        log = self.check([PRIMARY], [dict(PRIMARY, max_wait_ms=110, blurry_ms=500)], 1,
+                         "--startup", peers=([RECEIVER], [changed]))
+        for field in ("max_wait_ms", "completed", "unfinished", "reverse_bytes",
+                      "extra_bytes", "queue_max_us", "startup FAIL", "relative FAIL"):
+            self.assertIn(field, log)
+        self.check([PRIMARY], [dict(PRIMARY, freezes=2)], 1, peers=([RECEIVER], [RECEIVER]))
+        self.check([PRIMARY], [PRIMARY], 2, peers=([RECEIVER], [RECEIVER]),
+                   manifest=[dict(name="missing")])
+
+    def test_receiver_reports_require_two_files_and_exact_unique_worlds(self):
+        self.check([PRIMARY], [PRIMARY], 2, peers=([RECEIVER],))
+        self.check([PRIMARY], [PRIMARY], 2, "--receiver-reports", "a", "b",
+                   peers=([RECEIVER], [RECEIVER]))
+        extra = dict(RECEIVER, world_hash=OTHER)
+        for bad in ([], [extra], [RECEIVER, extra], [RECEIVER, RECEIVER]):
+            self.check([PRIMARY], [PRIMARY], 2, peers=([RECEIVER], bad))
+            self.check([PRIMARY], [PRIMARY], 2, peers=(bad, [RECEIVER]))
+        seeds = [PRIMARY, dict(PRIMARY, seed=8)]
+        self.check(seeds, seeds, 2, peers=([RECEIVER], [RECEIVER]))
+        arm = dict(PRIMARY, first_flight="arrival-ramp")
+        self.check([arm], [arm], 2, old_header=arm, header=arm, peers=([RECEIVER], [RECEIVER]))
+
+    def test_receiver_counters_must_match_the_whole_world(self):
+        primary = [dict(r, world_hash=HASH) for r in (FIRST, SECOND)]
+        for changes in (
+            dict(offered=28), dict(completed=19, offered=21), dict(unfinished=76, offered=101),
+            dict(queue_max_us=4000001), dict(extra_bytes=1001), dict(reverse_bytes=0),
+            dict(extra_bytes=0), dict(reports=26), dict(accepted=9), dict(rejected=1),
+            dict(offered="NaN"), dict(accepted="-1"), dict(queue_max_us="3.0"),
+            dict(reverse_bytes=2**64), dict(extra_bytes=""), dict(ignored="1e0"),
+        ):
+            with self.subTest(changes=changes):
+                bad = dict(RECEIVER, **changes)
+                self.check(primary, primary, 2, peers=([RECEIVER], [bad]))
+        header = ",".join(RECEIVER)
+        for text in (header + ",ignored\n", header + "\n" + HASH + ",1\n",
+                     header + '\n"bad', header + "\n\n"):
+            self.check(primary, primary, 2, peers=([RECEIVER], text))
+
+    def test_receiver_mode_lists_all_worlds_without_displays_before_refusing(self):
+        empty = dict(PRIMARY, frames_shown=0, displayed_fps=0, end_psnr="NA")
+        absent = dict(RECEIVER, completed=0, offered=0, unfinished=0, reports=0,
+                      accepted=0, ignored=0, extra_bytes=0, queue_max_us=0)
+        entries = [empty, dict(empty, world_hash=OTHER)]
+        side = [absent, dict(absent, world_hash=OTHER)]
+        log = self.check(entries, entries, 2, peers=(side, side))
+        for label in ("baseline", "candidate"):
+            self.assertIn(f"{label} zero_display_worlds=2 zero_display_phases=2", log)
+        self.assertIn("affected_worlds=2", log)
+        self.assertIn(HASH, log)
+        self.assertIn(OTHER, log)
+        self.assertNotIn("PASS", log)
+
+    def test_one_empty_phase_is_not_covered_by_other_displays_or_a_peer_completion(self):
+        primary = [dict(r, world_hash=HASH) for r in (FIRST, SECOND)]
+        candidate = [primary[0], dict(primary[1], frames_shown=0, displayed_fps=0)]
+        log = self.check(primary, candidate, 2, peers=([RECEIVER], [RECEIVER]))
+        self.assertIn("candidate zero_display_worlds=1 zero_display_phases=1", log)
+        self.assertNotIn("PASS", log)
+
+    def test_receiver_only_changes_cannot_be_hidden_or_added_twice(self):
+        # The candidate trades network feedback bytes for an extra stage byte.
+        extra = dict(RECEIVER, extra_bytes=371)
+        log = self.check([PRIMARY], [PRIMARY], 1, peers=([RECEIVER], [extra]))
+        self.assertIn("extra_bytes 370 -> 371", log)
+        self.assertIn("regressions=1", log)
+        # Independent queue evidence also fails even if the started jobs have no wait.
+        waiting = dict(RECEIVER, offered=28, unfinished=3, queue_max_us=0)
+        log = self.check([PRIMARY], [PRIMARY], 1, peers=([RECEIVER], [waiting]))
+        self.assertIn("unfinished 2 -> 3", log)
+        self.check([PRIMARY], [PRIMARY], 2, peers=([dict(RECEIVER, rejected=1)], [RECEIVER]))
+        self.check([PRIMARY], [PRIMARY], 2, peers=([dict(RECEIVER, reports=0, accepted=0,
+                  ignored=0, extra_bytes=0)], [RECEIVER]))
 
     def test_pair_only_the_same_real_sender_settings(self):
         settings = dict(target_fps="144", quality="hd", usage_mode="design")
