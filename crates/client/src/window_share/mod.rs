@@ -59,22 +59,35 @@ fn read_frame(reader: &mut impl Read, width: u16, height: u16) -> Option<Frame> 
         .map(Frame::rgb)
 }
 
+fn portal_command(portal: &'static str) -> Command {
+    let mut command = Command::new("/usr/bin/python3");
+    command
+        .args(["-I", "-c", portal, &WIDTH.to_string(), &HEIGHT.to_string()])
+        .env_remove("PEERDESK_PASSWORD")
+        .env("GDK_BACKEND", "wayland")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    command
+}
+
 fn start(
     tx: watch::Sender<Option<Frame>>,
     stopped: oneshot::Sender<()>,
     viewer: Fingerprint,
-    portal: &'static str,
+    mut command: Command,
 ) -> Result<(Capture, ChildStdin), NetError> {
-    let mut child = Capture(
-        Command::new("/usr/bin/python3")
-            .args(["-I", "-c", portal, &WIDTH.to_string(), &HEIGHT.to_string()])
-            .env_remove("PEERDESK_PASSWORD")
-            .env("GDK_BACKEND", "wayland")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| NetError::Io(format!("无法启动窗口采集：{e}")))?,
-    );
+    let child = command
+        .spawn()
+        .map_err(|e| NetError::Io(format!("无法启动窗口采集：{e}")))?;
+    attach(Capture(child), tx, stopped, viewer)
+}
+
+fn attach(
+    mut child: Capture,
+    tx: watch::Sender<Option<Frame>>,
+    stopped: oneshot::Sender<()>,
+    viewer: Fingerprint,
+) -> Result<(Capture, ChildStdin), NetError> {
     // 仅通过私有管道把本次唯一观看设备指纹交给本机确认框。
     let mut status = child
         .0
@@ -226,7 +239,7 @@ async fn share(
     let _ = out.flush();
     let (tx, mut rx) = watch::channel(None);
     let (done, stopped) = oneshot::channel();
-    let (_capture, mut status) = start(tx, done, viewer, portal)?;
+    let (_capture, mut status) = start(tx, done, viewer, portal_command(portal))?;
     tokio::time::timeout(Duration::from_secs(120), rx.changed())
         .await
         .map_err(|_| NetError::Timeout("等待窗口授权和首帧"))?
