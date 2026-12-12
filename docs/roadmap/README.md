@@ -15,7 +15,7 @@
 |08|[仅观看](08-view-only.md)|本窗口暂停输入和双向剪贴板。[被控端强制仅观看](08-host-view-only.md) 已验证拒绝越权输入及旁路工具。独立服务须另行管理。[Android](08-android-view.md) 和 [iOS](08-ios-view.md) 已接入本地开关和强制提示，[手机输入隔离](03-mobile-core.md)通过回环，原生界面待联调。|
 |09|[日常与设计模式](09-design-mode.md)|[回解后文字、色度与滚动成本](09-feedback.md)、[设计模式](04-viewer-quality.md)可在会话中启用，将目标帧率限制到 30，为单帧保留预算。[H.264 设计稿实测](09-design-pixels.md)首轮六场过三场，第二轮过四场，[3 Mbps 两场](09-low-rate.md)未恢复到参考细节，已核对预算与实发片头|
 |10|[CLI、API 与 MCP](10-agent-tools.md)|受限区域截图和 JSON 输出已接入。[本地 MCP](10-mcp.md) 支持单次授权截图。[子进程回归](10-process.md) 检查协议和授权边界。[单文件传输](10-agent-transfer.md) 已接入受限 Linux 上传下载，[单步滚动](10-agent-actions.md)限明确授权的 Windows 文档，待实机复验|
-|11|[隔离桌面](11-virtual-desktop.md)|Linux 预检、本地图形自检和[短时实例管理](11-sandbox-admin.md)已开发。[模板、配额与过期清理](11-local-lifecycle.md)的 35 项离线验证通过。当前环境没有 Podman，真实容器、分享和 GPU 待验收|
+|11|[隔离桌面](11-virtual-desktop.md)|[本机只读快照](11-guest-preview.md)、Linux 预检、本地图形自检和[短时实例管理](11-sandbox-admin.md)已开发。[模板、配额与过期清理](11-local-lifecycle.md)的 35 项离线验证通过。当前环境没有 Podman，真实容器、分享和 GPU 待验收|
 |12|[单应用共享](12-app-share.md)|Linux Wayland 单窗口只读实验，[本机确认和停止](12-window-share.md)，指定观看端，拒绝屏幕源。[管道拥塞时停止与撤权](12-window-lifecycle.md) 离线通过。待真实门户验收，未开放窗口输入|
 
 ## 合并和复现
