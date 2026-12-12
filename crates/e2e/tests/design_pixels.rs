@@ -2,6 +2,8 @@
 //! PEERDESK_DESIGN_OUT 指向一个新目录可留存逐帧 CSV 和原尺寸 PNG。
 #[path = "design_pixels/chart.rs"]
 mod chart;
+#[path = "design_pixels/continuation.rs"]
+mod continuation;
 #[path = "design_pixels/low_rate.rs"]
 mod low_rate;
 #[path = "design_pixels/pipe.rs"]
@@ -147,20 +149,16 @@ impl Reading {
     }
 }
 
-fn run(
-    name: &str,
+// 验收和独立续编共享同一条输入时间线、帧闸门和解码回送。
+fn play(
     mode: UsageMode,
     bps: u64,
     view: Option<ViewLimit>,
-    dir: Option<&Path>,
-) -> Result<()> {
+    mut visit: impl FnMut(u16, &Screen, Screen, &pipe::Pipe) -> Result<()>,
+) -> Result<Screen> {
     let mut pipe = pipe::Pipe::new(mode, bps, view)?;
     let mut desktop = RealisticDesktop::new(WIDTH, HEIGHT, 1)?;
     let mut source = desktop.screen().clone();
-    let mut readings = Vec::new();
-    let mut trace = (bps == low_rate::BPS && view.is_none()).then(low_rate::Trace::default);
-    let mut last = None;
-    let target = view.map_or((WIDTH, HEIGHT), ViewLimit::size);
     for tick in 0..=END {
         let chart = Chart::at(tick);
         if tick <= STOP {
@@ -171,8 +169,25 @@ fn run(
         let Some(frame) = pipe.step(tick, &source, tick <= STOP)? else {
             continue;
         };
+        visit(tick, &source, frame, &pipe)?;
+    }
+    Ok(source)
+}
+
+fn run(
+    name: &str,
+    mode: UsageMode,
+    bps: u64,
+    view: Option<ViewLimit>,
+    dir: Option<&Path>,
+) -> Result<()> {
+    let mut readings = Vec::new();
+    let mut trace = (bps == low_rate::BPS && view.is_none()).then(low_rate::Trace::default);
+    let mut last = None;
+    let target = view.map_or((WIDTH, HEIGHT), ViewLimit::size);
+    let source = play(mode, bps, view, |tick, source, frame, pipe| {
         if let Some(trace) = &mut trace {
-            trace.record(name, tick, &source, &frame, &pipe)?;
+            trace.record(name, tick, source, &frame, pipe)?;
         }
         if tick >= STOP && last.is_none() {
             save(dir, "first-edit.png", &frame)?;
@@ -182,12 +197,13 @@ fn run(
             size: (frame.width(), frame.height()),
             totals: pipe.tx.stats(),
             slice_qp: pipe.slice_qp,
-            error: compare(&chart, &source, &frame)?,
+            error: compare(&Chart::at(tick), source, &frame)?,
         });
         if tick >= STOP {
             last = Some(frame);
         }
-    }
+        Ok(())
+    })?;
     if let Some(trace) = trace {
         trace.finish(name, &source)?;
     }

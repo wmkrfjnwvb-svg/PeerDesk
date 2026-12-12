@@ -7,7 +7,7 @@ use peerdesk_media::{
 use std::{collections::BTreeMap, io::Write};
 
 pub(super) const BPS: u64 = 3_000_000;
-const STEP: u64 = BPS * 200 / 8000;
+pub(super) const STEP: u64 = BPS * 200 / 8000;
 const PIXELS: u64 = WIDTH as u64 * HEIGHT as u64;
 
 // 按画面坐标对齐 16×16，只保存命中原稿文字掩码的像素，按扫描顺序逐点比较。
@@ -43,7 +43,7 @@ impl Trace {
             return Ok(());
         }
         let qp = pipe.slice_qp.ok_or("原尺寸帧缺少片头 QP")?;
-        let bytes = u64::try_from(pipe.payload_bytes)?;
+        let bytes = u64::try_from(pipe.payload.len())?;
         let (kind, coded) = if pipe.key {
             self.area.observe(src);
             (Kind::Key, Coded::Whole(self.area.detail()))
