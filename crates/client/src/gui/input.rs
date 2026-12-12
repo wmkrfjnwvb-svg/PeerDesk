@@ -218,7 +218,18 @@ impl InputState {
     /// 抬起时仍是普通的按键事件。粘贴用的是被控端自己的剪贴板。
     fn shortcut(&mut self, key: Key, modifiers: Modifiers, out: &mut Vec<InputEvent>) {
         if !self.composing {
-            self.sync_modifiers(modifiers, out);
+            // 合成事件没有自己的修饰键快照。一帧里先复制后松开 Command 时，
+            // 帧末状态已经是松开。保留按住的主修饰键，直到这批事件处理完。
+            let mut chord = modifiers;
+            if !chord.ctrl && !chord.mac_cmd {
+                chord.mac_cmd = self.modifiers.contains(&0xE3);
+                chord.ctrl = self.modifiers.contains(&0xE0);
+                if !chord.ctrl && !chord.mac_cmd {
+                    chord.mac_cmd = cfg!(target_os = "macos");
+                    chord.ctrl = !chord.mac_cmd;
+                }
+            }
+            self.sync_modifiers(chord, out);
             if let Some(code) = hid_of(key) {
                 self.key_down(code, out);
             }
@@ -249,6 +260,11 @@ impl InputState {
                 }
                 let Some(code) = hid_of(key) else { return };
                 if !*pressed {
+                    // egui-winit 消费粘贴快捷键的按下，只有非空文字才生成 Paste。
+                    // 文件、图片只剩 V 抬起。已经处理过 Paste 或实体按下时不能重复粘贴。
+                    if key == Key::V && modifiers.command && !self.keys.contains(&code) {
+                        self.shortcut(Key::V, *modifiers, &mut out.events);
+                    }
                     self.key_up(code, &mut out.events);
                 } else if !self.composing {
                     self.sync_modifiers(*modifiers, &mut out.events);
@@ -511,6 +527,53 @@ mod tests {
             None,
         );
         assert_eq!(t.events, vec![up(0x06), down(0x1B), down(0x19)]);
+    }
+
+    #[test]
+    fn command_copy_keeps_the_modifier_until_the_key_is_released() {
+        let mut s = InputState::new();
+        assert_eq!(
+            s.translate(&[], Modifiers::MAC_CMD, None).events,
+            vec![down(0xE3)]
+        );
+        let t = s.translate(&[Event::Copy, key(Key::C, false)], Modifiers::NONE, None);
+        assert_eq!(t.events, vec![down(0x06), up(0x06), up(0xE3)]);
+
+        let t = s.translate(&[], Modifiers::MAC_CMD, None);
+        assert_eq!(t.events, vec![down(0xE3)]);
+        let t = s.translate(
+            &[Event::Paste("text".into()), key(Key::V, false)],
+            Modifiers::NONE,
+            None,
+        );
+        assert_eq!(t.events, vec![down(0x19), up(0x19), up(0xE3)]);
+    }
+
+    #[test]
+    fn non_text_paste_survives_winit_consuming_the_press() {
+        let mut s = InputState::new();
+        let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+        let release = Event::Key {
+            key: Key::V,
+            physical_key: Some(Key::V),
+            pressed: false,
+            repeat: false,
+            modifiers: cmd,
+        };
+        let t = s.translate(std::slice::from_ref(&release), Modifiers::NONE, None);
+        let keys: Vec<_> = t
+            .events
+            .into_iter()
+            .map(|e| swap_ctrl_and_command(e, PeerOs::Mac, PeerOs::Windows))
+            .collect();
+        assert_eq!(keys, vec![down(0xE0), down(0x19), up(0x19), up(0xE0)]);
+        let text = s.translate(&[Event::Paste("a".into()), release], cmd, None);
+        assert_eq!(text.events, vec![down(0xE3), down(0x19), up(0x19)]);
+        let mut idle = InputState::new();
+        assert!(idle
+            .translate(&[key(Key::V, false)], Modifiers::NONE, None)
+            .events
+            .is_empty());
     }
 
     #[test]
