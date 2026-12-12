@@ -184,6 +184,15 @@ fn viewer_offline_picks_only_supported_settings_and_shows_pending_requests() {
     assert!(locate(&frame, "10.0 Mbps").is_positive());
     w.click(true, ZH.display_tab);
     assert!(!w.viewer.quality_tab);
+    // 本机最近一秒收到的帧数与主机上限、当前调节上限是三个不同的值。
+    w.viewer.fps.record(w.viewer.started.elapsed(), 17);
+    let (display, _) = w.draw(true, Vec::new());
+    assert!(locate(&display, "接收 17 fps").is_positive());
+    let caps = ZH
+        .fps_report
+        .replace("{host}", "144")
+        .replace("{current}", "60");
+    assert!(locate(&display, &caps).is_positive());
     w.click(true, "144");
     assert_eq!(w.viewer.handle.view_fps(), ViewFps::Fps144);
     w.click(true, "240");
@@ -304,6 +313,10 @@ fn display_popup_keeps_its_bounds_when_switching_tabs_or_receiving_stats() {
 fn tab_scrolls_to_native_resolution_and_escape_releases_the_popup_focus() {
     let mut w = Window::new(false, vec2(320., 240.));
     w.open_display_panel();
+    let shown = w.live_frame(vec![]);
+    let value = locate(&shown, "Received 0 fps");
+    assert!(value.is_positive());
+    assert!(value.left() > locate(&shown, EN.fps_limit).right());
     let mut reached = false;
     for _ in 0..24 {
         let frame = w.live_key(egui::Key::Tab);
