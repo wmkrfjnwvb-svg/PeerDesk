@@ -1517,31 +1517,13 @@ impl App {
             return;
         };
         let (message, remaining) = (undo.message.clone(), undo.remaining(now));
+        // 操作条在页脚中间的空位，长设备名不能把撤销按钮挤出窗口。
         let mut restore = false;
         egui::Area::new(egui::Id::new("history-undo"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(100.0, -96.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0., -space::S4))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(p.ink)
-                    .corner_radius(radius::PILL)
-                    .inner_margin(pad(space::S16, space::S6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&message).color(p.on_ink));
-                            // 深色底上的“撤销”用反色里的蓝（对比度够）
-                            let tint = if p.dark {
-                                p.accent.text
-                            } else {
-                                p.accent.solid
-                            };
-                            let undo = egui::Button::new(
-                                text(self.s.undo, font::BODY, Weight::Semibold).color(tint),
-                            )
-                            .frame(false);
-                            restore = ui.add(undo).clicked();
-                        });
-                    });
+                restore = theme::undo_bar(ui, p, &message, self.s.undo).clicked();
             });
         ctx.request_repaint_after(remaining.min(Duration::from_millis(250)));
         if restore {
@@ -2267,7 +2249,7 @@ impl App {
         }
         let text = text.clone();
         egui::Area::new(egui::Id::new("toast"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(100.0, -48.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0., -space::S48))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -2747,6 +2729,9 @@ impl App {
             }
             Act::ClearHistory => self.book.clear_history(now).map(|saved| {
                 if !saved.is_empty() {
+                    self.history_query.clear();
+                    self.history_filter = history::Filter::All;
+                    self.reason_of = None;
                     self.history_undo = Some(Undo::new(
                         saved,
                         s.recent_cleared.to_owned(),

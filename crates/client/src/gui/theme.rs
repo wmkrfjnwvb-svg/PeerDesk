@@ -386,6 +386,15 @@ impl Palette {
         }
     }
 
+    /// 提示条使用反色底，链接也需要跟着换色。
+    pub(super) const fn inverse_link(&self) -> Color32 {
+        if self.dark {
+            Self::LIGHT.link()
+        } else {
+            Self::DARK.link()
+        }
+    }
+
     /// 文字链接和行内文字按钮（取消、重试）的颜色：主色的蓝字。
     #[must_use]
     pub const fn link(&self) -> Color32 {
@@ -661,6 +670,34 @@ pub(super) fn menu_spacing(ui: &mut Ui) {
     spacing.button_padding = Vec2::new(space::S10, space::S4);
     spacing.item_spacing.y = space::S2;
     spacing.interact_size.y = size::CONTROL_SMALL;
+}
+
+/// 限制提示宽度，给页脚两端的服务状态和外观开关留出空间。
+pub(super) fn undo_bar(ui: &mut Ui, p: &Palette, message: &str, action: &str) -> Response {
+    Frame::new()
+        .fill(p.ink)
+        .corner_radius(radius::PILL)
+        .inner_margin(pad(space::S16, space::S2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_height(size::CONTROL_SMALL);
+                ui.spacing_mut().item_spacing.x = space::S12;
+                ui.spacing_mut().button_padding = Vec2::ZERO;
+                let label = text(message, font::SMALL, Weight::Regular).color(p.on_ink);
+                ui.allocate_ui(Vec2::new(216., size::CONTROL_SMALL), |ui| {
+                    ui.add(egui::Label::new(label).truncate())
+                        .on_hover_text(message);
+                });
+                let undo = egui::Button::new(
+                    text(action, font::BODY, Weight::Semibold).color(p.inverse_link()),
+                )
+                .frame(false)
+                .min_size(Vec2::new(space::S36, size::CONTROL_SMALL));
+                ui.add(undo)
+            })
+            .inner
+        })
+        .inner
 }
 
 /// 页面标题。
@@ -1454,6 +1491,25 @@ mod tests {
     }
 
     #[test]
+    fn long_history_messages_keep_undo_visible_and_clickable() {
+        for (message, label) in [
+            ("已清空最近连接".to_owned(), "撤销"),
+            ("Office".repeat(80), "Undo"),
+        ] {
+            let draw = |ui: &mut Ui| {
+                let p = Palette::of(ui.ctx());
+                let start = ui.cursor().left_top();
+                let action = undo_bar(ui, &p, &message, label);
+                assert!(action.rect.right() - start.x <= 300.);
+                assert!(action.rect.bottom() - start.y <= space::S36);
+                action
+            };
+            let at = frames(vec![vec![]], draw)[0].rect.center();
+            assert!(frames(vec![vec![], click_at(at)], draw)[1].clicked());
+        }
+    }
+
+    #[test]
     fn validation_does_not_move_the_field_or_its_actions() {
         let mut error = None;
         let results = frames(vec![vec![], vec![]], |ui| {
@@ -1810,6 +1866,7 @@ mod tests {
                 ("墨/停留", p.ink, p.hover),
                 ("墨/槽", p.ink, p.track),
                 ("主按钮", p.on_ink, p.ink),
+                ("撤销", p.inverse_link(), p.ink),
                 ("次要/底", p.muted, p.bg),
                 ("次要/面", p.muted, p.surface),
                 ("次要/停留", p.muted, p.hover),
