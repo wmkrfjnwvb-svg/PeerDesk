@@ -38,8 +38,35 @@ fn percentile(sorted: &[u64], percent: usize) -> u64 {
     sorted.get(rank.saturating_sub(1)).copied().unwrap_or(0)
 }
 
-fn run(fps: u32, service: u64, delay: u64) -> Result<(), Error> {
+/// 只输出已完整响应的变化。阶段末仍在等待的变化继续按原指标结算。
+fn waits(fps: u32, service: u64, delay: u64, out: &peerdesk_e2e::Outcome) {
+    let mut first = true;
+    for r in &out.decode.records {
+        let Some(d) = r.display else { continue };
+        let Some(changed) = d.change else { continue };
+        let kind = if first { "first" } else { "change" };
+        first = false;
+        println!(
+            "{fps},{service},{delay},{kind},{},{},{},{},{},{},{},{},{}",
+            r.frame_id,
+            changed.micros(),
+            d.captured.since(changed),
+            r.enqueued.since(d.captured),
+            r.started.since(r.enqueued),
+            r.charged_us,
+            d.at.since(r.ready),
+            d.at.since(changed),
+            d.at.micros()
+        );
+    }
+}
+
+fn run(fps: u32, service: u64, delay: u64, show_waits: bool) -> Result<(), Error> {
     let (out, reports) = run_with_reports(&scenario(fps, service, delay)?)?;
+    if show_waits {
+        waits(fps, service, delay, &out);
+        return Ok(());
+    }
     let p = out.phases.first().ok_or(Error::Inconsistent("缺少阶段"))?;
     let records = &out.decode.records;
     let mut queue: Vec<_> = records
@@ -66,11 +93,21 @@ fn run(fps: u32, service: u64, delay: u64) -> Result<(), Error> {
 }
 
 fn main() -> Result<(), Error> {
-    println!("fps,service_us,delay_us,source_frames,frames,completed,shown,unfinished,queue_p50_us,queue_p95_us,queue_max_us,latency_p95_ms,max_wait_ms,freezes,first_ms,psnr_p10,psnr_p50,end_psnr,sent_bytes,reverse_bytes,extra_bytes,reports,accepted,ignored,rejected,bad,retransmitted,wall_p95_us");
+    let mut args = std::env::args_os().skip(1);
+    let show_waits = match (args.next(), args.next()) {
+        (None, None) => false,
+        (Some(arg), None) if arg == "--waits" => true,
+        _ => return Err(Error::InvalidArgument("用法：receiver_budget [--waits]")),
+    };
+    if show_waits {
+        println!("fps,service_us,delay_us,kind,frame_id,change_us,to_capture_us,capture_to_queue_us,queue_us,decode_us,after_ready_us,wait_us,shown_at_us");
+    } else {
+        println!("fps,service_us,delay_us,source_frames,frames,completed,shown,unfinished,queue_p50_us,queue_p95_us,queue_max_us,latency_p95_ms,max_wait_ms,freezes,first_ms,psnr_p10,psnr_p50,end_psnr,sent_bytes,reverse_bytes,extra_bytes,reports,accepted,ignored,rejected,bad,retransmitted,wall_p95_us");
+    }
     for delay in [2_000, 90_000] {
         for service in [2_000, 4_000, 20_000] {
             for fps in [30, 60, 144, 240, 360] {
-                run(fps, service, delay)?;
+                run(fps, service, delay, show_waits)?;
             }
         }
     }

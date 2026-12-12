@@ -79,6 +79,7 @@ impl Decoder {
             charged_us,
             completed: false,
             shown: false,
+            display: None,
         })
     }
     pub(crate) fn ready(&self) -> Option<Time> {
