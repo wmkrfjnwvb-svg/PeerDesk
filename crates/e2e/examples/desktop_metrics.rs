@@ -184,7 +184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for event in outcome
                 .trace
                 .iter()
-                .filter(|line| line.contains("首图探测"))
+                .filter(|line| line.contains("首图探测") || line.contains("首图网络入口"))
             {
                 writeln!(io::stderr().lock(), "{} {}", s.name, event)?;
             }

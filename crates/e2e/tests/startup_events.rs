@@ -46,6 +46,21 @@ fn startup_trace_survives_missing_feedback_and_keeps_encode_completion_time(
                 .all(|line| line.starts_with("[   112 ms] 首图探测：")),
             "{start:?}"
         );
+        let entry = trace
+            .trace
+            .iter()
+            .find(|s| s.starts_with("首图网络入口"))
+            .expect("须有首帧数据报");
+        assert!(entry.contains("首次队满 NA"));
+        let parts = entry
+            .split_whitespace()
+            .nth(2)
+            .expect("原片")
+            .split('/')
+            .collect::<Vec<_>>();
+        assert_ne!(parts[0], "0");
+        assert_eq!(parts[2], "0");
+        assert_eq!(parts[3], if up { "0" } else { parts[0] });
         s.trace = false;
         let quiet = run_startup(&s, policy)?;
         assert!(quiet.trace.is_empty());

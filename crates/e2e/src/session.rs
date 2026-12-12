@@ -26,7 +26,9 @@
 
 use std::collections::BTreeMap;
 
+mod first_packets;
 use super::*;
+use first_packets::FirstPackets;
 use peerdesk_core::sim::Delivery;
 
 /// 共享网络里的一个数据报：属于哪一对，内容。
@@ -325,6 +327,7 @@ struct Pair<'a> {
     fb_seq: u32,
     overall_wait: u64,
     features: Vec<FeatureRow>,
+    first_packets: FirstPackets,
     trace_events: bool,
     trace: Vec<String>,
     gate: (u32, u32, u32),
@@ -500,6 +503,7 @@ impl<'a> Pair<'a> {
             fb_seq: 0,
             overall_wait: 0,
             features: Vec::new(),
+            first_packets: FirstPackets::default(),
             trace_events: s.trace,
             trace: Vec::new(),
             // 调试：每秒里因为哪个闸门没编帧（等关键帧、在途满、节奏器忙）
@@ -745,6 +749,7 @@ impl<'a> Pair<'a> {
     fn send(&mut self, net: &mut impl Network<Packet>) -> Result<(), Error> {
         let sending = self.profile.start();
         let mut tagged = Tagged {
+            first: self.trace_events.then_some(&mut self.first_packets),
             net,
             pair: self.index,
             host: self.host,
@@ -1253,6 +1258,7 @@ impl<'a> Pair<'a> {
         let results = std::mem::take(&mut self.results);
         let sent_bytes = results.iter().map(|p| p.bytes).sum();
         self.trace_decisions();
+        self.first_packets.append(&mut self.trace);
         self.drain_journal(true);
         let recorded = self.journal.take().map(|j| j.finish(now, tx_stats));
         if let Some(decoding) = &self.decoding {
@@ -1345,6 +1351,7 @@ impl<S> Steps<S> {
 
 /// 一对往共享网络里发包：数据报包上对号，从这一对的被控端发往控制端。
 pub(crate) struct Tagged<'n, N> {
+    first: Option<&'n mut FirstPackets>,
     net: &'n mut N,
     pair: usize,
     host: usize,
@@ -1354,7 +1361,18 @@ pub(crate) struct Tagged<'n, N> {
 }
 
 impl<N: Network<Packet>> Tagged<'_, N> {
-    pub(crate) fn send(&mut self, size_bytes: usize, bytes: Vec<u8>) {
+    pub(crate) fn send(
+        &mut self,
+        now: Time,
+        outgoing: &peerdesk_core::media::Outgoing,
+        bytes: Vec<u8>,
+    ) {
+        let size_bytes = bytes.len();
+        let start = self
+            .first
+            .as_ref()
+            .filter(|_| matches!(outgoing.fragment, Some((1, _))))
+            .map(|_| self.net.stats());
         self.packets += 1;
         self.net.send(
             self.host,
@@ -1365,6 +1383,9 @@ impl<N: Network<Packet>> Tagged<'_, N> {
                 bytes,
             },
         );
+        if let (Some(before), Some(first)) = (start, self.first.as_mut()) {
+            first.sent(now, outgoing, size_bytes, before, self.net.stats());
+        }
     }
 }
 

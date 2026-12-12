@@ -1602,7 +1602,7 @@ fn send_ready(
         let datagram = encode_datagram(&header, &o.body)?;
         let len = u64::try_from(datagram.len()).unwrap_or(u64::MAX);
         bytes = bytes.saturating_add(len);
-        net.send(datagram.len(), datagram);
+        net.send(now, &o, datagram);
     }
     Ok(bytes)
 }
