@@ -20,11 +20,11 @@ struct Board {
 }
 
 impl ClipboardReader for Board {
-    fn text(&mut self) -> Option<String> {
-        self.text.clone()
+    fn text(&mut self) -> Result<String, arboard::Error> {
+        self.text.clone().ok_or(arboard::Error::ContentNotAvailable)
     }
 
-    fn image(&mut self) -> Option<arboard::ImageData<'static>> {
+    fn image(&mut self) -> Result<arboard::ImageData<'static>, arboard::Error> {
         self.image
             .as_ref()
             .map(|(width, height, rgba)| arboard::ImageData {
@@ -32,10 +32,11 @@ impl ClipboardReader for Board {
                 height: *height,
                 bytes: rgba.clone().into(),
             })
+            .ok_or(arboard::Error::ContentNotAvailable)
     }
 
-    fn files(&mut self) -> Vec<PathBuf> {
-        self.files.clone()
+    fn files(&mut self) -> Result<Vec<PathBuf>, arboard::Error> {
+        Ok(self.files.clone())
     }
 }
 
@@ -161,6 +162,7 @@ fn reader_prioritizes_files_over_text_and_image() {
 struct SimClipboard {
     poll: PollClipboard<Board>,
     received: Mutex<Option<Clip>>,
+    occupied: std::sync::atomic::AtomicBool,
     sampled: std::sync::atomic::AtomicBool,
     dir: TempDir,
 }
@@ -170,6 +172,7 @@ impl SimClipboard {
         Self {
             poll: PollClipboard::new(Board::default()),
             received: Mutex::new(None),
+            occupied: std::sync::atomic::AtomicBool::new(false),
             sampled: std::sync::atomic::AtomicBool::new(false),
             dir: TempDir::new(tag),
         }
@@ -200,6 +203,16 @@ impl SystemClipboard for SimClipboard {
 
     fn read(&self) -> Option<Copied> {
         self.poll.read()
+    }
+
+    fn sample(&self, defer_files: bool) -> Sample {
+        if self
+            .occupied
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Sample::Occupied;
+        }
+        self.poll.sample(defer_files)
     }
 
     fn write(&self, content: &Clip) -> Result<(), String> {
@@ -321,6 +334,27 @@ async fn simulated_systems_sync_text_and_files_both_ways_over_quic() {
         Duration::from_millis(300),
     )
     .await;
+
+    // Windows 的序号先变，其他程序仍然占着剪贴板。首次读取失败后没有第二次复制。
+    for (source, target, pixels) in [
+        (&ctrl, &host, [18, 103, 232, 255]),
+        (&host, &ctrl, [85, 77, 12, 127]),
+    ] {
+        let rgba = pixels.repeat(120 * 80);
+        let png = Clip {
+            kind: ClipKind::Png,
+            data: rgba_to_png(120, 80, &rgba).unwrap(),
+        };
+        source
+            .occupied
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        *source.poll.board() = Board {
+            image: Some((120, 80, rgba.clone())),
+            ..Board::default()
+        };
+        receives(target, &png, Duration::from_millis(500)).await;
+        assert_eq!(target.poll.board().image.as_ref().unwrap().2, rgba);
+    }
 
     // 仅文件格式没有附带文字或图片，变化检测与文件打包都走生产读取端。
     ctrl.copy_file(ctrl.dir.file("来源A.txt", b"desktop file bytes"));
@@ -453,4 +487,28 @@ fn poisoned_reader_and_counter_locks_can_recover() {
     .is_err());
     assert_eq!(clip.change_count(), clip.change_count());
     assert_eq!(clip.read(), None);
+}
+
+#[test]
+fn busy_is_not_empty_and_file_selection_never_opens_the_file() {
+    struct Busy;
+    impl ClipboardReader for Busy {
+        fn files(&mut self) -> Result<Vec<PathBuf>, arboard::Error> {
+            Err(arboard::Error::ClipboardOccupied)
+        }
+        fn text(&mut self) -> Result<String, arboard::Error> {
+            panic!("a busy file check must not fall through to text")
+        }
+        fn image(&mut self) -> Result<arboard::ImageData<'static>, arboard::Error> {
+            panic!("busy")
+        }
+    }
+    let busy = PollClipboard::new(Busy);
+    assert_eq!(busy.sample(true), Sample::Occupied);
+    assert_eq!(busy.change_count(), 0);
+    let empty = PollClipboard::new(Board::default());
+    assert_eq!(empty.sample(true), Sample::Read(None));
+    let paths = vec![PathBuf::from("not-on-disk")];
+    empty.board().files = paths.clone();
+    assert_eq!(empty.sample(true), Sample::Paths(paths));
 }

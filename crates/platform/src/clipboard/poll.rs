@@ -5,15 +5,15 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use peerdesk_core::clipboard::{Clip, ClipKind, FILES_LIMIT};
-use peerdesk_net::clipsync::Copied;
+use peerdesk_net::clipsync::{Copied, Sample};
 
 use super::{pack_paths, rgba_to_png};
 
 /// 系统格式读取的最小边界；不打开剪贴板，也不包含写入动作。
 pub(crate) trait ClipboardReader {
-    fn text(&mut self) -> Option<String>;
-    fn image(&mut self) -> Option<arboard::ImageData<'static>>;
-    fn files(&mut self) -> Vec<PathBuf>;
+    fn text(&mut self) -> Result<String, arboard::Error>;
+    fn image(&mut self) -> Result<arboard::ImageData<'static>, arboard::Error>;
+    fn files(&mut self) -> Result<Vec<PathBuf>, arboard::Error>;
 }
 
 /// 同一份剪贴板的读取锁与上次变化计数。
@@ -59,18 +59,27 @@ impl Hash for Content {
     }
 }
 
+/// 占用和不支持该格式必须分开处理，避免错误地降级为同一次复制附带的文字。
+fn available<T>(read: Result<T, arboard::Error>) -> Result<Option<T>, Occupied> {
+    if matches!(read, Err(arboard::Error::ClipboardOccupied)) {
+        Err(Occupied)
+    } else {
+        Ok(read.ok())
+    }
+}
+
+struct Occupied;
+
 impl<B: ClipboardReader> PollClipboard<B> {
-    fn content(&self) -> Option<Content> {
-        // 同一次采样只取一次锁，不在持锁时重新调用 board()。
+    fn content(&self) -> Result<Option<Content>, Occupied> {
         let mut board = self.board();
-        let paths = board.files();
-        if !paths.is_empty() {
-            return Some(Content::Files(paths));
+        if let Some(paths) = available(board.files())?.filter(|paths| !paths.is_empty()) {
+            return Ok(Some(Content::Files(paths)));
         }
-        if let Some(text) = board.text().filter(|text| !text.is_empty()) {
-            return Some(Content::Text(text));
+        if let Some(text) = available(board.text())?.filter(|text| !text.is_empty()) {
+            return Ok(Some(Content::Text(text)));
         }
-        board.image().map(Content::Image)
+        Ok(available(board.image())?.map(Content::Image))
     }
 
     #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
@@ -78,7 +87,10 @@ impl<B: ClipboardReader> PollClipboard<B> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         // 文件只比较复制的路径列表，不在100ms轮询中读取文件内容或递归目录。
         // 相同路径的文件修改后再次复制，需要后续接入系统选择区变更通知才能完整检测。
-        self.content().hash(&mut h);
+        let Ok(content) = self.content() else {
+            return self.hashed.lock().unwrap_or_else(PoisonError::into_inner).1;
+        };
+        content.hash(&mut h);
         let hash = h.finish();
         let mut state = self.hashed.lock().unwrap_or_else(PoisonError::into_inner);
         if state.0 != hash {
@@ -88,7 +100,19 @@ impl<B: ClipboardReader> PollClipboard<B> {
     }
 
     pub(crate) fn read(&self) -> Option<Copied> {
-        match self.content()? {
+        Self::encode(self.content().ok()??)
+    }
+
+    pub(crate) fn sample(&self, defer_files: bool) -> Sample {
+        match self.content() {
+            Err(Occupied) => Sample::Occupied,
+            Ok(Some(Content::Files(paths))) if defer_files => Sample::Paths(paths),
+            Ok(content) => Sample::Read(content.and_then(Self::encode)),
+        }
+    }
+
+    fn encode(content: Content) -> Option<Copied> {
+        match content {
             Content::Files(paths) => Some(match pack_paths(&paths, FILES_LIMIT) {
                 Ok(data) => Copied::Clip(Clip {
                     kind: ClipKind::Files,

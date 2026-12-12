@@ -7,7 +7,9 @@
 use std::sync::{Mutex, PoisonError};
 
 use peerdesk_core::clipboard::{Clip, ClipKind};
-use peerdesk_net::clipsync::{ClipNote, ClipboardHandle, Copied, FileOffer, SystemClipboard};
+use peerdesk_net::clipsync::{
+    ClipNote, ClipboardHandle, Copied, FileOffer, Sample, SystemClipboard,
+};
 
 use crate::clipboard::poll::{ClipboardReader, PollClipboard};
 use crate::clipboard::{png_to_rgba, unpack_to};
@@ -184,7 +186,14 @@ impl SystemClipboard for SystemClip {
         if is_virtual_file_list() || concealed() {
             return Vec::new();
         }
-        self.clipboard().files()
+        self.clipboard().files().unwrap_or_default()
+    }
+
+    fn sample(&self, defer_files: bool) -> Sample {
+        if is_virtual_file_list() || concealed() {
+            return Sample::Read(None);
+        }
+        self.inner.sample(defer_files)
     }
 
     fn publish(&self, offer: FileOffer) -> Result<(), String> {
@@ -263,15 +272,15 @@ pub fn open_clipboard(on_note: OnNote) -> Option<ClipboardHandle> {
 }
 
 impl ClipboardReader for arboard::Clipboard {
-    fn text(&mut self) -> Option<String> {
-        self.get_text().ok()
+    fn text(&mut self) -> Result<String, arboard::Error> {
+        self.get_text()
     }
 
-    fn image(&mut self) -> Option<arboard::ImageData<'static>> {
-        self.get_image().ok()
+    fn image(&mut self) -> Result<arboard::ImageData<'static>, arboard::Error> {
+        self.get_image()
     }
 
-    fn files(&mut self) -> Vec<std::path::PathBuf> {
-        self.get().file_list().unwrap_or_default()
+    fn files(&mut self) -> Result<Vec<std::path::PathBuf>, arboard::Error> {
+        self.get().file_list()
     }
 }

@@ -70,6 +70,17 @@ pub enum Copied {
     },
 }
 
+/// 一个系统剪贴板版本的采样。暂时被占用时保留之前的序号，下一次轮询再试。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sample {
+    /// 当前无法打开剪贴板，不能判断格式。
+    Occupied,
+    /// 只登记路径，远端真正粘贴时再读取文件。
+    Paths(Vec<PathBuf>),
+    /// 内容已读取。敏感、空白或不支持的格式为 None，不重试。
+    Read(Option<Copied>),
+}
+
 /// 本机剪贴板。真实实现在平台层；测试用 [`MemClipboard`]（测试不碰开发者电脑的剪贴板）。
 pub trait SystemClipboard: Send + Sync {
     /// 剪贴板的变化计数：内容一变就不同。
@@ -79,6 +90,16 @@ pub trait SystemClipboard: Send + Sync {
     /// 只读本机复制的路径，不扫描目录或读取文件。
     fn file_paths(&self) -> Vec<PathBuf> {
         Vec::new()
+    }
+    /// 读取一次变化。系统实现可以在同一次采样中区分占用、文件路径和普通数据。
+    fn sample(&self, defer_files: bool) -> Sample {
+        if defer_files {
+            let paths = self.file_paths();
+            if !paths.is_empty() {
+                return Sample::Paths(paths);
+            }
+        }
+        Sample::Read(self.read())
     }
     /// 实际粘贴时只读取已经核对过的文件清单。
     fn read_files(&self, paths: &[PathBuf]) -> Option<Copied> {
@@ -317,15 +338,23 @@ pub(crate) async fn negotiated(
             _ = tick.tick() => {
                 let count = blocking(&clipboard, |c| c.change_count()).await?;
                 if count != seen {
-                    seen = count;
-                    if demand.enabled() {
-                        let paths = blocking(&clipboard, |c| c.file_paths()).await?;
-                        let is_file = !paths.is_empty();
-                        demand.changed(count, paths, &mut sender)?;
-                        if is_file { continue; }
-                    }
                     let started = std::time::Instant::now();
-                    match blocking(&clipboard, |c| c.read()).await? {
+                    let deferred = demand.enabled();
+                    let sample = blocking(&clipboard, move |c| c.sample(deferred)).await?;
+                    let copied = match sample {
+                        Sample::Occupied => continue,
+                        Sample::Paths(paths) => {
+                            demand.changed(count, paths, &mut sender)?;
+                            seen = count;
+                            continue;
+                        }
+                        Sample::Read(data) => data,
+                    };
+                    seen = count;
+                    if deferred {
+                        demand.changed(count, Vec::new(), &mut sender)?;
+                    }
+                    match copied {
                         None => {}
                         Some(Copied::TooLarge { kind:ClipKind::Files,.. } | Copied::Clip(Clip {kind:ClipKind::Files,..})) if demand.enabled() => {
                             // 格式查询与读取之间剪贴板变成文件，下一次轮询重新取这一代。
