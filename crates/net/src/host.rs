@@ -1635,18 +1635,12 @@ mod tests {
         let last = |result| Some((job.clone(), result, 1, 0, Default::default(), true, Time(0)));
         let now = Time(1);
         let rejected = Error::Inconsistent("原尺寸 H.264 首图回解未达到 38 dB");
-        assert_eq!(
-            finish_pending(&mut media, now, last(Err(rejected.clone()))).unwrap_err(),
-            rejected.to_string()
-        );
-        assert_eq!(
-            finish_pending(&mut media, now, None).unwrap_err(),
-            "编码线程结束"
-        );
+        assert!(finish_pending(&mut media, now, last(Err(rejected.clone())))
+            .is_err_and(|error| error == rejected.to_string()));
+        assert!(finish_pending(&mut media, now, None).is_err_and(|error| error == "编码线程结束"));
         // 硬件仍在攒帧时，编码器合法返回“暂无输出”。
         assert!(finish_pending(&mut media, now, last(Ok((None, true))))
-            .unwrap()
-            .is_empty());
+            .is_ok_and(|frames| frames.is_empty()));
         assert_eq!(media.stats().frames, 0);
 
         // 已经编出数据，分片却失败，也不能按正常结束记账。
@@ -1657,7 +1651,7 @@ mod tests {
             qp: Some(25),
         };
         let result = finish_pending(&mut media, now, last(Ok((Some(encoded), false))));
-        assert!(result.unwrap_err().contains("max_payload"));
+        assert!(result.is_err_and(|error| error.contains("max_payload")));
         assert_eq!(media.stats().frames, 0);
     }
 }
