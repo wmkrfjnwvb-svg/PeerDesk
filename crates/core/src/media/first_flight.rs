@@ -16,11 +16,16 @@ pub enum FlightPolicy {
     Wire,
     /// 连续丢包而接收端没有排队拉伸时，按剩余交付需求小步探测。
     Paced,
+    /// 只在还没有量到排队瓶颈的起步阶段采用小步探测。
+    ColdLoss,
 }
 
 impl FlightPolicy {
     fn observes_deadline(self) -> bool {
-        matches!(self, Self::Deadline | Self::Wire | Self::Paced)
+        matches!(
+            self,
+            Self::Deadline | Self::Wire | Self::Paced | Self::ColdLoss
+        )
     }
 }
 
@@ -40,6 +45,7 @@ pub(super) struct FirstFlight {
     constrained: bool,
     window_loss: bool,
     loss_without_stretch: bool,
+    saw_stretch: bool,
     since: Time,
     remaining: u64,
     deadline: Time,
@@ -58,6 +64,7 @@ impl FirstFlight {
             constrained: false,
             window_loss: false,
             loss_without_stretch: false,
+            saw_stretch: false,
             since: Time::ZERO,
             remaining: wire,
             deadline: Time::ZERO,
@@ -102,8 +109,10 @@ impl FirstFlight {
             // 只在首个 IDR 未闭合时存在。此时重传也经过同一节奏器和路径。
             // 每个发送序号由历史结算一次。重传只提供速度证据，不消除未确认的原图字节。
             let original = result.sent.frame == Some(1);
-            let repair = matches!(self.policy, FlightPolicy::Wire | FlightPolicy::Paced)
-                && result.sent.kind == PacketKind::Retransmit;
+            let repair = matches!(
+                self.policy,
+                FlightPolicy::Wire | FlightPolicy::Paced | FlightPolicy::ColdLoss
+            ) && result.sent.kind == PacketKind::Retransmit;
             if !original && !repair {
                 continue;
             }
@@ -134,13 +143,16 @@ impl FirstFlight {
         let steady_loss = self.window_loss && !stretched;
         let persistent_loss = self.loss_without_stretch && steady_loss;
         self.loss_without_stretch = steady_loss;
+        self.saw_stretch |= stretched;
+        let can_probe = self.policy == FlightPolicy::Paced
+            || (self.policy == FlightPolicy::ColdLoss && !self.saw_stretch);
         if stretched {
             self.pace = self.pace.min(bps.saturating_mul(95) / 100).max(1);
             self.constrained = true;
             if self.policy == FlightPolicy::Prefix {
                 self.ceiling = self.pace;
             }
-        } else if self.policy == FlightPolicy::Paced && persistent_loss {
+        } else if can_probe && persistent_loss {
             self.probe_after_loss(now, bps);
         } else if !self.policy.observes_deadline() || !self.constrained || !self.fits(now) {
             self.grow(bps);
@@ -431,7 +443,7 @@ mod tests {
     /// 丢包造成有效速率很低。单独一次报告不能授权加速，连续两个无拉伸窗口可以小步试探。
     #[test]
     fn sustained_losses_without_queue_growth_can_probe_before_the_deadline() {
-        let mut flight = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::Paced)
+        let mut flight = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::ColdLoss)
             .from_capture(Time::ZERO);
         let mut sample: Vec<_> = (0..16u32)
             .map(|seq| {
@@ -457,5 +469,29 @@ mod tests {
         }
         flight.report(Time(953_992), &sample);
         assert!(flight.pace > 875_000 && flight.pace <= 984_375);
+    }
+    #[test]
+    fn consecutive_loss_does_not_displace_a_recent_bottleneck_measurement() {
+        let mut flight = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::ColdLoss)
+            .from_capture(Time::ZERO);
+        let mut sample = report(20_000);
+        flight.report(Time(300_000), &sample);
+        let low = flight.pace;
+        assert!(flight.constrained);
+        sample.extend(report(20_000).into_iter().map(|mut p| {
+            p.sent.seq += 8;
+            p
+        }));
+        // 拉长后的两个窗口仍有损失，已知瓶颈要检查有效交付，不能按上轮速度盲目抬高。
+        for round in 1..=2u64 {
+            for p in &mut sample {
+                p.sent.seq += 16;
+                let late = u64::from(p.sent.seq % 16) * 21_000;
+                p.sent.send_time = Time(round * 600_000 + late);
+                p.recv_time = (p.sent.seq % 2 == 0).then_some(p.sent.send_time.plus(90_000));
+            }
+            flight.report(Time(round * 600_000 + 500_000), &sample);
+        }
+        assert_eq!(flight.pace, low);
     }
 }
