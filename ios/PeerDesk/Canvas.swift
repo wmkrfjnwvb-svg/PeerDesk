@@ -11,8 +11,7 @@ struct DesktopCanvas: UIViewRepresentable {
     }
 
     func updateUIView(_ view: DesktopView, context: Context) {
-        if keyboardActive && !view.isFirstResponder { view.becomeFirstResponder() }
-        if !keyboardActive && view.isFirstResponder { view.resignFirstResponder() }
+        view.updateInput(session.controls.inputID, keyboardActive: keyboardActive)
     }
 
     static func dismantleUIView(_ view: DesktopView, coordinator: ()) {
@@ -24,12 +23,14 @@ final class DesktopView: UIView, UIKeyInput {
     private weak var session: Session?
     private let video: PDVideo
     private var geometry = DesktopGeometry()
+    private var inputID: UUID
     private var touchIDs = [ObjectIdentifier: UInt32]()
     private var nextID: UInt32 = 0
     private var ticker: CADisplayLink?
 
     init(session: Session, video: PDVideo) {
         self.session = session
+        inputID = session.controls.inputID
         self.video = video
         super.init(frame: .zero)
         clipsToBounds = true
@@ -45,6 +46,16 @@ final class DesktopView: UIView, UIKeyInput {
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
+    func updateInput(_ id: UUID, keyboardActive: Bool) {
+        if inputID != id {
+            touchIDs.removeAll()
+            if isFirstResponder { resignFirstResponder() }
+            inputID = id
+        }
+        if keyboardActive && !isFirstResponder { becomeFirstResponder() }
+        if !keyboardActive && isFirstResponder { resignFirstResponder() }
+    }
+
     func invalidate() {
         ticker?.invalidate()
         ticker = nil
@@ -58,7 +69,9 @@ final class DesktopView: UIView, UIKeyInput {
 
     @objc private func tick() {
         refresh()
-        if !touchIDs.isEmpty { forward(0, [], ProcessInfo.processInfo.systemUptime) }
+        if !touchIDs.isEmpty && session?.controls.access == .control {
+            forward(0, [], ProcessInfo.processInfo.systemUptime)
+        }
     }
 
     private func refresh() {
@@ -80,13 +93,13 @@ final class DesktopView: UIView, UIKeyInput {
     private func forward(_ phase: Int32, _ points: [PDFinger], _ time: TimeInterval) {
         guard let session else { return }
         let before = geometry.rect
-        for change in session.touch(phase, points, time: time) {
+        for change in session.touch(phase, points, time: time, from: inputID) {
             switch change.type {
             case "zoom":
                 geometry.zoom(change.factor ?? 1, around: CGPoint(x: change.cx ?? 0, y: change.cy ?? 0))
             case "pan":
                 geometry.pan(change.dx ?? 0, change.dy ?? 0)
-            case "haptic":
+            case "haptic" where session.controls.access == .control:
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             default: break
             }
@@ -115,10 +128,14 @@ final class DesktopView: UIView, UIKeyInput {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { sendTouches(touches, phase: 2) }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { sendTouches(touches, phase: 3) }
 
-    override var canBecomeFirstResponder: Bool { true }
+    override var canBecomeFirstResponder: Bool { session?.controls.acceptsKey(from: inputID) == true }
     var hasText: Bool { true }
     var autocorrectionType: UITextAutocorrectionType = .no
     var autocapitalizationType: UITextAutocapitalizationType = .none
-    func insertText(_ text: String) { session?.type(text) }
-    func deleteBackward() { session?.press(0x2A) }
+    func insertText(_ text: String) {
+        if isFirstResponder { session?.type(text, from: inputID) }
+    }
+    func deleteBackward() {
+        if isFirstResponder { session?.press(0x2A, from: inputID) }
+    }
 }

@@ -26,6 +26,7 @@ PDHandle *pd_start(const char *directory, const char *server, const char *code, 
 char *pd_poll(const PDHandle *);
 void pd_view(PDHandle *, float left, float top, float width, float height, uint16_t pixels_w, uint16_t pixels_h);
 bool pd_display(PDHandle *, int32_t kind, int32_t value);
+bool pd_view_only(PDHandle *, bool enabled);
 char *pd_touch(PDHandle *, int32_t phase, const PDFinger *, size_t count, uint64_t time_ms);
 bool pd_text(const PDHandle *, const char *text);
 bool pd_key(const PDHandle *, uint16_t code, bool down);
