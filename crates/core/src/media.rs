@@ -5041,6 +5041,7 @@ mod tests {
             ..Profile::STABLE
         });
         tx.set_reports(true);
+        tx.last_frame = 168;
         let packets = tx
             .on_frame(Time::ZERO, &Screen::new(16, 16, 3), true, 52_000)
             .unwrap();
@@ -5050,13 +5051,13 @@ mod tests {
         let feedback = |queue, rate| {
             encode_feedback_v2(
                 &Feedback {
-                    floor: 0,
-                    delivered: 0,
+                    floor: 168,
+                    delivered: 1,
                     queue_delay_us: queue,
                     loss_permille: 0,
                     recv_bytes_per_s: rate,
                 },
-                &[(1, 0)],
+                &[(169, 0)],
                 None,
             )
         };
@@ -5091,6 +5092,7 @@ mod tests {
     fn first_retry_still_runs_and_real_zero_queue_revokes_stale_backlog() {
         let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         tx.set_reports(true);
+        tx.last_frame = 168;
         let packets = tx
             .on_frame(Time::ZERO, &Screen::new(16, 16, 3), true, 52_000)
             .unwrap();
@@ -5100,8 +5102,8 @@ mod tests {
         let report = |queue, rate, requests: &[(u32, u16)]| {
             encode_feedback_v2(
                 &Feedback {
-                    floor: 0,
-                    delivered: 0,
+                    floor: 168,
+                    delivered: 1,
                     queue_delay_us: queue,
                     loss_permille: 0,
                     recv_bytes_per_s: rate,
@@ -5110,7 +5112,7 @@ mod tests {
                 None,
             )
         };
-        let request = [(1, 0)];
+        let request = [(169, 0)];
         tx.on_feedback_datagram(Time(50_000), &report(190_000, 12000, &[]))
             .unwrap();
         let retry = tx

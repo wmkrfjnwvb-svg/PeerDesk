@@ -58,6 +58,31 @@ impl MediaSender {
 mod tests {
     use super::*;
     #[test]
+    fn startup_without_a_reference_keeps_its_own_recovery_schedule() {
+        let mut tx = MediaSender::detached(Default::default(), crate::video::Codec::H264);
+        tx.rtt_us = 52_000;
+        tx.set_reports(true);
+        let mut observation = Feedback {
+            floor: 0,
+            delivered: 0,
+            queue_delay_us: 190_000,
+            loss_permille: 0,
+            recv_bytes_per_s: 12000,
+        };
+        tx.observe_queue_for_repair(Time(1), &observation);
+        assert!(tx.retry_sample.is_none());
+        observation.floor = 1;
+        tx.observe_queue_for_repair(Time(2), &observation);
+        assert!(tx.retry_sample.is_none());
+        observation.delivered = 1;
+        tx.observe_queue_for_repair(Time(3), &observation);
+        assert!(tx.retry_sample.is_some());
+        observation.delivered = 0;
+        tx.observe_queue_for_repair(Time(4), &observation);
+        assert!(tx.retry_sample.is_none());
+    }
+
+    #[test]
     fn short_queues_do_not_defer_the_next_round() {
         let sample = |q| Sample::from_report(Time(10), q, 52_000, 250_000);
         assert!(sample(51_999).is_none());
