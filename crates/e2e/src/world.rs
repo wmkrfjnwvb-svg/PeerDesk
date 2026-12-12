@@ -1217,6 +1217,31 @@ mod tests {
             .starts_with("仿真出错："));
     }
 
+    #[test]
+    fn modeled_decode_round_trips_without_relabeling_old_worlds() {
+        let plain = include_str!("../bench/user-startup-2026-12-10/worlds/570d3221b31545d8.world");
+        let fixed = include_str!("../bench/user-startup-2026-12-10/worlds/cd192d2ff9fc7564.world");
+        for (text, old_hash) in [(plain, "570d3221b31545d8"), (fixed, "cd192d2ff9fc7564")] {
+            let original = from_text(text).unwrap();
+            assert_eq!(hash(&to_text(&original).unwrap()), old_hash);
+        }
+
+        let mut s = from_text(fixed).unwrap();
+        s.decode_time = DecodeTime::model(50_013).unwrap();
+        let text = to_text(&s).unwrap();
+        assert_eq!(
+            text,
+            fixed
+                .replace("\r\n", "\n")
+                .replace("fixed/50013", "model/50013")
+        );
+        assert_eq!(hash(&text), "635b4c2ddf1ce414");
+        let loaded = from_text(&text).unwrap();
+        assert_eq!(loaded.decode_time, s.decode_time);
+        assert_eq!(to_text(&loaded).unwrap(), text);
+        assert!(from_text(&text.replace("model/50013", "model/0")).is_err());
+    }
+
     /// 编码耗时的键：默认（按 0 算）时不写，哈希不变；打开时写出来能读回；认不出的写法拒绝。
     #[test]
     fn encode_time_is_written_only_when_it_is_on() {
