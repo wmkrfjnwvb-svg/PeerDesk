@@ -133,4 +133,30 @@ mod tests {
             assert_eq!(view.picture.quality, Quality::Original);
         }
     }
+
+    #[test]
+    fn choosing_a_fixed_frame_rate_only_applies_in_everyday_mode() {
+        for s in [&ZH, &EN] {
+            let ctx = egui::Context::default();
+            let _ = theme::install(&ctx);
+            let mut view = Settings {
+                ctx,
+                picture: HostPicture::default(),
+                rate: HostFrameRate::default(),
+            };
+            let automatic = view.rate.label(s);
+            view.click(s, &automatic);
+            view.draw(s, vec![]);
+            assert!(egui::Popup::is_any_open(&view.ctx));
+            assert_eq!(view.rate, HostFrameRate::default());
+            view.click(s, "60 fps");
+            assert!(!egui::Popup::is_any_open(&view.ctx));
+            assert_eq!(view.rate.label(s), "60 fps");
+            view.click(s, s.mode_design);
+            view.position(s, "30 fps");
+            view.click(s, s.mode_everyday);
+            view.position(s, "60 fps");
+            assert_eq!(view.rate.resolve(30).0, 60);
+        }
+    }
 }

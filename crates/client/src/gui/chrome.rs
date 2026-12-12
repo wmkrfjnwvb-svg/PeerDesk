@@ -135,4 +135,23 @@ mod tests {
             assert_eq!(actions, vec![expected]);
         }
     }
+
+    #[test]
+    fn fully_occupied_title_bar_does_not_register_a_drag_target() {
+        for width in [0., space::S36] {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let size = egui::vec2(width, size::TITLE_BAR);
+                    let mut title = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(egui::Rect::from_min_size(ui.min_rect().min, size)),
+                    );
+                    drag_space(&mut title);
+                    let response = ctx.read_response(title.id().with("title-drag"));
+                    assert_eq!(response.is_some(), width > 0.);
+                });
+            });
+        }
+    }
 }
