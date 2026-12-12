@@ -25,6 +25,7 @@ pub(super) fn codecs(inner: H264Encoder, carry: bool) -> Result<super::Codecs, E
         carry,
         previous: None,
         base: 0,
+        recovery: Recovery::default(),
     };
     Ok((Box::new(encoder), Box::new(Decoder::new(carry)?)))
 }
@@ -36,6 +37,29 @@ struct Encoder {
     carry: bool,
     previous: Option<Reference>,
     base: u32,
+    recovery: Recovery,
+}
+
+/// 一幅静止桌面修复参考链时，紧张的瞬时预算不能抹掉已交付的整幅细节。
+/// 只记本段静止开始时的独立关键帧。改变内容后，不能拿旧图的 QP 约束运动帧。
+#[derive(Default)]
+struct Recovery {
+    anchor: Option<u8>,
+    lost: bool,
+}
+
+impl Recovery {
+    fn next(&mut self, changed: bool) -> Option<u8> {
+        if changed {
+            self.anchor = None;
+        }
+        std::mem::take(&mut self.lost)
+            .then_some(self.anchor)
+            .flatten()
+    }
+    fn key(&mut self, qp: Option<u8>) {
+        self.anchor = qp;
+    }
 }
 
 fn attach(frame: &mut EncodedFrame, layer: &[u8], source: &Screen) -> Result<(), Error> {
@@ -87,10 +111,16 @@ impl VideoEncoder for Encoder {
             None
         };
         if let Some((bg, layer, base)) = candidate {
+            if let Some(qp) = self.recovery.next(changed) {
+                self.inner.coarse_next(qp);
+            }
             let Some(mut frame) = self.inner.encode(id, &bg, changed, budget)? else {
                 return Ok(None);
             };
             if self.carry {
+                if frame.key {
+                    self.recovery.key(frame.qp);
+                }
                 self.base = base;
                 let current = Reference { id, layer };
                 let data = current.pack(self.previous.as_ref(), frame.key)?;
@@ -115,6 +145,7 @@ impl VideoEncoder for Encoder {
         Ok(frame)
     }
     fn on_lost(&mut self, frame: u32) {
+        self.recovery.lost = true;
         self.inner.on_lost(frame);
     }
     fn on_feedback(&mut self, floor: u32, mask: u32) {
@@ -210,6 +241,24 @@ impl VideoDecoder for Decoder {
 mod tests {
     use super::*;
     use crate::{software_only, RealisticDesktop};
+
+    #[test]
+    fn recovery_never_uses_an_anchor_across_changed_content() {
+        let mut policy = Recovery {
+            lost: true,
+            ..Recovery::default()
+        };
+        assert_eq!(policy.next(false), None);
+        policy.key(Some(28));
+        assert_eq!(policy.next(false), None);
+        policy.lost = true;
+        assert_eq!(policy.next(false), Some(28));
+        assert_eq!(policy.next(false), None);
+        policy.lost = true;
+        assert_eq!(policy.next(true), None);
+        policy.lost = true;
+        assert_eq!(policy.next(false), None);
+    }
 
     #[test]
     fn invalid_wrapper_is_never_interpreted_as_a_decodable_background() {
