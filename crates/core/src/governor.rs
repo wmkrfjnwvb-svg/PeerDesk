@@ -102,12 +102,30 @@ impl FpsGovernor {
         }
     }
 
+    /// 本次会话的画质与使用模式只更新调节条件，不重置已经降档的 CPU、内容预算和观看请求。
+    pub fn set_picture(&mut self, policy: &ContentPolicy) {
+        let old = self.cadence_target();
+        self.quality = policy.quality;
+        self.mode = policy.mode;
+        if old != self.cadence_target() {
+            self.ideal_start = None;
+        }
+    }
+
+    /// 观看者切到设计模式时，和帧率菜单共用节拍，避免每帧提前量累积。
+    fn cadence_target(&self) -> Option<u32> {
+        let ceiling = self.mode.sending_fps(self.max_fps);
+        self.fixed_cap
+            .map(|cap| cap.min(ceiling))
+            .or_else(|| (ceiling < self.max_fps).then_some(ceiling))
+    }
+
     /// 当前帧率：本机策略、CPU、内容预算和观看窗口的上限共同约束。
     #[must_use]
     pub fn fps(&self) -> u32 {
         self.fit_fps
             .min(self.cpu_fps)
-            .min(self.fixed_cap.unwrap_or(self.max_fps))
+            .min(self.cadence_target().unwrap_or(self.max_fps))
     }
 
     /// 到时间编下一帧了吗（离上一帧至少一个帧间隔；留 10% 余量，免得定时器稍早几毫秒就错过一拍）。
@@ -145,7 +163,7 @@ impl FpsGovernor {
         let start = self.frame_start.take().unwrap_or(now);
         // 保留单帧提早唤醒的余量，但提前量不能累积。静止过后从实际开编时刻重算。
         self.ideal_start = self
-            .fixed_cap
+            .cadence_target()
             .filter(|cap| *cap <= self.fit_fps.min(self.cpu_fps))
             .map(|cap| {
                 let interval = 1_000_000_u64.div_ceil(u64::from(cap));
@@ -684,5 +702,52 @@ mod viewer_tests {
         let mut lower = FpsGovernor::new(60);
         lower.set_view_fps(ViewFps::Fps30);
         assert!((300..=301).contains(&starts(&mut lower)));
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    #[test]
+    fn viewer_picture_design_uses_a_single_30_fps_clock() {
+        let mut g = FpsGovernor::new(60);
+        let automatic = g.clone();
+        g.set_picture(&ContentPolicy::OFFICE.with_mode(UsageMode::Design));
+        let mut frames = 0;
+        for us in (0..10_000_000).step_by(100) {
+            let now = Time(us);
+            if g.due(now) {
+                g.on_frame(now, 100, false, 100, 1000, None);
+                frames += 1;
+            }
+        }
+        assert!((300..=301).contains(&frames), "{frames}");
+        g.set_picture(&ContentPolicy::OFFICE);
+        assert_eq!(g.fps(), automatic.fps());
+        assert_eq!(g.ideal_start, None);
+    }
+
+    #[test]
+    fn viewer_picture_switch_keeps_cpu_budget_and_explicit_fps() {
+        let base = ContentPolicy::FIXED_TARGET;
+        let mut g = FpsGovernor::with_policy(240, &base);
+        g.set_view_fps(crate::view_fps::ViewFps::Fps144);
+        let design = base.with_quality(Quality::Hd).with_mode(UsageMode::Design);
+        g.set_picture(&design);
+        assert_eq!(g.fps(), 30);
+        g.set_picture(&base);
+        assert_eq!(g.fps(), 144);
+        g.set_picture(&design);
+        for n in 0..3 {
+            g.on_frame(Time::from_millis(n * 40), 100, false, 1300, 1000, Some(22));
+        }
+        assert_eq!(g.fps(), 24);
+        g.set_picture(&base);
+        assert_eq!(g.fps(), 24);
+        g.cpu_fps = 10;
+        g.set_picture(&design);
+        g.set_picture(&base);
+        assert_eq!(g.fps(), 10);
     }
 }

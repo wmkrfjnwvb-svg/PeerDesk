@@ -696,6 +696,8 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     fn profile(&self) -> &Profile;
     /// 换一套网络画像。
     fn set_profile(&mut self, profile: Profile);
+    /// 更新预算边界，保留已收到的反馈。放宽上限本身不构成升速证据。
+    fn set_bounds(&mut self, min_bps: u64, max_bps: u64);
     /// 取走最近的码率变化说明（诊断日志用：真实会话里码率掉下来、升上去时要知道为什么）。
     fn take_notes(&mut self) -> Vec<String> {
         Vec::new()
@@ -1035,6 +1037,7 @@ mod tests {
         fn profile(&self) -> &Profile {
             &self.0
         }
+        fn set_bounds(&mut self, _min_bps: u64, _max_bps: u64) {}
         fn set_profile(&mut self, profile: Profile) {
             self.0 = profile;
         }

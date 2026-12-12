@@ -1864,3 +1864,52 @@ fn viewer_fps_reapplies_after_switch_and_clears_on_adaptive() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// 真实回环：先收到支持公告，再连续换档。改走直连后重发，并能恢复本机自动策略。
+#[test]
+fn viewer_picture_survives_a_route_switch_and_can_be_cancelled() {
+    use peerdesk_core::policy::{Quality, UsageMode};
+    let (server_dir, host_dir, ctrl_dir) = (
+        temp_dir("s-picture"),
+        temp_dir("h-picture"),
+        temp_dir("c-picture"),
+    );
+    let server = TestServer::start(&server_dir);
+    let (h, _, v, mut seen) = relay_session(&server, &host_dir, &ctrl_dir);
+    let reported = |seen: &mut Log<ViewEvent>, request: ViewPicture, cap: u32, rate: u16| {
+        wait_for(
+            || v.poll(),
+            seen,
+            |e| {
+                matches!(e, ViewEvent::Quality(q) if q.host.as_ref().is_some_and(|stats| {
+                    stats.view_picture.is_some_and(|status| {
+                        status.request == request && status.effective == request && status.max_bps == cap
+                    }) && stats.view_fps.is_some_and(|status| status.host_cap == rate)
+                        && stats.fps_cap <= rate
+                }))
+            },
+        );
+    };
+    reported(&mut seen, ViewPicture::default(), 30_000_000, 60);
+    let lower = ViewPicture {
+        quality: Quality::Smooth,
+        mode: UsageMode::Design,
+    };
+    v.set_view_picture(ViewPicture {
+        quality: Quality::Hd,
+        ..lower
+    });
+    v.set_view_picture(lower);
+    reported(&mut seen, lower, 4_000_000, 30);
+    v.switch_path(Route::Direct);
+    wait_for(|| v.poll(), &mut seen, connected_on(Route::Direct));
+    reported(&mut seen, lower, 4_000_000, 30);
+    v.set_view_picture(ViewPicture::default());
+    reported(&mut seen, ViewPicture::default(), 30_000_000, 60);
+    drop(v);
+    drop(h);
+    drop(server);
+    for dir in [server_dir, host_dir, ctrl_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -2,16 +2,24 @@
 
 use peerdesk_core::proto::Caps;
 use peerdesk_core::view_fps::ViewFps;
+use peerdesk_core::view_picture::ViewPicture;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 #[derive(Debug, Default)]
 pub(super) struct Requests {
     size: AtomicU32,
     rate: AtomicU16,
+    picture: AtomicU16,
 }
 
 impl Requests {
     pub(super) fn receive(&self, caps: Caps, record: (u16, u16)) {
+        if record.0 == 0 && record.1 & 0xff00 == 0xf200 {
+            if caps.supports_view_fps() && ViewPicture::from_code(record.1).is_some() {
+                self.picture.store(record.1, Ordering::Relaxed);
+            }
+            return;
+        }
         if ViewFps::reserved(record) {
             if caps.supports_view_fps() && ViewFps::from_code(record.1).is_some() {
                 self.rate.store(record.1, Ordering::Relaxed);
@@ -26,6 +34,10 @@ impl Requests {
     pub(super) fn size(&self) -> (u16, u16) {
         let [a, b, c, d] = self.size.load(Ordering::Relaxed).to_be_bytes();
         (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]))
+    }
+
+    pub(super) fn picture(&self) -> ViewPicture {
+        ViewPicture::from_code(self.picture.load(Ordering::Relaxed)).unwrap_or_default()
     }
 
     pub(super) fn rate(&self) -> ViewFps {
@@ -56,5 +68,31 @@ mod tests {
         requests.receive(Caps::ALL, (0, ViewFps::Adaptive.code()));
         assert_eq!(requests.rate(), ViewFps::Adaptive);
         assert_eq!(requests.size(), (1280, 720));
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+    use peerdesk_core::policy::{Quality, UsageMode};
+
+    #[test]
+    fn viewer_picture_is_independent_of_view_size_and_rate() {
+        let view = Requests::default();
+        let choice = ViewPicture {
+            quality: Quality::Hd,
+            mode: UsageMode::Design,
+        };
+        view.receive(Caps::ALL, (0, 0xf001));
+        view.receive(Caps::ALL, (0, 0xf102));
+        view.receive(Caps(Caps::ALL.0 & !Caps::VIEW_FPS.0), (0, choice.code()));
+        assert_eq!(view.picture(), ViewPicture::default());
+        view.receive(Caps::ALL, (0, choice.code()));
+        view.receive(Caps::ALL, (0, 0xf2ff));
+        assert_eq!(view.picture(), choice);
+        assert_eq!(view.rate(), ViewFps::Fps60);
+        assert_eq!(view.size(), (0, 0xf001));
+        view.receive(Caps::ALL, (0, 0xf200));
+        assert_eq!(view.picture(), ViewPicture::default());
     }
 }

@@ -25,6 +25,7 @@ use peerdesk_core::screen::Screen;
 use peerdesk_core::session::SessionConfig;
 use peerdesk_core::signal::format_code;
 use peerdesk_core::view_fps::ViewFps;
+use peerdesk_core::view_picture::ViewPicture;
 use peerdesk_net::clipsync::{ClipNote, ClipboardHandle};
 use peerdesk_net::controller::{self, LinkHook, ScreenSink};
 use peerdesk_net::host::{self, HostOptions, ScreenSource};
@@ -1041,6 +1042,7 @@ struct GuiSink {
     /// 显示画面的区域（像素，0×0 表示不限）：被控端按这个大小编码；重连后的新会话也看它。
     view: watch::Receiver<(u16, u16)>,
     view_fps: watch::Receiver<ViewFps>,
+    view_picture: watch::Receiver<ViewPicture>,
     /// 当前连接（对方支持文件管理时有），文件管理在上面开浏览流；重连后换成新连接。
     files: FilesLink,
 }
@@ -1058,6 +1060,10 @@ impl ScreenSink for GuiSink {
         let index = peerdesk_net::monitors::choose(list, selection.0)?;
         *selection = (list.get(usize::from(index)).copied(), list.to_vec());
         Ok(index)
+    }
+
+    fn view_picture(&mut self) -> Option<watch::Receiver<ViewPicture>> {
+        Some(self.view_picture.clone())
     }
 
     fn view_fps(&mut self) -> Option<watch::Receiver<ViewFps>> {
@@ -1211,6 +1217,7 @@ pub struct ViewHandle {
     sound: watch::Sender<bool>,
     view: watch::Sender<(u16, u16)>,
     view_fps: watch::Sender<ViewFps>,
+    view_picture: watch::Sender<ViewPicture>,
     files: FilesLink,
     meter: Arc<VisitMeter>,
     switch: Arc<PathSwitch>,
@@ -1265,6 +1272,18 @@ impl ViewHandle {
     /// 打开或关闭远程声音（默认关）。
     pub fn set_sound(&self, on: bool) {
         let _ = self.sound.send(on);
+    }
+
+    pub(super) fn view_picture(&self) -> ViewPicture {
+        *self.view_picture.borrow()
+    }
+
+    pub(super) fn set_view_picture(&self, request: ViewPicture) {
+        let _ = self.view_picture.send_if_modified(|current| {
+            let changed = *current != request;
+            *current = request;
+            changed
+        });
     }
 
     /// 希望本次观看采用的帧率上限，换路时由新连接重新协商。
@@ -1414,6 +1433,7 @@ pub(super) fn start_view_in_mode(
     let (sound, sound_rx) = watch::channel(false);
     let (view, view_rx) = watch::channel((0, 0));
     let (view_fps, fps_rx) = watch::channel(ViewFps::Adaptive);
+    let (view_picture, picture_rx) = watch::channel(ViewPicture::default());
     let files = FilesLink::default();
     let meter = Arc::new(VisitMeter::new());
     let switch = Arc::new(PathSwitch::new());
@@ -1439,6 +1459,7 @@ pub(super) fn start_view_in_mode(
         sound: sound_rx,
         view: view_rx,
         view_fps: fps_rx,
+        view_picture: picture_rx,
         files: Arc::clone(&files),
     };
     let task = view_main(
@@ -1463,6 +1484,7 @@ pub(super) fn start_view_in_mode(
         sound,
         view,
         view_fps,
+        view_picture,
         files,
         meter,
         switch,

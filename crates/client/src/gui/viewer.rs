@@ -3,6 +3,7 @@
 
 mod connecting;
 mod frame_rate;
+mod quality;
 
 use std::time::{Duration, Instant};
 
@@ -116,6 +117,7 @@ pub struct Viewer {
     original: bool,
     /// 传输上限跟随观看窗口，重连不重置。
     resolution: super::viewsize::Resolution,
+    quality_tab: bool,
     /// 界面这边显示远程画面的耗时（每 5 秒一行日志）。
     display: DisplayLog,
     /// 连谁、密码：工具条上打开终端、文件时另连一条不要画面的连接用。
@@ -338,6 +340,7 @@ impl Viewer {
             fullscreen: false,
             original: false,
             resolution: super::viewsize::Resolution::default(),
+            quality_tab: false,
             display: DisplayLog::new(Instant::now()),
             origin: None,
             power: super::power::PowerFlow::new(),
@@ -398,6 +401,7 @@ impl Viewer {
         };
         let sound = self.handle.sound();
         let rate = self.handle.view_fps();
+        let picture = self.handle.view_picture();
         let _ = self
             .handle
             .send(peerdesk_core::input::InputEvent::ReleaseAll);
@@ -405,6 +409,7 @@ impl Viewer {
         self.handle = again(monitor);
         self.handle.set_sound(sound);
         self.handle.set_view_fps(rate);
+        self.handle.set_view_picture(picture);
         self.phase = ViewPhase::Connecting;
         self.connection = 0;
         self.clear_picture();
@@ -1341,12 +1346,23 @@ impl Viewer {
                         local_display_menu |= menu
                             .show(|ui| {
                                 ui.set_width(245.0);
+                                let _ = super::theme::segmented(
+                                    ui,
+                                    &p,
+                                    &mut self.quality_tab,
+                                    &[(false, s.display_tab), (true, s.quality_tab)],
+                                );
                                 egui::ScrollArea::vertical()
-                                    .max_height((screen.height() - 84.0).max(100.0))
+                                    .id_salt(("display-options", self.quality_tab))
+                                    .max_height((screen.height() - 126.0).max(80.0))
                                     .show(ui, |ui| {
-                                        frame_rate::show(ui, self, s);
-                                        ui.separator();
-                                        self.resolution_menu(ui, s);
+                                        if self.quality_tab {
+                                            quality::show(ui, self, s);
+                                        } else {
+                                            frame_rate::show(ui, self, s);
+                                            ui.separator();
+                                            self.resolution_menu(ui, s);
+                                        }
                                     });
                             })
                             .is_some();
