@@ -16,6 +16,7 @@ pub(super) struct FirstFlight {
     pub pace: u64,
     ceiling: u64,
     since: Time,
+    newest_ack: Option<Time>,
     samples: Vec<(Time, Time, u32)>,
 }
 
@@ -27,11 +28,28 @@ impl FirstFlight {
             pace: (start.saturating_mul(3) / 2).min(ceiling).max(1),
             ceiling,
             since: Time::ZERO,
+            newest_ack: None,
             samples: Vec::new(),
         }
     }
 
+    // 接收端请求所有尚未收到的分片，可能包括仍在路上的尾部。等更晚发的原包
+    // 确实到了再补洞。尾包没有更晚的证据，最多多等一个往返。
+    pub fn resend_delay(&self, sent: Time, rtt: u64) -> u64 {
+        if self.newest_ack.is_some_and(|at| at > sent) {
+            0
+        } else {
+            rtt
+        }
+    }
+
     pub fn report(&mut self, now: Time, results: &[PacketResult]) {
+        let ack = results
+            .iter()
+            .filter(|r| r.sent.frame == Some(1) && r.recv_time.is_some())
+            .map(|r| r.sent.send_time)
+            .max();
+        self.newest_ack = self.newest_ack.max(ack);
         if self.pace >= self.ceiling {
             return;
         }
@@ -56,7 +74,9 @@ impl FirstFlight {
             self.pace = self.pace.min(bps).max(1);
             self.ceiling = self.pace;
         } else {
-            self.pace = self.ceiling.min(self.pace.max(bps.saturating_mul(3)));
+            self.pace = self
+                .ceiling
+                .min(self.pace.max(bps.min(self.pace).saturating_mul(3)));
         }
         self.samples.clear();
         self.since = now;
@@ -78,7 +98,13 @@ impl FirstFlight {
         if sent < 30_000 || received < 4_000 {
             return None;
         }
-        let bytes = self.samples.iter().map(|s| u64::from(s.2)).sum::<u64>() - u64::from(first.2);
+        // 一次发出一批时，起点整批的序列化时间都没计入发送跨度。
+        let bytes = self
+            .samples
+            .iter()
+            .filter(|s| s.0 > first.0)
+            .map(|s| u64::from(s.2))
+            .sum::<u64>();
         Some((
             sent,
             received,
@@ -123,6 +149,20 @@ mod tests {
         let raised = f.pace;
         f.report(Time(220_000), &delivered);
         assert_eq!(f.pace, raised);
+    }
+
+    #[test]
+    fn a_burst_does_not_inflate_the_send_span_or_prove_tail_loss() {
+        let mut f = FirstFlight::new(240_000, 700_000, 30_000_000);
+        let mut sample = report(10_000);
+        for p in &mut sample {
+            p.sent.send_time = Time(p.sent.send_time.micros().saturating_sub(30_000));
+            p.recv_time = Some(p.sent.send_time.plus(800_000));
+        }
+        f.report(Time(200_000), &sample);
+        assert_eq!(f.pace, 3 * 960_000);
+        assert_eq!(f.resend_delay(Time(30_000), 180_000), 0);
+        assert_eq!(f.resend_delay(Time(40_000), 180_000), 180_000);
     }
 
     #[test]
