@@ -430,6 +430,15 @@ where
             .map_err(|_| NetError::Timeout("等待握手消息"))??;
         // 第一条 Hello：先看这次要什么、本机做不做得了，再回应
         if let (Control::Hello { purpose, .. }, Some(open)) = (&msg, open.take()) {
+            if *purpose == Purpose::SINGLE_FILE
+                && (!cfg!(target_os = "linux")
+                    || (!needs_password && !opts.trusted.contains(link.peer_fingerprint())))
+            {
+                link.close("single file unavailable");
+                return Ok(Admission::Refused(
+                    "单文件需要支持的系统和已认证的设备".into(),
+                ));
+            }
             match open(*purpose).await {
                 Ok(ready) => opened = Some(ready),
                 Err(why) => {
@@ -1299,6 +1308,9 @@ impl Accepted {
         let mut receiver = InputReceiver::new();
         let (mut input_denied, mut bad_datagrams) = (0u64, 0u64);
         let mut file_tasks: Vec<JoinHandle<Result<Vec<FileResult>, NetError>>> = Vec::new();
+        // 只接受一条专用流。与会话一起取消，不能在本机断开后留后台任务。
+        let single = crate::single::serve(&link, tools.files, tools.caps);
+        tokio::pin!(single);
         let end = loop {
             tokio::select! {
                 biased;
@@ -1321,7 +1333,10 @@ impl Accepted {
                     Err(NetError::Closed(why)) => break why,
                     Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
                 },
-                stream = link.accept_stream() => match stream {
+                result = &mut single, if purpose == Purpose::SINGLE_FILE => {
+                    break if result.is_ok() { "单文件传输结束" } else { "单文件传输未完成" }.to_owned();
+                }
+                stream = link.accept_stream(), if purpose != Purpose::SINGLE_FILE => match stream {
                     Ok((send, mut recv)) => {
                         let tools = Arc::clone(&tools);
                         file_tasks.push(tokio::spawn(async move {

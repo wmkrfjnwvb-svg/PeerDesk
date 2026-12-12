@@ -489,10 +489,11 @@ SOFTWARE.
 [Implib.so](https://github.com/yugr/Implib.so)（MIT）。桩的汇编和加载代码是本仓库自己写的，没有使用它的代码，所以不需要附带它的许可证文本；
 在这里写明出处。
 
-## 本地 MCP 的消息和图片编码
+## 本地工具的消息、图片编码和文件访问
 
 | 依赖 | 用途 | 使用的许可证 |
 |---|---|---|
+| [rustix](https://github.com/bytecodealliance/rustix) 1.1 | Linux 单文件安全打开和原子发布 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT，采用 Apache-2.0 |
 | [serde_json](https://github.com/serde-rs/json) 1.0 | JSON-RPC 消息解析与生成 | MIT OR Apache-2.0，采用 Apache-2.0 |
 | [base64](https://github.com/marshallpierce/rust-base64) 0.22 | 编码 PNG 图片内容 | MIT OR Apache-2.0，采用 Apache-2.0 |
 | [zmij](https://github.com/dtolnay/zmij) 1.0 | serde_json 的数字转换依赖 | MIT，原文如下 |

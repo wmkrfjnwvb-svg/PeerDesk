@@ -164,6 +164,9 @@ async fn start(purpose: Purpose, mut opts: impl FnMut(&mut HostOptions)) -> Quie
     let dst = temp_dir(&format!("recv-{}", purpose.0));
     let mut host_opts = HostOptions::new(config(&rig.host_id), 30, dst);
     host_opts.permissions.terminal = true;
+    if purpose == Purpose::SINGLE_FILE {
+        host_opts.trusted.push(rig.ctrl_id.fingerprint());
+    }
     opts(&mut host_opts);
     let source = Counting::default();
     let input = Recorder::default();
@@ -679,4 +682,81 @@ async fn the_host_reports_what_the_peer_asked_for() {
         assert!(ctrl.honored, "{purpose:?}");
         assert_eq!(host.frames_sent, 0);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn single_file_uses_password_and_files_permission_for_both_directions() {
+    use peerdesk_net::single::{Direction, Transfer};
+    let dir = std::env::current_dir()
+        .unwrap()
+        .canonicalize()
+        .unwrap()
+        .join(format!(".test-strict-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    std::fs::write(path("source"), b"data").unwrap();
+    for (direction, allowed, password, limit, success) in [
+        (Direction::Upload, false, "authorized", 4, false),
+        (Direction::Download, false, "authorized", 4, false),
+        (Direction::Download, true, "incorrect", 4, false),
+        (Direction::Upload, true, "authorized", 3, false),
+        (Direction::Download, true, "authorized", 3, false),
+        (Direction::Upload, true, "authorized", 4, true),
+        (Direction::Download, true, "authorized", 4, true),
+    ] {
+        let rig = rig().await;
+        let mut host_cfg = config(&rig.host_id);
+        host_cfg.auth = Auth::Password("authorized".into());
+        let mut opts = HostOptions::new(host_cfg, 30, dir.clone());
+        opts.permissions.files = allowed;
+        let host = tokio::spawn(host::serve(
+            rig.host_link,
+            opts,
+            Box::new(Counting::default()),
+            Box::new(Recorder::default()),
+        ));
+        let mut ctrl = config(&rig.ctrl_id);
+        ctrl.auth = Auth::Password(password.into());
+        let job = Transfer::new(direction, path("source"), path("target"), limit).unwrap();
+        let answer = job
+            .run(rig.ctrl_link, rig.host_id.fingerprint(), ctrl)
+            .await;
+        assert_eq!(answer.is_ok(), success, "{answer:?}");
+        if success {
+            assert_eq!(answer.unwrap(), 4);
+            assert_eq!(std::fs::read(path("target")).unwrap(), b"data");
+            std::fs::remove_file(path("target")).unwrap();
+        } else {
+            assert!(!dir.join("target").exists());
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), host)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn single_file_and_regular_browse_are_not_interchangeable() {
+    use peerdesk_net::stream::write_kind;
+    let strict = start(Purpose::SINGLE_FILE, |_| {}).await;
+    assert!(
+        browse::request(&strict.link, &peerdesk_core::browse::Request::Places)
+            .await
+            .is_err()
+    );
+    let (_, report) = strict.finish().await;
+    assert_eq!(report.frames_sent, 0);
+    let regular = start(Purpose::FILES, |_| {}).await;
+    let (mut send, mut recv) = regular.link.open_stream().await.unwrap();
+    write_kind(&mut send, StreamKind::Browse).await.unwrap();
+    send.write_all(&[0xf1, 2, 0, 0, 0, 1, 0, 2, b'/', b'x'])
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    assert!(recv.read_exact(&mut [0]).await.is_err());
+    regular.finish().await;
 }

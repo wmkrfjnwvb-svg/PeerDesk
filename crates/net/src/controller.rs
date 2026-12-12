@@ -369,7 +369,7 @@ fn spawn_decoder(
 }
 
 /// 控制端的握手：开控制流、发 Hello、（密码交换）、等 Accept 或 Reject。
-async fn handshake(
+pub(crate) async fn handshake(
     link: &Arc<Link>,
     session: &mut Session,
     tracer: &mut Tracer,
@@ -1155,6 +1155,11 @@ pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, Ne
     let (mut ctrl_send, ctrl_recv, suite, caps) =
         handshake(&link, &mut session, &mut tracer).await?;
     let mut ctrl_rx = control_reader(ctrl_recv);
+    if opts.purpose == Purpose::SINGLE_FILE
+        && (session.peer_purpose() != opts.purpose || !caps.has(Caps::FILE_BROWSE))
+    {
+        return Err(NetError::Protocol("对端未协商单文件用途"));
+    }
     link.set_peer_caps(caps);
     if let Some(hook) = &opts.on_established {
         (hook.0)(caps, session.peer_name());

@@ -539,12 +539,17 @@ impl Purpose {
     pub const TERMINAL: Purpose = Purpose(1 << 1);
     /// 文件管理和文件传输。
     pub const FILES: Purpose = Purpose(1 << 2);
-    /// 认识的位。
+    /// 只开一条受限单文件流。必须完整回显 0x0c；老版本只认 FILES，控制端在发送路径前拒绝降级。
+    pub const SINGLE_FILE: Purpose = Purpose(Self::FILES.0 | (1 << 3));
+    /// 常规会话认识的位。单文件用途不能和其他位组合。
     const KNOWN: u8 = 0b111;
 
     /// 按线上的字节读：不认识的位丢掉，一个认识的位都没有时是默认用途。
     #[must_use]
     pub const fn from_bits(bits: u8) -> Self {
+        if bits == Self::SINGLE_FILE.0 {
+            return Self::SINGLE_FILE;
+        }
         let known = bits & Self::KNOWN;
         if known == 0 {
             Self::PICTURE
@@ -569,6 +574,9 @@ impl Purpose {
     /// 其他的要包含对应的位。
     #[must_use]
     pub const fn covers(self, need: Purpose) -> bool {
+        if self.0 == Self::SINGLE_FILE.0 || need.0 == Self::SINGLE_FILE.0 {
+            return self.0 == need.0;
+        }
         self.picture() || self.has(need)
     }
 
