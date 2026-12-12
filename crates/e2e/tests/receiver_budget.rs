@@ -95,3 +95,40 @@ fn high_fps_keeps_submitted_ids_for_a_long_rtt() -> Result<(), peerdesk_core::Er
     assert!(reports.accepted > 50);
     Ok(())
 }
+
+#[test]
+fn each_response_wait_is_the_sum_of_its_actual_stages() -> Result<(), peerdesk_core::Error> {
+    use peerdesk_e2e::encode_time::EncodeTime;
+    for encoding in [
+        EncodeTime::Zero,
+        EncodeTime::Openh264Office { median_us: 7_000 },
+    ] {
+        let mut s = scrolling(20_000, 2_000);
+        s.encode_time = encoding;
+        let (out, _) = run_with_reports(&s)?;
+        let mut waits = Vec::new();
+        let mut shown = 0;
+        for r in &out.decode.records {
+            assert_eq!(r.display.is_some(), r.shown);
+            let Some(d) = r.display else { continue };
+            assert!(r.completed && d.captured <= r.enqueued && r.ready <= d.at);
+            assert!(r.enqueued.since(d.captured) >= 2_000);
+            shown += 1;
+            if let Some(changed) = d.change {
+                assert!(changed <= d.captured);
+                let stages = d.captured.since(changed)
+                    + r.enqueued.since(d.captured)
+                    + r.started.since(r.enqueued)
+                    + r.charged_us
+                    + d.at.since(r.ready);
+                assert_eq!(stages, d.at.since(changed));
+                waits.push(stages);
+            }
+        }
+        assert_eq!(shown, out.phases[0].frames_shown);
+        assert!(waits.len() >= 2 && waits.len() < shown as usize);
+        assert_eq!(out.first_picture_ms, Some(waits[0] as f64 / 1000.0));
+        assert_eq!(&waits[1..], &out.waits_us);
+    }
+    Ok(())
+}
