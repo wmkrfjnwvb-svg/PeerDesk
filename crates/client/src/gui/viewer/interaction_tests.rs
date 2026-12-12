@@ -10,12 +10,15 @@ use eframe::egui::{
     Vec2,
 };
 use peerdesk_core::{
+    frame::Picture,
     policy::{Quality, UsageMode},
+    screen::Screen,
     stats::{HostStats, ViewFpsStatus, ViewPictureStatus},
     view_fps::ViewFps,
     view_picture::ViewPicture,
 };
 use peerdesk_net::{controller::LinkQuality, rendezvous::Path};
+use std::sync::Arc;
 
 struct Window {
     ctx: Context,
@@ -185,7 +188,11 @@ fn viewer_offline_picks_only_supported_settings_and_shows_pending_requests() {
     w.click(true, ZH.display_tab);
     assert!(!w.viewer.quality_tab);
     // 本机最近一秒收到的帧数与主机上限、当前调节上限是三个不同的值。
-    w.viewer.fps.record(w.viewer.started.elapsed(), 17);
+    for color in 0..17 {
+        let frame = Screen::new(2, 2, color);
+        w.viewer.handle.frames().put(Picture::Rgb(Arc::new(frame)));
+    }
+    w.live_frame(vec![]);
     let (display, _) = w.draw(true, Vec::new());
     assert!(locate(&display, "接收 17 fps").is_positive());
     let caps = ZH

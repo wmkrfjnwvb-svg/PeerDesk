@@ -1,7 +1,7 @@
 //! 观看窗口的统计：帧率和显示用的格式。
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 帧率统计的窗口。
 const WINDOW: Duration = Duration::from_secs(1);
@@ -10,9 +10,20 @@ const WINDOW: Duration = Duration::from_secs(1);
 #[derive(Debug, Default)]
 pub struct FpsMeter {
     frames: VecDeque<Duration>,
+    origin: Option<Instant>,
 }
 
 impl FpsMeter {
+    /// 逐帧记在事件发生的时刻，不把积压样本挪到查询时刻。
+    pub(super) fn mark(&mut self, at: Instant) {
+        let origin = *self.origin.get_or_insert(at);
+        self.record(at.saturating_duration_since(origin), 1);
+    }
+
+    pub(super) fn sample(&mut self, now: Instant) -> usize {
+        self.fps(now.saturating_duration_since(self.origin.unwrap_or(now)))
+    }
+
     /// 记录 `n` 帧在 `now` 到达。
     pub fn record(&mut self, now: Duration, n: u64) {
         for _ in 0..n.min(1000) {
@@ -96,6 +107,17 @@ mod tests {
         assert_eq!(m.fps(ms(5000)), 0);
         m.record(ms(6000), u64::MAX);
         assert_eq!(m.fps(ms(6000)), 1000);
+    }
+
+    #[test]
+    fn pause_does_not_move_old_arrivals_into_the_last_second() {
+        let start = Instant::now();
+        let mut arrivals = FpsMeter::default();
+        for n in 1..=120 {
+            arrivals.mark(start + Duration::from_millis(n * 1000 / 60));
+        }
+        assert_eq!(arrivals.sample(start + Duration::from_secs(2)), 60);
+        assert_eq!(arrivals.sample(start + Duration::from_secs(3)), 0);
     }
 
     #[test]

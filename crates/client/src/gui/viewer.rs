@@ -34,7 +34,6 @@ use super::i18n::Strings;
 use super::input::InputState;
 use super::session::ViewHandle;
 use super::state::{detail_rows, net_texts, route_name, NetLevel, NetMeter, ViewPhase};
-use super::stats::FpsMeter;
 use peerdesk_net::diag::Stat;
 
 /// 一次 [`Viewer::show`] 的结果。
@@ -87,8 +86,7 @@ pub struct Viewer {
     size: [u16; 2],
     input: InputState,
     overlay: bool,
-    fps: FpsMeter,
-    frames_seen: u64,
+    received: usize,
     started: Instant,
     /// 通知弹框里展开了升级说明。
     show_upgrade: bool,
@@ -326,8 +324,7 @@ impl Viewer {
             input: InputState::new(),
             // 截图用：PEERDESK_GUI_DETAILS=1 一打开就显示详情面板
             overlay: std::env::var_os("PEERDESK_GUI_DETAILS").is_some(),
-            fps: FpsMeter::default(),
-            frames_seen: 0,
+            received: 0,
             started: Instant::now(),
             show_upgrade: false,
             clip_toast: None,
@@ -420,8 +417,6 @@ impl Viewer {
         self.connection = 0;
         self.clear_picture();
         self.sizer = super::viewsize::ViewSizer::default();
-        self.fps = FpsMeter::default();
-        self.frames_seen = 0;
         self.quality = None;
         self.net = NetMeter::default();
         self.mover = Mover::default();
@@ -434,6 +429,7 @@ impl Viewer {
         drop(self.handle.frames().take_for(self.connection));
         self.established = false;
         self.input = InputState::new();
+        self.received = 0;
         self.texture = None;
         self.yuv = super::yuv::YuvView::default();
         self.showing_yuv = false;
@@ -842,11 +838,12 @@ impl Viewer {
 
     fn ui(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
         let mut outcome = self.pump(s);
-        let latest = if self.established {
-            self.handle.frames().take_for(self.connection)
+        let (latest, received) = if self.established {
+            self.handle.frames().take_and_fps(self.connection)
         } else {
-            None
+            (None, 0)
         };
+        self.received = received;
         let new_frame = latest.is_some();
         // 只有新画面或显卡初始化失败留下的画面需要上传；后者不等下一帧。
         if let Some(picture) = self.yuv.next_picture(latest) {
@@ -889,12 +886,6 @@ impl Viewer {
         if let Some(line) = self.display.take_line(Instant::now(), &self.yuv) {
             log::info!("{line}");
         }
-        let now = self.started.elapsed();
-        let frames = self.handle.frames().frames();
-        self.fps
-            .record(now, frames.saturating_sub(self.frames_seen));
-        self.frames_seen = frames;
-
         let p = Palette::of(ctx);
         let mut picture = None;
         if matches!(self.demo, Some(RelayDemo::Ask | RelayDemo::AskOwn)) {
@@ -1608,7 +1599,7 @@ impl Viewer {
                 "" => route.to_owned(),
                 detail => format!("{route} · {detail}"),
             };
-            let fps = u32::try_from(self.fps.fps(now)).unwrap_or(u32::MAX);
+            let fps = u32::try_from(self.received).unwrap_or(u32::MAX);
             let rows = detail_rows(self.quality.as_ref(), &self.net, &path, fps, s);
             let p = Palette::of(ctx);
             let mut open = true;
