@@ -73,6 +73,27 @@ class File(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.guest["stable_frame"](source)
 
+
+    def test_capture_rejects_replaced_descriptor_before_reading(self):
+        import io
+        from types import SimpleNamespace
+        output = io.BytesIO()
+        scope = {"require": self.assertTrue, "sys": SimpleNamespace(stdout=SimpleNamespace(buffer=output))}
+        marker = SimpleNamespace(st_mode=0o100600, st_size=0, st_uid=os.getuid())
+        with self.guest["pin"](self.path) as source, patch("resource.setrlimit"), patch("signal.alarm"), \
+                patch("os.lstat", return_value=marker), patch("os.getpid", return_value=3), \
+                patch("os.readlink", return_value="/tmp/guest/other (deleted)") as target, \
+                patch("os.environ", {}), patch("builtins.open", return_value=source) as opened:
+            with self.assertRaises(AssertionError):
+                exec(preview.CAPTURE, scope)
+            self.assertFalse(output.getvalue())
+            opened.assert_not_called()
+            target.return_value = "/tmp/guest/Xvfb_screen0 (deleted)"
+            exec(preview.CAPTURE, scope)
+            opened.assert_called_once_with("/proc/1/fd/42", "rb")
+            self.assertEqual(output.getvalue(), frame())
+
+
 class Bounded(unittest.TestCase):
     def test_binary_output_and_hard_limits(self):
         import subprocess
@@ -87,6 +108,8 @@ class Bounded(unittest.TestCase):
             read("exit(2)")
         with self.assertRaises(subprocess.TimeoutExpired):
             read("import time; time.sleep(2)", timeout=0.1)
+        with patch("os.killpg", side_effect=ProcessLookupError), self.assertRaises(subprocess.TimeoutExpired):
+            read("import time; time.sleep(0.05)", timeout=0.01)
 
     def test_no_external_or_unverified_display(self):
         for display in ["", "localhost:1", "tcp/other:0", ":42.1", ":333333", ":2\n"]:
@@ -136,6 +159,7 @@ class Bounded(unittest.TestCase):
                 self.assertIn("-I", params.args[0])
                 self.assertTrue(params.kwargs["check"])
                 self.assertEqual(params.kwargs["env"]["XAUTHORITY"], str(auth))
+                self.assertEqual(params.kwargs["env"]["DISPLAY"], ":41")
                 self.assertNotIn("TCL_LIBRARY", params.kwargs["env"])
                 self.assertEqual(params.kwargs["input"], b"rgb")
                 with self.assertRaises(ValueError):
