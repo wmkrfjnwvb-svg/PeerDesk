@@ -705,6 +705,11 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     fn name(&self) -> &'static str;
     /// 当前码率（比特每秒）。
     fn rate_bps(&self) -> u64;
+    /// 仅供发送端计算在途上限，编码预算与节奏仍使用即时估计。
+    #[cfg(feature = "one-batch")]
+    fn admission_bps(&self, _now: Time, _extra_us: u64) -> u64 {
+        self.rate_bps()
+    }
     /// 最近一帧被实际采纳的原始样本，不消费诊断记录。
     fn frame_rate_sample(&self) -> Option<FrameRateSample> {
         None

@@ -1322,8 +1322,13 @@ impl MediaSender {
     #[must_use]
     pub fn in_flight_full(&self, now: Time) -> bool {
         let window_us = self.rtt_us.saturating_add(IN_FLIGHT_EXTRA_US);
-        let by_rate = self.rate.rate_bps().saturating_mul(window_us) / 8_000_000;
-        let floor = u64::try_from(self.frame_budget())
+        #[cfg(feature = "one-batch")]
+        let rate = self.rate.admission_bps(now, IN_FLIGHT_EXTRA_US);
+        #[cfg(not(feature = "one-batch"))]
+        let rate = self.rate.rate_bps();
+        // 速率窗口和两帧下限使用同一准入速率，避免一边放宽另一边仍受限。
+        let by_rate = rate.saturating_mul(window_us) / 8_000_000;
+        let floor = u64::try_from(self.budget_at_rate(self.frame_interval_us, rate))
             .unwrap_or(u64::MAX)
             .saturating_mul(2);
         let recent_us = self.rtt_us.saturating_add(IN_FLIGHT_RECENT_US);
@@ -2132,12 +2137,17 @@ impl MediaSender {
         self.rate.profile().fec_permille.max(adaptive)
     }
 
+    #[cfg(test)]
     fn frame_budget(&self) -> usize {
         self.budget_for(self.frame_interval_us)
     }
 
     /// 帧间隔按 `interval_us`（微秒，见 [`Self::frame_interval`]）摊码率的每帧预算。
     fn budget_for(&self, interval_us: u64) -> usize {
+        self.budget_at_rate(interval_us, self.rate.rate_bps())
+    }
+
+    fn budget_at_rate(&self, interval_us: u64, rate: u64) -> usize {
         // 按丢包额外加的纠错分片也占带宽：编码预算按比例让出来
         // （画像本身带的纠错已经算在它的预算折扣 safety_permille 里，不重复扣）
         let fec = u64::from(
@@ -2146,9 +2156,9 @@ impl MediaSender {
         );
         // 帧按帧率上限来时和原来一样按上限摊（逐字节相同）；来得稀时按实际间隔摊
         let per_frame = if interval_us <= self.cap_interval_us() {
-            self.rate.rate_bps() / 8 / u64::from(self.governor.fps().max(1))
+            rate / 8 / u64::from(self.governor.fps().max(1))
         } else {
-            self.rate.rate_bps().saturating_mul(interval_us) / 8_000_000
+            rate.saturating_mul(interval_us) / 8_000_000
         };
         let per_frame = per_frame.saturating_mul(1000) / (1000 + fec);
         let budget =

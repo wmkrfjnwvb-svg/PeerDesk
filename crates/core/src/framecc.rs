@@ -169,6 +169,15 @@ impl Span {
 /// 同速率、同已达发送时刻时，按原始事实身份升序打破平局。
 type ServiceIdentityOrder = std::cmp::Reverse<(u8, u32, Time, Time, Time, u64)>;
 
+/// 最新帧的原片在一批内发完，发送速率来自计划值。只保留本次提速前的在途依据。
+#[cfg(feature = "one-batch")]
+#[derive(Debug, Clone, Copy)]
+struct BatchRaise {
+    frame: u32,
+    previous_bps: u64,
+    after_rtt: Time,
+}
+
 /// 按帧的码率控制。
 #[derive(Debug, Clone)]
 pub struct FrameCc {
@@ -185,6 +194,8 @@ pub struct FrameCc {
     /// 上次取走之后测完的帧里最大的下界（bps，见 [`RateEstimator::take_frame_bound`]）。
     frame_bound: Option<u64>,
     last_accepted: Option<FrameRateSample>,
+    #[cfg(feature = "one-batch")]
+    batch_raise: Option<BatchRaise>,
     last_limited: Option<u32>,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
@@ -215,6 +226,8 @@ impl FrameCc {
             probe_results: Vec::new(),
             frame_bound: None,
             last_accepted: None,
+            #[cfg(feature = "one-batch")]
+            batch_raise: None,
             last_limited: None,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
@@ -267,6 +280,10 @@ impl FrameCc {
     pub fn on_sample(&mut self, sample: Sample) {
         let before = self.capacity_bps();
         self.capacity.on_sample(sample);
+        #[cfg(feature = "one-batch")]
+        if matches!(sample, Sample::Probed(_) | Sample::Capacity(..)) {
+            self.batch_raise = None;
+        }
         if self.capacity_bps() != before {
             self.notes.push(format!(
                 "容量 {} → {} kbps：{}",
@@ -528,6 +545,28 @@ impl FrameCc {
         }
     }
 
+    #[cfg(feature = "one-batch")]
+    fn on_frame_bound_sample(&mut self, frame: u32, previous_bps: u64, rtt_us: u64) {
+        let Some(sample) = self.last_accepted.filter(|s| s.frame == frame) else {
+            return;
+        };
+        // 更老的补报不能撤销较新帧的限制。后一帧若也仅给出单批下界，只暂缓它自己的涨幅。
+        if self
+            .batch_raise
+            .is_some_and(|hold| frame.wrapping_sub(hold.frame) >= 1 << 31)
+        {
+            return;
+        }
+        self.batch_raise = (self.newest_frame == Some(frame)
+            && !sample.measured_send
+            && self.rate_bps() > previous_bps)
+            .then_some(BatchRaise {
+                frame,
+                previous_bps,
+                after_rtt: sample.accepted_at.plus(rtt_us),
+            });
+    }
+
     fn next_pace(&mut self) {
         // xorshift：只要在范围里分散开，不需要好的随机数
         self.rng ^= self.rng << 13;
@@ -545,6 +584,14 @@ impl RateEstimator for FrameCc {
 
     fn rate_bps(&self) -> u64 {
         (self.capacity_bps().saturating_mul(UTIL_PERMILLE) / 1000).max(self.capacity.min_bps())
+    }
+
+    #[cfg(feature = "one-batch")]
+    fn admission_bps(&self, now: Time, extra_us: u64) -> u64 {
+        let current = self.rate_bps();
+        self.batch_raise
+            .filter(|hold| now < hold.after_rtt.plus(extra_us))
+            .map_or(current, |hold| current.min(hold.previous_bps))
     }
 
     fn frame_rate_sample(&self) -> Option<FrameRateSample> {
@@ -574,6 +621,10 @@ impl RateEstimator for FrameCc {
 
     fn set_bounds(&mut self, min_bps: u64, max_bps: u64) {
         self.capacity.set_bounds(min_bps, max_bps);
+        #[cfg(feature = "one-batch")]
+        {
+            self.batch_raise = None;
+        }
     }
 
     fn set_profile(&mut self, profile: Profile) {
@@ -691,8 +742,14 @@ impl RateEstimator for FrameCc {
             let before = (self.capacity_bps(), self.jitter_us);
             let result = self.classify(&span);
             if let Ok(sample) = result {
+                #[cfg(feature = "one-batch")]
+                let previous_bps = self.rate_bps();
                 self.remember_sample(now, frame, &span, sample);
                 self.on_sample(sample);
+                #[cfg(feature = "one-batch")]
+                if matches!(sample, Sample::AtLeast(_)) {
+                    self.on_frame_bound_sample(frame, previous_bps, _rtt_us);
+                }
             }
             let outcome = Self::outcome_of(result, &span, false);
             self.note_measure(now, false, frame, &span, outcome, before);
