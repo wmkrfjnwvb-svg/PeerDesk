@@ -188,6 +188,22 @@ fn parse_sps(nal: &[u8]) -> Option<Sps> {
     })
 }
 
+/// 实验编码器每次重建后都要从实际 SPS 和 PPS 确认档次和熵编码模式。
+pub(crate) fn is_main_cabac(data: &[u8]) -> bool {
+    use crate::annexb::{nal_type, nal_units, NAL_PPS, NAL_SPS};
+    let units = nal_units(data);
+    let main = units
+        .iter()
+        .find(|u| nal_type(u) == NAL_SPS)
+        .and_then(|u| u.get(1))
+        == Some(&77);
+    main && units
+        .iter()
+        .find(|u| nal_type(u) == NAL_PPS)
+        .and_then(|u| parse_pps(u))
+        .is_some_and(|pps| pps.cabac)
+}
+
 fn parse_pps(nal: &[u8]) -> Option<Pps> {
     let data = payload(nal);
     let mut r = Bits {

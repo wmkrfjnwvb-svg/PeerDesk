@@ -51,15 +51,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut world = World::load(&dir.join(format!("{id}.world")))?;
         row(&world, "baseline", world.run()?)?;
         world.scenario.trace = true;
-        for (arm, qp, early_feedback) in [
-            ("native24", 24, false),
-            ("prefix24", 24, true),
-            ("prefix15", 15, true),
+        for (arm, qp, early_feedback, main_cabac) in [
+            ("native24", 24, false, false),
+            ("prefix24", 24, true, false),
+            ("prefix15", 15, true, false),
+            ("prefix25", 25, true, false),
+            ("cabac24", 24, true, true),
+            ("cabac25", 25, true, true),
+            ("cabac15", 15, true, true),
         ] {
             row(
                 &world,
                 arm,
-                run_startup(&world.scenario, Startup { qp, early_feedback })?,
+                run_startup(
+                    &world.scenario,
+                    Startup {
+                        qp,
+                        early_feedback,
+                        main_cabac,
+                    },
+                )?,
             )?;
         }
     }

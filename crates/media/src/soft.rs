@@ -30,6 +30,7 @@ pub use crate::qp::DEFAULT_LAYER_QP;
 
 /// openh264 软件编码后端。
 pub struct OpenH264Backend {
+    main_cabac: bool,
     info: BackendInfo,
     /// 打开着的编码器和它的尺寸。
     enc: Option<(u16, u16, Encoder)>,
@@ -64,6 +65,7 @@ impl OpenH264Backend {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            main_cabac: false,
             info: BackendInfo {
                 name: "OpenH264".to_owned(),
                 kind: BackendKind::Software,
@@ -92,12 +94,20 @@ impl OpenH264Backend {
         }
     }
 
+    /// Main 档 CABAC 的独立测量入口。调用方需先确认解码能力，默认编码路径保持 Baseline。
+    #[must_use]
+    pub fn experimental_main_cabac() -> Self {
+        let mut backend = Self::new();
+        backend.main_cabac = true;
+        backend
+    }
+
     fn apply_layer_qp(&self, enc: &mut Encoder, qp: u8) -> bool {
         #[cfg(test)]
         if let Some(setter) = self.qp_setter {
             return setter(enc, qp);
         }
-        set_layer_qp(enc, qp)
+        set_layer_qp(enc, qp, self.main_cabac)
     }
 
     /// 打开编码器：关掉 openh264 自己的码控，每帧的 QP 由调用方定。
@@ -187,7 +197,7 @@ impl EncoderBackend for OpenH264Backend {
             enc.force_intra_frame();
         }
         let mut timing = Timing::default();
-        if first && want != DEFAULT_LAYER_QP {
+        if first && (self.main_cabac || want != DEFAULT_LAYER_QP) {
             // 这里只需要初始化，不能把复杂桌面白编两次。随后强制 IDR，黑帧不进入对外参考链。
             let setup = Instant::now();
             let black_y = vec![16u8; w * h];
@@ -199,7 +209,7 @@ impl EncoderBackend for OpenH264Backend {
         }
         let computing = Instant::now();
         if first {
-            self.layer_qp = Some(DEFAULT_LAYER_QP);
+            self.layer_qp = (!self.main_cabac).then_some(DEFAULT_LAYER_QP);
         }
         if self.layer_qp != Some(want) {
             if !self.apply_layer_qp(&mut enc, want) {
@@ -221,6 +231,12 @@ impl EncoderBackend for OpenH264Backend {
                 )
             })
             .map_err(failed)?;
+        if first && self.main_cabac && !crate::slice_qp::is_main_cabac(&data) {
+            self.layer_qp = None;
+            return Err(BackendError::Failed(
+                "首帧未使用请求的 H.264 Main CABAC".into(),
+            ));
+        }
         timing.compute_us = micros_since(computing);
         self.first = false;
         self.enc = Some((width, height, enc));
@@ -241,7 +257,7 @@ fn micros_since(start: Instant) -> u64 {
 /// 码控关掉时每层用的固定 QP 改成 `qp`（运行中可改、不重建编码器、不出额外的关键帧：
 /// `WelsEncoderParamAdjust` 不重置时会拷贝 `iDLayerQp`）。返回是否生效。
 #[allow(unsafe_code)]
-fn set_layer_qp(enc: &mut Encoder, qp: u8) -> bool {
+fn set_layer_qp(enc: &mut Encoder, qp: u8, main_cabac: bool) -> bool {
     let mut param = std::mem::MaybeUninit::<openh264_sys2::SEncParamExt>::zeroed();
     // SAFETY: 编码器已经初始化（编过一帧）；ENCODER_OPTION_SVC_ENCODE_PARAM_EXT 的参数就是 SEncParamExt，
     // 指针指向本函数里全零初始化的局部变量（纯 C 结构），调用期间有效，GetOption 只往里写。
@@ -256,10 +272,15 @@ fn set_layer_qp(enc: &mut Encoder, qp: u8) -> bool {
     }
     // SAFETY: 全零对这个纯 C 结构是合法值；GetOption 成功时填好了当前参数。
     let mut param = unsafe { param.assume_init() };
+    if main_cabac {
+        // 在初始化黑帧和第一个对外 IDR 之间设置，后续调 QP 时保持相同档次。
+        param.sSpatialLayers[0].uiProfileIdc = openh264_sys2::PRO_MAIN;
+        param.iEntropyCodingModeFlag = 1;
+    }
     for layer in &mut param.sSpatialLayers {
         layer.iDLayerQp = i32::from(qp);
     }
-    // SAFETY: 参数是刚取回的当前参数，只改了每层的固定 QP（不重建编码器的那一类参数）；指针指向局部变量。
+    // SAFETY: 参数是刚取回的当前参数，仅更新固定 QP 和可选的 Main/CABAC；调用期间指针指向有效局部变量。
     let set = unsafe {
         enc.raw_api().set_option(
             openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
@@ -310,6 +331,36 @@ mod tests {
             Submitted::Ready(Finished::Dropped { .. }) | Submitted::Pending => None,
         };
         out.unwrap()
+    }
+
+    #[test]
+    fn entropy_choice_survives_default_qp_and_size_reset() {
+        for cabac in [false, true] {
+            let mut encoder = if cabac {
+                OpenH264Backend::experimental_main_cabac()
+            } else {
+                OpenH264Backend::new()
+            };
+            let (y, u, v) = planes(0);
+            let input = FrameInput::I420 {
+                y: &y,
+                u: &u,
+                v: &v,
+            };
+            for qp in [DEFAULT_LAYER_QP, 24, 25] {
+                encoder.reconfigure((64, 64), RATES).unwrap();
+                let first = frame(encoder.submit(input, ask(1, qp, true)));
+                assert!(first.key);
+                assert_eq!(crate::slice_qp::is_main_cabac(&first.data), cabac);
+                assert_eq!(
+                    crate::slice_qp::SliceQp::new().frame(&first.data).qp,
+                    Some(qp)
+                );
+                let second = frame(encoder.submit(input, ask(2, 23, true)));
+                assert!(second.key);
+                assert_eq!(crate::slice_qp::is_main_cabac(&second.data), cabac);
+            }
+        }
     }
 
     /// 契约逐条：每帧有下落并带回编号、同步不攒帧、要关键帧就给、改码率不重建不出关键帧、
@@ -500,7 +551,7 @@ mod tests {
                 if qp != DEFAULT_LAYER_QP {
                     legacy.encode(&initial).unwrap();
                     legacy.force_intra_frame();
-                    assert!(set_layer_qp(&mut legacy, qp));
+                    assert!(set_layer_qp(&mut legacy, qp, false));
                 }
                 backend.reconfigure((width, height), RATES).unwrap();
                 let mut decoder = H264Decoder::new().unwrap();
