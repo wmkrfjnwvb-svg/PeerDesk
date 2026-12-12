@@ -109,6 +109,8 @@ connect 的选项：
   --send <路径>           上传一个文件或目录
   --snapshot <文件.bmp>   会话结束时把看到的画面存成图片
   --region <x,y,w,h>      只保存指定区域（配合 --snapshot，按最后解码画面的像素，左上角为 0,0）
+  --json                  仅截图，输出一行 JSON。须提供 PEERDESK_PASSWORD 和 --pin（经服务器时用
+                          --server-pin 和 --device 指纹），--seconds 限 1 至 60，不接受输入或上传
   --type-line <文字>      看到第一帧后把指针移到画面中央，输入这行字并回车（测试输入链路用）
   被控端需要密码时，通过环境变量 PEERDESK_PASSWORD 提供。
 
@@ -120,6 +122,7 @@ screen-check 的选项：
   --out <文件.bmp>        把采集到的画面存成图片
   --region <x,y,w,h>      只保存指定区域（配合 --out，按所选屏幕的像素，左上角为 0,0）
   --display <N>           采集第几个显示器（默认 0）
+  --json                  仅截图，输出一行 JSON。两种截图命令的 JSON 模式都只新建 .bmp，不覆盖文件
 
 sim 的选项：
   --seed <N>              随机种子（默认 1），同一种子结果完全相同
