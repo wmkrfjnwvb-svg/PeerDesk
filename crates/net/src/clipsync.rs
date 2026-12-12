@@ -478,4 +478,22 @@ mod tests {
         assert!(handle.0.read().is_none());
         assert!(handle.0.write(&Clip::text("x")).is_ok());
     }
+
+    #[test]
+    fn plain_clipboard_does_not_claim_support_for_virtual_files() {
+        let (requests, mut pulls) = tokio::sync::mpsc::channel(1);
+        let offer = FileOffer::new(2, 1, requests);
+        assert_eq!(Plain.sample(true), Sample::Read(None));
+        assert_eq!(Plain.read_files(&[]), None);
+        assert!(Plain.publish(offer).is_err());
+        assert!(pulls.try_recv().is_err());
+        let copied = Clip::text("unchanged");
+        assert!(Plain.materialize(&copied, Path::new("unused")).is_err());
+        let memory = MemClipboard::default();
+        memory.copy(copied.clone());
+        assert_eq!(
+            memory.sample(true),
+            Sample::Read(Some(Copied::Clip(copied)))
+        );
+    }
 }
