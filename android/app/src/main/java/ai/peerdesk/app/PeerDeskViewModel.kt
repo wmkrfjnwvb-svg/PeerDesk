@@ -47,6 +47,9 @@ data class UiState(
     val route: Route = Route.Unknown,
     val peer: CoreEvent.Peer? = null,
     val quality: CoreEvent.Quality? = null,
+    val display: DisplayPreferences = DisplayPreferences(),
+    /** null 表示本轮尚未验证。迁移时旧 peer 和画面保留，但不可沿用旧连接的能力。 */
+    val displaySupport: CoreEvent.Display? = null,
     val reconnecting: CoreEvent.Reconnecting? = null,
     val coreNotice: CoreEvent.Notice? = null,
     /** 屏幕上的鼠标是展开的大鼠标，还是收成了小鼠标（默认小鼠标）。 */
@@ -80,10 +83,14 @@ data class UiState(
 ) {
     // QUIC 握手仅表示链路已通。收到 Peer 后才能开始操作桌面。
     val connected: Boolean get() = peer != null
-    internal fun routeReady(path: Route) = copy(route = path)
+    internal fun routeReady(path: Route) = copy(route = path, displaySupport = null)
+    internal fun retrying(event: CoreEvent.Reconnecting) = copy(reconnecting = event, displaySupport = null)
+    internal fun acceptDisplay(event: CoreEvent.Display) =
+        if (displaySupport == null) this else copy(displaySupport = event)
 
     internal fun acceptPeer(verified: CoreEvent.Peer) = copy(
         peer = verified, reconnecting = null, recent = RecentDevices.record(recent, this, verified),
+        displaySupport = CoreEvent.Display(),
     )
 
     internal fun failure(reason: Reason, text: String): EndNotice =
@@ -202,6 +209,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 phase = Phase.Session, notice = null, route = Route.Unknown,
                 peer = null, quality = null, reconnecting = null, coreNotice = null,
+                display = DisplayPreferences(), displaySupport = null,
                 buttonsDown = emptySet(), view = ViewState(), locked = emptySet(),
             )
         }
@@ -263,6 +271,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
                 phase = Phase.Connect, notice = notice, quality = null,
                 password = if (it.rememberPassword || (it.peer == null && !backgroundEnd)) it.password else "",
                 peer = null, reconnecting = null, coreNotice = null,
+                display = DisplayPreferences(), displaySupport = null,
             )
         }
     }
@@ -272,6 +281,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             is CoreEvent.Connected ->
                 _ui.update { it.routeReady(ev.route) }
             is CoreEvent.Peer -> authenticated(ev)
+            is CoreEvent.Display -> _ui.update { it.acceptDisplay(ev) }
             is CoreEvent.Quality -> {
                 _ui.update { s ->
                     val sizeChanged = ev.width != s.quality?.width || ev.height != s.quality.height
@@ -284,10 +294,18 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 pushView()
             }
-            is CoreEvent.Reconnecting -> _ui.update { it.copy(reconnecting = ev) }
+            is CoreEvent.Reconnecting -> _ui.update { it.retrying(ev) }
             is CoreEvent.Notice -> _ui.update { it.copy(coreNotice = ev) }
             is CoreEvent.Ended -> Unit
         }
+    }
+
+    /** 只由界面主线程提交。update 可能重试，JNI 调用放在外面。重连时由核心重发。 */
+    fun changeDisplay(choice: DisplayChoice): Boolean {
+        val ns = session ?: return false
+        val next = _ui.value.requestDisplay(choice, ns::display) ?: return false
+        _ui.update { if (session === ns) it.copy(display = next) else it }
+        return session === ns
     }
 
     /** 用户点 Disconnect。 */

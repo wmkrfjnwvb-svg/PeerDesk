@@ -7,6 +7,14 @@ import org.json.JSONObject
 sealed interface CoreEvent {
     data class Connected(val route: Route, val detail: String) : CoreEvent
     data class Peer(val os: PeerOs, val name: String) : CoreEvent
+    /** 当前连接已协商的控制项快照。 */
+    data class Display(
+        val fps: Boolean = false,
+        val picture: Boolean = false,
+        val resolution: Boolean = false,
+    ) : CoreEvent {
+        val available: Boolean get() = fps || picture || resolution
+    }
     data class Quality(
         val rttMs: Int,
         val lossPermille: Int,
@@ -54,6 +62,11 @@ fun parseEvent(line: String?): CoreEvent? {
                     else -> PeerOs.Unknown
                 },
                 name = o.optString("name"),
+            )
+            "display" -> CoreEvent.Display(
+                fps = o.opt("fps") == true,
+                picture = o.opt("picture") == true,
+                resolution = o.opt("resolution") == true,
             )
             "quality" -> CoreEvent.Quality(
                 rttMs = o.optInt("rtt_ms"),
