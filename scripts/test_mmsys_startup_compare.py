@@ -31,9 +31,10 @@ class Compare(unittest.TestCase):
                          capture_to_display_p50_ms=999, capture_to_display_p95_ms=999, max_wait_ms=0,
                          freezes=0, session_bad=0) for name, h, _, _ in budget["worlds"](cls.manifest)]
 
-    def compare(self, code, *, before=None, after=None, data=None):
-        old = [dict(self.rows[0], **(before or {})), *self.rows[1:]]
-        new = [dict(r, first_flight="cold24") for r in self.rows]
+    def compare(self, code, *, before=None, after=None, data=None, arms=("wire24", "cold24")):
+        old = [dict(r, first_flight=arms[0]) for r in self.rows]
+        old[0].update(before or {})
+        new = [dict(r, first_flight=arms[1]) for r in self.rows]
         new[0].update(after or {})
         paths = [self.root / "old.csv", self.root / "new.csv"]
         for path, rows in zip(paths, [old, data if data is not None else reversed(new)]):
@@ -42,7 +43,7 @@ class Compare(unittest.TestCase):
                 writer.writeheader()
                 writer.writerows(rows)
         result = subprocess.run([sys.executable, "-I", SCRIPT, *paths, "--manifest", self.manifest,
-                                 "--before-arm", "wire24", "--after-arm", "cold24"],
+                                 "--before-arm", arms[0], "--after-arm", arms[1]],
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, code, result.stderr)
         if code == 2:
@@ -52,6 +53,14 @@ class Compare(unittest.TestCase):
         rows = list(csv.DictReader(io.StringIO(result.stdout)))
         self.assertEqual([r["world_hash"] for r in rows], [r["world_hash"] for r in self.rows])
         return rows[0]
+
+    def test_rows_hold_the_same_payload_across_different_training_policies(self):
+        budget = runpy.run_path(str(SCRIPT.with_name("mmsys_startup_budget.py")))
+        for arm in ("short-rows", "short-progress", "arrival-progress", "calibrated-wide", "calibrated-rows"):
+            # 38 original packets. Remove the transport and fragment headers from each.
+            self.assertEqual(budget["IDR_BYTES"][arm], 44787 - 38 * (20 + 12))
+            self.compare(0, arms=("arrival-rows", arm))
+        self.compare(2, after=dict(first_flight="short-progress"), arms=("arrival-rows", "arrival-progress"))
 
     def test_pair_by_pinned_world_and_gate_each_cost_independently(self):
         same = self.compare(0)
