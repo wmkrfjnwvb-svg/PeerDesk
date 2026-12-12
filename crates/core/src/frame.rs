@@ -338,37 +338,8 @@ impl Picture {
     }
 }
 
-/// NV12 转成 `0x00RRGGBB` 像素，写进 `out`（先清空）。
-///
-/// `y`、`uv` 是两个平面，每行 `pitch` 字节（显卡对齐，常大于宽度）；只取左上角 `width`×`height`。
-/// 系数是 BT.601 有限范围（×256 的整数），和编码端的 RGB → YUV 互逆、和软件解码出来的颜色一致。
-/// 平面不够长时缺的部分当黑色。
-pub fn nv12_to_rgb(
-    y: &[u8],
-    uv: &[u8],
-    pitch: usize,
-    width: usize,
-    height: usize,
-    out: &mut Vec<u32>,
-) {
-    out.clear();
-    out.reserve(width * height);
-    let clamp = |v: i32| u32::try_from((v >> 8).clamp(0, 255)).unwrap_or(0);
-    for row in 0..height {
-        let luma = y.get(row * pitch..).unwrap_or_default();
-        let chroma = uv.get((row / 2) * pitch..).unwrap_or_default();
-        for col in 0..width {
-            let c = 298 * (i32::from(luma.get(col).copied().unwrap_or(16)) - 16) + 128;
-            let pair = col & !1;
-            let d = i32::from(chroma.get(pair).copied().unwrap_or(128)) - 128;
-            let e = i32::from(chroma.get(pair + 1).copied().unwrap_or(128)) - 128;
-            let r = clamp(c + 409 * e);
-            let g = clamp(c - 100 * d - 208 * e);
-            let b = clamp(c + 516 * d);
-            out.push((r << 16) | (g << 8) | b);
-        }
-    }
-}
+mod nv12_rgb;
+pub use nv12_rgb::nv12_to_rgb;
 
 /// 测试用的显卡画面：没有系统句柄，只能读回内存（读的次数记下来，测试据此确认读了几次）。
 #[derive(Debug)]
