@@ -29,6 +29,7 @@ fn startup_trace_survives_missing_feedback_and_keeps_encode_completion_time(
             qp: 24,
             early_feedback: Some(FlightPolicy::Wire),
             main_cabac: false,
+            palette: false,
         };
         s.trace = true;
         let trace = run_startup(&s, policy)?;

@@ -79,6 +79,10 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             (24, true)
         }
         "cabac25" => (25, true),
+        "palette25" => (25, true),
+        "palette27" => (27, true),
+        "palette28" => (28, true),
+        "palette29" => (29, true),
         _ => return Err("未知首图实验组"),
     };
     Ok(Startup {
@@ -90,9 +94,11 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             "paced24" => FlightPolicy::Paced,
             "cold24" => FlightPolicy::ColdLoss,
             "stall24" => FlightPolicy::Stalled,
+            "palette25" | "palette27" | "palette28" | "palette29" => FlightPolicy::Windowed,
             _ => FlightPolicy::Prefix,
         }),
         main_cabac,
+        palette: name.starts_with("palette"),
     })
 }
 

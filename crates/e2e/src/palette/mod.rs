@@ -1,0 +1,211 @@
+//! 只在命名的首图实验使用。外层容器由仿真两端同时安装，绝不直接发送给普通 H.264 对端。
+//! 首幅颜色层只改显示副本，不写入 H.264 参考帧。下一次编码须从真实已发送的背景引用。
+mod map;
+
+use map::Layer;
+use peerdesk_core::{
+    screen::Screen,
+    video::{Codec, EncodeTiming, EncodedFrame, FrameHeader, Pace, VideoDecoder, VideoEncoder},
+    view_picture::EncoderLimits,
+    Error,
+};
+use peerdesk_media::{H264Decoder, H264Encoder};
+
+const INVALID: Error = Error::Inconsistent("首图颜色层封装不完整");
+const SIGNATURE: &[u8] = b"PDPA\x01";
+
+pub(super) fn codecs(inner: H264Encoder) -> Result<super::Codecs, Error> {
+    let encoder = Encoder {
+        inner,
+        first: true,
+        replace: false,
+    };
+    Ok((Box::new(encoder), Box::new(Decoder::new()?)))
+}
+
+struct Encoder {
+    inner: H264Encoder,
+    first: bool,
+    replace: bool,
+}
+
+fn attach(frame: &mut EncodedFrame, layer: &[u8], source: &Screen) -> Result<(), Error> {
+    let (header, h264) = FrameHeader::parse(&frame.payload)?;
+    if !header.key
+        || !frame.key
+        || (header.width, header.height) != (source.width(), source.height())
+    {
+        return Err(INVALID);
+    }
+    let length = u32::try_from(layer.len()).map_err(|_| INVALID)?;
+    let mut body = Vec::with_capacity(SIGNATURE.len() + 4 + layer.len() + h264.len());
+    body.extend_from_slice(SIGNATURE);
+    body.extend_from_slice(&length.to_be_bytes());
+    body.extend_from_slice(layer);
+    body.extend_from_slice(h264);
+    frame.payload = header.frame(&body);
+    Ok(())
+}
+
+fn separate(data: &[u8]) -> Result<(&[u8], Option<&[u8]>), Error> {
+    let Some(body) = data.strip_prefix(SIGNATURE) else {
+        return Ok((data, None));
+    };
+    let (size, rest) = body.split_first_chunk::<4>().ok_or(INVALID)?;
+    let n = usize::try_from(u32::from_be_bytes(*size)).map_err(|_| INVALID)?;
+    let (layer, key) = rest.split_at_checked(n).ok_or(INVALID)?;
+    if key.is_empty() || layer.is_empty() {
+        return Err(INVALID);
+    }
+    Ok((key, Some(layer)))
+}
+
+impl VideoEncoder for Encoder {
+    fn codec(&self) -> Codec {
+        self.inner.codec()
+    }
+    fn encode(
+        &mut self,
+        id: u32,
+        source: &Screen,
+        changed: bool,
+        budget: usize,
+    ) -> Result<Option<EncodedFrame>, Error> {
+        if std::mem::take(&mut self.first) {
+            if let Some((bg, layer)) = Layer::split(source)? {
+                let mut frame = self
+                    .inner
+                    .encode(id, &bg, changed, budget)?
+                    .ok_or(INVALID)?;
+                attach(&mut frame, &layer.compress()?, source)?;
+                self.replace = true;
+                return Ok(Some(frame));
+            }
+        }
+        // 下一帧是完整桌面。即使应用没有变化，也必须让编码器看见与背景的差异。
+        let frame = self
+            .inner
+            .encode(id, source, changed || self.replace, budget)?;
+        if frame.is_some() {
+            self.replace = false;
+        }
+        Ok(frame)
+    }
+    fn on_lost(&mut self, frame: u32) {
+        self.inner.on_lost(frame);
+    }
+    fn on_feedback(&mut self, floor: u32, mask: u32) {
+        self.inner.on_feedback(floor, mask);
+    }
+    fn wants_refine(&self) -> bool {
+        self.inner.wants_refine()
+    }
+    fn set_picture(&mut self, limits: EncoderLimits) {
+        self.inner.set_picture(limits);
+    }
+    fn set_scale(&mut self, scale: u16) {
+        self.inner.set_scale(scale);
+    }
+    fn set_view(&mut self, view: Option<(u16, u16)>) {
+        self.inner.set_view(view);
+    }
+    fn set_rate_stale(&mut self, stale: bool) {
+        self.inner.set_rate_stale(stale);
+    }
+    fn set_pace(&mut self, pace: Pace) {
+        self.inner.set_pace(pace);
+    }
+    fn backend(&self) -> String {
+        format!("{}+palette", self.inner.backend())
+    }
+    fn timing(&self) -> EncodeTiming {
+        self.inner.timing()
+    }
+    fn convert_micros(&self) -> u64 {
+        self.inner.convert_micros()
+    }
+}
+
+struct Decoder {
+    inner: H264Decoder,
+    overlay: Option<Screen>,
+}
+
+impl Decoder {
+    fn new() -> Result<Self, Error> {
+        Ok(Self {
+            inner: H264Decoder::new()?,
+            overlay: None,
+        })
+    }
+}
+
+impl VideoDecoder for Decoder {
+    fn decode(&mut self, header: &FrameHeader, data: &[u8]) -> Result<Option<&Screen>, Error> {
+        let (h264, layer) = separate(data)?;
+        if layer.is_some() && (!header.key || header.codec != Codec::H264) {
+            return Err(INVALID);
+        }
+        let Some(background) = self.inner.decode(header, h264)? else {
+            if layer.is_some() {
+                return Err(INVALID);
+            }
+            return Ok(None);
+        };
+        self.overlay = layer
+            .map(|bytes| Layer::restore(bytes, background))
+            .transpose()?;
+        Ok(self.overlay.as_ref().or(Some(background)))
+    }
+    fn screen(&self) -> Option<&Screen> {
+        self.overlay.as_ref().or_else(|| self.inner.screen())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{software_only, RealisticDesktop};
+
+    #[test]
+    fn invalid_wrapper_is_never_interpreted_as_a_decodable_background() {
+        for bad in [
+            &b"PDPA\x01"[..],
+            b"PDPA\x01\0\0\0\0x",
+            b"PDPA\x01\0\0\0\x01x",
+            b"PDPA\x01\xff\xff\xff\xff",
+        ] {
+            assert!(separate(bad).is_err());
+        }
+        assert_eq!(separate(&[0, 0, 0, 1]), Ok((&[0, 0, 0, 1][..], None)));
+    }
+
+    #[test]
+    fn overlay_does_not_change_h264_reference_or_appear_again_on_the_following_picture(
+    ) -> Result<(), Error> {
+        let (mut enc, mut dec) = codecs(
+            H264Encoder::new(30)
+                .with_hardware(software_only)
+                .with_startup_qp(Some(24)),
+        )?;
+        let desktop = RealisticDesktop::new(640, 360, 1)?;
+        let original = desktop.screen();
+        let first = enc.encode(1, original, true, 80_000)?.ok_or(INVALID)?;
+        let (h, data) = FrameHeader::parse(&first.payload)?;
+        let (video, mask) = separate(data)?;
+        let mut control = H264Decoder::new()?;
+        let background = control.decode(&h, video)?.ok_or(INVALID)?;
+        let full = dec.decode(&h, data)?.ok_or(INVALID)?.clone();
+        assert!(mask.is_some());
+        assert!(crate::luma_psnr(original, &full) > crate::luma_psnr(original, background));
+        assert_eq!(dec.screen().map(Screen::pixels), Some(full.pixels()));
+        let next = enc.encode(2, original, false, 80_000)?.ok_or(INVALID)?;
+        let (h, data) = FrameHeader::parse(&next.payload)?;
+        assert!(separate(data)?.1.is_none());
+        assert_eq!(
+            dec.decode(&h, data)?.ok_or(INVALID)?.pixels(),
+            control.decode(&h, data)?.ok_or(INVALID)?.pixels()
+        );
+        Ok(())
+    }
+}

@@ -17,6 +17,7 @@ pub mod flow;
 pub mod gate_stats;
 pub mod homes;
 pub mod nettype;
+mod palette;
 pub mod pdsr_join;
 pub mod population;
 pub mod report;
@@ -333,6 +334,9 @@ impl CodecKind {
                 if startup.is_some_and(|a| a.main_cabac) {
                     let backend = peerdesk_media::soft::OpenH264Backend::experimental_main_cabac();
                     encoder = encoder.with_soft_backend(Box::new(backend));
+                }
+                if startup.is_some_and(|a| a.palette) {
+                    return palette::codecs(encoder);
                 }
                 (Box::new(encoder), Box::new(H264Decoder::new()?))
             }
@@ -1999,6 +2003,8 @@ pub struct Startup {
     pub early_feedback: Option<peerdesk_core::media::FlightPolicy>,
     /// 两端均为当前软件后端时，独立测量 H.264 Main/CABAC。
     pub main_cabac: bool,
+    /// 仅供仿真双方联合试验，在 H.264 首幅背景外附无损索引层。
+    pub palette: bool,
 }
 
 /// 只改首图策略，复用完整的网络、收发、解码与显示量尺。
@@ -2204,6 +2210,7 @@ mod tests {
             qp: 24,
             early_feedback: None,
             main_cabac: false,
+            palette: false,
         });
         let size = |codec: CodecKind, experiment| {
             let mut tx =
