@@ -2,6 +2,7 @@
 
 pub(crate) mod scroll;
 pub(crate) mod transfer;
+mod watch_notice;
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -896,7 +897,8 @@ async fn connect_session(
         link.session_id().ok(),
         crate::diag_record::setup(&args.data_dir),
     );
-    let report = controller::run(
+    let (watching, mode) = watch_notice::Watching::new(sink.clone());
+    let receive = controller::run(
         link,
         ControllerOptions {
             decoder: None,
@@ -911,14 +913,18 @@ async fn connect_session(
             on_quality: None,
             audio: None,
         },
-        Box::new(sink.clone()),
+        Box::new(watching),
         input_rx,
         upload,
-    )
-    .await?;
+    );
+    let (report, ()) = tokio::join!(
+        receive,
+        watch_notice::announce(mode, args.restricted_tool, out)
+    );
     if let Some(task) = typing {
         task.abort();
     }
+    let report = report?;
 
     if args.restricted_tool {
         return Ok(report.screen);
