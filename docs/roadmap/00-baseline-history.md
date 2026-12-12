@@ -40,7 +40,7 @@
 
 ## 工作记录与复验
 
-[独立诊断脚本](../../scripts/ms144_history.py) 提交 `a9e364b5d6335d9c7315f7618b077ed2495e4b91`。校验冻结摘要、输入身份、字段、阶段、窗口和字节合计，复用原比较器。参数按快照顺序给出。去掉 `--summary` 可见每场相对冻结的 `first_window`（从 0 编号）、变化列、退步集合和直接相邻比较。每场相对冻结退步数为 `added` 和 `retained` 两列表长度之和。按 `changed` 是否含 `probe_bytes` 和冻结探测量复算上表。
+[独立诊断脚本](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/a9e364b5d6335d9c7315f7618b077ed2495e4b91/scripts/ms144_history.py) 提交 `a9e364b5d6335d9c7315f7618b077ed2495e4b91`。校验冻结摘要、输入身份、字段、阶段、窗口和字节合计，复用原比较器。参数按快照顺序给出。去掉 `--summary` 可见每场相对冻结的 `first_window`（从 0 编号）、变化列、退步集合和直接相邻比较。每场相对冻结退步数为 `added` 和 `retained` 两列表长度之和。按 `changed` 是否含 `probe_bytes` 和冻结探测量复算上表。
 
 ```sh
 python3 -B scripts/test_ms144_history.py
