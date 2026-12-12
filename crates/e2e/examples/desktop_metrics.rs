@@ -80,8 +80,10 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             (24, true)
         }
         "cabac25" => (25, true),
-        "short-progress" | "arrival-progress" | "short-rows" | "arrival-rows" | "arrival-ramp"
-        | "verified-ramp" | "verified-layer" => (30, true),
+        "calibrated-wide" | "calibrated-rows" | "short-progress" | "arrival-progress"
+        | "short-rows" | "arrival-rows" | "arrival-ramp" | "verified-ramp" | "verified-layer" => {
+            (30, true)
+        }
         "arrival28" => (28, true),
         "carry25" => (25, true),
         "carry27" => (27, true),
@@ -99,6 +101,8 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             "arrival-rows" | "arrival-ramp" | "arrival28" => FlightPolicy::ArrivalClock,
             "short-rows" => FlightPolicy::ShortTrain,
             "short-progress" => FlightPolicy::ShortProgress,
+            "calibrated-rows" => FlightPolicy::Calibrated,
+            "calibrated-wide" => FlightPolicy::CalibratedWide,
             "arrival-progress" => FlightPolicy::ArrivalProgress,
             "retry24" => FlightPolicy::Reprobe,
             "guard24" => FlightPolicy::Deadline,
@@ -114,9 +118,8 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
         layer: match name {
             "verified-layer" => LayerMode::Checked,
             "arrival-ramp" | "verified-ramp" => LayerMode::CheckedRamp,
-            "short-progress" | "arrival-progress" | "short-rows" | "arrival-rows" => {
-                LayerMode::CheckedRows
-            }
+            "calibrated-wide" | "calibrated-rows" | "short-progress" | "arrival-progress"
+            | "short-rows" | "arrival-rows" => LayerMode::CheckedRows,
             "arrival28" => LayerMode::Continuous,
             _ if name.starts_with("carry") => LayerMode::Continuous,
             _ if name.starts_with("palette") => LayerMode::First,

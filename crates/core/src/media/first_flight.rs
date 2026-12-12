@@ -30,19 +30,30 @@ pub enum FlightPolicy {
     ShortProgress,
     /// 保留原来的首批大小，单独检验尾部重传。
     ArrivalProgress,
+    /// 两片只恢复起步探测。三片实收后按握手窗口允许超出盲发上限。
+    Calibrated,
+    /// 同样按实收调整上限，保留原有首批，用于分离起步大小的影响。
+    CalibratedWide,
 }
 
 impl FlightPolicy {
     fn short_train(self) -> bool {
-        matches!(self, Self::ShortTrain | Self::ShortProgress)
+        matches!(
+            self,
+            Self::ShortTrain | Self::ShortProgress | Self::Calibrated
+        )
+    }
+
+    fn calibrated(self) -> bool {
+        matches!(self, Self::Calibrated | Self::CalibratedWide)
     }
 
     fn follows_progress(self) -> bool {
-        matches!(self, Self::ShortProgress | Self::ArrivalProgress)
+        matches!(self, Self::ShortProgress | Self::ArrivalProgress) || self.calibrated()
     }
 
     fn measures_train(self) -> bool {
-        self.short_train() || matches!(self, Self::ArrivalClock | Self::ArrivalProgress)
+        self.short_train() || self.follows_progress() || self == Self::ArrivalClock
     }
 
     fn owns_probe(self) -> bool {
@@ -85,6 +96,7 @@ pub(super) struct FirstFlight {
     policy: FlightPolicy,
     initial_train: bool,
     measured_train: bool,
+    handshake_us: u64,
     constrained: bool,
     window_loss: bool,
     loss_without_stretch: bool,
@@ -111,6 +123,7 @@ impl FirstFlight {
             policy,
             initial_train: false,
             measured_train: false,
+            handshake_us: 0,
             constrained: false,
             window_loss: false,
             loss_without_stretch: false,
@@ -130,6 +143,10 @@ impl FirstFlight {
         self
     }
 
+    fn initial_bytes(mtu: u64) -> u64 {
+        (10 * mtu).min((2 * mtu).max(14_720))
+    }
+
     // 按 RFC 9002 §7.2 的初始窗口和 §7.7 的节奏计算。这里只取其数量级作首图原片探测上限，
     // 不增加传输层的拥塞窗口。原速率已能在一次往返送完初始窗口时，保留它直接观察交付。
     pub fn initial_window(mut self, rtt_us: u64, start_bps: u64) -> Self {
@@ -137,7 +154,7 @@ impl FirstFlight {
             return self;
         }
         let mtu = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
-        let window = (10 * mtu).min((2 * mtu).max(14_720));
+        let window = Self::initial_bytes(mtu);
         // 一个节奏器突发周期内能往返，且整幅图不超过初始两窗口时，
         // 可直接按窗口发送。已经能一次发完的图无须提速。仍遵守会话和探测上限。
         if rtt_us <= crate::pacer::BURST_US
@@ -164,6 +181,7 @@ impl FirstFlight {
             let refill = mtu.saturating_mul(packets).saturating_mul(8_000_000) / rtt_us;
             self.pace = self.pace.min(refill.max(1));
             self.initial_train = true;
+            self.handshake_us = rtt_us;
         }
         self
     }
@@ -265,7 +283,10 @@ impl FirstFlight {
                 .push((result.sent.send_time, arrived, result.sent.size));
         }
         if self.initial_train {
-            if let Some(rate) = self.train_rate() {
+            if let Some(rate) = self.train_rate(3, 0) {
+                if self.policy.calibrated() {
+                    self.accept_window();
+                }
                 // 令牌桶按包体付费，首图速率按数据报长度测量，须扣去外层头。
                 let mtu = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
                 let header = u64::try_from(super::HEADER_LEN).unwrap_or_default();
@@ -278,6 +299,9 @@ impl FirstFlight {
                 self.window_loss = false;
                 self.samples.clear();
                 return;
+            }
+            if self.policy == FlightPolicy::Calibrated {
+                self.reopen_probe();
             }
         }
         let Some((sent, received, bps)) = self.window() else {
@@ -350,12 +374,33 @@ impl FirstFlight {
         self.pace = self.pace.max(target).min(self.ceiling);
     }
 
+    // 三片实收给出了两个间隔，允许恢复按初始窗口探测。最终仍只按实收速率发送，
+    // 绝不超过会话上限。即使反馈瞬间压缩，也不凭这一次读数放开全部带宽。
+    fn accept_window(&mut self) {
+        let mtu = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
+        let two_windows =
+            Self::initial_bytes(mtu).saturating_mul(16_000_000) / self.handshake_us.max(1);
+        self.ceiling = self.ceiling.max(two_windows).min(self.session_limit);
+    }
+
+    // 三片缺一时，保留首次实收时差，扣除到达报告量化误差。它只能支撑恢复原来的
+    // 每轮三片探测，不能作为可持续容量，也不能因空反馈重复增长。
+    fn reopen_probe(&mut self) {
+        let Some(proof) = self.train_rate(2, crate::cc::report::DELTA_UNIT_US) else {
+            return;
+        };
+        let mtu = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
+        let one_packet = mtu.saturating_mul(8_000_000) / self.handshake_us.max(1);
+        let bound = one_packet.saturating_mul(3).min(self.ceiling);
+        self.pace = self.pace.max(proof.min(bound));
+    }
+
     // 首批至少三份数据报同时交给网络。只量同一接收时钟的间隔，不把跨端
     // 时差当作传输时间。首包之前的序列化未被观测，故不得计入字节。
-    fn train_rate(&self) -> Option<u64> {
+    fn train_rate(&self, needed: usize, margin: u64) -> Option<u64> {
         let sent = self.samples.iter().map(|s| s.0).min()?;
         let batch = self.samples.iter().filter(|s| s.0 == sent);
-        if batch.clone().count() < 3 {
+        if batch.clone().count() < needed {
             return None;
         }
         let begin = batch.clone().map(|s| s.1).min()?;
@@ -364,7 +409,9 @@ impl FirstFlight {
             .filter(|s| s.1 > begin)
             .map(|s| u64::from(s.2))
             .sum::<u64>();
-        bytes.saturating_mul(8_000_000).checked_div(span)
+        bytes
+            .saturating_mul(8_000_000)
+            .checked_div(span.saturating_add(margin))
     }
 
     fn window(&self) -> Option<(u64, u64, u64)> {
@@ -778,7 +825,7 @@ mod tests {
     }
 
     fn calibrated_flight(limit: u64) -> FirstFlight {
-        FirstFlight::new(35_709, 700_000, limit, FlightPolicy::ShortProgress)
+        FirstFlight::new(35_709, 700_000, limit, FlightPolicy::Calibrated)
             .with_capture_time(Time::ZERO)
             .initial_window(51_000, 1_000_000)
     }
