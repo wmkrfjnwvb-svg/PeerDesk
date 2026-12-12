@@ -3,13 +3,13 @@
 use super::{FrameCc, PacketKind, PacketResult, Sample, Time, KEEP_US, MIN_SPAN_US, PACER_TICK_US};
 use crate::{cc::report::DELTA_UNIT_US, transport::RS_PARITY_PREFIX};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Witness {
     data: Option<PacketResult>,
     streak: Option<Streak>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Streak {
     next_seq: u32,
     last_send: Time,
