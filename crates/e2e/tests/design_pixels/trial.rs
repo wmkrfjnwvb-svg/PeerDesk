@@ -1,8 +1,10 @@
 //! 同一条真实设计会话旁路重演。各自的回解只用于下一步，原会话不接受候选反馈。
 use super::{
     feedback::{adjust, Strategy},
-    pipe, play, screen_to_i420, Chain, Chart, FrameInput, Picture, Result, Screen, UsageMode, BPS,
-    HEIGHT, HZ, MIN_QP, STEP, STOP, WIDTH,
+    pipe, play, screen_to_i420,
+    selected::{clipped_rgb, scroll, select},
+    Chain, Chart, FrameInput, H264Decoder, Picture, Result, Screen, UsageMode, BPS, HEIGHT, HZ,
+    MIN_QP, STEP, STOP, WIDTH,
 };
 use peerdesk_core::{
     media::SenderStats,
@@ -18,6 +20,8 @@ enum Plan {
     One,
     Sparse,
     Reserve,
+    Split,
+    Tones,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -71,6 +75,7 @@ struct Trial {
     plan: Plan,
     chain: Chain,
     previous: Option<Picture>,
+    receiver: H264Decoder,
     matched: u32,
     cost: Cost,
     eligible: bool,
@@ -83,6 +88,7 @@ impl Trial {
             plan,
             chain: Chain::new(UsageMode::Design)?,
             previous: None,
+            receiver: H264Decoder::new()?,
             matched: 0,
             cost: Cost::default(),
             eligible: true,
@@ -97,7 +103,7 @@ impl Trial {
         key: bool,
         static_tail: bool,
     ) -> Result<(Vec<u8>, Screen, usize, u8)> {
-        let (_, _, mut y, u, v) = screen_to_i420(src);
+        let (_, _, mut y, mut u, mut v) = screen_to_i420(src);
         let mut qp = requested;
         let mut changed = 0;
         if static_tail && !matches!(self.plan, Plan::Control) {
@@ -113,7 +119,19 @@ impl Trial {
             } else {
                 Strategy::One
             };
-            changed = adjust(&mut y, &u, &v, previous, strategy)?;
+            if matches!(self.plan, Plan::Split | Plan::Tones) {
+                qp = MIN_QP;
+                changed = select(
+                    &mut y,
+                    &mut u,
+                    &mut v,
+                    previous,
+                    usize::from(requested % 2),
+                    matches!(self.plan, Plan::Tones),
+                )?;
+            } else {
+                changed = adjust(&mut y, &u, &v, previous, strategy)?;
+            }
         }
         let (data, decoded) = self.chain.encode(
             FrameInput::I420 {
@@ -124,7 +142,13 @@ impl Trial {
             qp,
             key,
         )?;
-        let screen = decoded.to_screen()?;
+        // 独立接收端从第一张 IDR 开始只读真实码流。逐帧核对双方 NV12 平面。
+        let received = Chain::decode(&mut self.receiver, key, &data)?;
+        let (Picture::Nv12(local), Picture::Nv12(remote)) = (&decoded, &received) else {
+            return Err("需要 NV12 双端回解".into());
+        };
+        assert!(local == remote, "两端回解不一致");
+        let screen = received.to_screen()?;
         self.previous = Some(decoded);
         Ok((data, screen, changed, qp))
     }
@@ -132,8 +156,17 @@ impl Trial {
 
 #[test]
 fn feedback_replay() -> Result<()> {
+    replay([Plan::Control, Plan::One, Plan::Sparse, Plan::Reserve], 20)
+}
+
+#[test]
+fn feedback_partition() -> Result<()> {
+    replay([Plan::Control, Plan::Split, Plan::Tones], 18)
+}
+
+fn replay<const N: usize>(plans: [Plan; N], start: u8) -> Result<()> {
     assert_eq!(Cost::PER_TICK * 8 * u64::from(HZ), BPS);
-    let mut trials = [Plan::Control, Plan::One, Plan::Sparse, Plan::Reserve]
+    let mut trials = plans
         .into_iter()
         .map(Trial::new)
         .collect::<Result<Vec<_>>>()?;
@@ -141,7 +174,7 @@ fn feedback_replay() -> Result<()> {
     let mut reference = None;
     let mut count = 0;
     let chart = Chart::at(STOP);
-    play(UsageMode::Design, BPS, None, |tick, src, shown, pipe| {
+    let source = play(UsageMode::Design, BPS, None, |tick, src, shown, pipe| {
         base.add(tick, pipe.payload.len())?;
         base.check(pipe.tx.stats())?;
         if (shown.width(), shown.height()) != (WIDTH, HEIGHT) {
@@ -153,7 +186,7 @@ fn feedback_replay() -> Result<()> {
         }
         let requested = pipe.slice_qp.ok_or("原片缺少 QP")?;
         // 只替换既有静止末段，不在停止后继续追加 P 帧。
-        let tail = tick > STOP && requested < 20;
+        let tail = tick > STOP && requested < start;
         if tail && reference.is_none() {
             let (idr, _) = pipe::reference(src, MIN_QP)?;
             let errors = chart.compare(src, &idr);
@@ -182,19 +215,35 @@ fn feedback_replay() -> Result<()> {
                 let pixels = errors.within(reference.ok_or("无参考")?);
                 let half_second = cost.elapsed_ms() <= 500.;
                 writeln!(std::io::stdout().lock(),
-                    "{:?} tick={tick} matched={} qp={qp} points={changed} h264={} video={} wire={} finish_ms={:.3} step={step} cost_ok={} pixels={pixels} half_second={half_second} mse={} full_y={:.6}",
-                    trial.plan, trial.matched,data.len(),cost.video,cost.wire,cost.elapsed_ms(),trial.eligible,errors.csv(),peerdesk_e2e::luma_psnr(&screen,src))?;
+                    "{:?} tick={tick} matched={} qp={qp} points={changed} h264={} video={} wire={} finish_ms={:.3} step={step} cost_ok={} pixels={pixels} half_second={half_second} mse={} full_y={:.6} clipped_rgb={:.6}",
+                    trial.plan, trial.matched,data.len(),cost.video,cost.wire,cost.elapsed_ms(),trial.eligible,errors.csv(),peerdesk_e2e::luma_psnr(&screen,src),clipped_rgb(src,&screen)?)?;
             }
         }
         Ok(())
     })?;
     assert!(count > 0);
-    for trial in trials {
+    let moved = scroll(&source, false)?;
+    assert!(scroll(&moved, true)? == source);
+    for mut trial in trials {
         assert_eq!(
             trial.touched,
             !matches!(trial.plan, Plan::Control),
             "所选点没有影响输出"
         );
+        // 独立观察滚动产生的代价，不计入静止恢复。
+        let (data, screen, _, qp) = trial.frame(&moved, 20, false, false)?;
+        let aligned = scroll(&screen, true)?;
+        let errors = chart.compare(&source, &aligned);
+        writeln!(
+            std::io::stdout().lock(),
+            "{:?} scroll_qp={qp} h264={} step={} mse={} full_y={:.6} clipped_rgb={:.6}",
+            trial.plan,
+            data.len(),
+            u64::try_from(data.len())? <= STEP,
+            errors.csv(),
+            peerdesk_e2e::luma_psnr(&screen, &moved),
+            clipped_rgb(&moved, &screen)?
+        )?;
     }
     Ok(())
 }

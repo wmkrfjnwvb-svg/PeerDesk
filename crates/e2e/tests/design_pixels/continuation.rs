@@ -66,17 +66,19 @@ impl Chain {
         assert_eq!(frame.key, key);
         assert_eq!(has_idr(&frame.data), key);
         assert_eq!(self.reader.frame(&frame.data).qp, Some(qp));
+        let picture = Self::decode(&mut self.dec, key, &frame.data)?;
+        Ok((frame.data, picture))
+    }
+
+    fn decode(dec: &mut H264Decoder, key: bool, data: &[u8]) -> Result<Picture> {
         let header = FrameHeader {
             codec: Codec::H264,
             key,
             width: WIDTH,
             height: HEIGHT,
         };
-        let picture = self
-            .dec
-            .decode_picture(&header, &frame.data)?
-            .ok_or("离线回解缺帧")?;
-        Ok((frame.data, picture))
+        dec.decode_picture(&header, data)?
+            .ok_or_else(|| "离线回解缺帧".into())
     }
 
     fn original(&mut self, src: &Screen, qp: u8, key: bool) -> Result<(Vec<u8>, Screen)> {
@@ -143,5 +145,7 @@ fn measure(mode: UsageMode) -> Result<()> {
 
 #[path = "feedback.rs"]
 mod feedback;
+#[path = "selected.rs"]
+mod selected;
 #[path = "trial.rs"]
 mod trial;
