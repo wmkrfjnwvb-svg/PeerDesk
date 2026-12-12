@@ -84,6 +84,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
@@ -331,7 +333,7 @@ private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onB
             return@BoxWithConstraints
         }
         // 预留设备名和按钮的触摸区域，窄屏或大字时收起断开按钮的文字。
-        val compact = ui.displaySupport?.available == true && maxWidth < 280.dp + 72.dp * LocalDensity.current.fontScale
+        val compact = maxWidth < (if (ui.input == null) 232.dp else 280.dp) + 72.dp * LocalDensity.current.fontScale
         Column(
             Modifier
                 .fillMaxWidth()
@@ -362,7 +364,7 @@ private fun SessionControls(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        DisplayButton(ui, vm::changeDisplay)
+        DisplayButton(ui, vm::changeDisplay, vm::changeViewOnly)
         if (ui.input != null) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }) {
             Box(
                 Modifier.background(if (imeVisible) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
@@ -421,6 +423,18 @@ private fun StatusLine(ui: UiState) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Box(Modifier.size(6.dp).background(status, CircleShape))
         Text(line, color = Color(0xFFD4E1F3), style = MaterialTheme.typography.bodySmall)
+    }
+    if (ui.verified && ui.input == null) {
+        val message = when (ui.hostViewOnly) {
+            true -> R.string.view_only_host
+            false -> R.string.view_only_active
+            null -> R.string.view_only_pending
+        }
+        Text(
+            stringResource(message),
+            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            color = Color(0xFFA8D0FF), style = MaterialTheme.typography.labelMedium,
+        )
     }
     val problem = q?.let(::diagnoseNetwork)
     if (r == null && problem != null) {
