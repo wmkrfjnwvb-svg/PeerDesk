@@ -3397,6 +3397,51 @@ mod tests {
         }
     }
 
+    /// 1440×810 连续打字，回环已确认一张 720×404，目标 700 kbps。
+    /// 恢复到用户限定的 1280×720 需要 599040 bps；推回原屏却要 756288 bps。
+    #[test]
+    fn fixed_limit_changes_only_the_size_that_has_to_fit() {
+        fn sender() -> MediaSender {
+            let mut tx = MediaSender::detached(
+                SenderConfig {
+                    start_bps: 1_000_000,
+                    min_bps: 100_000,
+                    max_bps: 30_000_000,
+                    profile: Profile::WIRELESS,
+                    ..cfg()
+                },
+                Codec::H264,
+            );
+            tx.screen_changed(Time(0));
+            tx.scale
+                .on_keyframe(500, 4_666, (720, 404), Some(1_750_000));
+            tx.scale.on_key_delivered(18_000, 4_000);
+            assert_eq!(tx.rate_bps(), 700_000);
+            tx
+        }
+        let limit = crate::scale::ViewLimit::ALL[0].request();
+        let mut tx = sender();
+        tx.set_view(Some(limit));
+        assert_eq!(tx.start_frame(Time(30_000), 4_000).scale_permille, 1000);
+        assert_eq!(tx.encode_size((1440, 810)), (1280, 720));
+        for other in [
+            None,
+            Some((390, 844)),
+            Some((0, 0xfffe)),
+            Some(crate::scale::ViewLimit::ALL[1].request()),
+        ] {
+            let mut tx = sender();
+            tx.set_view(Some(limit));
+            tx.set_view(other);
+            assert_eq!(tx.start_frame(Time(30_000), 4_000).scale_permille, 500);
+        }
+        let mut tx = sender();
+        tx.set_view(Some(limit));
+        assert_eq!(tx.scale.decide(Time(40_000), 599_039, false), 500);
+        assert_eq!(tx.scale.decide(Time(40_000), 599_040, true), 500);
+        assert_eq!(tx.scale.decide(Time(40_000), 599_040, false), 1000);
+    }
+
     /// 真实重放的输入：起步关键帧确认含一次重传，较低的完成速率不能压住后来的逐包证据。
     #[test]
     fn packet_capacity_evidence_releases_an_ack_limited_startup() {
