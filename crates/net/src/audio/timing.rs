@@ -1,4 +1,6 @@
 //! 与 tests/audio.rs 同一音源和能量门槛。手动推进 10 ms 节拍，不用墙钟、线程调度或设备。
+#![allow(clippy::unwrap_used)]
+
 use super::*;
 
 const TICKS: u32 = 150;
@@ -73,4 +75,36 @@ fn stalled_delivery_preserves_the_raw_deficit_and_catch_up_measurements() {
         r.resume_ms,
         [100, 100, 100, 100, 90, 90, 80, 80, 70, 70, 60, 60]
     );
+}
+
+#[test]
+fn digital_silence_stays_silent_across_the_stall() {
+    let replay = replay(|_| vec![0; FRAME_SAMPLES]);
+    assert!(replay.energy.iter().all(|&x| x < 1.0));
+}
+
+#[test]
+fn a_real_mute_after_the_gap_takes_effect_without_replaying_old_audio() {
+    let replay = replay(|n| {
+        if n < 20 * FRAME {
+            tone_frame(n)
+        } else {
+            vec![0; FRAME_SAMPLES]
+        }
+    });
+    // 第 30 拍收到的静音仍带 Opus 转换重叠。下一帧起不得继续外推原来的音调。
+    assert!(replay.energy.iter().skip(31).all(|&x| x < 1e5));
+}
+
+#[test]
+fn marker_captured_at_recovery_is_not_advanced_or_delayed_by_concealment() {
+    let replay = replay(|n| {
+        if n < 30 * FRAME {
+            vec![0; FRAME_SAMPLES]
+        } else {
+            tone_frame(n)
+        }
+    });
+    // 第 30 拍的标记前仍排着 21..29。第 20 包已迟到，不能再消费。
+    assert_eq!(replay.energy.iter().position(|&x| x > 1e5), Some(39));
 }
