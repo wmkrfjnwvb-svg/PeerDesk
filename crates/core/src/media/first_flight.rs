@@ -26,29 +26,39 @@ pub enum FlightPolicy {
     ArrivalClock,
     /// 保留三片同批原始数据测量，在收到速率证据前限制额外发送。
     ShortTrain,
+    /// 三片起步并用同批原片的后续交付约束尾部重传。
+    ShortProgress,
+    /// 保留原来的首批大小，单独检验尾部重传。
+    ArrivalProgress,
 }
 
 impl FlightPolicy {
+    fn short_train(self) -> bool {
+        matches!(self, Self::ShortTrain | Self::ShortProgress)
+    }
+
+    fn follows_progress(self) -> bool {
+        matches!(self, Self::ShortProgress | Self::ArrivalProgress)
+    }
+
     fn measures_train(self) -> bool {
-        matches!(self, Self::ArrivalClock | Self::ShortTrain)
+        self.short_train() || matches!(self, Self::ArrivalClock | Self::ArrivalProgress)
     }
 
     fn owns_probe(self) -> bool {
-        matches!(self, Self::Windowed | Self::ArrivalClock | Self::ShortTrain)
+        self.measures_train() || self == Self::Windowed
+    }
+
+    fn counts_repairs(self) -> bool {
+        self.owns_probe()
+            || matches!(
+                self,
+                Self::Wire | Self::Paced | Self::ColdLoss | Self::Stalled
+            )
     }
 
     fn observes_deadline(self) -> bool {
-        matches!(
-            self,
-            Self::Deadline
-                | Self::Wire
-                | Self::Paced
-                | Self::ColdLoss
-                | Self::Stalled
-                | Self::Windowed
-                | Self::ArrivalClock
-                | Self::ShortTrain
-        )
+        self.counts_repairs() || self == Self::Deadline
     }
 }
 
@@ -84,6 +94,8 @@ pub(super) struct FirstFlight {
     deadline: Time,
     newest_ack: Option<Time>,
     report_lag: u64,
+    // 两端时钟只和自身比较。前者用于去掉旧报告，后者用于计算本地等待。
+    last_arrival: Option<(Time, Time)>,
     samples: Vec<(Time, Time, u32)>,
 }
 
@@ -107,6 +119,7 @@ impl FirstFlight {
             deadline: Time::ZERO,
             newest_ack: None,
             report_lag: 0,
+            last_arrival: None,
             samples: Vec::new(),
         }
     }
@@ -142,7 +155,7 @@ impl FirstFlight {
         // 仍按正速率发送，首批回报全部丢失也能继续。局域网短往返保留原行为。
         if self.policy.measures_train() && rtt_us > crate::pacer::BURST_US {
             // 三片同时发出后，只再给一个包每 RTT 的额度。没有报告仍会继续发送。
-            let packets = if self.policy == FlightPolicy::ShortTrain {
+            let packets = if self.policy.short_train() {
                 1
             } else {
                 crate::pacer::MIN_BURST_PACKETS.saturating_sub(1)
@@ -161,7 +174,7 @@ impl FirstFlight {
         now: Time,
         pacer: &mut crate::pacer::Pacer,
     ) -> Vec<super::Outgoing> {
-        if self.initial_train && self.policy == FlightPolicy::ShortTrain {
+        if self.initial_train && self.policy.short_train() {
             pacer.pop_train(now, self.pace)
         } else {
             pacer.pop_ready(now, self.pace)
@@ -180,13 +193,34 @@ impl FirstFlight {
         if self.newest_ack.is_some_and(|at| at > sent) {
             0
         } else if self.policy.measures_train() {
-            self.report_lag.clamp(rtt, rtt.saturating_mul(2))
+            let delay = self.report_lag.clamp(rtt, rtt.saturating_mul(2));
+            let Some((_, reported)) = self.last_arrival else {
+                return delay;
+            };
+            // NACK 会同时列出在途尾片。只有原片继续交付才等下一片的串行化时间，
+            // 等待不能超过起步预算。调用方另计往返和队列时延。
+            let wire = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
+            let interval = wire.saturating_mul(8_000_000) / self.pace.max(1);
+            let progress = reported.plus(interval).since(sent);
+            delay.max(progress.min(self.deadline.since(sent).saturating_sub(rtt)))
         } else {
             rtt
         }
     }
 
     pub fn report(&mut self, now: Time, results: &[PacketResult]) {
+        if self.policy.follows_progress() {
+            let latest = results
+                .iter()
+                .filter(|r| r.sent.frame == Some(1) && r.sent.kind == PacketKind::Media)
+                .filter_map(|r| r.recv_time)
+                .max();
+            if let Some(at) = latest {
+                if self.last_arrival.is_none_or(|(prior, _)| at > prior) {
+                    self.last_arrival = Some((at, now));
+                }
+            }
+        }
         let ack = results
             .iter()
             .filter(|r| r.sent.frame == Some(1) && r.recv_time.is_some())
@@ -205,16 +239,7 @@ impl FirstFlight {
             // 只在首个 IDR 未闭合时存在。此时重传也经过同一节奏器和路径。
             // 每个发送序号由历史结算一次。重传只提供速度证据，不消除未确认的原图字节。
             let original = result.sent.frame == Some(1);
-            let repair = matches!(
-                self.policy,
-                FlightPolicy::Wire
-                    | FlightPolicy::Paced
-                    | FlightPolicy::ColdLoss
-                    | FlightPolicy::Stalled
-                    | FlightPolicy::Windowed
-                    | FlightPolicy::ArrivalClock
-                    | FlightPolicy::ShortTrain
-            ) && result.sent.kind == PacketKind::Retransmit;
+            let repair = self.policy.counts_repairs() && result.sent.kind == PacketKind::Retransmit;
             if !original && !repair {
                 continue;
             }
@@ -265,13 +290,8 @@ impl FirstFlight {
         self.saw_stretch |= stretched;
         let can_probe = self.policy == FlightPolicy::Paced
             || (self.policy == FlightPolicy::ColdLoss && !self.saw_stretch)
-            || (matches!(
-                self.policy,
-                FlightPolicy::Stalled
-                    | FlightPolicy::Windowed
-                    | FlightPolicy::ArrivalClock
-                    | FlightPolicy::ShortTrain
-            ) && !self.saw_stretch
+            || ((self.policy.owns_probe() || self.policy == FlightPolicy::Stalled)
+                && !self.saw_stretch
                 && !self.fits(now));
         if stretched {
             self.pace = self.pace.min(bps.saturating_mul(95) / 100).max(1);
@@ -719,7 +739,7 @@ mod tests {
     #[test]
     fn advancing_train_does_not_resend_the_tail_while_each_original_is_arriving() {
         // ms-02683，51 ms 往返。186 kbps 上仅一片的串行化就需约 52 ms。
-        let mut flight = FirstFlight::new(35_709, 700_000, 30_000_000, FlightPolicy::ShortTrain)
+        let mut flight = FirstFlight::new(35_709, 700_000, 30_000_000, FlightPolicy::ShortProgress)
             .with_capture_time(Time::ZERO)
             .initial_window(51_000, 1_000_000);
         let mut packets = report(52_000);
@@ -737,6 +757,22 @@ mod tests {
         assert!(grace < 300_000);
         flight.report(Time(310_000), &packets[3..4]);
         assert_eq!(flight.resend_delay(Time::ZERO, 51_000), 0);
+    }
+
+    #[test]
+    fn tail_clock_rejects_repair_samples_and_does_not_extend_the_start_budget() {
+        let mut flight =
+            FirstFlight::new(35_709, 700_000, 30_000_000, FlightPolicy::ArrivalProgress)
+                .with_capture_time(Time::ZERO)
+                .initial_window(51_000, 1_000_000);
+        let mut batch = report(52_000);
+        batch[0].sent.kind = PacketKind::Retransmit;
+        flight.report(Time(190_000), &batch[..1]);
+        assert_eq!(flight.last_arrival, None);
+        flight.report(Time(2_996_000), &batch[1..2]);
+        assert_eq!(flight.resend_delay(Time(10_000), 51_000), 2_939_000);
+        assert_eq!(flight.resend_delay(Time(3_000_000), 51_000), 102_000);
+        assert_eq!(flight.resend_delay(Time(10_000), u64::MAX), u64::MAX);
     }
 
     #[test]
