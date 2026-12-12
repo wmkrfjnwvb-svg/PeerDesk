@@ -2299,8 +2299,13 @@ async fn paused_view_rejects_late_file_offers_writes_and_progress() {
     assert_eq!(clip.change_count(), paused);
     assert!(clip.publish(offer.clone()).is_err());
     assert!(clip.materialize(&Clip::text("late"), &dir).is_err());
+    // 已经交付的文件不可追溯撤销，迟到的另一项未完成任务必须立即取消。
     clip.note(ClipNote::Transfer(task.clone()));
-    assert!(task.cancelled());
+    assert_eq!(task.result(), Some(Ok(())));
+    assert!(!task.cancelled());
+    let pending = peerdesk_net::clipsync::FileTransfer::inline(vec!["late".into()], 8);
+    clip.note(ClipNote::Transfer(pending.clone()));
+    assert!(pending.cancelled());
     assert!(local.notes.lock().unwrap().is_empty());
     assert_eq!(local.writes.load(Ordering::Relaxed), 1);
     mode.toggle(|| {});

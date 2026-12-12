@@ -68,9 +68,13 @@ impl FileTransfer {
     pub fn bytes(&self) -> (u64, u64) {
         self.0.progress.get()
     }
-    /// 取消当前传输，保留连接。
+    /// 取消当前传输，保留连接。已经交给系统的结果不能再撤回。
     pub fn cancel(&self) {
-        self.0.progress.cancel();
+        let mut result = self.0.result.lock().unwrap_or_else(PoisonError::into_inner);
+        if result.is_none() {
+            self.0.progress.cancel();
+            *result = Some(Err("已取消".into()));
+        }
     }
     /// 用户是否已取消。
     #[must_use]
@@ -86,13 +90,13 @@ impl FileTransfer {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
-    pub(super) fn finish(&self, result: Result<(), String>) {
-        let _ = self
-            .0
-            .result
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert(result);
+    // 磁盘写入和取消来自不同线程。先登记的结果同时决定界面显示和系统能否拿到路径。
+    pub(super) fn finish<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        let mut status = self.0.result.lock().unwrap_or_else(PoisonError::into_inner);
+        status
+            .get_or_insert_with(|| result.as_ref().map(|_| ()).map_err(Clone::clone))
+            .clone()
+            .and(result)
     }
     pub(super) fn advance(&self, n: u64) {
         self.0.progress.done.fetch_add(n, Ordering::Relaxed);
