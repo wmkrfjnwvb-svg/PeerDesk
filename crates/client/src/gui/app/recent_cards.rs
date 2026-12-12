@@ -55,16 +55,7 @@ pub(super) fn grid(
                                         &row.title,
                                     )
                                 });
-                                // 鼠标保持双击打开。Tab 选中卡片后，回车、空格和读屏激活走同一个主动作。
-                                let keyboard =
-                                    hit.clicked() && !hit.clicked_by(egui::PointerButton::Primary);
-                                if keyboard || hit.double_clicked() {
-                                    if state.remote || row.primary == history::Primary::Connect {
-                                        acts.push(Act::Connect(row.id));
-                                    } else if keyboard {
-                                        acts.push(Act::Reason(row.id));
-                                    }
-                                }
+                                super::activate_device(&hit, row, state, acts);
                             });
                         }
                     });

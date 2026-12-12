@@ -3,6 +3,9 @@
 //! 只画控件、把操作交给会话线程；逻辑在同目录的其他模块里。
 
 mod appearance;
+mod device_menu;
+#[cfg(test)]
+mod device_tests;
 mod recent_cards;
 
 use std::io::Write;
@@ -2862,96 +2865,6 @@ impl App {
     }
 }
 
-/// 设备菜单的内容（设备行的“…”和右键用；`groups` 是现有分组：编号、深度、名字）。
-fn device_menu_ui(
-    ui: &mut egui::Ui,
-    s: &Strings,
-    device: &Device,
-    groups: &[(Id, usize, String)],
-    open: OpenState,
-    acts: &mut Vec<Act>,
-) {
-    theme::menu_spacing(ui);
-    {
-        let id = device.id;
-        let favorite = if device.favorite {
-            s.remove_favorite
-        } else {
-            s.add_favorite
-        };
-        if ui.button(favorite).clicked() {
-            acts.push(Act::Favorite(id, !device.favorite));
-        }
-        // 已打开的功能：前面是对勾，说明是切到前台
-        let (glyph, tip) = if open.terminal {
-            (icon::CHECK, s.open_tip.replace("{name}", s.row_terminal))
-        } else {
-            (icon::TERMINAL_WINDOW, s.terminal_after_connect.to_owned())
-        };
-        if ui
-            .button(format!("{glyph}  {}", s.row_terminal))
-            .on_hover_text(tip)
-            .clicked()
-        {
-            acts.push(Act::Terminal(id));
-        }
-        let glyph = if open.files {
-            icon::CHECK
-        } else {
-            icon::FOLDER
-        };
-        let files = ui.button(format!("{glyph}  {}", s.row_files));
-        if open.files {
-            let _ = files
-                .clone()
-                .on_hover_text(s.open_tip.replace("{name}", s.row_files));
-        }
-        if files.clicked() {
-            acts.push(Act::Files(id));
-        }
-        if ui.button(s.rename).clicked() {
-            acts.push(Act::Edit(Editing::RenameDevice(id)));
-        }
-        // 下级菜单的箭头用自己的图标：egui 默认的箭头字符我们的字体里没有
-        let button = egui::Button::new(s.move_to_group).right_text(icon::CARET_RIGHT);
-        egui::containers::menu::SubMenuButton::from_button(button).ui(ui, |ui| {
-            let here = |on: bool, label: String| {
-                if on {
-                    format!("{}  {label}", icon::CHECK)
-                } else {
-                    label
-                }
-            };
-            if ui
-                .button(here(device.group.is_none(), s.ungrouped.to_owned()))
-                .clicked()
-            {
-                acts.push(Act::Move(id, None));
-            }
-            for (group, depth, name) in groups {
-                let label = format!("{}{name}", "    ".repeat(*depth));
-                if ui
-                    .button(here(device.group == Some(*group), label))
-                    .clicked()
-                {
-                    acts.push(Act::Move(id, Some(*group)));
-                }
-            }
-            ui.separator();
-            if ui.button(s.new_group).clicked() {
-                acts.push(Act::Edit(Editing::NewGroup { parent: None }));
-            }
-        });
-        if ui.button(s.copy_address).clicked() {
-            acts.push(Act::Copy(id));
-        }
-        ui.separator();
-        if ui.button(s.forget_device).clicked() {
-            acts.push(Act::Forget(id));
-        }
-    }
-}
-
 impl App {
     /// 分组那一行：折叠箭头、名称、里面有几台；点一下折叠或展开，菜单里新建下级、改名、删除。
     fn group_row(
@@ -2982,14 +2895,21 @@ impl App {
             egui::Stroke::new(size::LINE, p.line_soft),
         );
         let menu = |ui: &mut egui::Ui, acts: &mut Vec<Act>| {
-            if ui.button(s.new_subgroup).clicked() {
+            device_menu::layout(ui);
+            if ui
+                .add(device_menu::item(p, icon::FOLDER_PLUS, s.new_subgroup))
+                .clicked()
+            {
                 acts.push(Act::Edit(Editing::NewGroup { parent: Some(id) }));
             }
-            if ui.button(s.rename).clicked() {
+            if ui
+                .add(device_menu::item(p, icon::KEYBOARD, s.rename))
+                .clicked()
+            {
                 acts.push(Act::Edit(Editing::RenameGroup(id)));
             }
             ui.separator();
-            if ui.button(s.delete_group).clicked() {
+            if ui.add(device_menu::remove(p, s.delete_group)).clicked() {
                 acts.push(Act::DeleteGroup(id));
             }
         };
@@ -4269,7 +4189,9 @@ fn history_row(
         egui::vec2(ui.available_width(), size::DEVICE_ROW),
         egui::Sense::click(),
     );
-    let hot = ui.rect_contains_pointer(rect.with_max_y(rect.bottom() - 1.0));
+    let hot = ui.rect_contains_pointer(rect.with_max_y(rect.bottom() - 1.0))
+        || response.has_focus()
+        || response.context_menu_opened();
     if hot {
         ui.painter().rect_filled(rect, 0.0, p.row_hover);
     }
@@ -4315,8 +4237,14 @@ fn history_row(
         // 设备页：“…”菜单（改名、移到分组、复制设备码、删除），右键同一份
         let tip = s.more_actions.replace("{name}", &row.title);
         let more = theme::quiet_icon(&mut cell, p, icon::DOTS_THREE, &tip);
-        let _ =
-            egui::Popup::menu(&more).show(|ui| device_menu_ui(ui, s, device, groups, open, acts));
+        let menu = device_menu::DeviceMenu {
+            device,
+            groups,
+            row,
+            open,
+        };
+        let _ = egui::Popup::menu(&more).show(|ui| menu.show(ui, p, s, acts));
+        response.context_menu(|ui| menu.show(ui, p, s, acts));
     } else if theme::quiet_icon(&mut cell, p, icon::X, s.recent_remove_tip).clicked() {
         acts.push(Act::RemoveHistory(row.id));
     }
@@ -4418,6 +4346,7 @@ fn history_row(
             .max_rect(names)
             .layout(Layout::top_down(Align::LEFT)),
     );
+    text_cell.style_mut().interaction.selectable_labels = false;
     text_cell.spacing_mut().item_spacing.y = 0.0;
     text_cell.add(egui::Label::new(text(&row.title, font::BODY, Weight::Medium)).truncate());
     text_cell
@@ -4427,8 +4356,19 @@ fn history_row(
         )
         .on_hover_text(&row.status_detail);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &row.title));
-    if response.double_clicked() && row.primary == history::Primary::Connect {
+    activate_device(&response, row, open, acts);
+}
+
+/// 指针双击打开连接。键盘和读屏软件触发当前主操作，离线时可查看原因。
+fn activate_device(hit: &egui::Response, row: &history::Row, open: OpenState, acts: &mut Vec<Act>) {
+    let keyboard = hit.clicked() && !hit.clicked_by(egui::PointerButton::Primary);
+    if !keyboard && !hit.double_clicked() {
+        return;
+    }
+    if open.remote || row.primary == history::Primary::Connect {
         acts.push(Act::Connect(row.id));
+    } else if keyboard {
+        acts.push(Act::Reason(row.id));
     }
 }
 
