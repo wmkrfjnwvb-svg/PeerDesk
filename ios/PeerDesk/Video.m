@@ -1,18 +1,19 @@
 #import "Bridge.h"
 
-@interface PDVideo ()
+@interface PDStream ()
 @property(atomic, readwrite) CGSize pictureSize;
 @end
 
-@implementation PDVideo {
+@implementation PDStream {
     AVSampleBufferVideoRenderer *_renderer;
     CMVideoFormatDescriptionRef _format;
     NSData *_sps;
     NSData *_pps;
 }
 
-- (instancetype)init {
+- (instancetype)initWithGeneration:(int64_t)generation {
     if ((self = [super init])) {
+        _generation = generation;
         _layer = [[AVSampleBufferDisplayLayer alloc] init];
         _layer.videoGravity = AVLayerVideoGravityResizeAspect;
         _renderer = _layer.sampleBufferRenderer;
@@ -84,6 +85,34 @@
     if (_renderer.status == AVQueuedSampleBufferRenderingStatusFailed) return NO;
     self.pictureSize = CGSizeMake(packet->width, packet->height);
     return YES;
+}
+@end
+
+@interface PDVideo ()
+@property(atomic, strong, readwrite, nullable) PDStream *stream;
+@end
+
+@implementation PDVideo
+- (BOOL)accept:(const PDPacket *)packet {
+    // 只在解码端串行交接。主线程读原子快照，不等待解码或复用旧图层。
+    @synchronized (self) {
+        PDStream *current = self.stream;
+        int64_t generation = packet->generation;
+        if (generation <= 0 || generation < current.generation) return NO;
+        if (generation == current.generation) return [current accept:packet];
+        if (!packet->key) return NO;
+
+        // 首帧可能先于事件轮询到达。每次连接仅在这里创建一次新的图层。
+        __block PDStream *next = nil;
+        void (^create)(void) = ^{
+            next = [[PDStream alloc] initWithGeneration:generation];
+        };
+        if (NSThread.isMainThread) create();
+        else dispatch_sync(dispatch_get_main_queue(), create);
+        if (![next accept:packet]) return NO;
+        self.stream = next;
+        return YES;
+    }
 }
 @end
 
