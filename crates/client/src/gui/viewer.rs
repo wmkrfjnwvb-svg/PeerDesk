@@ -358,6 +358,13 @@ impl Viewer {
             .map_or_else(|| self.handle.counts(), RelayDemo::counts)
     }
 
+    /// 主窗口状态栏使用的真实中继流量；截图演示会话不对外报用量。
+    pub(crate) fn relay_usage_bytes(&self) -> Option<u64> {
+        self.demo
+            .is_none()
+            .then(|| self.handle.counts().relay_bytes)
+    }
+
     /// 重试：用原来的目标和密码重新连一次（窗口不关，画面区回到“连接中”）。
     /// 没有重连办法（不是从设备列表发起的）时什么都不做；界面上也不画“重试”按钮。
     fn retry(&mut self) {

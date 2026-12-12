@@ -275,7 +275,7 @@ impl Palette {
     /// 浅色（设计稿）。
     pub const LIGHT: Self = Self {
         dark: false,
-        bg: Color32::from_rgb(0xF4, 0xF5, 0xF7),
+        bg: Color32::WHITE,
         surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         ink: Color32::from_rgb(0x15, 0x18, 0x1D),
         on_ink: Color32::from_rgb(0xFF, 0xFF, 0xFF),

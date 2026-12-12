@@ -21,8 +21,8 @@ use super::book::{Book, Device, Id, Row};
 use super::form::{parse_pin, parse_port, ConnectForm, Target, DEFAULT_PORT};
 use super::history::{self, Undo};
 use super::home::{
-    book_error, connect_line, host_badge, nat_hint, server_badge, unix_now, Editing, HostBadge,
-    KnownDevice, LineAction, Tab,
+    book_error, connect_line, host_badge, server_badge, unix_now, Editing, HostBadge, KnownDevice,
+    LineAction, Tab,
 };
 use super::i18n::{effective_lang, save_lang_choice, saved_lang, strings, LangChoice, Strings};
 use super::launch::{Intent, Known, Plan, Quiet, Tool};
@@ -36,10 +36,9 @@ use super::state::{HostPhase, Status};
 use super::stats::short_fingerprint;
 use super::theme::{
     big_input, brand_mark, danger_button, dot, empty_state, font, group_heading, icon, icon_button,
-    link_button, muted, nav_item, notice, open_button, open_icon_button, pad, page_title, panel,
-    pill, primary_button, radius, row_primary_button, search_input, secondary_button,
-    section_title, segmented, size, space, spaced, text, toggle, Appearance, ControlSize, Palette,
-    Signal, Weight,
+    link_button, muted, nav_item, notice, open_button, open_icon_button, pad, panel, pill,
+    primary_button, radius, row_primary_button, search_input, secondary_button, section_title,
+    segmented, size, space, spaced, text, toggle, Appearance, ControlSize, Palette, Signal, Weight,
 };
 use super::update;
 use super::viewer::Viewer;
@@ -477,28 +476,54 @@ impl App {
         }
     }
 
-    /// 页面标题行：左边标题，右上角“更多”（…）。
-    fn page_header(&mut self, ui: &mut egui::Ui, p: &Palette, title: &str) {
-        self.page_header_with(ui, p, title, |_, _| {});
-    }
-
-    /// 同上，“更多”左边还可以放别的（例如设备页的“连接”按钮）。
-    fn page_header_with(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        title: &str,
-        extra: impl FnOnce(&mut Self, &mut egui::Ui),
-    ) {
+    /// 公共品牌栏：全局“更多”在页面切换时保持固定位置。
+    fn app_header(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal(|ui| {
-            ui.set_min_height(size::CONTROL);
-            let _ = page_title(ui, title);
+            ui.spacing_mut().item_spacing.x = space::S10;
+            let brand = ui
+                .horizontal(|ui| {
+                    let _ = brand_mark(ui, p, font::ICON_LARGE + space::S6);
+                    ui.label(text("PeerDesk", font::SUBTITLE, Weight::Semibold));
+                })
+                .response
+                .interact(egui::Sense::click());
+            let tip = format!(
+                "{} (v{} · {})",
+                self.s.open_website_tip,
+                env!("CARGO_PKG_VERSION"),
+                env!("PEERDESK_COMMIT")
+            );
+            let brand = brand.on_hover_text(tip);
+            brand.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Link, true, self.s.open_website_tip)
+            });
+            if brand.clicked() {
+                open_url(update::WEBSITE);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.more_menu(ui, p);
-                extra(self, ui);
+                match self.page {
+                    Page::Devices => {
+                        let label = format!("{}  {}", icon::PLUS, self.s.connect);
+                        if primary_button(ui, p, &label, ControlSize::Medium, true).clicked() {
+                            self.page = Page::Home;
+                            self.focus_addr = true;
+                        }
+                    }
+                    Page::Transfers => {
+                        let can = self.can_open_files();
+                        let tip = if can { "" } else { self.s.files_need_session };
+                        if secondary_button(ui, p, self.s.open_files, ControlSize::Medium, can)
+                            .on_disabled_hover_text(tip)
+                            .clicked()
+                        {
+                            self.open_file_manager();
+                        }
+                    }
+                    Page::Home | Page::Settings | Page::Permissions => {}
+                }
             });
         });
-        ui.add_space(space::S12);
     }
 
     /// 右上角“更多”：检查更新（结果就地显示在菜单里，不弹窗）和官网。
@@ -1320,18 +1345,7 @@ impl App {
 
     /// 设备页：设备簿（最近、收藏、分组、同一网络）。
     fn devices_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
-        let mut connect = false;
-        self.page_header_with(ui, p, s.devices_title, |_, ui| {
-            let label = format!("{}  {}", icon::PLUS, s.connect);
-            connect = primary_button(ui, p, &label, ControlSize::Medium, true).clicked();
-        });
-        // “连接”：回到首页，光标放进设备码输入框
-        if connect {
-            self.page = Page::Home;
-            self.focus_addr = true;
-        }
         // 最近、收藏的列表自己滚；分组、同一网络没有内层滚动，这里整块滚（始终只有一个滚动区域）
         if matches!(self.tab, Tab::Recent | Tab::Favorites) {
             self.devices_section(ui, p);
@@ -1344,18 +1358,7 @@ impl App {
 
     /// 传输页：所有传输任务的列表（和粘贴文件的进度窗口、文件管理里是同一份数据），右上角开文件管理。
     fn transfers_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
-        self.page_header_with(ui, p, s.transfers_title, |app, ui| {
-            let can = app.can_open_files();
-            let tip = if can { "" } else { s.files_need_session };
-            if secondary_button(ui, p, s.open_files, ControlSize::Medium, can)
-                .on_disabled_hover_text(tip)
-                .clicked()
-            {
-                app.open_file_manager();
-            }
-        });
         self.files.transfers_list(ui, p);
     }
 
@@ -2810,9 +2813,7 @@ impl App {
 
     /// 首页：这台电脑、连接远程电脑，下面是最近连接（列表自己滚动）。
     fn home_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
-        self.page_header(ui, p, s.home_title);
         self.update_notice(ui, p);
         self.permission_guide(ui, p);
         // 新的一帧：上一帧两张卡片里较高的那个，是这一帧的最小高度（见 `card`）
@@ -2887,7 +2888,6 @@ impl App {
     /// 内容比窗口高时整页滚动，滚动条一直显示（见 `update` 里的 `ScrollArea`）。
     fn settings_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
-        self.page_header(ui, p, s.nav_settings);
         ui.set_max_width(SETTINGS_CONTENT_WIDTH.min(ui.available_width()));
         for (i, group) in SettingsGroup::ALL.into_iter().enumerate() {
             group_heading(ui, p, group.glyph(), group.label(s), i == 0);
@@ -3409,7 +3409,7 @@ impl App {
         });
     }
 
-    /// 左侧导航栏：首页、设备、传输（带进行中数量）、设置；底部服务器和网络状态、语言和外观、品牌。
+    /// 左侧导航栏：首页、设备、传输（带进行中数量）、设置；底部显示紧凑的偏好和状态。
     fn sidebar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         ui.add_space(space::S16);
@@ -3447,46 +3447,31 @@ impl App {
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             ui.spacing_mut().item_spacing.y = space::S2;
             ui.add_space(space::S8);
-            // 从下往上排：品牌块、语言和外观、中继额度、分隔线、网络、服务器
-            let brand = ui
-                .horizontal(|ui| {
-                    ui.add_space(space::S4);
-                    ui.spacing_mut().item_spacing.x = space::S10;
-                    let _ = brand_mark(ui, p, font::ICON_LARGE + space::S6);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(text("PeerDesk", font::BODY, Weight::Semibold));
-                        let version = s
-                            .brand_site
-                            .replace("{version}", &update::version_caption());
-                        ui.label(text(version, font::CAPTION, Weight::Regular).color(p.muted));
-                    });
-                })
-                .response
-                .interact(egui::Sense::click());
-            let tip = format!(
-                "{} (v{} · {})",
-                s.open_website_tip,
-                env!("CARGO_PKG_VERSION"),
-                env!("PEERDESK_COMMIT")
-            );
-            let brand = brand.on_hover_text(tip);
-            brand.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Link, true, s.open_website_tip)
-            });
-            if brand.hovered() {
-                ui.painter().text(
-                    egui::pos2(brand.rect.right() - space::S8, brand.rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    icon::ARROW_SQUARE_OUT,
-                    theme::font_id(font::ICON, Weight::Regular),
-                    p.muted,
-                );
+            // 偏好与服务器状态集中在底部；中继流量只显示真实的已打开会话累计值。
+            let mut relay_bytes = 0_u64;
+            let mut has_real_session = false;
+            for (viewer, _) in &self.views {
+                if let Some(bytes) = viewer.relay_usage_bytes() {
+                    relay_bytes = relay_bytes.saturating_add(bytes);
+                    has_real_session = true;
+                }
             }
-            if brand.clicked() {
-                open_url(update::WEBSITE);
+            if has_real_session {
+                ui.horizontal(|ui| {
+                    ui.add_space(space::S10);
+                    ui.label(
+                        text(
+                            s.relay_sidebar_usage
+                                .replace("{size}", &super::files::size_text(relay_bytes)),
+                            font::CAPTION,
+                            Weight::Regular,
+                        )
+                        .color(p.muted),
+                    )
+                    .on_hover_text(s.relay_sidebar_usage_hint);
+                });
+                ui.add_space(space::S4);
             }
-            ui.add_space(space::S6);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S4;
                 self.language_menu(ui, p);
@@ -3494,41 +3479,15 @@ impl App {
                     self.appearance_switch(ui, p);
                 });
             });
-            // 语言、外观那一行上面：中继额度（1.0 预览版不计费；连的是自建服务器时写“自建服务器”）
-            ui.add_space(space::S4);
-            ui.horizontal(|ui| {
-                ui.add_space(space::S10);
-                let line = super::relay::sidebar_line(self.server.is_custom(), s);
-                ui.add(
-                    egui::Label::new(text(line, font::CAPTION, Weight::Regular).color(p.muted))
-                        .wrap(),
-                )
-                .on_hover_text(s.relay_hint);
-            });
             ui.add_space(space::S6);
-            ui.separator();
-            let indent = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-                ui.horizontal(|ui| {
-                    ui.add_space(space::S10);
-                    add(ui);
-                });
-            };
-            if let Some(hint) = nat_hint(self.net.as_ref(), s) {
-                indent(ui, &mut |ui| {
-                    // 英文这句比侧边栏宽：换行，不把侧边栏撑宽
-                    ui.add(
-                        egui::Label::new(text(hint, font::CAPTION, Weight::Regular).color(p.muted))
-                            .wrap(),
-                    );
-                });
-            }
             let registered = self.device_code.is_some()
                 || self
                     .service
                     .as_ref()
                     .is_some_and(|st| st.running && st.code.is_some());
             let (label, signal) = server_badge(self.server.server(s).is_ok(), registered, s);
-            indent(ui, &mut |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(space::S10);
                 ui.spacing_mut().item_spacing.x = space::S8;
                 let _ = dot(ui, p, signal);
                 ui.add(egui::Label::new(text(label, font::SMALL, Weight::Regular)).wrap());
@@ -3626,6 +3585,15 @@ impl eframe::App for App {
         self.poll_update(ctx);
 
         let p = Palette::of(ctx);
+        egui::TopBottomPanel::top("app-header")
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(pad(space::S16, space::S8)),
+            )
+            .show(ctx, |ui| self.app_header(ui, &p));
         egui::SidePanel::left("nav")
             .resizable(false)
             .show_separator_line(false)
@@ -3651,7 +3619,7 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
                 left: MAIN_MARGIN,
                 right: MAIN_MARGIN,
-                top: 36,
+                top: 16,
                 bottom: 28,
             }))
             .show(ctx, |ui| {

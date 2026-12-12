@@ -851,7 +851,6 @@ pub struct Strings {
     /// 语言菜单里的全名。
     pub lang_menu_en: &'static str,
     /// 侧栏底部品牌块第二行。
-    pub brand_site: &'static str,
     /// 品牌块的提示。
     pub open_website_tip: &'static str,
     /// 页面右上角“更多”按钮的名字。
@@ -894,8 +893,6 @@ pub struct Strings {
     pub update_err_busy: &'static str,
     /// 更多菜单：官网。
     pub website: &'static str,
-    /// 首页标题。
-    pub home_title: &'static str,
     /// 这台电脑卡片的说明。
     pub home_this_hint: &'static str,
     /// 密码说明。
@@ -952,10 +949,6 @@ pub struct Strings {
     pub kind_ip: &'static str,
     /// 第二行：地址类型。
     pub kind_code: &'static str,
-    /// 设备页标题。
-    pub devices_title: &'static str,
-    /// 传输页标题。
-    pub transfers_title: &'static str,
     /// 侧栏徽标的无障碍名称。
     pub transfers_count: &'static str,
     /// 传输窗口和传输页的标题。
@@ -1057,6 +1050,10 @@ pub struct Strings {
     pub relay_preview_short: &'static str,
     /// 主窗口左下角：连的是自建服务器。
     pub relay_own_server: &'static str,
+    /// 主窗口左下角：已打开会话的中继流量，`{size}` 是实际采样大小。
+    pub relay_sidebar_usage: &'static str,
+    /// 主窗口左下角中继流量说明。
+    pub relay_sidebar_usage_hint: &'static str,
     /// 工具条：这次访问经过中继的流量，`{size}` 是大小。
     pub relay_used: &'static str,
     /// 工具条建议：中继更快。
@@ -1429,8 +1426,7 @@ pub const ZH: Strings = Strings {
     diag_records_hint: "每次连接在本机记下一份小记录（延迟、码率、帧率、丢包等数字），用来改进连接质量。不记画面、键盘鼠标内容、地址、设备码和电脑名。只存在本机的 records 文件夹里，最近 20 次或 200 MB。",
     log_upload: "会话结束后上传诊断日志",
     log_upload_hint: "每次远程会话结束后，自动把这次会话的日志行和会话记录上传到这台设备用的 PeerDesk 服务器（设置里填了自己的服务器就传给它，没填就是官方服务器），用来找出并修复卡顿和连接问题。上传前会去掉 IP 地址、MAC 地址和 Wi-Fi 名称。不含画面、键盘鼠标内容和密码。不需要的话可以随时关掉，关掉后不再上传。",
-    font_fallback_missing:
-        "系统里没找到中文字体，文件名里的生僻字会显示成方框。装上思源黑体（Linux 上是 fonts-noto-cjk 包）再重新打开程序。",
+    font_fallback_missing: "系统里没找到中文字体，文件名里的生僻字会显示成方框。装上思源黑体（Linux 上是 fonts-noto-cjk 包）再重新打开程序。",
     this_pc: "这台电脑",
     allow_incoming: "允许别人连接",
     badge_waiting: "等别人连接",
@@ -1709,7 +1705,6 @@ pub const ZH: Strings = Strings {
     lang_short_en: "English",
     lang_menu_zh: "简体中文",
     lang_menu_en: "English",
-    brand_site: "{version}",
     open_website_tip: "用浏览器打开 PeerDesk 官网",
     more_menu: "更多",
     check_update: "检查更新",
@@ -1731,7 +1726,6 @@ pub const ZH: Strings = Strings {
     update_err_missing: "服务器上已经没有这个安装包，请重新检查更新",
     update_err_busy: "下载的人太多了，请再试一次",
     website: "官网",
-    home_title: "首页",
     home_this_hint: "把设备码和密码告诉对方，对方就能连接这台电脑。",
     home_password_note: "密码重启后不变，点刷新才换；换了以后旧密码马上失效，已经连着的会话不受影响。",
     home_connect_title: "连接远程电脑",
@@ -1760,8 +1754,6 @@ pub const ZH: Strings = Strings {
     view_reason: "查看原因",
     kind_ip: "IP 地址",
     kind_code: "设备码",
-    devices_title: "设备",
-    transfers_title: "传输",
     transfers_count: "{n} 个进行中",
     xfer_title: "传输",
     xfer_paste_head: "正在把 {n} 个文件粘贴到 {name}",
@@ -1814,6 +1806,8 @@ pub const ZH: Strings = Strings {
     badge_relay: "中继",
     relay_preview_short: "预览版 · 中继不计费",
     relay_own_server: "自建服务器",
+    relay_sidebar_usage: "本次中继 {size}",
+    relay_sidebar_usage_hint: "只统计当前打开的会话，关闭后不保留。",
     relay_used: "本次中继 {size}",
     suggest_relay_chip: "中继更快",
     suggest_direct_chip: "直连也通",
@@ -2054,8 +2048,7 @@ pub const EN: Strings = Strings {
     diag_records_hint: "Keeps a small record of each connection on this computer (latency, bitrate, frame rate, packet loss and similar numbers) to help improve connection quality. It never contains the screen, keyboard or mouse content, addresses, device codes or the computer name. Stored only in the records folder here: the last 20 sessions or 200 MB.",
     log_upload: "Upload diagnostic logs when a session ends",
     log_upload_hint: "When a remote session ends, this session's log lines and connection record are uploaded to the PeerDesk server this device uses (your own server if you set one in the settings, otherwise the official server), so lag and connection problems can be found and fixed. IP addresses, MAC addresses and Wi-Fi names are removed before upload. The screen, keyboard and mouse content and passwords are never included. You can turn this off at any time; nothing is uploaded once it is off.",
-    font_fallback_missing:
-        "No system CJK font was found, so rare characters in file names show as boxes. Install Noto Sans CJK (fonts-noto-cjk on Linux), then reopen the app.",
+    font_fallback_missing: "No system CJK font was found, so rare characters in file names show as boxes. Install Noto Sans CJK (fonts-noto-cjk on Linux), then reopen the app.",
     this_pc: "This computer",
     allow_incoming: "Allow incoming connections",
     badge_waiting: "Ready for connections",
@@ -2334,7 +2327,6 @@ pub const EN: Strings = Strings {
     lang_short_en: "English",
     lang_menu_zh: "简体中文",
     lang_menu_en: "English",
-    brand_site: "{version}",
     open_website_tip: "Open the PeerDesk website in your browser",
     more_menu: "More",
     check_update: "Check for updates",
@@ -2356,7 +2348,6 @@ pub const EN: Strings = Strings {
     update_err_missing: "The server no longer has this installer. Check for updates again later",
     update_err_busy: "The server is busy. Try again in a moment",
     website: "Website",
-    home_title: "Home",
     home_this_hint: "Give the device code and password to the other person and they can connect to this computer.",
     home_password_note: "The password stays the same after a restart; refresh it to change it. The old one stops working at once, but sessions already connected are not affected.",
     home_connect_title: "Connect to a remote computer",
@@ -2385,8 +2376,6 @@ pub const EN: Strings = Strings {
     view_reason: "See why",
     kind_ip: "IP address",
     kind_code: "Device code",
-    devices_title: "Devices",
-    transfers_title: "Transfers",
     transfers_count: "{n} in progress",
     xfer_title: "Transfers",
     xfer_paste_head: "Pasting {n} files to {name}",
@@ -2439,6 +2428,8 @@ pub const EN: Strings = Strings {
     badge_relay: "Relay",
     relay_preview_short: "Preview · relay is free",
     relay_own_server: "Self-hosted server",
+    relay_sidebar_usage: "Open session relay {size}",
+    relay_sidebar_usage_hint: "Includes open sessions only. Closing a session removes its usage.",
     relay_used: "Relayed {size}",
     suggest_relay_chip: "Relay is faster",
     suggest_direct_chip: "Direct works",
