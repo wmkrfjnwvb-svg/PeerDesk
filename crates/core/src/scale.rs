@@ -77,6 +77,8 @@ enum KeyEvidence {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScalePolicy {
     permille: u16,
+    /// 仅协商后的固定档位约束目标尺寸，普通窗口提示不限制恢复。
+    limit: Option<ViewLimit>,
     /// 最近一个关键帧：(按什么比例编的, 字节数, 原尺寸有多少像素)。
     last_key: Option<(u16, u64, u64)>,
     /// 最近一个关键帧的实测送达速度（比特每秒）：链路真实能送多快（码率估计在会话开始时
@@ -109,6 +111,7 @@ impl ScalePolicy {
     pub const fn new() -> Self {
         Self {
             permille: START_PERMILLE,
+            limit: None,
             last_key: None,
             delivered_bps: None,
             min_rtt_us: None,
@@ -126,6 +129,7 @@ impl ScalePolicy {
     pub const fn full() -> Self {
         Self {
             permille: FULL_PERMILLE,
+            limit: None,
             last_key: None,
             delivered_bps: None,
             min_rtt_us: None,
@@ -136,6 +140,10 @@ impl ScalePolicy {
             last_change: None,
             held: false,
         }
+    }
+
+    pub(crate) fn set_limit(&mut self, limit: Option<ViewLimit>) {
+        self.limit = limit;
     }
 
     /// 现在的比例（千分比）。
@@ -323,7 +331,13 @@ impl ScalePolicy {
         ) else {
             return false;
         };
-        let need = Self::full_rate(pixels);
+        // 实际编码结果保证不超过用户限框。保持关键帧送达、字节预算和
+        // 链路证据原判据，只对需要长期承载的像素数取已知上界。
+        let target = self.limit.map_or(pixels, |limit| {
+            let (w, h) = limit.size();
+            pixels.min(u64::from(w) * u64::from(h))
+        });
+        let need = Self::full_rate(target);
         let confirmed = matches!(self.evidence, KeyEvidence::ConfirmedUntil(t) if t >= now);
         let capacity = if self.link_limited && !confirmed {
             rate_bps.min(delivered)
