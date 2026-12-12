@@ -1,0 +1,293 @@
+//! 首图及滚动一帧的独立对照。完整颜色层和滚动索引均经压缩、再解码后才允许叠加。
+use super::{
+    decode, delta, io, luma_psnr, original_bytes, rgb_db, Filter, H264Decoder, Layer,
+    OpenH264Backend, Planes, Result, Samples, Screen, SliceQp, VideoDecoder, Write,
+    FRAME_HEADER_LEN, LIMIT, SHARP_DB,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Base,
+    Exact,
+    Half,
+    MatteHalf,
+    MatteFull,
+    MatteSoft,
+}
+
+#[derive(Default)]
+struct Mean {
+    rgb: [u32; 3],
+    n: u32,
+}
+
+impl Mean {
+    fn add(&mut self, p: u32) {
+        for (v, shift) in self.rgb.iter_mut().zip([16, 8, 0]) {
+            *v += (p >> shift) & 255;
+        }
+        self.n += 1;
+    }
+
+    fn pixel(self) -> Option<u32> {
+        (self.n > 0).then(|| {
+            self.rgb
+                .into_iter()
+                .fold(0, |p, c| (p << 8) | ((c + self.n / 2) / self.n))
+        })
+    }
+}
+
+// 只平均 H.264 负责的点。完全被覆盖的格子向内延拓相邻底图两圈，
+// 使 4:2:0 采色与双线性放大少混入底色。更深处固定中灰，避免引入纹理。
+fn reduced(src: &Screen, layer: &Layer, factor: u16) -> Result<Screen> {
+    let width = (src.width() / factor) & !1;
+    let height = (src.height() / factor) & !1;
+    let (w, h) = (usize::from(width), usize::from(height));
+    let (sw, sh) = layer.size;
+    let mut cells = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let mut color = Mean::default();
+            for row in y * sh / h..(y + 1) * sh / h {
+                for col in x * sw / w..(x + 1) * sw / w {
+                    let i = row * sw + col;
+                    if layer.indices.get(i) == Some(&0) {
+                        color.add(*src.pixels().get(i).ok_or("背景尺寸错误")?);
+                    }
+                }
+            }
+            cells.push(color.pixel());
+        }
+    }
+    for _ in 0..2 {
+        let old = cells.clone();
+        for (i, dst) in cells.iter_mut().enumerate().filter(|(_, p)| p.is_none()) {
+            let (x, y) = (i % w, i / w);
+            let mut color = Mean::default();
+            for row in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for col in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    if let Some(Some(p)) = old.get(row * w + col) {
+                        color.add(*p);
+                    }
+                }
+            }
+            *dst = color.pixel();
+        }
+    }
+    Ok(Screen::from_pixels(
+        width,
+        height,
+        cells.into_iter().map(|p| p.unwrap_or(0x808080)).collect(),
+    )?)
+}
+
+fn planes(src: &Screen, mask: &Layer, mode: Mode) -> Result<Planes> {
+    match mode {
+        Mode::Base | Mode::Exact => Planes::prepare(src, Filter::Base),
+        Mode::Half => Planes::prepare(src, Filter::Half),
+        Mode::MatteHalf => Planes::prepare(&reduced(src, mask, 2)?, Filter::Base),
+        Mode::MatteFull => Planes::prepare(&reduced(src, mask, 1)?, Filter::Base),
+        Mode::MatteSoft => Planes::prepare(&reduced(src, mask, 1)?, Filter::Soft),
+    }
+}
+
+// 与 first_frame_cost 同一原图梯度口径，文字以外的高对比边缘也计入。
+fn edge_mse(src: &Screen, shown: &Screen) -> Result<f64> {
+    let y = |p: u32| {
+        0.299 * f64::from((p >> 16) & 255)
+            + 0.587 * f64::from((p >> 8) & 255)
+            + 0.114 * f64::from(p & 255)
+    };
+    let w = usize::from(src.width());
+    let mut sum = 0.;
+    let mut n = 0u32;
+    let at = |i: usize| src.pixels().get(i).copied().map(y).ok_or("缺少原稿像素");
+    for (i, (&a, &b)) in src.pixels().iter().zip(shown.pixels()).enumerate() {
+        if i < w || i + w >= src.pixels().len() || i % w == 0 || i % w == w - 1 {
+            continue;
+        }
+        if (at(i + 1)? - at(i - 1)?).abs() + (at(i + w)? - at(i - w)?).abs() > 64. {
+            sum += (y(a) - y(b)).powi(2);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return Err("没有高对比边缘".into());
+    }
+    Ok(sum / f64::from(n))
+}
+
+struct Pair {
+    first: Layer,
+    next: Layer,
+    layer_bytes: [usize; 2],
+    first_bg: Screen,
+    next_bg: Screen,
+}
+
+impl Pair {
+    fn new(images: &Samples, exact: bool) -> Result<Self> {
+        let (_, old, base) = Layer::split(&images.source)?.ok_or("缺少色层")?;
+        let mut colors = old.colors;
+        // 不替换现有槽。色表已满时保留原表。
+        if exact && colors.len() < 8 {
+            colors.push(u64::from(base));
+        }
+        let (first_bg, first) = Layer::extract(&images.source, base, &colors)?;
+        let (next_bg, next) = Layer::extract(&images.moved, base, &colors)?;
+        let bytes = first.compress_rows()?;
+        let (w, h) = first.size;
+        let decoded = Layer::read_rows(&bytes, &first_bg)?;
+        let diff =
+            delta::compress(&decoded.indices, &next.indices, w, h).ok_or("滚动差分编码失败")?;
+        let moved = Layer {
+            colors: decoded.colors.clone(),
+            size: decoded.size,
+            indices: delta::decompress(&decoded.indices, &diff, w, h).ok_or("滚动差分解码失败")?,
+        };
+        if decoded != first
+            || moved != next
+            || decoded.apply(&first_bg)? != images.source
+            || moved.apply(&next_bg)? != images.moved
+        {
+            return Err("无损色层不一致".into());
+        }
+        Ok(Self {
+            first: decoded,
+            next: moved,
+            layer_bytes: [bytes.len(), diff.len()],
+            first_bg,
+            next_bg,
+        })
+    }
+}
+
+struct Scores {
+    h264: usize,
+    wire: usize,
+    db: f64,
+    rgb: f64,
+    edge: f64,
+}
+
+impl Scores {
+    fn csv(&self) -> String {
+        format!(
+            "{},{},{:.6},{:.6},{:.6}",
+            self.h264, self.wire, self.db, self.rgb, self.edge
+        )
+    }
+
+    fn matches(&self, base: &Self) -> bool {
+        self.db >= base.db && self.db >= SHARP_DB && self.rgb >= base.rgb && self.edge <= base.edge
+    }
+}
+
+fn trial(images: &Samples, pair: &Pair, mode: Mode, qp: u8) -> Result<[Scores; 2]> {
+    let mut enc = OpenH264Backend::experimental_main_cabac();
+    let mut decoder = H264Decoder::new()?;
+    let mut control = H264Decoder::new()?;
+    let mut slice = SliceQp::new();
+    let mut frame =
+        |src: &Screen, bg: &Screen, layer: &Layer, cost: usize, token, desired| -> Result<Scores> {
+            let input = planes(bg, layer, mode)?;
+            let encoded = input.encode(&mut enc, desired, token)?;
+            if encoded.key != (token == 1) || slice.frame(&encoded.data).qp != Some(desired) {
+                return Err("关键帧或实际片头 QP 不符".into());
+            }
+            let raw = decode(&mut decoder, &encoded, input.size)?;
+            let untouched = decode(&mut control, &encoded, input.size)?;
+            let scaled = input.size != (src.width(), src.height());
+            let background = if scaled {
+                raw.upscale(src.width(), src.height())?
+            } else {
+                raw
+            };
+            let shown = layer.apply(&background)?;
+            if decoder.screen() != Some(&untouched) {
+                return Err("叠加污染了内部参考".into());
+            }
+            let h264 = encoded.data.len();
+            // 沿用 picture_budget 的封装，缩放时每帧另算原宽高。
+            let wire =
+                original_bytes(h264 + cost + FRAME_HEADER_LEN + 14 + if scaled { 4 } else { 0 });
+            Ok(Scores {
+                h264,
+                wire,
+                db: luma_psnr(&shown, src),
+                rgb: rgb_db(&shown, src),
+                edge: edge_mse(src, &shown)?,
+            })
+        };
+    let [first, next] = pair.layer_bytes;
+    Ok([
+        frame(&images.source, &pair.first_bg, &pair.first, first, 1, qp)?,
+        frame(&images.moved, &pair.next_bg, &pair.next, next, 2, 30)?,
+    ])
+}
+
+pub(super) fn measure(w: u16, h: u16, seed: u64) -> Result<()> {
+    let images = Samples::new(w, h, seed)?;
+    let old = Pair::new(&images, false)?;
+    let exact = Pair::new(&images, true)?;
+    let mut out = io::stdout().lock();
+    writeln!(out,"width,height,seed,mode,qp,layer_b,delta_b,h264_b,wire_b,y_db,rgb_db,edge_mse,next_h264_b,next_wire_b,next_y_db,next_rgb_db,next_edge_mse,pass")?;
+    let mut reference = None;
+    for (mode, qp) in [
+        (Mode::Base, 30),
+        (Mode::Exact, 30),
+        (Mode::Half, 30),
+        (Mode::MatteHalf, 30),
+        (Mode::MatteHalf, 24),
+        (Mode::MatteHalf, 20),
+        (Mode::MatteFull, 30),
+        (Mode::MatteSoft, 30),
+        (Mode::MatteSoft, 32),
+    ] {
+        let pair = if mode == Mode::Base { &old } else { &exact };
+        let result = trial(&images, pair, mode, qp)?;
+        let [first, next] = &result;
+        let [layer, delta] = pair.layer_bytes;
+        let pass = reference.as_ref().is_some_and(|[a, b]: &[Scores; 2]| {
+            first.wire <= LIMIT
+                && first.matches(a)
+                && next.matches(b)
+                && next.h264 <= b.h264
+                && next.wire <= b.wire
+        });
+        writeln!(
+            out,
+            "{w},{h},{seed},{mode:?},{qp},{layer},{delta},{},{},{pass}",
+            first.csv(),
+            next.csv()
+        )?;
+        reference.get_or_insert(result);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masked_pixels_do_not_contribute_to_a_mixed_cell() -> Result<()> {
+        let mut src = Screen::new(4, 4, 0xffffff);
+        src.fill(0, 0, 1, 1, 0x102030);
+        src.fill(1, 0, 1, 1, 0x203040);
+        let (_, layer) = Layer::extract(&src, 0xffffff, &[0xffffff])?;
+        let half = reduced(&src, &layer, 2)?;
+        assert_eq!(half.pixels(), &[0x182838; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_cells_have_a_defined_background() -> Result<()> {
+        let src = Screen::new(4, 4, 0xfefefe);
+        let (_, layer) = Layer::extract(&src, 0xfefefe, &[0xfefefe])?;
+        let half = reduced(&src, &layer, 2)?;
+        assert_eq!(layer.apply(&half.upscale(4, 4)?)?, src);
+        Ok(())
+    }
+}

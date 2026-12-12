@@ -1,9 +1,13 @@
 //! 首图背景实验。传入宽、高、种子。每行独立编码首幅和一次滚动。
 //! 整包大小含现有颜色层外封，缩放另计原宽高。不推断 FEC、排队或网络达标。
+#[path = "../src/palette/delta.rs"]
+mod delta;
 #[path = "../src/palette/indices.rs"]
 mod indices;
 #[path = "../src/palette/map.rs"]
 mod map;
+#[path = "picture_budget/matte.rs"]
+mod matte;
 use map::Layer;
 use peerdesk_core::{
     proto::{HEADER_LEN, MAX_DATAGRAM, VIDEO_HEADER_LEN},
@@ -262,6 +266,11 @@ fn run(images: &Samples, filter: Filter, qp: u8) -> Result<Measurement> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, width, height, seed] = args.as_slice() {
+        if mode == "matte" {
+            return matte::measure(width.parse()?, height.parse()?, seed.parse()?);
+        }
+    }
     let [width, height, seed] = args.as_slice() else {
         return Err("用法为 picture_budget 宽 高 种子".into());
     };
