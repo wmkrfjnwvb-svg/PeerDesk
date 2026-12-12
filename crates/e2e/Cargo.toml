@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [features]
+next-frame-control = ["peerdesk-core/next-frame-control"]
 clear-start = ["peerdesk-media/clear-start"]
 
 [dependencies]

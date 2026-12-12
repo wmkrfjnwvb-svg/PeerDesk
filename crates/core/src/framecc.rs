@@ -673,7 +673,12 @@ impl RateEstimator for FrameCc {
             .filter(|(&frame, s)| {
                 s.resolved >= s.sent
                     && match s.known_total {
-                        Some(total) => s.sent == total.get(),
+                        // 反事实对照。只推迟整帧采样，不改逐包记录和已发前缀检查。
+                        Some(total) => {
+                            s.sent == total.get()
+                                && (!cfg!(feature = "next-frame-control")
+                                    || newest.is_some_and(|n| n > frame))
+                        }
                         None => newest.is_some_and(|n| n > frame),
                     }
             })
