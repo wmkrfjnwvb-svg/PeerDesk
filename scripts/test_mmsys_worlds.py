@@ -122,6 +122,8 @@ class WorldTests(unittest.TestCase):
             (("--mix", "ms24-00098+ms24-00098"), "different"),
             (("--cases", "all", "--fps", "0"), "fps"),
             (("--cases", "all", "--sizes", "1279x720"), "size"),
+            (("--cases", "all", "--sizes", "318x240"), "size"),
+            (("--cases", "all", "--sizes", "320x238"), "size"),
             (("--cases", "all", "--seed", "1,01"), "duplicate"),
             (("--cases", "all", "--seed", ",".join(map(str, range(1, 1501)))), "4096"),
         ]:

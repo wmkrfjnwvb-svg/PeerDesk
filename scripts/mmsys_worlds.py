@@ -47,8 +47,8 @@ def size(value):
     if not re.fullmatch(r"[0-9]+x[0-9]+", value):
         raise ValueError(f"invalid size {value!r}")
     w, h = map(int, value.split("x"))
-    if w % 2 or h % 2 or min(w, h) < 128 or max(w, h) > 4096 or w * h > 4096 * 2304:
-        raise ValueError(f"invalid H.264 size {value} (even sides, 128..4096, up to 4096x2304 pixels)")
+    if w % 2 or h % 2 or w < 320 or h < 240 or max(w, h) > 4096 or w * h > 4096 * 2304:
+        raise ValueError(f"invalid H.264 size {value} (even sides up to 4096, minimum 320x240, area up to 4096x2304)")
     return w, h
 
 
