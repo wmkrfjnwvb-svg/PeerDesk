@@ -426,7 +426,7 @@ fn failed_and_no_picture_decode_jobs_keep_service_time_without_ready() {
         Box::new(ErrorThenNoPicture {
             calls: Arc::clone(&calls),
         }),
-        std::num::NonZeroU64::new(FLOOR_US).unwrap(),
+        s.decode_time,
     ));
     let source = source(&mut pair);
     let mut seq = 0;
@@ -517,4 +517,57 @@ fn terminal_reports_unfinished_decode_without_showing_or_extending_time() {
     assert_eq!(finished.outcome.decode.unfinished, vec![1]);
     assert!(!finished.outcome.decode.records[0].completed);
     assert!(!finished.outcome.decode.records[0].shown);
+}
+
+#[test]
+fn modeled_decode_services_real_key_and_p_only_after_the_previous_job() {
+    // 服务时长不对齐反馈或帧边界。两帧收齐时，第一个任务仍占着解码器。
+    let s = scenario(decode_time::DecodeTime::model(30_123).unwrap());
+    let (mut pair, mut net, mut encoder) = initialize(&s);
+    let key = source(&mut pair);
+    let mut delta = key.as_ref().clone();
+    delta.fill(32, 32, 48, 24, key.pixels()[32 * 320 + 32] ^ 0x00ff_ffff);
+    let mut seq = 0;
+    for (pixels, captured, assembled, key) in [
+        (key, 1_000, 10_000, true),
+        (Arc::new(delta), 22_000, 30_000, false),
+    ] {
+        frame(
+            &mut pair,
+            &mut net,
+            &mut encoder,
+            pixels,
+            FrameDelivery {
+                captured,
+                assembled,
+                key,
+            },
+            &mut seq,
+        );
+    }
+
+    pump_to(&mut pair, &mut net, Time(40_122));
+    assert_eq!(pair.decode_summary.records.len(), 1);
+    assert_eq!(pair.rx.stats().decoded, 0);
+    pump_to(&mut pair, &mut net, Time(40_123));
+    assert_eq!(pair.first_picture, Some(40_123));
+    assert_eq!(pair.rx.stats().decoded, 1);
+    assert_eq!(pair.decode_summary.records.len(), 2);
+    let second = &pair.decode_summary.records[1];
+    assert_eq!(
+        (second.enqueued, second.started),
+        (Time(30_000), Time(40_123))
+    );
+    assert_eq!(second.ready, Time(70_246));
+    pump_to(&mut pair, &mut net, Time(70_245));
+    assert_eq!(pair.rx.stats().decoded, 1);
+    pump_to(&mut pair, &mut net, Time(70_246));
+    assert_eq!(pair.rx.stats().decoded, 2);
+    assert_eq!(pair.rx.stats().bad, 0);
+    assert!(pair
+        .decode_summary
+        .records
+        .iter()
+        .all(|r| r.charged_us == 30_123 && r.completed && r.shown));
+    assert!(pair.stage.shown_psnr(2).is_finite());
 }
