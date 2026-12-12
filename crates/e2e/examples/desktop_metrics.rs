@@ -163,7 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .filter(|line| line.contains("首图探测"))
             {
-                eprintln!("{} {}", s.name, event);
+                writeln!(io::stderr().lock(), "{} {}", s.name, event)?;
             }
         }
         let label = arm.as_ref().map_or_else(String::new, |s| format!(",{s}"));

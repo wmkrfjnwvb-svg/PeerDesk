@@ -210,7 +210,7 @@ mod tests {
         let rect = ctx.read_response(id).unwrap().rect;
         let ring = match kind {
             StrokeKind::Outside => rect.expand(space::S2),
-            _ => rect,
+            StrokeKind::Inside | StrokeKind::Middle => rect,
         };
         let painted = |out: &egui::FullOutput| {
             out.shapes.iter().any(|entry| {

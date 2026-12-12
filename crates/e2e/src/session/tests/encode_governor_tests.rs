@@ -134,6 +134,7 @@ fn input(name: &str, zero: bool) -> Scenario {
 /// 测试可在不增加产品配置项的情况下提供计时来源。
 fn observe(s: &Scenario, metadata: Metadata) -> Observation {
     let spec = Spec {
+        startup: None,
         s,
         start: Time::ZERO,
         reverse: false,
@@ -284,6 +285,7 @@ fn no_output_consumes_one_completion_without_sender_state() {
         frames: 30,
     }];
     let spec = Spec {
+        startup: None,
         s: &s,
         start: Time::ZERO,
         reverse: false,

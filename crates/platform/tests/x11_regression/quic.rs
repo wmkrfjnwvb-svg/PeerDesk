@@ -198,9 +198,12 @@ async fn run_session(force_interleaving: bool) {
         rx,
         None,
     ));
-    tokio::time::timeout(Duration::from_secs(5), ready.notified())
-        .await
-        .expect("空剪贴板首次轮询未完成");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .is_ok(),
+        "空剪贴板首次轮询未完成"
+    );
     exchange(app, &remote, &tx, force_interleaving.then_some(copied)).await;
     ctrl_task.abort();
     host_task.abort();

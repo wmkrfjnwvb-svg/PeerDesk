@@ -1481,6 +1481,7 @@ mod tests {
             ] {
                 s.encode_time = timing;
                 let spec = Spec {
+                    startup: None,
                     s: &s,
                     start: Time::ZERO,
                     reverse: false,

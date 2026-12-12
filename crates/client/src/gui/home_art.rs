@@ -161,16 +161,15 @@ mod tests {
             let mut heads = 0;
             for clipped in output.shapes {
                 assert!(slot.contains_rect(clipped.shape.visual_bounding_rect()));
-                match clipped.shape {
-                    Shape::LineSegment {
-                        points: [from, to],
-                        stroke,
-                    } => {
-                        assert_eq!(stroke.color, palette.on_accent);
-                        arrows.push(to.x > from.x);
-                    }
-                    Shape::Path(_) => heads += 1,
-                    _ => {}
+                if let Shape::LineSegment {
+                    points: [from, to],
+                    stroke,
+                } = clipped.shape
+                {
+                    assert_eq!(stroke.color, palette.on_accent);
+                    arrows.push(to.x > from.x);
+                } else if matches!(clipped.shape, Shape::Path(_)) {
+                    heads += 1;
                 }
             }
             assert_eq!(heads, 2);

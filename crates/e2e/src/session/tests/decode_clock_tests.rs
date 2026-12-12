@@ -20,6 +20,7 @@ fn scenario(mode: decode_time::DecodeTime) -> Scenario {
 
 fn initialize<'a>(s: &'a Scenario) -> (Pair<'a>, Shared<Net<Packet>>, H264Encoder) {
     let spec = Spec {
+        startup: None,
         s,
         start: Time::ZERO,
         reverse: false,
