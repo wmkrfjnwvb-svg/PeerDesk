@@ -37,6 +37,8 @@ pub mod gpu;
 pub mod gpu_quirks;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod h264_dec;
+#[cfg(feature = "clear-start")]
+mod hardware_proof;
 pub mod hw_chain;
 pub mod qp;
 pub mod slice_qp;
@@ -1912,6 +1914,13 @@ impl H264Encoder {
             // 内容描述：和 CPU 画面一样按比例和窗口算
             Input::Described(content) => encode_size(content.size, self.scale_permille, self.view),
         };
+        #[cfg(feature = "clear-start")]
+        let proving = self.verify_hardware && self.verify_start;
+        #[cfg(not(feature = "clear-start"))]
+        let proving = false;
+        if proving && self.encoded_size.is_some() {
+            return Err(Error::Inconsistent("硬件首图核验只能在会话开始前开启"));
+        }
         // 按“上一次编出来的尺寸”判断，和用的是硬件还是软件编码器无关
         let fresh = self.encoded_size != Some(size);
         // 编码分辨率、控制端窗口变了：尺寸真的变了，关键帧的原因写它
@@ -1948,7 +1957,19 @@ impl H264Encoder {
         let bps = self.encode_bps(budget);
         // 有硬件编码器就用它（快得多、几乎不占 CPU）；没有或失败时用 OpenH264
         let converting = std::time::Instant::now();
+        #[cfg(feature = "soft")]
+        let mut reference = None;
         let (w, h, hw) = match input {
+            #[cfg(feature = "clear-start")]
+            input if proving => {
+                let (w, h, source) = self.proof_input(input, size)?;
+                self.convert_us = micros_since(converting);
+                let output = self.encode_hardware(w, h, bps, changed);
+                let hw = self.proof_output(output, &source, size);
+                self.timing.encode_us = micros_since(converting).saturating_sub(self.convert_us);
+                reference = Some(source);
+                (w, h, hw)
+            }
             Input::Rgb(screen) => {
                 let (w, h) = self.rgb_planes(screen, size)?;
                 self.convert_us = micros_since(converting);
@@ -1999,13 +2020,12 @@ impl H264Encoder {
         };
         let checking = self.checking_first();
         #[cfg(feature = "soft")]
-        let mut reference = match input {
-            Input::Rgb(rgb) if checking && size == (rgb.width(), rgb.height()) => {
-                Some(verified_idr::Reference::Rgb(rgb))
+        if let Input::Rgb(rgb) = input {
+            if checking && size == (rgb.width(), rgb.height()) {
+                reference = Some(verified_idr::Reference::Rgb(rgb));
             }
-            Input::Rgb(_) | Input::Gpu(_) | Input::Described(_) => None,
-        };
-        if let Input::Gpu(frame) = input {
+        }
+        if let (Input::Gpu(frame), false) = (input, proving) {
             // 软件输入只拆平面。仅核验时另保留一份读回画面的 RGB 对照，不再访问显卡。
             self.timing.input = InputPath::Readback;
             let reading = std::time::Instant::now();
@@ -2184,10 +2204,15 @@ impl H264Encoder {
             qp = q;
             self.key_reason = "整屏变化编出来远超大帧时限，按实际大小重编成关键帧";
         }
-        self.timing.encode_us = if primed {
+        let soft_us = if primed {
             computed
         } else {
             micros_since(encoding)
+        };
+        self.timing.encode_us = if proving {
+            self.timing.encode_us.saturating_add(soft_us)
+        } else {
+            soft_us
         };
         let kind = if key { qp::Kind::Key } else { kind };
         // 这一帧编了画面的哪些地方（更新 QP 表）：关键帧整幅，变化帧按抽样点，补清晰的帧画面没变；没抽样时不知道

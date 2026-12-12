@@ -9,7 +9,7 @@ use crate::H264Decoder;
 
 /// 与仿真首帧清晰门槛一致（示例用独立回解交叉检查）。
 pub const SHARP_DB: f64 = 38.0;
-const MAX_PACKET: usize = 8 * 1024 * 1024;
+pub(super) const MAX_PACKET: usize = 8 * 1024 * 1024;
 const MAX_PIXELS: u32 = 3840 * 2160;
 
 /// 产品与仿真共享同一个显式开关，未协商到达报告、老编码器和独立对照保留原设置。
@@ -47,6 +47,8 @@ impl ClearStart {
     }
 
     /// 额外启用硬件首图核验实验。仅用于已协商到达报告的新会话。
+    /// 显卡首图需要一次同步读回，不能读回或 RGB 需要缩放时返回编码错误。
+    /// 不能证明对应关系或质量的硬件输出会被丢弃，同次提交改用已核验的软件 IDR。
     #[cfg(feature = "clear-start")]
     pub fn encoder_with_hardware_proof(self, mut enc: crate::H264Encoder) -> crate::H264Encoder {
         enc.verify_start = self.0;
@@ -84,7 +86,7 @@ impl Reference<'_> {
         }
     }
 
-    fn label(&self) -> &'static str {
+    pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Rgb(_) => "原尺寸 RGB",
             Self::Readback(_) => "编码尺寸 NV12 读回（BT.601 有限范围）",
@@ -160,7 +162,7 @@ pub fn verify_first_idr(source: &Screen, payload: &[u8]) -> Result<Verification,
     Reference::Rgb(source).verify(payload)
 }
 
-fn checked_pixels(size: (u16, u16)) -> Result<u32, Error> {
+pub(super) fn checked_pixels(size: (u16, u16)) -> Result<u32, Error> {
     let count = u32::from(size.0) * u32::from(size.1);
     if !(1..=MAX_PIXELS).contains(&count) || size.0.max(size.1) > 4096 {
         return Err(Error::Inconsistent("首帧核验超出资源限制"));
