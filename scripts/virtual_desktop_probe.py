@@ -11,7 +11,14 @@ import sys
 from virtual_desktop import NAMESPACES, host_issues
 
 PODMAN = "/usr/bin/podman"
-PRESETS = ("shell", "python")
+PROGRAMS = {
+    "shell": ["/bin/sh", "-i"],
+    "python": ["/usr/bin/python3", "-I", "-B", "-q"],
+    "nano": ["/usr/bin/nano", "--ignorerc"],
+}
+PRESETS = tuple(PROGRAMS)
+MIN_TTL, MAX_TTL = 60, 900
+TTL_LABEL = "org.peerdesk.ttl"
 SIZES = (32, 64, 128)
 MAX_INODES = 4096
 SANDBOX_LABEL = "org.peerdesk.sandbox"
@@ -20,7 +27,10 @@ IMAGE = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]{1,5})?"
                    r"(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+@sha256:[a-f0-9]{64}")
 
 # 固定来宾程序仅作为参数传给容器内的解释器。不可在宿主直接运行。
-GUEST_PREFLIGHT = f"MAX_INODES = {MAX_INODES}\n" + r"""
+GUEST_PREFLIGHT = (
+    f"MAX_INODES = {MAX_INODES}\nPROGRAMS = {PROGRAMS!r}\nSIZES = {SIZES!r}\n"
+    f"MIN_TTL, MAX_TTL = {MIN_TTL}, {MAX_TTL}\n"
+) + r"""
 import os
 from pathlib import Path
 import subprocess
@@ -31,8 +41,10 @@ def require(ok):
     if not ok:
         raise SystemExit(1)
 
-preset, mib, *host_ns = sys.argv[1:]
-require(preset in ("probe", "shell", "python") and mib in ("32", "64", "128"))
+preset, mib, ttl, *host_ns = sys.argv[1:]
+require(int(mib) in SIZES)
+require((preset == "probe" and ttl == "30") or (preset in PROGRAMS and MIN_TTL <= int(ttl) <= MAX_TTL))
+deadline = time.monotonic() + int(ttl)
 require(len(host_ns) == 7)
 for link in host_ns:
     kind = link.split(":", 1)[0]
@@ -91,20 +103,25 @@ def wait_for(child, ready):
 
 wait_for(server, lambda: Path("/tmp/.X11-unix/X77").is_socket())
 # 只有图形终端实际分配了 PTY 并打开可写家目录，才会出现标记。
-program = {"probe": ["sleep", "10"], "shell": ["/bin/sh", "-i"],
-           "python": ["/usr/bin/python3", "-I", "-B", "-q"]}[preset]
+program = ["/usr/bin/sleep", "10"] if preset == "probe" else PROGRAMS[preset]
+require(os.access(program[0], os.X_OK))
 term = subprocess.Popen(["/usr/bin/xterm", "-title", "PeerDeskProbe", "-e", "/bin/sh",
-                         "-c", 'test -t 0 && test -t 1 && echo ready > .probe && exec "$@"',
+                         "-c", 'test -t 0 && test -t 1 && echo $$ > .probe && exec "$@"',
                          "peerdesk", *program], **quiet)
-wait_for(term, lambda: Path(".probe").is_file())
-require(Path(".probe").read_text() == "ready\n")
+# 标记可能比 exec 更早出现，核对终端子进程已经换成指定的可执行文件。
+def application_started():
+    marker = Path(".probe")
+    pid = marker.read_text().strip() if marker.is_file() else ""
+    return pid.isdecimal() and Path("/proc", pid, "exe").samefile(program[0])
+
+wait_for(term, application_started)
 tree = subprocess.check_output(["/usr/bin/xwininfo", "-root", "-tree"], timeout=2)
 require(b"PeerDeskProbe" in tree and term.poll() is None and server.poll() is None)
 if preset == "probe":
     print("desktop_ready", flush=True)
 else:
     Path(".ready").touch(exist_ok=False)
-    while term.poll() is None and server.poll() is None:
+    while time.monotonic() < deadline and term.poll() is None and server.poll() is None:
         time.sleep(0.25)
 # PID 1 退出时，私有 PID 空间中的所有进程由内核终止。
 """
@@ -129,14 +146,17 @@ def podman(*args, timeout=15):
     ).stdout.strip()
 
 
-def create(image, *, preset="probe", mib=64, name=None):
+def create(image, *, preset="probe", mib=64, name=None, ttl=MAX_TTL):
     if not IMAGE.fullmatch(image) or preset not in ("probe", *PRESETS) or mib not in SIZES:
+        raise ValueError
+    if type(ttl) is not int or not MIN_TTL <= ttl <= MAX_TTL:
         raise ValueError
     meta = []
     if name:
         meta = ["--name=" + name, f"--label={SANDBOX_LABEL}=v1",
-                "--label=org.peerdesk.preset=" + preset, f"--label=org.peerdesk.workspace={mib}"]
-    lifetime = 30 if preset == "probe" else 900
+                "--label=org.peerdesk.preset=" + preset, f"--label=org.peerdesk.workspace={mib}",
+                f"--label={TTL_LABEL}={ttl}"]
+    lifetime = 30 if preset == "probe" else ttl
     host_ns = [os.readlink("/proc/self/ns/" + key) for key in NAMESPACES.values()]
     return podman(
         "create", "--pull=never", "--rm", f"--timeout={lifetime}", "--network=none", *meta,
@@ -148,7 +168,7 @@ def create(image, *, preset="probe", mib=64, name=None):
         "--shm-size=32m", "--memory=512m", "--memory-swap=512m", "--pids-limit=64",
         "--cpus=1", "--log-driver=none", "--unsetenv-all", "--http-proxy=false",
         "--no-hosts", "--dns=none", "--workdir=/", "--entrypoint=/usr/bin/python3", image,
-        "-I", "-B", "-c", GUEST, preset, str(mib), *host_ns,
+        "-I", "-B", "-c", GUEST, preset, str(mib), str(lifetime), *host_ns,
     )
 
 
