@@ -1,6 +1,7 @@
 """离线测试真实命令行和 Podman 参数，不执行桌面程序。"""
 
 import contextlib
+from datetime import datetime, timezone
 import io
 import json
 import subprocess
@@ -155,7 +156,6 @@ class Admin(unittest.TestCase):
         self.steps.clear()
 
     def test_reap_preview_boundary_and_non_forcing_cleanup(self):
-        from datetime import datetime, timezone
         self.expired_fixture()
         with patch.object(admin.time, "time", return_value=datetime(
                 2026, 12, 1, 0, 0, 59, tzinfo=timezone.utc).timestamp()) as now:
@@ -214,3 +214,81 @@ class Admin(unittest.TestCase):
                          [s for s in plain_argv if s.startswith("--") and not s.startswith(("--name", "--label"))])
         compile(argv[argv.index("-c") + 1], "<preview guest>", "exec")
         self.assertTrue(self.cli("list")["items"][0]["local_preview"])
+
+    def preview_setup(self):
+        from test_sandbox_preview import frame
+        self.cli("create", "--image", IMAGE, "--local-preview")
+        self.spec["Config"].update(Image=IMAGE, CreateCommand=[admin.probe.PODMAN, "--remote=false", *self.steps[1]])
+        self.spec["State"].update(Running=True, Paused=False, StartedAt=datetime.now(timezone.utc).isoformat())
+        self.steps.clear()
+        self.responses["exec"] = frame()
+        self.display = patch.object(admin.preview, "local_display", return_value=":123").start()
+        self.show = patch.object(admin.preview, "show").start()
+
+        def engine(argv, limit, timeout):
+            if argv[2] == "exec" and isinstance(self.responses["exec"], bytes):
+                self.steps.append(argv[2:])
+                return self.responses["exec"]
+            return self.engine(argv).stdout.encode()
+
+        patch.object(admin.preview, "bounded", side_effect=engine).start()
+
+    def test_preview_only_one_frame_of_selected_instance(self):
+        self.preview_setup()
+        self.assertEqual(self.cli("preview", CID)["id"], CID)
+        self.assertEqual([s[0] for s in self.steps], ["info", "inspect", "exec", "inspect"])
+        argv = self.steps[2]
+        self.assertEqual(argv[:8], ["exec", "--user=1000:1000", CID, "/usr/bin/python3", "-I", "-B", "-S", "-c"])
+        compile(argv[8], "<capture>", "exec")
+        self.show.assert_called_once_with(":123", CID, admin.preview.ppm(self.responses["exec"]))
+
+    def test_preview_refuses_ambiguous_identity_and_weak_policy(self):
+        self.preview_setup()
+        self.cli("preview", CID[:12], code=2)
+        self.assertFalse(self.steps)
+        for target, changes in [
+                (self.host["security"], {"rootless": False}), (self.host["security"], {"seccompEnabled": False}),
+                (self.spec, {"Id": "c" * 64}), (self.spec, {"Mounts": [{}]}),
+                (self.spec["State"], {"Running": False}), (self.spec["State"], {"Paused": True}),
+                (self.spec["State"], {"Status": "stopped"}), (self.spec["State"], {"StartedAt": ""}),
+                (self.spec["Config"], {"CreateCommand": ["podman", "create"]}),
+                (self.spec["Config"], {"Image": "test:latest"}),
+                (self.spec["Config"]["Labels"], {"org.peerdesk.preview": ""}),
+                (self.spec["Config"]["Labels"], {"org.peerdesk.ttl": "65"}),
+                (self.spec["HostConfig"], {"NetworkMode": "host"})]:
+            with self.subTest(changes=changes), patch.dict(target, changes):
+                self.cli("preview", CID, code=2)
+        with patch.object(admin.probe, "prerequisites", return_value=["host_namespaces"]):
+            self.cli("preview", CID, code=2)
+        self.assertNotIn("exec", [s[0] for s in self.steps])
+        self.show.assert_not_called()
+
+    def test_preview_rechecks_before_display(self):
+        self.preview_setup()
+        before = json.dumps([self.spec]).encode()
+        self.spec["State"]["StartedAt"] = datetime.fromtimestamp(admin.time.time() - 5, timezone.utc).isoformat()
+        with patch.object(admin.preview, "bounded", side_effect=[
+                json.dumps(self.responses["info"]).encode(), before, self.responses["exec"],
+                json.dumps([self.spec]).encode()]):
+            self.cli("preview", CID, code=2)
+        for result in (b"short frame", subprocess.TimeoutExpired("exec", 5)):
+            self.responses["exec"] = result
+            self.cli("preview", CID, code=2)
+        self.show.assert_not_called()
+        self.assertNotIn("rm", [s[0] for s in self.steps])
+
+    def test_refuse_unavailable_local_display_and_failed_window(self):
+        self.preview_setup()
+        self.display.side_effect = ValueError
+        self.assertEqual(self.cli("preview", CID, code=2)["issues"], ["local_display_required"])
+        self.assertNotIn("exec", [s[0] for s in self.steps])
+        self.display.side_effect = None
+        self.show.side_effect = subprocess.TimeoutExpired("tk", 20)
+        self.assertEqual(self.cli("preview", CID, code=2)["issues"], ["preview_window_failed"])
+
+    def test_refuse_expired_or_bad_timestamps(self):
+        self.preview_setup()
+        for stamp in ("2000-01-01T00:00:00Z", "not-a-date", "2026-12-12T02:00:00", "2099-12-12T02:00:00Z"):
+            self.spec["State"]["StartedAt"] = stamp
+            self.cli("preview", CID, code=2)
+        self.assertNotIn("exec", [s[0] for s in self.steps])

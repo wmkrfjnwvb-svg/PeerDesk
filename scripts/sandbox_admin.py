@@ -187,19 +187,77 @@ def reap(apply):
     return report
 
 
+def preview_json(*args):
+    raw = preview.bounded([probe.PODMAN, "--remote=false", *args], 1024 * 1024, 5)
+    parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    return raw, parsed
+
+
+def running(item, state):
+    if item["state"] != "running" or state["Running"] is not True or state["Paused"] is not False:
+        return False
+    started = datetime.fromisoformat(state["StartedAt"])
+    return started.tzinfo is not None and 0 <= time.time() - started.timestamp() < item["ttl_seconds"]
+
+
+def selected(cid):
+    raw, specs = preview_json("inspect", "--type=container", cid)
+    item = managed(raw, cid)
+    if not item or not item.get("local_preview") or not probe.container_ok(raw, cid):
+        raise Rejected("preview_denied")
+    spec, = specs
+    state, config = spec["State"], spec["Config"]
+    if not running(item, state):
+        raise Rejected("desktop_not_ready")
+    # 不能只信任标签。要求完整创建记录和本版的固定参数、隔离程序一致。
+    expected = probe.create_args(config["Image"], name=spec["Name"], preset=item["preset"],
+                                 mib=item["workspace_mib"], ttl=item["ttl_seconds"], local_preview=True)
+    if config["CreateCommand"] != [probe.PODMAN, "--remote=false", *expected]:
+        raise Rejected("preview_denied")
+    return item, state["StartedAt"], config["CreateCommand"]
+
+
+def view(cid):
+    info, _ = preview_json("info", "--format=json")
+    if not probe.runtime_ok(info):
+        raise Rejected("runtime_policy")
+    selection = selected(cid)
+    item = selection[0]
+    try:
+        display = preview.local_display()
+    except (OSError, ValueError) as error:
+        raise Rejected("local_display_required") from error
+    argv = [probe.PODMAN, "--remote=false", "exec", "--user=1000:1000", cid,
+            "/usr/bin/python3", "-I", "-B", "-S", "-c", probe.ISOLATION + preview.CAPTURE,
+            item["preset"], str(item["workspace_mib"]), str(item["ttl_seconds"]), *probe.host_namespaces()]
+    try:
+        pixels = preview.ppm(preview.bounded(argv, preview.FRAME_SIZE, 5))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise Rejected("frame_unavailable") from error
+    if selected(cid) != selection:
+        raise Rejected("desktop_changed")
+    try:
+        preview.show(display, cid, pixels)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise Rejected("preview_window_failed") from error
+    return {"id": cid, "frames": 1}
+
+
 def dispatch(args):
     if args.command == "templates":
         return {"templates": catalog()}
     if args.command == "create":
         configure(args)
-    if args.command == "delete" and not CID.fullmatch(args.id):
+    if args.command in ("delete", "preview") and not CID.fullmatch(args.id):
         raise Rejected("invalid_id")
     issues = probe.prerequisites()
     # 缺少新建所需的控制器时仍允许本地管理员回收旧实例。
-    if args.command != "create":
+    if args.command not in ("create", "preview"):
         issues = [issue for issue in issues if not issue.startswith("host_")]
     if issues:
         return {"issues": issues}
+    if args.command == "preview":
+        return view(args.id)
     info = probe.podman("info", "--format=json")
     if args.command == "create":
         if not probe.runtime_ok(info):
@@ -237,12 +295,13 @@ def main(argv=None):
     cleanup = commands.add_parser("reap", help="预览已过期且未运行的残留实例", allow_abbrev=False)
     cleanup.add_argument("--apply", action="store_true", help="复核后删除，不强制停止运行中的实例")
     commands.add_parser("list", help="列出本地实验实例")
+    commands.add_parser("preview", help="在本机只读查看一帧").add_argument("id", help="完整实例 ID")
     commands.add_parser("delete", help="删除指定实例和临时文件").add_argument("id", help="完整实例 ID")
     try:
         result = dispatch(parser.parse_args(argv))
     except Rejected as error:
         result = {"issues": [str(error)]}
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, subprocess.SubprocessError):
         result = {"issues": ["runtime_failed"]}
     print(json.dumps({"remote_allowed": False, **result}))
     return 2 if result.get("issues") else 0
