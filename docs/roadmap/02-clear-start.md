@@ -34,3 +34,19 @@ cargo test --release --locked -p peerdesk-e2e --features clear-start --no-fail-f
 cargo run --release --locked -p peerdesk-e2e --features clear-start --example desktop_metrics -- \
   crates/e2e/bench/user-startup-2026-12-10/worlds/*.world
 ```
+
+## 容量与静止探测
+
+`8616013` 用 `--features clear-start` 和 `--first-flight=verified` 记录正常软件 H.264 首图路径。75 条为微软 MMSys 2024 的开发样本，输入为仿真桌面、固定 RTT 180 ms、首帧建模耗时 112650 μs。录制包第一帧 227442 B，减去 6 B 帧头，裸 IDR 为 227436 B。世界中首图发送量含数据报和无线纠错共 269714 B。后者不含重传。单独校验 IDR 长度，编码参数变化后需要重新量取。
+
+第一轮 75 场有 8 场在 1 秒内、34 场在 3 秒内达到清晰首图。20 场直到 10 秒结束仍无画面。逐段积分前三秒容量，即使忽略 CPU、传播、丢失、协议和纠错，仍有 40 场装不下这张 IDR。最小容量 750 B。该结论只约束当前画面与编码输出，不能替代其他编码方案的实测。所有超时都保留为失败。
+
+唯一有容量但超过 3 秒的样本是 ms24-01694，结果为 3019.009 ms。首图未交付时，两秒静止计时已经开始独立排入探测包。在 `v1-codex-adaptive-start` 的 `1517381` 中，仅在首图控制器占有探测时延后到期的静止探测，交付后重新计时。原测试先失败，修改后相关 21 项通过。该样本改善到 2968.191 ms，用户 700 kbps 场景从 2985.628 降到 2919.911 ms，宽带三场未变。全 75 场有 35 场在 3 秒内清晰，20 场仍未出图。与前一轮相比，32 场首图更快、8 场更慢，7 场终点画质下降、10 场流量上升。仍不符合逐项门槛。
+
+```sh
+cargo run --locked --release -p peerdesk-e2e --features clear-start --example desktop_metrics -- \
+  --first-flight=verified ../wan/*.world > verified.csv
+python3 -I scripts/mmsys_startup_budget.py verified.csv --manifest ../wan/manifest.csv --arm verified
+```
+
+这里的 `../wan` 指按[既有配置](00-first-compare.md)生成的同一批世界。仿真工具同时校验冻结世界、文件摘要、工作负载和开发分组，未使用留出集选择阈值。

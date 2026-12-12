@@ -6,14 +6,14 @@
 |---|---|---|
 |00|[网络仿真与传输架构](00-network.md)|Azure 全集已校验，已抽样和实跑。[升档决策](00-network-policy.md) 已复现并修复 5 条单元失败，[首报重排对照](00-replay.md) 确认探测时刻分歧，第一轮候选未通过严格回归。[档位仿真](00-mode-matrix.md) 拆开发送目标与源刷新率，另见[历史基线来源](00-historical-baseline.md)、[乱序组合试验](00-reorder-factor.md)、[首图预算](00-startup-budget.md)、[逐世界核验](00-first-compare.md)和[音频断供](00-audio-timing.md)|
 |01|[崩溃恢复与锁屏](01-host-health.md)|Linux 用户服务和崩溃摘要已开发。[Windows 代理恢复](01-session-recovery.md) 独立测试通过，[锁屏会话恢复](01-lock-session.md)已通过本机回环，三端待实机验收|
-|02|[首幅清晰画面](02-first-frame.md)|[独立实验](02-first-frame-experiments.md) 在 20 Mbps 两条启动场景通过媒体首图条件，早期 700 kbps 未过，[Main 档实验](02-h264-entropy.md) 降至 2.834 s 但部分场景成本上升，[解码核验](02-first-frame-verification.md) 找到 5 个原生指标误报。[重新探测](02-reprobe.md)使三秒通过数由 19 增至 28，[分层诊断](00-startup-loss.md)和[重传测量](02-wire.md)进一步增至 34，[丢包探测](02-cold-loss.md)增至 35，仍有退化。[像素核验](02-verified-idr.md)与[授权首图](02-startup-host.md)已回环。[静态文字](02-static-detail.md)复现跳过宏块，像素回归已通过，字节仍有退化。[连接界面](02-connecting.md) 已区分选路、握手与等待首帧，[首幅核验与反馈修复](02-clear-start.md)在 4 条用户启动回放首次显示达到 38.04 dB。默认放行策略未变|
-|03|[目标帧率](03-display-options.md)|本机和[观看端协商](03-viewer-preferences.md) 已开发，切屏回环与恢复自适应通过。[显示面板](03-display-panel.md)已检查深浅两色，实际高刷待测|
+|02|[首幅清晰画面](02-first-frame.md)|[独立实验](02-first-frame-experiments.md) 在 20 Mbps 两条启动场景通过媒体首图条件，早期 700 kbps 未过，[Main 档实验](02-h264-entropy.md) 降至 2.834 s 但部分场景成本上升，[解码核验](02-first-frame-verification.md) 找到 5 个原生指标误报。[重新探测](02-reprobe.md)使三秒通过数由 19 增至 28，[分层诊断](00-startup-loss.md)和[重传测量](02-wire.md)进一步增至 34，[丢包探测](02-cold-loss.md)增至 35，仍有退化。[像素核验](02-verified-idr.md)与[授权首图](02-startup-host.md)已回环。[静态文字](02-static-detail.md)复现跳过宏块，像素回归已通过，字节仍有退化。[连接界面](02-connecting.md) 已区分选路、握手与等待首帧，[首幅核验与反馈修复](02-clear-start.md)在 4 条用户启动回放首次显示达到 38.04 dB。[重试与兼容处理](02-first-compat.md)已独立提交，默认放行策略未变|
+|03|[目标帧率](03-display-options.md)|本机和[观看端协商](03-viewer-preferences.md) 已开发，切屏回环与恢复自适应通过。[显示面板](03-display-panel.md)已检查深浅两色，[窄窗口与键盘焦点](03-display-ux.md)独立离屏验收通过，实际高刷待测|
 |04|[五档发送画质](04-quality.md)|本机与[观看窗口](04-viewer-quality.md)均可选自动、流畅、高清、超清和原画。码率上限与大帧时限已接入，需测实际文字细节与运动性能|
 |05|[分辨率](05-resolution.md)|自动、原生与四档上限已开发。保留本地 1:1，需验证跨屏和在途帧|
 |06|[多屏](06-monitors.md)|同一窗口切换远端屏幕并重新认证。已验证 QUIC 回环和 X11 壁纸遮罩组合，待三平台实机热插拔|
 |07|[隐藏壁纸](07-wallpaper.md)|已在 X11 分享副本中处理可识别的根窗口壁纸，隔离 Xvfb 像素测试通过。[Windows 遮罩](07-wallpaper-windows.md)限单屏且桌面图标已隐藏，尚无实机验证|
 |08|[仅观看](08-view-only.md)|本窗口暂停输入和双向剪贴板。[被控端强制仅观看](08-host-view-only.md) 已验证拒绝越权输入及旁路工具。独立服务须另行管理|
-|09|[日常与设计模式](09-design-mode.md)|[设计模式](04-viewer-quality.md)可在会话中启用，将目标帧率限制到 30，为单帧保留预算。[H.264 设计稿实测](09-design-pixels.md)覆盖六场，其中三场未恢复到参考细节|
+|09|[日常与设计模式](09-design-mode.md)|[设计模式](04-viewer-quality.md)可在会话中启用，将目标帧率限制到 30，为单帧保留预算。[H.264 设计稿实测](09-design-pixels.md)首轮六场过三场，第二轮过四场，3 Mbps 两场未恢复到参考细节|
 |10|[CLI、API 与 MCP](10-agent-tools.md)|受限区域截图和 JSON 输出已接入。[本地 MCP](10-mcp.md) 支持单次授权截图。[单文件传输](10-agent-transfer.md) 已接入受限 Linux 上传下载，[单步滚动](10-agent-actions.md)限明确授权的 Windows 文档，待实机复验|
 |11|[隔离桌面](11-virtual-desktop.md)|Linux 预检、本地图形自检和[短时实例管理](11-sandbox-admin.md)已开发。[模板、配额与过期清理](11-local-lifecycle.md)的 35 项离线验证通过。当前环境没有 Podman，真实容器、分享和 GPU 待验收|
 |12|[单应用共享](12-app-share.md)|Linux Wayland 单窗口只读实验，[本机确认和停止](12-window-share.md)，指定观看端，拒绝屏幕源。待真实门户验收，未开放窗口输入|
@@ -79,3 +79,7 @@
 `c88c6fd` 的 H.264 首图、探测许可、静止恢复、场景切换、静态文字等 7 组共 11 项通过。新增 6 个[设计稿用例](09-design-pixels.md)里，20 Mbps 设计档在静止后仍有灰带偏色，3 Mbps 的两个模式均未恢复文字细节，待修复。此前的文字首图回归与本次编辑后再静止覆盖不同的参考历史。
 
 [历史基线溯源](00-baseline-history.md)追踪冻结版、独立修复版和桌面包。798 个未达标项里有 784 项在独立修复快照时还没出现。52 个两边探测量均为零的场景仍占 199 项。已挑选首个不同窗口和整场退步最大的两个场景，单独检查首报重排与分片计数。
+
+`v1-codex-desktop-check` 的 `8616013` 让桌面仿真导出的 verified 组明确使用正式的首图路径。原世界、开关和输入名都要匹配，禁用功能时禁止标注成该组。预算及配对脚本 7 项、首图与统计导出 7 项通过。详见[容量与静止探测](02-clear-start.md#容量与静止探测)。
+
+[面板](03-display-ux.md)独立复测 24 组全部通过。[首图兼容](02-first-compat.md)的显式开关处理针对两个旧回环断言，保留原默认半尺寸断言，新开关验证原尺寸。[设计档搜索实验](09-design-pixels.md)增加了 20 Mbps 原尺寸的通过数，720p 与 3 Mbps 流量上升，继续隔离。
