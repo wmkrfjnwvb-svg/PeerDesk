@@ -68,6 +68,11 @@ const USAGE: &str = "\
   share-window <监听地址:端口> <观看设备指纹>  Linux Wayland 单次只读共享一个窗口（实验）
   connect <地址> [选项]   作为控制端直接连接被控端
   connect --server <地址> --device <设备码> [选项]
+  action --fingerprint    显示本机公开证书指纹
+  host --allow-scroll up|down --listen <本机私网地址:端口> --pin <控制端指纹> --window-pid <文档进程号> --screen <宽x高> --region <x,y,宽,高>
+                          Windows 实验。只接受指定控制端在当前可见文档内滚动一格，授权最多 60 秒。
+  action --allow-scroll up|down --connect <私网地址:端口> --pin <被控端指纹> --screen <宽x高> --region <x,y,宽,高> [--digest <图像摘要>]
+                          双方从 PEERDESK_PASSWORD 读取密码。将 action 换成 mcp 可让工具触发这一次滚动。
   mcp --allow-screenshot <地址> --pin <设备指纹>
   mcp --allow-screenshot --server <地址> --server-pin <服务器指纹> --device <设备指纹>
                           本地标准输入输出，只授权上面指定的设备截图一次，密码从 PEERDESK_PASSWORD 读取
@@ -336,6 +341,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> u8 {
         #[cfg(target_os = "linux")]
         "share-window" => return window_share::run(rest, out),
         "connect" => return remote::connect(rest, out),
+        "action" => return remote::scroll::run(rest, out),
         "transfer" => return remote::transfer::run(rest, out),
         "mcp" => return mcp::run(rest, out),
         "bench-transport" => return remote::bench(rest, out),

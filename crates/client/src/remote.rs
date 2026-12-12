@@ -1,5 +1,6 @@
 //! 真实连接的命令：`host`、`connect`、`bench-transport`。
 
+pub(crate) mod scroll;
 pub(crate) mod transfer;
 
 use std::collections::VecDeque;
@@ -530,6 +531,9 @@ pub(crate) fn upload_session_log(
 
 /// `peerdesk host`。
 pub fn host(args: &[String], out: &mut dyn Write) -> u8 {
+    if args.iter().any(|s| s == "--allow-scroll") {
+        return scroll::host(args, out);
+    }
     let parsed = match parse_host(args) {
         Ok(parsed) => parsed,
         Err(why) => return usage_error(out, &why),

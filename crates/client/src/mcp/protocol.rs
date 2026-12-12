@@ -31,7 +31,7 @@ enum Phase {
 
 #[derive(Default)]
 struct Session {
-    file: Option<Direction>,
+    tool: Tool,
     phase: Phase,
     ids: BTreeSet<String>,
 }
@@ -66,11 +66,33 @@ fn file_name(direction: Direction) -> &'static str {
     }
 }
 
-fn tool(file: Option<Direction>) -> Value {
-    if let Some(direction) = file {
+#[derive(Default, Clone, Copy)]
+enum Tool {
+    #[default]
+    Screen,
+    File(Direction),
+    Scroll,
+}
+
+impl Tool {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Screen => "screenshot",
+            Self::File(direction) => file_name(direction),
+            Self::Scroll => "scroll_once",
+        }
+    }
+}
+
+fn tool(action: Tool) -> Value {
+    if !matches!(action, Tool::Screen) {
+        let description = if matches!(action, Tool::Scroll) {
+            "Send one vertical wheel step to the document and region already approved on both devices. No retries."
+        } else {
+            "Transfer the one locally authorized file to its fixed new destination. Never overwrites. One attempt only."
+        };
         return json!({
-            "name":file_name(direction),
-            "description":"Transfer the one locally authorized file to its fixed new destination. Never overwrites. One attempt only.",
+            "name":action.name(),"description":description,
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true},
             "inputSchema":{"type":"object","additionalProperties":false,"properties":{}}
         });
@@ -189,7 +211,7 @@ impl Session {
             {
                 error(id, -32002, "Not initialized")
             }
-            "tools/list" => result(id, json!({"tools":[tool(self.file)]})),
+            "tools/list" => result(id, json!({"tools":[tool(self.tool)]})),
             "tools/call" => return self.call(id, params),
             _ => error(id, -32601, "Method not found"),
         };
@@ -197,8 +219,7 @@ impl Session {
     }
 
     fn call(&mut self, id: &Value, params: &Value) -> Action {
-        if params.get("name").and_then(Value::as_str)
-            != Some(self.file.map_or("screenshot", file_name))
+        if params.get("name").and_then(Value::as_str) != Some(self.tool.name())
             || !params.as_object().is_some_and(|p| {
                 p.keys()
                     .all(|k| matches!(k.as_str(), "name" | "arguments" | "_meta"))
@@ -213,7 +234,7 @@ impl Session {
                 "Start a new authorized session for another operation.",
             ));
         }
-        if self.file.is_some()
+        if !matches!(self.tool, Tool::Screen)
             && params
                 .get("arguments")
                 .is_some_and(|args| !args.as_object().is_some_and(|fields| fields.is_empty()))
@@ -360,7 +381,25 @@ async fn file_reply(
     }
 }
 
+async fn scroll_reply(id: Value, job: impl Future<Output = Result<(), Failure>>) -> Value {
+    match tokio::time::timeout(TOOL_TIMEOUT, job).await {
+        Ok(Ok(())) => {
+            let data = json!({"tool":"scroll_once","sent":true});
+            result(
+                &id,
+                json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data}),
+            )
+        }
+        Ok(Err(_)) | Err(_) => failure(
+            &id,
+            "scroll_unconfirmed",
+            "Check the visible document and authorization. Do not automatically retry.",
+        ),
+    }
+}
+
 pub(super) enum Permit {
+    Scroll(Pin<Box<dyn Future<Output = Result<(), Failure>>>>),
     Screen(Pin<Box<dyn Future<Output = Result<Screen, Failure>>>>),
     File(
         Direction,
@@ -382,12 +421,13 @@ pub(super) async fn serve(
     out: &mut dyn Write,
     job: Permit,
 ) -> io::Result<()> {
-    let file = match &job {
-        Permit::Screen(_) => None,
-        Permit::File(direction, _) => Some(*direction),
+    let tool = match &job {
+        Permit::Screen(_) => Tool::Screen,
+        Permit::Scroll(_) => Tool::Scroll,
+        Permit::File(direction, _) => Tool::File(*direction),
     };
     let mut session = Session {
-        file,
+        tool,
         ..Session::default()
     };
     let mut permit = Some(job);
@@ -425,6 +465,7 @@ pub(super) async fn serve(
                     Action::Run(id, rect) => {
                         if let Some(task) = permit.take() {
                             active=Some((id.clone(),match task {
+                                Permit::Scroll(job)=>Box::pin(scroll_reply(id,job)),
                                 Permit::Screen(capture)=>Box::pin(capture_reply(TOOL_TIMEOUT,id,rect,capture)),
                                 Permit::File(direction,job)=>Box::pin(file_reply(id,direction,job)),
                             }));
