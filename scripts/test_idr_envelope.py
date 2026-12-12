@@ -1,16 +1,20 @@
 """不需要会话或桌面。只在有本地探针依赖时运行最后一组真实 H.264 测试。"""
+import contextlib
+import csv
 import ctypes
+import io
 import importlib.util
 import math
 import platform
 import struct
 import unittest
+from unittest.mock import patch
 import zlib
 
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.append(str(Path(__file__).resolve().parent))
 import idr_envelope as lab
 
 
@@ -110,6 +114,21 @@ class RealIDR(unittest.TestCase):
         for data in (b"", encoded + encoded, encoded.replace(b"\x67\x42", b"\x67\x4d", 1)):
             with self.assertRaises(ValueError):
                 codec.check_layout(data, 66)
+
+    def test_repo_csv_includes_both_profiles_and_the_counterexample(self):
+        stream = io.StringIO()
+        with patch.object(sys, "argv", ["idr_envelope.py"]), contextlib.redirect_stdout(stream):
+            lab.main()
+        rows = list(csv.DictReader(io.StringIO(stream.getvalue())))
+        self.assertEqual([(r["sample"], r["profile"]) for r in rows],
+                         [(name, p) for name in ("console", "icons") for p in ("66", "77")])
+        for r in rows:
+            self.assertGreaterEqual(float(r["db"]), 38)
+            self.assertLessEqual(int(r["chosen"]), int(r["raw_wire"]))
+            if r["profile"] == "77":
+                self.assertEqual(r["chosen"], r["raw_wire"])
+            else:
+                self.assertLess(int(r["chosen"]), int(r["raw_wire"]))
 
     def test_dimensions_and_limited_range(self):
         import numpy as np
