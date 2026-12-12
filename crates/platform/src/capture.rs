@@ -411,6 +411,24 @@ pub struct ScreenCapture {
     _timer: FineTimer,
 }
 
+/// 打开后才复核位置，防止重试时同一序号已经换成另一台显示器。
+fn open_checked(
+    open: impl FnOnce() -> Result<Box<dyn Grabber>, PlatformError>,
+    index: usize,
+    expected: Option<&crate::DisplayInfo>,
+    displays: impl FnOnce() -> Result<Vec<crate::DisplayInfo>, PlatformError>,
+) -> Result<Box<dyn Grabber>, PlatformError> {
+    let grabber = open()?;
+    if let Some(d) = expected {
+        if displays()?.get(index) != Some(d) {
+            return Err(PlatformError::Lost(
+                "显示器已断开或布局已变，请重新连接".into(),
+            ));
+        }
+    }
+    Ok(grabber)
+}
+
 impl ScreenCapture {
     /// 开始采集，等到第一帧画面到手才返回（最多 [`FIRST_FRAME_TIMEOUT`]）。
     pub fn open(opts: CaptureOptions) -> Result<Self, PlatformError> {
@@ -426,15 +444,12 @@ impl ScreenCapture {
         Self::start_with_timer(
             opts.max_fps,
             Box::new(move || {
-                let grabber = crate::sys::open_grabber(&opts)?;
-                if let Some(d) = &expected {
-                    if crate::sys::displays()?.get(opts.display) != Some(d) {
-                        return Err(PlatformError::Lost(
-                            "显示器已断开或布局已变，请重新连接".into(),
-                        ));
-                    }
-                }
-                Ok(grabber)
+                open_checked(
+                    || crate::sys::open_grabber(&opts),
+                    opts.display,
+                    expected.as_ref(),
+                    crate::sys::displays,
+                )
             }),
             FIRST_FRAME_TIMEOUT,
             FineTimer::hold(),
@@ -857,6 +872,12 @@ mod tests {
         cap.on_new_frame(Arc::new(move || {
             counter.fetch_add(1, Ordering::Relaxed);
         }));
+        // 状态诊断不能触发唤醒或暴露回调内容。
+        assert_eq!(
+            format!("{:?}", cap.shared.lock().notify_session),
+            "Some(Wake)"
+        );
+        assert_eq!(woken.load(Ordering::Relaxed), 0);
         // 内容一样的不算新画面，不通知；两次真的变化各通知一次
         push(
             &s,
@@ -1075,6 +1096,84 @@ mod tests {
         assert_eq!(cap.frame().unwrap().size(), (4, 2));
     }
 
+    #[test]
+    fn reopening_checks_the_selected_display_after_open_before_grabbing() {
+        let selected = crate::DisplayInfo {
+            index: 1,
+            name: "second".into(),
+            x: 800,
+            y: 0,
+            width: 640,
+            height: 480,
+            scale: 1.0,
+            primary: false,
+        };
+        let other = crate::DisplayInfo {
+            index: 0,
+            name: "first".into(),
+            x: 0,
+            primary: true,
+            ..selected.clone()
+        };
+        let s = script(&[Step::Color(7)]);
+        let mut open = opener(&s);
+        let mut layouts = VecDeque::from([
+            Ok(vec![other.clone(), selected.clone()]),
+            Ok(vec![other.clone()]),
+            Ok(vec![
+                other.clone(),
+                crate::DisplayInfo {
+                    x: 801,
+                    ..selected.clone()
+                },
+            ]),
+            Err(PlatformError::Os("枚举失败".into())),
+        ]);
+        let mut checks = 0;
+        let mut reopen = || {
+            open_checked(&mut open, 1, Some(&selected), || {
+                checks += 1;
+                assert_eq!(s.opened.load(Ordering::Relaxed), checks, "要先打开再检查");
+                layouts.pop_front().unwrap()
+            })
+        };
+        let mut g = reopen().unwrap();
+        assert!(g.wait(Duration::ZERO).unwrap());
+        assert_eq!(g.grab(None).unwrap().size(), (4, 2));
+        assert!(matches!(reopen(), Err(PlatformError::Lost(_))));
+        assert!(matches!(reopen(), Err(PlatformError::Lost(_))));
+        assert!(matches!(reopen(), Err(PlatformError::Os(why)) if why == "枚举失败"));
+        // 没指定显示器时无需查询系统布局。
+        assert!(open_checked(
+            || Ok(fake(&s)),
+            0,
+            None,
+            || Err(PlatformError::Lost("不应调用".into()))
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn upgrade_prefers_a_new_gpu_frame_to_the_static_copy() {
+        let s = Arc::new(Script {
+            gpu: true,
+            ..Script::default()
+        });
+        let mut reader = fake(&s);
+        let shared = Shared::default();
+        let old = reader.grab(None).unwrap();
+        let before = old.to_screen().unwrap();
+        let _ = shared.publish(old, Duration::ZERO, false);
+        push(&s, &[Step::Color(150)]);
+        assert!(wait_for_frame(reader.as_mut(), &shared, Some((16, 8))).unwrap());
+        let frame = reader.grab(None).unwrap();
+        assert_eq!(frame.size(), (16, 8));
+        assert_ne!(
+            frame.to_screen().unwrap().pixels().first(),
+            before.pixels().first()
+        );
+    }
+
     /// 不能在采集时缩放的系统（例如 X11）：改尺寸什么都不做，不知道原始尺寸。
     #[test]
     fn grabbers_ignore_the_target_by_default() {
@@ -1092,6 +1191,11 @@ mod tests {
         assert_eq!(g.grab(None).unwrap().size(), (2, 2));
         assert!(g.set_target((2, 2)).is_ok());
         assert_eq!(g.native_size(), None);
+        assert!(
+            !g.refresh_static().unwrap(),
+            "默认读取器不能凭空生成高分辨率帧"
+        );
+        assert_eq!(g.take_counts(), None);
     }
 
     #[test]
