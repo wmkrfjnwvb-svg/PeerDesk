@@ -119,6 +119,18 @@ pub(super) fn host(args: &[String], out: &mut dyn Write) -> u8 {
         let _ = writeln!(out, "单步滚动被控端仅在 Windows 交互桌面提供（实验）。");
         return EXIT_FAILED;
     }
+    interactive_host(grant, out, |step, pid| {
+        std::thread::sleep(Duration::from_secs(5));
+        peerdesk_platform::scroll::approve(step, pid)
+    })
+}
+
+// 只有先通过平台检查、本机密码和交互终端确认，才能请求平台核对前台窗口。
+fn interactive_host(
+    grant: Options,
+    out: &mut dyn Write,
+    approve: impl FnOnce(scroll::Step, u32) -> Option<peerdesk_platform::scroll::LocalApproval>,
+) -> u8 {
     let Ok(parsed) = parse_host(&["--listen".into(), grant.address.to_string()]) else {
         let _ = writeln!(out, "请通过 PEERDESK_PASSWORD 设置至少 8 个字符的密码。");
         return EXIT_USAGE;
@@ -132,10 +144,7 @@ pub(super) fn host(args: &[String], out: &mut dyn Write) -> u8 {
                 && io::stdout().is_terminal()
                 && consent(args, pid, out, io::stdin().lock())
         },
-        |step, pid| {
-            std::thread::sleep(Duration::from_secs(5));
-            peerdesk_platform::scroll::approve(step, pid)
-        },
+        approve,
         Node::bind,
     )
 }

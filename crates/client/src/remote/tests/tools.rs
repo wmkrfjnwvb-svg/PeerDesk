@@ -3,6 +3,16 @@ use super::*;
 use serde_json::{json, Value};
 
 pub(in crate::remote) fn isolated(name: &str, test: impl FnOnce(&Path)) {
+    isolated_with(name, true, b"", test);
+}
+
+pub(in crate::remote) fn isolated_with(
+    name: &str,
+    password: bool,
+    stdin: &[u8],
+    test: impl FnOnce(&Path),
+) {
+    use std::process::{Command, Stdio};
     const CHILD: &str = "PEERDESK_TEST_TOOL_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(name) {
         let dir = default_data_dir();
@@ -19,16 +29,25 @@ pub(in crate::remote) fn isolated(name: &str, test: impl FnOnce(&Path)) {
     let id = Identity::generate().unwrap();
     let dir = std::env::temp_dir().join(format!("peerdesk-tools-{}", to_hex(&id.fingerprint())));
     std::fs::create_dir(&dir).unwrap();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", name, "--nocapture"])
         .env(CHILD, name)
         .env("PEERDESK_DATA_DIR", &dir)
-        .env(
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if password {
+        command.env(
             "PEERDESK_PASSWORD",
             to_hex(&Identity::generate().unwrap().fingerprint()),
-        )
-        .stdin(std::process::Stdio::null())
-        .output();
+        );
+    } else {
+        command.env_remove("PEERDESK_PASSWORD");
+    }
+    let mut process = command.spawn().unwrap();
+    process.stdin.take().unwrap().write_all(stdin).unwrap();
+    let child = process.wait_with_output();
     std::fs::remove_dir_all(dir).unwrap();
     let output = child.unwrap();
     assert!(
@@ -183,6 +202,26 @@ fn transfer_checks_pin_and_never_replaces() {
             );
             assert_eq!(std::fs::read(&target).unwrap(), b"keep");
             assert_eq!(host.join().unwrap(), EXIT_OK);
+        },
+    );
+}
+
+#[test]
+fn mcp_broken_stdout_drops_the_unused_capture_grant() {
+    isolated_with(
+        "remote::tests::tools::mcp_broken_stdout_drops_the_unused_capture_grant",
+        true,
+        b"{incomplete}\n",
+        |dir| {
+            let args = strings(&[
+                "mcp",
+                "--allow-screenshot",
+                "127.0.0.1:1",
+                "--pin",
+                &"11".repeat(32),
+            ]);
+            assert_eq!(crate::run(&args, &mut &mut [][..]), EXIT_FAILED);
+            assert!(dir.read_dir().unwrap().next().is_none());
         },
     );
 }
