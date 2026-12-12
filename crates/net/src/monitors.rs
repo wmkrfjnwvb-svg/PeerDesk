@@ -166,6 +166,41 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "soft")]
+    #[tokio::test]
+    async fn only_send_a_choice_when_there_are_two_to_sixteen_screens() {
+        let [screen, _] = pair();
+        for count in [0, 1, MAX_MONITORS + 1] {
+            let mut sent = Vec::new();
+            let list = vec![screen; count];
+            assert_eq!(
+                offer(&mut sent, &mut &[0][..], &list).await,
+                Err(NetError::Protocol("显示器数量越界"))
+            );
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    #[tokio::test]
+    async fn a_complete_but_ambiguous_or_empty_screen_is_never_selectable() {
+        let [primary, left] = pair();
+        for other in [
+            primary,
+            Monitor { width: 0, ..left },
+            Monitor { height: 0, ..left },
+        ] {
+            let mut sent = Vec::new();
+            offer(&mut sent, &mut &[0][..], &[primary, other])
+                .await
+                .unwrap();
+            assert_eq!(
+                read_list(&mut sent.as_slice()).await,
+                Err(NetError::Protocol("显示器尺寸无效或记录重复"))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn bad_lists_are_rejected_before_selection() {
         for data in [vec![0], vec![1], vec![255], vec![2, 0], vec![2; 8]] {
