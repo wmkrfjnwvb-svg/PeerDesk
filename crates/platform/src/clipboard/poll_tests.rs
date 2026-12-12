@@ -215,32 +215,82 @@ impl SystemClipboard for SimClipboard {
         self.poll.sample(defer_files)
     }
 
-    fn write(&self, content: &Clip) -> Result<(), String> {
-        let board = match content.kind {
-            ClipKind::Text => Board {
-                text: Some(String::from_utf8(content.data.clone()).map_err(|e| e.to_string())?),
-                ..Board::default()
-            },
-            ClipKind::Png => {
-                let (width, height, rgba) = super::super::png_to_rgba(&content.data)?;
-                Board {
-                    image: Some((
-                        usize::try_from(width).map_err(|e| e.to_string())?,
-                        usize::try_from(height).map_err(|e| e.to_string())?,
-                        rgba,
-                    )),
-                    ..Board::default()
+    fn write(&self, content: &Clip) -> Result<u64, String> {
+        let prepare = || Content::decode(content, || self.dir.0.clone());
+        let version = self.poll.write(prepare, |board, value| {
+            *board = Board::default();
+            match value {
+                Content::Text(text) => board.text = Some(text),
+                Content::Image(image) => {
+                    board.image = Some((image.width, image.height, image.bytes.into_owned()))
                 }
+                Content::Files(paths) => board.files = paths,
             }
-            ClipKind::Files => Board {
-                files: super::super::unpack_to(&content.data, &self.dir.0)?,
-                ..Board::default()
-            },
-        };
-        *self.poll.board() = board;
+            Ok(())
+        })?;
         *self.received.lock().unwrap() = Some(content.clone());
-        Ok(())
+        Ok(version)
     }
+}
+
+#[test]
+fn write_version_identifies_only_the_applied_content() {
+    let board = SimClipboard::new("version");
+    board.copy_text("原文");
+    let before = board.change_count();
+    let write = board.write(&Clip::text("远端")).unwrap();
+    assert_ne!(before, write);
+    assert_eq!(write, board.change_count());
+    board.copy_text("原文");
+    assert_ne!(board.change_count(), write);
+
+    let version = board.change_count();
+    let failed = board.poll.write(
+        || Ok(Content::Text("未写入".into())),
+        |_, _| Err("占用".into()),
+    );
+    assert!(failed.is_err());
+    assert_eq!(board.change_count(), version, "失败不能提前推进序号");
+    for kind in [ClipKind::Text, ClipKind::Png, ClipKind::Files] {
+        assert!(board
+            .write(&Clip {
+                kind,
+                data: vec![0xff]
+            })
+            .is_err());
+        assert_eq!(board.change_count(), version, "格式无效时不能推进序号");
+    }
+
+    let image = Clip {
+        kind: ClipKind::Png,
+        data: rgba_to_png(1, 1, &[10, 30, 90, 255]).unwrap(),
+    };
+    assert_eq!(
+        board.write(&image).unwrap(),
+        board.change_count(),
+        "图片不能反弹"
+    );
+}
+
+#[test]
+fn write_version_does_not_read_an_interleaved_copy() {
+    let board = SimClipboard::new("interleaved");
+    board.copy_text("原文");
+    let before = board.change_count();
+    let written = board
+        .poll
+        .write(
+            || Ok(Content::Files(vec!["回传.txt".into()])),
+            |current, _| {
+                // 模拟文件已由应用读取，且在系统写入动作返回前再次复制了原文。
+                current.text = Some("原文".into());
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_ne!(before, written);
+    assert_ne!(written, board.change_count());
+    assert_eq!(board.read(), Some(Copied::Clip(Clip::text("原文"))));
 }
 
 async fn receives(clip: &SimClipboard, want: &Clip, limit: Duration) {

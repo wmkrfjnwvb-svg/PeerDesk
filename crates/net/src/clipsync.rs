@@ -113,8 +113,9 @@ pub trait SystemClipboard: Send + Sync {
     fn materialize(&self, _clip: &Clip, _dir: &Path) -> Result<Vec<PathBuf>, String> {
         Err("无法暂存文件".into())
     }
-    /// 写入。
-    fn write(&self, clip: &Clip) -> Result<(), String>;
+    /// 成功时返回这次写入对应的变化计数。返回前用户就可能再次复制，
+    /// 同步线程不能再另读一次计数，把用户的新内容误认为已经处理。
+    fn write(&self, clip: &Clip) -> Result<u64, String>;
     /// 剪贴板事件（给界面提示用）。默认不处理。
     fn note(&self, _note: ClipNote) {}
 }
@@ -143,10 +144,15 @@ pub struct MemClipboard {
 impl MemClipboard {
     /// 模拟用户复制。
     pub fn copy(&self, clip: Clip) {
+        self.replace(clip);
+    }
+
+    fn replace(&self, clip: Clip) -> u64 {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.0 = s.0.wrapping_add(1);
         s.1 = Some(clip);
         s.3 = None;
+        s.0
     }
 
     /// 模拟用户复制了太大的内容（例如超过 20 MB 的文件）。
@@ -190,7 +196,7 @@ impl SystemClipboard for MemClipboard {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.3.clone().or_else(|| st.1.clone().map(Copied::Clip))
     }
-    fn write(&self, clip: &Clip) -> Result<(), String> {
+    fn write(&self, clip: &Clip) -> Result<u64, String> {
         let failing = &self.failing;
         if failing
             .fetch_update(
@@ -202,8 +208,7 @@ impl SystemClipboard for MemClipboard {
         {
             return Err("剪贴板被占用".into());
         }
-        self.copy(clip.clone());
-        Ok(())
+        Ok(self.replace(clip.clone()))
     }
     fn note(&self, note: ClipNote) {
         self.state
@@ -310,7 +315,7 @@ pub(crate) async fn negotiated(
                             }
                             let started = std::time::Instant::now();
                             let (clip, written) = blocking(&clipboard, move |c| {
-                                let result = write_with_retry(c, &clip).map(|()| c.change_count());
+                                let result = write_with_retry(c, &clip);
                                 (clip, result)
                             }).await?;
                             let took = started.elapsed().as_millis();
@@ -425,11 +430,11 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// 写剪贴板，被占用时重试几次（每次间隔 50 ms）。
-fn write_with_retry(clipboard: &dyn SystemClipboard, clip: &Clip) -> Result<(), String> {
+fn write_with_retry(clipboard: &dyn SystemClipboard, clip: &Clip) -> Result<u64, String> {
     let mut last = String::new();
     for attempt in 0..5 {
         match clipboard.write(clip) {
-            Ok(()) => return Ok(()),
+            Ok(version) => return Ok(version),
             Err(e) => last = e,
         }
         if attempt < 4 {
@@ -456,8 +461,8 @@ mod tests {
         fn read(&self) -> Option<Copied> {
             None
         }
-        fn write(&self, _clip: &Clip) -> Result<(), String> {
-            Ok(())
+        fn write(&self, _clip: &Clip) -> Result<u64, String> {
+            Ok(0)
         }
     }
 
