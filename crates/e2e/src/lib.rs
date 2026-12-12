@@ -23,6 +23,7 @@ pub mod report;
 pub mod rfc8867;
 mod session;
 pub use session::{run_multi, MultiScenario, Packet, PairSpec};
+pub mod desktop;
 pub mod timeline;
 pub mod traces;
 pub mod world;
@@ -267,7 +268,7 @@ impl CodecKind {
 
     /// 造一对编码器和解码器。`tag` 是源画面的内容版本，只有 L0.5 用（假后端每交一帧读一次）。
     fn make(self, s: &Scenario, tag: &Arc<AtomicU64>, feed: &ChangeFeed) -> Result<Codecs, Error> {
-        let (fps, max_bps, policy) = (s.fps, s.max_bps, &s.policy);
+        let (fps, max_bps, policy) = (s.sender_fps(), s.max_bps, &s.policy);
         let (byte_model, byte_noise) = (s.byte_model, s.byte_noise);
         Ok(match self {
             CodecKind::H264L0 => {
@@ -371,8 +372,10 @@ pub struct Scenario {
     pub width: u16,
     /// 画面高度。
     pub height: u16,
-    /// 帧率。
+    /// 合成源的刷新率，决定动作步进、阶段时长。
     pub fps: u32,
+    /// 被控端发送目标。历史世界直接用源刷新率。
+    pub target: desktop::FrameTarget,
     /// 编码器。
     pub codec: CodecKind,
     /// 依次执行的阶段。
@@ -398,7 +401,7 @@ pub struct Scenario {
     pub trace: bool,
     /// 起步探测（见 `MediaSender::set_start_probe`）。默认打开（和产品一样），环境变量 `PEERDESK_START_PROBE=0` 关掉做对照。
     pub start_probe: bool,
-    /// 内容策略（现在只有办公；以后的游戏、电影模式各加场景守住）。
+    /// 被控端内容策略。
     pub policy: ContentPolicy,
     /// 反馈里的探测结果带组号（产品里由握手的 `PROBE_ID` 决定；新版本之间都打开）。关掉是模拟对端是老版本：
     /// 反馈格式和探测行为照旧，没有运行中探测。
@@ -414,6 +417,12 @@ pub struct Scenario {
 }
 
 impl Scenario {
+    /// 配置上限，与源、当前帧率档和显示帧率分开。
+    #[must_use]
+    pub fn sender_fps(&self) -> u32 {
+        self.target.fps(self.fps, self.policy)
+    }
+
     /// 一个默认的场景：720p、30 帧、H.264、局域网。编码种类、节奏器、纠错、起步探测、调试输出的默认值
     /// 看环境变量（测试和对照用）；要“结果不受环境变量影响”的场景用 [`Self::fixed`]，世界文件读出来的就是它。
     #[must_use]
@@ -437,6 +446,7 @@ impl Scenario {
             width,
             height,
             fps: 30,
+            target: desktop::FrameTarget::Source,
             codec: CodecKind::H264,
             phases,
             network: NetworkPlan::Layout1(vec![(0, Link::lan())]),
@@ -1833,7 +1843,7 @@ impl Journal {
         meta.codec = Some(s.codec.name().to_owned());
         meta.estimator = Some(estimator.to_owned());
         meta.policy = Some(s.policy.display_name().to_owned());
-        meta.fps = Some(s.fps);
+        meta.fps = Some(s.sender_fps());
         meta.start_bps = Some(s.start_bps);
         meta.max_bps = Some(s.max_bps);
         Self {

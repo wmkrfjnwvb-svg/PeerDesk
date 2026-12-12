@@ -1,5 +1,6 @@
 """Offline CLI tests. Run with python3 -I scripts/test_mmsys_worlds.py."""
 import csv
+import hashlib
 from pathlib import Path
 import subprocess
 import sys
@@ -54,6 +55,33 @@ class WorldTests(unittest.TestCase):
             self.assertEqual(row["file"], row["name"] + ".world")
             self.assertEqual(world(folder / row["file"])["name"], row["name"])
         return rows
+
+    def test_desktop_settings_leave_source_work_and_legacy_files_intact(self):
+        base = ("--pressure-mbps", "20", "--fps", "360", "--workload", "motion", "--seconds", "1")
+        old, = self.generate(*base, out="old")
+        path = self.root / "old" / old["file"]
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),
+                         "4fe5ed75ebf0274dfae83458d18e3c54a005b50bd6b14bff274c7c18a79593bb")
+        self.assertEqual(hashlib.sha256(path.with_name("manifest.csv").read_bytes()).hexdigest(),
+                         "a896377dc27a05c1e066dcd52d598dc6eeafed7d826fc6523b120c924d6d3d66")
+        single, = self.generate(*base, "--quality", "hd", out="single")
+        self.assertEqual((single["target_fps"], single["quality"], single["usage_mode"]),
+                         ("auto", "hd", "everyday"))
+        rows = self.generate(*base, "--target-fps", "auto,30,60,144,240,360",
+                             "--quality", "auto,smooth,hd,ultra,original",
+                             "--usage-mode", "everyday,design")
+        self.assertEqual(len(rows), 60)
+        self.assertEqual(len({r["name"] for r in rows}), 60)
+        for r in rows:
+            self.assertNotEqual(r["name"], old["name"])
+            w = world(self.root / "worlds" / r["file"])
+            self.assertEqual(w["policy"], "desktop")
+            for field in ["target_fps", "quality", "usage_mode"]:
+                self.assertEqual(w[field], r[field])
+            for field in ["fps", "phases", "phase.0", "link.0", "seed", "max_bps"]:
+                self.assertEqual(w[field], world(path)[field])
+        for flag, bad in [("--target-fps", "120"), ("--quality", "lossless"), ("--usage-mode", "game")]:
+            self.generate(*base, flag, bad, out="bad", error=flag)
 
     def test_matrix_preserves_profiles_and_clocks(self):
         args = ("--cases", "ms24-00098", "--fps", "30,60,144,240,360",

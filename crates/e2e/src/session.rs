@@ -415,7 +415,7 @@ impl<'a> Pair<'a> {
         };
         let wall = std::time::Instant::now();
         let cfg = SenderConfig {
-            fps: s.fps,
+            fps: s.sender_fps(),
             start_bps: s.start_bps,
             max_bps: s.max_bps,
             profile: s.profile,
@@ -650,7 +650,7 @@ impl<'a> Pair<'a> {
         // 和产品一样每一轮都检查迟迟没有结论的帧（整个关键帧都被瓶颈丢掉时，接收端不知道有这一帧，
         // 只能靠发送端超时判丢；只在编帧时检查的话，等关键帧时不编帧，就永远等下去）。
         self.tx.expire_unacked(now);
-        let frame_us = 1_000_000 / u64::from(self.s.fps.max(1));
+        let frame_us = 1_000_000 / u64::from(self.s.sender_fps().max(1));
         if self.trace_events && (self.pending || self.tx.wants_frame()) && self.tx.due(now) {
             if self.tx.key_pending() {
                 self.gate.0 += 1;
@@ -1436,6 +1436,42 @@ mod tests {
             },
             delay: Delay::Fixed(delay_us),
             ..DirConfig::default()
+        }
+    }
+
+    #[test]
+    fn desktop_source_clock_is_independent_of_the_sender_governor() {
+        let mut s = Scenario::fixed(
+            "desktop",
+            vec![Phase {
+                action: Action::Video,
+                frames: 360,
+            }],
+        );
+        s.width = 320;
+        s.height = 240;
+        s.fps = 360;
+        s.target = desktop::FrameTarget::Fixed(144);
+        for (mode, target) in [
+            (peerdesk_core::policy::UsageMode::Everyday, 144),
+            (peerdesk_core::policy::UsageMode::Design, 30),
+        ] {
+            s.policy = ContentPolicy::FIXED_TARGET.with_mode(mode);
+            for timing in [
+                encode_time::EncodeTime::Zero,
+                encode_time::EncodeTime::Openh264Office { median_us: 7000 },
+            ] {
+                s.encode_time = timing;
+                let spec = Spec {
+                    s: &s,
+                    start: Time::ZERO,
+                    reverse: false,
+                    extra: 0,
+                };
+                let pair = Pair::new(&spec, 0, false).unwrap();
+                assert_eq!(pair.interval, 1_000_000 / 360);
+                assert_eq!(pair.tx.fps(), target);
+            }
         }
     }
 

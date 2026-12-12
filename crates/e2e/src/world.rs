@@ -20,6 +20,7 @@ mod layout2;
 
 use crate::content::Action;
 use crate::decode_time::DecodeTime;
+use crate::desktop::FrameTarget;
 use crate::encode_time::EncodeTime;
 use crate::{
     ByteModelKind, ByteNoise, CodecKind, EstimatorKind, NetworkPlan, Outcome, Phase, Scenario,
@@ -27,7 +28,6 @@ use crate::{
 use peerdesk_core::adaptive::Profile;
 use peerdesk_core::error::Error;
 use peerdesk_core::kv::{content_hash, join_fields, Kv, KvError, KvWriter};
-use peerdesk_core::policy::ContentPolicy;
 use peerdesk_core::sim::{Busy, Doze, Link, Spikes};
 use peerdesk_core::transport::Fec;
 use std::fmt;
@@ -92,7 +92,6 @@ const ESTIMATORS: [(&str, EstimatorKind); 2] = [
     ("frame-v1", EstimatorKind::FrameV1),
     ("frame", EstimatorKind::FrameV1),
 ];
-const POLICIES: [(&str, ContentPolicy); 1] = [("office", ContentPolicy::OFFICE)];
 const FECS: [(&str, Fec); 2] = [("rs", Fec::Rs), ("xor", Fec::Xor)];
 
 fn name_of<'a, T: Copy + PartialEq>(table: &'a [(&'a str, T)], v: T) -> Option<&'a str> {
@@ -244,6 +243,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         width,
         height,
         fps,
+        target,
         codec,
         phases,
         network,
@@ -304,10 +304,14 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         "profile",
         named("网络画像", name_of(&PROFILES, *profile))?.as_str(),
     )?;
-    w.put(
-        "policy",
-        named("内容策略", name_of(&POLICIES, *policy))?.as_str(),
-    )?;
+    if let Some([fps, quality, mode]) = target.settings(*policy)? {
+        w.put("policy", "desktop")?;
+        w.put("target_fps", fps)?;
+        w.put("quality", quality)?;
+        w.put("usage_mode", mode)?;
+    } else {
+        w.put("policy", "office")?;
+    }
     w.put_display("start_bps", start_bps)?;
     w.put_display("max_bps", max_bps)?;
     w.put_bool("pacing", *pacing)?;
@@ -407,7 +411,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     let seed = kv.take_u64("seed")?;
     let estimator = kv.take_choice("estimator", &ESTIMATORS)?;
     let profile = kv.take_choice("profile", &PROFILES)?;
-    let policy = kv.take_choice("policy", &POLICIES)?;
+    let (target, policy) = FrameTarget::read(&mut kv)?;
     let start_bps = kv.take_u64("start_bps")?;
     let max_bps = kv.take_u64("max_bps")?;
     let pacing = kv.take_bool("pacing")?;
@@ -476,6 +480,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.width = width;
     s.height = height;
     s.fps = fps;
+    s.target = target;
     s.codec = codec;
     s.network = network;
     s.profile = profile;
@@ -640,6 +645,7 @@ impl World {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use peerdesk_core::policy::ContentPolicy;
     use peerdesk_core::sim::Link;
 
     fn phases() -> Vec<Phase> {
@@ -769,10 +775,37 @@ mod tests {
             (s.start_probe, s.probe_ids)
         );
         assert_eq!(back.policy, s.policy);
+        assert_eq!(back.target, s.target);
         assert_eq!(back.byte_model, s.byte_model);
         assert_eq!(back.phases, s.phases);
         assert!(!back.trace);
         text
+    }
+
+    #[test]
+    fn desktop_settings_change_identity_but_keep_every_source_step() {
+        let mut s = Scenario::fixed("desktop", phases());
+        s.fps = 360;
+        let old = assert_round_trips(&s);
+        let mut keys = std::collections::BTreeSet::from([session_key(&s).unwrap()]);
+        let mut expected = std::collections::BTreeSet::from([hash(&old)]);
+        for target in ["auto", "30", "60", "144", "240", "360"] {
+            for mode in ["everyday", "design"] {
+                let text = old.replace(
+                    "policy office",
+                    &format!("policy desktop\ntarget_fps {target}\nquality hd\nusage_mode {mode}"),
+                );
+                let scenario = from_text(&text).unwrap();
+                assert_eq!(assert_round_trips(&scenario), text);
+                assert!(keys.insert(session_key(&scenario).unwrap()));
+                assert!(expected.insert(hash(&text)));
+                assert_eq!(scenario.fps, 360);
+                assert_eq!(scenario.phases, s.phases);
+                if mode == "design" {
+                    assert_eq!(scenario.sender_fps(), 30);
+                }
+            }
+        }
     }
 
     #[test]
