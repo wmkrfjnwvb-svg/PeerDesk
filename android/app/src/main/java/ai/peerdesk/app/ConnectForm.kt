@@ -8,5 +8,9 @@ internal fun canStartConnection(code: String, password: String): Boolean =
 internal fun UiState.editTarget(code: String = this.code, server: String = this.server): UiState {
     val digits = sanitizeCode(code)
     val same = digits == this.code && server.trim() == this.server.trim()
-    return copy(code = digits, server = server, password = if (same) password else "")
+    return copy(
+        code = digits, server = server,
+        password = if (same) password else "",
+        rememberPassword = same && rememberPassword,
+    )
 }

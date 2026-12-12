@@ -123,6 +123,14 @@ class ScreenshotsTest {
         add(Shot("filled", "connect") { e ->
             ConnectScreen(connect(UiState(code = "123456789", password = "hunter2")), e.vm)
         })
+        add(Shot("recent", "connect") { e ->
+            ConnectScreen(connect(UiState(code = "123456789", password = "sample", rememberPassword = true,
+                recent = listOf(
+                    RecentDevice("", "123456789", "Studio · MacBook Pro", PeerOs.MacOs),
+                    RecentDevice("203.0.113.10:4433", "123456789", "Office PC", PeerOs.Windows),
+                    RecentDevice("", "210478321", "", PeerOs.Linux),
+                ))), e.vm)
+        })
         // 自建服务器的用户：在“高级”里填了自己的服务器
         add(Shot("own-server", "connect") { e ->
             ConnectScreen(connect(UiState(server = "203.0.113.10:4433", code = "123456789", password = "hunter2", advancedOpen = true)), e.vm)

@@ -100,4 +100,11 @@
     <string name="reason_cancelled_fix">需要时可以重新连接。</string>
     <string name="reason_other_cause">出了意料之外的问题。</string>
     <string name="reason_other_fix">再试一次；还不行就把详情发给我们。</string>
+    <string name="remember_password">记住密码</string>
+    <string name="recent_devices">最近连接</string>
+    <string name="recent_all">查看全部</string>
+    <string name="recent_collapse">收起</string>
+    <string name="recent_select">选择这台设备</string>
+    <string name="recent_more">%1$s 的更多选项</string>
+    <string name="recent_remove">从最近连接中移除</string>
 </resources>

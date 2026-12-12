@@ -3,7 +3,7 @@
     <string name="app_name">PeerDesk</string>
 
     <!-- 连接页 -->
-    <string name="connect_title">Connect to a computer</string>
+    <string name="connect_title">Remote access</string>
     <string name="connect_server_hint">host:port</string>
     <string name="connect_code">Device code</string>
     <string name="connect_password">Password</string>
@@ -104,4 +104,11 @@
     <string name="reason_cancelled_fix">You can connect again when needed.</string>
     <string name="reason_other_cause">Something unexpected went wrong.</string>
     <string name="reason_other_fix">Try again. If it keeps happening, send us the details.</string>
+    <string name="remember_password">Remember password</string>
+    <string name="recent_devices">Recent devices</string>
+    <string name="recent_all">Show all</string>
+    <string name="recent_collapse">Show less</string>
+    <string name="recent_select">Use this device</string>
+    <string name="recent_more">More options for %1$s</string>
+    <string name="recent_remove">Remove from recent devices</string>
 </resources>

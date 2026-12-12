@@ -37,6 +37,8 @@ data class UiState(
     val server: String = "",
     val code: String = "",
     val password: String = "",
+    val rememberPassword: Boolean = false,
+    val recent: List<RecentDevice> = emptyList(),
     val notice: EndNotice? = null,
     /** 连接页的“高级：使用自己的服务器”是否展开。 */
     val advancedOpen: Boolean = false,
@@ -105,6 +107,8 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             code = prefs.getString(KEY_CODE, "") ?: "",
             // 记住的密码是加密存的（见 SecretStore），解不开就当没记住
             password = prefs.getString(KEY_PASSWORD, null)?.let(SecretStore::decrypt) ?: "",
+            rememberPassword = prefs.contains(KEY_PASSWORD),
+            recent = RecentDevices.decode(prefs.getString(KEY_RECENT, null).orEmpty()),
             mouseExpanded = prefs.getBoolean(KEY_MOUSE_EXPANDED, false),
             mouseFx = prefs.getFloat(KEY_MOUSE_FX, MOUSE_DEFAULT_FX),
             mouseFy = prefs.getFloat(KEY_MOUSE_FY, MOUSE_DEFAULT_FY),
@@ -141,6 +145,40 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     /** 失败提示里的“服务器设置”：展开高级设置，让用户核对自己的服务器地址。 */
     fun openAdvanced() = _ui.update { it.copy(advancedOpen = true) }
     fun setCode(v: String) = _ui.update { it.editTarget(code = v) }
+    fun rememberPassword(enabled: Boolean) {
+        if (!enabled) prefs.edit().remove(KEY_PASSWORD).apply()
+        _ui.update { it.copy(rememberPassword = enabled) }
+    }
+
+    fun chooseRecent(device: RecentDevice) = _ui.update {
+        it.editTarget(device.code, device.server).copy(notice = null, advancedOpen = false)
+    }
+
+    fun removeRecent(device: RecentDevice) {
+        val editor = prefs.edit()
+        if (device.matches(prefs.getString(KEY_SERVER, "").orEmpty(), prefs.getString(KEY_CODE, "").orEmpty())) {
+            editor.remove(KEY_CODE).remove(KEY_SERVER).remove(KEY_PASSWORD)
+        }
+        _ui.update {
+            val kept = it.recent - device
+            if (device.matches(it.server, it.code)) it.editTarget(code = "").copy(recent = kept)
+            else it.copy(recent = kept)
+        }
+        editor.putString(KEY_RECENT, RecentDevices.encode(_ui.value.recent)).apply()
+    }
+
+    // Rust 在握手验证后才发 Peer。失败的尝试不能覆盖上一次可用的设备和凭据。
+    private fun authenticated(peer: CoreEvent.Peer) {
+        val state = _ui.value
+        val recent = RecentDevices.record(state.recent, state, peer)
+        val sealed = state.password.takeIf { state.rememberPassword && it.isNotEmpty() }?.let(SecretStore::encrypt)
+        prefs.edit().putString(KEY_SERVER, state.server.trim()).putString(KEY_CODE, state.code)
+            .putString(KEY_RECENT, RecentDevices.encode(recent))
+            .apply { if (sealed == null) remove(KEY_PASSWORD) else putString(KEY_PASSWORD, sealed) }
+            .apply()
+        _ui.update { it.copy(peer = peer, recent = recent) }
+    }
+
     fun setPassword(v: String) = _ui.update { it.copy(password = v) }
 
     /** 点 Connect（或失败提示里的“重试”）：记住服务器地址，进会话页（真正连接在 SurfaceView 创建后）。
@@ -148,13 +186,6 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     fun connect() {
         val s = _ui.value
         if (s.phase != Phase.Connect || !canStartConnection(s.code, s.password)) return
-        // 记住服务器、设备码和密码（密码加密后再存），下次不用重输
-        val sealed = s.password.takeIf { it.isNotEmpty() }?.let(SecretStore::encrypt)
-        prefs.edit()
-            .putString(KEY_SERVER, s.server.trim())
-            .putString(KEY_CODE, s.code)
-            .apply { if (sealed != null) putString(KEY_PASSWORD, sealed) else remove(KEY_PASSWORD) }
-            .apply()
         _ui.update {
             it.copy(
                 phase = Phase.Session, notice = null, connected = false, route = Route.Unknown,
@@ -219,6 +250,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update {
             it.copy(
                 phase = Phase.Connect, notice = notice, connected = false, quality = null,
+                password = if (it.rememberPassword || (it.peer == null && !backgroundEnd)) it.password else "",
                 peer = null, reconnecting = null, coreNotice = null,
             )
         }
@@ -228,7 +260,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         when (ev) {
             is CoreEvent.Connected ->
                 _ui.update { it.copy(connected = true, route = ev.route, reconnecting = null) }
-            is CoreEvent.Peer -> _ui.update { it.copy(peer = ev) }
+            is CoreEvent.Peer -> authenticated(ev)
             is CoreEvent.Quality -> {
                 _ui.update { s ->
                     val sizeChanged = ev.width != s.quality?.width || ev.height != s.quality.height
@@ -255,6 +287,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Activity 进入后台（onStop）：释放按住的键和手指，断开。第一版回到前台需要重新连。 */
     fun onBackground() {
+        if (_ui.value.phase == Phase.Connect) _ui.update { if (it.rememberPassword) it else it.copy(password = "") }
         if (session != null) backgroundEnd = true
         stopSession()
     }
@@ -576,6 +609,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         private const val KEY_MINI_FY = "mini_fy"
         private const val KEY_MOUSE_EXPANDED = "mouse_expanded"
         private const val KEY_CODE = "code"
+        private const val KEY_RECENT = "recent-devices"
         private const val KEY_PASSWORD = "password-sealed"
         private const val STOP_GRACE_MS = 3000L
         /** 编码尺寸提示在最后一次变化后等这么久才更新。 */

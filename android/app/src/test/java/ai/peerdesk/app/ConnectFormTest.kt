@@ -18,7 +18,10 @@ class ConnectFormTest {
     }
 
     @Test fun switchingDeviceOrServerClearsThePreviousPassword() {
-        val saved = UiState(code = "123456789", server = "local:9000", password = "secret")
+        val saved = UiState(code = "123456789", server = "local:9000", password = "secret", rememberPassword = true)
+        assertFalse(saved.editTarget(code = "123 456 780").rememberPassword)
+        assertFalse(saved.editTarget(server = "").rememberPassword)
+        assertTrue(saved.editTarget(code = "123 456 789").rememberPassword)
         assertEquals("", saved.editTarget(code = "123 456 780").password)
         assertEquals("", saved.editTarget(server = "").password)
         assertEquals("", saved.editTarget(code = "").password)

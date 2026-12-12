@@ -4,6 +4,9 @@ import android.content.ClipData
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Checkbox
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +48,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -84,6 +89,8 @@ private val CodeTransformation = VisualTransformation { text ->
 @Composable
 fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel) {
     val canConnect = canStartConnection(ui.code, ui.password)
+    val scroll = rememberScrollState()
+    val passwordFocus = remember { FocusRequester() }
     // 诊断记录（核心日志加手势记录）在会话结束后导出：会话中弹出系统分享会把应用切到后台，会话就断了
     val ctx = LocalContext.current
     val hasTrace = vm.hasTrace()
@@ -106,7 +113,7 @@ fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel) {
             Modifier
                 .widthIn(max = 540.dp)
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scroll)
                 .padding(horizontal = 20.dp, vertical = 24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
@@ -134,7 +141,18 @@ fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel) {
                 )
             }
 
-            CredentialsCard(ui, vm, canConnect)
+            CredentialsCard(ui, vm, canConnect, passwordFocus)
+            if (ui.recent.isNotEmpty()) {
+                val focus = LocalFocusManager.current
+                RecentDevicesView(ui.recent, { device ->
+                    focus.clearFocus()
+                    vm.chooseRecent(device)
+                    scope.launch {
+                        scroll.animateScrollTo(0)
+                        if (vm.ui.value.password.isEmpty()) passwordFocus.requestFocus()
+                    }
+                }, vm::removeRecent)
+            }
             ConnectionOptions(ui, vm)
             Text(
                 stringResource(R.string.connect_background_note),
@@ -154,10 +172,10 @@ fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel) {
 }
 
 @Composable
-private fun thinBorder() = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
+internal fun thinBorder() = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
 
 @Composable
-private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Boolean) {
+private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Boolean, passwordFocus: FocusRequester) {
     val focusManager = LocalFocusManager.current
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -169,11 +187,13 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Bool
             modifier = Modifier.padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                stringResource(R.string.connect_title),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
-            )
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(stringResource(R.string.connect_title), Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                Image(painterResource(R.drawable.ic_remote_pair), contentDescription = null,
+                    modifier = Modifier.size(width = 86.dp, height = 64.dp))
+            }
             var editingCode by remember { mutableStateOf(false) }
             val incomplete = !editingCode && ui.code.length in 1..8
             OutlinedTextField(
@@ -221,14 +241,27 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Bool
                     if (canConnect) vm.connect() else focusManager.clearFocus()
                 }),
                 supportingText = { Text(stringResource(R.string.connect_password_note)) },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().focusRequester(passwordFocus),
             )
+            Row(
+                Modifier.toggleable(value = ui.rememberPassword, role = Role.Checkbox, onValueChange = vm::rememberPassword)
+                    .heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Checkbox(checked = ui.rememberPassword, onCheckedChange = null)
+                Text(stringResource(R.string.remember_password), style = MaterialTheme.typography.bodyMedium)
+            }
             Button(
                 onClick = vm::connect,
                 enabled = canConnect,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
-            ) { Text(stringResource(R.string.connect_button)) }
+            ) {
+                Icon(painterResource(R.drawable.ic_desktop), null, Modifier.size(20.dp))
+                Text(stringResource(R.string.connect_button), Modifier.padding(start = 8.dp),
+                    style = MaterialTheme.typography.titleMedium)
+            }
         }
     }
 }
