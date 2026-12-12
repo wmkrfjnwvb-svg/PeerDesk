@@ -20,7 +20,7 @@ INDEX = Path(__file__).resolve().parents[1] / "crates/e2e/bench/mmsys-startup/wo
 IDR_BYTES = {
     "prefix24": 239412,
     "cabac25": 204580,
-    **dict.fromkeys(("cabac24", "retry24", "guard24", "wire24", "paced24", "cold24"), 214605),
+    **dict.fromkeys(("cabac24", "retry24", "guard24", "wire24", "paced24", "cold24", "stall24"), 214605),
 }
 FIXED = dict(seed="1", codec="h264", width="1440", height="900", phase="1", phase_count="1",
              action="idle", requested_source_fps="30", source_frames="300", duration_us="9999900")
