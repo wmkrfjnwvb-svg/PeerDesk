@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use peerdesk_core::policy::ContentPolicy;
 use peerdesk_net::rendezvous::{Server, OFFICIAL_SERVER};
 
 use super::form::{parse_addr, parse_pin};
@@ -158,11 +159,85 @@ impl RelayPolicy {
     }
 }
 
+/// 桌面被控端的目标帧率。仅允许从菜单列出的值构造，空值沿用默认调节策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct HostFrameRate(Option<u32>);
+
+const FRAME_RATE_FILE: &str = "host-frame-rate.txt";
+
+impl HostFrameRate {
+    pub(super) const ALL: [Self; 6] = [
+        Self(None),
+        Self(Some(30)),
+        Self(Some(60)),
+        Self(Some(144)),
+        Self(Some(240)),
+        Self(Some(360)),
+    ];
+
+    pub(super) fn resolve(self, default_fps: u32) -> (u32, ContentPolicy) {
+        match self.0 {
+            None => (default_fps, ContentPolicy::OFFICE),
+            Some(fps) => (fps, ContentPolicy::FIXED_TARGET),
+        }
+    }
+
+    pub(super) fn label(self, s: &Strings) -> String {
+        self.0
+            .map_or_else(|| s.fps_adaptive.to_owned(), |fps| format!("{fps} fps"))
+    }
+
+    pub(super) fn load(dir: &Path) -> Self {
+        let text = std::fs::read_to_string(dir.join(FRAME_RATE_FILE)).unwrap_or_default();
+        let choice = Self(text.trim().parse().ok());
+        if Self::ALL.contains(&choice) {
+            choice
+        } else {
+            Self::default()
+        }
+    }
+
+    pub(super) fn save(self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let text = self
+            .0
+            .map_or_else(|| "auto".to_owned(), |fps| fps.to_string());
+        std::fs::write(dir.join(FRAME_RATE_FILE), text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::gui::i18n::{EN, ZH};
+
+    #[test]
+    fn host_frame_rate_preserves_defaults_and_only_loads_supported_targets() {
+        let dir = std::env::temp_dir().join(format!("peerdesk-fps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let auto = HostFrameRate::default();
+        assert_eq!(HostFrameRate::load(&dir), auto);
+        assert_eq!(auto.resolve(60), (60, ContentPolicy::OFFICE));
+        assert_eq!(auto.resolve(30), (30, ContentPolicy::OFFICE));
+        for fps in [30, 60, 144, 240, 360] {
+            let choice = HostFrameRate(Some(fps));
+            assert!(HostFrameRate::ALL.contains(&choice));
+            choice.save(&dir).unwrap();
+            let saved = HostFrameRate::load(&dir);
+            assert_eq!(saved.resolve(60), (fps, ContentPolicy::FIXED_TARGET));
+            assert_eq!(saved.label(&ZH), format!("{fps} fps"));
+            assert_eq!(saved.label(&EN), format!("{fps} fps"));
+        }
+        auto.save(&dir).unwrap();
+        assert_eq!(HostFrameRate::load(&dir), auto);
+        assert_ne!(auto.label(&ZH), auto.label(&EN));
+        for value in ["0", "120", "361", "broken"] {
+            std::fs::write(dir.join(FRAME_RATE_FILE), value).unwrap();
+            assert_eq!(HostFrameRate::load(&dir), auto);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn relay_policy_round_trips_and_defaults_to_ask() {

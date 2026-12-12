@@ -26,7 +26,8 @@ const SYSTEM: (OpenScreen, OpenInput) = if cfg!(test) {
     )
 };
 
-fn test_screen(_: CaptureOptions) -> Result<Box<dyn ScreenSource>, PlatformError> {
+fn test_screen(opts: CaptureOptions) -> Result<Box<dyn ScreenSource>, PlatformError> {
+    opts.validate()?;
     Ok(Box::new(peerdesk_net::demo::DemoDesktop::new(1280, 720, 1)))
 }
 
@@ -36,13 +37,19 @@ fn test_screen(_: CaptureOptions) -> Result<Box<dyn ScreenSource>, PlatformError
 pub const TEST_LOCK_FILE: &str = "test-screen-locked";
 
 /// 被控端用的屏幕：`data_dir` 是被控端的数据目录（测试用来模拟锁屏）。
-pub fn local_screen_in(data_dir: &std::path::Path) -> Result<Box<dyn ScreenSource>, String> {
+pub fn local_screen_in(
+    data_dir: &std::path::Path,
+    max_fps: u32,
+) -> Result<Box<dyn ScreenSource>, String> {
     #[cfg(test)]
     if data_dir.join(TEST_LOCK_FILE).exists() {
         return opened_screen(Err(PlatformError::Os("屏幕已锁定（测试）".into())));
     }
     let _ = data_dir;
-    local_screen()
+    opened_screen((SYSTEM.0)(CaptureOptions {
+        max_fps,
+        ..CaptureOptions::default()
+    }))
 }
 
 fn test_input() -> Result<Box<dyn InputSink>, PlatformError> {
@@ -59,7 +66,10 @@ impl InputSink for Discard {
 /// 检查本机屏幕和键鼠能不能用（打开后马上关掉）。开启被控之前调用。
 /// 屏幕按被控端的数据目录打开（测试用来模拟锁屏）。
 pub fn check_local_in(data_dir: &std::path::Path) -> Result<(), String> {
-    drop(local_screen_in(data_dir)?);
+    drop(local_screen_in(
+        data_dir,
+        CaptureOptions::default().max_fps,
+    )?);
     drop(local_input(Arc::new(Tap::default()))?);
     Ok(())
 }
@@ -165,6 +175,9 @@ mod tests {
     #[test]
     fn opens_or_explains_why_not() {
         check_local_in(std::path::Path::new("")).unwrap();
+        let dir = std::path::Path::new("");
+        assert!(local_screen_in(dir, 360).is_ok());
+        assert!(local_screen_in(dir, 361).is_err());
         let mut screen = local_screen().unwrap();
         assert!(screen.frame().is_some());
 

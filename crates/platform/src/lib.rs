@@ -80,14 +80,14 @@ pub use timer::FineTimer;
 pub use wingpu::TextureSource;
 
 /// 帧率上限的允许范围。
-pub const MAX_FPS_RANGE: std::ops::RangeInclusive<u32> = 1..=240;
+pub const MAX_FPS_RANGE: std::ops::RangeInclusive<u32> = 1..=360;
 
 /// 屏幕采集的参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureOptions {
     /// 采集第几个显示器，顺序与 [`displays`] 一致（0 是主显示器）。
     pub display: usize,
-    /// 每秒最多采集多少帧（1 到 240）。画面不变时不采集，实际帧率可能低得多。
+    /// 每秒最多采集多少帧（1 到 360）。画面不变时不采集，实际帧率可能低得多。
     pub max_fps: u32,
 }
 
@@ -291,7 +291,17 @@ mod tests {
     #[test]
     fn options_are_validated() {
         assert_eq!(CaptureOptions::default().validate(), Ok(()));
-        for fps in [0, 241] {
+        for fps in [1, 30, 60, 144, 240, 360] {
+            assert_eq!(
+                CaptureOptions {
+                    display: 0,
+                    max_fps: fps
+                }
+                .validate(),
+                Ok(())
+            );
+        }
+        for fps in [0, 361] {
             let opts = CaptureOptions {
                 display: 0,
                 max_fps: fps,

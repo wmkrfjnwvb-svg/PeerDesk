@@ -1059,6 +1059,11 @@ pub struct Strings {
     pub devices_online_count: &'static str,
     /// 设备页底部状态条：服务器没连上。
     pub devices_status_unknown: &'static str,
+    /// 设置·这台电脑：被控端目标帧率。
+    pub host_frame_rate: &'static str,
+    pub fps_adaptive: &'static str,
+    pub host_frame_rate_hint: &'static str,
+    pub host_frame_rate_service: &'static str,
     /// 设置·网络：直连打不通时怎么办。
     pub relay_title: &'static str,
     /// 设置·网络：中继说明。
@@ -1869,6 +1874,10 @@ pub const ZH: Strings = Strings {
     xfer_close: "关闭",
     devices_online_count: "在线 {on}/{total}",
     devices_status_unknown: "在线状态暂不可用",
+    host_frame_rate: "发送帧率",
+    fps_adaptive: "自适应",
+    host_frame_rate_hint: "下次这台电脑被远程控制时生效。自适应最高 60 fps。固定数值是目标上限，实际帧率取决于屏幕刷新率、画面变化、设备性能和网络。",
+    host_frame_rate_service: "无人值守服务正在接管本机，使用自适应帧率，最高 60 fps。",
     relay_title: "直连失败时",
     relay_hint: "中继通过服务器转发流量，可能提高延迟并消耗中继额度。",
     relay_ask: "每次询问",
@@ -2522,6 +2531,10 @@ pub const EN: Strings = Strings {
     xfer_close: "Close",
     devices_online_count: "{on}/{total} online",
     devices_status_unknown: "Online status unavailable",
+    host_frame_rate: "Send frame rate",
+    fps_adaptive: "Adaptive",
+    host_frame_rate_hint: "Applies the next time someone controls this computer. Adaptive allows up to 60 fps. A fixed target sets an upper limit. Actual fps depends on display refresh rate, screen activity, hardware and network conditions.",
+    host_frame_rate_service: "The unattended service is hosting this computer with adaptive frame rate up to 60 fps.",
     relay_title: "When a direct connection fails",
     relay_hint: "Relaying routes traffic through a server. It may increase latency and use your relay quota.",
     relay_ask: "Always ask",

@@ -37,7 +37,7 @@ use tokio::sync::watch;
 use super::form::Target;
 use super::host_slots::{Arrive, Gone, Slot, Slots};
 use super::relay::{AskSlot, Asked};
-use super::settings::RelayPolicy;
+use super::settings::{HostFrameRate, RelayPolicy};
 use crate::local::{check_local_in, local_input, local_screen_in, Tap};
 use crate::remote::{
     join_cluster, registration_error_is_transient, runtime, session, stay_registered_with,
@@ -273,12 +273,28 @@ pub enum HostEvent {
     Stopped(Option<NetError>),
 }
 
+/// 每条连接开始时取一次快照，之后改设置不会影响已经打开的采集和编码器。
+#[derive(Debug, Clone)]
+struct NextSession {
+    auth: Auth,
+    frame_rate: HostFrameRate,
+}
+
 /// 界面和被控端线程共享的东西。
 #[derive(Debug)]
 struct HostShared {
-    auth: Mutex<Auth>,
+    next: Mutex<NextSession>,
     kicked: AtomicBool,
     tap: Arc<Tap>,
+}
+
+impl HostShared {
+    fn next_session(&self) -> NextSession {
+        self.next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// 被控端线程的句柄。丢弃时停止。
@@ -311,11 +327,19 @@ impl HostHandle {
     }
 
     pub(super) fn set_auth(&self, auth: Auth) {
-        *self
-            .shared
-            .auth
+        self.shared
+            .next
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = auth;
+            .unwrap_or_else(PoisonError::into_inner)
+            .auth = auth;
+    }
+
+    pub(super) fn set_frame_rate(&self, rate: HostFrameRate) {
+        self.shared
+            .next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .frame_rate = rate;
     }
 
     /// 收到的输入。
@@ -333,14 +357,24 @@ impl Drop for HostHandle {
 
 /// 开始作为被控端等待连接。
 pub fn start_host(config: HostConfig, password: &str, repaint: Repaint) -> HostHandle {
-    start_host_with(config, Auth::Password(password.into()), repaint)
+    start_host_with(
+        config,
+        Auth::Password(password.into()),
+        HostFrameRate::default(),
+        repaint,
+    )
 }
 
-pub(super) fn start_host_with(config: HostConfig, auth: Auth, repaint: Repaint) -> HostHandle {
+pub(super) fn start_host_with(
+    config: HostConfig,
+    auth: Auth,
+    frame_rate: HostFrameRate,
+    repaint: Repaint,
+) -> HostHandle {
     let (tx, events) = mpsc::channel();
     let (stop, stop_rx) = watch::channel(false);
     let shared = Arc::new(HostShared {
-        auth: Mutex::new(auth),
+        next: Mutex::new(NextSession { auth, frame_rate }),
         kicked: AtomicBool::new(false),
         tap: Arc::default(),
     });
@@ -637,13 +671,10 @@ impl Serving<'_> {
                 id
             }
         };
-        let auth = self
-            .shared
-            .auth
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let NextSession { auth, frame_rate } = self.shared.next_session();
+        let (fps, policy) = frame_rate.resolve(self.fps);
         let mut opts = HostOptions {
+            policy,
             record: crate::diag_record::setup(&self.data_dir),
             limiter: Arc::clone(&self.limiter),
             clipboard: system_clipboard(Box::new(|_| {})),
@@ -651,7 +682,7 @@ impl Serving<'_> {
             name: crate::local::device_name(),
             ..HostOptions::new(
                 session(self.identity, self.policy, auth),
-                self.fps,
+                fps,
                 self.data_dir.join("received"),
             )
         };
@@ -767,6 +798,8 @@ enum Served {
 
 /// 服务一条连接：握手，再按它这次要什么服务。
 async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) -> Served {
+    let fps = opts.fps;
+    let manual = opts.policy == peerdesk_core::policy::ContentPolicy::FIXED_TARGET;
     let open = |purpose: Purpose| async move {
         // 同一个控制端在同一位置上的旧连接（换了通道）：关掉它，等它放开屏幕再开新的
         for mut done in take_over(&ctx.table, ctx.id, Slot::of(purpose)) {
@@ -775,7 +808,13 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
         if !purpose.picture() {
             return Ok(None);
         }
-        let screen = local_screen_in(&ctx.data_dir)?;
+        if manual {
+            peerdesk_net::note!(
+                info,
+                "被控：发送目标上限 {fps} fps，设备过载或带宽不足时降档"
+            );
+        }
+        let screen = local_screen_in(&ctx.data_dir, fps)?;
         let input = local_input(Arc::clone(&ctx.shared.tap))?;
         Ok(Some((screen, input)))
     };

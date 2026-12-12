@@ -113,6 +113,29 @@ fn ended(v: &ViewHandle, seen: &mut Log<ViewEvent>) -> Result<Summary, NetError>
 }
 
 #[test]
+fn host_frame_rate_only_changes_new_sessions() {
+    let dir = temp_dir("frame-rate");
+    let (h, _, mut seen) = host(&dir, "secret-pw", None);
+    let before = h.shared.next_session();
+    for rate in HostFrameRate::ALL {
+        h.set_frame_rate(rate);
+        let next = h.shared.next_session();
+        assert_eq!(next.frame_rate, rate);
+        assert!(matches!(next.auth, Auth::Password(ref password) if password == "secret-pw"));
+    }
+    h.set_password("new-password");
+    assert_eq!(h.shared.next_session().frame_rate.resolve(60).0, 360);
+    assert_eq!(before.frame_rate.resolve(60).0, 60);
+    h.stop();
+    wait_for(
+        || h.poll(),
+        &mut seen,
+        |e| matches!(e, HostEvent::Stopped(_)),
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn view_a_host_send_input_and_get_kicked() {
     let (host_dir, ctrl_dir) = (temp_dir("h1"), temp_dir("c1"));
     let (h, port, _) = host(&host_dir, "secret-pw", None);

@@ -438,6 +438,29 @@ mod tests {
     }
 
     #[test]
+    fn fixed_targets_back_off_and_recover_without_exceeding_the_target() {
+        for (target, lower) in [(30, 24), (60, 48), (144, 120), (240, 144), (360, 240)] {
+            let mut g = FpsGovernor::with_policy(target, &ContentPolicy::FIXED_TARGET);
+            assert_eq!(g.fps(), target);
+            let interval = 1_000_000 / u64::from(target);
+            let mut now = Time::ZERO;
+            for _ in 0..3 {
+                g.on_frame(now, 0, false, 99, 10, None);
+                assert!(!g.due(now.plus(interval / 2)));
+                now = now.plus(interval);
+            }
+            assert_eq!(g.fps(), lower);
+            for _ in 0..4 {
+                g.on_frame(now, 0, false, 1, 10, None);
+                now = now.plus(UP_AFTER_US);
+                assert!(g.fps() <= target);
+            }
+            assert_eq!(g.fps(), target);
+            assert!(g.due(now));
+        }
+    }
+
+    #[test]
     fn slows_down_when_frames_do_not_fit_the_budget() {
         let mut g = FpsGovernor::new(30);
         let mut t = Time::ZERO;

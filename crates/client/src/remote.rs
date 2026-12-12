@@ -192,8 +192,13 @@ fn parse_host(args: &[String]) -> Result<HostArgs, String> {
         }
     }
     parsed.server = server_of(server, server_pin)?;
-    if parsed.fps == 0 || parsed.fps > 240 {
-        return Err("--fps 的范围是 1 到 240".into());
+    let range = peerdesk_platform::MAX_FPS_RANGE;
+    if !range.contains(&parsed.fps) {
+        return Err(format!(
+            "--fps 的范围是 {} 到 {}",
+            range.start(),
+            range.end()
+        ));
     }
     match (&parsed.auth, parsed.open) {
         (Auth::Password(p), false) if p.len() < 8 => {
@@ -568,8 +573,7 @@ struct ConnectArgs {
 }
 
 /// 命令行没人能点弹框：设置是“每次询问”时等于不用中继，报错里说明怎么打开。
-const CLI_RELAY_HINT: &str =
-    "网络设置为“每次询问”，命令行无法确认，本次未使用中继。\
+const CLI_RELAY_HINT: &str = "网络设置为“每次询问”，命令行无法确认，本次未使用中继。\
      加 --relay auto 允许本次自动用中继，或在设置的网络页选择“自动中继”";
 
 /// “打不通时”的设置用在命令行的连接上：自动用中继 → 打不通时直接用；每次询问 → 没人回答，等于不用，
@@ -1116,6 +1120,13 @@ mod tests {
         let mut out = Vec::new();
         let code = crate::run(&strings(args), &mut out);
         (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn host_accepts_capture_rates_up_to_360() {
+        let parse = |fps| parse_host(&strings(&["--password", "secret-pw", "--fps", fps]));
+        assert_eq!(parse("360").unwrap().fps, 360);
+        assert!(parse("361").is_err());
     }
 
     #[test]
