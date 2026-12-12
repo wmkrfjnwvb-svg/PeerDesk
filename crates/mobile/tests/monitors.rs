@@ -50,11 +50,13 @@ fn snapshot(events: &[Event], generation: i64, active: u8) -> &Event {
     let list = pos(|e| matches!(e, Event::Monitors { .. }));
     let peer = pos(|e| matches!(e, Event::Peer { .. }));
     assert!(start < auth && auth < list && list < peer);
-    assert!(matches!(events[start], Event::Connected{generation:g,..} if g==generation));
     assert!(
-        matches!(events[list],Event::Monitors{generation:g,active:i,..} if g==generation&&active==i)
+        matches!(*events.get(start).unwrap(), Event::Connected{generation:g,..} if g==generation)
     );
-    &events[list]
+    assert!(
+        matches!(*events.get(list).unwrap(),Event::Monitors{generation:g,active:i,..} if g==generation&&active==i)
+    );
+    events.get(list).unwrap()
 }
 
 #[test]

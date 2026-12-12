@@ -476,10 +476,11 @@ fn events_become_one_line_of_json() {
     let cases = [
         (
             Event::Connected {
+                generation: 1,
                 route: "Direct".into(),
                 detail: "局域网 \"快\"\n".into(),
             },
-            r#"{"type":"connected","route":"Direct","detail":"局域网 \"快\"\u000a"}"#,
+            r#"{"type":"connected","generation":1,"route":"Direct","detail":"局域网 \"快\"\u000a"}"#,
         ),
         (
             Event::Peer {

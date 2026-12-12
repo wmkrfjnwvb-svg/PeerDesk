@@ -17,6 +17,7 @@ impl ScreenSink for Output {
 fn connect(d: &Arc<Display>) -> (impl ScreenSink, mpsc::Receiver<Event>) {
     let (tx, rx) = mpsc::channel();
     let sink = Box::new(Output(Arc::new(AtomicBool::new(false))));
+    d.begin();
     (d.attach(sink, tx), rx)
 }
 
@@ -129,8 +130,87 @@ fn bridge_only_accepts_defined_values_and_deduplicates_requests() {
 fn the_underlying_sink_still_chooses_monitors_and_receives_view_only_state() {
     let d = Arc::new(Display::new());
     let called = Arc::new(AtomicBool::new(false));
+    d.begin();
     let mut sink = d.attach(Box::new(Output(Arc::clone(&called))), mpsc::channel().0);
     assert_eq!(sink.select_monitor(&[]).unwrap(), 2);
     sink.host_view_only(true);
     assert!(called.load(Ordering::Relaxed));
+}
+
+#[test]
+fn every_screen_switch_retires_the_input_queue_and_the_previous_callback() {
+    let d = Arc::new(Display::new());
+    let screens = [
+        Monitor::new("one", 0, 0, 640, 360, 1.),
+        Monitor::new("two", -640, 0, 640, 360, 1.),
+        Monitor::new("three", 640, 0, 640, 360, 1.),
+    ];
+    let restart = d.restart();
+    let mut first_queue = d.open_input();
+    let (mut first, events) = connect(&d);
+    first.host_view_only(false);
+    assert_eq!(first.select_monitor(&screens).unwrap(), 2);
+    assert!(!d.select(1, 1));
+    d.established();
+    let down = InputEvent::MouseButton {
+        button: 0,
+        down: true,
+    };
+    assert!(d.send(down.clone()));
+    assert!(d.select(1, 1));
+    assert!(restart.has_changed().unwrap());
+    assert!(!d.send(down.clone()));
+    assert_eq!(first_queue.try_recv().unwrap(), down);
+    assert_eq!(first_queue.try_recv().unwrap(), InputEvent::ReleaseAll);
+    assert!(first_queue.is_closed());
+    assert!(!d.select(1, 0));
+
+    let mut next_queue = d.open_input();
+    let (mut second, next) = connect(&d);
+    assert!(first.select_monitor(&screens).is_err());
+    assert!(events
+        .try_iter()
+        .all(|e| !matches!(e, Event::Presented { .. })));
+    second.host_view_only(false);
+    assert_eq!(second.select_monitor(&screens).unwrap(), 1);
+    d.established();
+    let picture = Picture::Presented {
+        width: 640,
+        height: 360,
+    };
+    second.present(&picture);
+    second.present(&picture);
+    let mut frames = next
+        .try_iter()
+        .filter(|e| matches!(e, Event::Presented { .. }));
+    assert_eq!(
+        frames.next().unwrap().to_json(),
+        r#"{"type":"presented","generation":2,"width":640,"height":360}"#
+    );
+    assert!(frames.next().is_none());
+    drop(first);
+    assert!(next_queue.try_recv().is_err());
+    assert!(d.send(down.clone()));
+    assert_eq!(next_queue.try_recv().unwrap(), down);
+    drop(next_queue);
+    assert!(!d.select(2, 0));
+}
+
+#[test]
+fn failed_switch_does_not_reserve_a_different_display() {
+    let d = Arc::new(Display::new());
+    let (mut sink, _) = connect(&d);
+    let screens = [
+        Monitor::new("a", 0, 0, 10, 10, 1.),
+        Monitor::new("b", 10, 0, 10, 10, 1.),
+        Monitor::new("c", 20, 0, 10, 10, 1.),
+    ];
+    sink.host_view_only(false);
+    sink.select_monitor(&screens).unwrap();
+    d.established();
+    assert!(!d.select(1, 0));
+    let _input = d.open_input();
+    assert!(!d.select(1, 0));
+    let _restart = d.restart();
+    assert!(d.select(1, 0));
 }

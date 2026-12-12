@@ -17,6 +17,7 @@ pub(super) struct Packet {
     pub width: u16,
     pub height: u16,
     pub key: bool,
+    pub generation: i64,
 }
 
 pub(super) type Present = extern "C" fn(usize, *const Packet) -> bool;
@@ -36,12 +37,17 @@ impl Drop for Output {
 
 pub(super) struct AppleDecoder {
     output: Arc<Output>,
+    generation: i64,
     size: Option<(u16, u16)>,
 }
 
 impl AppleDecoder {
-    pub fn new(output: Arc<Output>) -> Self {
-        Self { output, size: None }
+    pub fn new(output: Arc<Output>, generation: i64) -> Self {
+        Self {
+            output,
+            generation,
+            size: None,
+        }
     }
 }
 
@@ -87,6 +93,7 @@ impl VideoDecoder for AppleDecoder {
             width: size.0,
             height: size.1,
             key: header.key,
+            generation: self.generation,
         };
         if !(self.output.show)(self.output.context, &packet) {
             return Err(Error::Inconsistent("iOS 渲染队列不可用，需要新的关键帧"));
