@@ -490,3 +490,30 @@ fn viewer_fps_requires_all_capabilities_on_both_ends() {
     }
     assert!(Caps::ALL.common(Caps::ALL).supports_view_fps());
 }
+
+#[test]
+fn only_the_exact_host_view_only_marker_is_restricted() {
+    use peerdesk_core::proto::Purpose;
+    let view = Purpose::from_bits(0x11);
+    assert!(view.picture());
+    for need in [Purpose::TERMINAL, Purpose::FILES, Purpose::SINGLE_FILE] {
+        assert!(!view.covers(need));
+    }
+    assert!(view.covers(view));
+    assert_eq!(view.0, 0x11);
+    for bits in 0..=u8::MAX {
+        assert_eq!(Purpose::from_bits(bits) == view, bits == 0x11);
+    }
+    assert_eq!(
+        Purpose::from_bits(view.0 & 7),
+        Purpose::PICTURE,
+        "老端只认画面"
+    );
+    assert_eq!(
+        Purpose::from_bits(0x13),
+        Purpose::PICTURE.union(Purpose::TERMINAL)
+    );
+    let msg = Control::decode(&unhex(&format!("{ACCEPT}0011"))).unwrap();
+    assert!(matches!(msg, Control::Accept { purpose, .. } if purpose == view));
+    assert_eq!(hex(&msg.encode().unwrap()), format!("{ACCEPT}0011"));
+}

@@ -1864,3 +1864,40 @@ fn viewer_fps_reapplies_after_switch_and_clears_on_adaptive() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[test]
+fn host_view_only_is_not_a_controller_pause_and_cannot_be_resumed() {
+    let dir = temp_dir("host-view-only");
+    crate::gui::host_view_only::save(&dir, true).unwrap();
+    let (h, port, mut events) = host(&dir, "secret-pw", None);
+    let v = start_view(
+        local(port, None),
+        "secret-pw",
+        temp_dir("restricted-viewer"),
+        counter().0,
+    );
+    let mut seen = Log::new();
+    wait_for(|| v.poll(), &mut seen, |e| matches!(e, ViewEvent::Peer(..)));
+    let deadline = Instant::now() + WAIT;
+    while v.frames().frames() == 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(v.host_view_only() && v.view_only());
+    assert!(!v.mode.view_only(), "本地暂停开关保持独立");
+    v.toggle_view_only();
+    assert!(v.view_only());
+    assert!(!v.send(InputEvent::Key {
+        code: 4,
+        down: true
+    }));
+    assert!(v.files_link().is_none());
+    assert_eq!(h.tap().count(), 0);
+    h.stop_for_permission_change();
+    wait_for(
+        || h.poll(),
+        &mut events,
+        |e| matches!(e, HostEvent::Stopped(None)),
+    );
+    v.stop();
+}

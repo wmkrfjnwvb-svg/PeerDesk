@@ -760,3 +760,134 @@ async fn single_file_and_regular_browse_are_not_interchangeable() {
     assert!(recv.read_exact(&mut [0]).await.is_err());
     regular.finish().await;
 }
+
+fn hello_with(purpose: Purpose) -> Control {
+    Control::Hello {
+        version: peerdesk_core::proto::VERSION,
+        device_id: 7,
+        caps: Caps::ALL,
+        region: String::new(),
+        suites: vec![peerdesk_core::crypto::Suite::Aes256Gcm],
+        purpose,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_view_only_rejects_tools_before_open_even_for_trusted_devices() {
+    use peerdesk_net::stream::write_kind;
+    for purpose in [
+        Purpose::FILES,
+        Purpose::TERMINAL,
+        Purpose::SINGLE_FILE,
+        Purpose::FILES.union(Purpose::PICTURE),
+        Purpose::VIEW_ONLY,
+    ] {
+        let rig = rig().await;
+        let mut opts = HostOptions::new(config(&rig.host_id), 30, temp_dir("no-tools"));
+        opts.view_only = true;
+        opts.trusted.push(rig.ctrl_id.fingerprint());
+        let host = tokio::spawn(host::admit(rig.host_link, opts, |_| async {
+            Err::<(), _>(String::from("不应走到这里"))
+        }));
+        let (mut send, _recv) = rig.ctrl_link.open_stream().await.unwrap();
+        write_kind(&mut send, StreamKind::Control).await.unwrap();
+        write_control(&mut send, &hello_with(purpose))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), host)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Admission::Refused(why) if why.contains("仅允许观看")));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_view_only_keeps_picture_and_rejects_raw_input_and_side_streams() {
+    use peerdesk_net::clipsync::{ClipboardHandle, MemClipboard};
+    use peerdesk_net::stream::write_kind;
+    let rig = rig().await;
+    let dst = temp_dir("read-only");
+    let mut opts = HostOptions::new(config(&rig.host_id), 30, dst.clone());
+    opts.view_only = true;
+    opts.session.caps = Caps::ALL;
+    opts.permissions.terminal = true;
+    opts.clipboard = Some(ClipboardHandle(Arc::new(MemClipboard::default())));
+    let input = Recorder::default();
+    let host = tokio::spawn(host::serve(
+        rig.host_link,
+        opts,
+        Box::new(peerdesk_net::demo::DemoDesktop::new(320, 180, 1)),
+        Box::new(input.clone()),
+    ));
+    // 模拟旧端或自行打开旁路的控制端，绕开控制端 UI，直接走 QUIC。
+    let link = rig.ctrl_link;
+    let (mut send, mut recv) = link.open_stream().await.unwrap();
+    write_kind(&mut send, StreamKind::Control).await.unwrap();
+    write_control(&mut send, &hello_with(Purpose::PICTURE))
+        .await
+        .unwrap();
+    let Control::Accept { caps, purpose, .. } = read_control(&mut recv).await.unwrap() else {
+        panic!("画面握手被拒绝")
+    };
+    assert_eq!(purpose, Purpose::VIEW_ONLY);
+    for forbidden in [
+        Caps::POWER,
+        Caps::CLIPBOARD,
+        Caps::CLIPBOARD_FILES,
+        Caps::CLIPBOARD_PULL,
+        Caps::AUDIO,
+        Caps::TERMINAL,
+        Caps::FILE_BROWSE,
+        Caps::FILE_OPS,
+        Caps::FILE_DIRS,
+        Caps::INPUT_STAMP,
+    ] {
+        assert!(!caps.has(forbidden));
+    }
+    let mut sender = InputSender::new();
+    sender.push(InputEvent::MouseMove { x: 100, y: 200 });
+    sender.push(InputEvent::Key {
+        code: 4,
+        down: true,
+    });
+    link.send(Channel::Input, &sender.packet().unwrap().unwrap())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut ack, mut video) = (false, false);
+        while !(ack && video) {
+            let (header, _) = link.recv().await.unwrap();
+            ack |= header.channel == Channel::Input;
+            video |= header.channel == Channel::Video;
+        }
+        // 旁路流在读取种类后即关闭，不等待文件名、剪贴板或指令。
+        for kind in [
+            StreamKind::File,
+            StreamKind::Browse,
+            StreamKind::Terminal,
+            StreamKind::Power,
+            StreamKind::Clipboard,
+            StreamKind::Audio,
+        ] {
+            let (mut tx, mut rx) = link.open_stream().await.unwrap();
+            write_kind(&mut tx, kind).await.unwrap();
+            assert!(
+                !matches!(rx.read(&mut [0; 1]).await, Ok(Some(_))),
+                "{kind:?}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    link.close("done");
+    let report = tokio::time::timeout(Duration::from_secs(5), host)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.input_events, 0);
+    assert_eq!(report.input_denied, 2);
+    assert!(input.0.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(dst).unwrap().count(), 0);
+}

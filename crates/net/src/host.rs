@@ -139,6 +139,8 @@ impl Default for Permissions {
 /// 被控端会话的参数。
 #[derive(Debug, Clone)]
 pub struct HostOptions {
+    /// 本机强制仅观看。优先于所有分项授权，普通控制端也只能接收画面。
+    pub view_only: bool,
     /// 握手配置。其中的 `auth` 是要求的密码；`binding` 会被替换成这条连接的通道绑定。
     pub session: SessionConfig,
     /// 这些指纹的设备不需要密码。
@@ -179,6 +181,7 @@ impl HostOptions {
     #[must_use]
     pub fn new(session: SessionConfig, fps: u32, recv_root: PathBuf) -> Self {
         Self {
+            view_only: false,
             session,
             trusted: Vec::new(),
             permissions: Permissions::default(),
@@ -196,6 +199,31 @@ impl HostOptions {
             record: None,
             power: None,
         }
+    }
+
+    /// 只保留采集、显示和传输反馈。权限检查仍在接收路径执行，不依赖对端认出标记。
+    fn restrict_to_picture(&mut self) {
+        self.permissions = Permissions {
+            input: false,
+            files: false,
+            clipboard: false,
+            audio: false,
+            terminal: false,
+        };
+        self.clipboard = None;
+        self.audio = None;
+        self.power = None;
+        self.session.caps = self.session.caps.common(
+            Caps::H264
+                .with(Caps::FEC_RS)
+                .with(Caps::VIEW_SIZE)
+                .with(Caps::VIEW_LIMIT)
+                .with(Caps::VIEW_FPS)
+                .with(Caps::MONITORS)
+                .with(Caps::TRANSPORT_CC)
+                .with(Caps::PROBE_TRAIN)
+                .with(Caps::PROBE_ID),
+        );
     }
 }
 
@@ -361,7 +389,7 @@ impl Accepted {
 /// （见 `gui/host_slots.rs`）。`link` 可以是共享的：被控端留一份，好在被替换时关掉它。
 pub async fn admit<T, F>(
     link: impl Into<Arc<Link>>,
-    opts: HostOptions,
+    mut opts: HostOptions,
     open: impl FnOnce(Purpose) -> F,
 ) -> Result<Admission<T>, NetError>
 where
@@ -369,6 +397,9 @@ where
 {
     if opts.fps == 0 {
         return Err(NetError::Protocol("帧率不能为 0"));
+    }
+    if opts.view_only {
+        opts.restrict_to_picture();
     }
     let mut open = Some(open);
     let mut opened = None;
@@ -425,11 +456,21 @@ where
         return Err(NetError::Connect("认证失败次数过多，暂时锁定".into()));
     }
     let (suite, caps) = loop {
-        let msg = tokio::time::timeout(HELLO_TIMEOUT, read_control(&mut ctrl_recv))
+        let mut msg = tokio::time::timeout(HELLO_TIMEOUT, read_control(&mut ctrl_recv))
             .await
             .map_err(|_| NetError::Timeout("等待握手消息"))??;
         // 第一条 Hello：先看这次要什么、本机做不做得了，再回应
-        if let (Control::Hello { purpose, .. }, Some(open)) = (&msg, open.take()) {
+        if let (Control::Hello { purpose, .. }, Some(open)) = (&mut msg, open.take()) {
+            // VIEW_ONLY 是被控端的决定，不能由 Hello 指定。拒绝混合用途和独立工具连接，
+            // 不让它们占用现有会话的位置，也不打开输入或文件资源。
+            if *purpose == Purpose::VIEW_ONLY || (opts.view_only && *purpose != Purpose::PICTURE) {
+                let why = "被控端仅允许观看画面";
+                link.close(why);
+                return Ok(Admission::Refused(why.into()));
+            }
+            if opts.view_only {
+                *purpose = Purpose::VIEW_ONLY;
+            }
             if *purpose == Purpose::SINGLE_FILE
                 && (!cfg!(target_os = "linux")
                     || (!needs_password && !opts.trusted.contains(link.peer_fingerprint())))
@@ -771,6 +812,7 @@ impl Accepted {
                 stream = link.accept_stream() => match stream {
                     Ok((send, mut recv)) => {
                         let tools = ToolContext::new(&opts, &link, caps);
+                        let view_only = opts.view_only;
                         let clipboard = clipboard.clone();
                         let files = caps.has(Caps::CLIPBOARD_FILES);
                         let file_permission=opts.permissions.files;
@@ -780,7 +822,11 @@ impl Accepted {
                         let video_share = Arc::clone(&video_share);
                         let mut clip_stopped = clip_stopped.clone();
                         file_tasks.push(tokio::spawn(async move {
-                            match read_kind(&mut recv).await? {
+                            let kind = read_kind(&mut recv).await?;
+                            if view_only && kind != StreamKind::View {
+                                return Err(NetError::Protocol("被控端仅允许观看画面"));
+                            }
+                            match kind {
                                 kind @ (StreamKind::File | StreamKind::Browse | StreamKind::Terminal | StreamKind::Power) => {
                                     serve_tool_stream(kind, send, recv, &tools).await
                                 }

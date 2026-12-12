@@ -38,6 +38,9 @@ const SILENCE_LOST_US: u64 = 3_000_000;
 
 /// 画面去向。窗口显示实现这个接口。
 pub trait ScreenSink: Send {
+    /// 认证后由被控端声明的限制。每条新连接单独通知，独立于本地暂停输入。
+    fn host_view_only(&mut self, _restricted: bool) {}
+
     /// 握手后通知观看窗口能否请求固定传输上限，与文件管理权限无关。
     fn view_limit_supported(&mut self, _supported: bool) {}
 
@@ -460,6 +463,11 @@ pub async fn run(
     let mut session = Session::controller(config, trace);
     let (mut ctrl_send, mut ctrl_recv, suite, caps) =
         handshake(&link, &mut session, &mut tracer).await?;
+    let view_only = session.peer_purpose() == Purpose::VIEW_ONLY;
+    sink.host_view_only(view_only);
+    if view_only && upload.is_some() {
+        return Err(NetError::Protocol("被控端仅允许观看画面"));
+    }
     if caps.has(Caps::MONITORS) {
         tokio::time::timeout(HELLO_TIMEOUT, async {
             let list = crate::monitors::read_list(&mut ctrl_recv).await?;
@@ -481,13 +489,21 @@ pub async fn run(
         (hook.0)(caps, session.peer_name());
     }
     // 对方支持文件管理时交出连接；会话结束时收回
-    let _link_gone = LinkGone(opts.on_link.clone().filter(|_| caps.has(Caps::FILE_BROWSE)));
+    let _link_gone = LinkGone(
+        opts.on_link
+            .clone()
+            .filter(|_| !view_only && caps.has(Caps::FILE_BROWSE)),
+    );
     if let Some(hook) = &_link_gone.0 {
         (hook.0)(Some(Arc::clone(&link)));
     }
 
     // 剪贴板同步：由控制端打开专用的流。对方是不支持剪贴板的老版本时不开。
-    let clip_task = match opts.clipboard.clone().filter(|_| caps.has(Caps::CLIPBOARD)) {
+    let clip_task = match opts
+        .clipboard
+        .clone()
+        .filter(|_| !view_only && caps.has(Caps::CLIPBOARD))
+    {
         Some(clipboard) => {
             let (mut send, recv) = link.open_stream().await?;
             write_kind(&mut send, StreamKind::Clipboard).await?;
@@ -522,7 +538,10 @@ pub async fn run(
         .is_some_and(|rx| *rx.borrow_and_update() != ViewFps::Adaptive);
 
     // 声音：开关打开时开一条声音流（开着被控端就发），关掉时关流。
-    let mut audio_switch = opts.audio.clone().filter(|_| caps.has(Caps::AUDIO));
+    let mut audio_switch = opts
+        .audio
+        .clone()
+        .filter(|_| !view_only && caps.has(Caps::AUDIO));
     let mut audio_stream: Option<quinn::SendStream> = None;
     let mut audio_rx: Option<crate::audio::Receiver> = None;
     let mut audio_tick = tokio::time::interval(Duration::from_millis(10));
@@ -835,6 +854,7 @@ pub async fn run(
                 Err(_) => bad_datagrams = bad_datagrams.saturating_add(1),
             },
             event = input.recv(), if input_open => match event {
+                Some(_) if view_only => continue,
                 Some(event) => {
                     // 按下键或鼠标键：记下时间，等下一幅画面
                     let press = matches!(
@@ -1154,6 +1174,9 @@ pub async fn run_quiet(link: Link, opts: QuietOptions) -> Result<QuietReport, Ne
     session.set_purpose(opts.purpose);
     let (mut ctrl_send, ctrl_recv, suite, caps) =
         handshake(&link, &mut session, &mut tracer).await?;
+    if session.peer_purpose() == Purpose::VIEW_ONLY {
+        return Err(NetError::Protocol("被控端仅允许观看画面"));
+    }
     let mut ctrl_rx = control_reader(ctrl_recv);
     if opts.purpose == Purpose::SINGLE_FILE
         && (session.peer_purpose() != opts.purpose || !caps.has(Caps::FILE_BROWSE))
