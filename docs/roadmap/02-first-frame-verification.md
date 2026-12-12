@@ -1,6 +1,6 @@
 # 02 首帧亮度核验
 
-原代码 `2e24bf94240158239676ae047ca2cea8c6203a67`，独立原型 `c42c56c40de044bc4330fdb59119c3cb1c2ece4d`。[源码](../../crates/e2e/examples/verify_first_idr.rs)只在手动运行示例时执行。未改默认发送、接收、首图时间或画质门槛。
+原代码 `2e24bf94240158239676ae047ca2cea8c6203a67`，独立原型 `c42c56c40de044bc4330fdb59119c3cb1c2ece4d`。[源码](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/c42c56c40de044bc4330fdb59119c3cb1c2ece4d/crates/e2e/examples/verify_first_idr.rs)只在手动运行示例时执行。未改默认发送、接收、首图时间或画质门槛。
 
 **结论**　持有缩放前同一帧的 RGB 时，可以用首个完整 H.264 IDR 本地回解一次，核对原尺寸亮度。直接使用 OpenH264 原生重建 Y-PSNR ≥ 38 dB 在本组 12 个样本中会误报 5 个。单纯要求原尺寸仍会误报 4 个。建议保留实验，不在首图关键路径默认增加一次解码。
 
