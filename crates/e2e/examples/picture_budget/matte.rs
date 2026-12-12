@@ -1,4 +1,6 @@
 //! 首图及滚动一帧的独立对照。完整颜色层和滚动索引均经压缩、再解码后才允许叠加。
+#[path = "matte/fit.rs"]
+mod fit;
 use super::{
     decode, delta, io, luma_psnr, original_bytes, rgb_db, Filter, H264Decoder, Layer,
     OpenH264Backend, Planes, Result, Samples, Screen, SliceQp, VideoDecoder, Write,
@@ -13,6 +15,7 @@ enum Mode {
     MatteHalf,
     MatteFull,
     MatteSoft,
+    FitHalf,
 }
 
 #[derive(Default)]
@@ -87,6 +90,7 @@ fn planes(src: &Screen, mask: &Layer, mode: Mode) -> Result<Planes> {
         Mode::Base | Mode::Exact => Planes::prepare(src, Filter::Base),
         Mode::Half => Planes::prepare(src, Filter::Half),
         Mode::MatteHalf => Planes::prepare(&reduced(src, mask, 2)?, Filter::Base),
+        Mode::FitHalf => Planes::prepare(src, Filter::Base),
         Mode::MatteFull => Planes::prepare(&reduced(src, mask, 1)?, Filter::Base),
         Mode::MatteSoft => Planes::prepare(&reduced(src, mask, 1)?, Filter::Soft),
     }
@@ -163,6 +167,35 @@ impl Pair {
     }
 }
 
+// 仅核对索引代价。以最后一个底色槽与 0 交换后压缩，再反向交换；另计每帧 1 B 标记。
+fn reordered(pair: &Pair) -> Result<[usize; 2]> {
+    let slot = u8::try_from(pair.first.colors.len())?;
+    let swap = |values: &[u8]| -> Vec<u8> {
+        values
+            .iter()
+            .map(|&v| if v == 0 || v == slot { v ^ slot } else { v })
+            .collect()
+    };
+    let first = Layer {
+        colors: pair.first.colors.clone(),
+        size: pair.first.size,
+        indices: swap(&pair.first.indices),
+    };
+    let bytes = first.compress_rows()?;
+    let (w, h) = first.size;
+    let decoded = Layer::read_rows(&bytes, &pair.first_bg)?;
+    let moved = swap(&pair.next.indices);
+    let diff = delta::compress(&decoded.indices, &moved, w, h).ok_or("重排差分编码失败")?;
+    let restored = delta::decompress(&decoded.indices, &diff, w, h).ok_or("重排差分解码失败")?;
+    if decoded.colors != pair.first.colors
+        || swap(&decoded.indices) != pair.first.indices
+        || swap(&restored) != pair.next.indices
+    {
+        return Err("重排损坏索引".into());
+    }
+    Ok([bytes.len() + 1, diff.len() + 1])
+}
+
 struct Scores {
     h264: usize,
     wire: usize,
@@ -234,20 +267,10 @@ pub(super) fn measure(w: u16, h: u16, seed: u64) -> Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out,"width,height,seed,mode,qp,layer_b,delta_b,h264_b,wire_b,y_db,rgb_db,edge_mse,next_h264_b,next_wire_b,next_y_db,next_rgb_db,next_edge_mse,pass")?;
     let mut reference = None;
-    for (mode, qp) in [
-        (Mode::Base, 30),
-        (Mode::Exact, 30),
-        (Mode::Half, 30),
-        (Mode::MatteHalf, 30),
-        (Mode::MatteHalf, 24),
-        (Mode::MatteHalf, 20),
-        (Mode::MatteFull, 30),
-        (Mode::MatteSoft, 30),
-        (Mode::MatteSoft, 32),
-    ] {
-        let pair = if mode == Mode::Base { &old } else { &exact };
+    let mut record = |mode: Mode, qp: u8, pair: &Pair, upper: f64| -> Result<()> {
         let result = trial(&images, pair, mode, qp)?;
         let [first, next] = &result;
+        assert!(first.db <= upper + 1e-9);
         let [layer, delta] = pair.layer_bytes;
         let pass = reference.as_ref().is_some_and(|[a, b]: &[Scores; 2]| {
             first.wire <= LIMIT
@@ -263,6 +286,45 @@ pub(super) fn measure(w: u16, h: u16, seed: u64) -> Result<()> {
             next.csv()
         )?;
         reference.get_or_insert(result);
+        Ok(())
+    };
+    for (mode, qp) in [
+        (Mode::Base, 30),
+        (Mode::Exact, 30),
+        (Mode::Half, 30),
+        (Mode::MatteHalf, 30),
+        (Mode::MatteHalf, 24),
+        (Mode::MatteHalf, 20),
+        (Mode::MatteFull, 30),
+        (Mode::MatteSoft, 30),
+        (Mode::MatteSoft, 32),
+    ] {
+        let pair = if mode == Mode::Base { &old } else { &exact };
+        record(mode, qp, pair, f64::INFINITY)?;
+    }
+    if exact.first.colors.len() > old.first.colors.len() {
+        let [first, next] = reordered(&exact)?;
+        writeln!(
+            io::stderr().lock(),
+            "底色索引重排含模式位，首层 {first} B，次层 {next} B"
+        )?;
+    }
+    if w.is_multiple_of(4) && h.is_multiple_of(4) {
+        let mut fit = exact;
+        let (first, upper) = fit::solve(&fit.first_bg, &fit.first)?;
+        let (next, _) = fit::solve(&fit.next_bg, &fit.next)?;
+        let shown = fit.first.apply(&first.upscale(w, h)?)?;
+        let ideal = luma_psnr(&shown, &images.source);
+        assert!(ideal <= upper + 1e-9);
+        writeln!(
+            io::stderr().lock(),
+            "半尺寸不压缩拟合 {ideal:.6} dB，固定遮罩与双线性放大的亮度上界 {upper:.6} dB"
+        )?;
+        fit.first_bg = first;
+        fit.next_bg = next;
+        for qp in [24, 28] {
+            record(Mode::FitHalf, qp, &fit, upper)?;
+        }
     }
     Ok(())
 }
