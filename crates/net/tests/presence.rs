@@ -698,3 +698,72 @@ async fn a_server_that_answers_nonsense_is_reported_as_lost() {
         "{lost:?}"
     );
 }
+
+/// 没有视频和反馈的文件会话也必须识别断网，不能等到 QUIC 空闲超时才提示。
+#[cfg(feature = "media")]
+#[tokio::test]
+async fn a_silent_file_session_notices_a_cut_cable_before_quic_times_out() {
+    use peerdesk_core::auth::Auth;
+    use peerdesk_core::crypto::Suite;
+    use peerdesk_core::proto::{Caps, Control, Purpose};
+    use peerdesk_core::session::SessionConfig;
+    use peerdesk_net::controller::{self, EstablishedHook, QuietOptions};
+    use peerdesk_net::stream::{read_control, write_control};
+
+    let (host, host_id) = node();
+    let (client, client_id) = node();
+    let wire = cable(host.local_addr().unwrap()).await;
+    let pin = host_id.fingerprint();
+    let (outgoing, incoming) = tokio::join!(client.connect(wire.addr, Some(&pin)), host.accept());
+    let peer = incoming.unwrap().unwrap();
+    let (ready, mut established) = mpsc::unbounded_channel();
+    let opts = QuietOptions {
+        session: SessionConfig {
+            device_id: client_id.device_id(),
+            region: "test".into(),
+            caps: Caps::FILE_BROWSE,
+            policy: Policy::recommended(),
+            auth: Auth::Open,
+            binding: vec![],
+        },
+        purpose: Purpose::FILES,
+        on_established: Some(EstablishedHook(Arc::new(move |_, _| {
+            ready.send(()).unwrap()
+        }))),
+        on_link: None,
+    };
+    let task = tokio::spawn(controller::run_quiet(outgoing.unwrap(), opts));
+    let (mut tx, mut rx) = peer.accept_stream().await.unwrap();
+    assert_eq!(read_kind(&mut rx).await.unwrap(), StreamKind::Control);
+    assert!(matches!(
+        read_control(&mut rx).await.unwrap(),
+        Control::Hello {
+            purpose: Purpose::FILES,
+            ..
+        }
+    ));
+    write_control(
+        &mut tx,
+        &Control::Accept {
+            suite: Suite::Aes256Gcm,
+            session_id: 1,
+            caps: Caps::FILE_BROWSE,
+            name: String::new(),
+            purpose: Purpose::FILES,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), established.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    wire.cut.store(true, Ordering::Relaxed);
+    let report = tokio::time::timeout(Duration::from_secs(8), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(report.honored);
+    assert_eq!(report.end, "connection lost：3 秒没有收到对端的数据");
+}

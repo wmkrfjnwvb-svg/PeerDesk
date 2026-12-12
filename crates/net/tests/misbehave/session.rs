@@ -495,3 +495,94 @@ async fn an_explicit_monitor_is_selected_before_opening_the_picture() {
     assert!(sent.frames_sent > 0 && received.first_frame.is_some());
     assert_eq!(received.bad_datagrams, 0);
 }
+
+#[tokio::test]
+async fn scroll_downgrade_or_unconfirmed_action_is_not_a_success() {
+    use peerdesk_core::changes::Rect;
+    use peerdesk_net::scroll::{self, Direction, Step};
+    let step = Step::new((1280, 720), Rect::new(10, 20, 32, 32), Direction::Down).unwrap();
+    for purpose in [Purpose::PICTURE, Purpose::SCROLL] {
+        let (_nodes, host, client) = links().await;
+        let mut session = cfg();
+        session.auth = peerdesk_core::auth::Auth::Password("authorized".into());
+        let pin = *client.peer_fingerprint();
+        let task = tokio::spawn(scroll::request(client, session, pin, step, Some([7; 32])));
+        // 模拟只回显普通画面的旧端，或回显专用用途但最后明确拒绝的对端。
+        let _streams = raw_host_handshake(&host, &accept(purpose, cfg().caps)).await;
+        if purpose == Purpose::SCROLL {
+            let (mut tx, mut rx) = timeout(WAIT, host.accept_stream()).await.unwrap().unwrap();
+            assert_eq!(read_kind(&mut rx).await.unwrap(), StreamKind::View);
+            tx.write_all(&[7; 32]).await.unwrap();
+            let command = rx.read_to_end(46).await.unwrap();
+            assert_eq!(command.len(), 46);
+            assert!(command.ends_with(&[7; 32]));
+            tx.write_all(&[0]).await.unwrap();
+            tx.finish().unwrap();
+        }
+        assert!(matches!(
+            timeout(WAIT, task).await.unwrap().unwrap(),
+            Err(NetError::Protocol(_))
+        ));
+    }
+}
+
+#[path = "media_faults.rs"]
+mod media_faults;
+
+// 只停接收半流，保留发送半流。STOP_SENDING 与最后的 Ping 可以不同步，
+// 因此持续到会话报告错误为止，不依赖固定睡眠假定消息已到。
+async fn refuse_pongs<T>(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    mut task: tokio::task::JoinHandle<Result<T, NetError>>,
+) -> T {
+    ping(&mut send, &mut recv).await;
+    recv.stop(0u32.into()).unwrap();
+    timeout(WAIT, async {
+        let mut timer = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tokio::select! {
+                result = &mut task => return result.unwrap().unwrap(),
+                _ = timer.tick() => {
+                    if write_control(&mut send, &Control::Ping { nonce: 9 }).await.is_err() {
+                        return task.await.unwrap().unwrap();
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn file_session_ends_when_either_side_can_no_longer_reply_to_control() {
+    let (_nodes, server, client) = links().await;
+    let opts = HostOptions::new(cfg(), 30, temp_dir("stopped-host"));
+    let host = tokio::spawn(host::serve(
+        server,
+        opts,
+        Box::new(DemoDesktop::new(320, 240, 1)),
+        Box::new(Null),
+    ));
+    let (tx, mut rx) = request(&client, Purpose::FILES).await;
+    assert!(matches!(
+        read_control(&mut rx).await.unwrap(),
+        Control::Accept {
+            purpose: Purpose::FILES,
+            ..
+        }
+    ));
+    let report = refuse_pongs(tx, rx, host).await;
+    assert!(report.end.starts_with("连接已关闭"), "{}", report.end);
+    assert_eq!(report.frames_sent, 0);
+
+    let (_nodes, server, client) = links().await;
+    let opts = quiet(Purpose::FILES);
+    let reply = accept(opts.purpose, opts.session.caps);
+    let task = tokio::spawn(controller::run_quiet(client, opts));
+    let (tx, rx) = raw_host_handshake(&server, &reply).await;
+    let report = refuse_pongs(tx, rx, task).await;
+    assert!(report.end.starts_with("连接已关闭"), "{}", report.end);
+    assert!(report.honored);
+}

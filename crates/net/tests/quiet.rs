@@ -935,3 +935,6 @@ async fn scroll_one_needs_matching_approvals_and_input_permission() {
         assert_eq!(calls.get(), i32::from(ok));
     }
 }
+
+#[path = "quiet/scroll_approval.rs"]
+mod scroll_approval;
