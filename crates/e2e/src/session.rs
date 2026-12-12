@@ -327,6 +327,7 @@ struct Pair<'a> {
     fb_seq: u32,
     overall_wait: u64,
     features: Vec<FeatureRow>,
+    timeline: Option<frame_timeline::Timeline>,
     trace_events: bool,
     trace: Vec<String>,
     gate: (u32, u32, u32),
@@ -505,6 +506,7 @@ impl<'a> Pair<'a> {
             fb_seq: 0,
             overall_wait: 0,
             features: Vec::new(),
+            timeline: s.trace.then(frame_timeline::Timeline::default),
             trace_events: s.trace,
             trace: Vec::new(),
             // 调试：每秒里因为哪个闸门没编帧（等关键帧、在途满、节奏器忙）
@@ -720,11 +722,13 @@ impl<'a> Pair<'a> {
                 if let Some(j) = self.journal.as_mut() {
                     j.frame(now, &self.tx, before, changed);
                 }
-                let before = before.frames;
-                if self.tx.stats().frames != before {
+                if self.tx.stats().frames != before.frames {
                     self.captured.push(now);
                     let id =
                         u32::try_from(self.captured.len().saturating_sub(1)).unwrap_or(u32::MAX);
+                    if let Some(t) = self.timeline.as_mut() {
+                        t.encoded(id, now, now, self.tx.stats().keyframes != before.keyframes);
+                    }
                     self.stage.remember_source(id);
                     if self.trace_events {
                         let bytes: usize = out.iter().map(|o| o.body.len()).sum();
@@ -762,6 +766,7 @@ impl<'a> Pair<'a> {
             &mut tagged,
             self.now,
             &mut self.seq,
+            self.timeline.as_mut(),
         )?;
         if tagged.packets > 0 {
             self.flow.sent(self.now, tagged.packets, wire);
@@ -809,6 +814,14 @@ impl<'a> Pair<'a> {
             );
         }
         if self.tx.stats().frames != before.frames {
+            if let Some(t) = self.timeline.as_mut() {
+                t.encoded(
+                    pending.job.frame_id,
+                    pending.job.started,
+                    self.now,
+                    self.tx.stats().keyframes != before.keyframes,
+                );
+            }
             if let Encoding::Delayed { captures, .. } = &mut self.encoding {
                 captures.insert(pending.job.frame_id, pending.job.started);
             }
@@ -955,6 +968,10 @@ impl<'a> Pair<'a> {
         self.first_received.get_or_insert(now);
         // 单程延迟：两端用的都是这一对的本地时钟
         self.flow.received(now, size, now.since(header.send_time));
+        let trigger = self
+            .timeline
+            .as_mut()
+            .and_then(|t| t.received(now, header.seq, size));
         let receiving = self.profile.start();
         let before = self.rx.stats();
         let got = if let Some(decoding) = self.decoding.as_mut() {
@@ -963,6 +980,11 @@ impl<'a> Pair<'a> {
                 self.rx
                     .on_datagram_deferred(now, header.send_time, header.seq, header.flags, body)
             {
+                if let Some(t) = self.timeline.as_mut() {
+                    for job in &jobs {
+                        t.released(job.frame_id, trigger, now, false);
+                    }
+                }
                 decoding.enqueue(now, jobs);
             }
             None
@@ -990,6 +1012,9 @@ impl<'a> Pair<'a> {
         let Some(frame_id) = got else {
             return Ok(());
         };
+        if let Some(t) = self.timeline.as_mut() {
+            t.released(frame_id, trigger, now, true);
+        }
         self.note_display(frame_id)
     }
 
@@ -1053,6 +1078,9 @@ impl<'a> Pair<'a> {
         // 还在路上）显示出来时，用户看到的还是旧画面。以前任何一帧显示就算结束，切换窗口时一个 100 KB 的帧
         // 要传 700 ms，前面一个补清晰帧先到，就只记了 169 ms（2026-11 微软轨迹 ms-09401 实测）。
         let done = self.waiting_since.filter(|since| at >= *since);
+        if let Some(t) = self.timeline.as_mut() {
+            t.displayed(frame_id, done, now);
+        }
         if let Some(r) = self
             .decode_summary
             .records
@@ -1262,7 +1290,11 @@ impl<'a> Pair<'a> {
         if let Some(decoding) = &self.decoding {
             self.decode_summary.unfinished = decoding.unfinished();
         }
+        if let Some(t) = self.timeline.as_mut() {
+            t.finish(&self.decode_summary.records);
+        }
         let outcome = Outcome {
+            timeline: self.timeline.take(),
             decode: std::mem::take(&mut self.decode_summary),
             name: s.name.clone(),
             codec: s.codec,
