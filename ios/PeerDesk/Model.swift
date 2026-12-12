@@ -1,0 +1,97 @@
+import Foundation
+
+struct ConnectionForm {
+    private var digits = ""
+    var password = ""
+    var server = "" {
+        didSet {
+            if oldValue.trimmingCharacters(in: .whitespacesAndNewlines) != endpoint {
+                password = ""
+            }
+        }
+    }
+    var endpoint: String { server.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var code: String {
+        get { digits }
+        set {
+            let next = String(newValue.filter { $0.isASCII && $0.isNumber }.prefix(9))
+            if digits != next { password = "" }
+            digits = next
+        }
+    }
+    var ready: Bool {
+        digits.count == 9 && !password.isEmpty && !password.utf8.contains(0) && !server.utf8.contains(0)
+    }
+}
+
+extension String {
+    /// The wire limit for a text event is 128 UTF-8 bytes. Never split a scalar across events.
+    var inputPackets: [String] {
+        var packets: [String] = []
+        var current = ""
+        for scalar in unicodeScalars {
+            if current.utf8.count + scalar.utf8.count > 128 {
+                packets.append(current)
+                current = ""
+            }
+            current.unicodeScalars.append(scalar)
+        }
+        if !current.isEmpty { packets.append(current) }
+        return packets
+    }
+}
+
+struct DesktopGeometry {
+    private(set) var rect: CGRect = .zero
+    private var canvas: CGSize = .zero
+    private var video: CGSize = .zero
+    private var magnification: CGFloat = 1
+
+    mutating func resize(canvas: CGSize, video: CGSize) {
+        guard self.canvas != canvas || self.video != video else { return }
+        let sameCanvas = self.canvas == canvas
+        let oldAspect = self.video.width / max(1, self.video.height)
+        self.canvas = canvas
+        self.video = video
+        guard canvas.width > 0, canvas.height > 0, video.width > 0, video.height > 0 else {
+            rect = .zero
+            return
+        }
+        let aspect = video.width / video.height
+        if sameCanvas && !rect.isEmpty && abs(oldAspect - aspect) < 0.001 { return }
+        magnification = 1
+        rect = CGRect(origin: .zero, size: fitSize)
+        constrain()
+    }
+
+    private var fitSize: CGSize {
+        let ratio = min(canvas.width / video.width, canvas.height / video.height)
+        return CGSize(width: video.width * ratio, height: video.height * ratio)
+    }
+
+    mutating func zoom(_ factor: CGFloat, around anchor: CGPoint) {
+        guard !rect.isEmpty, factor.isFinite, factor > 0 else { return }
+        let next = min(5, max(1, magnification * factor))
+        let scale = next / magnification
+        magnification = next
+        rect = CGRect(x: anchor.x + (rect.minX - anchor.x) * scale,
+                      y: anchor.y + (rect.minY - anchor.y) * scale,
+                      width: rect.width * scale, height: rect.height * scale)
+        constrain()
+    }
+
+    mutating func pan(_ x: CGFloat, _ y: CGFloat) {
+        guard !rect.isEmpty, x.isFinite, y.isFinite else { return }
+        rect = rect.offsetBy(dx: x, dy: y)
+        constrain()
+    }
+
+    private mutating func constrain() {
+        func edge(_ start: CGFloat, _ length: CGFloat, _ available: CGFloat) -> CGFloat {
+            let gap = available - length
+            return gap >= 0 ? gap / 2 : min(0, max(start, gap))
+        }
+        rect.origin.x = edge(rect.minX, rect.width, canvas.width)
+        rect.origin.y = edge(rect.minY, rect.height, canvas.height)
+    }
+}
