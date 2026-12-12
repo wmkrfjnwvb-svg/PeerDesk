@@ -24,6 +24,7 @@ use peerdesk_core::proto::{PeerOs, Purpose};
 use peerdesk_core::screen::Screen;
 use peerdesk_core::session::SessionConfig;
 use peerdesk_core::signal::format_code;
+use peerdesk_core::view_fps::ViewFps;
 use peerdesk_net::clipsync::{ClipNote, ClipboardHandle};
 use peerdesk_net::controller::{self, LinkHook, ScreenSink};
 use peerdesk_net::host::{self, HostOptions, ScreenSource};
@@ -720,6 +721,7 @@ impl Serving<'_> {
                 self.data_dir.join("received"),
             )
         };
+        opts.session.caps = opts.session.caps.with(peerdesk_core::proto::Caps::VIEW_FPS);
         // 远程重启、关机：执行器在这里（也只在这里）装上；开关是进程里共用的那一个，界面改了马上生效
         opts.power = Some(super::power_host::setup(
             super::power_host::shipped(),
@@ -842,8 +844,7 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, mut opts: HostOptions, ctx: &C
             .collect();
     }
     let fps = opts.fps;
-    let manual =
-        opts.policy.fps_steps == peerdesk_core::policy::ContentPolicy::FIXED_TARGET.fps_steps;
+    let manual = opts.policy.has_fixed_target();
     let open = |purpose: Purpose| async move {
         // 同一个控制端在同一位置上的旧连接（换了通道）：关掉它，等它放开屏幕再开新的
         for mut done in take_over(&ctx.table, ctx.id, Slot::of(purpose)) {
@@ -950,9 +951,14 @@ pub struct FrameSlot {
     frames: AtomicU64,
     size: AtomicU32,
     view_limit: AtomicBool,
+    view_fps: AtomicBool,
 }
 
 impl FrameSlot {
+    pub(super) fn supports_view_fps(&self) -> bool {
+        self.view_fps.load(Ordering::Relaxed)
+    }
+
     pub(super) fn supports_view_limit(&self) -> bool {
         self.view_limit.load(Ordering::Relaxed)
     }
@@ -1034,6 +1040,7 @@ struct GuiSink {
     sound: watch::Receiver<bool>,
     /// 显示画面的区域（像素，0×0 表示不限）：被控端按这个大小编码；重连后的新会话也看它。
     view: watch::Receiver<(u16, u16)>,
+    view_fps: watch::Receiver<ViewFps>,
     /// 当前连接（对方支持文件管理时有），文件管理在上面开浏览流；重连后换成新连接。
     files: FilesLink,
 }
@@ -1051,6 +1058,11 @@ impl ScreenSink for GuiSink {
         let index = peerdesk_net::monitors::choose(list, selection.0)?;
         *selection = (list.get(usize::from(index)).copied(), list.to_vec());
         Ok(index)
+    }
+
+    fn view_fps(&mut self) -> Option<watch::Receiver<ViewFps>> {
+        self.slot.view_fps.store(true, Ordering::Relaxed);
+        Some(self.view_fps.clone())
     }
 
     fn view_limit_supported(&mut self, supported: bool) {
@@ -1198,6 +1210,7 @@ pub struct ViewHandle {
     slot: Arc<FrameSlot>,
     sound: watch::Sender<bool>,
     view: watch::Sender<(u16, u16)>,
+    view_fps: watch::Sender<ViewFps>,
     files: FilesLink,
     meter: Arc<VisitMeter>,
     switch: Arc<PathSwitch>,
@@ -1252,6 +1265,19 @@ impl ViewHandle {
     /// 打开或关闭远程声音（默认关）。
     pub fn set_sound(&self, on: bool) {
         let _ = self.sound.send(on);
+    }
+
+    /// 希望本次观看采用的帧率上限，换路时由新连接重新协商。
+    pub(super) fn view_fps(&self) -> ViewFps {
+        *self.view_fps.borrow()
+    }
+
+    pub(super) fn set_view_fps(&self, request: ViewFps) {
+        let _ = self.view_fps.send_if_modified(|current| {
+            let changed = *current != request;
+            *current = request;
+            changed
+        });
     }
 
     /// 显示画面的区域变了（像素；0×0 表示不限，例如“原始大小”）。被控端按它编码。
@@ -1387,6 +1413,7 @@ pub(super) fn start_view_in_mode(
     let emitter = Emitter { tx, repaint };
     let (sound, sound_rx) = watch::channel(false);
     let (view, view_rx) = watch::channel((0, 0));
+    let (view_fps, fps_rx) = watch::channel(ViewFps::Adaptive);
     let files = FilesLink::default();
     let meter = Arc::new(VisitMeter::new());
     let switch = Arc::new(PathSwitch::new());
@@ -1411,6 +1438,7 @@ pub(super) fn start_view_in_mode(
         repaint: Arc::clone(&emitter.repaint),
         sound: sound_rx,
         view: view_rx,
+        view_fps: fps_rx,
         files: Arc::clone(&files),
     };
     let task = view_main(
@@ -1434,6 +1462,7 @@ pub(super) fn start_view_in_mode(
         slot,
         sound,
         view,
+        view_fps,
         files,
         meter,
         switch,
@@ -1540,13 +1569,17 @@ impl ViewEnv for GuiEnv {
     fn sink(&self) -> Box<dyn ScreenSink> {
         // 自动重连沿用 FrameSlot。新一轮协商前不沿用上一个对端的能力。
         self.sink.slot.view_limit.store(false, Ordering::Relaxed);
+        self.sink.slot.view_fps.store(false, Ordering::Relaxed);
         Box::new(self.sink.clone())
     }
 
     fn session(&self, identity: &Identity, policy: &Policy, auth: Auth) -> SessionConfig {
         let mut config = session(identity, policy, auth);
         if self.purpose.picture() {
-            config.caps = config.caps.with(peerdesk_core::proto::Caps::MONITORS);
+            config.caps = config
+                .caps
+                .with(peerdesk_core::proto::Caps::MONITORS)
+                .with(peerdesk_core::proto::Caps::VIEW_FPS);
         }
         config
     }

@@ -1142,6 +1142,11 @@ impl MediaSender {
         self.stats
     }
 
+    /// 本次观看额外要求的上限。沿用同一调节器，保留已有网络和 CPU 保护。
+    pub fn set_view_fps(&mut self, request: crate::view_fps::ViewFps) {
+        self.governor.set_view_fps(request);
+    }
+
     /// 当前帧率（CPU 跟不上或内容装不进预算时会低于设定值）。
     #[must_use]
     pub fn fps(&self) -> u32 {

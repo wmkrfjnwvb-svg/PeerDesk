@@ -1826,3 +1826,41 @@ fn reconnect_discards_old_frame_without_consuming_new_first_frame() {
     assert!(slot.take_for(2).is_none());
     assert_eq!(slot.frames(), 2);
 }
+
+/// 真实回环：连续请求只关心最后的选择。换路径创建新会话时须重发，随后可以取消。
+#[test]
+fn viewer_fps_reapplies_after_switch_and_clears_on_adaptive() {
+    let (server_dir, host_dir, ctrl_dir) =
+        (temp_dir("s-fps"), temp_dir("h-fps"), temp_dir("c-fps"));
+    let server = TestServer::start(&server_dir);
+    let (h, _, v, mut seen) = relay_session(&server, &host_dir, &ctrl_dir);
+    let reported = |seen: &mut Log<ViewEvent>, request: ViewFps| {
+        wait_for(
+            || v.poll(),
+            seen,
+            |e| {
+                matches!(e, ViewEvent::Quality(q) if q.host.as_ref().is_some_and(|stats| {
+                    stats.view_fps.is_some_and(|status| status.host_cap == 60 && status.request == request)
+                        && u32::from(stats.fps_cap) <= request.cap().unwrap_or(60).min(60)
+                }))
+            },
+        );
+    };
+    reported(&mut seen, ViewFps::Adaptive);
+    assert!(v.frames().supports_view_fps());
+    for request in [ViewFps::Fps30, ViewFps::Fps60, ViewFps::Fps30] {
+        v.set_view_fps(request);
+    }
+    reported(&mut seen, ViewFps::Fps30);
+    v.switch_path(Route::Direct);
+    wait_for(|| v.poll(), &mut seen, connected_on(Route::Direct));
+    reported(&mut seen, ViewFps::Fps30);
+    v.set_view_fps(ViewFps::Adaptive);
+    reported(&mut seen, ViewFps::Adaptive);
+    drop(v);
+    drop(h);
+    drop(server);
+    for dir in [server_dir, host_dir, ctrl_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -5,6 +5,7 @@
 //! 以后可以往后加。
 
 use crate::error::Error;
+use crate::view_fps::ViewFps;
 use crate::wire::{Reader, Writer};
 
 /// 标记字节。
@@ -12,6 +13,25 @@ pub const TAG: u8 = 0xA5;
 const MAX_TEXT: usize = 64;
 /// 没有测到时的值。
 pub const UNKNOWN: u16 = u16::MAX;
+
+/// 本机策略算出的上限和本次会话已采用的请求。实际调节上限仍是 HostStats.fps_cap。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewFpsStatus {
+    pub host_cap: u16,
+    pub request: ViewFps,
+}
+
+impl ViewFpsStatus {
+    /// 末尾缺失、不认识或与动态上限矛盾时只忽略扩展，保留原来的统计。
+    fn read(r: &mut Reader<'_>, fps_cap: u16) -> Option<Self> {
+        let request = ViewFps::from_code(r.u16().ok()?)?;
+        let host_cap = r.u16().ok()?;
+        let bound = request.cap().unwrap_or(u32::MAX).min(u32::from(host_cap));
+        (1..=bound)
+            .contains(&u32::from(fps_cap))
+            .then_some(Self { host_cap, request })
+    }
+}
 
 /// 被控端的状态。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -38,6 +58,8 @@ pub struct HostStats {
     pub profile: String,
     /// 被控端到它的路由器的往返时间（毫秒）；[`UNKNOWN`] 表示没测到。
     pub router_ms: u16,
+    /// 仅双方协商了 VIEW_FPS 时追加。
+    pub view_fps: Option<ViewFpsStatus>,
 }
 
 fn clip(s: &str) -> &str {
@@ -67,6 +89,9 @@ impl HostStats {
             .u16(self.fec_permille);
         w.string(clip(&self.profile), MAX_TEXT)?;
         w.u16(self.router_ms);
+        if let Some(status) = self.view_fps {
+            w.u16(status.request.code()).u16(status.host_cap);
+        }
         Ok(w.into_vec())
     }
 
@@ -106,7 +131,7 @@ impl HostStats {
             return Err(Error::UnknownMessage(tag));
         }
         let _version = r.u8()?;
-        Ok(Self {
+        let mut stats = Self {
             encoder: r.string(MAX_TEXT)?,
             width: r.u16()?,
             height: r.u16()?,
@@ -118,7 +143,12 @@ impl HostStats {
             fec_permille: r.u16()?,
             profile: r.string(MAX_TEXT)?,
             router_ms: r.u16()?,
-        })
+            view_fps: None,
+        };
+        if r.remaining() >= 4 {
+            stats.view_fps = ViewFpsStatus::read(&mut r, stats.fps_cap);
+        }
+        Ok(stats)
     }
 }
 
@@ -140,6 +170,7 @@ mod tests {
             fec_permille: 150,
             profile: "wireless".into(),
             router_ms: 3,
+            view_fps: None,
         };
         assert_eq!(
             s.line(),
@@ -170,5 +201,37 @@ mod tests {
         };
         let back = HostStats::decode(&long.encode().unwrap()).unwrap();
         assert!(back.encoder.len() <= MAX_TEXT && back.encoder.chars().all(|c| c == '编'));
+    }
+}
+
+#[cfg(test)]
+mod view_fps_tests {
+    use super::*;
+
+    #[test]
+    fn viewer_fps_appends_only_the_negotiated_extension() {
+        let mut stats = HostStats {
+            fps_cap: 20,
+            ..HostStats::default()
+        };
+        let legacy = stats.encode().unwrap();
+        assert_eq!(
+            legacy,
+            [0xa5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(HostStats::decode(&legacy).unwrap(), stats);
+        stats.view_fps = Some(ViewFpsStatus {
+            host_cap: 60,
+            request: ViewFps::Fps30,
+        });
+        let mut expected = legacy.clone();
+        expected.extend_from_slice(&[0xf1, 1, 0, 60]);
+        assert_eq!(stats.encode().unwrap(), expected);
+        assert_eq!(HostStats::decode(&expected).unwrap(), stats);
+        for tail in [&[0xf1, 1, 0][..], &[0xf1, 7, 0, 60], &[0xf1, 1, 0, 10]] {
+            let mut malformed = legacy.clone();
+            malformed.extend_from_slice(tail);
+            assert_eq!(HostStats::decode(&malformed).unwrap().view_fps, None);
+        }
     }
 }

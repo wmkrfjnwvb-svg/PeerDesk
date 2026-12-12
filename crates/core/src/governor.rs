@@ -32,6 +32,11 @@ pub const QP_QUALITY_SPENT: u8 = 37;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FpsGovernor {
     max_fps: u32,
+    /// 本机的手动上限，以及与这次观看请求取小后的上限。空值沿用原自动节拍。
+    host_target: Option<u32>,
+    fixed_cap: Option<u32>,
+    /// 两端共用一条固定节拍，防止每帧提前 10% 持续超发。
+    ideal_start: Option<Time>,
     /// 帧率档位（从高到低，来自内容策略）。
     steps: &'static [u32],
     quality: Quality,
@@ -64,8 +69,12 @@ impl FpsGovernor {
     #[must_use]
     pub fn with_policy(max_fps: u32, policy: &ContentPolicy) -> Self {
         let max_fps = policy.sending_fps(max_fps).max(1);
+        let host_target = policy.has_fixed_target().then_some(max_fps);
         Self {
             max_fps,
+            host_target,
+            fixed_cap: host_target,
+            ideal_start: None,
             steps: policy.fps_steps,
             quality: policy.quality,
             mode: policy.mode,
@@ -81,17 +90,32 @@ impl FpsGovernor {
         }
     }
 
-    /// 当前帧率：两个信号允许的帧率取小的。
+    /// 解除观看限制不能重置 CPU 或超预算保护。
+    pub fn set_view_fps(&mut self, request: crate::view_fps::ViewFps) {
+        let cap = request
+            .cap()
+            .map(|fps| fps.min(self.max_fps))
+            .or(self.host_target);
+        if cap != self.fixed_cap {
+            self.fixed_cap = cap;
+            self.ideal_start = None;
+        }
+    }
+
+    /// 当前帧率：本机策略、CPU、内容预算和观看窗口的上限共同约束。
     #[must_use]
     pub fn fps(&self) -> u32 {
-        self.fit_fps.min(self.cpu_fps)
+        self.fit_fps
+            .min(self.cpu_fps)
+            .min(self.fixed_cap.unwrap_or(self.max_fps))
     }
 
     /// 到时间编下一帧了吗（离上一帧至少一个帧间隔；留 10% 余量，免得定时器稍早几毫秒就错过一拍）。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
         let interval = 1_000_000 / u64::from(self.fps().max(1));
-        self.last_frame
+        self.ideal_start
+            .or(self.last_frame)
             .is_none_or(|t| now.since(t) >= interval.saturating_mul(9) / 10)
     }
 
@@ -119,6 +143,15 @@ impl FpsGovernor {
         qp: Option<u8>,
     ) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
+        // 保留单帧提早唤醒的余量，但提前量不能累积。静止过后从实际开编时刻重算。
+        self.ideal_start = self
+            .fixed_cap
+            .filter(|cap| *cap <= self.fit_fps.min(self.cpu_fps))
+            .map(|cap| {
+                let interval = 1_000_000_u64.div_ceil(u64::from(cap));
+                self.ideal_start
+                    .map_or(start, |t| start.max(t.plus(interval)))
+            });
         self.last_frame = Some(start);
         self.on_cpu(now, start, encode_us, hardware);
         self.on_fit(now, size, budget, qp);
@@ -564,5 +597,92 @@ mod tests {
         assert_eq!(run(UsageMode::Design, Some(20), 1400), 30);
         assert_eq!(run(UsageMode::Design, None, 1400), 20);
         assert_eq!(run(UsageMode::Design, None, 1250), 30);
+    }
+}
+
+#[cfg(test)]
+mod viewer_tests {
+    use super::*;
+    use crate::view_fps::ViewFps;
+
+    #[test]
+    fn viewer_fps_can_only_reduce_and_never_resets_protection() {
+        let mut g = FpsGovernor::with_policy(240, &ContentPolicy::FIXED_TARGET);
+        for choice in ViewFps::ALL {
+            g.set_view_fps(choice);
+            assert_eq!(g.fps(), choice.cap().unwrap_or(240).min(240));
+        }
+        g.set_view_fps(ViewFps::Fps30);
+        for n in 0..3 {
+            g.on_frame(Time::from_millis(n * 40), 1000, false, 3000, 1000, None);
+        }
+        assert_eq!(g.fps(), 24);
+        for choice in [ViewFps::Adaptive, ViewFps::Fps360, ViewFps::Fps60] {
+            g.set_view_fps(choice);
+            assert_eq!(g.fps(), 24);
+        }
+        let design = ContentPolicy::FIXED_TARGET.with_mode(UsageMode::Design);
+        let mut g = FpsGovernor::with_policy(360, &design);
+        g.set_view_fps(ViewFps::Fps144);
+        assert_eq!(g.fps(), 30);
+        let mut cpu = FpsGovernor::new(60);
+        cpu.cpu_fps = 20;
+        cpu.set_view_fps(ViewFps::Fps30);
+        cpu.set_view_fps(ViewFps::Adaptive);
+        assert_eq!(cpu.fps(), 20);
+    }
+
+    #[test]
+    fn viewer_fps_changes_the_next_deadline_and_restores_auto() {
+        let mut g = FpsGovernor::new(60);
+        g.on_frame(Time::ZERO, 0, false, 50, 100, None);
+        let original = g.clone();
+        g.set_view_fps(ViewFps::Fps30);
+        assert!(!g.due(Time::from_millis(17)));
+        assert!(g.due(Time::from_millis(34)));
+        g.set_view_fps(ViewFps::Adaptive);
+        assert_eq!(g, original);
+        assert!(g.due(Time::from_millis(17)));
+    }
+
+    /// 每 100 微秒唤醒一次，只量 10 秒内允许的编码起点，不模拟设备性能。
+    fn starts(g: &mut FpsGovernor) -> u32 {
+        let mut count = 0;
+        for us in (0..10_000_000).step_by(100) {
+            let now = Time(us);
+            if g.due(now) {
+                g.on_frame(now, 100, false, 100, 1000, None);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn early_capture_wakes_do_not_accumulate_above_the_viewer_limit() {
+        for choice in ViewFps::ALL {
+            let mut g = FpsGovernor::with_policy(360, &ContentPolicy::FIXED_TARGET);
+            g.set_view_fps(choice);
+            let expected = choice.cap().unwrap_or(360) * 10;
+            let count = starts(&mut g);
+            assert!(
+                (expected..=expected + 1).contains(&count),
+                "{choice:?} 允许开编 {count} 次"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_host_and_viewer_use_one_clock_but_auto_keeps_old_timing() {
+        let mut auto = FpsGovernor::new(60);
+        assert_eq!(starts(&mut auto), 667);
+        let mut host =
+            FpsGovernor::with_policy(60, &ContentPolicy::FIXED_TARGET.with_quality(Quality::Hd));
+        host.set_view_fps(ViewFps::Fps30);
+        host.set_view_fps(ViewFps::Adaptive);
+        assert!((600..=601).contains(&starts(&mut host)));
+        let mut lower = FpsGovernor::new(60);
+        lower.set_view_fps(ViewFps::Fps30);
+        assert!((300..=301).contains(&starts(&mut lower)));
     }
 }

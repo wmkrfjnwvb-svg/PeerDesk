@@ -1,5 +1,7 @@
 //! 被控端的一次会话：握手，按帧率发送画面，接收输入，接收文件。
 
+mod view;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -583,8 +585,13 @@ impl Accepted {
             .clipboard
             .clone()
             .filter(|_| opts.permissions.clipboard && caps.has(Caps::CLIPBOARD));
-        // 控制端显示画面的区域（宽 << 16 | 高；0 表示不限），由“画面区域”流更新（见 StreamKind::View）
-        let view = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let view = Arc::new(view::Requests::default());
+        let mut view_fps = caps
+            .supports_view_fps()
+            .then(|| peerdesk_core::stats::ViewFpsStatus {
+                host_cap: u16::try_from(opts.policy.sending_fps(opts.fps)).unwrap_or(u16::MAX),
+                request: peerdesk_core::view_fps::ViewFps::Adaptive,
+            });
         let view_ok = caps.has(Caps::VIEW_SIZE);
         let audio = opts
             .audio
@@ -801,14 +808,12 @@ impl Accepted {
                                 StreamKind::View if !view_ok => {
                                     Err(NetError::Protocol("没有协商画面区域"))
                                 }
-                                // 控制端窗口大小：每次 4 字节，流结束（控制端走了）就停
+                                // 控制端窗口大小或会话帧率上限：每次 4 字节，流结束（控制端走了）就停
                                 StreamKind::View => {
                                     let mut buf = [0u8; 4];
                                     while recv.read_exact(&mut buf).await.is_ok() {
                                         let [a, b, c, d] = buf;
-                                        let size = (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]));
-                                        let (w, h) = caps.view_request(size);
-                                        view.store((u32::from(w) << 16) | u32::from(h), std::sync::atomic::Ordering::Relaxed);
+                                        view.receive(caps, (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])));
                                     }
                                     drop(send);
                                     Ok(Vec::new())
@@ -994,6 +999,7 @@ impl Accepted {
                             sent_kbps: u32::try_from(now.video_bytes.saturating_sub(last_stats.video_bytes) * 8 / 1000).unwrap_or(u32::MAX),
                             fec_permille: media.fec_permille(),
                             profile: media.profile_name().to_owned(),
+                            view_fps,
                             router_ms: u16::try_from(router_ms.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(peerdesk_core::stats::UNKNOWN),
                         };
                         if let Ok(bytes) = stats.encode() {
@@ -1040,11 +1046,7 @@ impl Accepted {
                     // 每一轮都检查迟迟没有确认的帧（不能只在编帧时查：关键帧没确认时根本不编帧）
                     media.expire_unacked(link.now());
                     // 控制端窗口大小（变了的话画面不动也要按新尺寸编一帧）
-                    let packed = view.load(std::sync::atomic::Ordering::Relaxed);
-                    media.set_view(Some((
-                        u16::try_from(packed >> 16).unwrap_or(0),
-                        u16::try_from(packed & 0xffff).unwrap_or(0),
-                    )));
+                    media.set_view(Some(view.size()));
                     // 编码尺寸告诉采集端：能在显卡上缩放的来源之后就按它采（变了才告诉）
                     let target = peerdesk_core::scale::even_size(
                         media.encode_size(source.native_size().unwrap_or(screen_size)),
@@ -1058,6 +1060,14 @@ impl Accepted {
                     let wanted = pending_change || media.wants_frame();
                     if encoding {
                         continue;
+                    }
+                    // 不改正在编码的任务。下一帧开始前生效，静止时也更新统计。
+                    if let Some(status) = &mut view_fps {
+                        let request = view.rate();
+                        if request != status.request {
+                            media.set_view_fps(request);
+                            status.request = request;
+                        }
                     }
                     if !media.frame_gate(link.now(), wanted, pacer_busy) {
                         // 有带输入的变化等着却被网络挡住：记下（没有等着的时候这是空操作）

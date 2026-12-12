@@ -464,3 +464,19 @@ fn explicit_limits_require_view_and_h264_on_both_ends() {
     assert_eq!(new.view_request((0, 0xf001)), (0, 0xf001));
     assert_eq!(new.view_request((0, 0xffff)), (0, 0));
 }
+
+#[test]
+fn viewer_fps_requires_all_capabilities_on_both_ends() {
+    assert_eq!(Caps::VIEW_FPS.0, 1 << 4);
+    for required in [
+        Caps::H264,
+        Caps::VIEW_SIZE,
+        Caps::HOST_STATS,
+        Caps::VIEW_FPS,
+    ] {
+        let legacy = Caps(Caps::ALL.0 & !required.0);
+        assert!(!Caps::ALL.common(legacy).supports_view_fps());
+        assert!(!legacy.common(Caps::ALL).supports_view_fps());
+    }
+    assert!(Caps::ALL.common(Caps::ALL).supports_view_fps());
+}

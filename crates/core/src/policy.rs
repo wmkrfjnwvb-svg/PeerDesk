@@ -76,6 +76,12 @@ impl ContentPolicy {
         ..Self::OFFICE
     };
 
+    /// 本机选择了固定发送目标。切换画质与模式仍沿用相同的降帧档位。
+    #[must_use]
+    pub fn has_fixed_target(&self) -> bool {
+        self.fps_steps == Self::FIXED_TARGET.fps_steps
+    }
+
     /// 从原有策略派生一次。选择画质不改变帧率档位，也不强制起步码率或编码 QP。
     #[must_use]
     pub fn with_quality(self, quality: Quality) -> Self {
