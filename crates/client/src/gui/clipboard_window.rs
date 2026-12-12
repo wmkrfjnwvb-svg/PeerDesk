@@ -351,4 +351,93 @@ mod tests {
             }
         }
     }
+
+    fn draw(
+        window: &mut PasteWindow,
+        ctx: &Context,
+        s: &Strings,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, bool) {
+        let mut keep = true;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700., 520.),
+            )),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| keep &= window.show(ctx, s, "Studio"));
+        (output, keep)
+    }
+
+    fn click(window: &mut PasteWindow, ctx: &Context, s: &Strings, label: &str) -> bool {
+        // 锚定窗口要先得到实际高度，展开/收起后的下一帧才位于最终位置。
+        assert!(draw(window, ctx, s, vec![]).1);
+        let (output, keep) = draw(window, ctx, s, vec![]);
+        assert!(keep);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::Shape::Text(t) = &shape.shape else {
+                    return None;
+                };
+                t.galley
+                    .text()
+                    .ends_with(label)
+                    .then(|| t.visual_bounding_rect().center())
+            })
+            .expect(label);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(
+            draw(
+                window,
+                ctx,
+                s,
+                vec![egui::Event::PointerMoved(pos), button(true)]
+            )
+            .1
+        );
+        draw(window, ctx, s, vec![button(false)]).1
+    }
+
+    #[test]
+    fn batch_details_and_cancel_and_close_act_on_the_live_transfer() {
+        for s in [&ZH, &crate::gui::i18n::EN] {
+            let ctx = Context::default();
+            let _ = theme::install(&ctx);
+            let task = FileTransfer::inline(vec!["a".into(), "b".into()], 1024);
+            let mut window = PasteWindow::new(task.clone());
+            assert!(!window.expanded);
+            assert!(click(&mut window, &ctx, s, s.xfer_expand));
+            assert!(window.expanded);
+            assert!(click(&mut window, &ctx, s, s.xfer_collapse));
+            assert!(!window.expanded && !task.cancelled());
+            assert!(click(&mut window, &ctx, s, s.xfer_cancel));
+            assert!(task.cancelled());
+            assert!(draw(&mut window, &ctx, s, vec![]).1);
+            assert!(window.finished.is_some());
+            assert!(!click(&mut window, &ctx, s, s.xfer_close));
+        }
+    }
+
+    #[test]
+    fn cancelled_single_file_closes_after_the_confirmation_interval() {
+        let ctx = Context::default();
+        let _ = theme::install(&ctx);
+        let task = FileTransfer::inline(vec!["only".into()], 22);
+        let mut window = PasteWindow::new(task.clone());
+        assert!(draw(&mut window, &ctx, &ZH, vec![]).1);
+        assert!(window.finished.is_none());
+        task.cancel();
+        assert!(draw(&mut window, &ctx, &ZH, vec![]).1);
+        window.finished = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!draw(&mut window, &ctx, &ZH, vec![]).1);
+    }
 }

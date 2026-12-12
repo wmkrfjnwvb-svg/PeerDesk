@@ -392,7 +392,7 @@ impl Demand {
     }
     fn show_inline(&mut self, sending: bool, names: Vec<String>, size: u64) {
         if size >= SHOW_PROGRESS && matches!(self.side, Some(Side::Controller(_))) {
-            let task = FileTransfer::new(names, false, size);
+            let task = FileTransfer::inline(names, size);
             self.clipboard.note(ClipNote::Transfer(task.clone()));
             self.inline = Some((sending, task));
         }
