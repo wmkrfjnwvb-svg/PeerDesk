@@ -12,3 +12,13 @@ Khairy 等，[arXiv:2403.06324](https://arxiv.org/abs/2403.06324)，[CC BY 4.0](
 ```sh
 cargo test --release --locked -p peerdesk-e2e --features clear-start --test startup_idle_probe
 ```
+
+## 首批超发与迟到反馈
+
+从原清单再固定 03729、04439、05536、05846、07647 五个开发样本。文件仍由同一生成器生成，完整十秒，SHA-256 与清单一致。原来的 52,974 字节首图在这五场均超过三秒。对照实验只允许从发端时钟、接收端到达报告、协商值和当次采集计算，不能读取网络真值。
+
+```sh
+cargo test --release --locked -p peerdesk-e2e --test arrival_clock
+```
+
+分别测相同载荷策略和发送前整幅回解的渐变色表。首幅 ≤3000 ms，首幅和静态 P10、末幅 ≥38 dB，首幅即清晰，无解码错误和明显模糊区间。该测试不替代 75 场、历史 144 场、四个用户世界和交互阶段的完整回归。
