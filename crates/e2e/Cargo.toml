@@ -9,6 +9,7 @@ publish = false
 
 [features]
 one-batch = ["peerdesk-core/one-batch"]
+pair-service = ["peerdesk-core/pair-service"]
 clear-start = ["peerdesk-media/clear-start"]
 
 [dependencies]

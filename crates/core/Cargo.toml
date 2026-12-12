@@ -9,6 +9,7 @@ rust-version.workspace = true
 [features]
 # 最新单批帧只提供速率下界时，暂不扩大在途窗口。
 one-batch = []
+pair-service = []
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
