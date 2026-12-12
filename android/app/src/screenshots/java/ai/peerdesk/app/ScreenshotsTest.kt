@@ -168,7 +168,18 @@ class ScreenshotsTest {
         })
 
         // ---- 会话页 ----
-        add(Shot("toolbar-normal", "session") { e -> Remote(e, session(e)) })
+        val display = CoreEvent.Display(fps = true, picture = true, resolution = true)
+        add(Shot("toolbar-normal", "session") { e ->
+            Remote(e, session(e) { copy(displaySupport = display) })
+        })
+        add(Shot("display-options", "session") {
+            Box(Modifier.fillMaxSize().background(Color(0xFF101C30)), contentAlignment = Alignment.Center) {
+                DisplayPanel(
+                    display, DisplayPreferences(FpsLimit.F60, PictureQuality.Hd, PictureMode.Design, ResolutionLimit.P1080),
+                    quality(fps = 28), change = { false }, close = {},
+                )
+            }
+        })
         add(Shot("toolbar-network-router", "session") { e ->
             Remote(e, session(e) { copy(quality = quality(rtt = 220, lossPermille = 55, kbps = 900, router = 80)) })
         })

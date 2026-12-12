@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.ButtonDefaults
@@ -298,7 +300,9 @@ private fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
 
 @Composable
 private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onBottom: (Float) -> Unit, onKeyboard: () -> Unit) {
-    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
+    BoxWithConstraints(
+        Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+    ) {
         if (!ui.toolbarVisible) {
             IconButton(
                 onClick = vm::toggleToolbar,
@@ -307,8 +311,10 @@ private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onB
             ) {
                 Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.toolbar_show), tint = Color.White)
             }
-            return@Box
+            return@BoxWithConstraints
         }
+        // 预留设备名和按钮的触摸区域，窄屏或大字时收起断开按钮的文字。
+        val compact = ui.displaySupport?.available == true && maxWidth < 280.dp + 72.dp * LocalDensity.current.fontScale
         Column(
             Modifier
                 .fillMaxWidth()
@@ -316,7 +322,7 @@ private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onB
                 .background(ToolbarBackground)
                 .padding(start = 16.dp, end = 8.dp, bottom = 8.dp),
         ) {
-            SessionControls(ui, vm, imeVisible, onKeyboard)
+            SessionControls(ui, vm, imeVisible, onKeyboard, compact)
             StatusLine(ui)
         }
     }
@@ -326,7 +332,9 @@ private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onB
 private val ToolbarBackground = Color(0xF2121E31)
 
 @Composable
-private fun SessionControls(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onKeyboard: () -> Unit) {
+private fun SessionControls(
+    ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onKeyboard: () -> Unit, compact: Boolean,
+) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         val name = ui.peer?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name)
         Text(
@@ -337,6 +345,7 @@ private fun SessionControls(ui: UiState, vm: PeerDeskViewModel, imeVisible: Bool
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        DisplayButton(ui, vm::changeDisplay)
         IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }) {
             Box(
                 Modifier.background(if (imeVisible) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
@@ -348,7 +357,15 @@ private fun SessionControls(ui: UiState, vm: PeerDeskViewModel, imeVisible: Bool
         IconButton(onClick = vm::toggleToolbar) {
             Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.toolbar_hide), tint = Color.White)
         }
-        TextButton(
+        if (compact) {
+            IconButton(onClick = vm::disconnect) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ExitToApp, stringResource(R.string.toolbar_disconnect),
+                    Modifier.background(Color(0xFF4B2736), RoundedCornerShape(10.dp)).padding(7.dp),
+                    tint = Color(0xFFFFC2C6),
+                )
+            }
+        } else TextButton(
             onClick = vm::disconnect,
             shape = RoundedCornerShape(10.dp),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),

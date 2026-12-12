@@ -21,6 +21,30 @@
     <string name="toolbar_keyboard">键盘</string>
     <string name="toolbar_hide">收起工具条</string>
     <string name="toolbar_show">展开工具条</string>
+
+    <!-- 会话显示偏好 -->
+    <string name="display_title">显示偏好</string>
+    <string name="display_close">关闭显示偏好</string>
+    <string name="display_sample">最近画面 · %1$d × %2$d · %3$d fps</string>
+    <string name="display_hint">仅限本次会话。实际画面受被控端设置和网络限制。</string>
+    <string name="display_failed">偏好发送失败，请重试。</string>
+    <string name="display_mode">使用模式</string>
+    <string name="display_everyday">日常</string>
+    <string name="display_design">设计</string>
+    <string name="display_quality">画质</string>
+    <string name="display_auto">自动</string>
+    <string name="display_smooth">流畅</string>
+    <string name="display_hd">高清</string>
+    <string name="display_ultra">超清</string>
+    <string name="display_original">原画</string>
+    <string name="display_picture_hint">设计模式优先保留细节，最高 30 fps。原画仍有损压缩。</string>
+    <string name="display_fps">帧率上限（fps）</string>
+    <string name="display_resolution">传输分辨率上限</string>
+    <string name="display_fit">适应屏幕</string>
+    <string name="display_native">被控端原始</string>
+    <string name="display_height">%1$dp</string>
+    <string name="display_resolution_hint">仅调整传输画面，不改变被控端的屏幕分辨率。</string>
+
     <string name="mouse_left_desc">鼠标左键。按住并拖动可以选中内容；指针就是箭头尖。</string>
     <string name="mouse_right_desc">鼠标右键</string>
     <string name="mouse_handle_desc">鼠标身体。拖动它来移动指针。</string>

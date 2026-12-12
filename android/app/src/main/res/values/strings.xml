@@ -23,6 +23,30 @@
     <string name="toolbar_keyboard">Keyboard</string>
     <string name="toolbar_hide">Hide toolbar</string>
     <string name="toolbar_show">Show toolbar</string>
+
+    <!-- 会话显示偏好 -->
+    <string name="display_title">Display preferences</string>
+    <string name="display_close">Close display preferences</string>
+    <string name="display_sample">Last sample · %1$d × %2$d · %3$d fps</string>
+    <string name="display_hint">For this session only. The host and network may limit what you receive.</string>
+    <string name="display_failed">Couldn’t send your preference. Try again.</string>
+    <string name="display_mode">Mode</string>
+    <string name="display_everyday">Everyday</string>
+    <string name="display_design">Design</string>
+    <string name="display_quality">Picture quality</string>
+    <string name="display_auto">Auto</string>
+    <string name="display_smooth">Smooth</string>
+    <string name="display_hd">HD</string>
+    <string name="display_ultra">Ultra HD</string>
+    <string name="display_original">Original</string>
+    <string name="display_picture_hint">Design prioritizes detail at up to 30 fps. Original still uses lossy compression.</string>
+    <string name="display_fps">Frame rate cap (fps)</string>
+    <string name="display_resolution">Stream resolution cap</string>
+    <string name="display_fit">Fit screen</string>
+    <string name="display_native">Remote native</string>
+    <string name="display_height">%1$dp</string>
+    <string name="display_resolution_hint">Only the video stream changes. The remote display keeps its resolution.</string>
+
     <string name="mouse_left_desc">Left mouse button. Hold it and drag to select; the pointer is the arrow tip.</string>
     <string name="mouse_right_desc">Right mouse button</string>
     <string name="mouse_handle_desc">Mouse body. Drag it to move the pointer.</string>
