@@ -1,6 +1,8 @@
 //! 观看窗口（eframe 接线）：每个连接一个系统窗口。只画画面和工具栏、转发输入，
 //! 逻辑在 `coords`、`input`、`state`、`stats`、`session` 里。
 
+mod connecting;
+
 use std::time::{Duration, Instant};
 
 use peerdesk_core::frame::Picture;
@@ -69,6 +71,9 @@ pub struct Viewer {
     title: String,
     handle: ViewHandle,
     phase: ViewPhase,
+    /// 与后台的 FrameSlot 同步，每个 Connected 递增一次。新句柄从零开始。
+    connection: u64,
+    established: bool,
     texture: Option<TextureHandle>,
     /// NV12 画面用显卡转颜色显示（见 [`super::yuv`]）。
     yuv: super::yuv::YuvView,
@@ -302,6 +307,8 @@ impl Viewer {
             title,
             handle,
             phase: ViewPhase::Connecting,
+            connection: 0,
+            established: false,
             texture: None,
             yuv: super::yuv::YuvView::default(),
             showing_yuv: false,
@@ -393,11 +400,8 @@ impl Viewer {
         self.handle = again(monitor);
         self.handle.set_sound(sound);
         self.phase = ViewPhase::Connecting;
-        self.input = InputState::new();
-        self.texture = None;
-        self.yuv = super::yuv::YuvView::default();
-        self.showing_yuv = false;
-        self.size = [0, 0];
+        self.connection = 0;
+        self.clear_picture();
         self.sizer = super::viewsize::ViewSizer::default();
         self.fps = FpsMeter::default();
         self.frames_seen = 0;
@@ -405,6 +409,18 @@ impl Viewer {
         self.net = NetMeter::default();
         self.mover = Mover::default();
         self.display = DisplayLog::new(Instant::now());
+    }
+
+    /// CPU 纹理和显卡待上传、待回退的画面都属于旧连接。保留窗口尺寸协商。
+    fn clear_picture(&mut self) {
+        // 只释放旧编号的待绘帧。收事件时后台可能已经发布了新连接首帧。
+        drop(self.handle.frames().take_for(self.connection));
+        self.established = false;
+        self.input = InputState::new();
+        self.texture = None;
+        self.yuv = super::yuv::YuvView::default();
+        self.showing_yuv = false;
+        self.size = [0, 0];
     }
 
     fn monitor_menu(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings) -> Option<Monitor> {
@@ -743,6 +759,16 @@ impl Viewer {
             relay_auto: false,
         };
         for event in self.handle.poll() {
+            // 换路径失败仍在原连接，不清画面。换成功会收到新的 Connected。
+            if matches!(
+                event,
+                super::session::ViewEvent::Connected { .. }
+                    | super::session::ViewEvent::Reconnecting { .. }
+                    | super::session::ViewEvent::Notice(_)
+                    | super::session::ViewEvent::Ended(_)
+            ) {
+                self.clear_picture();
+            }
             if let super::session::ViewEvent::Clipboard(note) = &event {
                 if let peerdesk_net::clipsync::ClipNote::Transfer(task) = note {
                     if self.handle.view_only() {
@@ -768,6 +794,7 @@ impl Viewer {
                 self.peer_id.clone_from(peer);
                 outcome.peer_id.clone_from(peer);
                 self.mover.connected(*route);
+                self.connection = self.connection.wrapping_add(1);
             }
             if let super::session::ViewEvent::SwitchFailed { to, why, reason } = &event {
                 self.mover.failed(*to, *reason, why.clone(), Instant::now());
@@ -778,6 +805,7 @@ impl Viewer {
                 }
                 self.peer_os = *os;
                 self.peer_name.clone_from(name);
+                self.established = true;
                 outcome.established = true;
             }
             self.phase = self.phase.apply(&event, s);
@@ -795,7 +823,11 @@ impl Viewer {
 
     fn ui(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
         let mut outcome = self.pump(s);
-        let latest = self.handle.frames().take();
+        let latest = if self.established {
+            self.handle.frames().take_for(self.connection)
+        } else {
+            None
+        };
         let new_frame = latest.is_some();
         // 只有新画面或显卡初始化失败留下的画面需要上传；后者不等下一帧。
         if let Some(picture) = self.yuv.next_picture(latest) {
@@ -873,6 +905,9 @@ impl Viewer {
             .constrain(true)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                if !ready && !self.phase.is_ended() {
+                    return;
+                }
                 // 工具条上的字不能被选中（选字会吃掉拖动）
                 ui.style_mut().interaction.selectable_labels = false;
                 // 紧凑的居中条：最宽 TOOLBAR_MAX_WIDTH，窗口更窄时两边各留一点
@@ -1390,11 +1425,12 @@ impl Viewer {
             });
 
         self.power_ui(ctx, s, &p);
-        self.relay_dialog(ctx, s, &mut outcome);
+        let asking_relay = self.relay_dialog(ctx, s, &mut outcome);
 
+        let mut cancel = false;
         let mut do_retry = false;
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(Color32::BLACK))
+            .frame(Frame::NONE.fill(if ready { Color32::BLACK } else { p.bg }))
             .show(ctx, |ui| {
                 let avail = ui.max_rect();
                 // 告诉被控端显示区域多大（像素），它按这个大小编码；原始大小时不限
@@ -1445,16 +1481,14 @@ impl Viewer {
                                     ui.add_space(space::S8);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&text)
-                                                .size(18.0)
-                                                .color(Color32::LIGHT_GRAY),
+                                            RichText::new(&text).size(18.0).color(p.ink),
                                         )
                                         .wrap(),
                                     );
                                     if let Some(fix) = fix {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(fix).size(14.0).color(Color32::GRAY),
+                                                RichText::new(fix).size(14.0).color(p.muted),
                                             )
                                             .wrap(),
                                         );
@@ -1499,38 +1533,14 @@ impl Viewer {
                                 },
                             );
                         }
-                        ViewPhase::Reconnecting { .. } => {
-                            let _ = painter.text(
-                                avail.center(),
-                                Align2::CENTER_CENTER,
-                                self.phase.headline(s),
-                                FontId::proportional(18.0),
-                                Color32::GRAY,
-                            );
-                        }
-                        ViewPhase::Connecting | ViewPhase::Connected { .. } => {
-                            let _ = painter.text(
-                                avail.center(),
-                                Align2::CENTER_CENTER,
-                                s.waiting_frame,
-                                FontId::proportional(18.0),
-                                Color32::GRAY,
-                            );
+                        ViewPhase::Reconnecting { .. }
+                        | ViewPhase::Connecting
+                        | ViewPhase::Connected { .. } => {
+                            if !asking_relay {
+                                cancel = connecting::show(ui, self, s, &p);
+                            }
                         }
                     }
-                }
-
-                // 重连中：盖一层提示，画面停在最后一帧。
-                if matches!(self.phase, ViewPhase::Reconnecting { .. })
-                    && (self.showing_yuv || self.texture.is_some())
-                {
-                    let _ = painter.text(
-                        avail.center(),
-                        Align2::CENTER_CENTER,
-                        self.phase.headline(s),
-                        FontId::proportional(20.0),
-                        Color32::from_rgb(230, 160, 40),
-                    );
                 }
                 if retry {
                     do_retry = true;
@@ -1541,6 +1551,7 @@ impl Viewer {
             ctx.request_repaint();
         } else if do_retry {
             self.retry();
+            ctx.request_repaint();
         }
 
         // 服务器通知（免费额度用完）：弹框，附升级会员的入口。
@@ -1621,7 +1632,7 @@ impl Viewer {
             && control
             && ctx.input(|i| i.events.iter().any(super::input::is_paste));
         self.forward_input(ctx, picture, control);
-        if ctx.input(|i| i.viewport().close_requested()) {
+        if cancel || ctx.input(|i| i.viewport().close_requested()) {
             if super::paste::ask_on_close(self.busy_transfers) {
                 // 这台设备上还有文件在传：先问继续在后台传，还是结束
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1718,13 +1729,19 @@ impl Viewer {
 
     /// 打不通时的弹框（设置是“每次询问”时）：原因、改用中继会怎样、额度，勾选“以后自动用中继”；
     /// “使用中继连接”（主）/“取消”，Esc 等于取消，60 秒没人点按取消处理（倒计时写在弹框里）。
-    fn relay_dialog(&mut self, ctx: &egui::Context, s: &'static Strings, outcome: &mut Outcome) {
+    /// 返回本帧是否画了弹框，以免在它下面重复展示取消按钮。
+    fn relay_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        s: &'static Strings,
+        outcome: &mut Outcome,
+    ) -> bool {
         let asked = match self.demo.and_then(RelayDemo::asked) {
             Some(asked) => Some(asked),
             None => self.handle.relay_question(),
         };
         let Some(asked) = asked else {
-            return;
+            return false;
         };
         let p = Palette::of(ctx);
         let d = relay::dialog(&asked, &self.device_name(), self.server_kind(), s);
@@ -1770,7 +1787,7 @@ impl Viewer {
         // 倒计时每秒变一次
         ctx.request_repaint_after(Duration::from_millis(500));
         let Some(answer) = answer else {
-            return;
+            return true;
         };
         if self.demo.is_some() {
             self.demo = None;
@@ -1778,6 +1795,7 @@ impl Viewer {
             let _ = self.handle.answer_relay(answer);
         }
         outcome.relay_auto |= answer == RelayAnswer::Use && self.relay_remember;
+        true
     }
 
     fn forward_input(&mut self, ctx: &egui::Context, picture: Option<Rect>, control: bool) {
