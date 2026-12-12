@@ -801,6 +801,9 @@ impl MediaSender {
         let size = u64::try_from(out.body.len().saturating_add(HEADER_LEN)).unwrap_or(u64::MAX);
         // （探测包不算：它不是应用要发的量，算进去的话一组探测就把“应用受限”顶掉、接着的一轮被中止）
         if !matches!(out.kind, PacketKind::Probe(_)) {
+            if let Start::Sending(flight) = &mut self.startup {
+                flight.on_sent(size);
+            }
             self.alr.on_sent(now, size);
         }
         if let PacketKind::Probe(id) = out.kind {
@@ -1221,7 +1224,7 @@ impl MediaSender {
     pub fn pacing_bps(&self, legacy_pacing: bool) -> u64 {
         if let Start::Sending(flight) = &self.startup {
             if self.last_frame == 1 && self.key_pending() {
-                return flight.pace;
+                return flight.send_rate();
             }
         }
         self.rate

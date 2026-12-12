@@ -56,18 +56,25 @@ impl Start {
 #[derive(Debug)]
 pub(super) struct FirstFlight {
     pub pace: u64,
+    boost: Option<InitialBoost>,
     ceiling: u64,
     policy: FlightPolicy,
     constrained: bool,
     window_loss: bool,
     loss_without_stretch: bool,
     saw_stretch: bool,
-    handshake_rtt_us: u64,
     since: Time,
     remaining: u64,
     deadline: Time,
     newest_ack: Option<Time>,
     samples: Vec<(Time, Time, u32)>,
+}
+
+// 提速没有交付证据时只用一个 RTT 的发送量。首轮节奏最多为两个初始窗口 / RTT。
+#[derive(Debug)]
+struct InitialBoost {
+    bytes_left: u64,
+    normal_bps: u64,
 }
 
 impl FirstFlight {
@@ -76,13 +83,13 @@ impl FirstFlight {
         let ceiling = wire.saturating_mul(40).min(limit).max(1);
         Self {
             pace: (start.saturating_mul(5) / 4).min(ceiling).max(1),
+            boost: None,
             ceiling,
             policy,
             constrained: false,
             window_loss: false,
             loss_without_stretch: false,
             saw_stretch: false,
-            handshake_rtt_us: 0,
             since: Time::ZERO,
             remaining: wire,
             deadline: Time::ZERO,
@@ -102,16 +109,34 @@ impl FirstFlight {
         if self.policy != FlightPolicy::Windowed || rtt_us == 0 {
             return self;
         }
-        self.handshake_rtt_us = rtt_us;
         let mtu = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
         let window = (10 * mtu).min((2 * mtu).max(14_720));
         let per_rtt = window.saturating_mul(8_000_000) / rtt_us;
         if self.pace < per_rtt {
             let bound = start_bps.saturating_mul(super::START_PROBE_FIRST_SCALE);
             let probe = per_rtt.saturating_mul(2).min(bound).min(self.ceiling);
-            self.pace = self.pace.max(probe);
+            if probe > self.pace {
+                self.boost = Some(InitialBoost {
+                    bytes_left: window * 2,
+                    normal_bps: self.pace,
+                });
+                self.pace = probe;
+            }
         }
         self
+    }
+
+    pub fn on_sent(&mut self, bytes: u64) {
+        if let Some(boost) = &mut self.boost {
+            boost.bytes_left = boost.bytes_left.saturating_sub(bytes);
+        }
+    }
+
+    pub fn send_rate(&self) -> u64 {
+        match &self.boost {
+            Some(boost) if boost.bytes_left == 0 => self.pace.min(boost.normal_bps),
+            _ => self.pace,
+        }
     }
 
     // 按同一发送时钟计时。已确认字节之外的部分一律算尚待发送，包含排队、在途和可能丢失的原片。
@@ -177,8 +202,12 @@ impl FirstFlight {
         }
         let Some((sent, received, bps)) = self.window() else {
             self.guard_initial_burst();
+            if self.samples.len() >= 3 && self.span(|s| s.1).is_some() {
+                self.boost = None;
+            }
             return;
         };
+        self.boost = None;
         // 单程时钟不对齐，只比较跨度。确认瓶颈后，只有下一轮实际发送的包可证明恢复。
         let stretched = received > sent.saturating_mul(11) / 10;
         let steady_loss = self.window_loss && !stretched;
@@ -231,16 +260,8 @@ impl FirstFlight {
         } else {
             proven.saturating_mul(3)
         };
-        // 已看到瓶颈排队时，给整轮反馈前的新增流量一个上界。
-        // 若路径仍只能承载刚量到的速率，多出来的队列不超过已有排队目标。
-        let ceiling = if self.saw_stretch && self.handshake_rtt_us != 0 {
-            let extra = proven.saturating_mul(super::QUEUE_TARGET_US) / self.handshake_rtt_us;
-            self.ceiling.min(proven.saturating_add(extra))
-        } else {
-            self.ceiling
-        };
         self.constrained = false;
-        self.pace = self.pace.max(target.min(ceiling));
+        self.pace = self.pace.max(target).min(self.ceiling);
     }
 
     // 同一拍发送的若干包不具备发送跨度，不能据此升速。但如果接收跨度
@@ -309,6 +330,34 @@ mod tests {
     }
 
     #[test]
+    fn first_burst_requires_arrivals_to_continue_above_the_base_rate() {
+        let mut f = FirstFlight::new(200_000, 700_000, 30_000_000, FlightPolicy::Windowed)
+            .initial_window(50_000, 1_000_000);
+        let initial = f.send_rate();
+        f.on_sent(23_999);
+        assert_eq!(f.send_rate(), initial);
+        f.on_sent(1);
+        assert_eq!(f.send_rate(), 875_000);
+        f.report(Time(60_000), &report(0)[..2]);
+        assert_eq!(f.send_rate(), 875_000);
+        f.report(Time(70_000), &report(2_500)[2..3]);
+        assert_eq!(f.send_rate(), initial);
+    }
+
+    #[test]
+    fn first_burst_delivered_slowly_never_resumes_the_boost_rate() {
+        let mut f = FirstFlight::new(200_000, 700_000, 30_000_000, FlightPolicy::Windowed)
+            .initial_window(50_000, 1_000_000);
+        f.on_sent(u64::MAX);
+        f.report(Time(250_000), &report(52_000)[..3]);
+        assert!((170_000..=186_000).contains(&f.send_rate()));
+        let mut long = FirstFlight::new(200_000, 700_000, 30_000_000, FlightPolicy::Windowed)
+            .initial_window(180_000, 1_000_000);
+        long.on_sent(u64::MAX);
+        assert_eq!(long.send_rate(), 875_000);
+    }
+
+    #[test]
     fn the_first_burst_can_slow_down_before_a_full_rate_sample() {
         // 186 kbps 每个 MTU 约需 52 ms，原窗口等到 6 包且发送跨度够长时，首图已被挤掉大半。
         let mut flight = FirstFlight::new(188_000, 700_000, 30_000_000, FlightPolicy::Windowed)
@@ -341,23 +390,6 @@ mod tests {
         sample.truncate(3);
         fast.report(Time(160_000), &sample);
         assert_eq!(fast.pace, initial);
-    }
-
-    #[test]
-    fn a_queue_limited_link_gets_one_queue_budget_of_extra_traffic() {
-        let mut flight = FirstFlight::new(270_000, 700_000, 30_000_000, FlightPolicy::Windowed)
-            .initial_window(180_000, 1_000_000);
-        flight.report(Time(600_000), &report(40_000));
-        assert!(flight.saw_stretch);
-        let base = flight.pace;
-        flight.grow(base);
-        let extra = flight.pace - base;
-        assert!(extra > 0);
-        assert!(extra * 180_000 <= base * super::super::QUEUE_TARGET_US);
-        // 上一次限速已经解除，但在尚未证实更宽的链路上仍要限制下一轮探测量。
-        let base = flight.pace;
-        flight.grow(base);
-        assert!((flight.pace - base) * 180_000 <= base * super::super::QUEUE_TARGET_US);
     }
 
     #[test]
