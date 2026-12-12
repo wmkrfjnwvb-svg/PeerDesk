@@ -457,8 +457,6 @@ pub struct Strings {
     pub nat_easy: &'static str,
     /// 本机网络难直连。
     pub nat_hard: &'static str,
-    /// 文件管理页：还没有连接。
-    pub files_need_session: &'static str,
     /// 按钮：打开文件管理。
     pub open_files: &'static str,
     /// 复制密码。
@@ -1017,6 +1015,11 @@ pub struct Strings {
     /// 任务失败。
     pub xfer_failed_why: &'static str,
     /// 列表为空。
+    pub xfer_none: &'static str,
+    pub xfer_ready: &'static str,
+    pub xfer_pick_hint: &'static str,
+    pub xfer_pick: &'static str,
+    pub xfer_connect_hint: &'static str,
     pub xfer_empty: &'static str,
     /// 传输列表的小标题：没传完的、已经结束的。
     pub xfer_section_active: &'static str,
@@ -1528,7 +1531,6 @@ pub const ZH: Strings = Strings {
     err_book_save: "设备列表没存上：",
     nat_easy: "本机网络支持直连",
     nat_hard: "本机网络较难直连，可能走中继",
-    files_need_session: "还没有可用的连接。在“设备”里点一台电脑的“文件”，就会连上并打开它的文件管理（不弹远程画面）。",
     open_files: "打开文件管理",
     copy_password: "复制密码",
     network_check: "网络体检（NAT、路由器、服务器、IPv6、端口映射）",
@@ -1816,6 +1818,11 @@ pub const ZH: Strings = Strings {
     xfer_retry: "重试",
     xfer_cancelled: "已取消",
     xfer_failed_why: "失败：{why}",
+    xfer_none: "暂无传输任务",
+    xfer_ready: "在文件管理中拖放文件，或在远程桌面上直接粘贴。",
+    xfer_pick_hint: "在设备列表中选择“文件”，即可上传和下载，无需打开远程桌面。",
+    xfer_pick: "选择设备",
+    xfer_connect_hint: "输入对方的设备码和密码，再选择文件夹按钮。",
     xfer_empty: "没有传输任务。把文件拖进文件管理窗口，或在远程画面里粘贴文件。",
     xfer_section_active: "进行中",
     xfer_section_finished: "已结束",
@@ -2164,7 +2171,6 @@ pub const EN: Strings = Strings {
     err_book_save: "The device list could not be saved: ",
     nat_easy: "This network supports direct connections",
     nat_hard: "Direct connections are hard on this network; relay may be used",
-    files_need_session: "No connection yet. Under Devices, click Files on a computer to connect and open its file manager (no remote-view window).",
     open_files: "Open file manager",
     copy_password: "Copy password",
     network_check: "Network check (NAT, router, server, IPv6, port mapping)",
@@ -2452,6 +2458,11 @@ pub const EN: Strings = Strings {
     xfer_retry: "Retry",
     xfer_cancelled: "Cancelled",
     xfer_failed_why: "Failed: {why}",
+    xfer_none: "No transfers yet",
+    xfer_ready: "Drag files into the file manager or paste them on the remote desktop.",
+    xfer_pick_hint: "Choose Files beside a device to transfer files without opening its desktop.",
+    xfer_pick: "Choose a device",
+    xfer_connect_hint: "Enter the device code and password, then choose the folder button.",
     xfer_empty: "No transfers. Drag files into the file manager, or paste files in the remote view.",
     xfer_section_active: "In progress",
     xfer_section_finished: "Finished",

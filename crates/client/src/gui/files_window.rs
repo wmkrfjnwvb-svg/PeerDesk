@@ -1252,6 +1252,10 @@ impl FilesWindow {
 
     // ───────────────────────── 窗口 ─────────────────────────
 
+    pub(super) fn has_transfers(&self) -> bool {
+        !self.queue.tasks().is_empty()
+    }
+
     /// 还没结束的传输任务数（侧栏“传输”上的数字）。
     #[must_use]
     pub fn active_transfers(&self) -> usize {

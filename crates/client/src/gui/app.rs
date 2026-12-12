@@ -23,7 +23,7 @@ use super::form::{parse_pin, parse_port, ConnectForm, Target, DEFAULT_PORT};
 use super::history::{self, Undo};
 use super::home::{
     book_error, connect_line, host_badge, server_badge, unix_now, Editing, HostBadge, KnownDevice,
-    LineAction, Tab,
+    LineAction, Tab, TransferStart,
 };
 use super::i18n::{effective_lang, save_lang_choice, saved_lang, strings, LangChoice, Strings};
 use super::launch::{Intent, Known, Plan, Quiet, Tool};
@@ -558,16 +558,13 @@ impl App {
                             self.focus_addr = true;
                         }
                     }
-                    Page::Transfers => {
-                        let can = self.can_open_files();
-                        if secondary_button(ui, p, s.open_files, ControlSize::Small, can)
-                            .on_disabled_hover_text(s.files_need_session)
-                            .clicked()
+                    Page::Transfers if self.files.has_transfers() && self.can_open_files() => {
+                        if secondary_button(ui, p, s.open_files, ControlSize::Small, true).clicked()
                         {
                             self.open_file_manager();
                         }
                     }
-                    Page::Home | Page::Settings | Page::Permissions => {}
+                    Page::Home | Page::Transfers | Page::Settings | Page::Permissions => {}
                 }
                 super::chrome::drag_space(ui);
             });
@@ -1472,7 +1469,40 @@ impl App {
     /// 传输页：所有传输任务的列表（和粘贴文件的进度窗口、文件管理里是同一份数据），右上角开文件管理。
     fn transfers_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.set_max_width(ui.available_width().min(PAGE_MAX_WIDTH));
-        self.files.transfers_list(ui, p);
+        if self.files.has_transfers() {
+            self.files.transfers_list(ui, p);
+            return;
+        }
+        let s = self.s;
+        let start = TransferStart::choose(self.can_open_files(), !self.book.devices().is_empty());
+        let (hint, action) = match start {
+            TransferStart::Files => (s.xfer_ready, s.open_files),
+            TransferStart::Devices => (s.xfer_pick_hint, s.xfer_pick),
+            TransferStart::Connect => (s.xfer_connect_hint, s.connect),
+        };
+        ui.add_space(((ui.available_height() - 260.) * 0.42).max(0.));
+        ui.vertical_centered(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(152., 132.), egui::Sense::hover());
+            super::home_art::folder(ui.painter(), rect.min, p);
+            ui.add_space(space::S8);
+            ui.label(text(s.xfer_none, font::HEADING, Weight::Semibold));
+            let _ = muted(ui, p, hint);
+            ui.add_space(space::S12);
+            if theme::primary_button_width(ui, p, action, ControlSize::Large, true, 162.).clicked()
+            {
+                match start {
+                    TransferStart::Files => self.open_file_manager(),
+                    TransferStart::Devices => {
+                        self.page = Page::Devices;
+                        self.tab = Tab::Recent;
+                    }
+                    TransferStart::Connect => {
+                        self.page = Page::Home;
+                        self.focus_addr = true;
+                    }
+                }
+            }
+        });
     }
 
     fn new(ctx: &egui::Context, s: &'static Strings, lock: Option<std::fs::File>) -> Self {

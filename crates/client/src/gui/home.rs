@@ -11,6 +11,26 @@ use super::i18n::Strings;
 use super::state::{HostPhase, ViewPhase};
 use super::theme::Signal;
 
+/// 空队列提供可执行的下一步，连接已存在时可直接打开文件管理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TransferStart {
+    Files,
+    Devices,
+    Connect,
+}
+
+impl TransferStart {
+    pub(super) const fn choose(connected: bool, known: bool) -> Self {
+        if connected {
+            Self::Files
+        } else if known {
+            Self::Devices
+        } else {
+            Self::Connect
+        }
+    }
+}
+
 /// 首页只滚动列表本身，初始位置始终留出完整的设备行。
 pub(super) fn whole_rows(available: f32, row: f32, minimum: f32) -> f32 {
     ((available / row).floor() * row).max(minimum)
@@ -664,5 +684,19 @@ mod tests {
         assert!((card_min_height(100.0) - CARD_MIN).abs() < f32::EPSILON);
         // 更高的窗口：卡片跟着变高，份额不变
         assert!(card_min_height(800.0) > card_min_height(616.0));
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn empty_transfer_list_always_leads_to_a_working_action() {
+        assert_eq!(TransferStart::choose(false, false), TransferStart::Connect);
+        assert_eq!(TransferStart::choose(false, true), TransferStart::Devices);
+        for known in [true, false] {
+            assert_eq!(TransferStart::choose(true, known), TransferStart::Files);
+        }
     }
 }

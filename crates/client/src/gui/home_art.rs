@@ -48,3 +48,28 @@ pub(super) fn devices(painter: &Painter, top_right: Pos2, p: &Palette) {
     painter.circle_filled(at(99., 73.), 6., blue);
     painter.circle_filled(at(99., 73.), 2.5, glass);
 }
+
+/// 传输页的小插图。两张纸放进同一只文件夹，箭头与标题栏图标同向。
+pub(super) fn folder(painter: &Painter, origin: Pos2, p: &Palette) {
+    let at = |x, y| origin + vec2(x, y);
+    let rect = |x, y, w, h| Rect::from_min_size(at(x, y), vec2(w, h));
+    let blue = p.accent.solid;
+    let tint = |weight| lerp(p.surface, blue, weight);
+    painter.circle_filled(at(76., 65.), 63., tint(0.055));
+    painter.rect_filled(rect(26., 36., 44., 28.), 7., tint(0.82));
+    painter.rect_filled(rect(26., 43., 100., 64.), 8., tint(0.82));
+    painter.rect_filled(rect(38., 32., 76., 57.), 5., tint(0.28));
+    painter.rect_filled(rect(34., 39., 84., 46.), 4., tint(0.10));
+    painter.rect_filled(rect(34., 47., 84., 46.), 4., p.surface);
+    painter.rect_filled(rect(22., 57., 108., 51.), 8., blue);
+    painter.rect_filled(rect(22., 57., 108., 25.), 8., tint(0.93));
+    for sign in [-1.0_f32, 1.] {
+        let white = Stroke::new(3.2_f32, p.on_accent);
+        let point = |x, y| at(76. + sign * x, 82. + sign * y);
+        painter.line_segment([point(-17., 7.), point(17., 7.)], white);
+        painter.add(Shape::line(
+            vec![point(10., 0.), point(17., 7.), point(10., 14.)],
+            white,
+        ));
+    }
+}
