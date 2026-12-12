@@ -1366,6 +1366,11 @@ mod tests {
         std::fs::create_dir_all(files.join("docs")).unwrap();
         std::fs::write(files.join("docs/a.txt"), b"alpha").unwrap();
         std::fs::write(files.join("docs/b.bin"), vec![7u8; 200_000]).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(files.join("outside"), b"unselected").unwrap();
+            std::os::unix::fs::symlink("../outside", files.join("docs/link")).unwrap();
+        }
 
         let host_out = Shared::default();
         let mut writer = host_out.clone();
@@ -1414,12 +1419,28 @@ mod tests {
         assert_eq!(bmp.len(), 54 + 1280 * 720 * 3);
         assert!(text.contains("docs/a.txt Some(Done)"));
         assert!(text.contains("docs/b.bin Some(Done)"));
+        #[cfg(unix)]
+        assert!(
+            text.lines().any(|line| line.starts_with("跳过：")
+                && line.contains("docs/link")
+                && line.contains("符号链接")),
+            "{text}"
+        );
         assert!(!text.contains("警告"));
 
         assert_eq!(host_thread.join().unwrap(), EXIT_OK);
         let host_text = host_out.text();
         assert!(host_text.contains("已连接"), "{host_text}");
         assert!(host_text.contains("收到 2 个文件"), "{host_text}");
+        #[cfg(unix)]
+        assert_eq!(
+            host_dir
+                .join("received/docs/link")
+                .symlink_metadata()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
         // --type-line 的 4 个事件（移动、文字、回车按下、抬起）都到了被控端
         assert!(host_text.contains("注入 4 个输入事件"), "{host_text}");
         assert_eq!(
@@ -2139,6 +2160,39 @@ mod tests {
         for dir in [server_dir, host_dir, ctrl_dir] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn re_registration_stops_when_the_server_pin_changes() {
+        let bind = || {
+            Node::bind(
+                ([127, 0, 0, 1], 0).into(),
+                &Identity::generate().unwrap(),
+                &Policy::recommended(),
+            )
+            .unwrap()
+        };
+        let host = Arc::new(bind());
+        let replacement = bind();
+        let server = Server {
+            addr: replacement.local_addr().unwrap(),
+            pin: Some(Identity::generate().unwrap().fingerprint()),
+        };
+        // 必须确实尝试过重新登记。证书不符时，不能打开登记流，也不能无限重试。
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let ((), incoming) = tokio::join!(
+                stay_registered(Arc::clone(&host), server, None, Vec::new()),
+                replacement.accept()
+            );
+            // 按关闭通知的先后，服务端也可能在握手时就看见对方放弃。
+            if let Ok(link) = incoming.unwrap() {
+                assert!(link.accept_stream().await.is_err());
+            }
+        })
+        .await
+        .unwrap();
+        host.close();
+        replacement.close();
     }
 
     /// 服务器重启后，被控端自己重新登记；之后控制端照常找到它，并且直连。
