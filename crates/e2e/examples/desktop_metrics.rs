@@ -79,7 +79,8 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             (24, true)
         }
         "cabac25" => (25, true),
-        "verified-ramp" | "verified-layer" => (30, true),
+        "arrival-ramp" | "verified-ramp" | "verified-layer" => (30, true),
+        "arrival28" => (28, true),
         "carry25" => (25, true),
         "carry27" => (27, true),
         "carry28" => (28, true),
@@ -93,6 +94,7 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
     Ok(Startup {
         qp,
         early_feedback: Some(match name {
+            "arrival-ramp" | "arrival28" => FlightPolicy::ArrivalClock,
             "retry24" => FlightPolicy::Reprobe,
             "guard24" => FlightPolicy::Deadline,
             "wire24" => FlightPolicy::Wire,
@@ -106,7 +108,8 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
         main_cabac,
         layer: match name {
             "verified-layer" => LayerMode::Checked,
-            "verified-ramp" => LayerMode::CheckedRamp,
+            "arrival-ramp" | "verified-ramp" => LayerMode::CheckedRamp,
+            "arrival28" => LayerMode::Continuous,
             _ if name.starts_with("carry") => LayerMode::Continuous,
             _ if name.starts_with("palette") => LayerMode::First,
             _ => LayerMode::Off,

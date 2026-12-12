@@ -22,9 +22,15 @@ pub enum FlightPolicy {
     Stalled,
     /// 起步阶段额外按握手 RTT 限定首批探测。
     Windowed,
+    /// 独立对照。首次真实回报前按首轮小包串估算节奏，收到包间隔后重定速率。
+    ArrivalClock,
 }
 
 impl FlightPolicy {
+    fn owns_probe(self) -> bool {
+        matches!(self, Self::Windowed | Self::ArrivalClock)
+    }
+
     fn observes_deadline(self) -> bool {
         matches!(
             self,
@@ -34,6 +40,7 @@ impl FlightPolicy {
                 | Self::ColdLoss
                 | Self::Stalled
                 | Self::Windowed
+                | Self::ArrivalClock
         )
     }
 }
@@ -49,7 +56,7 @@ pub(super) enum Start {
 impl Start {
     /// 逐包交付已经承担了首图探测，不可再启动独立的填充包探测。
     pub(super) fn owns_probe(&self) -> bool {
-        matches!(self, Self::Sending(flight) if flight.policy == FlightPolicy::Windowed)
+        matches!(self, Self::Sending(flight) if flight.policy.owns_probe())
     }
 }
 
@@ -59,6 +66,7 @@ pub(super) struct FirstFlight {
     ceiling: u64,
     session_limit: u64,
     policy: FlightPolicy,
+    initial_train: bool,
     constrained: bool,
     window_loss: bool,
     loss_without_stretch: bool,
@@ -79,6 +87,7 @@ impl FirstFlight {
             ceiling,
             session_limit: limit.max(1),
             policy,
+            initial_train: false,
             constrained: false,
             window_loss: false,
             loss_without_stretch: false,
@@ -99,7 +108,7 @@ impl FirstFlight {
     // 按 RFC 9002 §7.2 的初始窗口和 §7.7 的节奏计算。这里只取其数量级作首图原片探测上限，
     // 不增加传输层的拥塞窗口。原速率已能在一次往返送完初始窗口时，保留它直接观察交付。
     pub fn initial_window(mut self, rtt_us: u64, start_bps: u64) -> Self {
-        if self.policy != FlightPolicy::Windowed || rtt_us == 0 {
+        if !self.policy.owns_probe() || rtt_us == 0 {
             return self;
         }
         let mtu = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
@@ -117,6 +126,16 @@ impl FirstFlight {
             let bound = start_bps.saturating_mul(super::START_PROBE_FIRST_SCALE);
             let probe = per_rtt.saturating_mul(2).min(bound).min(self.ceiling);
             self.pace = self.pace.max(probe);
+        }
+        // 令牌桶开场已经发出一小串，接下来一个 RTT 只补回这批的额度。
+        // 仍按正速率发送，首批回报全部丢失也能继续。局域网短往返保留原行为。
+        if self.policy == FlightPolicy::ArrivalClock && rtt_us > crate::pacer::BURST_US {
+            let refill = mtu
+                .saturating_mul(crate::pacer::MIN_BURST_PACKETS)
+                .saturating_mul(8_000_000)
+                / rtt_us;
+            self.pace = self.pace.min(refill.max(1));
+            self.initial_train = true;
         }
         self
     }
@@ -159,6 +178,7 @@ impl FirstFlight {
                     | FlightPolicy::ColdLoss
                     | FlightPolicy::Stalled
                     | FlightPolicy::Windowed
+                    | FlightPolicy::ArrivalClock
             ) && result.sent.kind == PacketKind::Retransmit;
             if !original && !repair {
                 continue;
@@ -182,10 +202,21 @@ impl FirstFlight {
             self.samples
                 .push((result.sent.send_time, arrived, result.sent.size));
         }
+        if self.initial_train {
+            if let Some(rate) = self.train_rate() {
+                self.pace = rate.min(self.ceiling).max(1);
+                self.initial_train = false;
+                self.since = now;
+                self.window_loss = false;
+                self.samples.clear();
+                return;
+            }
+        }
         let Some((sent, received, bps)) = self.window() else {
             return;
         };
         // 单程时钟不对齐，只比较跨度。确认瓶颈后，只有下一轮实际发送的包可证明恢复。
+        self.initial_train = false;
         let stretched = received > sent.saturating_mul(11) / 10;
         let steady_loss = self.window_loss && !stretched;
         let persistent_loss = self.loss_without_stretch && steady_loss;
@@ -193,8 +224,10 @@ impl FirstFlight {
         self.saw_stretch |= stretched;
         let can_probe = self.policy == FlightPolicy::Paced
             || (self.policy == FlightPolicy::ColdLoss && !self.saw_stretch)
-            || (matches!(self.policy, FlightPolicy::Stalled | FlightPolicy::Windowed)
-                && !self.saw_stretch
+            || (matches!(
+                self.policy,
+                FlightPolicy::Stalled | FlightPolicy::Windowed | FlightPolicy::ArrivalClock
+            ) && !self.saw_stretch
                 && !self.fits(now));
         if stretched {
             self.pace = self.pace.min(bps.saturating_mul(95) / 100).max(1);
@@ -239,6 +272,23 @@ impl FirstFlight {
         };
         self.constrained = false;
         self.pace = self.pace.max(target).min(self.ceiling);
+    }
+
+    // 首批至少三份数据报同时交给网络。只量同一接收时钟的间隔，不把跨端
+    // 时差当作传输时间。首包之前的序列化未被观测，故不得计入字节。
+    fn train_rate(&self) -> Option<u64> {
+        let sent = self.samples.iter().map(|s| s.0).min()?;
+        let batch = self.samples.iter().filter(|s| s.0 == sent);
+        if batch.clone().count() < 3 {
+            return None;
+        }
+        let begin = batch.clone().map(|s| s.1).min()?;
+        let span = batch.clone().map(|s| s.1).max()?.since(begin);
+        let bytes = batch
+            .filter(|s| s.1 > begin)
+            .map(|s| u64::from(s.2))
+            .sum::<u64>();
+        bytes.saturating_mul(8_000_000).checked_div(span)
     }
 
     fn window(&self) -> Option<(u64, u64, u64)> {
@@ -609,6 +659,54 @@ mod tests {
         assert_eq!(
             pace(large, 30_000_000, 50_000, FlightPolicy::Stalled),
             875_000
+        );
+    }
+
+    #[test]
+    fn arrival_clock_waits_for_serialization_evidence_then_refills_at_receiver_rate() {
+        let init = |limit| {
+            FirstFlight::new(63000, 700000, limit, FlightPolicy::ArrivalClock)
+                .initial_window(180000, 1000000)
+        };
+        let mut s = init(30000000);
+        assert_eq!(s.pace, 213333);
+        let mut batch = report(48000);
+        for packet in &mut batch {
+            packet.sent.send_time = Time(160);
+        }
+        s.report(Time(200000), &batch[..2]);
+        assert_eq!(s.pace, 213333);
+        s.report(Time(300000), &batch[2..3]);
+        assert_eq!(s.pace, 200000);
+        assert!(!s.initial_train);
+        assert_eq!(s.remaining, 63000 - 3 * 1200);
+        s.report(Time(400000), &batch[3..]);
+        assert_eq!(s.pace, 200000);
+        let mut cap = init(130000);
+        cap.report(Time(300000), &batch);
+        assert_eq!(cap.pace, 130000);
+    }
+
+    #[test]
+    fn missing_or_coalesced_reports_cannot_create_capacity_or_block_fallback() {
+        let mut s = FirstFlight::new(63000, 700000, 30000000, FlightPolicy::ArrivalClock)
+            .initial_window(180000, 1000000);
+        let mut same = report(0);
+        for packet in &mut same {
+            packet.sent.send_time = Time::ZERO;
+        }
+        s.report(Time(300000), &same);
+        assert_eq!(s.pace, 213333);
+        assert!(s.initial_train);
+        let later = report(20000);
+        s.report(Time(500000), &later);
+        assert!(!s.initial_train);
+        assert!(s.pace > 0);
+        assert!(
+            FirstFlight::new(63000, 700000, 30000000, FlightPolicy::ArrivalClock)
+                .initial_window(u64::MAX, 1000000)
+                .pace
+                > 0
         );
     }
 }
