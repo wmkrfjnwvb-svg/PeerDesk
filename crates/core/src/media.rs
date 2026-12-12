@@ -1340,14 +1340,17 @@ impl MediaSender {
         }
         let full = self.in_flight_full(now);
         if full || pacer_busy {
-            self.net_event(
-                now,
-                if self.key_pending() {
-                    NetCause::KeyPending
-                } else {
-                    NetCause::FrameBlocked
-                },
-            );
+            let cause = if self.key_pending() {
+                // 已到开编时间且有画面，却还在等第一帧的确认。此时只有一个开编时刻，
+                // 不能用跨越传输等待的间隔估算起步 CPU 占用。后续关键帧保留已有观察。
+                if self.stats.frames == 1 {
+                    self.governor.restart_cpu_sampling();
+                }
+                NetCause::KeyPending
+            } else {
+                NetCause::FrameBlocked
+            };
+            self.net_event(now, cause);
         }
         !full && !pacer_busy
     }
@@ -2772,6 +2775,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    mod cpu_feedback;
     mod idle_restore;
     mod stage_feedback;
 

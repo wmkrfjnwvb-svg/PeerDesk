@@ -176,6 +176,11 @@ impl FpsGovernor {
         self.fps()
     }
 
+    /// 重新取 CPU 占用采样的起点，不动实际帧率、编码节拍或画质预算。
+    pub(crate) const fn restart_cpu_sampling(&mut self) {
+        self.cpu = CpuOveruse::new();
+    }
+
     /// CPU 信号：5 秒检查一次（见 [`crate::cpu`]）。
     fn on_cpu(&mut self, now: Time, start: Time, encode_us: u64, hardware: bool) {
         self.cpu.on_frame(start, encode_us, hardware);
