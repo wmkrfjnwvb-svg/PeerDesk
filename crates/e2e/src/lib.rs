@@ -266,6 +266,13 @@ impl CodecKind {
         )
     }
 
+    // 工作区里产品也能开启媒体依赖的同名特性，仿真仍以本包开关为准。
+    fn clear_start(self, startup: Option<Startup>) -> peerdesk_media::verified_idr::ClearStart {
+        peerdesk_media::verified_idr::ClearStart::negotiated(
+            cfg!(feature = "clear-start") && self == Self::H264 && startup.is_none(),
+        )
+    }
+
     /// 造一对编码器和解码器。`tag` 是源画面的内容版本，只有 L0.5 用（假后端每交一帧读一次）。
     fn make(
         self,
@@ -322,8 +329,7 @@ impl CodecKind {
                     .with_policy(policy)
                     .with_startup_qp(startup.map(|a| a.qp))
                     .with_hardware(software_only);
-                let clear = peerdesk_media::verified_idr::ClearStart::negotiated(startup.is_none());
-                encoder = clear.encoder(encoder);
+                encoder = self.clear_start(startup).encoder(encoder);
                 if startup.is_some_and(|a| a.main_cabac) {
                     let backend = peerdesk_media::soft::OpenH264Backend::experimental_main_cabac();
                     encoder = encoder.with_soft_backend(Box::new(backend));
@@ -2191,6 +2197,32 @@ const fn route_changed(_tx: &mut MediaSender, _rx: &mut MediaReceiver, _at: Time
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn only_real_h264_with_the_simulator_feature_changes_startup() {
+        let startup = Some(Startup {
+            qp: 24,
+            early_feedback: None,
+            main_cabac: false,
+        });
+        let size = |codec: CodecKind, experiment| {
+            let mut tx =
+                MediaSender::detached(SenderConfig::default(), peerdesk_core::video::Codec::H264);
+            tx.set_reports(true);
+            codec.clear_start(experiment).prepare(&mut tx);
+            tx.encode_size((640, 360))
+        };
+        for other in [CodecKind::H264L05, CodecKind::H264L0, CodecKind::Tile] {
+            assert_eq!(size(other, None), (320, 180));
+        }
+        assert_eq!(size(CodecKind::H264, startup), (320, 180));
+        let expected = if cfg!(feature = "clear-start") {
+            (640, 360)
+        } else {
+            (320, 180)
+        };
+        assert_eq!(size(CodecKind::H264, None), expected);
+    }
 
     /// 一个很小的结果，给报告的测试用。
     pub(crate) fn tiny() -> Outcome {

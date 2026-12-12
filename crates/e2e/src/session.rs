@@ -453,17 +453,14 @@ impl<'a> Pair<'a> {
         tx.set_fec(s.fec);
         // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
         tx.set_reports(true);
+        let clear = s.codec.clear_start(spec.startup);
         if let Some(startup) = spec.startup {
             tx.start_native(startup.early_feedback);
         } else {
-            peerdesk_media::verified_idr::ClearStart::negotiated(s.codec == CodecKind::H264)
-                .prepare(&mut tx);
+            clear.prepare(&mut tx);
         }
         rx.set_reports(tx.reports());
-        peerdesk_media::verified_idr::ClearStart::negotiated(
-            spec.startup.is_none() && s.codec == CodecKind::H264,
-        )
-        .receiver(&mut rx);
+        clear.receiver(&mut rx);
         // 静止时探测（产品里由握手的 PROBE_TRAIN 决定；新版本之间都打开）
         tx.set_idle_probe(true);
         tx.set_start_probe(s.start_probe);
