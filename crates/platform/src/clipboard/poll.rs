@@ -106,14 +106,13 @@ impl<B: ClipboardReader> PollClipboard<B> {
     fn hash(content: Option<&Content>) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         // 文件只比较复制的路径列表，不在100ms轮询中读取文件内容或递归目录。
-        // 相同路径的文件修改后再次复制，需要后续接入系统选择区变更通知才能完整检测。
         content.hash(&mut h);
         h.finish()
     }
 
-    fn observe(&self, hash: u64) -> u64 {
+    fn observe(&self, hash: u64, copied_again: bool) -> u64 {
         let mut state = self.hashed.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.0 != hash {
+        if copied_again || state.0 != hash {
             *state = (hash, state.1.wrapping_add(1));
         }
         state.1
@@ -121,15 +120,22 @@ impl<B: ClipboardReader> PollClipboard<B> {
 
     #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     pub(crate) fn change_count(&self) -> u64 {
+        self.change_count_with_file_events(|| false)
+    }
+
+    pub(crate) fn change_count_with_file_events(&self, copied: impl FnOnce() -> bool) -> u64 {
         // 读取和登记使用同一把锁，避免并行轮询把旧样本登记到写入之后。
         let mut board = self.board();
         let Ok(content) = Self::content(&mut board) else {
             return self.hashed.lock().unwrap_or_else(PoisonError::into_inner).1;
         };
-        self.observe(Self::hash(content.as_ref()))
+        // 无论当前格式是什么都要消费旧通知，只有文件同路径重复制才需要据此推进版本。
+        // 剪贴板占用时保留通知，等下一轮成功读取再处理。
+        let copied_again = copied() && matches!(content, Some(Content::Files(_)));
+        self.observe(Self::hash(content.as_ref()), copied_again)
     }
 
-    /// X11 没有可用的系统计数。只给成功写入的内容登记版本，不能回读
+    /// 只给成功写入的内容登记版本，不能回读
     /// 选择区，因为应用在写入返回前就可能抢先放入下一份内容。
     #[cfg(any(test, not(any(windows, target_os = "macos"))))]
     pub(crate) fn write(
@@ -141,7 +147,7 @@ impl<B: ClipboardReader> PollClipboard<B> {
         let content = prepare()?;
         let hash = Self::hash(Some(&content));
         apply(&mut board, content)?;
-        Ok(self.observe(hash))
+        Ok(self.observe(hash, false))
     }
 
     pub(crate) fn read(&self) -> Option<Copied> {

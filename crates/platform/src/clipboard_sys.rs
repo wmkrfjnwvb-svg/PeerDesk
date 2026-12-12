@@ -1,5 +1,5 @@
 //! 真实的系统剪贴板（系统胶水）。读写用 arboard；变化检测用各系统的计数：
-//! Windows 剪贴板序号、macOS `changeCount`，Linux（X11）没有便宜的计数，比较内容的哈希。
+//! Windows 剪贴板序号、macOS `changeCount`，Linux（X11）比较内容，并用 XFIXES 识别同路径重复制。
 //!
 //! 测试构建不会创建它（不碰开发者电脑的剪贴板），在各平台实机上验证。
 #![cfg_attr(windows, allow(unsafe_code))]
@@ -20,6 +20,8 @@ pub type OnNote = Box<dyn Fn(ClipNote) + Send + Sync>;
 /// 系统剪贴板。
 pub struct SystemClip {
     inner: PollClipboard<arboard::Clipboard>,
+    #[cfg(target_os = "linux")]
+    copies: Option<x11_changes::Copies>,
     on_note: OnNote,
 }
 
@@ -35,6 +37,15 @@ impl SystemClip {
         let inner = arboard::Clipboard::new().map_err(|e| format!("打不开剪贴板：{e}"))?;
         Ok(Self {
             inner: PollClipboard::new(inner),
+            #[cfg(target_os = "linux")]
+            copies: x11_changes::Copies::open()
+                .inspect_err(|_| {
+                    peerdesk_net::note!(
+                        warn,
+                        "X11 无法订阅剪贴板变更，重复复制同一路径可能无法刷新"
+                    );
+                })
+                .ok(),
             on_note,
         })
     }
@@ -166,6 +177,9 @@ impl SystemClipboard for SystemClip {
                 if owner != 0 {
                     return u64::MAX - u64::from(owner);
                 }
+                if let Some(copies) = &self.copies {
+                    return self.inner.change_count_with_file_events(|| copies.take());
+                }
             }
             self.inner.change_count()
         }
@@ -237,7 +251,13 @@ impl SystemClipboard for SystemClip {
             match value {
                 Content::Text(text) => board.set_text(text),
                 Content::Image(image) => board.set_image(image),
-                Content::Files(paths) => board.set().file_list(&paths),
+                Content::Files(paths) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(copies) = &self.copies {
+                        return copies.write_files(board, &paths).map_err(|e| e.to_string());
+                    }
+                    board.set().file_list(&paths)
+                }
             }
             .map_err(|e| e.to_string())
         };
@@ -279,5 +299,67 @@ impl ClipboardReader for arboard::Clipboard {
 
     fn files(&mut self) -> Result<Vec<std::path::PathBuf>, arboard::Error> {
         self.get().file_list()
+    }
+}
+
+/// 每个系统剪贴板独立订阅，只收 CLIPBOARD 的所有者声明，不请求任何内容。
+/// 不支持 XFIXES 的显示服务器继续使用内容比较。
+#[cfg(target_os = "linux")]
+mod x11_changes {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    use x11rb::protocol::Event;
+    use x11rb::rust_connection::RustConnection;
+
+    pub(super) struct Copies {
+        conn: RustConnection,
+        own_write: AtomicBool,
+    }
+
+    impl Copies {
+        pub(super) fn open() -> Result<Self, Box<dyn std::error::Error>> {
+            let (conn, screen) = x11rb::connect(None)?;
+            let root = conn.setup().roots.get(screen).ok_or("X11 屏幕不可用")?.root;
+            conn.xfixes_query_version(1, 0)?.reply()?;
+            let clipboard = conn.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+            conn.xfixes_select_selection_input(
+                root,
+                clipboard,
+                SelectionEventMask::SET_SELECTION_OWNER,
+            )?
+            .check()?;
+            Ok(Self {
+                conn,
+                own_write: AtomicBool::new(false),
+            })
+        }
+
+        // 同一窗口、同一毫秒也可以连续复制多次，不能拿窗口号或时间戳判断是否同一次。
+        pub(super) fn take(&self) -> bool {
+            let mut changed = false;
+            while let Ok(Some(event)) = self.conn.poll_for_event() {
+                if matches!(event, Event::XfixesSelectionNotify(_))
+                    && !self.own_write.swap(false, Ordering::Relaxed)
+                {
+                    changed = true;
+                }
+            }
+            changed
+        }
+
+        // 兼容旧端时，直接写入文件清单也会触发一次所有权声明。
+        // 和 take 都在系统剪贴板锁内执行，只抵消自己成功写入产生的那一次。
+        pub(super) fn write_files(
+            &self,
+            board: &mut arboard::Clipboard,
+            paths: &[std::path::PathBuf],
+        ) -> Result<(), arboard::Error> {
+            self.take();
+            board.set().file_list(paths)?;
+            self.own_write.store(true, Ordering::Relaxed);
+            Ok(())
+        }
     }
 }
