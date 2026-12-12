@@ -58,6 +58,12 @@ class Compare(unittest.TestCase):
         self.assertEqual([r["world_hash"] for r in rows], sorted(r["world_hash"] for r in before))
         return rows
 
+    def test_distinguish_calibrated_train_lengths(self):
+        before = [dict(r, first_flight="calibrated-rows") for r in (A, B)]
+        after = [dict(r, first_flight="calibrated-wide") for r in (B, A)]
+        self.check(0, before, after, arms=("calibrated-rows", "calibrated-wide"))
+        self.check(2, before, after, arms=("calibrated-wide", "calibrated-rows"))
+
     def test_full_ms144_with_repeated_names_and_distinct_seeds(self):
         with (FROZEN.parent / "baseline.csv").open(encoding="utf-8", newline="") as f:
             before = [dict(A, world_hash=r["world_hash"], name=r["name"], seed=r["seed"])
