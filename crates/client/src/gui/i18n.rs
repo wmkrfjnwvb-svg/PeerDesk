@@ -2633,7 +2633,7 @@ pub const EN: Strings = Strings {
     close_xfer_keep: "Keep transferring in background",
     close_xfer_stop: "Stop transfers and close",
     close_xfer_back: "Cancel",
-    xfer_and_more: "{first} and {n} more",
+    xfer_and_more: "{first} · {n} items",
     xfer_failed_head: "Could not paste {n} files to {name}",
     xfer_from: "← {name}: {dir}",
     xfer_session_gone: "The file channel was closed",

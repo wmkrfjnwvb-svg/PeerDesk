@@ -204,6 +204,18 @@ impl Pane {
     }
 }
 
+/// 剪贴板和文件管理共用同一份任务标题。先替换数量，避免改写文件名中的占位符。
+pub(super) fn transfer_title(names: &[String], s: &super::i18n::Strings) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, ..] => s
+            .xfer_and_more
+            .replace("{n}", &names.len().to_string())
+            .replace("{first}", first),
+    }
+}
+
 /// 字节数给人看：B、KB、MB、GB、TB。
 #[must_use]
 pub fn size_text(bytes: u64) -> String {
@@ -269,6 +281,16 @@ mod tests {
     use super::*;
     use crate::gui::explorer::Reveal;
     use peerdesk_core::browse::Entry;
+
+    #[test]
+    fn transfer_title_counts_the_first_file_once_and_keeps_literal_names() {
+        use crate::gui::i18n::{EN, ZH};
+        let files = ["title-{n}.pdf".to_owned(), "assets".to_owned()];
+        assert_eq!(transfer_title(&[], &EN), "");
+        assert_eq!(transfer_title(&files[..1], &ZH), "title-{n}.pdf");
+        assert_eq!(transfer_title(&files, &ZH), "title-{n}.pdf 等 2 项");
+        assert_eq!(transfer_title(&files, &EN), "title-{n}.pdf · 2 items");
+    }
 
     #[test]
     fn paths_in_both_styles() {

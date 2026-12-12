@@ -127,14 +127,7 @@ fn badge(ui: &mut egui::Ui, p: &Palette, label: &str, tone: Tone) {
 
 /// 任务的名字：一个条目就是它自己，多个是“第一个 等 N 项”。
 fn title_of(t: &Task, s: &Strings) -> String {
-    let first = t.names.first().cloned().unwrap_or_default();
-    if t.names.len() > 1 {
-        s.xfer_and_more
-            .replace("{first}", &first)
-            .replace("{n}", &t.names.len().to_string())
-    } else {
-        first
-    }
+    super::files::transfer_title(&t.names, s)
 }
 
 /// 一个任务的第二行：去哪里（上传）或从哪里来（下载）。
