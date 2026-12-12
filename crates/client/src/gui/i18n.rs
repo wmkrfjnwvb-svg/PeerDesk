@@ -1047,6 +1047,8 @@ pub struct Strings {
     pub transfers_count: &'static str,
     /// 传输窗口和传输页的标题。
     pub xfer_title: &'static str,
+    pub xfer_next: &'static str,
+    pub xfer_confirming: &'static str,
     /// 粘贴文件时传输窗口的头部。
     pub xfer_paste_head: &'static str,
     /// 粘贴完成后的头部。
@@ -1941,6 +1943,8 @@ pub const ZH: Strings = Strings {
     kind_code: "设备码",
     transfers_count: "{n} 个进行中",
     xfer_title: "传输",
+    xfer_next: "下一项",
+    xfer_confirming: "等待确认",
     xfer_paste_head: "正在把 {n} 个文件粘贴到 {name}",
     xfer_pasted_head: "已把 {n} 个文件粘贴到 {name}",
     xfer_connecting: "正在连接 {name} 的文件通道…",
@@ -2662,6 +2666,8 @@ pub const EN: Strings = Strings {
     kind_code: "Device code",
     transfers_count: "{n} in progress",
     xfer_title: "Transfers",
+    xfer_next: "Next",
+    xfer_confirming: "Confirming",
     xfer_paste_head: "Pasting {n} files to {name}",
     xfer_pasted_head: "Pasted {n} files to {name}",
     xfer_connecting: "Connecting the file channel to {name}…",

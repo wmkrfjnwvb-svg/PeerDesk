@@ -12,9 +12,93 @@ use super::theme::{
     SignalColors, Weight,
 };
 
+/// 大文件和内联粘贴可以重叠。只有当前页接收按钮事件，其他任务继续取连接、等待结果。
+#[derive(Default, Debug)]
+pub(super) struct Pastes {
+    items: Vec<PasteWindow>,
+    selected: usize,
+    serial: u64,
+}
+
+impl Pastes {
+    pub fn push(&mut self, task: FileTransfer) {
+        if self.items.iter().any(|w| w.task == task) {
+            return;
+        }
+        // 新一批到来时释放已经结束的历史。保留正在看的任务及其展开位置。
+        let previous = self.items.get(self.selected).map(|w| w.page.id);
+        self.items
+            .retain(|w| !w.task.cancelled() && w.task.result().is_none());
+        self.selected = self
+            .items
+            .iter()
+            .position(|w| Some(w.page.id) == previous)
+            .unwrap_or(self.items.len());
+        self.serial = self.serial.wrapping_add(1);
+        let mut window = PasteWindow::new(task);
+        window.page.id = self.serial;
+        self.items.push(window);
+    }
+
+    pub fn waiting(&self) -> impl Iterator<Item = &FileTransfer> {
+        self.items
+            .iter()
+            .map(|w| &w.task)
+            .filter(|t| t.needs_link())
+    }
+
+    pub fn cancel_all(&self) {
+        for window in &self.items {
+            window.task.cancel();
+        }
+    }
+
+    pub fn show(&mut self, ctx: &Context, s: &Strings, peer: &str) {
+        let count = self.items.len();
+        let Some(window) = self.items.get_mut(self.selected) else {
+            return;
+        };
+        window.page.index = self.selected;
+        window.page.total = count;
+        window.page.next = false;
+        if !window.show(ctx, s, peer) {
+            self.items.remove(self.selected);
+            self.selected = self.selected.min(self.items.len().saturating_sub(1));
+            ctx.request_repaint();
+        } else if window.page.next {
+            self.selected = (self.selected + 1) % count;
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Page {
+    id: u64,
+    index: usize,
+    total: usize,
+    next: bool,
+}
+
+impl Page {
+    fn selector(&mut self, ui: &mut egui::Ui, p: &Palette, s: &Strings) {
+        if self.total < 2 {
+            return;
+        }
+        ui.horizontal(|ui| {
+            let position = format!("{}   {} / {}", s.xfer_title, self.index + 1, self.total);
+            let _ = theme::muted(ui, p, &position);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.next = link_button(ui, p, s.xfer_next).clicked();
+            });
+        });
+    }
+}
+
 #[derive(Debug)]
-pub struct PasteWindow {
-    pub task: FileTransfer,
+struct PasteWindow {
+    task: FileTransfer,
+    page: Page,
     started: Instant,
     expanded: bool,
     finished: Option<Instant>,
@@ -48,6 +132,7 @@ impl PasteWindow {
     pub fn new(task: FileTransfer) -> Self {
         Self {
             task,
+            page: Page::default(),
             started: Instant::now(),
             expanded: false,
             finished: None,
@@ -73,7 +158,7 @@ impl PasteWindow {
             age: self.started.elapsed(),
             state,
         };
-        if transfer.show(ctx, s, &mut self.expanded) {
+        if transfer.show(ctx, s, &mut self.expanded, &mut self.page) {
             if !state.active() {
                 return false;
             }
@@ -133,14 +218,18 @@ struct TransferView<'a> {
 }
 
 impl TransferView<'_> {
-    fn show(&self, ctx: &Context, s: &Strings, expanded: &mut bool) -> bool {
+    fn show(&self, ctx: &Context, s: &Strings, expanded: &mut bool, page: &mut Page) -> bool {
         let p = Palette::of(ctx);
         if self.state.active() || self.state.auto_closes() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         let mut pressed = false;
         egui::Window::new(s.xfer_title)
-            .id(egui::Id::new(("clipboard-progress", ctx.viewport_id())))
+            .id(egui::Id::new((
+                "clipboard-progress",
+                ctx.viewport_id(),
+                page.id,
+            )))
             .title_bar(false)
             .resizable(false)
             .collapsible(false)
@@ -154,10 +243,12 @@ impl TransferView<'_> {
             .show(ctx, |ui| {
                 ui.set_width((ctx.screen_rect().width() - 64.).clamp(220., 408.));
                 ui.spacing_mut().item_spacing.y = space::S10;
+                page.selector(ui, &p, s);
                 self.header(ui, &p, s);
                 self.details(ui, &p, s);
                 if *expanded {
-                    let h = (ctx.screen_rect().height() - 304.).clamp(30., 140.);
+                    let reserve = if page.total > 1 { 346. } else { 304. };
+                    let h = (ctx.screen_rect().height() - reserve).clamp(30., 140.);
                     ui.spacing_mut().interact_size.y = space::S24;
                     ui.spacing_mut().item_spacing.y = space::S4;
                     egui::ScrollArea::vertical()
@@ -208,6 +299,13 @@ impl TransferView<'_> {
 
     fn header(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings) {
         let (color, mark, summary) = self.state.appearance(p, s);
+        let confirming =
+            self.state == Phase::Running && self.bytes.1 > 0 && self.bytes.0 >= self.bytes.1;
+        let summary = if confirming {
+            s.xfer_confirming
+        } else {
+            summary
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S12;
             let (tile, _) =
@@ -223,7 +321,7 @@ impl TransferView<'_> {
             ui.label(text(summary, font::SUBTITLE, Weight::Semibold).color(p.ink));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (done, total) = self.bytes;
-                if self.state == Phase::Running && total > 0 {
+                if self.state == Phase::Running && total > 0 && done < total {
                     let percent = (u128::from(done) * 100 / u128::from(total)).min(100);
                     ui.label(
                         text(format!("{percent}%"), font::HEADING, Weight::Semibold)
@@ -328,7 +426,7 @@ mod tests {
             Phase::Done,
         ] {
             for strings in [&ZH, &crate::gui::i18n::EN] {
-                for bytes in [(0, 0), (128, 256)] {
+                for bytes in [(0, 0), (128, 256), (256, 256)] {
                     let view = TransferView {
                         names: &names,
                         peer: "Studio",
@@ -345,7 +443,7 @@ mod tests {
                     };
                     let _ = ctx.run(input, |ctx| {
                         let mut expanded = true;
-                        assert!(!view.show(ctx, strings, &mut expanded));
+                        assert!(!view.show(ctx, strings, &mut expanded, &mut Page::default()));
                     });
                 }
             }
@@ -371,12 +469,8 @@ mod tests {
         (output, keep)
     }
 
-    fn click(window: &mut PasteWindow, ctx: &Context, s: &Strings, label: &str) -> bool {
-        // 锚定窗口要先得到实际高度，展开/收起后的下一帧才位于最终位置。
-        assert!(draw(window, ctx, s, vec![]).1);
-        let (output, keep) = draw(window, ctx, s, vec![]);
-        assert!(keep);
-        let pos = output
+    fn label_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        output
             .shapes
             .iter()
             .find_map(|shape| {
@@ -388,7 +482,93 @@ mod tests {
                     .ends_with(label)
                     .then(|| t.visual_bounding_rect().center())
             })
-            .expect(label);
+            .expect(label)
+    }
+
+    #[test]
+    fn simultaneous_offers_keep_stable_handles_and_permissions() {
+        let mut list = Pastes::default();
+        let first = FileTransfer::inline(vec!["same".into()], 3_000_000);
+        let second = FileTransfer::inline(vec!["same".into()], 3_000_000);
+        list.push(first.clone());
+        list.items[0].expanded = true;
+        let first_id = list.items[0].page.id;
+        list.push(first.clone());
+        list.push(second.clone());
+        assert_eq!(list.items.len(), 2);
+        assert!(list.items[0].expanded);
+        assert_eq!(list.items[0].page.id, first_id);
+        assert_ne!(list.items[1].page.id, first_id);
+        assert_eq!(list.selected, 0);
+        assert_eq!(list.waiting().count(), 0);
+        list.cancel_all();
+        assert!(first.cancelled() && second.cancelled());
+
+        let retry = FileTransfer::inline(vec!["same".into()], 3_000_000);
+        list.push(retry.clone());
+        assert_eq!(list.items.len(), 1);
+        assert_ne!(list.items[0].page.id, first_id);
+        assert_eq!(list.items[0].task, retry);
+        assert!(!retry.cancelled());
+    }
+
+    #[test]
+    fn page_switch_and_close_only_affect_the_selected_paste() {
+        for s in [&ZH, &crate::gui::i18n::EN] {
+            let ctx = Context::default();
+            let _ = theme::install(&ctx);
+            let a = FileTransfer::inline(vec!["report".into(), "note".into()], 3_000_000);
+            let b = FileTransfer::inline(vec!["photo".into()], 5_000_000);
+            let mut list = Pastes::default();
+            list.push(a.clone());
+            list.push(b.clone());
+            click_page(&ctx, &mut list, s, s.xfer_expand);
+            click_page(&ctx, &mut list, s, s.xfer_next);
+            assert_eq!(list.selected, 1);
+            assert!(!list.items[1].expanded);
+            click_page(&ctx, &mut list, s, s.xfer_cancel);
+            assert!(!a.cancelled() && b.cancelled());
+            click_page(&ctx, &mut list, s, s.xfer_close);
+            assert_eq!(list.items.len(), 1);
+            assert_eq!(list.selected, 0);
+            assert!(list.items[0].expanded && !a.cancelled());
+            list.cancel_all();
+            click_page(&ctx, &mut list, s, s.xfer_close);
+            assert!(list.items.is_empty());
+            list.show(&ctx, s, "Studio");
+        }
+    }
+
+    fn click_page(ctx: &Context, list: &mut Pastes, s: &Strings, label: &str) {
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320., 420.),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| list.show(ctx, s, "Studio"))
+        };
+        let _ = frame(vec![]);
+        let pos = label_position(&frame(vec![]), label);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        let _ = frame(vec![button(false)]);
+    }
+
+    fn click(window: &mut PasteWindow, ctx: &Context, s: &Strings, label: &str) -> bool {
+        // 锚定窗口要先得到实际高度，展开/收起后的下一帧才位于最终位置。
+        assert!(draw(window, ctx, s, vec![]).1);
+        let (output, keep) = draw(window, ctx, s, vec![]);
+        assert!(keep);
+        let pos = label_position(&output, label);
         let button = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
