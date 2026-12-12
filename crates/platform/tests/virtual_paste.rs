@@ -396,3 +396,82 @@ async fn folders_keep_empty_children_in_both_directions() {
     })
     .await;
 }
+
+/// 一个 X11 窗口多次声明相同的 URI 列表。只有应用重新复制才产生下一代。
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "只在隔离的 Xvfb 中执行，不能访问用户剪贴板"]
+async fn x11_recopying_the_same_path_refreshes_the_offer_without_eager_transfer() {
+    assert_eq!(std::env::var("PEERDESK_TEST_XVFB").as_deref(), Ok("1"));
+    let mut app = arboard::Clipboard::new().unwrap();
+    app.set_text("baseline").unwrap();
+    let host = peerdesk_platform::SystemClip::open(Box::new(|_| {})).unwrap();
+    let ctrl = Arc::new(Board::default());
+    with_session(Arc::new(host), ctrl.clone(), async {
+        let root = std::env::temp_dir().join(format!("pd-x11-refresh-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let paths = [root.join("same.bin")];
+        std::fs::write(&paths[0], vec![1; 2_100_000]).unwrap();
+        app.set().file_list(&paths).unwrap();
+        let first = ctrl.offer().await;
+        assert_eq!(app.get().file_list().unwrap(), paths);
+        std::fs::write(&paths[0], vec![2; 2_100_000]).unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(ctrl.offered.lock().unwrap().is_none());
+        assert!(ctrl.tasks.lock().unwrap().is_empty());
+
+        app.set().file_list(&paths).unwrap();
+        let second = ctrl.offer().await;
+        assert!(fetch(first).await.is_err());
+        assert!(ctrl.tasks.lock().unwrap().is_empty());
+        ctrl.cancel.store(true, Ordering::SeqCst);
+        assert!(fetch(second).await.is_err());
+
+        // 取消后再次复制，没有改名、改内容或换应用，仍需要一份可用的新清单。
+        app.set().file_list(&paths).unwrap();
+        let third = ctrl.offer().await;
+        let output = fetch(third).await.unwrap();
+        assert_eq!(std::fs::read(&output[0]).unwrap(), vec![2; 2_100_000]);
+        assert_eq!(ctrl.tasks.lock().unwrap().len(), 2);
+        std::fs::remove_dir_all(output[0].parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "只在隔离的 Xvfb 中执行，不能访问用户剪贴板"]
+fn x11_file_notifications_do_not_echo_legacy_writes_or_republish_identical_text() {
+    use peerdesk_core::clipboard::{pack_files, ClipKind, PackedFile};
+    assert_eq!(std::env::var("PEERDESK_TEST_XVFB").as_deref(), Ok("1"));
+    let board = peerdesk_platform::SystemClip::open(Box::new(|_| {})).unwrap();
+    let mut app = arboard::Clipboard::new().unwrap();
+    let text = board.write(&Clip::text("same")).unwrap();
+    app.set_text("same").unwrap();
+    assert_eq!(board.change_count(), text);
+
+    let clip = Clip {
+        kind: ClipKind::Files,
+        data: pack_files(&[PackedFile {
+            path: "fixture.txt".into(),
+            data: b"fixture".to_vec(),
+        }])
+        .unwrap(),
+    };
+    let written = board.write(&clip).unwrap();
+    let paths = app.get().file_list().unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"fixture");
+    assert_eq!(board.change_count(), written);
+    app.set().file_list(&paths).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while board.change_count() == written {
+        assert!(std::time::Instant::now() < deadline, "同路径复制未推进版本");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let version = board.change_count();
+    assert_eq!(board.change_count(), version);
+    std::fs::remove_file(&paths[0]).unwrap();
+    std::fs::remove_dir(paths[0].parent().unwrap()).unwrap();
+}
