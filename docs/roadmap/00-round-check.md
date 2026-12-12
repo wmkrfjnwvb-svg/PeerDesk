@@ -44,3 +44,19 @@ python3 -I scripts/paired-compare.py steady-stock.csv steady-defer.csv --strict
 ```
 
 前两份 CSV 分别使用上述桌面包源码和开启核验的集成版本，输入均为 ms144 全部世界。稳态两份 CSV 输入相同，按 world 哈希选择 `513f2901ec789db8`、`c8699f6bd667384b`、`00f9a3aeb2f4423d`、`4470478e18e2e176`。所有比较只排除墙钟运行耗时。解码后可见与发送端收到确认分开计量。
+
+## 完整 E2E 与小图限速修复
+
+`d5f8968` 带 `clear-start` 全套 E2E 23 组，累计 147 项通过、7 项失败、8 项按原设置忽略。四项库测试如下。其余三个失败分别是 400 kbps 打字的首图 4240 ms、微软历史轨迹联合验收以及人群测试的 `stress-cap-100k`。原门槛均保留。
+
+[极低预算实测](02-low-budget.md)将小图的发包等待与 150 kbps 的容量不足分开。[CPU 起步采样](00-cpu-feedback.md)解释了首图等待为什么也会影响两条调速断言。两种改动分别试验，以便判断是否必须同时更改 CPU 策略。
+
+- `v1-codex-small-flight` 的 `8f3e908` 只改了 `first_flight.rs`。原来按首图总长除以 200 ms 算出的上界对小图过低。先在旧版复现应为 4 Mbps 却只有 531240 bps 的断言失败。新逻辑要求实际握手 RTT 在节奏器的一个突发周期内，且整张图超出最低突发量但不超过两个初始窗口。满足时按原初始窗口和探测倍率限制发送，始终遵守会话上限。无 RTT、单批可发完、大图和旧策略均保持原行为。
+- 首图节奏单测 15 项通过。真实软件 H.264 跨阶段旧测试与 CPU 调速三个原测试全部通过。再跑整个 E2E 库，110 通过、1 失败、1 忽略。只剩 150 kbps 时四秒仍无显示。上述结果没有合入 `adf099b` 的 CPU 调节实验，暂不同时修改两个变量。仍需检查高丢包短往返链路上短时提速的影响。
+- 对比另一种 H.264 实现。用 FFmpeg 的 libx264 High、YUV420P、固定一帧、单线程、ipratio=1，在 QP 20、22、24、26、28、30 下分别试跑 veryfast 和 slow。1280 × 720 种子 1 的 12 个结果中，过 38 dB 的最小样本为 137529 B，38.0531 dB。1440 × 900 的 slow QP 24 为 221122 B，38.974 dB。这里从 RGB 转换再回解，比对 RGB 加权亮度，颜色转换链与产品存在差异，仅用于判断量级。前一项仍远超 150 kbps 四秒的 75000 B。没有引入该编码器或更改包的许可。
+- `v1-codex-adaptive-start` 的 `044fd47` 在前一轮上去掉持续回升限制。额外探测速率先限制为两个初始窗口的字节，初步确认到达跨度后再继续。18 项隔离测试通过，180 ms 的 75 场中仍有 10 场首图比延后静止探测版慢。12 条历史轨迹的各首个种子截取前 4 秒，3 条没有画面。仅作对照。
+
+```sh
+cargo test --release --locked -p peerdesk-e2e --features clear-start --lib -- a_frame_completed_after_a_source_change encode_governor_tests
+cargo test --release --locked -p peerdesk-e2e --features clear-start --lib
+```
