@@ -36,10 +36,11 @@ use super::settings::ServerSettings;
 use super::state::{HostPhase, Status};
 use super::stats::short_fingerprint;
 use super::theme::{
-    big_input, brand_mark, danger_button, dot, empty_state, font, group_heading, icon, icon_button,
-    link_button, muted, nav_item, notice, open_button, open_icon_button, pad, panel, pill,
-    primary_button, radius, row_primary_button, search_input, secondary_button, section_title,
-    segmented, size, space, spaced, text, toggle, Appearance, ControlSize, Palette, Signal, Weight,
+    big_input, brand_mark, danger_button, dot, empty_state, font, icon, icon_button, link_button,
+    muted, nav_item, notice, open_button, open_icon_button, pad, panel, pill, primary_button,
+    radius, row_primary_button, search_input, secondary_button, section_title, segmented,
+    settings_item, size, space, spaced, text, toggle, Appearance, ControlSize, Palette, Signal,
+    Weight,
 };
 use super::update;
 use super::viewer::Viewer;
@@ -55,8 +56,7 @@ const MAIN_MARGIN: i8 = 32;
 /// 主窗口的固定大小（宽、高）。
 const MAIN_WINDOW: [f32; 2] = [960.0, 680.0];
 const PAGE_MAX_WIDTH: f32 = 1060.0;
-/// 设置页内容的最大宽度（一栏，再宽一行字太长不好读）。
-const SETTINGS_CONTENT_WIDTH: f32 = 900.0;
+const SETTINGS_NAV_WIDTH: f32 = 152.;
 const GROUP_ROW_HEIGHT: f32 = 40.0;
 /// 就地编辑的输入框宽度。
 const EDIT_WIDTH: f32 = 260.0;
@@ -276,6 +276,7 @@ struct App {
     selftest_connect: bool,
     repaint: Repaint,
     page: Page,
+    settings_group: SettingsGroup,
     show_password: bool,
     toast: Option<(String, Instant)>,
     /// 连接表单的错误（显示在连接按钮下面，改了输入就消失）。
@@ -328,9 +329,8 @@ struct App {
 /// 用户手动关闭被控后留下的标记文件。
 const HOST_OFF_FILE: &str = "host-off";
 
-/// 主窗口的页面。
 /// 设置页的分组。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SettingsGroup {
     General,
     ThisPc,
@@ -781,7 +781,7 @@ impl App {
                 && self.service.is_none()
                 && link_button(ui, p, s.go_settings).clicked()
             {
-                self.page = Page::Settings;
+                self.go_to_settings(SettingsGroup::Network);
             }
             if let HostPhase::Busy { addr, peer, .. } = &self.phase {
                 let who = format!("{}  {addr}  {}", s.controller, short_fingerprint(peer));
@@ -966,7 +966,7 @@ impl App {
                         .color(p.ink),
                     );
                     if link_button(ui, p, s.go_settings).clicked() {
-                        self.page = Page::Settings;
+                        self.go_to_settings(SettingsGroup::ThisPc);
                     }
                 }
                 ui.add_space(space::S8);
@@ -1593,9 +1593,15 @@ impl App {
             page: match std::env::var(PAGE_ENV).as_deref() {
                 Ok("devices") => Page::Devices,
                 Ok("transfers" | "files") => Page::Transfers,
-                Ok("settings") => Page::Settings,
+                Ok("settings" | "access" | "network-settings" | "about") => Page::Settings,
                 Ok("permissions") => Page::Permissions,
                 Ok(_) | Err(_) => Page::Home,
+            },
+            settings_group: match std::env::var(PAGE_ENV).as_deref() {
+                Ok("access") => SettingsGroup::ThisPc,
+                Ok("network-settings") => SettingsGroup::Network,
+                Ok("about") => SettingsGroup::About,
+                _ => SettingsGroup::General,
             },
             // 密码默认遮住（1.0 设计），旁边的按钮可以显示
             show_password: false,
@@ -2449,7 +2455,7 @@ impl App {
                 self.views.remove(index);
                 self.connect_from_form();
             }
-            Some(LineAction::ServerSettings) => self.page = Page::Settings,
+            Some(LineAction::ServerSettings) => self.go_to_settings(SettingsGroup::Network),
             Some(LineAction::CopyDetails) => self.copy(ui, &line.details),
             None => {}
         }
@@ -3125,20 +3131,45 @@ impl App {
         }
     }
 
-    /// 设置：一栏，所有分组从上到下排开，每组一个分段标题（像 HTML 的 `<h2>` 加一条分隔线）。
-    /// 内容比窗口高时整页滚动，滚动条一直显示（见 `update` 里的 `ScrollArea`）。
+    fn go_to_settings(&mut self, group: SettingsGroup) {
+        self.page = Page::Settings;
+        self.settings_group = group;
+    }
+
+    /// 分组固定在左边，每一组分别记住滚动位置。
     fn settings_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
-        ui.set_max_width(SETTINGS_CONTENT_WIDTH.min(ui.available_width()));
-        for (i, group) in SettingsGroup::ALL.into_iter().enumerate() {
-            group_heading(ui, p, group.glyph(), group.label(s), i == 0);
-            match group {
-                SettingsGroup::General => self.settings_general(ui, p),
-                SettingsGroup::ThisPc => self.settings_this_pc(ui, p),
-                SettingsGroup::Network => self.settings_network(ui, p),
-                SettingsGroup::About => self.settings_about(ui, p),
-            }
-        }
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(SETTINGS_NAV_WIDTH);
+                ui.spacing_mut().item_spacing.y = space::S4;
+                for group in SettingsGroup::ALL {
+                    if settings_item(
+                        ui,
+                        p,
+                        group.glyph(),
+                        group.label(self.s),
+                        self.settings_group == group,
+                    )
+                    .clicked()
+                    {
+                        self.settings_group = group;
+                    }
+                }
+            });
+            ui.add_space(space::S12);
+            ui.vertical(|ui| {
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                egui::ScrollArea::vertical()
+                    .id_salt(self.settings_group)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.settings_group {
+                        SettingsGroup::General => self.settings_general(ui, p),
+                        SettingsGroup::ThisPc => self.settings_this_pc(ui, p),
+                        SettingsGroup::Network => self.settings_network(ui, p),
+                        SettingsGroup::About => self.settings_about(ui, p),
+                    });
+            });
+        });
     }
 
     /// 设置·通用：开机自启、语言、外观、日志。
@@ -3158,17 +3189,19 @@ impl App {
                 });
                 ui.add_space(space::S8);
             }
-            ui.horizontal(|ui| {
-                ui.label(format!("{}:", s.language));
-                self.language_menu(ui, p);
-            });
-            ui.horizontal(|ui| {
-                ui.label(format!("{}:", s.appearance));
+            section_title(ui, s.language, |ui| self.language_menu(ui, p));
+            section_title(ui, s.appearance, |ui| {
                 let mut chosen = self.appearance;
-                ui.selectable_value(&mut chosen, Appearance::System, s.appearance_system);
-                ui.selectable_value(&mut chosen, Appearance::Light, s.appearance_light);
-                ui.selectable_value(&mut chosen, Appearance::Dark, s.appearance_dark);
-                if chosen != self.appearance {
+                if segmented(
+                    ui,
+                    p,
+                    &mut chosen,
+                    &[
+                        (Appearance::System, s.appearance_system),
+                        (Appearance::Light, s.appearance_light),
+                        (Appearance::Dark, s.appearance_dark),
+                    ],
+                ) {
                     self.appearance = chosen;
                     chosen.apply(ui.ctx());
                     if let Err(e) = chosen.save(&self.data_dir) {
@@ -3176,32 +3209,31 @@ impl App {
                     }
                 }
             });
-            if ui
-                .button(format!("{}  {}", icon::FOLDER_OPEN, s.open_logs))
-                .clicked()
-            {
-                self.status = match open_folder(&self.data_dir.join("logs")) {
-                    Ok(()) => Status::info(self.data_dir.join("logs").display().to_string()),
-                    Err(e) => Status::error(e),
-                };
-            }
+        });
+        ui.add_space(space::S12);
+        panel(ui, p, |ui| {
             let mut records = self.diag_records;
-            if ui
-                .checkbox(&mut records, s.diag_records)
-                .on_hover_text(s.diag_records_hint)
-                .changed()
-            {
+            section_title(ui, s.diag_records, |ui| {
+                let _ = toggle(ui, p, &mut records, s.diag_records, true)
+                    .on_hover_text(s.diag_records_hint);
+                if link_button(ui, p, s.open_logs).clicked() {
+                    self.status = match open_folder(&self.data_dir.join("logs")) {
+                        Ok(()) => Status::info(self.data_dir.join("logs").display().to_string()),
+                        Err(e) => Status::error(e),
+                    };
+                }
+            });
+            if records != self.diag_records {
                 match crate::diag_record::set_enabled(&self.data_dir, records) {
                     Ok(()) => self.diag_records = records,
                     Err(e) => self.status = Status::error(e.to_string()),
                 }
             }
             let mut upload = self.log_upload;
-            if ui
-                .checkbox(&mut upload, s.log_upload)
-                .on_hover_text(s.log_upload_hint)
-                .changed()
-            {
+            section_title(ui, s.log_upload, |ui| {
+                let _ = toggle(ui, p, &mut upload, s.log_upload, true);
+            });
+            if upload != self.log_upload {
                 match crate::sessionlog::set_enabled(&self.data_dir, upload) {
                     Ok(()) => self.log_upload = upload,
                     Err(e) => self.status = Status::error(e.to_string()),
@@ -3816,26 +3848,18 @@ impl eframe::App for App {
             }))
             .show(ctx, |ui| {
                 self.panel_height = ui.available_height();
-                // 每页只留一个滚动区域：设备页和传输页的列表自己滚，外层不再套一层；
-                // 其余页（首页、设置、权限）整页滚
                 match self.page {
                     Page::Devices => self.devices_page(ui, &p),
                     Page::Transfers => self.transfers_page(ui, &p),
-                    Page::Home | Page::Settings | Page::Permissions => {
-                        // 滚动条占自己的一条（不浮在卡片上），不压卡片边
+                    Page::Settings => self.settings_page(ui, &p),
+                    Page::Home | Page::Permissions => {
                         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-                        // 设置页内容多：滚动条一直显示，让用户知道能滚
-                        let mut area = egui::ScrollArea::vertical();
-                        if self.page == Page::Settings {
-                            area = area.scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                            );
-                        }
-                        area.show(ui, |ui| match self.page {
-                            Page::Home => self.home_page(ui, &p),
-                            Page::Settings => self.settings_page(ui, &p),
-                            Page::Permissions => self.permissions_page(ui, &p),
-                            Page::Devices | Page::Transfers => {}
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            if self.page == Page::Home {
+                                self.home_page(ui, &p);
+                            } else {
+                                self.permissions_page(ui, &p);
+                            }
                         });
                     }
                 }

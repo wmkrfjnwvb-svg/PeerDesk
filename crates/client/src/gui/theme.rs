@@ -609,22 +609,50 @@ pub fn section_title(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
     ui.add_space(space::S6);
 }
 
-/// 分段大标题（像 HTML 的 `<h2>`）：图标加粗体标题，下面一条细分隔线。
-/// 上面留 28 的空（第一段不留），下面留 12，段与段之间一眼分得开。
-pub fn group_heading(ui: &mut Ui, p: &Palette, glyph: &str, title: &str, first: bool) {
-    if !first {
-        ui.add_space(space::S28);
+/// 设置分组的整行均可点击，切换时图标和文字保持对齐。
+pub fn settings_item(
+    ui: &mut Ui,
+    p: &Palette,
+    glyph: &str,
+    title: &str,
+    selected: bool,
+) -> Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), space::S44), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, selected, title));
+    let (bg, color, weight) = if selected {
+        (p.accent.soft, p.accent.text, Weight::Semibold)
+    } else if response.hovered() {
+        (p.track, p.ink, Weight::Medium)
+    } else {
+        (Color32::TRANSPARENT, p.ink, Weight::Regular)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius::CONTROL, bg);
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect,
+            radius::CONTROL,
+            Stroke::new(size::LINE_STRONG, p.ring),
+            StrokeKind::Inside,
+        );
     }
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S10;
-        ui.label(text(glyph, font::ICON, Weight::Regular).color(p.accent.text));
-        ui.add(egui::Label::new(text(title, font::HEADING, Weight::Semibold)).truncate());
-    });
-    ui.add_space(space::S8);
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), size::LINE), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, p.line);
-    ui.add_space(space::S12);
+    let at = |x| rect.left_center() + Vec2::new(x, 0.);
+    painter.text(
+        at(space::S24),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        font_id(font::ICON, Weight::Regular),
+        color,
+    );
+    painter.text(
+        at(space::S44),
+        egui::Align2::LEFT_CENTER,
+        title,
+        font_id(font::BODY, weight),
+        color,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 页面标题。
@@ -1279,6 +1307,19 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn settings_section_is_clickable_to_the_right_of_the_label() {
+        let draw = |ui: &mut Ui| {
+            ui.set_width(152.);
+            let p = Palette::of(ui.ctx());
+            let _ = settings_item(ui, &p, icon::DESKTOP, "This PC", true);
+            settings_item(ui, &p, icon::WIFI_HIGH, "Network", false)
+        };
+        let rect = frames(vec![vec![]], draw)[0].rect;
+        let click = rect.right_center() - Vec2::new(space::S6, 0.);
+        assert!(frames(vec![vec![], click_at(click)], draw)[1].clicked());
     }
 
     #[test]
