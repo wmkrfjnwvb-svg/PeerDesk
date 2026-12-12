@@ -277,6 +277,42 @@ async fn stale_and_repeated_fetches_do_not_replace_active_transfers() {
 }
 
 #[tokio::test]
+async fn revoked_source_cannot_be_replayed_even_if_the_clipboard_is_unchanged() {
+    let paths = vec![PathBuf::from("a")];
+    let mut d = Demand::new(
+        Some(Side::Host { files: true }),
+        Arc::new(Memory {
+            paths: paths.clone(),
+            copied: Some(Copied::Clip(files())),
+        }),
+    );
+    let mut s = sender();
+    d.changed(7, paths.clone(), &mut s).unwrap();
+    assert_eq!(take(&mut d), FileAction::List { id: 1, count: 1 });
+    d.serve(1, String::new(), &mut s).await.unwrap();
+    assert!(matches!(take(&mut d), FileAction::Inline { id: 1, .. }));
+    assert!(s.pending() > 0);
+
+    // 共享方撤销本次复制，连已排队的文件数据也不能继续发送。
+    let task = transfer();
+    task.cancel();
+    d.inline = Some((true, task));
+    d.tick(&mut s).await.unwrap();
+    assert_eq!(take(&mut d), FileAction::Withdraw { id: 1 });
+    d.serve(1, String::new(), &mut s).await.unwrap();
+    assert_eq!(take(&mut d), FileAction::Withdraw { id: 1 });
+    assert_eq!(s.pending(), 0);
+
+    // 重新复制后旧请求不能撤销新一代。
+    d.changed(7, paths, &mut s).unwrap();
+    assert_eq!(take(&mut d), FileAction::List { id: 2, count: 1 });
+    d.serve(1, String::new(), &mut s).await.unwrap();
+    assert_eq!(take(&mut d), FileAction::Withdraw { id: 1 });
+    d.serve(2, String::new(), &mut s).await.unwrap();
+    assert!(matches!(take(&mut d), FileAction::Inline { id: 2, .. }));
+}
+
+#[tokio::test]
 async fn bulk_failures_propagate_to_the_correct_end_without_success() {
     for (upload, result) in [
         (true, Err("读取失败")),
