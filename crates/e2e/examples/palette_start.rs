@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         scenario.start_bps = 150_000;
         scenario.max_bps = 150_000;
         for (arm, palette, main_cabac, qps) in [
+            ("verified-ramp", true, true, &[30][..]),
             ("verified-layer", true, true, &[30][..]),
             ("carry", true, true, &[30, 28, 25][..]),
             ("idr", false, false, &[25, 24][..]),
@@ -47,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     qp,
                     layer: match arm {
                         "verified-layer" => LayerMode::Checked,
+                        "verified-ramp" => LayerMode::CheckedRamp,
                         "carry" => LayerMode::Continuous,
                         _ if palette => LayerMode::First,
                         _ => LayerMode::Off,

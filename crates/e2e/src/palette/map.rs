@@ -10,17 +10,47 @@ const INVALID: Error = Error::Inconsistent("首图颜色层不完整或超限");
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Layer {
-    pub(super) colors: Vec<u32>,
+    pub(super) colors: Vec<u64>,
     pub(super) indices: Vec<u8>,
     pub(super) size: (usize, usize),
 }
 
-fn palette(pixels: &[u32]) -> Vec<u32> {
-    // 候选表有界。相同频次按 RGB 排序，保证各平台与同场重放结果相同。
+// 普通项低 32 位保留全部原色。渐变项高 32 位按 RGB 分量记录每行增量，
+// 以第 0 行为截距。各分量独立按模 256 运算，不影响像素的高字节。
+const RAMP: u8 = 0x80;
+
+fn value(entry: u64, y: usize) -> u32 {
+    let [_, dr, dg, db, a, r, g, b] = entry.to_be_bytes();
+    let y = y.to_le_bytes()[0];
+    let at = |origin: u8, delta: u8| origin.wrapping_add(delta.wrapping_mul(y));
+    u32::from_be_bytes([a, at(r, dr), at(g, dg), at(b, db)])
+}
+
+fn ramp(pixels: &[u32], i: usize, width: usize) -> Option<u64> {
+    let a = *pixels.get(i)?;
+    let b = *pixels.get(i + width)?;
+    if a == b || a >> 24 != b >> 24 {
+        return None;
+    }
+    let y = i / width;
+    let mut key = 0_u64;
+    for (v, next) in a.to_be_bytes().into_iter().zip(b.to_be_bytes()) {
+        let delta = next.wrapping_sub(v);
+        let origin = v.wrapping_sub(delta.wrapping_mul(y.to_le_bytes()[0]));
+        key = (key << 8) | (u64::from(delta) << 32) | u64::from(origin);
+    }
+    (value(key, y + 2) == *pixels.get(i + 2 * width)?).then_some(key)
+}
+
+fn palette(pixels: &[u32], width: usize, ramps: bool) -> Option<(u32, Vec<u64>)> {
+    // 每个采样点至多投两票。仅当同列三点符合一条直线时考虑该渐变。
     let stride = (pixels.len() / 32_768) | 1;
     let mut frequencies = BTreeMap::new();
-    for &color in pixels.iter().step_by(stride) {
-        *frequencies.entry(color).or_insert(0usize) += 1;
+    for (i, &color) in pixels.iter().enumerate().step_by(stride) {
+        *frequencies.entry(u64::from(color)).or_insert(0usize) += 1;
+        if let Some(key) = ramps.then(|| ramp(pixels, i, width)).flatten() {
+            *frequencies.entry(key).or_insert(0usize) += 1;
+        }
     }
     let samples = pixels.len().div_ceil(stride);
     let mut ranked: Vec<_> = frequencies
@@ -29,27 +59,42 @@ fn palette(pixels: &[u32]) -> Vec<u32> {
         .map(|(color, count)| (std::cmp::Reverse(count), color))
         .collect();
     ranked.sort_unstable();
-    ranked
+    let base = ranked
+        .iter()
+        .find_map(|&(_, key)| u32::try_from(key).ok())?;
+    let colors = ranked
         .into_iter()
-        .take(MAX_COLORS + 1)
-        .map(|(_, color)| color)
-        .collect()
+        .map(|(_, key)| key)
+        .filter(|&key| key != u64::from(base))
+        .take(MAX_COLORS)
+        .collect();
+    Some((base, colors))
+}
+
+fn row_colors(colors: &[u64], y: usize) -> [u32; MAX_COLORS] {
+    let mut row = [0; MAX_COLORS];
+    for (v, &entry) in row.iter_mut().zip(colors) {
+        *v = value(entry, y);
+    }
+    row
 }
 
 impl Layer {
-    pub(super) fn split(source: &Screen) -> Result<Option<(Screen, Self, u32)>, Error> {
+    pub(super) fn split(
+        source: &Screen,
+        ramps: bool,
+    ) -> Result<Option<(Screen, Self, u32)>, Error> {
         let pixels = source.pixels();
         if pixels.is_empty() || pixels.len() > MAX_PIXELS {
             return Ok(None);
         }
-        let ranked = palette(pixels);
-        let Some((&base, colors)) = ranked.split_first() else {
+        let Some((base, colors)) = palette(pixels, usize::from(source.width()), ramps) else {
             return Ok(None);
         };
         if colors.is_empty() {
             return Ok(None);
         }
-        let (image, layer) = Self::extract(source, base, colors)?;
+        let (image, layer) = Self::extract(source, base, &colors)?;
         let replaced = layer.indices.iter().filter(|&&code| code != 0).count();
         Ok((replaced * 100 >= pixels.len()).then_some((image, layer, base)))
     }
@@ -57,22 +102,34 @@ impl Layer {
     pub(super) fn extract(
         source: &Screen,
         base: u32,
-        colors: &[u32],
+        colors: &[u64],
     ) -> Result<(Screen, Self), Error> {
         let pixels = source.pixels();
         if pixels.is_empty() || pixels.len() > MAX_PIXELS {
             return Err(INVALID);
         }
+        if colors.len() > MAX_COLORS {
+            return Err(INVALID);
+        }
         let mut indices = Vec::with_capacity(pixels.len());
         let mut background = Vec::with_capacity(pixels.len());
 
-        for &pixel in pixels {
-            if let Some(slot) = colors.iter().position(|&c| c == pixel) {
-                indices.push(u8::try_from(slot + 1).map_err(|_| INVALID)?);
-                background.push(base);
-            } else {
-                indices.push(0);
-                background.push(pixel);
+        let width = usize::from(source.width());
+        for (y, row) in pixels.chunks_exact(width).enumerate() {
+            let palette = row_colors(colors, y);
+            for &pixel in row {
+                // 固定长度有利于展开比较。尾部补零的槽位不能命中黑色。
+                let slot = palette
+                    .iter()
+                    .position(|&c| c == pixel)
+                    .filter(|&i| i < colors.len());
+                if let Some(slot) = slot {
+                    indices.push(u8::try_from(slot + 1).map_err(|_| INVALID)?);
+                    background.push(base);
+                } else {
+                    indices.push(0);
+                    background.push(pixel);
+                }
             }
         }
         let image = Screen::from_pixels(source.width(), source.height(), background)?;
@@ -87,9 +144,20 @@ impl Layer {
     }
 
     pub(super) fn compress(&self) -> Result<Vec<u8>, Error> {
-        let mut bytes = vec![u8::try_from(self.colors.len()).map_err(|_| INVALID)?];
-        for color in &self.colors {
-            bytes.extend_from_slice(&color.to_be_bytes());
+        if !(1..=MAX_COLORS).contains(&self.colors.len())
+            || self.colors.iter().any(|&c| c >> 56 != 0)
+        {
+            return Err(INVALID);
+        }
+        let extended = self.colors.iter().any(|&key| key > u64::from(u32::MAX));
+        let count = u8::try_from(self.colors.len()).map_err(|_| INVALID)?;
+        let mut bytes = vec![if extended { RAMP | count } else { count }];
+        for &color in &self.colors {
+            if extended {
+                bytes.extend_from_slice(&color.to_be_bytes());
+            } else {
+                bytes.extend_from_slice(&u32::try_from(color).map_err(|_| INVALID)?.to_be_bytes());
+            }
         }
         let data = indices::compress(&self.indices, self.size.0, self.size.1).ok_or(INVALID)?;
         bytes.extend_from_slice(&data);
@@ -101,17 +169,29 @@ impl Layer {
         if pixels.is_empty() || pixels.len() > MAX_PIXELS {
             return Err(INVALID);
         }
-        let (&count, bytes) = bytes.split_first().ok_or(INVALID)?;
-        if !(1..=MAX_COLORS).contains(&usize::from(count)) {
+        let (&flag, bytes) = bytes.split_first().ok_or(INVALID)?;
+        let count = usize::from(flag & !RAMP);
+        let extended = flag & RAMP != 0;
+        let size = if extended { 8 } else { 4 };
+        if !(1..=MAX_COLORS).contains(&count) {
             return Err(INVALID);
         }
-        let (palette, compressed) = bytes
-            .split_at_checked(usize::from(count) * 4)
-            .ok_or(INVALID)?;
-        let colors: Vec<_> = palette
-            .chunks_exact(4)
-            .map(|a| Ok(u32::from_be_bytes(a.try_into().map_err(|_| INVALID)?)))
-            .collect::<Result<_, Error>>()?;
+        let (palette, compressed) = bytes.split_at_checked(count * size).ok_or(INVALID)?;
+        let mut colors = Vec::with_capacity(count);
+        for chunk in palette.chunks_exact(size) {
+            let mut word = [0; 8];
+            word.get_mut(8 - size..)
+                .ok_or(INVALID)?
+                .copy_from_slice(chunk);
+            let key = u64::from_be_bytes(word);
+            if key >> 56 != 0 {
+                return Err(INVALID);
+            }
+            colors.push(key);
+        }
+        if extended && colors.iter().all(|&c| c <= u64::from(u32::MAX)) {
+            return Err(INVALID);
+        }
         let indices = indices::decompress(
             compressed,
             usize::from(decoded.width()),
@@ -126,15 +206,24 @@ impl Layer {
     }
 
     pub(super) fn apply(&self, decoded: &Screen) -> Result<Screen, Error> {
-        if self.size != (usize::from(decoded.width()), usize::from(decoded.height()))
+        if self.size.0 == 0
+            || self.size != (usize::from(decoded.width()), usize::from(decoded.height()))
             || self.indices.len() != decoded.pixels().len()
         {
             return Err(INVALID);
         }
         let mut image = decoded.pixels().to_vec();
-        for (pixel, &code) in image.iter_mut().zip(&self.indices) {
-            if let Some(n) = code.checked_sub(1) {
-                *pixel = *self.colors.get(usize::from(n)).ok_or(INVALID)?;
+        for (y, (row, codes)) in image
+            .chunks_exact_mut(self.size.0)
+            .zip(self.indices.chunks_exact(self.size.0))
+            .enumerate()
+        {
+            let palette = row_colors(&self.colors, y);
+            let active = palette.get(..self.colors.len()).ok_or(INVALID)?;
+            for (pixel, &code) in row.iter_mut().zip(codes) {
+                if let Some(n) = code.checked_sub(1) {
+                    *pixel = *active.get(usize::from(n)).ok_or(INVALID)?;
+                }
             }
         }
         Screen::from_pixels(decoded.width(), decoded.height(), image)
@@ -162,11 +251,11 @@ mod tests {
             })
             .collect();
         let original = Screen::from_pixels(32, 32, pixels)?;
-        let (background, layer, _) = Layer::split(&original)?.ok_or(INVALID)?;
+        let (background, layer, _) = Layer::split(&original, false)?.ok_or(INVALID)?;
         let encoded = layer.compress()?;
         let restored = restore(&encoded, &background)?;
         assert_eq!(restored.pixels(), original.pixels());
-        assert!(Layer::split(&background)?.is_none());
+        assert!(Layer::split(&background, false)?.is_none());
         Ok(())
     }
 
@@ -188,6 +277,89 @@ mod tests {
         assert!(restore(&encoded, &image).is_err());
         layer.indices.fill(2);
         assert!(restore(&layer.compress()?, &image).is_err());
+        Ok(())
+    }
+
+    fn stripes(channel_steps: [u8; 3], nonlinear: bool) -> Result<Screen, Error> {
+        let mut pixels = Vec::new();
+        for y in 0..64_u8 {
+            let [r, g, b] = channel_steps.map(|s| {
+                let offset = if nonlinear { y.wrapping_mul(y) } else { y };
+                213_u8.wrapping_add(s.wrapping_mul(offset))
+            });
+            pixels.extend(std::iter::repeat_n(0xff40_6080, 64));
+            pixels.extend(std::iter::repeat_n(0x8066_0077, 32));
+            pixels.extend(std::iter::repeat_n(u32::from_be_bytes([0xa4, r, g, b]), 32));
+        }
+        Screen::from_pixels(128, 64, pixels)
+    }
+
+    #[test]
+    fn positive_negative_and_mixed_channel_ramps_keep_exact_rgb() -> Result<(), Error> {
+        let mut seed = 42_u32;
+        for _ in 0..12 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [_, a, b, c] = seed.to_be_bytes();
+            for step in [[a, b, c], [1, 23, 7], [249, 253, 251]] {
+                let src = stripes(step, false)?;
+                let (bg, layer, base) = Layer::split(&src, true)?.ok_or(INVALID)?;
+                let packed = layer.compress()?;
+                assert!(*packed.first().ok_or(INVALID)? > 8);
+                assert!(bg.pixels().iter().all(|&p| p == base));
+                assert_eq!(restore(&packed, &bg)?, src);
+                let (_, again) = Layer::extract(&src, base, &layer.colors)?;
+                assert_eq!(again, layer);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nonlinear_and_constant_colors_need_no_extension() -> Result<(), Error> {
+        for src in [stripes([1, 3, 5], true)?, stripes([0; 3], false)?] {
+            let (bg, layer, _) = Layer::split(&src, true)?.ok_or(INVALID)?;
+            let packed = layer.compress()?;
+            assert!(*packed.first().ok_or(INVALID)? <= 8);
+            assert_eq!(restore(&packed, &bg)?, src);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_unknown_extended_counts_and_malformed_steps() -> Result<(), Error> {
+        let src = stripes([1, 2, 3], false)?;
+        let (bg, layer, _) = Layer::split(&src, true)?.ok_or(INVALID)?;
+        let mut packed = layer.compress()?;
+        for end in 0..packed.len() {
+            assert!(restore(packed.get(..end).ok_or(INVALID)?, &bg).is_err());
+        }
+        for v in [0, 0x80, 0x89, 0x42, 0xff] {
+            let mut bad = packed.clone();
+            *bad.first_mut().ok_or(INVALID)? = v;
+            assert!(restore(&bad, &bg).is_err());
+        }
+        *packed.get_mut(1).ok_or(INVALID)? = 1;
+        assert!(restore(&packed, &bg).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn black_is_not_a_padding_entry_and_legacy_colors_use_four_bytes() -> Result<(), Error> {
+        let image = Screen::from_pixels(2, 1, vec![0, 0x8080_7070])?;
+        // Screen 的入口统一丢弃高字节，外来旧色表中的同一字节仍须原样保留。
+        assert_eq!(image.pixels(), &[0, 0x80_7070]);
+        let (bg, layer) = Layer::extract(&image, 1, &[0x80_7070])?;
+        assert_eq!(layer.indices, [0, 1]);
+        let mut legacy = vec![1, 0, 0x80, 0x70, 0x70];
+        legacy.extend(indices::compress(&[0, 1], 2, 1).ok_or(INVALID)?);
+        assert_eq!(layer.compress()?, legacy);
+        assert_eq!(restore(&legacy, &bg)?, image);
+        *legacy.get_mut(1).ok_or(INVALID)? = 0x80;
+        let foreign = Layer::read(&legacy, &bg)?;
+        assert_eq!(foreign.compress()?, legacy);
+        assert_eq!(foreign.apply(&bg)?, image);
+        assert_eq!(value(0x0001_0203_8080_7070, 1), 0x8081_7273);
+        assert!(ramp(&[0xf001_0203, 0x0002_0304, 0x0003_0405], 0, 1).is_none());
         Ok(())
     }
 }

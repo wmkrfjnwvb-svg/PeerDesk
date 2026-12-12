@@ -19,7 +19,7 @@ impl Trials {
     pub(crate) fn for_start(startup: Option<Startup>) -> Self {
         Self(
             startup
-                .filter(|s| s.layer == LayerMode::Checked)
+                .filter(|s| s.layer.checked())
                 .map(|_| Arc::default()),
         )
     }
@@ -67,7 +67,7 @@ impl Encoder {
         source: &Screen,
         budget: usize,
     ) -> Result<EncodedFrame, Error> {
-        let split = Layer::split(source)?;
+        let split = Layer::split(source, self.mode == LayerMode::CheckedRamp)?;
         let (bg, reference, base) = match split {
             Some((bg, layer, base)) => (Some(bg), Some(Reference { id, layer }), base),
             None => (None, None, 0),

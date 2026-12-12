@@ -2006,6 +2006,14 @@ pub enum LayerMode {
     Continuous,
     /// 第一次先用本地解码器验证完整封包，达标才发送。
     Checked,
+    /// 核验整幅回解，另外允许以各通道的行增量描述渐变色。
+    CheckedRamp,
+}
+
+impl LayerMode {
+    fn checked(self) -> bool {
+        matches!(self, Self::Checked | Self::CheckedRamp)
+    }
 }
 
 /// 仅用于真实软件 H.264 的独立对照，不进入世界文件、产品默认值或基线指纹。

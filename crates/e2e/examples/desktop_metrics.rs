@@ -79,7 +79,7 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             (24, true)
         }
         "cabac25" => (25, true),
-        "verified-layer" => (30, true),
+        "verified-ramp" | "verified-layer" => (30, true),
         "carry25" => (25, true),
         "carry27" => (27, true),
         "carry28" => (28, true),
@@ -99,13 +99,14 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             "paced24" => FlightPolicy::Paced,
             "cold24" => FlightPolicy::ColdLoss,
             "stall24" => FlightPolicy::Stalled,
-            "verified-layer" | "carry25" | "carry27" | "carry28" | "carry29" | "palette25"
-            | "palette27" | "palette28" | "palette29" => FlightPolicy::Windowed,
+            "verified-ramp" | "verified-layer" | "carry25" | "carry27" | "carry28" | "carry29"
+            | "palette25" | "palette27" | "palette28" | "palette29" => FlightPolicy::Windowed,
             _ => FlightPolicy::Prefix,
         }),
         main_cabac,
         layer: match name {
             "verified-layer" => LayerMode::Checked,
+            "verified-ramp" => LayerMode::CheckedRamp,
             _ if name.starts_with("carry") => LayerMode::Continuous,
             _ if name.starts_with("palette") => LayerMode::First,
             _ => LayerMode::Off,

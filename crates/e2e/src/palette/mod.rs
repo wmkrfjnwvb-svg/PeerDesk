@@ -26,10 +26,10 @@ pub(super) fn codecs(
     mode: LayerMode,
     trials: Trials,
 ) -> Result<super::Codecs, Error> {
-    let carry = matches!(mode, LayerMode::Continuous | LayerMode::Checked);
+    let carry = mode == LayerMode::Continuous || mode.checked();
     let encoder = Encoder {
         trials,
-        checked: mode == LayerMode::Checked,
+        mode,
         inner,
         first: true,
         replace: false,
@@ -42,7 +42,7 @@ pub(super) fn codecs(
 }
 
 struct Encoder {
-    checked: bool,
+    mode: LayerMode,
     trials: Trials,
     inner: H264Encoder,
     first: bool,
@@ -116,13 +116,13 @@ impl VideoEncoder for Encoder {
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
         let candidate = if self.first {
-            if self.checked {
+            if self.mode.checked() {
                 let accepted = self.checked_key(id, source, budget)?;
                 self.first = false;
                 return Ok(Some(accepted));
             }
             self.first = false;
-            Layer::split(source)?
+            Layer::split(source, false)?
         } else if let Some(last) = self.previous.as_ref() {
             let (bg, layer) = Layer::extract(source, self.base, &last.layer.colors)?;
             Some((bg, layer, self.base))
