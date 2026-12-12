@@ -7,6 +7,8 @@
 //! “先到先服务”，每个包到达时就能算出它什么时候开始发、什么时候发完（`arrive`），不用逐毫秒推进。
 //! 包到达的时刻必须不倒退（主流量用发送时刻，交叉流量见 [`Bottleneck::arrive`]）。
 
+pub(super) mod fluid;
+
 use std::collections::VecDeque;
 
 use crate::Time;
