@@ -146,3 +146,55 @@ class Admin(unittest.TestCase):
         self.assertFalse(self.steps)
         self.cli("create", "--image", IMAGE, "--ttl-seconds", "60")
         self.assertIn("--timeout=60", self.steps[1])
+
+    def expired_fixture(self):
+        self.cli("create", "--image", IMAGE, "--ttl-seconds", "60")
+        self.spec["Created"] = "2026-12-01T00:00:00.123456789Z"
+        self.spec["State"] = {"Status": "exited", "Running": False, "Paused": False}
+        self.steps.clear()
+
+    def test_reap_preview_boundary_and_non_forcing_cleanup(self):
+        from datetime import datetime, timezone
+        self.expired_fixture()
+        with patch.object(admin.time, "time", return_value=datetime(
+                2026, 12, 1, 0, 0, 59, tzinfo=timezone.utc).timestamp()) as now:
+            self.assertEqual(self.cli("reap", "--apply")["eligible"], [])
+            now.return_value += 2
+            self.assertEqual(self.cli("reap")["eligible"], [CID])
+            self.assertNotIn("rm", [s[0] for s in self.steps])
+            self.steps.clear()
+            self.assertEqual(self.cli("reap", "--apply")["removed"], [CID])
+            self.assertEqual([s[0] for s in self.steps], ["info", "ps", "inspect", "inspect", "rm"])
+            self.assertEqual(self.steps[-1], ["rm", "--ignore", CID])
+
+    @patch("time.time", return_value=1800000000)
+    def test_skip_running_ambiguous_legacy_and_foreign(self, _now):
+        self.expired_fixture()
+        for fields in [{"Running": True}, {"Paused": True}, {"Status": "running"},
+                       {"Status": "paused"}, {"Status": "unknown"}]:
+            with patch.dict(self.spec["State"], fields):
+                self.assertEqual(self.cli("reap", "--apply")["eligible"], [])
+        for changes in [{"Created": "bad"}, {"Created": "2020-01-01"}, {"Name": "other"},
+                        {"Id": "c" * 64}, {"Mounts": [{"Type": "bind"}]}]:
+            with patch.dict(self.spec, changes):
+                self.assertEqual(self.cli("reap", "--apply")["eligible"], [])
+        self.spec["Config"]["Labels"].pop(admin.probe.TTL_LABEL)
+        self.assertEqual(self.cli("reap", "--apply")["eligible"], [])
+        self.assertEqual(self.cli("list")["items"][0]["id"], CID)
+        self.assertNotIn("rm", [s[0] for s in self.steps])
+
+    @patch("time.time", return_value=1800000000)
+    def test_reap_rechecks_and_reports_partial_failure(self, _now):
+        self.expired_fixture()
+        snapshot = json.dumps([self.spec])
+        self.spec["State"].update(Running=True, Status="running")
+        with patch.object(admin, "inspect", side_effect=[snapshot, json.dumps([self.spec])]):
+            report = self.cli("reap", "--apply")
+            self.assertEqual(report["skipped"], [CID])
+            self.assertFalse(report["removed"])
+            self.assertNotIn("rm", [s[0] for s in self.steps])
+        self.spec["State"].update(Running=False, Status="exited")
+        self.responses["rm"] = subprocess.CalledProcessError(1, "rm")
+        report = self.cli("reap", "--apply", code=2)
+        self.assertEqual(report["failed"], [CID])
+        self.assertFalse(report["removed"])

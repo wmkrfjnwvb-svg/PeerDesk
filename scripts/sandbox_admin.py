@@ -1,11 +1,13 @@
 """管理本机最长 15 分钟私有桌面实验。没有远程入口，删除时丢弃整个临时工作区。"""
 
 import argparse
+from datetime import datetime
 import json
 import re
 import secrets
 import subprocess
 import sys
+import time
 
 import virtual_desktop_probe as probe
 from virtual_desktop import invalid_constant, unique_object
@@ -132,6 +134,54 @@ def create(args):
                 raise Rejected("cleanup_failed") from error
 
 
+def candidates():
+    ids = probe.podman("ps", "--all", "--no-trunc", "--quiet", f"--filter=label={probe.SANDBOX_LABEL}=v1")
+    entries = ids.splitlines()
+    if not all(CID.fullmatch(cid) for cid in entries):
+        raise Rejected("invalid_id")
+    return list(dict.fromkeys(entries))
+
+
+def expired(raw, cid, now):
+    item = managed(raw, cid)
+    if not item or not probe.container_ok(raw, cid) or "ttl_seconds" not in item:
+        return False
+    if item["state"] not in ("configured", "created", "exited", "stopped"):
+        return False
+    try:
+        spec, = json.loads(raw, object_pairs_hook=unique_object)
+        state = spec["State"]
+        if state["Running"] is not False or state["Paused"] is not False:
+            return False
+        stamp = spec["Created"]
+        if not isinstance(stamp, str):
+            return False
+        created = datetime.fromisoformat(stamp.removesuffix("Z") + ("+00:00" if stamp.endswith("Z") else ""))
+        return created.tzinfo is not None and 0 < created.timestamp() <= now - item["ttl_seconds"]
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return False
+
+
+def reap(apply):
+    # 首次扫描只做快照。即使实例随后被其他进程启动，非强制 rm 也不能停掉它。
+    now = time.time()
+    eligible = [cid for cid in candidates() if expired(inspect(cid), cid, now)]
+    report = {"preview": not apply, "eligible": eligible, "removed": [], "skipped": [], "failed": []}
+    if apply:
+        for cid in eligible:
+            try:
+                if not expired(inspect(cid), cid, now):
+                    report["skipped"].append(cid)
+                    continue
+                probe.podman("rm", "--ignore", cid)
+                report["removed"].append(cid)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                report["failed"].append(cid)
+        if report["failed"]:
+            report["issues"] = ["cleanup_failed"]
+    return report
+
+
 def dispatch(args):
     if args.command == "templates":
         return {"templates": catalog()}
@@ -157,11 +207,10 @@ def dispatch(args):
             raise Rejected("not_managed")
         remove(args.id)
         return {"deleted": args.id}
-    ids = probe.podman("ps", "--all", "--no-trunc", "--quiet", f"--filter=label={probe.SANDBOX_LABEL}=v1")
+    if args.command == "reap":
+        return reap(args.apply)
     items = []
-    for cid in ids.splitlines():
-        if not CID.fullmatch(cid):
-            raise Rejected("invalid_id")
+    for cid in candidates():
         item = managed(inspect(cid), cid)
         if item:
             items.append(item)
@@ -179,6 +228,8 @@ def main(argv=None):
     new.add_argument("--preset", choices=probe.PRESETS, help="预装终端程序")
     new.add_argument("--workspace-mib", type=int, choices=probe.SIZES, help="临时工作区容量上限")
     new.add_argument("--ttl-seconds", type=int, help="运行时限 60 到 900 秒，默认 900 秒")
+    cleanup = commands.add_parser("reap", help="预览已过期且未运行的残留实例", allow_abbrev=False)
+    cleanup.add_argument("--apply", action="store_true", help="复核后删除，不强制停止运行中的实例")
     commands.add_parser("list", help="列出本地实验实例")
     commands.add_parser("delete", help="删除指定实例和临时文件").add_argument("id", help="完整实例 ID")
     try:
