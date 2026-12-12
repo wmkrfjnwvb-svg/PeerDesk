@@ -154,7 +154,7 @@ async fn watch_once(
     viewer: Fingerprint,
     opts: HostOptions,
     source: Window,
-    status: &mut impl Write,
+    status: &mut dyn Write,
 ) -> Result<u32, NetError> {
     let link = accept_viewer(node, viewer).await?;
     let admission = admit_window(link, opts, source).await?;
@@ -194,7 +194,7 @@ async fn serve(
     source: Window,
     out: &mut dyn Write,
     stopped: oneshot::Receiver<()>,
-    status: &mut impl Write,
+    status: &mut dyn Write,
 ) -> Result<(), NetError> {
     let identity = Identity::generate()?;
     let policy = Policy::recommended();
@@ -235,18 +235,18 @@ async fn share(
 }
 
 pub(crate) fn run(args: &[String], out: &mut dyn Write) -> u8 {
-    run_with(args, out, crate::data_dir, include_str!("portal.py"))
+    run_with(args, out, &crate::data_dir(), include_str!("portal.py"))
 }
 
 // 生产入口固定使用内嵌门户，不接受命令行或环境变量指定脚本。
 fn run_with(
     args: &[String],
     out: &mut dyn Write,
-    data_dir: impl FnOnce() -> std::path::PathBuf,
+    data_dir: &std::path::Path,
     portal: &'static str,
 ) -> u8 {
     if args == ["--viewer-id"] {
-        return match Identity::load_or_create(&data_dir()) {
+        return match Identity::load_or_create(data_dir) {
             Ok(identity) => {
                 let _ = writeln!(out, "{}", to_hex(&identity.fingerprint()));
                 EXIT_OK
@@ -332,8 +332,7 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_viewer_gets_only_view_and_disconnects_on_stop_while_static() {
-        use peerdesk_core::crypto::Suite;
-        use peerdesk_core::proto::{Channel, Control, VERSION};
+        use peerdesk_core::proto::{Channel, Control};
         use peerdesk_net::stream::{read_control, write_control, write_kind, StreamKind};
 
         let local = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -359,14 +358,7 @@ mod tests {
                 .unwrap();
             let (mut send, mut recv) = link.open_stream().await.unwrap();
             write_kind(&mut send, StreamKind::Control).await.unwrap();
-            let hello = Control::Hello {
-                version: VERSION,
-                device_id: viewer.device_id(),
-                caps: Caps::TRANSPORT_CC.with(Caps::FILE_BROWSE),
-                region: String::new(),
-                suites: vec![Suite::Aes256Gcm],
-                purpose: Purpose::PICTURE,
-            };
+            let hello = offline::picture_hello(&viewer);
             write_control(&mut send, &hello).await.unwrap();
             assert!(matches!(read_control(&mut recv).await.unwrap(),
                 Control::Accept { purpose: Purpose::VIEW_ONLY, caps, .. } if !caps.has(Caps::FILE_BROWSE)));
