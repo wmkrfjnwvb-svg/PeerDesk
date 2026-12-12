@@ -27,6 +27,11 @@ fn schedule(links: &[(u64, Link)], interval: u64, end: Time) -> Result<Vec<(Time
         if t >= end {
             continue;
         }
+        if link.spikes.is_some() || link.doze.is_some() || link.busy.is_some() {
+            return Err(Error::InvalidArgument(
+                "分段容量对照不支持带随机状态的延迟模型",
+            ));
+        }
         let rate = if link.up {
             link.rate_bps.filter(|&b| b != 0).ok_or(BAD)?
         } else {
@@ -92,6 +97,23 @@ mod tests {
         );
         assert!(schedule(&[(1, link(2000))], 33333, Time(9_999_900)).is_err());
         assert!(schedule(&[(0, Link::lan())], 33333, Time(9_999_900)).is_err());
+        let with_spikes = Link {
+            spikes: Some(peerdesk_core::sim::Spikes {
+                every_us: 10,
+                length_us: 2,
+                max_us: 2,
+            }),
+            ..link(2000)
+        };
+        assert!(schedule(&[(0, with_spikes)], 1, Time(8)).is_err());
+        let down = Link {
+            up: false,
+            ..Link::ideal()
+        };
+        assert_eq!(
+            schedule(&[(0, down), (4, link(1))], 2, Time(8))?,
+            [(Time(0), 0), (Time(4), 1)]
+        );
         assert!(schedule(&[(0, link(2)), (5, link(3)), (3, link(4))], 1, Time(8)).is_err());
         Ok(())
     }

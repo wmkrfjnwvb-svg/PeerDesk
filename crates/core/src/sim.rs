@@ -265,6 +265,7 @@ impl<T> Net<T> {
 
     /// 仅供独立对照。双向链路分别在发送途中按分段容量扣除未发完的位。
     /// 仍需 set_link 设置传播、丢包和排队上限。普通 new 维持逐包锁定速率。
+    /// 积分链路不支持有随机状态的延迟尖峰、休眠或接收端忙碌。
     pub fn with_trace(
         seed: u64,
         a: usize,
@@ -371,17 +372,36 @@ impl<T> Net<T> {
             self.stats.unroutable = self.stats.unroutable.saturating_add(1);
             return;
         };
+        let integrated = self.service.contains_key(&(from, to));
+        if integrated
+            && (size_bytes == 0
+                || self.now > self.service_end
+                || link.spikes.is_some()
+                || link.doze.is_some()
+                || link.busy.is_some())
+        {
+            self.stats.unroutable = self.stats.unroutable.saturating_add(1);
+            return;
+        }
         self.stats.sent = self.stats.sent.saturating_add(1);
+        // 帧末可恰好释放已编码的包，此时观察期已没有服务时间，也无法观察其损失。
+        if integrated && self.now == self.service_end {
+            self.unfinished = self.unfinished.saturating_add(1);
+            return;
+        }
         if !link.up || self.rng.chance(link.loss_permille) {
             self.stats.lost = self.stats.lost.saturating_add(1);
             return;
         }
 
+        // 只有实验组在入队前抽取传播抖动。队尾是否能在观察期内发完、是否已能判定
+        // 排队超时都不能改变下一个包（可能是反向反馈）的丢包抽样。历史组仍在出队后抽取。
+        let jitter_range = link.jitter_us.saturating_add(1);
+        let reserved = integrated.then(|| self.rng.below(jitter_range));
         let Some(depart) = self.departure((from, to), link, size_bytes) else {
             return;
         };
-
-        let jitter = self.rng.below(link.jitter_us.saturating_add(1));
+        let jitter = reserved.unwrap_or_else(|| self.rng.below(jitter_range));
         let mut at = depart.plus(link.delay_us).plus(jitter);
         if let Some(spikes) = link.spikes {
             at = at.plus(self.spike_delay(from, to, depart, spikes));
@@ -587,6 +607,75 @@ impl<T> Network<T> for Net<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_observation_end_cannot_change_an_earlier_reply() -> Result<(), crate::Error> {
+        fn reply(end: Time, seed: u64, tail: bool) -> Result<Option<Time>, crate::Error> {
+            let mut net = Net::with_trace(seed, 0, 1, &[(Time::ZERO, 8000)], end)?;
+            net.set_link(0, 1, Link::ideal());
+            net.set_one_way(
+                1,
+                0,
+                Link {
+                    loss_permille: 550,
+                    ..Link::ideal()
+                },
+            );
+            net.send(0, 1, 2000, ());
+            if tail {
+                net.advance_to(Time(950_000));
+                net.send(0, 1, 10, ());
+            }
+            net.send(1, 0, 1, ());
+            Ok(net.peek_time().filter(|t| *t < Time(1_000_000)))
+        }
+        for tail in [false, true] {
+            for seed in 1..=64 {
+                assert_eq!(
+                    reply(Time(1_000_000), seed, tail)?,
+                    reply(Time(3_000_000), seed, tail)?,
+                    "seed={seed}, tail={tail}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_end_is_unfinished_but_invalid_submissions_are_not_random_losses(
+    ) -> Result<(), crate::Error> {
+        for wire in [
+            Link::ideal(),
+            Link {
+                up: false,
+                ..Link::ideal()
+            },
+            Link {
+                loss_permille: 1000,
+                ..Link::ideal()
+            },
+        ] {
+            let end = Time(100);
+            let mut net = Net::with_trace(1, 0, 1, &[(Time::ZERO, 8000)], end)?;
+            net.set_link(0, 1, wire);
+            net.send(0, 1, 0, ());
+            net.advance_to(end);
+            net.send(0, 1, 50, ());
+            net.advance_to(end.plus(1));
+            net.send(0, 1, 50, ());
+            assert_eq!(
+                net.stats(),
+                NetStats {
+                    sent: 1,
+                    unroutable: 2,
+                    ..NetStats::default()
+                }
+            );
+            assert_eq!(net.in_flight(), 1);
+            assert!(net.peek_time().is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn rng_is_deterministic_and_bounded() {
