@@ -98,7 +98,9 @@ impl Slots {
         for e in &mut self.entries {
             if e.id == id {
                 e.slot = Some(slot);
-            } else if e.slot == Some(slot) && !e.replaced {
+            } else if e.slot == Some(slot) && (!e.replaced || slot == Slot::Picture) {
+                // 已要求关闭不代表已释放键鼠。若中间一次切屏先超时或断开，
+                // 再次接管仍要等待未结束的原画面，直到 end 移除它。
                 e.replaced = true;
                 old.push(e.id);
             }
@@ -210,6 +212,28 @@ mod tests {
         // 新的那条认证失败先结束了
         assert_eq!(s.end(new), Gone::StillUsed);
         assert_eq!(s.end(old), Gone::Last);
+    }
+
+    #[test]
+    fn a_failed_screen_switch_cannot_skip_the_original_input_owner_on_retry() {
+        let mut s = Slots::default();
+        let original = first(&mut s, A);
+        let files = joined(&mut s, A);
+        let switching = joined(&mut s, A);
+        assert!(s.claim(original, Slot::Picture).is_empty());
+        assert!(s.claim(files, Slot::of(Purpose::FILES)).is_empty());
+        assert_eq!(s.claim(switching, Slot::Picture), vec![original]);
+        // 切换已超时，原画面仍持有按下的键鼠。第三条画面也必须等待它。
+        assert_eq!(s.end(switching), Gone::StillUsed);
+        let retry = joined(&mut s, A);
+        assert_eq!(s.claim(retry, Slot::Picture), vec![original]);
+        // 连续再切一次，要等全部未结束的旧画面，不影响文件通道。
+        let last = joined(&mut s, A);
+        assert_eq!(s.claim(last, Slot::Picture), vec![original, retry]);
+        assert_eq!(s.end(original), Gone::Replaced);
+        assert_eq!(s.end(retry), Gone::Replaced);
+        assert_eq!(s.end(last), Gone::StillUsed);
+        assert_eq!(s.end(files), Gone::Last);
     }
 
     #[test]

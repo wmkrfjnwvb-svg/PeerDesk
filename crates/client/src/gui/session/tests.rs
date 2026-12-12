@@ -2381,3 +2381,18 @@ async fn multi_monitor_reconnect_refuses_to_take_input_before_the_old_session_re
     assert_eq!(serving.shared.tap.count(), 0);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn a_picture_handoff_requires_explicit_release_from_every_old_connection() {
+    let (released, first) = watch::channel(false);
+    released.send(true).unwrap();
+    drop(released);
+    let (pending, second) = watch::channel(false);
+    // 任务异常结束而未通知，或仍有更早的画面在收尾，都不能视为释放。
+    let now = tokio::time::Instant::now();
+    assert!(!wait_for_release(vec![first.clone(), second.clone()], now).await);
+    drop(pending);
+    assert!(!wait_for_release(vec![second], now).await);
+    assert!(wait_for_release(vec![first], now).await);
+    assert!(wait_for_release(Vec::new(), now).await);
+}
