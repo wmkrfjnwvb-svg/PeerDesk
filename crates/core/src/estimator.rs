@@ -676,12 +676,31 @@ pub enum ServiceSource {
     Probe(u32),
 }
 
+/// 逐帧决策依据。保留实际发送身份和测量时间，不能把平滑码率或 ACK 到达时间当成新样本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRateSample {
+    /// 原始媒体帧号，排除重传和探测组。
+    pub frame: u32,
+    /// 该帧最后一次发送原始分片的本地时刻。
+    pub sent_at: Time,
+    /// 这个样本被采纳的本地时刻。
+    pub accepted_at: Time,
+    /// 本次原始样本的速率，单位 bit/s。
+    pub bps: u64,
+    /// 实际发送跨度能独立量出速度。批量发包的计划速率不具备这个资格。
+    pub measured_send: bool,
+}
+
 /// 码率估计器：产品只有 [`EstimatorKind::FrameV1`]；以后的 AI 模型也实现它，在同一套端到端测试里和它比较。
 pub trait RateEstimator: Send + std::fmt::Debug {
     /// 名字，用在报告和特征记录里。
     fn name(&self) -> &'static str;
     /// 当前码率（比特每秒）。
     fn rate_bps(&self) -> u64;
+    /// 最近一帧被实际采纳的原始样本，不消费诊断记录。
+    fn frame_rate_sample(&self) -> Option<FrameRateSample> {
+        None
+    }
     /// 只读查询policy年龄窗口内保留的历史已完成服务，不保证当前容量。
     /// 资格要求available_at <= now、last_arrived_send <= now，年龄为now-last_arrived_send；
     /// 精确max_age_us边界有效，完整本地窗口available_at-first_send必须为正。

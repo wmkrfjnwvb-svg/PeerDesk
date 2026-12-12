@@ -79,6 +79,8 @@ pub struct ScalePolicy {
     key_paced_bps: Option<u64>,
     /// 最近一次送达速度是链路本身的速度（明显慢于节奏，见 [`PACED_SHARE_PERMILLE`]），而不只是“至少这么快”。
     link_limited: bool,
+    /// 新的逐包测量已足以支持原尺寸时，旧关键帧的完成速率只用于估算传输时间。
+    confirmed_until: Option<Time>,
     since: Option<Time>,
     /// 画面上一次变化的时间（不是编帧的时间：窄带宽上画面在变时也会因为在途上限、降帧率而一阵子不编帧）。
     last_change: Option<Time>,
@@ -103,6 +105,7 @@ impl ScalePolicy {
             min_rtt_us: None,
             key_paced_bps: None,
             link_limited: false,
+            confirmed_until: None,
             since: None,
             last_change: None,
             held: false,
@@ -119,6 +122,7 @@ impl ScalePolicy {
             min_rtt_us: None,
             key_paced_bps: None,
             link_limited: false,
+            confirmed_until: None,
             since: None,
             last_change: None,
             held: false,
@@ -146,6 +150,7 @@ impl ScalePolicy {
         self.key_paced_bps = paced_bps;
         self.delivered_bps = None;
         self.link_limited = false;
+        self.confirmed_until = None;
     }
 
     /// 最近一个关键帧送到了，从发出到确认用了 `took_us`；`rtt_us` 是现在的往返估计。
@@ -172,12 +177,25 @@ impl ScalePolicy {
         }
     }
 
+    pub(crate) fn confirm_link(&mut self, bps: u64, until: Time) {
+        let (Some((_, _, pixels)), Some(delivered)) = (self.last_key, self.delivered_bps) else {
+            return;
+        };
+        if self.link_limited && bps > delivered && bps >= Self::full_rate(pixels) {
+            self.confirmed_until = Some(until);
+        }
+    }
+
+    const fn full_rate(pixels: u64) -> u64 {
+        pixels.saturating_mul(UP_MIN_BPS_PER_MEGAPIXEL) / 1_000_000
+    }
+
     /// 编下一帧之前决定比例。`rate_bps` 是当前码率估计，`key_pending` 表示还有关键帧没送到
     /// （没送到之前不知道链路真实的速度，也不能再塞一个大关键帧）。
     pub fn decide(&mut self, now: Time, rate_bps: u64, key_pending: bool) -> u16 {
         self.since.get_or_insert(now);
         if !self.held
-            && self.affords_full(rate_bps)
+            && self.affords_full(now, rate_bps)
             && self
                 .full_transfer_us(rate_bps, key_pending)
                 .is_some_and(|t| t <= UP_WITHIN_US)
@@ -216,7 +234,7 @@ impl ScalePolicy {
             QUICK_IDLE_UP_WITHIN_US
         };
         if still.is_some_and(|t| t >= IDLE_AFTER_US)
-            && (long || self.affords_full(rate_bps))
+            && (long || self.affords_full(now, rate_bps))
             && self
                 .full_transfer_us(rate_bps, key_pending)
                 .is_some_and(|t| t <= within || self.recent_frame_fits(receipt))
@@ -271,15 +289,15 @@ impl ScalePolicy {
     /// 链路撑得住原尺寸的变化帧（[`UP_MIN_BPS_PER_MEGAPIXEL`]）。看码率估计；实测送达速度是链路本身的速度时
     /// 再和它取小的（被节奏限住的送达速度只说明“至少这么快”，见 [`PACED_SHARE_PERMILLE`]）。
     /// 还没有这个比例的关键帧、没测出送达速度时为假。
-    fn affords_full(&self, rate_bps: u64) -> bool {
+    fn affords_full(&self, now: Time, rate_bps: u64) -> bool {
         let (Some((_, _, pixels)), Some(delivered)) = (
             self.last_key.filter(|(p, _, _)| *p == self.permille),
             self.delivered_bps,
         ) else {
             return false;
         };
-        let need = pixels.saturating_mul(UP_MIN_BPS_PER_MEGAPIXEL) / 1_000_000;
-        let capacity = if self.link_limited {
+        let need = Self::full_rate(pixels);
+        let capacity = if self.link_limited && self.confirmed_until.is_none_or(|t| t < now) {
             rate_bps.min(delivered)
         } else {
             rate_bps
@@ -354,6 +372,25 @@ mod tests {
 
     /// 720p 的半分辨率：原尺寸 0.92 百万像素，变化时要约 600 kbps。
     const HALF_720P: (u16, u16) = (640, 360);
+
+    #[test]
+    fn later_packet_proof_expires_and_never_moves_to_the_next_key() {
+        let mut scale = ScalePolicy::new();
+        let key = |s: &mut ScalePolicy| {
+            s.on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
+            s.on_key_delivered(127_366, 51_000);
+        };
+        key(&mut scale);
+        scale.confirm_link(599_040, Time(500_000));
+        assert_eq!(scale.decide(Time(500_001), 1_050_000, false), 500);
+        scale.confirm_link(599_040, Time(650_000));
+        key(&mut scale);
+        assert_eq!(scale.decide(Time(550_000), 1_050_000, false), 500);
+        scale.confirm_link(599_040, Time(650_000));
+        assert_eq!(scale.decide(Time(650_000), 1_050_000, true), 500);
+        assert_eq!(scale.decide(Time(650_000), 599_039, false), 500);
+        assert_eq!(scale.decide(Time(650_000), 599_040, false), 1000);
+    }
 
     #[test]
     fn round_trip_is_not_counted_as_transfer() {
