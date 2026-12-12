@@ -2810,6 +2810,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod idle_restore;
+    #[cfg(feature = "one-batch")]
+    mod one_batch;
     mod stage_feedback;
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。
