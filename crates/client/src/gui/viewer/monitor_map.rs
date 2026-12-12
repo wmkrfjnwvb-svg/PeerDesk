@@ -6,20 +6,74 @@ use super::{font, options, space, text, Monitor, Palette, Strings, Weight};
 use crate::gui::theme::{font_id, radius, size};
 use eframe::egui::{self, vec2, Align2, Rect, Sense, Stroke, StrokeKind, Ui};
 
-fn label(s: &Strings, i: usize, d: &Monitor) -> String {
-    let name = if i == 0 {
+fn name(s: &Strings, i: usize) -> String {
+    let base = if i == 0 {
         s.primary_monitor
     } else {
         s.monitor_label
     };
+    format!("{base} {}", i + 1)
+}
+
+fn label(s: &Strings, i: usize, d: &Monitor) -> String {
     format!(
-        "{name} {}  ·  {}×{}  ({}, {})",
-        i + 1,
+        "{}  ·  {}×{}  ({}, {})",
+        name(s, i),
         d.width,
         d.height,
         d.x,
         d.y
     )
+}
+
+// 常用信息分两列。窄窗口及异常长的尺寸走可折行的单列按钮。
+// 在示意图上保留坐标供悬停核对，镜像屏仍使用本次握手的完整身份。
+fn row(
+    ui: &mut Ui,
+    p: &Palette,
+    s: &Strings,
+    i: usize,
+    d: &Monitor,
+    selected: bool,
+) -> egui::Response {
+    let title = name(s, i);
+    let extent = format!("{} × {}", d.width, d.height);
+    let width = (ui.available_width() - space::S4).max(1.);
+    let measure = |v: &str| {
+        ui.painter()
+            .layout_no_wrap(v.to_owned(), font_id(font::SMALL, Weight::Medium), p.ink)
+            .size()
+            .x
+    };
+    let columns = measure(&title) + measure(&extent) + space::S48 <= width;
+    let summary = if columns {
+        title
+    } else {
+        format!("{title}  ·  {extent}")
+    };
+    let button = egui::Button::selectable(selected, text(summary, font::SMALL, Weight::Medium))
+        .wrap()
+        .min_size(vec2(width, size::CONTROL_SMALL));
+    let response = ui.add(button);
+    if columns {
+        let ink = if selected { p.accent.text } else { p.muted };
+        ui.painter().text(
+            response.rect.right_center() - vec2(space::S12, 0.),
+            Align2::RIGHT_CENTER,
+            extent,
+            font_id(font::SMALL, Weight::Medium),
+            ink,
+        );
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            selected,
+            label(s, i, d),
+        )
+    });
+    response
 }
 
 pub(super) fn show(
@@ -57,13 +111,16 @@ pub(super) fn show(
         )
         .shrink(space::S2)
     };
+    ui.painter().rect_filled(preview, radius::CONTROL, p.bg);
     let mut highlight = response
         .hover_pos()
         .and_then(|at| map.tiles.iter().position(|t| tile_rect(t).contains(at)));
     if let Some((i, d)) = highlight.and_then(|i| list.get(i).map(|d| (i, d))) {
         response.on_hover_text(label(s, i, d));
     }
+    ui.add_space(space::S4);
     options::note(ui, p, s.switch_monitor_hint);
+    ui.add_space(space::S4);
     let gutter = options::scroll_gutter(ui);
     let remaining = panel.y - (ui.next_widget_position().y - top);
     let mut chosen = None;
@@ -72,16 +129,10 @@ pub(super) fn show(
         .min_scrolled_height(size::CONTROL_SMALL)
         .animated(false)
         .show(ui, |ui| {
-            ui.set_width((panel.x - gutter).max(1.));
+            ui.set_width((panel.x - gutter - space::S4).max(1.));
             for (i, d) in list.iter().enumerate() {
                 let selected = current == Some(i);
-                let row = egui::Button::selectable(
-                    selected,
-                    text(label(s, i, d), font::SMALL, Weight::Medium),
-                )
-                .wrap()
-                .min_size(vec2(ui.available_width(), size::CONTROL_SMALL));
-                let response = ui.add(row);
+                let response = row(ui, p, s, i, d, selected);
                 options::option_outline(ui, p, &response, highlight == Some(i));
                 if response.hovered() || (response.has_focus() && highlight.is_none()) {
                     highlight = Some(i);

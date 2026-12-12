@@ -520,11 +520,10 @@ fn monitor_preview_is_read_only_and_only_the_scrolled_row_selects_its_identity()
         let key = locate(&first, "16");
         assert!(key.is_positive());
         assert!(click(key.center()).is_none());
-        let active = locate(
-            &first,
-            &format!("{} 1  ·  800×600  (-800, 0)", s.primary_monitor),
-        );
+        let active = locate(&first, &format!("{} 1", s.primary_monitor));
         assert!(active.is_positive());
+        let extent = locate(&first, "800 × 600");
+        assert!(extent.is_positive() && extent.left() > active.right());
         assert!(click(active.center()).is_none());
         let (_, chosen) = draw(vec![
             Event::PointerMoved(active.center()),
@@ -540,11 +539,31 @@ fn monitor_preview_is_read_only_and_only_the_scrolled_row_selects_its_identity()
         }
         let (last, _) = draw(vec![]);
         assert_eq!(locate(&last, "16"), key);
-        let row = locate(
-            &last,
-            &format!("{} 16  ·  800×600  (-800, 0)", s.monitor_label),
-        );
+        let row = locate(&last, &format!("{} 16", s.monitor_label));
         assert!(row.is_positive());
         assert_eq!(click(row.center()), Some(monitor(16)));
+    }
+}
+
+#[test]
+fn narrow_monitor_rows_keep_resolution_and_index_together_without_overflow() {
+    use super::{monitor_map, Monitor};
+    for zh in [true, false] {
+        let w = Window::new(zh, vec2(192., 480.));
+        let monitor = Monitor::new("portrait", -1080, 10, 1080, 1920, 1.);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, w.area)),
+            ..Default::default()
+        };
+        let frame = w.ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let choice = monitor_map::show(ui, &w.palette, w.strings, w.area, None, &[monitor]);
+                assert!(choice.is_none());
+                assert!(ui.min_rect().right() <= w.area.x);
+            });
+        });
+        let label = format!("{} 1  ·  1080 × 1920", w.strings.primary_monitor);
+        let row = locate(&frame, &label);
+        assert!(row.is_positive() && row.right() <= w.area.x);
     }
 }
