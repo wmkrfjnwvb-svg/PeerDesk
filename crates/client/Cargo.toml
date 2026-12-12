@@ -7,6 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# 本地 MCP 的 JSON-RPC 消息和 PNG 图片内容。
+serde_json = "1"
+base64 = "0.22"
 log = "0.4"
 peerdesk-core.workspace = true
 peerdesk-net = { workspace = true, features = ["media", "soft", "portmap", "terminal", "trash"] }

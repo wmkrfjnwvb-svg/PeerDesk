@@ -749,10 +749,17 @@ async fn connect_async(args: ConnectArgs, out: &mut dyn Write) -> Result<Option<
         Target::Addr(_) | Target::Device { .. } => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
     };
     let node = Node::bind_first(&[bind, v4], &identity, &policy)?;
+    // 取消截图会直接丢弃 future，不能只依赖 await 后面的正常收尾路径。
+    struct CloseOnDrop<'a>(&'a Node);
+    impl Drop for CloseOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let closing = CloseOnDrop(&node);
     let result = connect_session(&node, &identity, &policy, args, upload, out).await;
-    // 无论成功失败，都等关闭通知送到对端再退出：
-    // 否则被控端要等到超时才知道这条连接没了，期间不能接待下一个连接。
-    node.close();
+    drop(closing);
+    // 常规收尾等关闭通知送达，避免对端一直等到超时。
     let _ = tokio::time::timeout(Duration::from_millis(500), node.wait_idle()).await;
     result
 }
@@ -960,7 +967,7 @@ fn type_line_events(line: &str) -> Vec<InputEvent> {
 
 /// 截图工具只从环境读取密码，沿用控制端握手和被控端的授权决定。
 /// 设备码要依赖服务器给出设备身份，工具模式要求调用方直接提供预期指纹。
-fn authorize_snapshot(args: &ConnectArgs) -> Result<&Path, Failure> {
+fn authorize_snapshot(args: &ConnectArgs) -> Result<(), Failure> {
     if args.send.is_some()
         || args.type_line.is_some()
         || !args.account.is_empty()
@@ -968,7 +975,6 @@ fn authorize_snapshot(args: &ConnectArgs) -> Result<&Path, Failure> {
     {
         return Err(Failure::Usage);
     }
-    let path = snapshot::output(args.snapshot.as_deref())?;
     let pin = args.pin.ok_or(Failure::PinRequired)?;
     if let Target::Device { server, device, .. } = args.target {
         if server.pin.is_none() || device != Lookup::Device(pin) {
@@ -978,39 +984,70 @@ fn authorize_snapshot(args: &ConnectArgs) -> Result<&Path, Failure> {
     if !matches!(&args.auth, Auth::Password(password) if !password.is_empty()) {
         return Err(Failure::AuthRequired);
     }
-    Ok(path)
+    Ok(())
 }
 
-fn remote_snapshot(args: &[String]) -> Result<snapshot::Saved, Failure> {
-    let values = snapshot::tool_args(
-        args,
-        &[
-            "--pin",
-            "--server",
-            "--server-pin",
-            "--device",
-            "--direct-only",
-            "--relay",
-            "--seconds",
-            "--snapshot",
-            "--region",
-        ],
-    )?;
+enum ScreenshotOutput {
+    File,
+    Mcp,
+}
+
+fn screenshot_args(args: &[String], output: ScreenshotOutput) -> Result<ConnectArgs, Failure> {
+    let mut allowed = vec![
+        "--pin",
+        "--server",
+        "--server-pin",
+        "--device",
+        "--direct-only",
+        "--relay",
+        "--seconds",
+    ];
+    let marker = match output {
+        ScreenshotOutput::File => {
+            allowed.extend(["--snapshot", "--region"]);
+            "--json"
+        }
+        ScreenshotOutput::Mcp => "--allow-screenshot",
+    };
+    let values = snapshot::tool_args(args, marker, &allowed)?;
     let mut parsed = parse_connect(&values).map_err(|_| Failure::Usage)?;
-    let path = authorize_snapshot(&parsed)?.to_owned();
-    let region = parsed.region;
+    authorize_snapshot(&parsed)?;
     parsed.snapshot_tool = true;
+    Ok(parsed)
+}
+
+async fn capture_snapshot(args: ConnectArgs) -> Result<Screen, Failure> {
     // 普通 CLI 会输出地址、指纹和诊断文字。工具只取解码后的画面。
-    let screen = runtime()
-        .and_then(|rt| rt.block_on(connect_async(parsed, &mut std::io::sink())))
+    connect_async(args, &mut std::io::sink())
+        .await
         .map_err(|err| {
             if matches!(err, NetError::PinMismatch { .. }) {
                 Failure::PinMismatch
             } else {
                 Failure::Session
             }
-        })?;
-    snapshot::save_new(screen.as_ref(), region, &path, snapshot::Source::Remote)
+        })?
+        .ok_or(Failure::NoFrame)
+}
+
+/// 启动时绑定一台已授权设备。只有工具实际调用才拨号，future 不能重复使用。
+pub(crate) fn mcp_capture(
+    args: &[String],
+) -> Result<impl std::future::Future<Output = Result<Screen, Failure>> + 'static, Failure> {
+    Ok(capture_snapshot(screenshot_args(
+        args,
+        ScreenshotOutput::Mcp,
+    )?))
+}
+
+fn remote_snapshot(args: &[String]) -> Result<snapshot::Saved, Failure> {
+    let parsed = screenshot_args(args, ScreenshotOutput::File)?;
+    let path = snapshot::output(parsed.snapshot.as_deref())?.to_owned();
+    let region = parsed.region;
+    let screen = runtime()
+        .map_err(|_| Failure::Session)?
+        .block_on(capture_snapshot(parsed))?;
+    snapshot::save_new(Some(&screen), region, &path, snapshot::Source::Remote)
 }
 
 /// `peerdesk connect`。
@@ -1234,6 +1271,31 @@ mod tests {
                 text,
                 "{\"version\":1,\"ok\":false,\"error\":\"invalid_arguments\"}\n"
             );
+        }
+    }
+
+    #[test]
+    fn mcp_requires_startup_consent_and_has_no_file_or_input_options() {
+        let fp = "ab".repeat(32);
+        assert!(mcp_capture(&strings(&["127.0.0.1:1", "--pin", &fp])).is_err());
+        for denied in [
+            "--snapshot",
+            "--region",
+            "--json",
+            "--password",
+            "--send",
+            "--type-line",
+            "--data-dir",
+        ] {
+            assert!(mcp_capture(&strings(&[
+                "--allow-screenshot",
+                "127.0.0.1:1",
+                "--pin",
+                &fp,
+                denied,
+                "private"
+            ]))
+            .is_err());
         }
     }
 
