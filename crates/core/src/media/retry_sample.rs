@@ -47,19 +47,38 @@ impl MediaSender {
 
     pub(super) fn retry_interval(&self, now: Time, fragment: (u32, u16)) -> u64 {
         let base = self.resend_after_us();
-        // 仅 H.264 正在补的关键帧在接收端享有更长的无进展时限。
-        // 普通增量帧可能在这次额外等待结束前作废，仍按原时钟恢复。
         if self.codec != crate::video::Codec::H264
-            || self.key_sent.is_none_or(|(id, _)| id != fragment.0)
-            || !self.resent.contains_key(&fragment)
             || self
                 .last_obs
                 .is_some_and(|o| o.feedback.recv_bytes_per_s != 0)
         {
             return base;
         }
+        let Some(Some(at)) = self.resent.get(&fragment) else {
+            return base;
+        };
         let queue = self.retry_sample.map_or(0, |sample| sample.queue(now));
-        base.max(self.rtt_us.saturating_add(queue))
+        if queue == 0 {
+            return base;
+        }
+        // 接收器给未完成关键帧更长的等待时间，其他帧至少留半个截止时间给后续重试。
+        if self.key_sent.is_some_and(|(id, _)| id == fragment.0) {
+            return base.max(self.rtt_us.saturating_add(queue));
+        }
+        if !self.sent_sibling_in_round(fragment, *at) {
+            return base;
+        }
+        base.max(self.rtt_us.saturating_mul(2).min(self.cfg.deadline_us / 2))
+    }
+
+    fn sent_sibling_in_round(&self, fragment: (u32, u16), at: Time) -> bool {
+        let frame = fragment.0;
+        self.resent
+            .range((frame, 0)..=(frame, u16::MAX))
+            .any(|(key, sent)| {
+                *key != fragment
+                    && sent.is_some_and(|t| t.micros().abs_diff(at.micros()) < self.rtt_us)
+            })
     }
 }
 
