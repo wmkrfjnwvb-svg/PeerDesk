@@ -9,7 +9,7 @@ const RANGE: u8 = 0x10;
 const RENORM: u32 = 1 << 24;
 const STEP: u16 = 24;
 
-fn area(width: usize, height: usize) -> Option<usize> {
+pub(super) fn area(width: usize, height: usize) -> Option<usize> {
     width
         .checked_mul(height)
         .filter(|&n| (1..=MAX_PIXELS).contains(&n))
@@ -234,7 +234,7 @@ const CRC32: [u32; 256] = {
     table
 };
 
-fn checksum(width: usize, height: usize, data: &[u8]) -> u32 {
+pub(super) fn checksum(width: usize, height: usize, data: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for byte in (width as u64)
         .to_le_bytes()
