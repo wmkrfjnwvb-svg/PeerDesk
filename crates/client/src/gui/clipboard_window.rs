@@ -60,11 +60,10 @@ impl PasteWindow {
         let ratio = fraction(done, total);
         let names = self.task.names();
         let mut open = true;
-        if cancelled || matches!(result, Some(Ok(()))) {
-            if self.finished.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(900)
-            {
-                return false;
-            }
+        if (cancelled || matches!(result, Some(Ok(()))))
+            && self.finished.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(900)
+        {
+            return false;
         }
         ctx.request_repaint_after(Duration::from_millis(80));
         let summary = if cancelled {

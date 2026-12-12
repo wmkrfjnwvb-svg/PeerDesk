@@ -3580,7 +3580,12 @@ impl App {
                     update::State::Failed(_) => s.check_update.to_owned(),
                     update::State::DownloadFailed { .. } => s.update_retry.to_owned(),
                     update::State::Opened(_) => s.update_install.to_owned(),
-                    _ => self.updater.state.label(s),
+                    update::State::Idle
+                    | update::State::Checking
+                    | update::State::UpToDate(_)
+                    | update::State::NoUpdates
+                    | update::State::Available(_)
+                    | update::State::Downloading { .. } => self.updater.state.label(s),
                 };
                 if primary_button(
                     ui,

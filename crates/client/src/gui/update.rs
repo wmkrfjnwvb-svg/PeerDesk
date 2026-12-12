@@ -324,12 +324,10 @@ impl Updater {
 
     /// 用户可以在“更多”里重新开始更新。弹窗只对同一个安装包提醒一次。
     pub(super) fn prompt(&self, in_session: bool) -> Option<&Manifest> {
-        match &self.state {
-            State::Available(m) if !in_session && self.dismissed.as_ref() != Some(&m.sha256) => {
-                Some(m)
-            }
-            _ => None,
-        }
+        let State::Available(m) = &self.state else {
+            return None;
+        };
+        (!in_session && self.dismissed.as_ref() != Some(&m.sha256)).then_some(m)
     }
 
     pub(super) fn dismiss_prompt(&mut self) {
