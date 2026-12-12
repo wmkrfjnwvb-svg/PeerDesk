@@ -1,7 +1,7 @@
 //! 仅在本地授权后启动的单窗口直连。没有平台屏幕、输入、音频或文件执行器。
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::Duration;
 
 use peerdesk_core::auth::Auth;
@@ -62,7 +62,8 @@ fn read_frame(reader: &mut impl Read, width: u16, height: u16) -> Option<Frame> 
 fn start(
     tx: watch::Sender<Option<Frame>>,
     stopped: oneshot::Sender<()>,
-) -> Result<Capture, NetError> {
+    viewer: Fingerprint,
+) -> Result<(Capture, ChildStdin), NetError> {
     let mut child = Capture(
         Command::new("/usr/bin/python3")
             .args([
@@ -73,11 +74,19 @@ fn start(
                 &HEIGHT.to_string(),
             ])
             .env_remove("PEERDESK_PASSWORD")
+            .env("GDK_BACKEND", "wayland")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| NetError::Io(format!("无法启动窗口采集：{e}")))?,
     );
+    // 仅通过私有管道把本次唯一观看设备指纹交给本机确认框。
+    let mut status = child
+        .0
+        .stdin
+        .take()
+        .ok_or_else(|| NetError::Io("无法显示共享状态".into()))?;
+    writeln!(status, "{}", to_hex(&viewer)).map_err(|e| NetError::Io(e.to_string()))?;
     let mut reader = child
         .0
         .stdout
@@ -95,7 +104,7 @@ fn start(
             let _ = stopped.send(());
         })
         .map_err(|e| NetError::Io(e.to_string()))?;
-    Ok(child)
+    Ok((child, status))
 }
 
 fn options(identity: &Identity, policy: &Policy) -> HostOptions {
@@ -106,6 +115,7 @@ fn options(identity: &Identity, policy: &Policy) -> HostOptions {
         .with(Caps::FEC_RS)
         .with(Caps::VIEW_SIZE);
     let mut opts = HostOptions::new(config, 30, Default::default());
+    opts.view_only = true;
     opts.permissions = Permissions {
         input: false,
         files: false,
@@ -128,11 +138,68 @@ async fn accept_viewer(node: &Node, viewer: Fingerprint) -> Result<Link, NetErro
     Ok(link)
 }
 
+async fn admit_window(
+    link: Link,
+    opts: HostOptions,
+    source: Window,
+) -> Result<Admission<Window>, NetError> {
+    // admit 已经校验原始 Hello 并改成被控端决定的用途，拒绝未受限的画面。
+    host::admit(link, opts, |purpose| async move {
+        if purpose == Purpose::VIEW_ONLY {
+            Ok(source)
+        } else {
+            Err("只允许观看窗口".into())
+        }
+    })
+    .await
+}
+
+async fn watch_once(
+    node: &Node,
+    viewer: Fingerprint,
+    opts: HostOptions,
+    source: Window,
+    status: &mut impl Write,
+) -> Result<u32, NetError> {
+    let link = accept_viewer(node, viewer).await?;
+    let admission = admit_window(link, opts, source).await?;
+    match admission {
+        Admission::Refused(reason) => Err(NetError::Connect(reason)),
+        Admission::Accepted(session, source) => {
+            status
+                .write_all(b"+")
+                .map_err(|_| NetError::Io("本机共享状态窗口已关闭".into()))?;
+            let report = session
+                .serve_picture(Box::new(source), Box::new(Discard))
+                .await?;
+            Ok(report.frames_sent)
+        }
+    }
+}
+
+async fn supervise(
+    node: &Node,
+    stopped: oneshot::Receiver<()>,
+    session: impl std::future::Future<Output = Result<u32, NetError>>,
+) -> Result<u32, NetError> {
+    let result = tokio::select! {
+        biased;
+        _ = stopped => Err(NetError::Io("窗口共享已停止，连接已关闭".into())),
+        result = session => result,
+    };
+    // 即使在等待 Hello 或画面静止时停止，也要通知对端；取消 Future 不保证关闭仍被任务持有的连接。
+    node.close();
+    let _ = tokio::time::timeout(Duration::from_millis(500), node.wait_idle()).await;
+    result
+}
+
 async fn serve(
     addr: SocketAddr,
     viewer: Fingerprint,
     source: Window,
     out: &mut dyn Write,
+    stopped: oneshot::Receiver<()>,
+    status: &mut impl Write,
 ) -> Result<(), NetError> {
     let identity = Identity::generate()?;
     let policy = Policy::recommended();
@@ -144,46 +211,27 @@ async fn serve(
         to_hex(&identity.fingerprint())
     );
     let _ = out.flush();
-    let link = accept_viewer(&node, viewer).await?;
-    let admission = host::admit(link, options(&identity, &policy), |purpose| async move {
-        if purpose == Purpose::PICTURE {
-            Ok(source)
-        } else {
-            Err("只允许观看窗口".into())
-        }
-    })
-    .await?;
-    match admission {
-        Admission::Refused(reason) => Err(NetError::Connect(reason)),
-        Admission::Accepted(session, source) => {
-            let report = session
-                .serve_picture(Box::new(source), Box::new(Discard))
-                .await?;
-            let _ = writeln!(out, "共享结束，已发送 {} 帧", report.frames_sent);
-            Ok(())
-        }
-    }
+    let session = watch_once(&node, viewer, options(&identity, &policy), source, status);
+    let frames = supervise(&node, stopped, session).await?;
+    let _ = writeln!(out, "共享结束，已发送 {frames} 帧");
+    Ok(())
 }
 
 async fn share(addr: SocketAddr, viewer: Fingerprint, out: &mut dyn Write) -> Result<(), NetError> {
     let _ = writeln!(
         out,
-        "请选择一个窗口，仅供 {} 观看。窗口内的所有内容均可被录制。按 Ctrl+C 停止。",
+        "请在系统中选择一个窗口，再确认允许 {} 观看。点击停止共享或按 Ctrl+C 结束。",
         to_hex(&viewer)
     );
     let _ = out.flush();
     let (tx, mut rx) = watch::channel(None);
     let (done, stopped) = oneshot::channel();
-    let _capture = start(tx, done)?;
+    let (_capture, mut status) = start(tx, done, viewer)?;
     tokio::time::timeout(Duration::from_secs(120), rx.changed())
         .await
         .map_err(|_| NetError::Timeout("等待窗口授权和首帧"))?
         .map_err(|_| NetError::Io("没有取得单窗口画面，请检查门户授权和 GStreamer 依赖".into()))?;
-    tokio::select! {
-        biased;
-        _ = stopped => Err(NetError::Io("窗口采集已结束，停止共享".into())),
-        result = serve(addr, viewer, Window(rx), out) => result,
-    }
+    serve(addr, viewer, Window(rx), out, stopped, &mut status).await
 }
 
 pub(crate) fn run(args: &[String], out: &mut dyn Write) -> u8 {
@@ -272,9 +320,63 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn pinned_viewer_gets_only_view_and_disconnects_on_stop_while_static() {
+        use peerdesk_core::crypto::Suite;
+        use peerdesk_core::proto::{Channel, Control, VERSION};
+        use peerdesk_net::stream::{read_control, write_control, write_kind, StreamKind};
+
+        let local = SocketAddr::from(([127, 0, 0, 1], 0));
+        let policy = Policy::recommended();
+        let host = Identity::generate().unwrap();
+        let viewer = Identity::generate().unwrap();
+        let server = Node::bind(local, &host, &policy).unwrap();
+        let client = Node::bind(local, &viewer, &policy).unwrap();
+        let (_held, rx) = watch::channel(Some(Frame::rgb(Screen::new(320, 180, 0x123456))));
+        let (stop, stopped) = oneshot::channel();
+        let mut status = Vec::new();
+        let session = watch_once(
+            &server,
+            viewer.fingerprint(),
+            options(&host, &policy),
+            Window(rx),
+            &mut status,
+        );
+        let receive = async {
+            let link = client
+                .connect(server.local_addr().unwrap(), Some(&host.fingerprint()))
+                .await
+                .unwrap();
+            let (mut send, mut recv) = link.open_stream().await.unwrap();
+            write_kind(&mut send, StreamKind::Control).await.unwrap();
+            let hello = Control::Hello {
+                version: VERSION,
+                device_id: viewer.device_id(),
+                caps: Caps::TRANSPORT_CC.with(Caps::FILE_BROWSE),
+                region: String::new(),
+                suites: vec![Suite::Aes256Gcm],
+                purpose: Purpose::PICTURE,
+            };
+            write_control(&mut send, &hello).await.unwrap();
+            assert!(matches!(read_control(&mut recv).await.unwrap(),
+                Control::Accept { purpose: Purpose::VIEW_ONLY, caps, .. } if !caps.has(Caps::FILE_BROWSE)));
+            while link.recv().await.unwrap().0.channel != Channel::Video {}
+            stop.send(()).unwrap();
+            let _ = link.closed().await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(supervise(&server, stopped, session), receive)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(NetError::Io(_))));
+        assert_eq!(status, b"+");
+    }
+
     #[test]
     fn no_desktop_services() {
         let opts = options(&Identity::generate().unwrap(), &Policy::recommended());
+        assert!(opts.view_only, "必须协商仅观看协议");
         let p = opts.permissions;
         assert!(!(p.input || p.files || p.terminal || p.clipboard || p.audio));
         assert!(!opts.session.caps.has(Caps::FILE_BROWSE));
