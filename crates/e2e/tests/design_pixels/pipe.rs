@@ -27,6 +27,9 @@ pub(super) struct Pipe {
     pub tx: MediaSender,
     rx: MediaReceiver,
     decode: DecodeWorker,
+    // 记录真实码流中的片头。只用于排查停补位置，不参与质量评分。
+    reader: SliceQp,
+    pub slice_qp: Option<u8>,
     seq: u32,
     dirty: bool,
 }
@@ -51,6 +54,8 @@ impl Pipe {
             tx,
             rx: MediaReceiver::detached(Time::ZERO, config.deadline_us),
             decode: DecodeWorker::new(Box::new(H264Decoder::new()?)),
+            reader: SliceQp::new(),
+            slice_qp: None,
             seq: 0,
             dirty: false,
         })
@@ -81,6 +86,7 @@ impl Pipe {
                 if shown.is_some() || job.frame_id != self.tx.stats().frames {
                     return Err("同步回送帧号与当前原稿不匹配".into());
                 }
+                self.slice_qp = self.reader.frame(&job.data).qp;
                 let picture = self.decode.decode(&job)?.ok_or("软件回解未交出画面")?;
                 shown = Some(picture.to_screen()?);
                 self.rx.decode_succeeded();

@@ -123,13 +123,14 @@ struct Reading {
     size: (u16, u16),
     totals: peerdesk_core::media::SenderStats,
     error: Errors,
+    slice_qp: Option<u8>,
 }
 
 impl Reading {
     fn csv(&self) -> String {
         let stats = self.totals;
         format!(
-            "{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{}",
             self.tick,
             stats.frames,
             stats.keyframes,
@@ -137,7 +138,9 @@ impl Reading {
             self.size.1,
             stats.video_bytes,
             stats.wire_bytes,
-            self.error.csv()
+            self.error.csv(),
+            self.slice_qp
+                .map_or_else(|| "NA".to_owned(), |qp| qp.to_string())
         )
     }
 }
@@ -172,6 +175,7 @@ fn run(
             tick,
             size: (frame.width(), frame.height()),
             totals: pipe.tx.stats(),
+            slice_qp: pipe.slice_qp,
             error: compare(&chart, &source, &frame)?,
         });
         if tick >= STOP {
@@ -194,7 +198,7 @@ fn report(
 ) -> Result<()> {
     if let Some(dir) = dir {
         let mut csv = std::fs::File::create(dir.join("frames.csv"))?;
-        writeln!(csv,"tick,frames,keys,width,height,video_bytes,body_bytes,text_y,line_c,edge_c,gray_y,gray_c")?;
+        writeln!(csv,"tick,frames,keys,width,height,video_bytes,body_bytes,text_y,line_c,edge_c,gray_y,gray_c,slice_qp")?;
         for reading in readings {
             writeln!(csv, "{}", reading.csv())?;
         }
