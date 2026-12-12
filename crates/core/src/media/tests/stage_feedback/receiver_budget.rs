@@ -405,3 +405,21 @@ fn recent_decodes_do_not_expire_just_because_the_queued_frames_are_old() {
     tx.on_tick(Time(1_260_000));
     assert_eq!(tx.fps(), 120);
 }
+
+#[cfg(feature = "receiver-work")]
+#[test]
+fn only_a_live_budget_can_distinguish_local_queue_from_late_feedback() {
+    let (mut tx, mut latest, ids) = overloaded();
+    tx.on_tick(Time(390_000));
+    for (offset, id) in ids.into_iter().skip(4).enumerate() {
+        let n = u64::try_from(offset).unwrap();
+        // 远端回报中有长排队，但本次已失联超过 250 ms。不能凭陈旧的同组记录重建。
+        report(
+            &mut tx,
+            &mut latest,
+            Time(700_000 + 20_000 * n),
+            picture(id, 500_000 + 10_000 * n, 20_000),
+        );
+        assert_eq!(tx.fps(), 120);
+    }
+}

@@ -98,7 +98,13 @@ impl ReceiverBudget {
 }
 
 impl Sample {
-    fn fresh(now: Time, submitted: Time, record: Record, age: DurationUs) -> Option<Self> {
+    fn fresh(
+        now: Time,
+        submitted: Time,
+        record: Record,
+        age: DurationUs,
+        continuing: bool,
+    ) -> Option<Self> {
         let Record::ReceiveDone {
             identity,
             result: DecodeResult::Picture,
@@ -113,18 +119,24 @@ impl Sample {
         let service = service.get()?;
         let age = u64::from(age.get()?);
         let elapsed = now.since(submitted);
+        // 首次建立预算必须拿到及时的样本。保持同一已经确认的瓶颈时，
+        // 串行解码前的等待不代表回报本身陈旧。继续限制回传和服务时间，
+        // 并保持驻留、总时间自洽、连续三份、断联和格式变化时的原有保护。
+        let origin = if cfg!(feature = "receiver-work") && continuing {
+            submitted.plus(u64::from(queue))
+        } else {
+            submitted
+        };
         if identity.header.key
             || service == 0
             || service > MAX_SERVICE_US
             || age >= FRESH_US
-            || elapsed >= SUBMIT_LIMIT_US
+            || now.since(origin) >= SUBMIT_LIMIT_US
             || u64::from(queue) + u64::from(service) + age > elapsed
         {
             return None;
         }
-        let expires = submitted
-            .plus(SUBMIT_LIMIT_US)
-            .min(now.plus(FRESH_US - age));
+        let expires = origin.plus(SUBMIT_LIMIT_US).min(now.plus(FRESH_US - age));
         Some(Self {
             queue,
             service,
@@ -175,11 +187,11 @@ impl FpsGovernor {
         {
             return None;
         }
-        let Some(sample) = Sample::fresh(now, submitted, record, age) else {
+        let was_limited = self.receiver.cadence.is_some();
+        let Some(sample) = Sample::fresh(now, submitted, record, age, was_limited) else {
             self.receiver.history = [None; 2];
             return None;
         };
-        let was_limited = self.receiver.cadence.is_some();
         self.receiver.update(
             now,
             sample,
