@@ -6636,3 +6636,58 @@ mod view_picture_tests {
         assert_eq!(restored.picture.unwrap().max_bps, 12_000_000);
     }
 }
+
+#[cfg(all(test, feature = "flight-horizon"))]
+mod flight_window_tests {
+    use super::*;
+
+    fn waiting_for_166() -> MediaSender {
+        let mut tx = MediaSender::detached(
+            SenderConfig {
+                start_bps: 191896,
+                min_bps: 100000,
+                ..SenderConfig::default()
+            },
+            Codec::H264,
+        );
+        tx.rtt_us = 52_000;
+        tx.set_reports(true);
+        tx.unacked.push_back((166, Time(17_033_163), 6521));
+        tx
+    }
+
+    fn report(queue: u32, rate: u32) -> Feedback {
+        Feedback {
+            floor: 165,
+            delivered: 1,
+            queue_delay_us: queue,
+            recv_bytes_per_s: rate,
+            ..Feedback::default()
+        }
+    }
+
+    #[test]
+    fn a_measured_queue_outlives_the_fixed_recent_window() {
+        let mut tx = waiting_for_166();
+        tx.on_feedback(Time(17_208_000), &report(144_365, 24850));
+        // ms-02683 种子 4。此刻 166 的首包尚未到达，167 已经准备发送。
+        assert!(tx.in_flight_full(Time(17_233_161)));
+        assert!(!tx.in_flight_full(Time(17_400_000)));
+    }
+
+    #[test]
+    fn measured_drain_and_real_delivery_release_the_window() {
+        let mut tx = waiting_for_166();
+        tx.on_feedback(Time(17_208_000), &report(144_365, 24850));
+        tx.on_feedback(Time(17_230_000), &report(0, 11000));
+        assert!(!tx.in_flight_full(Time(17_233_161)));
+        let mut tx = waiting_for_166();
+        let received = Feedback {
+            floor: 166,
+            ..report(144_365, 24850)
+        };
+        tx.on_feedback(Time(17_208_000), &received);
+        assert_eq!(tx.in_flight(), 0);
+        assert!(!tx.in_flight_full(Time(17_233_161)));
+    }
+}

@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [features]
+flight-horizon = ["peerdesk-core/flight-horizon"]
 clear-start = ["peerdesk-media/clear-start"]
 
 [dependencies]
