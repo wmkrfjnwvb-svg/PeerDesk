@@ -451,6 +451,7 @@ fn len64(clip: &Clip) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// 只实现必需方法的剪贴板：`note` 用默认实现。
     struct Plain;
@@ -495,5 +496,97 @@ mod tests {
             memory.sample(true),
             Sample::Read(Some(Copied::Clip(copied)))
         );
+    }
+
+    #[derive(Default)]
+    struct ChangingClipboard {
+        clipboard: MemClipboard,
+        samples: AtomicUsize,
+        reads: AtomicUsize,
+    }
+
+    impl SystemClipboard for ChangingClipboard {
+        fn change_count(&self) -> u64 {
+            if self.clipboard.change_count() == 0 {
+                return 0;
+            }
+            // 第一代由远端写入。第二代空白。第三代查询格式时正好切换到文件，
+            // 必须反复采样同一代，最后读到的文本与远端刚写入的内容一致。
+            match self.samples.load(Ordering::Relaxed) {
+                0 => 2,
+                1..=3 => 3,
+                _ => 4,
+            }
+        }
+        fn read(&self) -> Option<Copied> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.clipboard.read()
+        }
+        fn write(&self, clip: &Clip) -> Result<u64, String> {
+            self.clipboard.write(clip)
+        }
+        fn sample(&self, defer: bool) -> Sample {
+            assert!(defer);
+            Sample::Read(match self.samples.fetch_add(1, Ordering::Relaxed) {
+                0 => None,
+                1 => Some(Copied::Clip(Clip {
+                    kind: ClipKind::Files,
+                    data: vec![1],
+                })),
+                2 => Some(Copied::TooLarge {
+                    kind: ClipKind::Files,
+                    size: 30_000_000,
+                }),
+                3 => self.clipboard.read(),
+                _ => Some(Copied::Clip(Clip::text("after"))),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_paste_retries_format_races_without_echoing_text_or_sending_stale_files() {
+        let (ctrl, host, _c, _h) = crate::files::tests::loopback().await;
+        let clipboard = Arc::new(ChangingClipboard::default());
+        let (mut tx, mut rx) = ctrl.open_stream().await.unwrap();
+        let mut sender = Sender::new(Limits::DEFAULT);
+        assert_eq!(sender.offer(&Clip::text("before")), Offered::Sending);
+        while let Some(msg) = sender.next_msg() {
+            tx.write_all(&msg.frame()).await.unwrap();
+        }
+        let (back, incoming) = host.accept_stream().await.unwrap();
+        let gate = SideGate::new(Arc::new(host), None);
+        let sync = negotiated(
+            back,
+            incoming,
+            clipboard.clone(),
+            Limits::DEFAULT,
+            true,
+            gate,
+            Some(Side::Host { files: true }),
+        );
+        let peer = async {
+            let mut wire = Deframer::default();
+            let mut receiver = Receiver::new(Limits::DEFAULT);
+            let mut buf = [0u8; 512];
+            loop {
+                let n = rx.read(&mut buf).await.unwrap().unwrap();
+                for msg in wire.push(&buf[..n]).unwrap() {
+                    assert!(!matches!(msg, ClipMsg::Files(_) | ClipMsg::TooLarge { .. }));
+                    if let Some(delivered) = receiver.on_msg(msg).unwrap() {
+                        assert_eq!(delivered, Received::Clip(Clip::text("after")));
+                        tx.finish().unwrap();
+                        return;
+                    }
+                }
+            }
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(sync, peer) })
+                .await
+                .unwrap();
+        result.unwrap();
+        assert_eq!(clipboard.samples.load(Ordering::Relaxed), 5);
+        assert_eq!(clipboard.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(clipboard.clipboard.get(), Some(Clip::text("before")));
     }
 }

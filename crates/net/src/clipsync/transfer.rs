@@ -237,4 +237,18 @@ mod tests {
         task.cancel();
         assert_eq!(task.check_batch(&batch), Err("已取消".into()));
     }
+
+    #[tokio::test]
+    async fn file_link_from_another_peer_is_rejected_before_transfer() {
+        let (picture, other, _c, _h) = crate::files::tests::loopback().await;
+        let task = FileTransfer::new(vec!["one".into()], true, 0);
+        // 同一回环的两端分别认证了不同身份。文件连接与画面必须认证同一端。
+        task.attach(Arc::new(other));
+        let direction = Direction::Receive(Vec::new(), PathBuf::new());
+        assert_eq!(
+            task.run(&picture, direction).await,
+            Err("文件连接和画面来自不同的设备".into())
+        );
+        assert_eq!(task.bytes(), (0, 0));
+    }
 }
