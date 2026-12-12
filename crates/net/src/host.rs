@@ -121,6 +121,34 @@ pub trait InputSink: Send {
     fn inject(&mut self, event: &InputEvent);
 }
 
+// 画面任务在等待时也可能被取消。输入去向和按下记录一起归本次会话所有。
+struct SessionInput {
+    sink: Box<dyn InputSink>,
+    keys: KeyState,
+}
+
+impl SessionInput {
+    fn new(sink: Box<dyn InputSink>) -> Self {
+        Self {
+            sink,
+            keys: KeyState::new(),
+        }
+    }
+
+    fn inject(&mut self, event: &InputEvent) {
+        self.keys.apply(event);
+        self.sink.inject(event);
+    }
+}
+
+impl Drop for SessionInput {
+    fn drop(&mut self) {
+        for event in self.keys.release_all() {
+            self.sink.inject(&event);
+        }
+    }
+}
+
 /// 控制端被允许做什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Permissions {
@@ -705,7 +733,7 @@ impl Accepted {
     pub async fn serve_picture(
         self,
         mut source: Box<dyn ScreenSource>,
-        mut sink: Box<dyn InputSink>,
+        sink: Box<dyn InputSink>,
     ) -> Result<HostReport, NetError> {
         let Accepted {
             link,
@@ -734,7 +762,7 @@ impl Accepted {
             source.on_new_frame(Arc::new(move || wake.notify_one()));
         }
         let mut receiver = InputReceiver::new();
-        let mut keys = KeyState::new();
+        let mut input = SessionInput::new(sink);
         let mut file_tasks: Vec<JoinHandle<Result<Vec<FileResult>, NetError>>> = Vec::new();
         // 会话结束时通知剪贴板同步停下（它的流要等连接关闭才会断）。
         let (stop_clip, clip_stopped) = tokio::sync::watch::channel(false);
@@ -865,8 +893,7 @@ impl Accepted {
                                 let count = u64::try_from(events.len()).unwrap_or(u64::MAX);
                                 if opts.permissions.input {
                                     for event in &events {
-                                        keys.apply(event);
-                                        sink.inject(event);
+                                        input.inject(event);
                                     }
                                     if events.iter().any(peerdesk_core::reaction::counts) {
                                         stamper.injected(link.now(), receiver.next_expected());
@@ -1298,10 +1325,8 @@ impl Accepted {
                 reason,
             ));
         }
-        // 无论会话怎么结束，都把还按着的键和鼠标按键释放掉。
-        for event in keys.release_all() {
-            sink.inject(&event);
-        }
+        // 正常退出也要在等待网络收尾之前放开键鼠。
+        drop(input);
         frame_log.flush();
         let bye = session.close(link.now(), &mut tracer);
         let _ = write_control(&mut ctrl_send, &bye).await;
@@ -1625,6 +1650,51 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
 mod tests {
     use super::*;
     use peerdesk_core::Error;
+
+    #[test]
+    fn cancelling_a_picture_releases_only_its_still_held_inputs() {
+        use std::future::Future;
+        use std::sync::mpsc;
+        use std::task::{Context, Waker};
+
+        struct RecordingInput(mpsc::Sender<InputEvent>);
+        impl InputSink for RecordingInput {
+            fn inject(&mut self, event: &InputEvent) {
+                let _ = self.0.send(event.clone());
+            }
+        }
+
+        let run = |events: Vec<InputEvent>, cancel: bool| {
+            let (tx, rx) = mpsc::channel();
+            let sink = RecordingInput(tx);
+            let mut task = Box::pin(async move {
+                let mut input = SessionInput::new(Box::new(sink));
+                for event in &events {
+                    input.inject(event);
+                }
+                if cancel {
+                    std::future::pending::<()>().await;
+                }
+                drop(input);
+            });
+            let mut cx = Context::from_waker(Waker::noop());
+            assert_eq!(task.as_mut().poll(&mut cx).is_pending(), cancel);
+            drop(task);
+            rx.try_iter().collect::<Vec<_>>()
+        };
+        let key = |down| InputEvent::Key { code: 0xe0, down };
+        let button = |down| InputEvent::MouseButton { button: 0, down };
+        for cancel in [true, false] {
+            let pressed = vec![key(true), key(true), button(true)];
+            let mut expected = pressed.clone();
+            expected.extend([key(false), button(false)]);
+            assert_eq!(run(pressed, cancel), expected);
+
+            let released = vec![key(true), button(true), InputEvent::ReleaseAll];
+            assert_eq!(run(released.clone(), cancel), released);
+            assert!(run(Vec::new(), cancel).is_empty());
+        }
+    }
 
     #[test]
     fn clear_start_requires_local_opt_in_and_current_session_caps() {
