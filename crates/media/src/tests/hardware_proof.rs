@@ -114,3 +114,114 @@ fn no_reports_preserve_the_original_hardware_bytes() {
     assert!(got.payload == raw.payload && enc.timing().hardware);
     assert!(!verify_first_idr(&rgb, &got.payload).unwrap().is_sharp());
 }
+
+#[test]
+fn one_readback_for_hardware_or_fallback_and_none_on_legacy_direct() {
+    let cases: [(HardwareOpener, bool); 4] = [
+        (hardware::<20>, true),
+        (hardware::<48>, false),
+        (fake_rejects_first, false),
+        (fake_none, false),
+    ];
+    for (open, stays) in cases {
+        let nv12 = gpu_frame(320, 192).read_nv12().unwrap();
+        let reference = verified_idr::Reference::readback(&nv12, (320, 192)).unwrap();
+        let gpu = Arc::new(TestGpuFrame::new(nv12));
+        let mut enc = strict(open);
+        let first = enc
+            .encode_frame(1, &Frame::Gpu(gpu.clone()), true, 100_000)
+            .unwrap()
+            .unwrap();
+        assert!(first.key && reference.verify(&first.payload).unwrap().is_sharp());
+        assert!(!enc.verify_start);
+        assert_eq!(enc.timing().hardware, stays);
+        assert_eq!(enc.timing().input, InputPath::Readback);
+        assert_eq!(gpu.reads(), 1);
+    }
+
+    let old = gpu_frame(320, 192);
+    let mut enc = ClearStart::negotiated(false)
+        .encoder_with_hardware_proof(H264Encoder::new(30).with_hardware(fake_direct));
+    let first = enc
+        .encode_frame(1, &Frame::Gpu(old.clone()), true, 100_000)
+        .unwrap()
+        .unwrap();
+    assert!(first.key && enc.timing().hardware);
+    assert_eq!(old.reads(), 0);
+}
+
+#[test]
+fn scaled_rgb_and_descriptions_are_not_first_picture_evidence() {
+    let rgb = picture(320, 192);
+    let mut enc = strict(hardware::<20>);
+    enc.set_scale(500);
+    assert!(enc.encode(1, &rgb, true, 100_000).is_err());
+    enc.set_scale(1000);
+    let desc = content::describe(&rgb, 1, &[1000]).unwrap();
+    assert!(enc.encode_described(2, &desc, true, 100_000).is_err());
+    assert!(enc.verify_start && enc.hw.is_none() && enc.encoded_size.is_none());
+    let first = enc.encode(3, &rgb, true, 100_000).unwrap().unwrap();
+    assert!(verify_first_idr(&rgb, &first.payload).unwrap().is_sharp());
+    let mut late = ClearStart::negotiated(true).encoder_with_hardware_proof(enc);
+    assert!(late.encode(4, &rgb, false, 100_000).is_err());
+}
+
+#[test]
+fn previously_queued_hardware_output_is_never_a_verified_submission() {
+    let rgb = picture(320, 192);
+    let mut old = H264Encoder::new(30).with_hardware(fake_holds_back);
+    assert!(old.encode(1, &rgb, true, 100_000).unwrap().is_none());
+    assert_eq!(old.hw_sent.len(), 1);
+    let mut enc = ClearStart::negotiated(true).encoder_with_hardware_proof(old);
+    let current = Screen::new(320, 192, 0x111111);
+    let first = enc.encode(2, &current, true, 100_000).unwrap().unwrap();
+    assert!(verify_first_idr(&current, &first.payload)
+        .unwrap()
+        .is_sharp());
+    assert!(enc.hw.is_none() && enc.hw_sent.is_empty() && enc.hw_sent_qp.is_empty());
+}
+
+#[test]
+fn two_failed_backends_do_not_publish_or_expire_the_check() {
+    use crate::fake::{FakeBackend, FakeConfig, ManualClock};
+    let invalid =
+        FakeBackend::with_default_model(FakeConfig::like_openh264(), Arc::new(ManualClock::new()));
+    let mut enc = strict(hardware::<48>).with_soft_backend(Box::new(invalid));
+    let rgb = picture(320, 192);
+    assert!(enc.encode(1, &rgb, true, 100_000).is_err());
+    assert!(enc.verify_start && enc.encoded_size.is_none() && enc.hw.is_none());
+    let mut enc = enc.with_soft_backend(Box::new(soft::OpenH264Backend::new()));
+    let next = Screen::new(320, 192, 0xeeeeee);
+    let first = enc.encode(2, &next, true, 100_000).unwrap().unwrap();
+    assert!(verify_first_idr(&next, &first.payload).unwrap().is_sharp());
+}
+
+#[test]
+#[ignore = "仅报告模拟硬件调用的墙钟及首图开销，不能推断真机成本"]
+fn hardware_proof_cost() {
+    use std::io::Write;
+    let rgb = picture(1280, 720);
+    let cases: [(HardwareOpener, u8); 2] = [(hardware::<20>, 20), (hardware::<48>, 48)];
+    for (open, qp) in cases {
+        for round in 0..8 {
+            for enabled in [round % 2 == 0, round % 2 != 0] {
+                let mut enc = if enabled {
+                    strict(open)
+                } else {
+                    ClearStart::negotiated(true).encoder(H264Encoder::new(30).with_hardware(open))
+                };
+                let start = std::time::Instant::now();
+                let first = enc.encode(1, &rgb, true, 100_000).unwrap().unwrap();
+                let elapsed = micros_since(start);
+                let score = verify_first_idr(&rgb, &first.payload).unwrap();
+                assert!(!enabled || score.is_sharp());
+                if round > 0 {
+                    writeln!(std::io::stdout().lock(),
+                        "requested={qp} enabled={enabled} hardware={} soft={} qp={} bytes={} db={:.6} us={elapsed}",
+                        enc.timing().hardware, enc.soft_token, enc.timing().qp.unwrap(),
+                        first.payload.len(), score.luma_psnr()).unwrap();
+                }
+            }
+        }
+    }
+}
