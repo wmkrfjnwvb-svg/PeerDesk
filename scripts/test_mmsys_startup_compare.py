@@ -54,14 +54,16 @@ class Compare(unittest.TestCase):
         return rows[0]
 
     def test_pair_by_pinned_world_and_gate_each_cost_independently(self):
-        self.assertEqual(self.compare(0)["failed"], "0")
+        same = self.compare(0)
+        self.assertEqual((same["failed"], same["changed_fields"]), ("0", ""))
         row = self.compare(1, after=dict(first_picture_ms=900, sharp_ms=900, first_shown_psnr="38.99999999999999999",
                                          sent_datagram_bytes=250001, sent_datagram_bps=250001*8e6/9999900))
         self.assertEqual(row["delta_first_picture_ms"], "-99")
         self.assertEqual(row["delta_sent_datagram_bytes"], "1")
         self.assertEqual(row["worse_first_shown_psnr"], "1")
         self.assertEqual(row["worse_sent_datagram_bytes"], "1")
-        self.compare(1, after=dict(capture_to_display_p95_ms=1000))
+        changed = self.compare(1, after=dict(capture_to_display_p95_ms=1000))
+        self.assertEqual(changed["changed_fields"], "capture_to_display_p95_ms")
 
     def test_deadlines_and_loss_of_a_previously_clear_start(self):
         row = self.compare(1, before=dict(first_picture_ms=3000, sharp_ms=3000),

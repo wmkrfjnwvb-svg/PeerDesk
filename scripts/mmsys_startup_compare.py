@@ -86,9 +86,15 @@ def analyze(args):
     for name, world_hash, case, _ in B.worlds(args.manifest):
         if name not in before or name not in after:
             raise ValueError(f"missing paired world {name}")
-        old = checked(before.pop(name), args.before_arm, world_hash)
-        new = checked(after.pop(name), args.after_arm, world_hash)
-        yield compare(case, old, new)
+        a, b = before.pop(name), after.pop(name)
+        if a.keys() != b.keys():
+            raise ValueError(f"{name}: columns differ across experiments")
+        old = checked(a, args.before_arm, world_hash)
+        new = checked(b, args.after_arm, world_hash)
+        pair = compare(case, old, new)
+        # List all exported changes, even improvements and changes outside the startup columns.
+        pair["changed_fields"] = " ".join(k for k in a if k != "first_flight" and a[k] != b[k])
+        yield pair
     if before or after:
         raise ValueError("extra worlds in startup experiment")
 
