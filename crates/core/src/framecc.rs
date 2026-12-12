@@ -240,6 +240,7 @@ impl FrameCc {
     /// 从 `start_bps` 起步。
     #[must_use]
     pub fn new(profile: Profile, start_bps: u64, min_bps: u64, max_bps: u64) -> Self {
+        let min_bps = min_bps.min(max_bps);
         Self {
             profile,
             min_bps,
@@ -1567,6 +1568,21 @@ mod tests {
 #[cfg(test)]
 mod view_picture_tests {
     use super::*;
+
+    #[test]
+    fn inverted_initial_bounds_follow_the_same_ceiling_as_reconfiguration() {
+        for ceiling in [0, 500_000] {
+            let mut direct = FrameCc::new(Profile::STABLE, 800_000, 900_000, ceiling);
+            let mut changed = FrameCc::new(Profile::STABLE, 800_000, 0, 2_000_000);
+            changed.set_bounds(900_000, ceiling);
+            for cc in [&mut direct, &mut changed] {
+                assert_eq!(cc.capacity_bps(), ceiling);
+                assert_eq!(cc.rate_bps(), ceiling);
+                cc.on_sample(Sample::Probed(1_000_000));
+                assert_eq!(cc.capacity_bps(), ceiling);
+            }
+        }
+    }
 
     #[test]
     fn viewer_picture_limits_preserve_history_and_restore_room_without_a_jump() {
