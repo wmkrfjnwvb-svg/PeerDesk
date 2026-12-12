@@ -11,6 +11,7 @@ struct DisplayPanel: View {
         NavigationStack {
             Form {
                 inputSection
+                if let monitors = controls.monitors { monitorSection(monitors) }
                 if controls.available.picture {
                     Section {
                         option("Usage mode", icon: "slider.horizontal.3", controls.mode, DisplayChange.mode)
@@ -72,6 +73,67 @@ struct DisplayPanel: View {
         .tint(.cyan)
         .preferredColorScheme(.dark)
         .presentationDragIndicator(.visible)
+    }
+
+    private func monitorSection(_ list: MonitorList) -> some View {
+        Section {
+            NavigationLink {
+                List {
+                    Section {
+                        ForEach(Array(list.screens.enumerated()), id: \.offset) { index, screen in
+                            monitorRow(screen, index: index, list: list)
+                        }
+                    } footer: {
+                        if controls.access == .control {
+                            Text("Switching reconnects the session. Tap the target window before typing.")
+                        } else {
+                            Text("Switching reconnects the session.")
+                        }
+                    }
+                }
+                .navigationTitle("Switch display")
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Switch display")
+                        Text("Viewing display \(list.active + 1) of \(list.screens.count)")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "rectangle.on.rectangle")
+                }
+                .frame(minHeight: 44)
+            }
+        }
+    }
+
+    private func monitorRow(_ screen: MonitorList.Screen, index: Int, list: MonitorList) -> some View {
+        let active = index == list.active
+        return Button {
+            if session.selectMonitor(generation: list.generation, index: index) {
+                dismiss()
+            } else {
+                rejected = true
+            }
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Display \(index + 1)").foregroundStyle(.primary)
+                    Text(verbatim: "\(screen.width) × \(screen.height)  ·  X \(screen.x)  Y \(screen.y)")
+                        .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if active {
+                    Image(systemName: "checkmark").foregroundStyle(.cyan)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(active)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private var inputSection: some View {
