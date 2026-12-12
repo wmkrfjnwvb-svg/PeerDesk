@@ -54,7 +54,7 @@ def read_events(path, names, flight):
                 or int(before) != (flight if start else result[name][-1][1])):
             raise ValueError(f"{path}:{line}: inconsistent first-flight events")
         last[name] = int(at)
-        # Start is logged on feedback drain, long after encoding. Initial pace applies from FIRST.
+        # Old traces printed the first feedback time. Both formats use the seed clock at FIRST.
         result[name].append((0 if start else int(at), int(after)))
     if last.keys() != result.keys():
         raise ValueError("missing first-flight events")
