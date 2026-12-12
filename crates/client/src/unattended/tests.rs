@@ -38,6 +38,7 @@ fn decides_per_session() {
 #[derive(Default)]
 struct Log {
     spawned: Vec<u32>,
+    spawn_steps: Vec<usize>,
     killed: usize,
     sas: usize,
 }
@@ -59,6 +60,7 @@ struct FakeSystem {
     sessions: Vec<Option<u32>>,
     step: usize,
     fail_spawn: bool,
+    online_at: Option<PathBuf>,
     log: Arc<Mutex<Log>>,
     stop: Arc<AtomicBool>,
     last: Option<Arc<AtomicBool>>,
@@ -92,7 +94,20 @@ impl System for FakeSystem {
         if self.fail_spawn {
             return Err("拒绝访问".into());
         }
-        self.log.lock().unwrap().spawned.push(session);
+        let mut log = self.log.lock().unwrap();
+        log.spawned.push(session);
+        log.spawn_steps.push(self.step);
+        if let Some(base) = &self.online_at {
+            write_status(
+                base,
+                &Status {
+                    running: true,
+                    code: Some(123_456_789),
+                    detail: "等待连接".into(),
+                },
+            )
+            .unwrap();
+        }
         let alive = Arc::new(AtomicBool::new(true));
         self.last = Some(Arc::clone(&alive));
         Ok(FakeChild(alive, Arc::clone(&self.log)))
@@ -107,6 +122,7 @@ fn fake(sessions: Vec<Option<u32>>) -> FakeSystem {
         sessions,
         step: 0,
         fail_spawn: false,
+        online_at: None,
         log: Arc::default(),
         stop: Arc::default(),
         last: None,
@@ -145,6 +161,7 @@ fn supervisor_respawns_a_crashed_agent_after_a_pause() {
     let log = sys.log.lock().unwrap();
     // 崩了以后等冷却期满才重拉（不会每 200 ms 拉一次）
     assert_eq!(log.spawned, [3, 3]);
+    assert_eq!(log.spawn_steps, [1, 11]);
     // 服务停止时结束正在跑的代理
     assert_eq!(log.killed, 1);
 }
@@ -159,6 +176,68 @@ fn supervisor_reports_why_the_agent_did_not_start() {
     let status = read_status(&base).unwrap();
     assert!(!status.running);
     assert!(status.detail.contains("拒绝访问"), "{}", status.detail);
+}
+
+#[test]
+fn crash_does_not_delay_a_different_session_or_forward_old_requests() {
+    let base = temp("switch");
+    let request = agent_dir(&base).join(SAS_FILE);
+    std::fs::create_dir_all(agent_dir(&base)).unwrap();
+    let mut sys = fake(vec![Some(1), Some(1), Some(2), Some(2)]);
+    sys.crash_at = Some(1);
+    sys.sas_at = Some((2, request.clone()));
+    let stop = Arc::clone(&sys.stop);
+    supervise(&mut sys, &base, &stop);
+    let log = sys.log.lock().unwrap();
+    assert_eq!(log.sas, 0, "旧请求不能送到新会话");
+    assert!(!request.exists());
+    assert_eq!(log.spawned, [1, 2]);
+}
+
+#[test]
+fn long_running_agent_recovers_immediately_and_shutdown_clears_online_status() {
+    let base = temp("healthy");
+    let mut sys = fake(vec![Some(1); 14]);
+    sys.online_at = Some(base.clone());
+    sys.crash_at = Some(11);
+    let stop = Arc::clone(&sys.stop);
+    supervise(&mut sys, &base, &stop);
+    assert_eq!(sys.log.lock().unwrap().spawn_steps, [1, 12]);
+    let status = read_status(&base).unwrap();
+    assert!(!status.running);
+    assert_eq!(status.code, None);
+}
+
+#[test]
+fn crash_clears_online_status_during_cooldown() {
+    let base = temp("crash");
+    let mut sys = fake(vec![Some(1); 3]);
+    sys.online_at = Some(base.clone());
+    sys.crash_at = Some(1);
+    let stop = Arc::clone(&sys.stop);
+    supervise(&mut sys, &base, &stop);
+    let status = read_status(&base).unwrap();
+    assert!(!status.running);
+    assert_eq!(status.code, None);
+    assert!(status.detail.contains("等待重启"));
+}
+
+#[test]
+fn unreadable_requests_are_not_replayed_when_the_agent_returns() {
+    let path = temp("pending").join(SAS_FILE);
+    let mut requests = Requests::default();
+    // 目录不能当普通文件删除，用它制造可重复的清理失败。
+    std::fs::create_dir(&path).unwrap();
+    assert!(!requests.poll(&path, Action::Spawn(1), false));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, b"").unwrap();
+    assert!(!requests.poll(&path, Action::Wait, true));
+    std::fs::write(&path, b"").unwrap();
+    assert!(requests.poll(&path, Action::Wait, true));
+    std::fs::write(&path, b"").unwrap();
+    assert!(!requests.poll(&path, Action::Wait, false));
+    std::fs::write(&path, b"").unwrap();
+    assert!(!requests.poll(&path, Action::Kill, true));
 }
 
 #[test]
