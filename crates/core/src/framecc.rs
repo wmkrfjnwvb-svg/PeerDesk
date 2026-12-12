@@ -220,6 +220,7 @@ pub struct FrameCc {
     /// 上次取走之后测完的帧里最大的下界（bps，见 [`RateEstimator::take_frame_bound`]）。
     frame_bound: Option<u64>,
     last_accepted: Option<FrameRateSample>,
+    last_limited: Option<u32>,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
@@ -253,6 +254,7 @@ impl FrameCc {
             probe_results: Vec::new(),
             frame_bound: None,
             last_accepted: None,
+            last_limited: None,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             jitter_us: 0,
@@ -364,6 +366,10 @@ impl FrameCc {
         let (Sample::Capacity(bytes, _) | Sample::AtLeast(bytes)) = sample else {
             return;
         };
+        // 一个报告可以同时结算多帧，按画面身份保留最近的瓶颈，和诊断记录无关。
+        if matches!(sample, Sample::Capacity(..)) {
+            self.last_limited = Some(self.last_limited.map_or(frame, |old| old.max(frame)));
+        }
         if self.last_accepted.is_some_and(|old| old.sent_at > sent_at) {
             return;
         }
@@ -614,6 +620,10 @@ impl RateEstimator for FrameCc {
 
     fn frame_rate_sample(&self) -> Option<FrameRateSample> {
         self.last_accepted
+    }
+
+    fn last_limited_frame(&self) -> Option<u32> {
+        self.last_limited
     }
 
     fn closed_service(&self, now: Time, max_age_us: u64) -> Option<ClosedService> {

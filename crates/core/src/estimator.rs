@@ -709,6 +709,10 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     fn frame_rate_sample(&self) -> Option<FrameRateSample> {
         None
     }
+    /// 最后一次测到实际瓶颈的画面身份。较快小帧的下界不会撤销该测量。
+    fn last_limited_frame(&self) -> Option<u32> {
+        None
+    }
     /// 只读查询policy年龄窗口内保留的历史已完成服务，不保证当前容量。
     /// 资格要求available_at <= now、last_arrived_send <= now，年龄为now-last_arrived_send；
     /// 精确max_age_us边界有效，完整本地窗口available_at-first_send必须为正。
