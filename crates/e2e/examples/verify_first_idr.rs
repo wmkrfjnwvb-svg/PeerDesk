@@ -1,78 +1,20 @@
-//! 独立实验。只拿本地采集的原图和首个完整 IDR 回解核验，不改变发送或显示。
+//! 用发送端的可选接口核验整张原图；缩放行只报告离线参考值，核验值与误差记 NA。
 //! cargo run --release -p peerdesk-e2e --example verify_first_idr > verified.csv
 use peerdesk_core::{
     screen::Screen,
     video::{Codec, FrameHeader, VideoDecoder},
 };
-use peerdesk_e2e::{luma_psnr, RealisticDesktop, SHARP_DB};
+use peerdesk_e2e::{luma_psnr, RealisticDesktop};
 use peerdesk_media::{
-    annexb::has_idr,
     backend::{EncoderBackend, Finished, FrameAsk, FrameInput, Rates, Submitted},
     screen_to_i420,
     soft::OpenH264Backend,
+    verified_idr::verify_first_idr,
     H264Decoder,
 };
 use std::io::{self, Write};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-struct Measure {
-    db: f64,
-    native: bool,
-}
-
-/// 调用方只在有确证时加标记。错误仍交给调用方记录，不降门槛、不拦截原码流。
-fn mark(result: &Result<Measure>) -> bool {
-    result
-        .as_ref()
-        .is_ok_and(|m| m.native && m.db.is_finite() && m.db >= SHARP_DB)
-}
-
-/// 只接受同一采集时刻的、缩放前的可见像素。没有原图或解码失败时调用方保留原策略。
-/// 缩小图按原分辨率量化损失，但不对它发放原尺寸标记。
-fn verify(source: Option<&Screen>, payload: &[u8]) -> Result<Measure> {
-    let source = source.ok_or("采集没有提供原尺寸 RGB")?;
-    let (header, data) = FrameHeader::parse(payload)?;
-    if header.codec != Codec::H264 || !header.key || !has_idr(data) {
-        return Err("没有独立 H.264 IDR".into());
-    }
-    let mut decoder = H264Decoder::new()?;
-    // 解码器按帧头裁掉编码补边。放大时使用与接收侧同一双线性插值。
-    let picture = decoder.decode(&header, data)?.ok_or("首图没有解码输出")?;
-    let original = (source.width(), source.height());
-    let native = original == (picture.width(), picture.height());
-    let up;
-    let visible = if native {
-        picture
-    } else {
-        up = picture.upscale(original.0, original.1)?;
-        &up
-    };
-    let db = visible_db(source, visible)?;
-    Ok(Measure { db, native })
-}
-
-/// 用整数累计 BT.601 亮度差的平方，最后一次性消去 1000 倍比例。
-fn visible_db(source: &Screen, visible: &Screen) -> Result<f64> {
-    let count = u32::from(source.width()) * u32::from(source.height());
-    if count == 0 || (source.width(), source.height()) != (visible.width(), visible.height()) {
-        return Err("缺少对应的原始像素".into());
-    }
-    let luma = |p: u32| 299 * ((p >> 16) & 255) + 587 * ((p >> 8) & 255) + 114 * (p & 255);
-    // 每块最大 1,048,576 × 255000²，在 u64 范围内。
-    let sum: f64 = source
-        .pixels()
-        .chunks(1 << 20)
-        .zip(visible.pixels().chunks(1 << 20))
-        .map(|(a, b)| {
-            a.iter()
-                .zip(b)
-                .map(|(&x, &y)| u64::from(luma(x).abs_diff(luma(y))).pow(2))
-                .sum::<u64>() as f64
-        })
-        .sum();
-    Ok(psnr(sum / 1e6, count))
-}
 
 fn psnr(sse: f64, count: u32) -> f64 {
     let mse = sse / f64::from(count);
@@ -162,15 +104,32 @@ fn trial(source: &Screen, input: &Screen, qp: u8, seed: u64) -> Result<()> {
     let mut samples = Vec::new();
     for _ in 0..21 {
         let start = Instant::now();
-        let measured = std::hint::black_box(verify(Some(source), &packet));
-        let pass = mark(&measured);
-        let db = measured?.db;
-        samples.push((start.elapsed().as_secs_f64() * 1e3, db, pass));
+        let measured = std::hint::black_box(verify_first_idr(source, &packet));
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        let result = if (header.width, header.height) == (source.width(), source.height()) {
+            Some(measured?)
+        } else {
+            if measured.is_ok() {
+                return Err("缩放画面不应获得核验值".into());
+            }
+            None
+        };
+        samples.push((ms, result));
     }
     samples.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let &(median, db, pass) = samples.get(10).ok_or("没有中位数")?;
+    let &(median, measured) = samples.get(10).ok_or("没有中位数")?;
     let p95 = samples.get(19).ok_or("没有 p95")?.0;
     let (reference, control) = controls(source, input, &packet)?;
+    let (db, pass, error) = measured.map_or_else(
+        || ("NA".to_owned(), false, "NA".to_owned()),
+        |result| {
+            (
+                result.luma_psnr().to_string(),
+                result.is_sharp(),
+                (result.luma_psnr() - reference).abs().to_string(),
+            )
+        },
+    );
     let (coded_y, nv12) = control.map_or_else(
         || ("NA".into(), "NA".into()),
         |(a, b)| (a.to_string(), b.to_string()),
@@ -181,13 +140,12 @@ fn trial(source: &Screen, input: &Screen, qp: u8, seed: u64) -> Result<()> {
         .ok_or("读不到切片 QP")?;
     writeln!(
         io::stdout().lock(),
-        "{seed},{},{},{},{},{actual},{},{db},{pass},{reference},{},{coded_y},{nv12},{median},{p95}",
+        "{seed},{},{},{},{},{actual},{},{db},{pass},{reference},{error},{coded_y},{nv12},{median},{p95}",
         source.width(),
         source.height(),
         header.width,
         header.height,
-        data.len(),
-        (db - reference).abs()
+        data.len()
     )?;
     Ok(())
 }
@@ -212,6 +170,8 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use peerdesk_e2e::SHARP_DB;
+    use peerdesk_media::verified_idr;
 
     #[test]
     fn entropy_only_changes_bytes_for_the_three_desktop_sources() -> Result<()> {
@@ -232,6 +192,10 @@ mod tests {
                 )?;
                 assert!(main.len() < original.len(), "seed={seed}, qp={qp}");
                 assert!(pixels(&main)? == pixels(&original)?, "seed={seed}, qp={qp}");
+                assert_eq!(
+                    verify_first_idr(desk.screen(), &main)?.luma_psnr(),
+                    verify_first_idr(desk.screen(), &original)?.luma_psnr()
+                );
             }
         }
         Ok(())
@@ -239,66 +203,33 @@ mod tests {
 
     #[test]
     fn real_idrs_straddle_the_display_threshold() -> Result<()> {
-        let desk = RealisticDesktop::new(1440, 900, 1)?;
-        let src = desk.screen();
-        for (qp, accepted) in [(25, true), (26, false)] {
-            let packet = encode(src, qp)?;
-            let measured = verify(Some(src), &packet);
-            let pass = mark(&measured);
-            let db = measured?.db;
-            let (header, data) = FrameHeader::parse(&packet)?;
-            let mut decoder = H264Decoder::new()?;
-            let shown = decoder.decode(&header, data)?.ok_or("无画面")?;
-            let reference = luma_psnr(shown, src);
-            assert!((db - reference).abs() < 1e-8);
-            assert_eq!(pass, reference >= SHARP_DB);
-            assert_eq!(pass, accepted);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn check_the_visible_region_and_reject_scaled_input() -> Result<()> {
-        let desk = RealisticDesktop::new(639, 359, 1)?;
-        let src = desk.screen();
-        let measured = verify(Some(src), &encode(src, 12)?);
-        assert!(mark(&measured) && measured?.db > SHARP_DB);
-        let half = src.downscale(320, 180)?;
-        let measured = verify(Some(src), &encode(&half, 12)?);
-        assert!(!mark(&measured) && measured?.db < SHARP_DB);
-        let flat = Screen::new(640, 360, 0x777777);
-        let measured = verify(Some(&flat), &encode(&flat.downscale(320, 180)?, 12)?);
-        assert!(
-            !mark(&measured) && measured?.db >= SHARP_DB,
-            "纯色缩小也不能当成原尺寸首帧"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_or_missing_idr_cannot_pass() {
-        let src = Screen::new(64, 64, 0);
-        let h = FrameHeader {
-            codec: Codec::H264,
-            key: true,
-            width: 64,
-            height: 64,
-        };
-        for result in [
-            verify(None, &[]),
-            verify(Some(&src), &[]),
-            verify(Some(&src), &h.frame(&[0, 0, 0, 1, 0x61, 0])),
-            verify(Some(&src), &h.frame(&[0, 0, 0, 1, 0x65, 0])),
+        assert_eq!(SHARP_DB, verified_idr::SHARP_DB);
+        for (w, h, qp, accepted) in [
+            (1440, 900, 25, true),
+            (1440, 900, 26, false),
+            (1439, 899, 25, false),
+            (639, 359, 12, true),
         ] {
-            assert!(result.is_err() && !mark(&result));
+            let desk = RealisticDesktop::new(w, h, 1)?;
+            let source = desk.screen();
+            let packet = encode(source, qp)?;
+            let measured = verify_first_idr(source, &packet)?;
+            let (reference, _) = controls(source, source, &packet)?;
+            assert_eq!(measured.luma_psnr(), reference);
+            assert_eq!(measured.is_sharp(), reference >= SHARP_DB);
+            assert_eq!(measured.is_sharp(), accepted);
         }
-        assert!(!mark(&Ok(Measure {
-            db: f64::NAN,
-            native: true
-        })));
-        assert!(mark(&Ok(Measure {
-            db: 38.0,
-            native: true
-        })));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_scaled_even_when_the_reference_is_sharp() -> Result<()> {
+        let flat = Screen::new(640, 360, 0x777777);
+        let half = flat.downscale(320, 180)?;
+        let packet = encode(&half, 12)?;
+        let (reference, _) = controls(&flat, &half, &packet)?;
+        assert!(reference >= SHARP_DB);
+        assert!(verify_first_idr(&flat, &packet).is_err());
+        Ok(())
     }
 }
