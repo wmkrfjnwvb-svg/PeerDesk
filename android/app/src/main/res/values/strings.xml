@@ -7,6 +7,7 @@
     <string name="connect_server_hint">host:port</string>
     <string name="connect_code">Device code</string>
     <string name="connect_password">Password</string>
+    <string name="connect_password_note">Use a temporary or security password.</string>
     <string name="connect_button">Connect</string>
     <string name="connect_bad_code">The device code has 9 digits.</string>
     <string name="connect_background_note">PeerDesk disconnects when you leave the app. Come back and connect again.</string>
@@ -24,7 +25,10 @@
     <string name="mouse_handle_desc">Mouse body. Drag it to move the pointer.</string>
     <string name="mouse_close_desc">Shrink the mouse to a small icon</string>
     <string name="mouse_mini_desc">Small mouse. Tap to open the full mouse, or drag to move it.</string>
-    <string name="connect_gestures">Gestures: tap = left click, swipe = move the view, long-press then release = right click, long-press then drag = drag, two-finger tap = right click, two fingers = scroll, pinch = zoom. Tap the small on-screen mouse for a full mouse with left and right buttons.</string>
+    <string name="option_expand">Expand</string>
+    <string name="option_collapse">Collapse</string>
+    <string name="gesture_help">Touch gestures</string>
+    <string name="connect_gestures">Tap to left-click. Long press and release or tap with two fingers to right-click. Hold and move to drag. Swipe to pan, scroll with two fingers, or pinch to zoom. Tap the mouse for left and right buttons.</string>
     <string name="back_again_to_disconnect">Press back again to disconnect</string>
     <string name="export_diagnostics">Export diagnostics</string>
     <string name="diag_share_title">PeerDesk diagnostics</string>
@@ -53,10 +57,8 @@
     <!-- 连接页：服务器默认官方的，自己的服务器收在“高级”里；失败提示的按钮和详情 -->
     <string name="connect_server">Server address</string>
     <string name="connect_server_note">Leave empty to use the official server. Only needed if you run your own PeerDesk server.</string>
-    <string name="connect_server_official">Server: official server (default)</string>
-    <string name="connect_server_custom">Server: your own server %1$s</string>
-    <string name="connect_advanced">Advanced: use your own server</string>
-    <string name="connect_advanced_hide">Hide advanced settings</string>
+    <string name="connect_server_official">PeerDesk server</string>
+    <string name="connect_server_custom">Custom server · %1$s</string>
     <string name="action_retry">Try again</string>
     <string name="action_server_settings">Server settings</string>
     <string name="details_show">Details</string>

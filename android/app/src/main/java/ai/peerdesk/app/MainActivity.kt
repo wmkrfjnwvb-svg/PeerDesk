@@ -10,14 +10,12 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
@@ -29,15 +27,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             val dark = isSystemInDarkTheme()
-            val ctx = LocalContext.current
-            val scheme = when {
-                android.os.Build.VERSION.SDK_INT >= 31 ->
-                    if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
-                dark -> darkColorScheme()
-                else -> lightColorScheme()
-            }
+            val scheme = if (dark) PeerDeskDarkColors else PeerDeskLightColors
             MaterialTheme(colorScheme = scheme) {
-                Surface(Modifier.fillMaxSize()) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     val ui by vm.ui.collectAsStateWithLifecycle()
                     // 会话期间保持亮屏
                     DisposableEffect(ui.phase) {
@@ -79,3 +71,35 @@ class MainActivity : ComponentActivity() {
         )
     }
 }
+
+internal val PeerDeskLightColors = lightColorScheme(
+    primary = Color(0xFF2563EB),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFDBEAFE),
+    onPrimaryContainer = Color(0xFF1E3A8A),
+    secondary = Color(0xFF475569),
+    background = Color(0xFFF8FAFC),
+    onBackground = Color(0xFF0F172A),
+    surface = Color.White,
+    onSurface = Color(0xFF0F172A),
+    surfaceVariant = Color(0xFFE2E8F0),
+    onSurfaceVariant = Color(0xFF475569),
+    outline = Color(0xFF64748B),
+    error = Color(0xFFB42318),
+)
+
+internal val PeerDeskDarkColors = darkColorScheme(
+    primary = Color(0xFF93C5FD),
+    onPrimary = Color(0xFF0B1220),
+    primaryContainer = Color(0xFF1E3A5F),
+    onPrimaryContainer = Color(0xFFDBEAFE),
+    secondary = Color(0xFFCBD5E1),
+    background = Color(0xFF0B1220),
+    onBackground = Color(0xFFF1F5F9),
+    surface = Color(0xFF111C2E),
+    onSurface = Color(0xFFF1F5F9),
+    surfaceVariant = Color(0xFF26364D),
+    onSurfaceVariant = Color(0xFFCBD5E1),
+    outline = Color(0xFF94A3B8),
+    error = Color(0xFFFDA29B),
+)

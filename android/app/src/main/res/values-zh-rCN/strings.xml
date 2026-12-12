@@ -6,6 +6,7 @@
     <string name="connect_server_hint">主机:端口</string>
     <string name="connect_code">设备码</string>
     <string name="connect_password">密码</string>
+    <string name="connect_password_note">可使用临时密码或安全密码。</string>
     <string name="connect_button">连接</string>
     <string name="connect_bad_code">设备码是 9 位数字。</string>
     <string name="connect_background_note">离开应用后会断开连接，回来需要重新连接。</string>
@@ -22,7 +23,10 @@
     <string name="mouse_handle_desc">鼠标身体。拖动它来移动指针。</string>
     <string name="mouse_close_desc">把鼠标缩成小鼠标</string>
     <string name="mouse_mini_desc">小鼠标。点一下展开成大鼠标，也可以拖动换位置。</string>
-    <string name="connect_gestures">手势：点一下 = 左键；滑动 = 移动画面；长按后松开 = 右键；长按后拖动 = 拖拽；双指点 = 右键；双指滑动 = 滚动；捏合 = 缩放。点屏幕上的小鼠标，展开成带左右键的大鼠标。</string>
+    <string name="option_expand">展开</string>
+    <string name="option_collapse">收起</string>
+    <string name="gesture_help">触控手势</string>
+    <string name="connect_gestures">轻点左击，长按松开或双指轻点右击。长按后移动可拖拽。单指移动画面，双指滑动滚屏，捏合缩放。点击小鼠标可展开左右键。</string>
     <string name="back_again_to_disconnect">再按一次返回键断开</string>
     <string name="export_diagnostics">导出诊断记录</string>
     <string name="diag_share_title">PeerDesk 诊断记录</string>
@@ -49,10 +53,8 @@
     <!-- 连接页：服务器默认官方的，自己的服务器收在“高级”里；失败提示的按钮和详情 -->
     <string name="connect_server">服务器地址</string>
     <string name="connect_server_note">留空就用官方服务器。只有自建了 PeerDesk 服务器才需要填。</string>
-    <string name="connect_server_official">服务器：官方服务器（默认）</string>
-    <string name="connect_server_custom">服务器：自己的服务器 %1$s</string>
-    <string name="connect_advanced">高级：使用自己的服务器</string>
-    <string name="connect_advanced_hide">收起高级设置</string>
+    <string name="connect_server_official">官方服务器</string>
+    <string name="connect_server_custom">自建服务器 · %1$s</string>
     <string name="action_retry">重试</string>
     <string name="action_server_settings">服务器设置</string>
     <string name="details_show">详情</string>

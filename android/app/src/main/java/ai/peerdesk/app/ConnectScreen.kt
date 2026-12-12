@@ -1,22 +1,38 @@
 package ai.peerdesk.app
 
+import android.content.ClipData
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -28,8 +44,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -37,12 +57,15 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -60,8 +83,7 @@ private val CodeTransformation = VisualTransformation { text ->
 
 @Composable
 fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel) {
-    // 服务器默认官方的：只填设备码就能连
-    val canConnect = ui.code.length == 9
+    val canConnect = canStartConnection(ui.code, ui.password)
     // 诊断记录（核心日志加手势记录）在会话结束后导出：会话中弹出系统分享会把应用切到后台，会话就断了
     val ctx = LocalContext.current
     val hasTrace = vm.hasTrace()
@@ -76,111 +98,207 @@ fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel) {
             ctx.startActivity(shareDiagIntent(uri, shareTitle))
         }
     }
-    Column(
-        Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .imePadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+    Box(
+        modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding(),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        Text(stringResource(R.string.connect_title), style = MaterialTheme.typography.headlineMedium)
+        Column(
+            Modifier
+                .widthIn(max = 540.dp)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Image(painterResource(R.drawable.ic_peerdesk), contentDescription = null)
+                Text(
+                    stringResource(R.string.app_name),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
 
-        // 失败原因直接写在页面上，不弹窗
-        ui.notice?.let { n ->
-            NoticeBlock(
-                n,
-                canRetry = canConnect,
-                canExport = ui.phase == Phase.Connect && available,
-                onRetry = vm::connect,
-                onServerSettings = vm::openAdvanced,
-                onExport = exportDiag,
+            // 失败原因直接写在页面上，不弹窗
+            ui.notice?.let { n ->
+                NoticeBlock(
+                    n,
+                    canRetry = canConnect,
+                    canExport = ui.phase == Phase.Connect && available,
+                    onRetry = vm::connect,
+                    onServerSettings = vm::openAdvanced,
+                    onExport = exportDiag,
+                )
+            }
+
+            CredentialsCard(ui, vm, canConnect)
+            ConnectionOptions(ui, vm)
+            Text(
+                stringResource(R.string.connect_background_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
             )
+
+            // 失败提示里已经有“导出诊断记录”时不再重复
+            val inNotice = (ui.notice as? EndNotice.ConnectFailed)?.reason?.actions?.contains(ReasonAction.Diagnostics) == true ||
+                (ui.notice as? EndNotice.Ended)?.reason?.actions?.contains(ReasonAction.Diagnostics) == true
+            if (ui.phase == Phase.Connect && available && !inNotice) {
+                TextButton(onClick = exportDiag) { Text(stringResource(R.string.export_diagnostics)) }
+            }
         }
-
-        OutlinedTextField(
-            value = ui.code,
-            onValueChange = vm::setCode,
-            label = { Text(stringResource(R.string.connect_code)) },
-            singleLine = true,
-            visualTransformation = CodeTransformation,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-            isError = ui.code.isNotEmpty() && ui.code.length < 9,
-            supportingText = {
-                if (ui.code.isNotEmpty() && ui.code.length < 9) Text(stringResource(R.string.connect_bad_code))
-            },
-            modifier = Modifier.fillMaxWidth(),
-        )
-        var showPassword by rememberSaveable { mutableStateOf(false) }
-        OutlinedTextField(
-            value = ui.password,
-            onValueChange = vm::setPassword,
-            label = { Text(stringResource(R.string.connect_password)) },
-            singleLine = true,
-            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-            trailingIcon = {
-                IconButton(onClick = { showPassword = !showPassword }) {
-                    Icon(
-                        painter = painterResource(if (showPassword) R.drawable.ic_eye_off else R.drawable.ic_eye),
-                        contentDescription = stringResource(
-                            if (showPassword) R.string.connect_hide_password else R.string.connect_show_password,
-                        ),
-                    )
-                }
-            },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Button(
-            onClick = vm::connect,
-            enabled = canConnect,
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text(stringResource(R.string.connect_button)) }
-
-        ServerBlock(ui, vm)
-
-        // 失败提示里已经有“导出诊断记录”时不再重复
-        val inNotice = (ui.notice as? EndNotice.ConnectFailed)?.reason?.actions?.contains(ReasonAction.Diagnostics) == true ||
-            (ui.notice as? EndNotice.Ended)?.reason?.actions?.contains(ReasonAction.Diagnostics) == true
-        if (ui.phase == Phase.Connect && available && !inNotice) {
-            TextButton(onClick = exportDiag) { Text(stringResource(R.string.export_diagnostics)) }
-        }
-
-        Text(
-            stringResource(R.string.connect_background_note) + "\n" + stringResource(R.string.connect_gestures),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
-/** 服务器：一行说现在用的是哪个；自己的服务器收在“高级”里（自建用户才需要）。 */
 @Composable
-private fun ServerBlock(ui: UiState, vm: PeerDeskViewModel) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        val custom = ui.server.trim()
-        Text(
-            if (custom.isEmpty()) stringResource(R.string.connect_server_official)
-            else stringResource(R.string.connect_server_custom, custom),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        TextButton(onClick = vm::toggleAdvanced, contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)) {
-            Text(stringResource(if (ui.advancedOpen) R.string.connect_advanced_hide else R.string.connect_advanced))
-        }
-        if (ui.advancedOpen) {
+private fun thinBorder() = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
+
+@Composable
+private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Boolean) {
+    val focusManager = LocalFocusManager.current
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = thinBorder(),
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                stringResource(R.string.connect_title),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            var editingCode by remember { mutableStateOf(false) }
+            val incomplete = !editingCode && ui.code.length in 1..8
             OutlinedTextField(
-                value = ui.server,
-                onValueChange = vm::setServer,
-                label = { Text(stringResource(R.string.connect_server)) },
-                placeholder = { Text(stringResource(R.string.connect_server_hint)) },
-                supportingText = { Text(stringResource(R.string.connect_server_note)) },
+                value = ui.code,
+                shape = RoundedCornerShape(12.dp),
+                textStyle = MaterialTheme.typography.titleMedium.copy(letterSpacing = 1.5.sp),
+                onValueChange = vm::setCode,
+                label = { Text(stringResource(R.string.connect_code)) },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                visualTransformation = CodeTransformation,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.NumberPassword,
+                    imeAction = ImeAction.Next,
+                ),
+                keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
+                isError = incomplete,
+                supportingText = if (incomplete) {
+                    { Text(stringResource(R.string.connect_bad_code)) }
+                } else null,
+                modifier = Modifier.fillMaxWidth().onFocusChanged { editingCode = it.isFocused },
+            )
+            var showPassword by remember(ui.code, ui.server) { mutableStateOf(false) }
+            OutlinedTextField(
+                value = ui.password,
+                shape = RoundedCornerShape(12.dp),
+                onValueChange = vm::setPassword,
+                label = { Text(stringResource(R.string.connect_password)) },
+                singleLine = true,
+                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showPassword = !showPassword }) {
+                        Icon(
+                            painter = painterResource(if (showPassword) R.drawable.ic_eye_off else R.drawable.ic_eye),
+                            contentDescription = stringResource(
+                                if (showPassword) R.string.connect_hide_password else R.string.connect_show_password,
+                            ),
+                        )
+                    }
+                },
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(onDone = {
+                    if (canConnect) vm.connect() else focusManager.clearFocus()
+                }),
+                supportingText = { Text(stringResource(R.string.connect_password_note)) },
                 modifier = Modifier.fillMaxWidth(),
             )
+            Button(
+                onClick = vm::connect,
+                enabled = canConnect,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+            ) { Text(stringResource(R.string.connect_button)) }
         }
+    }
+}
+
+@Composable
+private fun ConnectionOptions(ui: UiState, vm: PeerDeskViewModel) {
+    var gestures by rememberSaveable { mutableStateOf(false) }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        border = thinBorder(),
+        color = MaterialTheme.colorScheme.surface,
+    ) {
+        Column {
+            val custom = ui.server.trim()
+            OptionRow(
+                icon = R.drawable.ic_server,
+                title = if (custom.isEmpty()) stringResource(R.string.connect_server_official)
+                    else stringResource(R.string.connect_server_custom, custom),
+                expanded = ui.advancedOpen,
+                onToggle = vm::toggleAdvanced,
+            )
+            if (ui.advancedOpen) {
+                OutlinedTextField(
+                    value = ui.server,
+                    onValueChange = vm::setServer,
+                    shape = RoundedCornerShape(12.dp),
+                    label = { Text(stringResource(R.string.connect_server)) },
+                    placeholder = { Text(stringResource(R.string.connect_server_hint)) },
+                    supportingText = { Text(stringResource(R.string.connect_server_note)) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                )
+            }
+            HorizontalDivider(Modifier.padding(start = 52.dp), color = MaterialTheme.colorScheme.outline.copy(alpha = 0.16f))
+            OptionRow(
+                icon = R.drawable.ic_gestures,
+                title = stringResource(R.string.gesture_help),
+                expanded = gestures,
+                onToggle = { gestures = !gestures },
+            )
+            if (gestures) {
+                Text(
+                    stringResource(R.string.connect_gestures),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OptionRow(icon: Int, title: String, expanded: Boolean, onToggle: () -> Unit) {
+    val toggle = stringResource(if (expanded) R.string.option_collapse else R.string.option_expand)
+    Row(
+        Modifier.fillMaxWidth().clickable(onClickLabel = toggle, onClick = onToggle)
+            .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(painterResource(icon), contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+        Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Icon(
+            if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+            contentDescription = null,
+            modifier = Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -226,7 +344,7 @@ private fun NoticeBlock(
             }
         }
         var open by rememberSaveable(n) { mutableStateOf(false) }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
             actions.forEachIndexed { i, a ->
                 val label = stringResource(
                     when (a) {
@@ -250,9 +368,12 @@ private fun NoticeBlock(
             }
         }
         if (open && details.isNotBlank()) {
-            val clipboard = LocalClipboardManager.current
+            val clipboard = LocalClipboard.current
+            val scope = rememberCoroutineScope()
             Text(details, color = muted, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace))
-            TextButton(onClick = { clipboard.setText(AnnotatedString(details)) }) {
+            TextButton(onClick = {
+                scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("PeerDesk", details))) }
+            }) {
                 Text(stringResource(R.string.details_copy))
             }
         }

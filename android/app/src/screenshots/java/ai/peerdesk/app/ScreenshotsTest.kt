@@ -24,8 +24,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.currentComposer
@@ -50,7 +48,7 @@ import org.junit.Test
  * 远程画面是 SurfaceView，截图里画不出来：这里在 SurfaceView 上贴一个“桌面截图占位”（标注清楚不是真画面），
  * 它跟着 SurfaceView 的缩放平移走，所以能看出画面和工具条、鼠标的相对位置。
  * 系统 Toast（“再按一次返回键断开”）不在视图树里，用同样的文字画一个仿制的，图上标了。
- * 主题用 Material3 的静态配色（真机 Android 12+ 用壁纸动态取色，颜色会不同）。
+ * 截图和真机使用同一套深浅配色。
  */
 class ScreenshotsTest {
     @get:Rule val paparazzi = Paparazzi(deviceConfig = cfg(PHONE_BIG, landscape = false, dark = false, locale = "en"))
@@ -227,8 +225,8 @@ class ScreenshotsTest {
                     val env = Env(vm, w, h, density)
                     val name = "${shot.page}-${shot.name}__${p.tag}${if (landscape) "-land" else ""}__${locale.take(2)}__${if (dark) "dark" else "light"}"
                     paparazzi.snapshot(name) {
-                        MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
-                            Surface(Modifier.fillMaxSize()) { shot.content(env) }
+                        MaterialTheme(colorScheme = if (dark) PeerDeskDarkColors else PeerDeskLightColors) {
+                            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { shot.content(env) }
                         }
                     }
                 }
