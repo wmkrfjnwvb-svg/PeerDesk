@@ -224,4 +224,51 @@ mod tests {
         assert!(Editor::new(Mode::Security).validate(true, &ZH).is_ok());
         assert!(Editor::new(Mode::Temporary).validate(false, &ZH).is_ok());
     }
+
+    #[test]
+    fn keeping_temporary_access_or_rejecting_a_secret_preserves_the_working_password() {
+        let dir = std::env::temp_dir().join(format!("pd-access-validation-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = Store::default();
+        let mut access = Access::load(&dir, &store).unwrap();
+        let temporary = access.self_password().to_owned();
+        assert!(password::is_valid(&temporary));
+        assert!(!password::is_valid("abcdefg0"));
+        assert!(!password::is_valid("abcdefg"));
+        access.save(&dir, &store, Mode::Temporary, "").unwrap();
+        assert!(access.save(&dir, &store, Mode::Both, "").is_err());
+        assert!(access
+            .save(&dir, &store, Mode::Security, "too-short")
+            .is_err());
+        assert_eq!(access.mode, Mode::Temporary);
+        assert_eq!(access.self_password(), temporary);
+        assert!(store.0.get().is_none());
+        assert!(!dir.join(FOLDER).exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_access_mode_cannot_silently_enable_temporary_access() {
+        let dir = std::env::temp_dir().join(format!("pd-access-mode-{}", std::process::id()));
+        let folder = dir.join(FOLDER);
+        std::fs::create_dir_all(&folder).unwrap();
+        let store = Store::default();
+        let mut vault = Vault::open(&folder, &store).unwrap();
+        for record in [
+            "unknown\nvalid-length",
+            "security\nshort",
+            "both\n           ",
+        ] {
+            vault.put(ENTRY, record).unwrap();
+            assert_eq!(
+                Access::load(&dir, &store).err().as_deref(),
+                Some("本机访问设置无效")
+            );
+        }
+        vault.put(ENTRY, "security\nvalid-length").unwrap();
+        let access = Access::load(&dir, &store).unwrap();
+        assert_eq!(access.mode, Mode::Security);
+        assert!(access.temporary().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
