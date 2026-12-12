@@ -722,7 +722,7 @@ impl Serving<'_> {
                 self.ev.send(HostEvent::Refused(why));
                 return;
             }
-            Some(Served::Done(r)) => r.map(|report| report.end),
+            Some(Served::Done(r)) => r,
             None => Err(NetError::Protocol("服务连接的任务意外结束")),
         };
         match &result {
@@ -760,7 +760,7 @@ struct Ctx {
 /// 一条连接怎么结束的。
 enum Served {
     /// 握手后服务到结束（或出错）。
-    Done(Result<host::HostReport, NetError>),
+    Done(Result<String, NetError>),
     /// 要画面但本机屏幕或键鼠打不开：已带着原因拒绝，连接关了。
     Refused(String),
 }
@@ -791,7 +791,12 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
                 shared: Arc::clone(&ctx.shared),
                 announce: Some(ctx.ev.clone()),
             };
-            Served::Done(accepted.serve_picture(Box::new(source), input).await)
+            Served::Done(
+                accepted
+                    .serve_picture(Box::new(source), input)
+                    .await
+                    .map(|report| report.end),
+            )
         }
         host::Admission::Accepted(accepted, None) => {
             // 没有画面，也就没有“第一帧”可以报告：握手完成就是“有人在用了”
@@ -805,7 +810,12 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
                     }
                 }
             };
-            Served::Done(accepted.serve_quiet_until(kicked).await)
+            Served::Done(
+                accepted
+                    .serve_quiet_until(kicked)
+                    .await
+                    .map(|report| report.end),
+            )
         }
     }
 }
