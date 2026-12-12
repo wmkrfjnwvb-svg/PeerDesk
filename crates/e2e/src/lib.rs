@@ -1617,7 +1617,7 @@ fn send_ready(
     seq: &mut u32,
 ) -> Result<u64, Error> {
     let mut bytes = 0u64;
-    for o in pacer.pop_ready(now, tx.pacing_bps(pacing)) {
+    for o in tx.take_paced(now, pacer, pacing) {
         let header = Header {
             channel: Channel::Video,
             flags: o.flags,

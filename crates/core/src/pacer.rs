@@ -219,6 +219,21 @@ impl Pacer {
     /// 取出现在可以发的分片（`rate_bps` 是发送速率）。有探测组时先发探测包。
     pub fn pop_ready(&mut self, now: Time, rate_bps: u64) -> Vec<Outgoing> {
         self.refill(now, rate_bps);
+        self.drain_ready(now)
+    }
+
+    /// 首三片共用一次发送时刻。令牌只要为正就可发下一个完整包，
+    /// 所以首两片的实际包体加一个字节恰好准许第三片透支，不能再发第四片。
+    pub(crate) fn pop_train(&mut self, now: Time, rate_bps: u64) -> Vec<Outgoing> {
+        self.refill(now, rate_bps);
+        let initial = self.queue.iter().take(2).fold(1i64, |credit, packet| {
+            credit.saturating_add(i64::try_from(packet.body.len()).unwrap_or(i64::MAX))
+        });
+        self.tokens = self.tokens.min(initial);
+        self.drain_ready(now)
+    }
+
+    fn drain_ready(&mut self, now: Time) -> Vec<Outgoing> {
         let mut out = Vec::new();
         if self.pop_probes(now, &mut out) {
             return out;

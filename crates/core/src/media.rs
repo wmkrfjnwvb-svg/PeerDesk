@@ -1222,14 +1222,32 @@ impl MediaSender {
         }
     }
 
+    /// 统一产品和回放的出口。未启用首批控制时，保持普通发送节奏。
+    pub fn take_paced(
+        &self,
+        now: Time,
+        pacer: &mut crate::pacer::Pacer,
+        legacy_pacing: bool,
+    ) -> Vec<Outgoing> {
+        if let Some(flight) = self.active_flight() {
+            return flight.take_ready(now, pacer);
+        }
+        pacer.pop_ready(now, self.pacing_bps(legacy_pacing))
+    }
+
+    fn active_flight(&self) -> Option<&FirstFlight> {
+        match &self.startup {
+            Start::Sending(flight) if self.last_frame == 1 && self.key_pending() => Some(flight),
+            Start::Off | Start::Armed(_) | Start::Sending(_) => None,
+        }
+    }
+
     /// 节奏器的发送速率：网络控制器给的（目标的 1.1 倍）；老的估计器按老规则（`legacy_pacing` 是
     /// `PEERDESK_PACE` 开关，见 [`crate::pacer::rate_for`]）。
     #[must_use]
     pub fn pacing_bps(&self, legacy_pacing: bool) -> u64 {
-        if let Start::Sending(flight) = &self.startup {
-            if self.last_frame == 1 && self.key_pending() {
-                return flight.pace;
-            }
+        if let Some(flight) = self.active_flight() {
+            return flight.pace;
         }
         self.rate
             .pacing_bps()

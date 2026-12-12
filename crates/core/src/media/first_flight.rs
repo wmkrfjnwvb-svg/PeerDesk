@@ -141,10 +141,13 @@ impl FirstFlight {
         // 令牌桶按包体扣费且能透支一包。给首轮空出的头部和欠账留出一个包。
         // 仍按正速率发送，首批回报全部丢失也能继续。局域网短往返保留原行为。
         if self.policy.measures_train() && rtt_us > crate::pacer::BURST_US {
-            let refill = mtu
-                .saturating_mul(crate::pacer::MIN_BURST_PACKETS.saturating_sub(1))
-                .saturating_mul(8_000_000)
-                / rtt_us;
+            // 三片同时发出后，只再给一个包每 RTT 的额度。没有报告仍会继续发送。
+            let packets = if self.policy == FlightPolicy::ShortTrain {
+                1
+            } else {
+                crate::pacer::MIN_BURST_PACKETS.saturating_sub(1)
+            };
+            let refill = mtu.saturating_mul(packets).saturating_mul(8_000_000) / rtt_us;
             self.pace = self.pace.min(refill.max(1));
             self.initial_train = true;
         }
@@ -158,7 +161,11 @@ impl FirstFlight {
         now: Time,
         pacer: &mut crate::pacer::Pacer,
     ) -> Vec<super::Outgoing> {
-        pacer.pop_ready(now, self.pace)
+        if self.initial_train && self.policy == FlightPolicy::ShortTrain {
+            pacer.pop_train(now, self.pace)
+        } else {
+            pacer.pop_ready(now, self.pace)
+        }
     }
 
     fn fits(&self, now: Time) -> bool {
