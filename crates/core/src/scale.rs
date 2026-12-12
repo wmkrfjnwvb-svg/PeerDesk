@@ -64,6 +64,15 @@ pub const KEY_MEASURE_MIN_PACKETS: u64 = 5;
 /// 就能让它看起来慢于节奏的一半（见 [`KEY_MEASURE_MIN_PACKETS`]）。不限速时只看包数。
 pub const KEY_MEASURE_MIN_US: u64 = 15_000;
 
+/// 一次关键帧的传输结果。后续小帧的逐包下界只能反证无损关键帧的 ACK 时间，
+/// 不能证明发生过丢包的关键帧再发一次也能免掉修复等待。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyEvidence {
+    Unconfirmed,
+    LossObserved,
+    ConfirmedUntil(Time),
+}
+
 /// 编码分辨率的决定。不做 IO，时间由调用方传入。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScalePolicy {
@@ -80,7 +89,7 @@ pub struct ScalePolicy {
     /// 最近一次送达速度是链路本身的速度（明显慢于节奏，见 [`PACED_SHARE_PERMILLE`]），而不只是“至少这么快”。
     link_limited: bool,
     /// 新的逐包测量已足以支持原尺寸时，旧关键帧的完成速率只用于估算传输时间。
-    confirmed_until: Option<Time>,
+    evidence: KeyEvidence,
     since: Option<Time>,
     /// 画面上一次变化的时间（不是编帧的时间：窄带宽上画面在变时也会因为在途上限、降帧率而一阵子不编帧）。
     last_change: Option<Time>,
@@ -105,7 +114,7 @@ impl ScalePolicy {
             min_rtt_us: None,
             key_paced_bps: None,
             link_limited: false,
-            confirmed_until: None,
+            evidence: KeyEvidence::Unconfirmed,
             since: None,
             last_change: None,
             held: false,
@@ -122,7 +131,7 @@ impl ScalePolicy {
             min_rtt_us: None,
             key_paced_bps: None,
             link_limited: false,
-            confirmed_until: None,
+            evidence: KeyEvidence::Unconfirmed,
             since: None,
             last_change: None,
             held: false,
@@ -150,7 +159,7 @@ impl ScalePolicy {
         self.key_paced_bps = paced_bps;
         self.delivered_bps = None;
         self.link_limited = false;
-        self.confirmed_until = None;
+        self.evidence = KeyEvidence::Unconfirmed;
     }
 
     /// 最近一个关键帧送到了，从发出到确认用了 `took_us`；`rtt_us` 是现在的往返估计。
@@ -177,12 +186,19 @@ impl ScalePolicy {
         }
     }
 
+    pub(crate) fn mark_key_loss(&mut self) {
+        self.evidence = KeyEvidence::LossObserved;
+    }
+
     pub(crate) fn confirm_link(&mut self, bps: u64, until: Time) {
+        if self.evidence == KeyEvidence::LossObserved {
+            return;
+        }
         let (Some((_, _, pixels)), Some(delivered)) = (self.last_key, self.delivered_bps) else {
             return;
         };
         if self.link_limited && bps > delivered && bps >= Self::full_rate(pixels) {
-            self.confirmed_until = Some(until);
+            self.evidence = KeyEvidence::ConfirmedUntil(until);
         }
     }
 
@@ -297,7 +313,8 @@ impl ScalePolicy {
             return false;
         };
         let need = Self::full_rate(pixels);
-        let capacity = if self.link_limited && self.confirmed_until.is_none_or(|t| t < now) {
+        let confirmed = matches!(self.evidence, KeyEvidence::ConfirmedUntil(t) if t >= now);
+        let capacity = if self.link_limited && !confirmed {
             rate_bps.min(delivered)
         } else {
             rate_bps

@@ -970,7 +970,16 @@ impl MediaSender {
         if !self.reports || sample.frame >= self.last_key {
             return target;
         }
-        if now.since(sample.sent_at) > self.cfg.policy.rate_stale_after_us {
+        let age = self.cfg.policy.rate_stale_after_us;
+        // 估计器未调速也可能收到新关键帧的原包。用这次已完成服务的真实字节给目标封顶，
+        // 不让控制 ACK、前一帧或独立探测组替已过期的画面样本续期。
+        if let Some(receipt) = self.rate.closed_service(now, age).filter(|receipt| {
+            receipt.source == crate::estimator::ServiceSource::Frame(self.last_key)
+        }) {
+            let delivered = u64::try_from(receipt.delivered_bps()).unwrap_or(u64::MAX);
+            return target.min(delivered);
+        }
+        if now.since(sample.sent_at) > age {
             return 0;
         }
         target.min(sample.bps)
@@ -2065,6 +2074,10 @@ impl MediaSender {
             in_flight: self.in_flight(),
             limit,
         };
+        // 在 acknowledge 清除在途状态前关联这次损失，同一份反馈可以既有完成确认又有丢包。
+        if feedback.loss_permille >= FEC_FROM_LOSS_PERMILLE && self.key_pending() {
+            self.scale.mark_key_loss();
+        }
         // 还没开始起步探测就看到明显丢包：不探（有丢包的链路上探测结果不准，码率一下提上去之后在丢包里来回降：
         // 微软轨迹 ms-02560，8 Mbps、12% 随机丢包，卡顿 0 → 3 次）
         if self.start_probe.is_some_and(|p| p.started.is_none())
@@ -3269,6 +3282,36 @@ mod tests {
         );
     }
 
+    /// ms-09235：关键帧确认同时报告丢包，下一帧的小包串不能证明全尺寸关键帧也能按时送完。
+    #[test]
+    fn recovery_cost_stays_with_the_key_that_needed_repair() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.on_frame(Time(0), &Screen::new(64, 64, 1), true, 51_000)
+            .unwrap();
+        assert!(tx.key_pending());
+        tx.scale
+            .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
+        tx.on_feedback(
+            Time(127_366),
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                loss_permille: 500,
+                ..Feedback::default()
+            },
+        );
+        assert!(!tx.key_pending());
+        tx.on_frame_bound(Time(367_526), 1_750_000);
+        assert_eq!(tx.scale.decide(Time(367_526), 1_050_000, false), 500);
+
+        // 新关键帧的测量独立，不继承上一次的损伤。
+        tx.scale
+            .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
+        tx.scale.on_key_delivered(127_366, 51_000);
+        tx.on_frame_bound(Time(400_000), 1_750_000);
+        assert_eq!(tx.scale.decide(Time(400_000), 1_050_000, false), 1000);
+    }
+
     /// 比旧ACK速率稍高、但还不足以承担原尺寸的下界，不能凭启动目标强行升级。
     #[test]
     fn a_sub_full_size_packet_bound_does_not_release_the_ack_guard() {
@@ -3568,6 +3611,52 @@ mod tests {
                 "到期后刚收到Key ACK也不能给旧逐包证据重新标fresh"
             );
         }
+    }
+
+    /// ms-09235 / seed 12 切换窗口后，上一条改变估计的样本已过期。当前关键帧有真实逐包回执，
+    /// 发送慢于已有容量时它不改变估计，但按包含往返的实际服务窗口仍足以发原尺寸。
+    #[test]
+    fn a_recent_key_receipt_counts_even_when_the_estimate_did_not_move() {
+        use crate::framecc::FrameCc;
+        let mut rate = FrameCc::new(Profile::WIRELESS, 20_000_000, 100_000, 30_000_000);
+        ownership_reported_frame(&mut rate, 1, 20, (0, 480), (20_000, 400), 40_000);
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        tx.rate = Box::new(rate);
+        tx.last_frame = 1;
+        tx.set_reports(true);
+        let start = Time(3_000_000);
+        tx.screen_changed(start);
+        let job = tx.start_frame(start, 51_000);
+        let packets = tx
+            .finish_frame(
+                start,
+                &job,
+                Some(ownership_key_payload(30_000, (640, 360))),
+                false,
+            )
+            .unwrap();
+        let mut arrivals = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            let seq = u32::try_from(index).unwrap();
+            let sent = start.plus(u64::from(seq) * 1_000);
+            tx.on_packet_sent(sent, seq, packet);
+            arrivals.push(Some(sent.plus(25_000)));
+        }
+        let report = ArrivalReport {
+            base_seq: 0,
+            arrivals,
+        };
+        let ack = Feedback {
+            floor: job.frame_id,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        let now = start.plus(140_000);
+        tx.on_feedback_datagram(now, &encode_feedback_v2(&ack, &[], Some(&report)))
+            .unwrap();
+        assert_eq!(tx.rate.frame_rate_sample().unwrap().frame, 1);
+        assert!(!tx.key_pending());
+        assert_eq!(tx.start_frame(now, 51_000).scale_permille, 1000);
     }
 
     #[test]

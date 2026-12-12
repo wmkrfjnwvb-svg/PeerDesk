@@ -667,6 +667,14 @@ pub struct ClosedService {
     pub last_recv: Time,
 }
 
+impl ClosedService {
+    /// 按完整本地窗口折算，包含反馈等待，不扣往返，也不比较两端时钟。
+    pub(crate) fn delivered_bps(self) -> u128 {
+        let elapsed = self.available_at.since(self.first_send).max(1);
+        u128::from(self.arrived_bytes) * 8_000_000 / u128::from(elapsed)
+    }
+}
+
 /// 画面与探测组分别拥有原始包身份。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceSource {
