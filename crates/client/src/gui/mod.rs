@@ -32,6 +32,7 @@ pub mod open_state;
 pub mod password;
 pub mod paste;
 mod paste_window;
+mod picture;
 pub mod power;
 pub mod power_host;
 pub mod presence;

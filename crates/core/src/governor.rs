@@ -11,7 +11,7 @@
 //! 不做 IO，时间由调用方传入。
 
 use crate::cpu::{CpuOveruse, Verdict};
-use crate::policy::ContentPolicy;
+use crate::policy::{ContentPolicy, Quality};
 use crate::time::Time;
 
 /// 连续多少帧装不进才降一档。
@@ -34,6 +34,7 @@ pub struct FpsGovernor {
     max_fps: u32,
     /// 帧率档位（从高到低，来自内容策略）。
     steps: &'static [u32],
+    quality: Quality,
     /// “装得进预算”允许的帧率。
     fit_fps: u32,
     /// CPU 允许的帧率。
@@ -65,6 +66,7 @@ impl FpsGovernor {
         Self {
             max_fps,
             steps: policy.fps_steps,
+            quality: policy.quality,
             fit_fps: max_fps,
             cpu_fps: max_fps,
             cpu: CpuOveruse::new(),
@@ -150,9 +152,18 @@ impl FpsGovernor {
 
     /// “装不进预算”信号：反应快（帧级），装得下一阵子再升。
     fn on_fit(&mut self, now: Time, size: usize, budget: usize, qp: Option<u8>) {
-        let too_big = budget > 0 && size > budget.saturating_mul(OVER_BUDGET_TIMES);
+        // 原画更早让帧率，给每帧留出预算。硬件不报告 QP 时也只根据实际超支降档。
+        let (limit, spent) = match self.quality {
+            Quality::Auto | Quality::Smooth => {
+                (budget.saturating_mul(OVER_BUDGET_TIMES), QP_QUALITY_SPENT)
+            }
+            Quality::Hd => (budget.saturating_mul(OVER_BUDGET_TIMES), 34),
+            Quality::Ultra => (budget.saturating_mul(OVER_BUDGET_TIMES), 30),
+            Quality::Original => (budget.saturating_add(budget / 2), 26),
+        };
+        let too_big = budget > 0 && size > limit;
         // 画质还有余地（QP 没到头）时，装不进先由画质让：不算进降帧率（也不算进降分辨率），但也不算“装得下”
-        let quality_spent = qp.is_none_or(|q| q >= QP_QUALITY_SPENT);
+        let quality_spent = qp.is_none_or(|q| q >= spent);
         if too_big && !quality_spent {
             self.strained = 0;
             self.calm_since = None;
@@ -501,5 +512,28 @@ mod tests {
             zero.on_frame(Time::ZERO, 0, false, 99, 0, None);
         }
         assert_eq!(zero.fps(), 30);
+    }
+
+    #[test]
+    fn original_trades_cadence_before_quality_on_sustained_overshoot() {
+        let run = |quality, qp, size| {
+            let mut g = FpsGovernor::with_policy(60, &ContentPolicy::OFFICE.with_quality(quality));
+            for i in 1..=DOWN_AFTER {
+                g.on_frame(
+                    Time::from_millis(u64::from(i) * 20),
+                    1_000,
+                    false,
+                    size,
+                    1000,
+                    qp,
+                );
+            }
+            g.fps()
+        };
+        assert_eq!(run(Quality::Auto, Some(30), 2200), 60);
+        assert_eq!(run(Quality::Original, Some(30), 2200), 30);
+        assert_eq!(run(Quality::Original, None, 1600), 30);
+        assert_eq!(run(Quality::Original, None, 1000), 60);
+        assert_eq!(run(Quality::Smooth, None, 1600), 60);
     }
 }

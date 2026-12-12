@@ -40,6 +40,7 @@ use tokio::sync::watch;
 
 use super::form::Target;
 use super::host_slots::{Arrive, Gone, Slot, Slots};
+use super::picture::HostPicture;
 use super::relay::{AskSlot, Asked};
 use super::settings::{HostFrameRate, RelayPolicy};
 use crate::local::{check_local_in, local_input, local_screen_in, Tap};
@@ -282,6 +283,7 @@ pub enum HostEvent {
 struct NextSession {
     auth: Auth,
     frame_rate: HostFrameRate,
+    picture: HostPicture,
 }
 
 /// 界面和被控端线程共享的东西。
@@ -338,6 +340,14 @@ impl HostHandle {
             .auth = auth;
     }
 
+    pub(super) fn set_picture(&self, picture: HostPicture) {
+        self.shared
+            .next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .picture = picture;
+    }
+
     pub(super) fn set_frame_rate(&self, rate: HostFrameRate) {
         self.shared
             .next
@@ -365,6 +375,7 @@ pub fn start_host(config: HostConfig, password: &str, repaint: Repaint) -> HostH
         config,
         Auth::Password(password.into()),
         HostFrameRate::default(),
+        HostPicture::default(),
         repaint,
     )
 }
@@ -373,12 +384,17 @@ pub(super) fn start_host_with(
     config: HostConfig,
     auth: Auth,
     frame_rate: HostFrameRate,
+    picture: HostPicture,
     repaint: Repaint,
 ) -> HostHandle {
     let (tx, events) = mpsc::channel();
     let (stop, stop_rx) = watch::channel(false);
     let shared = Arc::new(HostShared {
-        next: Mutex::new(NextSession { auth, frame_rate }),
+        next: Mutex::new(NextSession {
+            auth,
+            frame_rate,
+            picture,
+        }),
         kicked: AtomicBool::new(false),
         tap: Arc::default(),
     });
@@ -675,9 +691,16 @@ impl Serving<'_> {
                 id
             }
         };
-        let NextSession { auth, frame_rate } = self.shared.next_session();
+        let NextSession {
+            auth,
+            frame_rate,
+            picture,
+        } = self.shared.next_session();
         let (fps, policy) = frame_rate.resolve(self.fps);
+        let policy = policy.with_quality(picture.quality);
         let mut opts = HostOptions {
+            start_bps: policy.start_bps,
+            max_bps: policy.max_bps,
             policy,
             record: crate::diag_record::setup(&self.data_dir),
             limiter: Arc::clone(&self.limiter),
@@ -803,7 +826,8 @@ enum Served {
 /// 服务一条连接：握手，再按它这次要什么服务。
 async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) -> Served {
     let fps = opts.fps;
-    let manual = opts.policy == peerdesk_core::policy::ContentPolicy::FIXED_TARGET;
+    let manual =
+        opts.policy.fps_steps == peerdesk_core::policy::ContentPolicy::FIXED_TARGET.fps_steps;
     let open = |purpose: Purpose| async move {
         // 同一个控制端在同一位置上的旧连接（换了通道）：关掉它，等它放开屏幕再开新的
         for mut done in take_over(&ctx.table, ctx.id, Slot::of(purpose)) {

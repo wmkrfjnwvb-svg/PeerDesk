@@ -678,7 +678,9 @@ impl MediaSender {
 
     /// 创建，编码器放在别的地方（见类型说明）。
     #[must_use]
-    pub fn detached(cfg: SenderConfig, codec: Codec) -> Self {
+    pub fn detached(mut cfg: SenderConfig, codec: Codec) -> Self {
+        cfg.max_bps = cfg.policy.limit_bps(cfg.max_bps);
+        cfg.min_bps = cfg.min_bps.min(cfg.max_bps);
         Self {
             rate: cfg
                 .estimator
@@ -6113,5 +6115,22 @@ mod tests {
         assert_eq!(tx.profile_name(), Profile::STABLE.name);
         tx.set_profile(Profile::WIRELESS);
         assert_eq!(tx.profile_name(), Profile::WIRELESS.name);
+    }
+
+    #[test]
+    fn manual_quality_caps_the_estimator_without_raising_the_session_ceiling() {
+        let policy = ContentPolicy::OFFICE.with_quality(crate::policy::Quality::Smooth);
+        for max_bps in [700_000, 30_000_000] {
+            let cfg = SenderConfig {
+                policy,
+                max_bps,
+                start_bps: 30_000_000,
+                ..SenderConfig::default()
+            };
+            let mut tx = MediaSender::detached(cfg, Codec::H264);
+            let first = tx.start_frame(Time::ZERO, 0);
+            assert!(first.link_bps <= max_bps.min(4_000_000));
+            assert!(first.rate_bps <= first.link_bps);
+        }
     }
 }
