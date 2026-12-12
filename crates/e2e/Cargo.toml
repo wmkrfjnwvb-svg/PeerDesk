@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [features]
+sparse-probe = ["peerdesk-core/sparse-probe"]
 clear-start = ["peerdesk-media/clear-start"]
 
 [dependencies]
