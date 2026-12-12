@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use peerdesk_core::audio::{
-    loss_permille, AudioPacket, AudioStats, JitterBuffer, Play, Redundancy,
+    loss_permille, AudioPacket, AudioStats, JitterBuffer, Play, Redundancy, FRAME_MS,
 };
 use peerdesk_core::proto::Channel;
 use peerdesk_media::audio::{
@@ -146,12 +146,18 @@ pub async fn send(
     Ok(())
 }
 
+// 当前 48 kHz CELT 在连续 40 个 2.5 ms 时间单位后切到噪声型 PLC。
+// 补偿等待只允许用到这个边界；正常的缺包补偿也占同一段预算。
+const REFILL_PLC_MS: u64 = 100;
+
 /// 控制端：收声音数据报，每 10 ms 取一帧解码播放。
 pub struct Receiver {
     jitter: JitterBuffer,
     decoder: AudioDecoder,
     out: PlaybackHandle,
     bad: u64,
+    plc_left_ms: u64,
+    refill_concealed: u64,
     /// 上次报告丢包率时的统计。
     reported: AudioStats,
 }
@@ -160,6 +166,7 @@ impl std::fmt::Debug for Receiver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Receiver")
             .field("stats", &self.jitter.stats())
+            .field("refill_concealed", &self.refill_concealed)
             .finish_non_exhaustive()
     }
 }
@@ -172,6 +179,8 @@ impl Receiver {
             decoder: AudioDecoder::new().map_err(|e| NetError::Io(e.to_string()))?,
             out,
             bad: 0,
+            plc_left_ms: 0,
+            refill_concealed: 0,
             reported: AudioStats::default(),
         })
     }
@@ -186,7 +195,9 @@ impl Receiver {
 
     /// 每 10 ms 调用一次：取一帧解码播放。
     pub fn tick(&mut self) {
-        let pcm = match self.jitter.pop() {
+        let play = self.jitter.pop();
+        let fresh = matches!(play, Play::Normal(_) | Play::Accelerate(_, _));
+        let pcm = match play {
             Play::Normal(frame) => self.decoder.decode(Some(&frame)),
             // 两帧都解码（解码器状态连续），再压成一帧
             Play::Accelerate(a, b) => self
@@ -194,13 +205,26 @@ impl Receiver {
                 .decode(Some(&a))
                 .and_then(|pa| Ok(merge_drop(&pa, &self.decoder.decode(Some(&b))?))),
             Play::Expand => self.decoder.decode(None),
+            // 只替换再缓冲时原本必然输出的零样本，不取走新包，也不重复播放上次的 PCM。
+            Play::Wait if self.plc_left_ms >= FRAME_MS => {
+                self.refill_concealed = self.refill_concealed.saturating_add(1);
+                self.decoder.decode(None)
+            }
             Play::Wait => Ok(vec![0; FRAME_SAMPLES]),
         };
         match pcm {
-            Ok(pcm) => self.out.0.play(&pcm),
+            Ok(pcm) => {
+                self.plc_left_ms = if fresh {
+                    REFILL_PLC_MS
+                } else {
+                    self.plc_left_ms.saturating_sub(FRAME_MS)
+                };
+                self.out.0.play(&pcm);
+            }
             // 坏包：这一帧放静音，计数
             Err(_) => {
                 self.bad = self.bad.saturating_add(1);
+                self.plc_left_ms = 0;
                 self.out.0.play(&[0; FRAME_SAMPLES]);
             }
         }
