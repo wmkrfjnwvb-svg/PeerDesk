@@ -1,6 +1,9 @@
 //! 被控端的一次会话：握手，按帧率发送画面，接收输入，接收文件。
 
+mod startup;
 mod view;
+
+pub use startup::{serve_verified_startup, StartupReport};
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -227,6 +230,20 @@ impl HostOptions {
     }
 }
 
+fn sender_config(opts: &HostOptions, link: &Link, rtt_us: u64) -> SenderConfig {
+    SenderConfig {
+        fps: opts.fps,
+        start_bps: opts.start_bps,
+        min_bps: MIN_BPS,
+        max_bps: opts.max_bps,
+        profile: Profile::select(rtt_us, false, false),
+        deadline_us: FRAME_DEADLINE_US,
+        max_payload: link.max_payload(),
+        estimator: EstimatorKind::PRODUCT,
+        policy: opts.policy,
+    }
+}
+
 /// 把发送队列里现在可以发的视频分片（和探测包）发出去。节奏器是唯一出口：发送速率由网络控制器给
 /// （老的估计器按 `PEERDESK_PACE` 开关）。每个发出的包记进发送历史，等到达报告对账。
 fn send_paced(
@@ -395,7 +412,7 @@ pub async fn admit<T, F>(
 where
     F: std::future::Future<Output = Result<T, String>>,
 {
-    admit_inner(link, opts, open, false).await
+    admit_inner(link, opts, open, AdmissionKind::Standard).await
 }
 
 // 只有本机单步授权入口能启用 SCROLL，双向禁止降级。拒绝发生在打开屏幕或输入之前。
@@ -403,14 +420,28 @@ pub(crate) async fn admit_scroll(
     link: Arc<Link>,
     opts: HostOptions,
 ) -> Result<Admission<()>, NetError> {
-    admit_inner(link, opts, |_| std::future::ready(Ok(())), true).await
+    admit_inner(
+        link,
+        opts,
+        |_| std::future::ready(Ok(())),
+        AdmissionKind::Scroll,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum AdmissionKind {
+    Standard,
+    Scroll,
+    // 只允许静态画面，密码和能力验证成功后，发 Accept 前才允许准备这一帧。
+    VerifiedPicture(Caps),
 }
 
 async fn admit_inner<T, F>(
     link: impl Into<Arc<Link>>,
     mut opts: HostOptions,
     open: impl FnOnce(Purpose) -> F,
-    scroll_only: bool,
+    kind: AdmissionKind,
 ) -> Result<Admission<T>, NetError>
 where
     F: std::future::Future<Output = Result<T, String>>,
@@ -422,6 +453,7 @@ where
         opts.restrict_to_picture();
     }
     let mut open = Some(open);
+    let mut deferred = None;
     let mut opened = None;
     let link: Arc<Link> = link.into();
     let trace = TraceId(opts.session.device_id);
@@ -488,7 +520,7 @@ where
                 link.close(why);
                 return Ok(Admission::Refused(why.into()));
             }
-            if scroll_only != (*purpose == Purpose::SCROLL) {
+            if matches!(kind, AdmissionKind::Scroll) != (*purpose == Purpose::SCROLL) {
                 link.close("scroll not authorized");
                 return Ok(Admission::Refused("本机没有批准这个会话用途".into()));
             }
@@ -504,16 +536,44 @@ where
                     "单文件需要支持的系统和已认证的设备".into(),
                 ));
             }
-            match open(*purpose).await {
-                Ok(ready) => opened = Some(ready),
-                Err(why) => {
-                    crate::note!(warn, "被控：拒绝 {}：{why}", link.remote_addr());
-                    link.close(&why);
-                    return Ok(Admission::Refused(why));
+            if matches!(kind, AdmissionKind::VerifiedPicture(_)) {
+                if *purpose != Purpose::PICTURE {
+                    let why = "首图验收只允许画面";
+                    link.close(why);
+                    return Ok(Admission::Refused(why.into()));
+                }
+                deferred = Some(open);
+            } else {
+                match open(*purpose).await {
+                    Ok(ready) => opened = Some(ready),
+                    Err(why) => {
+                        crate::note!(warn, "被控：拒绝 {}：{why}", link.remote_addr());
+                        link.close(&why);
+                        return Ok(Admission::Refused(why));
+                    }
                 }
             }
         }
         for reply in session.on_control(link.now(), &msg, &mut tracer)? {
+            if let (
+                Control::Accept { caps, purpose, .. },
+                AdmissionKind::VerifiedPicture(required),
+            ) = (&reply, kind)
+            {
+                if !caps.has(required) {
+                    let why = "首图验收需要 H.264、到达报告和解码反馈";
+                    link.close(why);
+                    return Ok(Admission::Refused(why.into()));
+                }
+                let prepare = deferred.take().ok_or(NetError::Protocol("重复接受连接"))?;
+                match prepare(*purpose).await {
+                    Ok(ready) => opened = Some(ready),
+                    Err(why) => {
+                        link.close(&why);
+                        return Ok(Admission::Refused(why));
+                    }
+                }
+            }
             write_control(&mut ctrl_send, &reply).await?;
         }
         match session.state() {
@@ -675,8 +735,13 @@ impl Accepted {
         let mut input_denied = 0u64;
         let rtt_us = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
         // 两端都支持 H.264 就用它，否则用块编码。
+        let clear = peerdesk_media::verified_idr::ClearStart::negotiated(
+            caps.has(Caps::TRANSPORT_CC) && caps.common(Caps::H264) == Caps::H264,
+        );
         let encoder: Box<dyn VideoEncoder> = if caps.common(Caps::H264) == Caps::H264 {
-            Box::new(H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy))
+            Box::new(clear.encoder(
+                H264Encoder::with_max_bps(opts.fps, opts.max_bps).with_policy(&opts.policy),
+            ))
         } else {
             Box::new(TileEncoder::new())
         };
@@ -689,24 +754,12 @@ impl Accepted {
         let router_task =
             send_stats.then(|| tokio::spawn(crate::gateway::watch_router(Arc::clone(&router_ms))));
         let mut screen_size = (0u16, 0u16);
-        let mut media = MediaSender::detached(
-            SenderConfig {
-                fps: opts.fps,
-                start_bps: opts.start_bps,
-                min_bps: MIN_BPS,
-                max_bps: opts.max_bps,
-                profile: Profile::select(rtt_us, false, false),
-                deadline_us: FRAME_DEADLINE_US,
-                max_payload: link.max_payload(),
-                estimator: EstimatorKind::PRODUCT,
-                policy: opts.policy,
-            },
-            codec,
-        );
+        let mut media = MediaSender::detached(sender_config(&opts, &link, rtt_us), codec);
         // 只有已协商 VIEW_FPS 的画面连接会公告画质扩展。首份状态使用被控端快照。
         let mut view_picture = view_fps.map(|_| media.set_view_picture(Default::default()));
         crate::note!(info, "内容策略：{}", opts.policy.display_name());
         media.set_reports(true);
+        clear.prepare(&mut media);
         let stage_on = caps.has(Caps::STAGE_TIMING);
         if stage_on {
             media.enable_stage_timing();

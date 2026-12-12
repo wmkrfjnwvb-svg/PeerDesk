@@ -71,6 +71,7 @@ pub fn run_multi(m: &MultiScenario) -> Result<Vec<Outcome>, Error> {
         .pairs
         .iter()
         .map(|p| Spec {
+            startup: None,
             s: &p.scenario,
             start: Time(p.start_us),
             reverse: p.reverse,
@@ -95,6 +96,7 @@ pub(crate) struct Finished {
 
 /// 一对的参数（内部用）。
 pub(crate) struct Spec<'a> {
+    pub(crate) startup: Option<Startup>,
     pub(crate) s: &'a Scenario,
     pub(crate) start: Time,
     pub(crate) reverse: bool,
@@ -372,7 +374,7 @@ impl<'a> Pair<'a> {
         let mut profile = Stopwatch::from_env();
         let tag = Arc::new(AtomicU64::new(0));
         let feed = ChangeFeed::default();
-        let (encoder, decoder) = s.codec.make(s, &tag, &feed)?;
+        let (encoder, decoder) = s.codec.make(s, &tag, &feed, spec.startup)?;
         // L1 在收包的当场解码；L0.5、L0 走控制端用的延后解码（解码器交给量尺里的 DecodeWorker）
         let (stage, inline): (Box<dyn Stage>, Option<Box<dyn VideoDecoder>>) = match s.codec {
             CodecKind::H264L0 => {
@@ -451,7 +453,17 @@ impl<'a> Pair<'a> {
         tx.set_fec(s.fec);
         // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
         tx.set_reports(true);
+        if let Some(startup) = spec.startup {
+            tx.start_native(startup.early_feedback);
+        } else {
+            peerdesk_media::verified_idr::ClearStart::negotiated(s.codec == CodecKind::H264)
+                .prepare(&mut tx);
+        }
         rx.set_reports(tx.reports());
+        peerdesk_media::verified_idr::ClearStart::negotiated(
+            spec.startup.is_none() && s.codec == CodecKind::H264,
+        )
+        .receiver(&mut rx);
         // 静止时探测（产品里由握手的 PROBE_TRAIN 决定；新版本之间都打开）
         tx.set_idle_probe(true);
         tx.set_start_probe(s.start_probe);
@@ -919,16 +931,7 @@ impl<'a> Pair<'a> {
             self.pacer.push_front(again);
             self.profile.stop(Part::Control, controlling);
             self.send(net)?;
-            if self.trace_events {
-                let events = self.tx.take_timed_events();
-                if let Some(j) = self.journal.as_mut() {
-                    j.decisions(&events);
-                }
-                for (_, e) in events {
-                    self.trace
-                        .push(format!("[{:>6} ms] {e}", now.micros() / 1000));
-                }
-            }
+            self.trace_decisions();
             self.drain_journal(false);
             if let Some(obs) = self.tx.last_observation() {
                 if let Some(j) = self.journal.as_mut() {
@@ -1158,7 +1161,21 @@ impl<'a> Pair<'a> {
         }
     }
 
-    /// 阶段结束：这一阶段的结果。
+    // 记录用的是发送端决策时钟。第一份反馈可能晚到几个 RTT，甚至完全不到。
+    fn trace_decisions(&mut self) {
+        if !self.trace_events {
+            return;
+        }
+        let events = self.tx.take_timed_events();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.decisions(&events);
+        }
+        for (at, text) in events {
+            self.trace
+                .push(format!("[{:>6} ms] {text}", at.micros() / 1000));
+        }
+    }
+
     /// 记录里写测量和决定（只在记录时有用，只读发送端、不改它的行为）。`last` 为真是会话收尾，决定一律取走；
     /// 否则开了跟踪（`trace_events`）时决定留给跟踪取，免得抢走它的内容。
     fn drain_journal(&mut self, last: bool) {
@@ -1234,6 +1251,7 @@ impl<'a> Pair<'a> {
         let (tx_stats, rx_stats) = (self.tx.stats(), self.rx.stats());
         let results = std::mem::take(&mut self.results);
         let sent_bytes = results.iter().map(|p| p.bytes).sum();
+        self.trace_decisions();
         self.drain_journal(true);
         let recorded = self.journal.take().map(|j| j.finish(now, tx_stats));
         if let Some(decoding) = &self.decoding {
@@ -1492,6 +1510,7 @@ mod tests {
             .unwrap()
             .next_us();
         let spec = Spec {
+            startup: None,
             s: &s,
             start: Time::ZERO,
             reverse: false,
@@ -1580,6 +1599,7 @@ mod tests {
         );
         s.codec = CodecKind::Tile;
         let spec = Spec {
+            startup: None,
             s: &s,
             start: Time::ZERO,
             reverse: false,
@@ -2011,6 +2031,7 @@ mod tests {
         scenario.width = 320;
         scenario.height = 240;
         let spec = Spec {
+            startup: None,
             s: &scenario,
             start: Time::ZERO,
             reverse: false,

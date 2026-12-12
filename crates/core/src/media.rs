@@ -7,6 +7,11 @@
 //! - 接收端：重组分片，只把解得了的帧交给解码器（缺了参考帧就等关键帧，不显示花屏），
 //!   生成反馈。
 
+mod early_reports;
+mod first_flight;
+pub use first_flight::FlightPolicy;
+use first_flight::{FirstFlight, Start};
+
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::adaptive::{DelayTracker, DeliveryLog, Feedback, Profile};
@@ -604,6 +609,7 @@ pub struct MediaSender {
     /// 已发出、还没有定论的帧：(帧号, 发出时间, 线上字节数)。
     unacked: VecDeque<(u32, Time, u64)>,
     last_frame: u32,
+    startup: Start,
     last_key: u32,
     stats: SenderStats,
     /// 还没有定论的帧的数据分片，留着重传。
@@ -707,6 +713,7 @@ impl MediaSender {
             refine: false,
             unacked: VecDeque::new(),
             last_frame: 0,
+            startup: Start::Off,
             last_key: 0,
             stats: SenderStats::default(),
             recent: VecDeque::new(),
@@ -1192,10 +1199,25 @@ impl MediaSender {
         self.pending_probe.take().into_iter().collect()
     }
 
+    /// 实验：在首帧之前选择原尺寸，可选按分片的实际到达情况探测。
+    pub fn start_native(&mut self, policy: Option<FlightPolicy>) {
+        if self.last_frame == 0 && self.codec == Codec::H264 {
+            self.scale = ScalePolicy::full();
+            self.startup = policy
+                .filter(|_| self.reports)
+                .map_or(Start::Off, Start::Armed);
+        }
+    }
+
     /// 节奏器的发送速率：网络控制器给的（目标的 1.1 倍）；老的估计器按老规则（`legacy_pacing` 是
     /// `PEERDESK_PACE` 开关，见 [`crate::pacer::rate_for`]）。
     #[must_use]
     pub fn pacing_bps(&self, legacy_pacing: bool) -> u64 {
+        if let Start::Sending(flight) = &self.startup {
+            if self.last_frame == 1 && self.key_pending() {
+                return flight.pace;
+            }
+        }
         self.rate
             .pacing_bps()
             .filter(|_| self.reports)
@@ -1446,6 +1468,9 @@ impl MediaSender {
     }
 
     fn lost(&mut self, frame_id: u32) {
+        if frame_id == 1 {
+            self.startup = Start::Off;
+        }
         if let Some(ring) = &mut self.stage_identities {
             ring.cancel(frame_id);
         }
@@ -1785,6 +1810,19 @@ impl MediaSender {
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
         let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
+        if let Start::Armed(policy) = self.startup {
+            let bytes = wire_total.saturating_add(HEADER_LEN.saturating_mul(out.len()));
+            let flight = FirstFlight::new(
+                u64::try_from(bytes).unwrap_or(u64::MAX),
+                job.link_bps,
+                self.cfg.max_bps,
+                policy,
+            )
+            .from_capture(job.started)
+            .initial_window(self.rtt_us, self.cfg.start_bps);
+            self.event(format!("首图探测：{bytes} B，起步 {} bps", flight.pace));
+            self.startup = Start::Sending(flight);
+        }
         self.unacked
             .push_back((frame_id, now, u64::try_from(wire_total).unwrap_or(u64::MAX)));
         self.stats.frames = self.stats.frames.saturating_add(1);
@@ -1853,11 +1891,22 @@ impl MediaSender {
         };
         if let Some(report) = report {
             let results = self.history.resolve(&report);
+            if let Start::Sending(flight) = &mut self.startup {
+                let before = flight.pace;
+                flight.report(now, &results);
+                let after = flight.pace;
+                if before != after {
+                    self.event(format!("首图探测：{before} → {after} bps"));
+                }
+            }
             self.rate.on_report(now, &results, self.rtt_us);
             self.drain_notes(now);
             self.take_probe_results(now);
         }
         self.observe(now, &feedback, ext);
+        if matches!(self.startup, Start::Sending(_)) && !self.key_pending() {
+            self.startup = Start::Off;
+        }
         // 容量测量已由估计器处理；先执行真实 ACK/loss，再决定本次触发是否获准探测。
         if let Some(bound) = self.rate.take_frame_bound() {
             self.on_report_bound(now, bound);
@@ -1935,7 +1984,15 @@ impl MediaSender {
                     self.stats.resend_unsent = self.stats.resend_unsent.saturating_add(1);
                     false
                 }
-                Some(at) if now.since(at) < self.resend_after_us() => {
+                Some(at)
+                    if now.since(at)
+                        < self.resend_after_us().saturating_add(match &self.startup {
+                            Start::Sending(flight) if frame == 1 => {
+                                flight.resend_delay(at, self.rtt_us)
+                            }
+                            Start::Sending(_) | Start::Off | Start::Armed(_) => 0,
+                        }) =>
+                {
                     self.stats.resend_skipped = self.stats.resend_skipped.saturating_add(1);
                     false
                 }
@@ -2336,6 +2393,7 @@ pub struct MediaReceiver {
     /// 发到达报告（双方都支持 [`crate::proto::Caps::TRANSPORT_CC`]）。
     reports: bool,
     arrivals: ArrivalRecorder,
+    early_reports: Option<early_reports::EarlyReports>,
     /// 反馈里的探测结果带组号（见 [`Self::set_probe_ids`]）。
     probe_ids: bool,
 }
@@ -2373,6 +2431,7 @@ impl MediaReceiver {
             last_feedback: None,
             reports: false,
             arrivals: ArrivalRecorder::new(),
+            early_reports: None,
             probe_ids: false,
         }
     }
@@ -2380,6 +2439,16 @@ impl MediaReceiver {
     /// 打开到达报告（握手时双方都支持 [`crate::proto::Caps::TRANSPORT_CC`]）。
     pub fn set_reports(&mut self, on: bool) {
         self.reports = on;
+        if !on {
+            self.early_reports = None;
+        }
+    }
+
+    /// 首图实验。只有已经启用逐包报告时才为第一幅图留一段重叠历史。
+    pub fn protect_startup_reports(&mut self) {
+        if self.reports && self.last_feedback.is_none() {
+            self.early_reports = Some(early_reports::EarlyReports::default());
+        }
     }
 
     /// 计数。
@@ -2623,6 +2692,17 @@ impl MediaReceiver {
         }
         if self.reports {
             let report = self.arrivals.report();
+            let extra = self
+                .early_reports
+                .as_mut()
+                .zip(report.as_ref())
+                .and_then(|(history, current)| history.extend(&feedback, &nacks, current));
+            if feedback.floor != 0 {
+                self.early_reports = None;
+            }
+            if let Some(packet) = extra {
+                return packet;
+            }
             return encode_feedback_v2(&feedback, &nacks, report.as_ref());
         }
         let ext = self.metrics.report();

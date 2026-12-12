@@ -1,4 +1,6 @@
 //! desktop_metrics <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
+//! 在实验组选项之后加 --startup-events 可将首图发送节奏记录到标准错误。
+//! 可选 --first-flight=prefix24|cabac24|cabac25|retry24|guard24|wire24|paced24|cold24|stall24 只用于实验，输出追加实验组名。
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
 //! 码率含数据报头、纠错、重传、探测。时长按仿真时钟，阶段按实际显示、发送时刻计数。
 //! PSNR 为亮度 dB，shown 分位按仿真器抽样。NA 表示不适用或未测到。
@@ -8,8 +10,9 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+use peerdesk_core::media::FlightPolicy;
 use peerdesk_e2e::world::World;
-use peerdesk_e2e::{CodecKind, Outcome};
+use peerdesk_e2e::{CodecKind, Outcome, Startup};
 
 const HEADER: &str =
     "world_hash,name,seed,codec,width,height,phase,phase_count,action,requested_source_fps,\
@@ -69,15 +72,55 @@ fn rows(world: &World, outcome: &Outcome) -> Vec<String> {
         .collect()
 }
 
+fn experiment(name: &str) -> Result<Startup, &'static str> {
+    let (qp, main_cabac) = match name {
+        "prefix24" => (24, false),
+        "cabac24" | "retry24" | "guard24" | "wire24" | "paced24" | "cold24" | "stall24" => {
+            (24, true)
+        }
+        "cabac25" => (25, true),
+        _ => return Err("未知首图实验组"),
+    };
+    Ok(Startup {
+        qp,
+        early_feedback: Some(match name {
+            "retry24" => FlightPolicy::Reprobe,
+            "guard24" => FlightPolicy::Deadline,
+            "wire24" => FlightPolicy::Wire,
+            "paced24" => FlightPolicy::Paced,
+            "cold24" => FlightPolicy::ColdLoss,
+            "stall24" => FlightPolicy::Stalled,
+            _ => FlightPolicy::Prefix,
+        }),
+        main_cabac,
+    })
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let paths = std::env::args_os().skip(1);
-    if paths.len() == 0 {
+    let mut paths = std::env::args_os().skip(1).peekable();
+    let arm = paths
+        .peek()
+        .and_then(|v| v.to_str())
+        .and_then(|s| s.strip_prefix("--first-flight="))
+        .map(str::to_owned);
+    let startup = arm.as_deref().map(experiment).transpose()?;
+    if startup.is_some() {
+        paths.next();
+    }
+    let events = paths.next_if(|v| v == "--startup-events").is_some();
+    if events && startup.is_none() {
+        return Err("只允许对明确指定的首图实验记录节奏".into());
+    }
+    if paths.peek().is_none() {
         return Err("用法：desktop_metrics <文件.world>...".into());
     }
     let mut output = io::stdout().lock();
     let mut desktop = None;
     for path in paths {
-        let world = World::load(Path::new(&path))?;
+        let mut world = World::load(Path::new(&path))?;
+        if events {
+            world.scenario.trace = true;
+        }
         if world.scenario.codec != CodecKind::H264 {
             return Err(format!("{}：只接受真实 H.264 世界", world.scenario.name).into());
         }
@@ -98,16 +141,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     ""
                 };
-                writeln!(output, "{HEADER}{keys}")?;
+                let arm_key = if startup.is_some() {
+                    ",first_flight"
+                } else {
+                    ""
+                };
+                writeln!(output, "{HEADER}{keys}{arm_key}")?;
                 desktop = Some(explicit);
             }
         }
         let suffix = settings.map_or_else(String::new, |[target, quality, mode]| {
             format!(",{target},{quality},{mode},{}", s.sender_fps())
         });
-        let outcome = world.run()?;
+        let outcome = match startup {
+            Some(setting) => world.run_startup(setting)?,
+            None => world.run()?,
+        };
+        if events {
+            for event in outcome
+                .trace
+                .iter()
+                .filter(|line| line.contains("首图探测"))
+            {
+                eprintln!("{} {}", s.name, event);
+            }
+        }
+        let label = arm.as_ref().map_or_else(String::new, |s| format!(",{s}"));
         for row in rows(&world, &outcome) {
-            writeln!(output, "{row}{suffix}")?;
+            writeln!(output, "{row}{suffix}{label}")?;
         }
     }
     output.flush()?;
@@ -119,6 +180,29 @@ mod tests {
     use super::*;
     use peerdesk_core::sim::Link;
     use peerdesk_e2e::{Action, NetworkPlan, Phase, Scenario};
+
+    #[test]
+    fn experiment_names_cannot_silently_select_a_different_arm() -> Result<(), &'static str> {
+        assert!(experiment("").is_err());
+        assert!(experiment("cabac26").is_err());
+        assert_eq!(
+            experiment("retry24")?.early_feedback,
+            Some(FlightPolicy::Reprobe)
+        );
+        assert_eq!(
+            experiment("wire24")?.early_feedback,
+            Some(FlightPolicy::Wire)
+        );
+        let base = experiment("prefix24")?;
+        assert!(
+            base.early_feedback == Some(FlightPolicy::Prefix) && !base.main_cabac && base.qp == 24
+        );
+        for (name, qp) in [("cabac24", 24), ("cabac25", 25)] {
+            let s = experiment(name)?;
+            assert!(s.early_feedback == Some(FlightPolicy::Prefix) && s.main_cabac && s.qp == qp);
+        }
+        Ok(())
+    }
 
     fn fixture() -> World {
         let mut scenario = Scenario::fixed(
