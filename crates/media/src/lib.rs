@@ -2725,6 +2725,8 @@ impl VideoDecoder for H264Decoder {
 #[cfg(all(test, feature = "soft"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    #[cfg(feature = "clear-start")]
+    mod readback_start;
     use super::*;
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
     use std::ffi::c_void;
