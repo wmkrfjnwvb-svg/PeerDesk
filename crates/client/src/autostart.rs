@@ -124,6 +124,48 @@ fn cmd(parts: &[&str]) -> Command {
     parts.iter().map(|s| (*s).to_owned()).collect()
 }
 
+/// 区分系统登录启动和用户直接双击。只有前者需要在进入界面前重新检查启动项。
+pub const MAC_LOGIN_ARG: &str = "--mac-login";
+
+/// 仅读取本地启动项。系统设置里是否允许执行仍由 macOS 决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacLogin {
+    /// 未安装或用户已删除。
+    Off,
+    /// 旧版、路径变化、关闭标记仍在或文件无法核对。保留原文件供用户处理。
+    Previous,
+    /// 由当前版本写入，程序路径仍匹配，用户没有关闭。
+    Current,
+}
+
+impl Env {
+    /// 启动和设置页共用同一判断。首次启动、更新、移动应用都不改写登录项。
+    #[must_use]
+    pub fn mac_login(&self, data_dir: &Path) -> MacLogin {
+        match std::fs::read_to_string(self.plist()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => MacLogin::Off,
+            Ok(plist)
+                if plist == launch_agent(&self.exe)
+                    && matches!(data_dir.join(OFF_FILE).try_exists(), Ok(false)) =>
+            {
+                MacLogin::Current
+            }
+            Ok(_) | Err(_) => MacLogin::Previous,
+        }
+    }
+}
+
+impl MacLogin {
+    /// 删除文件不会卸载本次会话中 launchd 已读入的任务。拒绝启动时正常退出，终止重试。
+    pub fn run(self, start: impl FnOnce() -> u8) -> u8 {
+        if self == Self::Current {
+            start()
+        } else {
+            EXIT_OK
+        }
+    }
+}
+
 /// macOS 启动项文件的内容。
 #[must_use]
 pub fn launch_agent(exe: &Path) -> String {
@@ -138,6 +180,7 @@ pub fn launch_agent(exe: &Path) -> String {
 	<key>ProgramArguments</key>
 	<array>
 		<string>{exe}</string>
+		<string>{MAC_LOGIN_ARG}</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
@@ -261,7 +304,7 @@ fn must(run: Runner<'_>, command: &Command) -> Result<(), String> {
     }
 }
 
-/// 开启开机自启和进程守护。可以重复调用（每次启动都调用一次，程序挪了位置、升级后路径变了会跟着更新）。
+/// 开启开机自启和进程守护。可以重复调用。macOS 仅在用户明确开启时写入。
 pub fn enable(env: &Env, run: Runner<'_>) -> Result<Outcome, String> {
     match env.kind {
         Kind::MacOs => {
@@ -415,19 +458,9 @@ fn autostart_with(
             return EXIT_FAILED;
         }
     };
-    let result = if on {
-        enable(&env, run).map(|outcome| match outcome {
-            Outcome::System => "已开启：开机自启，被杀或崩溃后由系统自动恢复",
-            Outcome::Fallback => "已开启：系统的服务管理器用不了，改用 PeerDesk 自带的守护进程",
-            Outcome::Guard => "已开启：登录后由 PeerDesk 守护进程启动，被杀或崩溃后自动恢复",
-        })
-    } else {
-        disable(&env, run).map(|()| "已关闭开机自启和自动恢复")
-    };
-    match result {
+    match set_from_cli(&env, run, data_dir, on) {
         Ok(text) => {
             let _ = writeln!(out, "{text}");
-            let _ = remember_choice(data_dir, on);
             EXIT_OK
         }
         Err(why) => {
@@ -435,6 +468,38 @@ fn autostart_with(
             EXIT_FAILED
         }
     }
+}
+
+fn set_from_cli(
+    env: &Env,
+    run: Runner<'_>,
+    data_dir: &Path,
+    on: bool,
+) -> Result<&'static str, String> {
+    let result = if on {
+        enable(env, run).map(|outcome| match outcome {
+            Outcome::System if env.kind == Kind::MacOs => {
+                "已开启：下次图形登录时启动，意外退出后由系统恢复。请在系统设置中允许登录项。"
+            }
+            Outcome::System => "已开启：开机自启，被杀或崩溃后由系统自动恢复",
+            Outcome::Fallback => "已开启：系统的服务管理器用不了，改用 PeerDesk 自带的守护进程",
+            Outcome::Guard => "已开启：登录后由 PeerDesk 守护进程启动，被杀或崩溃后自动恢复",
+        })
+    } else {
+        disable(env, run).map(|()| {
+            if env.kind == Kind::MacOs {
+                "已关闭登录启动。已加载的旧版任务可能持续到注销。"
+            } else {
+                "已关闭开机自启和自动恢复"
+            }
+        })
+    }?;
+    if let Err(e) = remember_choice(data_dir, on) {
+        if env.kind == Kind::MacOs {
+            return Err(format!("登录项已更改，但记住选择失败：{e}"));
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -458,6 +523,9 @@ mod tests {
     fn launch_agent_restarts_only_on_unsuccessful_exit() {
         let plist = launch_agent(Path::new("/Apps/Peer&Desk <1>/peerdesk"));
         assert!(plist.contains("<string>org.peerdesk.client</string>"));
+        assert!(plist.contains("<string>--mac-login</string>"));
+        assert!(plist.contains("<key>ThrottleInterval</key>\n\t<integer>10</integer>"));
+        assert!(plist.contains("<key>LimitLoadToSessionType</key>\n\t<string>Aqua</string>"));
         assert!(plist.contains("<string>/Apps/Peer&amp;Desk &lt;1&gt;/peerdesk</string>"));
         assert!(plist.contains("<key>SuccessfulExit</key>\n\t\t<false/>"));
         assert!(plist.contains("<key>RunAtLoad</key>\n\t<true/>"));
@@ -505,6 +573,81 @@ mod tests {
         assert!(!path.exists());
         disable(&env, &mut |_| Ok((true, String::new()))).unwrap();
         let _ = std::fs::remove_dir_all(&env.home);
+    }
+
+    #[test]
+    fn mac_login_is_opt_in_and_checks_the_live_item_even_after_launchd_loaded_it() {
+        let mac = env(Kind::MacOs, "mac-login");
+        let data = mac.home.join("data");
+        let mut never = |_: &Command| panic!("不能启动服务");
+        assert_eq!(mac.mac_login(&data), MacLogin::Off);
+        assert!(!mac.home.exists());
+        for _ in 0..2 {
+            enable(&mac, &mut never).unwrap();
+            remember_choice(&data, true).unwrap();
+            assert_eq!(mac.mac_login(&data), MacLogin::Current);
+            disable(&mac, &mut never).unwrap();
+            // 即使进程在写关闭标记前异常退出，下次也不能启动界面。
+            assert_eq!(mac.mac_login(&data), MacLogin::Off);
+            assert_eq!(mac.mac_login(&data).run(|| panic!("已关闭")), EXIT_OK);
+            remember_choice(&data, false).unwrap();
+        }
+        enable(&mac, &mut never).unwrap();
+        assert_eq!(mac.mac_login(&data).run(|| panic!("仍有关闭标记")), EXIT_OK);
+        remember_choice(&data, true).unwrap();
+        for code in [EXIT_OK, EXIT_FAILED] {
+            let mut calls = 0;
+            let exit = mac.mac_login(&data).run(|| {
+                calls += 1;
+                code
+            });
+            assert_eq!((calls, exit), (1, code));
+        }
+        std::fs::remove_dir_all(mac.home).unwrap();
+    }
+
+    #[test]
+    fn mac_login_reports_an_unwritable_choice_and_does_not_open_the_gui() {
+        let mac = env(Kind::MacOs, "mac-choice");
+        let data = mac.home.join("data");
+        std::fs::create_dir_all(data.join(OFF_FILE)).unwrap();
+        let mut out = Vec::new();
+        let code = autostart_with(
+            &["on".into()],
+            &mut out,
+            Ok(mac.clone()),
+            &mut |_| panic!("不能启动服务"),
+            &data,
+        );
+        assert_eq!(code, EXIT_FAILED);
+        assert!(String::from_utf8(out).unwrap().contains("记住选择失败"));
+        assert_eq!(mac.mac_login(&data).run(|| panic!("选择无法核实")), EXIT_OK);
+        std::fs::remove_dir_all(mac.home).unwrap();
+    }
+
+    #[test]
+    fn mac_upgrade_preserves_the_previous_item_until_the_user_updates_it() {
+        let mut mac = env(Kind::MacOs, "mac-upgrade");
+        let data = mac.home.join("data");
+        let path = mac.plist();
+        let old =
+            launch_agent(&mac.exe).replace(&format!("\t\t<string>{MAC_LOGIN_ARG}</string>\n"), "");
+        write_file(&path, &old).unwrap();
+        assert_eq!(mac.mac_login(&data), MacLogin::Previous);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        let mut never = |_: &Command| panic!("不能启动服务");
+        enable(&mac, &mut never).unwrap();
+        assert_eq!(mac.mac_login(&data), MacLogin::Current);
+        mac.exe = PathBuf::from("/Applications/New PeerDesk.app/Contents/MacOS/peerdesk");
+        assert_eq!(mac.mac_login(&data), MacLogin::Previous);
+        assert_eq!(mac.mac_login(&data).run(|| panic!("路径已变")), EXIT_OK);
+        enable(&mac, &mut never).unwrap();
+        assert_eq!(mac.mac_login(&data), MacLogin::Current);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            launch_agent(&mac.exe)
+        );
+        std::fs::remove_dir_all(mac.home).unwrap();
     }
 
     #[test]
