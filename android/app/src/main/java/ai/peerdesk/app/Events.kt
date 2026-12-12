@@ -15,6 +15,8 @@ sealed interface CoreEvent {
     ) : CoreEvent {
         val available: Boolean get() = fps || picture || resolution
     }
+    /** 缺失或格式错误的限制不授予输入权限。 */
+    data class ViewOnly(val restricted: Boolean?) : CoreEvent
     data class Quality(
         val rttMs: Int,
         val lossPermille: Int,
@@ -63,6 +65,7 @@ fun parseEvent(line: String?): CoreEvent? {
                 },
                 name = o.optString("name"),
             )
+            "view_only" -> CoreEvent.ViewOnly(o.opt("restricted") as? Boolean)
             "display" -> CoreEvent.Display(
                 fps = o.opt("fps") == true,
                 picture = o.opt("picture") == true,
