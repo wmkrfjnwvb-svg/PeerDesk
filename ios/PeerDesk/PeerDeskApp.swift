@@ -50,8 +50,34 @@ private struct Brand: View {
     }
 }
 
+/// The same screen and phone motif appears on the connection form and during handshaking.
+struct DevicePair: View {
+    var body: some View {
+        ZStack {
+            Circle().fill(.blue.opacity(0.09))
+            RoundedRectangle(cornerRadius: 3).fill(.blue.opacity(0.58))
+                .frame(width: 14, height: 14).offset(x: -12, y: 23)
+            Capsule().fill(.blue).frame(width: 38, height: 3).offset(x: -12, y: 30)
+            RoundedRectangle(cornerRadius: 7)
+                .fill(LinearGradient(colors: [Color(red: 0.60, green: 0.8, blue: 1), .blue, .indigo],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.85), lineWidth: 3))
+                .overlay(Image(systemName: "arrow.left.arrow.right").font(.headline).foregroundStyle(.white))
+                .frame(width: 88, height: 54).offset(x: -12, y: -6)
+            RoundedRectangle(cornerRadius: 7)
+                .fill(Color(red: 0.73, green: 0.84, blue: 1))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white, lineWidth: 3))
+                .overlay(Circle().stroke(.blue, lineWidth: 3).frame(width: 9, height: 9))
+                .frame(width: 34, height: 54).offset(x: 34, y: 12)
+        }
+        .frame(width: 114, height: 84)
+        .accessibilityHidden(true)
+    }
+}
+
 private struct ConnectScreen: View {
     @ObservedObject var session: Session
+    @Environment(\.scenePhase) private var scene
     @State private var reveal = false
     @State private var serverOpen = false
     @State private var expanded = false
@@ -83,11 +109,18 @@ private struct ConnectScreen: View {
             if value.count == 9 && field == .code { field = .password }
         }
         .onChange(of: session.form.endpoint) { _, _ in reveal = false }
+        .onChange(of: scene) { _, state in
+            if state != .active { reveal = false }
+        }
     }
 
     private var credentials: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Connect to a computer").font(.title3.bold())
+            HStack {
+                Text("Connect to a computer").font(.title3.bold())
+                Spacer(minLength: 0)
+                DevicePair().scaleEffect(0.72).frame(width: 82, height: 60)
+            }
             TextField("Device code", text: $session.form.code)
                 .keyboardType(.numberPad).textContentType(.none)
                 .font(.body.monospacedDigit()).tracking(1.4)

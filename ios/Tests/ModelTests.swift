@@ -23,6 +23,29 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(form.code, "")
     }
 
+    func testShortcutsReleaseModifiersEvenWhenAKeyFails() {
+        for mac in [true, false] {
+            for shortcut in RemoteShortcut.allCases {
+                let modifier = mac ? 0xE3 : 0xE0
+                let key = shortcut == .copy ? 0x06 : 0x19
+                XCTAssertEqual(shortcut.label(mac: mac), (mac ? "⌘" : "Ctrl+") + shortcut.rawValue)
+                for failure in 0...4 {
+                    var sent = [Int]()
+                    let ok = shortcut.send(mac: mac) { code, down in
+                        sent.append(down ? Int(code) : -Int(code))
+                        return sent.count != failure
+                    }
+                    XCTAssertEqual(ok, failure == 0)
+                    switch failure {
+                    case 1: XCTAssertEqual(sent, [modifier])
+                    case 2: XCTAssertEqual(sent, [modifier, key, -modifier])
+                    default: XCTAssertEqual(sent, [modifier, key, -key, -modifier])
+                    }
+                }
+            }
+        }
+    }
+
     func testZoomKeepsTheAnchorAndPanStopsAtTheDesktopEdge() {
         var view = DesktopGeometry()
         view.resize(canvas: CGSize(width: 390, height: 800), video: CGSize(width: 1920, height: 1080))

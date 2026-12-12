@@ -33,3 +33,9 @@
 "PeerDesk update available" = "发现 PeerDesk 新版本";
 "Update in App Store" = "前往 App Store 更新";
 "Later" = "稍后";
+
+"Verifying access…" = "正在验证密码…";
+"Direct" = "直连";
+"Relay" = "中继";
+"Copy on remote computer" = "在远程电脑上复制";
+"Paste on remote computer" = "在远程电脑上粘贴";

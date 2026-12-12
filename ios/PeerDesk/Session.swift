@@ -26,6 +26,7 @@ final class Session: ObservableObject {
     @Published private(set) var metrics = ""
     @Published private(set) var notice = ""
     @Published private(set) var connected = false
+    @Published private(set) var mac = false
     @Published var typing = false
     @Published private(set) var history = DeviceHistory(data: UserDefaults.standard.data(forKey: "recent"))
     private var handle: OpaquePointer?
@@ -58,6 +59,7 @@ final class Session: ObservableObject {
     }
 
     private func authenticated(_ event: SessionEvent) {
+        mac = event.os == "Mac" || event.os == "MacOs"
         connected = true
         metrics = route
         let target = RecentDevice(form: form, name: event.name, os: event.os)
@@ -87,7 +89,7 @@ final class Session: ObservableObject {
         handle = h
         notice = ""
         route = ""
-        name = "PeerDesk"
+        name = RecentDevice(form: form, name: nil, os: nil).formattedCode
         metrics = String(localized: "Connecting…")
         video = output
         let poller = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -120,7 +122,12 @@ final class Session: ObservableObject {
             guard let handle, let event = read(pd_poll(handle), as: SessionEvent.self) else { return }
             switch event.type {
             case "connected":
-                route = event.route ?? ""
+                switch event.route {
+                case "Direct": route = String(localized: "Direct")
+                case "Relay": route = String(localized: "Relay")
+                default: route = "PeerDesk"
+                }
+                if !connected { metrics = String(localized: "Verifying access…") }
                 notice = ""
             case "peer":
                 authenticated(event)
@@ -167,6 +174,12 @@ final class Session: ObservableObject {
                 break
             }
         }
+    }
+
+    func shortcut(_ action: RemoteShortcut) {
+        guard connected, let handle else { return }
+        let sent = action.send(mac: mac) { code, down in pd_key(handle, code, down) }
+        if !sent { stop(String(localized: "Input interrupted. Please retry.")) }
     }
 
     func press(_ key: UInt16) {

@@ -115,7 +115,7 @@ struct RecentDevice: Codable, Equatable, Identifiable {
         code = form.code
         let cleaned = (name ?? "").components(separatedBy: .controlCharacters).joined()
         self.name = String(cleaned.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
-        self.os = os == "Mac" ? "macOS" : (os == "Windows" || os == "Linux" ? os ?? "" : "")
+        self.os = (os == "Mac" || os == "MacOs") ? "macOS" : (os == "Windows" || os == "Linux" ? os ?? "" : "")
     }
 }
 
@@ -138,5 +138,24 @@ struct DeviceHistory {
 
     mutating func remove(_ device: RecentDevice) {
         devices.removeAll { $0.id == device.id }
+    }
+}
+
+/// These shortcuts operate entirely on the remote desktop, including its own clipboard.
+enum RemoteShortcut: String, CaseIterable {
+    case copy = "C"
+    case paste = "V"
+
+    func label(mac: Bool) -> String { (mac ? "⌘" : "Ctrl+") + rawValue }
+
+    /// USB HID keyboard usages. Even a failed key event must not leave the modifier held down.
+    func send(mac: Bool, emit: (UInt16, Bool) -> Bool) -> Bool {
+        let modifier: UInt16 = mac ? 0xE3 : 0xE0
+        let key: UInt16 = self == .copy ? 0x06 : 0x19
+        guard emit(modifier, true) else { return false }
+        let pressed = emit(key, true)
+        let released = !pressed || emit(key, false)
+        let unlocked = emit(modifier, false)
+        return pressed && released && unlocked
     }
 }

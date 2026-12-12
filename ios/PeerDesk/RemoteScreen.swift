@@ -10,16 +10,14 @@ struct RemoteScreen: View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 if !collapsed { toolbar }
-                ZStack {
-                    DesktopCanvas(session: session, video: video)
-                    if !session.connected {
-                        Color.black
-                        ProgressView(session.metrics).tint(.white)
-                    }
-                }
+                DesktopCanvas(session: session, video: video)
                 if session.typing { shortcuts }
             }
-            if collapsed {
+            .accessibilityHidden(!session.connected)
+            .allowsHitTesting(session.connected)
+            if !session.connected {
+                connectionProgress
+            } else if collapsed {
                 Button { collapsed = false } label: {
                     Image(systemName: "chevron.down").frame(width: 44, height: 44)
                         .background(.ultraThinMaterial, in: Circle())
@@ -38,6 +36,28 @@ struct RemoteScreen: View {
         }
     }
 
+    private var connectionProgress: some View {
+        ZStack {
+            Color(red: 0.063, green: 0.11, blue: 0.19).ignoresSafeArea()
+            VStack(spacing: 18) {
+                DevicePair().frame(width: 114, height: 84)
+                Text(verbatim: session.name)
+                    .font(.title2.monospacedDigit()).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 10) {
+                    ProgressView().tint(.cyan).controlSize(.small)
+                    Text(verbatim: session.metrics).font(.callout)
+                }
+                .foregroundStyle(.secondary)
+                if !session.notice.isEmpty {
+                    Text(verbatim: session.notice).font(.footnote).lineLimit(2)
+                }
+                Button("Cancel") { session.stop() }
+                    .buttonStyle(.bordered).controlSize(.large).tint(.white)
+            }
+            .padding(.horizontal, 20)
+        }
+    }
+
     private var toolbar: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
@@ -47,7 +67,6 @@ struct RemoteScreen: View {
                     Image(systemName: "keyboard").frame(width: 44, height: 44)
                         .background(session.typing ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
                 }
-                .disabled(!session.connected)
                 .accessibilityLabel("Keyboard")
                 Button { collapsed = true } label: {
                     Image(systemName: "chevron.up").frame(width: 44, height: 44)
@@ -57,7 +76,7 @@ struct RemoteScreen: View {
                     .foregroundStyle(.pink).buttonStyle(.bordered).tint(.red)
             }
             HStack {
-                Circle().fill(session.connected ? Color.mint : Color.orange).frame(width: 7, height: 7)
+                Circle().fill(Color.mint).frame(width: 7, height: 7)
                 Text(verbatim: session.metrics).font(.caption.monospacedDigit())
             }
             if !session.notice.isEmpty {
@@ -69,17 +88,34 @@ struct RemoteScreen: View {
     }
 
     private var shortcuts: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack {
-                ForEach(Array(["Esc", "Tab", "←", "↑", "↓", "→", "⌫"].enumerated()), id: \.offset) { index, title in
-                    Button(title) { session.press([0x29, 0x2B, 0x50, 0x52, 0x51, 0x4F, 0x2A][index]) }
-                        .frame(minWidth: 42, minHeight: 44)
+        HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(RemoteShortcut.allCases, id: \.self) { action in
+                        Button { session.shortcut(action) } label: {
+                            keyLabel(action.label(mac: session.mac))
+                        }
+                        .accessibilityLabel(action == .copy ? Text("Copy on remote computer") : Text("Paste on remote computer"))
+                    }
+                    ForEach(Array(["Esc", "Tab", "←", "↑", "↓", "→", "⌫"].enumerated()), id: \.offset) { index, title in
+                        Button { session.press([0x29, 0x2B, 0x50, 0x52, 0x51, 0x4F, 0x2A][index]) } label: {
+                            keyLabel(title)
+                        }
+                    }
                 }
-                Button { session.typing = false } label: {
-                    Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("Hide keyboard")
-            }.padding(.horizontal, 8)
-        }.background(.ultraThinMaterial)
+            }
+            Button { session.typing = false } label: {
+                Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Hide keyboard")
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Color(red: 0.07, green: 0.12, blue: 0.19))
+    }
+
+    private func keyLabel(_ title: String) -> some View {
+        Text(verbatim: title).font(.subheadline.weight(.medium))
+            .padding(.horizontal, 10).frame(minWidth: 44, minHeight: 44)
+            .background(.white.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
     }
 }
