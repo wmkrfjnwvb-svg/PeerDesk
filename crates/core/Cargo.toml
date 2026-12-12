@@ -11,6 +11,8 @@ rust-version.workspace = true
 receiver-budget = []
 # 实验性地按已提交帧估算串行解码积压，仅能在解码节拍保护下启用。
 receiver-drain = ["receiver-budget"]
+# 独立验证持续完成的回报与旧反馈分离，队列时间不得当成网络滞后。
+receiver-work = ["receiver-drain"]
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }

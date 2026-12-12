@@ -377,3 +377,31 @@ fn decoder_backlog_releases_before_it_starves_and_expires_after_silence() {
     assert!(tx.due(Time(450_000)));
     assert_eq!(tx.fps(), 120);
 }
+
+#[cfg(feature = "receiver-work")]
+#[test]
+fn recent_decodes_do_not_expire_just_because_the_queued_frames_are_old() {
+    // 先在半秒内形成连续的 20 ms 解码，之后旧任务仍在逐帧完成。
+    // 发送到报告历时超过 500 ms 的部分都是接收端真实排队。
+    let mut tx = sender();
+    let mut latest = Latest::default();
+    let ids: [Identity; 36] = std::array::from_fn(|i| {
+        submit(
+            &mut tx,
+            Time(u64::try_from(i).unwrap() * 8_334),
+            1280,
+            i == 0,
+        )
+    });
+    for (index, id) in ids.into_iter().enumerate() {
+        let n = u64::try_from(index).unwrap();
+        let now = Time(300_000 + n * 20_000);
+        let record = picture(id, n * 11_666, 20_000);
+        report(&mut tx, &mut latest, now, record);
+        if index >= 3 {
+            assert_eq!(tx.fps(), 50, "frame {index}, now {now:?}");
+        }
+    }
+    tx.on_tick(Time(1_260_000));
+    assert_eq!(tx.fps(), 120);
+}
