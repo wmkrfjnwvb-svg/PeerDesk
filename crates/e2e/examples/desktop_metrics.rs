@@ -134,7 +134,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.to_str())
         .and_then(|s| s.strip_prefix("--first-flight="))
         .map(str::to_owned);
-    let startup = override_for(arm.as_deref())?;
+    // 保留完整实验名写入 CSV，避免将两个序列化模型识别为相同实验。
+    let integrated = arm.as_deref().and_then(|a| a.strip_prefix("fluid-"));
+    let startup = override_for(integrated.or(arm.as_deref()))?;
+    if integrated.is_some() && startup.is_none() {
+        return Err("逐段积分只接受显式首图实验".into());
+    }
     if arm.is_some() {
         paths.next();
     }
@@ -181,7 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format!(",{target},{quality},{mode},{}", s.sender_fps())
         });
         let outcome = match startup {
-            Some(setting) => world.run_startup(setting)?,
+            Some(setting) => world.run_startup_model(setting, integrated.is_some())?,
             None => world.run()?,
         };
         if events {

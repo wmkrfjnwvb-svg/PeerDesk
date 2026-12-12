@@ -105,6 +105,9 @@ pub(crate) struct Spec<'a> {
     pub(crate) extra: u64,
 }
 
+mod serialization;
+pub(super) use serialization::with_service;
+
 /// 按网络的种类建网络，跑完全部对。
 pub(crate) fn with_network(
     plan: &NetworkPlan,

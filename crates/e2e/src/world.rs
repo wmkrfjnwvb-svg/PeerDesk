@@ -645,10 +645,19 @@ impl World {
     /// # Errors
     /// 运行环境不同、首图参数无效或真实编解码失败。
     pub fn run_startup(&self, startup: crate::Startup) -> Result<Outcome, WorldError> {
+        self.run_startup_model(startup, false)
+    }
+
+    /// 独立实验。必须在输出中保留容量模型标签，禁止与历史世界直接作回归比较。
+    pub fn run_startup_model(
+        &self,
+        startup: crate::Startup,
+        integrate: bool,
+    ) -> Result<Outcome, WorldError> {
         if let Some(why) = env_conflict(&self.scenario) {
             return bad(why);
         }
-        crate::run_startup(&self.scenario, startup).map_err(WorldError::Run)
+        crate::startup_run(&self.scenario, startup, integrate).map_err(WorldError::Run)
     }
 }
 

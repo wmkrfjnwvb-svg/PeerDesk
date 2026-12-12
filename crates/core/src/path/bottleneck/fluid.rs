@@ -22,6 +22,7 @@ pub enum Serialization {
 }
 
 /// 将预先给定的容量变化编译成一条不重复的瓶颈轨迹。时间从仿真零点算起。
+#[derive(Debug, Clone)]
 pub struct FluidLink {
     queue: Bottleneck,
     rng: LayerRng,

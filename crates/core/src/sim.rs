@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::path::{FluidLink, Serialization};
 use crate::Time;
 
 /// 小型确定性随机数发生器（SplitMix64）。只用于仿真，不用于密码学。
@@ -214,6 +215,10 @@ pub struct Net<T> {
     rng: Rng,
     links: BTreeMap<(usize, usize), Link>,
     busy_until: BTreeMap<(usize, usize), Time>,
+    /// 仅限显式配置的双向链路，收发方向各有一条独立队列。
+    service: BTreeMap<(usize, usize), FluidLink>,
+    service_end: Time,
+    unfinished: usize,
     /// 每个方向最后一个包的到达时间（不乱序的抖动用）。
     last_arrival: BTreeMap<(usize, usize), Time>,
     /// 每个方向的延迟尖峰：(下一次开始, 这一次结束, 这一次多晚)。
@@ -238,6 +243,9 @@ impl<T> Net<T> {
             rng: Rng::new(seed),
             links: BTreeMap::new(),
             busy_until: BTreeMap::new(),
+            service: BTreeMap::new(),
+            service_end: Time::ZERO,
+            unfinished: 0,
             last_arrival: BTreeMap::new(),
             spike: BTreeMap::new(),
             last_depart: BTreeMap::new(),
@@ -253,6 +261,26 @@ impl<T> Net<T> {
                 unroutable: 0,
             },
         }
+    }
+
+    /// 仅供独立对照。双向链路分别在发送途中按分段容量扣除未发完的位。
+    /// 仍需 set_link 设置传播、丢包和排队上限。普通 new 维持逐包锁定速率。
+    pub fn with_trace(
+        seed: u64,
+        a: usize,
+        b: usize,
+        changes: &[(Time, u64)],
+        end: Time,
+    ) -> Result<Self, crate::Error> {
+        if a == b {
+            return Err(crate::Error::InvalidArgument("容量对照需要两个端点"));
+        }
+        let mut net = Self::new(seed);
+        let link = FluidLink::new(changes, end)?;
+        net.service.insert((a, b), link.clone());
+        net.service.insert((b, a), link);
+        net.service_end = end;
+        Ok(net)
     }
 
     /// 当前虚拟时间。
@@ -292,6 +320,51 @@ impl<T> Net<T> {
         }
     }
 
+    /// 丢包抽样之后才排队。历史路径按入队时的速率整包计算，保持原来的微秒截断。
+    fn departure(&mut self, edge: (usize, usize), link: Link, size: usize) -> Option<Time> {
+        let bytes = u64::try_from(size).unwrap_or(u64::MAX);
+        let result = if let Some(service) = self.service.get_mut(&edge) {
+            let Ok(result) = service.arrive(self.now, bytes, link.max_queue_us) else {
+                // 观察期外或空数据报不能进入这条链路。调用方拒绝有未路由包的结果。
+                self.stats.unroutable = self.stats.unroutable.saturating_add(1);
+                return None;
+            };
+            result
+        } else {
+            let rate = link.rate_bps.unwrap_or_default();
+            if rate == 0 {
+                return Some(self.now);
+            }
+            let start = self
+                .busy_until
+                .get(&edge)
+                .copied()
+                .unwrap_or(self.now)
+                .max(self.now);
+            if start.since(self.now) > link.max_queue_us {
+                Serialization::QueueDropped
+            } else {
+                let tx_us = bytes.saturating_mul(8_000_000) / rate;
+                Serialization::Done(start.plus(tx_us))
+            }
+        };
+        match result {
+            Serialization::Done(at) => {
+                self.busy_until.insert(edge, at);
+                Some(at)
+            }
+            Serialization::Unfinished => {
+                self.unfinished = self.unfinished.saturating_add(1);
+                self.busy_until.insert(edge, self.service_end);
+                None
+            }
+            Serialization::QueueDropped => {
+                self.stats.queue_dropped = self.stats.queue_dropped.saturating_add(1);
+                None
+            }
+        }
+    }
+
     /// 发送一个 `size_bytes` 字节的包。发送方无法得知它是否会丢。
     pub fn send(&mut self, from: usize, to: usize, size_bytes: usize, payload: T) {
         let Some(link) = self.links.get(&(from, to)).copied() else {
@@ -304,27 +377,8 @@ impl<T> Net<T> {
             return;
         }
 
-        let depart = match link.rate_bps {
-            Some(rate) if rate > 0 => {
-                let busy = self
-                    .busy_until
-                    .get(&(from, to))
-                    .copied()
-                    .unwrap_or(self.now);
-                let start = busy.max(self.now);
-                if start.since(self.now) > link.max_queue_us {
-                    self.stats.queue_dropped = self.stats.queue_dropped.saturating_add(1);
-                    return;
-                }
-                let bits = u64::try_from(size_bytes)
-                    .unwrap_or(u64::MAX)
-                    .saturating_mul(8);
-                let tx_us = bits.saturating_mul(1_000_000) / rate;
-                let done = start.plus(tx_us);
-                self.busy_until.insert((from, to), done);
-                done
-            }
-            Some(_) | None => self.now,
+        let Some(depart) = self.departure((from, to), link, size_bytes) else {
+            return;
         };
 
         let jitter = self.rng.below(link.jitter_us.saturating_add(1));
@@ -451,7 +505,7 @@ impl<T> Net<T> {
     /// 还在途中的包数。
     #[must_use]
     pub fn in_flight(&self) -> usize {
-        self.queue.len()
+        self.queue.len().saturating_add(self.unfinished)
     }
 
     /// `from → to` 方向瓶颈里现在真实排着多久的数据（微秒）：现在发一个包，要等这么久才轮到它。

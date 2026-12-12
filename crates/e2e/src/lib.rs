@@ -2031,6 +2031,10 @@ pub struct Startup {
 
 /// 只改首图策略，复用完整的网络、收发、解码与显示量尺。
 pub fn run_startup(s: &Scenario, startup: Startup) -> Result<Outcome, Error> {
+    startup_run(s, startup, false)
+}
+
+fn startup_run(s: &Scenario, startup: Startup, integrate: bool) -> Result<Outcome, Error> {
     if s.codec != CodecKind::H264
         || !(peerdesk_media::qp::MIN_QP..=peerdesk_media::qp::MAX_QP).contains(&startup.qp)
     {
@@ -2043,7 +2047,11 @@ pub fn run_startup(s: &Scenario, startup: Startup) -> Result<Outcome, Error> {
         extra: 0,
         startup: Some(startup),
     };
-    let mut done = session::with_network(&s.network, s.seed, &[spec], false)?;
+    let mut done = if integrate {
+        session::with_service(spec)?
+    } else {
+        session::with_network(&s.network, s.seed, &[spec], false)?
+    };
     done.pop()
         .map(|one| one.outcome)
         .ok_or(Error::InvalidArgument("会话没有结果"))
