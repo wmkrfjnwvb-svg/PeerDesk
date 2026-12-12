@@ -69,7 +69,7 @@ fn software(enabled: bool) -> H264Encoder {
 fn readback_start_retries_the_same_native_picture_without_another_read() {
     let nv12 = noisy(320, 192, false);
     let source = Picture::Nv12(nv12.clone().into()).to_screen().unwrap();
-    let reference = crate::verified_idr::Reference::readback(&nv12, (320, 192)).unwrap();
+    let reference = verified_idr::Reference::readback(&nv12, (320, 192)).unwrap();
     let gpu = Arc::new(TestGpuFrame::new(nv12));
     let frame = Frame::Gpu(gpu.clone());
     let mut ordinary = software(false);
@@ -185,7 +185,7 @@ fn readback_start_native_error_rejects_the_picture_then_checks_a_new_capture() {
     let output = plain.encode(1, &rgb, true, 1_000);
     assert!(enc.planes != plain.planes);
     if let Some(first) = replay(&plain, "RGB", output) {
-        assert!(crate::verified_idr::verify_first_idr(&rgb, &first.payload)
+        assert!(verified_idr::verify_first_idr(&rgb, &first.payload)
             .unwrap()
             .is_sharp());
     }
