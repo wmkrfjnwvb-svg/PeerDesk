@@ -35,20 +35,31 @@ pub(super) fn show(
     s: &Strings,
     stats: Option<&HostStats>,
     supported: bool,
-    received: Option<usize>,
+    rates: Option<(usize, usize)>,
     choice: &mut ViewFps,
 ) {
     ui.horizontal(|ui| {
         options::heading(ui, p, s.fps_limit);
-        if let Some(fps) = received {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = s.fps_received.replace("{fps}", &fps.to_string());
+        if let Some((received, submitted)) = rates {
+            let label = |ui: &mut egui::Ui, template: &str, fps: usize| {
+                let label = template.replace("{fps}", &fps.to_string());
                 let value = super::text(label, super::font::SMALL, super::Weight::Medium);
                 ui.label(value.color(p.muted))
                     .on_hover_text(s.fps_received_hint);
-            });
+            };
+            if ui.available_width() >= 220. {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    label(ui, s.fps_submitted, submitted);
+                    label(ui, s.fps_received, received);
+                });
+            } else {
+                ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                    label(ui, s.fps_received, received);
+                    label(ui, s.fps_submitted, submitted);
+                });
+            }
             // 静止后也要让最后一批帧滑出统计窗口。归零后不再额外唤醒界面。
-            if fps > 0 {
+            if received > 0 || submitted > 0 {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_secs(1));
             }

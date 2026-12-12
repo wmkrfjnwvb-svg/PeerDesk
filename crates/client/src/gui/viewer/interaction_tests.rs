@@ -39,7 +39,7 @@ fn locate(frame: &FullOutput, title: &str) -> Rect {
             if text.galley.text() != title {
                 return None;
             }
-            let bounds = Rect::from_min_size(text.pos, text.galley.size());
+            let bounds = text.galley.rect.translate(text.pos.to_vec2());
             Some(bounds.intersect(item.clip_rect))
         })
         .unwrap_or_else(|| panic!("未绘制 {title}"))
@@ -192,9 +192,12 @@ fn viewer_offline_picks_only_supported_settings_and_shows_pending_requests() {
         let frame = Screen::new(2, 2, color);
         w.viewer.handle.frames().put(Picture::Rgb(Arc::new(frame)));
     }
-    w.live_frame(vec![]);
+    for _ in 0..3 {
+        w.live_frame(vec![]);
+    }
     let (display, _) = w.draw(true, Vec::new());
     assert!(locate(&display, "接收 17 fps").is_positive());
+    assert!(locate(&display, "提交 1 fps").is_positive());
     let caps = ZH
         .fps_report
         .replace("{host}", "144")
@@ -312,6 +315,39 @@ impl Window {
 }
 
 #[test]
+fn reconnect_forgets_submissions_even_with_an_outstanding_yuv_callback() {
+    let mut w = Window::new(false, vec2(960., 780.));
+    w.connected();
+    let frame = || {
+        let raw = peerdesk_core::frame::Nv12::new(2, 2, vec![128; 6]).unwrap();
+        Picture::Nv12(Arc::new(raw))
+    };
+    w.viewer.handle.frames().put(frame());
+    let old = w.live_frame(vec![]);
+    assert!(old
+        .shapes
+        .iter()
+        .any(|s| matches!(s.shape, Shape::Callback(_))));
+    w.viewer.handle.frames().put(frame());
+    let delayed = w.live_frame(vec![]);
+    assert_eq!(w.viewer.received, 2);
+    assert_eq!(w.viewer.submissions.sample(std::time::Instant::now()), 1);
+    w.viewer
+        .set_reconnect(Box::new(|_| ViewHandle::offline_viewer()), None);
+    w.viewer.reconnect_to(None);
+    drop((old, delayed));
+    w.connected();
+    w.live_frame(vec![]);
+    assert_eq!(w.viewer.received, 0);
+    assert_eq!(w.viewer.submissions.sample(std::time::Instant::now()), 0);
+    w.viewer.handle.frames().put(frame());
+    w.live_frame(vec![]);
+    w.live_frame(vec![]);
+    assert_eq!(w.viewer.received, 1);
+    assert_eq!(w.viewer.submissions.sample(std::time::Instant::now()), 1);
+}
+
+#[test]
 fn display_popup_keeps_its_bounds_when_switching_tabs_or_receiving_stats() {
     for (zh, area) in [(false, vec2(320., 240.)), (true, vec2(960., 780.))] {
         let mut w = Window::new(zh, area);
@@ -351,6 +387,8 @@ fn tab_scrolls_to_native_resolution_and_escape_releases_the_popup_focus() {
     let value = locate(&shown, "Received 0 fps");
     assert!(value.is_positive());
     assert!(value.left() > locate(&shown, EN.fps_limit).right());
+    let submitted = locate(&shown, "Submitted 0 fps");
+    assert!(submitted.is_positive() && !submitted.intersects(value));
     let mut reached = false;
     for _ in 0..24 {
         let frame = w.live_key(egui::Key::Tab);

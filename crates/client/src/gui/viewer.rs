@@ -7,6 +7,7 @@ mod frame_rate;
 mod interaction_tests;
 mod options;
 mod quality;
+mod submissions;
 
 use std::time::{Duration, Instant};
 
@@ -87,6 +88,7 @@ pub struct Viewer {
     input: InputState,
     overlay: bool,
     received: usize,
+    submissions: submissions::Submissions,
     started: Instant,
     /// 通知弹框里展开了升级说明。
     show_upgrade: bool,
@@ -238,10 +240,10 @@ impl RelayDemo {
 #[derive(Debug)]
 struct DisplayLog {
     since: Instant,
-    /// 界面换上的新画面数（界面来不及时只取最新的一幅，可能比解码出的少）。
+    /// 界面提交绘制的新画面数（界面来不及时只取最新的一幅，可能比解码出的少）。
     frames: u64,
     last: Option<Instant>,
-    /// 相邻两次换上新画面的间隔（微秒）。
+    /// 相邻两次提交新画面的间隔（微秒）。
     interval: Stat,
     /// CPU 路径（RGB）：整幅复制并转成 egui 图片（微秒）。
     convert: Stat,
@@ -284,7 +286,7 @@ impl DisplayLog {
         let upload = yuv.take_upload();
         let line = (self.frames > 0).then(|| {
             format!(
-                "界面显示（近 {:.1} s）：换上 {} 帧（{:.1} 帧/秒），相邻间隔 {} ms；CPU 路径（RGB）{} 帧：\
+                "界面显示（近 {:.1} s）：提交绘制 {} 帧（{:.1} 帧/秒），相邻间隔 {} ms；CPU 路径（RGB）{} 帧：\
                  整幅复制并转成界面图片 {} ms、交给 egui {} ms（RGBA 上传在绘制时，未计入）；\
                  显卡路径（NV12）上传纹理 {} 次 {} ms",
                 wall.as_secs_f64(),
@@ -325,6 +327,7 @@ impl Viewer {
             // 截图用：PEERDESK_GUI_DETAILS=1 一打开就显示详情面板
             overlay: std::env::var_os("PEERDESK_GUI_DETAILS").is_some(),
             received: 0,
+            submissions: submissions::Submissions::default(),
             started: Instant::now(),
             show_upgrade: false,
             clip_toast: None,
@@ -420,7 +423,6 @@ impl Viewer {
         self.quality = None;
         self.net = NetMeter::default();
         self.mover = Mover::default();
-        self.display = DisplayLog::new(Instant::now());
     }
 
     /// CPU 纹理和显卡待上传、待回退的画面都属于旧连接。保留窗口尺寸协商。
@@ -430,6 +432,8 @@ impl Viewer {
         self.established = false;
         self.input = InputState::new();
         self.received = 0;
+        self.submissions = submissions::Submissions::default();
+        self.display = DisplayLog::new(Instant::now());
         self.texture = None;
         self.yuv = super::yuv::YuvView::default();
         self.showing_yuv = false;
@@ -838,6 +842,13 @@ impl Viewer {
 
     fn ui(&mut self, ctx: &egui::Context, s: &'static Strings) -> Outcome {
         let mut outcome = self.pump(s);
+        let frame_nr = ctx.cumulative_frame_nr();
+        if let Some(at) = self.submissions.advance(frame_nr) {
+            self.display.frame(at);
+        }
+        if let Some(line) = self.display.take_line(Instant::now(), &self.yuv) {
+            log::info!("{line}");
+        }
         let (latest, received) = if self.established {
             self.handle.frames().take_and_fps(self.connection)
         } else {
@@ -848,16 +859,13 @@ impl Viewer {
         // 只有新画面或显卡初始化失败留下的画面需要上传；后者不等下一帧。
         if let Some(picture) = self.yuv.next_picture(latest) {
             let started = Instant::now();
-            // GL 失败时回退的是已经计数的同一帧，不制造额外的帧率或间隔样本。
-            if new_frame {
-                self.display.frame(started);
-            }
             let (w, h) = picture.size();
             self.size = [w, h];
             // NV12 交给显卡转颜色；显卡用不了（OpenGL 太老）时才在 CPU 上转（日志写明原因）
             let cpu = match picture {
                 Picture::Nv12(frame) if self.yuv.failed().is_none() => {
                     self.yuv.set(frame);
+                    self.submissions.replace();
                     self.showing_yuv = true;
                     None
                 }
@@ -877,14 +885,15 @@ impl Viewer {
                             Some(ctx.load_texture("remote-screen", image, TextureOptions::LINEAR))
                     }
                 }
+                // 着色器失败后由 CPU 重提同一帧，不记为第二幅新画面。
+                if new_frame {
+                    self.submissions.replace();
+                }
                 self.display
                     .convert
                     .add(micros(converted.duration_since(started)));
                 self.display.hand.add(micros(converted.elapsed()));
             }
-        }
-        if let Some(line) = self.display.take_line(Instant::now(), &self.yuv) {
-            log::info!("{line}");
         }
         let p = Palette::of(ctx);
         let mut picture = None;
@@ -1549,6 +1558,9 @@ impl Viewer {
                             }
                         }
                     }
+                }
+                if picture.is_some_and(|rect| rect.intersect(painter.clip_rect()).is_positive()) {
+                    self.submissions.paint(frame_nr);
                 }
                 if retry {
                     do_retry = true;
