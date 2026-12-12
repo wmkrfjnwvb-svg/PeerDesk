@@ -28,8 +28,14 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.Button
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconToggleButton
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -259,40 +265,60 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
 private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onBottom: (Float) -> Unit, onKeyboard: () -> Unit) {
     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
         if (!ui.toolbarVisible) {
-            TextButton(
+            IconButton(
                 onClick = vm::toggleToolbar,
-                modifier = Modifier.align(Alignment.TopEnd),
-            ) { Text(stringResource(R.string.toolbar_show), color = Color.White.copy(alpha = 0.7f)) }
+                modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
+                    .background(ToolbarBackground, CircleShape),
+            ) {
+                Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.toolbar_show), tint = Color.White)
+            }
             return@Box
         }
         Column(
             Modifier
                 .fillMaxWidth()
-                // 工具条的下沿（容器坐标）：显示时画面不能被它盖住的那一段
                 .onGloballyPositioned { onBottom(it.boundsInRoot().bottom) }
-                .background(Color.Black.copy(alpha = 0.6f))
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .background(ToolbarBackground)
+                .padding(start = 16.dp, end = 8.dp, bottom = 8.dp),
         ) {
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Button(
-                    onClick = vm::disconnect,
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                ) { Text(stringResource(R.string.toolbar_disconnect)) }
-                FilterChip(
-                    selected = imeVisible,
-                    onClick = onKeyboard,
-                    label = { Text(stringResource(R.string.toolbar_keyboard)) },
-                )
-                TextButton(onClick = vm::toggleToolbar) {
-                    Text(stringResource(R.string.toolbar_hide), color = Color.White)
-                }
-            }
+            SessionControls(ui, vm, imeVisible, onKeyboard)
             StatusLine(ui)
         }
+    }
+}
+
+// 工具条直接叠在远端桌面上。无论系统主题和远端壁纸如何，前景都使用浅色。
+private val ToolbarBackground = Color(0xF2121E31)
+
+@Composable
+private fun SessionControls(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onKeyboard: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        val name = ui.peer?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.app_name)
+        Text(
+            name,
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            color = Color.White,
+            style = MaterialTheme.typography.titleSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }) {
+            Box(
+                Modifier.background(if (imeVisible) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
+                    .padding(7.dp),
+            ) {
+                Icon(painterResource(R.drawable.ic_keys), stringResource(R.string.toolbar_keyboard), tint = Color.White)
+            }
+        }
+        IconButton(onClick = vm::toggleToolbar) {
+            Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.toolbar_hide), tint = Color.White)
+        }
+        TextButton(
+            onClick = vm::disconnect,
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            colors = ButtonDefaults.textButtonColors(containerColor = Color(0xFF4B2736), contentColor = Color(0xFFFFC2C6)),
+        ) { Text(stringResource(R.string.toolbar_disconnect)) }
     }
 }
 
@@ -318,7 +344,15 @@ private fun StatusLine(ui: UiState) {
             route + stringResource(R.string.status_line, q.rttMs, q.fps, rate, formatLoss(q.lossPermille))
         }
     }
-    Text(line, color = Color.White, style = MaterialTheme.typography.bodySmall)
+    val status = when {
+        r != null || q == null -> Color(0xFFFFCE7A)
+        ui.route == Route.Relay -> Color(0xFF89BEFF)
+        else -> Color(0xFF4BDBA4)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(Modifier.size(6.dp).background(status, CircleShape))
+        Text(line, color = Color(0xFFD4E1F3), style = MaterialTheme.typography.bodySmall)
+    }
     val problem = q?.let(::diagnoseNetwork)
     if (r == null && problem != null) {
         val why = when (problem) {
