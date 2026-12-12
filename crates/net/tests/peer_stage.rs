@@ -26,6 +26,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 struct Source {
     ticks: u32,
     burst: bool,
+    decoding: Option<Arc<AtomicUsize>>,
 }
 impl ScreenSource for Source {
     fn frame(&mut self) -> Option<Frame> {
@@ -35,7 +36,14 @@ impl ScreenSource for Source {
         }
         if self.burst {
             s.fill(20, 40, 50, 50, self.ticks.min(12) * 0x000d_0703);
-            self.ticks = self.ticks.saturating_add(1);
+            // 首图尚未交给解码线程时，编码忙或首图待确认也会轮询来源。不要提前消耗这 12 次变化。
+            if self
+                .decoding
+                .as_ref()
+                .is_none_or(|calls| calls.load(Ordering::SeqCst) > 0)
+            {
+                self.ticks = self.ticks.saturating_add(1);
+            }
         }
         Some(Frame::rgb(s))
     }
@@ -131,9 +139,12 @@ async fn actual_session(mode: usize, stage_enabled: bool) -> TestResult {
     let c1 = Arc::clone(&calls);
     let p1 = Arc::clone(&pictures);
     let l1 = Arc::clone(&last);
+    // 只在验证排队的场景，用实际解码开始信号触发 60 Hz 突发。
+    // 30 Hz 下漏一个节拍就是 67 ms，足以让 40 ms 的解码工作在末帧入队前结束。
+    let pressure = mode == 0 && stage_enabled;
     let mut options = HostOptions::new(
         config(&hid, &policy, caps),
-        30,
+        if pressure { 60 } else { 30 },
         std::env::temp_dir().join("peer-stage-feedback-test"),
     );
     options.start_bps = 20_000_000;
@@ -144,6 +155,7 @@ async fn actual_session(mode: usize, stage_enabled: bool) -> TestResult {
         Box::new(Source {
             ticks: 0,
             burst: mode == 0,
+            decoding: pressure.then(|| Arc::clone(&calls)),
         }),
         Box::new(Input),
     ));
@@ -222,6 +234,7 @@ async fn actual_session(mode: usize, stage_enabled: bool) -> TestResult {
         assert!(service.get().is_some_and(|v| v >= 40_000));
     }
     if mode == 0 {
+        assert!(hr.frames_sent >= 2, "排队需要多帧实际送达");
         assert_eq!(
             u64::from(identity.frame),
             cr.frames_delivered,
