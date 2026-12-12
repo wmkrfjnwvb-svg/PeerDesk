@@ -2,7 +2,7 @@
 ///
 /// `y`、`uv` 是两个平面，每行 `pitch` 字节（显卡对齐，常大于宽度）；只取左上角 `width`×`height`。
 /// 系数是 BT.601 有限范围（×256 的整数），和编码端的 RGB → YUV 互逆、和软件解码出来的颜色一致。
-/// 平面不够长时缺的部分当黑色。
+/// 平面不够长时缺的分量使用黑色的对应分量。尺寸溢出或无法预留空间时清空输出。
 pub fn nv12_to_rgb(
     y: &[u8],
     uv: &[u8],
@@ -11,22 +11,73 @@ pub fn nv12_to_rgb(
     height: usize,
     out: &mut Vec<u32>,
 ) {
-    out.clear();
-    out.reserve(width * height);
-    let clamp = |v: i32| u32::try_from((v >> 8).clamp(0, 255)).unwrap_or(0);
-    for row in 0..height {
-        let luma = y.get(row * pitch..).unwrap_or_default();
-        let chroma = uv.get((row / 2) * pitch..).unwrap_or_default();
-        for col in 0..width {
-            let c = 298 * (i32::from(luma.get(col).copied().unwrap_or(16)) - 16) + 128;
-            let pair = col & !1;
-            let d = i32::from(chroma.get(pair).copied().unwrap_or(128)) - 128;
-            let e = i32::from(chroma.get(pair + 1).copied().unwrap_or(128)) - 128;
-            let r = clamp(c + 409 * e);
-            let g = clamp(c - 100 * d - 208 * e);
-            let b = clamp(c + 516 * d);
-            out.push((r << 16) | (g << 8) | b);
+    let count = width.checked_mul(height).unwrap_or_default();
+    if count == 0 || out.try_reserve(count.saturating_sub(out.len())).is_err() {
+        out.clear();
+        return;
+    }
+    out.resize(count, 0);
+    for (row, dst) in out.chunks_exact_mut(width).enumerate() {
+        let luma = y.get(row.saturating_mul(pitch)..).unwrap_or_default();
+        let chroma = uv
+            .get((row / 2).saturating_mul(pitch)..)
+            .unwrap_or_default();
+        if let (Some(y), Some(uv)) = (luma.get(..width), chroma.get(..width)) {
+            if width.is_multiple_of(2) {
+                convert_row(y, uv, dst);
+                continue;
+            }
         }
+        convert_partial_row(luma, chroma, dst);
+    }
+}
+
+// 常见的完整偶数行一次处理共享色度的两个像素。长度和行距只在外层核对。
+fn convert_row(y: &[u8], uv: &[u8], dst: &mut [u32]) {
+    for (([a, b], [u, v]), pair) in y
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(uv.as_chunks::<2>().0)
+        .zip(dst.as_chunks_mut::<2>().0)
+    {
+        let tint = Tint::new(*u, *v);
+        *pair = [tint.pixel(*a), tint.pixel(*b)];
+    }
+}
+
+fn convert_partial_row(y: &[u8], uv: &[u8], dst: &mut [u32]) {
+    for (col, pixel) in dst.iter_mut().enumerate() {
+        let pair = col & !1;
+        let tint = Tint::new(
+            uv.get(pair).copied().unwrap_or(128),
+            uv.get(pair + 1).copied().unwrap_or(128),
+        );
+        *pixel = tint.pixel(y.get(col).copied().unwrap_or(16));
+    }
+}
+
+struct Tint {
+    red: i32,
+    green: i32,
+    blue: i32,
+}
+
+impl Tint {
+    fn new(u: u8, v: u8) -> Self {
+        let d = i32::from(u) - 128;
+        let e = i32::from(v) - 128;
+        Self {
+            red: 409 * e,
+            green: -100 * d - 208 * e,
+            blue: 516 * d,
+        }
+    }
+
+    fn pixel(&self, y: u8) -> u32 {
+        let c = 298 * (i32::from(y) - 16) + 128;
+        let channel = |offset: i32| u32::try_from(((c + offset) >> 8).clamp(0, 255)).unwrap_or(0);
+        (channel(self.red) << 16) | (channel(self.green) << 8) | channel(self.blue)
     }
 }
 
@@ -75,6 +126,18 @@ mod tests {
             y.len(),
             uv.len()
         );
+    }
+
+    #[test]
+    fn invalid_sizes_clear_a_reused_buffer_and_pitch_cannot_wrap() {
+        let mut pixels = vec![123; 6];
+        nv12_to_rgb(&[], &[], 0, usize::MAX, 2, &mut pixels);
+        assert!(pixels.is_empty());
+        pixels.push(123);
+        nv12_to_rgb(&[], &[], 0, usize::MAX, 1, &mut pixels);
+        assert!(pixels.is_empty());
+        nv12_to_rgb(&[235, 235], &[128, 128], usize::MAX, 2, 3, &mut pixels);
+        assert_eq!(pixels, [0x00ff_ffff, 0x00ff_ffff, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -135,10 +198,10 @@ mod tests {
             let mut samples = [vec![], vec![]];
             for round in 0..27 {
                 for index in [round % 2, 1 - round % 2] {
-                    let (convert, out) = if index == 0 {
-                        (original as Converter, &mut a)
+                    let (convert, out): (Converter, _) = if index == 0 {
+                        (original, &mut a)
                     } else {
-                        (nv12_to_rgb as Converter, &mut b)
+                        (nv12_to_rgb, &mut b)
                     };
                     let start = Instant::now();
                     convert(black_box(y.as_slice()), black_box(uv), pitch, w, h, out);
