@@ -3,6 +3,8 @@
 
 mod connecting;
 mod frame_rate;
+#[cfg(test)]
+mod interaction_tests;
 mod options;
 mod quality;
 
