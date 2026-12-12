@@ -9,6 +9,7 @@ publish = false
 
 [features]
 queue-evidence = ["peerdesk-core/queue-evidence"]
+pair-service = ["peerdesk-core/pair-service"]
 clear-start = ["peerdesk-media/clear-start"]
 
 [dependencies]

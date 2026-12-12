@@ -20,6 +20,7 @@ crc32fast = "1"
 
 [features]
 queue-evidence = []
+pair-service = []
 
 [lints]
 workspace = true
