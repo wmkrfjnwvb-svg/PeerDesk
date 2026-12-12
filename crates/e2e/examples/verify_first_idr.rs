@@ -84,8 +84,11 @@ fn psnr(sse: f64, count: u32) -> f64 {
 }
 
 fn encode(input: &Screen, qp: u8) -> Result<Vec<u8>> {
+    encode_with(input, qp, OpenH264Backend::new())
+}
+
+fn encode_with(input: &Screen, qp: u8, mut encoder: OpenH264Backend) -> Result<Vec<u8>> {
     let (w, h, y, u, v) = screen_to_i420(input);
-    let mut encoder = OpenH264Backend::new();
     encoder.reconfigure(
         (u16::try_from(w)?, u16::try_from(h)?),
         Rates {
@@ -209,6 +212,30 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entropy_only_changes_bytes_for_the_three_desktop_sources() -> Result<()> {
+        fn pixels(packet: &[u8]) -> Result<Vec<u32>> {
+            let (header, data) = FrameHeader::parse(packet)?;
+            let mut decoder = H264Decoder::new()?;
+            let screen = decoder.decode(&header, data)?.ok_or("缺少解码首帧")?;
+            Ok(screen.pixels().to_vec())
+        }
+        for seed in 1..=3 {
+            let desk = RealisticDesktop::new(1440, 900, seed)?;
+            for qp in [24, 25, 26] {
+                let original = encode(desk.screen(), qp)?;
+                let main = encode_with(
+                    desk.screen(),
+                    qp,
+                    OpenH264Backend::experimental_main_cabac(),
+                )?;
+                assert!(main.len() < original.len(), "seed={seed}, qp={qp}");
+                assert!(pixels(&main)? == pixels(&original)?, "seed={seed}, qp={qp}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn real_idrs_straddle_the_display_threshold() -> Result<()> {

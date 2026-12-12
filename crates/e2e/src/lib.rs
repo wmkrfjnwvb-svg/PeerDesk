@@ -317,15 +317,17 @@ impl CodecKind {
                 )
             }
             CodecKind::Tile => (Box::new(TileEncoder::new()), Box::new(TileDecoder::new())),
-            CodecKind::H264 => (
-                Box::new(
-                    H264Encoder::with_max_bps(fps, max_bps)
-                        .with_policy(policy)
-                        .with_startup_qp(startup.map(|a| a.qp))
-                        .with_hardware(software_only),
-                ),
-                Box::new(H264Decoder::new()?),
-            ),
+            CodecKind::H264 => {
+                let mut encoder = H264Encoder::with_max_bps(fps, max_bps)
+                    .with_policy(policy)
+                    .with_startup_qp(startup.map(|a| a.qp))
+                    .with_hardware(software_only);
+                if startup.is_some_and(|a| a.main_cabac) {
+                    let backend = peerdesk_media::soft::OpenH264Backend::experimental_main_cabac();
+                    encoder = encoder.with_soft_backend(Box::new(backend));
+                }
+                (Box::new(encoder), Box::new(H264Decoder::new()?))
+            }
         })
     }
 }
@@ -1987,6 +1989,8 @@ pub struct Startup {
     pub qp: u8,
     /// 首图在传输过程中根据分片到达报告改变节奏。
     pub early_feedback: bool,
+    /// 两端均为当前软件后端时，独立测量 H.264 Main/CABAC。
+    pub main_cabac: bool,
 }
 
 /// 只改首图策略，复用完整的网络、收发、解码与显示量尺。
