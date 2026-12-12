@@ -1,6 +1,9 @@
 //! 逐行的小色表索引。0 表示背景，1..=8 表示调用方色表中的颜色。
 //! 尺寸由外层提供。首字节标识格式及最大索引，末四字节为尺寸和正文的 CRC32。
 
+#[path = "indices/rows.rs"]
+pub(super) mod rows;
+
 const MAX_PIXELS: usize = 3840 * 2160;
 const BLOCK: usize = 32;
 const CONTEXT_BITS: u32 = 14;

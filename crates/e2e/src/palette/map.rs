@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use peerdesk_core::{screen::Screen, Error};
 
+type IndexCodec = fn(&[u8], usize, usize) -> Option<Vec<u8>>;
+
 const MAX_COLORS: usize = 8;
 const MAX_PIXELS: usize = 3840 * 2160;
 const INVALID: Error = Error::Inconsistent("首图颜色层不完整或超限");
@@ -141,6 +143,15 @@ impl Layer {
     }
 
     pub(super) fn compress(&self) -> Result<Vec<u8>, Error> {
+        self.compress_with(indices::compress)
+    }
+
+    /// 仅在两端都选择了行复制实验时调用。
+    pub(super) fn compress_rows(&self) -> Result<Vec<u8>, Error> {
+        self.compress_with(indices::rows::compress_rows)
+    }
+
+    fn compress_with(&self, encode: IndexCodec) -> Result<Vec<u8>, Error> {
         if !(1..=MAX_COLORS).contains(&self.colors.len())
             || self.colors.iter().any(|&c| c >> 56 != 0)
         {
@@ -156,12 +167,28 @@ impl Layer {
                 bytes.extend_from_slice(&u32::try_from(color).map_err(|_| INVALID)?.to_be_bytes());
             }
         }
-        let data = indices::compress(&self.indices, self.size.0, self.size.1).ok_or(INVALID)?;
+        let data = encode(&self.indices, self.size.0, self.size.1).ok_or(INVALID)?;
         bytes.extend_from_slice(&data);
         Ok(bytes)
     }
 
     pub(super) fn read(bytes: &[u8], decoded: &Screen) -> Result<Self, Error> {
+        Self::read_with(bytes, decoded, indices::decompress)
+    }
+
+    pub(super) fn read_rows(bytes: &[u8], decoded: &Screen) -> Result<Self, Error> {
+        let layer = Self::read_with(bytes, decoded, indices::rows::decompress_rows)?;
+        if layer
+            .indices
+            .iter()
+            .any(|&v| usize::from(v) > layer.colors.len())
+        {
+            return Err(INVALID);
+        }
+        Ok(layer)
+    }
+
+    fn read_with(bytes: &[u8], decoded: &Screen, decode: IndexCodec) -> Result<Self, Error> {
         let pixels = decoded.pixels();
         if pixels.is_empty() || pixels.len() > MAX_PIXELS {
             return Err(INVALID);
@@ -189,7 +216,7 @@ impl Layer {
         if extended && colors.iter().all(|&c| c <= u64::from(u32::MAX)) {
             return Err(INVALID);
         }
-        let indices = indices::decompress(
+        let indices = decode(
             compressed,
             usize::from(decoded.width()),
             usize::from(decoded.height()),
@@ -357,6 +384,24 @@ mod tests {
         assert_eq!(foreign.apply(&bg)?, image);
         assert_eq!(value(0x0001_0203_8080_7070, 1), 0x8081_7273);
         assert!(ramp(&[0xf001_0203, 0x0002_0304, 0x0003_0405], 0, 1).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn row_packets_are_opt_in_and_validate_the_palette() -> Result<(), Error> {
+        let original = stripes([1, 23, 237], false)?;
+        let gradient = ramp(original.pixels(), 96, 128).ok_or(INVALID)?;
+        let (bg, mut layer) = Layer::extract(&original, 0x406080, &[0x660077, gradient])?;
+        let old = layer.compress()?;
+        let rows = layer.compress_rows()?;
+        assert!(rows.len() < old.len());
+        assert!(Layer::read(&rows, &bg).is_err());
+        for packet in [&rows, &old] {
+            assert_eq!(Layer::read_rows(packet, &bg)?.apply(&bg)?, original);
+        }
+        layer.colors.truncate(1);
+        layer.indices.fill(8);
+        assert!(Layer::read_rows(&layer.compress_rows()?, &bg).is_err());
         Ok(())
     }
 }
