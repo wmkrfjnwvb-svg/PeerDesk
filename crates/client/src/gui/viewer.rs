@@ -5,6 +5,7 @@ mod connecting;
 mod frame_rate;
 #[cfg(test)]
 mod interaction_tests;
+mod monitor_map;
 mod options;
 mod quality;
 mod submissions;
@@ -440,33 +441,22 @@ impl Viewer {
         self.size = [0, 0];
     }
 
-    fn monitor_menu(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings) -> Option<Monitor> {
+    fn monitor_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        s: &Strings,
+        menu: &mut options::MenuInput,
+    ) -> Option<Monitor> {
         let (active, list) = self.handle.monitors();
         if self.reconnect.is_none() || list.len() < 2 {
             return None;
         }
         let mut chosen = None;
         let button = toolbar_menu(ui, p, icon::MONITOR, s.switch_monitor, true);
-        let _ = egui::Popup::menu(&button).show(|ui| {
-            ui.set_max_width(300.0);
-            ui.label(s.switch_monitor);
-            let _ = muted(ui, p, s.switch_monitor_hint);
-            ui.separator();
-            for (i, d) in list.iter().enumerate() {
-                let name = if i == 0 {
-                    s.primary_monitor.to_owned()
-                } else {
-                    format!("{} {}", s.monitor_label, i + 1)
-                };
-                let label = format!("{name}  ·  {}×{}  ({}, {})", d.width, d.height, d.x, d.y);
-                let current = Some(*d) == active;
-                if ui.selectable_label(current, label).clicked() {
-                    if !current {
-                        chosen = Some(*d);
-                    }
-                    ui.close();
-                }
-            }
+        let id = egui::Id::new(("monitor-menu", self.id, self.connection));
+        menu.popup(ui, &button, self, id, |ui, _, screen| {
+            chosen = monitor_map::show(ui, p, s, screen, active, &list);
         });
         chosen
     }
@@ -1256,7 +1246,7 @@ impl Viewer {
                         let rest_from = ui.min_rect().max.x;
                         ui.separator();
                         if ready {
-                            switch_monitor = self.monitor_menu(ui, &p, s);
+                            switch_monitor = self.monitor_menu(ui, &p, s, &mut display_menu);
                         }
                         // 快捷键菜单（按被控端系统选键）
                         let keys = toolbar_menu(ui, &p, icon::KEYBOARD, s.shortcuts, control);
@@ -1351,7 +1341,10 @@ impl Viewer {
                         }
                         let button =
                             toolbar_menu(ui, &p, icon::SLIDERS_HORIZONTAL, s.stream_settings, true);
-                        display_menu = options::popup(ui, &button, self, s, &p);
+                        let id = egui::Id::new(("display-settings", self.id));
+                        display_menu.popup(ui, &button, self, id, |ui, viewer, screen| {
+                            options::show(ui, viewer, s, &p, screen);
+                        });
                         if toolbar_toggle(ui, &p, icon::CHART_BAR, s.stats, self.overlay, true)
                             .clicked()
                         {
@@ -1644,7 +1637,7 @@ impl Viewer {
         self.pastes.show(ctx, s, &self.peer_name);
         // 恢复控制的点击本身、同一帧的触摸和粘贴仍留在本机。
         control &= matches!(self.phase, ViewPhase::Connected { .. });
-        // 选择帧率、尺寸或点击画面关闭菜单时，触摸、键盘和粘贴也留在本机。
+        // 选择显示器、帧率、尺寸或点击画面关闭菜单时，触摸、键盘和粘贴也留在本机。
         if control && display_menu.local {
             if let Some(event) = self.input.release_all() {
                 let _ = self.handle.send(event);
