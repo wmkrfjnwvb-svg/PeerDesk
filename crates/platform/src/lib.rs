@@ -32,6 +32,7 @@ pub mod pixel;
 pub mod pointer;
 pub mod power;
 mod power_sys;
+pub mod scroll;
 pub mod session;
 pub mod timer;
 
