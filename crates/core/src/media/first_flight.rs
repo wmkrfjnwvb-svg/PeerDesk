@@ -1,6 +1,6 @@
 //! 原尺寸 IDR 的探测实验。只管首帧发送节奏，不把未闭合帧当成容量样本。
 
-use crate::cc::report::PacketResult;
+use crate::cc::report::{PacketKind, PacketResult};
 use crate::Time;
 
 /// 独立实验中的首图控制器。只有两端协商逐包报告时才启用。
@@ -12,6 +12,14 @@ pub enum FlightPolicy {
     Reprobe,
     /// 实测瓶颈降速后，只在剩余字节将超出时间预算时再增速。
     Deadline,
+    /// 在首个 IDR 未完成期间，允许修复流量证明链路交付速度，不增加已完成的画面字节。
+    Wire,
+}
+
+impl FlightPolicy {
+    fn observes_deadline(self) -> bool {
+        matches!(self, Self::Deadline | Self::Wire)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -87,11 +95,15 @@ impl FirstFlight {
             return;
         }
         for result in results {
-            // 发送历史只结算一次。frame 已排除重传、纠错和填充。
-            if result.sent.frame != Some(1) {
+            // 只在首个 IDR 未闭合时存在。此时重传也经过同一节奏器和路径。
+            // 每个发送序号由历史结算一次。重传只提供速度证据，不消除未确认的原图字节。
+            let original = result.sent.frame == Some(1);
+            let repair =
+                self.policy == FlightPolicy::Wire && result.sent.kind == PacketKind::Retransmit;
+            if !original && !repair {
                 continue;
             }
-            if self.policy == FlightPolicy::Deadline && result.recv_time.is_some() {
+            if original && self.policy.observes_deadline() && result.recv_time.is_some() {
                 self.remaining = self.remaining.saturating_sub(u64::from(result.sent.size));
             }
             if result.sent.send_time < self.since {
@@ -120,7 +132,7 @@ impl FirstFlight {
             if self.policy == FlightPolicy::Prefix {
                 self.ceiling = self.pace;
             }
-        } else if self.policy != FlightPolicy::Deadline || !self.constrained || !self.fits(now) {
+        } else if !self.policy.observes_deadline() || !self.constrained || !self.fits(now) {
             self.grow(bps);
         }
         self.samples.clear();
@@ -132,18 +144,17 @@ impl FirstFlight {
         let proven = delivered.min(self.pace);
         // 瓶颈刚消退时先探 1/4。丢包但没有持续排队时只用有效交付量小步探测，
         // 保留原有起步上界，不发额外填充包，也不直接修改稳态容量估计。
-        let target =
-            if self.constrained && self.policy == FlightPolicy::Deadline && !self.window_loss {
-                // 正常的新窗口已经排除了持续拉长，当前速度又赶不上截止时间。
-                // 探测倍率仍不超过起步时的三倍。
-                proven.saturating_mul(3)
-            } else if self.constrained {
-                proven.saturating_mul(5) / 4
-            } else if self.window_loss {
-                proven.saturating_mul(3) / 2
-            } else {
-                proven.saturating_mul(3)
-            };
+        let target = if self.constrained && self.policy.observes_deadline() && !self.window_loss {
+            // 正常的新窗口已经排除了持续拉长，当前速度又赶不上截止时间。
+            // 探测倍率仍不超过起步时的三倍。
+            proven.saturating_mul(3)
+        } else if self.constrained {
+            proven.saturating_mul(5) / 4
+        } else if self.window_loss {
+            proven.saturating_mul(3) / 2
+        } else {
+            proven.saturating_mul(3)
+        };
         self.constrained = false;
         self.pace = self.pace.max(target).min(self.ceiling);
     }
@@ -347,5 +358,53 @@ mod tests {
             f.report(Time(200_000), &sample);
             assert!(f.pace < initial);
         }
+    }
+    // ms24-00098 第 50 到 56 号包。瓶颈消退后，重传在 1094 ms 已证实链路重新流动，
+    // 而首批新原包 2 秒之后才发出。重传不得冒充已交付的原图或尾部进度。
+    #[test]
+    fn repair_service_can_restart_a_blocked_flight_without_claiming_image_progress() {
+        let mut flight = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::Wire)
+            .from_capture(Time::ZERO);
+        flight.constrained = true;
+        flight.since = Time(604_442);
+        flight.pace = 221_326;
+        let events = [
+            (609_756, None),
+            (652_350, Some(944_000)),
+            (694_873, Some(959_500)),
+            (737_435, Some(965_500)),
+            (780_000, Some(972_500)),
+            (822_558, Some(976_250)),
+            (865_108, Some(982_500)),
+        ];
+        let repairs: Vec<_> = events
+            .into_iter()
+            .zip(50..)
+            .map(|((sent, arrival), seq)| PacketResult {
+                sent: SentPacket {
+                    seq,
+                    send_time: Time(sent),
+                    kind: PacketKind::Retransmit,
+                    frame: None,
+                    size: 1194,
+                },
+                recv_time: arrival.map(Time),
+            })
+            .collect();
+        let mut control = FirstFlight::new(254_131, 700_000, 30_000_000, FlightPolicy::Deadline)
+            .from_capture(Time::ZERO);
+        control.pace = flight.pace;
+        control.constrained = true;
+        control.report(Time(1_094_377), &repairs);
+        assert_eq!(control.pace, 221_326);
+        flight.report(Time(1_052_788), &repairs[..3]);
+        flight.report(Time(1_072_084), &repairs[3..6]);
+        assert_eq!(flight.pace, 221_326);
+        flight.report(Time(1_094_377), &repairs[6..]);
+        assert_eq!(flight.pace, 276_657);
+        assert_eq!(flight.remaining, 254_131);
+        assert_eq!(flight.newest_ack, None);
+        flight.report(Time(1_140_000), &repairs);
+        assert_eq!(flight.pace, 276_657);
     }
 }
