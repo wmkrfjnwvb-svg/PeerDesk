@@ -223,6 +223,8 @@ impl TransferView<'_> {
         if self.state.active() || self.state.auto_closes() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        let compact = ctx.screen_rect().height() < 400.;
+        let inset = if compact { 10. } else { 20. };
         let mut pressed = false;
         egui::Window::new(s.xfer_title)
             .id(egui::Id::new((
@@ -238,38 +240,23 @@ impl TransferView<'_> {
                 egui::Frame::window(&ctx.style())
                     .fill(p.surface)
                     .corner_radius(14)
-                    .inner_margin(20.),
+                    .inner_margin(inset),
             )
             .show(ctx, |ui| {
-                ui.set_width((ctx.screen_rect().width() - 64.).clamp(220., 408.));
-                ui.spacing_mut().item_spacing.y = space::S10;
+                let width = (ctx.screen_rect().width() - 2. * inset - 24.).clamp(220., 408.);
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = if compact { space::S4 } else { space::S10 };
                 page.selector(ui, &p, s);
                 self.header(ui, &p, s);
-                self.details(ui, &p, s);
+                if compact {
+                    ui.spacing_mut().interact_size.y = 18.;
+                }
+                self.details(ui, &p, s, compact);
                 if *expanded {
                     let reserve = if page.total > 1 { 346. } else { 304. };
-                    let h = (ctx.screen_rect().height() - reserve).clamp(30., 140.);
-                    ui.spacing_mut().interact_size.y = space::S24;
-                    ui.spacing_mut().item_spacing.y = space::S4;
-                    egui::ScrollArea::vertical()
-                        .max_height(h)
-                        .auto_shrink([false, true])
-                        .show_rows(ui, space::S24, self.names.len(), |ui, range| {
-                            for name in self.names.iter().skip(range.start).take(range.len()) {
-                                ui.horizontal(|ui| {
-                                    ui.set_height(space::S24);
-                                    ui.label(
-                                        text(icon::FILE, font::ICON, Weight::Regular)
-                                            .color(p.muted),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(text(name, font::SMALL, Weight::Regular))
-                                            .truncate(),
-                                    )
-                                    .on_hover_text(name);
-                                });
-                            }
-                        });
+                    let reserve = if compact { 224. } else { reserve };
+                    let h = (ctx.screen_rect().height() - reserve).clamp(space::S24, 140.);
+                    self.files(ui, &p, h);
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -295,6 +282,27 @@ impl TransferView<'_> {
                 });
             });
         pressed
+    }
+
+    fn files(&self, ui: &mut egui::Ui, p: &Palette, h: f32) {
+        ui.spacing_mut().interact_size.y = space::S24;
+        ui.spacing_mut().item_spacing.y = space::S4;
+        egui::ScrollArea::vertical()
+            .min_scrolled_height(space::S24)
+            .max_height(h)
+            .auto_shrink([false, true])
+            .show_rows(ui, space::S24, self.names.len(), |ui, range| {
+                for name in self.names.iter().skip(range.start).take(range.len()) {
+                    ui.horizontal(|ui| {
+                        ui.set_height(space::S24);
+                        ui.label(text(icon::FILE, font::ICON, Weight::Regular).color(p.muted));
+                        ui.add(
+                            egui::Label::new(text(name, font::SMALL, Weight::Regular)).truncate(),
+                        )
+                        .on_hover_text(name);
+                    });
+                }
+            });
     }
 
     fn header(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings) {
@@ -334,21 +342,60 @@ impl TransferView<'_> {
         });
     }
 
-    fn details(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings) {
-        let title = transfer_title(self.names, s);
-        ui.add(egui::Label::new(text(&title, font::BODY, Weight::Medium)).truncate())
-            .on_hover_text(title);
+    fn title(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings) {
+        let Some(first) = self.names.first() else {
+            return;
+        };
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), space::S24),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                // 给文件数先留出空间，长文件名只截断名称。
+                if self.names.len() > 1 {
+                    let count = s
+                        .xfer_batch_count
+                        .replace("{n}", &self.names.len().to_string());
+                    let _ = theme::muted(ui, p, &count);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(text(first, font::BODY, Weight::Medium)).truncate())
+                        .on_hover_text(transfer_title(self.names, s));
+                });
+            },
+        );
+    }
+
+    fn details(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings, compact: bool) {
+        self.title(ui, p, s);
         if let Phase::Failed(message) = self.state {
-            let _ = ui.add(
-                egui::Label::new(text(message, font::SMALL, Weight::Regular).color(p.problem.text))
-                    .wrap(),
-            );
+            egui::ScrollArea::vertical()
+                .id_salt("paste-error")
+                .min_scrolled_height(space::S24)
+                .max_height(if compact { 36. } else { 80. })
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let _ = ui.add(
+                        egui::Label::new(
+                            text(message, font::SMALL, Weight::Regular).color(p.problem.text),
+                        )
+                        .wrap(),
+                    );
+                });
             return;
         }
         if self.state == Phase::Connecting {
-            let _ = theme::muted(ui, p, &s.xfer_connecting.replace("{name}", self.peer));
+            let message = s.xfer_connecting.replace("{name}", self.peer);
+            ui.add(
+                egui::Label::new(text(&message, font::SMALL, Weight::Regular).color(p.muted))
+                    .truncate(),
+            )
+            .on_hover_text(message);
             return;
         }
+        self.progress(ui, p, s, compact);
+    }
+
+    fn progress(&self, ui: &mut egui::Ui, p: &Palette, s: &Strings, compact: bool) {
         let (done, total) = self.bytes;
         if total == 0 || self.state == Phase::Cancelled {
             return;
@@ -366,15 +413,23 @@ impl TransferView<'_> {
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = space::S12;
-            let _ = theme::muted(
+            let progress = theme::muted(
                 ui,
                 p,
                 &format!("{} / {}", size_text(done), size_text(total)),
             );
             if self.state.active() && done < total {
                 let rate = speed(done, total, self.age, s);
-                if !rate.is_empty() {
-                    let _ = theme::muted(ui, p, &rate);
+                if rate.is_empty() {
+                    return;
+                }
+                if compact {
+                    let _ = progress.on_hover_text(rate);
+                } else {
+                    let _ = ui.add(
+                        egui::Label::new(text(&rate, font::SMALL, Weight::Regular).color(p.muted))
+                            .extend(),
+                    );
                 }
             }
         });
@@ -486,6 +541,63 @@ mod tests {
     }
 
     #[test]
+    fn compact_progress_keeps_the_file_count_and_footer_in_the_window() {
+        let ctx = Context::default();
+        let _ = theme::install(&ctx);
+        let names = vec!["archive".repeat(200); 18];
+        for s in [&ZH, &crate::gui::i18n::EN] {
+            for state in [
+                Phase::Running,
+                Phase::Failed(&"error ".repeat(250)),
+                Phase::Connecting,
+            ] {
+                let details = TransferView {
+                    names: &names,
+                    peer: &names[0],
+                    bytes: (26_000_000, 97_000_000),
+                    age: Duration::from_secs(4),
+                    state,
+                };
+                let frame = || {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(320., 240.),
+                        )),
+                        ..Default::default()
+                    };
+                    ctx.run(input, |ctx| {
+                        let mut expanded = true;
+                        let mut page = Page {
+                            total: 2,
+                            ..Default::default()
+                        };
+                        assert!(!details.show(ctx, s, &mut expanded, &mut page));
+                    })
+                };
+                let _ = frame();
+                let out = frame();
+                let footer = if state.active() {
+                    s.xfer_cancel
+                } else {
+                    s.xfer_close
+                };
+                for label in [
+                    s.xfer_next,
+                    footer,
+                    &s.xfer_batch_count.replace("{n}", "18"),
+                ] {
+                    let pos = label_position(&out, label);
+                    assert!(
+                        (5.0..315.0).contains(&pos.x) && (5.0..235.0).contains(&pos.y),
+                        "{label} {pos:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn simultaneous_offers_keep_stable_handles_and_permissions() {
         let mut list = Pastes::default();
         let first = FileTransfer::inline(vec!["same".into()], 3_000_000);
@@ -544,7 +656,7 @@ mod tests {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(320., 420.),
+                    egui::vec2(320., 240.),
                 )),
                 events,
                 ..Default::default()
@@ -553,6 +665,10 @@ mod tests {
         };
         let _ = frame(vec![]);
         let pos = label_position(&frame(vec![]), label);
+        assert!(
+            (5.0..315.0).contains(&pos.x) && (5.0..235.0).contains(&pos.y),
+            "{label} {pos:?}"
+        );
         let button = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
