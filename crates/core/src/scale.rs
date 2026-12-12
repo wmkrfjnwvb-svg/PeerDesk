@@ -290,6 +290,17 @@ impl ScalePolicy {
             && (1..=QUICK_IDLE_UP_WITHIN_US).contains(&elapsed)
     }
 
+    /// 已观察到瓶颈时，重开动态升档还需证明大帧能按时送完，且服务速率够支撑变化帧。
+    pub(crate) fn covers_full_key(&self, sent: u64, elapsed: u64) -> bool {
+        self.last_key.is_some_and(|(scale, bytes, pixels)| {
+            scale == self.permille
+                && bytes > 0
+                && sent >= bytes.saturating_mul(UP_KEY_GROWTH_PERMILLE) / 1000
+                && (1..=UP_WITHIN_US).contains(&elapsed)
+                && sent.saturating_mul(8_000_000) / elapsed >= Self::full_rate(pixels)
+        })
+    }
+
     /// 推算按原尺寸出关键帧要传多久（微秒）。已经是原尺寸、有关键帧没送到、还没有这个比例的关键帧时为 `None`。
     fn full_transfer_us(&self, rate_bps: u64, key_pending: bool) -> Option<u64> {
         if self.permille >= FULL_PERMILLE || key_pending {
