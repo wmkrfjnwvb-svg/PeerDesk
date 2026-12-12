@@ -166,10 +166,57 @@ fn scaled_rgb_and_descriptions_are_not_first_picture_evidence() {
     assert!(late.encode(4, &rgb, false, 100_000).is_err());
 }
 
+#[derive(Debug)]
+struct ReadyOnPoll {
+    inner: Box<dyn HardwareEncoder>,
+    held: Option<(Vec<u8>, bool)>,
+}
+
+impl HardwareEncoder for ReadyOnPoll {
+    fn name(&self) -> &str {
+        "首次轮询已经就绪"
+    }
+    fn size(&self) -> (u32, u32) {
+        self.inner.size()
+    }
+    fn encode(
+        &mut self,
+        nv12: &[u8],
+        bps: u64,
+        key: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        assert!(self.held.is_none(), "不能用下一幅图换取上一帧");
+        self.held = self.inner.encode(nv12, bps, key)?;
+        Ok(None)
+    }
+    fn poll(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+        assert!(self.held.is_some(), "不可循环等待");
+        Ok(self.held.take())
+    }
+}
+
+fn ready_on_poll(w: u32, h: u32, fps: u32, bps: u64) -> Result<Box<dyn HardwareEncoder>, String> {
+    Ok(Box::new(ReadyOnPoll {
+        inner: hardware::<20>(w, h, fps, bps)?,
+        held: None,
+    }))
+}
+
+#[test]
+fn already_finished_first_submission_does_not_need_another_encode() {
+    let rgb = picture(320, 192);
+    let mut enc = strict(ready_on_poll);
+    let first = enc.encode(1, &rgb, true, 100_000).unwrap().unwrap();
+    assert!(verify_first_idr(&rgb, &first.payload).unwrap().is_sharp());
+    assert!(enc.timing().hardware && !enc.verify_start);
+    assert_eq!(enc.soft_token, 0);
+    assert!(enc.hw_sent.is_empty() && enc.hw_sent_qp.is_empty());
+}
+
 #[test]
 fn previously_queued_hardware_output_is_never_a_verified_submission() {
     let rgb = picture(320, 192);
-    let mut old = H264Encoder::new(30).with_hardware(fake_holds_back);
+    let mut old = H264Encoder::new(30).with_hardware(ready_on_poll);
     assert!(old.encode(1, &rgb, true, 100_000).unwrap().is_none());
     assert_eq!(old.hw_sent.len(), 1);
     let mut enc = ClearStart::negotiated(true).encoder_with_hardware_proof(old);
@@ -190,10 +237,13 @@ fn two_failed_backends_do_not_publish_or_expire_the_check() {
     let rgb = picture(320, 192);
     assert!(enc.encode(1, &rgb, true, 100_000).is_err());
     assert!(enc.verify_start && enc.encoded_size.is_none() && enc.hw.is_none());
+    // 即便过去了硬件冷却期，仍未发出首图时不能重复试编这个硬件后端。
+    enc.hw_retry_at = Some(std::time::Instant::now());
     let mut enc = enc.with_soft_backend(Box::new(soft::OpenH264Backend::new()));
     let next = Screen::new(320, 192, 0xeeeeee);
     let first = enc.encode(2, &next, true, 100_000).unwrap().unwrap();
     assert!(verify_first_idr(&next, &first.payload).unwrap().is_sharp());
+    assert_eq!(enc.hw_failures, 1);
 }
 
 #[test]
