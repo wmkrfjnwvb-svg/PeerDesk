@@ -73,3 +73,44 @@ fn startup_trace_survives_missing_feedback_and_keeps_encode_completion_time(
     }
     Ok(())
 }
+
+#[test]
+fn verification_and_viewer_both_pay_the_decode_floor_when_encoding_is_inline(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut scenario = Scenario::fixed(
+        "verified-local-decode",
+        vec![Phase {
+            action: Action::Idle,
+            frames: 45,
+        }],
+    );
+    scenario.width = 320;
+    scenario.height = 240;
+    scenario.trace = true;
+    scenario.decode_time =
+        peerdesk_e2e::decode_time::DecodeTime::fixed(60_000).ok_or("解码时钟")?;
+    let policy = Startup {
+        qp: 24,
+        early_feedback: Some(FlightPolicy::Windowed),
+        main_cabac: true,
+        layer: peerdesk_e2e::LayerMode::Checked,
+    };
+    let result = run_startup(&scenario, policy)?;
+    let start = result
+        .trace
+        .iter()
+        .find(|s| s.contains(" B，起步 "))
+        .ok_or("未发出首图")?;
+    let at: u64 = start
+        .trim_start_matches('[')
+        .split_whitespace()
+        .next()
+        .ok_or("首图时间缺失")?
+        .parse()?;
+    assert!(at >= 60, "发送前本地回解耗时未计入，{at} ms");
+    assert!(result.first_picture_ms.is_some_and(|t| t >= 120.0));
+    assert!(result
+        .first_shown_psnr
+        .is_some_and(|db| db >= peerdesk_e2e::SHARP_DB));
+    Ok(())
+}

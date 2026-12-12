@@ -257,7 +257,7 @@ enum Encoding {
     Inline,
     Delayed {
         encoder: Box<dyn VideoEncoder>,
-        clock: encode_time::Sampler,
+        clock: Option<encode_time::Sampler>,
         trials: palette::Trials,
         pending: Option<Box<PendingEncode>>,
         captures: BTreeMap<u32, Time>,
@@ -430,8 +430,12 @@ impl<'a> Pair<'a> {
             policy: s.policy,
             ..SenderConfig::default()
         };
-        let (mut tx, encoding) = match encode_time::Sampler::new(s.encode_time, s.seed, index) {
-            Some(clock) => (
+        // 本地回解也占用发送端。只有显式核验组在零编码时钟下需要为它排期。
+        let local_decode = spec.startup.is_some_and(|s| s.layer.checked())
+            && s.decode_time != decode_time::DecodeTime::Zero;
+        let clock = encode_time::Sampler::new(s.encode_time, s.seed, index);
+        let (mut tx, encoding) = if clock.is_some() || local_decode {
+            (
                 MediaSender::detached(cfg, encoder.codec()),
                 Encoding::Delayed {
                     encoder,
@@ -440,8 +444,9 @@ impl<'a> Pair<'a> {
                     pending: None,
                     captures: BTreeMap::new(),
                 },
-            ),
-            None => (MediaSender::new(cfg, encoder), Encoding::Inline),
+            )
+        } else {
+            (MediaSender::new(cfg, encoder), Encoding::Inline)
         };
         let (mut rx, decoding) = match (inline, s.decode_time) {
             (Some(decoder), decode_time::DecodeTime::Fixed { floor_us }) => (
@@ -702,7 +707,10 @@ impl<'a> Pair<'a> {
                 self.profile.stop(Part::Encode, encoding);
                 // 无输出也占用同一次模型耗时，和旧 held 空分片任务的语义一致。
                 *pending = Some(Box::new(PendingEncode {
-                    ready: now.plus(trials.service_us(|| clock.next_us(), self.s.decode_time)),
+                    ready: now.plus(trials.service_us(
+                        || clock.as_mut().map_or(0, encode_time::Sampler::next_us),
+                        self.s.decode_time,
+                    )),
                     job,
                     input,
                     encoded,
