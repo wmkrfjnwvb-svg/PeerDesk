@@ -64,7 +64,7 @@ def request(proxy, method, signature, args, **options):
     return response.get_child_value(1)
 
 
-def select_window(proxy):
+def select_window(proxy, authorize):
     result = request(proxy, "CreateSession", "(a{sv})", (), session_handle_token=V("s", token()))
     session = field(result, "session_handle", "s").unpack()
     proxy.get_connection().signal_subscribe(
@@ -74,6 +74,7 @@ def select_window(proxy):
             multiple=V("b", False), cursor_mode=V("u", 1), persist_mode=V("u", 0))
     result = request(proxy, "Start", "(osa{sv})", (session, ""))
     serial = window_serial(field(result, "streams", "a(ua{sv})"))
+    authorize()
     reply, fds = proxy.call_with_unix_fd_list_sync(
         "OpenPipeWireRemote", V("(oa{sv})", (session, {})), Gio.DBusCallFlags.NONE,
         10000, None, None)
@@ -83,13 +84,54 @@ def select_window(proxy):
     return fd, serial
 
 
+def confirm(gtk, viewer):
+    dialog = gtk.MessageDialog(title="PeerDesk", text="允许这台设备观看刚选的窗口？")
+    dialog.format_secondary_text(
+        f"请核对观看设备的完整证书指纹：\n{viewer}\n\n"
+        "仅限本次连接。对方可以录制窗口内的内容，不能操作键鼠或访问文件。")
+    dialog.add_button("取消", gtk.ResponseType.CANCEL)
+    dialog.add_button("允许本次观看", gtk.ResponseType.ACCEPT)
+    dialog.set_default_response(gtk.ResponseType.CANCEL)
+    try:
+        if dialog.run() != gtk.ResponseType.ACCEPT:
+            raise ValueError("已取消本次观看")
+    finally:
+        dialog.destroy()
+
+
+def show_stop(gtk, viewer):
+    dialog = gtk.MessageDialog(title="PeerDesk · 单窗口共享", text="正在等待观看设备连接")
+    dialog.format_secondary_text(f"仅观看 · {viewer[:12]}…{viewer[-12:]}\n关闭此窗口也会停止共享。")
+    dialog.add_button("停止共享", gtk.ResponseType.CLOSE)
+    # 退出进程同时断开门户连接和像素管道。不能等下一帧，窗口可能静止。
+    dialog.connect("response", lambda *_: os._exit(0))
+    dialog.connect("destroy", lambda *_: os._exit(0))
+    dialog.show_all()
+    if not dialog.get_mapped():
+        raise ValueError("无法显示停止共享按钮")
+
+    def connected(*_):
+        if os.read(0, 1) != b"+":
+            os._exit(1)
+        dialog.set_property("text", "正在共享一个窗口")
+        return GLib.SOURCE_REMOVE
+
+    GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IO_IN, connected)
+    return dialog
+
+
 def capture():
     if os.environ.get("XDG_SESSION_TYPE") != "wayland":
         raise ValueError("单窗口共享只支持 Wayland 会话")
     import gi
     gi.require_version("Gst", "1.0")
     gi.require_version("GstVideo", "1.0")
-    from gi.repository import Gst
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gst, Gtk
+
+    viewer = sys.stdin.readline().strip()
+    if len(viewer) != 64 or not all(c in "0123456789abcdefABCDEF" for c in viewer):
+        raise ValueError("缺少观看设备指纹")
 
     # 隔开插件的标准输出，避免任何日志进入像素管道。
     output = os.fdopen(os.dup(1), "wb")
@@ -103,14 +145,18 @@ def capture():
     version = proxy.get_cached_property("version")
     if version is None or version.unpack() < 6:
         raise ValueError("需要 ScreenCast v6 和带序列号的窗口源")
-    fd, serial = select_window(proxy)
+    fd, serial = select_window(proxy, lambda: confirm(Gtk, viewer))
     width, height = map(int, sys.argv[1:])
     pipeline = Gst.parse_launch(
         f'pipewiresrc fd={fd} target-object="{serial}" dont-reconnect=true ! '
         'videoconvert ! videoscale add-borders=true ! '
         f'video/x-raw,format=RGBA,width={width},height={height},pixel-aspect-ratio=1/1 ! '
         'appsink name=frames sync=false max-buffers=1 drop=true')
-    forward_frames(pipeline, output, width, height)
+    stop = show_stop(Gtk, viewer)
+    try:
+        forward_frames(pipeline, output, width, height)
+    finally:
+        stop.hide()
 
 
 def forward_frames(pipeline, output, width, height):

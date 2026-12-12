@@ -42,15 +42,18 @@ class PortalTest(unittest.TestCase):
             streams = GLib.Variant("a(ua{sv})", [stream(kind)])
             result = GLib.Variant("a{sv}", {"streams": streams})
             with patch("portal.request", side_effect=[session, None, result]) as call:
+                authorize = Mock()
                 if kind == 1:
                     with self.assertRaises(ValueError):
-                        select_window(proxy)
+                        select_window(proxy, authorize)
+                    authorize.assert_not_called()
                     proxy.call_with_unix_fd_list_sync.assert_not_called()
                 else:
                     fds = Mock()
                     fds.get.return_value = 0
                     proxy.call_with_unix_fd_list_sync.return_value = GLib.Variant("(h)", (0,)), fds
-                    self.assertEqual(select_window(proxy), (0, 901))
+                    self.assertEqual(select_window(proxy, authorize), (0, 901))
+                    authorize.assert_called_once_with()
                 select = call.call_args_list[1]
                 self.assertEqual(select.args[1], "SelectSources")
                 self.assertEqual({k: v.unpack() for k, v in select.kwargs.items()},
@@ -87,3 +90,65 @@ class PortalTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "取消"):
             request(proxy, "CreateSession", "(a{sv})", ())
         conn.signal_unsubscribe.assert_called_once_with(conn.signal_subscribe.return_value)
+
+    def test_confirm_after_selection_requires_explicit_accept(self):
+        from unittest.mock import Mock
+        from portal import confirm
+
+        gtk = Mock()
+        dialog = gtk.MessageDialog.return_value
+        viewer = "f1" * 32
+        for response in (gtk.ResponseType.CANCEL, gtk.ResponseType.DELETE_EVENT,
+                         gtk.ResponseType.NONE):
+            dialog.run.return_value = response
+            with self.assertRaises(ValueError):
+                confirm(gtk, viewer)
+        dialog.run.return_value = gtk.ResponseType.ACCEPT
+        confirm(gtk, viewer)
+        dialog.set_default_response.assert_called_with(gtk.ResponseType.CANCEL)
+        self.assertIn(viewer, dialog.format_secondary_text.call_args.args[0])
+        self.assertEqual(dialog.destroy.call_count, 4)
+
+    def test_cancel_after_valid_selection_does_not_open_pipewire(self):
+        from unittest.mock import Mock, patch
+        from portal import select_window
+
+        proxy = Mock()
+        session = GLib.Variant("a{sv}", {"session_handle": GLib.Variant("s", "/session")})
+        streams = GLib.Variant("a(ua{sv})", [stream()])
+        result = GLib.Variant("a{sv}", {"streams": streams})
+        with patch("portal.request", side_effect=[session, None, result]):
+            with self.assertRaisesRegex(ValueError, "拒绝"):
+                select_window(proxy, Mock(side_effect=ValueError("拒绝")))
+        proxy.call_with_unix_fd_list_sync.assert_not_called()
+
+    def test_stop_must_be_visible_and_closes_on_button_or_window_close(self):
+        from unittest.mock import Mock, patch
+        from portal import show_stop
+
+        gtk = Mock()
+        dialog = gtk.MessageDialog.return_value
+        dialog.get_mapped.return_value = False
+        with self.assertRaises(ValueError):
+            show_stop(gtk, "f" * 64)
+        dialog.get_mapped.return_value = True
+        with patch("portal.GLib.io_add_watch") as watch, patch("portal.os._exit") as exit_now:
+            show_stop(gtk, "f" * 32 + "a" * 32)
+            self.assertIn("ffffffffffff…aaaaaaaaaaaa", dialog.format_secondary_text.call_args.args[0])
+            self.assertEqual(watch.call_args.args[0], 0)
+            dialog.set_property.assert_not_called()
+            with patch("portal.os.read", return_value=b"") as read:
+                exit_now.side_effect = SystemExit
+                with self.assertRaises(SystemExit):
+                    watch.call_args.args[-1]()
+                read.assert_called_once_with(0, 1)
+                exit_now.assert_called_once_with(1)
+                exit_now.reset_mock(side_effect=True)
+            with patch("portal.os.read", return_value=b"+"):
+                watch.call_args.args[-1]()
+            dialog.set_property.assert_called_once_with("text", "正在共享一个窗口")
+            callbacks = dict(c.args for c in dialog.connect.call_args_list)
+            for event in ("response", "destroy"):
+                callbacks[event]()
+                exit_now.assert_called_once_with(0)
+                exit_now.reset_mock()
