@@ -67,6 +67,26 @@ impl MediaSender {
 mod tests {
     use super::*;
     #[test]
+    fn delta_repairs_share_only_one_extra_round_inside_the_stall_budget() {
+        let mut tx = MediaSender::detached(Default::default(), crate::video::Codec::H264);
+        tx.rtt_us = 52_000;
+        tx.retry_sample = Sample::from_report(Time(1), 203_342, tx.rtt_us, 250_000);
+        // 166 帧先后补片 1 和 2，167 的补片不计入 166 的拥塞。
+        tx.resent.insert((166, 1), Some(Time(1)));
+        tx.resent.insert((167, 2), Some(Time(17_668)));
+        assert_eq!(tx.retry_interval(Time(57_689), (166, 1)), 52_000);
+        tx.resent.insert((166, 2), None);
+        assert_eq!(tx.retry_interval(Time(57_689), (166, 1)), 52_000);
+        tx.resent.insert((166, 2), Some(Time(17_668)));
+        assert_eq!(tx.retry_interval(Time(57_689), (166, 1)), 104_000);
+        assert_eq!(tx.retry_interval(Time(57_689), (166, 3)), 52_000);
+        tx.cfg.deadline_us = 140_000;
+        assert_eq!(tx.retry_interval(Time(57_689), (166, 1)), 70_000);
+        tx.cfg.deadline_us = 100_000;
+        assert_eq!(tx.retry_interval(Time(57_689), (166, 1)), 52_000);
+    }
+
+    #[test]
     fn a_delta_frame_has_no_keyframe_grace_period() {
         let mut tx = MediaSender::detached(Default::default(), crate::video::Codec::H264);
         tx.rtt_us = 52_000;
