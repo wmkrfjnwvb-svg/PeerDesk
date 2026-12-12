@@ -1,6 +1,6 @@
 //! 只有模拟文档的计数回调。测试绝不调用系统的窗口检查或输入接口。
 use super::*;
-use crate::remote::tests::tools::isolated;
+use crate::remote::tests::tools::{isolated, isolated_with};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -187,4 +187,67 @@ fn scroll_one_cli_never_echoes_unknown_options_or_credentials() {
         "{\"version\":1,\"ok\":false,\"error\":\"invalid_arguments\"}\n"
     );
     assert!(prepare(&["--fingerprint".to_owned()]).is_err());
+}
+
+#[test]
+fn scroll_requires_a_password_before_identity() {
+    isolated_with(
+        "remote::scroll::tests::scroll_requires_a_password_before_identity",
+        false,
+        b"SCROLL\n",
+        |dir| {
+            let pin = "ab".repeat(32);
+            let grant = Options::parse(&host_args(&pin, "down", "42"), Role::Host).unwrap();
+            let mut out = Vec::new();
+            assert_eq!(
+                interactive_host(grant, &mut out, |_, _| panic!("缺少密码时不允许授权")),
+                EXIT_USAGE
+            );
+            assert!(String::from_utf8(out)
+                .unwrap()
+                .contains("PEERDESK_PASSWORD"));
+            let mut reply = Vec::new();
+            let args = [
+                "action",
+                "--allow-scroll",
+                "down",
+                "--connect",
+                "127.0.0.1:1",
+                "--pin",
+                &pin,
+                "--screen",
+                "1280x720",
+                "--region",
+                "1,2,32,8",
+            ]
+            .map(str::to_owned);
+            assert_eq!(crate::run(&args, &mut reply), EXIT_FAILED);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&reply).unwrap(),
+                json!({"version":1,"ok":false,"error":"password_required"})
+            );
+            assert!(dir.read_dir().unwrap().next().is_none());
+        },
+    );
+}
+
+#[test]
+fn scroll_pipe_is_not_a_local_confirmation() {
+    isolated_with(
+        "remote::scroll::tests::scroll_pipe_is_not_a_local_confirmation",
+        true,
+        b"SCROLL\n",
+        |dir| {
+            let pin = "ab".repeat(32);
+            let grant = Options::parse(&host_args(&pin, "up", "42"), Role::Host).unwrap();
+            let mut out = Vec::new();
+            assert_eq!(
+                interactive_host(grant, &mut out, |_, _| panic!("管道输入不应授权窗口")),
+                EXIT_FAILED
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("没有收到本机交互确认") && !text.contains(&pin));
+            assert!(dir.read_dir().unwrap().next().is_none());
+        },
+    );
 }
