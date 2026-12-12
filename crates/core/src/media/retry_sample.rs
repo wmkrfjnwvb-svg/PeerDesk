@@ -11,7 +11,8 @@ pub(super) struct Sample {
 impl Sample {
     fn from_report(now: Time, queue_us: u32, rtt_us: u64, deadline: u64) -> Option<Self> {
         let queue_us = u64::from(queue_us).min(deadline);
-        (queue_us > 0 && rtt_us > 0).then(|| Self {
+        // 只保留足以让另一整轮补发都在排队的样本。短队列不外推到下次空反馈。
+        (rtt_us > 0 && queue_us >= rtt_us).then(|| Self {
             queue_us,
             expires: now.plus(rtt_us.saturating_add(queue_us)),
         })
@@ -56,6 +57,14 @@ impl MediaSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_queues_do_not_defer_the_next_round() {
+        let sample = |q| Sample::from_report(Time(10), q, 52_000, 250_000);
+        assert!(sample(51_999).is_none());
+        assert_eq!(sample(52_000).unwrap().queue(Time(11)), 52_000);
+        assert!(Sample::from_report(Time(10), 200_000, 52_000, 51_999).is_none());
+    }
+
     #[test]
     fn a_queue_estimate_cannot_outlive_one_bounded_exchange() {
         assert!(Sample::from_report(Time(10), 0, 52_000, 250_000).is_none());
