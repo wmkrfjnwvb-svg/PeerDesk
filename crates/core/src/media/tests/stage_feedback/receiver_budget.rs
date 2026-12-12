@@ -378,7 +378,7 @@ fn decoder_backlog_releases_before_it_starves_and_expires_after_silence() {
     assert_eq!(tx.fps(), 120);
 }
 
-#[cfg(feature = "receiver-work")]
+#[cfg(feature = "receiver-fresh")]
 #[test]
 fn recent_decodes_do_not_expire_just_because_the_queued_frames_are_old() {
     // 先在半秒内形成连续的 20 ms 解码，之后旧任务仍在逐帧完成。
@@ -406,7 +406,7 @@ fn recent_decodes_do_not_expire_just_because_the_queued_frames_are_old() {
     assert_eq!(tx.fps(), 120);
 }
 
-#[cfg(feature = "receiver-work")]
+#[cfg(feature = "receiver-fresh")]
 #[test]
 fn only_a_live_budget_can_distinguish_local_queue_from_late_feedback() {
     let (mut tx, mut latest, ids) = overloaded();

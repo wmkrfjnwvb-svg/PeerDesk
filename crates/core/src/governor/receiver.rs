@@ -122,7 +122,7 @@ impl Sample {
         // 首次建立预算必须拿到及时的样本。保持同一已经确认的瓶颈时，
         // 串行解码前的等待不代表回报本身陈旧。继续限制回传和服务时间，
         // 并保持驻留、总时间自洽、连续三份、断联和格式变化时的原有保护。
-        let origin = if cfg!(feature = "receiver-work") && continuing {
+        let origin = if cfg!(feature = "receiver-fresh") && continuing {
             submitted.plus(u64::from(queue))
         } else {
             submitted
