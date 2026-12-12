@@ -1,9 +1,3 @@
-#![allow(
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::unwrap_used,
-    clippy::unreachable
-)]
 use super::*;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -28,6 +22,7 @@ struct Display {
     sequence: u16,
     window: u32,
     refuse: bool,
+    disconnect: bool,
     writes: Vec<(u32, u32, u8, Vec<u8>)>,
     notifications: Vec<(u32, u32)>,
 }
@@ -48,6 +43,7 @@ impl Display {
     fn events(&mut self) {
         let mut packet = [0; 32];
         packet[0] = MAP_NOTIFY_EVENT;
+        packet[2..4].copy_from_slice(&self.sequence.to_ne_bytes());
         self.replies.extend(packet);
         for (owner, selection, target, property) in [
             (0, CLIP, URIS, 1),
@@ -137,6 +133,9 @@ impl Stream for Memory {
 
     fn write(&self, buf: &[u8], _: &mut Vec<RawFdContainer>) -> io::Result<usize> {
         let mut s = self.0.borrow_mut();
+        if s.disconnect && buf.first() == Some(&SEND_EVENT_REQUEST) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         s.pending.extend_from_slice(buf);
         while s.pending.len() >= 4 {
             let n = usize::from(u16::from_ne_bytes([s.pending[2], s.pending[3]])) * 4;
@@ -241,7 +240,13 @@ fn registration_errors_reach_the_caller_without_releasing_a_new_owner() {
         let result = publish_with(move |ready| {
             let conn = display();
             conn.stream().0.borrow_mut().refuse = true;
-            serve(&conn, screen, &AtomicU32::new(0), &|| unreachable!(), ready)
+            serve(
+                &conn,
+                screen,
+                &AtomicU32::new(0),
+                &|| panic!("未取得所有权前不应读取文件"),
+                ready,
+            )
         });
         assert_eq!(result, Err(reason.to_owned()));
     }
@@ -261,4 +266,45 @@ fn separators_in_names_cannot_inject_more_files() {
         uri(Path::new("/tmp/文 #%\nx")),
         "file:///tmp/%E6%96%87%20%23%25%0Ax"
     );
+}
+
+#[test]
+fn oversized_file_lists_fail_cleanly_without_suppressing_notifications() {
+    let conn = display();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let owner = AtomicU32::new(NONE);
+    // 即使原始路径都不长，URI 转义后的总大小也可能超过 X11 普通请求的上限。
+    let fetch = || {
+        Ok((0..1000)
+            .map(|i| PathBuf::from(format!("/{}{i}", " ".repeat(100))))
+            .collect())
+    };
+    serve(&conn, 0, &owner, &fetch, &tx).unwrap();
+    assert_eq!(rx.try_recv(), Ok(Ok(())));
+    let state = conn.stream().0.borrow();
+    assert_eq!(state.writes.len(), 2);
+    assert_eq!(
+        state.notifications,
+        [
+            (FORMATS, FORMATS),
+            (CUT, 77),
+            (URIS, NONE),
+            (FILES, NONE),
+            (999, NONE),
+            (URIS, NONE)
+        ]
+    );
+}
+
+#[test]
+fn broken_notification_releases_the_owner_and_a_missing_ready_is_an_error() {
+    let conn = display();
+    conn.stream().0.borrow_mut().disconnect = true;
+    let owner = AtomicU32::new(NONE);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let fetch = || panic!("格式查询不应读取内容");
+    assert!(serve(&conn, 0, &owner, &fetch, &tx).is_err());
+    assert_eq!(rx.try_recv(), Ok(Ok(())));
+    assert_eq!(owner.load(Ordering::Acquire), NONE);
+    assert!(publish_with(|_| Ok(())).is_err());
 }
