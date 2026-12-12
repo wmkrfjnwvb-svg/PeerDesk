@@ -50,7 +50,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
 @Composable
-internal fun DisplayButton(ui: UiState, change: (DisplayChoice) -> Boolean, viewOnly: (Boolean) -> Boolean) {
+internal fun DisplayButton(
+    ui: UiState, change: (DisplayChoice) -> Boolean, viewOnly: (Boolean) -> Boolean,
+    selectMonitor: (Long, Int) -> Boolean,
+) {
     if (!ui.verified) return
     var open by remember { mutableStateOf(false) }
     IconButton(onClick = { open = true }) {
@@ -59,7 +62,7 @@ internal fun DisplayButton(ui: UiState, change: (DisplayChoice) -> Boolean, view
     if (open) {
         // 单独的窗口接管触摸和返回键，避免滚动选项时误操作远端桌面。
         Dialog(onDismissRequest = { open = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            DisplayPanel(ui, change, viewOnly) { open = false }
+            DisplayPanel(ui, change, viewOnly, selectMonitor) { open = false }
         }
     }
 }
@@ -69,6 +72,7 @@ internal fun DisplayPanel(
     ui: UiState,
     change: (DisplayChoice) -> Boolean,
     viewOnly: (Boolean) -> Boolean,
+    selectMonitor: (Long, Int) -> Boolean,
     close: () -> Unit,
 ) {
     val support = ui.displaySupport ?: return
@@ -99,6 +103,7 @@ internal fun DisplayPanel(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 InputSetting(ui, viewOnly)
+                ui.monitors?.let { MonitorPicker(it, selectMonitor) }
                 if (support.available) Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (stream != null && stream.width > 0 && stream.height > 0) {
                         Text(
