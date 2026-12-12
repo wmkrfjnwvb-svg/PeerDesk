@@ -42,3 +42,26 @@
 单线程 rustc 隔离测试共 32 项通过。测试使用实际调节器、CPU、策略、时间、观看帧率模块及抽取的编码耗时定义、主机周期函数和对应测试。完成 rustfmt、git diff --check 与调节器改动的复杂度、重复和变异点扫描。未改 CPU 策略、首帧、旧断言或验收基线。
 
 集成时应复跑 `governor::cadence_tests`、`host::tests::high_refresh_periods_survive_millisecond_wake_rounding` 与 `host::tests::default_capture_period_stays_in_microseconds`，并逐场比较首帧、清晰度、时延和卡顿。本项未执行共享 Cargo、实机计时、编解码或网络回放，独立时钟结果不承诺设备可持续呈现相同帧率。
+
+## 真实软件 H.264 与 54 个网络世界
+
+保留源节拍、目标、种子和上限，用未开启首图实验的 `d5f8968` 和 `93784e7` 交叉回放。后一版同时带有仅在首图实验中生效的小图限速改动。比较覆盖 2 条微软开发样本和 1 条独立标识的合成 100 Mbps 链路。视频动作 3 秒、320×240、往返 6 ms、软件编码器，未模拟编解码计算耗时。以下计数为整段显示帧数。全部 54 场中 35 场每列相同，19 场有变化，均存在至少一项退步，合计 73 项。9 场自动模式逐列相同。没有更改基线。
+
+|链路|源 → 目标|原显示帧数|新显示帧数|发送量增减 B|
+|---|---|---:|---:|---:|
+|微软 00098|360 → 144|293|350|+14302|
+|微软 01214|360 → 144|352|422|+386191|
+|微软 01214|360 → 240|522|677|+715982|
+|合成 100 Mbps|360 → 240|520|685|+883856|
+|合成 100 Mbps|144 → 60|142|178|+201860|
+
+所有场景显示帧数不减。14 场发送量上升、14 场 P50 画质降低、14 场终点画质降低、10 场 P10 降低、延迟 P50 和 P95 各 8 场变慢、5 场最大等待增长。这组改动保留在独立分支。不能凭开编次数达标就认定整机回归通过。主机纳秒定时器另行验证。
+
+```sh
+python3 -I scripts/mmsys_worlds.py --out cadence --cases ms24-01214,ms24-00098 \
+  --pressure-mbps 100 --workload motion --rtt-ms 6 --sizes 320x240 --fps 360,144,60 \
+  --seconds 3 --target-fps auto,30,60,144,240,360 --quality auto --usage-mode everyday
+# 在两个版本上分别构建，使用同一份 world，分别保存到 old.csv 和 new.csv
+cargo run --locked --release -p peerdesk-e2e --example desktop_metrics -- cadence/*.world
+python3 -I scripts/compare_desktop_metrics.py old.csv new.csv --manifest cadence/manifest.csv
+```
