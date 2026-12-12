@@ -3,7 +3,7 @@
 //! | 系统 | 机制 | 重启条件 |
 //! |---|---|---|
 //! | macOS | `~/Library/LaunchAgents/org.peerdesk.client.plist`，`KeepAlive` 的 `SuccessfulExit=false` | 退出码非 0 或被信号杀 |
-//! | Linux | systemd 用户单元 `peerdesk.service`，`Restart=on-failure` | 同上（`on-failure` 包含信号和非 0） |
+//! | Linux | systemd 用户单元 `peerdesk.service`，`Restart=on-failure` | 异常退出（78 除外），60 秒内最多启动 4 次 |
 //! | Linux 没有 systemd 用户实例 | XDG 自启动项，运行 `peerdesk guard` | 同上，由 [`crate::guard`] 实现 |
 //! | Windows | 当前用户的 `Run` 注册表项，运行 `peerdesk guard`（不需要管理员） | 同上，由 [`crate::guard`] 实现 |
 //!
@@ -170,6 +170,9 @@ pub fn systemd_unit(exe: &Path) -> String {
          Description=PeerDesk（被控端常驻，托盘图标）\n\
          After=graphical-session.target\n\
          PartOf=graphical-session.target\n\
+         # 首次启动也计数。连续失败后停止自动重试，仍可双击程序手动启动。\n\
+         StartLimitIntervalSec=60\n\
+         StartLimitBurst=4\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -454,6 +457,11 @@ mod tests {
     #[test]
     fn systemd_unit_restarts_on_failure_and_not_after_a_clean_quit() {
         let unit = systemd_unit(Path::new("/opt/Peer Desk/100%/peerdesk"));
+        let (limits, service) = unit.split_once("[Service]\n").unwrap();
+        assert!(limits.contains("StartLimitIntervalSec=60\n"));
+        assert!(limits.contains("StartLimitBurst=4\n"));
+        assert!(service.contains("RestartSec=5\n"));
+        assert!(!service.contains("RestartForceExitStatus"));
         assert!(unit.contains("ExecStart=\"/opt/Peer Desk/100%%/peerdesk\"\n"));
         assert!(unit.contains("Restart=on-failure\n"));
         assert!(unit.contains("RestartPreventExitStatus=78\n"));

@@ -32,10 +32,11 @@ pub const TIMEOUT: Duration = Duration::from_secs(60);
 /// 上传是不是开着。
 #[must_use]
 pub fn enabled(data_dir: &Path) -> bool {
-    !data_dir.join(OFF_FILE).exists()
+    // 无法确认用户选择时先不传。
+    matches!(data_dir.join(OFF_FILE).try_exists(), Ok(false))
 }
 
-/// 打开或关闭上传，下一次会话结束起生效。
+/// 打开或关闭上传。关闭时也清掉尚未发送的崩溃标记。
 ///
 /// # Errors
 /// 写标记文件失败。
@@ -48,7 +49,9 @@ pub fn set_enabled(data_dir: &Path, on: bool) -> std::io::Result<()> {
         }
     } else {
         std::fs::create_dir_all(data_dir)?;
-        std::fs::write(&marker, b"")
+        std::fs::write(&marker, b"")?;
+        let _ = std::fs::remove_file(data_dir.join("logs").join(crate::crashreport::MARKER));
+        Ok(())
     }
 }
 
