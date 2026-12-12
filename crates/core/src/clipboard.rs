@@ -1,9 +1,11 @@
 //! 剪贴板同步的协议和逻辑（设计见 `docs/clipboard.md`）。
 //!
-//! 复制时直接把内容推给对方（不等对方粘贴时再要），有大小上限，超过只通知对方、由界面提示走文件传输。
+//! 文本和图片使用原始推送。新端复制文件时只发清单代号，系统索取文件后才传内容。
 //! 新的复制开始时，没发完的旧内容作废：只同步最新的一份。写进本机剪贴板的远端内容记下哈希，
 //! 下次读到相同内容不再推回去（防回声）。
 
+mod action;
+pub use action::FileAction;
 use std::collections::VecDeque;
 
 use crate::wire::{Reader, Writer};
@@ -181,6 +183,8 @@ pub fn unpack_files(data: &[u8]) -> Result<Vec<PackedFile>, Error> {
 /// 剪贴板流上的消息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipMsg {
+    /// 双方声明支持按需复制文件后才使用，正文由 FileAction 编解码。
+    Files(Vec<u8>),
     /// 开始一份新内容。`seq` 比之前的大，之前没发完的作废。
     Offer {
         /// 序号。
@@ -221,6 +225,9 @@ impl ClipMsg {
     pub fn frame(&self) -> Vec<u8> {
         let mut body = Writer::new();
         match self {
+            Self::Files(bytes) => {
+                body.u8(5).bytes(bytes);
+            }
             Self::Offer { seq, kind, size } => {
                 body.u8(1).u32(*seq).u8(kind.id()).u64(*size);
             }
@@ -246,6 +253,7 @@ impl ClipMsg {
     pub fn decode(buf: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(buf);
         Ok(match r.u8()? {
+            5 => Self::Files(r.take(r.remaining())?.to_vec()),
             1 => Self::Offer {
                 seq: r.u32()?,
                 kind: ClipKind::from_id(r.u8()?)?,
@@ -368,6 +376,12 @@ impl Sender {
         Offered::Sending
     }
 
+    /// 复制被替换或粘贴被取消，已开始的一帧由流写完，其余内容全部丢弃。
+    pub fn discard(&mut self) {
+        self.current = None;
+        self.queue.clear();
+    }
+
     /// 本机复制的内容太大，只通知对方（大小在读取时就知道了，不用读出内容）。
     pub fn announce_too_large(&mut self, kind: ClipKind, size: u64) {
         self.seq = self.seq.wrapping_add(1);
@@ -466,6 +480,7 @@ impl Receiver {
     /// 处理一条消息。对方违反协议（超过上限、内容和声明的不符）时返回错误。
     pub fn on_msg(&mut self, msg: ClipMsg) -> Result<Option<Received>, Error> {
         match msg {
+            ClipMsg::Files(_) => Err(Error::Inconsistent("文件控制消息需要单独处理")),
             ClipMsg::Offer { seq, kind, size } => {
                 if !self.fresh(seq) {
                     return Ok(None);
@@ -883,5 +898,15 @@ mod tests {
         // 超长的消息
         let mut d = Deframer::default();
         assert!(d.push(&u32::MAX.to_be_bytes()).is_err());
+    }
+
+    #[test]
+    fn superseded_inline_payload_cannot_complete_or_poison_deduplication() {
+        let mut tx = Sender::new(Limits::DEFAULT);
+        let clip = Clip::text("old");
+        assert_eq!(tx.offer(&clip), Offered::Sending);
+        tx.discard();
+        assert_eq!(tx.next_msg(), None);
+        assert_eq!(tx.offer(&clip), Offered::Sending);
     }
 }

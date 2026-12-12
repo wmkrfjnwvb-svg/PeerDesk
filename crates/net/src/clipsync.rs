@@ -205,7 +205,7 @@ pub async fn run(
                             );
                         }
                     }
-                    ClipMsg::Chunk { .. } | ClipMsg::TooLarge { .. } => {}
+                    ClipMsg::Chunk { .. } | ClipMsg::TooLarge { .. } | ClipMsg::Files(_) => {}
                 }
                 (msg.frame(), 0)
             });

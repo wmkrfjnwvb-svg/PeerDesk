@@ -276,6 +276,8 @@ impl Caps {
     /// 用第 15 位：第 16–23 位用完了，24–26 是被控端的系统，27–31 在这个分支和其他分支上都占了（见 `PROBE_ID`）；
     /// 第 4–15 位原本留给编码格式，一直没用过，协商同样是取交集，老版本没有这一位。
     pub const INPUT_STAMP: Caps = Caps(1 << 15);
+    /// 复制时注册文件格式，系统读取时才传输。旧端不声明这个位。
+    pub const CLIPBOARD_PULL: Caps = Caps(1 << 8);
     /// 双方认证完成后交换有界任务阶段快照。
     pub const STAGE_TIMING: Caps = Caps(1 << 9);
 
