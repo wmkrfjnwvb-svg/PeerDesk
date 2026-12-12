@@ -67,12 +67,14 @@ const NACK_AFTER_US: u64 = 10_000;
 
 /// 对端按下标从小到大请求全部缺片。若已到 n 片且最小缺片是 n，
 /// 就已收齐前缀，尚无任何后发片越过缺口。只在前缀确实增加的这轮延期。
+/// 只推迟实际晚于该前缀出队的片。同次突发内没有额外发送时间差，保留原有往返保护。
 /// 不改变确认、在途字节或原始请求计数。停止推进、缺口和整帧请求原样保留。
 #[cfg(feature = "progress-repair")]
 fn defer_advancing_tails(
     requests: &mut Vec<(u32, u16)>,
     advanced: &[u32],
     progress: &BTreeMap<u32, u16>,
+    recent: &VecDeque<Kept>,
 ) {
     for &id in advanced {
         let Some(&arrived) = progress.get(&id).filter(|&&n| n > 0) else {
@@ -83,8 +85,17 @@ fn defer_advancing_tails(
             .filter(|(frame, _)| *frame == id)
             .map(|(_, frag)| *frag)
             .min();
-        if missing == Some(arrived) {
-            requests.retain(|(frame, _)| *frame != id);
+        if missing != Some(arrived) {
+            continue;
+        }
+        let Some(frame) = recent.iter().find(|k| k.frame == id) else {
+            continue;
+        };
+        let sent = |i: u16| frame.sent.get(usize::from(i)).copied().flatten();
+        if let Some(confirmed) = sent(arrived - 1) {
+            requests.retain(|&(frame, frag)| {
+                frame != id || sent(frag).is_none_or(|at| at <= confirmed)
+            });
         }
     }
 }
@@ -2002,7 +2013,7 @@ impl MediaSender {
         let nacks = {
             let mut requests = nacks;
             if self.reports {
-                defer_advancing_tails(&mut requests, &alive, &self.progress);
+                defer_advancing_tails(&mut requests, &alive, &self.progress, &self.recent);
             }
             requests
         };
@@ -5811,9 +5822,9 @@ mod tests {
     fn advancing_one_frame_does_not_hide_a_hole_in_another() {
         let progress = BTreeMap::from([(1, 4), (2, 2), (3, 1)]);
         let mut requests = vec![(1, 4), (2, 2), (2, 0), (3, 1), (1, 5), (4, 5)];
-        defer_advancing_tails(&mut requests, &[1, 2, 4], &progress);
-        assert_eq!(requests, [(2, 2), (2, 0), (3, 1), (4, 5)]);
         let mut tx = sent_key();
+        defer_advancing_tails(&mut requests, &[1, 2, 4], &progress, &tx.recent);
+        assert_eq!(requests, [(2, 2), (2, 0), (3, 1), (4, 5)]);
         tx.set_reports(false);
         let old = encode_feedback_ids(
             &Feedback::default(),
@@ -5837,7 +5848,11 @@ mod tests {
             .unwrap();
         assert!(key.iter().filter(|o| o.flags & FLAG_PARITY == 0).count() > 4);
         for (seq, out) in key.iter().enumerate() {
-            tx.on_packet_sent(Time(0), u32::try_from(seq).unwrap(), out);
+            tx.on_packet_sent(
+                Time(u64::try_from(seq).unwrap() * 1_000),
+                u32::try_from(seq).unwrap(),
+                out,
+            );
         }
         tx
     }
