@@ -9,6 +9,8 @@
 
 mod early_reports;
 mod first_flight;
+#[cfg(feature = "sparse-probe")]
+mod sparse;
 pub use first_flight::FlightPolicy;
 use first_flight::{FirstFlight, Start};
 
@@ -364,8 +366,7 @@ pub struct ProbeStats {
     /// 见 [`Self::start_bytes`]。
     pub run_bytes: u64,
     /// 运行中探测发出的轮数（待发时就中止的不算），核实和周期各几轮。运行中探测是已经删掉的 classic-v1 的机制，
-    /// frame-v1 不发：`run_*`、`verify_rounds`、`periodic_rounds` 恒为 0，字段留着只是为了批量运行器的 CSV 列和
-    /// 端到端指纹的格式不变（下一步和 `RateState` 一起删，那一步指纹要重录）。
+    /// 默认 frame-v1 不发。稀疏画面实验只记一轮核实，沿用现有流量统计。
     pub run_sent: u32,
     /// 见 [`Self::run_sent`]。
     pub verify_rounds: u32,
@@ -556,7 +557,7 @@ const START_PROBE_WAIT_MAX_US: u64 = 2_000_000;
 /// 静止探测发出之后这么久（微秒）没有结果算超时（收不齐的组，接收端要等两份没有新包的反馈才结算，
 /// 静止时反馈 1 秒一份，所以最晚约 2 秒多）。
 const IDLE_PROBE_TIMEOUT_US: u64 = 3_000_000;
-/// 运行中探测的组号从这里起（和起步、静止探测的组号分开）。发送端已经不发运行中探测了（只有旧估计器用它），
+/// 运行中探测的组号从这里起（和起步、静止探测的组号分开）。发送端默认不再发运行中探测，
 /// 接收端还认这个号段：旧的被控端发来的探测组，结果照样带组号发回去。
 const RUN_PROBE_ID_BASE: u32 = 0x2000_0000;
 
@@ -658,6 +659,8 @@ pub struct MediaSender {
     pending_probe: Option<ProbeCluster>,
     /// 起步探测（探完之前不出画面）。
     start_probe: Option<StartProbe>,
+    #[cfg(feature = "sparse-probe")]
+    sparse: sparse::Sparse,
     /// 发出的包，等到达报告对账（见 [`crate::cc::report`]）。
     history: SendHistory,
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
@@ -742,6 +745,8 @@ impl MediaSender {
             probes: 0,
             pending_probe: None,
             start_probe: None,
+            #[cfg(feature = "sparse-probe")]
+            sparse: sparse::Sparse::Watching(0),
             history: SendHistory::new(),
             alr: Alr::new(cfg.start_bps),
             net_limited: None,
@@ -854,6 +859,13 @@ impl MediaSender {
                 .map(|(frame, _)| frame),
         };
         self.history.on_sent(packet);
+        #[cfg(feature = "sparse-probe")]
+        if packet.kind == PacketKind::Probe(crate::cc::probe::SPARSE_ID) {
+            // 使用同一发送历史对账。不能先让普通探测结算，再校验短组。
+            self.stats.probes.run_sent = 1;
+            self.stats.probes.verify_rounds = 1;
+            return;
+        }
         self.rate.on_sent(now, &packet);
         // packet.frame 已排除 parity/RTX。总数来自既有原始分片列表；只有这一次真实发包后才通知。
         if let Some((frame, total)) = packet.frame.and_then(|frame| {
@@ -861,6 +873,8 @@ impl MediaSender {
             let total = std::num::NonZeroU32::new(u32::try_from(count).ok()?)?;
             Some((frame, total))
         }) {
+            #[cfg(feature = "sparse-probe")]
+            self.sparse_sent(total.get());
             self.rate.on_frame_packet_count(frame, total);
         }
     }
@@ -876,9 +890,15 @@ impl MediaSender {
         self.rate.on_tick(now);
         self.drain_notes(now);
         self.take_probe_results(now);
+        #[cfg(feature = "sparse-probe")]
+        self.sparse_tick(now);
         if self.start_probe.is_some_and(|p| p.started.is_none())
             && now.since(started) >= START_PROBE_WAIT_MAX_US
         {
+            #[cfg(feature = "sparse-probe")]
+            if matches!(self.sparse, sparse::Sparse::Watching(10..)) {
+                self.sparse = sparse::Sparse::Waiting(now.plus(sparse::WINDOW_US));
+            }
             // 兜底：这么久没有一帧证明链路是起步码率的 2 倍，不探了（“起步”有了时间上限）
             self.start_probe = None;
             self.event(format!(
@@ -949,7 +969,7 @@ impl MediaSender {
     }
 
     /// 对端的反馈里探测结果带组号（握手时双方都支持 [`crate::proto::Caps::PROBE_ID`]）：反馈按带组号的格式解，
-    /// 并打开运行中探测。对端是老版本时不打开，反馈格式和探测行为都照旧。带到达报告的反馈格式不带组号。
+    /// 并允许稀疏画面实验核实容量。带到达报告的反馈格式不带组号，靠发送历史对账。
     pub const fn set_probe_ids(&mut self, on: bool) {
         self.probe_ids = on;
     }
@@ -1904,6 +1924,10 @@ impl MediaSender {
             let (f, e, n) = decode_feedback(buf)?;
             (f, e, n, None)
         };
+        #[cfg(feature = "sparse-probe")]
+        if feedback.loss_permille != 0 || feedback.queue_delay_us != 0 || !nacks.is_empty() {
+            self.sparse_cancel();
+        }
         if let Some(report) = report {
             let results = self.history.resolve(&report);
             if let Start::Sending(flight) = &mut self.startup {
@@ -1915,6 +1939,8 @@ impl MediaSender {
                 }
             }
             self.rate.on_report(now, &results, self.rtt_us);
+            #[cfg(feature = "sparse-probe")]
+            self.sparse_report(now, &results);
             self.drain_notes(now);
             self.take_probe_results(now);
         }

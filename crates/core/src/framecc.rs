@@ -456,6 +456,37 @@ impl FrameCc {
         (span.arrived >= MIN_ARRIVED_TO_RAISE).then(|| rate.min(sent_rate).saturating_mul(8))
     }
 
+    /// 稀疏组比常规探测短得多。逐包确认发送、到达都有间隔；
+    /// 还要用包含回报等待的本机整段服务给下界封顶。
+    #[cfg(feature = "sparse-probe")]
+    pub(crate) fn sparse_bound(now: Time, packets: &[PacketResult]) -> Option<u64> {
+        use crate::cc::probe::{PROBE_PACKET_BYTES, SPARSE_ID};
+        if packets.len() != MIN_ARRIVED_TO_RAISE as usize {
+            return None;
+        }
+        let mut span = Span::default();
+        for p in packets {
+            let send = p.sent.send_time;
+            let recv = p.recv_time?;
+            if p.sent.kind != PacketKind::Probe(SPARSE_ID)
+                || p.sent.size != PROBE_PACKET_BYTES
+                || span.last_send.is_some_and(|t| send <= t)
+                || span.last_recv.is_some_and(|t| recv <= t)
+            {
+                return None;
+            }
+            span.sent_at(send, 0, p.sent.size);
+            span.record(send, Some(recv), u64::from(p.sent.size));
+        }
+        if span.last_send?.since(span.first_send?) < MIN_SPAN_US
+            || span.last_recv?.since(span.first_recv?) < MIN_SPAN_US
+        {
+            return None;
+        }
+        let service = span.closed_service(ServiceSource::Probe(SPARSE_ID), now)?;
+        Some(Self::bound(&span)?.min(u64::try_from(service.delivered_bps()).ok()?))
+    }
+
     fn service_key(service: &ClosedService) -> (u128, Time, ServiceIdentityOrder) {
         let (kind, id) = match service.source {
             ServiceSource::Frame(id) => (0, id),
@@ -1527,5 +1558,47 @@ mod view_picture_tests {
         assert_eq!(cc.capacity_bps(), 4_000_000);
         cc.on_sample(Sample::AtLeast(2_000_000));
         assert!(cc.capacity_bps() > 4_000_000);
+    }
+}
+
+#[cfg(all(test, feature = "sparse-probe"))]
+#[test]
+fn sparse_bound_requires_original_paced_and_fresh_receipts() {
+    use crate::cc::probe::{PROBE_PACKET_BYTES, SPARSE_ID};
+    fn measure(send: [u64; 3], recv: [Option<u64>; 3], now: u64) -> Option<u64> {
+        let packets: Vec<_> = send
+            .into_iter()
+            .zip(recv)
+            .enumerate()
+            .map(|(seq, (sent, received))| PacketResult {
+                sent: SentPacket {
+                    seq: u32::try_from(seq).unwrap_or_default(),
+                    send_time: Time(sent),
+                    size: PROBE_PACKET_BYTES,
+                    kind: PacketKind::Probe(SPARSE_ID),
+                    frame: None,
+                },
+                recv_time: received.map(Time),
+            })
+            .collect();
+        FrameCc::sparse_bound(Time(now), &packets)
+    }
+    let sent = [0, 8_000, 16_000];
+    let read = [Some(45_000), Some(53_000), Some(61_000)];
+    assert_eq!(measure(sent, read, 22_000), Some(1_200_000));
+    assert_eq!(measure(sent, read, 48_000), Some(600_000));
+    assert_eq!(
+        measure(sent, [Some(1_000), Some(17_000), Some(33_000)], 40_000),
+        Some(600_000)
+    );
+    assert_eq!(measure([0, 0, 16_000], read, 22_000), None);
+    for bad in [
+        [Some(8_000); 3],
+        [Some(0), None, Some(16_000)],
+        [Some(0), Some(8_000), Some(8_000)],
+        [Some(0), Some(12_000), Some(8_000)],
+        [Some(0), Some(1_000), Some(2_000)],
+    ] {
+        assert_eq!(measure(sent, bad, 22_000), None);
     }
 }

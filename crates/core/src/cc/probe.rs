@@ -15,3 +15,7 @@ pub struct ProbeCluster {
     /// 包数。
     pub packets: u32,
 }
+
+/// 仅到达报告协商后使用的单次稀疏画面探测，沿用旧运行中探测号段。
+#[cfg(feature = "sparse-probe")]
+pub(crate) const SPARSE_ID: u32 = 0x2000_0001;

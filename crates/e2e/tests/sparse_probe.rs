@@ -1,7 +1,10 @@
 //! 无窗口提示、无尺寸上限。每 100 ms 多一个字，静止恢复和静止探测都等不到。
 use peerdesk_core::{
+    cc::report::PacketKind,
+    estimator::ProbeVerdict,
     media::{DecodeWorker, MediaReceiver, MediaSender, Outgoing, SenderConfig},
     pacer::Pacer,
+    proto::HEADER_LEN,
     screen::{SyntheticDesktop, Workload},
     transport::Fec,
     Time,
@@ -15,15 +18,42 @@ const FULL: (u16, u16) = (1440, 810);
 
 #[test]
 fn paced_typing_can_prove_headroom_after_the_start_gate_times_out() -> Result<()> {
-    typing(false)
+    typing(Link::Paced)
 }
 
 #[test]
 fn reading_a_whole_train_at_once_never_proves_headroom() -> Result<()> {
-    typing(true)
+    typing(Link::Batch)
 }
 
-fn typing(batch: bool) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    Paced,
+    Batch,
+    Drop,
+    LateReport,
+    Narrow,
+    NoId,
+    AlreadyQueued,
+}
+
+#[test]
+fn no_optimistic_raise_on_missing_report_packet_or_a_bandwidth_drop() -> Result<()> {
+    for link in [
+        Link::Drop,
+        Link::LateReport,
+        Link::Narrow,
+        Link::NoId,
+        Link::AlreadyQueued,
+    ] {
+        typing(link)?;
+    }
+    Ok(())
+}
+
+fn typing(link: Link) -> Result<()> {
+    let batch = link == Link::Batch;
+    let expected = cfg!(feature = "sparse-probe") && link == Link::Paced;
     let cfg = SenderConfig::default();
     let encoder = H264Encoder::with_max_bps(cfg.fps, cfg.max_bps)
         .with_policy(&cfg.policy)
@@ -35,8 +65,8 @@ fn typing(batch: bool) -> Result<()> {
     rx.set_fec(Fec::Rs);
     tx.set_reports(true);
     rx.set_reports(true);
-    tx.set_probe_ids(true);
-    rx.set_probe_ids(true);
+    tx.set_probe_ids(link != Link::NoId);
+    rx.set_probe_ids(link != Link::NoId);
     tx.set_idle_probe(true);
     tx.set_start_probe(true);
     let mut desktop = SyntheticDesktop::new(FULL.0, FULL.1, 1);
@@ -48,7 +78,9 @@ fn typing(batch: bool) -> Result<()> {
     let mut size = None;
     let mut decoded = 0;
     let mut full_key = false;
-    // 发送和接收分别用自己的时刻。单程 2 ms，无抖动、无丢包。
+    let mut train = Vec::new();
+    let mut wire = Time::ZERO;
+    // 真实节奏器逐包出队。单程 2 ms，另模拟起步后链路骤降至 600 kbps、短组中间丢一包。
     for ms in 0..3600 {
         let now = Time::from_millis(ms);
         while control.front().is_some_and(|(at, _)| *at <= now) {
@@ -69,7 +101,20 @@ fn typing(batch: bool) -> Result<()> {
         for packet in pacer.pop_ready(now, tx.pacing_bps(true)) {
             seq += 1;
             tx.on_packet_sent(now, seq, &packet);
-            video.push_back((now.plus(2_000), now, seq, packet));
+            if matches!(packet.kind, PacketKind::Probe(_)) {
+                train.push(now);
+                if link == Link::Drop && train.len() == 2 {
+                    continue;
+                }
+            }
+            wire = wire.max(now);
+            if (link == Link::Narrow && !train.is_empty())
+                || (link == Link::AlreadyQueued && ms >= 2000)
+            {
+                let bytes = u64::try_from(packet.body.len() + HEADER_LEN)?;
+                wire = wire.plus((bytes * 8_000_000).div_ceil(600_000));
+            }
+            video.push_back((wire.plus(2_000), now, seq, packet));
         }
         if !batch || ms % 25 == 24 {
             while video.front().is_some_and(|(at, ..)| *at <= now) {
@@ -82,7 +127,12 @@ fn typing(batch: bool) -> Result<()> {
                     decoded += 1;
                     assert_eq!(job.frame_id, decoded);
                     size = Some(pic.size());
-                    if ms < 2000 || batch {
+                    if !full_key && pic.size() == FULL {
+                        assert!(job.header.key);
+                        assert!((2100..2200).contains(&ms));
+                        assert_eq!(tx.rate_bps(), 840_000);
+                    }
+                    if ms < 2000 || !expected {
                         assert_eq!(size, Some(HALF), "第 {ms} ms");
                     }
                     full_key |= job.header.key && pic.size() == FULL;
@@ -90,10 +140,15 @@ fn typing(batch: bool) -> Result<()> {
             }
         }
         if dirty && ms % 20 == 5 {
-            control.push_back((now.plus(2_000), rx.feedback_datagram(now)));
+            let delay = if link == Link::LateReport && (2025..2100).contains(&ms) {
+                120_000
+            } else {
+                2_000
+            };
+            control.push_back((now.plus(delay), rx.feedback_datagram(now)));
             dirty = false;
         }
-        if ms < 2000 || batch {
+        if ms < 2000 || !expected {
             assert_eq!(tx.rate_bps(), 700_000, "第 {ms} ms");
         }
     }
@@ -105,7 +160,7 @@ fn typing(batch: bool) -> Result<()> {
         .filter(|m| !m.probe && m.sent == 1 && m.at < Time::from_millis(2000))
         .count();
     assert!(singles >= 18, "前两秒只有 {singles} 幅单包画面");
-    let expected = cfg!(feature = "sparse-probe") && !batch;
+
     let bytes = tx.stats().probes.bytes();
     assert_eq!(
         full_key,
@@ -116,7 +171,27 @@ fn typing(batch: bool) -> Result<()> {
     );
     assert_eq!(size, Some(if expected { FULL } else { HALF }));
     assert!(bytes <= 3600, "探测流量 {bytes} B");
-    if !cfg!(feature = "sparse-probe") {
+    if cfg!(feature = "sparse-probe") && !matches!(link, Link::NoId | Link::AlreadyQueued) {
+        assert_eq!(train.len(), 3, "{link:?}, {:?}", tx.take_events());
+        assert!(train
+            .windows(2)
+            .all(|w| matches!(w, [a,b] if b.since(*a) == 8_000)));
+        let probes = tx.stats().probes;
+        assert_eq!((probes.run_sent, probes.run_bytes), (1, 3600));
+        let verdict = match link {
+            Link::Paced => ProbeVerdict::Confirmed,
+            Link::Batch => ProbeVerdict::Denied,
+            Link::Drop | Link::Narrow => ProbeVerdict::Aborted,
+            Link::LateReport => ProbeVerdict::TimedOut,
+            Link::NoId | Link::AlreadyQueued => return Err("不应探测".into()),
+        };
+        assert_eq!(probes.run_verdicts.iter().sum::<u32>(), 1);
+        assert_eq!(
+            probes.run_verdicts.get(verdict.index()),
+            Some(&1),
+            "{link:?}"
+        );
+    } else {
         assert_eq!(bytes, 0);
     }
     Ok(())

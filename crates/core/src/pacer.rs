@@ -116,6 +116,10 @@ impl Pacer {
 
     /// 排一组探测（按组的速率发填充包）。
     pub fn push_probe(&mut self, cluster: ProbeCluster) {
+        #[cfg(feature = "sparse-probe")]
+        if cluster.id == crate::cc::probe::SPARSE_ID && !self.queue.is_empty() {
+            return;
+        }
         self.probes.push_back((cluster, 0, None));
     }
 
@@ -125,6 +129,12 @@ impl Pacer {
             let gap =
                 u64::from(PROBE_PACKET_BYTES).saturating_mul(8_000_000) / cluster.target_bps.max(1);
             let mut due = next.unwrap_or(now);
+            // 唤醒迟到一整包时，放弃短组，不能一次补发多个包冒充独立发送。
+            #[cfg(feature = "sparse-probe")]
+            if cluster.id == crate::cc::probe::SPARSE_ID && now.since(due) >= gap.max(1) {
+                self.probes.pop_front();
+                continue;
+            }
             while *sent < cluster.packets && due <= now {
                 // 开头 4 字节是组号（接收端按组测包串速率，见 Caps::PROBE_TRAIN），接着 4 字节是组里第几个、
                 // 4 字节是一共几个（接收端收到最后一个就结算，不用等之后没有新包；老版本只读组号），其余填 0
@@ -148,6 +158,10 @@ impl Pacer {
                     fragment: None,
                 });
                 *sent += 1;
+                #[cfg(feature = "sparse-probe")]
+                if cluster.id == crate::cc::probe::SPARSE_ID {
+                    due = now;
+                }
                 due = due.plus(gap.max(1));
             }
             if *sent < cluster.packets {
@@ -162,12 +176,25 @@ impl Pacer {
     /// 一帧的分片排到队尾。
     pub fn push(&mut self, out: Vec<Outgoing>) {
         self.queue.extend(out);
+        #[cfg(feature = "sparse-probe")]
+        self.drop_sparse_if_busy();
     }
 
     /// 重传的分片插到队首（按原顺序）。
     pub fn push_front(&mut self, out: Vec<Outgoing>) {
         for o in out.into_iter().rev() {
             self.queue.push_front(o);
+        }
+        #[cfg(feature = "sparse-probe")]
+        self.drop_sparse_if_busy();
+    }
+
+    // 已有画面或重传时，放弃短组余包；在 next_due 计算下次唤醒之前就让路。
+    #[cfg(feature = "sparse-probe")]
+    fn drop_sparse_if_busy(&mut self) {
+        if !self.queue.is_empty() && !self.probes.is_empty() {
+            self.probes
+                .retain(|(c, _, _)| c.id != crate::cc::probe::SPARSE_ID);
         }
     }
 
@@ -385,4 +412,46 @@ mod tests {
         );
         assert!(p.next_due(Time(10_000), 1_000_000).is_none());
     }
+}
+
+#[cfg(all(test, feature = "sparse-probe"))]
+#[test]
+fn sparse_probe_never_holds_a_queued_frame_or_retransmission() {
+    for kind in [PacketKind::Media, PacketKind::Retransmit] {
+        let mut pacer = Pacer::new(Time::ZERO);
+        pacer.push_probe(ProbeCluster {
+            id: crate::cc::probe::SPARSE_ID,
+            target_bps: 1_200_000,
+            packets: 3,
+        });
+        assert_eq!(pacer.pop_ready(Time::ZERO, 1_000_000).len(), 1);
+        let video = Outgoing {
+            flags: 0,
+            body: vec![1],
+            kind,
+            fragment: Some((2, 0)),
+        };
+        if kind == PacketKind::Retransmit {
+            pacer.push_front(vec![video.clone()]);
+        } else {
+            pacer.push(vec![video.clone()]);
+        }
+        assert_eq!(pacer.next_due(Time(1_000), 1_000_000), Some(Time(1_000)));
+        assert_eq!(pacer.pop_ready(Time(1_000), 1_000_000), [video]);
+        assert!(pacer.is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "sparse-probe"))]
+#[test]
+fn overdue_sparse_probe_does_not_burst() {
+    let mut pacer = Pacer::new(Time::ZERO);
+    pacer.push_probe(ProbeCluster {
+        id: crate::cc::probe::SPARSE_ID,
+        target_bps: 1_200_000,
+        packets: 3,
+    });
+    assert_eq!(pacer.pop_ready(Time::ZERO, 1_000_000).len(), 1);
+    assert!(pacer.pop_ready(Time(16_000), 1_000_000).is_empty());
+    assert!(pacer.is_empty());
 }
