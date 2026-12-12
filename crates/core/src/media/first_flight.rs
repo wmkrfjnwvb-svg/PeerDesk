@@ -173,6 +173,7 @@ impl FirstFlight {
                 .push((result.sent.send_time, arrived, result.sent.size));
         }
         let Some((sent, received, bps)) = self.window() else {
+            self.guard_initial_burst();
             return;
         };
         // 单程时钟不对齐，只比较跨度。确认瓶颈后，只有下一轮实际发送的包可证明恢复。
@@ -231,25 +232,47 @@ impl FirstFlight {
         self.pace = self.pace.max(target).min(self.ceiling);
     }
 
+    // 同一拍发送的若干包不具备发送跨度，不能据此升速。但如果接收跨度
+    // 已明显超过节奏器突发量，且交付速率连目标一半都不到，先保护首图。
+    fn guard_initial_burst(&mut self) {
+        if self.policy != FlightPolicy::Windowed
+            || self.since != Time::ZERO
+            || self.samples.len() < 3
+        {
+            return;
+        }
+        let Some((received, bps)) = self.span(|s| s.1) else {
+            return;
+        };
+        let sent = self.span(|s| s.0).map_or(0, |(span, _)| span);
+        if received > sent.saturating_add(crate::pacer::BURST_US)
+            && bps.saturating_mul(2) < self.pace
+        {
+            self.pace = (bps.saturating_mul(95) / 100).max(1);
+            self.saw_stretch = true;
+            self.constrained = true;
+        }
+    }
+
+    // 不把同拍发送或到达的起点字节算进后续跨度。
+    fn span(&self, time: fn(&(Time, Time, u32)) -> Time) -> Option<(u64, u64)> {
+        let first = self.samples.iter().map(time).min()?;
+        let us = self.samples.iter().map(time).max()?.since(first);
+        let bytes = self
+            .samples
+            .iter()
+            .filter(|s| time(s) > first)
+            .map(|s| u64::from(s.2))
+            .sum::<u64>();
+        Some((us, bytes.saturating_mul(8_000_000).checked_div(us)?))
+    }
+
     fn window(&self) -> Option<(u64, u64, u64)> {
         if self.samples.len() < 6 {
             return None;
         }
-        // 起点一批的字节没有占用该时钟的后续跨度。发包可能同刻，但收包逐个串行，
-        // 收发必须各自扣除起点字节。
-        let span = |time: fn(&(Time, Time, u32)) -> Time| {
-            let first = self.samples.iter().map(time).min()?;
-            let us = self.samples.iter().map(time).max()?.since(first);
-            let bytes = self
-                .samples
-                .iter()
-                .filter(|s| time(s) > first)
-                .map(|s| u64::from(s.2))
-                .sum::<u64>();
-            Some((us, bytes.saturating_mul(8_000_000).checked_div(us)?))
-        };
-        let (sent, send_bps) = span(|s| s.0)?;
-        let (received, recv_bps) = span(|s| s.1)?;
+        let (sent, send_bps) = self.span(|s| s.0)?;
+        let (received, recv_bps) = self.span(|s| s.1)?;
         (sent >= 30_000 && received >= 4_000).then_some((sent, received, send_bps.min(recv_bps)))
     }
 }
@@ -272,6 +295,41 @@ mod tests {
                 recv_time: Some(Time(2_000_000 + u64::from(n) * spacing)),
             })
             .collect()
+    }
+
+    #[test]
+    fn the_first_burst_can_slow_down_before_a_full_rate_sample() {
+        // 186 kbps 每个 MTU 约需 52 ms，原窗口等到 6 包且发送跨度够长时，首图已被挤掉大半。
+        let mut flight = FirstFlight::new(188_000, 700_000, 30_000_000, FlightPolicy::Windowed)
+            .initial_window(50_000, 1_000_000);
+        let mut sample = report(52_000);
+        sample.truncate(3);
+        for p in &mut sample {
+            p.sent.send_time = Time::ZERO;
+        }
+        flight.report(Time(165_000), &sample);
+        assert!((170_000..=186_000).contains(&flight.pace));
+    }
+
+    #[test]
+    fn a_short_burst_cannot_raise_the_rate_or_confuse_a_gap_with_a_queue() {
+        let mut flight = FirstFlight::new(188_000, 700_000, 30_000_000, FlightPolicy::Windowed)
+            .initial_window(50_000, 1_000_000);
+        let initial = flight.pace;
+        // 缺少中间到达样本，收发跨度相同，不能把稀疏交付当成瓶颈。
+        let mut sample = report(50_000);
+        sample.truncate(3);
+        for p in &mut sample {
+            p.sent.send_time = Time(u64::from(p.sent.seq) * 50_000);
+        }
+        flight.report(Time(200_000), &sample);
+        assert_eq!(flight.pace, initial);
+        let mut fast = FirstFlight::new(188_000, 700_000, 30_000_000, FlightPolicy::Windowed);
+        let initial = fast.pace;
+        sample = report(1_000);
+        sample.truncate(3);
+        fast.report(Time(160_000), &sample);
+        assert_eq!(fast.pace, initial);
     }
 
     #[test]
