@@ -111,7 +111,6 @@ impl FileTransfer {
         if link.peer_fingerprint() != peer.peer_fingerprint() {
             return Err("文件连接和画面来自不同的设备".into());
         }
-        let mut offset = 0;
         for group in direction.groups() {
             if self.cancelled() {
                 return Err("已取消".into());
@@ -141,10 +140,7 @@ impl FileTransfer {
             {
                 return Err(bad.note.clone().unwrap_or_else(|| "文件传输未完成".into()));
             }
-            offset += self.bytes().0;
         }
-        self.0.progress.done.store(offset, Ordering::Relaxed);
-        self.0.progress.total.store(offset, Ordering::Relaxed);
         Ok(())
     }
 }

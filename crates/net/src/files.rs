@@ -278,7 +278,11 @@ fn advance(progress: &Progress, msg: &FileMsg) {
     match msg {
         FileMsg::Offer { files } => {
             let total = files.iter().map(|f| f.size).fold(0u64, u64::saturating_add);
-            progress.total.store(total, Relaxed);
+            // 分目录顺序传输时，同一个进度对象已经累计了前面各组的完成字节。
+            let previous = progress.done.load(Relaxed);
+            progress
+                .total
+                .store(previous.saturating_add(total), Relaxed);
         }
         FileMsg::Start { offset, .. } => {
             progress.done.fetch_add(*offset, Relaxed);

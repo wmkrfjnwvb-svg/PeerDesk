@@ -234,6 +234,34 @@ async fn only_pasting_transfers_files_in_both_directions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn progress_counts_each_source_folder_once() {
+    let (h, c) = (Arc::new(Board::default()), Arc::new(Board::default()));
+    with_session(h.clone(), c.clone(), async {
+        let root = std::env::temp_dir().join(format!("pd-group-test-{}", std::process::id()));
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let a = root.join("first.bin");
+        let b = other.join("second.bin");
+        std::fs::write(&a, b"abc").unwrap();
+        let limit = 20 * 1024 * 1024;
+        std::fs::write(&b, vec![9; limit]).unwrap();
+        for (src, dst) in [(&h, &c), (&c, &h)] {
+            src.copy(vec![a.clone(), b.clone()]);
+            let files = fetch(dst.offer().await).await.unwrap();
+            assert_eq!(files.len(), 2);
+            std::fs::remove_dir_all(files[0].parent().unwrap()).unwrap();
+            let total = u64::try_from(limit).unwrap() + 3;
+            assert_eq!(
+                c.tasks.lock().unwrap().last().unwrap().bytes(),
+                (total, total)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn cancelled_and_failed_pastes_never_report_success_and_do_not_break_the_next_copy() {
     let (h, c) = (Arc::new(Board::default()), Arc::new(Board::default()));
     with_session(h.clone(), c.clone(), async {
