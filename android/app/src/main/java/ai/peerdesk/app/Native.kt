@@ -13,6 +13,8 @@ object Native {
         surface: Surface, slopPx: Float, notchPx: Float,
     ): Long
 
+    /** 核心是否接收这次请求。 */
+    external fun display(handle: Long, kind: Int, value: Int): Boolean
     external fun nextEvent(h: Long, timeoutMs: Int): String?
     external fun touch(h: Long, id: Int, phase: Int, x: Float, y: Float, tMs: Long): String?
     /** 一个 ACTION_MOVE 里所有手指的新位置，一起交（逐根交会让捏合抖）。返回同 touch。 */
