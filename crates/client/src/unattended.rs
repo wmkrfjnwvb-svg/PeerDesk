@@ -193,45 +193,108 @@ pub trait Running {
 /// 两次拉起代理之间至少隔这么久（代理一启动就崩时不要每 200 ms 拉一次）。
 const RESPAWN_GAP: u32 = 10;
 
+/// 只在同一会话的两次启动之间限速。运行中的时间也计入间隔。
+#[derive(Default)]
+struct Retry {
+    session: Option<u32>,
+    remaining: u32,
+}
+
+impl Retry {
+    fn tick(&mut self, active: Option<u32>) {
+        if self.session != active {
+            self.session = active;
+            self.remaining = 0;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+}
+
+/// 非正常退出可能留下上线状态。代理已写出的具体失败原因要保留。
+fn mark_offline(base: &Path, reason: &str) {
+    if read_status(base).is_some_and(|s| s.running) {
+        if let Err(e) = write_status(base, &Status::failed(reason)) {
+            log::warn!("无人值守：更新离线状态失败：{e}");
+        }
+    }
+}
+
+fn start_agent<S: System>(sys: &mut S, base: &Path, session: u32) -> Option<(u32, S::Child)> {
+    match sys.spawn(session) {
+        Ok(c) => {
+            log::info!("无人值守：在会话 {session} 里启动了代理");
+            Some((session, c))
+        }
+        Err(e) => {
+            log::warn!("无人值守：在会话 {session} 里启动代理失败：{e}");
+            let _ = write_status(base, &Status::failed(&format!("启动代理失败：{e}")));
+            None
+        }
+    }
+}
+
+/// 只有同一活动会话中仍在运行的代理可以请求。跨会话、重启时先清除旧文件。
+/// 若文件被占用等导致清除失败，直到重新观察到空队列之前一律丢弃。
+#[derive(Default)]
+struct Requests {
+    discard: bool,
+}
+
+impl Requests {
+    fn poll(&mut self, path: &Path, action: Action, has_child: bool) -> bool {
+        match std::fs::remove_file(path) {
+            Ok(()) => !std::mem::take(&mut self.discard) && action == Action::Wait && has_child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.discard = false;
+                false
+            }
+            Err(_) => {
+                self.discard = true;
+                false
+            }
+        }
+    }
+}
+
 /// 服务的监管循环：直到 `stop` 置位。结束时把代理也结束掉。
 pub fn supervise<S: System>(sys: &mut S, base: &Path, stop: &AtomicBool) {
     let mut child: Option<(u32, S::Child)> = None;
-    let mut cooldown = 0u32;
+    let mut retry = Retry::default();
+    let request = agent_dir(base).join(SAS_FILE);
+    let mut requests = Requests::default();
+    mark_offline(base, "服务正在启动");
     while !stop.load(Ordering::Relaxed) {
-        let state = child.as_ref().map(|(s, c)| (*s, c.running()));
-        match decide(sys.active_session(), state) {
-            Action::Spawn(_) if cooldown > 0 => cooldown -= 1,
-            Action::Spawn(session) => {
-                cooldown = RESPAWN_GAP;
-                child = match sys.spawn(session) {
-                    Ok(c) => {
-                        log::info!("无人值守：在会话 {session} 里启动了代理");
-                        Some((session, c))
-                    }
-                    Err(e) => {
-                        log::warn!("无人值守：在会话 {session} 里启动代理失败：{e}");
-                        let _ = write_status(base, &Status::failed(&format!("启动代理失败：{e}")));
-                        None
-                    }
-                };
-            }
-            Action::Kill => {
-                cooldown = 0;
-                child.take().into_iter().for_each(|(session, c)| {
-                    log::info!("无人值守：会话 {session} 已不是活动会话，结束代理");
-                    c.kill();
-                });
-            }
-            Action::Wait => {}
+        let active = sys.active_session();
+        retry.tick(active);
+        if child.as_ref().is_some_and(|(_, c)| !c.running()) {
+            child = None;
+            mark_offline(base, "代理已退出，等待重启");
         }
-        if std::fs::remove_file(agent_dir(base).join(SAS_FILE)).is_ok() {
+        let action = decide(active, child.as_ref().map(|(s, _)| (*s, true)));
+        if requests.poll(&request, action, child.is_some()) {
             log::info!("无人值守：代发 Ctrl+Alt+Del");
             sys.send_sas();
+        }
+        match action {
+            Action::Spawn(session) if retry.remaining == 0 => {
+                retry.remaining = RESPAWN_GAP;
+                child = start_agent(sys, base, session);
+            }
+            Action::Kill => {
+                // Windows 终止进程是异步的。确认退出后才允许新代理启动。
+                if let Some((session, c)) = &child {
+                    log::info!("无人值守：会话 {session} 已不是活动会话，结束代理");
+                    c.kill();
+                    mark_offline(base, "活动会话已改变");
+                }
+            }
+            Action::Spawn(_) | Action::Wait => {}
         }
         std::thread::sleep(TICK);
     }
     if let Some((_, c)) = child {
         c.kill();
+        mark_offline(base, "服务已停止");
     }
 }
 
