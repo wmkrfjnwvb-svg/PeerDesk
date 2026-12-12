@@ -63,6 +63,7 @@ fn host(rt: &tokio::runtime::Runtime, pw: &str) -> (SocketAddr, [u8; 32], Record
             .with(Caps::VIEW_SIZE)
             .with(Caps::TRANSPORT_CC),
         (640, 360),
+        false,
     )
 }
 
@@ -71,6 +72,7 @@ fn host_with_caps(
     pw: &str,
     caps: Caps,
     size: (u16, u16),
+    view_only: bool,
 ) -> (SocketAddr, [u8; 32], Recorder) {
     let id = Identity::generate().unwrap();
     let policy = Policy::recommended();
@@ -93,13 +95,9 @@ fn host_with_caps(
         while let Some(Ok(link)) = node.accept().await {
             let desktop =
                 DemoDesktop::new(size.0, size.1, 1).with_script(vec![(Workload::Typing, 100_000)]);
-            let _ = host::serve(
-                link,
-                HostOptions::new(session.clone(), 30, recv.clone()),
-                Box::new(desktop),
-                Box::new(inputs.clone()),
-            )
-            .await;
+            let mut options = HostOptions::new(session.clone(), 30, recv.clone());
+            options.view_only = view_only;
+            let _ = host::serve(link, options, Box::new(desktop), Box::new(inputs.clone())).await;
         }
     });
     (addr, id.fingerprint(), recorder)
@@ -599,7 +597,7 @@ fn phone_display_options_require_peer_support_and_reach_real_host() {
         .with(Caps::VIEW_FPS)
         .with(Caps::VIEW_LIMIT)
         .with(Caps::HOST_STATS);
-    let (addr, pin, _) = host_with_caps(&rt, "pw", caps, (1440, 810));
+    let (addr, pin, _) = host_with_caps(&rt, "pw", caps, (1440, 810), false);
     let (sink, frames) = counting();
     let session = Session::start(
         temp_dir("display"),
@@ -671,4 +669,119 @@ fn phone_display_options_require_peer_support_and_reach_real_host() {
         events.iter().any(|e| matches!(e, Event::Ended { .. }))
     });
     assert!(!session.set_display(1, 60));
+}
+
+#[test]
+fn mobile_view_only_keeps_video_and_cannot_overrule_host() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (addr, pin, inputs) = host_with_caps(
+        &rt,
+        "pw",
+        Caps::H264.with(Caps::VIEW_SIZE),
+        (640, 360),
+        true,
+    );
+    let (sink, frames) = counting();
+    let session = Session::start(
+        temp_dir("host-locked"),
+        ViewTarget::Addr {
+            addr,
+            pin: Some(pin),
+        },
+        "pw",
+        sink,
+        None,
+    );
+    let mut seen = Vec::new();
+    wait(&session, &mut seen, |events| {
+        events.iter().any(|e| matches!(e, Event::Quality(_)))
+    });
+    let index = |select: fn(&Event) -> bool| seen.iter().position(select).unwrap();
+    let start = index(|e| matches!(e, Event::Connected { .. }));
+    let restriction = index(|e| matches!(e, Event::ViewOnly { restricted: true }));
+    let peer = index(|e| matches!(e, Event::Peer { .. }));
+    assert!(start < restriction && restriction < peer);
+    assert_eq!(
+        seen[restriction].to_json(),
+        r#"{"type":"view_only","restricted":true}"#
+    );
+    assert!(frames.load(Ordering::Relaxed) > 0);
+    assert!(!session.set_view_only(false));
+    assert!(!session.send(InputEvent::Text("blocked".into())));
+    let local = peerdesk_mobile::apply(
+        &session,
+        vec![
+            Action::Input(InputEvent::MouseButton {
+                button: 0,
+                down: true,
+            }),
+            Action::Haptic,
+            Action::Tap {
+                x: 1.,
+                y: 1.,
+                button: 0,
+            },
+            Action::Pan { dx: 3., dy: 1. },
+            Action::Zoom {
+                factor: 2.,
+                cx: 4.,
+                cy: 2.,
+            },
+        ],
+    );
+    assert_eq!(
+        local.as_deref(),
+        Some(r#"[{"type":"pan","dx":3,"dy":1},{"type":"zoom","factor":2,"cx":4,"cy":2}]"#)
+    );
+    session.stop();
+    wait(&session, &mut seen, |s| {
+        s.iter().any(|e| matches!(e, Event::Ended { .. }))
+    });
+    assert!(inputs.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn mobile_local_view_only_releases_held_input_before_resume() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (addr, pin, inputs) = host(&rt, "pw");
+    let session = Session::start(
+        temp_dir("local-watch"),
+        ViewTarget::Addr {
+            addr,
+            pin: Some(pin),
+        },
+        "pw",
+        counting().0,
+        None,
+    );
+    let mut seen = Vec::new();
+    wait(&session, &mut seen, |s| {
+        s.iter().any(|e| matches!(e, Event::Peer { .. }))
+    });
+    assert!(seen.contains(&Event::ViewOnly { restricted: false }));
+    let held = InputEvent::MouseButton {
+        button: 0,
+        down: true,
+    };
+    let marker = InputEvent::Text("after".into());
+    assert!(session.send(held.clone()));
+    assert!(session.set_view_only(true));
+    assert!(session.set_view_only(true));
+    assert!(!session.send(InputEvent::Text("blocked".into())));
+    assert!(!session.send(InputEvent::Key {
+        code: 4,
+        down: true
+    }));
+    assert!(!session.send(InputEvent::MouseMove { x: 123, y: 456 }));
+    assert!(session.set_view_only(false));
+    assert!(session.send(marker.clone()));
+    wait(&session, &mut seen, |_| {
+        inputs.0.lock().unwrap().contains(&marker)
+    });
+    assert_eq!(
+        *inputs.0.lock().unwrap(),
+        vec![held, InputEvent::ReleaseAll, marker]
+    );
+    session.stop();
+    assert!(!session.set_view_only(true));
 }
