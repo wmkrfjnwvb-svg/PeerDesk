@@ -62,6 +62,7 @@ pub(super) struct FirstFlight {
     window_loss: bool,
     loss_without_stretch: bool,
     saw_stretch: bool,
+    handshake_rtt_us: u64,
     since: Time,
     remaining: u64,
     deadline: Time,
@@ -81,6 +82,7 @@ impl FirstFlight {
             window_loss: false,
             loss_without_stretch: false,
             saw_stretch: false,
+            handshake_rtt_us: 0,
             since: Time::ZERO,
             remaining: wire,
             deadline: Time::ZERO,
@@ -100,6 +102,7 @@ impl FirstFlight {
         if self.policy != FlightPolicy::Windowed || rtt_us == 0 {
             return self;
         }
+        self.handshake_rtt_us = rtt_us;
         let mtu = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
         let window = (10 * mtu).min((2 * mtu).max(14_720));
         let per_rtt = window.saturating_mul(8_000_000) / rtt_us;
@@ -228,8 +231,16 @@ impl FirstFlight {
         } else {
             proven.saturating_mul(3)
         };
+        // 已看到瓶颈排队时，给整轮反馈前的新增流量一个上界。
+        // 若路径仍只能承载刚量到的速率，多出来的队列不超过已有排队目标。
+        let ceiling = if self.saw_stretch && self.handshake_rtt_us != 0 {
+            let extra = proven.saturating_mul(super::QUEUE_TARGET_US) / self.handshake_rtt_us;
+            self.ceiling.min(proven.saturating_add(extra))
+        } else {
+            self.ceiling
+        };
         self.constrained = false;
-        self.pace = self.pace.max(target).min(self.ceiling);
+        self.pace = self.pace.max(target.min(ceiling));
     }
 
     // 同一拍发送的若干包不具备发送跨度，不能据此升速。但如果接收跨度
@@ -330,6 +341,23 @@ mod tests {
         sample.truncate(3);
         fast.report(Time(160_000), &sample);
         assert_eq!(fast.pace, initial);
+    }
+
+    #[test]
+    fn a_queue_limited_link_gets_one_queue_budget_of_extra_traffic() {
+        let mut flight = FirstFlight::new(270_000, 700_000, 30_000_000, FlightPolicy::Windowed)
+            .initial_window(180_000, 1_000_000);
+        flight.report(Time(600_000), &report(40_000));
+        assert!(flight.saw_stretch);
+        let base = flight.pace;
+        flight.grow(base);
+        let extra = flight.pace - base;
+        assert!(extra > 0);
+        assert!(extra * 180_000 <= base * super::super::QUEUE_TARGET_US);
+        // 上一次限速已经解除，但在尚未证实更宽的链路上仍要限制下一轮探测量。
+        let base = flight.pace;
+        flight.grow(base);
+        assert!((flight.pace - base) * 180_000 <= base * super::super::QUEUE_TARGET_US);
     }
 
     #[test]
