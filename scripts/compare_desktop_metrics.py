@@ -5,6 +5,8 @@ Displayed FPS and PSNR must hold or rise. Delays, blur, freezes and traffic
 must hold or fall independently. Sent datagram bps includes headers, repairs
 and probes. It measures total traffic cost, not link capacity, useful payload
 goodput or waste in isolation. No improvement offsets any regression.
+First-flight experiments must use the same arm. For an explicit comparison
+between startup arms, use mmsys_startup_compare.py.
 
 Exit 0 on pass, 1 on a failed gate, 2 on incomplete or incomparable evidence.
 """
@@ -60,7 +62,11 @@ def desktop(row, where):
 
 
 def parse(row, where):
-    row["desktop"] = desktop(row, where)
+    # The experiment override is chosen after loading the world, outside its hash.
+    arm = row.get("first_flight")
+    if arm is not None and not arm.strip():
+        raise ValueError(f"{where} missing first_flight")
+    row["desktop"] = desktop(row, where), arm
     if not row["world_hash"].strip() or row["codec"] != "h264" or row["action"] not in ACTIONS:
         raise ValueError(f"{where} invalid world, codec or action")
     for field, bits in INTEGER_BITS.items():
@@ -128,14 +134,28 @@ def check_manifest(path, data):
     starts = [r for r in data.values() if r["phase"] == 1]
     if len(starts) != len(expected) or {r["name"] for r in starts} != expected.keys():
         raise ValueError(f"{path} world coverage mismatch")
+    totals = dict.fromkeys(expected, 0)
+    for row in data.values():
+        totals[row["name"]] += row["source_frames"]
     for row in starts:
-        item = expected[row["name"]]
-        if any(item.get(key) != row.get(key) for key in SETTINGS):
-            raise ValueError(f"{path} {row['name']} mismatched desktop settings")
-        for field, key in (("seed", "seed"), ("phases", "phase_count"), ("width", "width"),
-                           ("height", "height"), ("source_fps", "requested_source_fps")):
-            if field in item and item[field] != str(row[key]):
-                raise ValueError(f"{path} {row['name']} mismatched {field}")
+        name = row["name"]
+        check_world(f"{path} {name}", expected[name], row, totals[name])
+
+
+def check_world(where, item, row, frames):
+    if any(item.get(key) != row.get(key) for key in SETTINGS):
+        raise ValueError(f"{where} mismatched desktop settings")
+    keys = ("seed", "width", "height", "world_hash", "sender_fps", "first_flight", "codec",
+            "phase_count", "requested_source_fps", "phases", "source_fps")
+    aliases = {"phases": "phase_count", "source_fps": "requested_source_fps"}
+    for field in keys:
+        key = aliases.get(field, field)
+        if field in item and (key not in row or item[field] != str(row[key])):
+            raise ValueError(f"{where} mismatched {field}")
+    # The generator uses nominal whole seconds. Integer source ticks shorten duration_us.
+    seconds, partial = divmod(frames, row["requested_source_fps"])
+    if "seconds" in item and (partial or item["seconds"] != str(seconds)):
+        raise ValueError(f"{where} mismatched seconds")
 
 
 def regressions(before, after):

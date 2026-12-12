@@ -62,6 +62,37 @@ class DesktopGate(unittest.TestCase):
             row = dict(new, **bad)
             self.check([row], [row], 2, **headers)
 
+    def test_unlabelled_or_mixed_first_flight_arms_are_not_the_same_run(self):
+        old = dict(BASE, first_flight="wire24")
+        changed = dict(old, first_flight="verified")
+        headers = dict(header=old, old_header=old)
+        self.check([old], [old], 0, **headers)
+        self.check([old], [changed], 2, **headers)
+        self.check([old], [BASE], 2, old_header=old)
+        self.check([old], [dict(old, first_flight="")], 2, **headers)
+        mixed = [dict(FIRST, first_flight="wire24"), dict(SECOND, first_flight="verified")]
+        self.check(mixed, mixed, 2, **headers)
+
+    def test_manifest_rejects_shared_wrong_hash_duration_or_sender(self):
+        row = dict(BASE, target_fps="144", quality="hd", usage_mode="design", sender_fps="30")
+        manifest = {k: row[k] for k in ("name", "world_hash", "target_fps", "quality",
+                                       "usage_mode", "sender_fps")}
+        manifest.update(seconds=2, source_fps=25)
+        headers = dict(header=row, old_header=row)
+        self.check([row], [row], 0, manifest=[manifest], **headers)
+        for bad in (dict(world_hash="b"), dict(seconds=3), dict(sender_fps="144")):
+            with self.subTest(bad=bad):
+                self.check([row], [row], 2, manifest=[dict(manifest, **bad)], **headers)
+        # The manifest length covers the whole world, not an individual phase.
+        self.check([FIRST, SECOND], [SECOND, FIRST], 0,
+                   manifest=[dict(name=BASE["name"], seconds=4, phases=2)])
+
+    def test_manifest_uses_nominal_source_frames_when_360_hz_ticks_are_truncated(self):
+        duration = 1440 * (1_000_000 // 360)
+        row = dict(BASE, requested_source_fps=360, source_frames=1440, duration_us=duration,
+                   displayed_fps=10 * 1e6 / duration, sent_datagram_bps=1000 * 8e6 / duration)
+        self.check([row], [row], 0, manifest=[dict(name=row["name"], seconds=4)])
+
     def test_exact_pairs_in_any_order_and_improvements(self):
         self.check([FIRST, SECOND], [SECOND, FIRST], 0, "--startup")
         self.check([BASE], [dict(BASE, displayed_fps=6, frames_shown=12, freezes=0,
