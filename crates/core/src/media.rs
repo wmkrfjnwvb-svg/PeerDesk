@@ -1790,6 +1790,10 @@ impl MediaSender {
                 reference: ref_frame,
                 header,
             });
+            #[cfg(feature = "receiver-budget")]
+            if self.governor.receiver_format(frame_id, header) {
+                self.event("编码格式或尺寸变化，解除解码帧率上限".into());
+            }
         }
         let parity = match self.fec {
             Fec::Xor => parity_for(&packets, self.fec_permille()),
@@ -1876,14 +1880,28 @@ impl MediaSender {
             .as_deref()
             .map(|body| self.on_feedback_datagram(now, body))
             .transpose()?;
-        let stage = if self.stage_identity(envelope.record.identity()).is_none() {
-            StageDisposition::Ignored
-        } else {
+        let stage = if let Some(_submitted) = self.stage_submitted_at(envelope.record.identity()) {
             match latest.observe(now, envelope.record, envelope.report_age) {
-                Ok(true) => StageDisposition::Accepted,
+                Ok(true) => {
+                    #[cfg(feature = "receiver-budget")]
+                    {
+                        self.touch(now);
+                        if let Some(note) = self.governor.receiver_feedback(
+                            self.clock,
+                            _submitted,
+                            envelope.record,
+                            envelope.report_age,
+                        ) {
+                            self.event(note);
+                        }
+                    }
+                    StageDisposition::Accepted
+                }
                 Ok(false) => StageDisposition::Ignored,
                 Err(_) => StageDisposition::Rejected,
             }
+        } else {
+            StageDisposition::Ignored
         };
         Ok(ControlFeedback { network, stage })
     }
@@ -2046,6 +2064,10 @@ impl MediaSender {
     /// 记下现在的时间：之后没有自己的 `now` 的地方记决定时用。时间不倒退。
     fn touch(&mut self, now: Time) {
         self.clock = self.clock.max(now);
+        #[cfg(feature = "receiver-budget")]
+        if self.governor.expire_receiver(self.clock) {
+            self.event("解码反馈过期，解除解码帧率上限".into());
+        }
     }
 
     /// 把估计器刚产生的说明（容量升降的原因）连同产生的时间 `now` 收进决定表：每次调用估计器之后立刻取，
