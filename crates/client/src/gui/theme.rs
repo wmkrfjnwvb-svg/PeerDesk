@@ -759,8 +759,14 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, enabled: boo
     } else {
         Sense::hover()
     };
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::from(size::TOGGLE), sense);
-    if response.clicked() {
+    // 滑轨仍然保持 20 点高。上下各给 4 点余量，不把相邻的说明文字算进点击区。
+    let track_size = Vec2::from(size::TOGGLE);
+    let (hit, mut response) = ui.allocate_exact_size(Vec2::new(track_size.x, space::S28), sense);
+    let rect = egui::Rect::from_center_size(hit.center(), track_size);
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if enabled && response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
@@ -775,6 +781,17 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, enabled: boo
         knob = lerp(track, knob, 0.5);
     }
     let radius = rect.height() / 2.0;
+    if enabled && response.hovered() {
+        track = lerp(
+            track,
+            p.ink,
+            if response.is_pointer_button_down_on() {
+                0.20
+            } else {
+                0.10
+            },
+        );
+    }
     ui.painter().rect_filled(rect, radius, track);
     let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
     ui.painter().circle_filled(
@@ -1539,6 +1556,30 @@ mod tests {
                     });
                 }
             });
+        }
+    }
+
+    #[test]
+    fn switches_accept_clicks_near_the_track_but_never_when_disabled() {
+        let draw = |ui: &mut Ui, enabled| {
+            let p = Palette::of(ui.ctx());
+            let mut on = false;
+            let response = toggle(ui, &p, &mut on, "Allow access", enabled);
+            (response.rect, response.changed(), on)
+        };
+        let rect = frames(vec![vec![]], |ui| draw(ui, true))[0].0;
+        assert!(rect.height() >= space::S28);
+        for enabled in [true, false] {
+            for y in [-space::S12, space::S12] {
+                let click = rect.center() + Vec2::new(0., y);
+                let (_, changed, on) =
+                    frames(vec![vec![], click_at(click)], |ui| draw(ui, enabled))[1];
+                assert_eq!((changed, on), (enabled, enabled));
+            }
+            let outside = rect.left_center() - Vec2::new(space::S10, 0.);
+            let (_, changed, on) =
+                frames(vec![vec![], click_at(outside)], |ui| draw(ui, enabled))[1];
+            assert!(!changed && !on);
         }
     }
 

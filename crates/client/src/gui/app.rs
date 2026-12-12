@@ -2444,13 +2444,10 @@ impl App {
         let mut on = self.term_host.enabled();
         let mut changed = false;
         panel(ui, p, |ui| {
-            section_title(ui, s.section_terminal, |_| {});
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S10;
+            section_title(ui, s.allow_terminal, |ui| {
                 changed = toggle(ui, p, &mut on, s.allow_terminal, true).changed();
-                ui.label(text(s.allow_terminal, font::BODY, Weight::Semibold));
             });
-            ui.add(egui::Label::new(RichText::new(s.allow_terminal_hint).color(p.muted)).wrap());
+            let _ = muted(ui, p, s.allow_terminal_hint);
             let sessions = self.term_host.list().len();
             if sessions > 0 {
                 ui.add_space(space::S6);
@@ -2469,12 +2466,10 @@ impl App {
             super::power_host::switch(&self.data_dir).load(std::sync::atomic::Ordering::Relaxed);
         let mut changed = false;
         panel(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S10;
+            section_title(ui, s.allow_power, |ui| {
                 changed = toggle(ui, p, &mut on, s.allow_power, true).changed();
-                ui.label(text(s.allow_power, font::BODY, Weight::Semibold));
             });
-            ui.add(egui::Label::new(RichText::new(s.allow_power_hint).color(p.muted)).wrap());
+            let _ = muted(ui, p, s.allow_power_hint);
         });
         if changed {
             if let Err(e) = super::power_host::set_allowed(&self.data_dir, on) {

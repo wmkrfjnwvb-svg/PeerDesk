@@ -79,7 +79,7 @@ fn option(
             p.on_accent,
         );
     }
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn mini_window(painter: &Painter, rect: Rect, mode: Appearance) {
