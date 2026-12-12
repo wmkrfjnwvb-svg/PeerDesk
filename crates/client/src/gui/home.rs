@@ -64,7 +64,7 @@ pub fn card_min_height(content_height: f32) -> f32 {
 }
 
 /// 设备列表上面的切换。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     /// 最近连过的。
     Recent,

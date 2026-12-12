@@ -3,6 +3,7 @@
 //! 只画控件、把操作交给会话线程；逻辑在同目录的其他模块里。
 
 mod appearance;
+mod device_list;
 mod device_menu;
 #[cfg(test)]
 mod device_tests;
@@ -71,15 +72,11 @@ const HOME_CARDS_WIDE: f32 = 740.0;
 /// 最近连接的搜索框宽度。
 /// 搜索框最窄多少。
 const SEARCH_MIN_WIDTH: f32 = 90.0;
-/// 标题行里放数量至少要剩多少宽度。
-const COUNT_MIN_ROOM: f32 = 90.0;
 const SEARCH_WIDTH: f32 = 220.0;
 /// 当连接错误或权限提醒展开时，列表最少还能看到两行。
 const LIST_MIN_HEIGHT: f32 = size::DEVICE_ROW * 2.0;
 /// 内容区至少这么宽，最近连接的行才显示时间、终端和文件的文字。
 const HISTORY_WIDE: f32 = 760.0;
-/// 最近连接行里“上次连接”一列的宽度。
-const HISTORY_TIME_WIDTH: f32 = 84.0;
 /// 远程窗口标题的开头，后面是设备码或地址。
 const TITLE_PREFIX: &str = "PeerDesk — ";
 /// 复制等操作的轻提示显示多久。
@@ -1300,12 +1297,6 @@ impl App {
             }
             Some(Tab::Favorites) => self.presence.online_first(self.book.favorites()),
         };
-        let menu_devices: Vec<Device> = if devices_tab.is_some() {
-            all.iter().map(|d| (*d).clone()).collect()
-        } else {
-            Vec::new()
-        };
-        let groups = self.book.group_list();
         let total = all.len();
         let kept = history::filter_rows(&all, &self.history_query, self.history_filter, |d| {
             self.presence.status(d)
@@ -1315,6 +1306,7 @@ impl App {
             .iter()
             .map(|(d, status)| history::row(d, status, now, s))
             .collect();
+        let server_only = kept.iter().all(|(d, _)| d.via_server());
         drop(kept);
         drop(all);
         let mut acts: Vec<Act> = Vec::new();
@@ -1349,8 +1341,8 @@ impl App {
                     self.recent_filter_menu(ui, p, &mut acts);
                 }
                 self.history_search(ui, p);
-                if on_devices_page && ui.available_width() >= COUNT_MIN_ROOM {
-                    let _ = muted(ui, p, &history::count_text(total, shown, s));
+                if on_devices_page {
+                    self.device_count(ui, p, &rows, total, server_only);
                 }
             });
         });
@@ -1448,29 +1440,33 @@ impl App {
             history::Content::List => {
                 // 列表占满页面剩下的高度（至少放得下几行），自己滚动；卡片和标题行不动
                 let used = ui.cursor().top() - ui.min_rect().top();
-                // 设备页列表下面还有一行状态条，要留出来
-                let reserve = STATUS_LINE_HEIGHT;
+                let wide = ui.available_width() >= HISTORY_WIDE;
+                let reserve = if wide { device_list::HEADER } else { 0. };
                 let height = super::home::whole_rows(
                     self.panel_height - used - 2.0 * size::LINE - reserve,
                     size::DEVICE_ROW,
                     LIST_MIN_HEIGHT,
                 );
-                let wide = ui.available_width() >= HISTORY_WIDE;
                 let snapshot = self.open_snapshot();
-                let this = &*self;
+                let groups = self.book.group_list();
+                // 菜单只借用设备，避免逐帧复制整个设备簿，或逐行从头查找。
+                let devices: std::collections::HashMap<_, _> =
+                    self.book.devices().iter().map(|d| (d.id, d)).collect();
                 Self::list_frame(ui, p, |ui| {
+                    if wide {
+                        device_list::header(ui, p, s);
+                    }
                     egui::ScrollArea::vertical()
+                        .id_salt(("device-list", self.tab))
                         .max_height(height)
                         .auto_shrink([false, true])
                         .show_rows(ui, size::DEVICE_ROW, rows.len(), |ui, range| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             for row in rows.iter().skip(range.start).take(range.len()) {
                                 ui.push_id(row.id, |ui| {
-                                    let menu = menu_devices
-                                        .iter()
-                                        .find(|d| d.id == row.id)
-                                        .map(|d| (d, groups.as_slice()));
-                                    let open = this.open_of(&snapshot, row.id);
+                                    let menu =
+                                        devices.get(&row.id).map(|d| (*d, groups.as_slice()));
+                                    let open = self.open_of(&snapshot, row.id);
                                     history_row(ui, p, s, row, (wide, open), menu, &mut acts);
                                 });
                             }
@@ -2825,37 +2821,6 @@ impl App {
         ui.add_space(space::S8);
     }
 
-    /// 设备页底部的状态条：在线数；服务器没连上时说在线状态不可用。
-    fn devices_status_line(&self, ui: &mut egui::Ui, p: &Palette) {
-        let s = self.s;
-        let devices = self.book.devices();
-        let known: Vec<_> = devices.iter().filter(|d| d.via_server()).collect();
-        let online = known
-            .iter()
-            .filter(|d| self.presence.status(d) == super::presence::Presence::Online)
-            .count();
-        let registered = self.device_code.is_some()
-            || self
-                .service
-                .as_ref()
-                .is_some_and(|st| st.running && st.code.is_some());
-        let (state, _) = server_badge(self.server.server(s).is_ok(), registered, s);
-        let line = if registered {
-            format!(
-                "{state} · {}",
-                s.devices_online_count
-                    .replace("{on}", &online.to_string())
-                    .replace("{total}", &known.len().to_string())
-            )
-        } else {
-            format!("{state} · {}", s.devices_status_unknown)
-        };
-        ui.add_space(space::S8);
-        let _ = muted(ui, p, &line);
-    }
-}
-
-impl App {
     /// 分组那一行：折叠箭头、名称、里面有几台；点一下折叠或展开，菜单里新建下级、改名、删除。
     fn group_row(
         &mut self,
@@ -2984,7 +2949,6 @@ impl App {
                 self.apply(ui, act);
             }
             self.recent_section(ui, p, Some(self.tab));
-            self.devices_status_line(ui, p);
             return;
         }
         let rows: Vec<Row> = match self.tab {
@@ -3077,7 +3041,6 @@ impl App {
         for act in acts {
             self.apply(ui, act);
         }
-        self.devices_status_line(ui, p);
     }
 
     /// 首页：这台电脑、连接远程电脑，下面是最近连接（列表自己滚动）。
@@ -4187,10 +4150,14 @@ fn history_row(
         || response.has_focus()
         || response.context_menu_opened();
     if hot {
-        ui.painter().rect_filled(rect, 0.0, p.row_hover);
+        ui.painter().rect_filled(
+            rect.shrink2(egui::vec2(2., 1.)),
+            radius::CONTROL,
+            p.row_hover,
+        );
     }
     ui.painter().hline(
-        rect.x_range(),
+        rect.shrink(space::S16).x_range(),
         rect.bottom(),
         egui::Stroke::new(size::LINE, p.line_soft),
     );
@@ -4213,9 +4180,11 @@ fn history_row(
         theme::font_id(font::ICON_LARGE, Weight::Regular),
         ink,
     );
-    let dot_center = tile.right_bottom() - egui::vec2(space::S2, space::S2);
-    ui.painter().circle_filled(dot_center, space::S6, p.surface);
-    status_dot(ui.painter(), dot_center, p, row.dot);
+    if !wide {
+        let dot_center = tile.right_bottom() - egui::vec2(space::S2, space::S2);
+        ui.painter().circle_filled(dot_center, space::S6, p.surface);
+        status_dot(ui.painter(), dot_center, p, row.dot);
+    }
     // 右边的动作先排（从右往左），名称用剩下的宽度
     let actions = egui::Rect::from_min_max(
         egui::pos2(tile.right() + space::S12, rect.top()),
@@ -4310,30 +4279,31 @@ fn history_row(
                 }
             }
             history::Primary::ViewReason => {
-                if secondary_button(&mut cell, p, s.view_reason, ControlSize::Small, true).clicked()
+                let size = ControlSize::Small;
+                let title = cell.painter().layout_no_wrap(
+                    s.remote_control.to_owned(),
+                    theme::font_id(size.font(), Weight::Semibold),
+                    p.accent.text,
+                );
+                let width = title.size().x + 2. * size.padding();
+                if theme::secondary_button_width(&mut cell, p, s.view_reason, size, true, width)
+                    .clicked()
                 {
                     acts.push(Act::Reason(row.id));
                 }
             }
         }
     }
-    if wide {
-        cell.add_space(space::S12);
-        let time = egui::Label::new(text(&row.last, font::SMALL, Weight::Regular).color(p.muted));
-        cell.allocate_ui_with_layout(
-            egui::vec2(HISTORY_TIME_WIDTH, size::CONTROL_SMALL),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                let _ = ui.add(time).on_hover_text(&row.last_tip);
-            },
-        );
-    }
+    let actions_left = cell.min_rect().left();
+    let right = if wide {
+        device_list::details(ui, p, s, rect, row, actions_left)
+    } else {
+        actions_left - space::S12
+    };
+    let left = tile.right() + space::S12;
     let names = egui::Rect::from_min_max(
-        egui::pos2(tile.right() + space::S12, rect.top() + space::S6),
-        egui::pos2(
-            (cell.min_rect().left() - space::S12).max(tile.right() + space::S12),
-            rect.bottom() - space::S6,
-        ),
+        egui::pos2(left, mid - space::S20),
+        egui::pos2(right.max(left), mid + space::S20),
     );
     let mut text_cell = ui.new_child(
         egui::UiBuilder::new()
@@ -4341,14 +4311,16 @@ fn history_row(
             .layout(Layout::top_down(Align::LEFT)),
     );
     text_cell.style_mut().interaction.selectable_labels = false;
-    text_cell.spacing_mut().item_spacing.y = 0.0;
-    text_cell.add(egui::Label::new(text(&row.title, font::BODY, Weight::Medium)).truncate());
+    text_cell.spacing_mut().item_spacing.y = space::S2;
+    text_cell
+        .add(egui::Label::new(text(&row.title, font::BODY, Weight::Semibold)).truncate())
+        .on_hover_text(&row.title);
+    let caption = if wide { &row.identity } else { &row.second };
     text_cell
         .add(
-            egui::Label::new(text(&row.second, font::SMALL, Weight::Regular).color(p.muted))
-                .truncate(),
+            egui::Label::new(text(caption, font::SMALL, Weight::Regular).color(p.muted)).truncate(),
         )
-        .on_hover_text(&row.status_detail);
+        .on_hover_text(format!("{}\n{}", row.identity, row.status_detail));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &row.title));
     activate_device(&response, row, open, acts);
 }
@@ -4365,9 +4337,6 @@ fn activate_device(hit: &egui::Response, row: &history::Row, open: OpenState, ac
         acts.push(Act::Reason(row.id));
     }
 }
-
-/// 设备页列表下面那行状态条占的高度（含上面的间距）。
-const STATUS_LINE_HEIGHT: f32 = 28.0;
 
 /// 设备行“…”菜单要的东西：设备和现有分组（编号、深度、名字）。
 type RowMenu<'a> = (&'a Device, &'a [(Id, usize, String)]);

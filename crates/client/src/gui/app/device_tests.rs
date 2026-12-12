@@ -151,3 +151,66 @@ fn menu_skips_offline_shortcuts_but_keeps_running_windows_available() {
         }
     }
 }
+
+#[test]
+fn status_and_last_connection_stay_aligned_across_button_states() {
+    for s in [&ZH, &crate::gui::i18n::EN] {
+        let ctx = egui::Context::default();
+        let _ = theme::install(&ctx);
+        let device = fixture();
+        let on = history::row(&device, &Presence::Online, 3723, s);
+        let off = history::row(&device, &Presence::Offline { last_seen: 0 }, 3723, s);
+        let opened = OpenState {
+            remote: true,
+            files: true,
+            terminal: true,
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(894., 240.),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for (i, row, open) in [
+                    (0, &on, OpenState::default()),
+                    (1, &off, OpenState::default()),
+                    (2, &on, opened),
+                ] {
+                    ui.push_id(i, |ui| {
+                        history_row(
+                            ui,
+                            &Palette::LIGHT,
+                            s,
+                            row,
+                            (true, open),
+                            Some((&device, &[])),
+                            &mut vec![],
+                        )
+                    });
+                }
+            });
+        });
+        let positions = |labels: &[&str]| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    let egui::Shape::Text(t) = &shape.shape else {
+                        return None;
+                    };
+                    labels.contains(&t.galley.text()).then_some(t.pos.x)
+                })
+                .collect::<Vec<_>>()
+        };
+        for xs in [positions(&[on.status, off.status]), positions(&[&on.last])] {
+            assert_eq!(xs.len(), 3, "missing column for {:?}", s.lang);
+            assert!(
+                xs.windows(2).all(|pair| (pair[0] - pair[1]).abs() < 1.),
+                "misaligned: {xs:?}"
+            );
+        }
+    }
+}

@@ -359,6 +359,8 @@ pub struct Strings {
     pub tab_network: &'static str,
     /// 表头：名称。
     pub col_name: &'static str,
+    /// 表头：设备在线状态。
+    pub col_status: &'static str,
     /// 表头：上次连接。
     pub col_last: &'static str,
     /// 表头：操作。
@@ -1495,6 +1497,7 @@ pub const ZH: Strings = Strings {
     tab_groups: "分组",
     tab_network: "同一网络",
     col_name: "名称",
+    col_status: "状态",
     col_last: "上次连接",
     col_actions: "操作",
     row_files: "文件",
@@ -2143,6 +2146,7 @@ pub const EN: Strings = Strings {
     tab_groups: "Groups",
     tab_network: "Same network",
     col_name: "Name",
+    col_status: "Status",
     col_last: "Last connected",
     col_actions: "Actions",
     row_files: "Files",

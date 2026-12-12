@@ -148,7 +148,7 @@ pub mod size {
     /// 开关里的圆钮离边的距离。
     pub const TOGGLE_INSET: f32 = 3.0;
     /// 设备行、最近连接的行高（两行文字）。
-    pub const DEVICE_ROW: f32 = 52.0;
+    pub const DEVICE_ROW: f32 = 56.0;
     /// 普通输入框的默认宽度。
     pub const INPUT_WIDTH: f32 = 240.0;
 }
@@ -1096,6 +1096,18 @@ pub fn secondary_button(
     size: ControlSize,
     enabled: bool,
 ) -> Response {
+    secondary_button_width(ui, p, label, size, enabled, 0.)
+}
+
+/// 表格里的次要操作与同一列的主操作对齐。
+pub(super) fn secondary_button_width(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    size: ControlSize,
+    enabled: bool,
+    width: f32,
+) -> Response {
     let mut button =
         egui::Button::new(text(label, size.font(), Weight::Regular).color(if enabled {
             p.ink
@@ -1109,7 +1121,7 @@ pub fn secondary_button(
     add_button(
         ui,
         button,
-        Vec2::new(0.0, size.height()),
+        Vec2::new(width, size.height()),
         size.padding(),
         enabled,
     )

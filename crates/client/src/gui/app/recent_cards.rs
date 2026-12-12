@@ -338,6 +338,7 @@ mod tests {
             os: PeerOs::Windows,
             title: "Studio".repeat(40),
             address: "123 456 789".into(),
+            identity: String::new(),
             second: String::new(),
             status: if online {
                 s.presence_online

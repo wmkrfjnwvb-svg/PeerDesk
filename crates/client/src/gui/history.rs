@@ -155,6 +155,8 @@ pub struct Row {
     pub os: PeerOs,
     /// 名称：别名、电脑名，都没有时是设备码或地址。
     pub title: String,
+    /// 宽表的设备标识，在线状态另起一列。
+    pub identity: String,
     /// 第二行：“设备码 482 913 076 · macOS · 在线”。
     pub second: String,
     /// 首页卡片里的设备码或地址，标题已经用它时留空。
@@ -205,17 +207,17 @@ pub fn row(device: &Device, status: &Presence, now: u64, s: &Strings) -> Row {
     let kind = if is_code { s.kind_code } else { s.kind_ip };
     // 没有名字时标题就是设备码或地址，第二行不再重复一遍
     let titled_by_name = !device.alias.is_empty() || !device.name.is_empty();
-    let address = if titled_by_name {
-        format!("{kind} {code}")
-    } else {
-        kind.to_owned()
+    let label = if titled_by_name { code.as_str() } else { kind };
+    let identity = match os_name(device.os) {
+        "" => label.to_owned(),
+        os => format!("{label} · {os}"),
     };
-    let second = [address.as_str(), os_name(device.os), status_word(status, s)]
-        .iter()
-        .filter(|part| !part.is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let word = status_word(status, s);
+    let second = if titled_by_name {
+        format!("{kind} {identity} · {word}")
+    } else {
+        format!("{identity} · {word}")
+    };
     let offline = matches!(status, Presence::Offline { .. });
     let last = ago(now, device.last_used, s);
     Row {
@@ -223,8 +225,9 @@ pub fn row(device: &Device, status: &Presence, now: u64, s: &Strings) -> Row {
         os: device.os,
         title: device.title(),
         second,
+        identity,
         address: if titled_by_name { code } else { String::new() },
-        status: status_word(status, s),
+        status: word,
         status_detail: status.text(now, s),
         dot: dot_of(status),
         last_tip: s.recent_last.replace("{ago}", &last),
@@ -412,6 +415,7 @@ mod tests {
         let d = mini();
         let on = row(&d, &Presence::Online, now, &ZH);
         assert_eq!(on.title, "Mac mini");
+        assert_eq!(on.identity, "482 913 076 · macOS");
         assert_eq!(on.second, "设备码 482 913 076 · macOS · 在线");
         assert_eq!(on.dot, Dot::Online);
         assert_eq!(on.primary, Primary::Connect);
