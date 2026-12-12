@@ -1,5 +1,5 @@
-//! 本机发送首帧前可选的一次性核验。只用于同次采集的原尺寸 RGB 和本机软件编码器
-//! 刚输出的单片 IDR。此模块不接收远端码流，不缓存原图，不改变默认编码和发送路径。
+//! 首图核验。原尺寸 RGB 和已读回的编码尺寸 NV12 分开评分，只对照同次输入与本机单片 IDR。
+//! NV12 不能证明采集端缩放、转色前的原稿质量。此模块不接收远端码流，不缓存原图，不改变默认编码和发送路径。
 
 use peerdesk_core::screen::Screen;
 use peerdesk_core::video::{Codec, FrameHeader, VideoDecoder};
@@ -36,10 +36,47 @@ impl ClearStart {
         }
     }
 
-    /// 不覆盖硬件路径。软件 RGB 首图在同一编码线程核验。
+    /// 不覆盖硬件路径。软件首图在同一编码线程核验，GPU 只使用已读回的画面。
     pub fn encoder(self, mut enc: crate::H264Encoder) -> crate::H264Encoder {
         enc.verify_start = self.0;
         enc
+    }
+}
+
+/// 读回只有编码尺寸和 BT.601 有限范围信息，不能传给公开的原稿 RGB 核验接口。
+pub(super) enum Reference<'a> {
+    Rgb(&'a Screen),
+    Readback(Screen),
+}
+
+impl Reference<'_> {
+    pub(super) fn readback(
+        nv12: &peerdesk_core::frame::Nv12,
+        size: (u16, u16),
+    ) -> Result<Self, Error> {
+        if (nv12.width(), nv12.height()) != size {
+            return Err(Error::Inconsistent("首图读回尺寸与显卡画面不符"));
+        }
+        checked_pixels(size)?;
+        let (w, h) = (usize::from(size.0), usize::from(size.1));
+        let (y, uv) = nv12.planes();
+        let mut pixels = Vec::new();
+        peerdesk_core::frame::nv12_to_rgb(y, uv, w, w, h, &mut pixels);
+        Ok(Self::Readback(Screen::from_pixels(size.0, size.1, pixels)?))
+    }
+
+    fn screen(&self) -> &Screen {
+        match self {
+            Self::Rgb(rgb) => rgb,
+            Self::Readback(rgb) => rgb,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Rgb(_) => "原尺寸 RGB",
+            Self::Readback(_) => "编码尺寸 NV12 读回（BT.601 有限范围）",
+        }
     }
 }
 
@@ -47,10 +84,11 @@ impl crate::H264Encoder {
     /// 失败的关键帧不进入参考传输链。重试仍须是独立 IDR，不允许增量帧引用未发送的数据。
     pub(super) fn verified_start(
         &mut self,
-        rgb: &Screen,
+        reference: Reference<'_>,
         budget: usize,
     ) -> Result<(crate::backend::EncodedOut, u8), Error> {
         let start = std::time::Instant::now();
+        let rgb = reference.screen();
         let header = FrameHeader {
             codec: Codec::H264,
             key: true,
@@ -62,9 +100,10 @@ impl crate::H264Encoder {
             if !key.key {
                 return Err(Error::Inconsistent("首图重试必须是独立关键帧"));
             }
-            let verified = verify_first_idr(rgb, &header.frame(&key.data))?;
+            let verified = reference.verify(&header.frame(&key.data))?;
             log::debug!(
-                "首图回解 QP {qp}，{} B，亮度 {:.4} dB",
+                "首图回解（{}）QP {qp}，{} B，亮度 {:.4} dB",
+                reference.label(),
                 key.data.len(),
                 verified.luma_psnr()
             );
@@ -73,7 +112,10 @@ impl crate::H264Encoder {
                 return Ok((key, qp));
             }
         }
-        Err(Error::Inconsistent("原尺寸 H.264 首图回解未达到 38 dB"))
+        Err(Error::Inconsistent(match reference {
+            Reference::Rgb(_) => "原尺寸 H.264 首图回解未达到 38 dB",
+            Reference::Readback(_) => "NV12 读回尺寸 H.264 首图回解未达到 38 dB",
+        }))
     }
 }
 
@@ -103,45 +145,70 @@ impl Verification {
 /// 非本机支持的单片 IDR、缩放、超限或解码失败均返回错误。成功只表示完成了测量，
 /// 是否达到 38 dB 还要看 [`Verification::is_sharp`]。
 pub fn verify_first_idr(source: &Screen, payload: &[u8]) -> Result<Verification, Error> {
-    let size = (source.width(), source.height());
+    Reference::Rgb(source).verify(payload)
+}
+
+fn checked_pixels(size: (u16, u16)) -> Result<u32, Error> {
     let count = u32::from(size.0) * u32::from(size.1);
-    if !(1..=MAX_PIXELS).contains(&count) || size.0.max(size.1) > 4096 || payload.len() > MAX_PACKET
-    {
+    if !(1..=MAX_PIXELS).contains(&count) || size.0.max(size.1) > 4096 {
         return Err(Error::Inconsistent("首帧核验超出资源限制"));
     }
-    let (header, data) = FrameHeader::parse(payload)?;
-    if header.codec != Codec::H264
-        || !header.key
-        || (header.width, header.height) != size
-        || !one_idr(data, size)
-    {
-        return Err(Error::Inconsistent("首帧不是支持的原尺寸单片 H.264 IDR"));
+    Ok(count)
+}
+
+impl Reference<'_> {
+    fn verify(&self, payload: &[u8]) -> Result<Verification, Error> {
+        let source = self.screen();
+        let size = (source.width(), source.height());
+        let count = checked_pixels(size)?;
+        if payload.len() > MAX_PACKET {
+            return Err(Error::Inconsistent("首帧核验超出资源限制"));
+        }
+        let (header, data) = FrameHeader::parse(payload)?;
+        if header.codec != Codec::H264
+            || !header.key
+            || (header.width, header.height) != size
+            || !one_idr(data, size)
+        {
+            return Err(Error::Inconsistent("首帧不是支持的原尺寸单片 H.264 IDR"));
+        }
+        let mut decoder = H264Decoder::new()?;
+        let displayed;
+        let missing = Error::Inconsistent("首帧没有解码输出");
+        let image = match self {
+            Self::Rgb(_) => decoder.decode(&header, data)?.ok_or(missing)?,
+            Self::Readback(_) => {
+                // 与接收端走相同的 NV12 → RGB 转换，避免混用另一种色域或舍入。
+                displayed = decoder
+                    .decode_picture(&header, data)?
+                    .ok_or(missing)?
+                    .to_screen()?;
+                &displayed
+            }
+        };
+        if (image.width(), image.height()) != size || image.pixels().len() != source.pixels().len()
+        {
+            return Err(Error::Inconsistent("首帧与原图尺寸不符"));
+        }
+        // 与 peerdesk_e2e::luma_psnr 保持相同的逐像素运算和求和顺序，不能改用编码器内部 Y 平面。
+        let luma = |p: u32| {
+            0.299 * f64::from((p >> 16) & 255)
+                + 0.587 * f64::from((p >> 8) & 255)
+                + 0.114 * f64::from(p & 255)
+        };
+        let sse: f64 = image
+            .pixels()
+            .iter()
+            .zip(source.pixels())
+            .map(|(&x, &y)| (luma(x) - luma(y)).powi(2))
+            .sum();
+        let mse = sse / f64::from(count);
+        Ok(Verification(if mse <= 1e-9 {
+            99.0
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        }))
     }
-    let mut decoder = H264Decoder::new()?;
-    let image = decoder
-        .decode(&header, data)?
-        .ok_or(Error::Inconsistent("首帧没有解码输出"))?;
-    if (image.width(), image.height()) != size || image.pixels().len() != source.pixels().len() {
-        return Err(Error::Inconsistent("首帧与原图尺寸不符"));
-    }
-    // 与 peerdesk_e2e::luma_psnr 保持相同的逐像素运算和求和顺序，不能改用编码器内部 Y 平面。
-    let luma = |p: u32| {
-        0.299 * f64::from((p >> 16) & 255)
-            + 0.587 * f64::from((p >> 8) & 255)
-            + 0.114 * f64::from(p & 255)
-    };
-    let sse: f64 = image
-        .pixels()
-        .iter()
-        .zip(source.pixels())
-        .map(|(&x, &y)| (luma(x) - luma(y)).powi(2))
-        .sum();
-    let mse = sse / f64::from(count);
-    Ok(Verification(if mse <= 1e-9 {
-        99.0
-    } else {
-        10.0 * (255.0 * 255.0 / mse).log10()
-    }))
 }
 
 fn one_idr(data: &[u8], size: (u16, u16)) -> bool {

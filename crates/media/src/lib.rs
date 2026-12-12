@@ -1259,8 +1259,8 @@ pub struct H264Encoder {
 
 /// 硬件编码这一步的结果。
 enum Hw {
-    /// 不用硬件（没有、打不开或刚出错）：用软件编。
-    Off,
+    /// 不用硬件（没有、打不开或刚出错）。若核验首图已读回，直接把本次缓存交给软件。
+    Off(Option<Nv12>),
     /// 交给硬件了，还没有编好的帧。
     Pending,
     /// 决定这一帧不编（补清晰补不动了，见 [`H264Encoder::hw_plan`]）：没有交给硬件，不会有它的帧。
@@ -1506,7 +1506,7 @@ impl H264Encoder {
             if let Some(why) = self.check_hardware_profile(&data) {
                 // 接收端解不了这样的码流：这一帧不能发。当作硬件编码器出错，走同样的改用软件、过一阵再试的规则
                 self.hardware_failed(&why);
-                return Hw::Off;
+                return Hw::Off(None);
             }
         }
         let asked = self.hw_sent.pop_front().unwrap_or(true);
@@ -1652,7 +1652,7 @@ impl H264Encoder {
             }
             Err(why) => {
                 self.hardware_failed(&why);
-                Hw::Off
+                Hw::Off(None)
             }
         }
     }
@@ -1660,7 +1660,7 @@ impl H264Encoder {
     /// 用硬件编 CPU 上转好的一帧（I420 打包成 NV12 交给编码器，取回一个编好的帧）。
     fn encode_hardware(&mut self, w: usize, h: usize, bps: u64, changed: bool) -> Hw {
         let Some(reopen) = self.hardware_ready(w, h, bps) else {
-            return Hw::Off;
+            return Hw::Off(None);
         };
         let bps = self.hw_bps(bps, w, h);
         self.hw_last_bps = bps;
@@ -1770,7 +1770,7 @@ impl H264Encoder {
             note_capture_adapter(adapter_luid);
         }
         let Some(reopen) = self.hardware_ready(usize::from(w), usize::from(h), bps) else {
-            return Ok(Hw::Off);
+            return Ok(Hw::Off(None));
         };
         let bps = self.hw_bps(bps, usize::from(w), usize::from(h));
         self.hw_last_bps = bps;
@@ -1821,7 +1821,12 @@ impl H264Encoder {
             .hw
             .as_mut()
             .map_or(Ok(None), |enc| enc.encode(nv12.data(), bps, force_key));
-        Ok(self.hardware_result(reopen, force_key, plan, got))
+        let hw = self.hardware_result(reopen, force_key, plan, got);
+        // 只在核验中的首图改走软件时，转交本次已经读回的同一缓冲区。
+        if matches!(hw, Hw::Off(_)) && self.checking_first() {
+            return Ok(Hw::Off(Some(nv12)));
+        }
+        Ok(hw)
     }
 
     /// 这一帧显卡画面怎么交给现在的硬件编码器。
@@ -1868,6 +1873,17 @@ impl H264Encoder {
         Ok((w, h))
     }
 
+    fn checking_first(&self) -> bool {
+        #[cfg(feature = "soft")]
+        {
+            self.verify_start && self.encoded_size.is_none()
+        }
+        #[cfg(not(feature = "soft"))]
+        {
+            false
+        }
+    }
+
     /// 编一帧（CPU 画面或显卡画面）。
     fn encode_input(
         &mut self,
@@ -1909,7 +1925,7 @@ impl H264Encoder {
                     Hw::Frame(data, key, fresh) if !data.is_empty() => {
                         Some(self.finish(&data, key, size, false, fresh, None))
                     }
-                    Hw::Frame(..) | Hw::Pending | Hw::Skipped | Hw::Off => None,
+                    Hw::Frame(..) | Hw::Pending | Hw::Skipped | Hw::Off(_) => None,
                 });
             }
             if self.refine_left == 0 || !self.stopped() {
@@ -1946,11 +1962,11 @@ impl H264Encoder {
                 (usize::from(size.0), usize::from(size.1), hw)
             }
             // 内容描述没有像素：不转换，也不走硬件（模型后端接在软件后端的位置上）
-            Input::Described(_) => (usize::from(size.0), usize::from(size.1), Hw::Off),
+            Input::Described(_) => (usize::from(size.0), usize::from(size.1), Hw::Off(None)),
         };
-        self.timing.hardware = !matches!(hw, Hw::Off);
+        self.timing.hardware = !matches!(hw, Hw::Off(_));
         self.timing.set_failures = self.hw.as_mut().map_or(0, |e| e.take_set_failures());
-        match hw {
+        let cached = match hw {
             Hw::Frame(data, key, fresh_hw) if !data.is_empty() => {
                 self.timing.convert_us = self.convert_us.saturating_sub(self.timing.scale_us);
                 return Ok(Some(self.finish(&data, key, size, changed, fresh_hw, None)));
@@ -1972,15 +1988,35 @@ impl H264Encoder {
                 return Ok(None);
             }
             // 重试过硬件后切回软件，旧的软件后端可能恰好仍是这个尺寸。
-            Hw::Off => self.force_key |= self.last_hardware,
-        }
+            Hw::Off(cached) => {
+                self.force_key |= self.last_hardware;
+                cached
+            }
+        };
+        let checking = self.checking_first();
+        #[cfg(feature = "soft")]
+        let mut reference = match input {
+            Input::Rgb(rgb) if checking && size == (rgb.width(), rgb.height()) => {
+                Some(verified_idr::Reference::Rgb(rgb))
+            }
+            Input::Rgb(_) | Input::Gpu(_) | Input::Described(_) => None,
+        };
         if let Input::Gpu(frame) = input {
-            // 软件编码：显卡画面读回一次（只拷贝、拆平面，不转颜色、不缩放）
+            // 软件输入只拆平面。仅核验时另保留一份读回画面的 RGB 对照，不再访问显卡。
             self.timing.input = InputPath::Readback;
             let reading = std::time::Instant::now();
-            let nv12 = frame.read_nv12()?;
-            // 读回是在等显卡（和它的锁），不是 CPU 在算；后面拆平面才是 CPU 的活
-            self.timing.wait_us = self.timing.wait_us.saturating_add(micros_since(reading));
+            let nv12 = if let Some(nv12) = cached {
+                nv12
+            } else {
+                let nv12 = frame.read_nv12()?;
+                // 已在硬件提交前读回的等待时间不能再计一次。
+                self.timing.wait_us = self.timing.wait_us.saturating_add(micros_since(reading));
+                nv12
+            };
+            #[cfg(feature = "soft")]
+            if checking {
+                reference = Some(verified_idr::Reference::readback(&nv12, size)?);
+            }
             color::nv12_to_i420(
                 nv12.data(),
                 w,
@@ -1998,11 +2034,9 @@ impl H264Encoder {
             u16::try_from(w).unwrap_or(u16::MAX),
             u16::try_from(h).unwrap_or(u16::MAX),
         );
-        let fresh = self.soft.size() != Some(coded);
         // 首图可能编完却没通过回解。后端已更新参考，接收端却一帧都没有。
         // 同尺寸重交也须重建参考，按关键帧核验，不能按变化帧再次粗编。
-        #[cfg(feature = "soft")]
-        let fresh = fresh || (self.verify_start && self.encoded_size.is_none());
+        let fresh = self.soft.size() != Some(coded) || checking;
         // 尺寸变了（或上一帧出错复位了）：重新配置，从关键帧开始；否则只告诉后端现在的码率、帧率。
         self.bps = self.encode_bps(budget);
         let rates = Rates {
@@ -2103,23 +2137,24 @@ impl H264Encoder {
             .then(|| self.refine_step())
             .flatten()
             .and_then(|n| usize::try_from(n).ok());
-        let (first, qp) = match input {
+        #[cfg(feature = "soft")]
+        let checked = reference
+            .map(|r| self.verified_start(r, budget))
+            .transpose()?;
+        #[cfg(not(feature = "soft"))]
+        let checked = None;
+        let verified = checked.is_some();
+        let (first, qp) = if let Some(frame) = checked {
             #[cfg(feature = "soft")]
-            Input::Rgb(rgb)
-                if self.verify_start
-                    && self.encoded_size.is_none()
-                    && size == (rgb.width(), rgb.height()) =>
             {
-                let verified = self.verified_start(rgb, budget)?;
                 self.verify_start = false;
-                verified
             }
-            _ => {
-                let frame =
-                    self.submit_soft(source, budget, qp, self.force_key || fresh, refine_budget)?;
-                let actual = frame.qp.unwrap_or(qp);
-                (frame, actual)
-            }
+            frame
+        } else {
+            let frame =
+                self.submit_soft(source, budget, qp, self.force_key || fresh, refine_budget)?;
+            let actual = frame.qp.unwrap_or(qp);
+            (frame, actual)
         };
         // 多编的那一次是初始化的开销（和打开编码器一样），不算进编码耗时：帧率调节按编码耗时判断 CPU
         // 跟不跟得上，算进去的话每次新开编码器都像 CPU 过载（实测 100 帧时被降到 50 帧）。
@@ -2133,7 +2168,8 @@ impl H264Encoder {
         // 检测到场景切换出的关键帧（用的还是我们给的 QP）也一样处理。
         let whole = area.is_none_or(|a| a.by_points >= qp::LARGE_CHANGE_PERMILLE);
         let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        if let Some(q) = (kind == qp::Kind::Change && whole && self.big_frame_us != 0)
+        // 通过回解的 IDR 就是待发送载荷，不得由后续预算重编替换。
+        if let Some(q) = (!verified && kind == qp::Kind::Change && whole && self.big_frame_us != 0)
             .then(|| self.qp.overshoot_qp(bytes, qp, key_allowed))
             .flatten()
             .filter(|q| self.qp.allows(*q))
@@ -2181,7 +2217,7 @@ impl H264Encoder {
     fn poll_hardware(&mut self) -> Hw {
         let idle = self.stopped();
         let Some(enc) = self.hw.as_mut() else {
-            return Hw::Off;
+            return Hw::Off(None);
         };
         let mut got = enc.poll();
         if matches!(got, Ok(None)) && idle {
@@ -2192,7 +2228,7 @@ impl H264Encoder {
             Ok(None) => Hw::Pending,
             Err(why) => {
                 self.hardware_failed(&why);
-                Hw::Off
+                Hw::Off(None)
             }
         }
     }
