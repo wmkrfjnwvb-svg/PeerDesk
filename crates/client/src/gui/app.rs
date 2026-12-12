@@ -2,6 +2,8 @@
 //! “连接远程电脑”两张卡片加最近连接。
 //! 只画控件、把操作交给会话线程；逻辑在同目录的其他模块里。
 
+mod recent_cards;
+
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -1391,15 +1393,24 @@ impl App {
                     self.history_filter = history::Filter::All;
                 }
             }
+            history::Content::List if !on_devices_page => {
+                let height = self.panel_height - (ui.cursor().top() - ui.min_rect().top());
+                let snapshot = self.open_snapshot();
+                recent_cards::grid(
+                    ui,
+                    p,
+                    s,
+                    &rows,
+                    height,
+                    |id| self.open_of(&snapshot, id),
+                    &mut acts,
+                );
+            }
             history::Content::List => {
                 // 列表占满页面剩下的高度（至少放得下几行），自己滚动；卡片和标题行不动
                 let used = ui.cursor().top() - ui.min_rect().top();
                 // 设备页列表下面还有一行状态条，要留出来
-                let reserve = if devices_tab.is_some() {
-                    STATUS_LINE_HEIGHT
-                } else {
-                    0.0
-                };
+                let reserve = STATUS_LINE_HEIGHT;
                 let height = super::home::whole_rows(
                     self.panel_height - used - 2.0 * size::LINE - reserve,
                     size::DEVICE_ROW,

@@ -157,6 +157,10 @@ pub struct Row {
     pub title: String,
     /// 第二行：“设备码 482 913 076 · macOS · 在线”。
     pub second: String,
+    /// 首页卡片里的设备码或地址，标题已经用它时留空。
+    pub address: String,
+    /// 简短的在线状态，详情另放在提示中。
+    pub status: &'static str,
     /// 状态的完整说明（鼠标停在第二行上时显示；状态未知时带原因）。
     pub status_detail: String,
     /// 状态点。
@@ -219,6 +223,8 @@ pub fn row(device: &Device, status: &Presence, now: u64, s: &Strings) -> Row {
         os: device.os,
         title: device.title(),
         second,
+        address: if titled_by_name { code } else { String::new() },
+        status: status_word(status, s),
         status_detail: status.text(now, s),
         dot: dot_of(status),
         last_tip: s.recent_last.replace("{ago}", &last),
@@ -439,6 +445,7 @@ mod tests {
     fn unnamed_rows_do_not_repeat_the_address() {
         let ip = device("192.168.1.40:4433", "", "", PeerOs::Unknown, 5);
         let r = row(&ip, &Presence::Unknown(Why::Direct), 10, &ZH);
+        assert!(r.address.is_empty());
         assert_eq!(r.title, "192.168.1.40:4433");
         assert_eq!(r.second, "IP 地址 · 状态未知");
         let code = device("735204118", "", "", PeerOs::Linux, 5);
@@ -446,10 +453,10 @@ mod tests {
         assert_eq!(r.title, "735 204 118");
         assert_eq!(r.second, "Device code · Linux · Online");
         let alias = device("735204118", "box", "Build Server", PeerOs::Linux, 5);
-        assert_eq!(
-            row(&alias, &Presence::Online, 10, &ZH).title,
-            "Build Server"
-        );
+        let labeled = row(&alias, &Presence::Online, 10, &ZH);
+        assert_eq!(labeled.title, "Build Server");
+        assert_eq!(labeled.address, "735 204 118");
+        assert_eq!(labeled.status, "在线");
     }
 
     #[test]
