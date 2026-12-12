@@ -287,8 +287,6 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 - 许可：两种说法都照办。
   - 该仓库的 LICENSE 文件是 MIT，原文见下。
   - 仓库 README 写明仓库里的文档和其他内容按 Creative Commons Attribution 4.0 授权（https://creativecommons.org/licenses/by/4.0/）。
-- 不在此列：挑战赛另外放在 Azure 上、用脚本下载的仿真数据集（约 8 GB）和测试床数据集（约 35 GB）不在该仓库里。
-  README 的 “Dataset licenses” 一节对它们只有免责声明，没有写明授权。PeerDesk 仓库不收录这两份数据的任何内容。
 
 ```
 MIT License
@@ -313,6 +311,18 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE
 ```
+
+## Microsoft MMSys 2024 带宽估计挑战赛 Azure 仿真数据摘录
+
+`crates/e2e/traces/mmsys24/` 来自 Microsoft，ACM MMSys 2024 Bandwidth Estimation Challenge，
+[项目仓库](https://github.com/microsoft/RL4BandwidthEstimationChallenge)、
+[Azure 仿真数据](https://dnschallengepublic.blob.core.windows.net/bwechallenge-2023/emulated_dataset/)。
+引用 Khairy et al., [arXiv:2403.06324](https://arxiv.org/abs/2403.06324)。
+
+数据按 [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/) 授权，
+由挑战赛作者于 2026-12-01 确认。PeerDesk 仅摘取成对的容量与丢包率，去掉共同缺失的尾部，
+按名义 60 ms 步长截窗，将数值取整至 bps 和千分比，只记录变化时刻。场景分类与组合由 PeerDesk 生成。
+此处不含原始压缩文件或 testbed 数据。代码许可证不改变上述数据的许可。
 
 ## UCC 4G LTE 数据集（仓库自带的 10 条吞吐轨迹）
 
