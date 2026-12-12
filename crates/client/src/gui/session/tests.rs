@@ -2034,19 +2034,16 @@ async fn losing_a_monitor_releases_input_and_the_old_binding_cannot_reopen() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[tokio::test]
-async fn aborted_host_connection_releases_its_slot_and_only_reports_its_own_failure() {
-    let dir = temp_dir("aborted-connection");
-    crate::sessionlog::set_enabled(&dir, false).unwrap();
-    let policy = Policy::recommended();
-    let id = Identity::generate().unwrap();
-    let (_host, _viewer, link, _ctrl) =
-        loopback_links(&id, &Identity::generate().unwrap(), &policy).await;
+fn serving_fixture<'a>(
+    id: &'a Identity,
+    policy: &'a Policy,
+    dir: &Path,
+) -> (Serving<'a>, Receiver<HostEvent>) {
     let (tx, rx) = mpsc::channel();
-    let mut serving = Serving {
-        identity: &id,
-        policy: &policy,
-        data_dir: dir.clone(),
+    let serving = Serving {
+        identity: id,
+        policy,
+        data_dir: dir.to_path_buf(),
         fps: 30,
         shared: Arc::new(HostShared {
             view_only: true,
@@ -2069,6 +2066,18 @@ async fn aborted_host_connection_releases_its_slot_and_only_reports_its_own_fail
         visit_start: None,
         ids: Default::default(),
     };
+    (serving, rx)
+}
+
+#[tokio::test]
+async fn aborted_host_connection_releases_its_slot_and_only_reports_its_own_failure() {
+    let dir = temp_dir("aborted-connection");
+    crate::sessionlog::set_enabled(&dir, false).unwrap();
+    let policy = Policy::recommended();
+    let id = Identity::generate().unwrap();
+    let (_host, _viewer, link, _ctrl) =
+        loopback_links(&id, &Identity::generate().unwrap(), &policy).await;
+    let (mut serving, rx) = serving_fixture(&id, &policy, &dir);
     assert!(serving.start(link).is_none());
     assert!(matches!(rx.try_recv(), Ok(HostEvent::Peer { .. })));
     assert!(!serving.idle());
@@ -2130,6 +2139,25 @@ fn multi_monitor_capture_failure_returns_to_listening_without_showing_a_frame() 
     let _ = ended(&v, &mut Log::new());
     for path in [dir, ctrl] {
         let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+fn controller_options(
+    session: SessionConfig,
+    clipboard: Option<ClipboardHandle>,
+) -> controller::ControllerOptions {
+    controller::ControllerOptions {
+        session,
+        deadline_us: 200_000,
+        clipboard,
+        decoder: None,
+        record: None,
+        duration: None,
+        on_established: None,
+        on_link: None,
+        view: None,
+        on_quality: None,
+        audio: None,
     }
 }
 
@@ -2220,19 +2248,7 @@ async fn paused_view_rejects_late_file_offers_writes_and_progress() {
     let (_tx, rx) = tokio::sync::mpsc::channel(4);
     let viewer_task = tokio::spawn(controller::run(
         client,
-        controller::ControllerOptions {
-            session: config(&client_id),
-            deadline_us: 200_000,
-            clipboard: Some(guarded.clone()),
-            decoder: None,
-            record: None,
-            duration: None,
-            on_established: None,
-            on_link: None,
-            view: None,
-            on_quality: None,
-            audio: None,
-        },
+        controller_options(config(&client_id), Some(guarded.clone())),
         Box::new(CountSink::new()),
         rx,
         None,
@@ -2293,5 +2309,56 @@ async fn paused_view_rejects_late_file_offers_writes_and_progress() {
     assert_ne!(clip.change_count(), paused);
     std::fs::remove_file(pasted).unwrap();
     std::fs::remove_dir(pasted.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn multi_monitor_reconnect_refuses_to_take_input_before_the_old_session_releases() {
+    let dir = temp_dir("pending-release");
+    std::fs::write(dir.join(monitors::TEST_FILE), b"").unwrap();
+    let policy = Policy::recommended();
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let (_old_host, _old_viewer, old, old_peer) =
+        loopback_links(&server_id, &client_id, &policy).await;
+    let (_host, _viewer, new, new_peer) = loopback_links(&server_id, &client_id, &policy).await;
+    let (mut serving, events) = serving_fixture(&server_id, &policy, &dir);
+    // 保持发送端存活且不发送释放信号，模拟旧采集已经断网但键鼠尚未放开。
+    let (_release, pending) = watch::channel(false);
+    {
+        let mut table = serving.table.lock().unwrap();
+        let Arrive::First(id) = table.slots.arrive(*old.peer_fingerprint()) else {
+            panic!("旧连接应先独占画面")
+        };
+        assert!(table.slots.claim(id, Slot::Picture).is_empty());
+        table.links.push((id, Arc::new(old), pending));
+    }
+    let (_input, rx) = tokio::sync::mpsc::channel(4);
+    let config = session(&client_id, &policy, Auth::Password("test".into()));
+    let started = tokio::time::Instant::now();
+    assert!(serving.start(new).is_none());
+    let (joined, outcome, _) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            serving.running.join_next_with_id(),
+            controller::run(
+                new_peer,
+                controller_options(config, None),
+                Box::new(peerdesk_net::demo::CountSink::new()),
+                rx,
+                None,
+            ),
+            old_peer.closed(),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(started.elapsed() >= RELEASE_WAIT);
+    assert!(outcome.is_err());
+    let result = joined.unwrap();
+    assert!(matches!(&result, Ok((_, (_, Served::Refused(why)))) if why.contains("还未释放键鼠")));
+    serving.finished(result);
+    assert!(!serving.idle());
+    assert!(events.try_recv().is_err(), "仍在收尾时不应报告空闲或已连接");
+    assert_eq!(serving.shared.tap.count(), 0);
     std::fs::remove_dir_all(dir).unwrap();
 }
