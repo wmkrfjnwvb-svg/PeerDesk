@@ -1187,6 +1187,11 @@ trait Stage {
     /// 发送端编了第 `frame_id` 帧：记住这一刻的源画面，显示这一帧时拿它当参照。没有像素的版本不用记。
     fn remember_source(&mut self, _frame_id: u32) {}
 
+    /// 只给离线对照取已记录的采集源，不向控制器返回比较结果。
+    fn displayed_source(&self, _frame_id: u32) -> Option<&Screen> {
+        None
+    }
+
     /// 刚显示的第 `frame_id` 帧和它被采集时的源画面比的亮度 PSNR；没有像素或没记过时是 NaN。
     fn shown_psnr(&mut self, _frame_id: u32) -> f64 {
         f64::NAN
@@ -1252,6 +1257,11 @@ impl Stage for PixelStage {
     fn remember_source(&mut self, frame_id: u32) {
         let source = self.source();
         self.sources.push_back((frame_id, source));
+    }
+
+    fn displayed_source(&self, frame_id: u32) -> Option<&Screen> {
+        let (id, source) = self.sources.front()?;
+        (*id == frame_id).then_some(source.as_ref())
     }
 
     fn shown_psnr(&mut self, frame_id: u32) -> f64 {

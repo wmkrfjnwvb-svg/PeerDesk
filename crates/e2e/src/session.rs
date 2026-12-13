@@ -1424,6 +1424,16 @@ impl<'a> Pair<'a> {
         }
         let gauging = self.profile.start();
         let (end_psnr, snapshot) = self.stage.snapshot();
+        if let (Some(log), Some(trace)) = (
+            self.frame_path.as_mut().and_then(|p| p.departures.as_mut()),
+            self.quality.as_ref(),
+        ) {
+            log.freshness.record(trace, now, end_psnr, |id| {
+                self.stage
+                    .displayed_source(id)
+                    .map(|source| luma_psnr(source, &snapshot.0))
+            });
+        }
         self.profile.stop(Part::Gauge, gauging);
         let duration = now.since(acc.start).max(1);
         let mut sorted = acc.latencies.clone();
