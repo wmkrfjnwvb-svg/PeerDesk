@@ -1,0 +1,30 @@
+# synthetic-quantile, synthetic base RTT and jitter, requested source FPS
+world 1
+name synthetic-q-0654-startup-1440x900-30fps-rttvar-s1-enc7000-max30000000-10s
+width 1440
+height 900
+fps 30
+codec h264
+byte_model default
+encode_time openh264-office/7000
+rng_layout 1
+seed 1
+estimator frame-v1
+profile wireless
+policy office
+start_bps 1000000
+max_bps 30000000
+pacing 0
+fec rs
+start_probe 1
+probe_ids 1
+phases 1
+phase.0 action=idle frames=300
+links 7
+link.0 at=0 delay_us=17000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=25000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.1 at=250000 delay_us=28600 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=25000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.2 at=750000 delay_us=52500 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=25000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.3 at=1750000 delay_us=28600 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=25000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.4 at=2500000 delay_us=17000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=25000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.5 at=4000000 delay_us=10700 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=25000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-
+link.6 at=6000000 delay_us=17000 jitter_us=3000 fifo_jitter=0 batch_us=0 loss_permille=0 rate_bps=25000000 max_queue_us=200000 up=1 spikes=- doze=- busy=-

@@ -11,7 +11,7 @@
 |某功能在哪个分支，能用手里的包验证吗？|[分支总表](BRANCHES.md) 查来源和固定提交，[集成记录](roadmap/integration.md) 查包对应源码、通过范围和手测步骤。用 `git merge-base --is-ancestor` 核对提交关系，摘取过的补丁另查实际差异|
 |为什么这么设计，哪些方案试过？|[00–12 专题](roadmap/README.md) 查现状和反例，[研究索引](research/README.md) 查原始依据。文档进入主线不代表实现已合入|
 |怎样重放网络问题？|[微软仿真选样与七项覆盖缺口](roadmap/00-network.md#微软仿真覆盖报告)、[微软数据和生成器](../crates/e2e/traces/mmsys24/README.md)、[H.264 实测与比较](../crates/e2e/bench/mmsys-startup/README.md)、[历史 144 场](../crates/e2e/bench/ms144/README.md)|
-|下一次接手怎样检查新数据？|[00 数据交接](roadmap/00-network.md#新数据交接)区分[微软可选启动 400 场](../crates/e2e/traces/mmsys24/README.md#可选启动集-start400)和[7 组外部实测](../crates/e2e/traces/measurements/README.md)。数据已入库。当前只核对输入，性能回放和算法修复待负责人安排。|
+|下一次接手怎样检查新数据？|[00 数据交接](roadmap/00-network.md#新数据交接)区分[微软可选启动 400 场](../crates/e2e/traces/mmsys24/README.md#可选启动集-start400)和[7 组外部实测](../crates/e2e/traces/measurements/README.md)。[4fc78650 回放记录](../crates/e2e/bench/mmsys-startup/observations/replay-4fc78650/README.md)包含完整开发集、默认套件、冻结对照和外部合成压力测试。先复查 q-0635 清晰后回落，未修改算法。|
 
 **最近进度 · 2026-12-13**　[01 看门狗与锁屏恢复](roadmap/01-acceptance.md)和 [08 仅观看](roadmap/08-acceptance.md)已合入 `v1-codex`，旧测试包 `15ba745` 未包含这两项。01 已验证异常退出、代理重启和采集恢复后的重新连接。锁屏期间的显示与输入受系统授权限制，三端真机和 08 跨版本联调仍待验收。
 
