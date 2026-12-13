@@ -21,6 +21,10 @@ class LossTest(unittest.TestCase):
             (1, 20, 0, 0, "NA"), (2, 20, 2, 1, 500), (3, 20, 3, 1, 333),
             (4, 21, 2, 0, 0), (5, 25, 0, 0, "NA")])
 
+    def test_no_publication_is_missing_evidence(self):
+        with self.assertRaisesRegex(ValueError, "发布"):
+            self.sample([(20, "feedback", "2"), (20, "feedback", "3")])
+
     def test_reject_unprocessed_or_mistimed_report(self):
         for at, seq in [(19, "2"), (20, "4")]:
             with self.subTest(seq=seq), self.assertRaisesRegex(ValueError, "报告"):
