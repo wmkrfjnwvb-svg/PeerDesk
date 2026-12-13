@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use crate::adaptive::Profile;
 use crate::cc::delivery;
 use crate::cc::report::{ArrivalReport, SendHistory, SentPacket};
-use crate::estimator::{FrameMeasure, Observation, RateEstimator};
+use crate::estimator::{FrameMeasure, FrameObservation, Observation, RateEstimator};
 use crate::time::Time;
 
 /// 当前目标与发包节奏可重复读取。两者都不是实测容量。
@@ -26,6 +26,10 @@ pub(super) struct Effects {
 pub(super) struct FeedbackUpdate {
     pub effects: Effects,
     pub frame_bound_bps: Option<u64>,
+    /// 本次新采纳的最新原始样本，和报告里供起探使用的最大下界可以来自不同帧。
+    pub observation: Option<FrameObservation>,
+    /// 最新实测之后交网的原片，已有至少一片在逐包报告中明确未到。
+    pub newer_gap: bool,
 }
 
 pub(super) struct Network {
@@ -34,6 +38,7 @@ pub(super) struct Network {
     delivery: Option<delivery::Window>,
     last: Option<Observation>,
     rate_seen: Option<Time>,
+    latest_gap: Option<(Time, u32)>,
 }
 
 impl Network {
@@ -44,6 +49,7 @@ impl Network {
             delivery: None,
             last: None,
             rate_seen: None,
+            latest_gap: None,
         }
     }
 
@@ -66,17 +72,31 @@ impl Network {
         report: Option<&ArrivalReport>,
         rtt_us: u64,
     ) -> FeedbackUpdate {
+        let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self.history.resolve(report);
+            // 对账已去重，只有画面原片带帧号。小帧也能暴露缺口，不能等到调速采纳。
+            // 保留交网顺序而非反馈顺序，防止迟到的旧下界覆盖更新的缺口。
+            let gap = packets
+                .iter()
+                .filter(|p| p.recv_time.is_none())
+                .filter_map(|p| p.sent.frame.map(|frame| (p.sent.send_time, frame)))
+                .max();
+            self.latest_gap = self.latest_gap.max(gap);
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }
             self.estimator.on_report(now, &packets, rtt_us);
             self.effects()
         });
+        let current = self.frame_observation();
         FeedbackUpdate {
             effects,
             frame_bound_bps: self.estimator.take_frame_bound(),
+            observation: current.filter(|s| Some(*s) != previous),
+            newer_gap: current
+                .zip(self.latest_gap)
+                .is_some_and(|(s, gap)| gap > (s.sent_at, s.frame)),
         }
     }
 
@@ -167,7 +187,17 @@ impl Network {
         self.estimator.state_line()
     }
 
-    #[cfg(test)]
+    pub fn frame_observation(&self) -> Option<FrameObservation> {
+        self.estimator.frame_observation()
+    }
+
+    /// 事实独立于估计器是否需要调速。只认估计器选出的当前帧原包，不另挑次优历史。
+    pub fn delivered_on_frame(&self, frame: u32, now: Time, age: u64) -> Option<u64> {
+        let service = self.closed_service(now, age)?;
+        (service.source == crate::estimator::ServiceSource::Frame(frame))
+            .then(|| u64::try_from(service.delivered_bps()).unwrap_or(u64::MAX))
+    }
+
     pub fn closed_service(&self, now: Time, age: u64) -> Option<crate::estimator::ClosedService> {
         self.estimator.closed_service(now, age)
     }

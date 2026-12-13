@@ -22,7 +22,9 @@ use std::collections::BTreeMap;
 
 use crate::adaptive::Profile;
 use crate::cc::report::{PacketKind, PacketResult, SentPacket};
-use crate::estimator::{ClosedService, FrameMeasure, RateEstimator, ServiceSource};
+use crate::estimator::{
+    ClosedService, FrameEvidence, FrameMeasure, FrameObservation, RateEstimator, ServiceSource,
+};
 use crate::record::{MeasureVerdict, UnusedWhy};
 use crate::time::Time;
 
@@ -217,6 +219,8 @@ pub struct FrameCc {
     probe_results: Vec<(u32, u64)>,
     /// 上次取走之后测完的帧里最大的下界（bps，见 [`RateEstimator::take_frame_bound`]）。
     frame_bound: Option<u64>,
+    /// 保留原始样本的身份，不受取走测量日志或本报告最大下界影响。
+    observed: Option<FrameObservation>,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
@@ -249,6 +253,7 @@ impl FrameCc {
             probes: BTreeMap::new(),
             probe_results: Vec::new(),
             frame_bound: None,
+            observed: None,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             jitter_us: 0,
@@ -498,15 +503,43 @@ impl FrameCc {
         (span.arrived >= MIN_ARRIVED_TO_RAISE).then(|| rate.min(sent_rate).saturating_mul(8))
     }
 
+    fn remember_frame(&mut self, now: Time, frame: u32, span: &Span, sample: Sample) {
+        let (Some(sent_at), Some(start)) = (span.last_arrived_send, span.first_send) else {
+            return;
+        };
+        // 迟到的旧报告可以按原规则参与调速，但不能盖掉更新的原始证据。
+        if self
+            .observed
+            .is_some_and(|old| (old.sent_at, old.frame) >= (sent_at, frame))
+        {
+            return;
+        }
+        let (bytes_per_s, kind) = match sample {
+            Sample::Probed(_) => return,
+            Sample::Capacity(b, _) => (b, FrameEvidence::Capacity),
+            Sample::AtLeast(b)
+                if span.arrived == span.sent && sent_at.since(start) >= PACER_TICK_US =>
+            {
+                (b, FrameEvidence::LowerBound)
+            }
+            Sample::AtLeast(b) => (b, FrameEvidence::Unconfirmed),
+        };
+        self.observed = Some(FrameObservation {
+            frame,
+            sent_at,
+            available_at: now,
+            bps: bytes_per_s.saturating_mul(8),
+            kind,
+        });
+    }
+
     fn service_key(service: &ClosedService) -> (u128, Time, ServiceIdentityOrder) {
         let (kind, id) = match service.source {
             ServiceSource::Frame(id) => (0, id),
             ServiceSource::Probe(id) => (1, id),
         };
-        let elapsed = service.available_at.since(service.first_send).max(1);
-        let bps = u128::from(service.arrived_bytes) * 8_000_000 / u128::from(elapsed);
         (
-            bps,
+            service.delivered_bps(),
             service.last_arrived_send,
             std::cmp::Reverse((
                 kind,
@@ -689,6 +722,10 @@ impl RateEstimator for FrameCc {
         self.finish_probes(now);
     }
 
+    fn frame_observation(&self) -> Option<FrameObservation> {
+        self.observed
+    }
+
     fn take_frame_bound(&mut self) -> Option<u64> {
         self.frame_bound.take()
     }
@@ -789,6 +826,7 @@ impl FrameCc {
             let before = (self.capacity_bps, self.jitter_us);
             let result = self.classify(&span);
             if let Ok(sample) = result {
+                self.remember_frame(closed.at, frame, &span, sample);
                 self.on_sample(sample);
             }
             let outcome = Self::outcome_of(result, &span, false);

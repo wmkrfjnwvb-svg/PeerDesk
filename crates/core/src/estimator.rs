@@ -667,6 +667,15 @@ pub struct ClosedService {
     pub last_recv: Time,
 }
 
+impl ClosedService {
+    /// 只算已经确认的原包，分母保留排队、往返和等待报告的完整本地窗口。
+    /// 使用宽整数，历史服务的选择顺序和预算读取共用同一精度。
+    pub(crate) fn delivered_bps(self) -> u128 {
+        let elapsed = self.available_at.since(self.first_send).max(1);
+        u128::from(self.arrived_bytes) * 8_000_000 / u128::from(elapsed)
+    }
+}
+
 /// 画面与探测组分别拥有原始包身份。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceSource {
@@ -676,12 +685,51 @@ pub enum ServiceSource {
     Probe(u32),
 }
 
+/// 已采纳的逐帧原始观测。区分瓶颈、可独立验证的下界和仅供调速的下界。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameEvidence {
+    /// 收包明显慢于发包，采纳的是收包速率。
+    Capacity,
+    /// 原片全到且本地发送跨度可测。
+    LowerBound,
+    /// 成批发出依赖计划节奏，或只有部分原片到达。
+    Unconfirmed,
+}
+
+/// 一条采纳事实。报告和交网用发送端本地时钟，速率未做平滑或利用率折扣。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameObservation {
+    /// 原始画面帧号，不含探测或补发。
+    pub frame: u32,
+    /// 已确认原片的最晚交网时刻。
+    pub sent_at: Time,
+    /// 首次可以使用该测量的本地时刻。
+    pub available_at: Time,
+    /// 原始样本速率（比特每秒）。
+    pub bps: u64,
+    /// 证据的性质。
+    pub kind: FrameEvidence,
+}
+
+impl FrameObservation {
+    /// 反馈只决定何时可见，不能把等待反馈的时间加到有效期上。
+    pub(crate) fn valid_at(self, now: Time, age: u64) -> bool {
+        self.sent_at <= self.available_at
+            && self.available_at <= now
+            && now.since(self.sent_at) <= age
+    }
+}
+
 /// 码率估计器：产品只有 [`EstimatorKind::FrameV1`]；以后的 AI 模型也实现它，在同一套端到端测试里和它比较。
 pub trait RateEstimator: Send + std::fmt::Debug {
     /// 名字，用在报告和特征记录里。
     fn name(&self) -> &'static str;
     /// 当前码率（比特每秒）。
     fn rate_bps(&self) -> u64;
+    /// 本地交网时间最新的逐帧原始观测。无观测时不能据此证明容量。
+    fn frame_observation(&self) -> Option<FrameObservation> {
+        None
+    }
     /// 只读查询policy年龄窗口内保留的历史已完成服务，不保证当前容量。
     /// 资格要求available_at <= now、last_arrived_send <= now，年龄为now-last_arrived_send；
     /// 精确max_age_us边界有效，完整本地窗口available_at-first_send必须为正。

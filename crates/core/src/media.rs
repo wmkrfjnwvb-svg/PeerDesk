@@ -15,7 +15,7 @@ mod network;
 pub mod repair;
 pub mod reports;
 pub use flight::Pending;
-use network::{Effects, Network};
+use network::{Effects, FeedbackUpdate, Network};
 
 use std::collections::VecDeque;
 
@@ -937,9 +937,80 @@ impl MediaSender {
         self.start_probe.is_some()
     }
 
+    /// 关键帧比最后采纳的样本新时，先查它实际取得的服务。仅有控制 ACK 才退回旧样本。
+    fn scale_rate(&self, now: Time) -> Option<u64> {
+        let target = self.rate_bps();
+        if self.codec != Codec::H264 || !self.reports {
+            return Some(target);
+        }
+        let Some(sample) = self
+            .network
+            .frame_observation()
+            .filter(|s| s.frame < self.last_key)
+        else {
+            return Some(target);
+        };
+        // 例如实测恰在保持区间，无需调速，但本次交付已发生。它只给已有目标封顶，
+        // 不抬码率、不授予独立下界资格，也不改变关键帧耗时保护。
+        let age = self.cfg.policy.rate_stale_after_us;
+        if let Some(delivered) = self.network.delivered_on_frame(self.last_key, now, age) {
+            return Some(target.min(delivered));
+        }
+        if sample.kind != crate::estimator::FrameEvidence::Unconfirmed && sample.valid_at(now, age)
+        {
+            Some(target.min(sample.bps))
+        } else {
+            None
+        }
+    }
+
+    /// 逐包报告先更新原始证据，再处理本次确认，最后消费一次性探测机会。
+    fn apply_feedback(
+        &mut self,
+        now: Time,
+        feedback: &Feedback,
+        ext: Extension,
+        update: FeedbackUpdate,
+    ) {
+        self.apply_network(now, update.effects);
+        // 静止升级在 observe 内判断。先撤销旧资格，原片缺口不需要构成调速样本。
+        if self.codec == Codec::H264 && (update.observation.is_some() || update.newer_gap) {
+            self.scale.withdraw_confirmation();
+        }
+        self.observe(now, feedback, ext);
+        // 先执行真实 ACK/loss，再决定是否启动探测。升档只允许独立的后继原片实测。
+        if let Some(bound) = update.frame_bound_bps {
+            if !update.newer_gap
+                && update.observation.is_some_and(|s| {
+                    s.frame > self.last_key
+                        && s.kind == crate::estimator::FrameEvidence::LowerBound
+                        && s.valid_at(now, self.cfg.policy.rate_stale_after_us)
+                })
+            {
+                self.on_frame_bound(now, bound);
+            } else {
+                self.probe_on_bound(now, bound);
+            }
+        }
+    }
+
+    /// 独立的媒体下界可以证明像素预算，报告里的最大值另供起探使用。
+    fn on_frame_bound(&mut self, now: Time, bound_bps: u64) {
+        if self.codec == Codec::H264 && !self.key_pending() {
+            // 直接通知单条下界时由调用者给出证据时间。逐包路径用同一条原片记录的速率与时间。
+            let (bps, sent) = self
+                .network
+                .frame_observation()
+                .map_or((bound_bps, now), |s| (s.bps, s.sent_at));
+            self.scale
+                .confirm_pixels(bps, sent.plus(self.cfg.policy.rate_stale_after_us));
+        }
+        self.probe_on_bound(now, bound_bps);
+    }
+
     /// 测完一帧，链路至少 `bound_bps`：还在等的起步探测，这一帧证明链路是起步码率的 2 倍以上就开始探。
     /// 证明不了的帧不下结论（可能是抖动拉长了一帧），接着等下一帧，到 [`START_PROBE_WAIT_MAX_US`] 为止。
-    fn on_frame_bound(&mut self, now: Time, bound_bps: u64) {
+    fn probe_on_bound(&mut self, now: Time, bound_bps: u64) {
         let Some(p) = self.start_probe.filter(|p| p.started.is_none()) else {
             return;
         };
@@ -1488,7 +1559,9 @@ impl MediaSender {
         let (lost, feedback) = std::mem::take(&mut self.notes);
         let key_pending = self.key_pending();
         let before = self.scale.permille();
-        let scale_permille = self.scale.decide(now, self.rate_bps(), key_pending);
+        let scale_permille = self
+            .scale_rate(now)
+            .map_or(before, |rate| self.scale.decide(now, rate, key_pending));
         if scale_permille != before {
             self.event(format!(
                 "编码分辨率 {before}‰ → {scale_permille}‰：原尺寸关键帧按码率 {} kbps 估计送得完",
@@ -1788,12 +1861,7 @@ impl MediaSender {
             (f, e, n, None)
         };
         let update = self.network.feedback(now, report.as_ref(), self.rtt_us);
-        self.apply_network(now, update.effects);
-        self.observe(now, &feedback, ext);
-        // 容量测量已由估计器处理；先执行真实 ACK/loss，再决定本次触发是否获准探测。
-        if let Some(bound) = update.frame_bound_bps {
-            self.on_frame_bound(now, bound);
-        }
+        self.apply_feedback(now, &feedback, ext, update);
         let requests = repair::Requests::split(&nacks, self.probe_ids, &self.recent);
         self.flight
             .report(now, &requests.progress, &requests.missing);
@@ -1919,6 +1987,10 @@ impl MediaSender {
             in_flight: self.in_flight(),
             limit,
         };
+        // 先记下在途期间的损失。同一份反馈可以同时结束这幅关键帧。
+        if self.codec == Codec::H264 && self.key_pending() && feedback.loss_permille != 0 {
+            self.scale.note_key_loss();
+        }
         // 还没开始起步探测就看到明显丢包：不探（有丢包的链路上探测结果不准，码率一下提上去之后在丢包里来回降：
         // 微软轨迹 ms-02560，8 Mbps、12% 随机丢包，卡顿 0 → 3 次）
         if self.start_probe.is_some_and(|p| p.started.is_none())
@@ -2513,6 +2585,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod idle_restore;
+    mod scale_evidence;
+    mod scale_supply;
     mod stage_feedback;
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。
