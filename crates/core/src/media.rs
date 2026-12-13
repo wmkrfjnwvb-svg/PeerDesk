@@ -10,6 +10,7 @@
 mod early_reports;
 mod first_flight;
 mod reference_pair;
+mod timeout_repair;
 use first_flight::{FirstFlight, Start};
 use reference_pair::ReferencePair;
 
@@ -611,6 +612,7 @@ pub struct MediaSender {
     /// 不按交给节奏器的时间算——节奏器排一秒的时候，按交出时间算会每个往返再塞一份同样的包，
     /// 节奏器里全是重复的重传（2026-11 微软轨迹 ms-05729 实测：关键帧早送到了，节奏器里还有 164 KB 重传）。
     resent: BTreeMap<(u32, u16), Option<Time>>,
+    pending_repair: Option<timeout_repair::PendingRepair>,
     rtt_us: u64,
     last_obs: Option<Observation>,
     /// 最近一次测量证实码率估计的时刻（见 [`Self::rate_stale`]）。
@@ -704,6 +706,7 @@ impl MediaSender {
             recent: VecDeque::new(),
             stage_identities: None,
             resent: BTreeMap::new(),
+            pending_repair: None,
             rtt_us: 0,
             last_obs: None,
             rate_seen: None,
@@ -1868,9 +1871,8 @@ impl MediaSender {
             let (f, e, n) = decode_feedback(buf)?;
             (f, e, n, None)
         };
-        if let Some(report) = report {
+        let resolved = if let Some(report) = report {
             let results = self.history.resolve(&report);
-            self.record_pair_gaps(&results);
             if let Start::Sending(flight) = &mut self.startup {
                 let before = flight.pace;
                 flight.report(now, &results);
@@ -1882,7 +1884,10 @@ impl MediaSender {
             self.rate.on_report(now, &results, self.rtt_us);
             self.drain_notes(now);
             self.take_probe_results(now);
-        }
+            results
+        } else {
+            Vec::new()
+        };
         self.observe(now, &feedback, ext);
         if matches!(self.startup, Start::Sending(_)) && !self.key_pending() {
             self.startup = Start::Delivered;
@@ -1893,8 +1898,8 @@ impl MediaSender {
         }
         // 整帧重传（接收端一个分片都没收到这一帧）：展开成这一帧的全部数据分片，按同样的规则补发
         let mut nacks = nacks;
-        if self.reports {
-            self.prioritize_reference(now, feedback.floor, &mut nacks);
+        if !resolved.is_empty() {
+            self.prioritize_reference(now, feedback.floor, &mut nacks, &resolved);
         }
         let requested = &nacks;
         let nacks: Vec<(u32, u16)> = nacks
@@ -1956,6 +1961,7 @@ impl MediaSender {
                 }
             }
         }
+        self.watch_repair(now, &nacks);
         for (i, (frame, frag)) in nacks.iter().copied().enumerate() {
             if resent_bytes >= allowance.max(1) {
                 // 有要补的分片这一轮发不出去：网络受限。只是“接收端在要重传”不算：要补的马上就发了，发送端没被拦着；
@@ -2010,6 +2016,11 @@ impl MediaSender {
                 self.resent.insert((frame, frag), None);
             }
         }
+        self.record_repairs(&out);
+        Ok(out)
+    }
+
+    fn record_repairs(&mut self, out: &[Outgoing]) {
         self.stats.retransmitted = self
             .stats
             .retransmitted
@@ -2019,7 +2030,6 @@ impl MediaSender {
             .stats
             .wire_bytes
             .saturating_add(u64::try_from(wire).unwrap_or(u64::MAX));
-        Ok(out)
     }
 
     /// 记一条决定（最多攒 64 条，会话每秒取走），时间是最近一次交进来的时间（见 `clock`）。
@@ -2145,6 +2155,7 @@ impl MediaSender {
     }
 
     fn observe(&mut self, now: Time, feedback: &Feedback, ext: Extension) {
+        self.pending_repair = None;
         let limit = self.send_limit(now);
         let obs = Observation {
             feedback: *feedback,

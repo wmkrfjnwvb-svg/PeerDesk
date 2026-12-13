@@ -155,3 +155,131 @@ fn queued_repair_is_not_requeued_by_duplicate_feedback() {
     }
     assert_eq!(requested, vec![(2, 0), (3, 0)]);
 }
+
+impl PairLoss {
+    // 这次有帧头，只缺第 0 片。原片、校验和第一份重传未到达。接收端
+    // 在重传在途时还请求一次，随后两个反馈周期全部丢失。
+    fn stalled_fragment() -> Self {
+        let mut path = Self::new();
+        path.tx.cfg.max_payload = VIDEO_HEADER_LEN + RS_PARITY_PREFIX + 10;
+        let frame = path
+            .tx
+            .on_frame(Time(100_000), &Screen::new(16, 16, 2), true, 50_000)
+            .unwrap();
+        assert!(frame.len() >= 3);
+        for packet in frame {
+            let lost = packet.flags & FLAG_PARITY != 0 || packet.fragment == Some((2, 0));
+            path.packet(Time(100_000), &packet, lost);
+        }
+        let request = path.rx.feedback_datagram(Time(148_000));
+        assert_eq!(decode_feedback_v2(&request).unwrap().1, vec![(2, 0)]);
+        let repeated = path.rx.feedback_datagram(Time(168_000));
+        let retry = path
+            .tx
+            .on_feedback_datagram(Time(173_000), &request)
+            .unwrap();
+        assert_eq!(retry.len(), 1);
+        path.packet(Time(173_000), &retry[0], true);
+        assert!(path
+            .tx
+            .on_feedback_datagram(Time(193_000), &repeated)
+            .unwrap()
+            .is_empty());
+        path.tx.cfg = cfg();
+        path.send(Time(200_000), 3, false);
+        path
+    }
+}
+
+#[test]
+fn repeated_gap_and_feedback_silence_recover_a_lost_retry_once() {
+    let mut path = PairLoss::stalled_fragment();
+    assert!(path.tx.take_timeout_repair(Time(232_999)).is_none());
+    // 提前一拍会把已送达但 ACK 还在路上的重传再次发出。
+    assert!(path.tx.take_timeout_repair(Time(242_000)).is_none());
+    assert_eq!(path.tx.timeout_repair_due(), Some(Time(255_500)));
+    assert!(path.tx.take_timeout_repair(Time(255_499)).is_none());
+    let retry = path
+        .tx
+        .take_timeout_repair(Time(255_500))
+        .expect("one packet while feedback is silent");
+    assert_eq!(retry.fragment, Some((2, 0)));
+    assert_eq!(retry.kind, PacketKind::Retransmit);
+    assert!(path.tx.take_timeout_repair(Time(260_000)).is_none());
+    path.packet(Time(262_000), &retry, false);
+    let ack = path.rx.feedback_datagram(Time(300_000));
+    assert_eq!(decode_feedback_v2(&ack).unwrap().0.floor, 3);
+    assert!(path
+        .tx
+        .on_feedback_datagram(Time(325_000), &ack)
+        .unwrap()
+        .is_empty());
+    assert!(path.tx.take_timeout_repair(Time(345_000)).is_none());
+    assert_eq!(path.tx.stats().retransmitted, 2);
+}
+
+#[test]
+fn new_feedback_queueing_and_superseded_retries_cancel_blind_repair() {
+    let mut session = PairLoss::stalled_fragment();
+    let no_gap = session.rx.feedback(Time(190_000));
+    session.tx.on_feedback(Time(215_000), &no_gap);
+    assert!(session.tx.take_timeout_repair(Time(265_000)).is_none());
+
+    let mut session = PairLoss::stalled_fragment();
+    session.tx.rtt_us = 100_000;
+    assert!(session.tx.take_timeout_repair(Time(265_000)).is_none());
+
+    let mut session = PairLoss::stalled_fragment();
+    session.tx.resent.insert((2, 0), None);
+    assert!(session.tx.take_timeout_repair(Time(265_000)).is_none());
+
+    let mut session = PairLoss::stalled_fragment();
+    session.tx.last_key = 3;
+    assert!(session.tx.take_timeout_repair(Time(265_000)).is_none());
+}
+
+#[test]
+fn a_later_request_cannot_reorder_a_gap_from_an_older_report() {
+    let (mut path, first) = PairLoss::block();
+    let (ack, requests, report) = decode_feedback_v2(&first).unwrap();
+    let early = encode_feedback_v2(&ack, &[], report.as_ref());
+    assert!(path
+        .tx
+        .on_feedback_datagram(Time(231_666), &early)
+        .unwrap()
+        .is_empty());
+    let late = encode_feedback_v2(&ack, &requests, None);
+    let packets = path.tx.on_feedback_datagram(Time(251_666), &late).unwrap();
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].fragment, Some((3, 0)));
+}
+
+#[test]
+fn expired_or_unreachable_fragments_still_wait_for_an_explicit_request() {
+    for deadline in [150_000, 170_000] {
+        let mut path = PairLoss::stalled_fragment();
+        path.tx.cfg.deadline_us = deadline;
+        // 原片在 100 ms 出队。现在已过 156 ms，单程至少还要估算 25 ms。
+        assert!(path.tx.take_timeout_repair(Time(256_000)).is_none());
+        assert_eq!(path.tx.timeout_repair_due(), None);
+        assert_eq!(path.tx.stats().retransmitted, 1);
+        // 时限只约束主动补发。对端仍在等这片时保留原有处理。
+        let request = path.rx.feedback_datagram(Time(240_000));
+        let retry = path
+            .tx
+            .on_feedback_datagram(Time(265_000), &request)
+            .unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].fragment, Some((2, 0)));
+    }
+}
+
+#[test]
+fn feedback_timeout_does_not_exceed_the_existing_flight_limit() {
+    let mut path = PairLoss::stalled_fragment();
+    path.tx.unacked.back_mut().unwrap().2 = 64_000;
+    assert!(path.tx.in_flight_full(Time(256_000)));
+    assert!(path.tx.take_timeout_repair(Time(256_000)).is_none());
+    assert_eq!(path.tx.timeout_repair_due(), None);
+    assert_eq!(path.tx.stats().retransmitted, 1);
+}

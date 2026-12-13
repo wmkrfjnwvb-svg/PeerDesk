@@ -564,6 +564,7 @@ impl<'a> Pair<'a> {
         };
         [
             Some(self.next_feedback),
+            self.tx.timeout_repair_due().map(|due| due.max(self.now)),
             Some(self.next_tick),
             self.pacer
                 .next_due(self.now, self.tx.pacing_bps(self.pacing)),
@@ -831,6 +832,9 @@ impl<'a> Pair<'a> {
         self.release_decoded()?;
         let now = self.now;
         let controlling = self.profile.start();
+        if let Some(packet) = self.tx.take_timeout_repair(now) {
+            self.pacer.push(vec![packet]);
+        }
         if self.next_tick <= now {
             self.tx.on_tick(now);
             self.drain_journal(false);

@@ -674,6 +674,7 @@ impl Accepted {
 
         let end = loop {
             video_share.set(encoding || !pacer.is_empty());
+            let repair_due = media.timeout_repair_due();
             tokio::select! {
                 // 按顺序检查：先处理收到的数据报（输入、反馈）和控制消息，最后才采集、编码下一帧。
                 // 编码可能要好几毫秒；不这样排，编码期间到达的输入要排在后面。
@@ -881,6 +882,16 @@ impl Accepted {
                         pacer.push_probe(cluster);
                     }
                     if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                }
+                _ = async {
+                    if let Some(due) = repair_due {
+                        tokio::time::sleep(Duration::from_micros(due.since(link.now()))).await;
+                    }
+                }, if repair_due.is_some() => {
+                    if let Some(packet) = media.take_timeout_repair(link.now()) {
+                        pacer.push(vec![packet]);
+                        if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                    }
                 }
                 _ = pace_tick.tick(), if !pacer.is_empty() => {
                     if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
