@@ -42,6 +42,8 @@ pub mod gpu_quirks;
 pub mod h264_dec;
 pub mod hw_chain;
 pub mod qp;
+#[cfg(feature = "h264-refine-audit")]
+pub mod refine_audit;
 pub mod slice_qp;
 #[cfg(feature = "soft")]
 pub mod soft;
@@ -2758,6 +2760,16 @@ mod tests {
             frames
         };
         let plain = run();
+        #[cfg(feature = "h264-refine-audit")]
+        {
+            let (audited, steps) = refine_audit::capture(1, run).unwrap();
+            assert_eq!(audited, plain);
+            assert_eq!(steps.len(), 1, "拦截后只在独立副本上试编一次");
+            let step = &steps[0];
+            assert_eq!((step.frame_id, step.at_us, step.limit), (2, 200_000, 0));
+            assert!(step.submitted > 0 && step.bytes > 0);
+            assert!(!step.key);
+        }
         let (traced, log) = with_h264_encode_log(run);
         assert_eq!(plain, traced);
         let lines: Vec<_> = log.lines().collect();
