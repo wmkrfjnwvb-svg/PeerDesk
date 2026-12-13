@@ -167,6 +167,20 @@ mod tests {
     }
 
     #[test]
+    fn withholding_confirmation_requires_both_temporal_and_packet_logs() {
+        let parse = |flags: &[&str]| {
+            let mut args: Vec<String> = flags.iter().map(ToString::to_string).collect();
+            args.extend(["x.world".to_owned(), "out".to_owned()]);
+            inputs(&args).is_some()
+        };
+        let hold = "--withhold-confirmations";
+        assert!(!parse(&[hold, "--departures"]));
+        assert!(!parse(&["--temporal", hold]));
+        assert!(!parse(&["--temporal", hold, "--departures", hold]));
+        assert!(parse(&[hold, "--temporal", "--departures"]));
+    }
+
+    #[test]
     fn departures_are_independent_of_temporal_and_duplicates_are_invalid() {
         let args = ["--departures", "a.world", "out"].map(String::from);
         let (_, _, opts) = inputs(&args).unwrap();
