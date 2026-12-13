@@ -865,6 +865,23 @@ mod tests {
         assert_eq!(grace(51_000, 230_000, u64::MAX), 102_000);
     }
 
+    #[test]
+    fn a_new_original_restarts_the_inactivity_clock_without_spending_the_repair_round() {
+        // 累计发送已超过 250 ms，接收端仍持续取得新原片。不能把整个组帧期
+        // 锚定在发送 t=0 的第一片，也不能侵占最后一次补洞所需的往返。
+        let mut flight =
+            FirstFlight::new(35_709, 700_000, 30_000_000, FlightPolicy::BoundedProgress)
+                .with_capture_time(Time::ZERO)
+                .initial_window(51_000, 1_000_000);
+        let batch = simultaneous(52_000);
+        flight.report(Time(282_000), &batch[..2]);
+        let extra = |room| flight.resend_delay(Time::ZERO, 51_000, room);
+        assert!(extra(199_000) >= 298_000);
+        assert_eq!(extra(55_000), 286_000);
+        assert_eq!(extra(51_000), 102_000);
+        assert_eq!(extra(0), 102_000);
+    }
+
     fn calibrated_flight(limit: u64) -> FirstFlight {
         FirstFlight::new(35_709, 700_000, limit, FlightPolicy::Calibrated)
             .with_capture_time(Time::ZERO)
