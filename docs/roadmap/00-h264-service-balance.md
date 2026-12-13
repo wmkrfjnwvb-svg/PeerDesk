@@ -27,3 +27,74 @@
 只对最新发布且仍活跃的非空 H.264 帧，若它是在比上一份非空任务更高的链路目标下开编，检查它自己的包体是否独自超过上一份任务目标换算的速率窗及两帧下限。超过则仍按现有在途阻塞处理。若它本身放得下，其他小帧继续共同使用当前总窗。帧结算、过期和新发布沿用已有生命周期，不增加等待时限。空编码不推进记录。两次任务间无提速时不干预。容量采样、估计、节奏、编码预算、尺度、回执语义和严格比较都不改。
 
 固定前缀预计只会拦下前两行。后续须用真实回放复核。若其中一个对照有新退步或目标相对主表有任何退步，也拒绝。避免把某一项等待缩短当成整体通过。
+
+## 两场在首次干预时不能区分
+
+原回放的 02703/11 和 05729/11 给出了比上面两个对照更强的限制。两边在 7299927 的已记录输入一致，不能靠这些输入为其中一个世界单独选择策略。
+
+- `acdc58b` 观察版两份 `events.log` 前 2181 行逐字节相同。之后序号 420 的重传在 7467185 交网，02703 成功入队，05729 随机丢失。这是仿真观察值，发送端当时不知道。两边前 428 次出队仍完全相同。
+- 排除仿真队列和显示，只看 `G E R P A M S`，第 1687 条才分开。原片序号 413 的处理时刻为 7507235 和 7506585，报告内的发送、到达时间相同。此时距离拟干预的开编已经过去至少 206658。这个比较只保证记录覆盖的事实相同。
+- 开启实验后，两个世界的序号 401 都由原片变为帧 80 的重传。帧 80 在 7324575 显示，7366463 正向结算。帧 81 到 7366593 才开编，比冻结版 05729/11 的 7333260 还晚一拍，两边均在 7473975 显示。两边前 430 次出队依然完全相同。反馈序号 204 在 7460000 生成，02703 在 7485903 处理，05729 在观察窗内未见处理。不能根据未来的丢失或反馈是否到达倒推开编规则。
+- 05729/2 与历史版的 1838 次发包中只有 20 次交网时间不同，最大相差 5439。包用途、长度、队列丢弃和随机丢失标志都相同。共同的 311 条原帧测量按帧号核对，结算后的容量、目标和累计样本数全部相同。新版还在 32387464 测完没有后继的第 391 帧，目标不变。
+
+首个开编判断只能改变当时是否叠发。后续发生丢包、请求与反馈后，恢复方式还由补片调度和实际交付决定。此前对同一判断反复加限制，不能独立承担两个世界后续的恢复差异。
+
+## 单因素结果，拒绝
+
+`75e058c` 加入默认关闭的 `h264-burst-window` 和两个测试。大帧用例在 `before.over_window()` 处按预期失败，多帧合计较大的对照通过。`1f7f7cd` 的 `BurstHistory` 只在非空发布时更新，保留最近任务目标及提速前的目标。最近待结算帧的活跃期仍按原有进度和请求判断。快照只读，额外条件在 `Admission::over_window` 中判断。
+
+[五场原始输出](evidence/2026-12-13/service-balance/burst.csv)的箭头从主表指向开关开启版。两份比较均用 `scripts/paired-compare.py --strict` 原门槛。`09235/12` 和 `05729/2` 与主表除 `wall_ms` 外所有字段相同。前者已有的三段静止失守仍在，没有新增。
+
+|世界|冻结次数|最长等待 ms|重传片数|历史退步项|相对主表退步项|
+|---|---:|---:|---:|---:|---:|
+|02683/4|16 → 15|906.2 → 654.0|226 → 222|16 → 13|7|
+|05729/11|6 → 4|575.8 → 266.3|395 → 305|18 → 5|2|
+|09235/12|0 → 0|139.8 → 139.8|622 → 622|13 → 13|0|
+|02703/11|2 → 2|264.7 → 249.7|266 → 272|5 → 6|6|
+|05729/2|9 → 9|535.7 → 535.7|348 → 348|0 → 0|0|
+|合计||||52 → 37|15|
+
+- 02683/4 从序号 114 起改在 4799952 交网。17566491 的输入在 17674990 出现新画面，原等候 906243 缩到 108499。但 12499875 的输入等候从 280529 增到 653990。帧 128、129 分别有 12、11 次排队丢弃，129 在 12729447 被否定，关键帧 130 又有 3 次排队丢弃，13153865 才显示。该场画面时延 p95 从 207.5 升至 221.9 ms，停顿从 4 增到 6。
+- 05729/11 的模糊从 18138 降到 12450 ms，但按帧和按时间的码率中位均从 834 降到 797 kbps。02703/11 多出一次停顿、模糊从 12335 增到 12536 ms。不能据最长等待改善合入。
+- 定向 37 测通过。扩大到 `media:: framecc:: cc::report::` 时，默认 122 通过、5 失败，开关版 124 通过、5 失败。两边失败的名称和断言左右值完全相同，涉及 `ownership_a_raw_narrow_observation_limits_a_still_high_smoothed_posterior`、`ownership_a_weak_lower_bound_does_not_certify_a_higher_startup_prior`、`ownership_packet_evidence_uses_the_existing_freshness_boundary`、`packet_bounds_keep_the_existing_full_size_capacity_boundary`、`packet_capacity_evidence_releases_an_ack_limited_startup`。未修改这些升档断言。两种配置的 core Clippy 均通过。
+
+## 复验
+
+从本实验分支根目录以 Bash 运行。两次严格比较都应拒绝，扩大筛选均应留下上述五项失败。五个原世界按哈希取出，不改世界内容。
+
+```bash
+lab=$(mktemp -d)
+mkdir "$lab/worlds"
+ev=docs/roadmap/evidence/2026-12-13/service-balance
+for key in $(tail -n +2 "$ev/burst.csv" | cut -d, -f1); do
+  cp "crates/e2e/bench/ms144/worlds/$key.world" "$lab/worlds/"
+done
+cargo test --release --locked -j1 -p peerdesk-core --features h264-burst-window --lib -- \
+  burst_window media::admission media::flight framecc --test-threads=1
+cargo run --release --locked -j1 -p peerdesk-e2e --features peerdesk-core/h264-burst-window \
+  --example batch -- --jobs 1 --out "$lab/result.csv" "$lab/worlds"
+for ref in docs/roadmap/evidence/2026-12-13/pre-fix.csv crates/e2e/bench/ms144/baseline.csv; do
+  awk -F, 'NR==FNR {ids[$1]=1;next} $1 in ids' "$lab/result.csv" "$ref" > "$lab/ref.csv"
+  python3 -IB scripts/paired-compare.py --strict "$lab/ref.csv" "$lab/result.csv"
+done
+for mode in default experiment; do
+  opts=()
+  if [[ "$mode" == experiment ]]; then opts=(--features h264-burst-window); fi
+  cargo clippy --release --locked -j1 -p peerdesk-core "${opts[@]}" --tests -- -D warnings
+  cargo test --release --locked -j1 -p peerdesk-core "${opts[@]}" --lib -- \
+    media:: framecc:: cc::report:: --test-threads=1
+done
+```
+
+核对相同前缀时，按[交付回放](00-delivery-control.md)重新导出 `acdc58b` 的观察日志，世界列表取 `585ee80ec37407b8 c8699f6bd667384b`。从对应目录运行以下命令。两份日志的前缀 SHA-256 均为 `0a5a7317b76aaa5b7c6c71e7887671b15cf252b815659a3fe305d84559ea69e7`。
+
+```bash
+for key in 585ee80ec37407b8 c8699f6bd667384b; do
+  head -n2181 "$key/events.log" | sha256sum
+  sed -n '2182p' "$key/events.log"
+  awk -F, '$1 ~ /^(G|E|R|P|A|M|S)$/ && ++n==1687{print;exit}' "$key/events.log"
+  head -n429 "$key/pacing.csv" | sha256sum
+done
+```
+
+在实验分支用 `cargo run --release --locked -p peerdesk-e2e --features peerdesk-core/h264-burst-window --example trace -- --departures <原世界> <目录>` 各跑一遍，`pacing.csv` 含表头前 431 行的 SHA-256 均为 `74866681b59a47e18e702eea82cd062adcd54cc367e841d095d433add57c4ff9`。
