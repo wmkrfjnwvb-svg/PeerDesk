@@ -91,6 +91,22 @@ pub const MIN_BURST_PACKETS: u64 = 4;
 /// 一个包按这么大估计突发额度的下限。
 const PACKET_BYTES: u64 = 1200;
 
+/// 普通队列按载荷字节记账。探测组另行计时，不扣这里的额度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Credit {
+    pub queued_packets: usize,
+    pub before: i64,
+    pub ready: i64,
+    pub after: i64,
+}
+
+/// 一次真实出队与同一次结算。多次调用可有相同时间戳。
+#[derive(Debug)]
+pub struct Dispatch {
+    pub packets: Vec<Outgoing>,
+    pub credit: Credit,
+}
+
 /// 视频分片的发送队列加令牌桶；探测组按自己的速率插在前面发。
 #[derive(Debug, Clone)]
 pub struct Pacer {
@@ -218,11 +234,31 @@ impl Pacer {
 
     /// 取出现在可以发的分片（`rate_bps` 是发送速率）。有探测组时先发探测包。
     pub fn pop_ready(&mut self, now: Time, rate_bps: u64) -> Vec<Outgoing> {
+        self.dispatch(now, rate_bps).packets
+    }
+
+    /// 同一条出队路径向仿真提供回填前、回填后、出队后的值。
+    pub fn dispatch(&mut self, now: Time, rate_bps: u64) -> Dispatch {
+        let before = self.tokens;
+        let queued_packets = self.queue.len();
         self.refill(now, rate_bps);
-        let mut out = Vec::new();
-        if self.pop_probes(now, &mut out) {
-            return out;
+        let ready = self.tokens;
+        let mut packets = Vec::new();
+        if !self.pop_probes(now, &mut packets) {
+            self.pop_media(&mut packets);
         }
+        Dispatch {
+            packets,
+            credit: Credit {
+                queued_packets,
+                before,
+                ready,
+                after: self.tokens,
+            },
+        }
+    }
+
+    fn pop_media(&mut self, out: &mut Vec<Outgoing>) {
         while self.tokens > 0 {
             let Some(o) = self.queue.pop_front() else {
                 break;
@@ -232,7 +268,6 @@ impl Pacer {
                 .saturating_sub(i64::try_from(o.body.len()).unwrap_or(i64::MAX));
             out.push(o);
         }
-        out
     }
 
     /// 下一个分片（或探测包）什么时候能发；都空时为 `None`。
