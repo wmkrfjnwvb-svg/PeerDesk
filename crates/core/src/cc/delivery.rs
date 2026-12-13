@@ -46,6 +46,15 @@ impl Window {
         }
     }
 
+    /// 逐包回执可能从中途开始，或者最早的原片已不在新鲜样本内。
+    pub(crate) fn covers_start(&self, sample: Evidence, first_seq: u32) -> bool {
+        self.history.len() == sample.packets
+            && self
+                .history
+                .first_key_value()
+                .is_some_and(|(&(_, seq), _)| seq == first_seq)
+    }
+
     /// 首批同刻交网时，把批内序列化和之后原包的接收跨度分开计。
     /// 两段都扣掉已经到达的首包，只取两者较慢的实测速率，不推算空闲容量。
     pub(crate) fn initial_service(&self, sample: Evidence) -> Option<u64> {

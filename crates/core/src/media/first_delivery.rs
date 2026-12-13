@@ -14,6 +14,7 @@ pub(super) struct Prefix {
     originals: Window,
     since: Option<Time>,
     newest_ack: Option<Time>,
+    first_original: Option<u32>,
     loss: bool,
     constrained: bool,
 }
@@ -39,6 +40,7 @@ impl Prefix {
             originals: Window::default(),
             since: None,
             newest_ack: None,
+            first_original: None,
             loss: false,
             constrained: false,
         }
@@ -49,6 +51,11 @@ impl Prefix {
             until: now.plus(rtt_us),
             originals: self.originals,
         }
+    }
+
+    /// 第一份反馈可能整份丢失，最早收到的回执未必对应最早交网的原片。
+    pub fn original_sent(&mut self, seq: u32) {
+        self.first_original.get_or_insert(seq);
     }
 
     pub fn observe(&mut self, now: Time, packets: &[PacketResult]) {
@@ -76,6 +83,12 @@ impl Prefix {
         if sample.send_us < START_PROBE_SPAN_US {
             return;
         }
+        // 首批陈旧或开头的回执整份遗失时，余下短窗也不能作为新一轮探测的证明。
+        if self.since.is_none() {
+            self.loss |= self
+                .first_original
+                .is_some_and(|seq| !self.window.covers_start(sample, seq));
+        }
         // 缺片只禁止这个窗口探高。后续必须有新交网的一整窗原片，不能复用旧收据。
         // 若发现排队增长，整张首图不再探高。不能按幸存原片的吞吐再扣一次重传占用。
         if sample.receive_us > sample.send_us.saturating_add(MIN_SPAN_US) {
@@ -84,7 +97,7 @@ impl Prefix {
             let rate = self.pace.saturating_mul(sample.send_us) / sample.receive_us;
             // 只在首窗的无损原片上区分初始批次串行化与持续积压。
             // 两段交付都快于当前节奏时，至多采用较慢一段的实测，不额外探高。
-            let ceiling = if self.since.is_none() && !self.loss {
+            let ceiling = if self.since.is_none() && self.first_original.is_some() && !self.loss {
                 self.window
                     .initial_service(sample)
                     .unwrap_or_default()
@@ -160,21 +173,43 @@ mod tests {
         // 首批和后续原片分别 4800 B / 36 ms，按既有接收时间戳精度保守计量。
         let packets = initial_train();
         let mut batched = Prefix::new(875_000, 100_000, 30_000_000, 250_000);
+        batched.original_sent(0);
         batched.observe(Time(300_000), &packets);
         assert_eq!(batched.pace, 1_059_310);
         let mut split = Prefix::new(875_000, 100_000, 30_000_000, 250_000);
+        split.original_sent(0);
         split.observe(Time(180_000), &packets[..5]);
         split.observe(Time(350_000), &packets[5..]);
         assert_eq!(split.pace, batched.pace);
         split.observe(Time(355_000), &packets);
         assert_eq!(split.pace, batched.pace);
         let mut capped = Prefix::new(875_000, 100_000, 1_000_000, 250_000);
+        capped.original_sent(0);
         capped.observe(Time(300_000), &packets);
         assert_eq!(capped.pace, 1_000_000);
     }
 
     #[test]
+    fn service_uses_real_packet_numbers_and_requires_fresh_evidence() {
+        let mut packets = initial_train();
+        for packet in &mut packets {
+            packet.sent.seq += 37;
+        }
+        let mut f = Prefix::new(875_000, 100_000, 30_000_000, 250_000);
+        f.original_sent(37);
+        f.original_sent(38);
+        f.observe(Time(300_000), &packets);
+        assert_eq!(f.pace, 1_059_310);
+        let mut stale = Prefix::new(875_000, 100_000, 30_000_000, 250_000);
+        stale.original_sent(37);
+        stale.observe(Time(1_000_001), &packets);
+        assert_eq!(stale.pace, 875_000);
+    }
+
+    #[test]
     fn initial_serialization_rejects_feedback_holes_batching_and_slow_tail() {
+        let mut leading = initial_train();
+        leading.remove(0);
         let mut gap = initial_train();
         gap.remove(3);
         let mut lost = initial_train();
@@ -185,8 +220,9 @@ mod tests {
         reordered[2].recv_time = Some(Time(108_000));
         let mut slow = initial_train();
         slow[8].recv_time = Some(Time(181_000));
-        for packets in [gap, lost, grouped, reordered, slow] {
+        for packets in [leading, gap, lost, grouped, reordered, slow] {
             let mut f = Prefix::new(875_000, 100_000, 30_000_000, 250_000);
+            f.original_sent(0);
             f.observe(Time(300_000), &packets);
             assert!(f.pace <= 875_000);
         }

@@ -52,6 +52,9 @@ impl Network {
     }
 
     pub fn sent(&mut self, packet: SentPacket, total: Option<NonZeroU32>) {
+        if let (Some(first), Some(1)) = (&mut self.first, packet.frame) {
+            first.original_sent(packet.seq);
+        }
         self.history.on_sent(packet);
         self.estimator.on_sent(packet.send_time, &packet);
         if let Some((frame, count)) = packet.frame.zip(total) {
