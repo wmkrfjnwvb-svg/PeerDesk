@@ -1,0 +1,11 @@
+ms-09235 seed=12 recoveries 0 → 3
+ms-09235 seed=12 keyframes 2 → 5
+ms-09235 seed=12 sent_bytes 6544229 → 8617664
+ms-09235 seed=12 retransmitted 630 → 852
+ms-09235 seed=12 net_lost 798 → 1005
+ms-09235 seed=12 picture_latency_p50_ms 29.5 → 29.8
+ms-09235 seed=12 blurry_ms 1558 → 2005
+ms-09235 seed=12 shown_psnr_p10_mean 39.04 → 38.20
+ms-09235 seed=12 sharp_ms[4] 0 → 342
+ms-09235 seed=12 sharp_ms[8] 0 → 35
+10 项退化，拒绝通过
