@@ -32,6 +32,27 @@ class RetryEvidence(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return list(csv.DictReader(result.stdout.splitlines()))
 
+    def waiting(self, through=100, again=False):
+        def defer(seq, at):
+            return (f"{at},retry,{seq},12,fragment=7 reason=awaiting_receipt sent_us=22 wait_us=1 "
+                    "used_bytes=0 allowance_bytes=90 capped=0\n"
+                    f"{at},feedback,{seq},NA,requested=1 unsent=0 early=1 capped=0 scheduled=0\n")
+        self.put("feedback", "seq,processed_us,scheduled,arrivals\n43,21,12:7,\n"
+                 f"44,23,,{through}:20\n41,24,12:7,\n" + ("45,23,,100:21\n" if again else ""))
+        self.put("debug", "at_us,event,seq,frame_id,detail\n" +
+                 report(43, 21, 11, 10) + defer(44, 23) +
+                 (defer(45, 23) if again else "") + report(41, 24, 22, 2))
+
+    def test_an_advanced_copy_can_wait_for_one_uncovered_feedback(self):
+        self.waiting()
+        self.assertEqual([r["seq"] for r in self.events()], ["101", "102"])
+
+    def test_already_covered_or_repeated_waits_are_rejected(self):
+        self.waiting(101)
+        self.assertNotEqual(self.invoke().returncode, 0)
+        self.waiting(again=True)
+        self.assertNotEqual(self.invoke().returncode, 0)
+
     def test_local_decision_and_receiver_clock_stay_distinct(self):
         first, second = self.events()
         self.assertEqual((first["report"], first["sent_us"], first["seq"]), ("43", "11", "101"))

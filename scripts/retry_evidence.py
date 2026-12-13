@@ -30,7 +30,21 @@ def details(folder):
             yield row, fields
 
 
-def requested(folder):
+def check_deferred(report, batch, outstanding):
+    for row, info in batch:
+        if info["reason"] != "awaiting_receipt":
+            continue
+        key = row["frame_id"], info["fragment"], info["sent_us"]
+        copy = outstanding.pop(key, None)
+        verify(copy is not None, f"补片 {key} 未交网或已延后")
+        arrivals = report.get("arrivals")
+        verify(arrivals, f"反馈 {report['seq']} 缺少覆盖范围")
+        through = int(arrivals.split("|")[-1].split(":")[0])
+        verify(0 < (copy - through) % (1 << 32) < (1 << 31),
+               f"反馈 {report['seq']} 已覆盖补片 {copy}")
+
+
+def requested(folder, outstanding):
     reports = {r["seq"]: r for r in rows(folder, "feedback", "seq processed_us scheduled")
                if r["processed_us"] != "NA"}
     batch = []
@@ -42,6 +56,7 @@ def requested(folder):
             continue
         report = reports.pop(seq)
         selected = check_report(report, info, batch)
+        check_deferred(report, batch, outstanding)
         yield from selected
         batch.clear()
     verify(not reports and not batch, "反馈表与调试表未配对")
@@ -67,10 +82,10 @@ def check_report(report, summary, batch):
         if reason in ("unknown_frame", "unknown_fragment", "original_queued", "retry_queued"):
             totals["unsent"] += 1
             continue
-        verify(reason in ("schedule", "too_early"), f"未知决定 {reason}")
+        verify(reason in ("schedule", "too_early", "awaiting_receipt"), f"未知决定 {reason}")
         age = int(row["at_us"]) - int(info["sent_us"])
         wait = int(info["wait_us"])
-        verify(age >= 0 and wait > 0 and (age >= wait) == (reason == "schedule"), f"反馈 {seq} 补片时限不符")
+        verify(age >= 0 and wait > 0 and (age < wait) == (reason == "too_early"), f"反馈 {seq} 补片时限不符")
         if reason == "schedule":
             totals["scheduled"] += 1
             selected.append((row, info))
@@ -106,7 +121,8 @@ def audit(folder):
             previous[key] = packet["at_us"]
         if packet["kind"] == "rtx":
             retries.setdefault(key, deque()).append(packet)
-    for row, info in requested(folder):
+    outstanding = {}
+    for row, info in requested(folder, outstanding):
         key = row["frame_id"], info["fragment"]
         verify(previous.get(key) == info["sent_us"], f"{key} 上次交网时刻不符")
         packet = retries[key].popleft() if retries.get(key) else None
@@ -114,6 +130,7 @@ def audit(folder):
         if packet:
             seq, departed, wire = packet["seq"], packet["at_us"], packet["wire_bytes"]
             verify(int(departed) >= int(row["at_us"]), f"补片 {seq} 出队早于调度")
+            outstanding[(*key, departed)] = int(seq)
             arrived = arrivals.get(seq, "NA")
             verify(arrived == "NA" or int(arrived) >= int(departed), f"补片 {seq} 到达早于交网")
         previous[key] = departed
