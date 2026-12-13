@@ -3271,6 +3271,93 @@ mod tests {
         assert_eq!(tx.scale.decide(Time(400_000), 1_050_000, false), 1000);
     }
 
+    // 两帧的长度、首帧确认时刻和后继帧发送跨度取自回放。中间的变化帧省略，
+    // 用分片真实出队和逐包报告区分整帧交付、单批、丢片与只收到控制确认。
+    fn scale_after_repaired_key(bytes: usize, span_us: u64, loss: bool, elapsed: u64) -> u16 {
+        let mut tx = MediaSender::detached(
+            SenderConfig {
+                start_bps: 1_000_000,
+                profile: Profile::WIRELESS,
+                ..SenderConfig::default()
+            },
+            Codec::H264,
+        );
+        tx.set_reports(true);
+        tx.set_fec(Fec::Rs);
+        tx.screen_changed(Time::ZERO);
+        let key = tx.start_frame(Time::ZERO, 51_000);
+        let out = tx
+            .finish_frame(
+                Time::ZERO,
+                &key,
+                Some(ownership_key_payload(5_148, (640, 360))),
+                false,
+            )
+            .unwrap();
+        let mut seq = 0;
+        for packet in &out {
+            tx.on_packet_sent(Time::ZERO, seq, packet);
+            seq += 1;
+        }
+        let ack = Feedback {
+            floor: key.frame_id,
+            delivered: 1,
+            loss_permille: 500,
+            ..Feedback::default()
+        };
+        tx.on_feedback_datagram(Time(127_366), &encode_feedback_v2(&ack, &[], None))
+            .unwrap();
+        let start = Time(333_330);
+        let job = tx.start_frame(start, 51_000);
+        assert_eq!(job.scale_permille, 500);
+        let delta = EncodedFrame {
+            payload: vec![0; bytes],
+            key: false,
+            qp: None,
+        };
+        let out = tx.finish_frame(start, &job, Some(delta), false).unwrap();
+        let mut report = ArrivalReport {
+            base_seq: seq,
+            arrivals: Vec::new(),
+        };
+        for (index, packet) in out.iter().enumerate() {
+            let offset = if index == 0 { 0 } else { span_us };
+            tx.on_packet_sent(start.plus(offset), seq, packet);
+            if packet.flags & FLAG_PARITY == 0 {
+                let recv = start.plus(30_000 + u64::try_from(index).unwrap() * 1_250);
+                report.arrivals.push((!loss || index != 1).then_some(recv));
+            }
+            seq += 1;
+        }
+        let delivered = Feedback {
+            floor: job.frame_id,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        let now = start.plus(elapsed);
+        tx.on_feedback_datagram(now, &encode_feedback_v2(&delivered, &[], Some(&report)))
+            .unwrap();
+        assert!(!tx.key_pending());
+        tx.start_frame(now, 51_000).scale_permille
+    }
+
+    #[test]
+    fn repaired_key_allows_an_intact_successor_with_measured_service() {
+        assert_eq!(scale_after_repaired_key(10_316, 9_459, false, 72_107), 1000);
+    }
+
+    #[test]
+    fn repaired_key_rejects_incomplete_small_slow_or_batched_successors() {
+        for (bytes, span, lost, elapsed) in [
+            (10_316, 9_459, true, 72_107),
+            (5_147, 3_000, false, 60_000),
+            (10_316, 9_459, false, 150_000),
+            (10_316, 0, false, 72_107),
+        ] {
+            assert_eq!(scale_after_repaired_key(bytes, span, lost, elapsed), 500);
+        }
+    }
+
     /// 比旧ACK速率稍高、但还不足以承担原尺寸的下界，不能凭启动目标强行升级。
     #[test]
     fn a_sub_full_size_packet_bound_does_not_release_the_ack_guard() {
