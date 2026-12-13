@@ -42,7 +42,7 @@
 
 ## 仿真接手的最短路径
 
-**新增数据已合并**。先读[00 新数据交接](00-network.md#新数据交接)。`python3 -I scripts/pack_network_samples.py` 离线校验 9 张实测表，`python3 -I scripts/mmsys_start400.py target/start400` 生成含原 75 场的独立启动输入。以下步骤说明旧套件和后续正式验收。新数据尚未参与性能判定。
+**新增数据已合并**。先读[00 新数据交接](00-network.md#新数据交接)。`python3 -I scripts/pack_network_samples.py` 离线校验 9 张实测表，`python3 -I scripts/mmsys_start400.py target/start400` 生成含原 75 场的独立启动输入。以下步骤说明旧套件和后续正式验收。[4fc78650 全集观测](../../crates/e2e/bench/mmsys-startup/observations/replay-4fc78650/README.md)已完成，新增输入未替换冻结门槛。
 
 先看[微软仿真覆盖报告](00-network.md#微软仿真覆盖报告)。75 个代表窗口覆盖 18 类网络、9 档带宽。默认 130 场中 101 场沿用配对真值，29 场含合成网络输入。扩展前先查[七项覆盖缺口与复验建议](00-network.md#七项覆盖缺口与复验建议)，尤其注意高速链路和发送上限的区别。
 
@@ -138,4 +138,5 @@ cargo test --release --locked -p peerdesk-e2e --no-fail-fast -- --test-threads=2
 |2026-12-13|首图归档与诊断 `c2dcacc5`|保留 75 场的 3 份实验、默认 130 场的 190 条阶段输出及世界哈希。逐组与一键真实 H.264 回放的三份 CSV 逐字节一致，严格比较整体退出 2。干净目录中全部 Python 测试 98 项通过，八个仿真工具 1,133 条语句全部覆盖。四项默认 E2E 和五项核心库失败未消除|
 |2026-12-13|08 仅观看 `3b64377a`，合并提交 `95a1819d`|已合并。除文档外与 `fc284b47` 一致。仅文档发生冲突。见[权限、验证范围与手测](08-acceptance.md)|
 |2026-12-13|01 恢复 `18401c95`，合入前 `95a1819d`|已合并。修正退出中代理、进程状态未知、服务器设置异常和启动失败原因丢失。见[回归记录和三端手测](01-acceptance.md)|
+|2026-12-13|00 回放 `v1-codex-sim-replay`|[实测归档](../../crates/e2e/bench/mmsys-startup/observations/replay-4fc78650/README.md)包含启动全开发集、默认套件、外部压力和冻结对照。历史 798 项退化仍在，仅合入数据与文档|
 |2026-12-13|00 扩展数据 `21cb8291`、`4afa445a`|已合并。[新数据交接](00-network.md#新数据交接)。仅整理和核验数据，未修改生产算法、默认场景和冻结基准|
