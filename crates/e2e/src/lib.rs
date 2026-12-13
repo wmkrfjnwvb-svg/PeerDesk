@@ -266,7 +266,13 @@ impl CodecKind {
     }
 
     /// 造一对编码器和解码器。`tag` 是源画面的内容版本，只有 L0.5 用（假后端每交一帧读一次）。
-    fn make(self, s: &Scenario, tag: &Arc<AtomicU64>, feed: &ChangeFeed) -> Result<Codecs, Error> {
+    fn make(
+        self,
+        s: &Scenario,
+        tag: &Arc<AtomicU64>,
+        feed: &ChangeFeed,
+        start: peerdesk_media::verified_idr::ClearStart,
+    ) -> Result<Codecs, Error> {
         let (fps, max_bps, policy) = (s.fps, s.max_bps, &s.policy);
         let (byte_model, byte_noise) = (s.byte_model, s.byte_noise);
         Ok(match self {
@@ -312,9 +318,11 @@ impl CodecKind {
             CodecKind::Tile => (Box::new(TileEncoder::new()), Box::new(TileDecoder::new())),
             CodecKind::H264 => (
                 Box::new(
-                    H264Encoder::with_max_bps(fps, max_bps)
-                        .with_policy(policy)
-                        .with_hardware(software_only),
+                    start.encoder(
+                        H264Encoder::with_max_bps(fps, max_bps)
+                            .with_policy(policy)
+                            .with_hardware(software_only),
+                    ),
                 ),
                 Box::new(H264Decoder::new()?),
             ),

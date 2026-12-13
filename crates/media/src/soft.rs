@@ -40,6 +40,7 @@ pub struct OpenH264Backend {
     rates: Rates,
     // 只保留新编码器第一幅图，任何后续提交都会使它失效。
     reference: Option<Reference>,
+    static_detail: bool,
     /// 测试只替换本实例的 QP 设置步骤，真实编码和 submit 路径照常执行。
     #[cfg(test)]
     qp_setter: Option<fn(&mut Encoder, u8) -> bool>,
@@ -96,6 +97,7 @@ impl OpenH264Backend {
             layer_qp: None,
             rates: Rates { bps: 0, fps: 1 },
             reference: None,
+            static_detail: false,
             #[cfg(test)]
             qp_setter: None,
         }
@@ -159,7 +161,12 @@ impl EncoderBackend for OpenH264Backend {
         self.first = true;
         self.layer_qp = None;
         self.rates = rates;
-        self.enc = Some((size.0, size.1, Self::open(rates)?));
+        let encoder = if self.static_detail {
+            Self::open_with_complexity(rates, Complexity::High)?
+        } else {
+            Self::open(rates)?
+        };
+        self.enc = Some((size.0, size.1, encoder));
         Ok(Reconfigured {
             rebuilt: true,
             keyframe_next: true,
@@ -170,6 +177,10 @@ impl EncoderBackend for OpenH264Backend {
         // 码控关着，码率、帧率只在打开时用来填静态参数：记下来，下次重建时用，现在什么都不用动
         self.rates = rates;
         Ok(())
+    }
+
+    fn enable_static_detail(&mut self) {
+        self.static_detail = true;
     }
 
     fn try_refine(&mut self, input: FrameInput<'_>, ask: FrameAsk) -> Option<EncodedOut> {
@@ -254,11 +265,12 @@ impl EncoderBackend for OpenH264Backend {
             })
             .map_err(failed)?;
         self.reference =
-            (first && key && want > qp::MIN_QP && want <= DEFAULT_LAYER_QP).then(|| Reference {
-                rates: self.rates,
-                qp: want,
-                idr: data.clone(),
-            });
+            (!self.static_detail && first && key && want > qp::MIN_QP && want <= DEFAULT_LAYER_QP)
+                .then(|| Reference {
+                    rates: self.rates,
+                    qp: want,
+                    idr: data.clone(),
+                });
         timing.compute_us = micros_since(computing);
         self.first = false;
         self.enc = Some((width, height, enc));

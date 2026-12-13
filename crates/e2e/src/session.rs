@@ -372,7 +372,14 @@ impl<'a> Pair<'a> {
         let mut profile = Stopwatch::from_env();
         let tag = Arc::new(AtomicU64::new(0));
         let feed = ChangeFeed::default();
-        let (encoder, decoder) = s.codec.make(s, &tag, &feed)?;
+        let start = peerdesk_media::verified_idr::ClearStart::negotiated(
+            s.codec == CodecKind::H264,
+            s.network
+                .base_one_way_us()
+                .saturating_add(spec.extra)
+                .saturating_mul(2),
+        );
+        let (encoder, decoder) = s.codec.make(s, &tag, &feed, start)?;
         // L1 在收包的当场解码；L0.5、L0 走控制端用的延后解码（解码器交给量尺里的 DecodeWorker）
         let (stage, inline): (Box<dyn Stage>, Option<Box<dyn VideoDecoder>>) = match s.codec {
             CodecKind::H264L0 => {
@@ -452,6 +459,8 @@ impl<'a> Pair<'a> {
         // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
         tx.set_reports(true);
         rx.set_reports(tx.reports());
+        start.prepare(&mut tx);
+        start.receiver(&mut rx);
         // 静止时探测（产品里由握手的 PROBE_TRAIN 决定；新版本之间都打开）
         tx.set_idle_probe(true);
         tx.set_start_probe(s.start_probe);

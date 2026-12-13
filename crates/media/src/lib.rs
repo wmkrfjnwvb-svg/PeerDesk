@@ -52,6 +52,8 @@ mod va_libs;
 mod vaapi;
 #[cfg(target_os = "linux")]
 mod vadl;
+#[cfg(feature = "soft")]
+pub mod verified_idr;
 use backend::{EncoderBackend, Finished, FrameAsk, FrameInput, Rates, Submitted};
 use peerdesk_core::error::Error;
 #[cfg(feature = "soft")]
@@ -1243,6 +1245,9 @@ pub struct H264Encoder {
     wide: bool,
     /// 下一帧强制用的 QP（见 [`H264Encoder::coarse_next`]）。
     coarse_qp: Option<u8>,
+    #[cfg(feature = "soft")]
+    verify_start: bool,
+    progressive_detail: bool,
     /// 软件编码刚编完的一帧：补清晰补完了没有（交给 `finish` 定还要不要补）。
     soft_converged: Option<bool>,
     /// 大帧规则的时限（微秒）：关键帧要在这么久里按目标码率发得完。0：不限。
@@ -1354,6 +1359,9 @@ impl H264Encoder {
             frame_id: 0,
             wide: false,
             coarse_qp: None,
+            #[cfg(feature = "soft")]
+            verify_start: false,
+            progressive_detail: false,
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
@@ -2061,6 +2069,12 @@ impl H264Encoder {
             )
         });
         let qp = self.qp.capped(kind, qp);
+        // 高复杂度模式会重算静态残差。逐档改善文字，避免慢链上一次排入整屏的大增量。
+        let qp = if self.progressive_detail && kind == qp::Kind::Refine {
+            qp.max(self.qp.top().unwrap_or(qp).saturating_sub(1))
+        } else {
+            qp
+        };
         // 补清晰补不动了（降一步的量链路一次装不下，见 qp::REFINE_STEP_KEY_TIMES）：这个码率下就算补完，
         // 不再编（否则画面不动也一直按同一个 QP 编空帧）。画面再变时重新开始补。
         if kind == qp::Kind::Refine && !fresh && self.qp.top().is_some_and(|now| qp >= now) {
@@ -2074,14 +2088,31 @@ impl H264Encoder {
             Some(default) if fresh && qp < default.saturating_add(PRIME_ABOVE) => default,
             Some(_) | None => qp,
         };
-        let refine_budget = (kind == qp::Kind::Refine && !self.rate_stale)
-            .then(|| self.refine_step())
-            .flatten()
-            .and_then(|n| usize::try_from(n).ok());
+        let refine_budget =
+            (!self.progressive_detail && kind == qp::Kind::Refine && !self.rate_stale)
+                .then(|| self.refine_step())
+                .flatten()
+                .and_then(|n| usize::try_from(n).ok());
         let SoftOutput {
             frame: first,
             restored_detail,
-        } = self.submit_soft(source, budget, qp, self.force_key || fresh, refine_budget)?;
+        } = match input {
+            #[cfg(feature = "soft")]
+            Input::Rgb(rgb)
+                if self.verify_start
+                    && self.encoded_size.is_none()
+                    && fresh
+                    && size == (rgb.width(), rgb.height()) =>
+            {
+                let (frame, _) = self.verified_start(rgb, budget)?;
+                self.verify_start = false;
+                SoftOutput {
+                    frame,
+                    restored_detail: false,
+                }
+            }
+            _ => self.submit_soft(source, budget, qp, self.force_key || fresh, refine_budget)?,
+        };
         let qp = first.qp.unwrap_or(qp);
         // 多编的那一次是初始化的开销（和打开编码器一样），不算进编码耗时：帧率调节按编码耗时判断 CPU
         // 跟不跟得上，算进去的话每次新开编码器都像 CPU 过载（实测 100 帧时被降到 50 帧）。

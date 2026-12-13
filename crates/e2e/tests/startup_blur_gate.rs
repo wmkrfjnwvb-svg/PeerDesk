@@ -29,7 +29,7 @@ fn first_picture_requires_measured_pixels_and_includes_the_deadline() {
 }
 const WORLD_DIR: &str = "bench/user-startup-2026-12-10/worlds";
 
-fn assert_startup_blur_gate(file: &str, expected_name: &str) {
+fn assert_startup_blur_gate(file: &str, expected_name: &str, end_floor: f64, bytes_limit: u64) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(WORLD_DIR)
         .join(file);
@@ -85,14 +85,76 @@ fn assert_startup_blur_gate(file: &str, expected_name: &str) {
             && first_clear_ms == first_picture_ms,
         "首图 {first_picture_ms} ms，亮度 {first_db:?} dB，首次清晰 {first_clear_ms} ms，模糊期 {blur_after_first_picture_ms} ms。首图须在 1 秒内清晰，原模糊期上限仍为严格小于 500 ms"
     );
+    // dcc89f41 原样回放。首幅变清晰不能牺牲停留后的文字精度，也不能挪用额外流量。
+    assert!(
+        first_phase.end_psnr.is_finite() && first_phase.end_psnr >= end_floor,
+        "静止结束时亮度 PSNR {} dB，低于原值 {end_floor} dB",
+        first_phase.end_psnr
+    );
+    assert!(
+        outcome.sent_bytes <= bytes_limit,
+        "传输 {} 字节，超过原值 {bytes_limit}",
+        outcome.sent_bytes
+    );
 }
 
 #[test]
 fn zero_time_wan_clears_within_500ms_after_first_picture() {
-    assert_startup_blur_gate("570d3221b31545d8.world", "wan-linux-zero-time");
+    assert_startup_blur_gate(
+        "570d3221b31545d8.world",
+        "wan-linux-zero-time",
+        43.760_892_001_508_79,
+        1_075_249,
+    );
 }
 
 #[test]
 fn slow_software_wan_clears_within_500ms_after_first_picture() {
-    assert_startup_blur_gate("cc66a4eff8ad467f.world", "wan-linux-slow-software");
+    assert_startup_blur_gate(
+        "cc66a4eff8ad467f.world",
+        "wan-linux-slow-software",
+        44.990_569_504_908_55,
+        1_120_217,
+    );
+}
+
+#[test]
+fn a_window_switch_after_the_clear_picture_preserves_the_old_response_and_detail() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(WORLD_DIR)
+        .join("cd192d2ff9fc7564.world");
+    let world = World::load(&path).unwrap();
+    assert_eq!(
+        world.scenario.name,
+        "wan-linux-slow-software-postvisible-switch"
+    );
+    let outcome = world.run().unwrap();
+    assert_eq!(outcome.bad, 0);
+    let first = outcome.first_picture_ms.unwrap();
+    assert!(clear_first_picture(first, outcome.first_shown_psnr));
+    assert_eq!(outcome.phases.first().unwrap().sharp_ms, Some(first));
+    let after = outcome.phases.last().unwrap();
+    assert!(after.sharp_ms.is_some_and(|ms| ms <= 491.826));
+    assert!(after.end_psnr >= 44.848_013_751_567_42);
+    assert!(outcome.max_wait_ms <= 525.159);
+    assert!(outcome.freezes <= 1);
+    assert!(outcome.sent_bytes <= 1_519_950);
+}
+
+#[test]
+fn a_slow_encoder_on_the_narrow_link_still_has_a_bounded_clear_picture() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(WORLD_DIR)
+        .join("9d01761e1ce7a25d.world");
+    let world = World::load(&path).unwrap();
+    assert_eq!(world.scenario.name, "narrow-linux-slow-software");
+    let outcome = world.run().unwrap();
+    assert_eq!(outcome.bad, 0);
+    let first = outcome.first_picture_ms.unwrap();
+    assert!((0.0..=3000.0).contains(&first));
+    assert!(outcome
+        .first_shown_psnr
+        .is_some_and(|db| db.is_finite() && db >= peerdesk_e2e::SHARP_DB));
+    assert_eq!(outcome.phases.first().unwrap().sharp_ms, Some(first));
+    assert!(outcome.sent_bytes <= 432_808);
 }
