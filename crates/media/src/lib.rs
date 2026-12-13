@@ -2672,6 +2672,14 @@ impl VideoEncoder for H264Encoder {
         self.timing
     }
 
+    fn retry_unconfirmed_start(&mut self) {
+        if self.native_start && self.force_key && !self.timing.hardware {
+            self.encoded_size = None;
+            self.first_receipt = None;
+            self.key_reason = "首图无回报，重新核验独立帧";
+        }
+    }
+
     fn discard_incomplete_start(&mut self, frame_id: u32) {
         self.on_lost(frame_id);
         if self.native_start && self.frame_id == frame_id && !self.timing.hardware {

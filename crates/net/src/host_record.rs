@@ -294,6 +294,7 @@ mod tests {
             rate_bps: 4_800_000,
             link_bps: 6_000_000,
             first_receipt_bytes: None,
+            retry_unconfirmed_start: false,
             started: Time::ZERO,
             interval_us: 16_666,
         }

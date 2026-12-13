@@ -452,6 +452,8 @@ pub struct FrameJob {
     pub link_bps: u64,
     /// 首图原片的新鲜收据。只供这项任务做单次静止细化判断，不进入持续码率。
     pub first_receipt_bytes: Option<u64>,
+    /// 首图无回报而超时后，未确认新关键帧前的恢复仍按首图要求编码。
+    pub retry_unconfirmed_start: bool,
     /// 这一帧开始编的时刻，和预算按多长的帧间隔摊的码率（微秒，见 [`MediaSender::frame_budget_at`]）。
     /// 这一帧真的发出去时（[`MediaSender::finish_frame`]）记下来，作为下一帧算间隔的起点。
     pub started: Time,
@@ -490,6 +492,9 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     }
     if let Some((floor, mask)) = job.feedback {
         encoder.on_feedback(floor, mask);
+    }
+    if job.retry_unconfirmed_start {
+        encoder.retry_unconfirmed_start();
     }
     encoder.set_scale(job.scale_permille);
     encoder.set_view(job.view);
@@ -593,6 +598,7 @@ pub struct MediaSender {
     refine: bool,
     network: Network,
     native_start: bool,
+    awaiting_first_repair: bool,
     /// 未结算帧只在这里保留，重传数据由 recent 单独持有。
     flight: flight::Flight,
     last_frame: u32,
@@ -688,6 +694,7 @@ impl MediaSender {
             notes: (Vec::new(), None),
             refine: false,
             native_start: false,
+            awaiting_first_repair: false,
             flight: flight::Flight::default(),
             last_frame: 0,
             last_key: 0,
@@ -1510,6 +1517,7 @@ impl MediaSender {
             .is_some_and(|p| p.frame == frame_id && p.unreported())
         {
             self.network.unconfirmed_after = Some(frame_id);
+            self.awaiting_first_repair = true;
         }
         if frame_id == 1
             || self
@@ -1671,6 +1679,7 @@ impl MediaSender {
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
+            retry_unconfirmed_start: self.awaiting_first_repair && !lost.is_empty(),
             lost,
             feedback,
             scale_permille,
@@ -1878,7 +1887,7 @@ impl MediaSender {
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
             sent: vec![None; data_count],
         });
-        let native_start = std::mem::take(&mut self.native_start);
+        let native_start = std::mem::take(&mut self.native_start) || job.retry_unconfirmed_start;
         self.network.first = (native_start && self.reports && encoded.key).then(|| {
             let bytes = out.iter().take(data_count).fold(0u64, |sum, p| {
                 sum.saturating_add(
@@ -2288,6 +2297,9 @@ impl MediaSender {
         }
         while let Some(id) = self.flight.take_through(feedback.floor) {
             let delivered = feedback.confirms(id);
+            if delivered {
+                self.awaiting_first_repair = false;
+            }
             if delivered
                 && self
                     .network

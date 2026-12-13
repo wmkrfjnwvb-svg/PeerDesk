@@ -1818,6 +1818,45 @@ mod tests {
     }
 
     #[test]
+    fn restored_path_rechecks_the_first_visible_idr_after_a_silent_timeout() {
+        let mut s = completion_scenario(
+            "unconfirmed-forward-path",
+            vec![Phase {
+                action: Action::Idle,
+                frames: 360,
+            }],
+            7000,
+        );
+        s.trace = true;
+        s.trace_departures = true;
+        s.native_start = true;
+        let link = |bps| Link {
+            rate_bps: Some(bps),
+            delay_us: 90_000,
+            ..Link::lan()
+        };
+        s.network = NetworkPlan::Layout1(vec![(0, link(2_000)), (6_000_000, link(5_000_000))]);
+        let result = run(&s).unwrap();
+        let (frame, at, psnr) = result
+            .quality
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find_map(|e| match e {
+                quality::Event::Shown {
+                    frame_id,
+                    at_us,
+                    psnr,
+                    ..
+                } => Some((*frame_id, *at_us, *psnr)),
+                _ => None,
+            })
+            .expect("恢复后仍缺首显");
+        assert!(frame > 1 && at >= 6_000_000, "{frame} {at}");
+        assert!(psnr >= 38.0, "首显帧 {frame} 在 {at} 的画质只有 {psnr} dB");
+    }
+
+    #[test]
     fn source_supersedes_only_the_incomplete_first_transfer() {
         let mut s = completion_scenario(
             "switch-in-flight",
