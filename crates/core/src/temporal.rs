@@ -1,5 +1,6 @@
 //! H.264 同源恢复实验。仅协商后的两端才可使用紧凑头。
 mod detail;
+pub mod motion;
 mod region;
 use crate::screen::Screen;
 use region::Damage;
