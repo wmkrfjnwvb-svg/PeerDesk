@@ -73,6 +73,7 @@ impl Hint {
 #[derive(Debug)]
 struct Anchor {
     id: u32,
+    reference_qp: u8,
     qp: u8,
     rgb: Screen,
 }
@@ -89,18 +90,22 @@ impl Filter {
             self.anchor = None;
             return rgb.clone();
         };
-        if let Some(old) = &self.anchor {
+        if let Some(old) = &mut self.anchor {
             let covered = id
                 .checked_sub(old.id)
                 .is_some_and(|n| n > 0 && n <= u32::from(hint.span));
             let same_size = old.rgb.width() == rgb.width() && old.rgb.height() == rgb.height();
             if covered && same_size && old.qp < hint.qp {
-                return blend(&old.rgb, rgb, hint.qp - old.qp);
+                // P 帧只重编部分区域。接收端没有块级 QP 图，尚未追上锚帧前，
+                // 只有量化更粗的新证据可以降低新图权重，避免未更新的块反复变糊。
+                old.reference_qp = old.reference_qp.max(hint.qp);
+                return blend(&old.rgb, rgb, old.reference_qp - old.qp);
             }
         }
         self.anchor = Some(Anchor {
             id,
             qp: hint.qp,
+            reference_qp: hint.qp,
             rgb: rgb.clone(),
         });
         rgb.clone()
@@ -155,6 +160,16 @@ mod tests {
         assert_eq!(filter.present(23, Some(fine), &gray(101)), gray(101));
         let changed = source.measure(24, Arc::new(gray(170)), 51);
         assert_eq!(filter.present(24, Some(changed), &gray(168)), gray(168));
+    }
+
+    #[test]
+    fn a_finer_delta_cannot_make_unchanged_blocks_of_a_coarse_repair_worse() {
+        let mut filter = Filter::default();
+        filter.present(37, Some(Hint { span: 0, qp: 28 }), &gray(110));
+        let repair = filter.present(44, Some(Hint { span: 7, qp: 47 }), &gray(160));
+        // P 帧的 QP 只作用于重编码部分。整个色块仍沿用关键帧的重建值。
+        let skipped = filter.present(45, Some(Hint { span: 8, qp: 36 }), &gray(160));
+        assert_eq!(skipped, repair);
     }
 
     #[test]
