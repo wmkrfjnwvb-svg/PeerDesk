@@ -975,18 +975,20 @@ impl MediaSender {
         update: FeedbackUpdate,
     ) {
         self.apply_network(now, update.effects);
-        // 静止升级在 observe 内判断。同份反馈有新样本，不能先按旧资格升档。
-        if self.codec == Codec::H264 && update.observation.is_some() {
+        // 静止升级在 observe 内判断。先撤销旧资格，原片缺口不需要构成调速样本。
+        if self.codec == Codec::H264 && (update.observation.is_some() || update.newer_gap) {
             self.scale.withdraw_confirmation();
         }
         self.observe(now, feedback, ext);
         // 先执行真实 ACK/loss，再决定是否启动探测。升档只允许独立的后继原片实测。
         if let Some(bound) = update.frame_bound_bps {
-            if update.observation.is_some_and(|s| {
-                s.frame > self.last_key
-                    && s.kind == crate::estimator::FrameEvidence::LowerBound
-                    && s.valid_at(now, self.cfg.policy.rate_stale_after_us)
-            }) {
+            if !update.newer_gap
+                && update.observation.is_some_and(|s| {
+                    s.frame > self.last_key
+                        && s.kind == crate::estimator::FrameEvidence::LowerBound
+                        && s.valid_at(now, self.cfg.policy.rate_stale_after_us)
+                })
+            {
                 self.on_frame_bound(now, bound);
             } else {
                 self.probe_on_bound(now, bound);

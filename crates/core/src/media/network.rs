@@ -28,6 +28,8 @@ pub(super) struct FeedbackUpdate {
     pub frame_bound_bps: Option<u64>,
     /// 本次新采纳的最新原始样本，和报告里供起探使用的最大下界可以来自不同帧。
     pub observation: Option<FrameObservation>,
+    /// 最新实测之后交网的原片，已有至少一片在逐包报告中明确未到。
+    pub newer_gap: bool,
 }
 
 pub(super) struct Network {
@@ -36,6 +38,7 @@ pub(super) struct Network {
     delivery: Option<delivery::Window>,
     last: Option<Observation>,
     rate_seen: Option<Time>,
+    latest_gap: Option<(Time, u32)>,
 }
 
 impl Network {
@@ -46,6 +49,7 @@ impl Network {
             delivery: None,
             last: None,
             rate_seen: None,
+            latest_gap: None,
         }
     }
 
@@ -71,16 +75,28 @@ impl Network {
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self.history.resolve(report);
+            // 对账已去重，只有画面原片带帧号。小帧也能暴露缺口，不能等到调速采纳。
+            // 保留交网顺序而非反馈顺序，防止迟到的旧下界覆盖更新的缺口。
+            let gap = packets
+                .iter()
+                .filter(|p| p.recv_time.is_none())
+                .filter_map(|p| p.sent.frame.map(|frame| (p.sent.send_time, frame)))
+                .max();
+            self.latest_gap = self.latest_gap.max(gap);
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }
             self.estimator.on_report(now, &packets, rtt_us);
             self.effects()
         });
+        let current = self.frame_observation();
         FeedbackUpdate {
             effects,
             frame_bound_bps: self.estimator.take_frame_bound(),
-            observation: self.frame_observation().filter(|s| Some(*s) != previous),
+            observation: current.filter(|s| Some(*s) != previous),
+            newer_gap: current
+                .zip(self.latest_gap)
+                .is_some_and(|(s, gap)| gap > (s.sent_at, s.frame)),
         }
     }
 
