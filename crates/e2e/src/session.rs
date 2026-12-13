@@ -1041,18 +1041,21 @@ impl<'a> Pair<'a> {
                 .frame_path
                 .as_ref()
                 .and_then(|_| self.tx.oldest_unacked());
-            let snapshot = self
-                .frame_path
-                .as_ref()
-                .and_then(|p| p.departures.as_ref())
-                .map(|_| frame_path::debug::Control::read(&self.tx));
-            let again = self.tx.on_feedback_datagram(now, body).unwrap_or_default();
-            if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
-                trace.receipts.processed(now, header.seq, oldest, &again);
-                if let Some(before) = snapshot {
+            let again =
+                if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                    let before = frame_path::debug::Control::read(&self.tx);
+                    let packets = self
+                        .tx
+                        .on_feedback_with_repairs(now, body, |decision| {
+                            trace.debug.retry(now, header.seq, decision);
+                        })
+                        .unwrap_or_default();
+                    trace.receipts.processed(now, header.seq, oldest, &packets);
                     trace.debug.feedback(now, header.seq, before, &self.tx);
-                }
-            }
+                    packets
+                } else {
+                    self.tx.on_feedback_datagram(now, body).unwrap_or_default()
+                };
             if let (Some(path), Some(first), Some(obs)) =
                 (&mut self.frame_path, oldest, self.tx.last_observation())
             {

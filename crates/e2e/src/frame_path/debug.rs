@@ -1,6 +1,7 @@
 //! 诊断只记录在这次调用中实际发生的变化。正向包和反馈包有各自的序号空间。
 //! 禁止在这里传入图像、帧体或输入内容。
 use super::number;
+use peerdesk_core::media::repair::{Decision, Reason};
 use peerdesk_core::media::{
     MediaReceiver, MediaSender, Outgoing, ReceiverStats, SenderStats, FLAG_PARITY,
 };
@@ -66,6 +67,25 @@ impl DebugLog {
                 tx.fec_permille(),
                 tx.fps()
             ),
+        });
+    }
+
+    /// seq 指向反向反馈。frame 和 fragment 指向发送缓存中的正向原片。
+    pub(crate) fn retry(&mut self, at: Time, seq: u32, decision: Decision) {
+        let (why, capped) = match decision.reason {
+            Reason::UnknownFrame => ("unknown_frame", 0),
+            Reason::UnknownFragment => ("unknown_fragment", 0),
+            Reason::OriginalQueued => ("original_queued", 0),
+            Reason::RetryQueued => ("retry_queued", 0),
+            Reason::TooEarly => ("too_early", 0),
+            Reason::Schedule => ("schedule", 0),
+            Reason::Capped(n) => ("capped", n),
+        };
+        let sent = number(decision.sent.map(Time::micros));
+        self.0.push(Event {
+            at, kind: "retry", seq: Some(seq), frame: Some(decision.frame),
+            detail: format!("fragment={} reason={why} sent_us={sent} wait_us={} used_bytes={} allowance_bytes={} capped={capped}",
+                decision.fragment, decision.wait_us, decision.used_bytes, decision.allowance_bytes),
         });
     }
 
@@ -172,7 +192,6 @@ impl DebugLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peerdesk_core::media::repair::{Decision, Reason};
 
     #[test]
     fn one_nack_keeps_the_feedback_sequence_and_the_original_packet_identity() {
