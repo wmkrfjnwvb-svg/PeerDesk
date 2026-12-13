@@ -48,7 +48,12 @@ impl InterCost {
     }
 
     fn available(&self) -> u64 {
-        self.previous
+        // 按最近的采集机会舍入，恰好半拍时选早的一拍。只允许一次输入，
+        // 不认识编码成本时，不能仅凭输入频繁就把缺片恢复当作已完成。
+        if self.previous == 0 {
+            return 0;
+        }
+        self.previous.saturating_add(self.interval_us / 2)
     }
 
     pub(super) fn repair_ready(

@@ -1300,6 +1300,9 @@ impl MediaSender {
                 | FollowingCapture::NewInput
                 | FollowingCapture::Borrowed) => other,
             };
+            if latest.following == FollowingCapture::NewInput {
+                self.inter_cost.input(now, self.governor.fps());
+            }
         }
     }
 
