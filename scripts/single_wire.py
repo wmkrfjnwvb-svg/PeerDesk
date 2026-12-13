@@ -39,12 +39,15 @@ def measure(packets, arrivals, originals, checks):
                 parity=cost["parity"], retry=cost["rtx"], single=single)
 
 
-def audit(root):
+def encoded(root):
     path = root / "encode.log"
     stream = path.open() if path.exists() else gzip.open(root / "encode.log.gz", "rt")
     with stream:
-        kinds = {p["frame_id"]: p["kind"] for p in events(stream)
-                 if p["outcome"] == "encoded"}
+        return events(stream)
+
+
+def audit(root):
+    kinds = {p["frame_id"]: p["kind"] for p in encoded(root) if p["outcome"] == "encoded"}
     arrivals = {int(r["seq"]): int(r["arrived_us"]) for r in read(root, "arrivals")}
     grouped = defaultdict(list)
     for packet in read(root, "pacing"):
