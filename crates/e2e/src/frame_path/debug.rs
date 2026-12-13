@@ -2,6 +2,7 @@
 //! 禁止在这里传入图像、帧体或输入内容。
 use super::number;
 use peerdesk_core::adaptive::Feedback;
+use peerdesk_core::media::budget::Refinement;
 use peerdesk_core::media::repair::{Decision, Reason};
 use peerdesk_core::media::{
     MediaReceiver, MediaSender, Outgoing, ReceiverStats, SenderStats, FLAG_PARITY,
@@ -51,20 +52,31 @@ impl Receive {
 }
 
 impl DebugLog {
-    pub(crate) fn publish(&mut self, at: Time, frame: u32, tx: &MediaSender, packets: &[Outgoing]) {
+    pub(crate) fn publish(
+        &mut self,
+        at: Time,
+        frame: u32,
+        tx: &MediaSender,
+        packets: &[Outgoing],
+        refinement: Option<Refinement>,
+    ) {
         let original = packets
             .iter()
             .filter(|p| p.flags & FLAG_PARITY == 0)
             .count();
         let parity = packets.len().saturating_sub(original);
         let loss = number(tx.last_observation().map(|o| o.feedback.loss_permille));
+        let balance = refinement.map_or_else(String::new, |r| format!(
+            " refine_from={} refine_elapsed_us={} refine_used_B={} refine_share_B={} refine_cap_B={}",
+            r.first_frame, r.elapsed_us, r.payload_bytes, r.share_bytes, r.limit_bytes
+        ));
         self.0.push(Event {
             at,
             kind: "publish",
             seq: None,
             frame: Some(frame),
             detail: format!(
-                "original={original} parity={parity} loss_permille={loss} fec_permille={} fps={}",
+                "original={original} parity={parity} loss_permille={loss} fec_permille={} fps={}{balance}",
                 tx.fec_permille(),
                 tx.fps()
             ),

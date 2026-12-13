@@ -43,6 +43,7 @@ pub struct FrameBudget {
     pub inputs: Inputs,
     pub interval_us: u64,
     pub frame: Share,
+    pub refinement: Option<Refinement>,
     /// 提前消费时连同大帧额度一起约束。不能靠谎报码率过期改变大帧策略。
     pub burst_limit: Option<usize>,
     pub encoder_interval_us: u64,
@@ -126,6 +127,7 @@ impl Inputs {
             inputs: self,
             interval_us,
             frame: self.share(interval_us),
+            refinement: None,
             burst_limit: None,
             encoder_interval_us,
             encoder,
@@ -139,8 +141,20 @@ impl Inputs {
 
 /// 从未确认输入的首次交网到本次开编。只记帧体，画像和纠错已在份额中预留。
 pub(super) struct RefinementWindow {
+    pub first_frame: u32,
     pub elapsed_us: u64,
     pub payload_bytes: u64,
+}
+
+/// 开编时锁定的份额明细。发布时不按后到反馈倒推。
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Refinement {
+    pub first_frame: u32,
+    pub elapsed_us: u64,
+    pub payload_bytes: u64,
+    pub share_bytes: usize,
+    pub limit_bytes: usize,
 }
 
 impl FrameBudget {
@@ -152,11 +166,15 @@ impl FrameBudget {
     // 只限制静止细化的额外份额。保留常规编码器的一拍和正常的帧上限。
     pub(super) fn refine_within(&mut self, window: RefinementWindow) {
         let charge = usize::try_from(window.payload_bytes).unwrap_or(usize::MAX);
-        let left = self
-            .inputs
-            .share(window.elapsed_us)
-            .bytes
-            .saturating_sub(charge);
+        let share_bytes = self.inputs.share(window.elapsed_us).bytes;
+        self.refinement = Some(Refinement {
+            first_frame: window.first_frame,
+            elapsed_us: window.elapsed_us,
+            payload_bytes: window.payload_bytes,
+            share_bytes,
+            limit_bytes: self.frame.bytes,
+        });
+        let left = share_bytes.saturating_sub(charge);
         self.frame.bytes = self.frame.bytes.min(left.max(self.encoder.bytes));
     }
 

@@ -1292,6 +1292,7 @@ impl MediaSender {
             .take_while(|k| k.frame >= input.frame)
             .fold(0u64, |total, k| total.saturating_add(k.bytes));
         Some(budget::RefinementWindow {
+            first_frame: input.frame,
             elapsed_us: now.since(first),
             payload_bytes,
         })

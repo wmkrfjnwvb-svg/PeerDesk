@@ -798,7 +798,13 @@ impl<'a> Pair<'a> {
                     let after = self.tx.stats();
                     if after.frames != before.frames {
                         if let Some(log) = &mut path.departures {
-                            log.debug.publish(now, after.frames, &self.tx, &out);
+                            log.debug.publish(
+                                now,
+                                after.frames,
+                                &self.tx,
+                                &out,
+                                budget.as_ref().and_then(|b| b.plan.refinement),
+                            );
                         }
                         path.inline(
                             after.frames,
@@ -884,6 +890,7 @@ impl<'a> Pair<'a> {
         self.tx
             .set_encode_time(pending.timing.busy_us(service_us), pending.timing.hardware);
         let before = self.tx.stats();
+        let refinement = pending.budget.as_ref().and_then(|b| b.plan.refinement);
         if let (Some(path), Some(encoded)) = (&mut self.frame_path, &pending.encoded) {
             path.encoded(
                 self.now,
@@ -920,7 +927,7 @@ impl<'a> Pair<'a> {
         if self.tx.stats().frames != before.frames {
             if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
                 log.debug
-                    .publish(self.now, pending.job.frame_id, &self.tx, &out);
+                    .publish(self.now, pending.job.frame_id, &self.tx, &out, refinement);
             }
             if let Encoding::Delayed { captures, .. } = &mut self.encoding {
                 captures.insert(pending.job.frame_id, pending.job.started);
