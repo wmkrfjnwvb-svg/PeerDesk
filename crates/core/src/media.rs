@@ -2381,6 +2381,20 @@ impl MediaReceiver {
         flags: u8,
         body: &[u8],
     ) -> Result<Option<Shown<'_>>, Error> {
+        self.on_datagram_observed(now, send_time, seq, flags, body, |_, _, _, _| {})
+    }
+
+    /// 每张有像素输出的图都按解码顺序交给重建器，包括连带释放的中间帧。
+    /// 回调不代表显示。只有返回的最后一张图可提交显示和计时。
+    pub fn on_datagram_observed(
+        &mut self,
+        now: Time,
+        send_time: Time,
+        seq: u32,
+        flags: u8,
+        body: &[u8],
+        mut decoded: impl FnMut(u32, bool, Option<Hint>, &Screen),
+    ) -> Result<Option<Shown<'_>>, Error> {
         let jobs = self.assemble(now, send_time, seq, flags, body)?;
         if jobs.is_empty() {
             return Ok(None);
@@ -2401,7 +2415,8 @@ impl MediaReceiver {
                 Ok(picture) => {
                     self.decoded = Some(job.frame_id);
                     self.log.delivered(job.frame_id);
-                    if picture.is_some() {
+                    if let Some(screen) = picture {
+                        decoded(job.frame_id, job.header.key, job.hint, screen);
                         self.stats.decoded = self.stats.decoded.saturating_add(1);
                         shown = Some((job.frame_id, job.header.key, job.hint));
                     }
@@ -6345,6 +6360,51 @@ mod tests {
         assert!(tx
             .on_feedback_datagram(Time(2_000_000), &[1, 2, 3])
             .is_err());
+    }
+
+    // 05604 滚动时，补齐前一帧的最后一片同时释放两张图。相邻位移要消费两张，
+    // 但显示和计时只能消费最后一张。每次都核对解码器此刻的像素，避免复用最后一张。
+    #[test]
+    fn one_datagram_preserves_decode_order_but_only_shows_the_last_output() {
+        let mut tx = MediaSender::new(
+            SenderConfig {
+                max_payload: 40,
+                ..cfg()
+            },
+            Box::new(FakeEncoder::default()),
+        );
+        tx.set_profile(Profile {
+            fec_permille: 0,
+            ..Profile::STABLE
+        });
+        let mut rx = MediaReceiver::new(Time::ZERO, 1_000_000, Box::new(FakeDecoder::default()));
+        rx.set_keyframe_grace(true);
+        let t = Time(1_000);
+        let mut encode = |color| tx.on_frame(t, &Screen::new(8, 8, color), true, 0).unwrap();
+        let key = encode(1);
+        let first = encode(2);
+        let next = encode(3);
+        let mut decoded = Vec::new();
+        let mut displayed = Vec::new();
+        let stream = key
+            .iter()
+            .chain(first.iter().skip(1))
+            .chain(&next)
+            .chain(first.first());
+        for (seq, packet) in stream.enumerate() {
+            let seq = u32::try_from(seq).unwrap();
+            let shown = rx
+                .on_datagram_observed(t, t, seq, packet.flags, &packet.body, |id, _, _, rgb| {
+                    decoded.push((id, rgb.pixels()[0]));
+                })
+                .unwrap();
+            if let Some(frame) = shown {
+                displayed.push(frame.frame_id);
+            }
+        }
+        assert_eq!(rx.stats().decoded, 3);
+        assert_eq!(displayed, [1, 3]);
+        assert_eq!(decoded, [(1, 1), (2, 2), (3, 3)]);
     }
 
     /// 一个数据报让好几帧一起能解（参考帧补齐了，等它的帧跟着交出）时，前一帧解失败，后面接在它后面的帧

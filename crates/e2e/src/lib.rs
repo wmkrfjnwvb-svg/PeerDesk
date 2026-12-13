@@ -1277,14 +1277,23 @@ impl Stage for PixelStage {
         header: &Header,
         body: &[u8],
     ) -> Option<u32> {
+        let mut reconstructed = None;
         let frame = rx
-            .on_datagram(now, header.send_time, header.seq, header.flags, body)
+            .on_datagram_observed(
+                now,
+                header.send_time,
+                header.seq,
+                header.flags,
+                body,
+                |id, key, hint, rgb| {
+                    if let Some(filter) = &mut self.temporal {
+                        reconstructed = Some(filter.present(id, key, hint, rgb));
+                    }
+                },
+            )
             .ok()
             .flatten()?;
-        self.shown = Some(match &mut self.temporal {
-            Some(filter) => filter.present(frame.frame_id, frame.key, frame.hint, frame.screen),
-            None => Arc::new(frame.screen.clone()),
-        });
+        self.shown = Some(reconstructed.unwrap_or_else(|| Arc::new(frame.screen.clone())));
         Some(frame.frame_id)
     }
 
