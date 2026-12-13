@@ -59,6 +59,8 @@ pub struct FpsGovernor {
 }
 
 impl FpsGovernor {
+    pub(crate) fn begin_refinement(&mut self) {}
+    pub(crate) fn resume_motion(&mut self) {}
     /// 创建，从 `max_fps` 开始，档位按办公策略。
     #[must_use]
     pub fn new(max_fps: u32) -> Self {
@@ -260,6 +262,48 @@ impl FpsGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "h264-fit-purpose")]
+    #[test]
+    fn refinement_can_slow_itself_without_spending_the_next_input_rate() {
+        let mut g = FpsGovernor::new(10);
+        for i in 0..6 {
+            g.begin_refinement();
+            g.on_frame(Time(i * 200_000), 0, false, 2_890, 419, Some(38));
+        }
+        assert_eq!(g.fps(), 5);
+        g.resume_motion();
+        assert_eq!(g.fps(), 10);
+        assert!(!g.due(Time(1_050_000)));
+        assert!(g.due(Time(1_100_000)));
+        assert_eq!(g.overflowing_for(Time(1_100_000)), 0);
+        for i in 0..3 {
+            g.resume_motion();
+            g.on_frame(
+                Time(1_100_000 + i * 100_000),
+                0,
+                false,
+                2_890,
+                419,
+                Some(38),
+            );
+        }
+        assert_eq!(g.fps(), 8);
+    }
+
+    #[cfg(feature = "h264-fit-purpose")]
+    #[test]
+    fn restoring_motion_keeps_a_new_cpu_limit() {
+        let mut g = FpsGovernor::new(30);
+        g.begin_refinement();
+        g.cpu_fps = 10;
+        for i in 0..3 {
+            g.on_frame(Time(i * 200_000), 0, false, 2_890, 419, Some(38));
+        }
+        g.resume_motion();
+        assert_eq!(g.limits().fit_fps, 30);
+        assert_eq!(g.fps(), 10);
+    }
 
     #[test]
     fn supply_snapshot_keeps_both_limits_and_does_not_consume_events() {
