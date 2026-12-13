@@ -10,6 +10,7 @@
 pub mod budget;
 mod flight;
 mod overlap;
+mod protection;
 pub use flight::Pending;
 
 use std::collections::{BTreeMap, VecDeque};
