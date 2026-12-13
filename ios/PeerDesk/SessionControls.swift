@@ -104,28 +104,37 @@ enum RemoteAccess {
     case pending, control, viewOnly, restricted
 }
 
+enum SessionPhase: Equatable {
+    case connecting, reconnecting(Int), switching, verifying, waitingForFrame, ready
+}
+
 struct SessionControls {
     private var verified = false
     private(set) var generation: Int64?
     private var offered: MonitorList?
-    private var switchingFrom: Int64?
-    var switching: Bool { switchingFrom != nil }
-    var awaitingFrame: Bool { switching && verified && restricted != nil }
-    var authenticated: Bool { verified && !switching }
+    private var latestGeneration: Int64 = 0
+    private(set) var switching = false
+    private(set) var phase = SessionPhase.connecting
+    var ready: Bool { phase == .ready }
     var monitors: MonitorList? { access == .pending ? nil : offered }
     private var restricted: Bool?
     private var localViewOnly = false
     private(set) var inputID = UUID()
     private(set) var typing = false
 
+    // 新连接的首帧可能早于主线程轮询。此刻旧授权不能用于新图层。
+    func canPresent(_ streamID: Int64?) -> Bool {
+        ready && streamID == generation
+    }
+
     var access: RemoteAccess {
-        guard authenticated, let restricted else { return .pending }
+        guard ready, let restricted else { return .pending }
         if restricted { return .restricted }
         return localViewOnly ? .viewOnly : .control
     }
 
     private var advertised = DisplayAvailability.none
-    var available: DisplayAvailability { authenticated ? advertised : .none }
+    var available: DisplayAvailability { ready ? advertised : .none }
     private(set) var frameRate = FrameRate.auto
     private(set) var resolution = StreamResolution.auto
     private(set) var quality = PictureQuality.auto
@@ -133,24 +142,39 @@ struct SessionControls {
 
     mutating func receive(_ event: SessionEvent) {
         switch event {
-        case .connected(_, let generation): beginConnection(generation)
-        case .reconnecting: beginConnection(nil)
+        case .connected(_, let next):
+            beginConnection(.verifying)
+            if let next, next > latestGeneration {
+                generation = next
+                latestGeneration = next
+            }
+        case .reconnecting(let attempt): beginConnection(.reconnecting(attempt))
         case .monitors(let list):
             if list.generation == generation { offered = list }
         case .viewOnly(let required):
             if restricted != required {
                 restricted = required
                 resetInput()
+                checkAccess()
             }
-        case .peer: verified = true
+        case .peer:
+            verified = true
+            checkAccess()
         case .display(let snapshot): advertised = snapshot
         case .ended: self = Self()
         case .quality, .notice, .unknown: break
         }
     }
 
-    private mutating func beginConnection(_ next: Int64?) {
-        generation = next
+    private mutating func checkAccess() {
+        if phase == .verifying, generation != nil, verified, restricted != nil {
+            phase = .waitingForFrame
+        }
+    }
+
+    private mutating func beginConnection(_ next: SessionPhase) {
+        phase = next
+        generation = nil
         verified = false
         offered = nil
         advertised = .none
@@ -161,15 +185,17 @@ struct SessionControls {
     mutating func selectMonitor(generation: Int64, index: Int, send: (Int64, Int32) -> Bool) -> Bool {
         guard let monitors, generation == monitors.generation, index != monitors.active,
               monitors.screens.indices.contains(index), send(generation, Int32(index)) else { return false }
-        switchingFrom = generation
-        beginConnection(nil)
+        switching = true
+        beginConnection(.switching)
         return true
     }
 
     /// 画布只报告已经挂载的图层。握手和首帧可以任意先后到达。
     mutating func activateFrame(_ id: Int64) {
-        guard awaitingFrame, let previous = switchingFrom, id > previous, id == generation else { return }
-        switchingFrom = nil
+        guard phase == .waitingForFrame, id == generation else { return }
+        resetInput()
+        phase = .ready
+        switching = false
     }
 
     // 同一轮轮询可能包含断线和完整的新握手。即使最终权限相同，旧触点和按键也不能跨连接。
@@ -191,7 +217,7 @@ struct SessionControls {
     }
 
     mutating func setViewOnly(_ enabled: Bool, send: (Bool) -> Bool) -> Bool {
-        guard authenticated, restricted == false else { return false }
+        guard ready, restricted == false else { return false }
         if enabled == localViewOnly { return true }
         guard send(enabled) else { return false }
         localViewOnly = enabled

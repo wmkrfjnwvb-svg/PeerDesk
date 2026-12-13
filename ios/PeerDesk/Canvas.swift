@@ -72,8 +72,13 @@ final class DesktopView: UIView, UIKeyInput {
 
     @objc private func tick() {
         refresh()
-        if let stream, session?.controls.switching == true, stream.layer.sampleBufferRenderer.status == .rendering {
-            session?.activateFrame(stream.generation)
+        // 首个关键帧可能早于认证事件。仅在等待期间检查渲染器当前的图像，不读取像素内容。
+        if let stream, let session, session.controls.phase == .waitingForFrame,
+           window != nil, !geometry.rect.isEmpty, stream.layer.superlayer === layer {
+            let renderer = stream.layer.sampleBufferRenderer
+            if renderer.status == .rendering, renderer.displayedPixelBuffer() != nil {
+                session.activateFrame(stream.generation)
+            }
         }
         if !touchIDs.isEmpty && session?.controls.access == .control {
             forward(0, [], ProcessInfo.processInfo.systemUptime)
