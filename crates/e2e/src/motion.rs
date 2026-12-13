@@ -1,5 +1,7 @@
 //! 高刷单阶段实验。只在显式调用此入口时接管源时钟，不生成旧世界的结果指纹。
 mod clock;
+#[cfg(test)]
+mod legacy;
 use crate::encode_time::EncodeTime;
 use crate::{session, world, Action, CodecKind, Outcome, Scenario};
 pub(crate) use clock::Clock;
