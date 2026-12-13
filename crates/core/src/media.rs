@@ -784,6 +784,9 @@ impl MediaSender {
         // （探测包不算：它不是应用要发的量，算进去的话一组探测就把“应用受限”顶掉、接着的一轮被中止）
         if !matches!(out.kind, PacketKind::Probe(_)) {
             self.alr.on_sent(now, size);
+            if let Start::Sending(flight) = &mut self.startup {
+                flight.last_wire = Some(now);
+            }
         }
         if let PacketKind::Probe(id) = out.kind {
             let p = &mut self.stats.probes;
@@ -883,6 +886,15 @@ impl MediaSender {
             self.idle_verdict(ProbeVerdict::TimedOut, "到时间没有结果");
         }
         if self.idle_probe && self.next_probe.is_some_and(|t| now >= t) {
+            // 编码完成不代表节奏器已发空。只在真正发生冲突时按最后一个实发包
+            // 重排计时器。没有后续发送时，丢失 ACK 也不能永久阻止空闲探测。
+            if let Start::Sending(flight) = &self.startup {
+                let due = flight.idle_deadline(IDLE_PROBE_FIRST_US);
+                if due.is_some_and(|at| at > now) {
+                    self.next_probe = due;
+                    return;
+                }
+            }
             self.stats.probes.idle_sent = self.stats.probes.idle_sent.saturating_add(1);
             self.probing_at = now;
             self.probing_late = false;
@@ -2784,6 +2796,42 @@ mod tests {
         tx.last_frame = 1;
         tx.set_start_probe(false);
         assert!(tx.wants_frame());
+    }
+
+    #[test]
+    fn a_slow_first_picture_is_not_an_idle_link() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_reports(true);
+        tx.set_idle_probe(true);
+        let packets = tx
+            .on_frame(Time::ZERO, &Screen::new(16, 16, 3), true, 40_000)
+            .unwrap();
+        let mut flight = FirstFlight::new(233_714, 700_000, 30_000_000)
+            .with_capture_time(Time::ZERO)
+            .initial_window(180_000, 1_000_000);
+        let sample: Vec<_> = (0..8_u32)
+            .map(|seq| crate::cc::report::PacketResult {
+                sent: SentPacket {
+                    seq,
+                    frame: Some(1),
+                    kind: PacketKind::Media,
+                    size: 1_190,
+                    send_time: Time(u64::from(seq) * 10_000),
+                },
+                recv_time: Some(Time(100_000 + u64::from(seq) * 13_600)),
+            })
+            .collect();
+        flight.report(Time(400_000), &sample);
+        tx.startup = Start::Sending(flight);
+        let sent = Time(IDLE_PROBE_FIRST_US - 1);
+        tx.on_packet_sent(sent, 0, &packets[0]);
+        tx.on_tick(Time(IDLE_PROBE_FIRST_US));
+        assert!(tx.take_probes().is_empty(), "原片还在发，不应追加空闲探测");
+        tx.startup = Start::Delivered;
+        tx.on_tick(sent.plus(IDLE_PROBE_FIRST_US - 1));
+        assert!(tx.take_probes().is_empty());
+        tx.on_tick(sent.plus(IDLE_PROBE_FIRST_US));
+        assert_eq!(tx.take_probes().len(), 1, "真正空闲后仍能探测");
     }
 
     #[test]

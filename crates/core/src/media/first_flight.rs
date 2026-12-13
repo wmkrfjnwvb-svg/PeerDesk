@@ -13,9 +13,57 @@ pub(super) enum Start {
     Draining(Time),
 }
 
+// 长窗记录首图期间实际交付的字节。与短窗一样，接收端最早同刻的一批
+// 没有占用其后的跨度。乱序到达的更早包会让原起点变成普通交付。
+#[derive(Debug)]
+struct Delivery {
+    first: Time,
+    last: Time,
+    initial_bytes: u64,
+    bytes: u64,
+}
+
+impl Delivery {
+    fn new(at: Time) -> Self {
+        Self {
+            first: at,
+            last: at,
+            initial_bytes: 0,
+            bytes: 0,
+        }
+    }
+
+    fn add(&mut self, at: Time, size: u32) {
+        if at < self.first {
+            self.first = at;
+            self.initial_bytes = 0;
+        }
+        if at == self.first {
+            self.initial_bytes = self.initial_bytes.saturating_add(u64::from(size));
+        }
+        self.last = self.last.max(at);
+        self.bytes = self.bytes.saturating_add(u64::from(size));
+    }
+
+    fn bps(&self) -> Option<u64> {
+        self.bytes
+            .saturating_sub(self.initial_bytes)
+            .saturating_mul(8_000_000)
+            .checked_div(self.last.since(self.first))
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct FirstFlight {
     pub pace: u64,
+    pub last_wire: Option<Time>,
+    steady_rate: Option<u64>,
+    missing: bool,
+    first_send: Option<Time>,
+    wire: u64,
+    initial_pace: u64,
+    one_way_us: u64,
+    delivery: Option<Delivery>,
     ceiling: u64,
     constrained: bool,
     window_loss: bool,
@@ -32,9 +80,18 @@ impl FirstFlight {
     pub fn new(wire: u64, start: u64, limit: u64) -> Self {
         // 按实际分片量算出 200 ms 发完需要的速率。它只是探测上界。
         let ceiling = wire.saturating_mul(40).min(limit).max(1);
+        let pace = (start.saturating_mul(5) / 4).min(ceiling).max(1);
         Self {
-            pace: (start.saturating_mul(5) / 4).min(ceiling).max(1),
+            pace,
             ceiling,
+            last_wire: None,
+            steady_rate: None,
+            missing: false,
+            first_send: None,
+            wire,
+            initial_pace: pace,
+            one_way_us: 0,
+            delivery: None,
             constrained: false,
             window_loss: false,
             loss_without_stretch: false,
@@ -55,6 +112,7 @@ impl FirstFlight {
     // 按 RFC 9002 §7.2 的初始窗口和 §7.7 的节奏计算。这里只取其数量级作首图原片探测上限，
     // 不增加传输层的拥塞窗口。原速率已能在一次往返送完初始窗口时，保留它直接观察交付。
     pub fn initial_window(mut self, rtt_us: u64, start_bps: u64) -> Self {
+        self.one_way_us = rtt_us / 2;
         if rtt_us == 0 {
             return self;
         }
@@ -66,6 +124,7 @@ impl FirstFlight {
             let probe = per_rtt.saturating_mul(2).min(bound).min(self.ceiling);
             self.pace = self.pace.max(probe);
         }
+        self.initial_pace = self.pace;
         self
     }
 
@@ -101,8 +160,20 @@ impl FirstFlight {
             if !original && !repair {
                 continue;
             }
+            let sent = result.sent.send_time;
+            self.first_send = Some(self.first_send.map_or(sent, |first| first.min(sent)));
+            if result.recv_time.is_none() {
+                self.missing = true;
+                self.steady_rate = None;
+            }
             if original && result.recv_time.is_some() {
                 self.remaining = self.remaining.saturating_sub(u64::from(result.sent.size));
+            }
+            // 旧节奏下的包仍属于本张图。发送历史只会结算每个序号一次。
+            if let Some(at) = result.recv_time {
+                self.delivery
+                    .get_or_insert_with(|| Delivery::new(at))
+                    .add(at, result.sent.size);
             }
             if result.sent.send_time < self.since {
                 continue;
@@ -124,6 +195,7 @@ impl FirstFlight {
         let persistent_loss = self.loss_without_stretch && steady_loss;
         self.loss_without_stretch = steady_loss;
         self.saw_stretch |= stretched;
+        self.steady_rate = self.steady_delivery(bps);
         let can_probe = !self.saw_stretch && !self.fits(now);
         if stretched {
             self.pace = self.pace.min(bps.saturating_mul(95) / 100).max(1);
@@ -138,6 +210,29 @@ impl FirstFlight {
         self.since = now;
     }
 
+    // 只在实测交付低于起步节奏、且足够按期交付整图时保护当前发送。
+    // 首次发送扣除了采集和编码，另预留半个往返。时钟不同步，只比较本端时差。
+    // 长短窗偏差超过已有拉长阈值或报告缺片时，保留原来的恢复策略。
+    fn steady_delivery(&self, short_bps: u64) -> Option<u64> {
+        if self.missing || !self.saw_stretch {
+            return None;
+        }
+        let long_bps = self.delivery.as_ref()?.bps()?;
+        let budget = self
+            .deadline
+            .since(self.first_send?)
+            .saturating_sub(self.one_way_us);
+        (long_bps < self.initial_pace
+            && short_bps.abs_diff(long_bps) <= long_bps / 10
+            && u128::from(long_bps) * u128::from(budget) >= u128::from(self.wire) * 8_000_000)
+            .then_some(long_bps)
+    }
+
+    pub fn idle_deadline(&self, gap_us: u64) -> Option<Time> {
+        self.steady_rate?;
+        Some(self.last_wire?.plus(gap_us))
+    }
+
     // 丢包使有效交付率低于发送速率。两个独立窗口都没有被拉长时，
     // 若照此交付率会超时，只提升 1/8。下一轮重新判断，不能用缺包量反推带宽。
     fn probe_after_loss(&mut self, now: Time, delivered: u64) {
@@ -150,21 +245,27 @@ impl FirstFlight {
 
     fn grow(&mut self, delivered: u64) {
         let proven = delivered.min(self.pace);
-        // 瓶颈刚消退时先探 1/4。丢包但没有持续排队时只用有效交付量小步探测，
-        // 保留原有起步上界，不发额外填充包，也不直接修改稳态容量估计。
-        let target = if self.constrained && !self.window_loss {
-            // 正常的新窗口已经排除了持续拉长，当前速度又赶不上截止时间。
-            // 探测倍率仍不超过起步时的三倍。
-            proven.saturating_mul(3)
-        } else if self.constrained {
+        // 尚未遇到瓶颈时用原来的起步倍率。遇到过拉长后，几十毫秒的
+        // 短窗可能只反映队列在排空，恢复速度受整幅图实际交付速率约束。
+        let target = if self.window_loss && self.constrained {
             proven.saturating_mul(5) / 4
         } else if self.window_loss {
             proven.saturating_mul(3) / 2
         } else {
             proven.saturating_mul(3)
         };
+        let mut next = self.pace.max(target);
+        if let Some(bps) = self.steady_rate {
+            // 刚解除限速时允许试回前次预留的 5% 余量。之后按连续交付修正。
+            let recover = if self.constrained {
+                proven.saturating_mul(100) / 95
+            } else {
+                0
+            };
+            next = next.min(bps.max(recover)).max(1);
+        }
         self.constrained = false;
-        self.pace = self.pace.max(target).min(self.ceiling);
+        self.pace = next.min(self.ceiling);
     }
 
     fn window(&self) -> Option<(u64, u64, u64)> {
@@ -194,6 +295,68 @@ impl FirstFlight {
 mod tests {
     use super::*;
     use crate::cc::report::{PacketKind, SentPacket};
+
+    #[test]
+    fn reordered_first_batch_has_no_duration_on_the_delivery_clock() {
+        let mut d = Delivery::new(Time(5_000));
+        d.add(Time(5_000), 800);
+        d.add(Time(5_000), 400);
+        assert_eq!(d.bps(), None);
+        d.add(Time(1_000), 1_200);
+        d.add(Time(1_000), 1_200);
+        assert_eq!(d.bps(), Some(2_400_000));
+        d.add(Time(9_000), 800);
+        assert_eq!(d.bps(), Some(2_000_000));
+    }
+
+    #[test]
+    fn one_quiet_interval_cannot_triple_the_rate_after_queue_growth() {
+        let mut f = FirstFlight::new(233_714, 700_000, 30_000_000).with_capture_time(Time::ZERO);
+        f.saw_stretch = true;
+        f.constrained = true;
+        f.pace = 665_000;
+        let mut d = Delivery::new(Time(0));
+        d.add(Time(0), 1_200);
+        d.add(Time(400_000), 35_000);
+        f.delivery = Some(d);
+        f.first_send = Some(Time(112_650));
+        f.one_way_us = 90_000;
+        f.steady_rate = f.steady_delivery(675_635);
+        assert_eq!(f.steady_rate, Some(700_000));
+        f.grow(675_635);
+        assert_eq!(f.pace, 700_000);
+        f.grow(712_000);
+        assert_eq!(f.pace, 700_000);
+    }
+
+    #[test]
+    fn loss_changed_service_and_impossible_deadline_keep_the_recovery_path() {
+        let mut f = FirstFlight::new(210_000, 700_000, 30_000_000)
+            .with_capture_time(Time::ZERO)
+            .initial_window(180_000, 1_000_000);
+        let mut d = Delivery::new(Time(0));
+        d.add(Time(1_000_000), 87_500);
+        f.delivery = Some(d);
+        f.first_send = Some(Time(510_000));
+        assert_eq!(f.steady_delivery(700_000), None);
+        f.saw_stretch = true;
+        assert_eq!(f.steady_delivery(630_000), Some(700_000));
+        assert_eq!(f.steady_delivery(770_001), None);
+        f.first_send = Some(Time(510_001));
+        assert_eq!(f.steady_delivery(700_000), None);
+        f.first_send = Some(Time(0));
+        f.initial_pace = 700_000;
+        assert_eq!(f.steady_delivery(700_000), None);
+        f.initial_pace = 875_000;
+        f.steady_rate = f.steady_delivery(700_000);
+        f.last_wire = Some(Time(910_000));
+        assert_eq!(f.idle_deadline(2_000_000), Some(Time(2_910_000)));
+        let mut lost = report(10_000);
+        lost[0].recv_time = None;
+        f.report(Time(1_200_000), &lost[..1]);
+        assert_eq!(f.idle_deadline(2_000_000), None);
+        assert_eq!(f.steady_delivery(700_000), None);
+    }
 
     fn report(spacing: u64) -> Vec<PacketResult> {
         (0..8)

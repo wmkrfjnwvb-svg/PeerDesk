@@ -158,3 +158,47 @@ fn a_slow_encoder_on_the_narrow_link_still_has_a_bounded_clear_picture() {
     assert_eq!(outcome.phases.first().unwrap().sharp_ms, Some(first));
     assert!(outcome.sent_bytes <= 432_808);
 }
+
+#[test]
+fn narrow_startup_survives_encoder_and_link_jitter_without_queue_loss() {
+    // 6a763df1 在同一个 700 kbps 世界仅改变种子，12 次中 5 次未赶上 3 秒。
+    // 原始种子仍由上面的固定世界测试单独检查。对每次回放独立断言，不比较均值。
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(WORLD_DIR)
+        .join("9d01761e1ce7a25d.world");
+    let mut world = World::load(&path).unwrap();
+    let prior_bytes = [
+        366_344, 324_826, 368_583, 323_797, 360_392, 332_115, 367_064, 360_592, 362_326, 359_782,
+        358_440, 346_590,
+    ];
+    for (seed, ceiling) in (1..).zip(prior_bytes) {
+        world.scenario.seed = seed;
+        let outcome = world.run().unwrap();
+        let first = outcome.first_picture_ms.unwrap();
+        let db = outcome.first_shown_psnr.unwrap();
+        assert!(
+            (0.0..=3000.0).contains(&first),
+            "seed={seed} 首图 {first} ms"
+        );
+        assert!(
+            db.is_finite() && db >= peerdesk_e2e::SHARP_DB,
+            "seed={seed} 首图 {db} dB"
+        );
+        assert_eq!(
+            outcome.phases.first().unwrap().sharp_ms,
+            Some(first),
+            "seed={seed}"
+        );
+        assert_eq!(outcome.bad, 0, "seed={seed}");
+        assert_eq!(outcome.tally.rate_cuts, 0, "seed={seed}");
+        assert!(outcome.tally.rate_time_p5_bps >= 700_000, "seed={seed}");
+        assert!(outcome.tally.rate_time_p50_bps >= 700_000, "seed={seed}");
+        assert_eq!(outcome.net.queue_dropped, 0, "seed={seed}");
+        assert_eq!(outcome.retransmitted, 0, "seed={seed}");
+        assert!(
+            outcome.sent_bytes <= ceiling,
+            "seed={seed} 发送 {} B",
+            outcome.sent_bytes
+        );
+    }
+}
