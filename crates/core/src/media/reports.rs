@@ -1,6 +1,80 @@
 //! 收端决定何时回报。产品事件循环和仿真各自推进时钟，共用触发条件。
 use super::{MediaReceiver, Time};
 
+/// 一直没有新包、需要的补片或结算变化时，沿用 v1 的空闲反馈间隔。
+const IDLE_US: u64 = 1_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    Settled,
+    Received,
+    Missing,
+    Idle,
+}
+
+#[derive(Debug)]
+pub struct Report {
+    pub reason: Reason,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct Check {
+    pub expired: Vec<u32>,
+    pub report: Option<Report>,
+}
+
+#[derive(Debug)]
+pub struct Schedule {
+    received: bool,
+    floor: u32,
+    last: Time,
+}
+
+impl Schedule {
+    #[must_use]
+    pub const fn new(now: Time) -> Self {
+        Self {
+            received: false,
+            floor: 0,
+            last: now,
+        }
+    }
+
+    /// 任一视频数据报到达，包括探测与补片。多包合并在一次检查里。
+    pub const fn received(&mut self) {
+        self.received = true;
+    }
+
+    /// 本地结算先于回报。边界进展可以来自重组超时，不能直接解释为帧已显示。
+    #[must_use]
+    pub fn poll(&mut self, rx: &mut MediaReceiver, now: Time) -> Check {
+        let (floor, expired) = rx.settle(now);
+        let report = self.reason(rx, now, floor).map(|reason| {
+            self.received = false;
+            self.floor = floor;
+            self.last = now;
+            Report {
+                reason,
+                body: rx.feedback_datagram(now),
+            }
+        });
+        Check { expired, report }
+    }
+
+    fn reason(&self, rx: &MediaReceiver, now: Time, floor: u32) -> Option<Reason> {
+        if floor != self.floor {
+            Some(Reason::Settled)
+        } else if self.received {
+            Some(Reason::Received)
+        } else if rx.wants_nack(now) {
+            Some(Reason::Missing)
+        } else {
+            (now.since(self.last) >= IDLE_US).then_some(Reason::Idle)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19,7 +93,11 @@ mod tests {
         assert!(schedule.poll(&mut rx, Time(40_003)).report.is_none());
         assert!(schedule.poll(&mut rx, Time(1_040_002)).report.is_none());
         assert_eq!(
-            schedule.poll(&mut rx, Time(1_040_003)).report.unwrap().reason,
+            schedule
+                .poll(&mut rx, Time(1_040_003))
+                .report
+                .unwrap()
+                .reason,
             Reason::Idle
         );
     }
