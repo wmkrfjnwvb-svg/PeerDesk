@@ -79,8 +79,10 @@ fn draw_pointer(out: &mut [u32], w: u32, x: u32, y: u32) {
 struct Rng(u64);
 
 impl Rng {
+    const STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.0 = self.0.wrapping_add(Self::STEP);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -548,6 +550,26 @@ impl RealisticDesktop {
             self.screen = Screen::from_pixels(w, h, out)?;
         }
         Ok(())
+    }
+
+    /// 单阶段视频实验只合成要采集的帧。每个视频像素恰好消耗一次 splitmix64，
+    /// 所以跳过未采集的颗粒和逐帧播放会得到完全相同的画面。
+    pub(crate) fn video_at(&mut self, frame: u32) -> Result<bool, Error> {
+        let previous = frame
+            .checked_sub(1)
+            .ok_or(Error::InvalidArgument("视频帧从 1 开始"))?;
+        let skipped = previous
+            .checked_sub(self.frame)
+            .ok_or(Error::InvalidArgument("视频时间不能倒退"))?;
+        let (_, _, w, h) = self.video;
+        let pixels = u64::from(w) * u64::from(h);
+        self.rng.0 = self.rng.0.wrapping_add(
+            Rng::STEP
+                .wrapping_mul(pixels)
+                .wrapping_mul(u64::from(skipped)),
+        );
+        self.frame = previous;
+        self.step(Action::Video)
     }
 
     /// 走一帧。返回画面是否变了；这一步画了哪里、搬了哪里见 [`Self::changes`]。

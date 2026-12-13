@@ -17,6 +17,7 @@ pub mod flow;
 pub mod frame_path;
 pub mod gate_stats;
 pub mod homes;
+pub mod motion;
 pub mod nettype;
 pub mod pdsr_join;
 pub mod population;
@@ -1131,6 +1132,10 @@ trait Stage {
     /// 被控端的画面按 `action` 走一拍；返回画面变没变。
     fn step(&mut self, action: Action) -> Result<bool, Error>;
 
+    fn video_at(&mut self, _frame: u32) -> Result<bool, Error> {
+        Err(Error::InvalidArgument("高刷实验需要真实像素"))
+    }
+
     /// 把被控端现在的画面交给发送端编一帧，返回要发的数据报。
     fn encode(
         &self,
@@ -1204,6 +1209,11 @@ impl PixelStage {
 }
 
 impl Stage for PixelStage {
+    fn video_at(&mut self, frame: u32) -> Result<bool, Error> {
+        self.current = None;
+        self.desk.video_at(frame)
+    }
+
     fn present_decoded(&mut self, _frame_id: u32, picture: Picture) -> Result<(), Error> {
         self.shown = Some(picture.to_screen()?);
         Ok(())
@@ -1971,6 +1981,7 @@ impl Journal {
 
 fn run_inner(s: &Scenario, record: bool) -> Result<(Outcome, Option<Vec<u8>>), Error> {
     let spec = session::Spec {
+        motion: None,
         s,
         start: Time::ZERO,
         reverse: false,

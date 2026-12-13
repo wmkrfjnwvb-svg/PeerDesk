@@ -71,6 +71,7 @@ pub fn run_multi(m: &MultiScenario) -> Result<Vec<Outcome>, Error> {
         .pairs
         .iter()
         .map(|p| Spec {
+            motion: None,
             s: &p.scenario,
             start: Time(p.start_us),
             reverse: p.reverse,
@@ -87,6 +88,9 @@ pub fn run_multi(m: &MultiScenario) -> Result<Vec<Outcome>, Error> {
 
 /// 一对跑完的结果（内部用）：结果、会话记录、墙上耗时、仿真结束的本地时刻。
 pub(crate) struct Finished {
+    pub(crate) captures: Vec<motion::Capture>,
+    pub(crate) assembled: u32,
+    pub(crate) decoded: u32,
     pub(crate) outcome: Outcome,
     pub(crate) recorded: Option<Vec<u8>>,
     pub(crate) wall: std::time::Duration,
@@ -95,6 +99,7 @@ pub(crate) struct Finished {
 
 /// 一对的参数（内部用）。
 pub(crate) struct Spec<'a> {
+    pub(crate) motion: Option<motion::Clock>,
     pub(crate) s: &'a Scenario,
     pub(crate) start: Time,
     pub(crate) reverse: bool,
@@ -294,6 +299,8 @@ impl Encoding {
 
 /// 一对端点的全部状态。字段和拆分之前的单个会话的局部变量一一对应。
 struct Pair<'a> {
+    motion: Option<motion::Clock>,
+    opportunities: Vec<motion::Capture>,
     s: &'a Scenario,
     index: usize,
     host: usize,
@@ -467,6 +474,8 @@ impl<'a> Pair<'a> {
             host,
             viewer,
             start: spec.start,
+            motion: spec.motion,
+            opportunities: Vec::new(),
             extra: spec.extra,
             interval,
             profile,
@@ -631,6 +640,11 @@ impl<'a> Pair<'a> {
             return Ok(());
         };
         let now = self.now;
+        let video = self.motion.map(|clock| {
+            let i = phase.frames - self.frames_left;
+            self.interval = clock.time(i + 1) - clock.time(i);
+            clock.video_frame(i)
+        });
         self.clock = Clock::InFrame(now.plus(self.interval));
         // 上一帧的编码耗时超过一个帧间隔时，到这里才编完
         self.release_encoded()?;
@@ -639,7 +653,10 @@ impl<'a> Pair<'a> {
         steps.apply_due(&mut net.inner, self.global(now));
         // 第一帧总要发：控制端还什么都没有。
         let rendering = self.profile.start();
-        let moved = self.stage.step(phase.action)?;
+        let moved = match video {
+            Some(frame) => self.stage.video_at(frame)?,
+            None => self.stage.step(phase.action)?,
+        };
         self.profile.stop(Part::Render, rendering);
         if let Some(trace) = &mut self.quality {
             trace.step(now, moved);
@@ -684,7 +701,19 @@ impl<'a> Pair<'a> {
         let wanted = self.pending || self.tx.wants_frame();
         let pacer_busy = self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us);
         // 和产品一样：上一帧还在编码时这一帧不编（产品的 `encoding`，不问 frame_gate）
-        if !self.encoding.busy() && self.tx.frame_gate(now, wanted, pacer_busy) {
+        let busy = self.encoding.busy();
+        let started = !busy && self.tx.frame_gate(now, wanted, pacer_busy);
+        if let Some(video_frame) = video {
+            self.opportunities.push(motion::Capture {
+                at_us: now.micros(),
+                video_frame,
+                effective_fps: self.tx.fps(),
+                decision: motion::decision(&self.tx, now, started, busy, wanted),
+                wall_us: None,
+                budget: None,
+            });
+        }
+        if started {
             let rtt = net
                 .inner
                 .nominal_rtt_us()
@@ -700,7 +729,17 @@ impl<'a> Pair<'a> {
                 let changed = std::mem::take(&mut self.pending);
                 let input = self.stage.capture_input()?;
                 let encoding = self.profile.start();
+                let wall = video.map(|_| std::time::Instant::now());
                 let (encoded, refine) = input.encode(encoder.as_mut(), &job, changed)?;
+                if let (Some(start), Some(c)) = (wall, self.opportunities.last_mut()) {
+                    c.wall_us = Some(start.elapsed().as_micros());
+                    c.budget = Some(motion::Budget {
+                        interval_us: job.interval_us,
+                        link_bps: job.link_bps,
+                        stale: job.rate_stale,
+                        has_output: encoded.is_some(),
+                    });
+                }
                 // 使用当前任务自己的元数据，不读取后续任务或编码器后端报告的值。
                 let timing = encoder.timing();
                 self.profile.stop(Part::Encode, encoding);
@@ -1350,6 +1389,9 @@ impl<'a> Pair<'a> {
             let _ = writeln!(std::io::stderr().lock(), "{line}");
         }
         self.outcome = Some(Finished {
+            captures: std::mem::take(&mut self.opportunities),
+            assembled: rx_stats.assembled,
+            decoded: rx_stats.decoded,
             outcome,
             recorded,
             wall: self.wall.elapsed(),
@@ -1535,6 +1577,7 @@ mod tests {
             .unwrap()
             .next_us();
         let spec = Spec {
+            motion: None,
             s: &s,
             start: Time::ZERO,
             reverse: false,
@@ -1623,6 +1666,7 @@ mod tests {
         );
         s.codec = CodecKind::Tile;
         let spec = Spec {
+            motion: None,
             s: &s,
             start: Time::ZERO,
             reverse: false,
@@ -2091,6 +2135,7 @@ mod tests {
         scenario.width = 320;
         scenario.height = 240;
         let spec = Spec {
+            motion: None,
             s: &scenario,
             start: Time::ZERO,
             reverse: false,
