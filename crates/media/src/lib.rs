@@ -5320,6 +5320,29 @@ mod tests {
         assert!(!enc.wants_refine());
     }
 
+    #[test]
+    fn borrowed_frame_cannot_use_the_larger_burst_even_with_fresh_rate() {
+        let screen = picture(320, 192);
+        let size = |limit: Option<usize>| {
+            let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+            enc.set_rate_stale(false);
+            enc.set_burst_limit(Some(2_000));
+            enc.set_burst_limit(limit);
+            enc.encode(1, &screen, true, 2_000)
+                .unwrap()
+                .unwrap()
+                .payload
+                .len()
+        };
+        let normal = size(None);
+        let borrowed = size(Some(2_000));
+        assert!(
+            borrowed < normal,
+            "提前帧 {borrowed} 字节，普通大帧 {normal} 字节"
+        );
+        assert_eq!(size(Some(usize::MAX)), normal);
+    }
+
     /// 码率估计过期（发送端判断）：关键帧不按大帧时限放宽，最多一帧的预算，比新鲜时小。
     #[test]
     fn a_stale_rate_does_not_stretch_the_keyframe() {
