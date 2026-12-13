@@ -1,0 +1,7 @@
+ms24-00309-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s-pre-drop-frame-dragging 1440x900 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 enc-openh264-office/150000 Rs 3712564377021cd6
+ms24-00309-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s-pre-drop-frame-scrolling 1440x900 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 enc-openh264-office/150000 Rs a7b635ceed093c8a
+ms24-00309-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s-pre-drop-frame-switching 1440x900 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 enc-openh264-office/150000 Rs 3a565df0c67ecfe1
+ms24-05604-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s-pre-drop-frame-dragging 1440x900 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 enc-openh264-office/150000 Rs 212c9f30ade25774
+ms24-05604-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s-pre-drop-frame-scrolling 1440x900 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 enc-openh264-office/150000 Rs 49118fc7514bf9ac
+ms24-05604-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s-pre-drop-frame-switching 1440x900 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 enc-openh264-office/150000 Rs 07bf00eb62de0ee0
+synthetic-q-0635-startup-1440x900-30fps-rtt50-s1-enc7000-max30000000-10s-pre-drop-frame-switching 1440x900 fps30 h264 frame-v1 seed1 max30000000 start1000000 pace0 probe11 enc-openh264-office/7000 Rs 6ec39da4bb92aeba
