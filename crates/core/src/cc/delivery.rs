@@ -37,6 +37,13 @@ pub struct Window {
     history: BTreeMap<(Time, u32), Arrival>,
 }
 
+/// 最短连续收缩区间。只提供判龄起点和接收端持续时间，不报告链路容量。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Drain {
+    pub start: Time,
+    pub receive_us: u64,
+}
+
 impl Window {
     /// 与切路同刻的发送无法证明属于新路径，也不拿来估计。
     pub fn change_path(&mut self, now: Time) {
@@ -82,13 +89,12 @@ impl Window {
     }
 
     /// 从最新原片逆推，取能证明收缩的最短连续区间。遇到缺口立即停止。
-    /// 仅返回最早交网时刻供判龄，不把接收端的压缩换算成可用速度。
     pub(crate) fn contraction(
         &self,
         from: Time,
         current_start: Time,
         required_us: u64,
-    ) -> Option<Time> {
+    ) -> Option<Drain> {
         let (&(last, mut expected), tail) = self.history.last_key_value()?;
         let mut later = None;
         for (&(sent, seq), packet) in self.history.range((from, 0)..).rev() {
@@ -105,7 +111,10 @@ impl Window {
                 && receive_us >= MIN_SPAN_US
                 && last.since(sent) > receive_us.saturating_add(required_us)
             {
-                return Some(sent);
+                return Some(Drain {
+                    start: sent,
+                    receive_us,
+                });
             }
             expected = seq.checked_sub(1)?;
         }

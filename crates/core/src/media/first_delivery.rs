@@ -1,6 +1,6 @@
 //! 只给首幅原尺寸 IDR 已经编码好的原片定节奏，不更改后续码率预算。
 use super::{START_PROBE_MAX_US, START_PROBE_SPAN_US, START_PROBE_STEP};
-use crate::cc::delivery::{Evidence, State, Window};
+use crate::cc::delivery::{Drain, Evidence, State, Window};
 use crate::cc::report::{PacketKind, PacketResult};
 use crate::framecc::MIN_SPAN_US;
 use crate::Time;
@@ -35,24 +35,24 @@ struct Grant {
 struct Constraint {
     growth_us: u64,
     after: Time,
-    confirm_until: Option<Time>,
+    confirm: Option<Drain>,
 }
 
 impl Constraint {
-    fn arm(&mut self, now: Time, first: Time) {
-        self.confirm_until = Some(first.plus(START_PROBE_MAX_US));
+    fn arm(&mut self, now: Time, proof: Drain) {
+        self.confirm = Some(proof);
         self.after = now;
     }
 
-    fn proof(&self, now: Time, start: Time, originals: &Window) -> Option<Time> {
+    fn proof(&self, now: Time, start: Time, originals: &Window) -> Option<Drain> {
         let floor = Time(now.micros().saturating_sub(START_PROBE_MAX_US));
         let from = self.after.plus(1).max(floor);
         originals.contraction(from, start, self.growth_us.saturating_add(MIN_SPAN_US))
     }
 
-    /// 速率窗口重开前已发出的原片只能确定独立复查的起点。
+    /// 旧在途片不报速率。只有连续交付且之后再有独立确认，才能复用已消退的排队时长。
     fn inflight(&mut self, now: Time, sent: Time, originals: &Window) -> bool {
-        if self.confirm_until.is_some() || sent <= self.after {
+        if self.confirm.is_some() || sent <= self.after {
             return false;
         }
         let Some(first) = self.proof(now, sent, originals) else {
@@ -63,33 +63,40 @@ impl Constraint {
     }
 
     /// 压缩只允许复查，不能直接升速。再有一整窗独立交网的正常交付才解除。
-    fn cleared(
+    fn verified_span(
         &mut self,
         now: Time,
         sample: Evidence,
         complete_start: Option<Time>,
         originals: &Window,
-    ) -> bool {
-        let pending = self.confirm_until.take();
-        let Some(start) = complete_start else {
-            return false;
-        };
+    ) -> Option<u64> {
+        let pending = self.confirm.take();
+        let start = complete_start?;
         let shrink = sample.send_us.saturating_sub(sample.receive_us);
-        if shrink <= MIN_SPAN_US && pending.is_some_and(|until| now <= until) {
-            return true;
+        if let Some(drain) =
+            pending.filter(|p| shrink <= MIN_SPAN_US && now <= p.start.plus(START_PROBE_MAX_US))
+        {
+            // 只给持续交付超过一窗的部分计时。额外试发时长不超过已消退的排队增长。
+            // 试发至多为原速两倍，故额外字节至多复用原速在这段增长期内能发出的量。
+            let recovered = drain
+                .receive_us
+                .saturating_sub(START_PROBE_SPAN_US)
+                .min(self.growth_us);
+            return Some(sample.send_us.saturating_add(recovered));
         }
-        let required = self.growth_us.saturating_add(MIN_SPAN_US);
-        // 只在判断积压是否消退时补看跨决策窗的连续在途回执。
-        // 它们不进入速率，也不能充当下一次独立确认。
-        let proof = if shrink > required {
-            Some(start)
-        } else {
-            self.proof(now, start, originals)
-        };
-        if let Some(at) = proof {
-            self.arm(now, at);
+        // 现窗的压缩只能请求复查。它可能混有接收合批，没有跨窗持续交付的证据。
+        if shrink > self.growth_us.saturating_add(MIN_SPAN_US) {
+            self.arm(
+                now,
+                Drain {
+                    start,
+                    receive_us: 0,
+                },
+            );
+        } else if let Some(proof) = self.proof(now, start, originals) {
+            self.arm(now, proof);
         }
-        false
+        None
     }
 }
 
@@ -208,7 +215,7 @@ impl Prefix {
                     .constraint
                     .as_ref()
                     .map_or(growth_us, |c| c.growth_us.max(growth_us)),
-                confirm_until: None,
+                confirm: None,
             });
             // 用同一批包的两端跨度估计排队增长，不需要对齐两地时钟。
             let rate = self.pace.saturating_mul(sample.send_us) / sample.receive_us;
@@ -250,15 +257,15 @@ impl Prefix {
             } else {
                 self.window.continuous_start(sample)
             };
-            if !c.cleared(now, sample, start, &self.originals) {
+            let Some(span_us) = c.verified_span(now, sample, start, &self.originals) else {
                 return;
-            }
+            };
             self.constraint = None;
             self.grant = start.map(|at| Grant {
                 prior: self.pace,
                 target: next,
                 spent_at: None,
-                remaining: next.saturating_mul(sample.send_us) / 8_000_000,
+                remaining: next.saturating_mul(span_us) / 8_000_000,
                 until: at.plus(START_PROBE_MAX_US),
             });
         } else if self.loss {
@@ -456,6 +463,49 @@ mod tests {
             f.observe(Time(900_000), &paced_window(650_000, 10_000, 15));
             assert_eq!(f.pace, limited);
         }
+    }
+
+    #[test]
+    fn a_long_clean_drain_can_reuse_at_most_the_previous_queue_growth_once() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+        let limited = f.pace;
+        f.observe(Time(600_000), &paced_window(310_000, 10_000, 5));
+        let packets: Vec<_> = (0..15_u32)
+            .map(|i| {
+                let mut p = paced_window(410_000 + u64::from(i) * 10_000, 10_000, 10 + i)[0];
+                p.recv_time = Some(Time(610_000 + u64::from(i) * 8_000));
+                p
+            })
+            .collect();
+        f.observe(Time(730_000), &packets);
+        assert_eq!(f.pace, limited);
+        assert!(f.grant.is_none());
+        f.observe(Time(1_000_000), &paced_window(750_000, 10_000, 25));
+        // 原 40 ms 独立窗口另加先前实测的 20 ms 增长。再多的收缩也不增加授权。
+        let max_bytes = (2 * limited) * 60_000 / 8_000_000;
+        assert_eq!(f.grant.as_ref().unwrap().remaining, max_bytes);
+        for i in 0..8 {
+            f.account(Time(1_000_000 + i * 7_500), 1200);
+        }
+        assert_eq!(f.pace, limited);
+        f.observe(Time(1_080_000), &packets);
+        assert_eq!(f.pace, limited);
+    }
+
+    #[test]
+    fn a_compressed_current_window_can_trigger_review_but_never_extend_the_grant() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+        let limited = f.pace;
+        // 合批只能提示复查。它没有持续服务证据，不能用来给试发增加时长。
+        let mut compressed = paced_window(310_000, 3_000, 5);
+        compressed[2].recv_time = compressed[1].recv_time;
+        f.observe(Time(600_000), &compressed);
+        assert_eq!(f.pace, limited);
+        f.observe(Time(900_000), &paced_window(610_000, 10_000, 10));
+        assert_eq!(f.pace, limited * 2);
+        assert_eq!(f.grant.as_ref().unwrap().remaining, 6400);
     }
 
     fn paced_window(start: u64, step: u64, seq: u32) -> Vec<PacketResult> {
