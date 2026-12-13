@@ -16,8 +16,8 @@ def receipts(feedback):
     for report in sorted(processed, key=lambda r: int(r["processed_us"])):
         for entry in filter(None, report["arrivals"].split("|")):
             seq, at = entry.split(":")
-            seen.setdefault(seq, None if at == "NA" else
-                            (int(at), int(report["processed_us"]), report["seq"]))
+            seen.setdefault(seq, (None if at == "NA" else int(at),
+                                  int(report["processed_us"]), report["seq"]))
     return seen
 
 
@@ -33,7 +33,7 @@ def intervals(pacing, feedback):
         if (int(b["seq"]) - int(a["seq"])) % (1 << 32) != 1:
             continue
         first, last = received.get(a["seq"]), received.get(b["seq"])
-        if not first or not last:
+        if not first or not last or first[0] is None or last[0] is None:
             continue
         gap = last[0] - first[0]
         size = int(b["wire_bytes"])
