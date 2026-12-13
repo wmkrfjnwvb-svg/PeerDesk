@@ -9,7 +9,9 @@
 
 mod early_reports;
 mod first_flight;
+mod reference_pair;
 use first_flight::{FirstFlight, Start};
+use reference_pair::ReferencePair;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -310,6 +312,7 @@ pub enum StageDisposition {
 /// 留着重传的一帧数据分片。
 #[derive(Debug, Clone)]
 struct Kept {
+    pair: Option<ReferencePair>,
     frame: u32,
     /// 首次交给节奏器的时刻。重传请求会刷新判丢计时，但不能改变完整交付耗时。
     published: Time,
@@ -805,15 +808,20 @@ impl MediaSender {
                     *state = Some(now);
                 }
             }
-            // 原包（数据分片；校验分片的序号是组号，不记）
-            (PacketKind::Media, Some((frame, index))) if out.flags & FLAG_PARITY == 0 => {
-                if let Some(sent) = self
-                    .recent
-                    .iter_mut()
-                    .find(|k| k.frame == frame)
-                    .and_then(|k| k.sent.get_mut(usize::from(index)))
-                {
-                    *sent = Some(now);
+            (PacketKind::Media, Some((frame, index))) => {
+                let parity = out.flags & FLAG_PARITY != 0;
+                // 只有首组的校验可能属于单原片帧。校验不能刷新原包发送时间。
+                if !parity || index == 0 {
+                    if let Some(kept) = self.recent.iter_mut().rev().find(|k| k.frame == frame) {
+                        if let Some(pair) = &mut kept.pair {
+                            pair.sent(seq, parity);
+                        }
+                        if !parity {
+                            if let Some(sent) = kept.sent.get_mut(usize::from(index)) {
+                                *sent = Some(now);
+                            }
+                        }
+                    }
                 }
             }
             (PacketKind::Media | PacketKind::Retransmit | PacketKind::Probe(_), _) => {}
@@ -1763,7 +1771,13 @@ impl MediaSender {
                 }
             })
             .collect();
+        let protected_delta = self.reports
+            && self.codec == Codec::H264
+            && ref_frame < frame_id
+            && data_count == 1
+            && out.len() == 2;
         self.recent.push_back(Kept {
+            pair: protected_delta.then(|| ReferencePair::new(ref_frame)),
             frame: frame_id,
             published: now,
             bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
@@ -1856,6 +1870,7 @@ impl MediaSender {
         };
         if let Some(report) = report {
             let results = self.history.resolve(&report);
+            self.record_pair_gaps(&results);
             if let Start::Sending(flight) = &mut self.startup {
                 let before = flight.pace;
                 flight.report(now, &results);
@@ -1877,6 +1892,10 @@ impl MediaSender {
             self.on_report_bound(now, bound);
         }
         // 整帧重传（接收端一个分片都没收到这一帧）：展开成这一帧的全部数据分片，按同样的规则补发
+        let mut nacks = nacks;
+        if self.reports {
+            self.prioritize_reference(now, feedback.floor, &mut nacks);
+        }
         let requested = &nacks;
         let nacks: Vec<(u32, u16)> = nacks
             .iter()
@@ -2753,6 +2772,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod idle_restore;
+    mod reference_chain;
     mod stage_feedback;
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。
