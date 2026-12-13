@@ -1,10 +1,11 @@
 //! 诊断用：跑一个世界文件，打开事件记录，把会话的时间线写出来，供两个版本对着看（为什么这里冻结了）。
 //!
-//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- [--temporal] [--departures] <世界文件> <输出目录>`
+//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- [--temporal] [--departures] [--encode] <世界文件> <输出目录>`
 //!
 //! 输出目录里：
 //! - `frames.csv`：真实 H.264 各帧的编码、发送、结算与呈现（微秒）；
-//! - `--departures` 在 H.264 另写出开编机会 opportunities.csv、逐包交网 pacing.csv、接收到达 arrivals.csv 、回程 feedback.csv 与调试事件 debug.csv。
+//! - `--departures` 在 H.264 另写出开编机会 opportunities.csv、逐包交网 pacing.csv、接收到达 arrivals.csv、回程 feedback.csv 与调试事件 debug.csv。
+//! - `encode.log`：仅 `--encode`，真实软件 H.264 各任务的预算、QP、重编和细化判断；
 //! - `trace.txt`：事件（降码率、状态切换、探测、冻结……），每行带仿真时刻；
 //! - `features.csv`：每份反馈一行（码率、排队、送达速率、状态，以及仿真知道的真实容量和真实排队）；
 //! - `phases.txt`：每个阶段的开始时刻、操作、冻结次数、最长等待。
@@ -28,6 +29,7 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 struct Options {
     temporal: bool,
     departures: bool,
+    encode: bool,
 }
 
 fn inputs(args: &[String]) -> Option<(&Path, &Path, Options)> {
@@ -42,6 +44,7 @@ fn inputs(args: &[String]) -> Option<(&Path, &Path, Options)> {
         match flag.as_str() {
             "--temporal" if !opts.temporal => opts.temporal = true,
             "--departures" if !opts.departures => opts.departures = true,
+            "--encode" if !opts.encode => opts.encode = true,
             _ => return None,
         }
     }
@@ -53,7 +56,7 @@ fn main() -> ExitCode {
     let Some((world, out, opts)) = inputs(&args) else {
         let _ = writeln!(
             std::io::stderr(),
-            "用法：trace [--temporal] [--departures] <世界文件> <输出目录>"
+            "用法：trace [--temporal] [--departures] [--encode] <世界文件> <输出目录>"
         );
         return ExitCode::from(2);
     };
@@ -68,6 +71,9 @@ fn main() -> ExitCode {
 
 fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
     let mut w = World::load(world).map_err(|e| e.to_string())?;
+    if opts.encode && w.scenario.codec != peerdesk_e2e::CodecKind::H264 {
+        return Err("--encode 只适用于真实软件 H.264 世界".into());
+    }
     w.scenario.trace = true;
     w.scenario.temporal = opts.temporal;
     w.scenario.trace_departures = opts.departures;
@@ -77,7 +83,14 @@ fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
             .map_err(|e| format!("PEERDESK_ESTIMATOR：{e}"))?;
     }
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    let o = peerdesk_e2e::run(&w.scenario).map_err(|e| e.to_string())?;
+    let run = || peerdesk_e2e::run(&w.scenario).map_err(|e| e.to_string());
+    let o = if opts.encode {
+        let (result, log) = peerdesk_media::with_h264_encode_log(run);
+        write(&out.join("encode.log"), &log)?;
+        result?
+    } else {
+        run()?
+    };
     if let Some(path) = &o.frame_path {
         if let Some(log) = &path.departures {
             let file = std::fs::File::create(out.join("debug.csv")).map_err(|e| e.to_string())?;
@@ -142,6 +155,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn encode_is_opt_in_and_can_join_the_other_logs() {
+        let args = ["--encode", "--departures", "--temporal", "a.world", "out"].map(String::from);
+        let (_, _, opts) = inputs(&args).unwrap();
+        assert!(opts.departures && opts.temporal && opts.encode);
+        let twice = ["--encode", "--encode", "a.world", "out"].map(String::from);
+        assert!(inputs(&twice).is_none());
+        let just = ["--encode", "a.world", "out"].map(String::from);
+        let (_, _, opts) = inputs(&just).unwrap();
+        assert!(!opts.departures && !opts.temporal && opts.encode);
+    }
+
+    #[test]
     fn departures_are_independent_of_temporal_and_duplicates_are_invalid() {
         let args = ["--departures", "a.world", "out"].map(String::from);
         let (_, _, opts) = inputs(&args).unwrap();
@@ -166,7 +191,7 @@ mod tests {
                 out,
                 Options {
                     temporal: true,
-                    departures: false
+                    ..Options::default()
                 }
             ))
         );

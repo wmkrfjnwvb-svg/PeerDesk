@@ -14,6 +14,9 @@ use openh264::decoder::Decoder;
 #[cfg(feature = "soft")]
 use openh264::formats::YUVSource;
 
+mod encode_log;
+pub use encode_log::with_h264_encode_log;
+
 pub mod annexb;
 pub mod audio;
 pub mod backend;
@@ -1885,6 +1888,18 @@ impl H264Encoder {
                 });
             }
             if self.refine_left == 0 || !self.stopped() {
+                if self.hw.is_none() {
+                    let outcome = if self.refine_left == 0 {
+                        "inactive"
+                    } else {
+                        "wait"
+                    };
+                    encode_log::record(
+                        self.frame_id,
+                        self.frame_at,
+                        format_args!("outcome={outcome}"),
+                    );
+                }
                 return Ok(None);
             }
         } else {
@@ -2026,46 +2041,83 @@ impl H264Encoder {
         };
         let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
         let target = u64::try_from(budget).unwrap_or(u64::MAX);
-        let key_allowed = if self.big_frame_us == 0 {
-            u64::MAX
+        let (key_allowed, limit) = if self.big_frame_us == 0 {
+            (u64::MAX, "unlimited")
         } else if self.rate_stale && kind != qp::Kind::Refine {
             // 码率估计过期：静止时链路可能已经变差，不多押，最多一帧的预算（之后补清晰）。补清晰不在此列：
             // 它按一帧的预算一点点补，时限只用来限制单步不超过链路约 200 ms 的量（见 qp::REFINE_STEP_KEY_TIMES），
             // 停下两秒后估计就算过期，按一帧预算限的话补清晰几乎停住（微软轨迹停下后的画质 43 → 34 dB）
-            target
+            (target, "stale")
         } else {
-            self.bps.saturating_mul(self.big_frame_us) / 8_000_000
+            (
+                self.bps.saturating_mul(self.big_frame_us) / 8_000_000,
+                "rate",
+            )
         };
         let cap = self.wide_cap(self.bps);
         self.qp.set_cap(cap);
         self.qp.set_refine_step(self.refine_step());
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
-        let qp = self.coarse_qp.take().unwrap_or_else(|| {
-            self.qp.next(
+        let choice = match self.coarse_qp.take() {
+            Some(q) => qp::Choice {
+                source: "override",
+                candidate: q,
+                qp: self.qp.capped(kind, q),
+                step: None,
+            },
+            None => self.qp.choose(
                 kind,
                 target,
                 key_allowed,
                 pixels,
                 area.map(|a| a.by_detail),
                 moved,
-            )
-        });
-        let qp = self.qp.capped(kind, qp);
+            ),
+        };
+        let plan = encode_log::Plan {
+            kind,
+            fresh,
+            force_key: self.force_key,
+            rate_from_sender: self.rate_bps.is_some(),
+            bps: self.bps,
+            target,
+            limit,
+            allowed: key_allowed,
+            cap,
+            choice,
+        };
+        let qp = choice.qp;
         // 补清晰补不动了（降一步的量链路一次装不下，见 qp::REFINE_STEP_KEY_TIMES）：这个码率下就算补完，
         // 不再编（否则画面不动也一直按同一个 QP 编空帧）。画面再变时重新开始补。
         if kind == qp::Kind::Refine && !fresh && self.qp.top().is_some_and(|now| qp >= now) {
             self.refine_left = 0;
+            encode_log::record(
+                self.frame_id,
+                self.frame_at,
+                format_args!("outcome=no_improvement {plan}"),
+            );
             return Ok(None);
         }
         // 后端新开之后第一帧只能按它的默认 QP 编、要别的就得多编一次初始化时（见 BackendTraits::first_frame_qp，
         // openh264 就是这样）：只有要明显更粗（窄带宽上的大帧规则）才值得多编这一次；要更细或差不多时就按默认的编，
         // 之后补清晰补上（局域网上省掉一次编码：会话开头本来就忙）。
-        let qp = match self.soft.info().traits.first_frame_qp {
+        let default_qp = self.soft.info().traits.first_frame_qp;
+        let qp = match default_qp {
             Some(default) if fresh && qp < default.saturating_add(PRIME_ABOVE) => default,
             Some(_) | None => qp,
         };
-        let first = self.submit_soft(source, budget, qp, self.force_key || fresh)?;
+        let asked = qp;
+        let prime = fresh && default_qp.is_some_and(|q| q != asked);
+        let first = self
+            .submit_soft(source, budget, qp, self.force_key || fresh)
+            .inspect_err(|_| {
+                encode_log::record(
+                    self.frame_id,
+                    self.frame_at,
+                    format_args!("outcome=first_error {plan} asked={asked} prime={prime}"),
+                )
+            })?;
         // 多编的那一次是初始化的开销（和打开编码器一样），不算进编码耗时：帧率调节按编码耗时判断 CPU
         // 跟不跟得上，算进去的话每次新开编码器都像 CPU 过载（实测 100 帧时被降到 50 帧）。
         let primed = first.timing.setup_us > 0;
@@ -2078,12 +2130,22 @@ impl H264Encoder {
         // 检测到场景切换出的关键帧（用的还是我们给的 QP）也一样处理。
         let whole = area.is_none_or(|a| a.by_points >= qp::LARGE_CHANGE_PERMILLE);
         let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        if let Some(q) = (kind == qp::Kind::Change && whole && self.big_frame_us != 0)
+        let eligible = kind == qp::Kind::Change && whole && self.big_frame_us != 0;
+        let retry_qp = eligible
             .then(|| self.qp.overshoot_qp(bytes, qp, key_allowed))
-            .flatten()
-            .filter(|q| self.qp.allows(*q))
-        {
-            let again = self.submit_soft(source, budget, q, true)?;
+            .flatten();
+        let mut retry_us = None;
+        if let Some(q) = retry_qp.filter(|q| self.qp.allows(*q)) {
+            let again = self.submit_soft(source, budget, q, true).inspect_err(|_| {
+                encode_log::record(
+                    self.frame_id,
+                    self.frame_at,
+                    format_args!(
+                        "outcome=retry_error {plan} asked={asked} first_bytes={bytes} retry_qp={q}"
+                    ),
+                )
+            })?;
+            retry_us = Some(again.timing.compute_us);
             computed = computed.saturating_add(again.timing.compute_us);
             (key, data) = (again.key, again.data);
             qp = q;
@@ -2111,7 +2173,22 @@ impl H264Encoder {
             pixels,
             coded,
         );
-        self.soft_converged = Some(self.qp.converged());
+        let converged = self.qp.converged();
+        self.soft_converged = Some(converged);
+        let retry = if retry_us.is_some() {
+            "encoded"
+        } else if retry_qp.is_some() {
+            "blocked_by_cap"
+        } else if eligible {
+            "not_needed"
+        } else {
+            "ineligible"
+        };
+        encode_log::record(self.frame_id, self.frame_at, format_args!(
+            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged}",
+            first.timing.setup_us, first.timing.compute_us, first.key, encode_log::Value(retry_qp),
+            encode_log::Value(retry_us), data.len()
+        ));
         Ok(Some(self.finish(
             &data,
             key,
@@ -2636,6 +2713,95 @@ mod tests {
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
     use std::ffi::c_void;
     use std::sync::Arc;
+
+    #[test]
+    fn encode_log_explains_first_frame_stillness_and_forced_recovery() {
+        let run = || {
+            let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+            let screen = picture(320, 192);
+            let mut frames = Vec::new();
+            for (id, at) in [
+                (1, 0),
+                (2, 199_999),
+                (2, 200_000),
+                (2, 210_000),
+                (2, 220_000),
+            ] {
+                enc.set_pace(Pace {
+                    at: Time(at),
+                    rate_bps: 1_000_000,
+                    link_bps: 1,
+                });
+                if id == 1 {
+                    enc.coarse_next(29);
+                }
+                if at == 220_000 {
+                    enc.on_lost(1);
+                    enc.set_rate_stale(true);
+                }
+                let out = enc.encode(id, &screen, id == 1, 300).unwrap();
+                frames.push(out.map(|f| (f.payload, f.key, f.qp)));
+            }
+            frames
+        };
+        let plain = run();
+        let (traced, log) = with_h264_encode_log(run);
+        assert_eq!(plain, traced);
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 5, "{log}");
+        for expected in [
+            "frame_id=1",
+            "kind=Key",
+            "fresh=true",
+            "candidate=29",
+            "asked=26",
+            "prime=false",
+            "limit=rate",
+            "allowed=12500",
+        ] {
+            assert!(lines[0].contains(expected), "{log}");
+        }
+        assert!(lines[1].contains("at_us=199999 outcome=wait"), "{log}");
+        assert!(lines[2].contains("outcome=no_improvement"), "{log}");
+        assert!(lines[2].contains("step_limit=0"), "{log}");
+        assert!(lines[2].contains("step_stop=cap"), "{log}");
+        assert!(lines[3].contains("outcome=inactive"), "{log}");
+        for expected in [
+            "frame_id=2",
+            "fresh=false",
+            "force_key=true",
+            "limit=stale",
+            "allowed=300",
+        ] {
+            assert!(lines[4].contains(expected), "{log}");
+        }
+    }
+
+    #[test]
+    fn encode_log_preserves_scopes_and_keeps_nested_runs_separate() {
+        let encode = |id| {
+            let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+            enc.coarse_next(30);
+            let _ = enc.encode(id, &picture(64, 64), true, 1_000).unwrap();
+        };
+        encode(1);
+        let ((_, inner), outer) = with_h264_encode_log(|| {
+            encode(2);
+            let inner = with_h264_encode_log(|| encode(3));
+            let _ = std::panic::catch_unwind(|| {
+                with_h264_encode_log(|| std::panic::resume_unwind(Box::new(())))
+            });
+            encode(4);
+            inner
+        });
+        encode(5);
+        assert_eq!(outer.lines().count(), 2, "{outer}");
+        assert!(outer.contains("frame_id=2 ") && outer.contains("frame_id=4 "));
+        assert!(outer.contains("prime=true") && outer.contains("asked=30"));
+        assert_eq!(inner.lines().count(), 1);
+        assert!(inner.contains("frame_id=3 "));
+        assert!(with_h264_encode_log(|| ()).1.is_empty());
+    }
 
     /// 码率由发送端直接给（R6：每帧预算按实际帧间隔给，乘帧率会把码率放大）；没给时按预算 × 帧率换算。
     #[test]
@@ -5350,10 +5516,24 @@ mod tests {
             let frame = enc.encode(u32::from(id), &screen, true, 100_000).unwrap();
             assert!(frame.is_some_and(|f| !f.key));
         }
-        let changed = enc
-            .encode(12, &picture(320, 192), true, 300)
-            .unwrap()
-            .unwrap();
+        let (changed, log) = with_h264_encode_log(|| {
+            enc.encode(12, &picture(320, 192), true, 300)
+                .unwrap()
+                .unwrap()
+        });
+        for expected in [
+            "frame_id=12",
+            "kind=Change",
+            "retry=encoded",
+            "first_bytes=",
+            "retry_qp=",
+        ] {
+            assert!(log.contains(expected), "{log}");
+        }
+        assert!(log.contains(&format!(
+            "final_bytes={}",
+            changed.payload.len() - peerdesk_core::video::FRAME_HEADER_LEN
+        )));
         assert!(changed.key, "{} 字节", changed.payload.len());
         assert_eq!(
             enc.timing().key_reason,
