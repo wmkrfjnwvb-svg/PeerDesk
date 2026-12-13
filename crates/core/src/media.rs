@@ -5020,6 +5020,31 @@ mod tests {
         }
 
         #[test]
+        fn the_advanced_packet_uses_one_share_of_its_due_round() {
+            let mut tx = advanced();
+            let before = check(&mut tx, 179_999, BLOCKED);
+            let at = check(&mut tx, 180_000, BLOCKED);
+            let after = check(&mut tx, 190_000, BLOCKED);
+            assert!(before.allowance_bytes > 300);
+            assert_eq!(at.allowance_bytes, before.allowance_bytes - 300);
+            assert_eq!(at.used_bytes, 0);
+            assert_eq!(after.allowance_bytes, before.allowance_bytes);
+        }
+
+        #[test]
+        fn unrelated_fragments_cannot_spend_an_advanced_packets_reservation() {
+            let mut tx = advanced();
+            let before = check(&mut tx, 179_999, BLOCKED);
+            let other = check(&mut tx, 180_000, &[(2, 0)]);
+            assert_eq!(other.allowance_bytes, before.allowance_bytes);
+            tx.delivery_path_changed(Time(181_000));
+            assert_eq!(
+                check(&mut tx, 190_000, BLOCKED).allowance_bytes,
+                before.allowance_bytes
+            );
+        }
+
+        #[test]
         fn one_pending_report_can_protect_an_advanced_retry_but_not_block_it_again() {
             let mut tx = advanced();
             assert!(repeat(&mut tx, 240_000, 18, Some(Time(215_000))).is_empty());

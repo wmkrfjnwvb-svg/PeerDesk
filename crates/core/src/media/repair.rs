@@ -38,23 +38,57 @@ pub(super) struct Attempt {
 #[cfg(feature = "h264-repair-clock")]
 enum Advance {
     Off,
-    Queued,
-    Sent(u32),
+    Queued {
+        due: Time,
+        bytes: u64,
+    },
+    Sent {
+        seq: u32,
+        due: Time,
+        outstanding: u64,
+    },
 }
 
 impl Attempt {
     pub fn submitted(&mut self, now: Time, _seq: u32) {
         self.sent = Some(now);
         #[cfg(feature = "h264-repair-clock")]
-        if matches!(self.advance, Advance::Queued) {
-            self.advance = Advance::Sent(_seq);
+        if let Advance::Queued { due, bytes } = self.advance {
+            self.advance = if now < due {
+                Advance::Sent {
+                    seq: _seq,
+                    due,
+                    outstanding: bytes,
+                }
+            } else {
+                Advance::Off
+            };
         }
+    }
+
+    /// 请求再次出现时才按原时限结算。尚未交网、原时限未到或已能再次补发时都不扣。
+    #[cfg(feature = "h264-repair-clock")]
+    fn settle(&mut self, now: Time, wait_us: u64) -> u64 {
+        let Advance::Sent {
+            due, outstanding, ..
+        } = &mut self.advance
+        else {
+            return 0;
+        };
+        if now < *due
+            || !self
+                .sent
+                .is_some_and(|at| now.since(at) < wait_us.min(self.wait_us))
+        {
+            return 0;
+        }
+        std::mem::take(outstanding)
     }
 
     /// 只给已提前的副本一次额外反馈机会。明确覆盖或没有报告都不延后。
     #[cfg(feature = "h264-repair-clock")]
     fn defer_once(&mut self, covered: Option<u32>) -> bool {
-        let Advance::Sent(seq) = self.advance else {
+        let Advance::Sent { seq, .. } = self.advance else {
             return false;
         };
         self.advance = Advance::Off;
@@ -254,6 +288,13 @@ impl Round {
         stats: &mut SenderStats,
         mut observe: impl FnMut(Decision),
     ) -> Selection {
+        #[cfg(feature = "h264-repair-clock")]
+        for id in requests {
+            if let Some(prior) = retries.get_mut(id) {
+                let charged = prior.settle(self.now, self.wait_us);
+                self.allowance_bytes = self.allowance_bytes.saturating_sub(charged).max(1);
+            }
+        }
         stats.nack_requests = stats.nack_requests.saturating_add(count(requests.len()));
         let mut packets = Vec::new();
         let mut capped = false;
@@ -268,9 +309,8 @@ impl Round {
             let (decision, packet) = self.check(id, kept, retries);
             observe(decision);
             if let Some(packet) = packet {
-                self.used_bytes = self
-                    .used_bytes
-                    .saturating_add(u64::try_from(packet.body.len()).unwrap_or(u64::MAX));
+                let bytes = u64::try_from(packet.body.len()).unwrap_or(u64::MAX);
+                self.used_bytes = self.used_bytes.saturating_add(bytes);
                 packets.push(Outgoing {
                     kind: PacketKind::Retransmit,
                     ..packet.clone()
@@ -282,13 +322,12 @@ impl Round {
                         #[cfg(feature = "h264-repair-clock")]
                         wait_us: self.wait_us,
                         #[cfg(feature = "h264-repair-clock")]
-                        advance: if decision
-                            .sent
-                            .is_some_and(|t| self.now.since(t) < self.wait_us)
-                        {
-                            Advance::Queued
-                        } else {
-                            Advance::Off
+                        advance: match decision.sent {
+                            Some(sent) if self.now.since(sent) < self.wait_us => Advance::Queued {
+                                due: sent.plus(self.wait_us),
+                                bytes,
+                            },
+                            _ => Advance::Off,
                         },
                     },
                 );
