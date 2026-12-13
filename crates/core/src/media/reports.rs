@@ -9,6 +9,7 @@ pub enum Reason {
     Settled,
     Received,
     Missing,
+    Requested(u32),
     Idle,
 }
 
@@ -27,6 +28,7 @@ pub struct Check {
 #[derive(Debug)]
 pub struct Schedule {
     received: bool,
+    requested: Option<u32>,
     floor: u32,
     last: Time,
 }
@@ -36,9 +38,15 @@ impl Schedule {
     pub const fn new(now: Time) -> Self {
         Self {
             received: false,
+            requested: None,
             floor: 0,
             last: now,
         }
+    }
+
+    /// 只请求下次反馈检查时的真实快照，不推进确认边界，不计作视频到达。
+    pub const fn requested(&mut self, frame: u32) {
+        self.requested = Some(frame);
     }
 
     /// 任一视频数据报到达，包括探测与补片。多包合并在一次检查里。
@@ -52,6 +60,7 @@ impl Schedule {
         let (floor, expired) = rx.settle(now);
         let report = self.reason(rx, now, floor).map(|reason| {
             self.received = false;
+            self.requested = None;
             self.floor = floor;
             self.last = now;
             Report {
@@ -69,6 +78,8 @@ impl Schedule {
             Some(Reason::Received)
         } else if rx.wants_nack(now) {
             Some(Reason::Missing)
+        } else if let Some(frame) = self.requested {
+            Some(Reason::Requested(frame))
         } else {
             (now.since(self.last) >= IDLE_US).then_some(Reason::Idle)
         }
@@ -87,7 +98,7 @@ mod tests {
         let _ = schedule.poll(&mut rx, Time(100));
         schedule.requested(42);
         let answer = schedule.poll(&mut rx, Time(20_100)).report.unwrap();
-        assert_eq!(answer.reason, Reason::Requested);
+        assert_eq!(answer.reason, Reason::Requested(42));
         let snapshot = rx.last_feedback().unwrap();
         assert!(snapshot.confirms(41));
         assert!(!snapshot.confirms(42));

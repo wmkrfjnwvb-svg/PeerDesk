@@ -1,6 +1,6 @@
 //! 诊断用：跑一个世界文件，打开事件记录，把会话的时间线写出来，供两个版本对着看（为什么这里冻结了）。
 //!
-//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- [--temporal] [--departures] <世界文件> <输出目录>`
+//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- [--temporal] [--query] [--departures] <世界文件> <输出目录>`
 //!
 //! 输出目录里：
 //! - `frames.csv`：真实 H.264 各帧的编码、发送、结算与呈现（微秒）；
@@ -28,6 +28,7 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 struct Options {
     temporal: bool,
     departures: bool,
+    query: bool,
 }
 
 fn inputs(args: &[String]) -> Option<(&Path, &Path, Options)> {
@@ -41,6 +42,7 @@ fn inputs(args: &[String]) -> Option<(&Path, &Path, Options)> {
     for flag in flags {
         match flag.as_str() {
             "--temporal" if !opts.temporal => opts.temporal = true,
+            "--query" if !opts.query => opts.query = true,
             "--departures" if !opts.departures => opts.departures = true,
             _ => return None,
         }
@@ -53,7 +55,7 @@ fn main() -> ExitCode {
     let Some((world, out, opts)) = inputs(&args) else {
         let _ = writeln!(
             std::io::stderr(),
-            "用法：trace [--temporal] [--departures] <世界文件> <输出目录>"
+            "用法：trace [--temporal] [--query] [--departures] <世界文件> <输出目录>"
         );
         return ExitCode::from(2);
     };
@@ -71,6 +73,7 @@ fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
     w.scenario.trace = true;
     w.scenario.temporal = opts.temporal;
     w.scenario.trace_departures = opts.departures;
+    w.scenario.query = opts.query;
     // 和批量运行器一样：PEERDESK_ESTIMATOR 设了就换估计器；旧名字明确报错
     if let Ok(n) = std::env::var("PEERDESK_ESTIMATOR") {
         w.scenario.estimator = peerdesk_core::estimator::EstimatorKind::parse(&n)
@@ -158,6 +161,7 @@ mod tests {
                 out,
                 Options {
                     temporal: true,
+                    query: false,
                     departures: false
                 }
             ))

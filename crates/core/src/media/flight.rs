@@ -62,6 +62,18 @@ impl Flight {
         self.0.pop_front().map(|frame| frame.id)
     }
 
+    /// 仅剩孤立尾帧时，沿用原判丢时钟。询问本身不能让帧续期。
+    pub(super) fn question(&self, now: Time, wait: Wait, margin: u64) -> Option<u32> {
+        let mut pending = self.frames();
+        let tail = pending.next()?;
+        if pending.next().is_some() {
+            return None;
+        }
+        let age = now.since(tail.active_at());
+        let remaining = wait.duration_us(tail.body_bytes).checked_sub(age)?;
+        (remaining != 0 && remaining <= margin).then_some(tail.id)
+    }
+
     /// 保留按发布顺序结算的语义，不能跨过仍在收片的前帧。
     pub(super) fn expire_first(&mut self, now: Time, wait: Wait) -> Option<u32> {
         let first = self.0.front()?;

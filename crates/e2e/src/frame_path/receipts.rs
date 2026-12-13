@@ -114,6 +114,7 @@ impl Receipts {
                 f.bytes,
                 match f.reason {
                     Reason::Settled => "settled",
+                    Reason::Requested(_) => "requested",
                     Reason::Missing => "missing",
                     Reason::Received => "received",
                     Reason::Idle => "idle",

@@ -348,6 +348,7 @@ struct Pair<'a> {
     /// 本地时间。
     now: Time,
     next_feedback: Time,
+    last_question: Option<u32>,
     feedback_schedule: peerdesk_core::media::reports::Schedule,
     next_tick: Time,
     pacer: peerdesk_core::pacer::Pacer,
@@ -531,6 +532,7 @@ impl<'a> Pair<'a> {
             journal,
             now: Time::ZERO,
             next_feedback: Time(FEEDBACK_US),
+            last_question: None,
             feedback_schedule: peerdesk_core::media::reports::Schedule::new(Time::ZERO),
             next_tick: Time::ZERO,
             pacer: peerdesk_core::pacer::Pacer::new(Time(0)),
@@ -933,6 +935,51 @@ impl<'a> Pair<'a> {
         Ok(true)
     }
 
+    /// 仅实验双方约定此方向的控制消息为帧号询问。按真实数据报大小经过同一条前向链路。
+    fn ask_tail(&mut self, net: &mut impl Network<Packet>) -> Result<(), Error> {
+        if self.encoding.busy() || self.pending || !self.pacer.is_empty() {
+            return Ok(());
+        }
+        let now = self.now;
+        let Some(frame) = self.tx.receipt_question(now, CC_TICK_US + FEEDBACK_US) else {
+            return Ok(());
+        };
+        if self.last_question == Some(frame) {
+            return Ok(());
+        }
+        let header = Header {
+            channel: Channel::Control,
+            flags: 0,
+            conn_id: 0,
+            seq: frame,
+            send_time: now,
+        };
+        let bytes = encode_datagram(&header, &frame.to_le_bytes())?;
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        net.send(
+            self.host,
+            self.viewer,
+            bytes.len(),
+            Packet {
+                pair: self.index,
+                bytes,
+            },
+        );
+        self.last_question = Some(frame);
+        if let Some(acc) = self.acc.as_mut() {
+            acc.bytes = acc.bytes.saturating_add(size);
+        }
+        self.counter.sent(now, size);
+        self.flow.sent(now, 1, size);
+        if self.trace_events {
+            self.trace.push(format!(
+                "{} us 询问帧 {frame} 的回执，发送 {size} B",
+                now.micros()
+            ));
+        }
+        Ok(())
+    }
+
     /// 醒来：网络控制器的定时任务、发出、该发反馈就发。
     fn wake(&mut self, net: &mut impl Network<Packet>) -> Result<(), Error> {
         if !self.active() {
@@ -948,6 +995,9 @@ impl<'a> Pair<'a> {
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             for cluster in self.tx.take_probes() {
                 self.pacer.push_probe(cluster);
+            }
+            if self.s.query {
+                self.ask_tail(net)?;
             }
             self.next_tick = now.plus(CC_TICK_US);
             if self.trace_events && now.micros() % 1_000_000 < CC_TICK_US {
@@ -1081,6 +1131,12 @@ impl<'a> Pair<'a> {
                     true_queue_us: net.backlog_us(self.host, self.viewer),
                     state: self.tx.rate_state(),
                 });
+            }
+            return Ok(());
+        }
+        if self.s.query && header.channel == Channel::Control {
+            if let Ok(id) = <[u8; 4]>::try_from(body) {
+                self.feedback_schedule.requested(u32::from_le_bytes(id));
             }
             return Ok(());
         }

@@ -398,6 +398,8 @@ pub struct Scenario {
     pub trace: bool,
     /// 仅 H.264 跟踪时可选。保存逐包发出证据，不启停节奏器。
     pub trace_departures: bool,
+    /// 只用于显式开启的 H.264 状态询问实验。
+    pub query: bool,
     /// 显式选择同源 H.264 紧凑头与显示滤波实验，默认关闭。
     pub temporal: bool,
     /// 起步探测（见 `MediaSender::set_start_probe`）。默认打开（和产品一样），环境变量 `PEERDESK_START_PROBE=0` 关掉做对照。
@@ -428,6 +430,7 @@ impl Scenario {
             fec: fec_from(std::env::var_os("PEERDESK_FEC").as_deref()),
             temporal: false,
             trace_departures: false,
+            query: false,
             trace: std::env::var_os("PEERDESK_EVENTS").is_some(),
             start_probe: std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0"),
             ..Self::fixed(name, phases)
@@ -455,6 +458,7 @@ impl Scenario {
             fec: peerdesk_core::transport::Fec::Rs,
             temporal: false,
             trace_departures: false,
+            query: false,
             trace: false,
             start_probe: true,
             policy: ContentPolicy::OFFICE,

@@ -1532,15 +1532,29 @@ impl MediaSender {
     /// 窄带宽上一个大关键帧要传一两秒，按固定时限判丢会重发新的关键帧，越堵越多，画面始终出不来。
     pub fn expire_unacked(&mut self, now: Time) {
         self.touch(now);
+        let wait = self.confirmation_wait();
+        while let Some(id) = self.flight.expire_first(now, wait) {
+            self.lost(id);
+        }
+    }
+
+    fn confirmation_wait(&self) -> flight::Wait {
         let drain_bps = self
             .last_observation()
             .map(|o| u64::from(o.feedback.recv_bytes_per_s).saturating_mul(8))
             .filter(|bps| *bps > 0)
             .unwrap_or_else(|| self.rate_bps());
-        let wait = flight::Wait::new(self.cfg.deadline_us, self.rtt_us, drain_bps);
-        while let Some(id) = self.flight.expire_first(now, wait) {
-            self.lost(id);
+        flight::Wait::new(self.cfg.deadline_us, self.rtt_us, drain_bps)
+    }
+
+    /// 查询建议只读。预留实际往返、最近排队和两端调度间隔。
+    #[must_use]
+    pub fn receipt_question(&self, now: Time, scheduling_us: u64) -> Option<u32> {
+        if self.codec != Codec::H264 {
+            return None;
         }
+        let margin = self.resend_after_us().saturating_add(scheduling_us);
+        self.flight.question(now, self.confirmation_wait(), margin)
     }
 
     /// 完成一帧：把编码结果切成分片、加校验分片，返回要发出的数据报。

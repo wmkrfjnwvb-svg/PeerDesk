@@ -1,4 +1,4 @@
-//! desktop_metrics [--temporal] [--frames 新明细.csv] <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
+//! desktop_metrics [--temporal] [--query] [--frames 新明细.csv] <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
 //! 码率含数据报头、纠错、重传、探测。时长按仿真时钟，阶段按实际显示、发送时刻计数。
 //! PSNR 为亮度 dB，shown 分位按仿真器抽样。NA 表示不适用或未测到。
@@ -103,6 +103,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if temporal {
         paths.next();
     }
+    let query = paths.peek().is_some_and(|name| name == "--query");
+    if query {
+        paths.next();
+    }
     let mut frames = if paths.peek().is_some_and(|name| name == "--frames") {
         paths.next();
         let file = std::fs::File::create_new(paths.next().ok_or("缺少明细路径")?)?;
@@ -114,7 +118,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if paths.len() == 0 {
         return Err(
-            "用法：desktop_metrics [--temporal] [--frames 新明细.csv] <文件.world>...".into(),
+            "用法：desktop_metrics [--temporal] [--query] [--frames 新明细.csv] <文件.world>..."
+                .into(),
         );
     }
     let mut output = io::stdout().lock();
@@ -128,6 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("源帧间隔小于仿真时钟精度".into());
         }
         world.scenario.temporal = temporal;
+        world.scenario.query = query;
         world.scenario.trace = frames.is_some();
         let outcome = world.run()?;
         if let Some(writer) = &mut frames {
