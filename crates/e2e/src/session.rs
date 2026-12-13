@@ -1041,6 +1041,9 @@ impl<'a> Pair<'a> {
             if let (Some(path), Some(first), Some(obs)) =
                 (&mut self.frame_path, oldest, self.tx.last_observation())
             {
+                for frame in self.tx.pending_frames() {
+                    path.feedback(frame);
+                }
                 let fb = obs.feedback;
                 for id in first..=fb.floor.min(self.tx.stats().frames) {
                     path.settled(now, id, if fb.confirms(id) { "ack" } else { "skipped" });

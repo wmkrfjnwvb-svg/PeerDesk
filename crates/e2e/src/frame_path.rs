@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use peerdesk_core::cc::delivery::{Evidence, State};
 use peerdesk_core::cc::report::PacketKind;
 use peerdesk_core::media::budget::FrameBudget;
-use peerdesk_core::media::{FrameJob, Outgoing, FLAG_PARITY};
+use peerdesk_core::media::{FrameJob, Outgoing, Pending, FLAG_PARITY};
 use peerdesk_core::video::{EncodeTiming, EncodedFrame, FrameHeader};
 use peerdesk_core::Time;
 
@@ -89,6 +89,7 @@ struct Record {
     key: bool,
     bytes: u64,
     details: Option<String>,
+    pending: Option<Pending>,
     first_send: Option<u64>,
     last_send: Option<u64>,
     media: u64,
@@ -192,6 +193,13 @@ impl FramePath {
         }
     }
 
+    /// 只有有效反馈才能改变进度和请求时钟。结算后保留最后一次快照。
+    pub(crate) fn feedback(&mut self, pending: &Pending) {
+        if let Some(row) = self.rows.get_mut(&pending.id) {
+            row.pending = Some(*pending);
+        }
+    }
+
     pub(crate) fn settled(&mut self, now: Time, id: u32, verdict: &'static str) {
         if let Some(row) = self.rows.get_mut(&id) {
             row.verdict.get_or_insert((verdict, now.micros()));
@@ -207,7 +215,7 @@ impl FramePath {
 
     /// 写出实际交付的帧号与触发解码的数据报所属帧号。异步呈现没有同步触发包。
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
-        writeln!(out,"frame_id,captured_us,encoded_us,key,payload_bytes,width,height,qp,budget_bytes,rate_bps,scale_permille,lost_ids,key_reason,first_send_us,last_send_us,media_bytes,parity_bytes,retry_bytes,queue_dropped,link_lost,verdict,settled_us,trigger_frame,shown_us,luma_psnr_db,{BUDGET_COLUMNS}")?;
+        writeln!(out,"frame_id,captured_us,encoded_us,key,payload_bytes,width,height,qp,budget_bytes,rate_bps,scale_permille,lost_ids,key_reason,first_send_us,last_send_us,media_bytes,parity_bytes,retry_bytes,queue_dropped,link_lost,verdict,settled_us,trigger_frame,shown_us,luma_psnr_db,{BUDGET_COLUMNS},last_progress_us,progress_fragments,last_request_us,active_us")?;
         for (id, r) in &self.rows {
             write!(
                 out,
@@ -237,7 +245,16 @@ impl FramePath {
                     write!(out, ",NA")?;
                 }
             }
-            writeln!(out)?;
+            let progress = r.pending.and_then(|f| f.progress);
+            let request = r.pending.and_then(|f| f.requested);
+            writeln!(
+                out,
+                ",{},{},{},{}",
+                number(progress.map(|(t, _)| t.micros())),
+                number(progress.map(|(_, n)| n)),
+                number(request.map(Time::micros)),
+                r.pending.map_or(r.ready, |f| f.active_at().micros())
+            )?;
         }
         out.flush()
     }
