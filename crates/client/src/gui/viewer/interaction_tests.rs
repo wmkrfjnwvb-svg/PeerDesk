@@ -567,3 +567,60 @@ fn narrow_monitor_rows_keep_resolution_and_index_together_without_overflow() {
         assert!(row.is_positive() && row.right() <= w.area.x);
     }
 }
+
+impl Window {
+    fn key_down(&mut self, key: egui::Key) {
+        self.live_frame(vec![Event::Key {
+            key,
+            pressed: true,
+            physical_key: Some(key),
+            modifiers: Modifiers::NONE,
+            repeat: false,
+        }]);
+    }
+
+    fn publish_rgb(&self) {
+        self.viewer
+            .handle
+            .frames()
+            .put(Picture::Rgb(Arc::new(Screen::new(16, 10, 0))));
+    }
+}
+
+#[test]
+fn first_picture_keeps_the_connecting_key_local_even_on_reconnect() {
+    let mut w = Window::new(false, vec2(960., 780.));
+    w.viewer
+        .set_reconnect(Box::new(|_| ViewHandle::offline_viewer()), None);
+    for attempt in 0..2 {
+        if attempt != 0 {
+            w.viewer.reconnect_to(None);
+        }
+        w.connected();
+        w.live_frame(vec![]);
+        w.publish_rgb();
+        w.key_down(egui::Key::Delete);
+        assert!(!w.viewer.input.anything_down(), "attempt {attempt}");
+        // 静止画面可能不会再来第二幅。下一个真实按键仍应可用。
+        w.key_down(egui::Key::A);
+        assert!(w.viewer.input.anything_down());
+        w.viewer.input.release_all();
+    }
+}
+
+#[test]
+fn first_picture_unrun_gl_callback_cannot_enable_input_or_lend_it_to_rgb() {
+    let mut w = Window::new(false, vec2(960., 780.));
+    w.connected();
+    let frame = peerdesk_core::frame::Nv12::new(2, 2, vec![128; 6]).unwrap();
+    w.viewer.handle.frames().put(Picture::Nv12(Arc::new(frame)));
+    w.live_frame(vec![]);
+    // egui 在离线测试里提交回调但不执行显卡代码。
+    w.key_down(egui::Key::Delete);
+    assert!(!w.viewer.input.anything_down());
+    w.publish_rgb();
+    w.key_down(egui::Key::B);
+    assert!(!w.viewer.input.anything_down());
+    w.key_down(egui::Key::C);
+    assert!(w.viewer.input.anything_down());
+}

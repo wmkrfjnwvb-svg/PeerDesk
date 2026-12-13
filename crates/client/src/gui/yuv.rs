@@ -18,6 +18,7 @@ struct Shared {
     /// 还没上传的最新一帧。
     pending: Option<Arc<Nv12>>,
     renderer: Option<Nv12Renderer>,
+    painted: bool,
     /// 打不开着色器的原因。
     failed: Option<String>,
     /// 绘制回调里上传 NV12 纹理用的时间（微秒），查看窗口定期取走写日志。
@@ -49,6 +50,11 @@ impl YuvView {
     /// 换上新的一帧（下次绘制时上传）。
     pub fn set(&self, frame: Arc<Nv12>) {
         self.lock().pending = Some(frame);
+    }
+
+    /// 仅首次开放远程输入前查询。旧连接的回调只持有旧视图。
+    pub(super) fn painted(&self) -> bool {
+        self.lock().painted
     }
 
     /// 着色器打不开的原因（之后改在 CPU 上转颜色）。
@@ -123,6 +129,7 @@ impl YuvView {
                 }
                 let viewport = info.viewport_in_pixels();
                 r.paint(gl, (viewport.width_px, viewport.height_px));
+                s.painted |= viewport.width_px > 0 && viewport.height_px > 0;
             }
             if let Some(us) = took {
                 s.upload.add(us);

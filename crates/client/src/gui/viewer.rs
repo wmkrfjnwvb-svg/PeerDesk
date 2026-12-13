@@ -907,7 +907,10 @@ impl Viewer {
         let screen = ctx.screen_rect();
         // 切屏时刚收到 Connected 还没有新画面，不能把键鼠送到尚未显示的屏幕。
         let ready = live && (self.showing_yuv || self.texture.is_some());
-        let mut control = ready && !self.handle.view_only();
+        let presented = self
+            .submissions
+            .input_ready(frame_nr, || self.showing_yuv && self.yuv.painted());
+        let mut control = ready && presented && !self.handle.view_only();
         let mut switch_monitor = None;
         let mut display_menu = options::MenuInput::default();
         let at = self
@@ -1553,7 +1556,7 @@ impl Viewer {
                     }
                 }
                 if picture.is_some_and(|rect| rect.intersect(painter.clip_rect()).is_positive()) {
-                    self.submissions.paint(frame_nr);
+                    self.submissions.paint(frame_nr, self.showing_yuv);
                 }
                 if retry {
                     do_retry = true;
