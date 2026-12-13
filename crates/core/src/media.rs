@@ -1205,9 +1205,17 @@ impl MediaSender {
             k.frame == self.last_key
                 && k.following == FollowingCapture::NewInput
                 && k.sent.iter().all(Option::is_some)
-                && self.inter_cost.ready(
+                && self.inter_cost.repair_ready(
                     now,
                     self.resend_after_us(),
+                    overlap::Recovery::new(
+                        self.fec,
+                        k.sent.len(),
+                        self.flight
+                            .frames()
+                            .find(|f| f.id == k.frame)
+                            .and_then(|f| f.progress.map(|(_, count)| count)),
+                    ),
                     self.resent
                         .range((k.frame, 0)..=(k.frame, u16::MAX))
                         .map(|(_, at)| *at),
