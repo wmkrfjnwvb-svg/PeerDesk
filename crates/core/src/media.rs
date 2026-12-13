@@ -3324,6 +3324,52 @@ mod tests {
         assert_eq!(tx.start_frame(Time(1), 10_000).view, None);
     }
 
+    #[cfg(feature = "h264-fit-purpose")]
+    fn refining_sender() -> MediaSender {
+        let mut tx = MediaSender::detached(
+            SenderConfig {
+                fps: 10,
+                ..SenderConfig::default()
+            },
+            Codec::H264,
+        );
+        tx.governor.begin_refinement();
+        for i in 0..6 {
+            tx.governor
+                .on_frame(Time(i * 200_000), 0, false, 2_890, 419, Some(38));
+            tx.governor.take_change();
+        }
+        assert_eq!(tx.fps(), 5);
+        tx
+    }
+
+    #[cfg(feature = "h264-fit-purpose")]
+    #[test]
+    fn fit_context_cannot_cross_a_path_change() {
+        let mut tx = refining_sender();
+        tx.delivery_path_changed(Time(1_020_000));
+        tx.screen_changed(Time(1_080_000));
+        assert_eq!(tx.fps(), 5);
+    }
+
+    #[cfg(feature = "h264-fit-purpose")]
+    #[test]
+    fn fit_context_cannot_cross_a_view_change() {
+        let mut tx = refining_sender();
+        tx.set_view(Some((640, 360)));
+        tx.screen_changed(Time(1_080_000));
+        assert_eq!(tx.fps(), 5);
+    }
+
+    #[cfg(feature = "h264-fit-purpose")]
+    #[test]
+    fn fit_context_survives_an_unchanged_view() {
+        let mut tx = refining_sender();
+        tx.set_view(None);
+        tx.screen_changed(Time(1_080_000));
+        assert_eq!(tx.fps(), 10);
+    }
+
     /// 编码尺寸：开始半分辨率时放进控制端窗口；原尺寸时不看窗口。
     #[test]
     fn encode_size_follows_scale_and_view() {
