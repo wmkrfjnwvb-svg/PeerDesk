@@ -1900,6 +1900,32 @@ mod tests {
     }
 
     #[test]
+    fn sender_trace_preserves_the_original_decision_clock() {
+        let mut s = completion_scenario(
+            "decision-clock",
+            vec![Phase {
+                action: Action::Scrolling,
+                frames: 80,
+            }],
+            7_000,
+        );
+        s.codec = CodecKind::H264;
+        s.trace = true;
+        let (outcome, bytes) = run_inner(&s, true).unwrap();
+        let bytes = bytes.unwrap();
+        let journal = record::Recording::parse(&bytes).unwrap();
+        let expected: Vec<_> = journal
+            .decisions()
+            .map(|(us, d)| format!("[{:>6} ms] {}", us / 1000, d.text))
+            .collect();
+        assert!(!expected.is_empty());
+        let mut actual = outcome.trace.iter();
+        for row in expected {
+            assert!(actual.any(|event| event == &row), "缺失原始决定时间 {row}");
+        }
+    }
+
+    #[test]
     fn debug_decisions_follow_both_clocks_without_changing_a_picture() {
         let mut s = completion_scenario(
             "debug-frames",
