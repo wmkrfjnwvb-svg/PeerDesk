@@ -9,6 +9,19 @@ use crate::H264Decoder;
 
 /// 与仿真首帧清晰门槛一致（示例用独立回解交叉检查）。
 pub const SHARP_DB: f64 = 38.0;
+
+/// 量化步长每 6 档约翻倍。假设均方误差正比于步长平方，估计消除缺口要降几档。
+/// 只提名一次，实际达标仍须回解。误差不一定单调，失败时退回既有最细关键帧档。
+pub(super) fn retry_candidate(qp: u8, db: f64) -> u8 {
+    let min = crate::qp::KEY_MIN_QP;
+    (min..qp)
+        .rev()
+        .find(|&q| {
+            let predicted_gain = f64::from(qp - q) * 20.0 * std::f64::consts::LOG10_2 / 6.0;
+            predicted_gain >= SHARP_DB - db
+        })
+        .unwrap_or(min)
+}
 const MAX_PACKET: usize = 8 * 1024 * 1024;
 const MAX_PIXELS: u32 = 3840 * 2160;
 
@@ -162,6 +175,15 @@ fn native_sps(sps: &[u8], (width, height): (u16, u16)) -> Option<bool> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn verified_retry_uses_a_measured_deficit_within_existing_bounds() {
+        assert_eq!(retry_candidate(25, 37.8), 24);
+        assert_eq!(retry_candidate(25, 36.5), 23);
+        assert_eq!(retry_candidate(25, 32.0), crate::qp::KEY_MIN_QP);
+        assert_eq!(retry_candidate(25, f64::NAN), crate::qp::KEY_MIN_QP);
+    }
+
     use crate::H264Encoder;
     use peerdesk_core::video::VideoEncoder;
 

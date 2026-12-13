@@ -2173,17 +2173,24 @@ impl H264Encoder {
         let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
         let mut verify_us = None;
         let mut verified = Self::verify_native(original, key, &data, &mut verify_us);
+        let first_db = verified.map(|(_, db)| db);
         let retry_native = verified.is_some_and(|(sharp, _)| !sharp && qp > qp::KEY_MIN_QP);
         let eligible = kind == qp::Kind::Change && whole && self.big_frame_us != 0;
         let retry_qp = if retry_native {
-            Some(qp::KEY_MIN_QP)
+            #[cfg(feature = "soft")]
+            let candidate = first_db.map(|db| verified_idr::retry_candidate(qp, db));
+            #[cfg(not(feature = "soft"))]
+            let candidate = None;
+            candidate
         } else {
             eligible
                 .then(|| self.qp.overshoot_qp(bytes, qp, key_allowed))
                 .flatten()
         };
         let mut retry_us = None;
-        if let Some(q) = retry_qp.filter(|q| self.qp.allows(*q)) {
+        let mut retry_db = None;
+        let mut retry = retry_qp;
+        while let Some(q) = retry.take().filter(|q| self.qp.allows(*q)) {
             let again = self.submit_soft(source, budget, q, true).inspect_err(|_| {
                 encode_log::record(
                     self.frame_id,
@@ -2193,12 +2200,22 @@ impl H264Encoder {
                     ),
                 )
             })?;
-            retry_us = Some(again.timing.compute_us);
+            retry_us = Some(
+                again
+                    .timing
+                    .compute_us
+                    .saturating_add(retry_us.unwrap_or_default()),
+            );
             computed = computed.saturating_add(again.timing.compute_us);
             (key, data) = (again.key, again.data);
             qp = q;
             if retry_native {
                 verified = Self::verify_native(original, key, &data, &mut verify_us);
+                if q > qp::KEY_MIN_QP && !verified.is_some_and(|(sharp, _)| sharp) {
+                    // 至多再走一次原来的兜底，不把未通过的估计当作质量证据。
+                    retry_db = verified.map(|(_, db)| db);
+                    retry = Some(qp::KEY_MIN_QP);
+                }
                 self.key_reason = "首幅回解未达标，重编独立关键帧";
             } else {
                 self.key_reason = "整屏变化编出来远超大帧时限，按实际大小重编成关键帧";
@@ -2238,9 +2255,10 @@ impl H264Encoder {
             "ineligible"
         };
         encode_log::record(self.frame_id, self.frame_at, format_args!(
-            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged} verified_db={} verify_us={}",
+            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged} verified_db={} verify_us={} first_db={} missed_db={}",
             first.timing.setup_us, first.timing.compute_us, first.key, encode_log::Value(retry_qp),
-            encode_log::Value(retry_us), data.len(), encode_log::Value(verified.map(|(_,db)|db)), encode_log::Value(verify_us)
+            encode_log::Value(retry_us), data.len(), encode_log::Value(verified.map(|(_,db)|db)), encode_log::Value(verify_us),
+            encode_log::Value(first_db), encode_log::Value(retry_db)
         ));
         Ok(Some(self.finish(
             &data,

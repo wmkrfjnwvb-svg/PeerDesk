@@ -272,3 +272,104 @@ fn first_typing_before_publish_stays_readable() {
     assert!(first.1 <= 3_000_000 && first.2 >= 36.0, "{first:?}");
     assert_eq!(result.bad, 0);
 }
+
+/// 枚举现有关键帧 QP，离线寻找同尺寸、同解码器下实际传输量最低的清晰图。
+#[test]
+#[ignore = "逐档编码和独立回解，仅用于离线对照"]
+fn native_first_picture_ladder() {
+    use peerdesk_e2e::Action::{Idle, Scrolling, Switching, Typing};
+    println!("action,qp,payload_bytes,psnr_db");
+    for action in [Idle, Typing, Scrolling, Switching] {
+        let mut scene = RealisticDesktop::new(1440, 900, 1).unwrap();
+        scene.step(Idle).unwrap();
+        for _ in 0..4 {
+            scene.step(action).unwrap();
+        }
+        // 新 OpenH264 实例首次提交固定 QP26。先初始化，再逐次强制独立关键帧。
+        let mut encoder = H264Encoder::new(30).with_hardware(software);
+        encoder.set_pace(Pace {
+            at: Time(0),
+            rate_bps: 629_760,
+            link_bps: 700_000,
+        });
+        let _ = encoder
+            .encode(1, scene.screen(), true, 2624)
+            .unwrap()
+            .unwrap();
+        for qp in 22..=51 {
+            let id = u32::from(qp) - 20;
+            encoder.set_pace(Pace {
+                at: Time(u64::from(id) * 133_332),
+                rate_bps: 629_760,
+                link_bps: 700_000,
+            });
+            encoder.on_lost(id - 1);
+            encoder.coarse_next(qp);
+            let frame = encoder
+                .encode(id, scene.screen(), true, 2624)
+                .unwrap()
+                .unwrap();
+            assert!(frame.key);
+            assert_eq!(frame.qp, Some(qp));
+            let mut decoder = H264Decoder::new().unwrap();
+            let (header, data) = FrameHeader::parse(&frame.payload).unwrap();
+            let actual = decoder.decode(&header, data).unwrap().unwrap();
+            let db = luma_psnr(scene.screen(), actual);
+            println!("{action:?},{qp},{},{db}", frame.payload.len());
+        }
+    }
+}
+
+/// 38 dB 仍按独立回解判断。原 22 档切窗要 342016 字节，不能拿更糊的帧换小。
+#[test]
+fn native_retry_saves_bytes_without_losing_readability() {
+    use peerdesk_e2e::Action::{Idle, Switching};
+    let mut scene = RealisticDesktop::new(1440, 900, 1).unwrap();
+    scene.step(Idle).unwrap();
+    scene.step(Switching).unwrap();
+    let mut encoder = H264Encoder::new(30)
+        .with_hardware(software)
+        .with_native_start();
+    encoder.set_pace(Pace {
+        at: Time(133_332),
+        rate_bps: 629_760,
+        link_bps: 700_000,
+    });
+    let frame = encoder
+        .encode(1, scene.screen(), true, 2624)
+        .unwrap()
+        .unwrap();
+    let mut decoder = H264Decoder::new().unwrap();
+    let (header, data) = FrameHeader::parse(&frame.payload).unwrap();
+    let rgb = decoder.decode(&header, data).unwrap().unwrap();
+    assert!(frame.key && luma_psnr(scene.screen(), rgb) >= 38.0);
+    assert!(frame.payload.len() < 342_016, "{} B", frame.payload.len());
+}
+
+/// 低对比度颗粒实测相邻一档仅增 0.105 dB，必须复核并保留原有兜底。
+#[test]
+fn native_retry_verifies_the_estimate_before_trusting_it() {
+    let mut screen = peerdesk_core::screen::Screen::new(128, 96, 0);
+    let mut state = 1432_u32;
+    for y in 0..96 {
+        for p in screen.row_mut(0, y, 128) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let value = (state >> 24) * 12 / 255;
+            *p = value * 0x010101;
+        }
+    }
+    let mut encoder = H264Encoder::new(30)
+        .with_hardware(software)
+        .with_native_start();
+    let (frame, log) =
+        with_h264_encode_log(|| encoder.encode(1, &screen, true, 2411).unwrap().unwrap());
+    assert!(
+        log.contains("retry_qp=24") && !log.contains("missed_db=NA"),
+        "{log}"
+    );
+    assert_eq!(frame.qp, Some(22));
+    let (header, data) = FrameHeader::parse(&frame.payload).unwrap();
+    let mut decoder = H264Decoder::new().unwrap();
+    let rgb = decoder.decode(&header, data).unwrap().unwrap();
+    assert!(frame.key && luma_psnr(&screen, rgb) >= 38.0);
+}
