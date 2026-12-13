@@ -1128,6 +1128,12 @@ impl MediaSender {
         self.governor.fps()
     }
 
+    /// 只读诊断。编码占用和内容预算分开记录，不由有效帧率猜测降档原因。
+    #[must_use]
+    pub const fn fps_limits(&self) -> crate::governor::FpsLimits {
+        self.governor.limits()
+    }
+
     /// 按当前帧率，到时间编下一帧了吗。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
