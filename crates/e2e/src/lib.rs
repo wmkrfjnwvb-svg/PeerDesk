@@ -12,6 +12,7 @@
 pub mod content;
 mod decode_clock;
 pub mod decode_time;
+mod departures;
 pub mod encode_time;
 pub mod flow;
 pub mod frame_path;
@@ -64,10 +65,6 @@ const HOST: usize = 0;
 const VIEWER: usize = 1;
 /// 反馈间隔（微秒）。
 const FEEDBACK_US: u64 = 20_000;
-/// 没有新情况时多久也发一次反馈（微秒）。和产品的控制端一样（`crates/net/src/controller.rs`）：每 20 ms 看一次，
-/// 收到了新的画面包、要请求重传或者帧有了定论才发，否则 1 秒一次。以前仿真每 20 ms 无条件发，真实程序里
-/// 静止时 1 秒才一次：探测组靠“下一次报告没有新包”结束，仿真里晚 40 ms，真实程序里晚 2 秒（2026-11-26 审查发现）。
-const IDLE_FEEDBACK_US: u64 = 1_000_000;
 /// 亮度 PSNR 达到这个值算“清晰”（dB）。
 pub const SHARP_DB: f64 = 38.0;
 
@@ -399,6 +396,8 @@ pub struct Scenario {
     /// 调试：把发送端各模块的决定、每秒的网络控制状态、因为哪个闸门没编帧打到标准错误。
     /// 默认按环境变量 `PEERDESK_EVENTS` 打开。
     pub trace: bool,
+    /// 仅 H.264 跟踪时可选。保存逐包发出证据，不启停节奏器。
+    pub trace_departures: bool,
     /// 显式选择同源 H.264 紧凑头与显示滤波实验，默认关闭。
     pub temporal: bool,
     /// 起步探测（见 `MediaSender::set_start_probe`）。默认打开（和产品一样），环境变量 `PEERDESK_START_PROBE=0` 关掉做对照。
@@ -428,6 +427,7 @@ impl Scenario {
             pacing: peerdesk_core::pacer::enabled(),
             fec: fec_from(std::env::var_os("PEERDESK_FEC").as_deref()),
             temporal: false,
+            trace_departures: false,
             trace: std::env::var_os("PEERDESK_EVENTS").is_some(),
             start_probe: std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0"),
             ..Self::fixed(name, phases)
@@ -454,6 +454,7 @@ impl Scenario {
             pacing: false,
             fec: peerdesk_core::transport::Fec::Rs,
             temporal: false,
+            trace_departures: false,
             trace: false,
             start_probe: true,
             policy: ContentPolicy::OFFICE,
@@ -1582,7 +1583,12 @@ fn send_ready(
     seq: &mut u32,
 ) -> Result<u64, Error> {
     let mut bytes = 0u64;
-    for o in pacer.pop_ready(now, tx.pacing_bps(pacing)) {
+    let bps = tx.pacing_bps(pacing);
+    let dispatch = pacer.dispatch(now, bps);
+    if !dispatch.packets.is_empty() {
+        net.begin_dispatch(now, bps, dispatch.credit);
+    }
+    for o in dispatch.packets {
         let header = Header {
             channel: Channel::Video,
             flags: o.flags,
@@ -1595,7 +1601,7 @@ fn send_ready(
         let datagram = encode_datagram(&header, &o.body)?;
         let len = u64::try_from(datagram.len()).unwrap_or(u64::MAX);
         bytes = bytes.saturating_add(len);
-        net.send(datagram.len(), datagram, now, &o);
+        net.send(header.seq, datagram, now, &o);
     }
     Ok(bytes)
 }

@@ -242,6 +242,24 @@ fn rescale(bytes: u64, from: u8, to: u8) -> u64 {
     b
 }
 
+/// 同一次试算的中间值。只保留标量，不带图像、抽样点或 QP 表。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Choice {
+    pub source: &'static str,
+    pub candidate: u8,
+    pub qp: u8,
+    pub step: Option<Step>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Step {
+    pub top: u8,
+    pub floor: u8,
+    pub limit: Option<u64>,
+    pub last_bytes: Option<u64>,
+    pub stop: &'static str,
+}
+
 impl QpControl {
     /// 创建，QP 不超过 `max_qp`（夹在 [`MIN_QP`, `MAX_QP`]）。
     #[must_use]
@@ -344,27 +362,41 @@ impl QpControl {
         pixels: u64,
         step_cap: Option<u64>,
         statics: Option<&Statics>,
-    ) -> u8 {
+    ) -> Step {
         let key_at = |q| self.key_bytes(pixels, q);
         let top = statics.map_or(now, Statics::top);
         let more_at = |q: u8| match statics {
             Some(st) => st.more(q, key_at),
             None => key_at(q).saturating_sub(key_at(now)),
         };
-        let mut q = top;
-        while q > MIN_QP {
+        let mut step = Step {
+            top,
+            floor: top,
+            limit: step_cap,
+            last_bytes: None,
+            stop: "minimum",
+        };
+        while step.floor > MIN_QP {
+            let q = step.floor;
             let more = more_at(q - 1);
+            step.last_bytes = Some(more);
             // 补清晰的第一步：链路装得下就降，预算不够也降（下一帧接着用预算）
             let free = step_cap.is_some_and(|cap| q == top && more <= cap);
-            if step_cap.is_some_and(|cap| more > cap) || more > budget && !free {
+            if step_cap.is_some_and(|cap| more > cap) {
+                step.stop = "cap";
                 break;
             }
-            q -= 1;
+            if more > budget && !free {
+                step.stop = "budget";
+                break;
+            }
+            step.floor -= 1;
             if more > budget {
+                step.stop = "first_over_budget";
                 break;
             }
         }
-        q
+        step
     }
 
     /// 这一帧用的 QP。`target` 是这一帧的目标字节数；`key_allowed` 是大帧最多多大（大帧规则的时限
@@ -380,10 +412,28 @@ impl QpControl {
         changed_permille: Option<u64>,
         changed: Option<&[bool]>,
     ) -> u8 {
+        self.choose(kind, target, key_allowed, pixels, changed_permille, changed)
+            .qp
+    }
+
+    pub(crate) fn choose(
+        &self,
+        kind: Kind,
+        target: u64,
+        key_allowed: u64,
+        pixels: u64,
+        changed_permille: Option<u64>,
+        changed: Option<&[bool]>,
+    ) -> Choice {
         let target = target.max(1);
         let statics = self.map.statics(changed);
-        let qp = match kind {
-            Kind::Key => self.fit(KEY_MIN_QP, key_allowed, |q| self.key_bytes(pixels, q)),
+        let source;
+        let mut step = None;
+        let candidate = match kind {
+            Kind::Key => {
+                source = "key";
+                self.fit(KEY_MIN_QP, key_allowed, |q| self.key_bytes(pixels, q))
+            }
             Kind::Change => {
                 let now = self.qp.unwrap_or(BASE_QP);
                 // 变化的这块区域整个换成新内容（不能靠运动补偿）时，QP 为 q 估计多大
@@ -396,6 +446,7 @@ impl QpControl {
                 let q = match self.last {
                     // 上一帧也是在变的增量帧（中间没停过）：按它的实际大小和目标比修正
                     Some((bytes, q, Kind::Change)) if !self.stopped => {
+                        source = "previous";
                         let mut delta = 0i32;
                         let mut b = bytes.max(1);
                         let max_up = if self.cap.is_some() {
@@ -430,35 +481,54 @@ impl QpControl {
                     // 静止后第一帧变化：按变化面积估计大小，装进大帧时限（大面积和关键帧一样不低于 KEY_MIN_QP：
                     // 高熵画面按 QP 12 整屏编会超出 openh264 的码流缓冲）；不知道面积时用上一次在变时的 QP
                     Some(_) | None => match changed_permille {
-                        Some(area) => self.fit(
-                            if area >= LARGE_CHANGE_PERMILLE {
-                                KEY_MIN_QP
-                            } else {
-                                MIN_QP
-                            },
-                            key_allowed,
-                            |x| renewed(area, x),
-                        ),
-                        None => self.change_qp.unwrap_or(now).max(now),
+                        Some(area) => {
+                            source = "area";
+                            self.fit(
+                                if area >= LARGE_CHANGE_PERMILLE {
+                                    KEY_MIN_QP
+                                } else {
+                                    MIN_QP
+                                },
+                                key_allowed,
+                                |x| renewed(area, x),
+                            )
+                        }
+                        None => {
+                            source = "history";
+                            self.change_qp.unwrap_or(now).max(now)
+                        }
                     },
                 };
                 // 比当前画面的 QP 低：静止的部分也会跟着重编（等于补清晰），只能低到预算补得动的程度。不像补清晰的帧
                 // 那样“至少降 1”：以前这里也至少降 1，打字时 QP 一路往下推到画面的 QP 以下，每次都把整幅静止画面重编细
                 // 一级，1 Mbps 上一个字 15–30 KB（预算 3–10 KB），冻结（微软轨迹 1ed9306e2831ab8d，2026-12-04）
-                q.max(self.refine_floor(now, target, pixels, None, statics.as_ref()))
+                let floor = self.refine_floor(now, target, pixels, None, statics.as_ref());
+                step = Some(floor);
+                q
             }
-            Kind::Refine => self.refine_floor(
-                self.qp.unwrap_or(BASE_QP),
-                target.saturating_mul(REFINE_BUDGET_FACTOR),
-                pixels,
-                Some(
-                    self.refine_step
-                        .unwrap_or_else(|| key_allowed.saturating_mul(REFINE_STEP_KEY_TIMES)),
-                ),
-                statics.as_ref(),
-            ),
+            Kind::Refine => {
+                source = "refine";
+                let floor = self.refine_floor(
+                    self.qp.unwrap_or(BASE_QP),
+                    target.saturating_mul(REFINE_BUDGET_FACTOR),
+                    pixels,
+                    Some(
+                        self.refine_step
+                            .unwrap_or_else(|| key_allowed.saturating_mul(REFINE_STEP_KEY_TIMES)),
+                    ),
+                    statics.as_ref(),
+                );
+                step = Some(floor);
+                floor.floor
+            }
         };
-        self.capped(kind, qp.clamp(MIN_QP, self.max_qp))
+        let qp = step.map_or(candidate, |s| candidate.max(s.floor));
+        Choice {
+            source,
+            candidate,
+            step,
+            qp: self.capped(kind, qp.clamp(MIN_QP, self.max_qp)),
+        }
     }
 
     /// 一帧整屏变化编出来 `bytes` 字节（用的 QP 是 `qp`），超过大帧时限 `allowed` 的 [`OVERSHOOT_TIMES`] 倍时，

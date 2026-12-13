@@ -79,6 +79,63 @@ def first_effects(old, v1):
     return dict(task_us=first("E"), output_us=first("output"), send_us=first("S"))
 
 
+def probe_position(rows):
+    """首个探测包前后必须有同一关键帧的原片。返回两原片的发送间隔，含正常节奏。"""
+    key = previous = probe = None
+    for at, kind, line in rows:
+        fields = line.split(",")
+        if kind == "E" and fields[-1] == "true" and int(fields[11]):
+            key, previous = fields[1], None
+        if kind != "S":
+            continue
+        if probe is None and fields[5].startswith("Probe("):
+            probe = at
+        if fields[5] == "Media" and fields[2] == key:
+            if probe is None:
+                previous = at
+            elif previous is not None:
+                return probe, at - previous, key
+    return probe, None, None
+
+
+def first_probe_in_key(rows):
+    probe, gap, _ = probe_position(rows)
+    return probe, gap
+
+
+def handoff(lab, trial):
+    """只比较原来被首探插入的那一帧。对照组不指定帧号。"""
+    probe, gap, frame = probe_position(lab)
+    new_probe, new_gap = first_probe_in_key(trial)
+    _, first = mismatch(lab, trial)
+
+    def sent(rows):
+        times = [at for at, kind, line in rows
+                 if kind == "S" and line.split(",")[2] == frame and line.endswith(",Media")]
+        return (times[0], times[-1]) if times else (None, None)
+
+    start, last = sent(lab)
+    trial_start, trial_last = sent(trial)
+    return dict(first_us=first[0] if first else None, first_kind=first[1] if first else "",
+                frame=frame, lab_start=start, lab_last=last, lab_probe=probe, lab_split_us=gap,
+                trial_start=trial_start, trial_last=trial_last, trial_probe=new_probe, trial_split_us=new_gap)
+
+
+def handoff_records(folder):
+    reference = COMPARE["load_strict"](MAIN)
+    names = [{p.stem for p in (folder / arm).glob("*.log")} for arm in ("lab", "plan")]
+    if not names[0] or names[0] != names[1] or not names[0] <= reference.keys():
+        raise ValueError("交接实验的世界不一致或不存在")
+    for key in sorted(names[0]):
+        (lab, end), (trial, other) = [read_events(folder / arm / (key + ".log"))
+                                    for arm in ("lab", "plan")]
+        if end != other:
+            raise ValueError(f"{key} 交接实验停止时刻不同")
+        row = reference[key]
+        yield dict(world_hash=key, name=row["name"], seed=row["seed"],
+                   end_us=end, **handoff(lab, trial))
+
+
 def origin(folder, key):
     events = [read_events(folder / arm / (key + ".log")) for arm in ARMS]
     ends = {end for _, end in events}
@@ -86,15 +143,23 @@ def origin(folder, key):
         raise ValueError(f"{key} 五组停止时刻不同 {ends}")
     rows = [arm for arm, _ in events]
     when, kind, factor, equal = identify(*rows)
+    old_probe, old_gap = first_probe_in_key(rows[0])
+    v1_probe, v1_gap = first_probe_in_key(rows[1])
     index, _ = mismatch(*rows[:2])
 
-    def row_at(arm):
-        return arm[index][2] if index is not None and index < len(arm) else ""
+    remaining_index, remaining = mismatch(rows[0], rows[4])
+
+    def row_at(arm, position):
+        return arm[position][2] if position is not None and position < len(arm) else ""
 
     return dict(end_us=ends.pop(), first_us=when, first_kind=kind, first_restored_by=factor,
                 count_match_prefix=int(rows[2] == rows[0]), arrival_match_prefix=int(rows[3] == rows[0]),
                 both_match_prefix=int(equal), **first_effects(*rows[:2]),
-                old_event=row_at(rows[0]), v1_event=row_at(rows[1]))
+                old_probe_us=old_probe, v1_probe_us=v1_probe,
+                old_split_gap_us=old_gap, v1_split_gap_us=v1_gap,
+                old_event=row_at(rows[0], index), v1_event=row_at(rows[1], index),
+                both_first_us=remaining[0] if remaining else None,
+                both_old_event=row_at(rows[0], remaining_index), both_event=row_at(rows[4], remaining_index))
 
 
 def fast(value):
@@ -173,13 +238,16 @@ def main():
     idle.add_argument("before", type=Path)
     idle.add_argument("after", type=Path)
     idle.add_argument("--previous", type=Path, help="旧候选，用来区分已恢复、仍失守和新增")
-    prefix = commands.add_parser("prefix", help="五组前缀按原始世界配对")
-    prefix.add_argument("prefixes", type=Path)
-    prefix.add_argument("out", type=Path)
+    for mode, description in (("prefix", "五组前缀按原始世界配对"),
+                              ("handoff", "对比首探移交前后同一关键帧的原片发送时间")):
+        command = commands.add_parser(mode, help=description)
+        command.add_argument("prefixes", type=Path)
+        command.add_argument("out", type=Path)
     args = parser.parse_args()
     if args.mode == "idle":
         return idle_report(args)
-    rows = list(records(args.prefixes))
+    collect = records if args.mode == "prefix" else handoff_records
+    rows = list(collect(args.prefixes))
     with args.out.open("x", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0], lineterminator="\n")
         writer.writeheader()

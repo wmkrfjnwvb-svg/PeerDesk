@@ -1,0 +1,17 @@
+world,run,until_us,ack,ack_unshown,open,timeout,timeout_shown,skipped,skipped_shown,not_generated,unprocessed,late,negative,timely
+15edc0e2b7ae56bd,base,9999900,38,5,1,1,1,5,0,0,0,1,5,0
+15edc0e2b7ae56bd,candidate,9999900,38,5,1,1,1,5,0,0,0,1,5,0
+347b2cf083c74dbe,base,9999900,45,6,2,1,1,0,0,0,0,1,0,0
+347b2cf083c74dbe,candidate,9999900,45,6,2,1,1,0,0,0,0,1,0,0
+427b0e6a4249c398,base,9999900,40,7,4,0,0,5,0,0,0,0,5,0
+427b0e6a4249c398,candidate,9999900,40,7,4,0,0,5,0,0,0,0,5,0
+5e91abf1dd47be69,base,9999900,40,5,1,1,1,5,0,0,0,1,5,0
+5e91abf1dd47be69,candidate,9999900,33,4,0,0,0,0,0,0,0,0,0,0
+789fd8dc365c15de,base,9999900,40,10,2,1,1,5,0,0,0,1,5,0
+789fd8dc365c15de,candidate,9999900,32,8,0,1,1,0,0,0,0,1,0,0
+8db36a7beb3656ac,base,9999900,50,0,0,0,0,4,0,0,0,0,4,0
+8db36a7beb3656ac,candidate,9999900,50,0,0,0,0,4,0,0,0,0,4,0
+d661b768b8e87f29,base,9999900,37,7,2,1,1,4,0,0,0,1,4,0
+d661b768b8e87f29,candidate,9999900,37,7,2,1,1,4,0,0,0,1,4,0
+ms24-09002-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s,base,9999900,34,7,0,0,0,0,0,0,0,0,0,0
+ms24-09002-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s,candidate,9999900,34,7,0,0,0,0,0,0,0,0,0,0
