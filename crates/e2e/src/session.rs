@@ -1855,6 +1855,58 @@ mod tests {
     }
 
     #[test]
+    fn debug_decisions_follow_both_clocks_without_changing_a_picture() {
+        let mut s = completion_scenario(
+            "debug-frames",
+            vec![Phase {
+                action: Action::Scrolling,
+                frames: 24,
+            }],
+            7_000,
+        );
+        s.codec = CodecKind::H264;
+        s.trace = true;
+        for inline in [false, true] {
+            if inline {
+                s.encode_time = encode_time::EncodeTime::Zero;
+            }
+            s.trace_departures = false;
+            let plain = run(&s).unwrap();
+            assert!(plain.frame_path.as_ref().unwrap().departures.is_none());
+            s.trace_departures = true;
+            let traced = run(&s).unwrap();
+            assert_eq!(fingerprint(&traced), fingerprint(&plain));
+            assert_eq!(traced.trace, plain.trace);
+            let log = traced
+                .frame_path
+                .as_ref()
+                .unwrap()
+                .departures
+                .as_ref()
+                .unwrap();
+            let mut raw = Vec::new();
+            log.debug.write(&mut raw).unwrap();
+            let rows = String::from_utf8(raw).unwrap();
+            let events: Vec<_> = rows
+                .lines()
+                .skip(1)
+                .map(|line| {
+                    let mut cols = line.split(',');
+                    let at = cols.next().unwrap().parse::<u64>().unwrap();
+                    let kind = cols.next().unwrap();
+                    (at, kind)
+                })
+                .collect();
+            assert!(events.windows(2).all(|w| w[0].0 <= w[1].0));
+            let count = |key| events.iter().filter(|e| e.1 == key).count();
+            assert!(count("publish") > 1 && count("feedback") > 0);
+            assert!(count("receive") > 0);
+            assert_eq!(count("display"), traced.phases[0].frames_shown as usize);
+            assert!(rows.contains("loss_permille=") && rows.contains("parity="));
+        }
+    }
+
+    #[test]
     fn temporal_header_keeps_the_inline_h264_clock_and_ordinary_motion() {
         let mut s = completion_scenario(
             "inline-rgb",
