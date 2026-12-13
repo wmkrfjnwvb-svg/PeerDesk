@@ -148,7 +148,7 @@ pub mod size {
     /// 开关里的圆钮离边的距离。
     pub const TOGGLE_INSET: f32 = 3.0;
     /// 设备行、最近连接的行高（两行文字）。
-    pub const DEVICE_ROW: f32 = 52.0;
+    pub const DEVICE_ROW: f32 = 56.0;
     /// 普通输入框的默认宽度。
     pub const INPUT_WIDTH: f32 = 240.0;
 }
@@ -402,6 +402,49 @@ impl Palette {
     }
 }
 
+/// 两行操作靠右对齐，显隐和换密码时图标留在原位。遮住时只排版圆点。
+const PASSWORD_WIDTH: f32 = 8. * font::SECRET;
+const LOCAL_CODE_WIDTH: f32 = PASSWORD_WIDTH + 2. * (size::CONTROL_SMALL + space::S8);
+
+fn credential(ui: &mut Ui, width: f32, job: egui::text::LayoutJob) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, size::CONTROL),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.add(egui::Label::new(job).extend());
+        },
+    );
+}
+
+pub(super) fn local_code(ui: &mut Ui, p: &Palette, code: &str) {
+    credential(
+        ui,
+        LOCAL_CODE_WIDTH,
+        spaced(
+            code,
+            font::CODE,
+            Weight::Semibold,
+            font::CODE_TRACKING,
+            p.ink,
+        ),
+    );
+}
+
+pub(super) fn local_secret(ui: &mut Ui, p: &Palette, shown: &str) {
+    credential(
+        ui,
+        PASSWORD_WIDTH,
+        spaced(
+            shown,
+            font::SECRET,
+            Weight::Medium,
+            font::SECRET_TRACKING,
+            p.ink,
+        ),
+    );
+}
+
 /// 两个颜色的对比度（WCAG 2.x 的相对亮度公式），1 到 21。
 #[must_use]
 pub fn contrast(a: Color32, b: Color32) -> f32 {
@@ -575,7 +618,7 @@ pub fn panel<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
         .fill(p.surface)
         .stroke(Stroke::new(size::LINE, p.line))
         .corner_radius(radius::PANEL)
-        .inner_margin(pad(space::S28, space::S24))
+        .inner_margin(pad(space::S24, space::S16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
@@ -615,7 +658,6 @@ pub fn section_title(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
             });
         });
     });
-    ui.add_space(space::S6);
 }
 
 /// 设置分组的整行均可点击，切换时图标和文字保持对齐。
@@ -717,8 +759,14 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, enabled: boo
     } else {
         Sense::hover()
     };
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::from(size::TOGGLE), sense);
-    if response.clicked() {
+    // 滑轨仍然保持 20 点高。上下各给 4 点余量，不把相邻的说明文字算进点击区。
+    let track_size = Vec2::from(size::TOGGLE);
+    let (hit, mut response) = ui.allocate_exact_size(Vec2::new(track_size.x, space::S28), sense);
+    let rect = egui::Rect::from_center_size(hit.center(), track_size);
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if enabled && response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
@@ -733,6 +781,17 @@ pub fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str, enabled: boo
         knob = lerp(track, knob, 0.5);
     }
     let radius = rect.height() / 2.0;
+    if enabled && response.hovered() {
+        track = lerp(
+            track,
+            p.ink,
+            if response.is_pointer_button_down_on() {
+                0.20
+            } else {
+                0.10
+            },
+        );
+    }
     ui.painter().rect_filled(rect, radius, track);
     let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
     ui.painter().circle_filled(
@@ -1037,6 +1096,18 @@ pub fn secondary_button(
     size: ControlSize,
     enabled: bool,
 ) -> Response {
+    secondary_button_width(ui, p, label, size, enabled, 0.)
+}
+
+/// 表格里的次要操作与同一列的主操作对齐。
+pub(super) fn secondary_button_width(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    size: ControlSize,
+    enabled: bool,
+    width: f32,
+) -> Response {
     let mut button =
         egui::Button::new(text(label, size.font(), Weight::Regular).color(if enabled {
             p.ink
@@ -1050,7 +1121,7 @@ pub fn secondary_button(
     add_button(
         ui,
         button,
-        Vec2::new(0.0, size.height()),
+        Vec2::new(width, size.height()),
         size.padding(),
         enabled,
     )
@@ -1267,24 +1338,69 @@ pub(super) fn target_input(
     (edit, click)
 }
 
-/// 搜索框（首页“最近连接”和设备页共用）：放大镜加提示字，高度和旁边的筛选、按钮一致（`CONTROL`），
-/// 输入的文字和提示字都在框里上下居中。
+/// 通过查找快捷键进入输入框时，下一次输入替换原文。普通点击仍由系统定位光标。
+pub(super) fn select_all(edit: &Response, value: &str) {
+    let mut state = egui::TextEdit::load_state(&edit.ctx, edit.id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(value.chars().count()),
+        )));
+    state.store(&edit.ctx, edit.id);
+    edit.request_focus();
+}
+
+/// 搜索框保持图标、输入起点与外框位置不变；尾部按钮只清空关键词。
 pub fn search_input(
     ui: &mut Ui,
     p: &Palette,
     value: &mut String,
-    hint: &str,
+    s: &super::i18n::Strings,
     width: f32,
 ) -> Response {
-    let hint = format!("{}  {}", icon::MAGNIFYING_GLASS, hint);
-    ui.add(
+    let margin = MarginF32 {
+        left: size::CONTROL_SMALL,
+        right: if value.is_empty() {
+            space::S10
+        } else {
+            size::CONTROL
+        },
+        top: space::S6,
+        bottom: space::S6,
+    };
+    let inner = width + 2. * space::S10 - margin.left - margin.right;
+    let mut edit = ui.add(
         egui::TextEdit::singleline(value)
-            .hint_text(RichText::new(hint).color(p.muted))
-            .margin(pad(space::S10, space::S6))
+            .hint_text(RichText::new(s.recent_search_hint).color(p.muted))
+            .margin(margin)
             .vertical_align(Align::Center)
-            .min_size(Vec2::new(0.0, size::CONTROL))
-            .desired_width(width),
-    )
+            .min_size(Vec2::new(0., size::CONTROL))
+            .desired_width(inner),
+    );
+    edit.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, s.recent_search_label));
+    ui.painter().text(
+        edit.rect.left_center() + Vec2::new(space::S16, 0.),
+        egui::Align2::CENTER_CENTER,
+        icon::MAGNIFYING_GLASS,
+        font_id(font::BODY, Weight::Regular),
+        if edit.has_focus() { p.link() } else { p.muted },
+    );
+    if !value.is_empty() {
+        let center = edit.rect.right_center() - Vec2::new(size::CONTROL / 2., 0.);
+        let area = egui::Rect::from_center_size(center, Vec2::splat(size::CONTROL_SMALL));
+        let mut action = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(area)
+                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+        );
+        if quiet_icon(&mut action, p, icon::X, s.clear_search).clicked() {
+            value.clear();
+            edit.mark_changed();
+            edit.request_focus();
+        }
+    }
+    edit
 }
 
 /// 品牌标志（小写的 p 和 d，中间一个青绿的点表示直连）。几何照 `packaging/icons/peerdesk-mark.svg`
@@ -1475,6 +1591,105 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn finding_again_replaces_the_whole_multilingual_query() {
+        let mut query = String::from("设计 Studio");
+        let mut first = true;
+        let _ = frames(vec![vec![], vec![egui::Event::Text("782".into())]], |ui| {
+            let p = Palette::of(ui.ctx());
+            let edit = search_input(ui, &p, &mut query, &crate::gui::i18n::ZH, 220.);
+            if std::mem::take(&mut first) {
+                select_all(&edit, &query);
+            }
+        });
+        assert_eq!(query, "782");
+    }
+
+    #[test]
+    fn clearing_a_search_keeps_its_width_and_accepts_typing_immediately() {
+        for rtl in [false, true] {
+            let mut query = String::from("Studio");
+            let mut draw = |ui: &mut Ui| {
+                let p = Palette::of(ui.ctx());
+                let layout = if rtl {
+                    Layout::right_to_left(Align::Center)
+                } else {
+                    Layout::left_to_right(Align::Center)
+                };
+                ui.set_width(330.);
+                ui.horizontal(|ui| {
+                    ui.with_layout(layout, |ui| {
+                        let edit = search_input(ui, &p, &mut query, &crate::gui::i18n::EN, 220.);
+                        (edit.rect, edit.changed(), edit.has_focus(), query.clone())
+                    })
+                    .inner
+                })
+                .inner
+            };
+            let rect = frames(vec![vec![]], &mut draw)[0].0;
+            let target = rect.right_center() - Vec2::new(18., 0.);
+            let steps = frames(
+                vec![
+                    vec![],
+                    click_at(target),
+                    vec![egui::Event::Text("a".into())],
+                ],
+                draw,
+            );
+            assert_eq!(steps[1].3, "");
+            assert!(steps[1].1 && steps[1].2);
+            assert_eq!(steps[2].3, "a");
+            assert!(steps.iter().all(|step| step.0 == rect));
+        }
+    }
+
+    #[test]
+    fn revealing_or_rotating_the_password_keeps_the_eye_under_the_pointer() {
+        for dark in [false, true] {
+            frame(dark, |ui| {
+                let p = Palette::of(ui.ctx());
+                let mut first = None;
+                for shown in ["••••••••", "jjjjjjjj", "mmmmmmmm", "8sn2e35z"] {
+                    ui.horizontal(|ui| {
+                        ui.set_width(396.);
+                        ui.spacing_mut().item_spacing.x = space::S8;
+                        local_secret(ui, &p, shown);
+                        let eye = quiet_icon(ui, &p, icon::EYE, "Show");
+                        let _ = quiet_icon(ui, &p, icon::COPY, "Copy");
+                        let renew = quiet_icon(ui, &p, icon::ARROWS_CLOCKWISE, "Renew");
+                        assert!(renew.rect.right() <= ui.max_rect().right());
+                        let position = eye.rect.center().x;
+                        assert_eq!(position, *first.get_or_insert(position));
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn switches_accept_clicks_near_the_track_but_never_when_disabled() {
+        let draw = |ui: &mut Ui, enabled| {
+            let p = Palette::of(ui.ctx());
+            let mut on = false;
+            let response = toggle(ui, &p, &mut on, "Allow access", enabled);
+            (response.rect, response.changed(), on)
+        };
+        let rect = frames(vec![vec![]], |ui| draw(ui, true))[0].0;
+        assert!(rect.height() >= space::S28);
+        for enabled in [true, false] {
+            for y in [-space::S12, space::S12] {
+                let click = rect.center() + Vec2::new(0., y);
+                let (_, changed, on) =
+                    frames(vec![vec![], click_at(click)], |ui| draw(ui, enabled))[1];
+                assert_eq!((changed, on), (enabled, enabled));
+            }
+            let outside = rect.left_center() - Vec2::new(space::S10, 0.);
+            let (_, changed, on) =
+                frames(vec![vec![], click_at(outside)], |ui| draw(ui, enabled))[1];
+            assert!(!changed && !on);
+        }
     }
 
     #[test]

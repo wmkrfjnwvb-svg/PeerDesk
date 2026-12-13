@@ -359,6 +359,8 @@ pub struct Strings {
     pub tab_network: &'static str,
     /// 表头：名称。
     pub col_name: &'static str,
+    /// 表头：设备在线状态。
+    pub col_status: &'static str,
     /// 表头：上次连接。
     pub col_last: &'static str,
     /// 表头：操作。
@@ -375,6 +377,12 @@ pub struct Strings {
     pub remove_favorite: &'static str,
     /// 菜单：改名。
     pub rename: &'static str,
+    /// 修改设备名称。
+    pub rename_device: &'static str,
+    /// 修改分组名称。
+    pub rename_group: &'static str,
+    /// 设备别名留空的效果。
+    pub reset_alias: &'static str,
     /// 菜单：移到分组。
     pub move_to_group: &'static str,
     /// 未分组。
@@ -389,6 +397,14 @@ pub struct Strings {
     pub copy_address: &'static str,
     /// 菜单：删除这条设备记录。
     pub forget_device: &'static str,
+    /// 移除设备的影响。
+    pub forget_hint: &'static str,
+    /// 设备记录已删除。
+    pub device_removed: &'static str,
+    /// 删除记录后无法删除保存的密码。
+    pub password_remove_failed: &'static str,
+    /// 删除分组的影响。
+    pub delete_group_hint: &'static str,
     /// 删除分组后的提示。
     pub group_deleted: &'static str,
     /// 输入框提示：分组名称。
@@ -777,8 +793,6 @@ pub struct Strings {
     pub term_no_cjk_font: &'static str,
     /// 缺字的办法。
     pub term_font_fix: &'static str,
-    /// 设置：远程终端。
-    pub section_terminal: &'static str,
     /// 允许远程终端。
     pub allow_terminal: &'static str,
     /// 允许远程终端的风险。
@@ -945,6 +959,8 @@ pub struct Strings {
     pub recent_count_of: &'static str,
     /// 搜索框占位。
     pub recent_search_hint: &'static str,
+    /// 只清空关键字，保留筛选。
+    pub clear_search: &'static str,
     /// 搜索框的无障碍名称。
     pub recent_search_label: &'static str,
     /// 筛选。
@@ -1465,7 +1481,7 @@ pub const ZH: Strings = Strings {
     diag_records: "连接记录",
     diag_records_hint: "每次连接在本机记下一份小记录（延迟、码率、帧率、丢包等数字），用来改进连接质量。不记画面、键盘鼠标内容、地址、设备码和电脑名。只存在本机的 records 文件夹里，最近 20 次或 200 MB。",
     log_upload: "会话结束后上传诊断日志",
-    log_upload_hint: "每次远程会话结束后，自动把这次会话的日志行和会话记录上传到这台设备用的 PeerDesk 服务器（设置里填了自己的服务器就传给它，没填就是官方服务器），用来找出并修复卡顿和连接问题。上传前会去掉 IP 地址、MAC 地址和 Wi-Fi 名称。不含画面、键盘鼠标内容和密码。不需要的话可以随时关掉，关掉后不再上传。",
+    log_upload_hint: "会话结束后，日志和连接记录会上传到你设置的服务器（默认使用官方服务器），用于排查卡顿和连接问题。上传前会移除 IP 地址、MAC 地址和 Wi-Fi 名称。日志不含画面、键盘鼠标内容和密码。关闭后不再上传。",
     font_fallback_missing: "系统里没找到中文字体，文件名里的生僻字会显示成方框。装上思源黑体（Linux 上是 fonts-noto-cjk 包）再重新打开程序。",
     this_pc: "这台电脑",
     allow_incoming: "允许别人连接",
@@ -1489,6 +1505,7 @@ pub const ZH: Strings = Strings {
     tab_groups: "分组",
     tab_network: "同一网络",
     col_name: "名称",
+    col_status: "状态",
     col_last: "上次连接",
     col_actions: "操作",
     row_files: "文件",
@@ -1497,16 +1514,23 @@ pub const ZH: Strings = Strings {
     add_favorite: "加入收藏",
     remove_favorite: "取消收藏",
     rename: "改名",
+    rename_device: "修改设备名称",
+    rename_group: "修改分组名称",
+    reset_alias: "留空可恢复原来的设备名称",
     move_to_group: "移到分组…",
     ungrouped: "未分组",
     new_group: "新建分组",
     new_subgroup: "新建下级分组",
     delete_group: "删除分组",
     copy_address: "复制设备码",
-    forget_device: "删除这条记录",
+    forget_device: "移除设备",
+    forget_hint: "这台电脑上的设备记录和已保存的密码会一起删除。对方电脑上的文件不受影响。",
+    device_removed: "已移除设备记录",
+    password_remove_failed: "设备记录已移除，未能删除保存的密码。",
+    delete_group_hint: "组内设备会回到“未分组”，下级分组会移到上一级。设备和密码会保留。",
     group_deleted: "分组已删除，里面的设备回到“未分组”",
-    group_name_hint: "分组名称，按回车保存",
-    device_name_hint: "给这台设备起个名字，按回车保存",
+    group_name_hint: "分组名称",
+    device_name_hint: "设备名称",
     device_count: "{n} 台",
     empty_favorites: "还没有收藏。在设备那一行的“…”里选“加入收藏”。",
     empty_groups: "还没有设备。连接一次后会出现在这里，再建分组来整理。",
@@ -1707,9 +1731,8 @@ pub const ZH: Strings = Strings {
     term_missing_glyphs: "有 {n} 个字这台电脑的字体里没有，显示成了方框。",
     term_no_cjk_font: "没找到系统的中日韩字体，终端里不常用的中文、日文、韩文会显示成方框。",
     term_font_fix: "安装 Noto Sans CJK（Linux 上是 fonts-noto-cjk 包）或文泉驿微米黑，然后重开 PeerDesk。",
-    section_terminal: "远程终端",
     allow_terminal: "允许远程终端",
-    allow_terminal_hint: "打开后，连上这台电脑的人可以用你的账户运行任何命令（等于把你的 shell 交给对方）。只在信任对方时打开；关掉会立刻结束所有终端会话。",
+    allow_terminal_hint: "只向信任的人开放。对方可用你的账户运行任何命令。关闭后，所有终端会话会立即结束。",
     terminal_sessions: "这台电脑上有 {n} 个终端会话在运行（没人连着也不会结束）。",
     terminal_in_use: "对方正在用这台电脑的终端（命令以你的身份运行）",
     terminal_turn_off: "关闭远程终端",
@@ -1733,7 +1756,7 @@ pub const ZH: Strings = Strings {
     power_back: "对方回来了，已重新连接。",
     power_dismiss: "知道了",
     allow_power: "允许对方远程重启、关机",
-    allow_power_hint: "默认打开：能完全控制这台电脑的人本来就能从开始菜单重启它。关掉后，对方的重启、关机请求会被拒绝并说明原因。只能看的连接始终不能重启、关机。",
+    allow_power_hint: "默认开启。关闭后，PeerDesk 会拒绝重启和关机请求。完全控制这台电脑的人仍可使用系统菜单。仅观看时不能重启或关机。",
     power_notice_restart: "对方（{who}）正在重启这台电脑，几秒后开始。",
     power_notice_shutdown: "对方（{who}）正在关闭这台电脑，几秒后开始。",
     nav_start: "首页",
@@ -1791,6 +1814,7 @@ pub const ZH: Strings = Strings {
     recent_title: "最近连接",
     recent_count: "{n} 台",
     recent_count_of: "{shown} / {total} 台",
+    clear_search: "清除搜索内容",
     recent_search_hint: "搜索名字、设备码、IP",
     recent_search_label: "搜索最近连接",
     recent_filter_all: "全部",
@@ -2110,7 +2134,7 @@ pub const EN: Strings = Strings {
     diag_records: "Diagnostic records",
     diag_records_hint: "Keeps a small record of each connection on this computer (latency, bitrate, frame rate, packet loss and similar numbers) to help improve connection quality. It never contains the screen, keyboard or mouse content, addresses, device codes or the computer name. Stored only in the records folder here: the last 20 sessions or 200 MB.",
     log_upload: "Upload diagnostic logs when a session ends",
-    log_upload_hint: "When a remote session ends, this session's log lines and connection record are uploaded to the PeerDesk server this device uses (your own server if you set one in the settings, otherwise the official server), so lag and connection problems can be found and fixed. IP addresses, MAC addresses and Wi-Fi names are removed before upload. The screen, keyboard and mouse content and passwords are never included. You can turn this off at any time; nothing is uploaded once it is off.",
+    log_upload_hint: "After each session, PeerDesk sends logs and connection records to your chosen server (the official server by default) to diagnose lag and connection issues. It removes IP and MAC addresses and Wi-Fi names first. Logs exclude screen content, keystrokes, mouse input and passwords. Turn this off to stop uploads.",
     font_fallback_missing: "No system CJK font was found, so rare characters in file names show as boxes. Install Noto Sans CJK (fonts-noto-cjk on Linux), then reopen the app.",
     this_pc: "This computer",
     allow_incoming: "Allow access",
@@ -2134,6 +2158,7 @@ pub const EN: Strings = Strings {
     tab_groups: "Groups",
     tab_network: "Same network",
     col_name: "Name",
+    col_status: "Status",
     col_last: "Last connected",
     col_actions: "Actions",
     row_files: "Files",
@@ -2142,16 +2167,23 @@ pub const EN: Strings = Strings {
     add_favorite: "Add to favorites",
     remove_favorite: "Remove from favorites",
     rename: "Rename",
+    rename_device: "Rename device",
+    rename_group: "Rename group",
+    reset_alias: "Leave blank to restore the device name.",
     move_to_group: "Move to group…",
     ungrouped: "Ungrouped",
     new_group: "New group",
     new_subgroup: "New subgroup",
     delete_group: "Delete group",
     copy_address: "Copy device code",
-    forget_device: "Remove this device",
+    forget_device: "Remove device",
+    forget_hint: "This removes the device entry and its saved password from this computer. Files on the remote computer are unaffected.",
+    device_removed: "Device entry removed",
+    password_remove_failed: "Device entry removed. Could not delete the saved password.",
+    delete_group_hint: "Devices move to Ungrouped and subgroups move up one level. Devices and saved passwords are kept.",
     group_deleted: "Group deleted. Its devices are now under Ungrouped",
-    group_name_hint: "Group name, press Enter to save",
-    device_name_hint: "Name this device, press Enter to save",
+    group_name_hint: "Group name",
+    device_name_hint: "Device name",
     device_count: "{n}",
     empty_favorites: "No favorites yet. Open “…” on a device row and choose “Add to favorites”.",
     empty_groups: "No devices yet. They appear here after you connect once; then create groups to organize them.",
@@ -2176,8 +2208,8 @@ pub const EN: Strings = Strings {
     ago_hours: "{n} h ago",
     ago_days: "{n} d ago",
     err_group_empty: "A group needs a name",
-    err_name_long: "The name is too long ({n} characters at most)",
-    err_group_duplicate: "A group with this name already exists here. Pick another name",
+    err_name_long: "Use at most {n} characters.",
+    err_group_duplicate: "A group with this name already exists here.",
     err_group_deep: "Groups can be nested {n} levels at most",
     err_gone: "This item no longer exists. It may have just been deleted",
     err_book_save: "The device list could not be saved: ",
@@ -2352,9 +2384,8 @@ pub const EN: Strings = Strings {
     term_missing_glyphs: "{n} characters are not in this computer's fonts and show as boxes.",
     term_no_cjk_font: "No CJK system font was found, so less common Chinese, Japanese and Korean characters in the terminal show as boxes.",
     term_font_fix: "Install Noto Sans CJK (the fonts-noto-cjk package on Linux) or WenQuanYi Micro Hei, then restart PeerDesk.",
-    section_terminal: "Remote terminal",
     allow_terminal: "Allow remote terminal",
-    allow_terminal_hint: "When on, whoever connects to this computer can run any command as your user account (it is your shell). Turn it on only for people you trust; turning it off ends every terminal session at once.",
+    allow_terminal_hint: "Only allow people you trust. They can run any command under your account. Turning this off immediately ends all terminal sessions.",
     terminal_sessions: "Terminal sessions running on this computer: {n} (they keep running when nobody is connected).",
     terminal_in_use: "Someone is using this computer's terminal (commands run as you)",
     terminal_turn_off: "Turn off remote terminal",
@@ -2378,7 +2409,7 @@ pub const EN: Strings = Strings {
     power_back: "It is back; reconnected.",
     power_dismiss: "OK",
     allow_power: "Allow the other side to restart or shut down this computer",
-    allow_power_hint: "On by default: anyone with full control can already restart this computer from the Start menu. When off, restart and shutdown requests are refused with a reason. View-only connections can never restart or shut down.",
+    allow_power_hint: "Enabled by default. Turning this off blocks restart and shutdown requests in PeerDesk. Anyone with full control can still use the system menu. Viewers cannot restart or shut down this computer.",
     power_notice_restart: "The other side ({who}) is restarting this computer in a few seconds.",
     power_notice_shutdown: "The other side ({who}) is shutting this computer down in a few seconds.",
     nav_start: "Home",
@@ -2436,6 +2467,7 @@ pub const EN: Strings = Strings {
     recent_title: "Recent connections",
     recent_count: "{n} devices",
     recent_count_of: "{shown} of {total} devices",
+    clear_search: "Clear search text",
     recent_search_hint: "Search name, code or IP",
     recent_search_label: "Search recent connections",
     recent_filter_all: "All",

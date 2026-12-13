@@ -1,52 +1,82 @@
-//! 首页本机卡片上的设备图，矢量绘制，跟随深浅模式和系统缩放。
-use super::theme::{lerp, Palette};
-use eframe::egui::{vec2, Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
+//! 首页本机凭据底图与传输页插图。仅绘制，不接收输入。
+use super::theme::{lerp, radius, Palette};
+use eframe::egui::{self, vec2, Color32, Painter, Pos2, Rect, Shape, Stroke};
 
-/// 在设备码右侧留出的空白处画一台显示器和手机。图形不占输入事件。
-pub(super) fn devices(painter: &Painter, top_right: Pos2, p: &Palette) {
-    let at = |x: f32, y: f32| top_right + vec2(x - 126., y);
-    let rect = |x, y, w, h| Rect::from_min_size(at(x, y), vec2(w, h));
-    let blue = p.accent.solid;
-    let tint = |weight| lerp(p.surface, blue, weight);
-    let edge = tint(0.67);
-    let glass = tint(0.08);
-    let outline = Stroke::new(1.4_f32, edge);
-    let panel = |r, radius: f32, color| {
-        painter.rect_filled(r, radius, color);
-        painter.rect_stroke(r, radius, outline, StrokeKind::Inside);
+/// 只用于本机卡片。状态标签沿用全局信号色，开关用白色轨道和深色滑块。
+pub(super) fn host_palette(base: &Palette) -> Palette {
+    let mut p = *base;
+    p.ink = Color32::WHITE;
+    p.muted = Color32::from_rgb(219, 235, 255);
+    p.line = Color32::from_white_alpha(54);
+    p.hover = Color32::from_rgb(32, 83, 166);
+    p.track = Color32::from_rgb(12, 48, 115);
+    p.ring = Color32::WHITE;
+    p.surface = Color32::WHITE;
+    p.line_strong = Color32::from_rgb(98, 132, 189);
+    p.accent.text = Color32::WHITE;
+    p.accent.solid = Color32::WHITE;
+    p.on_accent = Color32::from_rgb(20, 84, 193);
+    p
+}
+
+// 右侧三道弧形的光带。整张底图只在首次显示或切换配色时生成，不开动画定时器。
+fn wallpaper(dark: bool) -> egui::ColorImage {
+    const W: u16 = 384;
+    const H: u16 = 256;
+    let (deep, blue, light) = if dark {
+        (
+            Color32::from_rgb(11, 29, 62),
+            Color32::from_rgb(22, 57, 115),
+            Color32::from_rgb(24, 78, 162),
+        )
+    } else {
+        (
+            Color32::from_rgb(15, 44, 104),
+            Color32::from_rgb(18, 74, 181),
+            Color32::from_rgb(13, 91, 206),
+        )
     };
-    let shadow = |r| {
-        painter.rect_filled(r, 7., blue.gamma_multiply(0.10));
-    };
-    painter.circle_filled(at(68., 54.), 46., blue.gamma_multiply(0.065));
-    shadow(rect(13., 24., 91., 60.));
-    painter.rect_filled(rect(46., 75., 14., 14.), 2., tint(0.2));
-    painter.rect_filled(rect(34., 87., 38., 3.), 2., edge);
-    panel(rect(7., 18., 92., 60.), 7., p.surface);
-    painter.rect_filled(rect(12., 23., 82., 49.), 4., tint(0.17));
-    let wallpaper = painter.with_clip_rect(rect(12., 23., 82., 49.).intersect(painter.clip_rect()));
-    wallpaper.circle_filled(at(88., 74.), 50., tint(0.37));
-    wallpaper.circle_filled(at(49., 92.), 41., tint(0.57));
-    wallpaper.circle_filled(at(17., 99.), 42., tint(0.83));
-    // 与桌面同一套配色的小屏，右下角压住大屏边框。
-    shadow(rect(86., 48., 34., 57.));
-    panel(rect(82., 43., 34., 58.), 6., glass);
-    painter.rect_filled(rect(86., 51., 26., 41.), 3., tint(0.25));
-    painter.rect_filled(rect(94., 46., 10., 1.6), 1., edge);
-    painter.rect_filled(rect(94., 95., 10., 1.6), 1., edge);
-    let arrow = |x: f32, y: f32, sign: f32, color: Color32| {
-        let point = |dx: f32, dy: f32| at(x + sign * dx, y + sign * dy);
-        painter.line_segment([point(-7., 0.), point(3., 0.)], Stroke::new(2.6_f32, color));
-        painter.add(Shape::convex_polygon(
-            vec![point(2., -4.), point(8., 0.), point(2., 4.)],
-            color,
-            Stroke::NONE,
-        ));
-    };
-    arrow(58., 44., 1., Color32::WHITE);
-    arrow(55., 54., -1., Color32::WHITE);
-    painter.circle_filled(at(99., 73.), 6., blue);
-    painter.circle_filled(at(99., 73.), 2.5, glass);
+    let mut pixels = Vec::with_capacity(usize::from(W) * usize::from(H));
+    for row in 0..H {
+        let y = f32::from(row) / f32::from(H - 1);
+        for col in 0..W {
+            let x = f32::from(col) / f32::from(W - 1);
+            let base = lerp(deep, blue, (1. - y) * 0.48 + x * 0.52);
+            let mut glow = x * x * 0.3;
+            for (center, slope, strength) in
+                [(0.92, 0.72, 0.70), (1.07, 0.77, 0.60), (1.22, 0.8, 0.78)]
+            {
+                let d = y - center + slope * x.powi(3);
+                let edge = (0.5 + d * 150.).clamp(0., 1.);
+                glow += strength * x * edge * (1. - d * 5.).max(0.);
+            }
+            pixels.push(lerp(base, light, glow));
+        }
+    }
+    egui::ColorImage::new([W.into(), H.into()], pixels)
+}
+
+fn host_texture(ctx: &egui::Context, dark: bool) -> egui::TextureId {
+    let key = egui::Id::new(("host-wallpaper", dark));
+    if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return texture.id();
+    }
+    let texture = ctx.load_texture(
+        "host-wallpaper",
+        wallpaper(dark),
+        egui::TextureOptions::LINEAR,
+    );
+    let id = texture.id();
+    ctx.data_mut(|d| d.insert_temp(key, texture));
+    id
+}
+
+pub(super) fn backdrop(ctx: &egui::Context, rect: Rect, dark: bool) -> Shape {
+    let uv = Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.));
+    Shape::Rect(
+        egui::epaint::RectShape::filled(rect, radius::PANEL, Color32::WHITE)
+            .with_texture(host_texture(ctx, dark), uv),
+    )
 }
 
 /// 传输页的小插图。两张纸放进同一只文件夹，箭头与标题栏图标同向。
@@ -71,5 +101,37 @@ pub(super) fn folder(painter: &Painter, origin: Pos2, p: &Palette) {
             vec![point(10., 0.), point(17., 7.), point(10., 14.)],
             white,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::theme::contrast;
+
+    #[test]
+    fn local_credentials_remain_legible_over_the_entire_panel() {
+        for base in [Palette::LIGHT, Palette::DARK] {
+            let colors = host_palette(&base);
+            for bg in wallpaper(base.dark).pixels {
+                for fg in [colors.ink, colors.muted, colors.link()] {
+                    assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
+                }
+            }
+            for bg in [colors.hover, colors.track] {
+                assert!(contrast(colors.muted, bg) >= 4.5);
+            }
+            assert!(contrast(colors.surface, colors.line_strong) >= 3.);
+            assert!(contrast(colors.on_accent, colors.accent.solid) >= 3.);
+        }
+    }
+
+    #[test]
+    fn the_same_window_reuses_its_background_between_repaints() {
+        let ctx = egui::Context::default();
+        let day = host_texture(&ctx, false);
+        assert_eq!(day, host_texture(&ctx, false));
+        assert_ne!(day, host_texture(&ctx, true));
+        assert_eq!(day, host_texture(&ctx, false));
     }
 }
