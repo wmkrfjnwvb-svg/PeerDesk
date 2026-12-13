@@ -14,7 +14,7 @@ final class Session: ObservableObject {
     @Published private(set) var metrics = ""
     @Published private(set) var notice = ""
     @Published private(set) var controls = SessionControls()
-    var connected: Bool { controls.authenticated }
+    var connected: Bool { controls.canPresent(video?.stream?.generation) }
     @Published private(set) var mac = false
     @Published private(set) var history = DeviceHistory(data: UserDefaults.standard.data(forKey: "recent"))
     private var handle: OpaquePointer?
@@ -140,7 +140,7 @@ final class Session: ObservableObject {
     }
 
     func activateFrame(_ generation: Int64) {
-        if controls.awaitingFrame { controls.activateFrame(generation) }
+        controls.activateFrame(generation)
     }
 
     func changeDisplay(_ change: DisplayChange) -> Bool {
@@ -154,7 +154,7 @@ final class Session: ObservableObject {
     }
 
     func setTyping(_ enabled: Bool, from inputID: UUID) {
-        guard inputID == controls.inputID else { return }
+        guard connected, inputID == controls.inputID else { return }
         controls.setTyping(enabled)
     }
 
@@ -167,7 +167,7 @@ final class Session: ObservableObject {
 
     func touch(_ phase: Int32, _ points: [PDFinger], time: TimeInterval, from inputID: UUID) -> [GestureChange] {
         // 仅观看时核心仍需原始触点来识别本地缩放和平移，远端输入由核心统一丢弃。
-        guard controls.acceptsTouch(from: inputID), let handle else { return [] }
+        guard connected, controls.acceptsTouch(from: inputID), let handle else { return [] }
         return points.withUnsafeBufferPointer { buffer in
             let json = pd_touch(handle, phase, buffer.baseAddress, buffer.count, UInt64(max(0, time) * 1000))
             return read(json, as: [GestureChange].self) ?? []
@@ -175,7 +175,7 @@ final class Session: ObservableObject {
     }
 
     func type(_ text: String, from inputID: UUID) {
-        guard controls.acceptsKey(from: inputID), let handle else { return }
+        guard connected, controls.acceptsKey(from: inputID), let handle else { return }
         if text == "\n" {
             press(0x28, from: inputID)
             return
@@ -189,13 +189,13 @@ final class Session: ObservableObject {
     }
 
     func shortcut(_ action: RemoteShortcut, from inputID: UUID) {
-        guard controls.acceptsKey(from: inputID), let handle else { return }
+        guard connected, controls.acceptsKey(from: inputID), let handle else { return }
         let sent = action.send(mac: mac) { code, down in pd_key(handle, code, down) }
         if !sent { stop(String(localized: "Input interrupted. Please retry.")) }
     }
 
     func press(_ key: UInt16, from inputID: UUID) {
-        guard controls.acceptsKey(from: inputID), let handle, pd_key(handle, key, true) else { return }
+        guard connected, controls.acceptsKey(from: inputID), let handle, pd_key(handle, key, true) else { return }
         if !pd_key(handle, key, false) {
             stop(String(localized: "Input interrupted. Please retry."))
         }

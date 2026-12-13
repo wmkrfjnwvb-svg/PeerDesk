@@ -36,7 +36,7 @@ final class DisplayTests: XCTestCase {
             DisplayAvailability(fps: false, picture: false, resolution: true)
         ] {
             var state = SessionControls()
-            state.receive(.peer(nil, nil))
+            state.connectAndRender()
             state.receive(.display(single))
             XCTAssertEqual(state.available, single)
         }
@@ -44,11 +44,14 @@ final class DisplayTests: XCTestCase {
 
     func testAuthenticationAndPerOptionSupportAreRequired() {
         var state = SessionControls()
+        state.receive(.connected("Direct", generation: 1))
+        state.receive(.viewOnly(false))
         let refuse: (Int32, Int32) -> Bool = { _, _ in XCTFail("不应发送"); return true }
         state.receive(.display(.init(fps: true, picture: false, resolution: false)))
         XCTAssertEqual(state.available, .none)
         XCTAssertFalse(state.change(.frameRate(.fps60), send: refuse))
         state.receive(.peer(nil, nil))
+        state.activateFrame(1)
         XCTAssertTrue(state.available.fps)
         XCTAssertFalse(state.change(.mode(.design), send: refuse))
         XCTAssertFalse(state.change(.quality(.hd), send: refuse))
@@ -60,7 +63,7 @@ final class DisplayTests: XCTestCase {
 
     func testWireValuesAndRejectedChanges() {
         var state = SessionControls()
-        state.receive(.peer(nil, nil))
+        state.connectAndRender()
         state.receive(.display(.init(fps: true, picture: true, resolution: true)))
         func apply(_ change: DisplayChange, _ kind: Int32, _ value: Int32) {
             var sent = false
@@ -101,25 +104,27 @@ final class DisplayTests: XCTestCase {
 
     func testReconnectForgetsSupportButKeepsPreferencesUntilEnd() {
         var state = SessionControls()
-        state.receive(.peer(nil, nil))
+        state.connectAndRender()
         XCTAssertEqual(state.available, .none)
         state.receive(.display(.init(fps: true, picture: true, resolution: true)))
         XCTAssertTrue(state.change(.mode(.design)) { _, _ in true })
         XCTAssertTrue(state.change(.frameRate(.fps144)) { _, _ in true })
         state.receive(.reconnecting(1))
-        XCTAssertFalse(state.authenticated)
+        XCTAssertFalse(state.ready)
         XCTAssertEqual(state.available, .none)
-        state.receive(.peer(nil, nil))
+        state.connectAndRender(generation: 2)
         XCTAssertEqual(state.available, .none)
         state.receive(.display(.init(fps: true, picture: true, resolution: false)))
         XCTAssertEqual(state.mode, .design)
         XCTAssertEqual(state.frameRate, .fps144)
-        state.receive(.connected("Direct"))
-        XCTAssertFalse(state.authenticated)
+        state.receive(.connected("Direct", generation: 3))
+        XCTAssertFalse(state.ready)
+        state.receive(.viewOnly(false))
         state.receive(.peer(nil, nil))
+        state.activateFrame(3)
         XCTAssertEqual(state.available, .none)
         state.receive(.ended(true, nil))
-        XCTAssertFalse(state.authenticated)
+        XCTAssertFalse(state.ready)
         XCTAssertEqual(state.mode, .everyday)
         XCTAssertEqual(state.frameRate, .auto)
     }
