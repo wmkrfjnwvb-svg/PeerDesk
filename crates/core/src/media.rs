@@ -4588,6 +4588,51 @@ mod tests {
     }
 
     #[test]
+    fn short_clean_interval_cannot_erase_holes_in_the_borrowed_reference() {
+        let mut tx = MediaSender::detached(
+            SenderConfig {
+                profile: Profile::STABLE,
+                ..cfg()
+            },
+            Codec::H264,
+        );
+        tx.set_reports(true);
+        tx.set_fec(Fec::Rs);
+        let bytes = cfg().max_payload - VIDEO_HEADER_LEN - RS_PARITY_PREFIX;
+        let mut publish = |now, key, borrowed| {
+            let mut job = tx.start_frame(now, 180_000);
+            if borrowed {
+                job.burst_limit = Some(job.budget);
+            }
+            let encoded = closed_service_payload(bytes * 15, key, 34);
+            tx.finish_frame(now, &job, Some(encoded), false).unwrap()
+        };
+        let _ = publish(Time(0), true, false);
+        let input = publish(Time(90_000), false, true);
+        for (seq, packet) in (1..).zip(&input) {
+            tx.on_packet_sent(Time(100_000), seq, packet);
+        }
+        let arrivals = (1..=15)
+            .map(|i| (i % 4 != 0).then_some(Time(194_000)))
+            .collect();
+        let report = ArrivalReport {
+            base_seq: 1,
+            arrivals,
+        };
+        let feedback = Feedback {
+            recv_bytes_per_s: 117_400,
+            ..Feedback::default()
+        };
+        let body = encode_feedback_v2(&feedback, &[], Some(&report));
+        tx.on_feedback_datagram(Time(290_000), &body).unwrap();
+        tx.on_feedback(Time(310_000), &feedback);
+        assert_eq!(tx.last_observation().unwrap().feedback.loss_permille, 0);
+        assert_eq!(tx.fec_permille(), FEC_MAX_PERMILLE, "十五个原片有三个缺口");
+        tx.on_feedback(Time(460_001), &feedback);
+        assert_eq!(tx.fec_permille(), 0, "从原片交网计龄，空报告不能续期");
+    }
+
+    #[test]
     fn sustained_loss_adds_fec_and_switches_to_the_wireless_profile() {
         let mut tx = MediaSender::new(
             SenderConfig {
