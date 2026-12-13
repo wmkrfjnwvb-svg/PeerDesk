@@ -7,11 +7,58 @@ pub(super) struct History {
 
 impl History {
     fn measure(&mut self, qp: u8, predicted: u64, actual: u64) {
-        self.previous = Some((qp, predicted.saturating_sub(actual)));
+        let saved = predicted.saturating_sub(actual);
+        self.common = self
+            .previous
+            .filter(|&(last, _)| qp.checked_add(1) == Some(last))
+            .map_or(0, |(_, before)| before.min(saved));
+        self.previous = Some((qp, saved));
     }
 
     fn correction(&self, top: u8) -> u64 {
-        self.previous.filter(|&(qp, _)| qp == top).map_or(0, |_| self.common)
+        self.previous
+            .filter(|&(qp, _)| qp == top)
+            .map_or(0, |_| self.common)
+    }
+}
+
+#[cfg(feature = "h264-refine-model")]
+impl History {
+    // 原估算包含降到下一档时才需要重编的区域。只扣掉前两次同源单步都多估的字节。
+    pub(super) fn adjust(&self, mut choice: crate::qp::Choice) -> crate::qp::Choice {
+        let Some(step) = &mut choice.step else {
+            return choice;
+        };
+        let (Some(cost), Some(limit)) = (step.first_bytes, step.limit) else {
+            return choice;
+        };
+        if step.top == step.floor
+            && choice.qp == step.top
+            && step.top > crate::qp::MIN_QP
+            && cost > limit
+            && cost.saturating_sub(self.correction(step.top)) <= limit
+        {
+            step.floor -= 1;
+            step.stop = "measured";
+            choice.qp = step.floor;
+        }
+        choice
+    }
+
+    pub(super) fn record(&mut self, choice: crate::qp::Choice, actual: u64) {
+        if let Some(step) = choice.step {
+            if let (Some(cost), Some(limit)) = (step.first_bytes, step.limit) {
+                if step.floor.checked_add(1) == Some(step.top)
+                    && choice.qp == step.floor
+                    && cost <= limit
+                {
+                    self.measure(choice.qp, cost, actual);
+                    return;
+                }
+            }
+        }
+        // 重新估价后获准的那一步不得再为下一次提供依据。
+        *self = Self::default();
     }
 }
 

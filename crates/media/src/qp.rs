@@ -256,6 +256,8 @@ pub(crate) struct Step {
     pub top: u8,
     pub floor: u8,
     pub limit: Option<u64>,
+    #[cfg(feature = "h264-refine-model")]
+    pub first_bytes: Option<u64>,
     pub last_bytes: Option<u64>,
     pub stop: &'static str,
 }
@@ -373,12 +375,18 @@ impl QpControl {
             top,
             floor: top,
             limit: step_cap,
+            #[cfg(feature = "h264-refine-model")]
+            first_bytes: None,
             last_bytes: None,
             stop: "minimum",
         };
         while step.floor > MIN_QP {
             let q = step.floor;
             let more = more_at(q - 1);
+            #[cfg(feature = "h264-refine-model")]
+            if q == top {
+                step.first_bytes = Some(more);
+            }
             step.last_bytes = Some(more);
             // 补清晰的第一步：链路装得下就降，预算不够也降（下一帧接着用预算）
             let free = step_cap.is_some_and(|cap| q == top && more <= cap);

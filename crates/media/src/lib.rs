@@ -1155,6 +1155,9 @@ pub struct H264Encoder {
     max_bps: u64,
     /// 软件编码后端（现在是 openh264；硬件编码器搬到同一个接口之后，硬件、软件走同一条路）。
     soft: Box<dyn EncoderBackend>,
+    /// 仅显式对照时记录连续单步的开销。
+    #[cfg(feature = "h264-refine-model")]
+    refine_model: Option<refine_model::History>,
     /// 交给软件后端的帧的编号（对号用）。
     soft_token: u64,
     bps: u64,
@@ -1309,6 +1312,8 @@ impl H264Encoder {
             fps: fps.max(1),
             max_bps: max_bps.clamp(MIN_BPS, u64::from(u32::MAX)),
             soft: Box::new(soft::OpenH264Backend::new()),
+            #[cfg(feature = "h264-refine-model")]
+            refine_model: None,
             soft_token: 0,
             bps: 0,
             force_key: false,
@@ -1369,6 +1374,14 @@ impl H264Encoder {
     #[must_use]
     pub fn with_soft_backend(mut self, backend: Box<dyn EncoderBackend>) -> Self {
         self.soft = backend;
+        self
+    }
+
+    /// 在单路软件 H.264 仿真中显式启用相邻细化成本对照。
+    #[cfg(feature = "h264-refine-model")]
+    #[must_use]
+    pub fn with_refine_model_for_lab(mut self) -> Self {
+        self.refine_model = Some(refine_model::History::default());
         self
     }
 
@@ -2075,6 +2088,14 @@ impl H264Encoder {
                 moved,
             ),
         };
+        #[cfg(feature = "h264-refine-model")]
+        let choice = if kind == qp::Kind::Refine && source.is_none() {
+            self.refine_model
+                .as_ref()
+                .map_or(choice, |model| model.adjust(choice))
+        } else {
+            choice
+        };
         let plan = encode_log::Plan {
             kind,
             fresh,
@@ -2185,6 +2206,14 @@ impl H264Encoder {
             pixels,
             coded,
         );
+        #[cfg(feature = "h264-refine-model")]
+        if let Some(model) = &mut self.refine_model {
+            if kind == qp::Kind::Refine && source.is_none() && choice.qp == qp {
+                model.record(choice, bytes);
+            } else {
+                *model = refine_model::History::default();
+            }
+        }
         let converged = self.qp.converged();
         self.soft_converged = Some(converged);
         let retry = if retry_us.is_some() {
