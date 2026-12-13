@@ -23,6 +23,13 @@ pub struct Report {
     pub body: Vec<u8>,
 }
 
+impl Report {
+    #[must_use]
+    pub const fn control_flags(&self) -> u8 {
+        0
+    }
+}
+
 #[derive(Debug)]
 pub struct Check {
     pub expired: Vec<u32>,

@@ -5128,6 +5128,23 @@ mod tests {
     }
 
     #[test]
+    fn protected_input_receipt_settles_without_erasing_last_loss_sample() {
+        let (mut tx, _, _) = publish_short_input(false);
+        let (mut rx, mut schedule) = first_input_report(false, true);
+        let echo = schedule.poll(&mut rx, Time(300_000)).report.unwrap();
+        let before = tx.last_observation().unwrap().feedback;
+        assert_eq!(before.loss_permille, 111);
+        let mut latest = crate::stage_feedback::Latest::default();
+        let control = tx
+            .on_control_feedback(Time(390_000), echo.control_flags(), &echo.body, &mut latest)
+            .unwrap();
+        assert!(!tx.awaiting_borrowed_input());
+        assert!(!tx.flight.contains(3));
+        assert_eq!(tx.last_observation().unwrap().feedback, before);
+        assert!(control.network.is_none());
+    }
+
+    #[test]
     fn third_input_only_waits_for_an_unsettled_chain_after_protected_publication() {
         for received in [true, false] {
             let (mut tx, _, packets) = publish_short_input(received);
