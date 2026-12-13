@@ -1096,7 +1096,7 @@ impl Accepted {
                         continue;
                     }
                     let demand = media.frame_demand(pending_change);
-                    if !media.frame_gate(link.now(), demand.wanted(), pacer_busy) {
+                    if media.request_demand(link.now(), demand, false, pacer_busy).decision() != peerdesk_core::media::admission::Decision::Start {
                         // 有带输入的变化等着却被网络挡住：记下（没有等着的时候这是空操作）
                         stamper.gated();
                         continue;

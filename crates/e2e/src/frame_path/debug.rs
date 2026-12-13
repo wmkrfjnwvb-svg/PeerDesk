@@ -52,6 +52,16 @@ impl Receive {
 }
 
 impl DebugLog {
+    pub(crate) fn refine_wait(&mut self, at: Time, wait_us: u64) {
+        self.0.push(Event {
+            at,
+            kind: "refine_service",
+            seq: None,
+            frame: None,
+            detail: format!("remaining_us={wait_us}"),
+        });
+    }
+
     pub(crate) fn publish(
         &mut self,
         at: Time,

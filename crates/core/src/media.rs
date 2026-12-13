@@ -16,6 +16,8 @@ use input::FollowingCapture;
 mod network;
 mod overlap;
 mod protection;
+mod refinement;
+use refinement::Refinement;
 pub mod repair;
 pub mod reports;
 pub use flight::Pending;
@@ -606,7 +608,7 @@ pub struct MediaSender {
     stats: SenderStats,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
-    repair_step: Option<repair::Step>,
+    refinement: Refinement,
     stage_identities: Option<crate::stage_feedback::IdentityRing>,
     /// 每个分片的重传状态：`None` 还在节奏器里排队（不再排第二份），`Some(t)` 在 `t` 实际发出
     /// （之后一个往返加排队之内不重复重传）。照 WebRTC `RtpPacketHistory`：按实际发出的时间算，
@@ -702,7 +704,7 @@ impl MediaSender {
             last_key: 0,
             stats: SenderStats::default(),
             recent: VecDeque::new(),
-            repair_step: None,
+            refinement: Refinement::default(),
             stage_identities: None,
             resent: repair::Retries::new(),
             rtt_us: 0,
@@ -800,6 +802,7 @@ impl MediaSender {
         // （探测包不算：它不是应用要发的量，算进去的话一组探测就把“应用受限”顶掉、接着的一轮被中止）
         if !matches!(out.kind, PacketKind::Probe(_)) {
             self.alr.on_sent(now, size);
+            self.refinement.sent(now, out.fragment, size);
         }
         if let PacketKind::Probe(id) = out.kind {
             let p = &mut self.stats.probes;
@@ -1315,7 +1318,8 @@ impl MediaSender {
         encoding: bool,
         pacer_busy: bool,
     ) -> Opportunity {
-        self.request_frame(now, demand.wanted(), encoding, pacer_busy)
+        let wait = self.refinement.wait_us(now, demand);
+        self.decide_frame(now, demand.wanted(), encoding, pacer_busy, wait)
     }
 
     /// 实际开编入口。返回同一拍的决策与独立的受限条件，避免跟踪端重问一次。
@@ -1328,11 +1332,23 @@ impl MediaSender {
         encoding: bool,
         pacer_busy: bool,
     ) -> Opportunity {
+        self.decide_frame(now, wanted, encoding, pacer_busy, 0)
+    }
+
+    fn decide_frame(
+        &mut self,
+        now: Time,
+        wanted: bool,
+        encoding: bool,
+        pacer_busy: bool,
+        refine_wait_us: u64,
+    ) -> Opportunity {
         if !encoding {
             self.touch(now);
         }
         let state = Opportunity {
             wanted,
+            refine_wait_us,
             encoding,
             pacer_busy,
             due: self.due(now),
@@ -1398,7 +1414,7 @@ impl MediaSender {
     fn note_change(&mut self, now: Time) {
         self.touch(now);
         self.scale.on_change(now);
-        self.repair_step = None;
+        self.refinement = Refinement::default();
         if let Some(latest) = self.recent.back_mut() {
             latest.following.on_change();
         }
@@ -1883,8 +1899,7 @@ impl MediaSender {
             encoded.key,
             hint,
         );
-        self.repair_step = (cfg!(feature = "h264-refine-repair")
-            && self.codec == Codec::H264
+        self.refinement = if self.codec == Codec::H264
             && self.reports
             && self.probe_ids
             && !encoded.key
@@ -1892,8 +1907,12 @@ impl MediaSender {
             && job.burst_limit.is_none()
             && job.change_observed.is_none()
             && self.pending_change.is_none()
-            && hint.is_some_and(Hint::same_as_previous))
-        .then(|| repair::Step::publish(frame_id, job.link_bps, data_count, &out));
+            && hint.is_some_and(Hint::same_as_previous)
+        {
+            Refinement::publish(job, data_count, &out)
+        } else {
+            Refinement::default()
+        };
         self.recent.push_back(Kept {
             frame: frame_id,
             following,
@@ -2034,7 +2053,7 @@ impl MediaSender {
             self.rate_bps(),
             self.rtt_us,
             u64::from(feedback.queue_delay_us),
-            repair::Step::for_report(&mut self.repair_step, now, &self.flight, &requests),
+            repair::Step::for_report(&mut self.refinement.repair, now, &self.flight, &requests),
         );
         self.flight
             .report(now, &requests.progress, &requests.missing);

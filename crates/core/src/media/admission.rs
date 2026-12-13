@@ -58,12 +58,15 @@ pub enum Decision {
     Encoding,
     Unchanged,
     Cadence,
+    RefineService,
     Network(Block),
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Opportunity {
     pub wanted: bool,
+    /// 仅约束同源连续细化，不作为链路拥塞。
+    pub refine_wait_us: u64,
     pub due: bool,
     pub encoding: bool,
     pub pacer_busy: bool,
@@ -138,8 +141,12 @@ impl Opportunity {
             Decision::Unchanged
         } else if !self.due {
             Decision::Cadence
+        } else if let Some(block) = self.transport() {
+            Decision::Network(block)
+        } else if self.refine_wait_us != 0 {
+            Decision::RefineService
         } else {
-            self.transport().map_or(Decision::Start, Decision::Network)
+            Decision::Start
         }
     }
 }
@@ -151,6 +158,7 @@ mod tests {
     fn ready() -> Opportunity {
         Opportunity {
             wanted: true,
+            refine_wait_us: 0,
             due: true,
             encoding: false,
             pacer_busy: false,

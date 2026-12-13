@@ -51,6 +51,9 @@ impl Departures {
         slot: Opportunity,
         queued_bytes: usize,
     ) {
+        if slot.refine_wait_us != 0 {
+            self.debug.refine_wait(at, slot.refine_wait_us);
+        }
         self.attempts.push(Attempt {
             at,
             source_changed,

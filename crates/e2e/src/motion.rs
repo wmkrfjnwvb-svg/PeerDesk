@@ -62,6 +62,7 @@ pub(crate) fn decision(cause: Decision) -> &'static str {
         Decision::Encoding => "encoding",
         Decision::Unchanged => "unchanged",
         Decision::Cadence => "cadence",
+        Decision::RefineService => "refine_service",
         Decision::Network(Block::Reference) => "key_pending",
         Decision::Network(Block::InFlight) => "in_flight",
         Decision::Network(Block::Pacer) => "pacer",
