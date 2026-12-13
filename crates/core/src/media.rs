@@ -5022,6 +5022,25 @@ mod tests {
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
     }
 
+    #[test]
+    fn inline_dispatch_does_not_repeat_a_pending_change_at_encode_time() {
+        let mut tx = MediaSender::new(cfg(), Box::<FakeEncoder>::default());
+        tx.screen_changed(Time(100_000));
+        tx.screen_changed(Time(133_333));
+        for (start, changed, observed) in [
+            (166_666, true, Some(Time(133_333))),
+            (199_999, false, None),
+            (233_332, true, Some(Time(233_332))),
+        ] {
+            tx.frame_with(Time(start), changed, 12_000, None, |_, job| {
+                assert_eq!(job.started, Time(start));
+                assert_eq!(job.change_observed, observed);
+                Ok(None)
+            })
+            .unwrap();
+        }
+    }
+
     fn borrowed_input_in_flight() -> MediaSender {
         published_loan(100)
     }
