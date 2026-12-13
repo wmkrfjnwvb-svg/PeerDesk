@@ -1842,8 +1842,17 @@ impl MediaSender {
             let (f, e, n) = decode_feedback(buf)?;
             (f, e, n, None)
         };
+        let mut key_ack_has_gap = false;
         if let Some(report) = report {
             let results = self.history.resolve(&report);
+            // 首份反馈的滚动丢包率可能仍为零。能解出关键帧，只说明纠错或重发
+            // 补齐了缺口，不能用同一批原片同时证明可以立即加发一串探测包。
+            key_ack_has_gap = feedback.floor == self.last_key
+                && feedback.delivered & 1 != 0
+                && self.key_pending()
+                && results
+                    .iter()
+                    .any(|r| r.sent.frame == Some(self.last_key) && r.recv_time.is_none());
             if let Start::Sending(flight) = &mut self.startup {
                 let before = flight.pace;
                 flight.report(now, &results);
@@ -1861,8 +1870,11 @@ impl MediaSender {
             self.startup = Start::Delivered;
         }
         // 容量测量已由估计器处理；先执行真实 ACK/loss，再决定本次触发是否获准探测。
+        // 消费本次下界，不积压到下一次反馈。逐包码率和已确认的服务量都保留。
         if let Some(bound) = self.rate.take_frame_bound() {
-            self.on_report_bound(now, bound);
+            if !key_ack_has_gap {
+                self.on_report_bound(now, bound);
+            }
         }
         // 整帧重传（接收端一个分片都没收到这一帧）：展开成这一帧的全部数据分片，按同样的规则补发
         let requested = &nacks;
@@ -5569,6 +5581,41 @@ mod tests {
             "ACK/loss必须先处理，不能提前arm而跳过原有丢包取消保护"
         );
         assert_eq!(emit_probe_packets(&mut sender, Time(560_000), &mut seq), 0);
+    }
+
+    #[test]
+    fn corrected_key_ack_measures_the_frame_without_probing_the_gap() {
+        let (mut sender, mut receiver, out) = probe_permission_endpoints();
+        let previous_rate = sender.rate_bps();
+        for (index, packet) in out.iter().enumerate() {
+            let seq = u32::try_from(index).unwrap();
+            sender.on_packet_sent(Time(112_650), seq, packet);
+            if index != 2 {
+                receiver
+                    .on_datagram(
+                        Time(203_000 + u64::from(seq) * 250),
+                        Time(112_650),
+                        seq,
+                        packet.flags,
+                        &packet.body,
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(receiver.stats().decoded, 1);
+        let feedback = receiver.feedback_datagram(Time(240_000));
+        let (decoded, _, _) = decode_feedback_v2(&feedback).unwrap();
+        assert_eq!((decoded.floor, decoded.loss_permille), (1, 0));
+        sender
+            .on_feedback_datagram(Time(340_000), &feedback)
+            .unwrap();
+        assert!(!sender.key_pending());
+        let measures = sender.take_measures();
+        assert_eq!(measures.len(), 1);
+        assert_eq!(measures[0].lost, 1);
+        assert!(sender.rate_bps() > previous_rate);
+        let mut seq = u32::try_from(out.len()).unwrap();
+        assert_eq!(emit_probe_packets(&mut sender, Time(340_000), &mut seq), 0);
     }
 
     #[test]
