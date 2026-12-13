@@ -443,6 +443,37 @@ impl Reassembler {
         whole.chain(parts).take(limit).collect()
     }
 
+    /// 只供已有的 H.264 反馈追加。到期帧仍由 missing 全量处理。
+    /// 原片按序入队，随后才发校验。后片到达说明前片已经发出，仍有乱序可能。
+    #[cfg(feature = "h264-early-holes")]
+    pub(crate) fn early_rs_holes(
+        &self,
+        now: Time,
+        min_age_us: u64,
+    ) -> impl Iterator<Item = (u32, u16)> + '_ {
+        self.pending
+            .iter()
+            .filter(move |(_, p)| {
+                self.keyframe_grace && self.fec == Fec::Rs && now.since(p.first_seen) < min_age_us
+            })
+            .flat_map(|(&frame, p)| {
+                let boundary = if p.parity.iter().any(Option::is_some) {
+                    p.parts.len()
+                } else {
+                    p.parts.iter().rposition(Option::is_some).unwrap_or(0)
+                };
+                // RS 只需再到 k - arrived 个互异符号，重复片不计入 arrived。
+                let arrived = usize::try_from(p.arrived).unwrap_or(usize::MAX);
+                p.parts
+                    .iter()
+                    .zip(0u16..)
+                    .take(boundary)
+                    .filter(|(part, _)| part.is_none())
+                    .take(p.parts.len().saturating_sub(arrived))
+                    .map(move |(_, index)| (frame, index))
+            })
+    }
+
     /// 正在收的帧的进度：`(帧号, PROGRESS | 已到的分片数)`，最新的 `limit` 帧。随重传请求一起发给发送端
     /// （见 [`PROGRESS`]）。
     #[must_use]

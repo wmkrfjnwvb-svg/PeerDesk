@@ -2445,16 +2445,29 @@ impl MediaReceiver {
     pub fn feedback_datagram(&mut self, now: Time) -> Vec<u8> {
         let feedback = self.feedback(now);
         let mut nacks = self.nacks(now, MAX_NACKS);
+        let mut progress = if self.probe_ids {
+            self.reassembler.progress(PROGRESS_FRAMES)
+        } else {
+            Vec::new()
+        };
+        #[cfg(feature = "h264-early-holes")]
+        if self.reports && self.probe_ids {
+            let free = MAX_NACKS.saturating_sub(progress.len() + nacks.len());
+            nacks.extend(
+                self.reassembler
+                    .early_rs_holes(now, NACK_AFTER_US)
+                    .take(free),
+            );
+        }
         self.stats.nacks_sent = self
             .stats
             .nacks_sent
             .saturating_add(u32::try_from(nacks.len()).unwrap_or(u32::MAX));
         // 新反馈格式：正在收的帧的进度排在前面（“还活着”和“要重传”是两个信号，见 PROGRESS）
         if self.probe_ids {
-            let mut list = self.reassembler.progress(PROGRESS_FRAMES);
-            nacks.truncate(MAX_NACKS.saturating_sub(list.len()));
-            list.extend(nacks);
-            nacks = list;
+            nacks.truncate(MAX_NACKS.saturating_sub(progress.len()));
+            progress.extend(nacks);
+            nacks = progress;
         }
         if self.reports {
             let report = self.arrivals.report();
