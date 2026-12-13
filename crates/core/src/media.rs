@@ -11,6 +11,8 @@ pub mod admission;
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 pub mod budget;
 mod flight;
+mod input;
+use input::FollowingCapture;
 mod network;
 mod overlap;
 mod protection;
@@ -297,16 +299,6 @@ pub enum StageDisposition {
     Ignored,
     /// 已知身份的快照类型或内容矛盾；原网络反馈仍然有效。
     Rejected,
-}
-
-/// 只对最后一次发布的同源恢复帧开放一次。通知来自采集端，不能用新的补清晰任务替代。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FollowingCapture {
-    WaitForAck,
-    AwaitingReceipt(u32),
-    IdleRepair,
-    NewInput,
-    Borrowed,
 }
 
 /// 留着重传的一帧数据分片。
@@ -1476,13 +1468,7 @@ impl MediaSender {
         self.scale.on_change(now);
         self.input_pending = true;
         if let Some(latest) = self.recent.back_mut() {
-            latest.following = match latest.following {
-                FollowingCapture::IdleRepair => FollowingCapture::NewInput,
-                FollowingCapture::AwaitingReceipt(_) => FollowingCapture::WaitForAck,
-                other @ (FollowingCapture::WaitForAck
-                | FollowingCapture::NewInput
-                | FollowingCapture::Borrowed) => other,
-            };
+            latest.following.on_change();
         }
     }
 
@@ -1962,24 +1948,17 @@ impl MediaSender {
                 }
             })
             .collect();
-        // 仅当唯一判丢的是紧邻的同源帧时，才有可能凭迟到的肯定回执
-        // 证明上一次独立帧修复多余。不能据此撤销修复或确认新参考。
-        let idle_repair = self.codec == Codec::H264
-            && encoded.key
-            && job.lost.as_slice() == [self.last_frame]
-            && hint.is_some_and(Hint::same_as_previous);
+        let following = FollowingCapture::published(
+            self.codec,
+            self.last_frame,
+            self.last_key,
+            job,
+            encoded.key,
+            hint,
+        );
         self.recent.push_back(Kept {
             frame: frame_id,
-            following: if idle_repair {
-                FollowingCapture::AwaitingReceipt(self.last_frame)
-            } else if !encoded.key && job.burst_limit.is_some() && self.last_frame == self.last_key
-            {
-                // 这项任务已在开编时取得额度。编码期间的确认可以结清旧参考，
-                // 不能结清还没发布的新帧。后续受限任务也不会再次借用。
-                FollowingCapture::Borrowed
-            } else {
-                FollowingCapture::WaitForAck
-            },
+            following,
             published: now,
             bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
@@ -2333,11 +2312,7 @@ impl MediaSender {
 
     fn acknowledge(&mut self, now: Time, feedback: &Feedback) {
         if let Some(latest) = self.recent.back_mut() {
-            if let FollowingCapture::AwaitingReceipt(id) = latest.following {
-                if feedback.confirms(id) {
-                    latest.following = FollowingCapture::IdleRepair;
-                }
-            }
+            latest.following.on_feedback(feedback);
         }
         match self.encoder.as_mut() {
             Some(encoder) => encoder.on_feedback(feedback.floor, feedback.delivered),
