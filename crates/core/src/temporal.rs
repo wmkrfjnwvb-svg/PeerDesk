@@ -76,10 +76,11 @@ struct Anchor {
     reference_qp: u8,
     qp: u8,
     rgb: Arc<Screen>,
+    detail: Option<Detail>,
 }
 
 impl Anchor {
-    fn needs_blend(&self, key: bool, qp: u8, rgb: &Screen) -> bool {
+    fn needs_blend(&mut self, key: bool, qp: u8, rgb: &Screen) -> bool {
         if qp > self.qp {
             return true;
         }
@@ -87,27 +88,38 @@ impl Anchor {
         if key {
             return false;
         }
-        match detail(rgb).cmp(&detail(&self.rgb)) {
-            std::cmp::Ordering::Less => true,
-            std::cmp::Ordering::Greater => false,
-            std::cmp::Ordering::Equal => outside_quantization_noise(&self.rgb, self.qp, rgb),
+        let old = self.detail.get_or_insert_with(|| detail(&self.rgb));
+        let new = detail(rgb);
+        if new.absolute > old.absolute {
+            return false;
         }
+        // 弱纹理也可能来自粗量化。整体边缘变少，但强边缘恢复且重建差在锚帧
+        // 的噪声尺度以内时，不让旧纹理盖过新细节。
+        let weaker = new.absolute < old.absolute && new.squared <= old.squared;
+        weaker || outside_quantization_noise(&self.rgb, self.qp, rgb)
     }
 }
 
-/// 四邻域亮度拉普拉斯的绝对值之和。只比较尺寸一致、原始像素相同的两次重建。
-/// 使用绝对值，避免少数很强的边缘支配整个桌面。
-fn detail(screen: &Screen) -> u64 {
+#[derive(Default, Debug)]
+struct Detail {
+    absolute: u64,
+    squared: u64,
+}
+
+/// 四邻域亮度拉普拉斯。只比较尺寸一致、原始像素相同的两次重建。
+fn detail(screen: &Screen) -> Detail {
     let width = usize::from(screen.width());
     let rows = screen.pixels().chunks_exact(width.max(1));
     let triples = rows.clone().zip(rows.clone().skip(1)).zip(rows.skip(2));
-    let mut sum = 0;
+    let mut sum = Detail::default();
     for ((above, middle), below) in triples {
         let sides = above.iter().zip(below).skip(1);
         for (line, (&up, &down)) in middle.windows(3).zip(sides) {
             if let &[left, center, right] = line {
                 let around = luma(left) + luma(right) + luma(up) + luma(down);
-                sum += u64::from((4 * luma(center)).abs_diff(around));
+                let edge = u64::from((4 * luma(center)).abs_diff(around));
+                sum.absolute += edge;
+                sum.squared += edge * edge;
             }
         }
     }
@@ -175,6 +187,7 @@ impl Filter {
             qp: hint.qp,
             reference_qp: hint.qp,
             rgb: Arc::clone(&shown),
+            detail: None,
         });
         shown
     }
@@ -359,6 +372,26 @@ mod tests {
         assert_eq!(blurred, repaired);
         let finer = f.present(4, false, Some(Hint { span: 3, qp: 22 }), &lines(8));
         assert_eq!(*finer, lines(8));
+    }
+
+    #[test]
+    fn isolated_edges_can_recover_while_weak_quantization_texture_falls() {
+        let lines = |values: [u32; 8]| {
+            let pixels = values
+                .into_iter()
+                .cycle()
+                .take(32)
+                .map(|y| y * 0x010101)
+                .collect();
+            Screen::from_pixels(8, 4, pixels).unwrap()
+        };
+        let mut f = Filter::default();
+        let noisy = lines([97, 103, 97, 103, 97, 103, 97, 103]);
+        let sharp = lines([100, 100, 100, 114, 100, 100, 100, 100]);
+        f.present(1, false, Some(Hint { span: 0, qp: 36 }), &noisy);
+        f.present(2, true, Some(Hint { span: 1, qp: 50 }), &lines([100; 8]));
+        let shown = f.present(3, false, Some(Hint { span: 2, qp: 28 }), &sharp);
+        assert_eq!(*shown, sharp);
     }
 
     #[test]
