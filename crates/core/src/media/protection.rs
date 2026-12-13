@@ -26,6 +26,41 @@ pub(super) fn input_redundancy(data: usize, loss_permille: u16, floor: u16) -> u
     floor.max(u16::try_from(ratio).unwrap_or(1000))
 }
 
+/// 对一次借用的 H.264 输入，同一份预算同时支付原片、校验和逐包头。
+/// 尝试增加一个原片和一个校验符号，只有两项都获益才换布局。
+pub(super) fn input_layout(len: usize, max: usize, loss: u16, floor: u16) -> (usize, u16) {
+    use crate::proto::{HEADER_LEN, VIDEO_HEADER_LEN};
+    use crate::transport::{rs_count, RS_PARITY_PREFIX};
+    let k = len.div_ceil(max.max(1)).max(1);
+    let ratio = input_redundancy(k, loss, floor);
+    let original = (max, ratio);
+    if loss == 0 || !(2..=254).contains(&k) || max > usize::from(u16::MAX) {
+        return original;
+    }
+    let m = rs_count(k, ratio);
+    if m == 0 || k + m + 2 > 256 {
+        return original;
+    }
+    // 独立丢包近似下，多发两包、允许多丢一包的收益为正，当且仅当
+    // k(1-p) > (m+1)p。不能把这种先验当成一次成功交付的回执。
+    if usize::from(loss) * (k + m + 1) >= k * 1000 {
+        return original;
+    }
+    let width = len.div_ceil(k + 1);
+    if len.div_ceil(width) != k + 1 {
+        return original;
+    }
+    // 原始载荷不变。原片多一个包头，校验各需要一个包头和 RS 前缀。
+    let header = HEADER_LEN + VIDEO_HEADER_LEN;
+    let parity_cost = |size| header + RS_PARITY_PREFIX + size;
+    if header + (m + 1) * parity_cost(width) >= m * parity_cost(max) {
+        return original;
+    }
+    // RS 的片数向上取整。总片数不超过 256，向下取整的千分比能精确还原。
+    let updated = u16::try_from(1000 * (m + 1) / (k + 1)).unwrap_or(ratio);
+    (width, updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

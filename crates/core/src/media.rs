@@ -1758,6 +1758,19 @@ impl MediaSender {
             .saturating_sub(VIDEO_HEADER_LEN)
             // 按较长的 RS 校验分片头留出空间（异或的短 2 字节，不另算）
             .saturating_sub(RS_PARITY_PREFIX);
+        let floor = self.fec_permille();
+        let (max, ratio) = if self.fec == Fec::Rs
+            && job.burst_limit.is_some()
+            && !encoded.key
+            && self.codec == Codec::H264
+        {
+            let loss = self
+                .last_observation()
+                .map_or(0, |obs| obs.feedback.loss_permille);
+            protection::input_layout(encoded.payload.len(), max, loss, floor)
+        } else {
+            (max, floor)
+        };
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
@@ -1775,20 +1788,8 @@ impl MediaSender {
             });
         }
         let parity = match self.fec {
-            Fec::Xor => parity_for(&packets, self.fec_permille()),
-            Fec::Rs => {
-                let floor = self.fec_permille();
-                let ratio =
-                    if job.burst_limit.is_some() && !encoded.key && self.codec == Codec::H264 {
-                        let loss = self
-                            .last_observation()
-                            .map_or(0, |obs| obs.feedback.loss_permille);
-                        protection::input_redundancy(data_count, loss, floor)
-                    } else {
-                        floor
-                    };
-                rs_parity_for(&packets, ratio)
-            }
+            Fec::Xor => parity_for(&packets, ratio),
+            Fec::Rs => rs_parity_for(&packets, ratio),
         };
         packets.extend(parity);
         let out: Vec<Outgoing> = packets

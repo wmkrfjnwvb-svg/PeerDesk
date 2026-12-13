@@ -115,6 +115,14 @@ pub fn parity_for(packets: &[VideoPacket], permille: u16) -> Vec<VideoPacket> {
         .collect()
 }
 
+/// 预算与实际发包共用同一套 RS 符号取整和域大小限制。
+pub(crate) fn rs_count(k: usize, permille: u16) -> usize {
+    k.saturating_mul(usize::from(permille))
+        .div_ceil(1000)
+        .min(k)
+        .min(256usize.saturating_sub(k))
+}
+
 /// 用 RS 码为一帧的数据分片生成校验分片：`permille` 是冗余比例，校验分片数向上取整，
 /// 至多等于数据分片数且 k + m ≤ 256。数据区开头：数据分片总数(2) + 分片长度(2) + 最后一片长度(2)。
 #[must_use]
@@ -124,11 +132,7 @@ pub fn rs_parity_for(packets: &[VideoPacket], permille: u16) -> Vec<VideoPacket>
         return Vec::new();
     };
     let k = data.len();
-    let m = k
-        .saturating_mul(usize::from(permille))
-        .div_ceil(1000)
-        .min(k)
-        .min(256usize.saturating_sub(k));
+    let m = rs_count(k, permille);
     let refs: Vec<&[u8]> = data.iter().map(|p| p.data.as_slice()).collect();
     let (Ok(k16), Ok(m16), Ok(parity)) = (
         u16::try_from(k),
