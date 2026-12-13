@@ -28,3 +28,11 @@ cargo test --locked -p peerdesk-net --lib --features media,soft first_view_consu
 cargo test --locked -p peerdesk-core fixed_limit_changes_only_the_size_that_has_to_fit
 cargo test --locked --release -p peerdesk-e2e --test view_limit_recovery
 ```
+
+## 2026-12-13　助手偏好按设备隔离
+
+`v1-codex-desktop-round2` 的 `1d90db6` 复现并修复手机会话完成认证后仍缺少显示偏好索引的问题，`f7cd7e3` 合入两套原生界面。参见 [Android](03-android-per-peer.md) 和 [iOS](03-ios-per-peer.md)。
+
+- 路由连接时先根据完整对端证书指纹派生用途隔离的 SHA-256 摘要。只在认证成功的本机 peer 事件里给出可选 display_key，不写入远程协议，不作为登录凭证。名字相同、地址复用、缺键都不能作为恢复依据。更换设备证书会启用新设置。此摘要稳定，仍属于可关联标识。
+- 同一设备换路保留请求。换设备或缺少可靠键时，在新接收端订阅前清空上一轮的帧率、画质和模式、分辨率与屏幕选择。保留手机物理窗口尺寸。能力协商继续决定实际能使用的设置。
+- Rust 先见回环断言失败，再通过 11 项定向单测与 13 项会话测试。原生侧 Android 152 项、iOS 32 项离线测试通过。离线检查未覆盖 JNI / Swift 调 Rust、系统持久化、实际渲染和设备切换的真机组合。
