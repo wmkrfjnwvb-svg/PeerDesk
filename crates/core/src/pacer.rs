@@ -116,6 +116,9 @@ pub struct Pacer {
     last: Time,
     /// 要发的探测组：(组, 已发几个, 下一个什么时候发)。发探测时画面分片先等着（一组约 15 ms）。
     probes: VecDeque<(ProbeCluster, u32, Option<Time>)>,
+    /// 已交网一部分的帧。只许它在首个探测包前把连续的队首发完。
+    #[cfg(feature = "h264-probe-queue")]
+    finishing: Option<u32>,
 }
 
 impl Pacer {
@@ -127,6 +130,8 @@ impl Pacer {
             tokens: i64::MAX,
             last: now,
             probes: VecDeque::new(),
+            #[cfg(feature = "h264-probe-queue")]
+            finishing: None,
         }
     }
 
@@ -137,11 +142,44 @@ impl Pacer {
 
     #[cfg(feature = "h264-probe-queue")]
     pub(crate) fn push_after_started(&mut self, cluster: ProbeCluster) {
+        if self.probes.is_empty() {
+            self.finishing = self.queue.front().and_then(|p| {
+                let (frame, index) = p.fragment?;
+                // 原片整帧按序入队和撤销。队首仍是非首原片，说明前缀已经交网。
+                (p.kind == PacketKind::Media
+                    && p.flags & crate::media::FLAG_PARITY == 0
+                    && index > 0)
+                    .then_some(frame)
+            });
+        }
         self.push_probe(cluster);
+    }
+
+    fn finishing_frame(&self) -> bool {
+        #[cfg(feature = "h264-probe-queue")]
+        {
+            self.finishing.is_some_and(|id| {
+                self.queue.front().is_some_and(|p| {
+                    p.kind == PacketKind::Media && p.fragment.is_some_and(|(frame, _)| frame == id)
+                })
+            })
+        }
+        #[cfg(not(feature = "h264-probe-queue"))]
+        {
+            false
+        }
     }
 
     /// 发出到期的探测包；探测还没发完时返回 `true`（画面分片先不发）。
     fn pop_probes(&mut self, now: Time, out: &mut Vec<Outgoing>) -> bool {
+        #[cfg(feature = "h264-probe-queue")]
+        if self.finishing.is_some() {
+            self.pop_media(out);
+            if self.finishing_frame() {
+                return true;
+            }
+            self.finishing = None;
+        }
         while let Some((cluster, sent, next)) = self.probes.front_mut() {
             let gap =
                 u64::from(PROBE_PACKET_BYTES).saturating_mul(8_000_000) / cluster.target_bps.max(1);
@@ -265,6 +303,10 @@ impl Pacer {
 
     fn pop_media(&mut self, out: &mut Vec<Outgoing>) {
         while self.tokens > 0 {
+            #[cfg(feature = "h264-probe-queue")]
+            if self.finishing.is_some() && !self.finishing_frame() {
+                break;
+            }
             let Some(o) = self.queue.pop_front() else {
                 break;
             };
@@ -278,7 +320,7 @@ impl Pacer {
     /// 下一个分片（或探测包）什么时候能发；都空时为 `None`。
     #[must_use]
     pub fn next_due(&self, now: Time, rate_bps: u64) -> Option<Time> {
-        if let Some((_, _, next)) = self.probes.front() {
+        if let Some((_, _, next)) = self.probes.front().filter(|_| !self.finishing_frame()) {
             return Some(next.unwrap_or(now).max(now));
         }
         if self.queue.is_empty() {
