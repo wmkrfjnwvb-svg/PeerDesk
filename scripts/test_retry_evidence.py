@@ -41,6 +41,23 @@ class RetryEvidence(unittest.TestCase):
         self.assertEqual(second["arrived_us"], "NA")
         self.assertEqual(second["status"], "departed_after_display")
 
+    def test_outside_report_is_a_decision_not_a_departure(self):
+        # 第一片获准，第二片已过重传间隔但尚未覆盖。它不占额度也不产生交网事件。
+        text = (report(43, 21, 11, 10) + report(41, 24, 22, 2)).replace(
+            "21,retry,43,14,fragment=4 reason=capped sent_us=NA",
+            "21,retry,43,12,fragment=8 reason=outside_report sent_us=11",
+        ).replace("used_bytes=174 allowance_bytes=90 capped=2",
+                  "used_bytes=174 allowance_bytes=240 capped=0", 1).replace(
+            "requested=3 unsent=0 early=0 capped=2 scheduled=1",
+            "requested=2 unsent=0 early=0 capped=0 scheduled=1 deferred=1", 1)
+        self.put("debug", "at_us,event,seq,frame_id,detail\n" + text)
+        self.assertEqual([e["seq"] for e in self.events()], ["101", "102"])
+        for old, new in (("deferred=1", "deferred=0"), ("43,12,fragment=8", "43,13,fragment=8"),
+                         ("sent_us=11 wait_us=10 used_bytes=174", "sent_us=12 wait_us=10 used_bytes=174")):
+            with self.subTest(new=new):
+                self.put("debug", "at_us,event,seq,frame_id,detail\n" + text.replace(old, new))
+                self.assertEqual(self.invoke().returncode, 2)
+
     def test_scheduled_does_not_imply_departed(self):
         self.put("pacing", "seq,at_us,kind,frame,fragment,wire_bytes\n100,11,original,12,7,194\n"
                  "101,22,rtx,12,7,194\n")
