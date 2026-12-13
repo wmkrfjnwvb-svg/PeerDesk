@@ -101,6 +101,33 @@ def feedback(root, frame, encoded):
         yield first
 
 
+def debug(root, frame, events):
+    """先按方向和真实包号找出相关的本地决策，旧版没有此表。"""
+    path = root / "debug.csv"
+    if not path.exists():
+        return
+    targets = {"receive": "arrive", "feedback": "process"}
+    matches = {(e.at_us, e.event, e.seq) for e in events if e.event in targets.values()}
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if reader.fieldnames != ["at_us", "event", "seq", "frame_id", "detail"]:
+            raise ValueError("debug.csv 列不匹配")
+        for row in reader:
+            if None in row or None in row.values():
+                raise ValueError(f"debug.csv 第 {reader.line_num} 行不完整")
+            kind, seq, when = row["event"], row["seq"], int(row["at_us"])
+            if kind in targets:
+                if (when, targets[kind], seq) not in matches:
+                    continue
+            elif kind in ("publish", "display", "decode"):
+                if int(row["frame_id"]) != frame or kind == "display":
+                    continue
+            else:
+                raise ValueError(f"debug.csv 第 {reader.line_num} 行事件未知")
+            side = "RX" if kind in ("receive", "decode") else "TX"
+            yield Event(when, side, kind, frame, seq if seq != "NA" else "", row["detail"])
+
+
 def trace(root, frame):
     columns = ("frame_id captured_us encoded_us key lost_ids settled_us verdict shown_us "
                "trigger_frame luma_psnr_db")
@@ -126,6 +153,7 @@ def trace(root, frame):
                                 fields(row, "decision pending_change encoder_request loss_notice "
                                        "view_change restore_native encoding due pacer_busy key_pending "
                                        "recent_bytes rate_window_bytes frame_floor_bytes queued_bytes")))
+    events.extend(debug(root, frame, events))
     return sorted(events, key=lambda e: e.at_us)
 
 
@@ -136,7 +164,7 @@ def diagram(events):
     seen = set()
     for event in events:
         kind = event.event
-        if kind in ("context", "process"):
+        if kind in ("context", "process", "feedback", "receive"):
             continue
         if kind in ("send", "arrive", "report"):
             # 同样由 floor 推进触发的两份回报，可能只有后者覆盖目标帧。
@@ -147,7 +175,7 @@ def diagram(events):
             seen.add(group)
         # 不把自由文本、文件名和控制符拼入图语法。
         facts = " ".join(s for s in event.detail.split() if re.fullmatch(
-            r"(?:key|payload_bytes|budget_bytes|qp|kind|trigger_frame|next_frame|reason|bit|generated_us)"
+            r"(?:key|payload_bytes|budget_bytes|qp|kind|trigger_frame|next_frame|reason|bit|generated_us|original|parity|result)"
             r"=[a-zA-Z0-9_.-]+", s))
         seq = f" seq={int(event.seq)}" if event.seq else ""
         arrow = {"arrive": "TX->>RX", "confirmed": "RX-->>TX", "negative": "RX-->>TX"}
