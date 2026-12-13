@@ -219,6 +219,8 @@ pub struct QpControl {
     stopped: bool,
     /// 补清晰一帧最多补多少字节（见 [`Self::set_refine_step`]）。
     refine_step: Option<u64>,
+    /// 高刷软件编码实验。连续变化时，先给在变的部分留出一帧的实际开销。
+    reserve_change: bool,
 }
 
 impl Default for QpControl {
@@ -256,7 +258,12 @@ impl QpControl {
             map: QpMap::default(),
             stopped: false,
             refine_step: None,
+            reserve_change: false,
         }
+    }
+
+    pub(crate) fn reserve_change(&mut self, enabled: bool) {
+        self.reserve_change = enabled;
     }
 
     /// 设变化帧、关键帧的 QP 上限（`None` 不限）：有上限时变化帧每帧最多升 [`CAPPED_MAX_UP`]，
@@ -393,9 +400,15 @@ impl QpControl {
                         .saturating_mul(CHANGE_OF_KEY_PERMILLE)
                         / 1_000_000
                 };
+                let mut static_budget = target;
                 let q = match self.last {
                     // 上一帧也是在变的增量帧（中间没停过）：按它的实际大小和目标比修正
                     Some((bytes, q, Kind::Change)) if !self.stopped => {
+                        // 变化区和顺带重编的静止区共用一份预算。这里只限制额外细化，
+                        // 原始变化帧的 QP 调节仍看完整目标，切窗、停手和无像素输入不变。
+                        if self.reserve_change && self.cap.is_some() && changed.is_some() {
+                            static_budget = target.saturating_sub(bytes);
+                        }
                         let mut delta = 0i32;
                         let mut b = bytes.max(1);
                         let max_up = if self.cap.is_some() {
@@ -445,7 +458,7 @@ impl QpControl {
                 // 比当前画面的 QP 低：静止的部分也会跟着重编（等于补清晰），只能低到预算补得动的程度。不像补清晰的帧
                 // 那样“至少降 1”：以前这里也至少降 1，打字时 QP 一路往下推到画面的 QP 以下，每次都把整幅静止画面重编细
                 // 一级，1 Mbps 上一个字 15–30 KB（预算 3–10 KB），冻结（微软轨迹 1ed9306e2831ab8d，2026-12-04）
-                q.max(self.refine_floor(now, target, pixels, None, statics.as_ref()))
+                q.max(self.refine_floor(now, static_budget, pixels, None, statics.as_ref()))
             }
             Kind::Refine => self.refine_floor(
                 self.qp.unwrap_or(BASE_QP),
@@ -845,5 +858,61 @@ mod tests {
         c.set_cap(None);
         let free = c.next(Kind::Change, 10_000, 1_000_000, 1_000_000, None, None);
         assert!(free > 23, "{free}");
+    }
+
+    #[test]
+    fn changing_pixels_need_room_before_static_refinement() {
+        let mut ctrl = QpControl::default();
+        let detail = [20, 80];
+        let moved = [true, false];
+        ctrl.reserve_change(true);
+        ctrl.set_cap(Some(WIDE_MAX_QP));
+        ctrl.on_frame(Kind::Key, 148_500, 30, 1_000_000, Coded::Whole(&detail));
+        ctrl.on_frame(
+            Kind::Change,
+            12_000,
+            30,
+            1_000_000,
+            Coded::Changed(&moved, &detail),
+        );
+        let ask = |budget| {
+            ctrl.next(
+                Kind::Change,
+                budget,
+                100_000,
+                1_000_000,
+                Some(200),
+                Some(&moved),
+            )
+        };
+        // 预算 16 KB，变化本身已占 12 KB，静止区再降一档需要约 12 KB。
+        assert_eq!(ask(16_000), 30);
+        assert_eq!(ask(30_000), 29);
+        assert_eq!(ask(40_000), 28);
+
+        // 只有连续变化、可区分静止点且已进入宽带阶段时，才为变化区预留预算。
+        let mut original = ctrl.clone();
+        original.reserve_change(false);
+        let query = |c: &QpControl, kind, map: Option<&[bool]>| {
+            c.next(kind, 16_000, 100_000, 1_000_000, Some(200), map)
+        };
+        assert_eq!(query(&original, Kind::Change, Some(&moved)), 29);
+        for (kind, mask) in [
+            (Kind::Key, Some(moved.as_slice())),
+            (Kind::Refine, Some(moved.as_slice())),
+            (Kind::Change, None),
+            (Kind::Change, Some([true, true].as_slice())),
+        ] {
+            assert_eq!(query(&ctrl, kind, mask), query(&original, kind, mask));
+        }
+        let inactive = |c: &QpControl| query(c, Kind::Change, Some(&moved));
+        ctrl.set_cap(None);
+        original.set_cap(None);
+        assert_eq!(inactive(&ctrl), inactive(&original));
+        for c in [&mut ctrl, &mut original] {
+            c.set_cap(Some(WIDE_MAX_QP));
+            c.on_still();
+        }
+        assert_eq!(inactive(&ctrl), inactive(&original));
     }
 }

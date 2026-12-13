@@ -2037,6 +2037,13 @@ impl H264Encoder {
             self.bps.saturating_mul(self.big_frame_us) / 8_000_000
         };
         let cap = self.wide_cap(self.bps);
+        self.qp.reserve_change(
+            ContentPolicy::OFFICE
+                .fps_steps
+                .first()
+                .is_some_and(|top| self.fps > *top)
+                && self.soft.info().kind == backend::BackendKind::Software,
+        );
         self.qp.set_cap(cap);
         self.qp.set_refine_step(self.refine_step());
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
