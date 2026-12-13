@@ -24,6 +24,8 @@ pub(super) struct Prefix {
 #[derive(Debug)]
 struct Grant {
     prior: u64,
+    target: u64,
+    spent_at: Option<Time>,
     remaining: u64,
     until: Time,
 }
@@ -116,9 +118,12 @@ impl Prefix {
             return;
         };
         grant.remaining = grant.remaining.saturating_sub(u64::from(bytes));
-        if grant.remaining == 0 || now > grant.until {
+        if now > grant.until {
             self.pace = grant.prior;
             self.grant = None;
+        } else if grant.remaining == 0 {
+            self.pace = grant.prior;
+            grant.spent_at.get_or_insert(now);
         }
     }
 
@@ -149,7 +154,8 @@ impl Prefix {
             return;
         }
         // 即使尚有余额也先归还试发速度。缺片时不能把临时速度留到下一窗。
-        if let Some(grant) = self.grant.take() {
+        let trial = self.grant.take();
+        if let Some(grant) = &trial {
             self.pace = grant.prior;
         }
         // 首批陈旧或只看到同刻突发的后半段时，不允许按残缺窗口探高。
@@ -179,6 +185,13 @@ impl Prefix {
                     .initial_service(sample)
                     .unwrap_or_default()
                     .clamp(self.pace, self.limit)
+            } else if let Some(grant) = trial.filter(|_| !self.loss) {
+                // 加速额度已收回，不能抹去这批原片实际验证的服务能力。
+                // 要求以最后一片为终点的每一段可测交付都支持新速度。
+                self.window
+                    .trial_service(sample, grant.spent_at.unwrap_or(now))
+                    .unwrap_or_default()
+                    .clamp(self.pace, grant.target)
             } else {
                 self.pace
             };
@@ -209,6 +222,8 @@ impl Prefix {
             self.constraint = None;
             self.grant = start.map(|at| Grant {
                 prior: self.pace,
+                target: next,
+                spent_at: None,
                 remaining: next.saturating_mul(sample.send_us) / 8_000_000,
                 until: at.plus(START_PROBE_MAX_US),
             });
@@ -416,6 +431,38 @@ mod tests {
         assert_eq!(f.pace, limited);
         f.observe(Time(920_000), &paced_window(610_000, 10_000, 10));
         assert_eq!(f.pace, limited);
+    }
+
+    #[test]
+    fn modest_recovery_needs_delivered_service_through_the_end_of_the_trial() {
+        for (arrival, expected) in [
+            ([0, 10_000, 20_000, 30_000, 40_000, 50_000], 948_148),
+            ([0, 7_500, 12_000, 32_500, 47_500, 60_000], 640_000),
+            ([0, 10_000, 10_000, 30_000, 40_000, 50_000], 640_000),
+        ] {
+            let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+            f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+            f.observe(Time(600_000), &paced_window(310_000, 3_000, 5));
+            f.observe(Time(900_000), &paced_window(610_000, 10_000, 10));
+            let mut trial = Vec::new();
+            for (delta, seq) in arrival.into_iter().zip(0u32..) {
+                let sent = Time(910_000 + u64::from(seq) * 7_500);
+                f.account(sent, 1200);
+                trial.push(PacketResult {
+                    sent: SentPacket {
+                        seq: 15 + seq,
+                        size: 1200,
+                        kind: PacketKind::Media,
+                        frame: Some(1),
+                        send_time: sent,
+                    },
+                    recv_time: Some(Time(1_110_000 + delta)),
+                });
+            }
+            assert_eq!(f.pace, 640_000);
+            f.observe(Time(1_200_000), &trial);
+            assert_eq!(f.pace, expected);
+        }
     }
 
     #[test]

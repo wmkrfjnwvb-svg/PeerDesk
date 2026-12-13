@@ -110,6 +110,32 @@ impl Window {
         None
     }
 
+    /// 窗口内必须全是试发原片，尾部的任一可测区间都能收紧速度上限。
+    /// 对合批、乱序、缺号或混入试发结束后的原片不作推断。
+    pub(crate) fn trial_service(&self, sample: Evidence, through: Time) -> Option<u64> {
+        self.continuous_start(sample)?;
+        let (&(last, _), tail) = self.history.last_key_value()?;
+        if last > through {
+            return None;
+        }
+        let mut previous = None;
+        let mut summary = Summary::new(last, tail);
+        let mut floor: Option<u64> = None;
+        for (&(sent, _), arrival) in self.history.iter().rev() {
+            if previous.is_some_and(|(s, r)| sent >= s || arrival.received >= r) {
+                return None;
+            }
+            previous = Some((sent, arrival.received));
+            summary.add(sent, arrival);
+            if let State::Measured { bps } =
+                summary.classify(last.since(sent), tail.received.since(arrival.received))
+            {
+                floor = Some(floor.map_or(bps, |old| old.min(bps)));
+            }
+        }
+        floor
+    }
+
     /// 首批同刻交网时，把批内序列化和之后原包的接收跨度分开计。
     /// 两段都扣掉已经到达的首包，只取两者较慢的实测速率，不推算空闲容量。
     pub(crate) fn initial_service(&self, sample: Evidence) -> Option<u64> {
