@@ -89,6 +89,51 @@ final class PeerDisplayTests: XCTestCase {
         XCTAssertEqual(again.frameRate, .fps60)
     }
 
+    func testRetryAndResetOnlyTouchTheOutstandingFields() throws {
+        var state = try open(a)
+        XCTAssertTrue(state.change(.frameRate(.fps240)) { _, _ in true })
+        XCTAssertTrue(state.change(.quality(.hd)) { _, _ in true })
+        var next = try open(a)
+        next.restoreDisplay { field, _ in field == 1 }
+        XCTAssertTrue(next.restoreFailed)
+        var calls = [Int32]()
+        next.restoreDisplay(retry: true) { field, _ in calls.append(field); return true }
+        XCTAssertEqual(calls, [2])
+        XCTAssertFalse(next.restoreFailed)
+        XCTAssertFalse(next.resetDisplay { field, _ in field == 2 })
+        XCTAssertEqual(next.quality, .auto)
+        XCTAssertEqual(next.frameRate, .fps240)
+        var reopened = try open(a)
+        reopened.restoreDisplay { field, value in
+            XCTAssertEqual(field, 1)
+            XCTAssertEqual(value, 240)
+            return true
+        }
+        XCTAssertTrue(reopened.change(.frameRate(.auto)) { _, value in value == 0 })
+        XCTAssertTrue(defaults?.persistentDomain(forName: suite)?.isEmpty ?? true)
+    }
+
+    func testMissingKeyAfterReconnectCannotWriteThroughToPreviousPeer() throws {
+        var state = try open(a)
+        XCTAssertTrue(state.change(.quality(.original)) { _, _ in true })
+        state.receive(.connected("Direct", generation: 2))
+        state.receive(.viewOnly(false))
+        state.receive(try peer(nil))
+        state.receive(.display(all))
+        state.activateFrame(2)
+        XCTAssertFalse(state.remembersDisplay)
+        XCTAssertEqual(state.quality, .auto)
+        XCTAssertTrue(state.change(.quality(.smooth)) { _, _ in true })
+        var first = try open(a)
+        first.restoreDisplay { _, _ in true }
+        XCTAssertEqual(first.quality, .original)
+        let domain = try XCTUnwrap(defaults?.persistentDomain(forName: suite))
+        XCTAssertEqual(domain.count, 1)
+        let data = try XCTUnwrap(domain.values.first as? Data)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Int])
+        XCTAssertEqual(Set(fields.keys), ["mode", "quality", "frameRate", "resolution"])
+    }
+
     func testReconnectOnlyReplaysNewlyAvailablePreferences() throws {
         var state = try open(a)
         XCTAssertTrue(state.change(.mode(.design)) { _, _ in true })

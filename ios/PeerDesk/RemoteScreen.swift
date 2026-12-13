@@ -20,19 +20,21 @@ struct RemoteScreen: View {
                 ConnectionProgress(phase: session.controls.phase, name: session.name,
                                    notice: session.notice) { session.stop() }
             } else if collapsed {
-                Button { collapsed = false } label: {
-                    HStack(spacing: 0) {
-                        if session.controls.access != .control {
-                            AccessLabel(access: session.controls.access)
-                                .font(.caption.bold()).padding(.leading, 12)
-                        }
-                        Image(systemName: "chevron.down").frame(width: 44, height: 44)
-                            .accessibilityLabel("Show toolbar")
+                HStack(spacing: 0) {
+                    if session.controls.access != .control {
+                        AccessLabel(access: session.controls.access)
+                            .font(.caption.bold()).padding(.leading, 12)
                     }
-                    .background(.ultraThinMaterial, in: Capsule())
+                    displayButton
+                    Divider().frame(height: 20)
+                    Button { collapsed = false } label: {
+                        Image(systemName: "chevron.down").frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Show toolbar")
                 }
+                .background(.ultraThinMaterial, in: Capsule())
                 .padding(8)
-                .accessibilityElement(children: .combine)
             }
         }
         .preferredColorScheme(.dark)
@@ -54,17 +56,28 @@ struct RemoteScreen: View {
         }
     }
 
+    private var displayButton: some View {
+        Button { showDisplay = true } label: {
+            Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                .overlay(alignment: .topTrailing) {
+                    if session.controls.restoreFailed {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.caption).foregroundStyle(.orange).padding(3)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Display and control")
+        .accessibilityValue(session.controls.restoreFailed ? Text("Some display settings could not be restored.") : Text(""))
+    }
+
     private var toolbar: some View {
         let inputID = session.controls.inputID
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Text(verbatim: session.name).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
-                Button { showDisplay = true } label: {
-                    Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("Display and control")
+                displayButton
                 if session.controls.access == .control {
                     Button { session.setTyping(!session.controls.typing, from: inputID) } label: {
                         Image(systemName: "keyboard").frame(width: 44, height: 44)

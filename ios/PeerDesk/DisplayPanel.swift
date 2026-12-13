@@ -10,6 +10,14 @@ struct DisplayPanel: View {
     var body: some View {
         NavigationStack {
             Form {
+                if controls.restoreFailed {
+                    Section {
+                        Label("Some display settings could not be restored.", systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.orange)
+                        Button("Retry") { session.restoreDisplay(retry: true) }
+                            .frame(minHeight: 44)
+                    }
+                }
                 inputSection
                 if let monitors = controls.monitors { monitorSection(monitors) }
                 if controls.available.picture {
@@ -44,6 +52,18 @@ struct DisplayPanel: View {
                         Text("These limits only affect the stream. Actual values depend on the network and both devices.")
                     }
                 }
+                if controls.canResetDisplay {
+                    Section {
+                        Button {
+                            if !session.resetDisplay() { rejected = true }
+                        } label: {
+                            Label("Restore automatic settings", systemImage: "arrow.counterclockwise")
+                                .frame(minHeight: 44)
+                        }
+                    } footer: {
+                        Text("Resets available display options for this computer only.")
+                    }
+                }
                 Section {
                     Label {
                         Text(verbatim: session.metrics).font(.callout.monospacedDigit())
@@ -54,7 +74,11 @@ struct DisplayPanel: View {
                 } header: {
                     Text("Live connection")
                 } footer: {
-                    Text("Preferences last until you disconnect.")
+                    if controls.remembersDisplay && (controls.available.picture || controls.available.fps || controls.available.resolution) {
+                        Text("Display choices are saved here for this computer. View only lasts until you disconnect.")
+                    } else {
+                        Text("Preferences last until you disconnect.")
+                    }
                 }
             }
             .navigationTitle("Display and control")
@@ -67,7 +91,7 @@ struct DisplayPanel: View {
             .alert("Couldn’t change session settings", isPresented: $rejected) {
                 Button("OK", role: .cancel) {}
             } message: {
-                Text("Your previous choice is unchanged. Please try again.")
+                Text("Check the current settings and try again.")
             }
         }
         .tint(.cyan)
