@@ -2,7 +2,7 @@
 
 ## 当前开发主线 · 2026-12-13
 
-开发与验收以 `v1-codex` 为准。先读 `CLAUDE.md`，再看[分支总表](BRANCHES.md)、[合并次序、基准与手测交接](roadmap/integration.md)和[分项设计及实验记录](roadmap/README.md)。只合并单项验收通过的改动。保留每个来源分支，未经安排不触发打包或部署。
+开发与验收以 `v1-codex` 为准。先读 `CLAUDE.md`，再看[分支总表](BRANCHES.md)、[合并次序、基准与手测交接](roadmap/integration.md)和[分项设计及实验记录](roadmap/README.md)。新工作区可直接使用[微软仿真数据与回放工具](../crates/e2e/traces/mmsys24/README.md)。只合并单项验收通过的改动。保留每个来源分支，未经安排不触发打包或部署。
 
 以下为 12 月 6 至 8 日的原始交接，保留原章节编号与定位。旧的分支名、排期和发布步骤只描述当时状态。当前进度看上方总表。
 

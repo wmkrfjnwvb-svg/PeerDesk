@@ -2,12 +2,12 @@
 
 2026-12-13 · 开发主线 `v1-codex` · [交接与手测](roadmap/integration.md) · [按 0–12 项查设计和研究](roadmap/README.md) · [兼容约定](compat.md)
 
-**桌面已单独合入。** 本次以 `78d83efe` 的代码树为准，覆盖 PeerDesk 的 188 个远端分支，含主线本身。此表用固定提交留存快照，文档提交不会改变功能验收状态。分支名可在本页直接搜索。点击提交进入对应版本，查当时文件用 GitHub 的 Browse files。
+**桌面、仿真数据及工具已分别合入。** [离线回放入口](../crates/e2e/traces/mmsys24/README.md)。本次以 `9c248215` 的代码树为准，覆盖 PeerDesk 的 188 个远端分支，含主线本身。此表用固定提交留存快照，文档提交不会改变功能验收状态。分支名可在本页直接搜索。点击提交进入对应版本，查当时文件用 GitHub 的 Browse files。
 
 |范围|分支数|合入关系|
 |---|---:|---|
 |开发主线|1|本表的核验起点|
-|桌面及同系列分支|131|仅 `v1-codex-desktop` 已合入，其余 130 个分支头待逐项验收|
+|桌面及同系列分支|131|`v1-codex-desktop`、`v1-codex-mmsys` 已合入，其余 129 个分支头待逐项验收|
 |历史分支及独立规划|56|8 个分支头在主线历史中，48 个未合入。保留溯源，未自动加入开发队列|
 
 “已合入”以该分支头是基准提交的祖先为准。移植部分改动、同补丁、被后续改写、收录设计或在别的试验树跑过测试，都不能据此认定整支合入。“未合入”也不排除某些前置提交已存在。分支数包含基于其他分支再开发的快照，不能当成独立功能数。
@@ -37,7 +37,7 @@
 
 |分支与固定提交|合入关系|用途和设计|设计与研究|进度及下一步|
 |---|---|---|---|---|
-|`v1-codex`<br>[`78d83efe6`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/78d83efe699719d53765996f2e9351796cb37668)|基准|**开发与手测基准**。按功能独立验收、顺序合并，保留原分支和基准提交|[接手说明](HANDOFF.md)|本表以桌面单独合入时为起点，后续变更查合并记录|
+|`v1-codex`<br>[`9c2482152`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/9c2482152150dd882641b91cb74a3814207ab970)|基准|**开发与手测基准**。按功能独立验收、顺序合并，保留原分支和基准提交|[接手说明](HANDOFF.md)|桌面和仿真输入已合入，其他实验查合并记录|
 |`v1-codex-desktop`<br>[`730d97018`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/730d97018f10275833344903a673b853c7b543d9)|已合入|**桌面界面与研究归档**。对齐设备行和权限开关，保存成功才更新，删除前核对影响|[界面设计](design/peerdesk/MASTER.md)<br>[网络仿真和传输策略](roadmap/00-network.md)|单独合入，桌面源码与界面包一致。核对窄窗、长名、深浅色和保存失败|
 |`v1-codex-desktop-integration`<br>[`cbc737cd5`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/cbc737cd5171209e9a4995698260e37fa6fda43f)|未合入|**首次跨模块集成**。把独立桌面、网络和手机改动放进同一工作区检查接口|[首图与稳态交叉回放](roadmap/00-round-check.md)|已调整移动模块顺序，格式通过。按来源拆开验收|
 |`v1-codex-validation`<br>[`b2f80844c`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/b2f80844c94e276ec7c93edac24c41ac732b462f)|未合入|**升档保护回归**。关键帧瓶颈只接受同量级交付证据解除|[分辨率升档中的容量证据](roadmap/00-network-policy.md)|有低带宽突升复现。对照窄带恢复和首次探测|
@@ -52,11 +52,11 @@
 
 |分支与固定提交|合入关系|用途和设计|设计与研究|进度及下一步|
 |---|---|---|---|---|
-|`v1-codex-mmsys`<br>[`d8f70ed3a`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/d8f70ed3a5e370faecd0fd4cbd1fa64a0c22b8d7)|未合入|**微软仿真真值**。从 9405 通分层抽取 75 段，分离留出集、合成压力和逐阶段对照|[网络仿真和传输策略](roadmap/00-network.md)<br>[将桌面发送档位带入 MMSys 回放](roadmap/00-mode-matrix.md)|已生成样本和分析工具。复核归属、哈希、授权与场景可运行性|
+|`v1-codex-mmsys`<br>[`d8f70ed3a`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/d8f70ed3a5e370faecd0fd4cbd1fa64a0c22b8d7)|已合入|**微软仿真真值**。从 9405 通分层抽取 75 段，分离留出集、合成压力和逐阶段对照|[网络仿真和传输策略](roadmap/00-network.md)<br>[将桌面发送档位带入 MMSys 回放](roadmap/00-mode-matrix.md)|已收录 6716 个开发窗口，130 个场景可离线复建。传输策略单验|
 |`v1-codex-mode-matrix`<br>[`e9afba6b0`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/e9afba6b074301076fe400533d44630b96ae0432)|未合入|**显示模式矩阵**。把源帧率、分辨率、计算延迟和链路分层，区分首图与后续帧|[将桌面发送档位带入 MMSys 回放](roadmap/00-mode-matrix.md)<br>[秒首图预算](roadmap/00-startup-budget.md)|有容量不足和全程无图归因，保留失败世界|
 |`v1-codex-baseline-study`<br>[`1bddf8ea5`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/1bddf8ea55830c2f7c3300990f76fdfb24a8b5c2)|未合入|**追查历史差异**。还原冻结版整帧采样时机，分开版本差与采样差|[ms144 的 798 项回退从何时…](roadmap/00-baseline-history.md)<br>[ms144 历史基线溯源](roadmap/00-historical-baseline.md)|已定位早期分叉，798 项历史退步仍逐项保留|
 |`v1-codex-phase-compare`<br>[`21cae3122`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/21cae31220ff626b60962daa1ff108c1f0411f2f)|未合入|**首图容量核算**。按源相位、旧速率排队和固定载荷求离线上界|[固定首图的离线传输上界](roadmap/00-first-envelope.md)<br>[逐世界、种子、指标和阶段的证据核对](roadmap/00-phase-integrity.md)|已有 75 场对照。容量足够仍需实测到达和显示|
-|`v1-codex-phase-diagnostics`<br>[`32b8d60f3`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/32b8d60f377bb0119638f6141388fd0f8c192575)|未合入|**分阶段诊断**。缺测后继续列其余阶段，同时保留严格失败退出码|[逐世界、种子、指标和阶段的证据核对](roadmap/00-phase-integrity.md)<br>[不同首图实验的 22 阶段对照](roadmap/02-flight-phases.md)|已能列出缺测，验收时缺行和零显示单列|
+|`v1-codex-phase-diagnostics`<br>[`32b8d60f3`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/32b8d60f377bb0119638f6141388fd0f8c192575)|未合入|**分阶段诊断**。缺测后继续列其余阶段，同时保留严格失败退出码|[逐世界、种子、指标和阶段的证据核对](roadmap/00-phase-integrity.md)<br>[不同首图实验的 22 阶段对照](roadmap/02-flight-phases.md)|比较器已单独移植到主线，分支内其他依赖未合入|
 |`v1-codex-cold-clock`<br>[`f7e6a7a6b`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/f7e6a7a6bf687680a8e722c22be13713f203a38a)|未合入|**首帧冷编码**。首任务单列冷启动，其余保持稳态分位和各路随机序列|[首个编码任务和后续成本分开建模](roadmap/00-cold-clock.md)|需同时测零计算和慢软编，检查同种子配对|
 |`v1-codex-decoder-clock`<br>[`ccecbd260`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/ccecbd260746475c26df74be256ad640a942970b)|未合入|**解码服务时钟**。区分解码排队、真实处理下界和完成通知，避免重复计费|[接收端解码服务时间的独立对照](roadmap/00-model-decode.md)<br>[接收端解码预算的逐场严格比较](roadmap/00-receiver-compare.md)|有队列证据，需与冷启动同步校验|
 |`v1-codex-frame-timeline`<br>[`91bf80d50`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/91bf80d50dbda23fa42bb6c2a67f770af177e29c)|未合入|**逐帧八段耗时**。配对包、帧与首次可见事件，区分在途、到达和未观测|[弱网停顿的帧与分片证据](roadmap/00-frame-timeline.md)|可定位瓶颈，继续核对阶段边界与截尾|
