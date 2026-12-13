@@ -1026,6 +1026,9 @@ impl<'a> Pair<'a> {
         let controlling = self.profile.start();
         if self.next_tick <= now {
             self.tx.on_tick(now);
+            if let Some(check) = self.tx.take_path_check(now) {
+                self.pacer.push_front(vec![check]);
+            }
             self.drain_journal(false);
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             for cluster in self.tx.take_probes() {

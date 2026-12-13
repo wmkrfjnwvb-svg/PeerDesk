@@ -11,6 +11,7 @@ pub mod admission;
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 pub mod budget;
 mod first_delivery;
+mod path_check;
 mod repair_clock;
 pub use first_delivery::FirstDelivery;
 mod flight;
@@ -1220,6 +1221,11 @@ impl MediaSender {
         ));
     }
 
+    /// 仅 H.264 明确开启原尺寸首图和逐包报告时使用。仍经节奏器和真实传输记账。
+    pub fn take_path_check(&mut self, now: Time) -> Option<Outgoing> {
+        self.network.path_check.as_mut()?.take(now, self.rtt_us)
+    }
+
     /// 画面静止时定期探测链路（对端支持 [`crate::proto::Caps::PROBE_TRAIN`]、估计器要时打开）：停下 2 秒后
     /// 发一组几个填充包，之后间隔翻倍（4、8、16 秒），最长 30 秒一次。接收端测包串速率随反馈带回，链路明显变差时
     /// 按它降码率。2 秒而不是 1 秒：操作之间停 1 秒很常见，那时探测只有扰动（微软轨迹 ms-05729 最长卡顿 304 → 496 ms，
@@ -1283,6 +1289,14 @@ impl MediaSender {
     /// 按当前帧率，到时间编下一帧了吗。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
+        if self
+            .network
+            .path_check
+            .as_ref()
+            .is_some_and(|p| p.waiting(now))
+        {
+            return false;
+        }
         // 老的反馈格式：起步探测在探的时候不出新帧，反馈里的包串速率不分探测组和帧，帧混进来会把结果顶高
         // （2026-11-26 独立审查）。到达报告按组号分开测探测组（见 `crate::framecc`），帧照常出。
         // 探测要几轮、三百毫秒上下；探的时候不出帧，局域网复刻 12 个种子里 8 个在这期间冻结（最长等 371 ms），
@@ -1747,7 +1761,12 @@ impl MediaSender {
             .unwrap_or_else(|| self.rate_bps());
         let wait = flight::Wait::new(self.cfg.deadline_us, self.rtt_us, drain_bps);
         while let Some(id) = self.flight.expire_first(now, wait) {
+            let first_timeout = !self.awaiting_first_repair;
             self.lost(id);
+            if first_timeout && self.awaiting_first_repair && self.reports && self.probe_ids {
+                self.network.path_check = Some(path_check::PathCheck::new(now));
+                self.event("首图未收到原片回报，检查前向交付".into());
+            }
         }
     }
 
@@ -4672,6 +4691,18 @@ mod tests {
         assert_eq!(tx.recent[0].packets.len(), 2);
         tx.on_packet_sent(Time(10), 1, &packets[0]);
         (tx, packets)
+    }
+
+    #[test]
+    fn silence_after_start_has_a_bounded_path_check_before_more_video() {
+        let (mut tx, packets) = incomplete_start();
+        tx.set_probe_ids(true);
+        tx.on_packet_sent(Time(20), 2, &packets[1]);
+        let at = Time(5_000_000);
+        tx.expire_unacked(at);
+        assert_eq!(tx.in_flight(), 0);
+        assert!(!tx.frame_gate(at, true, false));
+        assert!(tx.frame_gate(at.plus(IDLE_PROBE_TIMEOUT_US), true, false));
     }
 
     #[test]

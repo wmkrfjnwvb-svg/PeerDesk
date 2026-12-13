@@ -36,6 +36,7 @@ pub(super) struct Network {
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
     delivery: Option<delivery::Window>,
+    pub(super) path_check: Option<super::path_check::PathCheck>,
     // 首图超时且尚无其原片回报。只约束后续帧的包长，不是丢失或零带宽结论。
     pub(super) unconfirmed_after: Option<u32>,
     pub(super) first_update: Option<super::FirstDelivery>,
@@ -52,6 +53,7 @@ impl Network {
             estimator,
             history: SendHistory::new(),
             delivery: None,
+            path_check: None,
             unconfirmed_after: None,
             first_update: None,
             first: None,
@@ -91,6 +93,14 @@ impl Network {
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self.history.resolve(report);
+            if self
+                .path_check
+                .as_ref()
+                .is_some_and(|check| packets.iter().any(|p| check.returned(now, rtt_us, p)))
+            {
+                self.path_check = None;
+                self.unconfirmed_after = None;
+            }
             if let Some(expired) = self.unconfirmed_after {
                 if packets.iter().any(|p| {
                     p.sent.frame.is_some_and(|f| f > expired)
@@ -186,6 +196,7 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        self.path_check = None;
         self.unconfirmed_after = None;
         self.first_update = None;
         self.first = None;
