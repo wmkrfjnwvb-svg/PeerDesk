@@ -2695,6 +2695,12 @@ impl MediaReceiver {
     /// 按空洞和超时判丢（RFC 9002）试过：虚假重传少了很多，但丢一大片时恢复变慢（drop-while-idle 冻结 1666 ms），
     /// 先没用，见 docs/research/L-framework.md 6.9。
     fn nacks(&self, now: Time, limit: usize) -> Vec<(u32, u16)> {
+        #[cfg(feature = "h264-prefix-receive")]
+        if self.rgb_hints && self.reports && self.probe_ids {
+            return self
+                .reassembler
+                .missing_after_progress(now, NACK_AFTER_US, limit);
+        }
         self.reassembler.missing(now, NACK_AFTER_US, limit)
     }
 

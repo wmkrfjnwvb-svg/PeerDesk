@@ -226,6 +226,9 @@ struct Partial {
     first_seen: Time,
     /// 最近一次收到这一帧分片的时间。
     last_seen: Time,
+    /// 只有新增数据符号能更新。重复包仍然只走原有的过期判断。
+    #[cfg(feature = "h264-prefix-receive")]
+    last_original: Time,
     ref_frame: u32,
     parts: Vec<Option<Vec<u8>>>,
     have: usize,
@@ -428,6 +431,16 @@ impl Reassembler {
     /// 接收端据此请求重传。
     #[must_use]
     pub fn missing(&self, now: Time, min_age_us: u64, limit: usize) -> Vec<(u32, u16)> {
+        self.missing_if(now, min_age_us, limit, |_| true)
+    }
+
+    fn missing_if(
+        &self,
+        now: Time,
+        min_age_us: u64,
+        limit: usize,
+        request: impl Fn(&Partial) -> bool,
+    ) -> Vec<(u32, u16)> {
         let whole = self
             .wanted
             .iter()
@@ -436,7 +449,7 @@ impl Reassembler {
         let parts = self
             .pending
             .iter()
-            .filter(|(_, p)| now.since(p.first_seen) >= min_age_us)
+            .filter(|(_, p)| now.since(p.first_seen) >= min_age_us && request(p))
             .flat_map(|(frame_id, p)| {
                 p.parts
                     .iter()
@@ -454,7 +467,12 @@ impl Reassembler {
         age: u64,
         limit: usize,
     ) -> Vec<(u32, u16)> {
-        self.missing(now, age, limit)
+        self.missing_if(now, age, limit, |p| {
+            // 有校验或更晚的原片就沿用原缺口处理。只有纯前缀按最近新原片计时。
+            now.since(p.last_original) >= age
+                || !p.parity.is_empty()
+                || p.parts.iter().take(p.have).any(Option::is_none)
+        })
     }
 
     /// 正在收的帧的进度：`(帧号, PROGRESS | 已到的分片数)`，最新的 `limit` 帧。随重传请求一起发给发送端
@@ -572,6 +590,8 @@ impl Reassembler {
             .or_insert_with(|| Partial {
                 first_seen: now,
                 last_seen: now,
+                #[cfg(feature = "h264-prefix-receive")]
+                last_original: now,
                 ref_frame: header.ref_frame,
                 parts: vec![None; usize::from(data_count)],
                 have: 0,
@@ -615,6 +635,10 @@ impl Reassembler {
                 return Ok(None);
             }
             *slot = Some(packet.data);
+            #[cfg(feature = "h264-prefix-receive")]
+            {
+                partial.last_original = now;
+            }
             partial.have = partial.have.saturating_add(1);
             partial.arrived = partial.arrived.saturating_add(1);
         }

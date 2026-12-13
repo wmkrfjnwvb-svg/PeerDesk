@@ -836,6 +836,18 @@ fn typing_on_a_very_narrow_link() {
 /// 按旧的估计一下子发出去会把瓶颈塞满、长时间冻结。
 #[test]
 fn link_drops_while_idle() {
+    compare(&idle_drop());
+}
+
+#[test]
+fn h264_idle_drop_after_continuous_prefix() {
+    let mut s = idle_drop();
+    s.name.push_str("-h264-prefix");
+    s.temporal = true;
+    compare(&s);
+}
+
+fn idle_drop() -> Scenario {
     let fast = Link {
         rate_bps: Some(20_000_000),
         delay_us: 20_000,
@@ -845,7 +857,7 @@ fn link_drops_while_idle() {
         rate_bps: Some(2_000_000),
         ..fast
     };
-    compare(&Scenario {
+    Scenario {
         network: NetworkPlan::Layout1(vec![(0, fast), (3_500_000, slow)]),
         ..Scenario::new(
             "drop-while-idle",
@@ -857,7 +869,7 @@ fn link_drops_while_idle() {
                 phase(Action::Idle, 30),
             ],
         )
-    });
+    }
 }
 
 /// 停着的时候网络变好了（2 → 20 Mbps）：之后滚动，要很快用上新带宽（画质跟上）。
