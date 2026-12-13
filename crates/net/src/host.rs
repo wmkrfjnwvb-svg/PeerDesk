@@ -1092,11 +1092,11 @@ impl Accepted {
                     // 在途数据超过上限：这一帧不编，变化攒着，等确认之后编最新的画面。
                     // （被在途上限、节奏器拦下时 frame_gate 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
                     let pacer_busy = pacer.busy(media.pacing_bps(pacing), 1_000_000 / u64::from(opts.fps.max(1)));
-                    let wanted = pending_change || media.wants_frame();
                     if encoding {
                         continue;
                     }
-                    if !media.frame_gate(link.now(), wanted, pacer_busy) {
+                    let demand = media.frame_demand(pending_change);
+                    if !media.frame_gate(link.now(), demand.wanted(), pacer_busy) {
                         // 有带输入的变化等着却被网络挡住：记下（没有等着的时候这是空操作）
                         stamper.gated();
                         continue;

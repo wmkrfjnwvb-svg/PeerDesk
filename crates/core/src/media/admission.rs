@@ -3,6 +3,36 @@
 const WINDOW_EXTRA_US: u64 = 50_000;
 const RECENT_EXTRA_US: u64 = 100_000;
 
+/// 两种尺寸请求可以重叠。只有开编才一起消费。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Refresh {
+    pub view: bool,
+    pub restore: bool,
+}
+
+/// 各生产者只陈述自己的需求。开编条件另由 Opportunity 决定。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Demand {
+    /// 采集端积压了新的内容，不等同于已经收到输入序号。
+    pub changed: bool,
+    /// 编码器请求继续交画面。同步编码器内部也可能在等待修复。
+    pub encoder: bool,
+    /// 分离编码线程还有丢失通知未交给下一项任务。
+    pub loss_notice: bool,
+    pub refresh: Refresh,
+}
+
+impl Demand {
+    #[must_use]
+    pub const fn wanted(self) -> bool {
+        self.changed
+            || self.encoder
+            || self.loss_notice
+            || self.refresh.view
+            || self.refresh.restore
+    }
+}
+
 /// 发布帧体字节的在途约束，独立于网络估计器和编码线程。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admission {
