@@ -31,12 +31,40 @@ pub(super) struct Attempt {
     pub sent: Option<Time>,
     #[cfg(feature = "h264-repair-clock")]
     wait_us: u64,
+    #[cfg(feature = "h264-repair-clock")]
+    advance: Advance,
+}
+
+#[cfg(feature = "h264-repair-clock")]
+enum Advance {
+    Off,
+    Queued,
+    Sent(u32),
 }
 
 impl Attempt {
+    pub fn submitted(&mut self, now: Time, _seq: u32) {
+        self.sent = Some(now);
+        #[cfg(feature = "h264-repair-clock")]
+        if matches!(self.advance, Advance::Queued) {
+            self.advance = Advance::Sent(_seq);
+        }
+    }
+
+    /// 只给已提前的副本一次额外反馈机会。明确覆盖或没有报告都不延后。
+    #[cfg(feature = "h264-repair-clock")]
+    fn defer_once(&mut self, covered: Option<u32>) -> bool {
+        let Advance::Sent(seq) = self.advance else {
+            return false;
+        };
+        self.advance = Advance::Off;
+        covered.is_some_and(|last| (1..(1 << 31)).contains(&seq.wrapping_sub(last)))
+    }
+
     #[cfg(feature = "h264-repair-clock")]
     pub fn change_path(&mut self) {
         self.wait_us = u64::MAX;
+        self.advance = Advance::Off;
     }
 }
 
@@ -91,6 +119,7 @@ pub enum Reason {
     OriginalQueued,
     RetryQueued,
     TooEarly,
+    AwaitingReceipt,
     Schedule,
     /// 从当前请求开始（含）没有再检查的请求数。
     Capped(u32),
@@ -114,6 +143,8 @@ pub(super) struct Round {
     #[cfg(feature = "h264-repair-clock")]
     blocker: Option<Fragment>,
     #[cfg(feature = "h264-repair-clock")]
+    covered: Option<u32>,
+    #[cfg(feature = "h264-repair-clock")]
     rtt_us: u64,
     wait_us: u64,
     allowance_bytes: u64,
@@ -133,6 +164,8 @@ impl Round {
             #[cfg(feature = "h264-repair-clock")]
             blocker: None,
             #[cfg(feature = "h264-repair-clock")]
+            covered: None,
+            #[cfg(feature = "h264-repair-clock")]
             rtt_us,
             wait_us: rtt_us.saturating_add(queue_delay_us).max(1),
             allowance_bytes: allowance.max(1),
@@ -141,7 +174,17 @@ impl Round {
     }
 
     #[cfg(feature = "h264-repair-clock")]
-    pub fn with_progress(mut self, requests: &Requests, fec: Fec, kept: &VecDeque<Kept>) -> Self {
+    pub fn with_progress(
+        mut self,
+        requests: &Requests,
+        fec: Fec,
+        kept: &VecDeque<Kept>,
+        report: Option<&super::ArrivalReport>,
+    ) -> Self {
+        self.covered = report.and_then(|r| {
+            let offset = u32::try_from(r.arrivals.len().checked_sub(1)?).ok()?;
+            Some(r.base_seq.wrapping_add(offset))
+        });
         self.blocker = requests.blocker(fec, kept);
         self
     }
@@ -162,7 +205,7 @@ impl Round {
         &self,
         id: Fragment,
         kept: &'a VecDeque<Kept>,
-        retries: &Retries,
+        retries: &mut Retries,
     ) -> (Decision, Option<&'a Outgoing>) {
         let Some(k) = kept.iter().find(|k| k.frame == id.0) else {
             return (self.decide(id, None, Reason::UnknownFrame), None);
@@ -190,6 +233,14 @@ impl Round {
         }
         if self.now.since(at) < decision.wait_us {
             decision.reason = Reason::TooEarly;
+            return (decision, None);
+        }
+        #[cfg(feature = "h264-repair-clock")]
+        if retries
+            .get_mut(&id)
+            .is_some_and(|a| a.defer_once(self.covered))
+        {
+            decision.reason = Reason::AwaitingReceipt;
             return (decision, None);
         }
         (decision, Some(packet))
@@ -230,9 +281,18 @@ impl Round {
                         sent: None,
                         #[cfg(feature = "h264-repair-clock")]
                         wait_us: self.wait_us,
+                        #[cfg(feature = "h264-repair-clock")]
+                        advance: if decision
+                            .sent
+                            .is_some_and(|t| self.now.since(t) < self.wait_us)
+                        {
+                            Advance::Queued
+                        } else {
+                            Advance::Off
+                        },
                     },
                 );
-            } else if decision.reason == Reason::TooEarly {
+            } else if matches!(decision.reason, Reason::TooEarly | Reason::AwaitingReceipt) {
                 stats.resend_skipped = stats.resend_skipped.saturating_add(1);
             } else {
                 stats.resend_unsent = stats.resend_unsent.saturating_add(1);

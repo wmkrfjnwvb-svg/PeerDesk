@@ -89,6 +89,7 @@ impl DebugLog {
             Reason::UnknownFrame => ("unknown_frame", 0),
             Reason::UnknownFragment => ("unknown_fragment", 0),
             Reason::OriginalQueued => ("original_queued", 0),
+            Reason::AwaitingReceipt => ("awaiting_receipt", 0),
             Reason::RetryQueued => ("retry_queued", 0),
             Reason::TooEarly => ("too_early", 0),
             Reason::Schedule => ("schedule", 0),

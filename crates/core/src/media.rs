@@ -808,7 +808,7 @@ impl MediaSender {
         match (out.kind, out.fragment) {
             (PacketKind::Retransmit, Some(key)) => {
                 if let Some(state) = self.resent.get_mut(&key) {
-                    state.sent = Some(now);
+                    state.submitted(now, seq);
                 }
             }
             // 原包（数据分片；校验分片的序号是组号，不记）
@@ -2022,7 +2022,7 @@ impl MediaSender {
         );
         #[cfg(feature = "h264-repair-clock")]
         let round = if self.codec == Codec::H264 && self.reports {
-            round.with_progress(&requests, self.fec, &self.recent)
+            round.with_progress(&requests, self.fec, &self.recent, report.as_ref())
         } else {
             round
         };
@@ -4980,6 +4980,56 @@ mod tests {
                 check(&mut tx, 200_000, BLOCKED).reason,
                 repair::Reason::RetryQueued
             );
+        }
+
+        fn advanced() -> MediaSender {
+            let mut tx = sender();
+            let fb = encode_feedback_v2(
+                &Feedback {
+                    queue_delay_us: 20_000,
+                    ..Feedback::default()
+                },
+                BLOCKED,
+                None,
+            );
+            let retry = tx.on_feedback_datagram(Time(160_000), &fb).unwrap();
+            assert_eq!(retry.len(), 1);
+            tx.on_packet_sent(Time(170_000), 19, &retry[0]);
+            tx
+        }
+
+        fn repeat(
+            tx: &mut MediaSender,
+            now: u64,
+            seq: u32,
+            received: Option<Time>,
+        ) -> Vec<Outgoing> {
+            let report = ArrivalReport {
+                base_seq: seq,
+                arrivals: vec![received],
+            };
+            let fb = encode_feedback_v2(
+                &Feedback {
+                    queue_delay_us: 20_000,
+                    ..Feedback::default()
+                },
+                BLOCKED,
+                Some(&report),
+            );
+            tx.on_feedback_datagram(Time(now), &fb).unwrap()
+        }
+
+        #[test]
+        fn one_pending_report_can_protect_an_advanced_retry_but_not_block_it_again() {
+            let mut tx = advanced();
+            assert!(repeat(&mut tx, 240_000, 18, Some(Time(215_000))).is_empty());
+            assert_eq!(repeat(&mut tx, 260_000, 18, Some(Time(215_000))).len(), 1);
+        }
+
+        #[test]
+        fn a_report_already_covering_the_advanced_retry_cannot_delay_the_next_nack() {
+            let mut tx = advanced();
+            assert_eq!(repeat(&mut tx, 240_000, 19, None).len(), 1);
         }
 
         #[test]
