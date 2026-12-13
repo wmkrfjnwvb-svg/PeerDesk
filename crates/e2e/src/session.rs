@@ -454,6 +454,9 @@ impl<'a> Pair<'a> {
         tx.set_fec(s.fec);
         // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
         tx.set_reports(true);
+        if s.trace && s.codec == CodecKind::H264 {
+            tx.observe_delivery();
+        }
         rx.set_reports(tx.reports());
         // 静止时探测（产品里由握手的 PROBE_TRAIN 决定；新版本之间都打开）
         tx.set_idle_probe(true);
@@ -686,9 +689,13 @@ impl<'a> Pair<'a> {
         let pacer_busy = self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us);
         // 和产品一样：上一帧还在编码时这一帧不编（产品的 `encoding`，不问 frame_gate）
         if !self.encoding.busy() && self.tx.frame_gate(now, wanted, pacer_busy) {
-            let budget = self.frame_path.as_ref().map(|_| frame_path::BudgetTrace {
-                plan: self.tx.frame_budget_at(now),
-                queued_bytes: self.pacer.queued_bytes(),
+            let budget = self.frame_path.as_ref().map(|_| {
+                let plan = self.tx.frame_budget_at(now);
+                frame_path::BudgetTrace {
+                    original: self.tx.original_delivery(now, plan.interval_us),
+                    plan,
+                    queued_bytes: self.pacer.queued_bytes(),
+                }
             });
             let rtt = net
                 .inner
@@ -1786,6 +1793,8 @@ mod tests {
         assert!(frame.starts_with(&format!("1,0,{},true,", first_completion_us(&s))));
         // 开编时还没有反馈；不能把无证据伪装成零字节，也不能拿编码期间的反馈补记。
         let columns: BTreeMap<_, _> = header.split(',').zip(frame.split(',')).collect();
+        assert_eq!(columns.get("original_state"), Some(&"empty"));
+        assert_eq!(columns.get("original_bps"), Some(&"NA"));
         assert_eq!(columns.get("rate_evidence"), Some(&"unconfirmed"));
         assert_eq!(columns["rate_age_us"], "NA");
         assert_eq!(columns["shadow_big_bytes"], "NA");

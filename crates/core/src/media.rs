@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::adaptive::{DelayTracker, DeliveryLog, Feedback, Profile};
 use crate::cc::alr::Alr;
+use crate::cc::delivery;
 use crate::cc::probe::ProbeCluster;
 use crate::cc::report::{ArrivalRecorder, ArrivalReport, PacketKind, SendHistory, SentPacket};
 use crate::error::Error;
@@ -638,6 +639,7 @@ pub struct MediaSender {
     start_probe: Option<StartProbe>,
     /// 发出的包，等到达报告对账（见 [`crate::cc::report`]）。
     history: SendHistory,
+    delivery: Option<delivery::Window>,
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
     alr: Alr,
     net_limited: Option<(Time, NetCause)>,
@@ -714,6 +716,7 @@ impl MediaSender {
             pending_probe: None,
             start_probe: None,
             history: SendHistory::new(),
+            delivery: None,
             alr: Alr::new(cfg.start_bps),
             net_limited: None,
             probe_ids: false,
@@ -1459,6 +1462,32 @@ impl MediaSender {
         }
     }
 
+    /// 仅显式开启的 H.264 跟踪记录原包送达窗口。控制器仍处理原始报告。
+    pub fn observe_delivery(&mut self) {
+        if self.codec == Codec::H264 {
+            self.delivery.get_or_insert_with(delivery::Window::default);
+        }
+    }
+
+    /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
+    pub fn delivery_path_changed(&mut self, now: Time) {
+        if let Some(window) = &mut self.delivery {
+            window.change_path(now);
+        }
+    }
+
+    /// 只读对照，覆盖一轮往返，或足以观察既有最小包数的帧间隔。
+    #[must_use]
+    pub fn original_delivery(&self, now: Time, interval_us: u64) -> Option<delivery::Evidence> {
+        let window = self.delivery.as_ref()?;
+        let minimum = interval_us.saturating_mul(u64::from(crate::framecc::MIN_ARRIVED_TO_RAISE));
+        Some(window.snapshot(
+            now,
+            self.rtt_us.max(minimum),
+            self.cfg.policy.rate_stale_after_us,
+        ))
+    }
+
     /// 此刻开编这帧会用的分配。只取本机实测，既不启动任务也不推进计时。
     #[must_use]
     pub fn frame_budget_at(&self, now: Time) -> budget::FrameBudget {
@@ -1693,6 +1722,9 @@ impl MediaSender {
         };
         if let Some(report) = report {
             let results = self.history.resolve(&report);
+            if let Some(window) = &mut self.delivery {
+                window.reported(now, &results);
+            }
             self.rate.on_report(now, &results, self.rtt_us);
             self.drain_notes(now);
             self.take_probe_results(now);

@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
+use peerdesk_core::cc::delivery::{Evidence, State};
 use peerdesk_core::cc::report::PacketKind;
 use peerdesk_core::media::budget::FrameBudget;
 use peerdesk_core::media::{FrameJob, Outgoing, FLAG_PARITY};
@@ -12,13 +13,15 @@ const BUDGET_COLUMNS: &str = concat!(
     "link_bps,fps_cap,interval_us,frame_raw_bytes,loss_permille,base_fec_permille,extra_fec_permille,",
     "after_fec_bytes,safety_permille,after_profile_bytes,queue_delay_us,",
     "encoder_interval_us,encoder_raw_bytes,encoder_budget_bytes,",
-    "rate_evidence,rate_age_us,rate_stale_after_us,queued_bytes,big_frame_us,shadow_big_bytes"
+    "rate_evidence,rate_age_us,rate_stale_after_us,queued_bytes,big_frame_us,shadow_big_bytes,",
+    "original_state,original_packets,original_frames,original_send_us,original_recv_us,original_age_us,original_bps"
 );
 
 /// 只在 H.264 追踪中采集，随开编任务一起保存；无输出任务整体丢弃。
 #[derive(Debug, Clone)]
 pub(crate) struct BudgetTrace {
     pub plan: FrameBudget,
+    pub original: Option<Evidence>,
     pub queued_bytes: usize,
 }
 
@@ -53,6 +56,27 @@ impl BudgetTrace {
             self.queued_bytes,
             plan.big_frame_us,
             number(plan.shadow_big_bytes(self.queued_bytes))
+        )?;
+        let Some(sample) = self.original else {
+            return write!(out, ",NA,NA,NA,NA,NA,NA,NA");
+        };
+        let (state, bps) = match sample.state {
+            State::Empty => ("empty", None),
+            State::Stale => ("stale", None),
+            State::Sparse => ("sparse", None),
+            State::Batched => ("batched", None),
+            State::Measured { bps } => ("measured", Some(bps)),
+        };
+        let span = |us| number((sample.packets > 0).then_some(us));
+        write!(
+            out,
+            ",{state},{},{},{},{},{},{}",
+            sample.packets,
+            sample.frames,
+            span(sample.send_us),
+            span(sample.receive_us),
+            number(sample.age_us),
+            number(bps)
         )
     }
 }
