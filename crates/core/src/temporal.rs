@@ -113,16 +113,74 @@ impl Hint {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Quality {
+    qp: u8,
+    reference_qp: u8,
+}
+
+impl Quality {
+    fn new(qp: u8) -> Self {
+        Self {
+            qp,
+            reference_qp: qp,
+        }
+    }
+
+    /// 返回要混合的量化差。无证明或量化已经追上时，改用本次原始解码。
+    fn advance(&mut self, unchanged: bool, key: bool, qp: u8) -> Option<u8> {
+        let recovering = key || self.reference_qp > self.qp;
+        if unchanged && recovering && qp > self.qp {
+            // P 帧可能没有重编这个区域，不能因整帧 QP 下降就撤销原有保护。
+            self.reference_qp = self.reference_qp.max(qp);
+            return Some(self.reference_qp - self.qp);
+        }
+        *self = Self::new(qp);
+        None
+    }
+}
+
 #[derive(Debug)]
 struct Anchor {
     id: u32,
-    changed: u16,
-    reference_qp: u8,
-    qp: u8,
+    quality: [Quality; 16],
     rgb: Arc<Screen>,
 }
 
-/// 解码器外的实显滤波。保留同源中量化最轻的一幅原始解码，不对合成图递归滤波。
+impl Anchor {
+    fn damage(&self, id: u32, key: bool, proof: Proof, rgb: &Screen) -> Option<u16> {
+        if (self.rgb.width(), self.rgb.height()) != (rgb.width(), rgb.height()) {
+            return None;
+        }
+        let distance = id.checked_sub(self.id)?;
+        match proof {
+            Proof::Whole(span) if distance > 0 && distance <= u32::from(span) => Some(0),
+            Proof::Adjacent(rect) if !key && distance == 1 => Some(rect.mask()),
+            Proof::Whole(_) | Proof::Adjacent(_) => None,
+        }
+    }
+
+    fn advance(&mut self, id: u32, key: bool, hint: Hint, rgb: &Screen) -> Option<Arc<Screen>> {
+        let changed = self.damage(id, key, hint.proof, rgb)?;
+        self.id = id;
+        let mut deltas = [None; 16];
+        for (index, (quality, delta)) in self.quality.iter_mut().zip(&mut deltas).enumerate() {
+            *delta = quality.advance(changed & (1 << index) == 0, key, hint.qp);
+        }
+        if deltas.iter().all(Option::is_none) {
+            self.rgb = Arc::new(rgb.clone());
+            return Some(Arc::clone(&self.rgb));
+        }
+        if let Some(first) = deltas.first().copied().flatten() {
+            if deltas.iter().all(|d| *d == Some(first)) {
+                return Some(Arc::new(blend(&self.rgb, rgb, first)));
+            }
+        }
+        Some(Arc::new(region::compose(&mut self.rgb, rgb, deltas)))
+    }
+}
+
+/// 解码器外的实显滤波。每块的参考只来自未经过融合的原始解码。
 #[derive(Default, Debug)]
 pub struct Filter {
     anchor: Option<Anchor>,
@@ -135,33 +193,14 @@ impl Filter {
             return Arc::new(rgb.clone());
         };
         if let Some(old) = &mut self.anchor {
-            let distance = id.checked_sub(old.id);
-            let covered = match hint.proof {
-                Proof::Whole(span) => distance.is_some_and(|d| d > 0 && d <= u32::from(span)),
-                Proof::Adjacent(_) => !key && distance == Some(1),
-            };
-            let same_size = old.rgb.width() == rgb.width() && old.rgb.height() == rgb.height();
-            // 只有独立帧重建参考图。普通增量更新不能单凭 QP 抬高就回用旧图。
-            let recovering = key || old.reference_qp > old.qp;
-            if recovering && covered && same_size && old.qp < hint.qp {
-                // P 帧只重编部分区域。接收端没有块级 QP 图，尚未追上锚帧前，
-                // 只有量化更粗的新证据可以降低新图权重，避免未更新的块反复变糊。
-                old.reference_qp = old.reference_qp.max(hint.qp);
-                if let Proof::Adjacent(rect) = hint.proof {
-                    old.changed |= rect.mask();
-                }
-                old.id = id;
-                let mut shown = blend(&old.rgb, rgb, old.reference_qp - old.qp);
-                region::copy_changed(old.changed, rgb, &mut shown);
-                return Arc::new(shown);
+            if let Some(shown) = old.advance(id, key, hint, rgb) {
+                return shown;
             }
         }
         let shown = Arc::new(rgb.clone());
         self.anchor = Some(Anchor {
             id,
-            changed: 0,
-            qp: hint.qp,
-            reference_qp: hint.qp,
+            quality: [Quality::new(hint.qp); 16],
             rgb: Arc::clone(&shown),
         });
         shown

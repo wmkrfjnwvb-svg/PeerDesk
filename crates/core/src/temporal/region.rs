@@ -1,6 +1,7 @@
 //! 对相邻两次采集做精确比较。4×4 网格每轴有十个非空连续区间，
 //! 两轴的笛卡尔积可用七位表示。扩大变化区只会放弃细节，不会回用变化的像素。
 use crate::screen::Screen;
+use std::sync::Arc;
 
 // 先按长度，再按起点。取能覆盖所有变化块的最短区间。
 const INTERVALS: [u8; 10] = [1, 2, 4, 8, 3, 6, 12, 7, 14, 15];
@@ -70,21 +71,35 @@ impl Damage {
     }
 }
 
-/// 发生过变化的区域永远只从当前解码取像素。连续变化的掩码取并集。
-pub(super) fn copy_changed(mask: u16, decoded: &Screen, output: &mut Screen) {
+/// 仅更新没有沿用旧证明的块。写回的是未融合的像素，和本次呈现分开保存。
+pub(super) fn compose(
+    anchor: &mut Arc<Screen>,
+    decoded: &Screen,
+    deltas: [Option<u8>; 16],
+) -> Screen {
     let (w, h) = (decoded.width(), decoded.height());
-    for y in 0..4 {
-        for x in 0..4 {
-            if mask & (1 << (4 * y + x)) == 0 {
-                continue;
+    let mut output = decoded.clone();
+    for (block, delta) in (0u16..).zip(deltas) {
+        let (x, y) = (block % 4, block / 4);
+        let start = edge(w, x);
+        let len = edge(w, x + 1) - start;
+        let lines = edge(h, y)..edge(h, y + 1);
+        if let Some(diff) = delta {
+            let weight = super::weight_for(diff);
+            for line in lines {
+                let new = output.row_mut(start, line, len);
+                for (target, old) in new.iter_mut().zip(anchor.row(start, line, len)) {
+                    *target = super::mix_rgb(*old, *target, weight);
+                }
             }
-            let start = edge(w, x);
-            let len = edge(w, x + 1) - start;
-            for line in edge(h, y)..edge(h, y + 1) {
-                output
+        } else {
+            let stored = Arc::make_mut(anchor);
+            for line in lines {
+                stored
                     .row_mut(start, line, len)
                     .copy_from_slice(decoded.row(start, line, len));
             }
         }
     }
+    output
 }
