@@ -147,3 +147,164 @@ fn new_bottleneck_in_the_idle_ack_revokes_the_old_bound_before_upgrading() {
     assert!(sender.rate_bps() > 599_040);
     assert_eq!(sender.scale.permille(), START_PERMILLE);
 }
+
+// 第 4 帧证明了下界。第 5 帧很小，收包不足一次调速测量。
+// 同一份反馈越过静止时限，能否借用之前的下界取决于有无更新的原片缺口。
+fn after_small_frame(missing: bool) -> MediaSender {
+    let mut sender = successor(1_200);
+    let at = Time(433_329);
+    let job = sender.start_frame(at, 51_000);
+    let packets = sender
+        .finish_frame(
+            at,
+            &job,
+            Some(closed_service_payload(
+                if missing { 2_913 } else { 1_713 },
+                false,
+                40,
+            )),
+            true,
+        )
+        .unwrap();
+    for (i, packet) in (0u32..).zip(packets.iter().filter(|p| p.flags & FLAG_PARITY == 0)) {
+        sender.on_packet_sent(at, 31 + i, packet);
+    }
+    let report = ArrivalReport {
+        base_seq: 31,
+        arrivals: if missing {
+            vec![Some(Time(470_000)), None, Some(Time(470_750))]
+        } else {
+            vec![Some(Time(470_000)), Some(Time(470_750))]
+        },
+    };
+    let ack = Feedback {
+        floor: 5,
+        delivered: 31,
+        loss_permille: 250,
+        ..Feedback::default()
+    };
+    let body = encode_feedback_v2(&ack, &[], Some(&report));
+    sender
+        .on_feedback_datagram(Time(IDLE_AFTER_US), &body)
+        .unwrap();
+    let measured = sender.take_measures();
+    assert_eq!(measured.len(), 1);
+    assert_eq!(measured[0].arrived, 2);
+    assert_eq!(
+        measured[0].verdict,
+        crate::record::MeasureVerdict::Unused(crate::record::UnusedWhy::TooSmall)
+    );
+    sender
+}
+
+#[test]
+fn missing_original_revokes_before_idle_even_without_a_rate_sample() {
+    let mut sender = after_small_frame(true);
+    assert_eq!(sender.scale.permille(), START_PERMILLE);
+    let body = encode_feedback_v2(
+        &Feedback {
+            floor: 5,
+            delivered: 31,
+            ..Feedback::default()
+        },
+        &[],
+        None,
+    );
+    sender.on_feedback_datagram(Time(510_000), &body).unwrap();
+    assert_eq!(sender.scale.permille(), START_PERMILLE);
+}
+
+#[test]
+fn aggregate_loss_without_a_missing_original_does_not_cancel_the_bound() {
+    let sender = after_small_frame(false);
+    assert_eq!(sender.scale.permille(), FULL_PERMILLE);
+}
+
+// 按交网顺序构造两帧。完整的九片给出独立下界，另一帧只有一片且未到。
+// 调换报告顺序或合并回执，都不能把反馈到达顺序当成交网顺序。
+fn two_frames(first_complete: bool, joined: bool) -> MediaSender {
+    let mut sender = closed_service_worst_through_partial_report();
+    let mut reports = Vec::new();
+    let mut seq = 22;
+    for frame in 4..=5 {
+        let complete = (frame == 4) == first_complete;
+        let count = if complete { 9 } else { 1 };
+        let mut report = ArrivalReport {
+            base_seq: seq,
+            arrivals: Vec::new(),
+        };
+        for i in 0..count {
+            let us = 333_330 + u64::from(frame - 4) * 50_000 + u64::from(i) * 1_200;
+            let packet = SentPacket {
+                seq,
+                send_time: Time(us),
+                kind: PacketKind::Media,
+                frame: Some(frame),
+                size: 1_200,
+            };
+            sender
+                .network
+                .sent(packet, std::num::NonZeroU32::new(count));
+            report.arrivals.push(complete.then_some(Time(us + 30_000)));
+            seq += 1;
+        }
+        reports.push(report);
+    }
+    let mut next = reports.pop().unwrap();
+    let mut first = reports.pop().unwrap();
+    if joined {
+        first.arrivals.append(&mut next.arrivals);
+    } else {
+        receipt(&mut sender, 450_000, Some(&next));
+    }
+    receipt(&mut sender, 460_000, Some(&first));
+    assert_eq!(
+        sender.network.frame_observation().unwrap().kind,
+        crate::estimator::FrameEvidence::LowerBound
+    );
+    receipt(&mut sender, IDLE_AFTER_US, None);
+    sender
+}
+
+#[test]
+fn older_bound_cannot_reopen_after_a_newer_gap_in_same_or_earlier_report() {
+    for joined in [false, true] {
+        let sender = two_frames(true, joined);
+        assert_eq!(sender.scale.permille(), START_PERMILLE);
+    }
+}
+
+#[test]
+fn older_gap_cannot_revoke_a_newer_independent_bound() {
+    for joined in [false, true] {
+        let sender = two_frames(false, joined);
+        assert_eq!(sender.scale.permille(), FULL_PERMILLE);
+    }
+}
+
+#[test]
+fn missing_parity_retransmit_and_probe_are_not_missing_originals() {
+    let mut sender = successor(1_200);
+    for (seq, kind) in (31..).zip([
+        PacketKind::Media,
+        PacketKind::Retransmit,
+        PacketKind::Probe(101),
+    ]) {
+        sender.network.sent(
+            SentPacket {
+                seq,
+                send_time: Time(433_329),
+                kind,
+                frame: None,
+                size: 1_200,
+            },
+            None,
+        );
+    }
+    let report = ArrivalReport {
+        base_seq: 31,
+        arrivals: vec![None; 3],
+    };
+    receipt(&mut sender, IDLE_AFTER_US, Some(&report));
+    assert_eq!(sender.scale.permille(), FULL_PERMILLE);
+}
