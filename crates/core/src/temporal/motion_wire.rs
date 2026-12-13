@@ -216,19 +216,24 @@ impl Hint {
         Some(())
     }
 
-    pub(crate) fn unpack_frame(frame: &mut [u8], reference: Option<(u16, u16)>) -> Option<Self> {
-        let &[codec, key, ..] = &*frame else {
+    // 只有完整且合法的增量前缀才依赖前一帧的尺寸。普通帧和异常帧仍走严格帧头校验。
+    fn motion_tag(frame: &[u8]) -> Option<(u8, u8)> {
+        let &[codec, key, ..] = frame else {
             return None;
         };
-        let code = codec & 0x7f;
-        if codec & 0x80 == 0 || key & 0x80 == 0 || code < FIRST {
-            return Self::unpack(frame);
-        }
-        let tag = code - FIRST;
+        let tag = codec.checked_sub(0x80 | FIRST)?;
         let qp = (key & 0x7f) >> 1;
-        if tag >= 16 || key & 1 != 0 || qp > 51 || frame.len() <= PREFIX {
-            return None;
-        }
+        (tag < 16 && key & 0x81 == 0x80 && qp <= 51 && frame.len() > PREFIX).then_some((tag, qp))
+    }
+
+    pub(crate) fn needs_reference_size(frame: &[u8]) -> bool {
+        Self::motion_tag(frame).is_some()
+    }
+
+    pub(crate) fn unpack_frame(frame: &mut [u8], reference: Option<(u16, u16)>) -> Option<Self> {
+        let Some((tag, qp)) = Self::motion_tag(frame) else {
+            return Self::unpack(frame);
+        };
         let (w, h) = reference?;
         let mut bytes = [0u8; 16];
         bytes.get_mut(7..)?.copy_from_slice(frame.get(2..PREFIX)?);

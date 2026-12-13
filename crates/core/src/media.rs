@@ -2540,11 +2540,16 @@ impl MediaReceiver {
             .video_bytes
             .saturating_add(u64::try_from(frame.data.len()).unwrap_or(u64::MAX));
         let hint = if self.rgb_hints {
+            let adjacent = frame.ref_frame.checked_add(1) == Some(frame.frame_id);
+            // 缺参考时没有尺寸可以还原。先按相邻增量依赖判跳过，
+            // 不能拿尚未展开的紧凑前缀当普通 H.264 帧头解析。
+            if adjacent && last != Some(frame.ref_frame) && Hint::needs_reference_size(&frame.data)
+            {
+                self.skip_missing_reference(frame.frame_id);
+                return None;
+            }
             let size = self.rgb_reference.and_then(|(id, size)| {
-                (last == Some(id)
-                    && frame.ref_frame == id
-                    && id.checked_add(1) == Some(frame.frame_id))
-                .then_some(size)
+                (adjacent && last == Some(id) && frame.ref_frame == id).then_some(size)
             });
             Hint::unpack_frame(&mut frame.data, size)
         } else {
@@ -2560,10 +2565,7 @@ impl MediaReceiver {
             || fh.codec == Codec::Tile
             || last == Some(frame.ref_frame) && frame.ref_frame != frame.frame_id;
         if !decodable {
-            // 没交给解码器：不算送达，发送端据此补关键帧。
-            self.decoded = None;
-            self.stats.skipped = self.stats.skipped.saturating_add(1);
-            self.log.advance(frame.frame_id);
+            self.skip_missing_reference(frame.frame_id);
             return None;
         }
         if self.rgb_hints {
@@ -2579,6 +2581,13 @@ impl MediaReceiver {
             data: data.to_vec(),
             first_seen: frame.first_seen,
         })
+    }
+
+    // 没交给解码器，不算送达，发送端据此补关键帧。
+    fn skip_missing_reference(&mut self, id: u32) {
+        self.decoded = None;
+        self.stats.skipped = self.stats.skipped.saturating_add(1);
+        self.log.advance(id);
     }
 
     /// 让超时的帧作废。返回反馈里的 `floor`（据此判断有没有新情况要报告）和作废的帧号。
