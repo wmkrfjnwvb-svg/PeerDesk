@@ -23,7 +23,7 @@ class FrameDebug(unittest.TestCase):
         self.put("opportunities", "at_us,decision,pending_change,key_pending,queued_bytes\n"
                  "0,start,true,false,0\n16,reference,true,true,0\n")
         self.put("feedback", "seq,generated_us,processed_us,floor,delivered,progress,nacks,"
-                 "scheduled,reason\n0,4,6,6,1,7:1,7:0,7:0,missing\n1,9,NA,7,1,,,,settled\n"
+                 "scheduled,reason\n0,4,6,6,1,7:1,7:0,7:0,settled\n1,9,NA,7,1,,,,settled\n"
                  "2,14,18,7,1,,,,idle\n3,15,17,7,1,,,,received\n")
 
     def put(self, table, text):
@@ -53,7 +53,9 @@ class FrameDebug(unittest.TestCase):
         self.assertEqual(diagram.returncode, 0, diagram.stderr)
         self.assertTrue(diagram.stdout.startswith("sequenceDiagram\n"))
         self.assertIn("8 us shown", diagram.stdout)
+        self.assertIn("9 us report seq=1 reason=settled bit=1", diagram.stdout)
         self.assertIn("12 us timeout", diagram.stdout)
+        self.assertIn("RX-->>TX: F7 17 us confirmed", diagram.stdout)
         self.assertIn("17 us confirmed", diagram.stdout)
         self.assertNotIn("18 us confirmed", diagram.stdout)
         other = self.debug("--mermaid", frame=8)
