@@ -73,3 +73,41 @@ fn only_an_actual_request_counts_and_repeats_do_not_move_the_deadline() {
     }
     assert_eq!(rx.settle(Time(350_000)).1, [1]);
 }
+
+#[test]
+fn grace_report_keeps_progress_after_the_last_normal_request() {
+    let mut rx = partial(2, 1);
+    request(&mut rx, 100_000);
+    request(&mut rx, FRAME_DEADLINE_US - 1);
+    let (_, expired) = rx.settle(Time(FRAME_DEADLINE_US));
+    let (_, wire, _) = decode_feedback_v2(&rx.feedback_datagram(Time(FRAME_DEADLINE_US))).unwrap();
+    if cfg!(feature = "h264-grace-report") {
+        assert!(expired.is_empty());
+        assert_eq!(wire, [(1, PROGRESS | 1)]);
+        let retry = fragment(1, 0, &[0; 2], 1).unwrap();
+        let restored = rx
+            .reassembler
+            .push(Time(260_000), retry[1].clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.frame_id, 1);
+        assert_eq!(rx.reassembler.take_ready().unwrap().frame_id, 2);
+    } else if cfg!(feature = "h264-held-chain") {
+        assert_eq!(wire, [(1, PROGRESS | 1), (1, 1)]);
+    } else {
+        assert_eq!(expired, [1]);
+    }
+}
+
+#[test]
+fn grace_report_preserves_the_requests_for_other_live_frames() {
+    let mut rx = partial(2, 3);
+    request(&mut rx, 100_000);
+    receive(&mut rx, 3, 2, 1, 200_000);
+    rx.settle(Time(FRAME_DEADLINE_US));
+    let (_, wire, _) = decode_feedback_v2(&rx.feedback_datagram(Time(FRAME_DEADLINE_US))).unwrap();
+    assert!(wire.ends_with(&[(2, 1), (2, 2)]));
+    if cfg!(feature = "h264-grace-report") {
+        assert_eq!(wire, [(2, PROGRESS | 1), (1, PROGRESS | 1), (2, 1), (2, 2)]);
+    }
+}

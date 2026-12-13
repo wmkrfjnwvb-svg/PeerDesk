@@ -9,6 +9,8 @@ rust-version.workspace = true
 [features]
 # 试验只为已有整帧在等的 H.264 参考保留一次修复期限。
 h264-held-chain = []
+# 保留期只等已请求的缺口，继续报告帧进度。
+h264-grace-report = ["h264-held-chain"]
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
