@@ -722,6 +722,17 @@ impl<'a> Pair<'a> {
                 path.settled(now, id, "timeout");
             }
         }
+        self.try_capture(net, changed, video)
+    }
+
+    /// 只取现有桌面。重提任务时不推动阶段、不制造输入，仍检查同一套准入约束。
+    fn try_capture<N: Wire>(
+        &mut self,
+        net: &mut Shared<N>,
+        changed: bool,
+        video: Option<u32>,
+    ) -> Result<(), Error> {
+        let now = self.now;
         let frame_us = 1_000_000 / u64::from(self.s.fps.max(1));
         use peerdesk_core::media::admission::{Block, Decision};
         let demand = self.tx.frame_demand(self.pending);
@@ -988,11 +999,21 @@ impl<'a> Pair<'a> {
     }
 
     /// 醒来：网络控制器的定时任务、发出、该发反馈就发。
-    fn wake(&mut self, net: &mut impl Network<Packet>) -> Result<(), Error> {
+    fn wake<N: Wire>(&mut self, net: &mut Shared<N>) -> Result<(), Error> {
         if !self.active() {
             return Ok(());
         }
+        let replacing = self.replacement == FirstReplacement::Changed;
         self.release_encoded()?;
+        // 仅当两次采集之间实际撤销了未发布首图，尝试立刻处理已知的新内容。
+        // 帧边界仍走原有流程，运动源的采集相位也不变。
+        if replacing
+            && self.replacement == FirstReplacement::Done
+            && self.pending
+            && self.motion.is_none()
+        {
+            self.try_capture(net, false, None)?;
+        }
         self.release_decoded()?;
         let now = self.now;
         let controlling = self.profile.start();
@@ -1787,6 +1808,54 @@ mod tests {
             },
         )]);
         s
+    }
+
+    #[test]
+    fn replacement_starts_on_completion_without_inventing_a_source_change() {
+        let mut s = completion_scenario(
+            "replace-between-ticks",
+            vec![
+                Phase {
+                    action: Action::Idle,
+                    frames: 1,
+                },
+                Phase {
+                    action: Action::Switching,
+                    frames: 1,
+                },
+                Phase {
+                    action: Action::Idle,
+                    frames: 25,
+                },
+            ],
+            150_000,
+        );
+        s.native_start = true;
+        s.trace = true;
+        let mut clock = encode_time::Sampler::new(s.encode_time, s.seed, 0).unwrap();
+        let ready = clock.next_us();
+        let encoded = ready + clock.next_us();
+        assert!(ready > 1_000_000 / u64::from(s.fps));
+        let result = run(&s).unwrap();
+        let mut wire = Vec::new();
+        result.frame_path.unwrap().write(&mut wire).unwrap();
+        let csv = String::from_utf8(wire).unwrap();
+        let first = csv.lines().nth(1).unwrap();
+        assert!(
+            first.starts_with(&format!("1,{ready},{encoded},true,")),
+            "{first}"
+        );
+        let trace = result.quality.unwrap();
+        assert_eq!(
+            trace
+                .iter()
+                .filter(|e| matches!(e, quality::Event::Source { .. }))
+                .count(),
+            2
+        );
+        assert!(trace.iter().any(|e| matches!(e, quality::Event::Shown {
+            frame_id: 1, captured_source: 2, captured_us, ..
+        } if *captured_us == ready)));
     }
 
     fn first_completion_us(s: &Scenario) -> u64 {
