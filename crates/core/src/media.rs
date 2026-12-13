@@ -433,6 +433,8 @@ pub struct FrameJob {
     pub frame_id: u32,
     /// 字节预算。
     pub budget: usize,
+    /// 本次任务额外的大帧上限（字节）。
+    pub burst_limit: Option<usize>,
     /// 上次之后判定丢失的帧。
     pub lost: Vec<u32>,
     /// 上次之后最新的确认 `(floor, mask)`。
@@ -489,6 +491,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_scale(job.scale_permille);
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
+    encoder.set_burst_limit(job.burst_limit);
     encoder.set_pace(Pace {
         at: job.started,
         rate_bps: job.rate_bps,
@@ -1469,6 +1472,7 @@ impl MediaSender {
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
+            burst_limit: plan.burst_limit,
             lost,
             feedback,
             scale_permille,
@@ -4692,6 +4696,59 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
+    }
+
+    #[test]
+    fn input_during_repair_waits_for_ack_and_uses_one_normal_share() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        let mut encoder = FakeEncoder::default();
+        let mut source = crate::temporal::Source::default();
+        let pixels = Arc::new(Screen::new(16, 16, 1));
+        let mut send = |tx: &mut MediaSender, now: Time, changed: bool| {
+            let job = tx.start_frame(now, 180_000);
+            let (mut encoded, refine) =
+                encode_job(&mut encoder, &job, &Frame::Rgb(pixels.clone()), changed).unwrap();
+            encoded.as_mut().unwrap().qp = Some(30);
+            let hint = source.for_frame(job.frame_id, &pixels, encoded.as_ref());
+            tx.finish_with_hint(now, &job, encoded, refine, hint)
+                .unwrap()
+        };
+        let first = send(&mut tx, Time::ZERO, true);
+        for packet in &first {
+            tx.on_packet_sent(Time(1), 1, packet);
+        }
+        tx.screen_changed(Time(80_000));
+        assert!(!tx.frame_gate(Time(90_000), true, false), "首图不投机");
+        // 真实判丢导致的同源 IDR。未发完、无变化或有积压时都不得抢先。
+        tx.expire_unacked(Time(5_000_000));
+        let repair = send(&mut tx, Time(5_000_000), false);
+        assert_eq!(tx.stats().keyframes, 2);
+        assert!(!tx.frame_gate(Time(5_100_000), true, false));
+        tx.screen_changed(Time(5_110_000));
+        assert!(!tx.frame_gate(Time(5_110_000), true, false));
+        for packet in &repair {
+            tx.on_packet_sent(Time(5_120_000), 2, packet);
+        }
+        assert!(!tx.frame_gate(Time(5_150_000), true, true));
+        assert!(!tx.frame_gate(Time(5_150_000), true, false));
+        tx.acknowledge(
+            Time(5_210_000),
+            &Feedback {
+                floor: 2,
+                delivered: 1,
+                ..Feedback::default()
+            },
+        );
+        assert!(tx.frame_gate(Time(5_220_000), true, false));
+        let plan = tx.frame_budget_at(Time(5_220_000));
+        assert!(plan.interval_us > plan.encoder_interval_us);
+        assert_eq!(
+            plan.frame.bytes, plan.encoder.bytes,
+            "等待确认期间不能积累下一次输入的突发额度"
+        );
+        let job = tx.start_frame(Time(5_220_000), 180_000);
+        assert_eq!(job.budget, plan.frame.bytes);
+        assert!(tx.frame_budget_at(Time(5_240_000)).burst_limit.is_none());
     }
 
     /// 关键帧发出后一直没有反馈（丢了一片，接收端发现不了）：会话循环判它丢失，

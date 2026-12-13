@@ -200,6 +200,10 @@ pub trait VideoEncoder: Send {
     /// 照 TCP 拥塞窗口验证（RFC 2861、Linux `tcp_slow_start_after_idle`）：闲置后不信闲置前的窗口。
     fn set_rate_stale(&mut self, _stale: bool) {}
 
+    /// 本次开编允许借用的大帧字节上限。None 仍按原时限估算。
+    /// 只约束估算目标，实际大小由编码器和图像内容决定。
+    fn set_burst_limit(&mut self, _bytes: Option<usize>) {}
+
     /// 发送端交来下一帧之前给的节奏信息（见 [`Pace`]）。不用的编码器忽略。
     fn set_pace(&mut self, _pace: Pace) {}
 

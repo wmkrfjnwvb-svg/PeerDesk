@@ -286,6 +286,7 @@ mod tests {
         FrameJob {
             frame_id: 7,
             budget: 40_000,
+            burst_limit: None,
             lost: Vec::new(),
             feedback: None,
             scale_permille: 750,
