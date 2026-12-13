@@ -4759,6 +4759,15 @@ mod tests {
         assert!(!tx.frame_gate(Time(5_150_000), true, true));
         assert!(tx.frame_gate(Time(5_150_000), true, false));
         assert!(tx.key_pending(), "允许开编不能伪造确认");
+        let plan = tx.frame_budget_at(Time(5_150_000));
+        assert_eq!(
+            plan.frame.bytes, plan.encoder.bytes,
+            "提前的输入不能占用静止期累积的额度"
+        );
+        assert!(
+            plan.interval_us > plan.encoder_interval_us,
+            "保留真实平滑间隔"
+        );
         send(&mut tx, Time(5_150_000), true);
         tx.screen_changed(Time(5_250_000));
         assert!(!tx.frame_gate(Time(5_250_000), true, false), "最多一帧");
