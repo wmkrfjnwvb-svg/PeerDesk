@@ -308,7 +308,7 @@ enum FollowingCapture {
     AwaitingReceipt(u32),
     IdleRepair,
     NewInput,
-    Borrowed,
+    Borrowed { remaining: usize },
 }
 
 /// 留着重传的一帧数据分片。
@@ -1225,11 +1225,20 @@ impl MediaSender {
 
     // 恢复帧的确认只结清恢复本身。第一次提前输入尚未结算时，
     // 后续输入仍允许正常开编，但不能恢复跨帧借用。
-    fn awaiting_borrowed_input(&self) -> bool {
-        self.recent.iter().any(|kept| {
-            kept.following == FollowingCapture::Borrowed
-                && kept.frame > self.last_key
-                && self.flight.contains(kept.frame)
+    fn borrowed_remainder(&self) -> Option<usize> {
+        self.recent.iter().rev().find_map(|kept| {
+            let FollowingCapture::Borrowed { remaining } = kept.following else {
+                return None;
+            };
+            if kept.frame <= self.last_key {
+                return None;
+            }
+            let input = self.flight.frames().find(|f| f.id == kept.frame)?;
+            // 只在紧邻的任务上抵扣一次。等待出队或请求过补发都按已用完结算。
+            let released = kept.frame == self.last_frame
+                && kept.sent.iter().all(Option::is_some)
+                && input.requested.is_none();
+            Some(if released { remaining } else { 0 })
         })
     }
 
@@ -1298,7 +1307,7 @@ impl MediaSender {
                 FollowingCapture::AwaitingReceipt(_) => FollowingCapture::WaitForAck,
                 other @ (FollowingCapture::WaitForAck
                 | FollowingCapture::NewInput
-                | FollowingCapture::Borrowed) => other,
+                | FollowingCapture::Borrowed { .. }) => other,
             };
         }
     }
@@ -1581,8 +1590,10 @@ impl MediaSender {
         );
         // 上一独立帧尚未确认。提前编第一次输入只取一帧的份额，
         // 继续按实际开编间隔统计，不能再次使用等待期间累积的预算。
-        if (self.key_pending() && self.can_follow_repair(now)) || self.awaiting_borrowed_input() {
-            plan.borrow_one_frame();
+        if self.key_pending() && self.can_follow_repair(now) {
+            plan.limit_input(0);
+        } else if let Some(remaining) = self.borrowed_remainder() {
+            plan.limit_input(remaining);
         }
         plan
     }
@@ -1755,6 +1766,7 @@ impl MediaSender {
             && encoded.key
             && job.lost.as_slice() == [self.last_frame]
             && hint.is_some_and(Hint::same_as_previous);
+        let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
         self.recent.push_back(Kept {
             frame: frame_id,
             following: if idle_repair {
@@ -1763,7 +1775,10 @@ impl MediaSender {
             {
                 // 这项任务已在开编时取得额度。编码期间的确认可以结清旧参考，
                 // 不能结清还没发布的新帧。后续受限任务也不会再次借用。
-                FollowingCapture::Borrowed
+                let spent = wire_total.saturating_add(out.len().saturating_mul(HEADER_LEN));
+                FollowingCapture::Borrowed {
+                    remaining: job.budget.saturating_sub(spent),
+                }
             } else {
                 FollowingCapture::WaitForAck
             },
@@ -1777,7 +1792,6 @@ impl MediaSender {
             self.last_key = frame_id;
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
-        let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
         self.flight
             .publish(frame_id, now, u64::try_from(wire_total).unwrap_or(u64::MAX));
         self.stats.frames = self.stats.frames.saturating_add(1);
@@ -1785,11 +1799,10 @@ impl MediaSender {
             .stats
             .video_bytes
             .saturating_add(u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX));
-        let wire: usize = out.iter().map(|o| o.body.len()).sum();
         self.stats.wire_bytes = self
             .stats
             .wire_bytes
-            .saturating_add(u64::try_from(wire).unwrap_or(u64::MAX));
+            .saturating_add(u64::try_from(wire_total).unwrap_or(u64::MAX));
         Ok(out)
     }
 

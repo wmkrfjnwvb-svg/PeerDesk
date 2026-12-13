@@ -138,8 +138,13 @@ impl Inputs {
 }
 
 impl FrameBudget {
-    pub(super) fn borrow_one_frame(&mut self) {
-        self.frame = self.encoder;
+    pub(super) fn limit_input(&mut self, remaining: usize) {
+        if remaining == 0 {
+            self.frame = self.encoder;
+        } else {
+            let available = self.encoder.bytes.saturating_add(remaining);
+            self.frame.bytes = self.frame.bytes.min(available);
+        }
         self.burst_limit = Some(self.frame.bytes);
     }
 
