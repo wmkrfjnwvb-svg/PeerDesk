@@ -200,11 +200,26 @@ impl Motion {
         (best.1, column.map_or(self.x, |(x, _)| x))
     }
 
-    fn verify(self, old: &Screen, new: &Screen) -> Option<(Option<Exclusion>, u32)> {
+    pub(super) fn overlap(self) -> Option<Exclusion> {
         let left = self.x + u16::try_from(self.dx.max(0)).ok()?;
         let right = self.x + self.width - u16::try_from((-self.dx).max(0)).ok()?;
         let top = self.y + u16::try_from(self.dy.max(0)).ok()?;
         let bottom = self.y + self.height - u16::try_from((-self.dy).max(0)).ok()?;
+        Some(Exclusion {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    fn verify(self, old: &Screen, new: &Screen) -> Option<(Option<Exclusion>, u32)> {
+        let Exclusion {
+            left,
+            top,
+            right,
+            bottom,
+        } = self.overlap()?;
         let x = u16::try_from(i32::from(left) - self.dx).ok()?;
         let mut bad = Exclusion {
             left: right,

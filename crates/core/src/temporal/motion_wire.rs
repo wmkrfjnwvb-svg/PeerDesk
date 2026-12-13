@@ -33,10 +33,73 @@ impl Fields {
         u16::try_from(value).ok()
     }
 
-    fn grid(&self) -> Option<u16> {
-        // 四个边各占一个格号，零单独表示没有遮挡。
-        let states = (LIMIT / self.unit).checked_sub(1)?;
-        Some(u16::try_from(states.isqrt().isqrt()).unwrap_or(u16::MAX))
+    fn axis_states(&self) -> Option<u128> {
+        // 剩余空间均分为横纵两个区间号。零保留给无遮挡。
+        Some((LIMIT / self.unit).checked_sub(1)?.isqrt())
+    }
+}
+
+// 贴边的遮挡只需记录长度和方向。剩余空间保存内部区间的两个格号。
+// 只有内部区间或空间不足时才向外取整，绝不复用被遮挡的像素。
+struct Interval {
+    start: u16,
+    end: u16,
+    edge_codes: u128,
+    grid: u16,
+    step: u16,
+}
+
+impl Interval {
+    fn new(start: u16, end: u16, states: u128) -> Option<Self> {
+        let length = end.checked_sub(start)?;
+        if length == 0 || states == 0 {
+            return None;
+        }
+        let edges = 2 * u128::from(length);
+        let edge_codes = if states > edges { edges } else { 0 };
+        let grid = u16::try_from((states - edge_codes).isqrt()).unwrap_or(u16::MAX);
+        Some(Self {
+            start,
+            end,
+            edge_codes,
+            grid,
+            step: length.div_ceil(grid),
+        })
+    }
+
+    fn encode(&self, a: u16, b: u16) -> Option<u128> {
+        if a < self.start || b > self.end || a >= b {
+            return None;
+        }
+        if self.edge_codes != 0 && (a == self.start || b == self.end) {
+            return Some(2 * u128::from(b - a - 1) + u128::from(a != self.start));
+        }
+        let left = (a - self.start) / self.step;
+        let right = (b - self.start - 1) / self.step;
+        Some(self.edge_codes + u128::from(left) + u128::from(right) * u128::from(self.grid))
+    }
+
+    fn decode(&self, code: u128) -> Option<(u16, u16)> {
+        if code < self.edge_codes {
+            let len = u16::try_from(code / 2).ok()? + 1;
+            return Some(if code & 1 == 0 {
+                (self.start, self.start + len)
+            } else {
+                (self.end - len, self.end)
+            });
+        }
+        let pair = code - self.edge_codes;
+        let grid = u128::from(self.grid);
+        let offset = |v: u128| {
+            self.start
+                .checked_add(u16::try_from(v).ok()?.checked_mul(self.step)?)
+        };
+        let left = offset(pair % grid)?;
+        let last = offset(pair / grid)?;
+        if left > last || last >= self.end {
+            return None;
+        }
+        Some((left, last.saturating_add(self.step).min(self.end)))
     }
 }
 
@@ -49,54 +112,32 @@ impl Motion {
         }
     }
 
-    fn steps(self, grid: u16) -> Option<(u16, u16)> {
-        if grid == 0 {
-            return None;
-        }
-        Some((self.width.div_ceil(grid), self.height.div_ceil(grid)))
+    fn axes(self, states: u128) -> Option<(Interval, Interval)> {
+        let r = self.overlap()?;
+        Some((
+            Interval::new(r.left, r.right, states)?,
+            Interval::new(r.top, r.bottom, states)?,
+        ))
     }
 
-    fn exclusion_code(self, r: Exclusion, grid: u16) -> Option<u128> {
-        let (sx, sy) = self.steps(grid)?;
-        if r.left >= r.right
-            || r.top >= r.bottom
-            || r.right > self.x.checked_add(self.width)?
-            || r.bottom > self.y.checked_add(self.height)?
-        {
-            return None;
-        }
-        let mut fields = Fields { value: 0, unit: 1 };
-        fields.push(r.left.checked_sub(self.x)? / sx, grid)?;
-        fields.push(r.top.checked_sub(self.y)? / sy, grid)?;
-        fields.push((r.right - self.x - 1) / sx, grid)?;
-        fields.push((r.bottom - self.y - 1) / sy, grid)?;
-        Some(1 + fields.value)
+    fn exclusion_code(self, r: Exclusion, states: u128) -> Option<u128> {
+        let (x, y) = self.axes(states)?;
+        Some(1 + x.encode(r.left, r.right)? + states * y.encode(r.top, r.bottom)?)
     }
 
-    // 只向外取整遮挡矩形。宁可放弃额外的旧像素，不能把遮挡的内容再次搬回。
-    fn exclusion(self, code: u128, grid: u16) -> Option<Exclusion> {
-        let (sx, sy) = self.steps(grid)?;
-        let mut fields = Fields {
-            value: code.checked_sub(1)?,
-            unit: 1,
-        };
-        let left = fields.take(grid)?.checked_mul(sx)?;
-        let top = fields.take(grid)?.checked_mul(sy)?;
-        let end_x = fields.take(grid)?.checked_mul(sx)?;
-        let end_y = fields.take(grid)?.checked_mul(sy)?;
-        if fields.value != 0
-            || left > end_x
-            || top > end_y
-            || end_x >= self.width
-            || end_y >= self.height
-        {
+    fn exclusion(self, code: u128, states: u128) -> Option<Exclusion> {
+        let (x, y) = self.axes(states)?;
+        let index = code.checked_sub(1)?;
+        if index >= states * states {
             return None;
         }
+        let (left, right) = x.decode(index % states)?;
+        let (top, bottom) = y.decode(index / states)?;
         Some(Exclusion {
-            left: self.x + left,
-            top: self.y + top,
-            right: self.x + end_x.saturating_add(sx).min(self.width),
-            bottom: self.y + end_y.saturating_add(sy).min(self.height),
+            left,
+            top,
+            right,
+            bottom,
         })
     }
 }
@@ -118,9 +159,9 @@ impl Visible {
         f.push(m.width.checked_sub(1)?, width - m.x)?;
         f.push(m.height.checked_sub(1)?, height - m.y)?;
         f.push(distance - 1, m.extent() - 1)?;
-        let grid = f.grid()?;
+        let states = f.axis_states()?;
         if let Some(patch) = self.exclude {
-            f.value += m.exclusion_code(patch, grid)? * f.unit;
+            f.value += m.exclusion_code(patch, states)? * f.unit;
         }
         (f.value < LIMIT).then_some((axis, f.value))
     }
@@ -144,11 +185,11 @@ impl Visible {
             dx,
             dy,
         };
-        let grid = f.grid()?;
+        let states = f.axis_states()?;
         let exclude = if f.value == 0 {
             None
         } else {
-            Some(motion.exclusion(f.value, grid)?)
+            Some(motion.exclusion(f.value, states)?)
         };
         Some(Self { motion, exclude })
     }
