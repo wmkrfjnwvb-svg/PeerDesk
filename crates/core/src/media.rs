@@ -316,6 +316,7 @@ enum FollowingCapture {
 struct Kept {
     frame: u32,
     following: FollowingCapture,
+    holes: overlap::Holes,
     /// 首次交给节奏器的时刻。重传请求会刷新判丢计时，但不能改变完整交付耗时。
     published: Time,
     /// 编码帧本身的长度，不含分片头、纠错和重传。
@@ -1205,7 +1206,13 @@ impl MediaSender {
             k.frame == self.last_key
                 && k.following == FollowingCapture::NewInput
                 && k.sent.iter().all(Option::is_some)
-                && self.inter_cost.repair_ready(
+                && (k.holes.ready(
+                    &self.inter_cost,
+                    now,
+                    self.resend_after_us(),
+                    k.frame,
+                    &self.resent,
+                ) || self.inter_cost.repair_ready(
                     now,
                     self.resend_after_us(),
                     overlap::Recovery::new(
@@ -1219,7 +1226,7 @@ impl MediaSender {
                     self.resent
                         .range((k.frame, 0)..=(k.frame, u16::MAX))
                         .map(|(_, at)| *at),
-                )
+                ))
         })
     }
 
@@ -1757,6 +1764,7 @@ impl MediaSender {
             && hint.is_some_and(Hint::same_as_previous);
         self.recent.push_back(Kept {
             frame: frame_id,
+            holes: overlap::Holes::default(),
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)
             } else if !encoded.key && job.burst_limit.is_some() && self.can_follow_repair(now) {
@@ -1881,6 +1889,20 @@ impl MediaSender {
             *mark &= PROGRESS - 1;
         }
         self.flight.report(now, &marks, &nacks);
+        if self.fec == Fec::Rs {
+            if let Some(k) = self.recent.back_mut().filter(|k| {
+                matches!(
+                    k.following,
+                    FollowingCapture::AwaitingReceipt(_)
+                        | FollowingCapture::IdleRepair
+                        | FollowingCapture::NewInput
+                )
+            }) {
+                if let Some(&(_, arrived)) = marks.iter().find(|(f, _)| *f == k.frame) {
+                    k.holes.report(k.frame, k.sent.len(), arrived, &nacks);
+                }
+            }
+        }
         let mut out = Vec::new();
         // 一轮重传不超过约两个反馈间隔能送完的量：一次全部补发会再次挤爆瓶颈的缓冲区，
         // 又丢一大半（窄带宽上大关键帧就是这样反复丢、半天收不齐）。没补到的下一轮还会再要。

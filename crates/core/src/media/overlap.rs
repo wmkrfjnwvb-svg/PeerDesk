@@ -20,7 +20,7 @@ impl Recovery {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub(super) struct InterCost {
     fastest: Option<u64>,
     previous: u64,
@@ -56,6 +56,64 @@ impl InterCost {
     }
 }
 
+type RetryMap = std::collections::BTreeMap<(u32, u16), Option<Time>>;
+
+/// 只在一次回报内对齐到达数和当前仍缺的原片。校验也占到达数，
+/// 但重复的 NACK 或已经不缺的片不能再次计入可用补片。
+#[derive(Clone, Default, Debug)]
+pub(super) struct Holes {
+    deficit: Option<usize>,
+    missing: std::collections::BTreeSet<u16>,
+}
+
+impl Holes {
+    pub(super) fn report(
+        &mut self,
+        frame: u32,
+        data: usize,
+        arrived: u16,
+        requests: &[(u32, u16)],
+    ) {
+        let Some(left) = data.checked_sub(usize::from(arrived)) else {
+            return;
+        };
+        if arrived == 0 || left == 0 || self.deficit.is_some_and(|old| left > old) {
+            return;
+        }
+        self.deficit = Some(left);
+        self.missing.clear();
+        self.missing.extend(
+            requests.iter().filter_map(|&(id, frag)| {
+                (frame == id && usize::from(frag) < data).then_some(frag)
+            }),
+        );
+    }
+
+    pub(super) fn ready(
+        &self,
+        cost: &InterCost,
+        now: Time,
+        resend_us: u64,
+        frame: u32,
+        retries: &RetryMap,
+    ) -> bool {
+        let round = resend_us.saturating_sub(cost.available());
+        let mut mature = 0;
+        let mut all_mature = true;
+        for (&(_, frag), &at) in retries.range((frame, 0)..=(frame, u16::MAX)) {
+            let Some(sent) = at else {
+                return false;
+            };
+            if now.since(sent) < round {
+                all_mature = false;
+            } else if self.missing.contains(&frag) {
+                mature += 1;
+            }
+        }
+        all_mature || self.deficit.is_some_and(|need| mature >= need)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,9 +127,7 @@ mod tests {
         let mut retries = std::collections::BTreeMap::new();
         let sent = Some(Time(900));
         retries.extend([((8, 1), sent), ((8, 2), sent), ((8, 3), Some(Time(949)))]);
-        let ready = |h: &Holes, packets: &_| {
-            h.ready(&cost, Time(950), 100, 8, packets)
-        };
+        let ready = |h: &Holes, packets: &_| h.ready(&cost, Time(950), 100, 8, packets);
         assert!(!ready(&holes, &retries));
         // 6 个原片，已到 4 个互异符号。1 和 2 仍缺，3 已由其他片覆盖。
         holes.report(8, 6, 4, &[(8, 1), (8, 2), (9, 3)]);
