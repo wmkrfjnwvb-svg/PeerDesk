@@ -1,6 +1,6 @@
 //! 诊断用：跑一个世界文件，打开事件记录，把会话的时间线写出来，供两个版本对着看（为什么这里冻结了）。
 //!
-//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- [--temporal] [--departures] [--encode] <世界文件> <输出目录>`
+//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- [--native-start] [--temporal] [--departures] [--encode] <世界文件> <输出目录>`
 //!
 //! 输出目录里：
 //! - `frames.csv`：真实 H.264 各帧的编码、发送、结算与呈现（微秒）；
@@ -28,6 +28,7 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Options {
     temporal: bool,
+    native_start: bool,
     departures: bool,
     encode: bool,
 }
@@ -42,6 +43,7 @@ fn inputs(args: &[String]) -> Option<(&Path, &Path, Options)> {
     let mut opts = Options::default();
     for flag in flags {
         match flag.as_str() {
+            "--native-start" if !opts.native_start => opts.native_start = true,
             "--temporal" if !opts.temporal => opts.temporal = true,
             "--departures" if !opts.departures => opts.departures = true,
             "--encode" if !opts.encode => opts.encode = true,
@@ -56,7 +58,7 @@ fn main() -> ExitCode {
     let Some((world, out, opts)) = inputs(&args) else {
         let _ = writeln!(
             std::io::stderr(),
-            "用法：trace [--temporal] [--departures] [--encode] <世界文件> <输出目录>"
+            "用法：trace [--native-start] [--temporal] [--departures] [--encode] <世界文件> <输出目录>"
         );
         return ExitCode::from(2);
     };
@@ -76,6 +78,7 @@ fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
     }
     w.scenario.trace = true;
     w.scenario.temporal = opts.temporal;
+    w.scenario.native_start = opts.native_start;
     w.scenario.trace_departures = opts.departures;
     // 和批量运行器一样：PEERDESK_ESTIMATOR 设了就换估计器；旧名字明确报错
     if let Ok(n) = std::env::var("PEERDESK_ESTIMATOR") {
@@ -176,6 +179,15 @@ mod tests {
         assert!(opts.departures && opts.temporal);
         let twice = ["--departures", "--departures", "a.world", "out"].map(String::from);
         assert!(inputs(&twice).is_none());
+    }
+
+    #[test]
+    fn native_start_requires_explicit_selection() {
+        let mode = ["--native-start", "--departures", "a.world", "out"].map(String::from);
+        assert!(inputs(&mode).unwrap().2.native_start);
+        assert!(!Options::default().native_start);
+        let repeated = ["--native-start", "--native-start", "a.world", "out"].map(String::from);
+        assert!(inputs(&repeated).is_none());
     }
 
     #[test]

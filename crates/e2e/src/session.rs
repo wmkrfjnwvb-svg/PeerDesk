@@ -477,7 +477,10 @@ impl<'a> Pair<'a> {
         tx.set_fec(s.fec);
         // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
         tx.set_reports(true);
-        if s.codec == CodecKind::H264 {
+        if s.native_start {
+            if s.codec != CodecKind::H264 {
+                return Err(Error::InvalidArgument("原尺寸首图实验只支持软件 H.264"));
+            }
             tx.start_native();
             feedback_schedule.reconfirm_after(cfg.deadline_us);
         }
@@ -537,7 +540,7 @@ impl<'a> Pair<'a> {
             first_picture: None,
             first_shown_psnr: None,
             first: true,
-            replacement: if s.codec == CodecKind::H264 {
+            replacement: if s.native_start {
                 FirstReplacement::Watching
             } else {
                 FirstReplacement::Done

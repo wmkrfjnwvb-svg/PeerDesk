@@ -317,16 +317,15 @@ impl CodecKind {
 
 fn new_software_encoder(s: &Scenario) -> Box<dyn VideoEncoder> {
     let encoder = H264Encoder::with_max_bps(s.fps, s.max_bps);
+    let encoder = encoder.with_policy(&s.policy).with_hardware(software_only);
+    if !s.native_start {
+        return Box::new(encoder);
+    }
     #[cfg(feature = "h264-main-lab")]
     let encoder = encoder.with_soft_backend(Box::new(
         peerdesk_media::soft::OpenH264Backend::main_for_lab(),
     ));
-    Box::new(
-        encoder
-            .with_policy(&s.policy)
-            .with_hardware(software_only)
-            .with_native_start(),
-    )
+    Box::new(encoder.with_native_start())
 }
 
 /// 仿真只用软件编码：结果在任何机器上都一样（开发者电脑上有硬件编码器也不用）。
@@ -407,6 +406,8 @@ pub struct Scenario {
     pub trace_departures: bool,
     /// 显式选择同源 H.264 紧凑头与显示滤波实验，默认关闭。
     pub temporal: bool,
+    /// 原尺寸首图、回解核验和分段发送实验。只对真实软件 H.264 显式开启。
+    pub native_start: bool,
     /// 起步探测（见 `MediaSender::set_start_probe`）。默认打开（和产品一样），环境变量 `PEERDESK_START_PROBE=0` 关掉做对照。
     pub start_probe: bool,
     /// 内容策略（现在只有办公；以后的游戏、电影模式各加场景守住）。
@@ -434,6 +435,7 @@ impl Scenario {
             pacing: peerdesk_core::pacer::enabled(),
             fec: fec_from(std::env::var_os("PEERDESK_FEC").as_deref()),
             temporal: false,
+            native_start: false,
             trace_departures: false,
             trace: std::env::var_os("PEERDESK_EVENTS").is_some(),
             start_probe: std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0"),
@@ -461,6 +463,7 @@ impl Scenario {
             pacing: false,
             fec: peerdesk_core::transport::Fec::Rs,
             temporal: false,
+            native_start: false,
             trace_departures: false,
             trace: false,
             start_probe: true,
