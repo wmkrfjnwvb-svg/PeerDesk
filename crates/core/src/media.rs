@@ -12,6 +12,8 @@ use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 pub mod budget;
 mod flight;
 mod network;
+#[cfg(feature = "h264-passive-service")]
+mod passive;
 pub mod repair;
 pub mod reports;
 pub use flight::Pending;
@@ -766,7 +768,10 @@ impl MediaSender {
     }
 
     /// 标记这次出队的分组边界。交网时钟仍只在实际发送时记录。
-    pub fn observe_dispatch(&mut self, _packets: &[Outgoing]) {}
+    pub fn observe_dispatch(&mut self, _packets: &[Outgoing]) {
+        #[cfg(feature = "h264-passive-service")]
+        self.network.passive.dispatch(_packets);
+    }
 
     /// 一个数据报交给了网络（`seq` 是数据报头里的序号）。到达报告据此对账。
     pub fn on_packet_sent(&mut self, now: Time, seq: u32, out: &Outgoing) {
@@ -1500,6 +1505,10 @@ impl MediaSender {
         }
         self.refresh = Refresh::default();
         let plan = self.frame_budget_at(now);
+        #[cfg(feature = "h264-passive-service")]
+        self.network
+            .passive
+            .started(now, plan.frame.after_profile_bytes);
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
@@ -1667,6 +1676,17 @@ impl MediaSender {
             hint.pack(&mut first.data);
         }
         let data_count = packets.len();
+        #[cfg(feature = "h264-passive-service")]
+        self.network.passive.published(
+            job,
+            encoded.payload.len(),
+            data_count,
+            self.codec == Codec::H264
+                && !self.encode_hw
+                && !encoded.key
+                && self.reports
+                && self.fec == Fec::Rs,
+        );
         if let (Some(ring), Ok((header, _))) = (
             &mut self.stage_identities,
             FrameHeader::parse(&encoded.payload),

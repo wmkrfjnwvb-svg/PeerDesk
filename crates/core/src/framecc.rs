@@ -762,6 +762,15 @@ impl RateEstimator for FrameCc {
         )
     }
 
+    #[cfg(feature = "h264-passive-service")]
+    fn on_passive_service(&mut self, bps: u64) {
+        if bps > self.capacity_bps {
+            self.notes
+                .push(format!("小帧同批校验：三个独立批次的保守速率 {bps} bps"));
+            self.on_sample(Sample::AtLeast(bps / 8));
+        }
+    }
+
     fn on_start_probe(&mut self, _now: Time, capacity_bps: u64) {
         // 起步探测测得的是下界
         self.on_sample(Sample::Probed(capacity_bps / 8));

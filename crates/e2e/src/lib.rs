@@ -1586,6 +1586,7 @@ fn send_ready(
     let bps = tx.pacing_bps(pacing);
     let dispatch = pacer.dispatch(now, bps);
     if !dispatch.packets.is_empty() {
+        tx.observe_dispatch(&dispatch.packets);
         net.begin_dispatch(now, bps, dispatch.credit);
     }
     for o in dispatch.packets {

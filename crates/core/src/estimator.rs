@@ -744,6 +744,10 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     /// 起步探测测得链路容量至少 `capacity_bps`：码率直接定到它的安全比例（升降都按它）。
     fn on_start_probe(&mut self, _now: Time, _capacity_bps: u64) {}
 
+    /// 三个独立的传输批次，只允许按帧下界提速。
+    #[cfg(feature = "h264-passive-service")]
+    fn on_passive_service(&mut self, _bps: u64) {}
+
     /// 一行状态（诊断日志用）。
     fn state_line(&self) -> Option<String> {
         None

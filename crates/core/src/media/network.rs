@@ -29,6 +29,8 @@ pub(super) struct FeedbackUpdate {
 }
 
 pub(super) struct Network {
+    #[cfg(feature = "h264-passive-service")]
+    pub(super) passive: super::passive::Window,
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
     delivery: Option<delivery::Window>,
@@ -40,6 +42,8 @@ impl Network {
     pub fn new(estimator: Box<dyn RateEstimator>) -> Self {
         Self {
             estimator,
+            #[cfg(feature = "h264-passive-service")]
+            passive: super::passive::Window::default(),
             history: SendHistory::new(),
             delivery: None,
             last: None,
@@ -49,6 +53,8 @@ impl Network {
 
     pub fn sent(&mut self, packet: SentPacket, total: Option<NonZeroU32>) {
         self.history.on_sent(packet);
+        #[cfg(feature = "h264-passive-service")]
+        self.passive.sent(packet);
         self.estimator.on_sent(packet.send_time, &packet);
         if let Some((frame, count)) = packet.frame.zip(total) {
             self.estimator.on_frame_packet_count(frame, count);
@@ -72,6 +78,13 @@ impl Network {
                 window.reported(now, &packets);
             }
             self.estimator.on_report(now, &packets, rtt_us);
+            #[cfg(feature = "h264-passive-service")]
+            if let Some(rate) = self
+                .passive
+                .resolved(now, &packets, self.estimator.rate_bps())
+            {
+                self.estimator.on_passive_service(rate);
+            }
             self.effects()
         });
         FeedbackUpdate {
@@ -137,6 +150,10 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        #[cfg(feature = "h264-passive-service")]
+        {
+            self.passive = super::passive::Window::default();
+        }
         if let Some(window) = &mut self.delivery {
             window.change_path(now);
         }
