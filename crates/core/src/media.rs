@@ -4863,6 +4863,82 @@ mod tests {
         assert_eq!(sender.stats().frames, 0);
     }
 
+    // 复用单批提速时的三片长度及接收跨度，用不透明编码产物隔离在途窗口决策。
+    fn sender_after_raise(sent_span_us: u64, queue_us: u32, recv: u32) -> MediaSender {
+        let mut tx = MediaSender::detached(
+            SenderConfig {
+                start_bps: 413_964,
+                profile: Profile::WIRELESS,
+                ..SenderConfig::default()
+            },
+            Codec::H264,
+        );
+        tx.set_reports(true);
+        tx.set_fec(Fec::Rs);
+        let job = tx.start_frame(Time::ZERO, 51_000);
+        let key = ownership_key_payload(3_482, (640, 360));
+        let out = tx.finish_frame(Time::ZERO, &job, Some(key), false).unwrap();
+        for (i, packet) in out.iter().enumerate() {
+            let seq = u32::try_from(i).unwrap();
+            tx.on_packet_sent(Time(if i < 2 { 0 } else { sent_span_us }), seq, packet);
+        }
+        let report = ArrivalReport {
+            base_seq: 0,
+            arrivals: vec![Some(Time(42_500)), Some(Time(60_250)), Some(Time(78_000))],
+        };
+        let mut feedback = Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        tx.on_feedback_datagram(
+            Time(114_000),
+            &encode_feedback_v2(&feedback, &[], Some(&report)),
+        )
+        .unwrap();
+        assert_eq!(tx.rate_bps(), 376_062, "立即采纳提速，不等后继帧");
+        assert_eq!(tx.take_measures().len(), 1);
+        let at = Time(133_333);
+        let job = tx.start_frame(at, 51_000);
+        let delta = EncodedFrame {
+            payload: vec![0; 2_932],
+            key: false,
+            qp: Some(35),
+        };
+        let out = tx.finish_frame(at, &job, Some(delta), false).unwrap();
+        for (seq, packet) in (4..).zip(&out) {
+            tx.on_packet_sent(at, seq, packet);
+        }
+        assert_eq!(tx.in_flight(), 4_148);
+        feedback.queue_delay_us = queue_us;
+        feedback.recv_bytes_per_s = recv;
+        tx.on_feedback_datagram(Time(173_000), &encode_feedback_v2(&feedback, &[], None))
+            .unwrap();
+        tx
+    }
+
+    #[test]
+    fn batch_raise_reserves_only_unused_queue_time() {
+        let mut tx = sender_after_raise(0, 17_679, 60_000);
+        // 51 ms 往返 + 50 ms 余量可放 4747 B；扣掉已排队的时间只剩 3916 B。
+        assert!(!tx.frame_gate(Time(200_000), true, false));
+        assert_eq!(tx.rate_bps(), 376_062);
+        assert!(tx.frame_gate(Time(215_001), true, false), "一轮窗口后放行");
+    }
+
+    #[test]
+    fn batch_raise_requires_unmeasured_send_and_valid_queue() {
+        for (span, queue, recv) in [
+            (2_000, 17_679, 60_000),
+            (0, 0, 60_000),
+            (0, 17_679, 0),
+            (0, 300, 60_000),
+        ] {
+            let mut tx = sender_after_raise(span, queue, recv);
+            assert!(tx.frame_gate(Time(200_000), true, false));
+        }
+    }
+
     fn known_total_endpoints(profile: Profile) -> (MediaSender, MediaReceiver, Vec<Outgoing>) {
         known_total_endpoints_with_bps(profile, SenderConfig::default().start_bps)
     }
