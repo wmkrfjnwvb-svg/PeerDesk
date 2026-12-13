@@ -1,6 +1,7 @@
 //! 诊断只记录在这次调用中实际发生的变化。正向包和反馈包有各自的序号空间。
 //! 禁止在这里传入图像、帧体或输入内容。
 use super::number;
+use peerdesk_core::adaptive::Feedback;
 use peerdesk_core::media::repair::{Decision, Reason};
 use peerdesk_core::media::{
     MediaReceiver, MediaSender, Outgoing, ReceiverStats, SenderStats, FLAG_PARITY,
@@ -89,7 +90,14 @@ impl DebugLog {
         });
     }
 
-    pub(crate) fn feedback(&mut self, at: Time, seq: u32, before: Control, tx: &MediaSender) {
+    pub(crate) fn feedback(
+        &mut self,
+        at: Time,
+        seq: u32,
+        before: Control,
+        tx: &MediaSender,
+        sample: Option<Feedback>,
+    ) {
         let after = Control::read(tx);
         let a = before.stats;
         let b = after.stats;
@@ -105,12 +113,18 @@ impl DebugLog {
             b.resend_capped.saturating_sub(a.resend_capped),
             b.retransmitted.saturating_sub(a.retransmitted)
         );
+        let rates = format!(
+            "recv_Bps={} loss_permille={} queue_delay_us={}",
+            number(sample.map(|f| f.recv_bytes_per_s)),
+            number(sample.map(|f| f.loss_permille)),
+            number(sample.map(|f| f.queue_delay_us))
+        );
         self.0.push(Event {
             at,
             kind: "feedback",
             seq: Some(seq),
             frame: None,
-            detail: format!("{flow} {skips}"),
+            detail: format!("{flow} {skips} {rates}"),
         });
     }
 
