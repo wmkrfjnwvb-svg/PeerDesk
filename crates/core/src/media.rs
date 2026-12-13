@@ -1707,7 +1707,19 @@ impl MediaSender {
         }
         let parity = match self.fec {
             Fec::Xor => parity_for(&packets, self.fec_permille()),
-            Fec::Rs => rs_parity_for(&packets, self.fec_permille()),
+            Fec::Rs => {
+                let floor = self.fec_permille();
+                let ratio =
+                    if job.burst_limit.is_some() && !encoded.key && self.codec == Codec::H264 {
+                        let loss = self
+                            .last_observation()
+                            .map_or(0, |obs| obs.feedback.loss_permille);
+                        protection::input_redundancy(data_count, loss, floor)
+                    } else {
+                        floor
+                    };
+                rs_parity_for(&packets, ratio)
+            }
         };
         packets.extend(parity);
         let out: Vec<Outgoing> = packets

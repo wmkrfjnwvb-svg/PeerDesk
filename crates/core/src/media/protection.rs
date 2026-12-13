@@ -1,3 +1,31 @@
+//! 只在同源恢复期间借用一帧的输入上试算。保护目标为单次发完即可解出的第 95 百分位。
+//! 假设当前各包独立丢失。突发丢失和队列溢出时该假设不成立，须另用真实回放检验。
+const TARGET: f64 = 0.95;
+
+pub(super) fn input_redundancy(data: usize, loss_permille: u16, floor: u16) -> u16 {
+    let Ok(k @ 1..=255) = u16::try_from(data) else {
+        return floor;
+    };
+    if loss_permille == 0 {
+        return floor;
+    }
+    // 与已有 RS 编码器相同，校验数不能超过原片数，原片和校验共用 256 个位置。
+    let limit = k.min(256 - k);
+    let loss = f64::from(loss_permille.min(1000)) / 1000.0;
+    // 第 k 次成功前恰好丢 m 个包的概率。逐项累加得到发 k+m 个包后可解出的概率。
+    let mut term = (1.0 - loss).powi(i32::from(k));
+    let mut success = term;
+    let mut m = 0;
+    while success < TARGET && m < limit {
+        term *= loss * f64::from(k + m) / f64::from(m + 1);
+        success += term;
+        m += 1;
+    }
+    // 现有编码器向上取整。k < 1000，向下换算千分比正好还原 m。
+    let ratio = u32::from(m) * 1000 / u32::from(k);
+    floor.max(u16::try_from(ratio).unwrap_or(1000))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
