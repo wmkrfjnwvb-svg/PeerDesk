@@ -34,7 +34,7 @@
 
 ```sh
 RUST_TEST_THREADS=1 bash scripts/coverage.sh --offline --locked --no-fail-fast
-cargo test --release --offline --locked -p peerdesk-e2e --no-fail-fast -- --test-threads=1
+RUST_TEST_THREADS=2 cargo test --release --offline --locked -p peerdesk-e2e --no-fail-fast
 cargo run --release --offline --locked -p peerdesk-e2e --example batch -- \
   --jobs 2 --out candidate.csv crates/e2e/bench/ms144/worlds
 python3 -IB scripts/paired-compare.py --strict desktop.csv candidate.csv
