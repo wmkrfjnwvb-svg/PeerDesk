@@ -2,6 +2,34 @@
 use crate::time::Time;
 use std::collections::VecDeque;
 
+/// 同一帧所有原片与校验片的出队前尺寸，不含重传。
+#[cfg(feature = "h264-flight-progress")]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Layout {
+    pub symbols: usize,
+    pub largest: usize,
+}
+
+#[cfg(feature = "h264-flight-progress")]
+impl Layout {
+    pub fn from_packets(out: &[super::Outgoing]) -> Option<Self> {
+        Some(Self {
+            symbols: out.len(),
+            largest: out.iter().map(|packet| packet.body.len()).max()?,
+        })
+    }
+
+    /// 不知道收齐的是哪几片，按所有未见到的片都达到最大长度核算。
+    pub fn remaining(self, data: usize, arrived: u16) -> Option<u64> {
+        let count = usize::from(arrived);
+        if count == 0 || count >= data || data > self.symbols {
+            return None;
+        }
+        let bytes = (self.symbols - count).checked_mul(self.largest)?;
+        u64::try_from(bytes).ok()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Pending {
     pub id: u32,

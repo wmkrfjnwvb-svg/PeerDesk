@@ -307,6 +307,8 @@ pub enum StageDisposition {
 #[derive(Debug, Clone)]
 struct Kept {
     frame: u32,
+    #[cfg(feature = "h264-flight-progress")]
+    layout: Option<flight::Layout>,
     following: FollowingCapture,
     /// 首次交给节奏器的时刻。重传请求会刷新判丢计时，但不能改变完整交付耗时。
     published: Time,
@@ -1288,12 +1290,38 @@ impl MediaSender {
         self.rtt_us.saturating_add(queue).max(1)
     }
 
+    /// 仅释放一幅未确认增量图中已有同路径收片证明的部分。确认与超时仍读取原记录。
+    #[cfg(feature = "h264-flight-progress")]
+    fn partial_charge(&self, now: Time) -> Option<u64> {
+        if self.codec != Codec::H264 || self.fec != Fec::Rs || !self.reports || !self.probe_ids {
+            return None;
+        }
+        let mut frames = self.flight.frames();
+        let active = frames.next()?;
+        if active.id <= self.last_key || frames.next().is_some() {
+            return None;
+        }
+        let kept = self.recent.back()?;
+        let (at, count) = active.progress?;
+        if kept.frame != active.id
+            || now.since(at) >= self.rtt_us
+            || kept.sent.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        kept.layout?.remaining(kept.packets.len(), count)
+    }
+
     /// 只读在途快照。下限取上个发布间隔的预算，不预支本次额度。
     #[must_use]
     pub fn admission(&self, now: Time) -> Admission {
         let recent = self
             .flight
             .recent_bytes(now, Admission::recent_us(self.rtt_us));
+        #[cfg(feature = "h264-flight-progress")]
+        let recent = self
+            .partial_charge(now)
+            .map_or(recent, |bytes| recent.min(bytes));
         let mut state = Admission::new(
             self.rtt_us,
             self.rate_bps(),
@@ -1655,6 +1683,10 @@ impl MediaSender {
     /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
     pub fn delivery_path_changed(&mut self, now: Time) {
         self.network.path_changed(now);
+        #[cfg(feature = "h264-flight-progress")]
+        for k in &mut self.recent {
+            k.layout = None;
+        }
         #[cfg(feature = "h264-repair-clock")]
         self.resent
             .values_mut()
@@ -1880,6 +1912,8 @@ impl MediaSender {
         );
         self.recent.push_back(Kept {
             frame: frame_id,
+            #[cfg(feature = "h264-flight-progress")]
+            layout: flight::Layout::from_packets(&out),
             following,
             published: now,
             bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
@@ -4912,6 +4946,63 @@ mod tests {
             .is_empty());
     }
 
+    #[cfg(feature = "h264-flight-progress")]
+    mod partial_admission {
+        use super::*;
+
+        fn pending() -> MediaSender {
+            let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+            tx.set_reports(true);
+            tx.set_probe_ids(true);
+            tx.set_fec(Fec::Rs);
+            tx.codec = Codec::H264;
+            tx.rtt_us = 50_000;
+            tx.last_frame = 2;
+            tx.last_key = 1;
+            let originals: Vec<_> = (0..22)
+                .map(|i| Outgoing {
+                    flags: 0,
+                    body: vec![0; 390],
+                    fragment: Some((2, i)),
+                    kind: PacketKind::Media,
+                })
+                .collect();
+            tx.recent.push_back(Kept {
+                frame: 2,
+                layout: Some(flight::Layout {
+                    symbols: 26,
+                    largest: 400,
+                }),
+                following: FollowingCapture::WaitForAck,
+                published: Time::ZERO,
+                bytes: 8_000,
+                packets: originals,
+                sent: vec![Some(Time(90_000)); 22],
+            });
+            tx.flight.publish(2, Time::ZERO, 10_180);
+            tx.flight.report(Time(100_000), &[(2, 19)], &[(2, 4)]);
+            tx
+        }
+
+        #[test]
+        fn one_partial_rs_frame_is_charged_for_every_remaining_symbol() {
+            let tx = pending();
+            let admission = tx.admission(Time(110_000));
+            assert_eq!(admission.recent_bytes, 7 * 400);
+            assert!(tx.flight.contains(2));
+        }
+
+        #[test]
+        fn partial_progress_cannot_pay_for_another_frame_or_open_a_keyframe() {
+            let mut tx = pending();
+            tx.last_key = 2;
+            assert_eq!(tx.admission(Time(110_000)).recent_bytes, 10_180);
+            tx.last_key = 1;
+            tx.flight.publish(3, Time(105_000), 800);
+            assert_eq!(tx.admission(Time(110_000)).recent_bytes, 10_980);
+        }
+    }
+
     #[cfg(feature = "h264-repair-clock")]
     mod repair_clock {
         use super::*;
@@ -4934,6 +5025,8 @@ mod tests {
                     .collect();
                 tx.recent.push_back(Kept {
                     frame,
+                    #[cfg(feature = "h264-flight-progress")]
+                    layout: None,
                     following: FollowingCapture::WaitForAck,
                     published: Time::ZERO,
                     bytes: 600,
