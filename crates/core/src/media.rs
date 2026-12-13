@@ -1775,6 +1775,11 @@ impl MediaSender {
         self.last_frame = frame_id;
         if encoded.key {
             self.last_key = frame_id;
+            if self.codec == Codec::H264 {
+                // 分离编码时，开编之后又到达的判丢只能属于已发布的旧参考链。
+                // 到此才确认独立帧发布成功，保留回执和真实丢失统计。
+                self.notes.0.clear();
+            }
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
         let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
