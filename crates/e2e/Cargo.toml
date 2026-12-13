@@ -33,6 +33,7 @@ workspace = true
 h264-change-clock = ["peerdesk-media/h264-change-clock"]
 h264-refine-audit = ["peerdesk-media/h264-refine-audit"]
 h264-refine-model = ["peerdesk-media/h264-refine-model"]
+h264-refine-repair = ["peerdesk-core/h264-refine-repair"]
 
 [[example]]
 name = "refine_cost"

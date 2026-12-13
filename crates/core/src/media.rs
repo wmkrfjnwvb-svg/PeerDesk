@@ -2770,6 +2770,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod idle_restore;
+    #[cfg(feature = "h264-refine-repair")]
+    mod refine_repair;
     mod scale_evidence;
     mod scale_supply;
     mod stage_feedback;
