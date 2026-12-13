@@ -61,6 +61,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn count_only_retries_for_current_holes_and_preserve_the_last_departure_barrier() {
+        let mut cost = InterCost::default();
+        cost.observe(false, 70);
+        cost.observe(true, 120);
+        let mut holes = Holes::default();
+        let mut retries = std::collections::BTreeMap::new();
+        let sent = Some(Time(900));
+        retries.extend([((8, 1), sent), ((8, 2), sent), ((8, 3), Some(Time(949)))]);
+        let ready = |h: &Holes, packets: &_| {
+            h.ready(&cost, Time(950), 100, 8, packets)
+        };
+        assert!(!ready(&holes, &retries));
+        // 6 个原片，已到 4 个互异符号。1 和 2 仍缺，3 已由其他片覆盖。
+        holes.report(8, 6, 4, &[(8, 1), (8, 2), (9, 3)]);
+        assert!(ready(&holes, &retries));
+        retries.insert((8, 3), None);
+        assert!(!ready(&holes, &retries));
+        retries.insert((8, 3), Some(Time(949)));
+        holes.report(8, 6, 4, &[(8, 2), (8, 2), (8, 3)]);
+        assert!(!ready(&holes, &retries), "不能把已填上的洞或重复请求算两次");
+        holes.report(8, 6, 3, &[(8, 1), (8, 2)]);
+        assert!(!ready(&holes, &retries), "过时进度不能交叉配对");
+    }
+
+    #[test]
     fn last_symbol_does_not_require_waiting_for_a_further_round_trip() {
         let cost = InterCost::default();
         let now = Time(900);
