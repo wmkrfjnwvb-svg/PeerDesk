@@ -1092,6 +1092,55 @@ mod tests {
         assert_eq!(c.take_frame_bound(), None, "两个包的帧不算");
     }
 
+    /// 起步帧原片均已对账，在下一个原片发出后读取真实发送节奏。
+    fn next_frame_after_start(send_gap: u64, recv_gap: u64) -> FrameCc {
+        let mut c = FrameCc::new(Profile::WIRELESS, 1_000_000, 100_000, 30_000_000);
+        let packet = |seq, frame, send_time| SentPacket {
+            seq,
+            send_time,
+            size: 1200,
+            kind: PacketKind::Media,
+            frame: Some(frame),
+        };
+        let mut report = Vec::new();
+        for seq in 0..5 {
+            let sent = packet(seq, 1, Time(u64::from(seq) * send_gap));
+            c.on_sent(sent.send_time, &sent);
+            c.on_frame_packet_count(1, std::num::NonZeroU32::new(5).unwrap());
+            report.push(PacketResult {
+                sent,
+                recv_time: Some(Time(35_000 + u64::from(seq) * recv_gap)),
+            });
+        }
+        c.on_report(Time(160_000), &report, 51_000);
+        assert_eq!(c.take_measures().len(), 1, "不等后继帧即可测量");
+        let next = packet(5, 2, Time(166_667));
+        c.on_sent(next.send_time, &next);
+        c
+    }
+
+    #[test]
+    fn a_single_batch_below_the_planned_pace_keeps_the_startup_pace() {
+        let c = next_frame_after_start(0, 9_500);
+        assert!(c.capacity_bps() > 1_000_000, "即使未验证节奏也采纳下界");
+        assert_eq!(c.samples, 1);
+        assert_eq!(
+            c.pacing_bps(),
+            Some(c.capacity_bps() * PACE_PERMILLE.1 / 1000)
+        );
+    }
+
+    #[test]
+    fn a_measured_span_a_delivered_pace_or_a_bottleneck_ends_startup_pacing() {
+        for (send, recv) in [(PACER_TICK_US / 4, 9_500), (0, 5_000), (0, 20_000)] {
+            let c = next_frame_after_start(send, recv);
+            assert!(
+                c.pace_permille < PACE_PERMILLE.1,
+                "发送间隔 {send}，接收间隔 {recv}"
+            );
+        }
+    }
+
     /// 还没有任何测量时按最快的节奏发（起步要量出链路比估计宽多少）；测过以后在范围里随机。
     #[test]
     fn frames_go_at_the_fastest_pace_until_something_is_measured() {
