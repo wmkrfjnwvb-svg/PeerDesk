@@ -64,6 +64,13 @@ pub const KEY_MEASURE_MIN_PACKETS: u64 = 5;
 /// 就能让它看起来慢于节奏的一半（见 [`KEY_MEASURE_MIN_PACKETS`]）。不限速时只看包数。
 pub const KEY_MEASURE_MIN_US: u64 = 15_000;
 
+/// 分清原有静止恢复与仅因这次完整回执才能执行的恢复。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdleCause {
+    Existing,
+    Receipt,
+}
+
 /// 编码分辨率的决定。不做 IO，时间由调用方传入。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScalePolicy {
@@ -214,6 +221,7 @@ impl ScalePolicy {
     /// 返回真表示要编一帧（调用方让编码器出原尺寸的关键帧）。
     pub fn on_idle(&mut self, now: Time, rate_bps: u64, key_pending: bool) -> bool {
         self.on_idle_with_receipt(now, rate_bps, key_pending, None, None)
+            .is_some()
     }
 
     /// 在原码率和静止条件下，允许这次确认的实际传输反证小关键帧的耗时推算。
@@ -225,7 +233,7 @@ impl ScalePolicy {
         key_pending: bool,
         receipt: Option<(u64, u64)>,
         payload_bps: Option<u64>,
-    ) -> bool {
+    ) -> Option<IdleCause> {
         // 收齐原片的最新视频能反证旧像素上限，只限本次判断。关键帧传输耗时独立检查。
         let supported = !self.held
             && payload_bps
@@ -238,8 +246,9 @@ impl ScalePolicy {
         } else {
             QUICK_IDLE_UP_WITHIN_US
         };
+        let existing = long || self.affords_full(rate_bps, self.confirmed(now));
         if still.is_some_and(|t| t >= IDLE_AFTER_US)
-            && (long || self.affords_full(rate_bps, self.confirmed(now) || supported))
+            && (existing || (supported && self.affords_full(rate_bps, true)))
             && self
                 .full_transfer_us(rate_bps, key_pending)
                 .is_some_and(|t| t <= within || self.recent_frame_fits(receipt))
@@ -247,9 +256,13 @@ impl ScalePolicy {
             self.permille = FULL_PERMILLE;
             self.since = Some(now);
             self.held = false;
-            return true;
+            return Some(if existing {
+                IdleCause::Existing
+            } else {
+                IdleCause::Receipt
+            });
         }
-        false
+        None
     }
 
     /// 最后手段：帧率已经降到最低、画面还是装不进预算，原尺寸降到 [`START_PERMILLE`]（CLAUDE.md：

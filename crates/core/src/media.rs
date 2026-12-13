@@ -588,6 +588,8 @@ pub struct MediaSender {
     flight: flight::Flight,
     last_frame: u32,
     last_key: u32,
+    /// 只约束凭完整回执新争取到的下一幅后台关键帧。源变化立即撤销。
+    restore_pace: Option<crate::estimator::FrameObservation>,
     stats: SenderStats,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
@@ -681,6 +683,7 @@ impl MediaSender {
             flight: flight::Flight::default(),
             last_frame: 0,
             last_key: 0,
+            restore_pace: None,
             stats: SenderStats::default(),
             recent: VecDeque::new(),
             stage_identities: None,
@@ -1184,14 +1187,30 @@ impl MediaSender {
         self.pending_probe.take().into_iter().collect()
     }
 
-    /// 节奏器的发送速率：网络控制器给的（目标的 1.1 倍）；老的估计器按老规则（`legacy_pacing` 是
-    /// `PEERDESK_PACE` 开关，见 [`crate::pacer::rate_for`]）。
+    /// 只给紧接实测的恢复关键帧封顶。过期、已结算或后续重建不借用旧的容量。
+    fn key_pace(&self, frame: u32, normal: u64) -> u64 {
+        self.restore_pace
+            .filter(|sample| {
+                frame == sample.frame.wrapping_add(1).max(1)
+                    && sample.valid_at(self.clock, self.cfg.policy.rate_stale_after_us)
+            })
+            .map_or(normal, |sample| normal.min(sample.bps))
+    }
+
+    /// 默认使用网络控制器节奏，后台恢复关键帧在途时可临时封顶。
     #[must_use]
     pub fn pacing_bps(&self, legacy_pacing: bool) -> u64 {
         let rates = self.network.rates();
         rates
             .pacing_bps
             .filter(|_| self.reports)
+            .map(|pace| {
+                if self.restore_pace.is_some() && self.key_pending() {
+                    self.key_pace(self.last_key, pace)
+                } else {
+                    pace
+                }
+            })
             .unwrap_or_else(|| crate::pacer::rate_for(legacy_pacing, rates.target_bps))
     }
 
@@ -1337,6 +1356,7 @@ impl MediaSender {
     /// 用来判断画面是不是停下了（见 [`crate::scale`]）。
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
+        self.restore_pace = None;
         self.scale.on_change(now);
     }
 
@@ -1717,7 +1737,12 @@ impl MediaSender {
             let size =
                 FrameHeader::parse(&encoded.payload).map_or((0, 0), |(h, _)| (h.width, h.height));
             // 节奏器发这一帧的速率：送达速度接近它时只说明链路“至少这么快”
-            let paced = self.network.rates().pacing_bps.filter(|_| self.reports);
+            let paced = self
+                .network
+                .rates()
+                .pacing_bps
+                .filter(|_| self.reports)
+                .map(|pace| self.key_pace(job.frame_id, pace));
             self.scale.on_keyframe(
                 job.scale_permille,
                 u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
@@ -2041,10 +2066,17 @@ impl MediaSender {
         self.adapt_profile(feedback.loss_permille);
         // 画面停下了：半分辨率时在后台送原尺寸的关键帧（补清晰）
         let key_pending = self.key_pending();
-        if self
-            .scale
-            .on_idle_with_receipt(now, self.rate_bps(), key_pending, clean, payload_bps)
+        if let Some(cause) =
+            self.scale
+                .on_idle_with_receipt(now, self.rate_bps(), key_pending, clean, payload_bps)
         {
+            // 只认同一份报告中该原片组的容量。节奏导出的下界不能反过来约束发包。
+            self.restore_pace = self.network.frame_observation().filter(|sample| {
+                cause == crate::scale::IdleCause::Receipt
+                    && sample.frame == feedback.floor
+                    && sample.available_at == now
+                    && sample.kind == crate::estimator::FrameEvidence::Capacity
+            });
             self.refresh.restore = true;
             self.event("编码分辨率升回原尺寸：画面停下了，后台送原尺寸关键帧".to_owned());
         }
