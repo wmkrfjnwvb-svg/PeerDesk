@@ -105,9 +105,17 @@ struct Record {
 #[derive(Debug, Clone, Default)]
 pub struct FramePath {
     rows: BTreeMap<u32, Record>,
+    pub departures: Option<crate::departures::Departures>,
 }
 
 impl FramePath {
+    pub(crate) fn new(trace_departures: bool) -> Self {
+        Self {
+            departures: trace_departures.then(crate::departures::Departures::default),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn inline(
         &mut self,
         id: u32,
