@@ -123,15 +123,25 @@ fn blend(old: &Screen, new: &Screen, delta: u8) -> Screen {
     let mut incoming = new.pixels().iter();
     for y in 0..out.height() {
         for (a, b) in out.row_mut(0, y, old.width()).iter_mut().zip(&mut incoming) {
-            let channel = |shift: u32| {
-                let left = (*a >> shift) & 255;
-                let right = (*b >> shift) & 255;
-                ((left * (1024 - weight) + right * weight + 512) >> 10) << shift
-            };
-            *a = channel(0) | channel(8) | channel(16);
+            *a = mix_rgb(*a, *b, weight);
         }
     }
     out
+}
+
+// 每色的加权和最大为 255 × 1024 + 512 < 2^18。每隔 20 位放一色，
+// 三路乘加互不进位，舍入和逐色计算完全一致。最高一色也不会溢出 u64。
+fn mix_rgb(old: u32, new: u32, weight: u32) -> u32 {
+    let spread = |pixel: u32| {
+        u64::from(pixel & 0xff)
+            | (u64::from(pixel & 0xff00) << 12)
+            | (u64::from(pixel & 0xff0000) << 24)
+    };
+    let bias = 512 * (1 + (1 << 20) + (1 << 40));
+    let mixed =
+        (spread(old) * u64::from(1024 - weight) + spread(new) * u64::from(weight) + bias) >> 10;
+    let rgb = (mixed & 0xff) | ((mixed >> 12) & 0xff00) | ((mixed >> 24) & 0xff0000);
+    u32::try_from(rgb).unwrap_or_default()
 }
 
 fn weight_for(delta: u8) -> u32 {
