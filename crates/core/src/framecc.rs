@@ -537,6 +537,32 @@ impl FrameCc {
             .max_by_key(|s| (s.last_arrived_send, Self::service_key(s)));
     }
 
+    /// 运行中短组只按逐帧上限使用。到达报告的逐包时间决定跨度，不能从回报时刻推断。
+    #[cfg(feature = "h264-small-frame-probe")]
+    fn finish_small_probe(&mut self, now: Time, id: u32, span: &Span) {
+        let before = (self.capacity_bps, self.jitter_us);
+        let result = match Self::rates(span) {
+            _ if span.arrived < MIN_ARRIVED_TO_RAISE || span.arrived != span.sent => {
+                Err(UnusedWhy::TooFew)
+            }
+            Some((send, recv, _, _)) if send < MIN_SPAN_US || recv < MIN_SPAN_US => {
+                Err(UnusedWhy::ShortSpan)
+            }
+            _ => self.classify(span),
+        };
+        let outcome = Self::outcome_of(result, span, false);
+        if let Ok(sample) = result {
+            self.on_sample(sample);
+        }
+        let bound = if result.is_ok() {
+            Self::bound(span).unwrap_or(0)
+        } else {
+            0
+        };
+        self.probe_results.push((id, bound));
+        self.note_measure(now, true, id, span, outcome, before);
+    }
+
     /// 探测组：包都对上了、最后一个包发出去已经 [`PROBE_SETTLE_US`]（这一组不会再有包）就测完。
     /// 收到报告时和定时（[`RateEstimator::on_tick`]）都查：只在报告里查的话，最后一份报告比“最后一个包之后
     /// 30 ms”早到时，这一组要等下一份报告才测完；可探测时不出帧，接收端没有新包就不发反馈，结果一直等到
@@ -552,6 +578,11 @@ impl FrameCc {
             .collect();
         for id in finished {
             if let Some(span) = self.probes.remove(&id) {
+                #[cfg(feature = "h264-small-frame-probe")]
+                if id / crate::cc::probe::RUN_PROBE_ID_BASE == 1 {
+                    self.finish_small_probe(now, id, &span);
+                    continue;
+                }
                 if let Some(recv) = span.last_recv.zip(span.first_recv).map(|(l, f)| l.since(f)) {
                     if recv > 0 && span.received > 0 {
                         self.probe_results
@@ -1504,7 +1535,7 @@ mod tests {
     #[test]
     fn small_frame_probe_needs_distinct_departures_and_delivery() {
         let mut c = FrameCc::new(Profile::STABLE, 200_000, 100_000, 200_000_000);
-        let group = 0x2000_0001;
+        let group = crate::cc::probe::RUN_PROBE_ID_BASE | 1;
         for (sent, recv) in [(18_000, 250), (0, 10_000)] {
             probe_train(&mut c, group, 3, sent, recv);
             assert_eq!(c.capacity_bps(), 200_000);

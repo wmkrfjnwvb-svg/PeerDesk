@@ -14,6 +14,8 @@ mod flight;
 mod network;
 pub mod repair;
 pub mod reports;
+#[cfg(feature = "h264-small-frame-probe")]
+mod small_frame;
 pub use flight::Pending;
 use network::{Effects, Network};
 
@@ -351,7 +353,7 @@ pub struct ProbeStats {
     /// 见 [`Self::start_bytes`]。
     pub run_bytes: u64,
     /// 运行中探测发出的轮数（待发时就中止的不算），核实和周期各几轮。运行中探测是已经删掉的 classic-v1 的机制，
-    /// frame-v1 不发：`run_*`、`verify_rounds`、`periodic_rounds` 恒为 0，字段留着只是为了批量运行器的 CSV 列和
+    /// 默认 frame-v1 不发：`run_*`、`verify_rounds`、`periodic_rounds` 恒为 0，字段留着只是为了批量运行器的 CSV 列和
     /// 端到端指纹的格式不变（下一步和 `RateState` 一起删，那一步指纹要重录）。
     pub run_sent: u32,
     /// 见 [`Self::run_sent`]。
@@ -538,9 +540,9 @@ const START_PROBE_WAIT_MAX_US: u64 = 2_000_000;
 /// 静止探测发出之后这么久（微秒）没有结果算超时（收不齐的组，接收端要等两份没有新包的反馈才结算，
 /// 静止时反馈 1 秒一份，所以最晚约 2 秒多）。
 const IDLE_PROBE_TIMEOUT_US: u64 = 3_000_000;
-/// 运行中探测的组号从这里起（和起步、静止探测的组号分开）。发送端已经不发运行中探测了（只有旧估计器用它），
-/// 接收端还认这个号段：旧的被控端发来的探测组，结果照样带组号发回去。
-const RUN_PROBE_ID_BASE: u32 = 0x2000_0000;
+// 运行中探测的组号从这里起（和起步、静止探测的组号分开）。默认发送端不发，小帧测量实验复用此号段。
+// 接收端还认这个号段：旧的被控端发来的探测组，结果照样带组号发回去。
+use crate::cc::probe::RUN_PROBE_ID_BASE;
 
 /// 起步探测的进度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,6 +626,8 @@ pub struct MediaSender {
     /// 用到达报告（双方都支持、估计器要它）。
     reports: bool,
     /// 静止时探测（见 [`Self::set_idle_probe`]）：下一次探测的时刻、到下一次的间隔、等结果的那一组。
+    #[cfg(feature = "h264-small-frame-probe")]
+    pressure: small_frame::Pressure,
     idle_probe: bool,
     next_probe: Option<Time>,
     probe_gap: u64,
@@ -699,6 +703,8 @@ impl MediaSender {
             events: Vec::new(),
             clock: Time::ZERO,
             reports: false,
+            #[cfg(feature = "h264-small-frame-probe")]
+            pressure: small_frame::Pressure::default(),
             idle_probe: false,
             next_probe: None,
             probe_gap: IDLE_PROBE_FIRST_US.saturating_mul(2),
@@ -871,6 +877,8 @@ impl MediaSender {
             self.probing_late = true;
             self.idle_verdict(ProbeVerdict::TimedOut, "到时间没有结果");
         }
+        #[cfg(feature = "h264-small-frame-probe")]
+        self.check_small_frames(now);
         if self.idle_probe && self.next_probe.is_some_and(|t| now >= t) {
             self.stats.probes.idle_sent = self.stats.probes.idle_sent.saturating_add(1);
             self.probing_at = now;
@@ -995,6 +1003,8 @@ impl MediaSender {
         self.events
             .extend(effects.notes.into_iter().map(|note| (now, note)));
         for (id, bps) in effects.probes {
+            #[cfg(feature = "h264-small-frame-probe")]
+            self.finish_small_probe(id, Some(bps));
             if id & START_PROBE_ID_BASE != 0 {
                 self.start_probe_result(now, bps);
             }
@@ -1099,6 +1109,10 @@ impl MediaSender {
     /// 一小时的静止约 1 MB（中继流量是成本）。
     pub fn set_idle_probe(&mut self, on: bool) {
         self.idle_probe = on && self.network.wants_idle_probe();
+        #[cfg(feature = "h264-small-frame-probe")]
+        if self.idle_probe {
+            self.observe_delivery();
+        }
     }
 
     /// 取走要发的探测组（交给节奏器）。
@@ -1521,6 +1535,10 @@ impl MediaSender {
 
     /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
     pub fn delivery_path_changed(&mut self, now: Time) {
+        #[cfg(feature = "h264-small-frame-probe")]
+        {
+            self.pressure = small_frame::Pressure::default();
+        }
         self.network.path_changed(now);
     }
 
@@ -1610,9 +1628,9 @@ impl MediaSender {
             encoded.qp,
         );
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
-        if encoded.payload.len().saturating_mul(1000)
-            >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)
-        {
+        let near_budget = encoded.payload.len().saturating_mul(1000)
+            >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE);
+        if near_budget {
             self.net_event(now, NetCause::FrameNearBudget);
         }
         if let Some(change) = self.governor.take_change() {
@@ -1664,6 +1682,8 @@ impl MediaSender {
             hint.pack(&mut first.data);
         }
         let data_count = packets.len();
+        #[cfg(feature = "h264-small-frame-probe")]
+        self.record_small_frame(now, data_count, encoded.key, near_budget);
         if let (Some(ring), Ok((header, _))) = (
             &mut self.stage_identities,
             FrameHeader::parse(&encoded.payload),
@@ -2517,8 +2537,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod held_chain;
-    mod small_frame;
     mod idle_restore;
+    mod small_frame;
     mod stage_feedback;
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。

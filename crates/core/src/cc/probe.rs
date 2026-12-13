@@ -2,6 +2,8 @@
 //! 发送端按到达报告算出链路能不能撑住这个速率（起步探测、静止探测，见 [`crate::media::MediaSender`]；
 //! 测量见 [`crate::framecc`]）。
 
+pub(crate) const RUN_PROBE_ID_BASE: u32 = 0x2000_0000;
+
 /// 探测包的大小（字节）。
 pub const PROBE_PACKET_BYTES: u32 = 1200;
 
