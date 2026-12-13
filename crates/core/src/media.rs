@@ -1298,7 +1298,7 @@ impl MediaSender {
         }
         let mut frames = self.flight.frames();
         let active = frames.next()?;
-        if active.id <= self.last_key || frames.next().is_some() {
+        if !active.interior || active.id <= self.last_key || frames.next().is_some() {
             return None;
         }
         // 同一个码率窗口已经允许发送这笔开销，不能按接收进度在窗口内重复支取。
@@ -5037,6 +5037,24 @@ mod tests {
             let different = Arc::new(Screen::new(16, 16, 2));
             let changed = source.for_frame(3, &different, Some(&coded));
             assert!(flight::Layout::from_packets(prior, changed).is_some());
+        }
+
+        #[test]
+        fn a_growing_contiguous_prefix_spends_no_motion_allowance() {
+            let mut tx = pending();
+            tx.flight
+                .report(Time(110_000), &[(2, 20)], &[(2, 20), (2, 21)]);
+            assert_eq!(tx.admission(Time(115_000)).recent_bytes, 10_180);
+            tx.flight.report(Time(116_000), &[(2, 21)], &[(2, 15)]);
+            assert_eq!(tx.admission(Time(117_000)).recent_bytes, 5 * 400);
+        }
+
+        #[test]
+        fn progress_and_a_hole_from_different_reports_cannot_be_joined() {
+            let mut tx = pending();
+            tx.flight.report(Time(110_000), &[(2, 20)], &[]);
+            tx.flight.report(Time(111_000), &[], &[(2, 3)]);
+            assert_eq!(tx.admission(Time(112_000)).recent_bytes, 10_180);
         }
 
         #[test]

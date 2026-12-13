@@ -41,6 +41,9 @@ pub struct Pending {
     pub body_bytes: u64,
     pub progress: Option<(Time, u16)>,
     pub requested: Option<Time>,
+    /// 本次进度仍请求低序号原片，说明已有更靠后的原片或校验先到。
+    #[cfg(feature = "h264-flight-progress")]
+    pub interior: bool,
 }
 
 #[derive(Default, Debug)]
@@ -54,6 +57,8 @@ impl Flight {
             body_bytes,
             progress: None,
             requested: None,
+            #[cfg(feature = "h264-flight-progress")]
+            interior: false,
         });
     }
 
@@ -62,6 +67,11 @@ impl Flight {
             if let Some(frame) = self.0.iter_mut().find(|f| f.id == id) {
                 if frame.progress.is_none_or(|(_, old)| count > old) {
                     frame.progress = Some((now, count));
+                    #[cfg(feature = "h264-flight-progress")]
+                    {
+                        frame.interior =
+                            requests.iter().any(|&(f, index)| f == id && index < count);
+                    }
                 }
             }
         }
