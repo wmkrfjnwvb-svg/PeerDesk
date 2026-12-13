@@ -85,13 +85,7 @@ pub(super) fn compose(
         let len = edge(w, x + 1) - start;
         let lines = edge(h, y)..edge(h, y + 1);
         if let Some(diff) = delta {
-            let weight = super::weight_for(diff);
-            for line in lines {
-                let new = output.row_mut(start, line, len);
-                for (target, old) in new.iter_mut().zip(anchor.row(start, line, len)) {
-                    *target = super::mix_rgb(*old, *target, weight);
-                }
-            }
+            super::detail::blend(anchor, &mut output, start..start + len, lines, diff);
         } else {
             let stored = Arc::make_mut(anchor);
             for line in lines {

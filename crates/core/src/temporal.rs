@@ -1,4 +1,5 @@
 //! H.264 同源恢复实验。仅协商后的两端才可使用紧凑头。
+mod detail;
 mod region;
 use crate::screen::Screen;
 use region::Damage;
@@ -240,8 +241,8 @@ fn weight_for(delta: u8) -> u32 {
     // 2^(r/6) 的 Q16 表，r 为 QP 差除以 6 的余数。各架构上取整一致。
     let steps = [65_536u32, 73_562, 82_570, 92_682, 104_032, 116_772];
     let base = steps.get(usize::from(delta % 6)).copied().unwrap_or(65_536);
-    let denominator = 65_536 + (base << (delta / 6));
-    (1024 * 65_536 + denominator / 2) / denominator
+    let denominator = 65_536 + (u64::from(base) << (delta / 6));
+    u32::try_from((1024 * 65_536 + denominator / 2) / denominator).unwrap_or_default()
 }
 
 #[cfg(test)]
