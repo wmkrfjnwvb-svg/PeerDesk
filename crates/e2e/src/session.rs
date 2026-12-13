@@ -797,6 +797,9 @@ impl<'a> Pair<'a> {
                 if let Some(path) = &mut self.frame_path {
                     let after = self.tx.stats();
                     if after.frames != before.frames {
+                        if let Some(log) = &mut path.departures {
+                            log.debug.publish(now, after.frames, &self.tx, &out);
+                        }
                         path.inline(
                             after.frames,
                             now,
@@ -915,6 +918,10 @@ impl<'a> Pair<'a> {
             );
         }
         if self.tx.stats().frames != before.frames {
+            if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                log.debug
+                    .publish(self.now, pending.job.frame_id, &self.tx, &out);
+            }
             if let Encoding::Delayed { captures, .. } = &mut self.encoding {
                 captures.insert(pending.job.frame_id, pending.job.started);
             }
@@ -1034,9 +1041,17 @@ impl<'a> Pair<'a> {
                 .frame_path
                 .as_ref()
                 .and_then(|_| self.tx.oldest_unacked());
+            let snapshot = self
+                .frame_path
+                .as_ref()
+                .and_then(|p| p.departures.as_ref())
+                .map(|_| frame_path::debug::Control::read(&self.tx));
             let again = self.tx.on_feedback_datagram(now, body).unwrap_or_default();
             if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
                 trace.receipts.processed(now, header.seq, oldest, &again);
+                if let Some(before) = snapshot {
+                    trace.debug.feedback(now, header.seq, before, &self.tx);
+                }
             }
             if let (Some(path), Some(first), Some(obs)) =
                 (&mut self.frame_path, oldest, self.tx.last_observation())
@@ -1098,6 +1113,11 @@ impl<'a> Pair<'a> {
         self.flow.received(now, size, now.since(header.send_time));
         let receiving = self.profile.start();
         let before = self.rx.stats();
+        let snapshot = self
+            .frame_path
+            .as_ref()
+            .and_then(|p| p.departures.as_ref())
+            .map(|_| frame_path::debug::Receive::read(&self.rx));
         let got = if let Some(decoding) = self.decoding.as_mut() {
             // 保持产品语义：现在完成组帧并记录 ACK，CPU 队列稍后才完成。
             if let Ok(jobs) =
@@ -1112,6 +1132,12 @@ impl<'a> Pair<'a> {
         };
         // 这个包让几帧收齐了：每帧到齐要多久（收齐的帧数和用时之和的增量；一次收齐几帧时取平均）
         let after = self.rx.stats();
+        if let (Some(before), Some(log)) = (
+            snapshot,
+            self.frame_path.as_mut().and_then(|p| p.departures.as_mut()),
+        ) {
+            log.debug.receive(now, header.seq, before, &self.rx);
+        }
         let frames = after.assembled.saturating_sub(before.assembled);
         if frames > 0 {
             let us = after.assembly_us_sum.saturating_sub(before.assembly_us_sum);
@@ -1154,6 +1180,13 @@ impl<'a> Pair<'a> {
     fn release_decoded(&mut self) -> Result<(), Error> {
         let completion = self.decoding.as_mut().and_then(|d| d.complete(self.now));
         if let Some((frame_id, result)) = completion {
+            if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                log.debug.completed(
+                    self.now,
+                    frame_id,
+                    result.as_ref().map(Option::is_some).map_err(|_| ()),
+                );
+            }
             if let Some(record) = self
                 .decode_summary
                 .records
@@ -1243,6 +1276,9 @@ impl<'a> Pair<'a> {
         }
         if let Some(path) = &mut self.frame_path {
             path.shown(now, frame_id, p, trigger);
+            if let Some(log) = &mut path.departures {
+                log.debug.display(now, frame_id, trigger);
+            }
         }
         self.first_shown_psnr.get_or_insert(p);
         if p.is_finite() {
@@ -1901,7 +1937,10 @@ mod tests {
             let count = |key| events.iter().filter(|e| e.1 == key).count();
             assert!(count("publish") > 1 && count("feedback") > 0);
             assert!(count("receive") > 0);
-            assert_eq!(count("display"), traced.phases[0].frames_shown as usize);
+            assert_eq!(
+                count("display"),
+                usize::try_from(traced.phases[0].frames_shown).unwrap()
+            );
             assert!(rows.contains("loss_permille=") && rows.contains("parity="));
         }
     }

@@ -8,6 +8,7 @@ use std::io::{self, Write};
 /// 每个会话按出队批次保存一次账目，不复制帧体或分片内容。
 #[derive(Debug, Clone, Default)]
 pub struct Departures {
+    pub debug: crate::frame_path::debug::DebugLog,
     batches: Vec<Batch>,
     attempts: Vec<Attempt>,
     arrivals: Vec<(u32, Time)>,
