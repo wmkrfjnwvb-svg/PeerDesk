@@ -79,6 +79,25 @@ def first_effects(old, v1):
     return dict(task_us=first("E"), output_us=first("output"), send_us=first("S"))
 
 
+def first_probe_in_key(rows):
+    """首个探测包前后必须有同一关键帧的原片。返回两原片的发送间隔，含正常节奏。"""
+    key = previous = probe = None
+    for at, kind, line in rows:
+        fields = line.split(",")
+        if kind == "E" and fields[-1] == "true" and int(fields[11]):
+            key, previous = fields[1], None
+        if kind != "S":
+            continue
+        if probe is None and fields[5].startswith("Probe("):
+            probe = at
+        if fields[5] == "Media" and fields[2] == key:
+            if probe is None:
+                previous = at
+            elif previous is not None:
+                return probe, at - previous
+    return probe, None
+
+
 def origin(folder, key):
     events = [read_events(folder / arm / (key + ".log")) for arm in ARMS]
     ends = {end for _, end in events}
@@ -86,6 +105,8 @@ def origin(folder, key):
         raise ValueError(f"{key} 五组停止时刻不同 {ends}")
     rows = [arm for arm, _ in events]
     when, kind, factor, equal = identify(*rows)
+    old_probe, old_gap = first_probe_in_key(rows[0])
+    v1_probe, v1_gap = first_probe_in_key(rows[1])
     index, _ = mismatch(*rows[:2])
 
     def row_at(arm):
@@ -94,6 +115,8 @@ def origin(folder, key):
     return dict(end_us=ends.pop(), first_us=when, first_kind=kind, first_restored_by=factor,
                 count_match_prefix=int(rows[2] == rows[0]), arrival_match_prefix=int(rows[3] == rows[0]),
                 both_match_prefix=int(equal), **first_effects(*rows[:2]),
+                old_probe_us=old_probe, v1_probe_us=v1_probe,
+                old_split_gap_us=old_gap, v1_split_gap_us=v1_gap,
                 old_event=row_at(rows[0]), v1_event=row_at(rows[1]))
 
 
