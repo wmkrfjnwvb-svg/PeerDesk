@@ -1759,7 +1759,10 @@ impl MediaSender {
             frame: frame_id,
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)
-            } else if !encoded.key && job.burst_limit.is_some() && self.can_follow_repair(now) {
+            } else if !encoded.key && job.burst_limit.is_some() && self.last_frame == self.last_key
+            {
+                // 这项任务已在开编时取得额度。编码期间的确认可以结清旧参考，
+                // 不能结清还没发布的新帧。后续受限任务也不会再次借用。
                 FollowingCapture::Borrowed
             } else {
                 FollowingCapture::WaitForAck
