@@ -1,0 +1,11 @@
+ms-09235 seed=12 max_wait_ms 139.8 → 168.3
+ms-09235 seed=12 probe_bytes 0 → 9600
+ms-09235 seed=12 retransmitted 622 → 630
+ms-09235 seed=12 rate_cuts 19 → 30
+ms-09235 seed=12 picture_latency_p50_ms 28.7 → 29.5
+ms-09235 seed=12 picture_latency_p95_ms 87.6 → 109.2
+ms-09235 seed=12 rate_time_p50_kbps 6364 → 6296
+ms-09235 seed=12 rate_time_p5_kbps 4926 → 4185
+ms-09235 seed=12 frames 557 → 530
+ms-09235 seed=12 sharp_ms[9] 0 → 34
+10 项退化，拒绝通过
