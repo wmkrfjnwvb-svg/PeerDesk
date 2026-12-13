@@ -316,8 +316,13 @@ impl CodecKind {
 }
 
 fn new_software_encoder(s: &Scenario) -> Box<dyn VideoEncoder> {
+    let encoder = H264Encoder::with_max_bps(s.fps, s.max_bps);
+    #[cfg(feature = "h264-main-lab")]
+    let encoder = encoder.with_soft_backend(Box::new(
+        peerdesk_media::soft::OpenH264Backend::main_for_lab(),
+    ));
     Box::new(
-        H264Encoder::with_max_bps(s.fps, s.max_bps)
+        encoder
             .with_policy(&s.policy)
             .with_hardware(software_only)
             .with_native_start(),
