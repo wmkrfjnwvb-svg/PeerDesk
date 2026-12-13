@@ -6,6 +6,48 @@ Khairy 等，[arXiv:2403.06324](https://arxiv.org/abs/2403.06324)，
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。修改和授权说明见 [第三方声明](../../../../THIRD_PARTY_NOTICES.md)。
 使用摘录时须保留署名、来源、许可和修改说明。
 
+## 新工作区从这里开始
+
+在仓库根目录运行。**日常回归只需仓库中的文件。** 生成场景需要 Python 3.10 或更新版本的标准库。真实 H.264 回放另需仓库的 Rust 构建环境。避免复用输出目录，所有示例都创建新目录。
+
+```sh
+# Generate inputs only. This does not build or measure the application.
+python3 -I scripts/mmsys_suite.py target/ms24-inputs
+
+# Measure the current revision. Use the actual executable path if CARGO_TARGET_DIR is set.
+cargo build --release --locked -p peerdesk-e2e --example desktop_metrics
+python3 -I scripts/mmsys_suite.py target/ms24-before --metrics target/release/examples/desktop_metrics
+
+# After a change, rebuild the executable and compare against the saved revision.
+cargo build --release --locked -p peerdesk-e2e --example desktop_metrics
+python3 -I scripts/mmsys_suite.py target/ms24-after --metrics target/release/examples/desktop_metrics --against target/ms24-before
+```
+
+[一键脚本](../../../../scripts/mmsys_suite.py)按原来三组场景的世界文件和清单核对 SHA-256，再运行编解码器。每组每个阶段保留一行。输出目录的 `wan/`、`office/`、`fps/` 保存世界和清单，测量后同级生成 `wan.csv`、`office.csv`、`fps.csv`。
+
+|组别|世界数 / 阶段数|来源与负载|
+|---|---:|---|
+|wan|75 / 75|75 段配对真值，1440×900、30 fps、180 ms 往返，静止 10 秒，模拟编码中位耗时 150 ms|
+|office|20 / 80|四段配对真值和一段合成组合，30 或 60 fps，50 或 180 ms 往返，静止、打字、滚动、拖动共 16 秒|
+|fps|35 / 35|两段配对真值和五档合成容量，30、60、144、240、360 fps，运动 4 秒。20 至 1000 Mbps 为压力输入|
+
+只有传入 `--against` 才做验收。比较退出码 0 表示三组通过，1 表示指标退步或违反绝对门槛，2 表示缺测、输入不匹配或执行错误。三组分别输出，不因第一组失败而略过后续比较。缺失清晰时刻或零显示不填零。启动组保留现有更严格的 1 秒、38 dB、首显即清晰及模糊少于 500 ms 的检查。显示时效和屏幕实际呈现需另验。**不得替换旧 144 场冻结基准**。详见[研究和对照](../../../../docs/roadmap/00-network.md)。
+
+## 扩展开发集
+
+默认 `cases.csv` 和 `links.csv` 含 75 个代表窗口。[dev](dev/) 另含全部 6,716 通开发样本各一个 40.02 秒名义窗口，包括这 75 个窗口。两个压缩表合计约 3.54 MiB。可以直接读取，无需解压或安装 NumPy。按 `cases.csv.gz` 的 `case`、`kind` 和 `band` 选择小批次，生成器保留规模保护。相同网络形状可能对应多通样本，不能把 6,716 当作独立链路数。
+
+```sh
+# List a batch of capacity drops.
+python3 -I -c 'import csv,gzip; f=gzip.open("crates/e2e/traces/mmsys24/dev/cases.csv.gz","rt"); print(",".join([r["case"] for r in csv.DictReader(f) if r["kind"]=="drop4"][:10]))'
+# Generate selected calls straight from CSV.gz.
+python3 -I scripts/mmsys_worlds.py --catalog crates/e2e/traces/mmsys24/dev --out target/ms24-extra --cases ms24-00000,ms24-00098 --workload office --seconds 4
+# Check frozen input identities and failure handling.
+python3 -I scripts/test_mmsys_suite.py
+```
+
+`dev/cases.csv.gz` 有 6,716 行元数据，`dev/links.csv.gz` 有 764,377 行链路变化，均不计表头。测试锁定解压后的 SHA-256。保留 1,982 通独立留出和 707 通与旧样本同组的记录在开发包之外。原始 ZIP、完整通话、私有索引和用户日志均未提交。
+
 ## 输入与单位
 
 三块原始数据分别有 4,000、4,000 和 1,405 通。原始 JSON 的 SHA-256 唯一，预览包重复的 15 通不再计入。
@@ -29,7 +71,7 @@ Khairy 等，[arXiv:2403.06324](https://arxiv.org/abs/2403.06324)，
   另取最大升降、最高平均损失、最高和最低容量及完全丢包时间最长的通话，按 ID 去重。
   75 个开发窗口覆盖 18 类、9 个带宽档。分层样本不能用于估计用户中遇到故障的比例。
 
-## 隔离和复现
+## 分区与从原始包重建
 
 取整后只比较变化序列，忽略末尾恒定值持续时间，有 5,219 种。原 24 通整段变化逐点吻合。
 相同整段序列或相同截窗通过传递关系分组。与旧 24 通同组的 707 通标为 legacy。
@@ -43,7 +85,7 @@ Khairy 等，[arXiv:2403.06324](https://arxiv.org/abs/2403.06324)，
 ```sh
 python3 -I scripts/pack_mmsys.py /data/emulated_dataset
 python3 -I scripts/mmsys_catalog.py /data/emulated_dataset/mmsys-export/mmsys-part-001.zip \
-  --out /tmp/dev-catalog --index /tmp/private-index.csv
+  --out /tmp/dev-catalog --dev-windows /tmp/dev-windows --index /tmp/private-index.csv
 cmp /tmp/dev-catalog/cases.csv crates/e2e/traces/mmsys24/cases.csv
 cmp /tmp/dev-catalog/links.csv crates/e2e/traces/mmsys24/links.csv
 python3 -I scripts/test_mmsys_catalog.py

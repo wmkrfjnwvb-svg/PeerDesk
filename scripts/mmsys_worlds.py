@@ -14,6 +14,7 @@ desktop_metrics for rates. Join manifest.csv to measurements by name.
 """
 import argparse
 import csv
+import gzip
 from dataclasses import dataclass
 from itertools import product
 from math import prod
@@ -62,7 +63,10 @@ def items(arg, parse=str):
 
 
 def columns(path, required):
-    with path.open(encoding="utf-8", newline="") as f:
+    packed = path.with_suffix(".csv.gz")
+    source = path if path.exists() else packed
+    reader_fn = gzip.open if source == packed else open
+    with reader_fn(source, "rt", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f, strict=True)
         fields = reader.fieldnames or []
         if not set(required.split()) <= set(fields) or len(fields) != len(set(fields)):
@@ -235,7 +239,7 @@ def main():
     try:
         args.seconds = number(args.seconds, "seconds", 1, 120)
         generate(args)
-    except (ValueError, OSError, csv.Error) as exc:
+    except (ValueError, OSError, EOFError, csv.Error) as exc:
         p.error(str(exc))
 
 

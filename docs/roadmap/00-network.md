@@ -4,7 +4,7 @@
 
 [微软 MMSys 2024 带宽估计挑战赛](https://github.com/microsoft/RL4BandwidthEstimationChallenge) 的 Azure emulated 数据提供两路配对真值。引用 Khairy 等，[arXiv:2403.06324](https://arxiv.org/abs/2403.06324)，数据按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用。
 [时间轴研究](../research/Q-redesign/data-m0-ms24.md) 解释了为何只能用名义 60 ms。
-[抽样代码与数据说明](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/6fd9379/crates/e2e/traces/mmsys24) 列出转换、许可和复验命令。
+[抽样代码与数据说明](../../crates/e2e/traces/mmsys24/README.md) 列出转换、许可和复验命令。
 
 |量|完整包|旧 24 通|
 |---|---:|---:|
@@ -36,7 +36,7 @@
 
 ### 可复现命令
 
-在上述分支运行。新目录必须不存在。为节省篇幅下列命令省略构建缓存位置。
+数据和测量工具已单独纳入 `v1-codex`。在仓库根目录执行 `python3 -I scripts/mmsys_suite.py target/ms24-inputs`，可从已有数据复建 130 个世界并自动核对输入身份。真实编解码、前后版本对照及扩展开发集的取法见[使用说明](../../crates/e2e/traces/mmsys24/README.md)。以下为分步命令，使用未创建过的输出目录。
 
 ```sh
 cargo build --release --locked -p peerdesk-e2e --example desktop_metrics

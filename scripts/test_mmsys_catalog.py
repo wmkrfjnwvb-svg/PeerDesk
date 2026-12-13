@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 import csv
 from dataclasses import replace
+import gzip
 import hashlib
 import io
 import json
@@ -160,6 +161,21 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(load_csv(index)[0]["schedule_sha256"], c.shape)
         self.assertEqual(load_csv(out / "cases.csv")[0]["start_step"], "700")
         self.assertEqual([r["at_ms"] for r in load_csv(out / "links.csv")], ["0", "6000"])
+
+    def test_only_dev_windows_are_packaged_and_identical_to_plain_csv(self):
+        base = m.analyze("00000", fixture())
+        dev = [replace(base, split="dev"), replace(base, call_id="00003", split="dev")]
+        excluded = [replace(base, call_id="00001", split="legacy"),
+                    replace(base, call_id="00002", split="holdout")]
+        m.write(self.root / "plain", dev)
+        for out in ("one", "two"):
+            m.write_dev(self.root / out, dev + excluded)
+        for name in ("cases.csv", "links.csv"):
+            packed = (self.root / "one" / (name + ".gz")).read_bytes()
+            self.assertEqual(gzip.decompress(packed), (self.root / "plain" / name).read_bytes())
+            self.assertEqual(packed, (self.root / "two" / (name + ".gz")).read_bytes())
+        with self.assertRaises(FileExistsError):
+            m.write_dev(self.root / "one", dev)
 
     def test_committed_windows_are_unique_sorted_and_replayable(self):
         root = m.TRACES / "mmsys24"

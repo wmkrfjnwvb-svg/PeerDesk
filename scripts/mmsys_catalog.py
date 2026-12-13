@@ -4,10 +4,13 @@ import argparse
 from collections import Counter, defaultdict
 import csv
 from dataclasses import dataclass
+import gzip
 import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
+import tempfile
 from zipfile import ZipFile
 
 import numpy as np
@@ -237,10 +240,24 @@ def write(out, calls):
           ((c.case, t * STEP_MS, cap, loss) for c in calls for t, cap, loss in c.excerpt))
 
 
+def write_dev(out, calls):
+    """Publish only the quantized development windows, in the usual two-table format."""
+    out.mkdir(parents=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "dev"
+        write(folder, [c for c in calls if c.split == "dev"])
+        for name in ("cases.csv", "links.csv"):
+            with (folder / name).open("rb") as src, (out / (name + ".gz")).open("xb") as dst:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=dst, mtime=0) as packed:
+                    shutil.copyfileobj(src, packed)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help="Full mmsys-part-001.zip export")
     parser.add_argument("--out", type=Path, required=True, help="New output directory")
+    parser.add_argument("--dev-windows", type=Path,
+                        help="Also write all development excerpts as CSV.gz in a new directory")
     parser.add_argument("--index", type=Path, help="Optional private full call index")
     parser.add_argument("--split", choices=["dev", "holdout"], default="dev")
     parser.add_argument("--ids", help="Optional comma-separated five-digit call IDs in this split")
@@ -250,6 +267,8 @@ def main():
     partition(calls, legacy)
     selected = select(calls, args.split, args.ids)
     write(args.out, selected)
+    if args.dev_windows:
+        write_dev(args.dev_windows, calls)
     if args.index:
         table(args.index, "call_id split kind band valid total start_step median_bps mean_loss_pct "
               "peak_loss_permille drop_factor rise_factor schedule_sha256 excerpt_sha256 source_sha256",

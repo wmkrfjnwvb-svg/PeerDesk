@@ -1,5 +1,6 @@
 """Offline CLI tests. Run with python3 -I scripts/test_mmsys_worlds.py."""
 import csv
+import gzip
 from pathlib import Path
 import subprocess
 import sys
@@ -54,6 +55,24 @@ class WorldTests(unittest.TestCase):
             self.assertEqual(row["file"], row["name"] + ".world")
             self.assertEqual(world(folder / row["file"])["name"], row["name"])
         return rows
+
+    def test_gzip_catalog_matches_uncompressed_worlds(self):
+        args = ("--cases", "ms24-00098,ms24-00099")
+        expected = self.generate(*args)
+        for name in ("cases.csv", "links.csv"):
+            path = self.root / name
+            path.with_suffix(".csv.gz").write_bytes(gzip.compress(path.read_bytes()))
+            path.rename(self.root / (name + ".saved"))
+        self.assertEqual(expected, self.generate(*args, out="packed"))
+        for path in (self.root / "worlds").iterdir():
+            self.assertEqual(path.read_bytes(), (self.root / "packed" / path.name).read_bytes())
+
+    def test_truncated_compressed_input_fails_before_writing_worlds(self):
+        path = self.root / "links.csv"
+        path.with_suffix(".csv.gz").write_bytes(gzip.compress(path.read_bytes())[:-5])
+        path.rename(self.root / "original")
+        self.generate("--cases", "ms24-00098", error="Compressed file ended")
+        self.assertFalse((self.root / "worlds").exists())
 
     def test_matrix_preserves_profiles_and_clocks(self):
         args = ("--cases", "ms24-00098", "--fps", "30,60,144,240,360",
