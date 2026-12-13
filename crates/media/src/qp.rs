@@ -617,6 +617,29 @@ mod tests {
     }
 
     #[test]
+    fn price_the_next_motion_residual_with_the_last_real_refinement() {
+        let mut c = QpControl::new(MAX_QP);
+        c.on_frame(Kind::Key, 92_160, 34, P720, Coded::Unknown);
+        c.on_frame(Kind::Change, 6_000, 34, P720, Coded::Unknown);
+        let initial = c.key_bytes(P720, 33) - c.key_bytes(P720, 34);
+        let two = c.key_bytes(P720, 31) - c.key_bytes(P720, 33);
+        let actual = initial / 2;
+        c.on_frame(Kind::Refine, actual, 33, P720, Coded::Unchanged);
+        let target = (two * actual).div_ceil(initial);
+        let ask = |c: &QpControl, bytes| c.next(Kind::Refine, bytes, u64::MAX, P720, None, None);
+        assert_eq!(ask(&c, target - 1), 32);
+        assert_eq!(ask(&c, target), 31, "两档残差已在当前预算内");
+        c.set_refine_step(Some(two - 1));
+        assert_eq!(ask(&c, target), 32, "不放大链路单步上限");
+        c.set_refine_step(None);
+        c.on_frame(Kind::Change, 6_000, 33, P720, Coded::Unknown);
+        assert_eq!(ask(&c, target), 32, "新输入不借上幅图的残差");
+        c.on_frame(Kind::Key, 92_160, 34, P720, Coded::Unknown);
+        c.on_frame(Kind::Refine, actual, 33, P720, Coded::Unchanged);
+        assert_eq!(ask(&c, target), 32, "独立帧重新建立整图模型");
+    }
+
+    #[test]
     fn refine_steps_down_within_budget_until_converged() {
         let mut c = QpControl::new(MAX_QP);
         c.on_frame(Kind::Key, 14_000, 51, P720, Coded::Unknown);
