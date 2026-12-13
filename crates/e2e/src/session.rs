@@ -451,13 +451,8 @@ impl<'a> Pair<'a> {
             (None, _) => (MediaReceiver::detached(Time::ZERO, cfg.deadline_us), None),
         };
         if s.temporal {
-            if s.codec != CodecKind::H264
-                || decoding.is_some()
-                || matches!(encoding, Encoding::Inline)
-            {
-                return Err(Error::InvalidArgument(
-                    "同源对照需要 H.264、非零编码时钟和同步解码",
-                ));
+            if s.codec != CodecKind::H264 || decoding.is_some() {
+                return Err(Error::InvalidArgument("同源对照需要 H.264 和同步解码"));
             }
             rx.enable_rgb_hints();
         }
@@ -732,7 +727,14 @@ impl<'a> Pair<'a> {
                 let before = self.tx.stats();
                 let changed = std::mem::take(&mut self.pending);
                 let encoding = self.profile.start();
-                let out = self.stage.encode(&mut self.tx, now, changed, rtt)?;
+                let out = if let Some(history) = &mut self.source_history {
+                    let CapturedInput::Pixels(rgb) = self.stage.capture_input()? else {
+                        return Err(Error::Inconsistent("同源对照需要 RGB 采集"));
+                    };
+                    self.tx.on_rgb_frame(now, &rgb, changed, rtt, history)?
+                } else {
+                    self.stage.encode(&mut self.tx, now, changed, rtt)?
+                };
                 self.counter.after(self.tx.rate_bps(), self.tx.fps());
                 self.profile.stop(Part::Encode, encoding);
                 if let Some(j) = self.journal.as_mut() {
@@ -827,10 +829,10 @@ impl<'a> Pair<'a> {
         if let (Some(path), Some(encoded)) = (&mut self.frame_path, &pending.encoded) {
             path.encoded(self.now, &pending.job, encoded, pending.timing);
         }
-        let hint = match (&mut self.source_history, &pending.input, &pending.encoded) {
-            (Some(history), CapturedInput::Pixels(rgb), Some(encoded)) => encoded
-                .qp
-                .map(|qp| history.measure(pending.job.frame_id, Arc::clone(rgb), qp)),
+        let hint = match (&mut self.source_history, &pending.input) {
+            (Some(history), CapturedInput::Pixels(rgb)) => {
+                history.for_frame(pending.job.frame_id, rgb, pending.encoded.as_ref())
+            }
             _ => None,
         };
         let out = self.tx.finish_with_hint(
@@ -1764,6 +1766,28 @@ mod tests {
         assert!(o
             .first_picture_ms
             .is_some_and(|ms| ms >= completed_at as f64 / 1000.0));
+    }
+
+    #[test]
+    fn temporal_header_keeps_the_inline_h264_clock_and_ordinary_motion() {
+        let mut s = completion_scenario(
+            "inline-rgb",
+            vec![Phase {
+                action: Action::Scrolling,
+                frames: 18,
+            }],
+            7_000,
+        );
+        s.codec = CodecKind::H264;
+        s.encode_time = encode_time::EncodeTime::Zero;
+        s.trace = true;
+        let ordinary = run(&s).unwrap();
+        s.temporal = true;
+        let candidate = run(&s).unwrap();
+        assert!(candidate.phases[0].frames_shown > 1);
+        assert_eq!(candidate.bad, 0);
+        assert_eq!(candidate.quality, ordinary.quality);
+        assert_eq!(fingerprint(&ordinary), fingerprint(&candidate));
     }
 
     #[test]

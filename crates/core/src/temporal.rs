@@ -16,8 +16,19 @@ pub struct Source {
 }
 
 impl Source {
+    /// 不给无输出或未知 QP 的帧背书。下一次有证据的帧不跨越缺号。
+    pub fn for_frame(
+        &mut self,
+        id: u32,
+        rgb: &Arc<Screen>,
+        encoded: Option<&crate::video::EncodedFrame>,
+    ) -> Option<Hint> {
+        let qp = encoded?.qp.filter(|&qp| qp <= 51)?;
+        Some(self.measure(id, Arc::clone(rgb), qp))
+    }
+
     /// 只计算连续发布且原尺寸像素逐点相等的区间，跳号和回绕均断开。
-    pub fn measure(&mut self, id: u32, rgb: Arc<Screen>, qp: u8) -> Hint {
+    fn measure(&mut self, id: u32, rgb: Arc<Screen>, qp: u8) -> Hint {
         let same = self.previous.as_ref().is_some_and(|(last, old)| {
             last.checked_add(1) == Some(id) && (Arc::ptr_eq(old, &rgb) || *old == rgb)
         });

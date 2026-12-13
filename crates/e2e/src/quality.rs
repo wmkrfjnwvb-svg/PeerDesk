@@ -1,7 +1,7 @@
 //! 真实 H.264 的源变化和实际显示序列。保留同刻事件的会话顺序，离线按显示区间积分。
 use peerdesk_core::time::Time;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Source {
         source: usize,

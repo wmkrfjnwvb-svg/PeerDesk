@@ -1355,7 +1355,7 @@ impl MediaSender {
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<Outgoing>, Error> {
-        self.frame_with(now, changed, rtt_us, |encoder, job| {
+        self.frame_with(now, changed, rtt_us, None, |encoder, job| {
             encoder.encode(job.frame_id, screen, changed, job.budget)
         })
     }
@@ -1373,7 +1373,7 @@ impl MediaSender {
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<Outgoing>, Error> {
-        self.frame_with(now, changed, rtt_us, |encoder, job| {
+        self.frame_with(now, changed, rtt_us, None, |encoder, job| {
             encoder.encode_frame(job.frame_id, frame, changed, job.budget)
         })
     }
@@ -1389,9 +1389,27 @@ impl MediaSender {
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<Outgoing>, Error> {
-        self.frame_with(now, changed, rtt_us, |encoder, job| {
+        self.frame_with(now, changed, rtt_us, None, |encoder, job| {
             encoder.encode_described(job.frame_id, content, changed, job.budget)
         })
+    }
+
+    /// 同步编码的 RGB 对照，与延后完成的路径使用同一份同源判断和分片规则。
+    pub fn on_rgb_frame(
+        &mut self,
+        now: Time,
+        screen: &std::sync::Arc<Screen>,
+        changed: bool,
+        rtt_us: u64,
+        history: &mut crate::temporal::Source,
+    ) -> Result<Vec<Outgoing>, Error> {
+        self.frame_with(
+            now,
+            changed,
+            rtt_us,
+            Some((history, screen)),
+            |encoder, job| encoder.encode(job.frame_id, screen, changed, job.budget),
+        )
     }
 
     /// 一帧的全过程：开始（帧号、预算）→ `encode` 编这一帧 → 切片、纠错。画面是什么形式由 `encode` 决定。
@@ -1400,6 +1418,7 @@ impl MediaSender {
         now: Time,
         changed: bool,
         rtt_us: u64,
+        rgb: Option<(&mut crate::temporal::Source, &std::sync::Arc<Screen>)>,
         encode: impl FnOnce(&mut dyn VideoEncoder, &FrameJob) -> Result<Option<EncodedFrame>, Error>,
     ) -> Result<Vec<Outgoing>, Error> {
         if changed {
@@ -1414,7 +1433,10 @@ impl MediaSender {
             encode(encoder.as_mut(), &job).map(|encoded| (encoded, encoder.wants_refine()));
         self.encoder = Some(encoder);
         let (encoded, refine) = result?;
-        self.finish_frame(now, &job, encoded, refine)
+        let hint = rgb.and_then(|(history, source)| {
+            history.for_frame(job.frame_id, source, encoded.as_ref())
+        });
+        self.finish_with_hint(now, &job, encoded, refine, hint)
     }
 
     /// 开始一帧：判定超时丢失，分配帧号和字节预算，带上要交给编码器的通知。
