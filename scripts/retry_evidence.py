@@ -51,6 +51,7 @@ def check_report(report, summary, batch):
     seq = report["seq"]
     totals = dict.fromkeys(("early", "unsent", "capped", "requested", "scheduled"), 0)
     selected = []
+    deferred = 0
     for row, info in batch:
         verify(row["seq"] == seq and not totals["capped"], f"反馈 {seq} 请求顺序不符")
         reason = info["reason"]
@@ -67,6 +68,15 @@ def check_report(report, summary, batch):
         if reason in ("unknown_frame", "unknown_fragment", "original_queued", "retry_queued"):
             totals["unsent"] += 1
             continue
+        if reason == "outside_report":
+            # 本轮必须已经给同帧的另一片补发资格，且原片实际发出并已等足一轮。
+            prior = any(r["frame_id"] == row["frame_id"] and i["fragment"] != info["fragment"]
+                        for r, i in selected)
+            wait = int(info["wait_us"])
+            verify(prior and int(row["at_us"]) - int(info["sent_us"]) >= wait > 0,
+                   f"反馈 {seq} 延后条件不符")
+            deferred += 1
+            continue
         verify(reason in ("schedule", "too_early"), f"未知决定 {reason}")
         age = int(row["at_us"]) - int(info["sent_us"])
         wait = int(info["wait_us"])
@@ -76,6 +86,7 @@ def check_report(report, summary, batch):
             selected.append((row, info))
         else:
             totals["early"] += 1
+    verify(int(summary.get("deferred", 0)) == deferred, f"反馈 {seq} 延后计数不符")
     verify(all(int(summary[k]) == count for k, count in totals.items()), f"反馈 {seq} 请求数不符")
     keys = "|".join(r["frame_id"] + ":" + i["fragment"] for r, i in selected)
     verify(report["scheduled"] == keys, f"反馈 {seq} 调度顺序不符")
