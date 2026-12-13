@@ -1,0 +1,5 @@
+link_mbps,max_mbps,on,off,only_on,only_off,both,earlier,later,lower,higher,first_lower_capture_us,worst_delay_delta_us,worst_psnr_delta_db,zero_on,zero_off,half_on,half_off
+1,1,e1336e5e77391cb8,db4979c8532c9721,0,0,120,0,0,0,0,NA,0,0.0,120,120,120,120
+1,30,36c5baef6a85c869,7d8403667bcf47da,0,0,120,0,0,0,0,NA,0,0.0,120,120,120,120
+300,1,a3d393fdd1da5f41,3e77d76bea80f8a0,70,73,117,57,58,45,70,369444,7415,-0.07411101204466419,183,190,183,188
+300,30,89df120d4d4a0864,a4b00df26482ad93,15,18,1312,1160,151,1310,0,233333,2403,-13.8246662955899,1184,1321,1236,1041
