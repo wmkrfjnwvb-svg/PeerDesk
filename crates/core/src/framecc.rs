@@ -1110,9 +1110,14 @@ mod tests {
         }
 
         fn slow(c: &mut FrameCc, id: u32, sent: u64, received: u64) {
+            stretched(c, id, sent, received, 0);
+        }
+
+        fn stretched(c: &mut FrameCc, id: u32, sent: u64, received: u64, lost: u32) {
             let span = Span {
-                sent: 2,
-                resolved: 2,
+                sent: 2 + lost,
+                resolved: 2 + lost,
+                lost,
                 arrived: 2,
                 first_size: 1200,
                 received: 1200,
@@ -1169,6 +1174,22 @@ mod tests {
             slow(&mut c, 1, 0, 50_000);
             slow(&mut c, 2, 380_000, 430_000);
             assert_eq!(c.capacity_bps(), 592_000);
+        }
+
+        #[test]
+        fn two_clean_frames_sent_before_feedback_share_the_same_pressure() {
+            let mut c = steady();
+            slow(&mut c, 1, 0, 50_000);
+            slow(&mut c, 2, 70_000, 120_000);
+            assert_eq!(c.capacity_bps(), 592_000);
+        }
+
+        #[test]
+        fn reported_holes_and_separate_stretches_confirm_pressure_before_the_next_round() {
+            let mut c = steady();
+            slow(&mut c, 1, 0, 50_000);
+            stretched(&mut c, 2, 70_000, 120_000, 2);
+            assert_eq!(c.capacity_bps(), 491_200);
         }
 
         #[test]

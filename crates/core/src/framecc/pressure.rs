@@ -12,6 +12,7 @@ pub(super) struct Pressure {
 struct Stretch {
     sent: Time,
     received: Time,
+    available: Time,
     duration_us: u64,
 }
 
@@ -45,10 +46,13 @@ impl Pressure {
         self.previous = Some(Stretch {
             sent,
             received,
+            available: now,
             duration_us,
         });
         previous
             .filter(|p| start > p.sent && first > p.received && now.since(p.sent) < WINDOW_US)
+            // 同一反馈轮的两帧可能被同一次排队拉长。只有额外的原片缺口能在轮内佐证。
+            .filter(|p| start > p.available || span.lost > 0)
             .map_or(0, |p| p.duration_us)
     }
 }
