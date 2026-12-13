@@ -588,6 +588,8 @@ pub struct MediaSender {
     network: Network,
     /// 未结算帧只在这里保留，重传数据由 recent 单独持有。
     flight: flight::Flight,
+    #[cfg(feature = "h264-burst-window")]
+    burst: admission::BurstHistory,
     last_frame: u32,
     last_key: u32,
     stats: SenderStats,
@@ -681,6 +683,8 @@ impl MediaSender {
             notes: (Vec::new(), None),
             refine: false,
             flight: flight::Flight::default(),
+            #[cfg(feature = "h264-burst-window")]
+            burst: admission::BurstHistory::default(),
             last_frame: 0,
             last_key: 0,
             stats: SenderStats::default(),
@@ -1174,13 +1178,21 @@ impl MediaSender {
         let recent = self
             .flight
             .recent_bytes(now, Admission::recent_us(self.rtt_us));
-        Admission::new(
+        let state = Admission::new(
             self.rtt_us,
             self.rate_bps(),
             self.frame_budget(),
             recent,
             self.key_pending(),
-        )
+        );
+        #[cfg(feature = "h264-burst-window")]
+        let state = Admission {
+            burst: self
+                .burst
+                .snapshot(self.flight.frames().next_back(), now, self.rtt_us),
+            ..state
+        };
+        state
     }
 
     #[must_use]
@@ -1692,6 +1704,10 @@ impl MediaSender {
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
             sent: vec![None; data_count],
         });
+        #[cfg(feature = "h264-burst-window")]
+        if self.codec == Codec::H264 {
+            self.burst.published(job.link_bps);
+        }
         self.last_frame = frame_id;
         if encoded.key {
             self.last_key = frame_id;

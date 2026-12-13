@@ -3,6 +3,45 @@
 const WINDOW_EXTRA_US: u64 = 50_000;
 const RECENT_EXTRA_US: u64 = 100_000;
 
+/// 相邻两次非空发布只留下最近目标和发生上调时的旧目标。
+#[cfg(feature = "h264-burst-window")]
+#[derive(Default)]
+pub(super) struct BurstHistory {
+    latest_bps: Option<u64>,
+    before_raise_bps: Option<u64>,
+}
+
+#[cfg(feature = "h264-burst-window")]
+impl BurstHistory {
+    pub fn published(&mut self, bps: u64) {
+        self.before_raise_bps = self.latest_bps.replace(bps).filter(|old| *old < bps);
+    }
+
+    pub fn snapshot(
+        &self,
+        latest: Option<&super::Pending>,
+        now: super::Time,
+        rtt_us: u64,
+    ) -> Option<Burst> {
+        let previous_bps = self.before_raise_bps?;
+        // 回执和超时按发布顺序移除。队尾仍在时就是最近发布的一帧。
+        let latest = latest.filter(|f| now.since(f.active_at()) < Admission::recent_us(rtt_us))?;
+        Some(Burst {
+            frame_id: latest.id,
+            body_bytes: latest.body_bytes,
+            previous_window_bytes: Admission::rate_window(rtt_us, previous_bps),
+        })
+    }
+}
+
+#[cfg(feature = "h264-burst-window")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Burst {
+    pub frame_id: u32,
+    pub body_bytes: u64,
+    pub previous_window_bytes: u64,
+}
+
 /// 发布帧体字节的在途约束，独立于网络估计器和编码线程。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admission {
@@ -10,6 +49,8 @@ pub struct Admission {
     pub recent_bytes: u64,
     pub rate_window_bytes: u64,
     pub frame_floor_bytes: u64,
+    #[cfg(feature = "h264-burst-window")]
+    pub burst: Option<Burst>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +83,10 @@ impl Admission {
         rtt_us.saturating_add(RECENT_EXTRA_US)
     }
 
+    fn rate_window(rtt_us: u64, target_bps: u64) -> u64 {
+        target_bps.saturating_mul(rtt_us.saturating_add(WINDOW_EXTRA_US)) / 8_000_000
+    }
+
     pub(super) fn new(
         rtt_us: u64,
         target_bps: u64,
@@ -49,11 +94,12 @@ impl Admission {
         recent_bytes: u64,
         key_pending: bool,
     ) -> Self {
-        let window = rtt_us.saturating_add(WINDOW_EXTRA_US);
         Self {
             key_pending,
             recent_bytes,
-            rate_window_bytes: target_bps.saturating_mul(window) / 8_000_000,
+            rate_window_bytes: Self::rate_window(rtt_us, target_bps),
+            #[cfg(feature = "h264-burst-window")]
+            burst: None,
             frame_floor_bytes: u64::try_from(previous_share)
                 .unwrap_or(u64::MAX)
                 .saturating_mul(2),
@@ -62,6 +108,14 @@ impl Admission {
 
     #[must_use]
     pub fn over_window(self) -> bool {
+        // 旧窗只约束提速后的单帧。流水中各帧的总和仍可用满当前速率窗。
+        #[cfg(feature = "h264-burst-window")]
+        if self
+            .burst
+            .is_some_and(|b| b.body_bytes > b.previous_window_bytes.max(self.frame_floor_bytes))
+        {
+            return true;
+        }
         self.recent_bytes > self.rate_window_bytes.max(self.frame_floor_bytes)
     }
 
@@ -115,6 +169,8 @@ mod tests {
                 recent_bytes: 2000,
                 rate_window_bytes: 1000,
                 frame_floor_bytes: 2000,
+                #[cfg(feature = "h264-burst-window")]
+                burst: None,
             },
         }
     }
