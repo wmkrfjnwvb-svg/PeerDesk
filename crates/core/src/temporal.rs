@@ -144,6 +144,21 @@ mod tests {
     }
 
     #[test]
+    fn clean_display_shares_pixels_with_anchor_but_a_blend_cannot_modify_it() {
+        let mut filter = Filter::default();
+        let fine = filter.present(1, Some(Hint { span: 0, qp: 20 }), &gray(100));
+        let anchor = filter.anchor.as_ref().unwrap().rgb.pixels().as_ptr();
+        assert_eq!(anchor, fine.pixels().as_ptr());
+        let repair = filter.present(2, Some(Hint { span: 1, qp: 36 }), &gray(170));
+        assert_ne!(anchor, repair.pixels().as_ptr());
+        assert_eq!(
+            filter.anchor.as_ref().unwrap().rgb.pixels(),
+            gray(100).pixels()
+        );
+        assert_eq!(fine.pixels(), gray(100).pixels());
+    }
+
+    #[test]
     fn coarser_repair_uses_both_decodes_only_for_identical_capture() {
         let mut source = Source::default();
         let mut filter = Filter::default();
