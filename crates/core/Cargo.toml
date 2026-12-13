@@ -20,3 +20,7 @@ crc32fast = "1"
 
 [lints]
 workspace = true
+
+[features]
+# 软件 H.264 两原片、一枚 RS 校验时均分载荷的独立试验，默认关闭。
+h264-rs-pair-width = []
