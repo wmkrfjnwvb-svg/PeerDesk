@@ -2052,6 +2052,13 @@ impl H264Encoder {
             )
         });
         let qp = self.qp.capped(kind, qp);
+        // 单因素实验：未变尺寸、未变内容的独立修复沿用刚编码过的细节档位。
+        // 不改变画面变化、首帧或缩放路径的预算。
+        let qp = if self.force_key && !fresh && !changed {
+            self.qp.top().map_or(qp, |previous| previous.min(qp))
+        } else {
+            qp
+        };
         // 补清晰补不动了（降一步的量链路一次装不下，见 qp::REFINE_STEP_KEY_TIMES）：这个码率下就算补完，
         // 不再编（否则画面不动也一直按同一个 QP 编空帧）。画面再变时重新开始补。
         if kind == qp::Kind::Refine && !fresh && self.qp.top().is_some_and(|now| qp >= now) {
@@ -5200,6 +5207,46 @@ mod tests {
         enc.coarse_next(51);
         let small = enc.encode(501, &noise(2), true, 50_000).unwrap().unwrap();
         assert!(!small.key && small.payload.len() < normal.payload.len());
+    }
+
+    #[test]
+    fn static_repair_preserves_fine_detail_but_changes_keep_their_budget() {
+        let screen = picture(320, 192);
+        for changed in [false, true] {
+            let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+            let first = enc.encode(1, &screen, true, 50_000).unwrap().unwrap();
+            let mut decoder = H264Decoder::new().unwrap();
+            let mut shown = decode(&mut decoder, &first).unwrap();
+            for id in 2..60 {
+                if let Some(f) = enc.encode(id, &screen, false, 50_000).unwrap() {
+                    shown = decode(&mut decoder, &f).unwrap_or(shown);
+                }
+            }
+            assert!(psnr(&shown, &screen) > 36.0);
+            enc.on_lost(59);
+            enc.set_pace(Pace {
+                at: Time(3_000_000),
+                rate_bps: 120_000,
+                link_bps: 200_000,
+            });
+            let next = if changed {
+                Screen::new(320, 192, 0xff44aa)
+            } else {
+                screen.clone()
+            };
+            let repair = enc.encode(60, &next, changed, 500).unwrap().unwrap();
+            assert!(repair.key);
+            let decoded = decode(&mut H264Decoder::new().unwrap(), &repair).unwrap();
+            if changed {
+                assert!(repair.qp.unwrap() > qp::MIN_QP);
+            } else {
+                assert!(
+                    psnr(&decoded, &screen) >= 36.0,
+                    "同源修复失真，QP={:?}",
+                    repair.qp
+                );
+            }
+        }
     }
 
     #[test]
