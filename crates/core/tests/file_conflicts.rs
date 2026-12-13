@@ -280,8 +280,23 @@ fn names_are_checked_per_target_system() {
     assert_eq!(check_name_for(PeerOs::Linux, "a:b.txt"), Ok(()));
     assert_eq!(check_name_for(PeerOs::Mac, "a:b.txt"), Ok(()));
     // Windows 另外不许的字符
-    for c in ['<', '>', '"', '|', '?', '*'] {
+    for (c, label) in [
+        ('<', "小于号"),
+        ('>', "大于号"),
+        ('"', "双引号"),
+        ('|', "竖线"),
+        ('?', "问号"),
+        ('*', "星号"),
+    ] {
         let name = format!("x{c}y");
+        let problem = check_name_for(PeerOs::Windows, &name).unwrap_err();
+        let explanation = problem.describe(&name, PeerOs::Windows);
+        assert!(
+            explanation.contains(label)
+                && explanation.contains(&name)
+                && explanation.contains("改名"),
+            "{explanation}"
+        );
         assert_eq!(
             check_name_for(PeerOs::Windows, &name),
             Err(NameProblem::Char(c))
@@ -1081,4 +1096,58 @@ fn cancel_waits_only_for_results_of_files_that_were_fully_sent() {
     p.receiver.on_msg(msg, &mut p.dst).unwrap();
     p.sender.cancel();
     assert!(!p.sender.results_pending());
+}
+
+#[test]
+fn provisional_conflicts_preserve_bad_names_and_case_folded_refusals() {
+    let mut p = pair(
+        &[
+            ("same", b"replace"),
+            ("A.txt", b"new"),
+            ("a.txt", b"folded"),
+            ("bad?.txt", b"x"),
+        ],
+        ConflictMode::AskPeer,
+        true,
+    );
+    p.receiver = FileReceiver::with_options(windows_or(PeerOs::Windows));
+    existing(&mut p.dst, "same", b"keep", 1);
+    for n in 2..=1001 {
+        existing(&mut p.dst, &keep_both_name("a.txt", n), b"occupied", 1);
+    }
+    p.offer();
+    let conflicts = p.sender.conflicts().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].path, "same");
+    p.sender_resolves(vec![Choice::Skip]);
+    p.run();
+    assert_eq!(
+        p.sender.outcomes(),
+        &[
+            Some(Outcome::Skipped),
+            Some(Outcome::Done),
+            Some(Outcome::Refused(RefuseReason::Other)),
+            Some(Outcome::Refused(RefuseReason::BadName)),
+        ]
+    );
+    assert_eq!(p.dst.finished["same"].0, b"keep");
+    assert_eq!(p.dst.finished["A.txt"].0, b"new");
+    assert_eq!(p.dst.finished["a (2).txt"].0, b"occupied");
+    assert!(!p.dst.finished.contains_key("a.txt"));
+}
+
+#[test]
+fn late_cancellation_cannot_restart_a_cancelled_legacy_receiver() {
+    let mut receiver = FileReceiver::default();
+    let mut dst = MemStore::default();
+    let cancel = receiver.cancel(&mut dst).unwrap();
+    assert_eq!(
+        receiver.on_msg(cancel, &mut dst),
+        Err(Error::UnexpectedMessage {
+            state: "已中止",
+            msg: "Cancel"
+        })
+    );
+    assert!(receiver.is_cancelled());
+    assert!(dst.finished.is_empty() && dst.partials.is_empty());
 }

@@ -948,7 +948,7 @@ pub async fn receive_checked(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -971,5 +971,395 @@ mod tests {
             Ok(vec![done.clone()])
         );
         assert_eq!(finished(vec![missing.clone()], None), Ok(vec![missing]));
+    }
+
+    /// 两端点与连接一起交还，测试结束一起释放。
+    pub(crate) async fn loopback() -> (Link, Link, crate::Node, crate::Node) {
+        use crate::{Identity, Node};
+        use peerdesk_core::crypto::Policy;
+        let policy = Policy::recommended();
+        let addr = ([127, 0, 0, 1], 0).into();
+        let host = Node::bind(addr, &Identity::generate().unwrap(), &policy).unwrap();
+        let ctrl = Node::bind(addr, &Identity::generate().unwrap(), &policy).unwrap();
+        let (out, inc) = tokio::join!(
+            ctrl.connect(host.local_addr().unwrap(), None),
+            host.accept()
+        );
+        (out.unwrap(), inc.unwrap().unwrap(), ctrl, host)
+    }
+
+    fn meta(path: &str) -> FileMeta {
+        FileMeta {
+            path: path.into(),
+            size: 3,
+            mtime: 1,
+        }
+    }
+
+    #[test]
+    fn unsafe_names_do_not_hide_valid_files_or_depend_on_peer_version() {
+        for modern in [true, false] {
+            let (files, rejected) =
+                partition(vec![meta("ok"), meta("../escape"), meta("a\\b")], modern);
+            assert_eq!(files, [meta("ok")]);
+            assert_eq!(rejected.len(), 2);
+            for item in rejected {
+                assert_eq!(item.outcome, Some(Outcome::NotSent));
+                let why = item.note.unwrap();
+                assert!(why.contains(&item.path) && why.contains("改名"));
+            }
+        }
+    }
+
+    #[test]
+    fn transfer_results_distinguish_case_collisions_failed_checks_and_unsent_files() {
+        let notes = results(
+            &[meta("A"), meta("bad"), meta("unsent"), meta("lost")],
+            &[
+                Some(Outcome::Done),
+                Some(Outcome::Failed),
+                Some(Outcome::NotSent),
+            ],
+            |i| (i == 0).then(|| "A (2)".into()),
+            |i| (i == 0).then(|| "a".into()),
+            Stopped::No,
+            None,
+            PeerOs::Windows,
+        );
+        let note = |i: usize| notes[i].note.as_deref().unwrap();
+        assert!(note(0).contains("和 a 同名") && note(0).contains("A (2)"));
+        assert!(note(1).contains("校验") && note(1).contains("bad"));
+        assert!(notes[2].note.is_none());
+        assert!(note(3).contains("lost") && note(3).contains("断点继续"));
+    }
+
+    #[tokio::test]
+    async fn a_blocked_or_closed_conflict_queue_cannot_hold_up_cancellation() {
+        let (tx, rx) = mpsc::channel(1);
+        let progress = Progress::default();
+        let opts = TransferOpts::new(&progress).with_ask(Some(&tx));
+        let (reply, _wait) = oneshot::channel();
+        tx.try_send((Vec::new(), reply)).unwrap();
+        progress.cancel();
+        let answer = tokio::time::timeout(Duration::from_secs(2), ask_user(&opts, Vec::new()))
+            .await
+            .unwrap();
+        assert!(matches!(answer, Ok(Asked::Cancelled)));
+        drop(rx);
+        let next = Progress::default();
+        let opts = TransferOpts::new(&next).with_ask(Some(&tx));
+        assert!(matches!(
+            ask_user(&opts, Vec::new()).await,
+            Ok(Asked::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn mismatched_choices_are_not_silently_applied() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let progress = Progress::default();
+        let opts = TransferOpts::new(&progress).with_ask(Some(&tx));
+        let ui = async {
+            let (_, reply) = rx.recv().await.unwrap();
+            reply.send(vec![Choice::Replace]).unwrap();
+        };
+        let (result, ()) = tokio::join!(ask_user(&opts, Vec::new()), ui);
+        assert!(matches!(result, Err(NetError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn closed_reply_stream_only_ignores_known_peer_stops() {
+        let (ctrl, host, _c, _h) = loopback().await;
+        let (mut send, _) = ctrl.open_stream().await.unwrap();
+        send.finish().unwrap();
+        assert!(!write_within_grace(&mut send, &FileMsg::Cancel).await);
+        let mut stopped = true;
+        answer(&mut send, &FileMsg::Cancel, &mut stopped)
+            .await
+            .unwrap();
+        stopped = false;
+        assert!(matches!(
+            answer(&mut send, &FileMsg::Cancel, &mut stopped).await,
+            Err(NetError::Closed(_))
+        ));
+        let (_, mut recv) = host.accept_stream().await.unwrap();
+        assert!(recv.read_to_end(1).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn receiving_a_conflict_checks_the_destination_again_after_the_dialog() {
+        use std::fs;
+        let (ctrl, host, _c, _h) = loopback().await;
+        let root = temp_root("dialog");
+        fs::write(root.join("a"), b"original").unwrap();
+        let progress = Progress::default();
+        for replace in [false, true] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let opts = TransferOpts::new(&progress)
+                .with_caps(Caps::FILE_CONFLICT)
+                .with_ask(Some(&tx));
+            let (mut send, mut recv) = ctrl.open_stream().await.unwrap();
+            write_file_msg(
+                &mut send,
+                &FileMsg::Offer {
+                    files: vec![meta("a")],
+                },
+            )
+            .await
+            .unwrap();
+            let (back, incoming) = host.accept_stream().await.unwrap();
+            let ui = async {
+                let (conflicts, reply) = rx.recv().await.unwrap();
+                assert_eq!(conflicts.len(), 1);
+                if replace {
+                    // 用户作决定期间，接收位置变化。不能覆盖原文件或谎报成功。
+                    fs::create_dir(root.join("a.part")).unwrap();
+                    reply.send(vec![Choice::Replace]).unwrap();
+                }
+            };
+            let receive = receive_checked(back, incoming, &root, &opts, ConflictMode::Local);
+            let (result, ()) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(receive, ui) })
+                    .await
+                    .unwrap();
+            let messages = read_file_msgs(&mut recv, &mut Deframer::new())
+                .await
+                .unwrap();
+            if replace {
+                assert!(matches!(
+                    result,
+                    Err(NetError::Core(peerdesk_core::Error::Storage(_)))
+                ));
+                assert!(
+                    matches!(messages.as_slice(), [FileMsg::Abort { reason }] if !reason.is_empty())
+                );
+                assert!(root.join("a.part").is_dir());
+            } else {
+                let (files, _) = result.unwrap();
+                assert_eq!(files[0].outcome, Some(Outcome::Cancelled));
+                assert_eq!(messages, [FileMsg::Cancel]);
+            }
+            assert_eq!(fs::read(root.join("a")).unwrap(), b"original");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_cancel_cleanup_reports_abort_and_never_deletes_a_directory() {
+        use std::fs;
+        let (ctrl, host, _c, _h) = loopback().await;
+        let root = temp_root("cancel");
+        let part = root.join("a.part");
+        let progress = Progress::default();
+        let opts = TransferOpts::new(&progress).with_caps(Caps::FILE_CONFLICT);
+        let (mut send, mut recv) = ctrl.open_stream().await.unwrap();
+        write_file_msg(
+            &mut send,
+            &FileMsg::Offer {
+                files: vec![meta("a")],
+            },
+        )
+        .await
+        .unwrap();
+        let (back, incoming) = host.accept_stream().await.unwrap();
+        let sender = async {
+            let mut decoder = Deframer::new();
+            let messages = read_file_msgs(&mut recv, &mut decoder).await.unwrap();
+            assert!(matches!(messages.as_slice(), [FileMsg::Answer { .. }]));
+            write_file_msg(
+                &mut send,
+                &FileMsg::Start {
+                    index: 0,
+                    offset: 0,
+                },
+            )
+            .await
+            .unwrap();
+            // 以真实 .part 文件出现为同步点，不用固定等待猜测收端进度。
+            while !part.is_file() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            fs::remove_file(&part).unwrap();
+            fs::create_dir(&part).unwrap();
+            fs::write(part.join("keep"), b"keep").unwrap();
+            progress.cancel();
+            read_file_msgs(&mut recv, &mut decoder).await.unwrap()
+        };
+        let receive = receive_checked(back, incoming, &root, &opts, ConflictMode::Local);
+        let (result, replies) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(receive, sender)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(NetError::Core(peerdesk_core::Error::Storage(_)))
+        ));
+        assert!(
+            matches!(replies.as_slice(), [FileMsg::Abort { reason }] if reason.contains("删除"))
+        );
+        assert_eq!(fs::read(part.join("keep")).unwrap(), b"keep");
+        assert!(!root.join("a").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pd-{tag}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn skipped_only_batch_delivers_reasons_without_an_offer() {
+        let (ctrl, host, _c, _h) = loopback().await;
+        let progress = Progress::default();
+        let skipped = [Skipped {
+            path: "pipe".into(),
+            reason: SkipReason::Special,
+        }];
+        let opts = TransferOpts::new(&progress)
+            .with_caps(Caps::FILE_CONFLICT)
+            .with_skipped(&skipped);
+        let (send, recv) = ctrl.open_stream().await.unwrap();
+        let root = temp_root("skip");
+        let result = send_checked(send, recv, &root, Vec::new(), &opts, Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(result, (Vec::new(), 0, None));
+        let (_, mut incoming) = host.accept_stream().await.unwrap();
+        let mut decoder = Deframer::new();
+        assert_eq!(
+            read_file_msgs(&mut incoming, &mut decoder).await.unwrap(),
+            [FileMsg::Skipped {
+                items: vec![("pipe".into(), 5)]
+            }]
+        );
+        assert!(read_file_msgs(&mut incoming, &mut decoder)
+            .await
+            .unwrap()
+            .is_empty());
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_reset_while_awaiting_decisions_fails_without_sending_data() {
+        let (ctrl, host, _c, _h) = loopback().await;
+        let progress = Progress::default();
+        let opts = TransferOpts::new(&progress);
+        let (send, recv) = ctrl.open_stream().await.unwrap();
+        let root = temp_root("reset");
+        let receive = async {
+            let (mut back, mut incoming) = host.accept_stream().await.unwrap();
+            let messages = read_file_msgs(&mut incoming, &mut Deframer::new())
+                .await
+                .unwrap();
+            assert!(matches!(messages.as_slice(), [FileMsg::Offer { .. }]));
+            back.reset(quinn::VarInt::from_u32(1)).unwrap();
+        };
+        let transfer = send_checked(send, recv, &root, vec![meta("a")], &opts, Ok(()));
+        let (result, ()) = tokio::join!(transfer, receive);
+        assert!(matches!(result, Err(NetError::Closed(_))));
+        assert_eq!(progress.done.load(Ordering::Relaxed), 0);
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backlogged_dialog_still_delivers_the_selected_choice() {
+        use peerdesk_core::file::FileStat;
+        let (tx, mut rx) = mpsc::channel(1);
+        let progress = Progress::default();
+        let opts = TransferOpts::new(&progress).with_ask(Some(&tx));
+        let (prior, _wait) = oneshot::channel();
+        tx.try_send((vec![], prior)).unwrap();
+        let stat = FileStat { size: 3, mtime: 7 };
+        let conflict = Conflict {
+            index: 0,
+            path: "item".into(),
+            sender: stat,
+            receiver: stat,
+        };
+        let ui = async {
+            // 留出多个检查取消状态的周期，再让上一份对话结束。
+            tokio::time::sleep(POLL * 3).await;
+            let (old, _) = rx.recv().await.unwrap();
+            assert!(old.is_empty());
+            let (items, answer) = rx.recv().await.unwrap();
+            assert_eq!(items.as_slice(), std::slice::from_ref(&conflict));
+            answer.send(vec![Choice::Skip]).unwrap();
+        };
+        let ask = ask_user(&opts, vec![conflict.clone()]);
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(ask, ui) })
+                .await
+                .unwrap();
+        assert!(matches!(result, Ok(Asked::Choices(choices)) if choices == [Choice::Skip]));
+    }
+
+    #[tokio::test]
+    async fn a_peer_eof_after_the_last_byte_does_not_acknowledge_the_file() {
+        use peerdesk_core::file::MemStore;
+        let (ctrl, host, _c, _h) = loopback().await;
+        let root = temp_root("missing-receipt");
+        std::fs::write(root.join("a"), b"abc").unwrap();
+        let progress = Progress::default();
+        let opts = TransferOpts::new(&progress);
+        let (send, recv) = ctrl.open_stream().await.unwrap();
+        let peer = async {
+            let (mut back, mut incoming) = host.accept_stream().await.unwrap();
+            let mut decoder = Deframer::new();
+            let mut store = MemStore::default();
+            let mut receiver = FileReceiver::default();
+            loop {
+                let messages = read_file_msgs(&mut incoming, &mut decoder).await.unwrap();
+                assert!(!messages.is_empty());
+                for msg in messages {
+                    for response in receiver.on_msg(msg, &mut store).unwrap() {
+                        if let FileMsg::Result { ok, .. } = response {
+                            assert!(ok);
+                            assert_eq!(store.finished["a"].0, b"abc");
+                            // 接收端已落盘，但在发回逐文件确认之前断开写端。
+                            back.finish().unwrap();
+                            return;
+                        }
+                        write_file_msg(&mut back, &response).await.unwrap();
+                    }
+                }
+            }
+        };
+        let transfer = send_checked(send, recv, &root, vec![meta("a")], &opts, Ok(()));
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(transfer, peer)
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let (files, bytes, abort) = result.unwrap();
+        assert_eq!((bytes, abort), (3, None));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].outcome, None);
+        assert!(files[0].note.as_ref().unwrap().contains("断点继续"));
+    }
+
+    #[tokio::test]
+    async fn all_rejected_legacy_batch_finishes_without_opening_any_files() {
+        let (ctrl, host, _c, _h) = loopback().await;
+        let (send, recv) = ctrl.open_stream().await.unwrap();
+        let root = temp_root("all-rejected");
+        let progress = Progress::default();
+        let opts = TransferOpts::new(&progress);
+        let (reports, bytes, abort) =
+            send_checked(send, recv, &root, vec![meta("bad:name")], &opts, Ok(()))
+                .await
+                .unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!((bytes, abort), (0, None));
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].outcome, Some(Outcome::NotSent));
+        let (_, mut incoming) = host.accept_stream().await.unwrap();
+        assert!(incoming.read_to_end(1).await.unwrap().is_empty());
     }
 }

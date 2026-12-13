@@ -349,3 +349,108 @@ mod tests {
         assert!(ClearStart::negotiated(true, 120_000).0);
     }
 }
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use peerdesk_core::media::{MediaReceiver, MediaSender, SenderConfig};
+    use peerdesk_core::Time;
+
+    #[test]
+    fn verified_native_first_picture_survives_packetization_and_acknowledgement() {
+        let rtt = 180_000;
+        let start = ClearStart::negotiated(true, rtt);
+        let encoder = start.encoder(
+            crate::H264Encoder::new(30).with_hardware(|_, _, _, _| Err("software loopback".into())),
+        );
+        let mut sender = MediaSender::new(
+            SenderConfig {
+                max_payload: 400,
+                ..SenderConfig::default()
+            },
+            Box::new(encoder),
+        );
+        sender.set_reports(true);
+        start.prepare(&mut sender);
+        let mut receiver =
+            MediaReceiver::new(Time::ZERO, 250_000, Box::new(H264Decoder::new().unwrap()));
+        receiver.set_reports(true);
+        receiver.set_keyframe_grace(true);
+        start.receiver(&mut receiver);
+
+        let mut rgb = Screen::new(160, 96, 0x181818);
+        for y in (0..96).step_by(8) {
+            for x in (0..160).step_by(8) {
+                rgb.fill(x, y, 4, 6, 0xf2f2f2);
+            }
+        }
+        let packets = sender.on_frame(Time::ZERO, &rgb, true, rtt).unwrap();
+        assert!(packets.len() > 1);
+        assert!(sender.key_pending());
+        assert!(sender.pacing_bps(true) > 0);
+        let mut frames = Vec::new();
+        let mut end = Time::ZERO;
+        for (seq, packet) in (0u32..).zip(packets) {
+            let sent = Time::ZERO.plus(u64::from(seq) * 1_000);
+            end = sent.plus(rtt / 2);
+            sender.on_packet_sent(sent, seq, &packet);
+            if let Some(shown) = receiver
+                .on_datagram(end, sent, seq, packet.flags, &packet.body)
+                .unwrap()
+            {
+                assert!(shown.key);
+                assert_eq!((shown.screen.width(), shown.screen.height()), (160, 96));
+                frames.push(shown.frame_id);
+            }
+        }
+        assert_eq!(frames, [1]);
+        let report = receiver.feedback_datagram(end.plus(1_000));
+        let retries = sender
+            .on_feedback_datagram(end.plus(rtt / 2 + 1_000), &report)
+            .unwrap();
+        assert!(retries.is_empty());
+        assert!(!sender.key_pending());
+        assert_eq!(sender.stats().retransmitted, 0);
+        assert_eq!(sender.stats().keyframes, 1);
+    }
+}
+
+#[cfg(test)]
+mod sps_tests {
+    use super::native_sps;
+
+    // 在解码前仅核对本机编码器的 SPS 子集，不把测试样本交给解码器。
+    fn sps(fields: &[&str]) -> Vec<u8> {
+        let mut bytes = vec![0x67, 66, 0, 31];
+        let bits = fields.concat();
+        for group in bits.as_bytes().chunks(8) {
+            let mut byte = 0u8;
+            for (i, bit) in group.iter().enumerate() {
+                byte |= u8::from(*bit == b'1') << (7 - i);
+            }
+            bytes.push(byte);
+        }
+        bytes
+    }
+
+    #[test]
+    fn visible_size_requires_the_original_origin_and_bounded_reference_memory() {
+        // id 0、帧号宽度 0、POC 类型 2、1 张参考帧，单个宏块逐行扫描。
+        let block = ["11", "011", "010", "01111"];
+        let cropped = |crop: &str| {
+            let mut bits = block.to_vec();
+            bits.extend(["1", crop]);
+            sps(&bits)
+        };
+        assert_eq!(native_sps(&cropped("10101010"), (14, 14)), Some(true));
+        assert_eq!(native_sps(&cropped("010111"), (14, 16)), None);
+        assert_eq!(native_sps(&cropped("110101"), (16, 14)), None);
+        for fields in [
+            vec!["00000100001", "1", "011", "010", "011110"], // id 32
+            vec!["11", "010", "010", "011110"],               // 不支持的 POC 类型
+            vec!["11", "011", "00110", "011110"],             // 5 张参考帧
+        ] {
+            assert_eq!(native_sps(&sps(&fields), (16, 16)), None);
+        }
+    }
+}

@@ -1,6 +1,6 @@
 //! X11 剪贴板所有者。TARGETS 只报告格式；请求 URI 列表时才读取远端文件。
 use peerdesk_net::clipsync::FileOffer;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -25,11 +25,24 @@ x11rb::atom_manager! {
 }
 
 pub(crate) fn publish(offer: FileOffer) -> Result<(), String> {
+    publish_with(move |ready| {
+        let (conn, screen) = x11rb::connect(None)?;
+        serve(&conn, screen, &OWNER, &|| offer.fetch(), ready)
+    })
+}
+
+type Ready = std::sync::mpsc::SyncSender<Result<(), String>>;
+type Fetch<'a> = dyn Fn() -> Result<Vec<PathBuf>, String> + 'a;
+type Failure = Box<dyn std::error::Error>;
+
+fn publish_with(
+    run: impl FnOnce(&Ready) -> Result<(), Failure> + Send + 'static,
+) -> Result<(), String> {
     let (ready, status) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("peerdesk-file-selection".into())
         .spawn(move || {
-            if let Err(e) = serve(&offer, &ready) {
+            if let Err(e) = run(&ready) {
                 let _ = ready.try_send(Err(e.to_string()));
             }
         })
@@ -37,20 +50,24 @@ pub(crate) fn publish(offer: FileOffer) -> Result<(), String> {
     status.recv().map_err(|e| e.to_string())?
 }
 
-struct Owner(u32);
-impl Drop for Owner {
+struct Owner<'a>(&'a AtomicU32, u32);
+impl Drop for Owner<'_> {
     fn drop(&mut self) {
-        let _ = OWNER.compare_exchange(self.0, NONE, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self
+            .0
+            .compare_exchange(self.1, NONE, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
 fn serve(
-    offer: &FileOffer,
-    ready: &std::sync::mpsc::SyncSender<Result<(), String>>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (conn, screen) = x11rb::connect(None)?;
+    conn: &impl Connection,
+    screen: usize,
+    owner: &AtomicU32,
+    fetch: &Fetch<'_>,
+    ready: &Ready,
+) -> Result<(), Failure> {
     let root = conn.setup().roots.get(screen).ok_or("X11 屏幕不可用")?.root;
-    let atoms = Atoms::new(&conn)?.reply()?;
+    let atoms = Atoms::new(conn)?.reply()?;
     let window = conn.generate_id()?;
     conn.create_window(
         0,
@@ -71,8 +88,8 @@ fn serve(
     if conn.get_selection_owner(atoms.CLIPBOARD)?.reply()?.owner != window {
         return Err("无法取得剪贴板".into());
     }
-    let _owner = Owner(window);
-    OWNER.store(window, Ordering::Release);
+    let _owner = Owner(owner, window);
+    owner.store(window, Ordering::Release);
     ready.send(Ok(()))?;
     loop {
         let event = conn.wait_for_event()?;
@@ -85,7 +102,7 @@ fn serve(
         if r.owner != window || r.selection != atoms.CLIPBOARD {
             continue;
         }
-        let property = respond(&conn, &r, &atoms, offer).unwrap_or(NONE);
+        let property = respond(conn, &r, &atoms, fetch).unwrap_or(NONE);
         let event = SelectionNotifyEvent {
             response_type: SELECTION_NOTIFY_EVENT,
             sequence: 0,
@@ -105,8 +122,8 @@ fn respond(
     conn: &impl Connection,
     r: &SelectionRequestEvent,
     a: &Atoms,
-    offer: &FileOffer,
-) -> Result<u32, Box<dyn std::error::Error>> {
+    fetch: &Fetch<'_>,
+) -> Result<u32, Failure> {
     let property = if r.property == NONE {
         r.target
     } else {
@@ -125,7 +142,7 @@ fn respond(
         conn.change_property8(PropMode::REPLACE, r.requestor, property, a.KDE, b"0")?
             .check()?;
     } else if r.target == a.URI || r.target == a.GNOME {
-        let uris = offer.fetch()?.iter().map(|p| uri(p)).collect::<Vec<_>>();
+        let uris = fetch()?.iter().map(|p| uri(p)).collect::<Vec<_>>();
         let text = if r.target == a.GNOME {
             format!("copy\n{}", uris.join("\n"))
         } else {
@@ -158,14 +175,6 @@ fn uri(path: &Path) -> String {
     }
     s
 }
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn separators_in_names_cannot_inject_more_files() {
-        assert_eq!(
-            uri(Path::new("/tmp/文 #%\nx")),
-            "file:///tmp/%E6%96%87%20%23%25%0Ax"
-        );
-    }
-}
+mod tests;
