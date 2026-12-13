@@ -442,6 +442,8 @@ pub struct FrameJob {
     pub frame_id: u32,
     /// 字节预算。
     pub budget: usize,
+    /// 额外的大帧上限（字节），只作用于该任务。
+    pub burst_limit: Option<usize>,
     /// 上次之后判定丢失的帧。
     pub lost: Vec<u32>,
     /// 上次之后最新的确认 `(floor, mask)`。
@@ -498,6 +500,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_scale(job.scale_permille);
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
+    encoder.set_burst_limit(job.burst_limit);
     encoder.set_pace(Pace {
         at: job.started,
         rate_bps: job.rate_bps,
@@ -1493,6 +1496,7 @@ impl MediaSender {
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
+            burst_limit: plan.burst_limit,
             lost,
             feedback,
             scale_permille,
@@ -1543,7 +1547,7 @@ impl MediaSender {
         // 上一独立帧尚未确认。提前编第一次输入只取一帧的份额，
         // 继续按实际开编间隔统计，不能再次使用等待期间累积的预算。
         if self.key_pending() && self.can_follow_repair() {
-            plan.frame = plan.encoder;
+            plan.borrow_one_frame();
         }
         plan
     }
@@ -4770,6 +4774,7 @@ mod tests {
             plan.frame.bytes, plan.encoder.bytes,
             "提前的输入不能占用静止期累积的额度"
         );
+        assert_eq!(plan.burst_limit, Some(plan.encoder.bytes));
         assert!(
             plan.interval_us > plan.encoder_interval_us,
             "保留真实平滑间隔"

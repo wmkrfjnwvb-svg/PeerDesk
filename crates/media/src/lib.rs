@@ -1240,6 +1240,7 @@ pub struct H264Encoder {
     big_frame_us: u64,
     /// 码率估计过期了（发送端判断，见 `VideoEncoder::set_rate_stale`）：大帧不按时限放宽，最多一帧的预算。
     rate_stale: bool,
+    burst_limit: Option<usize>,
     /// 发送端给的码率（bit/s，见 [`Pace::rate_bps`]）；没给过时按每帧预算 × 帧率换算（见 [`Self::encode_bps`]）。
     rate_bps: Option<u64>,
     /// 发送端给的链路码率（bit/s，见 [`Pace::link_bps`]）：补清晰一帧最多补多少按它算（见 [`Self::refine_step`]）。
@@ -1348,6 +1349,7 @@ impl H264Encoder {
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
+            burst_limit: None,
             rate_bps: None,
             link_bps: None,
             area: content::AreaSampler::new(),
@@ -1699,15 +1701,7 @@ impl H264Encoder {
         };
         let pixels = u64::try_from(w.saturating_mul(h)).unwrap_or(u64::MAX);
         let target = u64::try_from(self.last_budget).unwrap_or(u64::MAX);
-        let key_allowed = if self.big_frame_us == 0 {
-            u64::MAX
-        } else if self.rate_stale && kind != qp::Kind::Refine {
-            target
-        } else {
-            self.encode_bps(self.last_budget)
-                .saturating_mul(self.big_frame_us)
-                / 8_000_000
-        };
+        let key_allowed = self.burst_bytes(kind, target, self.encode_bps(self.last_budget));
         let cap = self.wide_cap(bps);
         self.qp.set_cap(cap);
         self.qp.set_refine_step(self.refine_step());
@@ -2026,16 +2020,7 @@ impl H264Encoder {
         };
         let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
         let target = u64::try_from(budget).unwrap_or(u64::MAX);
-        let key_allowed = if self.big_frame_us == 0 {
-            u64::MAX
-        } else if self.rate_stale && kind != qp::Kind::Refine {
-            // 码率估计过期：静止时链路可能已经变差，不多押，最多一帧的预算（之后补清晰）。补清晰不在此列：
-            // 它按一帧的预算一点点补，时限只用来限制单步不超过链路约 200 ms 的量（见 qp::REFINE_STEP_KEY_TIMES），
-            // 停下两秒后估计就算过期，按一帧预算限的话补清晰几乎停住（微软轨迹停下后的画质 43 → 34 dB）
-            target
-        } else {
-            self.bps.saturating_mul(self.big_frame_us) / 8_000_000
-        };
+        let key_allowed = self.burst_bytes(kind, target, self.bps);
         let cap = self.wide_cap(self.bps);
         self.qp.set_cap(cap);
         self.qp.set_refine_step(self.refine_step());
@@ -2407,6 +2392,21 @@ impl H264Encoder {
         }
     }
 
+    /// 首次变化可以按大帧时限取额，补清晰仍要保留单步空间。
+    /// 只有显式借用时再收窄，不改变长期码率和链路样本的年龄。
+    fn burst_bytes(&self, kind: qp::Kind, target: u64, bps: u64) -> u64 {
+        let window = if self.big_frame_us == 0 {
+            u64::MAX
+        } else if self.rate_stale && kind != qp::Kind::Refine {
+            target
+        } else {
+            bps.saturating_mul(self.big_frame_us) / 8_000_000
+        };
+        self.burst_limit
+            .and_then(|n| u64::try_from(n).ok())
+            .map_or(window, |limit| window.min(limit))
+    }
+
     /// 编码用的码率：发送端给了（[`Pace::rate_bps`]）就用它；没给过时（直接用编码器的测试、工具）
     /// 按每帧预算 × 帧率换算。发送端的每帧预算按实际帧间隔给，帧来得稀时比“码率 ÷ 帧率”大，不能再乘帧率。
     fn encode_bps(&self, budget: usize) -> u64 {
@@ -2523,6 +2523,10 @@ impl VideoEncoder for H264Encoder {
             self.resize_reason = Some("控制端窗口大小变了");
         }
         self.view = view;
+    }
+
+    fn set_burst_limit(&mut self, bytes: Option<usize>) {
+        self.burst_limit = bytes;
     }
 
     fn set_rate_stale(&mut self, stale: bool) {

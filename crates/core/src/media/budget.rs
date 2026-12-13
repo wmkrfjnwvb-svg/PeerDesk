@@ -43,6 +43,8 @@ pub struct FrameBudget {
     pub inputs: Inputs,
     pub interval_us: u64,
     pub frame: Share,
+    /// 提前消费时连同大帧额度一起约束。不能靠谎报码率过期改变大帧策略。
+    pub burst_limit: Option<usize>,
     pub encoder_interval_us: u64,
     pub encoder: Share,
     pub encoder_bps: u64,
@@ -124,6 +126,7 @@ impl Inputs {
             inputs: self,
             interval_us,
             frame: self.share(interval_us),
+            burst_limit: None,
             encoder_interval_us,
             encoder,
             encoder_bps,
@@ -135,6 +138,11 @@ impl Inputs {
 }
 
 impl FrameBudget {
+    pub(super) fn borrow_one_frame(&mut self) {
+        self.frame = self.encoder;
+        self.burst_limit = Some(self.frame.bytes);
+    }
+
     fn remaining_us(&self) -> Option<u64> {
         self.rate_stale_after_us.checked_sub(self.rate_age_us?)
     }
