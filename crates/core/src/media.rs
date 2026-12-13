@@ -305,6 +305,7 @@ pub enum StageDisposition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FollowingCapture {
     WaitForAck,
+    AwaitingReceipt(u32),
     IdleRepair,
     NewInput,
     Borrowed,
@@ -1284,9 +1285,13 @@ impl MediaSender {
         self.touch(now);
         self.scale.on_change(now);
         if let Some(latest) = self.recent.back_mut() {
-            if latest.following == FollowingCapture::IdleRepair {
-                latest.following = FollowingCapture::NewInput;
-            }
+            latest.following = match latest.following {
+                FollowingCapture::IdleRepair => FollowingCapture::NewInput,
+                FollowingCapture::AwaitingReceipt(_) => FollowingCapture::WaitForAck,
+                other @ (FollowingCapture::WaitForAck
+                | FollowingCapture::NewInput
+                | FollowingCapture::Borrowed) => other,
+            };
         }
     }
 
@@ -1736,12 +1741,16 @@ impl MediaSender {
                 }
             })
             .collect();
-        let idle_repair =
-            encoded.key && !job.lost.is_empty() && hint.is_some_and(Hint::same_as_previous);
+        // 仅当唯一判丢的是紧邻的同源帧时，才有可能凭迟到的肯定回执
+        // 证明上一次独立帧修复多余。不能据此撤销修复或确认新参考。
+        let idle_repair = self.codec == Codec::H264
+            && encoded.key
+            && job.lost.as_slice() == [self.last_frame]
+            && hint.is_some_and(Hint::same_as_previous);
         self.recent.push_back(Kept {
             frame: frame_id,
             following: if idle_repair {
-                FollowingCapture::IdleRepair
+                FollowingCapture::AwaitingReceipt(self.last_frame)
             } else if !encoded.key && job.burst_limit.is_some() && self.can_follow_repair(now) {
                 FollowingCapture::Borrowed
             } else {
@@ -2134,6 +2143,13 @@ impl MediaSender {
     }
 
     fn acknowledge(&mut self, now: Time, feedback: &Feedback) {
+        if let Some(latest) = self.recent.back_mut() {
+            if let FollowingCapture::AwaitingReceipt(id) = latest.following {
+                if feedback.confirms(id) {
+                    latest.following = FollowingCapture::IdleRepair;
+                }
+            }
+        }
         match self.encoder.as_mut() {
             Some(encoder) => encoder.on_feedback(feedback.floor, feedback.delivered),
             None => self.notes.1 = Some((feedback.floor, feedback.delivered)),
