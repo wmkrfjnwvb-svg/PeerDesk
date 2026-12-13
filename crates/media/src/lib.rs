@@ -77,6 +77,15 @@ const REFINE_AFTER_US: u64 = 200_000;
 /// 补清晰一帧最多占链路多久（微秒，按链路码率 [`Pace::link_bps`] 算，见 [`qp::QpControl::set_refine_step`]）：
 /// 补清晰的帧排在前面时，画面一动，新帧最多晚这么久。
 const REFINE_STEP_US: u64 = 200_000;
+
+/// 独立重建首幅参考后的一次性高复杂度补帧。与常规逐步补到 MIN_QP 分开，
+/// 实测再粗一档的边缘误差超过独立参考的两倍，再细一档有桌面超过原流量。
+const STATIC_DETAIL_QP: u8 = 13;
+
+struct SoftOutput {
+    frame: backend::EncodedOut,
+    restored_detail: bool,
+}
 /// 逐帧给 QP 的硬件编码器：码流里读到的片 QP 和我们要的差这么多以内算照办了（有的编码器给 I、P 帧各加一点偏移）。
 const HW_QP_TOLERANCE: u8 = 3;
 /// 连续这么多帧对不上，就认为它不认逐帧 QP。
@@ -2065,7 +2074,15 @@ impl H264Encoder {
             Some(default) if fresh && qp < default.saturating_add(PRIME_ABOVE) => default,
             Some(_) | None => qp,
         };
-        let first = self.submit_soft(source, budget, qp, self.force_key || fresh)?;
+        let refine_budget = (kind == qp::Kind::Refine && !self.rate_stale)
+            .then(|| self.refine_step())
+            .flatten()
+            .and_then(|n| usize::try_from(n).ok());
+        let SoftOutput {
+            frame: first,
+            restored_detail,
+        } = self.submit_soft(source, budget, qp, self.force_key || fresh, refine_budget)?;
+        let qp = first.qp.unwrap_or(qp);
         // 多编的那一次是初始化的开销（和打开编码器一样），不算进编码耗时：帧率调节按编码耗时判断 CPU
         // 跟不跟得上，算进去的话每次新开编码器都像 CPU 过载（实测 100 帧时被降到 50 帧）。
         let primed = first.timing.setup_us > 0;
@@ -2083,7 +2100,7 @@ impl H264Encoder {
             .flatten()
             .filter(|q| self.qp.allows(*q))
         {
-            let again = self.submit_soft(source, budget, q, true)?;
+            let again = self.submit_soft(source, budget, q, true, None)?.frame;
             computed = computed.saturating_add(again.timing.compute_us);
             (key, data) = (again.key, again.data);
             qp = q;
@@ -2111,7 +2128,7 @@ impl H264Encoder {
             pixels,
             coded,
         );
-        self.soft_converged = Some(self.qp.converged());
+        self.soft_converged = Some(restored_detail || self.qp.converged());
         Ok(Some(self.finish(
             &data,
             key,
@@ -2377,7 +2394,8 @@ impl H264Encoder {
         budget: usize,
         qp: u8,
         keyframe: bool,
-    ) -> Result<backend::EncodedOut, Error> {
+        refine_budget: Option<usize>,
+    ) -> Result<SoftOutput, Error> {
         self.soft_token = self.soft_token.wrapping_add(1);
         let ask = FrameAsk {
             token: self.soft_token,
@@ -2398,8 +2416,39 @@ impl H264Encoder {
                 v: &self.planes.2,
             },
         };
+        let mut trial_us = 0;
+        if let Some(limit) = refine_budget {
+            let started = std::time::Instant::now();
+            let detail = FrameAsk {
+                budget: limit,
+                qp: Some(qp.min(STATIC_DETAIL_QP)),
+                ..ask
+            };
+            if let Some(frame) = self.soft.try_refine(input, detail) {
+                if frame.token != ask.token
+                    || frame.key
+                    || frame.qp != detail.qp
+                    || frame.data.is_empty()
+                    || frame.data.len() > limit
+                {
+                    return Err(Error::Inconsistent("静态补帧违反提交约定"));
+                }
+                return Ok(SoftOutput {
+                    frame,
+                    restored_detail: true,
+                });
+            }
+            // 重建不一致或超额时也要记入本次计算，不能让帧率控制器低估 CPU 负载。
+            trial_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        }
         match self.soft.submit(input, ask) {
-            Ok(Submitted::Ready(Finished::Frame(frame))) if frame.token == ask.token => Ok(frame),
+            Ok(Submitted::Ready(Finished::Frame(mut frame))) if frame.token == ask.token => {
+                frame.timing.compute_us = frame.timing.compute_us.saturating_add(trial_us);
+                Ok(SoftOutput {
+                    frame,
+                    restored_detail: false,
+                })
+            }
             // 软件后端按 QP 同步编：不攒帧、不丢帧。别的回答都是后端违约
             Ok(Submitted::Ready(_) | Submitted::Pending) | Err(_) => {
                 Err(Error::Inconsistent("H.264 编码失败"))
