@@ -202,3 +202,39 @@ fn inline_loss_notifies_the_encoder_instead_of_the_detached_queue() {
     let slot = tx.request_demand(Time(766_665), repair, false, false);
     assert_eq!(slot.decision(), Decision::Start);
 }
+
+#[cfg(feature = "h264-refine-cadence")]
+#[test]
+fn encoding_and_previous_datagrams_use_different_resources() {
+    let more = Demand {
+        encoder: true,
+        ..Demand::default()
+    };
+    let t = Time(766_665);
+    let mut tx = settled(true);
+    let cost = tx.request_demand(t, more, false, false).refine_wait_us;
+    assert!(cost > 1);
+    // 新参考后没有增量耗时实测，旧组不能替它决定。
+    tx.inter_cost.observe(true, 300_000);
+    assert_eq!(
+        tx.request_demand(t, more, false, false).refine_wait_us,
+        cost
+    );
+    tx.inter_cost.observe(false, cost);
+    let overlap = tx.request_demand(t, more, false, false);
+    assert_eq!(overlap.decision(), Decision::Start);
+    assert_eq!(overlap.refine_wait_us, 0);
+    // 组内最快一次不足以覆盖，仍需等待余下的一微秒。
+    tx.inter_cost.observe(false, cost - 1);
+    assert_eq!(tx.request_demand(t, more, false, false).refine_wait_us, 1);
+    assert_eq!(
+        tx.request_demand(t.plus(1), more, false, false).decision(),
+        Decision::Start
+    );
+    tx.inter_cost.observe(false, 0);
+    assert_eq!(
+        tx.request_demand(t.plus(2), more, false, false)
+            .refine_wait_us,
+        cost - 2
+    );
+}
