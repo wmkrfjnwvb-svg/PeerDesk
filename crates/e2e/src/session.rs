@@ -990,6 +990,7 @@ impl<'a> Pair<'a> {
             self.feedback_schedule.poll(&mut self.rx, now)
         });
         if let Some(report) = feedback.and_then(|check| check.report) {
+            let flags = report.control_flags();
             let fb = report.body;
             if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
                 trace
@@ -998,7 +999,7 @@ impl<'a> Pair<'a> {
             }
             let header = Header {
                 channel: Channel::Control,
-                flags: 0,
+                flags,
                 conn_id: 0,
                 seq: self.fb_seq,
                 send_time: now,
@@ -1050,8 +1051,21 @@ impl<'a> Pair<'a> {
                 .frame_path
                 .as_ref()
                 .and_then(|_| self.tx.oldest_unacked());
-            let again =
+            let confirmation = header.flags == peerdesk_core::media::reports::DELIVERY_ONLY;
+            let (again, receipt) = if confirmation {
+                let before = frame_path::debug::Control::read(&self.tx);
+                let receipt = self.tx.on_delivery_confirmation(now, body).ok();
                 if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                    trace.receipts.processed(now, header.seq, oldest, &[]);
+                    trace
+                        .debug
+                        .feedback(now, header.seq, before, &self.tx, None);
+                }
+                (Vec::new(), receipt)
+            } else {
+                let again = if let Some(trace) =
+                    self.frame_path.as_mut().and_then(|p| p.departures.as_mut())
+                {
                     let before = frame_path::debug::Control::read(&self.tx);
                     let response = self.tx.on_feedback_with_repairs(now, body, |decision| {
                         trace.debug.retry(now, header.seq, decision);
@@ -1071,13 +1085,12 @@ impl<'a> Pair<'a> {
                 } else {
                     self.tx.on_feedback_datagram(now, body).unwrap_or_default()
                 };
-            if let (Some(path), Some(first), Some(obs)) =
-                (&mut self.frame_path, oldest, self.tx.last_observation())
-            {
+                (again, self.tx.last_observation().map(|o| o.feedback))
+            };
+            if let (Some(path), Some(first), Some(fb)) = (&mut self.frame_path, oldest, receipt) {
                 for frame in self.tx.pending_frames() {
                     path.feedback(frame);
                 }
-                let fb = obs.feedback;
                 for id in first..=fb.floor.min(self.tx.stats().frames) {
                     path.settled(now, id, if fb.confirms(id) { "ack" } else { "skipped" });
                 }
@@ -1099,6 +1112,9 @@ impl<'a> Pair<'a> {
                 }
             }
             self.drain_journal(false);
+            if confirmation {
+                return Ok(());
+            }
             if let Some(obs) = self.tx.last_observation() {
                 if let Some(j) = self.journal.as_mut() {
                     j.feedback(now, &self.tx, &obs);

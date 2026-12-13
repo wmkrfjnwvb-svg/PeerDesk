@@ -280,7 +280,7 @@ pub struct Outgoing {
 /// 控制数据报中的网络反馈与阶段快照分别结算。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlFeedback {
-    /// Some（即使为空）表示消费了原网络反馈；None 表示只有阶段快照。
+    /// Some（即使为空）表示消费了原网络反馈；None 表示只有阶段快照或送达确认。
     pub network: Option<Vec<Outgoing>>,
     /// 阶段拒绝不回滚已消费的网络反馈，调用者仍须处理 network。
     pub stage: StageDisposition,
@@ -1897,6 +1897,27 @@ impl MediaSender {
         Ok(out)
     }
 
+    /// 仅结算本会话显式请求的 H.264 增量帧。没有新的包测量，不能刷新估计器。
+    pub fn on_delivery_confirmation(&mut self, now: Time, body: &[u8]) -> Result<Feedback, Error> {
+        let receipt = reports::decode_confirmation(body)?;
+        let requested = self.codec == Codec::H264
+            && self.reports
+            && self.recent.iter().any(|k| {
+                k.frame == receipt.floor
+                    && k.packets
+                        .first()
+                        .is_some_and(|p| p.flags & reports::REQUEST_CONFIRMATION != 0)
+            });
+        if !requested {
+            return Err(Error::Inconsistent("补确认没有对应的在途请求"));
+        }
+        if self.flight.contains(receipt.floor) {
+            self.touch(now);
+            self.acknowledge(now, &receipt);
+        }
+        Ok(receipt)
+    }
+
     /// 统一处理 Control 通道：先完整校验外层，再且仅再消费一次原反馈。
     /// 阶段授权由本会话身份环唯一持有；只有认证协商后才能 enable。
     pub fn on_control_feedback(
@@ -1910,6 +1931,13 @@ impl MediaSender {
         if flags == 0 {
             return Ok(ControlFeedback {
                 network: Some(self.on_feedback_datagram(now, payload)?),
+                stage: StageDisposition::Absent,
+            });
+        }
+        if flags == reports::DELIVERY_ONLY {
+            self.on_delivery_confirmation(now, payload)?;
+            return Ok(ControlFeedback {
+                network: None,
                 stage: StageDisposition::Absent,
             });
         }

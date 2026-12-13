@@ -1,5 +1,5 @@
 //! 收端决定何时回报。产品事件循环和仿真各自推进时钟，共用触发条件。
-use super::{MediaReceiver, Time};
+use super::{decode_feedback_v2, encode_feedback_v2, Error, Feedback, MediaReceiver, Time};
 
 /// 一直没有新包、需要的补片或结算变化时，沿用 v1 的空闲反馈间隔。
 const IDLE_US: u64 = 1_000_000;
@@ -7,6 +7,33 @@ const IDLE_US: u64 = 1_000_000;
 // H.264 双端实验。仅媒体数据报有效，与奇偶校验、探测和控制通道分开。
 // 请求再报告一次当前送达边界，不要求重放原始到达记录。
 pub(super) const REQUEST_CONFIRMATION: u8 = 8;
+
+/// 实验控制通道。仍按同一份反馈长度计费。只有位图有效，不产生新的网络测量。
+pub const DELIVERY_ONLY: u8 = 8;
+
+fn confirmation(rx: &MediaReceiver) -> Vec<u8> {
+    let (floor, delivered) = rx.log.snapshot();
+    let receipt = Feedback {
+        floor,
+        delivered,
+        ..Feedback::default()
+    };
+    encode_feedback_v2(&receipt, &[], None)
+}
+
+pub(super) fn decode_confirmation(body: &[u8]) -> Result<Feedback, Error> {
+    let (receipt, nacks, arrivals) = decode_feedback_v2(body)?;
+    if !nacks.is_empty()
+        || arrivals.is_some()
+        || receipt.recv_bytes_per_s != 0
+        || receipt.loss_permille != 0
+        || receipt.queue_delay_us != 0
+        || !receipt.confirms(receipt.floor)
+    {
+        return Err(Error::Inconsistent("补确认只能携带肯定送达位图"));
+    }
+    Ok(receipt)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -26,7 +53,10 @@ pub struct Report {
 impl Report {
     #[must_use]
     pub const fn control_flags(&self) -> u8 {
-        0
+        match self.reason {
+            Reason::Confirmation => DELIVERY_ONLY,
+            Reason::Settled | Reason::Received | Reason::Missing | Reason::Idle => 0,
+        }
     }
 }
 
@@ -74,7 +104,11 @@ impl Schedule {
             self.last = now;
             Report {
                 reason,
-                body: rx.feedback_datagram(now),
+                body: if reason == Reason::Confirmation {
+                    confirmation(rx)
+                } else {
+                    rx.feedback_datagram(now)
+                },
             }
         });
         Check { expired, report }
