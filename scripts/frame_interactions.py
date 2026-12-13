@@ -69,7 +69,7 @@ def insert_motion(lines, name, action, start, duration, total):
             yield line
 
 
-def variants(out, key, path, events):
+def variants(out, key, path, events, observe_tail):
     lines = path.read_text(encoding="utf-8").splitlines()
     fields = dict(line.split(" ", 1) for line in lines if " " in line)
     if (fields["phases"], fields["codec"], fields["phase.0"]) != ("1", "h264", "action=idle frames=300"):
@@ -82,10 +82,15 @@ def variants(out, key, path, events):
         if not 0 < start < total:
             raise ValueError(f"{key} 动作超出原场景时限")
         duration = min(fps, total - start)
+        if observe_tail and duration == fps:
+            continue
+        extra = 3 * fps if observe_tail else 0
         for action in ACTIONS:
             filename = f"{case}__{trigger}__{action}.world"
             name = f"{original}-{trigger}-{action}"
-            new = insert_motion(lines, name, action, start, duration, total)
+            if observe_tail:
+                name += "-observe3s"
+            new = insert_motion(lines, name, action, start, duration, total + extra)
             (out / filename).write_text("\n".join(new) + "\n", encoding="utf-8")
             yield filename, key, trigger, time, start, action, duration
 
@@ -93,7 +98,10 @@ def variants(out, key, path, events):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="新目录")
-    out = parser.parse_args().out
+    parser.add_argument("--observe-tail", action="store_true",
+                        help="只生成 6 个截断用例，保持动作与最后链路参数，追加 3 秒静止观察")
+    args = parser.parse_args()
+    out = args.out
     if out.exists():
         parser.error(f"目录已存在 {out}")
     with tempfile.TemporaryDirectory() as tmp:
@@ -104,7 +112,7 @@ def main():
             writer = csv.writer(f)
             writer.writerow("file original_hash trigger trigger_us start_frame action action_frames".split())
             for key, path in sources.items():
-                writer.writerows(variants(out, key, path, events[key]))
+                writer.writerows(variants(out, key, path, events[key], args.observe_tail))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,20 @@ SCRIPTS = Path(__file__).resolve().parent
 
 
 class Interactions(unittest.TestCase):
+    def test_observe_truncated_actions_without_lengthening_the_motion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "tail"
+            subprocess.run([sys.executable, "-I", SCRIPTS / "frame_interactions.py",
+                            root, "--observe-tail"], check=True)
+            paths = sorted(root.glob("*.world"))
+            self.assertEqual(len(paths), 6)
+            for path in paths:
+                lines = path.read_text().splitlines()
+                phases = [line for line in lines if line.startswith("phase.")]
+                self.assertEqual(phases[-1], "phase.2 action=idle frames=90")
+                self.assertEqual(sum(int(s.rsplit("=", 1)[1]) for s in phases), 390)
+                self.assertLess(int(phases[1].rsplit("=", 1)[1]), 30)
+
     def test_rebuild(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "actions"
