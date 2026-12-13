@@ -8,7 +8,7 @@
 //!   生成反馈。
 
 pub mod admission;
-use admission::{Admission, Block, Decision, Opportunity};
+use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 pub mod budget;
 mod flight;
 mod network;
@@ -614,7 +614,7 @@ pub struct MediaSender {
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
     scale: ScalePolicy,
     /// 编码尺寸要变（画面停下后升回原尺寸、控制端窗口变了）：画面不动也要编一帧。
-    scale_up: bool,
+    refresh: Refresh,
     /// 最近发出的关键帧：(帧号, 发出时间)。
     key_sent: Option<(u32, Time)>,
     /// 控制端显示画面的区域（见 [`FrameJob::view`]）。
@@ -695,7 +695,7 @@ impl MediaSender {
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
             encode_us: 0,
             encode_hw: false,
-            scale_up: false,
+            refresh: Refresh::default(),
             key_sent: None,
             view: None,
             events: Vec::new(),
@@ -1275,7 +1275,7 @@ impl MediaSender {
         let view = view.filter(|(w, h)| *w > 0 && *h > 0);
         // 变了：画面不动也要按新尺寸编一帧（否则停着的画面一直是旧尺寸）
         if view != self.view {
-            self.scale_up = true;
+            self.refresh.view = true;
             self.event(format!(
                 "控制端显示区域 {:?} → {view:?}（像素，None 表示不限）",
                 self.view
@@ -1313,11 +1313,21 @@ impl MediaSender {
     /// 画面没变时还要不要按时交来（编码器在补清晰或要恢复）。
     #[must_use]
     pub fn wants_frame(&self) -> bool {
-        let encoder = self
-            .encoder
-            .as_ref()
-            .map_or(self.refine, |e| e.wants_refine());
-        encoder || !self.notes.0.is_empty() || self.scale_up
+        self.frame_demand(false).wanted()
+    }
+
+    /// 只读快照。需求合并在这里完成，采集端和仿真不各自决定要不要出帧。
+    #[must_use]
+    pub fn frame_demand(&self, changed: bool) -> Demand {
+        Demand {
+            changed,
+            encoder: self
+                .encoder
+                .as_ref()
+                .map_or(self.refine, |e| e.wants_refine()),
+            loss_notice: !self.notes.0.is_empty(),
+            refresh: self.refresh,
+        }
     }
 
     /// 网络画像。
@@ -1487,7 +1497,7 @@ impl MediaSender {
                 self.rate_bps() / 1000
             ));
         }
-        self.scale_up = false;
+        self.refresh = Refresh::default();
         let plan = self.frame_budget_at(now);
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
@@ -2012,7 +2022,7 @@ impl MediaSender {
             .scale
             .on_idle_with_receipt(now, self.rate_bps(), key_pending, delivered)
         {
-            self.scale_up = true;
+            self.refresh.restore = true;
             self.event("编码分辨率升回原尺寸：画面停下了，后台送原尺寸关键帧".to_owned());
         }
     }
@@ -3051,6 +3061,42 @@ mod tests {
             decode_feedback_v2(&buf),
             Err(Error::TooManyItems { .. })
         ));
+    }
+
+    #[test]
+    fn demand_keeps_change_loss_and_view_together_until_the_job_takes_them() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        assert!(!tx.frame_demand(false).wanted());
+        tx.set_view(Some((640, 360)));
+        tx.lost(7);
+        let demand = tx.frame_demand(true);
+        assert!(demand.changed && demand.loss_notice && demand.refresh.view);
+        assert!(!demand.refresh.restore && !demand.encoder);
+        let blocked = tx.request_frame(Time(0), demand.wanted(), true, true);
+        assert_eq!(blocked.decision(), Decision::Encoding);
+        assert_eq!(tx.frame_demand(true), demand);
+        let job = tx.start_frame(Time(1), 50_000);
+        assert_eq!(job.lost, vec![7]);
+        assert_eq!(job.view, Some((640, 360)));
+        assert!(!tx.frame_demand(false).wanted());
+        assert!(tx.frame_demand(true).wanted());
+    }
+
+    #[test]
+    fn encoder_work_and_idle_restoration_are_independent_of_window_resize() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        tx.refine = true;
+        assert!(tx.frame_demand(false).encoder);
+        tx.refine = false;
+        tx.refresh.restore = true;
+        let demand = tx.frame_demand(false);
+        assert!(demand.wanted() && demand.refresh.restore);
+        assert!(!demand.changed && !demand.encoder && !demand.refresh.view);
+        tx.set_view(Some((640, 360)));
+        let both = tx.frame_demand(false).refresh;
+        assert!(both.view && both.restore);
+        let _ = tx.start_frame(Time(1), 50_000);
+        assert!(!tx.wants_frame());
     }
 
     #[test]

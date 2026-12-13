@@ -698,11 +698,14 @@ impl<'a> Pair<'a> {
         }
         let frame_us = 1_000_000 / u64::from(self.s.fps.max(1));
         use peerdesk_core::media::admission::{Block, Decision};
-        let wanted = self.pending || self.tx.wants_frame();
+        let demand = self.tx.frame_demand(self.pending);
         let pacer_busy = self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us);
         let slot = self
             .tx
-            .request_frame(now, wanted, self.encoding.busy(), pacer_busy);
+            .request_frame(now, demand.wanted(), self.encoding.busy(), pacer_busy);
+        if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+            log.opportunity(now, changed, demand, slot, self.pacer.queued_bytes());
+        }
         // 保留历史计数，编码忙也能同时观察到传输受限。真正的跳帧原因另记。
         if self.trace_events && slot.wanted && slot.due {
             match slot.transport() {
