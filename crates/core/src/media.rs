@@ -4881,25 +4881,46 @@ mod tests {
             delivered: 1,
             ..Feedback::default()
         };
-        if ack_during_encode {
+        let input = if ack_during_encode {
             let job = tx.start_frame(Time(5_150_000), 180_000);
             let (frame, refine) =
                 encode_job(&mut encoder, &job, &Frame::Rgb(pixels), true).unwrap();
             tx.acknowledge(Time(5_210_000), &delivered(2));
             tx.finish_frame(Time(5_260_000), &job, frame, refine)
-                .unwrap();
+                .unwrap()
         } else {
-            send(&mut tx, Time(5_150_000), true);
+            let packets = send(&mut tx, Time(5_150_000), true);
             tx.screen_changed(Time(5_250_000));
             assert!(!tx.frame_gate(Time(5_250_000), true, false), "最多一帧");
             tx.acknowledge(Time(5_260_000), &delivered(2));
-        }
+            packets
+        };
         assert!(!tx.key_pending());
         let pending = tx.frame_budget_at(Time(5_280_000));
         assert_eq!(
             pending.burst_limit,
             Some(pending.encoder.bytes),
             "参考确认不能当作提前帧已送达"
+        );
+        // 05604 滚动第一帧提前开编，实际原片与校验远小于所授额度。
+        // 未发完时仍是上面的单帧限制，出队后只有紧邻的一帧能用未花掉的部分。
+        for (n, packet) in input.iter().enumerate() {
+            tx.on_packet_sent(Time(5_281_000), u32::try_from(n + 3).unwrap(), packet);
+        }
+        let wire: usize = input.iter().map(|p| p.body.len() + HEADER_LEN).sum();
+        let spare = plan.encoder.bytes.checked_sub(wire).unwrap();
+        let next = tx.frame_budget_at(Time(5_282_000));
+        let regular = next.inputs.share(next.interval_us).bytes;
+        let expected = regular.min(next.encoder.bytes + spare);
+        assert!(expected > next.encoder.bytes);
+        assert_eq!(next.burst_limit, Some(expected), "只给紧邻输入可用余额");
+        assert_eq!(next.frame.bytes, expected);
+        tx.flight.report(Time(5_285_000), &[], &[(3, 0)]);
+        let requested = tx.frame_budget_at(Time(5_290_000));
+        assert_eq!(
+            requested.burst_limit,
+            Some(requested.encoder.bytes),
+            "缺片不能挪用"
         );
         tx.acknowledge(Time(5_300_000), &delivered(3));
         assert_eq!(tx.frame_budget_at(Time(5_330_000)).burst_limit, None);
