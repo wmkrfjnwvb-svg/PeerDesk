@@ -28,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,24 +46,30 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
 @Composable
-internal fun DisplayButton(
-    ui: UiState, change: (DisplayChoice) -> Boolean, viewOnly: (Boolean) -> Boolean,
-    selectMonitor: (Long, Int) -> Boolean,
-) {
+internal fun DisplayButton(ui: UiState, vm: PeerDeskViewModel) {
+    val owner = ui.peer ?: return
     if (!ui.verified) return
-    var open by remember { mutableStateOf(false) }
+    var open by remember(owner, ui.connectionGeneration) { mutableStateOf(false) }
     IconButton(onClick = { open = true }) {
-        Icon(Icons.Filled.Settings, stringResource(R.string.display_title), tint = Color.White)
+        Icon(
+            Icons.Filled.Settings, stringResource(R.string.display_title),
+            Modifier.background(Color(0xFF1D4ED8), RoundedCornerShape(10.dp)).padding(7.dp),
+            tint = Color.White,
+        )
     }
     if (open) {
         // 单独的窗口接管触摸和返回键，避免滚动选项时误操作远端桌面。
         Dialog(onDismissRequest = { open = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            DisplayPanel(ui, change, viewOnly, selectMonitor) { open = false }
+            DisplayPanel(
+                ui, change = { vm.changeDisplay(owner, it) }, reset = { vm.resetDisplay(owner) },
+                viewOnly = vm::changeViewOnly, selectMonitor = vm::selectMonitor, close = { open = false },
+            )
         }
     }
 }
@@ -71,6 +78,7 @@ internal fun DisplayButton(
 internal fun DisplayPanel(
     ui: UiState,
     change: (DisplayChoice) -> Boolean,
+    reset: () -> Boolean,
     viewOnly: (Boolean) -> Boolean,
     selectMonitor: (Long, Int) -> Boolean,
     close: () -> Unit,
@@ -89,11 +97,15 @@ internal fun DisplayPanel(
                 Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    stringResource(R.string.display_title),
-                    Modifier.weight(1f).semantics { heading() },
-                    style = styles.titleLarge,
-                )
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.display_title), Modifier.semantics { heading() }, style = styles.titleLarge)
+                    ui.peer?.name?.takeIf { it.isNotBlank() }?.let { name ->
+                        Text(
+                            name, style = styles.labelLarge, color = colors.primary,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
                 IconButton(onClick = close) {
                     Icon(Icons.Filled.Close, stringResource(R.string.display_close))
                 }
@@ -111,8 +123,9 @@ internal fun DisplayPanel(
                             style = styles.labelLarge, color = colors.primary,
                         )
                     }
-                    Note(R.string.display_hint)
-                }
+                    Note(if (ui.savedDisplay != null) R.string.display_remember else R.string.display_hint)
+                } else Note(R.string.display_unavailable)
+                DisplayReset(ui, reset)
                 if (support.picture) {
                     Choices(R.string.display_mode, PictureMode.entries, current.mode, change)
                     Choices(R.string.display_quality, PictureQuality.entries, current.quality, change)
@@ -126,6 +139,27 @@ internal fun DisplayPanel(
                     Note(R.string.display_resolution_hint)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DisplayReset(ui: UiState, reset: () -> Boolean) {
+    if (ui.displaySupport?.available != true && !ui.hasDisplayChanges) return
+    var failed by remember(ui.peer, ui.hasDisplayChanges) { mutableStateOf(false) }
+    Column {
+        TextButton(
+            onClick = { failed = !reset() }, enabled = ui.hasDisplayChanges,
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Text(stringResource(R.string.display_reset))
+        }
+        if (failed || ui.restoreIncomplete) {
+            Text(
+                stringResource(if (failed) R.string.display_failed else R.string.display_restore_failed),
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium,
+            )
         }
     }
 }

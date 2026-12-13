@@ -25,8 +25,8 @@
     <string name="toolbar_show">Show toolbar</string>
 
     <!-- 会话设置 -->
-    <string name="display_title">Session settings</string>
-    <string name="display_close">Close session settings</string>
+    <string name="display_title">Session assistant</string>
+    <string name="display_close">Close session assistant</string>
     <string name="monitor_current">Screen %1$d of %2$d</string>
     <string name="monitor_main">Main screen · %1$d</string>
     <string name="monitor_number">Screen %1$d</string>
@@ -35,7 +35,7 @@
     <string name="monitor_failed">Couldn’t switch screens. Try again.</string>
     <string name="monitor_switching">Switching screens…</string>
     <string name="view_only">View only</string>
-    <string name="view_only_active">View only · Resume control in session settings</string>
+    <string name="view_only_active">View only · Resume control in the session assistant</string>
     <string name="view_only_hint">Pause remote input for this session. You can still drag to pan and pinch to zoom.</string>
     <string name="view_only_host">View only · Set by host</string>
     <string name="view_only_restricted">Only the host can allow control. You can still drag to pan and pinch to zoom.</string>
@@ -44,6 +44,10 @@
     <string name="view_only_failed">Couldn’t switch modes. Try again.</string>
     <string name="display_sample">Last sample · %1$d × %2$d · %3$d fps</string>
     <string name="display_hint">For this session only. The host and network may limit what you receive.</string>
+    <string name="display_remember">This phone remembers display settings for this device. The host and network may limit what you receive.</string>
+    <string name="display_reset">Reset display to auto</string>
+    <string name="display_restore_failed">Some saved settings couldn’t be applied. Select them again or reset to auto.</string>
+    <string name="display_unavailable">This device has no display controls available.</string>
     <string name="display_failed">Couldn’t send your preference. Try again.</string>
     <string name="display_mode">Mode</string>
     <string name="display_everyday">Everyday</string>
