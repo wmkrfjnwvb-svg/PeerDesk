@@ -31,6 +31,8 @@ pub use crate::qp::DEFAULT_LAYER_QP;
 /// openh264 软件编码后端。
 pub struct OpenH264Backend {
     info: BackendInfo,
+    // 仅显式构造的仿真后端使用，实例整个生命周期内保持同一档次。
+    main_lab: bool,
     /// 打开着的编码器和它的尺寸。
     enc: Option<(u16, u16, Encoder)>,
     /// 打开之后还没编过帧。
@@ -84,6 +86,7 @@ impl OpenH264Backend {
                 },
             },
             enc: None,
+            main_lab: false,
             first: true,
             layer_qp: None,
             rates: Rates { bps: 0, fps: 1 },
@@ -92,12 +95,22 @@ impl OpenH264Backend {
         }
     }
 
+    /// 显式构造软件双端试验实例。线上尚未协商接收端是否支持 Main。
+    #[cfg(feature = "h264-main-lab")]
+    #[must_use]
+    pub fn main_for_lab() -> Self {
+        Self {
+            main_lab: true,
+            ..Self::new()
+        }
+    }
+
     fn apply_layer_qp(&self, enc: &mut Encoder, qp: u8) -> bool {
         #[cfg(test)]
         if let Some(setter) = self.qp_setter {
             return setter(enc, qp);
         }
-        set_layer_qp(enc, qp)
+        set_layer_qp(enc, qp, self.main_lab)
     }
 
     /// 打开编码器：关掉 openh264 自己的码控，每帧的 QP 由调用方定。
@@ -187,7 +200,8 @@ impl EncoderBackend for OpenH264Backend {
             enc.force_intra_frame();
         }
         let mut timing = Timing::default();
-        if first && want != DEFAULT_LAYER_QP {
+        if first && (want != DEFAULT_LAYER_QP || self.main_lab) {
+            // Main 也要先初始化，确保默认 QP 的首帧已经是 Main，不能到下一个 P 帧才换档。
             // 这里只需要初始化，不能把复杂桌面白编两次。随后强制 IDR，黑帧不进入对外参考链。
             let setup = Instant::now();
             let black_y = vec![16u8; w * h];
@@ -199,7 +213,7 @@ impl EncoderBackend for OpenH264Backend {
         }
         let computing = Instant::now();
         if first {
-            self.layer_qp = Some(DEFAULT_LAYER_QP);
+            self.layer_qp = (!self.main_lab).then_some(DEFAULT_LAYER_QP);
         }
         if self.layer_qp != Some(want) {
             if !self.apply_layer_qp(&mut enc, want) {
@@ -241,7 +255,7 @@ fn micros_since(start: Instant) -> u64 {
 /// 码控关掉时每层用的固定 QP 改成 `qp`（运行中可改、不重建编码器、不出额外的关键帧：
 /// `WelsEncoderParamAdjust` 不重置时会拷贝 `iDLayerQp`）。返回是否生效。
 #[allow(unsafe_code)]
-fn set_layer_qp(enc: &mut Encoder, qp: u8) -> bool {
+fn set_layer_qp(enc: &mut Encoder, qp: u8, main_lab: bool) -> bool {
     let mut param = std::mem::MaybeUninit::<openh264_sys2::SEncParamExt>::zeroed();
     // SAFETY: 编码器已经初始化（编过一帧）；ENCODER_OPTION_SVC_ENCODE_PARAM_EXT 的参数就是 SEncParamExt，
     // 指针指向本函数里全零初始化的局部变量（纯 C 结构），调用期间有效，GetOption 只往里写。
@@ -258,8 +272,14 @@ fn set_layer_qp(enc: &mut Encoder, qp: u8) -> bool {
     let mut param = unsafe { param.assume_init() };
     for layer in &mut param.sSpatialLayers {
         layer.iDLayerQp = i32::from(qp);
+        if main_lab {
+            layer.uiProfileIdc = openh264_sys2::PRO_MAIN;
+        }
     }
-    // SAFETY: 参数是刚取回的当前参数，只改了每层的固定 QP（不重建编码器的那一类参数）；指针指向局部变量。
+    if main_lab {
+        param.iEntropyCodingModeFlag = 1;
+    }
+    // SAFETY: 参数来自已初始化的编码器，仅设置每层 QP 和试验实例的 Main/CABAC，指针指向局部变量。
     let set = unsafe {
         enc.raw_api().set_option(
             openh264_sys2::ENCODER_OPTION_SVC_ENCODE_PARAM_EXT,
@@ -310,6 +330,49 @@ mod tests {
             Submitted::Ready(Finished::Dropped { .. }) | Submitted::Pending => None,
         };
         out.unwrap()
+    }
+
+    #[test]
+    #[cfg(feature = "h264-main-lab")]
+    fn main_lab_is_opt_in_and_keeps_one_profile_from_the_first_idr() {
+        let (y, u, v) = planes(0);
+        let input = FrameInput::I420 {
+            y: &y,
+            u: &u,
+            v: &v,
+        };
+        for (mut backend, profile) in [
+            (OpenH264Backend::main_for_lab(), 77),
+            (OpenH264Backend::new(), 66),
+        ] {
+            for first in [DEFAULT_LAYER_QP, 25] {
+                backend
+                    .reconfigure(
+                        (64, 64),
+                        Rates {
+                            bps: 700_000,
+                            fps: 30,
+                        },
+                    )
+                    .unwrap();
+                let opening = frame(backend.submit(input, ask(1, first, true)));
+                let delta = frame(backend.submit(input, ask(2, 23, false)));
+                let repair = frame(backend.submit(input, ask(3, 24, true)));
+                assert!(opening.key && !delta.key && repair.key);
+                for idr in [opening, repair] {
+                    let nal = |kind| {
+                        idr.data
+                            .windows(5)
+                            .find(|w| w[..3] == [0, 0, 1] && w[3] & 31 == kind)
+                            .unwrap()[4]
+                    };
+                    assert_eq!(nal(7), profile);
+                    // 该编码器首个 PPS 与 SPS 编号均为零，各占一位，下一位为熵编码开关。
+                    assert_eq!(nal(8) >> 6, 3);
+                    assert_eq!(nal(8) & 32 != 0, profile == 77);
+                }
+            }
+        }
     }
 
     /// 契约逐条：每帧有下落并带回编号、同步不攒帧、要关键帧就给、改码率不重建不出关键帧、
@@ -500,7 +563,7 @@ mod tests {
                 if qp != DEFAULT_LAYER_QP {
                     legacy.encode(&initial).unwrap();
                     legacy.force_intra_frame();
-                    assert!(set_layer_qp(&mut legacy, qp));
+                    assert!(set_layer_qp(&mut legacy, qp, false));
                 }
                 backend.reconfigure((width, height), RATES).unwrap();
                 let mut decoder = H264Decoder::new().unwrap();
