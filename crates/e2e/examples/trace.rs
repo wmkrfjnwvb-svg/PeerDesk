@@ -1,6 +1,9 @@
 //! 诊断用：跑一个世界文件，打开事件记录，把会话的时间线写出来，供两个版本对着看（为什么这里冻结了）。
 //!
-//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- [--temporal] [--departures] [--encode] <世界文件> <输出目录>`
+//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- [--temporal] [--departures] [--encode] [--withhold-confirmations] <世界文件> <输出目录>`
+//!
+//! `--withhold-confirmations` 仅作机制对照。收发和计费照常，只在回报抵达后，
+//! 跳过额外确认的控制处理。withheld.csv 单列实到时刻，未处理不代表丢失。
 //!
 //! 输出目录里：
 //! - `frames.csv`：真实 H.264 各帧的编码、发送、结算与呈现（微秒）；
@@ -30,6 +33,7 @@ struct Options {
     temporal: bool,
     departures: bool,
     encode: bool,
+    withhold: bool,
 }
 
 fn inputs(args: &[String]) -> Option<(&Path, &Path, Options)> {
@@ -45,8 +49,12 @@ fn inputs(args: &[String]) -> Option<(&Path, &Path, Options)> {
             "--temporal" if !opts.temporal => opts.temporal = true,
             "--departures" if !opts.departures => opts.departures = true,
             "--encode" if !opts.encode => opts.encode = true,
+            "--withhold-confirmations" if !opts.withhold => opts.withhold = true,
             _ => return None,
         }
+    }
+    if opts.withhold && !(opts.temporal && opts.departures) {
+        return None;
     }
     Some((Path::new(world), Path::new(out), opts))
 }
@@ -56,7 +64,7 @@ fn main() -> ExitCode {
     let Some((world, out, opts)) = inputs(&args) else {
         let _ = writeln!(
             std::io::stderr(),
-            "用法：trace [--temporal] [--departures] [--encode] <世界文件> <输出目录>"
+            "用法：trace [--temporal] [--departures] [--encode] [--withhold-confirmations] <世界文件> <输出目录>"
         );
         return ExitCode::from(2);
     };
@@ -74,6 +82,10 @@ fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
     if opts.encode && w.scenario.codec != peerdesk_e2e::CodecKind::H264 {
         return Err("--encode 只适用于真实软件 H.264 世界".into());
     }
+    if opts.withhold && w.scenario.codec != peerdesk_e2e::CodecKind::H264 {
+        return Err("额外确认的机制对照只适用于真实软件 H.264 世界".into());
+    }
+    w.scenario.withhold_confirmations = opts.withhold;
     w.scenario.trace = true;
     w.scenario.temporal = opts.temporal;
     w.scenario.trace_departures = opts.departures;
@@ -93,6 +105,13 @@ fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
     };
     if let Some(path) = &o.frame_path {
         if let Some(log) = &path.departures {
+            if opts.withhold {
+                let file =
+                    std::fs::File::create(out.join("withheld.csv")).map_err(|e| e.to_string())?;
+                log.receipts
+                    .write_withheld(std::io::BufWriter::new(file))
+                    .map_err(|e| e.to_string())?;
+            }
             let file = std::fs::File::create(out.join("debug.csv")).map_err(|e| e.to_string())?;
             log.debug
                 .write(std::io::BufWriter::new(file))

@@ -256,6 +256,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         fec,
         trace: _,
         trace_departures: _,
+        withhold_confirmations,
         temporal: _,
         start_probe,
         policy,
@@ -265,6 +266,11 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         encode_time,
         decode_time,
     } = s;
+    if *withhold_confirmations {
+        return Err(WorldError::Format(
+            "仅诊断时可忽略额外确认，不能保存为基准世界".into(),
+        ));
+    }
     check_byte_model(*codec, *byte_model)?;
     check_byte_noise(*byte_model, *byte_noise)?;
     let named = |what: &str, found: Option<&str>| {

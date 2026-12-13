@@ -1035,6 +1035,15 @@ impl<'a> Pair<'a> {
         }
         let now = self.now;
         if to == self.host {
+            if self.s.withhold_confirmations
+                && self
+                    .frame_path
+                    .as_mut()
+                    .and_then(|p| p.departures.as_mut())
+                    .is_some_and(|trace| trace.receipts.withhold_confirmation(header.seq, now))
+            {
+                return Ok(());
+            }
             // 反馈；顺便按请求重传丢了的分片。
             let controlling = self.profile.start();
             let oldest = self

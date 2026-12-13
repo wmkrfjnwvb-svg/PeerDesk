@@ -23,6 +23,7 @@ struct Control {
 #[derive(Debug, Clone, Default)]
 pub struct Receipts {
     feedback: BTreeMap<u32, Control>,
+    withheld: BTreeMap<u32, Time>,
 }
 
 fn pairs(values: impl Iterator<Item = (u32, u16)>) -> String {
@@ -84,6 +85,27 @@ impl Receipts {
         );
     }
 
+    /// 只在反馈已经过网且已抵达时调用。重复数据报仍只记首次到达。
+    pub(crate) fn withhold_confirmation(&mut self, seq: u32, now: Time) -> bool {
+        if !self
+            .feedback
+            .get(&seq)
+            .is_some_and(|r| r.reason == Reason::Confirmation)
+        {
+            return false;
+        }
+        self.withheld.entry(seq).or_insert(now);
+        true
+    }
+
+    pub fn write_withheld(&self, mut out: impl Write) -> io::Result<()> {
+        writeln!(out, "seq,arrived_us")?;
+        for (seq, when) in &self.withheld {
+            writeln!(out, "{seq},{}", when.micros())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn processed(
         &mut self,
         now: Time,
@@ -131,6 +153,23 @@ mod tests {
     use peerdesk_core::adaptive::Feedback;
     use peerdesk_core::cc::report::ArrivalReport;
     use peerdesk_core::media::encode_feedback_v2;
+
+    #[test]
+    fn withhold_only_delivered_extra_confirmations() -> io::Result<()> {
+        let mut t = Receipts::default();
+        let body = encode_feedback_v2(&Feedback::default(), &[], None);
+        t.generated(Time(1), 5, &body, true, Reason::Settled);
+        t.generated(Time(2), 6, &body, true, Reason::Confirmation);
+        t.generated(Time(3), 7, &body, true, Reason::Confirmation);
+        assert!(!t.withhold_confirmation(4, Time(9)));
+        assert!(!t.withhold_confirmation(5, Time(10)));
+        assert!(t.withhold_confirmation(6, Time(11)));
+        assert!(t.withhold_confirmation(6, Time(12)));
+        let mut out = Vec::new();
+        t.write_withheld(&mut out)?;
+        assert_eq!(out, b"seq,arrived_us\n6,11\n");
+        Ok(())
+    }
 
     #[test]
     fn report_holes_and_progress_are_not_retransmissions() -> io::Result<()> {
