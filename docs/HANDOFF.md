@@ -12,9 +12,9 @@
 |为什么这么设计，哪些方案试过？|[00–12 专题](roadmap/README.md) 查现状和反例，[研究索引](research/README.md) 查原始依据。文档进入主线不代表实现已合入|
 |怎样重放网络问题？|[微软数据和生成器](../crates/e2e/traces/mmsys24/README.md)、[H.264 实测与比较](../crates/e2e/bench/mmsys-startup/README.md)、[历史 144 场](../crates/e2e/bench/ms144/README.md)|
 
-**最近进度 · 2026-12-13**　桌面首轮改动、微软仿真数据和离线工具已分别合入。两轮 130 场回放的输出一致，仍有缺测。已记录的全仓检查有 5 项核心库失败，行覆盖率 98.65%，另有 4 项默认 E2E 失败。详细快照见[验收记录](roadmap/integration.md)。其余实验逐项验收，保留原分支。
+**最近进度 · 2026-12-13**　桌面首轮、微软仿真数据与工具已合入。`v1-codex` 本轮只更新交接与回放记录，产品代码仍与 `dcc89f41` 一致。[主线历史修复候选](roadmap/00-historical-acceptance.md) `908b0e90` 上，原 5 项核心测试、4 项媒体 E2E 都已通过，行覆盖率 99.01%。相对修复前的 144 场无新增退化，对冻结基线仍有 110 场、795 项退化。候选尚未合入。
 
-**下一步建议**　先复现[容量与升档的五个失败](roadmap/00-network-policy.md)。用 `v1-codex-network-policy` 上的 `169c224` 做对照，检查确认等待、样本过期和带宽下界。定向测试通过后，再查[历史 144 场的分叉](roadmap/00-baseline-history.md)。这两组问题分别归因。
+**接手顺序**　先在 `v1-codex-accept-green-combined` 继续核对[历史分叉](roadmap/00-baseline-history.md)，从 `ms-02683 / 4`、`ms-05729 / 11` 开始。补齐完整默认 E2E、首图和原有专项回归。冻结基线与合入前的每项指标都须持平或提升。历史验收全绿后，再单独验收 [08 仅观看](roadmap/08-acceptance.md) `fc284b47`。两个候选和原实验分支均保留。
 
 ## 沿一条会话读代码
 

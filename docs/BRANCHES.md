@@ -14,6 +14,17 @@
 
 “设计与研究”指向可用于复核的专题。早期分支缺少独立设计文档时，表中给出提交体现的做法和相关研究，原始依据以固定提交的内容为准。进度里的数字只适用于对应实验条件。合入关系、测试通过和产品可用分别判断。历史记录中的调试、备份和退步候选不默认启用。
 
+## 2026-12-13 验收分支补记
+
+以下分支晚于上面的 188 个分支快照，单列记录，均未合入主线。各分支保留供复现。表中的代码提交与后续文档提交分开标注。
+
+|分支|固定提交与用途|
+|---|---|
+|`v1-codex-accept-green-combined`|代码 `908b0e90`，文档 [1feda995](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/1feda9951b297fbe418b0352fa372be64b50e1b9)。[主线历史修复、门槛和复验](roadmap/00-historical-acceptance.md)|
+|`v1-codex-accept-green`、`v1-codex-accept-green-reference`、`v1-codex-accept-green-timeout`、`v1-codex-accept-green-coverage`|依次为 `cf5c6d35`、`01f57c20`、`a054ea9b`、`3d552ee3`，分别处理升档与首图、参考帧顺序、修复时限、通用回归。均已包含在上面的候选内|
+|`v1-codex-accept-green-probe`|`5a347691` 探测实验，逐项比较失败，未纳入候选|
+|`v1-codex-accept-view`|代码 `fc284b47`，文档 [3b64377a](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/3b64377a2d308bf61aeb7e989b115f5ce1388b92)。[08 仅观看交接](roadmap/08-acceptance.md)，独立等待验收|
+
 ## 按主题查找
 
 - [主线与桌面集成](#group-01)（8）
