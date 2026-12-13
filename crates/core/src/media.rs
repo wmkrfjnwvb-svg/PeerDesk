@@ -4926,6 +4926,17 @@ mod tests {
         }
         let after = 1_000_000 / u64::from(tx.fps().max(1));
         let boundary = Time(sent.0 + after);
+        if ack_during_encode {
+            assert!(
+                tx.frame_gate(sent, true, false),
+                "同源细化由编码器自己的停手时钟决定"
+            );
+            tx.screen_changed(Time(sent.0 + 1));
+        }
+        assert!(
+            !tx.frame_gate(Time(sent.0 + 1), true, false),
+            "有新操作才合并连续输入"
+        );
         assert!(!tx.frame_gate(Time(boundary.0 - 1), true, false));
         if ack_during_encode {
             assert!(
