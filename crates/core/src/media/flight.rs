@@ -12,7 +12,11 @@ pub(super) struct Layout {
 
 #[cfg(feature = "h264-flight-progress")]
 impl Layout {
-    pub fn from_packets(out: &[super::Outgoing]) -> Option<Self> {
+    pub fn from_packets(out: &[super::Outgoing], hint: Option<super::Hint>) -> Option<Self> {
+        // 背景细化与未知来源都保留原始在途量，只为连续新内容计算剩余上界。
+        if hint?.same_as_previous() {
+            return None;
+        }
         Some(Self {
             symbols: out.len(),
             largest: out.iter().map(|packet| packet.body.len()).max()?,

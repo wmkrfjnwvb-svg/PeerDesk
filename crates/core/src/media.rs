@@ -1940,7 +1940,7 @@ impl MediaSender {
         self.recent.push_back(Kept {
             frame: frame_id,
             #[cfg(feature = "h264-flight-progress")]
-            layout: flight::Layout::from_packets(&out),
+            layout: flight::Layout::from_packets(&out, hint),
             following,
             published: now,
             bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
@@ -5017,6 +5017,26 @@ mod tests {
             let admission = tx.admission(Time(110_000));
             assert_eq!(admission.recent_bytes, 7 * 400);
             assert!(tx.flight.contains(2));
+        }
+
+        #[test]
+        fn an_in_flight_background_refinement_has_no_motion_allowance() {
+            let tx = pending();
+            let prior = &tx.recent.back().unwrap().packets;
+            let mut source = crate::temporal::Source::default();
+            let screen = Arc::new(Screen::new(16, 16, 1));
+            let coded = EncodedFrame {
+                payload: vec![],
+                key: false,
+                qp: Some(38),
+            };
+            source.for_frame(1, &screen, Some(&coded));
+            let same = source.for_frame(2, &screen, Some(&coded));
+            assert!(flight::Layout::from_packets(prior, same).is_none());
+            assert!(flight::Layout::from_packets(prior, None).is_none());
+            let different = Arc::new(Screen::new(16, 16, 2));
+            let changed = source.for_frame(3, &different, Some(&coded));
+            assert!(flight::Layout::from_packets(prior, changed).is_some());
         }
 
         #[test]
