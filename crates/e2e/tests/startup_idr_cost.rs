@@ -218,7 +218,7 @@ fn replace_unpublished_first_picture_without_starving_motion() {
                     at_us,
                     ..
                 } => Some((frame_id, captured_source, captured_us, at_us)),
-                _ => None,
+                Event::Source { .. } | Event::End { .. } => None,
             });
         let (first_id, source, captured, at) = shown.next().unwrap();
         println!("{action:?} id={first_id} source={source} captured={captured} shown={at}");
