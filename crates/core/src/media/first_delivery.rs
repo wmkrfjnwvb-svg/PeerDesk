@@ -5,6 +5,19 @@ use crate::cc::report::{PacketKind, PacketResult};
 use crate::framecc::MIN_SPAN_US;
 use crate::Time;
 
+/// 一份原片回执触发的首图调速。窗口是决策输入，其余调速字段是决策后的状态。
+#[derive(Clone, Copy, Debug)]
+pub struct FirstDelivery {
+    pub frame: u32,
+    pub sample: Evidence,
+    pub missing: bool,
+    pub pace_bps: u64,
+    pub since: Option<Time>,
+    pub growth_us: Option<u64>,
+    pub confirming: bool,
+    pub grant_bytes: Option<u64>,
+}
+
 #[derive(Debug)]
 pub(super) struct Prefix {
     pub pace: u64,
@@ -179,7 +192,7 @@ impl Prefix {
         }
     }
 
-    pub fn observe(&mut self, now: Time, packets: &[PacketResult]) {
+    pub fn observe(&mut self, now: Time, packets: &[PacketResult]) -> FirstDelivery {
         self.account(now, 0);
         let previous = self.newest_ack;
         for p in packets {
@@ -214,6 +227,24 @@ impl Prefix {
         let sample = self
             .window
             .snapshot(now, START_PROBE_MAX_US, START_PROBE_MAX_US);
+        let missing = self.loss;
+        self.decide(now, sample);
+        FirstDelivery {
+            frame: self.frame,
+            sample,
+            missing,
+            pace_bps: self.pace,
+            since: self.since,
+            growth_us: self.constraint.as_ref().map(|c| c.growth_us),
+            confirming: self
+                .constraint
+                .as_ref()
+                .is_some_and(|c| c.confirm.is_some()),
+            grant_bytes: self.grant.as_ref().map(|g| g.remaining),
+        }
+    }
+
+    fn decide(&mut self, now: Time, sample: Evidence) {
         let State::Measured { bps } = sample.state else {
             return;
         };

@@ -1863,6 +1863,26 @@ mod tests {
                 _ => None,
             });
         assert_eq!(first_display, Some((2, 2)));
+        let mut events = Vec::new();
+        result
+            .frame_path
+            .as_ref()
+            .unwrap()
+            .departures
+            .as_ref()
+            .unwrap()
+            .debug
+            .write(&mut events)
+            .unwrap();
+        let events = String::from_utf8(events).unwrap();
+        let rows: Vec<_> = events
+            .lines()
+            .filter(|line| line.contains(",first_delivery,"))
+            .collect();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|r| r.split(',').nth(3) == Some("2")
+            && r.contains("pace_bps=")
+            && r.contains("send_us=")));
         let mut csv = Vec::new();
         result.frame_path.unwrap().write(&mut csv).unwrap();
         let text = String::from_utf8(csv).unwrap();

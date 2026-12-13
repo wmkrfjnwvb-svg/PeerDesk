@@ -11,6 +11,7 @@ pub mod admission;
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 pub mod budget;
 mod first_delivery;
+pub use first_delivery::FirstDelivery;
 mod flight;
 mod network;
 pub mod reports;
@@ -1655,6 +1656,11 @@ impl MediaSender {
             started: now,
             interval_us: plan.interval_us,
         }
+    }
+
+    /// 启用跟踪后返回最近一次网络反馈中的首图决策。无到达报告时为空。
+    pub fn first_delivery(&self) -> Option<FirstDelivery> {
+        self.network.first_update
     }
 
     /// 仅显式开启的 H.264 跟踪记录原包送达窗口。控制器仍处理原始报告。

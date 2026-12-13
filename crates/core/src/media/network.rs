@@ -36,6 +36,7 @@ pub(super) struct Network {
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
     delivery: Option<delivery::Window>,
+    pub(super) first_update: Option<super::FirstDelivery>,
     pub(super) first: Option<super::first_delivery::Prefix>,
     pub(super) first_receipt: Option<super::first_delivery::Proof>,
     last: Option<Observation>,
@@ -49,6 +50,7 @@ impl Network {
             estimator,
             history: SendHistory::new(),
             delivery: None,
+            first_update: None,
             first: None,
             first_receipt: None,
             last: None,
@@ -82,11 +84,13 @@ impl Network {
         report: Option<&ArrivalReport>,
         rtt_us: u64,
     ) -> FeedbackUpdate {
+        self.first_update = None;
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self.history.resolve(report);
             if let Some(first) = &mut self.first {
-                first.observe(now, &packets);
+                let update = first.observe(now, &packets);
+                self.first_update = self.delivery.is_some().then_some(update);
             }
             // 对账已去重，只有画面原片带帧号。小帧也能暴露缺口，不能等到调速采纳。
             // 保留交网顺序而非反馈顺序，防止迟到的旧下界覆盖更新的缺口。
@@ -170,6 +174,7 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        self.first_update = None;
         self.first = None;
         self.first_receipt = None;
         if let Some(window) = &mut self.delivery {
@@ -284,6 +289,39 @@ mod tests {
         assert!(first.effects.probes.is_empty());
         assert_eq!(first.frame_bound_bps, Some(450_000));
         assert_eq!(link.feedback(Time(22), None, 10).frame_bound_bps, None);
+    }
+
+    #[test]
+    fn a_late_receipt_for_an_abandoned_start_does_not_credit_its_replacement() {
+        let mut link = Network::new(Box::<Meter>::default());
+
+        let report = ArrivalReport {
+            base_seq: 5,
+            arrivals: vec![Some(Time(400))],
+        };
+        let p = SentPacket {
+            frame: Some(1),
+            seq: 5,
+            size: 1200,
+            kind: PacketKind::Media,
+            send_time: Time(10),
+        };
+        link.sent(p, NonZeroU32::new(1));
+        link.first = Some(super::super::first_delivery::Prefix::for_frame(
+            2, 875_000, 100_000, 10_000_000, 200_000,
+        ));
+        link.feedback(Time(40), None, 50);
+        assert!(link.first_update.is_none());
+        link.observe_delivery();
+        link.feedback(Time(80), Some(&report), 50);
+        let update = link.first_update.unwrap();
+        assert_eq!(
+            (update.frame, update.sample.packets, update.pace_bps),
+            (2, 0, 875_000)
+        );
+        assert_eq!(link.delivery(Time(80), 1000, 2000).unwrap().packets, 1);
+        link.feedback(Time(90), None, 50);
+        assert!(link.first_update.is_none());
     }
 
     #[test]

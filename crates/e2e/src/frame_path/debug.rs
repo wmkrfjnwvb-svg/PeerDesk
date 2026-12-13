@@ -110,6 +110,21 @@ impl DebugLog {
             frame: None,
             detail: format!("{flow} {skips}"),
         });
+        if let Some(f) = tx.first_delivery() {
+            let s = f.sample;
+            self.0.push(Event {
+                at,
+                kind: "first_delivery",
+                seq: Some(seq),
+                frame: Some(f.frame),
+                detail: format!(
+                    "pace_bps={} send_us={} receive_us={} packets={} age_us={} state={:?} missing={} since_us={} growth_us={} confirming={} grant_bytes={}",
+                    f.pace_bps, s.send_us, s.receive_us, s.packets, number(s.age_us), s.state,
+                    f.missing, number(f.since.map(|t| t.micros())), number(f.growth_us),
+                    f.confirming, number(f.grant_bytes)
+                ),
+            });
+        }
     }
 
     /// 一个包能放出多帧。这里记接收端计数增量，不把整批记到触发包所属帧。
