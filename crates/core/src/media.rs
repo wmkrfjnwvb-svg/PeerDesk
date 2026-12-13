@@ -1374,9 +1374,14 @@ impl MediaSender {
     /// 采集到的画面变了（编码器在别的线程时由会话循环调用；[`Self::on_frame`] 自己会调）。
     /// 用来判断画面是不是停下了（见 [`crate::scale`]）。
     pub fn screen_changed(&mut self, now: Time) {
+        self.pending_change = Some(now);
+        self.note_change(now);
+    }
+
+    // 尺寸和参考准入维持原来的通知顺序。采集时钟只由新通知更新。
+    fn note_change(&mut self, now: Time) {
         self.touch(now);
         self.scale.on_change(now);
-        self.pending_change = Some(now);
         if let Some(latest) = self.recent.back_mut() {
             latest.following.on_change();
         }
@@ -1567,7 +1572,9 @@ impl MediaSender {
         encode: impl FnOnce(&mut dyn VideoEncoder, &FrameJob) -> Result<Option<EncodedFrame>, Error>,
     ) -> Result<Vec<Outgoing>, Error> {
         if changed {
-            self.screen_changed(now);
+            // 同步接口也允许直接交图。只在此前没有采集通知时用这次时间补齐。
+            self.pending_change.get_or_insert(now);
+            self.note_change(now);
         }
         let job = self.start_frame(now, rtt_us);
         let mut encoder = self.encoder.take().ok_or(Error::InvalidArgument(
