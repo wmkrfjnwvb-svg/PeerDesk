@@ -106,3 +106,7 @@ do
     python3 -IB scripts/paired-compare.py "docs/roadmap/evidence/2026-12-13/scale-attribution/$base.csv" "$out/three.csv" --strict
 done
 ```
+
+## 独立拆分帧率的 144 场回放
+
+[a3fed77 的全部结果](evidence/2026-12-13/h264/a3fed77-ms144.csv)均执行成功，只有 19 场指纹与 v1 一致。对 v1 退 108 场、705 项，其中 103 场增发。对冻结退 144 场、1022 项，其中 120 场增发。[逐阶段](evidence/2026-12-13/h264/a3fed77-idle.csv)看，严格小于 500 ms 的静止阶段有 478 段，数量与冻结相等。逐段比较却有 45 段原本通过、现在失败。相对 v1 新过 23 段、新丢 42 段。冻结到 v1 的 15 个失守阶段只恢复了 5 段。拒绝独立移除细化引发的帧率调整。
