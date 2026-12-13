@@ -177,7 +177,7 @@ python3 -IB scripts/paired-compare.py "$f/baseline.csv" "$e/7dc5c01-ms144.csv" -
 python3 -IB scripts/ms144_origins.py idle "$f/baseline.csv" "$e/7dc5c01-ms144.csv" --previous "$v/ms144.csv"
 ```
 
-[7c224fe](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/7c224fe) 把[升档双因素](00-scale-attribution.md)接到[回执和细化预算](00-h264-confirmation.md)之后。恢复原有 5 项断言，核心库 630 项通过。与 3b0da9f 比，静止 8、短窗 6、追加停手 6、移时 24、动作 45 场的逐帧与阶段表逐字节一致。对固定三场 ms-02560 / 6、02683 / 4、05729 / 11，默认和实验均对 v1 逐项零退化，对冻结分别退 47、46 项。此处三场不可外推到全表。
+[7c224fe](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/7c224fe) 把[升档双因素](00-scale-attribution.md)接到[回执和细化预算](00-h264-confirmation.md)之后。恢复原有 5 项断言，核心库 630 项通过。与 3b0da9f 比，静止 8、短窗 6、追加停手 6、移时 24、动作 45 场的逐帧与阶段表逐字节一致。对固定三场 ms-09235 / 12、02683 / 4、05729 / 11，[默认](evidence/2026-12-13/h264/7c224fe-default-three.csv)和[实验](evidence/2026-12-13/h264/7c224fe-temporal-three.csv)均对 v1 逐项零退化，对冻结分别退 47、46 项。此处三场不可外推到全表。
 
 ### 全会话启用 Main 的反例
 
