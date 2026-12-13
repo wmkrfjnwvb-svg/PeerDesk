@@ -67,6 +67,40 @@ impl Window {
         })
     }
 
+    /// 已收到完整的首批和后续原片。允许同批乱序，但合批读、跨批反序、缺号、
+    /// 样本裁切或两端跨度偏差过大都不能提前使用。速率仍由 snapshot 统一计算。
+    pub(crate) fn complete_opening(&self, sample: Evidence, first_seq: u32) -> bool {
+        if self.history.len() != sample.packets
+            || sample.frames != 1
+            || sample.send_us.abs_diff(sample.receive_us) > MIN_SPAN_US
+        {
+            return false;
+        }
+        let mut packets = self.history.iter();
+        let Some((&(start, mut seq), first)) = packets.next() else {
+            return false;
+        };
+        if seq != first_seq {
+            return false;
+        }
+        let mut arrivals = BTreeSet::from([first.received]);
+        let mut head = 1;
+        let mut last = first.received;
+        for (&(sent, id), packet) in packets {
+            if seq.checked_add(1) != Some(id) || !arrivals.insert(packet.received) {
+                return false;
+            }
+            if sent == start {
+                head += 1;
+            } else if packet.received <= last {
+                return false;
+            }
+            last = last.max(packet.received);
+            seq = id;
+        }
+        head >= MIN_ARRIVED_TO_RAISE && sample.send_us > 0
+    }
+
     /// 首批同刻交网时，把批内序列化和之后原包的接收跨度分开计。
     /// 两段都扣掉已经到达的首包，只取两者较慢的实测速率，不推算空闲容量。
     pub(crate) fn initial_service(&self, sample: Evidence) -> Option<u64> {

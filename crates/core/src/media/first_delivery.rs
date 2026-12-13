@@ -81,6 +81,18 @@ impl Prefix {
             return;
         };
         if sample.send_us < START_PROBE_SPAN_US {
+            // 一个完整开头可以证明其自身的交付速率，不额外乘探测步长。
+            // 未达到实收条件就继续积累，沿用原来的整窗处理。
+            if self.since.is_none()
+                && !self.loss
+                && bps > self.pace
+                && self
+                    .first_original
+                    .is_some_and(|seq| self.window.complete_opening(sample, seq))
+            {
+                self.pace = bps.min(self.limit);
+                self.consume(now);
+            }
             return;
         }
         // 首批陈旧或只看到同刻突发的后半段时，不允许按残缺窗口探高。
@@ -113,6 +125,10 @@ impl Prefix {
                 .max(bps.min(self.pace).saturating_mul(START_PROBE_STEP))
                 .min(self.limit);
         }
+        self.consume(now);
+    }
+
+    fn consume(&mut self, now: Time) {
         self.window = Window::default();
         self.since = Some(now);
         self.loss = false;
@@ -166,6 +182,64 @@ mod tests {
                 recv_time: Some(Time(100_000 + u64::from(seq) * 9000)),
             })
             .collect()
+    }
+
+    fn opening() -> Vec<PacketResult> {
+        // 同批原片可能乱序，下一次出队收到后才构成有效的双端跨度。
+        [500, 0, 3_000, 2_750, 3_250, 11_500]
+            .into_iter()
+            .zip(0u32..)
+            .map(|(delta, seq)| PacketResult {
+                sent: SentPacket {
+                    seq,
+                    size: 1194,
+                    kind: PacketKind::Media,
+                    frame: Some(1),
+                    send_time: Time(if seq == 5 { 9_795 } else { 0 }),
+                },
+                recv_time: Some(Time(90_000 + delta)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn opening_receipt_can_pace_unsent_originals_without_waiting_for_a_probe() {
+        let packets = opening();
+        let mut f = Prefix::new(875_000, 100_000, 30_000_000, 250_000);
+        f.original_sent(0);
+        f.observe(Time(180_000), &packets[..5]);
+        assert_eq!(f.pace, 875_000);
+        f.observe(Time(198_583), &packets[5..]);
+        assert_eq!(f.pace, 5 * 1194 * 8_000_000 / 11_750);
+        f.observe(Time(199_000), &packets);
+        assert_eq!(f.pace, 5 * 1194 * 8_000_000 / 11_750);
+    }
+
+    #[test]
+    fn an_incomplete_or_batched_opening_does_not_change_pace() {
+        let mut hole = opening();
+        hole.remove(3);
+        let mut lost = opening();
+        lost[2].recv_time = None;
+        let mut coalesced = opening();
+        coalesced[2].recv_time = coalesced[1].recv_time;
+        let mut queue = opening();
+        queue[5].recv_time = Some(Time(112_000));
+        let mut compressed = opening();
+        compressed[5].recv_time = Some(Time(94_000));
+        for packets in [
+            hole,
+            lost,
+            coalesced,
+            queue,
+            compressed,
+            opening()[1..].to_vec(),
+        ] {
+            let mut f = Prefix::new(875_000, 100_000, 30_000_000, 250_000);
+            f.original_sent(0);
+            f.observe(Time(200_000), &packets);
+            assert_eq!(f.pace, 875_000);
+        }
     }
 
     #[test]
