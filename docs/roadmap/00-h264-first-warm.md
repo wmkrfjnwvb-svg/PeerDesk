@@ -4,11 +4,11 @@
 
 ## 哪一步可以复用
 
-[OpenH264 后端](../../crates/media/src/soft.rs)首次提交的默认档为 QP26。首图要求其他档时先用空白 I420 帧初始化，随后强制独立关键帧。空白帧不发布。早切窗时，第一幅 RGB 软件编码完成时检查期间出现的新采集。对照已编码旧桌面、回解核验，随后撤掉这幅未发布图并重建编码器。重建又初始化一次。旧桌面本身只编码一次，新的画面若 QP25 不合格，仍须重编。
+[OpenH264 后端](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/e0a027cbbc29aee9730d5f3444606de171199db0/crates/media/src/soft.rs)首次提交的默认档为 QP26。首图要求其他档时先用空白 I420 帧初始化，随后强制独立关键帧。空白帧不发布。早切窗时，第一幅 RGB 软件编码完成时检查期间出现的新采集。对照已编码旧桌面、回解核验，随后撤掉这幅未发布图并重建编码器。重建又初始化一次。旧桌面本身只编码一次，新的画面若 QP25 不合格，仍须重编。
 
-[任务完成处](../../crates/e2e/src/session.rs)只在原允许撤销的时点通知[编码器](../../crates/media/src/lib.rs)作废未发布首图。新通知默认沿用参考丢失处理。同一软件首图任务作废时，清除上次输出尺寸及一次收据，强制下一次独立 IDR。编码尺寸未变就复用同一后端，尺寸变了仍按原流程配置。重新检查新画面，旧画面的核验不能通用。既有接收端、协议和滤波不动。未将仿真时钟、场景、未来操作或接收端画质传给发送决策。
+[任务完成处](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/e0a027cbbc29aee9730d5f3444606de171199db0/crates/e2e/src/session.rs)只在原允许撤销的时点通知[编码器](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/e0a027cbbc29aee9730d5f3444606de171199db0/crates/media/src/lib.rs)作废未发布首图。新通知默认沿用参考丢失处理。同一软件首图任务作废时，清除上次输出尺寸及一次收据，强制下一次独立 IDR。编码尺寸未变就复用同一后端，尺寸变了仍按原流程配置。重新检查新画面，旧画面的核验不能通用。既有接收端、协议和滤波不动。未将仿真时钟、场景、未来操作或接收端画质传给发送决策。
 
-[回归测试](../../crates/e2e/tests/startup_idr_cost.rs) `replacement_does_not_prime_the_same_encoder_twice` 在原版因第二次 prime=true 失败。候选仍观察到两个首图任务、只发布第二幅、独立解出新窗口且达到 38 dB。预热、画面编码、回解和实显可分开核对。
+[回归测试](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/e0a027cbbc29aee9730d5f3444606de171199db0/crates/e2e/tests/startup_idr_cost.rs) `replacement_does_not_prime_the_same_encoder_twice` 在原版因第二次 prime=true 失败。候选仍观察到两个首图任务、只发布第二幅、独立解出新窗口且达到 38 dB。预热、画面编码、回解和实显可分开核对。
 
 ## 时钟与计量
 
