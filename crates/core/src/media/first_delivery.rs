@@ -8,6 +8,8 @@ use crate::Time;
 #[derive(Debug)]
 pub(super) struct Prefix {
     pub pace: u64,
+    pub frame: u32,
+    submitted: usize,
     floor: u64,
     limit: u64,
     window: Window,
@@ -110,11 +112,18 @@ impl Prefix {
         }
     }
 
-    pub fn new(rate: u64, floor: u64, max: u64, wire: u64) -> Self {
+    #[cfg(test)]
+    fn new(rate: u64, floor: u64, max: u64, wire: u64) -> Self {
+        Self::for_frame(1, rate, floor, max, wire)
+    }
+
+    pub fn for_frame(frame: u32, rate: u64, floor: u64, max: u64, wire: u64) -> Self {
         // 用一次既有启动探测时长送完整图的速率作为上界，保留配置的上下限。
         let limit = (wire.saturating_mul(8_000_000) / START_PROBE_SPAN_US).clamp(floor, max);
         Self {
             pace: rate.clamp(floor, limit),
+            frame,
+            submitted: 0,
             floor,
             limit,
             window: Window::default(),
@@ -136,7 +145,22 @@ impl Prefix {
     }
 
     /// 第一份反馈可能整份丢失，最早收到的回执未必对应最早交网的原片。
-    pub fn original_sent(&mut self, seq: u32) {
+    /// 给接收端可能持有的符号数取保守上界。副本也按一个全新符号计。
+    pub fn submitted(&mut self, packet: super::SentPacket) {
+        if !matches!(packet.kind, PacketKind::Probe(_)) {
+            self.submitted = self.submitted.saturating_add(1);
+        }
+        if packet.frame == Some(self.frame) {
+            self.original_sent(packet.seq);
+        }
+        self.account(packet.send_time, packet.size);
+    }
+
+    pub fn incomplete(&self, originals: usize) -> bool {
+        self.submitted < originals
+    }
+
+    fn original_sent(&mut self, seq: u32) {
         self.first_original.get_or_insert(seq);
     }
 
@@ -159,7 +183,9 @@ impl Prefix {
         self.account(now, 0);
         let previous = self.newest_ack;
         for p in packets {
-            if p.sent.kind != PacketKind::Media || p.sent.frame != Some(1) || p.sent.send_time > now
+            if p.sent.kind != PacketKind::Media
+                || p.sent.frame != Some(self.frame)
+                || p.sent.send_time > now
             {
                 continue;
             }

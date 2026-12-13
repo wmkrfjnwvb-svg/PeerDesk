@@ -2672,13 +2672,13 @@ impl VideoEncoder for H264Encoder {
         self.timing
     }
 
-    fn discard_unpublished_start(&mut self, frame_id: u32) {
+    fn discard_incomplete_start(&mut self, frame_id: u32) {
         self.on_lost(frame_id);
         if self.native_start && self.frame_id == frame_id && !self.timing.hardware {
             // 保留已配置的软件后端。下一次仅在尺寸改变时重建，强制 IDR 并重新核验新画面。
             self.encoded_size = None;
             self.first_receipt = None;
-            self.key_reason = "首图尚未发布，改编新画面";
+            self.key_reason = "首图未发齐，改编新画面";
         }
     }
 

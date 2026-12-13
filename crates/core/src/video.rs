@@ -170,8 +170,8 @@ pub trait VideoEncoder: Send {
     /// 发送端判定这一帧丢了。
     fn on_lost(&mut self, frame_id: u32);
 
-    /// 已编码的首图尚未发布就被新采集取代。旧图不能作为参考，下一张仍是首图。
-    fn discard_unpublished_start(&mut self, frame_id: u32) {
+    /// 已编码的首图尚不可恢复就被新采集取代。旧图不能作为参考，下一张仍是首图。
+    fn discard_incomplete_start(&mut self, frame_id: u32) {
         self.on_lost(frame_id);
     }
 

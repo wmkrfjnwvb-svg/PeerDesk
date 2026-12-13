@@ -748,6 +748,31 @@ impl MediaSender {
         }
     }
 
+    /// 仅供原尺寸首图实验的独立软件编码线程。调用方必须同步移除排队片并重建编码参考。
+    /// 已交网符号少于原片数时，任何收片顺序都无法恢复旧图。无法证明则保留原传输。
+    pub fn supersede_incomplete_start(&mut self) -> Option<u32> {
+        let first = self.network.first.as_ref()?;
+        let id = first.frame;
+        if id != 1 || self.last_frame != id || self.encoder.is_some() || !self.reports {
+            return None;
+        }
+        let kept = self.recent.iter().find(|k| k.frame == id)?;
+        if !first.incomplete(kept.packets.len()) || !self.flight.contains(id) {
+            return None;
+        }
+        self.flight.take_through(id)?;
+        self.recent.retain(|k| k.frame != id);
+        self.resent.retain(|&(frame, _), _| frame != id);
+        if let Some(ring) = &mut self.stage_identities {
+            ring.cancel(id);
+        }
+        self.key_sent = None;
+        self.network.first = None;
+        self.network.first_receipt = None;
+        self.native_start = true;
+        Some(id)
+    }
+
     /// 只保已编码/提交身份，不是新的网络容量cache。每认证会话独占。
     pub fn enable_stage_timing(&mut self) {
         let _ = self
@@ -839,7 +864,12 @@ impl MediaSender {
                 .map(|(frame, _)| frame),
         };
         // 首图排空期间不是空闲。只由真实原包续期，重复请求或反馈不能推迟探测。
-        if packet.frame == Some(1) && self.network.first.is_some() {
+        if self
+            .network
+            .first
+            .as_ref()
+            .is_some_and(|p| packet.frame == Some(p.frame))
+        {
             self.next_probe = Some(now.plus(IDLE_PROBE_FIRST_US));
         }
         // 只有真正交网的原始分片携带总片数。
@@ -1454,7 +1484,13 @@ impl MediaSender {
     }
 
     fn lost(&mut self, frame_id: u32) {
-        if frame_id == 1 {
+        if frame_id == 1
+            || self
+                .network
+                .first
+                .as_ref()
+                .is_some_and(|p| p.frame == frame_id)
+        {
             self.network.first_receipt = None;
             self.network.first = None;
         }
@@ -1810,20 +1846,25 @@ impl MediaSender {
             sent: vec![None; data_count],
         });
         let native_start = std::mem::take(&mut self.native_start);
-        self.network.first =
-            (native_start && self.reports && encoded.key && frame_id == 1).then(|| {
-                let bytes = out.iter().take(data_count).fold(0u64, |sum, p| {
-                    sum.saturating_add(
-                        u64::try_from(p.body.len().saturating_add(HEADER_LEN)).unwrap_or(u64::MAX),
-                    )
-                });
-                // 在首份实测前沿用当前目标和现有节奏的低档，避免初始突发叠加高档探测。
-                let pace = self
-                    .rate_bps()
-                    .saturating_mul(crate::framecc::PACE_PERMILLE.0)
-                    / 1000;
-                first_delivery::Prefix::new(pace, self.cfg.min_bps, self.cfg.max_bps, bytes)
+        self.network.first = (native_start && self.reports && encoded.key).then(|| {
+            let bytes = out.iter().take(data_count).fold(0u64, |sum, p| {
+                sum.saturating_add(
+                    u64::try_from(p.body.len().saturating_add(HEADER_LEN)).unwrap_or(u64::MAX),
+                )
             });
+            // 在首份实测前沿用当前目标和现有节奏的低档，避免初始突发叠加高档探测。
+            let pace = self
+                .rate_bps()
+                .saturating_mul(crate::framecc::PACE_PERMILLE.0)
+                / 1000;
+            first_delivery::Prefix::for_frame(
+                frame_id,
+                pace,
+                self.cfg.min_bps,
+                self.cfg.max_bps,
+                bytes,
+            )
+        });
         self.last_frame = frame_id;
         if encoded.key {
             self.last_key = frame_id;
@@ -1970,7 +2011,7 @@ impl MediaSender {
                             self.network
                                 .first
                                 .as_ref()
-                                .filter(|_| frame == 1)
+                                .filter(|p| frame == p.frame)
                                 .map_or(0, |first| first.tail_wait(at, self.rtt_us)),
                         ) =>
                 {
@@ -2214,12 +2255,12 @@ impl MediaSender {
         }
         while let Some(id) = self.flight.take_through(feedback.floor) {
             let delivered = feedback.confirms(id);
-            if id == 1 {
+            if self.network.first.as_ref().is_some_and(|p| p.frame == id) {
                 self.network.first_receipt = self
                     .network
                     .first
                     .take()
-                    .filter(|_| delivered && feedback.floor == 1 && self.last_frame == 1)
+                    .filter(|_| delivered && feedback.floor == id && self.last_frame == id)
                     .map(|first| first.settled(now, self.rtt_us));
             }
             if !delivered {
@@ -4555,6 +4596,89 @@ mod tests {
             once_rate,
             "仅一个legacy测量后，第一次真实低Capacity应按第二个样本响应；漏提交或双提交均改变输出"
         );
+    }
+
+    fn incomplete_start() -> (MediaSender, Vec<Outgoing>) {
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_reports(true);
+        tx.set_fec(Fec::Rs);
+        tx.start_native();
+        let job = tx.start_frame(Time(0), 100_000);
+        let encoded = EncodedFrame {
+            payload: FrameHeader {
+                codec: Codec::H264,
+                key: true,
+                width: 720,
+                height: 450,
+            }
+            .frame(&[0; 1800]),
+            key: true,
+            qp: Some(25),
+        };
+        let packets = tx.finish_frame(Time(1), &job, Some(encoded), true).unwrap();
+        assert_eq!(tx.recent[0].packets.len(), 2);
+        tx.on_packet_sent(Time(10), 1, &packets[0]);
+        (tx, packets)
+    }
+
+    #[test]
+    fn superseding_keeps_sent_history_and_retires_the_old_key_without_loss() {
+        let (mut tx, packets) = incomplete_start();
+        let before = tx.stats();
+        assert_eq!(tx.supersede_incomplete_start(), Some(1));
+        assert!(!tx.wanted(&packets[1]));
+        assert_eq!(tx.in_flight(), 0);
+        assert!(!tx.key_pending());
+        assert_eq!(tx.stats(), before);
+        assert_eq!(tx.supersede_incomplete_start(), None);
+        let next = tx.start_frame(Time(50_000), 100_000);
+        assert_eq!(next.frame_id, 2);
+        assert!(next.lost.is_empty());
+        assert_eq!(next.scale_permille, 1000);
+        let encoded = EncodedFrame {
+            payload: FrameHeader {
+                codec: Codec::H264,
+                key: true,
+                width: 720,
+                height: 450,
+            }
+            .frame(&[0; 1800]),
+            key: true,
+            qp: Some(25),
+        };
+        let new = tx
+            .finish_frame(Time(60_000), &next, Some(encoded), true)
+            .unwrap();
+        tx.on_packet_sent(Time(61_000), 2, &new[0]);
+        assert!(tx.network.first.is_some());
+        assert_eq!(tx.supersede_incomplete_start(), None);
+        let report = ArrivalReport {
+            base_seq: 1,
+            arrivals: vec![Some(Time(10_000))],
+        };
+        let fb = encode_feedback_v2(&Feedback::default(), &[(1, 1)], Some(&report));
+        assert!(tx
+            .on_feedback_datagram(Time(120_000), &fb)
+            .unwrap()
+            .is_empty());
+        assert!(tx.key_pending());
+        assert!(tx.network.first.is_some());
+        assert!(tx.network.first_receipt.is_none());
+    }
+
+    #[test]
+    fn enough_submissions_for_possible_decode_forbid_cancellation() {
+        for kind in [PacketKind::Media, PacketKind::Retransmit] {
+            let (mut tx, packets) = incomplete_start();
+            let mut other = packets[1].clone();
+            other.kind = kind;
+            if kind == PacketKind::Media {
+                other.flags |= FLAG_PARITY;
+            }
+            tx.on_packet_sent(Time(20), 2, &other);
+            assert_eq!(tx.supersede_incomplete_start(), None);
+            assert!(tx.key_pending());
+        }
     }
 
     #[test]

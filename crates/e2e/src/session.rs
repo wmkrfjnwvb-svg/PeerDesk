@@ -298,11 +298,12 @@ impl Encoding {
     }
 }
 
-/// 第一张图发布前至多改用一次更新的采集。持续变化时也必须发布下一次编码。
+/// 旧图尚不可能被解码时，最多改用一次新采集，避免持续变化时一直不出图。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FirstReplacement {
     Watching,
     Changed,
+    Sending,
     Done,
 }
 
@@ -692,8 +693,8 @@ impl<'a> Pair<'a> {
             trace.step(now, moved);
         }
         // 和 screen_changed 同一采集时钟，首图本身产生的初始请求不能算作新变化。
-        if moved && self.replacement == FirstReplacement::Watching && self.encoding.busy() {
-            self.replacement = FirstReplacement::Changed;
+        if moved {
+            self.on_source_change(now);
         }
         let changed = moved || std::mem::take(&mut self.first);
         if changed && self.waiting_since.is_none() {
@@ -860,6 +861,29 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
+    fn on_source_change(&mut self, now: Time) {
+        if self.replacement == FirstReplacement::Watching && self.encoding.busy() {
+            self.replacement = FirstReplacement::Changed;
+            return;
+        }
+        if self.replacement != FirstReplacement::Sending || self.encoding.busy() {
+            return;
+        }
+        self.replacement = FirstReplacement::Done;
+        let Encoding::Delayed { encoder, .. } = &mut self.encoding else {
+            return;
+        };
+        let Some(frame) = self.tx.supersede_incomplete_start() else {
+            return;
+        };
+        // 只撤销未交网的片。保留已花的节奏额度、链路排队、时钟与发送历史。
+        self.pacer.retain(|o| self.tx.wanted(o));
+        encoder.discard_incomplete_start(frame);
+        if let Some(path) = &mut self.frame_path {
+            path.settled(now, frame, "superseded");
+        }
+    }
+
     /// 节奏器里到时间的包发出去，记进这个阶段的字节。
     fn send(&mut self, net: &mut impl Network<Packet>) -> Result<(), Error> {
         let sending = self.profile.start();
@@ -916,7 +940,7 @@ impl<'a> Pair<'a> {
                     (&mut self.encoding, pending.encoded.take())
                 {
                     // 旧图不能当作参考，下一次按完整首图核验，避免重复初始化。
-                    encoder.discard_unpublished_start(pending.job.frame_id);
+                    encoder.discard_incomplete_start(pending.job.frame_id);
                     pending.refine = false;
                     if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut())
                     {
@@ -925,7 +949,11 @@ impl<'a> Pair<'a> {
                     }
                 }
             }
-            self.replacement = FirstReplacement::Done;
+            self.replacement = if self.replacement == FirstReplacement::Watching {
+                FirstReplacement::Sending
+            } else {
+                FirstReplacement::Done
+            };
         }
         let before = self.tx.stats();
         if let (Some(path), Some(encoded)) = (&mut self.frame_path, &pending.encoded) {
@@ -1787,6 +1815,64 @@ mod tests {
             },
         )]);
         s
+    }
+
+    #[test]
+    fn source_supersedes_only_the_incomplete_first_transfer() {
+        let mut s = completion_scenario(
+            "switch-in-flight",
+            vec![
+                Phase {
+                    action: Action::Idle,
+                    frames: 1,
+                },
+                Phase {
+                    action: Action::Switching,
+                    frames: 1,
+                },
+                Phase {
+                    action: Action::Idle,
+                    frames: 89,
+                },
+            ],
+            7000,
+        );
+        s.trace = true;
+        s.trace_departures = true;
+        s.native_start = true;
+        s.network = NetworkPlan::Layout1(vec![(
+            0,
+            Link {
+                rate_bps: Some(1_000_000),
+                delay_us: 90_000,
+                ..Link::lan()
+            },
+        )]);
+        let result = run(&s).unwrap();
+        let first_display = result
+            .quality
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find_map(|e| match e {
+                quality::Event::Shown {
+                    frame_id,
+                    captured_source,
+                    ..
+                } => Some((*frame_id, *captured_source)),
+                _ => None,
+            });
+        assert_eq!(first_display, Some((2, 2)));
+        let mut csv = Vec::new();
+        result.frame_path.unwrap().write(&mut csv).unwrap();
+        let text = String::from_utf8(csv).unwrap();
+        let mut lines = text.lines().skip(1);
+        let old = lines.next().unwrap();
+        assert!(old.contains(",superseded,"), "{old}");
+        let next = lines.next().unwrap();
+        assert!(next.starts_with("2,33333,"), "{next}");
+        assert_eq!(next.split(',').nth(3), Some("true"));
+        assert_eq!(result.bad, 0);
     }
 
     fn first_completion_us(s: &Scenario) -> u64 {
