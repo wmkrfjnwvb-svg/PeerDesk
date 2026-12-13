@@ -1280,6 +1280,12 @@ impl MediaSender {
             .is_none_or(|(frame, _)| self.unacked.iter().any(|(id, _, _)| *id == frame))
     }
 
+    /// 诊断用：最早尚未结算的帧。实际判丢仍由发送端处理。
+    #[must_use]
+    pub fn oldest_unacked(&self) -> Option<u32> {
+        self.unacked.front().map(|(id, _, _)| *id)
+    }
+
     /// 最近的关键帧还没确认（之后的帧都依赖它）。
     #[must_use]
     pub fn key_pending(&self) -> bool {
@@ -1421,7 +1427,7 @@ impl MediaSender {
         // 分一秒多发完（1 Mbps 传 120 KB），按 250 ms 截止的话关键帧尾部丢的包永远补不上，
         // 接收端等不齐只能作废，发送端再发一个同样大的关键帧（2026-11 微软轨迹 ms-05729 实测如此）。
         // WebRTC 的重传缓存也是按“实际发出之后”保留（`RtpPacketHistory`：至少 1 秒、3 个往返）。
-        let oldest = self.unacked.front().map(|(id, _, _)| *id);
+        let oldest = self.oldest_unacked();
         while self
             .recent
             .front()
@@ -2077,8 +2083,7 @@ impl MediaSender {
                 break;
             }
             self.unacked.pop_front();
-            let age = feedback.floor.wrapping_sub(id);
-            let delivered = age < 32 && feedback.delivered >> age & 1 == 1;
+            let delivered = feedback.confirms(id);
             if !delivered {
                 self.lost(id);
             }

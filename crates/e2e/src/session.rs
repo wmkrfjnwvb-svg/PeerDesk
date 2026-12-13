@@ -323,6 +323,7 @@ struct Pair<'a> {
     overall_wait: u64,
     features: Vec<FeatureRow>,
     quality: Option<quality::Trace>,
+    frame_path: Option<frame_path::FramePath>,
     trace_events: bool,
     trace: Vec<String>,
     gate: (u32, u32, u32),
@@ -489,6 +490,8 @@ impl<'a> Pair<'a> {
             fb_seq: 0,
             overall_wait: 0,
             features: Vec::new(),
+            frame_path: (s.trace && s.codec == CodecKind::H264)
+                .then(frame_path::FramePath::default),
             quality: (s.trace && s.codec == CodecKind::H264).then(quality::Trace::default),
             trace_events: s.trace,
             trace: Vec::new(),
@@ -654,7 +657,20 @@ impl<'a> Pair<'a> {
         // 变化攒着，等发完、确认之后编最新的画面。
         // 和产品一样每一轮都检查迟迟没有结论的帧（整个关键帧都被瓶颈丢掉时，接收端不知道有这一帧，
         // 只能靠发送端超时判丢；只在编帧时检查的话，等关键帧时不编帧，就永远等下去）。
+        let oldest = self
+            .frame_path
+            .as_ref()
+            .and_then(|_| self.tx.oldest_unacked());
         self.tx.expire_unacked(now);
+        if let (Some(path), Some(first)) = (&mut self.frame_path, oldest) {
+            let end = self
+                .tx
+                .oldest_unacked()
+                .unwrap_or_else(|| self.tx.stats().frames.saturating_add(1));
+            for id in first..end {
+                path.settled(now, id, "timeout");
+            }
+        }
         let frame_us = 1_000_000 / u64::from(self.s.fps.max(1));
         if self.trace_events && (self.pending || self.tx.wants_frame()) && self.tx.due(now) {
             if self.tx.key_pending() {
@@ -708,6 +724,17 @@ impl<'a> Pair<'a> {
                 if let Some(j) = self.journal.as_mut() {
                     j.frame(now, &self.tx, before, changed);
                 }
+                if let Some(path) = &mut self.frame_path {
+                    let after = self.tx.stats();
+                    if after.frames != before.frames {
+                        path.inline(
+                            after.frames,
+                            now,
+                            after.keyframes != before.keyframes,
+                            after.video_bytes.saturating_sub(before.video_bytes),
+                        );
+                    }
+                }
                 let before = before.frames;
                 if self.tx.stats().frames != before {
                     self.captured.push(now);
@@ -737,6 +764,7 @@ impl<'a> Pair<'a> {
     fn send(&mut self, net: &mut impl Network<Packet>) -> Result<(), Error> {
         let sending = self.profile.start();
         let mut tagged = Tagged {
+            path: self.frame_path.as_mut(),
             net,
             pair: self.index,
             host: self.host,
@@ -782,6 +810,9 @@ impl<'a> Pair<'a> {
         self.tx
             .set_encode_time(pending.timing.busy_us(service_us), pending.timing.hardware);
         let before = self.tx.stats();
+        if let (Some(path), Some(encoded)) = (&mut self.frame_path, &pending.encoded) {
+            path.encoded(self.now, &pending.job, encoded, pending.timing);
+        }
         let out = self
             .tx
             .finish_frame(self.now, &pending.job, pending.encoded, pending.refine)?;
@@ -917,7 +948,19 @@ impl<'a> Pair<'a> {
         if to == self.host {
             // 反馈；顺便按请求重传丢了的分片。
             let controlling = self.profile.start();
+            let oldest = self
+                .frame_path
+                .as_ref()
+                .and_then(|_| self.tx.oldest_unacked());
             let again = self.tx.on_feedback_datagram(now, body).unwrap_or_default();
+            if let (Some(path), Some(first), Some(obs)) =
+                (&mut self.frame_path, oldest, self.tx.last_observation())
+            {
+                let fb = obs.feedback;
+                for id in first..=fb.floor.min(self.tx.stats().frames) {
+                    path.settled(now, id, if fb.confirms(id) { "ack" } else { "skipped" });
+                }
+            }
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             let tx = &self.tx;
             self.pacer.retain(|o| tx.wanted(o));
@@ -997,7 +1040,12 @@ impl<'a> Pair<'a> {
         let Some(frame_id) = got else {
             return Ok(());
         };
-        self.note_display(frame_id)
+        let trigger = self.frame_path.as_ref().and_then(|_| {
+            peerdesk_core::proto::VideoHeader::decode(&mut peerdesk_core::wire::Reader::new(body))
+                .ok()
+                .map(|v| v.frame_id)
+        });
+        self.note_display(frame_id, trigger)
     }
 
     fn start_decode(&mut self) {
@@ -1027,7 +1075,7 @@ impl<'a> Pair<'a> {
                 Ok(Some(picture)) => {
                     self.rx.decode_succeeded();
                     self.stage.present_decoded(frame_id, picture)?;
-                    self.note_display(frame_id)?;
+                    self.note_display(frame_id, None)?;
                     if let Some(record) = self
                         .decode_summary
                         .records
@@ -1046,7 +1094,7 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
-    fn note_display(&mut self, frame_id: u32) -> Result<(), Error> {
+    fn note_display(&mut self, frame_id: u32, trigger: Option<u32>) -> Result<(), Error> {
         let now = self.now;
         let at = match &self.encoding {
             Encoding::Inline => self
@@ -1101,6 +1149,9 @@ impl<'a> Pair<'a> {
         let p = self.stage.shown_psnr(frame_id);
         if let Some(trace) = &mut self.quality {
             trace.shown(now, frame_id, at, p);
+        }
+        if let Some(path) = &mut self.frame_path {
+            path.shown(now, frame_id, p, trigger);
         }
         self.first_shown_psnr.get_or_insert(p);
         if p.is_finite() {
@@ -1285,6 +1336,7 @@ impl<'a> Pair<'a> {
                 })
                 .collect(),
             trace: std::mem::take(&mut self.trace),
+            frame_path: self.frame_path.take(),
             quality: self.quality.take().map(|trace| trace.finish(now)),
             received_bytes: self.received_bytes,
             first_received_us: self.first_received.map(Time::micros),
@@ -1336,6 +1388,7 @@ impl<S> Steps<S> {
 /// 一对往共享网络里发包：数据报包上对号，从这一对的被控端发往控制端。
 pub(crate) struct Tagged<'n, N> {
     net: &'n mut N,
+    path: Option<&'n mut frame_path::FramePath>,
     pair: usize,
     host: usize,
     viewer: usize,
@@ -1344,7 +1397,14 @@ pub(crate) struct Tagged<'n, N> {
 }
 
 impl<N: Network<Packet>> Tagged<'_, N> {
-    pub(crate) fn send(&mut self, size_bytes: usize, bytes: Vec<u8>) {
+    pub(crate) fn send(
+        &mut self,
+        size_bytes: usize,
+        bytes: Vec<u8>,
+        now: Time,
+        packet: &peerdesk_core::media::Outgoing,
+    ) {
+        let before = self.path.as_ref().map(|_| self.net.stats());
         self.packets += 1;
         self.net.send(
             self.host,
@@ -1355,6 +1415,16 @@ impl<N: Network<Packet>> Tagged<'_, N> {
                 bytes,
             },
         );
+        if let (Some(path), Some(stats)) = (&mut self.path, before) {
+            let after = self.net.stats();
+            path.sent(
+                now,
+                packet,
+                u64::try_from(size_bytes).unwrap_or(u64::MAX),
+                after.queue_dropped > stats.queue_dropped,
+                after.lost > stats.lost,
+            );
+        }
     }
 }
 
@@ -1693,6 +1763,15 @@ mod tests {
         s.trace = true;
         let traced = run(&s).unwrap();
         assert_eq!(fingerprint(&plain), fingerprint(&traced));
+        let mut wire = Vec::new();
+        traced.frame_path.unwrap().write(&mut wire).unwrap();
+        let csv = String::from_utf8(wire).unwrap();
+        let mut rows = csv.lines();
+        let header = rows.next().unwrap();
+        let frame = rows.next().unwrap();
+        assert_eq!(header.split(',').count(), frame.split(',').count());
+        assert!(frame.starts_with(&format!("1,0,{},true,", first_completion_us(&s))));
+        assert!(rows.next().is_none(), "未发布的任务不能记成已经发出的帧");
         let events = traced.quality.unwrap();
         assert!(events.iter().any(|event| matches!(event,
             quality::Event::Shown { source, captured_source: 1, frame_id: 1, captured_us: 0, .. }

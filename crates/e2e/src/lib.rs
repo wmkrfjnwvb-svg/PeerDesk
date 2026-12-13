@@ -14,6 +14,7 @@ mod decode_clock;
 pub mod decode_time;
 pub mod encode_time;
 pub mod flow;
+pub mod frame_path;
 pub mod gate_stats;
 pub mod homes;
 pub mod nettype;
@@ -693,6 +694,8 @@ pub struct Outcome {
     pub trace: Vec<String>,
     /// 仅在真实 H.264 调试时记录，使用独立于采样百分位的实际显示时钟。
     pub quality: Option<Vec<quality::Event>>,
+    /// 真实 H.264 调试时记录的编码、实发、结算和呈现。
+    pub frame_path: Option<frame_path::FramePath>,
     /// 编码器。
     pub codec: CodecKind,
     /// 每个阶段。
@@ -1573,7 +1576,7 @@ fn send_ready(
         let datagram = encode_datagram(&header, &o.body)?;
         let len = u64::try_from(datagram.len()).unwrap_or(u64::MAX);
         bytes = bytes.saturating_add(len);
-        net.send(datagram.len(), datagram);
+        net.send(datagram.len(), datagram, now, &o);
     }
     Ok(bytes)
 }
