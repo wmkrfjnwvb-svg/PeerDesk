@@ -1,0 +1,5 @@
+mode,world_hash,seed,lab_frames,lab_keyframes,lab_max_wait_ms,lab_sent_bytes,lab_sharp_ms,lab_fingerprint,candidate_fingerprint,differences_without_wall
+default,31dbc47f8f2e8a24,4,530,3,151.4,6786797,-;-;-;0;0;11;0;0;0;0;0;4,9f84ca7b37ab14ba,9f84ca7b37ab14ba,0
+default,4470478e18e2e176,12,557,4,139.8,6975304,-;-;-;-;456;27;0;0;0;0;180;51,e299031495f6db1f,e299031495f6db1f,0
+temporal,31dbc47f8f2e8a24,4,530,3,151.4,6786797,-;-;-;0;0;11;0;0;0;0;0;4,4a68565e387f686e,4a68565e387f686e,0
+temporal,4470478e18e2e176,12,557,4,139.8,6975304,-;-;-;-;456;27;0;0;0;0;0;51,d9b2bff6bd18b66e,d9b2bff6bd18b66e,0
