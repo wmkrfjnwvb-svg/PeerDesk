@@ -2585,6 +2585,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod idle_restore;
+    mod repair_coverage;
     mod scale_evidence;
     mod scale_supply;
     mod stage_feedback;
