@@ -54,6 +54,7 @@ pub struct Background {
     tray: Option<Tray>,
     commands: Receiver<TrayCommand>,
     autostart: bool,
+    previous_login: bool,
     data_dir: PathBuf,
     _lock: Option<std::fs::File>,
 }
@@ -93,14 +94,26 @@ impl Background {
             }
         };
         let life = Lifecycle::new(tray.is_some(), tray_logic::hint_seen(data_dir));
-        // 开机自启和自动恢复：默认开，用户在设置里关过就不再装。开发构建（cargo run）不自动装，
-        // 否则会把 target 目录里的程序注册成开机项。
-        let autostart = !autostart::user_disabled(data_dir);
-        // PEERDESK_AUTOSTART=force：实机测试用，开发构建也真的写启动项（测试要验证启动时不起外部程序、不闪窗口）
-        let forced = std::env::var_os("PEERDESK_AUTOSTART").is_some_and(|v| v == "force");
-        if autostart && !selftest && (forced || !cfg!(debug_assertions)) {
-            ensure_autostart();
-        }
+        // macOS 仅显示已有登录项。旧版默认注册过，不能从缺少关闭标记推断同意。
+        let (autostart, previous_login) = if cfg!(target_os = "macos") {
+            use autostart::MacLogin;
+            let item = autostart::Env::detect().map_or_else(
+                |why| {
+                    log::warn!("读取登录项失败：{why}");
+                    MacLogin::Off
+                },
+                |env| env.mac_login(data_dir),
+            );
+            (item != MacLogin::Off, item == MacLogin::Previous)
+        } else {
+            // 其他平台保持原行为。开发构建只在实机测试显式要求时自动注册。
+            let on = !autostart::user_disabled(data_dir);
+            let forced = std::env::var_os("PEERDESK_AUTOSTART").is_some_and(|v| v == "force");
+            if on && !selftest && (forced || !cfg!(debug_assertions)) {
+                ensure_autostart();
+            }
+            (on, false)
+        };
         log::info!(
             "后台常驻就绪：托盘{}",
             if tray.is_some() {
@@ -114,6 +127,7 @@ impl Background {
             tray,
             commands,
             autostart,
+            previous_login,
             data_dir: data_dir.to_owned(),
             _lock: lock,
         };
@@ -197,6 +211,9 @@ impl Background {
                 let _ = toggle(ui, p, &mut on, s.autostart_label, true);
             });
             let _ = muted(ui, p, s.autostart_hint);
+            if self.previous_login {
+                let _ = muted(ui, p, s.autostart_previous);
+            }
         });
         (on != self.autostart).then(|| self.set_autostart(on, s))
     }
@@ -213,8 +230,13 @@ impl Background {
         match result {
             Ok(outcome) => {
                 self.autostart = on;
+                self.previous_login = false;
                 if let Err(e) = autostart::remember_choice(&self.data_dir, on) {
                     log::warn!("记住开机自启的选择失败：{e}");
+                    if cfg!(target_os = "macos") {
+                        self.previous_login = on;
+                        return Status::error(format!("{}：{e}", s.autostart_failed));
+                    }
                 }
                 Status::info(match outcome {
                     None => s.autostart_off,

@@ -34,7 +34,7 @@ async fn crash_reports_are_saved_and_rate_limited() {
     let files: Vec<_> = std::fs::read_dir(dir.join("crashes")).unwrap().collect();
     assert_eq!(files.len(), 1);
     let text = std::fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap();
-    assert!(text.starts_with("PeerDesk 0.1.0") && text.ends_with("log line\n"));
+    assert_eq!(text, format!("{}\n\nlog line\n", report.summary));
 
     // 同一台设备马上再传：被拒绝，不存
     assert!(upload_crash(&client, &server, &report).await.is_err());

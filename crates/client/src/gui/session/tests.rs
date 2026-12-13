@@ -685,6 +685,7 @@ fn locked_screen_refuses_one_connection_and_keeps_hosting() {
     let v = start_view(local(port, None), "pw", ctrl_dir.clone(), repaint);
     let err = ended(&v, &mut Log::new()).unwrap_err();
     assert!(err.to_string().contains("屏幕已锁定"), "{err}");
+    assert_eq!(Reason::of_error(&err), Reason::HostPermission);
     let refused = wait_for(
         || h.poll(),
         &mut host_seen,
@@ -698,13 +699,19 @@ fn locked_screen_refuses_one_connection_and_keeps_hosting() {
     wait_for(
         || v.poll(),
         &mut Log::new(),
-        |e| matches!(e, ViewEvent::Connected { .. }),
+        |e| matches!(e, ViewEvent::Peer(..)),
     );
     wait_for(
         || h.poll(),
         &mut host_seen,
         |e| *e == HostEvent::Established,
     );
+    // 握手成功不代表恢复了画面。等同一监听端真正传回一帧。
+    let deadline = Instant::now() + WAIT;
+    while v.frames().take_for(1).is_none() {
+        assert!(Instant::now() < deadline, "解锁后没有收到画面");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(v);
     drop(h);
     for d in [host_dir, ctrl_dir] {
@@ -745,6 +752,12 @@ fn a_session_without_a_picture_works_while_the_screen_is_locked_and_can_be_kicke
         "{:?}",
         host_seen.all
     );
+    // 同一个控制端另开画面被拒，文件连接仍在，不能向界面报告已经空闲。
+    let (repaint, _) = counter();
+    let picture = start_view(local(port, None), "pw", ctrl_dir.clone(), repaint);
+    let err = ended(&picture, &mut Log::new()).unwrap_err();
+    assert_eq!(Reason::of_error(&err), Reason::HostPermission);
+    drop(picture);
     // 文件管理的连接交出来了，浏览能用
     let deadline = Instant::now() + WAIT;
     let link = loop {
@@ -774,6 +787,10 @@ fn a_session_without_a_picture_works_while_the_screen_is_locked_and_can_be_kicke
         matches!(end, HostEvent::SessionEnded(Ok(ref why)) if why == host::STOPPED_BY_HOST),
         "{end:?}"
     );
+    assert!(!host_seen
+        .all
+        .iter()
+        .any(|e| matches!(e, HostEvent::Refused(_))));
     drop(v);
     drop(h);
     for d in [host_dir, ctrl_dir] {

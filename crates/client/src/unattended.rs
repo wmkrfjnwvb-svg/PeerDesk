@@ -1,4 +1,4 @@
-//! 无人值守（Windows 系统服务）：锁屏、登录界面、UAC 提示时也能远程。
+//! 无人值守（Windows 系统服务）。锁屏、登录和系统安全提示时能否共享屏幕取决于系统。
 //!
 //! 结构（设计见 `docs/research/G-unattended.md` 第 1.2–1.4 节）：
 //! - `peerdesk service run`：由服务管理器以 SYSTEM 身份启动，在 Session 0 里。它看不到桌面，
@@ -6,7 +6,7 @@
 //!   会话换了（切换用户、远程登录）就结束旧代理、在新会话重拉；代理退出了就重拉。
 //!   看到代理写的 `sas.request` 就删掉并代发 Ctrl+Alt+Del（只有服务调用才有效）。
 //! - `peerdesk agent`：SYSTEM 身份、在用户的会话里，采集和注入线程跟着“当前输入桌面”走，
-//!   所以锁屏和 UAC 安全桌面也能看到、能操作。被控逻辑和图形界面的被控完全一样。
+//!   桌面可用性和权限由系统决定。被控逻辑和图形界面的被控完全一样。
 //! - `peerdesk service install|uninstall`：管理员运行（安装包调用），用系统自带的 `sc`、`reg`、
 //!   `icacls` 注册服务、允许服务模拟 SAS、把代理的数据目录收紧到只有 SYSTEM 和管理员能读
 //!   （里面有设备身份和无人值守密码）。
@@ -91,7 +91,7 @@ pub fn install_commands(exe: &str, agent: &Path) -> Vec<Command> {
             "sc",
             "description",
             SERVICE,
-            "PeerDesk 远程桌面：锁屏和登录界面也能远程",
+            "PeerDesk 无人值守远程桌面服务",
         ]),
         // 异常退出后 5 秒重启，一天后清零计数
         cmd(&[
@@ -193,45 +193,108 @@ pub trait Running {
 /// 两次拉起代理之间至少隔这么久（代理一启动就崩时不要每 200 ms 拉一次）。
 const RESPAWN_GAP: u32 = 10;
 
+/// 只在同一会话的两次启动之间限速。运行中的时间也计入间隔。
+#[derive(Default)]
+struct Retry {
+    session: Option<u32>,
+    remaining: u32,
+}
+
+impl Retry {
+    fn tick(&mut self, active: Option<u32>) {
+        if self.session != active {
+            self.session = active;
+            self.remaining = 0;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+}
+
+/// 非正常退出可能留下上线状态。代理已写出的具体失败原因要保留。
+fn mark_offline(base: &Path, reason: &str) {
+    if read_status(base).is_some_and(|s| s.running) {
+        if let Err(e) = write_status(base, &Status::failed(reason)) {
+            log::warn!("无人值守：更新离线状态失败：{e}");
+        }
+    }
+}
+
+fn start_agent<S: System>(sys: &mut S, base: &Path, session: u32) -> Option<(u32, S::Child)> {
+    match sys.spawn(session) {
+        Ok(c) => {
+            log::info!("无人值守：在会话 {session} 里启动了代理");
+            Some((session, c))
+        }
+        Err(e) => {
+            log::warn!("无人值守：在会话 {session} 里启动代理失败：{e}");
+            let _ = write_status(base, &Status::failed(&format!("启动代理失败：{e}")));
+            None
+        }
+    }
+}
+
+/// 只有同一活动会话中仍在运行的代理可以请求。跨会话、重启时先清除旧文件。
+/// 若文件被占用等导致清除失败，直到重新观察到空队列之前一律丢弃。
+#[derive(Default)]
+struct Requests {
+    discard: bool,
+}
+
+impl Requests {
+    fn poll(&mut self, path: &Path, action: Action, has_child: bool) -> bool {
+        match std::fs::remove_file(path) {
+            Ok(()) => !std::mem::take(&mut self.discard) && action == Action::Wait && has_child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.discard = false;
+                false
+            }
+            Err(_) => {
+                self.discard = true;
+                false
+            }
+        }
+    }
+}
+
 /// 服务的监管循环：直到 `stop` 置位。结束时把代理也结束掉。
 pub fn supervise<S: System>(sys: &mut S, base: &Path, stop: &AtomicBool) {
     let mut child: Option<(u32, S::Child)> = None;
-    let mut cooldown = 0u32;
+    let mut retry = Retry::default();
+    let request = agent_dir(base).join(SAS_FILE);
+    let mut requests = Requests::default();
+    mark_offline(base, "服务正在启动");
     while !stop.load(Ordering::Relaxed) {
-        let state = child.as_ref().map(|(s, c)| (*s, c.running()));
-        match decide(sys.active_session(), state) {
-            Action::Spawn(_) if cooldown > 0 => cooldown -= 1,
-            Action::Spawn(session) => {
-                cooldown = RESPAWN_GAP;
-                child = match sys.spawn(session) {
-                    Ok(c) => {
-                        log::info!("无人值守：在会话 {session} 里启动了代理");
-                        Some((session, c))
-                    }
-                    Err(e) => {
-                        log::warn!("无人值守：在会话 {session} 里启动代理失败：{e}");
-                        let _ = write_status(base, &Status::failed(&format!("启动代理失败：{e}")));
-                        None
-                    }
-                };
-            }
-            Action::Kill => {
-                cooldown = 0;
-                child.take().into_iter().for_each(|(session, c)| {
-                    log::info!("无人值守：会话 {session} 已不是活动会话，结束代理");
-                    c.kill();
-                });
-            }
-            Action::Wait => {}
+        let active = sys.active_session();
+        retry.tick(active);
+        if child.as_ref().is_some_and(|(_, c)| !c.running()) {
+            child = None;
+            mark_offline(base, "代理已退出，等待重启");
         }
-        if std::fs::remove_file(agent_dir(base).join(SAS_FILE)).is_ok() {
+        let action = decide(active, child.as_ref().map(|(s, _)| (*s, true)));
+        if requests.poll(&request, action, child.is_some()) {
             log::info!("无人值守：代发 Ctrl+Alt+Del");
             sys.send_sas();
+        }
+        match action {
+            Action::Spawn(session) if retry.remaining == 0 => {
+                retry.remaining = RESPAWN_GAP;
+                child = start_agent(sys, base, session);
+            }
+            Action::Kill => {
+                // Windows 终止进程是异步的。确认退出后才允许新代理启动。
+                if let Some((session, c)) = &child {
+                    log::info!("无人值守：会话 {session} 已不是活动会话，结束代理");
+                    c.kill();
+                    mark_offline(base, "活动会话已改变");
+                }
+            }
+            Action::Spawn(_) | Action::Wait => {}
         }
         std::thread::sleep(TICK);
     }
     if let Some((_, c)) = child {
         c.kill();
+        mark_offline(base, "服务已停止");
     }
 }
 
@@ -345,7 +408,11 @@ fn apply(status: &mut Status, event: HostEvent) -> Result<(), String> {
         HostEvent::RegisterFailed(e) => status.detail = format!("登记失败：{e}"),
         HostEvent::Established => status.detail = "正在被远程".into(),
         HostEvent::SessionEnded(_) => status.detail = "等待连接".into(),
-        HostEvent::Unavailable(why) | HostEvent::Refused(why) => {
+        HostEvent::Refused(why) => {
+            log::warn!("无人值守：{why}");
+            status.detail = format!("等待连接（{why}）");
+        }
+        HostEvent::Unavailable(why) => {
             log::warn!("无人值守：{why}");
             status.detail = why;
         }
