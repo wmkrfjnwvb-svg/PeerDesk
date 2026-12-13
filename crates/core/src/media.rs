@@ -4636,6 +4636,52 @@ mod tests {
     }
 
     #[test]
+    fn completed_h264_repair_retires_losses_seen_during_its_encode() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        let mut encoder = FakeEncoder::default();
+        let screen = Frame::Rgb(Arc::new(Screen::new(16, 16, 1)));
+        let feedback = |floor, delivered| Feedback {
+            floor,
+            delivered,
+            ..Feedback::default()
+        };
+        for i in 0..3 {
+            let now = Time(i * 40_000);
+            let job = tx.start_frame(now, 40_000);
+            let (encoded, refine) = encode_job(&mut encoder, &job, &screen, true).unwrap();
+            tx.finish_frame(now, &job, encoded, refine).unwrap();
+            if i == 0 {
+                tx.acknowledge(Time(20_000), &feedback(1, 1));
+            }
+        }
+        // F2 的缺口触发重建 F4，重建期间才得知 F3 也没交付。
+        tx.acknowledge(Time(110_000), &feedback(2, 2));
+        let job = tx.start_frame(Time(120_000), 40_000);
+        assert_eq!(job.lost, [2]);
+        let (encoded, refine) = encode_job(&mut encoder, &job, &screen, true).unwrap();
+        assert!(encoded.as_ref().is_some_and(|f| f.key));
+        tx.acknowledge(Time(130_000), &feedback(3, 4));
+        tx.finish_frame(Time(150_000), &job, encoded, refine)
+            .unwrap();
+        assert_eq!(tx.stats().lost, 2, "保留两次实际判丢");
+        assert!(tx.key_pending(), "清理通知不能伪造新参考已交付");
+        tx.acknowledge(Time(160_000), &feedback(4, 9));
+        let next = tx.start_frame(Time(180_000), 40_000);
+        assert_eq!(next.feedback, Some((4, 9)));
+        assert!(next.lost.is_empty(), "F3 比已经发布的新参考更旧");
+        let (frame, refine) = encode_job(&mut encoder, &next, &screen, true).unwrap();
+        assert!(frame.as_ref().is_some_and(|f| !f.key));
+        tx.finish_frame(Time(190_000), &next, frame, refine)
+            .unwrap();
+        // 新参考链真的丢失时仍然恢复，不受上一轮影响。
+        tx.acknowledge(Time(210_000), &feedback(5, 18));
+        let fresh = tx.start_frame(Time(220_000), 40_000);
+        assert_eq!(fresh.lost, [5]);
+        let (frame, _) = encode_job(&mut encoder, &fresh, &screen, true).unwrap();
+        assert!(frame.is_some_and(|f| f.key));
+    }
+
+    #[test]
     fn repair_observer_separates_missing_history_from_pacer_and_rtt_wait() {
         use repair::Reason;
         let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
