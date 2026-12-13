@@ -208,6 +208,27 @@ impl Round {
         self
     }
 
+    /// 只在更早的在途帧仍有明确的局部修复请求时，为其保留补发机会。
+    #[cfg(feature = "h264-repair-priority")]
+    pub fn prioritize_earlier(mut self, requests: &Requests, kept: &VecDeque<Kept>) -> Self {
+        self.receipt = self.receipt.filter(|&(frame, _)| {
+            let Some(index) = kept.iter().position(|k| k.frame == frame) else {
+                return false;
+            };
+            kept.iter().take(index).any(|k| {
+                requests
+                    .progress
+                    .iter()
+                    .any(|&(id, n)| id == k.frame && n > 0 && usize::from(n) < k.packets.len())
+                    && requests
+                        .missing
+                        .iter()
+                        .any(|&(id, i)| id == k.frame && usize::from(i) < k.packets.len())
+            })
+        });
+        self
+    }
+
     fn decide(&self, id: Fragment, sent: Option<Time>, reason: Reason) -> Decision {
         Decision {
             frame: id.0,

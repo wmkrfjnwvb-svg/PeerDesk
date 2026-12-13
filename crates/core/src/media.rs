@@ -2045,6 +2045,8 @@ impl MediaSender {
         };
         #[cfg(feature = "h264-receipt-age")]
         let round = round.with_receipt(&requests, last_receipt);
+        #[cfg(feature = "h264-repair-priority")]
+        let round = round.prioritize_earlier(&requests, &self.recent);
         let selected = round.select(
             &requests.missing,
             &self.recent,
@@ -4985,6 +4987,39 @@ mod tests {
         }
 
         const BLOCKED: &[(u32, u16)] = &[(2, PROGRESS | 1), (1, PROGRESS | 1), (1, 1)];
+        #[cfg(feature = "h264-repair-priority")]
+        #[test]
+        fn only_a_known_earlier_partial_repair_can_defer_the_later_tail() {
+            let at = Some(Time(1_000_000));
+            let mut tx = current_train(130_000);
+            assert_eq!(
+                request_tail(&mut tx, vec![at], 2, 1).reason,
+                repair::Reason::Schedule
+            );
+            for (older, expected) in [(1, repair::Reason::TooEarly), (9, repair::Reason::Schedule)]
+            {
+                let mut tx = current_train(130_000);
+                let report = ArrivalReport {
+                    base_seq: 18,
+                    arrivals: vec![at],
+                };
+                let nacks = [(2, PROGRESS | 1), (older, PROGRESS | 1), (older, 1), (2, 1)];
+                let fb = encode_feedback_v2(&Feedback::default(), &nacks, Some(&report));
+                let mut log = Vec::new();
+                tx.on_feedback_with_repairs(Time(220_000), &fb, |d| log.push(d))
+                    .unwrap();
+                assert_eq!(log.last().unwrap().frame, 2);
+                assert_eq!(log.last().unwrap().reason, expected);
+                if older == 1 {
+                    assert_eq!(log.last().unwrap().wait_us, 100_000);
+                    assert_eq!(
+                        request_tail(&mut tx, vec![at], 2, 1).reason,
+                        repair::Reason::Schedule
+                    );
+                }
+            }
+        }
+
         #[cfg(feature = "h264-receipt-age")]
         fn current_train(at: u64) -> MediaSender {
             let mut tx = sender();
@@ -5017,7 +5052,8 @@ mod tests {
             log[0]
         }
 
-        #[cfg(feature = "h264-receipt-age")]
+        // 单帧策略独立回放。多帧策略在同一输入上必须立即补发，见上面的单帧反例。
+        #[cfg(all(feature = "h264-receipt-age", not(feature = "h264-repair-priority")))]
         #[test]
         fn fresh_receipt_of_an_earlier_original_only_protects_this_round() {
             let mut tx = current_train(130_000);
