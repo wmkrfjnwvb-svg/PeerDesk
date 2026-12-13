@@ -259,6 +259,7 @@ enum Encoding {
     Delayed {
         encoder: Box<dyn VideoEncoder>,
         clock: encode_time::Sampler,
+        preview: Option<bootstrap::Preview>,
         pending: Option<Box<PendingEncode>>,
         captures: BTreeMap<u32, Time>,
     },
@@ -313,6 +314,7 @@ struct Pair<'a> {
     decode_summary: decode_time::DecodeSummary,
     decoding: Option<decode_clock::Decoder>,
     stage: Box<dyn Stage>,
+    retry: Option<bootstrap::Retry>,
     tx: MediaSender,
     rx: MediaReceiver,
     wall: std::time::Instant,
@@ -374,6 +376,18 @@ impl<'a> Pair<'a> {
         if s.decode_time != decode_time::DecodeTime::Zero && s.codec != CodecKind::H264 {
             return Err(Error::InvalidArgument(
                 "nonzero decode clock currently supports L1 H264 only",
+            ));
+        }
+        if s.bootstrap != Bootstrap::Off
+            && (s.codec != CodecKind::H264
+                || !matches!(
+                    s.encode_time,
+                    encode_time::EncodeTime::Openh264Office { median_us: 1.. }
+                )
+                || s.temporal)
+        {
+            return Err(Error::InvalidArgument(
+                "首图对照仅支持原协议的 H.264 软件延时编码",
             ));
         }
         if s.fps == 0 || s.phases.is_empty() {
@@ -441,6 +455,8 @@ impl<'a> Pair<'a> {
                 Encoding::Delayed {
                     encoder,
                     clock,
+                    preview: (s.bootstrap == Bootstrap::Preview)
+                        .then(|| bootstrap::Preview::new(cfg)),
                     pending: None,
                     captures: BTreeMap::new(),
                 },
@@ -494,6 +510,7 @@ impl<'a> Pair<'a> {
             decode_summary: decode_time::DecodeSummary::default(),
             decoding,
             stage,
+            retry: (s.bootstrap == Bootstrap::Retry).then(bootstrap::Retry::default),
             tx,
             rx,
             wall,
@@ -687,11 +704,16 @@ impl<'a> Pair<'a> {
         // 变化攒着，等发完、确认之后编最新的画面。
         // 和产品一样每一轮都检查迟迟没有结论的帧（整个关键帧都被瓶颈丢掉时，接收端不知道有这一帧，
         // 只能靠发送端超时判丢；只在编帧时检查的话，等关键帧时不编帧，就永远等下去）。
-        let oldest = self
-            .frame_path
-            .as_ref()
-            .and_then(|_| self.tx.oldest_unacked());
+        if self.retry.is_some() && self.pending && self.tx.stats().frames != 0 {
+            self.retry = None;
+        }
+        let oldest = self.tx.oldest_unacked();
         self.tx.expire_unacked(now);
+        if let (Some(retry), Some(id)) = (&mut self.retry, oldest) {
+            if self.tx.oldest_unacked() != Some(id) {
+                retry.timeout(now, id);
+            }
+        }
         if let (Some(path), Some(first)) = (&mut self.frame_path, oldest) {
             let end = self
                 .tx
@@ -711,7 +733,8 @@ impl<'a> Pair<'a> {
                 self.gate.2 += 1;
             }
         }
-        let wanted = self.pending || self.tx.wants_frame();
+        let wanted = self.pending
+            || (self.tx.wants_frame() && self.retry.as_ref().is_none_or(|r| r.ready(now)));
         let pacer_busy = self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us);
         // 和产品一样：上一帧还在编码时这一帧不编（产品的 `encoding`，不问 frame_gate）
         let busy = self.encoding.busy();
@@ -742,13 +765,17 @@ impl<'a> Pair<'a> {
             if let Encoding::Delayed {
                 encoder,
                 clock,
+                preview,
                 pending,
                 ..
             } = &mut self.encoding
             {
-                let job = self.tx.start_frame(now, rtt);
+                let mut job = self.tx.start_frame(now, rtt);
                 let changed = std::mem::take(&mut self.pending);
                 let input = self.stage.capture_input()?;
+                if let Some(first) = preview.take() {
+                    first.apply(&mut job, &input)?;
+                }
                 let encoding = self.profile.start();
                 let wall = video.map(|_| std::time::Instant::now());
                 let (encoded, refine) = input.encode(encoder.as_mut(), &job, changed)?;
@@ -833,6 +860,7 @@ impl<'a> Pair<'a> {
     fn send(&mut self, net: &mut impl Network<Packet>) -> Result<(), Error> {
         let sending = self.profile.start();
         let mut tagged = Tagged {
+            retry: self.retry.as_mut(),
             path: self.frame_path.as_mut(),
             net,
             pair: self.index,
@@ -864,6 +892,7 @@ impl<'a> Pair<'a> {
         if !self.active() {
             return;
         }
+        self.retry = None;
         self.route_changes.push(at.micros());
         route_changed(&mut self.tx, &mut self.rx, at);
     }
@@ -1038,6 +1067,14 @@ impl<'a> Pair<'a> {
                 .as_ref()
                 .and_then(|_| self.tx.oldest_unacked());
             let again = self.tx.on_feedback_datagram(now, body).unwrap_or_default();
+            if self.retry.is_some()
+                && self
+                    .tx
+                    .last_observation()
+                    .is_some_and(|o| o.feedback.floor != 0)
+            {
+                self.retry = None;
+            }
             if let (Some(path), Some(first), Some(obs)) =
                 (&mut self.frame_path, oldest, self.tx.last_observation())
             {
@@ -1475,6 +1512,7 @@ impl<S> Steps<S> {
 
 /// 一对往共享网络里发包：数据报包上对号，从这一对的被控端发往控制端。
 pub(crate) struct Tagged<'n, N> {
+    retry: Option<&'n mut bootstrap::Retry>,
     net: &'n mut N,
     path: Option<&'n mut frame_path::FramePath>,
     pair: usize,
@@ -1492,6 +1530,9 @@ impl<N: Network<Packet>> Tagged<'_, N> {
         now: Time,
         packet: &peerdesk_core::media::Outgoing,
     ) {
+        if let Some(retry) = &mut self.retry {
+            retry.sent(now, packet);
+        }
         let before = self.path.as_ref().map(|_| self.net.stats());
         self.packets += 1;
         self.net.send(

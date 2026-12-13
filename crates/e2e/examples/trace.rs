@@ -1,6 +1,6 @@
 //! 诊断用：跑一个世界文件，打开事件记录，把会话的时间线写出来，供两个版本对着看（为什么这里冻结了）。
 //!
-//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- <世界文件> <输出目录>`
+//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- <世界文件> <输出目录> [--preview-idr|--retry-window]`
 //!
 //! 输出目录里：
 //! - `frames.csv`：真实 H.264 各帧的编码、发送、结算与呈现（微秒）；
@@ -8,14 +8,14 @@
 //! - `features.csv`：每份反馈一行（码率、排队、送达速率、状态，以及仿真知道的真实容量和真实排队）；
 //! - `phases.txt`：每个阶段的开始时刻、操作、冻结次数、最长等待。
 //!
-//! 只读，不改会话：和批量运行器跑同一个世界，结果逐字节相同（指纹一样）。
+//! 默认只读，和批量运行器同一世界、同一策略的指纹相同。显式选项切换首图实验。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use peerdesk_e2e::world::World;
-use peerdesk_e2e::{fingerprint, FeatureRow};
+use peerdesk_e2e::{fingerprint, Bootstrap, FeatureRow};
 
 fn write(path: &Path, text: &str) -> Result<(), String> {
     std::fs::File::create(path)
@@ -25,11 +25,25 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (Some(world), Some(out)) = (args.first(), args.get(1)) else {
-        let _ = writeln!(std::io::stderr(), "用法：trace <世界文件> <输出目录>");
-        return ExitCode::from(2);
+    let usage = || {
+        let _ = writeln!(
+            std::io::stderr(),
+            "用法：trace <世界文件> <输出目录> [--preview-idr|--retry-window]"
+        );
+        ExitCode::from(2)
     };
-    match run(Path::new(world), &PathBuf::from(out)) {
+    let (Some(world), Some(out)) = (args.first(), args.get(1)) else {
+        return usage();
+    };
+    let bootstrap = if let Some(flag) = args.get(2) {
+        let Some(mode) = Bootstrap::from_flag(flag).filter(|_| args.len() == 3) else {
+            return usage();
+        };
+        mode
+    } else {
+        Bootstrap::Off
+    };
+    match run(Path::new(world), &PathBuf::from(out), bootstrap) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "{e}");
@@ -38,9 +52,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(world: &Path, out: &Path) -> Result<(), String> {
+fn run(world: &Path, out: &Path, bootstrap: Bootstrap) -> Result<(), String> {
     let mut w = World::load(world).map_err(|e| e.to_string())?;
     w.scenario.trace = true;
+    w.scenario.bootstrap = bootstrap;
     // 和批量运行器一样：PEERDESK_ESTIMATOR 设了就换估计器；旧名字明确报错
     if let Ok(n) = std::env::var("PEERDESK_ESTIMATOR") {
         w.scenario.estimator = peerdesk_core::estimator::EstimatorKind::parse(&n)

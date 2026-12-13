@@ -9,6 +9,8 @@
 //!
 //! 同一个场景同一个种子，结果逐字节相同，可以放进 CI 当回归门槛。
 
+mod bootstrap;
+pub use bootstrap::Bootstrap;
 pub mod content;
 mod decode_clock;
 pub mod decode_time;
@@ -313,14 +315,15 @@ impl CodecKind {
                 )
             }
             CodecKind::Tile => (Box::new(TileEncoder::new()), Box::new(TileDecoder::new())),
-            CodecKind::H264 => (
-                Box::new(
-                    H264Encoder::with_max_bps(fps, max_bps)
-                        .with_policy(policy)
-                        .with_hardware(software_only),
-                ),
-                Box::new(H264Decoder::new()?),
-            ),
+            CodecKind::H264 => {
+                let mut encoder = H264Encoder::with_max_bps(fps, max_bps)
+                    .with_policy(policy)
+                    .with_hardware(software_only);
+                if s.bootstrap == Bootstrap::Preview {
+                    encoder.coarse_next(policy.max_qp);
+                }
+                (Box::new(encoder), Box::new(H264Decoder::new()?))
+            }
         })
     }
 }
@@ -401,6 +404,8 @@ pub struct Scenario {
     pub trace: bool,
     /// 显式选择同源 H.264 紧凑头与显示滤波实验，默认关闭。
     pub temporal: bool,
+    /// 只在真实 H.264 软件延时任务上对照首图策略，默认关闭。
+    pub bootstrap: Bootstrap,
     /// 起步探测（见 `MediaSender::set_start_probe`）。默认打开（和产品一样），环境变量 `PEERDESK_START_PROBE=0` 关掉做对照。
     pub start_probe: bool,
     /// 内容策略（现在只有办公；以后的游戏、电影模式各加场景守住）。
@@ -454,6 +459,7 @@ impl Scenario {
             pacing: false,
             fec: peerdesk_core::transport::Fec::Rs,
             temporal: false,
+            bootstrap: Bootstrap::Off,
             trace: false,
             start_probe: true,
             policy: ContentPolicy::OFFICE,
