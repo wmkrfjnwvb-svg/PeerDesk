@@ -4775,7 +4775,13 @@ mod tests {
     }
 
     #[test]
-    fn one_new_capture_can_follow_an_unacked_idle_repair_after_the_last_packet() {
+    fn idle_repair_credit_requires_prior_positive_evidence_at_input() {
+        check_idle_repair(None);
+        check_idle_repair(Some(0));
+        check_idle_repair(Some(1));
+    }
+
+    fn check_idle_repair(prior_mask: Option<u32>) {
         let mut tx = MediaSender::detached(cfg(), Codec::H264);
         let mut encoder = FakeEncoder::default();
         let mut source = crate::temporal::Source::default();
@@ -4800,12 +4806,27 @@ mod tests {
         let repair = send(&mut tx, Time(5_000_000), false);
         assert_eq!(tx.stats().keyframes, 2);
         assert!(!tx.frame_gate(Time(5_100_000), true, false));
+        let prior = |delivered| Feedback {
+            floor: 1,
+            delivered,
+            ..Feedback::default()
+        };
+        if let Some(mask) = prior_mask {
+            tx.acknowledge(Time(5_105_000), &prior(mask));
+        }
         tx.screen_changed(Time(5_110_000));
         assert!(!tx.frame_gate(Time(5_110_000), true, false));
         for packet in &repair {
             tx.on_packet_sent(Time(5_120_000), 2, packet);
         }
         assert!(!tx.frame_gate(Time(5_150_000), true, true));
+        if prior_mask != Some(1) {
+            assert!(!tx.frame_gate(Time(5_150_000), true, false), "之前没有确认");
+            tx.acknowledge(Time(5_155_000), &prior(1));
+            tx.screen_changed(Time(5_160_000));
+            assert!(!tx.frame_gate(Time(5_160_000), true, false), "不追认旧输入");
+            return;
+        }
         assert!(tx.frame_gate(Time(5_150_000), true, false));
         assert!(tx.key_pending(), "允许开编不能伪造确认");
         let plan = tx.frame_budget_at(Time(5_150_000));
