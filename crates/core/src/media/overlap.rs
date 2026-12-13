@@ -1,4 +1,38 @@
+//! 以刚结束一组图像里的最快增量编码时间，估算可以同参考帧补发重叠的工作量。
+//! 尚未真正发出的重传没有交网时刻，不批准提前编码。
 use crate::time::Time;
+
+#[derive(Default, Debug)]
+pub(super) struct InterCost {
+    fastest: Option<u64>,
+    previous: u64,
+}
+
+impl InterCost {
+    pub(super) fn observe(&mut self, key: bool, busy_us: u64) {
+        if key {
+            self.previous = self.fastest.take().unwrap_or(0);
+        } else {
+            self.fastest = Some(self.fastest.map_or(busy_us, |old| old.min(busy_us)));
+        }
+    }
+
+    fn available(&self) -> u64 {
+        self.previous
+    }
+
+    pub(super) fn ready(
+        &self,
+        now: Time,
+        resend_us: u64,
+        retries: impl IntoIterator<Item = Option<Time>>,
+    ) -> bool {
+        let wait = resend_us.saturating_sub(self.available());
+        retries
+            .into_iter()
+            .all(|sent| sent.is_some_and(|at| now.since(at) >= wait))
+    }
+}
 
 #[cfg(test)]
 mod tests {

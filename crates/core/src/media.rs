@@ -626,6 +626,7 @@ pub struct MediaSender {
     sent_start: Option<Time>,
     frame_interval_us: u64,
     /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
+    inter_cost: overlap::InterCost,
     encode_us: u64,
     encode_hw: bool,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
@@ -712,6 +713,7 @@ impl MediaSender {
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
             sent_start: None,
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
+            inter_cost: overlap::InterCost::default(),
             encode_us: 0,
             encode_hw: false,
             scale_up: false,
@@ -1191,16 +1193,23 @@ impl MediaSender {
         let recent_us = self.rtt_us.saturating_add(IN_FLIGHT_RECENT_US);
         let recent = self.flight.recent_bytes(now, recent_us);
         // 最近的关键帧还没确认：之后的帧都依赖它，发了也解不了，先等它送到。
-        recent > by_rate.max(floor) || (self.key_pending() && !self.can_follow_repair())
+        recent > by_rate.max(floor) || (self.key_pending() && !self.can_follow_repair(now))
     }
 
     // 只缩短排在同源修复之后的第一次输入等待。仍受原在途字节、节奏器和帧率限制，
     // 不改变 key_pending、参考帧、重传与过期判定。新帧一发布就关闭这个机会。
-    fn can_follow_repair(&self) -> bool {
+    fn can_follow_repair(&self, now: Time) -> bool {
         self.recent.back().is_some_and(|k| {
             k.frame == self.last_key
                 && k.following == FollowingCapture::NewInput
                 && k.sent.iter().all(Option::is_some)
+                && self.inter_cost.ready(
+                    now,
+                    self.resend_after_us(),
+                    self.resent
+                        .range((k.frame, 0)..=(k.frame, u16::MAX))
+                        .map(|(_, at)| *at),
+                )
         })
     }
 
@@ -1558,7 +1567,7 @@ impl MediaSender {
         );
         // 上一独立帧尚未确认。提前编第一次输入只取一帧的份额，
         // 继续按实际开编间隔统计，不能再次使用等待期间累积的预算。
-        if (self.key_pending() && self.can_follow_repair()) || self.awaiting_borrowed_input() {
+        if (self.key_pending() && self.can_follow_repair(now)) || self.awaiting_borrowed_input() {
             plan.borrow_one_frame();
         }
         plan
@@ -1618,6 +1627,9 @@ impl MediaSender {
         self.probe_gap = IDLE_PROBE_FIRST_US.saturating_mul(2);
         if self.probing.take().is_some() {
             self.idle_verdict(ProbeVerdict::Aborted, "又开始发帧了，结果不用");
+        }
+        if self.codec == Codec::H264 && hint.is_some() {
+            self.inter_cost.observe(encoded.key, encode_us);
         }
         self.governor.on_frame(
             now,
@@ -1717,7 +1729,7 @@ impl MediaSender {
             frame: frame_id,
             following: if idle_repair {
                 FollowingCapture::IdleRepair
-            } else if !encoded.key && job.burst_limit.is_some() && self.can_follow_repair() {
+            } else if !encoded.key && job.burst_limit.is_some() && self.can_follow_repair(now) {
                 FollowingCapture::Borrowed
             } else {
                 FollowingCapture::WaitForAck
