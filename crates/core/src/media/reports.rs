@@ -9,6 +9,7 @@ pub enum Reason {
     Settled,
     Received,
     Missing,
+    Reminder,
     Idle,
 }
 
@@ -29,6 +30,8 @@ pub struct Schedule {
     received: bool,
     floor: u32,
     last: Time,
+    reconfirm_us: Option<u64>,
+    reminder: Option<Time>,
 }
 
 impl Schedule {
@@ -38,7 +41,16 @@ impl Schedule {
             received: false,
             floor: 0,
             last: now,
+            reconfirm_us: None,
+            reminder: None,
         }
+    }
+
+    /// H.264 静默确认对照。只有最新帧肯定回执可能单独补报一次。
+    /// 等待一轮本地重组时限，正常反馈更早覆盖该帧时自动合并。
+    pub fn reconfirm_after(&mut self, deadline_us: u64) {
+        self.reconfirm_us = (deadline_us > 0 && deadline_us < IDLE_US).then_some(deadline_us);
+        self.reminder = None;
     }
 
     /// 任一视频数据报到达，包括探测与补片。多包合并在一次检查里。
@@ -54,10 +66,13 @@ impl Schedule {
             self.received = false;
             self.floor = floor;
             self.last = now;
-            Report {
-                reason,
-                body: rx.feedback_datagram(now),
-            }
+            let body = rx.feedback_datagram(now);
+            self.reminder = self
+                .reconfirm_us
+                .filter(|_| reason == Reason::Settled)
+                .filter(|_| rx.last_feedback().is_some_and(|fb| fb.confirms(floor)))
+                .map(|wait| now.plus(wait));
+            Report { reason, body }
         });
         Check { expired, report }
     }
@@ -69,8 +84,12 @@ impl Schedule {
             Some(Reason::Received)
         } else if rx.wants_nack(now) {
             Some(Reason::Missing)
+        } else if now.since(self.last) >= IDLE_US {
+            Some(Reason::Idle)
         } else {
-            (now.since(self.last) >= IDLE_US).then_some(Reason::Idle)
+            self.reminder
+                .filter(|&due| due <= now)
+                .map(|_| Reason::Reminder)
         }
     }
 }
