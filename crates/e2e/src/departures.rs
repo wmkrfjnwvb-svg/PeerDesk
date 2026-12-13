@@ -104,6 +104,26 @@ mod tests {
     use peerdesk_core::pacer::Pacer;
 
     #[test]
+    fn queued_work_and_the_actual_gate_are_both_visible() {
+        use peerdesk_core::media::{MediaSender, SenderConfig};
+        use peerdesk_core::video::Codec;
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_view(Some((640, 360)));
+        let now = Time(110);
+        let demand = tx.frame_demand(true);
+        let slot = tx.request_frame(now, demand.wanted(), true, true);
+        let mut log = Departures::default();
+        log.opportunity(now, false, demand, slot, 72);
+        let mut raw = Vec::new();
+        log.write_opportunities(&mut raw).unwrap();
+        let csv = String::from_utf8(raw).unwrap();
+        let data = csv.lines().nth(1).unwrap();
+        assert!(data.starts_with("110,false,true,false,false,true,false,encoding,true,true,true,false,"));
+        assert!(data.ends_with(",72"));
+        assert_eq!(tx.frame_demand(true), demand);
+    }
+
+    #[test]
     fn probe_and_media_rows_keep_the_real_wire_sequence_and_one_credit_settlement() {
         let mut log = Departures::default();
         let mut pacer = Pacer::new(Time(0));
