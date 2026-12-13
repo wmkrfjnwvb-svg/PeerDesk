@@ -199,6 +199,17 @@ impl Statics {
     }
 }
 
+/// 最近一次整屏取样后，静止增量是针对原图，还是运动过的图。
+#[cfg(feature = "h264-motion-cost")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Background {
+    #[default]
+    Anchor,
+    Changed {
+        quote: Option<std::num::NonZeroU64>,
+    },
+}
+
 /// 逐帧 QP 控制。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QpControl {
@@ -208,6 +219,8 @@ pub struct QpControl {
     last: Option<(u64, u8, Kind)>,
     /// 关键帧大小的估计（QP 34 时每百万像素多少字节），每出一个关键帧更新。
     key_density: u64,
+    #[cfg(feature = "h264-motion-cost")]
+    background: Background,
     /// 上一次画面在变时用的 QP。
     change_qp: Option<u8>,
     max_qp: u8,
@@ -268,6 +281,8 @@ impl QpControl {
             qp: None,
             last: None,
             key_density: KEY_BYTES_PER_MEGAPIXEL,
+            #[cfg(feature = "h264-motion-cost")]
+            background: Background::Anchor,
             change_qp: None,
             max_qp: max_qp.clamp(MIN_QP, MAX_QP),
             cap: None,
@@ -351,6 +366,34 @@ impl QpControl {
         q
     }
 
+    /// 按最终选中的档位重算原始成本。上一档的修正不进分母。
+    #[cfg(feature = "h264-motion-cost")]
+    fn background_after(&self, kind: Kind, coded: Coded<'_>, qp: u8, pixels: u64) -> Background {
+        match (kind, coded, self.background) {
+            (Kind::Change, Coded::Changed(..), _) => Background::Changed { quote: None },
+            (Kind::Refine, Coded::Unchanged, Background::Changed { .. })
+                if self.refine_step.is_some() =>
+            {
+                let quote = self.map.statics(None).and_then(|area| {
+                    std::num::NonZeroU64::new(area.more(qp, |q| self.key_bytes(pixels, q)))
+                });
+                Background::Changed { quote }
+            }
+            _ => Background::Anchor,
+        }
+    }
+
+    #[cfg(feature = "h264-motion-cost")]
+    fn price_step(&self, estimate: u64) -> u64 {
+        let (Background::Changed { quote: Some(raw) }, Some((actual, _, Kind::Refine))) =
+            (self.background, self.last)
+        else {
+            return estimate;
+        };
+        let corrected = (u128::from(estimate) * u128::from(actual)).div_ceil(u128::from(raw.get()));
+        estimate.max(u64::try_from(corrected).unwrap_or(u64::MAX))
+    }
+
     /// 往下补清晰，按预算 `budget` 字节一帧能补到多少。`step_cap` 为 `Some` 时（补清晰的帧）至少降 1——除非降一步的
     /// 补充量就超过它（链路一次装不下这么大的一帧，停在原处）；为 `None` 时（变化帧顺带重编静止的部分）只降到预算
     /// 装得下的地方，一步也装不下就不降。补充量：有 QP 表（`statics`）时只算比目标粗的静止部分，从其中最粗的
@@ -379,6 +422,12 @@ impl QpControl {
         while step.floor > MIN_QP {
             let q = step.floor;
             let more = more_at(q - 1);
+            #[cfg(feature = "h264-motion-cost")]
+            let more = if step_cap.is_some() && self.refine_step.is_some() {
+                self.price_step(more)
+            } else {
+                more
+            };
             step.last_bytes = Some(more);
             // 补清晰的第一步：链路装得下就降，预算不够也降（下一帧接着用预算）
             let free = step_cap.is_some_and(|cap| q == top && more <= cap);
@@ -548,6 +597,10 @@ impl QpControl {
 
     /// 编完一帧：`bytes` 字节、用的 QP `qp`、`pixels` 个像素，编了画面的哪些地方（`coded`，更新 QP 表）。
     pub fn on_frame(&mut self, kind: Kind, bytes: u64, qp: u8, pixels: u64, coded: Coded<'_>) {
+        #[cfg(feature = "h264-motion-cost")]
+        {
+            self.background = self.background_after(kind, coded, qp, pixels);
+        }
         self.map.commit(coded, qp);
         if kind == Kind::Key {
             // 换算回 QP 34 的“每百万像素多少字节”，下一个关键帧按它估计
