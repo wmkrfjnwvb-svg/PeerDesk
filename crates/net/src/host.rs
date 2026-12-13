@@ -270,6 +270,8 @@ const CC_TICK: Duration = Duration::from_millis(25);
 pub struct HostReport {
     /// 本单元接入后最后真实远端完成快照；不是解码/显示的独立证明。
     pub peer_stage: Option<peerdesk_core::stage_feedback::Observation>,
+    /// 媒体循环结束时最后发布帧的解码声明；不推断控制端是否已经呈现。
+    pub last_decode: peerdesk_core::stage_feedback::receipt::LastDecode,
     /// 对端指纹。
     pub peer: Fingerprint,
     /// 选中的加密套件。
@@ -1113,6 +1115,8 @@ impl Accepted {
             }
         };
 
+        // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
+        let last_decode = media.last_decode(link.now());
         // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
         let end = if link.peer_quit() {
             crate::node::END_PEER_QUIT.to_owned()
@@ -1153,6 +1157,7 @@ impl Accepted {
         link.close("bye");
         Ok(HostReport {
             peer_stage: peer_stage.get(),
+            last_decode,
             peer: *link.peer_fingerprint(),
             suite: Some(suite),
             frames_sent: media.stats().frames,
@@ -1407,6 +1412,7 @@ impl Accepted {
         link.close("bye");
         Ok(HostReport {
             peer_stage: None,
+            last_decode: peerdesk_core::stage_feedback::receipt::LastDecode::NoFrame,
             peer: *link.peer_fingerprint(),
             suite: Some(suite),
             frames_sent: 0,

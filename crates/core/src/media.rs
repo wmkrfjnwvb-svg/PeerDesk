@@ -747,6 +747,20 @@ impl MediaSender {
         self.stage_identities.as_ref()?.known_submitted(identity)
     }
 
+    /// 本次会话最后发布的画面是否收到过同帧的解码结果。只读，不消耗网络事件。
+    #[must_use]
+    pub fn last_decode(&self, now: Time) -> crate::stage_feedback::receipt::LastDecode {
+        let Some(ring) = &self.stage_identities else {
+            return crate::stage_feedback::receipt::LastDecode::NotNegotiated;
+        };
+        let published = self
+            .recent
+            .back()
+            .filter(|kept| kept.frame == self.last_frame)
+            .map(|kept| kept.published);
+        ring.last_decode(self.last_frame, published, now)
+    }
+
     /// 用到达报告。
     #[must_use]
     pub const fn reports(&self) -> bool {
@@ -1728,7 +1742,12 @@ impl MediaSender {
             StageDisposition::Ignored
         } else {
             match latest.observe(now, envelope.record, envelope.report_age) {
-                Ok(true) => StageDisposition::Accepted,
+                Ok(true) => {
+                    if let Some(ring) = &mut self.stage_identities {
+                        ring.accepted(envelope.record, now);
+                    }
+                    StageDisposition::Accepted
+                }
                 Ok(false) => StageDisposition::Ignored,
                 Err(_) => StageDisposition::Rejected,
             }
