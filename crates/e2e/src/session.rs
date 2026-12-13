@@ -1885,6 +1885,10 @@ mod tests {
         assert!(frame.starts_with(&format!("1,0,{},true,", first_completion_us(&s))));
         // 开编时还没有反馈；不能把无证据伪装成零字节，也不能拿编码期间的反馈补记。
         let columns: BTreeMap<_, _> = header.split(',').zip(frame.split(',')).collect();
+        assert_eq!(columns.get("progress_fragments"), Some(&"NA"));
+        assert_eq!(columns.get("last_progress_us"), Some(&"NA"));
+        assert_eq!(columns.get("last_request_us"), Some(&"NA"));
+        assert_eq!(columns.get("active_us"), columns.get("encoded_us"));
         assert_eq!(columns.get("original_state"), Some(&"empty"));
         assert_eq!(columns.get("original_bps"), Some(&"NA"));
         assert_eq!(columns.get("rate_evidence"), Some(&"unconfirmed"));
