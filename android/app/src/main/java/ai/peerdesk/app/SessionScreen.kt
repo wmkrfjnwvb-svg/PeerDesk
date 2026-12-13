@@ -9,6 +9,7 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewConfiguration
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.ButtonDefaults
@@ -44,6 +46,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
@@ -58,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -79,6 +83,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
@@ -100,16 +106,25 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
     val density = LocalDensity.current
     val slopPx = remember(ctx) { ViewConfiguration.get(ctx).scaledTouchSlop.toFloat() }
     val notchPx = with(density) { 40.dp.toPx() }
-    var pressed by remember { mutableStateOf(false) }
-    var keyCatcher by remember { mutableStateOf<KeyCatcherView?>(null) }
+    val grant = ui.input
+    var pressed by remember(grant) { mutableStateOf(false) }
+    var keyCatcher by remember(grant) { mutableStateOf<KeyCatcherView?>(null) }
     val imeBottom = WindowInsets.ime.getBottom(density)
-    val imeVisible = imeBottom > 0
+    val imeVisible = grant != null && imeBottom > 0
     val hostView = LocalView.current
     // 快捷键栏在键盘上方，可见区域的下沿是它的顶
-    var barH by remember { mutableIntStateOf(0) }
+    var barH by remember(grant) { mutableIntStateOf(0) }
     LaunchedEffect(density) { vm.density = density.density }
-    LaunchedEffect(imeBottom, barH, ui.containerH) {
-        vm.onImeChanged(if (imeBottom > 0 && ui.containerH > 0f) ui.containerH - imeBottom - barH else null)
+    LaunchedEffect(grant, imeBottom, barH, ui.containerH) {
+        if (grant != null) vm.onImeChanged(grant, if (imeVisible && ui.containerH > 0f) ui.containerH - imeBottom - barH else null)
+    }
+    DisposableEffect(grant) {
+        onDispose {
+            if (grant != null) {
+                keyCatcher?.clearFocus()
+                (ctx as? Activity)?.window?.let { WindowCompat.getInsetsController(it, hostView).hide(WindowInsetsCompat.Type.ime()) }
+            }
+        }
     }
     // 大鼠标的尺寸：宽 96 dp、本体高 150 dp，上面一条 30 dp 放箭头和关闭按钮，小图标 48 dp
     LaunchedEffect(density) {
@@ -158,10 +173,10 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
     }
 
     // 有手指按着时每 50 ms 调一次 tick，手势识别靠它判断长按
-    LaunchedEffect(pressed) {
-        while (pressed) {
+    LaunchedEffect(grant, pressed) {
+        while (grant != null && pressed) {
             delay(TICK_MS)
-            vm.tick()
+            vm.tick(grant)
         }
     }
 
@@ -191,32 +206,38 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
             )
             // 保留 Surface 接收首帧，认证通过前不创建输入层。
             if (!ui.connected) return@desktop
-            // 触摸层盖在整个会话页上
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { c ->
-                    TouchLayerView(
-                        c,
-                        tapSlopPx = slopPx,
-                        onTouches = { ops, mv, t -> vm.forwardTouch(ops, mv, t) },
-                        onRaw = vm::recordMotion,
-                        onPressed = { pressed = it },
-                        onMouse = vm::onMouseEvent,
-                    )
-                },
-                update = {
-                    it.onTouches = { ops, mv, t -> vm.forwardTouch(ops, mv, t) }
-                    it.onRaw = vm::recordMotion
-                    it.onPressed = { p -> pressed = p }
-                    it.onMouse = vm::onMouseEvent
-                    // 大鼠标（或小鼠标）上的手指不转发给 touch，其余手指都转发
-                    it.router.hitTest = when {
-                        ui.mouseExpanded && vmouse != null -> { x, y -> vmouse.hit(x, y) }
-                        !ui.mouseExpanded && miniBox != null -> { x, y -> if (miniBox.contains(x, y)) Zone.Mini else null }
-                        else -> null
+            if (grant == null) {
+                Box(Modifier.fillMaxSize().pointerInput(Unit) {
+                    detectTransformGestures { center, pan, zoom, _ ->
+                        vm.browse(zoom, center.x, center.y, pan.x, pan.y)
                     }
-                },
-            )
+                })
+                return@desktop
+            }
+            // 新权限创建独立分发器，不能继承之前的手指、虚拟按钮和长按。
+            key(grant) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { c ->
+                        TouchLayerView(
+                            c,
+                            tapSlopPx = slopPx,
+                            onTouches = { ops, mv, t -> vm.forwardTouch(grant, ops, mv, t) },
+                            onRaw = vm::recordMotion,
+                            onPressed = { pressed = it },
+                            onMouse = { e -> vm.onMouseEvent(grant, e) },
+                        )
+                    },
+                    update = {
+                        // 大鼠标（或小鼠标）上的手指不转发给 touch，其余手指都转发
+                        it.router.hitTest = when {
+                            ui.mouseExpanded && vmouse != null -> { x, y -> vmouse.hit(x, y) }
+                            !ui.mouseExpanded && miniBox != null -> { x, y -> if (miniBox.contains(x, y)) Zone.Mini else null }
+                            else -> null
+                        }
+                    },
+                )
+            }
             if (ui.mouseExpanded && vmouse != null) VirtualMouse(vmouse, ui.buttonsDown)
             else if (!ui.mouseExpanded && miniBox != null) MiniMouse(miniBox)
             // 点击水波盖在最上面，不接收触摸
@@ -242,23 +263,22 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
             }
         })
 
-        // 隐藏的输入接收器（1 dp，不可见）
-        AndroidView(
-            modifier = Modifier.size(1.dp).align(Alignment.BottomStart),
-            factory = { c ->
-                KeyCatcherView(c, onText = vm::typeText, onKey = vm::softKey).also { keyCatcher = it }
-            },
-            update = {
-                it.onText = vm::typeText
-                it.onKey = vm::softKey
-            },
-        )
-
-        if (imeVisible) {
-            ShortcutBar(
-                ui, vm,
-                Modifier.align(Alignment.BottomCenter).imePadding().onSizeChanged { barH = it.height },
+        if (grant == null) return@Box
+        key(grant) {
+            // 不复用之前的 InputConnection，延迟提交的旧组合文字也带旧权限。
+            AndroidView(
+                modifier = Modifier.size(1.dp).align(Alignment.BottomStart),
+                factory = { c ->
+                    KeyCatcherView(c, onText = { vm.typeText(grant, it) }, onKey = { vm.pressKey(grant, it) })
+                        .also { keyCatcher = it }
+                },
             )
+            if (imeVisible) {
+                ShortcutBar(
+                    ui, vm,
+                    Modifier.align(Alignment.BottomCenter).imePadding().onSizeChanged { barH = it.height },
+                )
+            }
         }
     }
 }
@@ -300,12 +320,18 @@ private fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
 private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onBottom: (Float) -> Unit, onKeyboard: () -> Unit) {
     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
         if (!ui.toolbarVisible) {
-            IconButton(
-                onClick = vm::toggleToolbar,
-                modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
-                    .background(ToolbarBackground, CircleShape),
+            Row(
+                Modifier.align(Alignment.TopEnd).padding(6.dp).background(ToolbarBackground, CircleShape),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.toolbar_show), tint = Color.White)
+                if (ui.verified && ui.input == null) {
+                    val label = if (ui.hostViewOnly == true) R.string.view_only_host else R.string.view_only
+                    Text(stringResource(label), Modifier.padding(start = 12.dp), color = Color.White,
+                        style = MaterialTheme.typography.labelMedium)
+                }
+                IconButton(onClick = vm::toggleToolbar) {
+                    Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.toolbar_show), tint = Color.White)
+                }
             }
             return@Box
         }
@@ -337,7 +363,8 @@ private fun SessionControls(ui: UiState, vm: PeerDeskViewModel, imeVisible: Bool
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }) {
+        if (ui.verified) WatchControl(ui, vm::changeViewOnly)
+        if (ui.input != null) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }) {
             Box(
                 Modifier.background(if (imeVisible) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
                     .padding(7.dp),
@@ -354,6 +381,33 @@ private fun SessionControls(ui: UiState, vm: PeerDeskViewModel, imeVisible: Bool
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             colors = ButtonDefaults.textButtonColors(containerColor = Color(0xFF4B2736), contentColor = Color(0xFFFFC2C6)),
         ) { Text(stringResource(R.string.toolbar_disconnect)) }
+    }
+}
+
+/** 主机只允许观看时只读，权限尚未确认时不呈现可操作的开关。 */
+@Composable
+private fun WatchControl(ui: UiState, change: (Boolean) -> Boolean) {
+    val restricted = ui.hostViewOnly ?: return
+    if (restricted) {
+        Icon(Icons.Filled.Lock, stringResource(R.string.view_only_host),
+            modifier = Modifier.padding(12.dp), tint = Color(0xFFFFCE86))
+        return
+    }
+    val watching = ui.localViewOnly
+    val context = LocalContext.current
+    val label = if (watching) R.string.view_only_resume else R.string.view_only
+    IconToggleButton(
+        checked = watching,
+        onCheckedChange = { enabled ->
+            if (!change(enabled)) Toast.makeText(context, R.string.view_only_failed, Toast.LENGTH_SHORT).show()
+        },
+    ) {
+        Box(
+            Modifier.background(if (watching) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
+                .padding(7.dp),
+        ) {
+            Icon(painterResource(R.drawable.ic_eye), stringResource(label), tint = Color.White)
+        }
     }
 }
 
@@ -388,6 +442,18 @@ private fun StatusLine(ui: UiState) {
         Box(Modifier.size(6.dp).background(status, CircleShape))
         Text(line, color = Color(0xFFD4E1F3), style = MaterialTheme.typography.bodySmall)
     }
+    if (ui.verified && ui.input == null) {
+        val message = when (ui.hostViewOnly) {
+            true -> R.string.view_only_host
+            false -> R.string.view_only_active
+            null -> R.string.view_only_pending
+        }
+        Text(
+            stringResource(message),
+            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            color = Color(0xFFA8D0FF), style = MaterialTheme.typography.labelMedium,
+        )
+    }
     val problem = q?.let(::diagnoseNetwork)
     if (r == null && problem != null) {
         val why = when (problem) {
@@ -407,6 +473,7 @@ private fun StatusLine(ui: UiState) {
 
 @Composable
 private fun ShortcutBar(ui: UiState, vm: PeerDeskViewModel, modifier: Modifier) {
+    val grant = ui.input ?: return
     val cmd = metaLabelIsCmd(ui.peerOs)
     val metaLabel = stringResource(if (cmd) R.string.key_cmd else R.string.key_win)
     Row(
@@ -418,17 +485,17 @@ private fun ShortcutBar(ui: UiState, vm: PeerDeskViewModel, modifier: Modifier) 
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        KeyButton(stringResource(R.string.key_esc)) { vm.pressKey(KeyEvent.KEYCODE_ESCAPE) }
-        KeyButton(stringResource(R.string.key_tab)) { vm.pressKey(KeyEvent.KEYCODE_TAB) }
-        ModButton(stringResource(R.string.key_ctrl), ModKey.Ctrl in ui.locked) { vm.toggleModifier(ModKey.Ctrl) }
-        ModButton(stringResource(R.string.key_alt), ModKey.Alt in ui.locked) { vm.toggleModifier(ModKey.Alt) }
-        ModButton(metaLabel, ModKey.Meta in ui.locked) { vm.toggleModifier(ModKey.Meta) }
-        KeyButton("←") { vm.pressKey(KeyEvent.KEYCODE_DPAD_LEFT) }
-        KeyButton("↑") { vm.pressKey(KeyEvent.KEYCODE_DPAD_UP) }
-        KeyButton("↓") { vm.pressKey(KeyEvent.KEYCODE_DPAD_DOWN) }
-        KeyButton("→") { vm.pressKey(KeyEvent.KEYCODE_DPAD_RIGHT) }
-        KeyButton((if (cmd) "⌘" else "Ctrl") + "+C") { vm.shortcut(KeyEvent.KEYCODE_C) }
-        KeyButton((if (cmd) "⌘" else "Ctrl") + "+V") { vm.shortcut(KeyEvent.KEYCODE_V) }
+        KeyButton(stringResource(R.string.key_esc)) { vm.pressKey(grant, KeyEvent.KEYCODE_ESCAPE) }
+        KeyButton(stringResource(R.string.key_tab)) { vm.pressKey(grant, KeyEvent.KEYCODE_TAB) }
+        ModButton(stringResource(R.string.key_ctrl), ModKey.Ctrl in ui.locked) { vm.toggleModifier(grant, ModKey.Ctrl) }
+        ModButton(stringResource(R.string.key_alt), ModKey.Alt in ui.locked) { vm.toggleModifier(grant, ModKey.Alt) }
+        ModButton(metaLabel, ModKey.Meta in ui.locked) { vm.toggleModifier(grant, ModKey.Meta) }
+        KeyButton("←") { vm.pressKey(grant, KeyEvent.KEYCODE_DPAD_LEFT) }
+        KeyButton("↑") { vm.pressKey(grant, KeyEvent.KEYCODE_DPAD_UP) }
+        KeyButton("↓") { vm.pressKey(grant, KeyEvent.KEYCODE_DPAD_DOWN) }
+        KeyButton("→") { vm.pressKey(grant, KeyEvent.KEYCODE_DPAD_RIGHT) }
+        KeyButton((if (cmd) "⌘" else "Ctrl") + "+C") { vm.shortcut(grant, KeyEvent.KEYCODE_C) }
+        KeyButton((if (cmd) "⌘" else "Ctrl") + "+V") { vm.shortcut(grant, KeyEvent.KEYCODE_V) }
     }
 }
 

@@ -55,6 +55,14 @@ impl ScreenSink for Counter {
 
 /// 起一个只接一条连接的被控端，密码 `pw`。返回地址、指纹、收到的输入。
 fn host(rt: &tokio::runtime::Runtime, pw: &str) -> (SocketAddr, [u8; 32], Recorder) {
+    start_host(rt, pw, false)
+}
+
+fn start_host(
+    rt: &tokio::runtime::Runtime,
+    pw: &str,
+    restricted: bool,
+) -> (SocketAddr, [u8; 32], Recorder) {
     let id = Identity::generate().unwrap();
     let policy = Policy::recommended();
     let node = rt
@@ -79,13 +87,9 @@ fn host(rt: &tokio::runtime::Runtime, pw: &str) -> (SocketAddr, [u8; 32], Record
         while let Some(Ok(link)) = node.accept().await {
             let desktop =
                 DemoDesktop::new(640, 360, 1).with_script(vec![(Workload::Typing, 100_000)]);
-            let _ = host::serve(
-                link,
-                HostOptions::new(session.clone(), 30, recv.clone()),
-                Box::new(desktop),
-                Box::new(inputs.clone()),
-            )
-            .await;
+            let mut options = HostOptions::new(session.clone(), 30, recv.clone());
+            options.view_only = restricted;
+            let _ = host::serve(link, options, Box::new(desktop), Box::new(inputs.clone())).await;
         }
     });
     (addr, id.fingerprint(), recorder)
@@ -566,4 +570,118 @@ fn view_events_become_ui_events() {
             reason: Reason::NetworkLost,
         })
     );
+}
+
+#[test]
+fn mobile_view_only_keeps_video_and_cannot_overrule_host() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (addr, pin, inputs) = start_host(&rt, "pw", true);
+    let (sink, frames) = counting();
+    let session = Session::start(
+        temp_dir("host-locked"),
+        ViewTarget::Addr {
+            addr,
+            pin: Some(pin),
+        },
+        "pw",
+        sink,
+        None,
+    );
+    let mut seen = Vec::new();
+    wait(&session, &mut seen, |events| {
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Ended { .. })),
+            "{events:?}"
+        );
+        // 状态回报和首帧解码走不同路径，两者都必须实际到达。
+        frames.load(Ordering::Relaxed) > 0 && events.iter().any(|e| matches!(e, Event::Quality(_)))
+    });
+    let index = |select: fn(&Event) -> bool| seen.iter().position(select).unwrap();
+    let start = index(|e| matches!(e, Event::Connected { .. }));
+    let restriction = index(|e| matches!(e, Event::ViewOnly { restricted: true }));
+    let peer = index(|e| matches!(e, Event::Peer { .. }));
+    assert!(start < restriction && restriction < peer);
+    assert_eq!(
+        seen.get(restriction).unwrap().to_json(),
+        r#"{"type":"view_only","restricted":true}"#
+    );
+    assert!(frames.load(Ordering::Relaxed) > 0);
+    assert!(!session.set_view_only(false));
+    assert!(!session.send(InputEvent::Text("blocked".into())));
+    let local = peerdesk_mobile::apply(
+        &session,
+        vec![
+            Action::Input(InputEvent::MouseButton {
+                button: 0,
+                down: true,
+            }),
+            Action::Haptic,
+            Action::Tap {
+                x: 1.,
+                y: 1.,
+                button: 0,
+            },
+            Action::Pan { dx: 3., dy: 1. },
+            Action::Zoom {
+                factor: 2.,
+                cx: 4.,
+                cy: 2.,
+            },
+        ],
+    );
+    assert_eq!(
+        local.as_deref(),
+        Some(r#"[{"type":"pan","dx":3,"dy":1},{"type":"zoom","factor":2,"cx":4,"cy":2}]"#)
+    );
+    session.stop();
+    wait(&session, &mut seen, |s| {
+        s.iter().any(|e| matches!(e, Event::Ended { .. }))
+    });
+    assert!(inputs.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn mobile_local_view_only_releases_held_input_before_resume() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (addr, pin, inputs) = host(&rt, "pw");
+    let session = Session::start(
+        temp_dir("local-watch"),
+        ViewTarget::Addr {
+            addr,
+            pin: Some(pin),
+        },
+        "pw",
+        counting().0,
+        None,
+    );
+    let mut seen = Vec::new();
+    wait(&session, &mut seen, |s| {
+        s.iter().any(|e| matches!(e, Event::Peer { .. }))
+    });
+    assert!(seen.contains(&Event::ViewOnly { restricted: false }));
+    let held = InputEvent::MouseButton {
+        button: 0,
+        down: true,
+    };
+    let marker = InputEvent::Text("after".into());
+    assert!(session.send(held.clone()));
+    assert!(session.set_view_only(true));
+    assert!(session.set_view_only(true));
+    assert!(!session.send(InputEvent::Text("blocked".into())));
+    assert!(!session.send(InputEvent::Key {
+        code: 4,
+        down: true
+    }));
+    assert!(!session.send(InputEvent::MouseMove { x: 123, y: 456 }));
+    assert!(session.set_view_only(false));
+    assert!(session.send(marker.clone()));
+    wait(&session, &mut seen, |_| {
+        inputs.0.lock().unwrap().contains(&marker)
+    });
+    assert_eq!(
+        *inputs.0.lock().unwrap(),
+        vec![held, InputEvent::ReleaseAll, marker]
+    );
+    session.stop();
+    assert!(!session.set_view_only(true));
 }

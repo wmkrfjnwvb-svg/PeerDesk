@@ -1646,6 +1646,26 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_button_is_stable_for_narrow_and_wide_device_digits() {
+        for dark in [false, true] {
+            frame(dark, |ui| {
+                let palette = Palette::of(ui.ctx());
+                let mut first = None;
+                for code in ["111 111 111", "888 888 888", "123 456 789"] {
+                    ui.horizontal(|ui| {
+                        ui.set_width(396.);
+                        local_code(ui, &palette, code);
+                        let copy = quiet_icon(ui, &palette, icon::COPY, "Copy");
+                        assert!(copy.rect.right() <= ui.max_rect().right());
+                        let x = copy.rect.center().x;
+                        assert_eq!(x, *first.get_or_insert(x));
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
     fn revealing_or_rotating_the_password_keeps_the_eye_under_the_pointer() {
         for dark in [false, true] {
             frame(dark, |ui| {

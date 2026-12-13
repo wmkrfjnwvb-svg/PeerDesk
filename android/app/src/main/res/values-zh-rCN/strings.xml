@@ -110,4 +110,10 @@
     <string name="recent_select">选择这台设备</string>
     <string name="recent_more">%1$s 的更多选项</string>
     <string name="recent_remove">从最近连接中移除</string>
+    <string name="view_only">仅观看</string>
+    <string name="view_only_host">对方仅允许观看</string>
+    <string name="view_only_pending">正在等待对方确认控制权限</string>
+    <string name="view_only_failed">未能切换模式，请重试。</string>
+    <string name="view_only_resume">恢复控制</string>
+    <string name="view_only_active">仅观看 · 点按眼睛图标恢复控制</string>
 </resources>

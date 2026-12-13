@@ -5,13 +5,14 @@ struct RemoteScreen: View {
     let video: PDVideo
     @State private var collapsed = false
     @State private var confirm = false
+    @State private var failedSwitch = false
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 if !collapsed { toolbar }
                 DesktopCanvas(session: session, video: video)
-                if session.typing { shortcuts }
+                if session.controls.typing { shortcuts }
             }
             .accessibilityHidden(!session.connected)
             .allowsHitTesting(session.connected)
@@ -19,17 +20,27 @@ struct RemoteScreen: View {
                 connectionProgress
             } else if collapsed {
                 Button { collapsed = false } label: {
-                    Image(systemName: "chevron.down").frame(width: 44, height: 44)
-                        .background(.ultraThinMaterial, in: Circle())
+                    HStack(spacing: 0) {
+                        if session.controls.access != .control {
+                            AccessLabel(access: session.controls.access)
+                                .font(.caption.bold()).padding(.leading, 12)
+                        }
+                        Image(systemName: "chevron.down").frame(width: 44, height: 44)
+                            .accessibilityLabel("Show toolbar")
+                    }
+                    .background(.ultraThinMaterial, in: Capsule())
                 }
                 .padding(8)
-                .accessibilityLabel("Show toolbar")
+                .accessibilityElement(children: .combine)
             }
         }
         .preferredColorScheme(.dark)
         .background(Color.black.ignoresSafeArea())
         .foregroundStyle(.white)
         .statusBarHidden()
+        .alert("Couldn’t change session settings", isPresented: $failedSwitch) {
+            Button("OK") {}
+        }
         .confirmationDialog("Disconnect?", isPresented: $confirm) {
             Button("Disconnect", role: .destructive) { session.stop() }
             Button("Cancel", role: .cancel) {}
@@ -59,15 +70,28 @@ struct RemoteScreen: View {
     }
 
     private var toolbar: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let inputID = session.controls.inputID
+        return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Text(verbatim: session.name).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
-                Button { session.typing.toggle() } label: {
-                    Image(systemName: "keyboard").frame(width: 44, height: 44)
-                        .background(session.typing ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                if session.controls.access == .control || session.controls.access == .viewOnly {
+                    let paused = session.controls.access == .viewOnly
+                    Button {
+                        failedSwitch = !session.setViewOnly(!paused)
+                    } label: {
+                        Image(systemName: paused ? "eye.fill" : "eye").frame(width: 44, height: 44)
+                            .background(paused ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .accessibilityLabel(paused ? Text("Resume control") : Text("View only"))
                 }
-                .accessibilityLabel("Keyboard")
+                if session.controls.access == .control {
+                    Button { session.setTyping(!session.controls.typing, from: inputID) } label: {
+                        Image(systemName: "keyboard").frame(width: 44, height: 44)
+                            .background(session.controls.typing ? Color.blue : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                    .accessibilityLabel("Keyboard")
+                }
                 Button { collapsed = true } label: {
                     Image(systemName: "chevron.up").frame(width: 44, height: 44)
                 }
@@ -75,10 +99,7 @@ struct RemoteScreen: View {
                 Button("Disconnect") { confirm = true }
                     .foregroundStyle(.pink).buttonStyle(.bordered).tint(.red)
             }
-            HStack {
-                Circle().fill(Color.mint).frame(width: 7, height: 7)
-                Text(verbatim: session.metrics).font(.caption.monospacedDigit())
-            }
+            connectionStatus
             if !session.notice.isEmpty {
                 Text(verbatim: session.notice).font(.footnote).foregroundStyle(.yellow)
             }
@@ -87,24 +108,44 @@ struct RemoteScreen: View {
         .background(Color(red: 0.07, green: 0.12, blue: 0.19))
     }
 
+    private var connectionStatus: some View {
+        let route = HStack {
+            Circle().fill(Color.mint).frame(width: 7, height: 7)
+            Text(verbatim: session.metrics).font(.caption.monospacedDigit())
+        }
+        let status = AccessLabel(access: session.controls.access).font(.caption.bold())
+        return ViewThatFits(in: .horizontal) {
+            HStack {
+                route.fixedSize()
+                Spacer(minLength: 4)
+                status.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                status
+                route
+            }
+        }
+    }
+
     private var shortcuts: some View {
-        HStack(spacing: 6) {
+        let inputID = session.controls.inputID
+        return HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(RemoteShortcut.allCases, id: \.self) { action in
-                        Button { session.shortcut(action) } label: {
+                        Button { session.shortcut(action, from: inputID) } label: {
                             keyLabel(action.label(mac: session.mac))
                         }
                         .accessibilityLabel(action == .copy ? Text("Copy on remote computer") : Text("Paste on remote computer"))
                     }
                     ForEach(Array(["Esc", "Tab", "←", "↑", "↓", "→", "⌫"].enumerated()), id: \.offset) { index, title in
-                        Button { session.press([0x29, 0x2B, 0x50, 0x52, 0x51, 0x4F, 0x2A][index]) } label: {
+                        Button { session.press([0x29, 0x2B, 0x50, 0x52, 0x51, 0x4F, 0x2A][index], from: inputID) } label: {
                             keyLabel(title)
                         }
                     }
                 }
             }
-            Button { session.typing = false } label: {
+            Button { session.setTyping(false, from: inputID) } label: {
                 Image(systemName: "keyboard.chevron.compact.down").frame(width: 44, height: 44)
             }
             .accessibilityLabel("Hide keyboard")
@@ -117,5 +158,22 @@ struct RemoteScreen: View {
         Text(verbatim: title).font(.subheadline.weight(.medium))
             .padding(.horizontal, 10).frame(minWidth: 44, minHeight: 44)
             .background(.white.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+private struct AccessLabel: View {
+    let access: RemoteAccess
+
+    var body: some View {
+        switch access {
+        case .control:
+            EmptyView()
+        case .viewOnly:
+            Label("View only", systemImage: "eye.fill").foregroundStyle(.cyan)
+        case .restricted:
+            Label("View only · host", systemImage: "lock.fill").foregroundStyle(.orange)
+        case .pending:
+            Label("Checking access…", systemImage: "hourglass").foregroundStyle(.secondary)
+        }
     }
 }

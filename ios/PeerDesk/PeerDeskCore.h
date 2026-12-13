@@ -24,6 +24,7 @@ typedef void (*PDRelease)(uintptr_t);
 PDHandle *pd_start(const char *directory, const char *server, const char *code, const char *password,
                    uintptr_t renderer, PDPresent present, PDRelease release);
 char *pd_poll(const PDHandle *);
+bool pd_view_only(PDHandle *, bool enabled);
 void pd_view(PDHandle *, float left, float top, float width, float height, uint16_t pixels_w, uint16_t pixels_h);
 char *pd_touch(PDHandle *, int32_t phase, const PDFinger *, size_t count, uint64_t time_ms);
 bool pd_text(const PDHandle *, const char *text);

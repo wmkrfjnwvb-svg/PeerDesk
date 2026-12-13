@@ -10,11 +10,13 @@
 
 #[cfg(target_os = "android")]
 mod android;
-#[cfg(any(test, target_os = "ios"))]
-mod ios;
 pub mod decoder_setup;
 pub mod gesture;
+#[cfg(any(test, target_os = "ios"))]
+mod ios;
 pub mod keymap;
+mod permission;
+use permission::Permission;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -65,6 +67,8 @@ pub enum Event {
         /// 电脑名（老版本为空）。
         name: String,
     },
+    /// 本轮握手确认的被控端权限，独立于本地暂停。
+    ViewOnly { restricted: bool },
     /// 每秒一次的链路质量。
     Quality(LinkQuality),
     /// 网络断了，正在重连（第几次，原因）。
@@ -95,6 +99,17 @@ pub enum Event {
 }
 
 impl Event {
+    #[cfg(any(test, target_os = "android", target_os = "ios"))]
+    fn resets_gestures(&self) -> bool {
+        matches!(
+            self,
+            Self::Connected { .. }
+                | Self::Reconnecting { .. }
+                | Self::ViewOnly { .. }
+                | Self::Ended { .. }
+        )
+    }
+
     /// 写成一行 JSON 给界面（Kotlin、Swift 解析）。字段名固定，界面按 `type` 分。
     #[must_use]
     pub fn to_json(&self) -> String {
@@ -108,6 +123,9 @@ impl Event {
                 "{{\"type\":\"peer\",\"os\":{},\"name\":{}}}",
                 json_string(os),
                 json_string(name)
+            ),
+            Self::ViewOnly { restricted } => format!(
+                r#"{{"type":"view_only","restricted":{restricted}}}"#
             ),
             Self::Quality(q) => format!(
                 "{{\"type\":\"quality\",\"rtt_ms\":{},\"loss_permille\":{},\"queue_ms\":{},\"fps\":{},\
@@ -257,6 +275,7 @@ pub fn device_target(server: &str, code: &str) -> Result<ViewTarget, String> {
 
 /// 手机端给访问驱动的东西。
 struct MobileEnv {
+    permission: Permission,
     events: mpsc::Sender<Event>,
     sink: SinkFactory,
     decoder: Option<DecoderFactory>,
@@ -278,13 +297,23 @@ fn caps() -> Caps {
 
 impl ViewEnv for MobileEnv {
     fn event(&self, event: viewer::ViewEvent) {
+        match &event {
+            viewer::ViewEvent::Connected { .. } | viewer::ViewEvent::Reconnecting { .. } => {
+                self.permission.lock().disconnect()
+            }
+            viewer::ViewEvent::Peer(..) => self.permission.lock().established(),
+            viewer::ViewEvent::Quality(_)
+            | viewer::ViewEvent::Notice(_)
+            | viewer::ViewEvent::Clipboard(_)
+            | viewer::ViewEvent::SwitchFailed { .. } => {}
+        }
         if let Some(event) = Event::from_view(event) {
             let _ = self.events.send(event);
         }
     }
 
     fn sink(&self) -> Box<dyn ScreenSink> {
-        (self.sink)()
+        self.permission.sink((self.sink)(), self.events.clone())
     }
 
     fn session(&self, identity: &Identity, policy: &Policy, auth: Auth) -> SessionConfig {
@@ -335,6 +364,7 @@ impl ViewEnv for MobileEnv {
 /// 一次访问的句柄。丢弃时断开。
 #[derive(Debug)]
 pub struct Session {
+    permission: Permission,
     /// 放在锁里：界面可能从不同的线程调句柄（取事件在后台线程、触控在界面线程）。
     events: Mutex<mpsc::Receiver<Event>>,
     input: tokio::sync::mpsc::Sender<InputEvent>,
@@ -398,7 +428,9 @@ impl Session {
         } else {
             Auth::Password(password.to_owned())
         };
+        let permission = Permission::default();
         let env = MobileEnv {
+            permission: permission.clone(),
             events: tx.clone(),
             sink,
             decoder,
@@ -429,6 +461,7 @@ impl Session {
             return Self::failed(format!("启动会话失败：{e}"));
         }
         Self {
+            permission,
             events: Mutex::new(events),
             input,
             stop,
@@ -440,12 +473,14 @@ impl Session {
     /// 界面照常取事件、显示原因，不用另写一条出错的路径。
     #[must_use]
     pub fn failed(text: String) -> Self {
+        let permission = Permission::default();
         let (tx, events) = mpsc::channel();
         let _ = tx.send(Event::failed(text));
         let (input, _) = tokio::sync::mpsc::channel(1);
         let (stop, _) = watch::channel(false);
         let (view, _) = watch::channel((0, 0));
         Self {
+            permission,
             events: Mutex::new(events),
             input,
             stop,
@@ -465,7 +500,13 @@ impl Session {
 
     /// 发一个输入事件。队列满或会话已结束时返回 `false`（事件丢弃）。
     pub fn send(&self, event: InputEvent) -> bool {
-        self.input.try_send(event).is_ok()
+        !*self.stop.borrow() && self.permission.lock().send(&self.input, event)
+    }
+
+    /// 本机暂停输入，不影响显示设置。必须成功排入释放事件才切换。
+    #[must_use]
+    pub fn set_view_only(&self, enabled: bool) -> bool {
+        !*self.stop.borrow() && self.permission.lock().set(&self.input, enabled)
     }
 
     /// 显示画面的区域变了（像素）：被控端按这个大小编码，手机屏幕小就不用传大画面。0×0 表示不限。
@@ -520,6 +561,8 @@ pub fn apply(session: &Session, actions: Vec<gesture::Action>) -> Option<String>
             gesture::Action::Pan { dx, dy } => {
                 view.push(format!("{{\"type\":\"pan\",\"dx\":{dx},\"dy\":{dy}}}"));
             }
+            gesture::Action::Haptic | gesture::Action::Tap { .. }
+                if session.permission.lock().watching() => {}
             gesture::Action::Haptic => view.push("{\"type\":\"haptic\"}".to_owned()),
             gesture::Action::Tap { x, y, button } => view.push(format!(
                 "{{\"type\":\"tap\",\"x\":{x},\"y\":{y},\"button\":{button}}}"
@@ -593,5 +636,49 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
         if stop.changed().await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_end_keeps_the_peer_reason_and_local_stop_reports_cancelled() {
+        let text = peerdesk_net::reason::PEER_ENDED;
+        let summary = Summary {
+            end: text.into(),
+            ..Summary::default()
+        };
+        assert_eq!(
+            ended(Ok(summary.clone())),
+            Event::Ended {
+                ok: true,
+                text: text.into(),
+                reason: Reason::PeerClosed
+            }
+        );
+        assert_eq!(
+            ended(Ok(Summary {
+                cancelled: true,
+                ..summary
+            })),
+            Event::Ended {
+                ok: true,
+                text: "已断开".into(),
+                reason: Reason::Cancelled
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn losing_the_ui_handle_also_stops_a_waiting_session() {
+        let (stop, mut rx) = watch::channel(false);
+        drop(stop);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), stopped(&mut rx))
+                .await
+                .is_ok()
+        );
     }
 }
