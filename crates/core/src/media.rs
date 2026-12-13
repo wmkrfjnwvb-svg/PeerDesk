@@ -4941,6 +4941,69 @@ mod tests {
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
     }
 
+    // 00309 第 44 帧。首个原片和一张校验片都没到，等来的第一次补发也没到。
+    // 保持原有 H.264 码流以及首发线上预算，验证任意两处丢失。
+    #[test]
+    fn short_input_survives_two_erasures_inside_its_original_wire_budget() {
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_fec(Fec::Rs);
+        tx.on_feedback(
+            Time(1),
+            &Feedback {
+                loss_permille: 111,
+                ..Feedback::default()
+            },
+        );
+        let mut job = tx.start_frame(Time(2), 180_000);
+        job.burst_limit = Some(job.budget);
+        let payload = FrameHeader {
+            codec: Codec::H264,
+            key: false,
+            width: 1440,
+            height: 900,
+        }
+        .frame(&(0..1311u16).map(|n| n.to_le_bytes()[0]).collect::<Vec<_>>());
+        let encoded = EncodedFrame {
+            payload: payload.clone(),
+            key: false,
+            qp: Some(41),
+        };
+        let packets = tx
+            .finish_frame(Time(111_902), &job, Some(encoded), false)
+            .unwrap();
+        let wire: usize = packets.iter().map(|p| p.body.len() + HEADER_LEN).sum();
+        assert!(wire <= 1194 + 187 + 1200);
+        for lost in 0..packets.len() {
+            for other in lost + 1..packets.len() {
+                let mut rx = Reassembler::new(180_000, 16);
+                rx.set_fec(Fec::Rs);
+                let mut restored = None;
+                for (i, p) in packets.iter().enumerate().rev() {
+                    if i == lost || i == other {
+                        continue;
+                    }
+                    let mut reader = Reader::new(&p.body);
+                    let packet = VideoPacket {
+                        header: VideoHeader::decode(&mut reader).unwrap(),
+                        parity: p.flags & FLAG_PARITY != 0,
+                        data: reader.rest().to_vec(),
+                    };
+                    if let Some(frame) = rx.push(Time(1), packet).unwrap() {
+                        restored = Some(frame.data);
+                    }
+                }
+                assert_eq!(
+                    restored.as_ref().map(Vec::len),
+                    Some(payload.len()),
+                    "丢 {lost} 和 {other}"
+                );
+                assert_eq!(restored.as_ref(), Some(&payload));
+            }
+        }
+        assert_eq!(packets.len(), 5);
+        assert_eq!(wire, 2367);
+    }
+
     #[test]
     fn idle_repair_credit_requires_prior_positive_evidence_at_input() {
         check_idle_repair(None, false);
