@@ -31,3 +31,4 @@ workspace = true
 
 [features]
 h264-fit-split = ["peerdesk-core/h264-fit-split"]
+h264-fit-parity = ["h264-fit-split", "peerdesk-core/h264-fit-parity"]

@@ -18,6 +18,8 @@ mod overlap;
 mod protection;
 pub mod repair;
 pub mod reports;
+#[cfg(feature = "h264-fit-parity")]
+mod single_parity;
 pub use flight::Pending;
 use network::{Effects, FeedbackUpdate, Network};
 
