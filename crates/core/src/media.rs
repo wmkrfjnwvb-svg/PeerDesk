@@ -563,6 +563,21 @@ struct StartProbe {
     round_bps: u64,
 }
 
+impl StartProbe {
+    const fn waiting(from_bps: u64) -> Self {
+        Self {
+            started: None,
+            from_bps,
+            id: START_PROBE_ID_BASE,
+            target_bps: 0,
+            sent_at: Time(0),
+            prev_target_bps: 0,
+            best_bps: 0,
+            round_bps: 0,
+        }
+    }
+}
+
 /// 连续这么久（微秒）没有任何网络受限的原因、预算桶也判成受限，才算应用受限（进慢）；一出现网络受限的原因
 /// 马上不算（出快）。500 ms 是预算桶攒满的时间（[`crate::cc::alr`]，WebRTC 同值）。
 const APP_LIMITED_AFTER_US: u64 = 500_000;
@@ -924,16 +939,8 @@ impl MediaSender {
     /// 开头几秒每帧预算只有几 KB，大屏的字糊好几秒。先探测再出第一幅画面在窄带上更差（微软轨迹卡顿 76 → 130 次：
     /// 探测包在瓶颈排几百毫秒、挤爆队列），所以等画面帧证明链路够宽（[`START_PROBE_GATE_PERMILLE`]）才探。
     pub fn set_start_probe(&mut self, on: bool) {
-        self.start_probe = (on && self.rate.wants_idle_probe()).then_some(StartProbe {
-            started: None,
-            from_bps: self.rate.rate_bps(),
-            id: START_PROBE_ID_BASE,
-            target_bps: 0,
-            sent_at: Time(0),
-            prev_target_bps: 0,
-            best_bps: 0,
-            round_bps: 0,
-        });
+        self.start_probe =
+            (on && self.rate.wants_idle_probe()).then(|| StartProbe::waiting(self.rate.rate_bps()));
     }
 
     /// 起步探测还没结束（在等第一个关键帧送到，或者在探）。
@@ -1107,7 +1114,23 @@ impl MediaSender {
 
     /// 取走要发的探测组（交给节奏器）。
     pub fn take_probes(&mut self) -> Vec<ProbeCluster> {
-        self.pending_probe.take().into_iter().collect()
+        let Some(cluster) = self.pending_probe.take() else {
+            return Vec::new();
+        };
+        // 反馈给首组放行后，到控制节拍交接前可能又发布了关键帧。
+        // 节奏器会优先发探测包。此时重新等一帧证明链路，保留原起步门槛和等待期限。
+        if let Some(p) = self.start_probe.filter(|p| {
+            p.id == cluster.id
+                && p.prev_target_bps == 0
+                && self.codec == Codec::H264
+                && self.reports
+                && self.key_pending()
+        }) {
+            self.start_probe = Some(StartProbe::waiting(p.from_bps));
+            self.event("起步探测首组尚未交给节奏器，关键帧未确认，重新等待帧测量".to_owned());
+            return Vec::new();
+        }
+        vec![cluster]
     }
 
     /// 节奏器的发送速率：网络控制器给的（目标的 1.1 倍）；老的估计器按老规则（`legacy_pacing` 是
@@ -4204,6 +4227,7 @@ mod tests {
         let key = probe_once_payload(14_641, true, job.scale_permille);
         let out = sender.finish_frame(now, &job, Some(key), false).unwrap();
         assert!(sender.key_pending());
+        assert!(out.len() > 7);
         for (i, packet) in out.iter().enumerate() {
             // 前几片已经发出，原片尚未发完。此时把首组交给节奏器会插到关键帧中间。
             if i == 7 {
