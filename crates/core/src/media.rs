@@ -593,6 +593,7 @@ pub struct MediaSender {
     flight: flight::Flight,
     last_frame: u32,
     last_key: u32,
+    recovery: budget::Recovery,
     stats: SenderStats,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
@@ -689,6 +690,7 @@ impl MediaSender {
             flight: flight::Flight::default(),
             last_frame: 0,
             last_key: 0,
+            recovery: budget::Recovery::default(),
             stats: SenderStats::default(),
             recent: VecDeque::new(),
             stage_identities: None,
@@ -1242,6 +1244,7 @@ impl MediaSender {
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
         self.scale.on_change(now);
+        self.recovery.changed();
     }
 
     /// 原始画面尺寸为 `native` 时现在该按多大编码（采集端能在显卡上缩放时按它采，见 [`crate::scale::encode_size`]）。
@@ -1330,6 +1333,7 @@ impl MediaSender {
     }
 
     fn lost(&mut self, frame_id: u32) {
+        self.recovery.settle(frame_id, false);
         if let Some(ring) = &mut self.stage_identities {
             ring.cancel(frame_id);
         }
@@ -1469,6 +1473,7 @@ impl MediaSender {
         }
         self.scale_up = false;
         let plan = self.frame_budget_at(now);
+        self.recovery = budget::Recovery::default();
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
@@ -1514,12 +1519,16 @@ impl MediaSender {
     /// 此刻开编这帧会用的分配。只取本机实测，既不启动任务也不推进计时。
     #[must_use]
     pub fn frame_budget_at(&self, now: Time) -> budget::FrameBudget {
-        self.budget_inputs().allocate(
+        let mut plan = self.budget_inputs().allocate(
             self.frame_interval_us,
             self.sent_start.map(|at| now.since(at)),
             self.rate_seen.map(|at| now.since(at)),
             self.cfg.policy,
-        )
+        );
+        if self.recovery == budget::Recovery::Ready {
+            plan.borrow_one_frame();
+        }
+        plan
     }
 
     /// 迟迟等不到反馈的帧按丢失处理。会话循环每一轮都要调用（不能只在编下一帧时检查）：
@@ -1679,6 +1688,9 @@ impl MediaSender {
         self.last_frame = frame_id;
         if encoded.key {
             self.last_key = frame_id;
+            if !job.lost.is_empty() && hint.is_some_and(Hint::same_as_previous) {
+                self.recovery = budget::Recovery::Repair(frame_id);
+            }
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
         let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
@@ -2064,7 +2076,9 @@ impl MediaSender {
         }
         while let Some(id) = self.flight.take_through(feedback.floor) {
             let delivered = feedback.confirms(id);
-            if !delivered {
+            if delivered {
+                self.recovery.settle(id, true);
+            } else {
                 self.lost(id);
             }
             // 关键帧送到了：从发出到确认用了多久，是这条链路真实速度的直接测量（见 crate::scale）

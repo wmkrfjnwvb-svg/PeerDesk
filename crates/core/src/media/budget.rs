@@ -54,6 +54,33 @@ pub struct FrameBudget {
     pub big_frame_us: u64,
 }
 
+/// 只在静止修复发出后、确认前采集到新输入时，限制下一次输入的突发量。
+/// 不改变开编时机。旧帧确认不能代替该关键帧的确认。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum Recovery {
+    #[default]
+    None,
+    Repair(u32),
+    Changed(u32),
+    Ready,
+}
+
+impl Recovery {
+    pub(super) fn changed(&mut self) {
+        if let Self::Repair(id) = *self {
+            *self = Self::Changed(id);
+        }
+    }
+
+    pub(super) fn settle(&mut self, id: u32, delivered: bool) {
+        match *self {
+            Self::Changed(frame) if frame == id && delivered => *self = Self::Ready,
+            Self::Repair(frame) | Self::Changed(frame) if frame == id => *self = Self::None,
+            Self::None | Self::Ready | Self::Repair(_) | Self::Changed(_) => {}
+        }
+    }
+}
+
 impl Inputs {
     #[must_use]
     pub fn extra_fec_permille(&self) -> u16 {
