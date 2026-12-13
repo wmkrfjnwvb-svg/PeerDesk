@@ -56,6 +56,22 @@ impl SingleParity {
 mod tests {
     use super::*;
     const RTT: u64 = 50_000;
+
+    #[test]
+    fn a_delayed_watermark_cannot_renew_the_clean_interval() {
+        let mut p = SingleParity::default();
+        p.observe(Time(1), RTT, &clean());
+        p.ratio(Time(2), 150);
+        p.observe(
+            Time(45_000),
+            RTT,
+            &Feedback {
+                floor: 2,
+                ..clean()
+            },
+        );
+        assert_eq!(p.ratio(Time(51_000), 150), 150);
+    }
     fn clean() -> Feedback {
         Feedback {
             floor: 3,
