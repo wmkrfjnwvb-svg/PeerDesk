@@ -5053,6 +5053,10 @@ mod tests {
     }
 
     fn borrowed_input_in_flight() -> MediaSender {
+        published_loan(100)
+    }
+
+    fn published_loan(data_bytes: usize) -> MediaSender {
         let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
         tx.set_reports(true);
         tx.set_fec(Fec::Rs);
@@ -5063,7 +5067,7 @@ mod tests {
                 width: 1440,
                 height: 900,
             }
-            .frame(&[0; 100]),
+            .frame(&vec![0; data_bytes]),
             key,
             qp: Some(41),
         };
@@ -5090,6 +5094,34 @@ mod tests {
             loss_permille: 111,
             ..Feedback::default()
         }
+    }
+
+    #[test]
+    fn refinement_budget_charges_the_unsettled_frame_once_from_its_first_departure() {
+        let mut tx = published_loan(8_000);
+        let now = Time(70_000);
+        let preview = tx.frame_budget_at(now);
+        let used = 8_006;
+        assert!(preview.inputs.share(now.since(Time(4))).bytes < used);
+        assert_eq!(
+            preview.frame.bytes, preview.encoder.bytes,
+            "不能再用上次已消费的份额"
+        );
+        assert!(
+            preview.burst_limit.is_none(),
+            "只有细化需求，不能伪造新输入"
+        );
+        let later = Time(175_004);
+        let available = preview
+            .inputs
+            .share(later.since(Time(4)))
+            .bytes
+            .saturating_sub(used);
+        let next = tx.frame_budget_at(later);
+        let limit = next.inputs.share(next.interval_us).bytes;
+        assert!(available > next.encoder.bytes && available < limit);
+        assert_eq!(next.frame.bytes, available);
+        assert_eq!(tx.start_frame(later, 180_000).budget, available);
     }
 
     #[test]
