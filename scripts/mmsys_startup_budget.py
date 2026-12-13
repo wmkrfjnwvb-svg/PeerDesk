@@ -22,7 +22,7 @@ IDR_BYTES = {
     "verified": 227436,
     # Same main-profile IDR, row index and frame header. Only pacing and repair timing vary.
     **dict.fromkeys(("arrival-rows", "short-rows", "arrival-progress", "short-progress",
-                     "calibrated-rows", "calibrated-wide", "bounded-progress"), 43571),
+                     "calibrated-rows", "calibrated-wide", "bounded-progress", "fresh-progress"), 43571),
     "prefix24": 239412,
     "cabac25": 204580,
     **dict.fromkeys(("cabac24", "retry24", "guard24", "wire24", "paced24", "cold24", "stall24"), 214605),

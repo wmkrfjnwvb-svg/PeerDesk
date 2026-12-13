@@ -56,7 +56,7 @@ class Compare(unittest.TestCase):
 
     def test_rows_hold_the_same_payload_across_different_training_policies(self):
         budget = runpy.run_path(str(SCRIPT.with_name("mmsys_startup_budget.py")))
-        for arm in ("short-rows", "short-progress", "arrival-progress", "calibrated-wide", "calibrated-rows", "bounded-progress"):
+        for arm in ("short-rows", "short-progress", "arrival-progress", "calibrated-wide", "calibrated-rows", "bounded-progress", "fresh-progress"):
             # 38 original packets. Remove the transport and fragment headers from each.
             self.assertEqual(budget["IDR_BYTES"][arm], 44787 - 38 * (20 + 12))
             self.compare(0, arms=("arrival-rows", arm))

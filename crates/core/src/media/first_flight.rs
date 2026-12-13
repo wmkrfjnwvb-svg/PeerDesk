@@ -36,6 +36,8 @@ pub enum FlightPolicy {
     CalibratedWide,
     /// 保留原首批，只在当前组帧时限中有余量时根据新到达延长等待。
     BoundedProgress,
+    /// 按最后一份新原片的进展重算空闲时间，预留一次补洞往返。
+    FreshProgress,
 }
 
 impl FlightPolicy {
@@ -53,7 +55,10 @@ impl FlightPolicy {
     fn follows_progress(self) -> bool {
         matches!(
             self,
-            Self::ShortProgress | Self::ArrivalProgress | Self::BoundedProgress
+            Self::ShortProgress
+                | Self::ArrivalProgress
+                | Self::BoundedProgress
+                | Self::FreshProgress
         ) || self.calibrated()
     }
 
@@ -111,10 +116,32 @@ pub(super) struct FirstFlight {
     deadline: Time,
     newest_ack: Option<Time>,
     report_lag: u64,
-    // 两端时钟只和自身比较。前者用于去掉旧报告，后者用于计算本地等待。
-    // (最新接收端时戳，本地预计可见下一份报告的时间)
-    last_arrival: Option<(Time, Time)>,
+    last_arrival: Option<Progress>,
     samples: Vec<(Time, Time, u32)>,
+}
+
+/// 对端的到达时间只用于识别新进展。本机报告时刻和预计下一片的时刻同属发送时钟。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Progress {
+    received: Time,
+    reported: Time,
+    expected: Time,
+}
+
+impl Progress {
+    fn protection(self, policy: FlightPolicy, sent: Time, rtt: u64, room: u64) -> u64 {
+        // room 已经扣除正常往返和实测排队。新进展只能使用本次尚可用的时间，
+        // 还要保留一次补洞往返。旧进展不能在每次收到 NACK 时被重新计时。
+        match policy {
+            FlightPolicy::BoundedProgress => self.expected.since(sent).min(room),
+            FlightPolicy::FreshProgress if room <= rtt => 0,
+            FlightPolicy::FreshProgress => {
+                let latest = self.reported.plus(room.saturating_sub(rtt));
+                self.expected.min(latest).since(sent)
+            }
+            _ => self.expected.since(sent),
+        }
+    }
 }
 
 impl FirstFlight {
@@ -218,23 +245,17 @@ impl FirstFlight {
             0
         } else if self.policy.measures_train() {
             let delay = self.report_lag.clamp(rtt, rtt.saturating_mul(2));
-            let Some((_, expected)) = self.last_arrival else {
+            let Some(last) = self.last_arrival else {
                 return delay;
             };
-            // NACK 会同时列出在途尾片。只有原片继续交付才等下一片的串行化时间，
-            // 等待不能超过起步预算。调用方另计往返和队列时延。
-            // 先扣除发送方原有的往返与实测排队。只限制新增保护，不能缩短旧等待。
-            let mut progress = expected.since(sent);
-            if self.policy == FlightPolicy::BoundedProgress {
-                progress = progress.min(room);
-            }
+            let progress = last.protection(self.policy, sent, rtt, room);
             delay.max(progress.min(self.deadline.since(sent).saturating_sub(rtt)))
         } else {
             rtt
         }
     }
 
-    pub fn report(&mut self, now: Time, results: &[PacketResult]) {
+    fn observe_delivery(&mut self, now: Time, results: &[PacketResult]) {
         if self.policy.follows_progress() {
             let latest = results
                 .iter()
@@ -242,11 +263,15 @@ impl FirstFlight {
                 .filter_map(|r| r.recv_time)
                 .max();
             if let Some(at) = latest {
-                if self.last_arrival.is_none_or(|(prior, _)| at > prior) {
+                if self.last_arrival.is_none_or(|prior| at > prior.received) {
                     // 将等待时限固定在进展发生时。重复或过期的反馈不能修改旧时限。
                     let wire = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
                     let interval = wire.saturating_mul(8_000_000) / self.pace.max(1);
-                    self.last_arrival = Some((at, now.plus(interval)));
+                    self.last_arrival = Some(Progress {
+                        received: at,
+                        reported: now,
+                        expected: now.plus(interval),
+                    });
                 }
             }
         }
@@ -261,6 +286,10 @@ impl FirstFlight {
             }
         }
         self.newest_ack = self.newest_ack.max(ack);
+    }
+
+    pub fn report(&mut self, now: Time, results: &[PacketResult]) {
+        self.observe_delivery(now, results);
         if self.policy == FlightPolicy::Prefix && self.pace >= self.ceiling {
             return;
         }
@@ -869,10 +898,9 @@ mod tests {
     fn a_new_original_restarts_the_inactivity_clock_without_spending_the_repair_round() {
         // 累计发送已超过 250 ms，接收端仍持续取得新原片。不能把整个组帧期
         // 锚定在发送 t=0 的第一片，也不能侵占最后一次补洞所需的往返。
-        let mut flight =
-            FirstFlight::new(35_709, 700_000, 30_000_000, FlightPolicy::BoundedProgress)
-                .with_capture_time(Time::ZERO)
-                .initial_window(51_000, 1_000_000);
+        let mut flight = FirstFlight::new(35_709, 700_000, 30_000_000, FlightPolicy::FreshProgress)
+            .with_capture_time(Time::ZERO)
+            .initial_window(51_000, 1_000_000);
         let batch = simultaneous(52_000);
         flight.report(Time(282_000), &batch[..2]);
         let extra = |room| flight.resend_delay(Time::ZERO, 51_000, room);

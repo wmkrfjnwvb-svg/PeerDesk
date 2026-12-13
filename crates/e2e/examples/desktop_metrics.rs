@@ -80,9 +80,9 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             (24, true)
         }
         "cabac25" => (25, true),
-        "bounded-progress" | "calibrated-wide" | "calibrated-rows" | "short-progress"
-        | "arrival-progress" | "short-rows" | "arrival-rows" | "arrival-ramp" | "verified-ramp"
-        | "verified-layer" => (30, true),
+        "fresh-progress" | "bounded-progress" | "calibrated-wide" | "calibrated-rows"
+        | "short-progress" | "arrival-progress" | "short-rows" | "arrival-rows"
+        | "arrival-ramp" | "verified-ramp" | "verified-layer" => (30, true),
         "arrival28" => (28, true),
         "carry25" => (25, true),
         "carry27" => (27, true),
@@ -103,6 +103,7 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
             "calibrated-rows" => FlightPolicy::Calibrated,
             "calibrated-wide" => FlightPolicy::CalibratedWide,
             "bounded-progress" => FlightPolicy::BoundedProgress,
+            "fresh-progress" => FlightPolicy::FreshProgress,
             "arrival-progress" => FlightPolicy::ArrivalProgress,
             "retry24" => FlightPolicy::Reprobe,
             "guard24" => FlightPolicy::Deadline,
@@ -118,8 +119,10 @@ fn experiment(name: &str) -> Result<Startup, &'static str> {
         layer: match name {
             "verified-layer" => LayerMode::Checked,
             "arrival-ramp" | "verified-ramp" => LayerMode::CheckedRamp,
-            "bounded-progress" | "calibrated-wide" | "calibrated-rows" | "short-progress"
-            | "arrival-progress" | "short-rows" | "arrival-rows" => LayerMode::CheckedRows,
+            "fresh-progress" | "bounded-progress" | "calibrated-wide" | "calibrated-rows"
+            | "short-progress" | "arrival-progress" | "short-rows" | "arrival-rows" => {
+                LayerMode::CheckedRows
+            }
             "arrival28" => LayerMode::Continuous,
             _ if name.starts_with("carry") => LayerMode::Continuous,
             _ if name.starts_with("palette") => LayerMode::First,
