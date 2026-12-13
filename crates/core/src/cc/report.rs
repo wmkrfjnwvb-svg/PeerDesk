@@ -288,6 +288,10 @@ impl SendHistory {
         out
     }
 
+    pub(super) fn pending(&self) -> impl Iterator<Item = &SentPacket> {
+        self.packets.iter()
+    }
+
     /// 已发出、还没有报告的字节数（在途量）。
     #[must_use]
     pub fn in_flight(&self) -> u64 {
@@ -298,6 +302,51 @@ impl SendHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreported_wire_separates_old_path_age_and_kind_without_spending_receipts() {
+        use crate::cc::delivery::Window;
+        let mut history = SendHistory::new();
+        let mut window = Window::default();
+        window.change_path(Time(1));
+        let original = |seq| SentPacket {
+            frame: Some(1),
+            ..sent(seq, u64::from(seq))
+        };
+        for seq in 0..=3 {
+            history.on_sent(original(seq));
+        }
+        history.on_sent(sent(4, 4));
+        history.on_sent(SentPacket {
+            kind: PacketKind::Retransmit,
+            ..sent(5, 5)
+        });
+        history.on_sent(SentPacket {
+            kind: PacketKind::Probe(2),
+            ..sent(6, 6)
+        });
+        history.on_sent(original(8));
+        let read = |h: &SendHistory| window.unreported(h, Time(7), 5);
+        let first = read(&history);
+        assert_eq!(first.previous_path, 2400);
+        assert_eq!(first.older, 1200);
+        assert_eq!(first.original, 1200);
+        assert_eq!(first.other_media, 1200);
+        assert_eq!(first.retry, 1200);
+        assert_eq!(first.probe, 1200);
+        assert_eq!(read(&history), first);
+        assert_eq!(history.in_flight(), 9600);
+        let report = ArrivalReport {
+            base_seq: 3,
+            arrivals: vec![None, Some(Time(50_000))],
+        };
+        assert_eq!(history.resolve(&report).len(), 2);
+        assert!(history.resolve(&report).is_empty());
+        let after = read(&history);
+        assert_eq!((after.original, after.other_media), (0, 0));
+        assert_eq!(after.retry, first.retry);
+        assert_eq!(history.in_flight(), 7200);
+    }
 
     fn sent(seq: u32, us: u64) -> SentPacket {
         SentPacket {

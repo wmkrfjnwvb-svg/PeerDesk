@@ -1644,6 +1644,16 @@ impl MediaSender {
         }
     }
 
+    /// 使用准入的近期时长，按实际交网时间统计。未启用逐包反馈或观测时缺测。
+    #[must_use]
+    pub fn unreported_wire(&self, now: Time) -> Option<delivery::Unreported> {
+        if !self.reports {
+            return None;
+        }
+        self.network
+            .unreported(now, Admission::recent_us(self.rtt_us))
+    }
+
     /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
     pub fn delivery_path_changed(&mut self, now: Time) {
         self.network.path_changed(now);

@@ -162,6 +162,14 @@ impl Network {
         }
     }
 
+    pub fn unreported(&self, now: Time, interval_us: u64) -> Option<delivery::Unreported> {
+        Some(
+            self.delivery
+                .as_ref()?
+                .unreported(&self.history, now, interval_us),
+        )
+    }
+
     pub fn delivery(
         &self,
         now: Time,

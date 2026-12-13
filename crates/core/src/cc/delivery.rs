@@ -1,5 +1,5 @@
-//! 只观察已确认的原始视频分片。帧间可交付速率用于对照，不回写 frame-v1。
-use super::report::{PacketKind, PacketResult, DELTA_UNIT_US, MAX_REPORT_PACKETS};
+//! 独立观察原片送达与未回报数据报。只有已确认的原片能参与速率对照。
+use super::report::{PacketKind, PacketResult, SendHistory, DELTA_UNIT_US, MAX_REPORT_PACKETS};
 use crate::framecc::{MIN_ARRIVED_TO_RAISE, MIN_LENGTH, MIN_SPAN_US};
 use crate::Time;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +37,53 @@ pub struct Window {
     history: BTreeMap<(Time, u32), Arrival>,
 }
 
+/// 发送历史中还没有逐包回报的数据报字节。既可能在途，也可能只缺反馈。
+/// 旧路径与超出近期窗口的字节各自单列，近期各项均含数据报头。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Unreported {
+    pub interval_us: u64,
+    pub original: u64,
+    /// 没有关联原片帧号的媒体包，含校验片。
+    pub other_media: u64,
+    pub retry: u64,
+    pub probe: u64,
+    pub older: u64,
+    pub previous_path: u64,
+}
+
 impl Window {
+    fn previous_path(&self, at: Time) -> bool {
+        self.path_since.is_some_and(|t| at <= t)
+    }
+
+    pub(crate) fn unreported(
+        &self,
+        history: &SendHistory,
+        now: Time,
+        interval_us: u64,
+    ) -> Unreported {
+        let mut bytes = Unreported {
+            interval_us,
+            ..Unreported::default()
+        };
+        for sent in history.pending().filter(|p| p.send_time <= now) {
+            let bucket = if self.previous_path(sent.send_time) {
+                &mut bytes.previous_path
+            } else if now.since(sent.send_time) >= interval_us {
+                &mut bytes.older
+            } else {
+                match (sent.kind, sent.frame) {
+                    (PacketKind::Media, Some(_)) => &mut bytes.original,
+                    (PacketKind::Media, None) => &mut bytes.other_media,
+                    (PacketKind::Retransmit, _) => &mut bytes.retry,
+                    (PacketKind::Probe(_), _) => &mut bytes.probe,
+                }
+            };
+            *bucket = bucket.saturating_add(u64::from(sent.size));
+        }
+        bytes
+    }
+
     /// 与切路同刻的发送无法证明属于新路径，也不拿来估计。
     pub fn change_path(&mut self, now: Time) {
         if self.path_since.is_none_or(|t| t < now) {
@@ -54,7 +100,7 @@ impl Window {
             else {
                 continue;
             };
-            if sent.send_time > now || self.path_since.is_some_and(|t| sent.send_time <= t) {
+            if sent.send_time > now || self.previous_path(sent.send_time) {
                 continue;
             }
             self.history
