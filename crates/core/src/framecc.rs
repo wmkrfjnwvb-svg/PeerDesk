@@ -379,6 +379,9 @@ impl FrameCc {
             accepted_at: now,
             bps: bytes.saturating_mul(8),
             measured_send: sent_at.since(first) >= PACER_TICK_US,
+            originals_complete: span
+                .known_total
+                .is_some_and(|total| span.arrived == total.get()),
         });
     }
 

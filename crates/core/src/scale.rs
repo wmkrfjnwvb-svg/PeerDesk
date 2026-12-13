@@ -69,7 +69,7 @@ pub const KEY_MEASURE_MIN_US: u64 = 15_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyEvidence {
     Unconfirmed,
-    LossObserved,
+    LossObserved(Option<Time>),
     ConfirmedUntil(Time),
 }
 
@@ -187,11 +187,20 @@ impl ScalePolicy {
     }
 
     pub(crate) fn mark_key_loss(&mut self) {
-        self.evidence = KeyEvidence::LossObserved;
+        self.evidence = KeyEvidence::LossObserved(None);
+    }
+
+    /// 仅反证变化帧的速率上限。估算原尺寸关键帧耗时仍使用原先包含修复等待的回执。
+    pub(crate) fn confirm_successor(&mut self, bytes: u64, elapsed: u64, until: Time) {
+        if matches!(self.evidence, KeyEvidence::LossObserved(_))
+            && self.covers_key(bytes, elapsed, 1000)
+        {
+            self.evidence = KeyEvidence::LossObserved(Some(until));
+        }
     }
 
     pub(crate) fn confirm_link(&mut self, bps: u64, until: Time) {
-        if self.evidence == KeyEvidence::LossObserved {
+        if matches!(self.evidence, KeyEvidence::LossObserved(_)) {
             return;
         }
         let (Some((_, _, pixels)), Some(delivered)) = (self.last_key, self.delivered_bps) else {
@@ -292,10 +301,14 @@ impl ScalePolicy {
 
     /// 已观察到瓶颈时，重开动态升档还需证明大帧能按时送完，且服务速率够支撑变化帧。
     pub(crate) fn covers_full_key(&self, sent: u64, elapsed: u64) -> bool {
+        self.covers_key(sent, elapsed, UP_KEY_GROWTH_PERMILLE)
+    }
+
+    fn covers_key(&self, sent: u64, elapsed: u64, growth_permille: u64) -> bool {
         self.last_key.is_some_and(|(scale, bytes, pixels)| {
             scale == self.permille
                 && bytes > 0
-                && sent >= bytes.saturating_mul(UP_KEY_GROWTH_PERMILLE) / 1000
+                && sent >= bytes.saturating_mul(growth_permille) / 1000
                 && (1..=UP_WITHIN_US).contains(&elapsed)
                 && sent.saturating_mul(8_000_000) / elapsed >= Self::full_rate(pixels)
         })
@@ -324,7 +337,9 @@ impl ScalePolicy {
             return false;
         };
         let need = Self::full_rate(pixels);
-        let confirmed = matches!(self.evidence, KeyEvidence::ConfirmedUntil(t) if t >= now);
+        let confirmed = matches!(self.evidence,
+            KeyEvidence::ConfirmedUntil(t) | KeyEvidence::LossObserved(Some(t)) if t >= now
+        );
         let capacity = if self.link_limited && !confirmed {
             rate_bps.min(delivered)
         } else {

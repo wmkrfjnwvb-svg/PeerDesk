@@ -697,6 +697,8 @@ pub struct FrameRateSample {
     pub bps: u64,
     /// 实际发送跨度能独立量出速度。批量发包的计划速率不具备这个资格。
     pub measured_send: bool,
+    /// 已声明的原始分片全部收到，不靠校验或重传补齐。
+    pub originals_complete: bool,
 }
 
 /// 码率估计器：产品只有 [`EstimatorKind::FrameV1`]；以后的 AI 模型也实现它，在同一套端到端测试里和它比较。

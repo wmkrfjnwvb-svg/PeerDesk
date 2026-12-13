@@ -2074,6 +2074,9 @@ impl MediaSender {
         }
         self.last_obs = Some(obs);
         let delivered = self.latest_idle_delivery(now, feedback);
+        if let Some((bytes, elapsed)) = delivered {
+            self.confirm_intact_successor(now, bytes, elapsed);
+        }
         self.acknowledge(now, feedback);
         self.adapt_profile(feedback.loss_permille);
         // 画面停下了：半分辨率时在后台送原尺寸的关键帧（补清晰）
@@ -2113,6 +2116,26 @@ impl MediaSender {
     pub fn on_feedback(&mut self, now: Time, feedback: &Feedback) {
         self.touch(now);
         self.observe(now, feedback, Extension::default());
+    }
+
+    /// 只认整帧确认与完整原片同轮到达的独立测量。实测瓶颈仍须原尺寸服务量。
+    fn confirm_intact_successor(&mut self, now: Time, bytes: u64, elapsed: u64) {
+        let Some(sample) = self.rate.frame_rate_sample() else {
+            return;
+        };
+        if self.reports
+            && sample.frame == self.last_frame
+            && sample.accepted_at == now
+            && sample.originals_complete
+            && sample.measured_send
+            && self
+                .rate
+                .last_limited_frame()
+                .is_none_or(|id| id < self.last_key)
+        {
+            let until = sample.sent_at.plus(self.cfg.policy.rate_stale_after_us);
+            self.scale.confirm_successor(bytes, elapsed, until);
+        }
     }
 
     /// 只用本次新确认的最新变化帧或细化帧。累计 floor、旧 ACK、纠错字节均不能充当新证据。
