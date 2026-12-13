@@ -92,3 +92,40 @@ fn late_wide_frame_does_not_overwrite_a_newer_narrow_sample() {
         START_PERMILLE
     );
 }
+
+#[test]
+fn new_bottleneck_in_the_idle_ack_revokes_the_old_bound_before_upgrading() {
+    let mut sender = successor(1_200);
+    let at = Time(433_329);
+    let job = sender.start_frame(at, 51_000);
+    let packets = sender
+        .finish_frame(
+            at,
+            &job,
+            Some(closed_service_payload(5_148, false, 40)),
+            false,
+        )
+        .unwrap();
+    let mut report = ArrivalReport {
+        base_seq: 31,
+        arrivals: Vec::new(),
+    };
+    for (i, packet) in (0u32..).zip(packets.iter().filter(|p| p.flags & FLAG_PARITY == 0)) {
+        sender.on_packet_sent(at, 31 + i, packet);
+        report
+            .arrivals
+            .push(Some(Time(460_000 + u64::from(i) * 35_000)));
+    }
+    let ack = Feedback {
+        floor: 5,
+        delivered: 31,
+        ..Feedback::default()
+    };
+    let body = encode_feedback_v2(&ack, &[], Some(&report));
+    sender.on_feedback_datagram(Time(650_000), &body).unwrap();
+    let measured = sender.take_measures();
+    assert_eq!(measured[0].verdict, crate::record::MeasureVerdict::Capacity);
+    assert!(measured[0].sample_bps < 599_040);
+    assert!(sender.rate_bps() > 599_040);
+    assert_eq!(sender.scale.permille(), START_PERMILLE);
+}
