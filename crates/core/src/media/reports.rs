@@ -70,6 +70,7 @@ pub struct Check {
 pub struct Schedule {
     received: bool,
     confirm: bool,
+    repeated_floor: bool,
     floor: u32,
     last: Time,
 }
@@ -80,6 +81,7 @@ impl Schedule {
         Self {
             received: false,
             confirm: false,
+            repeated_floor: false,
             floor: 0,
             last: now,
         }
@@ -96,9 +98,14 @@ impl Schedule {
         let (floor, expired) = rx.settle(now);
         let report = self.reason(rx, now, floor).map(|reason| {
             // 正常的新报告可直接携带肯定结果。新一轮请求必须来自新结算。
+            // 请求保护的是本帧所依赖的直接前序。若该前序已有自然重复的回报，
+            // 不再追加一份。是否真正抵达仍由发送端独立结算。
+            let covered = self.repeated_floor && self.floor.checked_add(1) == Some(floor);
             self.confirm = rx.confirmation_requested.take() == Some(floor)
                 && reason == Reason::Settled
-                && rx.decoded == Some(floor);
+                && rx.decoded == Some(floor)
+                && !covered;
+            self.repeated_floor = self.floor == floor && rx.log.snapshot().1 & 1 == 1;
             self.received = false;
             self.floor = floor;
             self.last = now;
