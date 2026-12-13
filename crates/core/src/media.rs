@@ -305,6 +305,7 @@ enum FollowingCapture {
     WaitForAck,
     IdleRepair,
     NewInput,
+    Borrowed,
 }
 
 /// 留着重传的一帧数据分片。
@@ -1202,6 +1203,16 @@ impl MediaSender {
         })
     }
 
+    // 恢复帧的确认只结清恢复本身。第一次提前输入尚未结算时，
+    // 后续输入仍允许正常开编，但不能恢复跨帧借用。
+    fn awaiting_borrowed_input(&self) -> bool {
+        self.recent.iter().any(|kept| {
+            kept.following == FollowingCapture::Borrowed
+                && kept.frame > self.last_key
+                && self.flight.contains(kept.frame)
+        })
+    }
+
     /// 这一帧现在能不能编：`wanted` 是有东西要编（画面变了，或 [`Self::wants_frame`]），`pacer_busy` 是节奏器里
     /// 上一帧还没发完。到了该编的时间、却被在途上限或节奏器拦下时，记一次“网络受限”（见 [`SendLimit`]）：
     /// 发送端有东西要发、是网络不让发，这时不能算应用受限。会话循环每一拍调用一次。
@@ -1546,7 +1557,7 @@ impl MediaSender {
         );
         // 上一独立帧尚未确认。提前编第一次输入只取一帧的份额，
         // 继续按实际开编间隔统计，不能再次使用等待期间累积的预算。
-        if self.key_pending() && self.can_follow_repair() {
+        if (self.key_pending() && self.can_follow_repair()) || self.awaiting_borrowed_input() {
             plan.borrow_one_frame();
         }
         plan
@@ -1705,6 +1716,8 @@ impl MediaSender {
             frame: frame_id,
             following: if idle_repair {
                 FollowingCapture::IdleRepair
+            } else if !encoded.key && job.burst_limit.is_some() && self.can_follow_repair() {
+                FollowingCapture::Borrowed
             } else {
                 FollowingCapture::WaitForAck
             },
