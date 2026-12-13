@@ -260,6 +260,51 @@ pub(crate) struct Step {
     pub stop: &'static str,
 }
 
+/// 同一静态画面的第一次受限补帧。只量这一帧，不改像素成本模型。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MeasuredStep {
+    pub previous_model: u64,
+    pub payload: u64,
+    pub previous_budget: u64,
+}
+impl MeasuredStep {
+    pub fn next(self, choice: Choice, current: u64) -> Choice {
+        let Some(mut step) = choice.step else {
+            return choice;
+        };
+        let (Some(cap), Some(model)) = (step.limit, step.last_bytes) else {
+            return choice;
+        };
+        if step.floor != step.top
+            || step.top <= MIN_QP
+            || self.payload >= self.previous_budget
+            || current == 0
+        {
+            return choice;
+        }
+        // 不直接复用小 P 的帧长。保留像素模型中下一档相对上一档增加的部分。
+        let expected = self
+            .payload
+            .saturating_add(model.saturating_sub(self.previous_model));
+        let limit = current
+            .saturating_add(self.previous_budget - self.payload)
+            .min(cap);
+        if expected > limit {
+            return choice;
+        }
+        step.floor -= 1;
+        step.stop = "measured_step";
+        step.last_bytes = Some(expected);
+        step.limit = Some(limit);
+        Choice {
+            source: "measured_step",
+            candidate: step.floor,
+            qp: step.floor,
+            step: Some(step),
+        }
+    }
+}
+
 impl QpControl {
     /// 创建，QP 不超过 `max_qp`（夹在 [`MIN_QP`, `MAX_QP`]）。
     #[must_use]
@@ -603,6 +648,43 @@ impl QpControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_step_cannot_spend_the_first_picture_or_a_future_frame() {
+        let blocked = Choice {
+            source: "refine",
+            qp: 24,
+            candidate: 24,
+            step: Some(Step {
+                top: 24,
+                floor: 24,
+                limit: Some(17_500),
+                last_bytes: Some(26_110),
+                stop: "cap",
+            }),
+        };
+        let sample = MeasuredStep {
+            previous_model: 23_651,
+            payload: 1_156,
+            previous_budget: 2_411,
+        };
+        // 上一帧节余 1255。仅当新一帧预算也够支付本次的 3615 时试一档。
+        assert_eq!(sample.next(blocked, 2_360).qp, 23);
+        assert_eq!(sample.next(blocked, 2_359).qp, 24);
+        let mut weak = blocked;
+        if let Some(step) = weak.step.as_mut() {
+            step.limit = Some(3614);
+        }
+        assert_eq!(sample.next(weak, 2_800).qp, 24);
+        let debt = MeasuredStep {
+            previous_budget: 1_155,
+            ..sample
+        };
+        assert_eq!(debt.next(blocked, 5_000).qp, 24);
+        let mut changed = blocked;
+        changed.step = None;
+        assert_eq!(sample.next(changed, 5_000).qp, 24);
+    }
 
     const P720: u64 = 1280 * 720;
 

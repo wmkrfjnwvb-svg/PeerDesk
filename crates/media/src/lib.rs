@@ -1157,6 +1157,7 @@ pub struct H264Encoder {
     soft_token: u64,
     native_start: bool,
     first_receipt: Option<u64>,
+    measured_step: Option<(Time, qp::MeasuredStep)>,
     bps: u64,
     force_key: bool,
     refine_left: u8,
@@ -1318,6 +1319,7 @@ impl H264Encoder {
             soft_token: 0,
             native_start: false,
             first_receipt: None,
+            measured_step: None,
             bps: 0,
             force_key: false,
             refine_left: 0,
@@ -1864,6 +1866,7 @@ impl H264Encoder {
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
         let receipt = self.first_receipt.take();
+        let measured = self.measured_step.take();
         // 这一次没有转换（画面没变、只取硬件攒着的帧）时报 0，不沿用上一次的
         // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
         self.convert_us = 0;
@@ -2102,13 +2105,26 @@ impl H264Encoder {
                 moved,
             ),
         };
+        let mut grant = None;
         let choice = if self.native_start
             && kind == qp::Kind::Refine
             && !changed
             && !fresh
             && matches!(input, Input::Rgb(_))
         {
-            self.qp.after_first_receipt(choice, receipt)
+            let attempt = self.qp.after_first_receipt(choice, receipt);
+            if attempt.qp != choice.qp {
+                grant = attempt.step.and_then(|s| s.last_bytes);
+                attempt
+            } else if let (Some((previous, sample)), Some(now)) = (measured, self.frame_at) {
+                if !self.rate_stale && now > previous && now.since(previous) <= REFINE_STEP_US {
+                    sample.next(choice, target)
+                } else {
+                    choice
+                }
+            } else {
+                choice
+            }
         } else {
             choice
         };
@@ -2226,6 +2242,21 @@ impl H264Encoder {
             pixels,
             coded,
         );
+        if let (Some(previous_model), Some(at), qp::Kind::Refine) = (grant, self.frame_at, kind) {
+            let payload = u64::try_from(
+                data.len()
+                    .saturating_add(peerdesk_core::video::FRAME_HEADER_LEN),
+            )
+            .unwrap_or(u64::MAX);
+            self.measured_step = Some((
+                at,
+                qp::MeasuredStep {
+                    previous_model,
+                    payload,
+                    previous_budget: target,
+                },
+            ));
+        }
         let converged = self.qp.converged();
         self.soft_converged = Some(converged);
         let retry = if retry_us.is_some() {

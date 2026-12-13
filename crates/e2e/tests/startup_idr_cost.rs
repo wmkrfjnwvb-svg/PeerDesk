@@ -188,3 +188,63 @@ fn first_receipt_must_buy_an_actual_improvement() {
     assert_eq!(log.matches("source=first_receipt").count(), 1);
     assert_eq!(result.bad, 0);
 }
+
+/// 现场重算一次细化的适用域。小 P 后有新细字、切窗、丢参考或额度失效都不能沿用。
+#[test]
+fn measured_refinement_is_fresh_static_and_once_only() {
+    use peerdesk_e2e::Action::{Idle, Switching, Typing};
+    for (action, elapsed, link, stale, lost, expected) in [
+        (Idle, 200_000, 700_000, false, false, 1),
+        (Idle, 200_001, 700_000, false, false, 0),
+        (Idle, 166_665, 100_000, false, false, 0),
+        (Idle, 166_665, 700_000, true, false, 0),
+        (Idle, 166_665, 700_000, false, true, 0),
+        (Typing, 166_665, 700_000, false, false, 0),
+        (Switching, 166_665, 700_000, false, false, 0),
+    ] {
+        let mut scene = RealisticDesktop::new(1440, 900, 1).unwrap();
+        let mut enc = H264Encoder::new(30)
+            .with_hardware(software)
+            .with_native_start();
+        let (_, log) = with_h264_encode_log(|| {
+            for id in 1..=4 {
+                let changed = if id == 3 {
+                    if lost {
+                        enc.on_lost(2);
+                    }
+                    enc.set_rate_stale(stale);
+                    let changed = scene.step(action).unwrap();
+                    assert_eq!(changed, action != Idle);
+                    changed
+                } else {
+                    assert!(!scene.step(Idle).unwrap());
+                    id == 1
+                };
+                let at = match id {
+                    1 => 0,
+                    2 => 1_000_000,
+                    3 => 1_000_000 + elapsed,
+                    _ => 1_000_000 + elapsed + 166_665,
+                };
+                enc.set_pace(Pace {
+                    at: Time(at),
+                    rate_bps: 462_960,
+                    link_bps: if id == 3 { link } else { 700_000 },
+                });
+                enc.set_first_receipt((id == 2).then_some(28_656));
+                let frame = enc.encode(id, scene.screen(), changed, 2411).unwrap();
+                if id == 3 && expected == 1 {
+                    let frame = frame.unwrap();
+                    assert_eq!(frame.qp, Some(23));
+                    assert!(frame.payload.len() <= 2411);
+                }
+            }
+        });
+        assert_eq!(log.matches("source=first_receipt").count(), 1);
+        assert_eq!(
+            log.matches("source=measured_step").count(),
+            expected,
+            "{action:?} {elapsed} {link} {stale} {lost}"
+        );
+    }
+}
