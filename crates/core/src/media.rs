@@ -4843,6 +4843,11 @@ mod tests {
         for packet in &repair {
             tx.on_packet_sent(Time(5_120_000), 2, packet);
         }
+        assert!(
+            !tx.frame_gate(Time(5_145_000), true, false),
+            "旧帧送达与修复帧出队都不能证明新参考到达过接收端"
+        );
+        tx.flight.report(Time(5_149_000), &[(2, 1)], &[]);
         assert!(!tx.frame_gate(Time(5_150_000), true, true));
         if prior_mask != Some(1) {
             assert!(!tx.frame_gate(Time(5_150_000), true, false), "之前没有确认");
