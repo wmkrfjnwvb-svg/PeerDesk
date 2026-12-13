@@ -1156,6 +1156,7 @@ pub struct H264Encoder {
     /// 交给软件后端的帧的编号（对号用）。
     soft_token: u64,
     native_start: bool,
+    first_receipt: Option<u64>,
     bps: u64,
     force_key: bool,
     refine_left: u8,
@@ -1316,6 +1317,7 @@ impl H264Encoder {
             soft: Box::new(soft::OpenH264Backend::new()),
             soft_token: 0,
             native_start: false,
+            first_receipt: None,
             bps: 0,
             force_key: false,
             refine_left: 0,
@@ -1861,6 +1863,7 @@ impl H264Encoder {
         changed: bool,
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
+        let receipt = self.first_receipt.take();
         // 这一次没有转换（画面没变、只取硬件攒着的帧）时报 0，不沿用上一次的
         // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
         self.convert_us = 0;
@@ -2098,6 +2101,17 @@ impl H264Encoder {
                 area.map(|a| a.by_detail),
                 moved,
             ),
+        };
+        let choice = if self.native_start
+            && self.frame_id == 2
+            && kind == qp::Kind::Refine
+            && !changed
+            && !fresh
+            && matches!(input, Input::Rgb(_))
+        {
+            self.qp.after_first_receipt(choice, receipt)
+        } else {
+            choice
         };
         let plan = encode_log::Plan {
             kind,
@@ -2678,6 +2692,10 @@ impl VideoEncoder for H264Encoder {
 
     fn set_rate_stale(&mut self, stale: bool) {
         self.rate_stale = stale;
+    }
+
+    fn set_first_receipt(&mut self, bytes: Option<u64>) {
+        self.first_receipt = bytes;
     }
 
     fn set_pace(&mut self, pace: Pace) {

@@ -203,6 +203,9 @@ pub trait VideoEncoder: Send {
     /// 发送端交来下一帧之前给的节奏信息（见 [`Pace`]）。不用的编码器忽略。
     fn set_pace(&mut self, _pace: Pace) {}
 
+    /// 只有软件 H.264 原尺寸首图实验使用。下一项任务开始前重新设置，不能跨任务保存。
+    fn set_first_receipt(&mut self, _bytes: Option<u64>) {}
+
     /// 现在用的编码器（“详情”面板、日志用）。
     fn backend(&self) -> String {
         format!("{:?}", self.codec())

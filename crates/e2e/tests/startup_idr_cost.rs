@@ -156,3 +156,29 @@ fn first_idr_must_not_delay_a_switch() {
     }
     assert!(failed.is_empty(), "切窗延迟或清晰耗时退步 {failed:?}");
 }
+
+/// 首图网络收据可触发一次真正变清晰的补帧，旧参考的空更新不算。
+#[test]
+fn first_receipt_must_buy_an_actual_improvement() {
+    use peerdesk_e2e::quality::Event;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("bench/mmsys-startup/observations/replay-4fc78650/drops/427b0e6a4249c398.world");
+    let mut world = World::load(&path).unwrap();
+    world.scenario.trace = true;
+    let (result, log) = with_h264_encode_log(|| world.run().unwrap());
+    let mut pictures = result.quality.unwrap().into_iter().filter_map(|e| match e {
+        Event::Shown {
+            source: 1,
+            captured_source: 1,
+            at_us,
+            psnr,
+            ..
+        } => Some((at_us, psnr)),
+        Event::Shown { .. } | Event::End { .. } | Event::Source { .. } => None,
+    });
+    let first = pictures.next().unwrap();
+    assert!(first.0 <= 3_000_000 && first.1 >= 36.0);
+    assert!(pictures.any(|(at, db)| at > first.0 && db > first.1));
+    assert_eq!(log.matches("source=first_receipt").count(), 1);
+    assert_eq!(result.bad, 0);
+}

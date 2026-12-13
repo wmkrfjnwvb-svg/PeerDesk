@@ -448,6 +448,8 @@ pub struct FrameJob {
     pub rate_bps: u64,
     /// 链路的码率（bit/s，见 [`Pace::link_bps`]）。
     pub link_bps: u64,
+    /// 首图原片的新鲜收据。只供这项任务做单次静止细化判断，不进入持续码率。
+    pub first_receipt_bytes: Option<u64>,
     /// 这一帧开始编的时刻，和预算按多长的帧间隔摊的码率（微秒，见 [`MediaSender::frame_budget_at`]）。
     /// 这一帧真的发出去时（[`MediaSender::finish_frame`]）记下来，作为下一帧算间隔的起点。
     pub started: Time,
@@ -490,6 +492,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_scale(job.scale_permille);
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
+    encoder.set_first_receipt(job.first_receipt_bytes);
     encoder.set_pace(Pace {
         at: job.started,
         rate_bps: job.rate_bps,
@@ -1279,6 +1282,7 @@ impl MediaSender {
     /// 用来判断画面是不是停下了（见 [`crate::scale`]）。
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
+        self.network.first_receipt = None;
         self.scale.on_change(now);
     }
 
@@ -1293,6 +1297,7 @@ impl MediaSender {
         let view = view.filter(|(w, h)| *w > 0 && *h > 0);
         // 变了：画面不动也要按新尺寸编一帧（否则停着的画面一直是旧尺寸）
         if view != self.view {
+            self.network.first_receipt = None;
             self.refresh.view = true;
             self.event(format!(
                 "控制端显示区域 {:?} → {view:?}（像素，None 表示不限）",
@@ -1379,6 +1384,7 @@ impl MediaSender {
 
     fn lost(&mut self, frame_id: u32) {
         if frame_id == 1 {
+            self.network.first_receipt = None;
             self.network.first = None;
         }
         if let Some(ring) = &mut self.stage_identities {
@@ -1518,6 +1524,12 @@ impl MediaSender {
                 self.rate_bps() / 1000
             ));
         }
+        let first_receipt_bytes = self
+            .network
+            .first_receipt
+            .take()
+            .filter(|_| self.reports && !self.refresh.view && lost.is_empty())
+            .and_then(|p| p.consume(now));
         self.refresh = Refresh::default();
         let plan = self.frame_budget_at(now);
         FrameJob {
@@ -1530,6 +1542,7 @@ impl MediaSender {
             rate_stale: plan.rate_stale(),
             rate_bps: plan.encoder_bps,
             link_bps: plan.inputs.link_bps,
+            first_receipt_bytes,
             started: now,
             interval_us: plan.interval_us,
         }
@@ -2128,10 +2141,15 @@ impl MediaSender {
             None => self.notes.1 = Some((feedback.floor, feedback.delivered)),
         }
         while let Some(id) = self.flight.take_through(feedback.floor) {
-            if id == 1 {
-                self.network.first = None;
-            }
             let delivered = feedback.confirms(id);
+            if id == 1 {
+                self.network.first_receipt = self
+                    .network
+                    .first
+                    .take()
+                    .filter(|_| delivered && feedback.floor == 1 && self.last_frame == 1)
+                    .map(|first| first.settled(now, self.rtt_us));
+            }
             if !delivered {
                 self.lost(id);
             }
@@ -4462,6 +4480,78 @@ mod tests {
             sender.rate_bps(),
             once_rate,
             "仅一个legacy测量后，第一次真实低Capacity应按第二个样本响应；漏提交或双提交均改变输出"
+        );
+    }
+
+    #[test]
+    fn first_receipt_dies_on_start_change_loss_path_and_expiry() {
+        let feedback = |delivered| Feedback {
+            floor: 1,
+            delivered,
+            ..Feedback::default()
+        };
+        let ack = |delivered| {
+            let mut tx = MediaSender::detached(cfg(), Codec::H264);
+            tx.set_reports(true);
+            tx.start_native();
+            let job = tx.start_frame(Time(0), 100_000);
+            let encoded = EncodedFrame {
+                payload: FrameHeader {
+                    codec: Codec::H264,
+                    key: true,
+                    width: 720,
+                    height: 450,
+                }
+                .frame(&[0; 300]),
+                key: true,
+                qp: Some(25),
+            };
+            let packets = tx.finish_frame(Time(0), &job, Some(encoded), true).unwrap();
+            tx.on_packet_sent(Time(0), 1, &packets[0]);
+            let report = ArrivalReport {
+                base_seq: 1,
+                arrivals: vec![Some(Time(20_000))],
+            };
+            tx.on_feedback_datagram(
+                Time(100_000),
+                &encode_feedback_v2(&feedback(delivered), &[], Some(&report)),
+            )
+            .unwrap();
+            tx
+        };
+        let mut tx = ack(1);
+        let next = tx.start_frame(Time(110_000), 100_000);
+        assert!(next.first_receipt_bytes.is_some());
+        tx.on_feedback(Time(115_000), &feedback(1));
+        assert_eq!(
+            tx.start_frame(Time(120_000), 100_000).first_receipt_bytes,
+            None
+        );
+        let mut lost = ack(0);
+        assert_eq!(
+            lost.start_frame(Time(110_000), 100_000).first_receipt_bytes,
+            None
+        );
+        let mut expired = ack(1);
+        assert_eq!(
+            expired
+                .start_frame(Time(200_001), 100_000)
+                .first_receipt_bytes,
+            None
+        );
+        let mut switched = ack(1);
+        switched.screen_changed(Time(105_000));
+        assert_eq!(
+            switched
+                .start_frame(Time(110_000), 100_000)
+                .first_receipt_bytes,
+            None
+        );
+        let mut path = ack(1);
+        path.delivery_path_changed(Time(105_000));
+        assert_eq!(
+            path.start_frame(Time(110_000), 100_000).first_receipt_bytes,
+            None
         );
     }
 

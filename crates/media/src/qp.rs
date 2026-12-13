@@ -427,6 +427,28 @@ impl QpControl {
         }
     }
 
+    /// 只有静态单步被常规上限拒绝时，才以新鲜实收量为上限，最多试低一档。
+    pub(crate) fn after_first_receipt(&self, choice: Choice, receipt: Option<u64>) -> Choice {
+        let (Some(mut step), Some(bytes)) = (choice.step, receipt) else {
+            return choice;
+        };
+        if step.floor != step.top
+            || step.top <= MIN_QP
+            || step.last_bytes.is_none_or(|need| need > bytes)
+        {
+            return choice;
+        }
+        step.floor -= 1;
+        step.limit = Some(bytes);
+        step.stop = "first_receipt";
+        Choice {
+            source: "first_receipt",
+            candidate: step.floor,
+            qp: self.capped(Kind::Refine, step.floor),
+            step: Some(step),
+        }
+    }
+
     pub(crate) fn choose(
         &self,
         kind: Kind,

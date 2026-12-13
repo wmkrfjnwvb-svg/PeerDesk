@@ -11,6 +11,7 @@ pub(super) struct Prefix {
     floor: u64,
     limit: u64,
     window: Window,
+    originals: Window,
     since: Option<Time>,
     newest_ack: Option<Time>,
     loss: bool,
@@ -35,10 +36,18 @@ impl Prefix {
             floor,
             limit,
             window: Window::default(),
+            originals: Window::default(),
             since: None,
             newest_ack: None,
             loss: false,
             constrained: false,
+        }
+    }
+
+    pub fn settled(self, now: Time, rtt_us: u64) -> Proof {
+        Proof {
+            until: now.plus(rtt_us),
+            originals: self.originals,
         }
     }
 
@@ -48,6 +57,7 @@ impl Prefix {
             {
                 continue;
             }
+            self.originals.reported(now, std::slice::from_ref(p));
             if p.recv_time.is_some() {
                 self.newest_ack = self.newest_ack.max(Some(p.sent.send_time));
             }
@@ -84,6 +94,19 @@ impl Prefix {
         self.window = Window::default();
         self.since = Some(now);
         self.loss = false;
+    }
+}
+
+/// 收到首图 ACK 后至多一轮往返有效。仅限下一次开编，不能推出持续容量。
+#[derive(Debug)]
+pub(super) struct Proof {
+    until: Time,
+    originals: Window,
+}
+impl Proof {
+    pub fn consume(self, now: Time) -> Option<u64> {
+        let bytes = self.originals.recent_bytes(now, START_PROBE_MAX_US);
+        (now <= self.until && bytes > 0).then_some(bytes)
     }
 }
 
@@ -194,5 +217,47 @@ mod tests {
         f.observe(Time(245_000), &packets);
         f.observe(Time(500_000), &report(250_000, 10_000));
         assert!(f.pace > 960_000);
+    }
+
+    #[test]
+    fn proof_spends_only_recent_unique_originals_once_without_using_the_probe_rate() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        let packets = report(0, 10_000);
+        f.observe(Time(245_000), &packets);
+        f.observe(Time(250_000), &packets);
+        assert!(f.pace > 960_000);
+        let proof = f.settled(Time(255_000), 180_000);
+        assert_eq!(proof.consume(Time(280_000)), Some(6_000));
+    }
+
+    #[test]
+    fn receipt_does_not_refresh_old_packets_or_survive_a_round_trip() {
+        let proof = || {
+            let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+            let mut packets = report(0, 10_000);
+            packets[0].sent.kind = PacketKind::Retransmit;
+            packets[1].sent.frame = Some(2);
+            packets[2].recv_time = None;
+            f.observe(Time(245_000), &packets);
+            f
+        };
+        assert_eq!(
+            proof()
+                .settled(Time(255_000), 180_000)
+                .consume(Time(280_000)),
+            Some(2_400)
+        );
+        assert_eq!(
+            proof()
+                .settled(Time(255_000), 180_000)
+                .consume(Time(435_001)),
+            None
+        );
+        assert_eq!(
+            proof()
+                .settled(Time(1_040_001), 180_000)
+                .consume(Time(1_040_001)),
+            None
+        );
     }
 }

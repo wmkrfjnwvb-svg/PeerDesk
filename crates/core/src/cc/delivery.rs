@@ -70,6 +70,12 @@ impl Window {
         }
     }
 
+    /// 最近确认的原始分片总字节。仍按交网时间判龄，不能用确认时刻续期。
+    pub(crate) fn recent_bytes(&self, now: Time, span_us: u64) -> u64 {
+        let from = Time(now.micros().saturating_sub(span_us));
+        self.history.range((from, 0)..).map(|(_, a)| a.bytes).sum()
+    }
+
     /// 在最后有证据的原片之前取一个窗口。使用发送端时间判龄，迟到的 ACK 不能续期。
     #[must_use]
     pub fn snapshot(&self, now: Time, interval_us: u64, fresh_us: u64) -> Evidence {

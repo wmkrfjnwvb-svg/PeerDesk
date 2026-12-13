@@ -33,6 +33,7 @@ pub(super) struct Network {
     history: SendHistory,
     delivery: Option<delivery::Window>,
     pub(super) first: Option<super::first_delivery::Prefix>,
+    pub(super) first_receipt: Option<super::first_delivery::Proof>,
     last: Option<Observation>,
     rate_seen: Option<Time>,
 }
@@ -44,6 +45,7 @@ impl Network {
             history: SendHistory::new(),
             delivery: None,
             first: None,
+            first_receipt: None,
             last: None,
             rate_seen: None,
         }
@@ -143,6 +145,7 @@ impl Network {
 
     pub fn path_changed(&mut self, now: Time) {
         self.first = None;
+        self.first_receipt = None;
         if let Some(window) = &mut self.delivery {
             window.change_path(now);
         }
