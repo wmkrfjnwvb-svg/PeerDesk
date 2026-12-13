@@ -175,6 +175,12 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_annex_b_motion_preserves_the_fragment_budget() {
+        let (bytes, _) = encoded(12, 0, None);
+        assert_eq!(bytes.len(), payload().len(), "相邻增量帧的证明不能改变分片预算");
+    }
+
+    #[test]
     fn both_lengths_keep_the_original_bitstream_in_each_direction() {
         let patch = Exclusion {
             left: 23,
