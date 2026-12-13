@@ -17,7 +17,7 @@ class FrameDebug(unittest.TestCase):
                  "7,0,2,false,2000,1300,16,16,17,,12,timeout,8,6,41\n"
                  "8,13,15,true,1600,1500,16,16,44,7,NA,NA,NA,NA,NA\n")
         self.put("pacing", "seq,frame,kind,at_us,fragment,wire_bytes,rate_bps\n"
-                 "1,7,original,3,0,1100,20000\n2,NA,probe,3,NA,100,20000\n"
+                 "1,7,original,2,0,1100,20000\n2,NA,probe,3,NA,100,20000\n"
                  "3,7,rtx,6,0,1100,20000\n")
         self.put("arrivals", "seq,arrived_us\n1,7\n2,5\n")
         self.put("opportunities", "at_us,decision,pending_change,key_pending,queued_bytes\n"
@@ -75,6 +75,9 @@ class FrameDebug(unittest.TestCase):
         result = self.debug()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("parity=0 loss_permille=200", result.stdout)
+        same_time = [r["event"] for r in csv.DictReader(result.stdout.splitlines())
+                     if r["at_us"] == "2"]
+        self.assertEqual(same_time, ["encode", "publish", "send"])
         self.assertIn("early=1 capped=0", result.stdout)
         self.assertIn("recovered=1", result.stdout)
         self.assertNotIn("parity=7", result.stdout)
