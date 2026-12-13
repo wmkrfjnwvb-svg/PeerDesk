@@ -2,12 +2,52 @@
 use super::{Feedback, Time};
 
 #[derive(Default)]
-pub(super) struct SingleParity;
+pub(super) struct SingleParity {
+    clean_until: Option<Time>,
+    blocked_until: Option<Time>,
+    last_floor: Option<u32>,
+    credit: u16,
+}
 
 impl SingleParity {
-    pub fn observe(&mut self, _now: Time, _rtt: u64, _feedback: &Feedback) {}
-    pub fn gap(&mut self, _now: Time, _rtt: u64) {}
-    pub fn ratio(&mut self, _now: Time, base: u16) -> u16 {
+    pub fn observe(&mut self, now: Time, rtt: u64, feedback: &Feedback) {
+        if feedback.loss_permille > 0 {
+            self.gap(now, rtt);
+        } else if feedback.recv_bytes_per_s > 0
+            && feedback.delivered & 1 != 0
+            && feedback.floor != 0
+            && self.last_floor != Some(feedback.floor)
+            && self.blocked_until.is_none_or(|until| now >= until)
+        {
+            if self.clean_until.is_none_or(|until| now > until) {
+                self.restart();
+            }
+            self.last_floor = Some(feedback.floor);
+            self.clean_until = Some(now.plus(rtt));
+        }
+    }
+
+    pub fn gap(&mut self, now: Time, rtt: u64) {
+        self.blocked_until = Some(now.plus(rtt));
+        self.clean_until = None;
+        self.restart();
+    }
+
+    pub const fn restart(&mut self) {
+        self.credit = 0;
+    }
+
+    /// 比例的单位是千分之一片。首片向上取整，结余只能给同一小变化序列。
+    pub fn ratio(&mut self, now: Time, base: u16) -> u16 {
+        if !(1..1000).contains(&base) || self.clean_until.is_none_or(|until| now > until) {
+            self.restart();
+            return base;
+        }
+        if self.credit >= base {
+            self.credit -= base;
+            return 0;
+        }
+        self.credit = self.credit + 1000 - base;
         base
     }
 }

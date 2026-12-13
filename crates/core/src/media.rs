@@ -653,6 +653,8 @@ pub struct MediaSender {
     started: Option<Time>,
     probing_at: Time,
     probing_late: bool,
+    #[cfg(feature = "h264-fit-parity")]
+    single_parity: single_parity::SingleParity,
 }
 
 impl std::fmt::Debug for MediaSender {
@@ -727,6 +729,8 @@ impl MediaSender {
             started: None,
             probing_at: Time(0),
             probing_late: false,
+            #[cfg(feature = "h264-fit-parity")]
+            single_parity: single_parity::SingleParity::default(),
             scale: if codec == Codec::H264 {
                 ScalePolicy::new()
             } else {
@@ -1643,6 +1647,10 @@ impl MediaSender {
 
     /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
     pub fn delivery_path_changed(&mut self, now: Time) {
+        #[cfg(feature = "h264-fit-parity")]
+        {
+            self.single_parity = single_parity::SingleParity::default();
+        }
         self.network.path_changed(now);
     }
 
@@ -1820,6 +1828,20 @@ impl MediaSender {
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
             hint.pack(&mut first.data);
         }
+        #[cfg(feature = "h264-fit-parity")]
+        let ratio = if self.codec == Codec::H264
+            && self.fec == Fec::Rs
+            && !encoded.key
+            && !protected
+            && job.lost.is_empty()
+            && packets.len() == 1
+            && hint.is_some_and(|h| !h.same_as_previous())
+        {
+            self.single_parity.ratio(now, ratio)
+        } else {
+            self.single_parity.restart();
+            ratio
+        };
         let data_count = packets.len();
         if let (Some(ring), Ok((header, _))) = (
             &mut self.stage_identities,
@@ -1997,6 +2019,10 @@ impl MediaSender {
         let update = self.network.feedback(now, report.as_ref(), self.rtt_us);
         self.apply_feedback(now, &feedback, ext, update);
         let requests = repair::Requests::split(&nacks, self.probe_ids, &self.recent);
+        #[cfg(feature = "h264-fit-parity")]
+        if !requests.missing.is_empty() {
+            self.single_parity.gap(now, self.rtt_us);
+        }
         self.flight
             .report(now, &requests.progress, &requests.missing);
         let round = repair::Round::new(
@@ -2152,6 +2178,8 @@ impl MediaSender {
                 &format!("测得 {} kbps，链路没有明显变差，码率不变", capacity / 1000),
             );
         }
+        #[cfg(feature = "h264-fit-parity")]
+        self.single_parity.observe(now, self.rtt_us, feedback);
         self.network.observe(now, obs);
         let delivered = self.latest_idle_delivery(now, feedback);
         self.acknowledge(now, feedback);
