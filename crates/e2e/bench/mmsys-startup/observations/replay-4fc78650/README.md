@@ -129,3 +129,22 @@ target/release/examples/desktop_metrics target/check-external/*.world "$src"/by-
 ```
 
 外部测量的原作者、出处、许可和处理方法见[数据字典及署名](../../../../traces/measurements/README.md#署名与许可)。本次提取分位数、归一化、构造合成输入并附上回放结果。除单独列明的布里斯班数据，外部数据摘录及其改编按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用，原作者未对产品背书。
+
+## 冻结 144 场
+
+[本次原始输出](ms144.csv)由 release 版 `batch --jobs 2` 直接读取仓库冻结世界得到。与 08 验收留存结果比对，144 个运行指纹一致，唯一不同字段为本机耗时 `wall_ms`。与冻结基准逐项比较，**110 场累计 798 项退化，严格验收失败**。其中包括 99 项分阶段清晰时间、51 项重传、51 项发送字节、49 项帧数、42 项模糊时间、41 项 P95 画面延迟和 28 项冻结次数。每个阶段单独计数，不能抵消。这批历史问题仍待修复。
+
+|复查对象|指标|冻结值|本次值|
+|---|---|---:|---:|
+|ms-02683 种子 4|冻结次数|4|16|
+|ms-02683 种子 4|最长等待 ms|555.1|906.2|
+|ms-02683 种子 12|画面延迟 P95 ms|89.7|151.9|
+|ms-05719 种子 3|各阶段最低显示 PSNR P10 dB|20.99|17.18|
+|ms-09235 种子 9|sharp_ms[6] ms|0|648|
+
+下面的比较预期非零退出。历史失败详情见[网络验收记录](../../../../../../docs/roadmap/00-historical-acceptance.md)。运行时间受并发影响，不能当作画面延迟。
+
+```sh
+src=crates/e2e/bench/mmsys-startup/observations/replay-4fc78650
+python3 -I scripts/paired-compare.py crates/e2e/bench/ms144/baseline.csv "$src/ms144.csv" --strict
+```
