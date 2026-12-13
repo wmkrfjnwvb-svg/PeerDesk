@@ -1,0 +1,36 @@
+--- a/crates/core/src/framecc.rs
++++ b/crates/core/src/framecc.rs
+@@ -618,4 +618,5 @@
+
+     fn on_sent(&mut self, now: Time, packet: &SentPacket) {
++        eprintln!("S,{},{},{},{},{:?}",packet.seq,packet.frame.unwrap_or_default(),now.micros(),packet.size,packet.kind);
+         if let PacketKind::Probe(id) = packet.kind {
+             self.probes
+@@ -672,4 +673,7 @@
+
+     fn on_report(&mut self, now: Time, packets: &[PacketResult], _rtt_us: u64) {
++        for p in packets {
++            eprintln!("R,{},{},{},{},{}",p.sent.seq,p.sent.frame.unwrap_or_default(),now.micros(),p.sent.send_time.micros(),p.recv_time.map_or(0,|t|t.micros()));
++        }
+         for p in packets {
+             let source_span = match (p.sent.kind, p.sent.frame) {
+@@ -718,4 +722,5 @@
+         self.finish_probes(now);
+         for (frame, span) in spans {
++            let clock_before = self.capacity_bps;
+             if let Some(bound) = Self::bound(&span) {
+                 self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
+@@ -728,4 +733,5 @@
+             let outcome = Self::outcome_of(result, &span, false);
+             self.note_measure(now, false, frame, &span, outcome, before);
++            eprintln!("M,{frame},{},{},{},{},{},{},{},{},{},{},{},{},{}",now.micros(),span.sent,span.arrived,span.first_send.map_or(0,|t|t.micros()),span.last_send.map_or(0,|t|t.micros()),span.first_recv.map_or(0,|t|t.micros()),span.last_recv.map_or(0,|t|t.micros()),span.received,span.pace,clock_before,self.capacity_bps,self.rate_bps(),self.samples);
+             self.track_jitter(&span);
+         }
+--- a/crates/core/src/media.rs
++++ b/crates/core/src/media.rs
+@@ -1554,4 +1554,5 @@
+     ) -> Result<Vec<Outgoing>, Error> {
+         self.touch(now);
++        eprintln!("E,{},{},{},{},{},{},{},{},{},{},{},{}",job.frame_id,job.started.micros(),now.micros(),job.interval_us,job.link_bps,job.rate_bps,job.budget,job.scale_permille,job.rate_stale,encoded.as_ref().and_then(|e|e.qp).unwrap_or_default(),encoded.as_ref().map_or(0,|e|e.payload.len()),encoded.as_ref().is_some_and(|e|e.key));
+         self.refine = refine;
+         let encode_us = std::mem::take(&mut self.encode_us);
