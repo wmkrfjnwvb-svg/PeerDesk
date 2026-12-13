@@ -1,0 +1,10 @@
+series,rows,doi,license,group_by,time_columns,interval,observation,sha256_csv
+target-x,60000,10.5281/zenodo.17453716,cc-by-4.0,flow,start_s end_s,100ms,throughput,d41566c466bd226f1ea5fd0017597e26e60144f79c9bbe55226f00b721d88bb6
+smart-ez,34798,10.5281/zenodo.17737767,cc-by-4.0,experiment flow,second,1s,throughput,bd6d2d891e4b9a2f13ed7510fb23ae0e7aac3c38d03d55ff54793f7b7105ee7c
+rome,82561,10.5281/zenodo.6759808,cc-by-4.0,run,elapsed_ms,event,cell observations and QoS,99deef309cb3916f45e9ebad47b80475aa6bbfbda1e1fae453733dc97490533a
+athens-rtt,17714,10.5281/zenodo.20796667,cc-by-4.0,probe,utc,about 60s,rtt jitter packet loss,5e0feffb49a031a522ea434fd585217fc1a32b92f924e70fe2f0ddb7c329d580
+athens-throughput,1772,10.5281/zenodo.20796667,cc-by-4.0,single,utc,about 300s,throughput,f3d2d4d629444bf9484d14295e8fe5d00d7d51ce396a029d781da5b360c52674
+victoria-dl,14400,10.5281/zenodo.10020034,cc-by-4.0,run,start_s end_s,100ms,downlink throughput,5fd711cc897ab607d00e2fe5d591d49130d6df1572f5fbd6ba502aa090e2157a
+victoria-rtt,141885,10.5281/zenodo.10020034,cc-by-4.0,run,send_unix_ns,10ms,rtt packet loss,00b029669e624060c7a1c1d5078985b382c13ea68177cb3f4dd10ad6beed5d21
+texas,1000,10.6084/m9.figshare.30929588.v2,cc-by-4.0,single,elapsed_s,60s,aggregate check only,93c801260cc36a4e9e549c37a2a43802f7208339532cc6957f3e251841f3128f
+by-sa/brisbane,249722,10.5281/zenodo.15331299,cc-by-sa-4.0,single,arrival_us,nominal 10ms,rtt replies only,7cb924fb002c3bac3ebc7cd2bd536c6df34a391eec88a5c36df7da7bcf9723c6
