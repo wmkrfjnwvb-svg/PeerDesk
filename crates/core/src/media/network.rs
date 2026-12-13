@@ -32,6 +32,7 @@ pub(super) struct Network {
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
     delivery: Option<delivery::Window>,
+    pub(super) first: Option<super::first_delivery::Prefix>,
     last: Option<Observation>,
     rate_seen: Option<Time>,
 }
@@ -42,6 +43,7 @@ impl Network {
             estimator,
             history: SendHistory::new(),
             delivery: None,
+            first: None,
             last: None,
             rate_seen: None,
         }
@@ -68,6 +70,9 @@ impl Network {
     ) -> FeedbackUpdate {
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self.history.resolve(report);
+            if let Some(first) = &mut self.first {
+                first.observe(now, &packets);
+            }
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }
@@ -137,6 +142,7 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        self.first = None;
         if let Some(window) = &mut self.delivery {
             window.change_path(now);
         }

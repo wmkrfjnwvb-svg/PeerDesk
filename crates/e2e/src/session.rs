@@ -467,6 +467,9 @@ impl<'a> Pair<'a> {
         tx.set_fec(s.fec);
         // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
         tx.set_reports(true);
+        if s.codec == CodecKind::H264 {
+            tx.start_native();
+        }
         if s.trace && s.codec == CodecKind::H264 {
             tx.observe_delivery();
         }

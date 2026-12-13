@@ -44,7 +44,7 @@ const CAPPED_MAX_UP: i32 = 3;
 pub const WIDE_MAX_QP: u8 = 30;
 const MAX_DOWN: i32 = 2;
 /// 关键帧最低 QP：再低关键帧大得不成比例，清晰度靠之后补。
-const KEY_MIN_QP: u8 = 22;
+pub(crate) const KEY_MIN_QP: u8 = 22;
 /// 整幅画面都变了的增量帧大约是同 QP 关键帧的多少（千分比）：实测整屏切换的增量帧是关键帧的
 /// 0.68–0.86（QP 34–51），取 0.8。
 const CHANGE_OF_KEY_PERMILLE: u64 = 800;
@@ -414,6 +414,17 @@ impl QpControl {
     ) -> u8 {
         self.choose(kind, target, key_allowed, pixels, changed_permille, changed)
             .qp
+    }
+
+    /// 先从默认层向清晰方向试一档。是否达标由同源回解决定。
+    pub(crate) fn first_native(&self) -> Choice {
+        let q = DEFAULT_LAYER_QP.saturating_sub(1).min(self.max_qp);
+        Choice {
+            source: "native",
+            candidate: q,
+            qp: q,
+            step: None,
+        }
     }
 
     pub(crate) fn choose(

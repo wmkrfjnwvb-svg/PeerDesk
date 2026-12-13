@@ -10,6 +10,7 @@
 pub mod admission;
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 pub mod budget;
+mod first_delivery;
 mod flight;
 mod network;
 pub mod reports;
@@ -586,6 +587,7 @@ pub struct MediaSender {
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
     refine: bool,
     network: Network,
+    native_start: bool,
     /// 未结算帧只在这里保留，重传数据由 recent 单独持有。
     flight: flight::Flight,
     last_frame: u32,
@@ -680,6 +682,7 @@ impl MediaSender {
             codec,
             notes: (Vec::new(), None),
             refine: false,
+            native_start: false,
             flight: flight::Flight::default(),
             last_frame: 0,
             last_key: 0,
@@ -732,6 +735,14 @@ impl MediaSender {
     /// frame-v1 收不到任何测量，码率停在起步值。
     pub const fn set_reports(&mut self, on: bool) {
         self.reports = on;
+    }
+
+    /// 软件 H.264 实验，在协商逐包报告后、第一次采集前开启。
+    pub fn start_native(&mut self) {
+        if self.codec == Codec::H264 && self.reports && self.last_frame == 0 {
+            self.scale = ScalePolicy::full();
+            self.native_start = true;
+        }
     }
 
     /// 只保已编码/提交身份，不是新的网络容量cache。每认证会话独占。
@@ -824,6 +835,10 @@ impl MediaSender {
                 .filter(|_| out.kind == PacketKind::Media && out.flags & FLAG_PARITY == 0)
                 .map(|(frame, _)| frame),
         };
+        // 首图排空期间不是空闲。只由真实原包续期，重复请求或反馈不能推迟探测。
+        if packet.frame == Some(1) && self.network.first.is_some() {
+            self.next_probe = Some(now.plus(IDLE_PROBE_FIRST_US));
+        }
         // 只有真正交网的原始分片携带总片数。
         let total = packet.frame.and_then(|frame| {
             let count = self.recent.iter().find(|k| k.frame == frame)?.packets.len();
@@ -1112,6 +1127,9 @@ impl MediaSender {
     /// `PEERDESK_PACE` 开关，见 [`crate::pacer::rate_for`]）。
     #[must_use]
     pub fn pacing_bps(&self, legacy_pacing: bool) -> u64 {
+        if let Some(first) = self.network.first.as_ref().filter(|_| self.reports) {
+            return first.pace;
+        }
         let rates = self.network.rates();
         rates
             .pacing_bps
@@ -1360,6 +1378,9 @@ impl MediaSender {
     }
 
     fn lost(&mut self, frame_id: u32) {
+        if frame_id == 1 {
+            self.network.first = None;
+        }
         if let Some(ring) = &mut self.stage_identities {
             ring.cancel(frame_id);
         }
@@ -1702,6 +1723,21 @@ impl MediaSender {
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
             sent: vec![None; data_count],
         });
+        let native_start = std::mem::take(&mut self.native_start);
+        self.network.first =
+            (native_start && self.reports && encoded.key && frame_id == 1).then(|| {
+                let bytes = out.iter().take(data_count).fold(0u64, |sum, p| {
+                    sum.saturating_add(
+                        u64::try_from(p.body.len().saturating_add(HEADER_LEN)).unwrap_or(u64::MAX),
+                    )
+                });
+                // 在首份实测前沿用当前目标和现有节奏的低档，避免初始突发叠加高档探测。
+                let pace = self
+                    .rate_bps()
+                    .saturating_mul(crate::framecc::PACE_PERMILLE.0)
+                    / 1000;
+                first_delivery::Prefix::new(pace, self.cfg.max_bps, bytes)
+            });
         self.last_frame = frame_id;
         if encoded.key {
             self.last_key = frame_id;
@@ -1847,7 +1883,16 @@ impl MediaSender {
                     self.stats.resend_unsent = self.stats.resend_unsent.saturating_add(1);
                     false
                 }
-                Some(at) if now.since(at) < self.resend_after_us() => {
+                Some(at)
+                    if now.since(at)
+                        < self.resend_after_us().saturating_add(
+                            self.network
+                                .first
+                                .as_ref()
+                                .filter(|_| frame == 1)
+                                .map_or(0, |first| first.tail_wait(at, self.rtt_us)),
+                        ) =>
+                {
                     self.stats.resend_skipped = self.stats.resend_skipped.saturating_add(1);
                     false
                 }
@@ -2083,6 +2128,9 @@ impl MediaSender {
             None => self.notes.1 = Some((feedback.floor, feedback.delivered)),
         }
         while let Some(id) = self.flight.take_through(feedback.floor) {
+            if id == 1 {
+                self.network.first = None;
+            }
             let delivered = feedback.confirms(id);
             if !delivered {
                 self.lost(id);

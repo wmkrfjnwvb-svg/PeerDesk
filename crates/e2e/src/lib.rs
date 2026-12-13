@@ -314,7 +314,8 @@ impl CodecKind {
                 Box::new(
                     H264Encoder::with_max_bps(fps, max_bps)
                         .with_policy(policy)
-                        .with_hardware(software_only),
+                        .with_hardware(software_only)
+                        .with_native_start(),
                 ),
                 Box::new(H264Decoder::new()?),
             ),

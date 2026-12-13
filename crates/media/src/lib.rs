@@ -55,6 +55,8 @@ mod va_libs;
 mod vaapi;
 #[cfg(target_os = "linux")]
 mod vadl;
+#[cfg(feature = "soft")]
+mod verified_idr;
 use backend::{EncoderBackend, Finished, FrameAsk, FrameInput, Rates, Submitted};
 use peerdesk_core::error::Error;
 #[cfg(feature = "soft")]
@@ -1153,6 +1155,7 @@ pub struct H264Encoder {
     soft: Box<dyn EncoderBackend>,
     /// 交给软件后端的帧的编号（对号用）。
     soft_token: u64,
+    native_start: bool,
     bps: u64,
     force_key: bool,
     refine_left: u8,
@@ -1290,6 +1293,13 @@ impl std::fmt::Debug for H264Encoder {
 
 impl H264Encoder {
     #[cfg(feature = "soft")]
+    /// 仅供使用原尺寸首图的 RGB 软件实验。首次本机回解分数不够时最多再试一个独立 IDR。
+    #[must_use]
+    pub fn with_native_start(mut self) -> Self {
+        self.native_start = true;
+        self
+    }
+    #[cfg(feature = "soft")]
     /// 创建。`fps` 是发送端的帧率，用来把每帧预算换算成码率。
     #[must_use]
     pub fn new(fps: u32) -> Self {
@@ -1305,6 +1315,7 @@ impl H264Encoder {
             max_bps: max_bps.clamp(MIN_BPS, u64::from(u32::MAX)),
             soft: Box::new(soft::OpenH264Backend::new()),
             soft_token: 0,
+            native_start: false,
             bps: 0,
             force_key: false,
             refine_left: 0,
@@ -2059,6 +2070,18 @@ impl H264Encoder {
         self.qp.set_refine_step(self.refine_step());
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
+        let original = match input {
+            Input::Rgb(rgb)
+                if self.native_start
+                    && self.coarse_qp.is_none()
+                    && self.encoded_size.is_none()
+                    && fresh
+                    && size == (rgb.width(), rgb.height()) =>
+            {
+                Some(rgb)
+            }
+            Input::Rgb(_) | Input::Gpu(_) | Input::Described(_) => None,
+        };
         let choice = match self.coarse_qp.take() {
             Some(q) => qp::Choice {
                 source: "override",
@@ -2066,6 +2089,7 @@ impl H264Encoder {
                 qp: self.qp.capped(kind, q),
                 step: None,
             },
+            None if original.is_some() => self.qp.first_native(),
             None => self.qp.choose(
                 kind,
                 target,
@@ -2104,7 +2128,11 @@ impl H264Encoder {
         // 之后补清晰补上（局域网上省掉一次编码：会话开头本来就忙）。
         let default_qp = self.soft.info().traits.first_frame_qp;
         let qp = match default_qp {
-            Some(default) if fresh && qp < default.saturating_add(PRIME_ABOVE) => default,
+            Some(default)
+                if original.is_none() && fresh && qp < default.saturating_add(PRIME_ABOVE) =>
+            {
+                default
+            }
             Some(_) | None => qp,
         };
         let asked = qp;
@@ -2130,10 +2158,17 @@ impl H264Encoder {
         // 检测到场景切换出的关键帧（用的还是我们给的 QP）也一样处理。
         let whole = area.is_none_or(|a| a.by_points >= qp::LARGE_CHANGE_PERMILLE);
         let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let mut verify_us = None;
+        let mut verified = Self::verify_native(original, key, &data, &mut verify_us);
+        let retry_native = verified.is_some_and(|(sharp, _)| !sharp && qp > qp::KEY_MIN_QP);
         let eligible = kind == qp::Kind::Change && whole && self.big_frame_us != 0;
-        let retry_qp = eligible
-            .then(|| self.qp.overshoot_qp(bytes, qp, key_allowed))
-            .flatten();
+        let retry_qp = if retry_native {
+            Some(qp::KEY_MIN_QP)
+        } else {
+            eligible
+                .then(|| self.qp.overshoot_qp(bytes, qp, key_allowed))
+                .flatten()
+        };
         let mut retry_us = None;
         if let Some(q) = retry_qp.filter(|q| self.qp.allows(*q)) {
             let again = self.submit_soft(source, budget, q, true).inspect_err(|_| {
@@ -2149,7 +2184,12 @@ impl H264Encoder {
             computed = computed.saturating_add(again.timing.compute_us);
             (key, data) = (again.key, again.data);
             qp = q;
-            self.key_reason = "整屏变化编出来远超大帧时限，按实际大小重编成关键帧";
+            if retry_native {
+                verified = Self::verify_native(original, key, &data, &mut verify_us);
+                self.key_reason = "首幅回解未达标，重编独立关键帧";
+            } else {
+                self.key_reason = "整屏变化编出来远超大帧时限，按实际大小重编成关键帧";
+            }
         }
         self.timing.encode_us = if primed {
             computed
@@ -2185,9 +2225,9 @@ impl H264Encoder {
             "ineligible"
         };
         encode_log::record(self.frame_id, self.frame_at, format_args!(
-            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged}",
+            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged} verified_db={} verify_us={}",
             first.timing.setup_us, first.timing.compute_us, first.key, encode_log::Value(retry_qp),
-            encode_log::Value(retry_us), data.len()
+            encode_log::Value(retry_us), data.len(), encode_log::Value(verified.map(|(_,db)|db)), encode_log::Value(verify_us)
         ));
         Ok(Some(self.finish(
             &data,
@@ -2197,6 +2237,40 @@ impl H264Encoder {
             fresh,
             Some(qp),
         )))
+    }
+
+    #[cfg(feature = "soft")]
+    fn verify_native(
+        original: Option<&Screen>,
+        key: bool,
+        data: &[u8],
+        elapsed: &mut Option<u64>,
+    ) -> Option<(bool, f64)> {
+        let source = original?;
+        let begin = std::time::Instant::now();
+        let header = FrameHeader {
+            codec: Codec::H264,
+            key,
+            width: source.width(),
+            height: source.height(),
+        };
+        let check = verified_idr::verify_first_idr(source, &header.frame(data)).ok();
+        *elapsed = Some(
+            elapsed
+                .unwrap_or_default()
+                .saturating_add(micros_since(begin)),
+        );
+        check.map(|v| (v.is_sharp(), v.luma_psnr()))
+    }
+
+    #[cfg(not(feature = "soft"))]
+    fn verify_native(
+        _: Option<&Screen>,
+        _: bool,
+        _: &[u8],
+        _: &mut Option<u64>,
+    ) -> Option<(bool, f64)> {
+        None
     }
 
     /// 画面没变时取硬件攒着的帧；停了一阵还取不到，让编码器交出来。
@@ -2713,6 +2787,27 @@ mod tests {
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
     use std::ffi::c_void;
     use std::sync::Arc;
+
+    #[test]
+    fn native_start_scores_the_real_first_idr_only_once() {
+        let mut enc = H264Encoder::new(30)
+            .with_hardware(fake_none)
+            .with_native_start();
+        let mut screen = picture(320, 192);
+        let (first, trace) =
+            with_h264_encode_log(|| enc.encode(1, &screen, true, 300).unwrap().unwrap());
+        assert!(first.key);
+        assert!(trace.contains("source=native"), "{trace}");
+        assert!(!trace.contains("verified_db=NA"), "{trace}");
+        screen.fill(1, 1, 6, 6, 0xeeeeee);
+        let (_, trace) = with_h264_encode_log(|| enc.encode(2, &screen, true, 300).unwrap());
+        assert!(!trace.contains("source=native"), "{trace}");
+        enc.on_lost(2);
+        let (key, trace) =
+            with_h264_encode_log(|| enc.encode(3, &screen, false, 300).unwrap().unwrap());
+        assert!(key.key);
+        assert!(!trace.contains("source=native"), "{trace}");
+    }
 
     #[test]
     fn encode_log_explains_first_frame_stillness_and_forced_recovery() {
