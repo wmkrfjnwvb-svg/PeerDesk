@@ -31,6 +31,7 @@ workspace = true
 
 [features]
 h264-refine-audit = ["peerdesk-media/h264-refine-audit"]
+h264-refine-model = ["peerdesk-media/h264-refine-model"]
 
 [[example]]
 name = "refine_cost"

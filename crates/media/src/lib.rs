@@ -44,6 +44,8 @@ pub mod hw_chain;
 pub mod qp;
 #[cfg(feature = "h264-refine-audit")]
 pub mod refine_audit;
+#[cfg(any(test, feature = "h264-refine-model"))]
+mod refine_model;
 pub mod slice_qp;
 #[cfg(feature = "soft")]
 pub mod soft;
