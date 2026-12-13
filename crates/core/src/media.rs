@@ -4113,7 +4113,7 @@ mod tests {
         }
     }
 
-    fn probe_once_begin(reports: bool) -> (MediaSender, MediaReceiver, ProbeCluster, u32) {
+    fn before_first_probe_handoff(reports: bool) -> (MediaSender, MediaReceiver, u32) {
         let mut sender = MediaSender::detached(
             SenderConfig {
                 profile: Profile::STABLE,
@@ -4176,6 +4176,11 @@ mod tests {
             // 不设任何容量/sample/best状态。本test验证已启动legacy组的真实Receiver反馈结算兼容。
             sender.on_frame_bound(Time(60_000), 1_400_000);
         }
+        (sender, receiver, u32::try_from(out.len()).unwrap())
+    }
+
+    fn probe_once_begin(reports: bool) -> (MediaSender, MediaReceiver, ProbeCluster, u32) {
+        let (mut sender, receiver, seq) = before_first_probe_handoff(reports);
         let mut clusters = sender.take_probes();
         assert_eq!(clusters.len(), 1);
         let cluster = clusters.pop().unwrap();
@@ -4185,7 +4190,42 @@ mod tests {
             cluster.target_bps,
             if reports { 4_200_000 } else { 2_800_000 }
         );
-        (sender, receiver, cluster, u32::try_from(out.len()).unwrap())
+        (sender, receiver, cluster, seq)
+    }
+
+    #[test]
+    fn new_h264_key_before_first_probe_handoff_requires_fresh_delivery() {
+        let (mut sender, mut receiver, mut seq) = before_first_probe_handoff(true);
+        // 首图的回执已够起探，下一次控制节拍之前先交来原尺寸关键帧。
+        let now = Time(66_666);
+        assert!(sender.frame_gate(now, true, false));
+        let job = sender.start_frame(now, 51_000);
+        assert_eq!(job.scale_permille, 1000);
+        let key = probe_once_payload(14_641, true, job.scale_permille);
+        let out = sender.finish_frame(now, &job, Some(key), false).unwrap();
+        assert!(sender.key_pending());
+        for (i, packet) in out.iter().enumerate() {
+            // 前几片已经发出，原片尚未发完。此时把首组交给节奏器会插到关键帧中间。
+            if i == 7 {
+                sender.on_tick(Time(75_000));
+                assert_eq!(emit_probe_packets(&mut sender, Time(75_000), &mut seq), 0);
+                assert_eq!(sender.rate_bps(), 1_050_000, "已测到的容量仍有效");
+                assert!(sender.start_probing());
+            }
+            let sent = now.plus(u64::try_from(i).unwrap().saturating_sub(4) * 4_000);
+            sender.on_packet_sent(sent, seq, packet);
+            receiver
+                .on_datagram_deferred(sent.plus(20_000), sent, seq, packet.flags, &packet.body)
+                .unwrap();
+            seq += 1;
+        }
+        let feedback = receiver.feedback_datagram(Time(140_000));
+        sender
+            .on_feedback_datagram(Time(160_000), &feedback)
+            .unwrap();
+        assert!(!sender.key_pending());
+        sender.on_tick(Time(175_000));
+        assert!(emit_probe_packets(&mut sender, Time(175_000), &mut seq) > 0);
     }
 
     fn probe_once_send_group(
