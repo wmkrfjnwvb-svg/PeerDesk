@@ -2512,6 +2512,7 @@ mod tests {
     use crate::estimator::RateEstimator;
     use std::sync::{Arc, Mutex};
 
+    mod early_holes;
     mod idle_restore;
     mod stage_feedback;
 
