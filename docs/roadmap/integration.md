@@ -42,6 +42,8 @@
 
 ## 仿真接手的最短路径
 
+先看[微软仿真覆盖报告](00-network.md#微软仿真覆盖报告)。75 个代表窗口覆盖 18 类网络、9 档带宽。默认 130 场中 101 场沿用配对真值，29 场含合成网络输入。扩展前先查[七项覆盖缺口与复验建议](00-network.md#七项覆盖缺口与复验建议)，尤其注意高速链路和发送上限的区别。
+
 1. 新工作区先执行 `python3 -I scripts/test_mmsys_observations.py`。只需要 Python 标准库，检查测试是否仍能复现归档结果，包括应当失败的比较。无需访问私有附件。
 2. 执行 `python3 -I scripts/mmsys_suite.py target/ms24-inputs` 复建 75 场启动、20 场办公与 35 场运动。目录须为新路径。[数据使用说明](../../crates/e2e/traces/mmsys24/README.md)列出如何从 6,716 个开发窗口选择额外样本。
 3. 修改传输前，按[默认观测与测量命令](../../crates/e2e/bench/mmsys-startup/README.md)核对本机真实 H.264 回放。启动与办公记录有缺测，因此严格配对预期退出 2。优先查看 `sharp_ms` 和 `frames_shown`，不能跳过无图阶段。历史首图策略带 `first_flight` 字段，另用专用比较器。
