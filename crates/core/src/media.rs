@@ -2721,6 +2721,52 @@ mod tests {
     }
 
     #[test]
+    fn h264_window_growth_waits_for_a_positive_receipt_for_the_new_rate() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        let target = tx.rate_bps();
+        // 模拟编码期间目标已上调。历史目标来自开编任务，不能在发布或确认时回填。
+        let publish = |tx: &mut MediaSender, at, rate| {
+            let mut job = tx.start_frame(Time(at), 50_000);
+            job.link_bps = rate;
+            let frame = ownership_key_payload(1024, (320, 180));
+            tx.finish_frame(Time(at), &job, Some(frame), false).unwrap();
+        };
+        let settle = |tx: &mut MediaSender, at, floor, delivered| {
+            tx.acknowledge(
+                Time(at),
+                &Feedback {
+                    floor,
+                    delivered,
+                    ..Feedback::default()
+                },
+            );
+        };
+        publish(&mut tx, 0, target / 2);
+        publish(&mut tx, 33_333, target);
+        let original = tx.admission(Time(40_000));
+        settle(&mut tx, 50_000, 2, 0b10);
+        let guarded = tx.admission(Time(50_000));
+        assert_eq!(guarded.rate_window_bytes, target / 2 * 100_000 / 8_000_000);
+        assert_eq!(guarded.frame_floor_bytes, original.frame_floor_bytes);
+        assert_eq!(tx.rate_bps(), target);
+        // 重复结算已经跳过的帧不能解锁。下一帧确认后才扩窗。
+        settle(&mut tx, 55_000, 2, 0b11);
+        assert_eq!(tx.admission(Time(55_000)), guarded);
+        publish(&mut tx, 66_666, target);
+        settle(&mut tx, 95_000, 3, 1);
+        assert_eq!(
+            tx.admission(Time(95_000)).rate_window_bytes,
+            original.rate_window_bytes
+        );
+        publish(&mut tx, 100_000, target * 2);
+        settle(&mut tx, 125_000, 4, 1);
+        assert_eq!(
+            tx.admission(Time(125_000)).rate_window_bytes,
+            original.rate_window_bytes
+        );
+    }
+
+    #[test]
     fn busy_encoder_reports_other_constraints_without_touching_network_accounting() {
         let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         tx.on_frame(Time(0), &Screen::new(64, 64, 1), true, 50_000)
