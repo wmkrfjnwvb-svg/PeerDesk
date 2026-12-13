@@ -1268,6 +1268,21 @@ impl MediaSender {
         })
     }
 
+    // 先前的输入仍等真实回执。原片全部离开发送队列且只有同画面细化时，
+    // 用计入排队折扣的正常份额，不再借用输入额度。
+    fn refining_after_departure(&self) -> bool {
+        let demand = self.frame_demand(self.input_pending);
+        demand.encoder
+            && !demand.changed
+            && !demand.loss_notice
+            && demand.refresh == Refresh::default()
+            && !self.key_pending()
+            && self
+                .recent
+                .back()
+                .is_some_and(|last| last.sent.iter().all(Option::is_some))
+    }
+
     fn resend_after_us(&self) -> u64 {
         let queue = self
             .last_observation()
@@ -1592,7 +1607,6 @@ impl MediaSender {
         self.touch(now);
         self.rtt_us = rtt_us;
         self.governor.on_start(now);
-        self.input_pending = false;
         self.expire_unacked(now);
         // 只给还没有定论的帧留着重传（接收端可能还在收）；已确认、已判丢的不再重传，由接收端的
         // 重传请求和“不再接受的帧号”决定什么时候停。不按“编出来多久”判断：节奏器要把一个大关键帧
@@ -1609,7 +1623,6 @@ impl MediaSender {
                 self.resent.retain(|(frame, _), _| *frame != k.frame);
             }
         }
-        let (lost, feedback) = std::mem::take(&mut self.notes);
         let key_pending = self.key_pending();
         let before = self.scale.permille();
         let scale_permille = self.scale.decide(now, self.rate_bps(), key_pending);
@@ -1619,8 +1632,11 @@ impl MediaSender {
                 self.rate_bps() / 1000
             ));
         }
-        self.refresh = Refresh::default();
+        // 保留所有请求到预算做好为止，开编和只读观察使用同一份需求。
         let plan = self.frame_budget_at(now);
+        let (lost, feedback) = std::mem::take(&mut self.notes);
+        self.refresh = Refresh::default();
+        self.input_pending = false;
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
@@ -1671,7 +1687,9 @@ impl MediaSender {
         );
         // 上一独立帧尚未确认。提前编第一次输入只取一帧的份额，
         // 继续按实际开编间隔统计，不能再次使用等待期间累积的预算。
-        if (self.key_pending() && self.can_follow_repair(now)) || self.awaiting_borrowed_input() {
+        if (self.key_pending() && self.can_follow_repair(now))
+            || (self.awaiting_borrowed_input() && !self.refining_after_departure())
+        {
             plan.borrow_one_frame();
         }
         plan
@@ -5034,8 +5052,7 @@ mod tests {
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
     }
 
-    // 同一份开编快照。过去的参考已经确认，但首张提前输入的回执可能在编码中到达。
-    fn publish_short_input(received: bool) -> (MediaSender, Vec<u8>, Vec<Outgoing>) {
+    fn borrowed_input_in_flight() -> MediaSender {
         let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
         tx.set_reports(true);
         tx.set_fec(Fec::Rs);
@@ -5056,22 +5073,55 @@ mod tests {
         let mut loan = tx.start_frame(Time(2), 180_000);
         loan.burst_limit = Some(loan.budget);
         let input = tx
-            .finish_frame(Time(3), &loan, Some(early(false)), false)
+            .finish_frame(Time(3), &loan, Some(early(false)), true)
             .unwrap();
         for (idx, packet) in input.iter().enumerate() {
             tx.on_packet_sent(Time(4), u32::try_from(idx + 4).unwrap(), packet);
         }
-        let receipt = |floor| Feedback {
+        tx.on_feedback(Time(5), &input_receipt(1));
+        assert!(tx.awaiting_borrowed_input());
+        tx
+    }
+
+    fn input_receipt(floor: u32) -> Feedback {
+        Feedback {
             floor,
             delivered: 1,
             loss_permille: 111,
             ..Feedback::default()
-        };
-        tx.on_feedback(Time(5), &receipt(1));
+        }
+    }
+
+    #[test]
+    fn refinement_budget_distinguishes_new_input_from_encoder_work() {
+        for changed in [true, false] {
+            let mut tx = borrowed_input_in_flight();
+            if changed {
+                tx.screen_changed(Time(65_000));
+            }
+            let now = Time(70_000);
+            let plan = tx.frame_budget_at(now);
+            let job = tx.start_frame(now, 180_000);
+            assert_eq!(job.budget, plan.frame.bytes);
+            assert_eq!(job.burst_limit, plan.burst_limit);
+            assert!(tx.awaiting_borrowed_input(), "静止不能结算在途输入");
+            if changed {
+                assert_eq!(job.burst_limit, Some(plan.encoder.bytes));
+            } else {
+                assert_eq!(job.burst_limit, None, "上一份输入已发完，仅有细化工作");
+                assert!(job.budget > plan.encoder.bytes);
+            }
+        }
+    }
+
+    // 同一份开编快照。过去的参考已经确认，但首张提前输入的回执可能在编码中到达。
+    fn publish_short_input(received: bool) -> (MediaSender, Vec<u8>, Vec<Outgoing>) {
+        let mut tx = borrowed_input_in_flight();
+        tx.screen_changed(Time(65_000));
         let job = tx.start_frame(Time(70_000), 180_000);
         assert!(job.burst_limit.is_some() && tx.awaiting_borrowed_input());
         if received {
-            tx.acknowledge(Time(100_000), &receipt(2));
+            tx.acknowledge(Time(100_000), &input_receipt(2));
             assert!(!tx.awaiting_borrowed_input());
         }
         let payload = FrameHeader {
