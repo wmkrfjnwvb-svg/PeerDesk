@@ -777,6 +777,15 @@ impl Reassembler {
         })
     }
 
+    /// 过了普通期限、只为已请求的恢复保留的帧，继续接受补片但不再追加请求。
+    /// 不改变缺片检查的唤醒和进度。其他帧的原有请求照常进入本轮反馈。
+    #[cfg(feature = "h264-grace-report")]
+    pub(crate) fn awaiting_prior_repair(&self, now: Time, id: u32) -> bool {
+        self.pending.get(&id).is_some_and(|p| {
+            now.since(p.last_seen) >= self.deadline_us && self.can_finish_reference(id, p, now)
+        })
+    }
+
     /// 作废没有进展的帧，返回它们的帧号。
     ///
     /// 按“多久没收到新分片”判断，而不是按“第一个分片到了多久”：窄带宽上一个关键帧可能要

@@ -2445,6 +2445,8 @@ impl MediaReceiver {
     pub fn feedback_datagram(&mut self, now: Time) -> Vec<u8> {
         let feedback = self.feedback(now);
         let mut nacks = self.nacks(now, MAX_NACKS);
+        #[cfg(feature = "h264-grace-report")]
+        nacks.retain(|&(id, _)| !self.reassembler.awaiting_prior_repair(now, id));
         self.stats.nacks_sent = self
             .stats
             .nacks_sent
