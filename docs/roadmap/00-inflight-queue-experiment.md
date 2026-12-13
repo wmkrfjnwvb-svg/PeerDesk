@@ -32,7 +32,7 @@ ms-02683 / 4 在 4706 ms 报告排队 17679 µs，按 51 ms 往返推算的在�
 
 另外两个世界除墙钟外与主线归档逐列相同。ms-02683 / 4 实验指纹 `d97120b357f21169`，ms-05729 / 11 为 `8ab2ff7826d58bb4`。两个世界的 batch、trace 和 run_recorded 指纹一致。
 
-## 为什么停止
+## 恢复后连续 69 帧太小
 
 本实验和[单批窗口实验](00-one-batch.md)共享假设，即单独收紧单批提速后的在途窗口可以减少冻结并保住码率。两种实现都退在相同的两项码率中位数。停止沿用此假设。三个决定需分开检查，FrameCc 负责样本资格，MediaSender 负责每帧字节和在途放行，编码器决定实际产物大小。先看恢复阶段证据供给。
 
@@ -67,4 +67,33 @@ do
 done
 ```
 
-精确时间和结论由同一 release 库的 `run_recorded(&world.scenario)` 导出，按 `Recording::parse(&bytes)` 的 `measures()` 顺序读取。筛选 `!m.probe`，保留 `at`、帧号、发送数、到达数、跨度、判定及容量前后值。trace 自带的 features.csv 以整毫秒显示时刻。
+trace 的 features.csv 以整毫秒显示时刻。要核对微秒时刻和连续 69 次 TooSmall，在同一 shell 用刚构建的库读取发送端测量。每个库应只有一个匹配的产物。核对标准错误里的指纹与 batch 一致后，再按帧号查输出。
+
+```bash
+cat > "$d/measure.rs" <<'RS'
+use peerdesk_core::record::Recording;
+use peerdesk_e2e::world::World;
+use std::path::Path;
+
+fn main() -> Result<(), String> {
+    let path = std::env::args().nth(1).ok_or("缺少世界文件")?;
+    let w = World::load(Path::new(&path)).map_err(|e| e.to_string())?;
+    let (o, bytes) = peerdesk_e2e::run_recorded(&w.scenario).map_err(|e| e.to_string())?;
+    eprintln!("{:016x}", peerdesk_e2e::fingerprint(&o));
+    let rec = Recording::parse(&bytes).map_err(|e| format!("{e:?}"))?;
+    for (at, m) in rec.measures().filter(|(_, m)| !m.probe) {
+        println!("{at} {m:?}");
+    }
+    Ok(())
+}
+RS
+deps="$CARGO_TARGET_DIR/release/deps"
+core=("$deps"/libpeerdesk_core-*.rlib)
+e2e=("$deps"/libpeerdesk_e2e-*.rlib)
+rustc --edition=2021 -C panic=abort -C opt-level=2 "$d/measure.rs" -L "dependency=$deps" \
+  --extern "peerdesk_core=${core[0]}" --extern "peerdesk_e2e=${e2e[0]}" -o "$d/measure"
+for h in 513f2901ec789db8 c8699f6bd667384b
+do
+  "$d/measure" "$d/worlds/$h.world" > "$d/$h/measures.txt"
+done
+```
