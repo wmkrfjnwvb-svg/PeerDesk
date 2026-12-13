@@ -30,6 +30,53 @@ struct Arrival {
     bytes: u64,
 }
 
+/// 逐包报告中的原片缺口。缺口不是最终判丢，不能送给容量或参考帧控制。
+#[derive(Default)]
+pub(crate) struct Holes {
+    since: Time,
+    reports: BTreeMap<(Time, u32), bool>,
+}
+
+impl Holes {
+    pub(crate) fn since(since: Time) -> Self {
+        Self {
+            since,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn reported(&mut self, now: Time, packets: &[PacketResult]) {
+        for packet in packets {
+            let sent = packet.sent;
+            if sent.kind != PacketKind::Media
+                || sent.frame.is_none()
+                || sent.send_time < self.since
+                || sent.send_time > now
+            {
+                continue;
+            }
+            self.reports
+                .entry((sent.send_time, sent.seq))
+                .or_insert(packet.recv_time.is_none());
+            if self.reports.len() > MAX_REPORT_PACKETS {
+                self.reports.pop_first();
+            }
+        }
+    }
+
+    /// 报告自身通常要等一轮往返。只再留一轮往返的原片，不按报告抵达时间续期。
+    pub(crate) fn permille(&self, now: Time, rtt_us: u64) -> Option<u16> {
+        let from = Time(now.micros().saturating_sub(rtt_us.saturating_mul(2)));
+        let mut reported = 0;
+        let mut missing = 0;
+        for (_, &hole) in self.reports.range((from, 0)..=(now, u32::MAX)) {
+            reported += 1_u32;
+            missing += u32::from(hole);
+        }
+        u16::try_from((missing * 1000).checked_div(reported)?).ok()
+    }
+}
+
 /// 按发送时间保留至多一份最大报告大小的原包。由已去重的发送历史喂入。
 #[derive(Debug, Default)]
 pub struct Window {

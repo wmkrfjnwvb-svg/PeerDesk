@@ -32,6 +32,7 @@ pub(super) struct Network {
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
     delivery: Option<delivery::Window>,
+    holes: Option<delivery::Holes>,
     last: Option<Observation>,
     rate_seen: Option<Time>,
 }
@@ -42,6 +43,7 @@ impl Network {
             estimator,
             history: SendHistory::new(),
             delivery: None,
+            holes: None,
             last: None,
             rate_seen: None,
         }
@@ -69,6 +71,9 @@ impl Network {
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self.history.resolve(report);
             if let Some(window) = &mut self.delivery {
+                window.reported(now, &packets);
+            }
+            if let Some(window) = &mut self.holes {
                 window.reported(now, &packets);
             }
             self.estimator.on_report(now, &packets, rtt_us);
@@ -136,7 +141,16 @@ impl Network {
         self.delivery.get_or_insert_with(delivery::Window::default);
     }
 
+    pub fn track_holes(&mut self, since: Option<Time>) {
+        self.holes = since.map(delivery::Holes::since);
+    }
+
+    pub fn original_holes(&self, now: Time, rtt_us: u64) -> Option<u16> {
+        self.holes.as_ref()?.permille(now, rtt_us)
+    }
+
     pub fn path_changed(&mut self, now: Time) {
+        self.track_holes(None);
         if let Some(window) = &mut self.delivery {
             window.change_path(now);
         }

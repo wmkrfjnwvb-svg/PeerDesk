@@ -1774,6 +1774,14 @@ impl MediaSender {
                 header,
             });
         }
+        let borrowed =
+            !encoded.key && job.burst_limit.is_some() && self.last_frame == self.last_key;
+        // 提前发布的输入开启一条受限参考链。只观察这条链交网后的原片。
+        if encoded.key {
+            self.network.track_holes(None);
+        } else if borrowed && self.reports && self.fec == Fec::Rs && self.codec == Codec::H264 {
+            self.network.track_holes(Some(now));
+        }
         let parity = match self.fec {
             Fec::Xor => parity_for(&packets, self.fec_permille()),
             Fec::Rs => {
@@ -1815,8 +1823,7 @@ impl MediaSender {
             frame: frame_id,
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)
-            } else if !encoded.key && job.burst_limit.is_some() && self.last_frame == self.last_key
-            {
+            } else if borrowed {
                 // 这项任务已在开编时取得额度。编码期间的确认可以结清旧参考，
                 // 不能结清还没发布的新帧。后续受限任务也不会再次借用。
                 FollowingCapture::Borrowed
@@ -2018,10 +2025,14 @@ impl MediaSender {
     /// （丢包低于 1% 时不加，最多 33%），大部分丢包当场补回，不用等重传。
     #[must_use]
     pub fn fec_permille(&self) -> u16 {
-        budget::fec_permille(
-            self.network.profile().fec_permille,
-            self.last_observation().map(|o| o.feedback),
-        )
+        let mut feedback = self.last_observation().map(|o| o.feedback);
+        if let (Some(current), Some(holes)) = (
+            &mut feedback,
+            self.network.original_holes(self.clock, self.rtt_us),
+        ) {
+            current.loss_permille = current.loss_permille.max(holes);
+        }
+        budget::fec_permille(self.network.profile().fec_permille, feedback)
     }
 
     fn budget_inputs(&self) -> budget::Inputs {
