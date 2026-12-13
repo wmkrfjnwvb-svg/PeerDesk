@@ -46,13 +46,25 @@ impl Window {
         }
     }
 
-    /// 逐包回执可能从中途开始，或者最早的原片已不在新鲜样本内。
-    pub(crate) fn covers_start(&self, sample: Evidence, first_seq: u32) -> bool {
-        self.history.len() == sample.packets
-            && self
-                .history
-                .first_key_value()
-                .is_some_and(|(&(_, seq), _)| seq == first_seq)
+    /// 整份开头反馈丢失后，只有新鲜、连续、逐片交网的独立窗口可走原探测。
+    /// 这类窗口没有同刻发出的首批，不能获得额外的分段放行。
+    pub(crate) fn has_start_or_paced_sample(&self, sample: Evidence, first_seq: u32) -> bool {
+        if self.history.len() != sample.packets {
+            return false;
+        }
+        let mut packets = self.history.iter();
+        let Some((&(mut sent, mut seq), first)) = packets.next() else {
+            return false;
+        };
+        if seq == first_seq {
+            return true;
+        }
+        let mut arrived = first.received;
+        packets.all(|(&(next, id), packet)| {
+            let paced = next > sent && seq.checked_add(1) == Some(id) && packet.received > arrived;
+            (sent, seq, arrived) = (next, id, packet.received);
+            paced
+        })
     }
 
     /// 首批同刻交网时，把批内序列化和之后原包的接收跨度分开计。

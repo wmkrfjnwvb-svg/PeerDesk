@@ -83,11 +83,11 @@ impl Prefix {
         if sample.send_us < START_PROBE_SPAN_US {
             return;
         }
-        // 首批陈旧或开头的回执整份遗失时，余下短窗也不能作为新一轮探测的证明。
+        // 首批陈旧或只看到同刻突发的后半段时，不允许按残缺窗口探高。
         if self.since.is_none() {
             self.loss |= self
                 .first_original
-                .is_some_and(|seq| !self.window.covers_start(sample, seq));
+                .is_some_and(|seq| !self.window.has_start_or_paced_sample(sample, seq));
         }
         // 缺片只禁止这个窗口探高。后续必须有新交网的一整窗原片，不能复用旧收据。
         // 若发现排队增长，整张首图不再探高。不能按幸存原片的吞吐再扣一次重传占用。
@@ -204,6 +204,19 @@ mod tests {
         stale.original_sent(37);
         stale.observe(Time(1_000_001), &packets);
         assert_eq!(stale.pace, 875_000);
+    }
+
+    #[test]
+    fn missing_batch_does_not_discard_a_fresh_independent_paced_window() {
+        let mut packets = report(100_000, 10_000);
+        for packet in &mut packets {
+            packet.sent.seq += 6;
+        }
+        let mut f = Prefix::new(875_000, 100_000, 30_000_000, 250_000);
+        f.original_sent(0);
+        f.observe(Time(360_000), &packets);
+        // 早先的突发没有计入。后面五片按独立时钟均匀交网，保留原有探测。
+        assert_eq!(f.pace, 1_750_000);
     }
 
     #[test]
