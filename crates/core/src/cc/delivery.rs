@@ -81,6 +81,35 @@ impl Window {
             .then_some(start)
     }
 
+    /// 从最新原片逆推，取能证明收缩的最短连续区间。遇到缺口立即停止。
+    /// 仅返回最早交网时刻供判龄，不把接收端的压缩换算成可用速度。
+    pub(crate) fn contraction(
+        &self,
+        from: Time,
+        current_start: Time,
+        required_us: u64,
+    ) -> Option<Time> {
+        let (&(last, mut expected), tail) = self.history.last_key_value()?;
+        let mut first_recv = tail.received;
+        let mut last_recv = tail.received;
+        for (&(sent, seq), packet) in self.history.range((from, 0)..).rev() {
+            if seq != expected || packet.frame != tail.frame {
+                return None;
+            }
+            first_recv = first_recv.min(packet.received);
+            last_recv = last_recv.max(packet.received);
+            let receive_us = last_recv.since(first_recv);
+            if sent < current_start
+                && receive_us >= MIN_SPAN_US
+                && last.since(sent) > receive_us.saturating_add(required_us)
+            {
+                return Some(sent);
+            }
+            expected = seq.checked_sub(1)?;
+        }
+        None
+    }
+
     /// 首批同刻交网时，把批内序列化和之后原包的接收跨度分开计。
     /// 两段都扣掉已经到达的首包，只取两者较慢的实测速率，不推算空闲容量。
     pub(crate) fn initial_service(&self, sample: Evidence) -> Option<u64> {

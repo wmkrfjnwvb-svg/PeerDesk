@@ -32,21 +32,41 @@ struct Grant {
 #[derive(Debug)]
 struct Constraint {
     growth_us: u64,
+    after: Time,
     confirm_until: Option<Time>,
 }
 
 impl Constraint {
     /// 压缩只允许复查，不能直接升速。再有一整窗独立交网的正常交付才解除。
-    fn cleared(&mut self, now: Time, sample: Evidence, complete_start: Option<Time>) -> bool {
+    fn cleared(
+        &mut self,
+        now: Time,
+        sample: Evidence,
+        complete_start: Option<Time>,
+        originals: &Window,
+    ) -> bool {
         let pending = self.confirm_until.take();
         let Some(start) = complete_start else {
             return false;
         };
         let shrink = sample.send_us.saturating_sub(sample.receive_us);
-        if shrink > self.growth_us.saturating_add(MIN_SPAN_US) {
-            self.confirm_until = Some(start.plus(START_PROBE_MAX_US));
+        if shrink <= MIN_SPAN_US && pending.is_some_and(|until| now <= until) {
+            return true;
         }
-        shrink <= MIN_SPAN_US && pending.is_some_and(|until| now <= until)
+        let required = self.growth_us.saturating_add(MIN_SPAN_US);
+        // 只在判断积压是否消退时补看跨决策窗的连续在途回执。
+        // 它们不进入速率，也不能充当下一次独立确认。
+        let proof = if shrink > required {
+            Some(start)
+        } else {
+            let floor = Time(now.micros().saturating_sub(START_PROBE_MAX_US));
+            originals.contraction(self.after.plus(1).max(floor), start, required)
+        };
+        if let Some(at) = proof {
+            self.confirm_until = Some(at.plus(START_PROBE_MAX_US));
+            self.after = now;
+        }
+        false
     }
 }
 
@@ -143,6 +163,7 @@ impl Prefix {
         if sample.receive_us > sample.send_us.saturating_add(MIN_SPAN_US) {
             let growth_us = sample.receive_us - sample.send_us;
             self.constraint = Some(Constraint {
+                after: now,
                 growth_us: self
                     .constraint
                     .as_ref()
@@ -182,7 +203,7 @@ impl Prefix {
             } else {
                 self.window.continuous_start(sample)
             };
-            if !c.cleared(now, sample, start) {
+            if !c.cleared(now, sample, start, &self.originals) {
                 return;
             }
             self.constraint = None;
@@ -439,6 +460,30 @@ mod tests {
             f.observe(Time(600_000), &paced_window(310_000, 3_000, 5));
             f.observe(Time(now), &sample);
             assert_eq!(f.pace, limited);
+        }
+    }
+
+    #[test]
+    fn continuous_inflight_receipts_can_show_a_slow_drain_without_buying_pace() {
+        for hole in [true, false] {
+            let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+            f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+            let limited = f.pace;
+            // 每个决策窗只收缩 8 ms，连续的收据显示总收缩 64 ms。
+            let mut history = Vec::new();
+            for i in 0..33u32 {
+                let mut p = paced_window(310_000 + u64::from(i) * 10_000, 10_000, 5 + i)[0];
+                p.recv_time = Some(Time(510_000 + u64::from(i) * 8_000));
+                history.push(p);
+            }
+            f.observe(Time(580_000), &history[..5]);
+            if hole {
+                history.remove(26);
+            }
+            f.observe(Time(810_000), &history[5..]);
+            assert_eq!(f.pace, limited);
+            f.observe(Time(1_100_000), &paced_window(820_000, 10_000, 38));
+            assert_eq!(f.pace, if hole { limited } else { 2 * limited });
         }
     }
 
