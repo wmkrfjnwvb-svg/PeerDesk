@@ -167,3 +167,52 @@ done
 python3 -IB scripts/phase_diagnostics.py "$tmp"/{7ebd23e5,50d0c69}.csv > "$tmp/changes.csv"
 python3 -IB scripts/compare_desktop_metrics.py "$tmp"/{7ebd23e5,50d0c69}.csv
 ```
+
+## 延长观察后，缺的是补片还是有效反馈
+
+从 [ae3b6a4](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/ae3b6a4) 出发。这个版本给 50d0c69 加了逐片和编码跟踪，短窗和延长共 12 场的阶段表、逐帧表分别逐字节相同。下表每个实验只变更一处决策。退步按相对 7ebd23e5 的可比指标计，同一阶段字节和码率不重复计。缺值另外列出。原版 05604 滚动的延长段没有 sharp_ms，所有延长组严格比较都会拒绝。
+
+|候选|静态八场退步|短窗六场退步 / 缺值|延长六场退步 / 缺值|延长总字节|冻结|停手后 <500 ms 达标|
+|---|---:|---:|---:|---:|---:|---:|
+|7ebd23e5|基准|基准|基准|13,450,582|12|0/6|
+|50d0c69|0|0 / 0|37 / 3|13,084,529|10|0/6|
+|[6875e1c](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/6875e1c)|7|11 / 5|32 / 6|10,938,932|11|2/6|
+|[640472f](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/640472f)|19|18 / 0|25 / 1|9,753,359|10|3/6|
+|[ec98841](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/ec98841)|0|0 / 0|34 / 2|13,137,994|10|0/6|
+
+同一个 00309 的两条轨迹在 11 秒后有不同的失败顺序。滚动时第 52 帧缺五片，反馈 321 到 324 没有在发送端处理，325 在 11,390,103 µs 才生效，五个补片约在 11,484 至 11,486 ms 到达，已过接收期限。拖动时第 53 帧在 11,516,110 µs 收到首片，第一次发出的四个补片全丢。第 54 帧在 11,727,240 µs 才有首片，第 53 帧已在约 11,780 ms 失效，下一轮四个补片在约 11,924 至 11,927 ms 到达。接收端发出请求和发送端收到请求是两件事。
+
+```mermaid
+sequenceDiagram
+    participant R as 接收端组帧
+    participant F as 反馈链路
+    participant S as 发送端
+    participant P as 节奏器
+    R->>F: 帧号 缺片与区间统计
+    alt 反馈未抵达
+        F--xS: 只有生成时间
+    else 已处理
+        F->>S: 可含确认和缺片但区间没收到数据
+        S->>S: 查发送历史与本轮额度
+        S->>P: 交出获准补片
+        P->>R: 实发后仍可能丢失或过期
+    end
+    R->>R: 分开核对组齐 参考可解码与真正显示
+```
+
+6875e1c 在已看到直接后继且确实请求缺片时，只从第一次请求另给一段等待，原来的硬期限仍在。00309 拖动首处分歧提前到 3.5 秒的报告 85。报告 77 请求过第 13 帧，3,503,524 和 3,504,292 µs 到达的符号让第 14 帧得以显示。之后的整条轨迹已变，不能把尾段差异直接归给 53。切窗出现零显示阶段，拒绝。
+
+640472f 在协商逐包报告的 H.264 RS 分片时允许沿用一个往返内的非空区间丢包率。非空且零损的新报告覆盖旧值，沉默不能续期，换路清空。原始区间和编码预算公式不改。00309 首差是第 8 帧，九个原片的校验从两片增到三片。延长六场都在 254.780 至 678.814 ms 恢复，62 次输入有 52 次更快，10 次更慢都在 05604 滚动，该场最慢从 680.723 变为 791.746 ms。25 格退步中有 15 格发生在操作之前。不能由尾段改善推断第 52 帧的直接原因。
+
+ec98841 只让已发布画面之后的真实变化开放一个往返的沿用机会。静态、短窗阶段和实显文件均与 50d0c69 逐字节相等。延长组 00309 滚动在 2,524.662 ms 恢复，拖动仍未恢复。62 次输入 40 次更快、22 次更慢。两轮共同假设是最后一个短区间可以代表下一帧的原片风险。区间统计把原片、校验、重传和探测混在一起，而且延迟的旧报告也可能刷新它。下一轮分开处理发送历史、回程反馈、纠错预算与接收端等待，先只读核对实际交网的原片。三个实验均不合入。
+
+复验沿用上面的输入生成命令。在实验室根目录设置 e 和 tmp 后，每个版本在独立工作树构建和运行二进制。最后两条 Python 命令回到实验室根目录执行。只有 6875e1c 增加 `--features peerdesk-core/h264-dependent-repair`。归档以提交短号和组名命名，`static`、`early`、`tail` 各保留阶段和逐帧两张表。
+
+```bash
+cargo build --locked --release -p peerdesk-e2e --example desktop_metrics --example trace
+bin="${CARGO_TARGET_DIR:-target}/release/examples"
+"$bin/desktop_metrics" --temporal --frames "$tmp/shown.csv" "$tmp"/tail/*.world > "$tmp/current.csv"
+"$bin/trace" --temporal --departures --encode "$tmp"/tail/*00309*drag*.world "$tmp/drag"
+python3 -IB scripts/retry_evidence.py "$tmp/drag"
+python3 -IB scripts/paired_input.py "$e/7ebd23e5-tail-frames.csv.gz" "$e/640472f-tail-frames.csv.gz"
+```
