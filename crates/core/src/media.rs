@@ -1485,7 +1485,32 @@ impl MediaSender {
         self.network.set_profile(profile);
     }
 
+    /// 未得到前向交付证明时，用配置下限一份反馈间隔可传的字节限制单包串行开销。
+    /// 只调整未来的切片，不改路径 MTU、整帧预算或已入队分片的边界。
+    fn recovery_payload(&self, max: usize, bytes: usize) -> usize {
+        if self.network.unconfirmed_after.is_none() {
+            return max;
+        }
+        let wire = self.cfg.min_bps.saturating_mul(RESEND_WINDOW_US / 2) / 8_000_000;
+        let headers = HEADER_LEN + VIDEO_HEADER_LEN + RS_PARITY_PREFIX;
+        let cap = usize::try_from(wire)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(headers);
+        // 原片编号不能侵入进度标记，第一片保留完整帧头。
+        cap.max(bytes.div_ceil(usize::from(PROGRESS - 1)))
+            .max(crate::video::FRAME_HEADER_LEN)
+            .min(max)
+    }
+
     fn lost(&mut self, frame_id: u32) {
+        if self
+            .network
+            .first
+            .as_ref()
+            .is_some_and(|p| p.frame == frame_id && p.unreported())
+        {
+            self.network.unconfirmed_after = Some(frame_id);
+        }
         if frame_id == 1
             || self
                 .network
@@ -1810,6 +1835,7 @@ impl MediaSender {
             .saturating_sub(VIDEO_HEADER_LEN)
             // 按较长的 RS 校验分片头留出空间（异或的短 2 字节，不另算）
             .saturating_sub(RS_PARITY_PREFIX);
+        let max = self.recovery_payload(max, encoded.payload.len());
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
@@ -2262,6 +2288,14 @@ impl MediaSender {
         }
         while let Some(id) = self.flight.take_through(feedback.floor) {
             let delivered = feedback.confirms(id);
+            if delivered
+                && self
+                    .network
+                    .unconfirmed_after
+                    .is_some_and(|expired| id > expired)
+            {
+                self.network.unconfirmed_after = None;
+            }
             if self.network.first.as_ref().is_some_and(|p| p.frame == id) {
                 self.network.first_receipt = self
                     .network
@@ -4626,6 +4660,58 @@ mod tests {
         assert_eq!(tx.recent[0].packets.len(), 2);
         tx.on_packet_sent(Time(10), 1, &packets[0]);
         (tx, packets)
+    }
+
+    #[test]
+    fn silent_first_expiry_limits_next_packet_until_a_new_receipt() {
+        let (mut tx, packets) = incomplete_start();
+        tx.on_packet_sent(Time(20), 2, &packets[1]);
+        assert_eq!(tx.flight.take_through(1), Some(1));
+        tx.lost(1);
+        let next = tx.start_frame(Time(3_500_000), 180_000);
+        let encoded = EncodedFrame {
+            payload: FrameHeader {
+                codec: Codec::H264,
+                key: true,
+                width: 720,
+                height: 450,
+            }
+            .frame(&[1; 1800]),
+            key: true,
+            qp: Some(25),
+        };
+        let out = tx
+            .finish_frame(Time(3_600_000), &next, Some(encoded), true)
+            .unwrap();
+        let budget = tx.cfg.min_bps * (RESEND_WINDOW_US / 2) / 8_000_000;
+        assert!(out
+            .iter()
+            .all(|p| (p.body.len() + HEADER_LEN) as u64 <= budget));
+        assert!(out.len() > packets.len());
+        let report = |seq| ArrivalReport {
+            base_seq: seq,
+            arrivals: vec![Some(Time(10))],
+        };
+        tx.network
+            .feedback(Time(3_610_000), Some(&report(2)), 180_000);
+        assert_eq!(tx.network.unconfirmed_after, Some(1));
+        tx.on_packet_sent(Time(3_620_000), 3, &out[0]);
+        tx.network
+            .feedback(Time(3_900_000), Some(&report(3)), 180_000);
+        assert_eq!(tx.network.unconfirmed_after, None);
+        assert_eq!(tx.recovery_payload(1162, 1800), 1162);
+    }
+
+    #[test]
+    fn reported_but_incomplete_first_does_not_shorten_future_packets() {
+        let (mut tx, _) = incomplete_start();
+        let arrival = ArrivalReport {
+            base_seq: 1,
+            arrivals: vec![Some(Time(20))],
+        };
+        tx.network.feedback(Time(100_000), Some(&arrival), 180_000);
+        tx.lost(1);
+        assert_eq!(tx.network.unconfirmed_after, None);
     }
 
     #[test]

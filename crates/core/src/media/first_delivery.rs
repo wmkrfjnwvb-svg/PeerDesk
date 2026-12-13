@@ -189,6 +189,10 @@ impl Prefix {
         self.account(packet.send_time, packet.size);
     }
 
+    pub fn unreported(&self) -> bool {
+        self.first_original.is_some() && self.newest_ack.is_none()
+    }
+
     pub fn incomplete(&self, originals: usize) -> bool {
         self.submitted < originals
     }
