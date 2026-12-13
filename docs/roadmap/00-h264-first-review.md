@@ -45,3 +45,35 @@ b1efac8 对新加的跨突发复核保留前窗最慢原片的时间戳。独立
 ```sh
 python3 -B scripts/first_transfer.py "$out"/*
 ```
+
+## 新种子复验
+
+固定前 48 种路径，分别改用种子 2 至 21，共 960 个输入。它们来自同一批开发路径，不能代替独立网络留出或整机测量。用 desktop_metrics 的实际显示事件计算[第一眼](evidence/2026-12-13/h264-first-clocks/seeds-per-world.csv.gz)。首幅已经过期、没有画面、先模糊再变清晰均计失败。
+
+|版本|首幅仍为当前且三秒内达到 36 dB|首幅仍为当前且一秒内达到 38 dB|旧首图|无图|可见首幅中位数 ms|
+|---|---:|---:|---:|---:|---:|
+|v1 加观察 203444f|0|0|880|0|213.380|
+|3ad5797|529|201|0|82|2734.604|
+|e28e5b9|558|200|0|82|2658.548|
+|b1efac8|560|203|0|82|2652.509|
+
+[汇总表](evidence/2026-12-13/h264-first-clocks/seeds-summary.csv.gz)的 v1 有 239 场后来在三秒内显示当前源且达到 36 dB。第一眼仍为零。三个原尺寸实验均有 960 场首显晚于 v1 或缺失、186 场总发量增加。[逐场对照](evidence/2026-12-13/h264-first-clocks/seeds-v1-regressions.csv.gz)按相同世界哈希配对。
+
+另用 trace 逐包单独回放三个实验版本。按[交网和组装记录](evidence/2026-12-13/h264-first-clocks/seeds-transfer.csv.gz)对照 3ad5797，e28e5b9 有 47 场提前、7 场推迟收齐。b1efac8 有 47 场提前、5 场推迟，最差是种子 17、7 ms 编码、180 ms 往返的 bounce，慢 2.027 ms。16 场首图增加发量，最多 133,106 B。跨窗复核修好了原种子的反例，没能消除所有短暂回升的退步。[逐项统计](evidence/2026-12-13/h264-first-clocks/seeds-trace-summary.csv.gz)保留无图与真实显示的波动。两轮实显值不可混用。
+
+复现时在 203444f 编译 desktop_metrics，三个实验提交均以 `--features h264-main-lab` 构建两个示例。先在记录分支生成每个种子的 48 个文件。每次调用只传同一目录的文件，v1 去掉 `--native-start`。按[前述命令](00-h264-first-clocks.md#复验)重放 trace 并用 `scripts/first_transfer.py` 取交网摘要。
+
+```sh
+d=docs/roadmap/evidence/2026-12-13/h264-first-clocks
+root=$(mktemp -d)
+for seed in $(seq 2 21)
+do
+    mkdir "$root/$seed"
+    for w in "$d"/worlds/*.world
+    do
+        sed "s/^seed 1$/seed $seed/" "$w" > "$root/$seed/$(basename "$w")"
+    done
+    "$METRICS" --native-start --frames "$root/$seed/frames.csv" \
+        "$root/$seed"/*.world > "$root/$seed/metrics.csv"
+done
+```
