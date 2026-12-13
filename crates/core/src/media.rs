@@ -1195,7 +1195,21 @@ impl MediaSender {
         let recent_us = self.rtt_us.saturating_add(IN_FLIGHT_RECENT_US);
         let recent = self.flight.recent_bytes(now, recent_us);
         // 最近的关键帧还没确认：之后的帧都依赖它，发了也解不了，先等它送到。
-        recent > by_rate.max(floor) || (self.key_pending() && !self.can_follow_repair(now))
+        recent > by_rate.max(floor)
+            || (self.key_pending() && !self.can_follow_repair(now))
+            || self.input_slot_busy(now)
+    }
+
+    // 提前输入借的是一帧的交网机会。编码耗时不算网络已经服务，
+    // 首片真正交网一拍后归还；提前收到这帧的回执则立即归还。
+    fn input_slot_busy(&self, now: Time) -> bool {
+        self.recent.back().is_some_and(|k| {
+            k.following == FollowingCapture::Borrowed
+                && self.flight.contains(k.frame)
+                && k.sent.iter().flatten().min().is_none_or(|first| {
+                    now.since(*first) < 1_000_000 / u64::from(self.fps().max(1))
+                })
+        })
     }
 
     // 只缩短排在同源修复之后的第一次输入等待。仍受原在途字节、节奏器和帧率限制，
