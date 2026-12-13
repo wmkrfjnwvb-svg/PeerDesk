@@ -383,6 +383,14 @@ impl QpControl {
         }
     }
 
+    #[cfg(feature = "h264-scaled-cost")]
+    pub(crate) fn prepare_refinement(&mut self, reduced: bool) {
+        // 原尺寸使用整图成本模型，旧的缩放阶段报价不能带入下一次变化。
+        if !reduced {
+            self.background = Background::Anchor;
+        }
+    }
+
     #[cfg(feature = "h264-refine-debt")]
     pub(crate) fn settle_refinement(&mut self, allowed: u64) {
         // 用同一帧开编时的发送额度结算。额度内的预测偏差不应收紧下一步。
@@ -638,9 +646,8 @@ mod tests {
 
     const P720: u64 = 1280 * 720;
 
-    #[cfg(feature = "h264-refine-debt")]
-    #[test]
-    fn an_underestimate_inside_the_wire_allowance_creates_no_debt() {
+    #[cfg(any(feature = "h264-scaled-cost", feature = "h264-refine-debt"))]
+    fn underestimated_step() -> (QpControl, u64) {
         let mut c = QpControl::new(MAX_QP);
         c.set_refine_step(Some(200_000));
         let key = c.key_bytes(P720, 45);
@@ -654,6 +661,25 @@ mod tests {
         );
         let bytes = (c.key_bytes(P720, 43) - key) * 3;
         c.on_frame(Kind::Refine, bytes, 43, P720, Coded::Unchanged);
+        (c, bytes)
+    }
+
+    #[cfg(feature = "h264-scaled-cost")]
+    #[test]
+    fn the_scaled_quote_is_retired_before_the_first_native_decision() {
+        let (mut c, _) = underestimated_step();
+        c.prepare_refinement(true);
+        assert!(c.price_step(1000) > 1000);
+        c.prepare_refinement(false);
+        assert_eq!(c.price_step(1000), 1000);
+        c.prepare_refinement(true);
+        assert_eq!(c.price_step(1000), 1000);
+    }
+
+    #[cfg(feature = "h264-refine-debt")]
+    #[test]
+    fn an_underestimate_inside_the_wire_allowance_creates_no_debt() {
+        let (mut c, bytes) = underestimated_step();
         let mut exceeded = c.clone();
         exceeded.settle_refinement(bytes - 1);
         assert!(exceeded.price_step(1000) > 1000);

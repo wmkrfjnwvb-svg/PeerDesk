@@ -2051,6 +2051,9 @@ impl H264Encoder {
         let cap = self.wide_cap(self.bps);
         self.qp.set_cap(cap);
         self.qp.set_refine_step(self.refine_step());
+        #[cfg(feature = "h264-scaled-cost")]
+        self.qp
+            .prepare_refinement(self.scale_permille < peerdesk_core::scale::FULL_PERMILLE);
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
         let choice = match self.coarse_qp.take() {
