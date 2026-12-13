@@ -303,6 +303,8 @@ pub enum StageDisposition {
 #[derive(Debug, Clone)]
 struct Kept {
     frame: u32,
+    /// 这一帧开编时使用的链路目标。发布与确认之间可能已经重新估计。
+    link_bps: u64,
     /// 首次交给节奏器的时刻。重传请求会刷新判丢计时，但不能改变完整交付耗时。
     published: Time,
     /// 编码帧本身的长度，不含分片头、纠错和重传。
@@ -588,6 +590,8 @@ pub struct MediaSender {
     network: Network,
     /// 未结算帧只在这里保留，重传数据由 recent 单独持有。
     flight: flight::Flight,
+    /// 最近一次按帧号正向结算的 H.264 任务使用的目标，不能当作容量样本。
+    confirmed_target_bps: Option<u64>,
     last_frame: u32,
     last_key: u32,
     stats: SenderStats,
@@ -685,6 +689,7 @@ impl MediaSender {
             last_key: 0,
             stats: SenderStats::default(),
             recent: VecDeque::new(),
+            confirmed_target_bps: None,
             stage_identities: None,
             resent: BTreeMap::new(),
             rtt_us: 0,
@@ -1174,9 +1179,12 @@ impl MediaSender {
         let recent = self
             .flight
             .recent_bytes(now, Admission::recent_us(self.rtt_us));
+        // 速率窗的扩张等到有一帧在新目标下交付。缩窗、两帧下限与开编预算照常。
+        let target = self.rate_bps();
         Admission::new(
             self.rtt_us,
-            self.rate_bps(),
+            self.confirmed_target_bps
+                .map_or(target, |bps| bps.min(target)),
             self.frame_budget(),
             recent,
             self.key_pending(),
@@ -1687,6 +1695,7 @@ impl MediaSender {
             .collect();
         self.recent.push_back(Kept {
             frame: frame_id,
+            link_bps: job.link_bps,
             published: now,
             bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
@@ -2072,9 +2081,12 @@ impl MediaSender {
             Some(encoder) => encoder.on_feedback(feedback.floor, feedback.delivered),
             None => self.notes.1 = Some((feedback.floor, feedback.delivered)),
         }
+        let mut newest_delivery = None;
         while let Some(id) = self.flight.take_through(feedback.floor) {
             let delivered = feedback.confirms(id);
-            if !delivered {
+            if delivered {
+                newest_delivery = Some(id);
+            } else {
                 self.lost(id);
             }
             // 关键帧送到了：从发出到确认用了多久，是这条链路真实速度的直接测量（见 crate::scale）
@@ -2084,6 +2096,14 @@ impl MediaSender {
                 }
                 self.key_sent = None;
             }
+        }
+        if let Some(id) = newest_delivery.filter(|_| self.codec == Codec::H264) {
+            self.confirmed_target_bps = self
+                .recent
+                .iter()
+                .rev()
+                .find(|k| k.frame == id)
+                .map(|k| k.link_bps);
         }
     }
 }
