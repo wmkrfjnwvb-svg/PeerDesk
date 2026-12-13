@@ -575,6 +575,24 @@ const NEAR_BUDGET_PERMILLE: usize = 800;
 /// 帧率已经在最低档、帧还一直装不进预算这么久（微秒）就降分辨率（最后手段）。
 const OVERFLOW_DOWN_US: u64 = 2_000_000;
 
+/// 发布帧时已知的原片与校验片开销。重传在此之后才决定，不预扣。
+#[derive(Clone, Copy, Debug)]
+struct FrameBytes {
+    body: u64,
+    datagrams: u64,
+}
+
+impl FrameBytes {
+    fn from_packets(packets: &[Outgoing]) -> Self {
+        let body = packets.iter().map(|p| p.body.len()).sum::<usize>();
+        let headers = packets.len().saturating_mul(HEADER_LEN);
+        Self {
+            body: u64::try_from(body).unwrap_or(u64::MAX),
+            datagrams: u64::try_from(body.saturating_add(headers)).unwrap_or(u64::MAX),
+        }
+    }
+}
+
 /// 画面发送端。
 ///
 /// 两种用法：
@@ -590,8 +608,8 @@ pub struct MediaSender {
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
     refine: bool,
     rate: Box<dyn RateEstimator>,
-    /// 已发出、还没有定论的帧：(帧号, 发出时间, 线上字节数)。
-    unacked: VecDeque<(u32, Time, u64)>,
+    /// 已发布、还没有定论的帧：(帧号, 发出时间, 分片字节数)。
+    unacked: VecDeque<(u32, Time, FrameBytes)>,
     last_frame: u32,
     last_key: u32,
     stats: SenderStats,
@@ -1184,7 +1202,11 @@ impl MediaSender {
             .unacked
             .iter()
             .filter(|(_, at, _)| now.since(*at) < recent_us)
-            .map(|(_, _, bytes)| *bytes)
+            // H.264 的窗口和逐包速率使用相同的字节口径，含每个数据报的协议头。
+            .map(|(_, _, bytes)| match self.codec {
+                Codec::H264 => bytes.datagrams,
+                Codec::Tile => bytes.body,
+            })
             .sum();
         // 最近的关键帧还没确认：之后的帧都依赖它，发了也解不了，先等它送到。
         recent > by_rate.max(floor) || self.key_pending()
@@ -1534,7 +1556,7 @@ impl MediaSender {
             .unwrap_or_else(|| self.rate.rate_bps())
             .max(MIN_DRAIN_BPS);
         while let Some((id, at, bytes)) = self.unacked.front().copied() {
-            let transfer_us = bytes.saturating_mul(8_000_000) / drain_bps;
+            let transfer_us = bytes.body.saturating_mul(8_000_000) / drain_bps;
             if now.since(at) < ack_timeout.saturating_add(transfer_us) {
                 break;
             }
@@ -1667,9 +1689,8 @@ impl MediaSender {
             self.last_key = frame_id;
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
-        let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
         self.unacked
-            .push_back((frame_id, now, u64::try_from(wire_total).unwrap_or(u64::MAX)));
+            .push_back((frame_id, now, FrameBytes::from_packets(&out)));
         self.stats.frames = self.stats.frames.saturating_add(1);
         self.stats.video_bytes = self
             .stats
@@ -1874,10 +1895,10 @@ impl MediaSender {
         self.rtt_us.saturating_add(queue).max(1)
     }
 
-    /// 还没确认的字节数。
+    /// 还没确认的数据报主体字节数，保持既有观察口径。
     #[must_use]
     pub fn in_flight(&self) -> u64 {
-        self.unacked.iter().map(|(_, _, bytes)| *bytes).sum()
+        self.unacked.iter().map(|(_, _, bytes)| bytes.body).sum()
     }
 
     /// 取走这段时间里各个模块的决定和原因（码率、帧率、编码分辨率、网络画像），诊断日志用。
