@@ -2052,6 +2052,12 @@ impl MediaSender {
         }
     }
 
+    /// 主动修复和参考帧优先共用同一预计到达时间。不影响对端的显式请求。
+    fn projected_age(&self, now: Time, frame: &Kept) -> u64 {
+        let transit = self.resend_after_us().saturating_sub(self.rtt_us / 2);
+        now.since(frame.published).saturating_add(transit)
+    }
+
     /// 同一个分片两次重传至少隔多久：往返时间加上最近报告的排队延迟。
     fn resend_after_us(&self) -> u64 {
         let queue = self

@@ -303,3 +303,14 @@ fn only_a_repair_that_can_still_prevent_a_stall_warrants_a_speculative_packet() 
         assert!(path.tx.timeout_repair_due().is_none());
     }
 }
+
+#[test]
+fn a_late_whole_request_does_not_speculate_past_the_parent_deadline() {
+    // 参考帧在 100 ms 发布，估计单程 25 ms。到达时已经太晚时，优先响应显式请求。
+    for (at, expected) in [(324_999, 2), (325_000, 3), (366_650, 3)] {
+        let (mut path, first) = PairLoss::block();
+        let packets = path.tx.on_feedback_datagram(Time(at), &first).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].fragment, Some((expected, 0)), "feedback at {at}");
+    }
+}

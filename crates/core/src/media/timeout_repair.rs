@@ -61,8 +61,7 @@ impl MediaSender {
         let kept = self.recent.iter().find(|k| k.frame == id)?;
         // 旧帧按实际请求修复。仅在预计赶得上本帧时限时才主动补发，
         // 按半个 RTT 加最近一次排队估计送达，不把到期时刻当成送达时刻。
-        let transit = self.resend_after_us().saturating_sub(self.rtt_us / 2);
-        let arrival_age = now.since(kept.published).saturating_add(transit);
+        let arrival_age = self.projected_age(now, kept);
         let deadline = self.cfg.deadline_us.min(INTERACTIVE_STALL_US);
         if arrival_age >= deadline || arrival_age.saturating_add(FEEDBACK_PERIOD_US) < deadline {
             return None;

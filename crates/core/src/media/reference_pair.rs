@@ -62,6 +62,9 @@ impl MediaSender {
         let Some((parent, _)) = self.missing_pair(id, report) else {
             return;
         };
+        if self.projected_age(now, parent) >= self.cfg.deadline_us {
+            return;
+        }
         let sent = parent.sent.first().copied().flatten();
         if sent.is_some_and(|at| now.since(at) >= self.resend_after_us()) {
             *child = id;
