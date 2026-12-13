@@ -35,10 +35,13 @@ internal fun JSONObject.monitors(): CoreEvent.Monitors? {
     return CoreEvent.Monitors(id, active, items)
 }
 
+// 与核心的 u16 画面尺寸一致，拒绝 optInt 会截断或自动转换的值。
+internal fun JSONObject.pictureSize(key: String): Int? = position(key)?.takeIf { it in 1..65535 }
+
 internal fun JSONObject.presented(): CoreEvent.Presented? {
     val id = generation() ?: return null
-    val width = position("width")?.takeIf { it > 0 } ?: return null
-    val height = position("height")?.takeIf { it > 0 } ?: return null
+    val width = pictureSize("width") ?: return null
+    val height = pictureSize("height") ?: return null
     return CoreEvent.Presented(id, width, height)
 }
 
@@ -51,33 +54,35 @@ internal fun UiState.acceptMonitors(event: CoreEvent.Monitors): UiState {
 
 internal fun UiState.requestMonitor(generation: Long, index: Int, send: (Long, Int) -> Boolean): Boolean {
     val list = monitors ?: return false
-    if (!verified || list.generation != generation || index == list.active || index !in list.screens.indices) return false
+    if (!desktopReady || list.generation != generation || index == list.active || index !in list.screens.indices) return false
     return send(generation, index)
 }
 
-internal fun UiState.startSwitch(generation: Long) = copy(
-    switchingFrom = generation, connectionGeneration = null, monitors = null, displaySupport = null,
-    quality = null, firstPicture = null, hostViewOnly = null, view = ViewState(),
-).resetInput(0)
+internal fun UiState.startSwitch(generation: Long) = routeReady(Route.Unknown).copy(
+    switchingFrom = generation, view = ViewState(),
+)
 
-private val UiState.switchAuthorized: Boolean
-    get() = displaySupport != null && monitors != null && hostViewOnly != null
+/** 控制器在 Peer 之前发权限和屏幕列表。切换必须另有新一轮的列表和明确的权限。 */
+private val UiState.canReceivePicture: Boolean
+    get() = !stopping && displaySupport != null &&
+        (switchingFrom == null || (monitors != null && hostViewOnly != null))
 
-private fun UiState.showPicture(now: Long): UiState {
-    val state = if (switchingFrom == null) this else copy(switchingFrom = null).resetInput(now)
-    return state.copy(view = clampState(state.view, containerW, containerH, state.aspect, insets))
-}
+private fun UiState.reclampPicture() =
+    copy(view = clampState(view, containerW, containerH, aspect, insets))
 
-/** 只用首帧更新比例，保持真实的每秒统计独立。 */
+private fun UiState.showPicture(now: Long) = copy(switchingFrom = null).resetInput(now).reclampPicture()
+
+/** 首次提交决定比例，不能据此编造每秒统计。重复事件不重置正在操作的键鼠。 */
 internal fun UiState.acceptPresented(event: CoreEvent.Presented, now: Long): UiState {
-    if (switchingFrom == null || !switchAuthorized || event.generation != connectionGeneration) return this
+    if (desktopReady || !canReceivePicture || event.generation != connectionGeneration) return this
     return copy(firstPicture = event).showPicture(now)
 }
 
 internal fun UiState.acceptQuality(event: CoreEvent.Quality, now: Long): UiState {
-    // 统计与 Peer 在同一有序队列。先前排队的旧画面、尚未解出画面的统计都不能解除遮罩。
-    if (switchingFrom != null && (!switchAuthorized || event.width <= 0 || event.height <= 0)) return this
-    val next = copy(quality = event, reconnecting = null)
+    // 兼容无首帧事件的核心。控制器逐连接清零 shown_size，提交过图片后才在有序队列里发正尺寸。
+    if (!canReceivePicture || event.width <= 0 || event.height <= 0) return this
+    val next = copy(quality = event)
+    if (!desktopReady) return next.showPicture(now)
     if (quality?.width == event.width && quality.height == event.height) return next
-    return next.showPicture(now)
+    return next.reclampPicture()
 }

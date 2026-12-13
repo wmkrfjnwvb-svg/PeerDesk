@@ -211,6 +211,21 @@ class ScreenshotsTest {
         add(Shot("verifying-access", "session") { e ->
             Remote(e, session(e) { copy(code = "123456789", quality = null, peer = null) }, placeholder = false)
         })
+        add(Shot("waiting-first-picture", "session") { e ->
+            Remote(e, session(e) {
+                routeReady(Route.Direct, 1).copy(code = "123456789")
+                    .hostRestriction(false, 1).acceptPeer(CoreEvent.Peer(PeerOs.Windows, "Office-PC"), 2)
+            }, placeholder = false)
+        })
+        add(Shot("waiting-next-screen", "session") { e ->
+            Remote(e, session(e) {
+                startSwitch(1).routeReady(Route.Direct, 2)
+                    .acceptMonitors(CoreEvent.Monitors(2, 1, listOf(
+                        Monitor(0, 0, 1920, 1080), Monitor(1920, 0, 1920, 1080),
+                    )))
+                    .hostRestriction(false, 1).acceptPeer(CoreEvent.Peer(PeerOs.Windows, "Office-PC"), 2)
+            })
+        })
         add(Shot("keyboard-shortcut-bar", "session") { e ->
             val kb = if (e.wPx > e.hPx) 180f else 300f // 横屏的键盘矮一些
             val base = session(e)

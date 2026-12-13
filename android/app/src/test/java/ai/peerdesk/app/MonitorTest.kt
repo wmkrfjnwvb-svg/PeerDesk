@@ -11,7 +11,7 @@ class MonitorTest {
     private val offer = parseEvent(message()) as CoreEvent.Monitors
     private val pending = UiState(phase = Phase.Session).routeReady(Route.Direct, 1)
         .hostRestriction(false, 1).acceptMonitors(offer)
-    private val normal = pending.acceptPeer(peer, 2)
+    private val normal = pending.acceptPeer(peer, 2).acceptPresented(CoreEvent.Presented(1, 1280, 720), 2)
     private val frame = parseEvent("""{"type":"quality","width":1280,"height":720}""") as CoreEvent.Quality
 
     @Test fun strictSnapshotKeepsSignedPositionsAndLongGenerations() {

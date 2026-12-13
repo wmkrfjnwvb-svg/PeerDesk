@@ -14,7 +14,7 @@
     <string name="connect_no_surface">显示面不可用。请关闭应用后重新打开。</string>
 
     <string name="session_connecting">正在连接…</string>
-    <string name="session_verifying">正在验证密码…</string>
+    <string name="session_verifying">正在验证访问权限…</string>
     <string name="session_retrying">正在重试（第 %1$d 次）…</string>
     <string name="session_cancel">取消连接</string>
     <string name="toolbar_disconnect">断开</string>
@@ -78,7 +78,10 @@
     <string name="status_line">%1$d 毫秒 · %2$d 帧/秒 · %3$s · 丢包 %4$s</string>
     <string name="status_mbps">%1$.1f Mbps</string>
     <string name="status_kbps">%1$d kbps</string>
-    <string name="status_waiting">等待第一帧…</string>
+    <string name="status_waiting">正在等待远程画面…</string>
+    <string name="monitor_waiting">正在等待新屏幕画面…</string>
+    <string name="session_stopping">正在断开连接…</string>
+    <string name="status_waiting_stats">正在等待连接统计…</string>
     <string name="diag_router">本机到路由器这一段慢或在丢包（到路由器 %1$d 毫秒）。靠近路由器，或换到 5 GHz 频段。</string>
     <string name="diag_internet">问题出在公网，不是你的 Wi-Fi。等一等或换个网络可能有帮助。</string>
     <string name="diag_unmeasured">网络慢或丢包。没能测到路由器，原因多半在公网这一段。</string>

@@ -12,10 +12,13 @@ class InputGrant internal constructor(private val sinceMs: Long) {
 internal fun UiState.acceptsInput(grant: InputGrant): Boolean = input === grant
 
 /** 验证过当前链路时才有显示能力快照，即使其中所有显示控制项都不可用。 */
-internal val UiState.verified get() = connected && displaySupport != null && switchingFrom == null
+internal val UiState.verified get() = connected && displaySupport != null && switchingFrom == null && !stopping
+
+/** 遮罩、触摸、仅观看手势和键盘共用这个条件。 */
+internal val UiState.desktopReady get() = verified && (firstPicture != null || quality != null)
 
 internal fun UiState.resetInput(now: Long) = replaceInput(
-    if (verified && hostViewOnly == false && !localViewOnly) InputGrant(now) else null,
+    if (desktopReady && hostViewOnly == false && !localViewOnly) InputGrant(now) else null,
 )
 
 internal fun UiState.replaceInput(grant: InputGrant?): UiState = copy(
@@ -31,13 +34,13 @@ internal fun UiState.hostRestriction(restricted: Boolean?, now: Long): UiState =
 internal fun UiState.endInput() = copy(hostViewOnly = null, localViewOnly = false).resetInput(0)
 
 internal fun UiState.requestViewOnly(enabled: Boolean, now: Long, send: (Boolean) -> Boolean): UiState? {
-    if (!verified || hostViewOnly != false || !send(enabled)) return null
+    if (!desktopReady || hostViewOnly != false || !send(enabled)) return null
     return copy(localViewOnly = enabled).resetInput(now)
 }
 
 /** 仅观看时只调整本机画面，不进入鼠标、滚轮或长按识别。 */
 internal fun UiState.browse(factor: Float, cx: Float, cy: Float, dx: Float, dy: Float): UiState {
-    if (!connected || switchingFrom != null || input != null) return this
+    if (!desktopReady || input != null) return this
     val zoomed = applyZoom(view, factor, cx, cy, containerW, containerH, aspect, insets)
     return copy(view = applyPan(zoomed, dx, dy, containerW, containerH, aspect, insets))
 }

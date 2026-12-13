@@ -6,8 +6,9 @@ import org.junit.Test
 class ViewOnlyTest {
     private val peer = CoreEvent.Peer(PeerOs.MacOs, "Desk")
     private val pending = UiState(phase = Phase.Session).routeReady(Route.Relay)
-    private val normal = pending.hostRestriction(false, 10).acceptPeer(peer, 20)
-    private val forced = pending.hostRestriction(true, 10).acceptPeer(peer, 20)
+    private val frame = parseEvent("""{"type":"quality","width":1280,"height":720}""") as CoreEvent.Quality
+    private val normal = pending.hostRestriction(false, 10).acceptPeer(peer, 20).acceptQuality(frame, 20)
+    private val forced = pending.hostRestriction(true, 10).acceptPeer(peer, 20).acceptQuality(frame, 20)
 
     @Test fun onlyAnExplicitBooleanCanAllowInput() {
         assertEquals(CoreEvent.ViewOnly(true), parseEvent("""{"type":"view_only","restricted":true}"""))
@@ -63,7 +64,7 @@ class ViewOnlyTest {
         val reconnect = retry.routeReady(Route.Direct).hostRestriction(false, 35)
         assertTrue(reconnect.connected)
         assertNull(reconnect.input)
-        for (resumed in listOf(reconnect.acceptPeer(peer, 40), paused.requestViewOnly(false, 40) { true }!!)) {
+        for (resumed in listOf(reconnect.acceptPeer(peer, 40).acceptQuality(frame, 40), paused.requestViewOnly(false, 40) { true }!!)) {
             val fresh = requireNotNull(resumed.input)
             assertFalse(resumed.acceptsInput(old))
             assertTrue(resumed.acceptsInput(fresh))
@@ -79,7 +80,7 @@ class ViewOnlyTest {
         val next = restricted.routeReady(Route.Relay)
         assertTrue(next.localViewOnly)
         assertNull(next.hostViewOnly)
-        val reconnected = next.hostRestriction(false, 60).acceptPeer(peer, 70)
+        val reconnected = next.hostRestriction(false, 60).acceptPeer(peer, 70).acceptQuality(frame, 70)
         assertNull(reconnected.input)
         assertTrue(reconnected.localViewOnly)
         assertNotNull(reconnected.requestViewOnly(false, 80) { true }?.input)

@@ -81,7 +81,10 @@
     <string name="status_line">%1$d ms · %2$d fps · %3$s · loss %4$s</string>
     <string name="status_mbps">%1$.1f Mbps</string>
     <string name="status_kbps">%1$d kbps</string>
-    <string name="status_waiting">Waiting for the first frame…</string>
+    <string name="status_waiting">Waiting for the remote desktop…</string>
+    <string name="monitor_waiting">Waiting for the new screen…</string>
+    <string name="session_stopping">Disconnecting…</string>
+    <string name="status_waiting_stats">Waiting for connection stats…</string>
     <string name="diag_router">Your Wi-Fi or router link is slow or dropping packets (%1$d ms to the router). Move closer to the router or switch to 5 GHz.</string>
     <string name="diag_internet">The problem is on the internet path, not your Wi-Fi. Waiting or switching networks may help.</string>
     <string name="diag_unmeasured">The network is slow or lossy. The router could not be measured, so the cause is probably on the internet path.</string>
