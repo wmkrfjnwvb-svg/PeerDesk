@@ -110,6 +110,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ask_only_about_an_isolated_frame_with_one_round_trip_left() {
+        let mut flight = Flight::default();
+        let wait = Wait::new(250_000, 180_000, 800_000);
+        // 250 + 360 + 60 + 10 ms。预留往返和两端的检查间隔。
+        let margin = 225_000;
+        flight.publish(42, Time(0), 1000);
+        assert_eq!(flight.question(Time(454_999), wait, margin), None);
+        assert_eq!(flight.question(Time(455_000), wait, margin), Some(42));
+        assert_eq!(flight.question(Time(680_000), wait, margin), None);
+        flight.report(Time(300_000), &[(42, 1)], &[]);
+        assert_eq!(flight.question(Time(455_000), wait, margin), None);
+        assert_eq!(flight.question(Time(755_000), wait, margin), Some(42));
+        flight.publish(43, Time(720_000), 1000);
+        assert_eq!(flight.question(Time(755_000), wait, margin), None);
+        assert_eq!(flight.expire_first(Time(980_000), wait), Some(42));
+    }
+
+    #[test]
     fn repeated_request_and_forward_progress_have_separate_clocks() {
         let mut flight = Flight::default();
         flight.publish(11, Time(5), 1200);

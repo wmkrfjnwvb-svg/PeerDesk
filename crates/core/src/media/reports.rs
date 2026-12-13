@@ -80,6 +80,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_question_requests_a_snapshot_and_cannot_manufacture_a_receipt() {
+        let mut rx = MediaReceiver::detached(Time(0), 250_000);
+        let mut schedule = Schedule::new(Time(0));
+        rx.log.delivered(41);
+        let _ = schedule.poll(&mut rx, Time(100));
+        schedule.requested(42);
+        let answer = schedule.poll(&mut rx, Time(20_100)).report.unwrap();
+        assert_eq!(answer.reason, Reason::Requested);
+        let snapshot = rx.last_feedback().unwrap();
+        assert!(snapshot.confirms(41));
+        assert!(!snapshot.confirms(42));
+        assert!(schedule.poll(&mut rx, Time(40_100)).report.is_none());
+        schedule.requested(42);
+        schedule.received();
+        rx.log.delivered(42);
+        assert_eq!(
+            schedule.poll(&mut rx, Time(60_100)).report.unwrap().reason,
+            Reason::Settled
+        );
+        assert!(schedule.poll(&mut rx, Time(80_100)).report.is_none());
+    }
+
+    #[test]
     fn first_report_is_not_solicited_by_the_clock_and_video_is_coalesced() {
         let mut rx = MediaReceiver::detached(Time(3), 20_000);
         let mut schedule = Schedule::new(Time(3));
