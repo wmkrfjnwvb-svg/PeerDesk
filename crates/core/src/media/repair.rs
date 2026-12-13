@@ -1,7 +1,26 @@
 //! 同一份反馈内先分离进度与缺口，再依真实交网时间和该轮额度选择补片。
 //! 只安排补发，实际时间由节奏器出队后的发送回调填写。
-use super::{Kept, Outgoing, PacketKind, SenderStats, Time, PROGRESS, WHOLE_FRAME};
+use super::{Fec, Kept, Outgoing, PacketKind, SenderStats, Time, PROGRESS, WHOLE_FRAME};
 use std::collections::{BTreeMap, VecDeque};
+
+/// 只表示当前收片覆盖范围。进度不能替代肯定回执或改变参考关系。
+#[derive(Clone, Copy)]
+pub(super) enum Coverage {
+    Unseen,
+    LastSymbol,
+    Incomplete,
+}
+
+impl Coverage {
+    pub(super) fn new(fec: Fec, data: usize, arrived: Option<u16>) -> Self {
+        match arrived {
+            None | Some(0) => Self::Unseen,
+            Some(n) if fec == Fec::Rs && usize::from(n) >= data => Self::Unseen,
+            Some(n) if fec == Fec::Rs && usize::from(n) + 1 == data => Self::LastSymbol,
+            Some(_) => Self::Incomplete,
+        }
+    }
+}
 
 const RESEND_WINDOW_US: u64 = 40_000;
 type Fragment = (u32, u16);
@@ -29,14 +48,14 @@ pub(super) struct Requests {
 
 impl Requests {
     #[cfg(feature = "h264-repair-clock")]
-    fn blocker(&self, fec: super::Fec, kept: &VecDeque<Kept>) -> Option<Fragment> {
+    fn blocker(&self, fec: Fec, kept: &VecDeque<Kept>) -> Option<Fragment> {
         let &[id] = self.missing.as_slice() else {
             return None;
         };
         let current = kept.iter().find(|k| k.frame == id.0)?;
         let count = self.progress.iter().find(|p| p.0 == id.0)?.1;
-        let remaining = super::overlap::Recovery::new(fec, current.packets.len(), Some(count));
-        if !matches!(remaining, super::overlap::Recovery::LastSymbol) {
+        let remaining = Coverage::new(fec, current.packets.len(), Some(count));
+        if !matches!(remaining, Coverage::LastSymbol) {
             return None;
         }
         self.progress
@@ -122,12 +141,7 @@ impl Round {
     }
 
     #[cfg(feature = "h264-repair-clock")]
-    pub fn with_progress(
-        mut self,
-        requests: &Requests,
-        fec: super::Fec,
-        kept: &VecDeque<Kept>,
-    ) -> Self {
+    pub fn with_progress(mut self, requests: &Requests, fec: Fec, kept: &VecDeque<Kept>) -> Self {
         self.blocker = requests.blocker(fec, kept);
         self
     }
@@ -171,7 +185,7 @@ impl Round {
         let mut decision = self.decide(id, sent, Reason::Schedule);
         #[cfg(feature = "h264-repair-clock")]
         if let Some(attempt) = retry.filter(|_| self.blocker == Some(id)) {
-            // 后一帧造成的排队不能反复推迟仅剩一片的参考帧，仍须等足一个当前 RTT。
+            // 新观测的排队可能属于后帧，不能反复推迟仅剩一片的参考帧，仍须等足一个当前 RTT。
             decision.wait_us = self.wait_us.min(attempt.wait_us).max(self.rtt_us);
         }
         if self.now.since(at) < decision.wait_us {

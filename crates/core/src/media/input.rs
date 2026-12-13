@@ -1,7 +1,10 @@
 //! 同源修复后的第一次输入。只决定是否允许提前开编，不确认参考帧。
 use super::{
-    budget, flight::Flight, overlap, repair::Retries, Admission, Codec, Demand, Fec, Feedback,
-    FrameJob, Hint, Kept, Refresh, Time,
+    budget,
+    flight::Flight,
+    overlap,
+    repair::{Coverage, Retries},
+    Admission, Codec, Demand, Fec, Feedback, FrameJob, Hint, Kept, Refresh, Time,
 };
 use std::collections::VecDeque;
 
@@ -149,7 +152,7 @@ impl Window<'_> {
                 && self.inter_cost.repair_ready(
                     now,
                     self.resend_us,
-                    overlap::Recovery::new(
+                    Coverage::new(
                         self.fec,
                         k.sent.len(),
                         self.flight

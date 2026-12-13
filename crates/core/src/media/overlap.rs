@@ -1,26 +1,7 @@
 //! 以刚结束一组图像里的最快增量编码时间，估算可以同参考帧补发重叠的工作量。
 //! 尚未真正发出的重传没有交网时刻，不批准提前编码。
-use super::Fec;
+use super::repair::Coverage;
 use crate::time::Time;
-
-/// 只用于调度 CPU。未收到肯定回执之前，不能改变参考关系和超时计时。
-#[derive(Clone, Copy)]
-pub(super) enum Recovery {
-    Unseen,
-    LastSymbol,
-    RoundTrip,
-}
-
-impl Recovery {
-    pub(super) fn new(fec: Fec, data: usize, arrived: Option<u16>) -> Self {
-        match arrived {
-            None | Some(0) => Self::Unseen,
-            Some(n) if fec == Fec::Rs && usize::from(n) >= data => Self::Unseen,
-            Some(n) if fec == Fec::Rs && usize::from(n) + 1 == data => Self::LastSymbol,
-            Some(_) => Self::RoundTrip,
-        }
-    }
-}
 
 #[derive(Default, Debug)]
 pub(super) struct InterCost {
@@ -45,13 +26,13 @@ impl InterCost {
         &self,
         now: Time,
         resend_us: u64,
-        recovery: Recovery,
+        recovery: Coverage,
         retries: impl IntoIterator<Item = Option<Time>>,
     ) -> bool {
         let wait = match recovery {
-            Recovery::Unseen => return false,
-            Recovery::LastSymbol => 0,
-            Recovery::RoundTrip => resend_us.saturating_sub(self.available()),
+            Coverage::Unseen => return false,
+            Coverage::LastSymbol => 0,
+            Coverage::Incomplete => resend_us.saturating_sub(self.available()),
         };
         retries
             .into_iter()
@@ -62,6 +43,7 @@ impl InterCost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::Fec;
 
     #[test]
     fn last_symbol_does_not_require_waiting_for_a_further_round_trip() {
@@ -69,7 +51,7 @@ mod tests {
         let now = Time(900);
         let sent = Some(Time(880));
         let ready = |fec, arrived, retries| {
-            let repair = Recovery::new(fec, 58, arrived);
+            let repair = Coverage::new(fec, 58, arrived);
             cost.repair_ready(now, 100, repair, retries)
         };
         assert!(ready(Fec::Rs, Some(57), [sent, sent]));
@@ -89,24 +71,24 @@ mod tests {
         assert_eq!(cost.available(), 90_000);
         let sent = Time(9_432_000);
         let wait = 180_000;
-        assert!(!cost.repair_ready(Time(9_499_000), wait, Recovery::RoundTrip, [Some(sent)]));
-        assert!(cost.repair_ready(Time(9_522_000), wait, Recovery::RoundTrip, [Some(sent)]));
+        assert!(!cost.repair_ready(Time(9_499_000), wait, Coverage::Incomplete, [Some(sent)]));
+        assert!(cost.repair_ready(Time(9_522_000), wait, Coverage::Incomplete, [Some(sent)]));
         assert!(!cost.repair_ready(
             Time(9_522_000),
             wait,
-            Recovery::RoundTrip,
+            Coverage::Incomplete,
             [Some(sent), None]
         ));
         assert!(!cost.repair_ready(
             Time(9_522_000),
             wait,
-            Recovery::RoundTrip,
+            Coverage::Incomplete,
             [Some(sent), Some(Time(9_480_000))]
         ));
         assert!(cost.repair_ready(
             Time(9_572_000),
             wait,
-            Recovery::RoundTrip,
+            Coverage::Incomplete,
             [Some(sent), Some(Time(9_480_000))]
         ));
     }
@@ -114,8 +96,8 @@ mod tests {
     #[test]
     fn no_retransmit_does_not_delay_and_cost_is_scoped_to_one_group() {
         let mut cost = InterCost::default();
-        assert!(cost.repair_ready(Time(1), 60, Recovery::RoundTrip, []));
-        assert!(!cost.repair_ready(Time(1), 60, Recovery::RoundTrip, [Some(Time(1))]));
+        assert!(cost.repair_ready(Time(1), 60, Coverage::Incomplete, []));
+        assert!(!cost.repair_ready(Time(1), 60, Coverage::Incomplete, [Some(Time(1))]));
         cost.observe(false, 20);
         cost.observe(true, 50);
         cost.observe(false, 40);

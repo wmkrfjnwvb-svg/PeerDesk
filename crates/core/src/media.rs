@@ -4983,6 +4983,34 @@ mod tests {
         }
 
         #[test]
+        fn a_new_route_invalidates_the_approval_clock() {
+            let mut tx = sender();
+            tx.delivery_path_changed(Time(130_000));
+            let d = check(&mut tx, 160_000, BLOCKED);
+            assert_eq!((d.reason, d.wait_us), (repair::Reason::TooEarly, 70_000));
+        }
+
+        #[test]
+        fn a_longer_current_rtt_is_a_lower_bound() {
+            let mut tx = sender();
+            tx.rtt_us = 60_000;
+            let d = check(&mut tx, 169_999, BLOCKED);
+            assert_eq!((d.reason, d.wait_us), (repair::Reason::TooEarly, 60_000));
+        }
+
+        #[test]
+        fn a_second_hole_or_an_unpublished_successor_cannot_shorten_the_wait() {
+            for other in [
+                vec![(2, PROGRESS | 1), (1, PROGRESS | 1), (1, 1), (2, 0)],
+                vec![(3, PROGRESS | 1), (1, PROGRESS | 1), (1, 1)],
+            ] {
+                let mut tx = sender();
+                let d = check(&mut tx, 160_000, &other);
+                assert_eq!((d.reason, d.wait_us), (repair::Reason::TooEarly, 70_000));
+            }
+        }
+
+        #[test]
         fn a_lone_request_does_not_prove_a_later_frame_is_waiting() {
             let mut tx = sender();
             let decision = check(&mut tx, 160_000, &[(1, PROGRESS | 1), (1, 1)]);
