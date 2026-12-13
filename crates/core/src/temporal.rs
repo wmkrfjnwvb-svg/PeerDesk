@@ -26,6 +26,7 @@ pub struct Hint {
 pub struct Source {
     previous: Option<(u32, Arc<Screen>)>,
     after_repair: bool,
+    original_size: bool,
     span: u8,
 }
 
@@ -43,15 +44,18 @@ impl Source {
             self.after_repair = false;
         }
         let mut hint = self.measure(id, Arc::clone(rgb), qp);
-        if matches!(hint.proof, Proof::Moved(_))
-            && !crate::video::FrameHeader::parse(&encoded.payload).is_ok_and(|(h, _)| {
+        let original_size =
+            crate::video::FrameHeader::parse(&encoded.payload).is_ok_and(|(h, _)| {
                 h.codec == crate::video::Codec::H264
-                    && !h.key
+                    && h.key == encoded.key
                     && (h.width, h.height) == (rgb.width(), rgb.height())
-            })
+            });
+        if matches!(hint.proof, Proof::Moved(_))
+            && (!original_size || !self.original_size || encoded.key)
         {
             hint.proof = Proof::Whole(0);
         }
+        self.original_size = original_size;
         if encoded.key {
             self.after_repair = hint.same_as_previous();
         }
@@ -95,6 +99,11 @@ impl Hint {
     /// 1sssssss rqqqqqqk。r=0 表示 s 为同源跨度，r=1 表示相邻增量的变化矩形。
     /// q 为软件 QP，k 为关键帧位。区域格式须双方使用同一实验版本。
     pub(crate) fn pack(self, frame: &mut [u8]) {
+        if let Proof::Moved(proof) = self.proof {
+            // 非标准起始码、空间不足或不合法的证明一律保留原始帧。
+            self.pack_motion(proof, frame);
+            return;
+        }
         if let [codec @ 1, key @ 0..=1, ..] = frame {
             if self.qp <= 51 {
                 let code = match self.proof {
@@ -102,10 +111,6 @@ impl Hint {
                     Proof::Adjacent(rect) if *key == 0 => {
                         *key |= 0x80;
                         rect.code()
-                    }
-                    Proof::Moved(proof) if *key == 0 => {
-                        *key |= 0x80;
-                        proof.code()
                     }
                     Proof::Adjacent(_) | Proof::Moved(_) => return,
                 };
@@ -421,13 +426,12 @@ mod tests {
                     width: 32,
                     height: 16,
                 }
-                .frame(&[5, 8, 3]),
+                .frame(&[0, 0, 0, 1, 0x41, 5, 8, 3]),
             };
             let proof = source.for_frame(id, pixels, Some(&frame)).unwrap();
             let mut bytes = frame.payload.clone();
-            proof.append_motion(&mut bytes);
             proof.pack(&mut bytes);
-            let decoded = Hint::unpack_frame(&mut bytes).unwrap();
+            let decoded = Hint::unpack_frame(&mut bytes, Some((32, 16))).unwrap();
             assert_eq!(bytes, frame.payload, "传给解码器的帧头和码流必须还原");
             decoded
         };

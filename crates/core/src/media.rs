@@ -1686,12 +1686,9 @@ impl MediaSender {
         self.touch(now);
         self.refine = refine;
         let encode_us = std::mem::take(&mut self.encode_us);
-        let Some(mut encoded) = encoded else {
+        let Some(encoded) = encoded else {
             return Ok(Vec::new());
         };
-        if let Some(metadata) = hint {
-            metadata.append_motion(&mut encoded.payload);
-        }
         // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
         self.sent_start = Some(job.started);
         self.frame_interval_us = job.interval_us;
@@ -2278,6 +2275,7 @@ impl DecodeWorker {
 /// 交出解码任务，由 [`DecodeWorker`] 在解码线程上执行。
 pub struct MediaReceiver {
     rgb_hints: bool,
+    rgb_reference: Option<(u32, (u16, u16))>,
     decoder: Option<Box<dyn VideoDecoder>>,
     reassembler: Reassembler,
     tracker: DelayTracker,
@@ -2319,6 +2317,7 @@ impl MediaReceiver {
         Self {
             decoder: None,
             rgb_hints: false,
+            rgb_reference: None,
             reassembler: Reassembler::new(deadline_us, 16),
             tracker: DelayTracker::new(now),
             metrics: ReceiverMetrics::new(),
@@ -2541,7 +2540,13 @@ impl MediaReceiver {
             .video_bytes
             .saturating_add(u64::try_from(frame.data.len()).unwrap_or(u64::MAX));
         let hint = if self.rgb_hints {
-            Hint::unpack_frame(&mut frame.data)
+            let size = self.rgb_reference.and_then(|(id, size)| {
+                (last == Some(id)
+                    && frame.ref_frame == id
+                    && id.checked_add(1) == Some(frame.frame_id))
+                .then_some(size)
+            });
+            Hint::unpack_frame(&mut frame.data, size)
         } else {
             None
         };
@@ -2560,6 +2565,10 @@ impl MediaReceiver {
             self.stats.skipped = self.stats.skipped.saturating_add(1);
             self.log.advance(frame.frame_id);
             return None;
+        }
+        if self.rgb_hints {
+            self.rgb_reference =
+                (fh.codec == Codec::H264).then_some((frame.frame_id, (fh.width, fh.height)));
         }
         Some(DecodeJob {
             hint,
