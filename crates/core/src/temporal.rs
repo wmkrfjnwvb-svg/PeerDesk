@@ -13,6 +13,7 @@ enum Proof {
     Whole(u8),
     Adjacent(Damage),
     Moved(motion::Visible),
+    Superseded(motion::Visible),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,17 @@ impl Source {
 }
 
 impl Hint {
+    /// 开编后又有变化到达。只标记相邻平移，不能授权跨参考复用。
+    pub(crate) fn at_publication(self, new_capture: bool) -> Self {
+        match self.proof {
+            Proof::Moved(proof) if new_capture => Self {
+                proof: Proof::Superseded(proof),
+                ..self
+            },
+            Proof::Whole(_) | Proof::Adjacent(_) | Proof::Moved(_) | Proof::Superseded(_) => self,
+        }
+    }
+
     pub(crate) const fn same_as_previous(self) -> bool {
         matches!(self.proof, Proof::Whole(1..))
     }
@@ -99,7 +111,7 @@ impl Hint {
     /// 1sssssss rqqqqqqk。r=0 表示 s 为同源跨度，r=1 表示相邻增量的变化矩形。
     /// q 为软件 QP，k 为关键帧位。区域格式须双方使用同一实验版本。
     pub(crate) fn pack(self, frame: &mut [u8]) {
-        if let Proof::Moved(proof) = self.proof {
+        if let Proof::Moved(proof) | Proof::Superseded(proof) = self.proof {
             // 非标准起始码、空间不足或不合法的证明一律保留原始帧。
             self.pack_motion(proof, frame);
             return;
@@ -112,7 +124,7 @@ impl Hint {
                         *key |= 0x80;
                         rect.code()
                     }
-                    Proof::Adjacent(_) | Proof::Moved(_) => return,
+                    Proof::Adjacent(_) | Proof::Moved(_) | Proof::Superseded(_) => return,
                 };
                 *codec = 0x80 | code;
                 *key |= self.qp << 1;
@@ -184,14 +196,16 @@ impl Anchor {
         match proof {
             Proof::Whole(span) if distance > 0 && distance <= u32::from(span) => Some(0),
             Proof::Adjacent(rect) if !key && distance == 1 => Some(rect.mask()),
-            Proof::Moved(_) if !key && distance == 1 => Some(0),
-            Proof::Whole(_) | Proof::Adjacent(_) | Proof::Moved(_) => None,
+            Proof::Moved(_) | Proof::Superseded(_) if !key && distance == 1 => Some(0),
+            Proof::Whole(_) | Proof::Adjacent(_) | Proof::Moved(_) | Proof::Superseded(_) => None,
         }
     }
 
     fn advance(&mut self, id: u32, key: bool, hint: Hint, rgb: &Screen) -> Option<Arc<Screen>> {
         let changed = self.damage(id, key, hint.proof, rgb)?;
-        if self.pixel_quality.is_some() || matches!(hint.proof, Proof::Moved(_)) {
+        if self.pixel_quality.is_some()
+            || matches!(hint.proof, Proof::Moved(_) | Proof::Superseded(_))
+        {
             return self.move_pixels(id, key, hint, rgb);
         }
         self.id = id;

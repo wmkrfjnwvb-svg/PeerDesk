@@ -1761,7 +1761,8 @@ impl MediaSender {
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
-            hint.pack(&mut first.data);
+            hint.at_publication(self.input_pending)
+                .pack(&mut first.data);
         }
         let data_count = packets.len();
         if let (Some(ring), Ok((header, _))) = (
@@ -4930,6 +4931,71 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
+    }
+
+    #[test]
+    fn pending_input_during_repeated_motion_does_not_spend_the_fine_anchor() {
+        use crate::temporal::{Filter, Source};
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        let mut history = Source::default();
+        let mut filter = Filter::default();
+        let first = Screen::from_pixels(32, 16, (1..=512).map(|v| v * 16).collect()).unwrap();
+        let coarse = Screen::new(32, 16, 0xaaaaaa);
+        let mut send = |step: u64, shift: u16, key, qp, pending| {
+            let t = Time(step * 10_000);
+            let job = tx.start_frame(t, 30_000);
+            let mut capture = first.clone();
+            for y in 0..16 {
+                capture.row_mut(0, y, shift).fill(0);
+                capture
+                    .row_mut(shift, y, 32 - shift)
+                    .copy_from_slice(first.row(0, y, 32 - shift));
+            }
+            let payload = FrameHeader {
+                codec: Codec::H264,
+                key,
+                width: 32,
+                height: 16,
+            }
+            .frame(&[0, 0, 0, 1, 0x41, 8, 3]);
+            let encoded = EncodedFrame {
+                key,
+                qp: Some(qp),
+                payload: payload.clone(),
+            };
+            let proof = history.for_frame(job.frame_id, &Arc::new(capture), Some(&encoded));
+            if pending {
+                tx.screen_changed(t.plus(1));
+            }
+            let packets = tx
+                .finish_with_hint(t.plus(2), &job, Some(encoded), false, proof)
+                .unwrap();
+            let mut bytes = packets[0].body[VIDEO_HEADER_LEN..].to_vec();
+            let hint = Hint::unpack_frame(&mut bytes, Some((32, 16))).unwrap();
+            assert_eq!(bytes, payload);
+            filter.present(
+                job.frame_id,
+                key,
+                Some(hint),
+                if step == 1 { &first } else { &coarse },
+            )
+        };
+        send(1, 0, true, 15, false);
+        let preview = send(2, 0, true, 44, false);
+        let first_move = send(3, 5, false, 42, true);
+        assert_eq!(first_move.row(10, 3, 22), preview.row(5, 3, 22));
+        let moving = send(4, 10, false, 41, true);
+        assert_eq!(
+            moving.row(15, 3, 17),
+            coarse.row(15, 3, 17),
+            "持续移动且已有下张采集，不再做二次移用增强"
+        );
+        let settled = send(5, 15, false, 40, false);
+        assert_eq!(
+            settled.row(20, 3, 12),
+            preview.row(5, 3, 12),
+            "停手后原始基准仍然能追到最新位置"
+        );
     }
 
     #[test]

@@ -33,8 +33,9 @@ impl Anchor {
         hint: Hint,
         rgb: &Screen,
     ) -> Option<Arc<Screen>> {
+        let overtaken = self.pixel_quality.is_some() && matches!(hint.proof, Proof::Superseded(_));
         let mapping = match hint.proof {
-            Proof::Moved(proof) => Some(proof),
+            Proof::Moved(proof) | Proof::Superseded(proof) => Some(proof),
             Proof::Whole(_) => None,
             Proof::Adjacent(_) => return None,
         };
@@ -70,7 +71,11 @@ impl Anchor {
                 if let Some(delta) = quality.advance(true, key, hint.qp) {
                     retained = true;
                     *save = *self.rgb.pixels().get(index)?;
-                    *target = super::mix_rgb(*save, *target, super::weight_for(delta));
+                    // 已有下一次变化且证据跨越多次平移，暂缓增强运动区域。
+                    // 仍逐点推进原始基准，最新位置可立即使用，静止区照常重建。
+                    if !overtaken || (a, b) == (x, y) {
+                        *target = super::mix_rgb(*save, *target, super::weight_for(delta));
+                    }
                 }
                 qualities.push(quality);
             }

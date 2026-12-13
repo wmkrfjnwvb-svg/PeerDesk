@@ -6,7 +6,8 @@ use crate::video::{Codec, FrameHeader};
 
 const FIRST: u8 = 108;
 const PREFIX: usize = 11;
-const LIMIT: u128 = 1 << 72;
+// 最高位只表示编码期间又有采集。位置、位移和遮挡共用其余 71 位。
+const LIMIT: u128 = 1 << 71;
 
 // 小的坐标放在低位。位置确定后，剩余宽高就是当前矩形可用的进制。
 // 线上的上限是 72 位。中间乘积最多为五个 u16 的积。
@@ -207,7 +208,8 @@ impl Hint {
         }
         let (axis, value) = proof.encode(header.width, header.height)?;
         let code = FIRST + (nal >> 5) * 4 + axis;
-        let bytes = value.to_be_bytes();
+        let pending = matches!(self.proof, Proof::Superseded(_));
+        let bytes = (value | (u128::from(pending) * LIMIT)).to_be_bytes();
         let prefix = frame.get_mut(..PREFIX)?;
         prefix.get_mut(2..)?.copy_from_slice(bytes.get(7..)?);
         prefix
@@ -232,7 +234,8 @@ impl Hint {
         let (w, h) = reference?;
         let mut bytes = [0u8; 16];
         bytes.get_mut(7..)?.copy_from_slice(frame.get(2..PREFIX)?);
-        let visible = Visible::decode(u128::from_be_bytes(bytes), tag & 3, (w, h))?;
+        let word = u128::from_be_bytes(bytes);
+        let visible = Visible::decode(word % LIMIT, tag & 3, (w, h))?;
         let [a, b] = w.to_be_bytes();
         let [c, d] = h.to_be_bytes();
         let nal = ((tag >> 2) << 5) | 1;
@@ -241,7 +244,11 @@ impl Hint {
             .copy_from_slice(&[1, 0, a, b, c, d, 0, 0, 0, 1, nal]);
         Some(Self {
             qp,
-            proof: Proof::Moved(visible),
+            proof: if word >= LIMIT {
+                Proof::Superseded(visible)
+            } else {
+                Proof::Moved(visible)
+            },
         })
     }
 }
