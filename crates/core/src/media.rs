@@ -4695,6 +4695,55 @@ mod tests {
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
     }
 
+    // 已收到关键帧回执，在 51 ms RTT 下发布一帧 7 个原片和 2 个 RS 校验片的变化帧。
+    fn pending_h264_with_parity(payload_bytes: usize) -> MediaSender {
+        let cc = crate::framecc::FrameCc::new(Profile::WIRELESS, 1_178_664, 100_000, 30_000_000);
+        let mut tx = ownership_sender_with_completed_key(cc, (640, 360), 0, 0, 80_000);
+        let now = Time(100_000);
+        let job = tx.start_frame(now, 51_000);
+        assert_eq!(job.link_bps, 825_064);
+        let encoded = EncodedFrame {
+            payload: FrameHeader {
+                codec: Codec::H264,
+                key: false,
+                width: 1280,
+                height: 720,
+            }
+            .frame(&vec![0; payload_bytes - crate::video::FRAME_HEADER_LEN]),
+            key: false,
+            qp: Some(32),
+        };
+        let packets = tx.finish_frame(now, &job, Some(encoded), false).unwrap();
+        assert_eq!(packets.len(), 9);
+        assert_eq!(
+            packets
+                .iter()
+                .filter(|p| p.flags & FLAG_PARITY != 0)
+                .count(),
+            2
+        );
+        for (i, p) in packets.iter().enumerate() {
+            tx.on_packet_sent(now, 10 + u32::try_from(i).unwrap(), p);
+        }
+        tx
+    }
+
+    #[test]
+    fn h264_admission_accounts_for_every_original_and_parity_header() {
+        // 10401 B 的数据报主体在 10416 B 窗口内，加上 9 个头才是要发送的 10581 B。
+        let tx = pending_h264_with_parity(7_957);
+        assert_eq!(tx.in_flight(), 10_401, "既有统计仍按主体字节");
+        assert!(tx.in_flight_full(Time(166_666)));
+        assert!(!tx.in_flight_full(Time(251_000)), "老帧仍按原规则退出窗口");
+    }
+
+    #[test]
+    fn h264_admission_allows_an_exact_fit_and_blocks_one_byte_over() {
+        // 825064 bps × (51 + 50) ms / 8 = 10416 B（向下取整）。
+        assert!(!pending_h264_with_parity(7_792).in_flight_full(Time(166_666)));
+        assert!(pending_h264_with_parity(7_793).in_flight_full(Time(166_666)));
+    }
+
     /// 关键帧发出后一直没有反馈（丢了一片，接收端发现不了）：会话循环判它丢失，
     /// 之后允许编新帧、并且要编（恢复），而不是一直等那个关键帧。
     #[test]
