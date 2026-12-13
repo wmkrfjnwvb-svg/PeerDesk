@@ -139,7 +139,9 @@ def diagram(events):
         if kind in ("context", "process"):
             continue
         if kind in ("send", "arrive", "report"):
-            group = (kind, event.detail.split(" ")[0])
+            # 同样由 floor 推进触发的两份回报，可能只有后者覆盖目标帧。
+            group = (kind, event.detail.split(" ")[0],
+                     next((v for v in event.detail.split() if v.startswith("bit=")), ""))
             if group in seen:
                 continue
             seen.add(group)
@@ -148,7 +150,9 @@ def diagram(events):
             r"(?:key|payload_bytes|budget_bytes|qp|kind|trigger_frame|next_frame|reason|bit|generated_us)"
             r"=[a-zA-Z0-9_.-]+", s))
         seq = f" seq={int(event.seq)}" if event.seq else ""
-        yield (f"    Note over {event.side}: F{event.frame} {event.at_us} us {kind}{seq} {facts}").rstrip()
+        arrow = {"arrive": "TX->>RX", "confirmed": "RX-->>TX", "negative": "RX-->>TX"}
+        step = arrow.get(kind, f"Note over {event.side}")
+        yield f"    {step}: F{event.frame} {event.at_us} us {kind}{seq} {facts}".rstrip()
 
 
 def main():
