@@ -59,8 +59,18 @@ class SuiteTests(unittest.TestCase):
         self.assertIn("--against requires --metrics", result.stderr)
         self.assertFalse(self.out.exists())
 
+    def test_missing_baseline_or_self_comparison_fails_before_encoding(self):
+        for prior in (self.out, self.out.parent):
+            result = subprocess.run([sys.executable, "-I", SCRIPT, self.out, "--metrics", "never-run",
+                                     "--against", prior], text=True, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("previous", result.stderr)
+            self.assertFalse(self.out.exists())
+
     def test_cli_measures_each_lane_and_returns_the_comparison_status(self):
         main = runpy.run_path(str(SCRIPT))["main"]
+        for lane in ("wan", "office", "fps"):
+            (self.out.parent / f"{lane}.csv").write_text("input")
         metrics = self.out.parent / "desktop_metrics"
         args = [str(SCRIPT), str(self.out), "--metrics", str(metrics), "--against", str(self.out.parent)]
         measure = Mock()

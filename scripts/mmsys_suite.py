@@ -77,6 +77,12 @@ def main():
     args = parser.parse_args()
     if args.against and not args.metrics:
         parser.error("--against requires --metrics")
+    if args.against:
+        if args.against.resolve() == args.out.resolve():
+            parser.error("previous and new measurements must be in different directories")
+        for lane in LANES:
+            if not (args.against / f"{lane}.csv").is_file():
+                parser.error(f"previous run is missing {lane}.csv")
     try:
         generate(args.out)
         if args.metrics:
