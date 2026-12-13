@@ -2,7 +2,7 @@
 
 2026-12-13 · 开发主线 `v1-codex` · [交接与手测](roadmap/integration.md) · [按 0–12 项查设计和研究](roadmap/README.md) · [兼容约定](compat.md)
 
-**桌面、仿真数据及工具已分别合入。** [离线回放入口](../crates/e2e/traces/mmsys24/README.md)。本次以 `9c248215` 的代码树为准，覆盖 PeerDesk 的 188 个远端分支，含主线本身。此表用固定提交留存快照，文档提交不会改变功能验收状态。分支名可在本页直接搜索。点击提交进入对应版本，查当时文件用 GitHub 的 Browse files。
+**桌面、仿真数据及工具已分别合入。** [离线回放入口](../crates/e2e/traces/mmsys24/README.md)。[历史观察与复验](../crates/e2e/bench/mmsys-startup/README.md)。本次以 `c2dcacc5` 的代码树为准，覆盖 PeerDesk 的 188 个远端分支，含主线本身。此表用固定提交留存快照，文档提交不会改变功能验收状态。分支名可在本页直接搜索。点击提交进入对应版本，查当时文件用 GitHub 的 Browse files。
 
 |范围|分支数|合入关系|
 |---|---:|---|
@@ -37,7 +37,7 @@
 
 |分支与固定提交|合入关系|用途和设计|设计与研究|进度及下一步|
 |---|---|---|---|---|
-|`v1-codex`<br>[`9c2482152`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/9c2482152150dd882641b91cb74a3814207ab970)|基准|**开发与手测基准**。按功能独立验收、顺序合并，保留原分支和基准提交|[接手说明](HANDOFF.md)|桌面和仿真输入已合入，其他实验查合并记录|
+|`v1-codex`<br>[`c2dcacc51`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/c2dcacc51faf915eb7ccc39a1b0a8a722c310942)|基准|**开发与手测基准**。按功能独立验收、顺序合并，保留原分支和基准提交|[接手说明](HANDOFF.md)|桌面和仿真输入已合入，其他实验查合并记录|
 |`v1-codex-desktop`<br>[`730d97018`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/730d97018f10275833344903a673b853c7b543d9)|已合入|**桌面界面与研究归档**。对齐设备行和权限开关，保存成功才更新，删除前核对影响|[界面设计](design/peerdesk/MASTER.md)<br>[网络仿真和传输策略](roadmap/00-network.md)|单独合入，桌面源码与界面包一致。核对窄窗、长名、深浅色和保存失败|
 |`v1-codex-desktop-integration`<br>[`cbc737cd5`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/cbc737cd5171209e9a4995698260e37fa6fda43f)|未合入|**首次跨模块集成**。把独立桌面、网络和手机改动放进同一工作区检查接口|[首图与稳态交叉回放](roadmap/00-round-check.md)|已调整移动模块顺序，格式通过。按来源拆开验收|
 |`v1-codex-validation`<br>[`b2f80844c`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/b2f80844c94e276ec7c93edac24c41ac732b462f)|未合入|**升档保护回归**。关键帧瓶颈只接受同量级交付证据解除|[分辨率升档中的容量证据](roadmap/00-network-policy.md)|有低带宽突升复现。对照窄带恢复和首次探测|
@@ -52,10 +52,10 @@
 
 |分支与固定提交|合入关系|用途和设计|设计与研究|进度及下一步|
 |---|---|---|---|---|
-|`v1-codex-mmsys`<br>[`d8f70ed3a`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/d8f70ed3a5e370faecd0fd4cbd1fa64a0c22b8d7)|已合入|**微软仿真真值**。从 9405 通分层抽取 75 段，分离留出集、合成压力和逐阶段对照|[网络仿真和传输策略](roadmap/00-network.md)<br>[将桌面发送档位带入 MMSys 回放](roadmap/00-mode-matrix.md)|已收录 6716 个开发窗口，130 个场景可离线复建。传输策略单验|
-|`v1-codex-mode-matrix`<br>[`e9afba6b0`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/e9afba6b074301076fe400533d44630b96ae0432)|未合入|**显示模式矩阵**。把源帧率、分辨率、计算延迟和链路分层，区分首图与后续帧|[将桌面发送档位带入 MMSys 回放](roadmap/00-mode-matrix.md)<br>[秒首图预算](roadmap/00-startup-budget.md)|有容量不足和全程无图归因，保留失败世界|
+|`v1-codex-mmsys`<br>[`d8f70ed3a`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/d8f70ed3a5e370faecd0fd4cbd1fa64a0c22b8d7)|已合入|**微软仿真真值**。从 9405 通分层抽取 75 段，分离留出集、合成压力和逐阶段对照|[网络仿真和传输策略](roadmap/00-network.md)<br>[将桌面发送档位带入 MMSys 回放](roadmap/00-mode-matrix.md)|已收录 6716 个开发窗口、130 场输入和 190 行 H.264 观察。传输策略单验|
+|`v1-codex-mode-matrix`<br>[`e9afba6b0`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/e9afba6b074301076fe400533d44630b96ae0432)|未合入|**显示模式矩阵**。把源帧率、分辨率、计算延迟和链路分层，区分首图与后续帧|[将桌面发送档位带入 MMSys 回放](roadmap/00-mode-matrix.md)<br>[秒首图预算](roadmap/00-startup-budget.md)|已有静态量尺。逐设备发送档位的世界格式仍在独立分支|
 |`v1-codex-baseline-study`<br>[`1bddf8ea5`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/1bddf8ea55830c2f7c3300990f76fdfb24a8b5c2)|未合入|**追查历史差异**。还原冻结版整帧采样时机，分开版本差与采样差|[ms144 的 798 项回退从何时…](roadmap/00-baseline-history.md)<br>[ms144 历史基线溯源](roadmap/00-historical-baseline.md)|已定位早期分叉，798 项历史退步仍逐项保留|
-|`v1-codex-phase-compare`<br>[`21cae3122`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/21cae31220ff626b60962daa1ff108c1f0411f2f)|未合入|**首图容量核算**。按源相位、旧速率排队和固定载荷求离线上界|[固定首图的离线传输上界](roadmap/00-first-envelope.md)<br>[逐世界、种子、指标和阶段的证据核对](roadmap/00-phase-integrity.md)|已有 75 场对照。容量足够仍需实测到达和显示|
+|`v1-codex-phase-compare`<br>[`21cae3122`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/21cae31220ff626b60962daa1ff108c1f0411f2f)|未合入|**首图容量核算**。按源相位、旧速率排队和固定载荷求离线上界|[固定首图的离线传输上界](roadmap/00-first-envelope.md)<br>[逐世界、种子、指标和阶段的证据核对](roadmap/00-phase-integrity.md)|已单取首图上界等离线工具和输入，分支内实验代码未整支合入|
 |`v1-codex-phase-diagnostics`<br>[`32b8d60f3`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/32b8d60f377bb0119638f6141388fd0f8c192575)|未合入|**分阶段诊断**。缺测后继续列其余阶段，同时保留严格失败退出码|[逐世界、种子、指标和阶段的证据核对](roadmap/00-phase-integrity.md)<br>[不同首图实验的 22 阶段对照](roadmap/02-flight-phases.md)|比较器已单独移植到主线，分支内其他依赖未合入|
 |`v1-codex-cold-clock`<br>[`f7e6a7a6b`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/f7e6a7a6bf687680a8e722c22be13713f203a38a)|未合入|**首帧冷编码**。首任务单列冷启动，其余保持稳态分位和各路随机序列|[首个编码任务和后续成本分开建模](roadmap/00-cold-clock.md)|需同时测零计算和慢软编，检查同种子配对|
 |`v1-codex-decoder-clock`<br>[`ccecbd260`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/ccecbd260746475c26df74be256ad640a942970b)|未合入|**解码服务时钟**。区分解码排队、真实处理下界和完成通知，避免重复计费|[接收端解码服务时间的独立对照](roadmap/00-model-decode.md)<br>[接收端解码预算的逐场严格比较](roadmap/00-receiver-compare.md)|有队列证据，需与冷启动同步校验|
@@ -82,8 +82,8 @@
 |`v1-codex-retry-sample`<br>[`54e7f57e6`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/54e7f57e6dd51f5f111ed39b3a4639e4d8f88b27)|未合入|**重传采样**。多片同轮重传遇空反馈预留一轮往返，单片沿用旧时钟|[空反馈、排队和重复重传](roadmap/00-retry-sample.md)<br>[按世界核对接收队列和回报流量](roadmap/00-queue-evidence.md)|需分离重传改善和估速偏差|
 |`v1-codex-sparse-probe`<br>[`52b19ff8e`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/52b19ff8ef8c2fe12a411ca13993a5f28c1a6b12)|未合入|**稀疏长往返链路**。连续画面回执后用短组探测原尺寸，限制短样本外推|[持续打字时缺少可测速画面](roadmap/00-sparse-probe.md)<br>[跨境延时下持续打字的原尺寸恢复实验](roadmap/00-sparse-wan.md)|有真实软件编码失败样本，复验持续交互和静止恢复|
 |`v1-codex-adaptive-start`<br>[`044fd4707`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/044fd4707f5324842d7e5d02691db6d5fbf6cd9b)|未合入|**启动探测限额**。用已发字节限制首个往返额外探测，待实收到达有跨度后再放行|[秒首图预算](roadmap/00-startup-budget.md)<br>[区分正在送达的首图尾片和已经丢失的分片](roadmap/02-progress-clock.md)|实验候选，须核对窄带成本及首图时效|
-|`v1-codex-startup-audit`<br>[`446a63804`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/446a63804fc19e4b55a3fca274dfcd3741802eca)|未合入|**启动丢包审计**。按包核验首批缺失、反馈和补发先后|[首图为什么超过三秒](roadmap/00-startup-loss.md)|已有回放，补查迟到确认与空反馈|
-|`v1-codex-startup-bounds`<br>[`faf03b338`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/faf03b338249b52680f047c15c1ccfdf45ab493a)|未合入|**首图上下界**。同一世界按启动策略比较首图、缺测和超时|[逐世界复核首图实验](roadmap/00-first-compare.md)<br>[固定首图的离线传输上界](roadmap/00-first-envelope.md)|已有离线量尺，需逐场核对真实载荷|
+|`v1-codex-startup-audit`<br>[`446a63804`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/446a63804fc19e4b55a3fca274dfcd3741802eca)|未合入|**启动丢包审计**。按包核验首批缺失、反馈和补发先后|[首图为什么超过三秒](roadmap/00-startup-loss.md)|已单取丢包成本诊断。仍需补查迟到确认与空反馈|
+|`v1-codex-startup-bounds`<br>[`faf03b338`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/faf03b338249b52680f047c15c1ccfdf45ab493a)|未合入|**首图上下界**。同一世界按启动策略比较首图、缺测和超时|[逐世界复核首图实验](roadmap/00-first-compare.md)<br>[固定首图的离线传输上界](roadmap/00-first-envelope.md)|已单取预算与配对工具，保留失败场景，真实载荷按实验组核对|
 |`v1-codex-startup-loss-control`<br>[`8b3503114`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/8b350311414909e33711bd06744cae1fe16974f6)|未合入|**起步丢包探测**。当前名义速率也将超时时才追加探测|[首图为什么超过三秒](roadmap/00-startup-loss.md)<br>[首幅图丢包和回执时钟](roadmap/02-cold-loss.md)|有 75 条轨迹对照，复验新增字节和超时|
 |`v1-codex-progress-guard`<br>[`d9a039cee`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/d9a039ceec370f1681cb70af65cf3382b7c5f268)|未合入|**前缀补发时机**。按真实出队时差约束延期，同一突发保持原补发次序|[区分在途尾片和真正丢失的片](roadmap/00-progress-guard.md)<br>[给首图尾片补发预留一次往返](roadmap/02-repair-budget.md)|需保留窄带及阶段退步，禁止只看首秒|
 |`v1-codex-reference-repair`<br>[`2b1e2b1d9`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/2b1e2b1d951a3b8d53283a4e1df0159789b2c08f)|未合入|**单片参考帧修复**。错开原片和校验片，核对恢复、抢占与撤销|[单片 H.264 参考帧的校验发送时机](roadmap/00-reference-repair.md)|三场有 28 项退步，拒绝启用|
