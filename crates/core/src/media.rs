@@ -4950,7 +4950,7 @@ mod tests {
     }
 
     // 同一份开编快照。过去的参考已经确认，但首张提前输入的回执可能在编码中到达。
-    fn publish_short_input(received: bool) -> (Vec<u8>, Vec<Outgoing>) {
+    fn publish_short_input(received: bool) -> (MediaSender, Vec<u8>, Vec<Outgoing>) {
         let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
         tx.set_fec(Fec::Rs);
         let early = |key| EncodedFrame {
@@ -5003,12 +5003,31 @@ mod tests {
         let packets = tx
             .finish_frame(Time(181_900), &job, Some(encoded), false)
             .unwrap();
-        (payload, packets)
+        (tx, payload, packets)
+    }
+
+    #[test]
+    fn third_input_only_waits_for_an_unsettled_chain_after_protected_publication() {
+        for received in [true, false] {
+            let (mut tx, _, packets) = publish_short_input(received);
+            let sent = Time(182_000);
+            for (idx, packet) in packets.iter().enumerate() {
+                tx.on_packet_sent(sent, u32::try_from(idx + 10).unwrap(), packet);
+            }
+            let changed = Time(189_063);
+            tx.screen_changed(changed);
+            assert_eq!(
+                tx.admission(changed).blocked(),
+                !received,
+                "received={received}"
+            );
+            assert!(!tx.admission(sent.plus(tx.resend_after_us())).blocked());
+        }
     }
 
     #[test]
     fn receipt_during_encoding_retires_extra_symbols_but_keeps_the_encoding_budget() {
-        let (_, packets) = publish_short_input(true);
+        let (_, _, packets) = publish_short_input(true);
         assert_eq!(packets.len(), 3, "已确认的依赖不再增加两个包");
     }
 
@@ -5016,7 +5035,7 @@ mod tests {
     // 保持原有 H.264 码流以及首发线上预算，验证任意两处丢失。
     #[test]
     fn short_input_survives_two_erasures_inside_its_original_wire_budget() {
-        let (payload, packets) = publish_short_input(false);
+        let (_, payload, packets) = publish_short_input(false);
         let wire: usize = packets.iter().map(|p| p.body.len() + HEADER_LEN).sum();
         assert!(wire <= 1194 + 187 + 1200);
         for lost in 0..packets.len() {
