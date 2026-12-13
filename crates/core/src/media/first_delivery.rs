@@ -1,4 +1,5 @@
 //! 只给首幅原尺寸 IDR 已经编码好的原片定节奏，不更改后续码率预算。
+use super::first_spacing::Spacing;
 use super::repair_clock::RepairClock;
 use super::{START_PROBE_MAX_US, START_PROBE_SPAN_US, START_PROBE_STEP};
 use crate::cc::delivery::{Drain, Evidence, State, Window};
@@ -35,6 +36,8 @@ pub(super) struct Prefix {
     loss: bool,
     constraint: Option<Constraint>,
     grant: Option<Grant>,
+    spacing: Option<Spacing>,
+    checked_spacing: bool,
 }
 
 /// 仅在解除首图积压限速后，允许按新速率发送一个已核实的窗口。
@@ -167,6 +170,8 @@ impl Prefix {
             loss: false,
             constraint: None,
             grant: None,
+            spacing: None,
+            checked_spacing: false,
         }
     }
 
@@ -179,7 +184,17 @@ impl Prefix {
 
     /// 第一份反馈可能整份丢失，最早收到的回执未必对应最早交网的原片。
     /// 给接收端可能持有的符号数取保守上界。副本也按一个全新符号计。
+    pub fn sending_rate(&self) -> u64 {
+        self.spacing
+            .as_ref()
+            .and_then(Spacing::rate)
+            .unwrap_or(self.pace)
+    }
+
     pub fn submitted(&mut self, packet: super::SentPacket) {
+        if let Some(check) = &mut self.spacing {
+            check.sent(self.frame, packet);
+        }
         if !matches!(packet.kind, PacketKind::Probe(_)) {
             self.submitted = self.submitted.saturating_add(1);
         }
@@ -199,6 +214,24 @@ impl Prefix {
 
     /// 在真实交网后扣除含头字节，控制节拍也检查有效期。一次出队的尾包可能越界。
     pub fn account(&mut self, now: Time, bytes: u32) {
+        if self
+            .spacing
+            .as_ref()
+            .is_some_and(|s| now > s.until || s.finished())
+        {
+            let service = self
+                .spacing
+                .take()
+                .filter(|s| now <= s.until)
+                .and_then(|s| s.service());
+            if let Some(rate) = service.filter(|&r| r > self.pace) {
+                self.pace = rate;
+                self.constraint = None;
+            }
+            self.since = Some(now);
+            self.window = Window::default();
+            self.loss = false;
+        }
         let Some(grant) = &mut self.grant else {
             return;
         };
@@ -213,6 +246,9 @@ impl Prefix {
     }
 
     pub fn observe(&mut self, now: Time, packets: &[PacketResult]) -> FirstDelivery {
+        if let Some(check) = &mut self.spacing {
+            check.reported(packets);
+        }
         self.account(now, 0);
         let previous = self.newest_ack;
         for p in packets {
@@ -228,7 +264,7 @@ impl Prefix {
             if p.recv_time.is_some() {
                 self.newest_ack = self.newest_ack.max(Some(p.sent.send_time));
             }
-            if self.since.is_some_and(|t| p.sent.send_time <= t) {
+            if self.spacing.is_some() || self.since.is_some_and(|t| p.sent.send_time <= t) {
                 continue;
             }
             self.loss |= p.recv_time.is_none();
@@ -255,7 +291,7 @@ impl Prefix {
             frame: self.frame,
             sample,
             missing,
-            pace_bps: self.pace,
+            pace_bps: self.sending_rate(),
             since: self.since,
             growth_us: self.constraint.as_ref().map(|c| c.growth_us),
             confirming: self
@@ -337,6 +373,14 @@ impl Prefix {
                 self.window.continuous_start(sample)
             };
             let Some(span_us) = c.verified_span(now, sample, start, &self.originals) else {
+                if !self.checked_spacing
+                    && c.confirm.is_none()
+                    && start.is_some_and(|t| t > c.after.plus(START_PROBE_MAX_US))
+                    && sample.send_us.abs_diff(sample.receive_us) <= MIN_SPAN_US
+                {
+                    self.spacing = Spacing::plan(now, self.pace, self.floor, self.limit);
+                    self.checked_spacing = true;
+                }
                 return;
             };
             self.constraint = None;
@@ -844,6 +888,35 @@ mod tests {
             assert_eq!(f.pace, limited);
             f.observe(Time(1_100_000), &paced_window(820_000, 10_000, 38));
             assert_eq!(f.pace, if hole { limited } else { 2 * limited });
+        }
+    }
+
+    #[test]
+    fn expired_queue_estimate_can_test_spacing_but_only_delivery_can_raise_the_rate() {
+        for (step, raises) in [(20_000, true), (40_000, false), (0, false)] {
+            let mut f = Prefix::new(480_000, 100_000, 2_000_000, 220_000);
+            let train = |base: u64, seq: u32, send: u64, receive: u64| {
+                let mut packets = paced_window(base, receive, seq);
+                for (i, p) in packets.iter_mut().enumerate() {
+                    p.sent.send_time = Time(base + i as u64 * send);
+                }
+                packets
+            };
+            f.observe(Time(500_000), &train(0, 0, 20_000, 40_000));
+            assert_eq!(f.pace, 240_000);
+            f.observe(Time(2_000_000), &train(1_600_000, 5, 40_000, 40_000));
+            assert_eq!(f.pace, 240_000);
+            let mut check = train(2_040_000, 10, 20_000, step);
+            check.truncate(3);
+            for p in &check {
+                f.submitted(p.sent);
+            }
+            let mut tail = train(2_160_000, 13, 40_000, 40_000);
+            tail.truncate(1);
+            f.submitted(tail[0].sent);
+            assert_eq!(f.pace, 240_000);
+            f.observe(Time(2_380_000), &check);
+            assert_eq!(f.pace, if raises { 480_000 } else { 240_000 });
         }
     }
 

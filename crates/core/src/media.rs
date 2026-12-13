@@ -11,6 +11,7 @@ pub mod admission;
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 pub mod budget;
 mod first_delivery;
+mod first_spacing;
 mod repair_clock;
 pub use first_delivery::FirstDelivery;
 mod flight;
@@ -1234,7 +1235,7 @@ impl MediaSender {
     #[must_use]
     pub fn pacing_bps(&self, legacy_pacing: bool) -> u64 {
         if let Some(first) = self.network.first.as_ref().filter(|_| self.reports) {
-            return first.pace;
+            return first.sending_rate();
         }
         let rates = self.network.rates();
         rates
