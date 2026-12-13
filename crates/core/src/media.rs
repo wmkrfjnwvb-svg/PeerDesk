@@ -1767,7 +1767,14 @@ impl MediaSender {
             let loss = self
                 .last_observation()
                 .map_or(0, |obs| obs.feedback.loss_permille);
-            protection::input_layout(encoded.payload.len(), max, loss, floor)
+            // 预算在开编时锁定。只有发布时仍依赖未结算的提前输入，
+            // 才改变本帧分片形状。其余沿用原先的输入纠错比例。
+            if self.awaiting_borrowed_input() {
+                protection::input_layout(encoded.payload.len(), max, loss, floor)
+            } else {
+                let data = encoded.payload.len().div_ceil(max.max(1)).max(1);
+                (max, protection::input_redundancy(data, loss, floor))
+            }
         } else {
             (max, floor)
         };
