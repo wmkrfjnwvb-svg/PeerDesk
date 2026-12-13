@@ -6,16 +6,18 @@ use crate::time::Time;
 /// 只用于调度 CPU。未收到肯定回执之前，不能改变参考关系和超时计时。
 #[derive(Clone, Copy)]
 pub(super) enum Recovery {
+    Unseen,
     LastSymbol,
     RoundTrip,
 }
 
 impl Recovery {
     pub(super) fn new(fec: Fec, data: usize, arrived: Option<u16>) -> Self {
-        if fec == Fec::Rs && arrived.is_some_and(|n| n > 0 && usize::from(n) + 1 == data) {
-            Self::LastSymbol
-        } else {
-            Self::RoundTrip
+        match arrived {
+            None | Some(0) => Self::Unseen,
+            Some(n) if fec == Fec::Rs && usize::from(n) >= data => Self::Unseen,
+            Some(n) if fec == Fec::Rs && usize::from(n) + 1 == data => Self::LastSymbol,
+            Some(_) => Self::RoundTrip,
         }
     }
 }
@@ -47,6 +49,7 @@ impl InterCost {
         retries: impl IntoIterator<Item = Option<Time>>,
     ) -> bool {
         let wait = match recovery {
+            Recovery::Unseen => return false,
             Recovery::LastSymbol => 0,
             Recovery::RoundTrip => resend_us.saturating_sub(self.available()),
         };
