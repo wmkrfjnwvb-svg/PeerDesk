@@ -6,7 +6,11 @@ use std::io::{self, Write};
 
 /// 每个会话按出队批次保存一次账目，不复制帧体或分片内容。
 #[derive(Debug, Clone, Default)]
-pub struct Departures(Vec<Batch>);
+pub struct Departures {
+    batches: Vec<Batch>,
+    arrivals: Vec<(u32, Time)>,
+    pub receipts: crate::frame_path::receipts::Receipts,
+}
 
 #[derive(Debug, Clone)]
 struct Batch {
@@ -27,7 +31,7 @@ struct Packet {
 
 impl Departures {
     pub(crate) fn begin(&mut self, at: Time, bps: u64, credit: Credit) {
-        self.0.push(Batch {
+        self.batches.push(Batch {
             at,
             bps,
             credit,
@@ -36,7 +40,7 @@ impl Departures {
     }
 
     pub(crate) fn packet(&mut self, seq: u32, wire_bytes: u64, packet: &Outgoing) {
-        if let Some(batch) = self.0.last_mut() {
+        if let Some(batch) = self.batches.last_mut() {
             batch.packets.push(Packet {
                 seq,
                 wire_bytes,
@@ -47,9 +51,22 @@ impl Departures {
         }
     }
 
+    pub(crate) fn arrived(&mut self, seq: u32, now: Time) {
+        self.arrivals.push((seq, now));
+    }
+
+    /// 按实际接收次序，便于保留乱序和重复抵达。
+    pub fn write_arrivals(&self, mut out: impl Write) -> io::Result<()> {
+        writeln!(out, "seq,arrived_us")?;
+        for (seq, now) in &self.arrivals {
+            writeln!(out, "{seq},{}", now.micros())?;
+        }
+        out.flush()
+    }
+
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
         writeln!(out, "at_us,batch,seq,kind,group,frame,fragment,wire_bytes,rate_bps,queued_packets,tokens_before,tokens_ready,tokens_after")?;
-        for (index, batch) in self.0.iter().enumerate() {
+        for (index, batch) in self.batches.iter().enumerate() {
             let c = batch.credit;
             for packet in &batch.packets {
                 write!(out, "{},{},{},", batch.at.micros(), index + 1, packet.seq)?;

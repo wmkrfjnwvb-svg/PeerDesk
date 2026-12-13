@@ -8,6 +8,7 @@ use peerdesk_core::crypto::Suite;
 use peerdesk_core::file::FileMeta;
 use peerdesk_core::frame::Picture;
 use peerdesk_core::input::{InputEvent, InputSender};
+use peerdesk_core::media::reports::Schedule;
 use peerdesk_core::media::{DecodeJob, DecodeWorker, MediaReceiver};
 use peerdesk_core::proto::{Caps, Channel, Control, Purpose};
 use peerdesk_core::reaction::{FrameStamp, ReactionTracker, ReactionWindow, Shown};
@@ -29,8 +30,6 @@ use crate::{Fingerprint, Link, NetError};
 
 /// 输入包的重发间隔：有未确认的事件时按这个间隔重发。
 const INPUT_RESEND: Duration = Duration::from_millis(20);
-/// 没有新情况时两次反馈之间的间隔（微秒）。
-const IDLE_FEEDBACK_US: u64 = 1_000_000;
 /// 这么久一个包都没收到就认为网络断了（QUIC 保活每 2 秒一次，正常时不会这么久没包），
 /// 不等 10 秒的空闲超时，好让界面尽快显示“网络重连中”并换通道。
 const SILENCE_LOST_US: u64 = 3_000_000;
@@ -549,9 +548,7 @@ pub async fn run(
     // 最后一幅画面（会话结束时转成 RGB 交给报告，测试据此核对内容）
     let mut last_picture: Option<Picture> = None;
     // 反馈只在有新情况时发；什么都没发生时每秒一次，证明自己还在。
-    let mut video_since_feedback = 0u32;
-    let mut reported_floor = 0u32;
-    let mut last_feedback = link.now();
+    let mut feedback_schedule = Schedule::new(link.now());
 
     // 每秒一行统计：收到几帧、码率、两帧之间最长隔了多久（卡顿）、作废和纠错。
     let mut stats_tick = tokio::time::interval(STATS_EVERY);
@@ -743,7 +740,7 @@ pub async fn run(
                     }
                     Channel::Video => {
                         let now = link.now();
-                        video_since_feedback = video_since_feedback.saturating_add(1);
+                        feedback_schedule.received();
                         match media.on_datagram_deferred(now, header.send_time, header.seq, header.flags, &payload) {
                             Ok(jobs) => {
                                 if jobs.into_iter().any(|job| decode_jobs.send(DecodeTask{job,enqueued:std::time::Instant::now()}).is_err()) {
@@ -911,20 +908,11 @@ pub async fn run(
                     break format!("connection lost：{} 秒没有收到对端的数据", SILENCE_LOST_US / 1_000_000);
                 }
                 // 反馈：哪些帧到了、排队延迟、丢包率、接收速率。
-                let (floor, expired) = media.settle(now);
-                for frame_id in expired {
+                let check = feedback_schedule.poll(&mut media, now);
+                for frame_id in check.expired {
                     tracer.record(now, trace, Stage::FrameExpired, u64::from(frame_id));
                 }
-                let news = video_since_feedback > 0 || floor != reported_floor || media.wants_nack(now);
-                let send_feedback = news || now.since(last_feedback) >= IDLE_FEEDBACK_US;
-                let feedback = if send_feedback {
-                    video_since_feedback = 0;
-                    reported_floor = floor;
-                    last_feedback = now;
-                    Some(media.feedback_datagram(now))
-                } else {
-                    None
-                };
+                let feedback = check.report.map(|report| report.body);
                 if stage_on && stage_outbox.dirty() {
                     let limit = link.max_payload();
                     let combined = stage_outbox.envelope(now, feedback.clone())

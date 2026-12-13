@@ -65,10 +65,6 @@ const HOST: usize = 0;
 const VIEWER: usize = 1;
 /// 反馈间隔（微秒）。
 const FEEDBACK_US: u64 = 20_000;
-/// 没有新情况时多久也发一次反馈（微秒）。和产品的控制端一样（`crates/net/src/controller.rs`）：每 20 ms 看一次，
-/// 收到了新的画面包、要请求重传或者帧有了定论才发，否则 1 秒一次。以前仿真每 20 ms 无条件发，真实程序里
-/// 静止时 1 秒才一次：探测组靠“下一次报告没有新包”结束，仿真里晚 40 ms，真实程序里晚 2 秒（2026-11-26 审查发现）。
-const IDLE_FEEDBACK_US: u64 = 1_000_000;
 /// 亮度 PSNR 达到这个值算“清晰”（dB）。
 pub const SHARP_DB: f64 = 38.0;
 

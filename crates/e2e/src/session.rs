@@ -348,9 +348,7 @@ struct Pair<'a> {
     /// 本地时间。
     now: Time,
     next_feedback: Time,
-    video_since_feedback: u32,
-    reported_floor: u32,
-    last_feedback: Time,
+    feedback_schedule: peerdesk_core::media::reports::Schedule,
     next_tick: Time,
     pacer: peerdesk_core::pacer::Pacer,
     pacing: bool,
@@ -533,10 +531,7 @@ impl<'a> Pair<'a> {
             journal,
             now: Time::ZERO,
             next_feedback: Time(FEEDBACK_US),
-            // 上次反馈以来收到的画面包数、上次报告的 floor、上次反馈的时间（反馈节奏和产品一样，见 IDLE_FEEDBACK_US）
-            video_since_feedback: 0,
-            reported_floor: 0,
-            last_feedback: Time::ZERO,
+            feedback_schedule: peerdesk_core::media::reports::Schedule::new(Time::ZERO),
             next_tick: Time::ZERO,
             pacer: peerdesk_core::pacer::Pacer::new(Time(0)),
             pacing: s.pacing,
@@ -980,22 +975,17 @@ impl<'a> Pair<'a> {
         self.profile.stop(Part::Control, controlling);
         self.send(net)?;
         let controlling = self.profile.start();
-        let feedback_due = self.next_feedback <= now && {
+        let feedback = (self.next_feedback <= now).then(|| {
             self.next_feedback = now.plus(FEEDBACK_US);
-            let (floor, _) = self.rx.settle(now);
-            let news = self.video_since_feedback > 0
-                || floor != self.reported_floor
-                || self.rx.wants_nack(now);
-            let due = news || now.since(self.last_feedback) >= IDLE_FEEDBACK_US;
-            if due {
-                self.video_since_feedback = 0;
-                self.reported_floor = floor;
-                self.last_feedback = now;
+            self.feedback_schedule.poll(&mut self.rx, now)
+        });
+        if let Some(report) = feedback.and_then(|check| check.report) {
+            let fb = report.body;
+            if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                trace
+                    .receipts
+                    .generated(now, self.fb_seq, &fb, self.s.probe_ids, report.reason);
             }
-            due
-        };
-        if feedback_due {
-            let fb = self.rx.feedback_datagram(now);
             let header = Header {
                 channel: Channel::Control,
                 flags: 0,
@@ -1042,6 +1032,9 @@ impl<'a> Pair<'a> {
                 .as_ref()
                 .and_then(|_| self.tx.oldest_unacked());
             let again = self.tx.on_feedback_datagram(now, body).unwrap_or_default();
+            if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                trace.receipts.processed(now, header.seq, oldest, &again);
+            }
             if let (Some(path), Some(first), Some(obs)) =
                 (&mut self.frame_path, oldest, self.tx.last_observation())
             {
@@ -1091,7 +1084,10 @@ impl<'a> Pair<'a> {
             }
             return Ok(());
         }
-        self.video_since_feedback = self.video_since_feedback.saturating_add(1);
+        if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+            trace.arrived(header.seq, now);
+        }
+        self.feedback_schedule.received();
         let size = u64::try_from(size).unwrap_or(u64::MAX);
         self.received_bytes = self.received_bytes.saturating_add(size);
         self.first_received.get_or_insert(now);

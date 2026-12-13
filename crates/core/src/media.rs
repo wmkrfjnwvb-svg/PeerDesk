@@ -12,6 +12,7 @@ use admission::{Admission, Block, Decision, Opportunity};
 pub mod budget;
 mod flight;
 mod network;
+pub mod reports;
 pub use flight::Pending;
 use network::{Effects, Network};
 
