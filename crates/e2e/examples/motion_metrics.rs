@@ -65,6 +65,12 @@ fn save_captures(dir: &Path, run: &Replay, identity: &str) -> Result<()> {
         log.write_arrivals(table("arrivals.csv")?)?;
         log.receipts.write_feedback(table("feedback.csv")?)?;
         log.debug.write(table("debug.csv")?)?;
+        // 探测协调器的截止决定和逐包结算不一定在同一拍。
+        let mut trace = table("trace.txt")?;
+        for event in &run.outcome.trace {
+            writeln!(trace, "{event}")?;
+        }
+        trace.flush()?;
     }
     Ok(())
 }
