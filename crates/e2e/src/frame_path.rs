@@ -3,12 +3,63 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use peerdesk_core::cc::report::PacketKind;
+use peerdesk_core::media::budget::FrameBudget;
 use peerdesk_core::media::{FrameJob, Outgoing, FLAG_PARITY};
 use peerdesk_core::video::{EncodeTiming, EncodedFrame, FrameHeader};
 use peerdesk_core::Time;
 
+const BUDGET_COLUMNS: &str = concat!(
+    "link_bps,fps_cap,interval_us,frame_raw_bytes,loss_permille,base_fec_permille,extra_fec_permille,",
+    "after_fec_bytes,safety_permille,after_profile_bytes,queue_delay_us,",
+    "encoder_interval_us,encoder_raw_bytes,encoder_budget_bytes,",
+    "rate_evidence,rate_age_us,rate_stale_after_us,queued_bytes,big_frame_us,shadow_big_bytes"
+);
+
+/// 只在 H.264 追踪中采集，随开编任务一起保存；无输出任务整体丢弃。
+#[derive(Debug, Clone)]
+pub(crate) struct BudgetTrace {
+    pub plan: FrameBudget,
+    pub queued_bytes: usize,
+}
+
+impl BudgetTrace {
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        let plan = &self.plan;
+        let inputs = &plan.inputs;
+        let evidence = match plan.rate_age_us {
+            None => "unconfirmed",
+            Some(_) if plan.rate_stale() => "expired",
+            Some(_) => "current",
+        };
+        write!(
+            out,
+            ",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{evidence},{},{},{},{},{}",
+            inputs.link_bps,
+            inputs.fps,
+            plan.interval_us,
+            plan.frame.raw_bytes,
+            number(inputs.feedback.map(|f| f.loss_permille)),
+            inputs.profile.fec_permille,
+            inputs.extra_fec_permille(),
+            plan.frame.after_fec_bytes,
+            inputs.profile.safety_permille,
+            plan.frame.after_profile_bytes,
+            number(inputs.feedback.map(|f| f.queue_delay_us)),
+            plan.encoder_interval_us,
+            plan.encoder.raw_bytes,
+            plan.encoder.bytes,
+            number(plan.rate_age_us),
+            plan.rate_stale_after_us,
+            self.queued_bytes,
+            plan.big_frame_us,
+            number(plan.shadow_big_bytes(self.queued_bytes))
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Record {
+    budget: Option<BudgetTrace>,
     capture: u64,
     ready: u64,
     key: bool,
@@ -32,10 +83,18 @@ pub struct FramePath {
 }
 
 impl FramePath {
-    pub(crate) fn inline(&mut self, id: u32, now: Time, key: bool, bytes: u64) {
+    pub(crate) fn inline(
+        &mut self,
+        id: u32,
+        now: Time,
+        key: bool,
+        bytes: u64,
+        budget: Option<BudgetTrace>,
+    ) {
         self.rows.insert(
             id,
             Record {
+                budget,
                 capture: now.micros(),
                 ready: now.micros(),
                 key,
@@ -51,6 +110,7 @@ impl FramePath {
         job: &FrameJob,
         data: &EncodedFrame,
         timing: EncodeTiming,
+        budget: Option<BudgetTrace>,
     ) {
         let size = FrameHeader::parse(&data.payload).map_or_else(
             |_| "NA,NA".into(),
@@ -74,6 +134,7 @@ impl FramePath {
         self.rows.insert(
             job.frame_id,
             Record {
+                budget,
                 capture: job.started.micros(),
                 ready: now.micros(),
                 key: data.key,
@@ -122,9 +183,9 @@ impl FramePath {
 
     /// 写出实际交付的帧号与触发解码的数据报所属帧号。异步呈现没有同步触发包。
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
-        writeln!(out,"frame_id,captured_us,encoded_us,key,payload_bytes,width,height,qp,budget_bytes,rate_bps,scale_permille,lost_ids,key_reason,first_send_us,last_send_us,media_bytes,parity_bytes,retry_bytes,queue_dropped,link_lost,verdict,settled_us,trigger_frame,shown_us,luma_psnr_db")?;
+        writeln!(out,"frame_id,captured_us,encoded_us,key,payload_bytes,width,height,qp,budget_bytes,rate_bps,scale_permille,lost_ids,key_reason,first_send_us,last_send_us,media_bytes,parity_bytes,retry_bytes,queue_dropped,link_lost,verdict,settled_us,trigger_frame,shown_us,luma_psnr_db,{BUDGET_COLUMNS}")?;
         for (id, r) in &self.rows {
-            writeln!(
+            write!(
                 out,
                 "{id},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 r.capture,
@@ -145,6 +206,14 @@ impl FramePath {
                 number(r.shown.map(|v| v.0)),
                 number(r.shown.map(|v| v.1))
             )?;
+            if let Some(budget) = &r.budget {
+                budget.write(&mut out)?;
+            } else {
+                for _ in BUDGET_COLUMNS.split(',') {
+                    write!(out, ",NA")?;
+                }
+            }
+            writeln!(out)?;
         }
         out.flush()
     }
