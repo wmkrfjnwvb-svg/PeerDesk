@@ -2,7 +2,7 @@
 
 ## 现象与依据
 
-在 `ebabb23` 上先跑[首帧回归测试](../../android/app/src/test/java/ai/peerdesk/app/FirstPictureTest.kt)的前三项。141 项中只有新增的三项失败。收到 Peer 就有输入权限，重连时旧 Quality 仍在，未收到图片的仅观看会话可以缩放。原来只有[主动切屏](06-android-view.md)会等新画面。会话保留 peer 以区分连接失败和掉线，拿它判断该不该显示桌面会让旧 Surface 提前露出。
+在 `ebabb23` 上先跑[首帧回归测试](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/064623cbc2dff9b5ce0cf189f5afcad78de33eea/android/app/src/test/java/ai/peerdesk/app/FirstPictureTest.kt)的前三项。141 项中只有新增的三项失败。收到 Peer 就有输入权限，重连时旧 Quality 仍在，未收到图片的仅观看会话可以缩放。原来只有[主动切屏](06-android-view.md)会等新画面。会话保留 peer 以区分连接失败和掉线，拿它判断该不该显示桌面会让旧 Surface 提前露出。
 
 核对两条 Android H.264 路径，确认能观察到的边界。
 
@@ -12,7 +12,7 @@
 
 ## 设计与行为
 
-[等待状态](../../android/app/src/main/java/ai/peerdesk/app/SessionProgress.kt)与[会话界面](../../android/app/src/main/java/ai/peerdesk/app/SessionScreen.kt)按事件推进。页面保留接收视频的 Surface，用不透明深蓝底、设备图、设备码、蓝色不定进度条和一条可朗读的提示。无进度百分比、倒计时或最短展示时间。短阶段可以跳过。
+[等待状态](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/064623cbc2dff9b5ce0cf189f5afcad78de33eea/android/app/src/main/java/ai/peerdesk/app/SessionProgress.kt)与[会话界面](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/064623cbc2dff9b5ce0cf189f5afcad78de33eea/android/app/src/main/java/ai/peerdesk/app/SessionScreen.kt)按事件推进。页面保留接收视频的 Surface，用不透明深蓝底、设备图、设备码、蓝色不定进度条和一条可朗读的提示。无进度百分比、倒计时或最短展示时间。短阶段可以跳过。
 
 | 收到的信号 | 用户可见行为 |
 | --- | --- |
@@ -22,11 +22,11 @@
 | 匹配本轮的首帧或上述有效统计 | 移除遮罩，按权限恢复交互。首帧没有统计时单独提示等待统计 |
 | 等待时按返回、取消或断开 | 一次即退出等待，停止期间拒绝迟到的事件，沿用核心结束和现有退出超时机制 |
 
-[输入检查](../../android/app/src/main/java/ai/peerdesk/app/ViewOnly.kt)和遮罩共用 desktopReady。等待期间不挂接触摸层、浏览手势或输入法，不授权外接键盘。主机明确允许且本机未暂停控制才创建新的输入权限。旧按键、旧输入法和旧触摸回调不能借用新权限。正常会话仍需按两次返回才断开。[切屏](../../android/app/src/main/java/ai/peerdesk/app/Monitors.kt)另需新代次的列表和明确的主机限制，两种仅观看都保留切屏能力。
+[输入检查](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/064623cbc2dff9b5ce0cf189f5afcad78de33eea/android/app/src/main/java/ai/peerdesk/app/ViewOnly.kt)和遮罩共用 desktopReady。等待期间不挂接触摸层、浏览手势或输入法，不授权外接键盘。主机明确允许且本机未暂停控制才创建新的输入权限。旧按键、旧输入法和旧触摸回调不能借用新权限。正常会话仍需按两次返回才断开。[切屏](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/064623cbc2dff9b5ce0cf189f5afcad78de33eea/android/app/src/main/java/ai/peerdesk/app/Monitors.kt)另需新代次的列表和明确的主机限制，两种仅观看都保留切屏能力。
 
 ## 2026-12-13 验收记录
 
 1. 先复现三处失败，再修正权限、首帧和尺寸检查。更新已有切屏及仅观看用例的前置条件，让可操作桌面实际收到图片事件。增加状态顺序、取消、异常尺寸和迟到事件覆盖。
 2. 离线使用 Kotlin 2.3.21、Compose 编译插件和本地 Android 类库编译主源码与测试，JUnit 4.13.2 共 144 项全部通过。中英文各 141 条资源，键和格式参数逐个相符。crapper、dryer、mutator 对 Kotlin 均报告没有可分析源码，没有据此声称覆盖率或变异得分。
-3. 用缓存的 Paparazzi 依赖单独编译[截图场景](../../android/app/src/screenshots/java/ai/peerdesk/app/ScreenshotsTest.kt)，补充认证后等首帧、切屏后等新画面两例。未运行截图渲染、Gradle、APK、JNI 或真机测试。
+3. 用缓存的 Paparazzi 依赖单独编译[截图场景](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/064623cbc2dff9b5ce0cf189f5afcad78de33eea/android/app/src/screenshots/java/ai/peerdesk/app/ScreenshotsTest.kt)，补充认证后等首帧、切屏后等新画面两例。未运行截图渲染、Gradle、APK、JNI 或真机测试。
 4. 真机仍需核查中英文大字横竖屏、TalkBack 逐阶段播报、刘海与软键盘、重连和切屏时是否出现上一帧、取消时迟到的输出、从 Surface 提交到用户看见画面的间隔。实际清晰度须另用真实桌面和同源参考画面测量。
