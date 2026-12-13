@@ -156,6 +156,16 @@ impl Span {
         }
     }
 
+    fn send_span_us(&self) -> Option<u64> {
+        Some(self.last_send?.since(self.first_send?))
+    }
+
+    // 同批原片只有计划节奏。收得未达计划速率时，下界可以提估计，但不能验证发送节奏。
+    fn unpaced_lower_bound(&self, sample: Sample) -> bool {
+        matches!(sample, Sample::AtLeast(rate) if rate < self.pace)
+            && self.send_span_us().is_some_and(|us| us < PACER_TICK_US)
+    }
+
     /// 本次报告新增原包后的历史服务快照；窗口保守地从整个span首次发送算。
     fn closed_service(&self, source: ServiceSource, now: Time) -> Option<ClosedService> {
         let (first_send, last_arrived_send, last_recv) =
@@ -217,6 +227,8 @@ pub struct FrameCc {
     probe_results: Vec<(u32, u64)>,
     /// 上次取走之后测完的帧里最大的下界（bps，见 [`RateEstimator::take_frame_bound`]）。
     frame_bound: Option<u64>,
+    /// 仍需以节奏上沿验证路径。容量样本、探测或可验证的帧下界均结束起步。
+    startup_pacing: bool,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
@@ -249,6 +261,7 @@ impl FrameCc {
             probes: BTreeMap::new(),
             probe_results: Vec::new(),
             frame_bound: None,
+            startup_pacing: true,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             jitter_us: 0,
@@ -298,6 +311,11 @@ impl FrameCc {
 
     /// 一帧测完：按结果调整估计。
     pub fn on_sample(&mut self, sample: Sample) {
+        self.apply_sample(sample, None);
+    }
+
+    fn apply_sample(&mut self, sample: Sample, frame: Option<&Span>) {
+        self.startup_pacing &= frame.is_some_and(|s| s.unpaced_lower_bound(sample));
         let before = self.capacity_bps;
         self.samples = self.samples.saturating_add(1);
         match sample {
@@ -474,7 +492,7 @@ impl FrameCc {
 
     /// 一帧的（发送跨度, 收包跨度, 收包速率, 发送速率），跨度微秒、速率字节每秒；太小、只有一个包、没收到的帧没有。
     fn rates(span: &Span) -> Option<(u64, u64, u64, u64)> {
-        let send = span.last_send?.since(span.first_send?);
+        let send = span.send_span_us()?;
         let recv = span.last_recv?.since(span.first_recv?);
         let length = span.received.saturating_add(span.first_size);
         if span.sent < 2 || length < MIN_LENGTH || recv == 0 || span.received == 0 {
@@ -639,10 +657,10 @@ impl RateEstimator for FrameCc {
         if self.newest_frame.is_none_or(|n| frame > n) {
             self.newest_frame = Some(frame);
             self.next_pace();
-            // 还没有任何测量（会话开头）：按最快的节奏发。链路比估计宽多少，只有发得比估计快才量得出来：
+            // 起步节奏还未验证：按最快的节奏发。链路比估计宽多少，只有发得比估计快才量得出来：
             // 起步探测要一帧证明链路是起步码率的 2 倍（见 `media::START_PROBE_GATE_PERMILLE`），码率是容量的 70%，
             // 节奏低于 1.4 倍时链路再宽也证明不了（局域网复刻种子 10：25 Mbps 的 Wi-Fi 上没做起步探测）
-            if self.samples == 0 {
+            if self.startup_pacing {
                 self.pace_permille = PACE_PERMILLE.1;
             }
         }
@@ -723,7 +741,7 @@ impl RateEstimator for FrameCc {
             let before = (self.capacity_bps, self.jitter_us);
             let result = self.classify(&span);
             if let Ok(sample) = result {
-                self.on_sample(sample);
+                self.apply_sample(sample, Some(&span));
             }
             let outcome = Self::outcome_of(result, &span, false);
             self.note_measure(now, false, frame, &span, outcome, before);
@@ -1141,7 +1159,7 @@ mod tests {
         }
     }
 
-    /// 还没有任何测量时按最快的节奏发（起步要量出链路比估计宽多少）；测过以后在范围里随机。
+    /// 起步按最快的节奏发，跨多批测到发送速率后在范围里随机。
     #[test]
     fn frames_go_at_the_fastest_pace_until_something_is_measured() {
         let mut c = cc();
