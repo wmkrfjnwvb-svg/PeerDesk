@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# 仅软件双端仿真，线上没有接收端 Main 能力位。
+h264-main-lab = ["peerdesk-media/h264-main-lab"]
+
 [dependencies]
 peerdesk-core.workspace = true
 peerdesk-media = { workspace = true, features = ["source"] }

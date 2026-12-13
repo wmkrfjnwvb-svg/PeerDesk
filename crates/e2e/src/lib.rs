@@ -2196,6 +2196,36 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
 
+    #[test]
+    fn real_h264_session_uses_only_the_selected_entropy_mode() {
+        let s = Scenario::new(
+            "entropy",
+            vec![Phase {
+                action: Action::Idle,
+                frames: 1,
+            }],
+        );
+        let (mut tx, _) = CodecKind::H264
+            .make(&s, &Arc::new(AtomicU64::new(1)), &ChangeFeed::default())
+            .unwrap();
+        let frame = tx
+            .encode(1, &Screen::new(64, 64, 0x0044_5566), true, 100_000)
+            .unwrap()
+            .unwrap();
+        assert!(frame.key);
+        let nal = |kind| {
+            frame
+                .payload
+                .windows(5)
+                .find(|w| w[..3] == [0, 0, 1] && w[3] & 31 == kind)
+                .unwrap()[4]
+        };
+        let main = cfg!(feature = "h264-main-lab");
+        assert_eq!(nal(7), if main { 77 } else { 66 });
+        assert_eq!(nal(8) >> 6, 3);
+        assert_eq!(nal(8) & 32 != 0, main);
+    }
+
     /// 一个很小的结果，给报告的测试用。
     pub(crate) fn tiny() -> Outcome {
         run(&Scenario::new(
