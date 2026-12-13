@@ -79,6 +79,7 @@ impl DebugLog {
             Reason::OriginalQueued => ("original_queued", 0),
             Reason::RetryQueued => ("retry_queued", 0),
             Reason::TooEarly => ("too_early", 0),
+            Reason::OutsideReport => ("outside_report", 0),
             Reason::Schedule => ("schedule", 0),
             Reason::Capped(n) => ("capped", n),
         };
@@ -113,6 +114,12 @@ impl DebugLog {
             b.resend_capped.saturating_sub(a.resend_capped),
             b.retransmitted.saturating_sub(a.retransmitted)
         );
+        let deferred = b.resend_deferred.saturating_sub(a.resend_deferred);
+        let skips = if deferred == 0 {
+            skips
+        } else {
+            format!("{skips} deferred={deferred}")
+        };
         let rates = format!(
             "recv_Bps={} loss_permille={} queue_delay_us={}",
             number(sample.map(|f| f.recv_bytes_per_s)),

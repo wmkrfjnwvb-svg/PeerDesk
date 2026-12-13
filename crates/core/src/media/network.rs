@@ -4,9 +4,14 @@ use std::num::NonZeroU32;
 
 use crate::adaptive::Profile;
 use crate::cc::delivery;
-use crate::cc::report::{ArrivalReport, SendHistory, SentPacket};
+use crate::cc::report::{ArrivalReport, PacketResult, SendHistory, SentPacket};
 use crate::estimator::{FrameMeasure, FrameObservation, Observation, RateEstimator};
 use crate::time::Time;
+
+/// 与到达报告相同的环形序号空间。同号和相差半圈均不能证明向前。
+pub(super) const fn follows(seq: u32, old: u32) -> bool {
+    seq != old && seq.wrapping_sub(old) < 1 << 31
+}
 
 /// 当前目标与发包节奏可重复读取。两者都不是实测容量。
 #[derive(Clone, Copy)]
@@ -30,6 +35,8 @@ pub(super) struct FeedbackUpdate {
     pub observation: Option<FrameObservation>,
     /// 最新实测之后交网的原片，已有至少一片在逐包报告中明确未到。
     pub newer_gap: bool,
+    /// 只在原报告右端与去重后的实际交网记录匹配且前进时保留。迟到报告仍参与测量。
+    pub forward: Vec<PacketResult>,
 }
 
 pub(super) struct Network {
@@ -39,6 +46,7 @@ pub(super) struct Network {
     last: Option<Observation>,
     rate_seen: Option<Time>,
     latest_gap: Option<(Time, u32)>,
+    report_end: Option<u32>,
 }
 
 impl Network {
@@ -50,6 +58,7 @@ impl Network {
             last: None,
             rate_seen: None,
             latest_gap: None,
+            report_end: None,
         }
     }
 
@@ -73,6 +82,7 @@ impl Network {
         rtt_us: u64,
     ) -> FeedbackUpdate {
         let previous = self.frame_observation();
+        let mut forward = Vec::new();
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self.history.resolve(report);
             // 对账已去重，只有画面原片带帧号。小帧也能暴露缺口，不能等到调速采纳。
@@ -87,10 +97,21 @@ impl Network {
                 window.reported(now, &packets);
             }
             self.estimator.on_report(now, &packets, rtt_us);
+            if let Some(last) = packets.last() {
+                let end = last.sent.seq;
+                if self.report_end.is_none_or(|old| follows(end, old)) {
+                    self.report_end = Some(end);
+                    let index = usize::try_from(end.wrapping_sub(report.base_seq)).ok();
+                    if index == report.arrivals.len().checked_sub(1) {
+                        forward = packets;
+                    }
+                }
+            }
             self.effects()
         });
         let current = self.frame_observation();
         FeedbackUpdate {
+            forward,
             effects,
             frame_bound_bps: self.estimator.take_frame_bound(),
             observation: current.filter(|s| Some(*s) != previous),

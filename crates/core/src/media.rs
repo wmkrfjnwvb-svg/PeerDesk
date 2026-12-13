@@ -309,7 +309,7 @@ struct Kept {
     /// 原包从节奏器实际发出的时间（`None`：还在排队）。还在排队的不重传：接收端只知道“没收到”，
     /// 不知道它还没发（窄带宽上一个大关键帧要分几秒发完）；刚发出的也不重传：它还在路上。
     /// 照 WebRTC `RtpPacketHistory`：还在等发送的包不响应重传请求，上次实际发出后一个往返之内也不响应。
-    sent: Vec<Option<Time>>,
+    sent: Vec<Option<repair::Original>>,
 }
 
 /// 发送端的计数。
@@ -333,6 +333,8 @@ pub struct SenderStats {
     pub nack_requests: u32,
     /// 重传请求里因为“刚发过（原包或重传）、可能还在路上”而没有再发的分片数。
     pub resend_skipped: u32,
+    /// 同帧真实缺口已获首次补发，本份到达报告还没覆盖而仅让出这一轮的原片。
+    pub resend_deferred: u32,
     /// 因为一轮重传额度用完而没有发的分片数。
     pub resend_capped: u32,
     /// 重传请求里这个分片（原包或上一份重传）还在节奏器里排队、所以没有再排一份的分片数。
@@ -804,7 +806,7 @@ impl MediaSender {
                     .find(|k| k.frame == frame)
                     .and_then(|k| k.sent.get_mut(usize::from(index)))
                 {
-                    *sent = Some(now);
+                    *sent = Some(repair::Original { at: now, seq });
                 }
             }
             (PacketKind::Media | PacketKind::Retransmit | PacketKind::Probe(_), _) => {}
@@ -1860,7 +1862,16 @@ impl MediaSender {
             let (f, e, n) = decode_feedback(buf)?;
             (f, e, n, None)
         };
-        let update = self.network.feedback(now, report.as_ref(), self.rtt_us);
+        let mut update = self.network.feedback(now, report.as_ref(), self.rtt_us);
+        // 整帧请求和非逐包路径沿用原来的扫描顺序，不推断缺口。
+        let coverage = if self.codec == Codec::H264
+            && !nacks.is_empty()
+            && nacks.iter().all(|&(_, i)| i != WHOLE_FRAME)
+        {
+            repair::Coverage::from_report(std::mem::take(&mut update.forward))
+        } else {
+            None
+        };
         self.apply_feedback(now, &feedback, ext, update);
         let requests = repair::Requests::split(&nacks, self.probe_ids, &self.recent);
         self.flight
@@ -1870,6 +1881,7 @@ impl MediaSender {
             self.rate_bps(),
             self.rtt_us,
             u64::from(feedback.queue_delay_us),
+            coverage,
         );
         let selected = round.select(
             &requests.missing,
