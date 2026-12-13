@@ -713,6 +713,10 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     /// 在 on_sent 之后通知；旧估计器不使用这份身份信息。
     fn on_frame_packet_count(&mut self, _frame: u32, _total: std::num::NonZeroU32) {}
 
+    /// 此原片来自软件 H.264。实验开关不向其他编码路径放宽或收紧结算。
+    #[cfg(feature = "h264-burst-endpoints")]
+    fn observe_software_frame(&mut self, _frame: u32) {}
+
     /// 一份到达报告（已对账）。
     fn on_report(&mut self, _now: Time, _packets: &[PacketResult], _rtt_us: u64) {}
 

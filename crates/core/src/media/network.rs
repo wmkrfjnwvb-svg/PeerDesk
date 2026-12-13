@@ -55,6 +55,11 @@ impl Network {
         }
     }
 
+    #[cfg(feature = "h264-burst-endpoints")]
+    pub fn observe_software_frame(&mut self, frame: u32) {
+        self.estimator.observe_software_frame(frame);
+    }
+
     pub fn tick(&mut self, now: Time) -> Effects {
         self.estimator.on_tick(now);
         self.effects()

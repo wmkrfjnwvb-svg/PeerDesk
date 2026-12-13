@@ -828,6 +828,13 @@ impl MediaSender {
             std::num::NonZeroU32::new(u32::try_from(count).ok()?)
         });
         self.network.sent(packet, total);
+        #[cfg(feature = "h264-burst-endpoints")]
+        if let Some(frame) = packet
+            .frame
+            .filter(|_| self.codec == Codec::H264 && !self.encode_hw)
+        {
+            self.network.observe_software_frame(frame);
+        }
     }
 
     /// 定时调用（约 25 ms）：网络控制器的定时任务（应用受限的预算、定期探测）。
@@ -2512,8 +2519,8 @@ mod tests {
     use crate::estimator::RateEstimator;
     use std::sync::{Arc, Mutex};
 
-    mod idle_restore;
     mod burst_endpoints;
+    mod idle_restore;
     mod stage_feedback;
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。

@@ -18,6 +18,9 @@
 //!
 //! 清晰度由编码器的 QP 上限保证，这里只回答“链路多宽、按多快发”；帧大了就晚一点到（少发几帧），不糊。
 
+#[cfg(feature = "h264-burst-endpoints")]
+mod endpoints;
+
 use std::collections::BTreeMap;
 
 use crate::adaptive::Profile;
@@ -91,6 +94,8 @@ const MEASURES_MAX: usize = 2_048;
 /// 一帧发出和到达的记录。
 #[derive(Debug, Clone, Copy, Default)]
 struct Span {
+    #[cfg(feature = "h264-burst-endpoints")]
+    edges: Option<endpoints::Edges>,
     /// 编码输出已定的原始数据分片总数；实际已发数仍由 sent 单独累计。
     known_total: Option<std::num::NonZeroU32>,
     sent: u32,
@@ -663,6 +668,13 @@ impl RateEstimator for FrameCc {
         }
     }
 
+    #[cfg(feature = "h264-burst-endpoints")]
+    fn observe_software_frame(&mut self, frame: u32) {
+        if let Some(span) = self.frames.get_mut(&frame) {
+            span.edges.get_or_insert_default();
+        }
+    }
+
     fn on_frame_packet_count(&mut self, frame: u32, total: std::num::NonZeroU32) {
         // 总数信息只能附在已实际发出过包的 span 上；不能预先创建在途/测量状态。
         if let Some(span) = self.frames.get_mut(&frame) {
@@ -687,6 +699,10 @@ impl RateEstimator for FrameCc {
                 continue;
             };
             // packets已经由SentHistory.resolve去重；未报告的新发送、空报告、loss均不新增服务。
+            #[cfg(feature = "h264-burst-endpoints")]
+            if let Some(edges) = &mut span.edges {
+                edges.add(p, span.arrived, span.last_recv);
+            }
             span.record(p.sent.send_time, p.recv_time, u64::from(p.sent.size));
             let service = p.recv_time.and_then(|_| span.closed_service(source, now));
             if let Some(service) = service {
@@ -722,7 +738,13 @@ impl RateEstimator for FrameCc {
             }
             let before = (self.capacity_bps, self.jitter_us);
             let result = self.classify(&span);
-            if let Ok(sample) = result {
+            #[cfg(feature = "h264-burst-endpoints")]
+            let accepted = result
+                .ok()
+                .filter(|sample| !self.conflicting_raise(frame, &span, *sample));
+            #[cfg(not(feature = "h264-burst-endpoints"))]
+            let accepted = result.ok();
+            if let Some(sample) = accepted {
                 self.on_sample(sample);
             }
             let outcome = Self::outcome_of(result, &span, false);
