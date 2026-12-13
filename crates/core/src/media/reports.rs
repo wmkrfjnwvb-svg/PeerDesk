@@ -113,3 +113,6 @@ mod tests {
         assert!(schedule.poll(&mut rx, Time(40_000)).report.is_none());
     }
 }
+
+#[cfg(test)]
+mod released;
