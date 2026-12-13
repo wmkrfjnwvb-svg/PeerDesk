@@ -188,3 +188,45 @@ fn first_receipt_must_buy_an_actual_improvement() {
     assert_eq!(log.matches("source=first_receipt").count(), 1);
     assert_eq!(result.bad, 0);
 }
+
+/// 编码期间已经切窗，第一张发布的图必须可独立解码且取自新窗口。持续滚动不能一直撤销。
+#[test]
+fn replace_unpublished_first_picture_without_starving_motion() {
+    use peerdesk_e2e::{quality::Event, Action, Phase};
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("bench/user-startup-2026-12-10/worlds/cd192d2ff9fc7564.world");
+    for action in [Action::Switching, Action::Scrolling] {
+        let mut scenario = World::load(&path).unwrap().scenario;
+        scenario.trace = true;
+        scenario.phases = vec![
+            Phase {
+                action: Action::Idle,
+                frames: 1,
+            },
+            Phase { action, frames: 89 },
+        ];
+        let result = peerdesk_e2e::run(&scenario).unwrap();
+        let mut shown = result
+            .quality
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Shown {
+                    frame_id,
+                    captured_source,
+                    captured_us,
+                    at_us,
+                    ..
+                } => Some((frame_id, captured_source, captured_us, at_us)),
+                _ => None,
+            });
+        let (first_id, source, captured, at) = shown.next().unwrap();
+        println!("{action:?} id={first_id} source={source} captured={captured} shown={at}");
+        assert_eq!(first_id, 1);
+        assert!(source > 1 && captured > 0);
+        if action == Action::Scrolling {
+            assert!(shown.any(|(_, s, c, _)| s > source && c > captured));
+        }
+        assert_eq!(result.bad, 0);
+    }
+}

@@ -298,6 +298,14 @@ impl Encoding {
     }
 }
 
+/// 第一张图发布前至多改用一次更新的采集。持续变化时也必须发布下一次编码。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstReplacement {
+    Watching,
+    Changed,
+    Done,
+}
+
 /// 一对端点的全部状态。字段和拆分之前的单个会话的局部变量一一对应。
 struct Pair<'a> {
     motion: Option<motion::Clock>,
@@ -340,6 +348,7 @@ struct Pair<'a> {
     first_picture: Option<u64>,
     first_shown_psnr: Option<f64>,
     first: bool,
+    replacement: FirstReplacement,
     pending: bool,
     overall_freezes: u32,
     states: StateShare,
@@ -528,6 +537,11 @@ impl<'a> Pair<'a> {
             first_picture: None,
             first_shown_psnr: None,
             first: true,
+            replacement: if s.codec == CodecKind::H264 {
+                FirstReplacement::Watching
+            } else {
+                FirstReplacement::Done
+            },
             // 画面变了但还没编（在途数据满了）。
             pending: false,
             overall_freezes: 0,
@@ -673,6 +687,10 @@ impl<'a> Pair<'a> {
         self.profile.stop(Part::Render, rendering);
         if let Some(trace) = &mut self.quality {
             trace.step(now, moved);
+        }
+        // 和 screen_changed 同一采集时钟，首图本身产生的初始请求不能算作新变化。
+        if moved && self.replacement == FirstReplacement::Watching && self.encoding.busy() {
+            self.replacement = FirstReplacement::Changed;
         }
         let changed = moved || std::mem::take(&mut self.first);
         if changed && self.waiting_since.is_none() {
@@ -880,7 +898,7 @@ impl<'a> Pair<'a> {
 
     /// 到模型完成时刻才登记关键帧、在途字节、ACK 计时和下一次静止探测。
     fn release_encoded(&mut self) -> Result<bool, Error> {
-        let Some(pending) = self.encoding.take_ready(self.now) else {
+        let Some(mut pending) = self.encoding.take_ready(self.now) else {
             return Ok(false);
         };
         // 使用任务预定服务时间，不计入晚唤醒额外造成的调度延迟。
@@ -888,6 +906,24 @@ impl<'a> Pair<'a> {
         let service_us = pending.ready.since(pending.job.started);
         self.tx
             .set_encode_time(pending.timing.busy_us(service_us), pending.timing.hardware);
+        // 已花掉的编码时间照计。尚未发布，没有可撤回的网络帧或等待确认的片。
+        if self.replacement != FirstReplacement::Done && pending.encoded.is_some() {
+            if self.replacement == FirstReplacement::Changed {
+                if let (Encoding::Delayed { encoder, .. }, Some(frame)) =
+                    (&mut self.encoding, pending.encoded.take())
+                {
+                    // 编码器中的本地参考从未交付，下一次必须生成可独立解码的 IDR。
+                    encoder.on_lost(pending.job.frame_id);
+                    pending.refine = false;
+                    if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut())
+                    {
+                        log.debug
+                            .superseded(self.now, &pending.job, frame.payload.len());
+                    }
+                }
+            }
+            self.replacement = FirstReplacement::Done;
+        }
         let before = self.tx.stats();
         if let (Some(path), Some(encoded)) = (&mut self.frame_path, &pending.encoded) {
             path.encoded(

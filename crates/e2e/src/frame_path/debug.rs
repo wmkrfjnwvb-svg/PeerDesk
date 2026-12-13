@@ -49,6 +49,24 @@ impl Receive {
 }
 
 impl DebugLog {
+    pub(crate) fn superseded(
+        &mut self,
+        at: Time,
+        job: &peerdesk_core::media::FrameJob,
+        bytes: usize,
+    ) {
+        self.0.push(Event {
+            at,
+            kind: "superseded",
+            seq: None,
+            frame: Some(job.frame_id),
+            detail: format!(
+                "started_us={} discarded_bytes={bytes}",
+                job.started.micros()
+            ),
+        });
+    }
+
     pub(crate) fn publish(&mut self, at: Time, frame: u32, tx: &MediaSender, packets: &[Outgoing]) {
         let original = packets
             .iter()
