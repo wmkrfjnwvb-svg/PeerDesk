@@ -42,10 +42,32 @@ pub struct Window {
 pub(crate) struct Drain {
     pub start: Time,
     pub receive_us: u64,
+    low: Option<Stamp>,
+}
+
+impl Drain {
+    pub(crate) fn compressed(start: Time) -> Self {
+        Self {
+            start,
+            receive_us: 0,
+            low: None,
+        }
+    }
+
+    /// 各窗内间距相同，也可能在两窗之间已经重新积压。
+    pub(crate) fn sustained(self, originals: &Window, start: Time, span_us: u64) -> bool {
+        let Some(low) = self.low else { return true };
+        let Some((_, worst)) = originals.steady_tail(start, span_us) else {
+            return false;
+        };
+        low.before(worst)
+            && worst.received.since(low.received)
+                <= worst.sent.since(low.sent).saturating_add(MIN_SPAN_US)
+    }
 }
 
 /// 只比较两端各自的时间差。接收时钟的起点可以和发送端完全不同。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Stamp {
     sent: Time,
     received: Time,
@@ -138,6 +160,7 @@ impl Window {
                 return Some(Drain {
                     start: sent,
                     receive_us,
+                    low: None,
                 });
             }
             expected = seq.checked_sub(1)?;
@@ -188,6 +211,7 @@ impl Window {
                 return Some(Drain {
                     start: sent,
                     receive_us: 0,
+                    low: Some(worst),
                 });
             }
         }

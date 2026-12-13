@@ -88,9 +88,11 @@ impl Constraint {
         let pending = self.confirm.take();
         let start = complete_start?;
         let shrink = sample.send_us.saturating_sub(sample.receive_us);
-        if let Some(drain) =
-            pending.filter(|p| shrink <= MIN_SPAN_US && now <= p.start.plus(START_PROBE_MAX_US))
-        {
+        if let Some(drain) = pending.filter(|p| {
+            shrink <= MIN_SPAN_US
+                && now <= p.start.plus(START_PROBE_MAX_US)
+                && p.sustained(originals, start, START_PROBE_SPAN_US)
+        }) {
             // 只给持续交付超过一窗的部分计时。额外试发时长不超过已消退的排队增长。
             // 试发至多为原速两倍，故额外字节至多复用原速在这段增长期内能发出的量。
             let recovered = drain
@@ -101,13 +103,7 @@ impl Constraint {
         }
         // 现窗的压缩只能请求复查。它可能混有接收合批，没有跨窗持续交付的证据。
         if shrink > self.growth_us.saturating_add(MIN_SPAN_US) {
-            self.arm(
-                now,
-                Drain {
-                    start,
-                    receive_us: 0,
-                },
-            );
+            self.arm(now, Drain::compressed(start));
         } else if let Some(proof) = self.proof(now, start, originals) {
             self.arm(now, proof);
         } else {
@@ -568,6 +564,30 @@ mod tests {
             f.observe(Time(now + 260_000), &next);
             assert_eq!(f.pace, if allow { limited * 2 } else { limited });
         }
+    }
+
+    #[test]
+    fn a_later_transit_step_cancels_review_even_when_confirmation_spacing_is_normal() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+        let limited = f.pace;
+        f.observe(Time(600_000), &paced_window(310_000, 10_000, 5));
+        let mut burst = paced_window(360_000, 0, 10);
+        burst[3].recv_time = Some(Time(560_250));
+        f.observe(Time(640_000), &burst);
+        let shifted = |start, seq, delta| {
+            let mut packets = paced_window(start, 10_000, seq);
+            for p in &mut packets {
+                p.recv_time = p.recv_time.map(|t| Time(t.micros() - delta));
+            }
+            packets
+        };
+        let check = f.observe(Time(900_000), &shifted(650_000, 15, 40_000));
+        assert!(check.confirming);
+        // 两窗内的收发间距都一样，第二窗的所有片却比前一窗慢了 12 ms。
+        let result = f.observe(Time(1_160_000), &shifted(910_000, 20, 28_000));
+        assert_eq!(result.pace_bps, limited);
+        assert!(result.grant_bytes.is_none());
     }
 
     #[test]
