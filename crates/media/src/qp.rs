@@ -402,6 +402,32 @@ impl QpControl {
         step
     }
 
+    // 受限连续变化只从原有候选向细处试算。上一帧的实际字节数估运动，
+    // 同时扣除本帧未动区域要重编的残差；不能把同一笔预算花两次。
+    fn fit_bounded_change(
+        &self,
+        mut q: u8,
+        limit: u64,
+        pixels: u64,
+        still: Option<&Statics>,
+    ) -> u8 {
+        let (Some((bytes, previous, Kind::Change)), Some(still)) = (self.last, still) else {
+            return q;
+        };
+        if !self.bounded_input || self.stopped || q >= previous || still.total == 0 {
+            return q;
+        }
+        while q > KEY_MIN_QP {
+            let motion = rescale(bytes, previous, q - 1);
+            let detail = still.more(q - 1, |x| self.key_bytes(pixels, x));
+            if motion.saturating_add(detail) > limit {
+                break;
+            }
+            q -= 1;
+        }
+        q
+    }
+
     /// 这一帧用的 QP。`target` 是这一帧的目标字节数；`key_allowed` 是大帧最多多大（大帧规则的时限
     /// 按目标码率换算的字节数）；`pixels` 是画面像素数；`changed_permille` 是画面变了多少（千分比，不知道为
     /// `None`）；`changed` 是这一帧变了的抽样点（和 [`Coded::Changed`] 同一套点，`None` 表示没有变的点或者不知道）。
@@ -430,7 +456,7 @@ impl QpControl {
     ) -> Choice {
         let target = target.max(1);
         let statics = self.map.statics(changed);
-        let source;
+        let mut source;
         let mut step = None;
         let candidate = match kind {
             Kind::Key => {
@@ -507,7 +533,12 @@ impl QpControl {
                 // 一级，1 Mbps 上一个字 15–30 KB（预算 3–10 KB），冻结（微软轨迹 1ed9306e2831ab8d，2026-12-04）
                 let floor = self.refine_floor(now, target, pixels, None, statics.as_ref());
                 step = Some(floor);
-                q
+                let fitted =
+                    self.fit_bounded_change(q, target.min(key_allowed), pixels, statics.as_ref());
+                if fitted < q {
+                    source = "motion_and_detail";
+                }
+                fitted
             }
             Kind::Refine => {
                 source = "refine";

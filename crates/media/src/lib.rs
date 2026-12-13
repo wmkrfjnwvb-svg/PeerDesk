@@ -2053,6 +2053,7 @@ impl H264Encoder {
         self.qp.set_refine_step(self.refine_step());
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
+        self.qp.bounded_input = self.burst_limit.is_some();
         let choice = match self.coarse_qp.take() {
             Some(q) => qp::Choice {
                 source: "override",
