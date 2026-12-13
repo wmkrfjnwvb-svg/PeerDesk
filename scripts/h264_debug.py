@@ -154,7 +154,8 @@ def trace(root, frame):
             events.append(Event(at, "TX", "context", frame, "",
                                 fields(row, "decision pending_change encoder_request loss_notice "
                                        "view_change restore_native encoding due pacer_busy key_pending "
-                                       "recent_bytes rate_window_bytes frame_floor_bytes queued_bytes")))
+                                       "recent_bytes rate_window_bytes frame_floor_bytes queued_bytes "
+                                       "input_slot_busy awaiting_input_receipt")))
     events.extend(debug(root, frame, events))
     # 同帧编码成功才能分片发布，再进入出队。只排列这个确定的依赖，
     # 不从相同微秒的跨端时间猜测其他先后关系。

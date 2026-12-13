@@ -34,6 +34,14 @@ class FrameDebug(unittest.TestCase):
                                str(self.root), "--frame", str(frame), *args],
                               capture_output=True, text=True, check=False)
 
+    def test_distinguishes_receipt_wait_from_pacer_and_initial_slot(self):
+        self.put("opportunities", "at_us,decision,pending_change,key_pending,queued_bytes,"
+                 "input_slot_busy,awaiting_input_receipt\n"
+                 "16,in_flight,true,false,0,false,true\n")
+        result = self.debug()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("input_slot_busy=false awaiting_input_receipt=true", result.stdout)
+
     def test_report_is_visible_to_the_sender_only_when_processed(self):
         result = self.debug()
         self.assertEqual(result.returncode, 0, result.stderr)
