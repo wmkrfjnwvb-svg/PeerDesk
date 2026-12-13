@@ -46,6 +46,10 @@ impl Source {
 }
 
 impl Hint {
+    pub(crate) const fn same_as_previous(self) -> bool {
+        self.span > 0
+    }
+
     /// 双方均显式开启时复用 H.264 帧头的格式与帧型两字节，保留原尺寸和码流。
     /// 1sssssss 0qqqqqqk，s 为可回溯帧数，q 为软件 QP，k 为关键帧位。
     pub(crate) fn pack(self, frame: &mut [u8]) {

@@ -299,10 +299,19 @@ pub enum StageDisposition {
     Rejected,
 }
 
+/// 只对最后一次发布的同源恢复帧开放一次。通知来自采集端，不能用新的补清晰任务替代。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FollowingCapture {
+    WaitForAck,
+    IdleRepair,
+    NewInput,
+}
+
 /// 留着重传的一帧数据分片。
 #[derive(Debug, Clone)]
 struct Kept {
     frame: u32,
+    following: FollowingCapture,
     /// 首次交给节奏器的时刻。重传请求会刷新判丢计时，但不能改变完整交付耗时。
     published: Time,
     /// 编码帧本身的长度，不含分片头、纠错和重传。
@@ -1177,7 +1186,17 @@ impl MediaSender {
         let recent_us = self.rtt_us.saturating_add(IN_FLIGHT_RECENT_US);
         let recent = self.flight.recent_bytes(now, recent_us);
         // 最近的关键帧还没确认：之后的帧都依赖它，发了也解不了，先等它送到。
-        recent > by_rate.max(floor) || self.key_pending()
+        recent > by_rate.max(floor) || (self.key_pending() && !self.can_follow_repair())
+    }
+
+    // 只缩短排在同源修复之后的第一次输入等待。仍受原在途字节、节奏器和帧率限制，
+    // 不改变 key_pending、参考帧、重传与过期判定。新帧一发布就关闭这个机会。
+    fn can_follow_repair(&self) -> bool {
+        self.recent.back().is_some_and(|k| {
+            k.frame == self.last_key
+                && k.following == FollowingCapture::NewInput
+                && k.sent.iter().all(Option::is_some)
+        })
     }
 
     /// 这一帧现在能不能编：`wanted` 是有东西要编（画面变了，或 [`Self::wants_frame`]），`pacer_busy` 是节奏器里
@@ -1239,6 +1258,11 @@ impl MediaSender {
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
         self.scale.on_change(now);
+        if let Some(latest) = self.recent.back_mut() {
+            if latest.following == FollowingCapture::IdleRepair {
+                latest.following = FollowingCapture::NewInput;
+            }
+        }
     }
 
     /// 原始画面尺寸为 `native` 时现在该按多大编码（采集端能在显卡上缩放时按它采，见 [`crate::scale::encode_size`]）。
@@ -1665,8 +1689,15 @@ impl MediaSender {
                 }
             })
             .collect();
+        let idle_repair =
+            encoded.key && !job.lost.is_empty() && hint.is_some_and(Hint::same_as_previous);
         self.recent.push_back(Kept {
             frame: frame_id,
+            following: if idle_repair {
+                FollowingCapture::IdleRepair
+            } else {
+                FollowingCapture::WaitForAck
+            },
             published: now,
             bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
@@ -4692,6 +4723,45 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
+    }
+
+    #[test]
+    fn one_new_capture_can_follow_an_unacked_idle_repair_after_the_last_packet() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        let mut encoder = FakeEncoder::default();
+        let mut source = crate::temporal::Source::default();
+        let pixels = Arc::new(Screen::new(16, 16, 1));
+        let mut send = |tx: &mut MediaSender, now: Time, changed: bool| {
+            let job = tx.start_frame(now, 180_000);
+            let (mut encoded, refine) =
+                encode_job(&mut encoder, &job, &Frame::Rgb(pixels.clone()), changed).unwrap();
+            encoded.as_mut().unwrap().qp = Some(30);
+            let hint = source.for_frame(job.frame_id, &pixels, encoded.as_ref());
+            tx.finish_with_hint(now, &job, encoded, refine, hint)
+                .unwrap()
+        };
+        let first = send(&mut tx, Time::ZERO, true);
+        for packet in &first {
+            tx.on_packet_sent(Time(1), 1, packet);
+        }
+        tx.screen_changed(Time(80_000));
+        assert!(!tx.frame_gate(Time(90_000), true, false), "首图不投机");
+        // 真实判丢导致的同源 IDR。未发完、无变化或有积压时都不得抢先。
+        tx.expire_unacked(Time(5_000_000));
+        let repair = send(&mut tx, Time(5_000_000), false);
+        assert_eq!(tx.stats().keyframes, 2);
+        assert!(!tx.frame_gate(Time(5_100_000), true, false));
+        tx.screen_changed(Time(5_110_000));
+        assert!(!tx.frame_gate(Time(5_110_000), true, false));
+        for packet in &repair {
+            tx.on_packet_sent(Time(5_120_000), 2, packet);
+        }
+        assert!(!tx.frame_gate(Time(5_150_000), true, true));
+        assert!(tx.frame_gate(Time(5_150_000), true, false));
+        assert!(tx.key_pending(), "允许开编不能伪造确认");
+        send(&mut tx, Time(5_150_000), true);
+        tx.screen_changed(Time(5_250_000));
+        assert!(!tx.frame_gate(Time(5_250_000), true, false), "最多一帧");
     }
 
     /// 关键帧发出后一直没有反馈（丢了一片，接收端发现不了）：会话循环判它丢失，
