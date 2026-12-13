@@ -67,3 +67,65 @@ eprintln!("{} {}", now.since(acc.start), p);
 |360|331.84|16.06|33.58|28.08|
 
 这 25 场未记录冻结。240 fps 档在五种容量下均落在 10.96–11.02 Mbps，呈现相同的码率低谷。需区分动作采样、帧大小、帧调度与码控的影响。另 10 场使用两条微软轨迹。`ms24-01214` 在 30 和 360 fps 下分别显示 28.75、333.09 fps，画质从 37.26 降到 24.07 dB。`ms24-00098` 五档显示 17.75–27.25 fps，共出现 6 次冻结。
+
+## 七组外部观测
+
+[9 张表](../../../../traces/measurements/README.md)的 SHA-256 全部通过。按各表的分组键共读入 649 组、603,852 条记录。每个测量组的一个或多个字段生成 654 个合成压力测试，去掉世界名称后有 645 种不同的输入。另做 8 个时序对照。**这些结果描述指定压力模型下的软件行为**。未直接测量卫星或蜂窝链路上的 PeerDesk，不能据此估算真实用户成功率。580 个压力测试来自同一数据源。各组分别报告。
+
+|校准来源|场数|首次 36 dB 中位数 ms|首次 36 dB 最慢 ms|1 秒内达 36 dB|3 秒内达 36 dB|
+|---|---:|---:|---:|---:|---:|
+|TARGET-X 专网吞吐|20|568.2|568.3|20|20|
+|6GSMART-EZ 吞吐|580|568.4|616.3|580|580|
+|罗马移动 RTT|20|643.1|721.2|20|20|
+|雅典 RTT|2|567.4|571.6|2|2|
+|雅典吞吐|4|787.3|1,913.1|3|4|
+|维多利亚下行吞吐|12|921.0|3,221.5|7|10|
+|维多利亚 RTT|12|683.3|894.1|12|12|
+|德州时延和吞吐|3|683.8|684.3|3|3|
+|布里斯班 RTT|1|687.7|687.7|1|1|
+
+全部使用静止 1440×900、30 fps、10 秒、编码耗时模型中位数 7 ms，不额外注入丢包。654 场首图均为 16.30 dB。首图后 500 ms 内达 36 dB 为 0 场，从开始计时 1 秒内达到的有 648 场，3 秒内有 652 场，10 秒内有 654 场。维多利亚下行 `q-0631` 和 `q-0632` 首次达到 36 dB 分别为 3,221.495 和 3,121.968 ms。按 38 dB 复核，3 秒内有 651 场，`q-0638` 到结束仍未达到，末帧 37.53 dB。
+
+### 已复现的画质回落
+
+[世界 8db36a7beb3656ac](8db36a7beb3656ac.world) · [50 帧记录](q0635-frames.csv) · `q-0635`。静止桌面在 789.124 ms 首次达到 36 dB，1,022.067 ms 达到 38 dB，1,475.051 ms 为 38.92 dB。下一次新图在 1,952.942 ms 跌至 18.34 dB，直到 2,673.507 ms 才再次达到 36 dB，持续 720.565 ms。最终画质 43.54 dB，解码错误和冻结均为零。首次达标和末帧两项都遗漏了这次回落。
+
+该合成曲线在 750 ms 降到 2.008 Mbps，1,750 ms 回到 10.761 Mbps，2,500 ms 回到 25 Mbps。三次记录的时间和画质逐帧相同，标准程序的汇总字段逐字节一致。时序相关性不能判定根因。后续可追踪回落前后发送分辨率、量化参数、帧依赖和显示顺序。
+
+```sh
+src=crates/e2e/bench/mmsys-startup/observations/replay-4fc78650
+target/release/examples/desktop_metrics "$src/8db36a7beb3656ac.world"
+```
+
+### 输入如何构造
+
+- 分布场景以每组每个字段的正数为样本。保留总行数、缺失数、零值数。没有把测速为零直接当作断网，也没有把丢包计数、缺测、序号间隙或小区变化转成丢包概率。各轴单独测试，不假定上下行或探测和测速工具同步。
+- 在第 0、250、750、1,750、2,500、4,000、6,000 ms 依次施加同组 P50、P10、P1、P10、P50、P90、P50 吞吐相对 P50 的倍数。TARGET-X 和 6GSMART-EZ 的合成标称带宽为 300 Mbps，其余 25 Mbps，固定基础 RTT 50 ms。原始吞吐受测速方法和应用供给影响，仅采用其相对变化形态。
+- 时延轴单独设为 25 Mbps，用 P50、P90、P99、P90、P50、P10、P50 作为基础 RTT，双向对半分配。时延和吞吐的分位顺序及持续时间是人为设定的压力条件。P50 用中位数，其他取排序后第 ceil(p×n) 项。原始一小时、天级记录没有压缩成真实的 10 秒时间线。
+- [8 场时序对照](pilot.csv)另用 TARGET-X 的 iperf3_downlink1、6GSMART-EZ 的 927c8d51 组 flow 42、维多利亚 00:40 组的首 10 个名义秒，分别按 100 ms、1 s、100 ms 推进。用片段中位数归一化，乘以 300、300、25 Mbps。对照 50 ms RTT 与 7 ms 编码，以及 180 ms RTT 与 150 ms 编码。Wi-Fi 另换两个交叉组合。Wi-Fi 依次得到 569.514 ms 和 2,330.716 ms。仅将 RTT 提至 180 ms 时为 1,101.514 ms，仅将编码耗时中位数提至 150 ms 时为 2,035.110 ms。这些对照只适用于该输入。
+- 上述场景与微软启动组都使用对称链路、种子 1、额外每方向 0–3 ms 抖动、200 ms 队列，发送端从 1 Mbps 起步，上限 30 Mbps。
+
+### 复验外部输入
+
+[653 行结果和参数](external.csv)及 [8 个对照](pilot.csv)的原始世界文本一起保存在 [661 个回放输入](external-worlds.csv.gz)。列中包含 `world_hash`、世界文本的 SHA-256 和多行原文。布里斯班的[输入](by-sa/b464639f2003a6ee.world)、[结果](by-sa/external.csv)和[许可](by-sa/NOTICE.md)单独归档。每场均可用标准 `desktop_metrics` 测量。按下面命令从仓库根目录恢复到新路径。
+
+```sh
+python3 -I - "$src" target/check-external <<'PY'
+import csv, gzip, hashlib, re, sys
+from pathlib import Path
+src, out = map(Path, sys.argv[1:])
+out.mkdir(parents=True, exist_ok=False)
+with gzip.open(src / 'external-worlds.csv.gz', 'rt', newline='') as data:
+    for row in csv.DictReader(data):
+        key = row['world_hash']
+        assert re.fullmatch('[0-9a-f]{16}', key)
+        payload = row['world'].encode('ascii')
+        assert hashlib.sha256(payload).hexdigest() == row['sha256']
+        with (out / (key + '.world')).open('xb') as dest:
+            dest.write(payload)
+assert len(list(out.glob('*.world'))) == 661
+PY
+target/release/examples/desktop_metrics target/check-external/*.world "$src"/by-sa/*.world > target/external.csv
+```
+
+外部测量的原作者、出处、许可和处理方法见[数据字典及署名](../../../../traces/measurements/README.md#署名与许可)。本次提取分位数、归一化、构造合成输入并附上回放结果。除单独列明的布里斯班数据，外部数据摘录及其改编按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用，原作者未对产品背书。
