@@ -16,6 +16,8 @@ use input::FollowingCapture;
 mod network;
 mod overlap;
 mod protection;
+#[cfg(feature = "h264-restored-capacity")]
+mod recovery;
 pub mod repair;
 pub mod reports;
 pub use flight::Pending;
