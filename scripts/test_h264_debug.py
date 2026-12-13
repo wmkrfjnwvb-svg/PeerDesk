@@ -63,6 +63,24 @@ class FrameDebug(unittest.TestCase):
         self.assertNotIn(" us shown", other.stdout)
         self.assertNotIn(" us confirmed", other.stdout)
 
+    def test_enrich_only_matching_directions_and_frames(self):
+        self.put("debug", "at_us,event,seq,frame_id,detail\n"
+                 "2,publish,NA,7,original=1 parity=0 loss_permille=200\n"
+                 "5,receive,2,NA,held=1\n"
+                 "6,feedback,0,NA,early=1 capped=0\n"
+                 "7,receive,1,NA,recovered=1\n"
+                 "8,display,NA,7,trigger_frame=6\n"
+                 "15,publish,NA,8,original=15 parity=7\n"
+                 "18,feedback,2,NA,unsent=1\n")
+        result = self.debug()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("parity=0 loss_permille=200", result.stdout)
+        self.assertIn("early=1 capped=0", result.stdout)
+        self.assertIn("recovered=1", result.stdout)
+        self.assertNotIn("parity=7", result.stdout)
+        self.assertNotIn("held=1", result.stdout)
+        self.assertNotIn("unsent=1", result.stdout)
+
     def test_rejects_inconsistent_traces(self):
         self.assertNotEqual(self.debug(frame=999).returncode, 0)
         self.put("arrivals", "seq,arrived_us\n1,1\n")
