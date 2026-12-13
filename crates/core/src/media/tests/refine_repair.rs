@@ -67,6 +67,7 @@ fn ack() -> Feedback {
     }
 }
 
+#[cfg(feature = "h264-refine-repair")]
 fn request(tx: &mut MediaSender, elapsed: u64, progress: u16, missing: &[u16]) -> usize {
     let mut nacks = vec![(2, PROGRESS | progress)];
     nacks.extend(missing.iter().map(|i| (2, *i)));
@@ -76,6 +77,7 @@ fn request(tx: &mut MediaSender, elapsed: u64, progress: u16, missing: &[u16]) -
         .len()
 }
 
+#[cfg(feature = "h264-refine-repair")]
 #[test]
 fn moving_prefix_spares_the_last_step_but_stalling_restores_repair() {
     let mut tx = published(true, 240_000);
@@ -86,6 +88,7 @@ fn moving_prefix_spares_the_last_step_but_stalling_restores_repair() {
     assert!(request(&mut tx, 140_000, 2, &[2, 3]) > 0);
 }
 
+#[cfg(feature = "h264-refine-repair")]
 #[test]
 fn normal_repair_survives_a_hole_truncated_list_deadline_and_input() {
     for (progress, missing) in [(2, &[1, 3][..]), (1, &[1, 2][..]), (1, &[WHOLE_FRAME][..])] {
@@ -98,9 +101,81 @@ fn normal_repair_survives_a_hole_truncated_list_deadline_and_input() {
     assert!(request(&mut tx, 100_000, 1, &[1, 2, 3]) > 0);
 }
 
+#[cfg(feature = "h264-refine-repair")]
 #[test]
 fn room_for_one_retry_can_only_be_spent_once_across_feedback() {
     let mut tx = published(true, 300_000);
     assert_eq!(request(&mut tx, 100_000, 1, &[1, 2, 3]), 1);
     assert_eq!(request(&mut tx, 120_000, 2, &[2, 3]), 0);
+}
+
+#[cfg(feature = "h264-refine-cadence")]
+fn settled(same: bool) -> MediaSender {
+    let mut tx = published(same, 240_000);
+    tx.observe(
+        Time(700_000),
+        &Feedback {
+            floor: 2,
+            delivered: 3,
+            ..Feedback::default()
+        },
+        Extension::default(),
+    );
+    assert!(!tx.flight.contains(2));
+    tx
+}
+
+#[cfg(feature = "h264-refine-cadence")]
+#[test]
+fn early_ack_cannot_refund_the_next_idle_step_but_never_blocks_input() {
+    let more = Demand {
+        encoder: true,
+        ..Demand::default()
+    };
+    let mut tx = settled(true);
+    let t = Time(766_665);
+    for demand in [
+        Demand {
+            changed: true,
+            ..more
+        },
+        Demand {
+            loss_notice: true,
+            ..more
+        },
+        Demand {
+            refresh: Refresh {
+                view: true,
+                restore: false,
+            },
+            ..more
+        },
+        Demand {
+            refresh: Refresh {
+                restore: true,
+                view: false,
+            },
+            ..more
+        },
+    ] {
+        assert_eq!(
+            tx.request_demand(t, demand, false, false).decision(),
+            Decision::Start
+        );
+    }
+    assert_eq!(
+        settled(false)
+            .request_demand(t, more, false, false)
+            .decision(),
+        Decision::Start
+    );
+    assert_ne!(
+        tx.request_demand(t, more, false, false).decision(),
+        Decision::Start
+    );
+    assert_eq!(
+        tx.request_demand(Time(800_000), more, false, false)
+            .decision(),
+        Decision::Start
+    );
 }

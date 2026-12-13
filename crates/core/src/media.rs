@@ -1306,6 +1306,18 @@ impl MediaSender {
         self.admission(now).blocked()
     }
 
+    /// 保留输入、补清晰、修复和尺寸的需求身份，供开编前分别判断。
+    #[must_use]
+    pub fn request_demand(
+        &mut self,
+        now: Time,
+        demand: Demand,
+        encoding: bool,
+        pacer_busy: bool,
+    ) -> Opportunity {
+        self.request_frame(now, demand.wanted(), encoding, pacer_busy)
+    }
+
     /// 实际开编入口。返回同一拍的决策与独立的受限条件，避免跟踪端重问一次。
     /// 编码器忙时不推进发送端时钟，也不改变应用受限统计。
     #[must_use]
@@ -2788,7 +2800,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod idle_restore;
-    #[cfg(feature = "h264-refine-repair")]
+    #[cfg(any(feature = "h264-refine-repair", feature = "h264-refine-cadence"))]
     mod refine_repair;
     mod scale_evidence;
     mod scale_supply;
