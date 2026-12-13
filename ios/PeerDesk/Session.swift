@@ -77,7 +77,7 @@ final class Session: ObservableObject {
         notice = ""
         route = ""
         name = RecentDevice(form: form, name: nil, os: nil).formattedCode
-        metrics = String(localized: "Connecting…")
+        metrics = ""
         video = output
         let poller = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
@@ -114,14 +114,14 @@ final class Session: ObservableObject {
                 case "Relay": route = String(localized: "Relay")
                 default: route = "PeerDesk"
                 }
-                metrics = String(localized: "Verifying access…")
+                metrics = ""
                 notice = ""
             case .peer(let name, let os):
                 authenticated(name: name, os: os)
             case .quality(let rtt, let fps):
                 if connected { metrics = "\(route)  ·  \(rtt) ms  ·  \(fps) fps" }
-            case .reconnecting(let attempt):
-                metrics = String(localized: "Reconnecting…") + " \(attempt)"
+            case .reconnecting:
+                metrics = ""
             case .notice(let text):
                 notice = text
             case .ended(let ok, let text):
