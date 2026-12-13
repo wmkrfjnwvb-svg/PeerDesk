@@ -105,6 +105,23 @@ pub(super) struct Pull {
     pub reply: std::sync::mpsc::SyncSender<Files>,
 }
 
+#[cfg(test)]
+impl Pull {
+    pub(super) fn for_test(id: u32, expired: bool) -> (Self, std::sync::mpsc::Receiver<Files>) {
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        let activity = Arc::new(Activity::new(Instant::now()));
+        activity.expired.store(expired, Ordering::Relaxed);
+        (
+            Self {
+                id,
+                activity,
+                reply,
+            },
+            answer,
+        )
+    }
+}
+
 /// 交给本机系统的虚拟文件。注册格式和查询条目数量都不读源文件。
 #[derive(Debug, Clone)]
 pub struct FileOffer {

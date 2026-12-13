@@ -1101,6 +1101,7 @@ mod tests {
             frame: Some(3),
         };
         e.on_sent(Time(1), &sent);
+        e.on_frame_packet_count(3, std::num::NonZeroU32::MIN);
         e.on_report(
             Time(2),
             &[PacketResult {
@@ -1112,6 +1113,10 @@ mod tests {
         assert_eq!(e.rate_bps(), 1_000_000);
         assert_eq!(e.profile().name, Profile::STABLE.name);
         assert!(e.take_measures().is_empty());
+        // 一个媒体包被确认，不能让没有帧级测量能力的估计器凭空产生可用样本。
+        assert!(e.frame_rate_sample().is_none());
+        assert!(e.last_limited_frame().is_none());
+        assert!(e.closed_service(Time(3), 10_000).is_none());
     }
 
     /// 每个原因、状态、结论都有互不相同的非空说明，下标和 `ALL` 的顺序一致。

@@ -87,4 +87,25 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert!(requested_files(&[]).is_none());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn skipped_nested_links_reject_the_batch_even_if_other_files_are_valid() {
+        let root = std::env::temp_dir().join(format!("pd-clip-nested-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let item = root.join("item");
+        let alias = root.join("alias");
+        std::fs::write(&item, b"ok").unwrap();
+        std::os::unix::fs::symlink("item", &alias).unwrap();
+        assert!(requested_files(std::slice::from_ref(&root)).is_none());
+        assert!(read_exact_file(&alias, 2).is_none());
+        assert!(read_exact_file(&root, 0).is_none());
+        std::fs::remove_file(&alias).unwrap();
+        assert!(matches!(
+            requested_files(std::slice::from_ref(&root)),
+            Some(Copied::Clip(_))
+        ));
+        std::fs::remove_file(item).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 }
