@@ -573,6 +573,47 @@ mod tests {
 
     const P720: u64 = 1280 * 720;
 
+    #[cfg(feature = "h264-motion-cost")]
+    #[test]
+    fn step_overrun_is_local_to_changes_since_the_latest_whole_picture() {
+        let mut direct = QpControl::new(MAX_QP);
+        direct.set_refine_step(Some(200_000));
+        let key = direct.key_bytes(P720, 45);
+        direct.on_frame(Kind::Key, key, 45, P720, Coded::Whole(&[1; 16]));
+        let mut moved = direct.clone();
+        moved.on_frame(
+            Kind::Change,
+            300,
+            45,
+            P720,
+            Coded::Changed(&[true; 16], &[1; 16]),
+        );
+        let mut reset = moved.clone();
+        reset.on_frame(Kind::Key, key, 45, P720, Coded::Whole(&[1; 16]));
+        let target = direct.key_bytes(P720, 39) - direct.key_bytes(P720, 43);
+        let raw = direct.key_bytes(P720, 43) - direct.key_bytes(P720, 45);
+        let quote = |c: &QpControl| c.next(Kind::Refine, target, target * 10, P720, None, None);
+        let mut aligned = moved.clone();
+        aligned.on_frame(Kind::Refine, raw, 43, P720, Coded::Unchanged);
+        for c in [&mut direct, &mut moved, &mut reset] {
+            c.on_frame(Kind::Refine, raw * 3, 43, P720, Coded::Unchanged);
+        }
+        assert_eq!(quote(&direct), 39);
+        assert_eq!(quote(&aligned), 39);
+        assert_eq!(quote(&reset), 39);
+        assert!(quote(&moved) > quote(&direct));
+        for c in [&mut direct, &mut moved] {
+            c.on_frame(
+                Kind::Change,
+                300,
+                42,
+                P720,
+                Coded::Changed(&[true; 16], &[1; 16]),
+            );
+        }
+        assert_eq!(quote(&moved), quote(&direct));
+    }
+
     #[test]
     fn keyframes_fit_the_time_limit() {
         let c = QpControl::new(MAX_QP);
