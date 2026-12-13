@@ -1044,14 +1044,20 @@ impl<'a> Pair<'a> {
             let again =
                 if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
                     let before = frame_path::debug::Control::read(&self.tx);
-                    let packets = self
-                        .tx
-                        .on_feedback_with_repairs(now, body, |decision| {
-                            trace.debug.retry(now, header.seq, decision);
-                        })
-                        .unwrap_or_default();
+                    let response = self.tx.on_feedback_with_repairs(now, body, |decision| {
+                        trace.debug.retry(now, header.seq, decision);
+                    });
+                    // 拒绝的报文没有新测量值，不能重复记录上次有效样本。
+                    let sample = response
+                        .as_ref()
+                        .ok()
+                        .and_then(|_| self.tx.last_observation())
+                        .map(|o| o.feedback);
+                    let packets = response.unwrap_or_default();
                     trace.receipts.processed(now, header.seq, oldest, &packets);
-                    trace.debug.feedback(now, header.seq, before, &self.tx);
+                    trace
+                        .debug
+                        .feedback(now, header.seq, before, &self.tx, sample);
                     packets
                 } else {
                     self.tx.on_feedback_datagram(now, body).unwrap_or_default()
