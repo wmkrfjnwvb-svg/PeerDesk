@@ -42,7 +42,7 @@ const CAPPED_MAX_UP: i32 = 3;
 /// 切换、刷新不能先糊”。11-30 日志（Mac 2880×1800）里看着清楚的帧 QP 25–29，出方块的 39–42；Chrome 桌面的上限是 35
 /// （`mf_video_encoder_util.h:119`）。30 是初值，按用户实测的日志标定。
 pub const WIDE_MAX_QP: u8 = 30;
-const MAX_DOWN: i32 = 2;
+const MAX_DOWN: u8 = 2;
 /// 关键帧最低 QP：再低关键帧大得不成比例，清晰度靠之后补。
 const KEY_MIN_QP: u8 = 22;
 /// 整幅画面都变了的增量帧大约是同 QP 关键帧的多少（千分比）：实测整屏切换的增量帧是关键帧的
@@ -459,7 +459,7 @@ impl QpControl {
                             delta += 1;
                         }
                         while b.saturating_mul(QP_STEP_PERMILLE) / 1000 <= target
-                            && delta > -MAX_DOWN
+                            && delta > -i32::from(MAX_DOWN)
                         {
                             b = b.saturating_mul(QP_STEP_PERMILLE) / 1000;
                             delta -= 1;
@@ -502,7 +502,14 @@ impl QpControl {
                 // 比当前画面的 QP 低：静止的部分也会跟着重编（等于补清晰），只能低到预算补得动的程度。不像补清晰的帧
                 // 那样“至少降 1”：以前这里也至少降 1，打字时 QP 一路往下推到画面的 QP 以下，每次都把整幅静止画面重编细
                 // 一级，1 Mbps 上一个字 15–30 KB（预算 3–10 KB），冻结（微软轨迹 1ed9306e2831ab8d，2026-12-04）
-                let floor = self.refine_floor(now, target, pixels, None, statics.as_ref());
+                let mut floor = self.refine_floor(now, target, pixels, None, statics.as_ref());
+                if cfg!(feature = "h264-change-ramp")
+                    && changed.is_some()
+                    && changed_permille.is_some_and(|a| a < LARGE_CHANGE_PERMILLE)
+                    && statics.is_some()
+                {
+                    self.limit_background_ramp(&mut floor);
+                }
                 step = Some(floor);
                 q
             }
@@ -528,6 +535,19 @@ impl QpControl {
             candidate,
             step,
             qp: self.capped(kind, qp.clamp(MIN_QP, self.max_qp)),
+        }
+    }
+
+    /// 最大 QP 关键帧后第一次局部输入会带着整幅粗背景，沿用连续变化的降幅。
+    fn limit_background_ramp(&self, step: &mut Step) {
+        let floor = self.max_qp.saturating_sub(MAX_DOWN);
+        if step.top == self.max_qp
+            && step.floor < floor
+            && matches!(self.last, Some((_, q, Kind::Key)) if q == self.max_qp)
+        {
+            step.floor = floor;
+            step.last_bytes = None;
+            step.stop = "motion";
         }
     }
 
@@ -584,7 +604,7 @@ mod tests {
         let change = |mask: &[bool], area| {
             c.next(Kind::Change, 25_533, 52_815, P720, Some(area), Some(mask))
         };
-        let floor = MAX_QP - u8::try_from(MAX_DOWN).unwrap();
+        let floor = MAX_QP - MAX_DOWN;
         assert_eq!(change(&moved, 63), floor);
         assert!(change(&[true; 16], 1000) < floor);
         assert!(c.next(Kind::Refine, 25_533, 52_815, P720, None, None) < floor);
