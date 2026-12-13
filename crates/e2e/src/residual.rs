@@ -15,6 +15,8 @@ struct Sample {
     dot: f64,
     change: f64,
     error: f64,
+    gain_16: f64,
+    gain_4: f64,
 }
 
 impl Audit {
@@ -66,6 +68,10 @@ impl Sample {
             result.dot += delta * error;
             result.change += delta * delta;
             result.error += error * error;
+        }
+        if result.change > 0.0 {
+            result.gain_16 = result.dot * result.dot / result.change;
+            result.gain_4 = result.gain_16;
         }
         result
     }
@@ -134,5 +140,25 @@ mod tests {
         log.observe(3, &source, &gray(12), &mut rows);
         log.observe(5, &source, &gray(10), &mut rows);
         assert!(rows.0.is_empty());
+    }
+
+    #[test]
+    fn opposite_corrections_in_one_macroblock_and_a_partial_right_edge(
+    ) -> Result<(), peerdesk_core::Error> {
+        let from_gray = |values: Vec<u32>| {
+            Screen::from_pixels(19, 1, values.into_iter().map(|v| v * 0x10101).collect())
+        };
+        let old = from_gray(vec![8; 19])?;
+        let shown = from_gray(vec![10; 19])?;
+        let source = from_gray(
+            (0..19)
+                .map(|x| if (8..16).contains(&x) { 8 } else { 12 })
+                .collect(),
+        )?;
+        let measured = Sample::measure(1, &source, &old, &shown);
+        assert!((measured.error - 76.0).abs() < 1e-8);
+        assert!((measured.gain_16 - 12.0).abs() < 1e-8);
+        assert!((measured.gain_4 - 76.0).abs() < 1e-8);
+        Ok(())
     }
 }
