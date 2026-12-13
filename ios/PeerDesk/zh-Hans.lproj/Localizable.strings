@@ -52,7 +52,7 @@
 "Live connection" = "实时连接状态";
 "Preferences last until you disconnect." = "设置仅在本次会话中保留。";
 "Couldn’t change session settings" = "未能更改会话设置";
-"Your previous choice is unchanged. Please try again." = "已保留之前的选择，请重试。";
+"Check the current settings and try again." = "请核对当前设置后重试。";
 "OK" = "好";
 "Auto" = "自动";
 "Fit screen" = "自适应屏幕";
@@ -80,3 +80,9 @@
 
 "Waiting for the first frame…" = "正在等待首帧画面…";
 "Attempt %lld" = "第 %lld 次尝试";
+
+"Some display settings could not be restored." = "部分显示设置未能恢复。";
+"Retry" = "重试";
+"Restore automatic settings" = "恢复自动设置";
+"Resets available display options for this computer only." = "只重置这台电脑当前支持的显示选项。";
+"Display choices are saved here for this computer. View only lasts until you disconnect." = "本机会为这台电脑记住显示设置。仅观看只在本次会话中生效。";
