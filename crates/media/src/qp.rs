@@ -395,7 +395,7 @@ impl QpControl {
             let q = step.floor;
             let more = more_at(q - 1);
             #[cfg(feature = "h264-refine-overrun")]
-            let more = if step_cap.is_some() {
+            let more = if step_cap.is_some() && self.refine_step.is_some() {
                 self.price_step(more)
             } else {
                 more
@@ -572,9 +572,11 @@ impl QpControl {
         #[cfg(feature = "h264-refine-overrun")]
         {
             self.previous_quote = match (kind, coded) {
-                (Kind::Refine, Coded::Unchanged) => self.map.statics(None).and_then(|area| {
-                    std::num::NonZeroU64::new(area.more(qp, |q| self.key_bytes(pixels, q)))
-                }),
+                (Kind::Refine, Coded::Unchanged) if self.refine_step.is_some() => {
+                    self.map.statics(None).and_then(|area| {
+                        std::num::NonZeroU64::new(area.more(qp, |q| self.key_bytes(pixels, q)))
+                    })
+                }
                 _ => None,
             };
         }
@@ -608,6 +610,7 @@ mod tests {
     fn a_costly_background_step_only_reprices_the_next_background_request() {
         fn sampled(factor: u64) -> QpControl {
             let mut c = QpControl::new(MAX_QP);
+            c.set_refine_step(Some(200_000));
             let key = c.key_bytes(P720, 45);
             c.on_frame(Kind::Key, key, 45, P720, Coded::Whole(&[1; 16]));
             let predicted = c.key_bytes(P720, 43) - c.key_bytes(P720, 45);
