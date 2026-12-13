@@ -954,7 +954,7 @@ impl<'a> Pair<'a> {
         let controlling = self.profile.start();
         if self.next_tick <= now {
             self.tx.on_tick(now);
-            self.drain_journal(false);
+            self.drain_journal();
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             for cluster in self.tx.take_probes() {
                 self.pacer.push_probe(cluster);
@@ -1079,17 +1079,7 @@ impl<'a> Pair<'a> {
             self.pacer.push_front(again);
             self.profile.stop(Part::Control, controlling);
             self.send(net)?;
-            if self.trace_events {
-                let events = self.tx.take_timed_events();
-                if let Some(j) = self.journal.as_mut() {
-                    j.decisions(&events);
-                }
-                for (_, e) in events {
-                    self.trace
-                        .push(format!("[{:>6} ms] {e}", now.micros() / 1000));
-                }
-            }
-            self.drain_journal(false);
+            self.drain_journal();
             if let Some(obs) = self.tx.last_observation() {
                 if let Some(j) = self.journal.as_mut() {
                     j.feedback(now, &self.tx, &obs);
@@ -1353,19 +1343,25 @@ impl<'a> Pair<'a> {
         }
     }
 
-    /// 阶段结束：这一阶段的结果。
-    /// 记录里写测量和决定（只在记录时有用，只读发送端、不改它的行为）。`last` 为真是会话收尾，决定一律取走；
-    /// 否则开了跟踪（`trace_events`）时决定留给跟踪取，免得抢走它的内容。
-    fn drain_journal(&mut self, last: bool) {
-        let Some(j) = self.journal.as_mut() else {
+    /// 定时任务、处理反馈和收尾共用同一批决定。两份记录都用决定发生时间。
+    fn drain_journal(&mut self) {
+        if !self.trace_events && self.journal.is_none() {
             return;
-        };
-        j.measures(&mut self.tx);
-        if last || !self.trace_events {
-            j.decisions(&self.tx.take_timed_events());
+        }
+        let events = self.tx.take_timed_events();
+        if let Some(j) = self.journal.as_mut() {
+            j.measures(&mut self.tx);
+            j.decisions(&events);
+        }
+        if self.trace_events {
+            for (at, text) in events {
+                self.trace
+                    .push(format!("[{:>6} ms] {text}", at.micros() / 1000));
+            }
         }
     }
 
+    /// 阶段结束时结算这一阶段。
     fn end_phase(&mut self) {
         let Some(phase) = self.s.phases.get(self.phase).copied() else {
             return;
@@ -1429,7 +1425,7 @@ impl<'a> Pair<'a> {
         let (tx_stats, rx_stats) = (self.tx.stats(), self.rx.stats());
         let results = std::mem::take(&mut self.results);
         let sent_bytes = results.iter().map(|p| p.bytes).sum();
-        self.drain_journal(true);
+        self.drain_journal();
         let recorded = self.journal.take().map(|j| j.finish(now, tx_stats));
         if let Some(decoding) = &self.decoding {
             self.decode_summary.unfinished = decoding.unfinished();
