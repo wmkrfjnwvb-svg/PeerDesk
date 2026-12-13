@@ -71,6 +71,10 @@ pub struct Opportunity {
 }
 
 impl Admission {
+    pub(super) fn window_us(rtt_us: u64) -> u64 {
+        rtt_us.saturating_add(WINDOW_EXTRA_US)
+    }
+
     pub(super) fn recent_us(rtt_us: u64) -> u64 {
         rtt_us.saturating_add(RECENT_EXTRA_US)
     }
@@ -82,7 +86,7 @@ impl Admission {
         recent_bytes: u64,
         key_pending: bool,
     ) -> Self {
-        let window = rtt_us.saturating_add(WINDOW_EXTRA_US);
+        let window = Self::window_us(rtt_us);
         Self {
             key_pending,
             follow_repair: false,

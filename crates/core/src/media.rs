@@ -1301,6 +1301,10 @@ impl MediaSender {
         if active.id <= self.last_key || frames.next().is_some() {
             return None;
         }
+        // 同一个码率窗口已经允许发送这笔开销，不能按接收进度在窗口内重复支取。
+        if now.since(active.published) < Admission::window_us(self.rtt_us) {
+            return None;
+        }
         let kept = self.recent.back()?;
         let (at, count) = active.progress?;
         if kept.frame != active.id
@@ -4990,6 +4994,17 @@ mod tests {
             let admission = tx.admission(Time(110_000));
             assert_eq!(admission.recent_bytes, 7 * 400);
             assert!(tx.flight.contains(2));
+        }
+
+        #[test]
+        fn a_fresh_flight_keeps_the_full_debit_until_the_rate_window_elapses() {
+            let mut tx = pending();
+            tx.flight = flight::Flight::default();
+            tx.flight.publish(2, Time(50_000), 10_180);
+            tx.flight.report(Time(100_000), &[(2, 19)], &[(2, 4)]);
+            assert_eq!(tx.admission(Time(110_000)).recent_bytes, 10_180);
+            tx.flight.report(Time(149_999), &[(2, 20)], &[(2, 4)]);
+            assert_eq!(tx.admission(Time(150_000)).recent_bytes, 6 * 400);
         }
 
         #[test]
