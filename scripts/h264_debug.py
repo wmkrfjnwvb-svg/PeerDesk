@@ -154,7 +154,15 @@ def trace(root, frame):
                                        "view_change restore_native encoding due pacer_busy key_pending "
                                        "recent_bytes rate_window_bytes frame_floor_bytes queued_bytes")))
     events.extend(debug(root, frame, events))
-    return sorted(events, key=lambda e: e.at_us)
+    # 同帧编码成功才能分片发布，再进入出队。只排列这个确定的依赖，
+    # 不从相同微秒的跨端时间猜测其他先后关系。
+    order = {"encode": 0, "publish": 1, "send": 2}
+    timeline = sorted(events, key=lambda e: e.at_us)
+    own = [i for i, e in enumerate(timeline) if e.at_us == ready and e.event in order]
+    stages = sorted((timeline[i] for i in own), key=lambda e: order[e.event])
+    for i, event in zip(own, stages):
+        timeline[i] = event
+    return timeline
 
 
 def diagram(events):

@@ -61,7 +61,21 @@ python3 -I scripts/h264_debug.py "$out" --frame 41 --mermaid > "$out/41.mmd"
 printf '%s\n' "$out"
 ```
 
-[逐帧调试工具](../../scripts/h264_debug.py)只读 [trace](../../crates/e2e/examples/trace.rs) 生成的表。图只保留每类包的首发、第一次实际到达、每种触发原因和确认位的首份报告、首次明确处理及帧级事件。完整 CSV 保留各次发送和回报，`context` 表示该帧观察期间整个发送端的开编条件，不能把每次阻塞都归给该帧。相同时间的跨表事件没有额外的先后依据。调试输出不传回算法。
+[逐帧调试工具](../../scripts/h264_debug.py)只读 [trace](../../crates/e2e/examples/trace.rs) 生成的表。图只保留每类包的首发、第一次实际到达、每种触发原因和确认位的首份报告、首次明确处理及帧级事件。完整 CSV 保留各次发送和回报，`context` 表示该帧观察期间整个发送端的开编条件，不能把每次阻塞都归给该帧。同帧同刻按编码、发布、首片出队排列。其他同时发生的跨表事件没有额外的先后依据。调试输出不传回算法。
+
+### 查看调试事件
+
+`--departures` 在原有表以外写 [debug.csv](../../crates/e2e/src/frame_path/debug.rs)。旧日志没有这份表时，逐帧工具继续展示原有事实。每行包含 `at_us,event,seq,frame_id,detail`，只含固定事件、枚举、数值与状态。接收端和发送端各自的观察须按方向区分序号。
+
+|事件|关联键|能回答的问题|
+|---|---|---|
+|`publish`|帧号|发布时的原片数、实际校验片数、当时最新丢包和基础决策比例，以及编码后帧率。同一帧开编时的值另见 `frames.csv`|
+|`feedback`|反向序号|处理前后目标速率、参考阻塞和在途字节。每份报文请求了几片，其中未交网或已无缓存、太早、超额、准许排队各几片|
+|`receive`|正向序号|此包引起的恢复、等待参考、作废、重复、迟到、组帧、解码、跳过及错误计数变化。无变化不写，一次可以影响多帧|
+|`decode`|帧号|开启分离解码时钟时，完成时产生画面、没有输出还是失败。普通同步模式看 `receive` 和 `display`|
+|`display`|真实帧号|仿真实际呈现及同步触发帧。逐帧日志以 `shown` 记同一事件，不重复统计|
+
+反馈计数是整份回报的增量，不能都算到所查帧。分片明细看 `feedback.csv` 的 `nacks` 和 `scheduled`。程序不自行猜测丢失原因，未观测到的到达、解码与显示不会补零。八场静止默认参数和六场交互开启同源实验，新增调试表前后的原有八个输出文件分别逐字节相同。独立的六场输入核对覆盖 266 帧。
 
 ### 一个已重放的迟到确认
 
@@ -73,6 +87,7 @@ sequenceDiagram
     participant RX as 接收端
     Note over TX: F41 7766589 us capture budget_bytes=39359
     Note over TX: F41 7912089 us encode key=false payload_bytes=31481 qp=12
+    Note over TX: F41 7912089 us publish original=28 parity=5
     Note over TX: F41 7912089 us send seq=1202 kind=original
     Note over TX: F41 7917027 us send seq=1230 kind=parity
     TX->>RX: F41 8004245 us arrive seq=1203
