@@ -217,6 +217,7 @@ pub struct FrameCc {
     probe_results: Vec<(u32, u64)>,
     /// 上次取走之后测完的帧里最大的下界（bps，见 [`RateEstimator::take_frame_bound`]）。
     frame_bound: Option<u64>,
+    batch_raise: Option<(u32, Time)>,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
@@ -249,6 +250,7 @@ impl FrameCc {
             probes: BTreeMap::new(),
             probe_results: Vec::new(),
             frame_bound: None,
+            batch_raise: None,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             jitter_us: 0,
@@ -298,6 +300,7 @@ impl FrameCc {
 
     /// 一帧测完：按结果调整估计。
     pub fn on_sample(&mut self, sample: Sample) {
+        self.batch_raise = None;
         let before = self.capacity_bps;
         self.samples = self.samples.saturating_add(1);
         match sample {
@@ -604,6 +607,10 @@ impl RateEstimator for FrameCc {
             .max_by_key(Self::service_key)
     }
 
+    fn batch_raise(&self) -> Option<(u32, Time)> {
+        self.batch_raise
+    }
+
     fn profile(&self) -> &Profile {
         &self.profile
     }
@@ -723,7 +730,19 @@ impl RateEstimator for FrameCc {
             let before = (self.capacity_bps, self.jitter_us);
             let result = self.classify(&span);
             if let Ok(sample) = result {
+                let prior_rate = self.rate_bps();
                 self.on_sample(sample);
+                // 单批的发送速率上限来自计划节奏，不能据此认定在途窗口仍有全部余量。
+                if newest == Some(frame)
+                    && span.known_total.is_some()
+                    && self.rate_bps() > prior_rate
+                    && span
+                        .first_send
+                        .zip(span.last_send)
+                        .is_some_and(|(first, last)| last.since(first) < PACER_TICK_US)
+                {
+                    self.batch_raise = Some((frame, now));
+                }
             }
             let outcome = Self::outcome_of(result, &span, false);
             self.note_measure(now, false, frame, &span, outcome, before);

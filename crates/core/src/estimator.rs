@@ -692,6 +692,10 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     fn closed_service(&self, _now: Time, _max_age_us: u64) -> Option<ClosedService> {
         None
     }
+    /// 若最近一次有效样本来自单批发送且实际提速，返回该帧和采纳时刻。
+    fn batch_raise(&self) -> Option<(u32, Time)> {
+        None
+    }
     /// 网络画像（决定纠错比例、预算折扣）。
     fn profile(&self) -> &Profile;
     /// 换一套网络画像。

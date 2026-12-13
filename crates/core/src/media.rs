@@ -1164,6 +1164,31 @@ impl MediaSender {
         self.encode_hw = hardware;
     }
 
+    /// 单批提速后的首个后继帧还没确认时，仅把未被排队占用的余量给在途窗口。
+    /// 一轮窗口后失效。空反馈不提供排队证据，也不延长这段时间。
+    fn flight_window_us(&self, now: Time) -> u64 {
+        let full = self.rtt_us.saturating_add(IN_FLIGHT_EXTRA_US);
+        let (Some((frame, at)), Some(obs)) = (self.rate.batch_raise(), self.last_obs) else {
+            return full;
+        };
+        if self.codec == Codec::H264
+            && self.reports
+            && obs.feedback.recv_bytes_per_s > 0
+            && now.since(at) < full
+            && self.last_frame == frame.wrapping_add(1).max(1)
+            && self
+                .unacked
+                .back()
+                .is_some_and(|&(id, sent, _)| id == self.last_frame && sent >= at)
+        {
+            let queue = u64::from(obs.feedback.queue_delay_us);
+            return self
+                .rtt_us
+                .saturating_add(IN_FLIGHT_EXTRA_US.saturating_sub(queue));
+        }
+        full
+    }
+
     /// 在途数据有没有超过上限。超过时不要编下一帧：画面的变化先攒着，等在途数据被确认之后
     /// 编最新的那一幅（跳到最新，不排队）。上限约等于码率 ×（往返 + 50 ms），至少两帧的预算。
     ///
@@ -1174,7 +1199,7 @@ impl MediaSender {
     /// 重传补，再拦着新帧只会让画面停住（例如丢包网络上一个大帧要好几轮重传才收齐）。
     #[must_use]
     pub fn in_flight_full(&self, now: Time) -> bool {
-        let window_us = self.rtt_us.saturating_add(IN_FLIGHT_EXTRA_US);
+        let window_us = self.flight_window_us(now);
         let by_rate = self.rate.rate_bps().saturating_mul(window_us) / 8_000_000;
         let floor = u64::try_from(self.frame_budget())
             .unwrap_or(u64::MAX)
