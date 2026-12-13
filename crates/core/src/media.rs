@@ -4588,6 +4588,47 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_report_is_not_a_clean_delivery_for_h264_parity() {
+        let mut tx = MediaSender::detached(
+            SenderConfig {
+                profile: Profile::STABLE,
+                ..cfg()
+            },
+            Codec::H264,
+        );
+        tx.set_reports(true);
+        tx.set_fec(Fec::Rs);
+        let _ = tx.start_frame(Time(0), 180_000);
+        let report = |received, loss| Feedback {
+            recv_bytes_per_s: received,
+            loss_permille: loss,
+            ..Feedback::default()
+        };
+        let silence = report(0, 0);
+        let sample = report(116_700, 60);
+        tx.on_feedback(Time(10_000), &sample);
+        assert_eq!(tx.fec_permille(), 180);
+        tx.on_feedback(Time(50_000), &silence);
+        assert_eq!(
+            tx.last_observation().unwrap().feedback.loss_permille,
+            0,
+            "原始回报不改写"
+        );
+        assert_eq!(tx.fec_permille(), 180, "空报告不是无损交付");
+        tx.on_feedback(Time(190_000), &silence);
+        assert_eq!(tx.fec_permille(), 180);
+        tx.on_feedback(Time(190_001), &silence);
+        assert_eq!(tx.fec_permille(), 0, "后续沉默不续期");
+        tx.on_feedback(Time(200_000), &sample);
+        tx.on_feedback(Time(201_000), &report(1_000, 0));
+        assert_eq!(tx.fec_permille(), 0, "真实无损样本撤销旧值");
+        tx.on_feedback(Time(210_000), &sample);
+        tx.on_feedback(Time(211_000), &silence);
+        tx.delivery_path_changed(Time(211_001));
+        assert_eq!(tx.fec_permille(), 0, "换路不借用旧值");
+    }
+
+    #[test]
     fn sustained_loss_adds_fec_and_switches_to_the_wireless_profile() {
         let mut tx = MediaSender::new(
             SenderConfig {
