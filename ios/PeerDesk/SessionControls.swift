@@ -3,7 +3,7 @@ import Foundation
 enum SessionEvent: Decodable {
     case connected(String?, generation: Int64? = nil)
     case monitors(MonitorList)
-    case peer(String?, String?)
+    case peer(String?, String?, displayKey: DisplayKey? = nil)
     case quality(Int, Int)
     case reconnecting(Int)
     case display(DisplayAvailability)
@@ -13,7 +13,7 @@ enum SessionEvent: Decodable {
     case unknown
 
     private enum Key: String, CodingKey {
-        case type, name, os, text, route, rtt_ms, fps, attempt, ok, restricted, generation
+        case type, name, os, text, route, rtt_ms, fps, attempt, ok, restricted, generation, display_key
     }
 
     init(from decoder: Decoder) throws {
@@ -26,7 +26,8 @@ enum SessionEvent: Decodable {
             self = .monitors(try MonitorList(from: decoder))
         case "peer":
             self = .peer(try fields.decodeIfPresent(String.self, forKey: .name),
-                         try fields.decodeIfPresent(String.self, forKey: .os))
+                         try fields.decodeIfPresent(String.self, forKey: .os),
+                         displayKey: (try? fields.decode(String.self, forKey: .display_key)).flatMap(DisplayKey.init))
         case "quality":
             self = .quality(try fields.decodeIfPresent(Int.self, forKey: .rtt_ms) ?? 0,
                             try fields.decodeIfPresent(Int.self, forKey: .fps) ?? 0)
@@ -77,19 +78,19 @@ struct DisplayAvailability: Decodable, Equatable {
     static let none = Self(fps: false, picture: false, resolution: false)
 }
 
-enum FrameRate: Int32, CaseIterable {
+enum FrameRate: Int32, CaseIterable, Codable {
     case auto = 0, fps30 = 30, fps60 = 60, fps144 = 144, fps240 = 240, fps360 = 360
 }
 
-enum StreamResolution: Int32, CaseIterable {
+enum StreamResolution: Int32, CaseIterable, Codable {
     case auto = 0, native = 1, p720 = 720, p1080 = 1080, p1440 = 1440, p2160 = 2160
 }
 
-enum PictureQuality: Int32, CaseIterable {
+enum PictureQuality: Int32, CaseIterable, Codable {
     case auto = 0, smooth, hd, ultra, original
 }
 
-enum PictureMode: Int32, CaseIterable {
+enum PictureMode: Int32, CaseIterable, Codable {
     case everyday = 0, design = 16
 }
 
@@ -135,10 +136,18 @@ struct SessionControls {
 
     private var advertised = DisplayAvailability.none
     var available: DisplayAvailability { ready ? advertised : .none }
-    private(set) var frameRate = FrameRate.auto
-    private(set) var resolution = StreamResolution.auto
-    private(set) var quality = PictureQuality.auto
-    private(set) var mode = PictureMode.everyday
+    private var display: PeerDisplay
+    var frameRate: FrameRate { display.accepted.frameRate }
+    var resolution: StreamResolution { display.accepted.resolution }
+    var quality: PictureQuality { display.accepted.quality }
+    var mode: PictureMode { display.accepted.mode }
+    var remembersDisplay: Bool { ready && display.remembers }
+    var restoreFailed: Bool { ready && display.restoreFailed }
+    var canResetDisplay: Bool { display.canReset(available) }
+
+    init(defaults: UserDefaults = .standard) {
+        display = PeerDisplay(defaults: defaults)
+    }
 
     mutating func receive(_ event: SessionEvent) {
         switch event {
@@ -157,11 +166,13 @@ struct SessionControls {
                 resetInput()
                 checkAccess()
             }
-        case .peer:
+        case .peer(_, _, let key):
+            guard phase == .verifying, generation != nil, !verified else { return }
+            display.authenticate(key)
             verified = true
             checkAccess()
         case .display(let snapshot): advertised = snapshot
-        case .ended: self = Self()
+        case .ended: self = Self(defaults: display.defaults)
         case .quality, .notice, .unknown: break
         }
     }
@@ -178,6 +189,7 @@ struct SessionControls {
         verified = false
         offered = nil
         advertised = .none
+        display.beginConnection()
         restricted = nil
         resetInput()
     }
@@ -225,22 +237,16 @@ struct SessionControls {
         return true
     }
 
-    /// 仅记录核心接受的请求，不把请求值当作实测值。
+    mutating func restoreDisplay(retry: Bool = false, send: (Int32, Int32) -> Bool) {
+        display.restore(available, retry: retry, send: send)
+    }
+
     mutating func change(_ change: DisplayChange, send: (Int32, Int32) -> Bool) -> Bool {
-        switch change {
-        case .frameRate(let next):
-            guard available.fps, send(1, next.rawValue) else { return false }
-            frameRate = next
-        case .resolution(let next):
-            guard available.resolution, send(3, next.rawValue) else { return false }
-            resolution = next
-        case .quality(let next):
-            guard available.picture, send(2, mode.rawValue + next.rawValue) else { return false }
-            quality = next
-        case .mode(let next):
-            guard available.picture, send(2, next.rawValue + quality.rawValue) else { return false }
-            mode = next
-        }
-        return true
+        display.change(change, options: available, send: send)
+    }
+
+    mutating func resetDisplay(send: (Int32, Int32) -> Bool) -> Bool {
+        guard canResetDisplay else { return false }
+        return display.reset(available, send: send)
     }
 }
