@@ -434,6 +434,8 @@ impl ProbeStats {
 pub struct FrameJob {
     /// 帧号。
     pub frame_id: u32,
+    /// 本任务合并的最后一次桌面变化通知。与开编时间同属发送端时钟。
+    pub change_observed: Option<Time>,
     /// 字节预算。
     pub budget: usize,
     /// 额外的大帧上限（字节），只作用于该任务。
@@ -500,6 +502,9 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
         rate_bps: job.rate_bps,
         link_bps: job.link_bps,
     });
+    if encoder.codec() == Codec::H264 {
+        encoder.set_observed_change(job.change_observed);
+    }
 }
 
 /// 静止时的探测（见 [`MediaSender::set_idle_probe`]）：停下多久之后第一次探（微秒），之后间隔翻倍，最长这么久。
@@ -616,8 +621,8 @@ pub struct MediaSender {
     frame_interval_us: u64,
     /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
     inter_cost: overlap::InterCost,
-    /// 自上一次采集交给编码器后是否又有新的桌面。只在提交下一任务时消费。
-    input_pending: bool,
+    /// 未交给编码器的最新变化通知。只在提交下一任务时消费。
+    pending_change: Option<Time>,
     encode_us: u64,
     encode_hw: bool,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
@@ -703,7 +708,7 @@ impl MediaSender {
             sent_start: None,
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
             inter_cost: overlap::InterCost::default(),
-            input_pending: false,
+            pending_change: None,
             encode_us: 0,
             encode_hw: false,
             refresh: Refresh::default(),
@@ -1255,7 +1260,7 @@ impl MediaSender {
             recent: &self.recent,
             flight: &self.flight,
             last_key: self.last_key,
-            input_pending: self.input_pending,
+            input_pending: self.pending_change.is_some(),
             fps: self.fps(),
             resend_us: self.resend_after_us(),
             inter_cost: &self.inter_cost,
@@ -1371,7 +1376,7 @@ impl MediaSender {
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
         self.scale.on_change(now);
-        self.input_pending = true;
+        self.pending_change = Some(now);
         if let Some(latest) = self.recent.back_mut() {
             latest.following.on_change();
         }
@@ -1615,8 +1620,8 @@ impl MediaSender {
         let plan = self.frame_budget_at(now);
         let (lost, feedback) = std::mem::take(&mut self.notes);
         self.refresh = Refresh::default();
-        self.input_pending = false;
         FrameJob {
+            change_observed: self.pending_change.take().filter(|&t| t <= now),
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
             burst_limit: plan.burst_limit,
@@ -1664,8 +1669,9 @@ impl MediaSender {
             self.network.rate_age_us(now),
             self.cfg.policy,
         );
-        self.input_window()
-            .apply_budget(now, &mut plan, || self.frame_demand(self.input_pending));
+        self.input_window().apply_budget(now, &mut plan, || {
+            self.frame_demand(self.pending_change.is_some())
+        });
         plan
     }
 

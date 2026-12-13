@@ -316,6 +316,8 @@ impl CodecKind {
                     .with_hardware(software_only);
                 #[cfg(feature = "h264-refine-model")]
                 let encoder = encoder.with_refine_model_for_lab();
+                #[cfg(feature = "h264-change-clock")]
+                let encoder = encoder.with_change_clock_for_lab();
                 (Box::new(encoder), Box::new(H264Decoder::new()?))
             }
         })

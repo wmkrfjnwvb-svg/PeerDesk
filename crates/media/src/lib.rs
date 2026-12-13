@@ -1169,6 +1169,10 @@ pub struct H264Encoder {
     frame_at: Option<Time>,
     /// 画面上一次变（或编关键帧）的时刻：停了多久按它算（见 [`Self::stopped`]）。
     changed_at: Option<Time>,
+    #[cfg(feature = "h264-change-clock")]
+    use_change_clock: bool,
+    #[cfg(feature = "h264-change-clock")]
+    job_change: Option<Time>,
     /// 转换好的 Y、U、V 平面，每帧复用。
     planes: (Vec<u8>, Vec<u8>, Vec<u8>),
     /// 硬件编码器（打开了就优先用）。
@@ -1321,6 +1325,10 @@ impl H264Encoder {
             still: 0,
             frame_at: None,
             changed_at: None,
+            #[cfg(feature = "h264-change-clock")]
+            use_change_clock: false,
+            #[cfg(feature = "h264-change-clock")]
+            job_change: None,
             planes: (Vec::new(), Vec::new(), Vec::new()),
             hw: None,
             hw_off: false,
@@ -1379,7 +1387,8 @@ impl H264Encoder {
 
     #[cfg(feature = "h264-change-clock")]
     #[must_use]
-    pub fn with_change_clock_for_lab(self) -> Self {
+    pub fn with_change_clock_for_lab(mut self) -> Self {
+        self.use_change_clock = true;
         self
     }
 
@@ -1926,6 +1935,10 @@ impl H264Encoder {
             }
             self.still = 0;
             self.changed_at = self.frame_at;
+            #[cfg(feature = "h264-change-clock")]
+            if changed && self.use_change_clock {
+                self.changed_at = self.job_change.take().or(self.frame_at);
+            }
         }
         self.timing.width = size.0;
         self.timing.height = size.1;
@@ -2680,6 +2693,15 @@ impl VideoEncoder for H264Encoder {
         self.rate_bps = Some(pace.rate_bps);
         self.link_bps = Some(pace.link_bps);
         self.frame_at = Some(pace.at);
+        #[cfg(feature = "h264-change-clock")]
+        {
+            self.job_change = None;
+        }
+    }
+
+    #[cfg(feature = "h264-change-clock")]
+    fn set_observed_change(&mut self, at: Option<Time>) {
+        self.job_change = at.filter(|&t| self.frame_at.is_some_and(|start| t <= start));
     }
 }
 
@@ -2926,7 +2948,9 @@ mod tests {
     fn change_clock_tracks_the_last_capture_while_a_dispatch_is_blocked() {
         use peerdesk_core::media::{encode_job, MediaSender, SenderConfig};
         let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
-        let mut encoder = H264Encoder::new(30).with_hardware(fake_none).with_change_clock_for_lab();
+        let mut encoder = H264Encoder::new(30)
+            .with_hardware(fake_none)
+            .with_change_clock_for_lab();
         tx.screen_changed(Time(100_000));
         tx.screen_changed(Time(133_333));
         let job = tx.start_frame(Time(166_666), 12000);

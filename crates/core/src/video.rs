@@ -207,6 +207,9 @@ pub trait VideoEncoder: Send {
     /// 发送端交来下一帧之前给的节奏信息（见 [`Pace`]）。不用的编码器忽略。
     fn set_pace(&mut self, _pace: Pace) {}
 
+    /// 这次 H.264 任务合并的最后一次本地变化通知。缺少时沿用开编时间。
+    fn set_observed_change(&mut self, _at: Option<Time>) {}
+
     /// 现在用的编码器（“详情”面板、日志用）。
     fn backend(&self) -> String {
         format!("{:?}", self.codec())
