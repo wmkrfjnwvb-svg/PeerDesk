@@ -128,9 +128,10 @@ impl Prefix {
         if sample.send_us < START_PROBE_SPAN_US {
             return;
         }
-        // 下一窗结算替换本次提速决定，不沿用旧额度。
-        self.grant = None;
-        let recovering = self.constraint.is_some();
+        // 即使尚有余额也先归还试发速度。缺片时不能把临时速度留到下一窗。
+        if let Some(grant) = self.grant.take() {
+            self.pace = grant.prior;
+        }
         // 首批陈旧或只看到同刻突发的后半段时，不允许按残缺窗口探高。
         if self.since.is_none() {
             self.loss |= self
@@ -161,40 +162,39 @@ impl Prefix {
                 self.pace
             };
             self.pace = rate.max(bps).clamp(self.floor, ceiling);
-        } else if self.may_ramp(now, sample) {
-            let prior = self.pace;
-            // 只探下一档。刚起步时同批发出的若干原包不能抬高探测基数。
-            self.pace = self
-                .pace
-                .max(bps.min(self.pace).saturating_mul(START_PROBE_STEP))
-                .min(self.limit);
-            if recovering && self.pace > prior {
-                self.grant = self.window.continuous_start(sample).map(|start| Grant {
-                    prior,
-                    remaining: self.pace.saturating_mul(sample.send_us) / 8_000_000,
-                    until: start.plus(START_PROBE_MAX_US),
-                });
-            }
+        } else {
+            self.try_ramp(now, sample, bps);
         }
         self.window = Window::default();
         self.since = Some(now);
         self.loss = false;
     }
 
-    fn may_ramp(&mut self, now: Time, sample: Evidence) -> bool {
-        let Some(c) = &mut self.constraint else {
-            return !self.loss;
-        };
-        let start = if self.loss {
-            None
-        } else {
-            self.window.continuous_start(sample)
-        };
-        if !c.cleared(now, sample, start) {
-            return false;
+    fn try_ramp(&mut self, now: Time, sample: Evidence, bps: u64) {
+        // 只探下一档。刚起步时同批发出的若干原包不能抬高探测基数。
+        let next = self
+            .pace
+            .max(bps.min(self.pace).saturating_mul(START_PROBE_STEP))
+            .min(self.limit);
+        if let Some(c) = &mut self.constraint {
+            let start = if self.loss {
+                None
+            } else {
+                self.window.continuous_start(sample)
+            };
+            if !c.cleared(now, sample, start) {
+                return;
+            }
+            self.constraint = None;
+            self.grant = start.map(|at| Grant {
+                prior: self.pace,
+                remaining: next.saturating_mul(sample.send_us) / 8_000_000,
+                until: at.plus(START_PROBE_MAX_US),
+            });
+        } else if self.loss {
+            return;
         }
-        self.constraint = None;
-        true
+        self.pace = next;
     }
 }
 
@@ -394,6 +394,22 @@ mod tests {
         }
         assert_eq!(f.pace, limited);
         f.observe(Time(920_000), &paced_window(610_000, 10_000, 10));
+        assert_eq!(f.pace, limited);
+    }
+
+    #[test]
+    fn loss_while_credit_remains_cannot_make_the_trial_permanent() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+        let limited = f.pace;
+        f.observe(Time(600_000), &paced_window(310_000, 3_000, 5));
+        f.observe(Time(900_000), &paced_window(610_000, 10_000, 10));
+        let mut packets = paced_window(910_000, 10_000, 15);
+        packets[2].recv_time = None;
+        for packet in &packets {
+            f.account(packet.sent.send_time, packet.sent.size);
+        }
+        f.observe(Time(1_200_000), &packets);
         assert_eq!(f.pace, limited);
     }
 
