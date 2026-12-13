@@ -573,6 +573,48 @@ mod tests {
 
     const P720: u64 = 1280 * 720;
 
+    #[cfg(feature = "h264-refine-overrun")]
+    #[test]
+    fn a_costly_background_step_only_reprices_the_next_background_request() {
+        fn sampled(factor: u64) -> QpControl {
+            let mut c = QpControl::new(MAX_QP);
+            let key = c.key_bytes(P720, 45);
+            c.on_frame(Kind::Key, key, 45, P720, Coded::Whole(&[1; 16]));
+            let predicted = c.key_bytes(P720, 43) - c.key_bytes(P720, 45);
+            c.on_frame(Kind::Refine, predicted * factor, 43, P720, Coded::Unchanged);
+            c
+        }
+        let mut normal = sampled(1);
+        let mut high = sampled(3);
+        let mut cheap = sampled(0);
+        let target = normal.key_bytes(P720, 39) - normal.key_bytes(P720, 43);
+        let quote = |c: &QpControl| c.next(Kind::Refine, target, target * 10, P720, None, None);
+        assert_eq!(quote(&normal), 39);
+        assert_eq!(quote(&cheap), quote(&normal));
+        assert!(quote(&high) > quote(&normal));
+        let input = |c: &QpControl| {
+            c.next(
+                Kind::Change,
+                target,
+                target * 10,
+                P720,
+                Some(10),
+                Some(&[false; 16]),
+            )
+        };
+        assert_eq!(input(&high), input(&normal));
+        for c in [&mut high, &mut normal, &mut cheap] {
+            c.on_frame(
+                Kind::Change,
+                300,
+                42,
+                P720,
+                Coded::Changed(&[true; 16], &[1; 16]),
+            );
+        }
+        assert_eq!(quote(&high), quote(&normal));
+    }
+
     #[test]
     fn keyframes_fit_the_time_limit() {
         let c = QpControl::new(MAX_QP);

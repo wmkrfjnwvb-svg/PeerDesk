@@ -31,3 +31,4 @@ workspace = true
 
 [features]
 h264-fit-split = ["peerdesk-core/h264-fit-split"]
+h264-refine-overrun = ["h264-fit-split", "peerdesk-media/h264-refine-overrun"]
