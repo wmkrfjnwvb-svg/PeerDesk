@@ -1,4 +1,9 @@
 //! 开编准入是一次只读判断。应用、编码器和网络压力必须可以同时解释。
+// 保留 v1 的两条不同时间窗。长窗只负责判断旧帧是否还应阻塞新输入。
+const WINDOW_EXTRA_US: u64 = 50_000;
+const RECENT_EXTRA_US: u64 = 100_000;
+
+/// 发布帧体字节的在途约束，独立于网络估计器和编码线程。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admission {
     pub key_pending: bool,
@@ -32,15 +37,66 @@ pub struct Opportunity {
     pub admission: Admission,
 }
 
-impl Opportunity {
-    #[must_use]
-    pub fn transport(self) -> Option<Block> {
-        None
+impl Admission {
+    pub(super) fn recent_us(rtt_us: u64) -> u64 {
+        rtt_us.saturating_add(RECENT_EXTRA_US)
+    }
+
+    pub(super) fn new(
+        rtt_us: u64,
+        target_bps: u64,
+        previous_share: usize,
+        recent_bytes: u64,
+        key_pending: bool,
+    ) -> Self {
+        let window = rtt_us.saturating_add(WINDOW_EXTRA_US);
+        Self {
+            key_pending,
+            recent_bytes,
+            rate_window_bytes: target_bps.saturating_mul(window) / 8_000_000,
+            frame_floor_bytes: u64::try_from(previous_share)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(2),
+        }
     }
 
     #[must_use]
+    pub fn over_window(self) -> bool {
+        self.recent_bytes > self.rate_window_bytes.max(self.frame_floor_bytes)
+    }
+
+    #[must_use]
+    pub fn blocked(self) -> bool {
+        self.key_pending || self.over_window()
+    }
+}
+
+impl Opportunity {
+    #[must_use]
+    pub fn transport(self) -> Option<Block> {
+        if self.admission.key_pending {
+            Some(Block::Reference)
+        } else if self.admission.over_window() {
+            Some(Block::InFlight)
+        } else if self.pacer_busy {
+            Some(Block::Pacer)
+        } else {
+            None
+        }
+    }
+
+    /// 编码忙、无输入、尚未到下一拍，都不能单凭网络同时受限就记为拥塞。
+    #[must_use]
     pub fn decision(self) -> Decision {
-        Decision::Start
+        if self.encoding {
+            Decision::Encoding
+        } else if !self.wanted {
+            Decision::Unchanged
+        } else if !self.due {
+            Decision::Cadence
+        } else {
+            self.transport().map_or(Decision::Start, Decision::Network)
+        }
     }
 }
 
@@ -61,6 +117,16 @@ mod tests {
                 frame_floor_bytes: 2000,
             },
         }
+    }
+
+    #[test]
+    fn activity_and_rate_windows_remain_distinct() {
+        let admission = Admission::new(30_000, 800_000, 2500, 8000, false);
+        assert_eq!(admission.rate_window_bytes, 8000);
+        assert_eq!(admission.frame_floor_bytes, 5000);
+        assert_eq!(Admission::recent_us(30_000), 130_000);
+        assert!(!admission.blocked());
+        assert_eq!(Admission::recent_us(u64::MAX), u64::MAX);
     }
 
     #[test]

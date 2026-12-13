@@ -7,6 +7,8 @@
 //! - 接收端：重组分片，只把解得了的帧交给解码器（缺了参考帧就等关键帧，不显示花屏），
 //!   生成反馈。
 
+pub mod admission;
+use admission::{Admission, Block, Decision, Opportunity};
 pub mod budget;
 mod flight;
 pub use flight::Pending;
@@ -44,11 +46,6 @@ use crate::proto::{HEADER_LEN, VIDEO_HEADER_LEN};
 
 /// 一轮重传最多补发多长时间的量（按当前码率，微秒）。
 const RESEND_WINDOW_US: u64 = 40_000;
-
-/// 在途上限在往返时间之外多留的时间（微秒）。
-const IN_FLIGHT_EXTRA_US: u64 = 50_000;
-/// 发出多久之内的帧算“在途”（往返时间之外，微秒）。
-const IN_FLIGHT_RECENT_US: u64 = 100_000;
 
 /// 一条反馈最多带多少个重传请求。
 pub const MAX_NACKS: usize = 48;
@@ -1159,47 +1156,61 @@ impl MediaSender {
         self.encode_hw = hardware;
     }
 
-    /// 在途数据有没有超过上限。超过时不要编下一帧：画面的变化先攒着，等在途数据被确认之后
-    /// 编最新的那一幅（跳到最新，不排队）。上限约等于码率 ×（往返 + 50 ms），至少两帧的预算。
-    ///
-    /// 一次大面积变化（切窗口）编出来的帧往往是预算的十几倍，这是编码器决定的、免不了；
-    /// 要避免的是它之后的帧接着往里塞，在瓶颈处排出长队，让之后的每一帧都晚到。
-    ///
-    /// 只算最近一个往返加 100 ms 之内发出的帧：更早的要么已经到了（确认还在路上），要么正在靠
-    /// 重传补，再拦着新帧只会让画面停住（例如丢包网络上一个大帧要好几轮重传才收齐）。
+    /// 只读在途快照。下限取上个发布间隔的预算，不预支本次额度。
     #[must_use]
-    pub fn in_flight_full(&self, now: Time) -> bool {
-        let window_us = self.rtt_us.saturating_add(IN_FLIGHT_EXTRA_US);
-        let by_rate = self.rate.rate_bps().saturating_mul(window_us) / 8_000_000;
-        let floor = u64::try_from(self.frame_budget())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(2);
-        let recent_us = self.rtt_us.saturating_add(IN_FLIGHT_RECENT_US);
-        let recent = self.flight.recent_bytes(now, recent_us);
-        // 最近的关键帧还没确认：之后的帧都依赖它，发了也解不了，先等它送到。
-        recent > by_rate.max(floor) || self.key_pending()
+    pub fn admission(&self, now: Time) -> Admission {
+        let recent = self
+            .flight
+            .recent_bytes(now, Admission::recent_us(self.rtt_us));
+        Admission::new(
+            self.rtt_us,
+            self.rate.rate_bps(),
+            self.frame_budget(),
+            recent,
+            self.key_pending(),
+        )
     }
 
-    /// 这一帧现在能不能编：`wanted` 是有东西要编（画面变了，或 [`Self::wants_frame`]），`pacer_busy` 是节奏器里
-    /// 上一帧还没发完。到了该编的时间、却被在途上限或节奏器拦下时，记一次“网络受限”（见 [`SendLimit`]）：
-    /// 发送端有东西要发、是网络不让发，这时不能算应用受限。会话循环每一拍调用一次。
+    #[must_use]
+    pub fn in_flight_full(&self, now: Time) -> bool {
+        self.admission(now).blocked()
+    }
+
+    /// 实际开编入口。返回同一拍的决策与独立的受限条件，避免跟踪端重问一次。
+    /// 编码器忙时不推进发送端时钟，也不改变应用受限统计。
+    #[must_use]
+    pub fn request_frame(
+        &mut self,
+        now: Time,
+        wanted: bool,
+        encoding: bool,
+        pacer_busy: bool,
+    ) -> Opportunity {
+        if !encoding {
+            self.touch(now);
+        }
+        let state = Opportunity {
+            wanted,
+            encoding,
+            pacer_busy,
+            due: self.due(now),
+            admission: self.admission(now),
+        };
+        if let Decision::Network(block) = state.decision() {
+            let cause = match block {
+                Block::Reference => NetCause::KeyPending,
+                Block::InFlight | Block::Pacer => NetCause::FrameBlocked,
+            };
+            self.net_event(now, cause);
+        }
+        state
+    }
+
+    /// 同步调用时编码器总是可用。与分离编码线程共用同一套判定。
     pub fn frame_gate(&mut self, now: Time, wanted: bool, pacer_busy: bool) -> bool {
-        self.touch(now);
-        if !wanted || !self.due(now) {
-            return false;
-        }
-        let full = self.in_flight_full(now);
-        if full || pacer_busy {
-            self.net_event(
-                now,
-                if self.key_pending() {
-                    NetCause::KeyPending
-                } else {
-                    NetCause::FrameBlocked
-                },
-            );
-        }
-        !full && !pacer_busy
+        self.request_frame(now, wanted, false, pacer_busy)
+            .decision()
+            == Decision::Start
     }
 
     /// 记一次网络受限的原因（进诊断记录的 [`SendLimit`]）。
@@ -2703,6 +2714,22 @@ mod tests {
             tx.last_observation().unwrap().limit,
             SendLimit::Network(NetCause::EncoderDropped)
         );
+    }
+
+    #[test]
+    fn busy_encoder_reports_other_constraints_without_touching_network_accounting() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.on_frame(Time(0), &Screen::new(64, 64, 1), true, 50_000)
+            .unwrap();
+        let before = (tx.clock, tx.net_limited, tx.stats());
+        let slot = tx.request_frame(Time(100_000), true, true, true);
+        assert!(slot.due && slot.pacer_busy && slot.admission.key_pending);
+        assert_eq!(slot.transport(), Some(Block::Reference));
+        assert_eq!(slot.decision(), Decision::Encoding);
+        assert_eq!((tx.clock, tx.net_limited, tx.stats()), before);
+        let blocked = tx.request_frame(Time(100_000), true, false, true);
+        assert_eq!(blocked.decision(), Decision::Network(Block::Reference));
+        assert_eq!(tx.net_limited, Some((Time(100_000), NetCause::KeyPending)));
     }
 
     /// 发送量受谁限制按原因判：有任何网络受限的原因就不算应用受限，500 ms 都没有、发出的量也少才算。

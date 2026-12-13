@@ -5,7 +5,11 @@ mod legacy;
 use crate::encode_time::EncodeTime;
 use crate::{session, world, Action, CodecKind, Outcome, Scenario};
 pub(crate) use clock::Clock;
-use peerdesk_core::{error::Error, media::MediaSender, Time};
+use peerdesk_core::{
+    error::Error,
+    media::admission::{Block, Decision},
+    Time,
+};
 
 pub const RATES: [u32; 5] = [30, 60, 144, 240, 360];
 
@@ -47,28 +51,16 @@ pub struct Replay {
     pub decoded: u32,
 }
 
-/// 只解释实际闸门的返回值。编码线程占用时，发送端没有被询问。
-pub(crate) fn decision(
-    tx: &MediaSender,
-    now: Time,
-    started: bool,
-    busy: bool,
-    wanted: bool,
-) -> &'static str {
-    if started {
-        "start"
-    } else if busy {
-        "encoding"
-    } else if !wanted {
-        "unchanged"
-    } else if !tx.due(now) {
-        "cadence"
-    } else if tx.key_pending() {
-        "key_pending"
-    } else if tx.in_flight_full(now) {
-        "in_flight"
-    } else {
-        "pacer"
+/// 报表仅转写本次决策，不能读取之后的发送端状态。
+pub(crate) fn decision(cause: Decision) -> &'static str {
+    match cause {
+        Decision::Start => "start",
+        Decision::Encoding => "encoding",
+        Decision::Unchanged => "unchanged",
+        Decision::Cadence => "cadence",
+        Decision::Network(Block::Reference) => "key_pending",
+        Decision::Network(Block::InFlight) => "in_flight",
+        Decision::Network(Block::Pacer) => "pacer",
     }
 }
 

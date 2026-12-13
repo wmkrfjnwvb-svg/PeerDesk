@@ -702,26 +702,28 @@ impl<'a> Pair<'a> {
             }
         }
         let frame_us = 1_000_000 / u64::from(self.s.fps.max(1));
-        if self.trace_events && (self.pending || self.tx.wants_frame()) && self.tx.due(now) {
-            if self.tx.key_pending() {
-                self.gate.0 += 1;
-            } else if self.tx.in_flight_full(now) {
-                self.gate.1 += 1;
-            } else if self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us) {
-                self.gate.2 += 1;
-            }
-        }
+        use peerdesk_core::media::admission::{Block, Decision};
         let wanted = self.pending || self.tx.wants_frame();
         let pacer_busy = self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us);
-        // 和产品一样：上一帧还在编码时这一帧不编（产品的 `encoding`，不问 frame_gate）
-        let busy = self.encoding.busy();
-        let started = !busy && self.tx.frame_gate(now, wanted, pacer_busy);
+        let slot = self
+            .tx
+            .request_frame(now, wanted, self.encoding.busy(), pacer_busy);
+        // 保留历史计数，编码忙也能同时观察到传输受限。真正的跳帧原因另记。
+        if self.trace_events && slot.wanted && slot.due {
+            match slot.transport() {
+                Some(Block::Reference) => self.gate.0 += 1,
+                Some(Block::InFlight) => self.gate.1 += 1,
+                Some(Block::Pacer) => self.gate.2 += 1,
+                None => {}
+            }
+        }
+        let started = slot.decision() == Decision::Start;
         if let Some(video_frame) = video {
             self.opportunities.push(motion::Capture {
                 at_us: now.micros(),
                 video_frame,
                 effective_fps: self.tx.fps(),
-                decision: motion::decision(&self.tx, now, started, busy, wanted),
+                decision: motion::decision(slot.decision()),
                 wall_us: None,
                 budget: None,
             });
