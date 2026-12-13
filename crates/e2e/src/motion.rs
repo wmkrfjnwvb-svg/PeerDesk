@@ -24,6 +24,10 @@ pub struct Capture {
     pub at_us: u64,
     pub video_frame: u32,
     pub effective_fps: u32,
+    /// 这一拍已有的调节器状态。未开编也记录，防止只看幸存帧。
+    pub limits: peerdesk_core::governor::FpsLimits,
+    /// 暂不考虑节拍、需求和编码器，当前在途、关键帧和节奏器能否放行。
+    pub transport_ready: bool,
     pub decision: &'static str,
     /// 实际调用编码器的墙钟时间，只用于诊断，不改变仿真时钟。
     pub wall_us: Option<u128>,
@@ -172,6 +176,25 @@ mod run_tests {
             run.outcome.phases.first().ok_or("缺阶段")?.snapshot,
             before.phases.first().ok_or("缺阶段")?.snapshot
         );
+        Ok(())
+    }
+
+    #[test]
+    fn supply_snapshot_includes_blocked_opportunities() -> Result<(), Box<dyn std::error::Error>> {
+        let run = replay(&template(), 30, Mode::Uniform)?;
+        assert!(run
+            .captures
+            .iter()
+            .any(|c| c.decision == "cadence" && c.transport_ready));
+        for c in &run.captures {
+            assert_eq!(c.effective_fps, c.limits.cpu_fps.min(c.limits.fit_fps));
+            if c.decision == "start" {
+                assert!(c.transport_ready);
+            }
+            if matches!(c.decision, "key_pending" | "in_flight" | "pacer") {
+                assert!(!c.transport_ready);
+            }
+        }
         Ok(())
     }
 

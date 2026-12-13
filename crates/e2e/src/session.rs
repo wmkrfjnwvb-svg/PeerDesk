@@ -721,6 +721,8 @@ impl<'a> Pair<'a> {
                 at_us: now.micros(),
                 video_frame,
                 effective_fps: self.tx.fps(),
+                limits: self.tx.fps_limits(),
+                transport_ready: !pacer_busy && !self.tx.in_flight_full(now),
                 decision: motion::decision(&self.tx, now, started, busy, wanted),
                 wall_us: None,
                 budget: None,

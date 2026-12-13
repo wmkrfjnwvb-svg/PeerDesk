@@ -18,9 +18,14 @@ fn quantile<T: ToString>(sorted: &[T], percent: usize) -> String {
         .map_or_else(|| "NA".into(), ToString::to_string)
 }
 
-fn save_captures(dir: &Path, run: &Replay) -> Result<()> {
+fn save_captures(dir: &Path, run: &Replay, identity: &str) -> Result<()> {
     let mut ticks = BufWriter::new(File::create_new(dir.join("captures.csv"))?);
     writeln!(ticks, "captured_us,video_frame,effective_fps,decision,budget_interval_us,link_bps,stale,has_output")?;
+    let mut limits = BufWriter::new(File::create_new(dir.join("limits.csv"))?);
+    writeln!(
+        limits,
+        "template_hash,seed,mode,source_fps,target_fps,captured_us,cpu_fps,fit_fps,transport_ready"
+    )?;
     let mut wall = BufWriter::new(File::create_new(dir.join("wall.csv"))?);
     writeln!(wall, "captured_us,encode_wall_us")?;
     for c in &run.captures {
@@ -38,12 +43,18 @@ fn save_captures(dir: &Path, run: &Replay) -> Result<()> {
             "{},{},{},{},{detail}",
             c.at_us, c.video_frame, c.effective_fps, c.decision
         )?;
+        writeln!(
+            limits,
+            "{identity},{},{},{},{}",
+            c.at_us, c.limits.cpu_fps, c.limits.fit_fps, c.transport_ready
+        )?;
         if let Some(us) = c.wall_us {
             writeln!(wall, "{},{us}", c.at_us)?;
         }
     }
     ticks.flush()?;
     wall.flush()?;
+    limits.flush()?;
     let path = run.outcome.frame_path.as_ref().ok_or("缺逐帧路径")?;
     path.write(BufWriter::new(File::create_new(dir.join("frames.csv"))?))?;
     Ok(())
@@ -152,6 +163,6 @@ fn main() -> Result<()> {
     let dir = Path::new(dir);
     std::fs::create_dir(dir)?;
     let run = replay(s, target, plan)?;
-    save_captures(dir, &run)?;
+    save_captures(dir, &run, &identity)?;
     sample_displays(dir, &run, &identity)
 }
