@@ -1736,7 +1736,7 @@ impl MediaSender {
                     .rate_bps()
                     .saturating_mul(crate::framecc::PACE_PERMILLE.0)
                     / 1000;
-                first_delivery::Prefix::new(pace, self.cfg.max_bps, bytes)
+                first_delivery::Prefix::new(pace, self.cfg.min_bps, self.cfg.max_bps, bytes)
             });
         self.last_frame = frame_id;
         if encoded.key {

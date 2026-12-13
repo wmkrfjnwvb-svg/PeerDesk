@@ -8,6 +8,7 @@ use crate::Time;
 #[derive(Debug)]
 pub(super) struct Prefix {
     pub pace: u64,
+    floor: u64,
     limit: u64,
     window: Window,
     since: Option<Time>,
@@ -26,13 +27,12 @@ impl Prefix {
         }
     }
 
-    pub fn new(rate: u64, max: u64, wire: u64) -> Self {
-        // 不超过会话上限，也不超过一次既有启动探测时长送完整图的速率。
-        let limit = max
-            .min(wire.saturating_mul(8_000_000) / START_PROBE_SPAN_US)
-            .max(1);
+    pub fn new(rate: u64, floor: u64, max: u64, wire: u64) -> Self {
+        // 用一次既有启动探测时长送完整图的速率作为上界，保留配置的上下限。
+        let limit = (wire.saturating_mul(8_000_000) / START_PROBE_SPAN_US).clamp(floor, max);
         Self {
-            pace: rate.min(limit).max(1),
+            pace: rate.clamp(floor, limit),
+            floor,
             limit,
             window: Window::default(),
             since: None,
@@ -66,10 +66,14 @@ impl Prefix {
         if sample.send_us < START_PROBE_SPAN_US {
             return;
         }
-        // 下行比实发多占一个最小测量窗，或有原片失踪时，只采信证据内可交付的速率。
-        if self.loss || sample.receive_us > sample.send_us.saturating_add(MIN_SPAN_US) {
+        // 缺片阻止继续探高。不能按幸存原片的吞吐再扣一次丢包和重传占用。
+        self.constrained |= self.loss;
+        if sample.receive_us > sample.send_us.saturating_add(MIN_SPAN_US) {
             self.constrained = true;
-            self.pace = self.pace.min(bps).max(1);
+            // 用同一批包的两端跨度估计排队增长，不需要对齐两地时钟。
+            let rate = self.pace.saturating_mul(sample.send_us) / sample.receive_us;
+            // 首批同刻的包会缩短发送跨度，实收本身仍是已经送达的证据。
+            self.pace = rate.max(bps).clamp(self.floor, self.pace);
         } else if !self.constrained {
             // 只探下一档。刚起步时同批发出的若干原包不能抬高探测基数。
             self.pace = self
@@ -106,7 +110,7 @@ mod tests {
 
     #[test]
     fn startup_requires_new_originals_after_each_decision() {
-        let mut f = Prefix::new(960_000, 1_500_000, 250_000);
+        let mut f = Prefix::new(960_000, 100_000, 1_500_000, 250_000);
         let good = report(0, 10_000);
         for kind in [
             PacketKind::Probe(3),
@@ -129,7 +133,7 @@ mod tests {
 
     #[test]
     fn missing_tail_waits_at_most_one_more_rtt_without_a_later_receipt() {
-        let mut f = Prefix::new(1_000_000, 30_000_000, 250_000);
+        let mut f = Prefix::new(1_000_000, 100_000, 30_000_000, 250_000);
         let mut packets = report(0, 10_000);
         packets[4].recv_time = None;
         f.observe(Time(245_000), &packets);
@@ -144,12 +148,41 @@ mod tests {
             if packets[1].recv_time == Some(Time(210_000)) {
                 packets[2].recv_time = None;
             }
-            let mut f = Prefix::new(960_000, 30_000_000, 250_000);
+            let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
             f.observe(Time(340_000), &packets);
             assert!(f.pace <= 960_000);
             if packets[1].recv_time == Some(Time(220_000)) {
                 assert!(f.pace <= 480_000);
             }
         }
+    }
+
+    #[test]
+    fn a_delayed_report_cannot_sink_pacing_below_the_session_floor() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        f.observe(Time(245_000), &report(0, 1_000_000));
+        assert_eq!(f.pace, 100_000);
+    }
+
+    #[test]
+    fn a_missing_original_is_not_a_queue_delay() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        let mut packets = report(0, 10_000);
+        packets[2].recv_time = None;
+        f.observe(Time(245_000), &packets);
+        assert_eq!(f.pace, 960_000);
+        f.observe(Time(500_000), &report(250_000, 20_000));
+        assert!(f.pace <= 480_000);
+    }
+
+    #[test]
+    fn initial_batch_does_not_erase_measured_delivery() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        let mut packets = report(0, 12_500);
+        for (packet, sent) in packets.iter_mut().zip([0, 0, 0, 10_000, 30_000]) {
+            packet.sent.send_time = Time(sent);
+        }
+        f.observe(Time(245_000), &packets);
+        assert!(f.pace >= 750_000 && f.pace < 960_000);
     }
 }
