@@ -30,5 +30,6 @@ peerdesk-platform.workspace = true
 workspace = true
 
 [features]
+h264-change-ramp = ["h264-restore-price", "peerdesk-media/h264-change-ramp"]
 h264-restore-evidence = ["peerdesk-core/h264-restore-evidence"]
 h264-restore-price = ["h264-restore-evidence", "peerdesk-core/h264-restore-price"]

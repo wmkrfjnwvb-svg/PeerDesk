@@ -573,6 +573,23 @@ mod tests {
 
     const P720: u64 = 1280 * 720;
 
+    #[cfg(feature = "h264-change-ramp")]
+    #[test]
+    fn first_change_after_saturation_shares_the_motion_ramp() {
+        let mut c = QpControl::new(MAX_QP);
+        c.on_frame(Kind::Key, 14_710, MAX_QP, P720, Coded::Whole(&[1; 16]));
+        c.on_still();
+        let mut moved = [false; 16];
+        moved[0] = true;
+        let change = |mask: &[bool], area| {
+            c.next(Kind::Change, 25_533, 52_815, P720, Some(area), Some(mask))
+        };
+        let floor = MAX_QP - u8::try_from(MAX_DOWN).unwrap();
+        assert_eq!(change(&moved, 63), floor);
+        assert!(change(&[true; 16], 1000) < floor);
+        assert!(c.next(Kind::Refine, 25_533, 52_815, P720, None, None) < floor);
+    }
+
     #[test]
     fn keyframes_fit_the_time_limit() {
         let c = QpControl::new(MAX_QP);
