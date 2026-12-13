@@ -1250,115 +1250,22 @@ impl MediaSender {
         self.encode_hw = hardware;
     }
 
-    // 提前输入借的是一帧的交网机会。编码耗时不算网络已经服务，
-    // 首片真正交网一拍后归还；提前收到这帧的回执则立即归还。
-    fn input_slot_busy(&self, now: Time) -> bool {
-        self.recent.back().is_some_and(|k| {
-            k.following == FollowingCapture::Borrowed
-                && self.flight.contains(k.frame)
-                && k.sent.iter().flatten().min().is_none_or(|first| {
-                    self.input_pending
-                        && now.since(*first) < 1_000_000 / u64::from(self.fps().max(1))
-                })
-        })
-    }
-
-    // 提前输入若经过一轮反馈仍未结算，而紧随的增量帧已经交网，
-    // 最多等到后者自己的回执机会。只合并后续采集，不迟滞静止细化或独立帧修复。
-    fn awaiting_input_receipt(&self, now: Time) -> bool {
-        if !self.input_pending {
-            return false;
+    fn input_window(&self) -> input::Window<'_> {
+        input::Window {
+            recent: &self.recent,
+            flight: &self.flight,
+            last_key: self.last_key,
+            input_pending: self.input_pending,
+            fps: self.fps(),
+            resend_us: self.resend_after_us(),
+            inter_cost: &self.inter_cost,
+            fec: self.fec,
+            resent: &self.resent,
         }
-        let mut pending = self.recent.iter().rev();
-        let (Some(latest), Some(early)) = (pending.next(), pending.next()) else {
-            return false;
-        };
-        if early.following != FollowingCapture::Borrowed
-            || early.frame <= self.last_key
-            || early.frame.checked_add(1) != Some(latest.frame)
-            || !self.flight.contains(early.frame)
-            || !self.flight.contains(latest.frame)
-        {
-            return false;
-        }
-        let wait = self.resend_after_us();
-        early
-            .sent
-            .iter()
-            .flatten()
-            .min()
-            .is_some_and(|&t| now.since(t) >= wait)
-            && latest
-                .sent
-                .iter()
-                .flatten()
-                .min()
-                .is_some_and(|&t| now.since(t) < wait)
-    }
-
-    // 只缩短排在同源修复之后的第一次输入等待。仍受原在途字节、节奏器和帧率限制，
-    // 不改变 key_pending、参考帧、重传与过期判定。新帧一发布就关闭这个机会。
-    fn can_follow_repair(&self, now: Time) -> bool {
-        self.recent.back().is_some_and(|k| {
-            k.frame == self.last_key
-                && k.following == FollowingCapture::NewInput
-                && k.sent.iter().all(Option::is_some)
-                && self.inter_cost.repair_ready(
-                    now,
-                    self.resend_after_us(),
-                    overlap::Recovery::new(
-                        self.fec,
-                        k.sent.len(),
-                        self.flight
-                            .frames()
-                            .find(|f| f.id == k.frame)
-                            .and_then(|f| f.progress.map(|(_, count)| count)),
-                    ),
-                    self.resent
-                        .range((k.frame, 0)..=(k.frame, u16::MAX))
-                        .map(|(_, at)| *at),
-                )
-        })
-    }
-
-    // 恢复帧的确认只结清恢复本身。第一次提前输入尚未结算时，
-    // 后续输入仍允许正常开编，但不能恢复跨帧借用。
-    fn borrowed_input(&self) -> Option<&Kept> {
-        self.recent.iter().find(|kept| {
-            kept.following == FollowingCapture::Borrowed
-                && kept.frame > self.last_key
-                && self.flight.contains(kept.frame)
-        })
     }
 
     fn awaiting_borrowed_input(&self) -> bool {
-        self.borrowed_input().is_some()
-    }
-
-    // 首片真正交网才开始计时。只用当前发送历史和本地需求，不预知下一次输入。
-    fn refinement_window(&self, now: Time, input: &Kept) -> Option<budget::RefinementWindow> {
-        let demand = self.frame_demand(self.input_pending);
-        if !demand.encoder
-            || demand.changed
-            || demand.loss_notice
-            || demand.refresh != Refresh::default()
-            || self.key_pending()
-            || self.recent.back()?.sent.iter().any(Option::is_none)
-        {
-            return None;
-        }
-        let first = *input.sent.iter().flatten().min()?;
-        let payload_bytes = self
-            .recent
-            .iter()
-            .rev()
-            .take_while(|k| k.frame >= input.frame)
-            .fold(0u64, |total, k| total.saturating_add(k.bytes));
-        Some(budget::RefinementWindow {
-            first_frame: input.frame,
-            elapsed_us: now.since(first),
-            payload_bytes,
-        })
+        self.input_window().borrowed_input().is_some()
     }
 
     fn resend_after_us(&self) -> u64 {
@@ -1381,9 +1288,7 @@ impl MediaSender {
             recent,
             self.key_pending(),
         );
-        state.follow_repair = state.key_pending && self.can_follow_repair(now);
-        state.input_slot_busy = self.input_slot_busy(now);
-        state.awaiting_input_receipt = self.awaiting_input_receipt(now);
+        self.input_window().apply_admission(now, &mut state);
         state
     }
 
@@ -1759,16 +1664,8 @@ impl MediaSender {
             self.network.rate_age_us(now),
             self.cfg.policy,
         );
-        // 上一独立帧尚未确认。提前编第一次输入只取一帧的份额，
-        // 继续按实际开编间隔统计，不能再次使用等待期间累积的预算。
-        if self.key_pending() && self.can_follow_repair(now) {
-            plan.borrow_one_frame();
-        } else if let Some(input) = self.borrowed_input() {
-            match self.refinement_window(now, input) {
-                Some(window) => plan.refine_within(window),
-                None => plan.borrow_one_frame(),
-            }
-        }
+        self.input_window()
+            .apply_budget(now, &mut plan, || self.frame_demand(self.input_pending));
         plan
     }
 
