@@ -2167,6 +2167,8 @@ impl H264Encoder {
             pixels,
             coded,
         );
+        #[cfg(feature = "h264-refine-debt")]
+        self.qp.settle_refinement(key_allowed);
         let converged = self.qp.converged();
         self.soft_converged = Some(converged);
         let retry = if retry_us.is_some() {

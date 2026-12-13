@@ -383,6 +383,18 @@ impl QpControl {
         }
     }
 
+    #[cfg(feature = "h264-refine-debt")]
+    pub(crate) fn settle_refinement(&mut self, allowed: u64) {
+        // 用同一帧开编时的发送额度结算。额度内的预测偏差不应收紧下一步。
+        if let (Background::Changed { quote }, Some((actual, _, Kind::Refine))) =
+            (&mut self.background, self.last)
+        {
+            if actual <= allowed {
+                *quote = None;
+            }
+        }
+    }
+
     #[cfg(feature = "h264-motion-cost")]
     fn price_step(&self, estimate: u64) -> u64 {
         let (Background::Changed { quote: Some(raw) }, Some((actual, _, Kind::Refine))) =
@@ -625,6 +637,32 @@ mod tests {
     use super::*;
 
     const P720: u64 = 1280 * 720;
+
+    #[cfg(feature = "h264-refine-debt")]
+    #[test]
+    fn an_underestimate_inside_the_wire_allowance_creates_no_debt() {
+        let mut c = QpControl::new(MAX_QP);
+        c.set_refine_step(Some(200_000));
+        let key = c.key_bytes(P720, 45);
+        c.on_frame(Kind::Key, key, 45, P720, Coded::Whole(&[1; 16]));
+        c.on_frame(
+            Kind::Change,
+            300,
+            45,
+            P720,
+            Coded::Changed(&[true; 16], &[1; 16]),
+        );
+        let bytes = (c.key_bytes(P720, 43) - key) * 3;
+        c.on_frame(Kind::Refine, bytes, 43, P720, Coded::Unchanged);
+        let mut exceeded = c.clone();
+        exceeded.settle_refinement(bytes - 1);
+        assert!(exceeded.price_step(1000) > 1000);
+        c.settle_refinement(bytes);
+        assert_eq!(c.price_step(1000), 1000);
+        c.on_frame(Kind::Refine, bytes, 41, P720, Coded::Unchanged);
+        c.settle_refinement(bytes - 1);
+        assert!(c.price_step(1000) > 1000);
+    }
 
     #[cfg(feature = "h264-motion-cost")]
     #[test]
