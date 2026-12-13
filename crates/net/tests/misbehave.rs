@@ -661,3 +661,6 @@ async fn host_answering_hello_with_nonsense_is_a_protocol_error() {
         .unwrap();
     assert!(result.is_err(), "{result:?}");
 }
+
+#[path = "misbehave/session.rs"]
+mod session;

@@ -635,6 +635,10 @@ mod tests {
         fs::create_dir_all(root.join("d.part")).unwrap();
         assert!(matches!(store.partial_len("d"), Err(Error::Storage(_))));
         assert!(matches!(store.truncate("d", 0), Err(Error::Storage(_))));
+        assert!(
+            matches!(store.discard_partial("d"), Err(Error::Storage(why)) if why.contains("删除"))
+        );
+        assert!(root.join("d.part").is_dir());
         // 父目录位置上是个文件
         fs::write(root.join("file"), b"x").unwrap();
         assert!(matches!(
@@ -876,6 +880,15 @@ mod tests {
             store.probe("t.txt").unwrap(),
             Probe::Refuse(RefuseReason::Symlink)
         );
+        // 即使允许覆盖，提交也不能替换链接；临时内容保留供重试。
+        store.truncate("t.txt", 0).unwrap();
+        store.write("t.txt", 0, b"retry").unwrap();
+        assert!(matches!(
+            store.finish("t.txt", 0, true),
+            Err(Error::Storage(_))
+        ));
+        assert!(root.join("t.txt").is_symlink());
+        assert_eq!(store.read_partial("t.txt", 0, 5).unwrap(), b"retry");
         // 事先放好的 .part 链接
         symlink(outside.join("secret.txt"), root.join("p.txt.part")).unwrap();
         assert_eq!(
@@ -899,5 +912,144 @@ mod tests {
         through.finish("sub/fresh.txt", 0, false).unwrap();
         assert_eq!(fs::read(root.join("sub/fresh.txt")).unwrap(), b"ok");
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn skipped_reasons_preserve_codes_but_not_local_io_details() {
+        for (code, reason) in [
+            (1, SkipReason::NotUtf8),
+            (2, SkipReason::BadChars),
+            (3, SkipReason::TooLong),
+            (4, SkipReason::Symlink),
+            (5, SkipReason::Special),
+        ] {
+            assert_eq!(reason.code(), code);
+            assert_eq!(SkipReason::from_code(code), reason);
+        }
+        let local = SkipReason::Unreadable("本地私有路径".into());
+        assert_eq!(local.code(), 6);
+        for code in [0, local.code(), u8::MAX] {
+            assert_eq!(
+                SkipReason::from_code(code),
+                SkipReason::Unreadable("对方没有说明原因".into())
+            );
+        }
+        assert_eq!(reason_text(RefuseReason::BadName), "名字不能用");
+        let denied = io_reason(&std::io::ErrorKind::PermissionDenied.into());
+        assert_eq!(denied, RefuseReason::NoPermission);
+        assert_eq!(reason_text(denied), NO_PERMISSION);
+        assert_eq!(
+            reason_text(io_reason(&std::io::Error::other("磁盘故障"))),
+            "不能写"
+        );
+    }
+
+    #[test]
+    fn mixed_manifest_counts_empty_dirs_and_preserves_the_last_good_entry() {
+        let mut out = Scan {
+            files: vec![FileMeta {
+                path: "f".into(),
+                size: 1,
+                mtime: 0,
+            }],
+            empty_dirs: (0..MAX_FILES - 2).map(|i| format!("d/{i}")).collect(),
+            ..Scan::default()
+        };
+        note_empty_dir(&mut out, "last").unwrap();
+        assert!(matches!(note_empty_dir(&mut out, "extra"),
+            Err(Error::TooManyItems { len, max }) if len == MAX_FILES + 1 && max == MAX_FILES));
+        assert_eq!(out.empty_dirs.len(), MAX_FILES - 1);
+        assert_eq!(out.empty_dirs.last().map(String::as_str), Some("last"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_records_invalid_entries_without_losing_their_siblings() {
+        use std::os::unix::net::UnixDatagram;
+        let root = temp_dir("scanbad");
+        let dir = root.join("d");
+        fs::create_dir_all(dir.join("bad\u{7}")).unwrap();
+        fs::write(dir.join("ok"), b"ok").unwrap();
+        let socket = UnixDatagram::bind(dir.join("sock")).unwrap();
+        let mut store = FsStore::new(&root);
+        assert_eq!(
+            store.probe("d/sock").unwrap(),
+            Probe::Refuse(RefuseReason::InTheWay)
+        );
+        let deep = "a".repeat(200);
+        let parent = format!("d/{}", vec![deep; 5].join("/"));
+        let long_dir = format!("{parent}/{}", "夹".repeat(10));
+        let long_file = format!("{parent}/{}", "文".repeat(10));
+        fs::create_dir_all(root.join(&long_dir)).unwrap();
+        fs::write(root.join(&long_file), b"x").unwrap();
+        let mut scan = scan_report(&root, "d").unwrap();
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(scan.files.first().unwrap().path, "d/ok");
+        for (path, reason) in [
+            (long_dir, SkipReason::TooLong),
+            (long_file, SkipReason::TooLong),
+            ("d/bad\u{7}".into(), SkipReason::BadChars),
+            ("d/sock".into(), SkipReason::Special),
+        ] {
+            assert!(scan.skipped.contains(&Skipped { path, reason }));
+        }
+        // 列出后、读取前文件消失：只跳过该项，顶层显式选择同一路径则应报错。
+        scan_into(&root, "d/gone", &mut scan, false).unwrap();
+        assert!(
+            matches!(scan.skipped.last(), Some(Skipped { path, reason: SkipReason::Unreadable(why) })
+            if path == "d/gone" && !why.is_empty())
+        );
+        assert!(matches!(
+            scan_report(&root, "d/gone"),
+            Err(Error::Storage(_))
+        ));
+        drop(socket);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_metadata_is_not_a_free_slot_or_zero_length_resume() {
+        let root = temp_dir("namelimit");
+        let long = "x".repeat(256);
+        let mut store = FsStore::new(&root);
+        let refused = Probe::Refuse(RefuseReason::Other);
+        assert_eq!(store.probe(&format!("{long}/file")).unwrap(), refused);
+        let mut bad_root = FsStore::new(root.join(&long));
+        assert_eq!(bad_root.probe("file").unwrap(), refused);
+        // 正式名恰好放得下，但加上 .part 后单段超过文件系统限制。
+        let name = "a".repeat(255);
+        fs::write(root.join(&name), b"keep").unwrap();
+        assert_eq!(store.probe(&name).unwrap(), refused);
+        assert!(
+            matches!(store.partial_len(&name), Err(Error::Storage(why)) if why.contains("查看"))
+        );
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_child_is_skipped_but_unreadable_root_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("denied");
+        let locked = root.join("d/locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(root.join("d/keep"), b"ok").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0)).unwrap();
+        let top = scan_report(&root, "d/locked");
+        let nested = scan_report(&root, "d");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        // 特权账号仍能列目录，只有系统确实拒绝时才有拒绝原因。
+        if let Err(err) = top {
+            assert!(matches!(err, Error::Storage(why) if why.starts_with(NO_PERMISSION)));
+            let report = nested.unwrap();
+            assert_eq!(report.files.first().unwrap().path, "d/keep");
+            assert!(
+                matches!(report.skipped.as_slice(), [Skipped { path, reason: SkipReason::Unreadable(_) }]
+                if path == "d/locked")
+            );
+        }
     }
 }

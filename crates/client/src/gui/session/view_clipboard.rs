@@ -88,9 +88,12 @@ impl SystemClipboard for ViewClipboard {
         self.inner.materialize(clip, dir)
     }
 
-    fn write(&self, clip: &Clip) -> Result<(), String> {
+    fn write(&self, clip: &Clip) -> Result<u64, String> {
+        let epoch = self.mode.epoch();
         self.incoming()?;
-        self.inner.write(clip)
+        let written = self.inner.write(clip)?;
+        // 用写入时的模式映射版本。若期间切到仅观看，下一次轮询仍要重建基线。
+        Ok(self.clock().observe(epoch, written))
     }
 
     fn note(&self, note: ClipNote) {
@@ -178,7 +181,11 @@ mod tests {
         local.copy(Clip::text("after"));
         clip.change_count();
         assert_eq!(clip.read(), Some(Copied::Clip(Clip::text("after"))));
-        assert!(clip.write(&Clip::text("remote")).is_ok());
+        let written = clip.write(&Clip::text("remote"));
+        assert_eq!(written, Ok(clip.change_count()));
         assert_eq!(local.get(), Some(Clip::text("remote")));
+        local.copy(Clip::text("new"));
+        assert_ne!(written, Ok(clip.change_count()));
+        assert_eq!(clip.read(), Some(Copied::Clip(Clip::text("new"))));
     }
 }

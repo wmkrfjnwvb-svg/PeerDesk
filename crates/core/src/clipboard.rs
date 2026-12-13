@@ -909,4 +909,23 @@ mod tests {
         assert_eq!(tx.next_msg(), None);
         assert_eq!(tx.offer(&clip), Offered::Sending);
     }
+
+    #[test]
+    fn file_control_is_rejected_without_corrupting_a_text_transfer() {
+        let mut receiver = Receiver::new(Limits::DEFAULT);
+        let mut sender = Sender::new(Limits::DEFAULT);
+        let clip = Clip::text("hello");
+        assert_eq!(sender.offer(&clip), Offered::Sending);
+        assert_eq!(receiver.on_msg(sender.next_msg().unwrap()), Ok(None));
+        let command = FileAction::Stop { id: 1 }.message().unwrap();
+        assert_eq!(
+            receiver.on_msg(command),
+            Err(Error::Inconsistent("文件控制消息需要单独处理"))
+        );
+        let delivered = drain(&mut sender)
+            .into_iter()
+            .filter_map(|m| receiver.on_msg(m).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(delivered, [Received::Clip(clip)]);
+    }
 }

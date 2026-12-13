@@ -1,6 +1,6 @@
 //! 同一条 QUIC 会话内，从空的 X11 系统剪贴板开始，验证文字、两个方向的文件和右键。
 //! 控制端用内存剪贴板。被控端必须使用临时 Xvfb，不能碰正在使用的桌面。
-use std::sync::Arc;
+use std::sync::{mpsc as sync, Arc, Mutex};
 use std::time::Duration;
 
 use peerdesk_core::auth::Auth;
@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, Notify};
 struct Observed {
     board: Arc<dyn SystemClipboard>,
     ready: Arc<Notify>,
+    copied: Option<Mutex<sync::Receiver<()>>>,
 }
 
 impl SystemClipboard for Observed {
@@ -33,8 +34,17 @@ impl SystemClipboard for Observed {
         self.board.read()
     }
 
-    fn write(&self, clip: &Clip) -> Result<(), String> {
-        self.board.write(clip)
+    fn write(&self, clip: &Clip) -> Result<u64, String> {
+        let written = self.board.write(clip)?;
+        // 文件已对其他应用可见，但同步线程尚未处理写入结果。
+        if let Some(copied) = &self.copied {
+            copied
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
+        Ok(written)
     }
 }
 
@@ -76,6 +86,7 @@ async fn exchange(
     mut app: arboard::Clipboard,
     remote: &MemClipboard,
     tx: &mpsc::Sender<InputEvent>,
+    copied: Option<sync::Sender<()>>,
 ) {
     let window = super::button_window();
     app.set_text("复制文字").unwrap();
@@ -114,6 +125,9 @@ async fn exchange(
     })
     .await;
     app.set_text("复制文字").unwrap();
+    if let Some(copied) = copied {
+        copied.send(()).unwrap();
+    }
     until("交替复制后文字未到达", || {
         remote.get() == Some(Clip::text("复制文字"))
     })
@@ -123,7 +137,18 @@ async fn exchange(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "需要隔离的 Xvfb，写入测试剪贴板并注入右键"]
 async fn empty_x11_clipboard_and_secondary_click_share_a_live_session() {
+    run_session(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "需要隔离的 Xvfb，写入测试剪贴板并注入右键"]
+async fn local_copy_before_remote_write_returns_is_not_lost() {
+    run_session(true).await;
+}
+
+async fn run_session(force_interleaving: bool) {
     super::isolated();
+    let (copied, received) = sync::channel();
     let mut app = arboard::Clipboard::new().unwrap();
     app.clear().unwrap();
     let local = open_clipboard(Box::new(|_| {})).unwrap();
@@ -145,6 +170,7 @@ async fn empty_x11_clipboard_and_secondary_click_share_a_live_session() {
     opts.clipboard = Some(ClipboardHandle(Arc::new(Observed {
         board: local.0,
         ready: ready.clone(),
+        copied: force_interleaving.then(|| Mutex::new(received)),
     })));
     let host_task = tokio::spawn(host::serve(
         server.unwrap().unwrap(),
@@ -175,7 +201,7 @@ async fn empty_x11_clipboard_and_secondary_click_share_a_live_session() {
     tokio::time::timeout(Duration::from_secs(5), ready.notified())
         .await
         .expect("空剪贴板首次轮询未完成");
-    exchange(app, &remote, &tx).await;
+    exchange(app, &remote, &tx, force_interleaving.then_some(copied)).await;
     ctrl_task.abort();
     host_task.abort();
     let _ = tokio::join!(ctrl_task, host_task);

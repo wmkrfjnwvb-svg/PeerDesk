@@ -6,13 +6,13 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use peerdesk_core::clipboard::{Clip, ClipKind};
+use peerdesk_core::clipboard::Clip;
 use peerdesk_net::clipsync::{
     ClipNote, ClipboardHandle, Copied, FileOffer, Sample, SystemClipboard,
 };
 
-use crate::clipboard::poll::{ClipboardReader, PollClipboard};
-use crate::clipboard::{png_to_rgba, unpack_to};
+use crate::clipboard::poll::{ClipboardReader, Content, PollClipboard};
+use crate::clipboard::unpack_to;
 
 /// 剪贴板事件的回调（界面提示用）。
 pub type OnNote = Box<dyn Fn(ClipNote) + Send + Sync>;
@@ -222,36 +222,33 @@ impl SystemClipboard for SystemClip {
         unpack_to(&clip.data, dir)
     }
 
-    fn write(&self, clip: &Clip) -> Result<(), String> {
-        let mut board = self.clipboard();
-        match clip.kind {
-            ClipKind::Text => {
-                let text = std::str::from_utf8(&clip.data).map_err(|e| e.to_string())?;
-                board.set_text(text).map_err(|e| e.to_string())
+    fn write(&self, clip: &Clip) -> Result<u64, String> {
+        let prepare = || {
+            Content::decode(clip, || {
+                std::env::temp_dir().join("PeerDesk-clipboard").join(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis())
+                        .to_string(),
+                )
+            })
+        };
+        let apply = |board: &mut arboard::Clipboard, value| {
+            match value {
+                Content::Text(text) => board.set_text(text),
+                Content::Image(image) => board.set_image(image),
+                Content::Files(paths) => board.set().file_list(&paths),
             }
-            ClipKind::Png => {
-                let (width, height, rgba) = png_to_rgba(&clip.data)?;
-                let image = arboard::ImageData {
-                    width: usize::try_from(width).map_err(|e| e.to_string())?,
-                    height: usize::try_from(height).map_err(|e| e.to_string())?,
-                    bytes: rgba.into(),
-                };
-                board.set_image(image).map_err(|e| e.to_string())
-            }
-            ClipKind::Files => {
-                // 解到临时目录里新建的子目录（每次一个，不覆盖之前粘贴的），剪贴板里放这些文件
-                let dir = std::env::temp_dir()
-                    .join("PeerDesk-clipboard")
-                    .join(format!(
-                        "{}",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis())
-                    ));
-                let top = unpack_to(&clip.data, &dir)?;
-                board.set().file_list(&top).map_err(|e| e.to_string())
-            }
+            .map_err(|e| e.to_string())
+        };
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            // 有系统变化序号的平台沿用系统计数，保留图片格式转换后的防回声行为。
+            apply(&mut self.clipboard(), prepare()?)?;
+            Ok(self.change_count())
         }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        self.inner.write(prepare, apply)
     }
 
     fn note(&self, note: ClipNote) {
