@@ -1260,27 +1260,41 @@ impl MediaSender {
 
     // 恢复帧的确认只结清恢复本身。第一次提前输入尚未结算时，
     // 后续输入仍允许正常开编，但不能恢复跨帧借用。
-    fn awaiting_borrowed_input(&self) -> bool {
-        self.recent.iter().any(|kept| {
+    fn borrowed_input(&self) -> Option<&Kept> {
+        self.recent.iter().find(|kept| {
             kept.following == FollowingCapture::Borrowed
                 && kept.frame > self.last_key
                 && self.flight.contains(kept.frame)
         })
     }
 
-    // 先前的输入仍等真实回执。原片全部离开发送队列且只有同画面细化时，
-    // 用计入排队折扣的正常份额，不再借用输入额度。
-    fn refining_after_departure(&self) -> bool {
+    fn awaiting_borrowed_input(&self) -> bool {
+        self.borrowed_input().is_some()
+    }
+
+    // 首片真正交网才开始计时。只用当前发送历史和本地需求，不预知下一次输入。
+    fn refinement_window(&self, now: Time, input: &Kept) -> Option<budget::RefinementWindow> {
         let demand = self.frame_demand(self.input_pending);
-        demand.encoder
-            && !demand.changed
-            && !demand.loss_notice
-            && demand.refresh == Refresh::default()
-            && !self.key_pending()
-            && self
-                .recent
-                .back()
-                .is_some_and(|last| last.sent.iter().all(Option::is_some))
+        if !demand.encoder
+            || demand.changed
+            || demand.loss_notice
+            || demand.refresh != Refresh::default()
+            || self.key_pending()
+            || self.recent.back()?.sent.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let first = *input.sent.iter().flatten().min()?;
+        let payload_bytes = self
+            .recent
+            .iter()
+            .rev()
+            .take_while(|k| k.frame >= input.frame)
+            .fold(0u64, |total, k| total.saturating_add(k.bytes));
+        Some(budget::RefinementWindow {
+            elapsed_us: now.since(first),
+            payload_bytes,
+        })
     }
 
     fn resend_after_us(&self) -> u64 {
@@ -1687,10 +1701,13 @@ impl MediaSender {
         );
         // 上一独立帧尚未确认。提前编第一次输入只取一帧的份额，
         // 继续按实际开编间隔统计，不能再次使用等待期间累积的预算。
-        if (self.key_pending() && self.can_follow_repair(now))
-            || (self.awaiting_borrowed_input() && !self.refining_after_departure())
-        {
+        if self.key_pending() && self.can_follow_repair(now) {
             plan.borrow_one_frame();
+        } else if let Some(input) = self.borrowed_input() {
+            match self.refinement_window(now, input) {
+                Some(window) => plan.refine_within(window),
+                None => plan.borrow_one_frame(),
+            }
         }
         plan
     }

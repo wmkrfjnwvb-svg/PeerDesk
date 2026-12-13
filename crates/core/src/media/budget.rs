@@ -137,10 +137,27 @@ impl Inputs {
     }
 }
 
+/// 从未确认输入的首次交网到本次开编。只记帧体，画像和纠错已在份额中预留。
+pub(super) struct RefinementWindow {
+    pub elapsed_us: u64,
+    pub payload_bytes: u64,
+}
+
 impl FrameBudget {
     pub(super) fn borrow_one_frame(&mut self) {
         self.frame = self.encoder;
         self.burst_limit = Some(self.frame.bytes);
+    }
+
+    // 只限制静止细化的额外份额。保留常规编码器的一拍和正常的帧上限。
+    pub(super) fn refine_within(&mut self, window: RefinementWindow) {
+        let charge = usize::try_from(window.payload_bytes).unwrap_or(usize::MAX);
+        let left = self
+            .inputs
+            .share(window.elapsed_us)
+            .bytes
+            .saturating_sub(charge);
+        self.frame.bytes = self.frame.bytes.min(left.max(self.encoder.bytes));
     }
 
     fn remaining_us(&self) -> Option<u64> {
