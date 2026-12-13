@@ -120,6 +120,10 @@ struct Span {
 }
 
 impl Span {
+    #[cfg(feature = "h264-arrival-ceiling")]
+    fn arrival_ceiling(&self) -> Option<u64> {
+        None
+    }
     fn sent_at(&mut self, now: Time, pace: u64, size: u32) {
         if self.sent == 0 {
             self.pace = pace;
@@ -847,6 +851,32 @@ impl FrameCc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "h264-arrival-ceiling")]
+    #[test]
+    fn complete_same_departure_uses_receiver_time_not_the_pacer_rate() {
+        let make = |pace, late, tail| {
+            let mut s = Span {
+                known_total: std::num::NonZeroU32::new(3),
+                ..Span::default()
+            };
+            for t in [0, 0, late] {
+                s.sent_at(Time(t), pace, 1000);
+            }
+            for (t, a) in [(0, Some(Time(1000))), (0, Some(Time(9000))), (late, tail)] {
+                s.record(Time(t), a, 1000);
+            }
+            s
+        };
+        let end = Some(Time(16_750));
+        for pace in [5000, 5000000] {
+            let mut s = make(pace, 0, end);
+            assert_eq!(s.arrival_ceiling(), Some(1_000_000));
+            s.known_total = std::num::NonZeroU32::new(4);
+            assert_eq!(s.arrival_ceiling(), None);
+        }
+        assert_eq!(make(5000, 1000, end).arrival_ceiling(), None);
+        assert_eq!(make(5000, 0, None).arrival_ceiling(), None);
+    }
 
     #[test]
     fn declaring_a_packet_count_does_not_create_an_unsent_span() {
