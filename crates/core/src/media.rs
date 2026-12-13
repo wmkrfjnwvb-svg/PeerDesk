@@ -624,6 +624,7 @@ pub struct MediaSender {
     scale: ScalePolicy,
     /// 编码尺寸要变（画面停下后升回原尺寸、控制端窗口变了）：画面不动也要编一帧。
     refresh: Refresh,
+    restore_quote: Option<budget::RestoreQuote>,
     /// 最近发出的关键帧：(帧号, 发出时间)。
     key_sent: Option<(u32, Time)>,
     /// 控制端显示画面的区域（见 [`FrameJob::view`]）。
@@ -707,6 +708,7 @@ impl MediaSender {
             encode_us: 0,
             encode_hw: false,
             refresh: Refresh::default(),
+            restore_quote: None,
             key_sent: None,
             view: None,
             events: Vec::new(),
@@ -1623,6 +1625,7 @@ impl MediaSender {
         let plan = self.frame_budget_at(now);
         let (lost, feedback) = std::mem::take(&mut self.notes);
         self.refresh = Refresh::default();
+        self.restore_quote = None;
         self.input_pending = false;
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
@@ -1649,6 +1652,7 @@ impl MediaSender {
 
     /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
     pub fn delivery_path_changed(&mut self, now: Time) {
+        self.restore_quote = None;
         self.network.path_changed(now);
     }
 
@@ -1678,6 +1682,15 @@ impl MediaSender {
         );
         self.input_window()
             .apply_budget(now, &mut plan, || self.frame_demand(self.input_pending));
+        if self.refresh.restore
+            && !self.refresh.view
+            && !self.input_pending
+            && self.notes.0.is_empty()
+        {
+            if let Some(quote) = self.restore_quote {
+                plan.price_restore(now, quote);
+            }
+        }
         plan
     }
 
@@ -2170,10 +2183,24 @@ impl MediaSender {
         self.adapt_profile(feedback.loss_permille);
         // 画面停下了：半分辨率时在后台送原尺寸的关键帧（补清晰）
         let key_pending = self.key_pending();
-        if self
+        let rate = self.rate_bps();
+        let normal = self
             .scale
-            .on_idle_with_receipt(now, self.rate_bps(), key_pending, clean, payload_bps)
-        {
+            .on_idle_with_receipt(now, rate, key_pending, clean, None);
+        let from_payload = !normal
+            && payload_bps.is_some()
+            && self
+                .scale
+                .on_idle_with_receipt(now, rate, key_pending, clean, payload_bps);
+        if normal || from_payload {
+            if from_payload && cfg!(feature = "h264-restore-price") {
+                self.restore_quote = payload_bps.zip(delivered).map(|(payload_bps, (_, age))| {
+                    budget::RestoreQuote {
+                        payload_bps,
+                        until: now.plus(self.cfg.policy.rate_stale_after_us.saturating_sub(age)),
+                    }
+                });
+            }
             self.refresh.restore = true;
             self.event("编码分辨率升回原尺寸：画面停下了，后台送原尺寸关键帧".to_owned());
         }

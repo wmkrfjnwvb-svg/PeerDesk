@@ -157,7 +157,27 @@ pub struct Refinement {
     pub limit_bytes: usize,
 }
 
+/// 原尺寸恢复有独立依据时不需要报价。只有偿付像素预算用到了完整回执时，
+/// 才在下一次后台开编时按实测有效载荷给编码器设上界。
+#[derive(Clone, Copy)]
+pub(super) struct RestoreQuote {
+    pub payload_bps: u64,
+    pub until: super::Time,
+}
+
 impl FrameBudget {
+    pub(super) fn price_restore(&mut self, now: super::Time, quote: RestoreQuote) {
+        if now > quote.until || self.burst_limit.is_some() || self.encoder_bps <= quote.payload_bps
+        {
+            return;
+        }
+        // 测量的是净视频交付，已包含分片、冗余和往返的代价。不能再扣一次。
+        // 不更改控制器估计、整帧目标、实际帧间隔或节奏器。
+        let bytes = quote.payload_bps / 8 / self.inputs.fps.max(1);
+        self.encoder.bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        self.encoder_bps = bytes.saturating_mul(8).saturating_mul(self.inputs.fps);
+    }
+
     pub(super) fn borrow_one_frame(&mut self) {
         self.frame = self.encoder;
         self.burst_limit = Some(self.frame.bytes);
