@@ -66,15 +66,15 @@ impl Prefix {
         if sample.send_us < START_PROBE_SPAN_US {
             return;
         }
-        // 缺片阻止继续探高。不能按幸存原片的吞吐再扣一次丢包和重传占用。
-        self.constrained |= self.loss;
+        // 缺片只禁止这个窗口探高。后续必须有新交网的一整窗原片，不能复用旧收据。
+        // 若发现排队增长，整张首图不再探高。不能按幸存原片的吞吐再扣一次重传占用。
         if sample.receive_us > sample.send_us.saturating_add(MIN_SPAN_US) {
             self.constrained = true;
             // 用同一批包的两端跨度估计排队增长，不需要对齐两地时钟。
             let rate = self.pace.saturating_mul(sample.send_us) / sample.receive_us;
             // 首批同刻的包会缩短发送跨度，实收本身仍是已经送达的证据。
             self.pace = rate.max(bps).clamp(self.floor, self.pace);
-        } else if !self.constrained {
+        } else if !self.constrained && !self.loss {
             // 只探下一档。刚起步时同批发出的若干原包不能抬高探测基数。
             self.pace = self
                 .pace
@@ -103,7 +103,7 @@ mod tests {
                     frame: Some(1),
                     send_time: Time(send_start + 10_000 * u64::from(i)),
                 },
-                recv_time: Some(Time(200_000 + receive_step * u64::from(i))),
+                recv_time: Some(Time(send_start + 200_000 + receive_step * u64::from(i))),
             })
             .collect()
     }
@@ -184,5 +184,15 @@ mod tests {
         }
         f.observe(Time(245_000), &packets);
         assert!(f.pace >= 750_000 && f.pace < 960_000);
+    }
+
+    #[test]
+    fn fresh_clean_progress_after_missing_packets_can_resume_a_probe() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        let mut packets = report(0, 10_000);
+        packets[2].recv_time = None;
+        f.observe(Time(245_000), &packets);
+        f.observe(Time(500_000), &report(250_000, 10_000));
+        assert!(f.pace > 960_000);
     }
 }
