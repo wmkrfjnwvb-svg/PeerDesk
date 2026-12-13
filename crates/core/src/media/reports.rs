@@ -4,12 +4,17 @@ use super::{MediaReceiver, Time};
 /// 一直没有新包、需要的补片或结算变化时，沿用 v1 的空闲反馈间隔。
 const IDLE_US: u64 = 1_000_000;
 
+// H.264 双端实验。仅媒体数据报有效，与奇偶校验、探测和控制通道分开。
+// 请求再报告一次当前送达边界，不要求重放原始到达记录。
+pub(super) const REQUEST_CONFIRMATION: u8 = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     Settled,
     Received,
     Missing,
     Idle,
+    Confirmation,
 }
 
 #[derive(Debug)]
@@ -27,6 +32,7 @@ pub struct Check {
 #[derive(Debug)]
 pub struct Schedule {
     received: bool,
+    confirm: bool,
     floor: u32,
     last: Time,
 }
@@ -36,6 +42,7 @@ impl Schedule {
     pub const fn new(now: Time) -> Self {
         Self {
             received: false,
+            confirm: false,
             floor: 0,
             last: now,
         }
@@ -51,6 +58,10 @@ impl Schedule {
     pub fn poll(&mut self, rx: &mut MediaReceiver, now: Time) -> Check {
         let (floor, expired) = rx.settle(now);
         let report = self.reason(rx, now, floor).map(|reason| {
+            // 正常的新报告可直接携带肯定结果。新一轮请求必须来自新结算。
+            self.confirm = rx.confirmation_requested.take() == Some(floor)
+                && reason == Reason::Settled
+                && rx.decoded == Some(floor);
             self.received = false;
             self.floor = floor;
             self.last = now;
@@ -69,6 +80,8 @@ impl Schedule {
             Some(Reason::Received)
         } else if rx.wants_nack(now) {
             Some(Reason::Missing)
+        } else if self.confirm && now > self.last && rx.decoded == Some(floor) && rx.reports {
+            Some(Reason::Confirmation)
         } else {
             (now.since(self.last) >= IDLE_US).then_some(Reason::Idle)
         }

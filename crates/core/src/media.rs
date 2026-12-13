@@ -1793,17 +1793,18 @@ impl MediaSender {
             // 按较长的 RS 校验分片头留出空间（异或的短 2 字节，不另算）
             .saturating_sub(RS_PARITY_PREFIX);
         let floor = self.fec_permille();
-        let (max, ratio) = if self.fec == Fec::Rs
+        let protected = self.fec == Fec::Rs
             && job.burst_limit.is_some()
             && !encoded.key
-            && self.codec == Codec::H264
-        {
+            && self.codec == Codec::H264;
+        let dependent = protected && self.awaiting_borrowed_input();
+        let (max, ratio) = if protected {
             let loss = self
                 .last_observation()
                 .map_or(0, |obs| obs.feedback.loss_permille);
             // 预算在开编时锁定。只有发布时仍依赖未结算的提前输入，
             // 才改变本帧分片形状。其余沿用原先的输入纠错比例。
-            if self.awaiting_borrowed_input() {
+            if dependent {
                 protection::input_layout(encoded.payload.len(), max, loss, floor)
             } else {
                 let data = encoded.payload.len().div_ceil(max.max(1)).max(1);
@@ -1833,6 +1834,11 @@ impl MediaSender {
             Fec::Rs => rs_parity_for(&packets, ratio),
         };
         packets.extend(parity);
+        let request = if dependent && self.reports {
+            reports::REQUEST_CONFIRMATION
+        } else {
+            0
+        };
         let out: Vec<Outgoing> = packets
             .into_iter()
             .map(|p| {
@@ -1840,7 +1846,7 @@ impl MediaSender {
                 p.header.encode(&mut body);
                 body.bytes(&p.data);
                 Outgoing {
-                    flags: if p.parity { FLAG_PARITY } else { 0 },
+                    flags: request | if p.parity { FLAG_PARITY } else { 0 },
                     body: body.into_vec(),
                     kind: PacketKind::Media,
                     fragment: Some((p.header.frame_id, p.header.frag_index)),
@@ -2317,6 +2323,7 @@ impl DecodeWorker {
 /// 交出解码任务，由 [`DecodeWorker`] 在解码线程上执行。
 pub struct MediaReceiver {
     rgb_hints: bool,
+    confirmation_requested: Option<u32>,
     rgb_reference: Option<(u32, (u16, u16))>,
     decoder: Option<Box<dyn VideoDecoder>>,
     reassembler: Reassembler,
@@ -2359,6 +2366,7 @@ impl MediaReceiver {
         Self {
             decoder: None,
             rgb_hints: false,
+            confirmation_requested: None,
             rgb_reference: None,
             reassembler: Reassembler::new(deadline_us, 16),
             tracker: DelayTracker::new(now),
@@ -2546,6 +2554,9 @@ impl MediaReceiver {
             parity: flags & FLAG_PARITY != 0,
             data: r.rest().to_vec(),
         };
+        let requested =
+            (self.rgb_hints && self.reports && flags & reports::REQUEST_CONFIRMATION != 0)
+                .then_some(packet.header.frame_id);
         let Some(first) = self.reassembler.push(now, packet)? else {
             return Ok(Vec::new());
         };
@@ -2559,6 +2570,10 @@ impl MediaReceiver {
         for frame in frames {
             if let Some(job) = self.accept(frame, last) {
                 last = Some(job.frame_id);
+                // 只认提出请求的该帧。一个包放行的其他参考不能继承这个请求。
+                if requested == last && job.header.codec == Codec::H264 && !job.header.key {
+                    self.confirmation_requested = last;
+                }
                 jobs.push(job);
             } else {
                 last = None;

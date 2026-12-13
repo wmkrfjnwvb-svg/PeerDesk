@@ -117,6 +117,7 @@ impl Receipts {
                     Reason::Missing => "missing",
                     Reason::Received => "received",
                     Reason::Idle => "idle",
+                    Reason::Confirmation => "confirmation",
                 }
             )?;
         }
