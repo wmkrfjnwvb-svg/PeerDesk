@@ -84,3 +84,45 @@ python3 -IB scripts/h264_debug.py "$tmp/replay" --frame 47 --mermaid
 gzip -dc "$d/06212be-tail.csv.gz" >"$tmp/new.csv"
 python3 -IB scripts/phase_diagnostics.py "$d/7ebd23e5-tail.csv" "$tmp/new.csv" >"$tmp/delta.csv"
 ```
+
+## 等长前缀和贴边的遮挡
+
+[第一版 a1d9ec5](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/a1d9ec5) 只对尺寸与前一帧相同的原始分辨率 H.264 增量帧使用等长前缀。帧头宽高占 4 字节，起始码和非 IDR 切片头占 5 字节。9 字节保存运动信息。接收端从已接纳的紧邻参考取得尺寸，从格式号恢复位移轴、方向和 nal_ref_idc。还原完整前缀后才解析帧头。无参考、缺号或异常字段不能授权复用。发送端无法表达或切片起始格式不支持时保持原码流。接收端不看桌面、动作或质量真值。
+
+```mermaid
+flowchart LR
+    A["相邻帧尺寸与原采集一致"] --> B{"正常非 IDR Annex B 切片？"}
+    B -->|否| C["原帧直发，不使用平移"]
+    B -->|是| D["精确记录位置、宽高与位移"]
+    D --> E{"剩余空间能表示遮挡？"}
+    E -->|否| C
+    E -->|是| F["按重合区边界编码遮挡"]
+    F --> G["原长度分片及纠错"]
+    G --> H{"同一会话和参考链，字段均合法？"}
+    H -->|否| I["拒绝应用"]
+    H -->|是| J["恢复帧头、起始码与切片头后解码"]
+```
+
+00309 滚动第 43 帧真实遮挡为横向 [732,756)、纵向 [446,716)。第一版网格将右、下边界扩大为 765、720。虽未引入不应重用的像素，连续滚动后首张最终位置的图像只有 37.935 dB，达到 38 dB 用时 765.444 ms。
+
+[20e7ad7](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/20e7ad7) 让证据生成与编码使用同一个重合区。贴边区间只记录方向和长度，空间足够时完全恢复边界。内部区间继续向外取整。第 43 帧恢复到 41.567 dB，首次最终位置 38.148 dB，达到 38 dB 用时 624.469 ms。相对第一版等长格式，45 场再改善 107 帧，延长 6 场再改善 53 帧，两组均无逐帧下降。33 项定向通过。
+
+|组别|20e7ad7 相对 ff819f5 实显改善 / 下降|对主表退步 / 缺测|源版本未过|发出字节|
+|---|---:|---:|---:|---:|
+|静态 8|0 / 0|0 / 0|0|13,444,539|
+|短窗 6|8 / 0|0 / 0|6|9,858,158|
+|动作 45|154 / 0|6 / 33|10|74,743,229|
+|移时 24|21 / 0|0 / 60|24|39,740,901|
+|延长 6|80 / 0|23 / 1|0|13,084,529|
+
+五组的实显事件身份和时刻均与 ff819f5 一致。分别用两版 trace 的 `--temporal --departures --encode` 重放六场延长输入，逐场比较 pacing.csv、arrivals.csv、feedback.csv 和 opportunities.csv，四种记录逐字节相同，共 11,182 条发包记录。encode.log 含实际 CPU 耗时，不能据仿真时刻声称计算开销相同。
+
+45 场留下 03598、07304、08303 三条轨迹各一次拖动和滚动的阶段末态退化。其余可比项持平或改善。延长组的切窗仍需两秒以上，六场只有两场在 500 ms 内达到 38 dB。拒绝合入。
+
+```bash
+d=docs/roadmap/evidence/2026-12-13/h264
+for group in early static tail shift actions; do
+  python3 -IB scripts/paired_frame_display.py "$d"/{ff819f5,20e7ad7}-$group-frames.csv.gz
+  python3 -IB scripts/paired_frame_display.py "$d"/{a1d9ec5,20e7ad7}-$group-frames.csv.gz
+done
+```
