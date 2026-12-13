@@ -1,0 +1,11 @@
+ms-09235 seed=12 freezes 0 → 1
+ms-09235 seed=12 max_wait_ms 139.8 → 213.8
+ms-09235 seed=12 probe_bytes 0 → 9600
+ms-09235 seed=12 rate_cuts 19 → 27
+ms-09235 seed=12 rate_deep_cuts 1 → 2
+ms-09235 seed=12 picture_latency_p50_ms 28.7 → 29.0
+ms-09235 seed=12 picture_latency_p95_ms 87.6 → 93.4
+ms-09235 seed=12 frames 557 → 520
+ms-09235 seed=12 sharp_ms[5] 27 → 36
+ms-09235 seed=12 sharp_ms[9] 0 → 36
+10 项退化，拒绝通过

@@ -1,0 +1,12 @@
+ms-09235 seed=12 freezes 0 → 1
+ms-09235 seed=12 max_wait_ms 175.1 → 213.8
+ms-09235 seed=12 probe_bytes 0 → 9600
+ms-09235 seed=12 rate_cuts 25 → 27
+ms-09235 seed=12 rate_deep_cuts 1 → 2
+ms-09235 seed=12 blurry_ms 1717 → 10986
+ms-09235 seed=12 frames 557 → 520
+ms-09235 seed=12 shown_psnr_p10_mean 37.63 → 35.33
+ms-09235 seed=12 sharp_ms[1] 0 → -
+ms-09235 seed=12 sharp_ms[2] 0 → -
+ms-09235 seed=12 sharp_ms[3] 0 → -
+11 项退化，拒绝通过

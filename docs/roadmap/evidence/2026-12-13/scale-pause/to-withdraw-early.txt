@@ -1,0 +1,10 @@
+ms-09235 seed=12 freezes 0 → 1
+ms-09235 seed=12 max_wait_ms 188.9 → 213.8
+ms-09235 seed=12 keyframes 1 → 2
+ms-09235 seed=12 sent_bytes 3488518 → 6303599
+ms-09235 seed=12 retransmitted 122 → 569
+ms-09235 seed=12 net_lost 444 → 746
+ms-09235 seed=12 rate_deep_cuts 0 → 2
+ms-09235 seed=12 picture_latency_p50_ms 28.9 → 29.0
+ms-09235 seed=12 picture_latency_p95_ms 37.2 → 93.4
+9 项退化，拒绝通过
