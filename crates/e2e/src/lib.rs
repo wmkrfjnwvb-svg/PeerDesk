@@ -1194,6 +1194,9 @@ trait Stage {
         None
     }
 
+    #[cfg(feature = "h264-residual-audit")]
+    fn observe_residual(&mut self, _frame_id: u32, _out: &mut residual::Samples) {}
+
     /// 刚显示的第 `frame_id` 帧和它被采集时的源画面比的亮度 PSNR；没有像素或没记过时是 NaN。
     fn shown_psnr(&mut self, _frame_id: u32) -> f64 {
         f64::NAN
@@ -1202,6 +1205,8 @@ trait Stage {
 
 /// 像素版：合成桌面出真像素，编解码器是真的，清晰度按亮度信噪比判。
 struct PixelStage {
+    #[cfg(feature = "h264-residual-audit")]
+    audit: residual::Audit,
     temporal: Option<peerdesk_core::temporal::Filter>,
     desk: RealisticDesktop,
     /// 控制端现在显示的画面。
@@ -1226,6 +1231,18 @@ impl PixelStage {
 }
 
 impl Stage for PixelStage {
+    #[cfg(feature = "h264-residual-audit")]
+    fn observe_residual(&mut self, frame_id: u32, out: &mut residual::Samples) {
+        if let (Some((id, source)), Some(shown), Some(_)) =
+            (self.sources.front(), &self.shown, &self.temporal)
+        {
+            if *id == frame_id {
+                self.audit.observe(frame_id, source, shown);
+                self.audit.drain_into(out);
+            }
+        }
+    }
+
     fn video_at(&mut self, frame: u32) -> Result<bool, Error> {
         self.current = None;
         self.desk.video_at(frame)

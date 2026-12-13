@@ -110,6 +110,14 @@ fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
             log.freshness
                 .write(std::io::BufWriter::new(file))
                 .map_err(|e| e.to_string())?;
+            #[cfg(feature = "h264-residual-audit")]
+            if opts.temporal {
+                let file =
+                    std::fs::File::create(out.join("residual.csv")).map_err(|e| e.to_string())?;
+                log.residual
+                    .write(std::io::BufWriter::new(file))
+                    .map_err(|e| e.to_string())?;
+            }
             if opts.withhold {
                 let file =
                     std::fs::File::create(out.join("withheld.csv")).map_err(|e| e.to_string())?;

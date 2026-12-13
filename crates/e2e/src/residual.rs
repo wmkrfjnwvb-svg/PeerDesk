@@ -1,34 +1,42 @@
 //! 仅用于同一采集源的连续软件 H.264 实显。只输出误差与修正方向的内积。
 use crate::Screen;
-use std::sync::Arc;
+use std::io::{self, Write};
+use std::sync::{Arc, Weak};
 
 #[derive(Debug, Default, Clone)]
 pub struct Audit {
-    previous: Option<(u32, Arc<Screen>, Arc<Screen>)>,
+    previous: Option<(u32, Weak<Screen>, Arc<Screen>)>,
     rows: Vec<Sample>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Sample {
     frame: u32,
+    pixels: usize,
     dot: f64,
     change: f64,
     error: f64,
 }
 
 impl Audit {
+    pub(crate) fn drain_into(&mut self, output: &mut Samples) {
+        output.0.append(&mut self.rows);
+    }
     pub(crate) fn observe(&mut self, id: u32, source: &Arc<Screen>, shown: &Arc<Screen>) {
         if let Some((previous, s, old)) =
             self.previous
-                .replace((id, Arc::clone(source), Arc::clone(shown)))
+                .replace((id, Arc::downgrade(source), Arc::clone(shown)))
         {
             if previous.checked_add(1) == Some(id)
-                && *s == **source
+                && s.ptr_eq(&Arc::downgrade(source))
+                && source.width() == shown.width()
+                && source.height() == shown.height()
                 && shown.width() == old.width()
                 && shown.height() == old.height()
             {
                 let mut sample = Sample {
                     frame: id,
+                    pixels: shown.pixels().len(),
                     ..Sample::default()
                 };
                 for ((&a, &b), &c) in old.pixels().iter().zip(shown.pixels()).zip(source.pixels()) {
@@ -46,6 +54,23 @@ impl Audit {
                 self.rows.push(sample);
             }
         }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Samples(Vec<Sample>);
+
+impl Samples {
+    pub fn write(&self, mut out: impl Write) -> io::Result<()> {
+        writeln!(out, "frame_id,pixels,error_sq,change_sq,error_dot_change")?;
+        for s in &self.0 {
+            writeln!(
+                out,
+                "{},{},{},{},{}",
+                s.frame, s.pixels, s.error, s.change, s.dot
+            )?;
+        }
+        out.flush()
     }
 }
 

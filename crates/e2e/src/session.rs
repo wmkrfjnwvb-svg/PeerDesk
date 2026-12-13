@@ -414,6 +414,8 @@ impl<'a> Pair<'a> {
             ),
             CodecKind::Tile | CodecKind::H264 => (
                 Box::new(PixelStage {
+                    #[cfg(feature = "h264-residual-audit")]
+                    audit: residual::Audit::default(),
                     temporal: s.temporal.then(peerdesk_core::temporal::Filter::default),
                     desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
                     shown: None,
@@ -1319,6 +1321,8 @@ impl<'a> Pair<'a> {
             path.shown(now, frame_id, p, trigger);
             if let Some(log) = &mut path.departures {
                 log.debug.display(now, frame_id, trigger);
+                #[cfg(feature = "h264-residual-audit")]
+                self.stage.observe_residual(frame_id, &mut log.residual);
             }
         }
         self.first_shown_psnr.get_or_insert(p);
