@@ -1200,6 +1200,39 @@ impl MediaSender {
         })
     }
 
+    // 提前输入若经过一轮反馈仍未结算，而紧随的增量帧已经交网，
+    // 最多等到后者自己的回执机会。只合并后续采集，不迟滞静止细化或独立帧修复。
+    fn awaiting_input_receipt(&self, now: Time) -> bool {
+        if !self.input_pending {
+            return false;
+        }
+        let mut pending = self.recent.iter().rev();
+        let (Some(latest), Some(early)) = (pending.next(), pending.next()) else {
+            return false;
+        };
+        if early.following != FollowingCapture::Borrowed
+            || early.frame <= self.last_key
+            || early.frame.checked_add(1) != Some(latest.frame)
+            || !self.flight.contains(early.frame)
+            || !self.flight.contains(latest.frame)
+        {
+            return false;
+        }
+        let wait = self.resend_after_us();
+        early
+            .sent
+            .iter()
+            .flatten()
+            .min()
+            .is_some_and(|&t| now.since(t) >= wait)
+            && latest
+                .sent
+                .iter()
+                .flatten()
+                .min()
+                .is_some_and(|&t| now.since(t) < wait)
+    }
+
     // 只缩短排在同源修复之后的第一次输入等待。仍受原在途字节、节奏器和帧率限制，
     // 不改变 key_pending、参考帧、重传与过期判定。新帧一发布就关闭这个机会。
     fn can_follow_repair(&self, now: Time) -> bool {
@@ -1257,6 +1290,7 @@ impl MediaSender {
         );
         state.follow_repair = state.key_pending && self.can_follow_repair(now);
         state.input_slot_busy = self.input_slot_busy(now);
+        state.awaiting_input_receipt = self.awaiting_input_receipt(now);
         state
     }
 
