@@ -30,6 +30,7 @@ peerdesk-platform.workspace = true
 workspace = true
 
 [features]
+h264-change-clock = ["peerdesk-media/h264-change-clock"]
 h264-refine-audit = ["peerdesk-media/h264-refine-audit"]
 h264-refine-model = ["peerdesk-media/h264-refine-model"]
 

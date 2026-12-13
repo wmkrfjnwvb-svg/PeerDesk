@@ -1377,6 +1377,12 @@ impl H264Encoder {
         self
     }
 
+    #[cfg(feature = "h264-change-clock")]
+    #[must_use]
+    pub fn with_change_clock_for_lab(self) -> Self {
+        self
+    }
+
     /// 在单路软件 H.264 仿真中显式启用相邻细化成本对照。
     #[cfg(feature = "h264-refine-model")]
     #[must_use]
@@ -2913,6 +2919,25 @@ mod tests {
         assert!(!e.stopped());
         e.frame_at = Some(Time(1_000_000 + REFINE_AFTER_US));
         assert!(e.stopped(), "给了时间：按停了多久，不管帧数");
+    }
+
+    #[cfg(feature = "h264-change-clock")]
+    #[test]
+    fn change_clock_tracks_the_last_capture_while_a_dispatch_is_blocked() {
+        use peerdesk_core::media::{encode_job, MediaSender, SenderConfig};
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        let mut encoder = H264Encoder::new(30).with_hardware(fake_none).with_change_clock_for_lab();
+        tx.screen_changed(Time(100_000));
+        tx.screen_changed(Time(133_333));
+        let job = tx.start_frame(Time(166_666), 12000);
+        let frame = Frame::Rgb(Arc::new(picture(320, 192)));
+        encode_job(&mut encoder, &job, &frame, true).unwrap();
+        assert_eq!(encoder.frame_at, Some(Time(166_666)));
+        assert_eq!(encoder.changed_at, Some(Time(133_333)));
+        encoder.frame_at = Some(Time(333_332));
+        assert!(!encoder.stopped());
+        encoder.frame_at = Some(Time(333_333));
+        assert!(encoder.stopped());
     }
 
     #[test]
