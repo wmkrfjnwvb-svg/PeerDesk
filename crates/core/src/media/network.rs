@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use crate::adaptive::Profile;
 use crate::cc::delivery;
 use crate::cc::report::{ArrivalReport, SendHistory, SentPacket};
-use crate::estimator::{FrameMeasure, Observation, RateEstimator};
+use crate::estimator::{FrameMeasure, FrameObservation, Observation, RateEstimator};
 use crate::time::Time;
 
 /// 当前目标与发包节奏可重复读取。两者都不是实测容量。
@@ -26,6 +26,8 @@ pub(super) struct Effects {
 pub(super) struct FeedbackUpdate {
     pub effects: Effects,
     pub frame_bound_bps: Option<u64>,
+    /// 本次新采纳的最新原始样本，和报告里供起探使用的最大下界可以来自不同帧。
+    pub observation: Option<FrameObservation>,
 }
 
 pub(super) struct Network {
@@ -66,6 +68,7 @@ impl Network {
         report: Option<&ArrivalReport>,
         rtt_us: u64,
     ) -> FeedbackUpdate {
+        let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self.history.resolve(report);
             if let Some(window) = &mut self.delivery {
@@ -77,6 +80,7 @@ impl Network {
         FeedbackUpdate {
             effects,
             frame_bound_bps: self.estimator.take_frame_bound(),
+            observation: self.frame_observation().filter(|s| Some(*s) != previous),
         }
     }
 
@@ -165,6 +169,10 @@ impl Network {
 
     pub fn state_line(&self) -> Option<String> {
         self.estimator.state_line()
+    }
+
+    pub fn frame_observation(&self) -> Option<FrameObservation> {
+        self.estimator.frame_observation()
     }
 
     #[cfg(test)]

@@ -83,8 +83,26 @@ fn planned_pace_cannot_reopen_a_repaired_key_even_when_idle() {
 fn late_wide_frame_does_not_overwrite_a_newer_narrow_sample() {
     let mut cc = crate::framecc::FrameCc::new(Profile::WIRELESS, 20_000_000, 100_000, 30_000_000);
     ownership_reported_frame(&mut cc, 1, 20, (0, 480), (20_000, 400), 40_000);
+    // 发送顺序 1、2、3，只有回程上第 2 帧的报告比第 3 帧晚。
+    let mut delayed = Vec::new();
+    for i in 0..20u32 {
+        let sent = SentPacket {
+            seq: 200 + i,
+            send_time: Time(50_000 + u64::from(i) * 480),
+            size: 1_200,
+            kind: PacketKind::Media,
+            frame: Some(2),
+        };
+        cc.on_sent(sent.send_time, &sent);
+        cc.on_frame_packet_count(2, std::num::NonZeroU32::new(20).unwrap());
+        delayed.push(crate::cc::report::PacketResult {
+            sent,
+            recv_time: Some(Time(70_000 + u64::from(i) * 400)),
+        });
+    }
     ownership_reported_frame(&mut cc, 3, 5, (100_000, 20), (120_000, 40_000), 300_000);
-    let late = ownership_reported_frame(&mut cc, 2, 20, (50_000, 480), (70_000, 400), 310_000);
+    cc.on_report(Time(310_000), &delayed, 51_000);
+    let late = cc.take_measures()[0];
     assert_eq!(late.verdict, crate::record::MeasureVerdict::AtLeast);
     let mut sender = ownership_sender_with_completed_key(cc, (640, 360), 3, 350_000, 600_000);
     assert_eq!(
