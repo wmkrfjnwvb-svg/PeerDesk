@@ -1,0 +1,203 @@
+//! H.264 同源恢复实验。仅协商后的两端才可使用紧凑头。
+use crate::screen::Screen;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hint {
+    span: u8,
+    qp: u8,
+}
+
+/// 每个屏幕和授权代各自持有，边界变化时整份丢弃。只接受同步 RGB 编码。
+#[derive(Default, Debug)]
+pub struct Source {
+    previous: Option<(u32, Arc<Screen>)>,
+    span: u8,
+}
+
+impl Source {
+    /// 只计算连续发布且原尺寸像素逐点相等的区间，跳号和回绕均断开。
+    pub fn measure(&mut self, id: u32, rgb: Arc<Screen>, qp: u8) -> Hint {
+        let same = self.previous.as_ref().is_some_and(|(last, old)| {
+            last.checked_add(1) == Some(id) && (Arc::ptr_eq(old, &rgb) || *old == rgb)
+        });
+        self.span = if same {
+            self.span.saturating_add(1).min(127)
+        } else {
+            0
+        };
+        self.previous = Some((id, rgb));
+        Hint {
+            span: self.span,
+            qp,
+        }
+    }
+}
+
+impl Hint {
+    /// 双方均显式开启时复用 H.264 帧头的格式与帧型两字节，保留原尺寸和码流。
+    /// 1sssssss 0qqqqqqk，s 为可回溯帧数，q 为软件 QP，k 为关键帧位。
+    pub(crate) fn pack(self, frame: &mut [u8]) {
+        if let [codec @ 1, key @ 0..=1, ..] = frame {
+            if self.qp <= 51 {
+                *codec = 0x80 | self.span;
+                *key |= self.qp << 1;
+            }
+        }
+    }
+
+    pub(crate) fn unpack(frame: &mut [u8]) -> Option<Self> {
+        let [codec, key, ..] = frame else { return None };
+        let qp = *key >> 1;
+        if *codec & 0x80 == 0 || qp > 51 {
+            return None;
+        }
+        let span = *codec & 0x7f;
+        *codec = 1;
+        *key &= 1;
+        Some(Self { span, qp })
+    }
+}
+
+#[derive(Debug)]
+struct Anchor {
+    id: u32,
+    qp: u8,
+    rgb: Screen,
+}
+
+/// 解码器外的实显滤波。保留同源中量化最轻的一幅原始解码，不对合成图递归滤波。
+#[derive(Default, Debug)]
+pub struct Filter {
+    anchor: Option<Anchor>,
+}
+
+impl Filter {
+    pub fn present(&mut self, id: u32, hint: Option<Hint>, rgb: &Screen) -> Screen {
+        let Some(hint) = hint else {
+            self.anchor = None;
+            return rgb.clone();
+        };
+        if let Some(old) = &self.anchor {
+            let covered = id
+                .checked_sub(old.id)
+                .is_some_and(|n| n > 0 && n <= u32::from(hint.span));
+            let same_size = old.rgb.width() == rgb.width() && old.rgb.height() == rgb.height();
+            if covered && same_size && old.qp < hint.qp {
+                return blend(&old.rgb, rgb, hint.qp - old.qp);
+            }
+        }
+        self.anchor = Some(Anchor {
+            id,
+            qp: hint.qp,
+            rgb: rgb.clone(),
+        });
+        rgb.clone()
+    }
+}
+
+// H.264 的量化步长每增加 6 QP 翻倍。两次重建的误差可能相关，按步长倒数加权。
+// 权重每帧计算一次，像素用定点插值。融合只用于输出，原解码参考不变。
+fn blend(old: &Screen, new: &Screen, delta: u8) -> Screen {
+    // 2^(r/6) 的 Q16 表，r 为 QP 差除以 6 的余数。各架构上取整一致。
+    let steps = [65_536u32, 73_562, 82_570, 92_682, 104_032, 116_772];
+    let base = steps.get(usize::from(delta % 6)).copied().unwrap_or(65_536);
+    let denominator = 65_536 + (base << (delta / 6));
+    let weight = (1024 * 65_536 + denominator / 2) / denominator;
+    let mut out = old.clone();
+    let mut incoming = new.pixels().iter();
+    for y in 0..out.height() {
+        for (a, b) in out.row_mut(0, y, old.width()).iter_mut().zip(&mut incoming) {
+            let channel = |shift: u32| {
+                let left = (*a >> shift) & 255;
+                let right = (*b >> shift) & 255;
+                ((left * (1024 - weight) + right * weight + 512) >> 10) << shift
+            };
+            *a = channel(0) | channel(8) | channel(16);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gray(value: u32) -> Screen {
+        Screen::new(2, 2, value * 0x010101)
+    }
+
+    #[test]
+    fn coarser_repair_uses_both_decodes_only_for_identical_capture() {
+        let mut source = Source::default();
+        let mut filter = Filter::default();
+        let old = source.measure(17, Arc::new(gray(100)), 21);
+        filter.present(17, Some(old), &gray(102));
+        for id in 18..22 {
+            source.measure(id, Arc::new(gray(100)), 19);
+        }
+        let repair = source.measure(22, Arc::new(gray(100)), 51);
+        let shown = filter.present(22, Some(repair), &gray(180));
+        let luma = shown.pixels().first().copied().unwrap() & 255;
+        assert!((103..110).contains(&luma), "显示灰度 {luma}");
+        let fine = source.measure(23, Arc::new(gray(100)), 18);
+        assert_eq!(filter.present(23, Some(fine), &gray(101)), gray(101));
+        let changed = source.measure(24, Arc::new(gray(170)), 51);
+        assert_eq!(filter.present(24, Some(changed), &gray(168)), gray(168));
+    }
+
+    #[test]
+    fn skipped_new_content_cannot_be_bridged_by_a_later_match() {
+        let mut source = Source::default();
+        let mut filter = Filter::default();
+        let first = source.measure(1, Arc::new(gray(10)), 12);
+        filter.present(1, Some(first), &gray(10));
+        source.measure(2, Arc::new(gray(100)), 18);
+        let back = source.measure(3, Arc::new(gray(10)), 42);
+        assert_eq!(filter.present(3, Some(back), &gray(42)), gray(42));
+        let gap = source.measure(5, Arc::new(gray(10)), 51);
+        assert_eq!(gap.span, 0);
+    }
+
+    #[test]
+    fn compact_format_requires_both_ends_and_preserves_payload() {
+        use crate::video::{Codec, FrameHeader};
+        for key in [false, true] {
+            let header = FrameHeader {
+                codec: Codec::H264,
+                key,
+                width: 1440,
+                height: 900,
+            };
+            for span in [0, 1, 127] {
+                for qp in 0..=51 {
+                    let hint = Hint { span, qp };
+                    let mut bytes = header.frame(&[7, 6, 5]);
+                    let old = bytes.clone();
+                    assert_eq!(Hint::unpack(&mut bytes), None);
+                    hint.pack(&mut bytes);
+                    assert!(FrameHeader::parse(&bytes).is_err());
+                    assert_eq!(Hint::unpack(&mut bytes), Some(hint));
+                    assert_eq!(bytes, old);
+                }
+            }
+        }
+        assert_eq!(Hint::unpack(&mut [0xff, 104]), None);
+        assert_eq!(Hint::unpack(&mut [0xff]), None);
+    }
+
+    #[test]
+    fn missing_proof_or_changed_size_discards_old_pixels() {
+        let mut filter = Filter::default();
+        let fine = Hint { span: 0, qp: 12 };
+        let rough = Hint { span: 127, qp: 51 };
+        filter.present(1, Some(fine), &gray(5));
+        assert_eq!(filter.present(2, None, &gray(90)), gray(90));
+        assert_eq!(filter.present(3, Some(rough), &gray(180)), gray(180));
+        filter.present(4, Some(fine), &gray(5));
+        let small = Screen::new(1, 2, 0xff0000);
+        assert_eq!(filter.present(5, Some(rough), &small), small);
+        filter.present(u32::MAX, Some(fine), &gray(5));
+        assert_eq!(filter.present(1, Some(rough), &gray(90)), gray(90));
+    }
+}

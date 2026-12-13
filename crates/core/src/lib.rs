@@ -64,6 +64,7 @@ pub mod signal;
 pub mod sim;
 pub mod stage_feedback;
 pub mod stats;
+pub mod temporal;
 pub mod time;
 pub mod trace;
 pub mod transport;

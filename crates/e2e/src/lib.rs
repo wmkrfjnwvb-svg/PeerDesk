@@ -398,6 +398,8 @@ pub struct Scenario {
     /// 调试：把发送端各模块的决定、每秒的网络控制状态、因为哪个闸门没编帧打到标准错误。
     /// 默认按环境变量 `PEERDESK_EVENTS` 打开。
     pub trace: bool,
+    /// 显式选择同源 H.264 紧凑头与显示滤波实验，默认关闭。
+    pub temporal: bool,
     /// 起步探测（见 `MediaSender::set_start_probe`）。默认打开（和产品一样），环境变量 `PEERDESK_START_PROBE=0` 关掉做对照。
     pub start_probe: bool,
     /// 内容策略（现在只有办公；以后的游戏、电影模式各加场景守住）。
@@ -424,6 +426,7 @@ impl Scenario {
             codec: default_codec(std::env::var_os("PEERDESK_E2E_CODEC").as_deref()),
             pacing: peerdesk_core::pacer::enabled(),
             fec: fec_from(std::env::var_os("PEERDESK_FEC").as_deref()),
+            temporal: false,
             trace: std::env::var_os("PEERDESK_EVENTS").is_some(),
             start_probe: std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0"),
             ..Self::fixed(name, phases)
@@ -449,6 +452,7 @@ impl Scenario {
             estimator: EstimatorKind::PRODUCT,
             pacing: false,
             fec: peerdesk_core::transport::Fec::Rs,
+            temporal: false,
             trace: false,
             start_probe: true,
             policy: ContentPolicy::OFFICE,
@@ -1181,6 +1185,7 @@ trait Stage {
 
 /// 像素版：合成桌面出真像素，编解码器是真的，清晰度按亮度信噪比判。
 struct PixelStage {
+    temporal: Option<peerdesk_core::temporal::Filter>,
     desk: RealisticDesktop,
     /// 控制端现在显示的画面。
     shown: Option<Screen>,
@@ -1265,7 +1270,10 @@ impl Stage for PixelStage {
             .on_datagram(now, header.send_time, header.seq, header.flags, body)
             .ok()
             .flatten()?;
-        self.shown = Some(frame.screen.clone());
+        self.shown = Some(match &mut self.temporal {
+            Some(filter) => filter.present(frame.frame_id, frame.hint, frame.screen),
+            None => frame.screen.clone(),
+        });
         Some(frame.frame_id)
     }
 

@@ -322,6 +322,7 @@ struct Pair<'a> {
     fb_seq: u32,
     overall_wait: u64,
     features: Vec<FeatureRow>,
+    source_history: Option<peerdesk_core::temporal::Source>,
     quality: Option<quality::Trace>,
     frame_path: Option<frame_path::FramePath>,
     trace_events: bool,
@@ -407,6 +408,7 @@ impl<'a> Pair<'a> {
             ),
             CodecKind::Tile | CodecKind::H264 => (
                 Box::new(PixelStage {
+                    temporal: s.temporal.then(peerdesk_core::temporal::Filter::default),
                     desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
                     shown: None,
                     current: None,
@@ -448,6 +450,17 @@ impl<'a> Pair<'a> {
             ),
             (None, _) => (MediaReceiver::detached(Time::ZERO, cfg.deadline_us), None),
         };
+        if s.temporal {
+            if s.codec != CodecKind::H264
+                || decoding.is_some()
+                || matches!(encoding, Encoding::Inline)
+            {
+                return Err(Error::InvalidArgument(
+                    "同源对照需要 H.264、非零编码时钟和同步解码",
+                ));
+            }
+            rx.enable_rgb_hints();
+        }
         rx.set_keyframe_grace(s.codec.is_h264());
         rx.set_fec(s.fec);
         tx.set_fec(s.fec);
@@ -492,6 +505,7 @@ impl<'a> Pair<'a> {
             features: Vec::new(),
             frame_path: (s.trace && s.codec == CodecKind::H264)
                 .then(frame_path::FramePath::default),
+            source_history: s.temporal.then(peerdesk_core::temporal::Source::default),
             quality: (s.trace && s.codec == CodecKind::H264).then(quality::Trace::default),
             trace_events: s.trace,
             trace: Vec::new(),
@@ -813,9 +827,19 @@ impl<'a> Pair<'a> {
         if let (Some(path), Some(encoded)) = (&mut self.frame_path, &pending.encoded) {
             path.encoded(self.now, &pending.job, encoded, pending.timing);
         }
-        let out = self
-            .tx
-            .finish_frame(self.now, &pending.job, pending.encoded, pending.refine)?;
+        let hint = match (&mut self.source_history, &pending.input, &pending.encoded) {
+            (Some(history), CapturedInput::Pixels(rgb), Some(encoded)) => encoded
+                .qp
+                .map(|qp| history.measure(pending.job.frame_id, Arc::clone(rgb), qp)),
+            _ => None,
+        };
+        let out = self.tx.finish_with_hint(
+            self.now,
+            &pending.job,
+            pending.encoded,
+            pending.refine,
+            hint,
+        )?;
         self.counter.after(self.tx.rate_bps(), self.tx.fps());
         if let Some(j) = self.journal.as_mut() {
             j.completed(

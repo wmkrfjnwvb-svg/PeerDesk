@@ -2194,6 +2194,7 @@ mod tests {
         let (mut b, _) = backend(FakeConfig::like_openh264());
         let mut worker = DecodeWorker::new(Box::new(FakeDecoder::new()));
         let job = |frame_id: u32, (header, data): (FrameHeader, Vec<u8>)| DecodeJob {
+            hint: None,
             frame_id,
             ref_frame: if header.key {
                 frame_id

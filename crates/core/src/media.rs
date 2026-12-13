@@ -25,6 +25,7 @@ use crate::policy::ContentPolicy;
 use crate::proto::{VideoHeader, MAX_DATAGRAM};
 use crate::scale::ScalePolicy;
 use crate::screen::Screen;
+use crate::temporal::Hint;
 use crate::time::Time;
 use crate::transport::{
     fragment, parity_for, rs_parity_for, Fec, Reassembler, VideoPacket, PROGRESS, RS_PARITY_PREFIX,
@@ -1552,6 +1553,18 @@ impl MediaSender {
         encoded: Option<EncodedFrame>,
         refine: bool,
     ) -> Result<Vec<Outgoing>, Error> {
+        self.finish_with_hint(now, job, encoded, refine, None)
+    }
+
+    /// 仅供两端都选择紧凑帧头的 H.264 RGB 同源对照。普通会话使用 finish_frame。
+    pub fn finish_with_hint(
+        &mut self,
+        now: Time,
+        job: &FrameJob,
+        encoded: Option<EncodedFrame>,
+        refine: bool,
+        hint: Option<Hint>,
+    ) -> Result<Vec<Outgoing>, Error> {
         self.touch(now);
         self.refine = refine;
         let encode_us = std::mem::take(&mut self.encode_us);
@@ -1625,6 +1638,10 @@ impl MediaSender {
             // 按较长的 RS 校验分片头留出空间（异或的短 2 字节，不另算）
             .saturating_sub(RS_PARITY_PREFIX);
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
+        // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
+        if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
+            hint.pack(&mut first.data);
+        }
         let data_count = packets.len();
         if let (Some(ring), Ok((header, _))) = (
             &mut self.stage_identities,
@@ -2122,6 +2139,8 @@ pub struct ReceiverStats {
 /// 接收端交出的一帧画面。
 #[derive(Debug)]
 pub struct Shown<'a> {
+    /// 解码成功的这一帧自带的同源证据。
+    pub hint: Option<Hint>,
     /// 帧号。
     pub frame_id: u32,
     /// 是否关键帧。
@@ -2133,6 +2152,7 @@ pub struct Shown<'a> {
 /// 交给解码线程的一帧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeJob {
+    pub hint: Option<Hint>,
     /// 真实分片参考与本机组装完成时刻；不是SPS尺寸或跨机钟。
     pub ref_frame: u32,
     pub assembled_at: Time,
@@ -2202,6 +2222,7 @@ impl DecodeWorker {
 /// 或者解码器放在别的线程（[`MediaReceiver::detached`]），[`MediaReceiver::on_datagram_deferred`]
 /// 交出解码任务，由 [`DecodeWorker`] 在解码线程上执行。
 pub struct MediaReceiver {
+    rgb_hints: bool,
     decoder: Option<Box<dyn VideoDecoder>>,
     reassembler: Reassembler,
     tracker: DelayTracker,
@@ -2242,6 +2263,7 @@ impl MediaReceiver {
     pub fn detached(now: Time, deadline_us: u64) -> Self {
         Self {
             decoder: None,
+            rgb_hints: false,
             reassembler: Reassembler::new(deadline_us, 16),
             tracker: DelayTracker::new(now),
             metrics: ReceiverMetrics::new(),
@@ -2264,6 +2286,11 @@ impl MediaReceiver {
     #[must_use]
     pub const fn stats(&self) -> ReceiverStats {
         self.stats
+    }
+
+    /// 只在双方已选用 H.264 紧凑帧头的实验中打开。默认仍严格按原帧头解析。
+    pub fn enable_rgb_hints(&mut self) {
+        self.rgb_hints = true;
     }
 
     /// 最近显示的画面。
@@ -2321,7 +2348,7 @@ impl MediaReceiver {
                     self.log.delivered(job.frame_id);
                     if picture.is_some() {
                         self.stats.decoded = self.stats.decoded.saturating_add(1);
-                        shown = Some((job.frame_id, job.header.key));
+                        shown = Some((job.frame_id, job.header.key, job.hint));
                     }
                 }
                 Err(_) => {
@@ -2334,11 +2361,14 @@ impl MediaReceiver {
             }
         }
         let screen = decoder.screen();
-        Ok(shown.zip(screen).map(|((frame_id, key), screen)| Shown {
-            frame_id,
-            key,
-            screen,
-        }))
+        Ok(shown
+            .zip(screen)
+            .map(|((frame_id, key, hint), screen)| Shown {
+                hint,
+                frame_id,
+                key,
+                screen,
+            }))
     }
 
     /// 解码器放在别的线程时用：收齐帧、而且接得上时，返回交给解码线程的任务（按顺序，可能几帧一起：
@@ -2427,7 +2457,11 @@ impl MediaReceiver {
     }
 
     /// 收齐的一帧：记计数；接在 `last`（前一个交给解码器的帧）后面能解时返回解码任务，否则记为没送达。
-    fn accept(&mut self, frame: crate::transport::Frame, last: Option<u32>) -> Option<DecodeJob> {
+    fn accept(
+        &mut self,
+        mut frame: crate::transport::Frame,
+        last: Option<u32>,
+    ) -> Option<DecodeJob> {
         let took = frame.completed.since(frame.first_seen);
         self.stats.assembled = self.stats.assembled.saturating_add(1);
         self.stats.assembly_us_sum = self.stats.assembly_us_sum.saturating_add(took);
@@ -2436,6 +2470,11 @@ impl MediaReceiver {
             .stats
             .video_bytes
             .saturating_add(u64::try_from(frame.data.len()).unwrap_or(u64::MAX));
+        let hint = if self.rgb_hints {
+            Hint::unpack(&mut frame.data)
+        } else {
+            None
+        };
         let Ok((fh, data)) = FrameHeader::parse(&frame.data) else {
             self.stats.bad = self.stats.bad.saturating_add(1);
             self.log.advance(frame.frame_id);
@@ -2453,6 +2492,7 @@ impl MediaReceiver {
             return None;
         }
         Some(DecodeJob {
+            hint,
             ref_frame: frame.ref_frame,
             assembled_at: frame.completed,
             frame_id: frame.frame_id,
