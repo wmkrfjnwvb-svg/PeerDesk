@@ -5420,6 +5420,65 @@ mod tests {
 
     /// “这一帧还活着”和“要重传”是两个信号：接收端报进度，发送端按进度增加刷新这一帧的存活时间，
     /// 进度标记不当成重传请求；对端是老版本时不发进度。
+    #[cfg(feature = "h264-progress-tail")]
+    mod progress_tail {
+        use super::*;
+
+        fn sender() -> MediaSender {
+            let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+            tx.set_probe_ids(true);
+            tx.set_reports(true);
+            let job = tx.start_frame(Time::ZERO, 40_000);
+            let out = tx
+                .finish_frame(
+                    Time::ZERO,
+                    &job,
+                    Some(ownership_key_payload(4_000, (640, 360))),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(out.len(), 4);
+            for (seq, packet) in (0u32..).zip(&out) {
+                tx.on_packet_sent(Time::ZERO, seq, packet);
+            }
+            tx
+        }
+
+        fn request(tx: &mut MediaSender, now: u64, count: u16, parts: &[u16]) -> Vec<u16> {
+            let mut marks = vec![(1, PROGRESS | count)];
+            marks.extend(parts.iter().map(|&i| (1, i)));
+            let body = encode_feedback_v2(&Feedback::default(), &marks, None);
+            tx.on_feedback_datagram(Time(now), &body)
+                .unwrap()
+                .iter()
+                .filter_map(|p| p.fragment.map(|(_, i)| i))
+                .collect()
+        }
+
+        #[test]
+        fn growing_prefix_delays_only_this_request_and_preserves_liveness() {
+            let mut tx = sender();
+            assert!(request(&mut tx, 30_000, 1, &[]).is_empty());
+            assert!(request(&mut tx, 60_000, 2, &[2, 3]).is_empty());
+            let state = tx.pending_frames().next().unwrap();
+            assert_eq!(state.progress, Some((Time(60_000), 2)));
+            assert_eq!(state.requested, Some(Time(60_000)));
+            assert_eq!(tx.stats().nack_requests, 2);
+            assert_eq!(request(&mut tx, 80_000, 2, &[2, 3]), [2, 3]);
+        }
+
+        #[test]
+        fn first_report_holes_and_truncated_requests_still_get_repairs() {
+            let mut first = sender();
+            assert_eq!(request(&mut first, 60_000, 2, &[2, 3]), [2, 3]);
+            for wanted in [&[1, 3][..], &[2][..]] {
+                let mut tx = sender();
+                request(&mut tx, 30_000, 1, &[]);
+                assert_eq!(request(&mut tx, 60_000, 2, wanted), wanted);
+            }
+        }
+    }
+
     #[test]
     fn progress_marks_keep_a_frame_alive_without_asking_for_retransmits() {
         let screen = Screen::new(64, 64, 1);
