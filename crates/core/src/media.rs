@@ -1316,16 +1316,23 @@ impl MediaSender {
         kept.layout?.remaining(kept.packets.len(), count)
     }
 
-    /// 只读在途快照。下限取上个发布间隔的预算，不预支本次额度。
+    /// 预览新画面的在途约束。实际开编按当次生产者的需求统一判定。
     #[must_use]
     pub fn admission(&self, now: Time) -> Admission {
+        self.admission_for(now, true)
+    }
+
+    fn admission_for(&self, now: Time, _changed: bool) -> Admission {
         let recent = self
             .flight
             .recent_bytes(now, Admission::recent_us(self.rtt_us));
         #[cfg(feature = "h264-flight-progress")]
-        let recent = self
-            .partial_charge(now)
-            .map_or(recent, |bytes| recent.min(bytes));
+        let recent = if _changed {
+            self.partial_charge(now)
+                .map_or(recent, |bytes| recent.min(bytes))
+        } else {
+            recent
+        };
         let mut state = Admission::new(
             self.rtt_us,
             self.rate_bps(),
@@ -1342,8 +1349,7 @@ impl MediaSender {
         self.admission(now).blocked()
     }
 
-    /// 实际开编入口。返回同一拍的决策与独立的受限条件，避免跟踪端重问一次。
-    /// 编码器忙时不推进发送端时钟，也不改变应用受限统计。
+    /// 兼容只有请求标志的调用。没有新输入证据时按普通编码请求处理。
     #[must_use]
     pub fn request_frame(
         &mut self,
@@ -1352,15 +1358,32 @@ impl MediaSender {
         encoding: bool,
         pacer_busy: bool,
     ) -> Opportunity {
+        let demand = Demand {
+            encoder: wanted,
+            ..Demand::default()
+        };
+        self.request_demand(now, demand, encoding, pacer_busy)
+    }
+
+    /// 实际开编入口。按同一拍的需求计算，并返回独立的受限条件。
+    /// 编码器忙时不推进发送端时钟，也不改变应用受限统计。
+    #[must_use]
+    pub fn request_demand(
+        &mut self,
+        now: Time,
+        demand: Demand,
+        encoding: bool,
+        pacer_busy: bool,
+    ) -> Opportunity {
         if !encoding {
             self.touch(now);
         }
         let state = Opportunity {
-            wanted,
+            wanted: demand.wanted(),
             encoding,
             pacer_busy,
             due: self.due(now),
-            admission: self.admission(now),
+            admission: self.admission_for(now, demand.changed),
         };
         if let Decision::Network(block) = state.decision() {
             let cause = match block {
@@ -4994,6 +5017,27 @@ mod tests {
             let admission = tx.admission(Time(110_000));
             assert_eq!(admission.recent_bytes, 7 * 400);
             assert!(tx.flight.contains(2));
+        }
+
+        #[test]
+        fn fresh_progress_is_for_new_content_only() {
+            let mut tx = pending();
+            let mut ask = |changed| {
+                tx.request_demand(
+                    Time(110_000),
+                    Demand {
+                        changed,
+                        encoder: true,
+                        ..Demand::default()
+                    },
+                    false,
+                    false,
+                )
+                .admission
+                .recent_bytes
+            };
+            assert_eq!(ask(true), 2_800);
+            assert_eq!(ask(false), 10_180);
         }
 
         #[test]
