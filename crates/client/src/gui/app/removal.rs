@@ -77,10 +77,17 @@ impl App {
                 .delete_group(id, now)
                 .map(|()| Some(s.group_deleted)),
             Target::Device(id) => {
-                let Some(addr) = self.book.device(id).map(|d| d.addr.clone()) else {
+                let Some((addr, peer)) = self
+                    .book
+                    .device(id)
+                    .map(|d| (d.addr.clone(), d.fingerprint.clone()))
+                else {
                     return;
                 };
                 self.book.forget(id, now).map(|()| {
+                    if super::super::display_preferences::forget(&self.data_dir, &peer).is_err() {
+                        log::warn!("删除本机设备显示偏好失败");
+                    }
                     if self.reason_of == Some(id) {
                         self.reason_of = None;
                     }

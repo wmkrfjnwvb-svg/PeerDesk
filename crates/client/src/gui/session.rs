@@ -3,6 +3,7 @@
 //! 界面线程和会话线程之间只有通道：会话线程发事件过来并请求重绘，界面每帧取走；
 //! 界面通过句柄发输入、断开或停止。句柄被丢弃时会话自己结束。
 
+mod display;
 mod first_picture;
 mod monitors;
 mod view_clipboard;
@@ -988,12 +989,14 @@ struct PendingPicture {
     startup: first_picture::FirstPicture,
     received: super::stats::FpsMeter,
     connection: u64,
+    peer: Option<peerdesk_net::identity::DisplayKey>,
     picture: Option<Picture>,
 }
 
 /// 最新一帧画面，界面取走后清空。存解码器给的格式（NV12 或 RGB），界面在显卡上转颜色。
 #[derive(Debug, Default)]
 pub struct FrameSlot {
+    display: display::Requests,
     host_view_only: AtomicBool,
     image: Mutex<PendingPicture>,
     monitors: Mutex<(Option<Monitor>, Vec<Monitor>)>,
@@ -1047,8 +1050,14 @@ impl FrameSlot {
     }
 
     /// 会话线程在发布 Connected 之前切换编号。旧窗口可能已收完事件、还没取帧。
-    fn begin_connection(&self) {
+    fn begin_connection(&self, peer: &str) {
         let mut image = self.image.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = peerdesk_net::identity::DisplayKey::for_peer(peer);
+        // 同设备换路保留请求。陌生或无法识别的对端在订阅前就拿到默认值。
+        if image.connection != 0 && (key.is_none() || image.peer != key) {
+            self.display.reset();
+        }
+        image.peer = key;
         image.connection = image.connection.wrapping_add(1);
         image.startup.connect(Instant::now());
         image.picture = None;
@@ -1110,10 +1119,6 @@ struct GuiSink {
     repaint: Repaint,
     /// 声音开关（助手里切换，默认关）；重连后的新会话也看同一个开关。
     sound: watch::Receiver<bool>,
-    /// 显示画面的区域（像素，0×0 表示不限）：被控端按这个大小编码；重连后的新会话也看它。
-    view: watch::Receiver<(u16, u16)>,
-    view_fps: watch::Receiver<ViewFps>,
-    view_picture: watch::Receiver<ViewPicture>,
     /// 当前连接（对方支持文件管理时有），文件管理在上面开浏览流；重连后换成新连接。
     files: FilesLink,
 }
@@ -1141,12 +1146,12 @@ impl ScreenSink for GuiSink {
     }
 
     fn view_picture(&mut self) -> Option<watch::Receiver<ViewPicture>> {
-        Some(self.view_picture.clone())
+        Some(self.slot.display.picture.subscribe())
     }
 
     fn view_fps(&mut self) -> Option<watch::Receiver<ViewFps>> {
         self.slot.view_fps.store(true, Ordering::Relaxed);
-        Some(self.view_fps.clone())
+        Some(self.slot.display.rate.subscribe())
     }
 
     fn view_limit_supported(&mut self, supported: bool) {
@@ -1293,9 +1298,6 @@ pub struct ViewHandle {
     stop: watch::Sender<bool>,
     slot: Arc<FrameSlot>,
     sound: watch::Sender<bool>,
-    view: watch::Sender<(u16, u16)>,
-    view_fps: watch::Sender<ViewFps>,
-    view_picture: watch::Sender<ViewPicture>,
     files: FilesLink,
     meter: Arc<VisitMeter>,
     switch: Arc<PathSwitch>,
@@ -1352,38 +1354,39 @@ impl ViewHandle {
         let _ = self.sound.send(on);
     }
 
+    /// 画面窗口仍处理旧事件时，后台可能已切到下一条连接。和换路在同一把锁内核对。
+    pub(super) fn edit_display(&self, connection: u64, edit: impl FnOnce(&Self)) -> bool {
+        let image = self
+            .slot
+            .image
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if image.connection != connection {
+            return false;
+        }
+        edit(self);
+        true
+    }
+
     pub(super) fn view_picture(&self) -> ViewPicture {
-        *self.view_picture.borrow()
+        *self.slot.display.picture.borrow()
     }
 
     pub(super) fn set_view_picture(&self, request: ViewPicture) {
-        let _ = self.view_picture.send_if_modified(|current| {
-            let changed = *current != request;
-            *current = request;
-            changed
-        });
+        display::update(&self.slot.display.picture, request);
     }
 
-    /// 希望本次观看采用的帧率上限，换路时由新连接重新协商。
     pub(super) fn view_fps(&self) -> ViewFps {
-        *self.view_fps.borrow()
+        *self.slot.display.rate.borrow()
     }
 
     pub(super) fn set_view_fps(&self, request: ViewFps) {
-        let _ = self.view_fps.send_if_modified(|current| {
-            let changed = *current != request;
-            *current = request;
-            changed
-        });
+        display::update(&self.slot.display.rate, request);
     }
 
     /// 显示画面的区域变了（像素；0×0 表示不限，例如“原始大小”）。被控端按它编码。
     pub fn set_view(&self, size: (u16, u16)) {
-        let _ = self.view.send_if_modified(|v| {
-            let changed = *v != size;
-            *v = size;
-            changed
-        });
+        display::update(&self.slot.display.size, size);
     }
 
     /// 文件管理用的连接：已连上、对方支持文件管理时有。
@@ -1522,9 +1525,6 @@ pub(super) fn start_view_in_mode(
     };
     let emitter = Emitter { tx, repaint };
     let (sound, sound_rx) = watch::channel(false);
-    let (view, view_rx) = watch::channel((0, 0));
-    let (view_fps, fps_rx) = watch::channel(ViewFps::Adaptive);
-    let (view_picture, picture_rx) = watch::channel(ViewPicture::default());
     let files = FilesLink::default();
     let meter = Arc::new(VisitMeter::new());
     let switch = Arc::new(PathSwitch::new());
@@ -1548,9 +1548,6 @@ pub(super) fn start_view_in_mode(
         slot: Arc::clone(&slot),
         repaint: Arc::clone(&emitter.repaint),
         sound: sound_rx,
-        view: view_rx,
-        view_fps: fps_rx,
-        view_picture: picture_rx,
         files: Arc::clone(&files),
     };
     let task = view_main(
@@ -1573,9 +1570,6 @@ pub(super) fn start_view_in_mode(
         stop,
         slot,
         sound,
-        view,
-        view_fps,
-        view_picture,
         files,
         meter,
         switch,
@@ -1673,8 +1667,8 @@ impl ViewEnv for GuiEnv {
     }
 
     fn event(&self, event: viewer::ViewEvent) {
-        if matches!(event, viewer::ViewEvent::Connected { .. }) {
-            self.sink.slot.begin_connection();
+        if let viewer::ViewEvent::Connected { peer, .. } = &event {
+            self.sink.slot.begin_connection(peer);
         }
         self.ev.send(ViewEvent::from(event));
     }
@@ -1711,7 +1705,7 @@ impl ViewEnv for GuiEnv {
     }
 
     fn view(&self) -> Option<watch::Receiver<(u16, u16)>> {
-        Some(self.sink.view.clone())
+        Some(self.sink.slot.display.size.subscribe())
     }
 
     fn on_link(&self) -> Option<LinkHook> {
@@ -1749,9 +1743,6 @@ impl ViewHandle {
                 ..FrameSlot::default()
             }),
             sound: watch::channel(false).0,
-            view: watch::channel((0, 0)).0,
-            view_fps: watch::channel(ViewFps::Adaptive).0,
-            view_picture: watch::channel(ViewPicture::default()).0,
             files: FilesLink::default(),
             meter: Arc::new(VisitMeter::new()),
             switch: Arc::new(PathSwitch::new()),

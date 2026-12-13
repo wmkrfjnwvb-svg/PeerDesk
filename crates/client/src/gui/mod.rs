@@ -12,6 +12,7 @@ pub mod book;
 mod chrome;
 mod clipboard_window;
 pub mod coords;
+mod display_preferences;
 pub mod explorer;
 pub mod files;
 pub mod files_paths;

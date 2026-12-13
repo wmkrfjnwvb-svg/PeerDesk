@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use num_traits::ToPrimitive as _;
 use peerdesk_core::scale::ViewLimit;
 
-/// 只在本次观看窗口内保留，重连时重新协商。
+/// 按被控设备记住用户选择，每次连接重新协商能力。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Resolution {
     #[default]
@@ -58,6 +58,7 @@ pub fn pixels(width: f32, height: f32, pixels_per_point: f32) -> (u16, u16) {
 }
 
 impl ViewSizer {
+    #[cfg(test)]
     pub(super) const fn sent(&self) -> Option<(u16, u16)> {
         self.sent
     }

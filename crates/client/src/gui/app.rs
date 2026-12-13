@@ -1939,6 +1939,7 @@ impl App {
         let book_addr = remember.as_ref().map(|r| r.addr.clone());
         let mut viewer = Viewer::with_purpose(self.serial, title.clone(), handle, intent.purpose())
             .with_origin(super::launch::Origin { target, password });
+        viewer.remember_display_in(&self.data_dir);
         viewer.set_reconnect(again, book_addr);
         self.views.push((viewer, remember));
         if show {

@@ -2,6 +2,7 @@
 //! 与用户点击分开，防止菜单刷新把旧端回退或主机限制写回本地偏好。
 
 use super::{font, frame_rate, quality, space, text, Palette, Strings, Viewer, Weight};
+use crate::gui::display_preferences::{Selection, Storage};
 use crate::gui::theme::{self, radius, size};
 use crate::gui::viewsize::Resolution;
 use eframe::egui::{self, vec2, Stroke, Ui, WidgetInfo, WidgetType};
@@ -17,7 +18,18 @@ struct Choices {
     original: bool,
 }
 
+impl Choices {
+    fn selection(self) -> Selection {
+        Selection {
+            fps: self.fps,
+            picture: self.picture,
+            resolution: self.resolution,
+        }
+    }
+}
+
 struct Panel<'a> {
+    storage: Storage,
     fps: bool,
     limits: bool,
     stats: Option<&'a HostStats>,
@@ -81,6 +93,7 @@ impl MenuInput {
 
 pub(super) fn show(ui: &mut Ui, viewer: &mut Viewer, s: &Strings, p: &Palette, screen: egui::Vec2) {
     let panel = Panel {
+        storage: viewer.preferences.storage,
         fps: viewer.established && viewer.handle.frames().supports_view_fps(),
         limits: viewer.established && viewer.handle.frames().supports_view_limit(),
         stats: viewer
@@ -103,14 +116,13 @@ pub(super) fn show(ui: &mut Ui, viewer: &mut Viewer, s: &Strings, p: &Palette, s
         original: viewer.original,
     };
     let mut picked = before;
-    panel.render(ui, p, s, &mut picked, &mut viewer.quality_tab, screen);
-    if before.fps != picked.fps {
-        viewer.handle.set_view_fps(picked.fps);
+    let retry = panel.render(ui, p, s, &mut picked, &mut viewer.quality_tab, screen);
+    if viewer.established
+        && (retry || before.selection() != picked.selection())
+        && viewer.apply_display(picked.selection())
+    {
+        viewer.preferences.choose(picked.selection());
     }
-    if before.picture != picked.picture {
-        viewer.handle.set_view_picture(picked.picture);
-    }
-    viewer.resolution = picked.resolution;
     viewer.original = picked.original;
 }
 
@@ -140,7 +152,7 @@ impl Panel<'_> {
         picked: &mut Choices,
         quality_tab: &mut bool,
         screen: egui::Vec2,
-    ) {
+    ) -> bool {
         let panel = panel_size(screen);
         ui.set_width(panel.x);
         // 页签、待确认说明和回报都会改变正文高度。固定外框，只滚动分隔线以下的内容。
@@ -169,6 +181,7 @@ impl Panel<'_> {
         });
         ui.separator();
         let gutter = scroll_gutter(ui);
+        let mut retry = false;
         egui::ScrollArea::vertical()
             .id_salt(("display-options", *quality_tab))
             .auto_shrink([false, false])
@@ -176,6 +189,9 @@ impl Panel<'_> {
             .animated(false)
             .show(ui, |ui| {
                 ui.set_width((ui.available_width() - gutter).max(1.));
+                if panel.y >= 260. {
+                    retry = self.scope(ui, p, s, picked);
+                }
                 if *quality_tab {
                     quality::show(ui, p, s, self.stats, self.fps, &mut picked.picture);
                 } else {
@@ -183,7 +199,34 @@ impl Panel<'_> {
                     ui.separator();
                     self.resolution(ui, p, s, picked);
                 }
+                if panel.y < 260. {
+                    retry = self.scope(ui, p, s, picked);
+                }
             });
+        retry
+    }
+
+    fn scope(&self, ui: &mut Ui, p: &Palette, s: &Strings, picked: &mut Choices) -> bool {
+        let mut retry = false;
+        ui.horizontal_wrapped(|ui| {
+            let (label, color) = match self.storage {
+                Storage::Device => (s.stream_per_device, p.muted),
+                Storage::Session => (s.stream_session_only, p.muted),
+                Storage::Unsaved => (s.stream_not_saved, p.problem.text),
+            };
+            ui.label(text(label, font::SMALL, Weight::Regular).color(color));
+            if self.storage == Storage::Unsaved {
+                retry = theme::link_button(ui, p, s.retry).clicked();
+            }
+            if picked.selection() != Selection::default()
+                && theme::link_button(ui, p, s.stream_reset).clicked()
+            {
+                picked.fps = ViewFps::Adaptive;
+                picked.picture = ViewPicture::default();
+                picked.resolution = Resolution::Auto;
+            }
+        });
+        retry
     }
 
     fn resolution(&self, ui: &mut Ui, p: &Palette, s: &Strings, picked: &mut Choices) {
@@ -354,6 +397,7 @@ mod tests {
         let ctx = Context::default();
         let _ = theme::install(&ctx);
         let panel = Panel {
+            storage: Storage::Session,
             fps: false,
             limits: false,
             stats: None,

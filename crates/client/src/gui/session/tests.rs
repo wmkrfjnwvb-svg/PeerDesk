@@ -1831,9 +1831,9 @@ fn monitors_reconnect_selects_the_second_screen_and_rejects_a_missing_target() {
 #[test]
 fn reconnect_discards_old_frame_without_consuming_new_first_frame() {
     let slot = FrameSlot::default();
-    slot.begin_connection();
+    slot.begin_connection("");
     slot.put(Picture::Rgb(Arc::new(Screen::new(2, 1, 0))));
-    slot.begin_connection();
+    slot.begin_connection("");
     assert!(slot.take_for(2).is_none());
     assert_eq!(slot.size(), [0, 0]);
     slot.put(Picture::Rgb(Arc::new(Screen::new(3, 2, 0))));
@@ -2395,4 +2395,39 @@ async fn a_picture_handoff_requires_explicit_release_from_every_old_connection()
     assert!(!wait_for_release(vec![second], now).await);
     assert!(wait_for_release(vec![first], now).await);
     assert!(wait_for_release(Vec::new(), now).await);
+}
+
+#[test]
+fn unverified_connection_cannot_inherit_a_previous_screen_request() {
+    let v = ViewHandle::offline_viewer();
+    v.frames().begin_connection("");
+    v.set_view_fps(ViewFps::Fps144);
+    v.set_view_picture(ViewPicture::from_code(0xf212).unwrap());
+    v.set_view((1280, 720));
+    v.frames().begin_connection("");
+    assert_eq!(v.view_fps(), ViewFps::Adaptive);
+    assert_eq!(v.view_picture(), ViewPicture::default());
+    assert_eq!(*v.frames().display.size.borrow(), (0, 0));
+}
+
+#[test]
+fn stale_popup_cannot_change_settings_after_a_peer_switch() {
+    let view = ViewHandle::offline_viewer();
+    let slot = view.frames();
+    let a = "ab".repeat(32);
+    slot.begin_connection(&a);
+    assert!(view.edit_display(1, |v| {
+        v.set_view_fps(ViewFps::Fps144);
+        v.set_view_picture(ViewPicture::from_code(0xf214).unwrap());
+        v.set_view((1280, 720));
+    }));
+    slot.begin_connection(&a);
+    assert_eq!(view.view_fps(), ViewFps::Fps144);
+    assert_eq!(view.view_picture().code(), 0xf214);
+    assert_eq!(*slot.display.size.borrow(), (1280, 720));
+    slot.begin_connection(&"cd".repeat(32));
+    assert!(!view.edit_display(2, |v| v.set_view_fps(ViewFps::Fps240)));
+    assert_eq!(view.view_fps(), ViewFps::Adaptive);
+    assert_eq!(view.view_picture(), ViewPicture::default());
+    assert_eq!(*slot.display.size.borrow(), (0, 0));
 }

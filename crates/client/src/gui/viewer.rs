@@ -32,6 +32,7 @@ use eframe::egui::{
 };
 
 use super::coords::fit;
+use super::display_preferences::{Memory, Selection as DisplaySelection};
 use super::i18n::Strings;
 use super::input::InputState;
 use super::session::ViewHandle;
@@ -121,6 +122,7 @@ pub struct Viewer {
     original: bool,
     /// 传输上限跟随观看窗口，重连不重置。
     resolution: super::viewsize::Resolution,
+    preferences: Memory,
     quality_tab: bool,
     /// 打开显示菜单时的按钮位置，避免状态文字变宽时带着菜单一起移动。
     display_anchor: Option<Rect>,
@@ -346,6 +348,7 @@ impl Viewer {
             fullscreen: false,
             original: false,
             resolution: super::viewsize::Resolution::default(),
+            preferences: Memory::default(),
             quality_tab: false,
             display_anchor: None,
             display: DisplayLog::new(Instant::now()),
@@ -407,16 +410,12 @@ impl Viewer {
             return;
         };
         let sound = self.handle.sound();
-        let rate = self.handle.view_fps();
-        let picture = self.handle.view_picture();
         let _ = self
             .handle
             .send(peerdesk_core::input::InputEvent::ReleaseAll);
         self.handle.stop();
         self.handle = again(monitor);
         self.handle.set_sound(sound);
-        self.handle.set_view_fps(rate);
-        self.handle.set_view_picture(picture);
         self.phase = ViewPhase::Connecting;
         self.connection = 0;
         self.clear_picture();
@@ -439,6 +438,26 @@ impl Viewer {
         self.yuv = super::yuv::YuvView::default();
         self.showing_yuv = false;
         self.size = [0, 0];
+    }
+
+    fn display_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        s: &Strings,
+        menu: &mut options::MenuInput,
+    ) {
+        let button = toolbar_menu(
+            ui,
+            p,
+            icon::SLIDERS_HORIZONTAL,
+            s.stream_settings,
+            self.established,
+        );
+        let id = egui::Id::new(("display-settings", self.id));
+        menu.popup(ui, &button, self, id, |ui, viewer, screen| {
+            options::show(ui, viewer, s, p, screen);
+        });
     }
 
     fn monitor_menu(
@@ -797,7 +816,6 @@ impl Viewer {
                 self.quality = Some(q.clone());
             }
             if let super::session::ViewEvent::Connected { peer, route, .. } = &event {
-                self.resend_resolution();
                 self.quality = None;
                 self.peer_id.clone_from(peer);
                 outcome.peer_id.clone_from(peer);
@@ -814,6 +832,7 @@ impl Viewer {
                 self.peer_os = *os;
                 self.peer_name.clone_from(name);
                 self.established = true;
+                self.restore_display();
                 outcome.established = true;
             }
             self.phase = self.phase.apply(&event, s);
@@ -1001,6 +1020,7 @@ impl Viewer {
                             if ui.add(open).on_hover_text(s.expand).clicked() {
                                 self.assistant = true;
                             }
+                            self.display_button(ui, &p, s, &mut display_menu);
                             return;
                         }
                         if restricted {
@@ -1342,12 +1362,7 @@ impl Viewer {
                                 self.fullscreen,
                             ));
                         }
-                        let button =
-                            toolbar_menu(ui, &p, icon::SLIDERS_HORIZONTAL, s.stream_settings, true);
-                        let id = egui::Id::new(("display-settings", self.id));
-                        display_menu.popup(ui, &button, self, id, |ui, viewer, screen| {
-                            options::show(ui, viewer, s, &p, screen);
-                        });
+                        self.display_button(ui, &p, s, &mut display_menu);
                         if toolbar_toggle(ui, &p, icon::CHART_BAR, s.stats, self.overlay, true)
                             .clicked()
                         {
@@ -1453,7 +1468,10 @@ impl Viewer {
                     self.sizer
                         .request(Instant::now(), viewport, self.original, self.resolution)
                 {
-                    self.handle.set_view(size);
+                    if self.established {
+                        self.handle
+                            .edit_display(self.connection, |h| h.set_view(size));
+                    }
                 }
                 if self.sizer.is_pending() {
                     ctx.request_repaint_after(super::viewsize::SETTLE);
@@ -1818,11 +1836,29 @@ impl Viewer {
         true
     }
 
-    /// 同一个窗口可能换了新的 ViewHandle，不能等下次调整窗口才恢复请求。
-    fn resend_resolution(&self) {
-        if let Some(size) = self.sizer.sent() {
-            self.handle.set_view(size);
+    pub(super) fn remember_display_in(&mut self, dir: &std::path::Path) {
+        self.preferences = Memory::local(dir);
+    }
+
+    /// 只在收到本轮授权后读取偏好。安静的文件或终端连接不恢复画面配置。
+    fn restore_display(&mut self) {
+        if self.is_quiet() {
+            return;
         }
+        let selection = self.preferences.authenticated(&self.peer_id);
+        self.sizer = super::viewsize::ViewSizer::default();
+        self.apply_display(selection);
+    }
+
+    fn apply_display(&mut self, selection: DisplaySelection) -> bool {
+        let current = self.handle.edit_display(self.connection, |handle| {
+            handle.set_view_fps(selection.fps);
+            handle.set_view_picture(selection.picture);
+        });
+        if current {
+            self.resolution = selection.resolution;
+        }
+        current
     }
 
     fn forward_input(&mut self, ctx: &egui::Context, picture: Option<Rect>, control: bool) {
