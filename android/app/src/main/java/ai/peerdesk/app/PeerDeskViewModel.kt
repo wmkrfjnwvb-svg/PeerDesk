@@ -53,6 +53,8 @@ data class UiState(
     val switchingFrom: Long? = null,
     val firstPicture: CoreEvent.Presented? = null,
     val display: DisplayPreferences = DisplayPreferences(),
+    /** 已验证设备的本地选择。旧核心无可靠标识时为空。 */
+    val savedDisplay: DisplayPreferences? = null,
     val hostViewOnly: Boolean? = null,
     val localViewOnly: Boolean = false,
     val input: InputGrant? = null,
@@ -104,7 +106,9 @@ data class UiState(
     internal fun acceptDisplay(event: CoreEvent.Display) =
         if (displaySupport == null) this else copy(displaySupport = event)
 
-    internal fun acceptPeer(verified: CoreEvent.Peer, now: Long = 0L) = copy(
+    internal fun acceptPeer(verified: CoreEvent.Peer, now: Long = 0L, saved: DisplayPreferences? = null) = copy(
+        display = if (peer?.displayKey == verified.displayKey) display else DisplayPreferences(),
+        savedDisplay = saved,
         peer = verified, reconnecting = null, recent = RecentDevices.record(recent, this, verified),
         displaySupport = CoreEvent.Display(),
     ).resetInput(now)
@@ -136,6 +140,11 @@ data class UiState(
  */
 class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("peerdesk", Context.MODE_PRIVATE)
+    private val displayStore = app.getSharedPreferences("peerdesk-display-v1", Context.MODE_PRIVATE)
+    private val displayMemory = DisplayMemory(
+        read = { key -> try { displayStore.getString(key, null) } catch (_: ClassCastException) { null } },
+        write = { key, value -> displayStore.edit().putString(key, value).apply() },
+    )
     private val _ui = MutableStateFlow(
         UiState(
             server = prefs.getString(KEY_SERVER, "") ?: "",
@@ -203,10 +212,11 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     // Rust 在握手验证后才发 Peer。失败的尝试不能覆盖上一次可用的设备和凭据。
     private fun authenticated(peer: CoreEvent.Peer) {
+        val saved = displayMemory.load(peer)
         val state = synchronized(this) {
             if (_ui.value.stopping) return
             val established = _ui.value.connected
-            inputBoundary { it.acceptPeer(peer, SystemClock.uptimeMillis()) }
+            inputBoundary { it.acceptPeer(peer, SystemClock.uptimeMillis(), saved) }
             // 中继升级到直连、断线重连时也会再次收到 Peer。密钥和偏好写入留在锁外。
             if (established) return
             _ui.value
@@ -229,7 +239,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 phase = Phase.Session, notice = null, route = Route.Unknown, stopping = false,
                 peer = null, quality = null, reconnecting = null, coreNotice = null,
-                display = DisplayPreferences(), displaySupport = null,
+                display = DisplayPreferences(), savedDisplay = null, displaySupport = null,
                 connectionGeneration = null, monitors = null, switchingFrom = null, firstPicture = null,
                 view = ViewState(),
             ).endInput()
@@ -290,7 +300,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
                 phase = Phase.Connect, notice = notice, quality = null, stopping = false,
                 password = if (it.rememberPassword || (it.peer == null && !backgroundEnd)) it.password else "",
                 peer = null, reconnecting = null, coreNotice = null,
-                display = DisplayPreferences(), displaySupport = null,
+                display = DisplayPreferences(), savedDisplay = null, displaySupport = null,
                 connectionGeneration = null, monitors = null, switchingFrom = null, firstPicture = null,
             ).endInput()
         }
@@ -305,7 +315,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             is CoreEvent.Presented -> inputBoundary { it.acceptPresented(ev, SystemClock.uptimeMillis()) }
             is CoreEvent.ViewOnly -> inputBoundary { it.hostRestriction(ev.restricted, SystemClock.uptimeMillis()) }
             is CoreEvent.Peer -> authenticated(ev)
-            is CoreEvent.Display -> _ui.update { it.acceptDisplay(ev) }
+            is CoreEvent.Display -> restoreDisplay(ev)
             is CoreEvent.Quality -> inputBoundary { it.acceptQuality(ev, SystemClock.uptimeMillis()) }
             is CoreEvent.Reconnecting -> inputBoundary { it.retrying(ev) }
             is CoreEvent.Notice -> _ui.update { it.copy(coreNotice = ev) }
@@ -313,12 +323,31 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 只由界面主线程提交。update 可能重试，JNI 调用放在外面。重连时由核心重发。 */
-    fun changeDisplay(choice: DisplayChoice): Boolean {
+    /** 和重新认证互斥。JNI 和存储都在可重试的 update 外执行。 */
+    @Synchronized
+    private fun restoreDisplay(support: CoreEvent.Display) {
+        val ns = session ?: return
+        val next = _ui.value.restoreDisplay(support, ns::display)
+        _ui.update { if (session === ns) it.copy(displaySupport = next.displaySupport, display = next.display) else it }
+    }
+
+    fun changeDisplay(owner: CoreEvent.Peer, choice: DisplayChoice) = editDisplay { s, ns ->
+        s.chooseDisplay(owner, choice, ns::display)
+    }
+
+    fun resetDisplay(owner: CoreEvent.Peer) = editDisplay { s, ns -> s.resetDisplay(owner, ns::display) } &&
+        !_ui.value.hasDisplayChanges
+
+    @Synchronized
+    private fun editDisplay(change: (UiState, NativeSession) -> UiState?): Boolean {
         val ns = session ?: return false
-        val next = _ui.value.requestDisplay(choice, ns::display) ?: return false
-        _ui.update { if (session === ns) it.copy(display = next) else it }
-        return session === ns
+        val next = change(_ui.value, ns) ?: return false
+        if (session !== ns) return false
+        displayMemory.save(next)
+        _ui.update {
+            if (session === ns) it.copy(display = next.display, savedDisplay = next.savedDisplay) else it
+        }
+        return true
     }
 
     /** 和主线程输入互斥，防止一组按键或触摸跨过权限边界。 */

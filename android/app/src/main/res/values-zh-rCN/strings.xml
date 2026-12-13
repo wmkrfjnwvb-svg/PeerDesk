@@ -23,8 +23,8 @@
     <string name="toolbar_show">展开工具条</string>
 
     <!-- 会话设置 -->
-    <string name="display_title">会话设置</string>
-    <string name="display_close">关闭会话设置</string>
+    <string name="display_title">浮动助手</string>
+    <string name="display_close">关闭浮动助手</string>
     <string name="monitor_current">屏幕 %1$d / %2$d</string>
     <string name="monitor_main">主屏幕 · %1$d</string>
     <string name="monitor_number">屏幕 %1$d</string>
@@ -33,7 +33,7 @@
     <string name="monitor_failed">未能切换屏幕，请重试。</string>
     <string name="monitor_switching">正在切换屏幕…</string>
     <string name="view_only">仅观看</string>
-    <string name="view_only_active">仅观看 · 可在会话设置中恢复控制</string>
+    <string name="view_only_active">仅观看 · 可在浮动助手中恢复控制</string>
     <string name="view_only_hint">暂停本次会话的远程输入。仍可拖动画面、双指缩放。</string>
     <string name="view_only_host">对方仅允许观看</string>
     <string name="view_only_restricted">只有对方能开放控制权限。仍可拖动画面、双指缩放。</string>
@@ -42,6 +42,10 @@
     <string name="view_only_failed">未能切换模式，请重试。</string>
     <string name="display_sample">最近画面 · %1$d × %2$d · %3$d fps</string>
     <string name="display_hint">仅限本次会话。实际画面受被控端设置和网络限制。</string>
+    <string name="display_remember">本机会记住这台设备的画面设置。实际画面受被控端设置和网络限制。</string>
+    <string name="display_reset">画面设置恢复自动</string>
+    <string name="display_restore_failed">部分设置未能恢复，请重新选择或恢复自动。</string>
+    <string name="display_unavailable">当前设备暂不支持调整画面。</string>
     <string name="display_failed">偏好发送失败，请重试。</string>
     <string name="display_mode">使用模式</string>
     <string name="display_everyday">日常</string>

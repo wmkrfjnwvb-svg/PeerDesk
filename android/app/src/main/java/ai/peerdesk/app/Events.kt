@@ -8,7 +8,7 @@ sealed interface CoreEvent {
     data class Connected(val route: Route, val detail: String, val generation: Long? = null) : CoreEvent
     data class Monitors(val generation: Long, val active: Int, val screens: List<Monitor>) : CoreEvent
     data class Presented(val generation: Long, val width: Int, val height: Int) : CoreEvent
-    data class Peer(val os: PeerOs, val name: String) : CoreEvent
+    data class Peer(val os: PeerOs, val name: String, val displayKey: DisplayKey? = null) : CoreEvent
     /** 当前连接已协商的控制项快照。 */
     data class Display(
         val fps: Boolean = false,
@@ -69,6 +69,7 @@ fun parseEvent(line: String?): CoreEvent? {
                     else -> PeerOs.Unknown
                 },
                 name = o.optString("name"),
+                displayKey = DisplayKey.parse(o.opt("display_key")),
             )
             "view_only" -> CoreEvent.ViewOnly(o.opt("restricted") as? Boolean)
             "display" -> CoreEvent.Display(

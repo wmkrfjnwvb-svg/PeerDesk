@@ -349,12 +349,14 @@ private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onB
         Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
     ) {
         if (!ui.toolbarVisible) {
-            IconButton(
-                onClick = vm::toggleToolbar,
-                modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
-                    .background(ToolbarBackground, CircleShape),
+            Row(
+                Modifier.align(Alignment.TopEnd).padding(6.dp).background(ToolbarBackground, CircleShape),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.toolbar_show), tint = Color.White)
+                DisplayButton(ui, vm)
+                IconButton(onClick = vm::toggleToolbar) {
+                    Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.toolbar_show), tint = Color.White)
+                }
             }
             return@BoxWithConstraints
         }
@@ -390,7 +392,7 @@ private fun SessionControls(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        DisplayButton(ui, vm::changeDisplay, vm::changeViewOnly, vm::selectMonitor)
+        DisplayButton(ui, vm)
         if (ui.input != null) IconToggleButton(checked = imeVisible, onCheckedChange = { onKeyboard() }) {
             Box(
                 Modifier.background(if (imeVisible) Color(0xFF1968E8) else Color(0xFF2C3C52), RoundedCornerShape(10.dp))
