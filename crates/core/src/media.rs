@@ -12,11 +12,12 @@ use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 pub mod budget;
 mod flight;
 mod network;
+pub mod repair;
 pub mod reports;
 pub use flight::Pending;
 use network::{Effects, Network};
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 use crate::adaptive::{DelayTracker, DeliveryLog, Feedback, Profile};
 use crate::cc::alr::Alr;
@@ -46,9 +47,6 @@ use crate::wire::{Reader, Writer};
 
 pub use crate::desktop_sim::FLAG_PARITY;
 use crate::proto::{HEADER_LEN, VIDEO_HEADER_LEN};
-
-/// 一轮重传最多补发多长时间的量（按当前码率，微秒）。
-const RESEND_WINDOW_US: u64 = 40_000;
 
 /// 一条反馈最多带多少个重传请求。
 pub const MAX_NACKS: usize = 48;
@@ -598,7 +596,7 @@ pub struct MediaSender {
     /// （之后一个往返加排队之内不重复重传）。照 WebRTC `RtpPacketHistory`：按实际发出的时间算，
     /// 不按交给节奏器的时间算——节奏器排一秒的时候，按交出时间算会每个往返再塞一份同样的包，
     /// 节奏器里全是重复的重传（2026-11 微软轨迹 ms-05729 实测：关键帧早送到了，节奏器里还有 164 KB 重传）。
-    resent: BTreeMap<(u32, u16), Option<Time>>,
+    resent: repair::Retries,
     rtt_us: u64,
     /// 连续有丢包的反馈次数（决定要不要换成“无线”画像）。
     lossy_feedbacks: u32,
@@ -686,7 +684,7 @@ impl MediaSender {
             stats: SenderStats::default(),
             recent: VecDeque::new(),
             stage_identities: None,
-            resent: BTreeMap::new(),
+            resent: repair::Retries::new(),
             rtt_us: 0,
             lossy_feedbacks: 0,
             fec: Fec::Xor,
@@ -1767,6 +1765,16 @@ impl MediaSender {
 
     /// 收到一个反馈数据报。返回要重传的分片。
     pub fn on_feedback_datagram(&mut self, now: Time, buf: &[u8]) -> Result<Vec<Outgoing>, Error> {
+        self.on_feedback_with_repairs(now, buf, |_| {})
+    }
+
+    /// 处理相同的反馈，并按原请求顺序观察逐片补发决定。回调不能修改决定。
+    pub fn on_feedback_with_repairs(
+        &mut self,
+        now: Time,
+        buf: &[u8],
+        observe: impl FnMut(repair::Decision),
+    ) -> Result<Vec<Outgoing>, Error> {
         self.touch(now);
         let (feedback, ext, nacks, report) = if self.reports {
             let (f, n, r) = decode_feedback_v2(buf)?;
@@ -1786,93 +1794,27 @@ impl MediaSender {
         if let Some(bound) = update.frame_bound_bps {
             self.on_frame_bound(now, bound);
         }
-        // 整帧重传（接收端一个分片都没收到这一帧）：展开成这一帧的全部数据分片，按同样的规则补发
-        let nacks: Vec<(u32, u16)> = nacks
-            .iter()
-            .flat_map(|&(frame, frag)| {
-                let count = if frag == WHOLE_FRAME {
-                    self.recent
-                        .iter()
-                        .find(|k| k.frame == frame)
-                        .map_or(0, |k| k.packets.len())
-                } else {
-                    0
-                };
-                let all = (0..count).map(move |i| (frame, u16::try_from(i).unwrap_or(u16::MAX)));
-                let one = (frag != WHOLE_FRAME).then_some((frame, frag));
-                one.into_iter().chain(all)
-            })
-            .collect();
-        // 新反馈格式里的进度标记（不是重传请求）：这一帧到的分片比上次多了，说明它还在路上、在进展
-        type Marks = Vec<(u32, u16)>;
-        let (mut marks, nacks): (Marks, Marks) = nacks
-            .into_iter()
-            .partition(|(_, frag)| self.probe_ids && *frag != WHOLE_FRAME && frag & PROGRESS != 0);
-        for (_, mark) in &mut marks {
-            *mark &= PROGRESS - 1;
+        let requests = repair::Requests::split(&nacks, self.probe_ids, &self.recent);
+        self.flight
+            .report(now, &requests.progress, &requests.missing);
+        let round = repair::Round::new(
+            now,
+            self.rate_bps(),
+            self.rtt_us,
+            u64::from(feedback.queue_delay_us),
+        );
+        let selected = round.select(
+            &requests.missing,
+            &self.recent,
+            &mut self.resent,
+            &mut self.stats,
+            observe,
+        );
+        // 只有确实被额度挡住才退出应用受限，收到 NACK 本身不能证明拥塞。
+        if selected.capped {
+            self.net_event(now, NetCause::ResendCapped);
         }
-        self.flight.report(now, &marks, &nacks);
-        let mut out = Vec::new();
-        // 一轮重传不超过约两个反馈间隔能送完的量：一次全部补发会再次挤爆瓶颈的缓冲区，
-        // 又丢一大半（窄带宽上大关键帧就是这样反复丢、半天收不齐）。没补到的下一轮还会再要。
-        let allowance = self.rate_bps().saturating_mul(RESEND_WINDOW_US) / 8_000_000;
-        let mut resent_bytes = 0u64;
-        self.stats.nack_requests = self
-            .stats
-            .nack_requests
-            .saturating_add(u32::try_from(nacks.len()).unwrap_or(u32::MAX));
-        for (i, (frame, frag)) in nacks.iter().copied().enumerate() {
-            if resent_bytes >= allowance.max(1) {
-                // 有要补的分片这一轮发不出去：网络受限。只是“接收端在要重传”不算：要补的马上就发了，发送端没被拦着；
-                // 而且现在的重传请求在一次延迟尖峰里就会发（按第一片到达计时），算上的话尖峰一来就退出应用受限、
-                // 同一份反馈的高读数接着把码率打到底——实测 wifi-light 2 秒后最低 175 kbps（不算是 23.9 Mbps）
-                self.net_event(now, NetCause::ResendCapped);
-                self.stats.resend_capped = self
-                    .stats
-                    .resend_capped
-                    .saturating_add(u32::try_from(nacks.len() - i).unwrap_or(u32::MAX));
-                break;
-            }
-            // 这个分片上次实际发出的时间（原包或重传）：`None` 是还在节奏器里排队（原包没发、
-            // 或上一份重传没发），不再排一份。发出之后，要等它排完队、到达、接收端再报告，才算真的
-            // 又丢了：往返时间加上当前排队延迟（从实际发出算起）。
-            let kept = self.recent.iter().find(|k| k.frame == frame);
-            let last_sent = match self.resent.get(&(frame, frag)) {
-                Some(state) => *state,
-                None => kept.and_then(|k| k.sent.get(usize::from(frag)).copied().flatten()),
-            };
-            let packet = kept.and_then(|k| k.packets.get(usize::from(frag)));
-            let again = match last_sent {
-                None => {
-                    self.stats.resend_unsent = self.stats.resend_unsent.saturating_add(1);
-                    false
-                }
-                Some(at) if now.since(at) < self.resend_after_us() => {
-                    self.stats.resend_skipped = self.stats.resend_skipped.saturating_add(1);
-                    false
-                }
-                Some(_) => true,
-            };
-            if let Some(packet) = packet.filter(|_| again) {
-                resent_bytes = resent_bytes
-                    .saturating_add(u64::try_from(packet.body.len()).unwrap_or(u64::MAX));
-                out.push(Outgoing {
-                    kind: PacketKind::Retransmit,
-                    ..packet.clone()
-                });
-                self.resent.insert((frame, frag), None);
-            }
-        }
-        self.stats.retransmitted = self
-            .stats
-            .retransmitted
-            .saturating_add(u32::try_from(out.len()).unwrap_or(u32::MAX));
-        let wire: usize = out.iter().map(|o| o.body.len()).sum();
-        self.stats.wire_bytes = self
-            .stats
-            .wire_bytes
-            .saturating_add(u64::try_from(wire).unwrap_or(u64::MAX));
-        Ok(out)
+        Ok(selected.packets)
     }
 
     /// 记一条决定（最多攒 64 条，会话每秒取走），时间是最近一次交进来的时间（见 `clock`）。
@@ -1893,14 +1835,6 @@ impl MediaSender {
         for note in self.network.take_notes() {
             self.events.push((now, note));
         }
-    }
-
-    /// 同一个分片两次重传至少隔多久：往返时间加上最近报告的排队延迟。
-    fn resend_after_us(&self) -> u64 {
-        let queue = self
-            .last_observation()
-            .map_or(0, |o| u64::from(o.feedback.queue_delay_us));
-        self.rtt_us.saturating_add(queue).max(1)
     }
 
     /// 还没确认的字节数。
