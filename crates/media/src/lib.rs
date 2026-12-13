@@ -2167,6 +2167,9 @@ impl H264Encoder {
             pixels,
             coded,
         );
+        if kind == qp::Kind::Change && self.burst_limit.is_some() {
+            self.qp.borrowed_input();
+        }
         let converged = self.qp.converged();
         self.soft_converged = Some(converged);
         let retry = if retry_us.is_some() {
