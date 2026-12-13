@@ -17,7 +17,7 @@ impl ScreenSink for Output {
 fn connect(d: &Arc<Display>) -> (impl ScreenSink, mpsc::Receiver<Event>) {
     let (tx, rx) = mpsc::channel();
     let sink = Box::new(Output(Arc::new(AtomicBool::new(false))));
-    d.begin();
+    d.begin(&"ab".repeat(32));
     (d.attach(sink, tx), rx)
 }
 
@@ -130,7 +130,7 @@ fn bridge_only_accepts_defined_values_and_deduplicates_requests() {
 fn the_underlying_sink_still_chooses_monitors_and_receives_view_only_state() {
     let d = Arc::new(Display::new());
     let called = Arc::new(AtomicBool::new(false));
-    d.begin();
+    d.begin(&"ab".repeat(32));
     let mut sink = d.attach(Box::new(Output(Arc::clone(&called))), mpsc::channel().0);
     assert_eq!(sink.select_monitor(&[]).unwrap(), 2);
     sink.host_view_only(true);
@@ -213,4 +213,29 @@ fn failed_switch_does_not_reserve_a_different_display() {
     assert!(!d.select(1, 0));
     let _restart = d.restart();
     assert!(d.select(1, 0));
+}
+
+#[test]
+fn display_key_prevents_replaying_another_desktops_options_before_the_ui_catches_up() {
+    let d = Arc::new(Display::new());
+    d.viewport(390, 844);
+    let (mut first, _) = connect(&d);
+    let a = d.established().unwrap();
+    first.view_limit_supported(true);
+    let fps = first.view_fps().unwrap();
+    let picture = first.view_picture().unwrap();
+    assert!(d.set(1, 144) && d.set(2, 0x12) && d.set(3, 720));
+    let (mut retry, _) = connect(&d);
+    assert_eq!(d.established(), Some(a));
+    retry.view_limit_supported(true);
+    assert_eq!(*fps.borrow(), ViewFps::Fps144);
+    assert_eq!(picture.borrow().code(), 0xf212);
+    assert_ne!(*d.view().borrow(), (390, 844));
+    d.begin(&"cd".repeat(32));
+    assert_eq!(*fps.borrow(), ViewFps::Adaptive);
+    assert_eq!(*picture.borrow(), ViewPicture::default());
+    assert_eq!(*d.view().borrow(), (390, 844));
+    assert_ne!(d.established().unwrap(), a);
+    d.begin("Office PC");
+    assert_eq!(d.established(), None);
 }

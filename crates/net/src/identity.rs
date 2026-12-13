@@ -43,6 +43,37 @@ pub fn parse_hex(text: &str) -> Result<Fingerprint, NetError> {
     Ok(out)
 }
 
+/// 控制端给一台被控设备保存显示偏好的本地索引。不是认证凭据，
+/// 不参与寻址或握手。仅在握手完成后向原生界面发布。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DisplayKey(Fingerprint);
+
+impl std::fmt::Debug for DisplayKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DisplayKey(..)")
+    }
+}
+
+impl DisplayKey {
+    /// 输入必须是连接提供的完整证书指纹，不采用设备名、短码和地址。
+    #[must_use]
+    pub fn for_peer(peer: &str) -> Option<Self> {
+        if peer.len() != 64 || !peer.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let fingerprint = parse_hex(peer).ok()?;
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(b"PeerDesk display preferences v1\0");
+        digest.update(&fingerprint);
+        Some(Self(digest.finish().as_ref().try_into().ok()?))
+    }
+
+    #[must_use]
+    pub fn hex(self) -> String {
+        to_hex(&self.0)
+    }
+}
+
 /// 设备身份。
 #[derive(Clone)]
 pub struct Identity {
@@ -128,6 +159,26 @@ impl Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_key_is_specific_to_one_full_peer_identity_and_not_logged() {
+        let peer = to_hex(&[0xab; 32]);
+        let key = DisplayKey::for_peer(&peer).unwrap();
+        assert_eq!(DisplayKey::for_peer(&peer.to_uppercase()), Some(key));
+        assert_ne!(DisplayKey::for_peer(&to_hex(&[0xba; 32])), Some(key));
+        assert_ne!(key.hex(), peer);
+        assert_eq!(key.hex().len(), 64);
+        assert_eq!(format!("{key:?}"), "DisplayKey(..)");
+        for invalid in [
+            "",
+            "Office PC",
+            "127.0.0.1",
+            &"+a".repeat(32),
+            &"a".repeat(65),
+        ] {
+            assert_eq!(DisplayKey::for_peer(invalid), None);
+        }
+    }
 
     #[test]
     fn hex_roundtrip_and_errors() {

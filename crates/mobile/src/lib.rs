@@ -69,6 +69,8 @@ pub enum Event {
         os: String,
         /// 电脑名（老版本为空）。
         name: String,
+        /// 仅在认证完成的本地事件中提供，缺失时不按设备保存。
+        display_key: Option<peerdesk_net::identity::DisplayKey>,
     },
     /// 本轮握手中被控端给出的强制观看限制，不能用本地开关取消。
     ViewOnly { restricted: bool },
@@ -143,11 +145,13 @@ impl Event {
                 display::screens::json(screens)),
             Self::Presented{generation,width,height}=>format!(
                 r#"{{"type":"presented","generation":{generation},"width":{width},"height":{height}}}"#),
-            Self::Peer { os, name } => format!(
-                "{{\"type\":\"peer\",\"os\":{},\"name\":{}}}",
-                json_string(os),
-                json_string(name)
-            ),
+            Self::Peer { os, name, display_key } => {
+                let extra = display_key.map_or_else(String::new, |key| {
+                    format!(r#","display_key":"{}""#, key.hex())
+                });
+                format!(r#"{{"type":"peer","os":{},"name":{}{extra}}}"#,
+                    json_string(os), json_string(name))
+            }
             Self::ViewOnly { restricted } => format!(
                 r#"{{"type":"view_only","restricted":{restricted}}}"#
             ),
@@ -208,6 +212,7 @@ impl Event {
                 detail,
             },
             viewer::ViewEvent::Peer(os, name) => Self::Peer {
+                display_key: None,
                 os: format!("{os:?}"),
                 name,
             },
@@ -327,12 +332,15 @@ fn caps() -> Caps {
 
 impl ViewEnv for MobileEnv {
     fn event(&self, event: viewer::ViewEvent) {
-        if matches!(event, viewer::ViewEvent::Peer(..)) {
-            self.display.established();
-        }
+        let generation = match &event {
+            viewer::ViewEvent::Connected { peer, .. } => Some(self.display.begin(peer)),
+            _ => None,
+        };
         if let Some(mut event) = Event::from_view(event) {
-            if let Event::Connected { generation, .. } = &mut event {
-                *generation = self.display.begin();
+            match &mut event {
+                Event::Connected { generation: id, .. } => *id = generation.unwrap_or(1),
+                Event::Peer { display_key, .. } => *display_key = self.display.established(),
+                _ => {}
             }
             let _ = self.events.send(event);
         }

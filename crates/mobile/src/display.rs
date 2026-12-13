@@ -4,7 +4,7 @@ use crate::{Event, ScreenSink};
 use peerdesk_core::{
     frame::Picture, scale::ViewLimit, view_fps::ViewFps, view_picture::ViewPicture,
 };
-use peerdesk_net::{monitors::Monitor, NetError};
+use peerdesk_net::{identity::DisplayKey, monitors::Monitor, NetError};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
@@ -27,6 +27,7 @@ struct Support {
 #[derive(Debug, Default)]
 struct State {
     connection: i64,
+    peer: Option<DisplayKey>,
     screens: screens::Screens,
     controls: Option<queue::Sender<InputEvent>>,
     input: input::Input,
@@ -77,12 +78,23 @@ impl Display {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn established(&self) {
-        self.state().input.established();
+    pub(super) fn established(&self) -> Option<DisplayKey> {
+        let mut state = self.state();
+        state.input.established();
+        state.peer
     }
 
-    pub(super) fn begin(&self) -> i64 {
+    pub(super) fn begin(&self, peer: &str) -> i64 {
         let mut state = self.state();
+        let next = DisplayKey::for_peer(peer);
+        // 在新 sink 订阅之前隔离上台电脑的请求。旋转后的物理窗口尺寸仍属于手机。
+        if next.is_none() || state.peer != next {
+            state.preset = None;
+            state.screens = screens::Screens::default();
+            update(&self.fps, ViewFps::Adaptive);
+            update(&self.picture, ViewPicture::default());
+        }
+        state.peer = next;
         state.connection = state.connection.saturating_add(1);
         state.support = Support::default();
         state.input.disconnect();

@@ -223,9 +223,9 @@ fn a_decoder_finishing_after_reconnect_keeps_the_original_connection_number() {
             release,
         }),
     );
-    display.begin();
+    display.begin(&"ab".repeat(32));
     let mut old = (factory.0)().unwrap();
-    display.begin();
+    display.begin(&"ab".repeat(32));
     let mut current = (factory.0)().unwrap();
     let header = FrameHeader {
         codec: Codec::H264,
@@ -247,7 +247,7 @@ fn swift_calls_pause_resume_then_retire_the_original_input_queue() {
     let restart = display.restart();
     let mut input = display.open_input();
     let (events, rx) = std::sync::mpsc::channel();
-    let generation = display.begin();
+    let generation = display.begin(&"ab".repeat(32));
     let mut sink = display.attach(Box::new(Direct), events);
     sink.host_view_only(false);
     sink.select_monitor(&[

@@ -143,6 +143,26 @@ fn a_phone_session_sees_frames_and_its_taps_reach_the_host() {
         s.iter().any(|e| matches!(e, Event::Connected { .. }))
             && s.iter().any(|e| matches!(e, Event::Peer { .. }))
     });
+    let peer = seen
+        .iter()
+        .find(|e| matches!(e, Event::Peer { .. }))
+        .unwrap();
+    let line = peer.to_json();
+    let key = line
+        .split_once(r#""display_key":""#)
+        .expect("认证后提供显示偏好键")
+        .1;
+    let key = key.split('"').next().unwrap();
+    assert_eq!(key.len(), 64);
+    assert!(key
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    assert_ne!(key, peerdesk_net::identity::to_hex(&pin));
+    for event in &seen {
+        if !matches!(event, Event::Peer { .. }) {
+            assert!(!event.to_json().contains("display_key"));
+        }
+    }
     // 老端只有窗口提示能力，不能向它发新的预设编号。
     assert!(!session.set_display(1, 60));
     assert!(!session.set_display(2, 0x12));
@@ -484,6 +504,7 @@ fn events_become_one_line_of_json() {
         ),
         (
             Event::Peer {
+                display_key: None,
                 os: "MacOs".into(),
                 name: "a\\b".into(),
             },
