@@ -1727,14 +1727,22 @@ impl MediaSender {
         if self.codec == Codec::H264 && hint.is_some() {
             self.inter_cost.observe(encoded.key, encode_us);
         }
-        self.governor.on_frame(
-            now,
-            encode_us,
-            self.encode_hw,
-            encoded.payload.len(),
-            job.budget,
-            encoded.qp,
-        );
+        if cfg!(feature = "h264-fit-split")
+            && self.codec == Codec::H264
+            && !encoded.key
+            && hint.is_some_and(|h| h.same_as_previous())
+        {
+            self.governor.on_refinement(now, encode_us, self.encode_hw);
+        } else {
+            self.governor.on_frame(
+                now,
+                encode_us,
+                self.encode_hw,
+                encoded.payload.len(),
+                job.budget,
+                encoded.qp,
+            );
+        }
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
         if encoded.payload.len().saturating_mul(1000)
             >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)

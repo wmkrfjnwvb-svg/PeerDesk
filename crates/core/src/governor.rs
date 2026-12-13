@@ -59,17 +59,6 @@ pub struct FpsGovernor {
 }
 
 impl FpsGovernor {
-    pub(crate) fn on_refinement(
-        &mut self,
-        now: Time,
-        encode_us: u64,
-        hardware: bool,
-        size: usize,
-        budget: usize,
-        qp: Option<u8>,
-    ) {
-        self.on_frame(now, encode_us, hardware, size, budget, qp);
-    }
     /// 创建，从 `max_fps` 开始，档位按办公策略。
     #[must_use]
     pub fn new(max_fps: u32) -> Self {
@@ -141,14 +130,26 @@ impl FpsGovernor {
         budget: usize,
         qp: Option<u8>,
     ) -> u32 {
-        let start = self.frame_start.take().unwrap_or(now);
-        self.last_frame = Some(start);
-        self.on_cpu(now, start, encode_us, hardware);
+        self.record_work(now, encode_us, hardware);
         self.on_fit(now, size, budget, qp);
         self.fps()
     }
 
     /// CPU 信号：5 秒检查一次（见 [`crate::cpu`]）。
+    /// 后台仍真实消耗编码时间。静止期不能证明交互连续装得进，也不能证明连续装不进。
+    pub(crate) fn on_refinement(&mut self, now: Time, encode_us: u64, hardware: bool) {
+        self.record_work(now, encode_us, hardware);
+        self.strained = 0;
+        self.calm_since = None;
+        self.overflow_since = None;
+    }
+
+    fn record_work(&mut self, now: Time, encode_us: u64, hardware: bool) {
+        let start = self.frame_start.take().unwrap_or(now);
+        self.last_frame = Some(start);
+        self.on_cpu(now, start, encode_us, hardware);
+    }
+
     fn on_cpu(&mut self, now: Time, start: Time, encode_us: u64, hardware: bool) {
         self.cpu.on_frame(start, encode_us, hardware);
         let from = self.fps();
@@ -277,7 +278,7 @@ mod tests {
     fn background_steps_are_not_live_motion_fit_samples() {
         let mut g = FpsGovernor::new(10);
         for i in 0..6 {
-            g.on_refinement(Time(i * 200_000), 0, false, 2_890, 419, Some(38));
+            g.on_refinement(Time(i * 200_000), 0, false);
         }
         assert_eq!(g.fps(), 10);
         assert!(!g.due(Time(1_050_000)));
@@ -303,7 +304,7 @@ mod tests {
             g.on_frame(Time(i * 100_000), 0, false, 2_890, 419, Some(38));
         }
         g.on_frame(Time(400_000), 0, false, 250, 419, Some(38));
-        g.on_refinement(Time(1_000_000), 0, false, 250, 419, Some(38));
+        g.on_refinement(Time(1_000_000), 0, false);
         g.on_frame(Time(2_400_000), 0, false, 250, 419, Some(38));
         assert_eq!(g.fps(), 20);
     }
