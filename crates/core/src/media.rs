@@ -1777,12 +1777,10 @@ impl MediaSender {
         let parity = match self.fec {
             Fec::Xor => parity_for(&packets, self.fec_permille()),
             Fec::Rs => {
-                let floor = self.fec_permille();
+                let floor = self.fec_at(now);
                 let ratio =
                     if job.burst_limit.is_some() && !encoded.key && self.codec == Codec::H264 {
-                        let loss = self
-                            .last_observation()
-                            .map_or(0, |obs| obs.feedback.loss_permille);
+                        let loss = self.protection_feedback(now).map_or(0, |f| f.loss_permille);
                         protection::input_redundancy(data_count, loss, floor)
                     } else {
                         floor
@@ -2018,10 +2016,28 @@ impl MediaSender {
     /// （丢包低于 1% 时不加，最多 33%），大部分丢包当场补回，不用等重传。
     #[must_use]
     pub fn fec_permille(&self) -> u16 {
+        self.fec_at(self.clock)
+    }
+
+    fn fec_at(&self, now: Time) -> u16 {
         budget::fec_permille(
             self.network.profile().fec_permille,
-            self.last_observation().map(|o| o.feedback),
+            self.protection_feedback(now),
         )
+    }
+
+    // 只在分片时采用一轮往返内的非空证据。原始报告、带宽估计和编码预算均保持原义。
+    fn protection_feedback(&self, now: Time) -> Option<Feedback> {
+        let mut current = self.last_observation()?.feedback;
+        if self.codec == Codec::H264
+            && self.reports
+            && self.fec == Fec::Rs
+            && current.recv_bytes_per_s == 0
+            && current.loss_permille == 0
+        {
+            current.loss_permille = self.network.recent_loss(now, self.rtt_us).unwrap_or(0);
+        }
+        Some(current)
     }
 
     fn budget_inputs(&self) -> budget::Inputs {

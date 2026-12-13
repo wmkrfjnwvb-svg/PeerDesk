@@ -33,6 +33,7 @@ pub(super) struct Network {
     history: SendHistory,
     delivery: Option<delivery::Window>,
     last: Option<Observation>,
+    loss: Option<(Time, u16)>,
     rate_seen: Option<Time>,
 }
 
@@ -43,6 +44,7 @@ impl Network {
             history: SendHistory::new(),
             delivery: None,
             last: None,
+            loss: None,
             rate_seen: None,
         }
     }
@@ -94,6 +96,11 @@ impl Network {
         {
             self.rate_seen = Some(now);
         }
+        // 静默回报能携带累计确认或缺片，不能单凭收到这份回报推断丢包已经恢复。
+        let feedback = observation.feedback;
+        if feedback.recv_bytes_per_s > 0 || feedback.loss_permille > 0 {
+            self.loss = Some((now, feedback.loss_permille));
+        }
         self.last = Some(observation);
     }
 
@@ -136,7 +143,13 @@ impl Network {
         self.delivery.get_or_insert_with(delivery::Window::default);
     }
 
+    pub fn recent_loss(&self, now: Time, rtt_us: u64) -> Option<u16> {
+        let (at, loss) = self.loss?;
+        (at <= now && now.since(at) <= rtt_us).then_some(loss)
+    }
+
     pub fn path_changed(&mut self, now: Time) {
+        self.loss = None;
         if let Some(window) = &mut self.delivery {
             window.change_path(now);
         }
