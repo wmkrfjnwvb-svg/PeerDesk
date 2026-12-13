@@ -85,13 +85,7 @@ pub struct Filter {
 }
 
 impl Filter {
-    pub fn present(
-        &mut self,
-        id: u32,
-        key: bool,
-        hint: Option<Hint>,
-        rgb: &Screen,
-    ) -> Arc<Screen> {
+    pub fn present(&mut self, id: u32, key: bool, hint: Option<Hint>, rgb: &Screen) -> Arc<Screen> {
         let Some(hint) = hint else {
             self.anchor = None;
             return Arc::new(rgb.clone());
@@ -124,11 +118,7 @@ impl Filter {
 // H.264 的量化步长每增加 6 QP 翻倍。两次重建的误差可能相关，按步长倒数加权。
 // 权重每帧计算一次，像素用定点插值。融合只用于输出，原解码参考不变。
 fn blend(old: &Screen, new: &Screen, delta: u8) -> Screen {
-    // 2^(r/6) 的 Q16 表，r 为 QP 差除以 6 的余数。各架构上取整一致。
-    let steps = [65_536u32, 73_562, 82_570, 92_682, 104_032, 116_772];
-    let base = steps.get(usize::from(delta % 6)).copied().unwrap_or(65_536);
-    let denominator = 65_536 + (base << (delta / 6));
-    let weight = (1024 * 65_536 + denominator / 2) / denominator;
+    let weight = weight_for(delta);
     let mut out = old.clone();
     let mut incoming = new.pixels().iter();
     for y in 0..out.height() {
@@ -144,12 +134,56 @@ fn blend(old: &Screen, new: &Screen, delta: u8) -> Screen {
     out
 }
 
+fn weight_for(delta: u8) -> u32 {
+    // 2^(r/6) 的 Q16 表，r 为 QP 差除以 6 的余数。各架构上取整一致。
+    let steps = [65_536u32, 73_562, 82_570, 92_682, 104_032, 116_772];
+    let base = steps.get(usize::from(delta % 6)).copied().unwrap_or(65_536);
+    let denominator = 65_536 + (base << (delta / 6));
+    (1024 * 65_536 + denominator / 2) / denominator
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn gray(value: u32) -> Screen {
         Screen::new(2, 2, value * 0x010101)
+    }
+
+    #[test]
+    fn every_component_pair_and_qp_step_matches_scalar_rounding() {
+        let rgb = |r, g, b| r << 16 | g << 8 | b;
+        let picture = |old| {
+            let colors = (0..=65535u32)
+                .map(|pair| {
+                    let (x, y) = (pair >> 8, pair & 255);
+                    if old {
+                        rgb(x, y, 255 - x)
+                    } else {
+                        rgb(y, 255 - x, y)
+                    }
+                })
+                .collect();
+            Screen::from_pixels(256, 256, colors).unwrap()
+        };
+        let (old, new) = (picture(true), picture(false));
+        for delta in 1..=51 {
+            let weight = weight_for(delta);
+            let displayed = blend(&old, &new, delta);
+            for ((a, b), pixel) in old
+                .pixels()
+                .iter()
+                .zip(new.pixels())
+                .zip(displayed.pixels())
+            {
+                let channel = |shift: u32| {
+                    let left = (*a >> shift) & 255;
+                    let right = (*b >> shift) & 255;
+                    (left * (1024 - weight) + right * weight + 512) >> 10
+                };
+                assert_eq!(*pixel, rgb(channel(16), channel(8), channel(0)));
+            }
+        }
     }
 
     #[test]
