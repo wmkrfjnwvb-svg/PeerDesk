@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 
 use crate::adaptive::Profile;
 use crate::cc::delivery;
-use crate::cc::report::{ArrivalReport, SendHistory, SentPacket};
+use crate::cc::report::{ArrivalReport, PacketResult, SendHistory, SentPacket};
 use crate::estimator::{FrameMeasure, FrameObservation, Observation, RateEstimator};
 use crate::time::Time;
 
@@ -30,6 +30,21 @@ pub(super) struct FeedbackUpdate {
     pub observation: Option<FrameObservation>,
     /// 最新实测之后交网的原片，已有至少一片在逐包报告中明确未到。
     pub newer_gap: bool,
+    /// 只保留到本次反馈处理完，不合并其他帧的确认或校验片。
+    resolved: Vec<PacketResult>,
+}
+
+impl FeedbackUpdate {
+    /// 对账结果已去重，只有实际发送的画面原片带帧号。未覆盖的片不推断成功。
+    pub fn received_all(&self, frame: u32, expected: usize) -> bool {
+        expected != 0
+            && self
+                .resolved
+                .iter()
+                .filter(|p| p.sent.frame == Some(frame) && p.recv_time.is_some())
+                .count()
+                == expected
+    }
 }
 
 pub(super) struct Network {
@@ -73,8 +88,9 @@ impl Network {
         rtt_us: u64,
     ) -> FeedbackUpdate {
         let previous = self.frame_observation();
+        let mut packets = Vec::new();
         let effects = report.map_or_else(Effects::default, |report| {
-            let packets = self.history.resolve(report);
+            packets = self.history.resolve(report);
             // 对账已去重，只有画面原片带帧号。小帧也能暴露缺口，不能等到调速采纳。
             // 保留交网顺序而非反馈顺序，防止迟到的旧下界覆盖更新的缺口。
             let gap = packets
@@ -92,6 +108,7 @@ impl Network {
         let current = self.frame_observation();
         FeedbackUpdate {
             effects,
+            resolved: packets,
             frame_bound_bps: self.estimator.take_frame_bound(),
             observation: current.filter(|s| Some(*s) != previous),
             newer_gap: current
