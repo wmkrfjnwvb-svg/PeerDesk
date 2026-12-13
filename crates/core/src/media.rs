@@ -1658,6 +1658,19 @@ impl MediaSender {
             .saturating_sub(VIDEO_HEADER_LEN)
             // 按较长的 RS 校验分片头留出空间（异或的短 2 字节，不另算）
             .saturating_sub(RS_PARITY_PREFIX);
+        // 只缩短两片一校验的最长原片。末片可以短一个字节，RS 前缀已有两种长度。
+        #[cfg(feature = "h264-rs-pair-width")]
+        let max = if self.codec == Codec::H264
+            && !self.encode_hw
+            && self.fec == Fec::Rs
+            && max != 0
+            && encoded.payload.len().div_ceil(max) == 2
+            && (2 * usize::from(self.fec_permille())).div_ceil(1000) == 1
+        {
+            encoded.payload.len().div_ceil(2)
+        } else {
+            max
+        };
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {

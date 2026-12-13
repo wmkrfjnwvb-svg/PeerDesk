@@ -106,4 +106,12 @@ fn keep_other_shapes_codecs_and_protection_modes() {
         unmodified(Codec::H264, false, Fec::Rs, Profile::STABLE),
         [1194, 728]
     );
+    let two = Profile {
+        fec_permille: 501,
+        ..Profile::WIRELESS
+    };
+    assert_eq!(
+        unmodified(Codec::H264, false, Fec::Rs, two),
+        [1194, 728, 1200, 1200]
+    );
 }
