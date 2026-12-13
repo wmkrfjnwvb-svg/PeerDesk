@@ -1996,6 +1996,8 @@ impl H264Encoder {
                 .set_rates(rates)
                 .map_err(|_| Error::Inconsistent("H.264 编码失败"))?;
         }
+        #[cfg(feature = "h264-refine-audit")]
+        refine_audit::configure(coded, rates, fresh);
         let area = match input {
             Input::Rgb(screen) if changed && !fresh && !self.force_key => {
                 Some(self.area.observe(screen))
@@ -2087,6 +2089,18 @@ impl H264Encoder {
         // 补清晰补不动了（降一步的量链路一次装不下，见 qp::REFINE_STEP_KEY_TIMES）：这个码率下就算补完，
         // 不再编（否则画面不动也一直按同一个 QP 编空帧）。画面再变时重新开始补。
         if kind == qp::Kind::Refine && !fresh && self.qp.top().is_some_and(|now| qp >= now) {
+            #[cfg(feature = "h264-refine-audit")]
+            refine_audit::blocked(
+                self.frame_id,
+                self.frame_at,
+                choice.step,
+                FrameInput::I420 {
+                    y: &self.planes.0,
+                    u: &self.planes.1,
+                    v: &self.planes.2,
+                },
+                budget,
+            );
             self.refine_left = 0;
             encode_log::record(
                 self.frame_id,
@@ -2472,7 +2486,11 @@ impl H264Encoder {
             },
         };
         match self.soft.submit(input, ask) {
-            Ok(Submitted::Ready(Finished::Frame(frame))) if frame.token == ask.token => Ok(frame),
+            Ok(Submitted::Ready(Finished::Frame(frame))) if frame.token == ask.token => {
+                #[cfg(feature = "h264-refine-audit")]
+                refine_audit::submitted(input, ask, &frame);
+                Ok(frame)
+            }
             // 软件后端按 QP 同步编：不攒帧、不丢帧。别的回答都是后端违约
             Ok(Submitted::Ready(_) | Submitted::Pending) | Err(_) => {
                 Err(Error::Inconsistent("H.264 编码失败"))

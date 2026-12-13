@@ -28,3 +28,10 @@ peerdesk-platform.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+h264-refine-audit = ["peerdesk-media/h264-refine-audit"]
+
+[[example]]
+name = "refine_cost"
+required-features = ["h264-refine-audit"]
