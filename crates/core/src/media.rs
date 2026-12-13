@@ -2864,9 +2864,17 @@ mod tests {
         let nacks: Vec<(u32, u16)> = (0..10).map(|i| (1, i)).collect();
         let fb = encode_feedback(&Feedback::default(), &Extension::default(), &nacks);
         let at = t.plus(1_000_000);
-        let again = tx.on_feedback_datagram(at, &fb).unwrap();
+        let mut decisions = Vec::new();
+        let again = tx
+            .on_feedback_with_repairs(at, &fb, |d| decisions.push(d))
+            .unwrap();
         assert_eq!(again.len(), 3);
         assert_eq!(tx.stats().resend_capped, 7);
+        assert_eq!(decisions.len(), 4);
+        let stop = decisions.last().unwrap();
+        assert_eq!(stop.fragment, 3);
+        assert_eq!(stop.reason, repair::Reason::Capped(7));
+        assert!(stop.used_bytes >= stop.allowance_bytes);
         assert_eq!(tx.net_limited, Some((at, NetCause::ResendCapped)));
     }
 
@@ -4691,6 +4699,63 @@ mod tests {
             .on_feedback_datagram(Time(60_000), &unknown)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn repair_observer_separates_missing_history_from_pacer_and_rtt_wait() {
+        use repair::Reason;
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let packets = tx
+            .on_frame(Time::ZERO, &Screen::new(16, 16, 1), true, 40_000)
+            .unwrap();
+        tx.on_packet_sent(Time(10_000), 0, &packets[0]);
+        let fb = encode_feedback(
+            &Feedback::default(),
+            &Extension::default(),
+            &[(1, 1), (1, 0), (1, 0), (9, 0), (1, 900)],
+        );
+        let mut log = Vec::new();
+        let out = tx
+            .on_feedback_with_repairs(Time(100_000), &fb, |d| log.push(d))
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].fragment, Some((1, 0)));
+        assert_eq!(
+            log.iter().map(|d| d.reason).collect::<Vec<_>>(),
+            [
+                Reason::OriginalQueued,
+                Reason::Schedule,
+                Reason::RetryQueued,
+                Reason::UnknownFrame,
+                Reason::UnknownFragment,
+            ]
+        );
+        assert_eq!(log[1].sent, Some(Time(10_000)));
+        assert_eq!(log[2].used_bytes, out[0].body.len() as u64);
+        assert_eq!(tx.stats().resend_unsent, 4);
+        tx.on_packet_sent(Time(110_000), 1, &out[0]);
+        let short = encode_feedback(
+            &Feedback {
+                queue_delay_us: 5_000,
+                ..Feedback::default()
+            },
+            &Extension::default(),
+            &[(1, 0)],
+        );
+        log.clear();
+        assert!(tx
+            .on_feedback_with_repairs(Time(154_999), &short, |d| log.push(d))
+            .unwrap()
+            .is_empty());
+        assert_eq!(log[0].reason, Reason::TooEarly);
+        assert_eq!(log[0].sent, Some(Time(110_000)));
+        assert_eq!(log[0].wait_us, 45_000);
+        assert_eq!(
+            tx.on_feedback_datagram(Time(155_000), &short)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
