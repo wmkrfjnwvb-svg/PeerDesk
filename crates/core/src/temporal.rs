@@ -88,7 +88,7 @@ impl Filter {
     pub fn present(
         &mut self,
         id: u32,
-        _key: bool,
+        key: bool,
         hint: Option<Hint>,
         rgb: &Screen,
     ) -> Arc<Screen> {
@@ -101,7 +101,9 @@ impl Filter {
                 .checked_sub(old.id)
                 .is_some_and(|n| n > 0 && n <= u32::from(hint.span));
             let same_size = old.rgb.width() == rgb.width() && old.rgb.height() == rgb.height();
-            if covered && same_size && old.qp < hint.qp {
+            // 只有独立帧重建参考图。普通增量更新不能单凭 QP 抬高就回用旧图。
+            let recovering = key || old.reference_qp > old.qp;
+            if recovering && covered && same_size && old.qp < hint.qp {
                 // P 帧只重编部分区域。接收端没有块级 QP 图，尚未追上锚帧前，
                 // 只有量化更粗的新证据可以降低新图权重，避免未更新的块反复变糊。
                 old.reference_qp = old.reference_qp.max(hint.qp);
