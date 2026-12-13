@@ -56,9 +56,10 @@ data class UiState(
     val hostViewOnly: Boolean? = null,
     val localViewOnly: Boolean = false,
     val input: InputGrant? = null,
-    /** null 表示本轮尚未验证。迁移时旧 peer 和画面保留，但不可沿用旧连接的能力。 */
+    /** null 表示本轮尚未验证。迁移时保留旧 peer，不能沿用旧画面和能力。 */
     val displaySupport: CoreEvent.Display? = null,
     val reconnecting: CoreEvent.Reconnecting? = null,
+    val stopping: Boolean = false,
     val coreNotice: CoreEvent.Notice? = null,
     /** 屏幕上的鼠标是展开的大鼠标，还是收成了小鼠标（默认小鼠标）。 */
     val mouseExpanded: Boolean = false,
@@ -89,14 +90,17 @@ data class UiState(
     val containerH: Float = 0f,
     val view: ViewState = ViewState(),
 ) {
-    // QUIC 握手仅表示链路已通。收到 Peer 后才能开始操作桌面。
+    // 已经认证过用于保存设备和判断结束原因。桌面和输入还要等本轮首帧。
     val connected: Boolean get() = peer != null
     internal fun routeReady(path: Route, generation: Long? = null) = copy(
         route = path, connectionGeneration = generation, monitors = null, displaySupport = null, hostViewOnly = null,
+        quality = null, firstPicture = null,
     ).resetInput(0)
-    internal fun retrying(event: CoreEvent.Reconnecting) = copy(
-        reconnecting = event, connectionGeneration = null, monitors = null, displaySupport = null, hostViewOnly = null,
-    ).resetInput(0)
+
+    internal fun retrying(event: CoreEvent.Reconnecting) = routeReady(Route.Unknown).copy(reconnecting = event)
+
+    internal fun stoppingSession() = routeReady(Route.Unknown).copy(stopping = true)
+
     internal fun acceptDisplay(event: CoreEvent.Display) =
         if (displaySupport == null) this else copy(displaySupport = event)
 
@@ -199,11 +203,14 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     // Rust 在握手验证后才发 Peer。失败的尝试不能覆盖上一次可用的设备和凭据。
     private fun authenticated(peer: CoreEvent.Peer) {
-        val established = _ui.value.connected
-        inputBoundary { it.acceptPeer(peer, SystemClock.uptimeMillis()) }
-        // 中继升级到直连、断线重连时也会再次收到 Peer。
-        if (established) return
-        val state = _ui.value
+        val state = synchronized(this) {
+            if (_ui.value.stopping) return
+            val established = _ui.value.connected
+            inputBoundary { it.acceptPeer(peer, SystemClock.uptimeMillis()) }
+            // 中继升级到直连、断线重连时也会再次收到 Peer。密钥和偏好写入留在锁外。
+            if (established) return
+            _ui.value
+        }
         val sealed = state.password.takeIf { state.rememberPassword && it.isNotEmpty() }?.let(SecretStore::encrypt)
         prefs.edit().putString(KEY_SERVER, state.server.trim()).putString(KEY_CODE, state.code)
             .putString(KEY_RECENT, RecentDevices.encode(state.recent))
@@ -220,7 +227,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         if (s.phase != Phase.Connect || !canStartConnection(s.code, s.password)) return
         _ui.update {
             it.copy(
-                phase = Phase.Session, notice = null, route = Route.Unknown,
+                phase = Phase.Session, notice = null, route = Route.Unknown, stopping = false,
                 peer = null, quality = null, reconnecting = null, coreNotice = null,
                 display = DisplayPreferences(), displaySupport = null,
                 connectionGeneration = null, monitors = null, switchingFrom = null, firstPicture = null,
@@ -280,7 +287,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         }
         _ui.update {
             it.copy(
-                phase = Phase.Connect, notice = notice, quality = null,
+                phase = Phase.Connect, notice = notice, quality = null, stopping = false,
                 password = if (it.rememberPassword || (it.peer == null && !backgroundEnd)) it.password else "",
                 peer = null, reconnecting = null, coreNotice = null,
                 display = DisplayPreferences(), displaySupport = null,
@@ -290,6 +297,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun handleEvent(ev: CoreEvent) {
+        if (_ui.value.stopping) return
         when (ev) {
             is CoreEvent.Connected ->
                 inputBoundary { it.routeReady(ev.route, ev.generation) }
@@ -316,6 +324,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     /** 和主线程输入互斥，防止一组按键或触摸跨过权限边界。 */
     @Synchronized
     private fun inputBoundary(change: (UiState) -> UiState) {
+        if (_ui.value.stopping) return
         _ui.update(change)
         pushView()
     }
@@ -366,8 +375,11 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         stopSession()
     }
 
+    @Synchronized
     private fun stopSession() {
         val ns = session ?: return
+        if (_ui.value.stopping) return
+        _ui.update { it.stoppingSession() }
         ns.releaseAll()
         ns.stop()
         if (stopRequestedAt == 0L) stopRequestedAt = SystemClock.uptimeMillis()

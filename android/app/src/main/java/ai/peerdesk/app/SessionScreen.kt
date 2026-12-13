@@ -38,7 +38,10 @@ import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.ui.text.style.TextOverflow
@@ -108,6 +111,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
     val density = LocalDensity.current
     val slopPx = remember(ctx) { ViewConfiguration.get(ctx).scaledTouchSlop.toFloat() }
     val notchPx = with(density) { 40.dp.toPx() }
+    val progress = ui.progress
     val grant = ui.input
     var pressed by remember(grant) { mutableStateOf(false) }
     var keyCatcher by remember(grant) { mutableStateOf<KeyCatcherView?>(null) }
@@ -170,7 +174,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
     // 返回键：第一次显示工具条并提示，2 秒内再按一次才断开（边缘滑动手势操作时容易误触）
     val backHint = stringResource(R.string.back_again_to_disconnect)
     BackHandler {
-        if (!ui.connected) vm.disconnect()
+        if (progress != null) vm.disconnect()
         else if (vm.onBackPressed() == BackAction.ShowHint) Toast.makeText(ctx, backHint, Toast.LENGTH_SHORT).show()
     }
 
@@ -206,8 +210,8 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                     it.place(ui.shownRect, bw, bh)
                 },
             )
-            // 保留 Surface 接收首帧，认证通过前不创建输入层。
-            if (!ui.connected || ui.switchingFrom != null) return@desktop
+            // 保留 Surface 接收首帧，等待期间不创建输入层。
+            if (progress != null) return@desktop
             if (grant == null) {
                 Box(Modifier.fillMaxSize().pointerInput(Unit) {
                     detectTransformGestures { center, pan, zoom, _ ->
@@ -246,8 +250,8 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
             if (ui.ripples.isNotEmpty()) RippleLayer(ui.ripples, onIdle = vm::pruneRipples)
         }
 
-        if (!ui.connected || ui.switchingFrom != null) {
-            ConnectionProgress(ui, vm::disconnect)
+        if (progress != null) {
+            ConnectionProgress(ui, progress, vm::disconnect)
             return@Box
         }
 
@@ -286,40 +290,54 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
 }
 
 @Composable
-private fun ConnectionProgress(ui: UiState, cancel: () -> Unit) {
-    val message = when {
-        ui.switchingFrom != null -> stringResource(R.string.monitor_switching)
-        ui.reconnecting != null -> stringResource(R.string.session_retrying, ui.reconnecting.attempt)
-        ui.route != Route.Unknown -> stringResource(R.string.session_verifying)
-        else -> stringResource(R.string.session_connecting)
+private fun ConnectionProgress(ui: UiState, progress: SessionProgress, cancel: () -> Unit) {
+    val message = when (progress) {
+        SessionProgress.Connecting -> stringResource(R.string.session_connecting)
+        SessionProgress.Verifying -> stringResource(R.string.session_verifying)
+        SessionProgress.Switching -> stringResource(R.string.monitor_switching)
+        SessionProgress.WaitingForPicture -> stringResource(R.string.status_waiting)
+        SessionProgress.WaitingForScreen -> stringResource(R.string.monitor_waiting)
+        SessionProgress.Stopping -> stringResource(R.string.session_stopping)
+        is SessionProgress.Retrying -> with(progress.event) {
+            when {
+                !ui.connected -> stringResource(R.string.session_retrying, attempt)
+                reason == Reason.NetworkLost || reason == Reason.Other ->
+                    stringResource(R.string.session_reconnecting, attempt)
+                else -> stringResource(R.string.session_reconnecting_why, attempt, stringResource(reason.cause))
+            }
+        }
     }
+    // SurfaceView 留在下层接收新帧。遮罩始终不透明，进度条只表示等待，不猜剩余时间。
     Box(
-        Modifier.fillMaxSize().background(Color(0xFF101C30)).windowInsetsPadding(WindowInsets.displayCutout),
+        Modifier.fillMaxSize().background(Color(0xFF0B1220)).windowInsetsPadding(WindowInsets.displayCutout).imePadding(),
         contentAlignment = Alignment.Center,
     ) {
         Column(
-            Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+            Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Image(painterResource(R.drawable.ic_remote_pair), contentDescription = null)
-            if (ui.switchingFrom == null && ui.code.isNotEmpty()) {
+            if (ui.code.isNotEmpty()) {
                 Text(formatCode(ui.code), style = MaterialTheme.typography.headlineSmall, color = Color.White)
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                CircularProgressIndicator(Modifier.size(16.dp), color = Color(0xFF85BCFF), strokeWidth = 2.dp)
-                Text(
-                    message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    style = MaterialTheme.typography.bodyMedium, color = Color(0xFFD4E1F3),
-                )
-            }
-            TextButton(
+            LinearProgressIndicator(
+                modifier = Modifier.width(192.dp),
+                color = Color(0xFF73A8FF), trackColor = Color(0xFF223957),
+            )
+            Text(
+                message, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                textAlign = TextAlign.Center,
+                style = MaterialTheme.typography.bodyMedium, color = Color(0xFFD4E1F3),
+            )
+            if (progress != SessionProgress.Stopping) TextButton(
                 onClick = cancel,
+                modifier = Modifier.heightIn(min = 48.dp),
                 shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.textButtonColors(containerColor = Color(0xFF263852), contentColor = Color.White),
+                colors = ButtonDefaults.textButtonColors(containerColor = Color(0xFF1E3A5F), contentColor = Color.White),
                 contentPadding = PaddingValues(horizontal = 26.dp, vertical = 10.dp),
             ) {
-                Text(stringResource(if (ui.switchingFrom != null) R.string.toolbar_disconnect else R.string.session_cancel))
+                Text(stringResource(if (ui.connected) R.string.toolbar_disconnect else R.string.session_cancel))
             }
         }
     }
@@ -404,14 +422,9 @@ private fun SessionControls(
 /** 一行状态；网络变差时再加一行原因和建议。不弹窗。 */
 @Composable
 private fun StatusLine(ui: UiState) {
-    val r = ui.reconnecting
     val q = ui.quality
     val line: String = when {
-        // 网络断了是常态，不重复原因；重拨失败（例如对方不在线了）才说为什么。核心的原文不显示
-        r != null && (r.reason == Reason.NetworkLost || r.reason == Reason.Other) ->
-            stringResource(R.string.session_reconnecting, r.attempt)
-        r != null -> stringResource(R.string.session_reconnecting_why, r.attempt, stringResource(r.reason.cause))
-        q == null -> stringResource(R.string.status_waiting)
+        q == null -> stringResource(R.string.status_waiting_stats)
         else -> {
             val (v, mbps) = splitBitrate(q.recvKbps)
             val rate = if (mbps) stringResource(R.string.status_mbps, v) else stringResource(R.string.status_kbps, q.recvKbps)
@@ -424,7 +437,7 @@ private fun StatusLine(ui: UiState) {
         }
     }
     val status = when {
-        r != null || q == null -> Color(0xFFFFCE7A)
+        q == null -> Color(0xFF93C5FD)
         ui.route == Route.Relay -> Color(0xFF89BEFF)
         else -> Color(0xFF4BDBA4)
     }
@@ -445,7 +458,7 @@ private fun StatusLine(ui: UiState) {
         )
     }
     val problem = q?.let(::diagnoseNetwork)
-    if (r == null && problem != null) {
+    if (problem != null) {
         val why = when (problem) {
             is NetworkProblem.LocalRouter -> stringResource(R.string.diag_router, problem.routerMs)
             NetworkProblem.Internet -> stringResource(R.string.diag_internet)
