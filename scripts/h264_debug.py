@@ -106,7 +106,7 @@ def debug(root, frame, events):
     path = root / "debug.csv"
     if not path.exists():
         return
-    targets = {"receive": "arrive", "feedback": "process"}
+    targets = {"receive": "arrive", "feedback": "process", "retry": "process"}
     matches = {(e.at_us, e.event, e.seq) for e in events if e.event in targets.values()}
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream)
@@ -117,6 +117,8 @@ def debug(root, frame, events):
                 raise ValueError(f"debug.csv 第 {reader.line_num} 行不完整")
             kind, seq, when = row["event"], row["seq"], int(row["at_us"])
             if kind in targets:
+                if kind == "retry" and int(row["frame_id"]) != frame:
+                    continue
                 if (when, targets[kind], seq) not in matches:
                     continue
             elif kind in ("publish", "display", "decode"):
@@ -174,6 +176,11 @@ def diagram(events):
         kind = event.event
         if kind in ("context", "process", "feedback", "receive"):
             continue
+        if kind == "retry":
+            group = (kind, next((s for s in event.detail.split() if s.startswith("reason=")), ""))
+            if group in seen:
+                continue
+            seen.add(group)
         if kind in ("send", "arrive", "report"):
             # 同样由 floor 推进触发的两份回报，可能只有后者覆盖目标帧。
             group = (kind, event.detail.split(" ")[0],
@@ -183,7 +190,7 @@ def diagram(events):
             seen.add(group)
         # 不把自由文本、文件名和控制符拼入图语法。
         facts = " ".join(s for s in event.detail.split() if re.fullmatch(
-            r"(?:key|payload_bytes|budget_bytes|qp|kind|trigger_frame|next_frame|reason|bit|generated_us|original|parity|result)"
+            r"(?:key|payload_bytes|budget_bytes|qp|kind|trigger_frame|next_frame|reason|bit|generated_us|original|parity|result|fragment)"
             r"=[a-zA-Z0-9_.-]+", s))
         seq = f" seq={int(event.seq)}" if event.seq else ""
         arrow = {"arrive": "TX->>RX", "confirmed": "RX-->>TX", "negative": "RX-->>TX"}
