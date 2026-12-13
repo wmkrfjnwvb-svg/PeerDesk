@@ -175,6 +175,8 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        #[cfg(feature = "h264-pressure")]
+        self.estimator.on_path_changed(now);
         #[cfg(feature = "h264-restored-capacity")]
         {
             self.recovery.change_path(now);

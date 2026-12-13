@@ -15,7 +15,7 @@ const START_PERMILLE: i64 = 800;
 /// 预算剩下多少（千分比）以下退出 ALR。
 const STOP_PERMILLE: i64 = 500;
 /// 预算最多攒多久的量（微秒）。
-const WINDOW_US: u64 = 500_000;
+pub(crate) const WINDOW_US: u64 = 500_000;
 
 /// 应用受限检测。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

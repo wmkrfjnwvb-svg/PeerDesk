@@ -767,6 +767,10 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     #[cfg(feature = "h264-restored-capacity")]
     fn on_recovery_bound(&mut self, _bps: u64) {}
 
+    /// 路径改变时清空只能在同一路径复用的排队证据。
+    #[cfg(feature = "h264-pressure")]
+    fn on_path_changed(&mut self, _now: Time) {}
+
     /// 已有原始数据包发出的一帧，其分片总数；不含校验/重传，不表示全部已发完。
     /// 在 on_sent 之后通知；旧估计器不使用这份身份信息。
     fn on_frame_packet_count(&mut self, _frame: u32, _total: std::num::NonZeroU32) {}

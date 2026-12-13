@@ -572,7 +572,7 @@ struct StartProbe {
 
 /// 连续这么久（微秒）没有任何网络受限的原因、预算桶也判成受限，才算应用受限（进慢）；一出现网络受限的原因
 /// 马上不算（出快）。500 ms 是预算桶攒满的时间（[`crate::cc::alr`]，WebRTC 同值）。
-const APP_LIMITED_AFTER_US: u64 = 500_000;
+const APP_LIMITED_AFTER_US: u64 = crate::cc::alr::WINDOW_US;
 /// 编出的帧达到预算的这么多（千分比）就算编码器被码率卡着。
 const NEAR_BUDGET_PERMILLE: usize = 800;
 

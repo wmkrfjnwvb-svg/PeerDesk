@@ -210,6 +210,9 @@ pub enum Sample {
 /// 同速率、同已达发送时刻时，按原始事实身份升序打破平局。
 type ServiceIdentityOrder = std::cmp::Reverse<(u8, u32, Time, Time, Time, u64)>;
 
+#[cfg(feature = "h264-pressure")]
+mod pressure;
+
 /// 按帧的码率控制。
 #[derive(Debug, Clone)]
 pub struct FrameCc {
@@ -223,6 +226,8 @@ pub struct FrameCc {
     recent_lower: Option<ClosedService>,
     /// 连着几个容量样本明显低于估计（连着 [`JUMP_AFTER`] 个才直接降到样本，之前照常平滑：单帧的抖动不来回大降）。
     lows: u32,
+    #[cfg(feature = "h264-pressure")]
+    pressure: pressure::Pressure,
     /// 估计背后有几次测量（容量样本、下界样本、探测都算）：容量样本按 max(λ, 1/次数) 平滑（照 NDTC），
     /// 起步时第一个样本直接用，估计很快落到实际值；估计已经有很多次测量撑着时，单个样本只按 λ 平滑。
     ///
@@ -267,6 +272,8 @@ impl FrameCc {
             support: None,
             recent_lower: None,
             lows: 0,
+            #[cfg(feature = "h264-pressure")]
+            pressure: pressure::Pressure::default(),
             samples: 0,
             frames: BTreeMap::new(),
             probes: BTreeMap::new(),
@@ -324,6 +331,12 @@ impl FrameCc {
 
     /// 一帧测完：按结果调整估计。
     pub fn on_sample(&mut self, sample: Sample) {
+        #[cfg(feature = "h264-pressure")]
+        self.pressure.interrupt();
+        self.update_capacity(sample, 0);
+    }
+
+    fn update_capacity(&mut self, sample: Sample, prior_us: u64) {
         let before = self.capacity_bps;
         self.samples = self.samples.saturating_add(1);
         match sample {
@@ -343,7 +356,8 @@ impl FrameCc {
                 let low =
                     bps.saturating_mul(1000) < self.capacity_bps.saturating_mul(DROP_PERMILLE);
                 // 权重取三者最大：λ、起步时的 1/测量次数、被拉长的时间占 [`DECISIVE_STRETCH_US`] 的比例
-                let stretched = stretch_us.saturating_mul(1000) / DECISIVE_STRETCH_US;
+                let stretched =
+                    stretch_us.saturating_add(prior_us).saturating_mul(1000) / DECISIVE_STRETCH_US;
                 let weight = SMOOTH_PERMILLE
                     .max(1000 / self.samples)
                     .max(stretched)
@@ -729,6 +743,11 @@ impl RateEstimator for FrameCc {
         }
     }
 
+    #[cfg(feature = "h264-pressure")]
+    fn on_path_changed(&mut self, now: Time) {
+        self.pressure.change_path(now);
+    }
+
     fn on_frame_packet_count(&mut self, frame: u32, total: std::num::NonZeroU32) {
         // 总数信息只能附在已实际发出过包的 span 上；不能预先创建在途/测量状态。
         if let Some(span) = self.frames.get_mut(&frame) {
@@ -867,7 +886,15 @@ impl FrameCc {
             let result = self.classify(&span);
             if let Ok(sample) = result {
                 self.remember_frame(closed.at, frame, &span, sample);
-                self.on_sample(sample);
+                #[cfg(feature = "h264-pressure")]
+                let prior_us = self.pressure.prior_us(closed.at, &span, sample);
+                #[cfg(not(feature = "h264-pressure"))]
+                let prior_us = 0;
+                if prior_us > 0 {
+                    self.notes
+                        .push(format!("连续瓶颈，计入前帧独立拉长 {prior_us} µs"));
+                }
+                self.update_capacity(sample, prior_us);
             }
             let outcome = Self::outcome_of(result, &span, false);
             self.note_measure(closed.at, false, frame, &span, outcome, before);
@@ -1068,6 +1095,89 @@ mod tests {
         assert_eq!(c.capacity_bps(), 2_000_000);
         frame(&mut c, 2, 3, 480, 480, None);
         assert_eq!(c.capacity_bps(), 3_000_000);
+    }
+
+    #[cfg(feature = "h264-pressure")]
+    mod pressure_examples {
+        use super::*;
+
+        fn steady() -> FrameCc {
+            let mut c = FrameCc::new(Profile::STABLE, 1_000_000, 100_000, 200_000_000);
+            for _ in 0..5 {
+                c.on_sample(Sample::AtLeast(125_000));
+            }
+            c
+        }
+
+        fn slow(c: &mut FrameCc, id: u32, sent: u64, received: u64) {
+            let span = Span {
+                sent: 2,
+                resolved: 2,
+                arrived: 2,
+                first_size: 1200,
+                received: 1200,
+                first_send: Some(Time(sent)),
+                last_send: Some(Time(sent)),
+                first_recv: Some(Time(received)),
+                last_recv: Some(Time(received + 48_000)),
+                pace: 125_000,
+                ..Default::default()
+            };
+            c.apply_frames(ClosedFrames {
+                at: Time(sent + 120_000),
+                spans: vec![(id, span)],
+            });
+        }
+
+        #[test]
+        fn two_distinct_slow_intervals_give_more_evidence_than_one() {
+            let mut c = steady();
+            slow(&mut c, 1, 0, 50_000);
+            assert_eq!(c.capacity_bps(), 760_000);
+            slow(&mut c, 2, 150_000, 200_000);
+            // 两帧各拉长 48 ms，合计 96 ms 占 200 ms 的 48%。
+            assert_eq!(c.capacity_bps(), 491_200);
+        }
+
+        #[test]
+        fn a_path_change_or_intervening_positive_evidence_breaks_the_pair() {
+            for switch in [true, false] {
+                let mut c = steady();
+                slow(&mut c, 1, 0, 50_000);
+                if switch {
+                    c.on_path_changed(Time(130_000));
+                } else {
+                    c.on_sample(Sample::AtLeast(95_000));
+                }
+                slow(&mut c, 2, 150_000, 200_000);
+                assert_eq!(c.capacity_bps(), 592_000);
+            }
+        }
+
+        #[test]
+        fn old_path_feedback_cannot_supply_new_path_pressure() {
+            let mut c = steady();
+            c.on_path_changed(Time(50_000));
+            slow(&mut c, 1, 0, 50_000);
+            slow(&mut c, 2, 150_000, 200_000);
+            assert_eq!(c.capacity_bps(), 592_000);
+        }
+
+        #[test]
+        fn independent_pressure_expires_at_the_budget_horizon() {
+            let mut c = steady();
+            slow(&mut c, 1, 0, 50_000);
+            slow(&mut c, 2, 380_000, 430_000);
+            assert_eq!(c.capacity_bps(), 592_000);
+        }
+
+        #[test]
+        fn overlapping_receipts_do_not_count_as_independent_pressure() {
+            let mut c = steady();
+            slow(&mut c, 1, 0, 50_000);
+            slow(&mut c, 2, 20_000, 70_000);
+            assert_eq!(c.capacity_bps(), 592_000);
+        }
     }
 
     #[test]
