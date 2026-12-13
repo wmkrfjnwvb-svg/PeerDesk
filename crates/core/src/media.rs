@@ -305,6 +305,8 @@ struct Kept {
     frame: u32,
     /// 首次交给节奏器的时刻。重传请求会刷新判丢计时，但不能改变完整交付耗时。
     published: Time,
+    /// 最近一帧原片全部对账且帧 ACK 已到的时刻。后续空回执不能续期。
+    settled_at: Option<Time>,
     /// 编码帧本身的长度，不含分片头、纠错和重传。
     bytes: u64,
     packets: Vec<Outgoing>,
@@ -835,6 +837,7 @@ impl MediaSender {
     /// 定时调用（约 25 ms）：网络控制器的定时任务（应用受限的预算、定期探测）。
     pub fn on_tick(&mut self, now: Time) {
         self.touch(now);
+        self.recheck_still_screen(now);
         // 没有包发时预算桶照常累积
         self.alr.set_estimate(self.rate_bps());
         self.alr.on_tick(now);
@@ -1761,6 +1764,7 @@ impl MediaSender {
         self.recent.push_back(Kept {
             frame: frame_id,
             published: now,
+            settled_at: None,
             bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
             sent: vec![None; data_count],
@@ -2076,6 +2080,9 @@ impl MediaSender {
         }
         self.network.observe(now, obs);
         let delivered = self.latest_idle_delivery(now, feedback);
+        if self.codec == Codec::H264 && self.reports && delivered.is_some() {
+            self.note_settled_frame(now);
+        }
         self.acknowledge(now, feedback);
         self.adapt_profile(feedback.loss_permille);
         // 画面停下了：半分辨率时在后台送原尺寸的关键帧（补清晰）
@@ -2115,6 +2122,51 @@ impl MediaSender {
     pub fn on_feedback(&mut self, now: Time, feedback: &Feedback) {
         self.touch(now);
         self.observe(now, feedback, Extension::default());
+    }
+
+    /// 帧 ACK 可以包含修复。还要由同一帧的逐包服务核对齐全部原片。
+    fn note_settled_frame(&mut self, now: Time) {
+        let age = self.cfg.policy.rate_stale_after_us;
+        let Some(service) = self.network.closed_service(now, age) else {
+            return;
+        };
+        let Some(kept) = self.recent.back_mut() else {
+            return;
+        };
+        if service.source != crate::estimator::ServiceSource::Frame(kept.frame) {
+            return;
+        }
+        let bytes = kept.packets.iter().fold(0u64, |total, p| {
+            total.saturating_add(
+                u64::try_from(p.body.len().saturating_add(HEADER_LEN)).unwrap_or(u64::MAX),
+            )
+        });
+        if service.arrived_bytes == bytes {
+            kept.settled_at = Some(now);
+        }
+    }
+
+    /// 最后一份回执可能早于静止期限。只有原片已对账、没有待确认或待编工作才补查。
+    fn recheck_still_screen(&mut self, now: Time) {
+        let Some(kept) = self.recent.back() else {
+            return;
+        };
+        let Some(ack) = kept.settled_at else {
+            return;
+        };
+        if now.since(kept.published) > self.cfg.policy.rate_stale_after_us
+            || self.oldest_unacked().is_some()
+            || self.wants_frame()
+        {
+            return;
+        }
+        if self
+            .scale
+            .idle_after_delivery(now, self.rate_bps(), kept.published, ack, kept.bytes)
+        {
+            self.scale_up = true;
+            self.event("静止后重检上次完整交付，后台送原尺寸关键帧".to_owned());
+        }
     }
 
     /// 只用本次新确认的最新变化帧或细化帧。累计 floor、旧 ACK、纠错字节均不能充当新证据。

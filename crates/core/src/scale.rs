@@ -225,6 +225,43 @@ impl ScalePolicy {
         key_pending: bool,
         receipt: Option<(u64, u64)>,
     ) -> bool {
+        self.try_idle(now, rate_bps, key_pending, receipt, self.confirmed(now))
+    }
+
+    /// 只补查停顿内提前到达的回执。按编码字节算完整交付，包含等候、往返和反馈。
+    /// 它只反证旧关键帧的像素预算，不改变传输时限或运动期间的决策。
+    pub(crate) fn idle_after_delivery(
+        &mut self,
+        now: Time,
+        rate_bps: u64,
+        published: Time,
+        ack: Time,
+        bytes: u64,
+    ) -> bool {
+        let elapsed = ack.since(published);
+        if self.held
+            || elapsed == 0
+            || !self
+                .last_change
+                .is_some_and(|t| t <= published && ack.since(t) < IDLE_AFTER_US)
+        {
+            return false;
+        }
+        let delivered = bytes.saturating_mul(8_000_000) / elapsed;
+        if self.required_bps().is_none_or(|need| delivered < need) {
+            return false;
+        }
+        self.try_idle(now, rate_bps, false, None, true)
+    }
+
+    fn try_idle(
+        &mut self,
+        now: Time,
+        rate_bps: u64,
+        key_pending: bool,
+        receipt: Option<(u64, u64)>,
+        confirmed: bool,
+    ) -> bool {
         let still = self.last_change.map(|t| now.since(t));
         let long = still.is_some_and(|t| t >= LONG_IDLE_US);
         let within = if long {
@@ -233,7 +270,7 @@ impl ScalePolicy {
             QUICK_IDLE_UP_WITHIN_US
         };
         if still.is_some_and(|t| t >= IDLE_AFTER_US)
-            && (long || self.affords_full(rate_bps, self.confirmed(now)))
+            && (long || self.affords_full(rate_bps, confirmed))
             && self
                 .full_transfer_us(rate_bps, key_pending)
                 .is_some_and(|t| t <= within || self.recent_frame_fits(receipt))
