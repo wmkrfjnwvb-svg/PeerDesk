@@ -80,6 +80,7 @@ fn request(tx: &mut MediaSender, elapsed: u64, progress: u16, missing: &[u16]) -
 fn moving_prefix_spares_the_last_step_but_stalling_restores_repair() {
     let mut tx = published(true, 240_000);
     assert_eq!(request(&mut tx, 100_000, 1, &[1, 2, 3]), 0);
+    assert_eq!(tx.stats().resend_skipped, 0, "单步余额不足不能计成刚发过");
     assert_eq!(request(&mut tx, 120_000, 2, &[2, 3]), 0);
     assert!(request(&mut tx, 140_000, 2, &[2, 3]) > 0);
 }
