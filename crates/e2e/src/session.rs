@@ -912,8 +912,8 @@ impl<'a> Pair<'a> {
                 if let (Encoding::Delayed { encoder, .. }, Some(frame)) =
                     (&mut self.encoding, pending.encoded.take())
                 {
-                    // 编码器中的本地参考从未交付，下一次必须生成可独立解码的 IDR。
-                    encoder.on_lost(pending.job.frame_id);
+                    // 旧参考和成本均来自未交付的画面，下一次像首图一样核验新 IDR。
+                    *encoder = new_software_encoder(self.s);
                     pending.refine = false;
                     if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut())
                     {

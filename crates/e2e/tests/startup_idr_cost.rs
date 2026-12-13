@@ -230,3 +230,45 @@ fn replace_unpublished_first_picture_without_starving_motion() {
         assert_eq!(result.bad, 0);
     }
 }
+
+/// 新字很少也必须保住首图的可读性，不能只因第一张可解码就算通过。
+#[test]
+fn first_typing_before_publish_stays_readable() {
+    use peerdesk_e2e::{quality::Event, Action, Phase};
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("bench/user-startup-2026-12-10/worlds/cd192d2ff9fc7564.world");
+    let mut scenario = World::load(&path).unwrap().scenario;
+    scenario.trace = true;
+    scenario.phases = vec![
+        Phase {
+            action: Action::Idle,
+            frames: 1,
+        },
+        Phase {
+            action: Action::Typing,
+            frames: 2,
+        },
+        Phase {
+            action: Action::Idle,
+            frames: 87,
+        },
+    ];
+    let result = peerdesk_e2e::run(&scenario).unwrap();
+    let first = result
+        .quality
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Shown {
+                captured_source,
+                at_us,
+                psnr,
+                ..
+            } => Some((captured_source, at_us, psnr)),
+            Event::Source { .. } | Event::End { .. } => None,
+        })
+        .unwrap();
+    assert_eq!(first.0, 2);
+    assert!(first.1 <= 3_000_000 && first.2 >= 36.0, "{first:?}");
+    assert_eq!(result.bad, 0);
+}

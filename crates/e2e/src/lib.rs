@@ -310,17 +310,18 @@ impl CodecKind {
                 )
             }
             CodecKind::Tile => (Box::new(TileEncoder::new()), Box::new(TileDecoder::new())),
-            CodecKind::H264 => (
-                Box::new(
-                    H264Encoder::with_max_bps(fps, max_bps)
-                        .with_policy(policy)
-                        .with_hardware(software_only)
-                        .with_native_start(),
-                ),
-                Box::new(H264Decoder::new()?),
-            ),
+            CodecKind::H264 => (new_software_encoder(s), Box::new(H264Decoder::new()?)),
         })
     }
+}
+
+fn new_software_encoder(s: &Scenario) -> Box<dyn VideoEncoder> {
+    Box::new(
+        H264Encoder::with_max_bps(s.fps, s.max_bps)
+            .with_policy(&s.policy)
+            .with_hardware(software_only)
+            .with_native_start(),
+    )
 }
 
 /// 仿真只用软件编码：结果在任何机器上都一样（开发者电脑上有硬件编码器也不用）。
