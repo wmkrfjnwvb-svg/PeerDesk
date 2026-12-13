@@ -1,6 +1,6 @@
 //! 诊断用：跑一个世界文件，打开事件记录，把会话的时间线写出来，供两个版本对着看（为什么这里冻结了）。
 //!
-//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- <世界文件> <输出目录> [--preview-idr|--retry-window]`
+//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- <世界文件> <输出目录> [--preview-idr|--retry-window|--short-first]`
 //!
 //! 输出目录里：
 //! - `frames.csv`：真实 H.264 各帧的编码、发送、结算与呈现（微秒）；
@@ -28,7 +28,7 @@ fn main() -> ExitCode {
     let usage = || {
         let _ = writeln!(
             std::io::stderr(),
-            "用法：trace <世界文件> <输出目录> [--preview-idr|--retry-window]"
+            "用法：trace <世界文件> <输出目录> [--preview-idr|--retry-window|--short-first]"
         );
         ExitCode::from(2)
     };

@@ -510,7 +510,7 @@ impl<'a> Pair<'a> {
             decode_summary: decode_time::DecodeSummary::default(),
             decoding,
             stage,
-            retry: (s.bootstrap == Bootstrap::Retry).then(bootstrap::Retry::default),
+            retry: bootstrap::Retry::new(s.bootstrap),
             tx,
             rx,
             wall,
@@ -923,13 +923,16 @@ impl<'a> Pair<'a> {
             }
             _ => None,
         };
-        let out = self.tx.finish_with_hint(
+        let mut out = self.tx.finish_with_hint(
             self.now,
             &pending.job,
             pending.encoded,
             pending.refine,
             hint,
         )?;
+        if let Some(retry) = &self.retry {
+            retry.order(&mut out);
+        }
         self.counter.after(self.tx.rate_bps(), self.tx.fps());
         if let Some(j) = self.journal.as_mut() {
             j.completed(

@@ -1,4 +1,4 @@
-//! desktop_metrics [--temporal|--preview-idr|--retry-window] [--frames 新明细.csv] <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
+//! desktop_metrics [--temporal|--preview-idr|--retry-window|--short-first] [--frames 新明细.csv] <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
 //! 码率含数据报头、纠错、重传、探测。时长按仿真时钟，阶段按实际显示、发送时刻计数。
 //! PSNR 为亮度 dB，shown 分位按仿真器抽样。NA 表示不适用或未测到。
@@ -120,7 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if paths.len() == 0 {
         return Err(
-            "用法：desktop_metrics [--temporal|--preview-idr|--retry-window] [--frames 新明细.csv] <文件.world>..."
+            "用法：desktop_metrics [--temporal|--preview-idr|--retry-window|--short-first] [--frames 新明细.csv] <文件.world>..."
                 .into(),
         );
     }
