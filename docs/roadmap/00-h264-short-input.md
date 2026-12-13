@@ -93,3 +93,5 @@ python3 -IB scripts/retry_evidence.py "$tmp/replay"
 ```
 
 fde3a41 的 opportunities.csv 另列 input_slot_busy 与 awaiting_input_receipt。查看第 44 帧覆盖的采集时段，能区分首次交网后等待一拍和首次回执逾期两种情况。7cca7b7 不含该策略。
+
+[补确认的逐包对照](00-h264-confirmation.md)核验了上述三次回报。固定双向发包前缀后，可以单独定位补确认消除的超时和引入的测量误差。
