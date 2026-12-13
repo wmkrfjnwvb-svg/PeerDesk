@@ -2588,6 +2588,10 @@ impl MediaReceiver {
         if self.probe_ids {
             let mut list = self.reassembler.progress(PROGRESS_FRAMES);
             nacks.truncate(MAX_NACKS.saturating_sub(list.len()));
+            #[cfg(feature = "h264-dependent-repair")]
+            if self.reports {
+                self.reassembler.record_reference_requests(now, &nacks);
+            }
             list.extend(nacks);
             nacks = list;
         }
