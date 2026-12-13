@@ -16,7 +16,7 @@
 
 ## 2026-12-13 验收分支补记
 
-以下分支单列于此前的 188 个分支快照之外。08 已合并，历史修复仍独立。最新功能进度见[00–12 验收表](roadmap/integration.md)。各分支保留供复现。表中的代码提交与后续文档提交分开标注。
+以下分支单列于此前的 188 个分支快照之外。01、08 已合并，历史修复仍独立。最新功能进度见[00–12 验收表](roadmap/integration.md)。各分支保留供复现。表中的代码提交与后续文档提交分开标注。
 
 |分支|固定提交与用途|
 |---|---|
@@ -24,6 +24,7 @@
 |`v1-codex-accept-green`、`v1-codex-accept-green-reference`、`v1-codex-accept-green-timeout`、`v1-codex-accept-green-coverage`|依次为 `cf5c6d35`、`01f57c20`、`a054ea9b`、`3d552ee3`，分别处理升档与首图、参考帧顺序、修复时限、通用回归。均已包含在上面的候选内|
 |`v1-codex-accept-green-probe`|`5a347691` 探测实验，逐项比较失败，未纳入候选|
 |`v1-codex-accept-view`|代码 `fc284b47`，文档 [3b64377a](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/3b64377a2d308bf61aeb7e989b115f5ce1388b92)。[08 仅观看交接](roadmap/08-acceptance.md)，**已合并**，待跨版本及真机验收|
+|`v1-codex-accept-recovery`|来源 [18401c95](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/18401c954e44fbc7ff324a37e5db9fa6687d589c)，在 `95a1819d` 上**已合并**。合并时增加 4 项修复。见 [01 看门狗、崩溃摘要与锁屏恢复](roadmap/01-acceptance.md)，待三端真机验收|
 
 ## 按主题查找
 
@@ -123,6 +124,8 @@
 
 ## 01 · 服务恢复与锁屏
 
+**01 已合并**。主线通过 `v1-codex-accept-recovery` 收录了下面四条实验线的改动。下表保留早期分支头与 `c2dcacc5` 的祖先关系。当前实现、额外修复及真机清单见 [01 合并记录](roadmap/01-acceptance.md)。
+
 |分支与固定提交|合入关系|用途和设计|设计与研究|进度及下一步|
 |---|---|---|---|---|
 |`v1-codex-host-health`<br>[`300ab1029`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/300ab102901fd0d09b5b024b5d581791c4fc4eb2)|未合入|**被控服务健康**。Linux 用户服务限制重启频率，桌面错误报告沿用诊断授权|[桌面崩溃恢复与诊断](roadmap/01-host-health.md)|有检测和恢复基础，崩溃上报与各系统实机待测|
@@ -195,6 +198,8 @@
 <a id="group-09"></a>
 
 ## 06–08 · 多屏、壁纸、观看与手机
+
+**08 已合并**。见 [08 合并记录](roadmap/08-acceptance.md)。下表仍是早期分支快照。06、07 待单独验收。
 
 |分支与固定提交|合入关系|用途和设计|设计与研究|进度及下一步|
 |---|---|---|---|---|

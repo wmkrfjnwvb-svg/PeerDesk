@@ -1,4 +1,4 @@
-//! 无人值守（Windows 系统服务）：锁屏、登录界面、UAC 提示时也能远程。
+//! 无人值守（Windows 系统服务）。锁屏、登录和系统安全提示时能否共享屏幕取决于系统。
 //!
 //! 结构（设计见 `docs/research/G-unattended.md` 第 1.2–1.4 节）：
 //! - `peerdesk service run`：由服务管理器以 SYSTEM 身份启动，在 Session 0 里。它看不到桌面，
@@ -6,7 +6,7 @@
 //!   会话换了（切换用户、远程登录）就结束旧代理、在新会话重拉；代理退出了就重拉。
 //!   看到代理写的 `sas.request` 就删掉并代发 Ctrl+Alt+Del（只有服务调用才有效）。
 //! - `peerdesk agent`：SYSTEM 身份、在用户的会话里，采集和注入线程跟着“当前输入桌面”走，
-//!   所以锁屏和 UAC 安全桌面也能看到、能操作。被控逻辑和图形界面的被控完全一样。
+//!   桌面可用性和权限由系统决定。被控逻辑和图形界面的被控完全一样。
 //! - `peerdesk service install|uninstall`：管理员运行（安装包调用），用系统自带的 `sc`、`reg`、
 //!   `icacls` 注册服务、允许服务模拟 SAS、把代理的数据目录收紧到只有 SYSTEM 和管理员能读
 //!   （里面有设备身份和无人值守密码）。
@@ -91,7 +91,7 @@ pub fn install_commands(exe: &str, agent: &Path) -> Vec<Command> {
             "sc",
             "description",
             SERVICE,
-            "PeerDesk 远程桌面：锁屏和登录界面也能远程",
+            "PeerDesk 无人值守远程桌面服务",
         ]),
         // 异常退出后 5 秒重启，一天后清零计数
         cmd(&[
@@ -186,6 +186,13 @@ pub trait System {
 pub trait Running {
     /// 还在运行。
     fn running(&self) -> bool;
+    /// 查询失败时保留进程槽，防止同一会话启动第二个代理。
+    ///
+    /// # Errors
+    /// 系统无法确认进程状态。
+    fn try_running(&self) -> std::io::Result<bool> {
+        Ok(self.running())
+    }
     /// 结束。
     fn kill(&self);
 }
@@ -193,45 +200,150 @@ pub trait Running {
 /// 两次拉起代理之间至少隔这么久（代理一启动就崩时不要每 200 ms 拉一次）。
 const RESPAWN_GAP: u32 = 10;
 
+/// 只在同一会话的两次启动之间限速。运行中的时间也计入间隔。
+#[derive(Default)]
+struct Retry {
+    session: Option<u32>,
+    remaining: u32,
+}
+
+impl Retry {
+    fn tick(&mut self, active: Option<u32>) {
+        if self.session != active {
+            self.session = active;
+            self.remaining = 0;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+}
+
+/// 非正常退出可能留下上线状态。代理已写出的具体失败原因要保留。
+fn mark_offline(base: &Path, reason: &str) {
+    if read_status(base).is_some_and(|s| s.running) {
+        if let Err(e) = write_status(base, &Status::failed(reason)) {
+            log::warn!("无人值守：更新离线状态失败：{e}");
+        }
+    }
+}
+
+/// 退出中的代理仍占用进程槽，但不再拥有会话权限。切回同一个会话号也不能恢复。
+struct Agent<C> {
+    session: u32,
+    process: C,
+    stopping: bool,
+}
+
+impl<C: Running> Agent<C> {
+    fn action(&self, active: Option<u32>) -> Action {
+        if self.stopping {
+            return Action::Kill;
+        }
+        decide(active, Some((self.session, true)))
+    }
+
+    fn retire(&mut self, base: &Path) {
+        if !self.stopping {
+            log::info!("无人值守：会话 {} 已不是活动会话，结束代理", self.session);
+            self.stopping = true;
+        }
+        self.process.kill();
+        mark_offline(base, "活动会话已改变");
+    }
+}
+
+/// 只有确认退出才释放进程槽。状态未知时保留句柄，当前轮次拒绝代理请求。
+fn confirm_agent<C: Running>(child: &mut Option<Agent<C>>, base: &Path) -> bool {
+    let Some(agent) = child else {
+        return false;
+    };
+    match agent.process.try_running() {
+        Ok(true) => true,
+        Ok(false) => {
+            *child = None;
+            mark_offline(base, "代理已退出，等待重启");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn start_agent<S: System>(sys: &mut S, base: &Path, session: u32) -> Option<Agent<S::Child>> {
+    match sys.spawn(session) {
+        Ok(c) => {
+            log::info!("无人值守：在会话 {session} 里启动了代理");
+            Some(Agent {
+                session,
+                process: c,
+                stopping: false,
+            })
+        }
+        Err(e) => {
+            log::warn!("无人值守：在会话 {session} 里启动代理失败：{e}");
+            let _ = write_status(base, &Status::failed(&format!("启动代理失败：{e}")));
+            None
+        }
+    }
+}
+
+/// 只有同一活动会话中仍在运行的代理可以请求。跨会话、重启时先清除旧文件。
+/// 若文件被占用等导致清除失败，直到重新观察到空队列之前一律丢弃。
+#[derive(Default)]
+struct Requests {
+    discard: bool,
+}
+
+impl Requests {
+    fn poll(&mut self, path: &Path, action: Action, confirmed: bool) -> bool {
+        match std::fs::remove_file(path) {
+            Ok(()) => !std::mem::take(&mut self.discard) && action == Action::Wait && confirmed,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.discard = false;
+                false
+            }
+            Err(_) => {
+                self.discard = true;
+                false
+            }
+        }
+    }
+}
+
 /// 服务的监管循环：直到 `stop` 置位。结束时把代理也结束掉。
 pub fn supervise<S: System>(sys: &mut S, base: &Path, stop: &AtomicBool) {
-    let mut child: Option<(u32, S::Child)> = None;
-    let mut cooldown = 0u32;
+    let mut child: Option<Agent<S::Child>> = None;
+    let mut retry = Retry::default();
+    let request = agent_dir(base).join(SAS_FILE);
+    let mut requests = Requests::default();
+    mark_offline(base, "服务正在启动");
     while !stop.load(Ordering::Relaxed) {
-        let state = child.as_ref().map(|(s, c)| (*s, c.running()));
-        match decide(sys.active_session(), state) {
-            Action::Spawn(_) if cooldown > 0 => cooldown -= 1,
-            Action::Spawn(session) => {
-                cooldown = RESPAWN_GAP;
-                child = match sys.spawn(session) {
-                    Ok(c) => {
-                        log::info!("无人值守：在会话 {session} 里启动了代理");
-                        Some((session, c))
-                    }
-                    Err(e) => {
-                        log::warn!("无人值守：在会话 {session} 里启动代理失败：{e}");
-                        let _ = write_status(base, &Status::failed(&format!("启动代理失败：{e}")));
-                        None
-                    }
-                };
-            }
-            Action::Kill => {
-                cooldown = 0;
-                child.take().into_iter().for_each(|(session, c)| {
-                    log::info!("无人值守：会话 {session} 已不是活动会话，结束代理");
-                    c.kill();
-                });
-            }
-            Action::Wait => {}
-        }
-        if std::fs::remove_file(agent_dir(base).join(SAS_FILE)).is_ok() {
+        let active = sys.active_session();
+        retry.tick(active);
+        let confirmed = confirm_agent(&mut child, base);
+        let action = child
+            .as_ref()
+            .map_or_else(|| decide(active, None), |agent| agent.action(active));
+        if requests.poll(&request, action, confirmed) {
             log::info!("无人值守：代发 Ctrl+Alt+Del");
             sys.send_sas();
         }
+        match action {
+            Action::Spawn(session) if retry.remaining == 0 => {
+                retry.remaining = RESPAWN_GAP;
+                child = start_agent(sys, base, session);
+            }
+            Action::Kill => {
+                // Windows 终止进程是异步的。确认退出后才允许新代理启动。
+                if let Some(agent) = &mut child {
+                    agent.retire(base);
+                }
+            }
+            Action::Spawn(_) | Action::Wait => {}
+        }
         std::thread::sleep(TICK);
     }
-    if let Some((_, c)) = child {
-        c.kill();
+    if let Some(agent) = child {
+        agent.process.kill();
+        mark_offline(base, "服务已停止");
     }
 }
 
@@ -345,10 +457,12 @@ fn apply(status: &mut Status, event: HostEvent) -> Result<(), String> {
         HostEvent::RegisterFailed(e) => status.detail = format!("登记失败：{e}"),
         HostEvent::Established => status.detail = "正在被远程".into(),
         HostEvent::SessionEnded(_) => status.detail = "等待连接".into(),
-        HostEvent::Unavailable(why) | HostEvent::Refused(why) => {
+        HostEvent::Refused(why) => {
             log::warn!("无人值守：{why}");
-            status.detail = why;
+            status.detail = format!("等待连接（{why}）");
         }
+        // 启动检查失败后还会收到 Stopped(None)，此时保留具体原因。
+        HostEvent::Unavailable(why) => return Err(why),
         HostEvent::Stopped(why) => {
             return Err(why.map_or_else(|| "被控已停止".to_owned(), |e| e.to_string()));
         }
@@ -361,6 +475,13 @@ fn apply(status: &mut Status, event: HostEvent) -> Result<(), String> {
     Ok(())
 }
 
+fn agent_server(agent: &Path) -> Result<peerdesk_net::rendezvous::Server, String> {
+    ServerSettings::try_load(agent)
+        .map_err(|e| format!("读取无人值守服务器设置失败：{e}"))?
+        .server(&crate::gui::i18n::ZH)
+        .map_err(|e| format!("无人值守服务器设置有误：{e}"))
+}
+
 /// 代理：用 `agent` 目录里的身份、服务器设置和密码当被控端，状态写到 `base`。
 /// 直到 `stop` 置位或被控停止。返回停止的原因。
 pub fn run_agent(base: &Path, agent: &Path, port: u16, stop: &AtomicBool) -> Result<(), String> {
@@ -370,13 +491,7 @@ pub fn run_agent(base: &Path, agent: &Path, port: u16, stop: &AtomicBool) -> Res
         }
     };
     let password = load_password(agent).inspect_err(|e| report(&Status::failed(e)))?;
-    // 没填自己的服务器时用官方服务器；填错了也退回官方服务器（代理没有界面可以报错），并写进日志
-    let server = ServerSettings::load(agent)
-        .server(&crate::gui::i18n::ZH)
-        .unwrap_or_else(|e| {
-            log::warn!("无人值守：服务器设置有误（{e}），改用官方服务器");
-            peerdesk_net::rendezvous::OFFICIAL_SERVER
-        });
+    let server = agent_server(agent).inspect_err(|e| report(&Status::failed(e)))?;
     let config = HostConfig {
         port,
         data_dir: agent.to_path_buf(),
@@ -546,6 +661,9 @@ struct WindowsSystem;
 impl Running for peerdesk_platform::winsession::Child {
     fn running(&self) -> bool {
         Self::running(self)
+    }
+    fn try_running(&self) -> std::io::Result<bool> {
+        Self::try_running(self)
     }
     fn kill(&self) {
         Self::kill(self);

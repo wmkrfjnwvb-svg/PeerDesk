@@ -342,7 +342,7 @@ fn dropfiles_bytes(paths: &[Vec<u16>]) -> Result<Vec<u8>, String> {
     words.push(0);
     let tail_size = words
         .len()
-        .checked_mul(std::mem::size_of::<u16>())
+        .checked_mul(size_of::<u16>())
         .ok_or_else(|| "CF_HDROP 长度溢出".to_owned())?;
     let total = DROPFILES_HEADER_SIZE
         .checked_add(tail_size)

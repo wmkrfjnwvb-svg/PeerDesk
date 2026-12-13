@@ -685,6 +685,7 @@ fn locked_screen_refuses_one_connection_and_keeps_hosting() {
     let v = start_view(local(port, None), "pw", ctrl_dir.clone(), repaint);
     let err = ended(&v, &mut Log::new()).unwrap_err();
     assert!(err.to_string().contains("屏幕已锁定"), "{err}");
+    assert_eq!(Reason::of_error(&err), Reason::HostPermission);
     let refused = wait_for(
         || h.poll(),
         &mut host_seen,
@@ -698,13 +699,19 @@ fn locked_screen_refuses_one_connection_and_keeps_hosting() {
     wait_for(
         || v.poll(),
         &mut Log::new(),
-        |e| matches!(e, ViewEvent::Connected { .. }),
+        |e| matches!(e, ViewEvent::Peer(..)),
     );
     wait_for(
         || h.poll(),
         &mut host_seen,
         |e| *e == HostEvent::Established,
     );
+    // 握手成功不代表恢复了画面。等同一监听端真正传回一帧。
+    let deadline = Instant::now() + WAIT;
+    while v.frames().take().is_none() {
+        assert!(Instant::now() < deadline, "解锁后没有收到画面");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(v);
     drop(h);
     for d in [host_dir, ctrl_dir] {
@@ -745,6 +752,12 @@ fn a_session_without_a_picture_works_while_the_screen_is_locked_and_can_be_kicke
         "{:?}",
         host_seen.all
     );
+    // 同一个控制端另开画面被拒，文件连接仍在，不能向界面报告已经空闲。
+    let (repaint, _) = counter();
+    let picture = start_view(local(port, None), "pw", ctrl_dir.clone(), repaint);
+    let err = ended(&picture, &mut Log::new()).unwrap_err();
+    assert_eq!(Reason::of_error(&err), Reason::HostPermission);
+    drop(picture);
     // 文件管理的连接交出来了，浏览能用
     let deadline = Instant::now() + WAIT;
     let link = loop {
@@ -774,6 +787,10 @@ fn a_session_without_a_picture_works_while_the_screen_is_locked_and_can_be_kicke
         matches!(end, HostEvent::SessionEnded(Ok(ref why)) if why == host::STOPPED_BY_HOST),
         "{end:?}"
     );
+    assert!(!host_seen
+        .all
+        .iter()
+        .any(|e| matches!(e, HostEvent::Refused(_))));
     drop(v);
     drop(h);
     for d in [host_dir, ctrl_dir] {
@@ -1916,4 +1933,54 @@ async fn loopback_links(
     .await
     .unwrap();
     (host, viewer, server.unwrap().unwrap(), ctrl.unwrap())
+}
+
+/// 服务画面的任务被中止，不能让主机一直处于已占用状态。
+#[tokio::test]
+async fn aborted_picture_task_releases_the_host_for_another_controller() {
+    let (tx, events) = mpsc::channel();
+    let mut serving = Serving {
+        identity: &Identity::generate().unwrap(),
+        policy: &Policy::recommended(),
+        data_dir: temp_dir("aborted-picture"),
+        fps: 60,
+        shared: Arc::new(HostShared {
+            view_only: true,
+            changing_permissions: AtomicBool::new(false),
+            auth: Mutex::new(Auth::Password("test-only".into())),
+            kicked: AtomicBool::new(false),
+            tap: Arc::default(),
+        }),
+        ev: Emitter {
+            tx,
+            repaint: counter().0,
+        },
+        limiter: Arc::default(),
+        table: Arc::default(),
+        running: tokio::task::JoinSet::new(),
+        visit_start: None,
+        ids: std::collections::HashMap::new(),
+    };
+    let id = {
+        let mut table = serving.table.lock().unwrap();
+        let Arrive::First(id) = table.slots.arrive([1; 32]) else {
+            panic!("主机应当空闲");
+        };
+        assert!(table.slots.claim(id, Slot::Picture).is_empty());
+        assert_eq!(table.slots.arrive([2; 32]), Arrive::Wait);
+        id
+    };
+    let task = serving.running.spawn(std::future::pending());
+    assert!(serving.ids.insert(task.id(), id).is_none());
+    task.abort();
+    let joined = serving.running.join_next_with_id().await.unwrap();
+    serving.finished(joined);
+
+    assert!(matches!(
+        events.try_recv(),
+        Ok(HostEvent::SessionEnded(Err(NetError::Protocol(_))))
+    ));
+    assert!(serving.ids.is_empty());
+    let mut table = serving.table.lock().unwrap();
+    assert!(matches!(table.slots.arrive([2; 32]), Arrive::First(_)));
 }

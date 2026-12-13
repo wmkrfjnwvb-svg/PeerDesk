@@ -38,19 +38,33 @@ fn decides_per_session() {
 #[derive(Default)]
 struct Log {
     spawned: Vec<u32>,
+    spawn_steps: Vec<usize>,
     killed: usize,
     sas: usize,
 }
 
-struct FakeChild(Arc<AtomicBool>, Arc<Mutex<Log>>);
+struct FakeChild {
+    alive: Arc<AtomicBool>,
+    log: Arc<Mutex<Log>>,
+    defer_exit: bool,
+    fail_probe: bool,
+}
 
 impl Running for FakeChild {
     fn running(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.try_running().unwrap_or(false)
+    }
+    fn try_running(&self) -> std::io::Result<bool> {
+        if self.fail_probe {
+            return Err(std::io::Error::other("进程状态查询失败"));
+        }
+        Ok(self.alive.load(Ordering::Relaxed))
     }
     fn kill(&self) {
-        self.0.store(false, Ordering::Relaxed);
-        self.1.lock().unwrap().killed += 1;
+        if !self.defer_exit {
+            self.alive.store(false, Ordering::Relaxed);
+        }
+        self.log.lock().unwrap().killed += 1;
     }
 }
 
@@ -59,6 +73,9 @@ struct FakeSystem {
     sessions: Vec<Option<u32>>,
     step: usize,
     fail_spawn: bool,
+    defer_exit: bool,
+    fail_probe: bool,
+    online_at: Option<PathBuf>,
     log: Arc<Mutex<Log>>,
     stop: Arc<AtomicBool>,
     last: Option<Arc<AtomicBool>>,
@@ -92,10 +109,28 @@ impl System for FakeSystem {
         if self.fail_spawn {
             return Err("拒绝访问".into());
         }
-        self.log.lock().unwrap().spawned.push(session);
+        let mut log = self.log.lock().unwrap();
+        log.spawned.push(session);
+        log.spawn_steps.push(self.step);
+        if let Some(base) = &self.online_at {
+            write_status(
+                base,
+                &Status {
+                    running: true,
+                    code: Some(123_456_789),
+                    detail: "等待连接".into(),
+                },
+            )
+            .unwrap();
+        }
         let alive = Arc::new(AtomicBool::new(true));
         self.last = Some(Arc::clone(&alive));
-        Ok(FakeChild(alive, Arc::clone(&self.log)))
+        Ok(FakeChild {
+            alive,
+            log: Arc::clone(&self.log),
+            defer_exit: self.defer_exit,
+            fail_probe: self.fail_probe,
+        })
     }
     fn send_sas(&mut self) {
         self.log.lock().unwrap().sas += 1;
@@ -107,6 +142,9 @@ fn fake(sessions: Vec<Option<u32>>) -> FakeSystem {
         sessions,
         step: 0,
         fail_spawn: false,
+        defer_exit: false,
+        fail_probe: false,
+        online_at: None,
         log: Arc::default(),
         stop: Arc::default(),
         last: None,
@@ -145,6 +183,7 @@ fn supervisor_respawns_a_crashed_agent_after_a_pause() {
     let log = sys.log.lock().unwrap();
     // 崩了以后等冷却期满才重拉（不会每 200 ms 拉一次）
     assert_eq!(log.spawned, [3, 3]);
+    assert_eq!(log.spawn_steps, [1, 11]);
     // 服务停止时结束正在跑的代理
     assert_eq!(log.killed, 1);
 }
@@ -159,6 +198,109 @@ fn supervisor_reports_why_the_agent_did_not_start() {
     let status = read_status(&base).unwrap();
     assert!(!status.running);
     assert!(status.detail.contains("拒绝访问"), "{}", status.detail);
+}
+
+#[test]
+fn crash_does_not_delay_a_different_session_or_forward_old_requests() {
+    let base = temp("switch");
+    let request = agent_dir(&base).join(SAS_FILE);
+    std::fs::create_dir_all(agent_dir(&base)).unwrap();
+    let mut sys = fake(vec![Some(1), Some(1), Some(2), Some(2)]);
+    sys.crash_at = Some(1);
+    sys.sas_at = Some((2, request.clone()));
+    let stop = Arc::clone(&sys.stop);
+    supervise(&mut sys, &base, &stop);
+    let log = sys.log.lock().unwrap();
+    assert_eq!(log.sas, 0, "旧请求不能送到新会话");
+    assert!(!request.exists());
+    assert_eq!(log.spawned, [1, 2]);
+}
+
+#[test]
+fn returning_to_a_session_cannot_reactivate_an_agent_still_exiting() {
+    let base = temp("switch-back");
+    let request = agent_dir(&base).join(SAS_FILE);
+    std::fs::create_dir_all(agent_dir(&base)).unwrap();
+    // 会话 1 正在异步退出，控制台已经从 2 切回 1。旧进程在第四次轮询时才退出。
+    let mut sys = fake(vec![Some(1), Some(2), Some(1), Some(1), Some(1)]);
+    sys.defer_exit = true;
+    sys.sas_at = Some((2, request.clone()));
+    sys.crash_at = Some(3);
+    let stop = Arc::clone(&sys.stop);
+    supervise(&mut sys, &base, &stop);
+
+    let log = sys.log.lock().unwrap();
+    assert_eq!(log.sas, 0, "切回同一会话也不能接收退出中代理的请求");
+    assert!(!request.exists());
+    assert_eq!(log.spawn_steps, [1, 4], "确认原代理退出后才可拉起新代理");
+}
+
+#[test]
+fn an_unconfirmed_exit_never_starts_a_second_agent_or_forwards_a_request() {
+    let base = temp("unconfirmed");
+    let request = agent_dir(&base).join(SAS_FILE);
+    std::fs::create_dir_all(agent_dir(&base)).unwrap();
+    let mut sys = fake(vec![Some(1); usize::try_from(RESPAWN_GAP).unwrap() + 2]);
+    sys.fail_probe = true;
+    sys.sas_at = Some((1, request.clone()));
+    let stop = Arc::clone(&sys.stop);
+    supervise(&mut sys, &base, &stop);
+
+    let log = sys.log.lock().unwrap();
+    assert_eq!(
+        log.spawn_steps,
+        [1],
+        "即使超过重启冷却期也不能创建第二个代理"
+    );
+    assert_eq!(log.sas, 0);
+    assert!(!request.exists());
+    assert_eq!(log.killed, 1, "停止服务时仍须持有原代理");
+}
+
+#[test]
+fn long_running_agent_recovers_immediately_and_shutdown_clears_online_status() {
+    let base = temp("healthy");
+    let mut sys = fake(vec![Some(1); 14]);
+    sys.online_at = Some(base.clone());
+    sys.crash_at = Some(11);
+    let stop = Arc::clone(&sys.stop);
+    supervise(&mut sys, &base, &stop);
+    assert_eq!(sys.log.lock().unwrap().spawn_steps, [1, 12]);
+    let status = read_status(&base).unwrap();
+    assert!(!status.running);
+    assert_eq!(status.code, None);
+}
+
+#[test]
+fn crash_clears_online_status_during_cooldown() {
+    let base = temp("crash");
+    let mut sys = fake(vec![Some(1); 3]);
+    sys.online_at = Some(base.clone());
+    sys.crash_at = Some(1);
+    let stop = Arc::clone(&sys.stop);
+    supervise(&mut sys, &base, &stop);
+    let status = read_status(&base).unwrap();
+    assert!(!status.running);
+    assert_eq!(status.code, None);
+    assert!(status.detail.contains("等待重启"));
+}
+
+#[test]
+fn unreadable_requests_are_not_replayed_when_the_agent_returns() {
+    let path = temp("pending").join(SAS_FILE);
+    let mut requests = Requests::default();
+    // 目录不能当普通文件删除，用它制造可重复的清理失败。
+    std::fs::create_dir(&path).unwrap();
+    assert!(!requests.poll(&path, Action::Spawn(1), false));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, b"").unwrap();
+    assert!(!requests.poll(&path, Action::Wait, true));
+    std::fs::write(&path, b"").unwrap();
+    assert!(requests.poll(&path, Action::Wait, true));
+    std::fs::write(&path, b"").unwrap();
+    assert!(!requests.poll(&path, Action::Wait, false));
+    std::fs::write(&path, b"").unwrap();
+    assert!(!requests.poll(&path, Action::Kill, true));
 }
 
 #[test]
@@ -304,6 +446,68 @@ fn service_subcommands() {
     )
     .unwrap();
     assert_eq!(read_status(&base), None);
+}
+
+#[test]
+fn a_simple_process_keeps_its_slot_until_it_exits() {
+    struct Process(bool);
+    impl Running for Process {
+        fn running(&self) -> bool {
+            self.0
+        }
+        fn kill(&self) {
+            panic!("查询进程不能终止它");
+        }
+    }
+    let base = temp("simple-process");
+    let mut child = Some(Agent {
+        session: 1,
+        process: Process(true),
+        stopping: false,
+    });
+    assert!(confirm_agent(&mut child, &base));
+    child.as_mut().unwrap().process.0 = false;
+    assert!(!confirm_agent(&mut child, &base));
+    assert!(child.is_none());
+}
+
+#[test]
+fn an_agent_restart_never_changes_a_custom_server_to_the_public_one() {
+    let base = temp("server-choice");
+    let agent = agent_dir(&base);
+    assert_eq!(
+        agent_server(&agent).unwrap(),
+        peerdesk_net::rendezvous::OFFICIAL_SERVER
+    );
+    let mut settings = ServerSettings {
+        addr: "127.0.0.1:9".into(),
+        ..ServerSettings::default()
+    };
+    settings.save(&agent).unwrap();
+    assert_eq!(
+        agent_server(&agent).unwrap().addr,
+        "127.0.0.1:9".parse().unwrap()
+    );
+
+    settings.pin = "not-a-pin".into();
+    settings.save(&agent).unwrap();
+    assert!(agent_server(&agent).is_err(), "错误指纹不能触发切换服务器");
+    std::fs::write(agent.join(crate::gui::settings::FILE), [0xff]).unwrap();
+    let expected = agent_server(&agent).expect_err("无法读取不等于没有配置");
+    save_password(&agent, "first-password").unwrap();
+    let err = run_agent(&base, &agent, 0, &AtomicBool::new(true)).unwrap_err();
+    assert_eq!(err, expected);
+    let status = read_status(&base).unwrap();
+    assert!(!status.running);
+    assert_eq!(status.detail, expected);
+}
+
+#[test]
+fn startup_capture_failure_preserves_the_permission_error() {
+    let mut status = Status::failed("正在启动");
+    let reason = "屏幕录制未授权".to_string();
+    let exit = apply(&mut status, HostEvent::Unavailable(reason.clone()));
+    assert_eq!(exit, Err(reason), "启动失败原因不能被后续的停止事件覆盖");
 }
 
 #[test]
@@ -464,6 +668,16 @@ fn host_events_update_the_status() {
         },
     )
     .unwrap();
+    let detail = st.detail.clone();
+    apply(
+        &mut st,
+        HostEvent::PowerRequested {
+            action: peerdesk_core::proto::PowerAction::Restart,
+            peer: "peer".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(st.detail, detail);
     assert_eq!(st.code, Some(42));
     apply(
         &mut st,
@@ -476,7 +690,7 @@ fn host_events_update_the_status() {
     apply(&mut st, HostEvent::SessionEnded(Ok(String::new()))).unwrap();
     assert_eq!(st.detail, "等待连接");
     apply(&mut st, HostEvent::Refused("屏幕已锁定".into())).unwrap();
-    assert_eq!(st.detail, "屏幕已锁定");
+    assert_eq!(st.detail, "等待连接（屏幕已锁定）");
     apply(&mut st, HostEvent::Network(Default::default())).unwrap();
     apply(&mut st, HostEvent::Established).unwrap();
     apply(

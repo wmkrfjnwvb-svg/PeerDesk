@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Security::Authentication::Identity::SendSAS;
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId,
@@ -92,8 +92,20 @@ impl Child {
     /// 进程还在运行。
     #[must_use]
     pub fn running(&self) -> bool {
+        self.try_running().unwrap_or(false)
+    }
+
+    /// 检查进程状态，只有系统确认进程已退出才返回 `Ok(false)`。
+    ///
+    /// # Errors
+    /// 系统无法查询进程句柄时返回错误，监管方需要保留该句柄。
+    pub fn try_running(&self) -> std::io::Result<bool> {
         // SAFETY: `process` 在 Drop 之前一直有效。
-        unsafe { WaitForSingleObject(self.process, 0) == WAIT_TIMEOUT }
+        match unsafe { WaitForSingleObject(self.process, 0) } {
+            WAIT_TIMEOUT => Ok(true),
+            WAIT_OBJECT_0 => Ok(false),
+            _ => Err(std::io::Error::last_os_error()),
+        }
     }
 
     /// 结束进程。

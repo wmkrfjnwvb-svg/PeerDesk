@@ -30,13 +30,22 @@ impl ServerSettings {
     /// 读取数据目录里的设置。文件不存在或读不了时为空。
     #[must_use]
     pub fn load(dir: &Path) -> Self {
-        let text = std::fs::read_to_string(path(dir)).unwrap_or_default();
+        Self::try_load(dir).unwrap_or_default()
+    }
+
+    /// 诊断上报和无人值守代理要区分全新安装与读取失败，后者不能默认连接官方服务器。
+    pub(crate) fn try_load(dir: &Path) -> std::io::Result<Self> {
+        let text = match std::fs::read_to_string(path(dir)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
         let mut lines = text.lines().map(str::trim);
-        Self {
+        Ok(Self {
             addr: lines.next().unwrap_or_default().to_owned(),
             pin: lines.next().unwrap_or_default().to_owned(),
             account: lines.next().unwrap_or_default().to_owned(),
-        }
+        })
     }
 
     /// 保存到数据目录。
@@ -207,6 +216,17 @@ mod tests {
             ..ServerSettings::default()
         };
         assert_eq!(bad_pin.server(&ZH), Err(ZH.err_bad_pin.to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_server_is_not_a_fresh_install() {
+        let dir = std::env::temp_dir().join(format!("peerdesk-bad-server-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(path(&dir), [0xff]).unwrap();
+        assert!(ServerSettings::try_load(&dir).is_err());
+        std::fs::write(path(&dir), "invalid\n\n\n").unwrap();
+        assert!(ServerSettings::try_load(&dir).unwrap().server(&ZH).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
