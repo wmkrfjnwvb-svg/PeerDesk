@@ -1,10 +1,18 @@
 //! H.264 同源恢复实验。仅协商后的两端才可使用紧凑头。
+mod region;
 use crate::screen::Screen;
+use region::Damage;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    Whole(u8),
+    Adjacent(Damage),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hint {
-    span: u8,
+    proof: Proof,
     qp: u8,
 }
 
@@ -12,6 +20,7 @@ pub struct Hint {
 #[derive(Default, Debug)]
 pub struct Source {
     previous: Option<(u32, Arc<Screen>)>,
+    after_repair: bool,
     span: u8,
 }
 
@@ -23,39 +32,62 @@ impl Source {
         rgb: &Arc<Screen>,
         encoded: Option<&crate::video::EncodedFrame>,
     ) -> Option<Hint> {
-        let qp = encoded?.qp.filter(|&qp| qp <= 51)?;
-        Some(self.measure(id, Arc::clone(rgb), qp))
+        let encoded = encoded?;
+        let qp = encoded.qp.filter(|&qp| qp <= 51)?;
+        if encoded.key {
+            self.after_repair = false;
+        }
+        let hint = self.measure(id, Arc::clone(rgb), qp);
+        if encoded.key {
+            self.after_repair = hint.same_as_previous();
+        }
+        Some(hint)
     }
 
     /// 只计算连续发布且原尺寸像素逐点相等的区间，跳号和回绕均断开。
     fn measure(&mut self, id: u32, rgb: Arc<Screen>, qp: u8) -> Hint {
-        let same = self.previous.as_ref().is_some_and(|(last, old)| {
-            last.checked_add(1) == Some(id) && (Arc::ptr_eq(old, &rgb) || *old == rgb)
-        });
+        let previous = self
+            .previous
+            .as_ref()
+            .and_then(|(last, old)| (last.checked_add(1) == Some(id)).then_some(old));
+        let same = previous.is_some_and(|old| Arc::ptr_eq(old, &rgb) || *old == rgb);
         self.span = if same {
             self.span.saturating_add(1).min(127)
         } else {
             0
         };
+        let proof = if self.after_repair && !same {
+            previous
+                .and_then(|old| Damage::measure(old, &rgb))
+                .map_or(Proof::Whole(0), Proof::Adjacent)
+        } else {
+            Proof::Whole(self.span)
+        };
         self.previous = Some((id, rgb));
-        Hint {
-            span: self.span,
-            qp,
-        }
+        Hint { proof, qp }
     }
 }
 
 impl Hint {
     pub(crate) const fn same_as_previous(self) -> bool {
-        self.span > 0
+        matches!(self.proof, Proof::Whole(1..))
     }
 
     /// 双方均显式开启时复用 H.264 帧头的格式与帧型两字节，保留原尺寸和码流。
-    /// 1sssssss 0qqqqqqk，s 为可回溯帧数，q 为软件 QP，k 为关键帧位。
+    /// 1sssssss rqqqqqqk。r=0 表示 s 为同源跨度，r=1 表示相邻增量的变化矩形。
+    /// q 为软件 QP，k 为关键帧位。区域格式须双方使用同一实验版本。
     pub(crate) fn pack(self, frame: &mut [u8]) {
         if let [codec @ 1, key @ 0..=1, ..] = frame {
             if self.qp <= 51 {
-                *codec = 0x80 | self.span;
+                let code = match self.proof {
+                    Proof::Whole(span) => span,
+                    Proof::Adjacent(rect) if *key == 0 => {
+                        *key |= 0x80;
+                        rect.code()
+                    }
+                    Proof::Adjacent(_) => return,
+                };
+                *codec = 0x80 | code;
                 *key |= self.qp << 1;
             }
         }
@@ -63,20 +95,28 @@ impl Hint {
 
     pub(crate) fn unpack(frame: &mut [u8]) -> Option<Self> {
         let [codec, key, ..] = frame else { return None };
-        let qp = *key >> 1;
+        let qp = (*key & 0x7f) >> 1;
         if *codec & 0x80 == 0 || qp > 51 {
             return None;
         }
-        let span = *codec & 0x7f;
+        let code = *codec & 0x7f;
+        let proof = if *key & 0x80 == 0 {
+            Proof::Whole(code)
+        } else if *key & 1 == 0 {
+            Proof::Adjacent(Damage::parse(code)?)
+        } else {
+            return None;
+        };
         *codec = 1;
         *key &= 1;
-        Some(Self { span, qp })
+        Some(Self { proof, qp })
     }
 }
 
 #[derive(Debug)]
 struct Anchor {
     id: u32,
+    changed: u16,
     reference_qp: u8,
     qp: u8,
     rgb: Arc<Screen>,
@@ -95,9 +135,11 @@ impl Filter {
             return Arc::new(rgb.clone());
         };
         if let Some(old) = &mut self.anchor {
-            let covered = id
-                .checked_sub(old.id)
-                .is_some_and(|n| n > 0 && n <= u32::from(hint.span));
+            let distance = id.checked_sub(old.id);
+            let covered = match hint.proof {
+                Proof::Whole(span) => distance.is_some_and(|d| d > 0 && d <= u32::from(span)),
+                Proof::Adjacent(_) => !key && distance == Some(1),
+            };
             let same_size = old.rgb.width() == rgb.width() && old.rgb.height() == rgb.height();
             // 只有独立帧重建参考图。普通增量更新不能单凭 QP 抬高就回用旧图。
             let recovering = key || old.reference_qp > old.qp;
@@ -105,12 +147,19 @@ impl Filter {
                 // P 帧只重编部分区域。接收端没有块级 QP 图，尚未追上锚帧前，
                 // 只有量化更粗的新证据可以降低新图权重，避免未更新的块反复变糊。
                 old.reference_qp = old.reference_qp.max(hint.qp);
-                return Arc::new(blend(&old.rgb, rgb, old.reference_qp - old.qp));
+                if let Proof::Adjacent(rect) = hint.proof {
+                    old.changed |= rect.mask();
+                }
+                old.id = id;
+                let mut shown = blend(&old.rgb, rgb, old.reference_qp - old.qp);
+                region::copy_changed(old.changed, rgb, &mut shown);
+                return Arc::new(shown);
             }
         }
         let shown = Arc::new(rgb.clone());
         self.anchor = Some(Anchor {
             id,
+            changed: 0,
             qp: hint.qp,
             reference_qp: hint.qp,
             rgb: Arc::clone(&shown),
@@ -250,21 +299,61 @@ mod tests {
     #[test]
     fn higher_qp_on_a_delta_is_not_a_reference_reset() {
         let mut filter = Filter::default();
-        filter.present(211, false, Some(Hint { span: 0, qp: 24 }), &gray(106));
+        filter.present(
+            211,
+            false,
+            Some(Hint {
+                proof: Proof::Whole(0),
+                qp: 24,
+            }),
+            &gray(106),
+        );
         // 普通 P 帧可以在更高的帧级 QP 下补好局部细节，不能拿前一幅盖回去。
-        let delta = filter.present(213, false, Some(Hint { span: 2, qp: 26 }), &gray(100));
+        let delta = filter.present(
+            213,
+            false,
+            Some(Hint {
+                proof: Proof::Whole(2),
+                qp: 26,
+            }),
+            &gray(100),
+        );
         assert_eq!(*delta, gray(100));
-        let repair = filter.present(214, true, Some(Hint { span: 3, qp: 42 }), &gray(180));
+        let repair = filter.present(
+            214,
+            true,
+            Some(Hint {
+                proof: Proof::Whole(3),
+                qp: 42,
+            }),
+            &gray(180),
+        );
         assert_ne!(*repair, gray(180));
     }
 
     #[test]
     fn clean_display_shares_pixels_with_anchor_but_a_blend_cannot_modify_it() {
         let mut filter = Filter::default();
-        let fine = filter.present(1, true, Some(Hint { span: 0, qp: 20 }), &gray(100));
+        let fine = filter.present(
+            1,
+            true,
+            Some(Hint {
+                proof: Proof::Whole(0),
+                qp: 20,
+            }),
+            &gray(100),
+        );
         let anchor = filter.anchor.as_ref().unwrap().rgb.pixels().as_ptr();
         assert_eq!(anchor, fine.pixels().as_ptr());
-        let repair = filter.present(2, true, Some(Hint { span: 1, qp: 36 }), &gray(170));
+        let repair = filter.present(
+            2,
+            true,
+            Some(Hint {
+                proof: Proof::Whole(1),
+                qp: 36,
+            }),
+            &gray(170),
+        );
         assert_ne!(anchor, repair.pixels().as_ptr());
         assert_eq!(
             filter.anchor.as_ref().unwrap().rgb.pixels(),
@@ -301,10 +390,34 @@ mod tests {
     #[test]
     fn a_finer_delta_cannot_make_unchanged_blocks_of_a_coarse_repair_worse() {
         let mut filter = Filter::default();
-        filter.present(37, true, Some(Hint { span: 0, qp: 28 }), &gray(110));
-        let repair = filter.present(44, true, Some(Hint { span: 7, qp: 47 }), &gray(160));
+        filter.present(
+            37,
+            true,
+            Some(Hint {
+                proof: Proof::Whole(0),
+                qp: 28,
+            }),
+            &gray(110),
+        );
+        let repair = filter.present(
+            44,
+            true,
+            Some(Hint {
+                proof: Proof::Whole(7),
+                qp: 47,
+            }),
+            &gray(160),
+        );
         // P 帧的 QP 只作用于重编码部分。整个色块仍沿用关键帧的重建值。
-        let skipped = filter.present(45, false, Some(Hint { span: 8, qp: 36 }), &gray(160));
+        let skipped = filter.present(
+            45,
+            false,
+            Some(Hint {
+                proof: Proof::Whole(8),
+                qp: 36,
+            }),
+            &gray(160),
+        );
         assert_eq!(skipped, repair);
     }
 
@@ -318,7 +431,7 @@ mod tests {
         let back = source.measure(3, Arc::new(gray(10)), 42);
         assert_eq!(*filter.present(3, true, Some(back), &gray(42)), gray(42));
         let gap = source.measure(5, Arc::new(gray(10)), 51);
-        assert_eq!(gap.span, 0);
+        assert_eq!(gap.proof, Proof::Whole(0));
     }
 
     #[test]
@@ -333,7 +446,10 @@ mod tests {
             };
             for span in [0, 1, 127] {
                 for qp in 0..=51 {
-                    let hint = Hint { span, qp };
+                    let hint = Hint {
+                        proof: Proof::Whole(span),
+                        qp,
+                    };
                     let mut bytes = header.frame(&[7, 6, 5]);
                     let old = bytes.clone();
                     assert_eq!(Hint::unpack(&mut bytes), None);
@@ -351,8 +467,14 @@ mod tests {
     #[test]
     fn missing_proof_or_changed_size_discards_old_pixels() {
         let mut filter = Filter::default();
-        let fine = Hint { span: 0, qp: 12 };
-        let rough = Hint { span: 127, qp: 51 };
+        let fine = Hint {
+            proof: Proof::Whole(0),
+            qp: 12,
+        };
+        let rough = Hint {
+            proof: Proof::Whole(127),
+            qp: 51,
+        };
         filter.present(1, true, Some(fine), &gray(5));
         assert_eq!(*filter.present(2, true, None, &gray(90)), gray(90));
         assert_eq!(*filter.present(3, true, Some(rough), &gray(180)), gray(180));
