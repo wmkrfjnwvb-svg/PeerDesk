@@ -512,7 +512,7 @@ impl<'a> Pair<'a> {
             overall_wait: 0,
             features: Vec::new(),
             frame_path: (s.trace && s.codec == CodecKind::H264)
-                .then(frame_path::FramePath::default),
+                .then(|| frame_path::FramePath::new(s.trace_departures)),
             source_history: s.temporal.then(peerdesk_core::temporal::Source::default),
             quality: (s.trace && s.codec == CodecKind::H264).then(quality::Trace::default),
             trace_events: s.trace,
@@ -1490,13 +1490,25 @@ pub(crate) struct Tagged<'n, N> {
 }
 
 impl<N: Network<Packet>> Tagged<'_, N> {
+    pub(crate) fn begin_dispatch(
+        &mut self,
+        now: Time,
+        bps: u64,
+        credit: peerdesk_core::pacer::Credit,
+    ) {
+        if let Some(log) = self.path.as_mut().and_then(|p| p.departures.as_mut()) {
+            log.begin(now, bps, credit);
+        }
+    }
+
     pub(crate) fn send(
         &mut self,
-        size_bytes: usize,
+        seq: u32,
         bytes: Vec<u8>,
         now: Time,
         packet: &peerdesk_core::media::Outgoing,
     ) {
+        let size_bytes = bytes.len();
         let before = self.path.as_ref().map(|_| self.net.stats());
         self.packets += 1;
         self.net.send(
@@ -1510,10 +1522,14 @@ impl<N: Network<Packet>> Tagged<'_, N> {
         );
         if let (Some(path), Some(stats)) = (&mut self.path, before) {
             let after = self.net.stats();
+            let wire_bytes = u64::try_from(size_bytes).unwrap_or(u64::MAX);
+            if let Some(log) = &mut path.departures {
+                log.packet(seq, wire_bytes, packet);
+            }
             path.sent(
                 now,
                 packet,
-                u64::try_from(size_bytes).unwrap_or(u64::MAX),
+                wire_bytes,
                 after.queue_dropped > stats.queue_dropped,
                 after.lost > stats.lost,
             );

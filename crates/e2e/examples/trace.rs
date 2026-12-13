@@ -1,9 +1,10 @@
 //! 诊断用：跑一个世界文件，打开事件记录，把会话的时间线写出来，供两个版本对着看（为什么这里冻结了）。
 //!
-//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- [--temporal] <世界文件> <输出目录>`
+//! 用法：`cargo run --release -p peerdesk-e2e --example trace -- [--temporal] [--departures] <世界文件> <输出目录>`
 //!
 //! 输出目录里：
 //! - `frames.csv`：真实 H.264 各帧的编码、发送、结算与呈现（微秒）；
+//! - `pacing.csv`：仅 H.264 加 `--departures` 时写出逐包交网、同批令牌结算。
 //! - `trace.txt`：事件（降码率、状态切换、探测、冻结……），每行带仿真时刻；
 //! - `features.csv`：每份反馈一行（码率、排队、送达速率、状态，以及仿真知道的真实容量和真实排队）；
 //! - `phases.txt`：每个阶段的开始时刻、操作、冻结次数、最长等待。
@@ -23,24 +24,40 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("{}：{e}", path.display()))
 }
 
-fn inputs(args: &[String]) -> Option<(&Path, &Path, bool)> {
-    let temporal = args.first().is_some_and(|arg| arg == "--temporal");
-    let [world, out] = args.get(usize::from(temporal)..)? else {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Options {
+    temporal: bool,
+    departures: bool,
+}
+
+fn inputs(args: &[String]) -> Option<(&Path, &Path, Options)> {
+    let [flags @ .., world, out] = args else {
         return None;
     };
-    Some((Path::new(world), Path::new(out), temporal))
+    if world.starts_with("--") || out.starts_with("--") {
+        return None;
+    }
+    let mut opts = Options::default();
+    for flag in flags {
+        match flag.as_str() {
+            "--temporal" if !opts.temporal => opts.temporal = true,
+            "--departures" if !opts.departures => opts.departures = true,
+            _ => return None,
+        }
+    }
+    Some((Path::new(world), Path::new(out), opts))
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some((world, out, temporal)) = inputs(&args) else {
+    let Some((world, out, opts)) = inputs(&args) else {
         let _ = writeln!(
             std::io::stderr(),
-            "用法：trace [--temporal] <世界文件> <输出目录>"
+            "用法：trace [--temporal] [--departures] <世界文件> <输出目录>"
         );
         return ExitCode::from(2);
     };
-    match run(world, out, temporal) {
+    match run(world, out, opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "{e}");
@@ -49,10 +66,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(world: &Path, out: &Path, temporal: bool) -> Result<(), String> {
+fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
     let mut w = World::load(world).map_err(|e| e.to_string())?;
     w.scenario.trace = true;
-    w.scenario.temporal = temporal;
+    w.scenario.temporal = opts.temporal;
+    w.scenario.trace_departures = opts.departures;
     // 和批量运行器一样：PEERDESK_ESTIMATOR 设了就换估计器；旧名字明确报错
     if let Ok(n) = std::env::var("PEERDESK_ESTIMATOR") {
         w.scenario.estimator = peerdesk_core::estimator::EstimatorKind::parse(&n)
@@ -61,6 +79,11 @@ fn run(world: &Path, out: &Path, temporal: bool) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let o = peerdesk_e2e::run(&w.scenario).map_err(|e| e.to_string())?;
     if let Some(path) = &o.frame_path {
+        if let Some(log) = &path.departures {
+            let file = std::fs::File::create(out.join("pacing.csv")).map_err(|e| e.to_string())?;
+            log.write(std::io::BufWriter::new(file))
+                .map_err(|e| e.to_string())?;
+        }
         let file = std::fs::File::create(out.join("frames.csv")).map_err(|e| e.to_string())?;
         path.write(std::io::BufWriter::new(file))
             .map_err(|e| e.to_string())?;
@@ -102,12 +125,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn departures_are_independent_of_temporal_and_duplicates_are_invalid() {
+        let args = ["--departures", "a.world", "out"].map(String::from);
+        let (_, _, opts) = inputs(&args).unwrap();
+        assert!(opts.departures && !opts.temporal);
+        let both = ["--departures", "--temporal", "a.world", "out"].map(String::from);
+        let (_, _, opts) = inputs(&both).unwrap();
+        assert!(opts.departures && opts.temporal);
+        let twice = ["--departures", "--departures", "a.world", "out"].map(String::from);
+        assert!(inputs(&twice).is_none());
+    }
+
+    #[test]
     fn temporal_is_explicit_and_never_takes_the_place_of_a_world() {
         let plain = ["a.world", "out"].map(String::from);
         let temporal = ["--temporal", "a.world", "out"].map(String::from);
         let (world, out, enabled) = inputs(&plain).unwrap();
-        assert!(!enabled);
-        assert_eq!(inputs(&temporal), Some((world, out, true)));
+        assert_eq!(enabled, Options::default());
+        assert_eq!(
+            inputs(&temporal),
+            Some((
+                world,
+                out,
+                Options {
+                    temporal: true,
+                    departures: false
+                }
+            ))
+        );
         assert!(inputs(&["--temporal".into(), "out".into()]).is_none());
         assert!(inputs(&["other".into(), "world".into(), "out".into()]).is_none());
     }

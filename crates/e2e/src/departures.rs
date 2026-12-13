@@ -1,21 +1,105 @@
-use std::io::{self, Write};
 use peerdesk_core::cc::report::PacketKind;
 use peerdesk_core::media::{Outgoing, FLAG_PARITY};
 use peerdesk_core::pacer::Credit;
 use peerdesk_core::Time;
+use std::io::{self, Write};
+
+/// 每个会话按出队批次保存一次账目，不复制帧体或分片内容。
+#[derive(Debug, Clone, Default)]
+pub struct Departures(Vec<Batch>);
+
+#[derive(Debug, Clone)]
+struct Batch {
+    at: Time,
+    bps: u64,
+    credit: Credit,
+    packets: Vec<Packet>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Packet {
+    seq: u32,
+    wire_bytes: u64,
+    kind: PacketKind,
+    parity: bool,
+    fragment: Option<(u32, u16)>,
+}
+
+impl Departures {
+    pub(crate) fn begin(&mut self, at: Time, bps: u64, credit: Credit) {
+        self.0.push(Batch {
+            at,
+            bps,
+            credit,
+            packets: Vec::new(),
+        });
+    }
+
+    pub(crate) fn packet(&mut self, seq: u32, wire_bytes: u64, packet: &Outgoing) {
+        if let Some(batch) = self.0.last_mut() {
+            batch.packets.push(Packet {
+                seq,
+                wire_bytes,
+                kind: packet.kind,
+                parity: packet.flags & FLAG_PARITY != 0,
+                fragment: packet.fragment,
+            });
+        }
+    }
+
+    pub fn write(&self, mut out: impl Write) -> io::Result<()> {
+        writeln!(out, "at_us,batch,seq,kind,group,frame,fragment,wire_bytes,rate_bps,queued_packets,tokens_before,tokens_ready,tokens_after")?;
+        for (index, batch) in self.0.iter().enumerate() {
+            let c = batch.credit;
+            for packet in &batch.packets {
+                write!(out, "{},{},{},", batch.at.micros(), index + 1, packet.seq)?;
+                packet.write_identity(&mut out)?;
+                writeln!(
+                    out,
+                    ",{},{},{},{},{},{}",
+                    packet.wire_bytes, batch.bps, c.queued_packets, c.before, c.ready, c.after
+                )?;
+            }
+        }
+        out.flush()
+    }
+}
+
+impl Packet {
+    fn write_identity(self, out: &mut impl Write) -> io::Result<()> {
+        match self.kind {
+            PacketKind::Probe(id) => write!(out, "probe,{id},")?,
+            PacketKind::Retransmit => write!(out, "rtx,NA,")?,
+            PacketKind::Media if self.parity => write!(out, "parity,NA,")?,
+            PacketKind::Media => write!(out, "original,NA,")?,
+        }
+        match self.fragment {
+            Some((frame, part)) => write!(out, "{frame},{part}"),
+            None => write!(out, "NA,NA"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peerdesk_core::pacer::Pacer;
     use peerdesk_core::cc::probe::ProbeCluster;
+    use peerdesk_core::pacer::Pacer;
 
     #[test]
     fn probe_and_media_rows_keep_the_real_wire_sequence_and_one_credit_settlement() {
         let mut log = Departures::default();
         let mut pacer = Pacer::new(Time(0));
-        pacer.push_probe(ProbeCluster { id: 11, target_bps: 1_000_000, packets: 1 });
+        pacer.push_probe(ProbeCluster {
+            id: 11,
+            target_bps: 1_000_000,
+            packets: 1,
+        });
         pacer.push(vec![Outgoing {
-            flags: 0, body: vec![0; 60], kind: PacketKind::Media, fragment: Some((81, 4)),
+            flags: 0,
+            body: vec![0; 60],
+            kind: PacketKind::Media,
+            fragment: Some((81, 4)),
         }]);
         let batch = pacer.dispatch(Time(80), 800_000);
         log.begin(Time(80), 800_000, batch.credit);
