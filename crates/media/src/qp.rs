@@ -199,6 +199,28 @@ impl Statics {
     }
 }
 
+/// 提前输入、随后的连续变化，以及同一画面的实际细化成本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    Inactive,
+    Changing,
+    Refining(Residual),
+}
+
+/// 同一画面上最近一次成功细化的增量成本，仅用于下一次细化。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Residual {
+    modeled: u64,
+    encoded: u64,
+}
+
+impl Residual {
+    fn model_budget(self, available: u64) -> u64 {
+        let scaled = u128::from(available) * u128::from(self.modeled) / u128::from(self.encoded);
+        u64::try_from(scaled).unwrap_or(u64::MAX)
+    }
+}
+
 /// 逐帧 QP 控制。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QpControl {
@@ -219,6 +241,7 @@ pub struct QpControl {
     stopped: bool,
     /// 补清晰一帧最多补多少字节（见 [`Self::set_refine_step`]）。
     refine_step: Option<u64>,
+    recovery: Recovery,
 }
 
 impl Default for QpControl {
@@ -274,6 +297,7 @@ impl QpControl {
             map: QpMap::default(),
             stopped: false,
             refine_step: None,
+            recovery: Recovery::Inactive,
         }
     }
 
@@ -351,6 +375,14 @@ impl QpControl {
         q
     }
 
+    fn incremental_bytes(&self, pixels: u64, statics: Option<&Statics>, now: u8, q: u8) -> u64 {
+        let key_at = |level| self.key_bytes(pixels, level);
+        match statics {
+            Some(st) => st.more(q, key_at),
+            None => key_at(q).saturating_sub(key_at(now)),
+        }
+    }
+
     /// 往下补清晰，按预算 `budget` 字节一帧能补到多少。`step_cap` 为 `Some` 时（补清晰的帧）至少降 1——除非降一步的
     /// 补充量就超过它（链路一次装不下这么大的一帧，停在原处）；为 `None` 时（变化帧顺带重编静止的部分）只降到预算
     /// 装得下的地方，一步也装不下就不降。补充量：有 QP 表（`statics`）时只算比目标粗的静止部分，从其中最粗的
@@ -363,12 +395,7 @@ impl QpControl {
         step_cap: Option<u64>,
         statics: Option<&Statics>,
     ) -> Step {
-        let key_at = |q| self.key_bytes(pixels, q);
         let top = statics.map_or(now, Statics::top);
-        let more_at = |q: u8| match statics {
-            Some(st) => st.more(q, key_at),
-            None => key_at(q).saturating_sub(key_at(now)),
-        };
         let mut step = Step {
             top,
             floor: top,
@@ -378,7 +405,7 @@ impl QpControl {
         };
         while step.floor > MIN_QP {
             let q = step.floor;
-            let more = more_at(q - 1);
+            let more = self.incremental_bytes(pixels, statics, now, q - 1);
             step.last_bytes = Some(more);
             // 补清晰的第一步：链路装得下就降，预算不够也降（下一帧接着用预算）
             let free = step_cap.is_some_and(|cap| q == top && more <= cap);
@@ -507,10 +534,20 @@ impl QpControl {
                 q
             }
             Kind::Refine => {
-                source = "refine";
+                let budget = target.saturating_mul(REFINE_BUDGET_FACTOR);
+                let priced = match self.recovery {
+                    Recovery::Refining(r) => {
+                        source = "residual";
+                        r.model_budget(budget)
+                    }
+                    Recovery::Changing | Recovery::Inactive => {
+                        source = "refine";
+                        budget
+                    }
+                };
                 let floor = self.refine_floor(
                     self.qp.unwrap_or(BASE_QP),
-                    target.saturating_mul(REFINE_BUDGET_FACTOR),
+                    priced,
                     pixels,
                     Some(
                         self.refine_step
@@ -546,8 +583,47 @@ impl QpControl {
         )
     }
 
+    /// 仅在实际产出了一张受限变化帧后调用。
+    pub(crate) fn borrowed_input(&mut self) {
+        self.recovery = Recovery::Changing;
+    }
+
+    fn after_frame(
+        &self,
+        kind: Kind,
+        bytes: u64,
+        qp: u8,
+        pixels: u64,
+        coded: Coded<'_>,
+    ) -> Recovery {
+        if self.recovery == Recovery::Inactive {
+            return Recovery::Inactive;
+        }
+        match kind {
+            Kind::Change if self.recovery == Recovery::Changing => Recovery::Changing,
+            Kind::Refine if coded == Coded::Unchanged && bytes > 0 => {
+                // 在写入新的 QP 之前，按原来各区的 QP 计算这次实际走过的档位。
+                let modeled = self.incremental_bytes(
+                    pixels,
+                    self.map.statics(None).as_ref(),
+                    self.qp.unwrap_or(BASE_QP),
+                    qp,
+                );
+                if modeled == 0 {
+                    return Recovery::Inactive;
+                }
+                Recovery::Refining(Residual {
+                    modeled,
+                    encoded: bytes,
+                })
+            }
+            Kind::Key | Kind::Change | Kind::Refine => Recovery::Inactive,
+        }
+    }
+
     /// 编完一帧：`bytes` 字节、用的 QP `qp`、`pixels` 个像素，编了画面的哪些地方（`coded`，更新 QP 表）。
     pub fn on_frame(&mut self, kind: Kind, bytes: u64, qp: u8, pixels: u64, coded: Coded<'_>) {
+        self.recovery = self.after_frame(kind, bytes, qp, pixels, coded);
         self.map.commit(coded, qp);
         if kind == Kind::Key {
             // 换算回 QP 34 的“每百万像素多少字节”，下一个关键帧按它估计
@@ -621,6 +697,8 @@ mod tests {
         let mut c = QpControl::new(MAX_QP);
         c.on_frame(Kind::Key, 92_160, 34, P720, Coded::Unknown);
         c.on_frame(Kind::Change, 6_000, 34, P720, Coded::Unknown);
+        c.borrowed_input();
+        c.on_frame(Kind::Change, 8_000, 34, P720, Coded::Unknown);
         let initial = c.key_bytes(P720, 33) - c.key_bytes(P720, 34);
         let two = c.key_bytes(P720, 31) - c.key_bytes(P720, 33);
         let actual = initial / 2;
