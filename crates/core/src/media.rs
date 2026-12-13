@@ -1262,14 +1262,14 @@ impl MediaSender {
         let effective = ViewPicture::of(&policy);
         if effective != self.active_picture {
             let (min, max) = self.host_bounds;
-            let limits = EncoderLimits::new(&policy, self.cfg.fps, max);
+            self.governor.set_picture(&policy);
+            let limits = EncoderLimits::new(&policy, self.source_rate(), max);
             self.cfg.max_bps = limits.max_bps;
             self.cfg.min_bps = min.min(limits.max_bps);
             self.rate.set_bounds(self.cfg.min_bps, limits.max_bps);
             if let Some(probe) = &mut self.pending_probe {
                 probe.target_bps = probe.target_bps.min(limits.max_bps);
             }
-            self.governor.set_picture(&policy);
             self.active_picture = effective;
             self.pending_picture = Some(limits);
         }
@@ -1281,9 +1281,37 @@ impl MediaSender {
         }
     }
 
+    /// 被控端显式允许助手选择更高的目标。仅在会话初始化时调用。
+    pub fn allow_view_peak(&mut self, peak: u32) {
+        self.governor.allow_view_peak(peak);
+    }
+
+    /// 当前模式下可在助手中选择的最高目标。实际输出另看 fps()。
+    #[must_use]
+    pub fn view_peak(&self) -> u32 {
+        self.active_picture
+            .mode
+            .sending_fps(self.governor.view_peak())
+    }
+
+    /// 采集源和轮询时钟采用的帧率。
+    #[must_use]
+    pub fn source_rate(&self) -> u32 {
+        self.governor.source_rate()
+    }
+
     /// 本次观看额外要求的上限。沿用同一调节器，保留已有网络和 CPU 保护。
     pub fn set_view_fps(&mut self, request: crate::view_fps::ViewFps) {
+        let previous = self.source_rate();
         self.governor.set_view_fps(request);
+        if previous != self.source_rate() {
+            let policy = self.active_picture.apply(self.cfg.policy);
+            self.pending_picture = Some(EncoderLimits::new(
+                &policy,
+                self.source_rate(),
+                self.host_bounds.1,
+            ));
+        }
     }
 
     /// 当前帧率（CPU 跟不上或内容装不进预算时会低于设定值）。
@@ -6597,6 +6625,41 @@ mod view_picture_tests {
         assert_eq!(probe.id, 3);
         assert_eq!(probe.target_bps, u64::from(applied.max_bps));
         assert!(sender.take_probes().is_empty());
+    }
+
+    #[test]
+    fn desktop_view_rate_switch_passes_one_consistent_target_to_the_encoder() {
+        use crate::view_fps::ViewFps;
+        let cfg = SenderConfig {
+            fps: 60,
+            max_bps: 12_000_000,
+            ..SenderConfig::default()
+        };
+        let mut tx = MediaSender::detached(cfg, Codec::H264);
+        tx.allow_view_peak(900);
+        assert_eq!((tx.view_peak(), tx.source_rate(), tx.fps()), (360, 60, 60));
+        assert!(tx.pending_picture.is_none());
+        let before = tx.rate_bps();
+        tx.set_view_fps(ViewFps::Fps240);
+        assert_eq!((tx.source_rate(), tx.fps()), (240, 240));
+        let job = tx.start_frame(Time::ZERO, 0);
+        assert_eq!(job.picture.unwrap().fps, 240);
+        tx.set_view_fps(ViewFps::Fps240);
+        assert!(tx.pending_picture.is_none());
+        tx.set_view_picture(ViewPicture {
+            quality: Quality::Hd,
+            mode: UsageMode::Design,
+        });
+        assert_eq!((tx.view_peak(), tx.source_rate(), tx.fps()), (30, 30, 30));
+        assert_eq!(tx.pending_picture.unwrap().fps, 30);
+        tx.set_view_fps(ViewFps::Fps144);
+        assert_eq!(tx.source_rate(), 30);
+        tx.set_view_picture(ViewPicture::default());
+        assert_eq!(tx.pending_picture.unwrap().fps, 144);
+        tx.set_view_fps(ViewFps::Adaptive);
+        assert_eq!(tx.pending_picture.unwrap().fps, 60);
+        assert_eq!((tx.view_peak(), tx.source_rate(), tx.fps()), (360, 60, 60));
+        assert_eq!(tx.rate_bps(), before);
     }
 
     #[test]

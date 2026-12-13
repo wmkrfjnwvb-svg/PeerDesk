@@ -32,6 +32,8 @@ pub const QP_QUALITY_SPENT: u8 = 37;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FpsGovernor {
     max_fps: u32,
+    /// 仅本机显式开放时可高于自适应上限。
+    view_peak: u32,
     /// 本机的手动上限，以及与这次观看请求取小后的上限。空值沿用原自动节拍。
     host_target: Option<u32>,
     fixed_cap: Option<u32>,
@@ -72,6 +74,7 @@ impl FpsGovernor {
         let host_target = policy.has_fixed_target().then_some(max_fps);
         Self {
             max_fps,
+            view_peak: max_fps,
             host_target,
             fixed_cap: host_target,
             ideal_start: None,
@@ -90,11 +93,50 @@ impl FpsGovernor {
         }
     }
 
+    /// 在第一幅画面之前由本机设置一次。固定上限及本机设计模式不接受扩展。
+    pub(crate) fn allow_view_peak(&mut self, peak: u32) {
+        if self.host_target.is_some()
+            || self.mode == UsageMode::Design
+            || self.last_frame.is_some()
+            || self.frame_start.is_some()
+            || self.view_peak != self.max_fps
+        {
+            return;
+        }
+        let highest = crate::view_fps::ViewFps::Fps360
+            .cap()
+            .unwrap_or(self.max_fps);
+        self.view_peak = peak.min(highest).max(self.max_fps);
+        self.fit_fps = self.view_peak;
+        self.cpu_fps = self.view_peak;
+    }
+
+    /// 采集请求只因用户选择而变，不跟随瞬时 CPU 和链路波动重新打开采集源。
+    pub(crate) fn source_rate(&self) -> u32 {
+        if self.view_peak == self.max_fps {
+            self.max_fps
+        } else {
+            self.cadence_target().unwrap_or(self.max_fps)
+        }
+    }
+
+    pub(crate) const fn view_peak(&self) -> u32 {
+        self.view_peak
+    }
+
+    /// 低于自动帧率的观看限制不能被误判成带宽不够。
+    const fn recovery_limit(&self) -> u32 {
+        match self.fixed_cap {
+            Some(cap) if cap > self.max_fps => cap,
+            _ => self.max_fps,
+        }
+    }
+
     /// 解除观看限制不能重置 CPU 或超预算保护。
     pub fn set_view_fps(&mut self, request: crate::view_fps::ViewFps) {
         let cap = request
             .cap()
-            .map(|fps| fps.min(self.max_fps))
+            .map(|fps| fps.min(self.view_peak))
             .or(self.host_target);
         if cap != self.fixed_cap {
             self.fixed_cap = cap;
@@ -114,7 +156,7 @@ impl FpsGovernor {
 
     /// 观看者切到设计模式时，和帧率菜单共用节拍，避免每帧提前量累积。
     fn cadence_target(&self) -> Option<u32> {
-        let ceiling = self.mode.sending_fps(self.max_fps);
+        let ceiling = self.mode.sending_fps(self.view_peak);
         self.fixed_cap
             .map(|cap| cap.min(ceiling))
             .or_else(|| (ceiling < self.max_fps).then_some(ceiling))
@@ -190,7 +232,7 @@ impl FpsGovernor {
                     ));
                 }
             }
-            Some(Verdict::Underuse(usage)) if self.cpu_fps < self.max_fps => {
+            Some(Verdict::Underuse(usage)) if self.cpu_fps < self.recovery_limit() => {
                 self.cpu_fps = self.step_from(self.cpu_fps, true);
                 if self.fps() != from {
                     self.change = Some(format!(
@@ -253,7 +295,7 @@ impl FpsGovernor {
             return;
         }
         let since = *self.calm_since.get_or_insert(now);
-        if now.since(since) >= UP_AFTER_US && self.fit_fps < self.max_fps {
+        if now.since(since) >= UP_AFTER_US && self.fit_fps < self.recovery_limit() {
             self.calm_since = Some(now);
             self.fit_fps = self.step_from(self.fit_fps, true);
             if self.fps() != from {
@@ -269,7 +311,7 @@ impl FpsGovernor {
     /// 帧率是不是因为内容装不进预算降了档（CPU 跟不上降的不算：那不是网络的原因）。
     #[must_use]
     pub const fn fit_limited(&self) -> bool {
-        self.fit_fps < self.max_fps
+        self.fit_fps < self.recovery_limit()
     }
 
     /// 帧率是不是已经在最低档。
@@ -296,13 +338,19 @@ impl FpsGovernor {
 
     /// `fps` 相邻的档位，不超过上限。
     fn step_from(&self, fps: u32, up: bool) -> u32 {
-        let allowed = self.steps.iter().copied().filter(|f| *f <= self.max_fps);
+        let limit = self.recovery_limit();
+        let steps = if limit > self.max_fps {
+            ContentPolicy::FIXED_TARGET.fps_steps
+        } else {
+            self.steps
+        };
+        let allowed = steps.iter().copied().filter(|f| *f <= limit);
         let next = if up {
             allowed.filter(|f| *f > fps).min()
         } else {
             allowed.filter(|f| *f < fps).max()
         };
-        next.unwrap_or(if up { self.max_fps } else { fps })
+        next.unwrap_or(if up { limit } else { fps })
     }
 }
 
@@ -622,6 +670,51 @@ mod tests {
 mod viewer_tests {
     use super::*;
     use crate::view_fps::ViewFps;
+
+    #[test]
+    fn desktop_view_rate_selection_is_not_the_automatic_target() {
+        let mut g = FpsGovernor::new(60);
+        g.allow_view_peak(360);
+        assert_eq!(g.fps(), 60);
+        for rate in ViewFps::ALL.into_iter().chain([ViewFps::Adaptive]) {
+            g.set_view_fps(rate);
+            assert_eq!(g.fps(), rate.cap().unwrap_or(60));
+        }
+        assert_eq!(g.cadence_target(), None);
+        assert!(!g.fit_limited());
+        assert_eq!(g.step_from(60, false), 30);
+    }
+
+    #[test]
+    fn desktop_view_rate_protects_budget_cpu_design_and_local_limits() {
+        let mut hard = FpsGovernor::with_policy(30, &ContentPolicy::FIXED_TARGET);
+        hard.allow_view_peak(360);
+        hard.set_view_fps(ViewFps::Fps360);
+        assert_eq!(hard.fps(), 30);
+        let mut g = FpsGovernor::new(60);
+        g.allow_view_peak(240);
+        g.set_view_fps(ViewFps::Fps360);
+        assert_eq!(g.fps(), 240);
+        assert_eq!(g.step_from(240, false), 144);
+        g.set_picture(&ContentPolicy::OFFICE.with_mode(UsageMode::Design));
+        assert_eq!(g.fps(), 30);
+        g.set_picture(&ContentPolicy::OFFICE);
+        assert_eq!(g.fps(), 240);
+        for n in 0..3 {
+            g.on_frame(Time::from_millis(n * 5), 100, false, 3000, 1000, None);
+        }
+        assert_eq!(g.fps(), 144);
+        g.set_view_fps(ViewFps::Adaptive);
+        assert_eq!(g.fps(), 60);
+        assert!(!g.fit_limited());
+        g.set_view_fps(ViewFps::Fps240);
+        assert_eq!(g.fps(), 144);
+        assert!(g.fit_limited());
+        g.cpu_fps = 60;
+        g.set_view_fps(ViewFps::Fps30);
+        g.set_view_fps(ViewFps::Fps240);
+        assert_eq!(g.fps(), 60);
+    }
 
     #[test]
     fn viewer_fps_can_only_reduce_and_never_resets_protection() {
