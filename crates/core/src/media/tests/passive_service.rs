@@ -5,6 +5,7 @@ use super::*;
 enum Mode {
     Normal,
     Replayed,
+    Discounted,
     Split,
     Lost,
     Batched,
@@ -17,6 +18,11 @@ fn stream(mode: Mode) -> Vec<u64> {
     let mut sender = MediaSender::detached(
         SenderConfig {
             start_bps: 200_000,
+            fps: if matches!(mode, Mode::Discounted) {
+                5
+            } else {
+                30
+            },
             profile: Profile::WIRELESS,
             ..SenderConfig::default()
         },
@@ -34,6 +40,20 @@ fn stream(mode: Mode) -> Vec<u64> {
                     100_000
                 },
         );
+        if matches!(mode, Mode::Discounted) {
+            sender.on_feedback(
+                at,
+                &Feedback {
+                    floor: step,
+                    delivered: 1,
+                    loss_permille: 0,
+                    queue_delay_us: 50_000,
+                    recv_bytes_per_s: 0,
+                },
+            );
+            assert_eq!(sender.frame_budget_at(at).frame.after_profile_bytes, 2800);
+            assert_eq!(sender.frame_budget_at(at).frame.bytes, 700);
+        }
         let job = sender.start_frame(at, 50_000);
         sender.set_encode_time(0, matches!(mode, Mode::Hardware));
         let payload = EncodedFrame {
@@ -108,6 +128,7 @@ fn three_distinct_paid_batches_are_one_bounded_measurement() {
 #[test]
 fn unrelated_incomplete_or_stale_batches_do_not_raise() {
     for kind in [
+        Mode::Discounted,
         Mode::Hardware,
         Mode::Split,
         Mode::Lost,
