@@ -78,6 +78,71 @@ struct Anchor {
     rgb: Arc<Screen>,
 }
 
+impl Anchor {
+    fn needs_blend(&self, key: bool, qp: u8, rgb: &Screen) -> bool {
+        if qp > self.qp {
+            return true;
+        }
+        // 独立帧没有沿用旧块。修复后的 P 帧即使名义 QP 已经追平，还可能跳过了粗糙区域。
+        if key {
+            return false;
+        }
+        match detail(rgb).cmp(&detail(&self.rgb)) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => outside_quantization_noise(&self.rgb, self.qp, rgb),
+        }
+    }
+}
+
+/// 四邻域亮度拉普拉斯的绝对值之和。只比较尺寸一致、原始像素相同的两次重建。
+/// 使用绝对值，避免少数很强的边缘支配整个桌面。
+fn detail(screen: &Screen) -> u64 {
+    let width = usize::from(screen.width());
+    let rows = screen.pixels().chunks_exact(width.max(1));
+    let triples = rows.clone().zip(rows.clone().skip(1)).zip(rows.skip(2));
+    let mut sum = 0;
+    for ((above, middle), below) in triples {
+        let sides = above.iter().zip(below).skip(1);
+        for (line, (&up, &down)) in middle.windows(3).zip(sides) {
+            if let &[left, center, right] = line {
+                let around = luma(left) + luma(right) + luma(up) + luma(down);
+                sum += u64::from((4 * luma(center)).abs_diff(around));
+            }
+        }
+    }
+    sum
+}
+
+fn luma(p: u32) -> u32 {
+    ((p >> 16 & 255) * 2 + (p >> 8 & 255) * 5 + (p & 255)) / 8
+}
+
+/// H.264 量化步长乘 16。同一输入的误差可能相关，只取锚帧均匀量化的方差作为差异尺度。
+/// 只比较已经解码的同源画面，无法据此知道任何一幅相对采集源的实际误差。
+fn outside_quantization_noise(old: &Screen, anchor_qp: u8, new: &Screen) -> bool {
+    fn step(qp: u8) -> u64 {
+        let step = match qp % 6 {
+            0 => 10,
+            1 => 11,
+            2 => 13,
+            3 => 14,
+            4 => 16,
+            _ => 18,
+        };
+        step << (qp / 6)
+    }
+    let bound = step(anchor_qp).pow(2) * old.pixels().len() as u64 / (12 * 16 * 16);
+    let mut error = 0;
+    for (&left, &right) in old.pixels().iter().zip(new.pixels()) {
+        error += u64::from(luma(left).abs_diff(luma(right)).pow(2));
+        if error > bound {
+            return true;
+        }
+    }
+    false
+}
+
 /// 解码器外的实显滤波。保留同源中量化最轻的一幅原始解码，不对合成图递归滤波。
 #[derive(Default, Debug)]
 pub struct Filter {
@@ -97,7 +162,7 @@ impl Filter {
             let same_size = old.rgb.width() == rgb.width() && old.rgb.height() == rgb.height();
             // 只有独立帧重建参考图。普通增量更新不能单凭 QP 抬高就回用旧图。
             let recovering = key || old.reference_qp > old.qp;
-            if recovering && covered && same_size && old.qp < hint.qp {
+            if recovering && covered && same_size && old.needs_blend(key, hint.qp, rgb) {
                 // P 帧只重编部分区域。接收端没有块级 QP 图，尚未追上锚帧前，
                 // 只有量化更粗的新证据可以降低新图权重，避免未更新的块反复变糊。
                 old.reference_qp = old.reference_qp.max(hint.qp);
@@ -255,6 +320,45 @@ mod tests {
         // P 帧的 QP 只作用于重编码部分。整个色块仍沿用关键帧的重建值。
         let skipped = filter.present(45, false, Some(Hint { span: 8, qp: 36 }), &gray(160));
         assert_eq!(skipped, repair);
+    }
+
+    #[test]
+    fn matching_frame_qp_cannot_certify_that_skipped_blocks_have_recovered() {
+        for qp in [25, 24] {
+            let mut filter = Filter::default();
+            filter.present(1, true, Some(Hint { span: 0, qp: 25 }), &gray(102));
+            let repair = filter.present(3, true, Some(Hint { span: 2, qp: 51 }), &gray(160));
+            let skipped = filter.present(4, false, Some(Hint { span: 3, qp }), &gray(160));
+            assert_eq!(skipped, repair);
+            let clean = filter.present(5, false, Some(Hint { span: 4, qp }), &gray(101));
+            assert_eq!(*clean, gray(101));
+        }
+    }
+
+    #[test]
+    fn a_small_global_residual_cannot_hide_lost_edge_detail_after_repair() {
+        let lines = |contrast: u32| {
+            let pixels = [
+                100 - contrast,
+                100 + contrast,
+                100 - contrast,
+                100 + contrast,
+            ]
+            .into_iter()
+            .cycle()
+            .take(16)
+            .map(|v: u32| v * 0x010101)
+            .collect();
+            Screen::from_pixels(4, 4, pixels).unwrap()
+        };
+        let mut f = Filter::default();
+        f.present(1, true, Some(Hint { span: 0, qp: 25 }), &lines(3));
+        let repaired = f.present(2, true, Some(Hint { span: 1, qp: 51 }), &lines(0));
+        assert_ne!(*repaired, lines(0));
+        let blurred = f.present(3, false, Some(Hint { span: 2, qp: 24 }), &lines(0));
+        assert_eq!(blurred, repaired);
+        let finer = f.present(4, false, Some(Hint { span: 3, qp: 22 }), &lines(8));
+        assert_eq!(*finer, lines(8));
     }
 
     #[test]
