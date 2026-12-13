@@ -39,6 +39,7 @@ pub struct Admission {
     pub key_pending: bool,
     pub follow_repair: bool,
     pub input_slot_busy: bool,
+    pub awaiting_input_receipt: bool,
     pub recent_bytes: u64,
     pub rate_window_bytes: u64,
     pub frame_floor_bytes: u64,
@@ -86,6 +87,7 @@ impl Admission {
             key_pending,
             follow_repair: false,
             input_slot_busy: false,
+            awaiting_input_receipt: false,
             recent_bytes,
             rate_window_bytes: target_bps.saturating_mul(window) / 8_000_000,
             frame_floor_bytes: u64::try_from(previous_share)
@@ -106,7 +108,10 @@ impl Admission {
 
     #[must_use]
     pub fn blocked(self) -> bool {
-        self.reference_blocked() || self.over_window() || self.input_slot_busy
+        self.reference_blocked()
+            || self.over_window()
+            || self.input_slot_busy
+            || self.awaiting_input_receipt
     }
 }
 
@@ -115,7 +120,7 @@ impl Opportunity {
     pub fn transport(self) -> Option<Block> {
         if self.admission.reference_blocked() {
             Some(Block::Reference)
-        } else if self.admission.over_window() || self.admission.input_slot_busy {
+        } else if self.admission.blocked() {
             Some(Block::InFlight)
         } else if self.pacer_busy {
             Some(Block::Pacer)
@@ -153,6 +158,7 @@ mod tests {
                 key_pending: false,
                 follow_repair: false,
                 input_slot_busy: false,
+                awaiting_input_receipt: false,
                 recent_bytes: 2000,
                 rate_window_bytes: 1000,
                 frame_floor_bytes: 2000,

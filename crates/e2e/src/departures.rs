@@ -61,14 +61,14 @@ impl Departures {
 
     /// 每个采集时点都记录，包括未开始编码的机会。积压的变化与本次新变化分列。
     pub fn write_opportunities(&self, mut out: impl Write) -> io::Result<()> {
-        writeln!(out, "at_us,source_changed,pending_change,encoder_request,loss_notice,view_change,restore_native,decision,encoding,due,pacer_busy,key_pending,recent_bytes,rate_window_bytes,frame_floor_bytes,queued_bytes")?;
+        writeln!(out, "at_us,source_changed,pending_change,encoder_request,loss_notice,view_change,restore_native,decision,encoding,due,pacer_busy,key_pending,recent_bytes,rate_window_bytes,frame_floor_bytes,queued_bytes,input_slot_busy,awaiting_input_receipt")?;
         for attempt in &self.attempts {
             let demand = attempt.demand;
             let slot = attempt.slot;
             let limit = slot.admission;
             writeln!(
                 out,
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 attempt.at.micros(),
                 attempt.source_changed,
                 demand.changed,
@@ -85,6 +85,8 @@ impl Departures {
                 limit.rate_window_bytes,
                 limit.frame_floor_bytes,
                 attempt.queued_bytes,
+                limit.input_slot_busy,
+                limit.awaiting_input_receipt,
             )?;
         }
         out.flush()
