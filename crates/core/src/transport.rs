@@ -222,6 +222,9 @@ struct Partial {
     first_seen: Time,
     /// 最近一次收到这一帧分片的时间。
     last_seen: Time,
+    /// 已见直接后继后，第一次将本帧的缺片写入反馈的本地时刻。
+    #[cfg(feature = "h264-held-chain")]
+    repair_requested: Option<Time>,
     ref_frame: u32,
     parts: Vec<Option<Vec<u8>>>,
     have: usize,
@@ -443,6 +446,32 @@ impl Reassembler {
         whole.chain(parts).take(limit).collect()
     }
 
+    /// 只看确实装入反馈的请求。查询缺片、进度、重复请求均不能开启新一轮等待。
+    /// 记录的是反馈生成时刻，不能据此推断对端已经收到或批准。
+    #[cfg(feature = "h264-held-chain")]
+    pub(crate) fn record_reference_requests(&mut self, now: Time, requests: &[(u32, u16)]) {
+        if !self.keyframe_grace || self.fec != Fec::Rs {
+            return;
+        }
+        for &(id, _) in requests {
+            // 整帧缺失时本帧不在 pending。关键帧已有独立的宽限。
+            if self
+                .pending
+                .get(&id)
+                .is_none_or(|p| p.ref_frame == id || p.repair_requested.is_some())
+            {
+                continue;
+            }
+            let blocked = self.pending.values().any(|p| p.ref_frame == id)
+                || self.held.values().any(|f| f.ref_frame == id);
+            if blocked {
+                if let Some(p) = self.pending.get_mut(&id) {
+                    p.repair_requested = Some(now);
+                }
+            }
+        }
+    }
+
     /// 正在收的帧的进度：`(帧号, PROGRESS | 已到的分片数)`，最新的 `limit` 帧。随重传请求一起发给发送端
     /// （见 [`PROGRESS`]）。
     #[must_use]
@@ -558,6 +587,8 @@ impl Reassembler {
             .or_insert_with(|| Partial {
                 first_seen: now,
                 last_seen: now,
+                #[cfg(feature = "h264-held-chain")]
+                repair_requested: None,
                 ref_frame: header.ref_frame,
                 parts: vec![None; usize::from(data_count)],
                 have: 0,
@@ -717,6 +748,35 @@ impl Reassembler {
         }
     }
 
+    /// 已收齐的后继正在等这一条参考链，而本帧的 RS 恢复只差一个独立符号。
+    /// 在即将作废时核对，后继可能在第一份请求之后才收齐。
+    #[cfg(feature = "h264-held-chain")]
+    fn can_finish_reference(&self, id: u32, partial: &Partial, now: Time) -> bool {
+        let Some(requested) = partial.repair_requested else {
+            return false;
+        };
+        let arrived = usize::try_from(partial.arrived).unwrap_or(usize::MAX);
+        if now.since(requested) >= self.deadline_us
+            || arrived.saturating_add(1) != partial.parts.len()
+        {
+            return false;
+        }
+        self.held.values().any(|complete| {
+            // 每个 held 都会单独检查。只沿尚未收齐的直接引用向前，拒绝自环与反向引用。
+            let mut previous = complete.ref_frame;
+            while previous > id {
+                let Some(parent) = self.pending.get(&previous) else {
+                    return false;
+                };
+                if parent.ref_frame >= previous {
+                    return false;
+                }
+                previous = parent.ref_frame;
+            }
+            previous == id
+        })
+    }
+
     /// 作废没有进展的帧，返回它们的帧号。
     ///
     /// 按“多久没收到新分片”判断，而不是按“第一个分片到了多久”：窄带宽上一个关键帧可能要
@@ -736,6 +796,8 @@ impl Reassembler {
             .filter(|(id, p)| {
                 let key = self.keyframe_grace && p.ref_frame == **id;
                 let stalled = now.since(p.last_seen) >= if key { hard } else { deadline };
+                #[cfg(feature = "h264-held-chain")]
+                let stalled = stalled && !self.can_finish_reference(**id, p, now);
                 stalled || (!key && now.since(p.first_seen) >= hard)
             })
             .map(|(id, _)| *id)
