@@ -160,16 +160,20 @@ impl PairLoss {
     // 这次有帧头，只缺第 0 片。原片、校验和第一份重传未到达。接收端
     // 在重传在途时还请求一次，随后两个反馈周期全部丢失。
     fn stalled_fragment() -> Self {
+        Self::stalled_since(Time(100_000))
+    }
+
+    fn stalled_since(sent: Time) -> Self {
         let mut path = Self::new();
         path.tx.cfg.max_payload = VIDEO_HEADER_LEN + RS_PARITY_PREFIX + 10;
         let frame = path
             .tx
-            .on_frame(Time(100_000), &Screen::new(16, 16, 2), true, 50_000)
+            .on_frame(sent, &Screen::new(16, 16, 2), true, 50_000)
             .unwrap();
         assert!(frame.len() >= 3);
         for packet in frame {
             let lost = packet.flags & FLAG_PARITY != 0 || packet.fragment == Some((2, 0));
-            path.packet(Time(100_000), &packet, lost);
+            path.packet(sent, &packet, lost);
         }
         let request = path.rx.feedback_datagram(Time(148_000));
         assert_eq!(decode_feedback_v2(&request).unwrap().1, vec![(2, 0)]);
@@ -282,4 +286,20 @@ fn feedback_timeout_does_not_exceed_the_existing_flight_limit() {
     assert!(path.tx.take_timeout_repair(Time(256_000)).is_none());
     assert_eq!(path.tx.timeout_repair_due(), None);
     assert_eq!(path.tx.stats().retransmitted, 1);
+}
+
+#[test]
+fn only_a_repair_that_can_still_prevent_a_stall_warrants_a_speculative_packet() {
+    // 256 ms 到期、25 ms 单程。预计到达帧龄 179.999、180、199.999、200 ms。
+    for (start, should_repair) in [
+        (101_001, false),
+        (101_000, true),
+        (81_001, true),
+        (81_000, false),
+    ] {
+        let mut path = PairLoss::stalled_since(Time(start));
+        let retry = path.tx.take_timeout_repair(Time(256_000));
+        assert_eq!(retry.is_some(), should_repair, "sent at {start}");
+        assert!(path.tx.timeout_repair_due().is_none());
+    }
 }

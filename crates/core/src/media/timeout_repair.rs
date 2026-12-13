@@ -2,6 +2,11 @@
 //! 这不是确认丢失。允许在正常节奏器里再试一包，不能周期性盲发。
 use super::{Codec, MediaSender, Outgoing, PacketKind, Time, RESEND_WINDOW_US};
 
+/// 产品把超过 200 ms 没显示新变化计为卡顿。这里从发布时估计，
+/// 不能获知接收端是否已显示。只给最后一个反馈周期一次主动补发机会。
+const INTERACTIVE_STALL_US: u64 = 200_000;
+const FEEDBACK_PERIOD_US: u64 = RESEND_WINDOW_US / 2;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PendingRepair {
     key: (u32, u16),
@@ -57,7 +62,9 @@ impl MediaSender {
         // 旧帧按实际请求修复。仅在预计赶得上本帧时限时才主动补发，
         // 按半个 RTT 加最近一次排队估计送达，不把到期时刻当成送达时刻。
         let transit = self.resend_after_us().saturating_sub(self.rtt_us / 2);
-        if now.since(kept.published).saturating_add(transit) >= self.cfg.deadline_us {
+        let arrival_age = now.since(kept.published).saturating_add(transit);
+        let deadline = self.cfg.deadline_us.min(INTERACTIVE_STALL_US);
+        if arrival_age >= deadline || arrival_age.saturating_add(FEEDBACK_PERIOD_US) < deadline {
             return None;
         }
         let packet = kept.packets.get(usize::from(index))?;
