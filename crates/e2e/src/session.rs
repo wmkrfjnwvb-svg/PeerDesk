@@ -912,8 +912,8 @@ impl<'a> Pair<'a> {
                 if let (Encoding::Delayed { encoder, .. }, Some(frame)) =
                     (&mut self.encoding, pending.encoded.take())
                 {
-                    // 旧参考和成本均来自未交付的画面，下一次像首图一样核验新 IDR。
-                    *encoder = new_software_encoder(self.s);
+                    // 旧图不能当作参考，下一次按完整首图核验，避免重复初始化。
+                    encoder.discard_unpublished_start(pending.job.frame_id);
                     pending.refine = false;
                     if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut())
                     {

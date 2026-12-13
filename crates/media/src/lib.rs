@@ -2078,7 +2078,7 @@ impl H264Encoder {
                 if self.native_start
                     && self.coarse_qp.is_none()
                     && self.encoded_size.is_none()
-                    && fresh
+                    && (fresh || self.force_key)
                     && size == (rgb.width(), rgb.height()) =>
             {
                 Some(rgb)
@@ -2670,6 +2670,16 @@ impl VideoEncoder for H264Encoder {
 
     fn timing(&self) -> EncodeTiming {
         self.timing
+    }
+
+    fn discard_unpublished_start(&mut self, frame_id: u32) {
+        self.on_lost(frame_id);
+        if self.native_start && self.frame_id == frame_id && !self.timing.hardware {
+            // 保留已配置的软件后端。下一次仅在尺寸改变时重建，强制 IDR 并重新核验新画面。
+            self.encoded_size = None;
+            self.first_receipt = None;
+            self.key_reason = "首图尚未发布，改编新画面";
+        }
     }
 
     fn on_lost(&mut self, _frame_id: u32) {

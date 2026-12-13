@@ -373,3 +373,47 @@ fn native_retry_verifies_the_estimate_before_trusting_it() {
     let rgb = decoder.decode(&header, data).unwrap().unwrap();
     assert!(frame.key && luma_psnr(&screen, rgb) >= 38.0);
 }
+
+/// 首幅撤销时后台实例已经初始化，下一幅也必须是独立回解合格的新 IDR。
+#[test]
+fn replacement_does_not_prime_the_same_encoder_twice() {
+    use peerdesk_e2e::quality::Event;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("bench/user-startup-2026-12-10/worlds/cd192d2ff9fc7564.world");
+    let mut scenario = World::load(&path).unwrap().scenario;
+    scenario.trace = true;
+    scenario.phases.first_mut().unwrap().frames = 1;
+    scenario.phases.last_mut().unwrap().frames = 88;
+    let (result, log) = with_h264_encode_log(|| peerdesk_e2e::run(&scenario).unwrap());
+    let mut attempts = log.lines().filter(|line| line.starts_with("frame_id=1 "));
+    let old = attempts.next().unwrap();
+    let new = attempts.next().unwrap();
+    assert!(attempts.next().is_none());
+    assert!(old.contains("prime=true"));
+    assert!(
+        new.contains("prime=false") && new.contains("fresh=false"),
+        "{new}"
+    );
+    assert!(
+        new.contains("source=native")
+            && new.contains("key=true")
+            && !new.contains("verified_db=NA")
+    );
+    let first = result
+        .quality
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Shown {
+                captured_source,
+                frame_id,
+                psnr,
+                ..
+            } => Some((captured_source, frame_id, psnr)),
+            Event::Source { .. } | Event::End { .. } => None,
+        })
+        .unwrap();
+    assert_eq!((first.0, first.1), (2, 1));
+    assert!(first.2 >= 38.0);
+    assert_eq!(result.bad, 0);
+}
