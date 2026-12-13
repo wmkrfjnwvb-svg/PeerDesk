@@ -1500,6 +1500,19 @@ mod tests {
         assert_eq!(c.capacity_bps(), 3_000_000);
     }
 
+    #[cfg(feature = "h264-small-frame-probe")]
+    #[test]
+    fn small_frame_probe_needs_distinct_departures_and_delivery() {
+        let mut c = FrameCc::new(Profile::STABLE, 200_000, 100_000, 200_000_000);
+        let group = 0x2000_0001;
+        for (sent, recv) in [(18_000, 250), (0, 10_000)] {
+            probe_train(&mut c, group, 3, sent, recv);
+            assert_eq!(c.capacity_bps(), 200_000);
+        }
+        probe_train(&mut c, group, 3, 18_000, 18_000);
+        assert_eq!(c.capacity_bps(), 300_000);
+    }
+
     /// 发一个探测串（`packets` 个 1200 字节的包，发送间隔 `send_gap_us`、到达间隔 `recv_gap_us`），
     /// 最后一个包发出 [`PROBE_SETTLE_US`] 之后收到报告，这一组测完。
     fn probe_train(c: &mut FrameCc, id: u32, packets: u32, send_gap_us: u64, recv_gap_us: u64) {

@@ -2517,6 +2517,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod held_chain;
+    mod small_frame;
     mod idle_restore;
     mod stage_feedback;
 
