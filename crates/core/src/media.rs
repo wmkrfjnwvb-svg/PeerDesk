@@ -8,6 +8,8 @@
 //!   生成反馈。
 
 pub mod budget;
+mod flight;
+pub use flight::Pending;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -209,9 +211,6 @@ pub fn decode_feedback(buf: &[u8]) -> Result<DecodedFeedback, Error> {
 const FEC_FROM_LOSS_PERMILLE: u16 = 10;
 /// 纠错比例上限（千分比）：再多就是浪费带宽，丢包更严重时靠重传和降码率。
 const FEC_MAX_PERMILLE: u16 = 330;
-
-/// 估计一帧传完要多久时用的最低速率，防止速率估计异常低时一帧永远不判丢失。
-const MIN_DRAIN_BPS: u64 = 50_000;
 
 /// 发送端的参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -587,8 +586,8 @@ pub struct MediaSender {
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
     refine: bool,
     rate: Box<dyn RateEstimator>,
-    /// 已发出、还没有定论的帧：(帧号, 发出时间, 线上字节数)。
-    unacked: VecDeque<(u32, Time, u64)>,
+    /// 未结算帧只在这里保留，重传数据由 recent 单独持有。
+    flight: flight::Flight,
     last_frame: u32,
     last_key: u32,
     stats: SenderStats,
@@ -649,8 +648,6 @@ pub struct MediaSender {
     started: Option<Time>,
     probing_at: Time,
     probing_late: bool,
-    /// 接收端报告的每一帧到了几个分片（见 [`crate::transport::PROGRESS`]）。
-    progress: BTreeMap<u32, u16>,
 }
 
 impl std::fmt::Debug for MediaSender {
@@ -686,7 +683,7 @@ impl MediaSender {
             codec,
             notes: (Vec::new(), None),
             refine: false,
-            unacked: VecDeque::new(),
+            flight: flight::Flight::default(),
             last_frame: 0,
             last_key: 0,
             stats: SenderStats::default(),
@@ -724,7 +721,6 @@ impl MediaSender {
             started: None,
             probing_at: Time(0),
             probing_late: false,
-            progress: BTreeMap::new(),
             scale: if codec == Codec::H264 {
                 ScalePolicy::new()
             } else {
@@ -1179,12 +1175,7 @@ impl MediaSender {
             .unwrap_or(u64::MAX)
             .saturating_mul(2);
         let recent_us = self.rtt_us.saturating_add(IN_FLIGHT_RECENT_US);
-        let recent: u64 = self
-            .unacked
-            .iter()
-            .filter(|(_, at, _)| now.since(*at) < recent_us)
-            .map(|(_, _, bytes)| *bytes)
-            .sum();
+        let recent = self.flight.recent_bytes(now, recent_us);
         // 最近的关键帧还没确认：之后的帧都依赖它，发了也解不了，先等它送到。
         recent > by_rate.max(floor) || self.key_pending()
     }
@@ -1276,19 +1267,24 @@ impl MediaSender {
     #[must_use]
     pub fn wanted(&self, out: &Outgoing) -> bool {
         out.fragment
-            .is_none_or(|(frame, _)| self.unacked.iter().any(|(id, _, _)| *id == frame))
+            .is_none_or(|(frame, _)| self.flight.contains(frame))
     }
 
     /// 诊断用：最早尚未结算的帧。实际判丢仍由发送端处理。
     #[must_use]
     pub fn oldest_unacked(&self) -> Option<u32> {
-        self.unacked.front().map(|(id, _, _)| *id)
+        self.flight.frames().next().map(|frame| frame.id)
+    }
+
+    /// 未结算帧的发送端时钟。供逐帧跟踪读取，不能由接收端仿真反写。
+    pub fn pending_frames(&self) -> impl Iterator<Item = &Pending> {
+        self.flight.frames()
     }
 
     /// 最近的关键帧还没确认（之后的帧都依赖它）。
     #[must_use]
     pub fn key_pending(&self) -> bool {
-        self.unacked.iter().any(|(id, _, _)| *id == self.last_key)
+        self.flight.contains(self.last_key)
     }
 
     /// 画面没变时还要不要按时交来（编码器在补清晰或要恢复）。
@@ -1530,24 +1526,13 @@ impl MediaSender {
     /// 窄带宽上一个大关键帧要传一两秒，按固定时限判丢会重发新的关键帧，越堵越多，画面始终出不来。
     pub fn expire_unacked(&mut self, now: Time) {
         self.touch(now);
-        let rtt_us = self.rtt_us;
-        let ack_timeout = self
-            .cfg
-            .deadline_us
-            .saturating_add(rtt_us.saturating_mul(2))
-            .saturating_add(60_000);
         let drain_bps = self
             .last_obs
             .map(|o| u64::from(o.feedback.recv_bytes_per_s).saturating_mul(8))
             .filter(|bps| *bps > 0)
-            .unwrap_or_else(|| self.rate.rate_bps())
-            .max(MIN_DRAIN_BPS);
-        while let Some((id, at, bytes)) = self.unacked.front().copied() {
-            let transfer_us = bytes.saturating_mul(8_000_000) / drain_bps;
-            if now.since(at) < ack_timeout.saturating_add(transfer_us) {
-                break;
-            }
-            self.unacked.pop_front();
+            .unwrap_or_else(|| self.rate.rate_bps());
+        let wait = flight::Wait::new(self.cfg.deadline_us, self.rtt_us, drain_bps);
+        while let Some(id) = self.flight.expire_first(now, wait) {
             self.lost(id);
         }
     }
@@ -1693,8 +1678,8 @@ impl MediaSender {
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
         let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
-        self.unacked
-            .push_back((frame_id, now, u64::try_from(wire_total).unwrap_or(u64::MAX)));
+        self.flight
+            .publish(frame_id, now, u64::try_from(wire_total).unwrap_or(u64::MAX));
         self.stats.frames = self.stats.frames.saturating_add(1);
         self.stats.video_bytes = self
             .stats
@@ -1792,25 +1777,13 @@ impl MediaSender {
             .collect();
         // 新反馈格式里的进度标记（不是重传请求）：这一帧到的分片比上次多了，说明它还在路上、在进展
         type Marks = Vec<(u32, u16)>;
-        let (marks, nacks): (Marks, Marks) = nacks
+        let (mut marks, nacks): (Marks, Marks) = nacks
             .into_iter()
             .partition(|(_, frag)| self.probe_ids && *frag != WHOLE_FRAME && frag & PROGRESS != 0);
-        let mut alive: Vec<u32> = Vec::new();
-        for (frame, mark) in marks {
-            let arrived = mark & (PROGRESS - 1);
-            if self.progress.get(&frame).is_none_or(|seen| arrived > *seen) {
-                self.progress.insert(frame, arrived);
-                alive.push(frame);
-            }
+        for (_, mark) in &mut marks {
+            *mark &= PROGRESS - 1;
         }
-        self.progress
-            .retain(|frame, _| self.unacked.iter().any(|(id, _, _)| id == frame));
-        // 在进展的帧，和接收端还在要重传的帧：不能按超时判丢（判丢就要重发关键帧），也继续算在途（拦着新帧）。
-        for (id, at, _) in &mut self.unacked {
-            if alive.contains(id) || nacks.iter().any(|(frame, _)| frame == id) {
-                *at = now;
-            }
-        }
+        self.flight.report(now, &marks, &nacks);
         let mut out = Vec::new();
         // 一轮重传不超过约两个反馈间隔能送完的量：一次全部补发会再次挤爆瓶颈的缓冲区，
         // 又丢一大半（窄带宽上大关键帧就是这样反复丢、半天收不齐）。没补到的下一轮还会再要。
@@ -1905,7 +1878,7 @@ impl MediaSender {
     /// 还没确认的字节数。
     #[must_use]
     pub fn in_flight(&self) -> u64 {
-        self.unacked.iter().map(|(_, _, bytes)| *bytes).sum()
+        self.flight.frames().map(|f| f.body_bytes).sum()
     }
 
     /// 取走这段时间里各个模块的决定和原因（码率、帧率、编码分辨率、网络画像），诊断日志用。
@@ -2068,7 +2041,7 @@ impl MediaSender {
         {
             return None;
         }
-        let &(id, _, _) = self.unacked.back()?;
+        let id = self.flight.frames().next_back()?.id;
         let kept = self.recent.back()?;
         if id != feedback.floor
             || id == self.last_key
@@ -2085,11 +2058,7 @@ impl MediaSender {
             Some(encoder) => encoder.on_feedback(feedback.floor, feedback.delivered),
             None => self.notes.1 = Some((feedback.floor, feedback.delivered)),
         }
-        while let Some((id, _, _)) = self.unacked.front().copied() {
-            if id > feedback.floor {
-                break;
-            }
-            self.unacked.pop_front();
+        while let Some(id) = self.flight.take_through(feedback.floor) {
             let delivered = feedback.confirms(id);
             if !delivered {
                 self.lost(id);
@@ -5455,13 +5424,13 @@ mod tests {
         assert!(again.is_empty());
         assert_eq!(tx.stats().nack_requests, 0);
         assert_eq!(
-            tx.unacked.front().map(|(id, at, _)| (*id, *at)),
+            tx.pending_frames().next().map(|f| (f.id, f.active_at())),
             Some((1, Time(300_000)))
         );
         // 同样的进度再报一次（没有新分片到）：不算进展，不刷新
         tx.on_feedback_datagram(Time(400_000), &fb).unwrap();
         assert_eq!(
-            tx.unacked.front().map(|(_, at, _)| *at),
+            tx.pending_frames().next().map(Pending::active_at),
             Some(Time(300_000))
         );
         // 过了 10 ms：进度排在前面，后面是缺的分片（照旧全要）
