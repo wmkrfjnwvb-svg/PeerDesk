@@ -256,3 +256,124 @@ fn unwrapped_control_is_exactly_the_original_legacy_and_report_parser() {
         );
     }
 }
+
+#[test]
+fn last_decode_never_projects_an_ack_or_an_old_session_onto_a_new_frame() -> Result<(), Error> {
+    use stage::receipt::{Age, LastDecode};
+    let mut fresh = MediaSender::new(cfg(), Box::new(TileEncoder::new()));
+    assert_eq!(fresh.last_decode(Time::ZERO), LastDecode::NotNegotiated);
+    fresh.enable_stage_timing();
+    assert_eq!(fresh.last_decode(Time::ZERO), LastDecode::NoFrame);
+
+    let (mut tx, mut rx, _, id) = endpoints();
+    let mut latest = Latest::default();
+    let ack = rx.feedback_datagram(Time(30_000));
+    tx.on_control_feedback(Time(40_000), 0, &ack, &mut latest)?;
+    assert!(!tx.key_pending());
+    assert_eq!(
+        tx.last_decode(Time(40_000)),
+        LastDecode::NoReport {
+            identity: id,
+            other: None
+        }
+    );
+
+    let body = envelope(None, done(id));
+    tx.on_control_feedback(Time(60_000), stage::CONTROL_FLAG, &body, &mut latest)?;
+    let before = (tx.stats(), tx.rate_bps(), tx.in_flight(), latest.get());
+    let age = Age {
+        since_received_us: 40_000,
+        since_publish_us: Some(100_000),
+    };
+    assert_eq!(age.within(39_999), Some(false));
+    assert_eq!(age.within(40_000), None);
+    assert_eq!(age.within(100_000), Some(true));
+    let expected = LastDecode::Reported {
+        identity: id,
+        result: DecodeResult::Picture,
+        age: Some(age),
+    };
+    assert_eq!(tx.last_decode(Time(100_000)), expected);
+    assert_eq!(
+        before,
+        (tx.stats(), tx.rate_bps(), tx.in_flight(), latest.get())
+    );
+    tx.on_control_feedback(Time(90_000), stage::CONTROL_FLAG, &body, &mut latest)?;
+    assert_eq!(
+        tx.last_decode(Time(100_000)),
+        expected,
+        "重复报告不得让结果变新"
+    );
+
+    let (other, _, _, same_id) = endpoints();
+    assert_eq!(same_id, id, "重连时可能重用帧号、尺寸和参考身份");
+    assert_eq!(
+        other.last_decode(Time(100_000)),
+        LastDecode::NoReport {
+            identity: id,
+            other: None
+        }
+    );
+
+    let packets = tx.on_frame(Time(110_000), &Screen::new(64, 64, 9), true, 50_000)?;
+    let LastDecode::NotSubmitted(next) = tx.last_decode(Time(111_000)) else {
+        return Err(Error::Inconsistent("发布到队列不等于已交网"));
+    };
+    let first = packets.first().ok_or(Error::Inconsistent("需要真实分片"))?;
+    tx.on_packet_sent(Time(120_000), 2000, first);
+    assert_eq!(
+        tx.last_decode(Time(130_000)),
+        LastDecode::NoReport {
+            identity: next,
+            other: Some(id)
+        }
+    );
+    tx.lost(next.frame);
+    assert_eq!(
+        tx.last_decode(Time(140_000)),
+        LastDecode::UnknownIdentity(next.frame)
+    );
+    Ok(())
+}
+
+#[test]
+fn last_decode_reports_only_explicit_outcomes_and_keeps_missing_time_unknown() -> Result<(), Error>
+{
+    use stage::receipt::{Age, LastDecode};
+    for outcome in [DecodeResult::Failed, DecodeResult::NoPicture] {
+        let (mut tx, mut rx, _, id) = endpoints();
+        let mut latest = Latest::default();
+        let body = envelope(
+            Some(rx.feedback_datagram(Time(30_000))),
+            Record::receive_done(id, outcome, None, None, None),
+        );
+        tx.on_control_feedback(Time(60_000), stage::CONTROL_FLAG, &body, &mut latest)?;
+        assert_eq!(
+            tx.last_decode(Time(59_999)),
+            LastDecode::Reported {
+                identity: id,
+                result: outcome,
+                age: None,
+            }
+        );
+        // 原媒体包可在确认后释放。不能据此补造发布时间。
+        let job = tx.start_frame(Time(70_000), 50_000);
+        tx.finish_frame(Time(71_000), &job, None, false)?;
+        assert!(tx.recent.is_empty());
+        let age = Age {
+            since_received_us: 20_000,
+            since_publish_us: None,
+        };
+        assert_eq!(
+            tx.last_decode(Time(80_000)),
+            LastDecode::Reported {
+                identity: id,
+                result: outcome,
+                age: Some(age),
+            }
+        );
+        assert_eq!(age.within(20_000), None);
+        assert_eq!(age.within(19_999), Some(false));
+    }
+    Ok(())
+}

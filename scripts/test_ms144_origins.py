@@ -71,11 +71,58 @@ class Boundaries(unittest.TestCase):
         times = self.module["first_effects"](old, now)
         self.assertEqual(times, {"task_us": 60, "output_us": None, "send_us": 70})
 
+    def test_later_probe_divergence_survives_both_factor_reversals(self):
+        shared = "G,0,1,2,3,true,false,true,false\n"
+        early = "R,1,1,10,0,5\n"
+        changed = "R,0,1,10,0,6\n"
+        packet = "S,9,0,20,1200,Probe(1)"
+        late = "G,25,1,2,3,true,false,true,false"
+        rows = {"old": early + packet, "v1": changed + late, "both": early + late,
+                "arrival": early + late, "count": changed + late}
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for arm, body in rows.items():
+                (root / arm).mkdir()
+                (root / arm / "x.log").write_text(shared + body + "\nT,30\n", encoding="utf-8")
+            result = self.module["origin"](root, "x")
+            self.assertEqual(result["first_us"], 10)
+            self.assertEqual(result["both_first_us"], 20)
+            self.assertEqual(result["both_old_event"], packet)
+            self.assertEqual(result["both_event"], late)
+
     def test_an_empty_encode_is_not_a_published_frame(self):
         empty = (10, "E", "E,1,10,10,33333,1000,800,3,500,false,0,0,false")
         key = (20, "E", "E,1,20,20,33333,1000,800,3,500,false,43,300,true")
         times = self.module["first_effects"]([empty, key], [key])
         self.assertEqual(times, {"task_us": 10, "output_us": None, "send_us": None})
+
+    def test_key_split_needs_original_fragments_of_the_same_key_on_both_sides(self):
+        key = (60, "E", "E,2,60,60,33333,1000,800,3,500,false,43,300,true")
+        left = (70, "S", "S,1,2,70,332,Media")
+        probe = (75, "S", "S,2,0,75,1200,Probe(1)")
+        right = (90, "S", "S,3,2,90,332,Media")
+        split = self.module["first_probe_in_key"]
+        self.assertEqual(split([key, left, probe, right]), (75, 20))
+        for tail in ("S,3,3,90,332,Media", "S,3,0,90,332,Media", "S,3,2,90,332,Retransmit"):
+            self.assertEqual(split([key, left, probe, (90, "S", tail)]), (75, None))
+        self.assertEqual(split([left, probe, right]), (75, None))
+        self.assertEqual(split([key, left, right]), (None, None))
+
+    def test_handoff_tracks_the_actual_split_key_not_a_fixed_frame_number(self):
+        earlier = (10, "E", "E,2,10,10,33333,1000,800,3,500,false,43,300,true")
+        key = (60, "E", "E,3,60,60,33333,1000,800,3,1000,false,43,300,true")
+        left = (70, "S", "S,1,3,70,332,Media")
+        probe = (75, "S", "S,2,0,75,1200,Probe(1)")
+        right = (90, "S", "S,3,3,90,332,Media")
+        common = [earlier, key, left]
+        handoff = self.module["handoff"]
+        result = handoff(common + [probe, right], common + [(80, "S", "S,2,3,80,332,Media")])
+        self.assertEqual(result["frame"], "3")
+        self.assertEqual(result["first_us"], 75)
+        self.assertEqual((result["lab_last"], result["trial_last"]), (90, 80))
+        self.assertIsNone(result["trial_split_us"])
+        self.assertIsNone(handoff(common, common)["frame"])
+        self.assertIsNone(handoff(common, common)["first_us"])
 
     def test_archived_misses_and_new_misses_are_not_offset_by_recoveries(self):
         before = {"sharp_ms": "0;490;499;0;-;" + ";".join(["-"] * 7)}

@@ -28,6 +28,13 @@ const OVER_BUDGET_TIMES: usize = 2;
 /// M3（清晰度底线 QP_text）量出我们自己的数以后换掉。
 pub const QP_QUALITY_SPENT: u8 = 37;
 
+/// 当前两路帧率上限。即使有效帧率没有变化，两项也可能各自换档。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FpsLimits {
+    pub cpu_fps: u32,
+    pub fit_fps: u32,
+}
+
 /// 帧率调节器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FpsGovernor {
@@ -81,6 +88,15 @@ impl FpsGovernor {
     #[must_use]
     pub fn fps(&self) -> u32 {
         self.fit_fps.min(self.cpu_fps)
+    }
+
+    /// 只读诊断，不触发占用检查，也不取走换档事件。
+    #[must_use]
+    pub const fn limits(&self) -> FpsLimits {
+        FpsLimits {
+            cpu_fps: self.cpu_fps,
+            fit_fps: self.fit_fps,
+        }
     }
 
     /// 到时间编下一帧了吗（离上一帧至少一个帧间隔；留 10% 余量，免得定时器稍早几毫秒就错过一拍）。
@@ -244,6 +260,35 @@ impl FpsGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supply_snapshot_keeps_both_limits_and_does_not_consume_events() {
+        let mut g = FpsGovernor::new(360);
+        // 两次过载后 CPU 在 60 档；之后的预算降档以当时有效值为起点。
+        for i in 0..=510 {
+            g.on_frame(Time(i * 10_000), 9_000, false, 100, 100, Some(30));
+        }
+        assert_eq!(
+            g.limits(),
+            FpsLimits {
+                cpu_fps: 60,
+                fit_fps: 360
+            }
+        );
+        for i in 511..=513 {
+            g.on_frame(Time(i * 10_000), 9_000, false, 201, 100, Some(37));
+        }
+        let before = g.clone();
+        assert_eq!(
+            g.limits(),
+            FpsLimits {
+                cpu_fps: 60,
+                fit_fps: 30
+            }
+        );
+        assert_eq!(g, before);
+        assert!(g.take_change().is_some());
+    }
 
     /// 画质 → 帧率（#71 第 2 步，`P-fps-bitrate.md` 第 10 节）：帧超过预算 2 倍，但 QP 还没到头，先让画质，
     /// 帧率不降、也不算进降分辨率的计时；QP 到了头还装不进，才降帧率。不知道 QP（硬件编码器）照旧按大小判断。

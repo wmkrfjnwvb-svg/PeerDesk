@@ -678,6 +678,10 @@ async fn the_host_reports_what_the_peer_asked_for() {
         let (ctrl, host) = q.finish().await;
         assert!(ctrl.honored, "{purpose:?}");
         assert_eq!(host.frames_sent, 0);
+        assert_eq!(
+            host.last_decode,
+            peerdesk_core::stage_feedback::receipt::LastDecode::NoFrame
+        );
     }
 }
 

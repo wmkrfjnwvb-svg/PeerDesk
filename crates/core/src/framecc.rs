@@ -671,64 +671,10 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_report(&mut self, now: Time, packets: &[PacketResult], _rtt_us: u64) {
-        for p in packets {
-            let source_span = match (p.sent.kind, p.sent.frame) {
-                (PacketKind::Probe(id), _) => self
-                    .probes
-                    .get_mut(&id)
-                    .map(|s| (ServiceSource::Probe(id), s)),
-                (PacketKind::Media, Some(frame)) => self
-                    .frames
-                    .get_mut(&frame)
-                    .map(|s| (ServiceSource::Frame(frame), s)),
-                (PacketKind::Media | PacketKind::Retransmit, _) => None,
-            };
-            let Some((source, span)) = source_span else {
-                continue;
-            };
-            // packets已经由SentHistory.resolve去重；未报告的新发送、空报告、loss均不新增服务。
-            span.record(p.sent.send_time, p.recv_time, u64::from(p.sent.size));
-            let service = p.recv_time.and_then(|_| span.closed_service(source, now));
-            if let Some(service) = service {
-                self.remember_service(service);
-            }
-        }
-        // 已知原始分片总数时，必须全部实际发出且逐包有了结论，才结束这一帧。
-        // 没有总数的旧调用仍等之后的帧开始发，不能把已发前缀当成完整一帧。
-        // 要扫全部在记的帧，不能只看这份报告里出现的帧：局域网上一帧的报告在下一帧发出之前就到了
-        // （这时“之后的帧已经开始发”还不成立），这一帧之后再没有包被报告，只按报告里的帧找就永远测不到它——
-        // 局域网上容量一直停在起步值（办公场景 tile 编码 5/5 次停下后不到 0.5 秒清晰失败）。
-        let newest = self.newest_frame;
-        let done: Vec<u32> = self
-            .frames
-            .iter()
-            .filter(|(&frame, s)| {
-                s.resolved >= s.sent
-                    && match s.known_total {
-                        Some(total) => s.sent == total.get(),
-                        None => newest.is_some_and(|n| n > frame),
-                    }
-            })
-            .map(|(&frame, _)| frame)
-            .collect();
-        let spans: Vec<(u32, Span)> = done
-            .into_iter()
-            .filter_map(|frame| self.frames.remove(&frame).map(|span| (frame, span)))
-            .collect();
+        let closed = self.collect_report(now, packets);
+        // 同一报告内仍先采用已经稳定的探测，再依帧号采用刚测完的帧。
         self.finish_probes(now);
-        for (frame, span) in spans {
-            if let Some(bound) = Self::bound(&span) {
-                self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
-            }
-            let before = (self.capacity_bps, self.jitter_us);
-            let result = self.classify(&span);
-            if let Ok(sample) = result {
-                self.on_sample(sample);
-            }
-            let outcome = Self::outcome_of(result, &span, false);
-            self.note_measure(now, false, frame, &span, outcome, before);
-            self.track_jitter(&span);
-        }
+        self.apply_frames(closed);
     }
 
     fn take_probe_result(&mut self) -> Option<(u32, u64)> {
@@ -777,6 +723,81 @@ impl RateEstimator for FrameCc {
     }
 }
 
+/// 同一份报告处理完后可以结算的原帧。保留结算时刻和帧序，交给控制器一次。
+#[must_use]
+struct ClosedFrames {
+    at: Time,
+    spans: Vec<(u32, Span)>,
+}
+
+impl FrameCc {
+    /// 只归集逐包结论、历史服务和已测完的帧。尚未用样本更新控制状态。
+    fn collect_report(&mut self, now: Time, packets: &[PacketResult]) -> ClosedFrames {
+        for p in packets {
+            let source_span = match (p.sent.kind, p.sent.frame) {
+                (PacketKind::Probe(id), _) => self
+                    .probes
+                    .get_mut(&id)
+                    .map(|s| (ServiceSource::Probe(id), s)),
+                (PacketKind::Media, Some(frame)) => self
+                    .frames
+                    .get_mut(&frame)
+                    .map(|s| (ServiceSource::Frame(frame), s)),
+                (PacketKind::Media | PacketKind::Retransmit, _) => None,
+            };
+            let Some((source, span)) = source_span else {
+                continue;
+            };
+            // packets已经由SentHistory.resolve去重；未报告的新发送、空报告、loss均不新增服务。
+            span.record(p.sent.send_time, p.recv_time, u64::from(p.sent.size));
+            let service = p.recv_time.and_then(|_| span.closed_service(source, now));
+            if let Some(service) = service {
+                self.remember_service(service);
+            }
+        }
+        // 已知原始分片总数时，必须全部实际发出且逐包有了结论，才结束这一帧。
+        // 没有总数的旧调用仍等之后的帧开始发，不能把已发前缀当成完整一帧。
+        // 要扫全部在记的帧，不能只看这份报告里出现的帧：局域网上一帧的报告在下一帧发出之前就到了
+        // （这时“之后的帧已经开始发”还不成立），这一帧之后再没有包被报告，只按报告里的帧找就永远测不到它——
+        // 局域网上容量一直停在起步值（办公场景 tile 编码 5/5 次停下后不到 0.5 秒清晰失败）。
+        let newest = self.newest_frame;
+        let done: Vec<u32> = self
+            .frames
+            .iter()
+            .filter(|(&frame, s)| {
+                s.resolved >= s.sent
+                    && match s.known_total {
+                        Some(total) => s.sent == total.get(),
+                        None => newest.is_some_and(|n| n > frame),
+                    }
+            })
+            .map(|(&frame, _)| frame)
+            .collect();
+        let spans: Vec<(u32, Span)> = done
+            .into_iter()
+            .filter_map(|frame| self.frames.remove(&frame).map(|span| (frame, span)))
+            .collect();
+        ClosedFrames { at: now, spans }
+    }
+
+    /// 分类依赖当前容量与抖动，必须在采用样本时依次做。
+    fn apply_frames(&mut self, closed: ClosedFrames) {
+        for (frame, span) in closed.spans {
+            if let Some(bound) = Self::bound(&span) {
+                self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
+            }
+            let before = (self.capacity_bps, self.jitter_us);
+            let result = self.classify(&span);
+            if let Ok(sample) = result {
+                self.on_sample(sample);
+            }
+            let outcome = Self::outcome_of(result, &span, false);
+            self.note_measure(closed.at, false, frame, &span, outcome, before);
+            self.track_jitter(&span);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,6 +809,44 @@ mod tests {
         c.on_frame_packet_count(7, total);
         assert!(!c.frames.contains_key(&7), "声明总数不是实际发包");
         assert!(c.take_measures().is_empty());
+    }
+
+    #[test]
+    fn a_closed_frame_is_evidence_before_it_changes_control() {
+        let mut c = cc();
+        let mut report = Vec::new();
+        for seq in 0..3 {
+            let sent = SentPacket {
+                seq,
+                send_time: Time(u64::from(seq) * 480),
+                size: 1200,
+                kind: PacketKind::Media,
+                frame: Some(7),
+            };
+            c.on_sent(sent.send_time, &sent);
+            report.push(PacketResult {
+                sent,
+                recv_time: Some(Time(5_000 + u64::from(seq) * 480)),
+            });
+        }
+        c.on_frame_packet_count(7, std::num::NonZeroU32::new(3).unwrap());
+        c.on_report(Time(9_000), &report[..2], 1_000);
+        assert!(c.frames.contains_key(&7));
+
+        let now = Time(10_000);
+        let closed = c.collect_report(now, &report[2..]);
+        assert!(!c.frames.contains_key(&7));
+        assert_eq!(c.closed_service(now, 20_000).unwrap().available_at, now);
+        assert_eq!(c.capacity_bps(), 2_000_000);
+        assert_eq!(c.take_frame_bound(), None);
+        assert_eq!(c.samples, 0);
+
+        c.apply_frames(closed);
+        assert_eq!(c.capacity_bps(), 3_000_000);
+        // 960 µs 内发完，发送速率下界受起步计划节奏 1750‰ 限制。
+        assert_eq!(c.take_frame_bound(), Some(3_500_000));
+        c.on_report(Time(11_000), &[], 1_000);
+        assert_eq!(c.samples, 1);
     }
 
     fn cc() -> FrameCc {
