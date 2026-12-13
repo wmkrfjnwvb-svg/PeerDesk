@@ -1,0 +1,21 @@
+ms-09235 seed=12 recoveries 0 → 2
+ms-09235 seed=12 keyframes 2 → 3
+ms-09235 seed=12 sent_bytes 6544229 → 6982041
+ms-09235 seed=12 net_lost 798 → 821
+ms-09235 seed=12 picture_latency_p50_ms 29.5 → 29.9
+ms-09235 seed=12 picture_latency_p95_ms 109.2 → 109.5
+ms-09235 seed=12 frames 530 → 524
+ms-09235 seed=12 sharp_ms[5] 13 → 14
+ms-09235 seed=12 sharp_ms[11] 12 → 13
+ms-09235 seed=4 max_wait_ms 151.4 → 186.6
+ms-09235 seed=4 picture_latency_p50_ms 29.6 → 29.9
+ms-09235 seed=4 picture_latency_p95_ms 100.5 → 109.6
+ms-09235 seed=4 rate_p50_kbps 6443 → 6316
+ms-09235 seed=4 rate_p5_kbps 4710 → 4466
+ms-09235 seed=4 rate_time_p50_kbps 6455 → 6147
+ms-09235 seed=4 rate_time_p5_kbps 5096 → 4341
+ms-09235 seed=4 frames 530 → 517
+ms-09235 seed=4 sharp_ms[5] 11 → 12
+ms-09235 seed=4 sharp_ms[8] 0 → 34
+ms-09235 seed=4 sharp_ms[11] 4 → 96
+20 项退化，拒绝通过

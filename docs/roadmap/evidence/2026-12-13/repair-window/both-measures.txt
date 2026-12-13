@@ -1,0 +1,15 @@
+Hash 19fa2697cafe2c4f
+807671 Measure 14 Unused(Band) 6/6 0 6750 7009184 7001687 Some(733326) false
+846898 Measure 15 Unused(Band) 10/10 0 9250 9248864 7001687 Some(766659) false
+865634 Measure 16 Capacity 7/7 0 8000 6187000 6200450 Some(799992) false
+1125278 Measure 18 Unused(TooSmall) 1/1 0 0 0 6200450 Some(1066656) false
+7465727 Measure 122 Unused(TooSmall) 2/2 0 0 0 13260800 Some(7399926) false
+7507937 Measure 123 Unused(TooSmall) 2/3 0 1750 0 13260800 Some(7433259) false
+7565357 Measure 125 Unused(ShortSpan) 3/4 0 2750 6106176 13260800 Some(7499925) false
+26766641 Measure 442 Unused(TooSmall) 2/3 0 1500 0 4957988 Some(26699733) false
+28766930 Measure 2147483649 Unused(Band) 6/8 3388 8500 5647056 4957988 Some(28700000) true
+28999710 Measure 382 Unused(Expired) 0/2 0 0 0 4957988 Some(24499755) false
+28999710 Measure 400 Unused(Expired) 0/2 0 0 0 4957988 Some(25099749) false
+28999710 Measure 410 Unused(Expired) 2/3 0 1250 0 4957988 Some(25433079) false
+28999710 Measure 415 Unused(Expired) 0/2 0 0 0 4957988 Some(25599744) false
+28999710 Measure 423 Unused(Expired) 0/2 0 0 0 4957988 Some(25866408) false

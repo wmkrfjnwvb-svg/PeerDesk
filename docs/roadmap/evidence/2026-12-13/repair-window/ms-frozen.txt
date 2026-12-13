@@ -1,0 +1,17 @@
+ms-09235 seed=4 max_wait_ms 131.2 → 186.6
+ms-09235 seed=4 probe_bytes 0 → 9600
+ms-09235 seed=4 rate_cuts 22 → 23
+ms-09235 seed=4 picture_latency_p50_ms 29.7 → 29.9
+ms-09235 seed=4 picture_latency_p95_ms 77.5 → 109.6
+ms-09235 seed=4 rate_p5_kbps 5132 → 4466
+ms-09235 seed=4 rate_time_p5_kbps 5096 → 4341
+ms-09235 seed=4 frames 548 → 517
+ms-09235 seed=4 sharp_ms[8] 0 → 34
+ms-09235 seed=4 sharp_ms[11] 34 → 96
+ms-09235 seed=12 probe_bytes 0 → 9600
+ms-09235 seed=12 rate_cuts 25 → 27
+ms-09235 seed=12 picture_latency_p50_ms 29.3 → 29.9
+ms-09235 seed=12 picture_latency_p95_ms 102.4 → 109.5
+ms-09235 seed=12 rate_time_p5_kbps 5626 → 4957
+ms-09235 seed=12 frames 557 → 524
+16 项退化，拒绝通过
