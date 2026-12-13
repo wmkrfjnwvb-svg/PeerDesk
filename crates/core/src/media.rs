@@ -4622,6 +4622,12 @@ mod tests {
         };
         let silence = report(0, 0);
         let sample = report(116_700, 60);
+        tx.screen_changed(Time(1));
+        tx.on_feedback(Time(2), &sample);
+        tx.on_feedback(Time(3), &silence);
+        assert_eq!(tx.fec_permille(), 0, "首图发布前没有待保护的交互");
+        tx.last_frame = 1;
+        tx.screen_changed(Time(10_000));
         tx.on_feedback(Time(10_000), &sample);
         assert_eq!(tx.fec_permille(), 180);
         tx.on_feedback(Time(50_000), &silence);
@@ -4635,6 +4641,10 @@ mod tests {
         assert_eq!(tx.fec_permille(), 180);
         tx.on_feedback(Time(190_001), &silence);
         assert_eq!(tx.fec_permille(), 0, "后续沉默不续期");
+        tx.on_feedback(Time(195_000), &sample);
+        tx.on_feedback(Time(196_000), &silence);
+        assert_eq!(tx.fec_permille(), 0, "反馈不能延长交互");
+        tx.screen_changed(Time(200_000));
         tx.on_feedback(Time(200_000), &sample);
         tx.on_feedback(Time(201_000), &report(1_000, 0));
         assert_eq!(tx.fec_permille(), 0, "真实无损样本撤销旧值");
