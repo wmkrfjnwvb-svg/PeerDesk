@@ -217,6 +217,8 @@ pub struct QpControl {
     map: QpMap,
     /// 画面停下了（见 [`Self::on_still`]），之后还没编过帧。
     stopped: bool,
+    /// 提前输入的额度也限制大帧。
+    pub(crate) bounded_input: bool,
     /// 补清晰一帧最多补多少字节（见 [`Self::set_refine_step`]）。
     refine_step: Option<u64>,
 }
@@ -273,6 +275,7 @@ impl QpControl {
             cap: None,
             map: QpMap::default(),
             stopped: false,
+            bounded_input: false,
             refine_step: None,
         }
     }
@@ -590,6 +593,44 @@ mod tests {
             QpControl::new(40).next(Kind::Key, 1, 1, P720, None, None),
             40
         );
+    }
+
+    #[test]
+    fn bounded_input_prices_motion_and_still_detail_in_one_budget() {
+        let mut c = QpControl::default();
+        let pixels = 1440 * 900;
+        let moved = [true, false];
+        let detail = [1, 2];
+        c.on_frame(Kind::Key, 59_092, 44, pixels, Coded::Whole(&detail));
+        c.on_frame(
+            Kind::Change,
+            2_489,
+            42,
+            pixels,
+            Coded::Changed(&moved, &detail),
+        );
+        let choose = |c: &QpControl, budget| {
+            c.next(
+                Kind::Change,
+                budget,
+                budget,
+                pixels,
+                Some(333),
+                Some(&moved),
+            )
+        };
+        // 05604 前一帧变化很小，不能把整个预算同时许给运动和未动的文字。
+        let cost =
+            |q| rescale(2_489, 42, q) + (c.key_bytes(pixels, q) - c.key_bytes(pixels, 42)) * 2 / 3;
+        let available = cost(39);
+        let richer = cost(38);
+        assert_eq!(choose(&c, available), 40, "普通连续变化保留平滑");
+        c.bounded_input = true;
+        assert_eq!(choose(&c, available - 1), 40);
+        assert_eq!(choose(&c, available), 39, "两项合计正好装得下");
+        assert_eq!(choose(&c, richer), 38);
+        c.bounded_input = false;
+        assert_eq!(choose(&c, available), 40);
     }
 
     #[test]
