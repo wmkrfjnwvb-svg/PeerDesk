@@ -116,7 +116,7 @@ final class Session: ObservableObject {
                 }
                 metrics = ""
                 notice = ""
-            case .peer(let name, let os):
+            case .peer(let name, let os, _):
                 authenticated(name: name, os: os)
             case .quality(let rtt, let fps):
                 if connected { metrics = "\(route)  ·  \(rtt) ms  ·  \(fps) fps" }
@@ -127,7 +127,8 @@ final class Session: ObservableObject {
             case .ended(let ok, let text):
                 stop(ok ? "" : text ?? String(localized: "Session ended"))
                 return
-            case .display, .viewOnly, .monitors, .unknown: break
+            case .display: restoreDisplay()
+            case .viewOnly, .monitors, .unknown: break
             }
         }
     }
@@ -141,10 +142,21 @@ final class Session: ObservableObject {
 
     func activateFrame(_ generation: Int64) {
         controls.activateFrame(generation)
+        restoreDisplay()
+    }
+
+    func restoreDisplay(retry: Bool = false) {
+        guard connected, let handle else { return }
+        controls.restoreDisplay(retry: retry) { pd_display(handle, $0, $1) }
+    }
+
+    func resetDisplay() -> Bool {
+        guard connected, let handle else { return false }
+        return controls.resetDisplay { pd_display(handle, $0, $1) }
     }
 
     func changeDisplay(_ change: DisplayChange) -> Bool {
-        guard let handle else { return false }
+        guard connected, let handle else { return false }
         return controls.change(change) { pd_display(handle, $0, $1) }
     }
 
