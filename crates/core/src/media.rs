@@ -2720,6 +2720,74 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "h264-burst-window")]
+    mod burst_window {
+        use super::*;
+
+        fn publish(tx: &mut MediaSender, at: u64, bps: u64, bytes: usize) {
+            let mut job = tx.start_frame(Time(at), 50_000);
+            job.link_bps = bps;
+            job.interval_us = 33_333;
+            let frame = (bytes > 0).then(|| EncodedFrame {
+                payload: FrameHeader {
+                    codec: Codec::H264,
+                    key: false,
+                    width: 640,
+                    height: 360,
+                }
+                .frame(&vec![0; bytes]),
+                key: false,
+                qp: None,
+            });
+            tx.finish_frame(Time(at), &job, frame, false).unwrap();
+        }
+
+        #[test]
+        fn one_burst_cannot_spend_the_raise_again_before_settlement() {
+            let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+            let target = tx.rate_bps();
+            publish(&mut tx, 0, 300_000, 400);
+            tx.acknowledge(
+                Time(10_000),
+                &Feedback {
+                    floor: 1,
+                    delivered: 1,
+                    ..Feedback::default()
+                },
+            );
+            publish(&mut tx, 33_333, target, 0);
+            publish(&mut tx, 66_666, target, 6_600);
+            let before = tx.admission(Time(99_999));
+            assert!(before.recent_bytes <= before.rate_window_bytes);
+            assert!(before.recent_bytes > before.frame_floor_bytes.max(3750));
+            assert!(before.over_window());
+            assert_eq!(tx.rate_bps(), target);
+            // 原有活跃窗边界与正常确认都能结束等待，反复查询不推进状态。
+            assert!(!tx.in_flight_full(Time(216_666)));
+            assert_eq!(tx.admission(Time(99_999)), before);
+            tx.acknowledge(
+                Time(100_000),
+                &Feedback {
+                    floor: 2,
+                    delivered: 1,
+                    ..Feedback::default()
+                },
+            );
+            assert!(!tx.in_flight_full(Time(100_000)));
+        }
+
+        #[test]
+        fn the_pipeline_can_use_the_new_window_when_each_frame_fits() {
+            let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+            publish(&mut tx, 0, 300_000, 3_300);
+            let target = tx.rate_bps();
+            publish(&mut tx, 33_333, target, 3_300);
+            let admission = tx.admission(Time(66_666));
+            assert!(admission.recent_bytes > admission.frame_floor_bytes.max(3750));
+            assert!(!admission.blocked());
+        }
+    }
+
     #[test]
     fn busy_encoder_reports_other_constraints_without_touching_network_accounting() {
         let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
