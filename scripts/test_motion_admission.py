@@ -49,6 +49,20 @@ class Admission(unittest.TestCase):
             API["wire"](io.StringIO(raw), 4800)
 
 
+class Audit(unittest.TestCase):
+    def test_each_tick_must_have_one_matching_opportunity_and_limits(self):
+        # 同一上限不能替代每拍是否到时、是否有传输余量的证据。
+        ticks = [({}, 25, 60, "key_pending", (60, 120, False))]
+        report = API["group_slots"]({}, ticks, [SLOT])
+        self.assertEqual(len(report), 1)
+        self.assertEqual((report[0]["ticks"], report[0]["transport"]), (1, "key+window+pacer"))
+        for missing in ([], [SLOT, SLOT]):
+            with self.assertRaises(ValueError):
+                API["group_slots"]({}, ticks, missing)
+        with self.assertRaises(ValueError):
+            API["group_slots"]({}, [({}, 25, 60, "key_pending", None)], [SLOT])
+
+
 class Refresh(unittest.TestCase):
     def test_all_offsets_match_direct_sampling_at_boundaries(self):
         # 按相位直接重放，覆盖同刻替代、跨周期、窗口末拍以及零交付。
@@ -68,9 +82,15 @@ class Refresh(unittest.TestCase):
                     pos = t * hz % 1_000_000
                     offsets.update((pos, (pos - 1) % 1_000_000))
                 counts = list(map(count, offsets))
+                ordered = sorted(offsets)
+                area = sum(count(left) * (right - left)
+                           for left, right in zip(ordered, [*ordered[1:], 1_000_000]))
                 report = API["phases"](shown, 10_000, hz)
                 self.assertEqual((report["zero"], report["minimum"], report["maximum"]),
                                  (count(0), min(counts), max(counts)))
+                self.assertEqual(count(report["min_phase_ppm"]), min(counts))
+                self.assertEqual(count(report["max_phase_ppm"]), max(counts))
+                self.assertEqual(report["mean"], f"{area / 1_000_000:.6f}")
 
     def test_same_instant_is_overwritten_even_with_ideal_phase(self):
         report = API["phases"]([0, 0, 5000, 5000], 10_000, 360)
