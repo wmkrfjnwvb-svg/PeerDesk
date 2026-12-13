@@ -7,10 +7,13 @@
 //! - 接收端：重组分片，只把解得了的帧交给解码器（缺了参考帧就等关键帧，不显示花屏），
 //!   生成反馈。
 
+pub mod budget;
+
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::adaptive::{DelayTracker, DeliveryLog, Feedback, Profile};
 use crate::cc::alr::Alr;
+use crate::cc::delivery;
 use crate::cc::probe::ProbeCluster;
 use crate::cc::report::{ArrivalRecorder, ArrivalReport, PacketKind, SendHistory, SentPacket};
 use crate::error::Error;
@@ -39,13 +42,6 @@ use crate::proto::{HEADER_LEN, VIDEO_HEADER_LEN};
 
 /// 一轮重传最多补发多长时间的量（按当前码率，微秒）。
 const RESEND_WINDOW_US: u64 = 40_000;
-
-/// 一帧从发出到送达的目标时间（微秒）：排队延迟按它扣减每帧预算。
-const QUEUE_TARGET_US: u64 = 50_000;
-/// 每帧预算最多摊这么长时间的码率（微秒，1/15 秒；见 [`MediaSender::frame_interval`]）：帧来得再稀，一帧也只拿这么多。
-/// 码率是容量的七成，这么大的帧在链路上约 47 ms 发完，和排队目标（[`QUEUE_TARGET_US`]）同一个量级；
-/// 软件编码 2240×1400 时实测每秒 14 帧（`docs/research/H-hw-encoder-quality.md` 第 10 节），按 15 帧摊基本够用。
-const BUDGET_MAX_INTERVAL_US: u64 = 66_667;
 
 /// 在途上限在往返时间之外多留的时间（微秒）。
 const IN_FLIGHT_EXTRA_US: u64 = 50_000;
@@ -452,7 +448,7 @@ pub struct FrameJob {
     pub rate_bps: u64,
     /// 链路的码率（bit/s，见 [`Pace::link_bps`]）。
     pub link_bps: u64,
-    /// 这一帧开始编的时刻，和预算按多长的帧间隔摊的码率（微秒，见 [`MediaSender::frame_interval`]）。
+    /// 这一帧开始编的时刻，和预算按多长的帧间隔摊的码率（微秒，见 [`MediaSender::frame_budget_at`]）。
     /// 这一帧真的发出去时（[`MediaSender::finish_frame`]）记下来，作为下一帧算间隔的起点。
     pub started: Time,
     /// 见 `started`。
@@ -606,14 +602,14 @@ pub struct MediaSender {
     resent: BTreeMap<(u32, u16), Option<Time>>,
     rtt_us: u64,
     last_obs: Option<Observation>,
-    /// 最近一次测量证实码率估计的时刻（见 [`Self::rate_stale`]）。
+    /// 最近一次测量证实码率估计的时刻（见 [`budget::FrameBudget::rate_stale`]）。
     rate_seen: Option<Time>,
     /// 连续有丢包的反馈次数（决定要不要换成“无线”画像）。
     lossy_feedbacks: u32,
     /// 纠错方式（握手协商）。
     fec: Fec,
     governor: FpsGovernor,
-    /// 上一个真的发出去的帧开始编的时刻，和平滑后的帧间隔（微秒）：每帧预算按它摊码率（见 [`Self::frame_interval`]）。
+    /// 上一个真的发出去的帧开始编的时刻，和平滑后的帧间隔（微秒）：每帧预算按它摊码率（见 [`Self::frame_budget_at`]）。
     sent_start: Option<Time>,
     frame_interval_us: u64,
     /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
@@ -644,6 +640,7 @@ pub struct MediaSender {
     start_probe: Option<StartProbe>,
     /// 发出的包，等到达报告对账（见 [`crate::cc::report`]）。
     history: SendHistory,
+    delivery: Option<delivery::Window>,
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
     alr: Alr,
     net_limited: Option<(Time, NetCause)>,
@@ -720,6 +717,7 @@ impl MediaSender {
             pending_probe: None,
             start_probe: None,
             history: SendHistory::new(),
+            delivery: None,
             alr: Alr::new(cfg.start_bps),
             net_limited: None,
             probe_ids: false,
@@ -1471,69 +1469,57 @@ impl MediaSender {
             ));
         }
         self.scale_up = false;
-        let interval_us = self.frame_interval(now);
+        let plan = self.frame_budget_at(now);
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
-            budget: self.budget_for(interval_us),
+            budget: plan.frame.bytes,
             lost,
             feedback,
             scale_permille,
             view: self.view,
-            rate_stale: self.rate_stale(now),
-            rate_bps: self.encoder_bps(),
-            link_bps: self.rate.rate_bps(),
+            rate_stale: plan.rate_stale(),
+            rate_bps: plan.encoder_bps,
+            link_bps: plan.inputs.link_bps,
             started: now,
-            interval_us,
+            interval_us: plan.interval_us,
         }
     }
 
-    /// 帧率上限对应的帧间隔（微秒）。
-    fn cap_interval_us(&self) -> u64 {
-        1_000_000 / u64::from(self.governor.fps().max(1))
+    /// 仅显式开启的 H.264 跟踪记录原包送达窗口。控制器仍处理原始报告。
+    pub fn observe_delivery(&mut self) {
+        if self.codec == Codec::H264 {
+            self.delivery.get_or_insert_with(delivery::Window::default);
+        }
     }
 
-    /// 在 `now` 开始编的这一帧，预算按多长的帧间隔摊码率（微秒）。
-    ///
-    /// 照 WebRTC：每帧的大小目标按实测的输入帧率算，帧率上限只在没有数据时兜底
-    /// （`VideoStreamEncoder::GetInputFramerateFps`，交给编码器 `SetRates` 的 `framerate_fps`）。
-    /// 以前按帧率上限摊：真机上采集、编码每秒只出 14–24 帧（帧率上限 60），链路的四分之三以上根本没交给编码器，
-    /// 有动静时画面一直偏糊（`docs/research/H-hw-encoder-quality.md` 10.1 节 R6）。
-    /// - 离上一个发出去的帧过了多久，限在 [帧率上限的间隔, [`BUDGET_MAX_INTERVAL_US`]] 之间；
-    /// - 每帧往实测间隔走四分之一（平滑）：采集的间隔 16、33、50 ms 来回跳时，预算不跟着一帧一跳；
-    /// - 帧按帧率上限来时就是帧率上限的间隔，和原来逐字节相同。
-    fn frame_interval(&self, now: Time) -> u64 {
-        let floor = self.cap_interval_us();
-        let cap = BUDGET_MAX_INTERVAL_US.max(floor);
-        let gap = self
-            .sent_start
-            .map_or(floor, |t| now.since(t))
-            .clamp(floor, cap);
-        // 每次走差距的四分之一，向目标取整：上升、下降都正好收敛到目标
-        let prev = self.frame_interval_us;
-        let next = if gap >= prev {
-            prev.saturating_add((gap - prev).div_ceil(4))
-        } else {
-            prev - (prev - gap).div_ceil(4)
-        };
-        next.clamp(floor, cap)
+    /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
+    pub fn delivery_path_changed(&mut self, now: Time) {
+        if let Some(window) = &mut self.delivery {
+            window.change_path(now);
+        }
     }
 
-    /// 交给编码器的码率（bit/s）：按帧率上限摊的每帧预算乘回帧率（纠错、余量、排队的折扣都在里面）。
-    /// 编码器换算码率（硬件码控、大帧时限）用它；以前编码器拿“这一帧的预算 × 帧率上限”换算，
-    /// 预算按实际帧间隔放大、或者帧率降了档以后，那样算会把码率也放大。
-    fn encoder_bps(&self) -> u64 {
-        u64::try_from(self.budget_for(self.cap_interval_us()))
-            .unwrap_or(u64::MAX)
-            .saturating_mul(8)
-            .saturating_mul(u64::from(self.governor.fps().max(1)))
+    /// 只读对照，覆盖一轮往返，或足以观察既有最小包数的帧间隔。
+    #[must_use]
+    pub fn original_delivery(&self, now: Time, interval_us: u64) -> Option<delivery::Evidence> {
+        let window = self.delivery.as_ref()?;
+        let minimum = interval_us.saturating_mul(u64::from(crate::framecc::MIN_ARRIVED_TO_RAISE));
+        Some(window.snapshot(
+            now,
+            self.rtt_us.max(minimum),
+            self.cfg.policy.rate_stale_after_us,
+        ))
     }
 
-    /// 码率估计过期了：证实过、但已经超过策略的 `rate_stale_after_us` 没再证实。证实 = 接收端测到包串速率，
-    /// 或者送达速率到了估计的一半（链路真的在承载这个速率）。会话开头还没证实过的不算（起步码率怎么定是
-    /// 启动探测的事）。
-    fn rate_stale(&self, now: Time) -> bool {
-        self.rate_seen
-            .is_some_and(|t| now.since(t) > self.cfg.policy.rate_stale_after_us)
+    /// 此刻开编这帧会用的分配。只取本机实测，既不启动任务也不推进计时。
+    #[must_use]
+    pub fn frame_budget_at(&self, now: Time) -> budget::FrameBudget {
+        self.budget_inputs().allocate(
+            self.frame_interval_us,
+            self.sent_start.map(|at| now.since(at)),
+            self.rate_seen.map(|at| now.since(at)),
+            self.cfg.policy,
+        )
     }
 
     /// 迟迟等不到反馈的帧按丢失处理。会话循环每一轮都要调用（不能只在编下一帧时检查）：
@@ -1775,6 +1761,9 @@ impl MediaSender {
         };
         if let Some(report) = report {
             let results = self.history.resolve(&report);
+            if let Some(window) = &mut self.delivery {
+                window.reported(now, &results);
+            }
             self.rate.on_report(now, &results, self.rtt_us);
             self.drain_notes(now);
             self.take_probe_results(now);
@@ -1959,10 +1948,6 @@ impl MediaSender {
         self.last_obs
     }
 
-    /// 每帧字节预算：码率摊到每帧，打一个折扣给重传和控制消息留余量。
-    ///
-    /// 排队延迟越接近目标（[`QUEUE_TARGET_US`]），预算越小：一帧要在目标时间内送到，已经排着的
-    /// 时间要扣掉。这样排队刚开始涨，下一帧就先变小，不用等码率调下来。最少保留四分之一。
     /// 纠错冗余比例（千分比）：画像给的值和按实测丢包率算的取大。
     ///
     /// 实测（2026-11-23，用户日志）：往返短时选“稳定”画像，纠错是 0，丢一个包就要等一个往返重传，
@@ -1970,41 +1955,24 @@ impl MediaSender {
     /// （丢包低于 1% 时不加，最多 33%），大部分丢包当场补回，不用等重传。
     #[must_use]
     pub fn fec_permille(&self) -> u16 {
-        let loss = self.last_obs.map_or(0, |o| o.feedback.loss_permille);
-        let adaptive = if loss < FEC_FROM_LOSS_PERMILLE {
-            0
-        } else {
-            loss.saturating_mul(3).clamp(100, FEC_MAX_PERMILLE)
-        };
-        self.rate.profile().fec_permille.max(adaptive)
+        budget::fec_permille(
+            self.rate.profile().fec_permille,
+            self.last_obs.map(|o| o.feedback),
+        )
     }
 
+    fn budget_inputs(&self) -> budget::Inputs {
+        budget::Inputs {
+            link_bps: self.rate.rate_bps(),
+            fps: u64::from(self.governor.fps().max(1)),
+            profile: *self.rate.profile(),
+            feedback: self.last_obs.map(|o| o.feedback),
+        }
+    }
+
+    // 在途下限沿用上一帧已发布的间隔，不能预支下一帧的额度。
     fn frame_budget(&self) -> usize {
-        self.budget_for(self.frame_interval_us)
-    }
-
-    /// 帧间隔按 `interval_us`（微秒，见 [`Self::frame_interval`]）摊码率的每帧预算。
-    fn budget_for(&self, interval_us: u64) -> usize {
-        // 按丢包额外加的纠错分片也占带宽：编码预算按比例让出来
-        // （画像本身带的纠错已经算在它的预算折扣 safety_permille 里，不重复扣）
-        let fec = u64::from(
-            self.fec_permille()
-                .saturating_sub(self.rate.profile().fec_permille),
-        );
-        // 帧按帧率上限来时和原来一样按上限摊（逐字节相同）；来得稀时按实际间隔摊
-        let per_frame = if interval_us <= self.cap_interval_us() {
-            self.rate.rate_bps() / 8 / u64::from(self.governor.fps().max(1))
-        } else {
-            self.rate.rate_bps().saturating_mul(interval_us) / 8_000_000
-        };
-        let per_frame = per_frame.saturating_mul(1000) / (1000 + fec);
-        let budget =
-            per_frame.saturating_mul(u64::from(self.rate.profile().safety_permille)) / 1000;
-        let queue = u64::from(self.last_obs.map_or(0, |o| o.feedback.queue_delay_us));
-        let left = QUEUE_TARGET_US
-            .saturating_sub(queue)
-            .max(QUEUE_TARGET_US / 4);
-        usize::try_from(budget.saturating_mul(left) / QUEUE_TARGET_US).unwrap_or(usize::MAX)
+        self.budget_inputs().share(self.frame_interval_us).bytes
     }
 
     fn observe(&mut self, now: Time, feedback: &Feedback, ext: Extension) {
@@ -5872,7 +5840,7 @@ mod tests {
         assert!((1240..=1260).contains(&ratio(&slow)), "{}", ratio(&slow));
         // 帧来得很稀：最多按 1/15 秒摊（原来的 2 倍）
         let sparse = run(500_000, 40);
-        assert_eq!(sparse.interval_us, BUDGET_MAX_INTERVAL_US);
+        assert_eq!(sparse.interval_us, budget::BUDGET_MAX_INTERVAL_US);
         let sparse_ratio = ratio(&sparse);
         assert!((1990..=2010).contains(&sparse_ratio), "{sparse_ratio}");
         // 交给编码器的码率三种情况都一样：按帧率上限摊的预算乘回帧率
@@ -5890,13 +5858,39 @@ mod tests {
         let job = tx.start_frame(Time(1_000_000), 50_000);
         assert_eq!(
             job.interval_us,
-            cap_us + (BUDGET_MAX_INTERVAL_US - cap_us).div_ceil(4),
+            cap_us + (budget::BUDGET_MAX_INTERVAL_US - cap_us).div_ceil(4),
             "{job:?}"
         );
         // 没发出去的帧（编码器说不用发）不算：下一帧的间隔还从上一个发出去的帧算
         tx.finish_frame(Time(1_000_000), &job, None, false).unwrap();
         let again = tx.start_frame(Time(1_000_000 + cap_us), 50_000);
         assert_eq!(again.interval_us, job.interval_us);
+    }
+
+    #[test]
+    fn long_haul_job_discounts_only_the_extra_fec_before_reserving_queue_time() {
+        let mut tx = MediaSender::detached(
+            SenderConfig {
+                profile: Profile::LONG_HAUL,
+                ..cfg()
+            },
+            Codec::H264,
+        );
+        tx.on_feedback(
+            Time(1),
+            &Feedback {
+                queue_delay_us: 50_000,
+                loss_permille: 250,
+                recv_bytes_per_s: 87_500,
+                ..Feedback::default()
+            },
+        );
+        // 700 kbps / 30 fps → 2916 B → 额外纠错 80‰ 后 2700 → 画像 2025 → 排队 506。
+        let job = tx.start_frame(Time(2), 180_000);
+        assert_eq!((job.link_bps, job.interval_us), (700_000, 33_333));
+        assert_eq!((job.budget, job.rate_bps), (506, 121_440));
+        assert!(!tx.start_frame(Time(2_000_001), 180_000).rate_stale);
+        assert!(tx.start_frame(Time(2_000_002), 180_000).rate_stale);
     }
 
     #[test]

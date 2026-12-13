@@ -2145,8 +2145,10 @@ impl Wire for Path<Packet> {
     }
 }
 
-/// “路径变了”事件交给两端的钩子。产品怎么反应（重新探测）是 B4 的事；A2-3 只保证事件按时刻送到这里，现在什么都不做。
-const fn route_changed(_tx: &mut MediaSender, _rx: &mut MediaReceiver, _at: Time) {}
+/// 只通知原包送达对照切路。既有控制、探测与解码参考不变。
+fn route_changed(tx: &mut MediaSender, _rx: &mut MediaReceiver, at: Time) {
+    tx.delivery_path_changed(at);
+}
 
 #[cfg(test)]
 mod tests {
