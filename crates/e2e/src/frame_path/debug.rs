@@ -168,3 +168,36 @@ impl DebugLog {
         out.flush()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peerdesk_core::media::repair::{Decision, Reason};
+
+    #[test]
+    fn one_nack_keeps_the_feedback_sequence_and_the_original_packet_identity() {
+        let mut log = DebugLog::default();
+        let mut item = Decision {
+            frame: 82,
+            fragment: 2,
+            sent: Some(Time(7_550_000)),
+            wait_us: 60_000,
+            allowance_bytes: 2000,
+            used_bytes: 0,
+            reason: Reason::TooEarly,
+        };
+        log.retry(Time(7_600_000), 911, item);
+        item.fragment = 5;
+        item.sent = None;
+        item.used_bytes = 2300;
+        item.reason = Reason::Capped(3);
+        log.retry(Time(7_600_000), 911, item);
+        let mut bytes = Vec::new();
+        log.write(&mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(
+            "7600000,retry,911,82,fragment=2 reason=too_early sent_us=7550000 wait_us=60000"
+        ));
+        assert!(text.contains("fragment=5 reason=capped sent_us=NA wait_us=60000 used_bytes=2300 allowance_bytes=2000 capped=3"));
+    }
+}

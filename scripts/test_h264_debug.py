@@ -67,6 +67,8 @@ class FrameDebug(unittest.TestCase):
         self.put("debug", "at_us,event,seq,frame_id,detail\n"
                  "2,publish,NA,7,original=1 parity=0 loss_permille=200\n"
                  "5,receive,2,NA,held=1\n"
+                 "6,retry,0,7,fragment=0 reason=schedule\n"
+                 "6,retry,0,8,fragment=5 reason=too_early\n"
                  "6,feedback,0,NA,early=1 capped=0\n"
                  "7,receive,1,NA,recovered=1\n"
                  "8,display,NA,7,trigger_frame=6\n"
@@ -79,6 +81,8 @@ class FrameDebug(unittest.TestCase):
                      if r["at_us"] == "2"]
         self.assertEqual(same_time, ["encode", "publish", "send"])
         self.assertIn("early=1 capped=0", result.stdout)
+        self.assertIn("fragment=0 reason=schedule", result.stdout)
+        self.assertNotIn("fragment=5", result.stdout)
         self.assertIn("recovered=1", result.stdout)
         self.assertNotIn("parity=7", result.stdout)
         self.assertNotIn("held=1", result.stdout)
