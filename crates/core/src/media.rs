@@ -11,7 +11,9 @@ pub mod admission;
 use admission::{Admission, Block, Decision, Opportunity};
 pub mod budget;
 mod flight;
+mod network;
 pub use flight::Pending;
+use network::{Effects, Network};
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -19,11 +21,11 @@ use crate::adaptive::{DelayTracker, DeliveryLog, Feedback, Profile};
 use crate::cc::alr::Alr;
 use crate::cc::delivery;
 use crate::cc::probe::ProbeCluster;
-use crate::cc::report::{ArrivalRecorder, ArrivalReport, PacketKind, SendHistory, SentPacket};
+use crate::cc::report::{ArrivalRecorder, ArrivalReport, PacketKind, SentPacket};
 use crate::error::Error;
 use crate::estimator::{
-    EstimatorKind, Extension, NetCause, Observation, ProbeReport, ProbeVerdict, RateEstimator,
-    ReceiverMetrics, SendLimit,
+    EstimatorKind, Extension, NetCause, Observation, ProbeReport, ProbeVerdict, ReceiverMetrics,
+    SendLimit,
 };
 use crate::frame::{ContentDesc, Frame, Picture};
 use crate::governor::FpsGovernor;
@@ -582,7 +584,7 @@ pub struct MediaSender {
     notes: (Vec<u32>, Option<(u32, u32)>),
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
     refine: bool,
-    rate: Box<dyn RateEstimator>,
+    network: Network,
     /// 未结算帧只在这里保留，重传数据由 recent 单独持有。
     flight: flight::Flight,
     last_frame: u32,
@@ -597,9 +599,6 @@ pub struct MediaSender {
     /// 节奏器里全是重复的重传（2026-11 微软轨迹 ms-05729 实测：关键帧早送到了，节奏器里还有 164 KB 重传）。
     resent: BTreeMap<(u32, u16), Option<Time>>,
     rtt_us: u64,
-    last_obs: Option<Observation>,
-    /// 最近一次测量证实码率估计的时刻（见 [`budget::FrameBudget::rate_stale`]）。
-    rate_seen: Option<Time>,
     /// 连续有丢包的反馈次数（决定要不要换成“无线”画像）。
     lossy_feedbacks: u32,
     /// 纠错方式（握手协商）。
@@ -634,9 +633,6 @@ pub struct MediaSender {
     pending_probe: Option<ProbeCluster>,
     /// 起步探测（探完之前不出画面）。
     start_probe: Option<StartProbe>,
-    /// 发出的包，等到达报告对账（见 [`crate::cc::report`]）。
-    history: SendHistory,
-    delivery: Option<delivery::Window>,
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
     alr: Alr,
     net_limited: Option<(Time, NetCause)>,
@@ -651,7 +647,7 @@ impl std::fmt::Debug for MediaSender {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MediaSender")
             .field("codec", &self.codec)
-            .field("rate_bps", &self.rate.rate_bps())
+            .field("rate_bps", &self.rate_bps())
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
@@ -672,9 +668,12 @@ impl MediaSender {
     #[must_use]
     pub fn detached(cfg: SenderConfig, codec: Codec) -> Self {
         Self {
-            rate: cfg
-                .estimator
-                .build(cfg.profile, cfg.start_bps, cfg.min_bps, cfg.max_bps),
+            network: Network::new(cfg.estimator.build(
+                cfg.profile,
+                cfg.start_bps,
+                cfg.min_bps,
+                cfg.max_bps,
+            )),
             cfg,
             encoder: None,
             codec,
@@ -688,8 +687,6 @@ impl MediaSender {
             stage_identities: None,
             resent: BTreeMap::new(),
             rtt_us: 0,
-            last_obs: None,
-            rate_seen: None,
             lossy_feedbacks: 0,
             fec: Fec::Xor,
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
@@ -710,8 +707,6 @@ impl MediaSender {
             probes: 0,
             pending_probe: None,
             start_probe: None,
-            history: SendHistory::new(),
-            delivery: None,
             alr: Alr::new(cfg.start_bps),
             net_limited: None,
             probe_ids: false,
@@ -814,29 +809,24 @@ impl MediaSender {
                 .filter(|_| out.kind == PacketKind::Media && out.flags & FLAG_PARITY == 0)
                 .map(|(frame, _)| frame),
         };
-        self.history.on_sent(packet);
-        self.rate.on_sent(now, &packet);
-        // packet.frame 已排除 parity/RTX。总数来自既有原始分片列表；只有这一次真实发包后才通知。
-        if let Some((frame, total)) = packet.frame.and_then(|frame| {
+        // 只有真正交网的原始分片携带总片数。
+        let total = packet.frame.and_then(|frame| {
             let count = self.recent.iter().find(|k| k.frame == frame)?.packets.len();
-            let total = std::num::NonZeroU32::new(u32::try_from(count).ok()?)?;
-            Some((frame, total))
-        }) {
-            self.rate.on_frame_packet_count(frame, total);
-        }
+            std::num::NonZeroU32::new(u32::try_from(count).ok()?)
+        });
+        self.network.sent(packet, total);
     }
 
     /// 定时调用（约 25 ms）：网络控制器的定时任务（应用受限的预算、定期探测）。
     pub fn on_tick(&mut self, now: Time) {
         self.touch(now);
         // 没有包发时预算桶照常累积
-        self.alr.set_estimate(self.rate.rate_bps());
+        self.alr.set_estimate(self.rate_bps());
         self.alr.on_tick(now);
         let started = *self.started.get_or_insert(now);
         // 估计器按时间结算探测组（最后一份报告可能比结算时刻早到），结果先交回，再看起步探测要不要结束
-        self.rate.on_tick(now);
-        self.drain_notes(now);
-        self.take_probe_results(now);
+        let effects = self.network.tick(now);
+        self.apply_network(now, effects);
         if self.start_probe.is_some_and(|p| p.started.is_none())
             && now.since(started) >= START_PROBE_WAIT_MAX_US
         {
@@ -877,7 +867,6 @@ impl MediaSender {
             self.pending_probe = Some(ProbeCluster {
                 id,
                 target_bps: self
-                    .rate
                     .rate_bps()
                     .saturating_mul(IDLE_PROBE_SCALE)
                     .clamp(self.cfg.min_bps, self.cfg.max_bps),
@@ -917,9 +906,9 @@ impl MediaSender {
     /// 开头几秒每帧预算只有几 KB，大屏的字糊好几秒。先探测再出第一幅画面在窄带上更差（微软轨迹卡顿 76 → 130 次：
     /// 探测包在瓶颈排几百毫秒、挤爆队列），所以等画面帧证明链路够宽（[`START_PROBE_GATE_PERMILLE`]）才探。
     pub fn set_start_probe(&mut self, on: bool) {
-        self.start_probe = (on && self.rate.wants_idle_probe()).then_some(StartProbe {
+        self.start_probe = (on && self.network.wants_idle_probe()).then_some(StartProbe {
             started: None,
-            from_bps: self.rate.rate_bps(),
+            from_bps: self.rate_bps(),
             id: START_PROBE_ID_BASE,
             target_bps: 0,
             sent_at: Time(0),
@@ -957,7 +946,6 @@ impl MediaSender {
             p.from_bps / 1000
         ));
         let target = self
-            .rate
             .rate_bps()
             .saturating_mul(START_PROBE_FIRST_SCALE)
             .clamp(self.cfg.min_bps, self.cfg.max_bps);
@@ -989,9 +977,11 @@ impl MediaSender {
         ));
     }
 
-    /// 取走估计器测完的探测组：到达报告格式里没有包串速率，起步探测的结果由估计器按到达报告测出来交回。
-    fn take_probe_results(&mut self, now: Time) {
-        while let Some((id, bps)) = self.rate.take_probe_result() {
+    /// 估计器只交回测量，探测状态与后续动作属于发送端。
+    fn apply_network(&mut self, now: Time, effects: Effects) {
+        self.events
+            .extend(effects.notes.into_iter().map(|note| (now, note)));
+        for (id, bps) in effects.probes {
             if id & START_PROBE_ID_BASE != 0 {
                 self.start_probe_result(now, bps);
             }
@@ -1068,22 +1058,22 @@ impl MediaSender {
         if p.best_bps == 0 {
             self.event(format!(
                 "起步探测 {took} ms 没测到结果，按起步码率 {} kbps 出画面",
-                self.rate.rate_bps() / 1000
+                self.rate_bps() / 1000
             ));
             return;
         }
-        let from = self.rate.rate_bps();
+        let from = self.rate_bps();
         if !self.reports {
             // 旧反馈没有FrameCc逐包组结算，仍需在这里提交一次。
             // 逐包模式不把Capacity/Unused的汇总best重新作为Probed采样。
-            self.rate.on_start_probe(now, p.best_bps);
+            self.network.legacy_probe(now, p.best_bps);
         }
         self.drain_notes(now);
         self.event(format!(
             "起步探测 {took} ms结束：最高报告 {} kbps，码率 {} → {} kbps",
             p.best_bps / 1000,
             from / 1000,
-            self.rate.rate_bps() / 1000
+            self.rate_bps() / 1000
         ));
     }
 
@@ -1095,7 +1085,7 @@ impl MediaSender {
     /// 20 → 2 Mbps 时切窗口的帧 222 KB、等了 1.2 秒）。WebRTC 应用受限时每 5 秒探一次；这里开头密、之后退避，
     /// 一小时的静止约 1 MB（中继流量是成本）。
     pub fn set_idle_probe(&mut self, on: bool) {
-        self.idle_probe = on && self.rate.wants_idle_probe();
+        self.idle_probe = on && self.network.wants_idle_probe();
     }
 
     /// 取走要发的探测组（交给节奏器）。
@@ -1107,22 +1097,23 @@ impl MediaSender {
     /// `PEERDESK_PACE` 开关，见 [`crate::pacer::rate_for`]）。
     #[must_use]
     pub fn pacing_bps(&self, legacy_pacing: bool) -> u64 {
-        self.rate
-            .pacing_bps()
+        let rates = self.network.rates();
+        rates
+            .pacing_bps
             .filter(|_| self.reports)
-            .unwrap_or_else(|| crate::pacer::rate_for(legacy_pacing, self.rate.rate_bps()))
+            .unwrap_or_else(|| crate::pacer::rate_for(legacy_pacing, rates.target_bps))
     }
 
     /// 网络控制器的一行状态（诊断日志用；老的估计器没有）。
     #[must_use]
     pub fn controller_line(&self) -> Option<String> {
-        self.rate.state_line().filter(|_| self.reports)
+        self.network.state_line().filter(|_| self.reports)
     }
 
     /// 当前码率。
     #[must_use]
     pub fn rate_bps(&self) -> u64 {
-        self.rate.rate_bps()
+        self.network.target_bps()
     }
 
     /// 计数。
@@ -1164,7 +1155,7 @@ impl MediaSender {
             .recent_bytes(now, Admission::recent_us(self.rtt_us));
         Admission::new(
             self.rtt_us,
-            self.rate.rate_bps(),
+            self.rate_bps(),
             self.frame_budget(),
             recent,
             self.key_pending(),
@@ -1311,7 +1302,7 @@ impl MediaSender {
     /// 网络画像。
     #[must_use]
     pub fn profile(&self) -> &Profile {
-        self.rate.profile()
+        self.network.profile()
     }
 
     /// 改网络画像（例如测出了更大的往返时间）。
@@ -1330,11 +1321,11 @@ impl MediaSender {
     /// 现在用的画像名（日志用）。
     #[must_use]
     pub fn profile_name(&self) -> &'static str {
-        self.rate.profile().name
+        self.network.profile().name
     }
 
     pub fn set_profile(&mut self, profile: Profile) {
-        self.rate.set_profile(profile);
+        self.network.set_profile(profile);
     }
 
     fn lost(&mut self, frame_id: u32) {
@@ -1468,11 +1459,11 @@ impl MediaSender {
         let (lost, feedback) = std::mem::take(&mut self.notes);
         let key_pending = self.key_pending();
         let before = self.scale.permille();
-        let scale_permille = self.scale.decide(now, self.rate.rate_bps(), key_pending);
+        let scale_permille = self.scale.decide(now, self.rate_bps(), key_pending);
         if scale_permille != before {
             self.event(format!(
                 "编码分辨率 {before}‰ → {scale_permille}‰：原尺寸关键帧按码率 {} kbps 估计送得完",
-                self.rate.rate_bps() / 1000
+                self.rate_bps() / 1000
             ));
         }
         self.scale_up = false;
@@ -1495,27 +1486,24 @@ impl MediaSender {
     /// 仅显式开启的 H.264 跟踪记录原包送达窗口。控制器仍处理原始报告。
     pub fn observe_delivery(&mut self) {
         if self.codec == Codec::H264 {
-            self.delivery.get_or_insert_with(delivery::Window::default);
+            self.network.observe_delivery();
         }
     }
 
     /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
     pub fn delivery_path_changed(&mut self, now: Time) {
-        if let Some(window) = &mut self.delivery {
-            window.change_path(now);
-        }
+        self.network.path_changed(now);
     }
 
     /// 只读对照，覆盖一轮往返，或足以观察既有最小包数的帧间隔。
     #[must_use]
     pub fn original_delivery(&self, now: Time, interval_us: u64) -> Option<delivery::Evidence> {
-        let window = self.delivery.as_ref()?;
         let minimum = interval_us.saturating_mul(u64::from(crate::framecc::MIN_ARRIVED_TO_RAISE));
-        Some(window.snapshot(
+        self.network.delivery(
             now,
             self.rtt_us.max(minimum),
             self.cfg.policy.rate_stale_after_us,
-        ))
+        )
     }
 
     /// 此刻开编这帧会用的分配。只取本机实测，既不启动任务也不推进计时。
@@ -1524,7 +1512,7 @@ impl MediaSender {
         self.budget_inputs().allocate(
             self.frame_interval_us,
             self.sent_start.map(|at| now.since(at)),
-            self.rate_seen.map(|at| now.since(at)),
+            self.network.rate_age_us(now),
             self.cfg.policy,
         )
     }
@@ -1538,10 +1526,10 @@ impl MediaSender {
     pub fn expire_unacked(&mut self, now: Time) {
         self.touch(now);
         let drain_bps = self
-            .last_obs
+            .last_observation()
             .map(|o| u64::from(o.feedback.recv_bytes_per_s).saturating_mul(8))
             .filter(|bps| *bps > 0)
-            .unwrap_or_else(|| self.rate.rate_bps());
+            .unwrap_or_else(|| self.rate_bps());
         let wait = flight::Wait::new(self.cfg.deadline_us, self.rtt_us, drain_bps);
         while let Some(id) = self.flight.expire_first(now, wait) {
             self.lost(id);
@@ -1620,7 +1608,7 @@ impl MediaSender {
             let size =
                 FrameHeader::parse(&encoded.payload).map_or((0, 0), |(h, _)| (h.width, h.height));
             // 节奏器发这一帧的速率：送达速度接近它时只说明链路“至少这么快”
-            let paced = self.rate.pacing_bps().filter(|_| self.reports);
+            let paced = self.network.rates().pacing_bps.filter(|_| self.reports);
             self.scale.on_keyframe(
                 job.scale_permille,
                 u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
@@ -1755,18 +1743,11 @@ impl MediaSender {
             let (f, e, n) = decode_feedback(buf)?;
             (f, e, n, None)
         };
-        if let Some(report) = report {
-            let results = self.history.resolve(&report);
-            if let Some(window) = &mut self.delivery {
-                window.reported(now, &results);
-            }
-            self.rate.on_report(now, &results, self.rtt_us);
-            self.drain_notes(now);
-            self.take_probe_results(now);
-        }
+        let update = self.network.feedback(now, report.as_ref(), self.rtt_us);
+        self.apply_network(now, update.effects);
         self.observe(now, &feedback, ext);
         // 容量测量已由估计器处理；先执行真实 ACK/loss，再决定本次触发是否获准探测。
-        if let Some(bound) = self.rate.take_frame_bound() {
+        if let Some(bound) = update.frame_bound_bps {
             self.on_frame_bound(now, bound);
         }
         // 整帧重传（接收端一个分片都没收到这一帧）：展开成这一帧的全部数据分片，按同样的规则补发
@@ -1798,7 +1779,7 @@ impl MediaSender {
         let mut out = Vec::new();
         // 一轮重传不超过约两个反馈间隔能送完的量：一次全部补发会再次挤爆瓶颈的缓冲区，
         // 又丢一大半（窄带宽上大关键帧就是这样反复丢、半天收不齐）。没补到的下一轮还会再要。
-        let allowance = self.rate.rate_bps().saturating_mul(RESEND_WINDOW_US) / 8_000_000;
+        let allowance = self.rate_bps().saturating_mul(RESEND_WINDOW_US) / 8_000_000;
         let mut resent_bytes = 0u64;
         self.stats.nack_requests = self
             .stats
@@ -1873,7 +1854,7 @@ impl MediaSender {
     /// 把估计器刚产生的说明（容量升降的原因）连同产生的时间 `now` 收进决定表：每次调用估计器之后立刻取，
     /// 时间才是它发生的时刻，不是会话每秒取走的时刻。
     fn drain_notes(&mut self, now: Time) {
-        for note in self.rate.take_notes() {
+        for note in self.network.take_notes() {
             self.events.push((now, note));
         }
     }
@@ -1881,7 +1862,7 @@ impl MediaSender {
     /// 同一个分片两次重传至少隔多久：往返时间加上最近报告的排队延迟。
     fn resend_after_us(&self) -> u64 {
         let queue = self
-            .last_obs
+            .last_observation()
             .map_or(0, |o| u64::from(o.feedback.queue_delay_us));
         self.rtt_us.saturating_add(queue).max(1)
     }
@@ -1910,13 +1891,13 @@ impl MediaSender {
 
     /// 取走最近测完的帧和探测组（码率控制的每次测量，会话记录用，见 [`crate::estimator::FrameMeasure`]）。
     pub fn take_measures(&mut self) -> Vec<crate::estimator::FrameMeasure> {
-        self.rate.take_measures()
+        self.network.take_measures()
     }
 
     /// 带宽估计器的名字。
     #[must_use]
     pub fn estimator(&self) -> &'static str {
-        self.rate.name()
+        self.network.name()
     }
 
     /// 码率控制现在处于哪个状态。frame-v1 没有显式状态机，一律 [`crate::estimator::RateState::Tracking`]
@@ -1929,7 +1910,7 @@ impl MediaSender {
     /// 最近一次交给估计器的观测（特征记录用）。
     #[must_use]
     pub const fn last_observation(&self) -> Option<Observation> {
-        self.last_obs
+        self.network.last_observation()
     }
 
     /// 纠错冗余比例（千分比）：画像给的值和按实测丢包率算的取大。
@@ -1940,17 +1921,17 @@ impl MediaSender {
     #[must_use]
     pub fn fec_permille(&self) -> u16 {
         budget::fec_permille(
-            self.rate.profile().fec_permille,
-            self.last_obs.map(|o| o.feedback),
+            self.network.profile().fec_permille,
+            self.last_observation().map(|o| o.feedback),
         )
     }
 
     fn budget_inputs(&self) -> budget::Inputs {
         budget::Inputs {
-            link_bps: self.rate.rate_bps(),
+            link_bps: self.rate_bps(),
             fps: u64::from(self.governor.fps().max(1)),
-            profile: *self.rate.profile(),
-            feedback: self.last_obs.map(|o| o.feedback),
+            profile: *self.network.profile(),
+            feedback: self.last_observation().map(|o| o.feedback),
         }
     }
 
@@ -1995,11 +1976,7 @@ impl MediaSender {
                 &format!("测得 {} kbps，链路没有明显变差，码率不变", capacity / 1000),
             );
         }
-        let delivered_bps = u64::from(feedback.recv_bytes_per_s).saturating_mul(8);
-        if ext.train_bytes_per_s > 0 || delivered_bps.saturating_mul(2) >= self.rate.rate_bps() {
-            self.rate_seen = Some(now);
-        }
-        self.last_obs = Some(obs);
+        self.network.observe(now, obs);
         let delivered = self.latest_idle_delivery(now, feedback);
         self.acknowledge(now, feedback);
         self.adapt_profile(feedback.loss_permille);
@@ -2007,7 +1984,7 @@ impl MediaSender {
         let key_pending = self.key_pending();
         if self
             .scale
-            .on_idle_with_receipt(now, self.rate.rate_bps(), key_pending, delivered)
+            .on_idle_with_receipt(now, self.rate_bps(), key_pending, delivered)
         {
             self.scale_up = true;
             self.event("编码分辨率升回原尺寸：画面停下了，后台送原尺寸关键帧".to_owned());
@@ -2018,7 +1995,7 @@ impl MediaSender {
     /// 连续两次反馈都有 1% 以上的丢包，说明是会随机丢包的链路（多半是 Wi-Fi），改用“无线”画像。
     /// 只往宽容的方向换一次，不来回切。
     fn adapt_profile(&mut self, loss_permille: u16) {
-        if self.rate.profile().name != Profile::STABLE.name {
+        if self.network.profile().name != Profile::STABLE.name {
             return;
         }
         self.lossy_feedbacks = if loss_permille >= FEC_FROM_LOSS_PERMILLE {
@@ -2027,7 +2004,7 @@ impl MediaSender {
             0
         };
         if self.lossy_feedbacks >= 2 {
-            self.rate.set_profile(Profile::WIRELESS);
+            self.network.set_profile(Profile::WIRELESS);
             self.stats.profile_switches = self.stats.profile_switches.saturating_add(1);
             self.event(format!(
                 "网络画像 稳定 → 无线：连续两次反馈丢包 ≥ {}‰（这次 {loss_permille}‰），加纠错、随机丢包不再降码率",
@@ -2562,6 +2539,7 @@ impl MediaReceiver {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use crate::estimator::RateEstimator;
     use std::sync::{Arc, Mutex};
 
     mod idle_restore;
@@ -2890,7 +2868,7 @@ mod tests {
             .contains("不做起步探测：2 秒内没有一帧证明链路是起步码率的 2 倍"));
         // 门槛按起步码率算：等的时候码率被下界样本推高了也一样
         let mut tx = begin();
-        tx.rate.on_start_probe(Time(0), start * 3);
+        tx.network.legacy_probe(Time(0), start * 3);
         assert!(tx.rate_bps() > start);
         tx.on_frame_bound(Time(100_000), start * 2);
         assert!(tx.start_probing());
@@ -3192,7 +3170,7 @@ mod tests {
         // 367526us：4/4包到达，FrameCc采纳AtLeast 1750000bps，容量1M→1.5M。
         let mut measured = FrameCc::new(Profile::WIRELESS, 1_000_000, 100_000, 30_000_000);
         measured.on_sample(Sample::AtLeast(218_750));
-        tx.rate = Box::new(measured);
+        tx.network = Network::new(Box::new(measured));
         assert_eq!(tx.rate_bps(), 1_050_000);
         tx.on_frame_bound(Time(367_526), 1_750_000);
         assert_eq!(
@@ -3407,7 +3385,7 @@ mod tests {
             Codec::H264,
         );
         // 注入的是由实际协议事件得到的组件状态，不伪造Measured标签或调用on_sample。
-        sender.rate = Box::new(cc);
+        sender.network = Network::new(Box::new(cc));
         // 编号接续已关闭的协议前缀，不把新Key伪装成旧frame编号重用。
         sender.last_frame = preceding_frame;
         sender.set_reports(true);
@@ -3979,7 +3957,7 @@ mod tests {
     fn closed_service_real_worst_is_observable_before_the_sixth_original_is_resolved() {
         let sender = closed_service_worst_through_partial_report();
         let evidence = sender
-            .rate
+            .network
             .closed_service(Time(325_410), ContentPolicy::OFFICE.rate_stale_after_us);
         assert_eq!(
             evidence,
@@ -3998,7 +3976,7 @@ mod tests {
         let mut sender = closed_service_worst_through_partial_report();
         let age = ContentPolicy::OFFICE.rate_stale_after_us;
         let expected = Some(closed_service_expected_worst_partial());
-        assert_eq!(sender.rate.closed_service(Time(325_410), age), expected);
+        assert_eq!(sender.network.closed_service(Time(325_410), age), expected);
         let rate = sender.rate_bps();
         // 完全相同wire报告再次进入真实history.resolve，不能把相同原包再算一遍。
         let repeated = closed_service_hex("00000002000000030000044e000000047a7c01000000038005010000000e000000000004821900051f000c0a0714");
@@ -4014,7 +3992,7 @@ mod tests {
             .on_feedback_datagram(Time(350_000), &encode_feedback_v2(&control, &[], None))
             .unwrap();
         for at in [350_000, 400_000, 500_000] {
-            assert_eq!(sender.rate.closed_service(Time(at), age), expected);
+            assert_eq!(sender.network.closed_service(Time(at), age), expected);
         }
         assert_eq!(sender.rate_bps(), rate);
         assert!(
