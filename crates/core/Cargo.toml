@@ -9,6 +9,8 @@ rust-version.workspace = true
 [features]
 # 试验只为已有整帧在等的 H.264 参考保留一次修复期限。
 h264-held-chain = []
+# 软件 H.264 只用已付出的原片和 RS 校验流量复核链路。
+h264-passive-service = ["h264-held-chain"]
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }

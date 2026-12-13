@@ -765,6 +765,9 @@ impl MediaSender {
         self.reports
     }
 
+    /// 标记这次出队的分组边界。交网时钟仍只在实际发送时记录。
+    pub fn observe_dispatch(&mut self, _packets: &[Outgoing]) {}
+
     /// 一个数据报交给了网络（`seq` 是数据报头里的序号）。到达报告据此对账。
     pub fn on_packet_sent(&mut self, now: Time, seq: u32, out: &Outgoing) {
         if out.kind == PacketKind::Media && out.flags & FLAG_PARITY == 0 {
@@ -2518,6 +2521,7 @@ mod tests {
 
     mod held_chain;
     mod idle_restore;
+    mod passive_service;
     mod stage_feedback;
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。
