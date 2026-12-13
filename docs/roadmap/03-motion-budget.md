@@ -45,5 +45,6 @@ cmp "$out/combined.csv" crates/e2e/bench/motion-budget-d92445c.csv
 ## 验证记录和边界
 
 - 先复现预算叠用。新单测在 16 KB 预算下期望 QP 30，旧逻辑给 29。改后又检查 30 KB 允许 29、40 KB 允许 28。另对照无像素、关键帧、补清晰、暂停后恢复及宽带上限未生效时的行为。独立运行 `rustc --edition=2021 --test crates/media/src/qp.rs -o /tmp/qp-motion && /tmp/qp-motion`，11 项通过。
+- 串行运行 `cargo test --locked --release -p peerdesk-media --lib -- --test-threads=1`，304 项全部通过。`cargo clippy --locked --release -p peerdesk-media --lib --no-deps` 通过。
 - 每场完成编码和开编任务数量相对原版相同。不同负载、编译优化与机器竞争都会影响墙钟，本次未证明计算开销持平。未跑 130 场、冻结 144 场、全仓覆盖或实机。首个低分位画质退步已足够拒绝合入。
 - 后续要先弄清不同 QP 下运动区域和静止区域各自花了多少字节。对同一参考状态仅改变一个区域，对比代价与画质。未分离出这两项前，不再把上一帧的总字节当作变化区的单独开销。
