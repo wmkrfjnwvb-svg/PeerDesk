@@ -604,6 +604,7 @@ pub struct MediaSender {
     stats: SenderStats,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
+    repair_step: Option<repair::Step>,
     stage_identities: Option<crate::stage_feedback::IdentityRing>,
     /// 每个分片的重传状态：`None` 还在节奏器里排队（不再排第二份），`Some(t)` 在 `t` 实际发出
     /// （之后一个往返加排队之内不重复重传）。照 WebRTC `RtpPacketHistory`：按实际发出的时间算，
@@ -699,6 +700,7 @@ impl MediaSender {
             last_key: 0,
             stats: SenderStats::default(),
             recent: VecDeque::new(),
+            repair_step: None,
             stage_identities: None,
             resent: repair::Retries::new(),
             rtt_us: 0,
@@ -1382,6 +1384,7 @@ impl MediaSender {
     fn note_change(&mut self, now: Time) {
         self.touch(now);
         self.scale.on_change(now);
+        self.repair_step = None;
         if let Some(latest) = self.recent.back_mut() {
             latest.following.on_change();
         }
@@ -1866,6 +1869,17 @@ impl MediaSender {
             encoded.key,
             hint,
         );
+        self.repair_step = (cfg!(feature = "h264-refine-repair")
+            && self.codec == Codec::H264
+            && self.reports
+            && self.probe_ids
+            && !encoded.key
+            && job.lost.is_empty()
+            && job.burst_limit.is_none()
+            && job.change_observed.is_none()
+            && self.pending_change.is_none()
+            && hint.is_some_and(Hint::same_as_previous))
+        .then(|| repair::Step::publish(frame_id, job.link_bps, data_count, &out));
         self.recent.push_back(Kept {
             frame: frame_id,
             following,
@@ -2000,14 +2014,16 @@ impl MediaSender {
         let update = self.network.feedback(now, report.as_ref(), self.rtt_us);
         self.apply_feedback(now, &feedback, ext, update);
         let requests = repair::Requests::split(&nacks, self.probe_ids, &self.recent);
-        self.flight
-            .report(now, &requests.progress, &requests.missing);
+
         let round = repair::Round::new(
             now,
             self.rate_bps(),
             self.rtt_us,
             u64::from(feedback.queue_delay_us),
+            repair::Step::for_report(&mut self.repair_step, now, &self.flight, &requests),
         );
+        self.flight
+            .report(now, &requests.progress, &requests.missing);
         let selected = round.select(
             &requests.missing,
             &self.recent,

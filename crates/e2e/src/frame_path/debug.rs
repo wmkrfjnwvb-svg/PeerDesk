@@ -92,12 +92,18 @@ impl DebugLog {
             Reason::RetryQueued => ("retry_queued", 0),
             Reason::TooEarly => ("too_early", 0),
             Reason::Schedule => ("schedule", 0),
+            Reason::StepLimit(_) => ("step_limit", 0),
             Reason::Capped(n) => ("capped", n),
         };
         let sent = number(decision.sent.map(Time::micros));
+        let step = if let Reason::StepLimit(left) = decision.reason {
+            format!(" remaining_wire_bytes={left}")
+        } else {
+            String::new()
+        };
         self.0.push(Event {
             at, kind: "retry", seq: Some(seq), frame: Some(decision.frame),
-            detail: format!("fragment={} reason={why} sent_us={sent} wait_us={} used_bytes={} allowance_bytes={} capped={capped}",
+            detail: format!("fragment={} reason={why} sent_us={sent} wait_us={} used_bytes={} allowance_bytes={} capped={capped}{step}",
                 decision.fragment, decision.wait_us, decision.used_bytes, decision.allowance_bytes),
         });
     }

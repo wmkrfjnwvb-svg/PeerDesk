@@ -3,6 +3,9 @@
 use super::{Kept, Outgoing, PacketKind, SenderStats, Time, PROGRESS, WHOLE_FRAME};
 use std::collections::{BTreeMap, VecDeque};
 
+mod step;
+pub(super) use step::Step;
+
 const RESEND_WINDOW_US: u64 = 40_000;
 type Fragment = (u32, u16);
 pub(super) type Retries = BTreeMap<Fragment, Option<Time>>;
@@ -42,6 +45,8 @@ pub enum Reason {
     RetryQueued,
     TooEarly,
     Schedule,
+    /// 仍在连续接收，这一步剩下的链路字节不足。
+    StepLimit(u64),
     /// 从当前请求开始（含）没有再检查的请求数。
     Capped(u32),
 }
@@ -59,7 +64,8 @@ pub struct Decision {
 }
 
 /// 每份反馈独立结算。额度只在检查下一片前生效，末片可使本轮超出额度。
-pub(super) struct Round {
+pub(super) struct Round<'a> {
+    step: Option<&'a mut Step>,
     now: Time,
     wait_us: u64,
     allowance_bytes: u64,
@@ -71,11 +77,18 @@ pub(super) struct Selection {
     pub capped: bool,
 }
 
-impl Round {
-    pub fn new(now: Time, rate_bps: u64, rtt_us: u64, queue_delay_us: u64) -> Self {
+impl<'a> Round<'a> {
+    pub fn new(
+        now: Time,
+        rate_bps: u64,
+        rtt_us: u64,
+        queue_delay_us: u64,
+        step: Option<&'a mut Step>,
+    ) -> Self {
         let allowance = rate_bps.saturating_mul(RESEND_WINDOW_US) / 8_000_000;
         Self {
             now,
+            step,
             wait_us: rtt_us.saturating_add(queue_delay_us).max(1),
             allowance_bytes: allowance.max(1),
             used_bytes: 0,
@@ -94,12 +107,12 @@ impl Round {
         }
     }
 
-    fn check<'a>(
+    fn check<'p>(
         &self,
         id: Fragment,
-        kept: &'a VecDeque<Kept>,
+        kept: &'p VecDeque<Kept>,
         retries: &Retries,
-    ) -> (Decision, Option<&'a Outgoing>) {
+    ) -> (Decision, Option<&'p Outgoing>) {
         let Some(k) = kept.iter().find(|k| k.frame == id.0) else {
             return (self.decide(id, None, Reason::UnknownFrame), None);
         };
@@ -141,6 +154,13 @@ impl Round {
                 break;
             }
             let (decision, packet) = self.check(id, kept, retries);
+            if let (Some(step), Some(p)) = (self.step.as_mut(), packet) {
+                if let Err(left) = step.reserve(p) {
+                    observe(self.decide(id, decision.sent, Reason::StepLimit(left)));
+                    stats.resend_skipped = stats.resend_skipped.saturating_add(1);
+                    continue;
+                }
+            }
             observe(decision);
             if let Some(packet) = packet {
                 self.used_bytes = self

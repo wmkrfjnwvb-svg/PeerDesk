@@ -81,9 +81,6 @@ pub const REFINE_FRAMES: u8 = 12;
 const REFINE_DONE_BYTES: usize = 64;
 /// 画面停了这么久（微秒）才开始补清晰：确认真的停了，免得打字的间隙也去补。
 const REFINE_AFTER_US: u64 = 200_000;
-/// 补清晰一帧最多占链路多久（微秒，按链路码率 [`Pace::link_bps`] 算，见 [`qp::QpControl::set_refine_step`]）：
-/// 补清晰的帧排在前面时，画面一动，新帧最多晚这么久。
-const REFINE_STEP_US: u64 = 200_000;
 /// 逐帧给 QP 的硬件编码器：码流里读到的片 QP 和我们要的差这么多以内算照办了（有的编码器给 I、P 帧各加一点偏移）。
 const HW_QP_TOLERANCE: u8 = 3;
 /// 连续这么多帧对不上，就认为它不认逐帧 QP。
@@ -2495,12 +2492,12 @@ impl H264Encoder {
         }
     }
 
-    /// 补清晰一帧最多补多少字节：链路 [`REFINE_STEP_US`] 传得完的量（按链路码率，不按扣过余量的编码码率）。
+    /// 补清晰一帧最多补多少字节：链路 [`peerdesk_core::media::budget::REFINE_STEP_US`] 传得完的量（按链路码率，不按扣过余量的编码码率）。
     /// 发送端没给链路码率、或者不限大帧时（`big_frame_us` 为 0）为 `None`，按大帧时限（见 qp::REFINE_STEP_KEY_TIMES）。
     fn refine_step(&self) -> Option<u64> {
         self.link_bps
             .filter(|_| self.big_frame_us != 0)
-            .map(|bps| bps.saturating_mul(REFINE_STEP_US) / 8_000_000)
+            .map(peerdesk_core::media::budget::refine_bytes)
     }
 
     /// 把这一帧交给软件后端，按 `qp` 编；`keyframe` 要关键帧。`described` 为 `None` 时交 `planes` 里转好的平面，

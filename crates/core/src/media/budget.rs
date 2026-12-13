@@ -2,6 +2,14 @@
 
 use super::{ContentPolicy, Feedback, Profile, FEC_FROM_LOSS_PERMILLE, FEC_MAX_PERMILLE};
 
+/// H.264 静止细化的单步服务时长。编码估价与补片记账共享时长，各自核算字节。
+pub const REFINE_STEP_US: u64 = 200_000;
+
+#[must_use]
+pub const fn refine_bytes(link_bps: u64) -> u64 {
+    link_bps.saturating_mul(REFINE_STEP_US) / 8_000_000
+}
+
 /// 帧率低于 15 fps 时不再给单帧加量，除非配置上限本来就更低。
 /// 2240×1400 软件编码实测 14 fps，见 docs/research/H-hw-encoder-quality.md 第 10 节。
 pub(super) const BUDGET_MAX_INTERVAL_US: u64 = 66_667;
