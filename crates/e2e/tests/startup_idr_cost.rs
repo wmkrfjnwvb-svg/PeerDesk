@@ -178,7 +178,13 @@ fn first_receipt_must_buy_an_actual_improvement() {
     });
     let first = pictures.next().unwrap();
     assert!(first.0 <= 3_000_000 && first.1 >= 36.0);
-    assert!(pictures.any(|(at, db)| at > first.0 && db > first.1));
+    assert!(pictures
+        .clone()
+        .any(|(at, db)| at > first.0 && db > first.1));
+    assert!(
+        pictures.all(|(_, db)| db >= 36.0),
+        "已显示的细化帧缺回执后又回落"
+    );
     assert_eq!(log.matches("source=first_receipt").count(), 1);
     assert_eq!(result.bad, 0);
 }

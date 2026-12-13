@@ -424,6 +424,7 @@ impl<'a> Pair<'a> {
             ),
         };
         let wall = std::time::Instant::now();
+        let mut feedback_schedule = peerdesk_core::media::reports::Schedule::new(Time::ZERO);
         let cfg = SenderConfig {
             fps: s.fps,
             start_bps: s.start_bps,
@@ -469,6 +470,7 @@ impl<'a> Pair<'a> {
         tx.set_reports(true);
         if s.codec == CodecKind::H264 {
             tx.start_native();
+            feedback_schedule.reconfirm_after(cfg.deadline_us);
         }
         if s.trace && s.codec == CodecKind::H264 {
             tx.observe_delivery();
@@ -534,7 +536,7 @@ impl<'a> Pair<'a> {
             journal,
             now: Time::ZERO,
             next_feedback: Time(FEEDBACK_US),
-            feedback_schedule: peerdesk_core::media::reports::Schedule::new(Time::ZERO),
+            feedback_schedule,
             next_tick: Time::ZERO,
             pacer: peerdesk_core::pacer::Pacer::new(Time(0)),
             pacing: s.pacing,

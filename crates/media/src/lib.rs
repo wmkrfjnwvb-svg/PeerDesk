@@ -2103,7 +2103,6 @@ impl H264Encoder {
             ),
         };
         let choice = if self.native_start
-            && self.frame_id == 2
             && kind == qp::Kind::Refine
             && !changed
             && !fresh
