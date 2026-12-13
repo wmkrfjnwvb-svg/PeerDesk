@@ -43,3 +43,18 @@ python3 -I scripts/frame_quality.py "$out/replay/frames.csv" "$out/quality"
 |ms24-09002|无|无|不适用|0|
 
 该检查只验证同源保持。原首图、停手、交互延迟和动态画质门槛继续单独判定。下一步按首个错误显示帧关联编码、判丢、发送和解码，保留参考链修复能力。
+
+## 清晰后的真实操作
+
+固定归档的首次 36 dB 后一拍和首次回落前一拍。七个异常各有两个触发点，正常对照只有第一个。每个触发点分别滚动、拖动、切窗一秒，保留原 300 拍及网络种子。6 个场景因窗口结束而截短。候选版本不能用自己的达标时刻重选动作。
+
+```sh
+python3 -I scripts/test_frame_interactions.py
+python3 -I scripts/frame_interactions.py "$out/actions"
+"$bin/desktop_metrics" --frames "$out/events.csv" "$out/actions"/*.world > "$out/actions.csv"
+python3 -I scripts/frame_quality.py "$out/events.csv" "$out/action-report"
+```
+
+`summary.csv` 按实际源变化记录首次覆盖时刻和等待微秒。一张新采集可以覆盖多次变化，每次分别计时。之前采集、后来才显示的图不能结束等待。换屏、断开或窗口结束时未显示的变化保留等待下界，不从下一会话借用结果。`responses.csv` 按世界、种子、会话和屏幕汇总，首图另计。P95、P99、最大值只对已覆盖样本取最近秩，必须同时读未送达数和最长未送达下界。它与原按等待轮次结算的冻结计数口径不同。
+
+`7ebd23e5` 原始 45 场、129 段与观测版指标逐字节一致。共 855 次变化，62 次到期未覆盖，发生在 6 个截短场景。4 次同源回落、17 个源画面未通过质量检查。该对照本身有失败，保留为反例。

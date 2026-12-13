@@ -137,8 +137,28 @@ def summarize(start, views, stop, state, more):
     return row, drops
 
 
+def response(rows, arrivals, end):
+    # 源版本递增。显示了版本 N 就覆盖到第 N 次变化，早采集晚到达的帧不能提前结算。
+    for row, at in zip(rows, arrivals, strict=True):
+        start = row["start_us"]
+        row.update(covered_us=at, wait_us=None if at is None else at - start,
+                   pending_us=end - start if at is None else None)
+    # 首图有独立时钟。未送达的变化只记录观测下界，不能计成零延迟。
+    waits = sorted(row["wait_us"] for row in rows[1:] if row["wait_us"] is not None)
+    missing = [row["pending_us"] for row in rows[1:] if row["pending_us"] is not None]
+
+    def percentile(p):
+        return waits[(p * len(waits) - 1) // 100] if waits else None
+
+    return dict({k: rows[0][k] for k in KEY[:-1]}, changes=len(rows) - 1,
+                delivered=len(waits), pending=len(missing), p95_us=percentile(95),
+                p99_us=percentile(99), max_us=percentile(100),
+                longest_pending_us=max(missing, default=None))
+
+
 def evaluate(reader):
     summary, drops, starts = [], [], []
+    responses, arrivals = [], []
     latest = 0
     for start, shown, stop in windows(reader):
         starts.append(start.at)
@@ -150,16 +170,19 @@ def evaluate(reader):
             state = classify(f, start.key, starts, latest)
             views.append((f, state))
             if state not in INVALID:
+                arrivals.extend([f.at] * (f.captured - latest))
                 latest = f.captured
         more = stop.kind == "source" and stop.key[:-1] == start.key[:-1]
         row, events = summarize(start, views, stop, state, more)
         summary.append(row)
         drops.extend(events)
         if not more:
-            starts, latest = [], 0
+            arrivals.extend([None] * (len(starts) - latest))
+            responses.append(response(summary[-len(starts):], arrivals, stop.at))
+            starts, arrivals, latest = [], [], 0
     if not summary:
         raise ValueError("没有源画面")
-    return summary, drops
+    return summary, drops, responses
 
 
 def write(path, header, rows):
@@ -179,12 +202,13 @@ def main():
         with args.frames.open(newline="", encoding="utf-8") as stream:
             reader = csv.DictReader(stream, strict=True)
             try:
-                summary, drops = evaluate(reader)
+                summary, drops, responses = evaluate(reader)
             except (ValueError, csv.Error) as error:
                 raise ValueError(f"第 {reader.line_num} 行附近，{error}") from error
         args.out.mkdir(parents=True)
         write(args.out / "summary.csv", summary[0].keys(), summary)
         write(args.out / "drops.csv", DROP_FIELDS, drops)
+        write(args.out / "responses.csv", responses[0].keys(), responses)
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 2

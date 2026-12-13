@@ -62,6 +62,22 @@ class Quality(unittest.TestCase):
             with (out / "summary.csv").open() as summary, (out / "drops.csv").open() as drops:
                 return list(csv.DictReader(summary)), list(csv.DictReader(drops))
 
+    def test_real_changes_wait_for_a_matching_or_newer_capture(self):
+        summary, _ = self.replay(rows(
+            event(0), event(1, 38), event(10, source=2),
+            event(15, 39, source=2, captured=1, when=5),
+            event(20, source=3), event(50, 37, source=3, when=25),
+            event(60, source=4), event(90, "end", source=4)), 1)
+        self.assertEqual([r["covered_us"] for r in summary], ["1", "50", "50", "NA"])
+        self.assertEqual([r["wait_us"] for r in summary], ["1", "40", "30", "NA"])
+        self.assertEqual(summary[-1]["pending_us"], "30")
+
+    def test_wait_does_not_cross_screen_or_session(self):
+        summary, _ = self.replay(rows(event(0), event(10, screen=2),
+                                      event(12, 38, screen=2), event(20, "end", screen=2)), 1)
+        self.assertEqual([r["wait_us"] for r in summary], ["NA", "2"])
+        self.assertEqual([r["pending_us"] for r in summary], ["10", "NA"])
+
     def test_seven_regressions_and_control(self):
         summary, drops = self.replay(archived(), 1)
         self.assertEqual(len(summary), 8)
