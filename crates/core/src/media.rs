@@ -4800,12 +4800,17 @@ mod tests {
 
     #[test]
     fn idle_repair_credit_requires_prior_positive_evidence_at_input() {
-        check_idle_repair(None);
-        check_idle_repair(Some(0));
-        check_idle_repair(Some(1));
+        check_idle_repair(None, false);
+        check_idle_repair(Some(0), false);
+        check_idle_repair(Some(1), false);
     }
 
-    fn check_idle_repair(prior_mask: Option<u32>) {
+    #[test]
+    fn reference_ack_during_encoding_does_not_return_the_borrowed_input_budget() {
+        check_idle_repair(Some(1), true);
+    }
+
+    fn check_idle_repair(prior_mask: Option<u32>, ack_during_encode: bool) {
         let mut tx = MediaSender::detached(cfg(), Codec::H264);
         let mut encoder = FakeEncoder::default();
         let mut source = crate::temporal::Source::default();
@@ -4868,15 +4873,24 @@ mod tests {
             plan.interval_us > plan.encoder_interval_us,
             "保留真实平滑间隔"
         );
-        send(&mut tx, Time(5_150_000), true);
-        tx.screen_changed(Time(5_250_000));
-        assert!(!tx.frame_gate(Time(5_250_000), true, false), "最多一帧");
         let delivered = |floor| Feedback {
             floor,
             delivered: 1,
             ..Feedback::default()
         };
-        tx.acknowledge(Time(5_260_000), &delivered(2));
+        if ack_during_encode {
+            let job = tx.start_frame(Time(5_150_000), 180_000);
+            let (frame, refine) =
+                encode_job(&mut encoder, &job, &Frame::Rgb(pixels), true).unwrap();
+            tx.acknowledge(Time(5_210_000), &delivered(2));
+            tx.finish_frame(Time(5_260_000), &job, frame, refine)
+                .unwrap();
+        } else {
+            send(&mut tx, Time(5_150_000), true);
+            tx.screen_changed(Time(5_250_000));
+            assert!(!tx.frame_gate(Time(5_250_000), true, false), "最多一帧");
+            tx.acknowledge(Time(5_260_000), &delivered(2));
+        }
         assert!(!tx.key_pending());
         let pending = tx.frame_budget_at(Time(5_280_000));
         assert_eq!(
