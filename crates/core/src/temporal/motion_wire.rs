@@ -139,3 +139,86 @@ impl Hint {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::{Codec, FrameHeader};
+
+    fn payload() -> Vec<u8> {
+        FrameHeader {
+            codec: Codec::H264,
+            key: false,
+            width: 320,
+            height: 241,
+        }
+        .frame(&[0, 0, 0, 1, 0x61, 7])
+    }
+
+    fn encoded(dx: i32, dy: i32, exclude: Option<Exclusion>) -> (Vec<u8>, Hint) {
+        let mut bytes = payload();
+        let motion = Motion {
+            x: 3,
+            y: 5,
+            width: 310,
+            height: 235,
+            dx,
+            dy,
+        };
+        let hint = Hint {
+            qp: 35,
+            proof: Proof::Moved(Visible { motion, exclude }),
+        };
+        hint.append_motion(&mut bytes);
+        hint.pack(&mut bytes);
+        (bytes, hint)
+    }
+
+    #[test]
+    fn both_lengths_keep_the_original_bitstream_in_each_direction() {
+        let patch = Exclusion {
+            left: 23,
+            top: 44,
+            right: 27,
+            bottom: 111,
+        };
+        for (dx, dy) in [(17, 0), (-1, 0), (0, 35), (0, -27)] {
+            for exclude in [None, Some(patch)] {
+                let (mut bytes, hint) = encoded(dx, dy, exclude);
+                assert_eq!(
+                    bytes.len(),
+                    payload().len() + if exclude.is_some() { 18 } else { 10 }
+                );
+                assert_eq!(Hint::unpack_frame(&mut bytes), Some(hint));
+                assert_eq!(bytes, payload());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_proof_never_alters_decoder_input() {
+        let reversed = Exclusion {
+            left: 29,
+            top: 8,
+            right: 16,
+            bottom: 12,
+        };
+        let (valid, _) = encoded(12, 0, None);
+        let mut key = valid.clone();
+        *key.get_mut(1).unwrap() |= 1;
+        let mut truncated = valid.clone();
+        truncated.truncate(FRAME_HEADER_LEN + 10);
+        for mut bytes in [
+            key,
+            truncated,
+            encoded(0, 0, None).0,
+            encoded(310, 0, None).0,
+            encoded(0, -236, None).0,
+            encoded(12, 0, Some(reversed)).0,
+        ] {
+            let original = bytes.clone();
+            assert_eq!(Hint::unpack_frame(&mut bytes), None);
+            assert_eq!(bytes, original);
+        }
+    }
+}
