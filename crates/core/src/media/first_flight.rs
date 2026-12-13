@@ -3,6 +3,9 @@
 use crate::cc::report::{PacketKind, PacketResult};
 use crate::Time;
 
+mod tail;
+use tail::{TailClock, TailRule};
+
 /// 独立实验中的首图控制器。只有两端协商逐包报告时才启用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlightPolicy {
@@ -52,18 +55,28 @@ impl FlightPolicy {
         matches!(self, Self::Calibrated | Self::CalibratedWide)
     }
 
-    fn follows_progress(self) -> bool {
-        matches!(
-            self,
+    fn tail_rule(self) -> TailRule {
+        match self {
             Self::ShortProgress
-                | Self::ArrivalProgress
-                | Self::BoundedProgress
-                | Self::FreshProgress
-        ) || self.calibrated()
+            | Self::ArrivalProgress
+            | Self::Calibrated
+            | Self::CalibratedWide => TailRule::Expected,
+            Self::BoundedProgress => TailRule::FromSend,
+            Self::FreshProgress => TailRule::FromProgress,
+            Self::Prefix
+            | Self::Reprobe
+            | Self::Deadline
+            | Self::Wire
+            | Self::Paced
+            | Self::ColdLoss
+            | Self::Stalled
+            | Self::Windowed => TailRule::Fixed,
+            Self::ArrivalClock | Self::ShortTrain => TailRule::ReportLag,
+        }
     }
 
     fn measures_train(self) -> bool {
-        self.short_train() || self.follows_progress() || self == Self::ArrivalClock
+        self.tail_rule() != TailRule::Fixed
     }
 
     fn owns_probe(self) -> bool {
@@ -114,34 +127,8 @@ pub(super) struct FirstFlight {
     since: Time,
     remaining: u64,
     deadline: Time,
-    newest_ack: Option<Time>,
-    report_lag: u64,
-    last_arrival: Option<Progress>,
+    tail: TailClock,
     samples: Vec<(Time, Time, u32)>,
-}
-
-/// 对端的到达时间只用于识别新进展。本机报告时刻和预计下一片的时刻同属发送时钟。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Progress {
-    received: Time,
-    reported: Time,
-    expected: Time,
-}
-
-impl Progress {
-    fn protection(self, policy: FlightPolicy, sent: Time, rtt: u64, room: u64) -> u64 {
-        // room 已经扣除正常往返和实测排队。新进展只能使用本次尚可用的时间，
-        // 还要保留一次补洞往返。旧进展不能在每次收到 NACK 时被重新计时。
-        match policy {
-            FlightPolicy::BoundedProgress => self.expected.since(sent).min(room),
-            FlightPolicy::FreshProgress if room <= rtt => 0,
-            FlightPolicy::FreshProgress => {
-                let latest = self.reported.plus(room.saturating_sub(rtt));
-                self.expected.min(latest).since(sent)
-            }
-            _ => self.expected.since(sent),
-        }
-    }
 }
 
 impl FirstFlight {
@@ -163,9 +150,7 @@ impl FirstFlight {
             since: Time::ZERO,
             remaining: wire,
             deadline: Time::ZERO,
-            newest_ack: None,
-            report_lag: 0,
-            last_arrival: None,
+            tail: TailClock::new(policy.tail_rule()),
             samples: Vec::new(),
         }
     }
@@ -237,59 +222,12 @@ impl FirstFlight {
         u128::from(self.remaining) * 8_000_000 <= u128::from(budget) * u128::from(self.pace)
     }
 
-    // 接收端请求所有尚未收到的分片，可能包括仍在路上的尾部。等更晚发的原包
-    // 确实到了再补洞。包串实验在没有更晚证据时参考最近实际回报耗时，
-    // 其中包括发包排队及反馈聚合。只在观察到原片持续交付的实验中额外等待下一片。
     pub fn resend_delay(&self, sent: Time, rtt: u64, room: u64) -> u64 {
-        if self.newest_ack.is_some_and(|at| at > sent) {
-            0
-        } else if self.policy.measures_train() {
-            let delay = self.report_lag.clamp(rtt, rtt.saturating_mul(2));
-            let Some(last) = self.last_arrival else {
-                return delay;
-            };
-            let progress = last.protection(self.policy, sent, rtt, room);
-            delay.max(progress.min(self.deadline.since(sent).saturating_sub(rtt)))
-        } else {
-            rtt
-        }
-    }
-
-    fn observe_delivery(&mut self, now: Time, results: &[PacketResult]) {
-        if self.policy.follows_progress() {
-            let latest = results
-                .iter()
-                .filter(|r| r.sent.frame == Some(1) && r.sent.kind == PacketKind::Media)
-                .filter_map(|r| r.recv_time)
-                .max();
-            if let Some(at) = latest {
-                if self.last_arrival.is_none_or(|prior| at > prior.received) {
-                    // 将等待时限固定在进展发生时。重复或过期的反馈不能修改旧时限。
-                    let wire = u64::try_from(crate::proto::MAX_DATAGRAM).unwrap_or(1200);
-                    let interval = wire.saturating_mul(8_000_000) / self.pace.max(1);
-                    self.last_arrival = Some(Progress {
-                        received: at,
-                        reported: now,
-                        expected: now.plus(interval),
-                    });
-                }
-            }
-        }
-        let ack = results
-            .iter()
-            .filter(|r| r.sent.frame == Some(1) && r.recv_time.is_some())
-            .map(|r| r.sent.send_time)
-            .max();
-        if self.policy.measures_train() && ack > self.newest_ack {
-            if let Some(at) = ack {
-                self.report_lag = now.since(at);
-            }
-        }
-        self.newest_ack = self.newest_ack.max(ack);
+        self.tail.delay(sent, rtt, room, self.deadline)
     }
 
     pub fn report(&mut self, now: Time, results: &[PacketResult]) {
-        self.observe_delivery(now, results);
+        self.tail.observe(now, results, self.pace);
         if self.policy == FlightPolicy::Prefix && self.pace >= self.ceiling {
             return;
         }
@@ -719,7 +657,7 @@ mod tests {
         flight.report(Time(1_094_377), &repairs[6..]);
         assert_eq!(flight.pace, 276_657);
         assert_eq!(flight.remaining, 254_131);
-        assert_eq!(flight.newest_ack, None);
+        assert_eq!(flight.tail.newest_ack, None);
         flight.report(Time(1_140_000), &repairs);
         assert_eq!(flight.pace, 276_657);
     }
@@ -855,7 +793,7 @@ mod tests {
         let mut batch = report(52_000);
         batch[0].sent.kind = PacketKind::Retransmit;
         flight.report(Time(190_000), &batch[..1]);
-        assert_eq!(flight.last_arrival, None);
+        assert_eq!(flight.resend_delay(Time::ZERO, 51_000, u64::MAX), 102_000);
         flight.report(Time(2_996_000), &batch[1..2]);
         assert_eq!(
             flight.resend_delay(Time(10_000), 51_000, u64::MAX),
