@@ -117,7 +117,7 @@ flowchart LR
 
 五组的实显事件身份和时刻均与 ff819f5 一致。分别用两版 trace 的 `--temporal --departures --encode` 重放六场延长输入，逐场比较 pacing.csv、arrivals.csv、feedback.csv 和 opportunities.csv，四种记录逐字节相同，共 11,182 条发包记录。encode.log 含实际 CPU 耗时，不能据仿真时刻声称计算开销相同。
 
-45 场留下 03598、07304、08303 三条轨迹各一次拖动和滚动的阶段末态退化。其余可比项持平或改善。延长组的切窗仍需两秒以上，六场只有两场在 500 ms 内达到 38 dB。拒绝合入。
+45 场留下 03598、07304、08303 三条轨迹各一次拖动和滚动的阶段末态退化。其余可比项持平或改善。另有下节详述的一次会话错误。延长组的切窗仍需两秒以上，六场只有两场在 500 ms 内达到 38 dB。拒绝合入。
 
 ```bash
 d=docs/roadmap/evidence/2026-12-13/h264
@@ -125,4 +125,48 @@ for group in early static tail shift actions; do
   python3 -IB scripts/paired_frame_display.py "$d"/{ff819f5,20e7ad7}-$group-frames.csv.gz
   python3 -IB scripts/paired_frame_display.py "$d"/{a1d9ec5,20e7ad7}-$group-frames.csv.gz
 done
+```
+
+## 核对会话级错误和实显开销
+
+前表的“退步”只计可比阶段指标。a1d9ec5 和 20e7ad7 另有一个会话错误，03598 首次达 36 dB 后一拍切窗（`9c639434f15f1d96`）。session_bad 在三行重复，phase_diagnostics 将它单列为 decode_error。没有新增实显差异也要拒绝。检查报告时须逐项列出 worse、decode_error、no_picture 与 missing，不能只汇总 worse。
+
+[03613ac 暂缓增强](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/03613ac) 将编码过程中又有输入的事实用一位带给接收端。已连续平移且更新被后继采集追过时，继续更新未融合基准，但不对运动区二次增强。在动作 45 场，六个末态分差消失，同时仍有上述错误和 33 项缺值。相对 20e7ad7，动作组 37 张中间帧下降，延长组 7 张全部下降，05604 拖动第 45 帧从 39.179 降至 24.962 dB。延长组对主版退步由 23 增至 25 项。拒绝使用。
+
+等长增强与暂缓增强都假定显示端仅调整旧位置的细节就能兼顾清晰度和时效。三个参与者中，采集端知道源又变了，发送端决定下一幅画面何时能走，接收端只掌握已经送达的像素。撤销让接收端替新采集承担进度的做法。逐帧确认停手后实际显示的采集版本，另查发送时机和编码机会。不得在显示端猜测尚未到达的新位置。
+
+[8d67084 按连续区间重建](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/8d67084) 从 20e7ad7 单独出发。只在矩形、重合区、遮挡或质量变化处分段，连续相等的基准只记一个终点和质量。1440×900 整幅横移 8 像素时，状态由 1,296,000 项减为 1,800 项，逐像素核对结果。五组阶段表和逐帧表都与 20e7ad7 逐字节相同，包括尚未修复的坏帧。多段交错时空间随区间数变化，不能用整条平移的压缩比推算整场内存。
+
+[三轮交错实测](evidence/2026-12-13/h264/8d67084-cpu.csv)在同一台 Linux 云机上固定 CPU 0，nice 10。每次运行合并两场 00309 延长拖动和滚动，依次轮换首跑版本。CPU 为 wait4 的用户加系统时间，接收分段来自 PEERDESK_E2E_PROFILE，含收齐及解码、重建，遇到调度会有噪声。下表为中位数，不能外推真机。
+
+|实验标识|算法提交|进程 CPU 秒|接收解码分段 ms|峰值常驻内存 KiB|
+|---|---|---:|---:|---:|
+|region3|ff819f5|6.379|1,625|160,060|
+|edge1|20e7ad7|6.328|1,697|169,124|
+|spans1|8d67084|6.065|1,169|166,560|
+
+[3f91fa9 失败回放](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/3f91fa9)加载相同 03598 世界，300 次采集分成静止 170、切窗 30、静止 100。普通路径在没有可接参考时跳过一次。紧凑帧头依赖邻帧提供尺寸，在缺少参考时却把未经展开的前缀交给普通解析器，误记坏帧一次。
+
+[7dc5c01](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/7dc5c01) 先检查紧凑增量标记、长度、QP、参考号和已接受的上一帧。确实缺少紧邻参考时按原路径跳过，不交给解码器、不确认送达。其他不合法的帧头仍走原有错误处理。上面的回放恢复为坏帧 0、跳过 1，发送帧数、关键帧数和恢复次数保持一致。定向核心 34 项、端到端 2 项通过。五组共 89 场、3,182 张实显与 20e7ad7 的逐帧表逐字节一致，所有会话坏帧为 0。动作组仍退 6 项、缺 33 项。移时组有 12 个无实显阶段和 60 项缺值。延长组退 23 项、缺 1 项。未通过双重门槛。
+
+```mermaid
+flowchart TD
+    A["重组后按参考顺序处理"] --> B{"合法紧凑增量标记且参考号紧邻？"}
+    B -->|否| C["普通帧头校验或拒绝不合法前缀"]
+    B -->|是| D{"参考已经接入当前解码链？"}
+    D -->|否| E["缺参考，计跳过，不确认送达"]
+    D -->|是| F["取邻帧尺寸，核实几何并还原前缀"]
+    F --> C
+    C -->|错误| G["计坏帧，不确认送达"]
+    C -->|可解| H["按序解码，重建和提交分开"]
+```
+
+```bash
+d=docs/roadmap/evidence/2026-12-13/h264
+for group in early static tail shift actions; do
+  python3 -IB scripts/paired_frame_display.py "$d"/{20e7ad7,7dc5c01}-$group-frames.csv.gz
+done
+tmp=$(mktemp -d)
+python3 -IB scripts/frame_interactions.py "$tmp/tail" --observe-tail
+PEERDESK_E2E_PROFILE=1 taskset -c 0 nice -n 10 "$bin/desktop_metrics" --temporal "$tmp"/tail/*00309*{dragging,scrolling}.world
 ```
