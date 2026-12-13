@@ -88,6 +88,44 @@ const KEEP_US: u64 = 3_000_000;
 /// 等会话取走的测量记录最多攒这么多条（会话每次处理完反馈就取，不记录的场合没人取，不能无限长）。
 const MEASURES_MAX: usize = 2_048;
 
+// 只在等长探测包上观察到达间隔，不增加每个画面分片的处理开销。
+#[derive(Debug, Clone, Default)]
+struct ProbeTrain {
+    span: Span,
+    gaps: Option<(u64, u64)>,
+}
+
+impl ProbeTrain {
+    fn recording(&mut self, at: Option<Time>) -> &mut Span {
+        if let Some((last, now)) = self.span.last_recv.zip(at) {
+            let gap = now.since(last);
+            let (short, long) = self.gaps.get_or_insert((gap, gap));
+            *short = (*short).min(gap);
+            *long = (*long).max(gap);
+        }
+        &mut self.span
+    }
+
+    // 按全部间隔计算波动范围，最多只容许一个最小可测时间窗的误差。
+    // 匀速探测没有这项余量。逐包测得的原始速率仍按完整跨度上报。
+    fn overlaps(&self, capacity_bps: u64) -> bool {
+        let Some(((short, long), (first, last))) =
+            self.gaps.zip(self.span.first_recv.zip(self.span.last_recv))
+        else {
+            return false;
+        };
+        let count = u64::from(self.span.arrived.saturating_sub(1));
+        let variation = long
+            .saturating_sub(short)
+            .saturating_mul(count)
+            .min(MIN_SPAN_US);
+        let shortest = last.since(first).saturating_sub(variation);
+        variation > 0
+            && u128::from(self.span.received) * 8_000_000 * 1000
+                >= u128::from(capacity_bps) * u128::from(DROP_PERMILLE) * u128::from(shortest)
+    }
+}
+
 /// 一帧发出和到达的记录。
 #[derive(Debug, Clone, Copy, Default)]
 struct Span {
@@ -212,7 +250,7 @@ pub struct FrameCc {
     samples: u64,
     frames: BTreeMap<u32, Span>,
     /// 探测组（起步、静止时的探测串）：和帧一样，一组就是一次测量。探测组号不和帧号混。
-    probes: BTreeMap<u32, Span>,
+    probes: BTreeMap<u32, ProbeTrain>,
     /// 测完的探测组：(组号, 收包速率 bps)，等发送端取走（起步探测据此判断要不要接着往上探）。
     probe_results: Vec<(u32, u64)>,
     /// 上次取走之后测完的帧里最大的下界（bps，见 [`RateEstimator::take_frame_bound`]）。
@@ -545,13 +583,15 @@ impl FrameCc {
         let finished: Vec<u32> = self
             .probes
             .iter()
-            .filter(|(_, s)| {
+            .filter(|(_, p)| {
+                let s = &p.span;
                 s.resolved >= s.sent && s.last_send.is_some_and(|t| now.since(t) >= PROBE_SETTLE_US)
             })
             .map(|(&id, _)| id)
             .collect();
         for id in finished {
-            if let Some(span) = self.probes.remove(&id) {
+            if let Some(probe) = self.probes.remove(&id) {
+                let span = probe.span;
                 if let Some(recv) = span.last_recv.zip(span.first_recv).map(|(l, f)| l.since(f)) {
                     if recv > 0 && span.received > 0 {
                         self.probe_results
@@ -560,7 +600,18 @@ impl FrameCc {
                 }
                 let before = (self.capacity_bps, self.jitter_us);
                 // 探测串量得准：收得比估计快时直接推上去（不受一次 1.5 倍的限制）
-                let result = self.classify(&span);
+                // 没有先前容量样本时第一个下降样本权重为 100%。对无损短串，
+                // 若间隔抖动覆盖降档边界，则保留实测结果，等明确的容量证据。
+                let result = match self.classify(&span) {
+                    Ok(Sample::Capacity(..))
+                        if self.samples == 0
+                            && span.lost == 0
+                            && probe.overlaps(self.capacity_bps) =>
+                    {
+                        Err(UnusedWhy::Jitter)
+                    }
+                    other => other,
+                };
                 match result {
                     Ok(Sample::AtLeast(b)) => self.on_sample(Sample::Probed(b)),
                     Ok(other) => self.on_sample(other),
@@ -621,11 +672,12 @@ impl RateEstimator for FrameCc {
             self.probes
                 .entry(id)
                 .or_default()
+                .span
                 .sent_at(now, u64::MAX, packet.size);
             while let Some((&old, s)) = self.probes.first_key_value() {
-                if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
-                    if let Some(span) = self.probes.remove(&old) {
-                        self.note_expired(now, true, old, &span);
+                if s.span.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
+                    if let Some(p) = self.probes.remove(&old) {
+                        self.note_expired(now, true, old, &p.span);
                     }
                 } else {
                     break;
@@ -676,7 +728,7 @@ impl RateEstimator for FrameCc {
                 (PacketKind::Probe(id), _) => self
                     .probes
                     .get_mut(&id)
-                    .map(|s| (ServiceSource::Probe(id), s)),
+                    .map(|probe| (ServiceSource::Probe(id), probe.recording(p.recv_time))),
                 (PacketKind::Media, Some(frame)) => self
                     .frames
                     .get_mut(&frame)
@@ -1498,6 +1550,58 @@ mod tests {
         // 之后正常的帧照样测得出来
         frame(&mut c, 1, 20, 480, 480, None);
         assert_eq!(c.capacity_bps(), 3_000_000);
+    }
+
+    fn probe_with_gaps(cc: &mut FrameCc, id: u32, gaps: [u64; 7]) {
+        let start = Time(u64::from(id) * 1_000_000);
+        let mut at = start.plus(100_000);
+        let mut results = Vec::new();
+        for (seq, delta) in (0_u32..).zip(std::iter::once(0).chain(gaps)) {
+            let sent = SentPacket {
+                seq: id * 8 + seq,
+                send_time: start.plus(u64::from(seq) * 3_428),
+                size: 1_200,
+                kind: PacketKind::Probe(id),
+                frame: None,
+            };
+            cc.on_sent(sent.send_time, &sent);
+            at = at.plus(delta);
+            results.push(PacketResult {
+                sent,
+                recv_time: Some(at),
+            });
+        }
+        cc.on_report(at.plus(90_000), &results, 180_000);
+    }
+
+    #[test]
+    fn a_borderline_first_probe_keeps_the_measurement_without_cutting_on_jitter() {
+        let mut cc = FrameCc::new(Profile::STABLE, 1_000_000, 100_000, 30_000_000);
+        probe_with_gaps(
+            &mut cc,
+            1,
+            [13_750, 14_250, 13_750, 14_000, 14_000, 14_000, 14_000],
+        );
+        assert_eq!(
+            cc.take_probe_result(),
+            Some((1, 8_400 * 8_000_000_u64 / 97_750))
+        );
+        assert_eq!(cc.capacity_bps(), 1_000_000);
+        assert_eq!(cc.take_measures().len(), 1);
+        probe_with_gaps(&mut cc, 2, [20_000; 7]);
+        assert_eq!(cc.capacity_bps(), 480_000);
+    }
+
+    #[test]
+    fn uniform_and_clearly_slow_first_probes_still_lower_capacity() {
+        for gaps in [
+            [14_000; 7],
+            [14_000, 14_000, 18_000, 15_000, 18_000, 16_000, 16_000],
+        ] {
+            let mut cc = FrameCc::new(Profile::STABLE, 1_000_000, 100_000, 30_000_000);
+            probe_with_gaps(&mut cc, 1, gaps);
+            assert!(cc.capacity_bps() < 700_000);
+        }
     }
 
     /// 发一个探测串（`packets` 个 1200 字节的包，发送间隔 `send_gap_us`、到达间隔 `recv_gap_us`），

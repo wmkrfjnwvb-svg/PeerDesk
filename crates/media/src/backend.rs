@@ -325,6 +325,9 @@ pub trait EncoderBackend: Send + std::fmt::Debug {
     /// 后端不接受这组值（[`BackendError::Rejected`]，状态不变）；或者编码器出错（[`BackendError::Failed`]，已复位）。
     fn set_rates(&mut self, rates: Rates) -> Result<(), BackendError>;
 
+    /// 仅原尺寸核验会话在初次配置前请求保留静态残差。未实现的后端使用原有策略。
+    fn enable_static_detail(&mut self) {}
+
     /// 认不认这一帧显卡画面（[`Inputs::gpu`] 为真的后端才可能认；例如要在同一块显卡上）。
     fn accepts(&self, _frame: &dyn GpuFrame) -> bool {
         false

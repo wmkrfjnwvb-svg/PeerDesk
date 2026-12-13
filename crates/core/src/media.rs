@@ -7,6 +7,10 @@
 //! - 接收端：重组分片，只把解得了的帧交给解码器（缺了参考帧就等关键帧，不显示花屏），
 //!   生成反馈。
 
+mod early_reports;
+mod first_flight;
+use first_flight::{FirstFlight, Start};
+
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::adaptive::{DelayTracker, DeliveryLog, Feedback, Profile};
@@ -593,6 +597,7 @@ pub struct MediaSender {
     /// 已发出、还没有定论的帧：(帧号, 发出时间, 线上字节数)。
     unacked: VecDeque<(u32, Time, u64)>,
     last_frame: u32,
+    startup: Start,
     last_key: u32,
     stats: SenderStats,
     /// 还没有定论的帧的数据分片，留着重传。
@@ -690,6 +695,7 @@ impl MediaSender {
             refine: false,
             unacked: VecDeque::new(),
             last_frame: 0,
+            startup: Start::Off,
             last_key: 0,
             stats: SenderStats::default(),
             recent: VecDeque::new(),
@@ -778,6 +784,9 @@ impl MediaSender {
         // （探测包不算：它不是应用要发的量，算进去的话一组探测就把“应用受限”顶掉、接着的一轮被中止）
         if !matches!(out.kind, PacketKind::Probe(_)) {
             self.alr.on_sent(now, size);
+            if let Start::Sending(flight) = &mut self.startup {
+                flight.last_wire = Some(now);
+            }
         }
         if let PacketKind::Probe(id) = out.kind {
             let p = &mut self.stats.probes;
@@ -877,6 +886,15 @@ impl MediaSender {
             self.idle_verdict(ProbeVerdict::TimedOut, "到时间没有结果");
         }
         if self.idle_probe && self.next_probe.is_some_and(|t| now >= t) {
+            // 编码完成不代表节奏器已发空。只在真正发生冲突时按最后一个实发包
+            // 重排计时器。没有后续发送时，丢失 ACK 也不能永久阻止空闲探测。
+            if let Start::Sending(flight) = &self.startup {
+                let due = flight.idle_deadline(IDLE_PROBE_FIRST_US);
+                if due.is_some_and(|at| at > now) {
+                    self.next_probe = due;
+                    return;
+                }
+            }
             self.stats.probes.idle_sent = self.stats.probes.idle_sent.saturating_add(1);
             self.probing_at = now;
             self.probing_late = false;
@@ -1072,6 +1090,10 @@ impl MediaSender {
         let Some(p) = self.start_probe.take() else {
             return;
         };
+        if self.last_frame == 1 && matches!(self.startup, Start::Delivered) && p.best_bps != 0 {
+            // 留一个反馈往返让探测尾包排空，在确定队列可用前不抢发大补帧。
+            self.startup = Start::Draining(now.plus(self.rtt_us));
+        }
         let took = p.started.map_or(0, |t| now.since(t) / 1000);
         if p.best_bps == 0 {
             self.event(format!(
@@ -1111,10 +1133,23 @@ impl MediaSender {
         self.pending_probe.take().into_iter().collect()
     }
 
+    /// 有逐包反馈才能在首幅 H.264 发送途中调整节奏。握手失败或已开流则维持原路径。
+    pub fn start_native(&mut self) {
+        if self.reports && self.last_frame == 0 && self.codec == Codec::H264 {
+            self.scale = ScalePolicy::full();
+            self.startup = Start::Armed;
+        }
+    }
+
     /// 节奏器的发送速率：网络控制器给的（目标的 1.1 倍）；老的估计器按老规则（`legacy_pacing` 是
     /// `PEERDESK_PACE` 开关，见 [`crate::pacer::rate_for`]）。
     #[must_use]
     pub fn pacing_bps(&self, legacy_pacing: bool) -> u64 {
+        if let Start::Sending(flight) = &self.startup {
+            if self.last_frame == 1 && self.key_pending() {
+                return flight.pace;
+            }
+        }
         self.rate
             .pacing_bps()
             .filter(|_| self.reports)
@@ -1299,7 +1334,17 @@ impl MediaSender {
             .encoder
             .as_ref()
             .map_or(self.refine, |e| e.wants_refine());
-        encoder || !self.notes.0.is_empty() || self.scale_up
+        // 合格的首图已送达，等正在进行的起步测量结束后再细化。
+        // 只延后静止补帧，画面变化、解码恢复、尺寸变化和用户输入照常触发。
+        let measuring = self.last_frame == 1
+            && match self.startup {
+                Start::Delivered => self
+                    .start_probe
+                    .is_some_and(|probe| probe.started.is_some()),
+                Start::Draining(until) => self.clock < until,
+                Start::Sending(_) | Start::Off | Start::Armed => false,
+            };
+        (encoder && !measuring) || !self.notes.0.is_empty() || self.scale_up
     }
 
     /// 网络画像。
@@ -1332,6 +1377,9 @@ impl MediaSender {
     }
 
     fn lost(&mut self, frame_id: u32) {
+        if frame_id == 1 {
+            self.startup = Start::Off;
+        }
         if let Some(ring) = &mut self.stage_identities {
             ring.cancel(frame_id);
         }
@@ -1668,6 +1716,18 @@ impl MediaSender {
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
         let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
+        if let Start::Armed = self.startup {
+            let bytes = wire_total.saturating_add(HEADER_LEN.saturating_mul(out.len()));
+            let flight = FirstFlight::new(
+                u64::try_from(bytes).unwrap_or(u64::MAX),
+                job.link_bps,
+                self.cfg.max_bps,
+            )
+            .with_capture_time(job.started)
+            .initial_window(self.rtt_us, self.cfg.start_bps);
+            self.event(format!("首图探测：{bytes} B，起步 {} bps", flight.pace));
+            self.startup = Start::Sending(flight);
+        }
         self.unacked
             .push_back((frame_id, now, u64::try_from(wire_total).unwrap_or(u64::MAX)));
         self.stats.frames = self.stats.frames.saturating_add(1);
@@ -1736,11 +1796,22 @@ impl MediaSender {
         };
         if let Some(report) = report {
             let results = self.history.resolve(&report);
+            if let Start::Sending(flight) = &mut self.startup {
+                let before = flight.pace;
+                flight.report(now, &results);
+                let after = flight.pace;
+                if before != after {
+                    self.event(format!("首图探测：{before} → {after} bps"));
+                }
+            }
             self.rate.on_report(now, &results, self.rtt_us);
             self.drain_notes(now);
             self.take_probe_results(now);
         }
         self.observe(now, &feedback, ext);
+        if matches!(self.startup, Start::Sending(_)) && !self.key_pending() {
+            self.startup = Start::Delivered;
+        }
         // 容量测量已由估计器处理；先执行真实 ACK/loss，再决定本次触发是否获准探测。
         if let Some(bound) = self.rate.take_frame_bound() {
             self.on_frame_bound(now, bound);
@@ -1818,7 +1889,19 @@ impl MediaSender {
                     self.stats.resend_unsent = self.stats.resend_unsent.saturating_add(1);
                     false
                 }
-                Some(at) if now.since(at) < self.resend_after_us() => {
+                Some(at)
+                    if now.since(at)
+                        < self.resend_after_us().saturating_add(match &self.startup {
+                            Start::Sending(flight) if frame == 1 => {
+                                flight.resend_delay(at, self.rtt_us)
+                            }
+                            Start::Sending(_)
+                            | Start::Delivered
+                            | Start::Draining(_)
+                            | Start::Off
+                            | Start::Armed => 0,
+                        }) =>
+                {
                     self.stats.resend_skipped = self.stats.resend_skipped.saturating_add(1);
                     false
                 }
@@ -1979,7 +2062,11 @@ impl MediaSender {
         };
         // 还没开始起步探测就看到明显丢包：不探（有丢包的链路上探测结果不准，码率一下提上去之后在丢包里来回降：
         // 微软轨迹 ms-02560，8 Mbps、12% 随机丢包，卡顿 0 → 3 次）
-        if self.start_probe.is_some_and(|p| p.started.is_none())
+        // 原尺寸首图发送期间，接收端会更正乱序缺口。整帧有结论前，保留实时反馈，
+        // 但不据此永久取消探测或切换画像。关键帧在途时 on_frame_bound 本身禁止启动探测。
+        let partial_start = matches!(self.startup, Start::Sending(_)) && feedback.floor == 0;
+        if !partial_start
+            && self.start_probe.is_some_and(|p| p.started.is_none())
             && feedback.loss_permille >= FEC_FROM_LOSS_PERMILLE
         {
             self.start_probe = None;
@@ -2011,7 +2098,9 @@ impl MediaSender {
         self.last_obs = Some(obs);
         let delivered = self.latest_idle_delivery(now, feedback);
         self.acknowledge(now, feedback);
-        self.adapt_profile(feedback.loss_permille);
+        if !partial_start {
+            self.adapt_profile(feedback.loss_permille);
+        }
         // 画面停下了：半分辨率时在后台送原尺寸的关键帧（补清晰）
         let key_pending = self.key_pending();
         if self
@@ -2214,6 +2303,7 @@ pub struct MediaReceiver {
     /// 发到达报告（双方都支持 [`crate::proto::Caps::TRANSPORT_CC`]）。
     reports: bool,
     arrivals: ArrivalRecorder,
+    early_reports: Option<early_reports::EarlyReports>,
     /// 反馈里的探测结果带组号（见 [`Self::set_probe_ids`]）。
     probe_ids: bool,
 }
@@ -2251,6 +2341,7 @@ impl MediaReceiver {
             last_feedback: None,
             reports: false,
             arrivals: ArrivalRecorder::new(),
+            early_reports: None,
             probe_ids: false,
         }
     }
@@ -2258,6 +2349,16 @@ impl MediaReceiver {
     /// 打开到达报告（握手时双方都支持 [`crate::proto::Caps::TRANSPORT_CC`]）。
     pub fn set_reports(&mut self, on: bool) {
         self.reports = on;
+        if !on {
+            self.early_reports = None;
+        }
+    }
+
+    /// 首图实验。只有已经启用逐包报告时才为第一幅图留一段重叠历史。
+    pub fn protect_startup_reports(&mut self) {
+        if self.reports && self.last_feedback.is_none() {
+            self.early_reports = Some(early_reports::EarlyReports::default());
+        }
     }
 
     /// 计数。
@@ -2382,6 +2483,9 @@ impl MediaReceiver {
         self.tracker.on_packet(now, send_time, seq, body.len());
         if self.reports {
             self.arrivals.on_packet(now, seq);
+            if let Some(window) = &mut self.early_reports {
+                window.record(seq);
+            }
         }
         // 探测用的填充包：记到达时间；开头 4 字节是组号，按组测包串速率（见 Caps::PROBE_TRAIN），
         // 第 9–12 字节是这一组一共几个包（老版本发的是 0：不知道）
@@ -2501,6 +2605,17 @@ impl MediaReceiver {
         }
         if self.reports {
             let report = self.arrivals.report();
+            let extra = self
+                .early_reports
+                .as_mut()
+                .zip(report.as_ref())
+                .and_then(|(history, current)| history.extend(&feedback, &nacks, current));
+            if feedback.floor != 0 {
+                self.early_reports = None;
+            }
+            if let Some(packet) = extra {
+                return packet;
+            }
             return encode_feedback_v2(&feedback, &nacks, report.as_ref());
         }
         let ext = self.metrics.report();
@@ -2534,7 +2649,11 @@ impl MediaReceiver {
             floor,
             delivered,
             queue_delay_us: sample.queue_delay_us,
-            loss_permille: sample.loss_permille,
+            loss_permille: self
+                .early_reports
+                .as_ref()
+                .and_then(early_reports::EarlyReports::loss)
+                .unwrap_or(sample.loss_permille),
             recv_bytes_per_s: sample.recv_bytes_per_s,
         };
         self.last_feedback = Some(feedback);
@@ -2556,6 +2675,131 @@ mod tests {
 
     mod idle_restore;
     mod stage_feedback;
+
+    #[test]
+    fn native_start_requires_reports_h264_and_an_empty_stream() {
+        let mut stream = MediaSender::detached(cfg(), Codec::H264);
+        stream.set_reports(false);
+        stream.start_native();
+        assert!(matches!(stream.startup, Start::Off));
+        stream.set_reports(true);
+        stream.start_native();
+        assert!(matches!(stream.startup, Start::Armed));
+
+        let mut late = MediaSender::detached(cfg(), Codec::H264);
+        late.set_reports(true);
+        late.last_frame = 1;
+        late.start_native();
+        assert!(matches!(late.startup, Start::Off));
+    }
+
+    #[test]
+    fn a_delivered_native_start_only_holds_idle_detail_until_capacity_is_known() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        tx.set_reports(true);
+        tx.set_start_probe(true);
+        tx.refine = true;
+        tx.last_frame = 1;
+        tx.startup = Start::Delivered;
+        assert!(tx.wants_frame());
+        tx.start_probe.as_mut().unwrap().started = Some(Time(1));
+        assert!(!tx.wants_frame());
+        assert!(
+            tx.frame_gate(Time(50_000), true, false),
+            "用户画面变化必须放行"
+        );
+        tx.scale_up = true;
+        assert!(tx.wants_frame());
+        tx.scale_up = false;
+        tx.last_frame = 2;
+        assert!(tx.wants_frame());
+        tx.last_frame = 1;
+        tx.set_start_probe(false);
+        assert!(tx.wants_frame());
+    }
+
+    #[test]
+    fn a_slow_first_picture_is_not_an_idle_link() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_reports(true);
+        tx.set_idle_probe(true);
+        let packets = tx
+            .on_frame(Time::ZERO, &Screen::new(16, 16, 3), true, 40_000)
+            .unwrap();
+        let mut flight = FirstFlight::new(233_714, 700_000, 30_000_000)
+            .with_capture_time(Time::ZERO)
+            .initial_window(180_000, 1_000_000);
+        let sample: Vec<_> = (0..8_u32)
+            .map(|seq| crate::cc::report::PacketResult {
+                sent: SentPacket {
+                    seq,
+                    frame: Some(1),
+                    kind: PacketKind::Media,
+                    size: 1_190,
+                    send_time: Time(u64::from(seq) * 10_000),
+                },
+                recv_time: Some(Time(100_000 + u64::from(seq) * 13_600)),
+            })
+            .collect();
+        flight.report(Time(400_000), &sample);
+        tx.startup = Start::Sending(flight);
+        let sent = Time(IDLE_PROBE_FIRST_US - 1);
+        tx.on_packet_sent(sent, 0, &packets[0]);
+        tx.on_tick(Time(IDLE_PROBE_FIRST_US));
+        assert!(tx.take_probes().is_empty(), "原片还在发，不应追加空闲探测");
+        tx.startup = Start::Delivered;
+        tx.on_tick(sent.plus(IDLE_PROBE_FIRST_US - 1));
+        assert!(tx.take_probes().is_empty());
+        tx.on_tick(sent.plus(IDLE_PROBE_FIRST_US));
+        assert_eq!(tx.take_probes().len(), 1, "真正空闲后仍能探测");
+    }
+
+    #[test]
+    fn reordered_startup_packets_only_cancel_probing_if_the_gap_survives_ack() {
+        for final_loss in [0, 15] {
+            let mut tx = MediaSender::detached(cfg(), Codec::H264);
+            tx.set_reports(true);
+            tx.set_start_probe(true);
+            tx.startup = Start::Sending(FirstFlight::new(233_714, 700_000, 30_000_000));
+            let partial = Feedback {
+                loss_permille: 15,
+                ..Feedback::default()
+            };
+            tx.on_feedback(Time(711_126), &partial);
+            tx.on_feedback(Time(730_513), &partial);
+            assert!(tx.start_probing());
+            assert_eq!(tx.profile(), &Profile::STABLE);
+            tx.on_feedback(
+                Time(771_244),
+                &Feedback {
+                    floor: 1,
+                    delivered: 1,
+                    loss_permille: final_loss,
+                    ..partial
+                },
+            );
+            assert_eq!(tx.start_probing(), final_loss == 0);
+        }
+    }
+
+    #[test]
+    fn a_probe_drain_ends_at_one_round_trip_and_never_blocks_motion() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        tx.set_reports(true);
+        tx.set_start_probe(true);
+        tx.startup = Start::Delivered;
+        tx.last_frame = 1;
+        tx.rtt_us = 180_000;
+        tx.refine = true;
+        let probe = tx.start_probe.as_mut().unwrap();
+        probe.best_bps = 18_000_000;
+        probe.started = Some(Time(1));
+        tx.finish_start_probe(Time(1_000_000));
+        assert!(tx.frame_gate(Time(1_179_999), true, false));
+        assert!(!tx.wants_frame());
+        tx.touch(Time(1_180_000));
+        assert!(tx.wants_frame());
+    }
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。
     struct HugeEncoder;

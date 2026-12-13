@@ -38,6 +38,7 @@ pub struct OpenH264Backend {
     /// 编码器现在用的每层固定 QP（没变就不再设，省一次取参数、设参数）。
     layer_qp: Option<u8>,
     rates: Rates,
+    static_detail: bool,
     /// 测试只替换本实例的 QP 设置步骤，真实编码和 submit 路径照常执行。
     #[cfg(test)]
     qp_setter: Option<fn(&mut Encoder, u8) -> bool>,
@@ -87,6 +88,7 @@ impl OpenH264Backend {
             first: true,
             layer_qp: None,
             rates: Rates { bps: 0, fps: 1 },
+            static_detail: false,
             #[cfg(test)]
             qp_setter: None,
         }
@@ -102,6 +104,10 @@ impl OpenH264Backend {
 
     /// 打开编码器：关掉 openh264 自己的码控，每帧的 QP 由调用方定。
     fn open(rates: Rates) -> Result<Encoder, BackendError> {
+        Self::open_with_complexity(rates, Complexity::Low)
+    }
+
+    fn open_with_complexity(rates: Rates, complexity: Complexity) -> Result<Encoder, BackendError> {
         let bps = u32::try_from(rates.bps).unwrap_or(u32::MAX);
         let fps = u16::try_from(rates.fps).unwrap_or(u16::MAX);
         let config = EncoderConfig::new()
@@ -119,7 +125,7 @@ impl OpenH264Backend {
             .qp(QpRange::new(qp::MIN_QP, qp::MAX_QP))
             // 级别决定码率上限；不指定时按分辨率自动选，小画面的上限很低。
             .level(Level::Level_5_2)
-            .complexity(Complexity::Low)
+            .complexity(complexity)
             .debug(false);
         Encoder::with_api_config(OpenH264API::from_source(), config)
             .map_err(|e| BackendError::Failed(format!("创建 H.264 编码器失败：{e}")))
@@ -145,7 +151,12 @@ impl EncoderBackend for OpenH264Backend {
         self.first = true;
         self.layer_qp = None;
         self.rates = rates;
-        self.enc = Some((size.0, size.1, Self::open(rates)?));
+        let encoder = if self.static_detail {
+            Self::open_with_complexity(rates, Complexity::High)?
+        } else {
+            Self::open(rates)?
+        };
+        self.enc = Some((size.0, size.1, encoder));
         Ok(Reconfigured {
             rebuilt: true,
             keyframe_next: true,
@@ -156,6 +167,10 @@ impl EncoderBackend for OpenH264Backend {
         // 码控关着，码率、帧率只在打开时用来填静态参数：记下来，下次重建时用，现在什么都不用动
         self.rates = rates;
         Ok(())
+    }
+
+    fn enable_static_detail(&mut self) {
+        self.static_detail = true;
     }
 
     fn submit(&mut self, input: FrameInput<'_>, ask: FrameAsk) -> Result<Submitted, BackendError> {
