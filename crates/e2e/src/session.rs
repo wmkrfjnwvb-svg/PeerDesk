@@ -723,6 +723,8 @@ impl<'a> Pair<'a> {
                 at_us: now.micros(),
                 video_frame,
                 effective_fps: self.tx.fps(),
+                limits: self.tx.fps_limits(),
+                transport_ready: slot.transport().is_none(),
                 decision: motion::decision(slot.decision()),
                 wall_us: None,
                 budget: None,
