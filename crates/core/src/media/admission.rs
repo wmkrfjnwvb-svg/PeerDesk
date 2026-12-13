@@ -63,7 +63,7 @@ pub enum Decision {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Opportunity {
-    pub wanted: bool,
+    pub demand: Demand,
     pub due: bool,
     pub encoding: bool,
     pub pacer_busy: bool,
@@ -134,7 +134,7 @@ impl Opportunity {
     pub fn decision(self) -> Decision {
         if self.encoding {
             Decision::Encoding
-        } else if !self.wanted {
+        } else if !self.demand.wanted() {
             Decision::Unchanged
         } else if !self.due {
             Decision::Cadence
@@ -150,7 +150,10 @@ mod tests {
 
     fn ready() -> Opportunity {
         Opportunity {
-            wanted: true,
+            demand: Demand {
+                changed: true,
+                ..Demand::default()
+            },
             due: true,
             encoding: false,
             pacer_busy: false,
@@ -208,10 +211,10 @@ mod tests {
     fn a_blocked_transport_does_not_explain_an_absent_frame() {
         let mut input = ready();
         input.pacer_busy = true;
-        input.wanted = false;
+        input.demand.changed = false;
         input.due = false;
         assert_eq!(input.decision(), Decision::Unchanged);
-        input.wanted = true;
+        input.demand.changed = true;
         assert_eq!(input.decision(), Decision::Cadence);
         assert_eq!(input.transport(), Some(Block::Pacer));
     }

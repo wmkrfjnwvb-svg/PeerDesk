@@ -1,5 +1,5 @@
 use peerdesk_core::cc::report::PacketKind;
-use peerdesk_core::media::admission::{Demand, Opportunity};
+use peerdesk_core::media::admission::Opportunity;
 use peerdesk_core::media::{Outgoing, FLAG_PARITY};
 use peerdesk_core::pacer::Credit;
 use peerdesk_core::Time;
@@ -37,7 +37,6 @@ struct Packet {
 struct Attempt {
     at: Time,
     source_changed: bool,
-    demand: Demand,
     slot: Opportunity,
     queued_bytes: usize,
 }
@@ -47,14 +46,12 @@ impl Departures {
         &mut self,
         at: Time,
         source_changed: bool,
-        demand: Demand,
         slot: Opportunity,
         queued_bytes: usize,
     ) {
         self.attempts.push(Attempt {
             at,
             source_changed,
-            demand,
             slot,
             queued_bytes,
         });
@@ -64,7 +61,7 @@ impl Departures {
     pub fn write_opportunities(&self, mut out: impl Write) -> io::Result<()> {
         writeln!(out, "at_us,source_changed,pending_change,encoder_request,loss_notice,view_change,restore_native,decision,encoding,due,pacer_busy,key_pending,recent_bytes,rate_window_bytes,frame_floor_bytes,queued_bytes,input_slot_busy,awaiting_input_receipt")?;
         for attempt in &self.attempts {
-            let demand = attempt.demand;
+            let demand = attempt.slot.demand;
             let slot = attempt.slot;
             let limit = slot.admission;
             writeln!(
@@ -174,9 +171,9 @@ mod tests {
         tx.set_view(Some((640, 360)));
         let now = Time(110);
         let demand = tx.frame_demand(true);
-        let slot = tx.request_frame(now, demand.wanted(), true, true);
+        let slot = tx.request_frame(now, demand, true, true);
         let mut log = Departures::default();
-        log.opportunity(now, false, demand, slot, 72);
+        log.opportunity(now, false, slot, 72);
         let mut raw = Vec::new();
         log.write_opportunities(&mut raw).unwrap();
         let csv = String::from_utf8(raw).unwrap();

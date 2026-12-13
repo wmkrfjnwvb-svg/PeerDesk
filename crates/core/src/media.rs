@@ -1303,7 +1303,7 @@ impl MediaSender {
     pub fn request_frame(
         &mut self,
         now: Time,
-        wanted: bool,
+        demand: Demand,
         encoding: bool,
         pacer_busy: bool,
     ) -> Opportunity {
@@ -1311,7 +1311,7 @@ impl MediaSender {
             self.touch(now);
         }
         let state = Opportunity {
-            wanted,
+            demand,
             encoding,
             pacer_busy,
             due: self.due(now),
@@ -1329,7 +1329,12 @@ impl MediaSender {
 
     /// 同步调用时编码器总是可用。与分离编码线程共用同一套判定。
     pub fn frame_gate(&mut self, now: Time, wanted: bool, pacer_busy: bool) -> bool {
-        self.request_frame(now, wanted, false, pacer_busy)
+        // 兼容旧同步编码器直接请求。宿主与仿真通过 request_frame 保留各项来源。
+        let demand = Demand {
+            encoder: wanted,
+            ..Demand::default()
+        };
+        self.request_frame(now, demand, false, pacer_busy)
             .decision()
             == Decision::Start
     }
@@ -2916,12 +2921,12 @@ mod tests {
         tx.on_frame(Time(0), &Screen::new(64, 64, 1), true, 50_000)
             .unwrap();
         let before = (tx.clock, tx.net_limited, tx.stats());
-        let slot = tx.request_frame(Time(100_000), true, true, true);
+        let slot = tx.request_frame(Time(100_000), tx.frame_demand(true), true, true);
         assert!(slot.due && slot.pacer_busy && slot.admission.key_pending);
         assert_eq!(slot.transport(), Some(Block::Reference));
         assert_eq!(slot.decision(), Decision::Encoding);
         assert_eq!((tx.clock, tx.net_limited, tx.stats()), before);
-        let blocked = tx.request_frame(Time(100_000), true, false, true);
+        let blocked = tx.request_frame(Time(100_000), tx.frame_demand(true), false, true);
         assert_eq!(blocked.decision(), Decision::Network(Block::Reference));
         assert_eq!(tx.net_limited, Some((Time(100_000), NetCause::KeyPending)));
     }
@@ -3260,7 +3265,8 @@ mod tests {
         let demand = tx.frame_demand(true);
         assert!(demand.changed && demand.loss_notice && demand.refresh.view);
         assert!(!demand.refresh.restore && !demand.encoder);
-        let blocked = tx.request_frame(Time(0), demand.wanted(), true, true);
+        let blocked = tx.request_frame(Time(0), demand, true, true);
+        assert_eq!(blocked.demand, demand);
         assert_eq!(blocked.decision(), Decision::Encoding);
         assert_eq!(tx.frame_demand(true), demand);
         let job = tx.start_frame(Time(1), 50_000);
