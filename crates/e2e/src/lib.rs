@@ -1281,7 +1281,7 @@ impl Stage for PixelStage {
             .ok()
             .flatten()?;
         self.shown = Some(match &mut self.temporal {
-            Some(filter) => filter.present(frame.frame_id, frame.hint, frame.screen),
+            Some(filter) => filter.present(frame.frame_id, frame.key, frame.hint, frame.screen),
             None => Arc::new(frame.screen.clone()),
         });
         Some(frame.frame_id)

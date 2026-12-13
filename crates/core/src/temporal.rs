@@ -85,7 +85,13 @@ pub struct Filter {
 }
 
 impl Filter {
-    pub fn present(&mut self, id: u32, hint: Option<Hint>, rgb: &Screen) -> Arc<Screen> {
+    pub fn present(
+        &mut self,
+        id: u32,
+        _key: bool,
+        hint: Option<Hint>,
+        rgb: &Screen,
+    ) -> Arc<Screen> {
         let Some(hint) = hint else {
             self.anchor = None;
             return Arc::new(rgb.clone());
@@ -145,12 +151,23 @@ mod tests {
     }
 
     #[test]
+    fn higher_qp_on_a_delta_is_not_a_reference_reset() {
+        let mut filter = Filter::default();
+        filter.present(211, false, Some(Hint { span: 0, qp: 24 }), &gray(106));
+        // 普通 P 帧可以在更高的帧级 QP 下补好局部细节，不能拿前一幅盖回去。
+        let delta = filter.present(213, false, Some(Hint { span: 2, qp: 26 }), &gray(100));
+        assert_eq!(*delta, gray(100));
+        let repair = filter.present(214, true, Some(Hint { span: 3, qp: 42 }), &gray(180));
+        assert_ne!(*repair, gray(180));
+    }
+
+    #[test]
     fn clean_display_shares_pixels_with_anchor_but_a_blend_cannot_modify_it() {
         let mut filter = Filter::default();
-        let fine = filter.present(1, Some(Hint { span: 0, qp: 20 }), &gray(100));
+        let fine = filter.present(1, true, Some(Hint { span: 0, qp: 20 }), &gray(100));
         let anchor = filter.anchor.as_ref().unwrap().rgb.pixels().as_ptr();
         assert_eq!(anchor, fine.pixels().as_ptr());
-        let repair = filter.present(2, Some(Hint { span: 1, qp: 36 }), &gray(170));
+        let repair = filter.present(2, true, Some(Hint { span: 1, qp: 36 }), &gray(170));
         assert_ne!(anchor, repair.pixels().as_ptr());
         assert_eq!(
             filter.anchor.as_ref().unwrap().rgb.pixels(),
@@ -164,27 +181,33 @@ mod tests {
         let mut source = Source::default();
         let mut filter = Filter::default();
         let old = source.measure(17, Arc::new(gray(100)), 21);
-        filter.present(17, Some(old), &gray(102));
+        filter.present(17, true, Some(old), &gray(102));
         for id in 18..22 {
             source.measure(id, Arc::new(gray(100)), 19);
         }
         let repair = source.measure(22, Arc::new(gray(100)), 51);
-        let shown = filter.present(22, Some(repair), &gray(180));
+        let shown = filter.present(22, true, Some(repair), &gray(180));
         let luma = shown.pixels().first().copied().unwrap() & 255;
         assert!((103..110).contains(&luma), "显示灰度 {luma}");
         let fine = source.measure(23, Arc::new(gray(100)), 18);
-        assert_eq!(*filter.present(23, Some(fine), &gray(101)), gray(101));
+        assert_eq!(
+            *filter.present(23, false, Some(fine), &gray(101)),
+            gray(101)
+        );
         let changed = source.measure(24, Arc::new(gray(170)), 51);
-        assert_eq!(*filter.present(24, Some(changed), &gray(168)), gray(168));
+        assert_eq!(
+            *filter.present(24, true, Some(changed), &gray(168)),
+            gray(168)
+        );
     }
 
     #[test]
     fn a_finer_delta_cannot_make_unchanged_blocks_of_a_coarse_repair_worse() {
         let mut filter = Filter::default();
-        filter.present(37, Some(Hint { span: 0, qp: 28 }), &gray(110));
-        let repair = filter.present(44, Some(Hint { span: 7, qp: 47 }), &gray(160));
+        filter.present(37, true, Some(Hint { span: 0, qp: 28 }), &gray(110));
+        let repair = filter.present(44, true, Some(Hint { span: 7, qp: 47 }), &gray(160));
         // P 帧的 QP 只作用于重编码部分。整个色块仍沿用关键帧的重建值。
-        let skipped = filter.present(45, Some(Hint { span: 8, qp: 36 }), &gray(160));
+        let skipped = filter.present(45, false, Some(Hint { span: 8, qp: 36 }), &gray(160));
         assert_eq!(skipped, repair);
     }
 
@@ -193,10 +216,10 @@ mod tests {
         let mut source = Source::default();
         let mut filter = Filter::default();
         let first = source.measure(1, Arc::new(gray(10)), 12);
-        filter.present(1, Some(first), &gray(10));
+        filter.present(1, true, Some(first), &gray(10));
         source.measure(2, Arc::new(gray(100)), 18);
         let back = source.measure(3, Arc::new(gray(10)), 42);
-        assert_eq!(*filter.present(3, Some(back), &gray(42)), gray(42));
+        assert_eq!(*filter.present(3, true, Some(back), &gray(42)), gray(42));
         let gap = source.measure(5, Arc::new(gray(10)), 51);
         assert_eq!(gap.span, 0);
     }
@@ -233,13 +256,13 @@ mod tests {
         let mut filter = Filter::default();
         let fine = Hint { span: 0, qp: 12 };
         let rough = Hint { span: 127, qp: 51 };
-        filter.present(1, Some(fine), &gray(5));
-        assert_eq!(*filter.present(2, None, &gray(90)), gray(90));
-        assert_eq!(*filter.present(3, Some(rough), &gray(180)), gray(180));
-        filter.present(4, Some(fine), &gray(5));
+        filter.present(1, true, Some(fine), &gray(5));
+        assert_eq!(*filter.present(2, true, None, &gray(90)), gray(90));
+        assert_eq!(*filter.present(3, true, Some(rough), &gray(180)), gray(180));
+        filter.present(4, true, Some(fine), &gray(5));
         let small = Screen::new(1, 2, 0xff0000);
-        assert_eq!(*filter.present(5, Some(rough), &small), small);
-        filter.present(u32::MAX, Some(fine), &gray(5));
-        assert_eq!(*filter.present(1, Some(rough), &gray(90)), gray(90));
+        assert_eq!(*filter.present(5, true, Some(rough), &small), small);
+        filter.present(u32::MAX, true, Some(fine), &gray(5));
+        assert_eq!(*filter.present(1, true, Some(rough), &gray(90)), gray(90));
     }
 }
