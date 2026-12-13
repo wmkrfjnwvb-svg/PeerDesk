@@ -37,6 +37,12 @@ impl InterCost {
         }
     }
 
+    /// 预测同一组内下一次增量可以与发送重叠的时长。同步、缺测都按零。
+    /// 这次尚未开始，不能读取尚未发生的编码时长。
+    pub(super) fn current_us(&self) -> u64 {
+        self.fastest.unwrap_or(0)
+    }
+
     fn available(&self) -> u64 {
         self.previous
     }

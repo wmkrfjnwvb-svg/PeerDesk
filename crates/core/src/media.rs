@@ -1318,7 +1318,10 @@ impl MediaSender {
         encoding: bool,
         pacer_busy: bool,
     ) -> Opportunity {
-        let wait = self.refinement.wait_us(now, demand);
+        let wait = self
+            .refinement
+            .wait_us(now, demand)
+            .saturating_sub(self.inter_cost.current_us());
         self.decide_frame(now, demand.wanted(), encoding, pacer_busy, wait)
     }
 
