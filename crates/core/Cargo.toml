@@ -24,5 +24,6 @@ workspace = true
 [features]
 h264-fit-split = []
 h264-restored-capacity = []
+h264-repair-clock = []
 h264-pressure = []
 h264-arrival-ceiling = ["h264-restored-capacity"]

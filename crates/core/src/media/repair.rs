@@ -5,7 +5,21 @@ use std::collections::{BTreeMap, VecDeque};
 
 const RESEND_WINDOW_US: u64 = 40_000;
 type Fragment = (u32, u16);
-pub(super) type Retries = BTreeMap<Fragment, Option<Time>>;
+pub(super) type Retries = BTreeMap<Fragment, Attempt>;
+
+/// 批准时记录等待依据，直到节奏器实际交网才开始计时。
+pub(super) struct Attempt {
+    pub sent: Option<Time>,
+    #[cfg(feature = "h264-repair-clock")]
+    wait_us: u64,
+}
+
+impl Attempt {
+    #[cfg(feature = "h264-repair-clock")]
+    pub fn change_path(&mut self) {
+        self.wait_us = u64::MAX;
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Requests {
@@ -14,6 +28,23 @@ pub(super) struct Requests {
 }
 
 impl Requests {
+    #[cfg(feature = "h264-repair-clock")]
+    fn blocker(&self, fec: super::Fec, kept: &VecDeque<Kept>) -> Option<Fragment> {
+        let &[id] = self.missing.as_slice() else {
+            return None;
+        };
+        let current = kept.iter().find(|k| k.frame == id.0)?;
+        let count = self.progress.iter().find(|p| p.0 == id.0)?.1;
+        let remaining = super::overlap::Recovery::new(fec, current.packets.len(), Some(count));
+        if !matches!(remaining, super::overlap::Recovery::LastSymbol) {
+            return None;
+        }
+        self.progress
+            .iter()
+            .any(|&(frame, n)| frame > id.0 && n > 0 && kept.iter().any(|k| k.frame == frame))
+            .then_some(id)
+    }
+
     pub fn split(wire: &[Fragment], supports_progress: bool, kept: &VecDeque<Kept>) -> Self {
         let mut result = Self::default();
         for &(frame, frag) in wire {
@@ -61,6 +92,10 @@ pub struct Decision {
 /// 每份反馈独立结算。额度只在检查下一片前生效，末片可使本轮超出额度。
 pub(super) struct Round {
     now: Time,
+    #[cfg(feature = "h264-repair-clock")]
+    blocker: Option<Fragment>,
+    #[cfg(feature = "h264-repair-clock")]
+    rtt_us: u64,
     wait_us: u64,
     allowance_bytes: u64,
     used_bytes: u64,
@@ -76,10 +111,25 @@ impl Round {
         let allowance = rate_bps.saturating_mul(RESEND_WINDOW_US) / 8_000_000;
         Self {
             now,
+            #[cfg(feature = "h264-repair-clock")]
+            blocker: None,
+            #[cfg(feature = "h264-repair-clock")]
+            rtt_us,
             wait_us: rtt_us.saturating_add(queue_delay_us).max(1),
             allowance_bytes: allowance.max(1),
             used_bytes: 0,
         }
+    }
+
+    #[cfg(feature = "h264-repair-clock")]
+    pub fn with_progress(
+        mut self,
+        requests: &Requests,
+        fec: super::Fec,
+        kept: &VecDeque<Kept>,
+    ) -> Self {
+        self.blocker = requests.blocker(fec, kept);
+        self
     }
 
     fn decide(&self, id: Fragment, sent: Option<Time>, reason: Reason) -> Decision {
@@ -107,18 +157,28 @@ impl Round {
         let Some(packet) = k.packets.get(i) else {
             return (self.decide(id, None, Reason::UnknownFragment), None);
         };
-        let sent = match retries.get(&id) {
-            Some(None) => return (self.decide(id, None, Reason::RetryQueued), None),
-            Some(&Some(at)) => Some(at),
+        let retry = retries.get(&id);
+        let sent = match retry {
+            Some(Attempt { sent: None, .. }) => {
+                return (self.decide(id, None, Reason::RetryQueued), None)
+            }
+            Some(attempt) => attempt.sent,
             None => k.sent.get(i).copied().flatten(),
         };
-        match sent {
-            None => (self.decide(id, None, Reason::OriginalQueued), None),
-            Some(at) if self.now.since(at) < self.wait_us => {
-                (self.decide(id, sent, Reason::TooEarly), None)
-            }
-            Some(_) => (self.decide(id, sent, Reason::Schedule), Some(packet)),
+        let Some(at) = sent else {
+            return (self.decide(id, None, Reason::OriginalQueued), None);
+        };
+        let mut decision = self.decide(id, sent, Reason::Schedule);
+        #[cfg(feature = "h264-repair-clock")]
+        if let Some(attempt) = retry.filter(|_| self.blocker == Some(id)) {
+            // 后一帧造成的排队不能反复推迟仅剩一片的参考帧，仍须等足一个当前 RTT。
+            decision.wait_us = self.wait_us.min(attempt.wait_us).max(self.rtt_us);
         }
+        if self.now.since(at) < decision.wait_us {
+            decision.reason = Reason::TooEarly;
+            return (decision, None);
+        }
+        (decision, Some(packet))
     }
 
     pub fn select(
@@ -150,7 +210,14 @@ impl Round {
                     kind: PacketKind::Retransmit,
                     ..packet.clone()
                 });
-                retries.insert(id, None);
+                retries.insert(
+                    id,
+                    Attempt {
+                        sent: None,
+                        #[cfg(feature = "h264-repair-clock")]
+                        wait_us: self.wait_us,
+                    },
+                );
             } else if decision.reason == Reason::TooEarly {
                 stats.resend_skipped = stats.resend_skipped.saturating_add(1);
             } else {

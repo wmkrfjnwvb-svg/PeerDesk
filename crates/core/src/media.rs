@@ -808,7 +808,7 @@ impl MediaSender {
         match (out.kind, out.fragment) {
             (PacketKind::Retransmit, Some(key)) => {
                 if let Some(state) = self.resent.get_mut(&key) {
-                    *state = Some(now);
+                    state.sent = Some(now);
                 }
             }
             // 原包（数据分片；校验分片的序号是组号，不记）
@@ -1655,6 +1655,10 @@ impl MediaSender {
     /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
     pub fn delivery_path_changed(&mut self, now: Time) {
         self.network.path_changed(now);
+        #[cfg(feature = "h264-repair-clock")]
+        self.resent
+            .values_mut()
+            .for_each(repair::Attempt::change_path);
     }
 
     /// 只读对照，覆盖一轮往返，或足以观察既有最小包数的帧间隔。
@@ -2016,6 +2020,12 @@ impl MediaSender {
             self.rtt_us,
             u64::from(feedback.queue_delay_us),
         );
+        #[cfg(feature = "h264-repair-clock")]
+        let round = if self.codec == Codec::H264 && self.reports {
+            round.with_progress(&requests, self.fec, &self.recent)
+        } else {
+            round
+        };
         let selected = round.select(
             &requests.missing,
             &self.recent,
@@ -4900,6 +4910,85 @@ mod tests {
             .on_feedback_datagram(Time(60_000), &unknown)
             .unwrap()
             .is_empty());
+    }
+
+    #[cfg(feature = "h264-repair-clock")]
+    mod repair_clock {
+        use super::*;
+
+        fn sender() -> MediaSender {
+            let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+            tx.set_reports(true);
+            tx.set_probe_ids(true);
+            tx.set_fec(Fec::Rs);
+            tx.codec = Codec::H264;
+            tx.rtt_us = 50_000;
+            for frame in [1, 2] {
+                let packets = (0..2)
+                    .map(|i| Outgoing {
+                        flags: 0,
+                        body: vec![0; 300],
+                        fragment: Some((frame, i)),
+                        kind: PacketKind::Media,
+                    })
+                    .collect();
+                tx.recent.push_back(Kept {
+                    frame,
+                    following: FollowingCapture::WaitForAck,
+                    published: Time::ZERO,
+                    bytes: 600,
+                    packets,
+                    sent: vec![Some(Time(10_000)); 2],
+                });
+                tx.flight.publish(frame, Time::ZERO, 600);
+            }
+            let fb = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
+            let first = tx.on_feedback_datagram(Time(100_000), &fb).unwrap();
+            assert_eq!(first.len(), 1);
+            tx.on_packet_sent(Time(110_000), 17, &first[0]);
+            tx
+        }
+
+        fn check(tx: &mut MediaSender, time: u64, requests: &[(u32, u16)]) -> repair::Decision {
+            let fb = encode_feedback_v2(
+                &Feedback {
+                    queue_delay_us: 20_000,
+                    ..Feedback::default()
+                },
+                requests,
+                None,
+            );
+            let mut log = Vec::new();
+            tx.on_feedback_with_repairs(Time(time), &fb, |d| log.push(d))
+                .unwrap();
+            log[0]
+        }
+
+        const BLOCKED: &[(u32, u16)] = &[(2, PROGRESS | 1), (1, PROGRESS | 1), (1, 1)];
+
+        #[test]
+        fn later_queue_growth_does_not_restart_the_last_symbol_clock() {
+            let mut tx = sender();
+            assert_eq!(
+                check(&mut tx, 159_999, BLOCKED).reason,
+                repair::Reason::TooEarly
+            );
+            let decision = check(&mut tx, 160_000, BLOCKED);
+            assert_eq!(decision.reason, repair::Reason::Schedule);
+            assert_eq!(decision.wait_us, 50_000);
+            assert_eq!(
+                check(&mut tx, 200_000, BLOCKED).reason,
+                repair::Reason::RetryQueued
+            );
+        }
+
+        #[test]
+        fn a_lone_request_does_not_prove_a_later_frame_is_waiting() {
+            let mut tx = sender();
+            let decision = check(&mut tx, 160_000, &[(1, PROGRESS | 1), (1, 1)]);
+            assert_eq!(decision.reason, repair::Reason::TooEarly);
+            assert_eq!(decision.wait_us, 70_000);
+        }
     }
 
     #[test]

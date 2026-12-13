@@ -33,5 +33,6 @@ workspace = true
 h264-fit-split = ["peerdesk-core/h264-fit-split"]
 h264-motion-cost = ["h264-fit-split", "peerdesk-media/h264-motion-cost"]
 h264-restored-capacity = ["peerdesk-core/h264-restored-capacity"]
+h264-repair-clock = ["peerdesk-core/h264-repair-clock"]
 h264-pressure = ["peerdesk-core/h264-pressure"]
 h264-arrival-ceiling = ["h264-restored-capacity", "peerdesk-core/h264-arrival-ceiling"]

@@ -159,7 +159,7 @@ impl Window<'_> {
                     ),
                     self.resent
                         .range((k.frame, 0)..=(k.frame, u16::MAX))
-                        .map(|(_, at)| *at),
+                        .map(|(_, attempt)| attempt.sent),
                 )
         })
     }
