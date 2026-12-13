@@ -67,13 +67,13 @@ fn stream(mode: Mode) -> Vec<u64> {
             out[2].kind = PacketKind::Retransmit;
         }
         let seq = step * 3;
-        for (i, p) in out.iter().enumerate() {
+        for (i, p) in (0u32..).zip(&out) {
             if matches!(mode, Mode::Split) {
                 sender.observe_dispatch(std::slice::from_ref(p));
             } else if i == 0 {
                 sender.observe_dispatch(&out);
             }
-            sender.on_packet_sent(at.plus(i as u64), seq + i as u32, p);
+            sender.on_packet_sent(at.plus(u64::from(i)), seq + i, p);
         }
         let feedback = Feedback {
             floor: job.frame_id,
@@ -97,7 +97,13 @@ fn stream(mode: Mode) -> Vec<u64> {
         let parity = match mode {
             Mode::Lost => None,
             Mode::Batched => Some(first.plus(6_000)),
-            _ => Some(first.plus(21_000)),
+            Mode::Normal
+            | Mode::Replayed
+            | Mode::Discounted
+            | Mode::Split
+            | Mode::Hardware
+            | Mode::Late
+            | Mode::Retry => Some(first.plus(21_000)),
         };
         let report = ArrivalReport {
             base_seq: seq + 2,
