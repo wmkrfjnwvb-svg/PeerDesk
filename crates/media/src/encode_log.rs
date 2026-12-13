@@ -75,6 +75,15 @@ impl Display for Plan {
                 Value(s.last_bytes),
                 s.stop
             )?;
+            #[cfg(feature = "h264-refine-model")]
+            if self.kind == Kind::Refine {
+                write!(
+                    f,
+                    " step_first_bytes={} step_detail={}",
+                    Value(s.first_bytes),
+                    s.step_detail
+                )?;
+            }
         }
         Ok(())
     }

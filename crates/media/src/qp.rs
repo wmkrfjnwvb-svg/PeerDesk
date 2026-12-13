@@ -258,6 +258,9 @@ pub(crate) struct Step {
     pub limit: Option<u64>,
     #[cfg(feature = "h264-refine-model")]
     pub first_bytes: Option<u64>,
+    /// 下一档实际要细化的采样点的细节总量。仅连续静止细化时，集合只会扩大。
+    #[cfg(feature = "h264-refine-model")]
+    pub step_detail: u64,
     pub last_bytes: Option<u64>,
     pub stop: &'static str,
 }
@@ -377,6 +380,11 @@ impl QpControl {
             limit: step_cap,
             #[cfg(feature = "h264-refine-model")]
             first_bytes: None,
+            #[cfg(feature = "h264-refine-model")]
+            step_detail: statics
+                .and_then(|s| s.weight.get(usize::from(top)))
+                .copied()
+                .unwrap_or(0),
             last_bytes: None,
             stop: "minimum",
         };

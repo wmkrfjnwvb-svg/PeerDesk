@@ -3,6 +3,8 @@
 pub(super) struct History {
     previous: Option<(u8, u64)>,
     common: u64,
+    #[cfg(feature = "h264-refine-model")]
+    detail: u64,
 }
 
 impl History {
@@ -24,7 +26,8 @@ impl History {
 
 #[cfg(feature = "h264-refine-model")]
 impl History {
-    // 原估算包含降到下一档时才需要重编的区域。只扣掉前两次同源单步都多估的字节。
+    // 同源单步后，之前最粗的点都进入下一档。只要新点加入，就不能沿用旧范围的成本。
+    // 有新内容、关键帧、跳级或未知采样时由记录端清除历史。
     pub(super) fn adjust(&self, mut choice: crate::qp::Choice) -> crate::qp::Choice {
         let Some(step) = &mut choice.step else {
             return choice;
@@ -33,6 +36,8 @@ impl History {
             return choice;
         };
         if step.top == step.floor
+            && step.step_detail != 0
+            && step.step_detail == self.detail
             && choice.qp == step.top
             && step.top > crate::qp::MIN_QP
             && cost > limit
@@ -46,19 +51,25 @@ impl History {
     }
 
     pub(super) fn record(&mut self, choice: crate::qp::Choice, actual: u64) {
-        if let Some(step) = choice.step {
-            if let (Some(cost), Some(limit)) = (step.first_bytes, step.limit) {
-                if step.floor.checked_add(1) == Some(step.top)
-                    && choice.qp == step.floor
-                    && cost <= limit
-                {
-                    self.measure(choice.qp, cost, actual);
-                    return;
-                }
-            }
-        }
+        let Some(step) = choice.step.filter(|s| {
+            s.step_detail > 0 && s.floor.checked_add(1) == Some(s.top) && choice.qp == s.floor
+        }) else {
+            *self = Self::default();
+            return;
+        };
         // 重新估价后获准的那一步不得再为下一次提供依据。
-        *self = Self::default();
+        let Some(cost) = step
+            .first_bytes
+            .filter(|&n| step.limit.is_some_and(|limit| n <= limit))
+        else {
+            *self = Self::default();
+            return;
+        };
+        if self.detail != step.step_detail {
+            self.previous = None;
+            self.detail = step.step_detail;
+        }
+        self.measure(choice.qp, cost, actual);
     }
 }
 
