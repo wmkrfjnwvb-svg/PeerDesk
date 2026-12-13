@@ -1,5 +1,5 @@
 //! 收端决定何时回报。产品事件循环和仿真各自推进时钟，共用触发条件。
-use super::{MediaReceiver, Time};
+use super::{Codec, DecodeJob, MediaReceiver, Time};
 
 /// 一直没有新包、需要的补片或结算变化时，沿用 v1 的空闲反馈间隔。
 const IDLE_US: u64 = 1_000_000;
@@ -10,6 +10,8 @@ pub enum Reason {
     Received,
     Missing,
     Idle,
+    /// 上次请求的参考帧与后继同次交解码。只再次确认交付，不保证已经显示。
+    Chain,
 }
 
 #[derive(Debug)]
@@ -24,11 +26,46 @@ pub struct Check {
     pub report: Option<Report>,
 }
 
+/// 一份数据报释放的连续依赖。独立收齐的多帧、并列分支和单纯的结算推进均不算。
+#[derive(Debug)]
+pub(super) struct Chain {
+    head: u32,
+    tail: u32,
+}
+
+impl Chain {
+    pub(super) fn from_jobs(jobs: &[DecodeJob]) -> Option<Self> {
+        let [first, .., last] = jobs else {
+            return None;
+        };
+        if jobs.iter().any(|job| job.header.codec != Codec::H264)
+            || !jobs.windows(2).all(|pair| {
+                matches!(pair, [a, b] if !b.header.key
+                && b.ref_frame == a.frame_id && Some(b.frame_id) == a.frame_id.checked_add(1))
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            head: first.frame_id,
+            tail: last.frame_id,
+        })
+    }
+
+    fn confirmed(&self, rx: &MediaReceiver) -> bool {
+        rx.last_feedback().is_some_and(|fb| {
+            fb.floor == self.tail && (self.head..=self.tail).all(|id| fb.confirms(id))
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Schedule {
     received: bool,
     floor: u32,
     last: Time,
+    requested: Option<u32>,
+    confirm: bool,
 }
 
 impl Schedule {
@@ -38,6 +75,8 @@ impl Schedule {
             received: false,
             floor: 0,
             last: now,
+            requested: None,
+            confirm: false,
         }
     }
 
@@ -50,28 +89,45 @@ impl Schedule {
     #[must_use]
     pub fn poll(&mut self, rx: &mut MediaReceiver, now: Time) -> Check {
         let (floor, expired) = rx.settle(now);
-        let report = self.reason(rx, now, floor).map(|reason| {
+        let report = self.reason(rx, now, floor).map(|(reason, requested)| {
+            let body = rx.feedback_datagram(now);
+            // 只观察上次真正请求的队首。下面任何一次常规回报都会捎带当前位图。
+            self.confirm = rx.released.take().is_some_and(|chain| {
+                reason == Reason::Settled
+                    && self.requested == Some(chain.head)
+                    && self.floor.wrapping_add(1) == chain.head
+                    && chain.confirmed(rx)
+            });
+            self.requested = requested;
             self.received = false;
             self.floor = floor;
             self.last = now;
-            Report {
-                reason,
-                body: rx.feedback_datagram(now),
-            }
+            Report { reason, body }
         });
         Check { expired, report }
     }
 
-    fn reason(&self, rx: &MediaReceiver, now: Time, floor: u32) -> Option<Reason> {
-        if floor != self.floor {
-            Some(Reason::Settled)
+    fn reason(&self, rx: &MediaReceiver, now: Time, floor: u32) -> Option<(Reason, Option<u32>)> {
+        let reason = if floor != self.floor {
+            Reason::Settled
         } else if self.received {
-            Some(Reason::Received)
-        } else if rx.wants_nack(now) {
-            Some(Reason::Missing)
+            Reason::Received
+        } else if let Some(&(id, _)) = rx.nacks(now, 1).first() {
+            return Some((Reason::Missing, rx.reports.then_some(id)));
+        } else if now.since(self.last) >= IDLE_US {
+            Reason::Idle
+        } else if self.confirm
+            && rx.reports
+            && now > self.last
+            && rx.decoded == Some(floor)
+            && rx.reassembler.progress(1).is_empty()
+        {
+            // 没有其他反馈可以捎带，按当前状态生成一份。不能重放旧到达和旧缺片。
+            Reason::Chain
         } else {
-            (now.since(self.last) >= IDLE_US).then_some(Reason::Idle)
-        }
+            return None;
+        };
+        Some((reason, None))
     }
 }
 

@@ -2254,6 +2254,7 @@ pub struct MediaReceiver {
     decoded: Option<u32>,
     stats: ReceiverStats,
     last_feedback: Option<Feedback>,
+    released: Option<reports::Chain>,
     /// 发到达报告（双方都支持 [`crate::proto::Caps::TRANSPORT_CC`]）。
     reports: bool,
     arrivals: ArrivalRecorder,
@@ -2293,6 +2294,7 @@ impl MediaReceiver {
             decoded: None,
             stats: ReceiverStats::default(),
             last_feedback: None,
+            released: None,
             reports: false,
             arrivals: ArrivalRecorder::new(),
             probe_ids: false,
@@ -2474,6 +2476,9 @@ impl MediaReceiver {
             } else {
                 last = None;
             }
+        }
+        if self.reports && !jobs.is_empty() {
+            self.released = reports::Chain::from_jobs(&jobs);
         }
         Ok(jobs)
     }
