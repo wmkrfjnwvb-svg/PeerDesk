@@ -39,6 +39,29 @@ struct Constraint {
 }
 
 impl Constraint {
+    fn arm(&mut self, now: Time, first: Time) {
+        self.confirm_until = Some(first.plus(START_PROBE_MAX_US));
+        self.after = now;
+    }
+
+    fn proof(&self, now: Time, start: Time, originals: &Window) -> Option<Time> {
+        let floor = Time(now.micros().saturating_sub(START_PROBE_MAX_US));
+        let from = self.after.plus(1).max(floor);
+        originals.contraction(from, start, self.growth_us.saturating_add(MIN_SPAN_US))
+    }
+
+    /// 速率窗口重开前已发出的原片只能确定独立复查的起点。
+    fn inflight(&mut self, now: Time, sent: Time, originals: &Window) -> bool {
+        if self.confirm_until.is_some() || sent <= self.after {
+            return false;
+        }
+        let Some(first) = self.proof(now, sent, originals) else {
+            return false;
+        };
+        self.arm(now, first);
+        true
+    }
+
     /// 压缩只允许复查，不能直接升速。再有一整窗独立交网的正常交付才解除。
     fn cleared(
         &mut self,
@@ -61,12 +84,10 @@ impl Constraint {
         let proof = if shrink > required {
             Some(start)
         } else {
-            let floor = Time(now.micros().saturating_sub(START_PROBE_MAX_US));
-            originals.contraction(self.after.plus(1).max(floor), start, required)
+            self.proof(now, start, originals)
         };
         if let Some(at) = proof {
-            self.confirm_until = Some(at.plus(START_PROBE_MAX_US));
-            self.after = now;
+            self.arm(now, at);
         }
         false
     }
@@ -129,6 +150,7 @@ impl Prefix {
 
     pub fn observe(&mut self, now: Time, packets: &[PacketResult]) {
         self.account(now, 0);
+        let previous = self.newest_ack;
         for p in packets {
             if p.sent.kind != PacketKind::Media || p.sent.frame != Some(1) || p.sent.send_time > now
             {
@@ -143,6 +165,18 @@ impl Prefix {
             }
             self.loss |= p.recv_time.is_none();
             self.window.reported(now, std::slice::from_ref(p));
+        }
+        if let Some(sent) = self
+            .newest_ack
+            .filter(|t| Some(*t) > previous && Some(*t) <= self.since)
+        {
+            if self
+                .constraint
+                .as_mut()
+                .is_some_and(|c| c.inflight(now, sent, &self.originals))
+            {
+                self.since = Some(now);
+            }
         }
         let sample = self
             .window
@@ -388,6 +422,40 @@ mod tests {
         assert_eq!(f.tail_wait(Time(0), 180_000), 0);
         assert_eq!(f.tail_wait(Time(30_000), 180_000), 180_000);
         assert_eq!(f.tail_wait(Time(40_000), 180_000), 180_000);
+    }
+
+    #[test]
+    fn idle_observation_window_can_start_but_not_confirm_a_drain() {
+        for gap in [false, true] {
+            let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+            f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+            let limited = f.pace;
+            // 先观察一窗平稳抵达。在决定重新开窗时，后五片已交网。
+            f.observe(Time(600_000), &paced_window(310_000, 10_000, 5));
+            let mut pending = paced_window(410_000, 3_000, 10);
+            if gap {
+                pending.remove(2);
+            }
+            f.observe(Time(640_000), &pending);
+            assert_eq!(f.pace, limited);
+            f.observe(Time(900_000), &paced_window(650_000, 10_000, 15));
+            assert_eq!(f.pace, if gap { limited } else { 2 * limited });
+        }
+    }
+
+    #[test]
+    fn reordered_or_batched_old_receipts_cannot_arm_a_drain() {
+        for offset in [0, 1] {
+            let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+            f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+            let limited = f.pace;
+            f.observe(Time(600_000), &paced_window(310_000, 10_000, 5));
+            let mut pending = paced_window(410_000, 3_000, 10);
+            pending[2].recv_time = Some(Time(613_000 - offset));
+            f.observe(Time(640_000), &pending);
+            f.observe(Time(900_000), &paced_window(650_000, 10_000, 15));
+            assert_eq!(f.pace, limited);
+        }
     }
 
     fn paced_window(start: u64, step: u64, seq: u32) -> Vec<PacketResult> {

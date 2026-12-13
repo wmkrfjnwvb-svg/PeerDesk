@@ -90,15 +90,17 @@ impl Window {
         required_us: u64,
     ) -> Option<Time> {
         let (&(last, mut expected), tail) = self.history.last_key_value()?;
-        let mut first_recv = tail.received;
-        let mut last_recv = tail.received;
+        let mut later = None;
         for (&(sent, seq), packet) in self.history.range((from, 0)..).rev() {
             if seq != expected || packet.frame != tail.frame {
                 return None;
             }
-            first_recv = first_recv.min(packet.received);
-            last_recv = last_recv.max(packet.received);
-            let receive_us = last_recv.since(first_recv);
+            // 不能靠合批或乱序制造收缩。每一对原片都须在两端严格前进。
+            if later.is_some_and(|(s, r)| sent >= s || packet.received >= r) {
+                return None;
+            }
+            later = Some((sent, packet.received));
+            let receive_us = tail.received.since(packet.received);
             if sent < current_start
                 && receive_us >= MIN_SPAN_US
                 && last.since(sent) > receive_us.saturating_add(required_us)
