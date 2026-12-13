@@ -402,6 +402,8 @@ pub struct Scenario {
     /// 调试：把发送端各模块的决定、每秒的网络控制状态、因为哪个闸门没编帧打到标准错误。
     /// 默认按环境变量 `PEERDESK_EVENTS` 打开。
     pub trace: bool,
+    /// 仅在真实 H.264 跟踪中额外记录逐包元数据，默认关闭。
+    pub trace_packets: bool,
     /// 显式选择同源 H.264 紧凑头与显示滤波实验，默认关闭。
     pub temporal: bool,
     /// 只在真实 H.264 软件延时任务上对照首图策略，默认关闭。
@@ -461,6 +463,7 @@ impl Scenario {
             temporal: false,
             bootstrap: Bootstrap::Off,
             trace: false,
+            trace_packets: false,
             start_probe: true,
             policy: ContentPolicy::OFFICE,
             probe_ids: true,
@@ -1600,7 +1603,7 @@ fn send_ready(
         let datagram = encode_datagram(&header, &o.body)?;
         let len = u64::try_from(datagram.len()).unwrap_or(u64::MAX);
         bytes = bytes.saturating_add(len);
-        net.send(datagram.len(), datagram, now, &o);
+        net.send(datagram.len(), datagram, now, header.seq, &o);
     }
     Ok(bytes)
 }

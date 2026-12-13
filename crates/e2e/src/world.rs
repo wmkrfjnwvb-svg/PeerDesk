@@ -255,6 +255,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         pacing,
         fec,
         trace: _,
+        trace_packets: _,
         temporal: _,
         bootstrap: _,
         start_probe,

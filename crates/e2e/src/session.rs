@@ -378,6 +378,9 @@ impl<'a> Pair<'a> {
                 "nonzero decode clock currently supports L1 H264 only",
             ));
         }
+        if s.trace_packets && !(s.trace && s.codec == CodecKind::H264) {
+            return Err(Error::InvalidArgument("逐包记录需要真实 H.264 跟踪"));
+        }
         if s.bootstrap != Bootstrap::Off
             && (s.codec != CodecKind::H264
                 || !matches!(
@@ -529,7 +532,7 @@ impl<'a> Pair<'a> {
             overall_wait: 0,
             features: Vec::new(),
             frame_path: (s.trace && s.codec == CodecKind::H264)
-                .then(frame_path::FramePath::default),
+                .then(|| frame_path::FramePath::new(s.trace_packets)),
             source_history: s.temporal.then(peerdesk_core::temporal::Source::default),
             quality: (s.trace && s.codec == CodecKind::H264).then(quality::Trace::default),
             trace_events: s.trace,
@@ -1024,6 +1027,9 @@ impl<'a> Pair<'a> {
         };
         if feedback_due {
             let fb = self.rx.feedback_datagram(now);
+            if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.packets.as_mut()) {
+                trace.generated(now, self.fb_seq, &fb, self.s.probe_ids);
+            }
             let header = Header {
                 channel: Channel::Control,
                 flags: 0,
@@ -1070,6 +1076,9 @@ impl<'a> Pair<'a> {
                 .as_ref()
                 .and_then(|_| self.tx.oldest_unacked());
             let again = self.tx.on_feedback_datagram(now, body).unwrap_or_default();
+            if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.packets.as_mut()) {
+                trace.processed(now, header.seq, oldest, &again);
+            }
             if self.retry.is_some()
                 && self
                     .tx
@@ -1128,6 +1137,9 @@ impl<'a> Pair<'a> {
         let size = u64::try_from(size).unwrap_or(u64::MAX);
         self.received_bytes = self.received_bytes.saturating_add(size);
         self.first_received.get_or_insert(now);
+        if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.packets.as_mut()) {
+            trace.arrived(now, header.seq);
+        }
         // 单程延迟：两端用的都是这一对的本地时钟
         self.flow.received(now, size, now.since(header.send_time));
         let receiving = self.profile.start();
@@ -1531,6 +1543,7 @@ impl<N: Network<Packet>> Tagged<'_, N> {
         size_bytes: usize,
         bytes: Vec<u8>,
         now: Time,
+        seq: u32,
         packet: &peerdesk_core::media::Outgoing,
     ) {
         if let Some(retry) = &mut self.retry {
@@ -1551,6 +1564,7 @@ impl<N: Network<Packet>> Tagged<'_, N> {
             let after = self.net.stats();
             path.sent(
                 now,
+                seq,
                 packet,
                 u64::try_from(size_bytes).unwrap_or(u64::MAX),
                 after.queue_dropped > stats.queue_dropped,

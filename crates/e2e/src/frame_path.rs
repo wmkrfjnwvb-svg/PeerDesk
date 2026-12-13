@@ -1,4 +1,6 @@
 //! H.264 每帧从发布到实际呈现的证据。只在跟踪时使用，不参与收发端决策。
+mod packets;
+pub use packets::PacketTrace;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
@@ -104,9 +106,18 @@ struct Record {
 #[derive(Debug, Clone, Default)]
 pub struct FramePath {
     rows: BTreeMap<u32, Record>,
+    /// 仅显式请求时记录逐包时间与协议反馈。
+    pub packets: Option<PacketTrace>,
 }
 
 impl FramePath {
+    pub(crate) fn new(packets: bool) -> Self {
+        Self {
+            packets: packets.then(PacketTrace::default),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn inline(
         &mut self,
         id: u32,
@@ -172,23 +183,33 @@ impl FramePath {
     pub(crate) fn sent(
         &mut self,
         now: Time,
+        seq: u32,
         packet: &Outgoing,
         bytes: u64,
         queued_out: bool,
         lost: bool,
     ) {
-        let Some(row) = packet.fragment.and_then(|(id, _)| self.rows.get_mut(&id)) else {
-            return;
+        let mut row = packet.fragment.and_then(|(id, _)| self.rows.get_mut(&id));
+        if let Some(r) = &mut row {
+            r.first_send.get_or_insert(now.micros());
+            r.last_send = Some(now.micros());
+            r.queue_drop += u64::from(queued_out);
+            r.random_drop += u64::from(lost);
+        }
+        // 帧计数和逐包明细使用相同归类；探测包没有帧号。
+        let (counter, kind) = match packet.kind {
+            PacketKind::Media if packet.flags & FLAG_PARITY != 0 => {
+                (row.map(|r| &mut r.parity), "parity")
+            }
+            PacketKind::Media => (row.map(|r| &mut r.media), "media"),
+            PacketKind::Retransmit => (row.map(|r| &mut r.retry), "retry"),
+            PacketKind::Probe(_) => (None, "probe"),
         };
-        row.first_send.get_or_insert(now.micros());
-        row.last_send = Some(now.micros());
-        row.queue_drop += u64::from(queued_out);
-        row.random_drop += u64::from(lost);
-        match packet.kind {
-            PacketKind::Media if packet.flags & FLAG_PARITY != 0 => row.parity += bytes,
-            PacketKind::Media => row.media += bytes,
-            PacketKind::Retransmit => row.retry += bytes,
-            PacketKind::Probe(_) => {}
+        if let Some(sum) = counter {
+            *sum += bytes;
+        }
+        if let Some(trace) = &mut self.packets {
+            trace.sent(now, seq, packet.fragment, kind, bytes);
         }
     }
 
