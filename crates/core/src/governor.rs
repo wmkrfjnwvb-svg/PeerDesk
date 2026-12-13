@@ -65,6 +65,10 @@ impl FpsGovernor {
         self.motion_fit.get_or_insert(self.fit_fps);
     }
 
+    pub(crate) const fn forget_motion_fit(&mut self) {
+        self.motion_fit = None;
+    }
+
     /// 回到变化帧的内容档位。编码器负载、上次开编时刻和链路准入各自保留。
     pub(crate) fn resume_motion(&mut self) {
         let Some(limit) = self.motion_fit.take().filter(|&fps| fps > self.fit_fps) else {

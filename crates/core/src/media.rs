@@ -1398,6 +1398,7 @@ impl MediaSender {
         let view = view.filter(|(w, h)| *w > 0 && *h > 0);
         // 变了：画面不动也要按新尺寸编一帧（否则停着的画面一直是旧尺寸）
         if view != self.view {
+            self.governor.forget_motion_fit();
             self.refresh.view = true;
             self.event(format!(
                 "控制端显示区域 {:?} → {view:?}（像素，None 表示不限）",
@@ -1651,6 +1652,7 @@ impl MediaSender {
 
     /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
     pub fn delivery_path_changed(&mut self, now: Time) {
+        self.governor.forget_motion_fit();
         self.network.path_changed(now);
     }
 
