@@ -1945,6 +1945,26 @@ mod tests {
                 usize::try_from(traced.phases[0].frames_shown).unwrap()
             );
             assert!(rows.contains("loss_permille=") && rows.contains("parity="));
+            // 回程接收速率须和同一反馈包生成时一致，不能把最后一条报告套给每个事件。
+            let mut feedback = Vec::new();
+            log.receipts.write_feedback(&mut feedback).unwrap();
+            let csv = String::from_utf8(feedback).unwrap();
+            let mut paired = 0;
+            for generated in csv.lines().skip(1) {
+                let fields: Vec<_> = generated.split(',').collect();
+                if fields[2] == "NA" {
+                    continue;
+                }
+                let key = format!("{},feedback,{},", fields[2], fields[0]);
+                let event = rows.lines().find(|line| line.starts_with(&key)).unwrap();
+                assert!(
+                    event.contains(&format!("recv_Bps={} ", fields[5])),
+                    "{event}"
+                );
+                assert!(event.contains("loss_permille=") && event.contains("queue_delay_us="));
+                paired += 1;
+            }
+            assert_eq!(paired, count("feedback"));
         }
     }
 
