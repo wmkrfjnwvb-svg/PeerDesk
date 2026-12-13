@@ -735,7 +735,16 @@ impl Reassembler {
             // 分片会成批到达、中间停顿几百毫秒（400 kbps、排队 1 秒时实测如此）。
             .filter(|(id, p)| {
                 let key = self.keyframe_grace && p.ref_frame == **id;
-                let stalled = now.since(p.last_seen) >= if key { hard } else { deadline };
+                // H.264 增量帧已经跨批次收到分片时，允许按本帧的到达跨度再等一轮，
+                // 最多增加一个普通期限。总寿命、整帧缺失与关键帧的边界不变。
+                let wait = if key {
+                    hard
+                } else if self.keyframe_grace {
+                    deadline.saturating_add(p.last_seen.since(p.first_seen).min(deadline))
+                } else {
+                    deadline
+                };
+                let stalled = now.since(p.last_seen) >= wait;
                 stalled || (!key && now.since(p.first_seen) >= hard)
             })
             .map(|(id, _)| *id)
@@ -980,6 +989,33 @@ mod tests {
             .missing(Time(1), 0, 8)
             .iter()
             .all(|(_, frag)| *frag != WHOLE_FRAME));
+    }
+
+    // 首个补包证明路径上的修复要 180 ms。下一次请求或回包若丢失，
+    // 允许在不超过总寿命的前提下多等一个已经观察到的修复间隔。
+    #[test]
+    fn delayed_reference_repair_survives_one_missed_round() {
+        let mut r = Reassembler::new(250_000, 8);
+        r.set_keyframe_grace(true);
+        r.push(Time(0), packets(1, 50, 100)[0].clone()).unwrap();
+        let p = packets(2, 300, 100);
+        r.push(Time(1), p[0].clone()).unwrap();
+        r.push(Time(180_001), p[1].clone()).unwrap();
+        r.push(Time(190_000), packets(3, 50, 100)[0].clone())
+            .unwrap();
+        assert!(r.expire(Time(430_001)).is_empty());
+        assert_eq!(
+            r.push(Time(540_001), p[2].clone())
+                .unwrap()
+                .unwrap()
+                .frame_id,
+            2
+        );
+        assert_eq!(r.take_ready().unwrap().frame_id, 3);
+        let tail = packets(4, 300, 100);
+        r.push(Time(550_000), tail[0].clone()).unwrap();
+        r.push(Time(730_000), tail[1].clone()).unwrap();
+        assert_eq!(r.expire(Time(1_160_000)), vec![4]);
     }
 
     #[test]
