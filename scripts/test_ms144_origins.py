@@ -77,6 +77,18 @@ class Boundaries(unittest.TestCase):
         times = self.module["first_effects"]([empty, key], [key])
         self.assertEqual(times, {"task_us": 10, "output_us": None, "send_us": None})
 
+    def test_key_split_needs_original_fragments_of_the_same_key_on_both_sides(self):
+        key = (60, "E", "E,2,60,60,33333,1000,800,3,500,false,43,300,true")
+        left = (70, "S", "S,1,2,70,332,Media")
+        probe = (75, "S", "S,2,0,75,1200,Probe(1)")
+        right = (90, "S", "S,3,2,90,332,Media")
+        split = self.module["first_probe_in_key"]
+        self.assertEqual(split([key, left, probe, right]), (75, 20))
+        for tail in ("S,3,3,90,332,Media", "S,3,0,90,332,Media", "S,3,2,90,332,Retransmit"):
+            self.assertEqual(split([key, left, probe, (90, "S", tail)]), (75, None))
+        self.assertEqual(split([left, probe, right]), (75, None))
+        self.assertEqual(split([key, left, right]), (None, None))
+
     def test_archived_misses_and_new_misses_are_not_offset_by_recoveries(self):
         before = {"sharp_ms": "0;490;499;0;-;" + ";".join(["-"] * 7)}
         current = {"sharp_ms": "-;0;500;-;0;" + ";".join(["-"] * 7)}
