@@ -110,6 +110,16 @@ impl Constraint {
             );
         } else if let Some(proof) = self.proof(now, start, originals) {
             self.arm(now, proof);
+        } else {
+            let floor = Time(now.micros().saturating_sub(START_PROBE_MAX_US));
+            if let Some(proof) = originals.lower_transit(
+                self.after.plus(1).max(floor),
+                start,
+                self.growth_us.saturating_add(MIN_SPAN_US),
+                START_PROBE_SPAN_US,
+            ) {
+                self.arm(now, proof);
+            }
         }
         None
     }
@@ -520,6 +530,66 @@ mod tests {
             f.observe(Time(900_000), &paced_window(650_000, 10_000, 15));
             assert_eq!(f.pace, limited);
         }
+    }
+
+    #[test]
+    fn only_a_sustained_lower_transit_after_a_disordered_burst_can_request_review() {
+        for (offset, hole, late, allow) in [
+            (40_000, false, false, true),
+            (0, false, false, false),
+            (22_000, false, false, false),
+            (40_000, true, false, false),
+            (40_000, false, true, false),
+        ] {
+            let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+            f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+            let limited = f.pace;
+            f.observe(Time(600_000), &paced_window(310_000, 10_000, 5));
+            let mut burst = paced_window(360_000, 10_000 - offset / 4, 10);
+            // 最后两片接收顺序颠倒，最后交网的片已和新平台同速、同延时。
+            burst[3].recv_time = Some(Time(600_250 - offset));
+            if hole {
+                burst.remove(2);
+            }
+            f.observe(Time(640_000), &burst);
+            assert!(f.constraint.as_ref().unwrap().confirm.is_none());
+            let mut clean = paced_window(650_000, 10_000, 15);
+            for p in &mut clean {
+                p.recv_time = p.recv_time.map(|t| Time(t.micros() - offset));
+            }
+            let now = if late { 1_400_000 } else { 900_000 };
+            f.observe(Time(now), &clean);
+            assert_eq!(f.pace, limited);
+            assert_eq!(f.constraint.as_ref().unwrap().confirm.is_some(), allow);
+            let mut next = paced_window(now + 10_000, 10_000, 20);
+            for p in &mut next {
+                p.recv_time = p.recv_time.map(|t| Time(t.micros() - offset));
+            }
+            f.observe(Time(now + 260_000), &next);
+            assert_eq!(f.pace, if allow { limited * 2 } else { limited });
+        }
+    }
+
+    #[test]
+    fn a_compressed_leading_edge_is_not_the_end_of_the_older_steady_window() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+        f.observe(Time(600_000), &paced_window(310_000, 10_000, 5));
+        let mut burst = paced_window(360_000, 500, 10);
+        burst.extend(paced_window(410_000, 500, 15));
+        for (i, p) in burst.iter_mut().enumerate() {
+            p.recv_time = Some(Time(560_000 + i as u64 * 500));
+        }
+        burst[9].recv_time = Some(Time(563_750));
+        f.observe(Time(640_000), &burst);
+        assert!(f.constraint.as_ref().unwrap().confirm.is_none());
+        let mut clean = paced_window(650_000, 10_000, 20);
+        for p in &mut clean {
+            p.recv_time = p.recv_time.map(|t| Time(t.micros() - 86_000));
+        }
+        let proof = f.observe(Time(900_000), &clean);
+        assert!(proof.confirming);
+        assert!(proof.grant_bytes.is_none());
     }
 
     #[test]

@@ -44,6 +44,30 @@ pub(crate) struct Drain {
     pub receive_us: u64,
 }
 
+/// 只比较两端各自的时间差。接收时钟的起点可以和发送端完全不同。
+#[derive(Clone, Copy)]
+struct Stamp {
+    sent: Time,
+    received: Time,
+}
+
+impl Stamp {
+    fn before(self, next: Self) -> bool {
+        self.sent < next.sent && self.received < next.received
+    }
+
+    fn steadies_by(self, end: Self, span_us: u64) -> bool {
+        let send = end.sent.since(self.sent);
+        send >= span_us && send.abs_diff(end.received.since(self.received)) <= MIN_SPAN_US
+    }
+
+    fn leads_by(self, next: Self, margin_us: u64) -> bool {
+        self.before(next)
+            && next.sent.since(self.sent)
+                > next.received.since(self.received).saturating_add(margin_us)
+    }
+}
+
 impl Window {
     /// 与切路同刻的发送无法证明属于新路径，也不拿来估计。
     pub fn change_path(&mut self, now: Time) {
@@ -119,6 +143,82 @@ impl Window {
             expected = seq.checked_sub(1)?;
         }
         None
+    }
+
+    /// 在两个稳定窗口之间可能有乱序的突发。突发区间只核对连续性，不计交付速率。
+    /// 新窗最慢的原片也要比旧窗最快的原片降得足够多，才允许请求一次独立复查。
+    pub(crate) fn lower_transit(
+        &self,
+        from: Time,
+        start: Time,
+        margin_us: u64,
+        span_us: u64,
+    ) -> Option<Drain> {
+        if from >= start {
+            return None;
+        }
+        let (first, worst) = self.steady_tail(start, span_us)?;
+        let (&(_, mut seq), head) = self.history.range((start, 0)..).next()?;
+        let mut later = first;
+        let mut end: Option<Stamp> = None;
+        let mut count = 0;
+        for (&(sent, id), packet) in self.history.range((from, 0)..(start, 0)).rev() {
+            let stamp = Stamp {
+                sent,
+                received: packet.received,
+            };
+            if id.checked_add(1)? != seq || packet.frame != head.frame || !stamp.before(first) {
+                return None;
+            }
+            seq = id;
+            // 乱序或突发边缘打断旧窗口。在它之前重新寻找稳定段。
+            let slower = stamp.leads_by(worst, margin_us);
+            if !slower || !stamp.before(later) || !stamp.steadies_by(later, 0) {
+                end = None;
+                count = 0;
+            }
+            later = stamp;
+            if !slower {
+                continue;
+            }
+            count += 1;
+            if stamp.steadies_by(*end.get_or_insert(stamp), span_us)
+                && count >= MIN_ARRIVED_TO_RAISE
+            {
+                return Some(Drain {
+                    start: sent,
+                    receive_us: 0,
+                });
+            }
+        }
+        None
+    }
+
+    fn steady_tail(&self, start: Time, span_us: u64) -> Option<(Stamp, Stamp)> {
+        let mut recent = self.history.range((start, 0)..);
+        let (&(sent, mut seq), head) = recent.next()?;
+        let first = Stamp {
+            sent,
+            received: head.received,
+        };
+        let mut worst = first;
+        let mut prev = first;
+        for (&(sent, id), packet) in recent {
+            let stamp = Stamp {
+                sent,
+                received: packet.received,
+            };
+            if !prev.before(stamp) || seq.checked_add(1)? != id || packet.frame != head.frame {
+                return None;
+            }
+            // 收到的时间差比交网时的时间差长，意味着这片比上一候选更慢。
+            if stamp.received.since(worst.received) > sent.since(worst.sent) {
+                worst = stamp;
+            }
+            prev = stamp;
+            seq = id;
+        }
+        first.steadies_by(prev, span_us).then_some((first, worst))
     }
 
     /// 窗口内必须全是试发原片，尾部的任一可测区间都能收紧速度上限。
