@@ -3054,6 +3054,42 @@ mod tests {
     }
 
     #[test]
+    fn demand_keeps_change_loss_and_view_together_until_the_job_takes_them() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        assert!(!tx.frame_demand(false).wanted());
+        tx.set_view(Some((640, 360)));
+        tx.lost(7);
+        let demand = tx.frame_demand(true);
+        assert!(demand.changed && demand.loss_notice && demand.refresh.view);
+        assert!(!demand.refresh.restore && !demand.encoder);
+        let blocked = tx.request_frame(Time(0), demand.wanted(), true, true);
+        assert_eq!(blocked.decision(), Decision::Encoding);
+        assert_eq!(tx.frame_demand(true), demand);
+        let job = tx.start_frame(Time(1), 50_000);
+        assert_eq!(job.lost, vec![7]);
+        assert_eq!(job.view, Some((640, 360)));
+        assert!(!tx.frame_demand(false).wanted());
+        assert!(tx.frame_demand(true).wanted());
+    }
+
+    #[test]
+    fn encoder_work_and_idle_restoration_are_independent_of_window_resize() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        tx.refine = true;
+        assert!(tx.frame_demand(false).encoder);
+        tx.refine = false;
+        tx.refresh.restore = true;
+        let demand = tx.frame_demand(false);
+        assert!(demand.wanted() && demand.refresh.restore);
+        assert!(!demand.changed && !demand.encoder && !demand.refresh.view);
+        tx.set_view(Some((640, 360)));
+        let both = tx.frame_demand(false).refresh;
+        assert!(both.view && both.restore);
+        let _ = tx.start_frame(Time(1), 50_000);
+        assert!(!tx.wants_frame());
+    }
+
+    #[test]
     fn a_new_view_size_asks_for_a_frame() {
         let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
         assert!(!tx.wants_frame());
