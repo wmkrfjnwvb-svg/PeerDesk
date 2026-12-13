@@ -82,8 +82,17 @@ impl Prefix {
             self.constrained = true;
             // 用同一批包的两端跨度估计排队增长，不需要对齐两地时钟。
             let rate = self.pace.saturating_mul(sample.send_us) / sample.receive_us;
-            // 首批同刻的包会缩短发送跨度，实收本身仍是已经送达的证据。
-            self.pace = rate.max(bps).clamp(self.floor, self.pace);
+            // 只在首窗的无损原片上区分初始批次串行化与持续积压。
+            // 两段交付都快于当前节奏时，至多采用较慢一段的实测，不额外探高。
+            let ceiling = if self.since.is_none() && !self.loss {
+                self.window
+                    .initial_service(sample)
+                    .unwrap_or_default()
+                    .clamp(self.pace, self.limit)
+            } else {
+                self.pace
+            };
+            self.pace = rate.max(bps).clamp(self.floor, ceiling);
         } else if !self.constrained && !self.loss {
             // 只探下一档。刚起步时同批发出的若干原包不能抬高探测基数。
             self.pace = self
@@ -129,6 +138,58 @@ mod tests {
                 recv_time: Some(Time(send_start + 200_000 + receive_step * u64::from(i))),
             })
             .collect()
+    }
+
+    fn initial_train() -> Vec<PacketResult> {
+        (0..9u32)
+            .map(|seq| PacketResult {
+                sent: SentPacket {
+                    seq,
+                    size: 1200,
+                    kind: PacketKind::Media,
+                    frame: Some(1),
+                    send_time: Time(u64::from(seq.saturating_sub(4)) * 10_000),
+                },
+                recv_time: Some(Time(100_000 + u64::from(seq) * 9000)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn initial_serialization_only_authorizes_the_observed_service() {
+        // 首批和后续原片分别 4800 B / 36 ms，按既有接收时间戳精度保守计量。
+        let packets = initial_train();
+        let mut batched = Prefix::new(875_000, 100_000, 30_000_000, 250_000);
+        batched.observe(Time(300_000), &packets);
+        assert_eq!(batched.pace, 1_059_310);
+        let mut split = Prefix::new(875_000, 100_000, 30_000_000, 250_000);
+        split.observe(Time(180_000), &packets[..5]);
+        split.observe(Time(350_000), &packets[5..]);
+        assert_eq!(split.pace, batched.pace);
+        split.observe(Time(355_000), &packets);
+        assert_eq!(split.pace, batched.pace);
+        let mut capped = Prefix::new(875_000, 100_000, 1_000_000, 250_000);
+        capped.observe(Time(300_000), &packets);
+        assert_eq!(capped.pace, 1_000_000);
+    }
+
+    #[test]
+    fn initial_serialization_rejects_feedback_holes_batching_and_slow_tail() {
+        let mut gap = initial_train();
+        gap.remove(3);
+        let mut lost = initial_train();
+        lost[3].recv_time = None;
+        let mut grouped = initial_train();
+        grouped[2].recv_time = grouped[1].recv_time;
+        let mut reordered = initial_train();
+        reordered[2].recv_time = Some(Time(108_000));
+        let mut slow = initial_train();
+        slow[8].recv_time = Some(Time(181_000));
+        for packets in [gap, lost, grouped, reordered, slow] {
+            let mut f = Prefix::new(875_000, 100_000, 30_000_000, 250_000);
+            f.observe(Time(300_000), &packets);
+            assert!(f.pace <= 875_000);
+        }
     }
 
     #[test]

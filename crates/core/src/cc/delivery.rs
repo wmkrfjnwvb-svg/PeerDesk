@@ -46,6 +46,40 @@ impl Window {
         }
     }
 
+    /// 首批同刻交网时，把批内序列化和之后原包的接收跨度分开计。
+    /// 两段都扣掉已经到达的首包，只取两者较慢的实测速率，不推算空闲容量。
+    pub(crate) fn initial_service(&self, sample: Evidence) -> Option<u64> {
+        if self.history.len() != sample.packets || sample.frames != 1 {
+            return None;
+        }
+        let mut packets = self.history.iter();
+        let (&(first_send, mut seq), first) = packets.next()?;
+        let mut end = first.received;
+        let mut head = first.received;
+        let mut early = (1_u32, 0_u64);
+        let mut late = (1_u32, 0_u64);
+        for (&(sent, id), arrival) in packets {
+            if id != seq.checked_add(1)? || arrival.received <= end {
+                return None;
+            }
+            seq = id;
+            end = arrival.received;
+            let (count, bytes) = if sent == first_send {
+                head = end;
+                &mut early
+            } else {
+                &mut late
+            };
+            *count += 1;
+            *bytes += arrival.bytes;
+        }
+        let rate = |span: u64, (count, bytes): (u32, u64)| {
+            (span >= MIN_SPAN_US && count >= MIN_ARRIVED_TO_RAISE && bytes >= MIN_LENGTH)
+                .then(|| bytes * 8_000_000 / span.saturating_add(DELTA_UNIT_US))
+        };
+        Some(rate(head.since(first.received), early)?.min(rate(end.since(head), late)?))
+    }
+
     pub fn reported(&mut self, now: Time, packets: &[PacketResult]) {
         for packet in packets {
             let sent = packet.sent;
