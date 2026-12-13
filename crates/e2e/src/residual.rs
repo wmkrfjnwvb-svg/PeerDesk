@@ -6,7 +6,6 @@ use std::sync::{Arc, Weak};
 #[derive(Debug, Default, Clone)]
 pub struct Audit {
     previous: Option<(u32, Weak<Screen>, Arc<Screen>)>,
-    rows: Vec<Sample>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -19,41 +18,56 @@ struct Sample {
 }
 
 impl Audit {
-    pub(crate) fn drain_into(&mut self, output: &mut Samples) {
-        output.0.append(&mut self.rows);
-    }
-    pub(crate) fn observe(&mut self, id: u32, source: &Arc<Screen>, shown: &Arc<Screen>) {
-        if let Some((previous, s, old)) =
-            self.previous
-                .replace((id, Arc::downgrade(source), Arc::clone(shown)))
+    pub(crate) fn observe(
+        &mut self,
+        id: u32,
+        source: &Arc<Screen>,
+        shown: &Arc<Screen>,
+        out: &mut Samples,
+    ) {
+        let generation = Arc::downgrade(source);
+        let current = (id, generation.clone(), Arc::clone(shown));
+        let Some((previous, old_generation, old)) = self.previous.replace(current) else {
+            return;
+        };
+        if previous.checked_add(1) != Some(id)
+            || !old_generation.ptr_eq(&generation)
+            || dimensions(source) != dimensions(shown)
+            || dimensions(&old) != dimensions(shown)
         {
-            if previous.checked_add(1) == Some(id)
-                && s.ptr_eq(&Arc::downgrade(source))
-                && source.width() == shown.width()
-                && source.height() == shown.height()
-                && shown.width() == old.width()
-                && shown.height() == old.height()
-            {
-                let mut sample = Sample {
-                    frame: id,
-                    pixels: shown.pixels().len(),
-                    ..Sample::default()
-                };
-                for ((&a, &b), &c) in old.pixels().iter().zip(shown.pixels()).zip(source.pixels()) {
-                    let luma = |v: u32| {
-                        0.299 * f64::from((v >> 16) & 255)
-                            + 0.587 * f64::from((v >> 8) & 255)
-                            + 0.114 * f64::from(v & 255)
-                    };
-                    let delta = luma(b) - luma(a);
-                    let e = luma(c) - luma(b);
-                    sample.dot += delta * e;
-                    sample.change += delta * delta;
-                    sample.error += e * e;
-                }
-                self.rows.push(sample);
-            }
+            return;
         }
+        out.0.push(Sample::measure(id, source, &old, shown));
+    }
+}
+
+fn dimensions(screen: &Screen) -> (u16, u16) {
+    (screen.width(), screen.height())
+}
+
+// 与原来的亮度评分逐帧独立核对。离线实验不更改原有评分函数。
+fn luma(v: u32) -> f64 {
+    0.299 * f64::from((v >> 16) & 255)
+        + 0.587 * f64::from((v >> 8) & 255)
+        + 0.114 * f64::from(v & 255)
+}
+
+impl Sample {
+    fn measure(frame: u32, source: &Screen, old: &Screen, shown: &Screen) -> Self {
+        let mut result = Self {
+            frame,
+            pixels: shown.pixels().len(),
+            ..Self::default()
+        };
+        for ((&a, &b), &c) in old.pixels().iter().zip(shown.pixels()).zip(source.pixels()) {
+            let y = luma(b);
+            let delta = y - luma(a);
+            let error = luma(c) - y;
+            result.dot += delta * error;
+            result.change += delta * delta;
+            result.error += error * error;
+        }
+        result
     }
 }
 
@@ -82,39 +96,43 @@ mod tests {
     }
 
     #[test]
-    fn inner_product_distinguishes_undershoot_and_overshoot() {
+    fn inner_product_distinguishes_undershoot_and_overshoot() -> Result<(), &'static str> {
         let mut log = Audit::default();
+        let mut rows = Samples::default();
         let s = gray(12);
         for (i, y) in [(1, 8), (2, 10), (3, 14), (4, 14)] {
-            log.observe(i, &s, &gray(y));
+            log.observe(i, &s, &gray(y), &mut rows);
         }
-        let [a, b, c] = log.rows.as_slice() else {
-            panic!("需要三次连续修正")
+        let [a, b, c] = rows.0.as_slice() else {
+            return Err("需要三次连续修正");
         };
         assert_eq!(a.frame, 2);
         assert!((a.dot / a.change - 1.0).abs() < 1e-9);
         assert!((b.dot / b.change + 0.5).abs() < 1e-9);
         assert!((b.error - 16.0).abs() < 1e-9);
         assert!(c.change.abs() < 1e-9);
+        Ok(())
     }
 
     #[test]
     fn a_new_generation_with_the_same_pixels_breaks_the_pair() {
         let mut log = Audit::default();
-        log.observe(1, &gray(12), &gray(8));
-        log.observe(2, &gray(12), &gray(10));
-        assert!(log.rows.is_empty());
+        let mut rows = Samples::default();
+        log.observe(1, &gray(12), &gray(8), &mut rows);
+        log.observe(2, &gray(12), &gray(10), &mut rows);
+        assert!(rows.0.is_empty());
     }
 
     #[test]
     fn never_project_across_scaling_or_a_missing_display() {
         let mut log = Audit::default();
+        let mut rows = Samples::default();
         let source = gray(12);
         let smaller = Arc::new(Screen::new(1, 1, 0));
-        log.observe(1, &source, &smaller);
-        log.observe(2, &source, &smaller);
-        log.observe(3, &source, &gray(12));
-        log.observe(5, &source, &gray(10));
-        assert!(log.rows.is_empty());
+        log.observe(1, &source, &smaller, &mut rows);
+        log.observe(2, &source, &smaller, &mut rows);
+        log.observe(3, &source, &gray(12), &mut rows);
+        log.observe(5, &source, &gray(10), &mut rows);
+        assert!(rows.0.is_empty());
     }
 }

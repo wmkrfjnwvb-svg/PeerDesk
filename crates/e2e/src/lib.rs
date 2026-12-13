@@ -1237,8 +1237,7 @@ impl Stage for PixelStage {
             (self.sources.front(), &self.shown, &self.temporal)
         {
             if *id == frame_id {
-                self.audit.observe(frame_id, source, shown);
-                self.audit.drain_into(out);
+                self.audit.observe(frame_id, source, shown, out);
             }
         }
     }
