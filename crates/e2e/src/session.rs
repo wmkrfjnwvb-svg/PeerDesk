@@ -1617,17 +1617,26 @@ impl<N: Network<Packet>> Tagged<'_, N> {
 
 /// 跑完全部对。
 fn drive<N: Wire>(
-    mut net: Shared<N>,
+    net: Shared<N>,
     steps: Vec<(u64, N::Step)>,
     specs: &[Spec<'_>],
     record: bool,
 ) -> Result<Vec<Finished>, Error> {
-    let mut steps = Steps::new(steps);
-    let mut pairs = specs
+    let steps = Steps::new(steps);
+    let pairs = specs
         .iter()
         .enumerate()
         .map(|(i, spec)| Pair::new(spec, i, record))
         .collect::<Result<Vec<_>, _>>()?;
+    drive_pairs(net, steps, pairs)
+}
+
+/// 从已初始化的会话开始运行。测试可以预先排入一组探测，仍走相同的事件循环。
+fn drive_pairs<N: Wire>(
+    mut net: Shared<N>,
+    mut steps: Steps<N::Step>,
+    mut pairs: Vec<Pair<'_>>,
+) -> Result<Vec<Finished>, Error> {
     let mut now = Time::ZERO;
     loop {
         let boundary = pairs.iter().filter_map(Pair::boundary).min();
@@ -2522,3 +2531,6 @@ mod tests {
 
     mod encode_governor_tests;
 }
+
+#[cfg(test)]
+mod early_probe;
