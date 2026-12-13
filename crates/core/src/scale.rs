@@ -193,6 +193,11 @@ impl ScalePolicy {
         self.last_change = Some(now);
     }
 
+    /// 上次采集后是否仍可确认没有新变化。编码过程中到达的变化也算。
+    pub(crate) fn unchanged_since(&self, start: Time) -> bool {
+        self.last_change.is_some_and(|t| t <= start)
+    }
+
     /// 画面停下时调用（例如每次收到反馈）：停够了、原尺寸关键帧也送得完，就升回原尺寸。
     /// 返回真表示要编一帧（调用方让编码器出原尺寸的关键帧）。
     pub fn on_idle(&mut self, now: Time, rate_bps: u64, key_pending: bool) -> bool {

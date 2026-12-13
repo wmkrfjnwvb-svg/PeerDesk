@@ -251,6 +251,9 @@ pub struct SenderConfig {
 /// B 阶段改成跟着往返走。
 pub const FRAME_DEADLINE_US: u64 = 250_000;
 
+/// 没有新包、待补分片或新结算时，接收端仍按此周期反馈。产品和仿真共用。
+pub const IDLE_FEEDBACK_US: u64 = 1_000_000;
+
 impl Default for SenderConfig {
     fn default() -> Self {
         Self {
@@ -589,6 +592,8 @@ pub struct MediaSender {
     notes: (Vec<u32>, Option<(u32, u32)>),
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
     refine: bool,
+    /// 已收敛的同源细化尾帧可能只漏了一份确认。画面变化即撤销等待。
+    quiet_tail: bool,
     rate: Box<dyn RateEstimator>,
     /// 已发出、还没有定论的帧：(帧号, 发出时间, 线上字节数)。
     unacked: VecDeque<(u32, Time, u64)>,
@@ -688,6 +693,7 @@ impl MediaSender {
             codec,
             notes: (Vec::new(), None),
             refine: false,
+            quiet_tail: false,
             unacked: VecDeque::new(),
             last_frame: 0,
             last_key: 0,
@@ -1248,6 +1254,7 @@ impl MediaSender {
     /// 用来判断画面是不是停下了（见 [`crate::scale`]）。
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
+        self.quiet_tail = false;
         self.scale.on_change(now);
     }
 
@@ -1535,7 +1542,15 @@ impl MediaSender {
             .max(MIN_DRAIN_BPS);
         while let Some((id, at, bytes)) = self.unacked.front().copied() {
             let transfer_us = bytes.saturating_mul(8_000_000) / drain_bps;
-            if now.since(at) < ack_timeout.saturating_add(transfer_us) {
+            let deadline = ack_timeout.saturating_add(transfer_us);
+            // 仅剩最后一幅补清晰帧，且没有新任务在等它。漏掉这次 ACK 后直到
+            // 空闲反馈才有下一个确认机会。明确跳帧仍由 acknowledge 当场处理。
+            let wait = if self.quiet_tail && id == self.last_frame && !self.wants_frame() {
+                deadline.saturating_add(IDLE_FEEDBACK_US)
+            } else {
+                deadline
+            };
+            if now.since(at) < wait {
                 break;
             }
             self.unacked.pop_front();
@@ -1559,6 +1574,12 @@ impl MediaSender {
             return Ok(Vec::new());
         };
         // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
+        self.quiet_tail = self.codec == Codec::H264
+            && !encoded.key
+            && !refine
+            && self
+                .sent_start
+                .is_some_and(|previous| self.scale.unchanged_since(previous));
         self.sent_start = Some(job.started);
         self.frame_interval_us = job.interval_us;
         // 发了一帧：静止探测从头排（停下 2 秒后第一次），之前那一组的结果不再认（包串速率可能是这一帧的）
@@ -4693,6 +4714,77 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
+    }
+
+    // 先交付关键帧，再发最后一幅同源细化帧，恰好漏掉确认它的那一份反馈。
+    fn quiet_tail(refine: bool, changed: bool) -> MediaSender {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        let mut encoder = FakeEncoder::default();
+        let frame = Frame::rgb(Screen::new(16, 16, 1));
+        tx.screen_changed(Time::ZERO);
+        let first = tx.start_frame(Time::ZERO, 180_000);
+        let (key, _) = encode_job(&mut encoder, &first, &frame, true).unwrap();
+        tx.finish_frame(Time(10_000), &first, key, true).unwrap();
+        tx.on_feedback(
+            Time(200_000),
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                ..Feedback::default()
+            },
+        );
+        if changed {
+            tx.screen_changed(Time(490_000));
+        }
+        let last = tx.start_frame(Time(500_000), 180_000);
+        // 假后端只在 changed 时给出增量载荷。传输层的源变化以 screen_changed 为准。
+        let (delta, _) = encode_job(&mut encoder, &last, &frame, true).unwrap();
+        tx.finish_frame(Time(550_000), &last, delta, refine)
+            .unwrap();
+        tx
+    }
+
+    #[test]
+    fn quiet_tail_accepts_idle_confirmation_without_forcing_idr() {
+        let mut tx = quiet_tail(false, false);
+        tx.expire_unacked(Time(1_300_000));
+        assert_eq!(tx.oldest_unacked(), Some(2), "空闲反馈还没有到期");
+        tx.on_feedback(
+            Time(1_750_000),
+            &Feedback {
+                floor: 2,
+                delivered: 3,
+                ..Feedback::default()
+            },
+        );
+        assert_eq!(tx.oldest_unacked(), None);
+        assert_eq!(tx.stats().lost, 0);
+        assert!(!tx.wants_frame());
+    }
+
+    #[test]
+    fn quiet_tail_never_defers_new_content_or_a_real_gap() {
+        let mut input = quiet_tail(false, false);
+        input.expire_unacked(Time(1_300_000));
+        input.screen_changed(Time(1_310_000));
+        assert_eq!(input.start_frame(Time(1_310_000), 180_000).lost, vec![2]);
+        let mut skipped = quiet_tail(false, false);
+        skipped.on_feedback(
+            Time(800_000),
+            &Feedback {
+                floor: 2,
+                delivered: 2,
+                ..Feedback::default()
+            },
+        );
+        assert_eq!(skipped.stats().lost, 1);
+        for mut tx in [quiet_tail(true, false), quiet_tail(false, true)] {
+            tx.expire_unacked(Time(1_300_000));
+            assert_eq!(tx.stats().lost, 1);
+        }
+        let mut no_feedback = quiet_tail(false, false);
+        no_feedback.expire_unacked(Time(2_400_000));
+        assert_eq!(no_feedback.stats().lost, 1);
     }
 
     /// 关键帧发出后一直没有反馈（丢了一片，接收端发现不了）：会话循环判它丢失，

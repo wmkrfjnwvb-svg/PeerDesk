@@ -8,6 +8,7 @@ use peerdesk_core::crypto::Suite;
 use peerdesk_core::file::FileMeta;
 use peerdesk_core::frame::Picture;
 use peerdesk_core::input::{InputEvent, InputSender};
+use peerdesk_core::media::IDLE_FEEDBACK_US;
 use peerdesk_core::media::{DecodeJob, DecodeWorker, MediaReceiver};
 use peerdesk_core::proto::{Caps, Channel, Control, Purpose};
 use peerdesk_core::reaction::{FrameStamp, ReactionTracker, ReactionWindow, Shown};
@@ -29,8 +30,6 @@ use crate::{Fingerprint, Link, NetError};
 
 /// 输入包的重发间隔：有未确认的事件时按这个间隔重发。
 const INPUT_RESEND: Duration = Duration::from_millis(20);
-/// 没有新情况时两次反馈之间的间隔（微秒）。
-const IDLE_FEEDBACK_US: u64 = 1_000_000;
 /// 这么久一个包都没收到就认为网络断了（QUIC 保活每 2 秒一次，正常时不会这么久没包），
 /// 不等 10 秒的空闲超时，好让界面尽快显示“网络重连中”并换通道。
 const SILENCE_LOST_US: u64 = 3_000_000;
