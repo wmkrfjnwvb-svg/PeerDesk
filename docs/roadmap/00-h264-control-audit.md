@@ -70,3 +70,53 @@ done
 **复验与反例**　Linux x86_64 软件 H.264，八场旧指标和指纹同 `7ebd23e5` 和 `336b054`。相对 `336b054`，369 帧旧列和 284 次显示事件逐字节相同，发送 13,444,539 B，七次回落保留。开编时 352 帧证据有效，15 帧未证实，2 帧已过期。59 帧有未发包体，其中 58 帧扣除后对照额度降低。
 
 七个回落帧均因判丢出关键帧，速率证据均有效。只有 ms24-03598 帧 30 有未发积压，19,490 B 使对照额度从 50,532 B 降至 37,318 B。q-0635 帧 22 没有未发积压，反馈排队 97,300 µs，原始 8,244 B 经画像折扣和排队保底成为 1,648 B，对照只剩 382 B，实际 QP 51、20,952 B。ms24-00309 帧 42 的对照为 71,050 B，超过实际 66,521 B，画质仍回落。单独检查积压、过期或帧超额都会漏报。
+
+## P1.2 原包送达时钟
+
+2026-12-13。独立分支 `codex/p12-delivery` 从 `codex/p12-budget@1744607` 继续。控制对照 `v1-codex@7ebd23e5`。[只读窗口](../../crates/core/src/cc/delivery.rs) `c1f4348` 与[帧表接入](../../crates/e2e/src/frame_path.rs) `3095107` 只在真实 H.264 追踪中启用，不改产品速率。回退时去掉上述两项或关闭跟踪即可。
+
+### 各模块分别知道什么
+
+|模块|输入与输出|职责边界|
+|---|---|---|
+|发送历史|发送时刻、序号、线上大小、包类型、接收时刻，按序号结算一次|不为未确认和未发送的包推测抵达时间|
+|送达窗口|取有帧号的原始媒体分片，排除丢包、重传、校验和探测。保留不超过一份最大到达报告的原片|只量一段已发生的传输。源供给不足时，低读数不足以证明拥塞。切路立即清空对照，拒绝切路前及同刻的迟到样本|
+|FrameCc|维持原有容量估计、应用受限判定、探测和节奏|不使用新读数调速。原来的 `rate_age_us` 从反馈接收算，新列从已确认原包的本机发送时间算|
+|媒体预算|开编时记录真实额度、排队和原包读数，随任务直到发布|编码期间到达的报告只能供下一帧使用。原片实收速率、可用容量和扣费后的编码预算分别记录|
+
+时间窗以最新确认原片的发送时间为右端，向前取一轮 RTT 和现有最小可升速包数乘以帧间隔两者中较长者。再按已有策略的新鲜度截断。样本不足、同批收发、过期和没有任何确认均不报数值，不能填零。发送跨度扣末包，接收跨度扣首包。并列端点都减最大一包。接收跨度按报告精度另加一刻度，再取两个速率的较小值，防止压缩的到达时刻推高读数。不同端的绝对时钟没有相减。
+
+**复现的反例。** 三个跨帧原包 1200、1000、200 B 跨 20 ms 发出，接收跨度为 11 ms。发送 880000 bps，接收按 11.25 ms 为 853333 bps，取后者。把接收跨度压至 7 ms，结果停在 880000 bps。离开旧路径后，即使随后收到旧报告也不能刷新新样本。三项测试和开编首帧缺测断言先失败后通过。
+
+`frames.csv` 在原列之后新增 `original_state`、`original_packets`、`original_frames`、`original_send_us`、`original_recv_us`、`original_age_us`、`original_bps`。其中 `empty` 表示尚无证据，`stale` 表示最新证据已过期，`sparse` 表示包数或字节不足，`batched` 表示收发任一跨度不足，`measured` 才有速率。
+
+### 结果与判断
+
+软件 H.264 八场 369 帧，原有帧表每行前缀与 24 个事件、特征和阶段文件不变。阶段 CSV 和指纹与原版逐字节相同。测得 287 次，批读或短跨度 51 次，稀疏 23 次，无数据 8 次。可测中有 210 次覆盖多帧，247 次最新原片年龄超过 100 ms。这说明大帧发送时限不宜直接拿来当作样本过期门槛。
+
+|回落帧|目标 bps|原包 bps|最新原片年龄 µs|
+|---|---:|---:|---:|
+|q-0635 / 22|1419152|1654960|520176|
+|00309 / 42|7105061|2350357|1116271|
+|03598 / 30|6350898|1707059|242946|
+|05604 / 43|5837025|3134620|1297828|
+|07304 / 34|6462086|3737295|961191|
+|08303 / 35|6189187|574334|1243986|
+|08923 / 36|6113055|1264905|292365|
+
+q-0635 的反馈年龄 6788 µs，最新原片却已发出 520176 µs。只看新到的反馈会高估证据的新鲜程度。历史 ms-02683 / 4 的 237 帧中 167 帧有读数，4–6 秒内 25 次开编有 19 次跨帧读数，只有两次高于当时目标。未证明新读数足以补上恢复速度，不能据此切换控制器。下一步用相同采集与包序，只改变报告延迟，分别核对静止、突发、切路和上行受限时的可信下界。
+
+### 上游核对与复验
+
+参考 WebRTC [吞吐估计](https://github.com/webrtc-mirror/webrtc/blob/main/modules/congestion_controller/goog_cc/robust_throughput_estimator.cc#L125-L203)的收发端点与发送限速，[确认码率](https://github.com/webrtc-mirror/webrtc/blob/main/modules/congestion_controller/goog_cc/acknowledged_bitrate_estimator.cc#L43-L72)的应用受限状态，[节奏器](https://github.com/webrtc-mirror/webrtc/blob/main/modules/pacing/pacing_controller.cc#L239-L276)的传输开销，以及[编码资源管理](https://github.com/webrtc-mirror/webrtc/blob/main/video/adaptation/video_stream_encoder_resource_manager.cc#L270-L285)的 CPU 与质量资源分离。核对的文件 Git blob 依次以 `ed021e73`、`d330cad6`、`96fb3cbd`、`399430ec` 开头。桌面静止有真实的空闲间隙。这里保留窗口内的最长停顿，不套用替换最大间隙的处理。代码独立实现。
+
+按[八场输入](00-frame-quality.md)设置 `src`、`out`、`bin` 并生成 control 目录，使用干净构建目录。
+
+```sh
+cargo test --release --locked -p peerdesk-core --lib cc::delivery::
+cargo test --release --locked -p peerdesk-e2e --lib quality_observes_capture
+cargo build --release --locked -p peerdesk-e2e --example trace --example desktop_metrics
+for w in "$src"/*.world "$src"/drops/*.world "$out"/control/*.world crates/e2e/bench/ms144/worlds/513f2901ec789db8.world; do
+  "$bin/trace" "$w" "$out/$(basename "$w" .world)"
+done
+```
