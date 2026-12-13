@@ -447,6 +447,16 @@ impl Reassembler {
         whole.chain(parts).take(limit).collect()
     }
 
+    #[cfg(feature = "h264-prefix-receive")]
+    pub(crate) fn missing_after_progress(
+        &self,
+        now: Time,
+        age: u64,
+        limit: usize,
+    ) -> Vec<(u32, u16)> {
+        self.missing(now, age, limit)
+    }
+
     /// 正在收的帧的进度：`(帧号, PROGRESS | 已到的分片数)`，最新的 `limit` 帧。随重传请求一起发给发送端
     /// （见 [`PROGRESS`]）。
     #[must_use]
@@ -1299,6 +1309,30 @@ mod tests {
         assert_eq!(r.progress(1), vec![(2, PROGRESS | 1)]);
         // 重传请求不受影响：照旧缺的全要
         assert_eq!(r.missing(Time(1_000), 500, 10).len(), 5);
+    }
+
+    #[cfg(feature = "h264-prefix-receive")]
+    #[test]
+    fn request_silent_tails_without_delaying_known_holes() {
+        let mut r = Reassembler::new(50_000, 8);
+        let input = packets(1, 500, 100);
+        r.push(Time(0), input[0].clone()).unwrap();
+        r.push(Time(9_000), input[1].clone()).unwrap();
+        assert_eq!(r.progress(1), vec![(1, PROGRESS | 2)]);
+        assert_eq!(r.missing(Time(10_000), 10_000, 1), vec![(1, 2)]);
+        assert!(r.missing_after_progress(Time(10_000), 10_000, 1).is_empty());
+        // 重复包不证明有新进展。真正的末片丢失必须在原有静默窗口到期时重报。
+        r.push(Time(18_999), input[1].clone()).unwrap();
+        assert!(r.missing_after_progress(Time(18_999), 10_000, 1).is_empty());
+        assert_eq!(
+            r.missing_after_progress(Time(19_000), 10_000, 1),
+            vec![(1, 2)]
+        );
+        r.push(Time(19_001), input[3].clone()).unwrap();
+        assert_eq!(
+            r.missing_after_progress(Time(19_001), 10_000, 2),
+            vec![(1, 2), (1, 4)]
+        );
     }
 
     #[test]
