@@ -981,6 +981,11 @@ impl<'a> Pair<'a> {
         });
         if let Some(report) = feedback.and_then(|check| check.report) {
             let fb = report.body;
+            if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                trace
+                    .receipts
+                    .generated(now, self.fb_seq, &fb, self.s.probe_ids, report.reason);
+            }
             let header = Header {
                 channel: Channel::Control,
                 flags: 0,
@@ -1027,6 +1032,9 @@ impl<'a> Pair<'a> {
                 .as_ref()
                 .and_then(|_| self.tx.oldest_unacked());
             let again = self.tx.on_feedback_datagram(now, body).unwrap_or_default();
+            if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                trace.receipts.processed(now, header.seq, oldest, &again);
+            }
             if let (Some(path), Some(first), Some(obs)) =
                 (&mut self.frame_path, oldest, self.tx.last_observation())
             {
@@ -1075,6 +1083,9 @@ impl<'a> Pair<'a> {
                 });
             }
             return Ok(());
+        }
+        if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+            trace.arrived(header.seq, now);
         }
         self.feedback_schedule.received();
         let size = u64::try_from(size).unwrap_or(u64::MAX);

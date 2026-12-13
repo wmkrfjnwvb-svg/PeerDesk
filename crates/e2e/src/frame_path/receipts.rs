@@ -1,4 +1,4 @@
-//! 单会话的双向数据报元数据。序号按方向独立，两个端各用自己的单调时钟。
+//! 单会话的反向反馈。按反馈序号对齐两端事件，两个端各用自己的单调时钟。
 //! 解开的是已经生成的到达报告，未抵达发送端的反馈不能充当决策证据。
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -11,6 +11,119 @@ use peerdesk_core::Time;
 use super::number;
 
 use peerdesk_core::media::reports::Reason;
+#[derive(Debug, Clone)]
+struct Control {
+    generated: Time,
+    bytes: usize,
+    reason: Reason,
+    reports: String,
+    processed: Option<(Time, Option<u32>, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Receipts {
+    feedback: BTreeMap<u32, Control>,
+}
+
+fn pairs(values: impl Iterator<Item = (u32, u16)>) -> String {
+    values
+        .map(|(f, n)| format!("{f}:{n}"))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+impl Receipts {
+    pub(crate) fn generated(
+        &mut self,
+        now: Time,
+        seq: u32,
+        body: &[u8],
+        progress_enabled: bool,
+        reason: Reason,
+    ) {
+        // E2E 媒体会话始终打开到达报告。只保存协议字段，不留媒体内容或原始包。
+        let reports = match decode_feedback_v2(body) {
+            Ok((fb, requests, report)) => {
+                let mark = |n: u16| progress_enabled && n != WHOLE_FRAME && n & PROGRESS != 0;
+                let progress = pairs(
+                    requests
+                        .iter()
+                        .filter(|(_, n)| mark(*n))
+                        .map(|(f, n)| (*f, n & !PROGRESS)),
+                );
+                let nacks = pairs(requests.into_iter().filter(|(_, n)| !mark(*n)));
+                let arrivals = report.map_or_else(String::new, |r| {
+                    (0u32..)
+                        .zip(r.arrivals)
+                        .map(|(s, t)| {
+                            format!(
+                                "{}:{}",
+                                r.base_seq.wrapping_add(s),
+                                number(t.map(Time::micros))
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|")
+                });
+                format!(
+                    "{},{},{},{arrivals},{progress},{nacks}",
+                    fb.floor, fb.delivered, fb.recv_bytes_per_s
+                )
+            }
+            Err(_) => "NA,NA,NA,NA,NA,NA".to_owned(),
+        };
+        self.feedback.insert(
+            seq,
+            Control {
+                generated: now,
+                reason,
+                bytes: HEADER_LEN + body.len(),
+                reports,
+                processed: None,
+            },
+        );
+    }
+
+    pub(crate) fn processed(
+        &mut self,
+        now: Time,
+        seq: u32,
+        oldest: Option<u32>,
+        again: &[Outgoing],
+    ) {
+        if let Some(fb) = self.feedback.get_mut(&seq) {
+            fb.processed.get_or_insert_with(|| {
+                (now, oldest, pairs(again.iter().filter_map(|p| p.fragment)))
+            });
+        }
+    }
+
+    /// oldest_before 是处理反馈前最早未结算帧。scheduled 只记准许补发的片，实发另看视频表。
+    pub fn write_feedback(&self, mut out: impl Write) -> io::Result<()> {
+        writeln!(out,"seq,generated_us,processed_us,floor,delivered,recv_Bps,arrivals,progress,nacks,oldest_before,scheduled,wire_bytes,reason")?;
+        for (seq, f) in &self.feedback {
+            let p = f.processed.as_ref();
+            writeln!(
+                out,
+                "{seq},{},{},{},{},{},{},{}",
+                f.generated.micros(),
+                number(p.map(|e| e.0.micros())),
+                f.reports,
+                number(p.and_then(|e| e.1)),
+                p.map_or("NA", |e| e.2.as_str()),
+                f.bytes,
+                match f.reason {
+                    Reason::Settled => "settled",
+                    Reason::Missing => "missing",
+                    Reason::Received => "received",
+                    Reason::Idle => "idle",
+                }
+            )?;
+        }
+        out.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
