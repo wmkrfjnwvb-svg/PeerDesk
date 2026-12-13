@@ -1190,6 +1190,18 @@ impl MediaSender {
         self.pending_probe.take().into_iter().collect()
     }
 
+    /// 产品和回放在相同的控制节拍向节奏器移交已授权组。
+    pub fn enqueue_probes(&mut self, pacer: &mut crate::pacer::Pacer) {
+        for cluster in self.take_probes() {
+            #[cfg(feature = "h264-probe-queue")]
+            if self.codec == Codec::H264 && !self.encode_hw {
+                pacer.push_after_started(cluster);
+                continue;
+            }
+            pacer.push_probe(cluster);
+        }
+    }
+
     /// 节奏器的发送速率：网络控制器给的（目标的 1.1 倍）；老的估计器按老规则（`legacy_pacing` 是
     /// `PEERDESK_PACE` 开关，见 [`crate::pacer::rate_for`]）。
     #[must_use]

@@ -938,9 +938,7 @@ impl Accepted {
                     if let Some(j) = &journal {
                         j.measures(&mut media);
                     }
-                    for cluster in media.take_probes() {
-                        pacer.push_probe(cluster);
-                    }
+                    media.enqueue_probes(&mut pacer);
                     if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
                 }
                 _ = pace_tick.tick(), if !pacer.is_empty() => {

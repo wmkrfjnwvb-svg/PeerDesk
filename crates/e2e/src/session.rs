@@ -963,9 +963,7 @@ impl<'a> Pair<'a> {
             self.tx.on_tick(now);
             self.drain_journal(false);
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
-            for cluster in self.tx.take_probes() {
-                self.pacer.push_probe(cluster);
-            }
+            self.tx.enqueue_probes(&mut self.pacer);
             self.next_tick = now.plus(CC_TICK_US);
             if self.trace_events && now.micros() % 1_000_000 < CC_TICK_US {
                 let line = self

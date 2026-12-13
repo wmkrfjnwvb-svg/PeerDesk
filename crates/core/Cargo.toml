@@ -20,3 +20,7 @@ crc32fast = "1"
 
 [lints]
 workspace = true
+
+[features]
+# 软件 H.264 仅在已开始的媒体帧边界交给探测组，默认关闭。
+h264-probe-queue = []

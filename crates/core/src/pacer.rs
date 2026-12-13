@@ -135,6 +135,11 @@ impl Pacer {
         self.probes.push_back((cluster, 0, None));
     }
 
+    #[cfg(feature = "h264-probe-queue")]
+    pub(crate) fn push_after_started(&mut self, cluster: ProbeCluster) {
+        self.push_probe(cluster);
+    }
+
     /// 发出到期的探测包；探测还没发完时返回 `true`（画面分片先不发）。
     fn pop_probes(&mut self, now: Time, out: &mut Vec<Outgoing>) -> bool {
         while let Some((cluster, sent, next)) = self.probes.front_mut() {
@@ -380,6 +385,9 @@ mod tests {
         let out = p.pop_ready(now, rate);
         assert_eq!(out.first().map(|o| o.flags), Some(250));
     }
+
+    #[cfg(feature = "h264-probe-queue")]
+    mod probe_queue;
 
     #[test]
     fn probe_tail_exposes_the_same_refill_released_to_the_waiting_media() {
