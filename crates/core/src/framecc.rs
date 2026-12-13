@@ -781,6 +781,49 @@ impl RateEstimator for FrameCc {
 mod tests {
     use super::*;
 
+    // 同批发出五个原片，按实际协议的 250 微秒粒度填写报告。
+    fn first_report(last_size: u32, send_span: u64) -> FrameCc {
+        let mut c = FrameCc::new(Profile::WIRELESS, 1_000_000, 100_000, 30_000_000);
+        let mut results = Vec::new();
+        for (seq, recv) in (0..).zip([35_000, 44_500, 55_000, 64_500, 67_750]) {
+            let sent = SentPacket {
+                seq,
+                send_time: Time(if seq == 0 { 0 } else { send_span }),
+                size: if seq == 4 { last_size } else { 1_194 },
+                kind: PacketKind::Media,
+                frame: Some(1),
+            };
+            c.on_sent(sent.send_time, &sent);
+            c.on_frame_packet_count(1, std::num::NonZeroU32::new(5).unwrap());
+            results.push(PacketResult {
+                sent,
+                recv_time: Some(Time(recv)),
+            });
+        }
+        c.on_report(Time(108_227), &results, 51_000);
+        c
+    }
+
+    #[test]
+    fn a_batch_cannot_prove_a_rate_increase_within_the_report_resolution() {
+        // 扣首片后 4110 B，报告跨度 32750 微秒。真实跨度若为 32880 微秒，恰好 1 Mbps。
+        let mut c = first_report(528, 0);
+        assert_eq!(c.rate_bps(), 700_000);
+        let measures = c.take_measures();
+        assert_eq!(measures.len(), 1, "即使不能提速，也须立即测完末帧");
+        assert_eq!((measures[0].sent, measures[0].arrived), (5, 5));
+        c.on_report(Time(120_000), &[], 51_000);
+        assert!(c.take_measures().is_empty());
+        // 最长跨度按 33000 微秒计，净 4125 B 仍不足以证明提速。
+        assert_eq!(first_report(543, 0).rate_bps(), 700_000);
+    }
+
+    #[test]
+    fn a_clear_batch_gain_or_independent_send_span_can_raise_the_rate() {
+        assert!(first_report(544, 0).rate_bps() > 700_000);
+        assert_eq!(first_report(528, PACER_TICK_US).rate_bps(), 702_777);
+    }
+
     #[test]
     fn declaring_a_packet_count_does_not_create_an_unsent_span() {
         let mut c = cc();
