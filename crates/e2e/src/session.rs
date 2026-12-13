@@ -704,7 +704,13 @@ impl<'a> Pair<'a> {
             .tx
             .request_frame(now, demand, self.encoding.busy(), pacer_busy);
         if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
-            log.opportunity(now, changed, slot, self.pacer.queued_bytes());
+            log.opportunity(
+                now,
+                changed,
+                slot,
+                self.pacer.queued_bytes(),
+                self.tx.unreported_wire(now),
+            );
         }
         // 保留历史计数，编码忙也能同时观察到传输受限。真正的跳帧原因另记。
         if self.trace_events && slot.demand.wanted() && slot.due {
