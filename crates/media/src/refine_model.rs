@@ -89,4 +89,37 @@ mod tests {
         h.measure(23, 1100, 350);
         assert_eq!(h.correction(23), 0);
     }
+    #[cfg(feature = "h264-refine-model")]
+    fn after_two_steps(coarse: [bool; 2]) -> u8 {
+        use crate::qp::{Coded, Kind, QpControl};
+        let mut q = QpControl::default();
+        let mut h = History::default();
+        let pixels = 1280 * 720;
+        let detail = [1, 1];
+        q.on_frame(Kind::Key, 240000, 22, pixels, Coded::Whole(&detail));
+        q.on_frame(
+            Kind::Change,
+            12000,
+            24,
+            pixels,
+            Coded::Changed(&coarse, &detail),
+        );
+        q.set_refine_step(Some(200000));
+        for actual in [8987, 8996] {
+            let choice = q.choose(Kind::Refine, 1, 1, pixels, None, None);
+            h.record(choice, actual);
+            q.on_frame(Kind::Refine, actual, choice.qp, pixels, Coded::Unchanged);
+        }
+        let next = q.key_bytes(pixels, 21) - q.key_bytes(pixels, 22);
+        q.set_refine_step(Some(next - 1));
+        h.adjust(q.choose(Kind::Refine, 1, 1, pixels, None, None))
+            .qp
+    }
+
+    #[cfg(feature = "h264-refine-model")]
+    #[test]
+    fn a_new_region_joining_at_the_same_qp_has_no_cost_history() {
+        assert_eq!(after_two_steps([true, true]), 21);
+        assert_eq!(after_two_steps([true, false]), 22);
+    }
 }
