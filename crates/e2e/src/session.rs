@@ -322,6 +322,7 @@ struct Pair<'a> {
     fb_seq: u32,
     overall_wait: u64,
     features: Vec<FeatureRow>,
+    quality: Option<quality::Trace>,
     trace_events: bool,
     trace: Vec<String>,
     gate: (u32, u32, u32),
@@ -488,6 +489,7 @@ impl<'a> Pair<'a> {
             fb_seq: 0,
             overall_wait: 0,
             features: Vec::new(),
+            quality: (s.trace && s.codec == CodecKind::H264).then(quality::Trace::default),
             trace_events: s.trace,
             trace: Vec::new(),
             // 调试：每秒里因为哪个闸门没编帧（等关键帧、在途满、节奏器忙）
@@ -636,6 +638,9 @@ impl<'a> Pair<'a> {
         let rendering = self.profile.start();
         let moved = self.stage.step(phase.action)?;
         self.profile.stop(Part::Render, rendering);
+        if let Some(trace) = &mut self.quality {
+            trace.step(now, moved);
+        }
         let changed = moved || std::mem::take(&mut self.first);
         if changed && self.waiting_since.is_none() {
             self.waiting_since = Some(now);
@@ -1094,6 +1099,9 @@ impl<'a> Pair<'a> {
         // 时间积分跟随每次实际显示；百分位独立抽样，不能把未抽中的画面继续当作旧图。
         acc.close_interval(self.displayed_psnr, self.shown_since, now);
         let p = self.stage.shown_psnr(frame_id);
+        if let Some(trace) = &mut self.quality {
+            trace.shown(now, frame_id, at, p);
+        }
         self.first_shown_psnr.get_or_insert(p);
         if p.is_finite() {
             self.displayed_psnr = Some(p);
@@ -1277,6 +1285,7 @@ impl<'a> Pair<'a> {
                 })
                 .collect(),
             trace: std::mem::take(&mut self.trace),
+            quality: self.quality.take().map(|trace| trace.finish(now)),
             received_bytes: self.received_bytes,
             first_received_us: self.first_received.map(Time::micros),
             flow: std::mem::take(&mut self.flow),
@@ -1661,6 +1670,34 @@ mod tests {
         assert!(o
             .first_picture_ms
             .is_some_and(|ms| ms >= completed_at as f64 / 1000.0));
+    }
+
+    #[test]
+    fn quality_observes_capture_across_switch_without_changing_results() {
+        let mut s = completion_scenario(
+            "capture-before-switch",
+            vec![
+                Phase {
+                    action: Action::Idle,
+                    frames: 1,
+                },
+                Phase {
+                    action: Action::Switching,
+                    frames: 3,
+                },
+            ],
+            150_000,
+        );
+        let plain = run(&s).unwrap();
+        assert!(plain.quality.is_none());
+        s.trace = true;
+        let traced = run(&s).unwrap();
+        assert_eq!(fingerprint(&plain), fingerprint(&traced));
+        let events = traced.quality.unwrap();
+        assert!(events.iter().any(|event| matches!(event,
+            quality::Event::Shown { source, captured_source: 1, frame_id: 1, captured_us: 0, .. }
+                if *source > 1
+        )));
     }
 
     /// ready 与阶段边界相同：完成、发送记在关闭的阶段，不能等到下一阶段才公布。

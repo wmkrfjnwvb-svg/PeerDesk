@@ -19,6 +19,7 @@ pub mod homes;
 pub mod nettype;
 pub mod pdsr_join;
 pub mod population;
+pub mod quality;
 pub mod report;
 pub mod rfc8867;
 mod session;
@@ -690,6 +691,8 @@ pub struct Outcome {
     pub name: String,
     /// 调试记录（[`Scenario::trace`] 打开时）：发送端各模块的决定、每秒的状态。
     pub trace: Vec<String>,
+    /// 仅在真实 H.264 调试时记录，使用独立于采样百分位的实际显示时钟。
+    pub quality: Option<Vec<quality::Event>>,
     /// 编码器。
     pub codec: CodecKind,
     /// 每个阶段。
