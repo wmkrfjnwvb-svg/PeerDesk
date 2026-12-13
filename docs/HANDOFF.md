@@ -12,9 +12,9 @@
 |为什么这么设计，哪些方案试过？|[00–12 专题](roadmap/README.md) 查现状和反例，[研究索引](research/README.md) 查原始依据。文档进入主线不代表实现已合入|
 |怎样重放网络问题？|[微软数据和生成器](../crates/e2e/traces/mmsys24/README.md)、[H.264 实测与比较](../crates/e2e/bench/mmsys-startup/README.md)、[历史 144 场](../crates/e2e/bench/ms144/README.md)|
 
-**最近进度 · 2026-12-13**　桌面首轮改动、微软仿真数据和离线工具已分别合入。两轮 130 场回放的输出一致，仍有缺测。已记录的全仓检查有 5 项核心库失败，行覆盖率 98.65%，另有 4 项默认 E2E 失败。详细快照见[验收记录](roadmap/integration.md)。其余实验逐项验收，保留原分支。
+**最近进度 · 2026-12-13**　此分支是 [08 仅观看候选](roadmap/08-acceptance.md)，代码 `fc284b47`。行覆盖率 99.09%，相对修复前 144 场全部持平。5 项核心测试、4 项默认 E2E 仍失败，冻结基线仍有 110 场、798 项退化。未合入主线。
 
-**下一步建议**　先复现[容量与升档的五个失败](roadmap/00-network-policy.md)。用 `v1-codex-network-policy` 上的 `169c224` 做对照，检查确认等待、样本过期和带宽下界。定向测试通过后，再查[历史 144 场的分叉](roadmap/00-baseline-history.md)。这两组问题分别归因。
+**下一步**　先完成[主线历史修复验收](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/v1-codex/docs/roadmap/00-historical-acceptance.md)。通过后再将 08 放到该版本单独复验，保留权限、剪贴板竞态及旧端回归测试。真机清单见 08 交接。
 
 ## 沿一条会话读代码
 
