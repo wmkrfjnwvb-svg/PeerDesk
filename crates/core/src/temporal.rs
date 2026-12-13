@@ -201,6 +201,53 @@ mod tests {
     }
 
     #[test]
+    fn a_new_pixel_invalidates_its_region_without_blurring_unmodified_regions() {
+        let mut source = Source::default();
+        let mut filter = Filter::default();
+        let clean = Arc::new(Screen::new(65, 67, 0x606060));
+        let prior = Screen::new(65, 67, 0x626262);
+        let decoded = Screen::new(65, 67, 0x888888);
+        let mut transfer = |id, rgb, qp, key| {
+            let encoded = crate::video::EncodedFrame {
+                key,
+                payload: Vec::new(),
+                qp: Some(qp),
+            };
+            let hint = source.for_frame(id, rgb, Some(&encoded)).unwrap();
+            let mut bytes = [1, u8::from(key)];
+            hint.pack(&mut bytes);
+            Hint::unpack(&mut bytes).unwrap()
+        };
+        let original = transfer(1, &clean, 16, true);
+        filter.present(1, true, Some(original), &prior);
+        let recovery = transfer(2, &clean, 42, true);
+        let kept = filter.present(2, true, Some(recovery), &decoded);
+        assert_ne!(*kept, decoded);
+        let mut changed = (*clean).clone();
+        changed.row_mut(64, 66, 1).fill(7);
+        let changed = Arc::new(changed);
+        let input = transfer(3, &changed, 40, false);
+        assert!(!input.same_as_previous());
+        let shown = filter.present(3, false, Some(input), &decoded);
+        assert_eq!(
+            shown.pixels().last(),
+            decoded.pixels().last(),
+            "变化像素立即替换"
+        );
+        assert_eq!(
+            shown.pixels().first(),
+            kept.pixels().first(),
+            "未动区域仍有新证明"
+        );
+        let refinement = transfer(4, &changed, 30, false);
+        let next = filter.present(4, false, Some(refinement), &decoded);
+        assert_eq!(shown, next, "失效区域不能因细化而复活");
+        let _ = transfer(5, &clean, 32, false);
+        let skipped = transfer(6, &changed, 32, false);
+        assert_eq!(*filter.present(6, false, Some(skipped), &decoded), decoded);
+    }
+
+    #[test]
     fn higher_qp_on_a_delta_is_not_a_reference_reset() {
         let mut filter = Filter::default();
         filter.present(211, false, Some(Hint { span: 0, qp: 24 }), &gray(106));
