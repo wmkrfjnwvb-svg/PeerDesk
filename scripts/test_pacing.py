@@ -82,6 +82,15 @@ class PacingTests(unittest.TestCase):
         self.assertEqual(summary["peak_wire"], 440)
         self.assertIsNone(summary["peak_mixed_us"])
 
+    def test_packet_number_wraps_but_duplicate_or_missing_rows_are_rejected(self):
+        probe = (3, 1, "probe", 7, "NA", "NA", 1200)
+        rows = packets(probe, probe).getvalue().replace(",0,probe", ",4294967295,probe")
+        wrapped = rows.replace(",1,probe", ",0,probe")
+        self.assertEqual(self.analyze(io.StringIO(wrapped))[0]["packets"], 2)
+        for invalid in (rows, rows.replace(",1,probe", ",4294967295,probe")):
+            with self.assertRaises(ValueError):
+                self.analyze(io.StringIO(invalid))
+
     def test_bad_input_cannot_produce_a_clean_result(self):
         probe = (3, 1, "probe", 7, "NA", "NA", 1200)
         for stream in (packets(), io.StringIO(HEADER + "0,1\n"),

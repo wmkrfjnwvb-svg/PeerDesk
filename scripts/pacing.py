@@ -25,6 +25,9 @@ def read(stream):
                 or (p.kind == "probe") != (p.group is not None)
                 or (p.kind == "original" and p.frame is None)):
             raise ValueError(f"第 {reader.line_num} 行包信息不完整")
+        # 仿真 send_ready 每个出队包分配一个视频序号，按 u32 回绕。
+        if not 0 <= p.seq < 2**32 or (last and p.seq != (last.seq + 1) % 2**32):
+            raise ValueError(f"第 {reader.line_num} 行视频序号不连续")
         if last is None:
             valid = p.batch == 1
         elif p.batch == last.batch:
