@@ -1664,6 +1664,11 @@ impl MediaSender {
         });
         self.last_frame = frame_id;
         if encoded.key {
+            // 单一编码任务发布 IDR 前收到的丢失通知都属于旧参考链。
+            // 到分片成功才能撤销这些修复请求。保留反馈位图与已记录的实际丢失。
+            if self.codec == Codec::H264 {
+                self.notes.0.clear();
+            }
             self.last_key = frame_id;
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
@@ -6061,6 +6066,70 @@ mod tests {
         }
         fn wants_refine(&self) -> bool {
             false
+        }
+    }
+
+    #[test]
+    fn repair_published_after_an_old_loss_does_not_ask_for_another_key() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        let mut encoder = KeyOnOddFrames::default();
+        let frame = Frame::rgb(Screen::new(16, 16, 1));
+        for us in [0, 10000] {
+            let job = tx.start_frame(Time(us), 10000);
+            let (encoded, refine) = encode_job(&mut encoder, &job, &frame, true).unwrap();
+            tx.finish_frame(Time(us), &job, encoded, refine).unwrap();
+        }
+        let recovery = tx.start_frame(Time(20000), 10000);
+        let (encoded, refine) = encode_job(&mut encoder, &recovery, &frame, true).unwrap();
+        // 工作线程在编第 3 帧 IDR 的过程中，第 2 帧的丢失确认先到会话线程。
+        tx.on_feedback(
+            Time(21000),
+            &Feedback {
+                floor: 2,
+                delivered: 2,
+                queue_delay_us: 0,
+                loss_permille: 0,
+                recv_bytes_per_s: 0,
+            },
+        );
+        assert_eq!(tx.stats().lost, 1);
+        tx.finish_frame(Time(22000), &recovery, encoded, refine)
+            .unwrap();
+        let next = tx.start_frame(Time(30000), 10000);
+        assert_eq!(next.feedback, Some((2, 2)));
+        assert!(next.lost.is_empty(), "已发布的独立帧不再依赖第 2 帧");
+        tx.expire_unacked(Time(3_000_000));
+        assert_eq!(
+            tx.start_frame(Time(3_000_001), 10000).lost,
+            vec![3],
+            "恢复帧本身丢失必须修复"
+        );
+    }
+
+    #[test]
+    fn a_delta_or_an_empty_completion_cannot_cancel_a_reference_loss() {
+        for publish in [true, false] {
+            let mut tx = MediaSender::detached(cfg(), Codec::H264);
+            let mut encoder = KeyOnOddFrames::default();
+            let frame = Frame::rgb(Screen::new(16, 16, 1));
+            let first = tx.start_frame(Time(0), 10000);
+            let (key, refine) = encode_job(&mut encoder, &first, &frame, true).unwrap();
+            tx.finish_frame(Time(1), &first, key, refine).unwrap();
+            let job = tx.start_frame(Time(10000), 10000);
+            let (delta, refine) = encode_job(&mut encoder, &job, &frame, true).unwrap();
+            tx.on_feedback(
+                Time(11000),
+                &Feedback {
+                    floor: 1,
+                    delivered: 0,
+                    queue_delay_us: 0,
+                    loss_permille: 0,
+                    recv_bytes_per_s: 0,
+                },
+            );
+            tx.finish_frame(Time(12000), &job, delta.filter(|_| publish), refine)
+                .unwrap();
+            assert_eq!(tx.start_frame(Time(20000), 10000).lost, vec![1]);
         }
     }
 
