@@ -185,7 +185,13 @@ mod tests {
         let data = csv.lines().nth(1).unwrap();
         assert!(data
             .starts_with("110,false,true,false,false,true,false,encoding,true,true,true,false,"));
-        assert!(data.ends_with(",72"));
+        let header = csv.lines().next().unwrap();
+        assert_eq!(header.split(',').count(), data.split(',').count());
+        let fields: std::collections::BTreeMap<_, _> =
+            header.split(',').zip(data.split(',')).collect();
+        assert_eq!(fields.get("queued_bytes"), Some(&"72"));
+        assert_eq!(fields.get("input_slot_busy"), Some(&"false"));
+        assert_eq!(fields.get("awaiting_input_receipt"), Some(&"false"));
         assert_eq!(tx.frame_demand(true), demand);
     }
 
