@@ -24,6 +24,8 @@ pub mod pdsr_join;
 pub mod population;
 pub mod quality;
 pub mod report;
+#[cfg(feature = "h264-residual-audit")]
+mod residual;
 pub mod rfc8867;
 mod session;
 pub use session::{run_multi, MultiScenario, Packet, PairSpec};
