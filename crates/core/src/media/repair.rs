@@ -157,7 +157,7 @@ impl<'a> Round<'a> {
             if let (Some(step), Some(p)) = (self.step.as_mut(), packet) {
                 if let Err(left) = step.reserve(p) {
                     observe(self.decide(id, decision.sent, Reason::StepLimit(left)));
-                    stats.resend_skipped = stats.resend_skipped.saturating_add(1);
+                    stats.refine_deferred = stats.refine_deferred.saturating_add(1);
                     continue;
                 }
             }

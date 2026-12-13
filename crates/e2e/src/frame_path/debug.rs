@@ -123,7 +123,7 @@ impl DebugLog {
             "bps={}->{} key_pending={}->{} flight_bytes={}->{}",
             before.bps, after.bps, before.pending, after.pending, before.flight, after.flight
         );
-        let skips = format!(
+        let mut skips = format!(
             "requested={} unsent={} early={} capped={} scheduled={}",
             b.nack_requests.saturating_sub(a.nack_requests),
             b.resend_unsent.saturating_sub(a.resend_unsent),
@@ -131,6 +131,11 @@ impl DebugLog {
             b.resend_capped.saturating_sub(a.resend_capped),
             b.retransmitted.saturating_sub(a.retransmitted)
         );
+        let deferred = b.refine_deferred.saturating_sub(a.refine_deferred);
+        if deferred != 0 {
+            use std::fmt::Write;
+            let _ = write!(skips, " refine_deferred={deferred}");
+        }
         let rates = format!(
             "recv_Bps={} loss_permille={} queue_delay_us={}",
             number(sample.map(|f| f.recv_bytes_per_s)),

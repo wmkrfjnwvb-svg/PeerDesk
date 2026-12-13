@@ -338,6 +338,8 @@ pub struct SenderStats {
     pub nack_requests: u32,
     /// 重传请求里因为“刚发过（原包或重传）、可能还在路上”而没有再发的分片数。
     pub resend_skipped: u32,
+    /// 接收端仍在前进，且超出本次同源细化服务量的补片数。
+    pub refine_deferred: u32,
     /// 因为一轮重传额度用完而没有发的分片数。
     pub resend_capped: u32,
     /// 重传请求里这个分片（原包或上一份重传）还在节奏器里排队、所以没有再排一份的分片数。
