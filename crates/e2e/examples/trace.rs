@@ -7,7 +7,7 @@
 //!
 //! 输出目录里：
 //! - `frames.csv`：真实 H.264 各帧的编码、发送、结算与呈现（微秒）；
-//! - `--departures` 在 H.264 另写出开编机会 opportunities.csv、逐包交网 pacing.csv、接收到达 arrivals.csv、回程 feedback.csv 与调试事件 debug.csv，另记阶段末采集及实显对照 freshness.csv。
+//! - `--departures` 在 H.264 另写出开编机会 opportunities.csv、未回报字节 unreported.csv、逐包交网 pacing.csv、接收到达 arrivals.csv、回程 feedback.csv 与调试事件 debug.csv，另记阶段末采集及实显对照 freshness.csv。
 //! - `encode.log`：仅 `--encode`，真实软件 H.264 各任务的预算、QP、重编和细化判断；
 //! - `trace.txt`：事件（降码率、状态切换、探测、冻结……），每行带仿真时刻；
 //! - `features.csv`：每份反馈一行（码率、排队、送达速率、状态，以及仿真知道的真实容量和真实排队）；
@@ -124,6 +124,10 @@ fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
             let file =
                 std::fs::File::create(out.join("opportunities.csv")).map_err(|e| e.to_string())?;
             log.write_opportunities(std::io::BufWriter::new(file))
+                .map_err(|e| e.to_string())?;
+            let file =
+                std::fs::File::create(out.join("unreported.csv")).map_err(|e| e.to_string())?;
+            log.write_unreported(std::io::BufWriter::new(file))
                 .map_err(|e| e.to_string())?;
             let file =
                 std::fs::File::create(out.join("arrivals.csv")).map_err(|e| e.to_string())?;

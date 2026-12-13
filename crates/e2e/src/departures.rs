@@ -1,5 +1,6 @@
+use peerdesk_core::cc::delivery::Unreported;
 use peerdesk_core::cc::report::PacketKind;
-use peerdesk_core::media::admission::{Demand, Opportunity};
+use peerdesk_core::media::admission::Opportunity;
 use peerdesk_core::media::{Outgoing, FLAG_PARITY};
 use peerdesk_core::pacer::Credit;
 use peerdesk_core::Time;
@@ -37,9 +38,9 @@ struct Packet {
 struct Attempt {
     at: Time,
     source_changed: bool,
-    demand: Demand,
     slot: Opportunity,
     queued_bytes: usize,
+    unreported: Option<Unreported>,
 }
 
 impl Departures {
@@ -47,24 +48,48 @@ impl Departures {
         &mut self,
         at: Time,
         source_changed: bool,
-        demand: Demand,
         slot: Opportunity,
         queued_bytes: usize,
+        unreported: Option<Unreported>,
     ) {
         self.attempts.push(Attempt {
             at,
             source_changed,
-            demand,
             slot,
             queued_bytes,
+            unreported,
         });
+    }
+
+    /// 与机会表按行配对，保留未启用反馈和确实没有待回报包的差别。
+    pub fn write_unreported(&self, mut out: impl Write) -> io::Result<()> {
+        writeln!(out, "at_us,interval_us,original_bytes,other_media_bytes,retry_bytes,probe_bytes,older_bytes,previous_path_bytes")?;
+        for attempt in &self.attempts {
+            let at = attempt.at.micros();
+            if let Some(bytes) = attempt.unreported {
+                writeln!(
+                    out,
+                    "{at},{},{},{},{},{},{},{}",
+                    bytes.interval_us,
+                    bytes.original,
+                    bytes.other_media,
+                    bytes.retry,
+                    bytes.probe,
+                    bytes.older,
+                    bytes.previous_path
+                )?;
+            } else {
+                writeln!(out, "{at},NA,NA,NA,NA,NA,NA,NA")?;
+            }
+        }
+        Ok(())
     }
 
     /// 每个采集时点都记录，包括未开始编码的机会。积压的变化与本次新变化分列。
     pub fn write_opportunities(&self, mut out: impl Write) -> io::Result<()> {
         writeln!(out, "at_us,source_changed,pending_change,encoder_request,loss_notice,view_change,restore_native,decision,encoding,due,pacer_busy,key_pending,recent_bytes,rate_window_bytes,frame_floor_bytes,queued_bytes,input_slot_busy,awaiting_input_receipt")?;
         for attempt in &self.attempts {
-            let demand = attempt.demand;
+            let demand = attempt.slot.demand;
             let slot = attempt.slot;
             let limit = slot.admission;
             writeln!(
@@ -174,9 +199,9 @@ mod tests {
         tx.set_view(Some((640, 360)));
         let now = Time(110);
         let demand = tx.frame_demand(true);
-        let slot = tx.request_frame(now, demand.wanted(), true, true);
+        let slot = tx.request_frame(now, demand, true, true);
         let mut log = Departures::default();
-        log.opportunity(now, false, demand, slot, 72);
+        log.opportunity(now, false, slot, 72, tx.unreported_wire(now));
         let mut raw = Vec::new();
         log.write_opportunities(&mut raw).unwrap();
         let csv = String::from_utf8(raw).unwrap();
@@ -191,6 +216,22 @@ mod tests {
         assert_eq!(fields.get("input_slot_busy"), Some(&"false"));
         assert_eq!(fields.get("awaiting_input_receipt"), Some(&"false"));
         assert_eq!(tx.frame_demand(true), demand);
+        assert_eq!(tx.unreported_wire(now), None);
+        tx.set_reports(false);
+        tx.observe_delivery();
+        assert_eq!(tx.unreported_wire(now), None);
+        tx.set_reports(true);
+        let wire = tx.unreported_wire(now);
+        log.opportunity(now, false, slot, 72, wire);
+        let mut csv = Vec::new();
+        log.write_unreported(&mut csv).unwrap();
+        let csv = String::from_utf8(csv).unwrap();
+        let mut lines = csv.lines().skip(1);
+        assert_eq!(lines.next(), Some("110,NA,NA,NA,NA,NA,NA,NA"));
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("110,{},0,0,0,0,0,0", wire.unwrap().interval_us)
+        );
     }
 
     #[test]
