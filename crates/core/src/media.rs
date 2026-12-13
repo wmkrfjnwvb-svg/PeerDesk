@@ -2642,6 +2642,7 @@ mod tests {
 
     mod idle_restore;
     mod scale_evidence;
+    mod scale_pause;
     mod scale_supply;
     mod stage_feedback;
 
