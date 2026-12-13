@@ -108,6 +108,22 @@ class Boundaries(unittest.TestCase):
         self.assertEqual(split([left, probe, right]), (75, None))
         self.assertEqual(split([key, left, right]), (None, None))
 
+    def test_handoff_tracks_the_actual_split_key_not_a_fixed_frame_number(self):
+        earlier = (10, "E", "E,2,10,10,33333,1000,800,3,500,false,43,300,true")
+        key = (60, "E", "E,3,60,60,33333,1000,800,3,1000,false,43,300,true")
+        left = (70, "S", "S,1,3,70,332,Media")
+        probe = (75, "S", "S,2,0,75,1200,Probe(1)")
+        right = (90, "S", "S,3,3,90,332,Media")
+        common = [earlier, key, left]
+        handoff = self.module["handoff"]
+        result = handoff(common + [probe, right], common + [(80, "S", "S,2,3,80,332,Media")])
+        self.assertEqual(result["frame"], "3")
+        self.assertEqual(result["first_us"], 75)
+        self.assertEqual((result["lab_last"], result["trial_last"]), (90, 80))
+        self.assertIsNone(result["trial_split_us"])
+        self.assertIsNone(handoff(common, common)["frame"])
+        self.assertIsNone(handoff(common, common)["first_us"])
+
     def test_archived_misses_and_new_misses_are_not_offset_by_recoveries(self):
         before = {"sharp_ms": "0;490;499;0;-;" + ";".join(["-"] * 7)}
         current = {"sharp_ms": "-;0;500;-;0;" + ";".join(["-"] * 7)}
