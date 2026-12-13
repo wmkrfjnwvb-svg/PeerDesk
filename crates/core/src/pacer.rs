@@ -187,6 +187,32 @@ impl Pacer {
         }
     }
 
+    /// 只让队首已开始的后帧发完原片，不跨过校验片、另一个补片或下一帧。
+    /// 原片按整帧入队和淘汰，首片序号非零表示该帧已经开始出队。
+    #[cfg(feature = "h264-repair-order")]
+    pub(crate) fn push_after_started_frame(&mut self, older: u32, out: Vec<Outgoing>) {
+        let original = |p: &Outgoing| {
+            p.fragment
+                .filter(|_| p.kind == PacketKind::Media && p.flags & crate::media::FLAG_PARITY == 0)
+        };
+        let Some((frame, _)) = self
+            .queue
+            .front()
+            .and_then(original)
+            .filter(|&(frame, index)| frame > older && index > 0)
+        else {
+            return self.push_front(out);
+        };
+        let count = self
+            .queue
+            .iter()
+            .take_while(|p| original(p).is_some_and(|(id, _)| id == frame))
+            .count();
+        self.queue.rotate_left(count);
+        self.push_front(out);
+        self.queue.rotate_right(count);
+    }
+
     /// 队列空了（也没有要发的探测）。
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -316,6 +342,26 @@ mod tests {
                 fragment: None,
             })
             .collect()
+    }
+
+    #[cfg(feature = "h264-repair-order")]
+    #[test]
+    fn repairs_never_wait_for_parity_or_another_frame() {
+        let packet = |frame, index, flags, kind| Outgoing {
+            flags,
+            body: vec![0],
+            kind,
+            fragment: Some((frame, index)),
+        };
+        let mut pacer = Pacer::new(Time::ZERO);
+        pacer.push(vec![
+            packet(8, 2, 0, PacketKind::Media),
+            packet(8, 3, crate::media::FLAG_PARITY, PacketKind::Media),
+            packet(9, 0, 0, PacketKind::Media),
+        ]);
+        pacer.push_after_started_frame(7, vec![packet(7, 1, 0, PacketKind::Retransmit)]);
+        let ids: Vec<_> = pacer.queue.iter().filter_map(|p| p.fragment).collect();
+        assert_eq!(ids, [(8, 2), (7, 1), (8, 3), (9, 0)]);
     }
 
     #[test]

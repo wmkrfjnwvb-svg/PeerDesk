@@ -771,7 +771,7 @@ impl Accepted {
                                         }
                                         // 阶段快照拒绝也不能吞掉已消费网络反馈产生的重传。
                                         pacer.retain(|o| media.wanted(o));
-                                        pacer.push_front(again);
+                                        media.queue_repairs(&mut pacer, again);
                                         if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) {
                                             break e.to_string();
                                         }

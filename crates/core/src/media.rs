@@ -1819,7 +1819,36 @@ impl MediaSender {
 
     /// 只负责本轮已经选中的补片排到哪里。交网时刻仍由实际发送回调填写。
     pub fn queue_repairs(&self, pacer: &mut crate::pacer::Pacer, packets: Vec<Outgoing>) {
+        #[cfg(feature = "h264-repair-order")]
+        if let Some(frame) = self.complete_repair_suffix(&packets) {
+            pacer.push_after_started_frame(frame, packets);
+            return;
+        }
         pacer.push_front(packets);
+    }
+
+    // 进度是已收数量，不保证连续。只让位于同一时刻有进展、且本次选片
+    // 恰好等于该数量之后全部原片的情形。只要其中有洞，仍优先补缺。
+    #[cfg(feature = "h264-repair-order")]
+    fn complete_repair_suffix(&self, packets: &[Outgoing]) -> Option<u32> {
+        if self.codec != Codec::H264 || !self.reports || !self.probe_ids {
+            return None;
+        }
+        let (frame, _) = packets.first()?.fragment?;
+        let pending = self.flight.frames().find(|p| p.id == frame)?;
+        let (advanced, count) = pending.progress?;
+        if count == 0 || pending.requested != Some(advanced) {
+            return None;
+        }
+        let kept = self.recent.iter().find(|k| k.frame == frame)?;
+        let start = usize::from(count);
+        let complete = start + packets.len() == kept.packets.len()
+            && packets.iter().enumerate().all(|(offset, p)| {
+                p.kind == PacketKind::Retransmit
+                    && p.fragment
+                        .is_some_and(|(id, i)| id == frame && usize::from(i) == start + offset)
+            });
+        complete.then_some(frame)
     }
 
     /// 记一条决定（最多攒 64 条，会话每秒取走），时间是最近一次交进来的时间（见 `clock`）。

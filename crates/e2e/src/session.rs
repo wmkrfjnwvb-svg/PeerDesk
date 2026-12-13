@@ -1070,7 +1070,7 @@ impl<'a> Pair<'a> {
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             let tx = &self.tx;
             self.pacer.retain(|o| tx.wanted(o));
-            self.pacer.push_front(again);
+            tx.queue_repairs(&mut self.pacer, again);
             self.profile.stop(Part::Control, controlling);
             self.send(net)?;
             if self.trace_events {
