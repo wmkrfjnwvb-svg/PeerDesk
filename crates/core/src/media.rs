@@ -1268,6 +1268,21 @@ impl MediaSender {
         })
     }
 
+    // 先前的输入仍等真实回执。原片全部离开发送队列且只有同画面细化时，
+    // 用计入排队折扣的正常份额，不再借用输入额度。
+    fn refining_after_departure(&self) -> bool {
+        let demand = self.frame_demand(self.input_pending);
+        demand.encoder
+            && !demand.changed
+            && !demand.loss_notice
+            && demand.refresh == Refresh::default()
+            && !self.key_pending()
+            && self
+                .recent
+                .back()
+                .is_some_and(|last| last.sent.iter().all(Option::is_some))
+    }
+
     fn resend_after_us(&self) -> u64 {
         let queue = self
             .last_observation()
@@ -1592,7 +1607,6 @@ impl MediaSender {
         self.touch(now);
         self.rtt_us = rtt_us;
         self.governor.on_start(now);
-        self.input_pending = false;
         self.expire_unacked(now);
         // 只给还没有定论的帧留着重传（接收端可能还在收）；已确认、已判丢的不再重传，由接收端的
         // 重传请求和“不再接受的帧号”决定什么时候停。不按“编出来多久”判断：节奏器要把一个大关键帧
@@ -1609,7 +1623,6 @@ impl MediaSender {
                 self.resent.retain(|(frame, _), _| *frame != k.frame);
             }
         }
-        let (lost, feedback) = std::mem::take(&mut self.notes);
         let key_pending = self.key_pending();
         let before = self.scale.permille();
         let scale_permille = self.scale.decide(now, self.rate_bps(), key_pending);
@@ -1619,8 +1632,11 @@ impl MediaSender {
                 self.rate_bps() / 1000
             ));
         }
-        self.refresh = Refresh::default();
+        // 保留所有请求到预算做好为止，开编和只读观察使用同一份需求。
         let plan = self.frame_budget_at(now);
+        let (lost, feedback) = std::mem::take(&mut self.notes);
+        self.refresh = Refresh::default();
+        self.input_pending = false;
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
@@ -1671,7 +1687,9 @@ impl MediaSender {
         );
         // 上一独立帧尚未确认。提前编第一次输入只取一帧的份额，
         // 继续按实际开编间隔统计，不能再次使用等待期间累积的预算。
-        if (self.key_pending() && self.can_follow_repair(now)) || self.awaiting_borrowed_input() {
+        if (self.key_pending() && self.can_follow_repair(now))
+            || (self.awaiting_borrowed_input() && !self.refining_after_departure())
+        {
             plan.borrow_one_frame();
         }
         plan
