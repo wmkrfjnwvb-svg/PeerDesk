@@ -233,6 +233,42 @@ fn view_a_host_send_input_and_get_kicked() {
         })
     );
 
+    // 仅观看：已按下的键和鼠标先放开，此后包括工具条直发的按键都进不了队列。
+    assert!(v.send(InputEvent::Key {
+        code: 4,
+        down: true
+    }));
+    assert!(v.send(InputEvent::MouseButton {
+        button: 0,
+        down: true
+    }));
+    v.toggle_view_only();
+    assert!(v.view_only());
+    for event in [
+        InputEvent::Key {
+            code: 4,
+            down: true,
+        },
+        InputEvent::MouseMove { x: 2, y: 3 },
+        InputEvent::MouseRelative { dx: 1, dy: 2 },
+        InputEvent::MouseButton {
+            button: 0,
+            down: true,
+        },
+        InputEvent::Wheel { dx: 0, dy: 120 },
+        InputEvent::Text("本机".into()),
+    ] {
+        assert!(!v.send(event));
+    }
+    let deadline = Instant::now() + WAIT;
+    while h.tap().last() != Some(InputEvent::ReleaseAll) {
+        assert!(Instant::now() < deadline, "没有放开远端输入");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    v.toggle_view_only();
+    assert!(!v.view_only());
+    assert!(v.send(InputEvent::ReleaseAll));
+
     // 被控端断开控制端，然后继续等下一个
     h.kick();
     let summary = ended(&v, &mut seen).unwrap();
