@@ -11,8 +11,42 @@ pub(super) struct Window {
     peak: u64,
     drop_at: Option<Time>,
     original: Option<SentPacket>,
-    sent: VecDeque<(Time, u32)>,
+    sent: VecDeque<Departure>,
     gaps: VecDeque<Gap>,
+}
+
+/// 两个包共享发送时钟。到达时钟可以比较，同份报告并非必要条件。
+struct Departure {
+    sent: Time,
+    seq: u32,
+    bytes: u64,
+    original_at: Option<Time>,
+    check_at: Option<Time>,
+}
+
+impl Departure {
+    fn new(first: SentPacket, check: SentPacket) -> Self {
+        Self {
+            sent: first.send_time,
+            seq: first.seq,
+            bytes: u64::from(check.size),
+            original_at: None,
+            check_at: None,
+        }
+    }
+
+    fn contains(&self, packet: SentPacket) -> bool {
+        packet.send_time == self.sent && packet.seq.wrapping_sub(self.seq) < 2
+    }
+
+    fn record(&mut self, packet: PacketResult) -> Option<u64> {
+        if packet.sent.seq == self.seq {
+            self.original_at = packet.recv_time;
+        } else {
+            self.check_at = packet.recv_time;
+        }
+        Some(self.check_at?.since(self.original_at?))
+    }
 }
 
 struct Gap {
@@ -70,7 +104,7 @@ impl Window {
                 && first.seq.wrapping_add(1) == pkt.seq
                 && pkt.kind == PacketKind::Media
             {
-                self.sent.push_back((first.send_time, first.seq));
+                self.sent.push_back(Departure::new(first, pkt));
             }
         }
         if single && pkt.kind == PacketKind::Media {
@@ -82,13 +116,33 @@ impl Window {
         while self
             .sent
             .front()
-            .is_some_and(|(t, _)| now.since(*t) >= APP_LIMITED_AFTER_US)
+            .is_some_and(|d| now.since(d.sent) >= APP_LIMITED_AFTER_US)
         {
             self.sent.pop_front();
         }
         // 少量已复核的间隔按反馈先后到达，不一定按出队顺序。
         self.gaps
             .retain(|g| now.since(g.sent) < APP_LIMITED_AFTER_US);
+    }
+
+    fn record(&mut self, packet: PacketResult) {
+        let Some(i) = self.sent.iter().position(|d| d.contains(packet.sent)) else {
+            return;
+        };
+        let Some(gap) = self.sent.get_mut(i).and_then(|d| d.record(packet)) else {
+            return;
+        };
+        let Some(departure) = self.sent.remove(i) else {
+            return;
+        };
+        if gap >= MIN_SPAN_US {
+            let bits = departure.bytes.saturating_mul(8_000_000);
+            self.gaps.push_back(Gap {
+                sent: departure.sent,
+                bytes: departure.bytes,
+                bps: bits / gap.saturating_add(DELTA_UNIT_US),
+            });
+        }
     }
 
     pub fn report(&mut self, now: Time, packets: &[PacketResult]) -> Option<u64> {
@@ -99,29 +153,10 @@ impl Window {
             self.sent.clear();
             return None;
         }
-        for pair in packets.windows(2) {
-            let [a, b] = pair else {
-                continue;
-            };
-            if a.sent.send_time < since || b.sent.seq != a.sent.seq.wrapping_add(1) {
-                continue;
+        for packet in packets {
+            if packet.sent.send_time >= since {
+                self.record(*packet);
             }
-            let key = (a.sent.send_time, a.sent.seq);
-            let Some(i) = self.sent.iter().position(|p| *p == key) else {
-                continue;
-            };
-            self.sent.remove(i);
-            let gap = b.recv_time?.since(a.recv_time?);
-            if gap < MIN_SPAN_US {
-                continue;
-            }
-            let bytes = u64::from(b.sent.size);
-            let bps = bytes.saturating_mul(8_000_000) / gap.saturating_add(DELTA_UNIT_US);
-            self.gaps.push_back(Gap {
-                sent: a.sent.send_time,
-                bytes,
-                bps,
-            });
         }
         let required = MIN_ARRIVED_TO_RAISE as usize;
         while self.gaps.len() > required {
@@ -193,6 +228,11 @@ mod tests {
         w
     }
     fn pair(w: &mut Window, i: u32, check: u32, gap: u64) -> Option<u64> {
+        let packets = sent_pair(w, i, check, gap);
+        w.report(packets[0].sent.send_time.plus(80_000), &packets)
+    }
+
+    fn sent_pair(w: &mut Window, i: u32, check: u32, gap: u64) -> [PacketResult; 2] {
         let t = Time(u64::from(i) * 100_000);
         let orig = SentPacket {
             seq: i * 2,
@@ -208,20 +248,57 @@ mod tests {
         };
         w.sent(orig, true, None);
         w.sent(parity, false, Some(check));
-        w.report(
-            t.plus(80_000),
-            &[
-                PacketResult {
-                    sent: orig,
-                    recv_time: Some(t.plus(30_000)),
-                },
-                PacketResult {
-                    sent: parity,
-                    recv_time: Some(t.plus(30_000 + gap)),
-                },
-            ],
-        )
+        [
+            PacketResult {
+                sent: orig,
+                recv_time: Some(t.plus(30_000)),
+            },
+            PacketResult {
+                sent: parity,
+                recv_time: Some(t.plus(30_000 + gap)),
+            },
+        ]
     }
+
+    #[test]
+    fn report_boundaries_and_report_order_do_not_change_a_measured_gap() {
+        for reversed in [false, true] {
+            let mut w = dropped();
+            pair(&mut w, 4, 4, 9000);
+            pair(&mut w, 5, 5, 9000);
+            let mut packets = sent_pair(&mut w, 6, 6, 15750);
+            if reversed {
+                packets.reverse();
+            }
+            assert_eq!(w.report(Time(660_000), &packets[..1]), None);
+            assert_eq!(w.report(Time(680_000), &packets[1..]), Some(500_000));
+            assert!(w.sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn unfinished_pairs_expire_with_the_original_departure() {
+        let mut w = dropped();
+        let [a, b] = sent_pair(&mut w, 4, 4, 9000);
+        w.report(Time(450_000), &[a]);
+        w.report(a.sent.send_time.plus(APP_LIMITED_AFTER_US), &[b]);
+        assert!(w.gaps.is_empty());
+        assert!(w.sent.is_empty());
+    }
+
+    #[test]
+    fn a_reported_hole_invalidates_both_halves_of_an_unfinished_pair() {
+        let mut w = dropped();
+        let [a, b] = sent_pair(&mut w, 4, 4, 9000);
+        w.report(Time(450_000), &[a]);
+        let [mut missing, _] = sent_pair(&mut w, 5, 5, 9000);
+        missing.recv_time = None;
+        w.report(Time(550_000), &[missing]);
+        w.report(Time(560_000), &[b]);
+        assert!(w.gaps.is_empty());
+        assert!(w.sent.is_empty());
+    }
+
     #[test]
     fn only_an_independently_observed_rate_can_be_restored() {
         let mut w = dropped();
