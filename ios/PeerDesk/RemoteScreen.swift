@@ -17,7 +17,8 @@ struct RemoteScreen: View {
             .accessibilityHidden(!session.connected)
             .allowsHitTesting(session.connected)
             if !session.connected {
-                connectionProgress
+                ConnectionProgress(phase: session.controls.phase, name: session.name,
+                                   notice: session.notice) { session.stop() }
             } else if collapsed {
                 Button { collapsed = false } label: {
                     HStack(spacing: 0) {
@@ -42,37 +43,14 @@ struct RemoteScreen: View {
             DisplayPanel(session: session)
         }
         .onChange(of: session.connected) { _, connected in
-            if !connected { showDisplay = false }
+            if !connected {
+                showDisplay = false
+                confirm = false
+            }
         }
         .confirmationDialog("Disconnect?", isPresented: $confirm) {
             Button("Disconnect", role: .destructive) { session.stop() }
             Button("Cancel", role: .cancel) {}
-        }
-    }
-
-    private var connectionProgress: some View {
-        ZStack {
-            Color(red: 0.063, green: 0.11, blue: 0.19).ignoresSafeArea()
-            VStack(spacing: 18) {
-                DevicePair().frame(width: 114, height: 84)
-                Text(verbatim: session.name)
-                    .font(.title2.monospacedDigit()).lineLimit(1).truncationMode(.middle)
-                HStack(spacing: 10) {
-                    ProgressView().tint(.cyan).controlSize(.small)
-                    if session.controls.switching {
-                        Text("Switching display…").font(.callout)
-                    } else {
-                        Text(verbatim: session.metrics).font(.callout)
-                    }
-                }
-                .foregroundStyle(.secondary)
-                if !session.notice.isEmpty {
-                    Text(verbatim: session.notice).font(.footnote).lineLimit(2)
-                }
-                Button("Cancel") { session.stop() }
-                    .buttonStyle(.bordered).controlSize(.large).tint(.white)
-            }
-            .padding(.horizontal, 20)
         }
     }
 
