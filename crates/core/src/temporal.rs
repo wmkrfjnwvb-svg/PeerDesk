@@ -381,6 +381,51 @@ mod tests {
     }
 
     #[test]
+    fn restoring_motion_moves_only_verified_pixels_and_never_moves_the_new_strip() {
+        use crate::video::{Codec, EncodedFrame, FrameHeader};
+        let mut source = Source::default();
+        let mut rx = Filter::default();
+        let mut send = |id, key, qp, pixels: &Arc<Screen>| {
+            let frame = EncodedFrame {
+                key,
+                qp: Some(qp),
+                payload: FrameHeader {
+                    codec: Codec::H264,
+                    key,
+                    width: 32,
+                    height: 16,
+                }
+                .frame(&[5, 8, 3]),
+            };
+            let proof = source.for_frame(id, pixels, Some(&frame)).unwrap();
+            let mut bytes = frame.payload.clone();
+            proof.pack(&mut bytes);
+            let decoded = Hint::unpack(&mut bytes).unwrap();
+            assert_eq!(bytes, frame.payload, "传给解码器的帧头和码流必须还原");
+            decoded
+        };
+        let old =
+            Arc::new(Screen::from_pixels(32, 16, (1..=512).map(|v| v * 16).collect()).unwrap());
+        let flat = Screen::new(32, 16, 0xaaaaaa);
+        rx.present(1, true, Some(send(1, true, 15, &old)), &old);
+        let preview = rx.present(2, true, Some(send(2, true, 44, &old)), &flat);
+        let mut moved = Screen::new(32, 16, 0);
+        for y in 0..16 {
+            moved.row_mut(5, y, 27).copy_from_slice(old.row(0, y, 27));
+        }
+        let moved = Arc::new(moved);
+        let current = rx.present(3, false, Some(send(3, false, 42, &moved)), &flat);
+        assert_eq!(current.row(0, 3, 5), flat.row(0, 3, 5));
+        assert_eq!(
+            current.row(5, 3, 27),
+            preview.row(0, 3, 27),
+            "只平移已经逐点核对过的内容"
+        );
+        let again = rx.present(4, false, Some(send(4, false, 34, &moved)), &flat);
+        assert_eq!(*current, *again, "连续细化不能让新露出的区域回用旧像素");
+    }
+
+    #[test]
     fn higher_qp_on_a_delta_is_not_a_reference_reset() {
         let mut filter = Filter::default();
         filter.present(
