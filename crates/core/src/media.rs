@@ -4782,6 +4782,21 @@ mod tests {
         send(&mut tx, Time(5_150_000), true);
         tx.screen_changed(Time(5_250_000));
         assert!(!tx.frame_gate(Time(5_250_000), true, false), "最多一帧");
+        let delivered = |floor| Feedback {
+            floor,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        tx.acknowledge(Time(5_260_000), &delivered(2));
+        assert!(!tx.key_pending());
+        let pending = tx.frame_budget_at(Time(5_280_000));
+        assert_eq!(
+            pending.burst_limit,
+            Some(pending.encoder.bytes),
+            "参考确认不能当作提前帧已送达"
+        );
+        tx.acknowledge(Time(5_300_000), &delivered(3));
+        assert_eq!(tx.frame_budget_at(Time(5_330_000)).burst_limit, None);
     }
 
     /// 关键帧发出后一直没有反馈（丢了一片，接收端发现不了）：会话循环判它丢失，
