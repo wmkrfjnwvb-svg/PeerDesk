@@ -1817,6 +1817,11 @@ impl MediaSender {
         Ok(selected.packets)
     }
 
+    /// 只负责本轮已经选中的补片排到哪里。交网时刻仍由实际发送回调填写。
+    pub fn queue_repairs(&self, pacer: &mut crate::pacer::Pacer, packets: Vec<Outgoing>) {
+        pacer.push_front(packets);
+    }
+
     /// 记一条决定（最多攒 64 条，会话每秒取走），时间是最近一次交进来的时间（见 `clock`）。
     fn event(&mut self, text: String) {
         if self.events.len() < 64 {
@@ -5461,6 +5466,102 @@ mod tests {
         off.on_frame(Time(0), &screen, true, 10_000).unwrap();
         off.on_tick(Time(5_000_000));
         assert!(off.take_probes().is_empty());
+    }
+
+    mod repair_order {
+        use super::*;
+        use crate::pacer::Pacer;
+
+        // 02703/11 的局部形状。前帧 6 片，进度 2，后帧共 8 片。
+        fn order(first_unsent: u16, missing: &[u16]) -> Vec<(u32, u16)> {
+            let mut tx = MediaSender::detached(
+                SenderConfig {
+                    start_bps: 1_200_000,
+                    ..SenderConfig::default()
+                },
+                Codec::H264,
+            );
+            tx.set_reports(true);
+            tx.set_probe_ids(true);
+            tx.last_frame = 81;
+            let mut pacer = Pacer::new(Time::ZERO);
+            let mut seq = 0;
+            for (at, len, count) in [(0, 6836, 6), (60_000, 8526, first_unsent)] {
+                let now = Time(at);
+                let job = tx.start_frame(now, 51_000);
+                let frame = EncodedFrame {
+                    payload: FrameHeader {
+                        codec: Codec::H264,
+                        key: false,
+                        width: 1280,
+                        height: 720,
+                    }
+                    .frame(&vec![0; len - crate::video::FRAME_HEADER_LEN]),
+                    key: false,
+                    qp: None,
+                };
+                let mut packets = tx.finish_frame(now, &job, Some(frame), false).unwrap();
+                let unsent = packets.split_off(usize::from(count));
+                for packet in packets {
+                    tx.on_packet_sent(now, seq, &packet);
+                    seq += 1;
+                }
+                pacer.push(unsent);
+            }
+            let mut asks = vec![(82, PROGRESS | 2)];
+            asks.extend(missing.iter().map(|&i| (82, i)));
+            let body = encode_feedback_v2(&Feedback::default(), &asks, None);
+            let repairs = tx.on_feedback_datagram(Time(74_000), &body).unwrap();
+            assert_eq!(repairs.len(), missing.len());
+            let total = pacer.queued_bytes() + repairs.iter().map(|p| p.body.len()).sum::<usize>();
+            tx.queue_repairs(&mut pacer, repairs);
+            assert_eq!(pacer.queued_bytes(), total);
+            assert!(missing
+                .iter()
+                .all(|&i| tx.resent.get(&(82, i)) == Some(&None)));
+
+            let at = Time(75_000);
+            let mut order = Vec::new();
+            for packet in pacer.pop_ready(at, 100_000_000) {
+                tx.on_packet_sent(at, seq, &packet);
+                seq += 1;
+                order.push(packet.fragment.unwrap());
+            }
+            assert_eq!(pacer.queued_bytes(), 0);
+            assert!(missing
+                .iter()
+                .all(|&i| tx.resent.get(&(82, i)) == Some(&Some(at))));
+            order
+        }
+
+        #[test]
+        fn first_suffix_request_preserves_the_two_open_originals() {
+            let got = order(6, &[2, 3, 4, 5]);
+            let original = [(83, 6), (83, 7)];
+            let repair = [(82, 2), (82, 3), (82, 4), (82, 5)];
+            let expected = if cfg!(feature = "h264-repair-order") {
+                [original.as_slice(), repair.as_slice()].concat()
+            } else {
+                [repair.as_slice(), original.as_slice()].concat()
+            };
+            assert_eq!(got, expected);
+        }
+
+        #[test]
+        fn holes_partial_repair_and_not_started_frames_keep_priority() {
+            assert_eq!(
+                order(6, &[0, 3, 4, 5]),
+                [(82, 0), (82, 3), (82, 4), (82, 5), (83, 6), (83, 7)]
+            );
+            assert_eq!(order(6, &[2, 3]), [(82, 2), (82, 3), (83, 6), (83, 7)]);
+            assert!(order(0, &[2, 3, 4, 5]).starts_with(&[
+                (82, 2),
+                (82, 3),
+                (82, 4),
+                (82, 5),
+                (83, 0)
+            ]));
+        }
     }
 
     /// “这一帧还活着”和“要重传”是两个信号：接收端报进度，发送端按进度增加刷新这一帧的存活时间，
