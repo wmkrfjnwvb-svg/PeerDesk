@@ -6,14 +6,14 @@
 
 `cd192d2ff9fc7564.world` 提前切窗到 33.333 ms。第一次 IDR 编码从 0 到 112.650 ms。变化在旧图交网以前已由采集侧观测，仍有机会不发。旧图一旦发布，接收端还没确认，新的采集就会被关键帧引用关系挡住。20 Mbps 和 700 kbps 下原实验首次捕获新窗口分别在 1033.323 和 2999.970 ms。两版都只处理第一种情况。
 
-[仿真时序](../../crates/e2e/src/session.rs)仅在软件 H.264 非零编码时钟下观察任务在编期间新的采集变化。不了解用户动作、屏幕真值、未来网络或显示结果。编码完成时照计已用时间，不发过时图，不建发送、历史参考或 ACK 记录。下一张在 133.332 ms 重采，291.732 ms 发布。整个会话至多做一次。之后即使还在变化也必须发布，因此连续滚动也能显示。用 `trace --departures --encode` 时，debug.csv 的 superseded 记录旧首图和字节数。encode.log 有两次同编号的尝试，frames.csv 只有一次首图发布。线上产品没有改动。
+[仿真时序](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/d798f691274c55bdfdd48409484e2adea01a06ae/crates/e2e/src/session.rs)仅在软件 H.264 非零编码时钟下观察任务在编期间新的采集变化。不了解用户动作、屏幕真值、未来网络或显示结果。编码完成时照计已用时间，不发过时图，不建发送、历史参考或 ACK 记录。下一张在 133.332 ms 重采，291.732 ms 发布。整个会话至多做一次。之后即使还在变化也必须发布，因此连续滚动也能显示。用 `trace --departures --encode` 时，debug.csv 的 superseded 记录旧首图和字节数。encode.log 有两次同编号的尝试，frames.csv 只有一次首图发布。线上产品没有改动。
 
 1. `606709e` 向本地编码器通知旧参考不可用。既有修复关键帧上限 7872 B，把新窗口压到 QP51，最后仍达 26,457 B。一次输入也会使新图变糊。frames.csv 沿用原编码器的丢参考理由，须结合 superseded 确认，链路没有真的丢掉旧图。
 2. `f553977` 直接重建软件编码器，像首图一样核验。切窗的 QP25 正文 287,252 B，未到 38 dB，再编 QP22。新图含头 342,016 B。按 700 kbps 算光载荷就要 3908.754 ms。两种方式都先花时间完整编完并核验了最终撤掉的旧图。
 
 ## 原始门槛和证据
 
-[固定响应测试](../../crates/e2e/tests/startup_idr_cost.rs)单独运行 `cargo test --locked --release -p peerdesk-e2e --test startup_idr_cost first_idr_must -- --ignored --nocapture`。三种切窗仍有退步。表中两数分别为切窗到新图和到 38 dB 的毫秒数，停手到清晰须再减 33.333 ms。两个候选均没有一项达到停手 500 ms 内 38 dB。
+[固定响应测试](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/d798f691274c55bdfdd48409484e2adea01a06ae/crates/e2e/tests/startup_idr_cost.rs)单独运行 `cargo test --locked --release -p peerdesk-e2e --test startup_idr_cost first_idr_must -- --ignored --nocapture`。三种切窗仍有退步。表中两数分别为切窗到新图和到 38 dB 的毫秒数，停手到清晰须再减 33.333 ms。两个候选均没有一项达到停手 500 ms 内 38 dB。
 
 |切窗|a9b6601|0c406d4|606709e|f553977|
 |---|---:|---:|---:|---:|
