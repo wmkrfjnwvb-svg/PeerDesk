@@ -75,7 +75,7 @@ struct Anchor {
     id: u32,
     reference_qp: u8,
     qp: u8,
-    rgb: Screen,
+    rgb: Arc<Screen>,
 }
 
 /// 解码器外的实显滤波。保留同源中量化最轻的一幅原始解码，不对合成图递归滤波。
@@ -85,10 +85,10 @@ pub struct Filter {
 }
 
 impl Filter {
-    pub fn present(&mut self, id: u32, hint: Option<Hint>, rgb: &Screen) -> Screen {
+    pub fn present(&mut self, id: u32, hint: Option<Hint>, rgb: &Screen) -> Arc<Screen> {
         let Some(hint) = hint else {
             self.anchor = None;
-            return rgb.clone();
+            return Arc::new(rgb.clone());
         };
         if let Some(old) = &mut self.anchor {
             let covered = id
@@ -99,16 +99,17 @@ impl Filter {
                 // P 帧只重编部分区域。接收端没有块级 QP 图，尚未追上锚帧前，
                 // 只有量化更粗的新证据可以降低新图权重，避免未更新的块反复变糊。
                 old.reference_qp = old.reference_qp.max(hint.qp);
-                return blend(&old.rgb, rgb, old.reference_qp - old.qp);
+                return Arc::new(blend(&old.rgb, rgb, old.reference_qp - old.qp));
             }
         }
+        let shown = Arc::new(rgb.clone());
         self.anchor = Some(Anchor {
             id,
             qp: hint.qp,
             reference_qp: hint.qp,
-            rgb: rgb.clone(),
+            rgb: Arc::clone(&shown),
         });
-        rgb.clone()
+        shown
     }
 }
 
@@ -172,9 +173,9 @@ mod tests {
         let luma = shown.pixels().first().copied().unwrap() & 255;
         assert!((103..110).contains(&luma), "显示灰度 {luma}");
         let fine = source.measure(23, Arc::new(gray(100)), 18);
-        assert_eq!(filter.present(23, Some(fine), &gray(101)), gray(101));
+        assert_eq!(*filter.present(23, Some(fine), &gray(101)), gray(101));
         let changed = source.measure(24, Arc::new(gray(170)), 51);
-        assert_eq!(filter.present(24, Some(changed), &gray(168)), gray(168));
+        assert_eq!(*filter.present(24, Some(changed), &gray(168)), gray(168));
     }
 
     #[test]
@@ -195,7 +196,7 @@ mod tests {
         filter.present(1, Some(first), &gray(10));
         source.measure(2, Arc::new(gray(100)), 18);
         let back = source.measure(3, Arc::new(gray(10)), 42);
-        assert_eq!(filter.present(3, Some(back), &gray(42)), gray(42));
+        assert_eq!(*filter.present(3, Some(back), &gray(42)), gray(42));
         let gap = source.measure(5, Arc::new(gray(10)), 51);
         assert_eq!(gap.span, 0);
     }
@@ -233,12 +234,12 @@ mod tests {
         let fine = Hint { span: 0, qp: 12 };
         let rough = Hint { span: 127, qp: 51 };
         filter.present(1, Some(fine), &gray(5));
-        assert_eq!(filter.present(2, None, &gray(90)), gray(90));
-        assert_eq!(filter.present(3, Some(rough), &gray(180)), gray(180));
+        assert_eq!(*filter.present(2, None, &gray(90)), gray(90));
+        assert_eq!(*filter.present(3, Some(rough), &gray(180)), gray(180));
         filter.present(4, Some(fine), &gray(5));
         let small = Screen::new(1, 2, 0xff0000);
-        assert_eq!(filter.present(5, Some(rough), &small), small);
+        assert_eq!(*filter.present(5, Some(rough), &small), small);
         filter.present(u32::MAX, Some(fine), &gray(5));
-        assert_eq!(filter.present(1, Some(rough), &gray(90)), gray(90));
+        assert_eq!(*filter.present(1, Some(rough), &gray(90)), gray(90));
     }
 }

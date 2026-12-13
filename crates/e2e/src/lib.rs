@@ -1193,7 +1193,7 @@ struct PixelStage {
     temporal: Option<peerdesk_core::temporal::Filter>,
     desk: RealisticDesktop,
     /// 控制端现在显示的画面。
-    shown: Option<Screen>,
+    shown: Option<Arc<Screen>>,
     /// 源画面的最新一份拷贝；画面变了就作废。没变的帧共用同一份，不重复拷贝。
     current: Option<Arc<Screen>>,
     /// 编出来、还没（或刚刚）显示的帧各自对应的源画面（按帧号递增排列）。显示了第 n 帧就丢掉比 n 老的。
@@ -1220,7 +1220,7 @@ impl Stage for PixelStage {
     }
 
     fn present_decoded(&mut self, _frame_id: u32, picture: Picture) -> Result<(), Error> {
-        self.shown = Some(picture.to_screen()?);
+        self.shown = Some(Arc::new(picture.to_screen()?));
         Ok(())
     }
 
@@ -1282,7 +1282,7 @@ impl Stage for PixelStage {
             .flatten()?;
         self.shown = Some(match &mut self.temporal {
             Some(filter) => filter.present(frame.frame_id, frame.hint, frame.screen),
-            None => frame.screen.clone(),
+            None => Arc::new(frame.screen.clone()),
         });
         Some(frame.frame_id)
     }
@@ -1297,7 +1297,8 @@ impl Stage for PixelStage {
         let source = self.desk.screen();
         let display = self
             .shown
-            .clone()
+            .as_deref()
+            .cloned()
             .unwrap_or_else(|| Screen::new(source.width(), source.height(), 0));
         (luma_psnr(&display, source), (source.clone(), display))
     }
