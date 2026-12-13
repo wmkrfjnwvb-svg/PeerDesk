@@ -80,10 +80,12 @@ def analyze(stream):
             tokens_before=tail.tokens_before, tokens_ready=tail.tokens_ready,
             tokens_after=tail.tokens_after))
     peak = max(wire, key=lambda t: sum(wire[t].values()))
-    mixed = [sum(v.values()) for v in wire.values() if "probe" in v and "original" in v]
-    return dict(packets=len(packets), groups=len(groups), peak_us=peak,
+    mixed = {t: sum(v.values()) for t, v in wire.items() if "probe" in v and "original" in v}
+    return dict(packets=len(packets), groups=len(groups), total_wire=sum(batches.values()),
+                probe_wire=sum(g["probe_wire"] for g in result), peak_us=peak,
                 peak_wire=sum(wire[peak].values()), peak_batch_wire=max(batches.values()),
-                mixed_us=len(mixed), peak_mixed_wire=max(mixed, default=0),
+                mixed_ticks=len(mixed), peak_mixed_us=max(mixed, key=mixed.get, default=None),
+                peak_mixed_wire=max(mixed.values(), default=0),
                 split_groups=sum(g["split_frame"] is not None for g in result)), result
 
 

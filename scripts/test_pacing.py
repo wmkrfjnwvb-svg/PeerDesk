@@ -32,6 +32,7 @@ class PacingTests(unittest.TestCase):
             (8, 4, "rtx", "NA", 1, 3, 400),
             (8, 4, "parity", "NA", 3, 5, 200),
         ))
+        self.assertEqual((summary["total_wire"], summary["probe_wire"]), (4820, 2400))
         self.assertEqual((summary["peak_us"], summary["peak_wire"], summary["peak_batch_wire"]),
                          (8, 2820, 2220))
         self.assertEqual((group["split_frame"], group["resume"], group["gap_us"]), (3, "batch", 8))
@@ -70,7 +71,7 @@ class PacingTests(unittest.TestCase):
             (3, 4, "original", "NA", 7, 3, 120),
         ))
         self.assertEqual(summary["peak_wire"], 2040)
-        self.assertEqual(summary["peak_mixed_wire"], 1320)
+        self.assertEqual((summary["peak_mixed_us"], summary["peak_mixed_wire"]), (3, 1320))
         self.assertEqual(group["tail_probe_wire"], 1200)
         self.assertEqual(group["inside_original"], 1)
         self.assertIsNone(group["gap_us"])
@@ -79,6 +80,7 @@ class PacingTests(unittest.TestCase):
         summary, groups = self.analyze(packets((2, 1, "original", "NA", 1, 0, 440)))
         self.assertEqual(groups, [])
         self.assertEqual(summary["peak_wire"], 440)
+        self.assertIsNone(summary["peak_mixed_us"])
 
     def test_bad_input_cannot_produce_a_clean_result(self):
         probe = (3, 1, "probe", 7, "NA", "NA", 1200)
