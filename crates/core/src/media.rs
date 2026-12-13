@@ -4881,19 +4881,20 @@ mod tests {
             delivered: 1,
             ..Feedback::default()
         };
-        if ack_during_encode {
+        let input = if ack_during_encode {
             let job = tx.start_frame(Time(5_150_000), 180_000);
             let (frame, refine) =
                 encode_job(&mut encoder, &job, &Frame::Rgb(pixels), true).unwrap();
             tx.acknowledge(Time(5_210_000), &delivered(2));
             tx.finish_frame(Time(5_260_000), &job, frame, refine)
-                .unwrap();
+                .unwrap()
         } else {
-            send(&mut tx, Time(5_150_000), true);
+            let packets = send(&mut tx, Time(5_150_000), true);
             tx.screen_changed(Time(5_250_000));
             assert!(!tx.frame_gate(Time(5_250_000), true, false), "最多一帧");
             tx.acknowledge(Time(5_260_000), &delivered(2));
-        }
+            packets
+        };
         assert!(!tx.key_pending());
         let pending = tx.frame_budget_at(Time(5_280_000));
         assert_eq!(
@@ -4901,8 +4902,31 @@ mod tests {
             Some(pending.encoder.bytes),
             "参考确认不能当作提前帧已送达"
         );
-        tx.acknowledge(Time(5_300_000), &delivered(3));
-        assert_eq!(tx.frame_budget_at(Time(5_330_000)).burst_limit, None);
+        // 旧参考确认时，第一次输入可能刚发布，还没有交网。不能按其开编
+        // 时刻认定它已经用完这一次网络服务时隙。
+        let sent = Time(5_281_000);
+        assert!(tx.due(sent), "原来的 CPU 计时仍然从开编起算");
+        assert!(!tx.frame_gate(sent, true, false), "提前输入还没有交网");
+        for (n, packet) in input.iter().enumerate() {
+            tx.on_packet_sent(sent, u32::try_from(n + 3).unwrap(), packet);
+        }
+        let after = 1_000_000 / u64::from(tx.fps().max(1));
+        let boundary = Time(sent.0 + after);
+        assert!(!tx.frame_gate(Time(boundary.0 - 1), true, false));
+        if ack_during_encode {
+            assert!(
+                tx.frame_gate(boundary, true, false),
+                "按时归还，无须等待 ACK"
+            );
+        } else {
+            tx.acknowledge(Time(boundary.0 - 1), &delivered(3));
+            assert!(
+                tx.frame_gate(Time(boundary.0 - 1), true, false),
+                "输入本身的 ACK 可以提前归还"
+            );
+        }
+        tx.acknowledge(Time(boundary.0 + 1), &delivered(3));
+        assert_eq!(tx.frame_budget_at(Time(boundary.0 + 2)).burst_limit, None);
     }
 
     /// 关键帧发出后一直没有反馈（丢了一片，接收端发现不了）：会话循环判它丢失，
