@@ -144,6 +144,8 @@ pub(super) struct Round {
     blocker: Option<Fragment>,
     #[cfg(feature = "h264-repair-clock")]
     covered: Option<u32>,
+    #[cfg(feature = "h264-receipt-age")]
+    receipt: Option<(u32, Time)>,
     #[cfg(feature = "h264-repair-clock")]
     rtt_us: u64,
     wait_us: u64,
@@ -165,6 +167,8 @@ impl Round {
             blocker: None,
             #[cfg(feature = "h264-repair-clock")]
             covered: None,
+            #[cfg(feature = "h264-receipt-age")]
+            receipt: None,
             #[cfg(feature = "h264-repair-clock")]
             rtt_us,
             wait_us: rtt_us.saturating_add(queue_delay_us).max(1),
@@ -186,6 +190,21 @@ impl Round {
             Some(r.base_seq.wrapping_add(offset))
         });
         self.blocker = requests.blocker(fec, kept);
+        self
+    }
+
+    /// 只采纳本轮末端、发送历史首次对账的同帧原片。不从回执次序推断丢包。
+    #[cfg(feature = "h264-receipt-age")]
+    pub fn with_receipt(mut self, requests: &Requests, last: Option<super::SentPacket>) -> Self {
+        let Some(packet) =
+            last.filter(|p| Some(p.seq) == self.covered && p.kind == PacketKind::Media)
+        else {
+            return self;
+        };
+        self.receipt = packet
+            .frame
+            .filter(|id| requests.progress.iter().any(|(f, n)| f == id && *n > 0))
+            .map(|frame| (frame, packet.send_time));
         self
     }
 
@@ -230,6 +249,16 @@ impl Round {
         if let Some(attempt) = retry.filter(|_| self.blocker == Some(id)) {
             // 新观测的排队可能属于后帧，不能反复推迟仅剩一片的参考帧，仍须等足一个当前 RTT。
             decision.wait_us = self.wait_us.min(attempt.wait_us).max(self.rtt_us);
+        }
+        #[cfg(feature = "h264-receipt-age")]
+        if let Some((_, earlier)) = self
+            .receipt
+            .filter(|(frame, _)| *frame == id.0 && retry.is_none())
+        {
+            // 不早于已见的同帧原片回报历时。更早交网的缺片仍按原时钟处理。
+            if at > earlier {
+                decision.wait_us = decision.wait_us.max(self.now.since(earlier));
+            }
         }
         if self.now.since(at) < decision.wait_us {
             decision.reason = Reason::TooEarly;

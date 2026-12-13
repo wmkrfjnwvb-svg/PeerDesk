@@ -30,6 +30,9 @@ pub(super) struct FeedbackUpdate {
     pub observation: Option<FrameObservation>,
     /// 最新实测之后交网的原片，已有至少一片在逐包报告中明确未到。
     pub newer_gap: bool,
+    /// 本份报告最新对账的肯定回执。序号是否覆盖报告末端留给补片模块核对。
+    #[cfg(feature = "h264-receipt-age")]
+    pub last_receipt: Option<SentPacket>,
 }
 
 pub(super) struct Network {
@@ -39,6 +42,8 @@ pub(super) struct Network {
     last: Option<Observation>,
     rate_seen: Option<Time>,
     latest_gap: Option<(Time, u32)>,
+    #[cfg(feature = "h264-receipt-age")]
+    route_since: Option<Time>,
     #[cfg(feature = "h264-restored-capacity")]
     pub(super) recovery: super::recovery::Window,
 }
@@ -52,6 +57,8 @@ impl Network {
             last: None,
             rate_seen: None,
             latest_gap: None,
+            #[cfg(feature = "h264-receipt-age")]
+            route_since: None,
             #[cfg(feature = "h264-restored-capacity")]
             recovery: super::recovery::Window::default(),
         }
@@ -77,8 +84,18 @@ impl Network {
         rtt_us: u64,
     ) -> FeedbackUpdate {
         let previous = self.frame_observation();
+        #[cfg(feature = "h264-receipt-age")]
+        let mut last_receipt = None;
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self.history.resolve(report);
+            #[cfg(feature = "h264-receipt-age")]
+            {
+                last_receipt = packets
+                    .last()
+                    .filter(|p| p.recv_time.is_some() && p.sent.send_time <= now)
+                    .filter(|p| self.route_since.is_none_or(|at| p.sent.send_time > at))
+                    .map(|p| p.sent);
+            }
             // 对账已去重，只有画面原片带帧号。小帧也能暴露缺口，不能等到调速采纳。
             // 保留交网顺序而非反馈顺序，防止迟到的旧下界覆盖更新的缺口。
             let gap = packets
@@ -110,6 +127,8 @@ impl Network {
         let current = self.frame_observation();
         FeedbackUpdate {
             effects,
+            #[cfg(feature = "h264-receipt-age")]
+            last_receipt,
             frame_bound_bps: self.estimator.take_frame_bound(),
             observation: current.filter(|s| Some(*s) != previous),
             newer_gap: current
@@ -175,6 +194,10 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        #[cfg(feature = "h264-receipt-age")]
+        {
+            self.route_since = self.route_since.max(Some(now));
+        }
         #[cfg(feature = "h264-pressure")]
         self.estimator.on_path_changed(now);
         #[cfg(feature = "h264-restored-capacity")]

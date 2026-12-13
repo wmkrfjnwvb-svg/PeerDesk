@@ -2025,6 +2025,8 @@ impl MediaSender {
             (f, e, n, None)
         };
         let update = self.network.feedback(now, report.as_ref(), self.rtt_us);
+        #[cfg(feature = "h264-receipt-age")]
+        let last_receipt = update.last_receipt;
         self.apply_feedback(now, &feedback, ext, update);
         let requests = repair::Requests::split(&nacks, self.probe_ids, &self.recent);
         self.flight
@@ -2041,6 +2043,8 @@ impl MediaSender {
         } else {
             round
         };
+        #[cfg(feature = "h264-receipt-age")]
+        let round = round.with_receipt(&requests, last_receipt);
         let selected = round.select(
             &requests.missing,
             &self.recent,
@@ -4981,6 +4985,78 @@ mod tests {
         }
 
         const BLOCKED: &[(u32, u16)] = &[(2, PROGRESS | 1), (1, PROGRESS | 1), (1, 1)];
+        #[cfg(feature = "h264-receipt-age")]
+        fn current_train(at: u64) -> MediaSender {
+            let mut tx = sender();
+            for (i, time) in [(0, 120_000), (1, at)] {
+                let packet = tx.recent[1].packets[i].clone();
+                tx.on_packet_sent(Time(time), if i == 0 { 18 } else { 19 }, &packet);
+            }
+            tx
+        }
+
+        #[cfg(feature = "h264-receipt-age")]
+        fn request_tail(
+            tx: &mut MediaSender,
+            arrivals: Vec<Option<Time>>,
+            frame: u32,
+            part: u16,
+        ) -> repair::Decision {
+            let report = ArrivalReport {
+                base_seq: 18,
+                arrivals,
+            };
+            let fb = encode_feedback_v2(
+                &Feedback::default(),
+                &[(frame, PROGRESS | 1), (frame, part)],
+                Some(&report),
+            );
+            let mut log = Vec::new();
+            tx.on_feedback_with_repairs(Time(220_000), &fb, |d| log.push(d))
+                .unwrap();
+            log[0]
+        }
+
+        #[cfg(feature = "h264-receipt-age")]
+        #[test]
+        fn fresh_receipt_of_an_earlier_original_only_protects_this_round() {
+            let mut tx = current_train(130_000);
+            let observed = vec![Some(Time(1_000_000))];
+            let d = request_tail(&mut tx, observed.clone(), 2, 1);
+            assert_eq!(d.reason, repair::Reason::TooEarly);
+            assert_eq!(d.wait_us, 100_000);
+            assert_eq!(
+                request_tail(&mut tx, observed, 2, 1).reason,
+                repair::Reason::Schedule
+            );
+        }
+
+        #[cfg(feature = "h264-receipt-age")]
+        #[test]
+        fn receipt_does_not_protect_a_reported_gap_another_frame_or_old_path() {
+            let at = Some(Time(900));
+            let mut tx = current_train(130_000);
+            assert_eq!(
+                request_tail(&mut tx, vec![at, None], 2, 1).reason,
+                repair::Reason::Schedule
+            );
+            let mut tx = current_train(130_000);
+            tx.delivery_path_changed(Time(120_000));
+            assert_eq!(
+                request_tail(&mut tx, vec![at], 2, 1).reason,
+                repair::Reason::Schedule
+            );
+            let mut tx = current_train(120_000);
+            assert_eq!(
+                request_tail(&mut tx, vec![at], 2, 1).reason,
+                repair::Reason::Schedule
+            );
+            let mut tx = current_train(130_000);
+            assert_eq!(
+                request_tail(&mut tx, vec![at], 1, 0).reason,
+                repair::Reason::Schedule
+            );
+        }
 
         #[test]
         fn later_queue_growth_does_not_restart_the_last_symbol_clock() {
