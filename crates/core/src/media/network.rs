@@ -52,8 +52,11 @@ impl Network {
     }
 
     pub fn sent(&mut self, packet: SentPacket, total: Option<NonZeroU32>) {
-        if let (Some(first), Some(1)) = (&mut self.first, packet.frame) {
-            first.original_sent(packet.seq);
+        if let Some(first) = &mut self.first {
+            first.account(packet.send_time, packet.size);
+            if packet.frame == Some(1) {
+                first.original_sent(packet.seq);
+            }
         }
         self.history.on_sent(packet);
         self.estimator.on_sent(packet.send_time, &packet);
@@ -63,6 +66,9 @@ impl Network {
     }
 
     pub fn tick(&mut self, now: Time) -> Effects {
+        if let Some(first) = &mut self.first {
+            first.account(now, 0);
+        }
         self.estimator.on_tick(now);
         self.effects()
     }

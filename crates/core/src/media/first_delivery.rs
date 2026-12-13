@@ -17,6 +17,15 @@ pub(super) struct Prefix {
     first_original: Option<u32>,
     loss: bool,
     constraint: Option<Constraint>,
+    grant: Option<Grant>,
+}
+
+/// 仅在解除首图积压限速后，允许按新速率发送一个已核实的窗口。
+#[derive(Debug)]
+struct Grant {
+    prior: u64,
+    remaining: u64,
+    until: Time,
 }
 
 /// 记录见过的最大时延增长，不把两地时钟相减，也不假设知道绝对排队量。
@@ -65,6 +74,7 @@ impl Prefix {
             first_original: None,
             loss: false,
             constraint: None,
+            grant: None,
         }
     }
 
@@ -80,7 +90,20 @@ impl Prefix {
         self.first_original.get_or_insert(seq);
     }
 
+    /// 在真实交网后扣除含头字节，控制节拍也检查有效期。一次出队的尾包可能越界。
+    pub fn account(&mut self, now: Time, bytes: u32) {
+        let Some(grant) = &mut self.grant else {
+            return;
+        };
+        grant.remaining = grant.remaining.saturating_sub(u64::from(bytes));
+        if grant.remaining == 0 || now > grant.until {
+            self.pace = grant.prior;
+            self.grant = None;
+        }
+    }
+
     pub fn observe(&mut self, now: Time, packets: &[PacketResult]) {
+        self.account(now, 0);
         for p in packets {
             if p.sent.kind != PacketKind::Media || p.sent.frame != Some(1) || p.sent.send_time > now
             {
@@ -105,6 +128,9 @@ impl Prefix {
         if sample.send_us < START_PROBE_SPAN_US {
             return;
         }
+        // 下一窗结算替换本次提速决定，不沿用旧额度。
+        self.grant = None;
+        let recovering = self.constraint.is_some();
         // 首批陈旧或只看到同刻突发的后半段时，不允许按残缺窗口探高。
         if self.since.is_none() {
             self.loss |= self
@@ -136,11 +162,19 @@ impl Prefix {
             };
             self.pace = rate.max(bps).clamp(self.floor, ceiling);
         } else if self.may_ramp(now, sample) {
+            let prior = self.pace;
             // 只探下一档。刚起步时同批发出的若干原包不能抬高探测基数。
             self.pace = self
                 .pace
                 .max(bps.min(self.pace).saturating_mul(START_PROBE_STEP))
                 .min(self.limit);
+            if recovering && self.pace > prior {
+                self.grant = self.window.continuous_start(sample).map(|start| Grant {
+                    prior,
+                    remaining: self.pace.saturating_mul(sample.send_us) / 8_000_000,
+                    until: start.plus(START_PROBE_MAX_US),
+                });
+            }
         }
         self.window = Window::default();
         self.since = Some(now);
@@ -342,6 +376,37 @@ mod tests {
         assert_eq!(f.pace, limited);
         f.observe(Time(1_100_000), &paced_window(810_000, 10_000, 15));
         assert_eq!(f.pace, 2 * limited);
+    }
+
+    #[test]
+    fn a_verified_window_buys_one_window_of_accelerated_originals() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+        let limited = f.pace;
+        f.observe(Time(600_000), &paced_window(310_000, 3_000, 5));
+        f.observe(Time(900_000), &paced_window(610_000, 10_000, 10));
+        assert_eq!(f.pace, 2 * limited);
+        // 1.28 Mbps × 40 ms = 6400 B。第六个 1200 B 包交网后回到原速。
+        for seq in 15..21 {
+            assert_eq!(f.pace, 2 * limited);
+            f.original_sent(seq);
+            f.account(Time(900_000 + u64::from(seq) * 7_500), 1200);
+        }
+        assert_eq!(f.pace, limited);
+        f.observe(Time(920_000), &paced_window(610_000, 10_000, 10));
+        assert_eq!(f.pace, limited);
+    }
+
+    #[test]
+    fn recovery_grant_ages_from_the_confirming_packet_not_from_feedback() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+        f.observe(Time(600_000), &paced_window(310_000, 3_000, 5));
+        f.observe(Time(900_000), &paced_window(610_000, 10_000, 10));
+        f.account(Time(1_610_000), 0);
+        assert_eq!(f.pace, 1_280_000);
+        f.account(Time(1_610_001), 0);
+        assert_eq!(f.pace, 640_000);
     }
 
     #[test]
