@@ -402,6 +402,25 @@ mod tests {
     const HALF_720P: (u16, u16) = (640, 360);
 
     #[test]
+    fn later_service_must_cover_the_whole_key_at_the_active_scale() {
+        let mut scale = ScalePolicy::new();
+        scale.confirm_link(20_000_000, Time(9));
+        assert_eq!(scale.evidence, KeyEvidence::Unconfirmed);
+        assert!(!scale.covers_full_key(300_000, 100_000));
+        scale.on_keyframe(START_PERMILLE, 100_000, HALF_720P, None);
+        assert!(scale.covers_full_key(300_000, UP_WITHIN_US));
+        assert!(!scale.covers_full_key(299_999, UP_WITHIN_US));
+        assert!(!scale.covers_full_key(300_000, UP_WITHIN_US + 1));
+        assert!(!scale.covers_full_key(300_000, 0));
+        scale.on_keyframe(START_PERMILLE, 10_000, HALF_720P, None);
+        assert!(!scale.covers_full_key(30_000, UP_WITHIN_US));
+        scale.on_keyframe(FULL_PERMILLE, 10_000, HALF_720P, None);
+        assert!(!scale.covers_full_key(300_000, 100_000));
+        scale.on_keyframe(START_PERMILLE, 0, HALF_720P, None);
+        assert!(!scale.covers_full_key(300_000, 100_000));
+    }
+
+    #[test]
     fn later_packet_proof_expires_and_never_moves_to_the_next_key() {
         let mut scale = ScalePolicy::new();
         let key = |s: &mut ScalePolicy| {
