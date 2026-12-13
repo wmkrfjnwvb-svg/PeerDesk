@@ -1,0 +1,21 @@
+ms-09235 seed=12 rate_cuts 27 → 31
+ms-09235 seed=12 rate_deep_cuts 1 → 2
+ms-09235 seed=12 blurry_ms 1338 → 1600
+ms-09235 seed=12 rate_p5_kbps 5349 → 4719
+ms-09235 seed=12 rate_time_p50_kbps 6703 → 6410
+ms-09235 seed=12 rate_time_p5_kbps 4957 → 4719
+ms-09235 seed=12 shown_psnr_p10_mean 39.33 → 38.95
+ms-09235 seed=12 sharp_ms[5] 14 → 46
+ms-09235 seed=12 sharp_ms[11] 13 → 39
+ms-09235 seed=4 recoveries 1 → 2
+ms-09235 seed=4 keyframes 3 → 4
+ms-09235 seed=4 sent_bytes 6557677 → 7049947
+ms-09235 seed=4 retransmitted 428 → 472
+ms-09235 seed=4 net_lost 744 → 804
+ms-09235 seed=4 blurry_ms 8257 → 11803
+ms-09235 seed=4 shown_psnr_p10_mean 37.25 → 32.72
+ms-09235 seed=4 sharp_ms[3] 0 → -
+ms-09235 seed=4 sharp_ms[4] 0 → 146
+ms-05729 seed=11 probe_bytes 0 → 9600
+ms-05729 seed=11 fps_changes 5 → 6
+20 项退化，拒绝通过
