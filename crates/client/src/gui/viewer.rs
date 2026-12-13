@@ -9,8 +9,8 @@ use peerdesk_core::proto::{PeerOs, PowerAction, Purpose};
 use super::assistant::{os_label, Shortcut};
 use super::relay::{self, Extra, Mover, ServerKind, Shown, Suggestion, Width};
 use super::theme::{
-    font, icon, icon_button, muted, pill_within, primary_button, secondary_button, space, text,
-    ControlSize, Palette, Signal, Weight,
+    font, icon, icon_button, muted, pill, pill_within, primary_button, secondary_button, space,
+    text, ControlSize, Palette, Signal, Weight,
 };
 use peerdesk_core::signal::PunchPlan;
 use peerdesk_net::meter::Counts;
@@ -855,6 +855,7 @@ impl Viewer {
                             ));
                         }
                         let watching = self.handle.view_only();
+                        let restricted = self.handle.host_view_only();
                         if !self.assistant {
                             // 收起后仍要看得出模式。点击只展开，不会意外恢复控制。
                             let open = if watching {
@@ -862,7 +863,11 @@ impl Viewer {
                                     RichText::new(format!(
                                         "{}  {}  {}",
                                         icon::EYE,
-                                        s.view_only,
+                                        if restricted {
+                                            s.host_view_only_badge
+                                        } else {
+                                            s.view_only
+                                        },
                                         icon::CARET_DOWN
                                     ))
                                     .color(p.accent.text),
@@ -886,7 +891,10 @@ impl Viewer {
                             }
                             return;
                         }
-                        if view_only_button(ui, &p, s, watching).clicked() {
+                        if restricted {
+                            let _ = pill(ui, &p, s.host_view_only_badge, Signal::Relay)
+                                .on_hover_text(s.host_view_only_remote);
+                        } else if view_only_button(ui, &p, s, watching).clicked() {
                             self.handle.toggle_view_only();
                             self.power.cancel();
                             self.clip_toast = None;
@@ -1200,13 +1208,13 @@ impl Viewer {
                         });
                         ui.separator();
                         // 声音：默认关
-                        let sound = self.handle.sound();
+                        let sound = self.handle.sound() && !restricted;
                         let (glyph, tip) = if sound {
                             (icon::SPEAKER_HIGH, s.sound)
                         } else {
                             (icon::SPEAKER_SLASH, s.sound)
                         };
-                        let b = toolbar_toggle(ui, &p, glyph, tip, sound, live);
+                        let b = toolbar_toggle(ui, &p, glyph, tip, sound, live && !restricted);
                         if b.clicked() {
                             self.handle.set_sound(!sound);
                         }
