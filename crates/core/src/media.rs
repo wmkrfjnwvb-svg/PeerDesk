@@ -5156,6 +5156,52 @@ mod tests {
     }
 
     #[test]
+    fn protected_input_receipt_cannot_turn_a_missing_predecessor_into_a_loss() {
+        let (mut tx, _, _) = publish_short_input(false);
+        let mut f = Feedback {
+            floor: 3,
+            delivered: 3,
+            ..Feedback::default()
+        };
+        let mut invalid = vec![
+            encode_feedback_v2(&f, &[(3, 0)], None),
+            encode_feedback_v2(
+                &Feedback {
+                    queue_delay_us: 1,
+                    ..f
+                },
+                &[],
+                None,
+            ),
+            encode_feedback_v2(&Feedback { floor: 2, ..f }, &[], None),
+            encode_feedback_v2(&Feedback { delivered: 2, ..f }, &[], None),
+        ];
+        f.delivered = 1;
+        invalid.push(encode_feedback_v2(&f, &[], None));
+        for bytes in invalid {
+            assert!(tx.on_delivery_confirmation(Time(400_000), &bytes).is_err());
+            assert!(tx.flight.contains(2) && tx.flight.contains(3));
+            assert_eq!(tx.stats().lost, 0);
+        }
+    }
+
+    #[test]
+    fn protected_input_receipt_cannot_replace_a_newer_encoder_ack() {
+        let (mut tx, _, _) = publish_short_input(false);
+        let (mut rx, mut schedule) = first_input_report(false, true);
+        let echo = schedule.poll(&mut rx, Time(300_000)).report.unwrap();
+        let newer = Feedback {
+            floor: 4,
+            delivered: 7,
+            ..Feedback::default()
+        };
+        tx.acknowledge(Time(350_000), &newer);
+        tx.on_delivery_confirmation(Time(390_000), &echo.body)
+            .unwrap();
+        assert_eq!(tx.notes.1, Some((4, 7)));
+    }
+
+    #[test]
     fn protected_input_receipt_settles_without_erasing_last_loss_sample() {
         let (mut tx, _, _) = publish_short_input(false);
         let (mut rx, mut schedule) = first_input_report(false, true);
