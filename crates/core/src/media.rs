@@ -1801,6 +1801,17 @@ impl MediaSender {
         for (_, mark) in &mut marks {
             *mark &= PROGRESS - 1;
         }
+        #[cfg(feature = "h264-progress-tail")]
+        let deferred: Vec<u32> = marks
+            .iter()
+            .filter(|_| self.codec == Codec::H264 && self.reports)
+            .filter_map(|&(id, count)| {
+                let pending = self.flight.frames().find(|f| f.id == id)?;
+                let total = self.recent.iter().find(|f| f.frame == id)?.packets.len();
+                pending.advancing_suffix(count, total, &nacks).then_some(id)
+            })
+            .collect();
+        // 存活记录和请求统计保留对端实际报告的全部分片。
         self.flight.report(now, &marks, &nacks);
         let mut out = Vec::new();
         // 一轮重传不超过约两个反馈间隔能送完的量：一次全部补发会再次挤爆瓶颈的缓冲区，
@@ -1811,6 +1822,15 @@ impl MediaSender {
             .stats
             .nack_requests
             .saturating_add(u32::try_from(nacks.len()).unwrap_or(u32::MAX));
+        #[cfg(feature = "h264-progress-tail")]
+        let nacks = {
+            let mut requests = nacks;
+            if !deferred.is_empty() {
+                requests.retain(|(id, _)| !deferred.contains(id));
+                self.event(format!("连续收片中，本次暂缓尾片重传，帧 {deferred:?}"));
+            }
+            requests
+        };
         for (i, (frame, frag)) in nacks.iter().copied().enumerate() {
             if resent_bytes >= allowance.max(1) {
                 // 有要补的分片这一轮发不出去：网络受限。只是“接收端在要重传”不算：要补的马上就发了，发送端没被拦着；

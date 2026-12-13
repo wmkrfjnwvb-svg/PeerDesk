@@ -73,6 +73,25 @@ impl Flight {
 }
 
 impl Pending {
+    /// 两份进度之间确有新片，且本轮请求恰好是完整后缀，才能证明前缀连续。
+    /// 有空洞、列表被截断、整帧请求或首份进度时均沿用原重传路径。
+    #[cfg(feature = "h264-progress-tail")]
+    pub(super) fn advancing_suffix(
+        &self,
+        arrived: u16,
+        total: usize,
+        requests: &[(u32, u16)],
+    ) -> bool {
+        let start = usize::from(arrived);
+        start < total
+            && self.progress.is_some_and(|(_, last)| arrived > last)
+            && requests
+                .iter()
+                .filter(|(frame, _)| *frame == self.id)
+                .map(|(_, part)| usize::from(*part))
+                .eq(start..total)
+    }
+
     /// 旧策略把新增收片和重复请求都当成存活信号。两者都不会重写发布时刻。
     #[must_use]
     pub fn active_at(&self) -> Time {
