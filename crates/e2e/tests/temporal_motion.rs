@@ -53,3 +53,39 @@ fn motion_proof_matches_every_reused_pixel_of_a_real_capture() {
         }
     }
 }
+
+#[test]
+fn adjacent_motion_does_not_turn_a_missing_reference_into_a_decode_error() {
+    use peerdesk_e2e::{world::World, Phase};
+    use std::path::Path;
+
+    // 03598 在首次 36 dB 后一拍切窗，沿用原 300 次采集和所有链路、丢包与编码输入。
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("bench/mmsys-startup/observations/replay-4fc78650/drops/789fd8dc365c15de.world");
+    let mut world = World::load(&path).unwrap();
+    world.scenario.phases = vec![
+        Phase {
+            action: Action::Idle,
+            frames: 170,
+        },
+        Phase {
+            action: Action::Switching,
+            frames: 30,
+        },
+        Phase {
+            action: Action::Idle,
+            frames: 100,
+        },
+    ];
+    let ordinary = world.run().unwrap();
+    world.scenario.temporal = true;
+    let candidate = world.run().unwrap();
+    assert!(ordinary.skipped > 0 && ordinary.bad == 0 && ordinary.first_picture_ms.is_some());
+    assert_eq!(
+        (candidate.bad, candidate.skipped),
+        (ordinary.bad, ordinary.skipped)
+    );
+    assert_eq!(candidate.recoveries, ordinary.recoveries);
+    assert_eq!(candidate.frames, ordinary.frames);
+    assert_eq!(candidate.keyframes, ordinary.keyframes);
+}
