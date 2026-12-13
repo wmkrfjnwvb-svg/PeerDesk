@@ -126,6 +126,28 @@ mod tests {
     }
 
     #[test]
+    fn view_only_freezes_clipboard_access_and_rejects_staging_until_resumed() {
+        let local = Arc::new(MemClipboard::default());
+        let mode = ViewMode::default();
+        let guarded = guarded(ClipboardHandle(local.clone()), mode.clone());
+        let clip = guarded.0;
+        let materialize = || clip.materialize(&Clip::text("local"), Path::new(""));
+        let control_error = materialize().unwrap_err();
+        clip.note(ClipNote::FilesUnsupported);
+        assert_eq!(local.notes(), vec![ClipNote::FilesUnsupported]);
+        mode.toggle(|| {});
+        let paused = clip.change_count();
+        local.copy(Clip::text("private"));
+        assert_eq!(clip.change_count(), paused);
+        assert!(materialize().unwrap_err().contains("仅观看"));
+        mode.toggle(|| {});
+        assert!(materialize().unwrap_err().contains("仅观看"));
+        assert_ne!(clip.change_count(), paused);
+        assert_eq!(materialize().unwrap_err(), control_error);
+        assert!(clip.read().is_none());
+    }
+
+    #[test]
     fn view_only_blocks_both_directions_and_does_not_replay() {
         let local = Arc::new(MemClipboard::default());
         let mode = ViewMode::default();

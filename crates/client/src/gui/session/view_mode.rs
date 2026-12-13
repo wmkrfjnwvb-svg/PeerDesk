@@ -74,6 +74,7 @@ mod tests {
             assert!(!mode.view_only());
             releases += 1;
         });
+        assert_eq!(releases, 1, "进入仅观看时就要释放，不能等恢复控制");
         assert!(reconnect.view_only());
         assert!(!reconnect.can_send(1024));
         reconnect.toggle(|| releases += 1);
