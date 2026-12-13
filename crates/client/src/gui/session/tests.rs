@@ -708,7 +708,7 @@ fn locked_screen_refuses_one_connection_and_keeps_hosting() {
     );
     // 握手成功不代表恢复了画面。等同一监听端真正传回一帧。
     let deadline = Instant::now() + WAIT;
-    while v.frames().take_for(1).is_none() {
+    while v.frames().take().is_none() {
         assert!(Instant::now() < deadline, "解锁后没有收到画面");
         std::thread::sleep(Duration::from_millis(10));
     }

@@ -225,7 +225,10 @@ mod tests {
             (server, signal)
         });
         let client = dir.join("client");
-        record(&client.join("logs"), "panicked at test");
+        let logs = client.join("logs");
+        record(&logs, "site-v1:23:5");
+        std::fs::write(logs.join(LOCAL), "local panic details").unwrap();
+        std::fs::write(logs.join(crate::logfile::FILE), "private session log").unwrap();
         upload_in_background(&client, Some(server));
 
         // 后台线程传完会删掉标记，服务器那边多了一份报告
@@ -234,11 +237,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(pending(&client.join("logs")).is_none());
+        // 核对接收端真正保存的字节，确保本机 panic、日志和来源地址都没有写入。
+        let mut saved = std::fs::read_dir(dir.join("server").join("crashes")).unwrap();
+        let file = saved.next().unwrap().unwrap().path();
+        assert!(saved.next().is_none());
         assert_eq!(
-            std::fs::read_dir(dir.join("server").join("crashes"))
-                .unwrap()
-                .count(),
-            1
+            std::fs::read_to_string(file).unwrap(),
+            format!("{}\nline=23 column=5\n\n", build_info())
         );
         // 马上又崩：服务器限频拒绝，标记留着、记一次失败，下次再试
         record(&client.join("logs"), "panicked again");
