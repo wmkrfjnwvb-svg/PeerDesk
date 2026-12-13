@@ -347,6 +347,39 @@ mod tests {
     }
 
     #[test]
+    fn probe_tail_exposes_the_same_refill_released_to_the_waiting_media() {
+        let mut p = Pacer::new(Time(0));
+        let bps = 800_000;
+        p.push(pkt(12));
+        let initial = p.dispatch(Time(0), bps);
+        assert_eq!(initial.packets.len(), 5);
+        assert_eq!(initial.credit.before, i64::MAX);
+        assert_eq!(initial.credit.ready, 4800);
+        assert_eq!(initial.credit.after, -200);
+
+        p.push_probe(ProbeCluster {
+            id: 8,
+            target_bps: u64::from(PROBE_PACKET_BYTES) * 800,
+            packets: 2,
+        });
+        let head = p.dispatch(Time(0), bps);
+        assert_eq!(head.packets.len(), 1);
+        assert_eq!(head.credit.after, -200);
+        assert_eq!(p.next_due(Time(0), bps), Some(Time(10_000)));
+
+        let tail = p.dispatch(Time(10_000), bps);
+        assert_eq!(tail.credit.queued_packets, 7);
+        assert_eq!(tail.credit.before, -200);
+        assert_eq!(tail.credit.ready, 800);
+        assert_eq!(tail.credit.after, -200);
+        assert_eq!(tail.packets.len(), 2);
+        assert_eq!(tail.packets[0].kind, PacketKind::Probe(8));
+        assert_eq!(tail.packets[1].kind, PacketKind::Media);
+        assert_eq!(p.queued_bytes(), 6000);
+        assert_eq!(p.next_due(Time(10_000), bps), Some(Time(12_010)));
+    }
+
+    #[test]
     fn probes_go_first_at_their_own_rate() {
         let mut p = Pacer::new(Time(0));
         p.push(pkt(3));
