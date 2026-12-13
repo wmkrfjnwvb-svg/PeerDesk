@@ -2759,6 +2759,8 @@ mod tests {
     mod idle_restore;
     mod scale_evidence;
     mod scale_supply;
+    #[cfg(feature = "h264-restore-evidence")]
+    mod scale_window;
     mod stage_feedback;
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。
