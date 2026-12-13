@@ -629,6 +629,8 @@ pub struct MediaSender {
     frame_interval_us: u64,
     /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
     inter_cost: overlap::InterCost,
+    /// 自上一次采集交给编码器后是否又有新的桌面。只在提交下一任务时消费。
+    input_pending: bool,
     encode_us: u64,
     encode_hw: bool,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
@@ -716,6 +718,7 @@ impl MediaSender {
             sent_start: None,
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
             inter_cost: overlap::InterCost::default(),
+            input_pending: false,
             encode_us: 0,
             encode_hw: false,
             scale_up: false,
@@ -1207,7 +1210,8 @@ impl MediaSender {
             k.following == FollowingCapture::Borrowed
                 && self.flight.contains(k.frame)
                 && k.sent.iter().flatten().min().is_none_or(|first| {
-                    now.since(*first) < 1_000_000 / u64::from(self.fps().max(1))
+                    self.input_pending
+                        && now.since(*first) < 1_000_000 / u64::from(self.fps().max(1))
                 })
         })
     }
@@ -1306,6 +1310,7 @@ impl MediaSender {
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
         self.scale.on_change(now);
+        self.input_pending = true;
         if let Some(latest) = self.recent.back_mut() {
             latest.following = match latest.following {
                 FollowingCapture::IdleRepair => FollowingCapture::NewInput,
@@ -1514,6 +1519,7 @@ impl MediaSender {
         self.touch(now);
         self.rtt_us = rtt_us;
         self.governor.on_start(now);
+        self.input_pending = false;
         self.expire_unacked(now);
         // 只给还没有定论的帧留着重传（接收端可能还在收）；已确认、已判丢的不再重传，由接收端的
         // 重传请求和“不再接受的帧号”决定什么时候停。不按“编出来多久”判断：节奏器要把一个大关键帧
