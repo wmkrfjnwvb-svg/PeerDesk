@@ -4942,21 +4942,45 @@ mod tests {
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
     }
 
-    // 00309 第 44 帧。首个原片和一张校验片都没到，等来的第一次补发也没到。
-    // 保持原有 H.264 码流以及首发线上预算，验证任意两处丢失。
-    #[test]
-    fn short_input_survives_two_erasures_inside_its_original_wire_budget() {
+    // 同一份开编快照。过去的参考已经确认，但首张提前输入的回执可能在编码中到达。
+    fn publish_short_input(received: bool) -> (Vec<u8>, Vec<Outgoing>) {
         let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
         tx.set_fec(Fec::Rs);
-        tx.on_feedback(
-            Time(1),
-            &Feedback {
-                loss_permille: 111,
-                ..Feedback::default()
-            },
-        );
-        let mut job = tx.start_frame(Time(2), 180_000);
-        job.burst_limit = Some(job.budget);
+        let early = |key| EncodedFrame {
+            payload: FrameHeader {
+                codec: Codec::H264,
+                key,
+                width: 1440,
+                height: 900,
+            }
+            .frame(&[0; 100]),
+            key,
+            qp: Some(41),
+        };
+        let key = tx.start_frame(Time(0), 180_000);
+        tx.finish_frame(Time(1), &key, Some(early(true)), false)
+            .unwrap();
+        let mut loan = tx.start_frame(Time(2), 180_000);
+        loan.burst_limit = Some(loan.budget);
+        let input = tx
+            .finish_frame(Time(3), &loan, Some(early(false)), false)
+            .unwrap();
+        for (idx, packet) in input.iter().enumerate() {
+            tx.on_packet_sent(Time(4), u32::try_from(idx + 4).unwrap(), packet);
+        }
+        let receipt = |floor| Feedback {
+            floor,
+            delivered: 1,
+            loss_permille: 111,
+            ..Feedback::default()
+        };
+        tx.on_feedback(Time(5), &receipt(1));
+        let job = tx.start_frame(Time(70_000), 180_000);
+        assert!(job.burst_limit.is_some() && tx.awaiting_borrowed_input());
+        if received {
+            tx.acknowledge(Time(100_000), &receipt(2));
+            assert!(!tx.awaiting_borrowed_input());
+        }
         let payload = FrameHeader {
             codec: Codec::H264,
             key: false,
@@ -4970,8 +4994,22 @@ mod tests {
             qp: Some(41),
         };
         let packets = tx
-            .finish_frame(Time(111_902), &job, Some(encoded), false)
+            .finish_frame(Time(181_900), &job, Some(encoded), false)
             .unwrap();
+        (payload, packets)
+    }
+
+    #[test]
+    fn receipt_during_encoding_retires_extra_symbols_but_keeps_the_encoding_budget() {
+        let (_, packets) = publish_short_input(true);
+        assert_eq!(packets.len(), 3, "已确认的依赖不再增加两个包");
+    }
+
+    // 00309 第 44 帧。首个原片和一张校验片都没到，等来的第一次补发也没到。
+    // 保持原有 H.264 码流以及首发线上预算，验证任意两处丢失。
+    #[test]
+    fn short_input_survives_two_erasures_inside_its_original_wire_budget() {
+        let (payload, packets) = publish_short_input(false);
         let wire: usize = packets.iter().map(|p| p.body.len() + HEADER_LEN).sum();
         assert!(wire <= 1194 + 187 + 1200);
         for lost in 0..packets.len() {
