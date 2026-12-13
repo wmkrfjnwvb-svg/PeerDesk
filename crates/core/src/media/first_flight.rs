@@ -203,7 +203,7 @@ impl FirstFlight {
         } else if can_probe && persistent_loss {
             self.probe_after_loss(now, bps);
         } else if !self.constrained || !self.fits(now) {
-            self.grow(bps);
+            self.grow(now, bps);
         }
         self.samples.clear();
         self.window_loss = false;
@@ -243,11 +243,12 @@ impl FirstFlight {
         }
     }
 
-    fn grow(&mut self, delivered: u64) {
+    fn grow(&mut self, now: Time, delivered: u64) {
         let proven = delivered.min(self.pace);
-        // 尚未遇到瓶颈时用原来的起步倍率。遇到过拉长后，几十毫秒的
-        // 短窗可能只反映队列在排空，恢复速度受整幅图实际交付速率约束。
-        let target = if self.window_loss && self.constrained {
+        // 已过首图期限、曾经拉长又有缺包时，短窗平稳可能只是排队消退。
+        // 仍允许按实测交付探测恢复，沿用受限时的增幅，不再按首次起步加速。
+        let late_recovery = now >= self.deadline && self.saw_stretch && self.missing;
+        let target = if late_recovery || (self.window_loss && self.constrained) {
             proven.saturating_mul(5) / 4
         } else if self.window_loss {
             proven.saturating_mul(3) / 2
@@ -323,9 +324,9 @@ mod tests {
         f.one_way_us = 90_000;
         f.steady_rate = f.steady_delivery(675_635);
         assert_eq!(f.steady_rate, Some(700_000));
-        f.grow(675_635);
+        f.grow(Time(700_000), 675_635);
         assert_eq!(f.pace, 700_000);
-        f.grow(712_000);
+        f.grow(Time(800_000), 712_000);
         assert_eq!(f.pace, 700_000);
     }
 
@@ -458,6 +459,39 @@ mod tests {
         f.report(Time(600_000), &stretched);
         assert_eq!(f.pace, 228_000);
         assert!(!f.window_loss);
+    }
+
+    // ms24-00194 在首图时限过后仍出现 110259 → 330777 → 992331 bps。
+    // 一轮平稳只证实这一轮的速度。已见拉长和缺片时按受限恢复探测，仍须能升速。
+    #[test]
+    fn late_clean_window_after_stretch_and_loss_does_not_trigger_another_startup_burst() {
+        let recover = |now, lost| {
+            let mut flight =
+                FirstFlight::new(269_714, 700_000, 30_000_000).with_capture_time(Time(100_000));
+            let mut slow = report(30_000);
+            for p in &mut slow {
+                p.sent.send_time = p.sent.send_time.plus(200_000);
+            }
+            if lost {
+                slow.get_mut(2).unwrap().recv_time = None;
+            }
+            flight.report(Time(600_000), &slow);
+            let low = flight.pace;
+            let mut clean = report(10_000);
+            for p in &mut clean {
+                let offset = u64::from(p.sent.seq) * 30_000;
+                p.sent.send_time = Time(2_700_000 + offset);
+                p.sent.seq += 8;
+                p.recv_time = Some(Time(4_500_000 + offset));
+            }
+            flight.report(Time(now), &clean);
+            (low, flight.pace)
+        };
+        let (low, after) = recover(3_100_000, true);
+        assert_eq!(after, low * 5 / 4);
+        assert_eq!(recover(3_099_999, true).1, low * 3);
+        let (low, clean) = recover(3_100_000, false);
+        assert_eq!(clean, low * 3);
     }
 
     #[test]
