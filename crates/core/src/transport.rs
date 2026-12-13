@@ -222,6 +222,9 @@ struct Partial {
     first_seen: Time,
     /// 最近一次收到这一帧分片的时间。
     last_seen: Time,
+    /// 已见直接后继后，第一次将本帧的缺片写入反馈的本地时刻。
+    #[cfg(feature = "h264-dependent-repair")]
+    repair_requested: Option<Time>,
     ref_frame: u32,
     parts: Vec<Option<Vec<u8>>>,
     have: usize,
@@ -443,6 +446,32 @@ impl Reassembler {
         whole.chain(parts).take(limit).collect()
     }
 
+    /// 只看确实装入反馈的请求。查询缺片、进度、重复请求均不能开启新一轮等待。
+    /// 记录的是反馈生成时刻，不能据此推断对端已经收到或批准。
+    #[cfg(feature = "h264-dependent-repair")]
+    pub(crate) fn record_reference_requests(&mut self, now: Time, requests: &[(u32, u16)]) {
+        if !self.keyframe_grace {
+            return;
+        }
+        for &(id, _) in requests {
+            // 整帧缺失时本帧不在 pending。关键帧已有独立的宽限。
+            if self
+                .pending
+                .get(&id)
+                .is_none_or(|p| p.ref_frame == id || p.repair_requested.is_some())
+            {
+                continue;
+            }
+            let blocked = self.pending.values().any(|p| p.ref_frame == id)
+                || self.held.values().any(|f| f.ref_frame == id);
+            if blocked {
+                if let Some(p) = self.pending.get_mut(&id) {
+                    p.repair_requested = Some(now);
+                }
+            }
+        }
+    }
+
     /// 正在收的帧的进度：`(帧号, PROGRESS | 已到的分片数)`，最新的 `limit` 帧。随重传请求一起发给发送端
     /// （见 [`PROGRESS`]）。
     #[must_use]
@@ -558,6 +587,8 @@ impl Reassembler {
             .or_insert_with(|| Partial {
                 first_seen: now,
                 last_seen: now,
+                #[cfg(feature = "h264-dependent-repair")]
+                repair_requested: None,
                 ref_frame: header.ref_frame,
                 parts: vec![None; usize::from(data_count)],
                 have: 0,
@@ -736,6 +767,10 @@ impl Reassembler {
             .filter(|(id, p)| {
                 let key = self.keyframe_grace && p.ref_frame == **id;
                 let stalled = now.since(p.last_seen) >= if key { hard } else { deadline };
+                #[cfg(feature = "h264-dependent-repair")]
+                let stalled = stalled
+                    && p.repair_requested
+                        .is_none_or(|at| now.since(at) >= deadline);
                 stalled || (!key && now.since(p.first_seen) >= hard)
             })
             .map(|(id, _)| *id)
