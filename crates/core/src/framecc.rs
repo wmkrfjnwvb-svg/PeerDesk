@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 
 use crate::adaptive::Profile;
-use crate::cc::report::{PacketKind, PacketResult, SentPacket};
+use crate::cc::report::{PacketKind, PacketResult, SentPacket, DELTA_UNIT_US};
 use crate::estimator::{ClosedService, FrameMeasure, RateEstimator, ServiceSource};
 use crate::record::{MeasureVerdict, UnusedWhy};
 use crate::time::Time;
@@ -363,7 +363,7 @@ impl FrameCc {
     ///   假丢包是量尺的毛病（真实链路按顺序交付，见 `sim::Link::cellular`），修了量尺；
     /// - 介于两者之间：抖动把跨度拉长了一点，说明不了什么，不算。
     ///
-    /// 没用上时带上原因（给测量记录）；判断本身和原来只返回 `Option` 时逐条相同。
+    /// 没用上时带上原因（给测量记录）。
     fn classify(&self, span: &Span) -> Result<Sample, UnusedWhy> {
         let Some((send, recv, rate, sent_rate)) = Self::rates(span) else {
             return Err(Self::why_unrated(span));
@@ -372,6 +372,15 @@ impl FrameCc {
         if rate > estimate {
             if span.arrived < MIN_ARRIVED_TO_RAISE {
                 return Err(UnusedWhy::TooFew);
+            }
+            // 单批原片没有独立发送跨度。收包首尾各向下取整，真实跨度最多多一个报告单位。
+            // 若提速落在这一档误差内，仍采纳保守下界，不丢弃样本或重复进入起步节奏。
+            if span.known_total.is_some() && send < PACER_TICK_US {
+                let lower =
+                    span.received.saturating_mul(1_000_000) / recv.saturating_add(DELTA_UNIT_US);
+                if lower <= estimate {
+                    return Ok(Sample::AtLeast(lower.min(sent_rate)));
+                }
             }
             Ok(Sample::AtLeast(rate.min(sent_rate)))
         } else if recv >= MIN_SPAN_US
