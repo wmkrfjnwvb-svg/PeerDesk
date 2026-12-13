@@ -1372,12 +1372,22 @@ impl MediaSender {
         self.touch(now);
         self.scale.on_change(now);
         self.input_pending = true;
+        self.resume_motion();
         if let Some(latest) = self.recent.back_mut() {
             latest.following.on_change();
         }
     }
 
     /// 原始画面尺寸为 `native` 时现在该按多大编码（采集端能在显卡上缩放时按它采，见 [`crate::scale::encode_size`]）。
+    fn resume_motion(&mut self) {
+        if cfg!(feature = "h264-fit-purpose") {
+            self.governor.resume_motion();
+            if let Some(change) = self.governor.take_change() {
+                self.event(change);
+            }
+        }
+    }
+
     #[must_use]
     pub fn encode_size(&self, native: (u16, u16)) -> (u16, u16) {
         crate::scale::encode_size(native, self.scale.permille(), self.view)
@@ -1727,6 +1737,13 @@ impl MediaSender {
         if self.codec == Codec::H264 && hint.is_some() {
             self.inter_cost.observe(encoded.key, encode_us);
         }
+        if cfg!(feature = "h264-fit-purpose")
+            && self.codec == Codec::H264
+            && !encoded.key
+            && hint.is_some_and(|h| h.same_as_previous())
+        {
+            self.governor.begin_refinement();
+        }
         self.governor.on_frame(
             now,
             encode_us,
@@ -1745,6 +1762,10 @@ impl MediaSender {
             self.event(change);
         }
         // 适配的最后一步：帧率已经到底、一直装不进预算 → 降分辨率（画面停下后升回、补清晰）
+        // 编码途中就出现了下一次输入，不能等到下一次通知才恢复。
+        if self.input_pending {
+            self.resume_motion();
+        }
         if self.governor.overflowing_for(now) >= OVERFLOW_DOWN_US && self.scale.down(now) {
             self.governor.reset_overflow();
             self.event(format!(

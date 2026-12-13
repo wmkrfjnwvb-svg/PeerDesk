@@ -43,6 +43,8 @@ pub struct FpsGovernor {
     steps: &'static [u32],
     /// “装得进预算”允许的帧率。
     fit_fps: u32,
+    /// 当前同源细化开始前，变化帧能承担的档位。
+    motion_fit: Option<u32>,
     /// CPU 允许的帧率。
     cpu_fps: u32,
     cpu: CpuOveruse,
@@ -59,8 +61,28 @@ pub struct FpsGovernor {
 }
 
 impl FpsGovernor {
-    pub(crate) fn begin_refinement(&mut self) {}
-    pub(crate) fn resume_motion(&mut self) {}
+    pub(crate) fn begin_refinement(&mut self) {
+        self.motion_fit.get_or_insert(self.fit_fps);
+    }
+
+    /// 回到变化帧的内容档位。编码器负载、上次开编时刻和链路准入各自保留。
+    pub(crate) fn resume_motion(&mut self) {
+        let Some(limit) = self.motion_fit.take().filter(|&fps| fps > self.fit_fps) else {
+            return;
+        };
+        let from = self.fps();
+        self.fit_fps = limit;
+        self.strained = 0;
+        self.calm_since = None;
+        self.overflow_since = None;
+        if self.fps() != from {
+            self.change = Some(format!(
+                "帧率 {from} → {}：新输入恢复细化前的内容档位",
+                self.fps()
+            ));
+        }
+    }
+
     /// 创建，从 `max_fps` 开始，档位按办公策略。
     #[must_use]
     pub fn new(max_fps: u32) -> Self {
@@ -75,6 +97,7 @@ impl FpsGovernor {
             max_fps,
             steps: policy.fps_steps,
             fit_fps: max_fps,
+            motion_fit: None,
             cpu_fps: max_fps,
             cpu: CpuOveruse::new(),
             strained: 0,
@@ -296,10 +319,11 @@ mod tests {
     fn restoring_motion_keeps_a_new_cpu_limit() {
         let mut g = FpsGovernor::new(30);
         g.begin_refinement();
-        g.cpu_fps = 10;
         for i in 0..3 {
             g.on_frame(Time(i * 200_000), 0, false, 2_890, 419, Some(38));
         }
+        // 在细化发布后到下一次输入之间改变 CPU 上限，隔离 CPU 自身的升档判定。
+        g.cpu_fps = 10;
         g.resume_motion();
         assert_eq!(g.limits().fit_fps, 30);
         assert_eq!(g.fps(), 10);
