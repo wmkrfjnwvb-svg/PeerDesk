@@ -1521,6 +1521,8 @@ impl MediaSender {
         }
         // 最近一个关键帧之前的帧丢了没关系：接收端从那个关键帧开始就能解。
         if frame_id >= self.last_key {
+            // 同步编码器直接收到丢帧通知，没有待转交的 loss_notice。
+            self.refinement = Refinement::default();
             match self.encoder.as_mut() {
                 Some(encoder) => encoder.on_lost(frame_id),
                 None => self.notes.0.push(frame_id),
