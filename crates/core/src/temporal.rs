@@ -1,6 +1,8 @@
 //! H.264 同源恢复实验。仅协商后的两端才可使用紧凑头。
 mod detail;
 pub mod motion;
+mod motion_wire;
+mod moved;
 mod region;
 use crate::screen::Screen;
 use region::Damage;
@@ -10,6 +12,7 @@ use std::sync::Arc;
 enum Proof {
     Whole(u8),
     Adjacent(Damage),
+    Moved(motion::Visible),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,7 +42,16 @@ impl Source {
         if encoded.key {
             self.after_repair = false;
         }
-        let hint = self.measure(id, Arc::clone(rgb), qp);
+        let mut hint = self.measure(id, Arc::clone(rgb), qp);
+        if matches!(hint.proof, Proof::Moved(_))
+            && !crate::video::FrameHeader::parse(&encoded.payload).is_ok_and(|(h, _)| {
+                h.codec == crate::video::Codec::H264
+                    && !h.key
+                    && (h.width, h.height) == (rgb.width(), rgb.height())
+            })
+        {
+            hint.proof = Proof::Whole(0);
+        }
         if encoded.key {
             self.after_repair = hint.same_as_previous();
         }
@@ -60,8 +72,12 @@ impl Source {
         };
         let proof = if self.after_repair && !same {
             previous
-                .and_then(|old| Damage::measure(old, &rgb))
-                .map_or(Proof::Whole(0), Proof::Adjacent)
+                .and_then(|old| {
+                    motion::Visible::detect(old, &rgb)
+                        .map(Proof::Moved)
+                        .or_else(|| Damage::measure(old, &rgb).map(Proof::Adjacent))
+                })
+                .unwrap_or(Proof::Whole(0))
         } else {
             Proof::Whole(self.span)
         };
@@ -87,7 +103,11 @@ impl Hint {
                         *key |= 0x80;
                         rect.code()
                     }
-                    Proof::Adjacent(_) => return,
+                    Proof::Moved(proof) if *key == 0 => {
+                        *key |= 0x80;
+                        proof.code()
+                    }
+                    Proof::Adjacent(_) | Proof::Moved(_) => return,
                 };
                 *codec = 0x80 | code;
                 *key |= self.qp << 1;
@@ -115,7 +135,7 @@ impl Hint {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Quality {
     qp: u8,
     reference_qp: u8,
@@ -146,6 +166,7 @@ impl Quality {
 struct Anchor {
     id: u32,
     quality: [Quality; 16],
+    pixel_quality: Option<Vec<Quality>>,
     rgb: Arc<Screen>,
 }
 
@@ -158,12 +179,16 @@ impl Anchor {
         match proof {
             Proof::Whole(span) if distance > 0 && distance <= u32::from(span) => Some(0),
             Proof::Adjacent(rect) if !key && distance == 1 => Some(rect.mask()),
-            Proof::Whole(_) | Proof::Adjacent(_) => None,
+            Proof::Moved(_) if !key && distance == 1 => Some(0),
+            Proof::Whole(_) | Proof::Adjacent(_) | Proof::Moved(_) => None,
         }
     }
 
     fn advance(&mut self, id: u32, key: bool, hint: Hint, rgb: &Screen) -> Option<Arc<Screen>> {
         let changed = self.damage(id, key, hint.proof, rgb)?;
+        if self.pixel_quality.is_some() || matches!(hint.proof, Proof::Moved(_)) {
+            return self.move_pixels(id, key, hint, rgb);
+        }
         self.id = id;
         let mut deltas = [None; 16];
         for (index, (quality, delta)) in self.quality.iter_mut().zip(&mut deltas).enumerate() {
@@ -203,6 +228,7 @@ impl Filter {
         self.anchor = Some(Anchor {
             id,
             quality: [Quality::new(hint.qp); 16],
+            pixel_quality: None,
             rgb: Arc::clone(&shown),
         });
         shown
@@ -399,8 +425,9 @@ mod tests {
             };
             let proof = source.for_frame(id, pixels, Some(&frame)).unwrap();
             let mut bytes = frame.payload.clone();
+            proof.append_motion(&mut bytes);
             proof.pack(&mut bytes);
-            let decoded = Hint::unpack(&mut bytes).unwrap();
+            let decoded = Hint::unpack_frame(&mut bytes).unwrap();
             assert_eq!(bytes, frame.payload, "传给解码器的帧头和码流必须还原");
             decoded
         };

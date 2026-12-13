@@ -1686,9 +1686,12 @@ impl MediaSender {
         self.touch(now);
         self.refine = refine;
         let encode_us = std::mem::take(&mut self.encode_us);
-        let Some(encoded) = encoded else {
+        let Some(mut encoded) = encoded else {
             return Ok(Vec::new());
         };
+        if let Some(metadata) = hint {
+            metadata.append_motion(&mut encoded.payload);
+        }
         // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
         self.sent_start = Some(job.started);
         self.frame_interval_us = job.interval_us;
@@ -2523,7 +2526,7 @@ impl MediaReceiver {
             .video_bytes
             .saturating_add(u64::try_from(frame.data.len()).unwrap_or(u64::MAX));
         let hint = if self.rgb_hints {
-            Hint::unpack(&mut frame.data)
+            Hint::unpack_frame(&mut frame.data)
         } else {
             None
         };
