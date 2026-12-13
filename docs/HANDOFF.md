@@ -8,6 +8,7 @@
 
 |要回答的问题|查哪里|
 |---|---|
+|下一轮先做什么？|[网络算法与仿真优先级](roadmap/00-network-next.md)。从 P0.1 的七个画质回落反例和一个对照开始，先补自动判定，再定位和修复。|
 |某功能在哪个分支，能用手里的包验证吗？|[分支总表](BRANCHES.md) 查来源和固定提交，[集成记录](roadmap/integration.md) 查包对应源码、通过范围和手测步骤。用 `git merge-base --is-ancestor` 核对提交关系，摘取过的补丁另查实际差异|
 |为什么这么设计，哪些方案试过？|[00–12 专题](roadmap/README.md) 查现状和反例，[研究索引](research/README.md) 查原始依据。文档进入主线不代表实现已合入|
 |怎样重放网络问题？|[微软仿真选样与七项覆盖缺口](roadmap/00-network.md#微软仿真覆盖报告)、[微软数据和生成器](../crates/e2e/traces/mmsys24/README.md)、[H.264 实测与比较](../crates/e2e/bench/mmsys-startup/README.md)、[历史 144 场](../crates/e2e/bench/ms144/README.md)|

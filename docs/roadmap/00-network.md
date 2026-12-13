@@ -1,5 +1,7 @@
 # 00 网络仿真和传输策略
 
+下一步见[网络算法与仿真优先级](00-network-next.md)，含可运行的对照命令、历史反例与同环境竞品评测方案。
+
 ## 新数据交接
 
 2026-12-13 · 来源分支 `v1-codex-sim-data`。测量分支 `v1-codex-sim-replay` 的[完整观测、复现输入与复验步骤](../../crates/e2e/bench/mmsys-startup/observations/replay-4fc78650/README.md)已归档，测量提交 `4fc78650`。未调整算法、默认场景或门槛。
