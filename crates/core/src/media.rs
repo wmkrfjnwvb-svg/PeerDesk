@@ -4998,8 +4998,7 @@ mod tests {
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
     }
 
-    // 同一份开编快照。过去的参考已经确认，但首张提前输入的回执可能在编码中到达。
-    fn publish_short_input(received: bool) -> (MediaSender, Vec<u8>, Vec<Outgoing>) {
+    fn borrowed_input_in_flight() -> MediaSender {
         let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
         tx.set_reports(true);
         tx.set_fec(Fec::Rs);
@@ -5020,22 +5019,55 @@ mod tests {
         let mut loan = tx.start_frame(Time(2), 180_000);
         loan.burst_limit = Some(loan.budget);
         let input = tx
-            .finish_frame(Time(3), &loan, Some(early(false)), false)
+            .finish_frame(Time(3), &loan, Some(early(false)), true)
             .unwrap();
         for (idx, packet) in input.iter().enumerate() {
             tx.on_packet_sent(Time(4), u32::try_from(idx + 4).unwrap(), packet);
         }
-        let receipt = |floor| Feedback {
+        tx.on_feedback(Time(5), &input_receipt(1));
+        assert!(tx.awaiting_borrowed_input());
+        tx
+    }
+
+    fn input_receipt(floor: u32) -> Feedback {
+        Feedback {
             floor,
             delivered: 1,
             loss_permille: 111,
             ..Feedback::default()
-        };
-        tx.on_feedback(Time(5), &receipt(1));
+        }
+    }
+
+    #[test]
+    fn refinement_budget_distinguishes_new_input_from_encoder_work() {
+        for changed in [true, false] {
+            let mut tx = borrowed_input_in_flight();
+            if changed {
+                tx.screen_changed(Time(65_000));
+            }
+            let now = Time(70_000);
+            let plan = tx.frame_budget_at(now);
+            let job = tx.start_frame(now, 180_000);
+            assert_eq!(job.budget, plan.frame.bytes);
+            assert_eq!(job.burst_limit, plan.burst_limit);
+            assert!(tx.awaiting_borrowed_input(), "静止不能结算在途输入");
+            if changed {
+                assert_eq!(job.burst_limit, Some(plan.encoder.bytes));
+            } else {
+                assert_eq!(job.burst_limit, None, "上一份输入已发完，仅有细化工作");
+                assert!(job.budget > plan.encoder.bytes);
+            }
+        }
+    }
+
+    // 同一份开编快照。过去的参考已经确认，但首张提前输入的回执可能在编码中到达。
+    fn publish_short_input(received: bool) -> (MediaSender, Vec<u8>, Vec<Outgoing>) {
+        let mut tx = borrowed_input_in_flight();
+        tx.screen_changed(Time(65_000));
         let job = tx.start_frame(Time(70_000), 180_000);
         assert!(job.burst_limit.is_some() && tx.awaiting_borrowed_input());
         if received {
-            tx.acknowledge(Time(100_000), &receipt(2));
+            tx.acknowledge(Time(100_000), &input_receipt(2));
             assert!(!tx.awaiting_borrowed_input());
         }
         let payload = FrameHeader {
