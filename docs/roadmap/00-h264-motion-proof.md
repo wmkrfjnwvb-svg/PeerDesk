@@ -170,3 +170,24 @@ tmp=$(mktemp -d)
 python3 -IB scripts/frame_interactions.py "$tmp/tail" --observe-tail
 PEERDESK_E2E_PROFILE=1 taskset -c 0 nice -n 10 "$bin/desktop_metrics" --temporal "$tmp"/tail/*00309*{dragging,scrolling}.world
 ```
+
+## 首次响应与追到最后位置
+
+`paired_input.py --endpoints` 在原有汇总后列出观察窗首个变化和最后一次变化各自到实际覆盖的微秒数。版本 1 的首图仍归启动指标。若覆盖它的是一张更新画面，第一张真正覆盖的实显时间才算响应。未覆盖时等待填 NA，另记从变化到观察结束的下界。静止窗没有输入，不填假零。单次切窗的首尾是同一个事件。时间起点是源变化，因而末次输入等待与下一段开始计的 38 dB 恢复时间不同。
+
+[逐项结果](evidence/2026-12-13/h264/7dc5c01-tail-input.csv)以毫秒表示，左边为 7ebd23e5，右边为 7dc5c01。
+
+|输入|首次响应|最终位置|
+|---|---:|---:|
+|00309 拖动|608.437 → 269.363|438.675 → 657.389|
+|00309 滚动|609.888 → 462.072|439.193 → 657.802|
+|00309 切窗|606.697 → 333.449|606.697 → 333.449|
+|05604 拖动|545.697 → 272.729|680.723 → 464.889|
+|05604 滚动|567.790 → 272.729|680.723 → 517.918|
+|05604 切窗|554.532 → 322.249|554.532 → 322.249|
+
+```bash
+d=docs/roadmap/evidence/2026-12-13/h264
+python3 -IB scripts/paired_input.py --endpoints "$d"/{7ebd23e5,7dc5c01}-tail-frames.csv.gz
+python3 -IB -m unittest discover -s scripts -p 'test_paired_input.py'
+```
