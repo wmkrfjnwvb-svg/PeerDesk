@@ -73,11 +73,26 @@ printf '%s\n' "$out"
 |---|---|---|
 |`publish`|帧号|发布时的原片数、实际校验片数、当时最新丢包和基础决策比例，以及编码后帧率。同一帧开编时的值另见 `frames.csv`|
 |`feedback`|反向序号|处理前后目标速率、参考阻塞和在途字节。每份报文请求了几片，其中未交网或已无缓存、太早、超额、准许排队各几片|
+|`retry`|反向序号、帧号、片号|这一片是否仍在缓存、已经交网、尚需等待或成功入队。被截断的后缀只记首片和总数|
 |`receive`|正向序号|此包引起的恢复、等待参考、作废、重复、迟到、组帧、解码、跳过及错误计数变化。无变化不写，一次可以影响多帧|
 |`decode`|帧号|开启分离解码时钟时，完成时产生画面、没有输出还是失败。普通同步模式看 `receive` 和 `display`|
 |`display`|真实帧号|仿真实际呈现及同步触发帧。逐帧日志以 `shown` 记同一事件，不重复统计|
 
 反馈计数是整份回报的增量，不能都算到所查帧。分片明细看 `feedback.csv` 的 `nacks` 和 `scheduled`。程序不自行猜测丢失原因，未观测到的到达、解码与显示不会补零。八场静止默认参数和六场交互开启同源实验，新增调试表前后的原有八个输出文件分别逐字节相同。独立的六场输入核对覆盖 266 帧。
+
+### 补发请求为什么没有出队
+
+[补片选择](../../crates/core/src/media/repair.rs)先把进度和缺片请求分开。进度只更新帧的活跃信息。逐条选择时，`used_bytes` 是检查这一片前已批准的包体字节，`allowance_bytes` 是这一份报告的额度。`sent_us` 是上次真正交网时间，`wait_us` 是这轮要求的间隔。用反向报告的处理时间减去交网时间，等于间隔时可以重传。
+
+|`reason`|含义|
+|---|---|
+|`unknown_frame`、`unknown_fragment`|缓存里没有这帧或这片|
+|`original_queued`、`retry_queued`|原包或前一轮重传仍排队|
+|`too_early`|尚未等满一轮|
+|`schedule`|本轮批准入队，后续仍需查实际发送|
+|`capped`|额度已用尽，`capped` 计数包含这一片及尚未检查的后缀。后缀可能属于其他帧|
+
+以下是同一片在两份报告中的两次决定。另见 [02703 首次请求相差 15 微秒的回放](00-first-nack.md)。
 
 ### 一个已重放的迟到确认
 
@@ -90,13 +105,15 @@ sequenceDiagram
     Note over TX: F41 7766589 us capture budget_bytes=39359
     Note over TX: F41 7912089 us encode key=false payload_bytes=31481 qp=12
     Note over TX: F41 7912089 us publish original=28 parity=5
-    Note over TX: F41 7912089 us send seq=1202 kind=original
-    Note over TX: F41 7917027 us send seq=1230 kind=parity
+    Note over TX: F41 7912089 us send seq=1202 kind=original fragment=0
+    Note over TX: F41 7917027 us send seq=1230 kind=parity fragment=0
     TX->>RX: F41 8004245 us arrive seq=1203
     Note over RX: F41 8020000 us report seq=235 reason=received bit=NA
     Note over RX: F41 8060000 us report seq=237 reason=settled bit=NA
     Note over RX: F41 8100000 us report seq=239 reason=missing bit=NA
-    Note over TX: F41 8131530 us send seq=1266 kind=rtx
+    Note over TX: F41 8131530 us send seq=1266 kind=rtx fragment=0
+    Note over TX: F41 8131530 us retry seq=236 fragment=0 reason=schedule
+    Note over TX: F41 8151260 us retry seq=237 fragment=0 reason=too_early
     Note over RX: F41 8223849 us shown trigger_frame=41
     Note over RX: F41 8240000 us report seq=246 reason=settled bit=1
     Note over TX: F41 9033243 us timeout
@@ -298,7 +315,7 @@ flowchart TD
 
 ## 发送端如何处理回答
 
-[Network](../../crates/core/src/media/network.rs) 先解析逐包观测并提取一次性结果。[MediaSender](../../crates/core/src/media.rs) 处理当前回报后才使用容量下界申请探测。详细速率估计和探测见 [FrameCc 算法图](00-h264-estimate-map.md)。
+[Network](../../crates/core/src/media/network.rs) 先解析逐包观测并提取一次性结果。[MediaSender](../../crates/core/src/media.rs) 处理当前回报后才使用容量下界申请探测。单份报告中 [FrameCc](../../crates/core/src/framecc.rs) 用 `collect_report` 结算原片，`finish_probes` 先采用已稳定的探测，再由 `apply_frames` 按帧号采用刚测得的样本。见[两场原帧速率与恢复](00-delivery-control.md)。详细速率估计和探测见 [FrameCc 算法图](00-h264-estimate-map.md)。
 
 ```mermaid
 flowchart TD
