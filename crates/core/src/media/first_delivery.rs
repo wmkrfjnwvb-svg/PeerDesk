@@ -1,4 +1,5 @@
 //! 只给首幅原尺寸 IDR 已经编码好的原片定节奏，不更改后续码率预算。
+use super::repair_clock::RepairClock;
 use super::{START_PROBE_MAX_US, START_PROBE_SPAN_US, START_PROBE_STEP};
 use crate::cc::delivery::{Drain, Evidence, State, Window};
 use crate::cc::report::{PacketKind, PacketResult};
@@ -29,41 +30,11 @@ pub(super) struct Prefix {
     originals: Window,
     since: Option<Time>,
     newest_ack: Option<Time>,
-    progress: Option<Progress>,
+    progress: RepairClock,
     first_original: Option<u32>,
     loss: bool,
     constraint: Option<Constraint>,
     grant: Option<Grant>,
-}
-
-/// 首图在途片的回报时钟，所有时刻均来自发送端。只用于推迟重复修复。
-#[derive(Debug)]
-struct Progress {
-    sent: Time,
-    seq: u32,
-    reported: Time,
-}
-
-impl Progress {
-    fn record(last: &mut Option<Self>, now: Time, p: &PacketResult) {
-        let sent = p.sent.send_time;
-        let seq = p.sent.seq;
-        if last
-            .as_ref()
-            .is_none_or(|old| (sent, seq) > (old.sent, old.seq))
-        {
-            *last = Some(Self {
-                sent,
-                seq,
-                reported: now,
-            });
-        }
-    }
-
-    fn turn(&self, now: Time, sent: Time, rtt: u64) -> Option<u64> {
-        (self.sent <= sent && now <= self.reported.plus(rtt))
-            .then(|| self.reported.since(self.sent))
-    }
 }
 
 /// 仅在解除首图积压限速后，允许按新速率发送一个已核实的窗口。
@@ -157,7 +128,7 @@ impl Prefix {
     /// 合批、迟报都可能拉长一次样本，额外修正不超过一轮往返。
     pub fn repair_wait(&self, now: Time, sent: Time, base: u64, rtt: u64) -> u64 {
         let tail = self.tail_wait(sent, rtt);
-        let observed = self.progress.as_ref().and_then(|p| p.turn(now, sent, rtt));
+        let observed = self.progress.turn(now, sent, rtt);
         let turn = observed
             .unwrap_or(base)
             .clamp(base, base.saturating_add(tail));
@@ -191,7 +162,7 @@ impl Prefix {
             originals: Window::default(),
             since: None,
             newest_ack: None,
-            progress: None,
+            progress: RepairClock::default(),
             first_original: None,
             loss: false,
             constraint: None,
@@ -245,6 +216,8 @@ impl Prefix {
         self.account(now, 0);
         let previous = self.newest_ack;
         for p in packets {
+            self.progress
+                .observe(now, p, self.frame, self.first_original);
             if p.sent.kind != PacketKind::Media
                 || p.sent.frame != Some(self.frame)
                 || p.sent.send_time > now
@@ -253,7 +226,6 @@ impl Prefix {
             }
             self.originals.reported(now, std::slice::from_ref(p));
             if p.recv_time.is_some() {
-                Progress::record(&mut self.progress, now, p);
                 self.newest_ack = self.newest_ack.max(Some(p.sent.send_time));
             }
             if self.since.is_some_and(|t| p.sent.send_time <= t) {
@@ -525,6 +497,38 @@ mod tests {
         assert_eq!(f.pace, 1_500_000);
         f.observe(Time(450_000), &report(0, 25_000));
         assert_eq!(f.pace, 1_500_000);
+    }
+
+    #[test]
+    fn repair_feedback_can_time_the_path_but_cannot_credit_an_original() {
+        let mut f = Prefix::new(1_000_000, 100_000, 30_000_000, 250_000);
+        f.original_sent(10);
+        let mut sample = report(100_000, 10_000).remove(0);
+        sample.sent.kind = PacketKind::Retransmit;
+        sample.sent.frame = None;
+        sample.sent.seq = 9;
+        f.observe(Time(480_000), &[sample]);
+        assert_eq!(
+            f.repair_wait(Time(500_000), Time(150_000), 180_000, 180_000),
+            360_000
+        );
+        sample.sent.seq = 12;
+        let update = f.observe(Time(490_000), &[sample]);
+        assert_eq!(update.sample.packets, 0);
+        assert!(f.newest_ack.is_none());
+        assert_eq!(
+            f.repair_wait(Time(500_000), Time(150_000), 180_000, 180_000),
+            540_000
+        );
+        assert_eq!(
+            f.repair_wait(Time(500_000), Time(90_000), 180_000, 180_000),
+            360_000
+        );
+        f.observe(Time(660_000), &[sample]);
+        assert_eq!(
+            f.repair_wait(Time(700_000), Time(150_000), 180_000, 180_000),
+            360_000
+        );
     }
 
     #[test]
