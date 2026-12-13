@@ -108,12 +108,24 @@ fn independent_low_qp_reference(source: &Screen) -> Screen {
 
 #[test]
 fn static_refinement_reconstructs_pixels_near_an_independent_low_qp_idr() {
-    let desk = RealisticDesktop::new(1440, 900, 1).unwrap();
+    check_static_desktop(1, 546_334, 41.0967);
+}
+
+/// 同一版本的原始 15 帧输出。每个种子单独验收，不把多出的字节摊到其他桌面上。
+#[test]
+fn detailed_static_text_preserves_each_desktops_traffic_and_luma() {
+    check_static_desktop(2, 537_745, 41.0229);
+    check_static_desktop(3, 547_865, 40.9963);
+}
+
+fn check_static_desktop(seed: u64, byte_limit: usize, previous_db: f64) {
+    let desk = RealisticDesktop::new(1440, 900, seed).unwrap();
     let source = desk.screen();
     let reference = independent_low_qp_reference(source);
     let reference_error = edge_mse(source, &reference);
     assert!(reference_error.is_finite() && reference_error > 0.0);
 
+    let mut total_bytes = 0usize;
     let mut encoder = H264Encoder::new(FPS).with_hardware(software_only);
     let mut decoder = H264Decoder::new().unwrap();
     let mut slice = SliceQp::new();
@@ -136,6 +148,7 @@ fn static_refinement_reconstructs_pixels_near_an_independent_low_qp_idr() {
             .unwrap()
         {
             let (header, data) = FrameHeader::parse(&frame.payload).unwrap();
+            total_bytes += data.len();
             frames += 1;
             if frames == 1 {
                 assert_eq!(slice.frame(data).qp, Some(INITIAL_QP));
@@ -154,5 +167,11 @@ fn static_refinement_reconstructs_pixels_near_an_independent_low_qp_idr() {
     assert!(
         actual_error <= reference_error * 2.0,
         "静态边缘实际误差 {actual_error}，独立QP12 IDR参考 {reference_error}；请求QP或收敛标记不能替代像素；IDR数{idrs}（仅诊断）"
+    );
+    assert_eq!(idrs, 1);
+    assert!(luma_psnr(&shown, source) >= previous_db);
+    assert!(
+        total_bytes <= byte_limit,
+        "seed={seed} bytes={total_bytes} limit={byte_limit}"
     );
 }
