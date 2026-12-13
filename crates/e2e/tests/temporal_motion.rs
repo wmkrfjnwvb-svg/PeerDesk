@@ -1,5 +1,5 @@
 //! 只以采集到的像素提出矩形平移，和桌面生成器的动作真值分开。
-use peerdesk_core::temporal::motion::Motion;
+use peerdesk_core::temporal::motion::Visible;
 use peerdesk_e2e::{Action, RealisticDesktop};
 
 #[test]
@@ -16,9 +16,10 @@ fn motion_proof_matches_every_reused_pixel_of_a_real_capture() {
                 desk.step(action).unwrap();
             }
             let new = desk.screen();
-            let proof = Motion::detect(&old, new);
+            let proof = Visible::detect(&old, new);
             eprintln!("{action:?} {changes} {proof:?}");
-            let p = proof.expect("相邻发布的两次采集应有可验证的移动区域");
+            let verified = proof.expect("相邻发布的两次采集应有可验证的移动区域");
+            let p = verified.motion;
             let mut same = 0;
             let mut shifted = 0;
             let mut fresh = 0;
@@ -31,7 +32,12 @@ fn motion_proof_matches_every_reused_pixel_of_a_real_capture() {
                     if !cols.contains(&i32::from(x)) || !rows.contains(&i32::from(y)) {
                         assert_eq!(target, old.row(x, y, 1));
                         same += 1;
-                    } else if cols.contains(&a) && rows.contains(&b) {
+                    } else if cols.contains(&a)
+                        && rows.contains(&b)
+                        && !verified.exclude.is_some_and(|r| {
+                            (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+                        })
+                    {
                         assert_eq!(
                             target,
                             old.row(u16::try_from(a).unwrap(), u16::try_from(b).unwrap(), 1)

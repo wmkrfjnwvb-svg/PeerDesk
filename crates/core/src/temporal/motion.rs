@@ -14,10 +14,14 @@ pub struct Motion {
 impl Motion {
     #[must_use]
     pub fn detect(old: &Screen, new: &Screen) -> Option<Self> {
-        let area = Self::changes(old, new)?;
+        Self::changes(old, new)?.translation(old, new, &[Axis::Rows, Axis::Columns])
+    }
+
+    fn translation(self, old: &Screen, new: &Screen, axes: &[Axis]) -> Option<Self> {
+        let area = self;
         let mut best = None;
         let mut most = 0;
-        for axis in [Axis::Rows, Axis::Columns] {
+        for &axis in axes {
             let (length, across) = match axis {
                 Axis::Columns => (area.width, area.height),
                 Axis::Rows => (area.height, area.width),
@@ -116,6 +120,120 @@ fn longest_overlap(length: u16, equal: impl Fn(u16, u16, bool) -> bool) -> u16 {
         links.push(matched);
     }
     (1..length).fold(0, |n, i| advance(&links, n, i, false))
+}
+
+/// 移动的目标区域中，遮挡或新增细节必须由本次解码提供。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exclusion {
+    pub left: u16,
+    pub top: u16,
+    pub right: u16,
+    pub bottom: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Visible {
+    pub motion: Motion,
+    pub exclude: Option<Exclusion>,
+}
+
+impl Visible {
+    /// 变化最多的行列只用来提出位移。实际复用前逐像素核对整个重合区。
+    #[must_use]
+    pub fn detect(old: &Screen, new: &Screen) -> Option<Self> {
+        let area = Motion::changes(old, new)?;
+        let (row, column) = area.representatives(old, new);
+        let mut best = None;
+        let mut most = 0;
+        for axis in [Axis::Rows, Axis::Columns] {
+            let strip = match axis {
+                Axis::Rows => Motion {
+                    x: column,
+                    width: 1,
+                    ..area
+                },
+                Axis::Columns => Motion {
+                    y: row,
+                    height: 1,
+                    ..area
+                },
+            };
+            if let Some(line) = strip.translation(old, new, &[axis]) {
+                let movement = Motion {
+                    dx: line.dx,
+                    dy: line.dy,
+                    ..area
+                };
+                let (exclude, verified) = movement.verify(old, new)?;
+                if verified > most {
+                    most = verified;
+                    best = Some(Self {
+                        motion: movement,
+                        exclude,
+                    });
+                }
+            }
+        }
+        best
+    }
+}
+
+impl Motion {
+    fn representatives(self, old: &Screen, new: &Screen) -> (u16, u16) {
+        let mut columns = vec![0_u16; usize::from(self.width)];
+        let mut best = (0_u16, self.y);
+        for y in self.y..self.y + self.height {
+            let before = old.row(self.x, y, self.width);
+            let after = new.row(self.x, y, self.width);
+            let mut count = 0;
+            for ((a, b), column) in before.iter().zip(after).zip(&mut columns) {
+                if a != b {
+                    *column += 1;
+                    count += 1;
+                }
+            }
+            if count > best.0 {
+                best = (count, y);
+            }
+        }
+        let column = (self.x..).zip(columns).max_by_key(|pair| pair.1);
+        (best.1, column.map_or(self.x, |(x, _)| x))
+    }
+
+    fn verify(self, old: &Screen, new: &Screen) -> Option<(Option<Exclusion>, u32)> {
+        let left = self.x + u16::try_from(self.dx.max(0)).ok()?;
+        let right = self.x + self.width - u16::try_from((-self.dx).max(0)).ok()?;
+        let top = self.y + u16::try_from(self.dy.max(0)).ok()?;
+        let bottom = self.y + self.height - u16::try_from((-self.dy).max(0)).ok()?;
+        let x = u16::try_from(i32::from(left) - self.dx).ok()?;
+        let mut bad = Exclusion {
+            left: right,
+            top: bottom,
+            right: left,
+            bottom: top,
+        };
+        let area = u32::from(right - left) * u32::from(bottom - top);
+        for y in top..bottom {
+            let from = u16::try_from(i32::from(y) - self.dy).ok()?;
+            let a = old.row(x, from, right - left);
+            let b = new.row(left, y, right - left);
+            if a == b {
+                continue;
+            }
+            let pairs = a.iter().zip(b);
+            let first = pairs.clone().position(|(v, w)| v != w)?;
+            let last = pairs.rev().position(|(v, w)| v != w)?;
+            bad.left = bad.left.min(left + u16::try_from(first).ok()?);
+            bad.right = bad.right.max(right - u16::try_from(last).ok()?);
+            bad.top = bad.top.min(y);
+            bad.bottom = y + 1;
+        }
+        if bad.left >= bad.right {
+            return Some((None, area));
+        }
+        let excluded = u32::from(bad.right - bad.left) * u32::from(bad.bottom - bad.top);
+        Some((Some(bad), area - excluded))
+    }
 }
 
 #[cfg(test)]
