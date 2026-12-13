@@ -14,6 +14,7 @@ mod decode_clock;
 pub mod decode_time;
 pub mod encode_time;
 pub mod flow;
+mod departures;
 pub mod frame_path;
 pub mod gate_stats;
 pub mod homes;
