@@ -644,4 +644,45 @@ mod tests {
         filter.present(u32::MAX, true, Some(fine), &gray(5));
         assert_eq!(*filter.present(1, true, Some(rough), &gray(90)), gray(90));
     }
+    #[test]
+    fn a_translated_strip_needs_only_two_quality_runs_per_row() {
+        let (width, height) = (1440, 900);
+        let mut anchor = Anchor {
+            id: 1,
+            quality: [Quality {
+                qp: 12,
+                reference_qp: 44,
+            }; 16],
+            pixel_quality: None,
+            rgb: Arc::new(Screen::new(width, height, 0x112233)),
+        };
+        let hint = Hint {
+            proof: Proof::Moved(motion::Visible {
+                motion: motion::Motion {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                    dx: 8,
+                    dy: 0,
+                },
+                exclude: None,
+            }),
+            qp: 41,
+        };
+        let new = Screen::new(width, height, 0xaabbcc);
+        let display = anchor.advance(2, false, hint, &new).unwrap();
+        for y in 0..height {
+            assert_eq!(display.row(0, y, 8), new.row(0, y, 8));
+            assert!(display
+                .row(8, y, width - 8)
+                .iter()
+                .all(|&p| p == mix_rgb(0x112233, 0xaabbcc, weight_for(32))));
+        }
+        let entries = anchor.pixel_quality.as_ref().unwrap().len();
+        assert!(
+            entries <= 2 * usize::from(height),
+            "只有两段质量的每行却共存了 {entries} 项"
+        );
+    }
 }
