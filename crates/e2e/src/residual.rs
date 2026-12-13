@@ -54,6 +54,38 @@ fn luma(v: u32) -> f64 {
         + 0.114 * f64::from(v & 255)
 }
 
+/// 每个块有自己的连续亮度系数。使用真实源，故只能评估该类方法的理论上限。
+/// 所有块共享同一行扫描，右边缘和下边缘按真实像素数计算，不补黑。
+struct Grid<const SIZE: usize> {
+    columns: usize,
+    moments: Vec<(f64, f64)>,
+}
+
+impl<const SIZE: usize> Grid<SIZE> {
+    fn new(width: usize, height: usize) -> Self {
+        let columns = width.div_ceil(SIZE);
+        Self {
+            columns,
+            moments: vec![(0.0, 0.0); columns * height.div_ceil(SIZE)],
+        }
+    }
+
+    fn add(&mut self, x: usize, y: usize, xy: f64, xx: f64) {
+        if let Some((dot, energy)) = self.moments.get_mut((y / SIZE) * self.columns + x / SIZE) {
+            *dot += xy;
+            *energy += xx;
+        }
+    }
+
+    fn gain(&self) -> f64 {
+        self.moments
+            .iter()
+            .filter(|(_, energy)| *energy > 0.0)
+            .map(|(dot, energy)| dot * dot / energy)
+            .sum()
+    }
+}
+
 impl Sample {
     fn measure(frame: u32, source: &Screen, old: &Screen, shown: &Screen) -> Self {
         let mut result = Self {
@@ -61,18 +93,25 @@ impl Sample {
             pixels: shown.pixels().len(),
             ..Self::default()
         };
-        for ((&a, &b), &c) in old.pixels().iter().zip(shown.pixels()).zip(source.pixels()) {
+        let width = usize::from(shown.width()).max(1);
+        let height = usize::from(shown.height());
+        let mut large = Grid::<16>::new(width, height);
+        let mut small = Grid::<4>::new(width, height);
+        let pixels = old.pixels().iter().zip(shown.pixels()).zip(source.pixels());
+        for (i, ((&a, &b), &c)) in pixels.enumerate() {
             let y = luma(b);
             let delta = y - luma(a);
             let error = luma(c) - y;
-            result.dot += delta * error;
-            result.change += delta * delta;
+            let product = delta * error;
+            let energy = delta * delta;
+            result.dot += product;
+            result.change += energy;
             result.error += error * error;
+            large.add(i % width, i / width, product, energy);
+            small.add(i % width, i / width, product, energy);
         }
-        if result.change > 0.0 {
-            result.gain_16 = result.dot * result.dot / result.change;
-            result.gain_4 = result.gain_16;
-        }
+        result.gain_16 = large.gain();
+        result.gain_4 = small.gain();
         result
     }
 }
@@ -82,12 +121,15 @@ pub struct Samples(Vec<Sample>);
 
 impl Samples {
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
-        writeln!(out, "frame_id,pixels,error_sq,change_sq,error_dot_change")?;
+        writeln!(
+            out,
+            "frame_id,pixels,error_sq,change_sq,error_dot_change,gain_sq_16,gain_sq_4"
+        )?;
         for s in &self.0 {
             writeln!(
                 out,
-                "{},{},{},{},{}",
-                s.frame, s.pixels, s.error, s.change, s.dot
+                "{},{},{},{},{},{},{}",
+                s.frame, s.pixels, s.error, s.change, s.dot, s.gain_16, s.gain_4
             )?;
         }
         out.flush()
