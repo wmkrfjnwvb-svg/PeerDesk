@@ -11,6 +11,7 @@ pub mod admission;
 use admission::{Admission, Block, Decision, Opportunity};
 pub mod budget;
 mod flight;
+mod network;
 pub use flight::Pending;
 
 use std::collections::{BTreeMap, VecDeque};
