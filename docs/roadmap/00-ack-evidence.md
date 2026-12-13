@@ -32,3 +32,34 @@ python3 -IB scripts/ack_evidence.py "$records" --until-us 9999900 | diff -u "$ev
 python3 -IB scripts/ack_evidence.py "$records" --until-us 9999900 --frames | diff -u "$ev/ack-frames.csv" -
 python3 -IB scripts/ack_evidence.py "$records" --until-us 9999900 --candidate "$candidate"
 ```
+
+## 静默补报与按需询问
+
+两次实验都使用真实 H.264、原有世界和随机数布局，另开 `--temporal`。主体对照仍是 `v1-codex@7ebd23e5`。额外的双向包都按实际长度进入仿真链路。布局 1 双向取随机数会相互影响，不能把所有后续变化归结为几份回执的净开销。
+
+- [静默补报 bd19089](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/codex/h264-tail-receipt)只在最新结算位肯定、一个本地重组期限内没有下一份反馈时额外报一次。普通回执会取消计划。8 场共触发 6 份补报。
+- [按需询问 45e3c01](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/codex/h264-query)只在剩一帧未结算、发送队列和编码器均空时，在原判丢时刻之前预留往返、排队和两端调度时间。每帧最多询问一次。请求以独立控制数据报经过正向仿真，接收端在下一拍按真实状态反馈，有常规回执就合并。询问不续期，无法制造确认。该原型只在实验双方约定，不具备线上协商。8 场共发出 5 份请求，每份 24 B。两份反馈由询问单独触发，不能据此断言其他三份请求都丢了。
+
+|八场静止回放|已显示后仍超时|位图明确否定|正向总字节|回程份数 / 字节|逐项退步|
+|---|---:|---:|---:|---:|---:|
+|原对照|5|28|13,444,539|2,114 / 215,130|基准|
+|[静默补报](evidence/2026-12-13/h264/bd19089-ack.csv)|2|28|12,957,516|2,064 / 210,305|5 场 12 项|
+|[按需询问](evidence/2026-12-13/h264/45e3c01-ack.csv)|4|18|12,691,004|1,975 / 202,407|4 场 9 项|
+
+45 场动作也都拒绝合入。按同窗发送速率和字节只计一次，静默补报有 19 场 141 项退步，按需询问有 21 场 99 项退步。两版都新增 1 段没有显示帧，缺测另记。冻结总数都从 77 降到 76，整场合计不能替代逐段门槛。原有缺测与新缺画面的严格比较均不通过。
+
+**共同假设需要修正。** 两项实验都期望仅靠让传输确认更早到达，就能让桌面的显示质量、刷新率和响应一起改善。发送端已结算、参考链可用和用户看见画面分属不同阶段。07304 的原先超时消失，两版的静止实显都由 3.6 降至 2.9 fps。05604 补报使首次清晰从 6.346 秒推迟到 8.596 秒。后续把回执作为证据单独验证，桌面是否需要细化、什么时候处理最新输入由发送端另行决定，停止增加同类补报时机。
+
+[复验用表](evidence/2026-12-13/h264)中，文件以提交号开头。八场、六场和 45 场分别带 `static`、`early`、`actions`。按[交互回放](00-h264-temporal.md)生成动作，分别在对应实验分支执行以下命令。原逐帧比较脚本及诊断脚本使用实验室分支版本。
+
+```sh
+cargo build --locked --release -p peerdesk-e2e --example trace --example desktop_metrics
+# 静默补报使用 --reconfirm，按需询问使用 --query
+flag=--reconfirm
+out=$(mktemp -d)
+bin=target/release/examples
+"$bin/desktop_metrics" --temporal "$flag" --frames "$out/frames.csv" "$actions"/*.world > "$out/actions.csv"
+for w in "$worlds"/*.world; do
+  "$bin/trace" --temporal "$flag" --departures "$w" "$out/$(basename "$w" .world)"
+done
+```
