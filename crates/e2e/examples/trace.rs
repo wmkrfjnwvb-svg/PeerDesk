@@ -4,7 +4,7 @@
 //!
 //! 输出目录里：
 //! - `frames.csv`：真实 H.264 各帧的编码、发送、结算与呈现（微秒）；
-//! - `--departures` 在 H.264 另写出逐包交网 pacing.csv、接收到达 arrivals.csv 和回程 feedback.csv。
+//! - `--departures` 在 H.264 另写出开编机会 opportunities.csv、逐包交网 pacing.csv、接收到达 arrivals.csv 和回程 feedback.csv。
 //! - `trace.txt`：事件（降码率、状态切换、探测、冻结……），每行带仿真时刻；
 //! - `features.csv`：每份反馈一行（码率、排队、送达速率、状态，以及仿真知道的真实容量和真实排队）；
 //! - `phases.txt`：每个阶段的开始时刻、操作、冻结次数、最长等待。
@@ -80,6 +80,10 @@ fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
     let o = peerdesk_e2e::run(&w.scenario).map_err(|e| e.to_string())?;
     if let Some(path) = &o.frame_path {
         if let Some(log) = &path.departures {
+            let file =
+                std::fs::File::create(out.join("opportunities.csv")).map_err(|e| e.to_string())?;
+            log.write_opportunities(std::io::BufWriter::new(file))
+                .map_err(|e| e.to_string())?;
             let file =
                 std::fs::File::create(out.join("arrivals.csv")).map_err(|e| e.to_string())?;
             log.write_arrivals(std::io::BufWriter::new(file))

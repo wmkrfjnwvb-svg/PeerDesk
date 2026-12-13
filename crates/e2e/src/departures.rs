@@ -1,4 +1,5 @@
 use peerdesk_core::cc::report::PacketKind;
+use peerdesk_core::media::admission::{Demand, Opportunity};
 use peerdesk_core::media::{Outgoing, FLAG_PARITY};
 use peerdesk_core::pacer::Credit;
 use peerdesk_core::Time;
@@ -8,6 +9,7 @@ use std::io::{self, Write};
 #[derive(Debug, Clone, Default)]
 pub struct Departures {
     batches: Vec<Batch>,
+    attempts: Vec<Attempt>,
     arrivals: Vec<(u32, Time)>,
     pub receipts: crate::frame_path::receipts::Receipts,
 }
@@ -29,7 +31,64 @@ struct Packet {
     fragment: Option<(u32, u16)>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Attempt {
+    at: Time,
+    source_changed: bool,
+    demand: Demand,
+    slot: Opportunity,
+    queued_bytes: usize,
+}
+
 impl Departures {
+    pub(crate) fn opportunity(
+        &mut self,
+        at: Time,
+        source_changed: bool,
+        demand: Demand,
+        slot: Opportunity,
+        queued_bytes: usize,
+    ) {
+        self.attempts.push(Attempt {
+            at,
+            source_changed,
+            demand,
+            slot,
+            queued_bytes,
+        });
+    }
+
+    /// 每个采集时点都记录，包括未开始编码的机会。积压的变化与本次新变化分列。
+    pub fn write_opportunities(&self, mut out: impl Write) -> io::Result<()> {
+        writeln!(out, "at_us,source_changed,pending_change,encoder_request,loss_notice,view_change,restore_native,decision,encoding,due,pacer_busy,key_pending,recent_bytes,rate_window_bytes,frame_floor_bytes,queued_bytes")?;
+        for attempt in &self.attempts {
+            let demand = attempt.demand;
+            let slot = attempt.slot;
+            let limit = slot.admission;
+            writeln!(
+                out,
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                attempt.at.micros(),
+                attempt.source_changed,
+                demand.changed,
+                demand.encoder,
+                demand.loss_notice,
+                demand.refresh.view,
+                demand.refresh.restore,
+                crate::motion::decision(slot.decision()),
+                slot.encoding,
+                slot.due,
+                slot.pacer_busy,
+                limit.key_pending,
+                limit.recent_bytes,
+                limit.rate_window_bytes,
+                limit.frame_floor_bytes,
+                attempt.queued_bytes,
+            )?;
+        }
+        out.flush()
+    }
+
     pub(crate) fn begin(&mut self, at: Time, bps: u64, credit: Credit) {
         self.batches.push(Batch {
             at,
@@ -118,7 +177,8 @@ mod tests {
         log.write_opportunities(&mut raw).unwrap();
         let csv = String::from_utf8(raw).unwrap();
         let data = csv.lines().nth(1).unwrap();
-        assert!(data.starts_with("110,false,true,false,false,true,false,encoding,true,true,true,false,"));
+        assert!(data
+            .starts_with("110,false,true,false,false,true,false,encoding,true,true,true,false,"));
         assert!(data.ends_with(",72"));
         assert_eq!(tx.frame_demand(true), demand);
     }
