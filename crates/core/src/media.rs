@@ -943,9 +943,73 @@ impl MediaSender {
         self.start_probe.is_some()
     }
 
-    /// 测完一帧，链路至少 `bound_bps`：还在等的起步探测，这一帧证明链路是起步码率的 2 倍以上就开始探。
-    /// 证明不了的帧不下结论（可能是抖动拉长了一帧），接着等下一帧，到 [`START_PROBE_WAIT_MAX_US`] 为止。
+    // 新关键帧只有整帧 ACK 而未取得新测量时，上一帧的原始样本只在其本地有效期内提供依据。
+    // 这里只影响动态升档，不改变码率、重传、探测和静止画面的兜底刷新。
+    fn active_scale_rate(&self, now: Time) -> u64 {
+        let target = self.rate.rate_bps();
+        let Some(sample) = self.rate.frame_rate_sample() else {
+            return target;
+        };
+        if !self.reports || sample.frame >= self.last_key {
+            return target;
+        }
+        let age = self.cfg.policy.rate_stale_after_us;
+        // 估计器未调速也可能收到新关键帧的原包。用这次已完成服务的真实字节给目标封顶，
+        // 不让控制 ACK、前一帧或独立探测组替已过期的画面样本续期。
+        if let Some(receipt) = self.rate.closed_service(now, age).filter(|receipt| {
+            receipt.source == crate::estimator::ServiceSource::Frame(self.last_key)
+        }) {
+            let delivered = u64::try_from(receipt.delivered_bps()).unwrap_or(u64::MAX);
+            return target.min(delivered);
+        }
+        if now.since(sample.sent_at) > age {
+            return 0;
+        }
+        target.min(sample.bps)
+    }
+
+    /// 下界可信时，允许它反证旧关键帧的完成速率。只授予当前关键帧，不重置测量年龄。
     fn on_frame_bound(&mut self, now: Time, bound_bps: u64) {
+        let sent_at = self.rate.frame_rate_sample().map_or(now, |s| s.sent_at);
+        // ACK 偏慢可以被新下界反证。逐包实测出的瓶颈则需要一整幅图的服务量，
+        // 不能让某一小段突发速度证明原尺寸大帧也会及时到达。
+        let limited = self
+            .rate
+            .last_limited_frame()
+            .filter(|&id| id >= self.last_key);
+        if limited.is_none_or(|id| self.has_full_key_service(now, id)) {
+            self.scale
+                .confirm_link(bound_bps, sent_at.plus(self.cfg.policy.rate_stale_after_us));
+        }
+        self.probe_on_bound(now, bound_bps);
+    }
+
+    fn has_full_key_service(&self, now: Time, limited: u32) -> bool {
+        let receipt = self
+            .rate
+            .closed_service(now, self.cfg.policy.rate_stale_after_us);
+        receipt.is_some_and(|s| {
+            matches!(s.source, crate::estimator::ServiceSource::Frame(id) if id > limited)
+                && self
+                    .scale
+                    .covers_full_key(s.arrived_bytes, s.available_at.since(s.first_send))
+        })
+    }
+
+    /// 探测允许使用同批收发的计划节奏。升回原尺寸则只采信该关键帧之后的新独立测量，
+    /// 不能将报告中另一帧的较大值、先前报告或同帧重传当成新的可用带宽。
+    fn on_report_bound(&mut self, now: Time, bound: u64) {
+        if self.rate.frame_rate_sample().is_some_and(|s| {
+            s.measured_send && s.frame > self.last_key && s.accepted_at == now && s.bps == bound
+        }) {
+            self.on_frame_bound(now, bound);
+        } else {
+            self.probe_on_bound(now, bound);
+        }
+    }
+
+    /// 还在等的起步探测，一帧证明链路是起步码率的 2 倍以上就开始探。
+    fn probe_on_bound(&mut self, now: Time, bound_bps: u64) {
         let Some(p) = self.start_probe.filter(|p| p.started.is_none()) else {
             return;
         };
@@ -1434,7 +1498,9 @@ impl MediaSender {
         let (lost, feedback) = std::mem::take(&mut self.notes);
         let key_pending = self.key_pending();
         let before = self.scale.permille();
-        let scale_permille = self.scale.decide(now, self.rate.rate_bps(), key_pending);
+        let scale_permille = self
+            .scale
+            .decide(now, self.active_scale_rate(now), key_pending);
         if scale_permille != before {
             self.event(format!(
                 "编码分辨率 {before}‰ → {scale_permille}‰：原尺寸关键帧按码率 {} kbps 估计送得完",
@@ -1737,7 +1803,7 @@ impl MediaSender {
         self.observe(now, &feedback, ext);
         // 容量测量已由估计器处理；先执行真实 ACK/loss，再决定本次触发是否获准探测。
         if let Some(bound) = self.rate.take_frame_bound() {
-            self.on_frame_bound(now, bound);
+            self.on_report_bound(now, bound);
         }
         // 整帧重传（接收端一个分片都没收到这一帧）：展开成这一帧的全部数据分片，按同样的规则补发
         let nacks: Vec<(u32, u16)> = nacks
@@ -1971,6 +2037,10 @@ impl MediaSender {
             in_flight: self.in_flight(),
             limit,
         };
+        // 在 acknowledge 清除在途状态前关联这次损失，同一份反馈可以既有完成确认又有丢包。
+        if feedback.loss_permille >= FEC_FROM_LOSS_PERMILLE && self.key_pending() {
+            self.scale.mark_key_loss();
+        }
         // 还没开始起步探测就看到明显丢包：不探（有丢包的链路上探测结果不准，码率一下提上去之后在丢包里来回降：
         // 微软轨迹 ms-02560，8 Mbps、12% 随机丢包，卡顿 0 → 3 次）
         if self.start_probe.is_some_and(|p| p.started.is_none())
@@ -3171,6 +3241,36 @@ mod tests {
         );
     }
 
+    /// ms-09235：关键帧确认同时报告丢包，下一帧的小包串不能证明全尺寸关键帧也能按时送完。
+    #[test]
+    fn recovery_cost_stays_with_the_key_that_needed_repair() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.on_frame(Time(0), &Screen::new(64, 64, 1), true, 51_000)
+            .unwrap();
+        assert!(tx.key_pending());
+        tx.scale
+            .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
+        tx.on_feedback(
+            Time(127_366),
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                loss_permille: 500,
+                ..Feedback::default()
+            },
+        );
+        assert!(!tx.key_pending());
+        tx.on_frame_bound(Time(367_526), 1_750_000);
+        assert_eq!(tx.scale.decide(Time(367_526), 1_050_000, false), 500);
+
+        // 新关键帧的测量独立，不继承上一次的损伤。
+        tx.scale
+            .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
+        tx.scale.on_key_delivered(127_366, 51_000);
+        tx.on_frame_bound(Time(400_000), 1_750_000);
+        assert_eq!(tx.scale.decide(Time(400_000), 1_050_000, false), 1000);
+    }
+
     /// 比旧ACK速率稍高、但还不足以承担原尺寸的下界，不能凭启动目标强行升级。
     #[test]
     fn a_sub_full_size_packet_bound_does_not_release_the_ack_guard() {
@@ -3451,6 +3551,28 @@ mod tests {
         );
     }
 
+    /// 微软 00098。首幅分片确实被瓶颈拉长，后续变化帧的短包串不能单独抹掉这个测量。
+    #[test]
+    fn a_short_lower_bound_cannot_dismiss_a_measured_key_bottleneck() {
+        let mut cc =
+            crate::framecc::FrameCc::new(Profile::WIRELESS, 1_000_000, 100_000, 30_000_000);
+        let sample = ownership_reported_frame(&mut cc, 1, 5, (0, 5_000), (30_000, 40_000), 220_000);
+        assert_eq!(sample.verdict, crate::record::MeasureVerdict::Capacity);
+        assert_eq!(sample.sample_bps, 240_000);
+        let mut sender = MediaSender::detached(cfg(), Codec::H264);
+        sender.last_key = 1;
+        sender.rate = Box::new(cc);
+        sender.scale.on_change(Time(0));
+        sender
+            .scale
+            .on_keyframe(500, 6_421, (640, 360), Some(1_750_000));
+        sender.scale.on_key_delivered(248_000, 50_000);
+        sender.on_frame_bound(Time(1_546_000), 1_119_000);
+        assert_eq!(sender.scale.decide(Time(1_546_000), 760_000, false), 500);
+        // 持续静止仍按原策略补清晰。
+        assert!(sender.scale.on_idle(Time(3_100_000), 760_000, false));
+    }
+
     #[test]
     fn ownership_packet_evidence_uses_the_existing_freshness_boundary() {
         let mut cc =
@@ -3470,6 +3592,52 @@ mod tests {
                 "到期后刚收到Key ACK也不能给旧逐包证据重新标fresh"
             );
         }
+    }
+
+    /// ms-09235 / seed 12 切换窗口后，上一条改变估计的样本已过期。当前关键帧有真实逐包回执，
+    /// 发送慢于已有容量时它不改变估计，但按包含往返的实际服务窗口仍足以发原尺寸。
+    #[test]
+    fn a_recent_key_receipt_counts_even_when_the_estimate_did_not_move() {
+        use crate::framecc::FrameCc;
+        let mut rate = FrameCc::new(Profile::WIRELESS, 20_000_000, 100_000, 30_000_000);
+        ownership_reported_frame(&mut rate, 1, 20, (0, 480), (20_000, 400), 40_000);
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        tx.rate = Box::new(rate);
+        tx.last_frame = 1;
+        tx.set_reports(true);
+        let start = Time(3_000_000);
+        tx.screen_changed(start);
+        let job = tx.start_frame(start, 51_000);
+        let packets = tx
+            .finish_frame(
+                start,
+                &job,
+                Some(ownership_key_payload(30_000, (640, 360))),
+                false,
+            )
+            .unwrap();
+        let mut arrivals = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            let seq = u32::try_from(index).unwrap();
+            let sent = start.plus(u64::from(seq) * 1_000);
+            tx.on_packet_sent(sent, seq, packet);
+            arrivals.push(Some(sent.plus(25_000)));
+        }
+        let report = ArrivalReport {
+            base_seq: 0,
+            arrivals,
+        };
+        let ack = Feedback {
+            floor: job.frame_id,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        let now = start.plus(140_000);
+        tx.on_feedback_datagram(now, &encode_feedback_v2(&ack, &[], Some(&report)))
+            .unwrap();
+        assert_eq!(tx.rate.frame_rate_sample().unwrap().frame, 1);
+        assert!(!tx.key_pending());
+        assert_eq!(tx.start_frame(now, 51_000).scale_permille, 1000);
     }
 
     #[test]

@@ -22,7 +22,9 @@ use std::collections::BTreeMap;
 
 use crate::adaptive::Profile;
 use crate::cc::report::{PacketKind, PacketResult, SentPacket};
-use crate::estimator::{ClosedService, FrameMeasure, RateEstimator, ServiceSource};
+use crate::estimator::{
+    ClosedService, FrameMeasure, FrameRateSample, RateEstimator, ServiceSource,
+};
 use crate::record::{MeasureVerdict, UnusedWhy};
 use crate::time::Time;
 
@@ -217,6 +219,8 @@ pub struct FrameCc {
     probe_results: Vec<(u32, u64)>,
     /// 上次取走之后测完的帧里最大的下界（bps，见 [`RateEstimator::take_frame_bound`]）。
     frame_bound: Option<u64>,
+    last_accepted: Option<FrameRateSample>,
+    last_limited: Option<u32>,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
@@ -249,6 +253,8 @@ impl FrameCc {
             probes: BTreeMap::new(),
             probe_results: Vec::new(),
             frame_bound: None,
+            last_accepted: None,
+            last_limited: None,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             jitter_us: 0,
@@ -351,6 +357,29 @@ impl FrameCc {
                 }
             ));
         }
+    }
+
+    fn remember_sample(&mut self, now: Time, frame: u32, span: &Span, sample: Sample) {
+        let (Some(first), Some(sent_at)) = (span.first_send, span.last_send) else {
+            return;
+        };
+        let (Sample::Capacity(bytes, _) | Sample::AtLeast(bytes)) = sample else {
+            return;
+        };
+        // 一个报告可以同时结算多帧，按画面身份保留最近的瓶颈，和诊断记录无关。
+        if matches!(sample, Sample::Capacity(..)) {
+            self.last_limited = Some(self.last_limited.map_or(frame, |old| old.max(frame)));
+        }
+        if self.last_accepted.is_some_and(|old| old.sent_at > sent_at) {
+            return;
+        }
+        self.last_accepted = Some(FrameRateSample {
+            frame,
+            sent_at,
+            accepted_at: now,
+            bps: bytes.saturating_mul(8),
+            measured_send: sent_at.since(first) >= PACER_TICK_US,
+        });
     }
 
     /// 一帧的记录齐了：算出测量结果；太小、只有一个包、或者没收到的不算。和当前估计比：
@@ -503,10 +532,8 @@ impl FrameCc {
             ServiceSource::Frame(id) => (0, id),
             ServiceSource::Probe(id) => (1, id),
         };
-        let elapsed = service.available_at.since(service.first_send).max(1);
-        let bps = u128::from(service.arrived_bytes) * 8_000_000 / u128::from(elapsed);
         (
-            bps,
+            service.delivered_bps(),
             service.last_arrived_send,
             std::cmp::Reverse((
                 kind,
@@ -589,6 +616,14 @@ impl RateEstimator for FrameCc {
 
     fn rate_bps(&self) -> u64 {
         (self.capacity_bps.saturating_mul(UTIL_PERMILLE) / 1000).max(self.min_bps)
+    }
+
+    fn frame_rate_sample(&self) -> Option<FrameRateSample> {
+        self.last_accepted
+    }
+
+    fn last_limited_frame(&self) -> Option<u32> {
+        self.last_limited
     }
 
     fn closed_service(&self, now: Time, max_age_us: u64) -> Option<ClosedService> {
@@ -723,6 +758,7 @@ impl RateEstimator for FrameCc {
             let before = (self.capacity_bps, self.jitter_us);
             let result = self.classify(&span);
             if let Ok(sample) = result {
+                self.remember_sample(now, frame, &span, sample);
                 self.on_sample(sample);
             }
             let outcome = Self::outcome_of(result, &span, false);
