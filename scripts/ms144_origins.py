@@ -109,15 +109,19 @@ def origin(folder, key):
     v1_probe, v1_gap = first_probe_in_key(rows[1])
     index, _ = mismatch(*rows[:2])
 
-    def row_at(arm):
-        return arm[index][2] if index is not None and index < len(arm) else ""
+    remaining_index, remaining = mismatch(rows[0], rows[4])
+
+    def row_at(arm, position):
+        return arm[position][2] if position is not None and position < len(arm) else ""
 
     return dict(end_us=ends.pop(), first_us=when, first_kind=kind, first_restored_by=factor,
                 count_match_prefix=int(rows[2] == rows[0]), arrival_match_prefix=int(rows[3] == rows[0]),
                 both_match_prefix=int(equal), **first_effects(*rows[:2]),
                 old_probe_us=old_probe, v1_probe_us=v1_probe,
                 old_split_gap_us=old_gap, v1_split_gap_us=v1_gap,
-                old_event=row_at(rows[0]), v1_event=row_at(rows[1]))
+                old_event=row_at(rows[0], index), v1_event=row_at(rows[1], index),
+                both_first_us=remaining[0] if remaining else None,
+                both_old_event=row_at(rows[0], remaining_index), both_event=row_at(rows[4], remaining_index))
 
 
 def fast(value):

@@ -71,6 +71,25 @@ class Boundaries(unittest.TestCase):
         times = self.module["first_effects"](old, now)
         self.assertEqual(times, {"task_us": 60, "output_us": None, "send_us": 70})
 
+    def test_later_probe_divergence_survives_both_factor_reversals(self):
+        shared = "G,0,1,2,3,true,false,true,false\n"
+        early = "R,1,1,10,0,5\n"
+        changed = "R,0,1,10,0,6\n"
+        packet = "S,9,0,20,1200,Probe(1)"
+        late = "G,25,1,2,3,true,false,true,false"
+        rows = {"old": early + packet, "v1": changed + late, "both": early + late,
+                "arrival": early + late, "count": changed + late}
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for arm, body in rows.items():
+                (root / arm).mkdir()
+                (root / arm / "x.log").write_text(shared + body + "\nT,30\n", encoding="utf-8")
+            result = self.module["origin"](root, "x")
+            self.assertEqual(result["first_us"], 10)
+            self.assertEqual(result["both_first_us"], 20)
+            self.assertEqual(result["both_old_event"], packet)
+            self.assertEqual(result["both_event"], late)
+
     def test_an_empty_encode_is_not_a_published_frame(self):
         empty = (10, "E", "E,1,10,10,33333,1000,800,3,500,false,0,0,false")
         key = (20, "E", "E,1,20,20,33333,1000,800,3,500,false,43,300,true")
