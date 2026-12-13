@@ -1534,12 +1534,18 @@ impl MediaSender {
     /// 此刻开编这帧会用的分配。只取本机实测，既不启动任务也不推进计时。
     #[must_use]
     pub fn frame_budget_at(&self, now: Time) -> budget::FrameBudget {
-        self.budget_inputs().allocate(
+        let mut plan = self.budget_inputs().allocate(
             self.frame_interval_us,
             self.sent_start.map(|at| now.since(at)),
             self.rate_seen.map(|at| now.since(at)),
             self.cfg.policy,
-        )
+        );
+        // 上一独立帧尚未确认。提前编第一次输入只取一帧的份额，
+        // 继续按实际开编间隔统计，不能再次使用等待期间累积的预算。
+        if self.key_pending() && self.can_follow_repair() {
+            plan.frame = plan.encoder;
+        }
+        plan
     }
 
     /// 迟迟等不到反馈的帧按丢失处理。会话循环每一轮都要调用（不能只在编下一帧时检查）：
