@@ -4986,6 +4986,7 @@ mod tests {
     // 同一份开编快照。过去的参考已经确认，但首张提前输入的回执可能在编码中到达。
     fn publish_short_input(received: bool) -> (MediaSender, Vec<u8>, Vec<Outgoing>) {
         let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_reports(true);
         tx.set_fec(Fec::Rs);
         let early = |key| EncodedFrame {
             payload: FrameHeader {
@@ -5038,6 +5039,77 @@ mod tests {
             .finish_frame(Time(181_900), &job, Some(encoded), false)
             .unwrap();
         (tx, payload, packets)
+    }
+
+    fn first_input_report(received: bool, enabled: bool) -> (MediaReceiver, reports::Schedule) {
+        let (_, _, packets) = publish_short_input(received);
+        let mut rx = MediaReceiver::detached(Time::ZERO, 300_000);
+        rx.set_reports(true);
+        rx.set_fec(Fec::Rs);
+        if enabled {
+            rx.enable_rgb_hints();
+        }
+        rx.decoded = Some(2);
+        rx.log.delivered(2);
+        let mut schedule = reports::Schedule::new(Time::ZERO);
+        for (n, p) in packets.iter().enumerate() {
+            // 已确认时交付原片，否则模拟先丢一原片一校验，再由 RS 恢复。
+            if !received && matches!(n, 0 | 3) {
+                continue;
+            }
+            rx.on_datagram_deferred(
+                Time(275_000),
+                Time(182_000),
+                u32::try_from(n).unwrap(),
+                p.flags,
+                &p.body,
+            )
+            .unwrap();
+            schedule.received();
+        }
+        let settled = schedule.poll(&mut rx, Time(280_000)).report.unwrap();
+        let (f, _, report) = decode_feedback_v2(&settled.body).unwrap();
+        assert_eq!((f.floor, f.delivered & 3), (3, 3));
+        assert!(report.is_some());
+        assert!(schedule.poll(&mut rx, Time(280_000)).report.is_none());
+        (rx, schedule)
+    }
+
+    #[test]
+    fn protected_input_requests_one_fresh_receipt_only_on_an_unsettled_dependency() {
+        for (received, enabled) in [(true, true), (false, false), (false, true)] {
+            let (mut rx, mut schedule) = first_input_report(received, enabled);
+            let second = schedule.poll(&mut rx, Time(300_000)).report;
+            assert_eq!(
+                second.is_some(),
+                enabled && !received,
+                "received={received} enabled={enabled}"
+            );
+            if let Some(r) = second {
+                let (f, nacks, report) = decode_feedback_v2(&r.body).unwrap();
+                assert_eq!((f.floor, f.delivered & 3), (3, 3));
+                assert!(nacks.is_empty() && report.is_none(), "不能重放到达样本");
+            }
+            assert!(schedule.poll(&mut rx, Time(320_000)).report.is_none());
+        }
+    }
+
+    #[test]
+    fn protected_input_normal_report_or_decoder_failure_cancels_confirmation() {
+        for failed in [false, true] {
+            let (mut rx, mut schedule) = first_input_report(false, true);
+            if failed {
+                rx.decode_failed();
+            } else {
+                schedule.received();
+            }
+            let second = schedule.poll(&mut rx, Time(300_000)).report;
+            assert_eq!(
+                second.map(|r| r.reason),
+                (!failed).then_some(reports::Reason::Received)
+            );
+            assert!(schedule.poll(&mut rx, Time(320_000)).report.is_none());
+        }
     }
 
     #[test]
