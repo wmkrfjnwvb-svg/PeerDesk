@@ -14,7 +14,7 @@
 
 **最近进度 · 2026-12-13**　[主线历史修复](roadmap/00-historical-acceptance.md)保存在 `v1-codex-accept-green-combined` 的 `908b0e90`。此前失败的 5 项核心测试和 4 项媒体 E2E 在该候选全部通过，行覆盖率 99.01%。相对修复前的 144 场无新增退化，对冻结基线仍有 110 场、795 项退化。未合入主线。
 
-**下一步**　先从[历史分叉](roadmap/00-baseline-history.md)的 `ms-02683 / 4`、`ms-05729 / 11` 查第一处时序差异，补齐完整默认 E2E、首图及原有专项回归。冻结基线和合入前逐项比较都必须持平或提升。全部达标后再单独验收 [08 仅观看](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/3b64377a2d308bf61aeb7e989b115f5ce1388b92/docs/roadmap/08-acceptance.md)，保留原分支。
+**下一步**　先从[历史分叉](roadmap/00-baseline-history.md)的 `ms-02683 / 4`、`ms-05729 / 11` 查第一处时序差异，补齐完整默认 E2E、首图及原有专项回归。冻结基线和合入前逐项比较都必须持平或提升。[08 仅观看](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/95a1819d8c8a287dcfa03bbce382ca7a9a01d797/docs/roadmap/08-acceptance.md)已在 `95a1819d` 先合入主线。非网络算法功能可以独立验收合并。后续接回修复时，保留最新主线的授权行为并重新验证。
 
 ## 沿一条会话读代码
 
