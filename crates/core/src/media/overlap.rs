@@ -39,6 +39,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn last_symbol_does_not_require_waiting_for_a_further_round_trip() {
+        let cost = InterCost::default();
+        let now = Time(900);
+        let sent = Some(Time(880));
+        let ready = |fec, arrived, retries| {
+            let repair = Recovery::new(fec, 58, arrived);
+            cost.repair_ready(now, 100, repair, retries)
+        };
+        assert!(ready(Fec::Rs, Some(57), [sent, sent]));
+        assert!(!ready(Fec::Rs, Some(57), [sent, None]));
+        assert!(!ready(Fec::Rs, Some(51), [sent, sent]));
+        assert!(!ready(Fec::Rs, None, [sent, sent]));
+        assert!(!ready(Fec::Rs, Some(59), [sent, sent]));
+        assert!(!ready(Fec::Xor, Some(57), [sent, sent]));
+    }
+
+    #[test]
     fn only_overlap_measured_inter_work_with_the_repair_round_trip() {
         let mut cost = InterCost::default();
         cost.observe(false, 160_000);
