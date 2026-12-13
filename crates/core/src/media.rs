@@ -626,6 +626,8 @@ pub struct MediaSender {
     inter_cost: overlap::InterCost,
     /// 自上一次采集交给编码器后是否又有新的桌面。只在提交下一任务时消费。
     input_pending: bool,
+    /// 上一次已发布画面之后收到的新源变化。编码完成和反馈都不能续期。
+    interaction: Option<Time>,
     encode_us: u64,
     encode_hw: bool,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
@@ -712,6 +714,7 @@ impl MediaSender {
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
             inter_cost: overlap::InterCost::default(),
             input_pending: false,
+            interaction: None,
             encode_us: 0,
             encode_hw: false,
             refresh: Refresh::default(),
@@ -1340,6 +1343,9 @@ impl MediaSender {
         self.touch(now);
         self.scale.on_change(now);
         self.input_pending = true;
+        if self.last_frame != 0 {
+            self.interaction = Some(now);
+        }
         if let Some(latest) = self.recent.back_mut() {
             latest.following = match latest.following {
                 FollowingCapture::IdleRepair => FollowingCapture::NewInput,
@@ -2032,6 +2038,9 @@ impl MediaSender {
         if self.codec == Codec::H264
             && self.reports
             && self.fec == Fec::Rs
+            && self
+                .interaction
+                .is_some_and(|at| at <= now && now.since(at) <= self.rtt_us)
             && current.recv_bytes_per_s == 0
             && current.loss_permille == 0
         {
