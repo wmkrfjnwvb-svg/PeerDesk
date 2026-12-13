@@ -973,13 +973,20 @@ impl MediaSender {
         feedback: &Feedback,
         ext: Extension,
         update: FeedbackUpdate,
-    ) {
+    ) -> Vec<crate::cc::report::PacketResult> {
+        // 只在最新画面已经补完时，区分本帧原片缺口与报告里的其它损失。
+        let complete = self.codec == Codec::H264
+            && self.scale.permille() != crate::scale::FULL_PERMILLE
+            && !self.wants_frame()
+            && self.recent.back().is_some_and(|kept| {
+                kept.frame == feedback.floor && update.received_all(kept.frame, kept.sent.len())
+            });
         self.apply_network(now, update.effects);
         // 静止升级在 observe 内判断。先撤销旧资格，原片缺口不需要构成调速样本。
         if self.codec == Codec::H264 && (update.observation.is_some() || update.newer_gap) {
             self.scale.withdraw_confirmation();
         }
-        self.observe(now, feedback, ext);
+        self.observe_receipt(now, feedback, ext, complete);
         // 先执行真实 ACK/loss，再决定是否启动探测。升档只允许独立的后继原片实测。
         if let Some(bound) = update.frame_bound_bps {
             if !update.newer_gap
@@ -993,6 +1000,11 @@ impl MediaSender {
             } else {
                 self.probe_on_bound(now, bound);
             }
+        }
+        if update.advances {
+            update.resolved
+        } else {
+            Vec::new()
         }
     }
 
@@ -1862,17 +1874,17 @@ impl MediaSender {
             let (f, e, n) = decode_feedback(buf)?;
             (f, e, n, None)
         };
-        let mut update = self.network.feedback(now, report.as_ref(), self.rtt_us);
-        // 整帧请求和非逐包路径沿用原来的扫描顺序，不推断缺口。
+        let update = self.network.feedback(now, report.as_ref(), self.rtt_us);
+        // 原片完整性和补发覆盖范围共用去重对账。先处理本次确认，再转交此次补发所需的原始记录。
+        let resolved = self.apply_feedback(now, &feedback, ext, update);
         let coverage = if self.codec == Codec::H264
             && !nacks.is_empty()
             && nacks.iter().all(|&(_, i)| i != WHOLE_FRAME)
         {
-            repair::Coverage::from_report(std::mem::take(&mut update.forward))
+            repair::Coverage::from_report(resolved)
         } else {
             None
         };
-        self.apply_feedback(now, &feedback, ext, update);
         let requests = repair::Requests::split(&nacks, self.probe_ids, &self.recent);
         self.flight
             .report(now, &requests.progress, &requests.missing);
@@ -1991,6 +2003,10 @@ impl MediaSender {
     }
 
     fn observe(&mut self, now: Time, feedback: &Feedback, ext: Extension) {
+        self.observe_receipt(now, feedback, ext, false);
+    }
+
+    fn observe_receipt(&mut self, now: Time, feedback: &Feedback, ext: Extension, complete: bool) {
         let limit = self.send_limit(now);
         let obs = Observation {
             feedback: *feedback,
@@ -2032,13 +2048,19 @@ impl MediaSender {
         }
         self.network.observe(now, obs);
         let delivered = self.latest_idle_delivery(now, feedback);
+        // 从发布到确认保留全部等待，只算视频有效载荷。不改调速器和动态升档资格。
+        let payload_bps = delivered.and_then(|(bytes, us)| {
+            (complete && us > 0 && us <= self.cfg.policy.rate_stale_after_us)
+                .then(|| bytes.saturating_mul(8_000_000) / us)
+        });
+        let clean = delivered.filter(|_| feedback.loss_permille == 0);
         self.acknowledge(now, feedback);
         self.adapt_profile(feedback.loss_permille);
         // 画面停下了：半分辨率时在后台送原尺寸的关键帧（补清晰）
         let key_pending = self.key_pending();
         if self
             .scale
-            .on_idle_with_receipt(now, self.rate_bps(), key_pending, delivered)
+            .on_idle_with_receipt(now, self.rate_bps(), key_pending, clean, payload_bps)
         {
             self.refresh.restore = true;
             self.event("编码分辨率升回原尺寸：画面停下了，后台送原尺寸关键帧".to_owned());
@@ -2076,7 +2098,6 @@ impl MediaSender {
     /// 只用本次新确认的最新变化帧或细化帧。累计 floor、旧 ACK、纠错字节均不能充当新证据。
     fn latest_idle_delivery(&self, now: Time, feedback: &Feedback) -> Option<(u64, u64)> {
         if self.scale.permille() == crate::scale::FULL_PERMILLE
-            || feedback.loss_permille != 0
             || feedback.delivered & 1 == 0
             || feedback.floor != self.last_frame
             || self.key_pending()
@@ -2600,6 +2621,7 @@ mod tests {
     mod repair_coverage;
     mod scale_evidence;
     mod scale_supply;
+    mod scale_window;
     mod stage_feedback;
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。

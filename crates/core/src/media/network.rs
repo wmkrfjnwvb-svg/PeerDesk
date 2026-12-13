@@ -35,8 +35,22 @@ pub(super) struct FeedbackUpdate {
     pub observation: Option<FrameObservation>,
     /// 最新实测之后交网的原片，已有至少一片在逐包报告中明确未到。
     pub newer_gap: bool,
-    /// 只在原报告右端与去重后的实际交网记录匹配且前进时保留。迟到报告仍参与测量。
-    pub forward: Vec<PacketResult>,
+    /// 只保留到本次反馈处理完，不合并其他帧的确认或校验片。
+    pub resolved: Vec<PacketResult>,
+    pub advances: bool,
+}
+
+impl FeedbackUpdate {
+    /// 对账结果已去重，只有实际发送的画面原片带帧号。未覆盖的片不推断成功。
+    pub fn received_all(&self, frame: u32, expected: usize) -> bool {
+        expected != 0
+            && self
+                .resolved
+                .iter()
+                .filter(|p| p.sent.frame == Some(frame) && p.recv_time.is_some())
+                .count()
+                == expected
+    }
 }
 
 pub(super) struct Network {
@@ -82,9 +96,10 @@ impl Network {
         rtt_us: u64,
     ) -> FeedbackUpdate {
         let previous = self.frame_observation();
-        let mut forward = Vec::new();
+        let mut packets = Vec::new();
+        let mut advances = false;
         let effects = report.map_or_else(Effects::default, |report| {
-            let packets = self.history.resolve(report);
+            packets = self.history.resolve(report);
             // 对账已去重，只有画面原片带帧号。小帧也能暴露缺口，不能等到调速采纳。
             // 保留交网顺序而非反馈顺序，防止迟到的旧下界覆盖更新的缺口。
             let gap = packets
@@ -103,7 +118,7 @@ impl Network {
                     self.report_end = Some(end);
                     let index = usize::try_from(end.wrapping_sub(report.base_seq)).ok();
                     if index == report.arrivals.len().checked_sub(1) {
-                        forward = packets;
+                        advances = true;
                     }
                 }
             }
@@ -111,8 +126,9 @@ impl Network {
         });
         let current = self.frame_observation();
         FeedbackUpdate {
-            forward,
             effects,
+            resolved: packets,
+            advances,
             frame_bound_bps: self.estimator.take_frame_bound(),
             observation: current.filter(|s| Some(*s) != previous),
             newer_gap: current

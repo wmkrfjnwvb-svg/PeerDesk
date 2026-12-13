@@ -213,7 +213,7 @@ impl ScalePolicy {
     /// 画面停下时调用（例如每次收到反馈）：停够了、原尺寸关键帧也送得完，就升回原尺寸。
     /// 返回真表示要编一帧（调用方让编码器出原尺寸的关键帧）。
     pub fn on_idle(&mut self, now: Time, rate_bps: u64, key_pending: bool) -> bool {
-        self.on_idle_with_receipt(now, rate_bps, key_pending, None)
+        self.on_idle_with_receipt(now, rate_bps, key_pending, None, None)
     }
 
     /// 在原码率和静止条件下，允许这次确认的实际传输反证小关键帧的耗时推算。
@@ -224,7 +224,13 @@ impl ScalePolicy {
         rate_bps: u64,
         key_pending: bool,
         receipt: Option<(u64, u64)>,
+        payload_bps: Option<u64>,
     ) -> bool {
+        // 收齐原片的最新视频能反证旧像素上限，只限本次判断。关键帧传输耗时独立检查。
+        let supported = !self.held
+            && payload_bps
+                .zip(self.required_bps())
+                .is_some_and(|(rate, need)| rate >= need);
         let still = self.last_change.map(|t| now.since(t));
         let long = still.is_some_and(|t| t >= LONG_IDLE_US);
         let within = if long {
@@ -233,7 +239,7 @@ impl ScalePolicy {
             QUICK_IDLE_UP_WITHIN_US
         };
         if still.is_some_and(|t| t >= IDLE_AFTER_US)
-            && (long || self.affords_full(rate_bps, self.confirmed(now)))
+            && (long || self.affords_full(rate_bps, self.confirmed(now) || supported))
             && self
                 .full_transfer_us(rate_bps, key_pending)
                 .is_some_and(|t| t <= within || self.recent_frame_fits(receipt))
