@@ -97,3 +97,29 @@ python3 -I scripts/test_mmsys_catalog.py
 
 输出目录必须不存在。可传 `--ids 00098,02523` 取指定分区的其他窗口。
 算法冻结后再用 `--split holdout` 生成独立验收窗口。原包、私有索引和留出集不随代码分发。
+
+## 可选启动集 start400
+
+[选样清单](start400.csv)直接引用本目录的开发集，署名、来源及 CC BY 4.0 同页首。原 75 个窗口仍在前 75 行，新增 325 个。清单记录选样变换，容量与丢包保持原配对。输出到新目录。
+
+```sh
+# Python 3.10+ standard library, from the repository root
+python3 -I scripts/mmsys_start400.py target/start400
+python3 -I scripts/test_mmsys_start400.py
+# Only to reselect from all 6,716 development windows (requires NumPy)
+python3 -I scripts/select_mmsys_start400.py target/reselected.csv
+cmp target/reselected.csv crates/e2e/traces/mmsys24/start400.csv
+```
+
+与默认 WAN 同为 1440×900、30 fps、静止 10 秒、RTT 180 ms、模拟软编中位 150 ms。生成器校验 400 个世界与清单的整体摘要，测试另核对原 75 场的冻结摘要。生成只准备输入。400 场包含原 75 场，合计时不可重复累加。旧 144 场与默认三组 130 场保留原门槛。
+
+|前 10 秒的实际类型|开发集去重|原 75|扩展到 400|
+|---|---:|---:|---:|
+|恒定无损 flat|456|9|48|
+|容量变化 vary|1,072|29|160|
+|有丢包且未完全中断 loss|2,456|34|160|
+|出现 100% 丢包 outage|32|3|32|
+
+以截取前 10 秒后的整数变化序列去重，共 4,016 种。相同序列优先保留默认样本，再取编号靠前的记录。完全中断组全选，其他组先尽可能增加首秒与前 500 ms 的差异，再选取组内距离已选集合最远的样本。容量取对数、丢包率开平方，比较分位数、起始值、分段均值和约一秒的变化量。复建使用 NumPy 2.3.5。
+
+`first10s_category` 只描述回放的 10 秒，`call_kind` 和 `band` 依据原通话。前 500 ms、1 秒、10 秒的不同输入分别为 393、395、400 种。差异按采样值精确比较，不保证统计独立或性能提升。`window_sha256` 是前 10 秒有序整数三元组序列按 Python tuple 字符串格式生成的 ASCII SHA-256。保留 1,982 通留出集与 707 通旧样本同组记录在开发包之外。

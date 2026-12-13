@@ -490,3 +490,8 @@ SOFTWARE.
 `crates/media/src/vadl.rs` 用“转发桩 + `dlopen`/`dlsym` 填槽”的办法让 libva、libgbm 在运行时才加载，思路来自
 [Implib.so](https://github.com/yugr/Implib.so)（MIT）。桩的汇编和加载代码是本仓库自己写的，没有使用它的代码，所以不需要附带它的许可证文本；
 在这里写明出处。
+
+## 网络仿真的独立实测数据
+
+`crates/e2e/traces/measurements/` 收录 7 个来源的实测摘录。[来源、作者、原始链接及变更说明](crates/e2e/traces/measurements/README.md#署名与许可)和[逐表许可](crates/e2e/traces/measurements/catalog.csv)须随数据保留。
+其中 [LENS 派生数据](crates/e2e/traces/measurements/data/by-sa/NOTICE.md) 按 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) 单独分发。另六组按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 提供。项目 Apache-2.0 许可不替代原数据许可。
