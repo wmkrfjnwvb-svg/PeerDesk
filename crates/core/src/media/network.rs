@@ -173,7 +173,7 @@ impl Network {
     pub fn path_changed(&mut self, now: Time) {
         #[cfg(feature = "h264-restored-capacity")]
         {
-            self.recovery = super::recovery::Window::default();
+            self.recovery.change_path(now);
         }
         if let Some(window) = &mut self.delivery {
             window.change_path(now);

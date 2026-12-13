@@ -21,6 +21,9 @@ struct Gap {
 }
 
 impl Window {
+    pub fn change_path(&mut self, _now: Time) {
+        *self = Self::default();
+    }
     pub fn observe(&mut self, sample: FrameObservation) {
         if sample.kind == FrameEvidence::Unconfirmed {
             return;
@@ -124,6 +127,40 @@ mod tests {
     use super::*;
     use crate::cc::report::PacketKind;
     use crate::estimator::FrameEvidence;
+
+    #[test]
+    fn feedback_order_cannot_extend_a_departure_lease() {
+        let mut w = dropped();
+        w.gaps.push_back(Gap {
+            sent: Time(200_000),
+            bytes: 1000,
+            bps: 600_000,
+        });
+        w.gaps.push_back(Gap {
+            sent: Time(100_000),
+            bytes: 1000,
+            bps: 600_000,
+        });
+        w.expire(Time(600_000));
+        assert_eq!(w.gaps.len(), 1);
+        assert_eq!(w.gaps[0].sent, Time(200_000));
+    }
+
+    #[test]
+    fn late_old_path_observation_cannot_seed_a_new_path_ceiling() {
+        let mut w = dropped();
+        w.change_path(Time(15_000));
+        let mut late = sample(700_000, FrameEvidence::LowerBound);
+        late.available_at = Time(20_000);
+        w.observe(late);
+        let mut new = sample(180_000, FrameEvidence::Capacity);
+        new.sent_at = Time(25_000);
+        new.available_at = Time(30_000);
+        w.observe(new);
+        for i in 4..7 {
+            assert_eq!(pair(&mut w, i, i, 12000), None);
+        }
+    }
 
     fn sample(bps: u64, kind: FrameEvidence) -> FrameObservation {
         FrameObservation {
