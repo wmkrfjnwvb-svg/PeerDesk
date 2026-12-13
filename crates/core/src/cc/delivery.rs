@@ -67,6 +67,20 @@ impl Window {
         })
     }
 
+    /// 一个未裁切、原片序号连续的窗口，其最早交网时刻。缺报告不能当成排队消退。
+    pub(crate) fn continuous_start(&self, sample: Evidence) -> Option<Time> {
+        if self.history.len() != sample.packets || sample.frames != 1 {
+            return None;
+        }
+        let (&(start, first), _) = self.history.first_key_value()?;
+        let (&(_, last), _) = self.history.last_key_value()?;
+        self.history
+            .keys()
+            .map(|&(_, seq)| seq)
+            .eq(first..=last)
+            .then_some(start)
+    }
+
     /// 首批同刻交网时，把批内序列化和之后原包的接收跨度分开计。
     /// 两段都扣掉已经到达的首包，只取两者较慢的实测速率，不推算空闲容量。
     pub(crate) fn initial_service(&self, sample: Evidence) -> Option<u64> {

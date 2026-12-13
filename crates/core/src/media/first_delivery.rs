@@ -1,6 +1,6 @@
 //! 只给首幅原尺寸 IDR 已经编码好的原片定节奏，不更改后续码率预算。
 use super::{START_PROBE_MAX_US, START_PROBE_SPAN_US, START_PROBE_STEP};
-use crate::cc::delivery::{State, Window};
+use crate::cc::delivery::{Evidence, State, Window};
 use crate::cc::report::{PacketKind, PacketResult};
 use crate::framecc::MIN_SPAN_US;
 use crate::Time;
@@ -16,7 +16,29 @@ pub(super) struct Prefix {
     newest_ack: Option<Time>,
     first_original: Option<u32>,
     loss: bool,
-    constrained: bool,
+    constraint: Option<Constraint>,
+}
+
+/// 记录见过的最大时延增长，不把两地时钟相减，也不假设知道绝对排队量。
+#[derive(Debug)]
+struct Constraint {
+    growth_us: u64,
+    confirm_until: Option<Time>,
+}
+
+impl Constraint {
+    /// 压缩只允许复查，不能直接升速。再有一整窗独立交网的正常交付才解除。
+    fn cleared(&mut self, now: Time, sample: Evidence, complete_start: Option<Time>) -> bool {
+        let pending = self.confirm_until.take();
+        let Some(start) = complete_start else {
+            return false;
+        };
+        let shrink = sample.send_us.saturating_sub(sample.receive_us);
+        if shrink > self.growth_us.saturating_add(MIN_SPAN_US) {
+            self.confirm_until = Some(start.plus(START_PROBE_MAX_US));
+        }
+        shrink <= MIN_SPAN_US && pending.is_some_and(|until| now <= until)
+    }
 }
 
 impl Prefix {
@@ -42,7 +64,7 @@ impl Prefix {
             newest_ack: None,
             first_original: None,
             loss: false,
-            constrained: false,
+            constraint: None,
         }
     }
 
@@ -90,9 +112,16 @@ impl Prefix {
                 .is_some_and(|seq| !self.window.has_start_or_paced_sample(sample, seq));
         }
         // 缺片只禁止这个窗口探高。后续必须有新交网的一整窗原片，不能复用旧收据。
-        // 若发现排队增长，整张首图不再探高。不能按幸存原片的吞吐再扣一次重传占用。
+        // 发现排队增长时暂停探高。不能按幸存原片的吞吐再扣一次重传占用。
         if sample.receive_us > sample.send_us.saturating_add(MIN_SPAN_US) {
-            self.constrained = true;
+            let growth_us = sample.receive_us - sample.send_us;
+            self.constraint = Some(Constraint {
+                growth_us: self
+                    .constraint
+                    .as_ref()
+                    .map_or(growth_us, |c| c.growth_us.max(growth_us)),
+                confirm_until: None,
+            });
             // 用同一批包的两端跨度估计排队增长，不需要对齐两地时钟。
             let rate = self.pace.saturating_mul(sample.send_us) / sample.receive_us;
             // 只在首窗的无损原片上区分初始批次串行化与持续积压。
@@ -106,7 +135,7 @@ impl Prefix {
                 self.pace
             };
             self.pace = rate.max(bps).clamp(self.floor, ceiling);
-        } else if !self.constrained && !self.loss {
+        } else if self.may_ramp(now, sample) {
             // 只探下一档。刚起步时同批发出的若干原包不能抬高探测基数。
             self.pace = self
                 .pace
@@ -116,6 +145,22 @@ impl Prefix {
         self.window = Window::default();
         self.since = Some(now);
         self.loss = false;
+    }
+
+    fn may_ramp(&mut self, now: Time, sample: Evidence) -> bool {
+        let Some(c) = &mut self.constraint else {
+            return !self.loss;
+        };
+        let start = if self.loss {
+            None
+        } else {
+            self.window.continuous_start(sample)
+        };
+        if !c.cleared(now, sample, start) {
+            return false;
+        }
+        self.constraint = None;
+        true
     }
 }
 
@@ -273,6 +318,68 @@ mod tests {
         assert_eq!(f.tail_wait(Time(0), 180_000), 0);
         assert_eq!(f.tail_wait(Time(30_000), 180_000), 180_000);
         assert_eq!(f.tail_wait(Time(40_000), 180_000), 180_000);
+    }
+
+    fn paced_window(start: u64, step: u64, seq: u32) -> Vec<PacketResult> {
+        let mut packets = report(start, step);
+        for p in &mut packets {
+            p.sent.seq += seq;
+        }
+        packets
+    }
+
+    #[test]
+    fn queue_drain_requires_an_independent_confirmation_before_ramping() {
+        let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+        f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+        let limited = f.pace;
+        assert!(limited < 960_000);
+        // 20 ms 的扩张后观察到 28 ms 收缩。不能拿压缩批次直接提速。
+        f.observe(Time(600_000), &paced_window(310_000, 3_000, 5));
+        assert_eq!(f.pace, limited);
+        // 新到达的旧在途片不能确认。必须有重新交网的一整窗。
+        f.observe(Time(800_000), &paced_window(500_000, 10_000, 10));
+        assert_eq!(f.pace, limited);
+        f.observe(Time(1_100_000), &paced_window(810_000, 10_000, 15));
+        assert_eq!(f.pace, 2 * limited);
+    }
+
+    #[test]
+    fn delayed_or_missing_confirmation_cannot_clear_the_limit() {
+        let mut missing = paced_window(610_000, 10_000, 10);
+        missing.remove(2);
+        for (now, sample) in [
+            (900_000, missing),
+            (1_320_000, paced_window(610_000, 10_000, 10)),
+        ] {
+            let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+            f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+            let limited = f.pace;
+            f.observe(Time(600_000), &paced_window(310_000, 3_000, 5));
+            f.observe(Time(now), &sample);
+            assert_eq!(f.pace, limited);
+        }
+    }
+
+    #[test]
+    fn stable_slow_or_incomplete_drain_keeps_the_queue_limit() {
+        let mut loss = paced_window(310_000, 3_000, 5);
+        loss[2].recv_time = None;
+        let mut hole = paced_window(310_000, 3_000, 5);
+        hole.remove(2);
+        for sample in [
+            paced_window(310_000, 10_000, 5),
+            paced_window(310_000, 6_000, 5),
+            loss,
+            hole,
+        ] {
+            let mut f = Prefix::new(960_000, 100_000, 30_000_000, 250_000);
+            f.observe(Time(300_000), &paced_window(0, 15_000, 0));
+            let limited = f.pace;
+            f.observe(Time(600_000), &sample);
+            f.observe(Time(900_000), &paced_window(610_000, 10_000, 10));
+            assert_eq!(f.pace, limited);
+        }
     }
 
     #[test]
