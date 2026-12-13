@@ -2011,16 +2011,7 @@ impl MediaSender {
                     self.stats.resend_unsent = self.stats.resend_unsent.saturating_add(1);
                     false
                 }
-                Some(at)
-                    if now.since(at)
-                        < self.resend_after_us().saturating_add(
-                            self.network
-                                .first
-                                .as_ref()
-                                .filter(|p| frame == p.frame)
-                                .map_or(0, |first| first.tail_wait(at, self.rtt_us)),
-                        ) =>
-                {
+                Some(at) if now.since(at) < self.fragment_wait(now, frame, at) => {
                     self.stats.resend_skipped = self.stats.resend_skipped.saturating_add(1);
                     false
                 }
@@ -2069,6 +2060,15 @@ impl MediaSender {
     }
 
     /// 同一个分片两次重传至少隔多久：往返时间加上最近报告的排队延迟。
+    fn fragment_wait(&self, now: Time, frame: u32, sent: Time) -> u64 {
+        let base = self.resend_after_us();
+        self.network
+            .first
+            .as_ref()
+            .filter(|p| frame == p.frame)
+            .map_or(base, |p| p.repair_wait(now, sent, base, self.rtt_us))
+    }
+
     fn resend_after_us(&self) -> u64 {
         let queue = self
             .last_observation()
@@ -5033,6 +5033,40 @@ mod tests {
             .on_feedback_datagram(Time(60_000), &unknown)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn first_fragment_wait_accounts_for_feedback_still_crossing_the_queue() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.rtt_us = 180_000;
+        let mut first = first_delivery::Prefix::for_frame(1, 875_000, 100_000, 30_000_000, 204_586);
+        // 第一批同刻交网。接收时钟有偏移，只有反馈回到发送端的时刻可直接相减。
+        let sent = SentPacket {
+            seq: 2,
+            send_time: Time(112_650),
+            size: 1194,
+            kind: PacketKind::Media,
+            frame: Some(1),
+        };
+        first.submitted(sent);
+        first.observe(
+            Time(465_206),
+            &[crate::cc::report::PacketResult {
+                sent,
+                recv_time: Some(Time(9_352_250)),
+            }],
+        );
+        tx.network.first = Some(first);
+        let wait = tx.fragment_wait(Time(487_618), 1, sent.send_time);
+        assert_eq!(wait, 352_556 + tx.rtt_us);
+        assert_eq!(
+            tx.fragment_wait(Time(487_618), 2, sent.send_time),
+            tx.rtt_us
+        );
+        assert_eq!(
+            tx.fragment_wait(Time(700_000), 1, sent.send_time),
+            2 * tx.rtt_us
+        );
     }
 
     #[test]

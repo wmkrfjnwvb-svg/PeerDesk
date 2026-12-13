@@ -29,10 +29,41 @@ pub(super) struct Prefix {
     originals: Window,
     since: Option<Time>,
     newest_ack: Option<Time>,
+    progress: Option<Progress>,
     first_original: Option<u32>,
     loss: bool,
     constraint: Option<Constraint>,
     grant: Option<Grant>,
+}
+
+/// 首图在途片的回报时钟，所有时刻均来自发送端。只用于推迟重复修复。
+#[derive(Debug)]
+struct Progress {
+    sent: Time,
+    seq: u32,
+    reported: Time,
+}
+
+impl Progress {
+    fn record(last: &mut Option<Self>, now: Time, p: &PacketResult) {
+        let sent = p.sent.send_time;
+        let seq = p.sent.seq;
+        if last
+            .as_ref()
+            .is_none_or(|old| (sent, seq) > (old.sent, old.seq))
+        {
+            *last = Some(Self {
+                sent,
+                seq,
+                reported: now,
+            });
+        }
+    }
+
+    fn turn(&self, now: Time, sent: Time, rtt: u64) -> Option<u64> {
+        (self.sent <= sent && now <= self.reported.plus(rtt))
+            .then(|| self.reported.since(self.sent))
+    }
 }
 
 /// 仅在解除首图积压限速后，允许按新速率发送一个已核实的窗口。
@@ -122,6 +153,17 @@ impl Constraint {
 }
 
 impl Prefix {
+    /// 只在没有后继原片证明缺口时参考刚刚实际经历的反馈时长。
+    /// 合批、迟报都可能拉长一次样本，额外修正不超过一轮往返。
+    pub fn repair_wait(&self, now: Time, sent: Time, base: u64, rtt: u64) -> u64 {
+        let tail = self.tail_wait(sent, rtt);
+        let observed = self.progress.as_ref().and_then(|p| p.turn(now, sent, rtt));
+        let turn = observed
+            .unwrap_or(base)
+            .clamp(base, base.saturating_add(tail));
+        turn.saturating_add(tail)
+    }
+
     /// 复用 6a763df 的尾片判断。收到更晚交网的原包才有缺洞证据，末尾最多再等一次往返。
     pub fn tail_wait(&self, sent: Time, rtt: u64) -> u64 {
         if self.newest_ack.is_some_and(|at| at > sent) {
@@ -149,6 +191,7 @@ impl Prefix {
             originals: Window::default(),
             since: None,
             newest_ack: None,
+            progress: None,
             first_original: None,
             loss: false,
             constraint: None,
@@ -210,6 +253,7 @@ impl Prefix {
             }
             self.originals.reported(now, std::slice::from_ref(p));
             if p.recv_time.is_some() {
+                Progress::record(&mut self.progress, now, p);
                 self.newest_ack = self.newest_ack.max(Some(p.sent.send_time));
             }
             if self.since.is_some_and(|t| p.sent.send_time <= t) {
