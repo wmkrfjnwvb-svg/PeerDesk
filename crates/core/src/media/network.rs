@@ -96,6 +96,10 @@ impl Network {
                 let current = self.frame_observation();
                 if let Some(new) = current.filter(|s| Some(*s) != previous) {
                     self.recovery.observe(new);
+                    #[cfg(feature = "h264-arrival-ceiling")]
+                    if let Some(bps) = self.estimator.arrival_ceiling(new.frame) {
+                        self.recovery.note_ceiling(new, bps);
+                    }
                 }
                 if let Some(bps) = self.recovery.report(now, &packets) {
                     self.estimator.on_recovery_bound(bps);

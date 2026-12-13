@@ -122,7 +122,20 @@ struct Span {
 impl Span {
     #[cfg(feature = "h264-arrival-ceiling")]
     fn arrival_ceiling(&self) -> Option<u64> {
-        None
+        if self.known_total?.get() != self.arrived
+            || self.arrived != self.sent
+            || self.arrived < MIN_ARRIVED_TO_RAISE
+            || self.first_send? != self.last_send?
+            || self.received.saturating_add(self.first_size) < MIN_LENGTH
+        {
+            return None;
+        }
+        let elapsed = self.last_recv?.since(self.first_recv?);
+        // 不计最早抵达的原片，收端时间差补足一档量化误差。
+        (elapsed >= MIN_SPAN_US).then(|| {
+            self.received.saturating_mul(8_000_000)
+                / elapsed.saturating_add(crate::cc::report::DELTA_UNIT_US)
+        })
     }
     fn sent_at(&mut self, now: Time, pace: u64, size: u32) {
         if self.sent == 0 {
@@ -225,6 +238,8 @@ pub struct FrameCc {
     frame_bound: Option<u64>,
     /// 保留原始样本的身份，不受取走测量日志或本报告最大下界影响。
     observed: Option<FrameObservation>,
+    #[cfg(feature = "h264-arrival-ceiling")]
+    arrived_bps: Option<u64>,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
@@ -258,6 +273,8 @@ impl FrameCc {
             probe_results: Vec::new(),
             frame_bound: None,
             observed: None,
+            #[cfg(feature = "h264-arrival-ceiling")]
+            arrived_bps: None,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             jitter_us: 0,
@@ -528,6 +545,10 @@ impl FrameCc {
             }
             Sample::AtLeast(b) => (b, FrameEvidence::Unconfirmed),
         };
+        #[cfg(feature = "h264-arrival-ceiling")]
+        {
+            self.arrived_bps = span.arrival_ceiling();
+        }
         self.observed = Some(FrameObservation {
             frame,
             sent_at,
@@ -732,6 +753,13 @@ impl RateEstimator for FrameCc {
 
     fn on_tick(&mut self, now: Time) {
         self.finish_probes(now);
+    }
+
+    #[cfg(feature = "h264-arrival-ceiling")]
+    fn arrival_ceiling(&self, frame: u32) -> Option<u64> {
+        self.observed
+            .filter(|s| s.frame == frame)
+            .and(self.arrived_bps)
     }
 
     fn frame_observation(&self) -> Option<FrameObservation> {

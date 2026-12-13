@@ -29,6 +29,18 @@ impl Window {
         };
     }
 
+    #[cfg(feature = "h264-arrival-ceiling")]
+    pub fn note_ceiling(&mut self, sample: FrameObservation, bps: u64) {
+        if sample.kind == FrameEvidence::Unconfirmed
+            && bps > self.peak
+            && self.path_start.is_none_or(|start| sample.sent_at > start)
+        {
+            self.peak = bps;
+            self.drop_at = None;
+            self.gaps.clear();
+        }
+    }
+
     pub fn observe(&mut self, sample: FrameObservation) {
         if sample.kind == FrameEvidence::Unconfirmed
             || self.path_start.is_some_and(|start| sample.sent_at <= start)

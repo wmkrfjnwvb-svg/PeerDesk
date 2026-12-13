@@ -757,7 +757,13 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     /// 发出了一个包（含重传、探测）。
     fn on_sent(&mut self, _now: Time, _packet: &SentPacket) {}
 
-    /// 旧路径容量经过实际交网间隔再次验证的下界。
+    /// 同批实收上限仅供后续复核，不能替代原片速率样本。
+    #[cfg(feature = "h264-arrival-ceiling")]
+    fn arrival_ceiling(&self, _frame: u32) -> Option<u64> {
+        None
+    }
+
+    /// 同路径先前容量经过实际交网间隔再次验证的下界。
     #[cfg(feature = "h264-restored-capacity")]
     fn on_recovery_bound(&mut self, _bps: u64) {}
 
