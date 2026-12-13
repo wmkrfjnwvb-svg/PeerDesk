@@ -1911,6 +1911,14 @@ impl MediaSender {
         if !requested {
             return Err(Error::Inconsistent("补确认没有对应的在途请求"));
         }
+        // 补确认只能解除等待。任何未确认的前序帧仍由普通反馈或自己的期限结算。
+        if self
+            .flight
+            .frames()
+            .any(|f| f.id <= receipt.floor && !receipt.confirms(f.id))
+        {
+            return Err(Error::Inconsistent("补确认没有覆盖未结算的前序帧"));
+        }
         if self.flight.contains(receipt.floor) {
             self.touch(now);
             self.acknowledge(now, &receipt);
