@@ -44,6 +44,10 @@ data class UiState(
     val advancedOpen: Boolean = false,
 
     // 会话
+    val hostViewOnly: Boolean? = null,
+    val localViewOnly: Boolean = false,
+    val authenticated: Boolean = false,
+    val input: InputGrant? = null,
     val route: Route = Route.Unknown,
     val peer: CoreEvent.Peer? = null,
     val quality: CoreEvent.Quality? = null,
@@ -80,11 +84,14 @@ data class UiState(
 ) {
     // QUIC 握手仅表示链路已通。收到 Peer 后才能开始操作桌面。
     val connected: Boolean get() = peer != null
-    internal fun routeReady(path: Route) = copy(route = path)
+    internal fun routeReady(path: Route) = copy(route = path, authenticated = false, hostViewOnly = null).resetInput(0)
+    internal fun retrying(event: CoreEvent.Reconnecting) =
+        copy(reconnecting = event, authenticated = false, hostViewOnly = null).resetInput(0)
 
-    internal fun acceptPeer(verified: CoreEvent.Peer) = copy(
+    internal fun acceptPeer(verified: CoreEvent.Peer, now: Long = 0L) = copy(
+        authenticated = true,
         peer = verified, reconnecting = null, recent = RecentDevices.record(recent, this, verified),
-    )
+    ).resetInput(now)
 
     internal fun failure(reason: Reason, text: String): EndNotice =
         if (connected) EndNotice.Ended(reason, text) else EndNotice.ConnectFailed(reason, text)
@@ -141,7 +148,6 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     private var nextRippleId = 0L
 
     @Volatile private var session: NativeSession? = null
-    private val bar = ShortcutBarState()
 
     @Volatile private var userDisconnect = false
     @Volatile private var backgroundEnd = false
@@ -180,7 +186,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     // Rust 在握手验证后才发 Peer。失败的尝试不能覆盖上一次可用的设备和凭据。
     private fun authenticated(peer: CoreEvent.Peer) {
         val established = _ui.value.connected
-        _ui.update { it.acceptPeer(peer) }
+        inputBoundary { it.acceptPeer(peer, SystemClock.uptimeMillis()) }
         // 中继升级到直连、断线重连时也会再次收到 Peer。
         if (established) return
         val state = _ui.value
@@ -202,8 +208,8 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 phase = Phase.Session, notice = null, route = Route.Unknown,
                 peer = null, quality = null, reconnecting = null, coreNotice = null,
-                buttonsDown = emptySet(), view = ViewState(), locked = emptySet(),
-            )
+                view = ViewState(),
+            ).endInput()
         }
     }
 
@@ -213,11 +219,9 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     fun startSession(surface: Surface, slopPx: Float, notchPx: Float) {
         if (session != null || _ui.value.phase != Phase.Session) return
         val s = _ui.value
-        synchronized(heldButtons) { heldButtons.clear() }
         userDisconnect = false
         backgroundEnd = false
         stopRequestedAt = 0L
-        bar.reset()
         backTracker.reset()
         val dataDir = getApplication<Application>().filesDir.absolutePath
         val h = Native.start(dataDir, s.server.trim(), s.code, s.password, surface, slopPx, notchPx)
@@ -263,14 +267,15 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
                 phase = Phase.Connect, notice = notice, quality = null,
                 password = if (it.rememberPassword || (it.peer == null && !backgroundEnd)) it.password else "",
                 peer = null, reconnecting = null, coreNotice = null,
-            )
+            ).endInput()
         }
     }
 
     private fun handleEvent(ev: CoreEvent) {
         when (ev) {
             is CoreEvent.Connected ->
-                _ui.update { it.routeReady(ev.route) }
+                inputBoundary { it.routeReady(ev.route) }
+            is CoreEvent.ViewOnly -> inputBoundary { it.hostRestriction(ev.restricted, SystemClock.uptimeMillis()) }
             is CoreEvent.Peer -> authenticated(ev)
             is CoreEvent.Quality -> {
                 _ui.update { s ->
@@ -284,10 +289,37 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 pushView()
             }
-            is CoreEvent.Reconnecting -> _ui.update { it.copy(reconnecting = ev) }
+            is CoreEvent.Reconnecting -> inputBoundary { it.retrying(ev) }
             is CoreEvent.Notice -> _ui.update { it.copy(coreNotice = ev) }
             is CoreEvent.Ended -> Unit
         }
+    }
+
+    /** 和主线程输入互斥，防止一组按键或触摸跨过权限边界。 */
+    @Synchronized
+    private fun inputBoundary(change: (UiState) -> UiState) {
+        _ui.update(change)
+        pushView()
+    }
+
+    @Synchronized
+    fun changeViewOnly(enabled: Boolean): Boolean {
+        val ns = session ?: return false
+        val next = _ui.value.requestViewOnly(enabled, SystemClock.uptimeMillis(), ns::viewOnly) ?: return false
+        // 事件线程可同时更新画面统计。只合并本次切换改变的输入状态，JNI 请求只执行一次。
+        inputBoundary { s ->
+            if (session !== ns) s else s.copy(localViewOnly = next.localViewOnly).replaceInput(next.input)
+        }
+        return session === ns
+    }
+
+    private inline fun withInput(grant: InputGrant, send: (NativeSession) -> Unit) = synchronized(this) {
+        if (_ui.value.acceptsInput(grant)) session?.let(send)
+    }
+
+    fun browse(factor: Float, cx: Float, cy: Float, dx: Float, dy: Float) {
+        _ui.update { it.browse(factor, cx, cy, dx, dy) }
+        pushView()
     }
 
     /** 用户点 Disconnect。 */
@@ -332,8 +364,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 触摸层交来的：按下/抬起/取消逐根走 touch，同一个 ACTION_MOVE 里所有手指的移动一起走 moves。 */
-    fun forwardTouch(touches: List<TouchOp>, moves: List<TouchOp>, tMs: Long) {
-        val ns = session ?: return
+    fun forwardTouch(grant: InputGrant, touches: List<TouchOp>, moves: List<TouchOp>, tMs: Long) = withInput(grant) { ns ->
         val ops = ArrayList<ViewOp>()
         touches.forEach { ops += parseViewOps(ns.touch(it.id, it.phase, it.x, it.y, tMs)) }
         if (moves.isNotEmpty()) {
@@ -362,8 +393,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         return trace.toJsonLines(density, s.containerW, s.containerH)
     }
 
-    fun tick() {
-        val ns = session ?: return
+    fun tick(grant: InputGrant) = withInput(grant) { ns ->
         applyViewOps(parseViewOps(ns.tick(SystemClock.uptimeMillis())))
     }
 
@@ -410,8 +440,9 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
      * 界面报告键盘状态：visibleBottom 是可见区域的下沿（键盘顶，有快捷键栏时是它的顶），键盘没弹出传 null。
      * 弹出时顶起量按 [imeShiftOnOpen]，之后（键盘高度变化）按 [imeShiftOnNewPoint]，关闭回 0。
      */
-    fun onImeChanged(visibleBottom: Float?) {
+    fun onImeChanged(grant: InputGrant, visibleBottom: Float?) {
         _ui.update { s ->
+            if (!s.acceptsInput(grant)) return@update s
             if (visibleBottom == null) return@update if (s.imeVisibleBottom == null && s.imeShift == 0f) s
             else s.copy(imeVisibleBottom = null, imeShift = 0f)
             val p = s.inputPoint
@@ -463,7 +494,7 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun pointAtTip(ns: NativeSession? = session, s: UiState = _ui.value) {
-        if (ns == null || !s.mouseExpanded) return
+        if (ns == null || s.input == null || !s.mouseExpanded) return
         s.vmouse?.let { ns.pointAt(it.tipX, it.tipY) }
     }
 
@@ -472,18 +503,18 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 触摸层认出的鼠标动作。 */
-    fun onMouseEvent(e: MouseEvent) {
+    fun onMouseEvent(grant: InputGrant, e: MouseEvent) = withInput(grant) { ns ->
         when (e) {
             is MouseEvent.ButtonDown -> {
                 pointAtTip() // 先把光标放到箭头尖，再按键
-                mouseButton(e.index, true)
+                mouseButton(ns, e.index, true)
                 // 按下时尖上冒一个水波；左键按下的位置也是输入位置
                 _ui.value.vmouse?.let { m ->
                     addRippleAt(m.tipX, m.tipY, e.index)
                     if (e.index == 0) setInputPoint(_ui.value.shownRect, m.tipX, m.tipY)
                 }
             }
-            is MouseEvent.ButtonUp -> mouseButton(e.index, false)
+            is MouseEvent.ButtonUp -> mouseButton(ns, e.index, false)
             is MouseEvent.Move -> {
                 _ui.update { s ->
                     val z = s.mouseSizes ?: return@update s
@@ -525,13 +556,9 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private val heldButtons = HashSet<Int>()
-
     /** 屏幕上的左键（0）、右键（1）。重复的按下/抬起不转发。 */
-    fun mouseButton(index: Int, down: Boolean) {
-        val ns = session ?: return
-        val changed = synchronized(heldButtons) { if (down) heldButtons.add(index) else heldButtons.remove(index) }
-        if (!changed) return
+    private fun mouseButton(ns: NativeSession, index: Int, down: Boolean) {
+        if ((index in _ui.value.buttonsDown) == down) return
         _ui.update { it.copy(buttonsDown = if (down) it.buttonsDown + index else it.buttonsDown - index) }
         ns.button(index, down)
     }
@@ -583,36 +610,34 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
 
     // —— 键盘 ——
 
-    private fun send(actions: List<KeyAction>) {
-        val ns = session ?: return
-        actions.forEach { ns.key(it.keycode, it.down) }
-        _ui.update { it.copy(locked = ModKey.entries.filter(bar::isLocked).toSet()) }
+    private fun send(grant: InputGrant, actions: (ShortcutBarState) -> List<KeyAction>) = withInput(grant) { ns ->
+        actions(grant.shortcuts).forEach { ns.key(it.keycode, it.down) }
+        _ui.update { it.copy(locked = ModKey.entries.filter(grant.shortcuts::isLocked).toSet()) }
     }
 
-    fun toggleModifier(m: ModKey) {
-        bar.toggle(m)
-        send(emptyList())
+    fun toggleModifier(grant: InputGrant, m: ModKey) = send(grant) { it.toggle(m); emptyList() }
+
+    fun pressKey(grant: InputGrant, keycode: Int) = send(grant) { it.press(keycode) }
+
+    fun shortcut(grant: InputGrant, keycode: Int) = send(grant) {
+        ShortcutBarState.shortcut(_ui.value.peerOs, keycode)
     }
-
-    /** 快捷键栏上的普通键。 */
-    fun pressKey(keycode: Int) = send(bar.press(keycode))
-
-    fun shortcut(keycode: Int) = send(ShortcutBarState.shortcut(_ui.value.peerOs, keycode))
 
     /** 软键盘提交的文字。 */
-    fun typeText(text: String) {
-        val ns = session ?: return
-        if (text.isEmpty()) return
-        val keys = bar.typed(text)
+    fun typeText(grant: InputGrant, text: String) = withInput(grant) { ns ->
+        if (text.isEmpty()) return@withInput
+        val keys = grant.shortcuts.typed(text)
         if (keys == null) ns.text(text) else keys.forEach { ns.key(it.keycode, it.down) }
-        _ui.update { it.copy(locked = ModKey.entries.filter(bar::isLocked).toSet()) }
+        _ui.update { it.copy(locked = ModKey.entries.filter(grant.shortcuts::isLocked).toSet()) }
     }
 
-    /** 软键盘上的退格、回车等（带上锁住的修饰键）。 */
-    fun softKey(keycode: Int) = pressKey(keycode)
-
-    /** 外接键盘：原样转发，返回核心认不认识。 */
-    fun hardwareKey(keycode: Int, down: Boolean): Boolean = session?.key(keycode, down) ?: false
+    /** 外接键盘：只转发本轮控制期间按下的键。 */
+    @Synchronized
+    fun hardwareKey(keycode: Int, down: Boolean, downTime: Long): Boolean {
+        val grant = _ui.value.input ?: return false
+        if (!grant.acceptsKey(downTime)) return false
+        return session?.key(keycode, down) ?: false
+    }
 
     val sessionActive: Boolean get() = session != null
 

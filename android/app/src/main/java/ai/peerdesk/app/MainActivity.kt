@@ -58,7 +58,7 @@ class MainActivity : ComponentActivity() {
         if (vm.sessionActive && event.keyCode !in SYSTEM_KEYS &&
             (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
         ) {
-            if (vm.hardwareKey(event.keyCode, event.action == KeyEvent.ACTION_DOWN)) return true
+            if (vm.hardwareKey(event.keyCode, event.action == KeyEvent.ACTION_DOWN, event.downTime)) return true
         }
         return super.dispatchKeyEvent(event)
     }

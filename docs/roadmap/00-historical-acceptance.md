@@ -1,6 +1,6 @@
 # 主线历史修复交接 · 2026-12-13
 
-**原来失败的 9 项在候选上已通过，严格验收仍未通过。** 代码在 [v1-codex-accept-green-combined](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/v1-codex-accept-green-combined)，复验版本 [908b0e90](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/908b0e90de3b900e484c18c11eed11b8549ed03c)，基于 `v1-codex` 的 `dcc89f41`。主线本轮只收文档和测量记录。候选没有合入 [08 仅观看](08-acceptance.md)。接手时请直接使用合并候选，避免重复摘取下表中的提交。
+**原来失败的 9 项在候选上已通过，严格验收仍未通过。** 代码在 [v1-codex-accept-green-combined](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/v1-codex-accept-green-combined)，复验版本 [908b0e90](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/908b0e90de3b900e484c18c11eed11b8549ed03c)，基于 `v1-codex` 的 `dcc89f41`。**[08 仅观看](08-acceptance.md)已单独合入主线。** 本页的修复候选未包含 08，主线未合入本候选。接手时请直接使用合并候选，避免重复摘取下表中的提交。
 
 ## 哪些分支要保留
 
@@ -132,4 +132,4 @@ cargo build --locked --release -p peerdesk-e2e --example batch -j2
 
 1. 从[历史分叉记录](00-baseline-history.md)的 `ms-02683 / 4` 和 `ms-05729 / 11` 开始，逐包核对第一处到达报告、在途结算、发帧与显示分歧。保留真实乱序样本，分别证明统计差异和传输行为变化。检查任何重传改动时带上 `ms-05729 / 2`，避免重新引入过期参考帧抢发。
 2. 在同一候选上补齐默认 E2E、两组严格比较、首图与持续体验、原有专项回放和跨平台验收。缺行、错误、任何一项下降均禁止合并。当前未触发打包或真机任务。
-3. 历史门槛全部通过后，才用通过的主线单独复验 08。发现回退时保留对应的输入、提交和首个分歧，从已知版本开新工作树复现。当前主线没有产品代码需要回退。
+3. 非网络算法功能可独立验收和合并。历史修复接入时，以含 08 的最新主线作为合入前对照，同时保留冻结基准。核对双方共同改动文件和权限断言，发现回退时保留输入、提交和首个分歧，从已知版本开新工作树复现。

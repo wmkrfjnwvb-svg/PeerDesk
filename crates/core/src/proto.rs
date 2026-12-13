@@ -504,12 +504,17 @@ impl Purpose {
     pub const TERMINAL: Purpose = Purpose(1 << 1);
     /// 文件管理和文件传输。
     pub const FILES: Purpose = Purpose(1 << 2);
+    /// 仅被控端在 Accept 中标记只读画面。旧控制端忽略第 4 位，照常解码画面。
+    pub const VIEW_ONLY: Purpose = Purpose(Self::PICTURE.0 | (1 << 4));
     /// 认识的位。
     const KNOWN: u8 = 0b111;
 
     /// 按线上的字节读：不认识的位丢掉，一个认识的位都没有时是默认用途。
     #[must_use]
     pub const fn from_bits(bits: u8) -> Self {
+        if bits == Self::VIEW_ONLY.0 {
+            return Self::VIEW_ONLY;
+        }
         let known = bits & Self::KNOWN;
         if known == 0 {
             Self::PICTURE
@@ -534,6 +539,9 @@ impl Purpose {
     /// 其他的要包含对应的位。
     #[must_use]
     pub const fn covers(self, need: Purpose) -> bool {
+        if self.0 == Self::VIEW_ONLY.0 || need.0 == Self::VIEW_ONLY.0 {
+            return self.0 == need.0;
+        }
         self.picture() || self.has(need)
     }
 

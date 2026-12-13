@@ -1162,4 +1162,124 @@ mod tests {
         assert!(why.contains("升级"), "{why}");
         assert_eq!(summarize("删除", 2, &[]), Reply::Done);
     }
+
+    #[test]
+    fn empty_dirs_reports_scan_errors_and_caps_the_merged_reply() {
+        let root = sandbox("empty-reply");
+        std::fs::create_dir(root.join("first")).unwrap();
+        std::fs::create_dir(root.join("last")).unwrap();
+        // 每个条目单独扫描时均未超限，合并后才超限。重复请求避免创建几千个目录。
+        let mut selected = vec!["first".to_owned(); MAX_ITEMS];
+        selected.push("last".into());
+        assert_eq!(
+            empty_dirs(&s(&root), &selected),
+            Reply::Dirs(vec!["first".into(); MAX_ITEMS])
+        );
+        let why = failed(empty_dirs(&s(&root), &["missing".into()]));
+        assert!(why.contains("missing"), "{why}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn moving_a_directory_with_a_missing_destination_parent_keeps_the_tree() {
+        let root = sandbox("move-tree");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/keep"), b"original").unwrap();
+        let why = move_one(&root.join("src"), &root.join("missing/src")).unwrap_err();
+        assert_eq!(why, "不存在");
+        assert_eq!(std::fs::read(root.join("src/keep")).unwrap(), b"original");
+        assert!(!root.join("missing").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 真实浏览流上逐次读请求，只替换对端答复。None 模拟回复前对方关流。
+    async fn scripted_reply(host: &Link, reply: Option<Reply>) -> Request {
+        let (mut send, mut recv) = host.accept_stream().await.unwrap();
+        assert_eq!(
+            crate::stream::read_kind(&mut recv).await.unwrap(),
+            StreamKind::Browse
+        );
+        let request = Request::decode(&read_body(&mut recv).await.unwrap()).unwrap();
+        if let Some(value) = reply {
+            write_msg(&mut send, &value.frame().unwrap()).await.unwrap();
+        }
+        send.finish().unwrap();
+        request
+    }
+
+    #[tokio::test]
+    async fn failed_remote_parents_block_descendants_but_not_other_branches() {
+        let (ctrl, host, _c, _h) = crate::files::tests::loopback().await;
+        let dirs = ["a/b/c".into(), "ab".into(), "c".into(), "d".into()];
+        let remote = async {
+            for (name, answer) in [
+                ("a", Some(Reply::Failed("禁止创建".into()))),
+                ("ab", Some(Reply::Done)),
+                ("c", Some(Reply::Ready)),
+                ("d", None),
+            ] {
+                assert_eq!(
+                    scripted_reply(&host, answer).await,
+                    Request::MakeDir {
+                        dir: "/remote".into(),
+                        name: name.into()
+                    }
+                );
+            }
+        };
+        let (failures, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(make_remote_dirs(&ctrl, "/remote", &dirs), remote)
+        })
+        .await
+        .unwrap();
+        assert_eq!(failures.len(), 3);
+        assert_eq!(failures.first(), Some(&dir_failure("a", "禁止创建")));
+        assert_eq!(failures.get(1), Some(&dir_failure("c", "对方的答复不对")));
+        let last = failures.last().unwrap();
+        assert_eq!(last.path, "d/");
+        assert_eq!(last.outcome, Some(Outcome::NotSent));
+        assert!(last
+            .note
+            .as_deref()
+            .is_some_and(|why| why.starts_with("空文件夹没建出来")));
+    }
+
+    #[tokio::test]
+    async fn local_empty_dir_request_preserves_failures_and_never_creates_phantom_dirs() {
+        let (ctrl, host, _c, _h) = crate::files::tests::loopback().await;
+        ctrl.set_peer_caps(Caps::FILE_DIRS);
+        let root = sandbox("empty-failures");
+        let names = ["folder".into()];
+        for (answer, expected) in [
+            (Some(Reply::Failed("没有权限".into())), Some("没有权限")),
+            (Some(Reply::Done), Some("对方的答复不对")),
+            (None, None),
+        ] {
+            let (failures, request) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(
+                        make_local_empty_dirs(&ctrl, "/remote", &names, &root),
+                        scripted_reply(&host, answer)
+                    )
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                request,
+                Request::EmptyDirs {
+                    dir: "/remote".into(),
+                    names: names.to_vec()
+                }
+            );
+            assert_eq!(failures.len(), 1);
+            let failure = failures.first().unwrap();
+            assert_eq!(failure.outcome, Some(Outcome::NotSent));
+            assert_eq!(failure.path, "/");
+            if let Some(why) = expected {
+                assert_eq!(failure, &dir_failure("", why));
+            }
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
 }

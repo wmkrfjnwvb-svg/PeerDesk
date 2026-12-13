@@ -39,3 +39,10 @@
 "Relay" = "中继";
 "Copy on remote computer" = "在远程电脑上复制";
 "Paste on remote computer" = "在远程电脑上粘贴";
+
+"View only" = "仅观看";
+"Resume control" = "恢复控制";
+"View only · host" = "对方仅允许观看";
+"Checking access…" = "正在确认权限…";
+"Couldn’t change session settings" = "未能切换观看模式";
+"OK" = "好";

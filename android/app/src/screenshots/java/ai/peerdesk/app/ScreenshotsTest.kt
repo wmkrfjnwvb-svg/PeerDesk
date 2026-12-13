@@ -105,12 +105,13 @@ class ScreenshotsTest {
         var s = UiState(
             phase = Phase.Session, route = Route.Direct,
             peer = CoreEvent.Peer(PeerOs.Windows, "Office-PC"),
+            authenticated = true, hostViewOnly = false,
             quality = quality(),
             containerW = e.wPx.toFloat(), containerH = e.hPx.toFloat(),
             mouseSizes = e.sizes,
             // 工具条下沿：大约两行（按钮行加状态行）
             toolbarBottom = e.dp(if (landscape) 96f else 104f),
-        ).mod()
+        ).resetInput(0).mod()
         // 和真实流程一样：按边距夹住平移
         s = s.copy(view = clampState(s.view, s.containerW, s.containerH, s.aspect, s.insets))
         return s
@@ -178,15 +179,24 @@ class ScreenshotsTest {
         add(Shot("toolbar-network-unmeasured", "session") { e ->
             Remote(e, session(e) { copy(quality = quality(rtt = 260, lossPermille = 40, kbps = 1200, router = null)) })
         })
+        add(Shot("view-only-host", "session") { e ->
+            Remote(e, session(e) { hostRestriction(true, 0) })
+        })
+        add(Shot("view-only-collapsed", "session") { e ->
+            Remote(e, session(e) { hostRestriction(true, 0).copy(toolbarVisible = false) })
+        })
+        add(Shot("view-only-local", "session") { e ->
+            Remote(e, session(e) { requireNotNull(requestViewOnly(true, 0) { true }) })
+        })
         add(Shot("toolbar-hidden", "session") { e -> Remote(e, session(e) { copy(toolbarVisible = false) }) })
         add(Shot("reconnecting", "session") { e ->
-            Remote(e, session(e) { copy(reconnecting = CoreEvent.Reconnecting(2, "connection lost：10 秒没有收到对端的数据", Reason.NetworkLost)) })
+            Remote(e, session(e) { retrying(CoreEvent.Reconnecting(2, "connection lost：10 秒没有收到对端的数据", Reason.NetworkLost)) })
         })
         add(Shot("reconnecting-device-offline", "session") { e ->
-            Remote(e, session(e) { copy(reconnecting = CoreEvent.Reconnecting(3, "连接失败：设备不在线", Reason.DeviceOffline)) })
+            Remote(e, session(e) { retrying(CoreEvent.Reconnecting(3, "连接失败：设备不在线", Reason.DeviceOffline)) })
         })
         add(Shot("connecting-no-picture", "session") { e ->
-            Remote(e, session(e) { copy(code = "123456789", quality = null, peer = null, route = Route.Unknown) }, placeholder = false)
+            Remote(e, session(e) { copy(code = "123456789", quality = null, peer = null, route = Route.Unknown).endInput() }, placeholder = false)
         })
         add(Shot("verifying-access", "session") { e ->
             Remote(e, session(e) { copy(code = "123456789", quality = null, peer = null) }, placeholder = false)

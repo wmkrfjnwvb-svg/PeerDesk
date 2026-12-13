@@ -114,4 +114,10 @@
     <string name="recent_select">Use this device</string>
     <string name="recent_more">More options for %1$s</string>
     <string name="recent_remove">Remove from recent devices</string>
+    <string name="view_only">View only</string>
+    <string name="view_only_host">View only · Set by host</string>
+    <string name="view_only_pending">Waiting for input permission</string>
+    <string name="view_only_failed">Couldn’t switch modes. Try again.</string>
+    <string name="view_only_resume">Resume control</string>
+    <string name="view_only_active">View only · Tap the eye to resume control</string>
 </resources>

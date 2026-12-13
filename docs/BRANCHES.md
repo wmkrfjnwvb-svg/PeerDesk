@@ -16,14 +16,14 @@
 
 ## 2026-12-13 验收分支补记
 
-以下分支晚于上面的 188 个分支快照，单列记录，均未合入主线。各分支保留供复现。表中的代码提交与后续文档提交分开标注。
+以下分支单列于此前的 188 个分支快照之外。08 已合并，历史修复仍独立。最新功能进度见[00–12 验收表](roadmap/integration.md)。各分支保留供复现。表中的代码提交与后续文档提交分开标注。
 
 |分支|固定提交与用途|
 |---|---|
 |`v1-codex-accept-green-combined`|代码 `908b0e90`，文档 [1feda995](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/1feda9951b297fbe418b0352fa372be64b50e1b9)。[主线历史修复、门槛和复验](roadmap/00-historical-acceptance.md)|
 |`v1-codex-accept-green`、`v1-codex-accept-green-reference`、`v1-codex-accept-green-timeout`、`v1-codex-accept-green-coverage`|依次为 `cf5c6d35`、`01f57c20`、`a054ea9b`、`3d552ee3`，分别处理升档与首图、参考帧顺序、修复时限、通用回归。均已包含在上面的候选内|
 |`v1-codex-accept-green-probe`|`5a347691` 探测实验，逐项比较失败，未纳入候选|
-|`v1-codex-accept-view`|代码 `fc284b47`，文档 [3b64377a](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/3b64377a2d308bf61aeb7e989b115f5ce1388b92)。[08 仅观看交接](roadmap/08-acceptance.md)，独立等待验收|
+|`v1-codex-accept-view`|代码 `fc284b47`，文档 [3b64377a](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/3b64377a2d308bf61aeb7e989b115f5ce1388b92)。[08 仅观看交接](roadmap/08-acceptance.md)，**已合并**，待跨版本及真机验收|
 
 ## 按主题查找
 
@@ -204,7 +204,7 @@
 |`v1-codex-wallpaper`<br>[`f4bbd0c0e`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/f4bbd0c0ef0165f6eb334adba7691b6623546a7e)|未合入|**隐藏壁纸**。按平台能力管理会话期间的临时修改和恢复|[在分享画面中隐藏 X11 根窗口壁纸](roadmap/07-wallpaper.md)|需检查多会话、退出和用户期间自行修改|
 |`v1-codex-wallpaper-mac`<br>[`3b895c7c0`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/3b895c7c05d94a2b580b34aed4ec873dc9d0446b)|未合入|**macOS 壁纸**。区分显示器与原壁纸，按会话恢复|[macOS 共享画面隐藏壁纸的边界与…](roadmap/07-wallpaper-mac.md)|已有离线核对，需多桌面和实际权限复验|
 |`v1-codex-wallpaper-windows`<br>[`8c35a97b2`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/8c35a97b2fc85d642d6cec4d4d5861d58a9bd082)|未合入|**Windows 壁纸**。保存环境并在终止时按持有状态恢复|[Windows 共享画面隐藏部分壁纸](roadmap/07-wallpaper-windows.md)|需真实多屏、多会话和异常断开验收|
-|`v1-codex-view-only`<br>[`59d1d3a15`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/59d1d3a153d1158098b5137b0052eade6739ce03)|未合入|**只观看入口**。停止转发控制输入，切换时释放已按下的键鼠|[桌面远控窗口的仅观看开关](roadmap/08-view-only.md)|控制端本地暂停不提供被控端强制隔离|
+|`v1-codex-view-only`<br>[`59d1d3a15`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/59d1d3a153d1158098b5137b0052eade6739ce03)|已随 08 合入|**只观看入口**。停止转发控制输入，切换时释放已按下的键鼠|[桌面远控窗口的仅观看开关](roadmap/08-view-only.md)|控制端本地暂停不提供被控端强制隔离|
 |`v1-codex-host-view-only`<br>[`4b7ce101f`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/4b7ce101f988b66bbe079682c745b631bacdabcb)|未合入|**强制观看**。被控端按本机策略拒绝输入、文件和工具旁路|[被控端强制仅观看](roadmap/08-host-view-only.md)|有拒绝用例，需核查独立服务与新旧客户端|
 |`v1-codex-mobile-view`<br>[`20d96f8b7`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/20d96f8b73c9a27a6c16a8630abf7c98d792be74)|未合入|**手机内核**。在 Rust 会话层处理选屏、观看和解码缓冲代际|[手机端显示偏好和仅观看的端到端接线](roadmap/03-mobile-core.md)<br>[手机切屏的连接、权限与画面交接](roadmap/06-mobile.md)|旧缓冲只归还，待原生端连通和掉线复测|
 |`v1-codex-android-view`<br>[`2c3265cbf`](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/2c3265cbf1b29b85311e4aa8fea7b2e2d40f402f)|未合入|**Android 会话助手**。设备偏好、切屏和观看共用会话状态，首画面前保护输入|[Android 浮动助手按被控设备记忆](roadmap/03-android-per-peer.md)<br>[Android 首次画面和重连](roadmap/02-android-first.md)<br>[Android 切换远程屏幕](roadmap/06-android-view.md)<br>[Android 仅观看](roadmap/08-android-view.md)|离线回归已有记录，真机验旋转、重连和触屏|

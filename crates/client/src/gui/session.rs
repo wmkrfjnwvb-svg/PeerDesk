@@ -3,6 +3,10 @@
 //! 界面线程和会话线程之间只有通道：会话线程发事件过来并请求重绘，界面每帧取走；
 //! 界面通过句柄发输入、断开或停止。句柄被丢弃时会话自己结束。
 
+mod view_clipboard;
+mod view_mode;
+pub(super) use view_mode::ViewMode;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -38,7 +42,7 @@ use super::form::Target;
 use super::host_slots::{Arrive, Gone, Slot, Slots};
 use super::relay::{AskSlot, Asked};
 use super::settings::RelayPolicy;
-use crate::local::{check_local_in, local_input, local_screen_in, Tap};
+use crate::local::{check_local_in, host_input, local_screen_in, Tap};
 use crate::remote::{
     join_cluster, registration_error_is_transient, runtime, session, stay_registered_with,
 };
@@ -276,6 +280,8 @@ pub enum HostEvent {
 /// 界面和被控端线程共享的东西。
 #[derive(Debug)]
 struct HostShared {
+    view_only: bool,
+    changing_permissions: AtomicBool,
     auth: Mutex<Auth>,
     kicked: AtomicBool,
     tap: Arc<Tap>,
@@ -303,6 +309,14 @@ impl HostHandle {
     /// 断开当前的控制端，继续等待下一个。
     pub fn kick(&self) {
         self.shared.kicked.store(true, Ordering::Relaxed);
+    }
+
+    /// 切换权限必须连同文件和终端连接一起关掉，旧会话不能继承新权限。
+    pub(super) fn stop_for_permission_change(&self) {
+        self.shared
+            .changing_permissions
+            .store(true, Ordering::Release);
+        self.stop();
     }
 
     /// 换密码。只影响之后的连接。
@@ -333,13 +347,21 @@ impl Drop for HostHandle {
 
 /// 开始作为被控端等待连接。
 pub fn start_host(config: HostConfig, password: &str, repaint: Repaint) -> HostHandle {
-    start_host_with(config, Auth::Password(password.into()), repaint)
+    let view_only = super::host_view_only::enabled(&config.data_dir);
+    start_host_with(config, Auth::Password(password.into()), view_only, repaint)
 }
 
-pub(super) fn start_host_with(config: HostConfig, auth: Auth, repaint: Repaint) -> HostHandle {
+pub(super) fn start_host_with(
+    config: HostConfig,
+    auth: Auth,
+    view_only: bool,
+    repaint: Repaint,
+) -> HostHandle {
     let (tx, events) = mpsc::channel();
     let (stop, stop_rx) = watch::channel(false);
     let shared = Arc::new(HostShared {
+        view_only,
+        changing_permissions: AtomicBool::new(false),
         auth: Mutex::new(auth),
         kicked: AtomicBool::new(false),
         tap: Arc::default(),
@@ -420,8 +442,8 @@ async fn host_main(
     mut stop: watch::Receiver<bool>,
     ev: Emitter<HostEvent>,
 ) -> Result<(), NetError> {
-    // 没有权限就不提供远程：先确认屏幕和键鼠都能用，再开始监听。
-    if let Err(why) = check_local_in(&config.data_dir) {
+    // 没有权限就不提供远程：仅观看时只检查屏幕，控制模式另检查键鼠，再开始监听。
+    if let Err(why) = check_local_in(&config.data_dir, shared.view_only) {
         ev.send(HostEvent::Unavailable(why));
         return Ok(());
     }
@@ -551,6 +573,16 @@ async fn host_main(
             }
         }
     }
+    if shared.changing_permissions.load(Ordering::Acquire) {
+        // 先断开所有连接，再等正常收尾释放按住的键和鼠标。超时才取消任务。
+        for node in &nodes {
+            node.close();
+        }
+        let _ = tokio::time::timeout(RELEASE_WAIT, async {
+            while serving.running.join_next().await.is_some() {}
+        })
+        .await;
+    }
     serving.running.shutdown().await;
     close_nodes(&nodes).await;
     Ok(())
@@ -646,8 +678,7 @@ impl Serving<'_> {
         let mut opts = HostOptions {
             record: crate::diag_record::setup(&self.data_dir),
             limiter: Arc::clone(&self.limiter),
-            clipboard: system_clipboard(Box::new(|_| {})),
-            audio: SYSTEM_AUDIO.0(),
+            view_only: self.shared.view_only,
             name: crate::local::device_name(),
             ..HostOptions::new(
                 session(self.identity, self.policy, auth),
@@ -655,24 +686,28 @@ impl Serving<'_> {
                 self.data_dir.join("received"),
             )
         };
-        // 远程重启、关机：执行器在这里（也只在这里）装上；开关是进程里共用的那一个，界面改了马上生效
-        opts.power = Some(super::power_host::setup(
-            super::power_host::shipped(),
-            super::power_host::switch(&self.data_dir),
-            super::power_host::comes_back(),
-            {
-                let ev = self.ev.clone();
-                Arc::new(move |action, who| {
-                    ev.send(HostEvent::PowerRequested {
-                        action,
-                        peer: who.to_owned(),
-                    });
-                })
-            },
-        ));
-        // 终端：每次连接都放行，由“允许远程终端”开关（`TermHost::set_enabled`）实时把关——
-        // 连接建立后才打开开关也能马上用，关掉时正在用的立刻断开（见 gui/terminal/host.rs）。
-        opts.permissions.terminal = true;
+        if !opts.view_only {
+            opts.clipboard = system_clipboard(Box::new(|_| {}));
+            opts.audio = SYSTEM_AUDIO.0();
+            // 远程重启、关机：执行器在这里（也只在这里）装上；开关是进程里共用的那一个，界面改了马上生效
+            opts.power = Some(super::power_host::setup(
+                super::power_host::shipped(),
+                super::power_host::switch(&self.data_dir),
+                super::power_host::comes_back(),
+                {
+                    let ev = self.ev.clone();
+                    Arc::new(move |action, who| {
+                        ev.send(HostEvent::PowerRequested {
+                            action,
+                            peer: who.to_owned(),
+                        });
+                    })
+                },
+            ));
+            // 终端：每次连接都放行，由“允许远程终端”开关（`TermHost::set_enabled`）实时把关——
+            // 连接建立后才打开开关也能马上用，关掉时正在用的立刻断开（见 gui/terminal/host.rs）。
+            opts.permissions.terminal = true;
+        }
         let link = Arc::new(link);
         let (done_tx, done_rx) = watch::channel(false);
         self.table
@@ -776,7 +811,7 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
             return Ok(None);
         }
         let screen = local_screen_in(&ctx.data_dir)?;
-        let input = local_input(Arc::clone(&ctx.shared.tap))?;
+        let input = host_input(Arc::clone(&ctx.shared.tap), ctx.shared.view_only)?;
         Ok(Some((screen, input)))
     };
     let admitted = match host::admit(link, opts, open).await {
@@ -825,6 +860,7 @@ async fn serve_one(link: Arc<peerdesk_net::Link>, opts: HostOptions, ctx: &Ctx) 
 /// 最新一帧画面，界面取走后清空。存解码器给的格式（NV12 或 RGB），界面在显卡上转颜色。
 #[derive(Debug, Default)]
 pub struct FrameSlot {
+    host_view_only: AtomicBool,
     image: Mutex<Option<Picture>>,
     frames: AtomicU64,
     size: AtomicU32,
@@ -880,6 +916,7 @@ pub fn to_color_image(screen: &Screen) -> ColorImage {
 
 #[derive(Clone)]
 struct GuiSink {
+    mode: ViewMode,
     slot: Arc<FrameSlot>,
     repaint: Repaint,
     /// 声音开关（助手里切换，默认关）；重连后的新会话也看同一个开关。
@@ -894,6 +931,13 @@ struct GuiSink {
 type FilesLink = Arc<Mutex<Option<Arc<peerdesk_net::Link>>>>;
 
 impl ScreenSink for GuiSink {
+    fn host_view_only(&mut self, restricted: bool) {
+        self.slot
+            .host_view_only
+            .store(restricted, Ordering::Release);
+        (self.repaint)();
+    }
+
     fn present(&mut self, picture: &Picture) {
         // 只是多一个引用，不拷贝像素、不转颜色
         self.slot.put(picture.clone());
@@ -1025,6 +1069,7 @@ fn test_playback() -> peerdesk_net::audio::PlaybackHandle {
 /// 控制端会话的句柄。丢弃时断开。
 #[derive(Debug)]
 pub struct ViewHandle {
+    mode: ViewMode,
     events: Receiver<ViewEvent>,
     input: tokio::sync::mpsc::Sender<InputEvent>,
     stop: watch::Sender<bool>,
@@ -1108,9 +1153,30 @@ impl ViewHandle {
         self.events.try_iter().collect()
     }
 
-    /// 发一个输入事件。队列满或会话已结束时返回 `false`（事件丢弃）。
+    pub(super) fn view_only(&self) -> bool {
+        self.host_view_only() || self.mode.view_only()
+    }
+
+    pub(super) fn host_view_only(&self) -> bool {
+        self.slot.host_view_only.load(Ordering::Acquire)
+    }
+
+    pub(super) fn toggle_view_only(&self) {
+        if self.host_view_only() {
+            return;
+        }
+        self.mode.toggle(|| {
+            // 即使本地没有按键记录也放开：工具条直发的快捷键不经过输入翻译器。
+            // 若上一次 ReleaseAll 仍占着最后一个位置，此后还没有输入能入队。
+            let _ = self.input.try_send(InputEvent::ReleaseAll);
+        });
+    }
+
+    /// 发一个输入事件。仅观看、队列已满或会话已结束时返回 `false`。
     pub fn send(&self, event: InputEvent) -> bool {
-        self.input.try_send(event).is_ok()
+        !self.host_view_only()
+            && self.mode.can_send(self.input.capacity())
+            && self.input.try_send(event).is_ok()
     }
 
     /// 断开。线程结束时发 [`ViewEvent::Ended`]。
@@ -1161,6 +1227,27 @@ pub fn start_view_for(
     relay: RelayPolicy,
     repaint: Repaint,
 ) -> ViewHandle {
+    start_view_in_mode(
+        purpose,
+        target,
+        password,
+        data_dir,
+        relay,
+        repaint,
+        ViewMode::default(),
+    )
+}
+
+// 手动重试也在后台线程启动前绑定原窗口的模式，避免重连时短暂打开剪贴板。
+pub(super) fn start_view_in_mode(
+    purpose: Purpose,
+    target: Target,
+    password: &str,
+    data_dir: PathBuf,
+    relay: RelayPolicy,
+    repaint: Repaint,
+    mode: ViewMode,
+) -> ViewHandle {
     let (tx, events) = mpsc::channel();
     let (stop, stop_rx) = watch::channel(false);
     let (input, input_rx) = tokio::sync::mpsc::channel(1024);
@@ -1185,6 +1272,7 @@ pub fn start_view_for(
         switch: Arc::clone(&switch),
     };
     let sink = GuiSink {
+        mode: mode.clone(),
         slot: Arc::clone(&slot),
         repaint: Arc::clone(&emitter.repaint),
         sound: sound_rx,
@@ -1204,6 +1292,7 @@ pub fn start_view_for(
     );
     spawn("peerdesk-view", emitter, task, ViewEvent::Ended);
     ViewHandle {
+        mode,
         events,
         input,
         stop,
@@ -1321,6 +1410,7 @@ impl ViewEnv for GuiEnv {
     fn clipboard(&self) -> Option<ClipboardHandle> {
         let ev = self.ev.clone();
         system_clipboard(Box::new(move |note| ev.send(ViewEvent::Clipboard(note))))
+            .map(|board| view_clipboard::guarded(board, self.sink.mode.clone()))
     }
 
     fn audio(&self) -> Option<peerdesk_net::audio::AudioOut> {

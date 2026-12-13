@@ -7,6 +7,7 @@ import org.json.JSONObject
 sealed interface CoreEvent {
     data class Connected(val route: Route, val detail: String) : CoreEvent
     data class Peer(val os: PeerOs, val name: String) : CoreEvent
+    data class ViewOnly(val restricted: Boolean?) : CoreEvent
     data class Quality(
         val rttMs: Int,
         val lossPermille: Int,
@@ -46,6 +47,7 @@ fun parseEvent(line: String?): CoreEvent? {
                 },
                 detail = o.optString("detail"),
             )
+            "view_only" -> CoreEvent.ViewOnly(o.opt("restricted") as? Boolean)
             "peer" -> CoreEvent.Peer(
                 os = when (o.optString("os")) {
                     "Windows" -> PeerOs.Windows

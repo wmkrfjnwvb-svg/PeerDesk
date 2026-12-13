@@ -42,7 +42,7 @@ use super::launch::{Intent, Known, Plan, Quiet, Tool};
 use super::netinfo::lan_addresses;
 use super::open_state::OpenState;
 use super::session::{
-    start_host_with, start_view_for, start_watch, HostConfig, HostEvent, HostHandle, Repaint,
+    start_host_with, start_view_in_mode, start_watch, HostConfig, HostEvent, HostHandle, Repaint,
 };
 use super::settings::ServerSettings;
 use super::state::{HostPhase, Status};
@@ -221,6 +221,8 @@ struct App {
     editor: Editor,
     port: String,
     server: ServerSettings,
+    host_view_only: bool,
+    confirm_view_only: bool,
     device_code: Option<u32>,
     /// 这次开启被控时在服务器上登记失败了（连不上服务器）：不再显示“正在获取设备码”，原因在状态栏。
     register_failed: bool,
@@ -864,7 +866,7 @@ impl App {
         // 权限不全时不能开启被控（关闭总是可以）。
         let enabled = self.access.is_ok()
             && !matches!(self.phase, HostPhase::Stopping | HostPhase::Starting)
-            && (self.guide.ready || self.phase.is_on());
+            && (self.host_ready() || self.phase.is_on());
         let mut toggled = false;
         let badge = match service {
             Some(_) => HostBadge {
@@ -872,10 +874,25 @@ impl App {
                 signal: Signal::Direct,
                 hint: s.unattended_hint,
             },
+            None if self.host_view_only
+                && matches!(
+                    self.phase,
+                    HostPhase::Busy {
+                        established: true,
+                        ..
+                    }
+                ) =>
+            {
+                HostBadge {
+                    label: s.host_view_only_active,
+                    signal: Signal::Direct,
+                    hint: s.host_view_only_hint,
+                }
+            }
             None => host_badge(
                 &self.phase,
                 self.server.server(s).is_ok(),
-                self.guide.ready,
+                self.host_ready(),
                 s,
             ),
         };
@@ -900,6 +917,10 @@ impl App {
                     ui.spacing_mut().item_spacing.x = space::S10;
                     ui.label(text(s.this_pc, font::SUBTITLE, Weight::Semibold));
                     let _ = pill(ui, p, badge.label, badge.signal);
+                    if service.is_none() && self.host_view_only && self.phase.is_on() {
+                        let _ = pill(ui, p, s.view_only, Signal::Relay)
+                            .on_hover_text(s.host_view_only_hint);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if service.is_none() {
                             toggled = toggle(ui, p, &mut on, s.allow_incoming, enabled)
@@ -1597,6 +1618,10 @@ impl App {
         let ctx2 = ctx.clone();
         let ctx3 = ctx.clone();
         let term_host = super::terminal::host::install(&data_dir);
+        let host_view_only = super::host_view_only::enabled(&data_dir);
+        if host_view_only {
+            term_host.set_enabled(false);
+        }
         let mut terminal = super::terminal_window::TerminalWindow::new(
             s,
             Arc::new(move || ctx3.request_repaint()),
@@ -1656,6 +1681,8 @@ impl App {
             focus_addr,
             focus_password: false,
             server: ServerSettings::load(&data_dir),
+            host_view_only,
+            confirm_view_only: false,
             device_code: std::env::var(CODE_DEMO_ENV)
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
@@ -1769,6 +1796,13 @@ impl App {
         }
     }
 
+    fn host_ready(&self) -> bool {
+        self.guide.ready
+            || (self.host_view_only
+                && self.perms.screen_capture
+                && matches!(self.os, Os::MacOs { .. } | Os::Windows | Os::LinuxX11))
+    }
+
     fn start_hosting(&mut self) {
         let s = self.s;
         let port = match parse_port(&self.port, s) {
@@ -1795,6 +1829,7 @@ impl App {
         self.host = Some(start_host_with(
             config,
             access.auth(),
+            self.host_view_only,
             Arc::clone(&self.repaint),
         ));
         self.phase = HostPhase::Starting;
@@ -1866,25 +1901,20 @@ impl App {
             let (target, password, purpose) = (target.clone(), password.clone(), intent.purpose());
             let (dir, repaint) = (self.data_dir.clone(), Arc::clone(&self.repaint));
             let relay = self.relay_policy;
+            let mode = super::session::ViewMode::default();
             Box::new(move || {
-                start_view_for(
+                start_view_in_mode(
                     purpose,
                     target.clone(),
                     &password,
                     dir.clone(),
                     relay,
                     Arc::clone(&repaint),
+                    mode.clone(),
                 )
             })
         };
-        let handle = start_view_for(
-            intent.purpose(),
-            target.clone(),
-            &password,
-            self.data_dir.clone(),
-            self.relay_policy,
-            Arc::clone(&self.repaint),
-        );
+        let handle = again();
         // 进度和失败原因显示在连接表单下面（见 `connect_feedback`），不再另外写一条状态；
         // 只开终端、文件的连接没有观看窗口，进度和失败原因由它的窗口自己说
         self.form_error = None;
@@ -2115,7 +2145,9 @@ impl App {
             }
             let (phase, status) = self.phase.apply(&event, self.s);
             self.phase = phase;
-            if let Some(status) = status {
+            if self.host_view_only && matches!(event, HostEvent::Established) {
+                self.status = Status::info(self.s.host_view_only_active);
+            } else if let Some(status) = status {
                 self.status = status;
             }
             if self.phase == HostPhase::Off {
@@ -2149,7 +2181,7 @@ impl App {
     /// 权限向导：每秒重新检查一次权限，用户在系统设置里打开开关后这里立刻变成打勾。
     fn permission_guide(&mut self, ui: &mut egui::Ui, p: &Palette) {
         self.refresh_permissions(ui.ctx());
-        if self.guide.steps.is_empty() || self.guide.ready {
+        if self.guide.steps.is_empty() || self.host_ready() {
             return;
         }
         // macOS：首页只放一条提示，点进专门的引导页（有示意图和分步操作）
@@ -2425,6 +2457,81 @@ impl App {
             Ok(()) => self.term_host.set_enabled(on),
             Err(e) => self.status = Status::error(e.to_string()),
         }
+    }
+
+    fn view_only_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let s = self.s;
+        let service = self.service.as_ref().is_some_and(|st| st.running);
+        let enabled = !service && !matches!(self.phase, HostPhase::Stopping | HostPhase::Starting);
+        let mut on = self.host_view_only;
+        panel(ui, p, |ui| {
+            section_title(ui, s.host_view_only, |ui| {
+                if toggle(ui, p, &mut on, s.host_view_only, enabled).changed() {
+                    self.confirm_view_only = true;
+                }
+            });
+            let _ = muted(
+                ui,
+                p,
+                if service {
+                    s.host_view_only_service
+                } else {
+                    s.host_view_only_hint
+                },
+            );
+        });
+        if !enabled {
+            self.confirm_view_only = false;
+        }
+        if !self.confirm_view_only {
+            return;
+        }
+        self.confirm_permission_change(ui.ctx(), p);
+    }
+
+    fn confirm_permission_change(&mut self, ctx: &egui::Context, p: &Palette) {
+        let s = self.s;
+        let target = !self.host_view_only;
+        let action = if target {
+            s.host_view_only_enable
+        } else {
+            s.host_view_only_disable
+        };
+        let modal = egui::Modal::new(egui::Id::new("host-view-only-confirm")).show(ctx, |ui| {
+            ui.set_width(360.);
+            ui.strong(action);
+            ui.label(s.host_view_only_confirm);
+            ui.add_space(space::S12);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, p, s.cancel, ControlSize::Medium, true).clicked() {
+                    ui.close();
+                }
+                primary_button(ui, p, action, ControlSize::Medium, true).clicked()
+            })
+            .inner
+        });
+        if modal.inner || modal.should_close() {
+            self.confirm_view_only = false;
+        }
+        if modal.inner {
+            self.apply_view_only(target);
+        }
+    }
+
+    fn apply_view_only(&mut self, target: bool) {
+        if let Err(e) = super::host_view_only::save(&self.data_dir, target) {
+            self.status = Status::error(e.to_string());
+            return;
+        }
+        if let Some(host) = &self.host {
+            host.stop_for_permission_change();
+            self.phase = HostPhase::Stopping;
+            // 仅收到旧监听的 Stopped 后，才会用新的权限启动下一轮。
+            self.auto_host = true;
+        }
+        self.host_view_only = target;
+        self.term_host
+            .set_enabled(!target && super::terminal::host::allowed(&self.data_dir));
     }
 
     /// 设置页的“远程终端”：开关、风险说明、现在有几个会话。
@@ -3117,6 +3224,8 @@ impl App {
     fn settings_this_pc(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let s = self.s;
         self.refresh_permissions(ui.ctx());
+        self.view_only_settings(ui, p);
+        ui.add_space(space::S12);
         self.access_settings(ui, p);
         ui.add_space(space::S12);
         panel(ui, p, |ui| {
@@ -3149,9 +3258,11 @@ impl App {
             }
         });
         ui.add_space(space::S12);
-        self.terminal_settings(ui, p);
-        ui.add_space(space::S12);
-        self.power_settings(ui, p);
+        if !self.host_view_only {
+            self.terminal_settings(ui, p);
+            ui.add_space(space::S12);
+            self.power_settings(ui, p);
+        }
         ui.add_space(space::S12);
     }
 
@@ -3749,7 +3860,8 @@ impl eframe::App for App {
             self.check_service();
         }
         // 默认本机可以被控制：权限齐了就自动开启（只自动开一次，之后听用户的）
-        if self.auto_host && !self.preview_mac && self.guide.ready && self.phase == HostPhase::Off {
+        if self.auto_host && !self.preview_mac && self.host_ready() && self.phase == HostPhase::Off
+        {
             self.auto_host = false;
             self.start_hosting();
         }

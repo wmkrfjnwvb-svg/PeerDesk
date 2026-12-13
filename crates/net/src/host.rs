@@ -107,6 +107,34 @@ pub trait InputSink: Send {
     fn inject(&mut self, event: &InputEvent);
 }
 
+// 画面任务在等待时也可能被取消。输入去向和按下记录一起归本次会话所有。
+struct SessionInput {
+    sink: Box<dyn InputSink>,
+    keys: KeyState,
+}
+
+impl SessionInput {
+    fn new(sink: Box<dyn InputSink>) -> Self {
+        Self {
+            sink,
+            keys: KeyState::new(),
+        }
+    }
+
+    fn inject(&mut self, event: &InputEvent) {
+        self.keys.apply(event);
+        self.sink.inject(event);
+    }
+}
+
+impl Drop for SessionInput {
+    fn drop(&mut self) {
+        for event in self.keys.release_all() {
+            self.sink.inject(&event);
+        }
+    }
+}
+
 /// 控制端被允许做什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Permissions {
@@ -137,6 +165,8 @@ impl Default for Permissions {
 /// 被控端会话的参数。
 #[derive(Debug, Clone)]
 pub struct HostOptions {
+    /// 本机强制仅观看。优先于所有分项授权，普通控制端也只能接收画面。
+    pub view_only: bool,
     /// 握手配置。其中的 `auth` 是要求的密码；`binding` 会被替换成这条连接的通道绑定。
     pub session: SessionConfig,
     /// 这些指纹的设备不需要密码。
@@ -175,6 +205,7 @@ impl HostOptions {
     #[must_use]
     pub fn new(session: SessionConfig, fps: u32, recv_root: PathBuf) -> Self {
         Self {
+            view_only: false,
             session,
             trusted: Vec::new(),
             permissions: Permissions::default(),
@@ -191,6 +222,28 @@ impl HostOptions {
             record: None,
             power: None,
         }
+    }
+
+    /// 只保留采集、显示和传输反馈。权限检查仍在接收路径执行，不依赖对端认出标记。
+    fn restrict_to_picture(&mut self) {
+        self.permissions = Permissions {
+            input: false,
+            files: false,
+            clipboard: false,
+            audio: false,
+            terminal: false,
+        };
+        self.clipboard = None;
+        self.audio = None;
+        self.power = None;
+        self.session.caps = self.session.caps.common(
+            Caps::H264
+                .with(Caps::FEC_RS)
+                .with(Caps::VIEW_SIZE)
+                .with(Caps::TRANSPORT_CC)
+                .with(Caps::PROBE_TRAIN)
+                .with(Caps::PROBE_ID),
+        );
     }
 }
 
@@ -349,7 +402,7 @@ impl Accepted {
 /// （见 `gui/host_slots.rs`）。`link` 可以是共享的：被控端留一份，好在被替换时关掉它。
 pub async fn admit<T, F>(
     link: impl Into<Arc<Link>>,
-    opts: HostOptions,
+    mut opts: HostOptions,
     open: impl FnOnce(Purpose) -> F,
 ) -> Result<Admission<T>, NetError>
 where
@@ -357,6 +410,9 @@ where
 {
     if opts.fps == 0 {
         return Err(NetError::Protocol("帧率不能为 0"));
+    }
+    if opts.view_only {
+        opts.restrict_to_picture();
     }
     let mut open = Some(open);
     let mut opened = None;
@@ -408,11 +464,21 @@ where
         return Err(NetError::Connect("认证失败次数过多，暂时锁定".into()));
     }
     let (suite, caps) = loop {
-        let msg = tokio::time::timeout(HELLO_TIMEOUT, read_control(&mut ctrl_recv))
+        let mut msg = tokio::time::timeout(HELLO_TIMEOUT, read_control(&mut ctrl_recv))
             .await
             .map_err(|_| NetError::Timeout("等待握手消息"))??;
         // 第一条 Hello：先看这次要什么、本机做不做得了，再回应
-        if let (Control::Hello { purpose, .. }, Some(open)) = (&msg, open.take()) {
+        if let (Control::Hello { purpose, .. }, Some(open)) = (&mut msg, open.take()) {
+            // VIEW_ONLY 是被控端的决定，不能由 Hello 指定。拒绝混合用途和独立工具连接，
+            // 不让它们占用现有会话的位置，也不打开输入或文件资源。
+            if *purpose == Purpose::VIEW_ONLY || (opts.view_only && *purpose != Purpose::PICTURE) {
+                let why = "被控端仅允许观看画面";
+                link.close(why);
+                return Ok(Admission::Refused(why.into()));
+            }
+            if opts.view_only {
+                *purpose = Purpose::VIEW_ONLY;
+            }
             match open(*purpose).await {
                 Ok(ready) => opened = Some(ready),
                 Err(why) => {
@@ -514,7 +580,7 @@ impl Accepted {
     pub async fn serve_picture(
         self,
         mut source: Box<dyn ScreenSource>,
-        mut sink: Box<dyn InputSink>,
+        sink: Box<dyn InputSink>,
     ) -> Result<HostReport, NetError> {
         let Accepted {
             link,
@@ -542,7 +608,7 @@ impl Accepted {
             source.on_new_frame(Arc::new(move || wake.notify_one()));
         }
         let mut receiver = InputReceiver::new();
-        let mut keys = KeyState::new();
+        let mut input = SessionInput::new(sink);
         let mut file_tasks: Vec<JoinHandle<Result<Vec<FileResult>, NetError>>> = Vec::new();
         // 会话结束时通知剪贴板同步停下（它的流要等连接关闭才会断）。
         let (stop_clip, clip_stopped) = tokio::sync::watch::channel(false);
@@ -674,8 +740,7 @@ impl Accepted {
                                 let count = u64::try_from(events.len()).unwrap_or(u64::MAX);
                                 if opts.permissions.input {
                                     for event in &events {
-                                        keys.apply(event);
-                                        sink.inject(event);
+                                        input.inject(event);
                                     }
                                     if events.iter().any(peerdesk_core::reaction::counts) {
                                         stamper.injected(link.now(), receiver.next_expected());
@@ -723,6 +788,7 @@ impl Accepted {
                 stream = link.accept_stream() => match stream {
                     Ok((send, mut recv)) => {
                         let tools = ToolContext::new(&opts, &link, caps);
+                        let view_only = opts.view_only;
                         let clipboard = clipboard.clone();
                         let files = caps.has(Caps::CLIPBOARD_FILES);
                         let file_permission=opts.permissions.files;
@@ -732,7 +798,11 @@ impl Accepted {
                         let video_share = Arc::clone(&video_share);
                         let mut clip_stopped = clip_stopped.clone();
                         file_tasks.push(tokio::spawn(async move {
-                            match read_kind(&mut recv).await? {
+                            let kind = read_kind(&mut recv).await?;
+                            if view_only && kind != StreamKind::View {
+                                return Err(NetError::Protocol("被控端仅允许观看画面"));
+                            }
+                            match kind {
                                 kind @ (StreamKind::File | StreamKind::Browse | StreamKind::Terminal | StreamKind::Power) => {
                                     serve_tool_stream(kind, send, recv, &tools).await
                                 }
@@ -1063,10 +1133,8 @@ impl Accepted {
                 reason,
             ));
         }
-        // 无论会话怎么结束，都把还按着的键和鼠标按键释放掉。
-        for event in keys.release_all() {
-            sink.inject(&event);
-        }
+        // 正常退出也要在等待网络收尾之前放开键鼠。
+        drop(input);
         frame_log.flush();
         let bye = session.close(link.now(), &mut tracer);
         let _ = write_control(&mut ctrl_send, &bye).await;
@@ -1362,6 +1430,9 @@ pub const STOPPED_BY_HOST: &str = "本机断开了这次连接";
 /// 这次会话要什么，给日志和被控端界面看。
 #[must_use]
 pub fn purpose_text(purpose: Purpose) -> &'static str {
+    if purpose == Purpose::VIEW_ONLY {
+        return "仅观看";
+    }
     match (
         purpose.picture(),
         purpose.has(Purpose::TERMINAL),
@@ -1371,5 +1442,61 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
         (false, true, true) => "终端和文件",
         (false, true, false) => "终端",
         (false, false, _) => "文件",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restricted_sessions_are_labeled_separately_from_control() {
+        assert_eq!(purpose_text(Purpose::VIEW_ONLY), "仅观看");
+        assert_eq!(purpose_text(Purpose::PICTURE), "远程控制");
+    }
+
+    #[test]
+    fn cancelling_a_picture_releases_only_its_still_held_inputs() {
+        use std::future::Future;
+        use std::sync::mpsc;
+        use std::task::{Context, Waker};
+
+        struct RecordingInput(mpsc::Sender<InputEvent>);
+        impl InputSink for RecordingInput {
+            fn inject(&mut self, event: &InputEvent) {
+                let _ = self.0.send(event.clone());
+            }
+        }
+
+        let run = |events: Vec<InputEvent>, cancel: bool| {
+            let (tx, rx) = mpsc::channel();
+            let sink = RecordingInput(tx);
+            let mut task = Box::pin(async move {
+                let mut input = SessionInput::new(Box::new(sink));
+                for event in &events {
+                    input.inject(event);
+                }
+                if cancel {
+                    std::future::pending::<()>().await;
+                }
+                drop(input);
+            });
+            let mut cx = Context::from_waker(Waker::noop());
+            assert_eq!(task.as_mut().poll(&mut cx).is_pending(), cancel);
+            drop(task);
+            rx.try_iter().collect::<Vec<_>>()
+        };
+        let key = |down| InputEvent::Key { code: 0xe0, down };
+        let button = |down| InputEvent::MouseButton { button: 0, down };
+        for cancel in [true, false] {
+            let pressed = vec![key(true), key(true), button(true)];
+            let mut expected = pressed.clone();
+            expected.extend([key(false), button(false)]);
+            assert_eq!(run(pressed, cancel), expected);
+
+            let released = vec![key(true), button(true), InputEvent::ReleaseAll];
+            assert_eq!(run(released.clone(), cancel), released);
+            assert!(run(Vec::new(), cancel).is_empty());
+        }
     }
 }

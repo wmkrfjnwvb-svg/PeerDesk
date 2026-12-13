@@ -39,10 +39,32 @@ impl<B> PollClipboard<B> {
 
 /// 一次读取选中的格式；文件优先级只在这里决定，检测与打包使用同一规则。
 #[derive(Debug)]
-enum Content {
+pub(crate) enum Content {
     Files(Vec<PathBuf>),
     Text(String),
     Image(arboard::ImageData<'static>),
+}
+
+impl Content {
+    /// 按系统格式构造要写的内容，文件只记本次实际发布的本地路径。
+    pub(crate) fn decode(clip: &Clip, dir: impl FnOnce() -> PathBuf) -> Result<Self, String> {
+        match clip.kind {
+            ClipKind::Text => Ok(Self::Text(
+                std::str::from_utf8(&clip.data)
+                    .map_err(|e| e.to_string())?
+                    .to_owned(),
+            )),
+            ClipKind::Files => super::unpack_to(&clip.data, &dir()).map(Self::Files),
+            ClipKind::Png => {
+                let (width, height, rgba) = super::png_to_rgba(&clip.data)?;
+                Ok(Self::Image(arboard::ImageData {
+                    width: usize::try_from(width).map_err(|e| e.to_string())?,
+                    height: usize::try_from(height).map_err(|e| e.to_string())?,
+                    bytes: rgba.into(),
+                }))
+            }
+        }
+    }
 }
 
 impl Hash for Content {
@@ -71,8 +93,7 @@ fn available<T>(read: Result<T, arboard::Error>) -> Result<Option<T>, Occupied> 
 struct Occupied;
 
 impl<B: ClipboardReader> PollClipboard<B> {
-    fn content(&self) -> Result<Option<Content>, Occupied> {
-        let mut board = self.board();
+    fn content(board: &mut B) -> Result<Option<Content>, Occupied> {
         if let Some(paths) = available(board.files())?.filter(|paths| !paths.is_empty()) {
             return Ok(Some(Content::Files(paths)));
         }
@@ -82,16 +103,15 @@ impl<B: ClipboardReader> PollClipboard<B> {
         Ok(available(board.image())?.map(Content::Image))
     }
 
-    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
-    pub(crate) fn change_count(&self) -> u64 {
+    fn hash(content: Option<&Content>) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         // 文件只比较复制的路径列表，不在100ms轮询中读取文件内容或递归目录。
         // 相同路径的文件修改后再次复制，需要后续接入系统选择区变更通知才能完整检测。
-        let Ok(content) = self.content() else {
-            return self.hashed.lock().unwrap_or_else(PoisonError::into_inner).1;
-        };
         content.hash(&mut h);
-        let hash = h.finish();
+        h.finish()
+    }
+
+    fn observe(&self, hash: u64) -> u64 {
         let mut state = self.hashed.lock().unwrap_or_else(PoisonError::into_inner);
         if state.0 != hash {
             *state = (hash, state.1.wrapping_add(1));
@@ -99,12 +119,39 @@ impl<B: ClipboardReader> PollClipboard<B> {
         state.1
     }
 
+    #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+    pub(crate) fn change_count(&self) -> u64 {
+        // 读取和登记使用同一把锁，避免并行轮询把旧样本登记到写入之后。
+        let mut board = self.board();
+        let Ok(content) = Self::content(&mut board) else {
+            return self.hashed.lock().unwrap_or_else(PoisonError::into_inner).1;
+        };
+        self.observe(Self::hash(content.as_ref()))
+    }
+
+    /// X11 没有可用的系统计数。只给成功写入的内容登记版本，不能回读
+    /// 选择区，因为应用在写入返回前就可能抢先放入下一份内容。
+    #[cfg(any(test, not(any(windows, target_os = "macos"))))]
+    pub(crate) fn write(
+        &self,
+        prepare: impl FnOnce() -> Result<Content, String>,
+        apply: impl FnOnce(&mut B, Content) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        let mut board = self.board();
+        let content = prepare()?;
+        let hash = Self::hash(Some(&content));
+        apply(&mut board, content)?;
+        Ok(self.observe(hash))
+    }
+
     pub(crate) fn read(&self) -> Option<Copied> {
-        Self::encode(self.content().ok()??)
+        let content = Self::content(&mut self.board()).ok()??;
+        Self::encode(content)
     }
 
     pub(crate) fn sample(&self, defer_files: bool) -> Sample {
-        match self.content() {
+        let content = Self::content(&mut self.board());
+        match content {
             Err(Occupied) => Sample::Occupied,
             Ok(Some(Content::Files(paths))) if defer_files => Sample::Paths(paths),
             Ok(content) => Sample::Read(content.and_then(Self::encode)),

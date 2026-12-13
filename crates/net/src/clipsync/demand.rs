@@ -122,12 +122,20 @@ impl Demand {
     }
 
     pub fn request(&mut self, pull: Pull) -> Result<(), NetError> {
+        self.request_using(pull, staging_dir)
+    }
+
+    fn request_using(
+        &mut self,
+        pull: Pull,
+        create: impl FnOnce() -> std::io::Result<PathBuf>,
+    ) -> Result<(), NetError> {
         let id = pull.id;
         if self.remote.map(|p| p.0) != Some(id) || self.pending.is_some() {
             let _ = pull.reply.send(Err("这份复制已过期".into()));
             return Ok(());
         }
-        let dir = match staging_dir() {
+        let dir = match create() {
             Ok(dir) => dir,
             Err(e) => {
                 let _ = pull.reply.send(Err(e.to_string()));
@@ -346,17 +354,15 @@ impl Demand {
             self.send(FileAction::Stop { id: wait.pull.id })?;
             self.expire();
         }
-        if self.inline.as_ref().is_some_and(|(_, t)| t.cancelled()) {
-            if let Some((sending, _)) = self.inline.take() {
-                if sending {
-                    sender.discard();
-                    if let Some(s) = &self.source {
-                        self.send(FileAction::Withdraw { id: s.id })?;
-                    }
-                } else if let Some(wait) = &self.pending {
-                    self.send(FileAction::Stop { id: wait.pull.id })?;
-                    self.finish(Err("已取消".into()));
+        if let Some((sending, _)) = self.inline.take_if(|(_, t)| t.cancelled()) {
+            if sending {
+                sender.discard();
+                if let Some(s) = &self.source {
+                    self.send(FileAction::Withdraw { id: s.id })?;
                 }
+            } else if let Some(wait) = &self.pending {
+                self.send(FileAction::Stop { id: wait.pull.id })?;
+                self.finish(Err("已取消".into()));
             }
         }
         if let Some(mut b) = self.bulk.take_if(|b| b.result.is_finished()) {
@@ -386,7 +392,7 @@ impl Demand {
     }
     fn show_inline(&mut self, sending: bool, names: Vec<String>, size: u64) {
         if size >= SHOW_PROGRESS && matches!(self.side, Some(Side::Controller(_))) {
-            let task = FileTransfer::new(names, false, size);
+            let task = FileTransfer::inline(names, size);
             self.clipboard.note(ClipNote::Transfer(task.clone()));
             self.inline = Some((sending, task));
         }
@@ -491,3 +497,6 @@ fn staged_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     paths.sort();
     Ok(paths)
 }
+
+#[cfg(test)]
+mod tests;

@@ -23,6 +23,7 @@ pub mod history;
 pub mod home;
 mod home_art;
 pub mod host_slots;
+mod host_view_only;
 pub mod i18n;
 pub mod input;
 pub mod keys;

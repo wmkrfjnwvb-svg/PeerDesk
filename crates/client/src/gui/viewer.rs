@@ -9,8 +9,8 @@ use peerdesk_core::proto::{PeerOs, PowerAction, Purpose};
 use super::assistant::{os_label, Shortcut};
 use super::relay::{self, Extra, Mover, ServerKind, Shown, Suggestion, Width};
 use super::theme::{
-    font, icon, icon_button, muted, pill_within, primary_button, secondary_button, space, text,
-    ControlSize, Palette, Signal, Weight,
+    font, icon, icon_button, muted, pill, pill_within, primary_button, secondary_button, space,
+    text, ControlSize, Palette, Signal, Weight,
 };
 use peerdesk_core::signal::PunchPlan;
 use peerdesk_net::meter::Counts;
@@ -691,6 +691,10 @@ impl Viewer {
         for event in self.handle.poll() {
             if let super::session::ViewEvent::Clipboard(note) = &event {
                 if let peerdesk_net::clipsync::ClipNote::Transfer(task) = note {
+                    if self.handle.view_only() {
+                        task.cancel();
+                        continue;
+                    }
                     if task.needs_link() {
                         outcome.need_files = true;
                         self.keep_files = true;
@@ -799,6 +803,7 @@ impl Viewer {
         // 按住空白处或左边的把手可以拖到任何位置；收起后是一个小图标，也能拖。
         // 位置自己记：按住左边的把手拖（egui 的可拖动区域会被按钮、文字盖住，拖不动）
         let screen = ctx.screen_rect();
+        let mut control = live && !self.handle.view_only();
         let at = self
             .assistant_at
             .unwrap_or_else(|| screen.center_top() + vec2(0.0, 8.0));
@@ -825,7 +830,8 @@ impl Viewer {
                         color: Color32::from_black_alpha(60),
                     });
                 frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    // 窗口较窄时换行，避免仅观看和断开被裁掉。
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         // 拖动把手：按住拖整个助手（收起时也能拖）
                         let grip = ui
@@ -848,18 +854,62 @@ impl Viewer {
                                 moved.y.clamp(screen.top(), screen.bottom() - 40.0),
                             ));
                         }
+                        let watching = self.handle.view_only();
+                        let restricted = self.handle.host_view_only();
                         if !self.assistant {
-                            let open = egui::Button::new(
-                                RichText::new(format!("{}  {}", icon::MONITOR, icon::CARET_DOWN))
+                            // 收起后仍要看得出模式。点击只展开，不会意外恢复控制。
+                            let open = if watching {
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}  {}  {}",
+                                        icon::EYE,
+                                        if restricted {
+                                            s.host_view_only_badge
+                                        } else {
+                                            s.view_only
+                                        },
+                                        icon::CARET_DOWN
+                                    ))
+                                    .color(p.accent.text),
+                                )
+                                .fill(p.accent.soft)
+                                .corner_radius(10)
+                            } else {
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}  {}",
+                                        icon::MONITOR,
+                                        icon::CARET_DOWN
+                                    ))
                                     .size(font::ICON)
                                     .color(p.ink),
-                            )
-                            .frame(false);
+                                )
+                                .frame(false)
+                            };
                             if ui.add(open).on_hover_text(s.expand).clicked() {
                                 self.assistant = true;
                             }
                             return;
                         }
+                        if restricted {
+                            let _ = pill(ui, &p, s.host_view_only_badge, Signal::Relay)
+                                .on_hover_text(s.host_view_only_remote);
+                        } else if view_only_button(ui, &p, s, watching).clicked() {
+                            self.handle.toggle_view_only();
+                            self.power.cancel();
+                            self.clip_toast = None;
+                            control = false;
+                            if self.handle.view_only() {
+                                outcome.need_files = false;
+                                if let Some(window) = &self.paste_window {
+                                    if window.task.needs_link() {
+                                        window.task.cancel();
+                                    }
+                                }
+                            }
+                            ctx.request_repaint();
+                        }
+                        ui.separator();
                         // 设备名；后面是连接徽标（直连 · 58 ms / 中继 · 22 ms）、建议、本次中继流量、额度
                         let name = if self.demo.is_some() {
                             self.device_name()
@@ -937,7 +987,7 @@ impl Viewer {
                         } else {
                             state.clone()
                         };
-                        // 徽标后面：建议（或换路径的进度）、本次中继流量、额度。工具条最宽 760，
+                        // 徽标后面：建议（或换路径的进度）、本次中继流量、额度。工具条宽度有限，
                         // 放不下的不截断，挪进徽标的悬停提示
                         let now = Instant::now();
                         let route = counts.route.or(self.phase.route());
@@ -1091,8 +1141,12 @@ impl Viewer {
                         let rest_from = ui.min_rect().max.x;
                         ui.separator();
                         // 快捷键菜单（按被控端系统选键）
-                        let keys = toolbar_menu(ui, &p, icon::KEYBOARD, s.shortcuts, live);
+                        let keys = toolbar_menu(ui, &p, icon::KEYBOARD, s.shortcuts, control);
                         let _ = egui::Popup::menu(&keys).show(|ui| {
+                            if !control {
+                                ui.close();
+                                return;
+                            }
                             ui.label(
                                 RichText::new(format!(
                                     "{}：{}",
@@ -1136,9 +1190,13 @@ impl Viewer {
                             &p,
                             icon::ARROWS_CLOCKWISE,
                             tip,
-                            live && power_ok && idle,
+                            control && power_ok && idle,
                         );
                         let _ = egui::Popup::menu(&power).show(|ui| {
+                            if !control {
+                                ui.close();
+                                return;
+                            }
                             if ui.button(s.power_restart).clicked() {
                                 self.power.ask(PowerAction::Restart);
                                 ui.close();
@@ -1150,13 +1208,13 @@ impl Viewer {
                         });
                         ui.separator();
                         // 声音：默认关
-                        let sound = self.handle.sound();
+                        let sound = self.handle.sound() && !restricted;
                         let (glyph, tip) = if sound {
                             (icon::SPEAKER_HIGH, s.sound)
                         } else {
                             (icon::SPEAKER_SLASH, s.sound)
                         };
-                        let b = toolbar_toggle(ui, &p, glyph, tip, sound, live);
+                        let b = toolbar_toggle(ui, &p, glyph, tip, sound, live && !restricted);
                         if b.clicked() {
                             self.handle.set_sound(!sound);
                         }
@@ -1193,7 +1251,7 @@ impl Viewer {
                         }
                         ui.separator();
                         // 文件管理（对方支持时可点）
-                        let files_ok = self.handle.files_link().is_some();
+                        let files_ok = control && self.handle.files_link().is_some();
                         if toolbar_toggle(
                             ui,
                             &p,
@@ -1239,7 +1297,9 @@ impl Viewer {
                         {
                             self.assistant = false;
                         }
-                        self.toolbar_rest = ui.min_rect().max.x - rest_from;
+                        if screen.width() >= TOOLBAR_MAX_WIDTH {
+                            self.toolbar_rest = ui.min_rect().max.x - rest_from;
+                        }
                     });
                 });
                 // 剪贴板提示：工具条下方显示 6 秒
@@ -1497,10 +1557,12 @@ impl Viewer {
                 self.paste_window = None;
             }
         }
+        // 恢复控制的点击本身、同一帧的触摸和粘贴仍留在本机。
+        control &= matches!(self.phase, ViewPhase::Connected { .. });
         outcome.pasted = super::paste::FILE_CHANNEL_PASTE
-            && matches!(self.phase, ViewPhase::Connected { .. })
+            && control
             && ctx.input(|i| i.events.iter().any(super::input::is_paste));
-        self.forward_input(ctx, picture);
+        self.forward_input(ctx, picture, control);
         if ctx.input(|i| i.viewport().close_requested()) {
             if super::paste::ask_on_close(self.busy_transfers) {
                 // 这台设备上还有文件在传：先问继续在后台传，还是结束
@@ -1660,7 +1722,7 @@ impl Viewer {
         outcome.relay_auto |= answer == RelayAnswer::Use && self.relay_remember;
     }
 
-    fn forward_input(&mut self, ctx: &egui::Context, picture: Option<Rect>) {
+    fn forward_input(&mut self, ctx: &egui::Context, picture: Option<Rect>, control: bool) {
         let (mut events, modifiers, pointer) =
             ctx.input(|i| (i.events.clone(), i.modifiers, i.pointer.latest_pos()));
         // 指针在助手、菜单、详情窗口上时，移动、按下和滚轮是给它们的，不能再发给远程
@@ -1682,14 +1744,11 @@ impl Viewer {
                 m.surrender_focus(id);
             }
         });
-        let live = matches!(self.phase, ViewPhase::Connected { .. });
-        let translated = self
-            .input
-            .translate(&events, modifiers, picture.filter(|_| live));
+        let translated = self.input.for_view(&events, modifiers, picture, control);
         for _ in 0..translated.overlay_toggles {
             self.overlay = !self.overlay;
         }
-        if live {
+        if control {
             // 跨系统时 Ctrl 和 Command 对调（Windows 上 Ctrl+C 就是 Mac 上的复制）
             let local = PeerOs::current();
             for event in translated.events {
@@ -1702,9 +1761,8 @@ impl Viewer {
     }
 }
 
-/// 工具条上的开关按钮：图标，打开时用品牌色底。
 /// 悬浮工具条的最大宽度（居中的紧凑条）。
-const TOOLBAR_MAX_WIDTH: f32 = 760.0;
+const TOOLBAR_MAX_WIDTH: f32 = 860.0;
 /// 工具条上设备名、状态文字最宽多少，超出截断（全文在悬停提示里）。
 const TOOLBAR_NAME_WIDTH: f32 = 140.0;
 const TOOLBAR_STATE_WIDTH: f32 = 100.0;
@@ -1734,6 +1792,27 @@ fn ended_report(status: &super::state::Status, s: &Strings) -> String {
 
 fn text_color(glyph: &str, size: f32, color: Color32) -> RichText {
     RichText::new(glyph).size(size).color(color)
+}
+
+/// 常驻文字和选中标记，触屏不需要悬停就能找到开关。
+fn view_only_button(ui: &mut egui::Ui, p: &Palette, s: &Strings, watching: bool) -> egui::Response {
+    let (glyph, fill, ink, tip) = if watching {
+        (icon::CHECK, p.accent.solid, p.on_accent, s.view_only_resume)
+    } else {
+        (icon::EYE, p.row_hover, p.ink, s.view_only_hint)
+    };
+    let button = egui::Button::new(
+        text(
+            format!("{glyph}  {}", s.view_only),
+            font::SMALL,
+            Weight::Semibold,
+        )
+        .color(ink),
+    )
+    .min_size(vec2(0.0, 30.0))
+    .fill(fill)
+    .corner_radius(10);
+    ui.add(button).on_hover_text(tip)
 }
 
 /// 点开是菜单的图标按钮：尺寸、样式和别的图标按钮一样，右下角多一个小下拉角标。

@@ -1,6 +1,13 @@
 # 08 仅观看交接 · 2026-12-13
 
-**独立候选，暂不合入。** 从 `v1-codex` 的 `dcc89f41` 切出 [v1-codex-accept-view](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/v1-codex-accept-view)，本轮代码固定在 [fc284b47](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/fc284b478e535b7d65fe229d19180d4e27d8eb00)。它没有带入历史修复。先完成[主线历史验收](00-historical-acceptance.md)，再单独验收 08。现有桌面测试包不含本候选。
+**已合并到 `v1-codex`，尚未重新打包。** 合入前主线 `5f87e529`，来源 [v1-codex-accept-view](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/v1-codex-accept-view) 的 `3b64377a`，功能代码固定在 [fc284b47](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/fc284b478e535b7d65fe229d19180d4e27d8eb00)。原分支保留。已交付的 `15ba745` 桌面包不含此功能。
+
+### 合并依据
+
+- 08 管理会话权限。在协议和网络层加入认证后只读标记、输入隔离和工具流拒绝，涉及 `proto.rs` 与 `crates/net`。未改动带宽估计、拥塞控制、码率与帧率调度、重传、视频编码器或仿真输入。
+- 合并冲突仅在两份交接文档。合并工作树除 `docs/` 外与 `fc284b47` 逐文件一致。用归档重新比对 144 场，除运行器耗时 `wall_ms` 外所有字段一致，包含全部指纹。对冻结基线的 798 项退化明细与合入前一致。
+- 合并工作树本地复跑 73 项定向检查，全部通过。协议兼容 11、异常连接 17、独立工具及受限会话 13，按观看权限、手势、剪贴板与输入释放筛选的库测试 32。原有全量结果另列如下，不能把定向数字与全量相加。
+- 按负责人更新的合并顺序，非网络算法功能可以先独立合并。保留[历史修复](00-historical-acceptance.md)的失败记录和原门槛，仍须完成跨系统真机检查。
 
 ## 两种开关分别管什么
 
@@ -18,7 +25,7 @@
 - `5980e7c9` 覆盖旧端、排队输入与文件回环，修正剪贴板写入版本及恢复同步。重点保留 `crates/net/tests/quiet.rs` 和剪贴板读写竞态测试。
 - `fc284b47` 接入[Android](08-android-view.md) 和 [iOS](08-ios-view.md)。`crates/mobile/src/permission.rs` 按本轮连接串行处理权限和输入。握手未完成时禁止输入，换路不沿用上一次的授权。手势、软键盘和工具按钮必须遵循同一限制。较早专题以当时实验分支为准。
 
-## 独立分支实测
+## 合入代码的既有全量记录与移动端验证
 
 |检查|结果|判断|
 |---|---|---|
@@ -35,9 +42,9 @@ python3 -I scripts/paired-compare.py "$d/pre-fix.csv" "$d/view.csv" --strict
 python3 -I scripts/paired-compare.py crates/e2e/bench/ms144/baseline.csv "$d/view.csv" --strict
 ```
 
-## 主线通过后的单项验收
+## 合入后仍需验证
 
-1. 基于通过全部门槛的主线新建验收分支。用 `git diff --name-only dcc89f41 fc284b47` 核对文件。历史修复的 `3d552ee3` 已抽取部分通用测试，两个候选有 20 个共同改动文件。逐个检查剪贴板返回值、网络两端授权、文件回环、移动端测试与 UI 资源，保留两边独有的断言，避免整文件覆盖。
-2. 复跑覆盖率脚本、默认 release E2E、144 场严格双比较及原有专项仿真。新增比较对象为实际通过的合入前主线。另跑 `cargo test --locked -p peerdesk-core --test compat` 和 `cargo test --locked -p peerdesk-net --test quiet`。
-3. 桌面双窗口按住修饰键切换、快速暂停恢复、复制后重连，检查无卡键、无迟到的复制或上传。被控端分别测试取消、确认、关闭监听与旧端连接。手机分别用临时密码连接、按住拖动时切换、网络中断再重连，核对权限未确认前无输入，受限后仍能缩放查看。
-4. 分开记录本地、跨系统真机和新旧版本结果。任一指标下降或任一受限操作可执行，继续保留分支，停止合入。候选尚未进入主线，无需回退主线代码。
+1. 桌面双窗口按住修饰键切换、快速暂停恢复、复制后重连，检查无卡键、无迟到的复制或上传。被控端分别测试取消、确认、关闭监听、独立服务接管与旧端连接。
+2. Android 与 iOS 分别用临时密码连接，按住拖动时切换、断网重连。核对握手确认前无输入，受限后仍能缩放，旧会话事件不会越过权限变更。
+3. 在合入历史修复时检查共同改动的 20 个文件。`3d552ee3` 已抽取部分通用测试，重点核对剪贴板写入返回值、网络授权、文件回环、移动端断言与 UI 资源。不得整文件覆盖。复跑 `cargo test --locked -p peerdesk-core --test compat` 及 `cargo test --locked -p peerdesk-net --test quiet --test misbehave`、覆盖率、默认 E2E 和双基准仿真。
+4. 若出现受限操作可执行、卡键或跨连接事件泄漏，停止发布，按合并提交的第一父版本 `5f87e529` 复现并定位。保留原分支和合并记录。

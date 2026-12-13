@@ -233,6 +233,42 @@ fn view_a_host_send_input_and_get_kicked() {
         })
     );
 
+    // 仅观看：已按下的键和鼠标先放开，此后包括工具条直发的按键都进不了队列。
+    assert!(v.send(InputEvent::Key {
+        code: 4,
+        down: true
+    }));
+    assert!(v.send(InputEvent::MouseButton {
+        button: 0,
+        down: true
+    }));
+    v.toggle_view_only();
+    assert!(v.view_only());
+    for event in [
+        InputEvent::Key {
+            code: 4,
+            down: true,
+        },
+        InputEvent::MouseMove { x: 2, y: 3 },
+        InputEvent::MouseRelative { dx: 1, dy: 2 },
+        InputEvent::MouseButton {
+            button: 0,
+            down: true,
+        },
+        InputEvent::Wheel { dx: 0, dy: 120 },
+        InputEvent::Text("本机".into()),
+    ] {
+        assert!(!v.send(event));
+    }
+    let deadline = Instant::now() + WAIT;
+    while h.tap().last() != Some(InputEvent::ReleaseAll) {
+        assert!(Instant::now() < deadline, "没有放开远端输入");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    v.toggle_view_only();
+    assert!(!v.view_only());
+    assert!(v.send(InputEvent::ReleaseAll));
+
     // 被控端断开控制端，然后继续等下一个
     h.kick();
     let summary = ended(&v, &mut seen).unwrap();
@@ -1660,4 +1696,224 @@ fn rotating_a_temporary_password_preserves_the_session_and_revokes_the_old_passw
     drop(h);
     let _ = std::fs::remove_dir_all(host_dir);
     let _ = std::fs::remove_dir_all(ctrl_dir);
+}
+
+#[test]
+fn host_view_only_is_not_a_controller_pause_and_cannot_be_resumed() {
+    let dir = temp_dir("host-view-only");
+    crate::gui::host_view_only::save(&dir, true).unwrap();
+    let (h, port, mut events) = host(&dir, "secret-pw", None);
+    let v = start_view(
+        local(port, None),
+        "secret-pw",
+        temp_dir("restricted-viewer"),
+        counter().0,
+    );
+    let mut seen = Log::new();
+    wait_for(|| v.poll(), &mut seen, |e| matches!(e, ViewEvent::Peer(..)));
+    let deadline = Instant::now() + WAIT;
+    while v.frames().frames() == 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(v.host_view_only() && v.view_only());
+    assert!(!v.mode.view_only(), "本地暂停开关保持独立");
+    v.toggle_view_only();
+    assert!(v.view_only());
+    assert!(!v.send(InputEvent::Key {
+        code: 4,
+        down: true
+    }));
+    assert!(v.files_link().is_none());
+    assert_eq!(h.tap().count(), 0);
+    h.stop_for_permission_change();
+    wait_for(
+        || h.poll(),
+        &mut events,
+        |e| matches!(e, HostEvent::Stopped(None)),
+    );
+    v.stop();
+}
+
+/// 用回环协议取得真正的按需文件和进度对象，不打开系统剪贴板。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_view_rejects_late_file_offers_writes_and_progress() {
+    use peerdesk_core::clipboard::Clip;
+    use peerdesk_core::proto::Caps;
+    use peerdesk_net::clipsync::{Copied, FileOffer, SystemClipboard};
+    use peerdesk_net::demo::{CountSink, DemoDesktop};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Board {
+        version: AtomicU64,
+        baseline: Notify,
+        paths: Mutex<Vec<PathBuf>>,
+        offer: Mutex<Option<FileOffer>>,
+        published: Notify,
+        notes: Mutex<Vec<ClipNote>>,
+        writes: AtomicUsize,
+    }
+
+    impl SystemClipboard for Board {
+        fn change_count(&self) -> u64 {
+            let version = self.version.load(Ordering::Acquire);
+            self.baseline.notify_one();
+            version
+        }
+
+        fn file_paths(&self) -> Vec<PathBuf> {
+            self.paths.lock().unwrap().clone()
+        }
+
+        fn read(&self) -> Option<Copied> {
+            None
+        }
+
+        fn write(&self, _: &Clip) -> Result<u64, String> {
+            Err("虚拟文件不应直接写入剪贴板".into())
+        }
+
+        fn publish(&self, offer: FileOffer) -> Result<(), String> {
+            *self.offer.lock().unwrap() = Some(offer);
+            self.version.fetch_add(1, Ordering::Release);
+            self.published.notify_one();
+            Ok(())
+        }
+
+        fn materialize(&self, clip: &Clip, dir: &Path) -> Result<Vec<PathBuf>, String> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            peerdesk_platform::clipboard::unpack_to(&clip.data, dir)
+        }
+
+        fn note(&self, note: ClipNote) {
+            self.notes.lock().unwrap().push(note);
+        }
+    }
+
+    let dir = temp_dir("guarded-paste");
+    let file = dir.join("progress.bin");
+    let bytes = vec![41; 2 * 1024 * 1024];
+    std::fs::write(&file, &bytes).unwrap();
+    let source = Arc::new(Board::default());
+    let local = Arc::new(Board::default());
+    let mode = ViewMode::default();
+    let guarded = view_clipboard::guarded(ClipboardHandle(local.clone()), mode.clone());
+    let policy = Policy::recommended();
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let (_host, _viewer, server, client) = loopback_links(&server_id, &client_id, &policy).await;
+    let config = |id: &Identity| {
+        let mut cfg = session(id, &policy, Auth::Password("test-paste".into()));
+        cfg.caps = Caps::TRANSPORT_CC
+            .with(Caps::CLIPBOARD)
+            .with(Caps::CLIPBOARD_FILES)
+            .with(Caps::CLIPBOARD_PULL);
+        cfg
+    };
+    let mut opts = HostOptions::new(config(&server_id), 30, dir.clone());
+    opts.clipboard = Some(ClipboardHandle(source.clone()));
+    let host_task = tokio::spawn(host::serve(
+        server,
+        opts,
+        Box::new(DemoDesktop::new(320, 180, 1)),
+        host_input(Arc::default(), true).unwrap(),
+    ));
+    let (_tx, rx) = tokio::sync::mpsc::channel(4);
+    let viewer_task = tokio::spawn(controller::run(
+        client,
+        controller::ControllerOptions {
+            session: config(&client_id),
+            deadline_us: 200_000,
+            clipboard: Some(guarded.clone()),
+            decoder: None,
+            record: None,
+            duration: None,
+            on_established: None,
+            on_link: None,
+            view: None,
+            on_quality: None,
+            audio: None,
+        },
+        Box::new(CountSink::new()),
+        rx,
+        None,
+    ));
+    // 等两端都已记录启动时的版本，不用延时猜测握手进度。
+    let (offer, paths) = tokio::time::timeout(WAIT, async {
+        source.baseline.notified().await;
+        local.baseline.notified().await;
+        source.paths.lock().unwrap().push(file);
+        source.version.fetch_add(1, Ordering::Release);
+        local.published.notified().await;
+        let offer = local.offer.lock().unwrap().take().unwrap();
+        assert_eq!(offer.count(), 1);
+        assert_eq!(local.writes.load(Ordering::Relaxed), 0);
+        let pending = offer.clone();
+        let paths = tokio::task::spawn_blocking(move || pending.fetch())
+            .await
+            .unwrap()
+            .unwrap();
+        (offer, paths)
+    })
+    .await
+    .unwrap();
+    viewer_task.abort();
+    host_task.abort();
+    let _ = tokio::join!(viewer_task, host_task);
+    let [pasted] = paths.as_slice() else {
+        panic!("应只收到一个文件")
+    };
+    assert_eq!(std::fs::read(pasted).unwrap(), bytes);
+    assert_eq!(local.writes.load(Ordering::Relaxed), 1);
+    let note = local.notes.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        ViewEvent::from(viewer::ViewEvent::Clipboard(note.clone())),
+        ViewEvent::Clipboard(note.clone())
+    );
+    let ClipNote::Transfer(task) = note else {
+        panic!("应报告文件进度")
+    };
+    assert_eq!(task.result(), Some(Ok(())));
+    assert!(!task.cancelled());
+
+    // 模拟已经排队的回调在暂停后才到达。既不可再落盘，也不可弹窗或登记文件。
+    mode.toggle(|| {});
+    let clip = &guarded.0;
+    let paused = clip.change_count();
+    local.version.fetch_add(1, Ordering::Release);
+    assert_eq!(clip.change_count(), paused);
+    assert!(clip.publish(offer.clone()).is_err());
+    assert!(clip.materialize(&Clip::text("late"), &dir).is_err());
+    clip.note(ClipNote::Transfer(task.clone()));
+    assert!(task.cancelled());
+    assert!(local.notes.lock().unwrap().is_empty());
+    assert_eq!(local.writes.load(Ordering::Relaxed), 1);
+    mode.toggle(|| {});
+    assert!(clip.publish(offer).is_err());
+    assert!(local.offer.lock().unwrap().is_none());
+    assert_ne!(clip.change_count(), paused);
+    std::fs::remove_file(pasted).unwrap();
+    std::fs::remove_dir(pasted.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn loopback_links(
+    identity: &Identity,
+    viewer_id: &Identity,
+    policy: &Policy,
+) -> (Node, Node, peerdesk_net::Link, peerdesk_net::Link) {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let host = Node::bind(addr, identity, policy).unwrap();
+    let viewer = Node::bind(addr, viewer_id, policy).unwrap();
+    let pin = identity.fingerprint();
+    let (ctrl, server) = tokio::time::timeout(WAIT, async {
+        tokio::join!(
+            viewer.connect(host.local_addr().unwrap(), Some(&pin)),
+            host.accept()
+        )
+    })
+    .await
+    .unwrap();
+    (host, viewer, server.unwrap().unwrap(), ctrl.unwrap())
 }
