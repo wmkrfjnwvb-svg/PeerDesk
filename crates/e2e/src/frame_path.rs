@@ -1,4 +1,5 @@
 //! H.264 每帧从发布到实际呈现的证据。只在跟踪时使用，不参与收发端决策。
+pub mod receipts;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
