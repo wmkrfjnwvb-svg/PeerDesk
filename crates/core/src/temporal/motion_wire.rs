@@ -238,6 +238,29 @@ mod tests {
     }
 
     #[test]
+    fn corner_occlusion_keeps_its_exact_edges_on_a_scroll() {
+        // 00309 的第 43 帧，遮挡正好贴着重合区左下角。
+        let view = Visible {
+            motion: Motion {
+                x: 732,
+                y: 116,
+                width: 622,
+                height: 604,
+                dx: 0,
+                dy: -4,
+            },
+            exclude: Some(Exclusion {
+                left: 732,
+                top: 446,
+                right: 756,
+                bottom: 716,
+            }),
+        };
+        let (axis, word) = view.encode(1440, 900).unwrap();
+        assert_eq!(Visible::decode(word, axis, (1440, 900)), Some(view));
+    }
+
+    #[test]
     fn adjacent_annex_b_motion_preserves_the_fragment_budget() {
         let (bytes, _) = encoded(12, 0, None);
         assert_eq!(
