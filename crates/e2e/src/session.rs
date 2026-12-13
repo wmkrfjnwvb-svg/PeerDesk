@@ -348,9 +348,7 @@ struct Pair<'a> {
     /// 本地时间。
     now: Time,
     next_feedback: Time,
-    video_since_feedback: u32,
-    reported_floor: u32,
-    last_feedback: Time,
+    feedback_schedule: peerdesk_core::media::reports::Schedule,
     next_tick: Time,
     pacer: peerdesk_core::pacer::Pacer,
     pacing: bool,
@@ -512,7 +510,7 @@ impl<'a> Pair<'a> {
             overall_wait: 0,
             features: Vec::new(),
             frame_path: (s.trace && s.codec == CodecKind::H264)
-                .then(frame_path::FramePath::default),
+                .then(|| frame_path::FramePath::new(s.trace_departures)),
             source_history: s.temporal.then(peerdesk_core::temporal::Source::default),
             quality: (s.trace && s.codec == CodecKind::H264).then(quality::Trace::default),
             trace_events: s.trace,
@@ -533,10 +531,7 @@ impl<'a> Pair<'a> {
             journal,
             now: Time::ZERO,
             next_feedback: Time(FEEDBACK_US),
-            // 上次反馈以来收到的画面包数、上次报告的 floor、上次反馈的时间（反馈节奏和产品一样，见 IDLE_FEEDBACK_US）
-            video_since_feedback: 0,
-            reported_floor: 0,
-            last_feedback: Time::ZERO,
+            feedback_schedule: peerdesk_core::media::reports::Schedule::new(Time::ZERO),
             next_tick: Time::ZERO,
             pacer: peerdesk_core::pacer::Pacer::new(Time(0)),
             pacing: s.pacing,
@@ -702,26 +697,33 @@ impl<'a> Pair<'a> {
             }
         }
         let frame_us = 1_000_000 / u64::from(self.s.fps.max(1));
-        if self.trace_events && (self.pending || self.tx.wants_frame()) && self.tx.due(now) {
-            if self.tx.key_pending() {
-                self.gate.0 += 1;
-            } else if self.tx.in_flight_full(now) {
-                self.gate.1 += 1;
-            } else if self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us) {
-                self.gate.2 += 1;
+        use peerdesk_core::media::admission::{Block, Decision};
+        let demand = self.tx.frame_demand(self.pending);
+        let pacer_busy = self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us);
+        let slot = self
+            .tx
+            .request_frame(now, demand.wanted(), self.encoding.busy(), pacer_busy);
+        if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+            log.opportunity(now, changed, demand, slot, self.pacer.queued_bytes());
+        }
+        // 保留历史计数，编码忙也能同时观察到传输受限。真正的跳帧原因另记。
+        if self.trace_events && slot.wanted && slot.due {
+            match slot.transport() {
+                Some(Block::Reference) => self.gate.0 += 1,
+                Some(Block::InFlight) => self.gate.1 += 1,
+                Some(Block::Pacer) => self.gate.2 += 1,
+                None => {}
             }
         }
-        let wanted = self.pending || self.tx.wants_frame();
-        let pacer_busy = self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us);
-        // 和产品一样：上一帧还在编码时这一帧不编（产品的 `encoding`，不问 frame_gate）
-        let busy = self.encoding.busy();
-        let started = !busy && self.tx.frame_gate(now, wanted, pacer_busy);
+        let started = slot.decision() == Decision::Start;
         if let Some(video_frame) = video {
             self.opportunities.push(motion::Capture {
                 at_us: now.micros(),
                 video_frame,
                 effective_fps: self.tx.fps(),
-                decision: motion::decision(&self.tx, now, started, busy, wanted),
+                limits: self.tx.fps_limits(),
+                transport_ready: slot.transport().is_none(),
+                decision: motion::decision(slot.decision()),
                 wall_us: None,
                 budget: None,
             });
@@ -795,6 +797,9 @@ impl<'a> Pair<'a> {
                 if let Some(path) = &mut self.frame_path {
                     let after = self.tx.stats();
                     if after.frames != before.frames {
+                        if let Some(log) = &mut path.departures {
+                            log.debug.publish(now, after.frames, &self.tx, &out);
+                        }
                         path.inline(
                             after.frames,
                             now,
@@ -913,6 +918,10 @@ impl<'a> Pair<'a> {
             );
         }
         if self.tx.stats().frames != before.frames {
+            if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                log.debug
+                    .publish(self.now, pending.job.frame_id, &self.tx, &out);
+            }
             if let Encoding::Delayed { captures, .. } = &mut self.encoding {
                 captures.insert(pending.job.frame_id, pending.job.started);
             }
@@ -976,22 +985,17 @@ impl<'a> Pair<'a> {
         self.profile.stop(Part::Control, controlling);
         self.send(net)?;
         let controlling = self.profile.start();
-        let feedback_due = self.next_feedback <= now && {
+        let feedback = (self.next_feedback <= now).then(|| {
             self.next_feedback = now.plus(FEEDBACK_US);
-            let (floor, _) = self.rx.settle(now);
-            let news = self.video_since_feedback > 0
-                || floor != self.reported_floor
-                || self.rx.wants_nack(now);
-            let due = news || now.since(self.last_feedback) >= IDLE_FEEDBACK_US;
-            if due {
-                self.video_since_feedback = 0;
-                self.reported_floor = floor;
-                self.last_feedback = now;
+            self.feedback_schedule.poll(&mut self.rx, now)
+        });
+        if let Some(report) = feedback.and_then(|check| check.report) {
+            let fb = report.body;
+            if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                trace
+                    .receipts
+                    .generated(now, self.fb_seq, &fb, self.s.probe_ids, report.reason);
             }
-            due
-        };
-        if feedback_due {
-            let fb = self.rx.feedback_datagram(now);
             let header = Header {
                 channel: Channel::Control,
                 flags: 0,
@@ -1037,7 +1041,21 @@ impl<'a> Pair<'a> {
                 .frame_path
                 .as_ref()
                 .and_then(|_| self.tx.oldest_unacked());
-            let again = self.tx.on_feedback_datagram(now, body).unwrap_or_default();
+            let again =
+                if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                    let before = frame_path::debug::Control::read(&self.tx);
+                    let packets = self
+                        .tx
+                        .on_feedback_with_repairs(now, body, |decision| {
+                            trace.debug.retry(now, header.seq, decision);
+                        })
+                        .unwrap_or_default();
+                    trace.receipts.processed(now, header.seq, oldest, &packets);
+                    trace.debug.feedback(now, header.seq, before, &self.tx);
+                    packets
+                } else {
+                    self.tx.on_feedback_datagram(now, body).unwrap_or_default()
+                };
             if let (Some(path), Some(first), Some(obs)) =
                 (&mut self.frame_path, oldest, self.tx.last_observation())
             {
@@ -1087,7 +1105,10 @@ impl<'a> Pair<'a> {
             }
             return Ok(());
         }
-        self.video_since_feedback = self.video_since_feedback.saturating_add(1);
+        if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+            trace.arrived(header.seq, now);
+        }
+        self.feedback_schedule.received();
         let size = u64::try_from(size).unwrap_or(u64::MAX);
         self.received_bytes = self.received_bytes.saturating_add(size);
         self.first_received.get_or_insert(now);
@@ -1095,6 +1116,11 @@ impl<'a> Pair<'a> {
         self.flow.received(now, size, now.since(header.send_time));
         let receiving = self.profile.start();
         let before = self.rx.stats();
+        let snapshot = self
+            .frame_path
+            .as_ref()
+            .and_then(|p| p.departures.as_ref())
+            .map(|_| frame_path::debug::Receive::read(&self.rx));
         let got = if let Some(decoding) = self.decoding.as_mut() {
             // 保持产品语义：现在完成组帧并记录 ACK，CPU 队列稍后才完成。
             if let Ok(jobs) =
@@ -1109,6 +1135,12 @@ impl<'a> Pair<'a> {
         };
         // 这个包让几帧收齐了：每帧到齐要多久（收齐的帧数和用时之和的增量；一次收齐几帧时取平均）
         let after = self.rx.stats();
+        if let (Some(before), Some(log)) = (
+            snapshot,
+            self.frame_path.as_mut().and_then(|p| p.departures.as_mut()),
+        ) {
+            log.debug.receive(now, header.seq, before, &self.rx);
+        }
         let frames = after.assembled.saturating_sub(before.assembled);
         if frames > 0 {
             let us = after.assembly_us_sum.saturating_sub(before.assembly_us_sum);
@@ -1151,6 +1183,13 @@ impl<'a> Pair<'a> {
     fn release_decoded(&mut self) -> Result<(), Error> {
         let completion = self.decoding.as_mut().and_then(|d| d.complete(self.now));
         if let Some((frame_id, result)) = completion {
+            if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
+                log.debug.completed(
+                    self.now,
+                    frame_id,
+                    result.as_ref().map(Option::is_some).map_err(|_| ()),
+                );
+            }
             if let Some(record) = self
                 .decode_summary
                 .records
@@ -1240,6 +1279,9 @@ impl<'a> Pair<'a> {
         }
         if let Some(path) = &mut self.frame_path {
             path.shown(now, frame_id, p, trigger);
+            if let Some(log) = &mut path.departures {
+                log.debug.display(now, frame_id, trigger);
+            }
         }
         self.first_shown_psnr.get_or_insert(p);
         if p.is_finite() {
@@ -1488,13 +1530,25 @@ pub(crate) struct Tagged<'n, N> {
 }
 
 impl<N: Network<Packet>> Tagged<'_, N> {
+    pub(crate) fn begin_dispatch(
+        &mut self,
+        now: Time,
+        bps: u64,
+        credit: peerdesk_core::pacer::Credit,
+    ) {
+        if let Some(log) = self.path.as_mut().and_then(|p| p.departures.as_mut()) {
+            log.begin(now, bps, credit);
+        }
+    }
+
     pub(crate) fn send(
         &mut self,
-        size_bytes: usize,
+        seq: u32,
         bytes: Vec<u8>,
         now: Time,
         packet: &peerdesk_core::media::Outgoing,
     ) {
+        let size_bytes = bytes.len();
         let before = self.path.as_ref().map(|_| self.net.stats());
         self.packets += 1;
         self.net.send(
@@ -1508,10 +1562,14 @@ impl<N: Network<Packet>> Tagged<'_, N> {
         );
         if let (Some(path), Some(stats)) = (&mut self.path, before) {
             let after = self.net.stats();
+            let wire_bytes = u64::try_from(size_bytes).unwrap_or(u64::MAX);
+            if let Some(log) = &mut path.departures {
+                log.packet(seq, wire_bytes, packet);
+            }
             path.sent(
                 now,
                 packet,
-                u64::try_from(size_bytes).unwrap_or(u64::MAX),
+                wire_bytes,
                 after.queue_dropped > stats.queue_dropped,
                 after.lost > stats.lost,
             );
@@ -1833,6 +1891,61 @@ mod tests {
         assert!(o
             .first_picture_ms
             .is_some_and(|ms| ms >= completed_at as f64 / 1000.0));
+    }
+
+    #[test]
+    fn debug_decisions_follow_both_clocks_without_changing_a_picture() {
+        let mut s = completion_scenario(
+            "debug-frames",
+            vec![Phase {
+                action: Action::Scrolling,
+                frames: 24,
+            }],
+            7_000,
+        );
+        s.codec = CodecKind::H264;
+        s.trace = true;
+        for inline in [false, true] {
+            if inline {
+                s.encode_time = encode_time::EncodeTime::Zero;
+            }
+            s.trace_departures = false;
+            let plain = run(&s).unwrap();
+            assert!(plain.frame_path.as_ref().unwrap().departures.is_none());
+            s.trace_departures = true;
+            let traced = run(&s).unwrap();
+            assert_eq!(fingerprint(&traced), fingerprint(&plain));
+            assert_eq!(traced.trace, plain.trace);
+            let log = traced
+                .frame_path
+                .as_ref()
+                .unwrap()
+                .departures
+                .as_ref()
+                .unwrap();
+            let mut raw = Vec::new();
+            log.debug.write(&mut raw).unwrap();
+            let rows = String::from_utf8(raw).unwrap();
+            let events: Vec<_> = rows
+                .lines()
+                .skip(1)
+                .map(|line| {
+                    let mut cols = line.split(',');
+                    let at = cols.next().unwrap().parse::<u64>().unwrap();
+                    let kind = cols.next().unwrap();
+                    (at, kind)
+                })
+                .collect();
+            assert!(events.windows(2).all(|w| w[0].0 <= w[1].0));
+            let count = |key| events.iter().filter(|e| e.1 == key).count();
+            assert!(count("publish") > 1 && count("feedback") > 0);
+            assert!(count("receive") > 0);
+            assert_eq!(
+                count("display"),
+                usize::try_from(traced.phases[0].frames_shown).unwrap()
+            );
+            assert!(rows.contains("loss_permille=") && rows.contains("parity="));
+        }
     }
 
     #[test]

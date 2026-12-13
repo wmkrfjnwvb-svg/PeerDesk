@@ -217,6 +217,8 @@ pub struct QpControl {
     map: QpMap,
     /// 画面停下了（见 [`Self::on_still`]），之后还没编过帧。
     stopped: bool,
+    /// 提前输入的额度也限制大帧。
+    pub(crate) bounded_input: bool,
     /// 补清晰一帧最多补多少字节（见 [`Self::set_refine_step`]）。
     refine_step: Option<u64>,
 }
@@ -242,6 +244,24 @@ fn rescale(bytes: u64, from: u8, to: u8) -> u64 {
     b
 }
 
+/// 同一次试算的中间值。只保留标量，不带图像、抽样点或 QP 表。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Choice {
+    pub source: &'static str,
+    pub candidate: u8,
+    pub qp: u8,
+    pub step: Option<Step>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Step {
+    pub top: u8,
+    pub floor: u8,
+    pub limit: Option<u64>,
+    pub last_bytes: Option<u64>,
+    pub stop: &'static str,
+}
+
 impl QpControl {
     /// 创建，QP 不超过 `max_qp`（夹在 [`MIN_QP`, `MAX_QP`]）。
     #[must_use]
@@ -255,6 +275,7 @@ impl QpControl {
             cap: None,
             map: QpMap::default(),
             stopped: false,
+            bounded_input: false,
             refine_step: None,
         }
     }
@@ -344,25 +365,65 @@ impl QpControl {
         pixels: u64,
         step_cap: Option<u64>,
         statics: Option<&Statics>,
-    ) -> u8 {
+    ) -> Step {
         let key_at = |q| self.key_bytes(pixels, q);
         let top = statics.map_or(now, Statics::top);
         let more_at = |q: u8| match statics {
             Some(st) => st.more(q, key_at),
             None => key_at(q).saturating_sub(key_at(now)),
         };
-        let mut q = top;
-        while q > MIN_QP {
+        let mut step = Step {
+            top,
+            floor: top,
+            limit: step_cap,
+            last_bytes: None,
+            stop: "minimum",
+        };
+        while step.floor > MIN_QP {
+            let q = step.floor;
             let more = more_at(q - 1);
+            step.last_bytes = Some(more);
             // 补清晰的第一步：链路装得下就降，预算不够也降（下一帧接着用预算）
             let free = step_cap.is_some_and(|cap| q == top && more <= cap);
-            if step_cap.is_some_and(|cap| more > cap) || more > budget && !free {
+            if step_cap.is_some_and(|cap| more > cap) {
+                step.stop = "cap";
+                break;
+            }
+            if more > budget && !free {
+                step.stop = "budget";
+                break;
+            }
+            step.floor -= 1;
+            if more > budget {
+                step.stop = "first_over_budget";
+                break;
+            }
+        }
+        step
+    }
+
+    // 受限连续变化只从原有候选向细处试算。上一帧的实际字节数估运动，
+    // 同时扣除本帧未动区域要重编的残差；不能把同一笔预算花两次。
+    fn fit_bounded_change(
+        &self,
+        mut q: u8,
+        limit: u64,
+        pixels: u64,
+        still: Option<&Statics>,
+    ) -> u8 {
+        let (Some((bytes, previous, Kind::Change)), Some(still)) = (self.last, still) else {
+            return q;
+        };
+        if !self.bounded_input || self.stopped || q >= previous || still.total == 0 {
+            return q;
+        }
+        while q > KEY_MIN_QP {
+            let motion = rescale(bytes, previous, q - 1);
+            let detail = still.more(q - 1, |x| self.key_bytes(pixels, x));
+            if motion.saturating_add(detail) > limit {
                 break;
             }
             q -= 1;
-            if more > budget {
-                break;
-            }
         }
         q
     }
@@ -380,10 +441,28 @@ impl QpControl {
         changed_permille: Option<u64>,
         changed: Option<&[bool]>,
     ) -> u8 {
+        self.choose(kind, target, key_allowed, pixels, changed_permille, changed)
+            .qp
+    }
+
+    pub(crate) fn choose(
+        &self,
+        kind: Kind,
+        target: u64,
+        key_allowed: u64,
+        pixels: u64,
+        changed_permille: Option<u64>,
+        changed: Option<&[bool]>,
+    ) -> Choice {
         let target = target.max(1);
         let statics = self.map.statics(changed);
-        let qp = match kind {
-            Kind::Key => self.fit(KEY_MIN_QP, key_allowed, |q| self.key_bytes(pixels, q)),
+        let mut source;
+        let mut step = None;
+        let candidate = match kind {
+            Kind::Key => {
+                source = "key";
+                self.fit(KEY_MIN_QP, key_allowed, |q| self.key_bytes(pixels, q))
+            }
             Kind::Change => {
                 let now = self.qp.unwrap_or(BASE_QP);
                 // 变化的这块区域整个换成新内容（不能靠运动补偿）时，QP 为 q 估计多大
@@ -396,6 +475,7 @@ impl QpControl {
                 let q = match self.last {
                     // 上一帧也是在变的增量帧（中间没停过）：按它的实际大小和目标比修正
                     Some((bytes, q, Kind::Change)) if !self.stopped => {
+                        source = "previous";
                         let mut delta = 0i32;
                         let mut b = bytes.max(1);
                         let max_up = if self.cap.is_some() {
@@ -430,35 +510,59 @@ impl QpControl {
                     // 静止后第一帧变化：按变化面积估计大小，装进大帧时限（大面积和关键帧一样不低于 KEY_MIN_QP：
                     // 高熵画面按 QP 12 整屏编会超出 openh264 的码流缓冲）；不知道面积时用上一次在变时的 QP
                     Some(_) | None => match changed_permille {
-                        Some(area) => self.fit(
-                            if area >= LARGE_CHANGE_PERMILLE {
-                                KEY_MIN_QP
-                            } else {
-                                MIN_QP
-                            },
-                            key_allowed,
-                            |x| renewed(area, x),
-                        ),
-                        None => self.change_qp.unwrap_or(now).max(now),
+                        Some(area) => {
+                            source = "area";
+                            self.fit(
+                                if area >= LARGE_CHANGE_PERMILLE {
+                                    KEY_MIN_QP
+                                } else {
+                                    MIN_QP
+                                },
+                                key_allowed,
+                                |x| renewed(area, x),
+                            )
+                        }
+                        None => {
+                            source = "history";
+                            self.change_qp.unwrap_or(now).max(now)
+                        }
                     },
                 };
                 // 比当前画面的 QP 低：静止的部分也会跟着重编（等于补清晰），只能低到预算补得动的程度。不像补清晰的帧
                 // 那样“至少降 1”：以前这里也至少降 1，打字时 QP 一路往下推到画面的 QP 以下，每次都把整幅静止画面重编细
                 // 一级，1 Mbps 上一个字 15–30 KB（预算 3–10 KB），冻结（微软轨迹 1ed9306e2831ab8d，2026-12-04）
-                q.max(self.refine_floor(now, target, pixels, None, statics.as_ref()))
+                let floor = self.refine_floor(now, target, pixels, None, statics.as_ref());
+                step = Some(floor);
+                let fitted =
+                    self.fit_bounded_change(q, target.min(key_allowed), pixels, statics.as_ref());
+                if fitted < q {
+                    source = "motion_and_detail";
+                }
+                fitted
             }
-            Kind::Refine => self.refine_floor(
-                self.qp.unwrap_or(BASE_QP),
-                target.saturating_mul(REFINE_BUDGET_FACTOR),
-                pixels,
-                Some(
-                    self.refine_step
-                        .unwrap_or_else(|| key_allowed.saturating_mul(REFINE_STEP_KEY_TIMES)),
-                ),
-                statics.as_ref(),
-            ),
+            Kind::Refine => {
+                source = "refine";
+                let floor = self.refine_floor(
+                    self.qp.unwrap_or(BASE_QP),
+                    target.saturating_mul(REFINE_BUDGET_FACTOR),
+                    pixels,
+                    Some(
+                        self.refine_step
+                            .unwrap_or_else(|| key_allowed.saturating_mul(REFINE_STEP_KEY_TIMES)),
+                    ),
+                    statics.as_ref(),
+                );
+                step = Some(floor);
+                floor.floor
+            }
         };
-        self.capped(kind, qp.clamp(MIN_QP, self.max_qp))
+        let qp = step.map_or(candidate, |s| candidate.max(s.floor));
+        Choice {
+            source,
+            candidate,
+            step,
+            qp: self.capped(kind, qp.clamp(MIN_QP, self.max_qp)),
+        }
     }
 
     /// 一帧整屏变化编出来 `bytes` 字节（用的 QP 是 `qp`），超过大帧时限 `allowed` 的 [`OVERSHOOT_TIMES`] 倍时，
@@ -520,6 +624,44 @@ mod tests {
             QpControl::new(40).next(Kind::Key, 1, 1, P720, None, None),
             40
         );
+    }
+
+    #[test]
+    fn bounded_input_prices_motion_and_still_detail_in_one_budget() {
+        let mut c = QpControl::default();
+        let pixels = 1440 * 900;
+        let moved = [true, false];
+        let detail = [1, 2];
+        c.on_frame(Kind::Key, 59_092, 44, pixels, Coded::Whole(&detail));
+        c.on_frame(
+            Kind::Change,
+            2_489,
+            42,
+            pixels,
+            Coded::Changed(&moved, &detail),
+        );
+        let choose = |c: &QpControl, budget| {
+            c.next(
+                Kind::Change,
+                budget,
+                budget,
+                pixels,
+                Some(333),
+                Some(&moved),
+            )
+        };
+        // 05604 前一帧变化很小，不能把整个预算同时许给运动和未动的文字。
+        let cost =
+            |q| rescale(2_489, 42, q) + (c.key_bytes(pixels, q) - c.key_bytes(pixels, 42)) * 2 / 3;
+        let available = cost(39);
+        let richer = cost(38);
+        assert_eq!(choose(&c, available), 40, "普通连续变化保留平滑");
+        c.bounded_input = true;
+        assert_eq!(choose(&c, available - 1), 40);
+        assert_eq!(choose(&c, available), 39, "两项合计正好装得下");
+        assert_eq!(choose(&c, richer), 38);
+        c.bounded_input = false;
+        assert_eq!(choose(&c, available), 40);
     }
 
     #[test]

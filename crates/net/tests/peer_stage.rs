@@ -8,7 +8,7 @@ use peerdesk_core::{
     proto::{Caps, Channel},
     screen::Screen,
     session::SessionConfig,
-    stage_feedback::{self as stage, DecodeResult, Record},
+    stage_feedback::{self as stage, receipt::LastDecode, DecodeResult, Record},
     video::{FrameHeader, VideoDecoder},
 };
 use peerdesk_net::{
@@ -197,6 +197,7 @@ async fn actual_session(mode: usize, stage_enabled: bool) -> TestResult {
     }
     if !stage_enabled {
         assert!(hr.peer_stage.is_none());
+        assert_eq!(hr.last_decode, LastDecode::NotNegotiated);
         assert_eq!(cr.stage_added_wire_bytes, 0);
         return Ok(());
     }
@@ -217,6 +218,23 @@ async fn actual_session(mode: usize, stage_enabled: bool) -> TestResult {
             && identity.header.width > 0
             && identity.header.height > 0
     );
+    // 末帧有回执才能使用当帧的解码结果；较早帧的报告仍保留在原字段里。
+    if identity.frame == hr.frames_sent {
+        let LastDecode::Reported {
+            identity: target,
+            result: status,
+            age: Some(age),
+        } = hr.last_decode
+        else {
+            return Err("真实同帧解码报告没有匹配到末帧".into());
+        };
+        assert_eq!((target, status), (identity, result));
+        assert!(age
+            .since_publish_us
+            .is_none_or(|v| v >= age.since_received_us));
+    } else {
+        assert!(!matches!(hr.last_decode, LastDecode::Reported { .. }));
+    }
     assert!(queue.get().is_some() && service.get().is_some());
     if mode != 2 {
         assert!(service.get().is_some_and(|v| v >= 40_000));

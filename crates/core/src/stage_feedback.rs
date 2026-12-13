@@ -1,4 +1,6 @@
 //! 认证会话内的阶段观测；不拥有任何网络容量后验。
+pub mod receipt;
+
 use crate::{
     video::{FrameHeader, FRAME_HEADER_LEN},
     wire::{Reader, Writer},
@@ -310,6 +312,7 @@ pub struct SentIdentity {
 #[derive(Debug, Default)]
 pub struct IdentityRing {
     frames: VecDeque<SentIdentity>,
+    accepted: Option<receipt::Accepted>,
 }
 impl IdentityRing {
     pub fn register(&mut self, identity: Identity) {

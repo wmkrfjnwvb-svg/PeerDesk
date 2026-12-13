@@ -69,7 +69,25 @@ def insert_motion(lines, name, action, start, duration, total):
             yield line
 
 
-def variants(out, key, path, events, observe_tail):
+def windows(start, total, fps, observe_tail, shift_actions):
+    duration = min(fps, total - start)
+    if (observe_tail or shift_actions) and duration == fps:
+        return
+    if shift_actions:
+        # 保留首次归档的文件身份。诊断窗口敏感性，不能充当独立留出集。
+        for offset in (-4, -2, 2, 4):
+            new_start = start + offset
+            if not 0 < new_start < total:
+                raise ValueError("移动后的操作起点超出会话")
+            suffix = ("m" if offset < 0 else "p") + str(abs(offset))
+            yield new_start, total - new_start, total, "-holdout-" + suffix
+    elif observe_tail:
+        yield start, duration, total + 3 * fps, "-observe3s"
+    else:
+        yield start, duration, total, ""
+
+
+def variants(out, key, path, events, observe_tail, shift_actions):
     lines = path.read_text(encoding="utf-8").splitlines()
     fields = dict(line.split(" ", 1) for line in lines if " " in line)
     if (fields["phases"], fields["codec"], fields["phase.0"]) != ("1", "h264", "action=idle frames=300"):
@@ -81,24 +99,22 @@ def variants(out, key, path, events, observe_tail):
     for trigger, time, start in triggers(key, events, 1_000_000 // fps):
         if not 0 < start < total:
             raise ValueError(f"{key} 动作超出原场景时限")
-        duration = min(fps, total - start)
-        if observe_tail and duration == fps:
-            continue
-        extra = 3 * fps if observe_tail else 0
-        for action in ACTIONS:
-            filename = f"{case}__{trigger}__{action}.world"
-            name = f"{original}-{trigger}-{action}"
-            if observe_tail:
-                name += "-observe3s"
-            new = insert_motion(lines, name, action, start, duration, total + extra)
-            (out / filename).write_text("\n".join(new) + "\n", encoding="utf-8")
-            yield filename, key, trigger, time, start, action, duration
+        for first, duration, length, suffix in windows(start, total, fps, observe_tail, shift_actions):
+            for action in ACTIONS:
+                name = f"{original}-{trigger}-{action}{suffix}"
+                filename = f"{name}.world" if shift_actions else f"{case}__{trigger}__{action}.world"
+                new = insert_motion(lines, name, action, first, duration, length)
+                (out / filename).write_text("\n".join(new) + "\n", encoding="utf-8")
+                yield filename, key, trigger, time, first, action, duration
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="新目录")
-    parser.add_argument("--observe-tail", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--shift-actions", action="store_true",
+                      help="保持结束时刻不变，移动 6 个截断用例的操作起点，分别提前和延后 2、4 拍")
+    mode.add_argument("--observe-tail", action="store_true",
                         help="只生成 6 个截断用例，保持动作与最后链路参数，追加 3 秒静止观察")
     args = parser.parse_args()
     out = args.out
@@ -112,7 +128,7 @@ def main():
             writer = csv.writer(f)
             writer.writerow("file original_hash trigger trigger_us start_frame action action_frames".split())
             for key, path in sources.items():
-                writer.writerows(variants(out, key, path, events[key], args.observe_tail))
+                writer.writerows(variants(out, key, path, events[key], args.observe_tail, args.shift_actions))
 
 
 if __name__ == "__main__":
