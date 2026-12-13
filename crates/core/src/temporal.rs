@@ -297,6 +297,49 @@ mod tests {
     }
 
     #[test]
+    fn repaired_again_uses_the_latest_unfiltered_decode_in_each_region() {
+        let mut filter = Filter::default();
+        let screen = |pixel| Screen::new(17, 19, pixel * 0x010101_u32);
+        let mut update = |id, key, proof, qp, value| {
+            filter.present(id, key, Some(Hint { proof, qp }), &screen(value))
+        };
+        update(1, true, Proof::Whole(0), 12, 90);
+        update(2, true, Proof::Whole(1), 43, 140);
+        let rect = Damage::parse(0).unwrap();
+        let moving = update(3, false, Proof::Adjacent(rect), 40, 30);
+        assert_eq!(moving.pixels().first(), screen(30).pixels().first());
+        let fine = update(4, false, Proof::Whole(1), 28, 45);
+        assert_eq!(fine.pixels().first(), screen(45).pixels().first());
+        assert_eq!(
+            fine.pixels().last(),
+            blend(&screen(90), &screen(45), 31).pixels().last()
+        );
+        // 两帧没能显示，跨度仍覆盖最新见到的画面，上次发生变化的区域已经有新的清晰解码。
+        let repaired = update(7, true, Proof::Whole(4), 44, 140);
+        assert_eq!(
+            repaired.pixels().first(),
+            blend(&screen(45), &screen(140), 16).pixels().first()
+        );
+        assert_eq!(
+            repaired.pixels().last(),
+            blend(&screen(90), &screen(140), 32).pixels().last()
+        );
+        let other = update(
+            8,
+            false,
+            Proof::Adjacent(Damage::parse(33).unwrap()),
+            39,
+            177,
+        );
+        assert_eq!(
+            other.pixels().first(),
+            blend(&screen(45), &screen(177), 16).pixels().first(),
+            "未动部分只用未融合的原始解码作基准"
+        );
+        assert_eq!(other.pixels().last(), screen(177).pixels().last());
+    }
+
+    #[test]
     fn higher_qp_on_a_delta_is_not_a_reference_reset() {
         let mut filter = Filter::default();
         filter.present(
