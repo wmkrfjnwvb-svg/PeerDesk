@@ -2647,6 +2647,7 @@ mod tests {
     use crate::estimator::RateEstimator;
     use std::sync::{Arc, Mutex};
 
+    mod dependent_repair;
     mod idle_restore;
     mod stage_feedback;
 
