@@ -16,7 +16,9 @@ impl SingleParity {
         } else if feedback.recv_bytes_per_s > 0
             && feedback.delivered & 1 != 0
             && feedback.floor != 0
-            && self.last_floor != Some(feedback.floor)
+            && self
+                .last_floor
+                .is_none_or(|last| (1..(1 << 31)).contains(&feedback.floor.wrapping_sub(last)))
             && self.blocked_until.is_none_or(|until| now >= until)
         {
             if self.clean_until.is_none_or(|until| now > until) {
