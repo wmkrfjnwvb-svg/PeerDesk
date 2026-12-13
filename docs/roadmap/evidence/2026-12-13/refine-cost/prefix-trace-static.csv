@@ -1,0 +1,3 @@
+world_hash,frames_rows,rtx_fragments_ms7,retry_bytes_from_frames,link_lost_frames,ack_verdict_frames,non_ack_verdict_frames,phases_freezes,phases_max_wait_ms,trace_last_snapshot_ms,trace_snapshot_complete
+334295797c62705b,440,0,0,0,440,0,1,276,32499,no; 32s snapshot only
+1ed9306e2831ab8d,388,20,22199,0,388,0,2,228,32366,no; 32s snapshot only
