@@ -59,6 +59,17 @@ pub struct FpsGovernor {
 }
 
 impl FpsGovernor {
+    pub(crate) fn on_refinement(
+        &mut self,
+        now: Time,
+        encode_us: u64,
+        hardware: bool,
+        size: usize,
+        budget: usize,
+        qp: Option<u8>,
+    ) {
+        self.on_frame(now, encode_us, hardware, size, budget, qp);
+    }
     /// 创建，从 `max_fps` 开始，档位按办公策略。
     #[must_use]
     pub fn new(max_fps: u32) -> Self {
@@ -260,6 +271,42 @@ impl FpsGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "h264-fit-split")]
+    #[test]
+    fn background_steps_are_not_live_motion_fit_samples() {
+        let mut g = FpsGovernor::new(10);
+        for i in 0..6 {
+            g.on_refinement(Time(i * 200_000), 0, false, 2_890, 419, Some(38));
+        }
+        assert_eq!(g.fps(), 10);
+        assert!(!g.due(Time(1_050_000)));
+        assert!(g.due(Time(1_100_000)));
+        for i in 0..3 {
+            g.on_frame(
+                Time(1_100_000 + i * 100_000),
+                0,
+                false,
+                2_890,
+                419,
+                Some(38),
+            );
+        }
+        assert_eq!(g.fps(), 8);
+    }
+
+    #[cfg(feature = "h264-fit-split")]
+    #[test]
+    fn idle_clock_cannot_prove_sustained_foreground_capacity() {
+        let mut g = FpsGovernor::new(30);
+        for i in 0..3 {
+            g.on_frame(Time(i * 100_000), 0, false, 2_890, 419, Some(38));
+        }
+        g.on_frame(Time(400_000), 0, false, 250, 419, Some(38));
+        g.on_refinement(Time(1_000_000), 0, false, 250, 419, Some(38));
+        g.on_frame(Time(2_400_000), 0, false, 250, 419, Some(38));
+        assert_eq!(g.fps(), 20);
+    }
 
     #[test]
     fn supply_snapshot_keeps_both_limits_and_does_not_consume_events() {

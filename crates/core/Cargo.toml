@@ -20,3 +20,6 @@ crc32fast = "1"
 
 [lints]
 workspace = true
+
+[features]
+h264-fit-split = []

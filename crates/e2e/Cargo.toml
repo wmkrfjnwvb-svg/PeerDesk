@@ -28,3 +28,6 @@ peerdesk-platform.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+h264-fit-split = ["peerdesk-core/h264-fit-split"]
