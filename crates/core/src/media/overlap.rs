@@ -26,15 +26,25 @@ impl Recovery {
 pub(super) struct InterCost {
     fastest: Option<u64>,
     previous: u64,
+    last_input: Option<Time>,
+    interval_us: u64,
 }
 
 impl InterCost {
     pub(super) fn observe(&mut self, key: bool, busy_us: u64) {
         if key {
+            self.last_input = None;
+            self.interval_us = 0;
             self.previous = self.fastest.take().unwrap_or(0);
         } else {
             self.fastest = Some(self.fastest.map_or(busy_us, |old| old.min(busy_us)));
         }
+    }
+
+    pub(super) fn input(&mut self, now: Time, fps: u32) {
+        let interval = 1_000_000 / u64::from(fps.max(1));
+        self.interval_us = self.last_input.map_or(0, |at| now.since(at).min(interval));
+        self.last_input = Some(now);
     }
 
     fn available(&self) -> u64 {
@@ -108,6 +118,36 @@ mod tests {
             wait,
             Recovery::RoundTrip,
             [Some(sent), Some(Time(9_480_000))]
+        ));
+    }
+
+    #[test]
+    fn choose_the_nearer_live_capture_for_a_pending_repair() {
+        let mut cost = InterCost::default();
+        cost.observe(false, 76_200);
+        cost.observe(true, 177_600);
+        let sent = Time(9_432_463);
+        let first = Time(9_499_905);
+        let next = Time(9_533_238);
+        let ready =
+            |c: &InterCost, t, wait| c.repair_ready(t, wait, Recovery::RoundTrip, [Some(sent)]);
+        cost.input(first, 30);
+        assert!(!ready(&cost, first, 180_000));
+        assert!(!ready(&cost, next, 180_000), "没有观测到第二次变化");
+        cost.input(next, 30);
+        assert!(ready(&cost, next, 180_000), "离这一拍更近，避免白等整拍");
+        let boundary = next.since(sent) + 76_200 + 33_333 / 2;
+        assert!(ready(&cost, next, boundary));
+        assert!(!ready(&cost, next, boundary + 1));
+        assert!(!cost.repair_ready(next, 180_000, Recovery::RoundTrip, [None]));
+        assert!(!cost.repair_ready(next, 180_000, Recovery::Unseen, [Some(sent)]));
+        cost.observe(true, 1);
+        cost.input(Time(10_000_000), 30);
+        assert!(!cost.repair_ready(
+            Time(10_000_000),
+            1,
+            Recovery::RoundTrip,
+            [Some(Time(10_000_000))]
         ));
     }
 
