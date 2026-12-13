@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(super) struct Window {
+    path_start: Option<Time>,
     peak: u64,
     drop_at: Option<Time>,
     original: Option<SentPacket>,
@@ -21,11 +22,17 @@ struct Gap {
 }
 
 impl Window {
-    pub fn change_path(&mut self, _now: Time) {
-        *self = Self::default();
+    pub fn change_path(&mut self, now: Time) {
+        *self = Self {
+            path_start: Some(now),
+            ..Self::default()
+        };
     }
+
     pub fn observe(&mut self, sample: FrameObservation) {
-        if sample.kind == FrameEvidence::Unconfirmed {
+        if sample.kind == FrameEvidence::Unconfirmed
+            || self.path_start.is_some_and(|start| sample.sent_at <= start)
+        {
             return;
         }
         if sample.kind == FrameEvidence::Capacity && sample.bps < self.peak {
@@ -67,13 +74,9 @@ impl Window {
         {
             self.sent.pop_front();
         }
-        while self
-            .gaps
-            .front()
-            .is_some_and(|g| now.since(g.sent) >= APP_LIMITED_AFTER_US)
-        {
-            self.gaps.pop_front();
-        }
+        // 少量已复核的间隔按反馈先后到达，不一定按出队顺序。
+        self.gaps
+            .retain(|g| now.since(g.sent) < APP_LIMITED_AFTER_US);
     }
 
     pub fn report(&mut self, now: Time, packets: &[PacketResult]) -> Option<u64> {
