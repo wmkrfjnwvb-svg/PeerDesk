@@ -20,38 +20,31 @@ pub(super) fn controls(
         segmented(ui, p, &mut picture.quality, &qualities);
     });
     let _ = muted(ui, p, s.host_quality_hint);
-    ui.separator();
-    rate_choice(ui, p, s, picture.mode, rate);
+    if *rate != HostFrameRate::default() {
+        ui.separator();
+        previous_limit(ui, p, s, picture.mode, rate);
+    }
 }
 
-fn rate_choice(
+/// 保留旧安装上用户主动设置的资源限制，只能在本机撤销。
+fn previous_limit(
     ui: &mut egui::Ui,
     p: &Palette,
     s: &Strings,
     mode: UsageMode,
     rate: &mut HostFrameRate,
 ) {
-    if mode == UsageMode::Design {
-        section_title(ui, s.host_frame_rate, |ui| {
-            let (target, policy) = rate.resolve(60);
-            ui.label(format!(
-                "{} fps",
-                policy.with_mode(mode).sending_fps(target)
-            ));
-        });
-        let _ = muted(ui, p, s.host_design_rate_hint);
-    } else {
-        section_title(ui, s.host_frame_rate, |ui| {
-            egui::ComboBox::from_id_salt("host-frame-rate")
-                .selected_text(rate.label(s))
-                .show_ui(ui, |ui| {
-                    for choice in HostFrameRate::ALL {
-                        ui.selectable_value(rate, choice, choice.label(s));
-                    }
-                });
-        });
-        let _ = muted(ui, p, s.host_frame_rate_hint);
-    }
+    section_title(ui, s.host_frame_rate, |ui| {
+        let (target, policy) = rate.resolve(60);
+        ui.label(format!(
+            "{} fps",
+            policy.with_mode(mode).sending_fps(target)
+        ));
+        if super::super::theme::link_button(ui, p, s.stream_reset).clicked() {
+            *rate = HostFrameRate::default();
+        }
+    });
+    let _ = muted(ui, p, s.host_frame_rate_hint);
 }
 
 #[cfg(test)]
@@ -135,28 +128,41 @@ mod tests {
     }
 
     #[test]
-    fn choosing_a_fixed_frame_rate_only_applies_in_everyday_mode() {
+    fn old_host_rate_can_be_cleared_but_new_targets_belong_to_the_assistant() {
         for s in [&ZH, &EN] {
             let ctx = egui::Context::default();
             let _ = theme::install(&ctx);
             let mut view = Settings {
                 ctx,
                 picture: HostPicture::default(),
-                rate: HostFrameRate::default(),
+                rate: HostFrameRate::ALL[2],
             };
-            let automatic = view.rate.label(s);
-            view.click(s, &automatic);
-            view.draw(s, vec![]);
-            assert!(egui::Popup::is_any_open(&view.ctx));
-            assert_eq!(view.rate, HostFrameRate::default());
             view.click(s, "60 fps");
             assert!(!egui::Popup::is_any_open(&view.ctx));
-            assert_eq!(view.rate.label(s), "60 fps");
-            view.click(s, s.mode_design);
-            view.position(s, "30 fps");
-            view.click(s, s.mode_everyday);
-            view.position(s, "60 fps");
             assert_eq!(view.rate.resolve(30).0, 60);
+            view.click(s, s.stream_reset);
+            assert_eq!(view.rate, HostFrameRate::default());
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clean_settings_do_not_offer_any_global_frame_rate_choices() {
+    for s in [&super::super::i18n::ZH, &super::super::i18n::EN] {
+        let ctx = egui::Context::default();
+        let _ = super::super::theme::install(&ctx);
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                controls(
+                    ui,
+                    &Palette::of(ctx),
+                    s,
+                    &mut HostPicture::default(),
+                    &mut HostFrameRate::default(),
+                );
+            });
+        });
+        assert!(!frame.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Text(t) if t.galley.text() == s.fps_adaptive || t.galley.text() == s.host_frame_rate)));
     }
 }

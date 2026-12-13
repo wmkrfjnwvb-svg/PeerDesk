@@ -624,3 +624,70 @@ fn first_picture_unrun_gl_callback_cannot_enable_input_or_lend_it_to_rgb() {
     w.key_down(egui::Key::C);
     assert!(w.viewer.input.anything_down());
 }
+
+impl Window {
+    fn open_device(&mut self, dir: &std::path::Path, peer: &str, cap: u16) {
+        self.viewer.remember_display_in(dir);
+        self.viewer.peer_id = peer.to_owned();
+        self.connected();
+        self.viewer.restore_display();
+        self.viewer.quality = Some(LinkQuality {
+            host: Some(HostStats {
+                view_fps: Some(ViewFpsStatus {
+                    host_cap: cap,
+                    request: ViewFps::Adaptive,
+                }),
+                fps_cap: 60,
+                view_picture: Some(ViewPictureStatus {
+                    host: ViewPicture::default(),
+                    request: ViewPicture::default(),
+                    effective: ViewPicture::default(),
+                    max_bps: 10_000_000,
+                }),
+                ..HostStats::default()
+            }),
+            ..LinkQuality::default()
+        });
+        self.publish_rgb();
+        self.live_frame(vec![]);
+        self.live_frame(vec![]);
+        self.live_click(theme::icon::SLIDERS_HORIZONTAL);
+        assert!(egui::Popup::is_any_open(&self.ctx));
+    }
+}
+
+#[test]
+fn floating_assistant_remembers_each_fps_limit_without_mixing_same_named_desktops() {
+    let dir = std::env::temp_dir().join(format!("peerdesk-assistant-fps-{}", std::process::id()));
+    let a = "12".repeat(32);
+    let b = "34".repeat(32);
+    for (peer, cap, initial, compact) in [
+        (&a, 360, ViewFps::Adaptive, true),
+        (&b, 60, ViewFps::Adaptive, false),
+        (&a, 360, ViewFps::Fps360, false),
+        (&b, 60, ViewFps::Fps30, true),
+    ] {
+        let mut w = Window::new(compact, vec2(1024., 780.));
+        let s = w.strings;
+        w.viewer.assistant = !compact;
+        w.open_device(&dir, peer, cap);
+        assert_eq!(w.viewer.handle.view_fps(), initial);
+        assert!(locate(&w.live_frame(vec![]), s.stream_per_device).is_positive());
+        if initial != ViewFps::Adaptive {
+            w.live_click(s.stream_reset);
+            assert_eq!(w.viewer.handle.view_fps(), ViewFps::Adaptive);
+        } else if cap == 360 {
+            for rate in ViewFps::ALL.into_iter().skip(1) {
+                w.live_click(&rate.cap().unwrap().to_string());
+                assert_eq!(w.viewer.handle.view_fps(), rate);
+                assert!(!w.viewer.input.anything_down());
+            }
+        } else {
+            w.live_click("30");
+            w.live_click("144");
+            assert_eq!(w.viewer.handle.view_fps(), ViewFps::Fps30);
+        }
+    }
+    assert_eq!(std::fs::read_dir(dir.join("display")).unwrap().count(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}

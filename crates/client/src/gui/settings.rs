@@ -182,6 +182,7 @@ impl HostFrameRate {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn label(self, s: &Strings) -> String {
         self.0
             .map_or_else(|| s.fps_adaptive.to_owned(), |fps| format!("{fps} fps"))
