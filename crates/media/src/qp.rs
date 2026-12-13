@@ -208,6 +208,9 @@ pub struct QpControl {
     last: Option<(u64, u8, Kind)>,
     /// 关键帧大小的估计（QP 34 时每百万像素多少字节），每出一个关键帧更新。
     key_density: u64,
+    /// 上次静止细化按实际选中 QP 的原始估价，与 last 中的实际大小成对。
+    #[cfg(feature = "h264-refine-overrun")]
+    previous_quote: Option<std::num::NonZeroU64>,
     /// 上一次画面在变时用的 QP。
     change_qp: Option<u8>,
     max_qp: u8,
@@ -268,6 +271,8 @@ impl QpControl {
             qp: None,
             last: None,
             key_density: KEY_BYTES_PER_MEGAPIXEL,
+            #[cfg(feature = "h264-refine-overrun")]
+            previous_quote: None,
             change_qp: None,
             max_qp: max_qp.clamp(MIN_QP, MAX_QP),
             cap: None,
@@ -351,6 +356,16 @@ impl QpControl {
         q
     }
 
+    /// 只纠正低估。用未校正的报价作分母，避免已校正过一次就把误差当成消失。
+    #[cfg(feature = "h264-refine-overrun")]
+    fn price_step(&self, estimate: u64) -> u64 {
+        let (Some(quoted), Some((actual, _, Kind::Refine))) = (self.previous_quote, self.last)
+        else {
+            return estimate;
+        };
+        estimate.max(estimate.saturating_mul(actual).div_ceil(quoted.get()))
+    }
+
     /// 往下补清晰，按预算 `budget` 字节一帧能补到多少。`step_cap` 为 `Some` 时（补清晰的帧）至少降 1——除非降一步的
     /// 补充量就超过它（链路一次装不下这么大的一帧，停在原处）；为 `None` 时（变化帧顺带重编静止的部分）只降到预算
     /// 装得下的地方，一步也装不下就不降。补充量：有 QP 表（`statics`）时只算比目标粗的静止部分，从其中最粗的
@@ -379,6 +394,12 @@ impl QpControl {
         while step.floor > MIN_QP {
             let q = step.floor;
             let more = more_at(q - 1);
+            #[cfg(feature = "h264-refine-overrun")]
+            let more = if step_cap.is_some() {
+                self.price_step(more)
+            } else {
+                more
+            };
             step.last_bytes = Some(more);
             // 补清晰的第一步：链路装得下就降，预算不够也降（下一帧接着用预算）
             let free = step_cap.is_some_and(|cap| q == top && more <= cap);
@@ -548,6 +569,15 @@ impl QpControl {
 
     /// 编完一帧：`bytes` 字节、用的 QP `qp`、`pixels` 个像素，编了画面的哪些地方（`coded`，更新 QP 表）。
     pub fn on_frame(&mut self, kind: Kind, bytes: u64, qp: u8, pixels: u64, coded: Coded<'_>) {
+        #[cfg(feature = "h264-refine-overrun")]
+        {
+            self.previous_quote = match (kind, coded) {
+                (Kind::Refine, Coded::Unchanged) => self.map.statics(None).and_then(|area| {
+                    std::num::NonZeroU64::new(area.more(qp, |q| self.key_bytes(pixels, q)))
+                }),
+                _ => None,
+            };
+        }
         self.map.commit(coded, qp);
         if kind == Kind::Key {
             // 换算回 QP 34 的“每百万像素多少字节”，下一个关键帧按它估计
