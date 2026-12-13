@@ -1666,7 +1666,11 @@ impl MediaSender {
     /// 此刻开编这帧会用的分配。只取本机实测，既不启动任务也不推进计时。
     #[must_use]
     pub fn frame_budget_at(&self, now: Time) -> budget::FrameBudget {
-        let mut plan = self.budget_inputs().allocate(
+        self.frame_budget_for(now, self.budget_inputs())
+    }
+
+    fn frame_budget_for(&self, now: Time, inputs: budget::Inputs) -> budget::FrameBudget {
+        let mut plan = inputs.allocate(
             self.frame_interval_us,
             self.sent_start.map(|at| now.since(at)),
             self.network.rate_age_us(now),

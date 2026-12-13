@@ -31,3 +31,4 @@ workspace = true
 
 [features]
 h264-restore-evidence = ["peerdesk-core/h264-restore-evidence"]
+h264-restore-price = ["h264-restore-evidence", "peerdesk-core/h264-restore-price"]

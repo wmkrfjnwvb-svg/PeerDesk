@@ -126,3 +126,69 @@ fn partial_pixel_budget_active_work_and_new_content_never_borrow_a_still_receipt
         assert_eq!(sender.scale.permille(), START_PERMILLE);
     }
 }
+
+#[cfg(feature = "h264-restore-price")]
+fn granted() -> MediaSender {
+    let (mut tx, report) = last_refine(7_157, false);
+    settle(&mut tx, Some(&report), 3);
+    assert_eq!(tx.scale.permille(), FULL_PERMILLE);
+    assert!(tx.frame_demand(false).refresh.restore);
+    tx
+}
+
+// 缩短回放不能同时保留开场和升档后的传输报价。三个参与者分别是开场的
+// 关键帧测量、后继原片对账和编码预算。把高目标从开场强加会使第二帧已经原尺寸，
+// 沿用缩短后的低目标又检不出过高报价。只给纯预算入口传入固定的目标，
+// 真实网络控制、连续历史和响应时间另用完整世界回放验证。
+#[cfg(feature = "h264-restore-price")]
+fn with_high_target(tx: &MediaSender, now: Time) -> budget::FrameBudget {
+    let inputs = budget::Inputs {
+        link_bps: 6_200_450,
+        ..tx.budget_inputs()
+    };
+    tx.frame_budget_for(now, inputs)
+}
+
+#[cfg(feature = "h264-restore-price")]
+#[test]
+fn the_receipt_funds_one_background_job_without_repricing_the_path() {
+    let mut tx = granted();
+    let now = Time(866_658);
+    let rate = tx.rate_bps();
+    let cost = 7_157u64 * 8_000_000 / (ACK - PUBLISHED);
+    let before = with_high_target(&tx, now);
+    assert_eq!(before.inputs.link_bps, 6_200_450);
+    assert!(
+        before.encoder_bps <= cost,
+        "首个原尺寸任务预算 {} 超过实测净载荷 {}",
+        before.encoder_bps,
+        cost
+    );
+    assert!(before.burst_limit.is_none());
+    assert_eq!(before.encoder_bps, with_high_target(&tx, now).encoder_bps);
+    let live = tx.frame_budget_at(now);
+    let job = tx.start_frame(now, 51_000);
+    assert_eq!(job.rate_bps, live.encoder_bps);
+    assert_eq!(job.link_bps, rate);
+    assert!(with_high_target(&tx, now).encoder_bps > cost);
+    assert_eq!(tx.rate_bps(), rate);
+}
+
+#[cfg(feature = "h264-restore-price")]
+#[test]
+fn input_view_route_and_age_invalidate_the_background_quote() {
+    for event in 0..4 {
+        let mut tx = granted();
+        let mut now = Time(866_658);
+        match event {
+            0 => tx.screen_changed(now),
+            1 => tx.set_view(Some((720, 480))),
+            2 => tx.delivery_path_changed(now),
+            _ => now = Time(PUBLISHED + tx.cfg.policy.rate_stale_after_us + 1),
+        }
+        assert!(
+            with_high_target(&tx, now).encoder_bps > 872_246,
+            "event={event}"
+        );
+    }
+}
