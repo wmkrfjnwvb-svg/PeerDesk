@@ -103,3 +103,37 @@ pub(super) fn compose(
     }
     output
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protect_verified_contrast_when_a_coarse_reconstruction_loses_the_edge() {
+        // 一个四像素宽的块，亮暗笔画等量。受损重建保留均值，完全失去对比。
+        let mut fine = Screen::new(16, 16, 0x404040);
+        for y in 0..16 {
+            for x in (1..16).step_by(2) {
+                fine.row_mut(x, y, 1).fill(0xc0c0c0);
+            }
+        }
+        let mut anchor = Arc::new(fine);
+        let decoded = Screen::new(16, 16, 0x808080);
+        let mut deltas = [Some(18); 16];
+        deltas[0] = None;
+        let shown = compose(&mut anchor, &decoded, deltas);
+        assert_eq!(shown.row(0, 0, 4), decoded.row(0, 0, 4));
+        // QP 差 18，步长八倍。交流误差按方差比 64:1，64 级偏差最多损失一级。
+        assert_eq!(shown.row(4, 0, 2), &[0x414141, 0xbfbfbf]);
+        assert_eq!(anchor.row(4, 0, 2), &[0x404040, 0xc0c0c0]);
+    }
+
+    #[test]
+    fn constant_offset_keeps_legacy_rounding_even_at_incomplete_edges() {
+        let mut old = Arc::new(Screen::new(19, 23, 0xa05010));
+        let new = Screen::new(19, 23, 0x23ff60);
+        let expected = super::super::blend(&old, &new, 17);
+        let actual = compose(&mut old, &new, [Some(17); 16]);
+        assert_eq!(actual, expected);
+    }
+}
