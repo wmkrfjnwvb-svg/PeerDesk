@@ -939,7 +939,7 @@ impl MediaSender {
         self.start_probe.is_some()
     }
 
-    /// 新关键帧只有完成确认时，前次真实样本只能证明当时的预算，不能担保整个平滑目标。
+    /// 关键帧比最后采纳的样本新时，先查它实际取得的服务。仅有控制 ACK 才退回旧样本。
     fn scale_rate(&self, now: Time) -> Option<u64> {
         let target = self.rate_bps();
         if self.codec != Codec::H264 || !self.reports {
@@ -952,8 +952,13 @@ impl MediaSender {
         else {
             return Some(target);
         };
-        if sample.kind != crate::estimator::FrameEvidence::Unconfirmed
-            && sample.valid_at(now, self.cfg.policy.rate_stale_after_us)
+        // 例如实测恰在保持区间，无需调速，但本次交付已发生。它只给已有目标封顶，
+        // 不抬码率、不授予独立下界资格，也不改变关键帧耗时保护。
+        let age = self.cfg.policy.rate_stale_after_us;
+        if let Some(delivered) = self.network.delivered_on_frame(self.last_key, now, age) {
+            return Some(target.min(delivered));
+        }
+        if sample.kind != crate::estimator::FrameEvidence::Unconfirmed && sample.valid_at(now, age)
         {
             Some(target.min(sample.bps))
         } else {

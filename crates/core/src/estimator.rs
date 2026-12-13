@@ -667,6 +667,15 @@ pub struct ClosedService {
     pub last_recv: Time,
 }
 
+impl ClosedService {
+    /// 只算已经确认的原包，分母保留排队、往返和等待报告的完整本地窗口。
+    /// 使用宽整数，历史服务的选择顺序和预算读取共用同一精度。
+    pub(crate) fn delivered_bps(self) -> u128 {
+        let elapsed = self.available_at.since(self.first_send).max(1);
+        u128::from(self.arrived_bytes) * 8_000_000 / u128::from(elapsed)
+    }
+}
+
 /// 画面与探测组分别拥有原始包身份。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceSource {

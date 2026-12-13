@@ -175,7 +175,13 @@ impl Network {
         self.estimator.frame_observation()
     }
 
-    #[cfg(test)]
+    /// 事实独立于估计器是否需要调速。只认估计器选出的当前帧原包，不另挑次优历史。
+    pub fn delivered_on_frame(&self, frame: u32, now: Time, age: u64) -> Option<u64> {
+        let service = self.closed_service(now, age)?;
+        (service.source == crate::estimator::ServiceSource::Frame(frame))
+            .then(|| u64::try_from(service.delivered_bps()).unwrap_or(u64::MAX))
+    }
+
     pub fn closed_service(&self, now: Time, age: u64) -> Option<crate::estimator::ClosedService> {
         self.estimator.closed_service(now, age)
     }

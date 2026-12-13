@@ -538,10 +538,8 @@ impl FrameCc {
             ServiceSource::Frame(id) => (0, id),
             ServiceSource::Probe(id) => (1, id),
         };
-        let elapsed = service.available_at.since(service.first_send).max(1);
-        let bps = u128::from(service.arrived_bytes) * 8_000_000 / u128::from(elapsed);
         (
-            bps,
+            service.delivered_bps(),
             service.last_arrived_send,
             std::cmp::Reverse((
                 kind,
