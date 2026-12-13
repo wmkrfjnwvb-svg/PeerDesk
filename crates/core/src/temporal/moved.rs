@@ -25,6 +25,88 @@ impl Visible {
     }
 }
 
+/// 每段只存终点和原始参考的质量。全屏最大像素数小于 u32::MAX。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Run {
+    end: u32,
+    quality: Quality,
+}
+
+impl Run {
+    fn append(runs: &mut Vec<Self>, end: u32, quality: Quality) {
+        if let Some(last) = runs.last_mut() {
+            if last.quality == quality {
+                last.end = end;
+                return;
+            }
+        }
+        runs.push(Self { end, quality });
+    }
+}
+
+// 行内只可能在矩形、重合区和遮挡的边界改变映射，所有行共用一份分界。
+fn boundaries(width: u16, mapping: Option<Visible>) -> Option<[u16; 8]> {
+    let mut points = [width; 8];
+    if let Some(first) = points.first_mut() {
+        *first = 0;
+    }
+    if let Some(visible) = mapping {
+        let m = visible.motion;
+        let overlap = m.overlap()?;
+        let exclude = visible.exclude.unwrap_or(overlap);
+        points = [
+            0,
+            width,
+            m.x,
+            m.x.checked_add(m.width)?,
+            overlap.left,
+            overlap.right,
+            exclude.left,
+            exclude.right,
+        ];
+        points.sort_unstable();
+        if points.last() != Some(&width) {
+            return None;
+        }
+    }
+    Some(points)
+}
+
+struct Output {
+    shown: Screen,
+    raw: Screen,
+    runs: Vec<Run>,
+    retained: bool,
+}
+
+impl Output {
+    fn copy_reference(
+        &mut self,
+        old: &Screen,
+        source: u32,
+        target: (u16, u16),
+        count: u16,
+        delta: u8,
+    ) -> Option<()> {
+        let (x, y) = target;
+        let start = usize::try_from(source).ok()?;
+        let saved = old
+            .pixels()
+            .get(start..start.checked_add(usize::from(count))?)?;
+        let stored = self.raw.row_mut(x, y, count);
+        if stored.len() != saved.len() {
+            return None;
+        }
+        stored.copy_from_slice(saved);
+        let weight = super::weight_for(delta);
+        for (out, &base) in self.shown.row_mut(x, y, count).iter_mut().zip(saved) {
+            *out = super::mix_rgb(base, *out, weight);
+        }
+        self.retained = true;
+        Some(())
+    }
+}
+
 impl Anchor {
     pub(super) fn move_pixels(
         &mut self,
@@ -45,42 +127,62 @@ impl Anchor {
             return None;
         }
         let width = rgb.width();
-        let mut shown = rgb.clone();
-        let mut raw = rgb.clone();
-        let mut qualities = Vec::with_capacity(rgb.pixels().len());
-        let mut retained = false;
+        let points = boundaries(width, mapping)?;
+        let full = [Run {
+            end: u32::try_from(rgb.pixels().len()).ok()?,
+            quality: uniform,
+        }];
+        let history = self.pixel_quality.as_deref().unwrap_or(&full);
+        let mut output = Output {
+            shown: rgb.clone(),
+            raw: rgb.clone(),
+            runs: Vec::with_capacity(history.len()),
+            retained: false,
+        };
         let current = Quality::new(hint.qp);
+        let offset = |x: u16, y: u16| u32::from(y) * u32::from(width) + u32::from(x);
         for y in 0..rgb.height() {
-            let display = shown.row_mut(0, y, width);
-            let stored = raw.row_mut(0, y, width);
-            for (x, (target, save)) in (0u16..).zip(display.iter_mut().zip(stored)) {
+            for pair in points.windows(2) {
+                let &[mut x, end] = pair else {
+                    return None;
+                };
+                if x == end {
+                    continue;
+                }
                 let source = mapping.map_or(Some((x, y)), |m| m.origin(x, y));
                 let Some((a, b)) = source else {
-                    qualities.push(current);
+                    Run::append(&mut output.runs, offset(end, y), current);
                     continue;
                 };
-                if a >= width || b >= rgb.height() {
+                if a.checked_add(end - x)? > width || b >= rgb.height() {
                     return None;
                 }
-                let index = usize::from(b) * usize::from(width) + usize::from(a);
-                let mut quality = match &self.pixel_quality {
-                    Some(history) => *history.get(index)?,
-                    None => uniform,
-                };
-                if let Some(delta) = quality.advance(true, key, hint.qp) {
-                    retained = true;
-                    *save = *self.rgb.pixels().get(index)?;
-                    *target = super::mix_rgb(*save, *target, super::weight_for(delta));
+                let mut source = offset(a, b);
+                let first = history.partition_point(|r| r.end <= source);
+                for run in history.get(first..)? {
+                    let count = u16::try_from((run.end - source).min(u32::from(end - x))).ok()?;
+                    let mut quality = run.quality;
+                    if let Some(delta) = quality.advance(true, key, hint.qp) {
+                        output.copy_reference(&self.rgb, source, (x, y), count, delta)?;
+                    }
+                    x += count;
+                    source += u32::from(count);
+                    Run::append(&mut output.runs, offset(x, y), quality);
+                    if x == end {
+                        break;
+                    }
                 }
-                qualities.push(quality);
+                if x != end {
+                    return None;
+                }
             }
         }
-        if !retained {
+        if !output.retained {
             return None;
         }
         self.id = id;
-        self.rgb = Arc::new(raw);
-        self.pixel_quality = Some(qualities);
-        Some(Arc::new(shown))
+        self.rgb = Arc::new(output.raw);
+        self.pixel_quality = Some(output.runs);
+        Some(Arc::new(output.shown))
     }
 }

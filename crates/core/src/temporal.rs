@@ -171,7 +171,7 @@ impl Quality {
 struct Anchor {
     id: u32,
     quality: [Quality; 16],
-    pixel_quality: Option<Vec<Quality>>,
+    pixel_quality: Option<Vec<moved::Run>>,
     rgb: Arc<Screen>,
 }
 
