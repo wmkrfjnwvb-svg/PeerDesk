@@ -63,7 +63,8 @@ def analyze(stream):
         if after:
             resume = ("batch" if after.batch == tail.batch else
                       "same_us" if after.at_us == tail.at_us else "later")
-        split = before and after and before.frame == after.frame
+        inside = sum(p.kind == "original" for p in packets[start + 1:end])
+        split = not inside and before and after and before.frame == after.frame
         tick = wire[tail.at_us]
         result.append(dict(
             group=group, first_us=head.at_us, last_us=tail.at_us, batch=tail.batch,
@@ -72,15 +73,17 @@ def analyze(stream):
             split_frame=before.frame if split else None,
             gap_us=after.at_us - before.at_us if split else None,
             resume=resume, resume_us=after and after.at_us,
-            tail_original=originals[tail.at_us], tail_wire=sum(tick.values()),
+            inside_original=inside, tail_original=originals[tail.at_us],
+            tail_wire=sum(tick.values()), tail_probe_wire=tick["probe"],
             original_wire=tick["original"], parity_wire=tick["parity"], rtx_wire=tick["rtx"],
             batch_wire=batches[tail.batch], queued_packets=tail.queued_packets,
             tokens_before=tail.tokens_before, tokens_ready=tail.tokens_ready,
             tokens_after=tail.tokens_after))
     peak = max(wire, key=lambda t: sum(wire[t].values()))
+    mixed = [sum(v.values()) for v in wire.values() if "probe" in v and "original" in v]
     return dict(packets=len(packets), groups=len(groups), peak_us=peak,
                 peak_wire=sum(wire[peak].values()), peak_batch_wire=max(batches.values()),
-                mixed_us=sum("probe" in v and "original" in v for v in wire.values()),
+                mixed_us=len(mixed), peak_mixed_wire=max(mixed, default=0),
                 split_groups=sum(g["split_frame"] is not None for g in result)), result
 
 

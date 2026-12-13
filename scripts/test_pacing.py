@@ -60,6 +60,21 @@ class PacingTests(unittest.TestCase):
         self.assertEqual((first["resume"], first["tail_original"]), ("later", 0))
         self.assertEqual(second["resume"], "unseen")
 
+    def test_largest_burst_may_have_no_probe_and_probe_can_be_interleaved(self):
+        summary, (group,) = self.analyze(packets(
+            (0, 1, "original", "NA", 7, 0, 1020),
+            (0, 1, "original", "NA", 7, 1, 1020),
+            (1, 2, "probe", 1, "NA", "NA", 1200),
+            (2, 3, "original", "NA", 7, 2, 440),
+            (3, 4, "probe", 1, "NA", "NA", 1200),
+            (3, 4, "original", "NA", 7, 3, 120),
+        ))
+        self.assertEqual(summary["peak_wire"], 2040)
+        self.assertEqual(summary["peak_mixed_wire"], 1320)
+        self.assertEqual(group["tail_probe_wire"], 1200)
+        self.assertEqual(group["inside_original"], 1)
+        self.assertIsNone(group["gap_us"])
+
     def test_no_probe_is_valid_and_does_not_fabricate_a_group(self):
         summary, groups = self.analyze(packets((2, 1, "original", "NA", 1, 0, 440)))
         self.assertEqual(groups, [])
