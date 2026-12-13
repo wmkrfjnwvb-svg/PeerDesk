@@ -39,6 +39,8 @@ pub(super) struct Network {
     last: Option<Observation>,
     rate_seen: Option<Time>,
     latest_gap: Option<(Time, u32)>,
+    #[cfg(feature = "h264-restored-capacity")]
+    pub(super) recovery: super::recovery::Window,
 }
 
 impl Network {
@@ -50,6 +52,8 @@ impl Network {
             last: None,
             rate_seen: None,
             latest_gap: None,
+            #[cfg(feature = "h264-restored-capacity")]
+            recovery: super::recovery::Window::default(),
         }
     }
 
@@ -87,6 +91,16 @@ impl Network {
                 window.reported(now, &packets);
             }
             self.estimator.on_report(now, &packets, rtt_us);
+            #[cfg(feature = "h264-restored-capacity")]
+            {
+                let current = self.frame_observation();
+                if let Some(new) = current.filter(|s| Some(*s) != previous) {
+                    self.recovery.observe(new);
+                }
+                if let Some(bps) = self.recovery.report(now, &packets) {
+                    self.estimator.on_recovery_bound(bps);
+                }
+            }
             self.effects()
         });
         let current = self.frame_observation();
@@ -157,6 +171,10 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        #[cfg(feature = "h264-restored-capacity")]
+        {
+            self.recovery = super::recovery::Window::default();
+        }
         if let Some(window) = &mut self.delivery {
             window.change_path(now);
         }

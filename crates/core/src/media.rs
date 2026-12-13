@@ -842,6 +842,17 @@ impl MediaSender {
             let count = self.recent.iter().find(|k| k.frame == frame)?.packets.len();
             std::num::NonZeroU32::new(u32::try_from(count).ok()?)
         });
+        #[cfg(feature = "h264-restored-capacity")]
+        if self.codec == Codec::H264 {
+            let parity = out
+                .fragment
+                .filter(|&(_, part)| part == 0 && out.flags & FLAG_PARITY != 0);
+            self.network.recovery.sent(
+                packet,
+                total.is_some_and(|n| n.get() == 1),
+                parity.map(|(frame, _)| frame),
+            );
+        }
         self.network.sent(packet, total);
     }
 

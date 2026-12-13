@@ -696,6 +696,14 @@ impl RateEstimator for FrameCc {
         }
     }
 
+    #[cfg(feature = "h264-restored-capacity")]
+    fn on_recovery_bound(&mut self, bps: u64) {
+        if bps > self.capacity_bps {
+            self.notes.push(format!("同路径复核交付下界 {bps} bps"));
+            self.on_sample(Sample::AtLeast(bps / 8));
+        }
+    }
+
     fn on_frame_packet_count(&mut self, frame: u32, total: std::num::NonZeroU32) {
         // 总数信息只能附在已实际发出过包的 span 上；不能预先创建在途/测量状态。
         if let Some(span) = self.frames.get_mut(&frame) {

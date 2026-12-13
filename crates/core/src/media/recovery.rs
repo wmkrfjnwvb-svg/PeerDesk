@@ -1,15 +1,121 @@
-//! 同路径容量曾下滑时，复核原片与校验同时出队后的交付间隔。
-use super::{SentPacket, Time};
-use crate::cc::report::PacketResult;
-use crate::estimator::FrameObservation;
+//! 只复核同一路径上独立测到过的交付量。原片间隔仍由逐帧估计器独立采纳。
+use super::{SentPacket, Time, APP_LIMITED_AFTER_US};
+use crate::cc::report::{PacketKind, PacketResult, DELTA_UNIT_US};
+use crate::estimator::{FrameEvidence, FrameObservation};
+use crate::framecc::{MIN_ARRIVED_TO_RAISE, MIN_LENGTH, MIN_SPAN_US};
+use std::collections::VecDeque;
 
 #[derive(Default)]
-pub(super) struct Window;
+pub(super) struct Window {
+    peak: u64,
+    drop_at: Option<Time>,
+    original: Option<SentPacket>,
+    sent: VecDeque<(Time, u32)>,
+    gaps: VecDeque<Gap>,
+}
+
+struct Gap {
+    sent: Time,
+    bytes: u64,
+    bps: u64,
+}
+
 impl Window {
-    pub fn sent(&mut self, _pkt: SentPacket, _single: bool, _check: Option<u32>) {}
-    pub fn observe(&mut self, _s: FrameObservation) {}
-    pub fn report(&mut self, _now: Time, _packets: &[PacketResult]) -> Option<u64> {
-        None
+    pub fn observe(&mut self, sample: FrameObservation) {
+        if sample.kind == FrameEvidence::Unconfirmed {
+            return;
+        }
+        if sample.kind == FrameEvidence::Capacity && sample.bps < self.peak {
+            self.drop_at = Some(sample.available_at);
+            self.gaps.clear();
+        } else if sample.bps >= self.peak {
+            self.peak = sample.bps;
+            self.drop_at = None;
+            self.gaps.clear();
+        }
+    }
+
+    /// 只有同一帧同一交网时刻的原片与首个校验可组成样本。尺寸以实发为准。
+    pub fn sent(&mut self, pkt: SentPacket, single: bool, check: Option<u32>) {
+        if self.drop_at.is_none() {
+            return;
+        }
+        self.expire(pkt.send_time);
+        if let Some(first) = self.original.take() {
+            if first.frame.is_some()
+                && first.frame == check
+                && first.send_time == pkt.send_time
+                && first.seq.wrapping_add(1) == pkt.seq
+                && pkt.kind == PacketKind::Media
+            {
+                self.sent.push_back((first.send_time, first.seq));
+            }
+        }
+        if single && pkt.kind == PacketKind::Media {
+            self.original = Some(pkt);
+        }
+    }
+
+    fn expire(&mut self, now: Time) {
+        while self
+            .sent
+            .front()
+            .is_some_and(|(t, _)| now.since(*t) >= APP_LIMITED_AFTER_US)
+        {
+            self.sent.pop_front();
+        }
+        while self
+            .gaps
+            .front()
+            .is_some_and(|g| now.since(g.sent) >= APP_LIMITED_AFTER_US)
+        {
+            self.gaps.pop_front();
+        }
+    }
+
+    pub fn report(&mut self, now: Time, packets: &[PacketResult]) -> Option<u64> {
+        let since = self.drop_at?;
+        self.expire(now);
+        if packets.iter().any(|p| p.recv_time.is_none()) {
+            self.gaps.clear();
+            self.sent.clear();
+            return None;
+        }
+        for pair in packets.windows(2) {
+            let [a, b] = pair else {
+                continue;
+            };
+            if a.sent.send_time < since || b.sent.seq != a.sent.seq.wrapping_add(1) {
+                continue;
+            }
+            let key = (a.sent.send_time, a.sent.seq);
+            let Some(i) = self.sent.iter().position(|p| *p == key) else {
+                continue;
+            };
+            self.sent.remove(i);
+            let gap = b.recv_time?.since(a.recv_time?);
+            if gap < MIN_SPAN_US {
+                continue;
+            }
+            let bytes = u64::from(b.sent.size);
+            let bps = bytes.saturating_mul(8_000_000) / gap.saturating_add(DELTA_UNIT_US);
+            self.gaps.push_back(Gap {
+                sent: a.sent.send_time,
+                bytes,
+                bps,
+            });
+        }
+        let required = MIN_ARRIVED_TO_RAISE as usize;
+        while self.gaps.len() > required {
+            self.gaps.pop_front();
+        }
+        if self.gaps.len() < required || self.gaps.iter().map(|g| g.bytes).sum::<u64>() < MIN_LENGTH
+        {
+            return None;
+        }
+        let rate = self.gaps.iter().map(|g| g.bps).min()?.min(self.peak);
+        self.gaps.clear();
+        Some(rate)
     }
 }
 
