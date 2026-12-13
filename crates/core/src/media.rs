@@ -4941,6 +4941,55 @@ mod tests {
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
     }
 
+    // 00309 第三张操作画面就绪时，第一张已经过一个带排队的往返时间，
+    // 第二张也已交网。05604 同一步已有第一张的回执。
+    #[test]
+    fn third_input_only_coalesces_until_the_next_receipt_opportunity() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let mut seq = 0;
+        let mut publish = |tx: &mut MediaSender, at: Time, color| {
+            let packets = tx
+                .on_frame(at, &Screen::new(8, 8, color), true, 180_000)
+                .unwrap();
+            assert!(!packets.is_empty());
+            for packet in packets {
+                tx.on_packet_sent(at, seq, &packet);
+                seq += 1;
+            }
+        };
+        publish(&mut tx, Time(1_000), 1);
+        let delivered = |floor| Feedback {
+            floor,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        tx.acknowledge(Time(181_000), &delivered(1));
+        let first = Time(200_000);
+        publish(&mut tx, first, 2);
+        // 提前输入的实际准入与标记由 reference_ack_during_encoding 独立验证。
+        tx.recent.back_mut().unwrap().following = FollowingCapture::Borrowed;
+        let second = first.plus(167_631);
+        publish(&mut tx, second, 3);
+        assert!(
+            !tx.admission(first.plus(189_063)).blocked(),
+            "静止细化沿用原时钟"
+        );
+        tx.screen_changed(first.plus(189_063));
+        assert!(
+            tx.admission(first.plus(189_063)).blocked(),
+            "旧输入无回执，合并更新到下一次回执机会"
+        );
+        assert!(
+            !tx.admission(second.plus(180_000)).blocked(),
+            "丢反馈也不能无限延长"
+        );
+        tx.acknowledge(first.plus(200_000), &delivered(2));
+        assert!(
+            !tx.admission(first.plus(200_001)).blocked(),
+            "收到提前输入的确认就恢复正常准入"
+        );
+    }
+
     #[test]
     fn idle_repair_credit_requires_prior_positive_evidence_at_input() {
         check_idle_repair(None, false);
