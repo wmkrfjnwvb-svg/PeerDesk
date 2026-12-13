@@ -8,6 +8,171 @@ use crate::cc::report::{ArrivalReport, SendHistory, SentPacket};
 use crate::estimator::{FrameMeasure, Observation, RateEstimator};
 use crate::time::Time;
 
+/// 当前目标与发包节奏可重复读取。两者都不是实测容量。
+#[derive(Clone, Copy)]
+pub(super) struct Rates {
+    pub target_bps: u64,
+    pub pacing_bps: Option<u64>,
+}
+
+/// 一次性结果随事件转移给发送端，避免读取状态时重复触发。
+#[derive(Default)]
+pub(super) struct Effects {
+    pub notes: Vec<String>,
+    pub probes: Vec<(u32, u64)>,
+}
+
+/// 只有反馈事件能带来按帧探测的机会，须等同份反馈的参考确认处理完再使用。
+pub(super) struct FeedbackUpdate {
+    pub effects: Effects,
+    pub frame_bound_bps: Option<u64>,
+}
+
+pub(super) struct Network {
+    estimator: Box<dyn RateEstimator>,
+    history: SendHistory,
+    delivery: Option<delivery::Window>,
+    last: Option<Observation>,
+    rate_seen: Option<Time>,
+}
+
+impl Network {
+    pub fn new(estimator: Box<dyn RateEstimator>) -> Self {
+        Self {
+            estimator,
+            history: SendHistory::new(),
+            delivery: None,
+            last: None,
+            rate_seen: None,
+        }
+    }
+
+    pub fn sent(&mut self, packet: SentPacket, total: Option<NonZeroU32>) {
+        self.history.on_sent(packet);
+        self.estimator.on_sent(packet.send_time, &packet);
+        if let Some((frame, count)) = packet.frame.zip(total) {
+            self.estimator.on_frame_packet_count(frame, count);
+        }
+    }
+
+    pub fn tick(&mut self, now: Time) -> Effects {
+        self.estimator.on_tick(now);
+        self.effects()
+    }
+
+    pub fn feedback(
+        &mut self,
+        now: Time,
+        report: Option<&ArrivalReport>,
+        rtt_us: u64,
+    ) -> FeedbackUpdate {
+        let effects = report.map_or_else(Effects::default, |report| {
+            let packets = self.history.resolve(report);
+            if let Some(window) = &mut self.delivery {
+                window.reported(now, &packets);
+            }
+            self.estimator.on_report(now, &packets, rtt_us);
+            self.effects()
+        });
+        FeedbackUpdate {
+            effects,
+            frame_bound_bps: self.estimator.take_frame_bound(),
+        }
+    }
+
+    fn effects(&mut self) -> Effects {
+        Effects {
+            notes: self.take_notes(),
+            probes: std::iter::from_fn(|| self.estimator.take_probe_result()).collect(),
+        }
+    }
+
+    /// 沿用 v1 的预算有效期判据。原片窗口另按最后确认原包的交网时间计龄。
+    pub fn observe(&mut self, now: Time, observation: Observation) {
+        let delivered = u64::from(observation.feedback.recv_bytes_per_s).saturating_mul(8);
+        if observation.ext.train_bytes_per_s > 0 || delivered.saturating_mul(2) >= self.target_bps()
+        {
+            self.rate_seen = Some(now);
+        }
+        self.last = Some(observation);
+    }
+
+    pub const fn last_observation(&self) -> Option<Observation> {
+        self.last
+    }
+
+    pub fn rate_age_us(&self, now: Time) -> Option<u64> {
+        self.rate_seen.map(|seen| now.since(seen))
+    }
+
+    pub fn target_bps(&self) -> u64 {
+        self.estimator.rate_bps()
+    }
+
+    pub fn rates(&self) -> Rates {
+        Rates {
+            target_bps: self.target_bps(),
+            pacing_bps: self.estimator.pacing_bps(),
+        }
+    }
+
+    pub fn profile(&self) -> &Profile {
+        self.estimator.profile()
+    }
+
+    pub fn set_profile(&mut self, profile: Profile) {
+        self.estimator.set_profile(profile);
+    }
+
+    pub fn wants_idle_probe(&self) -> bool {
+        self.estimator.wants_idle_probe()
+    }
+
+    pub fn legacy_probe(&mut self, now: Time, bps: u64) {
+        self.estimator.on_start_probe(now, bps);
+    }
+
+    pub fn observe_delivery(&mut self) {
+        self.delivery.get_or_insert_with(delivery::Window::default);
+    }
+
+    pub fn path_changed(&mut self, now: Time) {
+        if let Some(window) = &mut self.delivery {
+            window.change_path(now);
+        }
+    }
+
+    pub fn delivery(
+        &self,
+        now: Time,
+        interval_us: u64,
+        fresh_us: u64,
+    ) -> Option<delivery::Evidence> {
+        Some(self.delivery.as_ref()?.snapshot(now, interval_us, fresh_us))
+    }
+
+    pub fn take_notes(&mut self) -> Vec<String> {
+        self.estimator.take_notes()
+    }
+
+    pub fn take_measures(&mut self) -> Vec<FrameMeasure> {
+        self.estimator.take_measures()
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.estimator.name()
+    }
+
+    pub fn state_line(&self) -> Option<String> {
+        self.estimator.state_line()
+    }
+
+    #[cfg(test)]
+    pub fn closed_service(&self, now: Time, age: u64) -> Option<crate::estimator::ClosedService> {
+        self.estimator.closed_service(now, age)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
