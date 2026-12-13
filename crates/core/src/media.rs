@@ -5093,6 +5093,14 @@ mod tests {
     }
 
     fn first_input_report(received: bool, enabled: bool) -> (MediaReceiver, reports::Schedule) {
+        after_reference_reports(received, enabled, 0)
+    }
+
+    fn after_reference_reports(
+        received: bool,
+        enabled: bool,
+        count: u64,
+    ) -> (MediaReceiver, reports::Schedule) {
         let (_, _, packets) = publish_short_input(received);
         let mut rx = MediaReceiver::detached(Time::ZERO, 300_000);
         rx.set_reports(true);
@@ -5103,6 +5111,15 @@ mod tests {
         rx.decoded = Some(2);
         rx.log.delivered(2);
         let mut schedule = reports::Schedule::new(Time::ZERO);
+        for n in 0..count {
+            schedule.received();
+            let report = schedule
+                .poll(&mut rx, Time(100_000 + 20_000 * n))
+                .report
+                .unwrap();
+            let (f, _, _) = decode_feedback_v2(&report.body).unwrap();
+            assert_eq!((f.floor, f.delivered), (2, 1));
+        }
         for (n, p) in packets.iter().enumerate() {
             // 已确认时交付原片，否则模拟先丢一原片一校验，再由 RS 恢复。
             if !received && matches!(n, 0 | 3) {
@@ -5124,6 +5141,15 @@ mod tests {
         assert!(report.is_some());
         assert!(schedule.poll(&mut rx, Time(280_000)).report.is_none());
         (rx, schedule)
+    }
+
+    #[test]
+    fn protected_input_respects_existing_opportunities_to_confirm_the_predecessor() {
+        for reports in [0, 1, 2, 4] {
+            let (mut rx, mut schedule) = after_reference_reports(false, true, reports);
+            let echo = schedule.poll(&mut rx, Time(300_000)).report;
+            assert_eq!(echo.is_some(), reports < 2, "已有 {reports} 份肯定位图");
+        }
     }
 
     #[test]
