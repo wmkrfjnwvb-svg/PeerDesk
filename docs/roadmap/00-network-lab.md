@@ -6,6 +6,8 @@
 
 ## 先读结论
 
+- [最新复验](#复查增量帧修正与三个场景集)在 144 场对主对照零退化，对冻结仍退 779 项，13 段静止恢复尚未追回。交互与缺测门槛仍未通过。
+
 - [逐帧观测](00-frame-quality.md)可以重放七个异常和一个相近正常样本。显示端按真正输出的帧号匹配源图。284 次显示里有 44 次由另一帧的包触发解码。仅用触发包号会归错图。
 - [同源修复](00-h264-temporal.md)在八场静止回放中消除七次回落。七帧全部为同源、原尺寸、量化变粗的 H.264 关键帧。发送端四次判丢时，接收端已显示相应帧。另三次为确认窗口越过了缺口。
 - 45 场操作对照仍阻止合入。清晰的旧桌面遇到更新中的桌面时，最后一帧与当前桌面的差距可能更大。按帧配对改善不能代替阶段末画质。保留原时间窗和缺测状态。
@@ -68,3 +70,40 @@ bin=target/release/examples
 ```
 
 八场和 45 场沿用[原复验步骤](00-h264-temporal.md#复验)。八场原始对照和六个交互反例均可由仓库输入重建。本文所列微软网络轨迹沿用[原署名与修改说明](../../crates/e2e/traces/mmsys24/README.md)。
+
+## 复查增量帧修正与三个场景集
+
+[12dd6dd 的 144 场](evidence/2026-12-13/h264/12dd6dd-ms144.csv)开启同源显示。对 `v1-codex@7ebd23e5` 严格比较 144 场逐项零退化。25 场指纹变化，另 119 场不变。发送帧数、关键帧数、重传、冻结和等待等指标与主对照一致。对冻结表还有 779 项退步，原主对照退 798 项。[1,584 个静止段](evidence/2026-12-13/h264/12dd6dd-idle.csv)中，在 500 ms 内恢复的段数依次为冻结 478、主对照 497、候选 499。原先失守的 15 段追回 2 段，仍差 13 段。未新增失守段。两项验收分别计数。
+
+[场景集归档](evidence/2026-12-13/h264)使用同一个 `12dd6dd` 可执行文件和默认 H.264 存档 `default-3820988b` 作对照。另对 `e60a0e5 --temporal` 的 190 行汇总、57,756 行逐帧记录，三组 CSV 均逐字节相同。它只证明这两次显示实现跑这三组世界的结果相同。
+
+|场景|世界 / 阶段|逐帧行|对默认归档的结果|
+|---|---:|---:|---|
+|WAN|75 / 75|1,957|可配对项 15 项改善，62 项缺测，严格比较退出 2|
+|办公|20 / 80|13,346|可配对项 2 项改善，72 项缺测。另有相同的 4 场共 8 段无显示，严格比较退出 2|
+|帧率|35 / 35|42,453|35 场严格相对比较通过|
+
+```sh
+e=docs/roadmap/evidence/2026-12-13/h264
+s=crates/e2e/bench/mmsys-startup/observations
+f=crates/e2e/bench/ms144
+python3 -I scripts/paired-compare.py "$s/replay-4fc78650/ms144.csv" "$e/12dd6dd-ms144.csv" --strict
+python3 -I scripts/paired-compare.py "$f/baseline.csv" "$e/12dd6dd-ms144.csv" --strict
+python3 -I scripts/ms144_origins.py idle "$f/baseline.csv" "$e/12dd6dd-ms144.csv" --previous "$s/replay-4fc78650/ms144.csv"
+out=$(mktemp -d)
+python3 -I scripts/mmsys_suite.py "$out/worlds"
+for group in wan office fps; do
+  target/release/examples/desktop_metrics --temporal --frames "$out/$group-frames.csv" "$out/worlds/$group"/*.world > "$out/$group.csv"
+  gzip -dc "$e/12dd6dd-$group.csv.gz" | cmp - "$out/$group.csv"
+  gzip -dc "$e/12dd6dd-$group-frames.csv.gz" | cmp - "$out/$group-frames.csv"
+  python3 -I scripts/compare_desktop_metrics.py "$s/default-3820988b/$group.csv" "$out/$group.csv"
+  python3 -I scripts/phase_diagnostics.py "$s/default-3820988b/$group.csv" "$out/$group.csv" > "$out/$group-details.csv"
+done
+```
+
+## 控制边界的回放
+
+- [连接事件与时钟](00-network-control.md)已把发包历史、包反馈对账、原片观测和估计器时效归到 [Network](../../crates/core/src/media/network.rs)。一份到达报告只对账一次，读目标速率不触发探测。定时结算不消耗帧下界。八场默认与同源逐帧、默认指纹和事件都与拆分前一致。
+- [首探交接](00-ms144-probe-boundary.md)能避免 21 次首探在关键帧中间插入，仍有 40 项低于主对照。[首图预览](00-h264-bootstrap.md)在极弱网提前见图但画质或字节失守。两版只保留诊断，策略均未接入。
+- [高刷供给与开编](03-motion-supply.md)记录 CPU、编码预算和传输限制能否单独解释降速。合入观察后对 `a3d393fdd1da5f41` 复核汇总、1,440 个采集时点、1,440 行限制、187 帧和 824 行采样，共有字段无差异。帧表多出在途进度和请求的四列，机器墙钟单列。
+- `trace --departures <世界文件> <目录>` 在 H.264 回放增加 `pacing.csv`。每个实际发包一行。批次号按非空出队递增，同刻可能有多批。普通队列按载荷记账，线上字节包含数据报头。回填前、回填后和整批结束余额在同批各行重复，只结算一次。开关只记录行为。
