@@ -89,3 +89,28 @@ cargo run --release --locked -p peerdesk-e2e --features h264-refine-model --exam
 cargo build --release --locked -p peerdesk-e2e --features h264-refine-audit --example refine_cost
 target/release/examples/refine_cost "$w/334295797c62705b.world" 6
 ```
+
+## 全部 144 场的检验
+
+[完整结果](evidence/2026-12-13/h264/c0db46c-ms144.csv)保留相同世界、随机种子和 `--temporal`。单线程 144 场均完成，未改 `sharp_ms`，开场不计入其后 1,584 段。停手后要严格早于 500 ms，缺失算失败。
+
+|比较对象|此前通过|额外通过|丢掉的通过|本版通过|严格退步项|涉及场次|
+|---|---:|---:|---:|---:|---:|---:|
+|冻结|478|47|20|505|934|124|
+|v1|497|23|15|505|388|69|
+|7c224fe|500|20|15|505|389|69|
+
+[配对](evidence/2026-12-13/h264/c0db46c-idle.csv)中原始 15 段退步追回 9 段，其中 3 段在稳定版就已追回。另有 14 段相对于冻结才出现的新损失。对 v1，59 场发送量增加，48 场补发次数上升，27 场画面延迟 P95 退步，17 场冻结次数增加。小集里没有丢掉主对照的 500 ms 通过项，不能外推到全表。拒绝合入。
+
+在 `c0db46c` 用以下命令生成整表，结果复制到 lab 工作树后复核。
+
+```bash
+cargo run --locked --release -p peerdesk-e2e --features h264-refine-model --example batch -- --temporal --jobs 1 --out /tmp/refine.csv crates/e2e/bench/ms144/worlds
+v=crates/e2e/bench/mmsys-startup/observations/replay-4fc78650/ms144.csv
+b=crates/e2e/bench/ms144/baseline.csv
+python3 -IB scripts/ms144_origins.py idle "$b" /tmp/refine.csv --previous "$v"
+for base in "$v" "$b"
+do
+    python3 -IB scripts/paired-compare.py "$base" /tmp/refine.csv --strict
+done
+```
