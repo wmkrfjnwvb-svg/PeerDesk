@@ -169,13 +169,36 @@ fn early_ack_cannot_refund_the_next_idle_step_but_never_blocks_input() {
             .decision(),
         Decision::Start
     );
-    assert_ne!(
+    assert_eq!(
         tx.request_demand(t, more, false, false).decision(),
-        Decision::Start
+        Decision::RefineService
     );
     assert_eq!(
         tx.request_demand(Time(800_000), more, false, false)
             .decision(),
         Decision::Start
     );
+}
+
+#[cfg(feature = "h264-refine-cadence")]
+#[test]
+fn inline_loss_notifies_the_encoder_instead_of_the_detached_queue() {
+    let mut tx = published(true, 240_000);
+    tx.encoder = Some(Box::new(FakeEncoder::default()));
+    tx.observe(
+        Time(700_000),
+        &Feedback {
+            floor: 2,
+            delivered: 2,
+            ..Feedback::default()
+        },
+        Extension::default(),
+    );
+    assert_eq!(tx.stats().lost, 1);
+    assert!(tx.notes.0.is_empty());
+    // 同步后端已收到 on_lost，下一次恢复的请求里没有异步线程的 loss_notice。
+    let repair = tx.frame_demand(false);
+    assert!(repair.encoder && !repair.loss_notice);
+    let slot = tx.request_demand(Time(766_665), repair, false, false);
+    assert_eq!(slot.decision(), Decision::Start);
 }
