@@ -256,3 +256,33 @@ fn an_encode_between_ticks_must_check_the_actual_deadline() {
     assert_eq!(cc.encoding_bps_at(Time(285_000)), 2_800_000);
     assert_eq!(cc.rate_bps(), 4_000_000);
 }
+
+#[test]
+fn a_train_already_in_flight_cannot_validate_the_first_reduction() {
+    let mut cc = FrameCc::new(Profile::STABLE, 12_000_000, 100_000, 30_000_000);
+    cc.confirm_batches = true;
+    cc.jitter_us = 1_000;
+    cc.samples = 10;
+    close_batch(&mut cc, 1, 500, false);
+    // 首次低样本在 145 ms 处理。另两帧此时已经交网。
+    close_batch(&mut cc, 2, 4_800, false);
+    for (frame, at) in [(3, 120_000), (4, 140_000)] {
+        let mut span = Span {
+            input: FrameInput::ChangedAfterExpiry,
+            ..Span::default()
+        };
+        for i in 0..3 {
+            span.sent_at(Time(at), 4_000_000, 1200);
+            span.record(Time(at), Some(Time(at + 20_000 + i * 2_400)), 1200);
+        }
+        cc.apply_frames(
+            ClosedFrames {
+                at: Time(at + 45_000),
+                spans: vec![(frame, span)],
+            },
+            40_000,
+        );
+    }
+    assert_eq!(cc.capacity_bps(), 4_000_000);
+    assert_eq!(cc.rate_bps(), 2_800_000);
+}

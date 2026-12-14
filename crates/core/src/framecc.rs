@@ -333,10 +333,10 @@ impl FrameCc {
 
     /// 一帧测完：按结果调整估计。
     pub fn on_sample(&mut self, sample: Sample) {
-        self.adjust(sample, Timing::Independent);
+        self.adjust(sample, Timing::Independent, None);
     }
 
-    fn adjust(&mut self, sample: Sample, timing: Timing) {
+    fn adjust(&mut self, sample: Sample, timing: Timing, at: Option<Time>) {
         self.allocation.accept(sample);
         let before = self.capacity_bps;
         self.samples = self.samples.saturating_add(1);
@@ -358,7 +358,7 @@ impl FrameCc {
                 let bps = bytes_per_s.saturating_mul(8);
                 self.capacity_bps =
                     self.descent
-                        .update(before, bps, stretch_us, self.samples, timing);
+                        .update(before, bps, stretch_us, self.samples, timing, at);
             }
         }
         self.capacity_bps = self.capacity_bps.clamp(self.min_bps, self.max_bps);
@@ -905,7 +905,8 @@ impl FrameCc {
                 return (floor > self.pacing_rate()).then_some(Usage::Drain(floor));
             }
         }
-        if span.input == FrameInput::ChangedAfterExpiry && self.descent.uncertain() {
+        if span.input == FrameInput::ChangedAfterExpiry && self.descent.can_recheck(span.first_send)
+        {
             let prior_target = previous.saturating_mul(UTIL_PERMILLE) / 1000;
             // 仅靠最后一个低样本反弹，可能连新的基准目标都无法持续交付。
             // 只在更早交网的另一帧也测到这份基础交付时，才暂借编码余量。
@@ -929,7 +930,7 @@ impl FrameCc {
         };
         let prior = self.observed;
         self.remember_frame(now, frame, span, sample);
-        self.adjust(sample, timing);
+        self.adjust(sample, timing, Some(now));
         self.allocation.observe_in_flight(now, span.last_send);
         if let Some(usage) = self.short_term_usage(span, previous, prior) {
             if let Some(expires) = self.allocation.grant(now, rtt_us, usage) {
