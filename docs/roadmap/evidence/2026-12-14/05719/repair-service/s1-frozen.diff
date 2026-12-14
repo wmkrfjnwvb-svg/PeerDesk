@@ -1,0 +1,9 @@
+ms-05719 seed=1 max_wait_ms 147.3 → 153.3
+ms-05719 seed=1 sent_bytes 6625735 → 6936431
+ms-05719 seed=1 probe_bytes 58800 → 117600
+ms-05719 seed=1 retransmitted 480 → 554
+ms-05719 seed=1 net_lost 607 → 610
+ms-05719 seed=1 picture_latency_p95_ms 80.8 → 84.1
+ms-05719 seed=1 frames 534 → 529
+ms-05719 seed=1 sharp_ms[8] 0 → 34
+8 项退化，拒绝通过

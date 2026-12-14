@@ -1,0 +1,8 @@
+ms-05719 seed=3 probe_bytes 114000 → 116400
+ms-05719 seed=3 rate_deep_cuts 1 → 2
+ms-05719 seed=3 picture_latency_p50_ms 29.9 → 30.0
+ms-05719 seed=3 frames 537 → 531
+ms-05719 seed=3 shown_psnr_p10_min 20.99 → 17.18
+ms-05719 seed=3 sharp_ms[5] 10 → 16
+ms-05719 seed=3 sharp_ms[8] 0 → 2
+7 项退化，拒绝通过

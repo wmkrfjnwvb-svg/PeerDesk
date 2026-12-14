@@ -1,0 +1,3 @@
+world_hash,name,seed,fingerprint,frame_id,published_us,expired_us,shown_us,prior_signal,silent_us,picture,positive_before,unprocessed_before,first_seq,first_generated_us,first_wire_bytes,first_processed_us
+e6e880c5cff0255b,ms-05719,2,9618c9155dbc01cc,386,23466432,23933094,23498677,none,466662,before,2,2,552,23500000,60,24006794
+d5a5868f1962c85b,ms-05719,5,677f068e02b6df68,321,20466462,20999790,20494734,none,533328,before,3,3,448,20500000,58,21066316
