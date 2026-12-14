@@ -11,6 +11,7 @@ pub mod admission;
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 pub mod budget;
 mod first_delivery;
+mod probe_clock;
 mod repair_clock;
 pub use first_delivery::FirstDelivery;
 mod flight;
@@ -553,6 +554,7 @@ const RUN_PROBE_ID_BASE: u32 = 0x2000_0000;
 /// 起步探测的进度。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StartProbe {
+    clock: Option<probe_clock::Clock>,
     /// 发出第一组的时刻（还在等一帧证明链路够宽时为 `None`）。
     started: Option<Time>,
     /// 起步码率（bps）：门槛按它算（等的时候下界样本会把码率推高，不能按推高后的比）。
@@ -823,6 +825,13 @@ impl MediaSender {
             self.alr.on_sent(now, size);
         }
         if let PacketKind::Probe(id) = out.kind {
+            if let Some(p) = self.start_probe.as_mut().filter(|p| p.id == id) {
+                if let Some(clock) = p.clock.as_mut() {
+                    if clock.departed(now) {
+                        self.event(format!("起步探测组 {id} 末包交网"));
+                    }
+                }
+            }
             let p = &mut self.stats.probes;
             let bytes = if id & IDLE_PROBE_ID_BASE != 0 {
                 &mut p.idle_bytes
@@ -972,6 +981,7 @@ impl MediaSender {
     /// 探测包在瓶颈排几百毫秒、挤爆队列），所以等画面帧证明链路够宽（[`START_PROBE_GATE_PERMILLE`]）才探。
     pub fn set_start_probe(&mut self, on: bool) {
         self.start_probe = (on && self.network.wants_idle_probe()).then_some(StartProbe {
+            clock: None,
             started: None,
             from_bps: self.rate_bps(),
             id: START_PROBE_ID_BASE,
@@ -981,6 +991,15 @@ impl MediaSender {
             best_bps: 0,
             round_bps: 0,
         });
+    }
+
+    /// 仅仿真显式开启。逐包对账能区分组，旧反馈仍走原来的估时。
+    pub fn enable_probe_clock(&mut self) {
+        if self.codec == Codec::H264 && self.reports && self.probe_ids {
+            if let Some(p) = self.start_probe.as_mut().filter(|p| p.started.is_none()) {
+                p.clock = Some(probe_clock::Clock::default());
+            }
+        }
     }
 
     /// 起步探测还没结束（在等第一个关键帧送到，或者在探）。
@@ -1102,6 +1121,9 @@ impl MediaSender {
         let packets = u32::try_from(bytes / u64::from(crate::cc::probe::PROBE_PACKET_BYTES))
             .unwrap_or(u32::MAX)
             .max(START_PROBE_MIN_PACKETS);
+        if let Some(clock) = p.clock.as_mut() {
+            clock.plan(packets);
+        }
         self.pending_probe = Some(ProbeCluster {
             id: p.id,
             target_bps,
@@ -1119,6 +1141,13 @@ impl MediaSender {
             .extend(effects.notes.into_iter().map(|note| (now, note)));
         for (id, bps) in effects.probes {
             if id & START_PROBE_ID_BASE != 0 {
+                if self
+                    .start_probe
+                    .is_some_and(|p| p.clock.is_some() && p.id != id)
+                {
+                    self.event(format!("起步探测组 {id} 的回报不属于当前组"));
+                    continue;
+                }
                 self.start_probe_result(now, bps);
             }
         }
@@ -1156,14 +1185,11 @@ impl MediaSender {
         } else {
             100_000
         };
+        let feedback = rtt.saturating_add(crate::framecc::PROBE_SETTLE_US + 20_000);
         self.start_probe.is_some_and(|p| {
-            now.since(p.sent_at)
-                >= rtt.saturating_add(
-                    START_PROBE_SPAN_US
-                        + START_PROBE_TICK_US
-                        + crate::framecc::PROBE_SETTLE_US
-                        + 20_000,
-                )
+            let planned = START_PROBE_SPAN_US + START_PROBE_TICK_US;
+            now.since(p.sent_at) >= feedback.saturating_add(planned)
+                && p.clock.is_none_or(|clock| clock.ready(now, feedback))
         })
     }
 
@@ -2175,7 +2201,11 @@ impl MediaSender {
             ));
         }
         // 起步探测有了结果（画面照常在发：反馈里的包串速率可能是帧的，见 start_probe_result）
-        if self.start_probe.is_some_and(|p| p.started.is_some()) && ext.train_bytes_per_s > 0 {
+        if self
+            .start_probe
+            .is_some_and(|p| p.started.is_some() && p.clock.is_none())
+            && ext.train_bytes_per_s > 0
+        {
             self.start_probe_result(now, u64::from(ext.train_bytes_per_s).saturating_mul(8));
         }
         // 静止时的探测有了结果（探测之后没发过帧：这个包串速率就是探测组的）
@@ -3154,6 +3184,60 @@ mod tests {
         done.start_probe_result(Time(10_000), 9_000_000);
         assert!(!done.start_probing());
         assert!(done.take_events().is_empty());
+    }
+
+    fn low_ceiling_probe() -> (MediaSender, ProbeCluster) {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_reports(true);
+        tx.set_probe_ids(true);
+        tx.set_start_probe(true);
+        tx.enable_probe_clock();
+        tx.rtt_us = 20_000;
+        tx.start_cluster(Time(0), 1_000_000);
+        let group = tx.take_probes().pop().unwrap();
+        (tx, group)
+    }
+
+    #[test]
+    fn probe_clock_waits_for_actual_tail_but_does_not_restart_on_late_packets() {
+        let (mut tx, group) = low_ceiling_probe();
+        let legacy = START_PROBE_SPAN_US
+            + START_PROBE_TICK_US
+            + tx.rtt_us
+            + crate::framecc::PROBE_SETTLE_US
+            + 20_000;
+        let mut pacer = crate::pacer::Pacer::new(Time(0));
+        pacer.push_probe(group);
+        let mut seq = 0;
+        let mut tail = Time(0);
+        for at in (0..=160_000).step_by(1000) {
+            for packet in pacer.pop_ready(Time(at), group.target_bps) {
+                tx.on_packet_sent(Time(at), seq, &packet);
+                seq += 1;
+                tail = Time(at);
+            }
+        }
+        assert_eq!(seq, group.packets);
+        assert_eq!(tail, Time(144_000));
+        assert!(!tx.start_probe_settled(Time(legacy)));
+        let ready = tail.plus(tx.rtt_us + crate::framecc::PROBE_SETTLE_US + 20_000);
+        assert!(!tx.start_probe_settled(Time(ready.micros() - 1)));
+        assert!(tx.start_probe_settled(ready));
+    }
+
+    #[test]
+    fn probe_clock_does_not_promote_a_different_group() {
+        let (mut tx, old) = low_ceiling_probe();
+        tx.start_cluster(Time(50_000), 2_000_000);
+        let current = tx.start_probe;
+        tx.apply_network(
+            Time(60_000),
+            Effects {
+                probes: vec![(old.id, old.target_bps)],
+                ..Effects::default()
+            },
+        );
+        assert_eq!(tx.start_probe, current);
     }
 
     /// 还没有往返时间时（会话刚开始，`rtt_us` 为 0）按 100 ms 估：这一组的结果回来的等待时间照样有明确的界。

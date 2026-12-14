@@ -494,6 +494,14 @@ impl<'a> Pair<'a> {
         tx.set_start_probe(s.start_probe);
         tx.set_probe_ids(s.probe_ids);
         rx.set_probe_ids(s.probe_ids);
+        if s.probe_clock {
+            if s.codec != CodecKind::H264 || !s.probe_ids || !tx.reports() {
+                return Err(Error::InvalidArgument(
+                    "起步时钟实验需要 H.264 与分组到达报告",
+                ));
+            }
+            tx.enable_probe_clock();
+        }
         let journal = record.then(|| Journal::new(s, tx.estimator()));
         let (host, viewer) = if spec.reverse { (1, 0) } else { (0, 1) };
         Ok(Self {

@@ -258,6 +258,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         trace_departures: _,
         temporal: _,
         native_start: _,
+        probe_clock: _,
         start_probe,
         policy,
         probe_ids,

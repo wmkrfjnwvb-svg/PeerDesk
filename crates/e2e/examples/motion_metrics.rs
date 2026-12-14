@@ -56,7 +56,22 @@ fn save_captures(dir: &Path, run: &Replay, identity: &str) -> Result<()> {
     wall.flush()?;
     limits.flush()?;
     let path = run.outcome.frame_path.as_ref().ok_or("缺逐帧路径")?;
-    path.write(BufWriter::new(File::create_new(dir.join("frames.csv"))?))?;
+    let table = |name: &str| File::create_new(dir.join(name)).map(BufWriter::new);
+    path.write(table("frames.csv")?)?;
+    if let Some(log) = &path.departures {
+        // 复用同一拍的准入结论和真实出队记录。这里不重问发送端。
+        log.write_opportunities(table("opportunities.csv")?)?;
+        log.write(table("pacing.csv")?)?;
+        log.write_arrivals(table("arrivals.csv")?)?;
+        log.receipts.write_feedback(table("feedback.csv")?)?;
+        log.debug.write(table("debug.csv")?)?;
+        // 探测协调器的截止决定和逐包结算不一定在同一拍。
+        let mut trace = table("trace.txt")?;
+        for event in &run.outcome.trace {
+            writeln!(trace, "{event}")?;
+        }
+        trace.flush()?;
+    }
     Ok(())
 }
 
@@ -145,12 +160,24 @@ fn sample_displays(dir: &Path, run: &Replay, identity: &str) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [file, target, mode, dir] = args.as_slice() else {
+    let [file, target, mode, dir, options @ ..] = args.as_slice() else {
         return Err(
-            "用法：motion_metrics 视频.world 发送上限fps legacy|exact|uniform 新目录".into(),
+            "用法：motion_metrics 视频.world 发送上限fps legacy|exact|uniform 新目录 [--departures] [--probe-clock]".into(),
         );
     };
-    let world = World::load(Path::new(file))?;
+    let mut world = World::load(Path::new(file))?;
+    let options = match options {
+        [rest @ .., last] if last == "--probe-clock" => {
+            world.scenario.probe_clock = true;
+            rest
+        }
+        args => args,
+    };
+    world.scenario.trace_departures = match options {
+        [] => false,
+        [flag] if flag == "--departures" => true,
+        _ => return Err("仅支持一次 --departures".into()),
+    };
     let target = target.parse()?;
     let s = &world.scenario;
     let identity = format!("{},{},{mode},{},{target}", world.hash, s.seed, s.fps);

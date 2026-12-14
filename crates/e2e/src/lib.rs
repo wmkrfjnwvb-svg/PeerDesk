@@ -408,6 +408,8 @@ pub struct Scenario {
     pub temporal: bool,
     /// 原尺寸首图、回解核验和分段发送实验。只对真实软件 H.264 显式开启。
     pub native_start: bool,
+    /// H.264 高刷实验，按起步探测末包的实际交网时刻判定等待。
+    pub probe_clock: bool,
     /// 起步探测（见 `MediaSender::set_start_probe`）。默认打开（和产品一样），环境变量 `PEERDESK_START_PROBE=0` 关掉做对照。
     pub start_probe: bool,
     /// 内容策略（现在只有办公；以后的游戏、电影模式各加场景守住）。
@@ -436,6 +438,7 @@ impl Scenario {
             fec: fec_from(std::env::var_os("PEERDESK_FEC").as_deref()),
             temporal: false,
             native_start: false,
+            probe_clock: false,
             trace_departures: false,
             trace: std::env::var_os("PEERDESK_EVENTS").is_some(),
             start_probe: std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0"),
@@ -464,6 +467,7 @@ impl Scenario {
             fec: peerdesk_core::transport::Fec::Rs,
             temporal: false,
             native_start: false,
+            probe_clock: false,
             trace_departures: false,
             trace: false,
             start_probe: true,
