@@ -32,7 +32,28 @@ pub(super) struct FeedbackUpdate {
     pub newer_gap: bool,
 }
 
+/// 原有的单向画像转换。只消费区间损耗，不从某帧缺片或超时推断拥塞。
+#[derive(Default)]
+struct LinkState {
+    lossy_feedbacks: u32,
+}
+
+impl LinkState {
+    fn profile_change(&mut self, current: &Profile, loss_permille: u16) -> Option<Profile> {
+        if current.name != Profile::STABLE.name {
+            return None;
+        }
+        self.lossy_feedbacks = if loss_permille >= super::FEC_FROM_LOSS_PERMILLE {
+            self.lossy_feedbacks.saturating_add(1)
+        } else {
+            0
+        };
+        (self.lossy_feedbacks >= 2).then_some(Profile::WIRELESS)
+    }
+}
+
 pub(super) struct Network {
+    link: LinkState,
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
     delivery: Option<delivery::Window>,
@@ -45,6 +66,7 @@ impl Network {
     pub fn new(estimator: Box<dyn RateEstimator>) -> Self {
         Self {
             estimator,
+            link: LinkState::default(),
             history: SendHistory::new(),
             delivery: None,
             last: None,
@@ -147,6 +169,17 @@ impl Network {
             target_bps: self.target_bps(),
             pacing_bps: self.estimator.pacing_bps(),
         }
+    }
+
+    pub fn observe_loss(&mut self, loss_permille: u16) -> bool {
+        let Some(profile) = self
+            .link
+            .profile_change(self.estimator.profile(), loss_permille)
+        else {
+            return false;
+        };
+        self.set_profile(profile);
+        true
     }
 
     pub fn profile(&self) -> &Profile {

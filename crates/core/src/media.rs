@@ -10,6 +10,7 @@
 pub mod admission;
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 pub mod budget;
+mod feedback_in;
 mod flight;
 mod network;
 mod overlap;
@@ -627,8 +628,6 @@ pub struct MediaSender {
     /// 节奏器里全是重复的重传（2026-11 微软轨迹 ms-05729 实测：关键帧早送到了，节奏器里还有 164 KB 重传）。
     resent: repair::Retries,
     rtt_us: u64,
-    /// 连续有丢包的反馈次数（决定要不要换成“无线”画像）。
-    lossy_feedbacks: u32,
     /// 纠错方式（握手协商）。
     fec: Fec,
     governor: FpsGovernor,
@@ -719,7 +718,6 @@ impl MediaSender {
             stage_identities: None,
             resent: repair::Retries::new(),
             rtt_us: 0,
-            lossy_feedbacks: 0,
             fec: Fec::Xor,
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
             sent_start: None,
@@ -2182,23 +2180,26 @@ impl MediaSender {
         history: Option<(&mut repair::HeadGap, u32)>,
         observe: impl FnMut(repair::Decision),
     ) -> Result<Vec<Outgoing>, Error> {
-        let (feedback, ext, nacks, report) = if self.reports {
-            let (f, n, r) = decode_feedback_v2(buf)?;
-            (f, Extension::default(), n, r)
-        } else if self.probe_ids {
-            // 带组号的探测结果只给运行中探测用，发送端已经不发运行中探测：解开、不用
-            let ((f, e, n), _probe) = decode_feedback_ids(buf)?;
-            (f, e, n, None)
-        } else {
-            let (f, e, n) = decode_feedback(buf)?;
-            (f, e, n, None)
-        };
+        let input = feedback_in::FeedbackIn::decode(buf, self.reports, self.probe_ids)?;
         self.touch(now);
-        let update = self.network.feedback(now, report.as_ref(), self.rtt_us);
-        self.apply_feedback(now, &feedback, ext, update);
-        let requests = repair::Requests::split(&nacks, self.probe_ids, &self.recent);
+        let update = self
+            .network
+            .feedback(now, input.arrivals.as_ref(), self.rtt_us);
+        self.apply_feedback(now, &input.feedback, input.extension, update);
+        let requests = repair::Requests::split(&input.requests, self.probe_ids, &self.recent);
         self.flight
             .report(now, &requests.progress, &requests.missing);
+        Ok(self.plan_repairs(now, &input.feedback, &requests, history, observe))
+    }
+
+    fn plan_repairs(
+        &mut self,
+        now: Time,
+        feedback: &Feedback,
+        requests: &repair::Requests,
+        history: Option<(&mut repair::HeadGap, u32)>,
+        observe: impl FnMut(repair::Decision),
+    ) -> Vec<Outgoing> {
         let mut round = repair::Round::new(
             now,
             self.rate_bps(),
@@ -2207,7 +2208,7 @@ impl MediaSender {
         );
         if self.codec == Codec::H264 && self.reports {
             if let Some((gap, seq)) = history {
-                gap.consider(seq, feedback.floor, &requests, self, &mut round);
+                gap.consider(seq, feedback.floor, requests, self, &mut round);
             }
         }
         self.stats.nack_requests = self
@@ -2225,7 +2226,7 @@ impl MediaSender {
         if selected.capped {
             self.net_event(now, NetCause::ResendCapped);
         }
-        Ok(selected.packets)
+        selected.packets
     }
 
     /// 记一条决定（最多攒 64 条，会话每秒取走），时间是最近一次交进来的时间（见 `clock`）。
@@ -2336,37 +2337,42 @@ impl MediaSender {
         if self.codec == Codec::H264 && self.key_pending() && feedback.loss_permille != 0 {
             self.scale.note_key_loss();
         }
+        self.observe_probes(now, feedback.loss_permille, ext.train_bytes_per_s);
+        self.network.observe(now, obs);
+        // 取证必须在移除在途帧之前，恢复判断必须在结算之后。
+        let delivered = self.latest_idle_delivery(now, feedback);
+        self.acknowledge(now, feedback);
+        self.adapt_profile(feedback.loss_permille);
+        self.restore_idle(now, delivered);
+    }
+
+    fn observe_probes(&mut self, now: Time, loss_permille: u16, train_bytes_per_s: u32) {
         // 还没开始起步探测就看到明显丢包：不探（有丢包的链路上探测结果不准，码率一下提上去之后在丢包里来回降：
         // 微软轨迹 ms-02560，8 Mbps、12% 随机丢包，卡顿 0 → 3 次）
         if self.start_probe.is_some_and(|p| p.started.is_none())
-            && feedback.loss_permille >= FEC_FROM_LOSS_PERMILLE
+            && loss_permille >= FEC_FROM_LOSS_PERMILLE
         {
             self.start_probe = None;
             self.event(format!(
                 "不做起步探测：有丢包（{}‰），按画面流量慢慢升码率",
-                feedback.loss_permille
+                loss_permille
             ));
         }
         // 起步探测有了结果（画面照常在发：反馈里的包串速率可能是帧的，见 start_probe_result）
-        if self.start_probe.is_some_and(|p| p.started.is_some()) && ext.train_bytes_per_s > 0 {
-            self.start_probe_result(now, u64::from(ext.train_bytes_per_s).saturating_mul(8));
+        if self.start_probe.is_some_and(|p| p.started.is_some()) && train_bytes_per_s > 0 {
+            self.start_probe_result(now, u64::from(train_bytes_per_s).saturating_mul(8));
         }
         // 静止时的探测有了结果（探测之后没发过帧：这个包串速率就是探测组的）
-        if self
-            .probing
-            .take_if(|_| ext.train_bytes_per_s > 0)
-            .is_some()
-        {
-            let capacity = u64::from(ext.train_bytes_per_s).saturating_mul(8);
+        if self.probing.take_if(|_| train_bytes_per_s > 0).is_some() {
+            let capacity = u64::from(train_bytes_per_s).saturating_mul(8);
             self.idle_verdict(
                 ProbeVerdict::Confirmed,
                 &format!("测得 {} kbps，链路没有明显变差，码率不变", capacity / 1000),
             );
         }
-        self.network.observe(now, obs);
-        let delivered = self.latest_idle_delivery(now, feedback);
-        self.acknowledge(now, feedback);
-        self.adapt_profile(feedback.loss_permille);
+    }
+
+    fn restore_idle(&mut self, now: Time, delivered: Option<(u64, u64)>) {
         // 画面停下了：半分辨率时在后台送原尺寸的关键帧（补清晰）
         let key_pending = self.key_pending();
         if self
@@ -2378,20 +2384,8 @@ impl MediaSender {
         }
     }
 
-    /// 会话开始时按往返时间选的画像不知道是不是 Wi-Fi：往返短就选“稳定”（不带纠错、把 2% 丢包当拥塞）。
-    /// 连续两次反馈都有 1% 以上的丢包，说明是会随机丢包的链路（多半是 Wi-Fi），改用“无线”画像。
-    /// 只往宽容的方向换一次，不来回切。
     fn adapt_profile(&mut self, loss_permille: u16) {
-        if self.network.profile().name != Profile::STABLE.name {
-            return;
-        }
-        self.lossy_feedbacks = if loss_permille >= FEC_FROM_LOSS_PERMILLE {
-            self.lossy_feedbacks.saturating_add(1)
-        } else {
-            0
-        };
-        if self.lossy_feedbacks >= 2 {
-            self.network.set_profile(Profile::WIRELESS);
+        if self.network.observe_loss(loss_permille) {
             self.stats.profile_switches = self.stats.profile_switches.saturating_add(1);
             self.event(format!(
                 "网络画像 稳定 → 无线：连续两次反馈丢包 ≥ {}‰（这次 {loss_permille}‰），加纠错、随机丢包不再降码率",
@@ -5105,6 +5099,49 @@ mod tests {
             .on_feedback_datagram(Time(60_000), &unknown)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn feedback_separates_receipt_progress_and_duplicate_gap() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_reports(true);
+        tx.set_probe_ids(true);
+        let packets = tx
+            .on_frame(Time(1), &Screen::new(16, 16, 3), true, 10_000)
+            .unwrap();
+        for (seq, packet) in (0..).zip(&packets) {
+            tx.on_packet_sent(Time(2), seq, packet);
+        }
+        let wire = encode_feedback_v2(
+            &Feedback::default(),
+            &[(1, PROGRESS | 2), (1, 0), (1, 0)],
+            None,
+        );
+        let mut reasons = Vec::new();
+        let repairs = tx
+            .on_feedback_with_repairs(Time(50_000), &wire, |d| reasons.push(d.reason))
+            .unwrap();
+        assert_eq!(
+            reasons,
+            [repair::Reason::Schedule, repair::Reason::RetryQueued]
+        );
+        assert_eq!(repairs.len(), 1);
+        assert_eq!(tx.stats().nack_requests, 2);
+        assert_eq!(tx.stats().retransmitted, 1);
+        assert_eq!(
+            tx.pending_frames().next().unwrap().progress,
+            Some((Time(50_000), 2))
+        );
+        let ack = Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        let wire = encode_feedback_v2(&ack, &[], None);
+        tx.on_feedback_datagram(Time(60_000), &wire).unwrap();
+        assert!(!tx.wanted(&repairs[0]));
+        assert_eq!(tx.in_flight(), 0);
+        assert_eq!(tx.stats().lost, 0);
     }
 
     #[test]
