@@ -592,8 +592,10 @@ impl<'a> Pair<'a> {
         [
             Some(self.next_feedback),
             Some(self.next_tick),
-            self.pacer
-                .next_due(self.now, self.tx.pacing_bps(self.pacing)),
+            self.pacer.next_due(
+                self.now,
+                self.tx.dispatch_bps(self.now, &self.pacer, self.pacing),
+            ),
             self.encoding.ready(),
             self.decoding
                 .as_ref()

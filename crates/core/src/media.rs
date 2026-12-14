@@ -1252,6 +1252,18 @@ impl MediaSender {
             .unwrap_or_else(|| crate::pacer::rate_for(legacy_pacing, rates.target_bps))
     }
 
+    /// 本次出队使用的速率。修复额度不参与编帧、队列忙闲判断或原片的发送速率估计。
+    #[must_use]
+    pub fn dispatch_bps(&self, now: Time, pacer: &crate::pacer::Pacer, legacy_pacing: bool) -> u64 {
+        let normal = self.pacing_bps(legacy_pacing);
+        if !self.reports {
+            return normal;
+        }
+        self.network
+            .repair_pacing_bps(now)
+            .map_or(normal, |repair| pacer.dispatch_bps(normal, repair))
+    }
+
     /// 网络控制器的一行状态（诊断日志用；老的估计器没有）。
     #[must_use]
     pub fn controller_line(&self) -> Option<String> {

@@ -789,6 +789,11 @@ pub trait RateEstimator: Send + std::fmt::Debug {
         None
     }
 
+    /// 已确认的修复流量可用的排空速率。普通分片和带宽测量不使用它。
+    fn repair_pacing_bps(&self, _now: Time) -> Option<u64> {
+        None
+    }
+
     /// 要不要起步探测、画面静止时定期探测链路（见 [`crate::media::MediaSender::set_idle_probe`]）：
     /// 起步时估计还小、帧也小，测不出链路多宽；静止时没有帧，链路变了不知道。
     fn wants_idle_probe(&self) -> bool {

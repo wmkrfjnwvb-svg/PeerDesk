@@ -222,6 +222,26 @@ impl Pacer {
         i64::try_from(by_time.max(MIN_BURST_PACKETS * PACKET_BYTES)).unwrap_or(i64::MAX)
     }
 
+    pub(crate) fn dispatch_bps(&self, normal: u64, repair: u64) -> u64 {
+        // 只能给积压的重传还债。整批必须能花完最多一次回填，不能留下额度给下一帧。
+        if repair <= normal || self.tokens > 0 || !self.probes.is_empty() {
+            return normal;
+        }
+        let mut remaining = Self::burst_bytes(repair);
+        for packet in &self.queue {
+            if packet.kind != PacketKind::Retransmit {
+                return normal;
+            }
+            remaining =
+                remaining.saturating_sub(i64::try_from(packet.body.len()).unwrap_or(i64::MAX));
+        }
+        if remaining <= 0 {
+            repair
+        } else {
+            normal
+        }
+    }
+
     fn refill(&mut self, now: Time, rate_bps: u64) {
         let cap = Self::burst_bytes(rate_bps);
         let earned = rate_bps.saturating_mul(now.since(self.last)) / 8_000_000;
@@ -316,6 +336,50 @@ mod tests {
                 fragment: None,
             })
             .collect()
+    }
+
+    fn repairs(n: usize) -> Vec<Outgoing> {
+        let mut packets = pkt(n);
+        for packet in &mut packets {
+            packet.kind = PacketKind::Retransmit;
+        }
+        packets
+    }
+
+    #[test]
+    fn repair_allowance_never_funds_originals_or_probes() {
+        let mut p = Pacer::new(Time(0));
+        let rate = |p: &Pacer| p.dispatch_bps(4_000_000, 8_000_000);
+        p.tokens = -100;
+        assert_eq!(rate(&p), 4_000_000);
+        p.push(pkt(12));
+        assert_eq!(rate(&p), 4_000_000);
+        p.push_front(repairs(12));
+        assert_eq!(rate(&p), 4_000_000);
+        p.retain(|o| o.kind == PacketKind::Retransmit);
+        assert_eq!(rate(&p), 8_000_000);
+        p.push_probe(ProbeCluster {
+            id: 1,
+            target_bps: 1_000_000,
+            packets: 2,
+        });
+        assert_eq!(rate(&p), 4_000_000);
+    }
+
+    #[test]
+    fn repair_allowance_requires_backlog_and_cannot_leave_credit() {
+        let mut p = Pacer::new(Time(0));
+        let rate = |p: &Pacer| p.dispatch_bps(4_000_000, 8_000_000);
+        p.push_front(repairs(10));
+        assert_eq!(rate(&p), 4_000_000);
+        p.tokens = -100;
+        assert_eq!(p.next_due(Time(0), rate(&p)), Some(Time(101)));
+        let batch = p.dispatch(Time(20_000), rate(&p));
+        assert_eq!(batch.packets.len(), 10);
+        assert_eq!(batch.credit.after, 0);
+        p.push_front(repairs(9));
+        assert_eq!(rate(&p), 4_000_000);
+        assert_eq!(p.dispatch_bps(4_000_000, 2_000_000), 4_000_000);
     }
 
     #[test]

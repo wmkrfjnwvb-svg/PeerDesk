@@ -39,8 +39,12 @@ fn mixed_delivery_keeps_the_frame_measurement_separate_from_link_capacity() {
     assert_eq!((m.arrived, m.sample_bps), (3, 3_200_000));
     assert_eq!(cc.capacity_bps(), 3_200_000);
     assert_eq!(cc.rate_bps(), 2_240_000);
-    assert_eq!(cc.pacing_bps(), Some(6_400_000));
+    assert_eq!(cc.pacing_bps(), Some(5_600_000));
+    assert_eq!(cc.repair_pacing_bps(Time(17_999)), Some(6_400_000));
+    // 还没有下一次定时器或发包事件，也不能在到期后借用。
+    assert_eq!(cc.repair_pacing_bps(Time(18_000)), None);
     cc.on_sample(Sample::Probed(400_000));
+    assert_eq!(cc.repair_pacing_bps(Time(13_000)), None);
     assert_eq!(cc.pacing_bps(), Some(5_600_000));
 }
 
@@ -50,6 +54,7 @@ fn only_known_repairs_in_both_intervals_support_the_link() {
         let cc = measurement(recv, JUMP_AFTER - 1, true);
         assert_eq!(cc.capacity_bps(), 3_200_000);
         assert_eq!(cc.pacing_bps(), Some(5_600_000));
+        assert_eq!(cc.repair_pacing_bps(Time(12_000)), None);
     }
 }
 

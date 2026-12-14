@@ -134,6 +134,10 @@ impl Network {
         self.estimator.rate_bps()
     }
 
+    pub fn repair_pacing_bps(&self, now: Time) -> Option<u64> {
+        self.estimator.repair_pacing_bps(now)
+    }
+
     pub fn rates(&self) -> Rates {
         Rates {
             target_bps: self.target_bps(),

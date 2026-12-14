@@ -83,10 +83,11 @@ impl Allocation {
         }
     }
 
-    pub(super) fn pacing(&self, pace: u64) -> u64 {
-        match self.active.map(|a| a.usage) {
-            Some(Usage::Drain(bps)) => bps.max(pace),
-            _ => pace,
+    pub(super) fn repair_bps(&self, now: Time) -> Option<u64> {
+        let allowance = self.active?;
+        match allowance.usage {
+            Usage::Drain(bps) if now < allowance.expires => Some(bps),
+            Usage::Drain(_) | Usage::Encoding(_) => None,
         }
     }
 }

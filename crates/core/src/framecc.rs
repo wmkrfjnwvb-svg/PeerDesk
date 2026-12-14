@@ -787,6 +787,10 @@ impl RateEstimator for FrameCc {
         Some(self.pacing_rate())
     }
 
+    fn repair_pacing_bps(&self, now: Time) -> Option<u64> {
+        self.allocation.repair_bps(now)
+    }
+
     fn on_start_probe(&mut self, _now: Time, capacity_bps: u64) {
         // 起步探测测得的是下界
         self.on_sample(Sample::Probed(capacity_bps / 8));
@@ -879,8 +883,7 @@ impl FrameCc {
     }
 
     fn pacing_rate(&self) -> u64 {
-        let pace = self.capacity_bps.saturating_mul(self.pace_permille) / 1000;
-        self.allocation.pacing(pace)
+        self.capacity_bps.saturating_mul(self.pace_permille) / 1000
     }
 
     fn short_term_usage(&self, span: &Span, previous: u64) -> Option<Usage> {

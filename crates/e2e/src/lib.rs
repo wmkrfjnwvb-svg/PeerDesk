@@ -1606,7 +1606,7 @@ fn send_ready(
     seq: &mut u32,
 ) -> Result<u64, Error> {
     let mut bytes = 0u64;
-    let bps = tx.pacing_bps(pacing);
+    let bps = tx.dispatch_bps(now, pacer, pacing);
     let dispatch = pacer.dispatch(now, bps);
     if !dispatch.packets.is_empty() {
         net.begin_dispatch(now, bps, dispatch.credit);
