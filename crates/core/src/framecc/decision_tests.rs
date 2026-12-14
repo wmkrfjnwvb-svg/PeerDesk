@@ -164,3 +164,25 @@ fn a_delayed_report_gets_at_most_one_extra_round_and_never_renews_credit() {
     cc.on_tick(Time(325_000));
     assert_eq!(cc.rate_bps(), 3_360_000);
 }
+
+#[test]
+fn a_report_for_packets_sent_before_the_cut_cannot_settle_the_new_budget() {
+    let mut cc = falling_after_peak(true, false);
+    // 第 4 帧在 245 ms 触发降档。旧帧的报告到 280 ms 才处理。
+    let mut old = Span::default();
+    for i in 0..3 {
+        old.sent_at(Time(235_000), 4_000_000, 1200);
+        old.record(Time(235_000), Some(Time(260_000 + i * 2_000)), 1200);
+    }
+    cc.apply_frames(
+        ClosedFrames {
+            at: Time(280_000),
+            spans: vec![(5, old)],
+        },
+        40_000,
+    );
+    cc.on_tick(Time(300_000));
+    assert_eq!(cc.rate_bps(), 4_000_000);
+    cc.on_tick(Time(325_000));
+    assert_eq!(cc.rate_bps(), 3_360_000);
+}

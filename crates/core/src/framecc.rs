@@ -204,8 +204,20 @@ type ServiceIdentityOrder = std::cmp::Reverse<(u8, u32, Time, Time, Time, u64)>;
 /// 一轮往返和最多一轮反馈间隔内有效。原帧估计仍按原始观测演进。
 #[derive(Debug, Clone, Copy)]
 struct Allowance {
+    granted: Time,
+    rtt_us: u64,
     expires: Time,
     usage: Usage,
+}
+
+impl Allowance {
+    /// 返回的是旧负载的下界时，可从这一报告再等一轮往返。过期的额度不会被唤醒。
+    fn observe_in_flight(&mut self, now: Time, last_send: Option<Time>) {
+        if last_send.is_some_and(|sent| sent < self.granted) {
+            let first_round = self.granted.plus(self.rtt_us);
+            self.expires = self.expires.max(now.min(first_round).plus(self.rtt_us));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -947,12 +959,17 @@ impl FrameCc {
         };
         self.remember_frame(now, frame, span, sample);
         self.adjust(sample, timing);
+        if let Some(allowance) = &mut self.allowance {
+            allowance.observe_in_flight(now, span.last_send);
+        }
         if rtt_us == 0 {
             return;
         }
         if let Some(usage) = self.short_term_usage(span, previous) {
             let feedback_us = self.last_report.map_or(0, |at| now.since(at).min(rtt_us));
             self.allowance = Some(Allowance {
+                granted: now,
+                rtt_us,
                 expires: now.plus(rtt_us).plus(feedback_us),
                 usage,
             });
