@@ -18,6 +18,8 @@
 //!
 //! 清晰度由编码器的 QP 上限保证，这里只回答“链路多宽、按多快发”；帧大了就晚一点到（少发几帧），不糊。
 
+mod service;
+
 use std::collections::BTreeMap;
 
 use crate::adaptive::Profile;
@@ -63,7 +65,7 @@ const JITTER_GAIN_DIV: u64 = 16;
 const PACER_TICK_US: u64 = 2_000;
 /// 容量样本的平滑权重（‰）。
 const SMOOTH_PERMILLE: u64 = 300;
-/// 容量样本低于估计的这个比例（‰），连着两帧，直接降到样本（链路真的变窄了，不慢慢跟）。
+/// 容量样本低于估计的这个比例（‰），连着 JUMP_AFTER 次，直接降到样本（链路真的变窄了，不慢慢跟）。
 const DROP_PERMILLE: u64 = 700;
 /// 连着这么多个容量样本明显低于估计才直接降到样本（链路真的变窄了不慢慢跟）。
 const JUMP_AFTER: u32 = 3;
@@ -93,6 +95,7 @@ const MEASURES_MAX: usize = 2_048;
 /// 一帧发出和到达的记录。
 #[derive(Debug, Clone, Copy, Default)]
 struct Span {
+    sequence: Option<(u32, u32)>,
     /// 编码输出已定的原始数据分片总数；实际已发数仍由 sent 单独累计。
     known_total: Option<std::num::NonZeroU32>,
     /// 第一片和上一个实际交网包的间隔，不用回报抵达的时刻推算。
@@ -228,6 +231,8 @@ pub struct FrameCc {
     pace_permille: u64,
     newest_frame: Option<u32>,
     guard_bursts: bool,
+    link_evidence: bool,
+    service: service::Service,
     last_departure: Option<Time>,
     /// 路径的抖动（微秒，见 [`Self::track_jitter`]）。
     jitter_us: u64,
@@ -262,6 +267,8 @@ impl FrameCc {
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             guard_bursts: false,
+            link_evidence: false,
+            service: service::Service::default(),
             last_departure: None,
             jitter_us: 0,
             last_start: None,
@@ -274,6 +281,7 @@ impl FrameCc {
 
     pub(crate) fn with_burst_guard(mut self, on: bool) -> Self {
         self.guard_bursts = on;
+        self.link_evidence = on && cfg!(feature = "h264-link-service");
         self
     }
 
@@ -697,6 +705,9 @@ impl RateEstimator for FrameCc {
         if span.sent == 0 {
             span.prior_gap_us = previous.map(|t| now.since(t));
         }
+        if self.link_evidence {
+            span.sequence.get_or_insert((packet.seq, packet.seq)).1 = packet.seq;
+        }
         span.sent_at(now, pace, packet.size);
         // 太旧的记录丢掉（报告丢了的那几帧）
         while let Some((&old, s)) = self.frames.first_key_value() {
@@ -724,6 +735,9 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_report(&mut self, now: Time, packets: &[PacketResult], rtt_us: u64) {
+        if self.link_evidence {
+            self.service.observe(now, packets);
+        }
         let closed = self.collect_report(now, packets);
         // 同一报告内仍先采用已经稳定的探测，再依帧号采用刚测完的帧。
         self.finish_probes(now);
@@ -852,6 +866,33 @@ impl FrameCc {
         Ok(sample)
     }
 
+    /// 只有连续低样本即将直接接管容量时才复核。平滑、探测和上调保持原判据。
+    fn link_sample(&mut self, frame: u32, span: &Span, raw: Sample) -> Sample {
+        let Sample::Capacity(rate, stretch) = raw else {
+            return raw;
+        };
+        if !self.link_evidence || self.lows.saturating_add(1) < JUMP_AFTER {
+            return raw;
+        }
+        let extra = self.service.interleaved_bytes(span);
+        if extra == 0 {
+            return raw;
+        }
+        let Some((_, recv, _, _)) = Self::rates(span) else {
+            return raw;
+        };
+        let delivered = span
+            .received
+            .saturating_add(extra)
+            .saturating_mul(1_000_000)
+            / recv;
+        let corrected = delivered.min(self.capacity_bps / 8);
+        self.notes.push(format!(
+            "交付复核 frame={frame} frame_Bps={rate} repair_B={extra} recv_us={recv} delivery_Bps={delivered} decision_Bps={corrected}"
+        ));
+        Sample::Capacity(corrected, stretch)
+    }
+
     /// 分类依赖当前容量与抖动，必须在采用样本时依次做。
     fn apply_frames(&mut self, closed: ClosedFrames, rtt_us: u64) {
         for (frame, span) in closed.spans {
@@ -862,7 +903,8 @@ impl FrameCc {
             let result = self.classify_frame(&span, rtt_us);
             if let Ok(sample) = result {
                 self.remember_frame(closed.at, frame, &span, sample);
-                self.on_sample(sample);
+                let decision = self.link_sample(frame, &span, sample);
+                self.on_sample(decision);
             }
             let outcome = Self::outcome_of(result, &span, false);
             self.note_measure(closed.at, false, frame, &span, outcome, before);
@@ -1728,3 +1770,6 @@ mod tests {
         c.on_report(Time(100_000), &results, 20_000);
     }
 }
+
+#[cfg(test)]
+mod decision_tests;

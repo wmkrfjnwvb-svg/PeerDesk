@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [features]
 h264-burst-guard = []
+h264-link-service = ["h264-burst-guard"]
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
