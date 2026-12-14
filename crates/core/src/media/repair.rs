@@ -249,6 +249,7 @@ impl super::MediaSender {
 /// 仅限序号连续分配给常规反馈的 H.264 会话。跳号只是风险信号，不能结算帧。
 #[derive(Default, Debug)]
 pub struct HeadGap {
+    by_growth: bool,
     last: Option<(u32, u32)>,
     gap: bool,
     used: bool,
@@ -256,6 +257,22 @@ pub struct HeadGap {
 }
 
 impl HeadGap {
+    /// 以新增依赖帧替代往返时间阈值，仍只对明确请求作决定。
+    #[must_use]
+    pub fn on_growth() -> Self {
+        Self {
+            by_growth: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self {
+            by_growth: self.by_growth,
+            ..Self::default()
+        };
+    }
+
     fn observe(&mut self, seq: u32, floor: u32) -> bool {
         if let Some((last, previous)) = self.last {
             let step = seq.wrapping_sub(last);
@@ -321,7 +338,15 @@ impl HeadGap {
             self.honor(*id, *last, round);
             return;
         }
-        if !round.in_early_window(first.published, *last) {
+        let urgent = if self.by_growth {
+            tx.flight
+                .frames()
+                .next_back()
+                .is_some_and(|newest| round.new_work(newest.published, *last))
+        } else {
+            round.in_early_window(first.published, *last)
+        };
+        if !urgent {
             return;
         }
         let Some(frame) = tx.recent.iter().find(|k| k.frame == first.id) else {
@@ -336,13 +361,21 @@ impl HeadGap {
         }
         // 只有这一个被点名的缺口。上次补片已交网，仍经过原额度和计费。
         if frame.packets.get(usize::from(id.1)).is_some() {
-            round.wait_us = round.wait_us.div_ceil(2);
+            round.wait_us = if self.by_growth {
+                round.now.since(*last)
+            } else {
+                round.wait_us.div_ceil(2)
+            };
             self.protect(*id, *last);
         }
     }
 }
 
 impl Round {
+    fn new_work(&self, latest: Time, last: Time) -> bool {
+        latest > last && latest <= self.now && self.now.since(last) < self.wait_us
+    }
+
     fn in_early_window(&self, published: Time, last: Time) -> bool {
         let elapsed = self.now.since(last);
         self.now.since(published) >= self.wait_us.saturating_mul(2)
@@ -354,6 +387,16 @@ impl Round {
 #[cfg(test)]
 mod gap_tests {
     use super::*;
+
+    #[test]
+    fn new_work_behind_the_same_hole_is_a_signal_only_after_actual_departure() {
+        let r = Round::new(Time(110), 1_000_000, 50, 0);
+        assert!(!r.new_work(Time(92), Time(92)));
+        assert!(!r.new_work(Time(90), Time(92)));
+        assert!(!r.new_work(Time(109), Time(60)));
+        assert!(!r.new_work(Time(112), Time(102)));
+        assert!(r.new_work(Time(100), Time(92)));
+    }
 
     #[test]
     fn an_early_attempt_keeps_only_the_original_fragments_next_opportunity() {

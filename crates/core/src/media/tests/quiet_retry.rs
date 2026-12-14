@@ -158,3 +158,52 @@ fn one_poll_for_the_entire_quiet_window_targets_its_tail() {
     assert_eq!(tx.pending_frames().count(), 2);
     assert_eq!(tx.stats().retransmitted, 1);
 }
+
+#[test]
+fn a_real_request_with_new_dependents_queues_an_extra_copy_once() {
+    let mut tx = sent();
+    tx.set_probe_ids(true);
+    let receipt = Feedback {
+        floor: 1,
+        delivered: 1,
+        ..Feedback::default()
+    };
+    let mut gap = repair::HeadGap::on_growth();
+    let clear = encode_feedback_v2(&receipt, &[], None);
+    tx.on_numbered_feedback(Time(50_000), &clear, Some((&mut gap, 8)), |_| {})
+        .unwrap();
+    let publish = |tx: &mut MediaSender, at, bytes, seq| {
+        let now = Time(at);
+        let job = tx.start_frame(now, 50_000);
+        let packets = tx
+            .finish_frame(
+                now,
+                &job,
+                Some(closed_service_payload(bytes, false, 24)),
+                false,
+            )
+            .unwrap();
+        for (n, p) in (seq..).zip(&packets) {
+            tx.on_packet_sent(now, n, p);
+        }
+    };
+    publish(&mut tx, 65_000, 867, 10);
+    publish(&mut tx, 100_000, 120, 20);
+    let missing = encode_feedback_v2(&receipt, &[(2, PROGRESS | 2), (2, 1)], None);
+    let ask = |tx: &mut MediaSender, history: &mut repair::HeadGap, at, seq| {
+        tx.on_numbered_feedback(Time(at), &missing, Some((history, seq)), |_| {})
+            .unwrap()
+    };
+    let first = ask(&mut tx, &mut gap, 120_000, 9);
+    assert_eq!(first.len(), 1);
+    tx.on_packet_sent(Time(120_000), 21, &first[0]);
+    publish(&mut tx, 133_000, 120, 22);
+    let extra = ask(&mut tx, &mut gap, 140_000, 11);
+    assert_eq!(extra.len(), 1);
+    assert_eq!(extra[0].fragment, Some((2, 1)));
+    assert!(ask(&mut tx, &mut gap, 150_000, 12).is_empty());
+    tx.on_packet_sent(Time(151_000), 23, &extra[0]);
+    assert!(ask(&mut tx, &mut gap, 160_000, 13).is_empty());
+    assert_eq!(ask(&mut tx, &mut gap, 171_000, 14).len(), 1);
+    assert_eq!(tx.stats().retransmitted, 3);
+}

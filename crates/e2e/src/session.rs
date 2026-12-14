@@ -538,7 +538,11 @@ impl<'a> Pair<'a> {
             #[cfg(feature = "h264-quiet-window")]
             quiet: Default::default(),
             #[cfg(feature = "h264-head-gap")]
-            head_gap: Default::default(),
+            head_gap: if cfg!(feature = "h264-head-growth") {
+                peerdesk_core::media::repair::HeadGap::on_growth()
+            } else {
+                Default::default()
+            },
             feedback_schedule: peerdesk_core::media::reports::Schedule::new(Time::ZERO),
             next_tick: Time::ZERO,
             pacer: peerdesk_core::pacer::Pacer::new(Time(0)),
@@ -1085,7 +1089,7 @@ impl<'a> Pair<'a> {
             let confirmation = header.flags == peerdesk_core::media::reports::DELIVERY_ONLY;
             #[cfg(feature = "h264-head-gap")]
             if confirmation {
-                self.head_gap = Default::default();
+                self.head_gap.reset();
             }
             let (again, receipt) = if confirmation {
                 let before = frame_path::debug::Control::read(&self.tx);
