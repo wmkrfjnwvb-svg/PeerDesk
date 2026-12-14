@@ -207,3 +207,64 @@ fn a_real_request_with_new_dependents_queues_an_extra_copy_once() {
     assert_eq!(ask(&mut tx, &mut gap, 171_000, 14).len(), 1);
     assert_eq!(tx.stats().retransmitted, 3);
 }
+
+#[test]
+fn reordered_feedback_cannot_reopen_a_settled_frame() {
+    for delivered in [1, 0] {
+        let mut tx = sent();
+        let late = encode_feedback_v2(&Feedback::default(), &[(1, 0), (1, WHOLE_FRAME)], None);
+        let receipt = Feedback {
+            floor: 1,
+            delivered,
+            ..Feedback::default()
+        };
+        let mut settled = Vec::new();
+        tx.on_numbered_feedback_with(
+            Time(80_000),
+            &encode_feedback_v2(&receipt, &[], None),
+            None,
+            |_| {},
+            |event| settled.push(event),
+        )
+        .unwrap();
+        assert_eq!(settled.len(), 1);
+        let before = tx.stats();
+        let mut decisions = Vec::new();
+        let stale = tx
+            .on_numbered_feedback_with(
+                Time(90_000),
+                &late,
+                None,
+                |decision| decisions.push(decision),
+                |event| settled.push(event),
+            )
+            .unwrap();
+        assert!(stale.is_empty(), "已结算帧又调度了 {} 个补片", stale.len());
+        assert!(!decisions.is_empty());
+        assert!(decisions
+            .iter()
+            .all(|d| d.used_bytes == 0 && d.reason == repair::Reason::Settled));
+        assert_eq!(tx.stats().wire_bytes, before.wire_bytes);
+        assert_eq!(tx.stats().retransmitted, before.retransmitted);
+        assert_eq!(settled.len(), 1);
+    }
+}
+
+#[test]
+fn expiry_closes_the_old_attempt_even_if_a_request_arrives_before_the_next_capture() {
+    let mut tx = sent();
+    let mut settled = Vec::new();
+    tx.expire_unacked_with(Time(1_000_000), |event| settled.push(event));
+    assert_eq!(
+        settled,
+        [Settlement {
+            id: 1,
+            result: Outcome::Unconfirmed
+        }]
+    );
+    let late = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+    assert!(tx
+        .on_feedback_datagram(Time(1_000_001), &late)
+        .unwrap()
+        .is_empty());
+}

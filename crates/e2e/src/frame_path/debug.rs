@@ -98,6 +98,7 @@ impl DebugLog {
     /// seq 指向反向反馈。frame 和 fragment 指向发送缓存中的正向原片。
     pub(crate) fn retry(&mut self, at: Time, seq: u32, decision: Decision) {
         let (why, capped) = match decision.reason {
+            Reason::Settled => ("settled", 0),
             Reason::UnknownFrame => ("unknown_frame", 0),
             Reason::UnknownFragment => ("unknown_fragment", 0),
             Reason::OriginalQueued => ("original_queued", 0),

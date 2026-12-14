@@ -2246,7 +2246,10 @@ impl MediaSender {
             .saturating_add(u32::try_from(requests.missing.len()).unwrap_or(u32::MAX));
         let selected = round.select(
             &requests.missing,
-            &self.recent,
+            &repair::Inventory {
+                flight: &self.flight,
+                kept: &self.recent,
+            },
             &mut self.resent,
             &mut self.stats,
             observe,

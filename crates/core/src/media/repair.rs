@@ -1,5 +1,6 @@
 //! 同一份反馈内先分离进度与缺口，再依真实交网时间和该轮额度选择补片。
 //! 只安排补发，实际时间由节奏器出队后的发送回调填写。
+use super::flight::Flight;
 use super::{Kept, Outgoing, PacketKind, SenderStats, Time, PROGRESS, WHOLE_FRAME};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -37,6 +38,8 @@ impl Requests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     UnknownFrame,
+    /// 仍缓存着原片，但帧已结算。旧请求不能重新打开这笔在途。
+    Settled,
     UnknownFragment,
     OriginalQueued,
     RetryQueued,
@@ -56,6 +59,27 @@ pub struct Decision {
     /// 本片之前已批准的包体字节，不含本片。
     pub used_bytes: u64,
     pub reason: Reason,
+}
+
+/// 缓存仅提供内容，能否再发送由在途状态决定。不得从缓存寿命推算帧寿命。
+pub(super) struct Inventory<'a> {
+    pub flight: &'a Flight,
+    pub kept: &'a VecDeque<Kept>,
+}
+
+impl<'a> Inventory<'a> {
+    fn current(&self, frame: u32) -> Result<&'a Kept, Reason> {
+        let saved = self
+            .kept
+            .iter()
+            .find(|k| k.frame == frame)
+            .ok_or(Reason::UnknownFrame)?;
+        if self.flight.contains(frame) {
+            Ok(saved)
+        } else {
+            Err(Reason::Settled)
+        }
+    }
 }
 
 /// 每份反馈独立结算。额度只在检查下一片前生效，末片可使本轮超出额度。
@@ -97,11 +121,12 @@ impl Round {
     fn check<'a>(
         &self,
         id: Fragment,
-        kept: &'a VecDeque<Kept>,
+        inventory: &Inventory<'a>,
         retries: &Retries,
     ) -> (Decision, Option<&'a Outgoing>) {
-        let Some(k) = kept.iter().find(|k| k.frame == id.0) else {
-            return (self.decide(id, None, Reason::UnknownFrame), None);
+        let k = match inventory.current(id.0) {
+            Ok(k) => k,
+            Err(reason) => return (self.decide(id, None, reason), None),
         };
         let i = usize::from(id.1);
         let Some(packet) = k.packets.get(i) else {
@@ -124,7 +149,7 @@ impl Round {
     pub fn select(
         mut self,
         requests: &[Fragment],
-        kept: &VecDeque<Kept>,
+        inventory: &Inventory<'_>,
         retries: &mut Retries,
         stats: &mut SenderStats,
         mut observe: impl FnMut(Decision),
@@ -139,7 +164,7 @@ impl Round {
                 observe(self.decide(id, None, Reason::Capped(remaining)));
                 break;
             }
-            let (decision, packet) = self.check(id, kept, retries);
+            let (decision, packet) = self.check(id, inventory, retries);
             observe(decision);
             if let Some(packet) = packet {
                 self.used_bytes = self
@@ -236,7 +261,10 @@ impl super::MediaSender {
         round
             .select(
                 &[id],
-                &self.recent,
+                &Inventory {
+                    flight: &self.flight,
+                    kept: &self.recent,
+                },
                 &mut self.resent,
                 &mut self.stats,
                 |_| {},
