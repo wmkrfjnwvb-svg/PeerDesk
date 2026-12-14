@@ -15,6 +15,7 @@ h264-head-growth = ["h264-head-gap"]
 h264-head-cost = ["h264-head-growth"]
 h264-burst-guard = ["h264-head-growth", "peerdesk-core/h264-burst-guard"]
 
+h264-batch-confidence = ["h264-burst-guard", "peerdesk-core/h264-batch-confidence"]
 h264-link-service = ["h264-burst-guard", "peerdesk-core/h264-link-service"]
 
 [dependencies]

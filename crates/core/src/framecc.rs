@@ -18,7 +18,9 @@
 //!
 //! 清晰度由编码器的 QP 上限保证，这里只回答“链路多宽、按多快发”；帧大了就晚一点到（少发几帧），不糊。
 
+mod descent;
 mod service;
+use descent::{Descent, Timing};
 
 use std::collections::BTreeMap;
 
@@ -211,7 +213,7 @@ pub struct FrameCc {
     support: Option<ClosedService>,
     recent_lower: Option<ClosedService>,
     /// 连着几个容量样本明显低于估计（连着 [`JUMP_AFTER`] 个才直接降到样本，之前照常平滑：单帧的抖动不来回大降）。
-    lows: u32,
+    descent: Descent,
     /// 估计背后有几次测量（容量样本、下界样本、探测都算）：容量样本按 max(λ, 1/次数) 平滑（照 NDTC），
     /// 起步时第一个样本直接用，估计很快落到实际值；估计已经有很多次测量撑着时，单个样本只按 λ 平滑。
     ///
@@ -232,6 +234,7 @@ pub struct FrameCc {
     newest_frame: Option<u32>,
     guard_bursts: bool,
     link_evidence: bool,
+    confirm_batches: bool,
     service: service::Service,
     last_departure: Option<Time>,
     /// 路径的抖动（微秒，见 [`Self::track_jitter`]）。
@@ -257,7 +260,7 @@ impl FrameCc {
             capacity_bps: start_bps.clamp(min_bps, max_bps),
             support: None,
             recent_lower: None,
-            lows: 0,
+            descent: Descent::default(),
             samples: 0,
             frames: BTreeMap::new(),
             probes: BTreeMap::new(),
@@ -268,6 +271,7 @@ impl FrameCc {
             newest_frame: None,
             guard_bursts: false,
             link_evidence: false,
+            confirm_batches: false,
             service: service::Service::default(),
             last_departure: None,
             jitter_us: 0,
@@ -281,6 +285,7 @@ impl FrameCc {
 
     pub(crate) fn with_burst_guard(mut self, on: bool) -> Self {
         self.guard_bursts = on;
+        self.confirm_batches = on && cfg!(feature = "h264-batch-confidence");
         self.link_evidence = on && cfg!(feature = "h264-link-service");
         self
     }
@@ -323,6 +328,10 @@ impl FrameCc {
 
     /// 一帧测完：按结果调整估计。
     pub fn on_sample(&mut self, sample: Sample) {
+        self.adjust(sample, Timing::Independent);
+    }
+
+    fn adjust(&mut self, sample: Sample, timing: Timing) {
         let before = self.capacity_bps;
         self.samples = self.samples.saturating_add(1);
         match sample {
@@ -331,29 +340,19 @@ impl FrameCc {
                 // 一次最多往上推 [`RAISE_MAX_PERMILLE`]：节奏器一批发完、到达挤在一起的帧量得偏快，推太猛会来回振荡
                 let ceiling = self.capacity_bps.saturating_mul(RAISE_MAX_PERMILLE) / 1000;
                 self.capacity_bps = self.capacity_bps.max(bps.min(ceiling));
-                self.lows = 0;
+                self.descent.restart(
+                    timing == Timing::Compressed && self.capacity_bps.min(self.max_bps) > before,
+                );
             }
             Sample::Probed(bytes_per_s) => {
                 self.capacity_bps = self.capacity_bps.max(bytes_per_s.saturating_mul(8));
-                self.lows = 0;
+                self.descent.restart(false);
             }
             Sample::Capacity(bytes_per_s, stretch_us) => {
                 let bps = bytes_per_s.saturating_mul(8);
-                let low =
-                    bps.saturating_mul(1000) < self.capacity_bps.saturating_mul(DROP_PERMILLE);
-                // 权重取三者最大：λ、起步时的 1/测量次数、被拉长的时间占 [`DECISIVE_STRETCH_US`] 的比例
-                let stretched = stretch_us.saturating_mul(1000) / DECISIVE_STRETCH_US;
-                let weight = SMOOTH_PERMILLE
-                    .max(1000 / self.samples)
-                    .max(stretched)
-                    .min(1000);
-                self.lows = if low { self.lows.saturating_add(1) } else { 0 };
-                self.capacity_bps = if self.lows >= JUMP_AFTER {
-                    bps
-                } else {
-                    let keep = self.capacity_bps.saturating_mul(1000 - weight);
-                    keep.saturating_add(bps.saturating_mul(weight)) / 1000
-                };
+                self.capacity_bps =
+                    self.descent
+                        .update(before, bps, stretch_us, self.samples, timing);
             }
         }
         self.capacity_bps = self.capacity_bps.clamp(self.min_bps, self.max_bps);
@@ -871,7 +870,7 @@ impl FrameCc {
         let Sample::Capacity(rate, stretch) = raw else {
             return raw;
         };
-        if !self.link_evidence || self.lows.saturating_add(1) < JUMP_AFTER {
+        if !self.link_evidence || !self.descent.next_reaches_jump() {
             return raw;
         }
         let extra = self.service.interleaved_bytes(span);
@@ -904,7 +903,12 @@ impl FrameCc {
             if let Ok(sample) = result {
                 self.remember_frame(closed.at, frame, &span, sample);
                 let decision = self.link_sample(frame, &span, sample);
-                self.on_sample(decision);
+                let timing = if self.confirm_batches {
+                    Timing::of(&span, self.jitter_us)
+                } else {
+                    Timing::Independent
+                };
+                self.adjust(decision, timing);
             }
             let outcome = Self::outcome_of(result, &span, false);
             self.note_measure(closed.at, false, frame, &span, outcome, before);

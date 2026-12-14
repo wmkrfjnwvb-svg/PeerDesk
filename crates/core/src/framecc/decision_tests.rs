@@ -25,7 +25,7 @@ fn measurement(extra: Option<Time>, prior_lows: u32, enabled: bool) -> FrameCc {
         packets.push(PacketResult { sent, recv_time });
     }
     cc.on_frame_packet_count(7, std::num::NonZeroU32::new(3).unwrap());
-    cc.lows = prior_lows;
+    cc.descent.lows = prior_lows;
     cc.samples = 8;
     cc.on_report(Time(11_000), &packets[..4], 5_000);
     cc.on_report(Time(12_000), &packets[4..], 5_000);
@@ -59,4 +59,53 @@ fn disabled_and_ordinary_updates_keep_the_original_estimate() {
         3_200_000
     );
     assert_eq!(measurement(at, 0, true).capacity_bps(), 7_960_000);
+}
+
+fn close_batch(cc: &mut FrameCc, id: u32, duration: u64, loss: bool) {
+    let mut span = Span::default();
+    let send = Time(50_000 * u64::from(id));
+    for i in 0..3 {
+        span.sent_at(send, 4_000_000, 1200);
+        span.record(send, Some(Time(send.0 + 20_000 + i * duration / 2)), 1200);
+    }
+    if loss {
+        span.sent_at(send, 4_000_000, 1200);
+        span.record(send, None, 1200);
+    }
+    cc.apply_frames(
+        ClosedFrames {
+            at: Time(send.0 + 45_000),
+            spans: vec![(id, span)],
+        },
+        40_000,
+    );
+}
+
+fn falling_after_peak(enabled: bool, lost: bool) -> FrameCc {
+    let mut cc = FrameCc::new(Profile::STABLE, 12_000_000, 100_000, 30_000_000);
+    cc.confirm_batches = enabled;
+    cc.samples = 10;
+    cc.jitter_us = 1_000;
+    close_batch(&mut cc, 1, 500, false);
+    assert_eq!(cc.capacity_bps(), 18_000_000);
+    for n in 2..=4 {
+        close_batch(&mut cc, n, 4_800, n == 3 && lost);
+    }
+    cc
+}
+
+#[test]
+fn an_unconfirmed_batch_peak_cannot_force_an_instant_reversal() {
+    let mut cc = falling_after_peak(true, false);
+    assert_eq!(cc.capacity_bps(), 8_802_000);
+    close_batch(&mut cc, 5, 4_800, false);
+    assert_eq!(cc.capacity_bps(), 4_000_000);
+}
+
+#[test]
+fn a_lost_packet_or_disabled_guard_preserves_prompt_congestion_response() {
+    for (on, lost) in [(true, true), (false, false)] {
+        let cc = falling_after_peak(on, lost);
+        assert_eq!(cc.capacity_bps(), 4_000_000);
+    }
 }
