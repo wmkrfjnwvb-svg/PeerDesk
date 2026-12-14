@@ -198,3 +198,9 @@ flowchart LR
 [11 场](evidence/2026-12-13/h264-start-full/53af707-late.csv.gz)相对 3fd039f 有四场转为更快，其中 00907 快 1881.942 ms。但[原 400 场](evidence/2026-12-13/h264-start-full/53af707-400.csv.gz)相对 a5f85ac 首显 33 快、12 慢，整场多发 24,246 B，35 场发量增加。[153 场](evidence/2026-12-13/h264-start-full/53af707-room.csv.gz)仍只恢复 116 场，首图多发 177,434 B，多 40 次队列丢包。逐项门槛失败，不能采用。
 
 复查时用同一组 world 在两个版本分别运行 trace，打开 `--native-start --temporal --departures --encode`。两组各用世界名作子目录，根目录 summary.csv 保留世界哈希、场景名和实际显示时刻，结构见上述 11 场归档。运行 `python3 -B scripts/repair_split.py BEFORE AFTER`。首个差异按交网序号位置比较，速率栏为同一位置首次出现速率差时的候选交网时刻。若一侧提前结束，缺少的发送时间保留 NA。
+
+### 扩展回归
+
+53af707 补上[其余 3,616 场](evidence/2026-12-13/h264-start-full/53af707-extra.csv.gz)。相对 a5f85ac，合计 128 快、47 慢，首显有图和两个时间门槛的通过数均未变化，133 场交网增量，整组多发 565,947 B，末态 9 场改善、没有新增下降。
+
+**原尺寸首图未通过双基准。** a5f85ac 开启 `--native-start --temporal` 的 [144 场](evidence/2026-12-13/h264/a5f85ac-native-ms144.csv)完整运行，严格比较对 7ebd23e5 退步 1,293 项，对冻结表退步 1,260 项。全部 144 场首显慢于 7ebd23e5。相对原有 798 项，消除 458、遗留 340、新增 920，逐项见[版本对照](evidence/2026-12-13/h264/ms144-changes.csv)。在 [1,584 段停手](evidence/2026-12-13/h264/a5f85ac-native-idle.csv)中，500 ms 内恢复清晰从 478 增到 791，原来丢失的 15 段找回，但新丢失 26 段。仍须独立检验关闭原尺寸后的结果，不用这一组替代只开同源实验的门槛。
