@@ -1156,6 +1156,7 @@ pub struct H264Encoder {
     /// 交给软件后端的帧的编号（对号用）。
     soft_token: u64,
     native_start: bool,
+    motion_credit: bool,
     first_receipt: Option<u64>,
     bps: u64,
     force_key: bool,
@@ -1294,6 +1295,14 @@ impl std::fmt::Debug for H264Encoder {
 
 impl H264Encoder {
     #[cfg(feature = "soft")]
+    /// 高刷实验，允许在相邻变化帧间结算一次静止区域补清晰的余量。
+    #[must_use]
+    pub fn with_motion_credit(mut self) -> Self {
+        self.motion_credit = true;
+        self
+    }
+
+    #[cfg(feature = "soft")]
     /// 仅供使用原尺寸首图的 RGB 软件实验。首次本机回解分数不够时最多再试一个独立 IDR。
     #[must_use]
     pub fn with_native_start(mut self) -> Self {
@@ -1317,6 +1326,7 @@ impl H264Encoder {
             soft: Box::new(soft::OpenH264Backend::new()),
             soft_token: 0,
             native_start: false,
+            motion_credit: false,
             first_receipt: None,
             bps: 0,
             force_key: false,
@@ -2071,6 +2081,9 @@ impl H264Encoder {
         let cap = self.wide_cap(self.bps);
         self.qp.set_cap(cap);
         self.qp.set_refine_step(self.refine_step());
+        if self.rate_stale || kind != qp::Kind::Change {
+            self.qp.previous_target(None);
+        }
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
         let original = match input {
@@ -2243,6 +2256,9 @@ impl H264Encoder {
             pixels,
             coded,
         );
+        if self.motion_credit && !self.rate_stale && kind == qp::Kind::Change {
+            self.qp.previous_target(Some(target));
+        }
         let converged = self.qp.converged();
         self.soft_converged = Some(converged);
         let retry = if retry_us.is_some() {
