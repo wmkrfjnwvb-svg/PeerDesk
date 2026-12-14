@@ -720,6 +720,15 @@ impl FrameObservation {
     }
 }
 
+/// 采集时已经知道的画面变化和码率证据，后到的回报不能改变这一帧的上下文。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameInput {
+    #[default]
+    Other,
+    Changed,
+    ChangedAfterExpiry,
+}
+
 /// 码率估计器：产品只有 [`EstimatorKind::FrameV1`]；以后的 AI 模型也实现它，在同一套端到端测试里和它比较。
 pub trait RateEstimator: Send + std::fmt::Debug {
     /// 名字，用在报告和特征记录里。
@@ -763,7 +772,7 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     fn on_sent(&mut self, _now: Time, _packet: &SentPacket) {}
 
     /// 已交网原片对应新变化画面。未证实、细化和独立帧不能产生新变化证据。
-    fn on_frame_input(&mut self, _frame: u32) {}
+    fn on_frame_input(&mut self, _frame: u32, _input: FrameInput) {}
 
     /// 已有原始数据包发出的一帧，其分片总数；不含校验/重传，不表示全部已发完。
     /// 在 on_sent 之后通知；旧估计器不使用这份身份信息。

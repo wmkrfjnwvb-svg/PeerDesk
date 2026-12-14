@@ -64,7 +64,14 @@ fn disabled_and_ordinary_updates_keep_the_original_estimate() {
 }
 
 fn close_batch(cc: &mut FrameCc, id: u32, duration: u64, loss: bool) {
-    let mut span = Span::default();
+    close_input(cc, id, duration, loss, FrameInput::ChangedAfterExpiry);
+}
+
+fn close_input(cc: &mut FrameCc, id: u32, duration: u64, loss: bool, input: FrameInput) {
+    let mut span = Span {
+        input,
+        ..Span::default()
+    };
     let send = Time(50_000 * u64::from(id));
     for i in 0..3 {
         span.sent_at(send, 4_000_000, 1200);
@@ -201,5 +208,20 @@ fn experiments_are_independent_and_only_for_h264() {
             h264 && cfg!(feature = "h264-batch-confidence")
         );
         assert_eq!(cc.guard_bursts, h264 && cfg!(feature = "h264-burst-guard"));
+    }
+}
+
+#[test]
+fn active_rate_or_static_content_does_not_need_recovery_credit() {
+    for input in [FrameInput::Changed, FrameInput::Other] {
+        let mut cc = FrameCc::new(Profile::STABLE, 12_000_000, 100_000, 30_000_000);
+        cc.confirm_batches = true;
+        cc.jitter_us = 1_000;
+        cc.samples = 10;
+        close_input(&mut cc, 1, 500, false, input);
+        for id in 2..=4 {
+            close_input(&mut cc, id, 4_800, false, input);
+        }
+        assert_eq!(cc.rate_bps(), 2_800_000);
     }
 }

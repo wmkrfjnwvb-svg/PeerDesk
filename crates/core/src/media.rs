@@ -28,8 +28,8 @@ use crate::cc::probe::ProbeCluster;
 use crate::cc::report::{ArrivalRecorder, ArrivalReport, PacketKind, SentPacket};
 use crate::error::Error;
 use crate::estimator::{
-    EstimatorKind, Extension, NetCause, Observation, ProbeReport, ProbeVerdict, ReceiverMetrics,
-    SendLimit,
+    EstimatorKind, Extension, FrameInput, NetCause, Observation, ProbeReport, ProbeVerdict,
+    ReceiverMetrics, SendLimit,
 };
 use crate::frame::{ContentDesc, Frame, Picture};
 use crate::governor::FpsGovernor;
@@ -314,7 +314,7 @@ enum FollowingCapture {
 struct Kept {
     frame: u32,
     following: FollowingCapture,
-    input: bool,
+    input: FrameInput,
     /// 首次交给节奏器的时刻。重传请求会刷新判丢计时，但不能改变完整交付耗时。
     published: Time,
     /// 编码帧本身的长度，不含分片头、纠错和重传。
@@ -469,8 +469,14 @@ pub struct FrameJob {
 }
 
 impl FrameJob {
-    fn protect_rate(&self, key: bool, hint: Option<Hint>) -> bool {
-        !self.rate_stale && !key && hint.is_some_and(|h| !h.same_as_previous())
+    fn frame_input(&self, key: bool, hint: Option<Hint>) -> FrameInput {
+        if key || hint.is_none_or(Hint::same_as_previous) {
+            FrameInput::Other
+        } else if self.rate_stale {
+            FrameInput::ChangedAfterExpiry
+        } else {
+            FrameInput::Changed
+        }
     }
 }
 
@@ -858,8 +864,8 @@ impl MediaSender {
         let total =
             kept.and_then(|k| std::num::NonZeroU32::new(u32::try_from(k.packets.len()).ok()?));
         self.network.sent(packet, total);
-        if let Some(k) = kept.filter(|k| k.input) {
-            self.network.frame_input(k.frame);
+        if let Some(k) = kept.filter(|k| k.input != FrameInput::Other) {
+            self.network.frame_input(k.frame, k.input);
         }
     }
 
@@ -2026,7 +2032,7 @@ impl MediaSender {
             && hint.is_some_and(Hint::same_as_previous);
         self.recent.push_back(Kept {
             frame: frame_id,
-            input: job.protect_rate(encoded.key, hint),
+            input: job.frame_input(encoded.key, hint),
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)
             } else if !encoded.key && job.burst_limit.is_some() && self.last_frame == self.last_key
@@ -6806,12 +6812,17 @@ mod tests {
         let mut job = tx.start_frame(Time(1_000), 51_000);
         let changed = Hint::unpack(&mut [0x80, 24]);
         let same = Hint::unpack(&mut [0x81, 24]);
-        assert!(job.protect_rate(false, changed));
-        assert!(!job.protect_rate(false, same));
-        assert!(!job.protect_rate(false, None));
-        assert!(!job.protect_rate(true, changed));
-        job.rate_stale = true;
-        assert!(!job.protect_rate(false, changed));
+        assert_eq!(job.frame_input(false, changed), FrameInput::Changed);
+        for expired in [false, true] {
+            job.rate_stale = expired;
+            assert_eq!(job.frame_input(false, same), FrameInput::Other);
+            assert_eq!(job.frame_input(false, None), FrameInput::Other);
+            assert_eq!(job.frame_input(true, changed), FrameInput::Other);
+        }
+        assert_eq!(
+            job.frame_input(false, changed),
+            FrameInput::ChangedAfterExpiry
+        );
     }
 
     #[test]

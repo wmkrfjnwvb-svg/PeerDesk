@@ -29,7 +29,8 @@ use std::collections::BTreeMap;
 use crate::adaptive::Profile;
 use crate::cc::report::{PacketKind, PacketResult, SentPacket};
 use crate::estimator::{
-    ClosedService, FrameEvidence, FrameMeasure, FrameObservation, RateEstimator, ServiceSource,
+    ClosedService, FrameEvidence, FrameInput, FrameMeasure, FrameObservation, RateEstimator,
+    ServiceSource,
 };
 use crate::record::{MeasureVerdict, UnusedWhy};
 use crate::time::Time;
@@ -104,7 +105,7 @@ struct Span {
     known_total: Option<std::num::NonZeroU32>,
     /// 第一片和上一个实际交网包的间隔，不用回报抵达的时刻推算。
     prior_gap_us: Option<u64>,
-    input: bool,
+    input: FrameInput,
     sent: u32,
     resolved: u32,
     lost: u32,
@@ -730,9 +731,9 @@ impl RateEstimator for FrameCc {
         }
     }
 
-    fn on_frame_input(&mut self, frame: u32) {
+    fn on_frame_input(&mut self, frame: u32, input: FrameInput) {
         if let Some(span) = self.frames.get_mut(&frame) {
-            span.input = true;
+            span.input = input;
         }
     }
 
@@ -863,7 +864,11 @@ impl FrameCc {
     fn classify_frame(&self, span: &Span, rtt_us: u64) -> Result<Sample, UnusedWhy> {
         let sample = self.classify(span)?;
         let resumed = rtt_us != 0 && span.prior_gap_us.is_some_and(|gap| gap >= rtt_us);
-        if self.guard_bursts && span.input && resumed && matches!(sample, Sample::AtLeast(_)) {
+        if self.guard_bursts
+            && span.input == FrameInput::Changed
+            && resumed
+            && matches!(sample, Sample::AtLeast(_))
+        {
             if let Some((send, recv, _, _)) = Self::rates(span) {
                 if send < PACER_TICK_US && recv <= self.jitter_us.saturating_mul(JITTER_TIMES) {
                     return Err(UnusedWhy::Jitter);
@@ -888,7 +893,7 @@ impl FrameCc {
                 return (floor > self.pacing_rate()).then_some(Usage::Drain(floor));
             }
         }
-        if self.descent.uncertain() {
+        if span.input == FrameInput::ChangedAfterExpiry && self.descent.uncertain() {
             let prior_target = previous.saturating_mul(UTIL_PERMILLE) / 1000;
             return (prior_target > self.pacing_rate())
                 .then_some(Usage::Encoding(self.capacity_bps));
@@ -1030,7 +1035,7 @@ mod tests {
             });
         }
         if input {
-            c.on_frame_input(385);
+            c.on_frame_input(385, FrameInput::Changed);
         }
         c.on_frame_packet_count(385, std::num::NonZeroU32::new(4).unwrap());
         c.on_report(Time(24_565_389), &results, rtt);

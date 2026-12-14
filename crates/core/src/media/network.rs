@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use crate::adaptive::Profile;
 use crate::cc::delivery;
 use crate::cc::report::{ArrivalReport, SendHistory, SentPacket};
-use crate::estimator::{FrameMeasure, FrameObservation, Observation, RateEstimator};
+use crate::estimator::{FrameInput, FrameMeasure, FrameObservation, Observation, RateEstimator};
 use crate::time::Time;
 
 /// 当前目标与发包节奏可重复读取。两者都不是实测容量。
@@ -61,8 +61,8 @@ impl Network {
         }
     }
 
-    pub fn frame_input(&mut self, frame: u32) {
-        self.estimator.on_frame_input(frame);
+    pub fn frame_input(&mut self, frame: u32, input: FrameInput) {
+        self.estimator.on_frame_input(frame, input);
     }
 
     pub fn tick(&mut self, now: Time) -> Effects {
