@@ -33,15 +33,16 @@ impl Timing {
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Descent {
     pub(super) lows: u32,
-    unconfirmed_peak: bool,
+    /// 不采用那次压缩上调时，按相同权重平滑到第三个低样本之前的容量。
+    without_peak_bps: Option<u64>,
     first_low_at: Option<Time>,
 }
 
 impl Descent {
-    pub(super) fn restart(&mut self, compressed_rise: bool) {
+    pub(super) fn restart(&mut self, before_rise: Option<u64>) {
         self.lows = 0;
         self.first_low_at = None;
-        self.unconfirmed_peak = compressed_rise;
+        self.without_peak_bps = before_rise;
     }
 
     pub(super) fn direct(&self) -> bool {
@@ -49,13 +50,11 @@ impl Descent {
     }
 
     /// 已在途的帧没有经历第一次降档，不能证明调整后的节奏还有余量。
-    pub(super) fn can_recheck(&self, sent: Option<Time>) -> bool {
-        self.lows == JUMP_AFTER
-            && self.unconfirmed_peak
-            && self
-                .first_low_at
-                .zip(sent)
-                .is_some_and(|(cut, sent)| sent > cut)
+    pub(super) fn without_peak(&self, sent: Option<Time>) -> Option<u64> {
+        if self.lows != JUMP_AFTER || sent? <= self.first_low_at? {
+            return None;
+        }
+        self.without_peak_bps
     }
 
     pub(super) fn update(
@@ -69,7 +68,9 @@ impl Descent {
     ) -> u64 {
         let low = measured.saturating_mul(1000) < current.saturating_mul(DROP_PERMILLE);
         self.lows = if low { self.lows.saturating_add(1) } else { 0 };
-        self.unconfirmed_peak &= low && timing == Timing::Batch;
+        if !low || timing != Timing::Batch {
+            self.without_peak_bps = None;
+        }
         if self.lows == 1 {
             self.first_low_at = at;
         }
@@ -78,7 +79,11 @@ impl Descent {
         }
         let stretched = stretch_us.saturating_mul(1000) / DECISIVE_STRETCH_US;
         let weight = SMOOTH_PERMILLE.max(1000 / samples).max(stretched).min(1000);
-        let keep = current.saturating_mul(1000 - weight);
-        keep.saturating_add(measured.saturating_mul(weight)) / 1000
+        let smooth = |estimate: u64| {
+            let keep = estimate.saturating_mul(1000 - weight);
+            keep.saturating_add(measured.saturating_mul(weight)) / 1000
+        };
+        self.without_peak_bps = self.without_peak_bps.map(smooth);
+        smooth(current)
     }
 }

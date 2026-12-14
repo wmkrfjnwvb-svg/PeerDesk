@@ -347,12 +347,13 @@ impl FrameCc {
                 let ceiling = self.capacity_bps.saturating_mul(RAISE_MAX_PERMILLE) / 1000;
                 self.capacity_bps = self.capacity_bps.max(bps.min(ceiling));
                 self.descent.restart(
-                    timing == Timing::Compressed && self.capacity_bps.min(self.max_bps) > before,
+                    (timing == Timing::Compressed && self.capacity_bps.min(self.max_bps) > before)
+                        .then_some(before),
                 );
             }
             Sample::Probed(bytes_per_s) => {
                 self.capacity_bps = self.capacity_bps.max(bytes_per_s.saturating_mul(8));
-                self.descent.restart(false);
+                self.descent.restart(None);
             }
             Sample::Capacity(bytes_per_s, stretch_us) => {
                 let bps = bytes_per_s.saturating_mul(8);
@@ -654,7 +655,7 @@ impl RateEstimator for FrameCc {
     }
 
     fn evidence_bps(&self) -> u64 {
-        (self.capacity_bps.saturating_mul(UTIL_PERMILLE) / 1000).max(self.min_bps)
+        self.target_for(self.capacity_bps)
     }
 
     fn closed_service(&self, now: Time, max_age_us: u64) -> Option<ClosedService> {
@@ -890,6 +891,10 @@ impl FrameCc {
         self.capacity_bps.saturating_mul(self.pace_permille) / 1000
     }
 
+    fn target_for(&self, capacity: u64) -> u64 {
+        (capacity.saturating_mul(UTIL_PERMILLE) / 1000).max(self.min_bps)
+    }
+
     fn short_term_usage(
         &self,
         span: &Span,
@@ -905,9 +910,13 @@ impl FrameCc {
                 return (floor > self.pacing_rate()).then_some(Usage::Drain(floor));
             }
         }
-        if span.input == FrameInput::ChangedAfterExpiry && self.descent.can_recheck(span.first_send)
-        {
-            let prior_target = previous.saturating_mul(UTIL_PERMILLE) / 1000;
+        if span.input == FrameInput::ChangedAfterExpiry {
+            // 只有上调本身导致原目标超过新节奏时，才补偿这次测量的不确定性。
+            let without_peak = self.descent.without_peak(span.first_send)?;
+            let pace = self.pacing_rate();
+            if self.target_for(without_peak) > pace || self.target_for(previous) <= pace {
+                return None;
+            }
             // 仅靠最后一个低样本反弹，可能连新的基准目标都无法持续交付。
             // 只在更早交网的另一帧也测到这份基础交付时，才暂借编码余量。
             let supported = prior.is_some_and(|old| {
@@ -915,8 +924,7 @@ impl FrameCc {
                     && span.first_send.is_some_and(|sent| old.sent_at < sent)
                     && old.bps >= self.evidence_bps()
             });
-            return (supported && prior_target > self.pacing_rate())
-                .then_some(Usage::Encoding(self.capacity_bps));
+            return supported.then_some(Usage::Encoding(self.capacity_bps));
         }
         None
     }

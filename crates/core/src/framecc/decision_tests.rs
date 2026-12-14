@@ -286,3 +286,25 @@ fn a_train_already_in_flight_cannot_validate_the_first_reduction() {
     assert_eq!(cc.capacity_bps(), 4_000_000);
     assert_eq!(cc.rate_bps(), 2_800_000);
 }
+
+#[test]
+fn a_small_peak_does_not_explain_a_drop_that_was_already_due() {
+    let mut cc = FrameCc::new(Profile::STABLE, 27_000_000, 100_000, 30_000_000);
+    cc.confirm_batches = true;
+    cc.samples = 10;
+    cc.jitter_us = 1_000;
+    close_batch(&mut cc, 1, 500, false);
+    assert_eq!(cc.capacity_bps(), 30_000_000);
+    // 即使跳过上调，连续两次低样本后，原目标也已超过第三次实测可承载的节奏。
+    let mut without = FrameCc::new(Profile::STABLE, 27_000_000, 100_000, 30_000_000);
+    without.samples = 10;
+    without.jitter_us = 1_000;
+    for id in 2..=3 {
+        close_batch(&mut cc, id, 4_800, false);
+        close_batch(&mut without, id, 4_800, false);
+    }
+    close_batch(&mut cc, 4, 4_800, false);
+    assert!(without.rate_bps() > cc.pacing_bps().unwrap());
+    assert_eq!(cc.capacity_bps(), 4_000_000);
+    assert_eq!(cc.rate_bps(), 2_800_000);
+}
