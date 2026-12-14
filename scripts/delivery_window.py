@@ -8,7 +8,7 @@ import sys
 from ack_evidence import rows
 
 FIELDS = ("frame processed_us first_recv_us last_recv_us frame_B rtx_B parity_B "
-          "other_original_B probe_B all_B sample_bps delivered_bps capacity_before_bps").split()
+          "other_original_B probe_B all_B interleaved_repair_B interleaved_bps sample_bps delivered_bps capacity_before_bps").split()
 
 
 def arrivals(reports, now):
@@ -44,26 +44,35 @@ def interval(measure, originals):
 
 def explain(measure, packets, known):
     frame = measure["id"]
+    # pacing.csv 是实际交网顺序。首尾按全部原片确定，丢失的原片也定义发送区间。
     originals, other = [], []
-    for packet in packets:
+    sent = []
+    for index, packet in enumerate(packets):
+        kind = packet["kind"]
+        own = kind == "original" and packet["frame"] == frame
+        if own:
+            sent.append(index)
         at = known.get(packet["seq"])
         if at is None:
             continue
-        kind = packet["kind"]
         size = int(packet["wire_bytes"])
-        if kind == "original" and packet["frame"] == frame:
+        if own:
             originals.append((at, size))
         else:
-            other.append((at, kind, size))
+            other.append((index, at, kind, size))
     start, end, size = interval(measure, originals)
     extra = Counter()
-    for at, kind, length in other:
+    interleaved = 0
+    for index, at, kind, length in other:
         if start < at <= end:
             extra[kind] += length
+            if sent[0] < index < sent[-1] and kind in {"parity", "rtx"}:
+                interleaved += length
     total = size + sum(extra.values())
     return dict(frame=frame, processed_us=measure["at_us"], first_recv_us=start,
                 last_recv_us=end, frame_B=size, rtx_B=extra["rtx"], parity_B=extra["parity"],
                 other_original_B=extra["original"], probe_B=extra["probe"], all_B=total,
+                interleaved_repair_B=interleaved, interleaved_bps=rate(size + interleaved, end - start),
                 sample_bps=measure["sample_bps"],
                 delivered_bps=rate(total, end - start), capacity_before_bps=measure["capacity_before_bps"])
 

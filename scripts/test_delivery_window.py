@@ -34,3 +34,14 @@ class DeliveryWindowTests(unittest.TestCase):
     def test_incomplete_trace_cannot_certify_the_sample(self):
         with self.assertRaises(ValueError):
             explain(measure(), [packet(1, 1200)], {"1": 10000})
+
+    def test_only_repairs_between_originals_support_drain_pacing(self):
+        packets = [packet(1, 1200, "parity", 6), packet(2, 1000),
+                   packet(3, 1200, "rtx", 6), packet(4, 1100),
+                   packet(5, 400, "parity", 7), packet(6, 900),
+                   packet(7, 900, "rtx", 6)]
+        known = dict(zip("1234567", [10500, 10000, 11500, 11000, 15000, 15000, 14000]))
+        result = explain(measure(), packets, known)
+        self.assertEqual(result["interleaved_repair_B"], 1600)
+        self.assertEqual(result["interleaved_bps"], 5760000)
+        self.assertEqual(result["all_B"], 5700)
