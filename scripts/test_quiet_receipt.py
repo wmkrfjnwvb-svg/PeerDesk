@@ -28,3 +28,22 @@ class Evidence(unittest.TestCase):
         self.assertEqual(classify([], 5, 105, 110, 130)["picture"], "after")
         with self.assertRaises(ValueError):
             classify([report(1, 180, 150)], 5, 100, 200, 110)
+
+    def test_stale_progress_is_distinct_from_no_report_or_an_explicit_request(self):
+        from quiet_receipt import silence
+        f = dict(last_request_us="NA", last_progress_us="NA", active_us="100")
+        self.assertEqual(silence(f, 500), dict(prior_signal="none", silent_us=400))
+        f.update(last_progress_us="229", active_us="229")
+        self.assertEqual(silence(f, 500), dict(prior_signal="progress", silent_us=271))
+        f.update(last_request_us="202")
+        self.assertEqual(silence(f, 500), dict(prior_signal="both", silent_us=271))
+        with self.assertRaises(ValueError):
+            silence(f, 219)
+
+    def test_passing_run_has_a_parseable_empty_table(self):
+        import io
+        from quiet_receipt import write
+        stream = io.StringIO()
+        write([], stream)
+        self.assertEqual(len(stream.getvalue().splitlines()), 1)
+        self.assertIn("world_hash,name,seed,fingerprint,frame_id", stream.getvalue())

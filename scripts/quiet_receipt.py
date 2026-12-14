@@ -39,18 +39,28 @@ def classify(reports, frame, published, expired, shown):
                 first_processed_us=min(processed, default=None))
 
 
+def silence(f, expired):
+    active = int(f["active_us"])
+    progress, request = time(f["last_progress_us"]), time(f["last_request_us"])
+    if active > expired or any(t is not None and t > active for t in (progress, request)):
+        raise ValueError("活动时间与超时次序矛盾")
+    signal = {(False, False): "none", (True, False): "progress",
+              (False, True): "request", (True, True): "both"}
+    return dict(prior_signal=signal[progress is not None, request is not None], silent_us=expired-active)
+
+
 def inspect(folder, identity):
     summary = (folder / "phases.txt").read_text(encoding="utf-8").splitlines()
     if not summary or summary[-1].split()[-1] != identity["fingerprint"]:
         raise ValueError(f"{folder} 指纹与对照不符")
     reports = list(rows(folder, "feedback", "seq generated_us processed_us floor delivered wire_bytes"))
-    for f in rows(folder, "frames", "frame_id encoded_us settled_us verdict shown_us"):
+    for f in rows(folder, "frames", "frame_id encoded_us settled_us verdict shown_us last_progress_us last_request_us active_us"):
         if f["verdict"] != "timeout":
             continue
         frame = int(f["frame_id"])
         published, expired, shown = int(f["encoded_us"]), int(f["settled_us"]), time(f["shown_us"])
         yield dict(**identity, frame_id=frame, published_us=published, expired_us=expired,
-                   shown_us=shown, **classify(reports, frame, published, expired, shown))
+                   shown_us=shown, **silence(f, expired), **classify(reports, frame, published, expired, shown))
 
 
 def audit(table, root):
@@ -65,9 +75,14 @@ def audit(table, root):
             yield from inspect(root / key, identity)
 
 
+def write(result, stream):
+    fields = ("world_hash name seed fingerprint frame_id published_us expired_us shown_us "
+              "prior_signal silent_us picture positive_before unprocessed_before "
+              "first_seq first_generated_us first_wire_bytes first_processed_us").split()
+    writer = csv.DictWriter(stream, fieldnames=fields, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(result)
+
+
 if __name__ == "__main__":
-    result = list(audit(Path(sys.argv[1]), Path(sys.argv[2])))
-    if result:
-        writer = csv.DictWriter(sys.stdout, fieldnames=list(result[0]), lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(result)
+    write(list(audit(Path(sys.argv[1]), Path(sys.argv[2]))), sys.stdout)
