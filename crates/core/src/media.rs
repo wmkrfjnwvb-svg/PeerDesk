@@ -314,6 +314,7 @@ enum FollowingCapture {
 struct Kept {
     frame: u32,
     following: FollowingCapture,
+    input: bool,
     /// 首次交给节奏器的时刻。重传请求会刷新判丢计时，但不能改变完整交付耗时。
     published: Time,
     /// 编码帧本身的长度，不含分片头、纠错和重传。
@@ -465,6 +466,12 @@ pub struct FrameJob {
     pub started: Time,
     /// 见 `started`。
     pub interval_us: u64,
+}
+
+impl FrameJob {
+    fn protect_rate(&self, key: bool, hint: Option<Hint>) -> bool {
+        !self.rate_stale && !key && hint.is_some_and(|h| !h.same_as_previous())
+    }
 }
 
 /// 在编码器所在的地方执行一个任务。返回编码结果，以及之后画面不变时还要不要继续交画面（补清晰、恢复）。
@@ -686,7 +693,8 @@ impl MediaSender {
     #[must_use]
     pub fn detached(cfg: SenderConfig, codec: Codec) -> Self {
         Self {
-            network: Network::new(cfg.estimator.build(
+            network: Network::new(cfg.estimator.build_for_stream(
+                codec == Codec::H264 && cfg!(feature = "h264-burst-guard"),
                 cfg.profile,
                 cfg.start_bps,
                 cfg.min_bps,
@@ -844,11 +852,15 @@ impl MediaSender {
                 .map(|(frame, _)| frame),
         };
         // 只有真正交网的原始分片携带总片数。
-        let total = packet.frame.and_then(|frame| {
-            let count = self.recent.iter().find(|k| k.frame == frame)?.packets.len();
-            std::num::NonZeroU32::new(u32::try_from(count).ok()?)
-        });
+        let kept = packet
+            .frame
+            .and_then(|frame| self.recent.iter().find(|k| k.frame == frame));
+        let total =
+            kept.and_then(|k| std::num::NonZeroU32::new(u32::try_from(k.packets.len()).ok()?));
         self.network.sent(packet, total);
+        if let Some(k) = kept.filter(|k| k.input) {
+            self.network.frame_input(k.frame);
+        }
     }
 
     /// 定时调用（约 25 ms）：网络控制器的定时任务（应用受限的预算、定期探测）。
@@ -2014,6 +2026,7 @@ impl MediaSender {
             && hint.is_some_and(Hint::same_as_previous);
         self.recent.push_back(Kept {
             frame: frame_id,
+            input: job.protect_rate(encoded.key, hint),
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)
             } else if !encoded.key && job.burst_limit.is_some() && self.last_frame == self.last_key
@@ -6785,6 +6798,20 @@ mod tests {
         let mut off = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         off.set_start_probe(false);
         assert!(!off.start_probing());
+    }
+
+    #[test]
+    fn expired_capacity_must_not_suppress_the_first_new_rate_sample() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        let mut job = tx.start_frame(Time(1_000), 51_000);
+        let changed = Hint::unpack(&mut [0x80, 24]);
+        let same = Hint::unpack(&mut [0x81, 24]);
+        assert!(job.protect_rate(false, changed));
+        assert!(!job.protect_rate(false, same));
+        assert!(!job.protect_rate(false, None));
+        assert!(!job.protect_rate(true, changed));
+        job.rate_stale = true;
+        assert!(!job.protect_rate(false, changed));
     }
 
     #[test]
