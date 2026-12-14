@@ -518,3 +518,59 @@ fn terminal_reports_unfinished_decode_without_showing_or_extending_time() {
     assert!(!finished.outcome.decode.records[0].completed);
     assert!(!finished.outcome.decode.records[0].shown);
 }
+
+/// 同一幅 H.264 画面、同一份缺片报告，只切换它与肯定回执抵达发送端的顺序。
+fn reordered_request(ack_first: bool) -> usize {
+    let s = scenario(decode_time::DecodeTime::Zero);
+    let (mut pair, _, mut encoder) = initialize(&s);
+    let input = source(&mut pair);
+    let encoded = encoder.encode(1, &input, true, 80_000).unwrap().unwrap();
+    pair.tx.set_max_payload(320);
+    let job = pair.tx.start_frame(Time::ZERO, 10_000);
+    let packets = pair
+        .tx
+        .finish_frame(Time(1_000), &job, Some(encoded), false)
+        .unwrap();
+    let mut originals = Vec::new();
+    for (seq, packet) in (0..).zip(&packets) {
+        pair.tx.on_packet_sent(Time(2_000), seq, packet);
+        if packet.kind == peerdesk_core::cc::report::PacketKind::Media {
+            originals.push((seq, packet));
+        }
+    }
+    assert!(originals.len() > 2);
+    let (late_seq, late) = originals.remove(1);
+    for (seq, p) in originals {
+        assert!(pair
+            .rx
+            .on_datagram(Time(5_000), Time(2_000), seq, p.flags, &p.body)
+            .unwrap()
+            .is_none());
+    }
+    let gap = pair.rx.feedback_datagram(Time(20_000));
+    assert!(decode_feedback_v2(&gap).unwrap().1.contains(&(1, 1)));
+    let shown = pair
+        .rx
+        .on_datagram(Time(30_000), Time(2_000), late_seq, late.flags, &late.body)
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown.frame_id, 1);
+    let ack = pair.rx.feedback_datagram(Time(40_000));
+    assert!(decode_feedback_v2(&ack).unwrap().0.confirms(1));
+    if ack_first {
+        pair.tx.on_feedback_datagram(Time(50_000), &ack).unwrap();
+    }
+    let repairs = pair.tx.on_feedback_datagram(Time(60_000), &gap).unwrap();
+    if !ack_first {
+        pair.tx.on_feedback_datagram(Time(70_000), &ack).unwrap();
+    }
+    assert!(repairs.iter().all(|packet| !pair.tx.wanted(packet)));
+    assert_eq!(pair.tx.in_flight(), 0);
+    repairs.len()
+}
+
+#[test]
+fn a_reordered_h264_request_cannot_requeue_a_confirmed_fragment() {
+    assert_eq!(reordered_request(false), 1);
+    assert_eq!(reordered_request(true), 0);
+}
