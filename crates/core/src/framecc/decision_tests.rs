@@ -308,3 +308,22 @@ fn a_small_peak_does_not_explain_a_drop_that_was_already_due() {
     assert_eq!(cc.capacity_bps(), 4_000_000);
     assert_eq!(cc.rate_bps(), 2_800_000);
 }
+
+#[test]
+fn a_slow_pacing_draw_does_not_make_the_old_target_unsustainable() {
+    let mut cc = FrameCc::new(Profile::STABLE, 12_000_000, 100_000, 30_000_000);
+    cc.confirm_batches = true;
+    cc.samples = 10;
+    cc.jitter_us = 1_000;
+    close_batch(&mut cc, 1, 500, false);
+    for id in 2..=3 {
+        close_batch(&mut cc, id, 4_800, false);
+    }
+    // 未上调时两次平滑后的目标是 5.544 Mbps。它在允许的 5–7 Mbps 节奏范围内。
+    cc.pace_permille = PACE_PERMILLE.0;
+    close_batch(&mut cc, 4, 4_800, false);
+    assert_eq!(cc.pacing_bps(), Some(5_000_000));
+    assert_eq!(cc.capacity_bps(), 4_000_000);
+    assert_eq!(cc.rate_bps(), 4_000_000);
+    assert_eq!(cc.evidence_bps(), 2_800_000);
+}

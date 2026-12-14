@@ -911,10 +911,13 @@ impl FrameCc {
             }
         }
         if span.input == FrameInput::ChangedAfterExpiry {
-            // 只有上调本身导致原目标超过新节奏时，才补偿这次测量的不确定性。
+            // 现有目标超出实际节奏才有缺口。逐帧随机抽到慢节奏，不能单独证明
+            // 跳过峰值也必然超载。只有整个节奏范围都容不下旧目标，才排除补偿。
             let without_peak = self.descent.without_peak(span.first_send)?;
-            let pace = self.pacing_rate();
-            if self.target_for(without_peak) > pace || self.target_for(previous) <= pace {
+            let ceiling = self.capacity_bps.saturating_mul(PACE_PERMILLE.1) / 1000;
+            if self.target_for(without_peak) > ceiling
+                || self.target_for(previous) <= self.pacing_rate()
+            {
                 return None;
             }
             // 仅靠最后一个低样本反弹，可能连新的基准目标都无法持续交付。
