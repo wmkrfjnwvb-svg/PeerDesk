@@ -298,6 +298,17 @@ impl Prefix {
             });
             // 用同一批包的两端跨度估计排队增长，不需要对齐两地时钟。
             let rate = self.pace.saturating_mul(sample.send_us) / sample.receive_us;
+            // 限速期间重新积压时，允许相邻原片的真实吞吐限制降幅。不能因此加速或发放额度。
+            let adjacent = if trial.is_none()
+                && self.since.is_some()
+                && !self.loss
+                && self.window.continuous_start(sample).is_some()
+            {
+                self.originals
+                    .adjacent_service(now, sample, START_PROBE_MAX_US)
+            } else {
+                None
+            };
             // 只在首窗的无损原片上区分初始批次串行化与持续积压。
             // 两段交付都快于当前节奏时，至多采用较慢一段的实测，不额外探高。
             let ceiling = if self.since.is_none() && self.first_original.is_some() && !self.loss {
@@ -315,7 +326,10 @@ impl Prefix {
             } else {
                 self.pace
             };
-            self.pace = rate.max(bps).clamp(self.floor, ceiling);
+            self.pace = rate
+                .max(bps)
+                .max(adjacent.unwrap_or_default())
+                .clamp(self.floor, ceiling);
         } else {
             self.try_ramp(now, sample, bps);
         }
@@ -401,6 +415,26 @@ mod tests {
                 recv_time: Some(Time(100_000 + u64::from(seq) * 9000)),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_short_slow_tail_does_not_erase_the_adjacent_originals() {
+        let mut f = Prefix::new(480_000, 100_000, 30_000_000, 250_000);
+        // 先有过积压。最新两段各 40 ms，接收用时 32 和 48 ms，合起来没有净增长。
+        f.since = Some(Time(250_000));
+        f.constraint = Some(Constraint {
+            after: Time(250_000),
+            growth_us: 60_000,
+            confirm: None,
+        });
+        let mut packets = report(200_000, 20_000);
+        for (i, p) in packets.iter_mut().enumerate() {
+            p.sent.send_time = Time(220_000 + 20_000 * i as u64);
+            p.recv_time = Some(Time([420_000, 436_000, 452_000, 476_000, 500_000][i]));
+        }
+        f.observe(Time(600_000), &packets);
+        assert!(f.pace > 470_000 && f.pace <= 480_000, "{}", f.pace);
+        assert!(f.grant.is_none());
     }
 
     #[test]

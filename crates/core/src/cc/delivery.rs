@@ -245,6 +245,44 @@ impl Window {
         first.steadies_by(prev, span_us).then_some((first, worst))
     }
 
+    /// 向前再取一段同样长的发送时间。只合并同帧连续原片，不跨丢失、合批和乱序。
+    pub(crate) fn adjacent_service(&self, now: Time, sample: Evidence, fresh: u64) -> Option<u64> {
+        let mut packets = self.history.iter().rev();
+        let (&(last, mut seq), tail) = packets.next()?;
+        if sample.age_us != Some(now.since(last)) {
+            return None;
+        }
+        let mut summary = Summary::new(last, tail);
+        summary.add(last, tail);
+        let mut newer = Stamp {
+            sent: last,
+            received: tail.received,
+        };
+        for (&(sent, id), packet) in packets {
+            let stamp = Stamp {
+                sent,
+                received: packet.received,
+            };
+            if now.since(sent) > fresh
+                || !stamp.before(newer)
+                || id.checked_add(1)? != seq
+                || packet.frame != tail.frame
+            {
+                return None;
+            }
+            summary.add(sent, packet);
+            if last.since(sent) >= sample.send_us.saturating_mul(2) {
+                return match summary.evidence(now.since(last)).state {
+                    State::Measured { bps } => Some(bps),
+                    State::Empty | State::Stale | State::Sparse | State::Batched => None,
+                };
+            }
+            newer = stamp;
+            seq = id;
+        }
+        None
+    }
+
     /// 窗口内必须全是试发原片，尾部的任一可测区间都能收紧速度上限。
     /// 对合批、乱序、缺号或混入试发结束后的原片不作推断。
     pub(crate) fn trial_service(&self, sample: Evidence, through: Time) -> Option<u64> {
@@ -459,6 +497,32 @@ mod tests {
             },
             recv_time: Some(Time(arrive)),
         }
+    }
+
+    #[test]
+    fn adjacent_delivery_cannot_bridge_a_gap_reordering_or_stale_history() {
+        let measure = |first: PacketResult, fresh| {
+            let mut w = Window::default();
+            let now = Time(200_000);
+            let current = [
+                packet(3, 1200, 30_000, 130_000),
+                packet(4, 1200, 40_000, 140_000),
+                packet(5, 1200, 50_000, 150_000),
+            ];
+            let previous = [first, packet(2, 1200, 20_000, 120_000)];
+            for mut p in current.into_iter().chain(previous) {
+                p.sent.frame = Some(1);
+                w.reported(now, &[p]);
+            }
+            let sample = w.snapshot(now, 20_000, fresh);
+            w.adjacent_service(now, sample, fresh)
+        };
+        let head = packet(1, 1200, 10_000, 110_000);
+        assert!(measure(head, 190_000).is_some());
+        assert!(measure(head, 189_999).is_none());
+        assert!(measure(packet(0, 1200, 10_000, 110_000), 190_000).is_none());
+        assert!(measure(packet(1, 1200, 10_000, 120_000), 190_000).is_none());
+        assert!(measure(packet(1, 1200, 10_000, 125_000), 190_000).is_none());
     }
 
     fn stream() -> [PacketResult; 3] {
