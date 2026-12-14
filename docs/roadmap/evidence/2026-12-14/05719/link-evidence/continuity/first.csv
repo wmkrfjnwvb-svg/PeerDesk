@@ -1,0 +1,8 @@
+seed,table,row,frame,diff
+1,pacing.csv,12706227,210,rate_bps=5776253->7443256 tokens_before=7220->9304 tokens_ready=7220->9304 tokens_after=5764->7848
+3,measures.csv,11507685,197,pace_bytes_per_s=668035->999770
+3,pacing.csv,11433219,197,rate_bps=5932882->7998160 tokens_before=7416->9997 tokens_ready=7416->9997 tokens_after=1760->4341
+8,measures.csv,26226250,440,rate_after_bps=3026128->4323040
+8,frames.csv,442,442,link_bps=3026128->4323040 frame_raw_bytes=12608->18012 after_fec_bytes=12608->18012 after_profile_bytes=10086->14409 encoder_raw_bytes=12608->18012 encoder_budget_bytes=9780->13973 shadow_big_bytes=29803->42576
+9,measures.csv,22966113,368,rate_after_bps=3315200->4736000
+9,frames.csv,370,370,link_bps=3315200->4736000 frame_raw_bytes=13813->19733 after_fec_bytes=13813->19733 after_profile_bytes=11050->15786 encoder_raw_bytes=13813->19733 encoder_budget_bytes=11000->15714

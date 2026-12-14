@@ -1,0 +1,9 @@
+case,variant,world_hash,fingerprint,frames,packets,touched_tables,first_changed_payload
+c5,prior,bf7a957f4eb20dba,9a4a90b1e34f0692,527,5744,,
+c5,confirmed,bf7a957f4eb20dba,b716b47d14075ba7,557,6609,measures frames feedback pacing arrivals freshness,430
+c5,deadline,bf7a957f4eb20dba,b716b47d14075ba7,557,6609,measures frames feedback pacing arrivals freshness,430
+c5,causal,bf7a957f4eb20dba,9a4a90b1e34f0692,527,5744,,
+m12,prior,4470478e18e2e176,d9b2bff6bd18b66e,557,6198,,
+m12,confirmed,4470478e18e2e176,49f1a183a99c2896,554,6227,measures frames feedback pacing arrivals freshness,364
+m12,deadline,4470478e18e2e176,17196c01f1bb68de,557,6198,measures frames,
+m12,causal,4470478e18e2e176,d9b2bff6bd18b66e,557,6198,,

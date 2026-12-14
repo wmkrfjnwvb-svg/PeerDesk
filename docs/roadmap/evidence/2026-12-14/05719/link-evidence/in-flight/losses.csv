@@ -1,0 +1,15 @@
+name,seed,world_hash,metric,v1,candidate
+ms-02560,5,bf7a957f4eb20dba,recoveries,0,1
+ms-02560,5,bf7a957f4eb20dba,keyframes,2,3
+ms-02560,5,bf7a957f4eb20dba,sent_bytes,6477694,7485940
+ms-02560,5,bf7a957f4eb20dba,retransmitted,495,661
+ms-02560,5,bf7a957f4eb20dba,net_lost,629,711
+ms-02560,5,bf7a957f4eb20dba,rate_cuts,28,32
+ms-02560,5,bf7a957f4eb20dba,picture_latency_p50_ms,29.9,30.0
+ms-02560,5,bf7a957f4eb20dba,rate_p5_kbps,5059,4432
+ms-02560,5,bf7a957f4eb20dba,rate_time_p5_kbps,5121,4416
+ms-02560,5,bf7a957f4eb20dba,shown_psnr_p10_mean,41.74,41.58
+ms-09235,12,4470478e18e2e176,max_wait_ms,139.8,141.8
+ms-09235,12,4470478e18e2e176,sent_bytes,6975304,7027016
+ms-09235,12,4470478e18e2e176,picture_latency_p95_ms,87.6,94.6
+ms-09235,12,4470478e18e2e176,frames,557,554

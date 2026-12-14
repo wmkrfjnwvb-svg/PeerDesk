@@ -1,0 +1,9 @@
+seed,table,row,frame,diff
+8,measures.csv,26226250,440,capacity_after_bps=4323040->9461579 rate_after_bps=3026128->6623105
+8,feedback.csv,604,,processed_us=26266224->26265093
+8,pacing.csv,26233071,442,rate_bps=5706412->12489284 queued_packets=5->4 tokens_before=7133->15611 tokens_ready=7133->15611 tokens_after=2194->11718
+8,frames.csv,441,441,settled_us=26266224->26265093
+9,measures.csv,22966113,368,capacity_after_bps=4736000->9368024 rate_after_bps=3315200->6557616
+9,feedback.csv,496,,processed_us=23007682->23006523
+9,pacing.csv,22966437,370,rate_bps=5957888->11784974 queued_packets=4->5 tokens_before=7447->14731 tokens_ready=7447->14731 tokens_after=3186->9957
+9,frames.csv,369,369,settled_us=23007682->23006523

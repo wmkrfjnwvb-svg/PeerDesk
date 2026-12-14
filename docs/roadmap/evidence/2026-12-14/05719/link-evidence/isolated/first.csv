@@ -1,0 +1,5 @@
+seed,table,row,frame,diff
+2,measures.csv,26266155,461,rate_after_bps=3537800->5054000
+2,feedback.csv,653,,processed_us=26305415->26305211
+2,pacing.csv,26266404,463,queued_packets=4->5 tokens_after=4572->3685
+2,frames.csv,462,462,settled_us=26305415->26305211
