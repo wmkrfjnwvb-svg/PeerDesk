@@ -2182,7 +2182,6 @@ impl MediaSender {
         history: Option<(&mut repair::HeadGap, u32)>,
         observe: impl FnMut(repair::Decision),
     ) -> Result<Vec<Outgoing>, Error> {
-        self.touch(now);
         let (feedback, ext, nacks, report) = if self.reports {
             let (f, n, r) = decode_feedback_v2(buf)?;
             (f, Extension::default(), n, r)
@@ -2194,6 +2193,7 @@ impl MediaSender {
             let (f, e, n) = decode_feedback(buf)?;
             (f, e, n, None)
         };
+        self.touch(now);
         let update = self.network.feedback(now, report.as_ref(), self.rtt_us);
         self.apply_feedback(now, &feedback, ext, update);
         let requests = repair::Requests::split(&nacks, self.probe_ids, &self.recent);
@@ -5105,6 +5105,37 @@ mod tests {
             .on_feedback_datagram(Time(60_000), &unknown)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn invalid_feedback_cannot_advance_the_media_clock() {
+        for (reports, ids) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+            tx.set_reports(reports);
+            tx.set_probe_ids(ids);
+            tx.on_frame(Time(5), &Screen::new(16, 16, 3), true, 40_000)
+                .unwrap();
+            let before = (tx.clock, tx.stats(), tx.in_flight());
+            let ack = Feedback {
+                floor: 1,
+                delivered: 1,
+                ..Feedback::default()
+            };
+            let valid = if reports {
+                encode_feedback_v2(&ack, &[], None)
+            } else {
+                encode_feedback(&ack, &Extension::default(), &[])
+            };
+            for bad in [&[0][..], &valid[..valid.len() - 1]] {
+                assert!(tx.on_feedback_datagram(Time(9_000_000), bad).is_err());
+                assert_eq!((tx.clock, tx.stats(), tx.in_flight()), before);
+                assert!(tx.last_observation().is_none());
+            }
+            tx.on_feedback_datagram(Time(20), &valid).unwrap();
+            assert_eq!(tx.clock, Time(20));
+            assert_eq!(tx.last_observation().unwrap().in_flight, before.2);
+            assert_eq!(tx.in_flight(), 0);
+        }
     }
 
     #[test]
