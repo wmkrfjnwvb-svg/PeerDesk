@@ -121,3 +121,46 @@ fn temporary_budget_cannot_change_whether_the_same_receipt_is_fresh() {
     assert_eq!(cc.rate_bps(), 4_000_000);
     assert_eq!(cc.evidence_bps(), 2_800_000);
 }
+
+#[test]
+fn a_higher_delivery_bound_cannot_reduce_the_live_encoding_allowance() {
+    let mut cc = falling_after_peak(true, false);
+    cc.on_sample(Sample::AtLeast(600_000));
+    assert_eq!(cc.capacity_bps(), 4_800_000);
+    assert_eq!(cc.rate_bps(), 4_000_000);
+    cc.on_tick(Time(285_000));
+    assert_eq!(cc.rate_bps(), 3_360_000);
+}
+
+#[test]
+fn no_extra_encoding_budget_when_the_pacer_still_covers_the_previous_target() {
+    let mut cc = FrameCc::new(Profile::STABLE, 10_000_000, 100_000, 30_000_000);
+    cc.confirm_batches = true;
+    cc.jitter_us = 1_000;
+    cc.samples = 10;
+    close_batch(&mut cc, 1, 500, false);
+    close_batch(&mut cc, 2, 4_800, false);
+    close_batch(&mut cc, 3, 4_800, false);
+    let previous = cc.rate_bps();
+    close_batch(&mut cc, 4, 4_000, false);
+    assert!(cc.pacing_bps().unwrap() > previous);
+    assert_eq!(cc.rate_bps(), 3_360_000);
+}
+
+#[test]
+fn a_delayed_report_gets_at_most_one_extra_round_and_never_renews_credit() {
+    let mut cc = FrameCc::new(Profile::STABLE, 12_000_000, 100_000, 30_000_000);
+    cc.confirm_batches = true;
+    cc.samples = 10;
+    cc.jitter_us = 1000;
+    cc.on_report(Time(1_000), &[], 40_000);
+    close_batch(&mut cc, 1, 500, false);
+    for n in 2..=4 {
+        close_batch(&mut cc, n, 4_800, false);
+    }
+    cc.on_tick(Time(324_999));
+    assert_eq!(cc.rate_bps(), 4_000_000);
+    cc.on_sample(Sample::AtLeast(600_000));
+    cc.on_tick(Time(325_000));
+    assert_eq!(cc.rate_bps(), 3_360_000);
+}

@@ -201,7 +201,7 @@ pub enum Sample {
 /// 同速率、同已达发送时刻时，按原始事实身份升序打破平局。
 type ServiceIdentityOrder = std::cmp::Reverse<(u8, u32, Time, Time, Time, u64)>;
 
-/// 只在下一次有效样本或一个 RTT 之前允许使用。原帧估计仍按原始观测演进。
+/// 一轮往返和最多一轮反馈间隔内有效。原帧估计仍按原始观测演进。
 #[derive(Debug, Clone, Copy)]
 struct Allowance {
     expires: Time,
@@ -230,6 +230,7 @@ pub struct FrameCc {
     /// 连着几个容量样本明显低于估计（连着 [`JUMP_AFTER`] 个才直接降到样本，之前照常平滑：单帧的抖动不来回大降）。
     descent: Descent,
     allowance: Option<Allowance>,
+    last_report: Option<Time>,
     /// 估计背后有几次测量（容量样本、下界样本、探测都算）：容量样本按 max(λ, 1/次数) 平滑（照 NDTC），
     /// 起步时第一个样本直接用，估计很快落到实际值；估计已经有很多次测量撑着时，单个样本只按 λ 平滑。
     ///
@@ -278,6 +279,7 @@ impl FrameCc {
             recent_lower: None,
             descent: Descent::default(),
             allowance: None,
+            last_report: None,
             samples: 0,
             frames: BTreeMap::new(),
             probes: BTreeMap::new(),
@@ -349,7 +351,13 @@ impl FrameCc {
     }
 
     fn adjust(&mut self, sample: Sample, timing: Timing) {
-        self.allowance = None;
+        // 更高的交付下界不能单独证明需要再降一次。原截止时间不变。
+        self.allowance = self.allowance.filter(|credit| {
+            matches!(
+                (credit.usage, sample),
+                (Usage::Encoding(_), Sample::AtLeast(_))
+            )
+        });
         let before = self.capacity_bps;
         self.samples = self.samples.saturating_add(1);
         match sample {
@@ -770,6 +778,7 @@ impl RateEstimator for FrameCc {
         // 同一报告内仍先采用已经稳定的探测，再依帧号采用刚测完的帧。
         self.finish_probes(now);
         self.apply_frames(closed, rtt_us);
+        self.last_report = Some(now);
     }
 
     fn take_probe_result(&mut self) -> Option<(u32, u64)> {
@@ -923,7 +932,8 @@ impl FrameCc {
         }
         if self.descent.uncertain() {
             let prior_target = previous.saturating_mul(UTIL_PERMILLE) / 1000;
-            return Some(Usage::Encoding(self.capacity_bps.min(prior_target)));
+            return (prior_target > self.pacing_rate())
+                .then_some(Usage::Encoding(self.capacity_bps));
         }
         None
     }
@@ -941,12 +951,13 @@ impl FrameCc {
             return;
         }
         if let Some(usage) = self.short_term_usage(span, previous) {
+            let feedback_us = self.last_report.map_or(0, |at| now.since(at).min(rtt_us));
             self.allowance = Some(Allowance {
-                expires: now.plus(rtt_us),
+                expires: now.plus(rtt_us).plus(feedback_us),
                 usage,
             });
             self.notes.push(format!(
-                "短期分配 frame={frame} {usage:?} target={} pace={} rtt_us={rtt_us}",
+                "短期分配 frame={frame} {usage:?} target={} pace={} rtt_us={rtt_us} feedback_us={feedback_us}",
                 self.rate_bps(),
                 self.pacing_rate()
             ));
