@@ -15,6 +15,7 @@ mod flight;
 mod network;
 mod overlap;
 mod protection;
+mod reference;
 pub mod repair;
 pub mod reports;
 pub use flight::{Outcome, Pending, Settlement};
@@ -617,7 +618,7 @@ pub struct MediaSender {
     /// 未结算帧只在这里保留，重传数据由 recent 单独持有。
     flight: flight::Flight,
     last_frame: u32,
-    last_key: u32,
+    reference: reference::Reference,
     stats: SenderStats,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
@@ -712,7 +713,7 @@ impl MediaSender {
             refine: false,
             flight: flight::Flight::default(),
             last_frame: 0,
-            last_key: 0,
+            reference: reference::Reference::default(),
             stats: SenderStats::default(),
             recent: VecDeque::new(),
             stage_identities: None,
@@ -983,14 +984,17 @@ impl MediaSender {
         let Some(sample) = self
             .network
             .frame_observation()
-            .filter(|s| s.frame < self.last_key)
+            .filter(|s| s.frame < self.reference.anchor())
         else {
             return Some(target);
         };
         // 例如实测恰在保持区间，无需调速，但本次交付已发生。它只给已有目标封顶，
         // 不抬码率、不授予独立下界资格，也不改变关键帧耗时保护。
         let age = self.cfg.policy.rate_stale_after_us;
-        if let Some(delivered) = self.network.delivered_on_frame(self.last_key, now, age) {
+        if let Some(delivered) = self
+            .network
+            .delivered_on_frame(self.reference.anchor(), now, age)
+        {
             return Some(target.min(delivered));
         }
         if sample.kind != crate::estimator::FrameEvidence::Unconfirmed && sample.valid_at(now, age)
@@ -1020,7 +1024,7 @@ impl MediaSender {
         if let Some(bound) = update.frame_bound_bps {
             if !update.newer_gap
                 && update.observation.is_some_and(|s| {
-                    s.frame > self.last_key
+                    s.frame > self.reference.anchor()
                         && s.kind == crate::estimator::FrameEvidence::LowerBound
                         && s.valid_at(now, self.cfg.policy.rate_stale_after_us)
                 })
@@ -1336,7 +1340,7 @@ impl MediaSender {
             return false;
         };
         if early.following != FollowingCapture::Borrowed
-            || early.frame <= self.last_key
+            || early.frame <= self.reference.anchor()
             || early.frame.checked_add(1) != Some(latest.frame)
             || !self.flight.contains(early.frame)
             || !self.flight.contains(latest.frame)
@@ -1362,7 +1366,7 @@ impl MediaSender {
     // 不改变 key_pending、参考帧、重传与过期判定。新帧一发布就关闭这个机会。
     fn can_follow_repair(&self, now: Time) -> bool {
         self.recent.back().is_some_and(|k| {
-            k.frame == self.last_key
+            k.frame == self.reference.anchor()
                 && k.following == FollowingCapture::NewInput
                 && k.sent.iter().all(Option::is_some)
                 && self.inter_cost.repair_ready(
@@ -1388,7 +1392,7 @@ impl MediaSender {
     fn borrowed_input(&self) -> Option<&Kept> {
         self.recent.iter().find(|kept| {
             kept.following == FollowingCapture::Borrowed
-                && kept.frame > self.last_key
+                && kept.frame > self.reference.anchor()
                 && self.flight.contains(kept.frame)
         })
     }
@@ -1583,7 +1587,7 @@ impl MediaSender {
     /// 最近的关键帧还没确认（之后的帧都依赖它）。
     #[must_use]
     pub fn key_pending(&self) -> bool {
-        self.flight.contains(self.last_key)
+        self.flight.contains(self.reference.anchor())
     }
 
     /// 画面没变时还要不要按时交来（编码器在补清晰或要恢复）。
@@ -1635,18 +1639,13 @@ impl MediaSender {
         self.network.set_profile(profile);
     }
 
-    fn lost(&mut self, frame_id: u32) {
-        if let Some(ring) = &mut self.stage_identities {
-            ring.cancel(frame_id);
+    /// 编码器接口沿用 on_lost。计数沿用触发恢复的帧数，不能据此推断网络丢失包数。
+    fn notify_reference_recovery(&mut self, id: u32) {
+        match self.encoder.as_mut() {
+            Some(encoder) => encoder.on_lost(id),
+            None => self.notes.0.push(id),
         }
-        // 最近一个关键帧之前的帧丢了没关系：接收端从那个关键帧开始就能解。
-        if frame_id >= self.last_key {
-            match self.encoder.as_mut() {
-                Some(encoder) => encoder.on_lost(frame_id),
-                None => self.notes.0.push(frame_id),
-            }
-            self.stats.lost = self.stats.lost.saturating_add(1);
-        }
+        self.stats.lost = self.stats.lost.saturating_add(1);
     }
 
     /// 交来一帧画面。`changed` 表示画面和上一次交来的不同；`rtt_us` 是当前的往返时间估计。
@@ -2052,7 +2051,9 @@ impl MediaSender {
             input: job.frame_input(encoded.key, hint),
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)
-            } else if !encoded.key && job.burst_limit.is_some() && self.last_frame == self.last_key
+            } else if !encoded.key
+                && job.burst_limit.is_some()
+                && self.last_frame == self.reference.anchor()
             {
                 // 这项任务已在开编时取得额度。编码期间的确认可以结清旧参考，
                 // 不能结清还没发布的新帧。后续受限任务也不会再次借用。
@@ -2067,7 +2068,7 @@ impl MediaSender {
         });
         self.last_frame = frame_id;
         if encoded.key {
-            self.last_key = frame_id;
+            self.reference.publish_key(frame_id);
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
         let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
@@ -2448,7 +2449,7 @@ impl MediaSender {
         let id = self.flight.frames().next_back()?.id;
         let kept = self.recent.back()?;
         if id != feedback.floor
-            || id == self.last_key
+            || id == self.reference.anchor()
             || kept.frame != id
             || kept.sent.iter().any(Option::is_none)
         {
@@ -2476,15 +2477,19 @@ impl MediaSender {
     }
 
     fn apply_settlement(&mut self, now: Time, event: Settlement) {
-        // 保留旧参考策略，三种非肯定结果都使现有依赖不再可靠。
-        // 等待到期没有新回报，不可据此修改关键帧的交付测量。
-        match event.result {
-            Outcome::Delivered => {}
-            Outcome::Abandoned | Outcome::OutsideWindow => self.lost(event.id),
-            Outcome::Unconfirmed => {
-                self.lost(event.id);
-                return;
+        use reference::Intent;
+        let intent = self.reference.assess(event);
+        if event.result != Outcome::Delivered {
+            if let Some(ring) = &mut self.stage_identities {
+                ring.cancel(event.id);
             }
+        }
+        if matches!(intent, Intent::RecoverAbandoned | Intent::RecoverUnverified) {
+            self.notify_reference_recovery(event.id);
+        }
+        // 到期没有收到控制报，不能结束关键帧送达测量。
+        if event.result == Outcome::Unconfirmed {
+            return;
         }
         if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == event.id) {
             if event.result == Outcome::Delivered {
@@ -3521,7 +3526,13 @@ mod tests {
         let mut tx = MediaSender::detached(cfg(), Codec::H264);
         assert!(!tx.frame_demand(false).wanted());
         tx.set_view(Some((640, 360)));
-        tx.lost(7);
+        tx.apply_settlement(
+            Time::ZERO,
+            Settlement {
+                id: 7,
+                result: Outcome::Abandoned,
+            },
+        );
         let demand = tx.frame_demand(true);
         assert!(demand.changed && demand.loss_notice && demand.refresh.view);
         assert!(!demand.refresh.restore && !demand.encoder);

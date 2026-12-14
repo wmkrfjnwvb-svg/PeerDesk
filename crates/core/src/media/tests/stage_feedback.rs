@@ -328,7 +328,13 @@ fn last_decode_never_projects_an_ack_or_an_old_session_onto_a_new_frame() -> Res
             other: Some(id)
         }
     );
-    tx.lost(next.frame);
+    tx.apply_settlement(
+        Time(140_000),
+        Settlement {
+            id: next.frame,
+            result: Outcome::Abandoned,
+        },
+    );
     assert_eq!(
         tx.last_decode(Time(140_000)),
         LastDecode::UnknownIdentity(next.frame)
