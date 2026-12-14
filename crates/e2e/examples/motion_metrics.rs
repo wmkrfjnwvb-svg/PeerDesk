@@ -162,13 +162,17 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [file, target, mode, dir, options @ ..] = args.as_slice() else {
         return Err(
-            "用法：motion_metrics 视频.world 发送上限fps legacy|exact|uniform 新目录 [--departures] [--probe-clock]".into(),
+            "用法：motion_metrics 视频.world 发送上限fps legacy|exact|uniform 新目录 [--departures] [--probe-clock|--probe-span]".into(),
         );
     };
     let mut world = World::load(Path::new(file))?;
     let options = match options {
         [rest @ .., last] if last == "--probe-clock" => {
             world.scenario.probe_clock = true;
+            rest
+        }
+        [rest @ .., last] if last == "--probe-span" => {
+            world.scenario.probe_span = true;
             rest
         }
         args => args,

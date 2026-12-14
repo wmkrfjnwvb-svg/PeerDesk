@@ -494,7 +494,7 @@ impl<'a> Pair<'a> {
         tx.set_start_probe(s.start_probe);
         tx.set_probe_ids(s.probe_ids);
         rx.set_probe_ids(s.probe_ids);
-        if s.probe_clock {
+        if s.probe_clock || s.probe_span {
             if s.codec != CodecKind::H264 || !s.probe_ids || !tx.reports() {
                 return Err(Error::InvalidArgument(
                     "起步时钟实验需要 H.264 与分组到达报告",
@@ -1037,7 +1037,10 @@ impl<'a> Pair<'a> {
             self.drain_journal(false);
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             for cluster in self.tx.take_probes() {
-                self.pacer.push_probe(cluster);
+                match self.tx.start_probe_span(cluster.id) {
+                    Some(span) if self.s.probe_span => self.pacer.push_probe_span(cluster, span),
+                    _ => self.pacer.push_probe(cluster),
+                }
             }
             self.next_tick = now.plus(CC_TICK_US);
             if self.trace_events && now.micros() % 1_000_000 < CC_TICK_US {

@@ -107,6 +107,14 @@ pub struct Dispatch {
     pub credit: Credit,
 }
 
+#[derive(Debug, Clone)]
+struct QueuedProbe {
+    cluster: ProbeCluster,
+    wire: u32,
+    sent: u32,
+    next: Option<Time>,
+}
+
 /// 视频分片的发送队列加令牌桶；探测组按自己的速率插在前面发。
 #[derive(Debug, Clone)]
 pub struct Pacer {
@@ -115,7 +123,7 @@ pub struct Pacer {
     tokens: i64,
     last: Time,
     /// 要发的探测组：(组, 已发几个, 下一个什么时候发)。发探测时画面分片先等着（一组约 15 ms）。
-    probes: VecDeque<(ProbeCluster, u32, Option<Time>)>,
+    probes: VecDeque<QueuedProbe>,
 }
 
 impl Pacer {
@@ -132,21 +140,42 @@ impl Pacer {
 
     /// 排一组探测（按组的速率发填充包）。
     pub fn push_probe(&mut self, cluster: ProbeCluster) {
-        self.probes.push_back((cluster, 0, None));
+        self.enqueue_probe(cluster, PROBE_PACKET_BYTES);
+    }
+
+    /// 启动仿真可按时长规划填充包，沿用原有组号、个数及回报格式。
+    pub fn push_probe_span(&mut self, cluster: ProbeCluster, span_us: u64) {
+        self.enqueue_probe(cluster, cluster.packet_bytes(span_us));
+    }
+
+    fn enqueue_probe(&mut self, cluster: ProbeCluster, wire: u32) {
+        // 组号、包序号、包数三个 u32 必须完整交给接收端。
+        let minimum = u32::try_from(HEADER_LEN + 12).unwrap_or(PROBE_PACKET_BYTES);
+        self.probes.push_back(QueuedProbe {
+            cluster,
+            wire: wire.max(minimum),
+            sent: 0,
+            next: None,
+        });
     }
 
     /// 发出到期的探测包；探测还没发完时返回 `true`（画面分片先不发）。
     fn pop_probes(&mut self, now: Time, out: &mut Vec<Outgoing>) -> bool {
-        while let Some((cluster, sent, next)) = self.probes.front_mut() {
-            let gap =
-                u64::from(PROBE_PACKET_BYTES).saturating_mul(8_000_000) / cluster.target_bps.max(1);
+        while let Some(QueuedProbe {
+            cluster,
+            wire,
+            sent,
+            next,
+        }) = self.probes.front_mut()
+        {
+            let gap = u64::from(*wire).saturating_mul(8_000_000) / cluster.target_bps.max(1);
             let mut due = next.unwrap_or(now);
             while *sent < cluster.packets && due <= now {
                 // 开头 4 字节是组号（接收端按组测包串速率，见 Caps::PROBE_TRAIN），接着 4 字节是组里第几个、
                 // 4 字节是一共几个（接收端收到最后一个就结算，不用等之后没有新包；老版本只读组号），其余填 0
                 let mut body = vec![
                     0;
-                    usize::try_from(PROBE_PACKET_BYTES)
+                    usize::try_from(*wire)
                         .unwrap_or(0)
                         .saturating_sub(HEADER_LEN)
                 ];
@@ -273,7 +302,7 @@ impl Pacer {
     /// 下一个分片（或探测包）什么时候能发；都空时为 `None`。
     #[must_use]
     pub fn next_due(&self, now: Time, rate_bps: u64) -> Option<Time> {
-        if let Some((_, _, next)) = self.probes.front() {
+        if let Some(QueuedProbe { next, .. }) = self.probes.front() {
             return Some(next.unwrap_or(now).max(now));
         }
         if self.queue.is_empty() {
@@ -379,6 +408,30 @@ mod tests {
         let now = Time(1_000_000);
         let out = p.pop_ready(now, rate);
         assert_eq!(out.first().map(|o| o.flags), Some(250));
+    }
+
+    #[test]
+    fn timed_probe_fits_the_requested_span_with_exact_wire_accounting() {
+        let mut p = Pacer::new(Time(0));
+        let g = ProbeCluster {
+            id: 7,
+            target_bps: 1_000_000,
+            packets: 16,
+        };
+        p.push_probe_span(g, 30_000);
+        let mut sizes = Vec::new();
+        for at in (0..=30_000).step_by(1_000) {
+            for packet in p.pop_ready(Time(at), 1_000_000) {
+                assert_eq!(packet.kind, PacketKind::Probe(7));
+                sizes.push((at, packet.body.len() + HEADER_LEN));
+            }
+        }
+        assert_eq!(sizes.len(), 16);
+        for (index, (at, bytes)) in sizes.into_iter().enumerate() {
+            assert_eq!(bytes, 250);
+            assert_eq!(at, u64::try_from(index).unwrap() * 2_000);
+        }
+        assert!(p.is_empty());
     }
 
     #[test]

@@ -1250,6 +1250,14 @@ impl MediaSender {
         self.idle_probe = on && self.network.wants_idle_probe();
     }
 
+    /// 仅允许带交网时钟的当前起步组改变包长。静止探测和兼容路径保持原状。
+    #[must_use]
+    pub fn start_probe_span(&self, id: u32) -> Option<u64> {
+        self.start_probe
+            .filter(|p| p.clock.is_some() && p.id == id)
+            .map(|_| START_PROBE_SPAN_US)
+    }
+
     /// 取走要发的探测组（交给节奏器）。
     pub fn take_probes(&mut self) -> Vec<ProbeCluster> {
         self.pending_probe.take().into_iter().collect()
