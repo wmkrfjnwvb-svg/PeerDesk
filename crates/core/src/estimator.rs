@@ -726,6 +726,11 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     fn name(&self) -> &'static str;
     /// 当前码率（比特每秒）。
     fn rate_bps(&self) -> u64;
+
+    /// 评估反馈是否足够新鲜的参考码率，不能包含为了排空或保护短时画质临时放出的预算。
+    fn evidence_bps(&self) -> u64 {
+        self.rate_bps()
+    }
     /// 本地交网时间最新的逐帧原始观测。无观测时不能据此证明容量。
     fn frame_observation(&self) -> Option<FrameObservation> {
         None

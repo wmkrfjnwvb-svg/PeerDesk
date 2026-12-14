@@ -114,3 +114,10 @@ fn a_lost_packet_or_disabled_guard_preserves_prompt_congestion_response() {
         assert_eq!(cc.capacity_bps(), 4_000_000);
     }
 }
+
+#[test]
+fn temporary_budget_cannot_change_whether_the_same_receipt_is_fresh() {
+    let cc = falling_after_peak(true, false);
+    assert_eq!(cc.rate_bps(), 4_000_000);
+    assert_eq!(cc.evidence_bps(), 2_800_000);
+}

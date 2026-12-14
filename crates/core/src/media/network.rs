@@ -114,7 +114,8 @@ impl Network {
     /// 沿用 v1 的预算有效期判据。原片窗口另按最后确认原包的交网时间计龄。
     pub fn observe(&mut self, now: Time, observation: Observation) {
         let delivered = u64::from(observation.feedback.recv_bytes_per_s).saturating_mul(8);
-        if observation.ext.train_bytes_per_s > 0 || delivered.saturating_mul(2) >= self.target_bps()
+        if observation.ext.train_bytes_per_s > 0
+            || delivered.saturating_mul(2) >= self.estimator.evidence_bps()
         {
             self.rate_seen = Some(now);
         }
@@ -217,6 +218,7 @@ mod tests {
     // 允许测试定时结算和反馈结算交错。两种信号的消费时机不同。
     #[derive(Debug, Default)]
     struct Meter {
+        extra: u64,
         bound: Option<u64>,
         result: Option<(u32, u64)>,
     }
@@ -227,6 +229,10 @@ mod tests {
         }
 
         fn rate_bps(&self) -> u64 {
+            self.evidence_bps() + self.extra
+        }
+
+        fn evidence_bps(&self) -> u64 {
             800_000
         }
 
@@ -262,6 +268,7 @@ mod tests {
     #[test]
     fn tick_releases_probe_once_but_reserves_frame_bound_for_feedback() {
         let mut link = Network::new(Box::new(Meter {
+            extra: 0,
             bound: Some(450_000),
             result: None,
         }));
@@ -299,6 +306,27 @@ mod tests {
         assert_eq!((evidence.packets, evidence.age_us), (1, Some(110)));
         link.path_changed(Time(130));
         assert_eq!(link.delivery(Time(131), 1000, 2000).unwrap().packets, 0);
+    }
+
+    #[test]
+    fn temporary_budget_does_not_raise_the_receipt_threshold() {
+        let mut link = Network::new(Box::new(Meter {
+            extra: 300_000,
+            ..Meter::default()
+        }));
+        let obs = Observation {
+            feedback: Feedback {
+                recv_bytes_per_s: 50_000,
+                ..Feedback::default()
+            },
+            ext: Extension::default(),
+            rtt_us: 50,
+            in_flight: 0,
+            limit: Default::default(),
+        };
+        assert_eq!(link.target_bps(), 1_100_000);
+        link.observe(Time(15), obs);
+        assert_eq!(link.rate_age_us(Time(18)), Some(3));
     }
 
     #[test]

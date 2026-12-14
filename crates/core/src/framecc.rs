@@ -658,12 +658,16 @@ impl RateEstimator for FrameCc {
     }
 
     fn rate_bps(&self) -> u64 {
-        let target = self.capacity_bps.saturating_mul(UTIL_PERMILLE) / 1000;
+        let target = self.evidence_bps();
         match self.allowance.map(|a| a.usage) {
             Some(Usage::Encoding(bps)) => bps.max(target),
             _ => target,
         }
         .max(self.min_bps)
+    }
+
+    fn evidence_bps(&self) -> u64 {
+        (self.capacity_bps.saturating_mul(UTIL_PERMILLE) / 1000).max(self.min_bps)
     }
 
     fn closed_service(&self, now: Time, max_age_us: u64) -> Option<ClosedService> {
