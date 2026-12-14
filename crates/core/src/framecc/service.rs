@@ -44,7 +44,22 @@ impl Service {
         }
     }
 
-    pub(super) fn interleaved_bytes(&self, span: &Span) -> u64 {
+    /// 额外字节也必须实际送达。与原片速率一样，先取整到字节每秒。
+    pub(super) fn delivery_bps(&self, span: &Span) -> Option<u64> {
+        let extra = self.interleaved_bytes(span);
+        if extra == 0 {
+            return None;
+        }
+        let recv = span.last_recv?.since(span.first_recv?);
+        let delivered = span
+            .received
+            .saturating_add(extra)
+            .saturating_mul(1_000_000)
+            .checked_div(recv)?;
+        Some(delivered.saturating_mul(8))
+    }
+
+    fn interleaved_bytes(&self, span: &Span) -> u64 {
         let (Some((first, last)), Some(start), Some(end)) =
             (span.sequence, span.first_recv, span.last_recv)
         else {

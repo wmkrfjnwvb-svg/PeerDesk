@@ -18,8 +18,10 @@
 //!
 //! 清晰度由编码器的 QP 上限保证，这里只回答“链路多宽、按多快发”；帧大了就晚一点到（少发几帧），不糊。
 
+mod allocation;
 mod descent;
 mod service;
+use allocation::{Allocation, Usage};
 use descent::{Descent, Timing};
 
 use std::collections::BTreeMap;
@@ -201,33 +203,6 @@ pub enum Sample {
 /// 同速率、同已达发送时刻时，按原始事实身份升序打破平局。
 type ServiceIdentityOrder = std::cmp::Reverse<(u8, u32, Time, Time, Time, u64)>;
 
-/// 一轮往返和最多一轮反馈间隔内有效。原帧估计仍按原始观测演进。
-#[derive(Debug, Clone, Copy)]
-struct Allowance {
-    granted: Time,
-    rtt_us: u64,
-    expires: Time,
-    usage: Usage,
-}
-
-impl Allowance {
-    /// 返回的是旧负载的下界时，可从这一报告再等一轮往返。过期的额度不会被唤醒。
-    fn observe_in_flight(&mut self, now: Time, last_send: Option<Time>) {
-        if last_send.is_some_and(|sent| sent < self.granted) {
-            let first_round = self.granted.plus(self.rtt_us);
-            self.expires = self.expires.max(now.min(first_round).plus(self.rtt_us));
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Usage {
-    /// 已证实的同窗交付仅供节奏器排空在途修复，不能提高编码目标。
-    Drain(u64),
-    /// 未经确认的峰值回落只释放预算中原有的余量，不能高于原片测量。
-    Encoding(u64),
-}
-
 /// 按帧的码率控制。
 #[derive(Debug, Clone)]
 pub struct FrameCc {
@@ -241,8 +216,7 @@ pub struct FrameCc {
     recent_lower: Option<ClosedService>,
     /// 连着几个容量样本明显低于估计（连着 [`JUMP_AFTER`] 个才直接降到样本，之前照常平滑：单帧的抖动不来回大降）。
     descent: Descent,
-    allowance: Option<Allowance>,
-    last_report: Option<Time>,
+    allocation: Allocation,
     /// 估计背后有几次测量（容量样本、下界样本、探测都算）：容量样本按 max(λ, 1/次数) 平滑（照 NDTC），
     /// 起步时第一个样本直接用，估计很快落到实际值；估计已经有很多次测量撑着时，单个样本只按 λ 平滑。
     ///
@@ -290,8 +264,7 @@ impl FrameCc {
             support: None,
             recent_lower: None,
             descent: Descent::default(),
-            allowance: None,
-            last_report: None,
+            allocation: Allocation::default(),
             samples: 0,
             frames: BTreeMap::new(),
             probes: BTreeMap::new(),
@@ -363,13 +336,7 @@ impl FrameCc {
     }
 
     fn adjust(&mut self, sample: Sample, timing: Timing) {
-        // 更高的交付下界不能单独证明需要再降一次。原截止时间不变。
-        self.allowance = self.allowance.filter(|credit| {
-            matches!(
-                (credit.usage, sample),
-                (Usage::Encoding(_), Sample::AtLeast(_))
-            )
-        });
+        self.allocation.accept(sample);
         let before = self.capacity_bps;
         self.samples = self.samples.saturating_add(1);
         match sample {
@@ -678,12 +645,7 @@ impl RateEstimator for FrameCc {
     }
 
     fn rate_bps(&self) -> u64 {
-        let target = self.evidence_bps();
-        match self.allowance.map(|a| a.usage) {
-            Some(Usage::Encoding(bps)) => bps.max(target),
-            _ => target,
-        }
-        .max(self.min_bps)
+        self.allocation.encoding(self.evidence_bps())
     }
 
     fn evidence_bps(&self) -> u64 {
@@ -716,7 +678,7 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_sent(&mut self, now: Time, packet: &SentPacket) {
-        self.expire_allowance(now);
+        self.allocation.expire(now);
         let previous = self.last_departure.replace(now);
         if let PacketKind::Probe(id) = packet.kind {
             self.probes
@@ -782,7 +744,7 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_report(&mut self, now: Time, packets: &[PacketResult], rtt_us: u64) {
-        self.expire_allowance(now);
+        self.allocation.expire(now);
         if self.link_evidence {
             self.service.observe(now, packets);
         }
@@ -790,7 +752,7 @@ impl RateEstimator for FrameCc {
         // 同一报告内仍先采用已经稳定的探测，再依帧号采用刚测完的帧。
         self.finish_probes(now);
         self.apply_frames(closed, rtt_us);
-        self.last_report = Some(now);
+        self.allocation.reported(now);
     }
 
     fn take_probe_result(&mut self) -> Option<(u32, u64)> {
@@ -802,7 +764,7 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_tick(&mut self, now: Time) {
-        self.expire_allowance(now);
+        self.allocation.expire(now);
         self.finish_probes(now);
     }
 
@@ -913,16 +875,7 @@ impl FrameCc {
 
     fn pacing_rate(&self) -> u64 {
         let pace = self.capacity_bps.saturating_mul(self.pace_permille) / 1000;
-        match self.allowance.map(|a| a.usage) {
-            Some(Usage::Drain(bps)) => bps.max(pace),
-            _ => pace,
-        }
-    }
-
-    fn expire_allowance(&mut self, now: Time) {
-        if self.allowance.is_some_and(|a| now >= a.expires) {
-            self.allowance = None;
-        }
+        self.allocation.pacing(pace)
     }
 
     fn short_term_usage(&self, span: &Span, previous: u64) -> Option<Usage> {
@@ -930,15 +883,8 @@ impl FrameCc {
             return None;
         }
         if self.link_evidence {
-            let extra = self.service.interleaved_bytes(span);
-            if extra > 0 {
-                let (_, recv, _, _) = Self::rates(span)?;
-                let delivered = span
-                    .received
-                    .saturating_add(extra)
-                    .saturating_mul(1_000_000)
-                    / recv;
-                let floor = delivered.saturating_mul(8).min(previous);
+            if let Some(delivered) = self.service.delivery_bps(span) {
+                let floor = delivered.min(previous);
                 return (floor > self.pacing_rate()).then_some(Usage::Drain(floor));
             }
         }
@@ -959,25 +905,14 @@ impl FrameCc {
         };
         self.remember_frame(now, frame, span, sample);
         self.adjust(sample, timing);
-        if let Some(allowance) = &mut self.allowance {
-            allowance.observe_in_flight(now, span.last_send);
-        }
-        if rtt_us == 0 {
-            return;
-        }
+        self.allocation.observe_in_flight(now, span.last_send);
         if let Some(usage) = self.short_term_usage(span, previous) {
-            let feedback_us = self.last_report.map_or(0, |at| now.since(at).min(rtt_us));
-            self.allowance = Some(Allowance {
-                granted: now,
-                rtt_us,
-                expires: now.plus(rtt_us).plus(feedback_us),
-                usage,
-            });
-            self.notes.push(format!(
-                "短期分配 frame={frame} {usage:?} target={} pace={} rtt_us={rtt_us} feedback_us={feedback_us}",
-                self.rate_bps(),
-                self.pacing_rate()
-            ));
+            if let Some(expires) = self.allocation.grant(now, rtt_us, usage) {
+                self.notes.push(format!(
+                    "短期分配 frame={frame} {usage:?} target={} pace={} rtt_us={rtt_us} expires_us={}",
+                    self.rate_bps(), self.pacing_rate(), expires.micros()
+                ));
+            }
         }
     }
 
