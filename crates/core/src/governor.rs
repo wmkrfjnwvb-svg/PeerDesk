@@ -35,6 +35,41 @@ pub struct FpsLimits {
     pub fit_fps: u32,
 }
 
+/// 用百万分之一帧计量节拍偏差。只保留最近半个周期内的相位，不追发错过的整帧。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Phase {
+    fps: u32,
+    late: u64,
+}
+
+impl Phase {
+    const ONE: u64 = 1_000_000;
+
+    fn progress(self, elapsed_us: u64, fps: u32) -> u64 {
+        let carry = if fps == self.fps { self.late } else { 0 };
+        elapsed_us
+            .saturating_mul(u64::from(fps.max(1)))
+            .saturating_add(carry)
+    }
+
+    fn due(self, elapsed_us: u64, fps: u32) -> bool {
+        // 采集时钟只精确到整数微秒。一次查询不推进时钟。
+        self.progress(elapsed_us, fps)
+            .saturating_add(u64::from(fps))
+            >= Self::ONE
+    }
+
+    fn record(&mut self, elapsed_us: u64, fps: u32) {
+        let late = self.progress(elapsed_us, fps).saturating_sub(Self::ONE);
+        self.late = if late >= Self::ONE {
+            0
+        } else {
+            late.min(Self::ONE / 2)
+        };
+        self.fps = fps;
+    }
+}
+
 /// 帧率调节器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FpsGovernor {
@@ -50,6 +85,7 @@ pub struct FpsGovernor {
     /// 从什么时候起一直装得下。
     calm_since: Option<Time>,
     last_frame: Option<Time>,
+    phase: Option<Phase>,
     /// 正在编的这一帧什么时候开始的（[`Self::on_start`]）。
     frame_start: Option<Time>,
     /// 从什么时候起帧率已经在最低档、编出来的帧还是装不进预算（再往下只能降分辨率，见 [`Self::overflowing_for`]）。
@@ -78,6 +114,7 @@ impl FpsGovernor {
             strained: 0,
             calm_since: None,
             last_frame: None,
+            phase: None,
             frame_start: None,
             overflow_since: None,
             change: None,
@@ -99,9 +136,19 @@ impl FpsGovernor {
         }
     }
 
+    /// 在帧任务完成时按实际开编时刻结算相位。不开启时完全保留原来的判断。
+    pub fn enable_phase_clock(&mut self) {
+        self.phase = Some(Phase::default());
+    }
+
     /// 到时间编下一帧了吗（离上一帧至少一个帧间隔；留 10% 余量，免得定时器稍早几毫秒就错过一拍）。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
+        if let Some(phase) = self.phase {
+            return self
+                .last_frame
+                .is_none_or(|t| phase.due(now.since(t), self.fps()));
+        }
         let interval = 1_000_000 / u64::from(self.fps().max(1));
         self.last_frame
             .is_none_or(|t| now.since(t) >= interval.saturating_mul(9) / 10)
@@ -131,6 +178,10 @@ impl FpsGovernor {
         qp: Option<u8>,
     ) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
+        let fps = self.fps();
+        if let (Some(phase), Some(last)) = (&mut self.phase, self.last_frame) {
+            phase.record(start.since(last), fps);
+        }
         self.last_frame = Some(start);
         self.on_cpu(now, start, encode_us, hardware);
         self.on_fit(now, size, budget, qp);
@@ -410,6 +461,51 @@ mod tests {
         let (fps, why) = run(took);
         assert!(fps < 60 && why.is_some_and(|w| w.contains("CPU 跟不上")));
         assert_eq!(run(timing.busy_us(took)), (60, None));
+    }
+
+    fn starts_at(source: u32, target: u32, phase: bool) -> u32 {
+        let mut governor = FpsGovernor::new(target);
+        if phase {
+            governor.enable_phase_clock();
+        }
+        let mut count = 0;
+        for tick in 0..source {
+            let now = Time(1_000_000 * u64::from(tick) / u64::from(source));
+            if governor.due(now) {
+                governor.on_start(now);
+                governor.on_frame(now, 0, false, 100, 1000, Some(20));
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn phase_clock_preserves_fractional_capture_intervals() {
+        assert_eq!(starts_at(360, 240, false), 180);
+        for source in [30, 60, 144, 240, 360] {
+            for target in [30, 60, 144, 240, 360] {
+                assert_eq!(
+                    starts_at(source, target, true),
+                    source.min(target),
+                    "{source} -> {target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phase_clock_does_not_save_up_opportunities_across_a_pause_or_rate_change() {
+        let mut g = FpsGovernor::new(240);
+        g.enable_phase_clock();
+        for at in [0, 5_555, 1_000_000] {
+            g.on_frame(Time(at), 0, false, 100, 1000, Some(20));
+        }
+        assert!(!g.due(Time(1_002_778)));
+        g.on_frame(Time(1_005_555), 0, false, 100, 1000, Some(20));
+        g.fit_fps = 60;
+        assert!(!g.due(Time(1_019_444)));
+        assert!(g.due(Time(1_022_222)));
     }
 
     #[test]

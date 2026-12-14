@@ -494,6 +494,12 @@ impl<'a> Pair<'a> {
         tx.set_start_probe(s.start_probe);
         tx.set_probe_ids(s.probe_ids);
         rx.set_probe_ids(s.probe_ids);
+        if s.phase_clock {
+            if s.codec != CodecKind::H264 {
+                return Err(Error::InvalidArgument("分数节拍只用于 H.264 高刷对照"));
+            }
+            tx.enable_phase_clock();
+        }
         if s.probe_clock {
             if s.codec != CodecKind::H264 || !s.probe_ids || !tx.reports() {
                 return Err(Error::InvalidArgument(

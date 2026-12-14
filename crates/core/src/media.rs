@@ -1299,6 +1299,13 @@ impl MediaSender {
         self.governor.limits()
     }
 
+    /// H.264 高刷仿真，分数周期只影响开编准入，不改变 CPU 或内容限制。
+    pub fn enable_phase_clock(&mut self) {
+        if self.codec == Codec::H264 {
+            self.governor.enable_phase_clock();
+        }
+    }
+
     /// 按当前帧率，到时间编下一帧了吗。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
