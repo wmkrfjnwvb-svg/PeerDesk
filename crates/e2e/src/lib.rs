@@ -318,6 +318,11 @@ impl CodecKind {
 fn new_software_encoder(s: &Scenario) -> Box<dyn VideoEncoder> {
     let encoder = H264Encoder::with_max_bps(s.fps, s.max_bps);
     let encoder = encoder.with_policy(&s.policy).with_hardware(software_only);
+    let encoder = if s.motion_credit {
+        encoder.with_motion_credit()
+    } else {
+        encoder
+    };
     if !s.native_start {
         return Box::new(encoder);
     }
@@ -412,6 +417,8 @@ pub struct Scenario {
     pub probe_clock: bool,
     /// H.264 高刷实验，保留开编节拍相位。
     pub phase_clock: bool,
+    /// H.264 软件编码，单次结算静止区余量。
+    pub motion_credit: bool,
     /// 起步探测（见 `MediaSender::set_start_probe`）。默认打开（和产品一样），环境变量 `PEERDESK_START_PROBE=0` 关掉做对照。
     pub start_probe: bool,
     /// 内容策略（现在只有办公；以后的游戏、电影模式各加场景守住）。
@@ -442,6 +449,7 @@ impl Scenario {
             native_start: false,
             probe_clock: false,
             phase_clock: false,
+            motion_credit: false,
             trace_departures: false,
             trace: std::env::var_os("PEERDESK_EVENTS").is_some(),
             start_probe: std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0"),
@@ -472,6 +480,7 @@ impl Scenario {
             native_start: false,
             probe_clock: false,
             phase_clock: false,
+            motion_credit: false,
             trace_departures: false,
             trace: false,
             start_probe: true,

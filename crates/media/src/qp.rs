@@ -219,6 +219,7 @@ pub struct QpControl {
     stopped: bool,
     /// 补清晰一帧最多补多少字节（见 [`Self::set_refine_step`]）。
     refine_step: Option<u64>,
+    previous_target: Option<u64>,
 }
 
 impl Default for QpControl {
@@ -274,6 +275,29 @@ impl QpControl {
             map: QpMap::default(),
             stopped: false,
             refine_step: None,
+            previous_target: None,
+        }
+    }
+
+    pub(crate) fn previous_target(&mut self, target: Option<u64>) {
+        self.previous_target = target;
+    }
+
+    /// 只把相邻两次变化中未花完的较小预算用于一个静止区台阶。
+    /// 不增加变化区域的目标，不能跨停顿、换参考或累计多帧。
+    fn apply_previous_margin(&self, step: &mut Step, target: u64, limit: u64) {
+        let (Some(previous), Some((bytes, _, Kind::Change)), Some(cost)) =
+            (self.previous_target, self.last, step.last_bytes)
+        else {
+            return;
+        };
+        if self.stopped || step.floor != step.top || step.floor <= MIN_QP || cost <= target {
+            return;
+        }
+        let margin = previous.min(target).saturating_sub(bytes);
+        if cost <= target.saturating_add(margin).min(limit) {
+            step.floor = step.floor.saturating_sub(1);
+            step.stop = "previous_margin";
         }
     }
 
@@ -296,6 +320,7 @@ impl QpControl {
     /// 反例（#70）：打字时 QP 降到 12，静止时链路 20 → 2 Mbps，切换窗口那帧按“连续变化”推出 QP 12，
     /// 面积保护最多提到 [`KEY_MIN_QP`]，编出 146 KB，等了 813 ms。
     pub fn on_still(&mut self) {
+        self.previous_target = None;
         self.stopped = true;
     }
 
@@ -535,7 +560,10 @@ impl QpControl {
                 // 比当前画面的 QP 低：静止的部分也会跟着重编（等于补清晰），只能低到预算补得动的程度。不像补清晰的帧
                 // 那样“至少降 1”：以前这里也至少降 1，打字时 QP 一路往下推到画面的 QP 以下，每次都把整幅静止画面重编细
                 // 一级，1 Mbps 上一个字 15–30 KB（预算 3–10 KB），冻结（微软轨迹 1ed9306e2831ab8d，2026-12-04）
-                let floor = self.refine_floor(now, target, pixels, None, statics.as_ref());
+                let mut floor = self.refine_floor(now, target, pixels, None, statics.as_ref());
+                if statics.is_some() && q < floor.floor {
+                    self.apply_previous_margin(&mut floor, target, key_allowed);
+                }
                 step = Some(floor);
                 q
             }
@@ -581,6 +609,7 @@ impl QpControl {
 
     /// 编完一帧：`bytes` 字节、用的 QP `qp`、`pixels` 个像素，编了画面的哪些地方（`coded`，更新 QP 表）。
     pub fn on_frame(&mut self, kind: Kind, bytes: u64, qp: u8, pixels: u64, coded: Coded<'_>) {
+        self.previous_target = None;
         self.map.commit(coded, qp);
         if kind == Kind::Key {
             // 换算回 QP 34 的“每百万像素多少字节”，下一个关键帧按它估计
@@ -785,6 +814,29 @@ mod tests {
         // 不知道编了哪里：表作废
         m.commit(Coded::Unknown, 33);
         assert_eq!(m.top(), None);
+    }
+
+    #[test]
+    fn continuous_motion_can_pay_for_one_static_step_from_the_last_frame_only() {
+        let mut c = QpControl::new(MAX_QP);
+        c.on_frame(Kind::Key, 90_000, 30, P720, Coded::Whole(&[7; 10]));
+        c.on_frame(Kind::Change, 5_000, 30, P720, Coded::Whole(&[7; 10]));
+        let next =
+            |c: &QpControl| c.next(Kind::Change, 8_600, 40_000, P720, None, Some(&[false; 10]));
+        assert_eq!(next(&c), 30);
+        c.previous_target(Some(8_600));
+        assert_eq!(next(&c), 29);
+        assert_eq!(
+            c.next(Kind::Change, 8_600, 8_600, P720, None, Some(&[false; 10])),
+            30
+        );
+        c.on_frame(Kind::Change, 5_000, 30, P720, Coded::Whole(&[7; 10]));
+        assert_eq!(next(&c), 30);
+        c.previous_target(Some(5_000));
+        assert_eq!(next(&c), 30);
+        c.previous_target(Some(8_600));
+        c.on_still();
+        assert_eq!(next(&c), 30);
     }
 
     #[test]

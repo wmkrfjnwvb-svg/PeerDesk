@@ -260,6 +260,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         native_start: _,
         probe_clock: _,
         phase_clock: _,
+        motion_credit: _,
         start_probe,
         policy,
         probe_ids,
