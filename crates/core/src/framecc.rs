@@ -886,7 +886,12 @@ impl FrameCc {
         self.capacity_bps.saturating_mul(self.pace_permille) / 1000
     }
 
-    fn short_term_usage(&self, span: &Span, previous: u64) -> Option<Usage> {
+    fn short_term_usage(
+        &self,
+        span: &Span,
+        previous: u64,
+        prior: Option<FrameObservation>,
+    ) -> Option<Usage> {
         if !self.descent.direct() {
             return None;
         }
@@ -898,7 +903,14 @@ impl FrameCc {
         }
         if span.input == FrameInput::ChangedAfterExpiry && self.descent.uncertain() {
             let prior_target = previous.saturating_mul(UTIL_PERMILLE) / 1000;
-            return (prior_target > self.pacing_rate())
+            // 仅靠最后一个低样本反弹，可能连新的基准目标都无法持续交付。
+            // 只在更早交网的另一帧也测到这份基础交付时，才暂借编码余量。
+            let supported = prior.is_some_and(|old| {
+                old.kind == FrameEvidence::Capacity
+                    && span.first_send.is_some_and(|sent| old.sent_at < sent)
+                    && old.bps >= self.evidence_bps()
+            });
+            return (supported && prior_target > self.pacing_rate())
                 .then_some(Usage::Encoding(self.capacity_bps));
         }
         None
@@ -911,10 +923,11 @@ impl FrameCc {
         } else {
             Timing::Independent
         };
+        let prior = self.observed;
         self.remember_frame(now, frame, span, sample);
         self.adjust(sample, timing);
         self.allocation.observe_in_flight(now, span.last_send);
-        if let Some(usage) = self.short_term_usage(span, previous) {
+        if let Some(usage) = self.short_term_usage(span, previous, prior) {
             if let Some(expires) = self.allocation.grant(now, rtt_us, usage) {
                 self.notes.push(format!(
                     "短期分配 frame={frame} {usage:?} target={} pace={} rtt_us={rtt_us} expires_us={}",

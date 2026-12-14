@@ -230,3 +230,21 @@ fn active_rate_or_static_content_does_not_need_recovery_credit() {
         assert_eq!(cc.rate_bps(), 2_800_000);
     }
 }
+
+#[test]
+fn a_lone_rebound_cannot_spend_headroom_above_the_previous_delivery() {
+    let mut cc = FrameCc::new(Profile::STABLE, 20_000_000, 100_000, 30_000_000);
+    cc.confirm_batches = true;
+    cc.samples = 10;
+    cc.jitter_us = 1_000;
+    close_batch(&mut cc, 1, 500, false);
+    close_batch(&mut cc, 2, 7_000, false);
+    close_batch(&mut cc, 3, 7_000, false);
+    // 前一低样本约 2.74 Mbps，连本轮基准目标 2.80 Mbps 都未送到。
+    assert!(cc.observed.unwrap().bps < 2_800_000);
+    close_batch(&mut cc, 4, 4_800, false);
+    assert_eq!(cc.capacity_bps(), 4_000_000);
+    assert_eq!(cc.rate_bps(), 2_800_000);
+    cc.on_tick(Time(400_000));
+    assert_eq!(cc.rate_bps(), 2_800_000);
+}
