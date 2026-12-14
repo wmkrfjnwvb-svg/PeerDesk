@@ -201,6 +201,21 @@ pub enum Sample {
 /// 同速率、同已达发送时刻时，按原始事实身份升序打破平局。
 type ServiceIdentityOrder = std::cmp::Reverse<(u8, u32, Time, Time, Time, u64)>;
 
+/// 只在下一次有效样本或一个 RTT 之前允许使用。原帧估计仍按原始观测演进。
+#[derive(Debug, Clone, Copy)]
+struct Allowance {
+    expires: Time,
+    usage: Usage,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Usage {
+    /// 已证实的同窗交付仅供节奏器排空在途修复，不能提高编码目标。
+    Drain(u64),
+    /// 未经确认的峰值回落只释放预算中原有的余量，不能高于原片测量。
+    Encoding(u64),
+}
+
 /// 按帧的码率控制。
 #[derive(Debug, Clone)]
 pub struct FrameCc {
@@ -214,6 +229,7 @@ pub struct FrameCc {
     recent_lower: Option<ClosedService>,
     /// 连着几个容量样本明显低于估计（连着 [`JUMP_AFTER`] 个才直接降到样本，之前照常平滑：单帧的抖动不来回大降）。
     descent: Descent,
+    allowance: Option<Allowance>,
     /// 估计背后有几次测量（容量样本、下界样本、探测都算）：容量样本按 max(λ, 1/次数) 平滑（照 NDTC），
     /// 起步时第一个样本直接用，估计很快落到实际值；估计已经有很多次测量撑着时，单个样本只按 λ 平滑。
     ///
@@ -261,6 +277,7 @@ impl FrameCc {
             support: None,
             recent_lower: None,
             descent: Descent::default(),
+            allowance: None,
             samples: 0,
             frames: BTreeMap::new(),
             probes: BTreeMap::new(),
@@ -332,6 +349,7 @@ impl FrameCc {
     }
 
     fn adjust(&mut self, sample: Sample, timing: Timing) {
+        self.allowance = None;
         let before = self.capacity_bps;
         self.samples = self.samples.saturating_add(1);
         match sample {
@@ -640,7 +658,12 @@ impl RateEstimator for FrameCc {
     }
 
     fn rate_bps(&self) -> u64 {
-        (self.capacity_bps.saturating_mul(UTIL_PERMILLE) / 1000).max(self.min_bps)
+        let target = self.capacity_bps.saturating_mul(UTIL_PERMILLE) / 1000;
+        match self.allowance.map(|a| a.usage) {
+            Some(Usage::Encoding(bps)) => bps.max(target),
+            _ => target,
+        }
+        .max(self.min_bps)
     }
 
     fn closed_service(&self, now: Time, max_age_us: u64) -> Option<ClosedService> {
@@ -669,6 +692,7 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_sent(&mut self, now: Time, packet: &SentPacket) {
+        self.expire_allowance(now);
         let previous = self.last_departure.replace(now);
         if let PacketKind::Probe(id) = packet.kind {
             self.probes
@@ -699,7 +723,7 @@ impl RateEstimator for FrameCc {
                 self.pace_permille = PACE_PERMILLE.1;
             }
         }
-        let pace = self.capacity_bps.saturating_mul(self.pace_permille) / 8_000;
+        let pace = self.pacing_rate() / 8;
         let span = self.frames.entry(frame).or_default();
         if span.sent == 0 {
             span.prior_gap_us = previous.map(|t| now.since(t));
@@ -734,6 +758,7 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_report(&mut self, now: Time, packets: &[PacketResult], rtt_us: u64) {
+        self.expire_allowance(now);
         if self.link_evidence {
             self.service.observe(now, packets);
         }
@@ -752,6 +777,7 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_tick(&mut self, now: Time) {
+        self.expire_allowance(now);
         self.finish_probes(now);
     }
 
@@ -770,12 +796,7 @@ impl RateEstimator for FrameCc {
     }
 
     fn pacing_bps(&self) -> Option<u64> {
-        Some(
-            self.capacity_bps
-                .saturating_mul(self.pace_permille)
-                .checked_div(1000)
-                .unwrap_or(self.capacity_bps),
-        )
+        Some(self.pacing_rate())
     }
 
     fn on_start_probe(&mut self, _now: Time, capacity_bps: u64) {
@@ -865,31 +886,67 @@ impl FrameCc {
         Ok(sample)
     }
 
-    /// 只有连续低样本即将直接接管容量时才复核。平滑、探测和上调保持原判据。
-    fn link_sample(&mut self, frame: u32, span: &Span, raw: Sample) -> Sample {
-        let Sample::Capacity(rate, stretch) = raw else {
-            return raw;
-        };
-        if !self.link_evidence || !self.descent.next_reaches_jump() {
-            return raw;
+    fn pacing_rate(&self) -> u64 {
+        let pace = self.capacity_bps.saturating_mul(self.pace_permille) / 1000;
+        match self.allowance.map(|a| a.usage) {
+            Some(Usage::Drain(bps)) => bps.max(pace),
+            _ => pace,
         }
-        let extra = self.service.interleaved_bytes(span);
-        if extra == 0 {
-            return raw;
+    }
+
+    fn expire_allowance(&mut self, now: Time) {
+        if self.allowance.is_some_and(|a| now >= a.expires) {
+            self.allowance = None;
         }
-        let Some((_, recv, _, _)) = Self::rates(span) else {
-            return raw;
+    }
+
+    fn short_term_usage(&self, span: &Span, previous: u64) -> Option<Usage> {
+        if !self.descent.direct() {
+            return None;
+        }
+        if self.link_evidence {
+            let extra = self.service.interleaved_bytes(span);
+            if extra > 0 {
+                let (_, recv, _, _) = Self::rates(span)?;
+                let delivered = span
+                    .received
+                    .saturating_add(extra)
+                    .saturating_mul(1_000_000)
+                    / recv;
+                let floor = delivered.saturating_mul(8).min(previous);
+                return (floor > self.pacing_rate()).then_some(Usage::Drain(floor));
+            }
+        }
+        if self.descent.uncertain() {
+            let prior_target = previous.saturating_mul(UTIL_PERMILLE) / 1000;
+            return Some(Usage::Encoding(self.capacity_bps.min(prior_target)));
+        }
+        None
+    }
+
+    fn apply_frame(&mut self, now: Time, frame: u32, span: &Span, sample: Sample, rtt_us: u64) {
+        let previous = self.capacity_bps;
+        let timing = if self.confirm_batches {
+            Timing::of(span, self.jitter_us)
+        } else {
+            Timing::Independent
         };
-        let delivered = span
-            .received
-            .saturating_add(extra)
-            .saturating_mul(1_000_000)
-            / recv;
-        let corrected = delivered.min(self.capacity_bps / 8);
-        self.notes.push(format!(
-            "交付复核 frame={frame} frame_Bps={rate} repair_B={extra} recv_us={recv} delivery_Bps={delivered} decision_Bps={corrected}"
-        ));
-        Sample::Capacity(corrected, stretch)
+        self.remember_frame(now, frame, span, sample);
+        self.adjust(sample, timing);
+        if rtt_us == 0 {
+            return;
+        }
+        if let Some(usage) = self.short_term_usage(span, previous) {
+            self.allowance = Some(Allowance {
+                expires: now.plus(rtt_us),
+                usage,
+            });
+            self.notes.push(format!(
+                "短期分配 frame={frame} {usage:?} target={} pace={} rtt_us={rtt_us}",
+                self.rate_bps(),
+                self.pacing_rate()
+            ));
+        }
     }
 
     /// 分类依赖当前容量与抖动，必须在采用样本时依次做。
@@ -901,14 +958,7 @@ impl FrameCc {
             let before = (self.capacity_bps, self.jitter_us);
             let result = self.classify_frame(&span, rtt_us);
             if let Ok(sample) = result {
-                self.remember_frame(closed.at, frame, &span, sample);
-                let decision = self.link_sample(frame, &span, sample);
-                let timing = if self.confirm_batches {
-                    Timing::of(&span, self.jitter_us)
-                } else {
-                    Timing::Independent
-                };
-                self.adjust(decision, timing);
+                self.apply_frame(closed.at, frame, &span, sample, rtt_us);
             }
             let outcome = Self::outcome_of(result, &span, false);
             self.note_measure(closed.at, false, frame, &span, outcome, before);

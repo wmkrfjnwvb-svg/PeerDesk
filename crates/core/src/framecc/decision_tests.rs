@@ -37,17 +37,19 @@ fn mixed_delivery_keeps_the_frame_measurement_separate_from_link_capacity() {
     let mut cc = measurement(Some(Time(103_000)), JUMP_AFTER - 1, true);
     let m = cc.take_measures()[0];
     assert_eq!((m.arrived, m.sample_bps), (3, 3_200_000));
-    assert_eq!(cc.capacity_bps(), 6_400_000);
-    assert_eq!(cc.rate_bps(), 4_480_000);
+    assert_eq!(cc.capacity_bps(), 3_200_000);
+    assert_eq!(cc.rate_bps(), 2_240_000);
+    assert_eq!(cc.pacing_bps(), Some(6_400_000));
+    cc.on_sample(Sample::Probed(400_000));
+    assert_eq!(cc.pacing_bps(), Some(5_600_000));
 }
 
 #[test]
 fn only_known_repairs_in_both_intervals_support_the_link() {
     for recv in [None, Some(Time(100_000)), Some(Time(106_001))] {
-        assert_eq!(
-            measurement(recv, JUMP_AFTER - 1, true).capacity_bps(),
-            4_800_000
-        );
+        let cc = measurement(recv, JUMP_AFTER - 1, true);
+        assert_eq!(cc.capacity_bps(), 3_200_000);
+        assert_eq!(cc.pacing_bps(), Some(5_600_000));
     }
 }
 
@@ -97,9 +99,12 @@ fn falling_after_peak(enabled: bool, lost: bool) -> FrameCc {
 #[test]
 fn an_unconfirmed_batch_peak_cannot_force_an_instant_reversal() {
     let mut cc = falling_after_peak(true, false);
-    assert_eq!(cc.capacity_bps(), 8_802_000);
-    close_batch(&mut cc, 5, 4_800, false);
     assert_eq!(cc.capacity_bps(), 4_000_000);
+    assert_eq!(cc.rate_bps(), 4_000_000);
+    assert_eq!(cc.pacing_bps(), Some(7_000_000));
+    close_batch(&mut cc, 5, 8_000, false);
+    assert_eq!(cc.rate_bps(), 1_680_000);
+    assert_eq!(cc.capacity_bps(), 2_400_000);
 }
 
 #[test]

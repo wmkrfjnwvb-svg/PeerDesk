@@ -40,8 +40,12 @@ impl Descent {
         self.unconfirmed_peak = compressed_rise;
     }
 
-    pub(super) fn next_reaches_jump(&self) -> bool {
-        self.lows.saturating_add(1) >= JUMP_AFTER
+    pub(super) fn direct(&self) -> bool {
+        self.lows >= JUMP_AFTER
+    }
+
+    pub(super) fn uncertain(&self) -> bool {
+        self.lows == JUMP_AFTER && self.unconfirmed_peak
     }
 
     pub(super) fn update(
@@ -55,8 +59,7 @@ impl Descent {
         let low = measured.saturating_mul(1000) < current.saturating_mul(DROP_PERMILLE);
         self.lows = if low { self.lows.saturating_add(1) } else { 0 };
         self.unconfirmed_peak &= low && timing == Timing::Batch;
-        // 同批、无丢包的低样本仍然降速。峰值也只靠短跨度上调时，下一次低样本再直接接管。
-        if self.lows >= JUMP_AFTER && !(self.lows == JUMP_AFTER && self.unconfirmed_peak) {
+        if self.direct() {
             return measured;
         }
         let stretched = stretch_us.saturating_mul(1000) / DECISIVE_STRETCH_US;
