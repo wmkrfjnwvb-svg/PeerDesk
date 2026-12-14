@@ -350,6 +350,8 @@ struct Pair<'a> {
     next_feedback: Time,
     #[cfg(feature = "h264-quiet-window")]
     quiet: peerdesk_core::media::repair::QuietWindow,
+    #[cfg(feature = "h264-head-gap")]
+    head_gap: peerdesk_core::media::repair::HeadGap,
     feedback_schedule: peerdesk_core::media::reports::Schedule,
     next_tick: Time,
     pacer: peerdesk_core::pacer::Pacer,
@@ -535,6 +537,8 @@ impl<'a> Pair<'a> {
             next_feedback: Time(FEEDBACK_US),
             #[cfg(feature = "h264-quiet-window")]
             quiet: Default::default(),
+            #[cfg(feature = "h264-head-gap")]
+            head_gap: Default::default(),
             feedback_schedule: peerdesk_core::media::reports::Schedule::new(Time::ZERO),
             next_tick: Time::ZERO,
             pacer: peerdesk_core::pacer::Pacer::new(Time(0)),
@@ -1079,6 +1083,10 @@ impl<'a> Pair<'a> {
                 .as_ref()
                 .and_then(|_| self.tx.oldest_unacked());
             let confirmation = header.flags == peerdesk_core::media::reports::DELIVERY_ONLY;
+            #[cfg(feature = "h264-head-gap")]
+            if confirmation {
+                self.head_gap = Default::default();
+            }
             let (again, receipt) = if confirmation {
                 let before = frame_path::debug::Control::read(&self.tx);
                 let receipt = self.tx.on_delivery_confirmation(now, body).ok();
@@ -1090,13 +1098,19 @@ impl<'a> Pair<'a> {
                 }
                 (Vec::new(), receipt)
             } else {
+                #[cfg(feature = "h264-head-gap")]
+                let history = self.s.temporal.then_some((&mut self.head_gap, header.seq));
+                #[cfg(not(feature = "h264-head-gap"))]
+                let history = None;
                 let again = if let Some(trace) =
                     self.frame_path.as_mut().and_then(|p| p.departures.as_mut())
                 {
                     let before = frame_path::debug::Control::read(&self.tx);
-                    let response = self.tx.on_feedback_with_repairs(now, body, |decision| {
-                        trace.debug.retry(now, header.seq, decision);
-                    });
+                    let response = self
+                        .tx
+                        .on_numbered_feedback(now, body, history, |decision| {
+                            trace.debug.retry(now, header.seq, decision);
+                        });
                     // 拒绝的报文没有新测量值，不能重复记录上次有效样本。
                     let sample = response
                         .as_ref()
@@ -1110,7 +1124,9 @@ impl<'a> Pair<'a> {
                         .feedback(now, header.seq, before, &self.tx, sample);
                     packets
                 } else {
-                    self.tx.on_feedback_datagram(now, body).unwrap_or_default()
+                    self.tx
+                        .on_numbered_feedback(now, body, history, |_| {})
+                        .unwrap_or_default()
                 };
                 (again, self.tx.last_observation().map(|o| o.feedback))
             };

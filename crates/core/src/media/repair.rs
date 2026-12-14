@@ -245,3 +245,124 @@ impl super::MediaSender {
             .pop()
     }
 }
+
+/// 仅限序号连续分配给常规反馈的 H.264 会话。跳号只是风险信号，不能结算帧。
+#[derive(Default, Debug)]
+pub struct HeadGap {
+    last: Option<(u32, u32)>,
+    gap: bool,
+    used: bool,
+}
+
+impl HeadGap {
+    fn observe(&mut self, seq: u32, floor: u32) -> bool {
+        if let Some((last, previous)) = self.last {
+            let step = seq.wrapping_sub(last);
+            if step == 0 || step > u32::MAX / 2 || floor < previous {
+                return false;
+            }
+            if previous != floor {
+                self.gap = false;
+                self.used = false;
+            } else {
+                self.gap |= step > 1;
+            }
+        }
+        self.last = Some((seq, floor));
+        self.gap && !self.used
+    }
+
+    pub(super) fn consider(
+        &mut self,
+        seq: u32,
+        floor: u32,
+        requests: &Requests,
+        tx: &super::MediaSender,
+        round: &mut Round,
+    ) {
+        if !self.observe(seq, floor) {
+            return;
+        }
+        let [id] = requests.missing.as_slice() else {
+            return;
+        };
+        let Some(first) = tx.flight.frames().next() else {
+            return;
+        };
+        if first.id != id.0
+            || floor.checked_add(1) != Some(first.id)
+            || tx.flight.frames().nth(2).is_none()
+        {
+            return;
+        }
+        let Some(Some(last)) = tx.resent.get(id) else {
+            return;
+        };
+        if !round.in_early_window(first.published, *last) {
+            return;
+        }
+        let Some(frame) = tx.recent.iter().find(|k| k.frame == first.id) else {
+            return;
+        };
+        if !requests
+            .progress
+            .iter()
+            .any(|&(f, count)| f == first.id && usize::from(count) + 1 == frame.packets.len())
+        {
+            return;
+        }
+        // 只有这一个被点名的缺口。上次补片已交网，仍经过原额度和计费。
+        if frame.packets.get(usize::from(id.1)).is_some() {
+            round.wait_us = round.wait_us.div_ceil(2);
+            self.used = true;
+        }
+    }
+}
+
+impl Round {
+    fn in_early_window(&self, published: Time, last: Time) -> bool {
+        let elapsed = self.now.since(last);
+        self.now.since(published) >= self.wait_us.saturating_mul(2)
+            && elapsed >= self.wait_us.div_ceil(2)
+            && elapsed < self.wait_us
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_gap_at_an_unchanged_boundary_counts_once() {
+        let mut gap = HeadGap::default();
+        assert!(!gap.observe(10, 3));
+        assert!(!gap.observe(12, 4));
+        assert!(gap.observe(14, 4));
+        assert!(!gap.observe(13, 4));
+        assert!(!gap.observe(14, 4));
+        assert!(gap.observe(15, 4));
+        gap.used = true;
+        assert!(!gap.observe(17, 4));
+        assert!(!gap.observe(18, 8));
+        assert!(gap.observe(20, 8));
+        assert!(!gap.observe(21, 7));
+    }
+
+    #[test]
+    fn normal_wrap_and_clean_in_order_feedback_never_accelerate_repairs() {
+        let mut gap = HeadGap::default();
+        for seq in [u32::MAX - 1, u32::MAX, 0, 1] {
+            assert!(!gap.observe(seq, 127));
+        }
+        assert!(gap.observe(3, 127));
+    }
+
+    #[test]
+    fn retry_only_in_second_half_of_round_after_two_round_trips_of_head_blocking() {
+        let r = Round::new(Time(100_000), 1_000_000, 48_000, 2_000);
+        assert!(!r.in_early_window(Time(1), Time(70_000)));
+        assert!(!r.in_early_window(Time(0), Time(75_001)));
+        assert!(!r.in_early_window(Time(0), Time(50_000)));
+        assert!(r.in_early_window(Time(0), Time(75_000)));
+    }
+}

@@ -2115,6 +2115,17 @@ impl MediaSender {
         buf: &[u8],
         observe: impl FnMut(repair::Decision),
     ) -> Result<Vec<Outgoing>, Error> {
+        self.on_numbered_feedback(now, buf, None, observe)
+    }
+
+    /// H.264 实验。只有校验通过的网络回报才能更新发送端的序号历史。
+    pub fn on_numbered_feedback(
+        &mut self,
+        now: Time,
+        buf: &[u8],
+        history: Option<(&mut repair::HeadGap, u32)>,
+        observe: impl FnMut(repair::Decision),
+    ) -> Result<Vec<Outgoing>, Error> {
         self.touch(now);
         let (feedback, ext, nacks, report) = if self.reports {
             let (f, n, r) = decode_feedback_v2(buf)?;
@@ -2132,12 +2143,17 @@ impl MediaSender {
         let requests = repair::Requests::split(&nacks, self.probe_ids, &self.recent);
         self.flight
             .report(now, &requests.progress, &requests.missing);
-        let round = repair::Round::new(
+        let mut round = repair::Round::new(
             now,
             self.rate_bps(),
             self.rtt_us,
             u64::from(feedback.queue_delay_us),
         );
+        if self.codec == Codec::H264 && self.reports {
+            if let Some((gap, seq)) = history {
+                gap.consider(seq, feedback.floor, &requests, self, &mut round);
+            }
+        }
         self.stats.nack_requests = self
             .stats
             .nack_requests
