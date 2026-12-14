@@ -61,6 +61,10 @@ impl Network {
         }
     }
 
+    pub fn frame_input(&mut self, frame: u32) {
+        self.estimator.on_frame_input(frame);
+    }
+
     pub fn tick(&mut self, now: Time) -> Effects {
         self.estimator.on_tick(now);
         self.effects()

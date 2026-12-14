@@ -757,6 +757,9 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     /// 发出了一个包（含重传、探测）。
     fn on_sent(&mut self, _now: Time, _packet: &SentPacket) {}
 
+    /// 已交网原片对应新变化画面。未证实、细化和独立帧不能产生新变化证据。
+    fn on_frame_input(&mut self, _frame: u32) {}
+
     /// 已有原始数据包发出的一帧，其分片总数；不含校验/重传，不表示全部已发完。
     /// 在 on_sent 之后通知；旧估计器不使用这份身份信息。
     fn on_frame_packet_count(&mut self, _frame: u32, _total: std::num::NonZeroU32) {}
@@ -834,10 +837,22 @@ impl EstimatorKind {
         min_bps: u64,
         max_bps: u64,
     ) -> Box<dyn RateEstimator> {
+        self.build_for_stream(false, profile, start_bps, min_bps, max_bps)
+    }
+
+    pub(crate) fn build_for_stream(
+        self,
+        guard_bursts: bool,
+        profile: Profile,
+        start_bps: u64,
+        min_bps: u64,
+        max_bps: u64,
+    ) -> Box<dyn RateEstimator> {
         match self {
-            Self::FrameV1 => Box::new(crate::framecc::FrameCc::new(
-                profile, start_bps, min_bps, max_bps,
-            )),
+            Self::FrameV1 => Box::new(
+                crate::framecc::FrameCc::new(profile, start_bps, min_bps, max_bps)
+                    .with_burst_guard(guard_bursts),
+            ),
         }
     }
 }
