@@ -129,7 +129,6 @@ impl Round {
         stats: &mut SenderStats,
         mut observe: impl FnMut(Decision),
     ) -> Selection {
-        stats.nack_requests = stats.nack_requests.saturating_add(count(requests.len()));
         let mut packets = Vec::new();
         let mut capped = false;
         for (index, &id) in requests.iter().enumerate() {

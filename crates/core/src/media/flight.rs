@@ -99,7 +99,7 @@ impl Wait {
         }
     }
 
-    fn duration_us(self, bytes: u64) -> u64 {
+    pub(super) fn duration_us(self, bytes: u64) -> u64 {
         self.feedback_us
             .saturating_add(bytes.saturating_mul(8_000_000) / self.drain_bps)
     }

@@ -966,6 +966,18 @@ impl<'a> Pair<'a> {
             for cluster in self.tx.take_probes() {
                 self.pacer.push_probe(cluster);
             }
+            #[cfg(feature = "h264-quiet-retry")]
+            if self.s.temporal && !self.pending && !self.encoding.busy() && self.pacer.is_empty() {
+                if let Some(packet) = self.tx.take_quiet_retry(now) {
+                    if let (Some(trace), Some((frame, fragment))) = (
+                        self.frame_path.as_mut().and_then(|p| p.departures.as_mut()),
+                        packet.fragment,
+                    ) {
+                        trace.debug.quiet_retry(now, frame, fragment);
+                    }
+                    self.pacer.push(vec![packet]);
+                }
+            }
             self.next_tick = now.plus(CC_TICK_US);
             if self.trace_events && now.micros() % 1_000_000 < CC_TICK_US {
                 let line = self

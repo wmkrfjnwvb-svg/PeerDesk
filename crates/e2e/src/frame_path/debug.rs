@@ -83,6 +83,18 @@ impl DebugLog {
         });
     }
 
+    /// 发送端主动排队，不对应任何一份反向反馈，实际交网看 pacing.csv。
+    #[cfg(feature = "h264-quiet-retry")]
+    pub(crate) fn quiet_retry(&mut self, at: Time, frame: u32, fragment: u16) {
+        self.0.push(Event {
+            at,
+            kind: "quiet_retry",
+            seq: None,
+            frame: Some(frame),
+            detail: format!("fragment={fragment}"),
+        });
+    }
+
     /// seq 指向反向反馈。frame 和 fragment 指向发送缓存中的正向原片。
     pub(crate) fn retry(&mut self, at: Time, seq: u32, decision: Decision) {
         let (why, capped) = match decision.reason {
@@ -218,6 +230,19 @@ impl DebugLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "h264-quiet-retry")]
+    fn sender_initiated_retry_has_no_feedback_sequence() {
+        let mut log = DebugLog::default();
+        log.quiet_retry(Time(900), 12, 3);
+        let mut raw = Vec::new();
+        log.write(&mut raw).unwrap();
+        assert_eq!(
+            String::from_utf8(raw).unwrap().lines().nth(1),
+            Some("900,quiet_retry,NA,12,fragment=3")
+        );
+    }
 
     #[test]
     fn one_nack_keeps_the_feedback_sequence_and_the_original_packet_identity() {

@@ -1786,6 +1786,60 @@ impl MediaSender {
         plan
     }
 
+    fn receipt_wait(&self) -> flight::Wait {
+        let drain_bps = self
+            .last_observation()
+            .map(|o| u64::from(o.feedback.recv_bytes_per_s).saturating_mul(8))
+            .filter(|bps| *bps > 0)
+            .unwrap_or_else(|| self.rate_bps());
+        flight::Wait::new(self.cfg.deadline_us, self.rtt_us, drain_bps)
+    }
+
+    /// H.264 静默实验。调用方只在无输入、无编码和节奏器已空时询问。
+    /// 复用最短原片触发收端常规反馈。发出本身不能确认送达，也不能续期。
+    pub fn take_quiet_retry(&mut self, now: Time) -> Option<Outgoing> {
+        if self.codec != Codec::H264 || !self.reports || self.wants_frame() {
+            return None;
+        }
+        let first = self.flight.frames().next()?;
+        let tail = self.recent.back()?;
+        if first.id != tail.frame || first.requested.is_some() || first.progress.is_some() {
+            return None;
+        }
+        let elapsed = now.since(first.published);
+        let round_trip = self.resend_after_us();
+        if elapsed < self.cfg.deadline_us
+            || elapsed.saturating_add(round_trip)
+                >= self.receipt_wait().duration_us(first.body_bytes)
+            || tail
+                .sent
+                .iter()
+                .any(|sent| sent.is_none_or(|t| now.since(t) < round_trip))
+        {
+            return None;
+        }
+        let id = tail
+            .packets
+            .iter()
+            .rev()
+            .min_by_key(|p| p.body.len())?
+            .fragment?;
+        if self.resent.contains_key(&id) {
+            return None;
+        }
+        let round = repair::Round::new(now, self.rate_bps(), round_trip, 0);
+        round
+            .select(
+                &[id],
+                &self.recent,
+                &mut self.resent,
+                &mut self.stats,
+                |_| {},
+            )
+            .packets
+            .pop()
+    }
+
     /// 迟迟等不到反馈的帧按丢失处理。会话循环每一轮都要调用（不能只在编下一帧时检查）：
     /// 关键帧没确认时 [`Self::in_flight_full`] 不让编新帧，如果只在编帧时判丢，
     /// 关键帧丢了一个包而接收端又发现不了（例如丢的是最后一片），就永远等下去，画面一直是黑的。
@@ -1794,12 +1848,7 @@ impl MediaSender {
     /// 窄带宽上一个大关键帧要传一两秒，按固定时限判丢会重发新的关键帧，越堵越多，画面始终出不来。
     pub fn expire_unacked(&mut self, now: Time) {
         self.touch(now);
-        let drain_bps = self
-            .last_observation()
-            .map(|o| u64::from(o.feedback.recv_bytes_per_s).saturating_mul(8))
-            .filter(|bps| *bps > 0)
-            .unwrap_or_else(|| self.rate_bps());
-        let wait = flight::Wait::new(self.cfg.deadline_us, self.rtt_us, drain_bps);
+        let wait = self.receipt_wait();
         while let Some(id) = self.flight.expire_first(now, wait) {
             self.lost(id);
         }
@@ -2119,6 +2168,10 @@ impl MediaSender {
             self.rtt_us,
             u64::from(feedback.queue_delay_us),
         );
+        self.stats.nack_requests = self
+            .stats
+            .nack_requests
+            .saturating_add(u32::try_from(requests.missing.len()).unwrap_or(u32::MAX));
         let selected = round.select(
             &requests.missing,
             &self.recent,
@@ -2885,6 +2938,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod idle_restore;
+    mod quiet_retry;
     mod scale_evidence;
     mod scale_supply;
     mod stage_feedback;

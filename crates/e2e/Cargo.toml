@@ -7,6 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+h264-quiet-retry = []
+
 [dependencies]
 peerdesk-core.workspace = true
 peerdesk-media = { workspace = true, features = ["source"] }
