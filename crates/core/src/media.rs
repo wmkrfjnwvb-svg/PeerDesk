@@ -646,7 +646,7 @@ pub struct MediaSender {
     idle_probe: bool,
     next_probe: Option<Time>,
     probe_gap: u64,
-    probing: Option<u32>,
+    probing: Option<ProbeCluster>,
     probes: u32,
     pending_probe: Option<ProbeCluster>,
     /// 起步探测（探完之前不出画面）。
@@ -906,7 +906,7 @@ impl MediaSender {
                     .clamp(self.cfg.min_bps, self.cfg.max_bps),
                 packets: IDLE_PROBE_PACKETS,
             });
-            self.probing = Some(id);
+            self.probing = self.pending_probe;
             self.next_probe = Some(now.plus(self.probe_gap));
             self.probe_gap = self.probe_gap.saturating_mul(2).min(IDLE_PROBE_MAX_GAP_US);
         }
@@ -1087,10 +1087,36 @@ impl MediaSender {
         self.events
             .extend(effects.notes.into_iter().map(|note| (now, note)));
         for (id, bps) in effects.probes {
-            if id & START_PROBE_ID_BASE != 0 {
+            if self.codec == Codec::H264 && self.reports && id & IDLE_PROBE_ID_BASE != 0 {
+                self.record_idle_sample(id, bps);
+            } else if id & START_PROBE_ID_BASE != 0 {
                 self.start_probe_result(now, bps);
             }
         }
+    }
+
+    fn probe_reached_target(bps: u64, target: u64) -> bool {
+        bps.saturating_mul(1000) >= target.saturating_mul(START_PROBE_FURTHER_PERMILLE)
+    }
+
+    /// 估计器已经处理了这组到达记录。这里只按实际组号结算一次，不能重复更新码率。
+    fn record_idle_sample(&mut self, id: u32, bps: u64) {
+        let Some(probe) = self.probing.take_if(|p| p.id == id) else {
+            return;
+        };
+        let decision = if Self::probe_reached_target(bps, probe.target_bps) {
+            ProbeVerdict::Confirmed
+        } else {
+            ProbeVerdict::Denied
+        };
+        self.idle_verdict(
+            decision,
+            &format!(
+                "组 {id}，目标 {} kbps，实测 {} kbps",
+                probe.target_bps / 1000,
+                bps / 1000
+            ),
+        );
     }
 
     /// 起步探测有了一个结果（接收端测得的包串速率）。
@@ -1141,8 +1167,7 @@ impl MediaSender {
         let Some(p) = self.start_probe else {
             return;
         };
-        let further = p.round_bps.saturating_mul(1000)
-            >= p.target_bps.saturating_mul(START_PROBE_FURTHER_PERMILLE);
+        let further = Self::probe_reached_target(p.round_bps, p.target_bps);
         if further && p.target_bps < self.cfg.max_bps {
             let next = p
                 .round_bps
@@ -6468,6 +6493,48 @@ mod tests {
     }
 
     /// 静止探测也是每组必有结论：证实、否定、超时（3 秒）、中止（又开始发帧）。
+    #[test]
+    fn a_numbered_idle_measurement_settles_only_its_group_without_second_rate_update() {
+        for (strong, expected) in [(true, [1, 0, 0, 0]), (false, [0, 1, 0, 0])] {
+            let mut tx = MediaSender::detached(cfg(), Codec::H264);
+            tx.set_idle_probe(true);
+            tx.set_reports(true);
+            let job = tx.start_frame(Time::ZERO, 50_000);
+            tx.finish_frame(
+                Time::ZERO,
+                &job,
+                Some(ownership_key_payload(450, (64, 64))),
+                false,
+            )
+            .unwrap();
+            tx.on_tick(Time(IDLE_PROBE_FIRST_US));
+            let group = tx.take_probes().pop().unwrap();
+            let rate = tx.rate_bps();
+            let measurement = if strong {
+                group.target_bps
+            } else {
+                group.target_bps / 2
+            };
+            let report = |tx: &mut MediaSender, id| {
+                tx.apply_network(
+                    Time(IDLE_PROBE_FIRST_US + 70_000),
+                    Effects {
+                        notes: Vec::new(),
+                        probes: vec![(id, measurement)],
+                    },
+                )
+            };
+            report(&mut tx, group.id + 1);
+            assert_eq!(tx.stats().probes.idle_verdicts, [0; 4]);
+            report(&mut tx, group.id);
+            report(&mut tx, group.id);
+            assert_eq!(tx.stats().probes.idle_verdicts, expected);
+            assert_eq!(tx.rate_bps(), rate);
+            tx.on_tick(Time(IDLE_PROBE_FIRST_US + IDLE_PROBE_TIMEOUT_US));
+            assert_eq!(tx.stats().probes.idle_verdicts, expected);
+        }
+    }
+
     #[test]
     fn every_idle_probe_ends_with_a_verdict() {
         let train = |bps: u64| Extension {
