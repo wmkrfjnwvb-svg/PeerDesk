@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct PeerDeskApp: App {
     @StateObject private var session = Session()
+    @StateObject private var account = Account()
     @Environment(\.scenePhase) private var scene
 
     var body: some Scene {
@@ -12,9 +13,11 @@ struct PeerDeskApp: App {
                     RemoteScreen(session: session, video: video)
                         .id(ObjectIdentifier(video))
                 } else {
-                    ConnectScreen(session: session)
+                    Home(session: session)
                 }
             }
+            .environmentObject(account)
+            .task { account.restore() }
             .tint(Color(red: 0.09, green: 0.40, blue: 0.91))
             .modifier(StoreUpdate(idle: session.video == nil && scene == .active))
             .onChange(of: scene) { _, phase in
@@ -87,7 +90,13 @@ private struct ConnectScreen: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Brand()
+                HStack {
+                    Brand()
+                    Spacer()
+                    NavigationLink { AccountScreen() } label: {
+                        Label("Account", systemImage: "person.crop.circle")
+                    }.frame(minHeight: 44)
+                }
                 if !session.notice.isEmpty {
                     Label(session.notice, systemImage: "info.circle")
                         .font(.callout).foregroundStyle(.secondary)
@@ -256,5 +265,62 @@ private extension View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return self.padding(18).background(Color(uiColor: .secondarySystemGroupedBackground), in: shape)
             .overlay(shape.stroke(.secondary.opacity(0.16)))
+    }
+}
+
+private struct Home: View {
+    @ObservedObject var session: Session
+    @EnvironmentObject private var account: Account
+    @State private var tab = 0
+    @State private var confirm = false
+
+    var body: some View {
+        TabView(selection: $tab) {
+            NavigationStack { ConnectScreen(session: session) }
+                .tabItem { Label("Connect", systemImage: "desktopcomputer") }.tag(0)
+            NavigationStack {
+                DevicesScreen { code in
+                    session.form.password = ""
+                    session.form.code = code
+                    tab = 0
+                }
+            }.tabItem { Label("Devices", systemImage: "rectangle.stack") }.tag(1)
+            NavigationStack {
+                Form {
+                    Section {
+                        NavigationLink { AccountScreen() } label: {
+                            LabeledContent {
+                                if let profile = account.profile { Text(verbatim: profile.name) }
+                                else { Text("Signed out") }
+                            } label: { Label("Account", systemImage: "person.crop.circle") }
+                        }
+                    }
+                    Section("PeerDesk server") {
+                        TextField("Server address", text: $session.form.server)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                        Text("Leave blank to use the PeerDesk server.")
+                        Text("The server is saved after connecting. Account services always use peerdesk.cn.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Section("Recent devices") {
+                        Button("Clear recent devices", role: .destructive) { confirm = true }
+                            .disabled(session.history.devices.isEmpty)
+                            .confirmationDialog("Clear recent devices?", isPresented: $confirm) {
+                                Button("Clear recent devices", role: .destructive) {
+                                    for device in session.history.devices { session.remove(device) }
+                                }
+                            }
+                    }
+                    Section("Touch gestures") { Text("Touch instructions") }
+                }.navigationTitle("Settings")
+            }.tabItem { Label("Settings", systemImage: "gearshape") }.tag(2)
+        }
+        .onChange(of: account.profile?.session) { old, _ in
+            if old != nil {
+                session.form.code = ""
+                session.form.password = ""
+            }
+        }
+        .onChange(of: tab) { _, _ in session.form.password = "" }
     }
 }

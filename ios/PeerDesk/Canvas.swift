@@ -4,12 +4,14 @@ import UIKit
 struct DesktopCanvas: UIViewRepresentable {
     @ObservedObject var session: Session
     let video: PDVideo
+    let overlay: CGRect
 
     func makeUIView(context: Context) -> DesktopView {
         DesktopView(session: session, video: video)
     }
 
     func updateUIView(_ view: DesktopView, context: Context) {
+        view.overlay = overlay
         view.updateInput(session.controls.inputID, keyboardActive: session.controls.typing)
     }
 
@@ -23,6 +25,10 @@ final class DesktopView: UIView, UIKeyInput {
     private let video: PDVideo
     private var geometry = DesktopGeometry()
     private var inputID: UUID
+    var overlay: CGRect = .zero {
+        didSet { if overlay != oldValue { cancelGesture() } }
+    }
+    private var gesture = DesktopTouches<ObjectIdentifier>()
     private var touchIDs = [ObjectIdentifier: UInt32]()
     private var nextID: UInt32 = 0
     private var ticker: CADisplayLink?
@@ -47,6 +53,7 @@ final class DesktopView: UIView, UIKeyInput {
 
     func updateInput(_ id: UUID, keyboardActive: Bool) {
         if inputID != id {
+            gesture = DesktopTouches()
             touchIDs.removeAll()
             if isFirstResponder { resignFirstResponder() }
             inputID = id
@@ -56,6 +63,7 @@ final class DesktopView: UIView, UIKeyInput {
     }
 
     func invalidate() {
+        cancelGesture()
         ticker?.invalidate()
         ticker = nil
         video.layer.removeFromSuperlayer()
@@ -68,17 +76,20 @@ final class DesktopView: UIView, UIKeyInput {
 
     @objc private func tick() {
         refresh()
-        if !touchIDs.isEmpty && session?.controls.access == .control {
+        if gesture.active && session?.controls.access == .control {
             forward(0, [], ProcessInfo.processInfo.systemUptime)
         }
     }
 
     private func refresh() {
         let size = video.pictureSize
-        if size == .zero { return }
+        if size == .zero { cancelGesture(); return }
         let before = geometry.rect
         geometry.resize(canvas: bounds.size, video: size)
-        if geometry.rect != before { placeVideo() }
+        if geometry.rect != before {
+            cancelGesture()
+            placeVideo()
+        }
     }
 
     private func placeVideo() {
@@ -106,17 +117,36 @@ final class DesktopView: UIView, UIKeyInput {
         if before != geometry.rect { placeVideo() }
     }
 
+    private func cancelGesture() {
+        if gesture.cancel() == .cancel { releaseGesture() }
+    }
+
+    private func releaseGesture() {
+        // A zero-count pd_touch is a timer tick. Cancel requires one finite
+        // point and resets the entire recognizer, releasing a held mouse button.
+        guard let id = touchIDs.values.first else { return }
+        touchIDs.removeAll()
+        forward(3, [PDFinger(id: id, x: 0, y: 0)], ProcessInfo.processInfo.systemUptime)
+    }
+
     private func sendTouches(_ touches: Set<UITouch>, phase: Int32) {
-        guard !geometry.rect.isEmpty, let time = touches.map(\.timestamp).max() else { return }
-        let points = touches.compactMap { touch -> PDFinger? in
-            let key = ObjectIdentifier(touch)
+        guard let time = touches.map(\.timestamp).max() else { return }
+        let samples = touches.map { (ObjectIdentifier($0), $0.location(in: self)) }
+        let inside = samples.allSatisfy { geometry.accepts($0.1, excluding: overlay) }
+        switch gesture.route(samples.map({ $0.0 }), phase: phase, inside: inside) {
+        case .ignore: return
+        case .cancel:
+            releaseGesture()
+            return
+        case .send: break
+        }
+        let points = samples.compactMap { key, point -> PDFinger? in
             if phase == 0 {
                 nextID &+= 1
                 touchIDs[key] = nextID
             }
             guard let id = touchIDs[key] else { return nil }
-            if phase >= 2 { touchIDs.removeValue(forKey: key) }
-            let point = touch.location(in: self)
+            if phase == 2 { touchIDs.removeValue(forKey: key) }
             return PDFinger(id: id, x: Float(point.x), y: Float(point.y))
         }
         if !points.isEmpty { forward(phase, points, time) }

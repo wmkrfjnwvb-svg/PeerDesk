@@ -104,6 +104,13 @@ data class UiState(
     val rect: ViewRect get() = rectOf(view, containerW, containerH, aspect)
     /** 实际显示的矩形：向上顶起 [imeShift]。SurfaceView 的位置和 setView 都用它。 */
     val shownRect: ViewRect get() = rect.copy(top = rect.top - imeShift)
+    fun hitsDesktop(x: Float, y: Float): Boolean {
+        val box = shownRect
+        val safe = insets
+        return x >= box.left && x < box.left + box.width && y >= box.top && y < box.top + box.height &&
+            x >= safe.left && x < containerW - safe.right && y >= safe.top && y < containerH - safe.bottom &&
+            y < (imeVisibleBottom ?: containerH)
+    }
     val vmouse: VMouse?
         get() = mouseSizes?.let { vmouseLayout(containerW, containerH, mouseFx, mouseFy, it) }
     val miniBox: PxBox?
@@ -164,6 +171,10 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     fun rememberPassword(enabled: Boolean) {
         if (!enabled) prefs.edit().remove(KEY_PASSWORD).apply()
         _ui.update { it.copy(rememberPassword = enabled) }
+    }
+
+    fun chooseBookDevice(code: String) = _ui.update {
+        it.editTarget(code = code).copy(password = "", rememberPassword = false, notice = null)
     }
 
     fun chooseRecent(device: RecentDevice) = _ui.update {
@@ -506,6 +517,9 @@ class PeerDeskViewModel(app: Application) : AndroidViewModel(app) {
     fun onMouseEvent(grant: InputGrant, e: MouseEvent) = withInput(grant) { ns ->
         when (e) {
             is MouseEvent.ButtonDown -> {
+                val state = _ui.value
+                val tip = state.vmouse ?: return@withInput
+                if (!state.hitsDesktop(tip.tipX, tip.tipY)) return@withInput
                 pointAtTip() // 先把光标放到箭头尖，再按键
                 mouseButton(ns, e.index, true)
                 // 按下时尖上冒一个水波；左键按下的位置也是输入位置

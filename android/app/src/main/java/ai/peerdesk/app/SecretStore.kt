@@ -20,7 +20,7 @@ object SecretStore {
     private const val IV_BYTES = 12
     private const val TAG_BITS = 128
 
-    private fun key(): SecretKey {
+    @Synchronized private fun key(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
@@ -33,16 +33,18 @@ object SecretStore {
         return gen.generateKey()
     }
 
-    fun encrypt(plain: String): String? = runCatching {
+    fun encrypt(plain: String, context: String? = null): String? = runCatching {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, key())
+        context?.let { c.updateAAD(it.toByteArray()) }
         Base64.encodeToString(c.iv + c.doFinal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
     }.getOrNull()
 
-    fun decrypt(stored: String): String? = runCatching {
+    fun decrypt(stored: String, context: String? = null): String? = runCatching {
         val all = Base64.decode(stored, Base64.NO_WRAP)
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, all.copyOfRange(0, IV_BYTES)))
+        context?.let { c.updateAAD(it.toByteArray()) }
         String(c.doFinal(all.copyOfRange(IV_BYTES, all.size)), Charsets.UTF_8)
     }.getOrNull()
 }

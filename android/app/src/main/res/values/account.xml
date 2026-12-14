@@ -1,0 +1,36 @@
+<resources>
+    <string name="tab_connect">Connect</string>
+    <string name="tab_devices">Devices</string>
+    <string name="tab_settings">Settings</string>
+    <string name="account">Account</string>
+    <string name="account_note">Sign in at peerdesk.cn in your browser. Remote access still requires permission.</string>
+    <string name="account_sms">Sign in with SMS</string>
+    <string name="account_wechat">Sign in with WeChat QR</string>
+    <string name="account_both">Choose SMS or WeChat on the website</string>
+    <string name="account_disabled">Sign-in is currently disabled.</string>
+    <string name="account_unavailable">Could not load sign-in methods. Check your network and retry.</string>
+    <string name="account_expired">Session unavailable. Sign in again.</string>
+    <string name="account_logout_error">Could not confirm sign-out. Revoke this session on the website.</string>
+    <string name="account_browser_error">Install or enable a browser to continue.</string>
+    <string name="account_denied">Sign-in failed. Check the code and network or start again.</string>
+    <string name="account_prefix">Match %1$s exactly on the website before approving. Enter the 8-digit approval code within 3 minutes. Do not enter the SMS code.</string>
+    <string name="account_code">8-digit approval code</string>
+    <string name="account_login">Sign in</string>
+    <string name="account_logout">Sign out of this device</string>
+    <string name="account_refresh">Refresh</string>
+    <string name="book_local">On this phone</string>
+    <string name="book_remote">Account devices</string>
+    <string name="book_note">Select a device to fill its code on the current server. No passwords are saved here.</string>
+    <string name="book_unavailable">Could not sync devices. Refresh to check changes.</string>
+    <string name="book_add">Add device</string>
+    <string name="book_edit">Edit device</string>
+    <string name="book_delete">Delete device</string>
+    <string name="book_search">Search by name or code</string>
+    <string name="book_name">Name (1–40 characters)</string>
+    <string name="book_duplicate">This code is already listed.</string>
+    <string name="book_save">Save</string>
+    <string name="book_favorite">Add %1$s to favorites</string>
+    <string name="book_unfavorite">Remove %1$s from favorites</string>
+    <string name="book_empty">No devices to show</string>
+    <string name="book_cloud_note">Changes here sync to this account. Devices on this phone stay separate.</string>
+</resources>
