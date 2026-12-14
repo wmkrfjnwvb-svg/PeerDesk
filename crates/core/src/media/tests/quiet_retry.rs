@@ -268,3 +268,31 @@ fn expiry_closes_the_old_attempt_even_if_a_request_arrives_before_the_next_captu
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn proposing_the_same_repair_twice_has_no_external_effect() {
+    use repair::{Reason, Round};
+    let mut tx = sent();
+    let snapshot = tx.repair_inventory();
+    let before = tx.stats();
+    let plan = || {
+        let mut reasons = Vec::new();
+        let candidate = Round::new(Time(70_000), 8_000_000, 50_000, 0).plan(
+            &[(1, 0), (1, 0)],
+            &snapshot,
+            |d| reasons.push(d.reason),
+        );
+        assert_eq!(reasons, [Reason::Schedule, Reason::RetryQueued]);
+        candidate
+    };
+    let _discarded = plan();
+    let chosen = plan();
+    assert_eq!(tx.stats(), before);
+    assert!(tx.resent.is_empty());
+    let work = chosen.commit(&mut tx.resent, &mut tx.stats);
+    assert_eq!(work.packets.len(), 1);
+    assert_eq!(tx.stats().retransmitted, before.retransmitted + 1);
+    assert_eq!(tx.resent.get(&(1, 0)), Some(&None));
+    tx.on_packet_sent(Time(80_000), 12, &work.packets[0]);
+    assert_eq!(tx.resent.get(&(1, 0)), Some(&Some(Time(80_000))));
+}

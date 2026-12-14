@@ -2,7 +2,7 @@
 //! 只安排补发，实际时间由节奏器出队后的发送回调填写。
 use super::flight::Flight;
 use super::{Kept, Outgoing, PacketKind, SenderStats, Time, PROGRESS, WHOLE_FRAME};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const RESEND_WINDOW_US: u64 = 40_000;
 type Fragment = (u32, u16);
@@ -65,6 +65,7 @@ pub struct Decision {
 pub(super) struct Inventory<'a> {
     pub flight: &'a Flight,
     pub kept: &'a VecDeque<Kept>,
+    pub retries: &'a Retries,
 }
 
 impl<'a> Inventory<'a> {
@@ -122,7 +123,7 @@ impl Round {
         &self,
         id: Fragment,
         inventory: &Inventory<'a>,
-        retries: &Retries,
+        planned: &BTreeSet<Fragment>,
     ) -> (Decision, Option<&'a Outgoing>) {
         let k = match inventory.current(id.0) {
             Ok(k) => k,
@@ -132,7 +133,10 @@ impl Round {
         let Some(packet) = k.packets.get(i) else {
             return (self.decide(id, None, Reason::UnknownFragment), None);
         };
-        let sent = match retries.get(&id) {
+        if planned.contains(&id) {
+            return (self.decide(id, None, Reason::RetryQueued), None);
+        }
+        let sent = match inventory.retries.get(&id) {
             Some(None) => return (self.decide(id, None, Reason::RetryQueued), None),
             Some(&Some(at)) => Some(at),
             None => k.sent.get(i).copied().flatten(),
@@ -146,44 +150,69 @@ impl Round {
         }
     }
 
-    pub fn select(
+    /// 规划只读本轮快照。用局部集合识别同一份回报内的重复请求。
+    pub fn plan(
         mut self,
         requests: &[Fragment],
         inventory: &Inventory<'_>,
-        retries: &mut Retries,
-        stats: &mut SenderStats,
         mut observe: impl FnMut(Decision),
-    ) -> Selection {
-        let mut packets = Vec::new();
-        let mut capped = false;
+    ) -> Plan {
+        let mut plan = Plan::default();
         for (index, &id) in requests.iter().enumerate() {
             if self.used_bytes >= self.allowance_bytes {
-                capped = true;
-                let remaining = count(requests.len() - index);
-                stats.resend_capped = stats.resend_capped.saturating_add(remaining);
-                observe(self.decide(id, None, Reason::Capped(remaining)));
+                plan.capped = count(requests.len() - index);
+                observe(self.decide(id, None, Reason::Capped(plan.capped)));
                 break;
             }
-            let (decision, packet) = self.check(id, inventory, retries);
+            let (decision, packet) = self.check(id, inventory, &plan.reserved);
             observe(decision);
             if let Some(packet) = packet {
                 self.used_bytes = self
                     .used_bytes
                     .saturating_add(u64::try_from(packet.body.len()).unwrap_or(u64::MAX));
-                packets.push(Outgoing {
+                plan.packets.push(Outgoing {
                     kind: PacketKind::Retransmit,
                     ..packet.clone()
                 });
-                retries.insert(id, None);
+                plan.reserved.insert(id);
             } else if decision.reason == Reason::TooEarly {
-                stats.resend_skipped = stats.resend_skipped.saturating_add(1);
+                plan.skipped = plan.skipped.saturating_add(1);
             } else {
-                stats.resend_unsent = stats.resend_unsent.saturating_add(1);
+                plan.unsent = plan.unsent.saturating_add(1);
             }
         }
-        stats.retransmitted = stats.retransmitted.saturating_add(count(packets.len()));
-        stats.wire_bytes = stats.wire_bytes.saturating_add(self.used_bytes);
-        Selection { packets, capped }
+        plan.bytes = self.used_bytes;
+        plan
+    }
+}
+
+/// 消费一次计划，登记排队及旧口径计数。实际发送时刻只能由 on_packet_sent 记录。
+#[derive(Default)]
+pub(super) struct Plan {
+    packets: Vec<Outgoing>,
+    reserved: BTreeSet<Fragment>,
+    bytes: u64,
+    capped: u32,
+    skipped: u32,
+    unsent: u32,
+}
+
+impl Plan {
+    pub fn commit(self, retries: &mut Retries, stats: &mut SenderStats) -> Selection {
+        for id in self.reserved {
+            retries.insert(id, None);
+        }
+        stats.resend_capped = stats.resend_capped.saturating_add(self.capped);
+        stats.resend_skipped = stats.resend_skipped.saturating_add(self.skipped);
+        stats.resend_unsent = stats.resend_unsent.saturating_add(self.unsent);
+        stats.retransmitted = stats
+            .retransmitted
+            .saturating_add(count(self.packets.len()));
+        stats.wire_bytes = stats.wire_bytes.saturating_add(self.bytes);
+        Selection {
+            packets: self.packets,
+            capped: self.capped != 0,
+        }
     }
 }
 
@@ -226,6 +255,14 @@ impl QuietWindow {
 }
 
 impl super::MediaSender {
+    pub(super) fn repair_inventory(&self) -> Inventory<'_> {
+        Inventory {
+            flight: &self.flight,
+            kept: &self.recent,
+            retries: &self.resent,
+        }
+    }
+
     /// 最晚一次活动决定何时静默，最早待结算帧决定还有多少时间。
     pub(super) fn quiet_fragment(&self, now: Time, feedback_us: u64) -> Option<Fragment> {
         if self.codec != super::Codec::H264 || !self.reports || self.wants_frame() {
@@ -259,16 +296,8 @@ impl super::MediaSender {
     pub(super) fn enqueue_quiet(&mut self, now: Time, id: Fragment) -> Option<Outgoing> {
         let round = Round::new(now, self.rate_bps(), self.resend_after_us(), 0);
         round
-            .select(
-                &[id],
-                &Inventory {
-                    flight: &self.flight,
-                    kept: &self.recent,
-                },
-                &mut self.resent,
-                &mut self.stats,
-                |_| {},
-            )
+            .plan(&[id], &self.repair_inventory(), |_| {})
+            .commit(&mut self.resent, &mut self.stats)
             .packets
             .pop()
     }
@@ -354,7 +383,7 @@ impl HeadGap {
         seq: u32,
         floor: u32,
         requests: &Requests,
-        tx: &super::MediaSender,
+        inventory: &Inventory<'_>,
         round: &mut Round,
     ) {
         let previous = self.last;
@@ -365,16 +394,16 @@ impl HeadGap {
         let [id] = requests.missing.as_slice() else {
             return;
         };
-        let Some(first) = tx.flight.frames().next() else {
+        let Some(first) = inventory.flight.frames().next() else {
             return;
         };
         if first.id != id.0
             || floor.checked_add(1) != Some(first.id)
-            || tx.flight.frames().nth(2).is_none()
+            || inventory.flight.frames().nth(2).is_none()
         {
             return;
         }
-        let Some(Some(last)) = tx.resent.get(id) else {
+        let Some(Some(last)) = inventory.retries.get(id) else {
             return;
         };
         if !early {
@@ -382,7 +411,8 @@ impl HeadGap {
             return;
         }
         let urgent = if self.by_growth {
-            tx.flight
+            inventory
+                .flight
                 .frames()
                 .next_back()
                 .is_some_and(|newest| round.new_work(newest.published, *last))
@@ -392,7 +422,7 @@ impl HeadGap {
         if !urgent {
             return;
         }
-        let Some(frame) = tx.recent.iter().find(|k| k.frame == first.id) else {
+        let Some(frame) = inventory.kept.iter().find(|k| k.frame == first.id) else {
             return;
         };
         if !requests

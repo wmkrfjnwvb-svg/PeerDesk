@@ -2235,25 +2235,18 @@ impl MediaSender {
             self.rtt_us,
             u64::from(feedback.queue_delay_us),
         );
+        let inventory = self.repair_inventory();
         if self.codec == Codec::H264 && self.reports {
             if let Some((gap, seq)) = history {
-                gap.consider(seq, feedback.floor, requests, self, &mut round);
+                gap.consider(seq, feedback.floor, requests, &inventory, &mut round);
             }
         }
+        let plan = round.plan(&requests.missing, &inventory, observe);
         self.stats.nack_requests = self
             .stats
             .nack_requests
             .saturating_add(u32::try_from(requests.missing.len()).unwrap_or(u32::MAX));
-        let selected = round.select(
-            &requests.missing,
-            &repair::Inventory {
-                flight: &self.flight,
-                kept: &self.recent,
-            },
-            &mut self.resent,
-            &mut self.stats,
-            observe,
-        );
+        let selected = plan.commit(&mut self.resent, &mut self.stats);
         // 只有确实被额度挡住才退出应用受限，收到 NACK 本身不能证明拥塞。
         if selected.capped {
             self.net_event(now, NetCause::ResendCapped);
