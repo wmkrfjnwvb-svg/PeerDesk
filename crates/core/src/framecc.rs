@@ -646,7 +646,11 @@ impl RateEstimator for FrameCc {
     }
 
     fn rate_bps(&self) -> u64 {
-        self.allocation.encoding(self.evidence_bps())
+        self.allocation.encoding(self.evidence_bps(), None)
+    }
+
+    fn encoding_bps_at(&self, now: Time) -> u64 {
+        self.allocation.encoding(self.evidence_bps(), Some(now))
     }
 
     fn evidence_bps(&self) -> u64 {

@@ -1273,7 +1273,7 @@ impl MediaSender {
     /// 当前码率。
     #[must_use]
     pub fn rate_bps(&self) -> u64 {
-        self.network.target_bps()
+        self.network.encoding_bps_at(self.clock)
     }
 
     /// 计数。
@@ -1822,7 +1822,7 @@ impl MediaSender {
     /// 此刻开编这帧会用的分配。只取本机实测，既不启动任务也不推进计时。
     #[must_use]
     pub fn frame_budget_at(&self, now: Time) -> budget::FrameBudget {
-        let mut plan = self.budget_inputs().allocate(
+        let mut plan = self.budget_inputs(now).allocate(
             self.frame_interval_us,
             self.sent_start.map(|at| now.since(at)),
             self.network.rate_age_us(now),
@@ -2307,9 +2307,9 @@ impl MediaSender {
         )
     }
 
-    fn budget_inputs(&self) -> budget::Inputs {
+    fn budget_inputs(&self, now: Time) -> budget::Inputs {
         budget::Inputs {
-            link_bps: self.rate_bps(),
+            link_bps: self.network.encoding_bps_at(now),
             fps: u64::from(self.governor.fps().max(1)),
             profile: *self.network.profile(),
             feedback: self.last_observation().map(|o| o.feedback),
@@ -2318,7 +2318,9 @@ impl MediaSender {
 
     // 在途下限沿用上一帧已发布的间隔，不能预支下一帧的额度。
     fn frame_budget(&self) -> usize {
-        self.budget_inputs().share(self.frame_interval_us).bytes
+        self.budget_inputs(self.clock)
+            .share(self.frame_interval_us)
+            .bytes
     }
 
     fn observe(&mut self, now: Time, feedback: &Feedback, ext: Extension) {

@@ -76,8 +76,9 @@ impl Allocation {
         }
     }
 
-    pub(super) fn encoding(&self, target: u64) -> u64 {
-        match self.active.map(|a| a.usage) {
+    pub(super) fn encoding(&self, target: u64, at: Option<Time>) -> u64 {
+        let live = self.active.filter(|a| at.is_none_or(|now| now < a.expires));
+        match live.map(|a| a.usage) {
             Some(Usage::Encoding(bps)) => bps.max(target),
             _ => target,
         }

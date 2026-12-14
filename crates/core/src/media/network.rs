@@ -134,6 +134,10 @@ impl Network {
         self.estimator.rate_bps()
     }
 
+    pub fn encoding_bps_at(&self, now: Time) -> u64 {
+        self.estimator.encoding_bps_at(now)
+    }
+
     pub fn repair_pacing_bps(&self, now: Time) -> Option<u64> {
         self.estimator.repair_pacing_bps(now)
     }

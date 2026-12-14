@@ -740,6 +740,11 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     fn evidence_bps(&self) -> u64 {
         self.rate_bps()
     }
+    /// 指定时刻可分配给新画面的目标，读取不推进估计器时钟。
+    fn encoding_bps_at(&self, _now: Time) -> u64 {
+        self.rate_bps()
+    }
+
     /// 本地交网时间最新的逐帧原始观测。无观测时不能据此证明容量。
     fn frame_observation(&self) -> Option<FrameObservation> {
         None

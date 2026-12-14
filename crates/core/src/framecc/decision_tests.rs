@@ -248,3 +248,11 @@ fn a_lone_rebound_cannot_spend_headroom_above_the_previous_delivery() {
     cc.on_tick(Time(400_000));
     assert_eq!(cc.rate_bps(), 2_800_000);
 }
+
+#[test]
+fn an_encode_between_ticks_must_check_the_actual_deadline() {
+    let cc = falling_after_peak(true, false);
+    assert_eq!(cc.encoding_bps_at(Time(284_999)), 4_000_000);
+    assert_eq!(cc.encoding_bps_at(Time(285_000)), 2_800_000);
+    assert_eq!(cc.rate_bps(), 4_000_000);
+}
