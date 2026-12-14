@@ -694,7 +694,7 @@ impl MediaSender {
     pub fn detached(cfg: SenderConfig, codec: Codec) -> Self {
         Self {
             network: Network::new(cfg.estimator.build_for_stream(
-                codec == Codec::H264 && cfg!(feature = "h264-burst-guard"),
+                codec == Codec::H264,
                 cfg.profile,
                 cfg.start_bps,
                 cfg.min_bps,

@@ -186,3 +186,20 @@ fn a_report_for_packets_sent_before_the_cut_cannot_settle_the_new_budget() {
     cc.on_tick(Time(325_000));
     assert_eq!(cc.rate_bps(), 3_360_000);
 }
+
+#[test]
+fn experiments_are_independent_and_only_for_h264() {
+    for h264 in [false, true] {
+        let cc =
+            FrameCc::new(Profile::STABLE, 1_000_000, 100_000, 30_000_000).for_h264_stream(h264);
+        assert_eq!(
+            cc.link_evidence,
+            h264 && cfg!(feature = "h264-link-service")
+        );
+        assert_eq!(
+            cc.confirm_batches,
+            h264 && cfg!(feature = "h264-batch-confidence")
+        );
+        assert_eq!(cc.guard_bursts, h264 && cfg!(feature = "h264-burst-guard"));
+    }
+}

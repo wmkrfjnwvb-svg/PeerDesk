@@ -287,8 +287,8 @@ impl FrameCc {
         }
     }
 
-    pub(crate) fn with_burst_guard(mut self, on: bool) -> Self {
-        self.guard_bursts = on;
+    pub(crate) fn for_h264_stream(mut self, on: bool) -> Self {
+        self.guard_bursts = on && cfg!(feature = "h264-burst-guard");
         self.confirm_batches = on && cfg!(feature = "h264-batch-confidence");
         self.link_evidence = on && cfg!(feature = "h264-link-service");
         self
@@ -997,8 +997,8 @@ mod tests {
     }
 
     fn burst_after_gap(gap: u64, rtt: u64, send_gap: u64, guarded: bool, input: bool) -> FrameCc {
-        let mut c = FrameCc::new(Profile::WIRELESS, 8_741_328, 100_000, 30_000_000)
-            .with_burst_guard(guarded);
+        let mut c = FrameCc::new(Profile::WIRELESS, 8_741_328, 100_000, 30_000_000);
+        c.guard_bursts = guarded;
         c.jitter_us = 937;
         let start = 24_499_755;
         let previous = Time(start - gap);

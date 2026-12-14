@@ -847,7 +847,7 @@ impl EstimatorKind {
 
     pub(crate) fn build_for_stream(
         self,
-        guard_bursts: bool,
+        h264: bool,
         profile: Profile,
         start_bps: u64,
         min_bps: u64,
@@ -856,7 +856,7 @@ impl EstimatorKind {
         match self {
             Self::FrameV1 => Box::new(
                 crate::framecc::FrameCc::new(profile, start_bps, min_bps, max_bps)
-                    .with_burst_guard(guard_bursts),
+                    .for_h264_stream(h264),
             ),
         }
     }
