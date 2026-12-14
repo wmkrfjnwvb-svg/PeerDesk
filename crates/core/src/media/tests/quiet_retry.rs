@@ -20,7 +20,7 @@ fn quiet() -> (MediaSender, Vec<Outgoing>) {
         .finish_frame(
             Time::ZERO,
             &job,
-            Some(ownership_key_payload(867, (64, 64))),
+            Some(ownership_key_payload(867, (640, 360))),
             false,
         )
         .unwrap();
@@ -93,4 +93,68 @@ fn skip_queued_requested_or_in_progress_frames_and_late_ticks() {
     progress.flight.report(Time(40_000), &[(1, 1)], &[]);
     assert!(progress.take_quiet_retry(Time(310_000)).is_none());
     assert!(sent().take_quiet_retry(Time(600_000)).is_none());
+}
+
+#[test]
+fn window_uses_last_progress_and_actual_departure_without_extending_the_deadline() {
+    let mut tx = sent();
+    let mut window = repair::QuietWindow::default();
+    tx.flight.report(Time(40_000), &[(1, 1)], &[]);
+    assert!(window.poll(&mut tx, Time(270_000), 20_000).is_none());
+    let first = window.poll(&mut tx, Time(290_000), 20_000).unwrap();
+    assert!(window.poll(&mut tx, Time(360_000), 20_000).is_none());
+    tx.on_packet_sent(Time(365_000), 20, &first);
+    assert!(window.poll(&mut tx, Time(390_000), 20_000).is_none());
+    assert_eq!(
+        tx.pending_frames().next().unwrap().active_at(),
+        Time(40_000)
+    );
+    assert!(window.poll(&mut tx, Time(440_000), 20_000).is_none());
+}
+
+#[test]
+fn a_lost_reply_allows_one_more_round_after_the_receivers_feedback_clock() {
+    let mut tx = sent();
+    let mut window = repair::QuietWindow::default();
+    let first = window.poll(&mut tx, Time(DEADLINE), 20_000).unwrap();
+    tx.on_packet_sent(Time(DEADLINE), 20, &first);
+    assert!(window.poll(&mut tx, Time(319_999), 20_000).is_none());
+    let again = window.poll(&mut tx, Time(320_000), 20_000).unwrap();
+    assert_eq!(first.fragment, again.fragment);
+    tx.on_packet_sent(Time(320_000), 21, &again);
+    assert!(window.poll(&mut tx, Time(390_000), 20_000).is_none());
+    assert_eq!(tx.stats().retransmitted, 2);
+    assert_eq!(tx.stats().nack_requests, 0);
+    assert!(tx.key_pending());
+}
+
+#[test]
+fn one_poll_for_the_entire_quiet_window_targets_its_tail() {
+    let mut tx = sent();
+    let receipt = Feedback {
+        floor: 1,
+        delivered: 1,
+        ..Feedback::default()
+    };
+    tx.on_feedback_datagram(Time(50_000), &encode_feedback_v2(&receipt, &[], None))
+        .unwrap();
+    for (now, seq) in [(Time(65_000), 10), (Time(100_000), 11)] {
+        let job = tx.start_frame(now, 50_000);
+        let packets = tx
+            .finish_frame(
+                now,
+                &job,
+                Some(closed_service_payload(120, false, 22)),
+                false,
+            )
+            .unwrap();
+        assert_eq!(packets.len(), 1);
+        tx.on_packet_sent(now, seq, &packets[0]);
+    }
+    let mut window = repair::QuietWindow::default();
+    assert!(window.poll(&mut tx, Time(325_000), 20_000).is_none());
+    let probe = window.poll(&mut tx, Time(350_000), 20_000).unwrap();
+    assert_eq!(probe.fragment.unwrap().0, 3);
+    assert_eq!(tx.pending_frames().count(), 2);
+    assert_eq!(tx.stats().retransmitted, 1);
 }

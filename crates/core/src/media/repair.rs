@@ -165,3 +165,83 @@ impl Round {
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
+
+/// 每个发送端各自持有。对当前末帧最多问两次，实际交网时刻由补片账本给出。
+#[derive(Debug, Default)]
+pub struct QuietWindow {
+    tail: Option<u32>,
+    rounds: u8,
+}
+
+impl QuietWindow {
+    /// 只在没有采集、编码或排队任务时调用，反馈间隔取自双方使用的回报时钟。
+    pub fn poll(
+        &mut self,
+        tx: &mut super::MediaSender,
+        now: Time,
+        feedback_us: u64,
+    ) -> Option<Outgoing> {
+        let id = tx.quiet_fragment(now, feedback_us)?;
+        if self.tail != Some(id.0) {
+            self.tail = Some(id.0);
+            self.rounds = 0;
+        }
+        if self.rounds >= 2 {
+            return None;
+        }
+        if let Some(&sent) = tx.resent.get(&id) {
+            if now.since(sent?) < tx.resend_after_us().saturating_add(feedback_us) {
+                return None;
+            }
+        }
+        let packet = tx.enqueue_quiet(now, id)?;
+        self.rounds += 1;
+        Some(packet)
+    }
+}
+
+impl super::MediaSender {
+    /// 最晚一次活动决定何时静默，最早待结算帧决定还有多少时间。
+    pub(super) fn quiet_fragment(&self, now: Time, feedback_us: u64) -> Option<Fragment> {
+        if self.codec != super::Codec::H264 || !self.reports || self.wants_frame() {
+            return None;
+        }
+        let first = self.flight.frames().next()?;
+        let tail = self.recent.back()?;
+        let round_trip = self.resend_after_us();
+        let needed = round_trip.saturating_add(feedback_us);
+        let expires = self.receipt_wait().duration_us(first.body_bytes);
+        if now.since(first.active_at()).saturating_add(needed) >= expires
+            || self.flight.frames().next_back()?.id != tail.frame
+            || self
+                .flight
+                .frames()
+                .any(|f| now.since(f.active_at()) < self.cfg.deadline_us)
+            || tail
+                .sent
+                .iter()
+                .any(|sent| sent.is_none_or(|t| now.since(t) < round_trip))
+        {
+            return None;
+        }
+        tail.packets
+            .iter()
+            .rev()
+            .min_by_key(|p| p.body.len())?
+            .fragment
+    }
+
+    pub(super) fn enqueue_quiet(&mut self, now: Time, id: Fragment) -> Option<Outgoing> {
+        let round = Round::new(now, self.rate_bps(), self.resend_after_us(), 0);
+        round
+            .select(
+                &[id],
+                &self.recent,
+                &mut self.resent,
+                &mut self.stats,
+                |_| {},
+            )
+            .packets
+            .pop()
+    }
+}

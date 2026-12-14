@@ -348,6 +348,8 @@ struct Pair<'a> {
     /// 本地时间。
     now: Time,
     next_feedback: Time,
+    #[cfg(feature = "h264-quiet-window")]
+    quiet: peerdesk_core::media::repair::QuietWindow,
     feedback_schedule: peerdesk_core::media::reports::Schedule,
     next_tick: Time,
     pacer: peerdesk_core::pacer::Pacer,
@@ -531,6 +533,8 @@ impl<'a> Pair<'a> {
             journal,
             now: Time::ZERO,
             next_feedback: Time(FEEDBACK_US),
+            #[cfg(feature = "h264-quiet-window")]
+            quiet: Default::default(),
             feedback_schedule: peerdesk_core::media::reports::Schedule::new(Time::ZERO),
             next_tick: Time::ZERO,
             pacer: peerdesk_core::pacer::Pacer::new(Time(0)),
@@ -968,7 +972,11 @@ impl<'a> Pair<'a> {
             }
             #[cfg(feature = "h264-quiet-retry")]
             if self.s.temporal && !self.pending && !self.encoding.busy() && self.pacer.is_empty() {
-                if let Some(packet) = self.tx.take_quiet_retry(now) {
+                #[cfg(feature = "h264-quiet-window")]
+                let retry = self.quiet.poll(&mut self.tx, now, FEEDBACK_US);
+                #[cfg(not(feature = "h264-quiet-window"))]
+                let retry = self.tx.take_quiet_retry(now);
+                if let Some(packet) = retry {
                     if let (Some(trace), Some((frame, fragment))) = (
                         self.frame_path.as_mut().and_then(|p| p.departures.as_mut()),
                         packet.fragment,

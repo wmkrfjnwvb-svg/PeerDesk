@@ -1,0 +1,13 @@
+ms-05719 seed=8 max_wait_ms 139.3 → 176.9
+ms-05719 seed=8 sent_bytes 6638661 → 6758008
+ms-05719 seed=8 probe_bytes 118800 → 120000
+ms-05719 seed=8 retransmitted 457 → 561
+ms-05719 seed=8 net_lost 564 → 580
+ms-05719 seed=8 rate_cuts 30 → 32
+ms-05719 seed=8 rate_deep_cuts 3 → 4
+ms-05719 seed=8 rate_p5_kbps 5440 → 5046
+ms-05719 seed=8 rate_time_p5_kbps 5440 → 5046
+ms-05719 seed=8 frames 536 → 535
+ms-05719 seed=8 sharp_ms[5] 11 → 14
+ms-05719 seed=8 sharp_ms[8] 32 → 75
+12 项退化，拒绝通过

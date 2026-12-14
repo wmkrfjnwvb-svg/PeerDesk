@@ -9,6 +9,7 @@ publish = false
 
 [features]
 h264-quiet-retry = []
+h264-quiet-window = ["h264-quiet-retry"]
 
 [dependencies]
 peerdesk-core.workspace = true

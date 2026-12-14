@@ -1798,46 +1798,16 @@ impl MediaSender {
     /// H.264 静默实验。调用方只在无输入、无编码和节奏器已空时询问。
     /// 复用最短原片触发收端常规反馈。发出本身不能确认送达，也不能续期。
     pub fn take_quiet_retry(&mut self, now: Time) -> Option<Outgoing> {
-        if self.codec != Codec::H264 || !self.reports || self.wants_frame() {
-            return None;
-        }
         let first = self.flight.frames().next()?;
         let tail = self.recent.back()?;
         if first.id != tail.frame || first.requested.is_some() || first.progress.is_some() {
             return None;
         }
-        let elapsed = now.since(first.published);
-        let round_trip = self.resend_after_us();
-        if elapsed < self.cfg.deadline_us
-            || elapsed.saturating_add(round_trip)
-                >= self.receipt_wait().duration_us(first.body_bytes)
-            || tail
-                .sent
-                .iter()
-                .any(|sent| sent.is_none_or(|t| now.since(t) < round_trip))
-        {
-            return None;
-        }
-        let id = tail
-            .packets
-            .iter()
-            .rev()
-            .min_by_key(|p| p.body.len())?
-            .fragment?;
+        let id = self.quiet_fragment(now, 0)?;
         if self.resent.contains_key(&id) {
             return None;
         }
-        let round = repair::Round::new(now, self.rate_bps(), round_trip, 0);
-        round
-            .select(
-                &[id],
-                &self.recent,
-                &mut self.resent,
-                &mut self.stats,
-                |_| {},
-            )
-            .packets
-            .pop()
+        self.enqueue_quiet(now, id)
     }
 
     /// 迟迟等不到反馈的帧按丢失处理。会话循环每一轮都要调用（不能只在编下一帧时检查）：
