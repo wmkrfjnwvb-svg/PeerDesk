@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use peerdesk_core::cc::delivery::{Evidence, State};
 use peerdesk_core::cc::report::PacketKind;
 use peerdesk_core::media::budget::FrameBudget;
-use peerdesk_core::media::{FrameJob, Outgoing, Pending, FLAG_PARITY};
+use peerdesk_core::media::{FrameJob, Outcome, Outgoing, Pending, Settlement, FLAG_PARITY};
 use peerdesk_core::video::{EncodeTiming, EncodedFrame, FrameHeader};
 use peerdesk_core::Time;
 
@@ -210,8 +210,14 @@ impl FramePath {
         }
     }
 
-    pub(crate) fn settled(&mut self, now: Time, id: u32, verdict: &'static str) {
-        if let Some(row) = self.rows.get_mut(&id) {
+    pub(crate) fn settled(&mut self, now: Time, event: Settlement) {
+        let verdict = match event.result {
+            Outcome::Delivered => "ack",
+            Outcome::Abandoned => "skipped",
+            Outcome::OutsideWindow => "outside_window",
+            Outcome::Unconfirmed => "timeout",
+        };
+        if let Some(row) = self.rows.get_mut(&event.id) {
             row.verdict.get_or_insert((verdict, now.micros()));
         }
     }

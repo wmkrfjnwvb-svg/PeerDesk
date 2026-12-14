@@ -698,19 +698,11 @@ impl<'a> Pair<'a> {
         // 变化攒着，等发完、确认之后编最新的画面。
         // 和产品一样每一轮都检查迟迟没有结论的帧（整个关键帧都被瓶颈丢掉时，接收端不知道有这一帧，
         // 只能靠发送端超时判丢；只在编帧时检查的话，等关键帧时不编帧，就永远等下去）。
-        let oldest = self
-            .frame_path
-            .as_ref()
-            .and_then(|_| self.tx.oldest_unacked());
-        self.tx.expire_unacked(now);
-        if let (Some(path), Some(first)) = (&mut self.frame_path, oldest) {
-            let end = self
-                .tx
-                .oldest_unacked()
-                .unwrap_or_else(|| self.tx.stats().frames.saturating_add(1));
-            for id in first..end {
-                path.settled(now, id, "timeout");
-            }
+        if let Some(path) = &mut self.frame_path {
+            self.tx
+                .expire_unacked_with(now, |event| path.settled(now, event));
+        } else {
+            self.tx.expire_unacked(now);
         }
         let frame_us = 1_000_000 / u64::from(self.s.fps.max(1));
         use peerdesk_core::media::admission::{Block, Decision};
@@ -1086,66 +1078,81 @@ impl<'a> Pair<'a> {
             }
             // 反馈；顺便按请求重传丢了的分片。
             let controlling = self.profile.start();
-            let oldest = self
+            let confirmation = header.flags == peerdesk_core::media::reports::DELIVERY_ONLY;
+            let before = self
                 .frame_path
                 .as_ref()
-                .and_then(|_| self.tx.oldest_unacked());
-            let confirmation = header.flags == peerdesk_core::media::reports::DELIVERY_ONLY;
-            #[cfg(feature = "h264-head-gap")]
-            if confirmation {
-                self.head_gap.reset();
-            }
-            let (again, receipt) = if confirmation {
-                let before = frame_path::debug::Control::read(&self.tx);
-                let receipt = self.tx.on_delivery_confirmation(now, body).ok();
-                if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
-                    trace.receipts.processed(now, header.seq, oldest, &[]);
-                    trace
-                        .debug
-                        .feedback(now, header.seq, before, &self.tx, None);
+                .and_then(|path| path.departures.as_ref())
+                .map(|_| {
+                    (
+                        frame_path::debug::Control::read(&self.tx),
+                        self.tx.oldest_unacked(),
+                    )
+                });
+            let mut decisions = Vec::new();
+            let mut settled = |event| {
+                if let Some(path) = &mut self.frame_path {
+                    path.settled(now, event);
                 }
-                (Vec::new(), receipt)
+            };
+            let response = if confirmation {
+                let receipt = self
+                    .tx
+                    .on_delivery_confirmation_with(now, body, &mut settled);
+                #[cfg(feature = "h264-head-gap")]
+                if receipt.is_ok() {
+                    self.head_gap.reset();
+                }
+                receipt.map(|_| Vec::new())
             } else {
                 #[cfg(feature = "h264-head-gap")]
                 let history = self.s.temporal.then_some((&mut self.head_gap, header.seq));
                 #[cfg(not(feature = "h264-head-gap"))]
                 let history = None;
-                let again = if let Some(trace) =
-                    self.frame_path.as_mut().and_then(|p| p.departures.as_mut())
-                {
-                    let before = frame_path::debug::Control::read(&self.tx);
-                    let response = self
-                        .tx
-                        .on_numbered_feedback(now, body, history, |decision| {
-                            trace.debug.retry(now, header.seq, decision);
-                        });
-                    // 拒绝的报文没有新测量值，不能重复记录上次有效样本。
-                    let sample = response
-                        .as_ref()
-                        .ok()
-                        .and_then(|_| self.tx.last_observation())
-                        .map(|o| o.feedback);
-                    let packets = response.unwrap_or_default();
-                    trace.receipts.processed(now, header.seq, oldest, &packets);
-                    trace
-                        .debug
-                        .feedback(now, header.seq, before, &self.tx, sample);
-                    packets
-                } else {
-                    self.tx
-                        .on_numbered_feedback(now, body, history, |_| {})
-                        .unwrap_or_default()
-                };
-                (again, self.tx.last_observation().map(|o| o.feedback))
+                self.tx.on_numbered_feedback_with(
+                    now,
+                    body,
+                    history,
+                    |decision| {
+                        if before.is_some() {
+                            decisions.push(decision);
+                        }
+                    },
+                    settled,
+                )
             };
-            if let (Some(path), Some(first), Some(fb)) = (&mut self.frame_path, oldest, receipt) {
+            if let (Some(path), Ok(_)) = (&mut self.frame_path, &response) {
                 for frame in self.tx.pending_frames() {
                     path.feedback(frame);
                 }
-                for id in first..=fb.floor.min(self.tx.stats().frames) {
-                    path.settled(now, id, if fb.confirms(id) { "ack" } else { "skipped" });
-                }
             }
+            if let (Some(trace), Some((control, oldest))) = (
+                self.frame_path.as_mut().and_then(|p| p.departures.as_mut()),
+                before,
+            ) {
+                for decision in decisions {
+                    trace.debug.retry(now, header.seq, decision);
+                }
+                let sample = response
+                    .as_ref()
+                    .ok()
+                    .filter(|_| !confirmation)
+                    .and_then(|_| self.tx.last_observation())
+                    .map(|o| o.feedback);
+                trace.receipts.processed(
+                    now,
+                    header.seq,
+                    oldest,
+                    response.as_deref().unwrap_or_default(),
+                );
+                trace
+                    .debug
+                    .feedback(now, header.seq, control, &self.tx, sample);
+            }
+            let Ok(again) = response else {
+                self.profile.stop(Part::Control, controlling);
+                return Ok(());
+            };
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             let tx = &self.tx;
             self.pacer.retain(|o| tx.wanted(o));

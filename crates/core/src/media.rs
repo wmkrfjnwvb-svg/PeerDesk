@@ -17,7 +17,7 @@ mod overlap;
 mod protection;
 pub mod repair;
 pub mod reports;
-pub use flight::Pending;
+pub use flight::{Outcome, Pending, Settlement};
 use network::{Effects, FeedbackUpdate, Network};
 
 use std::collections::VecDeque;
@@ -1008,13 +1008,14 @@ impl MediaSender {
         feedback: &Feedback,
         ext: Extension,
         update: FeedbackUpdate,
+        settled: impl FnMut(Settlement),
     ) {
         self.apply_network(now, update.effects);
         // 静止升级在 observe 内判断。先撤销旧资格，原片缺口不需要构成调速样本。
         if self.codec == Codec::H264 && (update.observation.is_some() || update.newer_gap) {
             self.scale.withdraw_confirmation();
         }
-        self.observe(now, feedback, ext);
+        self.commit_observation(now, feedback, ext, settled);
         // 先执行真实 ACK/loss，再决定是否启动探测。升档只允许独立的后继原片实测。
         if let Some(bound) = update.frame_bound_bps {
             if !update.newer_gap
@@ -1870,10 +1871,16 @@ impl MediaSender {
     /// 时限里加上这一帧按接收端实际收的速度传完要多久：
     /// 窄带宽上一个大关键帧要传一两秒，按固定时限判丢会重发新的关键帧，越堵越多，画面始终出不来。
     pub fn expire_unacked(&mut self, now: Time) {
+        self.expire_unacked_with(now, |_| {});
+    }
+
+    /// 只报告本次实际到期的身份。等待到期不代表对方没有显示。
+    pub fn expire_unacked_with(&mut self, now: Time, mut settled: impl FnMut(Settlement)) {
         self.touch(now);
         let wait = self.receipt_wait();
-        while let Some(id) = self.flight.expire_first(now, wait) {
-            self.lost(id);
+        while let Some(event) = self.flight.expire_first(now, wait) {
+            self.apply_settlement(now, event);
+            settled(event);
         }
     }
 
@@ -2081,6 +2088,16 @@ impl MediaSender {
 
     /// 仅结算本会话显式请求的 H.264 增量帧。没有新的包测量，不能刷新估计器。
     pub fn on_delivery_confirmation(&mut self, now: Time, body: &[u8]) -> Result<Feedback, Error> {
+        self.on_delivery_confirmation_with(now, body, |_| {})
+    }
+
+    /// 只观察补确认实际结算的帧，不产生新的链路采样。
+    pub fn on_delivery_confirmation_with(
+        &mut self,
+        now: Time,
+        body: &[u8],
+        settled: impl FnMut(Settlement),
+    ) -> Result<Feedback, Error> {
         let receipt = reports::decode_confirmation(body)?;
         let requested = self.codec == Codec::H264
             && self.reports
@@ -2103,7 +2120,7 @@ impl MediaSender {
         }
         if self.flight.contains(receipt.floor) {
             self.touch(now);
-            self.acknowledge(now, &receipt);
+            self.acknowledge(now, &receipt, settled);
         }
         Ok(receipt)
     }
@@ -2180,12 +2197,24 @@ impl MediaSender {
         history: Option<(&mut repair::HeadGap, u32)>,
         observe: impl FnMut(repair::Decision),
     ) -> Result<Vec<Outgoing>, Error> {
+        self.on_numbered_feedback_with(now, buf, history, observe, |_| {})
+    }
+
+    /// 同一次反馈的补片与帧结算各有独立只读观察口。拒绝报文不会重放旧结果。
+    pub fn on_numbered_feedback_with(
+        &mut self,
+        now: Time,
+        buf: &[u8],
+        history: Option<(&mut repair::HeadGap, u32)>,
+        observe: impl FnMut(repair::Decision),
+        settled: impl FnMut(Settlement),
+    ) -> Result<Vec<Outgoing>, Error> {
         let input = feedback_in::FeedbackIn::decode(buf, self.reports, self.probe_ids)?;
         self.touch(now);
         let update = self
             .network
             .feedback(now, input.arrivals.as_ref(), self.rtt_us);
-        self.apply_feedback(now, &input.feedback, input.extension, update);
+        self.apply_feedback(now, &input.feedback, input.extension, update, settled);
         let requests = repair::Requests::split(&input.requests, self.probe_ids, &self.recent);
         self.flight
             .report(now, &requests.progress, &requests.missing);
@@ -2325,6 +2354,16 @@ impl MediaSender {
     }
 
     fn observe(&mut self, now: Time, feedback: &Feedback, ext: Extension) {
+        self.commit_observation(now, feedback, ext, |_| {});
+    }
+
+    fn commit_observation(
+        &mut self,
+        now: Time,
+        feedback: &Feedback,
+        ext: Extension,
+        settled: impl FnMut(Settlement),
+    ) {
         let limit = self.send_limit(now);
         let obs = Observation {
             feedback: *feedback,
@@ -2341,7 +2380,7 @@ impl MediaSender {
         self.network.observe(now, obs);
         // 取证必须在移除在途帧之前，恢复判断必须在结算之后。
         let delivered = self.latest_idle_delivery(now, feedback);
-        self.acknowledge(now, feedback);
+        self.acknowledge(now, feedback, settled);
         self.adapt_profile(feedback.loss_permille);
         self.restore_idle(now, delivered);
     }
@@ -2422,7 +2461,7 @@ impl MediaSender {
         Some((kept.bytes, now.since(kept.published)))
     }
 
-    fn acknowledge(&mut self, now: Time, feedback: &Feedback) {
+    fn acknowledge(&mut self, now: Time, feedback: &Feedback, mut settled: impl FnMut(Settlement)) {
         if let Some(latest) = self.recent.back_mut() {
             if let FollowingCapture::AwaitingReceipt(id) = latest.following {
                 if feedback.confirms(id) {
@@ -2434,18 +2473,28 @@ impl MediaSender {
             Some(encoder) => encoder.on_feedback(feedback.floor, feedback.delivered),
             None => self.notes.1 = Some((feedback.floor, feedback.delivered)),
         }
-        while let Some(id) = self.flight.take_through(feedback.floor) {
-            let delivered = feedback.confirms(id);
-            if !delivered {
-                self.lost(id);
+        while let Some(event) = self.flight.settle_first(feedback) {
+            self.apply_settlement(now, event);
+            settled(event);
+        }
+    }
+
+    fn apply_settlement(&mut self, now: Time, event: Settlement) {
+        // 保留旧参考策略，三种非肯定结果都使现有依赖不再可靠。
+        // 等待到期没有新回报，不可据此修改关键帧的交付测量。
+        match event.result {
+            Outcome::Delivered => {}
+            Outcome::Abandoned | Outcome::OutsideWindow => self.lost(event.id),
+            Outcome::Unconfirmed => {
+                self.lost(event.id);
+                return;
             }
-            // 关键帧送到了：从发出到确认用了多久，是这条链路真实速度的直接测量（见 crate::scale）
-            if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == id) {
-                if delivered {
-                    self.scale.on_key_delivered(now.since(sent), self.rtt_us);
-                }
-                self.key_sent = None;
+        }
+        if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == event.id) {
+            if event.result == Outcome::Delivered {
+                self.scale.on_key_delivered(now.since(sent), self.rtt_us);
             }
+            self.key_sent = None;
         }
     }
 }
@@ -5411,7 +5460,7 @@ mod tests {
         let job = tx.start_frame(Time(70_000), 180_000);
         assert!(job.burst_limit.is_some() && tx.awaiting_borrowed_input());
         if received {
-            tx.acknowledge(Time(100_000), &input_receipt(2));
+            tx.acknowledge(Time(100_000), &input_receipt(2), |_| {});
             assert!(!tx.awaiting_borrowed_input());
         }
         let payload = FrameHeader {
@@ -5569,7 +5618,7 @@ mod tests {
             delivered: 7,
             ..Feedback::default()
         };
-        tx.acknowledge(Time(350_000), &newer);
+        tx.acknowledge(Time(350_000), &newer, |_| {});
         tx.on_delivery_confirmation(Time(390_000), &echo.body)
             .unwrap();
         assert_eq!(tx.notes.1, Some((4, 7)));
@@ -5698,7 +5747,7 @@ mod tests {
             ..Feedback::default()
         };
         if let Some(mask) = prior_mask {
-            tx.acknowledge(Time(5_105_000), &prior(mask));
+            tx.acknowledge(Time(5_105_000), &prior(mask), |_| {});
         }
         tx.screen_changed(Time(5_110_000));
         assert!(!tx.frame_gate(Time(5_110_000), true, false));
@@ -5713,7 +5762,7 @@ mod tests {
         assert!(!tx.frame_gate(Time(5_150_000), true, true));
         if prior_mask != Some(1) {
             assert!(!tx.frame_gate(Time(5_150_000), true, false), "之前没有确认");
-            tx.acknowledge(Time(5_155_000), &prior(1));
+            tx.acknowledge(Time(5_155_000), &prior(1), |_| {});
             tx.screen_changed(Time(5_160_000));
             assert!(!tx.frame_gate(Time(5_160_000), true, false), "不追认旧输入");
             return;
@@ -5739,14 +5788,14 @@ mod tests {
             let job = tx.start_frame(Time(5_150_000), 180_000);
             let (frame, refine) =
                 encode_job(&mut encoder, &job, &Frame::Rgb(pixels), true).unwrap();
-            tx.acknowledge(Time(5_210_000), &delivered(2));
+            tx.acknowledge(Time(5_210_000), &delivered(2), |_| {});
             tx.finish_frame(Time(5_260_000), &job, frame, refine)
                 .unwrap()
         } else {
             let packets = send(&mut tx, Time(5_150_000), true);
             tx.screen_changed(Time(5_250_000));
             assert!(!tx.frame_gate(Time(5_250_000), true, false), "最多一帧");
-            tx.acknowledge(Time(5_260_000), &delivered(2));
+            tx.acknowledge(Time(5_260_000), &delivered(2), |_| {});
             packets
         };
         assert!(!tx.key_pending());
@@ -5784,13 +5833,13 @@ mod tests {
                 "按时归还，无须等待 ACK"
             );
         } else {
-            tx.acknowledge(Time(boundary.0 - 1), &delivered(3));
+            tx.acknowledge(Time(boundary.0 - 1), &delivered(3), |_| {});
             assert!(
                 tx.frame_gate(Time(boundary.0 - 1), true, false),
                 "输入本身的 ACK 可以提前归还"
             );
         }
-        tx.acknowledge(Time(boundary.0 + 1), &delivered(3));
+        tx.acknowledge(Time(boundary.0 + 1), &delivered(3), |_| {});
         assert_eq!(tx.frame_budget_at(Time(boundary.0 + 2)).burst_limit, None);
     }
 

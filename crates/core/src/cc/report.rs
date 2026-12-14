@@ -246,6 +246,7 @@ impl ArrivalRecorder {
 #[derive(Debug, Clone, Default)]
 pub struct SendHistory {
     packets: VecDeque<SentPacket>,
+    latest_original_gap: Option<(Time, u32)>,
 }
 
 impl SendHistory {
@@ -254,6 +255,7 @@ impl SendHistory {
     pub const fn new() -> Self {
         Self {
             packets: VecDeque::new(),
+            latest_original_gap: None,
         }
     }
 
@@ -269,6 +271,12 @@ impl SendHistory {
         self.packets.push_back(packet);
     }
 
+    /// 按交网次序取最新原片缺口。未覆盖、重复报告和无原片身份的包都不能更新它。
+    #[must_use]
+    pub const fn latest_original_gap(&self) -> Option<(Time, u32)> {
+        self.latest_original_gap
+    }
+
     /// 对账一份报告：报告里每个能在历史里找到的包，按序号顺序交出。报告过的包从历史里去掉。
     pub fn resolve(&mut self, report: &ArrivalReport) -> Vec<PacketResult> {
         let mut out = Vec::with_capacity(report.arrivals.len());
@@ -278,6 +286,10 @@ impl SendHistory {
                 .wrapping_add(u32::try_from(i).unwrap_or(u32::MAX));
             if let Some(pos) = self.packets.iter().position(|p| p.seq == seq) {
                 if let Some(sent) = self.packets.remove(pos) {
+                    if let (None, Some(frame)) = (recv_time, sent.frame) {
+                        self.latest_original_gap =
+                            self.latest_original_gap.max(Some((sent.send_time, frame)));
+                    }
                     out.push(PacketResult {
                         sent,
                         recv_time: *recv_time,
@@ -559,5 +571,31 @@ mod tests {
                 arrivals: vec![Some(Time(0))]
             })
             .is_empty());
+    }
+
+    #[test]
+    fn missing_original_tracks_departure_order_not_report_order() {
+        let mut history = SendHistory::new();
+        for (seq, frame) in [(1, Some(10)), (2, Some(11)), (3, None), (4, Some(12))] {
+            history.on_sent(SentPacket {
+                frame,
+                ..sent(seq, u64::from(seq) * 10)
+            });
+        }
+        assert_eq!(history.latest_original_gap(), None);
+        for (base_seq, arrival) in [
+            (2, None),
+            (1, None),
+            (3, None),
+            (4, Some(Time(60))),
+            (4, None),
+        ] {
+            let report = ArrivalReport {
+                base_seq,
+                arrivals: vec![arrival],
+            };
+            history.resolve(&report);
+            assert_eq!(history.latest_original_gap(), Some((Time(20), 11)));
+        }
     }
 }

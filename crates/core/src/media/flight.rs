@@ -1,4 +1,5 @@
 //! 已发布但尚未结算的帧。每个时间均为发送端本地时刻。
+use crate::adaptive::Feedback;
 use crate::time::Time;
 use std::collections::VecDeque;
 
@@ -9,6 +10,21 @@ pub struct Pending {
     pub body_bytes: u64,
     pub progress: Option<(Time, u16)>,
     pub requested: Option<Time>,
+}
+
+/// 在途占用的结算原因。只有 Delivered 证明协议层送达，四种结果都不代表屏幕实显。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Delivered,
+    Abandoned,
+    OutsideWindow,
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settlement {
+    pub id: u32,
+    pub result: Outcome,
 }
 
 #[derive(Default, Debug)]
@@ -55,20 +71,31 @@ impl Flight {
             .sum()
     }
 
-    pub(super) fn take_through(&mut self, floor: u32) -> Option<u32> {
-        if self.0.front()?.id > floor {
-            return None;
-        }
-        self.0.pop_front().map(|frame| frame.id)
+    /// 只结算确实发布过的帧。边界已推进但确认位图不再覆盖时，保留未知原因。
+    pub(super) fn settle_first(&mut self, feedback: &Feedback) -> Option<Settlement> {
+        let id = self.0.front()?.id;
+        let age = feedback.floor.checked_sub(id)?;
+        let result = if age >= u32::BITS {
+            Outcome::OutsideWindow
+        } else if feedback.confirms(id) {
+            Outcome::Delivered
+        } else {
+            Outcome::Abandoned
+        };
+        self.0.pop_front();
+        Some(Settlement { id, result })
     }
 
     /// 保留按发布顺序结算的语义，不能跨过仍在收片的前帧。
-    pub(super) fn expire_first(&mut self, now: Time, wait: Wait) -> Option<u32> {
+    pub(super) fn expire_first(&mut self, now: Time, wait: Wait) -> Option<Settlement> {
         let first = self.0.front()?;
         if now.since(first.active_at()) < wait.duration_us(first.body_bytes) {
             return None;
         }
-        self.0.pop_front().map(|frame| frame.id)
+        self.0.pop_front().map(|frame| Settlement {
+            id: frame.id,
+            result: Outcome::Unconfirmed,
+        })
     }
 }
 
@@ -136,10 +163,66 @@ mod tests {
         assert_eq!(flight.recent_bytes(Time(60), 11), 625);
         assert_eq!(flight.recent_bytes(Time(61), 11), 0);
         assert_eq!(flight.expire_first(Time(430_049), wait), None);
-        assert_eq!(flight.expire_first(Time(430_050), wait), Some(1));
-        assert_eq!(flight.take_through(1), None);
-        assert_eq!(flight.take_through(2), Some(2));
-        assert_eq!(flight.take_through(2), None);
+        assert_eq!(
+            flight.expire_first(Time(430_050), wait),
+            Some(Settlement {
+                id: 1,
+                result: Outcome::Unconfirmed
+            })
+        );
+        let mut receipt = Feedback {
+            floor: 1,
+            ..Feedback::default()
+        };
+        assert_eq!(flight.settle_first(&receipt), None);
+        receipt.floor = 2;
+        assert_eq!(
+            flight.settle_first(&receipt),
+            Some(Settlement {
+                id: 2,
+                result: Outcome::Abandoned
+            })
+        );
+        assert_eq!(flight.settle_first(&receipt), None);
         assert!(!flight.contains(1));
+    }
+
+    #[test]
+    fn settlement_uses_coverage_and_emits_only_actual_pending_ids_once() {
+        let mut flight = Flight::default();
+        for id in [1, 2, 17, 33, 34] {
+            flight.publish(id, Time(0), 125);
+        }
+        let receipt = Feedback {
+            floor: 33,
+            delivered: 1 | (1 << 31),
+            ..Feedback::default()
+        };
+        for (id, result) in [
+            (1, Outcome::OutsideWindow),
+            (2, Outcome::Delivered),
+            (17, Outcome::Abandoned),
+            (33, Outcome::Delivered),
+        ] {
+            assert_eq!(
+                flight.settle_first(&receipt),
+                Some(Settlement { id, result })
+            );
+        }
+        assert_eq!(flight.settle_first(&receipt), None);
+        let wait = Wait::new(0, 0, 1_000_000);
+        assert_eq!(
+            flight.expire_first(Time(61_000), wait),
+            Some(Settlement {
+                id: 34,
+                result: Outcome::Unconfirmed
+            })
+        );
+        let late = Feedback {
+            floor: 34,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        assert_eq!(flight.settle_first(&late), None);
     }
 }
