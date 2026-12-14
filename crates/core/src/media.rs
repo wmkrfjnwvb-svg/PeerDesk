@@ -2607,7 +2607,7 @@ impl DecodeWorker {
 /// 或者解码器放在别的线程（[`MediaReceiver::detached`]），[`MediaReceiver::on_datagram_deferred`]
 /// 交出解码任务，由 [`DecodeWorker`] 在解码线程上执行。
 pub struct MediaReceiver {
-    rgb_hints: bool,
+    rgb_hints: Option<crate::temporal::ProofFormat>,
     confirmation_requested: Option<u32>,
     rgb_reference: Option<(u32, (u16, u16))>,
     decoder: Option<Box<dyn VideoDecoder>>,
@@ -2650,7 +2650,7 @@ impl MediaReceiver {
     pub fn detached(now: Time, deadline_us: u64) -> Self {
         Self {
             decoder: None,
-            rgb_hints: false,
+            rgb_hints: None,
             confirmation_requested: None,
             rgb_reference: None,
             reassembler: Reassembler::new(deadline_us, 16),
@@ -2679,7 +2679,15 @@ impl MediaReceiver {
 
     /// 只在双方已选用 H.264 紧凑帧头的实验中打开。默认仍严格按原帧头解析。
     pub fn enable_rgb_hints(&mut self) {
-        self.rgb_hints = true;
+        self.enable_rgb_format(crate::temporal::ProofFormat::Motion);
+    }
+
+    /// 仿真在收发两端显式选择相同的证明格式。切换时不能沿用旧会话尺寸。
+    pub fn enable_rgb_format(&mut self, format: crate::temporal::ProofFormat) {
+        if self.rgb_hints != Some(format) {
+            self.rgb_reference = None;
+            self.rgb_hints = Some(format);
+        }
     }
 
     /// 最近显示的画面。
@@ -2839,9 +2847,10 @@ impl MediaReceiver {
             parity: flags & FLAG_PARITY != 0,
             data: r.rest().to_vec(),
         };
-        let requested =
-            (self.rgb_hints && self.reports && flags & reports::REQUEST_CONFIRMATION != 0)
-                .then_some(packet.header.frame_id);
+        let requested = (self.rgb_hints.is_some()
+            && self.reports
+            && flags & reports::REQUEST_CONFIRMATION != 0)
+            .then_some(packet.header.frame_id);
         let Some(first) = self.reassembler.push(now, packet)? else {
             return Ok(Vec::new());
         };
@@ -2881,11 +2890,13 @@ impl MediaReceiver {
             .stats
             .video_bytes
             .saturating_add(u64::try_from(frame.data.len()).unwrap_or(u64::MAX));
-        let hint = if self.rgb_hints {
+        let hint = if let Some(format) = self.rgb_hints {
             let adjacent = frame.ref_frame.checked_add(1) == Some(frame.frame_id);
             // 缺参考时没有尺寸可以还原。先按相邻增量依赖判跳过，
             // 不能拿尚未展开的紧凑前缀当普通 H.264 帧头解析。
-            if adjacent && last != Some(frame.ref_frame) && Hint::needs_reference_size(&frame.data)
+            if adjacent
+                && last != Some(frame.ref_frame)
+                && Hint::needs_reference_size(&frame.data, format)
             {
                 self.skip_missing_reference(frame.frame_id);
                 return None;
@@ -2893,7 +2904,7 @@ impl MediaReceiver {
             let size = self.rgb_reference.and_then(|(id, size)| {
                 (adjacent && last == Some(id) && frame.ref_frame == id).then_some(size)
             });
-            Hint::unpack_frame(&mut frame.data, size)
+            Hint::unpack_frame(&mut frame.data, size, format)
         } else {
             None
         };
@@ -2910,7 +2921,7 @@ impl MediaReceiver {
             self.skip_missing_reference(frame.frame_id);
             return None;
         }
-        if self.rgb_hints {
+        if self.rgb_hints.is_some() {
             self.rgb_reference =
                 (fh.codec == Codec::H264).then_some((frame.frame_id, (fh.width, fh.height)));
         }

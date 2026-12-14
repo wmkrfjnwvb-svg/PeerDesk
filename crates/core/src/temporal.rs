@@ -4,15 +4,17 @@ pub mod motion;
 mod motion_wire;
 mod moved;
 mod region;
+mod stationary;
 use crate::screen::Screen;
 use region::Damage;
+use stationary::Band;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Proof {
     Whole(u8),
     Adjacent(Damage),
-    Moved(motion::Visible),
+    Moved(motion::Visible, Option<Band>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,13 +26,30 @@ pub struct Hint {
 /// 每个屏幕和授权代各自持有，边界变化时整份丢弃。只接受同步 RGB 编码。
 #[derive(Default, Debug)]
 pub struct Source {
+    format: ProofFormat,
     previous: Option<(u32, Arc<Screen>)>,
     after_repair: bool,
     original_size: bool,
     span: u8,
 }
 
+/// 只在两端已选定同一格式的会话使用。默认只识别原位移语法。
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofFormat {
+    #[default]
+    Motion,
+    StationaryBand,
+}
+
 impl Source {
+    #[must_use]
+    pub fn with_format(format: ProofFormat) -> Self {
+        Self {
+            format,
+            ..Self::default()
+        }
+    }
+
     /// 不给无输出或未知 QP 的帧背书。下一次有证据的帧不跨越缺号。
     pub fn for_frame(
         &mut self,
@@ -50,7 +69,7 @@ impl Source {
                     && h.key == encoded.key
                     && (h.width, h.height) == (rgb.width(), rgb.height())
             });
-        if matches!(hint.proof, Proof::Moved(_))
+        if matches!(hint.proof, Proof::Moved(..))
             && (!original_size || !self.original_size || encoded.key)
         {
             hint.proof = Proof::Whole(0);
@@ -78,7 +97,15 @@ impl Source {
             previous
                 .and_then(|old| {
                     motion::Visible::detect(old, &rgb)
-                        .map(Proof::Moved)
+                        .map(|m| {
+                            let band = match self.format {
+                                ProofFormat::Motion => None,
+                                ProofFormat::StationaryBand => {
+                                    m.exclude.and_then(|rect| Band::prove(rect, old, &rgb))
+                                }
+                            };
+                            Proof::Moved(m, band)
+                        })
                         .or_else(|| Damage::measure(old, &rgb).map(Proof::Adjacent))
                 })
                 .unwrap_or(Proof::Whole(0))
@@ -99,9 +126,9 @@ impl Hint {
     /// 1sssssss rqqqqqqk。r=0 表示 s 为同源跨度，r=1 表示相邻增量的变化矩形。
     /// q 为软件 QP，k 为关键帧位。区域格式须双方使用同一实验版本。
     pub(crate) fn pack(self, frame: &mut [u8]) {
-        if let Proof::Moved(proof) = self.proof {
+        if let Proof::Moved(proof, band) = self.proof {
             // 非标准起始码、空间不足或不合法的证明一律保留原始帧。
-            self.pack_motion(proof, frame);
+            self.pack_motion(proof, band, frame);
             return;
         }
         if let [codec @ 1, key @ 0..=1, ..] = frame {
@@ -112,7 +139,7 @@ impl Hint {
                         *key |= 0x80;
                         rect.code()
                     }
-                    Proof::Adjacent(_) | Proof::Moved(_) => return,
+                    Proof::Adjacent(_) | Proof::Moved(..) => return,
                 };
                 *codec = 0x80 | code;
                 *key |= self.qp << 1;
@@ -184,14 +211,14 @@ impl Anchor {
         match proof {
             Proof::Whole(span) if distance > 0 && distance <= u32::from(span) => Some(0),
             Proof::Adjacent(rect) if !key && distance == 1 => Some(rect.mask()),
-            Proof::Moved(_) if !key && distance == 1 => Some(0),
-            Proof::Whole(_) | Proof::Adjacent(_) | Proof::Moved(_) => None,
+            Proof::Moved(..) if !key && distance == 1 => Some(0),
+            Proof::Whole(_) | Proof::Adjacent(_) | Proof::Moved(..) => None,
         }
     }
 
     fn advance(&mut self, id: u32, key: bool, hint: Hint, rgb: &Screen) -> Option<Arc<Screen>> {
         let changed = self.damage(id, key, hint.proof, rgb)?;
-        if self.pixel_quality.is_some() || matches!(hint.proof, Proof::Moved(_)) {
+        if self.pixel_quality.is_some() || matches!(hint.proof, Proof::Moved(..)) {
             return self.move_pixels(id, key, hint, rgb);
         }
         self.id = id;
@@ -431,7 +458,8 @@ mod tests {
             let proof = source.for_frame(id, pixels, Some(&frame)).unwrap();
             let mut bytes = frame.payload.clone();
             proof.pack(&mut bytes);
-            let decoded = Hint::unpack_frame(&mut bytes, Some((32, 16))).unwrap();
+            let decoded =
+                Hint::unpack_frame(&mut bytes, Some((32, 16)), ProofFormat::Motion).unwrap();
             assert_eq!(bytes, frame.payload, "传给解码器的帧头和码流必须还原");
             decoded
         };
@@ -657,17 +685,20 @@ mod tests {
             rgb: Arc::new(Screen::new(width, height, 0x112233)),
         };
         let hint = Hint {
-            proof: Proof::Moved(motion::Visible {
-                motion: motion::Motion {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                    dx: 8,
-                    dy: 0,
+            proof: Proof::Moved(
+                motion::Visible {
+                    motion: motion::Motion {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                        dx: 8,
+                        dy: 0,
+                    },
+                    exclude: None,
                 },
-                exclude: None,
-            }),
+                None,
+            ),
             qp: 41,
         };
         let new = Screen::new(width, height, 0xaabbcc);
@@ -684,5 +715,38 @@ mod tests {
             entries <= 2 * usize::from(height),
             "只有两段质量的每行却共存了 {entries} 项"
         );
+    }
+    #[test]
+    fn moving_behind_a_stationary_strip_cannot_erase_verified_detail() {
+        let mut old = Screen::new(32, 16, 0);
+        for y in 0..16 {
+            for x in 0..32 {
+                old.row_mut(x, y, 1)
+                    .fill((u32::from(x) + u32::from(y) * 32) * 19);
+            }
+        }
+        let mut next = old.clone();
+        for y in 0..16 {
+            if (4..8).contains(&y) {
+                continue;
+            }
+            next.row_mut(0, y, 2).fill(0xff);
+            next.row_mut(2, y, 30).copy_from_slice(old.row(0, y, 30));
+        }
+        // 第 8 行只有一个新增像素，不能用上一帧覆盖。第 4 到第 7 行逐点未变。
+        next.row_mut(12, 8, 1).fill(0xffffff);
+        let mut history = Source::with_format(ProofFormat::StationaryBand);
+        let fine = history.measure(1, Arc::new(old.clone()), 12);
+        let key = history.measure(2, Arc::new(old), 47);
+        history.after_repair = true;
+        let change = history.measure(3, Arc::new(next), 42);
+        let mut filter = Filter::default();
+        let sharp = Screen::new(32, 16, 0);
+        let coarse = Screen::new(32, 16, 0xffffff);
+        filter.present(1, true, Some(fine), &sharp);
+        filter.present(2, true, Some(key), &coarse);
+        let actual = filter.present(3, false, Some(change), &coarse);
+        assert_eq!(actual.row(12, 8, 1), coarse.row(12, 8, 1));
+        assert_ne!(actual.row(12, 5, 1), coarse.row(12, 5, 1), "{change:?}");
     }
 }

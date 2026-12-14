@@ -460,11 +460,16 @@ impl<'a> Pair<'a> {
             ),
             (None, _) => (MediaReceiver::detached(Time::ZERO, cfg.deadline_us), None),
         };
+        let proof_format = if cfg!(feature = "h264-stationary-band") {
+            peerdesk_core::temporal::ProofFormat::StationaryBand
+        } else {
+            peerdesk_core::temporal::ProofFormat::Motion
+        };
         if s.temporal {
             if s.codec != CodecKind::H264 || decoding.is_some() {
                 return Err(Error::InvalidArgument("同源对照需要 H.264 和同步解码"));
             }
-            rx.enable_rgb_hints();
+            rx.enable_rgb_format(proof_format);
         }
         rx.set_keyframe_grace(s.codec.is_h264());
         rx.set_fec(s.fec);
@@ -515,7 +520,9 @@ impl<'a> Pair<'a> {
             features: Vec::new(),
             frame_path: (s.trace && s.codec == CodecKind::H264)
                 .then(|| frame_path::FramePath::new(s.trace_departures)),
-            source_history: s.temporal.then(peerdesk_core::temporal::Source::default),
+            source_history: s
+                .temporal
+                .then(|| peerdesk_core::temporal::Source::with_format(proof_format)),
             quality: (s.trace && s.codec == CodecKind::H264).then(quality::Trace::default),
             trace_events: s.trace,
             trace: Vec::new(),

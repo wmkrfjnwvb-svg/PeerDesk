@@ -1,7 +1,8 @@
 //! 相邻 H.264 增量帧的宽高和 Annex B 单个起始码可由已知参考与格式恢复。
 //! 用等长的 9 字节保存位移和遮挡，不碰切片内容。两端必须显式选择同一实验版本。
+mod band;
 use super::motion::{Exclusion, Motion, Visible};
-use super::{Hint, Proof};
+use super::{Band, Hint, Proof, ProofFormat};
 use crate::video::{Codec, FrameHeader};
 
 const FIRST: u8 = 108;
@@ -20,8 +21,10 @@ impl Fields {
         if value >= range {
             return None;
         }
-        self.value += self.unit * u128::from(value);
-        self.unit *= u128::from(range);
+        self.value = self
+            .value
+            .checked_add(self.unit.checked_mul(u128::from(value))?)?;
+        self.unit = self.unit.checked_mul(u128::from(range))?;
         Some(())
     }
 
@@ -29,7 +32,7 @@ impl Fields {
         let range = u128::from(range);
         let value = self.value.checked_rem(range)?;
         self.value /= range;
-        self.unit *= range;
+        self.unit = self.unit.checked_mul(range)?;
         u16::try_from(value).ok()
     }
 
@@ -195,18 +198,67 @@ impl Visible {
     }
 }
 
+// 原相邻矩形占 0..=98，原位移占 108..=123。新格式只为有参考的切片分配保留号。
+// key 位保持为 0。旧格式遇到新号拒绝，禁止当作普通 H.264 或关键帧解释。
+#[derive(Clone, Copy)]
+struct Tag {
+    nal: u8,
+    axis: u8,
+    band: bool,
+}
+
+impl Tag {
+    fn extended(nal: u8, axis: u8) -> Option<u8> {
+        let first = match nal >> 5 {
+            1 => 99,
+            2 => 103,
+            3 => 124,
+            _ => return None,
+        };
+        Some(first + axis)
+    }
+
+    fn read(code: u8, format: ProofFormat) -> Option<Self> {
+        let code = code.checked_sub(0x80)?;
+        let (reference, axis, band) = match code {
+            108..=123 => ((code - FIRST) / 4, (code - FIRST) % 4, false),
+            99..=106 if format == ProofFormat::StationaryBand => {
+                (1 + (code - 99) / 4, (code - 99) % 4, true)
+            }
+            124..=127 if format == ProofFormat::StationaryBand => (3, code - 124, true),
+            _ => return None,
+        };
+        Some(Self {
+            nal: reference << 5 | 1,
+            axis,
+            band,
+        })
+    }
+}
+
 impl Hint {
-    pub(super) fn pack_motion(self, proof: Visible, frame: &mut [u8]) -> Option<()> {
+    pub(super) fn pack_motion(
+        self,
+        proof: Visible,
+        band: Option<Band>,
+        frame: &mut [u8],
+    ) -> Option<()> {
         let (header, data) = FrameHeader::parse(frame).ok()?;
         let &[0, 0, 0, 1, nal, _, ..] = data else {
             return None;
         };
-        // 仅无 forbidden_zero_bit 的非 IDR 切片。保留 nal_ref_idc。
         if header.codec != Codec::H264 || header.key || nal & 0x9f != 1 || self.qp > 51 {
             return None;
         }
-        let (axis, value) = proof.encode(header.width, header.height)?;
-        let code = FIRST + (nal >> 5) * 4 + axis;
+        let (axis, original) = proof.encode(header.width, header.height)?;
+        let extended = band.and_then(|b| {
+            Some((
+                Tag::extended(nal, axis)?,
+                b.encode(proof, (header.width, header.height))?,
+            ))
+        });
+        // 横带不能无损表示时，只发送原位移证明。旧证明允许向外扩大遮挡。
+        let (code, value) = extended.unwrap_or((FIRST + (nal >> 5) * 4 + axis, original));
         let bytes = value.to_be_bytes();
         let prefix = frame.get_mut(..PREFIX)?;
         prefix.get_mut(2..)?.copy_from_slice(bytes.get(7..)?);
@@ -216,37 +268,46 @@ impl Hint {
         Some(())
     }
 
-    // 只有完整且合法的增量前缀才依赖前一帧的尺寸。普通帧和异常帧仍走严格帧头校验。
-    fn motion_tag(frame: &[u8]) -> Option<(u8, u8)> {
+    fn motion_tag(frame: &[u8], format: ProofFormat) -> Option<(Tag, u8)> {
         let &[codec, key, ..] = frame else {
             return None;
         };
-        let tag = codec.checked_sub(0x80 | FIRST)?;
         let qp = (key & 0x7f) >> 1;
-        (tag < 16 && key & 0x81 == 0x80 && qp <= 51 && frame.len() > PREFIX).then_some((tag, qp))
+        let tag = Tag::read(codec, format)?;
+        (key & 0x81 == 0x80 && qp <= 51 && frame.len() > PREFIX).then_some((tag, qp))
     }
 
-    pub(crate) fn needs_reference_size(frame: &[u8]) -> bool {
-        Self::motion_tag(frame).is_some()
+    pub(crate) fn needs_reference_size(frame: &[u8], format: ProofFormat) -> bool {
+        Self::motion_tag(frame, format).is_some()
     }
 
-    pub(crate) fn unpack_frame(frame: &mut [u8], reference: Option<(u16, u16)>) -> Option<Self> {
-        let Some((tag, qp)) = Self::motion_tag(frame) else {
+    pub(crate) fn unpack_frame(
+        frame: &mut [u8],
+        reference: Option<(u16, u16)>,
+        format: ProofFormat,
+    ) -> Option<Self> {
+        let Some((tag, qp)) = Self::motion_tag(frame, format) else {
             return Self::unpack(frame);
         };
         let (w, h) = reference?;
         let mut bytes = [0u8; 16];
         bytes.get_mut(7..)?.copy_from_slice(frame.get(2..PREFIX)?);
-        let visible = Visible::decode(u128::from_be_bytes(bytes), tag & 3, (w, h))?;
+        let word = u128::from_be_bytes(bytes);
+        let (visible, band) = if tag.band {
+            let (visible, band) = Band::decode((w, h), tag.axis, word)?;
+            (visible, Some(band))
+        } else {
+            (Visible::decode(word, tag.axis, (w, h))?, None)
+        };
         let [a, b] = w.to_be_bytes();
         let [c, d] = h.to_be_bytes();
-        let nal = ((tag >> 2) << 5) | 1;
+        let nal = tag.nal;
         frame
             .get_mut(..PREFIX)?
             .copy_from_slice(&[1, 0, a, b, c, d, 0, 0, 0, 1, nal]);
         Some(Self {
             qp,
-            proof: Proof::Moved(visible),
+            proof: Proof::Moved(visible, band),
         })
     }
 }
@@ -277,7 +338,7 @@ mod tests {
         };
         let hint = Hint {
             qp: 35,
-            proof: Proof::Moved(Visible { motion, exclude }),
+            proof: Proof::Moved(Visible { motion, exclude }, None),
         };
         hint.pack(&mut bytes);
         (bytes, hint)
@@ -328,11 +389,12 @@ mod tests {
             for exclude in [None, Some(patch)] {
                 let (mut bytes, hint) = encoded(dx, dy, exclude);
                 assert_eq!(bytes.len(), payload().len());
-                let decoded = Hint::unpack_frame(&mut bytes, Some((320, 241))).unwrap();
+                let decoded =
+                    Hint::unpack_frame(&mut bytes, Some((320, 241)), ProofFormat::Motion).unwrap();
                 assert_eq!(bytes, payload());
                 assert_eq!(decoded.qp, hint.qp);
                 match (decoded.proof, hint.proof) {
-                    (Proof::Moved(a), Proof::Moved(b)) => {
+                    (Proof::Moved(a, None), Proof::Moved(b, None)) => {
                         assert_eq!(a.motion, b.motion);
                         if let Some(excluded) = b.exclude {
                             let safe = a.exclude.unwrap();
@@ -379,8 +441,175 @@ mod tests {
             (valid, Some((0, 3))),
         ] {
             let original = bytes.clone();
-            assert_eq!(Hint::unpack_frame(&mut bytes, reference), None);
+            assert_eq!(
+                Hint::unpack_frame(&mut bytes, reference, ProofFormat::Motion),
+                None
+            );
             assert_eq!(bytes, original);
+        }
+    }
+
+    fn stationary(dx: i32, dy: i32, band: Band) -> Hint {
+        let motion = Motion {
+            x: 8,
+            y: 8,
+            width: 128,
+            height: 128,
+            dx,
+            dy,
+        };
+        let exclude = Some(Exclusion {
+            left: 32,
+            top: 32,
+            right: 96,
+            bottom: 96,
+        });
+        Hint {
+            qp: 42,
+            proof: Proof::Moved(Visible { motion, exclude }, Some(band)),
+        }
+    }
+
+    #[test]
+    fn opt_in_header_round_trips_each_axis_and_reference_without_changing_length() {
+        for (dx, dy) in [(8, 0), (-8, 0), (0, 8), (0, -8)] {
+            for nal in [0x21, 0x41, 0x61] {
+                for band in [
+                    Band {
+                        top: 32,
+                        bottom: 80,
+                    },
+                    Band {
+                        top: 72,
+                        bottom: 96,
+                    },
+                    Band {
+                        top: 32,
+                        bottom: 96,
+                    },
+                ] {
+                    let original = FrameHeader {
+                        codec: Codec::H264,
+                        key: false,
+                        width: 320,
+                        height: 241,
+                    }
+                    .frame(&[0, 0, 0, 1, nal, 7]);
+                    let mut wire = original.clone();
+                    let hint = stationary(dx, dy, band);
+                    hint.pack(&mut wire);
+                    assert_eq!(wire.len(), original.len());
+                    assert!(Hint::needs_reference_size(
+                        &wire,
+                        ProofFormat::StationaryBand
+                    ));
+                    assert!(!Hint::needs_reference_size(&wire, ProofFormat::Motion));
+                    let packed = wire.clone();
+                    for (size, format) in [
+                        (None, ProofFormat::StationaryBand),
+                        (Some((0, 1)), ProofFormat::StationaryBand),
+                        (Some((320, 241)), ProofFormat::Motion),
+                    ] {
+                        assert_eq!(Hint::unpack_frame(&mut wire, size, format), None);
+                        assert_eq!(wire, packed);
+                    }
+                    assert_eq!(
+                        Hint::unpack_frame(
+                            &mut wire,
+                            Some((320, 241)),
+                            ProofFormat::StationaryBand
+                        ),
+                        Some(hint)
+                    );
+                    assert_eq!(wire, original);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unrepresentable_detail_keeps_only_the_conservative_motion() {
+        let hint = stationary(
+            8,
+            0,
+            Band {
+                top: 32,
+                bottom: 80,
+            },
+        );
+        let mut wire = FrameHeader {
+            codec: Codec::H264,
+            key: false,
+            width: 320,
+            height: 241,
+        }
+        .frame(&[0, 0, 0, 1, 1, 7]);
+        hint.pack(&mut wire);
+        let decoded =
+            Hint::unpack_frame(&mut wire, Some((320, 241)), ProofFormat::StationaryBand).unwrap();
+        assert!(matches!(decoded.proof, Proof::Moved(_, None)));
+        let (mut legacy, _) = encoded(12, 0, None);
+        assert!(
+            Hint::unpack_frame(&mut legacy, Some((320, 241)), ProofFormat::StationaryBand)
+                .is_some()
+        );
+        let mut invalid = payload();
+        hint.pack(&mut invalid);
+        invalid.get_mut(2..PREFIX).unwrap().fill(255);
+        let before = invalid.clone();
+        assert_eq!(
+            Hint::unpack_frame(&mut invalid, Some((320, 241)), ProofFormat::StationaryBand),
+            None
+        );
+        assert_eq!(invalid, before);
+    }
+
+    #[test]
+    fn unknown_prefix_and_non_slice_leave_the_input_untouched() {
+        let hint = stationary(
+            -8,
+            0,
+            Band {
+                top: 32,
+                bottom: 64,
+            },
+        );
+        for body in [[0, 0, 1, 0, 0x61, 7], [0, 0, 0, 1, 0x65, 7]] {
+            let mut original = FrameHeader {
+                codec: Codec::H264,
+                key: false,
+                width: 320,
+                height: 241,
+            }
+            .frame(&body);
+            let before = original.clone();
+            hint.pack(&mut original);
+            assert_eq!(before, original);
+        }
+        assert!(!Hint::needs_reference_size(
+            &[],
+            ProofFormat::StationaryBand
+        ));
+        for band in [
+            Band {
+                top: 40,
+                bottom: 72,
+            },
+            Band {
+                top: 24,
+                bottom: 96,
+            },
+            Band {
+                top: 32,
+                bottom: 104,
+            },
+        ] {
+            let mut frame = payload();
+            stationary(8, 0, band).pack(&mut frame);
+            let decoded =
+                Hint::unpack_frame(&mut frame, Some((320, 241)), ProofFormat::Motion).unwrap();
+            assert!(matches!(decoded.proof, Proof::Moved(_, None)));
+            assert_eq!(frame, payload());
         }
     }
 }

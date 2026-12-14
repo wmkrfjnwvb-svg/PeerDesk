@@ -8,6 +8,8 @@ rust-version.workspace = true
 publish = false
 
 [features]
+# 仅用于两端明确开启 --temporal 的 H.264 仿真。
+h264-stationary-band = []
 h264-quiet-retry = []
 h264-quiet-window = ["h264-quiet-retry"]
 h264-head-gap = ["h264-quiet-window"]

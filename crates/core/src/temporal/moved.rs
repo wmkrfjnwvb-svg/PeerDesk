@@ -6,7 +6,7 @@ use crate::screen::Screen;
 use std::sync::Arc;
 
 impl Visible {
-    fn origin(self, x: u16, y: u16) -> Option<(u16, u16)> {
+    fn origin(self, x: u16, y: u16, stationary: bool) -> Option<(u16, u16)> {
         let m = self.motion;
         let columns = m.x..m.x.checked_add(m.width)?;
         let rows = m.y..m.y.checked_add(m.height)?;
@@ -17,7 +17,7 @@ impl Visible {
             .exclude
             .is_some_and(|r| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
         {
-            return None;
+            return stationary.then_some((x, y));
         }
         let a = u16::try_from(i32::from(x) - m.dx).ok()?;
         let b = u16::try_from(i32::from(y) - m.dy).ok()?;
@@ -115,9 +115,9 @@ impl Anchor {
         hint: Hint,
         rgb: &Screen,
     ) -> Option<Arc<Screen>> {
-        let mapping = match hint.proof {
-            Proof::Moved(proof) => Some(proof),
-            Proof::Whole(_) => None,
+        let (mapping, band) = match hint.proof {
+            Proof::Moved(proof, band) => (Some(proof), band),
+            Proof::Whole(_) => (None, None),
             Proof::Adjacent(_) => return None,
         };
         let uniform = *self.quality.first()?;
@@ -142,6 +142,7 @@ impl Anchor {
         let current = Quality::new(hint.qp);
         let offset = |x: u16, y: u16| u32::from(y) * u32::from(width) + u32::from(x);
         for y in 0..rgb.height() {
+            let stationary = band.is_some_and(|b| b.contains(y));
             for pair in points.windows(2) {
                 let &[mut x, end] = pair else {
                     return None;
@@ -149,7 +150,7 @@ impl Anchor {
                 if x == end {
                     continue;
                 }
-                let source = mapping.map_or(Some((x, y)), |m| m.origin(x, y));
+                let source = mapping.map_or(Some((x, y)), |m| m.origin(x, y, stationary));
                 let Some((a, b)) = source else {
                     Run::append(&mut output.runs, offset(end, y), current);
                     continue;
