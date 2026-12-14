@@ -183,7 +183,12 @@ mod tests {
         let data = csv.lines().nth(1).unwrap();
         assert!(data
             .starts_with("110,false,true,false,false,true,false,encoding,true,true,true,false,"));
-        assert!(data.ends_with(",72"));
+        assert!(csv
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(",queued_bytes,input_slot_busy,awaiting_input_receipt"));
+        assert!(data.ends_with(",72,false,false"));
         assert_eq!(tx.frame_demand(true), demand);
     }
 
