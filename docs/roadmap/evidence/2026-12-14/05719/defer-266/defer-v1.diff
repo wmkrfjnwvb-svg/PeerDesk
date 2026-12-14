@@ -1,0 +1,7 @@
+ms-05719 seed=1 probe_bytes 108000 → 117600
+ms-05719 seed=1 rate_cuts 25 → 31
+ms-05719 seed=1 rate_deep_cuts 1 → 3
+ms-05719 seed=1 picture_latency_p50_ms 28.9 → 29.7
+ms-05719 seed=1 frames 553 → 531
+ms-05719 seed=1 sharp_ms[11] 8 → 14
+6 项退化，拒绝通过

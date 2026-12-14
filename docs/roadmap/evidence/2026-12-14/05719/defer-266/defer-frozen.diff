@@ -1,0 +1,6 @@
+ms-05719 seed=1 sent_bytes 6625735 → 6672745
+ms-05719 seed=1 probe_bytes 58800 → 117600
+ms-05719 seed=1 rate_deep_cuts 1 → 3
+ms-05719 seed=1 frames 534 → 531
+ms-05719 seed=1 sharp_ms[5] 13 → 14
+5 项退化，拒绝通过
