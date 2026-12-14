@@ -13,6 +13,7 @@ pub struct Departures {
     batches: Vec<Batch>,
     attempts: Vec<Attempt>,
     arrivals: Vec<(u32, Time)>,
+    pub(crate) measures: Vec<peerdesk_core::estimator::FrameMeasure>,
     pub receipts: crate::frame_path::receipts::Receipts,
 }
 
@@ -43,6 +44,41 @@ struct Attempt {
 }
 
 impl Departures {
+    /// 逐次输出帧和探测的实际估计决定。两端分别取跨度，不相减两端时钟。
+    pub fn write_measures(&self, mut out: impl Write) -> io::Result<()> {
+        fn span(first: Option<Time>, last: Option<Time>) -> String {
+            first.zip(last).map_or_else(
+                || "NA".to_owned(),
+                |(start, end)| end.since(start).to_string(),
+            )
+        }
+        writeln!(out,"at_us,probe,id,sent,arrived,lost,bytes,send_us,recv_us,pace_bytes_per_s,jitter_us,verdict,sample_bps,stretch_us,capacity_before_bps,capacity_after_bps,rate_after_bps")?;
+        for m in &self.measures {
+            writeln!(
+                out,
+                "{},{},{},{},{},{},{},{},{},{},{},{:?},{},{},{},{},{}",
+                m.at.micros(),
+                m.probe,
+                m.id,
+                m.sent,
+                m.arrived,
+                m.lost,
+                m.bytes,
+                span(m.first_send, m.last_send),
+                span(m.first_recv, m.last_recv),
+                m.pace_bytes_per_s,
+                m.jitter_us,
+                m.verdict,
+                m.sample_bps,
+                m.stretch_us,
+                m.capacity_before_bps,
+                m.capacity_after_bps,
+                m.rate_after_bps
+            )?;
+        }
+        out.flush()
+    }
+
     pub(crate) fn opportunity(
         &mut self,
         at: Time,

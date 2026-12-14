@@ -1966,9 +1966,9 @@ impl Journal {
     }
 
     /// 取走码率控制测完的帧和探测组，各记一条测量（仿真的时间原点是 0，时间直接是微秒）。
-    fn measures(&mut self, tx: &mut MediaSender) {
-        for m in tx.take_measures() {
-            self.push(m.at, &Record::Measure(record::Measure::from_frame(&m)));
+    fn measures(&mut self, measured: &[peerdesk_core::estimator::FrameMeasure]) {
+        for m in measured {
+            self.push(m.at, &Record::Measure(record::Measure::from_frame(m)));
         }
     }
 

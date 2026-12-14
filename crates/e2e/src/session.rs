@@ -1429,10 +1429,19 @@ impl<'a> Pair<'a> {
     /// 记录里写测量和决定（只在记录时有用，只读发送端、不改它的行为）。`last` 为真是会话收尾，决定一律取走；
     /// 否则开了跟踪（`trace_events`）时决定留给跟踪取，免得抢走它的内容。
     fn drain_journal(&mut self, last: bool) {
+        let departures = self.frame_path.as_mut().and_then(|p| p.departures.as_mut());
+        if self.journal.is_none() && departures.is_none() {
+            return;
+        }
+        // 测量日志只能从控制器取一次。同时记录时，二进制记录和 CSV 共用这一批。
+        let measured = self.tx.take_measures();
+        if let Some(log) = departures {
+            log.measures.extend_from_slice(&measured);
+        }
         let Some(j) = self.journal.as_mut() else {
             return;
         };
-        j.measures(&mut self.tx);
+        j.measures(&measured);
         if last || !self.trace_events {
             j.decisions(&self.tx.take_timed_events());
         }
@@ -2011,6 +2020,32 @@ mod tests {
                 .departures
                 .as_ref()
                 .unwrap();
+            // 同时开逐包追踪和会话记录时，同一测量也只结算一次，两个观察者都能收到。
+            let mut samples = Vec::new();
+            log.write_measures(&mut samples).unwrap();
+            let csv = String::from_utf8(samples).unwrap();
+            let lines = csv.lines().skip(1).collect::<Vec<_>>();
+            assert!(!lines.is_empty());
+            let (recorded, bytes) = run_recorded(&s).unwrap();
+            assert_eq!(fingerprint(&recorded), fingerprint(&plain));
+            let record = record::Recording::parse(&bytes).unwrap();
+            let mut copy = Vec::new();
+            recorded
+                .frame_path
+                .unwrap()
+                .departures
+                .unwrap()
+                .write_measures(&mut copy)
+                .unwrap();
+            assert_eq!(copy, csv.as_bytes());
+            assert_eq!(record.measures().count(), lines.len());
+            for (line, (t, m)) in lines.into_iter().zip(record.measures()) {
+                let cols: Vec<_> = line.split(',').collect();
+                assert_eq!(cols[0], t.to_string());
+                assert_eq!(cols[1], m.probe.to_string());
+                assert_eq!(cols[2], m.id.to_string());
+                assert_eq!(cols.last().unwrap(), &m.rate_after_bps.to_string());
+            }
             let mut raw = Vec::new();
             log.debug.write(&mut raw).unwrap();
             let rows = String::from_utf8(raw).unwrap();
