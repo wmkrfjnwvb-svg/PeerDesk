@@ -252,6 +252,7 @@ pub struct HeadGap {
     last: Option<(u32, u32)>,
     gap: bool,
     used: bool,
+    reserved: Option<(Fragment, Time)>,
 }
 
 impl HeadGap {
@@ -264,12 +265,28 @@ impl HeadGap {
             if previous != floor {
                 self.gap = false;
                 self.used = false;
+                self.reserved = None;
             } else {
                 self.gap |= step > 1;
             }
         }
         self.last = Some((seq, floor));
         self.gap && !self.used
+    }
+
+    fn protect(&mut self, id: Fragment, last: Time) {
+        self.used = true;
+        self.reserved = Some((id, last));
+    }
+
+    fn honor(&mut self, id: Fragment, sent: Time, round: &mut Round) {
+        let Some((key, origin)) = self.reserved else {
+            return;
+        };
+        if key == id && round.now.since(origin) >= round.wait_us && sent < round.now {
+            round.wait_us = round.wait_us.min(round.now.since(sent));
+            self.reserved = None;
+        }
     }
 
     pub(super) fn consider(
@@ -280,7 +297,9 @@ impl HeadGap {
         tx: &super::MediaSender,
         round: &mut Round,
     ) {
-        if !self.observe(seq, floor) {
+        let previous = self.last;
+        let early = self.observe(seq, floor);
+        if previous == self.last {
             return;
         }
         let [id] = requests.missing.as_slice() else {
@@ -298,6 +317,10 @@ impl HeadGap {
         let Some(Some(last)) = tx.resent.get(id) else {
             return;
         };
+        if !early {
+            self.honor(*id, *last, round);
+            return;
+        }
         if !round.in_early_window(first.published, *last) {
             return;
         }
@@ -314,7 +337,7 @@ impl HeadGap {
         // 只有这一个被点名的缺口。上次补片已交网，仍经过原额度和计费。
         if frame.packets.get(usize::from(id.1)).is_some() {
             round.wait_us = round.wait_us.div_ceil(2);
-            self.used = true;
+            self.protect(*id, *last);
         }
     }
 }
@@ -331,6 +354,20 @@ impl Round {
 #[cfg(test)]
 mod gap_tests {
     use super::*;
+
+    #[test]
+    fn an_early_attempt_keeps_only_the_original_fragments_next_opportunity() {
+        let mut h = HeadGap::default();
+        h.protect((8, 2), Time(200));
+        let mut r = Round::new(Time(250), 2_000_000, 50, 0);
+        h.honor((8, 1), Time(235), &mut r);
+        assert_eq!(r.wait_us, 50);
+        h.honor((8, 2), Time(235), &mut r);
+        assert_eq!(r.wait_us, 15);
+        let mut next = Round::new(Time(275), 2_000_000, 50, 0);
+        h.honor((8, 2), Time(250), &mut next);
+        assert_eq!(next.wait_us, 50);
+    }
 
     #[test]
     fn only_a_gap_at_an_unchanged_boundary_counts_once() {
