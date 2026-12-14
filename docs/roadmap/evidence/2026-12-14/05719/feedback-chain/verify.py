@@ -35,10 +35,18 @@ def equivalent(reference, trial):
 
 
 def lost(reference, trial):
-    return {
-        (r.split()[1].split("=")[1], r.split()[2])
-        for r in PAIRED["regressions"](subset(reference, trial), trial)
+    # 同一个种子在不同网络世界中反复出现。用严格比较器的世界键保留身份。
+    failures = {
+        (key, report.split(" seed=", 1)[1].split()[1])
+        for key, row in trial.items()
+        for report in PAIRED["regressions"]({key: reference[key]}, {key: row})
     }
+    require(
+        len(failures)
+        == sum(1 for _ in PAIRED["regressions"](subset(reference, trial), trial)),
+        "退步项合并或遗漏",
+    )
+    return failures
 
 
 def check_events():
