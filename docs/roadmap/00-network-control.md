@@ -1,5 +1,7 @@
 # H.264 远程桌面网络控制的职责边界
 
+后续拆分以 [H.264 网络控制职责与故障归属](00-h264-ownership.md) 的读写表和事件次序为准。本文保留场景、旧实现与设计背景。
+
 2026-12-13 · [实验进度与复验](00-network-lab.md) · [P0 和 P1 门槛](00-network-next.md) · [参数与证据审计](00-h264-control-audit.md)
 
 [H.264 算法图和逐帧调试](00-h264-debug-map.md)覆盖从采集准入到确认和实显的判断。可用实际帧号导出逐事件日志和 Mermaid 时序图。参见[测量、采用和恢复的分界](00-delivery-control.md)、[首份请求对补发顺序的影响](00-first-nack.md)与[补片选择](../../crates/core/src/media/repair.rs)。
