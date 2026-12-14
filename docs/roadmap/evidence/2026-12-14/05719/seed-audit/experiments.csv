@@ -1,0 +1,14 @@
+mode,frozen,unchanged_failures,removed,new_failed_metrics,vs_current_worse,vs_current_better,vs_v1_worse,identical_current_fingerprint
+now,136,136,0,0,0,0,0,12
+arrival,134,126,10,8,24,21,24,10
+gate,136,136,0,0,0,0,0,12
+gatearrival,134,126,10,8,24,21,24,10
+both,125,74,62,51,127,131,122,0
+countsarrival,103,57,79,46,122,137,117,0
+allow,21,13,123,8,118,139,111,0
+historical,1,0,136,1,116,140,109,0
+first,110,74,62,36,103,153,100,0
+rest,128,96,40,32,97,109,93,0
+firstallow,102,66,70,36,138,120,134,0
+plain,0,0,136,0,115,140,108,0
+fixed,0,0,136,0,115,140,108,0
