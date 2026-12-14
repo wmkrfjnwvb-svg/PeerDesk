@@ -111,3 +111,42 @@ bash "$u/replay.sh"
 ```
 
 `verify.py` 验证四组逐列等价的结果、超时身份、分组、计费和交叉差距。original、ingress、ledger、current 分别取自 4c7e0fc、f7fd65a、70a604a、f0510af。完整复跑还会比较 7aebb4b 与 70a604a 的 [144 份轨迹摘要](evidence/2026-12-14/05719/feedback-chain/traces.csv)，并以实际运行重新生成事件表和 12 场负对照。只排除批量运行的 wall_ms 和编码日志中 setup_us、first_us、retry_us 三个实机耗时。保留仿真时钟、输入、事件顺序、内容指纹和所有计费。复跑使用提交自带的原始世界。不得把负对照作为发布输入。
+## 分构建验收与交接
+
+入口为[全量分组复算](evidence/2026-12-14/05719/feedback-chain/suite.py)和[静止前景实验](00-h264-stationary-band.md)。本分支未合入 v1-codex。不要把实验开关的历史成绩用于默认客户端。
+
+|运行|逐项对 v1 退 / 进|历史冻结退步|校验|
+|---|---:|---:|---|
+|[默认 9f1f966](evidence/2026-12-14/05719/feedback-chain/default-planned-144.csv) 与 [默认 310367b](evidence/2026-12-14/05719/feedback-chain/default-144.csv)|0 / 0|798|默认 bench-ms144.sh 严格检查返回 1。两次运行除耗时外逐列一致|
+|[双开关 9f1f966](evidence/2026-12-14/05719/feedback-chain/planned-144.csv) 与 [双开关 7aebb4b](evidence/2026-12-14/05719/feedback-chain/reference-144.csv)|0 / 69|776|均启用 --temporal，和拆分前双开关归档除耗时外一致|
+|[双开关加横带 310367b](evidence/2026-12-14/05719/feedback-chain/band/trial-144.csv)|0 / 69|774|与上行直接比较改善 9 项，降低 0 项。新增解决 2 项冻结差距|
+
+主对照按[原回放记录](../../crates/e2e/bench/mmsys-startup/observations/replay-4fc78650/README.md)对应的 ms144.csv 执行，和前轮采用同一套索引。默认构建对主对照有 54 个指纹不同，其他列除 wall_ms 完全一致。另从拆分前的 4c7e0fc 干净归档对[这 54 场](evidence/2026-12-14/05719/feedback-chain/default-before-54.csv)用默认参数重跑，逐列核查包括指纹在内的全部字段，除运行耗时外与两次默认构建一致。这 54 个差异在本轮之前已存在。与独立的两处实验画质指纹分开核算。
+
+```bash
+u=docs/roadmap/evidence/2026-12-14/05719/feedback-chain
+python3 -B "$u/suite.py"
+python3 -B "$u/verify.py" "$u/reference-144.csv"
+python3 -B "$u/band/check.py" "$u/band/trial-144.csv"
+python3 -I scripts/paired_frame_display.py "$u/default-frames.csv.gz" "$u/temporal-frames.csv.gz"
+python3 -I scripts/paired-compare.py "$u/reference-144.csv" "$u/band/trial-144.csv" --strict
+python3 -I scripts/paired-compare.py crates/e2e/bench/ms144/baseline.csv "$u/band/trial-144.csv" --strict
+```
+
+末条命令应拒绝通过。要复跑默认构建，在 310367b 上按 `JOBS=3 bash scripts/bench-ms144.sh`。只重跑拆分前 54 场时，先在当前仓库根目录提取下列输入，再到临时目录构建。保留原始结果，不覆盖冻结表。
+
+```bash
+out=$(mktemp -d)
+git archive 4c7e0fce6169bc3dae0ba8ca0f7e0acb9e58acb2 | tar -xf - -C "$out"
+mapfile -t cases < <(awk -F, 'NR>1 {print "crates/e2e/bench/ms144/worlds/"$1".world"}' "$u/default-before-54.csv")
+(
+  cd "$out"
+  export CARGO_TARGET_DIR="$out/target" CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+  cargo build --locked --release -p peerdesk-e2e --example batch
+  target/release/examples/batch --jobs 4 --out results.csv "${cases[@]}"
+)
+```
+
+- 310367b 核心库默认及网络双开关各 681 项通过。双开关加横带的 E2E 库 123 项通过，3 项忽略。核心含测试 Clippy 拒绝警告，工作区格式通过。职责检查覆盖 27 模块 46 个输出，配套 12 项通过。大屏 Wi-Fi 的手动回归在 9f1f966 通过。
+- 按[首轮静止输入](00-network-next.md)复跑 8 个固定世界。默认显示 7 次回落，同源显示 0 次。逐次显示时序一致，68 次改善，216 次不变。加入横带后与已有同源实验逐帧和逐阶段完全一致。这个静止收益在本轮之前已经存在。
+- LLVM 单独插桩，7aebb4b 对 4c7e0fc 核心改动行命中 492/494，未命中为测试中应当不被调用的两处闭包。310367b 对 7aebb4b 的核心改动行，定向跑 temporal 与 media::tests 命中 421/425。单独跑核心库不包含其他包的覆盖，7aebb4b 核心全文件行覆盖 93.70%。本轮没有完成整个 workspace 的 99% 覆盖率门槛或硬件、多平台验收，未触发发布。

@@ -28,6 +28,7 @@ run() (
         "$bin/trace" --temporal --encode --departures "${worlds[seed]}" "$label/s$seed"
     done
     if [[ "$3" == full ]]; then
+        cp "$bin/trace" "$label/trace"
         "$bin/batch" --temporal --jobs "${JOBS:-4}" --out "$label-144.csv" "$dir"
     fi
 )
@@ -35,9 +36,15 @@ run() (
 run control "$flags" "${1:-line}"
 run trial "$flags,h264-stationary-band" "${1:-line}"
 python3 -B "$here/../verify.py" "$out/control.csv"
+python3 -B "$here/rank.py" "$out/control" > "$out/rank.csv"
+python3 -B "$here/rank.py" "$out/trial" | cmp - "$out/rank.csv"
+gzip -dc "$here/rank.csv.gz" | cmp - "$out/rank.csv"
 python3 -B "$here/compare.py" "$out/control" "$out/trial" >"$out/shown.csv"
 python3 -B "$here/check.py" "$out/trial.csv" "$out/shown.csv"
 if [[ "${1:-line}" == full ]]; then
     python3 -B "$here/../verify.py" "$out/control-144.csv"
+    python3 -B "$here/changed.py" "$out/control-144.csv" "$out/trial-144.csv" \
+        "$out/control/trace" "$out/trial/trace" "$out/cases" > "$out/changed.csv"
+    cmp "$out/changed.csv" "$here/changed.csv"
     python3 -B "$here/check.py" "$out/trial-144.csv"
 fi
