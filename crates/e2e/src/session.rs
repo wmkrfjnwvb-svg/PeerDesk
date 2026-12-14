@@ -538,7 +538,9 @@ impl<'a> Pair<'a> {
             #[cfg(feature = "h264-quiet-window")]
             quiet: Default::default(),
             #[cfg(feature = "h264-head-gap")]
-            head_gap: if cfg!(feature = "h264-head-growth") {
+            head_gap: if cfg!(feature = "h264-head-cost") {
+                peerdesk_core::media::repair::HeadGap::bounded_growth()
+            } else if cfg!(feature = "h264-head-growth") {
                 peerdesk_core::media::repair::HeadGap::on_growth()
             } else {
                 Default::default()

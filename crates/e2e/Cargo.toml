@@ -12,6 +12,7 @@ h264-quiet-retry = []
 h264-quiet-window = ["h264-quiet-retry"]
 h264-head-gap = ["h264-quiet-window"]
 h264-head-growth = ["h264-head-gap"]
+h264-head-cost = ["h264-head-growth"]
 
 [dependencies]
 peerdesk-core.workspace = true

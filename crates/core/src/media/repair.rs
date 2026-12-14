@@ -250,6 +250,7 @@ impl super::MediaSender {
 #[derive(Default, Debug)]
 pub struct HeadGap {
     by_growth: bool,
+    bounded: bool,
     last: Option<(u32, u32)>,
     gap: bool,
     used: bool,
@@ -266,9 +267,23 @@ impl HeadGap {
         }
     }
 
+    /// 只限制额外提前机会，往返到期后的正常请求不受影响。
+    #[must_use]
+    pub fn bounded_growth() -> Self {
+        Self {
+            bounded: true,
+            ..Self::on_growth()
+        }
+    }
+
+    fn can_duplicate(&self, fragment: usize, frame: usize) -> bool {
+        !self.bounded || fragment.saturating_mul(2) < frame
+    }
+
     pub fn reset(&mut self) {
         *self = Self {
             by_growth: self.by_growth,
+            bounded: self.bounded,
             ..Self::default()
         };
     }
@@ -360,7 +375,17 @@ impl HeadGap {
             return;
         }
         // 只有这一个被点名的缺口。上次补片已交网，仍经过原额度和计费。
-        if frame.packets.get(usize::from(id.1)).is_some() {
+        if let Some(packet) = frame.packets.get(usize::from(id.1)) {
+            // 按同一层的包体字节核算。Kept 只含原片，校验片不能扩大额外补发额度。
+            if self.bounded {
+                let original = frame
+                    .packets
+                    .iter()
+                    .fold(0usize, |sum, p| sum.saturating_add(p.body.len()));
+                if !self.can_duplicate(packet.body.len(), original) {
+                    return;
+                }
+            }
             round.wait_us = if self.by_growth {
                 round.now.since(*last)
             } else {
@@ -387,6 +412,22 @@ impl Round {
 #[cfg(test)]
 mod gap_tests {
     use super::*;
+
+    #[test]
+    fn speculative_second_copy_costs_less_than_repeating_the_whole_frame() {
+        // ms-05719/6 帧 83。首补片已经交网，计划提前再发同一片时必须计入首补。
+        let mut r = HeadGap::bounded_growth();
+        assert!(!r.can_duplicate(1194, 1194 + 787));
+        assert!(!r.can_duplicate(1194, 1194 * 2));
+        assert!(r.can_duplicate(787, 1194 + 787));
+        // 种子 1 帧 397 和种子 9 帧 381 的明确缺片仍有提前机会。
+        assert!(r.can_duplicate(1194, 1194 * 3 + 50));
+        assert!(r.can_duplicate(1194, 1194 * 4 + 44));
+        assert!(!r.can_duplicate(usize::MAX, usize::MAX));
+        r.reset();
+        assert!(!r.can_duplicate(1194, 1194 + 787));
+        assert!(HeadGap::on_growth().can_duplicate(1194, 1194 + 787));
+    }
 
     #[test]
     fn new_work_behind_the_same_hole_is_a_signal_only_after_actual_departure() {
