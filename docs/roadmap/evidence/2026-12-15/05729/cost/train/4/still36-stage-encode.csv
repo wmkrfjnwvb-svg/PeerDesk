@@ -1,0 +1,16 @@
+at_us,frame_id,outcome,kind,target,step_top,final_qp,final_bytes,step_accepted_bytes,step_stop,work,available_wire,center_bytes,reserve_bytes,estimated_wire
+0,1,encoded,Key,2332,NA,47,5277,NA,NA,NA,NA,NA,NA,NA
+99999,2,encoded,Key,2629,NA,51,14669,NA,NA,NA,NA,NA,NA,NA
+266664,3,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+299997,3,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+333330,3,encoded,Refine,2571,51,50,234,1525,budget,Drained,21481,1525,1525,2795
+366663,4,encoded,Refine,2375,50,49,469,1684,budget,Previous,21481,1684,1684,2954
+399996,5,encoded,Refine,2229,49,48,1873,1859,budget,Earlier,21481,1859,1859,3129
+433329,6,encoded,Refine,3676,48,47,3091,2052,budget,Previous,23947,2052,2052,3322
+466662,7,encoded,Refine,3533,47,46,5167,2266,budget,Earlier,23947,2266,2266,3536
+499995,8,encoded,Refine,2342,46,45,5387,2501,first_over_budget,Earlier,22107,2501,2501,3803
+566661,9,encoded,Refine,3321,45,44,6321,2762,budget,Previous,22818,2762,2762,4064
+666660,10,encoded,Refine,2381,44,43,8075,3049,first_over_budget,Drained,22953,3049,3049,4351
+699993,11,encoded,Refine,4360,43,42,5690,3366,budget,Previous,25929,3366,3366,4668
+866658,12,encoded,Refine,1356,42,41,7430,3716,first_over_budget,Partial,11676,3716,3716,5050
+933324,13,encoded,Refine,2006,41,40,9018,4103,first_over_budget,Previous,22253,5766,5766,7132
