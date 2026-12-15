@@ -302,6 +302,11 @@ impl EncodeTiming {
 
 /// 视频解码器。
 pub trait VideoDecoder: Send {
+    /// 输出像素确定属于本次输入的帧。异步、平台直显和无法核对归属时不得沿用旧图。
+    fn synchronous_pixels(&self) -> bool {
+        false
+    }
+
     /// 解一帧（不带帧头的码流）。返回解出的画面；`None` 表示这一帧没有可显示的新画面。
     fn decode(&mut self, header: &FrameHeader, data: &[u8]) -> Result<Option<&Screen>, Error>;
 

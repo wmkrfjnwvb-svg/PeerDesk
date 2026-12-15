@@ -178,6 +178,8 @@ impl CaptureStats {
 struct State {
     /// 最新的一帧。
     latest: Option<Frame>,
+    /// 最近一次发布首帧时的变化计数，同帧一起在锁内切换。
+    generation: u64,
     /// 变化计数：`latest` 每换一次加一，第一帧是 1。
     seq: u64,
     /// 会话换下来的旧画面，采集线程拿去复用。
@@ -272,6 +274,9 @@ impl Shared {
             let old = st.latest.replace(frame);
             st.seq = st.seq.saturating_add(1);
             st.stats.frames = st.seq;
+            if resumed {
+                st.generation = st.seq;
+            }
             (old, st.returned.take(), st.notify_session.clone())
         };
         self.wake.notify_all();
@@ -403,6 +408,7 @@ pub struct ScreenCapture {
     shared: Arc<Shared>,
     current: Option<Frame>,
     current_seq: u64,
+    current_generation: u64,
     thread: Option<JoinHandle<()>>,
     /// 上次写诊断日志时的统计（算这一秒的增量）。
     reported: CaptureStats,
@@ -451,6 +457,7 @@ impl ScreenCapture {
             shared,
             current: None,
             current_seq: 0,
+            current_generation: 0,
             thread: Some(thread),
             reported: CaptureStats::default(),
             _timer: timer,
@@ -464,6 +471,7 @@ impl ScreenCapture {
                 .unwrap_or_else(PoisonError::into_inner);
             me.current = st.latest.clone();
             me.current_seq = st.seq;
+            me.current_generation = st.generation;
             st.failed.take()
         };
         // 出错或超时时 `me` 在这里被丢弃，采集线程随之停止。
@@ -490,6 +498,7 @@ impl ScreenCapture {
         if let Some(latest) = fresh {
             let old = self.current.replace(latest);
             self.current_seq = st.seq;
+            self.current_generation = st.generation;
             if st.returned.is_none() {
                 st.returned = old;
             }
@@ -505,6 +514,10 @@ impl ScreenCapture {
 }
 
 impl ScreenSource for ScreenCapture {
+    fn capture_generation(&self) -> u64 {
+        self.current_generation
+    }
+
     fn frame(&mut self) -> Option<Frame> {
         self.refresh();
         self.current.clone()
@@ -819,13 +832,16 @@ mod tests {
         cap.on_new_frame(Arc::new(move || {
             let _ = tx.send(());
         }));
+        let previous = cap.capture_generation();
         push(&s, &[Step::WaitFails, Step::Idle]);
         drain(&s);
         assert!(rx.try_recv().is_err(), "还没有读到画面，不能通知会话");
         push(&s, &[Step::Color(1), Step::Color(1)]);
         drain(&s);
         assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(cap.capture_generation(), previous);
         assert_eq!(color(&mut cap), 1);
+        assert_ne!(cap.capture_generation(), previous);
         assert_eq!(cap.change_seq(), Some(2));
         assert_eq!(cap.stats().reopens, 1);
     }

@@ -2663,6 +2663,7 @@ pub struct DecodeJob {
 /// 解码线程上的解码器。自己也记着有没有失败过：失败之后、关键帧到来之前的帧都不解，
 /// 免得把接不上的帧交给解码器（接收端知道失败之前可能已经派出了几帧）。
 pub struct DecodeWorker {
+    display: crate::temporal::Presentation,
     decoder: Box<dyn VideoDecoder>,
     broken: bool,
 }
@@ -2681,6 +2682,7 @@ impl DecodeWorker {
     pub fn new(decoder: Box<dyn VideoDecoder>) -> Self {
         Self {
             decoder,
+            display: crate::temporal::Presentation::default(),
             broken: false,
         }
     }
@@ -2697,16 +2699,20 @@ impl DecodeWorker {
         if self.broken && !independent {
             return Err(Error::Inconsistent("之前的帧解码失败，等关键帧"));
         }
-        match self.decoder.decode_picture(&job.header, &job.data) {
-            Ok(picture) => {
-                self.broken = false;
-                Ok(picture)
-            }
-            Err(e) => {
-                self.broken = true;
-                Err(e)
+        let result = self.decoder.decode_picture(&job.header, &job.data);
+        self.broken = result.is_err();
+        if self.decoder.synchronous_pixels() && job.header.codec == Codec::H264 {
+            if let Ok(Some(picture)) = result {
+                return Ok(Some(self.display.show(
+                    job.frame_id,
+                    job.header.key,
+                    job.hint,
+                    picture,
+                )));
             }
         }
+        self.display = crate::temporal::Presentation::default();
+        result
     }
 }
 
@@ -2791,7 +2797,7 @@ impl MediaReceiver {
         self.enable_rgb_format(crate::temporal::ProofFormat::Motion);
     }
 
-    /// 仿真在收发两端显式选择相同的证明格式。切换时不能沿用旧会话尺寸。
+    /// 握手或仿真在收发两端选择相同的证明格式。切换时不能沿用旧会话尺寸。
     pub fn enable_rgb_format(&mut self, format: crate::temporal::ProofFormat) {
         if self.rgb_hints != Some(format) {
             self.rgb_reference = None;

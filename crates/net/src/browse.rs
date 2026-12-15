@@ -230,6 +230,7 @@ fn to_trash(path: &Path) -> Result<(), String> {
 }
 
 /// 回收站报错 → 给用户看的原因和办法（拒绝，不悄悄改成永久删除，所以要说清怎么办）。
+#[cfg(any(feature = "trash", test))]
 fn trash_failure_text(e: &dyn std::fmt::Display) -> String {
     format!(
         "回收站用不了（{e}）。可以先清理回收站或检查它的权限；确定不要了，也可以在确认框里选“永久删除”（删了找不回来）"

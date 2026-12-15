@@ -405,6 +405,17 @@ struct Watched {
 }
 
 impl ScreenSource for Watched {
+    fn picture_epoch(&self) -> Option<u64> {
+        if self.shared.kicked.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.inner.picture_epoch()
+    }
+
+    fn capture_generation(&self) -> u64 {
+        self.inner.capture_generation()
+    }
+
     fn frame(&mut self) -> Option<Frame> {
         if let Some(emitter) = self.announce.take() {
             emitter.send(HostEvent::Established);

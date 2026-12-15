@@ -71,6 +71,7 @@ pub(crate) fn session(identity: &Identity, policy: &Policy, auth: Auth) -> Sessi
             .with(Caps::AUDIO)
             .with(Caps::CLIPBOARD_FILES)
             .with(Caps::CLIPBOARD_PULL)
+            .with(Caps::H264_SAME_SOURCE)
             .with(Caps::FEC_RS)
             .with(Caps::HOST_STATS)
             .with(Caps::FILE_BROWSE)
@@ -1033,6 +1034,7 @@ mod tests {
         assert!(config.caps.has(Caps::FILE_OPS));
         assert!(config.caps.has(Caps::FILE_DIRS));
         assert!(config.caps.has(Caps::POWER));
+        assert!(config.caps.h264_proof().is_some());
     }
 
     #[test]

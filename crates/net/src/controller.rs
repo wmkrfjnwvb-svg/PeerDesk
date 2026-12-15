@@ -520,6 +520,9 @@ pub async fn run(
     let fec_name = if caps.has(Caps::FEC_RS) { "RS" } else { "XOR" };
     let mut media = MediaReceiver::detached(link.now(), opts.deadline_us);
     media.set_keyframe_grace(caps.common(Caps::H264) == Caps::H264);
+    if let Some(format) = caps.h264_proof() {
+        media.enable_rgb_format(format);
+    }
     // 双方都支持时在反馈里带到达报告（发送端的网络控制器用）
     media.set_reports(caps.has(Caps::TRANSPORT_CC));
     // 只看 PROBE_ID：控制端拿到的能力里第 24–26 位是被控端的系统，PROBE_TRAIN（第 24 位）在这边读不准

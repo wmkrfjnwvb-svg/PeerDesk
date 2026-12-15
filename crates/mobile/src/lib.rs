@@ -286,6 +286,7 @@ struct MobileEnv {
 /// 手机端控制端声明的能力。第一版不带剪贴板、声音、文件管理（界面还没有），其余和桌面端一样。
 fn caps() -> Caps {
     Caps::H264
+        .with(Caps::H264_SAME_SOURCE)
         .with(Caps::FEC_RS)
         .with(Caps::HOST_STATS)
         .with(Caps::VIEW_SIZE)
@@ -642,6 +643,11 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_can_unpack_negotiated_h264_proofs() {
+        assert!(caps().h264_proof().is_some());
+    }
 
     #[test]
     fn remote_end_keeps_the_peer_reason_and_local_stop_reports_cancelled() {

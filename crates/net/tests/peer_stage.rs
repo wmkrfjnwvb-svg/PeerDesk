@@ -94,6 +94,9 @@ impl VideoDecoder for ActualDecoder {
             _ => Ok(picture),
         }
     }
+    fn synchronous_pixels(&self) -> bool {
+        self.inner.synchronous_pixels()
+    }
     fn backend(&self) -> String {
         self.inner.backend()
     }
@@ -109,6 +112,15 @@ fn config(id: &Identity, policy: &Policy, caps: Caps) -> SessionConfig {
     }
 }
 async fn actual_session(mode: usize, stage_enabled: bool) -> TestResult {
+    with_proof_support(mode, stage_enabled, true, true).await
+}
+
+async fn with_proof_support(
+    mode: usize,
+    stage_enabled: bool,
+    host_new: bool,
+    viewer_new: bool,
+) -> TestResult {
     let policy = Policy::recommended();
     let hid = Identity::generate()?;
     let cid = Identity::generate()?;
@@ -124,6 +136,13 @@ async fn actual_session(mode: usize, stage_enabled: bool) -> TestResult {
     } else {
         base
     };
+    let advertised = |supported| {
+        if supported {
+            caps.with(Caps::H264_SAME_SOURCE)
+        } else {
+            caps
+        }
+    };
     let calls = Arc::new(AtomicUsize::new(0));
     let pictures = Arc::new(AtomicUsize::new(0));
     let shows = Arc::new(AtomicUsize::new(0));
@@ -132,7 +151,7 @@ async fn actual_session(mode: usize, stage_enabled: bool) -> TestResult {
     let p1 = Arc::clone(&pictures);
     let l1 = Arc::clone(&last);
     let mut options = HostOptions::new(
-        config(&hid, &policy, caps),
+        config(&hid, &policy, advertised(host_new)),
         30,
         std::env::temp_dir().join("peer-stage-feedback-test"),
     );
@@ -149,11 +168,13 @@ async fn actual_session(mode: usize, stage_enabled: bool) -> TestResult {
     ));
     let (_input_tx, input_rx) = tokio::sync::mpsc::channel(8);
     let options = ControllerOptions {
-        session: config(&cid, &policy, caps),
+        session: config(&cid, &policy, advertised(viewer_new)),
         deadline_us: 250_000,
         duration: Some(Duration::from_millis(1800)),
         clipboard: None,
-        on_established: None,
+        on_established: Some(controller::EstablishedHook(Arc::new(move |common, _| {
+            assert_eq!(common.h264_proof().is_some(), host_new && viewer_new);
+        }))),
         audio: None,
         on_quality: None,
         on_link: None,
@@ -287,7 +308,17 @@ async fn peer_stage_actual_h264_decode_error() -> TestResult {
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_stage_legacy_does_not_emit_stage_bytes() -> TestResult {
-    actual_session(0, false).await
+    with_proof_support(0, false, false, false).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_host_legacy_viewer_keeps_standard_header() -> TestResult {
+    with_proof_support(0, false, true, false).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_host_new_viewer_keeps_standard_header() -> TestResult {
+    with_proof_support(0, false, false, true).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

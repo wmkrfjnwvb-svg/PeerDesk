@@ -1,8 +1,10 @@
-//! H.264 同源恢复实验。仅协商后的两端才可使用紧凑头。
+//! H.264 同源恢复。仅协商后的两端才可使用紧凑头。
 mod detail;
 pub mod motion;
 mod motion_wire;
 mod moved;
+mod presentation;
+pub(crate) use presentation::Presentation;
 mod region;
 mod stationary;
 use crate::screen::Screen;
@@ -124,7 +126,7 @@ impl Hint {
 
     /// 双方均显式开启时复用 H.264 帧头的格式与帧型两字节，保留原尺寸和码流。
     /// 1sssssss rqqqqqqk。r=0 表示 s 为同源跨度，r=1 表示相邻增量的变化矩形。
-    /// q 为软件 QP，k 为关键帧位。区域格式须双方使用同一实验版本。
+    /// q 为软件 QP，k 为关键帧位。区域格式须双方协商同一版本。
     pub(crate) fn pack(self, frame: &mut [u8]) {
         if let Proof::Moved(proof, band) = self.proof {
             // 非标准起始码、空间不足或不合法的证明一律保留原始帧。
@@ -310,6 +312,39 @@ mod tests {
 
     fn gray(value: u32) -> Screen {
         Screen::new(2, 2, value * 0x010101)
+    }
+
+    #[test]
+    fn negotiated_display_repairs_a_coarse_key_and_preserves_native_delta() {
+        use crate::frame::{Nv12, Picture};
+        let picture = |y| {
+            Picture::Nv12(Arc::new(
+                Nv12::new(2, 2, vec![y, y, y, y, 128, 128]).unwrap(),
+            ))
+        };
+        let mut display = Presentation::default();
+        let fine = Hint {
+            proof: Proof::Whole(0),
+            qp: 12,
+        };
+        let coarse = Hint {
+            proof: Proof::Whole(1),
+            qp: 48,
+        };
+        let first = display.show(1, true, Some(fine), picture(100));
+        assert!(matches!(first, Picture::Nv12(_)));
+        let repaired = display.show(2, true, Some(coarse), picture(190));
+        assert!(matches!(repaired, Picture::Rgb(_)));
+        assert!(
+            repaired.to_screen().unwrap().pixels()[0]
+                < picture(130).to_screen().unwrap().pixels()[0]
+        );
+        let changed = display.show(3, false, Some(fine), picture(40));
+        assert!(matches!(changed, Picture::Nv12(_)));
+        let missing = display.show(4, true, None, picture(120));
+        assert!(matches!(missing, Picture::Nv12(_)));
+        let later = display.show(5, true, Some(coarse), picture(180));
+        assert!(matches!(later, Picture::Nv12(_)));
     }
 
     #[test]

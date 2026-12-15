@@ -11,15 +11,18 @@ use peerdesk_core::estimator::EstimatorKind;
 use peerdesk_core::file::FileMsg;
 use peerdesk_core::frame::Frame;
 use peerdesk_core::input::{InputEvent, InputReceiver, KeyState};
-use peerdesk_core::media::{encode_job, FrameJob, MediaSender, SenderConfig};
+use peerdesk_core::media::{encode_job, FrameJob, MediaSender, Outgoing, SenderConfig};
 use peerdesk_core::policy::ContentPolicy;
 use peerdesk_core::proto::{Caps, Channel, Control, Purpose, RejectReason};
 use peerdesk_core::reaction::{Busy, HostStamper};
 use peerdesk_core::session::{Session, SessionConfig, State};
+use peerdesk_core::temporal::{Hint, ProofFormat, Source};
 use peerdesk_core::time::Time;
 use peerdesk_core::trace::{Stage, TraceId, Tracer};
 use peerdesk_core::transport::Fec;
-use peerdesk_core::video::{Codec, EncodedFrame, TileEncoder, VideoEncoder};
+use peerdesk_core::video::{
+    Codec, EncodeTiming, EncodedFrame, FrameHeader, TileEncoder, VideoEncoder,
+};
 use peerdesk_media::H264Encoder;
 use tokio::sync::mpsc;
 
@@ -54,6 +57,17 @@ pub trait ScreenSource: Send {
     /// （按 [`Self::set_target_size`] 的尺寸），其他交 [`Frame::Rgb`]。
     fn frame(&mut self) -> Option<Frame>;
 
+    /// 当前授权和屏幕的代号。默认仅供会话内固定单屏、固定授权的来源。
+    /// 换屏或授权变化后不得复用旧号，撤权或无法确认归属时返回 `None`。
+    fn picture_epoch(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    /// 最近一次 `frame()` 交出画面的采集代号。同一授权、同一屏幕下重开采集时递增。
+    fn capture_generation(&self) -> u64 {
+        0
+    }
+
     /// 原始画面的尺寸（像素，例如 Retina 屏 2880×1800）；不知道时为 `None`（按交来的画面尺寸算）。
     fn native_size(&self) -> Option<(u16, u16)> {
         None
@@ -78,6 +92,33 @@ pub trait ScreenSource: Send {
     /// 会话马上去取、去编，不等下一个节拍。WebRTC 的桌面采集也是交来就编（采集回调直接进编码队列）。
     /// 不支持的来源不用管：会话照旧按节拍取。
     fn on_new_frame(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
+}
+
+/// 编码器、已排队的分片及补发缓存只属于同一屏幕和授权代。换代时一起结束。
+struct PictureSource {
+    inner: Box<dyn ScreenSource>,
+    epoch: Option<u64>,
+}
+
+impl PictureSource {
+    fn new(inner: Box<dyn ScreenSource>) -> Self {
+        Self {
+            epoch: inner.picture_epoch(),
+            inner,
+        }
+    }
+
+    fn current(&self) -> bool {
+        self.epoch.is_some() && self.inner.picture_epoch() == self.epoch
+    }
+
+    fn frame(&mut self) -> Result<Option<Frame>, &'static str> {
+        if !self.current() {
+            return Err(STOPPED_BY_HOST);
+        }
+        let frame = self.inner.frame();
+        self.current().then_some(frame).ok_or(STOPPED_BY_HOST)
+    }
 }
 
 /// 等下一个节拍，或者来源说有新画面了，先到先算。两者都不会丢：节拍错过了按 `Skip` 补一次，
@@ -238,6 +279,7 @@ impl HostOptions {
         self.power = None;
         self.session.caps = self.session.caps.common(
             Caps::H264
+                .with(Caps::H264_SAME_SOURCE)
                 .with(Caps::FEC_RS)
                 .with(Caps::VIEW_SIZE)
                 .with(Caps::TRANSPORT_CC)
@@ -250,6 +292,7 @@ impl HostOptions {
 /// 把发送队列里现在可以发的视频分片（和探测包）发出去。节奏器是唯一出口：发送速率由网络控制器给
 /// （老的估计器按 `PEERDESK_PACE` 开关）。每个发出的包记进发送历史，等到达报告对账。
 fn send_paced(
+    source: &PictureSource,
     link: &Link,
     pacer: &mut peerdesk_core::pacer::Pacer,
     pacing: bool,
@@ -259,6 +302,9 @@ fn send_paced(
     let bps = media.dispatch_bps(now, pacer, pacing);
     let batch = pacer.dispatch(now, bps);
     for o in batch.packets {
+        if !source.current() {
+            return Err(NetError::Closed(STOPPED_BY_HOST.to_owned()));
+        }
         let seq = link.send_flags(Channel::Video, o.flags, &o.body)?;
         media.on_packet_dispatched(link.now(), seq, &o, Some(batch.rate_bps));
     }
@@ -303,25 +349,113 @@ pub struct HostReport {
     pub trace: String,
 }
 
-/// 编码线程的任务：一帧任务、画面、画面是否变了、采集时间（会话的单调时钟，记录用）。
-type EncodeJob = (FrameJob, Frame, bool, Time);
-/// 编码线程交回的结果：任务、编码结果、整个任务的耗时、准备画面（转颜色、读回或显卡上拷贝）的耗时、分段计时，
-/// 以及任务里带来的“画面是否变了”和采集时间（原样带回，记录用）。
-type EncodeDone = (
-    FrameJob,
-    Result<(Option<EncodedFrame>, bool), peerdesk_core::Error>,
-    u64,
-    u64,
-    peerdesk_core::video::EncodeTiming,
-    bool,
-    Time,
-);
+/// 一帧任务、画面、是否变化、采集时间（会话的单调时钟）、画面所属采集代号。
+type EncodeJob = (FrameJob, Frame, bool, Time, u64);
+
+/// 证明和编码结果始终随原任务一起交回，不能拿已经更新的采集画面补算。
+struct EncodeDone {
+    job: FrameJob,
+    result: Result<(Option<EncodedFrame>, bool), peerdesk_core::Error>,
+    took: u64,
+    convert: u64,
+    timing: EncodeTiming,
+    changed: bool,
+    captured_at: Time,
+    hint: Option<Hint>,
+}
+
+impl EncodeDone {
+    /// 正常交付和自然结束的尾帧必须按同一证明和分片规则发送。
+    fn finish(
+        self,
+        media: &mut MediaSender,
+        now: Time,
+        journal: Option<&HostJournal>,
+    ) -> Result<Vec<Outgoing>, peerdesk_core::Error> {
+        media.set_encode_time(self.timing.busy_us(self.took), self.timing.hardware);
+        if self.timing.dropped {
+            media.encoder_dropped(now);
+        }
+        if let Some(j) = journal {
+            j.frame(
+                now,
+                frame_record(
+                    &self.job,
+                    self.took,
+                    &self.timing,
+                    encoded_info(&self.result),
+                    self.changed,
+                    now.since(self.captured_at),
+                ),
+            );
+        }
+        let (encoded, refine) = self.result?;
+        media.finish_with_hint(now, &self.job, encoded, refine, self.hint)
+    }
+}
+
+/// 只在本次会话的编码线程上保留上一幅源图，避免像素核对阻塞反馈和输入。
+struct RgbProof {
+    format: ProofFormat,
+    history: Option<((u16, u16), Source)>,
+}
+
+impl RgbProof {
+    fn new(format: ProofFormat) -> Self {
+        Self {
+            format,
+            history: None,
+        }
+    }
+
+    fn hint(
+        &mut self,
+        job: &FrameJob,
+        frame: &Frame,
+        timing: &EncodeTiming,
+        encoded: Option<&EncodedFrame>,
+    ) -> Option<Hint> {
+        // 硬件出队可能是前次任务，不能用码流读出的片 QP 替当前源图背书。
+        let Frame::Rgb(rgb) = frame else {
+            self.history = None;
+            return None;
+        };
+        if timing.hardware || timing.dropped {
+            self.history = None;
+            return None;
+        }
+        // 软件静止等待没有发布新帧，下一次仍可与上次实际发布的画面比较。
+        let encoded = encoded?;
+        let previous = self.history.take();
+        let size = peerdesk_core::scale::encode_size(frame.size(), job.scale_permille, job.view);
+        let header = FrameHeader {
+            codec: Codec::H264,
+            key: encoded.key,
+            width: size.0,
+            height: size.1,
+        };
+        if timing.qp != encoded.qp
+            || (timing.width, timing.height) != size
+            || !FrameHeader::parse(&encoded.payload)
+                .is_ok_and(|(h, data)| h == header && !data.is_empty())
+        {
+            return None;
+        }
+        let mut source = previous
+            .filter(|(last, _)| *last == size)
+            .map_or_else(|| Source::with_format(self.format), |(_, source)| source);
+        let hint = source.for_frame(job.frame_id, rgb, Some(encoded))?;
+        self.history = Some((size, source));
+        Some(hint)
+    }
+}
 
 /// 启动编码线程。编码要好几毫秒到几十毫秒，放在会话循环里会让输入和反馈排队等它。
 /// 任务通道关闭（会话结束）时线程退出。
 fn spawn_encoder(
     mut encoder: Box<dyn VideoEncoder>,
     backend: Arc<Mutex<String>>,
+    format: Option<ProofFormat>,
 ) -> (
     std::sync::mpsc::Sender<EncodeJob>,
     mpsc::UnboundedReceiver<EncodeDone>,
@@ -329,9 +463,19 @@ fn spawn_encoder(
     let (jobs, job_rx) = std::sync::mpsc::channel::<EncodeJob>();
     let (done_tx, done_rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
-        while let Ok((job, frame, changed, captured)) = job_rx.recv() {
+        let mut proof = None;
+        let mut last_generation = None;
+        while let Ok((job, frame, changed, captured_at, generation)) = job_rx.recv() {
+            if last_generation.replace(generation) != Some(generation) {
+                proof = format.map(RgbProof::new);
+            }
             let started = std::time::Instant::now();
             let result = encode_job(encoder.as_mut(), &job, &frame, changed);
+            let timing = encoder.timing();
+            let hint = proof.as_mut().and_then(|history| {
+                let (encoded, _) = result.as_ref().ok()?;
+                history.hint(&job, &frame, &timing, encoded.as_ref())
+            });
             let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             // 编码器可能中途从硬件换成软件：每帧记下现在用的是哪个
             let name = encoder.backend();
@@ -341,9 +485,17 @@ fn spawn_encoder(
                 }
             }
             let convert = encoder.convert_micros();
-            let timing = encoder.timing();
             if done_tx
-                .send((job, result, took, convert, timing, changed, captured))
+                .send(EncodeDone {
+                    job,
+                    result,
+                    took,
+                    convert,
+                    timing,
+                    changed,
+                    captured_at,
+                    hint,
+                })
                 .is_err()
             {
                 break;
@@ -584,7 +736,7 @@ impl Accepted {
     #[allow(clippy::too_many_lines)]
     pub async fn serve_picture(
         self,
-        mut source: Box<dyn ScreenSource>,
+        source: Box<dyn ScreenSource>,
         sink: Box<dyn InputSink>,
     ) -> Result<HostReport, NetError> {
         let Accepted {
@@ -599,6 +751,7 @@ impl Accepted {
             trace,
             purpose: _,
         } = self;
+        let mut source = PictureSource::new(source);
         // 测量用的逐帧时间日志（PEERDESK_FRAME_LOG，默认关）
         let mut frame_log = crate::framelog::FrameLog::from_env();
 
@@ -610,7 +763,9 @@ impl Accepted {
         let frame_wake = Arc::new(tokio::sync::Notify::new());
         {
             let wake = Arc::clone(&frame_wake);
-            source.on_new_frame(Arc::new(move || wake.notify_one()));
+            source
+                .inner
+                .on_new_frame(Arc::new(move || wake.notify_one()));
         }
         let mut receiver = InputReceiver::new();
         let mut input = SessionInput::new(sink);
@@ -640,7 +795,7 @@ impl Accepted {
         };
         let codec = encoder.codec();
         let backend = Arc::new(Mutex::new(String::new()));
-        let (jobs, encoded_rx) = spawn_encoder(encoder, Arc::clone(&backend));
+        let (jobs, encoded_rx) = spawn_encoder(encoder, Arc::clone(&backend), caps.h264_proof());
         // 详情面板：对方支持时每秒发一次本机状态；本机到路由器的往返在后台测
         let send_stats = caps.has(Caps::HOST_STATS);
         let router_ms = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
@@ -776,7 +931,7 @@ impl Accepted {
                                     }
                                     result.effect.apply(&media, &mut pacer);
                                     if network {
-                                        if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) {
+                                        if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) {
                                             break e.to_string();
                                         }
                                     }
@@ -892,48 +1047,39 @@ impl Accepted {
                     if pending_change {
                         frame_wake.notify_one();
                     }
-                    let (job, result, took, convert, timing, changed, captured_at) = match done {
-                        Some(done) => done,
-                        None => {
-                            failed = true;
-                            break "编码线程结束".to_owned();
-                        }
-                    };
-                    // CPU 跟不上的判断只算在算的时间：等显卡读回（和它的锁）的时间扣掉
-                    media.set_encode_time(timing.busy_us(took), timing.hardware);
-                    if timing.dropped {
-                        media.encoder_dropped(link.now());
+                    if !source.current() {
+                        break STOPPED_BY_HOST.to_owned();
                     }
-                    last_encode_us = took;
-                    window = (window.0.saturating_add(took), window.1.saturating_add(convert), window.2 + 1);
-                    encode_window.add(took, &timing, result.as_ref().ok().and_then(|(e, _)| e.as_ref()).map(|e| e.payload.len()));
-                    last_budget = job.budget;
+                    let Some(done) = done else {
+                        failed = true;
+                        break "编码线程结束".to_owned();
+                    };
+                    last_encode_us = done.took;
+                    window = (window.0.saturating_add(done.took), window.1.saturating_add(done.convert), window.2 + 1);
+                    encode_window.add(done.took, &done.timing, encoded_info(&done.result).map(|info| info.0));
+                    last_budget = done.job.budget;
+                    let frame_id = done.job.frame_id;
                     media.set_max_payload(link.max_payload());
-                    let info = encoded_info(&result);
-                    let out = match result.and_then(|(encoded, refine)| media.finish_frame(link.now(), &job, encoded, refine)) {
+                    let out = match done.finish(&mut media, link.now(), journal.as_ref()) {
                         Ok(out) => out,
                         Err(e) => {
                             failed = true;
                             break e.to_string();
                         }
                     };
-                    if let Some(j) = &journal {
-                        let now = link.now();
-                        j.frame(now, frame_record(&job, took, &timing, info, changed, now.since(captured_at)));
-                    }
                     if frame_log.enabled() {
                         let bytes = out.iter().map(|o| o.body.len()).sum::<usize>();
-                        frame_log.compressed(job.frame_id, crate::framelog::unix_us(), u64::try_from(bytes).unwrap_or(u64::MAX));
+                        frame_log.compressed(frame_id, crate::framelog::unix_us(), u64::try_from(bytes).unwrap_or(u64::MAX));
                     }
                     // 这一帧第一次带上新输入（或者是它后面重复的几帧）：戳先于画面的分片发出
-                    if let Some(stamp) = stamper.encoded(link.now(), job.frame_id).filter(|_| send_stamps) {
+                    if let Some(stamp) = stamper.encoded(link.now(), frame_id).filter(|_| send_stamps) {
                         let _ = link.send(Channel::Control, &stamp.encode());
                     }
                     if out.is_empty() {
                         continue;
                     }
                     pacer.push(out);
-                    if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
                     tracer.record(link.now(), trace, Stage::FrameSent, u64::from(media.stats().frames));
                 }
                 _ = cc_tick.tick() => {
@@ -945,10 +1091,10 @@ impl Accepted {
                     for cluster in media.take_probes() {
                         pacer.push_probe(cluster);
                     }
-                    if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
                 }
                 _ = pace_tick.tick(), if !pacer.is_empty() => {
-                    if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) { break e.to_string(); }
+                    if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
                 }
                 _ = stats_tick.tick() => {
                     let now = media.stats();
@@ -977,7 +1123,7 @@ impl Accepted {
                         media.profile_name(),
                     );
                     // 各模块这一秒的细节（见 crate::diag）：采集、编码、发送端、码率估计、QUIC，加上各模块的决定
-                    if let Some(line) = source.stats_line() {
+                    if let Some(line) = source.inner.stats_line() {
                         crate::note!(info, target: "peerdesk::stats", "{line}");
                     }
                     if let Some(line) = encode_window.take_line() {
@@ -1045,20 +1191,30 @@ impl Accepted {
                 }
                 () = tick_or_wake(&mut ticker, &frame_wake) => {
                     // 先取变化计数再取画面：中间变了的话，下一帧会再编一次，不会漏。
-                    let seq = source.change_seq();
-                    let Some(frame) = source.frame() else {
-                        // 画面来源结束：正在编的那一帧编完发出去再结束。
+                    let seq = source.inner.change_seq();
+                    let frame = match source.frame() {
+                        Ok(frame) => frame,
+                        Err(reason) => break reason.to_owned(),
+                    };
+                    let Some(frame) = frame else {
+                        // 来源自然结束时发完最后一帧。等待编码期间撤权则连尾帧也不能发。
                         let last = if encoding { encoded_rx.recv().await } else { None };
-                        if let (Some(j), Some((job, r, took, _, timing, changed, captured_at))) = (&journal, &last) {
-                            let now = link.now();
-                            j.frame(now, frame_record(job, *took, timing, encoded_info(r), *changed, now.since(*captured_at)));
+                        if let Some(done) = last {
+                            if !source.current() {
+                                break STOPPED_BY_HOST.to_owned();
+                            }
+                            media.set_max_payload(link.max_payload());
+                            let out = done.finish(&mut media, link.now(), journal.as_ref()).unwrap_or_default();
+                            for o in out {
+                                if !source.current() {
+                                    break;
+                                }
+                                drop(link.send_flags(Channel::Video, o.flags, &o.body));
+                            }
                         }
-                        let last = last.and_then(|(job, r, _, _, _, _, _)| r.ok().map(|(e, f)| (job, e, f)));
-                        media.set_max_payload(link.max_payload());
-                        let out = last.map(|(job, e, f)| media.finish_frame(link.now(), &job, e, f).unwrap_or_default());
-                        out.unwrap_or_default().iter().for_each(|o| drop(link.send_flags(Channel::Video, o.flags, &o.body)));
                         break "画面来源结束".to_owned();
                     };
+                    let generation = source.inner.capture_generation();
                     screen_size = frame.size();
                     let captured = crate::framelog::unix_us();
                     let captured_at = link.now();
@@ -1088,10 +1244,10 @@ impl Accepted {
                     )));
                     // 编码尺寸告诉采集端：能在显卡上缩放的来源之后就按它采（变了才告诉）
                     let target = peerdesk_core::scale::even_size(
-                        media.encode_size(source.native_size().unwrap_or(screen_size)),
+                        media.encode_size(source.inner.native_size().unwrap_or(screen_size)),
                     );
                     if target_size.replace(target) != Some(target) {
-                        source.set_target_size(target);
+                        source.inner.set_target_size(target);
                     }
                     // 在途数据超过上限：这一帧不编，变化攒着，等确认之后编最新的画面。
                     // （被在途上限、节奏器拦下时 frame_gate 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
@@ -1110,7 +1266,7 @@ impl Accepted {
                     frame_log.encoded(job.frame_id, captured);
                     stamper.dispatched(link.now(), job.frame_id);
                     encoding_changed = std::mem::take(&mut pending_change);
-                    if jobs.send((job, frame, encoding_changed, captured_at)).is_err() {
+                    if jobs.send((job, frame, encoding_changed, captured_at, generation)).is_err() {
                         failed = true;
                         break "编码线程结束".to_owned();
                     }
@@ -1119,6 +1275,10 @@ impl Accepted {
             }
         };
 
+        // 先关闭编码线程的任务通道，避免在等待文件排空期间持有旧画面。
+        drop(jobs);
+        drop(encoded_rx);
+        drop(last_screen);
         // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
         let last_decode = media.last_decode(link.now());
         // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
@@ -1149,6 +1309,8 @@ impl Accepted {
         let _ = ctrl_send.finish();
 
         let _ = stop_clip.send(true);
+        // 停采集可能要等待线程退出，先放开按键、通知对端和剪贴板。
+        drop(source);
         if let Some(t) = &router_task {
             t.abort();
         }
@@ -1458,6 +1620,231 @@ pub fn purpose_text(purpose: Purpose) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_rejects_a_new_screen_or_revocation_even_at_end_of_input() {
+        struct Switching(Option<u64>);
+        impl ScreenSource for Switching {
+            fn frame(&mut self) -> Option<Frame> {
+                self.0 = self.0.and_then(|n| n.checked_add(1));
+                None
+            }
+
+            fn picture_epoch(&self) -> Option<u64> {
+                self.0
+            }
+        }
+        for epoch in [Some(0), Some(u64::MAX), None] {
+            let mut source = PictureSource::new(Box::new(Switching(epoch)));
+            assert_eq!(source.current(), epoch.is_some());
+            assert!(source.frame().is_err());
+            assert!(!source.current());
+        }
+    }
+
+    #[test]
+    fn picture_only_keeps_negotiated_h264_proof_without_granting_audio() {
+        let cfg = SessionConfig {
+            device_id: 1,
+            region: String::new(),
+            caps: Caps::H264.with(Caps::H264_SAME_SOURCE).with(Caps::AUDIO),
+            policy: peerdesk_core::crypto::Policy::recommended(),
+            auth: Auth::Open,
+            binding: Vec::new(),
+        };
+        let mut opts = HostOptions::new(cfg, 30, PathBuf::new());
+        opts.restrict_to_picture();
+        assert_eq!(
+            opts.session.caps.h264_proof(),
+            Some(ProofFormat::StationaryBand)
+        );
+        assert!(!opts.session.caps.has(Caps::AUDIO));
+        assert!(!opts.permissions.audio);
+    }
+
+    fn software_encoder() -> Box<dyn VideoEncoder> {
+        Box::new(H264Encoder::new(30).with_hardware(|_, _, _, _| Err("只用软件".into())))
+    }
+
+    #[test]
+    fn h264_worker_proves_only_negotiated_software_rgb() {
+        use peerdesk_core::screen::Screen;
+
+        for caps in [Caps::H264, Caps::H264.with(Caps::H264_SAME_SOURCE)] {
+            let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+            let (jobs, mut done) = spawn_encoder(
+                software_encoder(),
+                Arc::new(Mutex::new(String::new())),
+                caps.h264_proof(),
+            );
+            let frame = Frame::rgb(Screen::new(320, 192, 0x123456));
+            let job = tx.start_frame(Time::ZERO, 1000);
+            jobs.send((job, frame, true, Time::ZERO, 0)).unwrap();
+            drop(jobs);
+            let output = done.blocking_recv().unwrap();
+            let packets = output.finish(&mut tx, Time::ZERO, None).unwrap();
+            let mut rx =
+                peerdesk_core::media::MediaReceiver::detached(Time::ZERO, FRAME_DEADLINE_US);
+            if let Some(format) = caps.h264_proof() {
+                rx.enable_rgb_format(format);
+            }
+            let mut received = Vec::new();
+            for (seq, p) in (1..).zip(packets) {
+                received.extend(
+                    rx.on_datagram_deferred(Time::ZERO, Time::ZERO, seq, p.flags, &p.body)
+                        .unwrap(),
+                );
+            }
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].hint.is_some(), caps.has(Caps::H264_SAME_SOURCE));
+        }
+    }
+
+    #[test]
+    fn capture_restart_severs_proof_without_stopping_software_encoding() {
+        use peerdesk_core::screen::Screen;
+
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        let format = ProofFormat::StationaryBand;
+        let (jobs, mut done) = spawn_encoder(
+            software_encoder(),
+            Arc::new(Mutex::new(String::new())),
+            Some(format),
+        );
+        let rgb = Arc::new(Screen::new(320, 192, 0x123456));
+        for (id, generation) in [(1, 7), (2, 7), (3, 8)] {
+            let mut job = tx.start_frame(Time::ZERO, 1000);
+            job.frame_id = id;
+            if id > 1 {
+                job.lost.push(id - 1);
+            }
+            jobs.send((job, Frame::Rgb(rgb.clone()), true, Time::ZERO, generation))
+                .unwrap();
+            let output = done.blocking_recv().unwrap();
+            let encoded = output.result.unwrap().0.unwrap();
+            let fresh = Source::with_format(format)
+                .for_frame(id, &rgb, Some(&encoded))
+                .unwrap();
+            if id == 2 {
+                assert_ne!(output.hint.unwrap(), fresh);
+            } else {
+                assert_eq!(output.hint, Some(fresh));
+            }
+        }
+    }
+
+    #[test]
+    fn h264_proof_does_not_bridge_a_resolution_change() {
+        use peerdesk_core::screen::Screen;
+
+        let rgb = Arc::new(Screen::new(320, 192, 0));
+        let frame = Frame::Rgb(rgb.clone());
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        let mut encoder = software_encoder();
+        let mut history = RgbProof::new(ProofFormat::StationaryBand);
+        for (id, scale) in [(1, 500), (2, 1000), (3, 500)] {
+            let mut job = tx.start_frame(Time::ZERO, 1000);
+            job.frame_id = id;
+            job.scale_permille = scale;
+            let (encoded, _) = encode_job(encoder.as_mut(), &job, &frame, true).unwrap();
+            let encoded = encoded.as_ref().unwrap();
+            let fresh = Source::with_format(ProofFormat::StationaryBand)
+                .for_frame(id, &rgb, Some(encoded))
+                .unwrap();
+            assert_eq!(
+                history.hint(&job, &frame, &encoder.timing(), Some(encoded)),
+                Some(fresh)
+            );
+        }
+    }
+
+    #[test]
+    fn h264_proof_restarts_after_invalid_evidence() {
+        use peerdesk_core::frame::{Nv12, TestGpuFrame};
+        use peerdesk_core::screen::Screen;
+
+        let rgb = Frame::rgb(Screen::new(16, 16, 0));
+        let gpu = Arc::new(TestGpuFrame::new(Nv12::new(16, 16, vec![0; 384]).unwrap()));
+        let timing = EncodeTiming {
+            width: 16,
+            height: 16,
+            qp: Some(25),
+            ..EncodeTiming::default()
+        };
+        let encoded = EncodedFrame {
+            key: true,
+            qp: timing.qp,
+            payload: FrameHeader {
+                codec: Codec::H264,
+                key: true,
+                width: 16,
+                height: 16,
+            }
+            .frame(&[1]),
+        };
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        let mut job = tx.start_frame(Time::ZERO, 1000);
+        job.scale_permille = 1000;
+        for (frame, sample, output) in [
+            (Frame::Gpu(gpu.clone()), timing, encoded.clone()),
+            (
+                rgb.clone(),
+                EncodeTiming {
+                    hardware: true,
+                    ..timing
+                },
+                encoded.clone(),
+            ),
+            (
+                rgb.clone(),
+                EncodeTiming {
+                    dropped: true,
+                    ..timing
+                },
+                encoded.clone(),
+            ),
+            (
+                rgb.clone(),
+                EncodeTiming {
+                    qp: Some(26),
+                    ..timing
+                },
+                encoded.clone(),
+            ),
+            (
+                rgb.clone(),
+                timing,
+                EncodedFrame {
+                    qp: None,
+                    ..encoded.clone()
+                },
+            ),
+            (
+                rgb.clone(),
+                timing,
+                EncodedFrame {
+                    payload: vec![],
+                    ..encoded.clone()
+                },
+            ),
+            (Frame::rgb(Screen::new(32, 32, 0)), timing, encoded.clone()),
+        ] {
+            let mut history = RgbProof::new(ProofFormat::StationaryBand);
+            job.frame_id = 1;
+            let first = history.hint(&job, &rgb, &timing, Some(&encoded)).unwrap();
+            job.frame_id = 2;
+            assert_eq!(history.hint(&job, &rgb, &timing, None), None);
+            let repeated = history.hint(&job, &rgb, &timing, Some(&encoded)).unwrap();
+            assert_ne!(first, repeated);
+            job.frame_id = 3;
+            assert_eq!(history.hint(&job, &frame, &sample, Some(&output)), None);
+            assert_eq!(
+                history.hint(&job, &rgb, &timing, Some(&encoded)),
+                Some(first)
+            );
+        }
+        assert_eq!(gpu.reads(), 0);
+    }
 
     #[test]
     fn restricted_sessions_are_labeled_separately_from_control() {

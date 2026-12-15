@@ -486,6 +486,10 @@ impl AutoH264Decoder {
 
 #[cfg(feature = "soft")]
 impl VideoDecoder for AutoH264Decoder {
+    fn synchronous_pixels(&self) -> bool {
+        self.hw.is_none()
+    }
+
     fn decode(&mut self, header: &FrameHeader, data: &[u8]) -> Result<Option<&Screen>, Error> {
         if let Some(hw) = self.hw.as_mut() {
             match hw.decode(data) {
@@ -2655,6 +2659,10 @@ impl H264Decoder {
 
 #[cfg(feature = "soft")]
 impl VideoDecoder for H264Decoder {
+    fn synchronous_pixels(&self) -> bool {
+        true
+    }
+
     fn decode(&mut self, header: &FrameHeader, data: &[u8]) -> Result<Option<&Screen>, Error> {
         let Some(yuv) = self
             .decoder

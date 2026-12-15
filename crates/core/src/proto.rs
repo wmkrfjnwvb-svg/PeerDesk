@@ -271,6 +271,19 @@ impl Caps {
     /// 4:4:4 色度。
     pub const YUV444: Caps = Caps(1 << 3);
 
+    /// 软件 H.264 的同源证据帧头，含位移与静止横带。仅按握手交集启用。
+    pub const H264_SAME_SOURCE: Caps = Caps(1 << 6);
+
+    /// 两端必须同时支持 H.264 和完整的同源帧头。旧端继续使用标准头。
+    #[must_use]
+    pub const fn h264_proof(self) -> Option<crate::temporal::ProofFormat> {
+        if self.has(Self::H264.with(Self::H264_SAME_SOURCE)) {
+            Some(crate::temporal::ProofFormat::StationaryBand)
+        } else {
+            None
+        }
+    }
+
     /// 帧上带输入序号（见 [`crate::reaction`]）：被控端随帧告诉控制端“这幅画面包含到第几个输入”，
     /// 控制端据此量“操作到画面”。对端没有这一位时被控端不发，控制端用旧算法（操作后的下一幅画面）。
     /// 用第 15 位：第 16–23 位用完了，24–26 是被控端的系统，27–31 在这个分支和其他分支上都占了（见 `PROBE_ID`）；
@@ -363,6 +376,7 @@ impl Caps {
     /// 本版本支持的全部能力。
     pub const ALL: Caps = Caps(
         Self::H264.0
+            | Self::H264_SAME_SOURCE.0
             | Self::CLIPBOARD.0
             | Self::AUDIO.0
             | Self::CLIPBOARD_FILES.0
@@ -894,10 +908,27 @@ impl Control {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn h264_same_source_requires_two_capable_endpoints() {
+        let old = Caps(Caps::ALL.0 & !(1 << 6));
+        assert_eq!(Caps::H264_SAME_SOURCE, Caps(1 << 6));
+        assert!(Caps::H264_SAME_SOURCE.h264_proof().is_none());
+        for os in [PeerOs::Mac, PeerOs::Linux, PeerOs::Windows] {
+            let accepted = Caps::ALL.with_os(os);
+            assert_eq!(
+                accepted.h264_proof(),
+                Some(crate::temporal::ProofFormat::StationaryBand)
+            );
+            assert!(old.common(accepted).h264_proof().is_none());
+            assert!(accepted.common(old).h264_proof().is_none());
+        }
+    }
+
+    #[test]
     fn every_capability_bit_is_distinct() {
         // 新增能力位时必须加进这个列表：两个分支各自选了同一位（第 14 位）的事故不能再发生。
         let all = [
             ("H264", Caps::H264),
+            ("H264_SAME_SOURCE", Caps::H264_SAME_SOURCE),
             ("H265", Caps::H265),
             ("AV1", Caps::AV1),
             ("YUV444", Caps::YUV444),

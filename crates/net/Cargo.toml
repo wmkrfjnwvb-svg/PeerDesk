@@ -10,7 +10,8 @@ rust-version.workspace = true
 # 画面编解码（会话的被控端和控制端）。服务端只做信令和中继，不需要它，也就不用编译 C++ 的 openh264，
 # 可以静态链接 musl 发布。
 default = ["media", "soft", "portmap", "terminal", "trash"]
-media = ["dep:peerdesk-media"]
+# 桌面与手机的媒体构建默认使用 H.264 交付估计和批次置信度。纯信令构建不变。
+media = ["dep:peerdesk-media", "peerdesk-core/h264-link-service", "peerdesk-core/h264-batch-confidence"]
 # 软件 H.264（OpenH264）：被控端编码、控制端默认的解码器都要它。手机端不带：用系统的硬件解码器，
 # 由调用方通过 `ControllerOptions::decoder` 提供（见 docs/research/R-android.md）。
 soft = ["media", "peerdesk-media/source"]
