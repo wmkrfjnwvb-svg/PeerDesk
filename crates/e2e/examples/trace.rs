@@ -3,6 +3,7 @@
 //! 用法：`cargo run --release -p peerdesk-e2e --example trace -- <世界文件> <输出目录>`
 //!
 //! 输出目录里：
+//! - `frames.csv`：真实 H.264 各帧的编码、发送、结算与呈现（微秒）；
 //! - `trace.txt`：事件（降码率、状态切换、探测、冻结……），每行带仿真时刻；
 //! - `features.csv`：每份反馈一行（码率、排队、送达速率、状态，以及仿真知道的真实容量和真实排队）；
 //! - `phases.txt`：每个阶段的开始时刻、操作、冻结次数、最长等待。
@@ -47,6 +48,11 @@ fn run(world: &Path, out: &Path) -> Result<(), String> {
     }
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let o = peerdesk_e2e::run(&w.scenario).map_err(|e| e.to_string())?;
+    if let Some(path) = &o.frame_path {
+        let file = std::fs::File::create(out.join("frames.csv")).map_err(|e| e.to_string())?;
+        path.write(std::io::BufWriter::new(file))
+            .map_err(|e| e.to_string())?;
+    }
     write(&out.join("trace.txt"), &(o.trace.join("\n") + "\n"))?;
     let mut csv = String::from(FeatureRow::HEADER);
     csv.push('\n');

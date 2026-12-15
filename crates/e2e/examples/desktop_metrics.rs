@@ -1,4 +1,4 @@
-//! desktop_metrics <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
+//! desktop_metrics [--temporal] [--frames 新明细.csv] <文件.world>...：按输入顺序输出真实 H.264 仿真的各阶段（从 1 编号）。
 //! first_picture_ms、first_shown_psnr 和 session_bad 是会话值，各行重复。
 //! 码率含数据报头、纠错、重传、探测。时长按仿真时钟，阶段按实际显示、发送时刻计数。
 //! PSNR 为亮度 dB，shown 分位按仿真器抽样。NA 表示不适用或未测到。
@@ -7,6 +7,7 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+use peerdesk_e2e::quality::Event;
 use peerdesk_e2e::world::World;
 use peerdesk_e2e::{CodecKind, Outcome};
 
@@ -68,25 +69,80 @@ fn rows(world: &World, outcome: &Outcome) -> Vec<String> {
         .collect()
 }
 
+fn write_events(writer: &mut impl Write, world: &World, events: &[Event]) -> io::Result<()> {
+    for event in events {
+        // 一个 .world 当前只运行一对端点、一块屏幕。换路不会重建会话。
+        write!(writer, "{},{},1,1,", world.hash, world.scenario.seed)?;
+        match event {
+            Event::Source { source, at_us } => {
+                writeln!(writer, "{source},source,{at_us},NA,NA,NA,NA")?
+            }
+            Event::Shown {
+                source,
+                at_us,
+                frame_id,
+                captured_source,
+                captured_us,
+                psnr,
+            } => {
+                writeln!(
+                    writer,
+                    "{source},shown,{at_us},{frame_id},{captured_source},{captured_us},{}",
+                    value(Some(*psnr))
+                )?;
+            }
+            Event::End { source, at_us } => writeln!(writer, "{source},end,{at_us},NA,NA,NA,NA")?,
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let paths = std::env::args_os().skip(1);
+    let mut paths = std::env::args_os().skip(1).peekable();
+    let temporal = paths.peek().is_some_and(|name| name == "--temporal");
+    if temporal {
+        paths.next();
+    }
+    let mut frames = if paths.peek().is_some_and(|name| name == "--frames") {
+        paths.next();
+        let file = std::fs::File::create_new(paths.next().ok_or("缺少明细路径")?)?;
+        let mut writer = io::BufWriter::new(file);
+        writeln!(writer, "world_hash,seed,session,screen,source,event,at_us,frame_id,captured_source,captured_us,luma_psnr_db")?;
+        Some(writer)
+    } else {
+        None
+    };
     if paths.len() == 0 {
-        return Err("用法：desktop_metrics <文件.world>...".into());
+        return Err(
+            "用法：desktop_metrics [--temporal] [--frames 新明细.csv] <文件.world>...".into(),
+        );
     }
     let mut output = io::stdout().lock();
     writeln!(output, "{HEADER}")?;
     for path in paths {
-        let world = World::load(Path::new(&path))?;
+        let mut world = World::load(Path::new(&path))?;
         if world.scenario.codec != CodecKind::H264 {
             return Err(format!("{}：只接受真实 H.264 世界", world.scenario.name).into());
         }
         if world.scenario.fps > 1_000_000 {
             return Err("源帧间隔小于仿真时钟精度".into());
         }
+        world.scenario.temporal = temporal;
+        world.scenario.trace = frames.is_some();
         let outcome = world.run()?;
+        if let Some(writer) = &mut frames {
+            write_events(
+                writer,
+                &world,
+                outcome.quality.as_deref().ok_or("缺逐帧观测")?,
+            )?;
+        }
         for row in rows(&world, &outcome) {
             writeln!(output, "{row}")?;
         }
+    }
+    if let Some(mut writer) = frames {
+        writer.flush()?;
     }
     output.flush()?;
     Ok(())

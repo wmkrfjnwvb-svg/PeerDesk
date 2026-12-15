@@ -1,7 +1,7 @@
 //! 批量运行器（只在本地跑，不进 CI、不进安装包）：输入一批世界文件（[`peerdesk_e2e::world`]），并行跑，
 //! 每个会话输出一行 CSV。
 //!
-//! 用法：`batch [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...`
+//! 用法：`batch [--temporal] [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...`
 //! - `--codec`、`--byte-model`、`--byte-noise`：把读进来的每个世界换一档再跑（世界文件本身不改）。三档对账时用同一批
 //!   L1 的世界文件跑出 L0.5、L0 的各种配置；`session` 列是不随这三样变的会话身份，汇总脚本（`scripts/a1-reconcile.py`）靠它对上。
 //! - `--layout`：把布局 1 的世界按 `NetworkPlan::to_layout2` 换成布局 2 再跑（A2-3 的对照）；`2-loss-first` 把丢包放回瓶颈之前。
@@ -322,6 +322,8 @@ fn run_one(path: &Path, tier: &Tier) -> Result<String, String> {
             .map_err(|e| format!("{}：换布局失败：{e}", world.hash))?,
         None => world,
     };
+    let mut world = world;
+    world.scenario.temporal = tier.temporal;
     let started = Instant::now();
     let outcome = world.run().map_err(|e| format!("{}：{e}", world.hash))?;
     Ok(row(
@@ -354,6 +356,7 @@ fn collect(args: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 /// 把读进来的每个世界换一档再跑（对账用）：给了哪一样就换哪一样。
 #[derive(Clone, Copy, Default)]
 struct Tier {
+    temporal: bool,
     codec: Option<CodecKind>,
     byte_model: Option<ByteModelKind>,
     byte_noise: Option<ByteNoise>,
@@ -382,6 +385,7 @@ fn parse_args() -> Result<Options, String> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--temporal" => tier.temporal = true,
             "--jobs" => {
                 let v = args.next().ok_or("--jobs 后面要跟线程数")?;
                 jobs = v
@@ -469,7 +473,7 @@ fn main() -> ExitCode {
             }
             let _ = writeln!(
                 std::io::stderr(),
-                "用法：batch [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...\n\
+                "用法：batch [--temporal] [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...\n\
                  后四个参数把读进来的每个世界换一档再跑（对账用），世界文件本身不改"
             );
             return ExitCode::from(2);

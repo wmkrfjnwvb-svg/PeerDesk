@@ -26,6 +26,13 @@ pub struct Feedback {
 }
 
 impl Feedback {
+    /// 只接受确认位图明确包含的帧。尚未结算或已经移出位图均无肯定证据。
+    #[must_use]
+    pub fn confirms(&self, id: u32) -> bool {
+        let age = self.floor.wrapping_sub(id);
+        age < 32 && self.delivered >> age & 1 == 1
+    }
+
     /// 编码后的长度。
     pub const LEN: usize = 18;
 
