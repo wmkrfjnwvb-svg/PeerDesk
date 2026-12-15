@@ -15,21 +15,14 @@
 //!
 //! 只读，不改会话：和批量运行器跑同一个世界，结果逐字节相同（指纹一样）。
 
-#[path = "trace/network.rs"]
-mod network;
+#[path = "trace/record.rs"]
+mod record;
 
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
 use peerdesk_e2e::world::World;
-use peerdesk_e2e::{fingerprint, FeatureRow};
-
-fn write(path: &Path, text: &str) -> Result<(), String> {
-    std::fs::File::create(path)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
-        .map_err(|e| format!("{}：{e}", path.display()))
-}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Options {
@@ -105,94 +98,14 @@ fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
             .map_err(|e| format!("PEERDESK_ESTIMATOR：{e}"))?;
     }
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    let run = || peerdesk_e2e::run(&w.scenario).map_err(|e| e.to_string());
-    let run = || {
-        if opts.network {
-            network::capture(&out.join("network.csv"), &w.hash, opts.slow, run)
-        } else {
-            run()
-        }
-    };
-    let o = if opts.encode {
-        let (result, log) = peerdesk_media::with_h264_encode_log(run);
-        write(&out.join("encode.log"), &log)?;
-        result?
-    } else {
-        run()?
-    };
-    if let Some(path) = &o.frame_path {
-        if let Some(log) = &path.departures {
-            let file =
-                std::fs::File::create(out.join("freshness.csv")).map_err(|e| e.to_string())?;
-            log.freshness
-                .write(std::io::BufWriter::new(file))
-                .map_err(|e| e.to_string())?;
-            if opts.withhold {
-                let file =
-                    std::fs::File::create(out.join("withheld.csv")).map_err(|e| e.to_string())?;
-                log.receipts
-                    .write_withheld(std::io::BufWriter::new(file))
-                    .map_err(|e| e.to_string())?;
-            }
-            let file = std::fs::File::create(out.join("debug.csv")).map_err(|e| e.to_string())?;
-            log.debug
-                .write(std::io::BufWriter::new(file))
-                .map_err(|e| e.to_string())?;
-            let file =
-                std::fs::File::create(out.join("opportunities.csv")).map_err(|e| e.to_string())?;
-            log.write_opportunities(std::io::BufWriter::new(file))
-                .map_err(|e| e.to_string())?;
-            let file =
-                std::fs::File::create(out.join("arrivals.csv")).map_err(|e| e.to_string())?;
-            log.write_arrivals(std::io::BufWriter::new(file))
-                .map_err(|e| e.to_string())?;
-            let file =
-                std::fs::File::create(out.join("feedback.csv")).map_err(|e| e.to_string())?;
-            log.receipts
-                .write_feedback(std::io::BufWriter::new(file))
-                .map_err(|e| e.to_string())?;
-            let file =
-                std::fs::File::create(out.join("measures.csv")).map_err(|e| e.to_string())?;
-            log.write_measures(std::io::BufWriter::new(file))
-                .map_err(|e| e.to_string())?;
-            let file = std::fs::File::create(out.join("pacing.csv")).map_err(|e| e.to_string())?;
-            log.write(std::io::BufWriter::new(file))
-                .map_err(|e| e.to_string())?;
-        }
-        let file = std::fs::File::create(out.join("frames.csv")).map_err(|e| e.to_string())?;
-        path.write(std::io::BufWriter::new(file))
-            .map_err(|e| e.to_string())?;
-    }
-    write(&out.join("trace.txt"), &(o.trace.join("\n") + "\n"))?;
-    let mut csv = String::from(FeatureRow::HEADER);
-    csv.push('\n');
-    for f in &o.features {
-        csv.push_str(&f.csv());
-        csv.push('\n');
-    }
-    write(&out.join("features.csv"), &csv)?;
-    let interval_us = 1_000_000 / u64::from(w.scenario.fps.max(1));
-    let mut start_us = 0u64;
-    let mut phases = String::from("开始ms\t操作\t冻结\t最长等待ms\t千比特每秒\n");
-    for (p, r) in w.scenario.phases.iter().zip(&o.phases) {
-        phases.push_str(&format!(
-            "{}\t{:?}\t{}\t{:.0}\t{}\n",
-            start_us / 1000,
-            r.action,
-            r.freezes,
-            r.max_wait_ms,
-            r.kbps
-        ));
-        start_us = start_us.saturating_add(u64::from(p.frames).saturating_mul(interval_us));
-    }
-    phases.push_str(&format!(
-        "合计冻结 {}，最长等待 {:.0} ms，指纹 {:016x}\n",
-        o.freezes,
-        o.max_wait_ms,
-        fingerprint(&o)
-    ));
-    write(&out.join("phases.txt"), &phases)?;
-    Ok(())
+    record::capture(
+        &w,
+        out,
+        opts.network.then_some("network.csv"),
+        opts.encode,
+        opts.slow,
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]

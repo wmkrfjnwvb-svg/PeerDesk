@@ -80,7 +80,26 @@ pub(super) fn capture<T>(
 ) -> Result<T, String> {
     let trace = u64::from_str_radix(world, 16).map_err(|e| e.to_string())?;
     let file = File::create(path).map_err(|e| e.to_string())?;
-    let mut writer = BufWriter::new(file);
+    if path.extension().is_some_and(|ext| ext == "gz") {
+        let compressed = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let (result, stream) = observe(BufWriter::new(compressed), trace, slow, run)?;
+        stream
+            .into_inner()
+            .map_err(|e| e.to_string())?
+            .finish()
+            .map_err(|e| e.to_string())?;
+        Ok(result)
+    } else {
+        observe(BufWriter::new(file), trace, slow, run).map(|(result, _)| result)
+    }
+}
+
+fn observe<T, W: Write + 'static>(
+    mut writer: W,
+    trace: u64,
+    slow: bool,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<(T, W), String> {
     writeln!(writer,"trace_id,step,at_us,elapsed_ns,phase,call_id,parent_id,function,frame_id,media_seq,feedback_seq,detail").map_err(|e|e.to_string())?;
     let sink = Rc::new(Sink {
         writer: RefCell::new(writer),
@@ -93,12 +112,35 @@ pub(super) fn capture<T>(
     if let Some(e) = sink.error.take() {
         return Err(e.to_string());
     }
-    result
+    let sink = Rc::try_unwrap(sink).map_err(|_| "会话结束后仍有网络追踪订阅者".to_owned())?;
+    Ok((result?, sink.writer.into_inner()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archive_finishes_the_compressed_stream_after_one_execution() {
+        use std::io::Read;
+
+        let writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let (value, compressed) = observe(writer, 0xaa, false, || {
+            network::event("test.report", network::Key::Feedback(17), || "done".into());
+            Ok(7)
+        })
+        .unwrap();
+        let data = compressed.finish().unwrap();
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(data.as_slice())
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(value, 7);
+        assert_eq!(text.lines().count(), 2);
+        let row = text.lines().nth(1).unwrap();
+        assert!(row.starts_with("00000000000000aa,1,0,"));
+        assert!(row.ends_with(",test.report,NA,NA,17,\"done\""));
+    }
+
     #[test]
     fn slow_clock_uses_the_original_deadline_even_after_an_overrun() {
         assert_eq!(

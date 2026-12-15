@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import gzip
 import sys
 from itertools import zip_longest
 from pathlib import Path
@@ -31,7 +32,13 @@ def links(folder, frame):
 
 
 def rows(folder):
-    with (folder / "network.csv").open(encoding="utf-8", newline="") as f:
+    plain = folder / "network.csv"
+    zipped = folder / "network.csv.gz"
+    if zipped.exists() and plain.exists():
+        raise ValueError("同目录存在两份网络日志，无法确定所属批次")
+    path = zipped if zipped.exists() else plain
+    opener = gzip.open if path == zipped else open
+    with opener(path, "rt", encoding="utf-8", newline="") as f:
         stream = csv.reader(f)
         if next(stream, None) != HEADER.split(","):
             raise ValueError("需要带调用编号的 network.csv")
@@ -159,5 +166,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ValueError, OSError, csv.Error) as error:
+    except (ValueError, OSError, EOFError, csv.Error) as error:
         sys.exit(str(error))
