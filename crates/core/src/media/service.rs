@@ -185,7 +185,9 @@ impl ServiceBudget {
                 !self.repair_pending && cost.originals <= available && available < cost.protected
             }
             PendingReference::Partial => false,
-            PendingReference::Drained | PendingReference::Previous => cost.protected <= available,
+            // 已解出的参考可能还有补发在路上。不能把整帧确认当作可重排尾片的依据。
+            PendingReference::Drained => !self.repair_pending && cost.protected <= available,
+            PendingReference::Previous => cost.protected <= available,
         }
     }
 
@@ -233,6 +235,17 @@ impl MediaSender {
         (pending, sample)
     }
 
+    fn repair_pending(&self, pending: PendingReference) -> bool {
+        match pending {
+            PendingReference::Drained => self
+                .network
+                .unreported_retry(self.last_frame, self.sent_start),
+            PendingReference::Previous | PendingReference::Earlier | PendingReference::Partial => {
+                self.flight.frames().any(|frame| frame.requested.is_some())
+            }
+        }
+    }
+
     pub(super) fn service_budget(
         &self,
         start: FrameStart,
@@ -259,7 +272,7 @@ impl MediaSender {
                 && self
                     .sent_start
                     .is_some_and(|at| start.at.since(at) < plan.interval_us),
-            repair_pending: self.flight.frames().any(|frame| frame.requested.is_some()),
+            repair_pending: self.repair_pending(pending),
             fec_permille,
         })
     }

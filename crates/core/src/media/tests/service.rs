@@ -510,3 +510,43 @@ fn the_same_queue_reading_in_a_new_report_counts_as_fresh_evidence() {
     assert!(new.queue_sampled());
     assert!(!new.before_previous());
 }
+
+#[test]
+fn acknowledging_a_frame_does_not_account_for_its_in_flight_copies() {
+    for sent in [false, true] {
+        let mut tx = activity::awaiting_receipt();
+        let ask = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+        let copies = tx.on_feedback_datagram(Time(70_000), &ask).unwrap();
+        if sent {
+            tx.on_packet_sent(Time(75_000), 10, &copies[0]);
+        }
+        let mut width = |seq, at| {
+            let feedback = encode_feedback_v2(
+                &Feedback {
+                    floor: 1,
+                    delivered: 1,
+                    queue_delay_us: 108_058,
+                    ..Feedback::default()
+                },
+                &[],
+                Some(&ArrivalReport {
+                    base_seq: seq,
+                    arrivals: vec![Some(Time(at - 10_000))],
+                }),
+            );
+            tx.on_feedback_datagram(Time(at), &feedback).unwrap();
+            let mut job = tx.start_frame(Time(at), 50_000);
+            job.interval_us = 100_000;
+            job.budget = 735;
+            job.service.as_mut().unwrap().link_bps = 294_296;
+            let service = job.service.unwrap();
+            assert_eq!(service.pending(), PendingReference::Drained);
+            assert_eq!(service.available(200_000), 3382);
+            service.refine_width(1739, 1162, &job)
+        };
+        assert_eq!(width(1, 150_000), if sent { 1162 } else { 1036 });
+        if sent {
+            assert_eq!(width(10, 165_000), 1036);
+        }
+    }
+}

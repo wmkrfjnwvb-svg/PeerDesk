@@ -173,6 +173,10 @@ impl Network {
         self.effects()
     }
 
+    pub fn unreported_retry(&self, frame: u32, start: Option<Time>) -> bool {
+        start.is_some_and(|at| self.history.unreported_retry(frame, at))
+    }
+
     pub fn prior_parity(&self, start: Option<Time>) -> bool {
         matches!((self.arrivals, start), (Arrivals::Parity(sent), Some(boundary)) if sent < boundary)
     }
