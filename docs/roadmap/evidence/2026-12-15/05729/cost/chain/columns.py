@@ -29,6 +29,21 @@ def columns(arm):
     return b, parity
 
 
+def check_guards():
+    prior, current = [load(HERE / f"{arm}-guards.csv") for arm in ("paced24", "trim24")]
+    prior.update(load(HERE / "paced24-3108-result.csv"))
+    for key, row in current.items():
+        require(all(value == prior[key][field] for field, value in row.items() if field != "wall_ms"),
+                "其他隔离场发生变化")
+    current.update(load(HERE / "trim24-6fa7-result.csv"))
+    result = compare(current)
+    require((result.worlds, len(result.gains), len(result.losses)) == (5, 22, 0),
+            "五场对横带已有变化")
+    require((len(result.before), len(result.after), len(result.added)) == (28, 25, 0),
+            "五场对冻结表已有变化")
+    print("五场隔离对横带 22 进 0 退，历史冻结差距 28 → 25，没有新增。")
+
+
 def audit():
     a = sample("chain24", 323, 321225)
     b = sample("paced24", 324, 324442)
@@ -50,3 +65,4 @@ def audit():
 
 if __name__ == "__main__":
     audit()
+    check_guards()
