@@ -2148,19 +2148,17 @@ impl MediaSender {
             self.reference.publish_key(frame_id);
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
-        let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
+        let wire = out.iter().fold(0u64, |total, packet| {
+            total.saturating_add(u64::try_from(packet.body.len()).unwrap_or(u64::MAX))
+        });
         self.flight
-            .publish(frame_id, now, u64::try_from(wire_total).unwrap_or(u64::MAX));
+            .publish(frame_id, now, wire, data_count, out.len());
         self.stats.frames = self.stats.frames.saturating_add(1);
         self.stats.video_bytes = self
             .stats
             .video_bytes
             .saturating_add(u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX));
-        let wire: usize = out.iter().map(|o| o.body.len()).sum();
-        self.stats.wire_bytes = self
-            .stats
-            .wire_bytes
-            .saturating_add(u64::try_from(wire).unwrap_or(u64::MAX));
+        self.stats.wire_bytes = self.stats.wire_bytes.saturating_add(wire);
         Ok(out)
     }
 
@@ -3151,6 +3149,7 @@ mod tests {
     use crate::estimator::RateEstimator;
     use std::sync::{Arc, Mutex};
 
+    mod activity;
     mod idle_restore;
     mod quiet_retry;
     #[cfg(feature = "network-trace")]

@@ -224,8 +224,8 @@ enum Parity {
 #[derive(Debug, Clone)]
 struct Partial {
     first_seen: Time,
-    /// 最近一次收到这一帧分片的时间。
-    last_seen: Time,
+    /// 最近一次接纳新分片的时间，重复和校验失败都不延长重组期。
+    last_progress: Time,
     ref_frame: u32,
     parts: Vec<Option<Vec<u8>>>,
     have: usize,
@@ -561,14 +561,13 @@ impl Reassembler {
             .entry(header.frame_id)
             .or_insert_with(|| Partial {
                 first_seen: now,
-                last_seen: now,
+                last_progress: now,
                 ref_frame: header.ref_frame,
                 parts: vec![None; usize::from(data_count)],
                 have: 0,
                 parity: Vec::new(),
                 arrived: 0,
             });
-        partial.last_seen = now;
         if partial.parts.len() != usize::from(data_count) {
             return Err(Error::Inconsistent("同一帧的分片总数不一致"));
         }
@@ -593,7 +592,6 @@ impl Reassembler {
                 return Ok(None);
             }
             *slot = Some(parity);
-            partial.arrived = partial.arrived.saturating_add(1);
         } else {
             // validate() 已保证序号小于总数；这里仍然不索引，越界时按错误返回而不是 panic。
             let slot = partial
@@ -606,8 +604,10 @@ impl Reassembler {
             }
             *slot = Some(packet.data);
             partial.have = partial.have.saturating_add(1);
-            partial.arrived = partial.arrived.saturating_add(1);
         }
+
+        partial.arrived = partial.arrived.saturating_add(1);
+        partial.last_progress = now;
 
         if partial.have < partial.parts.len() && !partial.parity.is_empty() {
             let recovered = partial.recover();
@@ -739,7 +739,7 @@ impl Reassembler {
             // 分片会成批到达、中间停顿几百毫秒（400 kbps、排队 1 秒时实测如此）。
             .filter(|(id, p)| {
                 let key = self.keyframe_grace && p.ref_frame == **id;
-                let stalled = now.since(p.last_seen) >= if key { hard } else { deadline };
+                let stalled = now.since(p.last_progress) >= if key { hard } else { deadline };
                 stalled || (!key && now.since(p.first_seen) >= hard)
             })
             .map(|(id, _)| *id)
@@ -984,6 +984,39 @@ mod tests {
             .missing(Time(1), 0, 8)
             .iter()
             .all(|(_, frag)| *frag != WHOLE_FRAME));
+    }
+
+    #[test]
+    fn activity_duplicate_data_parity_or_rejected_header_cannot_extend_deadline() {
+        let parts = packets(3, 400, 100);
+        let parity = parity_for(&parts, 250);
+        let mut invalid = parts[1].clone();
+        invalid.header.ref_frame = 1;
+        for (first, later, reject) in [
+            (&parts[0], &parts[0], false),
+            (&parity[0], &parity[0], false),
+            (&parts[0], &invalid, true),
+        ] {
+            let mut r = Reassembler::new(1000, 4);
+            r.push(Time(0), first.clone()).unwrap();
+            assert_eq!(r.push(Time(999), later.clone()).is_err(), reject);
+            assert_eq!(r.progress(1), [(3, PROGRESS | 1)]);
+            assert_eq!(r.expire(Time(1000)), [3]);
+        }
+    }
+
+    #[test]
+    fn activity_fresh_parity_resets_grace_once_even_for_a_slow_key() {
+        let key = fragment(5, 5, &[7u8; 400], 100).unwrap();
+        let parity = parity_for(&key, 250);
+        let mut r = Reassembler::new(1000, 4);
+        r.set_keyframe_grace(true);
+        r.push(Time(0), key[0].clone()).unwrap();
+        r.push(Time(7999), parity[0].clone()).unwrap();
+        assert!(r.expire(Time(8000)).is_empty());
+        r.push(Time(15998), parity[0].clone()).unwrap();
+        assert_eq!(r.stats().duplicates, 1);
+        assert_eq!(r.expire(Time(15999)), [5]);
     }
 
     #[test]

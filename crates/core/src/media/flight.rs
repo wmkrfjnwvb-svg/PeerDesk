@@ -30,36 +30,64 @@ pub struct Settlement {
 }
 
 #[derive(Default, Debug)]
-pub(super) struct Flight(VecDeque<Pending>);
+pub(super) struct Flight(VecDeque<Published>);
+
+/// 随在途帧保存发布时的分片范围。缓存只保存原片，不能用其长度限制含校验片的收片进度。
+#[derive(Debug)]
+struct Published {
+    pending: Pending,
+    data: usize,
+    total: usize,
+}
 
 impl Flight {
-    pub(super) fn publish(&mut self, id: u32, now: Time, body_bytes: u64) {
-        self.0.push_back(Pending {
-            id,
-            published: now,
-            body_bytes,
-            progress: None,
-            requested: None,
+    pub(super) fn publish(
+        &mut self,
+        id: u32,
+        now: Time,
+        body_bytes: u64,
+        data: usize,
+        total: usize,
+    ) {
+        self.0.push_back(Published {
+            pending: Pending {
+                id,
+                published: now,
+                body_bytes,
+                progress: None,
+                requested: None,
+            },
+            data,
+            total,
         });
     }
 
+    /// 只有新增收片或可指向原片的请求能续期。补片是否出队、是否超额由修复轮次另判。
     pub(super) fn report(&mut self, now: Time, progress: &[(u32, u16)], requests: &[(u32, u16)]) {
-        for &(id, count) in progress {
-            if let Some(frame) = self.0.iter_mut().find(|f| f.id == id) {
-                if frame.progress.is_none_or(|(_, old)| count > old) {
-                    frame.progress = Some((now, count));
-                }
-            }
-        }
         for frame in &mut self.0 {
-            if requests.iter().any(|&(id, _)| id == frame.id) {
-                frame.requested = Some(now);
+            let pending = &mut frame.pending;
+            let newest = progress
+                .iter()
+                .filter(|&&(id, count)| {
+                    id == pending.id && count > 0 && usize::from(count) < frame.total
+                })
+                .map(|&(_, count)| count)
+                .max();
+            if let Some(count) = newest.filter(|&n| pending.progress.is_none_or(|(_, old)| n > old))
+            {
+                pending.progress = Some((now, count));
+            }
+            if requests
+                .iter()
+                .any(|&(id, index)| id == pending.id && usize::from(index) < frame.data)
+            {
+                pending.requested = Some(now);
             }
         }
     }
 
     pub(super) fn frames(&self) -> impl DoubleEndedIterator<Item = &Pending> {
-        self.0.iter()
+        self.0.iter().map(|frame| &frame.pending)
     }
 
     pub(super) fn contains(&self, id: u32) -> bool {
@@ -75,7 +103,7 @@ impl Flight {
 
     /// 只结算确实发布过的帧。边界已推进但确认位图不再覆盖时，保留未知原因。
     pub(super) fn settle_first(&mut self, feedback: &Feedback) -> Option<Settlement> {
-        let id = self.0.front()?.id;
+        let id = self.0.front()?.pending.id;
         #[cfg(feature = "network-trace")]
         diag::event("flight.coverage", TraceKey::Frame(id), || {
             format!(
@@ -99,7 +127,7 @@ impl Flight {
 
     /// 保留按发布顺序结算的语义，不能跨过仍在收片的前帧。
     pub(super) fn expire_first(&mut self, now: Time, wait: Wait) -> Option<Settlement> {
-        let first = self.0.front()?;
+        let first = &self.0.front()?.pending;
         #[cfg(feature = "network-trace")]
         diag::event("flight.expiry", TraceKey::Frame(first.id), || {
             format!(
@@ -118,14 +146,14 @@ impl Flight {
             return None;
         }
         self.0.pop_front().map(|frame| Settlement {
-            id: frame.id,
+            id: frame.pending.id,
             result: Outcome::Unconfirmed,
         })
     }
 }
 
 impl Pending {
-    /// 旧策略把新增收片和重复请求都当成存活信号。两者都不会重写发布时刻。
+    /// 新增收片和有效的重复请求都能延长等待。两者都不会重写发布时刻。
     #[must_use]
     pub fn active_at(&self) -> Time {
         self.requested
@@ -164,25 +192,28 @@ mod tests {
     #[test]
     fn repeated_request_and_forward_progress_have_separate_clocks() {
         let mut flight = Flight::default();
-        flight.publish(11, Time(5), 1200);
-        flight.publish(12, Time(8), 900);
+        flight.publish(11, Time(5), 1200, 5, 6);
+        flight.publish(12, Time(8), 900, 5, 6);
         flight.report(Time(10), &[(11, 3), (11, 2)], &[(11, 4)]);
         flight.report(Time(20), &[(11, 3), (11, 1)], &[(11, 4), (99, 5)]);
-        let first = flight.0.front().unwrap();
+        let first = flight.frames().next().unwrap();
         assert_eq!(first.published, Time(5));
         assert_eq!(first.progress, Some((Time(10), 3)));
         assert_eq!(first.requested, Some(Time(20)));
-        let next = flight.0.back().unwrap();
+        let next = flight.frames().next_back().unwrap();
         assert_eq!((next.progress, next.requested), (None, None));
         flight.report(Time(30), &[(11, 4)], &[]);
-        assert_eq!(flight.0.front().unwrap().progress, Some((Time(30), 4)));
+        assert_eq!(
+            flight.frames().next().unwrap().progress,
+            Some((Time(30), 4))
+        );
     }
 
     #[test]
     fn the_wait_includes_transfer_and_never_skips_an_active_head() {
         let mut flight = Flight::default();
-        flight.publish(1, Time(5), 625);
-        flight.publish(2, Time(10), 1);
+        flight.publish(1, Time(5), 625, 5, 6);
+        flight.publish(2, Time(10), 1, 5, 6);
         let wait = Wait::new(250_000, 10_000, 0);
         flight.report(Time(50), &[], &[(1, 0)]);
         assert_eq!(flight.recent_bytes(Time(60), 11), 625);
@@ -216,7 +247,7 @@ mod tests {
     fn settlement_uses_coverage_and_emits_only_actual_pending_ids_once() {
         let mut flight = Flight::default();
         for id in [1, 2, 17, 33, 34] {
-            flight.publish(id, Time(0), 125);
+            flight.publish(id, Time(0), 125, 5, 6);
         }
         let receipt = Feedback {
             floor: 33,
