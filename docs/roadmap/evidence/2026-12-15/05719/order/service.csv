@@ -1,0 +1,9 @@
+order,model,frames,empty,false_empty,false_busy,sum_abs_us,better,worse
+front,measured,6531,6152,6,5919,24446272,0,0
+front,pending,6531,6152,7,426,5727211,5963,341
+front,anchored,6531,6152,2,438,5865254,5961,343
+front,exact_rate,6531,6152,4,54,873883,6232,66
+rs,measured,3247,3057,2,2938,12195326,0,0
+rs,pending,3247,3057,3,232,2837241,2953,179
+rs,anchored,3247,3057,3,235,2974110,2953,179
+rs,exact_rate,3247,3057,3,23,324637,3108,20
