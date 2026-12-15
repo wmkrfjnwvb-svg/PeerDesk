@@ -1609,7 +1609,7 @@ fn send_ready(
     let bps = tx.dispatch_bps(now, pacer, pacing);
     let dispatch = pacer.dispatch(now, bps);
     if !dispatch.packets.is_empty() {
-        net.begin_dispatch(now, bps, dispatch.credit);
+        net.begin_dispatch(now, dispatch.rate_bps, dispatch.credit);
     }
     for o in dispatch.packets {
         let header = Header {
@@ -1619,12 +1619,12 @@ fn send_ready(
             seq: *seq,
             send_time: now,
         };
-        tx.on_packet_sent(now, *seq, &o);
         *seq = seq.wrapping_add(1);
         let datagram = encode_datagram(&header, &o.body)?;
         let len = u64::try_from(datagram.len()).unwrap_or(u64::MAX);
         bytes = bytes.saturating_add(len);
         net.send(header.seq, datagram, now, &o);
+        tx.on_packet_dispatched(now, header.seq, &o, Some(dispatch.rate_bps));
     }
     Ok(bytes)
 }

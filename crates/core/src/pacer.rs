@@ -103,6 +103,8 @@ pub struct Credit {
 /// 一次真实出队与同一次结算。多次调用可有相同时间戳。
 #[derive(Debug)]
 pub struct Dispatch {
+    /// 本批回填令牌时给定的速率。不能从交网回调之后的控制器状态倒推。
+    pub rate_bps: u64,
     pub packets: Vec<Outgoing>,
     pub credit: Credit,
 }
@@ -268,6 +270,7 @@ impl Pacer {
             self.pop_media(&mut packets);
         }
         Dispatch {
+            rate_bps,
             packets,
             credit: Credit {
                 queued_packets,

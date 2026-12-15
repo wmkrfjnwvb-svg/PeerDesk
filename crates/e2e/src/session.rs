@@ -2038,7 +2038,10 @@ mod tests {
             let mut samples = Vec::new();
             log.write_measures(&mut samples).unwrap();
             let csv = String::from_utf8(samples).unwrap();
-            let lines = csv.lines().skip(1).collect::<Vec<_>>();
+            let mut table = csv.lines();
+            let names: Vec<_> = table.next().unwrap().split(',').collect();
+            let column = |key| names.iter().position(|&name| name == key).unwrap();
+            let lines = table.collect::<Vec<_>>();
             assert!(!lines.is_empty());
             let (recorded, bytes) = run_recorded(&s).unwrap();
             assert_eq!(fingerprint(&recorded), fingerprint(&plain));
@@ -2058,7 +2061,20 @@ mod tests {
                 assert_eq!(cols[0], t.to_string());
                 assert_eq!(cols[1], m.probe.to_string());
                 assert_eq!(cols[2], m.id.to_string());
-                assert_eq!(cols.last().unwrap(), &m.rate_after_bps.to_string());
+                assert_eq!(cols.len(), names.len());
+                assert_eq!(cols[column("rate_after_bps")], m.rate_after_bps.to_string());
+                assert_eq!(cols[column("sample_bps")], m.sample_bps.to_string());
+                if m.probe {
+                    assert_eq!(cols[column("dispatch_bps")], "NA");
+                    assert_eq!(m.pace_bytes_per_s, 0);
+                } else {
+                    let rate = cols[column("dispatch_bps")].parse::<u64>().unwrap();
+                    assert_eq!(rate / 8, m.pace_bytes_per_s);
+                    assert_eq!(
+                        cols[column("pace_bytes_per_s")],
+                        m.pace_bytes_per_s.to_string()
+                    );
+                }
             }
             let mut raw = Vec::new();
             log.debug.write(&mut raw).unwrap();

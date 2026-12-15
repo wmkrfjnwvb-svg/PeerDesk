@@ -8,6 +8,7 @@
 //! - 收得比发得慢（RECV 明显长于 SEND）：瓶颈在限速，这一帧的收包速率（收到的字节 ÷ RECV）就是这条路此刻
 //!   能给我们的速率——**容量样本**。
 //! - 收得和发得一样快：这条路至少有这么快——**下界样本**，只能把估计往上推。
+//! - 一批之内发完的帧没有独立发送跨度。接收速率可用于调速，试发节奏不能当作交付实测。
 //! - 太小的帧（少于两个包或不到 [`MIN_LENGTH`]）不算：静止时的小包不会把估计拉低。
 //!
 //! 节奏按估计的 1.25–1.75 倍（逐帧抖动，见 [`PACE_PERMILLE`]）发：比估计快一些，链路更宽时就能测出来（下界样本），
@@ -21,8 +22,10 @@
 mod allocation;
 mod descent;
 mod service;
+mod window;
 use allocation::{Allocation, Usage};
 use descent::{Descent, Timing};
+use window::Rates;
 
 use std::collections::BTreeMap;
 
@@ -111,7 +114,8 @@ struct Span {
     lost: u32,
     first_send: Option<Time>,
     last_send: Option<Time>,
-    /// 仅新确认arrived的原包才更新；未确认发送不刷新服务年龄，Time0合法。
+    /// 只用确认到达的原片确定发送窗口，按交网时间取两端，和反馈次序无关。
+    first_arrived_send: Option<Time>,
     last_arrived_send: Option<Time>,
     first_recv: Option<Time>,
     last_recv: Option<Time>,
@@ -123,17 +127,18 @@ struct Span {
     /// 报告里最早发出的那个包：(发出时刻, 到达时刻，没到为 `None`)。量路径抖动用（见 [`FrameCc::jitter_us`]）：
     /// 要用最早发出的包，不能用最早到达的——包乱序时最早到达的是几个包里路上最快的，抖动被藏掉大半。
     lead: Option<(Time, Option<Time>)>,
-    /// 发这一帧时节奏器打算按多快发（字节每秒）：节奏器每 2 ms 发一批，帧的包在一批里发完时量不出发送跨度，
-    /// 用它代替“发送速率”。探测组是 `u64::MAX`（探测串跨很多批，量得出来）。
-    pace: u64,
+    /// 第一批原片实际出队时的上限。只供诊断，不能当作发送实测。
+    dispatch_bps: Option<u64>,
+    /// 首片交网后为后续调速选出的试发上限（字节/秒）。探测组不受媒体试发上限约束。
+    trial_limit: u64,
     /// 发出的字节数（每个包含包头）：只给测量记录用，不参与任何决定。
     sent_bytes: u64,
 }
 
 impl Span {
-    fn sent_at(&mut self, now: Time, pace: u64, size: u32) {
+    fn sent_at(&mut self, now: Time, trial_limit: u64, size: u32) {
         if self.sent == 0 {
-            self.pace = pace;
+            self.trial_limit = trial_limit;
         }
         self.sent_bytes = self.sent_bytes.saturating_add(u64::from(size));
         self.sent = self.sent.saturating_add(1);
@@ -149,6 +154,8 @@ impl Span {
         }
         match recv {
             Some(at) => {
+                self.first_arrived_send =
+                    Some(self.first_arrived_send.map_or(send, |t| t.min(send)));
                 self.last_arrived_send = Some(self.last_arrived_send.map_or(send, |t| t.max(send)));
                 self.arrived = self.arrived.saturating_add(1);
                 if self.first_recv.is_none_or(|t| at < t) {
@@ -189,13 +196,13 @@ impl Span {
     }
 }
 
-/// 一帧测出来的结果。
+/// 调速输入。上调或降速均可由单批触发，独立交付证据另由 window 计算。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
-    /// 收得比发得慢：瓶颈在限速，收包速率就是此刻的可用容量（字节每秒）；第二个数是这一帧被拉长了多少
+    /// 按收包速率降低目标（字节每秒）。第二个数是这一帧被拉长了多少
     /// （收包跨度 − 发送跨度，微秒），决定这个样本有多可信（见 [`DECISIVE_STRETCH_US`]）。
     Capacity(u64, u64),
-    /// 收得和发得一样快：链路至少有这么快（字节每秒）。
+    /// 提高控制目标的候选（字节每秒）。单批受试发上限约束。
     AtLeast(u64),
     /// 探测串测得链路至少有这么快（字节每秒）：探测串长、跨度长，量得准，往上推不设上限（起步要一下推到位）。
     Probed(u64),
@@ -229,7 +236,7 @@ pub struct FrameCc {
     probes: BTreeMap<u32, Span>,
     /// 测完的探测组：(组号, 收包速率 bps)，等发送端取走（起步探测据此判断要不要接着往上探）。
     probe_results: Vec<(u32, u64)>,
-    /// 上次取走之后测完的帧里最大的下界（bps，见 [`RateEstimator::take_frame_bound`]）。
+    /// 上次取走之后最大的起探候选（bps，见 [`RateEstimator::take_frame_bound`]）。
     frame_bound: Option<u64>,
     /// 保留原始样本的身份，不受取走测量日志或本报告最大下界影响。
     observed: Option<FrameObservation>,
@@ -333,10 +340,16 @@ impl FrameCc {
 
     /// 一帧测完：按结果调整估计。
     pub fn on_sample(&mut self, sample: Sample) {
-        self.adjust(sample, Timing::Independent, None);
+        self.adjust(sample, Timing::Independent, None, None);
     }
 
-    fn adjust(&mut self, sample: Sample, timing: Timing, at: Option<Time>) {
+    fn adjust(
+        &mut self,
+        sample: Sample,
+        timing: Timing,
+        at: Option<Time>,
+        evidence: Option<FrameEvidence>,
+    ) {
         self.allocation.accept(sample);
         let before = self.capacity_bps;
         self.samples = self.samples.saturating_add(1);
@@ -369,6 +382,14 @@ impl FrameCc {
                 before / 1000,
                 self.capacity_bps / 1000,
                 match sample {
+                    Sample::AtLeast(b) if evidence != Some(FrameEvidence::LowerBound) =>
+                        format!("试发上调（{} kbps），未证实独立下界", b * 8 / 1000),
+                    Sample::Capacity(b, stretch) if evidence != Some(FrameEvidence::Capacity) =>
+                        format!(
+                            "接收侧降速（{} kbps，拉长 {} ms），未证实独立容量",
+                            b * 8 / 1000,
+                            stretch / 1000
+                        ),
                     Sample::AtLeast(b) => format!(
                         "一帧收得和发得一样快（{} kbps），链路至少这么宽",
                         b * 8 / 1000
@@ -385,9 +406,8 @@ impl FrameCc {
     }
 
     /// 一帧的记录齐了：算出测量结果；太小、只有一个包、或者没收到的不算。和当前估计比：
-    /// - 收包速率高过估计：链路比估计宽，下界样本（按收包和发送速率里小的算：接收端成批读包时到达挤在一起，
-    ///   收包速率虚高）；
-    /// - 收包速率明显低于估计（不到 [`DROP_PERMILLE`]），而且这一帧发得不比估计慢、收包跨度够长、
+    /// - 收包速率高过估计，允许在控制上限内试发。成批到达可能虚高，只有独立原片窗口可证明下界。
+    /// - 收包速率明显低于估计（不到 [`DROP_PERMILLE`]），而且控制上限不低于估计、收包跨度够长、
     ///   被拉长的部分超过路径抖动能解释的（[`JITTER_TIMES`]）：瓶颈在限速，容量样本。有包没到的帧照样算：
     ///   拥塞时队列满了丢包，到了的包按瓶颈的速率到达。试过“有包没到就不算”（为了仿真蜂窝链路乱序造成的假丢包），
     ///   130–200 kbps 的 ms-02683 上队列溢出的帧全被跳过，估计降不下来（码率中位 198 → 342 kbps，排队丢包每场 27 → 77）；
@@ -396,33 +416,36 @@ impl FrameCc {
     ///
     /// 没用上时带上原因（给测量记录）；判断本身和原来只返回 `Option` 时逐条相同。
     fn classify(&self, span: &Span) -> Result<Sample, UnusedWhy> {
-        let Some((send, recv, rate, sent_rate)) = Self::rates(span) else {
+        let Some(rates) = Rates::measure(span) else {
             return Err(Self::why_unrated(span));
         };
+        let rate = rates.received;
+        let recv = rates.recv_us;
+        let limit = Self::control_limit(span, rates);
         let estimate = self.capacity_bps / 8;
         if rate > estimate {
             if span.arrived < MIN_ARRIVED_TO_RAISE {
                 return Err(UnusedWhy::TooFew);
             }
-            Ok(Sample::AtLeast(rate.min(sent_rate)))
+            Ok(Sample::AtLeast(rate.min(limit)))
         } else if recv >= MIN_SPAN_US
-            && recv.saturating_sub(send) >= self.jitter_us.saturating_mul(JITTER_TIMES)
+            && rates.stretch() >= self.jitter_us.saturating_mul(JITTER_TIMES)
             && rate.saturating_mul(1000) < estimate.saturating_mul(DROP_PERMILLE)
-            && sent_rate >= estimate
+            && limit >= estimate
         {
-            Ok(Sample::Capacity(rate, recv.saturating_sub(send)))
+            Ok(Sample::Capacity(rate, rates.stretch()))
         } else if rate.saturating_mul(1000) >= estimate.saturating_mul(DROP_PERMILLE) {
             Err(UnusedWhy::Band)
         } else if recv < MIN_SPAN_US {
             Err(UnusedWhy::ShortSpan)
-        } else if recv.saturating_sub(send) < self.jitter_us.saturating_mul(JITTER_TIMES) {
+        } else if rates.stretch() < self.jitter_us.saturating_mul(JITTER_TIMES) {
             Err(UnusedWhy::Jitter)
         } else {
             Err(UnusedWhy::SentSlow)
         }
     }
 
-    /// [`Self::rates`] 算不出来的原因：包太少或字节太少，还是量不出（没有包到、只到一个、到达时刻都相同）。
+    /// [`Rates::measure`] 算不出来的原因：包太少或字节太少，还是量不出（没有包到、只到一个、到达时刻都相同）。
     fn why_unrated(span: &Span) -> UnusedWhy {
         let length = span.received.saturating_add(span.first_size);
         if span.sent < 2 {
@@ -463,7 +486,14 @@ impl FrameCc {
             last_send: span.last_send,
             first_recv: span.first_recv,
             last_recv: span.last_recv,
-            pace_bytes_per_s: if probe { 0 } else { span.pace },
+            dispatch_bps: span.dispatch_bps,
+            observation: self
+                .observed
+                .filter(|s| !probe && s.frame == id && s.available_at == now),
+            trial_limit_bytes_per_s: (!probe).then_some(span.trial_limit),
+            matched_send_bps: Rates::measure(span)
+                .and_then(|r| r.matched_send)
+                .map(|r| r.saturating_mul(8)),
             jitter_us,
             verdict,
             sample_bps,
@@ -495,68 +525,44 @@ impl FrameCc {
                 (MeasureVerdict::Capacity, b.saturating_mul(8), stretch)
             }
             Err(why) => {
-                let (rate, stretch) = Self::rates(span).map_or((0, 0), |(send, recv, rate, _)| {
-                    (rate, recv.saturating_sub(send))
-                });
+                let (rate, stretch) =
+                    Rates::measure(span).map_or((0, 0), |r| (r.received, r.stretch()));
                 (MeasureVerdict::Unused(why), rate.saturating_mul(8), stretch)
             }
         }
     }
 
-    /// 一帧的（发送跨度, 收包跨度, 收包速率, 发送速率），跨度微秒、速率字节每秒；太小、只有一个包、没收到的帧没有。
-    fn rates(span: &Span) -> Option<(u64, u64, u64, u64)> {
-        let send = span.last_send?.since(span.first_send?);
-        let recv = span.last_recv?.since(span.first_recv?);
-        let length = span.received.saturating_add(span.first_size);
-        if span.sent < 2 || length < MIN_LENGTH || recv == 0 || span.received == 0 {
-            return None;
+    /// 跨批次可按实测约束调速。单批只有到达速率，允许在试发上限内探索。
+    /// 这个上限不参与计算交付证据，也不会回写已出队的节奏。
+    fn control_limit(span: &Span, rates: Rates) -> u64 {
+        match rates.over_full_span {
+            Some(measured) => measured,
+            None => span.trial_limit,
         }
-        let rate = span.received.saturating_mul(1_000_000) / recv;
-        // 发送速率：量得出来就用量的；一批里发完的，用节奏器打算的速率（往上推最多推到它，
-        // 接收端成批读包、到达挤在一起时收包速率虚高，不能按它往上推）
-        let sent_rate = if send >= PACER_TICK_US {
-            span.received.saturating_mul(1_000_000) / send
-        } else {
-            span.pace
-        };
-        Some((send, recv, rate, sent_rate))
     }
 
-    /// 这一帧证明链路至少多宽（比特每秒）：和下界样本同样的条件（至少 [`MIN_ARRIVED_TO_RAISE`] 个包），
-    /// 不和当前估计比。
+    /// 仅授权尝试探测。能否用于像素预算由同一原片的独立证据决定。
     fn bound(span: &Span) -> Option<u64> {
-        let (_, _, rate, sent_rate) = Self::rates(span)?;
-        (span.arrived >= MIN_ARRIVED_TO_RAISE).then(|| rate.min(sent_rate).saturating_mul(8))
+        let rates = Rates::measure(span)?;
+        (span.arrived >= MIN_ARRIVED_TO_RAISE).then(|| {
+            rates
+                .received
+                .min(Self::control_limit(span, rates))
+                .saturating_mul(8)
+        })
     }
 
-    fn remember_frame(&mut self, now: Time, frame: u32, span: &Span, sample: Sample) {
-        let (Some(sent_at), Some(start)) = (span.last_arrived_send, span.first_send) else {
+    fn remember_frame(&mut self, observed: Option<FrameObservation>) {
+        let Some(current) = observed else {
             return;
         };
-        // 迟到的旧报告可以按原规则参与调速，但不能盖掉更新的原始证据。
+        // 旧报告仍可参与调速，但不能覆盖更新的原片证据。
         if self
             .observed
-            .is_some_and(|old| (old.sent_at, old.frame) >= (sent_at, frame))
+            .is_none_or(|old| (old.sent_at, old.frame) < (current.sent_at, current.frame))
         {
-            return;
+            self.observed = Some(current);
         }
-        let (bytes_per_s, kind) = match sample {
-            Sample::Probed(_) => return,
-            Sample::Capacity(b, _) => (b, FrameEvidence::Capacity),
-            Sample::AtLeast(b)
-                if span.arrived == span.sent && sent_at.since(start) >= PACER_TICK_US =>
-            {
-                (b, FrameEvidence::LowerBound)
-            }
-            Sample::AtLeast(b) => (b, FrameEvidence::Unconfirmed),
-        };
-        self.observed = Some(FrameObservation {
-            frame,
-            sent_at,
-            available_at: now,
-            bps: bytes_per_s.saturating_mul(8),
-            kind,
-        });
     }
 
     fn service_key(service: &ClosedService) -> (u128, Time, ServiceIdentityOrder) {
@@ -684,6 +690,10 @@ impl RateEstimator for FrameCc {
     }
 
     fn on_sent(&mut self, now: Time, packet: &SentPacket) {
+        self.on_dispatch(now, packet, None);
+    }
+
+    fn on_dispatch(&mut self, now: Time, packet: &SentPacket, dispatch_bps: Option<u64>) {
         self.allocation.expire(now);
         let previous = self.last_departure.replace(now);
         if let PacketKind::Probe(id) = packet.kind {
@@ -715,15 +725,16 @@ impl RateEstimator for FrameCc {
                 self.pace_permille = PACE_PERMILLE.1;
             }
         }
-        let pace = self.pacing_rate() / 8;
+        let trial_limit = self.pacing_rate() / 8;
         let span = self.frames.entry(frame).or_default();
         if span.sent == 0 {
+            span.dispatch_bps = dispatch_bps;
             span.prior_gap_us = previous.map(|t| now.since(t));
         }
         if self.link_evidence {
             span.sequence.get_or_insert((packet.seq, packet.seq)).1 = packet.seq;
         }
-        span.sent_at(now, pace, packet.size);
+        span.sent_at(now, trial_limit, packet.size);
         // 太旧的记录丢掉（报告丢了的那几帧）
         while let Some((&old, s)) = self.frames.first_key_value() {
             if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
@@ -878,8 +889,10 @@ impl FrameCc {
             && resumed
             && matches!(sample, Sample::AtLeast(_))
         {
-            if let Some((send, recv, _, _)) = Self::rates(span) {
-                if send < PACER_TICK_US && recv <= self.jitter_us.saturating_mul(JITTER_TIMES) {
+            if let Some(rates) = Rates::measure(span) {
+                if rates.over_full_span.is_none()
+                    && rates.recv_us <= self.jitter_us.saturating_mul(JITTER_TIMES)
+                {
                     return Err(UnusedWhy::Jitter);
                 }
             }
@@ -923,8 +936,10 @@ impl FrameCc {
             // 仅靠最后一个低样本反弹，可能连新的基准目标都无法持续交付。
             // 只在更早交网的另一帧也测到这份基础交付时，才暂借编码余量。
             let supported = prior.is_some_and(|old| {
-                old.kind == FrameEvidence::Capacity
-                    && span.first_send.is_some_and(|sent| old.sent_at < sent)
+                matches!(
+                    old.kind,
+                    FrameEvidence::Capacity | FrameEvidence::ReceiverOnly
+                ) && span.first_send.is_some_and(|sent| old.sent_at < sent)
                     && old.bps >= self.evidence_bps()
             });
             return supported.then_some(Usage::Encoding(self.capacity_bps));
@@ -940,8 +955,9 @@ impl FrameCc {
             Timing::Independent
         };
         let prior = self.observed;
-        self.remember_frame(now, frame, span, sample);
-        self.adjust(sample, timing, Some(now));
+        let observed = window::observation(span, frame, now, sample);
+        self.remember_frame(observed);
+        self.adjust(sample, timing, Some(now), observed.map(|s| s.kind));
         self.allocation.observe_in_flight(now, span.last_send);
         if let Some(usage) = self.short_term_usage(span, previous, prior) {
             if let Some(expires) = self.allocation.grant(now, rtt_us, usage) {
@@ -1469,6 +1485,9 @@ mod tests {
         assert_eq!(first.last_recv, Some(Time(1_005_000 + 19 * 480)));
         assert_eq!(first.sample_bps, 20_000_000, "收得和发得一样快：20 Mbps");
         assert_eq!(first.at, Time(1_600_000));
+        assert_eq!(first.dispatch_bps, None);
+        assert_eq!(first.matched_send_bps, Some(20_000_000));
+        assert_eq!(first.observation.unwrap().kind, FrameEvidence::LowerBound);
         assert_eq!(
             (
                 first.capacity_before_bps,
@@ -1478,8 +1497,8 @@ mod tests {
             (2_000_000, 3_000_000, 2_100_000)
         );
         assert_eq!(
-            first.pace_bytes_per_s,
-            2_000_000 * PACE_PERMILLE.1 / 1000 / 8
+            first.trial_limit_bytes_per_s,
+            Some(2_000_000 * PACE_PERMILLE.1 / 1000 / 8)
         );
         // 两个包的帧：没被用上（包太少），样本值是量到的收包速率
         assert_eq!(m[1].verdict, MeasureVerdict::Unused(UnusedWhy::TooFew));
@@ -1608,7 +1627,8 @@ mod tests {
         let m = measures_of(&mut c, true);
         assert_eq!(m.len(), 1);
         assert_eq!((m[0].id, m[0].verdict), (7, MeasureVerdict::Probed));
-        assert_eq!(m[0].pace_bytes_per_s, 0);
+        assert_eq!(m[0].dispatch_bps, None);
+        assert_eq!(m[0].trial_limit_bytes_per_s, None);
         assert_eq!(m[0].sample_bps, 20_000_000);
         assert_eq!(m[0].capacity_after_bps, 20_000_000);
         // 一帧发出后报告一直没来：过了保留时间被丢掉，也留一条“过期”

@@ -632,13 +632,19 @@ pub struct FrameMeasure {
     pub first_recv: Option<Time>,
     /// 见 `first_recv`。
     pub last_recv: Option<Time>,
-    /// 发这一帧时节奏器打算的速率（字节每秒）；探测组为 0。
-    pub pace_bytes_per_s: u64,
+    /// 第一批原片实际出队时的节奏上限（bit/s）。探测和无批次信息的交网为 None。
+    pub dispatch_bps: Option<u64>,
+    /// 首片交网后选出的试发上限（字节/秒）。只用于调速，不是发送实测。
+    pub trial_limit_bytes_per_s: Option<u64>,
+    /// 已到达字节在这些包的本地发送跨度上的速率。跨度不足时未知。
+    pub matched_send_bps: Option<u64>,
+    /// 本次实际发布的原片证据，可能只有接收侧速率。与调速选用的值分别记录。
+    pub observation: Option<FrameObservation>,
     /// 对账时的路径抖动（微秒）。
     pub jitter_us: u64,
     /// 结论。
     pub verdict: crate::record::MeasureVerdict,
-    /// 样本值（比特每秒）：用上的是样本，没用上的是量到的收包速率。
+    /// 控制器采用的值（比特每秒），未采用时为收包速率。是否有独立证据见 observation。
     pub sample_bps: u64,
     /// 被拉长了多少（微秒）。
     pub stretch_us: u64,
@@ -685,15 +691,28 @@ pub enum ServiceSource {
     Probe(u32),
 }
 
-/// 已采纳的逐帧原始观测。区分瓶颈、可独立验证的下界和仅供调速的下界。
+/// 已采纳的逐帧原始观测。只有独立收发窗口才能证明容量或下界。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameEvidence {
     /// 收包明显慢于发包，采纳的是收包速率。
     Capacity,
     /// 原片全到且本地发送跨度可测。
     LowerBound,
-    /// 成批发出依赖计划节奏，或只有部分原片到达。
+    /// 降速时只有接收跨度。可核对另一帧的交付，不能单独证明可用容量。
+    ReceiverOnly,
+    /// 试发时本地跨度不足或只有部分原片到达。只记录接收侧的速率。
     Unconfirmed,
+}
+
+impl FrameEvidence {
+    /// 只有独立的收发测量才能为媒体预算提供速率证据。
+    #[must_use]
+    pub const fn independent(self) -> bool {
+        match self {
+            Self::Capacity | Self::LowerBound => true,
+            Self::ReceiverOnly | Self::Unconfirmed => false,
+        }
+    }
 }
 
 /// 一条采纳事实。报告和交网用发送端本地时钟，速率未做平滑或利用率折扣。
@@ -776,6 +795,11 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     /// 发出了一个包（含重传、探测）。
     fn on_sent(&mut self, _now: Time, _packet: &SentPacket) {}
 
+    /// 实际交网事件，附本批令牌回填速率。不按帧测量的估计器只消费交网事实。
+    fn on_dispatch(&mut self, now: Time, packet: &SentPacket, _dispatch_bps: Option<u64>) {
+        self.on_sent(now, packet);
+    }
+
     /// 已交网原片对应新变化画面。未证实、细化和独立帧不能产生新变化证据。
     fn on_frame_input(&mut self, _frame: u32, _input: FrameInput) {}
 
@@ -810,7 +834,7 @@ pub trait RateEstimator: Send + std::fmt::Debug {
         None
     }
 
-    /// 取走上次取走之后测完的帧里最大的下界（比特每秒）：这一帧收得多快（取收包和发送速率里小的），链路至少这么宽。
+    /// 取走最大的起探候选（比特每秒）。单批可以触发探测，不能给像素预算证明下界。
     /// 起步探测靠它决定探不探（见 [`crate::media::MediaSender::set_start_probe`]）。
     fn take_frame_bound(&mut self) -> Option<u64> {
         None

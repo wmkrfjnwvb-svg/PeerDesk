@@ -52,11 +52,12 @@ impl Departures {
                 |(start, end)| end.since(start).to_string(),
             )
         }
-        writeln!(out,"at_us,probe,id,sent,arrived,lost,bytes,send_us,recv_us,pace_bytes_per_s,jitter_us,verdict,sample_bps,stretch_us,capacity_before_bps,capacity_after_bps,rate_after_bps")?;
+        writeln!(out,"at_us,probe,id,sent,arrived,lost,bytes,send_us,recv_us,pace_bytes_per_s,jitter_us,verdict,sample_bps,stretch_us,capacity_before_bps,capacity_after_bps,rate_after_bps,dispatch_bps,trial_limit_bytes_per_s,matched_send_bps,evidence,evidence_bps")?;
+        let optional = |v: Option<u64>| v.map_or_else(|| "NA".to_owned(), |x| x.to_string());
         for m in &self.measures {
             writeln!(
                 out,
-                "{},{},{},{},{},{},{},{},{},{},{},{:?},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{},{},{:?},{},{},{},{},{},{},{},{},{},{}",
                 m.at.micros(),
                 m.probe,
                 m.id,
@@ -66,14 +67,20 @@ impl Departures {
                 m.bytes,
                 span(m.first_send, m.last_send),
                 span(m.first_recv, m.last_recv),
-                m.pace_bytes_per_s,
+                optional(m.dispatch_bps.map(|bps| bps / 8)),
                 m.jitter_us,
                 m.verdict,
                 m.sample_bps,
                 m.stretch_us,
                 m.capacity_before_bps,
                 m.capacity_after_bps,
-                m.rate_after_bps
+                m.rate_after_bps,
+                optional(m.dispatch_bps),
+                optional(m.trial_limit_bytes_per_s),
+                optional(m.matched_send_bps),
+                m.observation
+                    .map_or_else(|| "NA".to_owned(), |s| format!("{:?}", s.kind)),
+                optional(m.observation.map(|s| s.bps))
             )?;
         }
         out.flush()

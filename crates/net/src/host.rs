@@ -257,9 +257,10 @@ fn send_paced(
 ) -> Result<(), NetError> {
     let now = link.now();
     let bps = media.dispatch_bps(now, pacer, pacing);
-    for o in pacer.pop_ready(now, bps) {
+    let batch = pacer.dispatch(now, bps);
+    for o in batch.packets {
         let seq = link.send_flags(Channel::Video, o.flags, &o.body)?;
-        media.on_packet_sent(link.now(), seq, &o);
+        media.on_packet_dispatched(link.now(), seq, &o, Some(batch.rate_bps));
     }
     Ok(())
 }

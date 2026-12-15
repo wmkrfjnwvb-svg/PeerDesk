@@ -327,3 +327,131 @@ fn a_slow_pacing_draw_does_not_make_the_old_target_unsustainable() {
     assert_eq!(cc.rate_bps(), 4_000_000);
     assert_eq!(cc.evidence_bps(), 2_800_000);
 }
+
+// 还原 ms-05719 的实际交网与到达报告。三个原片同批出队，不能从本地跨度量出发送速率。
+fn one_release(
+    capacity: u64,
+    frame: u32,
+    at: u64,
+    report: u64,
+    arrivals: &[(u32, u64)],
+    prior_draws: usize,
+) -> FrameCc {
+    let mut cc = FrameCc::new(Profile::WIRELESS, capacity, 100_000, 30_000_000);
+    cc.capacity_bps = capacity;
+    cc.samples = 1;
+    for _ in 0..prior_draws {
+        cc.next_pace();
+    }
+    cc.pace_permille = 1361;
+    let release = cc.pacing_bps();
+    let mut delivered = Vec::new();
+    for (seq, &(size, recv)) in (0..).zip(arrivals) {
+        let sent = SentPacket {
+            seq,
+            send_time: Time(at),
+            size,
+            kind: PacketKind::Media,
+            frame: Some(frame),
+        };
+        cc.on_dispatch(Time(at), &sent, release);
+        delivered.push(PacketResult {
+            sent,
+            recv_time: Some(Time(recv)),
+        });
+    }
+    cc.on_frame_packet_count(
+        frame,
+        std::num::NonZeroU32::new(u32::try_from(arrivals.len()).unwrap()).unwrap(),
+    );
+    cc.on_report(Time(report), &delivered, 50_000);
+    cc
+}
+
+#[test]
+fn service_evidence_cannot_inherit_the_next_pacing_draw() {
+    let mut cc = one_release(
+        12_180_814,
+        392,
+        24_499_755,
+        24_567_268,
+        &[(1194, 24_528_500), (1194, 24_529_000), (492, 24_529_000)],
+        0,
+    );
+    let sample = cc.frame_observation().unwrap();
+    assert_eq!(sample.kind, FrameEvidence::Unconfirmed);
+    assert_eq!(
+        sample.bps, 26_976_000,
+        "本次交付只证明了接收跨度，不得填入未来的节奏"
+    );
+    let m = cc.take_measures()[0];
+    assert_eq!(m.observation, Some(sample));
+    assert_eq!(m.dispatch_bps, Some(16_578_087));
+    assert_eq!(m.matched_send_bps, None);
+    assert_ne!(m.trial_limit_bytes_per_s, m.dispatch_bps.map(|n| n / 8));
+    let notes = cc.take_notes().join(" ");
+    assert!(!notes.contains("链路至少这么宽"), "{notes}");
+}
+
+#[test]
+fn service_evidence_requires_an_independent_send_span_even_when_reducing_rate() {
+    let cc = one_release(
+        10_828_000,
+        464,
+        26_166_405,
+        26_227_235,
+        &[
+            (1194, 26_193_000),
+            (1194, 26_196_250),
+            (1194, 26_197_000),
+            (168, 26_196_000),
+        ],
+        0,
+    );
+    let sample = cc.frame_observation().unwrap();
+    assert_eq!(sample.kind, FrameEvidence::ReceiverOnly);
+    assert!(!sample.kind.independent());
+    assert_eq!(sample.bps, 5_112_000);
+    assert!(cc.capacity_bps() < 10_828_000, "调速仍可对风险作出反应");
+}
+
+#[test]
+fn changing_the_trial_limit_changes_only_control_for_the_same_burst() {
+    let measure = |draws| {
+        one_release(
+            12_180_814,
+            7,
+            0,
+            60_000,
+            &[(1194, 30_000), (1194, 30_500), (492, 30_500)],
+            draws,
+        )
+        .take_measures()[0]
+    };
+    let (a, b) = (measure(0), measure(1));
+    assert_ne!(a.trial_limit_bytes_per_s, b.trial_limit_bytes_per_s);
+    assert_ne!(a.sample_bps, b.sample_bps);
+    assert_eq!(a.dispatch_bps, b.dispatch_bps);
+    assert_eq!(a.observation, b.observation);
+    assert_eq!(a.observation.unwrap().bps, 26_976_000);
+}
+
+#[test]
+fn lost_first_release_cannot_prove_a_send_interval_for_the_arrivals() {
+    let mut span = Span::default();
+    for sent in [0, 4_000, 4_000, 4_000] {
+        span.sent_at(Time(sent), 3_000_000, 1200);
+    }
+    // 先报告后发的一批，最后才报告早一批丢失。收到的三个包全部来自同一次出队。
+    for recv in [52_000, 44_000, 48_000] {
+        span.record(Time(4_000), Some(Time(recv)), 1200);
+    }
+    span.record(Time(0), None, 1200);
+    let sample =
+        window::observation(&span, 7, Time(80_000), Sample::Capacity(300_000, 4_000)).unwrap();
+    assert_eq!(sample.kind, FrameEvidence::ReceiverOnly);
+    assert_eq!(sample.bps, 2_400_000);
+    let rates = Rates::measure(&span).unwrap();
+    assert_eq!(rates.over_full_span, Some(600_000));
+    assert_eq!(rates.matched_send, None);
+}

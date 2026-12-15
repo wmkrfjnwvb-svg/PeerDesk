@@ -73,9 +73,15 @@ impl Network {
         }
     }
 
-    pub fn sent(&mut self, packet: SentPacket, total: Option<NonZeroU32>) {
+    pub fn sent(
+        &mut self,
+        packet: SentPacket,
+        total: Option<NonZeroU32>,
+        dispatch_bps: Option<u64>,
+    ) {
         self.history.on_sent(packet);
-        self.estimator.on_sent(packet.send_time, &packet);
+        self.estimator
+            .on_dispatch(packet.send_time, &packet, dispatch_bps);
         if let Some((frame, count)) = packet.frame.zip(total) {
             self.estimator.on_frame_packet_count(frame, count);
         }
@@ -328,7 +334,7 @@ mod tests {
             kind: PacketKind::Media,
             send_time: Time(10),
         };
-        link.sent(p, NonZeroU32::new(1));
+        link.sent(p, NonZeroU32::new(1), None);
         let first = link.feedback(Time(80), Some(&report), 50);
         assert_eq!(first.frame_bound_bps, Some(1200));
         let replay = link.feedback(Time(100), Some(&report), 50);

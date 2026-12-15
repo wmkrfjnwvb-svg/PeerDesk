@@ -803,6 +803,17 @@ impl MediaSender {
 
     /// 一个数据报交给了网络（`seq` 是数据报头里的序号）。到达报告据此对账。
     pub fn on_packet_sent(&mut self, now: Time, seq: u32, out: &Outgoing) {
+        self.on_packet_dispatched(now, seq, out, None);
+    }
+
+    /// 交网成功后才记账。没有批次记录时保留未知，不能从控制器回读后续的节奏。
+    pub fn on_packet_dispatched(
+        &mut self,
+        now: Time,
+        seq: u32,
+        out: &Outgoing,
+        dispatch_bps: Option<u64>,
+    ) {
         if out.kind == PacketKind::Media && out.flags & FLAG_PARITY == 0 {
             if let (Some(ring), Some((frame, _))) = (&mut self.stage_identities, out.fragment) {
                 ring.submitted(frame, now);
@@ -864,7 +875,7 @@ impl MediaSender {
             .and_then(|frame| self.recent.iter().find(|k| k.frame == frame));
         let total =
             kept.and_then(|k| std::num::NonZeroU32::new(u32::try_from(k.packets.len()).ok()?));
-        self.network.sent(packet, total);
+        self.network.sent(packet, total, dispatch_bps);
         if let Some(k) = kept.filter(|k| k.input != FrameInput::Other) {
             self.network.frame_input(k.frame, k.input);
         }
@@ -999,8 +1010,7 @@ impl MediaSender {
         {
             return Some(target.min(delivered));
         }
-        if sample.kind != crate::estimator::FrameEvidence::Unconfirmed && sample.valid_at(now, age)
-        {
+        if sample.kind.independent() && sample.valid_at(now, age) {
             Some(target.min(sample.bps))
         } else {
             None
@@ -1052,7 +1062,7 @@ impl MediaSender {
         self.probe_on_bound(now, bound_bps);
     }
 
-    /// 测完一帧，链路至少 `bound_bps`：还在等的起步探测，这一帧证明链路是起步码率的 2 倍以上就开始探。
+    /// 测完一帧，起探候选达到起步码率的 2 倍以上就开始探。独立下界另由原片确认。
     /// 证明不了的帧不下结论（可能是抖动拉长了一帧），接着等下一帧，到 [`START_PROBE_WAIT_MAX_US`] 为止。
     fn probe_on_bound(&mut self, now: Time, bound_bps: u64) {
         let Some(p) = self.start_probe.filter(|p| p.started.is_none()) else {
