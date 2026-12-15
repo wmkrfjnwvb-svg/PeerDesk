@@ -299,11 +299,7 @@ impl super::MediaSender {
         }
     }
 
-    /// 最晚一次活动决定何时静默，最早待结算帧决定还有多少时间。
-    pub(super) fn quiet_fragment(&self, now: Time, feedback_us: u64) -> Option<Fragment> {
-        if self.codec != super::Codec::H264 || !self.reports || self.wants_frame() {
-            return None;
-        }
+    fn quiet_tail(&self, now: Time, feedback_us: u64) -> Option<&Kept> {
         let first = self.flight.frames().next()?;
         let tail = self.recent.back()?;
         let round_trip = self.resend_after_us();
@@ -319,6 +315,15 @@ impl super::MediaSender {
         {
             return None;
         }
+        Some(tail)
+    }
+
+    /// 最晚一次活动决定何时静默，最早待结算帧决定还有多少时间。
+    pub(super) fn quiet_fragment(&self, now: Time, feedback_us: u64) -> Option<Fragment> {
+        if self.codec != super::Codec::H264 || !self.reports || self.wants_frame() {
+            return None;
+        }
+        let tail = self.quiet_tail(now, feedback_us)?;
         tail.packets
             .iter()
             .rev()
@@ -411,6 +416,57 @@ impl HeadGap {
         }
     }
 
+    fn head_retry(
+        floor: u32,
+        requests: &Requests,
+        inventory: &Inventory<'_>,
+    ) -> Option<(Fragment, Time, Time)> {
+        let [id] = requests.missing.as_slice() else {
+            return None;
+        };
+        let first = inventory.flight.frames().next()?;
+        if first.id != id.0
+            || floor.checked_add(1) != Some(first.id)
+            || inventory.flight.frames().nth(2).is_none()
+        {
+            return None;
+        }
+        if inventory.attempts.received(*id) {
+            return None;
+        }
+        let Some(Retry::Sent(last)) = inventory.attempts.retry(*id) else {
+            return None;
+        };
+        Some((*id, first.published, last))
+    }
+
+    fn affordable(&self, id: Fragment, requests: &Requests, inventory: &Inventory<'_>) -> bool {
+        let Some(frame) = inventory.kept.iter().find(|k| k.frame == id.0) else {
+            return false;
+        };
+        if !requests
+            .progress
+            .iter()
+            .any(|&(f, count)| f == id.0 && usize::from(count) + 1 == frame.packets.len())
+        {
+            return false;
+        }
+        if let Some(packet) = frame.packets.get(usize::from(id.1)) {
+            // 按同一层的包体字节核算。Kept 只含原片，校验片不能扩大额外补发额度。
+            if self.bounded {
+                let original = frame
+                    .packets
+                    .iter()
+                    .fold(0usize, |sum, p| sum.saturating_add(p.body.len()));
+                if !self.can_duplicate(packet.body.len(), original) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     pub(super) fn consider(
         &mut self,
         seq: u32,
@@ -424,26 +480,11 @@ impl HeadGap {
         if previous == self.last {
             return;
         }
-        let [id] = requests.missing.as_slice() else {
-            return;
-        };
-        let Some(first) = inventory.flight.frames().next() else {
-            return;
-        };
-        if first.id != id.0
-            || floor.checked_add(1) != Some(first.id)
-            || inventory.flight.frames().nth(2).is_none()
-        {
-            return;
-        }
-        if inventory.attempts.received(*id) {
-            return;
-        }
-        let Some(Retry::Sent(last)) = inventory.attempts.retry(*id) else {
+        let Some((id, published, last)) = Self::head_retry(floor, requests, inventory) else {
             return;
         };
         if !early {
-            self.honor(*id, last, round);
+            self.honor(id, last, round);
             return;
         }
         let urgent = if self.by_growth {
@@ -453,40 +494,18 @@ impl HeadGap {
                 .next_back()
                 .is_some_and(|newest| round.new_work(newest.published, last))
         } else {
-            round.in_early_window(first.published, last)
+            round.in_early_window(published, last)
         };
-        if !urgent {
+        if !urgent || !self.affordable(id, requests, inventory) {
             return;
         }
-        let Some(frame) = inventory.kept.iter().find(|k| k.frame == first.id) else {
-            return;
+        // 唯一明确缺口仍走正常预算和出队，不在此处声明补发成功。
+        round.wait_us = if self.by_growth {
+            round.now.since(last)
+        } else {
+            round.wait_us.div_ceil(2)
         };
-        if !requests
-            .progress
-            .iter()
-            .any(|&(f, count)| f == first.id && usize::from(count) + 1 == frame.packets.len())
-        {
-            return;
-        }
-        // 只有这一个被点名的缺口。上次补片已交网，仍经过原额度和计费。
-        if let Some(packet) = frame.packets.get(usize::from(id.1)) {
-            // 按同一层的包体字节核算。Kept 只含原片，校验片不能扩大额外补发额度。
-            if self.bounded {
-                let original = frame
-                    .packets
-                    .iter()
-                    .fold(0usize, |sum, p| sum.saturating_add(p.body.len()));
-                if !self.can_duplicate(packet.body.len(), original) {
-                    return;
-                }
-            }
-            round.wait_us = if self.by_growth {
-                round.now.since(last)
-            } else {
-                round.wait_us.div_ceil(2)
-            };
-            self.protect(*id, last);
-        }
+        self.protect(id, last);
     }
 }
 
@@ -526,10 +545,9 @@ mod gap_tests {
     #[test]
     fn new_work_behind_the_same_hole_is_a_signal_only_after_actual_departure() {
         let r = Round::new(Time(110), 1_000_000, 50, 0);
-        assert!(!r.new_work(Time(92), Time(92)));
-        assert!(!r.new_work(Time(90), Time(92)));
-        assert!(!r.new_work(Time(109), Time(60)));
-        assert!(!r.new_work(Time(112), Time(102)));
+        for (latest, last) in [(92, 92), (90, 92), (109, 60), (112, 102)] {
+            assert!(!r.new_work(Time(latest), Time(last)));
+        }
         assert!(r.new_work(Time(100), Time(92)));
     }
 
