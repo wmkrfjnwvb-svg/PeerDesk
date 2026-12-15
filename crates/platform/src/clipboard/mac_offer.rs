@@ -12,7 +12,7 @@ use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardItemDataProvider, NSPasteboardType,
     NSPasteboardTypeFileURL, NSPasteboardWriting,
 };
-use objc2_foundation::{NSArray, NSObject, NSString};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use peerdesk_net::clipsync::FileOffer;
 
 static CHANGE: AtomicIsize = AtomicIsize::new(-1);
@@ -38,7 +38,7 @@ define_class!(
     #[ivars = ProviderIvars]
     struct FileProvider;
 
-    unsafe impl objc2_foundation::NSObjectProtocol for FileProvider {}
+    unsafe impl NSObjectProtocol for FileProvider {}
 
     unsafe impl NSPasteboardItemDataProvider for FileProvider {
         #[unsafe(method(pasteboard:item:provideDataForType:))]

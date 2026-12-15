@@ -155,6 +155,8 @@ data class RouteResult(
  */
 class TouchRouter(private val tapSlopPx: Float = 8f) {
     private val roles = HashMap<Int, Role>()
+    private var blocked = false
+    var acceptsDesktop: (Float, Float) -> Boolean = { _, _ -> true }
 
     /** 给出屏幕坐标落在哪个区域；鼠标模式关着时为 null，所有手指都转发。 */
     var hitTest: ((Float, Float) -> Zone?)? = null
@@ -168,7 +170,14 @@ class TouchRouter(private val tapSlopPx: Float = 8f) {
         val mouse = ArrayList<MouseEvent>()
         // 新手势开始、或者系统取消了整个手势：之前的手指一个不留地收尾（还按着的鼠标键要松开）。
         // 真机上见过系统拿走三指手势时，取消事件里只带一根手指，按事件里的手指收尾会漏掉别的手指
+        // 新手势若从工具按钮或留白开始，就不会发 FIRST。仍须结束前一个丢失 UP 的拖动。
+        if (action == MotionEvent.ACTION_DOWN && !blocked && Role.Forward in roles.values) {
+            ops.firstOrNull()?.let { touches.add(it.copy(phase = TouchPhase.CANCEL)) }
+        }
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_CANCEL) endAll(mouse)
+        if (action == MotionEvent.ACTION_DOWN) blocked = false
+        // 核心将画面外坐标夹到边缘。禁止从留白开始点击，也不能漏掉一次拖动的松键。
+        // Cancel 在核心里结束整个手势，剩余触点直到下一次 ACTION_DOWN 都不能再变成点击。
         for (op in ops) {
             if (op.phase == TouchPhase.DOWN) {
                 val role: Role = when (hitTest?.invoke(op.x, op.y)) {
@@ -178,8 +187,15 @@ class TouchRouter(private val tapSlopPx: Float = 8f) {
                     Zone.Close -> Role.Close
                     Zone.Mini -> Role.Mini(op.x, op.y, op.x, op.y)
                     // 第一根手指告诉核心“新手势”，让它清掉可能留下的状态
-                    null -> Role.Forward.also {
+                    null -> {
+                        if (blocked) continue
+                        if (!acceptsDesktop(op.x, op.y)) {
+                            if (Role.Forward in roles.values) touches.add(op.copy(phase = TouchPhase.CANCEL))
+                            blocked = true
+                            continue
+                        }
                         touches.add(if (action == MotionEvent.ACTION_DOWN) op.copy(phase = TouchPhase.FIRST) else op)
+                        Role.Forward
                     }
                 }
                 roles[op.id] = role
@@ -190,7 +206,15 @@ class TouchRouter(private val tapSlopPx: Float = 8f) {
             val up = op.phase == TouchPhase.UP
             val ending = up || op.phase == TouchPhase.CANCEL
             when (role) {
-                Role.Forward -> if (move) moves.add(op) else touches.add(op)
+                Role.Forward -> when {
+                    blocked -> Unit
+                    move -> moves.add(op) // 捏合、平移、拖动中途允许越界
+                    up && !acceptsDesktop(op.x, op.y) -> {
+                        blocked = true
+                        touches.add(op.copy(phase = TouchPhase.CANCEL))
+                    }
+                    else -> touches.add(op)
+                }
                 is Role.Key -> {
                     // 只有左键按住拖动才带着整只鼠标走
                     if (move && role.index == 0 && (op.x != role.lastX || op.y != role.lastY)) {

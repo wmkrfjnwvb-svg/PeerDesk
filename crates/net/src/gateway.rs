@@ -188,6 +188,12 @@ pub fn default_gateways() -> Vec<IpAddr> {
     platform_gateways()
 }
 
+/// iOS 应用沙盒不能执行 route，也没有桌面端口映射功能。按查不到网关处理。
+#[cfg(target_os = "ios")]
+fn platform_gateways() -> Vec<IpAddr> {
+    Vec::new()
+}
+
 /// Android 也是 Linux 内核，路由表在同样的文件里；但 Android 10 起普通应用读不到 `/proc/net`（SELinux 限制），
 /// 读不到就是空列表，调用方照常说明“找不到路由器”。手机端以后由应用层（ConnectivityManager）把网关告诉核心。
 #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -159,3 +159,40 @@ enum RemoteShortcut: String, CaseIterable {
         return pressed && released && unlocked
     }
 }
+
+extension DesktopGeometry {
+    func accepts(_ point: CGPoint, excluding overlay: CGRect = .zero) -> Bool {
+        rect.contains(point) && CGRect(origin: .zero, size: canvas).contains(point)
+            && !overlay.contains(point)
+    }
+}
+
+/// An out-of-bounds finger invalidates the whole gesture, including a pending
+/// two-finger click. Never turn the remaining finger into a new tap.
+struct DesktopTouches<ID: Hashable> {
+    enum Route { case ignore, send, cancel }
+    private var fingers = Set<ID>()
+    private var blocked = false
+    var active: Bool { !blocked && !fingers.isEmpty }
+
+    mutating func cancel() -> Route {
+        guard active else { return .ignore }
+        blocked = true
+        return .cancel
+    }
+
+    mutating func route(_ ids: [ID], phase: Int32, inside: Bool) -> Route {
+        let wasActive = active
+        if phase == 0 { fingers.formUnion(ids) }
+        guard !fingers.isDisjoint(with: ids) else { return .ignore }
+        defer {
+            if phase >= 2 { fingers.subtract(ids) }
+            if fingers.isEmpty { blocked = false }
+        }
+        if phase == 3 || !inside {
+            blocked = true
+            return wasActive ? .cancel : .ignore
+        }
+        return blocked ? .ignore : .send
+    }
+}

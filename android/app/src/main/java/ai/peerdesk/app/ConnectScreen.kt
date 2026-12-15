@@ -87,7 +87,7 @@ private val CodeTransformation = VisualTransformation { text ->
 }
 
 @Composable
-fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel) {
+fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel, onAccount: (() -> Unit)? = null) {
     val canConnect = canStartConnection(ui.code, ui.password)
     val scroll = rememberScrollState()
     val passwordFocus = remember { FocusRequester() }
@@ -127,6 +127,10 @@ fun ConnectScreen(ui: UiState, vm: PeerDeskViewModel) {
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold,
                 )
+                if (onAccount != null) {
+                    androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+                    TextButton(onClick = onAccount) { Text(stringResource(R.string.account)) }
+                }
             }
 
             // 失败原因直接写在页面上，不弹窗
@@ -267,7 +271,7 @@ private fun CredentialsCard(ui: UiState, vm: PeerDeskViewModel, canConnect: Bool
 }
 
 @Composable
-private fun ConnectionOptions(ui: UiState, vm: PeerDeskViewModel) {
+internal fun ConnectionOptions(ui: UiState, vm: PeerDeskViewModel) {
     var gestures by rememberSaveable { mutableStateOf(false) }
     Surface(
         shape = RoundedCornerShape(16.dp),

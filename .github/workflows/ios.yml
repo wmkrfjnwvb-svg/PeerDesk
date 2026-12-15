@@ -1,0 +1,28 @@
+name: iOS simulator
+on: push
+permissions:
+  contents: read
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  simulator:
+    if: contains(github.event.head_commit.message, '[ios]')
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-apple-ios-sim x86_64-apple-ios
+      - run: command -v xcodegen || brew install xcodegen
+      - name: Build iOS and run XCTest
+        working-directory: ios
+        run: |
+          xcodegen generate
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime, items in reversed(list(devices.items()))
+                     if ".iOS-" in runtime for d in items if d["name"].startswith("iPhone")))')
+          xcodebuild test -project PeerDesk.xcodeproj -scheme PeerDesk \
+            -destination "platform=iOS Simulator,id=$device" \
+            -only-testing:PeerDeskTests CODE_SIGNING_ALLOWED=NO

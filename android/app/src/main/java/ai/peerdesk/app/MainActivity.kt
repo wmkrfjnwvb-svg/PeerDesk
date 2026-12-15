@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
+    private val account: AccountModel by viewModels()
     private val vm: PeerDeskViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -39,7 +40,7 @@ class MainActivity : ComponentActivity() {
                         onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
                     }
                     when (ui.phase) {
-                        Phase.Connect -> ConnectScreen(ui, vm)
+                        Phase.Connect -> HomeScreen(ui, vm, account)
                         Phase.Session -> SessionScreen(ui, vm)
                     }
                 }

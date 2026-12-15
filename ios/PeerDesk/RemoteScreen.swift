@@ -3,6 +3,7 @@ import SwiftUI
 struct RemoteScreen: View {
     @ObservedObject var session: Session
     let video: PDVideo
+    @State private var toolbarBounds = CGRect.zero
     @State private var collapsed = false
     @State private var confirm = false
     @State private var failedSwitch = false
@@ -11,7 +12,7 @@ struct RemoteScreen: View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 if !collapsed { toolbar }
-                DesktopCanvas(session: session, video: video)
+                DesktopCanvas(session: session, video: video, overlay: collapsed ? toolbarBounds : .zero)
                 if session.controls.typing { shortcuts }
             }
             .accessibilityHidden(!session.connected)
@@ -29,11 +30,16 @@ struct RemoteScreen: View {
                             .accessibilityLabel("Show toolbar")
                     }
                     .background(.ultraThinMaterial, in: Capsule())
+                    .padding(8)
+                    .contentShape(Rectangle())
                 }
-                .padding(8)
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .named("remoteCanvas"))
+                } action: { toolbarBounds = $0 }
                 .accessibilityElement(children: .combine)
             }
         }
+        .coordinateSpace(name: "remoteCanvas")
         .preferredColorScheme(.dark)
         .background(Color.black.ignoresSafeArea())
         .foregroundStyle(.white)

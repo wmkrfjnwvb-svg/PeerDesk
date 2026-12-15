@@ -230,6 +230,7 @@ fun SessionScreen(ui: UiState, vm: PeerDeskViewModel) {
                     },
                     update = {
                         // 大鼠标（或小鼠标）上的手指不转发给 touch，其余手指都转发
+                        it.router.acceptsDesktop = ui::hitsDesktop
                         it.router.hitTest = when {
                             ui.mouseExpanded && vmouse != null -> { x, y -> vmouse.hit(x, y) }
                             !ui.mouseExpanded && miniBox != null -> { x, y -> if (miniBox.contains(x, y)) Zone.Mini else null }
@@ -340,6 +341,8 @@ private fun Toolbar(ui: UiState, vm: PeerDeskViewModel, imeVisible: Boolean, onB
                 .fillMaxWidth()
                 .onGloballyPositioned { onBottom(it.boundsInRoot().bottom) }
                 .background(ToolbarBackground)
+                // 状态文字和按钮之间的空隙也要接住触摸，避免命中下层 AndroidView。
+                .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
                 .padding(start = 16.dp, end = 8.dp, bottom = 8.dp),
         ) {
             SessionControls(ui, vm, imeVisible, onKeyboard)
