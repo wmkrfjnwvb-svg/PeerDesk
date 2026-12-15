@@ -5,6 +5,8 @@
 //! 只收现在真正用到的参数。游戏模式要的“保帧率”降级顺序、帧内刷新代替关键帧、电影模式的缓冲，
 //! 做的时候再加字段，并在 e2e 里加对应的场景（例如 4K144、100 Mbps）守住。
 
+pub mod presentation;
+
 /// 一个模式的参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentPolicy {
