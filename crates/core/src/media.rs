@@ -326,10 +326,6 @@ struct Kept {
     /// 编码帧本身的长度，不含分片头、纠错和重传。
     bytes: u64,
     packets: Vec<Outgoing>,
-    /// 原包从节奏器实际发出的时间（`None`：还在排队）。还在排队的不重传：接收端只知道“没收到”，
-    /// 不知道它还没发（窄带宽上一个大关键帧要分几秒发完）；刚发出的也不重传：它还在路上。
-    /// 照 WebRTC `RtpPacketHistory`：还在等发送的包不响应重传请求，上次实际发出后一个往返之内也不响应。
-    sent: Vec<Option<Time>>,
 }
 
 /// 发送端的计数。
@@ -627,11 +623,6 @@ pub struct MediaSender {
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
     stage_identities: Option<crate::stage_feedback::IdentityRing>,
-    /// 每个分片的重传状态：`None` 还在节奏器里排队（不再排第二份），`Some(t)` 在 `t` 实际发出
-    /// （之后一个往返加排队之内不重复重传）。照 WebRTC `RtpPacketHistory`：按实际发出的时间算，
-    /// 不按交给节奏器的时间算——节奏器排一秒的时候，按交出时间算会每个往返再塞一份同样的包，
-    /// 节奏器里全是重复的重传（2026-11 微软轨迹 ms-05729 实测：关键帧早送到了，节奏器里还有 164 KB 重传）。
-    resent: repair::Retries,
     rtt_us: u64,
     /// 纠错方式（握手协商）。
     fec: Fec,
@@ -721,7 +712,6 @@ impl MediaSender {
             stats: SenderStats::default(),
             recent: VecDeque::new(),
             stage_identities: None,
-            resent: repair::Retries::new(),
             rtt_us: 0,
             fec: Fec::Xor,
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
@@ -839,28 +829,6 @@ impl MediaSender {
             };
             *bytes = bytes.saturating_add(size);
         }
-        match (out.kind, out.fragment) {
-            (PacketKind::Retransmit, Some(key)) => {
-                if let Some(state) = self.resent.get_mut(&key) {
-                    *state = Some(now);
-                }
-            }
-            // 原包（数据分片；校验分片的序号是组号，不记）
-            (PacketKind::Media, Some((frame, index))) if out.flags & FLAG_PARITY == 0 => {
-                if let Some(sent) = self
-                    .recent
-                    .iter_mut()
-                    .find(|k| k.frame == frame)
-                    .and_then(|k| k.sent.get_mut(usize::from(index)))
-                {
-                    *sent = Some(now);
-                }
-            }
-            (PacketKind::Media | PacketKind::Retransmit | PacketKind::Probe(_), _) => {}
-        }
-        if !self.reports {
-            return;
-        }
         let packet = SentPacket {
             seq,
             send_time: now,
@@ -871,20 +839,22 @@ impl MediaSender {
                 .filter(|_| out.kind == PacketKind::Media && out.flags & FLAG_PARITY == 0)
                 .map(|(frame, _)| frame),
         };
+        let fragment = out
+            .fragment
+            .filter(|_| packet.frame.is_some() || out.kind == PacketKind::Retransmit);
+        if let Some(id) = fragment {
+            self.network.attempts.sent(id, packet);
+        }
+        if !self.reports {
+            return;
+        }
         // 只有真正交网的原始分片携带总片数。
         let kept = packet
             .frame
             .and_then(|frame| self.recent.iter().find(|k| k.frame == frame));
         let total =
             kept.and_then(|k| std::num::NonZeroU32::new(u32::try_from(k.packets.len()).ok()?));
-        #[cfg(feature = "network-trace")]
-        if let Some(id) = out
-            .fragment
-            .filter(|_| packet.frame.is_some() || out.kind == PacketKind::Retransmit)
-        {
-            self.network.sent_fragment(id, packet);
-        }
-        self.network.sent(packet, total, dispatch_bps);
+        self.network.sent(packet, fragment, total, dispatch_bps);
         if let Some(k) = kept.filter(|k| k.input != FrameInput::Other) {
             self.network.frame_input(k.frame, k.input);
         }
@@ -1358,9 +1328,9 @@ impl MediaSender {
         self.recent.back().is_some_and(|k| {
             k.following == FollowingCapture::Borrowed
                 && self.flight.contains(k.frame)
-                && k.sent.iter().flatten().min().is_none_or(|first| {
+                && self.network.attempts.first(k.frame).is_none_or(|first| {
                     self.input_pending
-                        && now.since(*first) < 1_000_000 / u64::from(self.fps().max(1))
+                        && now.since(first) < 1_000_000 / u64::from(self.fps().max(1))
                 })
         })
     }
@@ -1384,18 +1354,15 @@ impl MediaSender {
             return false;
         }
         let wait = self.resend_after_us();
-        early
-            .sent
-            .iter()
-            .flatten()
-            .min()
-            .is_some_and(|&t| now.since(t) >= wait)
-            && latest
-                .sent
-                .iter()
-                .flatten()
-                .min()
-                .is_some_and(|&t| now.since(t) < wait)
+        self.network
+            .attempts
+            .first(early.frame)
+            .is_some_and(|t| now.since(t) >= wait)
+            && self
+                .network
+                .attempts
+                .first(latest.frame)
+                .is_some_and(|t| now.since(t) < wait)
     }
 
     // 只缩短排在同源修复之后的第一次输入等待。仍受原在途字节、节奏器和帧率限制，
@@ -1404,21 +1371,19 @@ impl MediaSender {
         self.recent.back().is_some_and(|k| {
             k.frame == self.reference.anchor()
                 && k.following == FollowingCapture::NewInput
-                && k.sent.iter().all(Option::is_some)
+                && self.network.attempts.last_complete(k.frame).is_some()
                 && self.inter_cost.repair_ready(
                     now,
                     self.resend_after_us(),
                     overlap::Recovery::new(
                         self.fec,
-                        k.sent.len(),
+                        k.packets.len(),
                         self.flight
                             .frames()
                             .find(|f| f.id == k.frame)
                             .and_then(|f| f.progress.map(|(_, count)| count)),
                     ),
-                    self.resent
-                        .range((k.frame, 0)..=(k.frame, u16::MAX))
-                        .map(|(_, at)| *at),
+                    self.network.attempts.retries(k.frame),
                 )
         })
     }
@@ -1445,11 +1410,15 @@ impl MediaSender {
             || demand.loss_notice
             || demand.refresh != Refresh::default()
             || self.key_pending()
-            || self.recent.back()?.sent.iter().any(Option::is_none)
+            || self
+                .network
+                .attempts
+                .last_complete(self.recent.back()?.frame)
+                .is_none()
         {
             return None;
         }
-        let first = *input.sent.iter().flatten().min()?;
+        let first = self.network.attempts.first(input.frame)?;
         let payload_bytes = self
             .recent
             .iter()
@@ -1605,8 +1574,10 @@ impl MediaSender {
     /// 免得节奏器一直在发没用的包、把新画面挡在后面（会话在每份反馈之后清一次节奏器）。
     #[must_use]
     pub fn wanted(&self, out: &Outgoing) -> bool {
-        out.fragment
-            .is_none_or(|(frame, _)| self.flight.contains(frame))
+        out.fragment.is_none_or(|id| {
+            self.flight.contains(id.0)
+                && (out.kind != PacketKind::Retransmit || !self.network.attempts.received(id))
+        })
     }
 
     /// 诊断用：最早尚未结算的帧。实际判丢仍由发送端处理。
@@ -1795,9 +1766,7 @@ impl MediaSender {
             .is_some_and(|k| oldest.is_none_or(|o| k.frame < o))
         {
             if let Some(k) = self.recent.pop_front() {
-                self.resent.retain(|(frame, _), _| *frame != k.frame);
-                #[cfg(feature = "network-trace")]
-                self.network.forget(k.frame);
+                self.network.attempts.forget(k.frame);
             }
         }
         let key_pending = self.key_pending();
@@ -1932,7 +1901,7 @@ impl MediaSender {
             return None;
         }
         let id = self.quiet_fragment(now, 0)?;
-        if self.resent.contains_key(&id) {
+        if self.network.attempts.retry(id).is_some() {
             return None;
         }
         self.enqueue_quiet(now, id)
@@ -2121,8 +2090,7 @@ impl MediaSender {
             && encoded.key
             && job.lost.as_slice() == [self.last_frame]
             && hint.is_some_and(Hint::same_as_previous);
-        #[cfg(feature = "network-trace")]
-        self.network.publish(frame_id, data_count);
+        self.network.attempts.publish(frame_id, data_count);
         self.recent.push_back(Kept {
             frame: frame_id,
             input: job.frame_input(encoded.key, hint),
@@ -2141,7 +2109,6 @@ impl MediaSender {
             published: now,
             bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
-            sent: vec![None; data_count],
         });
         self.last_frame = frame_id;
         if encoded.key {
@@ -2309,7 +2276,9 @@ impl MediaSender {
         self.apply_feedback(now, &input.feedback, input.extension, update, settled);
         let requests = repair::Requests::split(&input.requests, self.probe_ids, &self.recent);
         self.flight
-            .report(now, &requests.progress, &requests.missing);
+            .report_pending(now, &requests.progress, &requests.missing, |id| {
+                !self.network.attempts.received(id)
+            });
         Ok(self.plan_repairs(now, &input.feedback, &requests, history, observe))
     }
 
@@ -2338,7 +2307,7 @@ impl MediaSender {
             .stats
             .nack_requests
             .saturating_add(u32::try_from(requests.missing.len()).unwrap_or(u32::MAX));
-        let selected = plan.commit(&mut self.resent, &mut self.stats);
+        let selected = plan.commit(&mut self.network.attempts, &mut self.stats);
         // 只有确实被额度挡住才退出应用受限，收到 NACK 本身不能证明拥塞。
         if selected.capped {
             self.net_event(now, NetCause::ResendCapped);
@@ -2558,7 +2527,7 @@ impl MediaSender {
         if id != feedback.floor
             || id == self.reference.anchor()
             || kept.frame != id
-            || kept.sent.iter().any(Option::is_none)
+            || self.network.attempts.last_complete(kept.frame).is_none()
         {
             return None;
         }
@@ -3151,6 +3120,7 @@ mod tests {
 
     mod activity;
     mod idle_restore;
+    mod lifecycle;
     mod quiet_retry;
     #[cfg(feature = "network-trace")]
     mod repair_evidence;

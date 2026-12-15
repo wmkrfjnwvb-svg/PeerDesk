@@ -63,7 +63,18 @@ impl Flight {
     }
 
     /// 只有新增收片或可指向原片的请求能续期。补片是否出队、是否超额由修复轮次另判。
+    #[cfg(test)]
     pub(super) fn report(&mut self, now: Time, progress: &[(u32, u16)], requests: &[(u32, u16)]) {
+        self.report_pending(now, progress, requests, |_| true);
+    }
+
+    pub(super) fn report_pending(
+        &mut self,
+        now: Time,
+        progress: &[(u32, u16)],
+        requests: &[(u32, u16)],
+        unresolved: impl Fn((u32, u16)) -> bool,
+    ) {
         for frame in &mut self.0 {
             let pending = &mut frame.pending;
             let newest = progress
@@ -77,10 +88,9 @@ impl Flight {
             {
                 pending.progress = Some((now, count));
             }
-            if requests
-                .iter()
-                .any(|&(id, index)| id == pending.id && usize::from(index) < frame.data)
-            {
+            if requests.iter().any(|&(id, index)| {
+                id == pending.id && usize::from(index) < frame.data && unresolved((id, index))
+            }) {
                 pending.requested = Some(now);
             }
         }

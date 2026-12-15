@@ -244,7 +244,7 @@ fn two_frames(first_complete: bool, joined: bool) -> MediaSender {
             };
             sender
                 .network
-                .sent(packet, std::num::NonZeroU32::new(count), None);
+                .sent(packet, None, std::num::NonZeroU32::new(count), None);
             report.arrivals.push(complete.then_some(Time(us + 30_000)));
             seq += 1;
         }
@@ -298,6 +298,7 @@ fn missing_parity_retransmit_and_probe_are_not_missing_originals() {
                 frame: None,
                 size: 1_200,
             },
+            None,
             None,
             None,
         );

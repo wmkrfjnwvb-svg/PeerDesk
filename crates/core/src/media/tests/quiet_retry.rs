@@ -288,11 +288,17 @@ fn proposing_the_same_repair_twice_has_no_external_effect() {
     let _discarded = plan();
     let chosen = plan();
     assert_eq!(tx.stats(), before);
-    assert!(tx.resent.is_empty());
-    let work = chosen.commit(&mut tx.resent, &mut tx.stats);
+    assert!(tx.network.attempts.retries(1).next().is_none());
+    let work = chosen.commit(&mut tx.network.attempts, &mut tx.stats);
     assert_eq!(work.packets.len(), 1);
     assert_eq!(tx.stats().retransmitted, before.retransmitted + 1);
-    assert_eq!(tx.resent.get(&(1, 0)), Some(&None));
+    assert_eq!(
+        tx.network.attempts.retry((1, 0)),
+        Some(network::attempts::Retry::Queued)
+    );
     tx.on_packet_sent(Time(80_000), 12, &work.packets[0]);
-    assert_eq!(tx.resent.get(&(1, 0)), Some(&Some(Time(80_000))));
+    assert_eq!(
+        tx.network.attempts.retry((1, 0)),
+        Some(network::attempts::Retry::Sent(Time(80_000)))
+    );
 }

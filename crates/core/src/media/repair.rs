@@ -1,14 +1,14 @@
 //! 同一份反馈内先分离进度与缺口，再依真实交网时间和该轮额度选择补片。
 //! 只安排补发，实际时间由节奏器出队后的发送回调填写。
 use super::flight::Flight;
+use super::network::attempts::{Attempts, Retry};
 use super::{Kept, Outgoing, PacketKind, SenderStats, Time, PROGRESS, WHOLE_FRAME};
 #[cfg(feature = "network-trace")]
 use crate::trace::network::{self as diag, Key as TraceKey};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
 const RESEND_WINDOW_US: u64 = 40_000;
 type Fragment = (u32, u16);
-pub(super) type Retries = BTreeMap<Fragment, Option<Time>>;
 
 #[derive(Default)]
 pub(super) struct Requests {
@@ -45,6 +45,8 @@ pub enum Reason {
     UnknownFragment,
     OriginalQueued,
     RetryQueued,
+    /// 任一副本已由包级报告确认。帧级结算仍等待独立证据。
+    Received,
     TooEarly,
     Schedule,
     /// 从当前请求开始（含）没有再检查的请求数。
@@ -67,9 +69,7 @@ pub struct Decision {
 pub(super) struct Inventory<'a> {
     pub flight: &'a Flight,
     pub kept: &'a VecDeque<Kept>,
-    pub retries: &'a Retries,
-    #[cfg(feature = "network-trace")]
-    network: &'a super::network::Network,
+    pub attempts: &'a Attempts,
 }
 
 impl<'a> Inventory<'a> {
@@ -79,7 +79,7 @@ impl<'a> Inventory<'a> {
             return;
         };
         let id = (decision.frame, decision.fragment);
-        let Some(e) = self.network.evidence(id).filter(|e| e.at == sent) else {
+        let Some(e) = self.attempts.evidence(id).filter(|e| e.at == sent) else {
             return;
         };
         diag::event(
@@ -167,14 +167,13 @@ impl Round {
         let Some(packet) = k.packets.get(i) else {
             return (self.decide(id, None, Reason::UnknownFragment), None);
         };
-        if planned.contains(&id) {
+        let sent = inventory.attempts.latest(id);
+        if inventory.attempts.received(id) {
+            return (self.decide(id, sent, Reason::Received), None);
+        }
+        if planned.contains(&id) || inventory.attempts.retry(id) == Some(Retry::Queued) {
             return (self.decide(id, None, Reason::RetryQueued), None);
         }
-        let sent = match inventory.retries.get(&id) {
-            Some(None) => return (self.decide(id, None, Reason::RetryQueued), None),
-            Some(&Some(at)) => Some(at),
-            None => k.sent.get(i).copied().flatten(),
-        };
         match sent {
             None => (self.decide(id, None, Reason::OriginalQueued), None),
             Some(at) if self.now.since(at) < self.wait_us => {
@@ -234,9 +233,9 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub fn commit(self, retries: &mut Retries, stats: &mut SenderStats) -> Selection {
+    pub fn commit(self, attempts: &mut Attempts, stats: &mut SenderStats) -> Selection {
         for id in self.reserved {
-            retries.insert(id, None);
+            attempts.queue(id);
         }
         stats.resend_capped = stats.resend_capped.saturating_add(self.capped);
         stats.resend_skipped = stats.resend_skipped.saturating_add(self.skipped);
@@ -279,8 +278,11 @@ impl QuietWindow {
         if self.rounds >= 2 {
             return None;
         }
-        if let Some(&sent) = tx.resent.get(&id) {
-            if now.since(sent?) < tx.resend_after_us().saturating_add(feedback_us) {
+        if let Some(retry) = tx.network.attempts.retry(id) {
+            let Retry::Sent(sent) = retry else {
+                return None;
+            };
+            if now.since(sent) < tx.resend_after_us().saturating_add(feedback_us) {
                 return None;
             }
         }
@@ -295,9 +297,7 @@ impl super::MediaSender {
         Inventory {
             flight: &self.flight,
             kept: &self.recent,
-            retries: &self.resent,
-            #[cfg(feature = "network-trace")]
-            network: &self.network,
+            attempts: &self.network.attempts,
         }
     }
 
@@ -317,10 +317,7 @@ impl super::MediaSender {
                 .flight
                 .frames()
                 .any(|f| now.since(f.active_at()) < self.cfg.deadline_us)
-            || tail
-                .sent
-                .iter()
-                .any(|sent| sent.is_none_or(|t| now.since(t) < round_trip))
+            || now.since(self.network.attempts.last_complete(tail.frame)?) < round_trip
         {
             return None;
         }
@@ -335,7 +332,7 @@ impl super::MediaSender {
         let round = Round::new(now, self.rate_bps(), self.resend_after_us(), 0);
         round
             .plan(&[id], &self.repair_inventory(), |_| {})
-            .commit(&mut self.resent, &mut self.stats)
+            .commit(&mut self.network.attempts, &mut self.stats)
             .packets
             .pop()
     }
@@ -441,11 +438,14 @@ impl HeadGap {
         {
             return;
         }
-        let Some(Some(last)) = inventory.retries.get(id) else {
+        if inventory.attempts.received(*id) {
+            return;
+        }
+        let Some(Retry::Sent(last)) = inventory.attempts.retry(*id) else {
             return;
         };
         if !early {
-            self.honor(*id, *last, round);
+            self.honor(*id, last, round);
             return;
         }
         let urgent = if self.by_growth {
@@ -453,9 +453,9 @@ impl HeadGap {
                 .flight
                 .frames()
                 .next_back()
-                .is_some_and(|newest| round.new_work(newest.published, *last))
+                .is_some_and(|newest| round.new_work(newest.published, last))
         } else {
-            round.in_early_window(first.published, *last)
+            round.in_early_window(first.published, last)
         };
         if !urgent {
             return;
@@ -483,11 +483,11 @@ impl HeadGap {
                 }
             }
             round.wait_us = if self.by_growth {
-                round.now.since(*last)
+                round.now.since(last)
             } else {
                 round.wait_us.div_ceil(2)
             };
-            self.protect(*id, *last);
+            self.protect(*id, last);
         }
     }
 }

@@ -1,0 +1,66 @@
+use super::activity::awaiting_receipt;
+use super::*;
+
+fn packet_report(seq: u32, arrived: bool, missing: &[(u32, u16)]) -> Vec<u8> {
+    encode_feedback_v2(
+        &Feedback::default(),
+        missing,
+        Some(&ArrivalReport {
+            base_seq: seq,
+            arrivals: vec![arrived.then_some(Time(1_000))],
+        }),
+    )
+}
+
+#[test]
+fn receipt_withdraws_only_the_queued_copy_even_without_trace_or_frame_ack() {
+    let mut tx = awaiting_receipt();
+    let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+    let nacks = encode_feedback_v2(&Feedback::default(), &[(1, 0), (1, 1)], None);
+    let batch = tx.on_feedback_datagram(Time(70_000), &nacks).unwrap();
+    assert_eq!(batch.len(), 2);
+    let expected = batch[1].body.len();
+    FeedbackEffect::Network(batch.clone()).apply(&tx, &mut pacer);
+    let update = tx
+        .on_feedback_datagram(Time(75_000), &packet_report(1, true, &[]))
+        .unwrap();
+    FeedbackEffect::Network(update).apply(&tx, &mut pacer);
+    assert_eq!(pacer.queued_bytes(), expected);
+    assert!(!tx.wanted(&batch[0]));
+    assert!(tx.wanted(&batch[1]));
+    assert!(tx.key_pending());
+    assert!(tx.in_flight() > 0);
+}
+
+#[test]
+fn older_attempt_can_prove_receipt_but_its_negative_report_never_proves_loss_of_a_retry() {
+    for arrived in [false, true] {
+        let mut tx = awaiting_receipt();
+        let nack = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+        let first = tx.on_feedback_datagram(Time(70_000), &nack).unwrap();
+        tx.on_packet_sent(Time(71_000), 10, &first[0]);
+        tx.on_feedback_datagram(Time(73_000), &packet_report(1, arrived, &[]))
+            .unwrap();
+        assert!(tx
+            .on_feedback_datagram(Time(74_000), &nack)
+            .unwrap()
+            .is_empty());
+        let next = tx.on_feedback_datagram(Time(150_000), &nack).unwrap();
+        assert_eq!(next.len(), usize::from(!arrived));
+        assert!(tx.key_pending());
+    }
+}
+
+#[test]
+fn known_receipt_rejects_stale_requests_before_charging_or_extending_wait() {
+    let mut tx = awaiting_receipt();
+    let first = packet_report(1, true, &[(1, 0), (1, 1)]);
+    let batch = tx.on_feedback_datagram(Time(70_000), &first).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].fragment, Some((1, 1)));
+    let older = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+    let now = Time(230_000);
+    assert!(tx.on_feedback_datagram(now, &older).unwrap().is_empty());
+    assert_eq!(tx.admission(now).recent_bytes, 0);
+    assert_eq!(tx.stats().retransmitted, 1);
+}

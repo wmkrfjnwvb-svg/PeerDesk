@@ -4,8 +4,7 @@
 use crate::trace::network::{self as diag, Key as TraceKey};
 use std::num::NonZeroU32;
 
-#[cfg(feature = "network-trace")]
-mod attempts;
+pub(super) mod attempts;
 #[cfg(feature = "network-trace")]
 mod receipts;
 
@@ -74,8 +73,7 @@ pub(super) struct Network {
     link: LinkState,
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
-    #[cfg(feature = "network-trace")]
-    attempts: Option<attempts::Attempts>,
+    pub(super) attempts: attempts::Attempts,
     delivery: Option<delivery::Window>,
     last: Option<Observation>,
     rate_seen: Option<Time>,
@@ -94,23 +92,9 @@ impl Network {
         self.receipts.as_ref()?.best(now)
     }
 
-    pub fn publish(&mut self, frame: u32, count: usize) {
-        if let Some(a) = &mut self.attempts {
-            a.publish(frame, count);
-        }
-    }
-    pub fn forget(&mut self, frame: u32) {
-        if let Some(a) = &mut self.attempts {
-            a.forget(frame);
-        }
-    }
-    pub fn sent_fragment(&mut self, id: (u32, u16), packet: SentPacket) {
-        if let Some(a) = &mut self.attempts {
-            a.sent(id, packet);
-        }
-    }
+    #[cfg(test)]
     pub fn evidence(&self, id: (u32, u16)) -> Option<attempts::Evidence> {
-        self.attempts.as_ref()?.evidence(id)
+        self.attempts.evidence(id)
     }
 }
 
@@ -120,8 +104,7 @@ impl Network {
             estimator,
             link: LinkState::default(),
             history: SendHistory::new(),
-            #[cfg(feature = "network-trace")]
-            attempts: None,
+            attempts: attempts::Attempts::default(),
             delivery: None,
             last: None,
             rate_seen: None,
@@ -133,10 +116,11 @@ impl Network {
     pub fn sent(
         &mut self,
         packet: SentPacket,
+        fragment: Option<(u32, u16)>,
         total: Option<NonZeroU32>,
         dispatch_bps: Option<u64>,
     ) {
-        self.history.on_sent(packet);
+        self.history.on_sent_for(packet, fragment);
         self.estimator
             .on_dispatch(packet.send_time, &packet, dispatch_bps);
         if let Some((frame, count)) = packet.frame.zip(total) {
@@ -161,7 +145,9 @@ impl Network {
     ) -> FeedbackUpdate {
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
-            let packets = self.history.resolve(report);
+            let packets = self
+                .history
+                .resolve_with(report, |id, result| self.attempts.reported(now, id, result));
             #[cfg(feature = "network-trace")]
             for p in &packets {
                 diag::event(
@@ -179,10 +165,6 @@ impl Network {
                 );
             }
 
-            #[cfg(feature = "network-trace")]
-            if let Some(attempts) = &mut self.attempts {
-                attempts.reported(now, &packets);
-            }
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }
@@ -294,9 +276,6 @@ impl Network {
 
     pub fn observe_delivery(&mut self) {
         self.delivery.get_or_insert_with(delivery::Window::default);
-        #[cfg(feature = "network-trace")]
-        self.attempts
-            .get_or_insert_with(attempts::Attempts::default);
     }
 
     pub fn path_changed(&mut self, now: Time) {
@@ -439,7 +418,7 @@ mod tests {
             kind: PacketKind::Media,
             send_time: Time(10),
         };
-        link.sent(p, NonZeroU32::new(1), None);
+        link.sent(p, None, NonZeroU32::new(1), None);
         let first = link.feedback(Time(80), Some(&report), 50);
         assert_eq!(first.probe_candidate_bps, Some(1200));
         let replay = link.feedback(Time(100), Some(&report), 50);
