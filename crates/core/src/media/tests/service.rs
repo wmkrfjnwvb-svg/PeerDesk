@@ -266,3 +266,58 @@ fn pricing_two_refinements_charges_the_queue_once_and_fec_twice() {
     assert!(!s.can_repeat(1394));
     assert!(!s.can_repeat(u64::MAX));
 }
+
+#[test]
+fn the_oldest_unsettled_reference_keeps_its_repair_layout() {
+    let mut tx = activity::awaiting_receipt();
+    let at = Time(60_000);
+    let second = tx.start_frame(at, 50_000);
+    tx.finish_frame(
+        at,
+        &second,
+        Some(closed_service_payload(1600, false, 30)),
+        true,
+    )
+    .unwrap();
+    let mut snapshot = |floor| {
+        let report = encode_feedback_v2(
+            &Feedback {
+                floor,
+                delivered: u32::from(floor > 0),
+                queue_delay_us: 153_427,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: 1 + floor,
+                arrivals: vec![Some(Time(70_000))],
+            }),
+        );
+        let now = Time(120_000 + u64::from(floor));
+        tx.on_feedback_datagram(now, &report).unwrap();
+        let mut job = tx.start_frame(now, 50_000);
+        job.interval_us = 66_666;
+        job.budget = 706;
+        job.service.as_mut().unwrap().link_bps = 423_763;
+        job
+    };
+    let backlog = snapshot(0);
+    let previous = snapshot(1);
+    let drained = snapshot(2);
+    assert_eq!(
+        backlog.service.unwrap().pending(),
+        PendingReference::Earlier
+    );
+    assert_eq!(
+        previous.service.unwrap().pending(),
+        PendingReference::Previous
+    );
+    assert_eq!(
+        drained.service.unwrap().pending(),
+        PendingReference::Drained
+    );
+    assert!(!drained.service.unwrap().idle());
+    let width = |job: &FrameJob| job.service.unwrap().refine_width(1202, 1162, job);
+    assert_eq!(width(&backlog), 1162);
+    assert_eq!(width(&previous), 601);
+}

@@ -2062,7 +2062,12 @@ impl H264Encoder {
         self.qp.set_cap(cap);
         let queue = match self.service {
             Some(s) if s.queue_full() => self.qp.full_queue(s.prior_parity(), |n| s.can_repeat(n)),
-            Some(s) if !s.queue_sampled() => qp::Queue::Unreported,
+            // 空报告可能只在催更早的参考。只有上一帧独自在途才把超支归给它。
+            Some(s) if !s.queue_sampled() => match s.pending() {
+                peerdesk_core::media::PendingReference::Previous => qp::Queue::Unreported,
+                peerdesk_core::media::PendingReference::Earlier
+                | peerdesk_core::media::PendingReference::Drained => qp::Queue::Unknown,
+            },
             Some(_) => qp::Queue::Below,
             None => qp::Queue::Unknown,
         };
@@ -2795,6 +2800,66 @@ mod tests {
         tx.start_frame(tx.send_budget(&queue).at(Time(240_000)), 50_000)
             .service
             .unwrap()
+    }
+
+    #[test]
+    fn a_drained_path_does_not_wait_for_another_receipt_to_confirm_old_cost() {
+        use peerdesk_core::adaptive::Feedback;
+        use peerdesk_core::cc::report::ArrivalReport;
+        use peerdesk_core::media::{encode_feedback_v2, MediaSender, SenderConfig};
+        use peerdesk_core::transport::Fec;
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_fec(Fec::Rs);
+        tx.set_reports(true);
+        let first = tx.start_frame(Time::ZERO, 50_000);
+        let frame = EncodedFrame {
+            key: true,
+            qp: Some(30),
+            payload: FrameHeader {
+                codec: Codec::H264,
+                key: true,
+                width: 320,
+                height: 192,
+            }
+            .frame(&[1; 512]),
+        };
+        let packets = tx
+            .finish_frame(Time::ZERO, &first, Some(frame), false)
+            .unwrap();
+        tx.on_packet_sent(Time(1), 1, packets.first().unwrap());
+        let receipt = encode_feedback_v2(
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                queue_delay_us: 1701,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: 1,
+                arrivals: vec![Some(Time(25_000))],
+            }),
+        );
+        tx.on_feedback_datagram(Time(50_000), &receipt).unwrap();
+        let mut enc = H264Encoder::new(15).with_hardware(fake_none);
+        enc.frame_at = Some(Time(240_000));
+        enc.changed_at = Some(Time::ZERO);
+        enc.set_rate_stale(true);
+        let service = tx.start_frame(Time(240_000), 50_000).service.unwrap();
+        enc.set_service_budget(Some(service));
+        let quote = refine::Estimate {
+            pending: service.pending(),
+            center: 1938,
+            reserve: 6597,
+            wire_bytes: service.wire_bytes(6597).unwrap(),
+            available: 4404,
+        };
+        assert!(!enc.defer_refine(quote));
+        let too_large = refine::Estimate {
+            available: service.wire_bytes(1938).unwrap() - 1,
+            ..quote
+        };
+        assert!(enc.defer_refine(too_large));
     }
 
     #[test]

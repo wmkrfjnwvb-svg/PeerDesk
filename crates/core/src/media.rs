@@ -17,7 +17,7 @@ pub use arbiter::FeedbackEffect;
 mod allocation;
 mod service;
 pub use allocation::{SendBudget, Traffic};
-pub use service::{FrameStart, ServiceBudget, REFINE_STEP_US};
+pub use service::{FrameStart, PendingReference, ServiceBudget, REFINE_STEP_US};
 pub mod budget;
 mod feedback_in;
 mod flight;

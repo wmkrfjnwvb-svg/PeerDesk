@@ -33,6 +33,14 @@ impl SendBudget {
     }
 }
 
+/// 仅描述开编时在途表中最早的未结算帧。排空不代表这些帧都已实显。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingReference {
+    Drained,
+    Previous,
+    Earlier,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceBudget {
     pub(super) link_bps: u64,
@@ -42,10 +50,25 @@ pub struct ServiceBudget {
     width: std::num::NonZeroU16,
     fec_permille: u16,
     prior_parity: bool,
+    pending: PendingReference,
     sampled: bool,
 }
 
 impl ServiceBudget {
+    #[must_use]
+    pub const fn pending(self) -> PendingReference {
+        self.pending
+    }
+
+    /// 没有在途参考和本机待发包，且最近有实测的低排队。继续等待未必会有回报。
+    #[must_use]
+    pub fn idle(self) -> bool {
+        self.pending == PendingReference::Drained
+            && self.reserved_bytes == 0
+            && self.sampled
+            && !self.queue_full()
+    }
+
     /// 上次反馈中存在能与实际发包匹配的正向到达记录。
     #[must_use]
     pub const fn queue_sampled(self) -> bool {
@@ -95,7 +118,8 @@ impl ServiceBudget {
     /// 最后一个发送间隔内，已足额预留的同源帧才可以归还校验填充。
     /// 过载帧保留原始形状，仍按完整成本判定恢复突发。
     pub(super) fn refine_width(self, payload: usize, max: usize, job: &super::FrameJob) -> usize {
-        if !self.sampled
+        if self.pending == PendingReference::Earlier
+            || !self.sampled
             || self.queue_us.saturating_add(job.interval_us) < REFINE_STEP_US
             || max != usize::from(self.width.get())
             || self
@@ -133,6 +157,11 @@ impl MediaSender {
             encoder_interval_us: plan.encoder_interval_us,
             width,
             prior_parity: self.network.prior_parity(self.sent_start),
+            pending: match self.flight.frames().next() {
+                None => PendingReference::Drained,
+                Some(frame) if frame.id == self.last_frame => PendingReference::Previous,
+                Some(_) => PendingReference::Earlier,
+            },
             sampled: self.network.queue_sampled(),
             fec_permille,
         })

@@ -65,6 +65,7 @@ impl History {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Estimate {
+    pub pending: peerdesk_core::media::PendingReference,
     pub center: u64,
     pub reserve: u64,
     pub wire_bytes: u64,
@@ -77,8 +78,8 @@ impl std::fmt::Display for Quote {
         let Some(q) = self.0 else { return Ok(()) };
         write!(
             f,
-            " estimated_wire={} available_wire={} center_bytes={} reserve_bytes={}",
-            q.wire_bytes, q.available, q.center, q.reserve
+            " estimated_wire={} available_wire={} center_bytes={} reserve_bytes={} work={:?}",
+            q.wire_bytes, q.available, q.center, q.reserve, q.pending
         )
     }
 }
@@ -89,6 +90,7 @@ impl H264Encoder {
         let (center, reserve) = self.refine_cost.predict(choice, target)?;
         let bytes = usize::try_from(reserve).ok()?;
         Some(Estimate {
+            pending: service.pending(),
             center,
             reserve,
             wire_bytes: service.wire_bytes(bytes)?,
@@ -96,11 +98,23 @@ impl H264Encoder {
         })
     }
 
+    /// 链路已空时，旧的大帧记录不能独自阻止进展。中心估算仍按完整交网量付费。
+    fn fits_idle_path(&self, quote: Estimate) -> bool {
+        let Some(service) = self.service.filter(|s| s.idle()) else {
+            return false;
+        };
+        usize::try_from(quote.center)
+            .ok()
+            .and_then(|n| service.wire_bytes(n))
+            .is_some_and(|wire| wire <= quote.available)
+    }
+
     /// 带宽证据过期且新任务预计挤占交互时段时，暂缓后台工作。
     /// 沿用分辨率策略的长静止边界，静止无回报时也有机会继续变清晰。
     pub(super) fn defer_refine(&self, quote: Estimate) -> bool {
         self.rate_stale
             && quote.wire_bytes > quote.available
+            && !self.fits_idle_path(quote)
             && self
                 .frame_at
                 .zip(self.changed_at)
