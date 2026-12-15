@@ -91,9 +91,11 @@ impl SendBudget {
         self.committed() == 0 || bytes <= self.available()
     }
 
-    // 首个不可分割的包可以在空队列启程。已有预留不能为新请求重复使用。
+    // 按实际服务次序计算。补片可以把原片和校验片往后推，但不消除其债务。
+    // 整组探测和此前批准的补片不能重复预留。队首仍允许一个不可分割的包启程。
     pub(super) fn reserve_repair(&mut self, bytes: u64) -> bool {
-        if !self.fits(bytes) {
+        let ahead = self.reserved.probe.saturating_add(self.reserved.repair);
+        if ahead > 0 && bytes > self.limit.saturating_sub(ahead) {
             return false;
         }
         self.reserved.repair = self.reserved.repair.saturating_add(bytes);

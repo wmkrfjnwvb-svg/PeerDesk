@@ -124,3 +124,39 @@ fn probe_waits_as_a_whole_and_cannot_outlive_its_verdict() {
         assert!(tx.take_probes_for(&empty).is_empty());
     }
 }
+
+#[test]
+fn repair_precedes_queued_video_without_erasing_its_cost() {
+    let mut tx = awaiting_receipt();
+    let mut pacer = Pacer::new(Time::ZERO);
+    let at = Time(70_000);
+    let retry = request(&mut tx, at);
+    let mut video = retry[0].clone();
+    video.kind = PacketKind::Media;
+    video.fragment = Some((1, 1));
+    let bytes = video.body_bytes();
+    let count = tx.send_budget(&pacer).limit / bytes + 1;
+    pacer.push(vec![video; usize::try_from(count).unwrap()]);
+    let before = tx.send_budget(&pacer);
+    assert_eq!(before.available(), 0);
+    FeedbackEffect::Network(retry).apply(&mut tx, &mut pacer);
+    let after = tx.send_budget(&pacer);
+    assert_eq!(after.reserved.repair, bytes);
+    assert_eq!(after.committed(), before.committed() + bytes);
+    assert_eq!(after.available(), 0);
+    let batch = tx.dispatch_ready(at, &mut pacer, true);
+    assert_eq!(batch.packets[0].kind, PacketKind::Retransmit);
+}
+
+#[test]
+fn queued_repairs_cannot_borrow_from_each_other() {
+    let mut slot = SendBudget {
+        reserved: Traffic::default(),
+        limit: 1000,
+    };
+    assert!(slot.reserve_repair(900));
+    assert!(!slot.reserve_repair(101));
+    assert!(slot.reserve_repair(100));
+    assert!(!slot.reserve_repair(1));
+    assert_eq!(slot.committed(), 1000);
+}
