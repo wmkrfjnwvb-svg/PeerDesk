@@ -333,42 +333,90 @@ fn a_probe_uses_its_dispatch_clock_when_deciding_whether_to_encode() {
     assert!(tx.send_budget(&pacer).busy(2_555_296, 33_333));
 }
 
+fn overlapping_key(approval: Time, deadline_us: u64) -> (MediaSender, Pacer) {
+    let mut tx = MediaSender::detached(
+        SenderConfig {
+            start_bps: 1_500_000,
+            deadline_us,
+            ..SenderConfig::default()
+        },
+        Codec::H264,
+    );
+    tx.set_reports(true);
+    tx.set_profile(Profile::WIRELESS);
+    tx.set_fec(Fec::Rs);
+    tx.set_start_probe(true);
+    assert_eq!(tx.rate_bps(), 1_050_000);
+    tx.probe_on_candidate(approval, tx.rate_bps() * 2);
+    let mut pacer = Pacer::new(Time::ZERO);
+    let now = Time(99_999);
+    let job = tx.start_frame(now, 51_000);
+    pacer.push(
+        tx.finish_frame(
+            now,
+            &job,
+            Some(ownership_key_payload(14716, (1280, 720))),
+            true,
+        )
+        .unwrap(),
+    );
+    assert_eq!(pacer.dispatch(now, 2_625_000).packets.len(), 5);
+    let remaining = pacer.reserved();
+    assert_eq!(remaining.wire_bytes(), 11562);
+    let start = tx.pending_probe.unwrap();
+    assert_eq!(start.packets, 16);
+    (tx, pacer)
+}
+
 #[test]
 fn an_approved_startup_train_and_later_key_must_fit_the_same_delivery_deadline() {
     for (deadline_us, expected) in [(234_378, true), (234_377, false)] {
-        let mut tx = MediaSender::detached(
-            SenderConfig {
-                start_bps: 1_500_000,
-                deadline_us,
-                ..SenderConfig::default()
-            },
-            Codec::H264,
-        );
-        tx.set_reports(true);
-        tx.set_profile(Profile::WIRELESS);
-        tx.set_fec(Fec::Rs);
-        tx.set_start_probe(true);
-        assert_eq!(tx.rate_bps(), 1_050_000);
-        tx.probe_on_candidate(Time(87_788), tx.rate_bps() * 2);
-        let mut pacer = Pacer::new(Time::ZERO);
-        let now = Time(99_999);
-        let job = tx.start_frame(now, 51_000);
-        pacer.push(
-            tx.finish_frame(
-                now,
-                &job,
-                Some(ownership_key_payload(14716, (1280, 720))),
-                true,
-            )
-            .unwrap(),
-        );
-        assert_eq!(pacer.dispatch(now, 2_625_000).packets.len(), 5);
+        let (mut tx, pacer) = overlapping_key(Time(87_788), deadline_us);
         let remaining = pacer.reserved();
-        assert_eq!(remaining.wire_bytes(), 11562);
-        let start = tx.pending_probe.unwrap();
-        assert_eq!(start.packets, 16);
         assert_eq!(tx.take_probes_for(&pacer).len(), usize::from(expected));
         assert_eq!(tx.pending_probe.is_none(), expected);
         assert_eq!(remaining, pacer.reserved());
+    }
+}
+
+#[test]
+fn a_shared_deadline_cannot_cover_a_later_approval_or_another_reservation() {
+    let (mut tx, pacer) = overlapping_key(Time(99_999), 250_000);
+    assert!(tx.take_probes_for(&pacer).is_empty());
+
+    let (mut tx, mut pacer) = overlapping_key(Time(87_788), 250_000);
+    pacer.push_probe(ProbeCluster {
+        id: 7,
+        target_bps: 1_000_000,
+        packets: 1,
+    });
+    assert!(tx.take_probes_for(&pacer).is_empty());
+
+    let (mut tx, mut pacer) = overlapping_key(Time(87_788), 250_000);
+    pacer.push_front(vec![Outgoing {
+        flags: 0,
+        body: vec![0; 1174],
+        kind: PacketKind::Retransmit,
+        fragment: Some((1, 0)),
+    }]);
+    assert!(tx.take_probes_for(&pacer).is_empty());
+}
+
+#[test]
+fn a_shared_deadline_pays_for_elapsed_time_and_reported_queue_once() {
+    for (delay, expected) in [(12_049, true), (12_050, false)] {
+        let (mut tx, pacer) = overlapping_key(Time(87_788), 250_000);
+        let report = encode_feedback_v2(
+            &Feedback {
+                queue_delay_us: delay,
+                ..Feedback::default()
+            },
+            &[],
+            None,
+        );
+        tx.on_feedback_datagram(Time(99_999 + 3_573), &report)
+            .unwrap();
+        assert_eq!(tx.rate_bps(), 1_050_000);
+        assert_eq!(tx.take_probes_for(&pacer).len(), usize::from(expected));
     }
 }
