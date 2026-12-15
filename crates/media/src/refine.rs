@@ -3,10 +3,17 @@ use super::{qp, H264Encoder, REFINE_STEP_US};
 use peerdesk_core::scale::LONG_IDLE_US;
 use peerdesk_core::time::Time;
 
+/// 上次合格单步的实际成本。中间变化累计达到该成本时，旧样本失效。
+struct Calibration {
+    qp: u8,
+    actual: u64,
+    remaining: u64,
+}
+
 /// 同一条参考链内，记录前一个合格单步和各 QP 最近一次单步超支的大小。
 /// 0 表示没有超支。观察的是最终码流，跳过、重试和未提交的尝试不产生样本。
 pub(super) struct History {
-    last: Option<(u8, u64)>,
+    last: Option<Calibration>,
     over: [u64; qp::MAX_QP as usize + 1],
 }
 
@@ -32,8 +39,8 @@ impl History {
         if raw <= target {
             return Some((raw, raw));
         }
-        let center = match self.last {
-            Some((qp, bytes)) if qp == step.top => raw.midpoint(bytes),
+        let center = match &self.last {
+            Some(last) if last.qp == step.top => raw.midpoint(last.actual),
             _ => raw,
         };
         let risk = self
@@ -45,17 +52,28 @@ impl History {
     }
 
     pub(super) fn observe(&mut self, kind: qp::Kind, choice: qp::Choice, target: u64, bytes: u64) {
+        if kind == qp::Kind::Change {
+            if let Some(last) = &mut self.last {
+                last.remaining = last.remaining.saturating_sub(bytes);
+                if last.remaining == 0 {
+                    self.last = None;
+                }
+            }
+            return;
+        }
         self.last = None;
         if kind == qp::Kind::Key {
             self.over.fill(0);
-        }
-        if kind != qp::Kind::Refine {
             return;
         }
         let Some(step) = choice.step else { return };
         let Some(limit) = step.limit else { return };
         if step.floor == choice.qp && step.accepted_bytes.is_some_and(|raw| raw > target) {
-            self.last = Some((choice.qp, bytes));
+            self.last = Some(Calibration {
+                qp: choice.qp,
+                actual: bytes,
+                remaining: bytes,
+            });
             if let Some(slot) = self.over.get_mut(usize::from(choice.qp)) {
                 *slot = if bytes > limit { bytes } else { 0 };
             }
@@ -164,6 +182,25 @@ mod tests {
         assert_eq!(quote(&history), (1653, 8828));
         history.observe(qp::Kind::Key, ask, 214, 9000);
         assert_eq!(quote(&history), (1653, 1653));
+    }
+
+    #[test]
+    fn intervening_changes_use_up_one_completed_steps_calibration() {
+        let mut history = History::default();
+        let ask = step(22, 24_392, 24_947);
+        let previous = step(23, 22_094, 24_947);
+        let quote = |h: &History| h.predict(ask, 6426).unwrap();
+        history.observe(qp::Kind::Refine, previous, 4739, 13_243);
+        history.observe(qp::Kind::Change, previous, 6426, 3822);
+        history.observe(qp::Kind::Change, ask, 6426, 4719);
+        assert_eq!(quote(&history), (18_817, 18_817));
+        history.observe(qp::Kind::Change, ask, 6426, 4701);
+        assert_eq!(quote(&history), (18_817, 18_817));
+        history.observe(qp::Kind::Change, ask, 6426, 1);
+        assert_eq!(quote(&history), (24_392, 24_392));
+        history.observe(qp::Kind::Refine, previous, 4739, 13_243);
+        history.observe(qp::Kind::Change, ask, 6426, u64::MAX);
+        assert_eq!(quote(&history), (24_392, 24_392));
     }
 
     #[test]
