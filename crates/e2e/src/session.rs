@@ -272,7 +272,7 @@ struct PendingEncode {
     job: peerdesk_core::media::FrameJob,
     input: CapturedInput,
     encoded: Option<peerdesk_core::video::EncodedFrame>,
-    refine: bool,
+    refine: peerdesk_core::video::RefineStatus,
     changed: bool,
     timing: peerdesk_core::video::EncodeTiming,
 }

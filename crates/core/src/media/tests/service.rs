@@ -79,3 +79,64 @@ fn unrelated_codecs_and_unsuitable_packet_shapes_keep_their_existing_plan() {
     tile.set_fec(Fec::Rs);
     assert!(tile.start_frame(Time::ZERO, 0).service.is_none());
 }
+
+#[test]
+fn resuming_a_deferred_refine_does_not_accumulate_a_burst() {
+    for (waiting, same, n, expected) in [
+        (true, true, 9152, 1),
+        (true, false, 9152, 5),
+        (false, true, 9152, 5),
+        (true, true, 100, 2),
+    ] {
+        let mut tx = sender();
+        let mut pacer = Pacer::new(Time::ZERO);
+        if waiting {
+            let mut earlier = tx.start_frame(Time::ZERO, 50_000);
+            earlier.rate_stale = true;
+            tx.finish_frame(Time::ZERO, &earlier, None, RefineStatus::Deferred)
+                .unwrap();
+        }
+        let now = Time(100_000);
+        let mut job = tx.start_frame(now, 50_000);
+        job.rate_stale = false;
+        let service = job.service.as_mut().unwrap();
+        service.link_bps = 128_497;
+        service.queue_us = 104_942;
+        let payload = FrameHeader {
+            codec: Codec::H264,
+            key: false,
+            width: 1280,
+            height: 720,
+        }
+        .frame(&vec![0; n]);
+        let encoded = EncodedFrame {
+            payload,
+            key: false,
+            qp: Some(26),
+        };
+        let hint = Hint::unpack(&mut [if same { 0x81 } else { 0x80 }, 24]);
+        let packets = tx
+            .finish_with_hint(now, &job, Some(encoded), true, hint)
+            .unwrap();
+        let count = packets.len();
+        pacer.push(packets);
+        let first = tx.dispatch_ready(now, &mut pacer, true);
+        assert_eq!(first.packets.len(), expected, "{waiting} {same} {n}");
+        let rest = tx.dispatch_ready(now, &mut pacer, true);
+        assert!(rest.packets.is_empty());
+        assert_eq!(
+            pacer.reserved().wire_bytes() + Traffic::packets(&first.packets).wire_bytes(),
+            if n == 9152 { 11814 } else { 282 }
+        );
+        assert_eq!(first.credit.queued_packets, count);
+    }
+}
+
+#[test]
+fn waiting_for_stillness_is_not_a_service_refusal() {
+    let mut tx = sender();
+    let mut job = tx.start_frame(Time(4_099_959), 50_000);
+    job.rate_stale = true;
+    tx.finish_frame(Time(4_099_959), &job, None, true).unwrap();
+    assert!(matches!(tx.resume, crate::media::service::Resume::Normal));
+}

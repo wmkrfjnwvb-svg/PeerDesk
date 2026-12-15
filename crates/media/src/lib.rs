@@ -78,9 +78,7 @@ pub const REFINE_FRAMES: u8 = 12;
 const REFINE_DONE_BYTES: usize = 64;
 /// 画面停了这么久（微秒）才开始补清晰：确认真的停了，免得打字的间隙也去补。
 const REFINE_AFTER_US: u64 = 200_000;
-/// 补清晰一帧最多占链路多久（微秒，按链路码率 [`Pace::link_bps`] 算，见 [`qp::QpControl::set_refine_step`]）：
-/// 补清晰的帧排在前面时，画面一动，新帧最多晚这么久。
-const REFINE_STEP_US: u64 = 200_000;
+use peerdesk_core::media::REFINE_STEP_US;
 /// 逐帧给 QP 的硬件编码器：码流里读到的片 QP 和我们要的差这么多以内算照办了（有的编码器给 I、P 帧各加一点偏移）。
 const HW_QP_TOLERANCE: u8 = 3;
 /// 连续这么多帧对不上，就认为它不认逐帧 QP。
@@ -1250,6 +1248,7 @@ pub struct H264Encoder {
     rate_stale: bool,
     service: Option<peerdesk_core::media::ServiceBudget>,
     refine_cost: refine::History,
+    deferred: bool,
     burst_limit: Option<usize>,
     /// 发送端给的码率（bit/s，见 [`Pace::rate_bps`]）；没给过时按每帧预算 × 帧率换算（见 [`Self::encode_bps`]）。
     rate_bps: Option<u64>,
@@ -1361,6 +1360,7 @@ impl H264Encoder {
             rate_stale: false,
             service: None,
             refine_cost: refine::History::default(),
+            deferred: false,
             burst_limit: None,
             rate_bps: None,
             link_bps: None,
@@ -1855,6 +1855,7 @@ impl H264Encoder {
     ) -> Result<Option<EncodedFrame>, Error> {
         // 这一次没有转换（画面没变、只取硬件攒着的帧）时报 0，不沿用上一次的
         // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
+        self.deferred = false;
         self.convert_us = 0;
         self.timing = EncodeTiming::default();
         self.last_budget = budget;
@@ -2104,6 +2105,7 @@ impl H264Encoder {
         }
         let quote = refine::Quote(self.refine_estimate(choice, target));
         if quote.0.is_some_and(|q| self.defer_refine(q)) {
+            self.deferred = true;
             encode_log::record(
                 self.frame_id,
                 self.frame_at,
@@ -2596,6 +2598,14 @@ impl VideoEncoder for H264Encoder {
         self.key_reason = "有帧丢了（接收端解不了后面的帧）";
     }
 
+    fn refine_status(&self) -> peerdesk_core::video::RefineStatus {
+        if self.deferred {
+            peerdesk_core::video::RefineStatus::Deferred
+        } else {
+            self.wants_refine().into()
+        }
+    }
+
     fn wants_refine(&self) -> bool {
         // 硬件编码器还攒着帧时也要接着调用，把它们取回来
         self.force_key
@@ -2804,6 +2814,10 @@ mod tests {
             assert!(pending.is_none(), "{log}");
             assert!(log.contains("outcome=defer_refine"), "{log}");
             assert!(log.contains("reserve_bytes="), "{log}");
+            assert_eq!(
+                enc.refine_status(),
+                peerdesk_core::video::RefineStatus::Deferred
+            );
             assert_eq!(before, enc.qp);
             assert!(enc.wants_refine());
             if next == "key" {
@@ -2820,6 +2834,10 @@ mod tests {
             }));
             let out = enc.encode(2, &screen, next == "changed", 214).unwrap();
             assert!(out.is_some(), "{next}");
+            assert_ne!(
+                enc.refine_status(),
+                peerdesk_core::video::RefineStatus::Deferred
+            );
             assert_eq!(out.unwrap().key, next == "key");
         }
     }

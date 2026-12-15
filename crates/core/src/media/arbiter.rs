@@ -96,7 +96,8 @@ impl MediaSender {
             false
         });
         let bps = self.dispatch_bps(now, pacer, pacing);
-        if expired {
+        let resume = self.resume.starting(pacer.starting_frame());
+        if expired || resume {
             pacer.backlog_expired(now, bps);
         }
         pacer.dispatch(now, bps)

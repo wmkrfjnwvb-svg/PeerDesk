@@ -1117,7 +1117,13 @@ impl CapturedInput {
         encoder: &mut dyn VideoEncoder,
         job: &peerdesk_core::media::FrameJob,
         changed: bool,
-    ) -> Result<(Option<peerdesk_core::video::EncodedFrame>, bool), Error> {
+    ) -> Result<
+        (
+            Option<peerdesk_core::video::EncodedFrame>,
+            peerdesk_core::video::RefineStatus,
+        ),
+        Error,
+    > {
         match self {
             Self::Pixels(screen) => peerdesk_core::media::encode_job(
                 encoder,

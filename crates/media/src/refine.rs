@@ -56,7 +56,9 @@ impl History {
         let Some(limit) = step.limit else { return };
         if step.floor == choice.qp && step.accepted_bytes.is_some_and(|raw| raw > target) {
             self.last = Some((choice.qp, bytes));
-            self.over[usize::from(choice.qp)] = if bytes > limit { bytes } else { 0 };
+            if let Some(slot) = self.over.get_mut(usize::from(choice.qp)) {
+                *slot = if bytes > limit { bytes } else { 0 };
+            }
         }
     }
 }

@@ -264,6 +264,15 @@ impl Pacer {
         self.no_burst_until = now.plus(span);
     }
 
+    pub(crate) fn starting_frame(&self) -> Option<u32> {
+        let head = self.queue.front()?;
+        match (head.kind, head.fragment) {
+            (PacketKind::Media, Some((id, 0))) if head.flags & crate::media::FLAG_PARITY == 0 => {
+                Some(id)
+            }
+            _ => None,
+        }
+    }
     pub(crate) fn restarting_media(&self, now: Time) -> bool {
         now < self.no_burst_until
             && self

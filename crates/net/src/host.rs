@@ -354,7 +354,8 @@ type EncodeJob = (FrameJob, Frame, bool, Time, u64);
 /// 证明和编码结果始终随原任务一起交回，不能拿已经更新的采集画面补算。
 struct EncodeDone {
     job: FrameJob,
-    result: Result<(Option<EncodedFrame>, bool), peerdesk_core::Error>,
+    result:
+        Result<(Option<EncodedFrame>, peerdesk_core::video::RefineStatus), peerdesk_core::Error>,
     took: u64,
     convert: u64,
     timing: EncodeTiming,

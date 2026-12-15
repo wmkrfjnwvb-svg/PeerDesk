@@ -10,13 +10,14 @@
 pub mod admission;
 #[cfg(feature = "network-trace")]
 use crate::trace::network::{self as diag, Key as TraceKey};
+use crate::video::RefineStatus;
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 mod arbiter;
 pub use arbiter::FeedbackEffect;
 mod allocation;
 mod service;
 pub use allocation::{SendBudget, Traffic};
-pub use service::{FrameStart, ServiceBudget};
+pub use service::{FrameStart, ServiceBudget, REFINE_STEP_US};
 pub mod budget;
 mod feedback_in;
 mod flight;
@@ -497,10 +498,10 @@ pub fn encode_job(
     job: &FrameJob,
     frame: &Frame,
     changed: bool,
-) -> Result<(Option<EncodedFrame>, bool), Error> {
+) -> Result<(Option<EncodedFrame>, RefineStatus), Error> {
     prepare(encoder, job);
     let encoded = encoder.encode_frame(job.frame_id, frame, changed, job.budget)?;
-    Ok((encoded, encoder.wants_refine()))
+    Ok((encoded, encoder.refine_status()))
 }
 
 /// 在编码器所在的地方执行内容描述任务；通知准备与像素任务使用同一处规则。
@@ -509,10 +510,10 @@ pub fn encode_described_job(
     job: &FrameJob,
     content: &ContentDesc,
     changed: bool,
-) -> Result<(Option<EncodedFrame>, bool), Error> {
+) -> Result<(Option<EncodedFrame>, RefineStatus), Error> {
     prepare(encoder, job);
     let encoded = encoder.encode_described(job.frame_id, content, changed, job.budget)?;
-    Ok((encoded, encoder.wants_refine()))
+    Ok((encoded, encoder.refine_status()))
 }
 
 /// 编码前把任务里的丢帧、确认、比例、控制端窗口交给编码器。
@@ -623,6 +624,7 @@ pub struct MediaSender {
     codec: Codec,
     notes: (Vec<u32>, Option<(u32, u32)>),
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
+    resume: service::Resume,
     refine: bool,
     network: Network,
     /// 未结算帧只在这里保留，重传数据由 recent 单独持有。
@@ -716,6 +718,7 @@ impl MediaSender {
             encoder: None,
             codec,
             notes: (Vec::new(), None),
+            resume: service::Resume::Normal,
             refine: false,
             flight: flight::Flight::default(),
             last_frame: 0,
@@ -1770,7 +1773,7 @@ impl MediaSender {
         ))?;
         prepare(encoder.as_mut(), &job);
         let result =
-            encode(encoder.as_mut(), &job).map(|encoded| (encoded, encoder.wants_refine()));
+            encode(encoder.as_mut(), &job).map(|encoded| (encoded, encoder.refine_status()));
         self.encoder = Some(encoder);
         let (encoded, refine) = result?;
         let hint = rgb.and_then(|(history, source)| {
@@ -1977,7 +1980,7 @@ impl MediaSender {
         now: Time,
         job: &FrameJob,
         encoded: Option<EncodedFrame>,
-        refine: bool,
+        refine: impl Into<RefineStatus>,
     ) -> Result<Vec<Outgoing>, Error> {
         self.finish_with_hint(now, job, encoded, refine, None)
     }
@@ -1988,13 +1991,17 @@ impl MediaSender {
         now: Time,
         job: &FrameJob,
         encoded: Option<EncodedFrame>,
-        refine: bool,
+        refine: impl Into<RefineStatus>,
         hint: Option<Hint>,
     ) -> Result<Vec<Outgoing>, Error> {
         self.touch(now);
-        self.refine = refine;
+        let status = refine.into();
+        self.refine = status != RefineStatus::Idle;
         let encode_us = std::mem::take(&mut self.encode_us);
         let Some(encoded) = encoded else {
+            if status == RefineStatus::Deferred {
+                self.resume = service::Resume::Waiting;
+            }
             return Ok(Vec::new());
         };
         // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
@@ -2159,7 +2166,13 @@ impl MediaSender {
             self.reference.publish_key(frame_id);
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
-        let wire = Traffic::packets(&out).media_bytes();
+        let actual = Traffic::packets(&out);
+        self.resume.published(
+            job,
+            !encoded.key && hint.is_some_and(Hint::same_as_previous),
+            actual.wire_bytes(),
+        );
+        let wire = actual.media_bytes();
         let savings = initial
             .saturating_sub(max)
             .saturating_mul(out.len().saturating_sub(data_count));
@@ -6143,7 +6156,7 @@ mod tests {
         let first = sender.start_frame(Time::ZERO, 10_000);
         let (encoded, refine) = encode_described_job(&mut encoder, &first, &content, true).unwrap();
         let encoded = encoded.unwrap();
-        assert!(encoded.key && refine);
+        assert!(encoded.key && refine == RefineStatus::Pending);
         let (header, data) = FrameHeader::parse(&encoded.payload).unwrap();
         assert_eq!(
             decoder.decode(&header, data).unwrap().unwrap(),
@@ -6167,7 +6180,7 @@ mod tests {
         let (encoded, refine) =
             encode_described_job(&mut encoder, &second, &content, false).unwrap();
         assert!(
-            encoded.is_none() && !refine,
+            encoded.is_none() && refine == RefineStatus::Idle,
             "确认送达后同内容不再重复；漏转反馈会继续等待 ACK"
         );
         sender
@@ -6191,7 +6204,7 @@ mod tests {
             encode_described_job(&mut encoder, &recovery, &changed, false).unwrap();
         let encoded = encoded.unwrap();
         assert!(
-            encoded.key && refine,
+            encoded.key && refine == RefineStatus::Pending,
             "先收到 lost 才能在静止时产生恢复关键帧"
         );
         let (header, data) = FrameHeader::parse(&encoded.payload).unwrap();

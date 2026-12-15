@@ -91,3 +91,33 @@ impl MediaSender {
         })
     }
 }
+
+/// 补清晰单步占用链路的目标时长。发送端结算和编码器试算共享。
+pub const REFINE_STEP_US: u64 = 200_000;
+
+#[derive(Debug, Default)]
+pub(super) enum Resume {
+    #[default]
+    Normal,
+    Waiting,
+    Published(u32),
+}
+
+impl Resume {
+    pub(super) fn published(&mut self, job: &super::FrameJob, same: bool, bytes: u64) {
+        *self = match (&self, job.service) {
+            (Self::Waiting, Some(b)) if same && bytes > b.available(REFINE_STEP_US) => {
+                Self::Published(job.frame_id)
+            }
+            _ => Self::Normal,
+        }
+    }
+
+    pub(super) fn starting(&mut self, first: Option<u32>) -> bool {
+        if matches!(*self,Self::Published(id) if first==Some(id)) {
+            *self = Self::Normal;
+            return true;
+        }
+        false
+    }
+}
