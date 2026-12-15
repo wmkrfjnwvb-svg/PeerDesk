@@ -3134,6 +3134,8 @@ mod tests {
     mod scale_evidence;
     mod scale_supply;
     mod stage_feedback;
+    #[cfg(feature = "network-trace")]
+    mod trace_pipeline;
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。
     struct HugeEncoder;

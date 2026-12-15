@@ -1,0 +1,3 @@
+rule,changed_frames,changed_packets,extra_bytes,faster,slower,saved_us,added_us
+all_ahead,646,4321,25926,9,276,97392,12024
+queued,6,108,648,6,0,93459,0

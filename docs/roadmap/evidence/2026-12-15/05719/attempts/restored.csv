@@ -1,0 +1,4 @@
+case,receipt_processed,outcome,settled_us,key_197,first,capture_delay,shown,bytes,luma_db,wait_us,fingerprint
+bytes,NA,timeout,10966557,true,198,99999,198,60346,24.714312328645146,188443,8ca994e4df038727
+restored,10566387,ack,10566387,false,197,0,197,126557,40.07812440804781,181870,4d251f3de08c66d1
+restored_with_coding,10566387,ack,10566387,false,197,0,197,126557,40.07812440804781,156587,35d87e540ab0f91a
