@@ -1,0 +1,3 @@
+case,first_pace_bps,pace_bytes_per_s,sample_bps,capacity_bps,target_bps,budget_398,bytes_398,observed_398_us,prediction_398_us,true_398_us
+before,16578087,2294560,18356480,18271221,12789854,29750,1689,14899,0,8844
+after,16578087,2072260,16578080,16578080,11604656,26992,892,14899,0,1902

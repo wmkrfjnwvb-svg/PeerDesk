@@ -102,7 +102,31 @@ flowchart LR
 |front 种子 11|392|500 / 10,371 µs|8.527 → 12.790 Mbps|第 398 帧由 0 变 10,414 µs|
 |rs 种子 5|468|1,250 / 985 µs|9.569 → 10.698 Mbps|第 475、483 帧仍为 0，第 484 帧变 348 µs|
 
-下一步沿种子 11 第 387、392、398 帧分别追踪实测速率、可尝试的编码目标、用于计算剩余发送时长的服务速率。种子 5 的接收跨度已经超出抖动，单独拦截压缩样本覆盖不到。保留上调行为，用独立交网证据验证服务估计能否同时解释这两组。禁止把编码目标直接当成已经验证的服务能力。
+沿种子 11 第 387、392、398 帧分别追踪实测速率、可尝试的编码目标、用于计算剩余发送时长的服务速率。种子 5 的接收跨度已经超出抖动，单独拦截压缩样本覆盖不到。保留上调行为，用独立交网证据验证服务估计能否同时解释这两组。禁止把编码目标直接当成已经验证的服务能力。
+
+### 第 392 帧记的是哪一次出队的节奏
+
+继续追到第 392 帧，发现同一批原片有两个速率。主机和仿真在 dispatch 前取速率，节奏器按它回填并出队。FrameCc::on_sent 在看到新帧第一个交网包时调用 next_pace，随后才把新节奏写入 Span。首批已经出队，新节奏只能影响后续调度。发送跨度不足一个节奏周期时，FrameCc::rates 用记录值限制样本。实际出队上限和测量使用的上限因此可能不同。两个值都不是实测带宽。
+
+[12 个种子的 435 次单批 AtLeast](evidence/2026-12-15/05719/order/dispatch/batches.csv)排除探测，限定发送跨度为零。按同一个字节每秒精度比较，420 次两个节奏不同，63 次样本超过实际批次上限，53 次容量上调后同时超过旧容量和该批上限。三者是不同口径。
+
+**单点对照**　在 6339ca8 的隔离副本先重现首批记录不等于出队输入，再让仿真把实际批次的 bps 随成功交网回调交给测量模块。原节奏抽取时机和令牌不动。对种子 11 只改变 24,499,755 µs 这一次的取值。第 392 帧的三个原片仍是序号 4027 到 4029，批次限速 16,578,087 bps，反馈 536 的接收跨度 500 µs。
+
+|[结果](evidence/2026-12-15/05719/order/dispatch/effect.csv)|原有记录|按已出队批次记录|
+|---|---:|---:|
+|测量使用的节奏，B/s|2,294,560|2,072,260|
+|下界样本，bps|18,356,480|16,578,080|
+|第 392 帧后编码目标，bps|12,789,854|11,604,656|
+|第 398 帧开编预算，B|29,750|26,992|
+|第 398 帧载荷，B|1,689|892|
+|第 398 帧真实积压，µs|8,844|1,902|
+|第 398 帧离线预测，µs|0|0|
+
+首个出队差异在序号 4047，首个包长差异在 4093，首个包类型差异在 4127。到 4128 已经分别是第 397 和 398 帧，同号包第一次出现一个丢失、一个送达。只对齐本批上限仍会漏判，证实消除错位并不能把节奏变成可靠的服务速率。
+
+[单点修改](evidence/2026-12-15/05719/order/dispatch/single.csv)相对种子 11 原顺序改善 4 项、退 6 项。帧数少 1，p95 增加 3.1 ms，探测多 9,600 B，重传多 30 次，发送多 166,306 B，网络丢失多 3 个。[全程使用本批上限](evidence/2026-12-15/05719/order/dispatch/all.csv)使 12 个世界全部改变，相对原顺序改善 120 项、退 95 项，对 v1 退 92 项，对冻结退 110 项。未接入产品。
+
+**下一步**　以第 387 帧跨批次的原片实测为对照，核对第 392 帧之后是否有独立的交付证据支持服务速率上升。将允许试发的目标与已验证的服务证据分别输出，先只读回放第 398 帧和种子 5 第 475、483、484 帧，不能把另一档节奏值当成真实服务。
 
 ## 复核
 
@@ -132,4 +156,22 @@ done
     --features h264-link-service,h264-batch-confidence,h264-stationary-band
 )
 python3 -B "$e/reproduce.py" "$root/target/release/examples" "$root/results"
+~~~
+
+单独复核出队节奏。第一条检查归档，完整实验复用上面生成的 12 组原始轨迹，使用全新的源码目录和独立补丁。
+
+~~~bash
+python3 -B "$e/dispatch.py"
+mkdir "$root/pace"
+git archive 6339ca8ff26ac5a7176628a8e3ba940cf2fb084d | tar -x -C "$root/pace"
+gzip -dc "$e/dispatch/dispatch.patch.gz" | patch -s -p1 --fuzz=0 -d "$root/pace"
+(
+  cd "$root/pace"
+  export CARGO_TARGET_DIR="$root/pace-target"
+  cargo test --locked -p peerdesk-core --lib \
+    --features h264-link-service,h264-batch-confidence a_new_frame_cannot_charge
+  cargo build --locked --release -p peerdesk-e2e --example batch --example trace \
+    --features h264-link-service,h264-batch-confidence,h264-stationary-band
+)
+python3 -B "$e/dispatch.py" "$root/pace-target/release/examples" "$root/results/front" "$root/pace-results"
 ~~~
