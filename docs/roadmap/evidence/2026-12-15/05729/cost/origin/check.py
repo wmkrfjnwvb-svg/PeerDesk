@@ -34,6 +34,15 @@ def source(arm, report, progress, measured):
 
 
 def audit():
+    results = load(HERE / "origin10-24.csv")
+    baseline = load(HERE.parent / "billing/repeat-24.csv")
+    require(results.keys() == baseline.keys(), "前 24 场世界有变化")
+    current = compare(results)
+    require((len(current.gains), len(current.losses), len(current.before), len(current.after),
+             len(current.added)) == (52, 0, 117, 111, 0), "前 24 场逐项结论变化")
+    for name in ("origin10-guards", "origin10-target", "origin10-result"):
+        for key, record in load(HERE / f"{name}.csv").items():
+            require(record == results[key], "隔离复用的记录有差异")
     stopped = compare(load(HERE / "trim24-line.csv"))
     require(stopped.worlds == 10 and len(stopped.losses) == 16 and len(stopped.added) == 12,
             "同线停止记录有变化")
