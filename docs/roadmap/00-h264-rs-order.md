@@ -32,7 +32,18 @@ flowchart LR
 
 外部调用方不再直接使用 Pacer 的 retain 或 push_front。仲裁只读在途集合，不改确认、重传资格、令牌和码率。审批后到入队前又收到 ACK 的反例在 [H.264 乱序测试](../../crates/e2e/src/session/tests/decode_clock_tests.rs) 中。这里不新增确认报文，也未把补发前移或延后。Rust 接口从 ControlFeedback.network 改为 effect，线格式不变。
 
-已核对主机与仿真调用点。核心库双开关 682 项、网络库默认 267 项、端到端库默认 123 项通过，端到端另有 3 项原有忽略项。仓库格式、三库 Clippy 和归档脚本 Ruff 均通过。6339ca8 双开关加横带的 ms-05719 全 12 种子，每种 12 份文件相对 1f0eab2 一致。使用上一轮 compare.py 的 events，仅排除 encode.log 的 setup_us、first_us、retry_us 三个墙钟字段。
+已核对主机与仿真调用点。核心库默认与双开关各 682 项、网络库默认 267 项、端到端库默认 123 项通过，端到端另有 3 项原有忽略项。仓库格式、三库 Clippy 和归档脚本 Ruff 均通过。6339ca8 双开关加横带的 ms-05719 全 12 种子，每种 12 份文件相对 1f0eab2 一致。使用上一轮 compare.py 的 events，仅排除 encode.log 的 setup_us、first_us、retry_us 三个墙钟字段。
+
+### 两套 144 场验收
+
+6339ca8 为本轮产品代码提交。在云工作区按世界保存通过比对的行，中断后从缺少的世界续跑。两套都已完成。按 world_hash 对齐，除 wall_ms 外的所有列和原归档相同，包括指纹。下表的 v1 对照来自 [ms144 历史回放](../../crates/e2e/bench/mmsys-startup/observations/replay-4fc78650/ms144.csv)。
+
+|配置及逐项相同的原始记录|相对 v1 退步 / 改善|冻结退步 / 涉及世界|严格比较退出码，v1 / 冻结|
+|---|---:|---:|---:|
+|[默认](evidence/2026-12-14/05719/feedback-chain/default-144.csv)|0 / 0|798 / 110|0 / 1|
+|[双开关与横带](evidence/2026-12-14/05719/feedback-chain/band/trial-144.csv)|0 / 69|774 / 108|0 / 1|
+
+本轮未消除新的历史退步。横带组另有 12 个非首段静止阶段从冻结的 500 ms 内达标变为未达标，这个数单列，不重复加入 774 项。两套相对 v1 均通过，冻结门槛均未通过。没有修改默认编码策略、服务端或历史基线。
 
 ## 第 192 帧的发送顺序
 
@@ -126,16 +137,48 @@ flowchart LR
 
 [单点修改](evidence/2026-12-15/05719/order/dispatch/single.csv)相对种子 11 原顺序改善 4 项、退 6 项。帧数少 1，p95 增加 3.1 ms，探测多 9,600 B，重传多 30 次，发送多 166,306 B，网络丢失多 3 个。[全程使用本批上限](evidence/2026-12-15/05719/order/dispatch/all.csv)使 12 个世界全部改变，相对原顺序改善 120 项、退 95 项，对 v1 退 92 项，对冻结退 110 项。未接入产品。
 
-**下一步**　以第 387 帧跨批次的原片实测为对照，核对第 392 帧之后是否有独立的交付证据支持服务速率上升。将允许试发的目标与已验证的服务证据分别输出，先只读回放第 398 帧和种子 5 第 475、483、484 帧，不能把另一档节奏值当成真实服务。
+### 独立的服务证据能解释漏判吗
+
+在相同的交网记录上，再试一次只读对照。固定交网顺序和预测算法，只把计算串行化时间的分母从编码目标改为最近一笔可用的 Capacity 测量。只认当时已经收到报告的原片，按最后一个明确到达的原片交网时间计算年龄，使用该工作单原有的有效期。过期或没有测量时记为未知，两种算法都从同一对照子集计算误差。该实验没有把真值传给估计器，也不会改变编码、发送或下一帧。
+
+[五次漏判](evidence/2026-12-15/05719/order/capacity-misses.csv)全部重新识别出有积压。种子 11 的最新证据来自第 387 帧，原片发送跨度 31,816 µs，接收跨度 146,000 µs，测得 8,016,216 bps。第 392 帧的单批上调后，没有更新的 Capacity 样本支持用 12,789,854 bps 计算服务时间。第 398 帧改用第 387 帧的观测后，预测从 0 变成 13,238 µs，真实值 8,844 µs。
+
+|[同一组开编点](evidence/2026-12-15/05719/order/capacity.csv)|有可用证据|未知|漏判，目标 → 实测|误报，目标 → 实测|累计绝对误差，目标 → 实测|
+|---|---:|---:|---:|---:|---:|
+|front 12 场|4,176|2,355|2 → 0|248 → 381|2.662 → 5.560 秒|
+|rs 6 场|2,160|1,087|3 → 0|155 → 247|1.375 → 3.026 秒|
+
+### 种子 5 第 483 帧的 45,059 µs 误差
+
+[按包复算](evidence/2026-12-15/05719/order/burst.csv)。第 464 帧的 4 个原片在 26,166,405 µs 一起出队，最后发出的 168 字节尾片先于中间两片到达。首尾到达时刻相差 4,044 µs，反馈 636 的量化跨度为 4,000 µs。按首到包之后的 2,556 B 算得 5,112,000 bps。这个单批样本包含抖动，到第 483 帧开编时已过去 1.233 秒。
+
+|同一段 66,666 µs 的交网记录|估算的剩余等待|
+|---|---:|
+|75,511 B 按旧样本 5.112 Mbps 服务|51,504 µs|
+|只把分母改成仿真真实的 8 Mbps|8,845 µs|
+|再减去链路入队前丢失的两片校验，共 2,400 B|6,445 µs|
+
+两部分分别贡献 42,659 和 2,400 µs。反向反馈 668 到发送端时已经晚于开编 7,735 µs。后两行使用了当时发送端不具备的信息，不能拿来做在线修正。换成当时的编码目标 10.698 Mbps 又会误算成队列已空。
+
+**下一步**　用相同的交网和反馈输入，检查网络估计给出的服务速率有怎样的时间范围、发送跨度和独立证据。先验证它能否区分第 387 帧跨批次测量、第 392 帧单批上调和第 464 帧单批降速。对无可用证据的工作单保留未知。不要将离线积压预测的改进计入历史 774 项，也不能把单帧预算的变化当成全程改善。
 
 ## 复核
 
-在仓库根目录读取归档。第一条 Python 命令可额外传入本地重跑的默认和横带两张 144 场表，核对除 wall_ms 外的每列。
+在仓库根目录读取归档。按以下命令复验当前分支产品构建，两份完整表分别是默认和横带配置。
 
 ~~~bash
 e=docs/roadmap/evidence/2026-12-15/05719/order
 python3 -B "$e/audit.py"
+python3 -B "$e/capacity.py"
 python3 -B docs/roadmap/evidence/2026-12-14/05719/feedback-chain/suite.py
+out=$(mktemp -d)
+export CARGO_TARGET_DIR="$out/build"
+cargo build --release --locked -p peerdesk-e2e --example batch
+"$CARGO_TARGET_DIR/release/examples/batch" --jobs 4 --out "$out/default.csv" crates/e2e/bench/ms144/worlds
+cargo build --release --locked -p peerdesk-e2e --example batch \
+  --features h264-link-service,h264-batch-confidence,h264-stationary-band
+"$CARGO_TARGET_DIR/release/examples/batch" --temporal --jobs 4 --out "$out/band.csv" crates/e2e/bench/ms144/worlds
+python3 -B "$e/audit.py" "$out/default.csv" "$out/band.csv"
 ~~~
 
 复现三组排序、双向干预、交叉试验和队列误差。以下三个补丁仅用于隔离目录，不能用于打包。保留默认世界输入和随机布局，使用与前轮相同的 Rust 和 H.264 依赖。
@@ -156,6 +199,7 @@ done
     --features h264-link-service,h264-batch-confidence,h264-stationary-band
 )
 python3 -B "$e/reproduce.py" "$root/target/release/examples" "$root/results"
+python3 -B "$e/capacity.py" "$root/results/front" "$root/results/rs" "$root/capacity"
 ~~~
 
 单独复核出队节奏。第一条检查归档，完整实验复用上面生成的 12 组原始轨迹，使用全新的源码目录和独立补丁。

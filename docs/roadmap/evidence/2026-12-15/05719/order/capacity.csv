@@ -1,0 +1,7 @@
+order,unavailable,model,frames,empty,false_empty,false_busy,sum_abs_us,better,worse
+front,2355,measured,4176,3963,3,3825,14859804,0,0
+front,2355,target,4176,3963,2,248,2661594,3858,180
+front,2355,capacity,4176,3963,0,381,5559813,3730,310
+rs,1087,measured,2160,2042,1,1973,8077592,0,0
+rs,1087,target,2160,2042,3,155,1375438,1996,96
+rs,1087,capacity,2160,2042,0,247,3026366,1912,181

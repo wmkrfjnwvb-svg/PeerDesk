@@ -1,0 +1,2 @@
+measured_frame,first_us,last_us,report_span_us,capacity_bps,admission_frame,start_us,elapsed_us,sent,wire_bytes,lost_bytes,old_rate_us,exact_rate_us,truth_us,feedback_after_admission_us
+464,26193173,26197217,4000,5112000,483,27333060,66666,64,75511,2400,51504,8845,6445,7735
