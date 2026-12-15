@@ -258,3 +258,49 @@ fn one_byte_of_existing_debt_disables_the_empty_queue_exception() {
     assert!(budget.busy(0, 33_333));
     assert!(budget.reserve_repair(999));
 }
+
+#[test]
+fn expired_backlog_cannot_turn_into_a_burst_when_new_video_arrives() {
+    let mut tx = awaiting_receipt();
+    let mut pacer = Pacer::new(Time::ZERO);
+    let at = Time(70_000);
+    let old = request(&mut tx, at);
+    let mut video = old[0].clone();
+    video.kind = PacketKind::Media;
+    video.fragment = Some((1, 1));
+    FeedbackEffect::Network(old).apply(&mut tx, &mut pacer);
+    let expiry = at.plus(tx.cfg.deadline_us);
+    assert!(tx
+        .dispatch_ready(expiry, &mut pacer, true)
+        .packets
+        .is_empty());
+    pacer.push(vec![video.clone(), video]);
+    let start = tx.dispatch_ready(expiry.plus(1), &mut pacer, true);
+    assert_eq!(start.packets.len(), 1);
+    assert!(start.credit.after < 0);
+    let due = pacer.next_due(expiry.plus(1), start.rate_bps).unwrap();
+    assert!(due > expiry.plus(1));
+    let tail = tx.dispatch_ready(due, &mut pacer, true);
+    assert_eq!(tail.packets.len(), 1);
+}
+
+#[test]
+fn when_the_link_is_still_queued_after_expiry_restart_at_the_sustainable_rate() {
+    let mut tx = awaiting_receipt();
+    let mut pacer = Pacer::new(Time::ZERO);
+    let at = Time(70_000);
+    let old = request(&mut tx, at);
+    FeedbackEffect::Network(old).apply(&mut tx, &mut pacer);
+    let expiry = at.plus(tx.cfg.deadline_us);
+    tx.dispatch_ready(expiry, &mut pacer, true);
+    let feedback = Feedback {
+        queue_delay_us: 140_000,
+        ..Feedback::default()
+    };
+    tx.on_feedback_datagram(expiry.plus(1), &encode_feedback_v2(&feedback, &[], None))
+        .unwrap();
+    let paced = tx.pacing_bps(true);
+    assert!(paced > tx.rate_bps());
+    assert_eq!(tx.dispatch_bps(expiry.plus(2), &pacer, true), tx.rate_bps());
+    assert_eq!(tx.dispatch_bps(expiry.plus(2_000_000), &pacer, true), paced);
+}

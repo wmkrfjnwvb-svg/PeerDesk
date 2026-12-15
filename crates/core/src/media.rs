@@ -1283,6 +1283,15 @@ impl MediaSender {
         if !self.reports {
             return normal;
         }
+        // 发生过本地积压超龄且最近反馈仍有排队。新媒体先用可持续目标，
+        // 不把为修复准备的短时速度交给新视频。
+        if pacer.restarting_media(now)
+            && self
+                .last_observation()
+                .is_some_and(|o| o.feedback.queue_delay_us != 0)
+        {
+            return normal.min(self.rate_bps());
+        }
         self.network
             .repair_pacing_bps(now)
             .map_or(normal, |repair| pacer.dispatch_bps(normal, repair))

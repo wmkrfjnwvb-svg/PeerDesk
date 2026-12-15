@@ -116,6 +116,7 @@ pub struct Pacer {
     /// 当前可发的字节数（可以为负：一个包超出额度时先发出，欠的下次补）。
     tokens: i64,
     last: Time,
+    no_burst_until: Time,
     /// 要发的探测组：(组, 已发几个, 下一个什么时候发)。发探测时画面分片先等着（一组约 15 ms）。
     probes: VecDeque<(ProbeCluster, u32, Option<Time>)>,
 }
@@ -128,6 +129,7 @@ impl Pacer {
             queue: VecDeque::new(),
             tokens: i64::MAX,
             last: now,
+            no_burst_until: Time::ZERO,
             probes: VecDeque::new(),
         }
     }
@@ -254,8 +256,28 @@ impl Pacer {
         }
     }
 
+    // 补片等到审批过期，队列已无法兑现刚才的发包速度。保留实际欠账，
+    // 在一个桶的正常回填期内只允许逐包重新出发。未发的包不消耗令牌。
+    pub(crate) fn backlog_expired(&mut self, now: Time, rate_bps: u64) {
+        let capacity = u64::try_from(Self::burst_bytes(rate_bps)).unwrap_or(u64::MAX);
+        let span = capacity.saturating_mul(8_000_000).div_ceil(rate_bps.max(1));
+        self.no_burst_until = now.plus(span);
+    }
+
+    pub(crate) fn restarting_media(&self, now: Time) -> bool {
+        now < self.no_burst_until
+            && self
+                .queue
+                .front()
+                .is_none_or(|p| p.kind == PacketKind::Media)
+    }
+
     fn refill(&mut self, now: Time, rate_bps: u64) {
-        let cap = Self::burst_bytes(rate_bps);
+        let cap = if now < self.no_burst_until {
+            1
+        } else {
+            Self::burst_bytes(rate_bps)
+        };
         let earned = rate_bps.saturating_mul(now.since(self.last)) / 8_000_000;
         self.tokens = self
             .tokens

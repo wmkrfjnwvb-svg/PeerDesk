@@ -64,9 +64,6 @@ impl MediaSender {
     }
 
     fn dispatchable(&self, now: super::Time, packet: &Outgoing) -> bool {
-        if !self.wanted(packet) {
-            return false;
-        }
         if let (PacketKind::Retransmit, Some(id)) = (packet.kind, packet.fragment) {
             // 本端的审批寿命不等于接收端的剩余重组时间。过期后仍可接受新请求。
             return self
@@ -85,14 +82,23 @@ impl MediaSender {
         pacer: &mut Pacer,
         pacing: bool,
     ) -> crate::pacer::Dispatch {
+        let mut expired = false;
         pacer.retain(|packet| {
+            if !self.wanted(packet) {
+                self.release(packet);
+                return false;
+            }
             if self.dispatchable(now, packet) {
                 return true;
             }
+            expired = true;
             self.release(packet);
             false
         });
         let bps = self.dispatch_bps(now, pacer, pacing);
+        if expired {
+            pacer.backlog_expired(now, bps);
+        }
         pacer.dispatch(now, bps)
     }
 }
