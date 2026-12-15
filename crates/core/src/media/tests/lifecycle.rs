@@ -228,6 +228,51 @@ fn rising_ack_delays_are_visible_only_after_matching_the_second_original() {
 }
 
 #[test]
+fn a_late_parity_receipt_cannot_explain_newer_unreported_repairs() {
+    for (sent, expected) in [
+        (None, true),
+        (Some(79_999), true),
+        (Some(80_000), false),
+        (Some(81_000), false),
+    ] {
+        let mut tx = awaiting_receipt();
+        let ask = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+        let copies = tx.on_feedback_datagram(Time(70_000), &ask).unwrap();
+        if let Some(at) = sent.filter(|at| *at < 80_000) {
+            tx.on_packet_sent(Time(at), 6, &copies[0]);
+        }
+        let input = tx.start_frame(Time(80_000), 50_000);
+        tx.finish_frame(
+            Time(80_000),
+            &input,
+            Some(ownership_key_payload(256, (640, 360))),
+            false,
+        )
+        .unwrap();
+        if let Some(at) = sent.filter(|at| *at >= 80_000) {
+            tx.on_packet_sent(Time(at), 6, &copies[0]);
+        }
+        let feedback = encode_feedback_v2(
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                queue_delay_us: 77_016,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: 5,
+                arrivals: vec![Some(Time(60_000))],
+            }),
+        );
+        tx.on_feedback_datagram(Time(95_000), &feedback).unwrap();
+        let s = tx.start_frame(Time(100_000), 50_000).service.unwrap();
+        assert!(s.queue_full() && s.queue_sampled());
+        assert_eq!(s.prior_parity(), expected, "copy at {sent:?}");
+    }
+}
+
+#[test]
 fn only_an_arrived_older_parity_report_marks_the_encoder_sample() {
     for (seq, arrivals, expected) in [
         (5, vec![Some(Time(60_000))], true),

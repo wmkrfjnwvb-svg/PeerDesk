@@ -174,11 +174,14 @@ impl Network {
     }
 
     pub fn unreported_retry(&self, frame: u32, start: Option<Time>) -> bool {
-        start.is_some_and(|at| self.history.unreported_retry(frame, at))
+        start.is_some_and(|at| self.history.unreported_retries(at).any(|id| id == frame))
     }
 
+    /// 旧校验不能说明新输入引起拥塞。但开编后另有未对账的补发时，
+    /// 也不能靠旧校验推断这批实际只花了输入的费用。
     pub fn prior_parity(&self, start: Option<Time>) -> bool {
-        matches!((self.arrivals, start), (Arrivals::Parity(sent), Some(boundary)) if sent < boundary)
+        matches!((self.arrivals, start), (Arrivals::Parity(sent), Some(boundary))
+            if sent < boundary && self.history.unreported_retries(boundary).next().is_none())
     }
 
     pub fn measured_original(&self, frame: u32) -> bool {

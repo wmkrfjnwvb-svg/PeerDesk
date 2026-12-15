@@ -277,14 +277,13 @@ impl SendHistory {
     }
 
     /// 帧确认只证明画面已解出。交网后还没对账的副本仍会影响下一批的服务时间。
-    pub(crate) fn unreported_retry(&self, frame: u32, start: Time) -> bool {
+    pub(crate) fn unreported_retries(&self, start: Time) -> impl Iterator<Item = u32> + '_ {
         self.packets
             .iter()
             .rev()
-            .take_while(|(packet, _)| packet.send_time >= start)
-            .any(|(packet, fragment)| {
-                packet.kind == PacketKind::Retransmit && fragment.is_some_and(|(id, _)| id == frame)
-            })
+            .take_while(move |(packet, _)| packet.send_time >= start)
+            .filter(|(packet, _)| packet.kind == PacketKind::Retransmit)
+            .filter_map(|(_, fragment)| fragment.map(|(frame, _)| frame))
     }
 
     /// 按交网次序取最新原片缺口。未覆盖、重复报告和无原片身份的包都不能更新它。
@@ -356,14 +355,16 @@ mod tests {
         };
         history.on_sent_for(copy, Some((7, 0)));
         history.on_sent_for(sent(4, 21), Some((7, 1)));
-        assert!(!history.unreported_retry(8, Time(20)));
-        assert!(!history.unreported_retry(7, Time(21)));
-        assert!(history.unreported_retry(7, Time(20)));
+        assert_eq!(history.unreported_retries(Time(21)).next(), None);
+        assert_eq!(
+            history.unreported_retries(Time(20)).collect::<Vec<_>>(),
+            [7]
+        );
         history.resolve(&ArrivalReport {
             base_seq: 3,
             arrivals: vec![None],
         });
-        assert!(!history.unreported_retry(7, Time(20)));
+        assert_eq!(history.unreported_retries(Time(20)).next(), None);
     }
 
     #[test]
