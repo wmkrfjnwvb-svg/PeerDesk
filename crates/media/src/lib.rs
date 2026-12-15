@@ -2069,12 +2069,7 @@ impl H264Encoder {
                 | peerdesk_core::media::PendingReference::Partial
                 | peerdesk_core::media::PendingReference::Drained => qp::Queue::Unknown,
             },
-            Some(s)
-                if kind == qp::Kind::Refine
-                    && s.pending() == peerdesk_core::media::PendingReference::Partial =>
-            {
-                qp::Queue::Recovering
-            }
+            Some(s) if kind == qp::Kind::Refine && s.partial_sample() => qp::Queue::Recovering,
             Some(_) => qp::Queue::Below,
             None => qp::Queue::Unknown,
         };

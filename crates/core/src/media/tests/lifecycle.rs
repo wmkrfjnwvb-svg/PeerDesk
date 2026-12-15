@@ -366,3 +366,43 @@ fn a_delayed_report_cannot_extend_the_paced_tail_beyond_one_assembly_and_round_t
         1
     );
 }
+
+#[test]
+fn a_report_can_request_an_ancestor_but_measure_a_newer_frame() {
+    for (base_seq, arrivals, expected) in [
+        (1, vec![Some(Time(70_000))], true),
+        (5, vec![Some(Time(70_000))], false),
+        (6, vec![Some(Time(70_000))], false),
+        (4, vec![Some(Time(70_000)), None, Some(Time(70_100))], false),
+        (1, vec![None], false),
+    ] {
+        let mut tx = awaiting_receipt();
+        let at = Time(66_666);
+        let second = tx.start_frame(at, 50_000);
+        let packets = tx
+            .finish_frame(
+                at,
+                &second,
+                Some(closed_service_payload(1800, false, 28)),
+                true,
+            )
+            .unwrap();
+        for (seq, packet) in (6..).zip(&packets) {
+            tx.on_packet_sent(at, seq, packet);
+        }
+        let now = Time(105_000);
+        tx.flight.report(now, &[(1, 1)], &[]);
+        let report = encode_feedback_v2(
+            &Feedback {
+                queue_delay_us: 9857,
+                ..Feedback::default()
+            },
+            &[(1, 2)],
+            Some(&ArrivalReport { base_seq, arrivals }),
+        );
+        tx.on_feedback_datagram(now, &report).unwrap();
+        let s = tx.start_frame(Time(133_332), 50_000).service.unwrap();
+        assert_eq!(s.pending(), PendingReference::Partial);
+        assert_eq!(s.partial_sample(), expected, "base_seq {base_seq}");
+    }
+}

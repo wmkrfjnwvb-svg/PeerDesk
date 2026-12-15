@@ -61,7 +61,14 @@ pub struct ServiceBudget {
     pending: PendingReference,
     accelerating: bool,
     repair_pending: bool,
-    sampled: bool,
+    sample: QueueSample,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueSample {
+    Empty,
+    PartialOriginal,
+    Other,
 }
 
 /// 普通列宽下实际需要的交网量，均含外层头。
@@ -87,14 +94,20 @@ impl ServiceBudget {
     pub fn idle(self) -> bool {
         self.pending == PendingReference::Drained
             && self.reserved_bytes == 0
-            && self.sampled
+            && self.queue_sampled()
             && !self.queue_full()
     }
 
     /// 上次反馈中存在能与实际发包匹配的正向到达记录。
     #[must_use]
     pub const fn queue_sampled(self) -> bool {
-        self.sampled
+        !matches!(self.sample, QueueSample::Empty)
+    }
+
+    /// 本次排队样本只确认了还在重组的更早参考。
+    #[must_use]
+    pub fn partial_sample(self) -> bool {
+        self.sample == QueueSample::PartialOriginal
     }
 
     /// 沿用当前预算的排队目标。达到目标时开始扣除上一拍多用的细化额度。
@@ -158,7 +171,7 @@ impl ServiceBudget {
 
     /// 最后一个发送间隔内，只归还足以覆盖一次尾片重传增量的校验填充。
     pub(super) fn refine_width(self, payload: usize, max: usize, job: &super::FrameJob) -> usize {
-        if !self.sampled
+        if !self.queue_sampled()
             || self.queue_us.saturating_add(job.interval_us) < REFINE_STEP_US
             || max != usize::from(self.width.get())
             || !self
@@ -179,6 +192,27 @@ impl MediaSender {
             .saturating_sub(VIDEO_HEADER_LEN + RS_PARITY_PREFIX)
     }
 
+    fn queue_evidence(&self) -> (PendingReference, QueueSample) {
+        let oldest = self.flight.frames().next();
+        let pending = match oldest {
+            None => PendingReference::Drained,
+            Some(frame) if frame.id == self.last_frame => PendingReference::Previous,
+            Some(frame) if frame.progress.is_some() => PendingReference::Partial,
+            Some(_) => PendingReference::Earlier,
+        };
+        let sample = match oldest {
+            _ if !self.network.queue_sampled() => QueueSample::Empty,
+            Some(frame)
+                if pending == PendingReference::Partial
+                    && self.network.measured_original(frame.id) =>
+            {
+                QueueSample::PartialOriginal
+            }
+            _ => QueueSample::Other,
+        };
+        (pending, sample)
+    }
+
     pub(super) fn service_budget(
         &self,
         start: FrameStart,
@@ -189,6 +223,7 @@ impl MediaSender {
         if self.codec != Codec::H264 || self.fec != Fec::Rs || plan.burst_limit.is_some() {
             return None;
         }
+        let (pending, sample) = self.queue_evidence();
         Some(ServiceBudget {
             link_bps: plan.inputs.link_bps,
             queue_us: plan.inputs.queue_delay_us(),
@@ -196,19 +231,14 @@ impl MediaSender {
             encoder_interval_us: plan.encoder_interval_us,
             width,
             prior_parity: self.network.prior_parity(self.sent_start),
-            pending: match self.flight.frames().next() {
-                None => PendingReference::Drained,
-                Some(frame) if frame.id == self.last_frame => PendingReference::Previous,
-                Some(frame) if frame.progress.is_some() => PendingReference::Partial,
-                Some(_) => PendingReference::Earlier,
-            },
+            pending,
+            sample,
             // 已在帧率上限时，不把取整误差当成提速。
             accelerating: plan.interval_us > plan.encoder_interval_us
                 && self
                     .sent_start
                     .is_some_and(|at| start.at.since(at) < plan.interval_us),
             repair_pending: self.flight.frames().any(|frame| frame.requested.is_some()),
-            sampled: self.network.queue_sampled(),
             fec_permille,
         })
     }

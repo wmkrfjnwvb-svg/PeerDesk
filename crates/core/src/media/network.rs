@@ -74,25 +74,32 @@ impl LinkState {
 enum Arrivals {
     Empty,
     Parity(Time),
+    Original(u32),
     Other,
 }
 
 impl Arrivals {
     fn from_results(packets: &[crate::cc::report::PacketResult]) -> Self {
-        if !packets.iter().any(|p| p.recv_time.is_some()) {
+        let Some(first) = packets.iter().find(|p| p.recv_time.is_some()) else {
             return Self::Empty;
-        }
-        // 混合报告和含有负报告的批次都不能当作单独的旧校验。
-        if packets.iter().all(|p| {
+        };
+        // 只有全部原片都已匹配且属于同一帧，才可把本次排队单独归给这帧。
+        let frame = first.sent.frame;
+        if !packets.iter().all(|p| {
             p.recv_time.is_some()
                 && p.sent.kind == crate::cc::report::PacketKind::Media
-                && p.sent.frame.is_none()
+                && p.sent.frame == frame
         }) {
-            if let Some(at) = packets.iter().map(|p| p.sent.send_time).max() {
-                return Self::Parity(at);
-            }
+            return Self::Other;
         }
-        Self::Other
+        if let Some(id) = frame {
+            return Self::Original(id);
+        }
+        Self::Parity(
+            packets
+                .iter()
+                .fold(first.sent.send_time, |last, p| last.max(p.sent.send_time)),
+        )
     }
 }
 
@@ -168,6 +175,10 @@ impl Network {
 
     pub fn prior_parity(&self, start: Option<Time>) -> bool {
         matches!((self.arrivals, start), (Arrivals::Parity(sent), Some(boundary)) if sent < boundary)
+    }
+
+    pub fn measured_original(&self, frame: u32) -> bool {
+        matches!(self.arrivals, Arrivals::Original(id) if id == frame)
     }
 
     pub fn queue_sampled(&self) -> bool {
