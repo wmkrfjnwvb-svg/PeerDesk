@@ -88,3 +88,21 @@ fn split_admission_and_queue_retirement_when_replaying_legacy_dispatch() {
         );
     }
 }
+
+#[test]
+fn repeated_effect_cannot_reserve_twice_or_reopen_a_dispatched_repair() {
+    let mut tx = awaiting_receipt();
+    let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+    let ask = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+    let now = Time(70_000);
+    let packets = tx.on_feedback_datagram(now, &ask).unwrap();
+    let approved = FeedbackEffect::Network(packets.clone());
+    approved.clone().apply(&tx, &mut pacer);
+    approved.clone().apply(&tx, &mut pacer);
+    assert_eq!(pacer.queued_bytes(), packets[0].body.len());
+    let sent = pacer.pop_ready(now, 1_000_000);
+    assert_eq!(sent, packets);
+    tx.on_packet_sent(now, 11, &sent[0]);
+    approved.apply(&tx, &mut pacer);
+    assert!(pacer.is_empty());
+}

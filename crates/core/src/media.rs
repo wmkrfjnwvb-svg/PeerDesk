@@ -1578,7 +1578,8 @@ impl MediaSender {
     pub fn wanted(&self, out: &Outgoing) -> bool {
         out.fragment.is_none_or(|id| {
             self.flight.contains(id.0)
-                && (out.kind != PacketKind::Retransmit || !self.network.attempts.retract(id))
+                && (out.kind != PacketKind::Retransmit
+                    || self.network.attempts.retry(id) == Some(network::attempts::Retry::Queued))
         })
     }
 

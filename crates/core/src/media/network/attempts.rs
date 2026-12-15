@@ -120,11 +120,6 @@ impl Attempts {
         self.slot(id).is_some_and(|s| s.received_at.is_some())
     }
 
-    /// 关闭下一次申请与撤回已批准的队列项分开验收。
-    pub fn retract(&self, id: Fragment) -> bool {
-        cfg!(feature = "h264-retract-queued") && self.received(id)
-    }
-
     pub fn latest(&self, id: Fragment) -> Option<Time> {
         Some(self.slot(id)?.latest?.at)
     }

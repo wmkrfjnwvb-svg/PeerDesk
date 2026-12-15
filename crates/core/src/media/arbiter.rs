@@ -1,7 +1,8 @@
 //! 反馈对发送队列的影响。只有仲裁决定撤销和插入顺序，节奏器持有队列和令牌。
 
-use super::{MediaSender, Outgoing};
+use super::{MediaSender, Outgoing, PacketKind};
 use crate::pacer::Pacer;
+use std::collections::BTreeSet;
 
 /// 已验证的反馈。阶段快照的独立判定不改变这里的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,9 +33,16 @@ impl FeedbackEffect {
             Self::DeliveryOnly => None,
             Self::Network(batch) => Some(batch),
         };
-        pacer.retain(|packet| sender.wanted(packet));
+        // 已有预留保留原次序。重复投递的同一批审批不能再插队或重复占用额度。
+        let mut queued = BTreeSet::new();
+        let mut unique = |packet: &Outgoing| {
+            sender.wanted(packet)
+                && (packet.kind != PacketKind::Retransmit
+                    || packet.fragment.is_none_or(|id| queued.insert(id)))
+        };
+        pacer.retain(&mut unique);
         if let Some(mut batch) = approved {
-            batch.retain(|packet| sender.wanted(packet));
+            batch.retain(unique);
             pacer.push_front(batch);
         }
     }
