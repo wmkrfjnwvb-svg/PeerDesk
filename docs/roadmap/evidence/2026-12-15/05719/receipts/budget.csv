@@ -1,0 +1,5 @@
+case,feedback,frame,at_us,sample_us,sample_bps,target_bps,qualified,receipt_us,delivered_bps,train,change_bytes,rate_age_us,request_bps,frame_bytes,allowed,qp
+evidence,241,197,10999890,10499895,3818000,7048098,true,Some(10499895),Some(3818000),Some(false),Some(58212),Some(499995),7048098,24527,58212,26
+evidence,487,361,22533108,22526412,1768000,2774962,true,Some(22007203),Some(2994400),Some(false),Some(27660),Some(6696),2774962,9221,27660,19
+continuity,241,197,10999890,10499895,3818000,7048098,true,Some(10499895),Some(3818000),Some(false),Some(58212),Some(499995),7048098,24527,58212,26
+continuity,487,361,22533108,22526412,1768000,4184608,false,Some(22007203),Some(2994400),Some(false),Some(41712),Some(6746649),4184608,13905,13905,22
