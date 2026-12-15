@@ -1,0 +1,6 @@
+frame_id,at_us,kind,target,step_top,step_floor,step_accepted_bytes,final_qp,final_bytes
+287,31966347,Change,817,15,15,NA,32,719
+288,32199678,Refine,817,32,25,756,25,1809
+289,32299677,Refine,817,25,24,157,24,230
+290,32399676,Refine,817,24,20,811,20,3029
+291,32533008,Refine,3269,20,15,1588,15,4932
