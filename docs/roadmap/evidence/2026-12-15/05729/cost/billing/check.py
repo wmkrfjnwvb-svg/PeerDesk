@@ -67,6 +67,55 @@ def check_charge():
     print("第 291 帧原目标 3269 B，扣掉前次多用的 2212 B，试算额度 1057 B。")
 
 
+def check_last_interval():
+    key = "d2adb994471c2293"
+    versions = ["quiet", "basic", "closing"]
+    for arm, gains, extra in zip(versions, (3, 5, 6), (176, 85, -163)):
+        rows = load(HERE / f"{arm}.csv")
+        review = compare(rows)
+        expected = {(key, "sent_bytes")} if extra > 0 else set()
+        require(len(review.gains) == gains and review.losses == expected,
+                f"{arm} 对横带退步有变化")
+        require(int(rows[key]["sent_bytes"]) == 748989 + extra, f"{arm} 总量有变化")
+    combined = compare(load(HERE / "closing.csv") | load(HERE / "closing-recheck.csv"))
+    require(combined.worlds == 3 and len(combined.gains) == 18 and not combined.losses and
+            len(combined.before) == 18 and combined.removed == {(key, "net_queue_dropped")}
+            and not combined.added, "三场复验计分变化")
+    frames = table("steps.csv")
+
+    def steps(arm):
+        return [{k: v for k, v in r.items() if k != "run"}
+                for r in frames if r["run"] == arm]
+
+    previous, now = steps("basic"), steps("closing")
+    require(previous[:-1] == now[:-1] and len(now) == 7, "更早的细化发生变化")
+    a, b = previous[-1], now[-1]
+    require(a["frame_id"] == b["frame_id"] == "282" and
+            a["final_bytes"] == b["final_bytes"] == "1679", "收尾码流有变化")
+    packets = table("closing-pacing.csv")
+    sizes = []
+    for arm in versions[1:]:
+        last = [p for p in packets if p["run"] == arm]
+        require([p["kind"] for p in last] == ["original", "original", "parity"]
+                and {p["at_us"] for p in last} == {a["captured_us"]}, "发包次序或时刻变化")
+        sizes.append([int(p["wire_bytes"]) for p in last])
+    x, y = sizes
+    require(x == [1194, 555, 1200] and y == [946, 803, 952], "分片支出变化")
+    require(sum(x) + x[1] == sum(y) + y[1] and y[1] == int(b["target"]),
+            "一次尾片重发超支")
+    arrivals = table("closing-arrivals.csv")
+    require([r["arrived_us"] for r in arrivals] ==
+            ["32971155", a["shown_us"], "32960489", b["shown_us"]], "原片到达变化")
+    require(int(b["shown_us"]) - int(a["shown_us"]) == 1, "末帧实显差异变化")
+    reports = table("closing-feedback.csv")
+    require([r["nacks"] for r in reports] == ["", "282:1"]
+            and all(r["processed_us"] == "NA" for r in reports)
+            and a["retry_bytes"] == b["retry_bytes"] == "0", "末次反馈或补发变化")
+    print("对 basic，末帧实显晚 1 µs。第 762 份反馈多请求一片，仿真结束前未处理。")
+    print("第 282 帧原片合计不变，校验减少 248 B。单次补发尾片后的上界不变。")
+
+
 if __name__ == "__main__":
     check_versions()
     check_charge()
+    check_last_interval()

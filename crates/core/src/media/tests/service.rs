@@ -202,17 +202,7 @@ fn last_interval_pays_for_a_complete_retry_without_releasing_reference_credit() 
         let service = job.service.as_mut().unwrap();
         service.link_bps = bps;
         let quoted = service.wire_bytes(1679).unwrap();
-        let frame = EncodedFrame {
-            key: false,
-            payload: FrameHeader {
-                codec: Codec::H264,
-                key: false,
-                width: 640,
-                height: 360,
-            }
-            .frame(&[0; 1679]),
-            qp: Some(17),
-        };
+        let frame = closed_service_payload(1685, false, 17);
         let hint = Hint::unpack(&mut [if same { 0x81 } else { 0x80 }, 24]);
         let packets = tx
             .finish_with_hint(now, &job, Some(frame), true, hint)
@@ -226,5 +216,32 @@ fn last_interval_pays_for_a_complete_retry_without_releasing_reference_credit() 
         let charged = tx.flight.recent_bytes(now, job.interval_us);
         assert_eq!(charged.reference, saved);
         assert_eq!(charged.body + charged.reference, quoted - 3 * 20);
+    }
+}
+
+#[test]
+fn a_longer_tail_cannot_spend_more_than_the_saved_parity() {
+    use super::protection::retry_width;
+    // 三个原片。只有一个校验时，尾片增长量是节省量的两倍。
+    assert_eq!(retry_width(2500, 1162, 150, 1200), 1162);
+    assert_eq!(retry_width(2500, 1162, 500, 1200), 834);
+    assert_eq!(retry_width(2500, 1162, 500, 632), 950);
+    assert_eq!(retry_width(2500, 1162, 500, 32), 1162);
+    assert_eq!(retry_width(1162, 1162, 500, 1200), 1162);
+    assert_eq!(retry_width(1200, 1162, 0, 1200), 1162);
+    for len in 1163_usize..=3486 {
+        for share in [0, 32, 534, 803, 1200, usize::MAX] {
+            for ratio in [150, 500, 1000] {
+                let original = 1162;
+                let k = len.div_ceil(original);
+                let m = crate::transport::rs_count(k, ratio);
+                let width = retry_width(len, original, ratio, share);
+                assert_eq!(len.div_ceil(width), k);
+                let before = len - original * (k - 1);
+                let after = len - width * (k - 1);
+                assert!(after + 32 <= share || width == original);
+                assert!(width * m + after <= original * m + before);
+            }
+        }
     }
 }
