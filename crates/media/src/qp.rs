@@ -211,9 +211,17 @@ pub(crate) enum Queue {
 /// 只影响下一次开编。单步进展是已经获准的最低开销，额外细化的偏差另记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Previous {
-    Ordinary,
-    FirstChangeBelow,
-    QueuedRefine { extra: u64 },
+    Reset,
+    Change {
+        bytes: u64,
+        qp: u8,
+        first_below: bool,
+    },
+    Refine,
+    QueuedRefine {
+        bytes: u64,
+        extra: u64,
+    },
 }
 
 /// 一次开编的只读输入。试算本身不能改变上一帧的记录。
@@ -229,8 +237,6 @@ pub(crate) struct Budget {
 pub struct QpControl {
     /// 当前画面大致的 QP（上一帧用的）。
     qp: Option<u8>,
-    /// 上一帧：(字节数, QP, 种类)。
-    last: Option<(u64, u8, Kind)>,
     /// 关键帧大小的估计（QP 34 时每百万像素多少字节），每出一个关键帧更新。
     key_density: u64,
     /// 上一次画面在变时用的 QP。
@@ -293,13 +299,11 @@ impl QpControl {
     /// 新的实测低排队解除约束。单步上限和第一步继续变清晰的资格仍由 refine_floor 判断。
     fn refine_allowance(&self, target: u64, queue: Queue) -> u64 {
         let budget = target.saturating_mul(REFINE_BUDGET_FACTOR);
-        let Previous::QueuedRefine { extra } = self.previous else {
+        let Previous::QueuedRefine { bytes, extra } = self.previous else {
             return budget;
         };
         let charge = match queue {
-            Queue::Full { .. } => self
-                .last
-                .map_or(0, |(bytes, _, _)| bytes.saturating_sub(budget)),
+            Queue::Full { .. } => bytes.saturating_sub(budget),
             Queue::Unreported => extra,
             Queue::Unknown | Queue::Below => 0,
         };
@@ -308,26 +312,31 @@ impl QpControl {
 
     fn committed(&self, kind: Kind, bytes: u64, qp: u8, budget: Budget) -> Previous {
         match (kind, budget.queue) {
-            (Kind::Change, Queue::Below) if matches!(self.last, Some((_, _, Kind::Refine))) => {
-                Previous::FirstChangeBelow
-            }
+            (Kind::Change, queue) => Previous::Change {
+                bytes,
+                qp,
+                first_below: queue == Queue::Below
+                    && matches!(
+                        self.previous,
+                        Previous::Refine | Previous::QueuedRefine { .. }
+                    ),
+            },
             (Kind::Refine, Queue::Full { .. }) => {
                 let extra = if self.qp.is_some_and(|top| top.saturating_sub(qp) > 1) {
                     bytes.saturating_sub(budget.target.saturating_mul(REFINE_BUDGET_FACTOR))
                 } else {
                     0
                 };
-                Previous::QueuedRefine { extra }
+                Previous::QueuedRefine { bytes, extra }
             }
-            _ => Previous::Ordinary,
+            (Kind::Refine, _) => Previous::Refine,
+            (Kind::Key, _) => Previous::Reset,
         }
     }
 
     /// 只有第一帧变化后靠旧校验越过排队目标，才暂时限制一次调粗幅度。
-    fn limit_change(&self, queue: Queue) -> bool {
-        self.cap.is_some()
-            || (self.previous == Previous::FirstChangeBelow
-                && queue == Queue::Full { prior_parity: true })
+    fn limit_change(&self, queue: Queue, first_below: bool) -> bool {
+        self.cap.is_some() || (first_below && queue == Queue::Full { prior_parity: true })
     }
 
     /// 创建，QP 不超过 `max_qp`（夹在 [`MIN_QP`, `MAX_QP`]）。
@@ -335,14 +344,13 @@ impl QpControl {
     pub fn new(max_qp: u8) -> Self {
         Self {
             qp: None,
-            last: None,
             key_density: KEY_BYTES_PER_MEGAPIXEL,
             change_qp: None,
             max_qp: max_qp.clamp(MIN_QP, MAX_QP),
             cap: None,
             map: QpMap::default(),
             stopped: false,
-            previous: Previous::Ordinary,
+            previous: Previous::Reset,
             refine_step: None,
         }
     }
@@ -528,13 +536,17 @@ impl QpControl {
                         .saturating_mul(CHANGE_OF_KEY_PERMILLE)
                         / 1_000_000
                 };
-                let q = match self.last {
+                let q = match self.previous {
                     // 上一帧也是在变的增量帧（中间没停过）：按它的实际大小和目标比修正
-                    Some((bytes, q, Kind::Change)) if !self.stopped => {
+                    Previous::Change {
+                        bytes,
+                        qp: q,
+                        first_below,
+                    } if !self.stopped => {
                         source = "previous";
                         let mut delta = 0i32;
                         let mut b = bytes.max(1);
-                        let max_up = if self.limit_change(queue) {
+                        let max_up = if self.limit_change(queue, first_below) {
                             CAPPED_MAX_UP
                         } else {
                             MAX_UP
@@ -565,7 +577,7 @@ impl QpControl {
                     }
                     // 静止后第一帧变化：按变化面积估计大小，装进大帧时限（大面积和关键帧一样不低于 KEY_MIN_QP：
                     // 高熵画面按 QP 12 整屏编会超出 openh264 的码流缓冲）；不知道面积时用上一次在变时的 QP
-                    Some(_) | None => match changed_permille {
+                    _ => match changed_permille {
                         Some(area) => {
                             source = "area";
                             self.fit(
@@ -671,7 +683,6 @@ impl QpControl {
         if kind == Kind::Change {
             self.change_qp = Some(qp);
         }
-        self.last = Some((bytes, qp, kind));
         self.stopped = false;
     }
 }
