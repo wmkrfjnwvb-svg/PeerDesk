@@ -71,7 +71,11 @@ impl Outgoing {
 #[derive(Debug, Clone, Copy)]
 pub struct SendBudget {
     pub reserved: Traffic,
+    /// 下一次开编的在途窗口。探测也不得挤占其中已承诺的费用。
     pub limit: u64,
+    // 补片的服务期限独立于新增参考的准入窗口。只按可持续速率估算，
+    // 不把突发令牌或临时加速当作必然能兑现的额度。
+    pub(super) repair_limit: u64,
 }
 
 impl SendBudget {
@@ -95,7 +99,7 @@ impl SendBudget {
     // 整组探测和此前批准的补片不能重复预留。队首仍允许一个不可分割的包启程。
     pub(super) fn reserve_repair(&mut self, bytes: u64) -> bool {
         let ahead = self.reserved.probe.saturating_add(self.reserved.repair);
-        if ahead > 0 && bytes > self.limit.saturating_sub(ahead) {
+        if ahead > 0 && bytes > self.repair_limit.saturating_sub(ahead) {
             return false;
         }
         self.reserved.repair = self.reserved.repair.saturating_add(bytes);
@@ -111,9 +115,11 @@ impl SendBudget {
 impl super::MediaSender {
     #[must_use]
     pub fn send_budget(&self, pacer: &crate::pacer::Pacer) -> SendBudget {
+        let rate = self.rate_bps();
         SendBudget {
             reserved: pacer.reserved(),
-            limit: super::Admission::rate_window(self.rtt_us, self.rate_bps()),
+            limit: super::Admission::rate_window(self.rtt_us, rate),
+            repair_limit: rate.saturating_mul(self.cfg.deadline_us) / 8_000_000,
         }
     }
 

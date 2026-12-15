@@ -153,10 +153,71 @@ fn queued_repairs_cannot_borrow_from_each_other() {
     let mut slot = SendBudget {
         reserved: Traffic::default(),
         limit: 1000,
+        repair_limit: 1000,
     };
     assert!(slot.reserve_repair(900));
     assert!(!slot.reserve_repair(101));
     assert!(slot.reserve_repair(100));
     assert!(!slot.reserve_repair(1));
     assert_eq!(slot.committed(), 1000);
+}
+
+#[test]
+fn approved_repair_is_not_charged_to_the_next_capture_window() {
+    for (rate, first) in [(130_692, 581), (134_400, 1174)] {
+        let cfg = SenderConfig {
+            start_bps: rate,
+            max_bps: rate,
+            min_bps: rate,
+            ..SenderConfig::default()
+        };
+        let mut tx = MediaSender::detached(cfg, Codec::H264);
+        tx.rtt_us = 51_000;
+        let mut grant = tx.send_budget(&Pacer::new(Time::ZERO));
+        assert!(grant.limit < first + 1174);
+        assert!(grant.reserve_repair(first));
+        assert!(grant.reserve_repair(1174));
+        assert_eq!(grant.committed(), first + 1174);
+        assert_eq!(grant.available(), 0);
+        assert!(grant.busy(rate, 33_333));
+        assert!(!grant.reserve_repair(rate * cfg.deadline_us / 8_000_000));
+    }
+}
+
+#[test]
+fn admitted_startup_probe_is_still_subject_to_the_queue_and_its_verdict() {
+    let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+    tx.set_start_probe(true);
+    let now = Time(10_000);
+    tx.probe_on_candidate(now, tx.rate_bps() * 2);
+    let mut pacer = Pacer::new(now);
+    let start = tx.pending_probe.unwrap();
+    let mut cost = Traffic::default();
+    cost.reserve_probes(start.packets);
+    pacer.push_probe(start);
+    assert!(tx.take_probes_for(&pacer).is_empty());
+    assert_eq!(pacer.reserved(), cost);
+    let empty = Pacer::new(now);
+    let eligible = tx.take_probes_for(&empty);
+    assert_eq!(eligible.len(), 1);
+    assert_eq!(eligible[0].id, start.id);
+    let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+    tx.set_start_probe(true);
+    tx.probe_on_candidate(now, tx.rate_bps() * 2);
+    tx.on_tick(now.plus(START_PROBE_MAX_US));
+    assert!(tx.take_probes_for(&empty).is_empty());
+}
+
+#[test]
+fn media_time_and_a_first_indivisible_repair_have_inclusive_boundaries() {
+    let mut budget = SendBudget {
+        reserved: Traffic::default(),
+        limit: 500,
+        repair_limit: 500,
+    };
+    assert!(budget.reserve_repair(1000));
+    assert_eq!(budget.available(), 0);
+    assert!(!budget.reserve_repair(1));
+    assert!(!budget.busy(800_000, 10_000));
+    assert!(budget.busy(800_000, 9_999));
 }
