@@ -1,0 +1,12 @@
+ms-05719 seed=9 freezes 1 → 2
+ms-05719 seed=9 probe_bytes 50400 → 60000
+ms-05719 seed=9 rate_cuts 29 → 34
+ms-05719 seed=9 rate_deep_cuts 1 → 4
+ms-05719 seed=9 picture_latency_p95_ms 81.2 → 85.8
+ms-05719 seed=9 rate_p5_kbps 5656 → 4863
+ms-05719 seed=9 rate_time_p5_kbps 5164 → 4845
+ms-05719 seed=9 frames 569 → 537
+ms-05719 seed=9 sharp_ms[5] 9 → 19
+ms-05719 seed=9 sharp_ms[8] 0 → 55
+ms-05719 seed=9 sharp_ms[9] 0 → 55
+11 项退化，拒绝通过

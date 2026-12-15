@@ -1,0 +1,7 @@
+seed,variant,world_hash,fingerprint,frames,packets,touched_tables,target_frames,changed_wire,changed_qp,changed_payload_sizes,changed_feedback,changed_display,rate_cuts,rate_deep_cuts
+1,prior,59916ce165de6c07,0b4ae358792f02c8,557,6110,,,0,0,0,0,0,18,2
+1,queue,59916ce165de6c07,9b66893be9e697fc,557,6110,measures frames,391 392 393,0,0,0,0,0,19,1
+1,confirmed,59916ce165de6c07,0b4ae358792f02c8,557,6110,,,0,0,0,0,0,18,2
+9,prior,be41a23f6db8ff4c,b40e8fb2c021fa7c,562,6894,,,0,0,0,0,0,26,2
+9,queue,be41a23f6db8ff4c,abcb7d75122b9a60,562,6894,measures frames,363,0,0,0,0,0,26,1
+9,confirmed,be41a23f6db8ff4c,abcb7d75122b9a60,562,6894,measures frames,363,0,0,0,0,0,26,1

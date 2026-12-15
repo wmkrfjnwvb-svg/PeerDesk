@@ -255,9 +255,12 @@ fn send_paced(
     pacing: bool,
     media: &mut MediaSender,
 ) -> Result<(), NetError> {
-    for o in pacer.pop_ready(link.now(), media.pacing_bps(pacing)) {
+    let now = link.now();
+    let bps = media.dispatch_bps(now, pacer, pacing);
+    let batch = pacer.dispatch(now, bps);
+    for o in batch.packets {
         let seq = link.send_flags(Channel::Video, o.flags, &o.body)?;
-        media.on_packet_sent(link.now(), seq, &o);
+        media.on_packet_dispatched(link.now(), seq, &o, Some(batch.rate_bps));
     }
     Ok(())
 }
@@ -270,6 +273,8 @@ const CC_TICK: Duration = Duration::from_millis(25);
 pub struct HostReport {
     /// 本单元接入后最后真实远端完成快照；不是解码/显示的独立证明。
     pub peer_stage: Option<peerdesk_core::stage_feedback::Observation>,
+    /// 媒体循环结束时最后发布帧的解码声明；不推断控制端是否已经呈现。
+    pub last_decode: peerdesk_core::stage_feedback::receipt::LastDecode,
     /// 对端指纹。
     pub peer: Fingerprint,
     /// 选中的加密套件。
@@ -762,14 +767,15 @@ impl Accepted {
                                     if result.stage == peerdesk_core::media::StageDisposition::Rejected {
                                         bad_datagrams = bad_datagrams.saturating_add(1);
                                     }
-                                    if let Some(again) = result.network {
+                                    let network = result.effect.network().is_some();
+                                    if network {
                                         if let Some(j) = &journal {
                                             j.feedback(link.now(), &media);
                                             j.measures(&mut media);
                                         }
-                                        // 阶段快照拒绝也不能吞掉已消费网络反馈产生的重传。
-                                        pacer.retain(|o| media.wanted(o));
-                                        pacer.push_front(again);
+                                    }
+                                    result.effect.apply(&media, &mut pacer);
+                                    if network {
                                         if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) {
                                             break e.to_string();
                                         }
@@ -1090,11 +1096,11 @@ impl Accepted {
                     // 在途数据超过上限：这一帧不编，变化攒着，等确认之后编最新的画面。
                     // （被在途上限、节奏器拦下时 frame_gate 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
                     let pacer_busy = pacer.busy(media.pacing_bps(pacing), 1_000_000 / u64::from(opts.fps.max(1)));
-                    let wanted = pending_change || media.wants_frame();
                     if encoding {
                         continue;
                     }
-                    if !media.frame_gate(link.now(), wanted, pacer_busy) {
+                    let demand = media.frame_demand(pending_change);
+                    if !media.frame_gate(link.now(), demand.wanted(), pacer_busy) {
                         // 有带输入的变化等着却被网络挡住：记下（没有等着的时候这是空操作）
                         stamper.gated();
                         continue;
@@ -1113,6 +1119,8 @@ impl Accepted {
             }
         };
 
+        // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
+        let last_decode = media.last_decode(link.now());
         // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
         let end = if link.peer_quit() {
             crate::node::END_PEER_QUIT.to_owned()
@@ -1153,6 +1161,7 @@ impl Accepted {
         link.close("bye");
         Ok(HostReport {
             peer_stage: peer_stage.get(),
+            last_decode,
             peer: *link.peer_fingerprint(),
             suite: Some(suite),
             frames_sent: media.stats().frames,
@@ -1407,6 +1416,7 @@ impl Accepted {
         link.close("bye");
         Ok(HostReport {
             peer_stage: None,
+            last_decode: peerdesk_core::stage_feedback::receipt::LastDecode::NoFrame,
             peer: *link.peer_fingerprint(),
             suite: Some(suite),
             frames_sent: 0,

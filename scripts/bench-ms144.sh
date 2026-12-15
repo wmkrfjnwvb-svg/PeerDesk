@@ -7,9 +7,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 base=${1:-crates/e2e/bench/ms144/baseline.csv}
-out=$(mktemp -d)
-cargo build --release -p peerdesk-e2e --example batch
-target/release/examples/batch --jobs "${JOBS:-4}" --out "$out/now.csv" crates/e2e/bench/ms144/worlds
+mkdir -p target-history
+out=$(mktemp -d target-history/ms144.XXXXXXXX)
+echo "本批结果和逐场轨迹保存在 $out"
+git describe --always --dirty --abbrev=40 > "$out/revision"
+
+cargo build --locked --release -p peerdesk-e2e --example batch
+batch="${CARGO_TARGET_DIR:-target}/release/examples/batch"
+git hash-object "$batch" > "$out/batch.hash"
+"$batch" --archive "$out/traces" --jobs "${JOBS:-4}" --out "$out/now.csv" crates/e2e/bench/ms144/worlds
 python3 -I scripts/paired-compare.py "$base" "$out/now.csv" --by-name
 echo "这次的结果在 $out/now.csv"
 python3 -I scripts/paired-compare.py "$base" "$out/now.csv" --strict

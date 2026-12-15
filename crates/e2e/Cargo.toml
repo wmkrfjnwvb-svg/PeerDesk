@@ -7,14 +7,28 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# 仅用于两端明确开启 --temporal 的 H.264 仿真。
+h264-stationary-band = []
+h264-quiet-retry = []
+h264-quiet-window = ["h264-quiet-retry"]
+h264-head-gap = ["h264-quiet-window"]
+h264-head-growth = ["h264-head-gap"]
+h264-head-cost = ["h264-head-growth"]
+h264-burst-guard = ["h264-head-growth", "peerdesk-core/h264-burst-guard"]
+h264-batch-confidence = ["peerdesk-core/h264-batch-confidence"]
+h264-link-service = ["peerdesk-core/h264-link-service"]
+
 [dependencies]
-peerdesk-core.workspace = true
+peerdesk-core = { workspace = true, features = ["network-trace"] }
 peerdesk-media = { workspace = true, features = ["source"] }
 png = "0.18.1"
 
 # Windows：硬件编码的测量（tests/hw_quality.rs）把画面按采集的步骤变成显卡画面，用的是采集同一个显卡转换器。
 # 日志：测量里编码器写的“视频编码：”那几行（显卡画面怎么交、为什么回退）要打出来，回退不能没有原因。
 [dev-dependencies]
+# 复用 png 已引入的压缩库，批量追踪按场流式写入。
+flate2 = "1"
 # 只给测量用（tests/hw_quality/send_gate.rs：发送端的“闸门”在哪）：产品的 QUIC 端点、quinn 发包用的那层系统调用、
 # 能改发送缓冲的套接字。
 peerdesk-net.workspace = true

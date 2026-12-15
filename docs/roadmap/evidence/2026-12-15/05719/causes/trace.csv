@@ -1,0 +1,47 @@
+case,trace_id,step,at_us,phase,call_id,parent_id,function,frame_id,media_seq,feedback_seq,detail
+split,c2f111ab04790e8f,2508778,24499755,decision,2508771,2508768,framecc.first_release,392,4027,NA,dispatch_bps=Some(16578087) trial_limit_Bps=2294560 pace_permille=1507 estimate_bps=12180814
+split,c2f111ab04790e8f,2511973,24529128,decision,2511972,2511916,display,392,4029,NA,captured_us=24499755 latency_us=29373 trigger_frame=Some(392)
+split,c2f111ab04790e8f,2517318,24567268,enter,2517318,2517317,crates/core/src/framecc.rs:569::bound,392,NA,536,
+split,c2f111ab04790e8f,2517321,24567268,enter,2517321,2517318,crates/core/src/framecc.rs:561::control_limit,392,NA,536,
+split,c2f111ab04790e8f,2517322,24567268,exit,2517321,2517318,crates/core/src/framecc.rs:561::control_limit,392,NA,536,return=2294560
+split,c2f111ab04790e8f,2517323,24567268,exit,2517318,2517317,crates/core/src/framecc.rs:569::bound,392,NA,536,
+split,c2f111ab04790e8f,2517325,24567268,enter,2517325,2517324,crates/core/src/framecc.rs:420::classify,392,NA,536,
+split,c2f111ab04790e8f,2517328,24567268,enter,2517328,2517325,crates/core/src/framecc.rs:561::control_limit,392,NA,536,
+split,c2f111ab04790e8f,2517329,24567268,exit,2517328,2517325,crates/core/src/framecc.rs:561::control_limit,392,NA,536,return=2294560
+split,c2f111ab04790e8f,2517330,24567268,decision,2517325,2517324,framecc.window,392,NA,536,send_us=0 recv_us=500 received_Bps=3372000 full_span_Bps=None matched_send_Bps=None arrived=3 sent=3 estimate_bps=12180814 min_arrived=3 min_recv_us=4000 jitter_us=10371 jitter_times=3 drop_permille=700 control_limit_Bps=2294560
+split,c2f111ab04790e8f,2517331,24567268,exit,2517325,2517324,crates/core/src/framecc.rs:420::classify,392,NA,536,
+split,c2f111ab04790e8f,2517342,24567268,enter,2517342,2517333,crates/core/src/framecc.rs:354::adjust,392,NA,536,
+split,c2f111ab04790e8f,2517347,24567268,exit,2517342,2517333,crates/core/src/framecc.rs:354::adjust,392,NA,536,
+split,c2f111ab04790e8f,2517369,24567268,decision,2517317,2517316,framecc.result,392,NA,536,"verdict=AtLeast sample_bps=18356480 stretch_us=0 before_bps=12180814 after_bps=18271221 target_bps=12789854 latest=Some(FrameObservation { frame: 392, sent_at: Time(24499755), available_at: Time(24567268), bps: 26976000, kind: Unconfirmed })"
+split,c2f111ab04790e8f,2517393,24567268,decision,2517392,2517232,feedback.evidence,NA,NA,536,"bound_bps=Some(18356480) observation=Some(FrameObservation { frame: 392, sent_at: Time(24499755), available_at: Time(24567268), bps: 26976000, kind: Unconfirmed }) newer_gap=false reference=387"
+split,c2f111ab04790e8f,2517478,24567268,decision,2517398,2517392,feedback.policy,NA,NA,536,loss_permille=0 queue_us=2672 target_bps=12789854 fps=30 fec_permille=150 flight_bytes=17687 reference=387 scale_permille=1000 next_probe_us=Some(26566421)
+split,c2f111ab04790e8f,2517482,24567268,enter,2517482,2517392,crates/core/src/media.rs:1090::probe_on_bound,NA,NA,536,now=Time(24567268) bound_bps=18356480
+split,c2f111ab04790e8f,2517483,24567268,exit,2517482,2517392,crates/core/src/media.rs:1090::probe_on_bound,NA,NA,536,
+split,c2f111ab04790e8f,2517576,24567268,enter,2517576,2517575,crates/core/src/media.rs:1295::dispatch_bps,NA,NA,536,now=Time(24567268) legacy_pacing=false
+split,c2f111ab04790e8f,2517601,24567268,exit,2517576,2517575,crates/core/src/media.rs:1295::dispatch_bps,NA,NA,536,return=24958487
+split,c2f111ab04790e8f,2531531,24633087,decision,2531406,2531399,encoder.budget,396,NA,NA,"rtt_us=51000 scale_before=1000 scale_after=1000 key_pending=false reference=387 fps=30 flight_bytes=53833 plan=FrameBudget { inputs: Inputs { link_bps: 12789854, fps: 30, profile: Profile { name: ""wireless"", low_delay_us: 8000, high_delay_us: 30000, loss_permille: 80, decrease_permille: 850, increase_permille: 50, safety_permille: 800, fec_permille: 150 }, feedback: Some(Feedback { floor: 394, delivered: 4294967295, queue_delay_us: 1668, loss_permille: 0, recv_bytes_per_s: 322250 }) }, interval_us: 35261, frame: Share { raw_bytes: 56372, after_fec_bytes: 56372, after_profile_bytes: 45097, bytes: 43592 }, refinement: None, burst_limit: None, encoder_interval_us: 33333, encoder: Share { raw_bytes: 53291, after_fec_bytes: 53291, after_profile_bytes: 42632, bytes: 41209 }, encoder_bps: 9890160, rate_age_us: Some(125963), rate_stale_after_us: 2000000, big_frame_us: 100000 }"
+split,c2f111ab04790e8f,2544710,24668641,decision,2544705,2544703,sim.draw,397,4128,NA,sample=29 threshold_permille=102 hit=true
+split,c2f111ab04790e8f,2548790,24680000,decision,2548785,2548783,sim.draw,NA,NA,542,sample=671 threshold_permille=102 hit=false
+cap,c2f111ab04790e8f,2508778,24499755,decision,2508771,2508768,framecc.first_release,392,4027,NA,dispatch_bps=Some(16578087) trial_limit_Bps=2294560 pace_permille=1507 estimate_bps=12180814
+cap,c2f111ab04790e8f,2511973,24529128,decision,2511972,2511916,display,392,4029,NA,captured_us=24499755 latency_us=29373 trigger_frame=Some(392)
+cap,c2f111ab04790e8f,2517318,24567268,enter,2517318,2517317,crates/core/src/framecc.rs:569::bound,392,NA,536,
+cap,c2f111ab04790e8f,2517321,24567268,enter,2517321,2517318,crates/core/src/framecc.rs:561::control_limit,392,NA,536,
+cap,c2f111ab04790e8f,2517322,24567268,exit,2517321,2517318,crates/core/src/framecc.rs:561::control_limit,392,NA,536,return=2072260
+cap,c2f111ab04790e8f,2517323,24567268,exit,2517318,2517317,crates/core/src/framecc.rs:569::bound,392,NA,536,
+cap,c2f111ab04790e8f,2517325,24567268,enter,2517325,2517324,crates/core/src/framecc.rs:420::classify,392,NA,536,
+cap,c2f111ab04790e8f,2517328,24567268,enter,2517328,2517325,crates/core/src/framecc.rs:561::control_limit,392,NA,536,
+cap,c2f111ab04790e8f,2517329,24567268,exit,2517328,2517325,crates/core/src/framecc.rs:561::control_limit,392,NA,536,return=2072260
+cap,c2f111ab04790e8f,2517330,24567268,decision,2517325,2517324,framecc.window,392,NA,536,send_us=0 recv_us=500 received_Bps=3372000 full_span_Bps=None matched_send_Bps=None arrived=3 sent=3 estimate_bps=12180814 min_arrived=3 min_recv_us=4000 jitter_us=10371 jitter_times=3 drop_permille=700 control_limit_Bps=2072260
+cap,c2f111ab04790e8f,2517331,24567268,exit,2517325,2517324,crates/core/src/framecc.rs:420::classify,392,NA,536,
+cap,c2f111ab04790e8f,2517342,24567268,enter,2517342,2517333,crates/core/src/framecc.rs:354::adjust,392,NA,536,
+cap,c2f111ab04790e8f,2517347,24567268,exit,2517342,2517333,crates/core/src/framecc.rs:354::adjust,392,NA,536,
+cap,c2f111ab04790e8f,2517369,24567268,decision,2517317,2517316,framecc.result,392,NA,536,"verdict=AtLeast sample_bps=16578080 stretch_us=0 before_bps=12180814 after_bps=16578080 target_bps=11604656 latest=Some(FrameObservation { frame: 392, sent_at: Time(24499755), available_at: Time(24567268), bps: 26976000, kind: Unconfirmed })"
+cap,c2f111ab04790e8f,2517393,24567268,decision,2517392,2517232,feedback.evidence,NA,NA,536,"bound_bps=Some(16578080) observation=Some(FrameObservation { frame: 392, sent_at: Time(24499755), available_at: Time(24567268), bps: 26976000, kind: Unconfirmed }) newer_gap=false reference=387"
+cap,c2f111ab04790e8f,2517478,24567268,decision,2517398,2517392,feedback.policy,NA,NA,536,loss_permille=0 queue_us=2672 target_bps=11604656 fps=30 fec_permille=150 flight_bytes=17687 reference=387 scale_permille=1000 next_probe_us=Some(26566421)
+cap,c2f111ab04790e8f,2517482,24567268,enter,2517482,2517392,crates/core/src/media.rs:1090::probe_on_bound,NA,NA,536,now=Time(24567268) bound_bps=16578080
+cap,c2f111ab04790e8f,2517483,24567268,exit,2517482,2517392,crates/core/src/media.rs:1090::probe_on_bound,NA,NA,536,
+cap,c2f111ab04790e8f,2517576,24567268,enter,2517576,2517575,crates/core/src/media.rs:1295::dispatch_bps,NA,NA,536,now=Time(24567268) legacy_pacing=false
+cap,c2f111ab04790e8f,2517601,24567268,exit,2517576,2517575,crates/core/src/media.rs:1295::dispatch_bps,NA,NA,536,return=22645657
+cap,c2f111ab04790e8f,2531901,24633087,decision,2531776,2531769,encoder.budget,396,NA,NA,"rtt_us=51000 scale_before=1000 scale_after=1000 key_pending=false reference=387 fps=30 flight_bytes=53833 plan=FrameBudget { inputs: Inputs { link_bps: 11604656, fps: 30, profile: Profile { name: ""wireless"", low_delay_us: 8000, high_delay_us: 30000, loss_permille: 80, decrease_permille: 850, increase_permille: 50, safety_permille: 800, fec_permille: 150 }, feedback: Some(Feedback { floor: 394, delivered: 4294967295, queue_delay_us: 1668, loss_permille: 0, recv_bytes_per_s: 322250 }) }, interval_us: 35261, frame: Share { raw_bytes: 51148, after_fec_bytes: 51148, after_profile_bytes: 40918, bytes: 39552 }, refinement: None, burst_limit: None, encoder_interval_us: 33333, encoder: Share { raw_bytes: 48352, after_fec_bytes: 48352, after_profile_bytes: 38681, bytes: 37390 }, encoder_bps: 8973600, rate_age_us: Some(125963), rate_stale_after_us: 2000000, big_frame_us: 100000 }"
+cap,c2f111ab04790e8f,2548187,24680000,decision,2548182,2548180,sim.draw,NA,NA,542,sample=29 threshold_permille=102 hit=true
+cap,c2f111ab04790e8f,2551921,24699753,decision,2551916,2551914,sim.draw,398,4128,NA,sample=697 threshold_permille=102 hit=false

@@ -1,13 +1,14 @@
 //! 批量运行器（只在本地跑，不进 CI、不进安装包）：输入一批世界文件（[`peerdesk_e2e::world`]），并行跑，
 //! 每个会话输出一行 CSV。
 //!
-//! 用法：`batch [--temporal] [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...`
+//! 用法：`batch [--archive 新目录] [--temporal] [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...`
 //! - `--codec`、`--byte-model`、`--byte-noise`：把读进来的每个世界换一档再跑（世界文件本身不改）。三档对账时用同一批
 //!   L1 的世界文件跑出 L0.5、L0 的各种配置；`session` 列是不随这三样变的会话身份，汇总脚本（`scripts/a1-reconcile.py`）靠它对上。
 //! - `--layout`：把布局 1 的世界按 `NetworkPlan::to_layout2` 换成布局 2 再跑（A2-3 的对照）；`2-loss-first` 把丢包放回瓶颈之前。
 //!   换了档的世界哈希会变，`source_hash` 列是读进来的文件的哈希，布局 1 和布局 2 的两份 CSV 按它配对。
 //! - 目录：取其中所有 `*.world`（不递归），按文件名排序；参数里的顺序保留。
 //! - 输出按输入顺序，不按完成顺序（同一批输入每次输出的行顺序相同）。默认写标准输出，`--out` 写文件。
+//! - `--archive`：真实 H.264 每个世界保存单场网络追踪及同次指标，按世界哈希建目录，不覆盖旧结果。
 //! - `--jobs`：并行的线程数，默认是机器的核数。
 //! - 某个世界出错（读不出来、哈希对不上、仿真失败）：那一行的 `error` 列写原因，其余列空，最后退出码非 0。
 //!
@@ -21,6 +22,9 @@
 //! `picture_latency_*` 是等待本身的分位（“画面延迟”）；`freezes` 照旧是绝对的等待超过 200 ms（门槛用它）。`fingerprint` 和 `PEERDESK_E2E_FINGERPRINTS` 里每行最后那个数相同（那个文件还会记场景的身份）。
 //! `rate_p50_kbps`、`rate_p5_kbps` 按反馈的条数算（偏向有动静的时段，留着和以前的数对照）；
 //! `rate_time_p50_kbps`、`rate_time_p5_kbps` 按时间加权。`window_bytes` 是每两秒窗口发出的字节，分号隔开。
+
+#[path = "trace/record.rs"]
+mod record;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -299,7 +303,7 @@ fn error_row(label: &str, why: &str) -> String {
     )
 }
 
-fn run_one(path: &Path, tier: &Tier) -> Result<String, String> {
+fn run_one(path: &Path, tier: &Tier, archive: Option<&Path>) -> Result<String, String> {
     let world = World::load(path).map_err(|e| e.to_string())?;
     let source = world.hash.clone();
     let world = if tier.is_set() {
@@ -325,13 +329,31 @@ fn run_one(path: &Path, tier: &Tier) -> Result<String, String> {
     let mut world = world;
     world.scenario.temporal = tier.temporal;
     let started = Instant::now();
-    let outcome = world.run().map_err(|e| format!("{}：{e}", world.hash))?;
-    Ok(row(
+    let folder = archive.map(|root| root.join(&world.hash));
+    let outcome = if let Some(dir) = &folder {
+        if world.scenario.codec != CodecKind::H264 {
+            return Err("--archive 仅适用于真实软件 H.264 世界".to_owned());
+        }
+        std::fs::create_dir(dir).map_err(|e| format!("{}：{e}", dir.display()))?;
+        world.scenario.trace = true;
+        world.scenario.trace_departures = true;
+        record::capture(&world, dir, Some("network.csv.gz"), true, false)?
+    } else {
+        world.run().map_err(|e| format!("{}：{e}", world.hash))?
+    };
+    let line = row(
         &world,
         &outcome,
         started.elapsed().as_secs_f64() * 1000.0,
         &source,
-    ))
+    );
+    if let Some(dir) = folder {
+        let tmp = dir.join("result.tmp");
+        std::fs::write(&tmp, format!("{}\n{line}\n", header()))
+            .and_then(|()| std::fs::rename(tmp, dir.join("result.csv")))
+            .map_err(|e| format!("{}：{e}", dir.display()))?;
+    }
+    Ok(line)
 }
 
 fn collect(args: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
@@ -372,6 +394,7 @@ impl Tier {
 
 struct Options {
     jobs: usize,
+    archive: Option<PathBuf>,
     out: Option<PathBuf>,
     inputs: Vec<PathBuf>,
     tier: Tier,
@@ -380,11 +403,19 @@ struct Options {
 fn parse_args() -> Result<Options, String> {
     let mut jobs = std::thread::available_parallelism().map_or(1, usize::from);
     let (mut out, mut inputs) = (None, Vec::new());
+    let mut archive = None;
     let mut tier = Tier::default();
     let named = |what: &str, v: Option<String>| v.ok_or(format!("{what} 后面要跟名字"));
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--archive" if archive.is_none() => {
+                let dir = args
+                    .next()
+                    .filter(|s| !s.starts_with("--") && !s.is_empty())
+                    .ok_or("--archive 后面要跟新目录名")?;
+                archive = Some(PathBuf::from(dir));
+            }
             "--temporal" => tier.temporal = true,
             "--jobs" => {
                 let v = args.next().ok_or("--jobs 后面要跟线程数")?;
@@ -439,6 +470,7 @@ fn parse_args() -> Result<Options, String> {
     }
     Ok(Options {
         jobs,
+        archive,
         out,
         inputs,
         tier,
@@ -473,7 +505,7 @@ fn main() -> ExitCode {
             }
             let _ = writeln!(
                 std::io::stderr(),
-                "用法：batch [--temporal] [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...\n\
+                "用法：batch [--archive 新目录] [--temporal] [--jobs N] [--out 文件.csv] [--codec 名字] [--byte-model 名字] [--byte-noise 名字] [--layout 2|2-loss-first] <世界文件或目录>...\n\
                  后四个参数把读进来的每个世界换一档再跑（对账用），世界文件本身不改"
             );
             return ExitCode::from(2);
@@ -486,6 +518,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let archive = opts.archive.as_deref();
+    if let Some(dir) = archive {
+        if let Err(e) = std::fs::create_dir(dir) {
+            let _ = writeln!(std::io::stderr(), "无法新建归档目录 {}：{e}", dir.display());
+            return ExitCode::FAILURE;
+        }
+    }
     let mut sink: Box<dyn Write + Send> = match &opts.out {
         Some(p) => match std::fs::File::create(p) {
             Ok(f) => Box::new(std::io::BufWriter::new(f)),
@@ -513,7 +552,7 @@ fn main() -> ExitCode {
             let _ = scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(path) = files.get(i) else { break };
-                let line = match run_one(path, &tier) {
+                let line = match run_one(path, &tier, archive) {
                     Ok(line) => line,
                     Err(why) => {
                         let _ = failed.fetch_add(1, Ordering::Relaxed);

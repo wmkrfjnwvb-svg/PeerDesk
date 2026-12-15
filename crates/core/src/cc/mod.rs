@@ -5,5 +5,6 @@
 //! 产品只用 frame-v1，见 `docs/research/L-framework.md` 里的试验记录。
 
 pub mod alr;
+pub mod delivery;
 pub mod probe;
 pub mod report;

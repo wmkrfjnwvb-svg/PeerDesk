@@ -1052,9 +1052,9 @@ impl UnusedWhy {
 /// 一次测量的结论。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeasureVerdict {
-    /// 下界样本：链路至少这么宽。
+    /// 控制器采用的上调样本。单批并无独立的发送速率证明。
     AtLeast,
-    /// 容量样本：瓶颈在限速，收包速率就是此刻的容量。
+    /// 控制器采用的降速样本。接收跨度可能包含抖动。
     Capacity,
     /// 探测串测得链路至少这么宽。
     Probed,
@@ -1123,7 +1123,7 @@ pub struct Measure {
     pub first_recv_us: Option<u64>,
     /// 最后一个到达的包比第一个晚多少微秒（收包跨度）。
     pub recv_span_us: u64,
-    /// 发这一帧时节奏器打算的速率（字节每秒）；探测组为 0。
+    /// 首批原片出队上限（字节每秒），探测或未记录时为 0。旧版可能记录后续试发节奏。
     pub pace_bytes_per_s: u64,
     /// 对账时的路径抖动（微秒，这一帧自己还没计入）。
     pub jitter_us: u64,
@@ -1161,7 +1161,8 @@ impl Measure {
             send_span_us: span(m.first_send, m.last_send),
             first_recv_us: m.first_recv.map(Time::micros),
             recv_span_us: span(m.first_recv, m.last_recv),
-            pace_bytes_per_s: m.pace_bytes_per_s,
+            // 保留 PDSR 的整数布局。0 表示本记录没有可用的出队节奏。
+            pace_bytes_per_s: m.dispatch_bps.map_or(0, |bps| bps / 8),
             jitter_us: m.jitter_us,
             verdict: m.verdict,
             sample_bps: m.sample_bps,

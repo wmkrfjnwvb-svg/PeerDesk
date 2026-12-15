@@ -7,16 +7,35 @@
 //! - 接收端：重组分片，只把解得了的帧交给解码器（缺了参考帧就等关键帧，不显示花屏），
 //!   生成反馈。
 
-use std::collections::{BTreeMap, VecDeque};
+pub mod admission;
+#[cfg(feature = "network-trace")]
+use crate::trace::network::{self as diag, Key as TraceKey};
+use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
+mod arbiter;
+pub use arbiter::FeedbackEffect;
+pub mod budget;
+mod feedback_in;
+mod flight;
+mod network;
+mod overlap;
+mod protection;
+mod reference;
+pub mod repair;
+pub mod reports;
+pub use flight::{Outcome, Pending, Settlement};
+use network::{Effects, FeedbackUpdate, Network};
+
+use std::collections::VecDeque;
 
 use crate::adaptive::{DelayTracker, DeliveryLog, Feedback, Profile};
 use crate::cc::alr::Alr;
+use crate::cc::delivery;
 use crate::cc::probe::ProbeCluster;
-use crate::cc::report::{ArrivalRecorder, ArrivalReport, PacketKind, SendHistory, SentPacket};
+use crate::cc::report::{ArrivalRecorder, ArrivalReport, PacketKind, SentPacket};
 use crate::error::Error;
 use crate::estimator::{
-    EstimatorKind, Extension, NetCause, Observation, ProbeReport, ProbeVerdict, RateEstimator,
-    ReceiverMetrics, SendLimit,
+    EstimatorKind, Extension, FrameEvidence, FrameInput, FrameObservation, NetCause, Observation,
+    ProbeReport, ProbeVerdict, ReceiverMetrics, SendLimit,
 };
 use crate::frame::{ContentDesc, Frame, Picture};
 use crate::governor::FpsGovernor;
@@ -36,21 +55,6 @@ use crate::wire::{Reader, Writer};
 
 pub use crate::desktop_sim::FLAG_PARITY;
 use crate::proto::{HEADER_LEN, VIDEO_HEADER_LEN};
-
-/// 一轮重传最多补发多长时间的量（按当前码率，微秒）。
-const RESEND_WINDOW_US: u64 = 40_000;
-
-/// 一帧从发出到送达的目标时间（微秒）：排队延迟按它扣减每帧预算。
-const QUEUE_TARGET_US: u64 = 50_000;
-/// 每帧预算最多摊这么长时间的码率（微秒，1/15 秒；见 [`MediaSender::frame_interval`]）：帧来得再稀，一帧也只拿这么多。
-/// 码率是容量的七成，这么大的帧在链路上约 47 ms 发完，和排队目标（[`QUEUE_TARGET_US`]）同一个量级；
-/// 软件编码 2240×1400 时实测每秒 14 帧（`docs/research/H-hw-encoder-quality.md` 第 10 节），按 15 帧摊基本够用。
-const BUDGET_MAX_INTERVAL_US: u64 = 66_667;
-
-/// 在途上限在往返时间之外多留的时间（微秒）。
-const IN_FLIGHT_EXTRA_US: u64 = 50_000;
-/// 发出多久之内的帧算“在途”（往返时间之外，微秒）。
-const IN_FLIGHT_RECENT_US: u64 = 100_000;
 
 /// 一条反馈最多带多少个重传请求。
 pub const MAX_NACKS: usize = 48;
@@ -214,9 +218,6 @@ const FEC_FROM_LOSS_PERMILLE: u16 = 10;
 /// 纠错比例上限（千分比）：再多就是浪费带宽，丢包更严重时靠重传和降码率。
 const FEC_MAX_PERMILLE: u16 = 330;
 
-/// 估计一帧传完要多久时用的最低速率，防止速率估计异常低时一帧永远不判丢失。
-const MIN_DRAIN_BPS: u64 = 50_000;
-
 /// 发送端的参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SenderConfig {
@@ -285,9 +286,9 @@ pub struct Outgoing {
 /// 控制数据报中的网络反馈与阶段快照分别结算。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlFeedback {
-    /// Some（即使为空）表示消费了原网络反馈；None 表示只有阶段快照。
-    pub network: Option<Vec<Outgoing>>,
-    /// 阶段拒绝不回滚已消费的网络反馈，调用者仍须处理 network。
+    /// 仲裁时区分网络反馈、单独送达确认和纯阶段快照。
+    pub effect: FeedbackEffect,
+    /// 阶段拒绝不回滚已消费的网络反馈，调用者仍须处理 effect。
     pub stage: StageDisposition,
 }
 
@@ -304,10 +305,22 @@ pub enum StageDisposition {
     Rejected,
 }
 
+/// 只对最后一次发布的同源恢复帧开放一次。通知来自采集端，不能用新的补清晰任务替代。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FollowingCapture {
+    WaitForAck,
+    AwaitingReceipt(u32),
+    IdleRepair,
+    NewInput,
+    Borrowed,
+}
+
 /// 留着重传的一帧数据分片。
 #[derive(Debug, Clone)]
 struct Kept {
     frame: u32,
+    following: FollowingCapture,
+    input: FrameInput,
     /// 首次交给节奏器的时刻。重传请求会刷新判丢计时，但不能改变完整交付耗时。
     published: Time,
     /// 编码帧本身的长度，不含分片头、纠错和重传。
@@ -438,6 +451,8 @@ pub struct FrameJob {
     pub frame_id: u32,
     /// 字节预算。
     pub budget: usize,
+    /// 额外的大帧上限（字节），只作用于该任务。
+    pub burst_limit: Option<usize>,
     /// 上次之后判定丢失的帧。
     pub lost: Vec<u32>,
     /// 上次之后最新的确认 `(floor, mask)`。
@@ -452,11 +467,23 @@ pub struct FrameJob {
     pub rate_bps: u64,
     /// 链路的码率（bit/s，见 [`Pace::link_bps`]）。
     pub link_bps: u64,
-    /// 这一帧开始编的时刻，和预算按多长的帧间隔摊的码率（微秒，见 [`MediaSender::frame_interval`]）。
+    /// 这一帧开始编的时刻，和预算按多长的帧间隔摊的码率（微秒，见 [`MediaSender::frame_budget_at`]）。
     /// 这一帧真的发出去时（[`MediaSender::finish_frame`]）记下来，作为下一帧算间隔的起点。
     pub started: Time,
     /// 见 `started`。
     pub interval_us: u64,
+}
+
+impl FrameJob {
+    fn frame_input(&self, key: bool, hint: Option<Hint>) -> FrameInput {
+        if key || hint.is_none_or(Hint::same_as_previous) {
+            FrameInput::Other
+        } else if self.rate_stale {
+            FrameInput::ChangedAfterExpiry
+        } else {
+            FrameInput::Changed
+        }
+    }
 }
 
 /// 在编码器所在的地方执行一个任务。返回编码结果，以及之后画面不变时还要不要继续交画面（补清晰、恢复）。
@@ -494,6 +521,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_scale(job.scale_permille);
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
+    encoder.set_burst_limit(job.burst_limit);
     encoder.set_pace(Pace {
         at: job.started,
         rate_bps: job.rate_bps,
@@ -510,7 +538,7 @@ const IDLE_PROBE_SCALE: u64 = 4;
 /// 静止探测的组号从这里起（和网络控制器的探测组号分开）。
 const IDLE_PROBE_ID_BASE: u32 = 0x8000_0000;
 
-/// 有一帧证明链路至少是起步码率的这么多（千分比）才起步探测（帧的下界见
+/// 起探候选达到起步码率的这一比例（千分比）才启动探测（候选值见
 /// [`crate::estimator::RateEstimator::take_frame_bound`]：收包跨度对发送跨度，两边只用差值）。
 /// 链路只比起步码率宽一点时探测包反而添堵：先探测再出画面时微软窄带轨迹卡顿 76 → 130 次，门槛 0.8 倍时
 /// 76 → 87 次（多在 1–8 Mbps 的轨迹），2 倍时和不探一样。
@@ -590,11 +618,11 @@ pub struct MediaSender {
     notes: (Vec<u32>, Option<(u32, u32)>),
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
     refine: bool,
-    rate: Box<dyn RateEstimator>,
-    /// 已发出、还没有定论的帧：(帧号, 发出时间, 线上字节数)。
-    unacked: VecDeque<(u32, Time, u64)>,
+    network: Network,
+    /// 未结算帧只在这里保留，重传数据由 recent 单独持有。
+    flight: flight::Flight,
     last_frame: u32,
-    last_key: u32,
+    reference: reference::Reference,
     stats: SenderStats,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
@@ -603,26 +631,24 @@ pub struct MediaSender {
     /// （之后一个往返加排队之内不重复重传）。照 WebRTC `RtpPacketHistory`：按实际发出的时间算，
     /// 不按交给节奏器的时间算——节奏器排一秒的时候，按交出时间算会每个往返再塞一份同样的包，
     /// 节奏器里全是重复的重传（2026-11 微软轨迹 ms-05729 实测：关键帧早送到了，节奏器里还有 164 KB 重传）。
-    resent: BTreeMap<(u32, u16), Option<Time>>,
+    resent: repair::Retries,
     rtt_us: u64,
-    last_obs: Option<Observation>,
-    /// 最近一次测量证实码率估计的时刻（见 [`Self::rate_stale`]）。
-    rate_seen: Option<Time>,
-    /// 连续有丢包的反馈次数（决定要不要换成“无线”画像）。
-    lossy_feedbacks: u32,
     /// 纠错方式（握手协商）。
     fec: Fec,
     governor: FpsGovernor,
-    /// 上一个真的发出去的帧开始编的时刻，和平滑后的帧间隔（微秒）：每帧预算按它摊码率（见 [`Self::frame_interval`]）。
+    /// 上一个真的发出去的帧开始编的时刻，和平滑后的帧间隔（微秒）：每帧预算按它摊码率（见 [`Self::frame_budget_at`]）。
     sent_start: Option<Time>,
     frame_interval_us: u64,
     /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
+    inter_cost: overlap::InterCost,
+    /// 自上一次采集交给编码器后是否又有新的桌面。只在提交下一任务时消费。
+    input_pending: bool,
     encode_us: u64,
     encode_hw: bool,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
     scale: ScalePolicy,
     /// 编码尺寸要变（画面停下后升回原尺寸、控制端窗口变了）：画面不动也要编一帧。
-    scale_up: bool,
+    refresh: Refresh,
     /// 最近发出的关键帧：(帧号, 发出时间)。
     key_sent: Option<(u32, Time)>,
     /// 控制端显示画面的区域（见 [`FrameJob::view`]）。
@@ -637,13 +663,11 @@ pub struct MediaSender {
     idle_probe: bool,
     next_probe: Option<Time>,
     probe_gap: u64,
-    probing: Option<u32>,
+    probing: Option<ProbeCluster>,
     probes: u32,
     pending_probe: Option<ProbeCluster>,
     /// 起步探测（探完之前不出画面）。
     start_probe: Option<StartProbe>,
-    /// 发出的包，等到达报告对账（见 [`crate::cc::report`]）。
-    history: SendHistory,
     /// 发送量受谁限制（见 [`SendLimit`]）：预算桶（发出的量是不是明显少于码率），和最近一次网络受限的原因。
     alr: Alr,
     net_limited: Option<(Time, NetCause)>,
@@ -652,15 +676,13 @@ pub struct MediaSender {
     started: Option<Time>,
     probing_at: Time,
     probing_late: bool,
-    /// 接收端报告的每一帧到了几个分片（见 [`crate::transport::PROGRESS`]）。
-    progress: BTreeMap<u32, u16>,
 }
 
 impl std::fmt::Debug for MediaSender {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MediaSender")
             .field("codec", &self.codec)
-            .field("rate_bps", &self.rate.rate_bps())
+            .field("rate_bps", &self.rate_bps())
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
@@ -681,32 +703,35 @@ impl MediaSender {
     #[must_use]
     pub fn detached(cfg: SenderConfig, codec: Codec) -> Self {
         Self {
-            rate: cfg
-                .estimator
-                .build(cfg.profile, cfg.start_bps, cfg.min_bps, cfg.max_bps),
+            network: Network::new(cfg.estimator.build_for_stream(
+                codec == Codec::H264,
+                cfg.profile,
+                cfg.start_bps,
+                cfg.min_bps,
+                cfg.max_bps,
+            )),
             cfg,
             encoder: None,
             codec,
             notes: (Vec::new(), None),
             refine: false,
-            unacked: VecDeque::new(),
+            flight: flight::Flight::default(),
             last_frame: 0,
-            last_key: 0,
+            reference: reference::Reference::default(),
             stats: SenderStats::default(),
             recent: VecDeque::new(),
             stage_identities: None,
-            resent: BTreeMap::new(),
+            resent: repair::Retries::new(),
             rtt_us: 0,
-            last_obs: None,
-            rate_seen: None,
-            lossy_feedbacks: 0,
             fec: Fec::Xor,
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
             sent_start: None,
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
+            inter_cost: overlap::InterCost::default(),
+            input_pending: false,
             encode_us: 0,
             encode_hw: false,
-            scale_up: false,
+            refresh: Refresh::default(),
             key_sent: None,
             view: None,
             events: Vec::new(),
@@ -719,14 +744,12 @@ impl MediaSender {
             probes: 0,
             pending_probe: None,
             start_probe: None,
-            history: SendHistory::new(),
             alr: Alr::new(cfg.start_bps),
             net_limited: None,
             probe_ids: false,
             started: None,
             probing_at: Time(0),
             probing_late: false,
-            progress: BTreeMap::new(),
             scale: if codec == Codec::H264 {
                 ScalePolicy::new()
             } else {
@@ -760,6 +783,20 @@ impl MediaSender {
         self.stage_identities.as_ref()?.known_submitted(identity)
     }
 
+    /// 本次会话最后发布的画面是否收到过同帧的解码结果。只读，不消耗网络事件。
+    #[must_use]
+    pub fn last_decode(&self, now: Time) -> crate::stage_feedback::receipt::LastDecode {
+        let Some(ring) = &self.stage_identities else {
+            return crate::stage_feedback::receipt::LastDecode::NotNegotiated;
+        };
+        let published = self
+            .recent
+            .back()
+            .filter(|kept| kept.frame == self.last_frame)
+            .map(|kept| kept.published);
+        ring.last_decode(self.last_frame, published, now)
+    }
+
     /// 用到达报告。
     #[must_use]
     pub const fn reports(&self) -> bool {
@@ -768,6 +805,17 @@ impl MediaSender {
 
     /// 一个数据报交给了网络（`seq` 是数据报头里的序号）。到达报告据此对账。
     pub fn on_packet_sent(&mut self, now: Time, seq: u32, out: &Outgoing) {
+        self.on_packet_dispatched(now, seq, out, None);
+    }
+
+    /// 交网成功后才记账。没有批次记录时保留未知，不能从控制器回读后续的节奏。
+    pub fn on_packet_dispatched(
+        &mut self,
+        now: Time,
+        seq: u32,
+        out: &Outgoing,
+        dispatch_bps: Option<u64>,
+    ) {
         if out.kind == PacketKind::Media && out.flags & FLAG_PARITY == 0 {
             if let (Some(ring), Some((frame, _))) = (&mut self.stage_identities, out.fragment) {
                 ring.submitted(frame, now);
@@ -823,15 +871,22 @@ impl MediaSender {
                 .filter(|_| out.kind == PacketKind::Media && out.flags & FLAG_PARITY == 0)
                 .map(|(frame, _)| frame),
         };
-        self.history.on_sent(packet);
-        self.rate.on_sent(now, &packet);
-        // packet.frame 已排除 parity/RTX。总数来自既有原始分片列表；只有这一次真实发包后才通知。
-        if let Some((frame, total)) = packet.frame.and_then(|frame| {
-            let count = self.recent.iter().find(|k| k.frame == frame)?.packets.len();
-            let total = std::num::NonZeroU32::new(u32::try_from(count).ok()?)?;
-            Some((frame, total))
-        }) {
-            self.rate.on_frame_packet_count(frame, total);
+        // 只有真正交网的原始分片携带总片数。
+        let kept = packet
+            .frame
+            .and_then(|frame| self.recent.iter().find(|k| k.frame == frame));
+        let total =
+            kept.and_then(|k| std::num::NonZeroU32::new(u32::try_from(k.packets.len()).ok()?));
+        #[cfg(feature = "network-trace")]
+        if let Some(id) = out
+            .fragment
+            .filter(|_| packet.frame.is_some() || out.kind == PacketKind::Retransmit)
+        {
+            self.network.sent_fragment(id, packet);
+        }
+        self.network.sent(packet, total, dispatch_bps);
+        if let Some(k) = kept.filter(|k| k.input != FrameInput::Other) {
+            self.network.frame_input(k.frame, k.input);
         }
     }
 
@@ -839,13 +894,12 @@ impl MediaSender {
     pub fn on_tick(&mut self, now: Time) {
         self.touch(now);
         // 没有包发时预算桶照常累积
-        self.alr.set_estimate(self.rate.rate_bps());
+        self.alr.set_estimate(self.rate_bps());
         self.alr.on_tick(now);
         let started = *self.started.get_or_insert(now);
         // 估计器按时间结算探测组（最后一份报告可能比结算时刻早到），结果先交回，再看起步探测要不要结束
-        self.rate.on_tick(now);
-        self.drain_notes(now);
-        self.take_probe_results(now);
+        let effects = self.network.tick(now);
+        self.apply_network(now, effects);
         if self.start_probe.is_some_and(|p| p.started.is_none())
             && now.since(started) >= START_PROBE_WAIT_MAX_US
         {
@@ -877,6 +931,17 @@ impl MediaSender {
             self.probing_late = true;
             self.idle_verdict(ProbeVerdict::TimedOut, "到时间没有结果");
         }
+        #[cfg(feature = "network-trace")]
+        diag::event("probe.check", TraceKey::None, || {
+            format!(
+                "enabled={} due_us={:?} gap_us={} active={} target_bps={}",
+                self.idle_probe,
+                self.next_probe.map(Time::micros),
+                self.probe_gap,
+                self.probing.is_some(),
+                self.rate_bps()
+            )
+        });
         if self.idle_probe && self.next_probe.is_some_and(|t| now >= t) {
             self.stats.probes.idle_sent = self.stats.probes.idle_sent.saturating_add(1);
             self.probing_at = now;
@@ -886,13 +951,12 @@ impl MediaSender {
             self.pending_probe = Some(ProbeCluster {
                 id,
                 target_bps: self
-                    .rate
                     .rate_bps()
                     .saturating_mul(IDLE_PROBE_SCALE)
                     .clamp(self.cfg.min_bps, self.cfg.max_bps),
                 packets: IDLE_PROBE_PACKETS,
             });
-            self.probing = Some(id);
+            self.probing = self.pending_probe;
             self.next_probe = Some(now.plus(self.probe_gap));
             self.probe_gap = self.probe_gap.saturating_mul(2).min(IDLE_PROBE_MAX_GAP_US);
         }
@@ -926,9 +990,9 @@ impl MediaSender {
     /// 开头几秒每帧预算只有几 KB，大屏的字糊好几秒。先探测再出第一幅画面在窄带上更差（微软轨迹卡顿 76 → 130 次：
     /// 探测包在瓶颈排几百毫秒、挤爆队列），所以等画面帧证明链路够宽（[`START_PROBE_GATE_PERMILLE`]）才探。
     pub fn set_start_probe(&mut self, on: bool) {
-        self.start_probe = (on && self.rate.wants_idle_probe()).then_some(StartProbe {
+        self.start_probe = (on && self.network.wants_idle_probe()).then_some(StartProbe {
             started: None,
-            from_bps: self.rate.rate_bps(),
+            from_bps: self.rate_bps(),
             id: START_PROBE_ID_BASE,
             target_bps: 0,
             sent_at: Time(0),
@@ -944,13 +1008,91 @@ impl MediaSender {
         self.start_probe.is_some()
     }
 
-    /// 测完一帧，链路至少 `bound_bps`：还在等的起步探测，这一帧证明链路是起步码率的 2 倍以上就开始探。
-    /// 证明不了的帧不下结论（可能是抖动拉长了一帧），接着等下一帧，到 [`START_PROBE_WAIT_MAX_US`] 为止。
-    fn on_frame_bound(&mut self, now: Time, bound_bps: u64) {
+    /// 关键帧比最后采纳的样本新时，先查它实际取得的服务。仅有控制 ACK 才退回旧样本。
+    fn scale_rate(&self, now: Time) -> Option<u64> {
+        let target = self.rate_bps();
+        if self.codec != Codec::H264 || !self.reports {
+            return Some(target);
+        }
+        let Some(sample) = self
+            .network
+            .frame_observation()
+            .filter(|s| s.frame < self.reference.anchor())
+        else {
+            return Some(target);
+        };
+        // 例如实测恰在保持区间，无需调速，但本次交付已发生。它只给已有目标封顶，
+        // 不抬码率、不授予独立下界资格，也不改变关键帧耗时保护。
+        let age = self.cfg.policy.rate_stale_after_us;
+        if let Some(delivered) = self
+            .network
+            .delivered_on_frame(self.reference.anchor(), now, age)
+        {
+            return Some(target.min(delivered));
+        }
+        if sample.kind.independent() && sample.valid_at(now, age) {
+            Some(target.min(sample.bps))
+        } else {
+            None
+        }
+    }
+
+    /// 逐包报告先更新原始证据，再处理本次确认，最后消费一次性探测机会。
+    fn apply_feedback(
+        &mut self,
+        now: Time,
+        feedback: &Feedback,
+        ext: Extension,
+        update: FeedbackUpdate,
+        settled: impl FnMut(Settlement),
+    ) {
+        #[cfg(feature = "network-trace")]
+        diag::event("feedback.evidence", TraceKey::None, || {
+            format!(
+                "candidate_bps={:?} observation={:?} newer_gap={} reference={}",
+                update.probe_candidate_bps,
+                update.observation,
+                update.newer_gap,
+                self.reference.anchor()
+            )
+        });
+        self.apply_network(now, update.effects);
+        // 静止升级在 observe 内判断。先撤销旧资格，原片缺口不需要构成调速样本。
+        if self.codec == Codec::H264 && (update.observation.is_some() || update.newer_gap) {
+            self.scale.withdraw_confirmation();
+        }
+        self.commit_observation(now, feedback, ext, settled);
+        // ACK 可能改变参考帧。结算之后，像素资格和起探各消费自己的输入。
+        if let Some(sample) = update.observation.filter(|_| !update.newer_gap) {
+            self.confirm_successor(now, sample);
+        }
+        if let Some(candidate) = update.probe_candidate_bps {
+            self.probe_on_candidate(now, candidate);
+        }
+    }
+
+    /// 只消费这份报告的新证据，不回读估计器缓存。速率、帧号与有效期属于同一帧。
+    fn confirm_successor(&mut self, now: Time, sample: FrameObservation) {
+        let age = self.cfg.policy.rate_stale_after_us;
+        if self.codec == Codec::H264
+            && sample.kind == FrameEvidence::LowerBound
+            && sample.frame > self.reference.anchor()
+            && sample.valid_at(now, age)
+            && !self.key_pending()
+        {
+            self.scale
+                .confirm_pixels(sample.bps, sample.sent_at.plus(age));
+        }
+    }
+
+    /// 测完一帧，起探候选达到起步码率的 2 倍以上就开始探。独立下界另由原片确认。
+    /// 可能有抖动拉长收包跨度。未达到门槛就继续等下一帧，直至 [`START_PROBE_WAIT_MAX_US`]。
+    fn probe_on_candidate(&mut self, now: Time, candidate_bps: u64) {
         let Some(p) = self.start_probe.filter(|p| p.started.is_none()) else {
             return;
         };
-        if bound_bps.saturating_mul(1000) < p.from_bps.saturating_mul(START_PROBE_GATE_PERMILLE) {
+        if candidate_bps.saturating_mul(1000) < p.from_bps.saturating_mul(START_PROBE_GATE_PERMILLE)
+        {
             return;
         }
         if self.key_pending() {
@@ -961,12 +1103,11 @@ impl MediaSender {
             p.started = Some(now);
         }
         self.event(format!(
-            "起步探测：一帧证明链路至少 {} kbps（起步码率 {} kbps 的 2 倍以上），探测链路多宽",
-            bound_bps / 1000,
+            "起步探测：原片试发候选 {} kbps（起步码率 {} kbps 的 2 倍以上），探测链路多宽",
+            candidate_bps / 1000,
             p.from_bps / 1000
         ));
         let target = self
-            .rate
             .rate_bps()
             .saturating_mul(START_PROBE_FIRST_SCALE)
             .clamp(self.cfg.min_bps, self.cfg.max_bps);
@@ -998,13 +1139,41 @@ impl MediaSender {
         ));
     }
 
-    /// 取走估计器测完的探测组：到达报告格式里没有包串速率，起步探测的结果由估计器按到达报告测出来交回。
-    fn take_probe_results(&mut self, now: Time) {
-        while let Some((id, bps)) = self.rate.take_probe_result() {
-            if id & START_PROBE_ID_BASE != 0 {
+    /// 估计器只交回测量，探测状态与后续动作属于发送端。
+    fn apply_network(&mut self, now: Time, effects: Effects) {
+        self.events
+            .extend(effects.notes.into_iter().map(|note| (now, note)));
+        for (id, bps) in effects.probes {
+            if self.codec == Codec::H264 && self.reports && id & IDLE_PROBE_ID_BASE != 0 {
+                self.record_idle_sample(id, bps);
+            } else if id & START_PROBE_ID_BASE != 0 {
                 self.start_probe_result(now, bps);
             }
         }
+    }
+
+    fn probe_reached_target(bps: u64, target: u64) -> bool {
+        bps.saturating_mul(1000) >= target.saturating_mul(START_PROBE_FURTHER_PERMILLE)
+    }
+
+    /// 估计器已经处理了这组到达记录。这里只按实际组号结算一次，不能重复更新码率。
+    fn record_idle_sample(&mut self, id: u32, bps: u64) {
+        let Some(probe) = self.probing.take_if(|p| p.id == id) else {
+            return;
+        };
+        let decision = if Self::probe_reached_target(bps, probe.target_bps) {
+            ProbeVerdict::Confirmed
+        } else {
+            ProbeVerdict::Denied
+        };
+        self.idle_verdict(
+            decision,
+            &format!(
+                "组 {id}，目标 {} kbps，实测 {} kbps",
+                probe.target_bps / 1000,
+                bps / 1000
+            ),
+        );
     }
 
     /// 起步探测有了一个结果（接收端测得的包串速率）。
@@ -1055,8 +1224,7 @@ impl MediaSender {
         let Some(p) = self.start_probe else {
             return;
         };
-        let further = p.round_bps.saturating_mul(1000)
-            >= p.target_bps.saturating_mul(START_PROBE_FURTHER_PERMILLE);
+        let further = Self::probe_reached_target(p.round_bps, p.target_bps);
         if further && p.target_bps < self.cfg.max_bps {
             let next = p
                 .round_bps
@@ -1077,22 +1245,22 @@ impl MediaSender {
         if p.best_bps == 0 {
             self.event(format!(
                 "起步探测 {took} ms 没测到结果，按起步码率 {} kbps 出画面",
-                self.rate.rate_bps() / 1000
+                self.rate_bps() / 1000
             ));
             return;
         }
-        let from = self.rate.rate_bps();
+        let from = self.rate_bps();
         if !self.reports {
             // 旧反馈没有FrameCc逐包组结算，仍需在这里提交一次。
             // 逐包模式不把Capacity/Unused的汇总best重新作为Probed采样。
-            self.rate.on_start_probe(now, p.best_bps);
+            self.network.legacy_probe(now, p.best_bps);
         }
         self.drain_notes(now);
         self.event(format!(
             "起步探测 {took} ms结束：最高报告 {} kbps，码率 {} → {} kbps",
             p.best_bps / 1000,
             from / 1000,
-            self.rate.rate_bps() / 1000
+            self.rate_bps() / 1000
         ));
     }
 
@@ -1104,7 +1272,7 @@ impl MediaSender {
     /// 20 → 2 Mbps 时切窗口的帧 222 KB、等了 1.2 秒）。WebRTC 应用受限时每 5 秒探一次；这里开头密、之后退避，
     /// 一小时的静止约 1 MB（中继流量是成本）。
     pub fn set_idle_probe(&mut self, on: bool) {
-        self.idle_probe = on && self.rate.wants_idle_probe();
+        self.idle_probe = on && self.network.wants_idle_probe();
     }
 
     /// 取走要发的探测组（交给节奏器）。
@@ -1116,22 +1284,35 @@ impl MediaSender {
     /// `PEERDESK_PACE` 开关，见 [`crate::pacer::rate_for`]）。
     #[must_use]
     pub fn pacing_bps(&self, legacy_pacing: bool) -> u64 {
-        self.rate
-            .pacing_bps()
+        let rates = self.network.rates();
+        rates
+            .pacing_bps
             .filter(|_| self.reports)
-            .unwrap_or_else(|| crate::pacer::rate_for(legacy_pacing, self.rate.rate_bps()))
+            .unwrap_or_else(|| crate::pacer::rate_for(legacy_pacing, rates.target_bps))
+    }
+
+    /// 本次出队使用的速率。修复额度不参与编帧、队列忙闲判断或原片的发送速率估计。
+    #[must_use]
+    pub fn dispatch_bps(&self, now: Time, pacer: &crate::pacer::Pacer, legacy_pacing: bool) -> u64 {
+        let normal = self.pacing_bps(legacy_pacing);
+        if !self.reports {
+            return normal;
+        }
+        self.network
+            .repair_pacing_bps(now)
+            .map_or(normal, |repair| pacer.dispatch_bps(normal, repair))
     }
 
     /// 网络控制器的一行状态（诊断日志用；老的估计器没有）。
     #[must_use]
     pub fn controller_line(&self) -> Option<String> {
-        self.rate.state_line().filter(|_| self.reports)
+        self.network.state_line().filter(|_| self.reports)
     }
 
     /// 当前码率。
     #[must_use]
     pub fn rate_bps(&self) -> u64 {
-        self.rate.rate_bps()
+        self.network.encoding_bps_at(self.clock)
     }
 
     /// 计数。
@@ -1144,6 +1325,12 @@ impl MediaSender {
     #[must_use]
     pub fn fps(&self) -> u32 {
         self.governor.fps()
+    }
+
+    /// 只读诊断。编码占用和内容预算分开记录，不由有效帧率猜测降档原因。
+    #[must_use]
+    pub const fn fps_limits(&self) -> crate::governor::FpsLimits {
+        self.governor.limits()
     }
 
     /// 按当前帧率，到时间编下一帧了吗。
@@ -1165,52 +1352,183 @@ impl MediaSender {
         self.encode_hw = hardware;
     }
 
-    /// 在途数据有没有超过上限。超过时不要编下一帧：画面的变化先攒着，等在途数据被确认之后
-    /// 编最新的那一幅（跳到最新，不排队）。上限约等于码率 ×（往返 + 50 ms），至少两帧的预算。
-    ///
-    /// 一次大面积变化（切窗口）编出来的帧往往是预算的十几倍，这是编码器决定的、免不了；
-    /// 要避免的是它之后的帧接着往里塞，在瓶颈处排出长队，让之后的每一帧都晚到。
-    ///
-    /// 只算最近一个往返加 100 ms 之内发出的帧：更早的要么已经到了（确认还在路上），要么正在靠
-    /// 重传补，再拦着新帧只会让画面停住（例如丢包网络上一个大帧要好几轮重传才收齐）。
-    #[must_use]
-    pub fn in_flight_full(&self, now: Time) -> bool {
-        let window_us = self.rtt_us.saturating_add(IN_FLIGHT_EXTRA_US);
-        let by_rate = self.rate.rate_bps().saturating_mul(window_us) / 8_000_000;
-        let floor = u64::try_from(self.frame_budget())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(2);
-        let recent_us = self.rtt_us.saturating_add(IN_FLIGHT_RECENT_US);
-        let recent: u64 = self
-            .unacked
-            .iter()
-            .filter(|(_, at, _)| now.since(*at) < recent_us)
-            .map(|(_, _, bytes)| *bytes)
-            .sum();
-        // 最近的关键帧还没确认：之后的帧都依赖它，发了也解不了，先等它送到。
-        recent > by_rate.max(floor) || self.key_pending()
+    // 提前输入借的是一帧的交网机会。编码耗时不算网络已经服务，
+    // 首片真正交网一拍后归还；提前收到这帧的回执则立即归还。
+    fn input_slot_busy(&self, now: Time) -> bool {
+        self.recent.back().is_some_and(|k| {
+            k.following == FollowingCapture::Borrowed
+                && self.flight.contains(k.frame)
+                && k.sent.iter().flatten().min().is_none_or(|first| {
+                    self.input_pending
+                        && now.since(*first) < 1_000_000 / u64::from(self.fps().max(1))
+                })
+        })
     }
 
-    /// 这一帧现在能不能编：`wanted` 是有东西要编（画面变了，或 [`Self::wants_frame`]），`pacer_busy` 是节奏器里
-    /// 上一帧还没发完。到了该编的时间、却被在途上限或节奏器拦下时，记一次“网络受限”（见 [`SendLimit`]）：
-    /// 发送端有东西要发、是网络不让发，这时不能算应用受限。会话循环每一拍调用一次。
-    pub fn frame_gate(&mut self, now: Time, wanted: bool, pacer_busy: bool) -> bool {
-        self.touch(now);
-        if !wanted || !self.due(now) {
+    // 提前输入若经过一轮反馈仍未结算，而紧随的增量帧已经交网，
+    // 最多等到后者自己的回执机会。只合并后续采集，不迟滞静止细化或独立帧修复。
+    fn awaiting_input_receipt(&self, now: Time) -> bool {
+        if !self.input_pending {
             return false;
         }
-        let full = self.in_flight_full(now);
-        if full || pacer_busy {
-            self.net_event(
-                now,
-                if self.key_pending() {
-                    NetCause::KeyPending
-                } else {
-                    NetCause::FrameBlocked
-                },
-            );
+        let mut pending = self.recent.iter().rev();
+        let (Some(latest), Some(early)) = (pending.next(), pending.next()) else {
+            return false;
+        };
+        if early.following != FollowingCapture::Borrowed
+            || early.frame <= self.reference.anchor()
+            || early.frame.checked_add(1) != Some(latest.frame)
+            || !self.flight.contains(early.frame)
+            || !self.flight.contains(latest.frame)
+        {
+            return false;
         }
-        !full && !pacer_busy
+        let wait = self.resend_after_us();
+        early
+            .sent
+            .iter()
+            .flatten()
+            .min()
+            .is_some_and(|&t| now.since(t) >= wait)
+            && latest
+                .sent
+                .iter()
+                .flatten()
+                .min()
+                .is_some_and(|&t| now.since(t) < wait)
+    }
+
+    // 只缩短排在同源修复之后的第一次输入等待。仍受原在途字节、节奏器和帧率限制，
+    // 不改变 key_pending、参考帧、重传与过期判定。新帧一发布就关闭这个机会。
+    fn can_follow_repair(&self, now: Time) -> bool {
+        self.recent.back().is_some_and(|k| {
+            k.frame == self.reference.anchor()
+                && k.following == FollowingCapture::NewInput
+                && k.sent.iter().all(Option::is_some)
+                && self.inter_cost.repair_ready(
+                    now,
+                    self.resend_after_us(),
+                    overlap::Recovery::new(
+                        self.fec,
+                        k.sent.len(),
+                        self.flight
+                            .frames()
+                            .find(|f| f.id == k.frame)
+                            .and_then(|f| f.progress.map(|(_, count)| count)),
+                    ),
+                    self.resent
+                        .range((k.frame, 0)..=(k.frame, u16::MAX))
+                        .map(|(_, at)| *at),
+                )
+        })
+    }
+
+    // 恢复帧的确认只结清恢复本身。第一次提前输入尚未结算时，
+    // 后续输入仍允许正常开编，但不能恢复跨帧借用。
+    fn borrowed_input(&self) -> Option<&Kept> {
+        self.recent.iter().find(|kept| {
+            kept.following == FollowingCapture::Borrowed
+                && kept.frame > self.reference.anchor()
+                && self.flight.contains(kept.frame)
+        })
+    }
+
+    fn awaiting_borrowed_input(&self) -> bool {
+        self.borrowed_input().is_some()
+    }
+
+    // 首片真正交网才开始计时。只用当前发送历史和本地需求，不预知下一次输入。
+    fn refinement_window(&self, now: Time, input: &Kept) -> Option<budget::RefinementWindow> {
+        let demand = self.frame_demand(self.input_pending);
+        if !demand.encoder
+            || demand.changed
+            || demand.loss_notice
+            || demand.refresh != Refresh::default()
+            || self.key_pending()
+            || self.recent.back()?.sent.iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let first = *input.sent.iter().flatten().min()?;
+        let payload_bytes = self
+            .recent
+            .iter()
+            .rev()
+            .take_while(|k| k.frame >= input.frame)
+            .fold(0u64, |total, k| total.saturating_add(k.bytes));
+        Some(budget::RefinementWindow {
+            first_frame: input.frame,
+            elapsed_us: now.since(first),
+            payload_bytes,
+        })
+    }
+
+    fn resend_after_us(&self) -> u64 {
+        let queue = self
+            .last_observation()
+            .map_or(0, |o| u64::from(o.feedback.queue_delay_us));
+        self.rtt_us.saturating_add(queue).max(1)
+    }
+
+    /// 只读在途快照。下限取上个发布间隔的预算，不预支本次额度。
+    #[must_use]
+    pub fn admission(&self, now: Time) -> Admission {
+        let recent = self
+            .flight
+            .recent_bytes(now, Admission::recent_us(self.rtt_us));
+        let mut state = Admission::new(
+            self.rtt_us,
+            self.rate_bps(),
+            self.frame_budget(),
+            recent,
+            self.key_pending(),
+        );
+        state.follow_repair = state.key_pending && self.can_follow_repair(now);
+        state.input_slot_busy = self.input_slot_busy(now);
+        state.awaiting_input_receipt = self.awaiting_input_receipt(now);
+        state
+    }
+
+    #[must_use]
+    pub fn in_flight_full(&self, now: Time) -> bool {
+        self.admission(now).blocked()
+    }
+
+    /// 实际开编入口。返回同一拍的决策与独立的受限条件，避免跟踪端重问一次。
+    /// 编码器忙时不推进发送端时钟，也不改变应用受限统计。
+    #[must_use]
+    pub fn request_frame(
+        &mut self,
+        now: Time,
+        wanted: bool,
+        encoding: bool,
+        pacer_busy: bool,
+    ) -> Opportunity {
+        if !encoding {
+            self.touch(now);
+        }
+        let state = Opportunity {
+            wanted,
+            encoding,
+            pacer_busy,
+            due: self.due(now),
+            admission: self.admission(now),
+        };
+        if let Decision::Network(block) = state.decision() {
+            let cause = match block {
+                Block::Reference => NetCause::KeyPending,
+                Block::InFlight | Block::Pacer => NetCause::FrameBlocked,
+            };
+            self.net_event(now, cause);
+        }
+        state
+    }
+
+    /// 同步调用时编码器总是可用。与分离编码线程共用同一套判定。
+    pub fn frame_gate(&mut self, now: Time, wanted: bool, pacer_busy: bool) -> bool {
+        self.request_frame(now, wanted, false, pacer_busy)
+            .decision()
+            == Decision::Start
     }
 
     /// 记一次网络受限的原因（进诊断记录的 [`SendLimit`]）。
@@ -1250,6 +1568,16 @@ impl MediaSender {
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
         self.scale.on_change(now);
+        self.input_pending = true;
+        if let Some(latest) = self.recent.back_mut() {
+            latest.following = match latest.following {
+                FollowingCapture::IdleRepair => FollowingCapture::NewInput,
+                FollowingCapture::AwaitingReceipt(_) => FollowingCapture::WaitForAck,
+                other @ (FollowingCapture::WaitForAck
+                | FollowingCapture::NewInput
+                | FollowingCapture::Borrowed) => other,
+            };
+        }
     }
 
     /// 原始画面尺寸为 `native` 时现在该按多大编码（采集端能在显卡上缩放时按它采，见 [`crate::scale::encode_size`]）。
@@ -1263,7 +1591,7 @@ impl MediaSender {
         let view = view.filter(|(w, h)| *w > 0 && *h > 0);
         // 变了：画面不动也要按新尺寸编一帧（否则停着的画面一直是旧尺寸）
         if view != self.view {
-            self.scale_up = true;
+            self.refresh.view = true;
             self.event(format!(
                 "控制端显示区域 {:?} → {view:?}（像素，None 表示不限）",
                 self.view
@@ -1278,35 +1606,50 @@ impl MediaSender {
     #[must_use]
     pub fn wanted(&self, out: &Outgoing) -> bool {
         out.fragment
-            .is_none_or(|(frame, _)| self.unacked.iter().any(|(id, _, _)| *id == frame))
+            .is_none_or(|(frame, _)| self.flight.contains(frame))
     }
 
     /// 诊断用：最早尚未结算的帧。实际判丢仍由发送端处理。
     #[must_use]
     pub fn oldest_unacked(&self) -> Option<u32> {
-        self.unacked.front().map(|(id, _, _)| *id)
+        self.flight.frames().next().map(|frame| frame.id)
+    }
+
+    /// 未结算帧的发送端时钟。供逐帧跟踪读取，不能由接收端仿真反写。
+    pub fn pending_frames(&self) -> impl Iterator<Item = &Pending> {
+        self.flight.frames()
     }
 
     /// 最近的关键帧还没确认（之后的帧都依赖它）。
     #[must_use]
     pub fn key_pending(&self) -> bool {
-        self.unacked.iter().any(|(id, _, _)| *id == self.last_key)
+        self.flight.contains(self.reference.anchor())
     }
 
     /// 画面没变时还要不要按时交来（编码器在补清晰或要恢复）。
     #[must_use]
     pub fn wants_frame(&self) -> bool {
-        let encoder = self
-            .encoder
-            .as_ref()
-            .map_or(self.refine, |e| e.wants_refine());
-        encoder || !self.notes.0.is_empty() || self.scale_up
+        self.frame_demand(false).wanted()
+    }
+
+    /// 只读快照。需求合并在这里完成，采集端和仿真不各自决定要不要出帧。
+    #[must_use]
+    pub fn frame_demand(&self, changed: bool) -> Demand {
+        Demand {
+            changed,
+            encoder: self
+                .encoder
+                .as_ref()
+                .map_or(self.refine, |e| e.wants_refine()),
+            loss_notice: !self.notes.0.is_empty(),
+            refresh: self.refresh,
+        }
     }
 
     /// 网络画像。
     #[must_use]
     pub fn profile(&self) -> &Profile {
-        self.rate.profile()
+        self.network.profile()
     }
 
     /// 改网络画像（例如测出了更大的往返时间）。
@@ -1325,25 +1668,20 @@ impl MediaSender {
     /// 现在用的画像名（日志用）。
     #[must_use]
     pub fn profile_name(&self) -> &'static str {
-        self.rate.profile().name
+        self.network.profile().name
     }
 
     pub fn set_profile(&mut self, profile: Profile) {
-        self.rate.set_profile(profile);
+        self.network.set_profile(profile);
     }
 
-    fn lost(&mut self, frame_id: u32) {
-        if let Some(ring) = &mut self.stage_identities {
-            ring.cancel(frame_id);
+    /// 编码器接口沿用 on_lost。计数沿用触发恢复的帧数，不能据此推断网络丢失包数。
+    fn notify_reference_recovery(&mut self, id: u32) {
+        match self.encoder.as_mut() {
+            Some(encoder) => encoder.on_lost(id),
+            None => self.notes.0.push(id),
         }
-        // 最近一个关键帧之前的帧丢了没关系：接收端从那个关键帧开始就能解。
-        if frame_id >= self.last_key {
-            match self.encoder.as_mut() {
-                Some(encoder) => encoder.on_lost(frame_id),
-                None => self.notes.0.push(frame_id),
-            }
-            self.stats.lost = self.stats.lost.saturating_add(1);
-        }
+        self.stats.lost = self.stats.lost.saturating_add(1);
     }
 
     /// 交来一帧画面。`changed` 表示画面和上一次交来的不同；`rtt_us` 是当前的往返时间估计。
@@ -1458,82 +1796,146 @@ impl MediaSender {
         {
             if let Some(k) = self.recent.pop_front() {
                 self.resent.retain(|(frame, _), _| *frame != k.frame);
+                #[cfg(feature = "network-trace")]
+                self.network.forget(k.frame);
             }
         }
-        let (lost, feedback) = std::mem::take(&mut self.notes);
         let key_pending = self.key_pending();
         let before = self.scale.permille();
-        let scale_permille = self.scale.decide(now, self.rate.rate_bps(), key_pending);
+        let scale_permille = self
+            .scale_rate(now)
+            .map_or(before, |rate| self.scale.decide(now, rate, key_pending));
         if scale_permille != before {
             self.event(format!(
                 "编码分辨率 {before}‰ → {scale_permille}‰：原尺寸关键帧按码率 {} kbps 估计送得完",
-                self.rate.rate_bps() / 1000
+                self.rate_bps() / 1000
             ));
         }
-        self.scale_up = false;
-        let interval_us = self.frame_interval(now);
+        // 保留所有请求到预算做好为止，开编和只读观察使用同一份需求。
+        let plan = self.frame_budget_at(now);
+        #[cfg(feature = "network-trace")]
+        if self.codec == Codec::H264 {
+            diag::event(
+                "rate.budget",
+                TraceKey::Frame(self.last_frame.wrapping_add(1).max(1)),
+                || {
+                    let proof = self.network.receipt(now);
+                    format!(
+                        "receipt_us={:?} delivered_bps={:?} train={:?} change_bytes={:?} \
+                         rate_age_us={:?} request_bps={} frame_bytes={}",
+                        proof.map(|r| r.at.micros()),
+                        proof.map(|r| r.delivered_bps),
+                        proof.map(|r| r.train),
+                        proof.map(|r| plan.change_bytes(r.support())),
+                        plan.rate_age_us,
+                        plan.inputs.link_bps,
+                        plan.frame.bytes,
+                    )
+                },
+            );
+        }
+        #[cfg(feature = "network-trace")]
+        diag::event(
+            "encoder.budget",
+            TraceKey::Frame(self.last_frame.wrapping_add(1).max(1)),
+            || {
+                format!(
+                    "rtt_us={rtt_us} scale_before={before} scale_after={scale_permille} \
+                        key_pending={key_pending} reference={} fps={} flight_bytes={} plan={plan:?}",
+                    self.reference.anchor(),self.fps(),self.in_flight(),
+                )
+            },
+        );
+
+        let (lost, feedback) = std::mem::take(&mut self.notes);
+        self.refresh = Refresh::default();
+        self.input_pending = false;
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
-            budget: self.budget_for(interval_us),
+            budget: plan.frame.bytes,
+            burst_limit: plan.burst_limit,
             lost,
             feedback,
             scale_permille,
             view: self.view,
-            rate_stale: self.rate_stale(now),
-            rate_bps: self.encoder_bps(),
-            link_bps: self.rate.rate_bps(),
+            rate_stale: plan.rate_stale(),
+            rate_bps: plan.encoder_bps,
+            link_bps: plan.inputs.link_bps,
             started: now,
-            interval_us,
+            interval_us: plan.interval_us,
         }
     }
 
-    /// 帧率上限对应的帧间隔（微秒）。
-    fn cap_interval_us(&self) -> u64 {
-        1_000_000 / u64::from(self.governor.fps().max(1))
+    /// 仅显式开启的 H.264 跟踪记录原包送达窗口。控制器仍处理原始报告。
+    pub fn observe_delivery(&mut self) {
+        if self.codec == Codec::H264 {
+            self.network.observe_delivery();
+            #[cfg(feature = "network-trace")]
+            self.network
+                .track_receipts(self.cfg.policy.rate_stale_after_us);
+        }
     }
 
-    /// 在 `now` 开始编的这一帧，预算按多长的帧间隔摊码率（微秒）。
-    ///
-    /// 照 WebRTC：每帧的大小目标按实测的输入帧率算，帧率上限只在没有数据时兜底
-    /// （`VideoStreamEncoder::GetInputFramerateFps`，交给编码器 `SetRates` 的 `framerate_fps`）。
-    /// 以前按帧率上限摊：真机上采集、编码每秒只出 14–24 帧（帧率上限 60），链路的四分之三以上根本没交给编码器，
-    /// 有动静时画面一直偏糊（`docs/research/H-hw-encoder-quality.md` 10.1 节 R6）。
-    /// - 离上一个发出去的帧过了多久，限在 [帧率上限的间隔, [`BUDGET_MAX_INTERVAL_US`]] 之间；
-    /// - 每帧往实测间隔走四分之一（平滑）：采集的间隔 16、33、50 ms 来回跳时，预算不跟着一帧一跳；
-    /// - 帧按帧率上限来时就是帧率上限的间隔，和原来逐字节相同。
-    fn frame_interval(&self, now: Time) -> u64 {
-        let floor = self.cap_interval_us();
-        let cap = BUDGET_MAX_INTERVAL_US.max(floor);
-        let gap = self
-            .sent_start
-            .map_or(floor, |t| now.since(t))
-            .clamp(floor, cap);
-        // 每次走差距的四分之一，向目标取整：上升、下降都正好收敛到目标
-        let prev = self.frame_interval_us;
-        let next = if gap >= prev {
-            prev.saturating_add((gap - prev).div_ceil(4))
-        } else {
-            prev - (prev - gap).div_ceil(4)
-        };
-        next.clamp(floor, cap)
+    /// 切路只隔离对照样本，主估计器与在途参考保持原逻辑。
+    pub fn delivery_path_changed(&mut self, now: Time) {
+        self.network.path_changed(now);
     }
 
-    /// 交给编码器的码率（bit/s）：按帧率上限摊的每帧预算乘回帧率（纠错、余量、排队的折扣都在里面）。
-    /// 编码器换算码率（硬件码控、大帧时限）用它；以前编码器拿“这一帧的预算 × 帧率上限”换算，
-    /// 预算按实际帧间隔放大、或者帧率降了档以后，那样算会把码率也放大。
-    fn encoder_bps(&self) -> u64 {
-        u64::try_from(self.budget_for(self.cap_interval_us()))
-            .unwrap_or(u64::MAX)
-            .saturating_mul(8)
-            .saturating_mul(u64::from(self.governor.fps().max(1)))
+    /// 只读对照，覆盖一轮往返，或足以观察既有最小包数的帧间隔。
+    #[must_use]
+    pub fn original_delivery(&self, now: Time, interval_us: u64) -> Option<delivery::Evidence> {
+        let minimum = interval_us.saturating_mul(u64::from(crate::framecc::MIN_ARRIVED_TO_RAISE));
+        self.network.delivery(
+            now,
+            self.rtt_us.max(minimum),
+            self.cfg.policy.rate_stale_after_us,
+        )
     }
 
-    /// 码率估计过期了：证实过、但已经超过策略的 `rate_stale_after_us` 没再证实。证实 = 接收端测到包串速率，
-    /// 或者送达速率到了估计的一半（链路真的在承载这个速率）。会话开头还没证实过的不算（起步码率怎么定是
-    /// 启动探测的事）。
-    fn rate_stale(&self, now: Time) -> bool {
-        self.rate_seen
-            .is_some_and(|t| now.since(t) > self.cfg.policy.rate_stale_after_us)
+    /// 此刻开编这帧会用的分配。只取本机实测，既不启动任务也不推进计时。
+    #[must_use]
+    pub fn frame_budget_at(&self, now: Time) -> budget::FrameBudget {
+        let mut plan = self.budget_inputs(now).allocate(
+            self.frame_interval_us,
+            self.sent_start.map(|at| now.since(at)),
+            self.network.rate_age_us(now),
+            self.cfg.policy,
+        );
+        // 上一独立帧尚未确认。提前编第一次输入只取一帧的份额，
+        // 继续按实际开编间隔统计，不能再次使用等待期间累积的预算。
+        if self.key_pending() && self.can_follow_repair(now) {
+            plan.borrow_one_frame();
+        } else if let Some(input) = self.borrowed_input() {
+            match self.refinement_window(now, input) {
+                Some(window) => plan.refine_within(window),
+                None => plan.borrow_one_frame(),
+            }
+        }
+        plan
+    }
+
+    fn receipt_wait(&self) -> flight::Wait {
+        let drain_bps = self
+            .last_observation()
+            .map(|o| u64::from(o.feedback.recv_bytes_per_s).saturating_mul(8))
+            .filter(|bps| *bps > 0)
+            .unwrap_or_else(|| self.rate_bps());
+        flight::Wait::new(self.cfg.deadline_us, self.rtt_us, drain_bps)
+    }
+
+    /// H.264 静默实验。调用方只在无输入、无编码和节奏器已空时询问。
+    /// 复用最短原片触发收端常规反馈。发出本身不能确认送达，也不能续期。
+    pub fn take_quiet_retry(&mut self, now: Time) -> Option<Outgoing> {
+        let first = self.flight.frames().next()?;
+        let tail = self.recent.back()?;
+        if first.id != tail.frame || first.requested.is_some() || first.progress.is_some() {
+            return None;
+        }
+        let id = self.quiet_fragment(now, 0)?;
+        if self.resent.contains_key(&id) {
+            return None;
+        }
+        self.enqueue_quiet(now, id)
     }
 
     /// 迟迟等不到反馈的帧按丢失处理。会话循环每一轮都要调用（不能只在编下一帧时检查）：
@@ -1543,26 +1945,16 @@ impl MediaSender {
     /// 时限里加上这一帧按接收端实际收的速度传完要多久：
     /// 窄带宽上一个大关键帧要传一两秒，按固定时限判丢会重发新的关键帧，越堵越多，画面始终出不来。
     pub fn expire_unacked(&mut self, now: Time) {
+        self.expire_unacked_with(now, |_| {});
+    }
+
+    /// 只报告本次实际到期的身份。等待到期不代表对方没有显示。
+    pub fn expire_unacked_with(&mut self, now: Time, mut settled: impl FnMut(Settlement)) {
         self.touch(now);
-        let rtt_us = self.rtt_us;
-        let ack_timeout = self
-            .cfg
-            .deadline_us
-            .saturating_add(rtt_us.saturating_mul(2))
-            .saturating_add(60_000);
-        let drain_bps = self
-            .last_obs
-            .map(|o| u64::from(o.feedback.recv_bytes_per_s).saturating_mul(8))
-            .filter(|bps| *bps > 0)
-            .unwrap_or_else(|| self.rate.rate_bps())
-            .max(MIN_DRAIN_BPS);
-        while let Some((id, at, bytes)) = self.unacked.front().copied() {
-            let transfer_us = bytes.saturating_mul(8_000_000) / drain_bps;
-            if now.since(at) < ack_timeout.saturating_add(transfer_us) {
-                break;
-            }
-            self.unacked.pop_front();
-            self.lost(id);
+        let wait = self.receipt_wait();
+        while let Some(event) = self.flight.expire_first(now, wait) {
+            self.apply_settlement(now, event);
+            settled(event);
         }
     }
 
@@ -1602,6 +1994,9 @@ impl MediaSender {
         if self.probing.take().is_some() {
             self.idle_verdict(ProbeVerdict::Aborted, "又开始发帧了，结果不用");
         }
+        if self.codec == Codec::H264 && hint.is_some() {
+            self.inter_cost.observe(encoded.key, encode_us);
+        }
         self.governor.on_frame(
             now,
             encode_us,
@@ -1638,7 +2033,7 @@ impl MediaSender {
             let size =
                 FrameHeader::parse(&encoded.payload).map_or((0, 0), |(h, _)| (h.width, h.height));
             // 节奏器发这一帧的速率：送达速度接近它时只说明链路“至少这么快”
-            let paced = self.rate.pacing_bps().filter(|_| self.reports);
+            let paced = self.network.rates().pacing_bps.filter(|_| self.reports);
             self.scale.on_keyframe(
                 job.scale_permille,
                 u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
@@ -1659,6 +2054,27 @@ impl MediaSender {
             .saturating_sub(VIDEO_HEADER_LEN)
             // 按较长的 RS 校验分片头留出空间（异或的短 2 字节，不另算）
             .saturating_sub(RS_PARITY_PREFIX);
+        let floor = self.fec_permille();
+        let protected = self.fec == Fec::Rs
+            && job.burst_limit.is_some()
+            && !encoded.key
+            && self.codec == Codec::H264;
+        let dependent = protected && self.awaiting_borrowed_input();
+        let (max, ratio) = if protected {
+            let loss = self
+                .last_observation()
+                .map_or(0, |obs| obs.feedback.loss_permille);
+            // 预算在开编时锁定。只有发布时仍依赖未结算的提前输入，
+            // 才改变本帧分片形状。其余沿用原先的输入纠错比例。
+            if dependent {
+                protection::input_layout(encoded.payload.len(), max, loss, floor)
+            } else {
+                let data = encoded.payload.len().div_ceil(max.max(1)).max(1);
+                (max, protection::input_redundancy(data, loss, floor))
+            }
+        } else {
+            (max, floor)
+        };
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
@@ -1676,10 +2092,15 @@ impl MediaSender {
             });
         }
         let parity = match self.fec {
-            Fec::Xor => parity_for(&packets, self.fec_permille()),
-            Fec::Rs => rs_parity_for(&packets, self.fec_permille()),
+            Fec::Xor => parity_for(&packets, ratio),
+            Fec::Rs => rs_parity_for(&packets, ratio),
         };
         packets.extend(parity);
+        let request = if dependent && self.reports {
+            reports::REQUEST_CONFIRMATION
+        } else {
+            0
+        };
         let out: Vec<Outgoing> = packets
             .into_iter()
             .map(|p| {
@@ -1687,15 +2108,36 @@ impl MediaSender {
                 p.header.encode(&mut body);
                 body.bytes(&p.data);
                 Outgoing {
-                    flags: if p.parity { FLAG_PARITY } else { 0 },
+                    flags: request | if p.parity { FLAG_PARITY } else { 0 },
                     body: body.into_vec(),
                     kind: PacketKind::Media,
                     fragment: Some((p.header.frame_id, p.header.frag_index)),
                 }
             })
             .collect();
+        // 仅当唯一判丢的是紧邻的同源帧时，才有可能凭迟到的肯定回执
+        // 证明上一次独立帧修复多余。不能据此撤销修复或确认新参考。
+        let idle_repair = self.codec == Codec::H264
+            && encoded.key
+            && job.lost.as_slice() == [self.last_frame]
+            && hint.is_some_and(Hint::same_as_previous);
+        #[cfg(feature = "network-trace")]
+        self.network.publish(frame_id, data_count);
         self.recent.push_back(Kept {
             frame: frame_id,
+            input: job.frame_input(encoded.key, hint),
+            following: if idle_repair {
+                FollowingCapture::AwaitingReceipt(self.last_frame)
+            } else if !encoded.key
+                && job.burst_limit.is_some()
+                && self.last_frame == self.reference.anchor()
+            {
+                // 这项任务已在开编时取得额度。编码期间的确认可以结清旧参考，
+                // 不能结清还没发布的新帧。后续受限任务也不会再次借用。
+                FollowingCapture::Borrowed
+            } else {
+                FollowingCapture::WaitForAck
+            },
             published: now,
             bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
@@ -1703,12 +2145,12 @@ impl MediaSender {
         });
         self.last_frame = frame_id;
         if encoded.key {
-            self.last_key = frame_id;
+            self.reference.publish_key(frame_id);
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
         let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
-        self.unacked
-            .push_back((frame_id, now, u64::try_from(wire_total).unwrap_or(u64::MAX)));
+        self.flight
+            .publish(frame_id, now, u64::try_from(wire_total).unwrap_or(u64::MAX));
         self.stats.frames = self.stats.frames.saturating_add(1);
         self.stats.video_bytes = self
             .stats
@@ -1720,6 +2162,45 @@ impl MediaSender {
             .wire_bytes
             .saturating_add(u64::try_from(wire).unwrap_or(u64::MAX));
         Ok(out)
+    }
+
+    /// 仅结算本会话显式请求的 H.264 增量帧。没有新的包测量，不能刷新估计器。
+    pub fn on_delivery_confirmation(&mut self, now: Time, body: &[u8]) -> Result<Feedback, Error> {
+        self.on_delivery_confirmation_with(now, body, |_| {})
+    }
+
+    /// 只观察补确认实际结算的帧，不产生新的链路采样。
+    pub fn on_delivery_confirmation_with(
+        &mut self,
+        now: Time,
+        body: &[u8],
+        settled: impl FnMut(Settlement),
+    ) -> Result<Feedback, Error> {
+        let receipt = reports::decode_confirmation(body)?;
+        let requested = self.codec == Codec::H264
+            && self.reports
+            && self.recent.iter().any(|k| {
+                k.frame == receipt.floor
+                    && k.packets
+                        .first()
+                        .is_some_and(|p| p.flags & reports::REQUEST_CONFIRMATION != 0)
+            });
+        if !requested {
+            return Err(Error::Inconsistent("补确认没有对应的在途请求"));
+        }
+        // 补确认只能解除等待。任何未确认的前序帧仍由普通反馈或自己的期限结算。
+        if self
+            .flight
+            .frames()
+            .any(|f| f.id <= receipt.floor && !receipt.confirms(f.id))
+        {
+            return Err(Error::Inconsistent("补确认没有覆盖未结算的前序帧"));
+        }
+        if self.flight.contains(receipt.floor) {
+            self.touch(now);
+            self.acknowledge(now, &receipt, settled);
+        }
+        Ok(receipt)
     }
 
     /// 统一处理 Control 通道：先完整校验外层，再且仅再消费一次原反馈。
@@ -1734,7 +2215,14 @@ impl MediaSender {
         use crate::stage_feedback::{Envelope, CONTROL_FLAG};
         if flags == 0 {
             return Ok(ControlFeedback {
-                network: Some(self.on_feedback_datagram(now, payload)?),
+                effect: FeedbackEffect::Network(self.on_feedback_datagram(now, payload)?),
+                stage: StageDisposition::Absent,
+            });
+        }
+        if flags == reports::DELIVERY_ONLY {
+            self.on_delivery_confirmation(now, payload)?;
+            return Ok(ControlFeedback {
+                effect: FeedbackEffect::DeliveryOnly,
                 stage: StageDisposition::Absent,
             });
         }
@@ -1751,138 +2239,113 @@ impl MediaSender {
             StageDisposition::Ignored
         } else {
             match latest.observe(now, envelope.record, envelope.report_age) {
-                Ok(true) => StageDisposition::Accepted,
+                Ok(true) => {
+                    if let Some(ring) = &mut self.stage_identities {
+                        ring.accepted(envelope.record, now);
+                    }
+                    StageDisposition::Accepted
+                }
                 Ok(false) => StageDisposition::Ignored,
                 Err(_) => StageDisposition::Rejected,
             }
         };
-        Ok(ControlFeedback { network, stage })
+        Ok(ControlFeedback {
+            effect: network.map_or(FeedbackEffect::StageOnly, FeedbackEffect::Network),
+            stage,
+        })
     }
 
     /// 收到一个反馈数据报。返回要重传的分片。
     pub fn on_feedback_datagram(&mut self, now: Time, buf: &[u8]) -> Result<Vec<Outgoing>, Error> {
+        self.on_feedback_with_repairs(now, buf, |_| {})
+    }
+
+    /// 处理相同的反馈，并按原请求顺序观察逐片补发决定。回调不能修改决定。
+    pub fn on_feedback_with_repairs(
+        &mut self,
+        now: Time,
+        buf: &[u8],
+        observe: impl FnMut(repair::Decision),
+    ) -> Result<Vec<Outgoing>, Error> {
+        self.on_numbered_feedback(now, buf, None, observe)
+    }
+
+    /// H.264 实验。只有校验通过的网络回报才能更新发送端的序号历史。
+    pub fn on_numbered_feedback(
+        &mut self,
+        now: Time,
+        buf: &[u8],
+        history: Option<(&mut repair::HeadGap, u32)>,
+        observe: impl FnMut(repair::Decision),
+    ) -> Result<Vec<Outgoing>, Error> {
+        self.on_numbered_feedback_with(now, buf, history, observe, |_| {})
+    }
+
+    /// 同一次反馈的补片与帧结算各有独立只读观察口。拒绝报文不会重放旧结果。
+    pub fn on_numbered_feedback_with(
+        &mut self,
+        now: Time,
+        buf: &[u8],
+        history: Option<(&mut repair::HeadGap, u32)>,
+        observe: impl FnMut(repair::Decision),
+        settled: impl FnMut(Settlement),
+    ) -> Result<Vec<Outgoing>, Error> {
+        let input = feedback_in::FeedbackIn::decode(buf, self.reports, self.probe_ids)?;
+        #[cfg(feature = "network-trace")]
+        diag::event("feedback.accept", TraceKey::None, || {
+            format!(
+                "feedback={:?} extension={:?} requests={} rtt_us={} before_bps={} flight_bytes={}",
+                input.feedback,
+                input.extension,
+                input.requests.len(),
+                self.rtt_us,
+                self.rate_bps(),
+                self.in_flight()
+            )
+        });
+
         self.touch(now);
-        let (feedback, ext, nacks, report) = if self.reports {
-            let (f, n, r) = decode_feedback_v2(buf)?;
-            (f, Extension::default(), n, r)
-        } else if self.probe_ids {
-            // 带组号的探测结果只给运行中探测用，发送端已经不发运行中探测：解开、不用
-            let ((f, e, n), _probe) = decode_feedback_ids(buf)?;
-            (f, e, n, None)
-        } else {
-            let (f, e, n) = decode_feedback(buf)?;
-            (f, e, n, None)
-        };
-        if let Some(report) = report {
-            let results = self.history.resolve(&report);
-            self.rate.on_report(now, &results, self.rtt_us);
-            self.drain_notes(now);
-            self.take_probe_results(now);
-        }
-        self.observe(now, &feedback, ext);
-        // 容量测量已由估计器处理；先执行真实 ACK/loss，再决定本次触发是否获准探测。
-        if let Some(bound) = self.rate.take_frame_bound() {
-            self.on_frame_bound(now, bound);
-        }
-        // 整帧重传（接收端一个分片都没收到这一帧）：展开成这一帧的全部数据分片，按同样的规则补发
-        let nacks: Vec<(u32, u16)> = nacks
-            .iter()
-            .flat_map(|&(frame, frag)| {
-                let count = if frag == WHOLE_FRAME {
-                    self.recent
-                        .iter()
-                        .find(|k| k.frame == frame)
-                        .map_or(0, |k| k.packets.len())
-                } else {
-                    0
-                };
-                let all = (0..count).map(move |i| (frame, u16::try_from(i).unwrap_or(u16::MAX)));
-                let one = (frag != WHOLE_FRAME).then_some((frame, frag));
-                one.into_iter().chain(all)
-            })
-            .collect();
-        // 新反馈格式里的进度标记（不是重传请求）：这一帧到的分片比上次多了，说明它还在路上、在进展
-        type Marks = Vec<(u32, u16)>;
-        let (marks, nacks): (Marks, Marks) = nacks
-            .into_iter()
-            .partition(|(_, frag)| self.probe_ids && *frag != WHOLE_FRAME && frag & PROGRESS != 0);
-        let mut alive: Vec<u32> = Vec::new();
-        for (frame, mark) in marks {
-            let arrived = mark & (PROGRESS - 1);
-            if self.progress.get(&frame).is_none_or(|seen| arrived > *seen) {
-                self.progress.insert(frame, arrived);
-                alive.push(frame);
+        let update = self
+            .network
+            .feedback(now, input.arrivals.as_ref(), self.rtt_us);
+        self.apply_feedback(now, &input.feedback, input.extension, update, settled);
+        let requests = repair::Requests::split(&input.requests, self.probe_ids, &self.recent);
+        self.flight
+            .report(now, &requests.progress, &requests.missing);
+        Ok(self.plan_repairs(now, &input.feedback, &requests, history, observe))
+    }
+
+    fn plan_repairs(
+        &mut self,
+        now: Time,
+        feedback: &Feedback,
+        requests: &repair::Requests,
+        history: Option<(&mut repair::HeadGap, u32)>,
+        observe: impl FnMut(repair::Decision),
+    ) -> Vec<Outgoing> {
+        let mut round = repair::Round::new(
+            now,
+            self.rate_bps(),
+            self.rtt_us,
+            u64::from(feedback.queue_delay_us),
+        );
+        let inventory = self.repair_inventory();
+        if self.codec == Codec::H264 && self.reports {
+            if let Some((gap, seq)) = history {
+                gap.consider(seq, feedback.floor, requests, &inventory, &mut round);
             }
         }
-        self.progress
-            .retain(|frame, _| self.unacked.iter().any(|(id, _, _)| id == frame));
-        // 在进展的帧，和接收端还在要重传的帧：不能按超时判丢（判丢就要重发关键帧），也继续算在途（拦着新帧）。
-        for (id, at, _) in &mut self.unacked {
-            if alive.contains(id) || nacks.iter().any(|(frame, _)| frame == id) {
-                *at = now;
-            }
-        }
-        let mut out = Vec::new();
-        // 一轮重传不超过约两个反馈间隔能送完的量：一次全部补发会再次挤爆瓶颈的缓冲区，
-        // 又丢一大半（窄带宽上大关键帧就是这样反复丢、半天收不齐）。没补到的下一轮还会再要。
-        let allowance = self.rate.rate_bps().saturating_mul(RESEND_WINDOW_US) / 8_000_000;
-        let mut resent_bytes = 0u64;
+        let plan = round.plan(&requests.missing, &inventory, observe);
         self.stats.nack_requests = self
             .stats
             .nack_requests
-            .saturating_add(u32::try_from(nacks.len()).unwrap_or(u32::MAX));
-        for (i, (frame, frag)) in nacks.iter().copied().enumerate() {
-            if resent_bytes >= allowance.max(1) {
-                // 有要补的分片这一轮发不出去：网络受限。只是“接收端在要重传”不算：要补的马上就发了，发送端没被拦着；
-                // 而且现在的重传请求在一次延迟尖峰里就会发（按第一片到达计时），算上的话尖峰一来就退出应用受限、
-                // 同一份反馈的高读数接着把码率打到底——实测 wifi-light 2 秒后最低 175 kbps（不算是 23.9 Mbps）
-                self.net_event(now, NetCause::ResendCapped);
-                self.stats.resend_capped = self
-                    .stats
-                    .resend_capped
-                    .saturating_add(u32::try_from(nacks.len() - i).unwrap_or(u32::MAX));
-                break;
-            }
-            // 这个分片上次实际发出的时间（原包或重传）：`None` 是还在节奏器里排队（原包没发、
-            // 或上一份重传没发），不再排一份。发出之后，要等它排完队、到达、接收端再报告，才算真的
-            // 又丢了：往返时间加上当前排队延迟（从实际发出算起）。
-            let kept = self.recent.iter().find(|k| k.frame == frame);
-            let last_sent = match self.resent.get(&(frame, frag)) {
-                Some(state) => *state,
-                None => kept.and_then(|k| k.sent.get(usize::from(frag)).copied().flatten()),
-            };
-            let packet = kept.and_then(|k| k.packets.get(usize::from(frag)));
-            let again = match last_sent {
-                None => {
-                    self.stats.resend_unsent = self.stats.resend_unsent.saturating_add(1);
-                    false
-                }
-                Some(at) if now.since(at) < self.resend_after_us() => {
-                    self.stats.resend_skipped = self.stats.resend_skipped.saturating_add(1);
-                    false
-                }
-                Some(_) => true,
-            };
-            if let Some(packet) = packet.filter(|_| again) {
-                resent_bytes = resent_bytes
-                    .saturating_add(u64::try_from(packet.body.len()).unwrap_or(u64::MAX));
-                out.push(Outgoing {
-                    kind: PacketKind::Retransmit,
-                    ..packet.clone()
-                });
-                self.resent.insert((frame, frag), None);
-            }
+            .saturating_add(u32::try_from(requests.missing.len()).unwrap_or(u32::MAX));
+        let selected = plan.commit(&mut self.resent, &mut self.stats);
+        // 只有确实被额度挡住才退出应用受限，收到 NACK 本身不能证明拥塞。
+        if selected.capped {
+            self.net_event(now, NetCause::ResendCapped);
         }
-        self.stats.retransmitted = self
-            .stats
-            .retransmitted
-            .saturating_add(u32::try_from(out.len()).unwrap_or(u32::MAX));
-        let wire: usize = out.iter().map(|o| o.body.len()).sum();
-        self.stats.wire_bytes = self
-            .stats
-            .wire_bytes
-            .saturating_add(u64::try_from(wire).unwrap_or(u64::MAX));
-        Ok(out)
+        selected.packets
     }
 
     /// 记一条决定（最多攒 64 条，会话每秒取走），时间是最近一次交进来的时间（见 `clock`）。
@@ -1900,23 +2363,15 @@ impl MediaSender {
     /// 把估计器刚产生的说明（容量升降的原因）连同产生的时间 `now` 收进决定表：每次调用估计器之后立刻取，
     /// 时间才是它发生的时刻，不是会话每秒取走的时刻。
     fn drain_notes(&mut self, now: Time) {
-        for note in self.rate.take_notes() {
+        for note in self.network.take_notes() {
             self.events.push((now, note));
         }
-    }
-
-    /// 同一个分片两次重传至少隔多久：往返时间加上最近报告的排队延迟。
-    fn resend_after_us(&self) -> u64 {
-        let queue = self
-            .last_obs
-            .map_or(0, |o| u64::from(o.feedback.queue_delay_us));
-        self.rtt_us.saturating_add(queue).max(1)
     }
 
     /// 还没确认的字节数。
     #[must_use]
     pub fn in_flight(&self) -> u64 {
-        self.unacked.iter().map(|(_, _, bytes)| *bytes).sum()
+        self.flight.frames().map(|f| f.body_bytes).sum()
     }
 
     /// 取走这段时间里各个模块的决定和原因（码率、帧率、编码分辨率、网络画像），诊断日志用。
@@ -1937,13 +2392,13 @@ impl MediaSender {
 
     /// 取走最近测完的帧和探测组（码率控制的每次测量，会话记录用，见 [`crate::estimator::FrameMeasure`]）。
     pub fn take_measures(&mut self) -> Vec<crate::estimator::FrameMeasure> {
-        self.rate.take_measures()
+        self.network.take_measures()
     }
 
     /// 带宽估计器的名字。
     #[must_use]
     pub fn estimator(&self) -> &'static str {
-        self.rate.name()
+        self.network.name()
     }
 
     /// 码率控制现在处于哪个状态。frame-v1 没有显式状态机，一律 [`crate::estimator::RateState::Tracking`]
@@ -1956,13 +2411,9 @@ impl MediaSender {
     /// 最近一次交给估计器的观测（特征记录用）。
     #[must_use]
     pub const fn last_observation(&self) -> Option<Observation> {
-        self.last_obs
+        self.network.last_observation()
     }
 
-    /// 每帧字节预算：码率摊到每帧，打一个折扣给重传和控制消息留余量。
-    ///
-    /// 排队延迟越接近目标（[`QUEUE_TARGET_US`]），预算越小：一帧要在目标时间内送到，已经排着的
-    /// 时间要扣掉。这样排队刚开始涨，下一帧就先变小，不用等码率调下来。最少保留四分之一。
     /// 纠错冗余比例（千分比）：画像给的值和按实测丢包率算的取大。
     ///
     /// 实测（2026-11-23，用户日志）：往返短时选“稳定”画像，纠错是 0，丢一个包就要等一个往返重传，
@@ -1970,44 +2421,39 @@ impl MediaSender {
     /// （丢包低于 1% 时不加，最多 33%），大部分丢包当场补回，不用等重传。
     #[must_use]
     pub fn fec_permille(&self) -> u16 {
-        let loss = self.last_obs.map_or(0, |o| o.feedback.loss_permille);
-        let adaptive = if loss < FEC_FROM_LOSS_PERMILLE {
-            0
-        } else {
-            loss.saturating_mul(3).clamp(100, FEC_MAX_PERMILLE)
-        };
-        self.rate.profile().fec_permille.max(adaptive)
+        budget::fec_permille(
+            self.network.profile().fec_permille,
+            self.last_observation().map(|o| o.feedback),
+        )
     }
 
+    fn budget_inputs(&self, now: Time) -> budget::Inputs {
+        budget::Inputs {
+            link_bps: self.network.encoding_bps_at(now),
+            fps: u64::from(self.governor.fps().max(1)),
+            profile: *self.network.profile(),
+            feedback: self.last_observation().map(|o| o.feedback),
+        }
+    }
+
+    // 在途下限沿用上一帧已发布的间隔，不能预支下一帧的额度。
     fn frame_budget(&self) -> usize {
-        self.budget_for(self.frame_interval_us)
-    }
-
-    /// 帧间隔按 `interval_us`（微秒，见 [`Self::frame_interval`]）摊码率的每帧预算。
-    fn budget_for(&self, interval_us: u64) -> usize {
-        // 按丢包额外加的纠错分片也占带宽：编码预算按比例让出来
-        // （画像本身带的纠错已经算在它的预算折扣 safety_permille 里，不重复扣）
-        let fec = u64::from(
-            self.fec_permille()
-                .saturating_sub(self.rate.profile().fec_permille),
-        );
-        // 帧按帧率上限来时和原来一样按上限摊（逐字节相同）；来得稀时按实际间隔摊
-        let per_frame = if interval_us <= self.cap_interval_us() {
-            self.rate.rate_bps() / 8 / u64::from(self.governor.fps().max(1))
-        } else {
-            self.rate.rate_bps().saturating_mul(interval_us) / 8_000_000
-        };
-        let per_frame = per_frame.saturating_mul(1000) / (1000 + fec);
-        let budget =
-            per_frame.saturating_mul(u64::from(self.rate.profile().safety_permille)) / 1000;
-        let queue = u64::from(self.last_obs.map_or(0, |o| o.feedback.queue_delay_us));
-        let left = QUEUE_TARGET_US
-            .saturating_sub(queue)
-            .max(QUEUE_TARGET_US / 4);
-        usize::try_from(budget.saturating_mul(left) / QUEUE_TARGET_US).unwrap_or(usize::MAX)
+        self.budget_inputs(self.clock)
+            .share(self.frame_interval_us)
+            .bytes
     }
 
     fn observe(&mut self, now: Time, feedback: &Feedback, ext: Extension) {
+        self.commit_observation(now, feedback, ext, |_| {});
+    }
+
+    fn commit_observation(
+        &mut self,
+        now: Time,
+        feedback: &Feedback,
+        ext: Extension,
+        settled: impl FnMut(Settlement),
+    ) {
         let limit = self.send_limit(now);
         let obs = Observation {
             feedback: *feedback,
@@ -2016,66 +2462,75 @@ impl MediaSender {
             in_flight: self.in_flight(),
             limit,
         };
+        // 先记下在途期间的损失。同一份反馈可以同时结束这幅关键帧。
+        if self.codec == Codec::H264 && self.key_pending() && feedback.loss_permille != 0 {
+            self.scale.note_key_loss();
+        }
+        self.observe_probes(now, feedback.loss_permille, ext.train_bytes_per_s);
+        self.network.observe(now, obs);
+        // 取证必须在移除在途帧之前，恢复判断必须在结算之后。
+        let delivered = self.latest_idle_delivery(now, feedback);
+        self.acknowledge(now, feedback, settled);
+        self.adapt_profile(feedback.loss_permille);
+        self.restore_idle(now, delivered);
+        #[cfg(feature = "network-trace")]
+        diag::event("feedback.policy", TraceKey::None, || {
+            format!(
+                "loss_permille={} queue_us={} target_bps={} fps={} fec_permille={} \
+                    flight_bytes={} reference={} scale_permille={} next_probe_us={:?}",
+                feedback.loss_permille,
+                feedback.queue_delay_us,
+                self.rate_bps(),
+                self.fps(),
+                self.fec_permille(),
+                self.in_flight(),
+                self.reference.anchor(),
+                self.scale.permille(),
+                self.next_probe.map(Time::micros),
+            )
+        });
+    }
+
+    fn observe_probes(&mut self, now: Time, loss_permille: u16, train_bytes_per_s: u32) {
         // 还没开始起步探测就看到明显丢包：不探（有丢包的链路上探测结果不准，码率一下提上去之后在丢包里来回降：
         // 微软轨迹 ms-02560，8 Mbps、12% 随机丢包，卡顿 0 → 3 次）
         if self.start_probe.is_some_and(|p| p.started.is_none())
-            && feedback.loss_permille >= FEC_FROM_LOSS_PERMILLE
+            && loss_permille >= FEC_FROM_LOSS_PERMILLE
         {
             self.start_probe = None;
             self.event(format!(
                 "不做起步探测：有丢包（{}‰），按画面流量慢慢升码率",
-                feedback.loss_permille
+                loss_permille
             ));
         }
         // 起步探测有了结果（画面照常在发：反馈里的包串速率可能是帧的，见 start_probe_result）
-        if self.start_probe.is_some_and(|p| p.started.is_some()) && ext.train_bytes_per_s > 0 {
-            self.start_probe_result(now, u64::from(ext.train_bytes_per_s).saturating_mul(8));
+        if self.start_probe.is_some_and(|p| p.started.is_some()) && train_bytes_per_s > 0 {
+            self.start_probe_result(now, u64::from(train_bytes_per_s).saturating_mul(8));
         }
         // 静止时的探测有了结果（探测之后没发过帧：这个包串速率就是探测组的）
-        if self
-            .probing
-            .take_if(|_| ext.train_bytes_per_s > 0)
-            .is_some()
-        {
-            let capacity = u64::from(ext.train_bytes_per_s).saturating_mul(8);
+        if self.probing.take_if(|_| train_bytes_per_s > 0).is_some() {
+            let capacity = u64::from(train_bytes_per_s).saturating_mul(8);
             self.idle_verdict(
                 ProbeVerdict::Confirmed,
                 &format!("测得 {} kbps，链路没有明显变差，码率不变", capacity / 1000),
             );
         }
-        let delivered_bps = u64::from(feedback.recv_bytes_per_s).saturating_mul(8);
-        if ext.train_bytes_per_s > 0 || delivered_bps.saturating_mul(2) >= self.rate.rate_bps() {
-            self.rate_seen = Some(now);
-        }
-        self.last_obs = Some(obs);
-        let delivered = self.latest_idle_delivery(now, feedback);
-        self.acknowledge(now, feedback);
-        self.adapt_profile(feedback.loss_permille);
+    }
+
+    fn restore_idle(&mut self, now: Time, delivered: Option<(u64, u64)>) {
         // 画面停下了：半分辨率时在后台送原尺寸的关键帧（补清晰）
         let key_pending = self.key_pending();
         if self
             .scale
-            .on_idle_with_receipt(now, self.rate.rate_bps(), key_pending, delivered)
+            .on_idle_with_receipt(now, self.rate_bps(), key_pending, delivered)
         {
-            self.scale_up = true;
+            self.refresh.restore = true;
             self.event("编码分辨率升回原尺寸：画面停下了，后台送原尺寸关键帧".to_owned());
         }
     }
 
-    /// 会话开始时按往返时间选的画像不知道是不是 Wi-Fi：往返短就选“稳定”（不带纠错、把 2% 丢包当拥塞）。
-    /// 连续两次反馈都有 1% 以上的丢包，说明是会随机丢包的链路（多半是 Wi-Fi），改用“无线”画像。
-    /// 只往宽容的方向换一次，不来回切。
     fn adapt_profile(&mut self, loss_permille: u16) {
-        if self.rate.profile().name != Profile::STABLE.name {
-            return;
-        }
-        self.lossy_feedbacks = if loss_permille >= FEC_FROM_LOSS_PERMILLE {
-            self.lossy_feedbacks.saturating_add(1)
-        } else {
-            0
-        };
-        if self.lossy_feedbacks >= 2 {
-            self.rate.set_profile(Profile::WIRELESS);
+        if self.network.observe_loss(loss_permille) {
             self.stats.profile_switches = self.stats.profile_switches.saturating_add(1);
             self.event(format!(
                 "网络画像 稳定 → 无线：连续两次反馈丢包 ≥ {}‰（这次 {loss_permille}‰），加纠错、随机丢包不再降码率",
@@ -2100,10 +2555,10 @@ impl MediaSender {
         {
             return None;
         }
-        let &(id, _, _) = self.unacked.back()?;
+        let id = self.flight.frames().next_back()?.id;
         let kept = self.recent.back()?;
         if id != feedback.floor
-            || id == self.last_key
+            || id == self.reference.anchor()
             || kept.frame != id
             || kept.sent.iter().any(Option::is_none)
         {
@@ -2112,27 +2567,44 @@ impl MediaSender {
         Some((kept.bytes, now.since(kept.published)))
     }
 
-    fn acknowledge(&mut self, now: Time, feedback: &Feedback) {
+    fn acknowledge(&mut self, now: Time, feedback: &Feedback, mut settled: impl FnMut(Settlement)) {
+        if let Some(latest) = self.recent.back_mut() {
+            if let FollowingCapture::AwaitingReceipt(id) = latest.following {
+                if feedback.confirms(id) {
+                    latest.following = FollowingCapture::IdleRepair;
+                }
+            }
+        }
         match self.encoder.as_mut() {
             Some(encoder) => encoder.on_feedback(feedback.floor, feedback.delivered),
             None => self.notes.1 = Some((feedback.floor, feedback.delivered)),
         }
-        while let Some((id, _, _)) = self.unacked.front().copied() {
-            if id > feedback.floor {
-                break;
+        while let Some(event) = self.flight.settle_first(feedback) {
+            self.apply_settlement(now, event);
+            settled(event);
+        }
+    }
+
+    fn apply_settlement(&mut self, now: Time, event: Settlement) {
+        use reference::Intent;
+        let intent = self.reference.assess(event);
+        if event.result != Outcome::Delivered {
+            if let Some(ring) = &mut self.stage_identities {
+                ring.cancel(event.id);
             }
-            self.unacked.pop_front();
-            let delivered = feedback.confirms(id);
-            if !delivered {
-                self.lost(id);
+        }
+        if matches!(intent, Intent::RecoverAbandoned | Intent::RecoverUnverified) {
+            self.notify_reference_recovery(event.id);
+        }
+        // 到期没有收到控制报，不能结束关键帧送达测量。
+        if event.result == Outcome::Unconfirmed {
+            return;
+        }
+        if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == event.id) {
+            if event.result == Outcome::Delivered {
+                self.scale.on_key_delivered(now.since(sent), self.rtt_us);
             }
-            // 关键帧送到了：从发出到确认用了多久，是这条链路真实速度的直接测量（见 crate::scale）
-            if let Some((_, sent)) = self.key_sent.filter(|(key, _)| *key == id) {
-                if delivered {
-                    self.scale.on_key_delivered(now.since(sent), self.rtt_us);
-                }
-                self.key_sent = None;
-            }
+            self.key_sent = None;
         }
     }
 }
@@ -2244,7 +2716,9 @@ impl DecodeWorker {
 /// 或者解码器放在别的线程（[`MediaReceiver::detached`]），[`MediaReceiver::on_datagram_deferred`]
 /// 交出解码任务，由 [`DecodeWorker`] 在解码线程上执行。
 pub struct MediaReceiver {
-    rgb_hints: bool,
+    rgb_hints: Option<crate::temporal::ProofFormat>,
+    confirmation_requested: Option<u32>,
+    rgb_reference: Option<(u32, (u16, u16))>,
     decoder: Option<Box<dyn VideoDecoder>>,
     reassembler: Reassembler,
     tracker: DelayTracker,
@@ -2285,7 +2759,9 @@ impl MediaReceiver {
     pub fn detached(now: Time, deadline_us: u64) -> Self {
         Self {
             decoder: None,
-            rgb_hints: false,
+            rgb_hints: None,
+            confirmation_requested: None,
+            rgb_reference: None,
             reassembler: Reassembler::new(deadline_us, 16),
             tracker: DelayTracker::new(now),
             metrics: ReceiverMetrics::new(),
@@ -2312,7 +2788,15 @@ impl MediaReceiver {
 
     /// 只在双方已选用 H.264 紧凑帧头的实验中打开。默认仍严格按原帧头解析。
     pub fn enable_rgb_hints(&mut self) {
-        self.rgb_hints = true;
+        self.enable_rgb_format(crate::temporal::ProofFormat::Motion);
+    }
+
+    /// 仿真在收发两端显式选择相同的证明格式。切换时不能沿用旧会话尺寸。
+    pub fn enable_rgb_format(&mut self, format: crate::temporal::ProofFormat) {
+        if self.rgb_hints != Some(format) {
+            self.rgb_reference = None;
+            self.rgb_hints = Some(format);
+        }
     }
 
     /// 最近显示的画面。
@@ -2348,6 +2832,20 @@ impl MediaReceiver {
         flags: u8,
         body: &[u8],
     ) -> Result<Option<Shown<'_>>, Error> {
+        self.on_datagram_observed(now, send_time, seq, flags, body, |_, _, _, _| {})
+    }
+
+    /// 每张有像素输出的图都按解码顺序交给重建器，包括连带释放的中间帧。
+    /// 回调不代表显示。只有返回的最后一张图可提交显示和计时。
+    pub fn on_datagram_observed(
+        &mut self,
+        now: Time,
+        send_time: Time,
+        seq: u32,
+        flags: u8,
+        body: &[u8],
+        mut decoded: impl FnMut(u32, bool, Option<Hint>, &Screen),
+    ) -> Result<Option<Shown<'_>>, Error> {
         let jobs = self.assemble(now, send_time, seq, flags, body)?;
         if jobs.is_empty() {
             return Ok(None);
@@ -2368,7 +2866,8 @@ impl MediaReceiver {
                 Ok(picture) => {
                     self.decoded = Some(job.frame_id);
                     self.log.delivered(job.frame_id);
-                    if picture.is_some() {
+                    if let Some(screen) = picture {
+                        decoded(job.frame_id, job.header.key, job.hint, screen);
                         self.stats.decoded = self.stats.decoded.saturating_add(1);
                         shown = Some((job.frame_id, job.header.key, job.hint));
                     }
@@ -2457,6 +2956,10 @@ impl MediaReceiver {
             parity: flags & FLAG_PARITY != 0,
             data: r.rest().to_vec(),
         };
+        let requested = (self.rgb_hints.is_some()
+            && self.reports
+            && flags & reports::REQUEST_CONFIRMATION != 0)
+            .then_some(packet.header.frame_id);
         let Some(first) = self.reassembler.push(now, packet)? else {
             return Ok(Vec::new());
         };
@@ -2470,6 +2973,10 @@ impl MediaReceiver {
         for frame in frames {
             if let Some(job) = self.accept(frame, last) {
                 last = Some(job.frame_id);
+                // 只认提出请求的该帧。一个包放行的其他参考不能继承这个请求。
+                if requested == last && job.header.codec == Codec::H264 && !job.header.key {
+                    self.confirmation_requested = last;
+                }
                 jobs.push(job);
             } else {
                 last = None;
@@ -2492,8 +2999,21 @@ impl MediaReceiver {
             .stats
             .video_bytes
             .saturating_add(u64::try_from(frame.data.len()).unwrap_or(u64::MAX));
-        let hint = if self.rgb_hints {
-            Hint::unpack(&mut frame.data)
+        let hint = if let Some(format) = self.rgb_hints {
+            let adjacent = frame.ref_frame.checked_add(1) == Some(frame.frame_id);
+            // 缺参考时没有尺寸可以还原。先按相邻增量依赖判跳过，
+            // 不能拿尚未展开的紧凑前缀当普通 H.264 帧头解析。
+            if adjacent
+                && last != Some(frame.ref_frame)
+                && Hint::needs_reference_size(&frame.data, format)
+            {
+                self.skip_missing_reference(frame.frame_id);
+                return None;
+            }
+            let size = self.rgb_reference.and_then(|(id, size)| {
+                (adjacent && last == Some(id) && frame.ref_frame == id).then_some(size)
+            });
+            Hint::unpack_frame(&mut frame.data, size, format)
         } else {
             None
         };
@@ -2507,11 +3027,12 @@ impl MediaReceiver {
             || fh.codec == Codec::Tile
             || last == Some(frame.ref_frame) && frame.ref_frame != frame.frame_id;
         if !decodable {
-            // 没交给解码器：不算送达，发送端据此补关键帧。
-            self.decoded = None;
-            self.stats.skipped = self.stats.skipped.saturating_add(1);
-            self.log.advance(frame.frame_id);
+            self.skip_missing_reference(frame.frame_id);
             return None;
+        }
+        if self.rgb_hints.is_some() {
+            self.rgb_reference =
+                (fh.codec == Codec::H264).then_some((frame.frame_id, (fh.width, fh.height)));
         }
         Some(DecodeJob {
             hint,
@@ -2522,6 +3043,13 @@ impl MediaReceiver {
             data: data.to_vec(),
             first_seen: frame.first_seen,
         })
+    }
+
+    // 没交给解码器，不算送达，发送端据此补关键帧。
+    fn skip_missing_reference(&mut self, id: u32) {
+        self.decoded = None;
+        self.stats.skipped = self.stats.skipped.saturating_add(1);
+        self.log.advance(id);
     }
 
     /// 让超时的帧作废。返回反馈里的 `floor`（据此判断有没有新情况要报告）和作废的帧号。
@@ -2614,10 +3142,18 @@ impl MediaReceiver {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use crate::estimator::RateEstimator;
     use std::sync::{Arc, Mutex};
 
     mod idle_restore;
+    mod quiet_retry;
+    #[cfg(feature = "network-trace")]
+    mod repair_evidence;
+    mod scale_evidence;
+    mod scale_supply;
     mod stage_feedback;
+    #[cfg(feature = "network-trace")]
+    mod trace_pipeline;
 
     /// 每帧都比预算大得多的编码器（满屏视频、窄带宽）。
     struct HugeEncoder;
@@ -2768,6 +3304,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn busy_encoder_reports_other_constraints_without_touching_network_accounting() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.on_frame(Time(0), &Screen::new(64, 64, 1), true, 50_000)
+            .unwrap();
+        let before = (tx.clock, tx.net_limited, tx.stats());
+        let slot = tx.request_frame(Time(100_000), true, true, true);
+        assert!(slot.due && slot.pacer_busy && slot.admission.key_pending);
+        assert_eq!(slot.transport(), Some(Block::Reference));
+        assert_eq!(slot.decision(), Decision::Encoding);
+        assert_eq!((tx.clock, tx.net_limited, tx.stats()), before);
+        let blocked = tx.request_frame(Time(100_000), true, false, true);
+        assert_eq!(blocked.decision(), Decision::Network(Block::Reference));
+        assert_eq!(tx.net_limited, Some((Time(100_000), NetCause::KeyPending)));
+    }
+
     /// 发送量受谁限制按原因判：有任何网络受限的原因就不算应用受限，500 ms 都没有、发出的量也少才算。
     #[test]
     fn the_send_limit_is_judged_by_cause_not_by_ratio() {
@@ -2886,9 +3438,17 @@ mod tests {
         let nacks: Vec<(u32, u16)> = (0..10).map(|i| (1, i)).collect();
         let fb = encode_feedback(&Feedback::default(), &Extension::default(), &nacks);
         let at = t.plus(1_000_000);
-        let again = tx.on_feedback_datagram(at, &fb).unwrap();
+        let mut decisions = Vec::new();
+        let again = tx
+            .on_feedback_with_repairs(at, &fb, |d| decisions.push(d))
+            .unwrap();
         assert_eq!(again.len(), 3);
         assert_eq!(tx.stats().resend_capped, 7);
+        assert_eq!(decisions.len(), 4);
+        let stop = decisions.last().unwrap();
+        assert_eq!(stop.fragment, 3);
+        assert_eq!(stop.reason, repair::Reason::Capped(7));
+        assert!(stop.used_bytes >= stop.allowance_bytes);
         assert_eq!(tx.net_limited, Some((at, NetCause::ResendCapped)));
     }
 
@@ -2915,7 +3475,7 @@ mod tests {
         let mut tx = begin();
         let start = tx.rate_bps();
         tx.on_tick(Time(0));
-        tx.on_frame_bound(Time(100_000), start * 19 / 10);
+        tx.probe_on_candidate(Time(100_000), start * 19 / 10);
         assert!(tx.start_probing(), "证明不了的帧不下结论");
         assert!(tx.take_probes().is_empty());
         tx.on_tick(Time(START_PROBE_WAIT_MAX_US));
@@ -2926,12 +3486,12 @@ mod tests {
             .contains("不做起步探测：2 秒内没有一帧证明链路是起步码率的 2 倍"));
         // 门槛按起步码率算：等的时候码率被下界样本推高了也一样
         let mut tx = begin();
-        tx.rate.on_start_probe(Time(0), start * 3);
+        tx.network.legacy_probe(Time(0), start * 3);
         assert!(tx.rate_bps() > start);
-        tx.on_frame_bound(Time(100_000), start * 2);
+        tx.probe_on_candidate(Time(100_000), start * 2);
         assert!(tx.start_probing());
         assert_eq!(tx.take_probes().len(), 1, "2 倍起步码率：开始探");
-        assert!(tx.take_events().join("\n").contains("一帧证明链路至少"));
+        assert!(tx.take_events().join("\n").contains("原片试发候选"));
         // 有丢包：不探
         let mut tx = begin();
         tx.observe(Time(5_000), &acked(0, 50), Extension::default());
@@ -2939,14 +3499,14 @@ mod tests {
         assert!(tx.take_events().join("\n").contains("不做起步探测：有丢包"));
         // 探了，到 1 秒没测到结果
         let mut tx = begin();
-        tx.on_frame_bound(Time(10_000), start * 2);
+        tx.probe_on_candidate(Time(10_000), start * 2);
         assert!(tx.start_probing(), "在探");
         tx.on_tick(Time(10_000 + START_PROBE_MAX_US));
         assert!(!tx.start_probing());
         assert!(tx.take_events().join("\n").contains("没测到结果"));
         // 探了，有结论
         let mut tx = begin();
-        tx.on_frame_bound(Time(10_000), start * 2);
+        tx.probe_on_candidate(Time(10_000), start * 2);
         tx.observe(
             Time(60_000),
             &Feedback::default(),
@@ -3027,7 +3587,7 @@ mod tests {
         );
         let start = tx.rate_bps();
         tx.on_tick(Time(0));
-        tx.on_frame_bound(Time(10_000), start * 2);
+        tx.probe_on_candidate(Time(10_000), start * 2);
         tx.observe(
             Time(60_000),
             &Feedback::default(),
@@ -3083,6 +3643,48 @@ mod tests {
             decode_feedback_v2(&buf),
             Err(Error::TooManyItems { .. })
         ));
+    }
+
+    #[test]
+    fn demand_keeps_change_loss_and_view_together_until_the_job_takes_them() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        assert!(!tx.frame_demand(false).wanted());
+        tx.set_view(Some((640, 360)));
+        tx.apply_settlement(
+            Time::ZERO,
+            Settlement {
+                id: 7,
+                result: Outcome::Abandoned,
+            },
+        );
+        let demand = tx.frame_demand(true);
+        assert!(demand.changed && demand.loss_notice && demand.refresh.view);
+        assert!(!demand.refresh.restore && !demand.encoder);
+        let blocked = tx.request_frame(Time(0), demand.wanted(), true, true);
+        assert_eq!(blocked.decision(), Decision::Encoding);
+        assert_eq!(tx.frame_demand(true), demand);
+        let job = tx.start_frame(Time(1), 50_000);
+        assert_eq!(job.lost, vec![7]);
+        assert_eq!(job.view, Some((640, 360)));
+        assert!(!tx.frame_demand(false).wanted());
+        assert!(tx.frame_demand(true).wanted());
+    }
+
+    #[test]
+    fn encoder_work_and_idle_restoration_are_independent_of_window_resize() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        tx.refine = true;
+        assert!(tx.frame_demand(false).encoder);
+        tx.refine = false;
+        tx.refresh.restore = true;
+        let demand = tx.frame_demand(false);
+        assert!(demand.wanted() && demand.refresh.restore);
+        assert!(!demand.changed && !demand.encoder && !demand.refresh.view);
+        tx.set_view(Some((640, 360)));
+        let both = tx.frame_demand(false).refresh;
+        assert!(both.view && both.restore);
+        let _ = tx.start_frame(Time(1), 50_000);
+        assert!(!tx.wants_frame());
     }
 
     #[test]
@@ -3202,6 +3804,20 @@ mod tests {
         }
     }
 
+    fn confirm_packet_bound(tx: &mut MediaSender, bps: u64) {
+        let now = Time(367_526);
+        tx.confirm_successor(
+            now,
+            FrameObservation {
+                frame: 1,
+                sent_at: now,
+                available_at: now,
+                bps,
+                kind: FrameEvidence::LowerBound,
+            },
+        );
+    }
+
     /// 真实重放的输入：起步关键帧确认含一次重传，较低的完成速率不能压住后来的逐包证据。
     #[test]
     fn packet_capacity_evidence_releases_an_ack_limited_startup() {
@@ -3228,9 +3844,9 @@ mod tests {
         // 367526us：4/4包到达，FrameCc采纳AtLeast 1750000bps，容量1M→1.5M。
         let mut measured = FrameCc::new(Profile::WIRELESS, 1_000_000, 100_000, 30_000_000);
         measured.on_sample(Sample::AtLeast(218_750));
-        tx.rate = Box::new(measured);
+        tx.network = Network::new(Box::new(measured));
         assert_eq!(tx.rate_bps(), 1_050_000);
-        tx.on_frame_bound(Time(367_526), 1_750_000);
+        confirm_packet_bound(&mut tx, 1_750_000);
         assert_eq!(
             tx.start_frame(Time(367_526), 51_000).scale_permille,
             1000,
@@ -3246,7 +3862,7 @@ mod tests {
         tx.scale
             .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
         tx.scale.on_key_delivered(127_366, 51_000);
-        tx.on_frame_bound(Time(367_526), 550_000);
+        confirm_packet_bound(&mut tx, 550_000);
         assert_eq!(tx.scale.decide(Time(367_526), 1_050_000, false), 500);
     }
 
@@ -3258,7 +3874,7 @@ mod tests {
         tx.scale
             .on_keyframe(500, 5_153, (640, 360), Some(1_225_000));
         tx.scale.on_key_delivered(187_790, 51_000);
-        tx.on_frame_bound(Time(367_526), 300_000);
+        confirm_packet_bound(&mut tx, 300_000);
         assert_eq!(tx.scale.decide(Time(367_526), 700_000, false), 500);
         assert!(!tx.scale.on_idle(Time(700_000), 700_000, false));
     }
@@ -3272,7 +3888,7 @@ mod tests {
             tx.scale
                 .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
             tx.scale.on_key_delivered(127_366, 51_000);
-            tx.on_frame_bound(Time(367_526), bound);
+            confirm_packet_bound(&mut tx, bound);
             assert_eq!(tx.scale.decide(Time(367_526), 1_050_000, false), 500);
         }
     }
@@ -3286,7 +3902,7 @@ mod tests {
             tx.scale
                 .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
             tx.scale.on_key_delivered(127_366, 51_000);
-            tx.on_frame_bound(Time(367_526), bound);
+            confirm_packet_bound(&mut tx, bound);
             assert_eq!(tx.scale.decide(Time(367_526), 1_050_000, false), expected);
         }
     }
@@ -3443,7 +4059,7 @@ mod tests {
             Codec::H264,
         );
         // 注入的是由实际协议事件得到的组件状态，不伪造Measured标签或调用on_sample。
-        sender.rate = Box::new(cc);
+        sender.network = Network::new(Box::new(cc));
         // 编号接续已关闭的协议前缀，不把新Key伪装成旧frame编号重用。
         sender.last_frame = preceding_frame;
         sender.set_reports(true);
@@ -4015,7 +4631,7 @@ mod tests {
     fn closed_service_real_worst_is_observable_before_the_sixth_original_is_resolved() {
         let sender = closed_service_worst_through_partial_report();
         let evidence = sender
-            .rate
+            .network
             .closed_service(Time(325_410), ContentPolicy::OFFICE.rate_stale_after_us);
         assert_eq!(
             evidence,
@@ -4034,7 +4650,7 @@ mod tests {
         let mut sender = closed_service_worst_through_partial_report();
         let age = ContentPolicy::OFFICE.rate_stale_after_us;
         let expected = Some(closed_service_expected_worst_partial());
-        assert_eq!(sender.rate.closed_service(Time(325_410), age), expected);
+        assert_eq!(sender.network.closed_service(Time(325_410), age), expected);
         let rate = sender.rate_bps();
         // 完全相同wire报告再次进入真实history.resolve，不能把相同原包再算一遍。
         let repeated = closed_service_hex("00000002000000030000044e000000047a7c01000000038005010000000e000000000004821900051f000c0a0714");
@@ -4050,7 +4666,7 @@ mod tests {
             .on_feedback_datagram(Time(350_000), &encode_feedback_v2(&control, &[], None))
             .unwrap();
         for at in [350_000, 400_000, 500_000] {
-            assert_eq!(sender.rate.closed_service(Time(at), age), expected);
+            assert_eq!(sender.network.closed_service(Time(at), age), expected);
         }
         assert_eq!(sender.rate_bps(), rate);
         assert!(
@@ -4206,7 +4822,7 @@ mod tests {
             assert_eq!(sender.rate_bps(), 700_000);
             // 旧无逐包报告格式没有frame bound入口；仅授予已确认首图后的既有准入callback，
             // 不设任何容量/sample/best状态。本test验证已启动legacy组的真实Receiver反馈结算兼容。
-            sender.on_frame_bound(Time(60_000), 1_400_000);
+            sender.probe_on_candidate(Time(60_000), 1_400_000);
         }
         let mut clusters = sender.take_probes();
         assert_eq!(clusters.len(), 1);
@@ -4680,6 +5296,137 @@ mod tests {
     }
 
     #[test]
+    fn feedback_separates_receipt_progress_and_duplicate_gap() {
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        tx.set_reports(true);
+        tx.set_probe_ids(true);
+        let packets = tx
+            .on_frame(Time(1), &Screen::new(16, 16, 3), true, 10_000)
+            .unwrap();
+        for (seq, packet) in (0..).zip(&packets) {
+            tx.on_packet_sent(Time(2), seq, packet);
+        }
+        let wire = encode_feedback_v2(
+            &Feedback::default(),
+            &[(1, PROGRESS | 2), (1, 0), (1, 0)],
+            None,
+        );
+        let mut reasons = Vec::new();
+        let repairs = tx
+            .on_feedback_with_repairs(Time(50_000), &wire, |d| reasons.push(d.reason))
+            .unwrap();
+        assert_eq!(
+            reasons,
+            [repair::Reason::Schedule, repair::Reason::RetryQueued]
+        );
+        assert_eq!(repairs.len(), 1);
+        assert_eq!(tx.stats().nack_requests, 2);
+        assert_eq!(tx.stats().retransmitted, 1);
+        assert_eq!(
+            tx.pending_frames().next().unwrap().progress,
+            Some((Time(50_000), 2))
+        );
+        let ack = Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        let wire = encode_feedback_v2(&ack, &[], None);
+        tx.on_feedback_datagram(Time(60_000), &wire).unwrap();
+        assert!(!tx.wanted(&repairs[0]));
+        assert_eq!(tx.in_flight(), 0);
+        assert_eq!(tx.stats().lost, 0);
+    }
+
+    #[test]
+    fn invalid_feedback_cannot_advance_the_media_clock() {
+        for (reports, ids) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+            tx.set_reports(reports);
+            tx.set_probe_ids(ids);
+            tx.on_frame(Time(5), &Screen::new(16, 16, 3), true, 40_000)
+                .unwrap();
+            let before = (tx.clock, tx.stats(), tx.in_flight());
+            let ack = Feedback {
+                floor: 1,
+                delivered: 1,
+                ..Feedback::default()
+            };
+            let valid = if reports {
+                encode_feedback_v2(&ack, &[], None)
+            } else {
+                encode_feedback(&ack, &Extension::default(), &[])
+            };
+            for bad in [&[0][..], &valid[..valid.len() - 1]] {
+                assert!(tx.on_feedback_datagram(Time(9_000_000), bad).is_err());
+                assert_eq!((tx.clock, tx.stats(), tx.in_flight()), before);
+                assert!(tx.last_observation().is_none());
+            }
+            tx.on_feedback_datagram(Time(20), &valid).unwrap();
+            assert_eq!(tx.clock, Time(20));
+            assert_eq!(tx.last_observation().unwrap().in_flight, before.2);
+            assert_eq!(tx.in_flight(), 0);
+        }
+    }
+
+    #[test]
+    fn repair_observer_separates_missing_history_from_pacer_and_rtt_wait() {
+        use repair::Reason;
+        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+        let packets = tx
+            .on_frame(Time::ZERO, &Screen::new(16, 16, 1), true, 40_000)
+            .unwrap();
+        tx.on_packet_sent(Time(10_000), 0, &packets[0]);
+        let fb = encode_feedback(
+            &Feedback::default(),
+            &Extension::default(),
+            &[(1, 1), (1, 0), (1, 0), (9, 0), (1, 900)],
+        );
+        let mut log = Vec::new();
+        let out = tx
+            .on_feedback_with_repairs(Time(100_000), &fb, |d| log.push(d))
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].fragment, Some((1, 0)));
+        assert_eq!(
+            log.iter().map(|d| d.reason).collect::<Vec<_>>(),
+            [
+                Reason::OriginalQueued,
+                Reason::Schedule,
+                Reason::RetryQueued,
+                Reason::UnknownFrame,
+                Reason::UnknownFragment,
+            ]
+        );
+        assert_eq!(log[1].sent, Some(Time(10_000)));
+        assert_eq!(log[2].used_bytes, out[0].body.len() as u64);
+        assert_eq!(tx.stats().resend_unsent, 4);
+        tx.on_packet_sent(Time(110_000), 1, &out[0]);
+        let short = encode_feedback(
+            &Feedback {
+                queue_delay_us: 5_000,
+                ..Feedback::default()
+            },
+            &Extension::default(),
+            &[(1, 0)],
+        );
+        log.clear();
+        assert!(tx
+            .on_feedback_with_repairs(Time(154_999), &short, |d| log.push(d))
+            .unwrap()
+            .is_empty());
+        assert_eq!(log[0].reason, Reason::TooEarly);
+        assert_eq!(log[0].sent, Some(Time(110_000)));
+        assert_eq!(log[0].wait_us, 45_000);
+        assert_eq!(
+            tx.on_feedback_datagram(Time(155_000), &short)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn lost_fragments_are_retransmitted_once_per_rtt() {
         let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
         let mut rx = MediaReceiver::new(Time::ZERO, 250_000, Box::new(FakeDecoder::default()));
@@ -4755,6 +5502,517 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(tx.on_feedback_datagram(Time(400_200), &[1]).is_err());
+    }
+
+    fn borrowed_input_in_flight() -> MediaSender {
+        published_loan(100)
+    }
+
+    fn published_loan(data_bytes: usize) -> MediaSender {
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_reports(true);
+        tx.set_fec(Fec::Rs);
+        let early = |key| EncodedFrame {
+            payload: FrameHeader {
+                codec: Codec::H264,
+                key,
+                width: 1440,
+                height: 900,
+            }
+            .frame(&vec![0; data_bytes]),
+            key,
+            qp: Some(41),
+        };
+        let key = tx.start_frame(Time(0), 180_000);
+        tx.finish_frame(Time(1), &key, Some(early(true)), false)
+            .unwrap();
+        let mut loan = tx.start_frame(Time(2), 180_000);
+        loan.burst_limit = Some(loan.budget);
+        let input = tx
+            .finish_frame(Time(3), &loan, Some(early(false)), true)
+            .unwrap();
+        for (idx, packet) in input.iter().enumerate() {
+            tx.on_packet_sent(Time(4), u32::try_from(idx + 4).unwrap(), packet);
+        }
+        tx.on_feedback(Time(5), &input_receipt(1));
+        assert!(tx.awaiting_borrowed_input());
+        tx
+    }
+
+    fn input_receipt(floor: u32) -> Feedback {
+        Feedback {
+            floor,
+            delivered: 1,
+            loss_permille: 111,
+            ..Feedback::default()
+        }
+    }
+
+    #[test]
+    fn refinement_budget_charges_the_unsettled_frame_once_from_its_first_departure() {
+        let mut tx = published_loan(8_000);
+        let now = Time(70_000);
+        let preview = tx.frame_budget_at(now);
+        let used = 8_006;
+        assert!(preview.inputs.share(now.since(Time(4))).bytes < used);
+        assert_eq!(
+            preview.frame.bytes, preview.encoder.bytes,
+            "不能再用上次已消费的份额"
+        );
+        assert!(
+            preview.burst_limit.is_none(),
+            "只有细化需求，不能伪造新输入"
+        );
+        let later = Time(175_004);
+        let available = preview
+            .inputs
+            .share(later.since(Time(4)))
+            .bytes
+            .saturating_sub(used);
+        let next = tx.frame_budget_at(later);
+        let limit = next.inputs.share(next.interval_us).bytes;
+        assert!(available > next.encoder.bytes && available < limit);
+        assert_eq!(next.frame.bytes, available);
+        assert_eq!(tx.start_frame(later, 180_000).budget, available);
+    }
+
+    #[test]
+    fn refinement_budget_distinguishes_new_input_from_encoder_work() {
+        for changed in [true, false] {
+            let mut tx = borrowed_input_in_flight();
+            if changed {
+                tx.screen_changed(Time(65_000));
+            }
+            let now = Time(70_000);
+            let plan = tx.frame_budget_at(now);
+            let job = tx.start_frame(now, 180_000);
+            assert_eq!(job.budget, plan.frame.bytes);
+            assert_eq!(job.burst_limit, plan.burst_limit);
+            assert!(tx.awaiting_borrowed_input(), "静止不能结算在途输入");
+            if changed {
+                assert_eq!(job.burst_limit, Some(plan.encoder.bytes));
+            } else {
+                assert_eq!(job.burst_limit, None, "上一份输入已发完，仅有细化工作");
+                assert!(job.budget > plan.encoder.bytes);
+            }
+        }
+    }
+
+    // 同一份开编快照。过去的参考已经确认，但首张提前输入的回执可能在编码中到达。
+    fn publish_short_input(received: bool) -> (MediaSender, Vec<u8>, Vec<Outgoing>) {
+        let mut tx = borrowed_input_in_flight();
+        tx.screen_changed(Time(65_000));
+        let job = tx.start_frame(Time(70_000), 180_000);
+        assert!(job.burst_limit.is_some() && tx.awaiting_borrowed_input());
+        if received {
+            tx.acknowledge(Time(100_000), &input_receipt(2), |_| {});
+            assert!(!tx.awaiting_borrowed_input());
+        }
+        let payload = FrameHeader {
+            codec: Codec::H264,
+            key: false,
+            width: 1440,
+            height: 900,
+        }
+        .frame(&(0..1311u16).map(|n| n.to_le_bytes()[0]).collect::<Vec<_>>());
+        let encoded = EncodedFrame {
+            payload: payload.clone(),
+            key: false,
+            qp: Some(41),
+        };
+        let packets = tx
+            .finish_frame(Time(181_900), &job, Some(encoded), false)
+            .unwrap();
+        (tx, payload, packets)
+    }
+
+    fn first_input_report(received: bool, enabled: bool) -> (MediaReceiver, reports::Schedule) {
+        after_reference_reports(received, enabled, 0)
+    }
+
+    fn after_reference_reports(
+        received: bool,
+        enabled: bool,
+        count: u64,
+    ) -> (MediaReceiver, reports::Schedule) {
+        let (_, _, packets) = publish_short_input(received);
+        let mut rx = MediaReceiver::detached(Time::ZERO, 300_000);
+        rx.set_reports(true);
+        rx.set_fec(Fec::Rs);
+        if enabled {
+            rx.enable_rgb_hints();
+        }
+        rx.decoded = Some(2);
+        rx.log.delivered(2);
+        let mut schedule = reports::Schedule::new(Time::ZERO);
+        for n in 0..count {
+            schedule.received();
+            let report = schedule
+                .poll(&mut rx, Time(100_000 + 20_000 * n))
+                .report
+                .unwrap();
+            let (f, _, _) = decode_feedback_v2(&report.body).unwrap();
+            assert_eq!((f.floor, f.delivered), (2, 1));
+        }
+        for (n, p) in packets.iter().enumerate() {
+            // 已确认时交付原片，否则模拟先丢一原片一校验，再由 RS 恢复。
+            if !received && matches!(n, 0 | 3) {
+                continue;
+            }
+            rx.on_datagram_deferred(
+                Time(275_000),
+                Time(182_000),
+                u32::try_from(n).unwrap(),
+                p.flags,
+                &p.body,
+            )
+            .unwrap();
+            schedule.received();
+        }
+        let settled = schedule.poll(&mut rx, Time(280_000)).report.unwrap();
+        let (f, _, report) = decode_feedback_v2(&settled.body).unwrap();
+        assert_eq!((f.floor, f.delivered & 3), (3, 3));
+        assert!(report.is_some());
+        assert!(schedule.poll(&mut rx, Time(280_000)).report.is_none());
+        (rx, schedule)
+    }
+
+    #[test]
+    fn protected_input_respects_existing_opportunities_to_confirm_the_predecessor() {
+        for reports in [0, 1, 2, 4] {
+            let (mut rx, mut schedule) = after_reference_reports(false, true, reports);
+            let echo = schedule.poll(&mut rx, Time(300_000)).report;
+            assert_eq!(echo.is_some(), reports < 2, "已有 {reports} 份肯定位图");
+        }
+    }
+
+    #[test]
+    fn protected_input_requests_one_fresh_receipt_only_on_an_unsettled_dependency() {
+        for (received, enabled) in [(true, true), (false, false), (false, true)] {
+            let (mut rx, mut schedule) = first_input_report(received, enabled);
+            let second = schedule.poll(&mut rx, Time(300_000)).report;
+            assert_eq!(
+                second.is_some(),
+                enabled && !received,
+                "received={received} enabled={enabled}"
+            );
+            if let Some(r) = second {
+                let (f, nacks, report) = decode_feedback_v2(&r.body).unwrap();
+                assert_eq!((f.floor, f.delivered & 3), (3, 3));
+                assert!(nacks.is_empty() && report.is_none(), "不能重放到达样本");
+            }
+            assert!(schedule.poll(&mut rx, Time(320_000)).report.is_none());
+        }
+    }
+
+    #[test]
+    fn protected_input_normal_report_or_decoder_failure_cancels_confirmation() {
+        for failed in [false, true] {
+            let (mut rx, mut schedule) = first_input_report(false, true);
+            if failed {
+                rx.decode_failed();
+            } else {
+                schedule.received();
+            }
+            let second = schedule.poll(&mut rx, Time(300_000)).report;
+            assert_eq!(
+                second.map(|r| r.reason),
+                (!failed).then_some(reports::Reason::Received)
+            );
+            assert!(schedule.poll(&mut rx, Time(320_000)).report.is_none());
+        }
+    }
+
+    #[test]
+    fn protected_input_receipt_cannot_turn_a_missing_predecessor_into_a_loss() {
+        let (mut tx, _, _) = publish_short_input(false);
+        let mut f = Feedback {
+            floor: 3,
+            delivered: 3,
+            ..Feedback::default()
+        };
+        let mut invalid = vec![
+            encode_feedback_v2(&f, &[(3, 0)], None),
+            encode_feedback_v2(
+                &Feedback {
+                    queue_delay_us: 1,
+                    ..f
+                },
+                &[],
+                None,
+            ),
+            encode_feedback_v2(&Feedback { floor: 2, ..f }, &[], None),
+            encode_feedback_v2(&Feedback { delivered: 2, ..f }, &[], None),
+        ];
+        f.delivered = 1;
+        invalid.push(encode_feedback_v2(&f, &[], None));
+        for bytes in invalid {
+            assert!(tx.on_delivery_confirmation(Time(400_000), &bytes).is_err());
+            assert!(tx.flight.contains(2) && tx.flight.contains(3));
+            assert_eq!(tx.stats().lost, 0);
+        }
+    }
+
+    #[test]
+    fn protected_input_receipt_cannot_replace_a_newer_encoder_ack() {
+        let (mut tx, _, _) = publish_short_input(false);
+        let (mut rx, mut schedule) = first_input_report(false, true);
+        let echo = schedule.poll(&mut rx, Time(300_000)).report.unwrap();
+        let newer = Feedback {
+            floor: 4,
+            delivered: 7,
+            ..Feedback::default()
+        };
+        tx.acknowledge(Time(350_000), &newer, |_| {});
+        tx.on_delivery_confirmation(Time(390_000), &echo.body)
+            .unwrap();
+        assert_eq!(tx.notes.1, Some((4, 7)));
+    }
+
+    #[test]
+    fn delivery_only_cancels_queued_retries_without_becoming_a_network_sample() {
+        let (mut tx, _, mut retries) = publish_short_input(false);
+        for retry in &mut retries {
+            retry.kind = PacketKind::Retransmit;
+        }
+        let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+        pacer.push(retries);
+        assert!(!pacer.is_empty());
+        let before = tx.last_observation().unwrap().feedback;
+        let (mut rx, mut schedule) = first_input_report(false, true);
+        let echo = schedule.poll(&mut rx, Time(300_000)).report.unwrap();
+        let receipt = tx
+            .on_control_feedback(
+                Time(390_000),
+                echo.control_flags(),
+                &echo.body,
+                &mut crate::stage_feedback::Latest::default(),
+            )
+            .unwrap();
+        FeedbackEffect::StageOnly.apply(&tx, &mut pacer);
+        assert!(!pacer.is_empty(), "阶段快照无权清队列");
+        receipt.effect.apply(&tx, &mut pacer);
+        assert!(pacer.is_empty(), "送达后不能再交网");
+        assert_eq!(tx.last_observation().unwrap().feedback, before);
+    }
+
+    #[test]
+    fn protected_input_receipt_settles_without_erasing_last_loss_sample() {
+        let (mut tx, _, _) = publish_short_input(false);
+        let (mut rx, mut schedule) = first_input_report(false, true);
+        let echo = schedule.poll(&mut rx, Time(300_000)).report.unwrap();
+        let before = tx.last_observation().unwrap().feedback;
+        assert_eq!(before.loss_permille, 111);
+        let mut latest = crate::stage_feedback::Latest::default();
+        let control = tx
+            .on_control_feedback(Time(390_000), echo.control_flags(), &echo.body, &mut latest)
+            .unwrap();
+        assert!(!tx.awaiting_borrowed_input());
+        assert!(!tx.flight.contains(3));
+        assert_eq!(tx.last_observation().unwrap().feedback, before);
+        assert_eq!(control.effect, FeedbackEffect::DeliveryOnly);
+    }
+
+    #[test]
+    fn third_input_only_waits_for_an_unsettled_chain_after_protected_publication() {
+        for received in [true, false] {
+            let (mut tx, _, packets) = publish_short_input(received);
+            let sent = Time(182_000);
+            for (idx, packet) in packets.iter().enumerate() {
+                tx.on_packet_sent(sent, u32::try_from(idx + 10).unwrap(), packet);
+            }
+            let changed = Time(189_063);
+            tx.screen_changed(changed);
+            assert_eq!(
+                tx.admission(changed).blocked(),
+                !received,
+                "received={received}"
+            );
+            assert!(!tx.admission(sent.plus(tx.resend_after_us())).blocked());
+        }
+    }
+
+    #[test]
+    fn receipt_during_encoding_retires_extra_symbols_but_keeps_the_encoding_budget() {
+        let (_, _, packets) = publish_short_input(true);
+        assert_eq!(packets.len(), 3, "已确认的依赖不再增加两个包");
+    }
+
+    // 00309 第 44 帧。首个原片和一张校验片都没到，等来的第一次补发也没到。
+    // 保持原有 H.264 码流以及首发线上预算，验证任意两处丢失。
+    #[test]
+    fn short_input_survives_two_erasures_inside_its_original_wire_budget() {
+        let (_, payload, packets) = publish_short_input(false);
+        let wire: usize = packets.iter().map(|p| p.body.len() + HEADER_LEN).sum();
+        assert!(wire <= 1194 + 187 + 1200);
+        for lost in 0..packets.len() {
+            for other in lost + 1..packets.len() {
+                let mut rx = Reassembler::new(180_000, 16);
+                rx.set_fec(Fec::Rs);
+                let mut restored = None;
+                for (i, p) in packets.iter().enumerate().rev() {
+                    if i == lost || i == other {
+                        continue;
+                    }
+                    let mut reader = Reader::new(&p.body);
+                    let packet = VideoPacket {
+                        header: VideoHeader::decode(&mut reader).unwrap(),
+                        parity: p.flags & FLAG_PARITY != 0,
+                        data: reader.rest().to_vec(),
+                    };
+                    if let Some(frame) = rx.push(Time(1), packet).unwrap() {
+                        restored = Some(frame.data);
+                    }
+                }
+                assert_eq!(
+                    restored.as_ref().map(Vec::len),
+                    Some(payload.len()),
+                    "丢 {lost} 和 {other}"
+                );
+                assert_eq!(restored.as_ref(), Some(&payload));
+            }
+        }
+        assert_eq!(packets.len(), 5);
+        assert_eq!(wire, 2367);
+    }
+
+    #[test]
+    fn idle_repair_credit_requires_prior_positive_evidence_at_input() {
+        check_idle_repair(None, false);
+        check_idle_repair(Some(0), false);
+        check_idle_repair(Some(1), false);
+    }
+
+    #[test]
+    fn reference_ack_during_encoding_does_not_return_the_borrowed_input_budget() {
+        check_idle_repair(Some(1), true);
+    }
+
+    fn check_idle_repair(prior_mask: Option<u32>, ack_during_encode: bool) {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        let mut encoder = FakeEncoder::default();
+        let mut source = crate::temporal::Source::default();
+        let pixels = Arc::new(Screen::new(16, 16, 1));
+        let mut send = |tx: &mut MediaSender, now: Time, changed: bool| {
+            let job = tx.start_frame(now, 180_000);
+            let (mut encoded, refine) =
+                encode_job(&mut encoder, &job, &Frame::Rgb(pixels.clone()), changed).unwrap();
+            encoded.as_mut().unwrap().qp = Some(30);
+            let hint = source.for_frame(job.frame_id, &pixels, encoded.as_ref());
+            tx.finish_with_hint(now, &job, encoded, refine, hint)
+                .unwrap()
+        };
+        let first = send(&mut tx, Time::ZERO, true);
+        for packet in &first {
+            tx.on_packet_sent(Time(1), 1, packet);
+        }
+        tx.screen_changed(Time(80_000));
+        assert!(!tx.frame_gate(Time(90_000), true, false), "首图不投机");
+        // 真实判丢导致的同源 IDR。未发完、无变化或有积压时都不得抢先。
+        tx.expire_unacked(Time(5_000_000));
+        let repair = send(&mut tx, Time(5_000_000), false);
+        assert_eq!(tx.stats().keyframes, 2);
+        assert!(!tx.frame_gate(Time(5_100_000), true, false));
+        let prior = |delivered| Feedback {
+            floor: 1,
+            delivered,
+            ..Feedback::default()
+        };
+        if let Some(mask) = prior_mask {
+            tx.acknowledge(Time(5_105_000), &prior(mask), |_| {});
+        }
+        tx.screen_changed(Time(5_110_000));
+        assert!(!tx.frame_gate(Time(5_110_000), true, false));
+        for packet in &repair {
+            tx.on_packet_sent(Time(5_120_000), 2, packet);
+        }
+        assert!(
+            !tx.frame_gate(Time(5_145_000), true, false),
+            "旧帧送达与修复帧出队都不能证明新参考到达过接收端"
+        );
+        tx.flight.report(Time(5_149_000), &[(2, 1)], &[]);
+        assert!(!tx.frame_gate(Time(5_150_000), true, true));
+        if prior_mask != Some(1) {
+            assert!(!tx.frame_gate(Time(5_150_000), true, false), "之前没有确认");
+            tx.acknowledge(Time(5_155_000), &prior(1), |_| {});
+            tx.screen_changed(Time(5_160_000));
+            assert!(!tx.frame_gate(Time(5_160_000), true, false), "不追认旧输入");
+            return;
+        }
+        assert!(tx.frame_gate(Time(5_150_000), true, false));
+        assert!(tx.key_pending(), "允许开编不能伪造确认");
+        let plan = tx.frame_budget_at(Time(5_150_000));
+        assert_eq!(
+            plan.frame.bytes, plan.encoder.bytes,
+            "提前的输入不能占用静止期累积的额度"
+        );
+        assert_eq!(plan.burst_limit, Some(plan.encoder.bytes));
+        assert!(
+            plan.interval_us > plan.encoder_interval_us,
+            "保留真实平滑间隔"
+        );
+        let delivered = |floor| Feedback {
+            floor,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        let input = if ack_during_encode {
+            let job = tx.start_frame(Time(5_150_000), 180_000);
+            let (frame, refine) =
+                encode_job(&mut encoder, &job, &Frame::Rgb(pixels), true).unwrap();
+            tx.acknowledge(Time(5_210_000), &delivered(2), |_| {});
+            tx.finish_frame(Time(5_260_000), &job, frame, refine)
+                .unwrap()
+        } else {
+            let packets = send(&mut tx, Time(5_150_000), true);
+            tx.screen_changed(Time(5_250_000));
+            assert!(!tx.frame_gate(Time(5_250_000), true, false), "最多一帧");
+            tx.acknowledge(Time(5_260_000), &delivered(2), |_| {});
+            packets
+        };
+        assert!(!tx.key_pending());
+        let pending = tx.frame_budget_at(Time(5_280_000));
+        assert_eq!(
+            pending.burst_limit,
+            Some(pending.encoder.bytes),
+            "参考确认不能当作提前帧已送达"
+        );
+        // 旧参考确认时，第一次输入可能刚发布，还没有交网。不能按其开编
+        // 时刻认定它已经用完这一次网络服务时隙。
+        let sent = Time(5_281_000);
+        assert!(tx.due(sent), "原来的 CPU 计时仍然从开编起算");
+        assert!(!tx.frame_gate(sent, true, false), "提前输入还没有交网");
+        for (n, packet) in input.iter().enumerate() {
+            tx.on_packet_sent(sent, u32::try_from(n + 3).unwrap(), packet);
+        }
+        let after = 1_000_000 / u64::from(tx.fps().max(1));
+        let boundary = Time(sent.0 + after);
+        if ack_during_encode {
+            assert!(
+                tx.frame_gate(sent, true, false),
+                "同源细化由编码器自己的停手时钟决定"
+            );
+            tx.screen_changed(Time(sent.0 + 1));
+        }
+        assert!(
+            !tx.frame_gate(Time(sent.0 + 1), true, false),
+            "有新操作才合并连续输入"
+        );
+        assert!(!tx.frame_gate(Time(boundary.0 - 1), true, false));
+        if ack_during_encode {
+            assert!(
+                tx.frame_gate(boundary, true, false),
+                "按时归还，无须等待 ACK"
+            );
+        } else {
+            tx.acknowledge(Time(boundary.0 - 1), &delivered(3), |_| {});
+            assert!(
+                tx.frame_gate(Time(boundary.0 - 1), true, false),
+                "输入本身的 ACK 可以提前归还"
+            );
+        }
+        tx.acknowledge(Time(boundary.0 + 1), &delivered(3), |_| {});
+        assert_eq!(tx.frame_budget_at(Time(boundary.0 + 2)).burst_limit, None);
     }
 
     /// 关键帧发出后一直没有反馈（丢了一片，接收端发现不了）：会话循环判它丢失，
@@ -5487,13 +6745,13 @@ mod tests {
         assert!(again.is_empty());
         assert_eq!(tx.stats().nack_requests, 0);
         assert_eq!(
-            tx.unacked.front().map(|(id, at, _)| (*id, *at)),
+            tx.pending_frames().next().map(|f| (f.id, f.active_at())),
             Some((1, Time(300_000)))
         );
         // 同样的进度再报一次（没有新分片到）：不算进展，不刷新
         tx.on_feedback_datagram(Time(400_000), &fb).unwrap();
         assert_eq!(
-            tx.unacked.front().map(|(_, at, _)| *at),
+            tx.pending_frames().next().map(Pending::active_at),
             Some(Time(300_000))
         );
         // 过了 10 ms：进度排在前面，后面是缺的分片（照旧全要）
@@ -5557,6 +6815,48 @@ mod tests {
     }
 
     /// 静止探测也是每组必有结论：证实、否定、超时（3 秒）、中止（又开始发帧）。
+    #[test]
+    fn a_numbered_idle_measurement_settles_only_its_group_without_second_rate_update() {
+        for (strong, expected) in [(true, [1, 0, 0, 0]), (false, [0, 1, 0, 0])] {
+            let mut tx = MediaSender::detached(cfg(), Codec::H264);
+            tx.set_idle_probe(true);
+            tx.set_reports(true);
+            let job = tx.start_frame(Time::ZERO, 50_000);
+            tx.finish_frame(
+                Time::ZERO,
+                &job,
+                Some(ownership_key_payload(450, (64, 64))),
+                false,
+            )
+            .unwrap();
+            tx.on_tick(Time(IDLE_PROBE_FIRST_US));
+            let group = tx.take_probes().pop().unwrap();
+            let rate = tx.rate_bps();
+            let measurement = if strong {
+                group.target_bps
+            } else {
+                group.target_bps / 2
+            };
+            let report = |tx: &mut MediaSender, id| {
+                tx.apply_network(
+                    Time(IDLE_PROBE_FIRST_US + 70_000),
+                    Effects {
+                        notes: Vec::new(),
+                        probes: vec![(id, measurement)],
+                    },
+                )
+            };
+            report(&mut tx, group.id + 1);
+            assert_eq!(tx.stats().probes.idle_verdicts, [0; 4]);
+            report(&mut tx, group.id);
+            report(&mut tx, group.id);
+            assert_eq!(tx.stats().probes.idle_verdicts, expected);
+            assert_eq!(tx.rate_bps(), rate);
+            tx.on_tick(Time(IDLE_PROBE_FIRST_US + IDLE_PROBE_TIMEOUT_US));
+            assert_eq!(tx.stats().probes.idle_verdicts, expected);
+        }
+    }
+
     #[test]
     fn every_idle_probe_ends_with_a_verdict() {
         let train = |bps: u64| Extension {
@@ -5688,7 +6988,7 @@ mod tests {
                 },
             );
             let start = tx.rate_bps();
-            tx.on_frame_bound(Time(10_000), start * times);
+            tx.probe_on_candidate(Time(10_000), start * times);
             tx
         };
         let mut tx = begin(2);
@@ -5810,6 +7110,25 @@ mod tests {
     }
 
     #[test]
+    fn expired_capacity_must_not_suppress_the_first_new_rate_sample() {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        let mut job = tx.start_frame(Time(1_000), 51_000);
+        let changed = Hint::unpack(&mut [0x80, 24]);
+        let same = Hint::unpack(&mut [0x81, 24]);
+        assert_eq!(job.frame_input(false, changed), FrameInput::Changed);
+        for expired in [false, true] {
+            job.rate_stale = expired;
+            assert_eq!(job.frame_input(false, same), FrameInput::Other);
+            assert_eq!(job.frame_input(false, None), FrameInput::Other);
+            assert_eq!(job.frame_input(true, changed), FrameInput::Other);
+        }
+        assert_eq!(
+            job.frame_input(false, changed),
+            FrameInput::ChangedAfterExpiry
+        );
+    }
+
+    #[test]
     fn the_rate_goes_stale_after_a_quiet_spell() {
         let mut tx = MediaSender::detached(cfg(), Codec::H264);
         // 还没被证实过（会话开头）：不算过期
@@ -5872,7 +7191,7 @@ mod tests {
         assert!((1240..=1260).contains(&ratio(&slow)), "{}", ratio(&slow));
         // 帧来得很稀：最多按 1/15 秒摊（原来的 2 倍）
         let sparse = run(500_000, 40);
-        assert_eq!(sparse.interval_us, BUDGET_MAX_INTERVAL_US);
+        assert_eq!(sparse.interval_us, budget::BUDGET_MAX_INTERVAL_US);
         let sparse_ratio = ratio(&sparse);
         assert!((1990..=2010).contains(&sparse_ratio), "{sparse_ratio}");
         // 交给编码器的码率三种情况都一样：按帧率上限摊的预算乘回帧率
@@ -5890,13 +7209,39 @@ mod tests {
         let job = tx.start_frame(Time(1_000_000), 50_000);
         assert_eq!(
             job.interval_us,
-            cap_us + (BUDGET_MAX_INTERVAL_US - cap_us).div_ceil(4),
+            cap_us + (budget::BUDGET_MAX_INTERVAL_US - cap_us).div_ceil(4),
             "{job:?}"
         );
         // 没发出去的帧（编码器说不用发）不算：下一帧的间隔还从上一个发出去的帧算
         tx.finish_frame(Time(1_000_000), &job, None, false).unwrap();
         let again = tx.start_frame(Time(1_000_000 + cap_us), 50_000);
         assert_eq!(again.interval_us, job.interval_us);
+    }
+
+    #[test]
+    fn long_haul_job_discounts_only_the_extra_fec_before_reserving_queue_time() {
+        let mut tx = MediaSender::detached(
+            SenderConfig {
+                profile: Profile::LONG_HAUL,
+                ..cfg()
+            },
+            Codec::H264,
+        );
+        tx.on_feedback(
+            Time(1),
+            &Feedback {
+                queue_delay_us: 50_000,
+                loss_permille: 250,
+                recv_bytes_per_s: 87_500,
+                ..Feedback::default()
+            },
+        );
+        // 700 kbps / 30 fps → 2916 B → 额外纠错 80‰ 后 2700 → 画像 2025 → 排队 506。
+        let job = tx.start_frame(Time(2), 180_000);
+        assert_eq!((job.link_bps, job.interval_us), (700_000, 33_333));
+        assert_eq!((job.budget, job.rate_bps), (506, 121_440));
+        assert!(!tx.start_frame(Time(2_000_001), 180_000).rate_stale);
+        assert!(tx.start_frame(Time(2_000_002), 180_000).rate_stale);
     }
 
     #[test]
@@ -6029,6 +7374,51 @@ mod tests {
         assert!(tx
             .on_feedback_datagram(Time(2_000_000), &[1, 2, 3])
             .is_err());
+    }
+
+    // 05604 滚动时，补齐前一帧的最后一片同时释放两张图。相邻位移要消费两张，
+    // 但显示和计时只能消费最后一张。每次都核对解码器此刻的像素，避免复用最后一张。
+    #[test]
+    fn one_datagram_preserves_decode_order_but_only_shows_the_last_output() {
+        let mut tx = MediaSender::new(
+            SenderConfig {
+                max_payload: 40,
+                ..cfg()
+            },
+            Box::new(FakeEncoder::default()),
+        );
+        tx.set_profile(Profile {
+            fec_permille: 0,
+            ..Profile::STABLE
+        });
+        let mut rx = MediaReceiver::new(Time::ZERO, 1_000_000, Box::new(FakeDecoder::default()));
+        rx.set_keyframe_grace(true);
+        let t = Time(1_000);
+        let mut encode = |color| tx.on_frame(t, &Screen::new(8, 8, color), true, 0).unwrap();
+        let key = encode(1);
+        let first = encode(2);
+        let next = encode(3);
+        let mut decoded = Vec::new();
+        let mut displayed = Vec::new();
+        let stream = key
+            .iter()
+            .chain(first.iter().skip(1))
+            .chain(&next)
+            .chain(first.first());
+        for (seq, packet) in stream.enumerate() {
+            let seq = u32::try_from(seq).unwrap();
+            let shown = rx
+                .on_datagram_observed(t, t, seq, packet.flags, &packet.body, |id, _, _, rgb| {
+                    decoded.push((id, rgb.pixels()[0]));
+                })
+                .unwrap();
+            if let Some(frame) = shown {
+                displayed.push(frame.frame_id);
+            }
+        }
+        assert_eq!(rx.stats().decoded, 3);
+        assert_eq!(displayed, [1, 3]);
+        assert_eq!(decoded, [(1, 1), (2, 2), (3, 3)]);
     }
 
     /// 一个数据报让好几帧一起能解（参考帧补齐了，等它的帧跟着交出）时，前一帧解失败，后面接在它后面的帧

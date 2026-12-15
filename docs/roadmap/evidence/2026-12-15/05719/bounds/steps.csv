@@ -1,0 +1,10 @@
+trace_id,step,at_us,phase,call_id,parent_id,function,frame_id,media_seq,feedback_seq,detail
+d5a5868f1962c85b,3302182,30807412,enter,3302182,3302166,crates/core/src/framecc.rs:983::apply_frame,496,NA,694,"now=Time(30807412) frame=496 rtt_us=51000"
+d5a5868f1962c85b,3302185,30807412,enter,3302185,3302182,crates/core/src/framecc/window.rs:54::observation,496,NA,694,"frame=496 at=Time(30807412) uncertainty_us=6213"
+d5a5868f1962c85b,3302188,30807412,enter,3302188,3302185,crates/core/src/framecc/window.rs:36::delivery_floor,496,NA,694,"bytes=18522 uncertainty_us=6213"
+d5a5868f1962c85b,3302193,30807412,enter,3302193,3302182,crates/core/src/framecc.rs:358::adjust,496,NA,694,""
+d5a5868f1962c85b,3302222,30807412,decision,3302166,3302165,framecc.result,496,NA,694,"verdict=AtLeast sample_bps=9408000 stretch_us=0 before_bps=8709864 after_bps=9408000 target_bps=6585600 latest=Some(FrameObservation { frame: 496, sent_at: Time(30735946), available_at: Time(30807412), bps: 6746616, kind: LowerBound })"
+d5a5868f1962c85b,3302246,30807412,decision,3302245,3301694,feedback.evidence,NA,NA,694,"candidate_bps=Some(9408000) observation=Some(FrameObservation { frame: 496, sent_at: Time(30735946), available_at: Time(30807412), bps: 6746616, kind: LowerBound }) newer_gap=false reference=2"
+d5a5868f1962c85b,3302372,30807412,enter,3302372,3302245,crates/core/src/media.rs:1077::confirm_successor,NA,NA,694,"now=Time(30807412)"
+d5a5868f1962c85b,3302385,30807412,enter,3302385,3302372,crates/core/src/scale.rs:159::confirm_pixels,NA,NA,694,"bps=6746616 until=Time(32735946)"
+d5a5868f1962c85b,3302390,30807412,enter,3302390,3302245,crates/core/src/media.rs:1092::probe_on_candidate,NA,NA,694,"now=Time(30807412) candidate_bps=9408000"

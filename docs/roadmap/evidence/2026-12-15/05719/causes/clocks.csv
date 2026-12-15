@@ -1,0 +1,6 @@
+order,seed,frame,at_us,target_bps,budget_state,budget_age_us,feedback,feedback_received_bps,latest_frame,latest_verdict,latest_kind,latest_send_us,latest_bps,latest_age_us,source_frame,source_verdict,source_kind,source_send_us,source_bps,source_age_us
+front,3,122,7366593,13372800,expired,2980142,86,6576800,114,AtLeast,Unconfirmed,0,19104000,466662,83,Capacity,ReceiverOnly,0,4495056,1499985
+front,11,398,24699753,12789854,current,11728,541,8452800,392,AtLeast,Unconfirmed,0,26976000,199998,387,Capacity,Capacity,31816,8016216,534845
+rs,5,475,27133062,10698240,current,6740,656,7983200,468,AtLeast,Unconfirmed,0,15283200,833325,464,Capacity,ReceiverOnly,0,5112000,966657
+rs,5,483,27399726,10698240,current,193196,660,6163600,468,AtLeast,Unconfirmed,0,15283200,1099989,464,Capacity,ReceiverOnly,0,5112000,1233321
+rs,5,484,27433059,10698240,current,5392,669,7983200,468,AtLeast,Unconfirmed,0,15283200,1133322,464,Capacity,ReceiverOnly,0,5112000,1266654

@@ -1,0 +1,5 @@
+seed,table,row,frame,diff
+8,measures.csv,26226250,440,rate_after_bps=3026128->4323040
+8,frames.csv,442,442,link_bps=3026128->4323040 frame_raw_bytes=12608->18012 after_fec_bytes=12608->18012 after_profile_bytes=10086->14409 encoder_raw_bytes=12608->18012 encoder_budget_bytes=9780->13973 shadow_big_bytes=29803->42576
+9,measures.csv,22966113,368,rate_after_bps=3315200->4736000
+9,frames.csv,370,370,link_bps=3315200->4736000 frame_raw_bytes=13813->19733 after_fec_bytes=13813->19733 after_profile_bytes=11050->15786 encoder_raw_bytes=13813->19733 encoder_budget_bytes=11000->15714

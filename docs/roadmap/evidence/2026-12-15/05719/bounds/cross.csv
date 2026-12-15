@@ -1,0 +1,5 @@
+case,sent_before,lost_before,offset,frame,loss,retry,next_display,next_display_us,max_wait_us,change_us,displayed
+band,4397,364,8430,383,0,0,384,80716,163572,10999890,195
+band-recheck,4227,323,8131,389,6,4776,390,183062,183062,23433099,390
+band-x,4397,364,8430,383,5,5004,383,138629,171962,23399766,383
+band-recheck-x,4227,323,8131,389,0,0,389,29366,180484,26433069,452

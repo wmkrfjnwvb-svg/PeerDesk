@@ -16,6 +16,8 @@
 //! 接收端不用知道缩放：帧头写的就是编码后的尺寸，控制端按窗口拉伸显示；键鼠坐标按画面归一化，不受影响。
 
 use crate::time::Time;
+#[cfg(feature = "network-trace")]
+use crate::trace::network::{self as diag, Key as TraceKey};
 
 /// 原尺寸。
 pub const FULL_PERMILLE: u16 = 1000;
@@ -79,6 +81,10 @@ pub struct ScalePolicy {
     key_paced_bps: Option<u64>,
     /// 最近一次送达速度是链路本身的速度（明显慢于节奏，见 [`PACED_SHARE_PERMILLE`]），而不只是“至少这么快”。
     link_limited: bool,
+    /// 独立下界已达到本关键帧的像素需求。只存该资格的截止时刻，不另估码率。
+    confirmed_until: Option<Time>,
+    /// 关键帧在途期间出现损失，借用后继下界时只准在静止窗口后台补清晰。
+    loss_during_key: bool,
     since: Option<Time>,
     /// 画面上一次变化的时间（不是编帧的时间：窄带宽上画面在变时也会因为在途上限、降帧率而一阵子不编帧）。
     last_change: Option<Time>,
@@ -103,6 +109,8 @@ impl ScalePolicy {
             min_rtt_us: None,
             key_paced_bps: None,
             link_limited: false,
+            confirmed_until: None,
+            loss_during_key: false,
             since: None,
             last_change: None,
             held: false,
@@ -114,14 +122,7 @@ impl ScalePolicy {
     pub const fn full() -> Self {
         Self {
             permille: FULL_PERMILLE,
-            last_key: None,
-            delivered_bps: None,
-            min_rtt_us: None,
-            key_paced_bps: None,
-            link_limited: false,
-            since: None,
-            last_change: None,
-            held: false,
+            ..Self::new()
         }
     }
 
@@ -146,6 +147,24 @@ impl ScalePolicy {
         self.key_paced_bps = paced_bps;
         self.delivered_bps = None;
         self.link_limited = false;
+        self.confirmed_until = None;
+        self.loss_during_key = false;
+    }
+
+    pub(crate) fn note_key_loss(&mut self) {
+        self.loss_during_key = true;
+    }
+
+    /// 后继逐包下界只能回答原尺寸像素预算是否够用，不改关键帧传输耗时。
+    pub(crate) fn confirm_pixels(&mut self, bps: u64, until: Time) {
+        self.confirmed_until = self
+            .required_bps()
+            .filter(|&need| bps >= need)
+            .map(|_| until);
+    }
+
+    pub(crate) fn withdraw_confirmation(&mut self) {
+        self.confirmed_until = None;
     }
 
     /// 最近一个关键帧送到了，从发出到确认用了 `took_us`；`rtt_us` 是现在的往返估计。
@@ -175,9 +194,23 @@ impl ScalePolicy {
     /// 编下一帧之前决定比例。`rate_bps` 是当前码率估计，`key_pending` 表示还有关键帧没送到
     /// （没送到之前不知道链路真实的速度，也不能再塞一个大关键帧）。
     pub fn decide(&mut self, now: Time, rate_bps: u64, key_pending: bool) -> u16 {
+        #[cfg(feature = "network-trace")]
+        diag::event("scale.evaluate", TraceKey::None, || {
+            format!(
+                "input_bps={rate_bps} key_pending={key_pending} held={} loss_during_key={} \
+                    confirmed={} full_transfer_us={:?} up_within_us={UP_WITHIN_US} \
+                    before_permille={}",
+                self.held,
+                self.loss_during_key,
+                self.confirmed(now),
+                self.full_transfer_us(rate_bps, key_pending),
+                self.permille,
+            )
+        });
+
         self.since.get_or_insert(now);
         if !self.held
-            && self.affords_full(rate_bps)
+            && self.affords_full(rate_bps, !self.loss_during_key && self.confirmed(now))
             && self
                 .full_transfer_us(rate_bps, key_pending)
                 .is_some_and(|t| t <= UP_WITHIN_US)
@@ -216,7 +249,7 @@ impl ScalePolicy {
             QUICK_IDLE_UP_WITHIN_US
         };
         if still.is_some_and(|t| t >= IDLE_AFTER_US)
-            && (long || self.affords_full(rate_bps))
+            && (long || self.affords_full(rate_bps, self.confirmed(now)))
             && self
                 .full_transfer_us(rate_bps, key_pending)
                 .is_some_and(|t| t <= within || self.recent_frame_fits(receipt))
@@ -268,18 +301,23 @@ impl ScalePolicy {
         Some(full_bytes.saturating_mul(8_000_000) / rate_bps.min(delivered).max(1))
     }
 
+    fn confirmed(&self, now: Time) -> bool {
+        self.confirmed_until.is_some_and(|until| now <= until)
+    }
+
+    fn required_bps(&self) -> Option<u64> {
+        let (_, _, pixels) = self.last_key.filter(|(p, _, _)| *p == self.permille)?;
+        Some(pixels.saturating_mul(UP_MIN_BPS_PER_MEGAPIXEL) / 1_000_000)
+    }
+
     /// 链路撑得住原尺寸的变化帧（[`UP_MIN_BPS_PER_MEGAPIXEL`]）。看码率估计；实测送达速度是链路本身的速度时
     /// 再和它取小的（被节奏限住的送达速度只说明“至少这么快”，见 [`PACED_SHARE_PERMILLE`]）。
     /// 还没有这个比例的关键帧、没测出送达速度时为假。
-    fn affords_full(&self, rate_bps: u64) -> bool {
-        let (Some((_, _, pixels)), Some(delivered)) = (
-            self.last_key.filter(|(p, _, _)| *p == self.permille),
-            self.delivered_bps,
-        ) else {
+    fn affords_full(&self, rate_bps: u64, confirmed: bool) -> bool {
+        let (Some(need), Some(delivered)) = (self.required_bps(), self.delivered_bps) else {
             return false;
         };
-        let need = pixels.saturating_mul(UP_MIN_BPS_PER_MEGAPIXEL) / 1_000_000;
-        let capacity = if self.link_limited {
+        let capacity = if self.link_limited && !confirmed {
             rate_bps.min(delivered)
         } else {
             rate_bps

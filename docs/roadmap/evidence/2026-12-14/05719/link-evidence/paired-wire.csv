@@ -1,0 +1,6 @@
+seed,variant,reference,frames,displayed,packet_count,changed_payload_sizes,changed_shown_us,changed_psnr,changed_departures,changed_pacing_records,changed_frame_budgets
+1,paired,burst-fresh,534,508,5936,0,0,0,0,0,0
+3,paired,burst-fresh,530,506,6027,0,0,0,0,0,0
+8,paired,burst-fresh,535,501,5996,0,0,0,0,0,3
+9,paired,burst-fresh,531,489,5742,0,0,0,0,0,2
+2,measured,idle-ledger,559,520,6385,0,0,0,0,0,0

@@ -12,11 +12,13 @@
 pub mod content;
 mod decode_clock;
 pub mod decode_time;
+mod departures;
 pub mod encode_time;
 pub mod flow;
 pub mod frame_path;
 pub mod gate_stats;
 pub mod homes;
+pub mod motion;
 pub mod nettype;
 pub mod pdsr_join;
 pub mod population;
@@ -63,10 +65,6 @@ const HOST: usize = 0;
 const VIEWER: usize = 1;
 /// 反馈间隔（微秒）。
 const FEEDBACK_US: u64 = 20_000;
-/// 没有新情况时多久也发一次反馈（微秒）。和产品的控制端一样（`crates/net/src/controller.rs`）：每 20 ms 看一次，
-/// 收到了新的画面包、要请求重传或者帧有了定论才发，否则 1 秒一次。以前仿真每 20 ms 无条件发，真实程序里
-/// 静止时 1 秒才一次：探测组靠“下一次报告没有新包”结束，仿真里晚 40 ms，真实程序里晚 2 秒（2026-11-26 审查发现）。
-const IDLE_FEEDBACK_US: u64 = 1_000_000;
 /// 亮度 PSNR 达到这个值算“清晰”（dB）。
 pub const SHARP_DB: f64 = 38.0;
 
@@ -398,6 +396,10 @@ pub struct Scenario {
     /// 调试：把发送端各模块的决定、每秒的网络控制状态、因为哪个闸门没编帧打到标准错误。
     /// 默认按环境变量 `PEERDESK_EVENTS` 打开。
     pub trace: bool,
+    /// 仅 H.264 跟踪时可选。保存逐包发出证据，不启停节奏器。
+    pub trace_departures: bool,
+    /// 仅 trace 对照时丢开确认的控制作用，发送、过网、到达和计费仍正常发生。
+    pub withhold_confirmations: bool,
     /// 显式选择同源 H.264 紧凑头与显示滤波实验，默认关闭。
     pub temporal: bool,
     /// 起步探测（见 `MediaSender::set_start_probe`）。默认打开（和产品一样），环境变量 `PEERDESK_START_PROBE=0` 关掉做对照。
@@ -427,6 +429,8 @@ impl Scenario {
             pacing: peerdesk_core::pacer::enabled(),
             fec: fec_from(std::env::var_os("PEERDESK_FEC").as_deref()),
             temporal: false,
+            trace_departures: false,
+            withhold_confirmations: false,
             trace: std::env::var_os("PEERDESK_EVENTS").is_some(),
             start_probe: std::env::var("PEERDESK_START_PROBE").map_or(true, |v| v != "0"),
             ..Self::fixed(name, phases)
@@ -453,6 +457,8 @@ impl Scenario {
             pacing: false,
             fec: peerdesk_core::transport::Fec::Rs,
             temporal: false,
+            trace_departures: false,
+            withhold_confirmations: false,
             trace: false,
             start_probe: true,
             policy: ContentPolicy::OFFICE,
@@ -1135,6 +1141,10 @@ trait Stage {
     /// 被控端的画面按 `action` 走一拍；返回画面变没变。
     fn step(&mut self, action: Action) -> Result<bool, Error>;
 
+    fn video_at(&mut self, _frame: u32) -> Result<bool, Error> {
+        Err(Error::InvalidArgument("高刷实验需要真实像素"))
+    }
+
     /// 把被控端现在的画面交给发送端编一帧，返回要发的数据报。
     fn encode(
         &self,
@@ -1177,6 +1187,11 @@ trait Stage {
     /// 发送端编了第 `frame_id` 帧：记住这一刻的源画面，显示这一帧时拿它当参照。没有像素的版本不用记。
     fn remember_source(&mut self, _frame_id: u32) {}
 
+    /// 只给离线对照取已记录的采集源，不向控制器返回比较结果。
+    fn displayed_source(&self, _frame_id: u32) -> Option<&Screen> {
+        None
+    }
+
     /// 刚显示的第 `frame_id` 帧和它被采集时的源画面比的亮度 PSNR；没有像素或没记过时是 NaN。
     fn shown_psnr(&mut self, _frame_id: u32) -> f64 {
         f64::NAN
@@ -1188,7 +1203,7 @@ struct PixelStage {
     temporal: Option<peerdesk_core::temporal::Filter>,
     desk: RealisticDesktop,
     /// 控制端现在显示的画面。
-    shown: Option<Screen>,
+    shown: Option<Arc<Screen>>,
     /// 源画面的最新一份拷贝；画面变了就作废。没变的帧共用同一份，不重复拷贝。
     current: Option<Arc<Screen>>,
     /// 编出来、还没（或刚刚）显示的帧各自对应的源画面（按帧号递增排列）。显示了第 n 帧就丢掉比 n 老的。
@@ -1209,8 +1224,13 @@ impl PixelStage {
 }
 
 impl Stage for PixelStage {
+    fn video_at(&mut self, frame: u32) -> Result<bool, Error> {
+        self.current = None;
+        self.desk.video_at(frame)
+    }
+
     fn present_decoded(&mut self, _frame_id: u32, picture: Picture) -> Result<(), Error> {
-        self.shown = Some(picture.to_screen()?);
+        self.shown = Some(Arc::new(picture.to_screen()?));
         Ok(())
     }
 
@@ -1237,6 +1257,11 @@ impl Stage for PixelStage {
     fn remember_source(&mut self, frame_id: u32) {
         let source = self.source();
         self.sources.push_back((frame_id, source));
+    }
+
+    fn displayed_source(&self, frame_id: u32) -> Option<&Screen> {
+        let (id, source) = self.sources.front()?;
+        (*id == frame_id).then_some(source.as_ref())
     }
 
     fn shown_psnr(&mut self, frame_id: u32) -> f64 {
@@ -1266,14 +1291,23 @@ impl Stage for PixelStage {
         header: &Header,
         body: &[u8],
     ) -> Option<u32> {
+        let mut reconstructed = None;
         let frame = rx
-            .on_datagram(now, header.send_time, header.seq, header.flags, body)
+            .on_datagram_observed(
+                now,
+                header.send_time,
+                header.seq,
+                header.flags,
+                body,
+                |id, key, hint, rgb| {
+                    if let Some(filter) = &mut self.temporal {
+                        reconstructed = Some(filter.present(id, key, hint, rgb));
+                    }
+                },
+            )
             .ok()
             .flatten()?;
-        self.shown = Some(match &mut self.temporal {
-            Some(filter) => filter.present(frame.frame_id, frame.hint, frame.screen),
-            None => frame.screen.clone(),
-        });
+        self.shown = Some(reconstructed.unwrap_or_else(|| Arc::new(frame.screen.clone())));
         Some(frame.frame_id)
     }
 
@@ -1287,7 +1321,8 @@ impl Stage for PixelStage {
         let source = self.desk.screen();
         let display = self
             .shown
-            .clone()
+            .as_deref()
+            .cloned()
             .unwrap_or_else(|| Screen::new(source.width(), source.height(), 0));
         (luma_psnr(&display, source), (source.clone(), display))
     }
@@ -1571,7 +1606,43 @@ fn send_ready(
     seq: &mut u32,
 ) -> Result<u64, Error> {
     let mut bytes = 0u64;
-    for o in pacer.pop_ready(now, tx.pacing_bps(pacing)) {
+    let bps = tx.dispatch_bps(now, pacer, pacing);
+    use peerdesk_core::trace::network::{self as diag, Key as TraceKey};
+    let _batch = diag::enter("pacer.dispatch", TraceKey::None, || {
+        format!(
+            "rate_bps={bps} queued_bytes={} target_bps={}",
+            pacer.queued_bytes(),
+            tx.rate_bps()
+        )
+    });
+    let dispatch = pacer.dispatch(now, bps);
+    diag::event("pacer.credit", TraceKey::None, || {
+        format!(
+            "credit={:?} packets={} queued_bytes={}",
+            dispatch.credit,
+            dispatch.packets.len(),
+            pacer.queued_bytes()
+        )
+    });
+
+    if !dispatch.packets.is_empty() {
+        net.begin_dispatch(now, dispatch.rate_bps, dispatch.credit);
+    }
+    for o in dispatch.packets {
+        let _packet = diag::enter(
+            "pacer.submit",
+            TraceKey::Media(*seq, o.fragment.map(|v| v.0)),
+            || {
+                format!(
+                    "kind={:?} fragment={:?} flags={} dispatch_bps={}",
+                    o.kind,
+                    o.fragment.map(|v| v.1),
+                    o.flags,
+                    dispatch.rate_bps
+                )
+            },
+        );
+
         let header = Header {
             channel: Channel::Video,
             flags: o.flags,
@@ -1579,12 +1650,12 @@ fn send_ready(
             seq: *seq,
             send_time: now,
         };
-        tx.on_packet_sent(now, *seq, &o);
         *seq = seq.wrapping_add(1);
         let datagram = encode_datagram(&header, &o.body)?;
         let len = u64::try_from(datagram.len()).unwrap_or(u64::MAX);
         bytes = bytes.saturating_add(len);
-        net.send(datagram.len(), datagram, now, &o);
+        net.send(header.seq, datagram, now, &o);
+        tx.on_packet_dispatched(now, header.seq, &o, Some(dispatch.rate_bps));
     }
     Ok(bytes)
 }
@@ -1926,9 +1997,9 @@ impl Journal {
     }
 
     /// 取走码率控制测完的帧和探测组，各记一条测量（仿真的时间原点是 0，时间直接是微秒）。
-    fn measures(&mut self, tx: &mut MediaSender) {
-        for m in tx.take_measures() {
-            self.push(m.at, &Record::Measure(record::Measure::from_frame(&m)));
+    fn measures(&mut self, measured: &[peerdesk_core::estimator::FrameMeasure]) {
+        for m in measured {
+            self.push(m.at, &Record::Measure(record::Measure::from_frame(m)));
         }
     }
 
@@ -1979,6 +2050,7 @@ impl Journal {
 
 fn run_inner(s: &Scenario, record: bool) -> Result<(Outcome, Option<Vec<u8>>), Error> {
     let spec = session::Spec {
+        motion: None,
         s,
         start: Time::ZERO,
         reverse: false,
@@ -2145,8 +2217,10 @@ impl Wire for Path<Packet> {
     }
 }
 
-/// “路径变了”事件交给两端的钩子。产品怎么反应（重新探测）是 B4 的事；A2-3 只保证事件按时刻送到这里，现在什么都不做。
-const fn route_changed(_tx: &mut MediaSender, _rx: &mut MediaReceiver, _at: Time) {}
+/// 只通知原包送达对照切路。既有控制、探测与解码参考不变。
+fn route_changed(tx: &mut MediaSender, _rx: &mut MediaReceiver, at: Time) {
+    tx.delivery_path_changed(at);
+}
 
 #[cfg(test)]
 mod tests {

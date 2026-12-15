@@ -1,0 +1,2 @@
+[ 11407 ms] 交付复核 frame=194 frame_Bps=533149 repair_B=20298 recv_us=43500 delivery_Bps=999770 decision_Bps=999770
+[ 29565 ms] 交付复核 frame=457 frame_Bps=678295 repair_B=9003 recv_us=30500 delivery_Bps=973475 decision_Bps=973475

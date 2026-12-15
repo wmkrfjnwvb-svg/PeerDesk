@@ -91,6 +91,24 @@ pub const MIN_BURST_PACKETS: u64 = 4;
 /// 一个包按这么大估计突发额度的下限。
 const PACKET_BYTES: u64 = 1200;
 
+/// 普通队列按载荷字节记账。探测组另行计时，不扣这里的额度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Credit {
+    pub queued_packets: usize,
+    pub before: i64,
+    pub ready: i64,
+    pub after: i64,
+}
+
+/// 一次真实出队与同一次结算。多次调用可有相同时间戳。
+#[derive(Debug)]
+pub struct Dispatch {
+    /// 本批回填令牌时给定的速率。不能从交网回调之后的控制器状态倒推。
+    pub rate_bps: u64,
+    pub packets: Vec<Outgoing>,
+    pub credit: Credit,
+}
+
 /// 视频分片的发送队列加令牌桶；探测组按自己的速率插在前面发。
 #[derive(Debug, Clone)]
 pub struct Pacer {
@@ -165,7 +183,7 @@ impl Pacer {
     }
 
     /// 重传的分片插到队首（按原顺序）。
-    pub fn push_front(&mut self, out: Vec<Outgoing>) {
+    pub(crate) fn push_front(&mut self, out: Vec<Outgoing>) {
         for o in out.into_iter().rev() {
             self.queue.push_front(o);
         }
@@ -189,7 +207,7 @@ impl Pacer {
     }
 
     /// 只留下 `keep` 说还要发的包（丢掉已经有定论的帧的包），返回丢了几个。
-    pub fn retain(&mut self, mut keep: impl FnMut(&Outgoing) -> bool) -> usize {
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Outgoing) -> bool) -> usize {
         let before = self.queue.len();
         self.queue.retain(|o| keep(o));
         before - self.queue.len()
@@ -206,6 +224,26 @@ impl Pacer {
         i64::try_from(by_time.max(MIN_BURST_PACKETS * PACKET_BYTES)).unwrap_or(i64::MAX)
     }
 
+    pub(crate) fn dispatch_bps(&self, normal: u64, repair: u64) -> u64 {
+        // 只能给积压的重传还债。整批必须能花完最多一次回填，不能留下额度给下一帧。
+        if repair <= normal || self.tokens > 0 || !self.probes.is_empty() {
+            return normal;
+        }
+        let mut remaining = Self::burst_bytes(repair);
+        for packet in &self.queue {
+            if packet.kind != PacketKind::Retransmit {
+                return normal;
+            }
+            remaining =
+                remaining.saturating_sub(i64::try_from(packet.body.len()).unwrap_or(i64::MAX));
+        }
+        if remaining <= 0 {
+            repair
+        } else {
+            normal
+        }
+    }
+
     fn refill(&mut self, now: Time, rate_bps: u64) {
         let cap = Self::burst_bytes(rate_bps);
         let earned = rate_bps.saturating_mul(now.since(self.last)) / 8_000_000;
@@ -218,11 +256,32 @@ impl Pacer {
 
     /// 取出现在可以发的分片（`rate_bps` 是发送速率）。有探测组时先发探测包。
     pub fn pop_ready(&mut self, now: Time, rate_bps: u64) -> Vec<Outgoing> {
+        self.dispatch(now, rate_bps).packets
+    }
+
+    /// 同一条出队路径向仿真提供回填前、回填后、出队后的值。
+    pub fn dispatch(&mut self, now: Time, rate_bps: u64) -> Dispatch {
+        let before = self.tokens;
+        let queued_packets = self.queue.len();
         self.refill(now, rate_bps);
-        let mut out = Vec::new();
-        if self.pop_probes(now, &mut out) {
-            return out;
+        let ready = self.tokens;
+        let mut packets = Vec::new();
+        if !self.pop_probes(now, &mut packets) {
+            self.pop_media(&mut packets);
         }
+        Dispatch {
+            rate_bps,
+            packets,
+            credit: Credit {
+                queued_packets,
+                before,
+                ready,
+                after: self.tokens,
+            },
+        }
+    }
+
+    fn pop_media(&mut self, out: &mut Vec<Outgoing>) {
         while self.tokens > 0 {
             let Some(o) = self.queue.pop_front() else {
                 break;
@@ -232,7 +291,6 @@ impl Pacer {
                 .saturating_sub(i64::try_from(o.body.len()).unwrap_or(i64::MAX));
             out.push(o);
         }
-        out
     }
 
     /// 下一个分片（或探测包）什么时候能发；都空时为 `None`。
@@ -281,6 +339,50 @@ mod tests {
                 fragment: None,
             })
             .collect()
+    }
+
+    fn repairs(n: usize) -> Vec<Outgoing> {
+        let mut packets = pkt(n);
+        for packet in &mut packets {
+            packet.kind = PacketKind::Retransmit;
+        }
+        packets
+    }
+
+    #[test]
+    fn repair_allowance_never_funds_originals_or_probes() {
+        let mut p = Pacer::new(Time(0));
+        let rate = |p: &Pacer| p.dispatch_bps(4_000_000, 8_000_000);
+        p.tokens = -100;
+        assert_eq!(rate(&p), 4_000_000);
+        p.push(pkt(12));
+        assert_eq!(rate(&p), 4_000_000);
+        p.push_front(repairs(12));
+        assert_eq!(rate(&p), 4_000_000);
+        p.retain(|o| o.kind == PacketKind::Retransmit);
+        assert_eq!(rate(&p), 8_000_000);
+        p.push_probe(ProbeCluster {
+            id: 1,
+            target_bps: 1_000_000,
+            packets: 2,
+        });
+        assert_eq!(rate(&p), 4_000_000);
+    }
+
+    #[test]
+    fn repair_allowance_requires_backlog_and_cannot_leave_credit() {
+        let mut p = Pacer::new(Time(0));
+        let rate = |p: &Pacer| p.dispatch_bps(4_000_000, 8_000_000);
+        p.push_front(repairs(10));
+        assert_eq!(rate(&p), 4_000_000);
+        p.tokens = -100;
+        assert_eq!(p.next_due(Time(0), rate(&p)), Some(Time(101)));
+        let batch = p.dispatch(Time(20_000), rate(&p));
+        assert_eq!(batch.packets.len(), 10);
+        assert_eq!(batch.credit.after, 0);
+        p.push_front(repairs(9));
+        assert_eq!(rate(&p), 4_000_000);
+        assert_eq!(p.dispatch_bps(4_000_000, 2_000_000), 4_000_000);
     }
 
     #[test]
@@ -344,6 +446,39 @@ mod tests {
         let now = Time(1_000_000);
         let out = p.pop_ready(now, rate);
         assert_eq!(out.first().map(|o| o.flags), Some(250));
+    }
+
+    #[test]
+    fn probe_tail_exposes_the_same_refill_released_to_the_waiting_media() {
+        let mut p = Pacer::new(Time(0));
+        let bps = 800_000;
+        p.push(pkt(12));
+        let initial = p.dispatch(Time(0), bps);
+        assert_eq!(initial.packets.len(), 5);
+        assert_eq!(initial.credit.before, i64::MAX);
+        assert_eq!(initial.credit.ready, 4800);
+        assert_eq!(initial.credit.after, -200);
+
+        p.push_probe(ProbeCluster {
+            id: 8,
+            target_bps: u64::from(PROBE_PACKET_BYTES) * 800,
+            packets: 2,
+        });
+        let head = p.dispatch(Time(0), bps);
+        assert_eq!(head.packets.len(), 1);
+        assert_eq!(head.credit.after, -200);
+        assert_eq!(p.next_due(Time(0), bps), Some(Time(10_000)));
+
+        let tail = p.dispatch(Time(10_000), bps);
+        assert_eq!(tail.credit.queued_packets, 7);
+        assert_eq!(tail.credit.before, -200);
+        assert_eq!(tail.credit.ready, 800);
+        assert_eq!(tail.credit.after, -200);
+        assert_eq!(tail.packets.len(), 2);
+        assert_eq!(tail.packets[0].kind, PacketKind::Probe(8));
+        assert_eq!(tail.packets[1].kind, PacketKind::Media);
+        assert_eq!(p.queued_bytes(), 6000);
+        assert_eq!(p.next_due(Time(10_000), bps), Some(Time(12_010)));
     }
 
     #[test]

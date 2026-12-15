@@ -1,0 +1,2 @@
+direct_us,recovered_us,target_before_bps,double_delivery_bps,probe,id,sent,arrived,lost,bytes,send_us,recv_us,pace_bytes_per_s,jitter_us,verdict,sample_bps,stretch_us,capacity_before_bps,capacity_after_bps,rate_after_bps,dispatch_bps,trial_limit_bytes_per_s,matched_send_bps,evidence,evidence_bps
+10566387,10807670,8229412,7636000,false,196,7,7,0,7325,0,8000,1584473,1047,Capacity,6131000,8000,11756304,10068712,7048098,12675785,1608760,NA,ReceiverOnly,6131000

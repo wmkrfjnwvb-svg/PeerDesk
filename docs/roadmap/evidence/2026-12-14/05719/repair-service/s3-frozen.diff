@@ -1,0 +1,9 @@
+ms-05719 seed=3 sent_bytes 6805232 → 6826490
+ms-05719 seed=3 probe_bytes 114000 → 116400
+ms-05719 seed=3 retransmitted 487 → 560
+ms-05719 seed=3 net_lost 537 → 551
+ms-05719 seed=3 frames 537 → 529
+ms-05719 seed=3 shown_psnr_p10_min 20.99 → 17.18
+ms-05719 seed=3 shown_psnr_p10_mean 42.32 → 42.22
+ms-05719 seed=3 sharp_ms[11] 12 → 28
+8 项退化，拒绝通过

@@ -1,0 +1,8 @@
+ms-05719 seed=9 freezes 0 → 1
+ms-05719 seed=9 max_wait_ms 158.4 → 224.6
+ms-05719 seed=9 probe_bytes 50400 → 60000
+ms-05719 seed=9 rate_cuts 26 → 35
+ms-05719 seed=9 picture_latency_p50_ms 29.4 → 29.6
+ms-05719 seed=9 picture_latency_p95_ms 81.5 → 88.2
+ms-05719 seed=9 frames 542 → 531
+7 项退化，拒绝通过

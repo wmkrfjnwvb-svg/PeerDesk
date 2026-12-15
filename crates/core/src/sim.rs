@@ -4,6 +4,8 @@
 //! 所以仿真里发现的问题都能原样重放。链路模型包含延迟、抖动、随机丢包、
 //! 带宽限制与队列溢出、链路中断。
 
+#[cfg(feature = "network-trace")]
+use crate::trace::network::{self as diag, Key as TraceKey};
 use std::collections::BTreeMap;
 
 use crate::Time;
@@ -41,7 +43,15 @@ impl Rng {
 
     /// 以千分之 `permille` 的概率返回 true。
     pub fn chance(&mut self, permille: u16) -> bool {
-        self.below(1000) < u64::from(permille)
+        let sample = self.below(1000);
+        #[cfg(feature = "network-trace")]
+        diag::event("sim.draw", TraceKey::None, || {
+            format!(
+                "sample={sample} threshold_permille={permille} hit={}",
+                sample < u64::from(permille)
+            )
+        });
+        sample < u64::from(permille)
     }
 }
 
@@ -299,6 +309,20 @@ impl<T> Net<T> {
             return;
         };
         self.stats.sent = self.stats.sent.saturating_add(1);
+        #[cfg(feature = "network-trace")]
+        diag::event("sim.link", TraceKey::None, || {
+            format!(
+                "from={from} to={to} bytes={size_bytes} up={} rate_bps={:?} loss_permille={} \
+                    max_queue_us={} delay_us={} jitter_us={}",
+                link.up,
+                link.rate_bps,
+                link.loss_permille,
+                link.max_queue_us,
+                link.delay_us,
+                link.jitter_us,
+            )
+        });
+
         if !link.up || self.rng.chance(link.loss_permille) {
             self.stats.lost = self.stats.lost.saturating_add(1);
             return;
@@ -312,6 +336,17 @@ impl<T> Net<T> {
                     .copied()
                     .unwrap_or(self.now);
                 let start = busy.max(self.now);
+                #[cfg(feature = "network-trace")]
+                diag::event("sim.queue", TraceKey::None, || {
+                    format!(
+                        "busy_until_us={} wait_us={} max_us={} drop={}",
+                        busy.micros(),
+                        start.since(self.now),
+                        link.max_queue_us,
+                        start.since(self.now) > link.max_queue_us
+                    )
+                });
+
                 if start.since(self.now) > link.max_queue_us {
                     self.stats.queue_dropped = self.stats.queue_dropped.saturating_add(1);
                     return;
@@ -366,6 +401,14 @@ impl<T> Net<T> {
             }
             self.last_arrival.insert((from, to), at);
         }
+        #[cfg(feature = "network-trace")]
+        diag::event("sim.schedule", TraceKey::None, || {
+            format!(
+                "depart_us={} jitter_us={jitter} arrival_us={}",
+                depart.micros(),
+                at.micros()
+            )
+        });
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.queue.insert(

@@ -1,0 +1,4 @@
+case,questions_us,reply,shown_328,shown_329,result_328,settled_328,settled_329,next_key,next_capture,next_bytes
+independent,,received,20394783,20495693,timeout,20899791,20966919,true,20899791,61654
+inquiry,20725000,received,20394783,20495693,timeout,20899791,20966914,true,20899791,61654
+exchange,20725000|20800000,confirmation,20394783,20495693,ack,20865617,20865617,false,21499785,5589

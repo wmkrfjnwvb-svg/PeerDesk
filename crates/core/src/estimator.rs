@@ -632,13 +632,19 @@ pub struct FrameMeasure {
     pub first_recv: Option<Time>,
     /// 见 `first_recv`。
     pub last_recv: Option<Time>,
-    /// 发这一帧时节奏器打算的速率（字节每秒）；探测组为 0。
-    pub pace_bytes_per_s: u64,
+    /// 第一批原片实际出队时的节奏上限（bit/s）。探测和无批次信息的交网为 None。
+    pub dispatch_bps: Option<u64>,
+    /// 首片交网后选出的试发上限（字节/秒）。只用于调速，不是发送实测。
+    pub trial_limit_bytes_per_s: Option<u64>,
+    /// 已到达字节在这些包的本地发送跨度上的速率。跨度不足时未知。
+    pub matched_send_bps: Option<u64>,
+    /// 本次实际发布的原片证据，可能只有接收侧速率。与调速选用的值分别记录。
+    pub observation: Option<FrameObservation>,
     /// 对账时的路径抖动（微秒）。
     pub jitter_us: u64,
     /// 结论。
     pub verdict: crate::record::MeasureVerdict,
-    /// 样本值（比特每秒）：用上的是样本，没用上的是量到的收包速率。
+    /// 控制器采用的值（比特每秒），未采用时为收包速率。是否有独立证据见 observation。
     pub sample_bps: u64,
     /// 被拉长了多少（微秒）。
     pub stretch_us: u64,
@@ -667,6 +673,15 @@ pub struct ClosedService {
     pub last_recv: Time,
 }
 
+impl ClosedService {
+    /// 只算已经确认的原包，分母保留排队、往返和等待报告的完整本地窗口。
+    /// 使用宽整数，历史服务的选择顺序和预算读取共用同一精度。
+    pub(crate) fn delivered_bps(self) -> u128 {
+        let elapsed = self.available_at.since(self.first_send).max(1);
+        u128::from(self.arrived_bytes) * 8_000_000 / u128::from(elapsed)
+    }
+}
+
 /// 画面与探测组分别拥有原始包身份。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceSource {
@@ -676,12 +691,83 @@ pub enum ServiceSource {
     Probe(u32),
 }
 
+/// 已采纳的原片观测。只有独立收发窗口才能给出容量或下界。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameEvidence {
+    /// 收包明显慢于发包，采纳的是收包速率。
+    Capacity,
+    /// 原片全到且本地发送跨度可测。H.264 在计算下界时计入既有路径抖动。
+    LowerBound,
+    /// 降速时只有接收跨度。可核对另一帧的交付，不能单独证明可用容量。
+    ReceiverOnly,
+    /// 试发时本地跨度不足或只有部分原片到达。只记录接收侧的速率。
+    Unconfirmed,
+}
+
+impl FrameEvidence {
+    /// 只有独立的收发测量才能为媒体预算提供速率证据。
+    #[must_use]
+    pub const fn independent(self) -> bool {
+        match self {
+            Self::Capacity | Self::LowerBound => true,
+            Self::ReceiverOnly | Self::Unconfirmed => false,
+        }
+    }
+}
+
+/// 一条采纳事实。报告和交网用发送端本地时钟，速率未做平滑或利用率折扣。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameObservation {
+    /// 原始画面帧号，不含探测或补发。
+    pub frame: u32,
+    /// 已确认原片的最晚交网时刻。
+    pub sent_at: Time,
+    /// 首次可以使用该测量的本地时刻。
+    pub available_at: Time,
+    /// 这条证据支持的速率（比特每秒）。调速取值另见 [`FrameMeasure::sample_bps`]。
+    pub bps: u64,
+    /// 证据的性质。
+    pub kind: FrameEvidence,
+}
+
+impl FrameObservation {
+    /// 反馈只决定何时可见，不能把等待反馈的时间加到有效期上。
+    pub(crate) fn valid_at(self, now: Time, age: u64) -> bool {
+        self.sent_at <= self.available_at
+            && self.available_at <= now
+            && now.since(self.sent_at) <= age
+    }
+}
+
+/// 采集时已经知道的画面变化和码率证据，后到的回报不能改变这一帧的上下文。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameInput {
+    #[default]
+    Other,
+    Changed,
+    ChangedAfterExpiry,
+}
+
 /// 码率估计器：产品只有 [`EstimatorKind::FrameV1`]；以后的 AI 模型也实现它，在同一套端到端测试里和它比较。
 pub trait RateEstimator: Send + std::fmt::Debug {
     /// 名字，用在报告和特征记录里。
     fn name(&self) -> &'static str;
     /// 当前码率（比特每秒）。
     fn rate_bps(&self) -> u64;
+
+    /// 评估反馈是否足够新鲜的参考码率，不能包含为了排空或保护短时画质临时放出的预算。
+    fn evidence_bps(&self) -> u64 {
+        self.rate_bps()
+    }
+    /// 指定时刻可分配给新画面的目标，读取不推进估计器时钟。
+    fn encoding_bps_at(&self, _now: Time) -> u64 {
+        self.rate_bps()
+    }
+
+    /// 本地交网时间最新的逐帧原始观测。无观测时不能据此证明容量。
+    fn frame_observation(&self) -> Option<FrameObservation> {
+        None
+    }
     /// 只读查询policy年龄窗口内保留的历史已完成服务，不保证当前容量。
     /// 资格要求available_at <= now、last_arrived_send <= now，年龄为now-last_arrived_send；
     /// 精确max_age_us边界有效，完整本地窗口available_at-first_send必须为正。
@@ -709,6 +795,14 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     /// 发出了一个包（含重传、探测）。
     fn on_sent(&mut self, _now: Time, _packet: &SentPacket) {}
 
+    /// 实际交网事件，附本批令牌回填速率。不按帧测量的估计器只消费交网事实。
+    fn on_dispatch(&mut self, now: Time, packet: &SentPacket, _dispatch_bps: Option<u64>) {
+        self.on_sent(now, packet);
+    }
+
+    /// 已交网原片对应新变化画面。未证实、细化和独立帧不能产生新变化证据。
+    fn on_frame_input(&mut self, _frame: u32, _input: FrameInput) {}
+
     /// 已有原始数据包发出的一帧，其分片总数；不含校验/重传，不表示全部已发完。
     /// 在 on_sent 之后通知；旧估计器不使用这份身份信息。
     fn on_frame_packet_count(&mut self, _frame: u32, _total: std::num::NonZeroU32) {}
@@ -724,6 +818,11 @@ pub trait RateEstimator: Send + std::fmt::Debug {
         None
     }
 
+    /// 已确认的修复流量可用的排空速率。普通分片和带宽测量不使用它。
+    fn repair_pacing_bps(&self, _now: Time) -> Option<u64> {
+        None
+    }
+
     /// 要不要起步探测、画面静止时定期探测链路（见 [`crate::media::MediaSender::set_idle_probe`]）：
     /// 起步时估计还小、帧也小，测不出链路多宽；静止时没有帧，链路变了不知道。
     fn wants_idle_probe(&self) -> bool {
@@ -735,7 +834,7 @@ pub trait RateEstimator: Send + std::fmt::Debug {
         None
     }
 
-    /// 取走上次取走之后测完的帧里最大的下界（比特每秒）：这一帧收得多快（取收包和发送速率里小的），链路至少这么宽。
+    /// 取走最大的起探候选（比特每秒）。单批可以触发探测，不能给像素预算证明下界。
     /// 起步探测靠它决定探不探（见 [`crate::media::MediaSender::set_start_probe`]）。
     fn take_frame_bound(&mut self) -> Option<u64> {
         None
@@ -786,10 +885,22 @@ impl EstimatorKind {
         min_bps: u64,
         max_bps: u64,
     ) -> Box<dyn RateEstimator> {
+        self.build_for_stream(false, profile, start_bps, min_bps, max_bps)
+    }
+
+    pub(crate) fn build_for_stream(
+        self,
+        h264: bool,
+        profile: Profile,
+        start_bps: u64,
+        min_bps: u64,
+        max_bps: u64,
+    ) -> Box<dyn RateEstimator> {
         match self {
-            Self::FrameV1 => Box::new(crate::framecc::FrameCc::new(
-                profile, start_bps, min_bps, max_bps,
-            )),
+            Self::FrameV1 => Box::new(
+                crate::framecc::FrameCc::new(profile, start_bps, min_bps, max_bps)
+                    .for_h264_stream(h264),
+            ),
         }
     }
 }

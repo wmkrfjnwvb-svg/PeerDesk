@@ -24,6 +24,31 @@ class Interactions(unittest.TestCase):
                 self.assertEqual(sum(int(s.rsplit("=", 1)[1]) for s in phases), 390)
                 self.assertLess(int(phases[1].rsplit("=", 1)[1]), 30)
 
+    def test_shift_truncated_actions_without_changing_the_link_or_the_end(self):
+        with tempfile.TemporaryDirectory() as temp:
+            original, shifted = (Path(temp) / name for name in ("before", "after"))
+            cmd = [sys.executable, "-I", SCRIPTS / "frame_interactions.py"]
+            subprocess.run([*cmd, original], check=True)
+            subprocess.run([*cmd, shifted, "--shift-actions"], check=True)
+            with (shifted / "manifest.csv").open() as manifest:
+                rows = list(csv.DictReader(manifest))
+            self.assertEqual(len(rows), 24)
+            self.assertEqual({int(r["start_frame"]) for r in rows}, {281, 283, 287, 289})
+            for r in rows:
+                world = shifted / r["file"]
+                text = world.read_text().splitlines()
+                case = world.name.split("-startup-")[0]
+                ref = original / f"{case}__pre-drop-frame__{r['action']}.world"
+                def settings(lines):
+                    return [s for s in lines if not s.startswith(("name ", "phase."))]
+                self.assertEqual(settings(text), settings(ref.read_text().splitlines()))
+                self.assertEqual(int(r["start_frame"]) + int(r["action_frames"]), 300)
+                self.assertIn(f"phase.0 action=idle frames={r['start_frame']}", text)
+                self.assertIn(f"phase.1 action={r['action']} frames={r['action_frames']}", text)
+            self.assertNotEqual(subprocess.run(
+                [*cmd, Path(temp) / "wrong", "--shift-actions", "--observe-tail"],
+                capture_output=True).returncode, 0)
+
     def test_rebuild(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "actions"

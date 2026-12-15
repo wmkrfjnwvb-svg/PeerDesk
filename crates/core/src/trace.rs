@@ -8,6 +8,9 @@ use std::fmt::Write as _;
 
 use crate::Time;
 
+#[cfg(feature = "network-trace")]
+pub mod network;
+
 /// 追踪号，一次会话一个。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TraceId(pub u64);

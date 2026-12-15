@@ -1,0 +1,58 @@
+step,at_us,phase,call_id,parent_id,function,frame_id,media_seq,feedback_seq,detail
+790111,8866578,decision,790106,790104,sim.draw,152,1050,NA,sample=56 threshold_permille=102 hit=true
+790120,8866578,decision,790097,790096,link.forward,152,1050,NA,wire_bytes=381 kind=Media fragment=Some(0) lost_delta=1 queue_drop_delta=0
+790167,8866578,decision,790162,790160,sim.draw,152,1051,NA,sample=94 threshold_permille=102 hit=true
+790176,8866578,decision,790153,790152,link.forward,152,1051,NA,wire_bytes=387 kind=Media fragment=Some(0) lost_delta=1 queue_drop_delta=0
+792728,8899911,decision,792723,792721,sim.draw,153,1052,NA,sample=866 threshold_permille=102 hit=false
+792735,8899911,decision,792721,792720,sim.schedule,153,1052,NA,depart_us=8901105 jitter_us=66 arrival_us=8926171
+792743,8899911,decision,792714,792713,link.forward,153,1052,NA,wire_bytes=1194 kind=Media fragment=Some(0) lost_delta=0 queue_drop_delta=0
+794547,8927596,enter,794547,794542,crates/core/src/transport.rs:667::waits,NA,1054,NA,
+794548,8927596,enter,794548,794547,crates/core/src/transport.rs:672::awaited,NA,1054,NA,frame_id=152
+794549,8927596,exit,794548,794547,crates/core/src/transport.rs:672::awaited,NA,1054,NA,return=true
+794550,8927596,exit,794547,794542,crates/core/src/transport.rs:667::waits,NA,1054,NA,return=true
+795833,8940000,decision,795828,795826,sim.draw,NA,NA,186,sample=640 threshold_permille=102 hit=false
+796316,8960000,decision,796311,796309,sim.draw,NA,NA,187,sample=348 threshold_permille=102 hit=false
+796779,8961770,enter,796779,796778,crates/core/src/transport.rs:667::waits,NA,1056,NA,
+796780,8961770,enter,796780,796779,crates/core/src/transport.rs:672::awaited,NA,1056,NA,frame_id=153
+796781,8961770,exit,796780,796779,crates/core/src/transport.rs:672::awaited,NA,1056,NA,return=true
+796782,8961770,exit,796779,796778,crates/core/src/transport.rs:667::waits,NA,1056,NA,return=true
+798298,8967271,decision,798291,798271,history.resolve,152,1050,186,kind=Media bytes=381 sent_us=8866578 recv_us=None rtt_us=51000
+798299,8967271,decision,798291,798271,history.resolve,NA,1051,186,kind=Media bytes=387 sent_us=8866578 recv_us=None rtt_us=51000
+798300,8967271,decision,798291,798271,history.resolve,153,1052,186,kind=Media bytes=1194 sent_us=8899911 recv_us=Some(8926000) rtt_us=51000
+798505,8967271,decision,798504,798491,repair.budget,NA,NA,186,rate_bps=7768301 window_us=40000 allowance_bytes=38841 rtt_us=51000 queue_us=556
+798531,8967271,decision,798240,798239,repair.decision,152,NA,186,"Decision { frame: 152, fragment: 0, sent: Some(Time(8866578)), wait_us: 51556, allowance_bytes: 38841, used_bytes: 0, reason: Schedule }"
+798650,8967271,decision,798645,798643,sim.draw,152,1061,186,sample=111 threshold_permille=134 hit=true
+798659,8967271,decision,798636,798635,link.forward,152,1061,186,wire_bytes=381 kind=Retransmit fragment=Some(0) lost_delta=1 queue_drop_delta=0
+799232,8980000,decision,799227,799225,sim.draw,NA,NA,188,sample=32 threshold_permille=134 hit=true
+799582,8987842,decision,799581,799568,repair.budget,NA,NA,187,rate_bps=7768301 window_us=40000 allowance_bytes=38841 rtt_us=51000 queue_us=0
+799608,8987842,decision,799432,799431,repair.decision,152,NA,187,"Decision { frame: 152, fragment: 0, sent: Some(Time(8967271)), wait_us: 51000, allowance_bytes: 38841, used_bytes: 0, reason: TooEarly }"
+800208,8995457,enter,800208,800207,crates/core/src/transport.rs:667::waits,NA,1058,NA,
+800209,8995457,enter,800209,800208,crates/core/src/transport.rs:672::awaited,NA,1058,NA,frame_id=154
+800210,8995457,exit,800209,800208,crates/core/src/transport.rs:672::awaited,NA,1058,NA,return=true
+800211,8995457,exit,800208,800207,crates/core/src/transport.rs:667::waits,NA,1058,NA,return=true
+801841,9000000,decision,801836,801834,sim.draw,NA,NA,189,sample=912 threshold_permille=134 hit=false
+803006,9026079,decision,803005,802992,repair.budget,NA,NA,189,rate_bps=7768301 window_us=40000 allowance_bytes=38841 rtt_us=51000 queue_us=2440
+803032,9026079,decision,802772,802771,repair.decision,152,NA,189,"Decision { frame: 152, fragment: 0, sent: Some(Time(8967271)), wait_us: 53440, allowance_bytes: 38841, used_bytes: 0, reason: Schedule }"
+803151,9026079,decision,803146,803144,sim.draw,152,1065,189,sample=606 threshold_permille=134 hit=false
+803158,9026079,decision,803144,803143,sim.schedule,152,1065,189,depart_us=9026460 jitter_us=859 arrival_us=9052319
+803166,9026079,decision,803137,803136,link.forward,152,1065,189,wire_bytes=381 kind=Retransmit fragment=Some(0) lost_delta=0 queue_drop_delta=0
+803463,9029252,enter,803463,803458,crates/core/src/transport.rs:667::waits,NA,1064,NA,
+803464,9029252,enter,803464,803463,crates/core/src/transport.rs:672::awaited,NA,1064,NA,frame_id=155
+803465,9029252,exit,803464,803463,crates/core/src/transport.rs:672::awaited,NA,1064,NA,return=true
+803466,9029252,exit,803463,803458,crates/core/src/transport.rs:667::waits,NA,1064,NA,return=true
+804769,9040000,decision,804764,804762,sim.draw,NA,NA,191,sample=561 threshold_permille=134 hit=false
+805246,9052319,enter,805246,805233,crates/core/src/transport.rs:667::waits,NA,1065,NA,
+805247,9052319,enter,805247,805246,crates/core/src/transport.rs:672::awaited,NA,1065,NA,frame_id=151
+805248,9052319,exit,805247,805246,crates/core/src/transport.rs:672::awaited,NA,1065,NA,return=false
+805249,9052319,exit,805246,805233,crates/core/src/transport.rs:667::waits,NA,1065,NA,return=false
+805250,9052319,enter,805250,805233,crates/core/src/transport.rs:679::deliver,NA,1065,NA,frame_id=152
+805256,9052319,enter,805256,805233,crates/core/src/transport.rs:679::deliver,NA,1065,NA,frame_id=153
+805262,9052319,enter,805262,805233,crates/core/src/transport.rs:679::deliver,NA,1065,NA,frame_id=154
+805268,9052319,enter,805268,805233,crates/core/src/transport.rs:679::deliver,NA,1065,NA,frame_id=155
+805274,9052319,enter,805274,805233,crates/core/src/transport.rs:679::deliver,NA,1065,NA,frame_id=156
+805326,9052319,decision,805211,805210,receiver.reassembly,NA,1065,NA,"assembled_delta=5 decoded_delta=5 skipped_delta=0 bad_delta=0 reassembly=ReassemblyStats { delivered: 156, expired: 0, duplicates: 2, stale: 242, recovered: 91, held: 7 }"
+805352,9052319,decision,805351,805211,display,156,1065,NA,captured_us=8999910 latency_us=52409 trigger_frame=Some(152)
+806576,9065895,decision,806569,806549,history.resolve,NA,1061,191,kind=Retransmit bytes=381 sent_us=8967271 recv_us=None rtt_us=51000
+806747,9065895,decision,806746,806733,repair.budget,NA,NA,191,rate_bps=7768301 window_us=40000 allowance_bytes=38841 rtt_us=51000 queue_us=404
+806773,9065895,decision,806518,806517,repair.decision,152,NA,191,"Decision { frame: 152, fragment: 0, sent: Some(Time(9026079)), wait_us: 51404, allowance_bytes: 38841, used_bytes: 0, reason: TooEarly }"
+810942,9107229,decision,810932,810899,flight.settle,152,NA,193,result=Delivered

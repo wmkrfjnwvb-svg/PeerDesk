@@ -1,0 +1,9 @@
+seed,table,row,frame,diff
+1,measures.csv,12687357,209,capacity_after_bps=3312072->7443256 rate_after_bps=2318450->5210279
+1,feedback.csv,276,,processed_us=NA->12765729 oldest_before=NA->212 scheduled=NA->
+1,pacing.csv,12706227,210,rate_bps=5776253->12981038 tokens_before=7220->16226 tokens_ready=7220->16226 tokens_after=5764->14770
+1,frames.csv,212,212,payload_bytes=13189->24707 last_send_us=12737714->12807944 media_bytes=13573->25411 parity_bytes=2400->4800 retry_bytes=0->6307 link_lost=0->2 settled_us=12805795->12825867 shown_us=12774034->12784881 luma_psnr_db=42.62997015038116->44.02280810645099 link_bps=3477675->5884032 frame_raw_bytes=21046->35610 after_fec_bytes=21046->35610 after_profile_bytes=16836->28488 encoder_raw_bytes=14490->24516 encoder_budget_bytes=9899->16748 shadow_big_bytes=32237->54544 last_progress_us=NA->12807230 progress_fragments=NA->16 last_request_us=NA->12807230 active_us=12733206->12807230
+3,measures.csv,11407947,194,capacity_after_bps=4265192->8768097 rate_after_bps=2985634->6137667
+3,feedback.csv,618,,processed_us=29605876->29607140
+3,pacing.csv,11433219,197,rate_bps=5932882->12196422 tokens_before=7416->15245 tokens_ready=7416->15245 tokens_after=1760->9589
+3,frames.csv,197,197,link_bps=2985634->6137667 frame_raw_bytes=15535->31937 after_fec_bytes=15535->31937 after_profile_bytes=12428->25549 encoder_raw_bytes=12440->25573 encoder_budget_bytes=9471->19470 shadow_big_bytes=29135->59894
