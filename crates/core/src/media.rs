@@ -1820,6 +1820,27 @@ impl MediaSender {
         // 保留所有请求到预算做好为止，开编和只读观察使用同一份需求。
         let plan = self.frame_budget_at(now);
         #[cfg(feature = "network-trace")]
+        if self.codec == Codec::H264 {
+            diag::event(
+                "rate.budget",
+                TraceKey::Frame(self.last_frame.wrapping_add(1).max(1)),
+                || {
+                    let proof = self.network.receipt(now);
+                    format!(
+                        "receipt_us={:?} delivered_bps={:?} train={:?} change_bytes={:?} \
+                         rate_age_us={:?} request_bps={} frame_bytes={}",
+                        proof.map(|r| r.at.micros()),
+                        proof.map(|r| r.delivered_bps),
+                        proof.map(|r| r.train),
+                        proof.map(|r| plan.change_bytes(r.support())),
+                        plan.rate_age_us,
+                        plan.inputs.link_bps,
+                        plan.frame.bytes,
+                    )
+                },
+            );
+        }
+        #[cfg(feature = "network-trace")]
         diag::event(
             "encoder.budget",
             TraceKey::Frame(self.last_frame.wrapping_add(1).max(1)),
@@ -1855,6 +1876,9 @@ impl MediaSender {
     pub fn observe_delivery(&mut self) {
         if self.codec == Codec::H264 {
             self.network.observe_delivery();
+            #[cfg(feature = "network-trace")]
+            self.network
+                .track_receipts(self.cfg.policy.rate_stale_after_us);
         }
     }
 

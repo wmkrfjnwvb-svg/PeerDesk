@@ -149,3 +149,33 @@ fn received_fragments_change_measurement_but_do_not_confirm_a_reference() {
         assert!(rows.iter().any(|r| r.0 == name), "missing {name}");
     }
 }
+
+#[test]
+fn a_receipt_can_price_part_of_a_burst_without_refreshing_the_full_rate() {
+    let run = |track| {
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        tx.set_profile(Profile::WIRELESS);
+        if track {
+            tx.observe_delivery();
+        }
+        let report = |recv_bytes_per_s| Feedback {
+            recv_bytes_per_s,
+            ..Feedback::default()
+        };
+        tx.on_feedback(Time(1), &report(100_000));
+        tx.on_feedback(Time(2_000_010), &report(25_000));
+        let job = tx.start_frame(Time(2_000_011), 50_000);
+        (job.rate_stale, job.rate_bps, job.budget, job.burst_limit)
+    };
+    let journal = Rc::new(Journal::default());
+    let actual = network::observe(TraceId(5), journal.clone(), || run(true));
+    assert_eq!(actual, run(false));
+    assert!(actual.0);
+    let rows = journal.0.borrow();
+    let last = |name| rows.iter().rev().find(|v| v.0 == name).unwrap().1.as_str();
+    assert!(last("rate.receipt").ends_with("qualified=false"));
+    let budget = last("rate.budget");
+    assert!(budget.contains("receipt_us=Some(2000010)"));
+    assert!(budget.contains("rate_age_us=Some(2000010)"));
+    assert!(budget.contains("change_bytes=Some(3996)"), "{budget}");
+}

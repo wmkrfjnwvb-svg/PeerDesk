@@ -109,6 +109,13 @@ impl Inputs {
         }
     }
 
+    fn encoder_rate(&self, encoder: Share) -> u64 {
+        u64::try_from(encoder.bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(8)
+            .saturating_mul(self.fps)
+    }
+
     pub(super) fn allocate(
         self,
         previous_us: u64,
@@ -119,10 +126,7 @@ impl Inputs {
         let interval_us = self.interval(previous_us, gap_us);
         let encoder_interval_us = self.encoder_interval_us();
         let encoder = self.share(encoder_interval_us);
-        let encoder_bps = u64::try_from(encoder.bytes)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(8)
-            .saturating_mul(self.fps);
+        let encoder_bps = self.encoder_rate(encoder);
         FrameBudget {
             inputs: self,
             interval_us,
@@ -176,6 +180,27 @@ impl FrameBudget {
         });
         let left = share_bytes.saturating_sub(charge);
         self.frame.bytes = self.frame.bytes.min(left.max(self.encoder.bytes));
+    }
+
+    /// 只读对照。沿用原画像、额外纠错和排队折扣，收包只给变化帧的预支部分定价。
+    /// 不影响普通帧、细化、准入或调速。显式借用的上限仍由编码器最后执行。
+    #[cfg(any(test, feature = "network-trace"))]
+    pub(super) fn change_bytes(&self, support_bps: u64) -> u64 {
+        if self.big_frame_us == 0 {
+            return u64::MAX;
+        }
+        let inputs = Inputs {
+            link_bps: self.inputs.link_bps.min(support_bps),
+            ..self.inputs
+        };
+        let supported = inputs.share(self.encoder_interval_us);
+        let bytes = inputs
+            .encoder_rate(supported)
+            .saturating_mul(self.big_frame_us)
+            / 8_000_000;
+        let frame = u64::try_from(self.frame.bytes).unwrap_or(u64::MAX);
+        let full = self.encoder_bps.saturating_mul(self.big_frame_us) / 8_000_000;
+        bytes.max(frame).min(full)
     }
 
     fn remaining_us(&self) -> Option<u64> {
@@ -282,5 +307,42 @@ mod tests {
                 .shadow_big_bytes(0),
             None
         );
+    }
+    #[test]
+    fn same_receipt_cannot_give_a_smaller_burst_to_a_higher_target() {
+        let allowance = |link_bps| {
+            let support_bps = 3_536_000;
+            let inputs = Inputs {
+                link_bps,
+                fps: 30,
+                profile: Profile::WIRELESS,
+                feedback: Some(Feedback {
+                    queue_delay_us: 156,
+                    ..Feedback::default()
+                }),
+            };
+            let age = if support_bps >= link_bps {
+                6_696
+            } else {
+                6_746_649
+            };
+            let plan = inputs.allocate(33_337, Some(33_333), Some(age), ContentPolicy::OFFICE);
+            plan.change_bytes(support_bps)
+        };
+        assert_eq!(allowance(2_774_962), 27_660);
+        assert_eq!(allowance(4_184_608), 35_247);
+        assert!(allowance(3_536_001) >= allowance(3_536_000));
+    }
+
+    #[test]
+    fn delivery_buys_only_the_extra_bytes_at_the_same_net_rate() {
+        let plan = long_haul().allocate(33_333, None, None, ContentPolicy::OFFICE);
+        assert_eq!(plan.change_bytes(0), 506);
+        assert_eq!(plan.change_bytes(1), 506);
+        assert_eq!(plan.change_bytes(350_000), 759);
+        assert_eq!(plan.change_bytes(u64::MAX), 1518);
+        let mut unlimited = plan;
+        unlimited.big_frame_us = 0;
+        assert_eq!(unlimited.change_bytes(0), u64::MAX);
     }
 }

@@ -6,12 +6,24 @@ use std::num::NonZeroU32;
 
 #[cfg(feature = "network-trace")]
 mod attempts;
+#[cfg(feature = "network-trace")]
+mod receipts;
 
 use crate::adaptive::Profile;
 use crate::cc::delivery;
 use crate::cc::report::{ArrivalReport, SendHistory, SentPacket};
 use crate::estimator::{FrameInput, FrameMeasure, FrameObservation, Observation, RateEstimator};
 use crate::time::Time;
+
+/// 沿用 v1 对包串的直接认可和区间实收至少达到目标一半的判据。
+/// 上限只用于和请求比较，不代表测得了该容量。
+fn support_bps(delivered: u64, train: bool) -> u64 {
+    if train {
+        u64::MAX
+    } else {
+        delivered.saturating_mul(2)
+    }
+}
 
 /// 当前目标与发包节奏可重复读取。两者都不是实测容量。
 #[derive(Clone, Copy)]
@@ -66,10 +78,21 @@ pub(super) struct Network {
     delivery: Option<delivery::Window>,
     last: Option<Observation>,
     rate_seen: Option<Time>,
+    #[cfg(feature = "network-trace")]
+    receipts: Option<receipts::Window>,
 }
 
 #[cfg(feature = "network-trace")]
 impl Network {
+    pub fn track_receipts(&mut self, ttl_us: u64) {
+        self.receipts
+            .get_or_insert_with(|| receipts::Window::new(ttl_us));
+    }
+
+    pub fn receipt(&self, now: Time) -> Option<receipts::Receipt> {
+        self.receipts.as_ref()?.best(now)
+    }
+
     pub fn publish(&mut self, frame: u32, count: usize) {
         if let Some(a) = &mut self.attempts {
             a.publish(frame, count);
@@ -101,6 +124,8 @@ impl Network {
             delivery: None,
             last: None,
             rate_seen: None,
+            #[cfg(feature = "network-trace")]
+            receipts: None,
         }
     }
 
@@ -184,12 +209,32 @@ impl Network {
     /// 沿用 v1 的预算有效期判据。原片窗口另按最后确认原包的交网时间计龄。
     pub fn observe(&mut self, now: Time, observation: Observation) {
         let delivered = u64::from(observation.feedback.recv_bytes_per_s).saturating_mul(8);
-        if observation.ext.train_bytes_per_s > 0
-            || delivered.saturating_mul(2) >= self.estimator.evidence_bps()
-        {
-            self.rate_seen = Some(now);
-        }
+        self.note_rate(now, delivered, observation.ext.train_bytes_per_s > 0);
         self.last = Some(observation);
+    }
+
+    fn note_rate(&mut self, at: Time, delivered: u64, train: bool) {
+        #[cfg(feature = "network-trace")]
+        if let Some(window) = &mut self.receipts {
+            window.record(receipts::Receipt {
+                at,
+                delivered_bps: delivered,
+                train,
+            });
+        }
+        let supported = support_bps(delivered, train);
+        let target = self.estimator.evidence_bps();
+        let qualified = supported >= target;
+        #[cfg(feature = "network-trace")]
+        diag::event("rate.receipt", TraceKey::None, || {
+            format!(
+                "at_us={} delivered_bps={delivered} train={train} target_bps={target} qualified={qualified}",
+                at.micros()
+            )
+        });
+        if qualified {
+            self.rate_seen = Some(at);
+        }
     }
 
     pub const fn last_observation(&self) -> Option<Observation> {
@@ -254,6 +299,10 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        #[cfg(feature = "network-trace")]
+        if let Some(window) = &mut self.receipts {
+            window.reset(now);
+        }
         if let Some(window) = &mut self.delivery {
             window.change_path(now);
         }
@@ -445,5 +494,28 @@ mod tests {
         obs.ext.train_bytes_per_s = 1;
         link.observe(Time(30), obs);
         assert_eq!(link.rate_age_us(Time(34)), Some(4));
+    }
+    #[cfg(feature = "network-trace")]
+    #[test]
+    fn a_partial_report_keeps_its_original_time_without_certifying_the_target() {
+        let mut link = Network::new(Box::<Meter>::default());
+        link.track_receipts(20);
+        let obs = Observation {
+            feedback: Feedback {
+                recv_bytes_per_s: 49_999,
+                ..Feedback::default()
+            },
+            ext: Extension::default(),
+            rtt_us: 50,
+            in_flight: 0,
+            limit: Default::default(),
+        };
+        link.observe(Time(10), obs);
+        assert_eq!(link.rate_age_us(Time(18)), None);
+        let proof = link.receipt(Time(18)).unwrap();
+        assert_eq!(Time(18).since(proof.at), 8);
+        assert_eq!(proof.support(), 799_984);
+        link.path_changed(Time(20));
+        assert_eq!(link.receipt(Time(20)), None);
     }
 }
