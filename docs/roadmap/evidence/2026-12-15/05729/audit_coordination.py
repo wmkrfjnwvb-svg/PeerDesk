@@ -156,9 +156,38 @@ def check_restart():
         print(trial, "原片间隔、第二原片排队 µs 和严格退步", spacing, waiting, drops)
 
 
+def check_more():
+    require(review(load(HERE / "steady-line.csv")) == Result("suite", 2, 34),
+            "重新编译后同线结果不同")
+    require(review(load(HERE / "steady-16.csv")) == Result("suite", 4, 74),
+            "首个扩大组不同")
+    batch = load(HERE / "steady-gate.csv")
+    base = load(HERE / "base69-gate.csv")
+    equal({k: control[k] for k in base}, base)
+    bad = lost({k: control[k] for k in batch}, batch)
+    require(len(batch) == 20 and len(bad) == 13 and {k for k, _ in bad} == set(base),
+            "第二个扩大组不同")
+    a, b = first_change(table("base26-6", "feedback"), table("steady26-6", "feedback"))
+    require(a["seq"] == b["seq"] == "476" and a["floor"] == "162"
+            and b["floor"] == "163", "第 163 帧结算不符")
+    arrivals = {x["seq"]: int(x["arrived_us"]) for x in table("base26-6", "arrivals")}
+    require(arrivals["572"] - arrivals["563"] == 257163 and
+            arrivals["572"] < int(a["generated_us"]) < arrivals["575"],
+            "第 163 帧到达顺序不同")
+    after = load(HERE / "renew69-gate.csv")
+    seed6 = "5591320589438eb6"
+    equal({seed6: control[seed6]}, {seed6: after[seed6]})
+    require(len(lost(base, after)) == 3, "两场复验结果不同")
+    p, q = first_change(table("base26-9", "pacing"), table("steady26-9", "pacing"))
+    require(p["seq"] == q["seq"] == "651" and p["queued_packets"] == "5"
+            and q["queued_packets"] == "4", "种子 9 撤队位置不同")
+    print("第二组首处分歧在种子 6 反馈 476 和种子 9 派发 651")
+
+
 if __name__ == "__main__":
     check_timers()
     check_priority()
     check_repair_window()
     check_expiry()
     check_restart()
+    check_more()
