@@ -68,6 +68,29 @@ def check_priority():
     print("审批四片，序号", a["seq"], "由前帧补片变成了后帧首发")
 
 
+def check_repair_window():
+    require(review(load(HERE / "priority-line.csv")) == Result("suite", 2, 34),
+            "修正次序后同线结果不同")
+    batch = load(HERE / "priority-gate.csv")
+    bad = lost({k: control[k] for k in batch}, batch)
+    require(len(batch) == 16 and len(bad) == 11 and
+            {batch[k]["seed"] for k, _ in bad} == {"4", "12"}, "扩大结果不同")
+    for seed, seq, time, grants in [
+        (4, "610", "20912535", {"516": "181:1", "517": "181:2"}),
+        (12, "581", "17751191", {"470": "169:2|170:2"}),
+    ]:
+        case = f"priority26-{seed}"
+        a, b = first_change(table(f"base26-{seed}", "pacing"), table(case, "pacing"))
+        require(a["at_us"] == b["at_us"] == time and a["seq"] == b["seq"] == seq,
+                "首次派发分歧不同")
+        require((a["queued_packets"], b["queued_packets"]) == ("2", "1"),
+                "补片排队数不同")
+        recorded = {r["seq"]: r["scheduled"] for r in table(case, "feedback")}
+        require(all(recorded[k] == ids for k, ids in grants.items()), "补片审批不同")
+        print("种子、首个少一份预留的批次与包", seed, a["batch"], seq)
+
+
 if __name__ == "__main__":
     check_timers()
     check_priority()
+    check_repair_window()
