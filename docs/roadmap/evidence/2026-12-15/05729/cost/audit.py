@@ -162,6 +162,36 @@ def check_decisions(name):
     return first
 
 
+GATES = [(1, 2, 0, 0), (12, 2, 0, 34), (16, 40, 7, 71)]
+
+
+def check_gates():
+    from gate import LINE, TARGET, frozen, review
+    prior = load(HERE.parent / "reviewed-gate.csv")
+    current = load(HERE / "gate.csv")
+    require(next(iter(current)) == TARGET, "未从原始场景开始")
+    for n, improvements, failures, historical in GATES:
+        rows = dict(list(current.items())[:n])
+        old = {k: control[k] for k in rows}
+        base = {k: frozen[k] for k in rows}
+        require(len(rows) == n, "缺少世界")
+        if n == 12:
+            require(rows.keys() == LINE, "同线路世界集合不同")
+        counts = len(lost(rows, old)), len(lost(old, rows)), len(lost(base, rows))
+        require(counts == (improvements, failures, historical), "累计分数变化")
+        if not failures:
+            review(rows)
+        else:
+            require(n == len(current), "发现退步后仍在扩大")
+        print(n, "场，对横带进、退，对冻结退", *counts)
+    require(len(current) == GATES[-1][0], "末轮记录不全")
+    overlap = {k: prior[k] for k in current if k in prior}
+    measured = {k: current[k] for k in overlap}
+    print("上一研究分支", len(overlap), "场，进、退",
+          len(lost(measured, overlap)), len(lost(overlap, measured)))
+
+
+
 if __name__ == "__main__":
     forecast()
     check_defer()
@@ -243,3 +273,4 @@ if __name__ == "__main__":
     samples = time_samples("pay")
     require(len(samples) == 255 and samples[((len(samples) - 1) * 95 + 99) // 100][0] == 75235,
             "最终实显等待不同")
+    check_gates()
