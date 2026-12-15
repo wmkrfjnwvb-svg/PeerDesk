@@ -221,3 +221,40 @@ fn media_time_and_a_first_indivisible_repair_have_inclusive_boundaries() {
     assert!(!budget.busy(800_000, 10_000));
     assert!(budget.busy(800_000, 9_999));
 }
+
+#[test]
+fn a_probe_cluster_can_use_exactly_the_unreserved_bytes() {
+    let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+    tx.set_start_probe(true);
+    let now = Time(10_000);
+    tx.probe_on_candidate(now, tx.rate_bps() * 2);
+    let probe = tx.pending_probe.unwrap();
+    let mut cost = Traffic::default();
+    cost.reserve_probes(probe.packets);
+    tx.rtt_us = 250_000;
+    for extra in [1, 0] {
+        let mut pacer = Pacer::new(now);
+        let available = tx.send_budget(&pacer).available();
+        let bytes = usize::try_from(available - cost.probe + extra).unwrap();
+        pacer.push(vec![Outgoing {
+            flags: 0,
+            body: vec![0; bytes],
+            kind: PacketKind::Media,
+            fragment: Some((1, 0)),
+        }]);
+        assert_eq!(tx.take_probes_for(&pacer).len(), usize::from(extra == 0));
+    }
+}
+
+#[test]
+fn one_byte_of_existing_debt_disables_the_empty_queue_exception() {
+    let mut budget = SendBudget {
+        reserved: Traffic::default(),
+        limit: 1000,
+        repair_limit: 1000,
+    };
+    assert!(budget.reserve_repair(1));
+    assert!(!budget.reserve_repair(1000));
+    assert!(budget.busy(0, 33_333));
+    assert!(budget.reserve_repair(999));
+}
