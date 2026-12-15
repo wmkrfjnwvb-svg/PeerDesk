@@ -568,7 +568,7 @@ fn reordered_request(ack_first: bool) -> usize {
     assert_eq!(pair.tx.in_flight(), 0);
     let approved = repairs.len();
     // 审批与入队分离，后来的 ACK 必须能撤销已经批准但尚未入队的补片。
-    FeedbackEffect::Network(repairs).apply(&pair.tx, &mut pair.pacer);
+    FeedbackEffect::Network(repairs).apply(&mut pair.tx, &mut pair.pacer);
     assert!(pair.pacer.is_empty());
     approved
 }

@@ -299,8 +299,7 @@ fn send_paced(
     media: &mut MediaSender,
 ) -> Result<(), NetError> {
     let now = link.now();
-    let bps = media.dispatch_bps(now, pacer, pacing);
-    let batch = pacer.dispatch(now, bps);
+    let batch = media.dispatch_ready(now, pacer, pacing);
     for o in batch.packets {
         if !source.current() {
             return Err(NetError::Closed(STOPPED_BY_HOST.to_owned()));
@@ -929,7 +928,7 @@ impl Accepted {
                                             j.measures(&mut media);
                                         }
                                     }
-                                    result.effect.apply(&media, &mut pacer);
+                                    result.effect.apply(&mut media, &mut pacer);
                                     if network {
                                         if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) {
                                             break e.to_string();
@@ -1088,7 +1087,7 @@ impl Accepted {
                     if let Some(j) = &journal {
                         j.measures(&mut media);
                     }
-                    for cluster in media.take_probes() {
+                    for cluster in media.take_probes_for(&pacer) {
                         pacer.push_probe(cluster);
                     }
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
@@ -1251,7 +1250,7 @@ impl Accepted {
                     }
                     // 在途数据超过上限：这一帧不编，变化攒着，等确认之后编最新的画面。
                     // （被在途上限、节奏器拦下时 frame_gate 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
-                    let pacer_busy = pacer.busy(media.pacing_bps(pacing), 1_000_000 / u64::from(opts.fps.max(1)));
+                    let pacer_busy = media.send_budget(&pacer).busy(media.pacing_bps(pacing), 1_000_000 / u64::from(opts.fps.max(1)));
                     if encoding {
                         continue;
                     }

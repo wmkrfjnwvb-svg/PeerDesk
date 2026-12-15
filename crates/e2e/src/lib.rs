@@ -1615,7 +1615,7 @@ fn send_ready(
             tx.rate_bps()
         )
     });
-    let dispatch = pacer.dispatch(now, bps);
+    let dispatch = tx.dispatch_ready(now, pacer, pacing);
     diag::event("pacer.credit", TraceKey::None, || {
         format!(
             "credit={:?} packets={} queued_bytes={}",

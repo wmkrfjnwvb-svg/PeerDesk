@@ -21,11 +21,11 @@ fn receipt_withdraws_only_the_queued_copy_even_without_trace_or_frame_ack() {
     let batch = tx.on_feedback_datagram(Time(70_000), &nacks).unwrap();
     assert_eq!(batch.len(), 2);
     let expected = batch[1].body.len();
-    FeedbackEffect::Network(batch.clone()).apply(&tx, &mut pacer);
+    FeedbackEffect::Network(batch.clone()).apply(&mut tx, &mut pacer);
     let update = tx
         .on_feedback_datagram(Time(75_000), &packet_report(1, true, &[]))
         .unwrap();
-    FeedbackEffect::Network(update).apply(&tx, &mut pacer);
+    FeedbackEffect::Network(update).apply(&mut tx, &mut pacer);
     assert_eq!(pacer.queued_bytes(), expected);
     assert!(!tx.wanted(&batch[0]));
     assert!(tx.wanted(&batch[1]));
@@ -97,13 +97,13 @@ fn repeated_effect_cannot_reserve_twice_or_reopen_a_dispatched_repair() {
     let now = Time(70_000);
     let packets = tx.on_feedback_datagram(now, &ask).unwrap();
     let approved = FeedbackEffect::Network(packets.clone());
-    approved.clone().apply(&tx, &mut pacer);
-    approved.clone().apply(&tx, &mut pacer);
+    approved.clone().apply(&mut tx, &mut pacer);
+    approved.clone().apply(&mut tx, &mut pacer);
     assert_eq!(pacer.queued_bytes(), packets[0].body.len());
     let sent = pacer.pop_ready(now, 1_000_000);
     assert_eq!(sent, packets);
     tx.on_packet_sent(now, 11, &sent[0]);
-    approved.apply(&tx, &mut pacer);
+    approved.apply(&mut tx, &mut pacer);
     assert!(pacer.is_empty());
 }
 
@@ -124,7 +124,7 @@ fn reservation_covers_data_parity_repairs_and_unfinished_probes_until_dispatch()
         )
         .unwrap();
     pacer.push(packets.clone());
-    FeedbackEffect::Network(repair).apply(&tx, &mut pacer);
+    FeedbackEffect::Network(repair).apply(&mut tx, &mut pacer);
     pacer.push_probe(ProbeCluster {
         id: 5,
         target_bps: 9_600_000,
@@ -150,7 +150,7 @@ fn reservation_covers_data_parity_repairs_and_unfinished_probes_until_dispatch()
     };
     tx.on_feedback_datagram(now, &encode_feedback_v2(&ack, &[], None))
         .unwrap();
-    FeedbackEffect::DeliveryOnly.apply(&tx, &mut pacer);
+    FeedbackEffect::DeliveryOnly.apply(&mut tx, &mut pacer);
     assert_eq!(pacer.reserved().repair, 0);
     assert_eq!(
         pacer.reserved().wire_bytes(),

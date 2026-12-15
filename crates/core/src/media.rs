@@ -14,7 +14,7 @@ use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 mod arbiter;
 pub use arbiter::FeedbackEffect;
 mod allocation;
-pub use allocation::Traffic;
+pub use allocation::{SendBudget, Traffic};
 pub mod budget;
 mod feedback_in;
 mod flight;
@@ -451,6 +451,8 @@ pub struct FrameJob {
     pub budget: usize,
     /// 新画面已等过完整在途周期时锁定的包体窗口。编码期间的回报不能扩大它。
     pub delayed_window: Option<u64>,
+    /// 本任务付费的纠错比例及采样损耗。发布时不得改用编码期间的新反馈。
+    pub protection: (u16, u16),
     /// 额外的大帧上限（字节），只作用于该任务。
     pub burst_limit: Option<usize>,
     /// 上次之后判定丢失的帧。
@@ -1841,6 +1843,10 @@ impl MediaSender {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
             delayed_window,
+            protection: (
+                self.fec_permille(),
+                plan.inputs.feedback.map_or(0, |r| r.loss_permille),
+            ),
             burst_limit: plan.burst_limit,
             lost,
             feedback,
@@ -2042,16 +2048,13 @@ impl MediaSender {
             .saturating_sub(VIDEO_HEADER_LEN)
             // 按较长的 RS 校验分片头留出空间（异或的短 2 字节，不另算）
             .saturating_sub(RS_PARITY_PREFIX);
-        let floor = self.fec_permille();
+        let (floor, loss) = job.protection;
         let protected = self.fec == Fec::Rs
             && job.burst_limit.is_some()
             && !encoded.key
             && self.codec == Codec::H264;
         let dependent = protected && self.awaiting_borrowed_input();
         let (max, ratio) = if protected {
-            let loss = self
-                .last_observation()
-                .map_or(0, |obs| obs.feedback.loss_permille);
             // 预算在开编时锁定。只有发布时仍依赖未结算的提前输入，
             // 才改变本帧分片形状。其余沿用原先的输入纠错比例。
             if dependent {
@@ -3155,6 +3158,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     mod activity;
+    mod coordinator;
     mod idle_restore;
     mod lifecycle;
     mod quiet_retry;
@@ -5802,9 +5806,9 @@ mod tests {
                 &mut crate::stage_feedback::Latest::default(),
             )
             .unwrap();
-        FeedbackEffect::StageOnly.apply(&tx, &mut pacer);
+        FeedbackEffect::StageOnly.apply(&mut tx, &mut pacer);
         assert!(!pacer.is_empty(), "阶段快照无权清队列");
-        receipt.effect.apply(&tx, &mut pacer);
+        receipt.effect.apply(&mut tx, &mut pacer);
         assert!(pacer.is_empty(), "送达后不能再交网");
         assert_eq!(tx.last_observation().unwrap().feedback, before);
     }

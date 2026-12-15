@@ -190,7 +190,10 @@ impl Round {
         inventory: &Inventory<'_>,
         mut observe: impl FnMut(Decision),
     ) -> Plan {
-        let mut plan = Plan::default();
+        let mut plan = Plan {
+            approved: self.now,
+            ..Plan::default()
+        };
         for (index, &id) in requests.iter().enumerate() {
             if self.used_bytes >= self.allowance_bytes {
                 plan.capped = count(requests.len() - index);
@@ -222,6 +225,7 @@ impl Round {
 /// 消费一次计划，登记排队及旧口径计数。实际发送时刻只能由 on_packet_sent 记录。
 #[derive(Default)]
 pub(super) struct Plan {
+    approved: Time,
     packets: Vec<Outgoing>,
     reserved: BTreeSet<Fragment>,
     bytes: u64,
@@ -233,7 +237,7 @@ pub(super) struct Plan {
 impl Plan {
     pub fn commit(self, attempts: &mut Attempts, stats: &mut SenderStats) -> Selection {
         for id in self.reserved {
-            attempts.queue(id);
+            attempts.queue(id, self.approved);
         }
         stats.resend_capped = stats.resend_capped.saturating_add(self.capped);
         stats.resend_skipped = stats.resend_skipped.saturating_add(self.skipped);

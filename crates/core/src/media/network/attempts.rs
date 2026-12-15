@@ -58,7 +58,7 @@ impl Attempt {
 struct Slot {
     original: Option<Time>,
     latest: Option<Attempt>,
-    queued: bool,
+    queued: Option<Time>,
     received_at: Option<Time>,
 }
 
@@ -70,7 +70,7 @@ pub(in crate::media) enum Retry {
 
 impl Slot {
     fn retry(&self) -> Option<Retry> {
-        if self.queued {
+        if self.queued.is_some() {
             return Some(Retry::Queued);
         }
         let last = self.latest?;
@@ -124,9 +124,19 @@ impl Attempts {
         Some(self.slot(id)?.latest?.at)
     }
 
-    pub fn queue(&mut self, id: Fragment) {
+    pub fn queued_since(&self, id: Fragment) -> Option<Time> {
+        self.slot(id)?.queued
+    }
+
+    pub fn cancel(&mut self, id: Fragment) {
         if let Some(slot) = self.slot_mut(id) {
-            slot.queued = true;
+            slot.queued = None;
+        }
+    }
+
+    pub fn queue(&mut self, id: Fragment, at: Time) {
+        if let Some(slot) = self.slot_mut(id) {
+            slot.queued.get_or_insert(at);
         }
     }
 
@@ -153,7 +163,7 @@ impl Attempts {
         if packet.kind == PacketKind::Media {
             slot.original.get_or_insert(packet.send_time);
         } else {
-            slot.queued = false;
+            slot.queued = None;
         }
         slot.latest = Some(Attempt {
             seq: packet.seq,
@@ -175,7 +185,7 @@ impl Attempts {
         if received {
             slot.received_at.get_or_insert(now);
             if cfg!(feature = "h264-retract-queued") {
-                slot.queued = false;
+                slot.queued = None;
             }
         }
         // 旧副本的回报可以证明内容已到，不能改变新副本的覆盖状态。

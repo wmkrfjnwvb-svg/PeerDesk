@@ -287,6 +287,7 @@ mod tests {
             frame_id: 7,
             budget: 40_000,
             delayed_window: None,
+            protection: (0, 0),
             burst_limit: None,
             lost: Vec::new(),
             feedback: None,

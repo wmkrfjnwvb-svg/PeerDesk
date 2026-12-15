@@ -716,7 +716,10 @@ impl<'a> Pair<'a> {
         let frame_us = 1_000_000 / u64::from(self.s.fps.max(1));
         use peerdesk_core::media::admission::{Block, Decision};
         let demand = self.tx.frame_demand(self.pending);
-        let pacer_busy = self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us);
+        let pacer_busy = self
+            .tx
+            .send_budget(&self.pacer)
+            .busy(self.tx.pacing_bps(self.pacing), frame_us);
         let slot = self
             .tx
             .request_frame(now, demand.wanted(), self.encoding.busy(), pacer_busy);
@@ -983,7 +986,7 @@ impl<'a> Pair<'a> {
             self.tx.on_tick(now);
             self.drain_journal(false);
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
-            for cluster in self.tx.take_probes() {
+            for cluster in self.tx.take_probes_for(&self.pacer) {
                 diag::event("probe.enqueue", TraceKey::None, || {
                     format!(
                         "group={} target_bps={} packets={}",
@@ -1211,7 +1214,7 @@ impl<'a> Pair<'a> {
                 return Ok(());
             };
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
-            effect.apply(&self.tx, &mut self.pacer);
+            effect.apply(&mut self.tx, &mut self.pacer);
             diag::event("arbiter.applied", TraceKey::None, || {
                 format!(
                     "queued_bytes={} flight_bytes={} target_bps={} oldest={:?} key_pending={}",

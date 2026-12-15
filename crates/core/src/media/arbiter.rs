@@ -27,7 +27,7 @@ impl FeedbackEffect {
     }
 
     /// 以当前在途帧为准。审批到入队之间可能已经收到更新的确认。
-    pub fn apply(self, sender: &MediaSender, pacer: &mut Pacer) {
+    pub fn apply(self, sender: &mut MediaSender, pacer: &mut Pacer) {
         let approved = match self {
             Self::StageOnly => return,
             Self::DeliveryOnly => None,
@@ -43,7 +43,56 @@ impl FeedbackEffect {
         pacer.retain(&mut unique);
         if let Some(mut batch) = approved {
             batch.retain(unique);
+            let mut grant = sender.send_budget(pacer);
+            batch.retain(|packet| {
+                if grant.reserve_repair(packet.body_bytes()) {
+                    return true;
+                }
+                sender.release(packet);
+                false
+            });
             pacer.push_front(batch);
         }
+    }
+}
+
+impl MediaSender {
+    fn release(&mut self, packet: &Outgoing) {
+        if let (PacketKind::Retransmit, Some(id)) = (packet.kind, packet.fragment) {
+            self.network.attempts.cancel(id);
+        }
+    }
+
+    fn dispatchable(&self, now: super::Time, packet: &Outgoing) -> bool {
+        if !self.wanted(packet) {
+            return false;
+        }
+        if let (PacketKind::Retransmit, Some(id)) = (packet.kind, packet.fragment) {
+            // 本端的审批寿命不等于接收端的剩余重组时间。过期后仍可接受新请求。
+            return self
+                .network
+                .attempts
+                .queued_since(id)
+                .is_some_and(|at| now.since(at) < self.cfg.deadline_us);
+        }
+        true
+    }
+
+    /// 回报之后或队列在等待期间，帧可能已经结算。先撤销，再回填令牌和派发。
+    pub fn dispatch_ready(
+        &mut self,
+        now: super::Time,
+        pacer: &mut Pacer,
+        pacing: bool,
+    ) -> crate::pacer::Dispatch {
+        pacer.retain(|packet| {
+            if self.dispatchable(now, packet) {
+                return true;
+            }
+            self.release(packet);
+            false
+        });
+        let bps = self.dispatch_bps(now, pacer, pacing);
+        pacer.dispatch(now, bps)
     }
 }

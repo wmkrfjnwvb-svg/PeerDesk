@@ -66,3 +66,78 @@ impl Outgoing {
         u64::try_from(self.body.len()).unwrap_or(u64::MAX)
     }
 }
+
+/// 单次决策读取的一份队列快照。媒体、纠错、补发和探测都按包体占用。
+#[derive(Debug, Clone, Copy)]
+pub struct SendBudget {
+    pub reserved: Traffic,
+    pub limit: u64,
+}
+
+impl SendBudget {
+    #[must_use]
+    pub fn committed(self) -> u64 {
+        self.reserved
+            .media_bytes()
+            .saturating_add(self.reserved.probe)
+    }
+
+    #[must_use]
+    pub fn available(self) -> u64 {
+        self.limit.saturating_sub(self.committed())
+    }
+
+    fn fits(&self, bytes: u64) -> bool {
+        self.committed() == 0 || bytes <= self.available()
+    }
+
+    // 首个不可分割的包可以在空队列启程。已有预留不能为新请求重复使用。
+    pub(super) fn reserve_repair(&mut self, bytes: u64) -> bool {
+        if !self.fits(bytes) {
+            return false;
+        }
+        self.reserved.repair = self.reserved.repair.saturating_add(bytes);
+        true
+    }
+
+    #[must_use]
+    pub fn busy(self, rate_bps: u64, interval_us: u64) -> bool {
+        self.committed().saturating_mul(8_000_000) / rate_bps.max(1) > interval_us
+    }
+}
+
+impl super::MediaSender {
+    #[must_use]
+    pub fn send_budget(&self, pacer: &crate::pacer::Pacer) -> SendBudget {
+        SendBudget {
+            reserved: pacer.reserved(),
+            limit: super::Admission::rate_window(self.rtt_us, self.rate_bps()),
+        }
+    }
+
+    /// 探测组按整体预留。若与已承诺的流量冲突，保留到下次检查，但不能晚于原有结论。
+    pub fn take_probes_for(
+        &mut self,
+        pacer: &crate::pacer::Pacer,
+    ) -> Vec<crate::cc::probe::ProbeCluster> {
+        let Some(cluster) = self.pending_probe else {
+            return Vec::new();
+        };
+        let live = if cluster.id & super::IDLE_PROBE_ID_BASE != 0 {
+            !self.probing_late && self.probing.is_some_and(|p| p.id == cluster.id)
+        } else {
+            self.start_probe.is_some_and(|p| p.id == cluster.id)
+        };
+        if !live {
+            self.pending_probe = None;
+            return Vec::new();
+        }
+        let mut cost = Traffic::default();
+        cost.reserve_probes(cluster.packets);
+        if self.send_budget(pacer).fits(cost.probe) {
+            self.take_probes()
+        } else {
+            Vec::new()
+        }
+    }
+}
