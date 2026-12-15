@@ -115,7 +115,39 @@ def check_last_interval():
     print("第 282 帧原片合计不变，校验减少 248 B。单次补发尾片后的上界不变。")
 
 
+def check_two_intervals():
+    rows = load(HERE / "repeat.csv") | load(HERE / "repeat-recheck.csv")
+    baseline = load(HERE / "gate.csv")
+    closing = load(HERE / "closing-gate.csv")
+    expected = {"1", "6", "9", "11"}
+    require({r["seed"] for r in rows.values()} == expected and len(rows) == 4,
+            "隔离四场种子不符")
+    for key, observation in rows.items():
+        prior = baseline if observation["seed"] == "11" else closing
+        require(all(v == prior[key][k] for k, v in observation.items() if k != "wall_ms"),
+                "隔离场不是预期的既有轨迹")
+    current = compare(rows)
+    require(len(current.gains) == 22 and not current.losses and len(current.before) == 21
+            and not current.added and current.removed == {("d2adb994471c2293", "net_queue_dropped")},
+            "可重复支出四场比较不同")
+    frames = table("end11.csv")
+    before = [r for r in frames if r["run"] == "closing-stage"]
+    final = [r for r in frames if r["run"] == "repeat"]
+    require([r["final_qp"] for r in before[:3]] == ["32", "27", "24"]
+            and [r["final_qp"] for r in final[:3]] == ["32", "27", "26"], "首处选择不同")
+    previous, opening = final[1:3]
+    duration = 2 * int(opening["encoder_interval_us"]) - int(opening["queue_delay_us"])
+    capacity = duration * int(opening["link_bps"]) // 8_000_000 - int(opening["queued_bytes"])
+    price = int(previous["media_bytes"]) + int(previous["parity_bytes"])
+    require((opening["frame_id"], previous["final_bytes"], capacity, price * 2) ==
+            ("316", "1176", 4294, 4892), "两次交网定价不符")
+    require(before[-1]["shown_us"] == "NA" and final[-1]["shown_us"] == "32986787",
+            "末帧实显有变化")
+    print("第 316 帧两拍可用 4294 B，按上次大小需要 4892 B。四场相对横带 22 进 0 退。")
+
+
 if __name__ == "__main__":
     check_versions()
     check_charge()
     check_last_interval()
+    check_two_intervals()
