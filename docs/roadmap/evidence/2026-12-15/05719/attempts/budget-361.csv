@@ -1,0 +1,3 @@
+case,arrival,delivery_x2_bps,previous,sample,lows,direct,target,age_us,budget,limit,allowed,qp,payload,psnr
+evidence,22526412,3536000,6841061,3964232,3,true,2774962,6696,9221,rate,27660,19,4539,43.82161485704796
+continuity,22526412,3536000,6841061,3964232,2,false,4184608,6746649,13905,stale,13905,22,3480,43.72965719437139

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from results import HERE, control, frozen, load, lost, read, require, save, v1
 
-NAMES = ("base", "coded", "bytes", "both", "question", "evidence")
+NAMES = ("base", "coded", "bytes", "both", "question", "evidence", "continuity")
 
 
 def verify(path, expected):

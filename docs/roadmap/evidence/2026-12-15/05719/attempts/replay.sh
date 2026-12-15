@@ -10,7 +10,7 @@ dest=$(cd "$2" && pwd)
 source_commit=6f42760e0156eff7906e6e19b8e183606abe3746
 flags=h264-link-service,h264-batch-confidence,h264-stationary-band
 export CARGO_TARGET_DIR="$dest/build"
-unset AUDIT_FRESH PD_TEST_ORDER AUDIT_CURSOR AUDIT_DATAGRAM AUDIT_CREDIT PD_AUDIT_QUEUE
+unset AUDIT_SPAN AUDIT_FRESH PD_TEST_ORDER AUDIT_CURSOR AUDIT_DATAGRAM AUDIT_CREDIT PD_AUDIT_QUEUE
 build_copy() {
   local kind=$1 file
   shift
@@ -83,9 +83,24 @@ build_copy limit coded-replay balance question limit
 mkdir "$dest/limit"
 AUDIT_FRESH=197 record limit 5 2>"$dest/stale.log"
 [[ $(grep '^audit_fresh,' "$dest/stale.log") == audit_fresh,197 ]]
-build_copy evidence coded-replay balance question evidence
+build_copy evidence coded-replay balance question evidence loss
 batch evidence
 mkdir "$dest/evidence"
 record evidence 5
 python3 -B "$proof/answers.py" "$dest/question/s5" "$dest/limit/s5" "$dest/evidence/s5" "$dest/both-fb240" "$dest/answers"
+python3 -B "$proof/cuts.py" "$base/s5" "$dest/question/s5" "$dest/evidence/s5" "$dest/rates"
+AUDIT_DATAGRAM=1,0,29080000,74 "$dest/evidence-trace" --network --temporal \
+  "${worlds[5]}" "$dest/fb603" 2>"$dest/fb603.log"
+[[ $(grep '^restored,' "$dest/fb603.log") == restored,1,0,29080000,74 ]]
+build_copy short coded-replay balance question evidence short
+mkdir "$dest/short"
+AUDIT_SPAN=depart record short 5 2>"$dest/span.log"
+[[ $(grep '^audit_span,' "$dest/span.log") == audit_span,500,1307 ]]
+python3 -B "$proof/peak_path.py" "$dest/evidence/s5" "$dest/short/s5" "$dest/fb603" "$dest/peak"
+
+build_copy continuity coded-replay balance question evidence continuity
+batch continuity
+mkdir "$dest/continuity"
+record continuity 5
+python3 -B "$proof/rounds.py" "$dest/evidence/s5" "$dest/continuity/s5" "$dest/streaks"
 python3 -B "$proof/compare.py" "$dest"
