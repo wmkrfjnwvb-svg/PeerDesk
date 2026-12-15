@@ -1,0 +1,2 @@
+frame,data_count,original,parity,rtx_new,rtx_duplicate,rtx_late,rtx_lost,seq,sent_us,queue_us,depart_us,shown_us,wait_us
+195,105,89,13,3,32,34,5,1348,11100595,61887,11163682,11189012,189122
