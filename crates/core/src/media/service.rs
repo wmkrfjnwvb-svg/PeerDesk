@@ -44,6 +44,12 @@ pub struct ServiceBudget {
 }
 
 impl ServiceBudget {
+    /// 沿用当前预算的排队目标。超过目标后不再借用下一拍的细化额度。
+    #[must_use]
+    pub fn queue_full(self) -> bool {
+        self.queue_us >= super::budget::QUEUE_TARGET_US
+    }
+
     /// 和编码器原有的整步额度使用相同的发送目标，扣除本次已知的排队。
     #[must_use]
     pub fn available(self, horizon_us: u64) -> u64 {

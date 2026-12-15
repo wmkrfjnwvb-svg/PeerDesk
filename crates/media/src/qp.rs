@@ -219,6 +219,7 @@ pub struct QpControl {
     stopped: bool,
     first_change: bool,
     prior_parity: bool,
+    refine_pressure: bool,
     /// 补清晰一帧最多补多少字节（见 [`Self::set_refine_step`]）。
     refine_step: Option<u64>,
 }
@@ -265,6 +266,21 @@ pub(crate) struct Step {
 }
 
 impl QpControl {
+    pub(crate) fn set_refine_pressure(&mut self, under_pressure: bool) {
+        self.refine_pressure = under_pressure;
+    }
+
+    /// 路径已经排满时，连续两帧静止补清晰共享两拍的当前目标。
+    /// 不积攒省下的额度。单步上限和第一步继续变清晰的资格仍由 refine_floor 判断。
+    fn refine_allowance(&self, target: u64) -> u64 {
+        let budget = target.saturating_mul(REFINE_BUDGET_FACTOR);
+        match self.last {
+            Some((bytes, _, Kind::Refine)) if self.refine_pressure => {
+                budget.saturating_sub(bytes.saturating_sub(budget))
+            }
+            _ => budget,
+        }
+    }
     /// 第一帧输入后的反馈如果只涉及更早的校验，仍按当前预算编码，
     /// 只限制一次调粗幅度。下一帧继续按实测结果调整。
     pub(crate) fn set_prior_parity(&mut self, old: bool) {
@@ -284,6 +300,7 @@ impl QpControl {
             stopped: false,
             first_change: false,
             prior_parity: false,
+            refine_pressure: false,
             refine_step: None,
         }
     }
@@ -524,7 +541,7 @@ impl QpControl {
                 source = "refine";
                 let floor = self.refine_floor(
                     self.qp.unwrap_or(BASE_QP),
-                    target.saturating_mul(REFINE_BUDGET_FACTOR),
+                    self.refine_allowance(target),
                     pixels,
                     Some(
                         self.refine_step
@@ -893,6 +910,21 @@ mod tests {
             c.next(Kind::Change, 4_800, 7_000, P720, Some(200), None),
             KEY_MIN_QP
         );
+    }
+
+    #[test]
+    fn queued_refinement_pays_the_previous_excess_before_taking_another_step() {
+        let mut c = QpControl::default();
+        c.on_frame(Kind::Refine, 1672, 25, 10_000, Coded::Unchanged);
+        let next = |c: &QpControl| c.next(Kind::Refine, 670, 5000, 10_000, None, None);
+        let normal = next(&c);
+        assert!(normal < 24);
+        c.set_refine_pressure(true);
+        assert_eq!(next(&c), 24);
+        c.on_frame(Kind::Refine, 670, 25, 10_000, Coded::Unchanged);
+        assert_eq!(next(&c), normal);
+        c.on_frame(Kind::Change, 1672, 25, 10_000, Coded::Unknown);
+        assert_eq!(next(&c), normal);
     }
 
     #[test]

@@ -1717,6 +1717,7 @@ impl H264Encoder {
         let cap = self.wide_cap(bps);
         self.qp.set_cap(cap);
         self.qp.set_prior_parity(false);
+        self.qp.set_refine_pressure(false);
         self.qp.set_refine_step(self.refine_step());
         let qp = self
             .qp
@@ -2061,6 +2062,8 @@ impl H264Encoder {
         };
         let cap = self.wide_cap(self.bps);
         self.qp.set_cap(cap);
+        self.qp
+            .set_refine_pressure(self.service.is_some_and(|s| s.queue_full()));
         self.qp
             .set_prior_parity(self.service.is_some_and(|s| s.prior_parity()));
         self.qp.set_refine_step(self.refine_step());
