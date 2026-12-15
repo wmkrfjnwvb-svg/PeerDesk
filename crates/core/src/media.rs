@@ -1856,19 +1856,19 @@ impl MediaSender {
 
         let (lost, feedback) = std::mem::take(&mut self.notes);
         self.refresh = Refresh::default();
+        let fec = self.fec_permille();
+        // 开编时冻结输入归属。编码期间的下一次采集不能改变该任务。
+        let service = self.service_budget(start, &plan, fec);
         let delayed_window = self
             .input_since
             .take()
             .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
             .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
-        let fec = self.fec_permille();
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
             delayed_window,
-            service: self
-                .service_budget(start, &plan, fec)
-                .filter(|_| delayed_window.is_none()),
+            service: service.filter(|_| delayed_window.is_none()),
             protection: (fec, plan.inputs.feedback.map_or(0, |r| r.loss_permille)),
             burst_limit: plan.burst_limit,
             lost,
@@ -2097,8 +2097,11 @@ impl MediaSender {
             .map_or(max, |window| {
                 protection::fit_window(encoded.payload.len(), max, ratio, window, job.budget)
             });
-        let same = !encoded.key && hint.is_some_and(Hint::same_as_previous);
-        let max = job.service.filter(|_| same).map_or(max, |service| {
+        // 像素一致只证明可复用画面。合并后的输入即使相同，也不借用补清晰的额度。
+        let background = job
+            .service
+            .filter(|s| !s.has_input && !encoded.key && hint.is_some_and(Hint::same_as_previous));
+        let max = background.map_or(max, |service| {
             service.refine_width(encoded.payload.len(), max, job)
         });
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
@@ -2162,7 +2165,7 @@ impl MediaSender {
         let deferred = std::mem::take(&mut self.deferred);
         self.recent.push_back(Kept {
             frame: frame_id,
-            resume: service::Resume::published(job, deferred && same, reserved),
+            resume: service::Resume::published(job, deferred && background.is_some(), reserved),
             input: job.frame_input(encoded.key, hint),
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)

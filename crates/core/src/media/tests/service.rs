@@ -390,3 +390,47 @@ fn older_references_only_reduce_unfunded_parity_after_all_originals_fit() {
         );
     }
 }
+
+#[test]
+fn identical_pixels_do_not_turn_an_input_job_into_background_refinement() {
+    for (input_at_start, parity) in [(true, 1200), (false, 638)] {
+        let mut tx = activity::awaiting_receipt();
+        let feedback = encode_feedback_v2(
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                queue_delay_us: 7000,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: 1,
+                arrivals: vec![Some(Time(40_000))],
+            }),
+        );
+        let now = Time(200_000);
+        tx.on_feedback_datagram(now, &feedback).unwrap();
+        if input_at_start {
+            tx.screen_changed(now);
+        }
+        let mut job = tx.start_frame(now, 50_000);
+        job.interval_us = 200_000;
+        job.budget = 15_889;
+        job.service.as_mut().unwrap().link_bps = 923_876;
+        // 异步编码期间发生的下一次输入属于后续任务。
+        tx.screen_changed(Time(201_000));
+        let hint = Hint::unpack(&mut [0x81, 46]);
+        let packets = tx
+            .finish_with_hint(
+                Time(202_000),
+                &job,
+                Some(closed_service_payload(1199, false, 23)),
+                true,
+                hint,
+            )
+            .unwrap();
+        assert_eq!(packets.len(), 3);
+        assert_eq!(Traffic::packets(&packets[..2]).wire_bytes(), 1263);
+        assert_eq!(Traffic::packets(&packets[2..]).wire_bytes(), parity);
+    }
+}

@@ -61,6 +61,7 @@ pub struct ServiceBudget {
     pending: PendingReference,
     accelerating: bool,
     repair_pending: bool,
+    pub(super) has_input: bool,
     sample: QueueSample,
 }
 
@@ -233,6 +234,7 @@ impl MediaSender {
             prior_parity: self.network.prior_parity(self.sent_start),
             pending,
             sample,
+            has_input: self.input_since.is_some(),
             // 已在帧率上限时，不把取整误差当成提速。
             accelerating: plan.interval_us > plan.encoder_interval_us
                 && self
