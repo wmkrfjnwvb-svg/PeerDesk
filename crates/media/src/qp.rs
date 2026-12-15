@@ -884,6 +884,15 @@ mod tests {
     }
 
     #[test]
+    fn change_at_the_exact_target_skips_rounding_and_an_affordable_step_is_inclusive() {
+        let c = QpControl::default();
+        // 22 B 正好装下。若先调粗再调回，两次整除会让它看起来还能再降一级。
+        assert_eq!(c.adjust_change(22, 30, None, Queue::Below, 22), 30);
+        // 降一级的估计刚好等于目标，允许这一步。
+        assert_eq!(c.adjust_change(1000, 30, None, Queue::Below, 1104), 29);
+    }
+
+    #[test]
     fn each_job_replaces_both_limits_even_when_leaving_a_wide_link() {
         let mut c = QpControl::new(MAX_QP);
         c.on_frame(Kind::Key, 14_000, 40, P720, Coded::Unknown);
