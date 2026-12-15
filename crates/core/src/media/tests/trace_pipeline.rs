@@ -85,64 +85,7 @@ fn a_queue_drop_and_a_random_loss_have_distinct_causes_and_tracing_preserves_dra
 fn received_fragments_change_measurement_but_do_not_confirm_a_reference() {
     let journal = Rc::new(Journal::default());
     network::observe(TraceId(8), journal.clone(), || {
-        let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
-        tx.set_reports(true);
-        tx.observe_delivery();
-        let mut history = crate::temporal::Source::default();
-        let screen = Arc::new(Screen::new(64, 64, 0));
-        let packets = tx
-            .on_rgb_frame(Time::ZERO, &screen, true, 50_000, &mut history)
-            .unwrap();
-        let frame_bytes = tx.in_flight();
-        tx.on_packet_sent(Time(1), 6034, &packets[0]);
-        let feedback = encode_feedback_v2(
-            &Feedback::default(),
-            &[],
-            Some(&ArrivalReport {
-                base_seq: 6034,
-                arrivals: vec![Some(Time(27_000))],
-            }),
-        );
-        for at in [52_000, 53_000] {
-            tx.on_feedback_datagram(Time(at), &feedback).unwrap();
-            assert_eq!(tx.original_delivery(Time(at), 33_333).unwrap().packets, 1);
-            assert_eq!(tx.in_flight(), frame_bytes);
-        }
-        tx.on_tick(Time(54_000));
-        tx.expire_unacked(Time(54_000));
-        assert_eq!(
-            tx.request_frame(Time(54_000), true, false, false)
-                .transport(),
-            Some(Block::Reference)
-        );
-        tx.delivery_path_changed(Time(55_000));
-        assert_eq!(
-            tx.original_delivery(Time(55_000), 33_333).unwrap().packets,
-            0
-        );
-        assert_eq!(tx.in_flight(), frame_bytes);
-        assert!(tx.key_pending());
-        let confirm = encode_feedback_v2(
-            &Feedback {
-                floor: 1,
-                delivered: 1,
-                ..Feedback::default()
-            },
-            &[],
-            None,
-        );
-        tx.on_feedback_datagram(Time(56_000), &confirm).unwrap();
-        assert!(!tx.key_pending());
-        assert_eq!(tx.in_flight(), 0);
-        let changed = Arc::new(Screen::new(64, 64, 9));
-        let next = tx
-            .on_rgb_frame(Time(66_666), &changed, true, 50_000, &mut history)
-            .unwrap();
-        tx.on_packet_sent(Time(66_667), 6055, &next[0]);
-        assert_eq!(
-            tx.original_delivery(Time(66_667), 33_333).unwrap().packets,
-            0
-        );
+        activity::rgb_across_path_change(true);
     });
     let rows = journal.0.borrow();
     for name in ["flight.expiry", "probe.check", "history.resolve"] {

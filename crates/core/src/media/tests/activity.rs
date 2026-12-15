@@ -86,3 +86,69 @@ fn one_symbol_is_progress_but_all_symbols_cannot_describe_an_incomplete_frame() 
     report(&mut tx, Time(230_000), &[(1, PROGRESS | 5)]);
     assert_eq!(tx.admission(Time(230_000)).recent_bytes, 0);
 }
+
+/// 同一组 RGB 输入、重复回报和切路，供常规回归与开启跟踪的检查共同使用。
+pub(super) fn rgb_across_path_change(track: bool) -> (Vec<Outgoing>, Vec<Outgoing>) {
+    let mut tx = MediaSender::new(cfg(), Box::new(FakeEncoder::default()));
+    tx.set_reports(true);
+    if track {
+        tx.observe_delivery();
+    }
+    let arrivals =
+        |tx: &MediaSender, now: Time| tx.original_delivery(now, 33_333).map(|e| e.packets);
+    let mut history = crate::temporal::Source::default();
+    let screen = Arc::new(Screen::new(64, 64, 0));
+    let packets = tx
+        .on_rgb_frame(Time::ZERO, &screen, true, 50_000, &mut history)
+        .unwrap();
+    let frame_bytes = tx.in_flight();
+    tx.on_packet_sent(Time(1), 6034, &packets[0]);
+    let feedback = encode_feedback_v2(
+        &Feedback::default(),
+        &[],
+        Some(&ArrivalReport {
+            base_seq: 6034,
+            arrivals: vec![Some(Time(27_000))],
+        }),
+    );
+    for at in [52_000, 53_000] {
+        tx.on_feedback_datagram(Time(at), &feedback).unwrap();
+        assert_eq!(arrivals(&tx, Time(at)), track.then_some(1));
+        assert_eq!(tx.in_flight(), frame_bytes);
+    }
+    tx.on_tick(Time(54_000));
+    tx.expire_unacked(Time(54_000));
+    assert_eq!(
+        tx.request_frame(Time(54_000), true, false, false)
+            .transport(),
+        Some(Block::Reference)
+    );
+    tx.delivery_path_changed(Time(55_000));
+    assert_eq!(arrivals(&tx, Time(55_000)), track.then_some(0));
+    assert_eq!(tx.in_flight(), frame_bytes);
+    assert!(tx.key_pending());
+    let confirm = encode_feedback_v2(
+        &Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        },
+        &[],
+        None,
+    );
+    tx.on_feedback_datagram(Time(56_000), &confirm).unwrap();
+    assert!(!tx.key_pending());
+    assert_eq!(tx.in_flight(), 0);
+    let changed = Arc::new(Screen::new(64, 64, 9));
+    let next = tx
+        .on_rgb_frame(Time(66_666), &changed, true, 50_000, &mut history)
+        .unwrap();
+    tx.on_packet_sent(Time(66_667), 6055, &next[0]);
+    assert_eq!(arrivals(&tx, Time(66_667)), track.then_some(0));
+    (packets, next)
+}
+
+#[test]
+fn measuring_delivery_does_not_change_rgb_packets_or_release_the_reference() {
+    assert_eq!(rgb_across_path_change(true), rgb_across_path_change(false));
+}
