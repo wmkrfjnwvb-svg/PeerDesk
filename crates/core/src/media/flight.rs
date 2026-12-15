@@ -96,8 +96,7 @@ impl Flight {
 
     pub(super) fn recent_bytes(&self, now: Time, interval_us: u64) -> u64 {
         self.frames()
-            .filter(|f| now.since(f.active_at()) < interval_us)
-            .map(|f| f.body_bytes)
+            .map(|frame| frame.charge(now, interval_us))
             .sum()
     }
 
@@ -153,6 +152,27 @@ impl Flight {
 }
 
 impl Pending {
+    /// 准入按未结算的整帧收费。只有请求仍在窗口内时，单列其延长的阻塞。
+    fn charge(&self, now: Time, interval_us: u64) -> u64 {
+        let recent = now.since(self.active_at()) < interval_us;
+        let bytes = if recent { self.body_bytes } else { 0 };
+        #[cfg(feature = "network-trace")]
+        diag::event("flight.admission", TraceKey::Frame(self.id), || {
+            let progress = self.progress.map(|(at, _)| at);
+            let request_only =
+                recent && now.since(progress.unwrap_or(self.published)) >= interval_us;
+            format!(
+                "published_us={} progress_us={:?} request_us={:?} progress={:?} \
+                 interval_us={interval_us} request_only={request_only} charged_bytes={bytes}",
+                self.published.micros(),
+                progress.map(Time::micros),
+                self.requested.map(Time::micros),
+                self.progress.map(|(_, count)| count),
+            )
+        });
+        bytes
+    }
+
     /// 新增收片和有效的重复请求都能延长等待。两者都不会重写发布时刻。
     #[must_use]
     pub fn active_at(&self) -> Time {

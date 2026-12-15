@@ -179,3 +179,35 @@ fn a_receipt_can_price_part_of_a_burst_without_refreshing_the_full_rate() {
     assert!(budget.contains("rate_age_us=Some(2000010)"));
     assert!(budget.contains("change_bytes=Some(3996)"), "{budget}");
 }
+
+#[test]
+fn admission_trace_identifies_when_only_a_request_keeps_a_frame_charged() {
+    use super::activity::{awaiting_receipt, report};
+
+    let journal = Rc::new(Journal::default());
+    let mut tx = awaiting_receipt();
+    report(&mut tx, Time(10_000), &[(1, PROGRESS | 2)]);
+    report(&mut tx, Time(90_000), &[(1, PROGRESS | 2), (1, 3)]);
+    report(&mut tx, Time(120_000), &[(1, 4)]);
+    network::observe(TraceId(12), journal.clone(), || {
+        for (at, expected) in [
+            (159_999, tx.in_flight()),
+            (160_000, tx.in_flight()),
+            (240_000, 0),
+        ] {
+            assert_eq!(tx.admission(Time(at)).recent_bytes, expected);
+        }
+    });
+    let rows = journal.0.borrow();
+    let charges = rows
+        .iter()
+        .filter(|r| r.0 == "flight.admission")
+        .map(|r| r.1.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(charges.len(), 3);
+    assert!(charges[0].contains("request_only=false"));
+    assert!(charges[1].contains("request_only=true"));
+    assert!(charges[1].contains("progress_us=Some(10000) request_us=Some(90000)"));
+    assert!(charges[2].contains("request_only=false"));
+    assert!(charges[2].contains("charged_bytes=0"));
+}

@@ -1,6 +1,6 @@
 use super::*;
 
-fn awaiting_receipt() -> MediaSender {
+pub(super) fn awaiting_receipt() -> MediaSender {
     let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
     tx.set_reports(true);
     tx.set_probe_ids(true);
@@ -29,7 +29,7 @@ fn awaiting_receipt() -> MediaSender {
     tx
 }
 
-fn report(tx: &mut MediaSender, now: Time, items: &[(u32, u16)]) -> Vec<repair::Reason> {
+pub(super) fn report(tx: &mut MediaSender, now: Time, items: &[(u32, u16)]) -> Vec<repair::Reason> {
     let buf = encode_feedback_v2(&Feedback::default(), items, None);
     let mut reasons = Vec::new();
     tx.on_feedback_with_repairs(now, &buf, |d| reasons.push(d.reason))
