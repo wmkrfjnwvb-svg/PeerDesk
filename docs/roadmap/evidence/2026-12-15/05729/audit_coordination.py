@@ -1,6 +1,12 @@
 """从压缩明细重新找出提前过期和补片被挤掉的第一处分歧。"""
+import gzip
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
 from audit_admission import HERE, KEY, control, equal, load, lost, read, records, require
 from gate import Result, review
+from late import waits
 
 
 def table(case, name):
@@ -90,7 +96,43 @@ def check_repair_window():
         print("种子、首个少一份预留的批次与包", seed, a["batch"], seq)
 
 
+def freezes(case):
+    with TemporaryDirectory() as temp:
+        folder = Path(temp)
+        name = "opportunities.csv"
+        with gzip.open(HERE / case / (name + ".gz")) as src:
+            (folder / name).write_bytes(src.read())
+        trace = SimpleNamespace(folder=folder, frames=table(case, "frames"))
+        return [item for item in waits(trace) if item[0] > 200_000]
+
+
+def check_expiry():
+    require(review(load(HERE / "horizon-line.csv")) == Result("suite", 2, 34),
+            "分离窗口后同线结果不同")
+    batch = load(HERE / "horizon-gate.csv")
+    bad = lost({k: control[k] for k in batch}, batch)
+    require(len(batch) == 16 and len(bad) == 4 and
+            {k for k, _ in bad} == {"513f2901ec789db8"}, "扩大结果不同")
+    base, trial = "base26-4", "horizon26-4"
+    a, b = first_change(table(base, "pacing"), table(trial, "pacing"))
+    require(a["seq"] == b["seq"] == "618" and a["queued_packets"] == "2"
+            and b["queued_packets"] == "1", "等候队列首次变化不同")
+    for case, gap, count in [(base, 31390, 16), (trial, 11031, 17)]:
+        p = {x["seq"]: x for x in table(case, "pacing")}
+        f = {x["seq"]: x for x in table(case, "feedback")}
+        require(f["516"]["scheduled"] == "181:1" and "602:20896000" in f["518"]["arrivals"]
+                and p["602"]["frame"] == "181" and p["602"]["fragment"] == "1",
+                "补片及原片确认不匹配")
+        data = [int(x["at_us"]) for x in p.values()
+                if x["frame"] == "182" and x["kind"] == "original"]
+        require(data[1] - data[0] == gap, "下一帧间距变化")
+        late = freezes(case)
+        require(len(late) == count, "按实显复算冻结数不同")
+        print(case, "下一帧原片间距 µs 与冻结数", gap, count)
+
+
 if __name__ == "__main__":
     check_timers()
     check_priority()
     check_repair_window()
+    check_expiry()
