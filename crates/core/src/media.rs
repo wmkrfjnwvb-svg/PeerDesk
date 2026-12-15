@@ -447,6 +447,8 @@ pub struct FrameJob {
     pub frame_id: u32,
     /// 字节预算。
     pub budget: usize,
+    /// 新画面已等过完整在途周期时锁定的包体窗口。编码期间的回报不能扩大它。
+    pub delayed_window: Option<u64>,
     /// 额外的大帧上限（字节），只作用于该任务。
     pub burst_limit: Option<usize>,
     /// 上次之后判定丢失的帧。
@@ -633,7 +635,7 @@ pub struct MediaSender {
     /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
     inter_cost: overlap::InterCost,
     /// 自上一次采集交给编码器后是否又有新的桌面。只在提交下一任务时消费。
-    input_pending: bool,
+    input_since: Option<Time>,
     encode_us: u64,
     encode_hw: bool,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
@@ -718,7 +720,7 @@ impl MediaSender {
             sent_start: None,
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
             inter_cost: overlap::InterCost::default(),
-            input_pending: false,
+            input_since: None,
             encode_us: 0,
             encode_hw: false,
             refresh: Refresh::default(),
@@ -1329,7 +1331,7 @@ impl MediaSender {
             k.following == FollowingCapture::Borrowed
                 && self.flight.contains(k.frame)
                 && self.network.attempts.first(k.frame).is_none_or(|first| {
-                    self.input_pending
+                    self.input_since.is_some()
                         && now.since(first) < 1_000_000 / u64::from(self.fps().max(1))
                 })
         })
@@ -1338,7 +1340,7 @@ impl MediaSender {
     // 提前输入若经过一轮反馈仍未结算，而紧随的增量帧已经交网，
     // 最多等到后者自己的回执机会。只合并后续采集，不迟滞静止细化或独立帧修复。
     fn awaiting_input_receipt(&self, now: Time) -> bool {
-        if !self.input_pending {
+        if self.input_since.is_none() {
             return false;
         }
         let mut pending = self.recent.iter().rev();
@@ -1404,7 +1406,7 @@ impl MediaSender {
 
     // 首片真正交网才开始计时。只用当前发送历史和本地需求，不预知下一次输入。
     fn refinement_window(&self, now: Time, input: &Kept) -> Option<budget::RefinementWindow> {
-        let demand = self.frame_demand(self.input_pending);
+        let demand = self.frame_demand(self.input_since.is_some());
         if !demand.encoder
             || demand.changed
             || demand.loss_notice
@@ -1449,9 +1451,10 @@ impl MediaSender {
             self.rtt_us,
             self.rate_bps(),
             self.frame_budget(),
-            recent,
+            recent.body,
             self.key_pending(),
         );
+        state.reference_reserve = recent.reference;
         state.follow_repair = state.key_pending && self.can_follow_repair(now);
         state.input_slot_busy = self.input_slot_busy(now);
         state.awaiting_input_receipt = self.awaiting_input_receipt(now);
@@ -1537,7 +1540,7 @@ impl MediaSender {
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
         self.scale.on_change(now);
-        self.input_pending = true;
+        self.input_since.get_or_insert(now);
         if let Some(latest) = self.recent.back_mut() {
             latest.following = match latest.following {
                 FollowingCapture::IdleRepair => FollowingCapture::NewInput,
@@ -1818,10 +1821,15 @@ impl MediaSender {
 
         let (lost, feedback) = std::mem::take(&mut self.notes);
         self.refresh = Refresh::default();
-        self.input_pending = false;
+        let delayed_window = self
+            .input_since
+            .take()
+            .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
+            .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
+            delayed_window,
             burst_limit: plan.burst_limit,
             lost,
             feedback,
@@ -2044,6 +2052,15 @@ impl MediaSender {
         } else {
             (max, floor)
         };
+        let initial = max;
+        let max = job
+            .delayed_window
+            .filter(|_| {
+                self.codec == Codec::H264 && self.fec == Fec::Rs && !encoded.key && !protected
+            })
+            .map_or(max, |window| {
+                protection::fit_window(encoded.payload.len(), max, ratio, window, job.budget)
+            });
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
@@ -2118,8 +2135,15 @@ impl MediaSender {
         let wire = out.iter().fold(0u64, |total, packet| {
             total.saturating_add(u64::try_from(packet.body.len()).unwrap_or(u64::MAX))
         });
+        let savings = initial
+            .saturating_sub(max)
+            .saturating_mul(out.len().saturating_sub(data_count));
+        let cost = flight::Cost {
+            body: wire,
+            reference: u64::try_from(savings).unwrap_or(u64::MAX),
+        };
         self.flight
-            .publish(frame_id, now, wire, data_count, out.len());
+            .publish(frame_id, now, cost, data_count, out.len());
         self.stats.frames = self.stats.frames.saturating_add(1);
         self.stats.video_bytes = self
             .stats
@@ -3124,6 +3148,7 @@ mod tests {
     mod quiet_retry;
     #[cfg(feature = "network-trace")]
     mod repair_evidence;
+    mod rs_fit;
     mod scale_evidence;
     mod scale_supply;
     mod stage_feedback;

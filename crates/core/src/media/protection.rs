@@ -61,6 +61,31 @@ pub(super) fn input_layout(len: usize, max: usize, loss: u16, floor: u16) -> (us
     (width, updated)
 }
 
+/// 同片数下均分载荷，缩短 RS 的补零列。只在能让整帧回到速率窗口内时改动。
+/// 与 Flight 一样按包体计费，保留原片头及校验前缀，不计外层数据报头。
+pub(super) fn fit_window(len: usize, max: usize, ratio: u16, window: u64, share: usize) -> usize {
+    use crate::proto::VIDEO_HEADER_LEN;
+    use crate::transport::{rs_count, RS_PARITY_PREFIX};
+    let data = len.div_ceil(max.max(1));
+    let parity = rs_count(data, ratio);
+    if data < 2 || parity == 0 || max > usize::from(u16::MAX) {
+        return max;
+    }
+    // data + parity <= 256 且每片不超过 u16 上限。
+    let body = |width| {
+        let size = len + (data + parity) * VIDEO_HEADER_LEN + parity * (RS_PARITY_PREFIX + width);
+        u64::try_from(size).unwrap_or(u64::MAX)
+    };
+    let width = len.div_ceil(data);
+    // 只有尾片会变长。即使被单独请求，也应能装进当前扣过排队的帧预算。
+    let tail = len - (data - 1) * width;
+    if tail <= share && body(max) > window && body(width) <= window {
+        width
+    } else {
+        max
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

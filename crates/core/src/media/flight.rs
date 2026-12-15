@@ -38,27 +38,29 @@ struct Published {
     pending: Pending,
     data: usize,
     total: usize,
+    reference: u64,
+}
+
+/// 实际包体和仅为限制依赖增长而保留的额度一起发布、一起解除。
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Cost {
+    pub body: u64,
+    pub reference: u64,
 }
 
 impl Flight {
-    pub(super) fn publish(
-        &mut self,
-        id: u32,
-        now: Time,
-        body_bytes: u64,
-        data: usize,
-        total: usize,
-    ) {
+    pub(super) fn publish(&mut self, id: u32, now: Time, cost: Cost, data: usize, total: usize) {
         self.0.push_back(Published {
             pending: Pending {
                 id,
                 published: now,
-                body_bytes,
+                body_bytes: cost.body,
                 progress: None,
                 requested: None,
             },
             data,
             total,
+            reference: cost.reference,
         });
     }
 
@@ -104,10 +106,13 @@ impl Flight {
         self.frames().any(|frame| frame.id == id)
     }
 
-    pub(super) fn recent_bytes(&self, now: Time, interval_us: u64) -> u64 {
-        self.frames()
-            .map(|frame| frame.charge(now, interval_us))
-            .sum()
+    pub(super) fn recent_bytes(&self, now: Time, interval_us: u64) -> Cost {
+        self.0.iter().fold(Cost::default(), |mut total, p| {
+            let cost = p.pending.charge(now, interval_us, p.reference);
+            total.body = total.body.saturating_add(cost.body);
+            total.reference = total.reference.saturating_add(cost.reference);
+            total
+        })
     }
 
     /// 只结算确实发布过的帧。边界已推进但确认位图不再覆盖时，保留未知原因。
@@ -163,9 +168,10 @@ impl Flight {
 
 impl Pending {
     /// 准入按未结算的整帧收费。只有请求仍在窗口内时，单列其延长的阻塞。
-    fn charge(&self, now: Time, interval_us: u64) -> u64 {
+    fn charge(&self, now: Time, interval_us: u64, reserve: u64) -> Cost {
         let recent = now.since(self.active_at()) < interval_us;
         let bytes = if recent { self.body_bytes } else { 0 };
+        let reference = if recent { reserve } else { 0 };
         #[cfg(feature = "network-trace")]
         diag::event("flight.admission", TraceKey::Frame(self.id), || {
             let progress = self.progress.map(|(at, _)| at);
@@ -173,14 +179,17 @@ impl Pending {
                 recent && now.since(progress.unwrap_or(self.published)) >= interval_us;
             format!(
                 "published_us={} progress_us={:?} request_us={:?} progress={:?} \
-                 interval_us={interval_us} request_only={request_only} charged_bytes={bytes}",
+                 interval_us={interval_us} request_only={request_only} charged_bytes={bytes} reference_reserve={reference}",
                 self.published.micros(),
                 progress.map(Time::micros),
                 self.requested.map(Time::micros),
                 self.progress.map(|(_, count)| count),
             )
         });
-        bytes
+        Cost {
+            body: bytes,
+            reference,
+        }
     }
 
     /// 新增收片和有效的重复请求都能延长等待。两者都不会重写发布时刻。
@@ -222,8 +231,26 @@ mod tests {
     #[test]
     fn repeated_request_and_forward_progress_have_separate_clocks() {
         let mut flight = Flight::default();
-        flight.publish(11, Time(5), 1200, 5, 6);
-        flight.publish(12, Time(8), 900, 5, 6);
+        flight.publish(
+            11,
+            Time(5),
+            Cost {
+                body: 1200,
+                reference: 0,
+            },
+            5,
+            6,
+        );
+        flight.publish(
+            12,
+            Time(8),
+            Cost {
+                body: 900,
+                reference: 0,
+            },
+            5,
+            6,
+        );
         flight.report(Time(10), &[(11, 3), (11, 2)], &[(11, 4)]);
         flight.report(Time(20), &[(11, 3), (11, 1)], &[(11, 4), (99, 5)]);
         let first = flight.frames().next().unwrap();
@@ -242,12 +269,30 @@ mod tests {
     #[test]
     fn the_wait_includes_transfer_and_never_skips_an_active_head() {
         let mut flight = Flight::default();
-        flight.publish(1, Time(5), 625, 5, 6);
-        flight.publish(2, Time(10), 1, 5, 6);
+        flight.publish(
+            1,
+            Time(5),
+            Cost {
+                body: 625,
+                reference: 0,
+            },
+            5,
+            6,
+        );
+        flight.publish(
+            2,
+            Time(10),
+            Cost {
+                body: 1,
+                reference: 0,
+            },
+            5,
+            6,
+        );
         let wait = Wait::new(250_000, 10_000, 0);
         flight.report(Time(50), &[], &[(1, 0)]);
-        assert_eq!(flight.recent_bytes(Time(60), 11), 625);
-        assert_eq!(flight.recent_bytes(Time(61), 11), 0);
+        assert_eq!(flight.recent_bytes(Time(60), 11).body, 625);
+        assert_eq!(flight.recent_bytes(Time(61), 11).body, 0);
         assert_eq!(flight.expire_first(Time(430_049), wait), None);
         assert_eq!(
             flight.expire_first(Time(430_050), wait),
@@ -277,7 +322,16 @@ mod tests {
     fn settlement_uses_coverage_and_emits_only_actual_pending_ids_once() {
         let mut flight = Flight::default();
         for id in [1, 2, 17, 33, 34] {
-            flight.publish(id, Time(0), 125, 5, 6);
+            flight.publish(
+                id,
+                Time(0),
+                Cost {
+                    body: 125,
+                    reference: 0,
+                },
+                5,
+                6,
+            );
         }
         let receipt = Feedback {
             floor: 33,
