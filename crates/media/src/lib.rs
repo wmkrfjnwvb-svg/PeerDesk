@@ -2064,8 +2064,14 @@ impl H264Encoder {
             Some(s) if s.queue_full() => qp::Queue::Full {
                 prior_parity: s.prior_parity(),
             },
+            Some(s) if !s.queue_sampled() => qp::Queue::Unreported,
             Some(_) => qp::Queue::Below,
             None => qp::Queue::Unknown,
+        };
+        let qp_budget = qp::Budget {
+            target,
+            key_allowed,
+            queue,
         };
         self.qp.set_refine_step(self.refine_step());
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
@@ -2077,17 +2083,9 @@ impl H264Encoder {
                 qp: self.qp.capped(kind, q),
                 step: None,
             },
-            None => self.qp.choose(
-                kind,
-                qp::Budget {
-                    target,
-                    key_allowed,
-                    queue,
-                },
-                pixels,
-                area.map(|a| a.by_detail),
-                moved,
-            ),
+            None => self
+                .qp
+                .choose(kind, qp_budget, pixels, area.map(|a| a.by_detail), moved),
         };
         let plan = encode_log::Plan {
             kind,
@@ -2193,7 +2191,7 @@ impl H264Encoder {
         let actual = u64::try_from(data.len()).unwrap_or(u64::MAX);
         self.refine_cost.observe(kind, choice, target, actual);
         self.qp
-            .on_frame_in_queue(kind, actual, qp, pixels, coded, queue);
+            .commit_frame(kind, actual, qp, pixels, coded, qp_budget);
         let converged = self.qp.converged();
         self.soft_converged = Some(converged);
         let retry = if retry_us.is_some() {

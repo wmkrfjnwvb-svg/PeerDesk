@@ -69,6 +69,33 @@ impl LinkState {
     }
 }
 
+/// 只描述本次能匹配的到达，负回报和未携带到达记录的缺片请求不产生排队样本。
+#[derive(Clone, Copy)]
+enum Arrivals {
+    Empty,
+    Parity(Time),
+    Other,
+}
+
+impl Arrivals {
+    fn from_results(packets: &[crate::cc::report::PacketResult]) -> Self {
+        if !packets.iter().any(|p| p.recv_time.is_some()) {
+            return Self::Empty;
+        }
+        // 混合报告和含有负报告的批次都不能当作单独的旧校验。
+        if packets.iter().all(|p| {
+            p.recv_time.is_some()
+                && p.sent.kind == crate::cc::report::PacketKind::Media
+                && p.sent.frame.is_none()
+        }) {
+            if let Some(at) = packets.iter().map(|p| p.sent.send_time).max() {
+                return Self::Parity(at);
+            }
+        }
+        Self::Other
+    }
+}
+
 pub(super) struct Network {
     link: LinkState,
     estimator: Box<dyn RateEstimator>,
@@ -76,7 +103,7 @@ pub(super) struct Network {
     pub(super) attempts: attempts::Attempts,
     delivery: Option<delivery::Window>,
     last: Option<Observation>,
-    parity_at: Option<Time>,
+    arrivals: Arrivals,
     rate_seen: Option<Time>,
     #[cfg(feature = "network-trace")]
     receipts: Option<receipts::Window>,
@@ -108,7 +135,7 @@ impl Network {
             attempts: attempts::Attempts::default(),
             delivery: None,
             last: None,
-            parity_at: None,
+            arrivals: Arrivals::Empty,
             rate_seen: None,
             #[cfg(feature = "network-trace")]
             receipts: None,
@@ -140,9 +167,11 @@ impl Network {
     }
 
     pub fn prior_parity(&self, start: Option<Time>) -> bool {
-        self.parity_at
-            .zip(start)
-            .is_some_and(|(sent, boundary)| sent < boundary)
+        matches!((self.arrivals, start), (Arrivals::Parity(sent), Some(boundary)) if sent < boundary)
+    }
+
+    pub fn queue_sampled(&self) -> bool {
+        !matches!(self.arrivals, Arrivals::Empty)
     }
 
     pub fn feedback(
@@ -151,7 +180,7 @@ impl Network {
         report: Option<&ArrivalReport>,
         rtt_us: u64,
     ) -> FeedbackUpdate {
-        self.parity_at = None;
+        self.arrivals = Arrivals::Empty;
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self
@@ -174,14 +203,7 @@ impl Network {
                 );
             }
 
-            // 仅当所有匹配的到达均为校验包时标记。控制器仍收到完整样本。
-            if packets.iter().all(|p| {
-                p.recv_time.is_some()
-                    && p.sent.kind == crate::cc::report::PacketKind::Media
-                    && p.sent.frame.is_none()
-            }) {
-                self.parity_at = packets.iter().map(|p| p.sent.send_time).max();
-            }
+            self.arrivals = Arrivals::from_results(&packets);
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }

@@ -41,9 +41,16 @@ pub struct ServiceBudget {
     width: std::num::NonZeroU16,
     fec_permille: u16,
     prior_parity: bool,
+    sampled: bool,
 }
 
 impl ServiceBudget {
+    /// 上次反馈中存在能与实际发包匹配的正向到达记录。
+    #[must_use]
+    pub const fn queue_sampled(self) -> bool {
+        self.sampled
+    }
+
     /// 沿用当前预算的排队目标。达到目标时开始扣除上一拍多用的细化额度。
     #[must_use]
     pub fn queue_full(self) -> bool {
@@ -95,6 +102,7 @@ impl MediaSender {
             reserved_bytes: start.reserved_bytes,
             width,
             prior_parity: self.network.prior_parity(self.sent_start),
+            sampled: self.network.queue_sampled(),
             fec_permille,
         })
     }

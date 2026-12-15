@@ -258,3 +258,22 @@ fn only_an_arrived_older_parity_report_marks_the_encoder_sample() {
         assert_eq!(service.prior_parity(), expected);
     }
 }
+
+#[test]
+fn a_zero_queue_sample_and_an_empty_repair_report_are_distinct() {
+    let mut tx = awaiting_receipt();
+    let empty = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
+    for (at, feedback, observed) in [
+        (65_000, packet_report(0, true, &[]), false),
+        (70_000, packet_report(1, true, &[]), true),
+        (75_000, empty, false),
+        (80_000, packet_report(2, false, &[]), false),
+        (85_000, packet_report(3, true, &[]), true),
+    ] {
+        tx.on_feedback_datagram(Time(at), &feedback).unwrap();
+        let job = tx.start_frame(Time(at), 50_000);
+        let s = job.service.unwrap();
+        assert_eq!(s.queue_us, 0);
+        assert_eq!(s.queue_sampled(), observed);
+    }
+}
