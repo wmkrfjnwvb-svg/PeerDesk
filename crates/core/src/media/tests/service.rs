@@ -434,3 +434,38 @@ fn identical_pixels_do_not_turn_an_input_job_into_background_refinement() {
         assert_eq!(Traffic::packets(&packets[2..]).wire_bytes(), parity);
     }
 }
+
+#[test]
+fn an_expired_fec_quote_does_not_clear_a_deferred_frames_resume_limit() {
+    let mut tx = sender();
+    let earlier = tx.start_frame(Time::ZERO, 50_000);
+    tx.finish_frame(Time::ZERO, &earlier, None, RefineStatus::Deferred)
+        .unwrap();
+    let now = Time(100_000);
+    let mut job = tx.start_frame(now, 50_000);
+    job.service.as_mut().unwrap().link_bps = 128_497;
+    tx.on_feedback(
+        now.plus(1),
+        &Feedback {
+            loss_permille: 500,
+            ..Feedback::default()
+        },
+    );
+    assert!(tx.fec_permille() > job.protection.0);
+    let published = now.plus(job.interval_us);
+    let packets = tx
+        .finish_with_hint(
+            published,
+            &job,
+            Some(closed_service_payload(9158, false, 26)),
+            true,
+            Hint::unpack(&mut [0x81, 24]),
+        )
+        .unwrap();
+    let mut pacer = Pacer::new(published);
+    pacer.push(packets);
+    assert_eq!(
+        tx.dispatch_ready(published, &mut pacer, true).packets.len(),
+        1
+    );
+}

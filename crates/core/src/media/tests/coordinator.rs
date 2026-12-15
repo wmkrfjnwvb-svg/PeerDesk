@@ -420,3 +420,54 @@ fn a_shared_deadline_pays_for_elapsed_time_and_reported_queue_once() {
         assert_eq!(tx.take_probes_for(&pacer).len(), usize::from(expected));
     }
 }
+
+#[test]
+fn a_late_publication_renews_only_the_expired_protection_quote() {
+    for (loss_at_start, loss_at_finish) in [(500, 0), (0, 500)] {
+        for early in [true, false] {
+            let mut tx = awaiting_receipt();
+            let now = Time(70_000);
+            let report = |loss_permille| {
+                encode_feedback_v2(
+                    &Feedback {
+                        floor: 1,
+                        delivered: 1,
+                        loss_permille,
+                        ..Feedback::default()
+                    },
+                    &[],
+                    None,
+                )
+            };
+            tx.on_feedback_datagram(now, &report(loss_at_start))
+                .unwrap();
+            let job = tx.start_frame(now, 50_000);
+            let original = job.protection.0;
+            let planned = job.service.unwrap().wire_bytes(7196).unwrap();
+            tx.on_feedback_datagram(now.plus(1), &report(loss_at_finish))
+                .unwrap();
+            let renewed = tx.fec_permille();
+            assert_ne!(original, renewed);
+            let publish = now.plus(job.interval_us - u64::from(early));
+            let packets = tx
+                .finish_frame(
+                    publish,
+                    &job,
+                    Some(closed_service_payload(7202, false, 46)),
+                    false,
+                )
+                .unwrap();
+            let ordinary = packets
+                .iter()
+                .filter(|p| p.flags & FLAG_PARITY == 0)
+                .count();
+            assert_eq!(ordinary, 7);
+            let rate = if early { original } else { renewed };
+            assert_eq!(
+                packets.len() - ordinary,
+                crate::transport::rs_count(ordinary, rate)
+            );
+            assert_eq!(job.service.unwrap().wire_bytes(7196), Some(planned));
+        }
+    }
+}

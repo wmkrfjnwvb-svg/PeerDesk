@@ -454,7 +454,7 @@ pub struct FrameJob {
     pub budget: usize,
     /// 新画面已等过完整在途周期时锁定的包体窗口。编码期间的回报不能扩大它。
     pub delayed_window: Option<u64>,
-    /// 本任务付费的纠错比例及采样损耗。发布时不得改用编码期间的新反馈。
+    /// 本任务开编时的纠错比例及采样损耗。普通 RS 的保护报价保留一个分配间隔。
     pub protection: (u16, u16),
     /// 常规 RS 任务可用的占线预算，和输入借用互斥。
     pub service: Option<ServiceBudget>,
@@ -2085,6 +2085,10 @@ impl MediaSender {
                 let data = encoded.payload.len().div_ceil(max.max(1)).max(1);
                 (max, protection::input_redundancy(data, loss, floor))
             }
+        } else if job.service.is_some() && now.since(job.started) >= job.interval_us {
+            // 异步编码跨过报价周期。参考已经提交，普通列宽按当前保护要求结算，
+            // 不向开编预算追溯收费，也不能继续按原报价削减校验填充。
+            (max, self.fec_permille())
         } else {
             (max, floor)
         };
@@ -2101,9 +2105,12 @@ impl MediaSender {
         let background = job
             .service
             .filter(|s| !s.has_input && !encoded.key && hint.is_some_and(Hint::same_as_previous));
-        let max = background.map_or(max, |service| {
-            service.refine_width(encoded.payload.len(), max, job)
-        });
+        // 保护报价失效只影响分片布局，暂缓恢复资格仍按实际总量判定。
+        let max = background
+            .filter(|_| ratio == floor)
+            .map_or(max, |service| {
+                service.refine_width(encoded.payload.len(), max, job)
+            });
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
