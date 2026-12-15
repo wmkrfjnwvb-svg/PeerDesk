@@ -106,3 +106,62 @@ fn repeated_effect_cannot_reserve_twice_or_reopen_a_dispatched_repair() {
     approved.apply(&tx, &mut pacer);
     assert!(pacer.is_empty());
 }
+
+#[test]
+fn reservation_covers_data_parity_repairs_and_unfinished_probes_until_dispatch() {
+    let mut tx = awaiting_receipt();
+    let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+    let now = Time(70_000);
+    let ask = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+    let repair = tx.on_feedback_datagram(now, &ask).unwrap();
+    let job = tx.start_frame(now, 50_000);
+    let packets = tx
+        .finish_frame(
+            now,
+            &job,
+            Some(ownership_key_payload(4100, (640, 360))),
+            false,
+        )
+        .unwrap();
+    pacer.push(packets.clone());
+    FeedbackEffect::Network(repair).apply(&tx, &mut pacer);
+    pacer.push_probe(ProbeCluster {
+        id: 5,
+        target_bps: 9_600_000,
+        packets: 2,
+    });
+    let queued = pacer.reserved();
+    assert_eq!(queued.original, 4100 + 4 * 12);
+    assert_eq!(queued.parity, 1180);
+    assert_eq!(queued.repair, 1174);
+    assert_eq!(queued.probe, 2360);
+    assert_eq!(queued.wire_bytes(), 4100 + 4 * 32 + 1200 + 1194 + 2400);
+    let paid = tx.submitted();
+    let batch = pacer.dispatch(now, 1_000_000);
+    assert_eq!(batch.packets.len(), 1);
+    assert_eq!(tx.submitted(), paid);
+    assert_eq!(pacer.reserved().wire_bytes() + 1200, queued.wire_bytes());
+    tx.on_packet_sent(now, 10, &batch.packets[0]);
+    assert_eq!(tx.submitted().wire_bytes(), paid.wire_bytes() + 1200);
+    let ack = Feedback {
+        floor: 1,
+        delivered: 1,
+        ..Feedback::default()
+    };
+    tx.on_feedback_datagram(now, &encode_feedback_v2(&ack, &[], None))
+        .unwrap();
+    FeedbackEffect::DeliveryOnly.apply(&tx, &mut pacer);
+    assert_eq!(pacer.reserved().repair, 0);
+    assert_eq!(
+        pacer.reserved().wire_bytes(),
+        queued.wire_bytes() - 1200 - 1194
+    );
+    let second = pacer.pop_ready(Time(71_000), 10_000_000);
+    for (seq, packet) in (11..).zip(&second) {
+        tx.on_packet_sent(Time(71_000), seq, packet);
+    }
+    assert_eq!(
+        tx.submitted().wire_bytes() - paid.wire_bytes() + pacer.reserved().wire_bytes(),
+        queued.wire_bytes() - 1194
+    );
+}

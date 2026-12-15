@@ -58,7 +58,7 @@ use std::sync::OnceLock;
 
 use crate::cc::probe::{ProbeCluster, PROBE_PACKET_BYTES};
 use crate::cc::report::PacketKind;
-use crate::media::Outgoing;
+use crate::media::{Outgoing, Traffic};
 use crate::proto::HEADER_LEN;
 use crate::time::Time;
 
@@ -213,7 +213,17 @@ impl Pacer {
         before - self.queue.len()
     }
 
-    /// 排队的字节数。
+    /// 此刻尚未派发的预留。撤销后费用随原队列项一起消失，无需再维护一份计数。
+    #[must_use]
+    pub fn reserved(&self) -> Traffic {
+        let mut cost = Traffic::packets(&self.queue);
+        for (cluster, sent, _) in &self.probes {
+            cost.reserve_probes(cluster.packets.saturating_sub(*sent));
+        }
+        cost
+    }
+
+    /// 待发媒体包体，不含另有派发节奏的探测。
     #[must_use]
     pub fn queued_bytes(&self) -> usize {
         self.queue.iter().map(|o| o.body.len()).sum()

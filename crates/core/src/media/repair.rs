@@ -202,9 +202,7 @@ impl Round {
             inventory.trace_evidence(decision);
             observe(decision);
             if let Some(packet) = packet {
-                self.used_bytes = self
-                    .used_bytes
-                    .saturating_add(u64::try_from(packet.body.len()).unwrap_or(u64::MAX));
+                self.used_bytes = self.used_bytes.saturating_add(packet.body_bytes());
                 plan.packets.push(Outgoing {
                     kind: PacketKind::Retransmit,
                     ..packet.clone()

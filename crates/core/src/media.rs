@@ -13,6 +13,8 @@ use crate::trace::network::{self as diag, Key as TraceKey};
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 mod arbiter;
 pub use arbiter::FeedbackEffect;
+mod allocation;
+pub use allocation::Traffic;
 pub mod budget;
 mod feedback_in;
 mod flight;
@@ -337,11 +339,11 @@ pub struct SenderStats {
     pub keyframes: u32,
     /// 编码后的字节数（不含分片头和校验分片）。
     pub video_bytes: u64,
-    /// 发出的数据报字节数（含校验分片，不含数据报头）。
+    /// 发布的原片和校验片、批准的补片包体字节数。撤销不回写该历史计数。
     pub wire_bytes: u64,
     /// 判定丢失、让编码器恢复的帧数。
     pub lost: u32,
-    /// 按接收端的请求重传的分片数。
+    /// 已批准的补片数量，含静默重试。
     pub retransmitted: u32,
     /// 因为持续丢包从“稳定”换成“无线”画像的次数。
     pub profile_switches: u32,
@@ -622,6 +624,7 @@ pub struct MediaSender {
     last_frame: u32,
     reference: reference::Reference,
     stats: SenderStats,
+    submitted: Traffic,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
     stage_identities: Option<crate::stage_feedback::IdentityRing>,
@@ -712,6 +715,7 @@ impl MediaSender {
             last_frame: 0,
             reference: reference::Reference::default(),
             stats: SenderStats::default(),
+            submitted: Traffic::default(),
             recent: VecDeque::new(),
             stage_identities: None,
             rtt_us: 0,
@@ -795,6 +799,12 @@ impl MediaSender {
         self.reports
     }
 
+    /// 已成功交网的分项费用。原有 SenderStats 的批准计数另行保留。
+    #[must_use]
+    pub const fn submitted(&self) -> Traffic {
+        self.submitted
+    }
+
     /// 一个数据报交给了网络（`seq` 是数据报头里的序号）。到达报告据此对账。
     pub fn on_packet_sent(&mut self, now: Time, seq: u32, out: &Outgoing) {
         self.on_packet_dispatched(now, seq, out, None);
@@ -814,6 +824,7 @@ impl MediaSender {
             }
         }
         self.touch(now);
+        self.submitted.add(out);
         // 发出的画面和重传都从“应用受限”的预算桶里扣
         let size = u64::try_from(out.body.len().saturating_add(HEADER_LEN)).unwrap_or(u64::MAX);
         // （探测包不算：它不是应用要发的量，算进去的话一组探测就把“应用受限”顶掉、接着的一轮被中止）
@@ -2132,9 +2143,7 @@ impl MediaSender {
             self.reference.publish_key(frame_id);
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
-        let wire = out.iter().fold(0u64, |total, packet| {
-            total.saturating_add(u64::try_from(packet.body.len()).unwrap_or(u64::MAX))
-        });
+        let wire = Traffic::packets(&out).media_bytes();
         let savings = initial
             .saturating_sub(max)
             .saturating_mul(out.len().saturating_sub(data_count));
