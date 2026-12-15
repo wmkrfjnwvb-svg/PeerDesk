@@ -77,6 +77,24 @@ fn requested_but_already_expired_payload_cannot_renew_the_wait() {
 }
 
 #[test]
+fn a_request_at_the_progress_deadline_cannot_chain_two_response_windows() {
+    let (mut rx, parts) = waiting();
+    let _ = rx.feedback_datagram(Time(20_000));
+    rx.reassembler.push(Time(40_000), parts[1].clone()).unwrap();
+    let progress = Time(50_000);
+    rx.reassembler.push(progress, parts[2].clone()).unwrap();
+    // 副本 1 使该帧仍可接收片 3。原静默期恰好用尽时，请求片 3 不应让副本 2 再续一次。
+    let first_copy = Time(280_000);
+    rx.reassembler.push(first_copy, parts[1].clone()).unwrap();
+    let _ = rx.feedback_datagram(progress.plus(DEADLINE));
+    assert_eq!(rx.reassembler.progress(1), [(2, PROGRESS | 3)]);
+    rx.reassembler
+        .push(Time(400_000), parts[2].clone())
+        .unwrap();
+    assert_eq!(rx.settle(first_copy.plus(DEADLINE)).1, [2]);
+}
+
+#[test]
 fn a_live_request_for_the_rest_of_the_batch_can_be_answered_before_settlement() {
     // 首次请求时还缺 1、2、3。收到 1、2 后又请求 3。下一次轮询前收到 2 的副本。
     for renewed in [false, true] {
