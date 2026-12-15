@@ -1,0 +1,6 @@
+frame_id,at_us,kind,outcome,target,step_top,final_qp,final_bytes,step_accepted_bytes,step_limit,center_bytes,reserve_bytes,estimated_wire,available_wire,work
+127,11366553,Refine,encoded,732,47,44,2915,704,10980,704,704,1490,8305,NA
+128,11433219,Refine,encoded,732,44,42,2043,600,10980,600,600,1282,7960,NA
+129,11599884,Refine,encoded,2928,42,39,4031,1155,10980,1155,1155,2392,10980,NA
+130,11766549,Refine,encoded,449,39,38,4228,467,7950,467,467,1016,1637,NA
+131,12333210,Key,encoded,178,NA,51,2814,NA,NA,NA,NA,NA,NA,NA
