@@ -68,9 +68,32 @@ pub(super) struct Inventory<'a> {
     pub flight: &'a Flight,
     pub kept: &'a VecDeque<Kept>,
     pub retries: &'a Retries,
+    #[cfg(feature = "network-trace")]
+    network: &'a super::network::Network,
 }
 
 impl<'a> Inventory<'a> {
+    #[cfg(feature = "network-trace")]
+    fn trace_evidence(&self, decision: Decision) {
+        let Some(sent) = decision.sent else {
+            return;
+        };
+        let id = (decision.frame, decision.fragment);
+        let Some(e) = self.network.evidence(id).filter(|e| e.at == sent) else {
+            return;
+        };
+        diag::event(
+            "repair.evidence",
+            TraceKey::Media(e.seq, Some(id.0)),
+            || {
+                format!(
+                "fragment={} kind={:?} sent_us={} coverage={:?} high={:?} reported_us={:?} reason={:?}",
+                id.1,e.kind,sent.micros(),e.coverage,e.high,e.reported_at.map(Time::micros),decision.reason
+            )
+            },
+        );
+    }
+
     fn current(&self, frame: u32) -> Result<&'a Kept, Reason> {
         let saved = self
             .kept
@@ -176,6 +199,8 @@ impl Round {
                 break;
             }
             let (decision, packet) = self.check(id, inventory, &plan.reserved);
+            #[cfg(feature = "network-trace")]
+            inventory.trace_evidence(decision);
             observe(decision);
             if let Some(packet) = packet {
                 self.used_bytes = self
@@ -271,6 +296,8 @@ impl super::MediaSender {
             flight: &self.flight,
             kept: &self.recent,
             retries: &self.resent,
+            #[cfg(feature = "network-trace")]
+            network: &self.network,
         }
     }
 

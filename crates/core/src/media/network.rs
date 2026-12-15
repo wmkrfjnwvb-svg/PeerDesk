@@ -4,6 +4,9 @@
 use crate::trace::network::{self as diag, Key as TraceKey};
 use std::num::NonZeroU32;
 
+#[cfg(feature = "network-trace")]
+mod attempts;
+
 use crate::adaptive::Profile;
 use crate::cc::delivery;
 use crate::cc::report::{ArrivalReport, SendHistory, SentPacket};
@@ -58,9 +61,33 @@ pub(super) struct Network {
     link: LinkState,
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
+    #[cfg(feature = "network-trace")]
+    attempts: Option<attempts::Attempts>,
     delivery: Option<delivery::Window>,
     last: Option<Observation>,
     rate_seen: Option<Time>,
+}
+
+#[cfg(feature = "network-trace")]
+impl Network {
+    pub fn publish(&mut self, frame: u32, count: usize) {
+        if let Some(a) = &mut self.attempts {
+            a.publish(frame, count);
+        }
+    }
+    pub fn forget(&mut self, frame: u32) {
+        if let Some(a) = &mut self.attempts {
+            a.forget(frame);
+        }
+    }
+    pub fn sent_fragment(&mut self, id: (u32, u16), packet: SentPacket) {
+        if let Some(a) = &mut self.attempts {
+            a.sent(id, packet);
+        }
+    }
+    pub fn evidence(&self, id: (u32, u16)) -> Option<attempts::Evidence> {
+        self.attempts.as_ref()?.evidence(id)
+    }
 }
 
 impl Network {
@@ -69,6 +96,8 @@ impl Network {
             estimator,
             link: LinkState::default(),
             history: SendHistory::new(),
+            #[cfg(feature = "network-trace")]
+            attempts: None,
             delivery: None,
             last: None,
             rate_seen: None,
@@ -124,6 +153,10 @@ impl Network {
                 );
             }
 
+            #[cfg(feature = "network-trace")]
+            if let Some(attempts) = &mut self.attempts {
+                attempts.reported(now, &packets);
+            }
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }
@@ -215,6 +248,9 @@ impl Network {
 
     pub fn observe_delivery(&mut self) {
         self.delivery.get_or_insert_with(delivery::Window::default);
+        #[cfg(feature = "network-trace")]
+        self.attempts
+            .get_or_insert_with(attempts::Attempts::default);
     }
 
     pub fn path_changed(&mut self, now: Time) {

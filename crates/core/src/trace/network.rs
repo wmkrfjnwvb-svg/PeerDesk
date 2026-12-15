@@ -186,8 +186,9 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    type LogRow = (TraceId, u64, u64, u64, Time, Keys, &'static str);
     #[derive(Default)]
-    struct Log(RefCell<Vec<(TraceId, u64, u64, u64, Time, Keys, &'static str)>>);
+    struct Log(RefCell<Vec<LogRow>>);
     impl Observer for Log {
         fn clock(&self, _: Time) {}
         fn record(&self, r: Row<'_>) {

@@ -877,6 +877,13 @@ impl MediaSender {
             .and_then(|frame| self.recent.iter().find(|k| k.frame == frame));
         let total =
             kept.and_then(|k| std::num::NonZeroU32::new(u32::try_from(k.packets.len()).ok()?));
+        #[cfg(feature = "network-trace")]
+        if let Some(id) = out
+            .fragment
+            .filter(|_| packet.frame.is_some() || out.kind == PacketKind::Retransmit)
+        {
+            self.network.sent_fragment(id, packet);
+        }
         self.network.sent(packet, total, dispatch_bps);
         if let Some(k) = kept.filter(|k| k.input != FrameInput::Other) {
             self.network.frame_input(k.frame, k.input);
@@ -1795,6 +1802,8 @@ impl MediaSender {
         {
             if let Some(k) = self.recent.pop_front() {
                 self.resent.retain(|(frame, _), _| *frame != k.frame);
+                #[cfg(feature = "network-trace")]
+                self.network.forget(k.frame);
             }
         }
         let key_pending = self.key_pending();
@@ -2094,6 +2103,8 @@ impl MediaSender {
             && encoded.key
             && job.lost.as_slice() == [self.last_frame]
             && hint.is_some_and(Hint::same_as_previous);
+        #[cfg(feature = "network-trace")]
+        self.network.publish(frame_id, data_count);
         self.recent.push_back(Kept {
             frame: frame_id,
             input: job.frame_input(encoded.key, hint),
@@ -3118,6 +3129,8 @@ mod tests {
 
     mod idle_restore;
     mod quiet_retry;
+    #[cfg(feature = "network-trace")]
+    mod repair_evidence;
     mod scale_evidence;
     mod scale_supply;
     mod stage_feedback;
