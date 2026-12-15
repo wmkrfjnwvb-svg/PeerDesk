@@ -199,6 +199,28 @@ impl Statics {
     }
 }
 
+/// 开编时的路径排队。上一帧只在交付编码结果时更新，空编、等待或暂缓不参与。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Queue {
+    Unknown,
+    Below,
+    Full { prior_parity: bool },
+}
+
+impl Queue {
+    fn full(self) -> bool {
+        matches!(self, Self::Full { .. })
+    }
+}
+
+/// 一次开编的只读输入。试算本身不能改变上一帧的记录。
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    pub target: u64,
+    pub key_allowed: u64,
+    pub queue: Queue,
+}
+
 /// 逐帧 QP 控制。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QpControl {
@@ -218,8 +240,7 @@ pub struct QpControl {
     /// 画面停下了（见 [`Self::on_still`]），之后还没编过帧。
     stopped: bool,
     first_change: bool,
-    prior_parity: bool,
-    refine_pressure: bool,
+    last_queue: Queue,
     /// 补清晰一帧最多补多少字节（见 [`Self::set_refine_step`]）。
     refine_step: Option<u64>,
 }
@@ -266,26 +287,27 @@ pub(crate) struct Step {
 }
 
 impl QpControl {
-    pub(crate) fn set_refine_pressure(&mut self, under_pressure: bool) {
-        self.refine_pressure = under_pressure;
-    }
-
-    /// 路径已经排满时，连续两帧静止补清晰共享两拍的当前目标。
+    /// 只在连续两帧开编时都已排满时扣除超额。空闲时允许的开支不能追扣。
     /// 不积攒省下的额度。单步上限和第一步继续变清晰的资格仍由 refine_floor 判断。
-    fn refine_allowance(&self, target: u64) -> u64 {
+    fn refine_allowance(&self, target: u64, queue: Queue) -> u64 {
         let budget = target.saturating_mul(REFINE_BUDGET_FACTOR);
         match self.last {
-            Some((bytes, _, Kind::Refine)) if self.refine_pressure => {
+            Some((bytes, _, Kind::Refine)) if self.last_queue.full() && queue.full() => {
                 budget.saturating_sub(bytes.saturating_sub(budget))
             }
             _ => budget,
         }
     }
-    /// 第一帧输入后的反馈如果只涉及更早的校验，仍按当前预算编码，
-    /// 只限制一次调粗幅度。下一帧继续按实测结果调整。
-    pub(crate) fn set_prior_parity(&mut self, old: bool) {
-        self.prior_parity = old;
+
+    /// 第一帧变化后只靠旧校验越过排队目标，暂时限制一次调粗幅度。
+    /// 输入前就已经排满时保留正常的调节速度。
+    fn limit_change(&self, queue: Queue) -> bool {
+        self.cap.is_some()
+            || (self.first_change
+                && self.last_queue == Queue::Below
+                && queue == Queue::Full { prior_parity: true })
     }
+
     /// 创建，QP 不超过 `max_qp`（夹在 [`MIN_QP`, `MAX_QP`]）。
     #[must_use]
     pub fn new(max_qp: u8) -> Self {
@@ -299,8 +321,7 @@ impl QpControl {
             map: QpMap::default(),
             stopped: false,
             first_change: false,
-            prior_parity: false,
-            refine_pressure: false,
+            last_queue: Queue::Unknown,
             refine_step: None,
         }
     }
@@ -442,15 +463,28 @@ impl QpControl {
         changed_permille: Option<u64>,
         changed: Option<&[bool]>,
     ) -> u8 {
-        self.choose(kind, target, key_allowed, pixels, changed_permille, changed)
-            .qp
+        self.choose(
+            kind,
+            Budget {
+                target,
+                key_allowed,
+                queue: Queue::Unknown,
+            },
+            pixels,
+            changed_permille,
+            changed,
+        )
+        .qp
     }
 
     pub(crate) fn choose(
         &self,
         kind: Kind,
-        target: u64,
-        key_allowed: u64,
+        Budget {
+            target,
+            key_allowed,
+            queue,
+        }: Budget,
         pixels: u64,
         changed_permille: Option<u64>,
         changed: Option<&[bool]>,
@@ -479,12 +513,11 @@ impl QpControl {
                         source = "previous";
                         let mut delta = 0i32;
                         let mut b = bytes.max(1);
-                        let max_up =
-                            if self.cap.is_some() || (self.first_change && self.prior_parity) {
-                                CAPPED_MAX_UP
-                            } else {
-                                MAX_UP
-                            };
+                        let max_up = if self.limit_change(queue) {
+                            CAPPED_MAX_UP
+                        } else {
+                            MAX_UP
+                        };
                         while b > target && delta < max_up {
                             b = b.saturating_mul(1000) / QP_STEP_PERMILLE;
                             delta += 1;
@@ -541,7 +574,7 @@ impl QpControl {
                 source = "refine";
                 let floor = self.refine_floor(
                     self.qp.unwrap_or(BASE_QP),
-                    self.refine_allowance(target),
+                    self.refine_allowance(target, queue),
                     pixels,
                     Some(
                         self.refine_step
@@ -579,6 +612,18 @@ impl QpControl {
 
     /// 编完一帧：`bytes` 字节、用的 QP `qp`、`pixels` 个像素，编了画面的哪些地方（`coded`，更新 QP 表）。
     pub fn on_frame(&mut self, kind: Kind, bytes: u64, qp: u8, pixels: u64, coded: Coded<'_>) {
+        self.on_frame_in_queue(kind, bytes, qp, pixels, coded, Queue::Unknown);
+    }
+
+    pub(crate) fn on_frame_in_queue(
+        &mut self,
+        kind: Kind,
+        bytes: u64,
+        qp: u8,
+        pixels: u64,
+        coded: Coded<'_>,
+        queue: Queue,
+    ) {
         self.map.commit(coded, qp);
         if kind == Kind::Key {
             // 换算回 QP 34 的“每百万像素多少字节”，下一个关键帧按它估计
@@ -594,6 +639,7 @@ impl QpControl {
             self.change_qp = Some(qp);
         }
         self.first_change = kind == Kind::Change && matches!(self.last, Some((_, _, Kind::Refine)));
+        self.last_queue = queue;
         self.last = Some((bytes, qp, kind));
         self.stopped = false;
     }
@@ -912,32 +958,69 @@ mod tests {
         );
     }
 
+    const FULL: Queue = Queue::Full {
+        prior_parity: false,
+    };
+    const OLD_PARITY: Queue = Queue::Full { prior_parity: true };
+
+    fn choose(c: &QpControl, kind: Kind, target: u64, queue: Queue) -> u8 {
+        let pixels = if kind == Kind::Change { P720 } else { 10_000 };
+        let key_allowed = if kind == Kind::Change { 800 } else { 5000 };
+        c.choose(
+            kind,
+            Budget {
+                target,
+                key_allowed,
+                queue,
+            },
+            pixels,
+            None,
+            None,
+        )
+        .qp
+    }
+
+    #[test]
+    fn parity_does_not_hide_a_queue_that_was_full_before_the_input() {
+        let mut c = QpControl::default();
+        c.on_frame(Kind::Refine, 1956, 41, P720, Coded::Unchanged);
+        c.on_frame_in_queue(Kind::Change, 528, 41, P720, Coded::Unknown, FULL);
+        assert_eq!(choose(&c, Kind::Change, 194, OLD_PARITY), 51);
+    }
+
+    #[test]
+    fn a_new_queue_cannot_bill_work_admitted_while_the_link_was_clear() {
+        for earlier in [Queue::Below, Queue::Unknown] {
+            let mut c = QpControl::default();
+            c.on_frame_in_queue(Kind::Refine, 1672, 25, 10_000, Coded::Unchanged, earlier);
+            let normal = choose(&c, Kind::Refine, 670, Queue::Below);
+            assert!(normal < 24);
+            assert_eq!(choose(&c, Kind::Refine, 670, FULL), normal);
+        }
+    }
+
     #[test]
     fn queued_refinement_pays_the_previous_excess_before_taking_another_step() {
         let mut c = QpControl::default();
-        c.on_frame(Kind::Refine, 1672, 25, 10_000, Coded::Unchanged);
-        let next = |c: &QpControl| c.next(Kind::Refine, 670, 5000, 10_000, None, None);
-        let normal = next(&c);
+        c.on_frame_in_queue(Kind::Refine, 1672, 25, 10_000, Coded::Unchanged, FULL);
+        let normal = choose(&c, Kind::Refine, 670, Queue::Below);
         assert!(normal < 24);
-        c.set_refine_pressure(true);
-        assert_eq!(next(&c), 24);
-        c.on_frame(Kind::Refine, 670, 25, 10_000, Coded::Unchanged);
-        assert_eq!(next(&c), normal);
-        c.on_frame(Kind::Change, 1672, 25, 10_000, Coded::Unknown);
-        assert_eq!(next(&c), normal);
+        assert_eq!(choose(&c, Kind::Refine, 670, FULL), 24);
+        c.on_frame_in_queue(Kind::Refine, 670, 25, 10_000, Coded::Unchanged, FULL);
+        assert_eq!(choose(&c, Kind::Refine, 670, FULL), normal);
+        c.on_frame_in_queue(Kind::Change, 1672, 25, 10_000, Coded::Unknown, FULL);
+        assert_eq!(choose(&c, Kind::Refine, 670, FULL), normal);
     }
 
     #[test]
     fn old_parity_cannot_drive_the_full_jump_after_refinement() {
         let mut c = QpControl::default();
         c.on_frame(Kind::Refine, 2054, 25, P720, Coded::Unchanged);
-        c.on_frame(Kind::Change, 618, 42, P720, Coded::Unknown);
-        let q = |c: &QpControl| c.next(Kind::Change, 214, 800, P720, None, None);
-        assert_eq!(q(&c), 51);
-        c.set_prior_parity(true);
-        assert_eq!(q(&c), 45);
-        c.on_frame(Kind::Change, 618, 42, P720, Coded::Unknown);
-        assert_eq!(q(&c), 51);
+        c.on_frame_in_queue(Kind::Change, 618, 42, P720, Coded::Unknown, Queue::Below);
+        assert_eq!(choose(&c, Kind::Change, 214, FULL), 51);
+        assert_eq!(choose(&c, Kind::Change, 214, OLD_PARITY), 45);
+        c.on_frame_in_queue(Kind::Change, 618, 42, P720, Coded::Unknown, Queue::Below);
+        assert_eq!(choose(&c, Kind::Change, 214, OLD_PARITY), 51);
     }
 
     #[test]

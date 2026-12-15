@@ -1716,8 +1716,6 @@ impl H264Encoder {
         let key_allowed = self.burst_bytes(kind, target, self.encode_bps(self.last_budget));
         let cap = self.wide_cap(bps);
         self.qp.set_cap(cap);
-        self.qp.set_prior_parity(false);
-        self.qp.set_refine_pressure(false);
         self.qp.set_refine_step(self.refine_step());
         let qp = self
             .qp
@@ -2062,10 +2060,13 @@ impl H264Encoder {
         };
         let cap = self.wide_cap(self.bps);
         self.qp.set_cap(cap);
-        self.qp
-            .set_refine_pressure(self.service.is_some_and(|s| s.queue_full()));
-        self.qp
-            .set_prior_parity(self.service.is_some_and(|s| s.prior_parity()));
+        let queue = match self.service {
+            Some(s) if s.queue_full() => qp::Queue::Full {
+                prior_parity: s.prior_parity(),
+            },
+            Some(_) => qp::Queue::Below,
+            None => qp::Queue::Unknown,
+        };
         self.qp.set_refine_step(self.refine_step());
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
@@ -2078,8 +2079,11 @@ impl H264Encoder {
             },
             None => self.qp.choose(
                 kind,
-                target,
-                key_allowed,
+                qp::Budget {
+                    target,
+                    key_allowed,
+                    queue,
+                },
                 pixels,
                 area.map(|a| a.by_detail),
                 moved,
@@ -2188,7 +2192,8 @@ impl H264Encoder {
         };
         let actual = u64::try_from(data.len()).unwrap_or(u64::MAX);
         self.refine_cost.observe(kind, choice, target, actual);
-        self.qp.on_frame(kind, actual, qp, pixels, coded);
+        self.qp
+            .on_frame_in_queue(kind, actual, qp, pixels, coded, queue);
         let converged = self.qp.converged();
         self.soft_converged = Some(converged);
         let retry = if retry_us.is_some() {
@@ -2854,7 +2859,17 @@ mod tests {
         let pixels = 1_000_000;
         control.on_frame(qp::Kind::Key, 10_000, 34, pixels, qp::Coded::Unknown);
         control.set_refine_step(Some(1_500));
-        let choice = control.choose(qp::Kind::Refine, 1_500, 2_000, pixels, None, None);
+        let choice = control.choose(
+            qp::Kind::Refine,
+            qp::Budget {
+                target: 1_500,
+                key_allowed: 2_000,
+                queue: qp::Queue::Unknown,
+            },
+            pixels,
+            None,
+            None,
+        );
         assert_eq!(choice.qp, 33);
         let plan = encode_log::Plan {
             kind: qp::Kind::Refine,
