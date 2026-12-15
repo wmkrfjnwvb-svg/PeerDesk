@@ -152,6 +152,7 @@ fn repair_precedes_queued_video_without_erasing_its_cost() {
 fn queued_repairs_cannot_borrow_from_each_other() {
     let mut slot = SendBudget {
         reserved: Traffic::default(),
+        probe_us: 0,
         limit: 1000,
         repair_limit: 1000,
     };
@@ -212,6 +213,7 @@ fn admitted_startup_probe_is_still_subject_to_the_queue_and_its_verdict() {
 fn media_time_and_a_first_indivisible_repair_have_inclusive_boundaries() {
     let mut budget = SendBudget {
         reserved: Traffic::default(),
+        probe_us: 0,
         limit: 500,
         repair_limit: 500,
     };
@@ -250,6 +252,7 @@ fn a_probe_cluster_can_use_exactly_the_unreserved_bytes() {
 fn one_byte_of_existing_debt_disables_the_empty_queue_exception() {
     let mut budget = SendBudget {
         reserved: Traffic::default(),
+        probe_us: 0,
         limit: 1000,
         repair_limit: 1000,
     };
@@ -303,4 +306,69 @@ fn when_the_link_is_still_queued_after_expiry_restart_at_the_sustainable_rate() 
     assert!(paced > tx.rate_bps());
     assert_eq!(tx.dispatch_bps(expiry.plus(2), &pacer, true), tx.rate_bps());
     assert_eq!(tx.dispatch_bps(expiry.plus(2_000_000), &pacer, true), paced);
+}
+
+#[test]
+fn a_probe_uses_its_dispatch_clock_when_deciding_whether_to_encode() {
+    let tx = awaiting_receipt();
+    let mut pacer = Pacer::new(Time(625_000));
+    pacer.push_probe(ProbeCluster {
+        id: 10,
+        target_bps: 4_155_000,
+        packets: 16,
+    });
+    let dispatched = pacer.dispatch(Time(625_000), 2_555_296);
+    assert_eq!(dispatched.packets.len(), 1);
+    assert_eq!(pacer.dispatch(Time(633_327), 2_555_296).packets.len(), 3);
+    let budget = tx.send_budget(&pacer);
+    assert_eq!(budget.reserved.wire_bytes(), 14_400);
+    assert!(!budget.busy(2_555_296, 33_333));
+    assert!(budget.busy(2_555_296, 25_000));
+    pacer.push(vec![Outgoing {
+        flags: 0,
+        body: vec![0; 2000],
+        kind: PacketKind::Media,
+        fragment: Some((1, 2)),
+    }]);
+    assert!(tx.send_budget(&pacer).busy(2_555_296, 33_333));
+}
+
+#[test]
+fn an_approved_startup_train_and_later_key_must_fit_the_same_delivery_deadline() {
+    for (deadline_us, expected) in [(234_378, true), (234_377, false)] {
+        let mut tx = MediaSender::detached(
+            SenderConfig {
+                start_bps: 1_500_000,
+                deadline_us,
+                ..SenderConfig::default()
+            },
+            Codec::H264,
+        );
+        tx.set_reports(true);
+        tx.set_profile(Profile::WIRELESS);
+        tx.set_fec(Fec::Rs);
+        tx.set_start_probe(true);
+        assert_eq!(tx.rate_bps(), 1_050_000);
+        tx.probe_on_candidate(Time(87_788), tx.rate_bps() * 2);
+        let mut pacer = Pacer::new(Time::ZERO);
+        let now = Time(99_999);
+        let job = tx.start_frame(now, 51_000);
+        pacer.push(
+            tx.finish_frame(
+                now,
+                &job,
+                Some(ownership_key_payload(14716, (1280, 720))),
+                true,
+            )
+            .unwrap(),
+        );
+        assert_eq!(pacer.dispatch(now, 2_625_000).packets.len(), 5);
+        let remaining = pacer.reserved();
+        assert_eq!(remaining.wire_bytes(), 11562);
+        let start = tx.pending_probe.unwrap();
+        assert_eq!(start.packets, 16);
+        assert_eq!(tx.take_probes_for(&pacer).len(), usize::from(expected));
+        assert_eq!(tx.pending_probe.is_none(), expected);
+        assert_eq!(remaining, pacer.reserved());
+    }
 }

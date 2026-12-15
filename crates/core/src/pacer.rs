@@ -142,8 +142,7 @@ impl Pacer {
     /// 发出到期的探测包；探测还没发完时返回 `true`（画面分片先不发）。
     fn pop_probes(&mut self, now: Time, out: &mut Vec<Outgoing>) -> bool {
         while let Some((cluster, sent, next)) = self.probes.front_mut() {
-            let gap =
-                u64::from(PROBE_PACKET_BYTES).saturating_mul(8_000_000) / cluster.target_bps.max(1);
+            let gap = cluster.gap_us();
             let mut due = next.unwrap_or(now);
             while *sent < cluster.packets && due <= now {
                 // 开头 4 字节是组号（接收端按组测包串速率，见 Caps::PROBE_TRAIN），接着 4 字节是组里第几个、
@@ -168,7 +167,7 @@ impl Pacer {
                     fragment: None,
                 });
                 *sent += 1;
-                due = due.plus(gap.max(1));
+                due = due.plus(gap);
             }
             if *sent < cluster.packets {
                 *next = Some(due);
@@ -223,6 +222,14 @@ impl Pacer {
             cost.reserve_probes(cluster.packets.saturating_sub(*sent));
         }
         cost
+    }
+
+    /// 各组剩余包按各自间隔占用出口，末片也保留一个完整间隔。
+    pub(crate) fn probe_occupancy_us(&self) -> u64 {
+        self.probes.iter().fold(0u64, |total, (cluster, sent, _)| {
+            let count = u64::from(cluster.packets.saturating_sub(*sent));
+            total.saturating_add(count.saturating_mul(cluster.gap_us()))
+        })
     }
 
     /// 待发媒体包体，不含另有派发节奏的探测。

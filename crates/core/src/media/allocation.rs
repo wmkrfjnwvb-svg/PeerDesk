@@ -76,6 +76,7 @@ pub struct SendBudget {
     // 补片的服务期限独立于新增参考的准入窗口。只按可持续速率估算，
     // 不把突发令牌或临时加速当作必然能兑现的额度。
     pub(super) repair_limit: u64,
+    pub(super) probe_us: u64,
 }
 
 impl SendBudget {
@@ -108,7 +109,8 @@ impl SendBudget {
 
     #[must_use]
     pub fn busy(self, rate_bps: u64, interval_us: u64) -> bool {
-        self.committed().saturating_mul(8_000_000) / rate_bps.max(1) > interval_us
+        let media_us = self.reserved.media_bytes().saturating_mul(8_000_000) / rate_bps.max(1);
+        media_us.saturating_add(self.probe_us) > interval_us
     }
 }
 
@@ -118,9 +120,39 @@ impl super::MediaSender {
         let rate = self.rate_bps();
         SendBudget {
             reserved: pacer.reserved(),
+            probe_us: pacer.probe_occupancy_us(),
             limit: super::Admission::rate_window(self.rtt_us, rate),
             repair_limit: rate.saturating_mul(self.cfg.deadline_us) / 8_000_000,
         }
+    }
+
+    /// 已获批的起步探测碰到后来发布的关键帧。确认前不能再开新参考，
+    /// 两者用实际码率和该帧剩余期限共同结算，不借用试发目标速率。
+    fn shares_key_deadline(&self, id: u32, train: Traffic, queued: Traffic) -> bool {
+        let Some(probe) = self.start_probe.filter(|p| p.id == id) else {
+            return false;
+        };
+        let Some(key) = self
+            .flight
+            .frames()
+            .next()
+            .filter(|f| f.id == self.reference.anchor())
+        else {
+            return false;
+        };
+        if probe.sent_at >= key.published || queued.probe != 0 || queued.repair != 0 {
+            return false;
+        }
+        let delay = self
+            .last_observation()
+            .map_or(0, |o| u64::from(o.feedback.queue_delay_us));
+        let left = self
+            .cfg
+            .deadline_us
+            .saturating_sub(self.clock.since(key.published))
+            .saturating_sub(delay);
+        let available = self.rate_bps().saturating_mul(left) / 8_000_000;
+        queued.wire_bytes().saturating_add(train.wire_bytes()) <= available
     }
 
     /// 探测组按整体预留。若与已承诺的流量冲突，保留到下次检查，但不能晚于原有结论。
@@ -142,7 +174,8 @@ impl super::MediaSender {
         }
         let mut cost = Traffic::default();
         cost.reserve_probes(cluster.packets);
-        if self.send_budget(pacer).fits(cost.probe) {
+        let budget = self.send_budget(pacer);
+        if budget.fits(cost.probe) || self.shares_key_deadline(cluster.id, cost, budget.reserved) {
             self.take_probes()
         } else {
             Vec::new()
