@@ -260,7 +260,7 @@ fn two_frames(first_complete: bool, joined: bool) -> MediaSender {
     receipt(&mut sender, 460_000, Some(&first));
     assert_eq!(
         sender.network.frame_observation().unwrap().kind,
-        crate::estimator::FrameEvidence::LowerBound
+        FrameEvidence::LowerBound
     );
     receipt(&mut sender, IDLE_AFTER_US, None);
     sender
@@ -308,4 +308,47 @@ fn missing_parity_retransmit_and_probe_are_not_missing_originals() {
     };
     receipt(&mut sender, IDLE_AFTER_US, Some(&report));
     assert_eq!(sender.scale.permille(), FULL_PERMILLE);
+}
+
+/// 同一批报告可能同时带来两帧的结果。只让新原片的证据决定像素资格，
+/// 既不能改读估计器缓存，也不能借用另一帧的最大试发值。
+#[test]
+fn pixel_approval_consumes_the_reported_observation_without_borrowing_the_trial() {
+    for (probe, bps, gap, expected) in [
+        (Some(1_750_000), 599_039, false, START_PERMILLE),
+        (Some(1_750_000), 599_040, false, FULL_PERMILLE),
+        (None, 599_040, false, FULL_PERMILLE),
+        (Some(1_750_000), 599_040, true, START_PERMILLE),
+    ] {
+        let now = Time(367_526);
+        let mut tx = MediaSender::detached(cfg(), Codec::H264);
+        tx.scale.on_change(Time(0));
+        tx.scale
+            .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
+        tx.scale.on_key_delivered(127_366, 51_000);
+        let update = FeedbackUpdate {
+            effects: Effects::default(),
+            probe_candidate_bps: probe,
+            observation: Some(FrameObservation {
+                frame: 1,
+                sent_at: Time(333_330),
+                available_at: now,
+                kind: FrameEvidence::LowerBound,
+                bps,
+            }),
+            newer_gap: gap,
+        };
+        tx.apply_feedback(
+            now,
+            &Feedback::default(),
+            Extension::default(),
+            update,
+            |_| {},
+        );
+        assert_eq!(
+            tx.scale.decide(now, 1_050_000, false),
+            expected,
+            "{probe:?} {bps} {gap}"
+        );
+    }
 }

@@ -448,10 +448,83 @@ fn lost_first_release_cannot_prove_a_send_interval_for_the_arrivals() {
     }
     span.record(Time(0), None, 1200);
     let sample =
-        window::observation(&span, 7, Time(80_000), Sample::Capacity(300_000, 4_000)).unwrap();
+        window::observation(&span, 7, Time(80_000), Sample::Capacity(300_000, 4_000), 0).unwrap();
     assert_eq!(sample.kind, FrameEvidence::ReceiverOnly);
     assert_eq!(sample.bps, 2_400_000);
     let rates = Rates::measure(&span).unwrap();
     assert_eq!(rates.over_full_span, Some(600_000));
     assert_eq!(rates.matched_send, None);
+}
+
+/// 第 496 帧实收 17 片，原片 18,522 B 的接收跨度被压缩到了 15,750 µs。
+/// 回报前的抖动估计为 2,071 µs，两个独立时钟的零点无需对齐。
+fn measured_rise(h264: bool, jitter_us: u64, recv_us: u64) -> FrameCc {
+    let mut cc =
+        FrameCc::new(Profile::STABLE, 8_709_864, 100_000, 30_000_000).for_h264_stream(h264);
+    cc.jitter_us = jitter_us;
+    cc.samples = 10;
+    report_train(&mut cc, 496, 0, recv_us);
+    cc
+}
+
+fn report_train(cc: &mut FrameCc, frame: u32, offset: u64, recv_us: u64) {
+    let mut span = Span::default();
+    for i in 0..=16 {
+        let sent = Time(offset + 1_000 + i * 2_920 / 16);
+        let size = if i == 16 { 612 } else { 1_194 };
+        span.sent_at(sent, 1_419_707, size);
+        span.record(
+            sent,
+            Some(Time(offset + 62_000 + i * recv_us / 16)),
+            u64::from(size),
+        );
+    }
+    cc.apply_frames(
+        ClosedFrames {
+            at: Time(offset + 105_000),
+            spans: vec![(frame, span)],
+        },
+        51_000,
+    );
+}
+
+#[test]
+fn a_compressed_arrival_can_start_a_trial_but_cannot_certify_that_speed() {
+    let mut cc = measured_rise(true, 2_071, 15_750);
+    assert_eq!(cc.take_frame_bound(), Some(9_408_000));
+    let proof = cc.frame_observation().unwrap();
+    assert_eq!(proof.kind, FrameEvidence::LowerBound);
+    assert_eq!((proof.frame, proof.sent_at), (496, Time(3_920)));
+    assert_eq!(proof.bps, 6_746_616);
+    let notes = cc.take_notes().join(" ");
+    assert!(notes.contains("试发上调（9408 kbps），交付下界 6746 kbps"));
+    assert!(!notes.contains("链路至少这么宽"));
+    let record = cc.take_measures().pop().unwrap();
+    assert_eq!(record.sample_bps, 9_408_000);
+    assert_eq!(record.observation, Some(proof));
+}
+
+#[test]
+fn a_clear_rise_can_be_supported_even_with_clock_uncertainty() {
+    let cc = measured_rise(true, 2_071, 8_000);
+    let proof = cc.frame_observation().unwrap();
+    assert!(proof.bps > 8_709_864);
+    assert!(proof.bps < 18_522_000);
+    for (h264, jitter) in [(true, 0), (false, 2_071)] {
+        let exact = measured_rise(h264, jitter, 15_750);
+        assert_eq!(exact.frame_observation().unwrap().bps, 9_408_000);
+    }
+}
+
+#[test]
+fn sustained_four_mbps_after_a_compressed_trial_still_triggers_a_real_drop() {
+    let mut cc = measured_rise(true, 2_071, 15_750);
+    for i in 1..=3 {
+        report_train(&mut cc, 496 + i, u64::from(i) * 120_000, 37_044);
+        let proof = cc.frame_observation().unwrap();
+        assert_eq!(proof.kind, FrameEvidence::Capacity);
+        assert_eq!(proof.bps, 4_000_000);
+    }
+    assert_eq!(cc.capacity_bps(), 4_000_000);
+    assert_eq!(cc.rate_bps(), 2_800_000);
 }

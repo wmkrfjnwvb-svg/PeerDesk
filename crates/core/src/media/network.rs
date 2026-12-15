@@ -42,8 +42,9 @@ pub(super) struct Effects {
 /// 只有反馈事件能带来按帧探测的机会，须等同份反馈的参考确认处理完再使用。
 pub(super) struct FeedbackUpdate {
     pub effects: Effects,
-    pub frame_bound_bps: Option<u64>,
-    /// 本次新采纳的最新原始样本，和报告里供起探使用的最大下界可以来自不同帧。
+    /// 仅用于起探，可来自发送跨度不足的帧。
+    pub probe_candidate_bps: Option<u64>,
+    /// 本次新采纳的最新原始样本，和报告里供起探使用的最大候选值可以来自不同帧。
     pub observation: Option<FrameObservation>,
     /// 最新实测之后交网的原片，已有至少一片在逐包报告中明确未到。
     pub newer_gap: bool,
@@ -191,7 +192,7 @@ impl Network {
         let current = self.frame_observation();
         FeedbackUpdate {
             effects,
-            frame_bound_bps: self.estimator.take_frame_bound(),
+            probe_candidate_bps: self.estimator.take_frame_bound(),
             observation: current.filter(|s| Some(*s) != previous),
             newer_gap: current
                 .zip(self.history.latest_original_gap())
@@ -419,8 +420,8 @@ mod tests {
         assert_eq!(link.rates().pacing_bps, Some(880_000));
         let first = link.feedback(Time(21), None, 10);
         assert!(first.effects.probes.is_empty());
-        assert_eq!(first.frame_bound_bps, Some(450_000));
-        assert_eq!(link.feedback(Time(22), None, 10).frame_bound_bps, None);
+        assert_eq!(first.probe_candidate_bps, Some(450_000));
+        assert_eq!(link.feedback(Time(22), None, 10).probe_candidate_bps, None);
     }
 
     #[test]
@@ -440,9 +441,9 @@ mod tests {
         };
         link.sent(p, NonZeroU32::new(1), None);
         let first = link.feedback(Time(80), Some(&report), 50);
-        assert_eq!(first.frame_bound_bps, Some(1200));
+        assert_eq!(first.probe_candidate_bps, Some(1200));
         let replay = link.feedback(Time(100), Some(&report), 50);
-        assert_eq!(replay.frame_bound_bps, None);
+        assert_eq!(replay.probe_candidate_bps, None);
         let evidence = link.delivery(Time(120), 1000, 2000).unwrap();
         assert_eq!((evidence.packets, evidence.age_us), (1, Some(110)));
         link.path_changed(Time(130));

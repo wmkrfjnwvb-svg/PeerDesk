@@ -245,6 +245,8 @@ pub struct FrameCc {
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
+    /// H.264 像素预算按抖动修正交付下界，试发和探测仍用原始测量。
+    guard_delivery: bool,
     guard_bursts: bool,
     link_evidence: bool,
     confirm_batches: bool,
@@ -283,6 +285,7 @@ impl FrameCc {
             observed: None,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
+            guard_delivery: false,
             guard_bursts: false,
             link_evidence: false,
             confirm_batches: false,
@@ -298,6 +301,7 @@ impl FrameCc {
     }
 
     pub(crate) fn for_h264_stream(mut self, on: bool) -> Self {
+        self.guard_delivery = on;
         self.guard_bursts = on && cfg!(feature = "h264-burst-guard");
         self.confirm_batches = on && cfg!(feature = "h264-batch-confidence");
         self.link_evidence = on && cfg!(feature = "h264-link-service");
@@ -350,7 +354,7 @@ impl FrameCc {
         sample: Sample,
         timing: Timing,
         at: Option<Time>,
-        evidence: Option<FrameEvidence>,
+        observation: Option<FrameObservation>,
     ) {
         self.allocation.accept(sample);
         let before = self.capacity_bps;
@@ -379,23 +383,19 @@ impl FrameCc {
         }
         self.capacity_bps = self.capacity_bps.clamp(self.min_bps, self.max_bps);
         if self.capacity_bps != before {
+            let evidence = observation.map(|s| s.kind);
             self.notes.push(format!(
                 "容量 {} → {} kbps：{}",
                 before / 1000,
                 self.capacity_bps / 1000,
                 match sample {
-                    Sample::AtLeast(b) if evidence != Some(FrameEvidence::LowerBound) =>
-                        format!("试发上调（{} kbps），未证实独立下界", b * 8 / 1000),
+                    Sample::AtLeast(b) => window::trial_note(b, observation),
                     Sample::Capacity(b, stretch) if evidence != Some(FrameEvidence::Capacity) =>
                         format!(
                             "接收侧降速（{} kbps，拉长 {} ms），未证实独立容量",
                             b * 8 / 1000,
                             stretch / 1000
                         ),
-                    Sample::AtLeast(b) => format!(
-                        "一帧收得和发得一样快（{} kbps），链路至少这么宽",
-                        b * 8 / 1000
-                    ),
                     Sample::Capacity(b, stretch) => format!(
                         "一帧收得比发得慢（{} kbps，拉长 {} ms），瓶颈在限速",
                         b * 8 / 1000,
@@ -988,9 +988,15 @@ impl FrameCc {
             Timing::Independent
         };
         let prior = self.observed;
-        let observed = window::observation(span, frame, now, sample);
+        // 只使用本帧到达前已有的抖动，不能用本帧自己修正自己的可信度。
+        let uncertainty_us = if self.guard_delivery {
+            self.jitter_us.saturating_mul(JITTER_TIMES)
+        } else {
+            0
+        };
+        let observed = window::observation(span, frame, now, sample, uncertainty_us);
         self.remember_frame(observed);
-        self.adjust(sample, timing, Some(now), observed.map(|s| s.kind));
+        self.adjust(sample, timing, Some(now), observed);
         self.allocation.observe_in_flight(now, span.last_send);
         if let Some(usage) = self.short_term_usage(span, previous, prior) {
             if let Some(expires) = self.allocation.grant(now, rtt_us, usage) {

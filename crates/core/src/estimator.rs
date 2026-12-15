@@ -691,12 +691,12 @@ pub enum ServiceSource {
     Probe(u32),
 }
 
-/// 已采纳的逐帧原始观测。只有独立收发窗口才能证明容量或下界。
+/// 已采纳的原片观测。只有独立收发窗口才能给出容量或下界。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameEvidence {
     /// 收包明显慢于发包，采纳的是收包速率。
     Capacity,
-    /// 原片全到且本地发送跨度可测。
+    /// 原片全到且本地发送跨度可测。H.264 在计算下界时计入既有路径抖动。
     LowerBound,
     /// 降速时只有接收跨度。可核对另一帧的交付，不能单独证明可用容量。
     ReceiverOnly,
@@ -724,7 +724,7 @@ pub struct FrameObservation {
     pub sent_at: Time,
     /// 首次可以使用该测量的本地时刻。
     pub available_at: Time,
-    /// 原始样本速率（比特每秒）。
+    /// 这条证据支持的速率（比特每秒）。调速取值另见 [`FrameMeasure::sample_bps`]。
     pub bps: u64,
     /// 证据的性质。
     pub kind: FrameEvidence,

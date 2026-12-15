@@ -34,8 +34,8 @@ use crate::cc::probe::ProbeCluster;
 use crate::cc::report::{ArrivalRecorder, ArrivalReport, PacketKind, SentPacket};
 use crate::error::Error;
 use crate::estimator::{
-    EstimatorKind, Extension, FrameInput, NetCause, Observation, ProbeReport, ProbeVerdict,
-    ReceiverMetrics, SendLimit,
+    EstimatorKind, Extension, FrameEvidence, FrameInput, FrameObservation, NetCause, Observation,
+    ProbeReport, ProbeVerdict, ReceiverMetrics, SendLimit,
 };
 use crate::frame::{ContentDesc, Frame, Picture};
 use crate::governor::FpsGovernor;
@@ -538,7 +538,7 @@ const IDLE_PROBE_SCALE: u64 = 4;
 /// 静止探测的组号从这里起（和网络控制器的探测组号分开）。
 const IDLE_PROBE_ID_BASE: u32 = 0x8000_0000;
 
-/// 有一帧证明链路至少是起步码率的这么多（千分比）才起步探测（帧的下界见
+/// 起探候选达到起步码率的这一比例（千分比）才启动探测（候选值见
 /// [`crate::estimator::RateEstimator::take_frame_bound`]：收包跨度对发送跨度，两边只用差值）。
 /// 链路只比起步码率宽一点时探测包反而添堵：先探测再出画面时微软窄带轨迹卡顿 76 → 130 次，门槛 0.8 倍时
 /// 76 → 87 次（多在 1–8 Mbps 的轨迹），2 倍时和不探一样。
@@ -1049,8 +1049,8 @@ impl MediaSender {
         #[cfg(feature = "network-trace")]
         diag::event("feedback.evidence", TraceKey::None, || {
             format!(
-                "bound_bps={:?} observation={:?} newer_gap={} reference={}",
-                update.frame_bound_bps,
+                "candidate_bps={:?} observation={:?} newer_gap={} reference={}",
+                update.probe_candidate_bps,
                 update.observation,
                 update.newer_gap,
                 self.reference.anchor()
@@ -1062,43 +1062,37 @@ impl MediaSender {
             self.scale.withdraw_confirmation();
         }
         self.commit_observation(now, feedback, ext, settled);
-        // 先执行真实 ACK/loss，再决定是否启动探测。升档只允许独立的后继原片实测。
-        if let Some(bound) = update.frame_bound_bps {
-            if !update.newer_gap
-                && update.observation.is_some_and(|s| {
-                    s.frame > self.reference.anchor()
-                        && s.kind == crate::estimator::FrameEvidence::LowerBound
-                        && s.valid_at(now, self.cfg.policy.rate_stale_after_us)
-                })
-            {
-                self.on_frame_bound(now, bound);
-            } else {
-                self.probe_on_bound(now, bound);
-            }
+        // ACK 可能改变参考帧。结算之后，像素资格和起探各消费自己的输入。
+        if let Some(sample) = update.observation.filter(|_| !update.newer_gap) {
+            self.confirm_successor(now, sample);
+        }
+        if let Some(candidate) = update.probe_candidate_bps {
+            self.probe_on_candidate(now, candidate);
         }
     }
 
-    /// 独立的媒体下界可以证明像素预算，报告里的最大值另供起探使用。
-    fn on_frame_bound(&mut self, now: Time, bound_bps: u64) {
-        if self.codec == Codec::H264 && !self.key_pending() {
-            // 直接通知单条下界时由调用者给出证据时间。逐包路径用同一条原片记录的速率与时间。
-            let (bps, sent) = self
-                .network
-                .frame_observation()
-                .map_or((bound_bps, now), |s| (s.bps, s.sent_at));
+    /// 只消费这份报告的新证据，不回读估计器缓存。速率、帧号与有效期属于同一帧。
+    fn confirm_successor(&mut self, now: Time, sample: FrameObservation) {
+        let age = self.cfg.policy.rate_stale_after_us;
+        if self.codec == Codec::H264
+            && sample.kind == FrameEvidence::LowerBound
+            && sample.frame > self.reference.anchor()
+            && sample.valid_at(now, age)
+            && !self.key_pending()
+        {
             self.scale
-                .confirm_pixels(bps, sent.plus(self.cfg.policy.rate_stale_after_us));
+                .confirm_pixels(sample.bps, sample.sent_at.plus(age));
         }
-        self.probe_on_bound(now, bound_bps);
     }
 
     /// 测完一帧，起探候选达到起步码率的 2 倍以上就开始探。独立下界另由原片确认。
-    /// 证明不了的帧不下结论（可能是抖动拉长了一帧），接着等下一帧，到 [`START_PROBE_WAIT_MAX_US`] 为止。
-    fn probe_on_bound(&mut self, now: Time, bound_bps: u64) {
+    /// 可能有抖动拉长收包跨度。未达到门槛就继续等下一帧，直至 [`START_PROBE_WAIT_MAX_US`]。
+    fn probe_on_candidate(&mut self, now: Time, candidate_bps: u64) {
         let Some(p) = self.start_probe.filter(|p| p.started.is_none()) else {
             return;
         };
-        if bound_bps.saturating_mul(1000) < p.from_bps.saturating_mul(START_PROBE_GATE_PERMILLE) {
+        if candidate_bps.saturating_mul(1000) < p.from_bps.saturating_mul(START_PROBE_GATE_PERMILLE)
+        {
             return;
         }
         if self.key_pending() {
@@ -1109,8 +1103,8 @@ impl MediaSender {
             p.started = Some(now);
         }
         self.event(format!(
-            "起步探测：一帧证明链路至少 {} kbps（起步码率 {} kbps 的 2 倍以上），探测链路多宽",
-            bound_bps / 1000,
+            "起步探测：原片试发候选 {} kbps（起步码率 {} kbps 的 2 倍以上），探测链路多宽",
+            candidate_bps / 1000,
             p.from_bps / 1000
         ));
         let target = self
@@ -3481,7 +3475,7 @@ mod tests {
         let mut tx = begin();
         let start = tx.rate_bps();
         tx.on_tick(Time(0));
-        tx.on_frame_bound(Time(100_000), start * 19 / 10);
+        tx.probe_on_candidate(Time(100_000), start * 19 / 10);
         assert!(tx.start_probing(), "证明不了的帧不下结论");
         assert!(tx.take_probes().is_empty());
         tx.on_tick(Time(START_PROBE_WAIT_MAX_US));
@@ -3494,10 +3488,10 @@ mod tests {
         let mut tx = begin();
         tx.network.legacy_probe(Time(0), start * 3);
         assert!(tx.rate_bps() > start);
-        tx.on_frame_bound(Time(100_000), start * 2);
+        tx.probe_on_candidate(Time(100_000), start * 2);
         assert!(tx.start_probing());
         assert_eq!(tx.take_probes().len(), 1, "2 倍起步码率：开始探");
-        assert!(tx.take_events().join("\n").contains("一帧证明链路至少"));
+        assert!(tx.take_events().join("\n").contains("原片试发候选"));
         // 有丢包：不探
         let mut tx = begin();
         tx.observe(Time(5_000), &acked(0, 50), Extension::default());
@@ -3505,14 +3499,14 @@ mod tests {
         assert!(tx.take_events().join("\n").contains("不做起步探测：有丢包"));
         // 探了，到 1 秒没测到结果
         let mut tx = begin();
-        tx.on_frame_bound(Time(10_000), start * 2);
+        tx.probe_on_candidate(Time(10_000), start * 2);
         assert!(tx.start_probing(), "在探");
         tx.on_tick(Time(10_000 + START_PROBE_MAX_US));
         assert!(!tx.start_probing());
         assert!(tx.take_events().join("\n").contains("没测到结果"));
         // 探了，有结论
         let mut tx = begin();
-        tx.on_frame_bound(Time(10_000), start * 2);
+        tx.probe_on_candidate(Time(10_000), start * 2);
         tx.observe(
             Time(60_000),
             &Feedback::default(),
@@ -3593,7 +3587,7 @@ mod tests {
         );
         let start = tx.rate_bps();
         tx.on_tick(Time(0));
-        tx.on_frame_bound(Time(10_000), start * 2);
+        tx.probe_on_candidate(Time(10_000), start * 2);
         tx.observe(
             Time(60_000),
             &Feedback::default(),
@@ -3810,6 +3804,20 @@ mod tests {
         }
     }
 
+    fn confirm_packet_bound(tx: &mut MediaSender, bps: u64) {
+        let now = Time(367_526);
+        tx.confirm_successor(
+            now,
+            FrameObservation {
+                frame: 1,
+                sent_at: now,
+                available_at: now,
+                bps,
+                kind: FrameEvidence::LowerBound,
+            },
+        );
+    }
+
     /// 真实重放的输入：起步关键帧确认含一次重传，较低的完成速率不能压住后来的逐包证据。
     #[test]
     fn packet_capacity_evidence_releases_an_ack_limited_startup() {
@@ -3838,7 +3846,7 @@ mod tests {
         measured.on_sample(Sample::AtLeast(218_750));
         tx.network = Network::new(Box::new(measured));
         assert_eq!(tx.rate_bps(), 1_050_000);
-        tx.on_frame_bound(Time(367_526), 1_750_000);
+        confirm_packet_bound(&mut tx, 1_750_000);
         assert_eq!(
             tx.start_frame(Time(367_526), 51_000).scale_permille,
             1000,
@@ -3854,7 +3862,7 @@ mod tests {
         tx.scale
             .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
         tx.scale.on_key_delivered(127_366, 51_000);
-        tx.on_frame_bound(Time(367_526), 550_000);
+        confirm_packet_bound(&mut tx, 550_000);
         assert_eq!(tx.scale.decide(Time(367_526), 1_050_000, false), 500);
     }
 
@@ -3866,7 +3874,7 @@ mod tests {
         tx.scale
             .on_keyframe(500, 5_153, (640, 360), Some(1_225_000));
         tx.scale.on_key_delivered(187_790, 51_000);
-        tx.on_frame_bound(Time(367_526), 300_000);
+        confirm_packet_bound(&mut tx, 300_000);
         assert_eq!(tx.scale.decide(Time(367_526), 700_000, false), 500);
         assert!(!tx.scale.on_idle(Time(700_000), 700_000, false));
     }
@@ -3880,7 +3888,7 @@ mod tests {
             tx.scale
                 .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
             tx.scale.on_key_delivered(127_366, 51_000);
-            tx.on_frame_bound(Time(367_526), bound);
+            confirm_packet_bound(&mut tx, bound);
             assert_eq!(tx.scale.decide(Time(367_526), 1_050_000, false), 500);
         }
     }
@@ -3894,7 +3902,7 @@ mod tests {
             tx.scale
                 .on_keyframe(500, 5_148, (640, 360), Some(1_750_000));
             tx.scale.on_key_delivered(127_366, 51_000);
-            tx.on_frame_bound(Time(367_526), bound);
+            confirm_packet_bound(&mut tx, bound);
             assert_eq!(tx.scale.decide(Time(367_526), 1_050_000, false), expected);
         }
     }
@@ -4814,7 +4822,7 @@ mod tests {
             assert_eq!(sender.rate_bps(), 700_000);
             // 旧无逐包报告格式没有frame bound入口；仅授予已确认首图后的既有准入callback，
             // 不设任何容量/sample/best状态。本test验证已启动legacy组的真实Receiver反馈结算兼容。
-            sender.on_frame_bound(Time(60_000), 1_400_000);
+            sender.probe_on_candidate(Time(60_000), 1_400_000);
         }
         let mut clusters = sender.take_probes();
         assert_eq!(clusters.len(), 1);
@@ -6980,7 +6988,7 @@ mod tests {
                 },
             );
             let start = tx.rate_bps();
-            tx.on_frame_bound(Time(10_000), start * times);
+            tx.probe_on_candidate(Time(10_000), start * times);
             tx
         };
         let mut tx = begin(2);
