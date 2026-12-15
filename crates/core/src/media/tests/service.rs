@@ -469,3 +469,44 @@ fn an_expired_fec_quote_does_not_clear_a_deferred_frames_resume_limit() {
         1
     );
 }
+
+#[test]
+fn the_same_queue_reading_in_a_new_report_counts_as_fresh_evidence() {
+    let mut tx = activity::awaiting_receipt();
+    let report = |seq| {
+        encode_feedback_v2(
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                queue_delay_us: 77_749,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: seq,
+                arrivals: vec![Some(Time(40_000))],
+            }),
+        )
+    };
+    tx.on_feedback_datagram(Time(180_000), &report(1)).unwrap();
+    let job = tx.start_frame(Time(200_000), 50_000);
+    assert!(!job.service.unwrap().before_previous());
+    let packets = tx
+        .finish_frame(
+            Time(201_000),
+            &job,
+            Some(closed_service_payload(684, false, 23)),
+            true,
+        )
+        .unwrap();
+    tx.on_packet_sent(Time(202_000), 10, &packets[0]);
+    let quote = |tx: &mut MediaSender, now| tx.start_frame(Time(now), 50_000).service.unwrap();
+    let old = quote(&mut tx, 250_000);
+    assert_eq!(old.pending(), PendingReference::Previous);
+    assert!(old.before_previous());
+    tx.on_feedback_datagram(Time(251_000), &report(10)).unwrap();
+    let new = quote(&mut tx, 252_000);
+    assert_eq!(old.queue_us, new.queue_us);
+    assert!(new.queue_sampled());
+    assert!(!new.before_previous());
+}

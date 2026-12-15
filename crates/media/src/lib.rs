@@ -2061,7 +2061,10 @@ impl H264Encoder {
         let cap = self.wide_cap(self.bps);
         self.qp.set_cap(cap);
         let queue = match self.service {
-            Some(s) if s.queue_full() => self.qp.full_queue(s.prior_parity(), |n| s.can_repeat(n)),
+            Some(s) if s.queue_full() => {
+                self.qp
+                    .full_queue(s.prior_parity(), s.before_previous(), |n| s.can_repeat(n))
+            }
             // 空报告可能只在催更早的参考。只有上一帧独自在途才把超支归给它。
             Some(s) if !s.queue_sampled() => match s.pending() {
                 peerdesk_core::media::PendingReference::Previous => qp::Queue::Unreported,

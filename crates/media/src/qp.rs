@@ -215,6 +215,7 @@ pub(crate) enum Pressure {
     Ordinary,
     PriorParity,
     CannotRepeat,
+    PriorInput,
 }
 
 /// 只影响下一次开编。单步进展是已经获准的最低开销，额外细化的偏差另记。
@@ -231,6 +232,7 @@ enum Previous {
         bytes: u64,
         extra: u64,
         limited: bool,
+        cheaper_than_input: bool,
     },
 }
 
@@ -309,9 +311,14 @@ impl QpControl {
     pub(crate) fn full_queue(
         &self,
         prior_parity: bool,
+        before_previous: bool,
         can_repeat: impl FnOnce(u64) -> bool,
     ) -> Queue {
         let pressure = match self.previous {
+            Previous::QueuedRefine {
+                cheaper_than_input: true,
+                ..
+            } if before_previous => Pressure::PriorInput,
             Previous::QueuedRefine { bytes, .. } if !can_repeat(bytes) => Pressure::CannotRepeat,
             Previous::Change { .. } if prior_parity => Pressure::PriorParity,
             Previous::Reset
@@ -330,11 +337,14 @@ impl QpControl {
             bytes,
             extra,
             limited,
+            ..
         } = self.previous
         else {
             return budget;
         };
         let charge = match queue {
+            // 输入已结清，首个细化还更小。沿用输入的排队不能再给这次细化记一笔超支。
+            Queue::Full(Pressure::PriorInput) => 0,
             Queue::Full(pressure)
                 if bytes / 2 >= budget
                     || (bytes > budget && (limited || pressure == Pressure::CannotRepeat)) =>
@@ -377,6 +387,7 @@ impl QpControl {
                     bytes,
                     extra,
                     limited,
+                    cheaper_than_input: matches!(self.previous, Previous::Change {bytes: input, ..} if bytes < input),
                 }
             }
             (Kind::Refine, _) => Previous::Refine,
@@ -1059,7 +1070,7 @@ mod tests {
 
     fn old_parity(c: &QpControl) -> Queue {
         let mut priced = false;
-        let queue = c.full_queue(true, |_| {
+        let queue = c.full_queue(true, false, |_| {
             priced = true;
             false
         });
@@ -1141,6 +1152,41 @@ mod tests {
     }
 
     #[test]
+    fn only_the_first_cheaper_refinement_can_inherit_a_settled_inputs_pressure() {
+        let budget = Budget {
+            target: 489,
+            ..allowance(FULL)
+        };
+        for bytes in [678, 1072, 1110, 1176] {
+            let mut c = QpControl::default();
+            c.commit_frame(Kind::Change, 1110, 51, P720, Coded::Unknown, budget);
+            c.commit_frame(Kind::Refine, bytes, 48, P720, Coded::Unchanged, budget);
+            let fresh = c.full_queue(false, false, |_| false);
+            assert_eq!(c.refine_allowance(489, fresh), 0);
+            let old = c.full_queue(false, true, |_| false);
+            assert_eq!(
+                c.refine_allowance(489, old),
+                if bytes < 1110 { 489 } else { 0 }
+            );
+            c.commit_frame(
+                Kind::Refine,
+                600,
+                46,
+                P720,
+                Coded::Unchanged,
+                Budget {
+                    queue: old,
+                    ..budget
+                },
+            );
+            assert_eq!(
+                c.refine_allowance(489, c.full_queue(false, true, |_| false)),
+                0
+            );
+        }
+    }
+
+    #[test]
     fn partial_overshoot_still_needs_room_for_two_protected_frames() {
         let mut c = QpControl::default();
         let budget = Budget {
@@ -1149,13 +1195,16 @@ mod tests {
             queue: FULL,
         };
         c.commit_frame(Kind::Refine, 1176, 27, 10_000, Coded::Unchanged, budget);
-        let congested = c.full_queue(false, |len| {
+        let congested = c.full_queue(false, false, |len| {
             assert_eq!(len, 1176);
             false
         });
         assert_eq!(c.refine_allowance(691, congested), 0);
         assert_eq!(c.refine_allowance(1176, congested), 1176);
-        assert_eq!(c.refine_allowance(691, c.full_queue(false, |_| true)), 691);
+        assert_eq!(
+            c.refine_allowance(691, c.full_queue(false, false, |_| true)),
+            691
+        );
         assert_eq!(c.refine_allowance(691, Queue::Below), 691);
     }
 

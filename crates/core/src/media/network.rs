@@ -109,7 +109,7 @@ pub(super) struct Network {
     history: SendHistory,
     pub(super) attempts: attempts::Attempts,
     delivery: Option<delivery::Window>,
-    last: Option<Observation>,
+    last: Option<(Time, Observation)>,
     arrivals: Arrivals,
     rate_seen: Option<Time>,
     #[cfg(feature = "network-trace")]
@@ -243,7 +243,7 @@ impl Network {
     pub fn observe(&mut self, now: Time, observation: Observation) {
         let delivered = u64::from(observation.feedback.recv_bytes_per_s).saturating_mul(8);
         self.note_rate(now, delivered, observation.ext.train_bytes_per_s > 0);
-        self.last = Some(observation);
+        self.last = Some((now, observation));
     }
 
     fn note_rate(&mut self, at: Time, delivered: u64, train: bool) {
@@ -271,7 +271,14 @@ impl Network {
     }
 
     pub const fn last_observation(&self) -> Option<Observation> {
-        self.last
+        match self.last {
+            Some((_, observation)) => Some(observation),
+            None => None,
+        }
+    }
+
+    pub fn observed_before(&self, start: Option<Time>) -> bool {
+        matches!((self.last, start), (Some((received, _)), Some(at)) if received < at)
     }
 
     pub fn rate_age_us(&self, now: Time) -> Option<u64> {

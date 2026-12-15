@@ -69,6 +69,7 @@ pub struct ServiceBudget {
 enum QueueSample {
     Empty,
     PartialOriginal,
+    BeforePrevious,
     Other,
 }
 
@@ -103,6 +104,15 @@ impl ServiceBudget {
     #[must_use]
     pub const fn queue_sampled(self) -> bool {
         !matches!(self.sample, QueueSample::Empty)
+    }
+
+    /// 最近的到达在上一帧开编前已反馈，且只剩该帧在途，没有其他本机欠账。
+    /// 排队仍计入发送预算，只区分能否用它断言上一帧的实际代价。
+    #[must_use]
+    pub fn before_previous(self) -> bool {
+        self.sample == QueueSample::BeforePrevious
+            && self.reserved_bytes == 0
+            && !self.repair_pending
     }
 
     /// 本次排队样本只确认了还在重组的更早参考。
@@ -208,6 +218,11 @@ impl MediaSender {
                     && self.network.measured_original(frame.id) =>
             {
                 QueueSample::PartialOriginal
+            }
+            _ if pending == PendingReference::Previous
+                && self.network.observed_before(self.sent_start) =>
+            {
+                QueueSample::BeforePrevious
             }
             _ => QueueSample::Other,
         };
