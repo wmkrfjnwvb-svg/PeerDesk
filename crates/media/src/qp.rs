@@ -257,6 +257,8 @@ pub(crate) struct Step {
     pub floor: u8,
     pub limit: Option<u64>,
     pub last_bytes: Option<u64>,
+    // 降到 floor 实际接受的累计增量。最后一次试算可能被拒绝。
+    pub accepted_bytes: Option<u64>,
     pub stop: &'static str,
 }
 
@@ -374,6 +376,7 @@ impl QpControl {
             floor: top,
             limit: step_cap,
             last_bytes: None,
+            accepted_bytes: None,
             stop: "minimum",
         };
         while step.floor > MIN_QP {
@@ -391,6 +394,7 @@ impl QpControl {
                 break;
             }
             step.floor -= 1;
+            step.accepted_bytes = Some(more);
             if more > budget {
                 step.stop = "first_over_budget";
                 break;

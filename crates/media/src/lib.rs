@@ -2736,6 +2736,34 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn refine_plan_quotes_the_accepted_step_even_when_the_next_one_was_declined() {
+        let mut control = qp::QpControl::default();
+        let pixels = 1_000_000;
+        control.on_frame(qp::Kind::Key, 10_000, 34, pixels, qp::Coded::Unknown);
+        control.set_refine_step(Some(1_500));
+        let choice = control.choose(qp::Kind::Refine, 1_500, 2_000, pixels, None, None);
+        assert_eq!(choice.qp, 33);
+        let plan = encode_log::Plan {
+            kind: qp::Kind::Refine,
+            fresh: false,
+            force_key: false,
+            rate_from_sender: true,
+            bps: 60_000,
+            target: 1_500,
+            limit: "rate",
+            allowed: 2_000,
+            cap: None,
+            choice,
+        };
+        let accepted = control.key_bytes(pixels, 33) - control.key_bytes(pixels, 34);
+        assert!(
+            plan.to_string()
+                .contains(&format!("step_accepted_bytes={accepted}")),
+            "{plan}"
+        );
+    }
+
+    #[test]
     fn encode_log_explains_first_frame_stillness_and_forced_recovery() {
         let run = || {
             let mut enc = H264Encoder::new(30).with_hardware(fake_none);

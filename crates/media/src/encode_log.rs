@@ -68,12 +68,13 @@ impl Display for Plan {
         if let Some(s) = c.step {
             write!(
                 f,
-                " step_top={} step_floor={} step_limit={} step_last_bytes={} step_stop={}",
+                " step_top={} step_floor={} step_limit={} step_last_bytes={} step_stop={} step_accepted_bytes={}",
                 s.top,
                 s.floor,
                 Value(s.limit),
                 Value(s.last_bytes),
-                s.stop
+                s.stop,
+                Value(s.accepted_bytes)
             )?;
         }
         Ok(())
