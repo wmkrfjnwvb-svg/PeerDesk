@@ -205,7 +205,10 @@ pub(crate) enum Queue {
     Unknown,
     Unreported,
     Below,
-    Full { prior_parity: bool },
+    Full {
+        prior_parity: bool,
+        repeatable: bool,
+    },
 }
 
 /// 只影响下一次开编。单步进展是已经获准的最低开销，额外细化的偏差另记。
@@ -296,8 +299,24 @@ pub(crate) struct Step {
 }
 
 impl QpControl {
-    /// 连续排满且上一帧已经用完两拍时只准基础单步，避免小幅超支引起反复收放。没有到达样本时，只计上次多步细化超出原授权的部分。
-    /// 新的实测低排队解除约束。单步上限和第一步继续变清晰的资格仍由 refine_floor 判断。
+    /// 只把实际交付过的同源帧长度交给本次发送预算定价。
+    pub(crate) fn full_queue(
+        &self,
+        prior_parity: bool,
+        can_repeat: impl FnOnce(u64) -> bool,
+    ) -> Queue {
+        let repeatable = match self.previous {
+            Previous::QueuedRefine { bytes, .. } => can_repeat(bytes),
+            Previous::Reset | Previous::Change { .. } | Previous::Refine => true,
+        };
+        Queue::Full {
+            prior_parity,
+            repeatable,
+        }
+    }
+
+    /// 连续排满时，裸码流已用尽两拍，或上次超支且保护后的成本无法重复，只准基础单步。
+    /// 没有到达样本时只计上次额外细化的超支，实测排队回落后解除约束。
     fn refine_allowance(&self, target: u64, queue: Queue) -> u64 {
         let budget = target.saturating_mul(REFINE_BUDGET_FACTOR);
         let Previous::QueuedRefine {
@@ -309,7 +328,11 @@ impl QpControl {
             return budget;
         };
         let charge = match queue {
-            Queue::Full { .. } if bytes / 2 >= budget || (limited && bytes > budget) => budget,
+            Queue::Full { repeatable, .. }
+                if bytes / 2 >= budget || (bytes > budget && (limited || !repeatable)) =>
+            {
+                budget
+            }
             Queue::Unreported => extra,
             Queue::Unknown | Queue::Below | Queue::Full { .. } => 0,
         };
@@ -351,7 +374,13 @@ impl QpControl {
     fn limit_change(&self, queue: Queue, first_target: Option<u64>, target: u64) -> bool {
         self.cap.is_some()
             || (first_target.is_some_and(|before| target < before)
-                && queue == Queue::Full { prior_parity: true })
+                && matches!(
+                    queue,
+                    Queue::Full {
+                        prior_parity: true,
+                        ..
+                    }
+                ))
     }
 
     /// 创建，QP 不超过 `max_qp`（夹在 [`MIN_QP`, `MAX_QP`]）。
@@ -1020,8 +1049,12 @@ mod tests {
 
     const FULL: Queue = Queue::Full {
         prior_parity: false,
+        repeatable: true,
     };
-    const OLD_PARITY: Queue = Queue::Full { prior_parity: true };
+    const OLD_PARITY: Queue = Queue::Full {
+        prior_parity: true,
+        repeatable: true,
+    };
 
     fn allowance(queue: Queue) -> Budget {
         Budget {
@@ -1094,6 +1127,25 @@ mod tests {
         assert_eq!(c.refine_allowance(803, FULL), 803);
         c.commit_frame(Kind::Refine, 1606, 26, 10_000, Coded::Unchanged, budget);
         assert_eq!(c.refine_allowance(803, FULL), 0);
+    }
+
+    #[test]
+    fn partial_overshoot_still_needs_room_for_two_protected_frames() {
+        let mut c = QpControl::default();
+        let budget = Budget {
+            target: 691,
+            key_allowed: 1036,
+            queue: FULL,
+        };
+        c.commit_frame(Kind::Refine, 1176, 27, 10_000, Coded::Unchanged, budget);
+        let congested = c.full_queue(false, |len| {
+            assert_eq!(len, 1176);
+            false
+        });
+        assert_eq!(c.refine_allowance(691, congested), 0);
+        assert_eq!(c.refine_allowance(1176, congested), 1176);
+        assert_eq!(c.refine_allowance(691, c.full_queue(false, |_| true)), 691);
+        assert_eq!(c.refine_allowance(691, Queue::Below), 691);
     }
 
     #[test]

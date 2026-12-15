@@ -38,6 +38,7 @@ pub struct ServiceBudget {
     pub(super) link_bps: u64,
     pub(super) queue_us: u64,
     pub(super) reserved_bytes: u64,
+    pub(super) encoder_interval_us: u64,
     width: std::num::NonZeroU16,
     fec_permille: u16,
     prior_parity: bool,
@@ -63,6 +64,17 @@ impl ServiceBudget {
         let us = horizon_us.saturating_sub(self.queue_us);
         let capacity = self.link_bps.saturating_mul(us) / 8_000_000;
         capacity.saturating_sub(self.reserved_bytes)
+    }
+
+    /// 上一帧的裸码流按本次分片与纠错重新报价。看连续两次这样的开销能否
+    /// 装入两个编码间隔，路径排队及本机保留量只扣一次。只作预测，不修改队列。
+    #[must_use]
+    pub fn can_repeat(self, encoded_bytes: u64) -> bool {
+        let each = self.available(self.encoder_interval_us.saturating_mul(2)) / 2;
+        usize::try_from(encoded_bytes)
+            .ok()
+            .and_then(|n| self.wire_bytes(n))
+            .is_some_and(|wire| wire <= each)
     }
 
     /// 从裸码流大小算起。实际发布时的分片和校验仍是结算依据。
@@ -118,6 +130,7 @@ impl MediaSender {
             link_bps: plan.inputs.link_bps,
             queue_us: plan.inputs.queue_delay_us(),
             reserved_bytes: start.reserved_bytes,
+            encoder_interval_us: plan.encoder_interval_us,
             width,
             prior_parity: self.network.prior_parity(self.sent_start),
             sampled: self.network.queue_sampled(),

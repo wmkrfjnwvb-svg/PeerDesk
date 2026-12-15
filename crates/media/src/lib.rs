@@ -2061,9 +2061,7 @@ impl H264Encoder {
         let cap = self.wide_cap(self.bps);
         self.qp.set_cap(cap);
         let queue = match self.service {
-            Some(s) if s.queue_full() => qp::Queue::Full {
-                prior_parity: s.prior_parity(),
-            },
+            Some(s) if s.queue_full() => self.qp.full_queue(s.prior_parity(), |n| s.can_repeat(n)),
             Some(s) if !s.queue_sampled() => qp::Queue::Unreported,
             Some(_) => qp::Queue::Below,
             None => qp::Queue::Unknown,

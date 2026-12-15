@@ -245,3 +245,24 @@ fn a_longer_tail_cannot_spend_more_than_the_saved_parity() {
         }
     }
 }
+
+#[test]
+fn pricing_two_refinements_charges_the_queue_once_and_fec_twice() {
+    let mut s = sender().start_frame(Time::ZERO, 50_000).service.unwrap();
+    s.link_bps = 415_133;
+    s.encoder_interval_us = 66_666;
+    s.queue_us = 50_567;
+    assert_eq!(s.wire_bytes(1176), Some(2446));
+    assert_eq!(s.available(133_332), 4294);
+    assert!(!s.can_repeat(1176));
+    s.link_bps = 321_365;
+    s.encoder_interval_us = 100_000;
+    s.queue_us = 55_740;
+    assert_eq!(s.wire_bytes(1394), Some(2664));
+    assert_eq!(s.available(200_000), 5795);
+    s.reserved_bytes = 467;
+    assert!(s.can_repeat(1394));
+    s.reserved_bytes += 1;
+    assert!(!s.can_repeat(1394));
+    assert!(!s.can_repeat(u64::MAX));
+}
