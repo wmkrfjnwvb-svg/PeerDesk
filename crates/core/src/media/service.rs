@@ -68,13 +68,31 @@ impl ServiceBudget {
     /// 从裸码流大小算起。实际发布时的分片和校验仍是结算依据。
     #[must_use]
     pub fn wire_bytes(self, encoded_bytes: usize) -> Option<u64> {
-        let payload = encoded_bytes.checked_add(FRAME_HEADER_LEN)?;
+        self.packet_cost(encoded_bytes.checked_add(FRAME_HEADER_LEN)?)
+    }
+
+    fn packet_cost(self, payload: usize) -> Option<u64> {
         let width = usize::from(self.width.get());
         let count = payload.div_ceil(width);
         let data = payload.checked_add(count.checked_mul(HEADER_LEN + VIDEO_HEADER_LEN)?)?;
         let parity = rs_count(count, self.fec_permille);
         let column = payload.min(width) + HEADER_LEN + VIDEO_HEADER_LEN + RS_PARITY_PREFIX;
         u64::try_from(data.checked_add(column.checked_mul(parity)?)?).ok()
+    }
+
+    /// 最后一个发送间隔内，已足额预留的同源帧才可以归还校验填充。
+    /// 过载帧保留原始形状，仍按完整成本判定恢复突发。
+    pub(super) fn refine_width(self, payload: usize, max: usize, job: &super::FrameJob) -> usize {
+        if !self.sampled
+            || self.queue_us.saturating_add(job.interval_us) < REFINE_STEP_US
+            || max != usize::from(self.width.get())
+            || self
+                .packet_cost(payload)
+                .is_none_or(|n| n > self.available(REFINE_STEP_US))
+        {
+            return max;
+        }
+        super::protection::retry_width(payload, max, self.fec_permille, job.budget)
     }
 }
 

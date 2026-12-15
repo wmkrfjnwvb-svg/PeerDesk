@@ -1,4 +1,4 @@
-//! 只在同源恢复期间借用一帧的输入上试算。保护目标为单次发完即可解出的第 95 百分位。
+//! 输入借用时保护目标为单次发完即可解出的第 95 百分位。普通帧调整列宽时保留校验片数。
 //! 假设当前各包独立丢失。突发丢失和队列溢出时该假设不成立，须另用真实回放检验。
 const TARGET: f64 = 0.95;
 
@@ -84,6 +84,19 @@ pub(super) fn fit_window(len: usize, max: usize, ratio: u16, window: u64, share:
     } else {
         max
     }
+}
+
+/// 列宽每减一字节，校验少发 m 字节，尾片变长 k−1 字节。
+/// 只有省下的校验能覆盖一次尾片补发的增量，才在单次补发额度内收窄。
+pub(super) fn retry_width(len: usize, max: usize, ratio: u16, share: usize) -> usize {
+    use crate::proto::{HEADER_LEN, VIDEO_HEADER_LEN};
+    let data = len.div_ceil(max);
+    if data < 2 || crate::transport::rs_count(data, ratio) < data - 1 {
+        return max;
+    }
+    let tail = share.saturating_sub(HEADER_LEN + VIDEO_HEADER_LEN);
+    let required = len.saturating_sub(tail).div_ceil(data - 1);
+    len.div_ceil(data).max(required).min(max)
 }
 
 #[cfg(test)]

@@ -2095,6 +2095,10 @@ impl MediaSender {
             .map_or(max, |window| {
                 protection::fit_window(encoded.payload.len(), max, ratio, window, job.budget)
             });
+        let same = !encoded.key && hint.is_some_and(Hint::same_as_previous);
+        let max = job.service.filter(|_| same).map_or(max, |service| {
+            service.refine_width(encoded.payload.len(), max, job)
+        });
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
@@ -2167,11 +2171,7 @@ impl MediaSender {
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
         let actual = Traffic::packets(&out);
-        self.resume.published(
-            job,
-            !encoded.key && hint.is_some_and(Hint::same_as_previous),
-            actual.wire_bytes(),
-        );
+        self.resume.published(job, same, actual.wire_bytes());
         let wire = actual.media_bytes();
         let savings = initial
             .saturating_sub(max)

@@ -171,3 +171,60 @@ fn queued_and_dispatched_repairs_have_distinct_service_times() {
     tx.on_packet_sent(Time(75_000), 10, approved.first().unwrap());
     assert_eq!(snapshot(&tx), vec![Some(Time(75_000))]);
 }
+
+#[test]
+fn last_interval_pays_for_a_complete_retry_without_releasing_reference_credit() {
+    for (queue, same, sample, bps, saved) in [
+        (120_225, true, true, 321_365, 248),
+        (100_000, true, true, 235_920, 248),
+        (99_999, true, true, 321_365, 0),
+        (120_225, false, true, 321_365, 0),
+        (120_225, true, false, 321_365, 0),
+        (100_000, true, true, 235_919, 0),
+    ] {
+        let mut tx = activity::awaiting_receipt();
+        let feedback = encode_feedback_v2(
+            &Feedback {
+                queue_delay_us: queue,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: 1,
+                arrivals: vec![sample.then_some(Time(40_000))],
+            }),
+        );
+        let now = Time(180_000);
+        tx.on_feedback_datagram(now, &feedback).unwrap();
+        let mut job = tx.start_frame(now, 50_000);
+        job.interval_us = 100_000;
+        job.budget = 803;
+        let service = job.service.as_mut().unwrap();
+        service.link_bps = bps;
+        let quoted = service.wire_bytes(1679).unwrap();
+        let frame = EncodedFrame {
+            key: false,
+            payload: FrameHeader {
+                codec: Codec::H264,
+                key: false,
+                width: 640,
+                height: 360,
+            }
+            .frame(&[0; 1679]),
+            qp: Some(17),
+        };
+        let hint = Hint::unpack(&mut [if same { 0x81 } else { 0x80 }, 24]);
+        let packets = tx
+            .finish_with_hint(now, &job, Some(frame), true, hint)
+            .unwrap();
+        assert_eq!(packets.len(), 3);
+        let actual = Traffic::packets(&packets).wire_bytes();
+        assert_eq!(quoted - actual, saved, "{queue} {same} {sample} {bps}");
+        let tail = Traffic::packets(&packets[1..2]).wire_bytes();
+        assert_eq!(actual + tail, quoted + 555);
+        assert!(tail <= 803);
+        let charged = tx.flight.recent_bytes(now, job.interval_us);
+        assert_eq!(charged.reference, saved);
+        assert_eq!(charged.body + charged.reference, quoted - 3 * 20);
+    }
+}
