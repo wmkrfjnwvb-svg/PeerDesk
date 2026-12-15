@@ -62,7 +62,7 @@ impl Inputs {
         fec_permille(base, self.feedback) - base
     }
 
-    fn queue_delay_us(&self) -> u64 {
+    pub(super) fn queue_delay_us(&self) -> u64 {
         self.feedback.map_or(0, |f| u64::from(f.queue_delay_us))
     }
 

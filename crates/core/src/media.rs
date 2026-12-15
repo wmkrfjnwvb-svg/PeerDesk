@@ -14,7 +14,9 @@ use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 mod arbiter;
 pub use arbiter::FeedbackEffect;
 mod allocation;
+mod service;
 pub use allocation::{SendBudget, Traffic};
+pub use service::{FrameStart, ServiceBudget};
 pub mod budget;
 mod feedback_in;
 mod flight;
@@ -49,14 +51,13 @@ use crate::screen::Screen;
 use crate::temporal::Hint;
 use crate::time::Time;
 use crate::transport::{
-    fragment, parity_for, rs_parity_for, Fec, Reassembler, VideoPacket, PROGRESS, RS_PARITY_PREFIX,
-    WHOLE_FRAME,
+    fragment, parity_for, rs_parity_for, Fec, Reassembler, VideoPacket, PROGRESS, WHOLE_FRAME,
 };
 use crate::video::{Codec, EncodedFrame, FrameHeader, Pace, VideoDecoder, VideoEncoder};
 use crate::wire::{Reader, Writer};
 
 pub use crate::desktop_sim::FLAG_PARITY;
-use crate::proto::{HEADER_LEN, VIDEO_HEADER_LEN};
+use crate::proto::HEADER_LEN;
 
 /// 一条反馈最多带多少个重传请求。
 pub const MAX_NACKS: usize = 48;
@@ -453,6 +454,8 @@ pub struct FrameJob {
     pub delayed_window: Option<u64>,
     /// 本任务付费的纠错比例及采样损耗。发布时不得改用编码期间的新反馈。
     pub protection: (u16, u16),
+    /// 常规 RS 任务可用的占线预算，和输入借用互斥。
+    pub service: Option<ServiceBudget>,
     /// 额外的大帧上限（字节），只作用于该任务。
     pub burst_limit: Option<usize>,
     /// 上次之后判定丢失的帧。
@@ -524,6 +527,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
     encoder.set_burst_limit(job.burst_limit);
+    encoder.set_service_budget(job.service);
     encoder.set_pace(Pace {
         at: job.started,
         rate_bps: job.rate_bps,
@@ -1684,12 +1688,12 @@ impl MediaSender {
     /// 返回要发出的数据报（可能为空：画面没变、清晰度也补完了）。
     pub fn on_frame(
         &mut self,
-        now: Time,
+        start: impl Into<FrameStart>,
         screen: &Screen,
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<Outgoing>, Error> {
-        self.frame_with(now, changed, rtt_us, None, |encoder, job| {
+        self.frame_with(start, changed, rtt_us, None, |encoder, job| {
             encoder.encode(job.frame_id, screen, changed, job.budget)
         })
     }
@@ -1702,12 +1706,12 @@ impl MediaSender {
     /// 同 [`Self::on_frame`]。
     pub fn on_frame_any(
         &mut self,
-        now: Time,
+        start: impl Into<FrameStart>,
         frame: &Frame,
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<Outgoing>, Error> {
-        self.frame_with(now, changed, rtt_us, None, |encoder, job| {
+        self.frame_with(start, changed, rtt_us, None, |encoder, job| {
             encoder.encode_frame(job.frame_id, frame, changed, job.budget)
         })
     }
@@ -1718,12 +1722,12 @@ impl MediaSender {
     /// 编码器不收内容描述；其余同 [`Self::on_frame`]。
     pub fn on_described(
         &mut self,
-        now: Time,
+        start: impl Into<FrameStart>,
         content: &ContentDesc,
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<Outgoing>, Error> {
-        self.frame_with(now, changed, rtt_us, None, |encoder, job| {
+        self.frame_with(start, changed, rtt_us, None, |encoder, job| {
             encoder.encode_described(job.frame_id, content, changed, job.budget)
         })
     }
@@ -1731,14 +1735,14 @@ impl MediaSender {
     /// 同步编码的 RGB 对照，与延后完成的路径使用同一份同源判断和分片规则。
     pub fn on_rgb_frame(
         &mut self,
-        now: Time,
+        start: impl Into<FrameStart>,
         screen: &std::sync::Arc<Screen>,
         changed: bool,
         rtt_us: u64,
         history: &mut crate::temporal::Source,
     ) -> Result<Vec<Outgoing>, Error> {
         self.frame_with(
-            now,
+            start,
             changed,
             rtt_us,
             Some((history, screen)),
@@ -1749,16 +1753,18 @@ impl MediaSender {
     /// 一帧的全过程：开始（帧号、预算）→ `encode` 编这一帧 → 切片、纠错。画面是什么形式由 `encode` 决定。
     fn frame_with(
         &mut self,
-        now: Time,
+        start: impl Into<FrameStart>,
         changed: bool,
         rtt_us: u64,
         rgb: Option<(&mut crate::temporal::Source, &std::sync::Arc<Screen>)>,
         encode: impl FnOnce(&mut dyn VideoEncoder, &FrameJob) -> Result<Option<EncodedFrame>, Error>,
     ) -> Result<Vec<Outgoing>, Error> {
+        let start = start.into();
+        let now = start.at;
         if changed {
             self.screen_changed(now);
         }
-        let job = self.start_frame(now, rtt_us);
+        let job = self.start_frame(start, rtt_us);
         let mut encoder = self.encoder.take().ok_or(Error::InvalidArgument(
             "编码器不在这里：用 start_frame / finish_frame",
         ))?;
@@ -1774,7 +1780,9 @@ impl MediaSender {
     }
 
     /// 开始一帧：判定超时丢失，分配帧号和字节预算，带上要交给编码器的通知。
-    pub fn start_frame(&mut self, now: Time, rtt_us: u64) -> FrameJob {
+    pub fn start_frame(&mut self, start: impl Into<FrameStart>, rtt_us: u64) -> FrameJob {
+        let start = start.into();
+        let now = start.at;
         self.touch(now);
         self.rtt_us = rtt_us;
         self.governor.on_start(now);
@@ -1848,14 +1856,15 @@ impl MediaSender {
             .take()
             .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
             .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
+        let fec = self.fec_permille();
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
             delayed_window,
-            protection: (
-                self.fec_permille(),
-                plan.inputs.feedback.map_or(0, |r| r.loss_permille),
-            ),
+            service: self
+                .service_budget(start, &plan, fec)
+                .filter(|_| delayed_window.is_none()),
+            protection: (fec, plan.inputs.feedback.map_or(0, |r| r.loss_permille)),
             burst_limit: plan.burst_limit,
             lost,
             feedback,
@@ -2051,12 +2060,7 @@ impl MediaSender {
         } else {
             self.last_frame
         };
-        let max = self
-            .cfg
-            .max_payload
-            .saturating_sub(VIDEO_HEADER_LEN)
-            // 按较长的 RS 校验分片头留出空间（异或的短 2 字节，不另算）
-            .saturating_sub(RS_PARITY_PREFIX);
+        let max = self.symbol_width();
         let (floor, loss) = job.protection;
         let protected = self.fec == Fec::Rs
             && job.burst_limit.is_some()
@@ -3177,6 +3181,7 @@ mod tests {
     mod rs_fit;
     mod scale_evidence;
     mod scale_supply;
+    mod service;
     mod stage_feedback;
     #[cfg(feature = "network-trace")]
     mod trace_pipeline;

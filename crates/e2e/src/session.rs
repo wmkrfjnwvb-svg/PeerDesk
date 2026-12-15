@@ -716,10 +716,8 @@ impl<'a> Pair<'a> {
         let frame_us = 1_000_000 / u64::from(self.s.fps.max(1));
         use peerdesk_core::media::admission::{Block, Decision};
         let demand = self.tx.frame_demand(self.pending);
-        let pacer_busy = self
-            .tx
-            .send_budget(&self.pacer)
-            .busy(self.tx.pacing_bps(self.pacing), frame_us);
+        let allocation = self.tx.send_budget(&self.pacer);
+        let pacer_busy = allocation.busy(self.tx.pacing_bps(self.pacing), frame_us);
         let slot = self
             .tx
             .request_frame(now, demand.wanted(), self.encoding.busy(), pacer_busy);
@@ -752,6 +750,7 @@ impl<'a> Pair<'a> {
             });
         }
         if started {
+            let start = allocation.at(now);
             let budget = self.frame_path.as_ref().map(|_| {
                 let plan = self.tx.frame_budget_at(now);
                 frame_path::BudgetTrace {
@@ -771,7 +770,7 @@ impl<'a> Pair<'a> {
                 ..
             } = &mut self.encoding
             {
-                let job = self.tx.start_frame(now, rtt);
+                let job = self.tx.start_frame(start, rtt);
                 let changed = std::mem::take(&mut self.pending);
                 let input = self.stage.capture_input()?;
                 let encoding = self.profile.start();
@@ -808,9 +807,9 @@ impl<'a> Pair<'a> {
                     let CapturedInput::Pixels(rgb) = self.stage.capture_input()? else {
                         return Err(Error::Inconsistent("同源对照需要 RGB 采集"));
                     };
-                    self.tx.on_rgb_frame(now, &rgb, changed, rtt, history)?
+                    self.tx.on_rgb_frame(start, &rgb, changed, rtt, history)?
                 } else {
-                    self.stage.encode(&mut self.tx, now, changed, rtt)?
+                    self.stage.encode(&mut self.tx, start, changed, rtt)?
                 };
                 self.counter.after(self.tx.rate_bps(), self.tx.fps());
                 self.profile.stop(Part::Encode, encoding);

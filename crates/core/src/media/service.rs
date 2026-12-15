@@ -1,0 +1,93 @@
+//! 开编前按普通 RS 布局估算交网成本。到达反馈不等于可用令牌，不能冲销本机队列。
+//! 窗口是允许占线的时间。已获批但还没交网的包和上报的路径排队各扣一次。
+//! 只给没有借用输入额度、没有特殊布局的任务提供这份试算。
+use super::{budget::FrameBudget, Codec, Fec, MediaSender, SendBudget, Time};
+use crate::proto::{HEADER_LEN, VIDEO_HEADER_LEN};
+use crate::transport::{rs_count, RS_PARITY_PREFIX};
+use crate::video::FRAME_HEADER_LEN;
+
+#[derive(Debug, Clone, Copy)]
+pub struct FrameStart {
+    pub(super) at: Time,
+    reserved_bytes: u64,
+}
+
+impl From<Time> for FrameStart {
+    /// 不经节奏器的同步调用没有待交网队列。
+    fn from(at: Time) -> Self {
+        Self {
+            at,
+            reserved_bytes: 0,
+        }
+    }
+}
+
+impl SendBudget {
+    /// 准入和开编共享同一份队列快照，含原片、校验、补发、探测及包头。
+    #[must_use]
+    pub fn at(self, at: Time) -> FrameStart {
+        FrameStart {
+            at,
+            reserved_bytes: self.reserved.wire_bytes(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceBudget {
+    pub(super) link_bps: u64,
+    pub(super) queue_us: u64,
+    pub(super) reserved_bytes: u64,
+    width: std::num::NonZeroU16,
+    fec_permille: u16,
+}
+
+impl ServiceBudget {
+    /// 和编码器原有的整步额度使用相同的发送目标，扣除本次已知的排队。
+    #[must_use]
+    pub fn available(self, horizon_us: u64) -> u64 {
+        let us = horizon_us.saturating_sub(self.queue_us);
+        let capacity = self.link_bps.saturating_mul(us) / 8_000_000;
+        capacity.saturating_sub(self.reserved_bytes)
+    }
+
+    /// 从裸码流大小算起。实际发布时的分片和校验仍是结算依据。
+    #[must_use]
+    pub fn wire_bytes(self, encoded_bytes: usize) -> Option<u64> {
+        let payload = encoded_bytes.checked_add(FRAME_HEADER_LEN)?;
+        let width = usize::from(self.width.get());
+        let count = payload.div_ceil(width);
+        let data = payload.checked_add(count.checked_mul(HEADER_LEN + VIDEO_HEADER_LEN)?)?;
+        let parity = rs_count(count, self.fec_permille);
+        let column = payload.min(width) + HEADER_LEN + VIDEO_HEADER_LEN + RS_PARITY_PREFIX;
+        u64::try_from(data.checked_add(column.checked_mul(parity)?)?).ok()
+    }
+}
+
+impl MediaSender {
+    pub(super) fn symbol_width(&self) -> usize {
+        // 发送时按较长的 RS 校验头留空间，异或兼容原宽度。
+        self.cfg
+            .max_payload
+            .saturating_sub(VIDEO_HEADER_LEN + RS_PARITY_PREFIX)
+    }
+
+    pub(super) fn service_budget(
+        &self,
+        start: FrameStart,
+        plan: &FrameBudget,
+        fec_permille: u16,
+    ) -> Option<ServiceBudget> {
+        let width = std::num::NonZeroU16::new(u16::try_from(self.symbol_width()).ok()?)?;
+        if self.codec != Codec::H264 || self.fec != Fec::Rs || plan.burst_limit.is_some() {
+            return None;
+        }
+        Some(ServiceBudget {
+            link_bps: plan.inputs.link_bps,
+            queue_us: plan.inputs.queue_delay_us(),
+            reserved_bytes: start.reserved_bytes,
+            width,
+            fec_permille,
+        })
+    }
+}

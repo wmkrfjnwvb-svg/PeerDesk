@@ -204,6 +204,9 @@ pub trait VideoEncoder: Send {
     /// 只约束估算目标，实际大小由编码器和图像内容决定。
     fn set_burst_limit(&mut self, _bytes: Option<usize>) {}
 
+    /// 此任务的交网试算。传入 None 时清除上次任务的预算。
+    fn set_service_budget(&mut self, _budget: Option<crate::media::ServiceBudget>) {}
+
     /// 发送端交来下一帧之前给的节奏信息（见 [`Pace`]）。不用的编码器忽略。
     fn set_pace(&mut self, _pace: Pace) {}
 

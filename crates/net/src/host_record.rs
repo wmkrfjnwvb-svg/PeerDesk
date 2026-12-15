@@ -288,6 +288,7 @@ mod tests {
             budget: 40_000,
             delayed_window: None,
             protection: (0, 0),
+            service: None,
             burst_limit: None,
             lost: Vec::new(),
             feedback: None,

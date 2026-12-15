@@ -1149,7 +1149,7 @@ trait Stage {
     fn encode(
         &self,
         tx: &mut MediaSender,
-        now: Time,
+        now: peerdesk_core::media::FrameStart,
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<peerdesk_core::media::Outgoing>, Error>;
@@ -1277,7 +1277,7 @@ impl Stage for PixelStage {
     fn encode(
         &self,
         tx: &mut MediaSender,
-        now: Time,
+        now: peerdesk_core::media::FrameStart,
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<peerdesk_core::media::Outgoing>, Error> {
@@ -1363,7 +1363,7 @@ impl Stage for DescribedStage {
     fn encode(
         &self,
         tx: &mut MediaSender,
-        now: Time,
+        now: peerdesk_core::media::FrameStart,
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<peerdesk_core::media::Outgoing>, Error> {
@@ -1468,7 +1468,7 @@ impl Stage for TimelineStage {
     fn encode(
         &self,
         tx: &mut MediaSender,
-        now: Time,
+        now: peerdesk_core::media::FrameStart,
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<peerdesk_core::media::Outgoing>, Error> {

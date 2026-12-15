@@ -1250,7 +1250,8 @@ impl Accepted {
                     }
                     // 在途数据超过上限：这一帧不编，变化攒着，等确认之后编最新的画面。
                     // （被在途上限、节奏器拦下时 frame_gate 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
-                    let pacer_busy = media.send_budget(&pacer).busy(media.pacing_bps(pacing), 1_000_000 / u64::from(opts.fps.max(1)));
+                    let allocation = media.send_budget(&pacer);
+                    let pacer_busy = allocation.busy(media.pacing_bps(pacing), 1_000_000 / u64::from(opts.fps.max(1)));
                     if encoding {
                         continue;
                     }
@@ -1261,7 +1262,7 @@ impl Accepted {
                         continue;
                     }
                     let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
-                    let job = media.start_frame(link.now(), rtt);
+                    let job = media.start_frame(allocation.at(link.now()), rtt);
                     frame_log.encoded(job.frame_id, captured);
                     stamper.dispatched(link.now(), job.frame_id);
                     encoding_changed = std::mem::take(&mut pending_change);
