@@ -44,7 +44,7 @@ pub struct ServiceBudget {
 }
 
 impl ServiceBudget {
-    /// 沿用当前预算的排队目标。超过目标后不再借用下一拍的细化额度。
+    /// 沿用当前预算的排队目标。达到目标时开始扣除上一拍多用的细化额度。
     #[must_use]
     pub fn queue_full(self) -> bool {
         self.queue_us >= super::budget::QUEUE_TARGET_US

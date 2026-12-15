@@ -41,6 +41,15 @@ fn the_same_rate_and_mtu_can_admit_the_first_step_and_defer_the_next() {
 }
 
 #[test]
+fn refinement_shares_the_queue_target_with_the_send_budget() {
+    let mut budget = sender().start_frame(Time::ZERO, 50_000).service.unwrap();
+    budget.queue_us = budget::QUEUE_TARGET_US - 1;
+    assert!(!budget.queue_full());
+    budget.queue_us += 1;
+    assert!(budget.queue_full());
+}
+
+#[test]
 fn a_job_owns_one_snapshot_of_all_outbound_traffic() {
     let mut tx = sender();
     let mut pacer = Pacer::new(Time::ZERO);
