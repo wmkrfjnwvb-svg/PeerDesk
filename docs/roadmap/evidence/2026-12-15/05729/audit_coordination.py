@@ -131,8 +131,34 @@ def check_expiry():
         print(case, "下一帧原片间距 µs 与冻结数", gap, count)
 
 
+def check_restart():
+    # 单场诊断只和同一世界比较，不作为新的扩大凭据。
+    key = "513f2901ec789db8"
+    base = {key: control[key]}
+    for trial, spacing, waiting, drops in [
+        ("restart", 31440, 201930, 4), ("sustain", 66666, 166704, 0)
+    ]:
+        case = trial + "26-4"
+        rows = load(HERE / (trial + "-26.csv"))
+        require(set(rows) == {key} and len(lost(base, rows)) == drops, "隔离比较不同")
+        packets = [x for x in table(case, "pacing") if x["frame"] == "182"
+                   and x["kind"] == "original"]
+        require(int(packets[1]["at_us"]) - int(packets[0]["at_us"]) == spacing,
+                "两份原片实际间距不同")
+        queue = next(r for r in table(case, "network")
+                     if r["function"] == "sim.queue" and r["media_seq"] == packets[1]["seq"])
+        require(f"wait_us={waiting} " in queue["detail"], "第二份原片等待不同")
+        require(("drop=true" in queue["detail"]) == (trial == "restart"), "丢弃判定不同")
+        if trial == "sustain":
+            require(lost(rows, base) == {(key, "net_queue_dropped"), (key, "sent_bytes")},
+                    "改善指标不同")
+            require(len(freezes(case)) == 16, "实显冻结数不同")
+        print(trial, "原片间隔、第二原片排队 µs 和严格退步", spacing, waiting, drops)
+
+
 if __name__ == "__main__":
     check_timers()
     check_priority()
     check_repair_window()
     check_expiry()
+    check_restart()
