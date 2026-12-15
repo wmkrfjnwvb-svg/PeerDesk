@@ -10,11 +10,39 @@ struct Calibration {
     qp: u8,
     actual: u64,
     remaining: u64,
+    prior: [Option<u64>; 2],
+    edited: bool,
 }
 
 impl Calibration {
+    fn completed(qp: u8, actual: u64, previous: Option<Self>) -> Self {
+        let prior = match previous {
+            Some(last) if !last.edited && last.qp == qp.saturating_add(1) => {
+                [Some(last.actual), last.prior[0]]
+            }
+            Some(_) | None => [None, None],
+        };
+        Self {
+            qp,
+            actual,
+            remaining: actual.saturating_mul(1000),
+            prior,
+            edited: false,
+        }
+    }
+
+    /// 连续细化直接用上一步。跨输入时取能排除一次尖峰或低谷的最短奇数窗口。
+    /// 丢失相邻步或上次输入已耗尽样本时，不借旧参考的历史。
+    fn typical(&self) -> u64 {
+        match self.prior {
+            [Some(a), Some(b)] if self.edited => self.actual.clamp(a.min(b), a.max(b)),
+            [Some(_) | None, Some(_) | None] => self.actual,
+        }
+    }
+
     /// 面积与细节取较大的损耗。多次改同一块也累计扣除，不假定采样能证明像素相同。
     fn consume(&mut self, area: Option<Area>, bytes: u64) {
+        self.edited = true;
         let spent = match area {
             Some(a) => self.actual.saturating_mul(a.by_points.max(a.by_detail)),
             None => bytes.saturating_mul(1000),
@@ -53,7 +81,7 @@ impl History {
             return Some((raw, raw));
         }
         let center = match &self.last {
-            Some(last) if last.qp == step.top => raw.midpoint(last.actual),
+            Some(last) if last.qp == step.top => raw.midpoint(last.typical()),
             _ => raw,
         };
         let risk = self
@@ -81,7 +109,7 @@ impl History {
             }
             return;
         }
-        self.last = None;
+        let previous = self.last.take();
         if kind == qp::Kind::Key {
             self.over.fill(0);
             return;
@@ -89,11 +117,7 @@ impl History {
         let Some(step) = choice.step else { return };
         let Some(limit) = step.limit else { return };
         if step.floor == choice.qp && step.accepted_bytes.is_some_and(|raw| raw > target) {
-            self.last = Some(Calibration {
-                qp: choice.qp,
-                actual: bytes,
-                remaining: bytes.saturating_mul(1000),
-            });
+            self.last = Some(Calibration::completed(choice.qp, bytes, previous));
             if let Some(slot) = self.over.get_mut(usize::from(choice.qp)) {
                 *slot = if bytes > limit { bytes } else { 0 };
             }
@@ -202,6 +226,35 @@ mod tests {
         assert_eq!(quote(&history), (1653, 8828));
         history.observe(qp::Kind::Key, ask, 214, 9000, None);
         assert_eq!(quote(&history), (1653, 1653));
+    }
+
+    #[test]
+    fn crossing_an_edit_uses_the_middle_of_three_adjacent_actual_steps_only_once() {
+        for (sizes, middle) in [
+            ([4566, 4462, 6277], 4566),
+            ([6277, 4566, 4462], 4566),
+            ([4462, 6277, 4566], 4566),
+            ([4462, 4462, 6277], 4462),
+        ] {
+            let mut h = History::default();
+            for (qp, n) in [23, 22, 21].into_iter().zip(sizes) {
+                h.observe(qp::Kind::Refine, step(qp, 6000, 7275), 1894, n, None);
+            }
+            let ask = step(20, 7060, 7275);
+            let edit = Some(Area {
+                by_points: 0,
+                by_detail: 0,
+            });
+            let quote = |h: &History| h.predict(ask, 1894).unwrap().0;
+            assert_eq!(quote(&h), (7060 + sizes[2]) / 2);
+            h.observe(qp::Kind::Change, ask, 1894, 13, edit);
+            assert_eq!(quote(&h), (7060 + middle) / 2);
+            h.observe(qp::Kind::Change, ask, 1894, 13, edit);
+            assert_eq!(quote(&h), (7060 + middle) / 2);
+            h.observe(qp::Kind::Refine, ask, 1894, 3906, None);
+            h.observe(qp::Kind::Change, ask, 1894, 13, edit);
+            assert_eq!(h.predict(step(19, 7000, 7275), 1894).unwrap().0, 5453);
+        }
     }
 
     #[test]

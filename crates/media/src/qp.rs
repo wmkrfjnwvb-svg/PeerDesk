@@ -215,7 +215,25 @@ pub(crate) enum Pressure {
     Ordinary,
     PriorParity,
     CannotRepeat,
-    PriorInput,
+    PriorInput(u64),
+}
+
+/// 只在输入后的首个细化，或其费用获准后又只收到更早校验时沿用同一基准。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefineBase {
+    Independent,
+    Input(u64),
+    Carried(u64),
+}
+
+impl RefineBase {
+    fn input(self, prior_parity: bool) -> Option<u64> {
+        match self {
+            Self::Input(n) => Some(n),
+            Self::Carried(n) => prior_parity.then_some(n),
+            Self::Independent => None,
+        }
+    }
 }
 
 /// 只影响下一次开编。单步进展是已经获准的最低开销，额外细化的偏差另记。
@@ -232,7 +250,7 @@ enum Previous {
         bytes: u64,
         extra: u64,
         limited: bool,
-        cheaper_than_input: bool,
+        base: RefineBase,
     },
 }
 
@@ -311,20 +329,22 @@ impl QpControl {
     pub(crate) fn full_queue(
         &self,
         prior_parity: bool,
-        before_previous: bool,
+        covers_growth: impl FnOnce(u64, u64) -> bool,
         can_repeat: impl FnOnce(u64) -> bool,
     ) -> Queue {
         let pressure = match self.previous {
-            Previous::QueuedRefine {
-                cheaper_than_input: true,
-                ..
-            } if before_previous => Pressure::PriorInput,
-            Previous::QueuedRefine { bytes, .. } if !can_repeat(bytes) => Pressure::CannotRepeat,
+            Previous::QueuedRefine { base, bytes, .. } => match base.input(prior_parity) {
+                Some(input) if covers_growth(input, bytes) => Pressure::PriorInput(input),
+                Some(_) | None => {
+                    if can_repeat(bytes) {
+                        Pressure::Ordinary
+                    } else {
+                        Pressure::CannotRepeat
+                    }
+                }
+            },
             Previous::Change { .. } if prior_parity => Pressure::PriorParity,
-            Previous::Reset
-            | Previous::Refine
-            | Previous::QueuedRefine { .. }
-            | Previous::Change { .. } => Pressure::Ordinary,
+            Previous::Reset | Previous::Refine | Previous::Change { .. } => Pressure::Ordinary,
         };
         Queue::Full(pressure)
     }
@@ -343,8 +363,8 @@ impl QpControl {
             return budget;
         };
         let charge = match queue {
-            // 输入已结清，首个细化还更小。沿用输入的排队不能再给这次细化记一笔超支。
-            Queue::Full(Pressure::PriorInput) => 0,
+            // 输入已结清，细化相对输入的新增开销在净额度内。沿用输入的排队不能再给这次细化记一笔超支。
+            Queue::Full(Pressure::PriorInput(_)) => 0,
             Queue::Full(pressure)
                 if bytes / 2 >= budget
                     || (bytes > budget && (limited || pressure == Pressure::CannotRepeat)) =>
@@ -395,7 +415,16 @@ impl QpControl {
             bytes,
             extra,
             limited,
-            cheaper_than_input: matches!(self.previous, Previous::Change {bytes: input, ..} if bytes < input),
+            base: match self.previous {
+                Previous::Change { bytes: input, .. } => RefineBase::Input(input),
+                Previous::Reset | Previous::Refine | Previous::QueuedRefine { .. } => {
+                    if let Queue::Full(Pressure::PriorInput(input)) = budget.queue {
+                        RefineBase::Carried(input)
+                    } else {
+                        RefineBase::Independent
+                    }
+                }
+            },
         }
     }
 
@@ -1129,10 +1158,14 @@ mod tests {
 
     fn old_parity(c: &QpControl) -> Queue {
         let mut priced = false;
-        let queue = c.full_queue(true, false, |_| {
-            priced = true;
-            false
-        });
+        let queue = c.full_queue(
+            true,
+            |_, _| false,
+            |_| {
+                priced = true;
+                false
+            },
+        );
         assert!(!priced, "变化帧不应试算细化支出");
         queue
     }
@@ -1211,7 +1244,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_cheaper_refinement_can_inherit_a_settled_inputs_pressure() {
+    fn only_the_first_refinement_can_use_the_settled_inputs_quote() {
         let budget = Budget {
             target: 489,
             ..allowance(FULL)
@@ -1220,12 +1253,19 @@ mod tests {
             let mut c = QpControl::default();
             c.commit_frame(Kind::Change, 1110, 51, P720, Coded::Unknown, budget);
             c.commit_frame(Kind::Refine, bytes, 48, P720, Coded::Unchanged, budget);
-            let fresh = c.full_queue(false, false, |_| false);
+            let fresh = c.full_queue(false, |_, _| false, |_| false);
             assert_eq!(c.refine_allowance(489, fresh), 0);
-            let old = c.full_queue(false, true, |_| false);
+            let old = c.full_queue(
+                false,
+                |input, actual| {
+                    assert_eq!((input, actual), (1110, bytes));
+                    actual <= input
+                },
+                |_| false,
+            );
             assert_eq!(
                 c.refine_allowance(489, old),
-                if bytes < 1110 { 489 } else { 0 }
+                if bytes <= 1110 { 489 } else { 0 }
             );
             c.commit_frame(
                 Kind::Refine,
@@ -1239,10 +1279,32 @@ mod tests {
                 },
             );
             assert_eq!(
-                c.refine_allowance(489, c.full_queue(false, true, |_| false)),
+                c.refine_allowance(489, c.full_queue(false, |_, _| true, |_| false)),
                 0
             );
         }
+    }
+
+    #[test]
+    fn late_parity_can_extend_a_quote_but_never_raise_its_base() {
+        let mut c = QpControl::default();
+        let mut budget = Budget {
+            target: 491,
+            ..allowance(FULL)
+        };
+        c.commit_frame(Kind::Change, 1056, 51, P720, Coded::Unknown, budget);
+        c.commit_frame(Kind::Refine, 1180, 48, P720, Coded::Unchanged, budget);
+        budget.queue = c.full_queue(false, |_, _| true, |_| false);
+        c.commit_frame(Kind::Refine, 1238, 46, P720, Coded::Unchanged, budget);
+        let covered = |input, actual| {
+            assert_eq!(input, 1056);
+            actual <= 1238
+        };
+        budget.queue = c.full_queue(true, covered, |_| false);
+        assert_eq!(c.refine_allowance(491, budget.queue), 491);
+        c.commit_frame(Kind::Refine, 1562, 44, P720, Coded::Unchanged, budget);
+        let over = c.full_queue(true, covered, |_| false);
+        assert_eq!(c.refine_allowance(491, over), 0);
     }
 
     #[test]
@@ -1254,14 +1316,18 @@ mod tests {
             queue: FULL,
         };
         c.commit_frame(Kind::Refine, 1176, 27, 10_000, Coded::Unchanged, budget);
-        let congested = c.full_queue(false, false, |len| {
-            assert_eq!(len, 1176);
-            false
-        });
+        let congested = c.full_queue(
+            false,
+            |_, _| false,
+            |len| {
+                assert_eq!(len, 1176);
+                false
+            },
+        );
         assert_eq!(c.refine_allowance(691, congested), 0);
         assert_eq!(c.refine_allowance(1176, congested), 1176);
         assert_eq!(
-            c.refine_allowance(691, c.full_queue(false, false, |_| true)),
+            c.refine_allowance(691, c.full_queue(false, |_, _| false, |_| true)),
             691
         );
         assert_eq!(c.refine_allowance(691, Queue::Below), 691);

@@ -115,13 +115,23 @@ impl ServiceBudget {
         !matches!(self.sample, QueueSample::Empty)
     }
 
-    /// 最近的到达在上一帧开编前已反馈，且只剩该帧在途，没有其他本机欠账。
-    /// 排队仍计入发送预算，只区分能否用它断言上一帧的实际代价。
-    #[must_use]
-    pub fn before_previous(self) -> bool {
-        self.sample == QueueSample::BeforePrevious
+    /// 排队证据早于上一帧开编，或只覆盖那之前交网的校验。仍照常计入发送预算。
+    fn prior_sample(self) -> bool {
+        self.pending == PendingReference::Previous
+            && (self.sample == QueueSample::BeforePrevious || self.prior_parity())
             && self.reserved_bytes == 0
             && !self.repair_pending
+    }
+
+    /// 旧排队样本无法证明细化增加了拥塞。按同一布局复算两帧的交网量，
+    /// 仅当新增开销连同校验也能装进一拍的净额度时，才免去额外的细化扣费。
+    #[must_use]
+    pub fn covers_growth(self, input: u64, refinement: u64, allowance: u64) -> bool {
+        let price = |bytes| usize::try_from(bytes).ok().and_then(|n| self.wire_bytes(n));
+        self.prior_sample()
+            && price(input)
+                .zip(price(refinement))
+                .is_some_and(|(old, new)| new.saturating_sub(old) <= allowance)
     }
 
     /// 本次排队样本只确认了还在重组的更早参考。

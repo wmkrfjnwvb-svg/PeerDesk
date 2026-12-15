@@ -490,7 +490,7 @@ fn the_same_queue_reading_in_a_new_report_counts_as_fresh_evidence() {
     };
     tx.on_feedback_datagram(Time(180_000), &report(1)).unwrap();
     let job = tx.start_frame(Time(200_000), 50_000);
-    assert!(!job.service.unwrap().before_previous());
+    assert!(!job.service.unwrap().covers_growth(1056, 678, 491));
     let packets = tx
         .finish_frame(
             Time(201_000),
@@ -503,12 +503,24 @@ fn the_same_queue_reading_in_a_new_report_counts_as_fresh_evidence() {
     let quote = |tx: &mut MediaSender, now| tx.start_frame(Time(now), 50_000).service.unwrap();
     let old = quote(&mut tx, 250_000);
     assert_eq!(old.pending(), PendingReference::Previous);
-    assert!(old.before_previous());
+    assert!(old.covers_growth(1056, 678, 491));
+    assert_eq!(old.wire_bytes(1056), Some(2194));
+    assert_eq!(old.wire_bytes(1180), Some(2450));
+    assert!(old.covers_growth(1056, 1180, 256));
+    assert!(!old.covers_growth(1056, 1180, 255));
+    assert!(!old.covers_growth(558, 1176, 691));
+    assert!(!old.covers_growth(1056, u64::MAX, 491));
     tx.on_feedback_datagram(Time(251_000), &report(10)).unwrap();
     let new = quote(&mut tx, 252_000);
     assert_eq!(old.queue_us, new.queue_us);
     assert!(new.queue_sampled());
-    assert!(!new.before_previous());
+    assert!(!new.covers_growth(1056, 678, 491));
+    // 上轮的校验晚报。队列读数相同，不能把它归给本轮已经发出的原片。
+    tx.on_feedback_datagram(Time(253_000), &report(5)).unwrap();
+    let parity = quote(&mut tx, 254_000);
+    assert!(parity.prior_parity());
+    assert!(parity.covers_growth(1056, 1238, 491));
+    assert!(!parity.covers_growth(1056, 1562, 491));
 }
 
 #[test]
