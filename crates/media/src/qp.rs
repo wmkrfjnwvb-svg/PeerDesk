@@ -372,26 +372,30 @@ impl QpControl {
                 .then_some(budget.target),
             },
             (Kind::Refine, Queue::Full(_) | Queue::Recovering) => {
-                let limited = self.refine_allowance(budget.target, budget.queue) == 0;
-                let allowance = budget.target.saturating_mul(REFINE_BUDGET_FACTOR);
-                // 恢复期只带走仍然超额的受限单步。确认排空或单步已装下即可结清。
-                if budget.queue == Queue::Recovering && (!limited || bytes <= allowance) {
-                    return Previous::Refine;
-                }
-                let extra = if self.qp.is_some_and(|top| top.saturating_sub(qp) > 1) {
-                    bytes.saturating_sub(allowance)
-                } else {
-                    0
-                };
-                Previous::QueuedRefine {
-                    bytes,
-                    extra,
-                    limited,
-                    cheaper_than_input: matches!(self.previous, Previous::Change {bytes: input, ..} if bytes < input),
-                }
+                self.queued_refine(bytes, qp, budget)
             }
             (Kind::Refine, _) => Previous::Refine,
             (Kind::Key, _) => Previous::Reset,
+        }
+    }
+
+    fn queued_refine(&self, bytes: u64, qp: u8, budget: Budget) -> Previous {
+        let limited = self.refine_allowance(budget.target, budget.queue) == 0;
+        let allowance = budget.target.saturating_mul(REFINE_BUDGET_FACTOR);
+        // 恢复期只带走仍然超额的受限单步。确认排空或单步已装下即可结清。
+        if budget.queue == Queue::Recovering && (!limited || bytes <= allowance) {
+            return Previous::Refine;
+        }
+        let extra = if self.qp.is_some_and(|top| top.saturating_sub(qp) > 1) {
+            bytes.saturating_sub(allowance)
+        } else {
+            0
+        };
+        Previous::QueuedRefine {
+            bytes,
+            extra,
+            limited,
+            cheaper_than_input: matches!(self.previous, Previous::Change {bytes: input, ..} if bytes < input),
         }
     }
 
@@ -418,17 +422,23 @@ impl QpControl {
         }
     }
 
+    /// 同一次开编同时替换变化帧上限与细化单步，不能从上一帧继承其中一项。
+    pub(crate) fn set_limits(&mut self, cap: Option<u8>, refine_step: Option<u64>) {
+        self.cap = cap;
+        self.refine_step = refine_step;
+    }
+
     /// 设变化帧、关键帧的 QP 上限（`None` 不限）：有上限时变化帧每帧最多升 [`CAPPED_MAX_UP`]，
     /// 宁可帧大一点、晚几十毫秒也不出方块。补清晰的帧不受影响（它们本来就往下补）。
     pub fn set_cap(&mut self, cap: Option<u8>) {
-        self.cap = cap;
+        self.set_limits(cap, self.refine_step);
     }
 
     /// 设补清晰一帧最多补多少字节（`None`：按大帧时限的 [`REFINE_STEP_KEY_TIMES`] 倍）。编码器按链路码率给
     /// “链路约 200 ms 传得完的量”：大帧时限按编码码率算，编码码率扣过安全余量、纠错和排队，只有链路的七成左右，
     /// 按它限的话补清晰实际只能占链路 70 ms，窄带上停在 QP 30 多补不下去（R6 之后微软轨迹清晰的阶段 3.4 → 2.7）。
     pub fn set_refine_step(&mut self, bytes: Option<u64>) {
-        self.refine_step = bytes;
+        self.set_limits(self.cap, bytes);
     }
 
     /// 画面确认停下之后的第一帧变化（编码器在编它之前调，和开始补清晰同一个判断）：按“静止后第一帧变化”估计，
@@ -569,9 +579,36 @@ impl QpControl {
         .qp
     }
 
-    pub(crate) fn choose(
+    /// 连续变化沿用实编字节，限制相邻两次开编的调节幅度。
+    fn adjust_change(
         &self,
-        kind: Kind,
+        bytes: u64,
+        q: u8,
+        first_target: Option<u64>,
+        queue: Queue,
+        target: u64,
+    ) -> u8 {
+        let mut delta = 0i32;
+        let mut b = bytes.max(1);
+        let max_up = if self.limit_change(queue, first_target, target) {
+            CAPPED_MAX_UP
+        } else {
+            MAX_UP
+        };
+        while b > target && delta < max_up {
+            b = b.saturating_mul(1000) / QP_STEP_PERMILLE;
+            delta += 1;
+        }
+        while b.saturating_mul(QP_STEP_PERMILLE) / 1000 <= target && delta > -MAX_DOWN {
+            b = b.saturating_mul(QP_STEP_PERMILLE) / 1000;
+            delta -= 1;
+        }
+        let q = i32::from(q) + delta;
+        u8::try_from(q.clamp(i32::from(MIN_QP), i32::from(self.max_qp))).unwrap_or(self.max_qp)
+    }
+
+    fn change_candidate(
+        &self,
         Budget {
             target,
             key_allowed,
@@ -579,9 +616,77 @@ impl QpControl {
         }: Budget,
         pixels: u64,
         changed_permille: Option<u64>,
+    ) -> (u8, &'static str) {
+        let source;
+        let now = self.qp.unwrap_or(BASE_QP);
+        // 变化的这块区域整个换成新内容（不能靠运动补偿）时，QP 为 q 估计多大
+        let renewed = |area: u64, q: u8| {
+            self.key_bytes(pixels, q)
+                .saturating_mul(area.min(1000))
+                .saturating_mul(CHANGE_OF_KEY_PERMILLE)
+                / 1_000_000
+        };
+        let q = match self.previous {
+            // 上一帧也是在变的增量帧（中间没停过）：按它的实际大小和目标比修正
+            Previous::Change {
+                bytes,
+                qp: q,
+                first_target,
+            } if !self.stopped => {
+                source = "previous";
+                let q = self.adjust_change(bytes, q, first_target, queue, target);
+                // 降到 KEY_MIN_QP 以下时：这块区域突然整个换掉（拖动窗口之后马上切换窗口）也要装得进
+                // 大帧时限，最多提到 KEY_MIN_QP。不按面积估计一直在变的帧：滚动、视频靠运动补偿，
+                // 比按面积估计的小得多（实测窄带上逐帧按面积估计，视频和拖动之后的画面明显更糊）
+                match changed_permille {
+                    Some(area) if q < KEY_MIN_QP => q.max(
+                        self.fit(MIN_QP, key_allowed, |x| renewed(area, x))
+                            .min(KEY_MIN_QP),
+                    ),
+                    Some(_) | None => q,
+                }
+            }
+            // 静止后第一帧变化：按变化面积估计大小，装进大帧时限（大面积和关键帧一样不低于 KEY_MIN_QP：
+            // 高熵画面按 QP 12 整屏编会超出 openh264 的码流缓冲）；不知道面积时用上一次在变时的 QP
+            Previous::Reset
+            | Previous::Change { .. }
+            | Previous::Refine
+            | Previous::QueuedRefine { .. } => match changed_permille {
+                Some(area) => {
+                    source = "area";
+                    self.fit(
+                        if area >= LARGE_CHANGE_PERMILLE {
+                            KEY_MIN_QP
+                        } else {
+                            MIN_QP
+                        },
+                        key_allowed,
+                        |x| renewed(area, x),
+                    )
+                }
+                None => {
+                    source = "history";
+                    self.change_qp.unwrap_or(now).max(now)
+                }
+            },
+        };
+        (q, source)
+    }
+
+    pub(crate) fn choose(
+        &self,
+        kind: Kind,
+        mut budget: Budget,
+        pixels: u64,
+        changed_permille: Option<u64>,
         changed: Option<&[bool]>,
     ) -> Choice {
-        let target = target.max(1);
+        budget.target = budget.target.max(1);
+        let Budget {
+            target,
+            key_allowed,
+            queue,
+        } = budget;
         let statics = self.map.statics(changed);
         let source;
         let mut step = None;
@@ -592,76 +697,8 @@ impl QpControl {
             }
             Kind::Change => {
                 let now = self.qp.unwrap_or(BASE_QP);
-                // 变化的这块区域整个换成新内容（不能靠运动补偿）时，QP 为 q 估计多大
-                let renewed = |area: u64, q: u8| {
-                    self.key_bytes(pixels, q)
-                        .saturating_mul(area.min(1000))
-                        .saturating_mul(CHANGE_OF_KEY_PERMILLE)
-                        / 1_000_000
-                };
-                let q = match self.previous {
-                    // 上一帧也是在变的增量帧（中间没停过）：按它的实际大小和目标比修正
-                    Previous::Change {
-                        bytes,
-                        qp: q,
-                        first_target,
-                    } if !self.stopped => {
-                        source = "previous";
-                        let mut delta = 0i32;
-                        let mut b = bytes.max(1);
-                        let max_up = if self.limit_change(queue, first_target, target) {
-                            CAPPED_MAX_UP
-                        } else {
-                            MAX_UP
-                        };
-                        while b > target && delta < max_up {
-                            b = b.saturating_mul(1000) / QP_STEP_PERMILLE;
-                            delta += 1;
-                        }
-                        while b.saturating_mul(QP_STEP_PERMILLE) / 1000 <= target
-                            && delta > -MAX_DOWN
-                        {
-                            b = b.saturating_mul(QP_STEP_PERMILLE) / 1000;
-                            delta -= 1;
-                        }
-                        let q = i32::from(q) + delta;
-                        let q = u8::try_from(q.clamp(i32::from(MIN_QP), i32::from(self.max_qp)))
-                            .unwrap_or(self.max_qp);
-                        // 降到 KEY_MIN_QP 以下时：这块区域突然整个换掉（拖动窗口之后马上切换窗口）也要装得进
-                        // 大帧时限，最多提到 KEY_MIN_QP。不按面积估计一直在变的帧：滚动、视频靠运动补偿，
-                        // 比按面积估计的小得多（实测窄带上逐帧按面积估计，视频和拖动之后的画面明显更糊）
-                        match changed_permille {
-                            Some(area) if q < KEY_MIN_QP => q.max(
-                                self.fit(MIN_QP, key_allowed, |x| renewed(area, x))
-                                    .min(KEY_MIN_QP),
-                            ),
-                            Some(_) | None => q,
-                        }
-                    }
-                    // 静止后第一帧变化：按变化面积估计大小，装进大帧时限（大面积和关键帧一样不低于 KEY_MIN_QP：
-                    // 高熵画面按 QP 12 整屏编会超出 openh264 的码流缓冲）；不知道面积时用上一次在变时的 QP
-                    Previous::Reset
-                    | Previous::Change { .. }
-                    | Previous::Refine
-                    | Previous::QueuedRefine { .. } => match changed_permille {
-                        Some(area) => {
-                            source = "area";
-                            self.fit(
-                                if area >= LARGE_CHANGE_PERMILLE {
-                                    KEY_MIN_QP
-                                } else {
-                                    MIN_QP
-                                },
-                                key_allowed,
-                                |x| renewed(area, x),
-                            )
-                        }
-                        None => {
-                            source = "history";
-                            self.change_qp.unwrap_or(now).max(now)
-                        }
-                    },
-                };
+                let (q, origin) = self.change_candidate(budget, pixels, changed_permille);
+                source = origin;
                 // 比当前画面的 QP 低：静止的部分也会跟着重编（等于补清晰），只能低到预算补得动的程度。不像补清晰的帧
                 // 那样“至少降 1”：以前这里也至少降 1，打字时 QP 一路往下推到画面的 QP 以下，每次都把整幅静止画面重编细
                 // 一级，1 Mbps 上一个字 15–30 KB（预算 3–10 KB），冻结（微软轨迹 1ed9306e2831ab8d，2026-12-04）
@@ -844,6 +881,19 @@ mod tests {
         c.on_frame(Kind::Refine, 10, 20, P720, Coded::Unknown);
         assert_eq!(c.next(Kind::Change, 1_000, 10_000, P720, None, None), 33);
         assert_eq!(QpControl::default().qp(), None);
+    }
+
+    #[test]
+    fn each_job_replaces_both_limits_even_when_leaving_a_wide_link() {
+        let mut c = QpControl::new(MAX_QP);
+        c.on_frame(Kind::Key, 14_000, 40, P720, Coded::Unknown);
+        let step = c.key_bytes(P720, 39) - c.key_bytes(P720, 40);
+        c.set_limits(Some(WIDE_MAX_QP), Some(step));
+        assert!(!c.allows(MAX_QP));
+        assert_eq!(c.next(Kind::Refine, 500, 500, P720, None, None), 39);
+        c.set_limits(None, None);
+        assert!(c.allows(MAX_QP));
+        assert_eq!(c.next(Kind::Refine, 500, 500, P720, None, None), 40);
     }
 
     #[test]

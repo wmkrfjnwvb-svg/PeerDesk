@@ -44,6 +44,15 @@ pub enum PendingReference {
 }
 
 impl PendingReference {
+    fn from_oldest(oldest: Option<&super::Pending>, previous: u32) -> Self {
+        match oldest {
+            None => PendingReference::Drained,
+            Some(frame) if frame.id == previous => PendingReference::Previous,
+            Some(frame) if frame.progress.is_some() => PendingReference::Partial,
+            Some(_) => PendingReference::Earlier,
+        }
+    }
+
     fn has_earlier(self) -> bool {
         matches!(self, Self::Earlier | Self::Partial)
     }
@@ -205,12 +214,7 @@ impl MediaSender {
 
     fn queue_evidence(&self) -> (PendingReference, QueueSample) {
         let oldest = self.flight.frames().next();
-        let pending = match oldest {
-            None => PendingReference::Drained,
-            Some(frame) if frame.id == self.last_frame => PendingReference::Previous,
-            Some(frame) if frame.progress.is_some() => PendingReference::Partial,
-            Some(_) => PendingReference::Earlier,
-        };
+        let pending = PendingReference::from_oldest(oldest, self.last_frame);
         let sample = match oldest {
             _ if !self.network.queue_sampled() => QueueSample::Empty,
             Some(frame)
