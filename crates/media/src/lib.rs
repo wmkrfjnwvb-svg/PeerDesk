@@ -42,6 +42,7 @@ pub mod gpu_quirks;
 pub mod h264_dec;
 pub mod hw_chain;
 pub mod qp;
+mod refine;
 pub mod slice_qp;
 #[cfg(feature = "soft")]
 pub mod soft;
@@ -1247,6 +1248,7 @@ pub struct H264Encoder {
     big_frame_us: u64,
     /// 码率估计过期了（发送端判断，见 `VideoEncoder::set_rate_stale`）：大帧不按时限放宽，最多一帧的预算。
     rate_stale: bool,
+    service: Option<peerdesk_core::media::ServiceBudget>,
     burst_limit: Option<usize>,
     /// 发送端给的码率（bit/s，见 [`Pace::rate_bps`]）；没给过时按每帧预算 × 帧率换算（见 [`Self::encode_bps`]）。
     rate_bps: Option<u64>,
@@ -1356,6 +1358,7 @@ impl H264Encoder {
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
+            service: None,
             burst_limit: None,
             rate_bps: None,
             link_bps: None,
@@ -2097,6 +2100,22 @@ impl H264Encoder {
             );
             return Ok(None);
         }
+        if kind == qp::Kind::Refine {
+            if let Some(estimate) = self
+                .refine_estimate(choice)
+                .filter(|q| self.defer_refine(*q))
+            {
+                encode_log::record(
+                    self.frame_id,
+                    self.frame_at,
+                    format_args!(
+                        "outcome=defer_refine {plan} estimated_wire={} available_wire={}",
+                        estimate.wire_bytes, estimate.available
+                    ),
+                );
+                return Ok(None);
+            }
+        }
         // 后端新开之后第一帧只能按它的默认 QP 编、要别的就得多编一次初始化时（见 BackendTraits::first_frame_qp，
         // openh264 就是这样）：只有要明显更粗（窄带宽上的大帧规则）才值得多编这一次；要更细或差不多时就按默认的编，
         // 之后补清晰补上（局域网上省掉一次编码：会话开头本来就忙）。
@@ -2619,6 +2638,10 @@ impl VideoEncoder for H264Encoder {
         self.burst_limit = bytes;
     }
 
+    fn set_service_budget(&mut self, budget: Option<peerdesk_core::media::ServiceBudget>) {
+        self.service = budget;
+    }
+
     fn set_rate_stale(&mut self, stale: bool) {
         self.rate_stale = stale;
     }
@@ -2734,6 +2757,80 @@ mod tests {
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
     use std::ffi::c_void;
     use std::sync::Arc;
+
+    fn busy_service() -> peerdesk_core::media::ServiceBudget {
+        use peerdesk_core::media::{MediaSender, SenderConfig};
+        use peerdesk_core::pacer::Pacer;
+        use peerdesk_core::transport::Fec;
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_fec(Fec::Rs);
+        let job = tx.start_frame(Time::ZERO, 50_000);
+        let size = job.link_bps.div_ceil(8 * 5);
+        let data = vec![1; usize::try_from(size).unwrap()];
+        let payload = FrameHeader {
+            codec: Codec::H264,
+            key: true,
+            width: 320,
+            height: 192,
+        }
+        .frame(&data);
+        let frame = EncodedFrame {
+            key: true,
+            qp: Some(29),
+            payload,
+        };
+        let mut queue = Pacer::new(Time::ZERO);
+        queue.push(
+            tx.finish_frame(Time::ZERO, &job, Some(frame), false)
+                .unwrap(),
+        );
+        tx.start_frame(tx.send_budget(&queue).at(Time(240_000)), 50_000)
+            .service
+            .unwrap()
+    }
+
+    #[test]
+    fn stale_refine_waits_before_submit_without_spending_its_reference_or_blocking_input() {
+        let budget = busy_service();
+        assert_eq!(budget.available(REFINE_STEP_US), 0);
+        for next in ["fresh", "changed", "key", "idle", "no_service"] {
+            let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+            let screen = picture(320, 192);
+            let pace = |at| Pace {
+                at: Time(at),
+                rate_bps: 64_000,
+                link_bps: 128_497,
+            };
+            enc.set_pace(pace(0));
+            enc.coarse_next(40);
+            let _first = enc.encode(1, &screen, true, 300).unwrap().unwrap();
+            let before = enc.qp.clone();
+            enc.set_service_budget(Some(budget));
+            enc.set_rate_stale(true);
+            enc.set_pace(pace(240_000));
+            let (pending, log) =
+                with_h264_encode_log(|| enc.encode(2, &screen, false, 214).unwrap());
+            assert!(pending.is_none(), "{log}");
+            assert!(log.contains("outcome=defer_refine"), "{log}");
+            assert_eq!(before, enc.qp);
+            assert!(enc.wants_refine());
+            if next == "key" {
+                enc.on_lost(1);
+            }
+            if next == "no_service" {
+                enc.set_service_budget(None);
+            }
+            enc.set_rate_stale(next != "fresh");
+            enc.set_pace(pace(if next == "idle" {
+                peerdesk_core::scale::LONG_IDLE_US
+            } else {
+                300_000
+            }));
+            let out = enc.encode(2, &screen, next == "changed", 214).unwrap();
+            assert!(out.is_some(), "{next}");
+            assert_eq!(out.unwrap().key, next == "key");
+        }
+    }
 
     #[test]
     fn refine_plan_quotes_the_accepted_step_even_when_the_next_one_was_declined() {
