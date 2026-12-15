@@ -18,6 +18,7 @@ h264-head-cost = ["h264-head-growth"]
 h264-burst-guard = ["h264-head-growth", "peerdesk-core/h264-burst-guard"]
 h264-batch-confidence = ["peerdesk-core/h264-batch-confidence"]
 h264-link-service = ["peerdesk-core/h264-link-service"]
+h264-retract-queued = ["peerdesk-core/h264-retract-queued"]
 
 [dependencies]
 peerdesk-core = { workspace = true, features = ["network-trace"] }

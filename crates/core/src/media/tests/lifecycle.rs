@@ -12,6 +12,7 @@ fn packet_report(seq: u32, arrived: bool, missing: &[(u32, u16)]) -> Vec<u8> {
     )
 }
 
+#[cfg(feature = "h264-retract-queued")]
 #[test]
 fn receipt_withdraws_only_the_queued_copy_even_without_trace_or_frame_ack() {
     let mut tx = awaiting_receipt();
@@ -63,4 +64,27 @@ fn known_receipt_rejects_stale_requests_before_charging_or_extending_wait() {
     assert!(tx.on_feedback_datagram(now, &older).unwrap().is_empty());
     assert_eq!(tx.admission(now).recent_bytes, 0);
     assert_eq!(tx.stats().retransmitted, 1);
+}
+
+#[test]
+fn split_admission_and_queue_retirement_when_replaying_legacy_dispatch() {
+    let mut tx = awaiting_receipt();
+    let id = (1, 0);
+    let wire = encode_feedback_v2(&Feedback::default(), &[id], None);
+    let approved = tx.on_feedback_datagram(Time(70_000), &wire).unwrap();
+    tx.on_feedback_datagram(Time(75_000), &packet_report(1, true, &[]))
+        .unwrap();
+    assert!(tx
+        .on_feedback_datagram(Time(150_000), &wire)
+        .unwrap()
+        .is_empty());
+    if cfg!(feature = "h264-retract-queued") {
+        assert!(!tx.wanted(&approved[0]));
+    } else {
+        assert!(tx.wanted(&approved[0]));
+        assert_eq!(
+            tx.network.attempts.retry(id),
+            Some(network::attempts::Retry::Queued)
+        );
+    }
 }

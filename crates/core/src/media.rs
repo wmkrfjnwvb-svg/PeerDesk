@@ -634,7 +634,7 @@ pub struct MediaSender {
     frame_interval_us: u64,
     /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
     inter_cost: overlap::InterCost,
-    /// 自上一次采集交给编码器后是否又有新的桌面。只在提交下一任务时消费。
+    /// 上次开编后首次变化。后来的采集继续合并，不重置最早等待时刻。
     input_since: Option<Time>,
     encode_us: u64,
     encode_hw: bool,
@@ -1572,14 +1572,13 @@ impl MediaSender {
         self.view = view;
     }
 
-    /// 最近的关键帧还没确认。
     /// 节奏器里的这个包还要不要发：它的帧已经有定论（送到了，或接收端已经放弃）就不发了，
     /// 免得节奏器一直在发没用的包、把新画面挡在后面（会话在每份反馈之后清一次节奏器）。
     #[must_use]
     pub fn wanted(&self, out: &Outgoing) -> bool {
         out.fragment.is_none_or(|id| {
             self.flight.contains(id.0)
-                && (out.kind != PacketKind::Retransmit || !self.network.attempts.received(id))
+                && (out.kind != PacketKind::Retransmit || !self.network.attempts.retract(id))
         })
     }
 

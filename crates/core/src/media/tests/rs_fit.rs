@@ -137,3 +137,32 @@ fn ordinary_refresh_and_fresh_input_have_no_latency_debt() {
     let (tx, _) = queued_delta(8222, 0, Some(49_000));
     assert_eq!(tx.in_flight(), 10410);
 }
+
+#[test]
+fn encoding_and_reference_credit_have_independent_inclusive_limits() {
+    // 8,222 B 均分后每列 1,028 B，末片 1,026 B，两个校验包合计节省 268 B。
+    for (window, share, width) in [
+        (10409, 1026, 1162),
+        (10410, 1025, 1162),
+        (10410, 1026, 1028),
+        (10677, 1026, 1028),
+        (10678, 1026, 1162),
+    ] {
+        assert_eq!(
+            protection::fit_window(8222, 1162, 150, window, share),
+            width
+        );
+    }
+    // 两个原片加一个校验片也能按相同原则恢复。单片没有尾片可平衡。
+    assert_eq!(protection::fit_window(1200, 1162, 150, 2000, 600), 600);
+    assert_eq!(protection::fit_window(400, 1162, 150, 1000, 600), 1162);
+    assert_eq!(protection::fit_window(1200, 1162, 0, 2000, 600), 1162);
+    assert_eq!(
+        protection::fit_window(65536, 65535, 150, 100000, 65535),
+        32768
+    );
+    assert_eq!(
+        protection::fit_window(65537, 65536, 150, 100000, 65535),
+        65536
+    );
+}

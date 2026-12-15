@@ -120,6 +120,11 @@ impl Attempts {
         self.slot(id).is_some_and(|s| s.received_at.is_some())
     }
 
+    /// 关闭下一次申请与撤回已批准的队列项分开验收。
+    pub fn retract(&self, id: Fragment) -> bool {
+        cfg!(feature = "h264-retract-queued") && self.received(id)
+    }
+
     pub fn latest(&self, id: Fragment) -> Option<Time> {
         Some(self.slot(id)?.latest?.at)
     }
@@ -174,7 +179,9 @@ impl Attempts {
         let received = result.recv_time.is_some();
         if received {
             slot.received_at.get_or_insert(now);
-            slot.queued = false;
+            if cfg!(feature = "h264-retract-queued") {
+                slot.queued = false;
+            }
         }
         // 旧副本的回报可以证明内容已到，不能改变新副本的覆盖状态。
         if let Some(last) = slot.latest.as_mut().filter(|a| a.seq == seq) {
