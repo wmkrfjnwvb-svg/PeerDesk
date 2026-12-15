@@ -76,3 +76,13 @@ fn activity_zero_progress_is_inert_and_whole_request_still_counts() {
     assert!(!report(&mut tx, now, &[(1, WHOLE_FRAME)]).is_empty());
     assert_eq!(tx.admission(now).recent_bytes, tx.in_flight());
 }
+
+#[test]
+fn one_symbol_is_progress_but_all_symbols_cannot_describe_an_incomplete_frame() {
+    let mut tx = awaiting_receipt();
+    let at = Time(70_000);
+    report(&mut tx, at, &[(1, PROGRESS | 1)]);
+    assert_eq!(tx.pending_frames().next().unwrap().progress, Some((at, 1)));
+    report(&mut tx, Time(230_000), &[(1, PROGRESS | 5)]);
+    assert_eq!(tx.admission(Time(230_000)).recent_bytes, 0);
+}
