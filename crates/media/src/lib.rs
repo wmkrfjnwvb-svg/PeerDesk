@@ -1716,6 +1716,7 @@ impl H264Encoder {
         let key_allowed = self.burst_bytes(kind, target, self.encode_bps(self.last_budget));
         let cap = self.wide_cap(bps);
         self.qp.set_cap(cap);
+        self.qp.set_prior_parity(false);
         self.qp.set_refine_step(self.refine_step());
         let qp = self
             .qp
@@ -2060,6 +2061,8 @@ impl H264Encoder {
         };
         let cap = self.wide_cap(self.bps);
         self.qp.set_cap(cap);
+        self.qp
+            .set_prior_parity(self.service.is_some_and(|s| s.prior_parity()));
         self.qp.set_refine_step(self.refine_step());
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());

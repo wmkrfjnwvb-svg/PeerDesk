@@ -226,3 +226,35 @@ fn rising_ack_delays_are_visible_only_after_matching_the_second_original() {
         .unwrap();
     assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(177_253));
 }
+
+#[test]
+fn only_an_arrived_older_parity_report_marks_the_encoder_sample() {
+    for (seq, arrivals, expected) in [
+        (5, vec![Some(Time(60_000))], true),
+        (4, vec![Some(Time(60_000))], false),
+        (5, vec![None], false),
+        (4, vec![Some(Time(60_000)), Some(Time(61_000))], false),
+    ] {
+        let mut tx = awaiting_receipt();
+        let input = tx.start_frame(Time(66_666), 50_000);
+        let frame = ownership_key_payload(256, (640, 360));
+        tx.finish_frame(Time(66_666), &input, Some(frame), false)
+            .unwrap();
+        let feedback = encode_feedback_v2(
+            &Feedback {
+                queue_delay_us: 52_383,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: seq,
+                arrivals,
+            }),
+        );
+        tx.on_feedback_datagram(Time(75_000), &feedback).unwrap();
+        let job = tx.start_frame(Time(133_332), 50_000);
+        let service = job.service.unwrap();
+        assert_eq!(service.queue_us, 52_383);
+        assert_eq!(service.prior_parity(), expected);
+    }
+}

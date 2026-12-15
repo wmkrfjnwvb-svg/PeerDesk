@@ -140,3 +140,25 @@ fn waiting_for_stillness_is_not_a_service_refusal() {
     tx.finish_frame(Time(4_099_959), &job, None, true).unwrap();
     assert!(matches!(tx.resume, crate::media::service::Resume::Normal));
 }
+
+#[test]
+fn unrelated_traffic_cannot_use_the_one_time_resume_limit() {
+    use crate::media::service::Resume;
+    let mut resume = Resume::Published(9);
+    assert!(!resume.starting(None));
+    assert!(!resume.starting(Some(8)));
+    assert!(resume.starting(Some(9)));
+    assert!(!resume.starting(Some(9)));
+}
+
+#[test]
+fn queued_and_dispatched_repairs_have_distinct_service_times() {
+    use super::activity::awaiting_receipt;
+    let mut tx = awaiting_receipt();
+    let ask = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+    let approved = tx.on_feedback_datagram(Time(70_000), &ask).unwrap();
+    let snapshot = |tx: &MediaSender| tx.network.attempts.retries(1).collect::<Vec<_>>();
+    assert_eq!(snapshot(&tx), vec![None]);
+    tx.on_packet_sent(Time(75_000), 10, approved.first().unwrap());
+    assert_eq!(snapshot(&tx), vec![Some(Time(75_000))]);
+}

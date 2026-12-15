@@ -76,6 +76,7 @@ pub(super) struct Network {
     pub(super) attempts: attempts::Attempts,
     delivery: Option<delivery::Window>,
     last: Option<Observation>,
+    parity_at: Option<Time>,
     rate_seen: Option<Time>,
     #[cfg(feature = "network-trace")]
     receipts: Option<receipts::Window>,
@@ -107,6 +108,7 @@ impl Network {
             attempts: attempts::Attempts::default(),
             delivery: None,
             last: None,
+            parity_at: None,
             rate_seen: None,
             #[cfg(feature = "network-trace")]
             receipts: None,
@@ -137,12 +139,19 @@ impl Network {
         self.effects()
     }
 
+    pub fn prior_parity(&self, start: Option<Time>) -> bool {
+        self.parity_at
+            .zip(start)
+            .is_some_and(|(sent, boundary)| sent < boundary)
+    }
+
     pub fn feedback(
         &mut self,
         now: Time,
         report: Option<&ArrivalReport>,
         rtt_us: u64,
     ) -> FeedbackUpdate {
+        self.parity_at = None;
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self
@@ -165,6 +174,14 @@ impl Network {
                 );
             }
 
+            // 仅当所有匹配的到达均为校验包时标记。控制器仍收到完整样本。
+            if packets.iter().all(|p| {
+                p.recv_time.is_some()
+                    && p.sent.kind == crate::cc::report::PacketKind::Media
+                    && p.sent.frame.is_none()
+            }) {
+                self.parity_at = packets.iter().map(|p| p.sent.send_time).max();
+            }
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }

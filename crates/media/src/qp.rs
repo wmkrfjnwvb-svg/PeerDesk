@@ -217,6 +217,8 @@ pub struct QpControl {
     map: QpMap,
     /// 画面停下了（见 [`Self::on_still`]），之后还没编过帧。
     stopped: bool,
+    first_change: bool,
+    prior_parity: bool,
     /// 补清晰一帧最多补多少字节（见 [`Self::set_refine_step`]）。
     refine_step: Option<u64>,
 }
@@ -263,6 +265,11 @@ pub(crate) struct Step {
 }
 
 impl QpControl {
+    /// 第一帧输入后的反馈如果只涉及更早的校验，仍按当前预算编码，
+    /// 只限制一次调粗幅度。下一帧继续按实测结果调整。
+    pub(crate) fn set_prior_parity(&mut self, old: bool) {
+        self.prior_parity = old;
+    }
     /// 创建，QP 不超过 `max_qp`（夹在 [`MIN_QP`, `MAX_QP`]）。
     #[must_use]
     pub fn new(max_qp: u8) -> Self {
@@ -275,6 +282,8 @@ impl QpControl {
             cap: None,
             map: QpMap::default(),
             stopped: false,
+            first_change: false,
+            prior_parity: false,
             refine_step: None,
         }
     }
@@ -453,11 +462,12 @@ impl QpControl {
                         source = "previous";
                         let mut delta = 0i32;
                         let mut b = bytes.max(1);
-                        let max_up = if self.cap.is_some() {
-                            CAPPED_MAX_UP
-                        } else {
-                            MAX_UP
-                        };
+                        let max_up =
+                            if self.cap.is_some() || (self.first_change && self.prior_parity) {
+                                CAPPED_MAX_UP
+                            } else {
+                                MAX_UP
+                            };
                         while b > target && delta < max_up {
                             b = b.saturating_mul(1000) / QP_STEP_PERMILLE;
                             delta += 1;
@@ -566,6 +576,7 @@ impl QpControl {
         if kind == Kind::Change {
             self.change_qp = Some(qp);
         }
+        self.first_change = kind == Kind::Change && matches!(self.last, Some((_, _, Kind::Refine)));
         self.last = Some((bytes, qp, kind));
         self.stopped = false;
     }
@@ -882,6 +893,19 @@ mod tests {
             c.next(Kind::Change, 4_800, 7_000, P720, Some(200), None),
             KEY_MIN_QP
         );
+    }
+
+    #[test]
+    fn old_parity_cannot_drive_the_full_jump_after_refinement() {
+        let mut c = QpControl::default();
+        c.on_frame(Kind::Refine, 2054, 25, P720, Coded::Unchanged);
+        c.on_frame(Kind::Change, 618, 42, P720, Coded::Unknown);
+        let q = |c: &QpControl| c.next(Kind::Change, 214, 800, P720, None, None);
+        assert_eq!(q(&c), 51);
+        c.set_prior_parity(true);
+        assert_eq!(q(&c), 45);
+        c.on_frame(Kind::Change, 618, 42, P720, Coded::Unknown);
+        assert_eq!(q(&c), 51);
     }
 
     #[test]

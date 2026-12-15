@@ -40,6 +40,7 @@ pub struct ServiceBudget {
     pub(super) reserved_bytes: u64,
     width: std::num::NonZeroU16,
     fec_permille: u16,
+    prior_parity: bool,
 }
 
 impl ServiceBudget {
@@ -87,6 +88,7 @@ impl MediaSender {
             queue_us: plan.inputs.queue_delay_us(),
             reserved_bytes: start.reserved_bytes,
             width,
+            prior_parity: self.network.prior_parity(self.sent_start),
             fec_permille,
         })
     }
@@ -123,5 +125,12 @@ impl Resume {
         }
         *self = Self::Serving(id);
         true
+    }
+}
+
+impl ServiceBudget {
+    #[must_use]
+    pub const fn prior_parity(self) -> bool {
+        self.prior_parity && self.queue_us > 0
     }
 }
