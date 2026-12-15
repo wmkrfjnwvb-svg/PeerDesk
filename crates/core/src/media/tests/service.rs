@@ -539,9 +539,16 @@ fn acknowledging_a_frame_does_not_account_for_its_in_flight_copies() {
             job.interval_us = 100_000;
             job.budget = 735;
             job.service.as_mut().unwrap().link_bps = 294_296;
-            let service = job.service.unwrap();
+            let mut service = job.service.unwrap();
             assert_eq!(service.pending(), PendingReference::Drained);
             assert_eq!(service.available(200_000), 3382);
+            // 保持实际报告的排队时长。普通布局正好 3003 B，少一个字节就不能改列。
+            let quoted = service.wire_bytes(1733).unwrap();
+            assert_eq!(quoted, 3003);
+            service.reserved_bytes = 380;
+            assert_eq!(service.refine_width(1739, 1162, &job), 1162);
+            service.reserved_bytes -= 1;
+            assert_eq!(service.available(200_000), quoted);
             service.refine_width(1739, 1162, &job)
         };
         assert_eq!(width(1, 150_000), if sent { 1162 } else { 1036 });
