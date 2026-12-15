@@ -8,6 +8,8 @@
 //!   生成反馈。
 
 pub mod admission;
+#[cfg(feature = "network-trace")]
+use crate::trace::network::{self as diag, Key as TraceKey};
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 mod arbiter;
 pub use arbiter::FeedbackEffect;
@@ -922,6 +924,17 @@ impl MediaSender {
             self.probing_late = true;
             self.idle_verdict(ProbeVerdict::TimedOut, "到时间没有结果");
         }
+        #[cfg(feature = "network-trace")]
+        diag::event("probe.check", TraceKey::None, || {
+            format!(
+                "enabled={} due_us={:?} gap_us={} active={} target_bps={}",
+                self.idle_probe,
+                self.next_probe.map(Time::micros),
+                self.probe_gap,
+                self.probing.is_some(),
+                self.rate_bps()
+            )
+        });
         if self.idle_probe && self.next_probe.is_some_and(|t| now >= t) {
             self.stats.probes.idle_sent = self.stats.probes.idle_sent.saturating_add(1);
             self.probing_at = now;
@@ -1026,6 +1039,16 @@ impl MediaSender {
         update: FeedbackUpdate,
         settled: impl FnMut(Settlement),
     ) {
+        #[cfg(feature = "network-trace")]
+        diag::event("feedback.evidence", TraceKey::None, || {
+            format!(
+                "bound_bps={:?} observation={:?} newer_gap={} reference={}",
+                update.frame_bound_bps,
+                update.observation,
+                update.newer_gap,
+                self.reference.anchor()
+            )
+        });
         self.apply_network(now, update.effects);
         // 静止升级在 observe 内判断。先撤销旧资格，原片缺口不需要构成调速样本。
         if self.codec == Codec::H264 && (update.observation.is_some() || update.newer_gap) {
@@ -1787,6 +1810,19 @@ impl MediaSender {
         }
         // 保留所有请求到预算做好为止，开编和只读观察使用同一份需求。
         let plan = self.frame_budget_at(now);
+        #[cfg(feature = "network-trace")]
+        diag::event(
+            "encoder.budget",
+            TraceKey::Frame(self.last_frame.wrapping_add(1).max(1)),
+            || {
+                format!(
+                    "rtt_us={rtt_us} scale_before={before} scale_after={scale_permille} \
+                        key_pending={key_pending} reference={} fps={} flight_bytes={} plan={plan:?}",
+                    self.reference.anchor(),self.fps(),self.in_flight(),
+                )
+            },
+        );
+
         let (lost, feedback) = std::mem::take(&mut self.notes);
         self.refresh = Refresh::default();
         self.input_pending = false;
@@ -2226,6 +2262,19 @@ impl MediaSender {
         settled: impl FnMut(Settlement),
     ) -> Result<Vec<Outgoing>, Error> {
         let input = feedback_in::FeedbackIn::decode(buf, self.reports, self.probe_ids)?;
+        #[cfg(feature = "network-trace")]
+        diag::event("feedback.accept", TraceKey::None, || {
+            format!(
+                "feedback={:?} extension={:?} requests={} rtt_us={} before_bps={} flight_bytes={}",
+                input.feedback,
+                input.extension,
+                input.requests.len(),
+                self.rtt_us,
+                self.rate_bps(),
+                self.in_flight()
+            )
+        });
+
         self.touch(now);
         let update = self
             .network
@@ -2395,6 +2444,22 @@ impl MediaSender {
         self.acknowledge(now, feedback, settled);
         self.adapt_profile(feedback.loss_permille);
         self.restore_idle(now, delivered);
+        #[cfg(feature = "network-trace")]
+        diag::event("feedback.policy", TraceKey::None, || {
+            format!(
+                "loss_permille={} queue_us={} target_bps={} fps={} fec_permille={} \
+                    flight_bytes={} reference={} scale_permille={} next_probe_us={:?}",
+                feedback.loss_permille,
+                feedback.queue_delay_us,
+                self.rate_bps(),
+                self.fps(),
+                self.fec_permille(),
+                self.in_flight(),
+                self.reference.anchor(),
+                self.scale.permille(),
+                self.next_probe.map(Time::micros),
+            )
+        });
     }
 
     fn observe_probes(&mut self, now: Time, loss_permille: u16, train_bytes_per_s: u32) {

@@ -1607,11 +1607,42 @@ fn send_ready(
 ) -> Result<u64, Error> {
     let mut bytes = 0u64;
     let bps = tx.dispatch_bps(now, pacer, pacing);
+    use peerdesk_core::trace::network::{self as diag, Key as TraceKey};
+    let _batch = diag::enter("pacer.dispatch", TraceKey::None, || {
+        format!(
+            "rate_bps={bps} queued_bytes={} target_bps={}",
+            pacer.queued_bytes(),
+            tx.rate_bps()
+        )
+    });
     let dispatch = pacer.dispatch(now, bps);
+    diag::event("pacer.credit", TraceKey::None, || {
+        format!(
+            "credit={:?} packets={} queued_bytes={}",
+            dispatch.credit,
+            dispatch.packets.len(),
+            pacer.queued_bytes()
+        )
+    });
+
     if !dispatch.packets.is_empty() {
         net.begin_dispatch(now, dispatch.rate_bps, dispatch.credit);
     }
     for o in dispatch.packets {
+        let _packet = diag::enter(
+            "pacer.submit",
+            TraceKey::Media(*seq, o.fragment.map(|v| v.0)),
+            || {
+                format!(
+                    "kind={:?} fragment={:?} flags={} dispatch_bps={}",
+                    o.kind,
+                    o.fragment.map(|v| v.1),
+                    o.flags,
+                    dispatch.rate_bps
+                )
+            },
+        );
+
         let header = Header {
             channel: Channel::Video,
             flags: o.flags,

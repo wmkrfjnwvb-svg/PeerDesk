@@ -2,6 +2,8 @@
 use super::{
     Span, Time, DECISIVE_STRETCH_US, DROP_PERMILLE, JUMP_AFTER, PACER_TICK_US, SMOOTH_PERMILLE,
 };
+#[cfg(feature = "network-trace")]
+use crate::trace::network::{self as diag, Key as TraceKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Timing {
@@ -74,11 +76,24 @@ impl Descent {
         if self.lows == 1 {
             self.first_low_at = at;
         }
+        #[cfg(feature = "network-trace")]
+        diag::event("descent.mode", TraceKey::None, || {
+            format!(
+                "current_bps={current} measured_bps={measured} stretch_us={stretch_us} \
+                    samples={samples} timing={timing:?} lows={} jump_after={JUMP_AFTER} direct={}",
+                self.lows,
+                self.direct(),
+            )
+        });
         if self.direct() {
             return measured;
         }
         let stretched = stretch_us.saturating_mul(1000) / DECISIVE_STRETCH_US;
         let weight = SMOOTH_PERMILLE.max(1000 / samples).max(stretched).min(1000);
+        #[cfg(feature = "network-trace")]
+        diag::event("descent.smooth", TraceKey::None, || {
+            format!("weight_permille={weight} floor_permille={SMOOTH_PERMILLE} decisive_us={DECISIVE_STRETCH_US}")
+        });
         let smooth = |estimate: u64| {
             let keep = estimate.saturating_mul(1000 - weight);
             keep.saturating_add(measured.saturating_mul(weight)) / 1000

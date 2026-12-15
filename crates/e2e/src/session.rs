@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use super::*;
 use peerdesk_core::media::FeedbackEffect;
 use peerdesk_core::sim::Delivery;
+use peerdesk_core::trace::network::{self as diag, Key as TraceKey};
 
 /// 共享网络里的一个数据报：属于哪一对，内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -719,6 +720,9 @@ impl<'a> Pair<'a> {
         let slot = self
             .tx
             .request_frame(now, demand.wanted(), self.encoding.busy(), pacer_busy);
+        diag::event("admission", TraceKey::None, || {
+            format!("changed={changed} demand={demand:?} slot={slot:?} queued_bytes={} flight_bytes={} fps={}",self.pacer.queued_bytes(),self.tx.in_flight(),self.tx.fps())
+        });
         if let Some(log) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
             log.opportunity(now, changed, demand, slot, self.pacer.queued_bytes());
         }
@@ -980,6 +984,13 @@ impl<'a> Pair<'a> {
             self.drain_journal(false);
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             for cluster in self.tx.take_probes() {
+                diag::event("probe.enqueue", TraceKey::None, || {
+                    format!(
+                        "group={} target_bps={} packets={}",
+                        cluster.id, cluster.target_bps, cluster.packets
+                    )
+                });
+
                 self.pacer.push_probe(cluster);
             }
             #[cfg(feature = "h264-quiet-retry")]
@@ -1028,7 +1039,23 @@ impl<'a> Pair<'a> {
             self.next_feedback = now.plus(FEEDBACK_US);
             self.feedback_schedule.poll(&mut self.rx, now)
         });
+        if let Some(check) = &feedback {
+            diag::event("receiver.feedback_poll", TraceKey::None, || {
+                format!(
+                    "expired={:?} reason={:?} next_us={}",
+                    check.expired,
+                    check.report.as_ref().map(|r| r.reason),
+                    self.next_feedback.micros()
+                )
+            });
+        }
         if let Some(report) = feedback.and_then(|check| check.report) {
+            let _feedback = diag::enter(
+                "receiver.feedback_send",
+                TraceKey::Feedback(self.fb_seq),
+                || format!("reason={:?} bytes={}", report.reason, report.body.len()),
+            );
+
             let flags = report.control_flags();
             let fb = report.body;
             if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
@@ -1047,6 +1074,7 @@ impl<'a> Pair<'a> {
             let datagram = encode_datagram(&header, &fb)?;
             self.flow
                 .feedback(u64::try_from(datagram.len()).unwrap_or(u64::MAX));
+            let before = net.stats();
             net.send(
                 self.viewer,
                 self.host,
@@ -1056,6 +1084,13 @@ impl<'a> Pair<'a> {
                     bytes: datagram,
                 },
             );
+            diag::event("link.reverse", TraceKey::None, || {
+                format!(
+                    "lost_delta={} queue_drop_delta={}",
+                    net.stats().lost - before.lost,
+                    net.stats().queue_dropped - before.queue_dropped
+                )
+            });
         }
         self.profile.stop(Part::Control, controlling);
         Ok(())
@@ -1075,6 +1110,17 @@ impl<'a> Pair<'a> {
         }
         let now = self.now;
         if to == self.host {
+            let _feedback = diag::enter(
+                "sender.feedback_receive",
+                TraceKey::Feedback(header.seq),
+                || {
+                    format!(
+                        "sent_us={} bytes={} flags={} queued_bytes={} flight_bytes={} target_bps={}",
+                        header.send_time.micros(),size,header.flags,self.pacer.queued_bytes(),self.tx.in_flight(),self.tx.rate_bps(),
+                    )
+                },
+            );
+
             if self.s.withhold_confirmations
                 && self
                     .frame_path
@@ -1141,6 +1187,10 @@ impl<'a> Pair<'a> {
                 before,
             ) {
                 for decision in decisions {
+                    diag::event("repair.decision", TraceKey::Frame(decision.frame), || {
+                        format!("{decision:?}")
+                    });
+
                     trace.debug.retry(now, header.seq, decision);
                 }
                 let network = response.as_ref().ok().and_then(FeedbackEffect::network);
@@ -1155,11 +1205,24 @@ impl<'a> Pair<'a> {
                     .feedback(now, header.seq, control, &self.tx, sample);
             }
             let Ok(effect) = response else {
+                diag::event("feedback.reject", TraceKey::None, String::new);
+
                 self.profile.stop(Part::Control, controlling);
                 return Ok(());
             };
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
             effect.apply(&self.tx, &mut self.pacer);
+            diag::event("arbiter.applied", TraceKey::None, || {
+                format!(
+                    "queued_bytes={} flight_bytes={} target_bps={} oldest={:?} key_pending={}",
+                    self.pacer.queued_bytes(),
+                    self.tx.in_flight(),
+                    self.tx.rate_bps(),
+                    self.tx.oldest_unacked(),
+                    self.tx.key_pending()
+                )
+            });
+
             self.profile.stop(Part::Control, controlling);
             self.send(net)?;
             if self.trace_events {
@@ -1200,6 +1263,17 @@ impl<'a> Pair<'a> {
         if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
             trace.arrived(header.seq, now);
         }
+        let _receive = diag::enter(
+            "receiver.media_receive",
+            TraceKey::Media(header.seq, None),
+            || {
+                format!(
+                    "sent_us={} bytes={size} flags={}",
+                    header.send_time.micros(),
+                    header.flags
+                )
+            },
+        );
         self.feedback_schedule.received();
         let size = u64::try_from(size).unwrap_or(u64::MAX);
         self.received_bytes = self.received_bytes.saturating_add(size);
@@ -1227,6 +1301,17 @@ impl<'a> Pair<'a> {
         };
         // 这个包让几帧收齐了：每帧到齐要多久（收齐的帧数和用时之和的增量；一次收齐几帧时取平均）
         let after = self.rx.stats();
+        diag::event("receiver.reassembly", TraceKey::None, || {
+            format!(
+                "assembled_delta={} decoded_delta={} skipped_delta={} bad_delta={} reassembly={:?}",
+                after.assembled.saturating_sub(before.assembled),
+                after.decoded.saturating_sub(before.decoded),
+                after.skipped.saturating_sub(before.skipped),
+                after.bad.saturating_sub(before.bad),
+                self.rx.reassembly()
+            )
+        });
+
         if let (Some(before), Some(log)) = (
             snapshot,
             self.frame_path.as_mut().and_then(|p| p.departures.as_mut()),
@@ -1330,6 +1415,14 @@ impl<'a> Pair<'a> {
             return Ok(());
         };
         acc.latencies.push(now.since(at));
+        diag::event("display", TraceKey::Frame(frame_id), || {
+            format!(
+                "captured_us={} latency_us={} trigger_frame={trigger:?}",
+                at.micros(),
+                now.since(at)
+            )
+        });
+
         acc.shown += 1;
         // 等待到“包含这次变化的画面”显示出来才算结束：采集时间早于变化的帧（例如变化之前编的补清晰帧
         // 还在路上）显示出来时，用户看到的还是旧画面。以前任何一帧显示就算结束，切换窗口时一个 100 KB 的帧
@@ -1677,6 +1770,13 @@ impl<N: Network<Packet>> Tagged<'_, N> {
             if let Some(log) = &mut path.departures {
                 log.packet(seq, wire_bytes, packet);
             }
+            diag::event(
+                "link.forward",
+                TraceKey::Media(seq, packet.fragment.map(|v| v.0)),
+                || {
+                    format!("wire_bytes={wire_bytes} kind={:?} fragment={:?} lost_delta={} queue_drop_delta={}",packet.kind,packet.fragment.map(|v|v.1),after.lost-stats.lost,after.queue_dropped-stats.queue_dropped)
+                },
+            );
             path.sent(
                 now,
                 packet,
@@ -1718,6 +1818,7 @@ fn drive<N: Wire>(
         for p in &mut pairs {
             p.account(&net, when);
         }
+        diag::advance(when);
         net.advance_to(when);
         now = now.max(when);
         for p in &mut pairs {

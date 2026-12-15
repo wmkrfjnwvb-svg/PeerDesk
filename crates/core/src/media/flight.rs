@@ -1,6 +1,8 @@
 //! 已发布但尚未结算的帧。每个时间均为发送端本地时刻。
 use crate::adaptive::Feedback;
 use crate::time::Time;
+#[cfg(feature = "network-trace")]
+use crate::trace::network::{self as diag, Key as TraceKey};
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +76,15 @@ impl Flight {
     /// 只结算确实发布过的帧。边界已推进但确认位图不再覆盖时，保留未知原因。
     pub(super) fn settle_first(&mut self, feedback: &Feedback) -> Option<Settlement> {
         let id = self.0.front()?.id;
+        #[cfg(feature = "network-trace")]
+        diag::event("flight.coverage", TraceKey::Frame(id), || {
+            format!(
+                "floor={} delivered={} covered={}",
+                feedback.floor,
+                feedback.delivered,
+                feedback.floor >= id
+            )
+        });
         let age = feedback.floor.checked_sub(id)?;
         let result = if age >= u32::BITS {
             Outcome::OutsideWindow
@@ -89,6 +100,20 @@ impl Flight {
     /// 保留按发布顺序结算的语义，不能跨过仍在收片的前帧。
     pub(super) fn expire_first(&mut self, now: Time, wait: Wait) -> Option<Settlement> {
         let first = self.0.front()?;
+        #[cfg(feature = "network-trace")]
+        diag::event("flight.expiry", TraceKey::Frame(first.id), || {
+            format!(
+                "published_us={} active_us={} age_us={} bytes={} feedback_us={} drain_bps={} \
+                    wait_us={}",
+                first.published.micros(),
+                first.active_at().micros(),
+                now.since(first.active_at()),
+                first.body_bytes,
+                wait.feedback_us,
+                wait.drain_bps,
+                wait.duration_us(first.body_bytes),
+            )
+        });
         if now.since(first.active_at()) < wait.duration_us(first.body_bytes) {
             return None;
         }

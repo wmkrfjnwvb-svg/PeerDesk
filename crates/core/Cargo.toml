@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+network-trace = []
 h264-burst-guard = []
 h264-batch-confidence = []
 h264-link-service = []

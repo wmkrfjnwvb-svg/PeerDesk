@@ -211,6 +211,12 @@ impl FramePath {
     }
 
     pub(crate) fn settled(&mut self, now: Time, event: Settlement) {
+        peerdesk_core::trace::network::event(
+            "flight.settle",
+            peerdesk_core::trace::network::Key::Frame(event.id),
+            || format!("result={:?}", event.result),
+        );
+
         let verdict = match event.result {
             Outcome::Delivered => "ack",
             Outcome::Abandoned => "skipped",

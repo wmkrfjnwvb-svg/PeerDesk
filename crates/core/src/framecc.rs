@@ -23,6 +23,8 @@ mod allocation;
 mod descent;
 mod service;
 mod window;
+#[cfg(feature = "network-trace")]
+use crate::trace::network::{self as diag, Key as TraceKey};
 use allocation::{Allocation, Usage};
 use descent::{Descent, Timing};
 use window::Rates;
@@ -419,9 +421,31 @@ impl FrameCc {
         let Some(rates) = Rates::measure(span) else {
             return Err(Self::why_unrated(span));
         };
+        let limit = Self::control_limit(span, rates);
+        #[cfg(feature = "network-trace")]
+        diag::event("framecc.window", TraceKey::None, || {
+            format!(
+                "send_us={} recv_us={} received_Bps={} full_span_Bps={:?} matched_send_Bps={:?} \
+                    arrived={} sent={} estimate_bps={} min_arrived={} min_recv_us={} jitter_us={} \
+                    jitter_times={} drop_permille={} control_limit_Bps={}",
+                rates.send_us,
+                rates.recv_us,
+                rates.received,
+                rates.over_full_span,
+                rates.matched_send,
+                span.arrived,
+                span.sent,
+                self.capacity_bps,
+                MIN_ARRIVED_TO_RAISE,
+                MIN_SPAN_US,
+                self.jitter_us,
+                JITTER_TIMES,
+                DROP_PERMILLE,
+                limit,
+            )
+        });
         let rate = rates.received;
         let recv = rates.recv_us;
-        let limit = Self::control_limit(span, rates);
         let estimate = self.capacity_bps / 8;
         if rate > estimate {
             if span.arrived < MIN_ARRIVED_TO_RAISE {
@@ -729,6 +753,15 @@ impl RateEstimator for FrameCc {
         let span = self.frames.entry(frame).or_default();
         if span.sent == 0 {
             span.dispatch_bps = dispatch_bps;
+            #[cfg(feature = "network-trace")]
+            diag::event("framecc.first_release", TraceKey::Frame(frame), || {
+                format!(
+                    "dispatch_bps={dispatch_bps:?} trial_limit_Bps={trial_limit} pace_permille={} \
+                        estimate_bps={}",
+                    self.pace_permille, self.capacity_bps,
+                )
+            });
+
             span.prior_gap_us = previous.map(|t| now.since(t));
         }
         if self.link_evidence {
@@ -972,6 +1005,14 @@ impl FrameCc {
     /// 分类依赖当前容量与抖动，必须在采用样本时依次做。
     fn apply_frames(&mut self, closed: ClosedFrames, rtt_us: u64) {
         for (frame, span) in closed.spans {
+            #[cfg(feature = "network-trace")]
+            let _sample = diag::enter("framecc.evaluate", TraceKey::Frame(frame), || {
+                format!(
+                    "bytes={} arrived={} lost={} rtt_us={rtt_us}",
+                    span.sent_bytes, span.arrived, span.lost
+                )
+            });
+
             if let Some(bound) = Self::bound(&span) {
                 self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
             }
@@ -982,6 +1023,21 @@ impl FrameCc {
             }
             let outcome = Self::outcome_of(result, &span, false);
             self.note_measure(closed.at, false, frame, &span, outcome, before);
+            #[cfg(feature = "network-trace")]
+            diag::event("framecc.result", TraceKey::Frame(frame), || {
+                format!(
+                    "verdict={:?} sample_bps={} stretch_us={} before_bps={} after_bps={} \
+                        target_bps={} latest={:?}",
+                    outcome.0,
+                    outcome.1,
+                    outcome.2,
+                    before.0,
+                    self.capacity_bps,
+                    self.rate_bps(),
+                    self.observed,
+                )
+            });
+
             self.track_jitter(&span);
         }
     }

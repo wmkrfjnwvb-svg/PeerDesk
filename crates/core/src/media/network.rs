@@ -1,5 +1,7 @@
 //! 每条连接独占的网络观测。只处理真实交网、反馈、时钟和可选的原片对照。
 //! 桌面内容、参考修复、是否启动探测均由调用方决定。
+#[cfg(feature = "network-trace")]
+use crate::trace::network::{self as diag, Key as TraceKey};
 use std::num::NonZeroU32;
 
 use crate::adaptive::Profile;
@@ -105,6 +107,23 @@ impl Network {
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self.history.resolve(report);
+            #[cfg(feature = "network-trace")]
+            for p in &packets {
+                diag::event(
+                    "history.resolve",
+                    TraceKey::Media(p.sent.seq, p.sent.frame),
+                    || {
+                        format!(
+                            "kind={:?} bytes={} sent_us={} recv_us={:?} rtt_us={rtt_us}",
+                            p.sent.kind,
+                            p.sent.size,
+                            p.sent.send_time.micros(),
+                            p.recv_time.map(Time::micros)
+                        )
+                    },
+                );
+            }
+
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }

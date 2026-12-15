@@ -16,6 +16,8 @@
 //! 接收端不用知道缩放：帧头写的就是编码后的尺寸，控制端按窗口拉伸显示；键鼠坐标按画面归一化，不受影响。
 
 use crate::time::Time;
+#[cfg(feature = "network-trace")]
+use crate::trace::network::{self as diag, Key as TraceKey};
 
 /// 原尺寸。
 pub const FULL_PERMILLE: u16 = 1000;
@@ -192,6 +194,20 @@ impl ScalePolicy {
     /// 编下一帧之前决定比例。`rate_bps` 是当前码率估计，`key_pending` 表示还有关键帧没送到
     /// （没送到之前不知道链路真实的速度，也不能再塞一个大关键帧）。
     pub fn decide(&mut self, now: Time, rate_bps: u64, key_pending: bool) -> u16 {
+        #[cfg(feature = "network-trace")]
+        diag::event("scale.evaluate", TraceKey::None, || {
+            format!(
+                "input_bps={rate_bps} key_pending={key_pending} held={} loss_during_key={} \
+                    confirmed={} full_transfer_us={:?} up_within_us={UP_WITHIN_US} \
+                    before_permille={}",
+                self.held,
+                self.loss_during_key,
+                self.confirmed(now),
+                self.full_transfer_us(rate_bps, key_pending),
+                self.permille,
+            )
+        });
+
         self.since.get_or_insert(now);
         if !self.held
             && self.affords_full(rate_bps, !self.loss_during_key && self.confirmed(now))

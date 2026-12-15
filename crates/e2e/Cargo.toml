@@ -20,7 +20,7 @@ h264-batch-confidence = ["peerdesk-core/h264-batch-confidence"]
 h264-link-service = ["peerdesk-core/h264-link-service"]
 
 [dependencies]
-peerdesk-core.workspace = true
+peerdesk-core = { workspace = true, features = ["network-trace"] }
 peerdesk-media = { workspace = true, features = ["source"] }
 png = "0.18.1"
 

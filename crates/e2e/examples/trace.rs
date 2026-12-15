@@ -15,6 +15,9 @@
 //!
 //! 只读，不改会话：和批量运行器跑同一个世界，结果逐字节相同（指纹一样）。
 
+#[path = "trace/network.rs"]
+mod network;
+
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -34,6 +37,8 @@ struct Options {
     departures: bool,
     encode: bool,
     withhold: bool,
+    network: bool,
+    slow: bool,
 }
 
 fn inputs(args: &[String]) -> Option<(&Path, &Path, Options)> {
@@ -46,6 +51,8 @@ fn inputs(args: &[String]) -> Option<(&Path, &Path, Options)> {
     let mut opts = Options::default();
     for flag in flags {
         match flag.as_str() {
+            "--network" if !opts.network => opts.network = true,
+            "--slow" if !opts.slow => opts.slow = true,
             "--temporal" if !opts.temporal => opts.temporal = true,
             "--departures" if !opts.departures => opts.departures = true,
             "--encode" if !opts.encode => opts.encode = true,
@@ -53,6 +60,9 @@ fn inputs(args: &[String]) -> Option<(&Path, &Path, Options)> {
             _ => return None,
         }
     }
+    opts.network |= opts.slow;
+    opts.encode |= opts.network;
+    opts.departures |= opts.network;
     if opts.withhold && !(opts.temporal && opts.departures) {
         return None;
     }
@@ -64,7 +74,7 @@ fn main() -> ExitCode {
     let Some((world, out, opts)) = inputs(&args) else {
         let _ = writeln!(
             std::io::stderr(),
-            "用法：trace [--temporal] [--departures] [--encode] [--withhold-confirmations] <世界文件> <输出目录>"
+            "用法：trace [--network] [--slow] [--temporal] [--departures] [--encode] [--withhold-confirmations] <世界文件> <输出目录>"
         );
         return ExitCode::from(2);
     };
@@ -96,6 +106,13 @@ fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
     }
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let run = || peerdesk_e2e::run(&w.scenario).map_err(|e| e.to_string());
+    let run = || {
+        if opts.network {
+            network::capture(&out.join("network.csv"), &w.hash, opts.slow, run)
+        } else {
+            run()
+        }
+    };
     let o = if opts.encode {
         let (result, log) = peerdesk_media::with_h264_encode_log(run);
         write(&out.join("encode.log"), &log)?;
@@ -181,6 +198,16 @@ fn run(world: &Path, out: &Path, opts: Options) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_includes_every_diagnostic_without_enabling_an_algorithm() {
+        let args = ["--slow", "x.world", "out"].map(String::from);
+        let (_, _, opts) = inputs(&args).unwrap();
+        assert!(opts.slow && opts.network && opts.departures && opts.encode);
+        assert!(!opts.temporal && !opts.withhold);
+        let args = ["--network", "--network", "x.world", "out"].map(String::from);
+        assert!(inputs(&args).is_none());
+    }
 
     #[test]
     fn encode_is_opt_in_and_can_join_the_other_logs() {

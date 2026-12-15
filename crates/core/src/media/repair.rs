@@ -2,6 +2,8 @@
 //! 只安排补发，实际时间由节奏器出队后的发送回调填写。
 use super::flight::Flight;
 use super::{Kept, Outgoing, PacketKind, SenderStats, Time, PROGRESS, WHOLE_FRAME};
+#[cfg(feature = "network-trace")]
+use crate::trace::network::{self as diag, Key as TraceKey};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const RESEND_WINDOW_US: u64 = 40_000;
@@ -99,6 +101,15 @@ pub(super) struct Selection {
 impl Round {
     pub fn new(now: Time, rate_bps: u64, rtt_us: u64, queue_delay_us: u64) -> Self {
         let allowance = rate_bps.saturating_mul(RESEND_WINDOW_US) / 8_000_000;
+        #[cfg(feature = "network-trace")]
+        diag::event("repair.budget", TraceKey::None, || {
+            format!(
+                "rate_bps={rate_bps} window_us={RESEND_WINDOW_US} allowance_bytes={} \
+                    rtt_us={rtt_us} queue_us={queue_delay_us}",
+                allowance.max(1),
+            )
+        });
+
         Self {
             now,
             wait_us: rtt_us.saturating_add(queue_delay_us).max(1),
