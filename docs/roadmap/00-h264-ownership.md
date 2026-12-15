@@ -75,7 +75,7 @@ flowchart LR
 |模块|端|独占状态与决定|同轮只读|先前事实或外部事件|独占发布|不得做|
 |---|---|---|---|---|---|---|
 |RxIngress|收|校验数据报，记录实际到达、重复、乱序和接收时间|—|datagram|arrival|凭一次序号跳变判永久丢失|
-|Reassembly|收|按帧保存原片、校验片、恢复结果和当前缺口|arrival|—|assembly holes|决定发送端是否补发|
+|Reassembly|收|按帧保存原片、校验片、恢复结果和当前缺口|arrival|report|assembly holes|决定发送端是否补发|
 |Decode|收|参考链可解码性、提交及解码完成|assembly|@decoder|decoded|把解码任务入队当作解码完成|
 |Present|收|渲染提交及最后真正呈现的源和帧|decoded|@present|shown|推算可用带宽|
 |FeedbackOut|收|分别编码到达区间、缺片请求、送达位图及可用阶段，安排反馈|arrival holes assembly decoded shown|@feedback_tick @feedback_io|report|替发送端认定缺片已丢，伪造实显|

@@ -77,7 +77,7 @@ def validate(roles):
 # 评审基线。端、独占写入、同轮读取、上次提交值或外部事件。变更须单独说明影响。
 PERMISSIONS = {
     'RxIngress': ('收', 'arrival', '—', 'datagram'),
-    'Reassembly': ('收', 'assembly holes', 'arrival', '—'),
+    'Reassembly': ('收', 'assembly holes', 'arrival', 'report'),
     'Decode': ('收', 'decoded', 'assembly', '@decoder'),
     'Present': ('收', 'shown', 'decoded', '@present'),
     'FeedbackOut': ('收', 'report', 'arrival holes assembly decoded shown', '@feedback_tick @feedback_io'),

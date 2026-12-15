@@ -3084,17 +3084,20 @@ impl MediaReceiver {
     pub fn feedback_datagram(&mut self, now: Time) -> Vec<u8> {
         let feedback = self.feedback(now);
         let mut nacks = self.nacks(now, MAX_NACKS);
+        // 先给进度留位置，只对最终写进数据报的请求登记等待机会。
+        let mut list = if self.probe_ids {
+            self.reassembler.progress(PROGRESS_FRAMES)
+        } else {
+            Vec::new()
+        };
+        nacks.truncate(MAX_NACKS.saturating_sub(list.len()));
+        self.reassembler.requested(&nacks);
         self.stats.nacks_sent = self
             .stats
             .nacks_sent
             .saturating_add(u32::try_from(nacks.len()).unwrap_or(u32::MAX));
-        // 新反馈格式：正在收的帧的进度排在前面（“还活着”和“要重传”是两个信号，见 PROGRESS）
-        if self.probe_ids {
-            let mut list = self.reassembler.progress(PROGRESS_FRAMES);
-            nacks.truncate(MAX_NACKS.saturating_sub(list.len()));
-            list.extend(nacks);
-            nacks = list;
-        }
+        list.extend(nacks);
+        let nacks = list;
         if self.reports {
             let report = self.arrivals.report();
             return encode_feedback_v2(&feedback, &nacks, report.as_ref());
@@ -3157,6 +3160,7 @@ mod tests {
     mod quiet_retry;
     #[cfg(feature = "network-trace")]
     mod repair_evidence;
+    mod repair_window;
     mod rs_fit;
     mod scale_evidence;
     mod scale_supply;
