@@ -361,14 +361,18 @@ impl QpControl {
                     ))
                 .then_some(budget.target),
             },
-            (Kind::Refine, Queue::Full(_)) => {
+            (Kind::Refine, Queue::Full(_) | Queue::Recovering) => {
+                let limited = self.refine_allowance(budget.target, budget.queue) == 0;
+                let allowance = budget.target.saturating_mul(REFINE_BUDGET_FACTOR);
+                // 恢复期只带走仍然超额的受限单步。确认排空或单步已装下即可结清。
+                if budget.queue == Queue::Recovering && (!limited || bytes <= allowance) {
+                    return Previous::Refine;
+                }
                 let extra = if self.qp.is_some_and(|top| top.saturating_sub(qp) > 1) {
-                    bytes.saturating_sub(budget.target.saturating_mul(REFINE_BUDGET_FACTOR))
+                    bytes.saturating_sub(allowance)
                 } else {
                     0
                 };
-                // 恢复额外步长前，上一次受限的单步必须已能装进一拍。
-                let limited = self.refine_allowance(budget.target, budget.queue) == 0;
                 Previous::QueuedRefine {
                     bytes,
                     extra,
@@ -1180,6 +1184,34 @@ mod tests {
             },
         );
         assert_eq!(c.refine_allowance(675, partial), 675);
+    }
+
+    #[test]
+    fn a_limited_step_during_recovery_still_pays_for_its_actual_size() {
+        for (bytes, allowed) in [(1176, 0), (675, 675)] {
+            let mut c = QpControl::default();
+            let full = Budget {
+                target: 675,
+                key_allowed: 1013,
+                queue: FULL,
+            };
+            c.commit_frame(Kind::Refine, 1744, 23, 10_000, Coded::Unchanged, full);
+            c.commit_frame(Kind::Refine, 646, 22, 10_000, Coded::Unchanged, full);
+            c.commit_frame(
+                Kind::Refine,
+                bytes,
+                21,
+                10_000,
+                Coded::Unchanged,
+                Budget {
+                    queue: Queue::Recovering,
+                    ..full
+                },
+            );
+            assert_eq!(c.refine_allowance(675, FULL), allowed);
+            assert_eq!(c.refine_allowance(675, Queue::Recovering), allowed);
+            assert_eq!(c.refine_allowance(675, Queue::Below), 675);
+        }
     }
 
     #[test]

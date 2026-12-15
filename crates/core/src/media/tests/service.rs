@@ -323,3 +323,70 @@ fn the_oldest_unsettled_reference_keeps_its_repair_layout() {
     assert_eq!(width(&backlog), 1162);
     assert_eq!(width(&previous), 601);
 }
+
+#[test]
+fn older_references_only_reduce_unfunded_parity_after_all_originals_fit() {
+    for (available, progress, request, saved) in [
+        (1765, false, false, 0),
+        (1766, false, false, 103),
+        (2059, false, false, 103),
+        (2059, true, false, 0),
+        (2059, false, true, 0),
+        (2965, false, false, 103),
+        (2966, false, false, 0),
+    ] {
+        let mut tx = activity::awaiting_receipt();
+        let second = tx.start_frame(Time(60_000), 50_000);
+        tx.finish_frame(
+            Time(60_000),
+            &second,
+            Some(closed_service_payload(1600, false, 30)),
+            true,
+        )
+        .unwrap();
+        let report = encode_feedback_v2(
+            &Feedback {
+                queue_delay_us: 150_000,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: 1,
+                arrivals: vec![Some(Time(70_000))],
+            }),
+        );
+        let now = Time(120_000);
+        tx.on_feedback_datagram(now, &report).unwrap();
+        tx.flight.report(
+            now,
+            if progress { &[(1, 1)] } else { &[] },
+            if request { &[(1, 1)] } else { &[] },
+        );
+        let mut job = tx.start_frame(now, 50_000);
+        job.interval_us = 66_666;
+        job.budget = 675;
+        let service = job.service.as_mut().unwrap();
+        service.link_bps = available * 160;
+        assert_eq!(service.available(200_000), available);
+        assert_eq!(service.wire_bytes(1696), Some(2966));
+        tx.finish_frame(now, &job, None, RefineStatus::Deferred)
+            .unwrap();
+        let frame = closed_service_payload(1702, false, 17);
+        let hint = Hint::unpack(&mut [0x81, 24]);
+        let packets = tx
+            .finish_with_hint(now, &job, Some(frame), true, hint)
+            .unwrap();
+        assert_eq!(packets.len(), 3);
+        let actual = Traffic::packets(&packets).wire_bytes();
+        assert_eq!(tx.start_resume(Some(job.frame_id)), available < 2966);
+        assert_eq!(2966 - actual, saved, "{available} {progress} {request}");
+        assert_eq!(
+            actual + Traffic::packets(&packets[1..2]).wire_bytes(),
+            2966 + 572
+        );
+        assert_eq!(
+            tx.flight.recent_bytes(now, job.interval_us).reference,
+            saved
+        );
+    }
+}

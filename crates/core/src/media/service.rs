@@ -60,7 +60,14 @@ pub struct ServiceBudget {
     prior_parity: bool,
     pending: PendingReference,
     accelerating: bool,
+    repair_pending: bool,
     sampled: bool,
+}
+
+/// 普通列宽下实际需要的交网量，均含外层头。
+struct PacketCost {
+    originals: u64,
+    protected: u64,
 }
 
 impl ServiceBudget {
@@ -118,28 +125,45 @@ impl ServiceBudget {
     /// 从裸码流大小算起。实际发布时的分片和校验仍是结算依据。
     #[must_use]
     pub fn wire_bytes(self, encoded_bytes: usize) -> Option<u64> {
-        self.packet_cost(encoded_bytes.checked_add(FRAME_HEADER_LEN)?)
+        Some(
+            self.packet_cost(encoded_bytes.checked_add(FRAME_HEADER_LEN)?)?
+                .protected,
+        )
     }
 
-    fn packet_cost(self, payload: usize) -> Option<u64> {
+    fn packet_cost(self, payload: usize) -> Option<PacketCost> {
         let width = usize::from(self.width.get());
         let count = payload.div_ceil(width);
         let data = payload.checked_add(count.checked_mul(HEADER_LEN + VIDEO_HEADER_LEN)?)?;
         let parity = rs_count(count, self.fec_permille);
         let column = payload.min(width) + HEADER_LEN + VIDEO_HEADER_LEN + RS_PARITY_PREFIX;
-        u64::try_from(data.checked_add(column.checked_mul(parity)?)?).ok()
+        let protected = data.checked_add(column.checked_mul(parity)?)?;
+        Some(PacketCost {
+            originals: u64::try_from(data).ok()?,
+            protected: u64::try_from(protected).ok()?,
+        })
     }
 
-    /// 最后一个发送间隔内，已足额预留的同源帧才可以归还校验填充。
-    /// 过载帧保留原始形状，仍按完整成本判定恢复突发。
+    fn can_trim_parity(self, cost: PacketCost) -> bool {
+        let available = self.available(REFINE_STEP_US);
+        match self.pending {
+            // 更早的参考尚未收到进度时，只处理原片装得下、校验单独导致超支的情况。
+            PendingReference::Earlier => {
+                !self.repair_pending && cost.originals <= available && available < cost.protected
+            }
+            PendingReference::Partial => false,
+            PendingReference::Drained | PendingReference::Previous => cost.protected <= available,
+        }
+    }
+
+    /// 最后一个发送间隔内，只归还足以覆盖一次尾片重传增量的校验填充。
     pub(super) fn refine_width(self, payload: usize, max: usize, job: &super::FrameJob) -> usize {
-        if self.pending.has_earlier()
-            || !self.sampled
+        if !self.sampled
             || self.queue_us.saturating_add(job.interval_us) < REFINE_STEP_US
             || max != usize::from(self.width.get())
-            || self
+            || !self
                 .packet_cost(payload)
-                .is_none_or(|n| n > self.available(REFINE_STEP_US))
+                .is_some_and(|cost| self.can_trim_parity(cost))
         {
             return max;
         }
@@ -183,6 +207,7 @@ impl MediaSender {
                 && self
                     .sent_start
                     .is_some_and(|at| start.at.since(at) < plan.interval_us),
+            repair_pending: self.flight.frames().any(|frame| frame.requested.is_some()),
             sampled: self.network.queue_sampled(),
             fec_permille,
         })

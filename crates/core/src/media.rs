@@ -2149,10 +2149,20 @@ impl MediaSender {
             && hint.is_some_and(Hint::same_as_previous);
         self.network.attempts.publish(frame_id, data_count);
         let actual = Traffic::packets(&out);
+        let wire = actual.media_bytes();
+        let savings = initial
+            .saturating_sub(max)
+            .saturating_mul(out.len().saturating_sub(data_count));
+        let cost = flight::Cost {
+            body: wire,
+            reference: u64::try_from(savings).unwrap_or(u64::MAX),
+        };
+        // 省下的校验仍为尾片留存，不用它恢复一次突发。
+        let reserved = actual.wire_bytes().saturating_add(cost.reference);
         let deferred = std::mem::take(&mut self.deferred);
         self.recent.push_back(Kept {
             frame: frame_id,
-            resume: service::Resume::published(job, deferred && same, actual.wire_bytes()),
+            resume: service::Resume::published(job, deferred && same, reserved),
             input: job.frame_input(encoded.key, hint),
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)
@@ -2175,14 +2185,6 @@ impl MediaSender {
             self.reference.publish_key(frame_id);
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
-        let wire = actual.media_bytes();
-        let savings = initial
-            .saturating_sub(max)
-            .saturating_mul(out.len().saturating_sub(data_count));
-        let cost = flight::Cost {
-            body: wire,
-            reference: u64::try_from(savings).unwrap_or(u64::MAX),
-        };
         self.flight
             .publish(frame_id, now, cost, data_count, out.len());
         self.stats.frames = self.stats.frames.saturating_add(1);
