@@ -1249,6 +1249,7 @@ pub struct H264Encoder {
     /// 码率估计过期了（发送端判断，见 `VideoEncoder::set_rate_stale`）：大帧不按时限放宽，最多一帧的预算。
     rate_stale: bool,
     service: Option<peerdesk_core::media::ServiceBudget>,
+    refine_cost: refine::History,
     burst_limit: Option<usize>,
     /// 发送端给的码率（bit/s，见 [`Pace::rate_bps`]）；没给过时按每帧预算 × 帧率换算（见 [`Self::encode_bps`]）。
     rate_bps: Option<u64>,
@@ -1359,6 +1360,7 @@ impl H264Encoder {
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
             service: None,
+            refine_cost: refine::History::default(),
             burst_limit: None,
             rate_bps: None,
             link_bps: None,
@@ -2100,21 +2102,14 @@ impl H264Encoder {
             );
             return Ok(None);
         }
-        if kind == qp::Kind::Refine {
-            if let Some(estimate) = self
-                .refine_estimate(choice)
-                .filter(|q| self.defer_refine(*q))
-            {
-                encode_log::record(
-                    self.frame_id,
-                    self.frame_at,
-                    format_args!(
-                        "outcome=defer_refine {plan} estimated_wire={} available_wire={}",
-                        estimate.wire_bytes, estimate.available
-                    ),
-                );
-                return Ok(None);
-            }
+        let quote = refine::Quote(self.refine_estimate(choice, target));
+        if quote.0.is_some_and(|q| self.defer_refine(q)) {
+            encode_log::record(
+                self.frame_id,
+                self.frame_at,
+                format_args!("outcome=defer_refine {plan}{quote}"),
+            );
+            return Ok(None);
         }
         // 后端新开之后第一帧只能按它的默认 QP 编、要别的就得多编一次初始化时（见 BackendTraits::first_frame_qp，
         // openh264 就是这样）：只有要明显更粗（窄带宽上的大帧规则）才值得多编这一次；要更细或差不多时就按默认的编，
@@ -2183,13 +2178,9 @@ impl H264Encoder {
             (qp::Kind::Refine, _) => qp::Coded::Unchanged,
             (qp::Kind::Change, None) => qp::Coded::Unknown,
         };
-        self.qp.on_frame(
-            kind,
-            u64::try_from(data.len()).unwrap_or(u64::MAX),
-            qp,
-            pixels,
-            coded,
-        );
+        let actual = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        self.refine_cost.observe(kind, choice, target, actual);
+        self.qp.on_frame(kind, actual, qp, pixels, coded);
         let converged = self.qp.converged();
         self.soft_converged = Some(converged);
         let retry = if retry_us.is_some() {
@@ -2202,7 +2193,7 @@ impl H264Encoder {
             "ineligible"
         };
         encode_log::record(self.frame_id, self.frame_at, format_args!(
-            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged}",
+            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged}{quote}",
             first.timing.setup_us, first.timing.compute_us, first.key, encode_log::Value(retry_qp),
             encode_log::Value(retry_us), data.len()
         ));
@@ -2812,6 +2803,7 @@ mod tests {
                 with_h264_encode_log(|| enc.encode(2, &screen, false, 214).unwrap());
             assert!(pending.is_none(), "{log}");
             assert!(log.contains("outcome=defer_refine"), "{log}");
+            assert!(log.contains("reserve_bytes="), "{log}");
             assert_eq!(before, enc.qp);
             assert!(enc.wants_refine());
             if next == "key" {

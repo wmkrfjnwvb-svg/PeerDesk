@@ -3,19 +3,92 @@ use super::{qp, H264Encoder, REFINE_STEP_US};
 use peerdesk_core::scale::LONG_IDLE_US;
 use peerdesk_core::time::Time;
 
+/// 同一条参考链内，记录前一个合格单步和各 QP 最近一次单步超支的大小。
+/// 0 表示没有超支。观察的是最终码流，跳过、重试和未提交的尝试不产生样本。
+pub(super) struct History {
+    last: Option<(u8, u64)>,
+    over: [u64; qp::MAX_QP as usize + 1],
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            last: None,
+            over: [0; qp::MAX_QP as usize + 1],
+        }
+    }
+}
+
+impl History {
+    /// 只校准靠单步特例放行的帧。相邻一步平滑中心值。
+    /// H.264 量化步长每 6 级加倍，较粗一级倍程曾经超支时，单独记录保守预留。
+    pub(super) fn predict(&self, choice: qp::Choice, target: u64) -> Option<(u64, u64)> {
+        let step = choice.step?;
+        step.limit?;
+        let raw = step.accepted_bytes?;
+        if choice.qp != step.floor {
+            return None;
+        }
+        if raw <= target {
+            return Some((raw, raw));
+        }
+        let center = match self.last {
+            Some((qp, bytes)) if qp == step.top => raw.midpoint(bytes),
+            _ => raw,
+        };
+        let risk = self
+            .over
+            .get(usize::from(choice.qp) + 6)
+            .copied()
+            .unwrap_or_default();
+        Some((center, center.max(risk)))
+    }
+
+    pub(super) fn observe(&mut self, kind: qp::Kind, choice: qp::Choice, target: u64, bytes: u64) {
+        self.last = None;
+        if kind == qp::Kind::Key {
+            self.over.fill(0);
+        }
+        if kind != qp::Kind::Refine {
+            return;
+        }
+        let Some(step) = choice.step else { return };
+        let Some(limit) = step.limit else { return };
+        if step.floor == choice.qp && step.accepted_bytes.is_some_and(|raw| raw > target) {
+            self.last = Some((choice.qp, bytes));
+            self.over[usize::from(choice.qp)] = if bytes > limit { bytes } else { 0 };
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Estimate {
+    pub center: u64,
+    pub reserve: u64,
     pub wire_bytes: u64,
     pub available: u64,
 }
 
+pub(super) struct Quote(pub Option<Estimate>);
+impl std::fmt::Display for Quote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(q) = self.0 else { return Ok(()) };
+        write!(
+            f,
+            " estimated_wire={} available_wire={} center_bytes={} reserve_bytes={}",
+            q.wire_bytes, q.available, q.center, q.reserve
+        )
+    }
+}
+
 impl H264Encoder {
-    pub(super) fn refine_estimate(&self, choice: qp::Choice) -> Option<Estimate> {
+    pub(super) fn refine_estimate(&self, choice: qp::Choice, target: u64) -> Option<Estimate> {
         let service = self.service?;
-        let step = choice.step?;
-        step.limit?;
-        let bytes = usize::try_from(step.accepted_bytes?).ok()?;
+        let (center, reserve) = self.refine_cost.predict(choice, target)?;
+        let bytes = usize::try_from(reserve).ok()?;
         Some(Estimate {
+            center,
+            reserve,
             wire_bytes: service.wire_bytes(bytes)?,
             available: service.available(REFINE_STEP_US),
         })
@@ -30,5 +103,62 @@ impl H264Encoder {
                 .frame_at
                 .zip(self.changed_at)
                 .is_some_and(|(now, at): (Time, Time)| now.since(at) < LONG_IDLE_US)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn step(qp: u8, raw: u64, limit: u64) -> qp::Choice {
+        qp::Choice {
+            qp,
+            source: "refine",
+            candidate: qp,
+            step: Some(qp::Step {
+                top: qp + 1,
+                floor: qp,
+                limit: Some(limit),
+                last_bytes: Some(raw),
+                accepted_bytes: Some(raw),
+                stop: "first_over_budget",
+            }),
+        }
+    }
+
+    #[test]
+    fn quoted_refine_uses_completed_steps_only_and_forgets_old_references() {
+        let mut history = History::default();
+        let ask = step(26, 1653, 3212);
+        let quote = |h: &History| h.predict(ask, 214).unwrap();
+        assert_eq!(quote(&history), (1653, 1653));
+        history.observe(qp::Kind::Refine, step(32, 800, 5137), 214, 8828);
+        assert_eq!(quote(&history), (1653, 8828));
+        history.observe(qp::Kind::Change, ask, 214, 400);
+        history.observe(qp::Kind::Refine, step(27, 1498, 3212), 214, 1187);
+        assert_eq!(quote(&history), (1420, 8828));
+        assert_eq!(history.predict(ask, 1653), Some((1653, 1653)));
+        assert_eq!(quote(&history), (1420, 8828));
+        history.observe(qp::Kind::Change, ask, 214, 9999);
+        assert_eq!(quote(&history), (1653, 8828));
+        history.observe(qp::Kind::Key, ask, 214, 9000);
+        assert_eq!(quote(&history), (1653, 1653));
+    }
+
+    #[test]
+    fn a_normal_step_replaces_old_risk_and_never_learns_from_a_different_qp() {
+        let mut h = History::default();
+        let ask = step(26, 10, 30);
+        for n in [31, 30, 29] {
+            h.observe(qp::Kind::Refine, step(32, 10, 30), 9, n);
+            assert_eq!(h.predict(ask, 9), Some((10, if n > 30 { n } else { 10 })));
+        }
+        h.observe(qp::Kind::Refine, step(28, 10, 30), 9, 40);
+        assert_eq!(h.predict(ask, 9), Some((10, 10)));
+        assert_eq!(h.predict(step(50, 10, 30), 9), Some((10, 10)));
+        let mut changed = ask;
+        changed.qp = 25;
+        assert_eq!(h.predict(changed, 9), None);
+        changed.step = None;
+        assert_eq!(h.predict(changed, 9), None);
     }
 }
