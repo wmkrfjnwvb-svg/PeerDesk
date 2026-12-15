@@ -115,6 +115,59 @@ def schedule(folder):
         actual - limit,
     )
 
+    return retry_margins(folder, records, sent, limit - tx - int(link["delay_us"]))
+
+
+def retry_margins(folder, records, sent, latest):
+    """固定已交网前缀，假设下一包不丢、无抖动。仅用于事后排除不可行顺序。"""
+    dropped = [r for r in records if r["function"] == "sim.draw"
+               and r["detail"].endswith("hit=true")]
+    require(
+        [r["media_seq"] for r in dropped if r["frame_id"] == "309"]
+        == ["1469", "1471", "1472", "1473"]
+        and {"701", "702"} <= {r["feedback_seq"] for r in dropped},
+        "原片、校验、补片或请求的丢失记录变化",
+    )
+    requests = [r for r in read(folder / "feedback.csv") if r["nacks"] == "309:0"]
+    require(
+        [(r["seq"], r["generated_us"], r["processed_us"]) for r in requests[:3]]
+        == [
+            ("701", "23540000", "NA"),
+            ("702", "23560000", "NA"),
+            ("703", "23580000", "23606579"),
+        ],
+        "首次请求与到达次序变化",
+    )
+    retries = {
+        r["seq"]: r for r in read(folder / "debug.csv")
+        if r["event"] == "retry" and r["frame_id"] == "309"
+    }
+    blocked = retries["709"]
+    decision = dict(item.split("=") for item in blocked["detail"].split())
+    due = int(decision["sent_us"]) + int(decision["wait_us"])
+    require(
+        decision["reason"] == "too_early" and decision["fragment"] == "0"
+        and decision["sent_us"] == retries["707"]["at_us"] == sent[-2]["at_us"]
+        and retries["710"]["at_us"] == sent[-1]["at_us"]
+        and due - int(blocked["at_us"]) == 12_110
+        and int(retries["710"]["at_us"]) > latest,
+        "缺片或重试时钟变化",
+    )
+    departures = [
+        r for r in records
+        if r["function"] == "sim.schedule" and r["frame_id"] == "310"
+    ]
+    require(
+        [int(r["media_seq"]) for r in departures] == list(range(1474, 1479))
+        and all(int(blocked["at_us"]) < int(r["at_us"]) < due for r in departures),
+        "下一批交网顺序变化",
+    )
+    busy = [
+        int(dict(item.split("=") for item in r["detail"].split())["depart_us"])
+        for r in departures
+    ]
+    return [latest - max(due, end) for end in [0, *busy]]
+
 
 if __name__ == "__main__":
     schedule(compare(Path(sys.argv[1])))
