@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from audit_admission import HERE, KEY, control, equal, load, lost, read, records, require
-from gate import Result, review
+from gate import Result, frozen, review
 from late import waits
 
 
@@ -96,14 +96,18 @@ def check_repair_window():
         print("种子、首个少一份预留的批次与包", seed, a["batch"], seq)
 
 
-def freezes(case):
+def sample_waits(case):
     with TemporaryDirectory() as temp:
         folder = Path(temp)
         name = "opportunities.csv"
         with gzip.open(HERE / case / (name + ".gz")) as src:
             (folder / name).write_bytes(src.read())
         trace = SimpleNamespace(folder=folder, frames=table(case, "frames"))
-        return [item for item in waits(trace) if item[0] > 200_000]
+        return waits(trace)
+
+
+def freezes(case):
+    return [item for item in sample_waits(case) if item[0] > 200_000]
 
 
 def check_expiry():
@@ -184,6 +188,159 @@ def check_more():
     print("第二组首处分歧在种子 6 反馈 476 和种子 9 派发 651")
 
 
+def check_tail():
+    for case, n, rank, expected, cuts in [
+        ("base26-9", 252, 239, (75235, 8933244, 97), [1, 127, 133, 178]),
+        ("steady26-9", 251, 238, (76078, 6033273, 60), [1, 127, 133, 178, 334]),
+    ]:
+        samples = sample_waits(case)
+        require(len(samples) == n and ((n - 1) * 95 + 99) // 100 == rank and
+                samples[rank] == expected, "实显等待分位不同")
+        last = int(table(case, "frames")[0]["link_bps"])
+        decreases = []
+        for row in table(case, "measures"):
+            rate = int(row["rate_after_bps"])
+            if rate < last:
+                decreases.append(int(row["id"]))
+            last = rate
+        require(decreases == cuts, "目标降速时序不同")
+        print(case, "等待数、P95 所在帧与等待 µs、降速样本", n, expected[2], expected[0], cuts)
+    sample = next(x for x in table("steady26-9", "measures") if x["id"] == "334")
+    require(sample["sample_bps"] == "185136" and sample["rate_after_bps"] == "319671",
+            "最后一次采样不同")
+    events = [x for x in table("steady26-9", "network")
+              if x["function"] == "sim.link" and x["media_seq"] in {"939", "940"}]
+    require(len(events) == 2 and all("rate_bps=Some(186000)" in x["detail"] for x in events),
+            "承载两片的链路不同")
+
+
+def check_queue():
+    frame = "steady26-9"
+    a = {x["frame_id"]: x for x in table(frame, "frames")}
+    require((a["334"]["encoder_budget_bytes"], a["334"]["payload_bytes"]) == ("1475", "2183"),
+            "第 334 帧开编预算与实际大小不同")
+    p = {x["seq"]: x for x in table(frame, "pacing")}
+    packets = ["939", "940", "941"]
+    require({p[k]["at_us"] for k in packets} == {"31533018"} and
+            [p[k]["kind"] for k in packets] == ["original", "original", "parity"] and
+            sum(int(p[k]["wire_bytes"]) for k in packets) == 3447,
+            "第 334 帧原片与校验派发不同")
+    queue = {x["media_seq"]: x["detail"] for x in table(frame, "network")
+             if x["function"] == "sim.queue"}
+    for k, wait in zip([*packets, "942"], [48300, 99654, 144944, 129890], strict=True):
+        require(f"wait_us={wait} " in queue[k], f"队列等待不同，包 {k}")
+    require(p["942"]["frame"] == "335" and
+            (204595, 31566351, 335) in sample_waits(frame), "第 335 帧的输入等待不同")
+    for case, count, shown in [("base26-9", 12, "21613400"), (frame, 14, "21572205")]:
+        stamps = sample_waits(case)
+        require(sum(t > 75250 for t, _, _ in stamps) == count and
+                (75235, 8933244, 97) in stamps and (76078, 6033273, 60) in stamps,
+                "分位两侧的输入等待不同")
+        f = next(x for x in table(case, "frames") if x["frame_id"] == "214")
+        require(f["shown_us"] == shown, "第 214 帧实显时刻不同")
+    print("第 334 帧首批 3447 B，下一原片排队 129890 µs，输入到实显 204595 µs")
+
+
+def phase_quality(case, step):
+    # 只复核该世界。阶段从零计起，时间积分和提取分位是两种独立指标。
+    file = HERE.parents[4] / "crates/e2e/bench/ms144/worlds/1394dadc6e7c10ad.world"
+    lines = file.read_text(encoding="utf-8").splitlines()
+    require("fps 30" in lines and "phases 22" in lines, "阶段时钟变化")
+    rows = sorted((int(r["shown_us"]), float(r["luma_psnr_db"]), int(r["frame_id"]))
+                  for r in table(case, "frames") if r["shown_us"] != "NA")
+    start, last, result = 0, [], []
+    for line in lines:
+        if line.startswith("phase."):
+            end = start + int(line.split("frames=")[1]) * (1_000_000 // 30)
+            samples = [(q, i) for t, q, i in rows if start <= t < end][::step] or last
+            require(bool(samples), "阶段没有实显样本")
+            result.append(sorted(samples)[(len(samples) - 1) // 10])
+            start, last = end, samples[-1:]
+    require(len(result) == 22, "阶段数不同")
+    return result
+
+
+def check_quality():
+    for step, means in [(2, [17.837283, 17.830790]), (1, [17.827281, 17.821021])]:
+        a, b = [phase_quality(case, step) for case in ("base26-9", "steady26-9")]
+        require([round(sum(v for v, _ in rows) / len(rows), 6) for rows in (a, b)] == means,
+                "阶段 P10 均值不同")
+        require(a[:14] == b[:14] and all(i[0] > j[0] for i, j in zip(a[14:], b[14:])),
+                "画质变化的首阶段或方向不同")
+        if step == 2:
+            require((a[14][1], b[14][1]) == (224, 240), "第二次滚动的分位样本变化")
+        print("实显取样间隔、阶段 P10 均值", step, *means)
+    for case, captured, budget in [("base26-9", "21666450", "161"),
+                                    ("steady26-9", "21633117", "137")]:
+        rows = {x["frame_id"]: x for x in table(case, "frames")}
+        require((rows["214"]["encoder_budget_bytes"], rows["214"]["payload_bytes"]) ==
+                ("160", "9158"), "积压前预算不同")
+        require((rows["215"]["captured_us"], rows["215"]["encoder_budget_bytes"]) ==
+                (captured, budget), "首个新采集不同")
+
+
+def check_encode():
+    # step_last_bytes 是最后一步的试算。只有 first_over_budget 在这里明确接受了这一步。
+    rows = read(HERE / "reviewed-refine.csv.gz")
+    require({r["world"] for r in rows} == set(load(HERE / "reviewed-gate.csv")),
+            "补清晰记录与复跑世界不符")
+    first = [r for r in rows if r["step_stop"] == "first_over_budget"]
+    for sample, counts in [(rows, (1330, 50, 18)), (first, (883, 34, 14))]:
+        above = [r for r in sample if int(r["final_bytes"]) > int(r["step_limit"])]
+        require((len(sample), len(above), len({r["world"] for r in above})) == counts,
+                "单步额度与编码大小的差异不同")
+    worst = max(rows, key=lambda r: int(r["final_bytes"]) / int(r["step_limit"]))
+    require((worst["world"], worst["frame_id"]) == ("1394dadc6e7c10ad", "214"),
+            "实际大小与单步额度的最大比值变化")
+    for case, target, qp, copies, copy_bytes in [
+        ("base26-9", "215", "40", 16, 18414), ("steady26-9", "182", "41", 15, 17220)
+    ]:
+        enc = {r["frame_id"]: r for r in table(case, "encode")}
+        r = enc["214"]
+        require((r["kind"], r["step_stop"], r["step_last_bytes"], r["step_limit"],
+                 r["final_bytes"], r["retry"]) ==
+                ("Refine", "first_over_budget", "1653", "3212", "9152", "ineligible"),
+                "首个过预算步的选择不同")
+        require((enc["215"]["target"], enc["215"]["final_qp"]) == (target, qp),
+                "后续变化帧编码目标或量化值不同")
+        packets = [p for p in table(case, "pacing") if p["frame"] == "214"]
+        for kind, count, wire in [("original", 8, 9414), ("parity", 2, 2400),
+                                  ("rtx", copies, copy_bytes)]:
+            batch = [p for p in packets if p["kind"] == kind]
+            require(len(batch) == count and sum(int(p["wire_bytes"]) for p in batch) == wire,
+                    "首发、校验或补发的交网字节不同")
+    r = enc["334"]
+    require((r["target"], r["allowed"], r["final_bytes"]) == ("1966", "2950", "2177"),
+            "编码器目标、允许额度或输出变化")
+    print("20 场中 1330 个限步补清晰帧，50 个编码结果大于单步额度，涉及 18 场")
+
+
+def check_reviewed():
+    seed6, seed9 = "5591320589438eb6", "1394dadc6e7c10ad"
+    for trial, count in [("revalidate", 6), ("ordered", 4)]:
+        pair = load(HERE / (trial + "-gate.csv"))
+        require(set(pair) == {"513f2901ec789db8", seed9}, "隔离世界不同")
+        bad = lost({k: control[k] for k in pair}, pair)
+        require(len(bad) == count and {k for k, _ in bad} == {seed9}, "撤队复验不同")
+    rows = load(HERE / "reviewed-gate.csv")
+    for suffix, size, expected in [("line", 12, Result("suite", 2, 34)),
+                                   ("16", 16, Result("suite", 4, 74))]:
+        first = load(HERE / ("reviewed-" + suffix + ".csv"))
+        require(len(first) == size and review(first) == expected, "复跑顺序或得分变化")
+        equal(first, {k: rows[k] for k in first})
+    prior = load(HERE / "steady-gate.csv")
+    prior[seed6] = control[seed6]
+    equal(prior, rows)
+    base = {k: control[k] for k in rows}
+    old = {k: frozen[k] for k in rows}
+    bad = lost(base, rows)
+    metrics = {"picture_latency_p95_ms", "rate_cuts", "shown_psnr_p10_mean"}
+    require(len(rows) == 20 and bad == {(seed9, m) for m in metrics} and
+            len(lost(rows, base)) == 9 and len(lost(old, base)) == len(lost(old, rows)) == 95,
+            "20 场严格结果不同")
+    print("累计 20 场对横带 9 进 3 退，种子 6 恢复，种子 9 停止扩大")
+
+
 if __name__ == "__main__":
     check_timers()
     check_priority()
@@ -191,3 +348,8 @@ if __name__ == "__main__":
     check_expiry()
     check_restart()
     check_more()
+    check_tail()
+    check_queue()
+    check_quality()
+    check_encode()
+    check_reviewed()
