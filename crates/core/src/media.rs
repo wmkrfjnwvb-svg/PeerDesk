@@ -3103,7 +3103,7 @@ impl MediaReceiver {
             Vec::new()
         };
         nacks.truncate(MAX_NACKS.saturating_sub(list.len()));
-        self.reassembler.requested(&nacks);
+        self.reassembler.requested(now, &nacks);
         self.stats.nacks_sent = self
             .stats
             .nacks_sent

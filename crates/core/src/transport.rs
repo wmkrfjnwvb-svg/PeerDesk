@@ -228,6 +228,9 @@ struct Partial {
     last_progress: Time,
     // 只记录本端实际写进反馈的原片身份。第二份同内容到达可表明请求批次仍在途中。
     requested: BTreeSet<u16>,
+    // 最近一次进展后，是否在静默期内确实又请求了剩余缺口。
+    // 本地发出请求不能形成收片进展，也不能单独改变过期时刻。
+    outstanding: Option<Time>,
     response: Option<Time>,
     ref_frame: u32,
     parts: Vec<Option<Vec<u8>>>,
@@ -451,7 +454,7 @@ impl Reassembler {
     }
 
     /// 只读查询不产生等待机会。整帧和进度标记没有单片身份。
-    pub(crate) fn requested(&mut self, missing: &[(u32, u16)]) {
+    pub(crate) fn requested(&mut self, now: Time, missing: &[(u32, u16)]) {
         if !self.keyframe_grace {
             return;
         }
@@ -466,6 +469,9 @@ impl Reassembler {
                     .is_some_and(Option::is_none)
             {
                 partial.requested.insert(index);
+                if now.since(partial.last_progress) < self.deadline_us {
+                    partial.outstanding = Some(now);
+                }
             }
         }
     }
@@ -586,6 +592,7 @@ impl Reassembler {
                 first_seen: now,
                 last_progress: now,
                 requested: BTreeSet::new(),
+                outstanding: None,
                 response: None,
                 ref_frame: header.ref_frame,
                 parts: vec![None; usize::from(data_count)],
@@ -629,8 +636,10 @@ impl Reassembler {
                 // 不能增加收片数、复活已超时的帧或突破首片计起的总寿命。
                 if *previous == packet.data
                     && partial.requested.remove(&header.frag_index)
-                    && now.since(partial.last_progress) < self.deadline_us
+                    && now.since(partial.outstanding.unwrap_or(partial.last_progress))
+                        < self.deadline_us
                 {
+                    partial.outstanding = None;
                     partial.response = Some(now);
                 }
                 return Ok(None);
@@ -641,6 +650,7 @@ impl Reassembler {
 
         partial.arrived = partial.arrived.saturating_add(1);
         partial.last_progress = now;
+        partial.outstanding = None;
 
         if partial.have < partial.parts.len() && !partial.parity.is_empty() {
             let recovered = partial.recover();
