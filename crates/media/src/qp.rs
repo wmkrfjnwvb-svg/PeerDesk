@@ -205,10 +205,15 @@ pub(crate) enum Queue {
     Unknown,
     Unreported,
     Below,
-    Full {
-        prior_parity: bool,
-        repeatable: bool,
-    },
+    Full(Pressure),
+}
+
+/// 旧校验只影响上一帧变化后的调粗。连续细化只问同样的发送成本是否付得起。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pressure {
+    Ordinary,
+    PriorParity,
+    CannotRepeat,
 }
 
 /// 只影响下一次开编。单步进展是已经获准的最低开销，额外细化的偏差另记。
@@ -305,14 +310,15 @@ impl QpControl {
         prior_parity: bool,
         can_repeat: impl FnOnce(u64) -> bool,
     ) -> Queue {
-        let repeatable = match self.previous {
-            Previous::QueuedRefine { bytes, .. } => can_repeat(bytes),
-            Previous::Reset | Previous::Change { .. } | Previous::Refine => true,
+        let pressure = match self.previous {
+            Previous::QueuedRefine { bytes, .. } if !can_repeat(bytes) => Pressure::CannotRepeat,
+            Previous::Change { .. } if prior_parity => Pressure::PriorParity,
+            Previous::Reset
+            | Previous::Refine
+            | Previous::QueuedRefine { .. }
+            | Previous::Change { .. } => Pressure::Ordinary,
         };
-        Queue::Full {
-            prior_parity,
-            repeatable,
-        }
+        Queue::Full(pressure)
     }
 
     /// 连续排满时，裸码流已用尽两拍，或上次超支且保护后的成本无法重复，只准基础单步。
@@ -328,13 +334,14 @@ impl QpControl {
             return budget;
         };
         let charge = match queue {
-            Queue::Full { repeatable, .. }
-                if bytes / 2 >= budget || (bytes > budget && (limited || !repeatable)) =>
+            Queue::Full(pressure)
+                if bytes / 2 >= budget
+                    || (bytes > budget && (limited || pressure == Pressure::CannotRepeat)) =>
             {
                 budget
             }
             Queue::Unreported => extra,
-            Queue::Unknown | Queue::Below | Queue::Full { .. } => 0,
+            Queue::Unknown | Queue::Below | Queue::Full(_) => 0,
         };
         budget.saturating_sub(charge)
     }
@@ -351,7 +358,7 @@ impl QpControl {
                     ))
                 .then_some(budget.target),
             },
-            (Kind::Refine, Queue::Full { .. }) => {
+            (Kind::Refine, Queue::Full(_)) => {
                 let extra = if self.qp.is_some_and(|top| top.saturating_sub(qp) > 1) {
                     bytes.saturating_sub(budget.target.saturating_mul(REFINE_BUDGET_FACTOR))
                 } else {
@@ -374,13 +381,7 @@ impl QpControl {
     fn limit_change(&self, queue: Queue, first_target: Option<u64>, target: u64) -> bool {
         self.cap.is_some()
             || (first_target.is_some_and(|before| target < before)
-                && matches!(
-                    queue,
-                    Queue::Full {
-                        prior_parity: true,
-                        ..
-                    }
-                ))
+                && queue == Queue::Full(Pressure::PriorParity))
     }
 
     /// 创建，QP 不超过 `max_qp`（夹在 [`MIN_QP`, `MAX_QP`]）。
@@ -1047,14 +1048,17 @@ mod tests {
         );
     }
 
-    const FULL: Queue = Queue::Full {
-        prior_parity: false,
-        repeatable: true,
-    };
-    const OLD_PARITY: Queue = Queue::Full {
-        prior_parity: true,
-        repeatable: true,
-    };
+    const FULL: Queue = Queue::Full(Pressure::Ordinary);
+
+    fn old_parity(c: &QpControl) -> Queue {
+        let mut priced = false;
+        let queue = c.full_queue(true, |_| {
+            priced = true;
+            false
+        });
+        assert!(!priced, "变化帧不应试算细化支出");
+        queue
+    }
 
     fn allowance(queue: Queue) -> Budget {
         Budget {
@@ -1108,9 +1112,9 @@ mod tests {
             queue: Queue::Below,
         };
         c.commit_frame(Kind::Change, 325, 41, P720, Coded::Unknown, budget);
-        assert_eq!(choose(&c, Kind::Change, 197, OLD_PARITY), 46);
+        assert_eq!(choose(&c, Kind::Change, 197, old_parity(&c)), 46);
         assert_eq!(
-            choose(&c, Kind::Change, 190, OLD_PARITY),
+            choose(&c, Kind::Change, 190, old_parity(&c)),
             choose(&c, Kind::Change, 190, FULL)
         );
     }
@@ -1170,7 +1174,7 @@ mod tests {
         let mut c = QpControl::default();
         c.on_frame(Kind::Refine, 1956, 41, P720, Coded::Unchanged);
         c.commit_frame(Kind::Change, 528, 41, P720, Coded::Unknown, allowance(FULL));
-        assert_eq!(choose(&c, Kind::Change, 194, OLD_PARITY), 51);
+        assert_eq!(choose(&c, Kind::Change, 194, old_parity(&c)), 51);
     }
 
     #[test]
@@ -1238,7 +1242,7 @@ mod tests {
             allowance(Queue::Below),
         );
         assert_eq!(choose(&c, Kind::Change, 214, FULL), 51);
-        assert_eq!(choose(&c, Kind::Change, 214, OLD_PARITY), 45);
+        assert_eq!(choose(&c, Kind::Change, 214, old_parity(&c)), 45);
         c.commit_frame(
             Kind::Change,
             618,
@@ -1247,7 +1251,7 @@ mod tests {
             Coded::Unknown,
             allowance(Queue::Below),
         );
-        assert_eq!(choose(&c, Kind::Change, 214, OLD_PARITY), 51);
+        assert_eq!(choose(&c, Kind::Change, 214, old_parity(&c)), 51);
     }
 
     #[test]
