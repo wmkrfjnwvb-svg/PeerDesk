@@ -112,8 +112,14 @@ impl H264Encoder {
     /// 带宽证据过期且新任务预计挤占交互时段时，暂缓后台工作。
     /// 沿用分辨率策略的长静止边界，静止无回报时也有机会继续变清晰。
     pub(super) fn defer_refine(&self, quote: Estimate) -> bool {
+        if quote.wire_bytes <= quote.available {
+            return false;
+        }
+        // 完整一步装不下且已有更早的参考时，至少等完一个平滑间隔。
+        if self.service.is_some_and(|s| s.accelerating_backlog()) {
+            return true;
+        }
         self.rate_stale
-            && quote.wire_bytes > quote.available
             && !self.fits_idle_path(quote)
             && self
                 .frame_at

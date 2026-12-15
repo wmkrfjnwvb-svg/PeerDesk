@@ -323,6 +323,7 @@ enum FollowingCapture {
 #[derive(Debug, Clone)]
 struct Kept {
     frame: u32,
+    resume: service::Resume,
     following: FollowingCapture,
     input: FrameInput,
     /// 首次交给节奏器的时刻。重传请求会刷新判丢计时，但不能改变完整交付耗时。
@@ -624,8 +625,9 @@ pub struct MediaSender {
     codec: Codec,
     notes: (Vec<u32>, Option<(u32, u32)>),
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
-    resume: service::Resume,
     refine: bool,
+    /// 上次因交网预算不足暂缓。只由下一次成功发布消费。
+    deferred: bool,
     network: Network,
     /// 未结算帧只在这里保留，重传数据由 recent 单独持有。
     flight: flight::Flight,
@@ -718,7 +720,7 @@ impl MediaSender {
             encoder: None,
             codec,
             notes: (Vec::new(), None),
-            resume: service::Resume::Normal,
+            deferred: false,
             refine: false,
             flight: flight::Flight::default(),
             last_frame: 0,
@@ -2000,7 +2002,7 @@ impl MediaSender {
         let encode_us = std::mem::take(&mut self.encode_us);
         let Some(encoded) = encoded else {
             if status == RefineStatus::Deferred {
-                self.resume = service::Resume::Waiting;
+                self.deferred = true;
             }
             return Ok(Vec::new());
         };
@@ -2146,8 +2148,11 @@ impl MediaSender {
             && job.lost.as_slice() == [self.last_frame]
             && hint.is_some_and(Hint::same_as_previous);
         self.network.attempts.publish(frame_id, data_count);
+        let actual = Traffic::packets(&out);
+        let deferred = std::mem::take(&mut self.deferred);
         self.recent.push_back(Kept {
             frame: frame_id,
+            resume: service::Resume::published(job, deferred && same, actual.wire_bytes()),
             input: job.frame_input(encoded.key, hint),
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)
@@ -2170,8 +2175,6 @@ impl MediaSender {
             self.reference.publish_key(frame_id);
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
-        let actual = Traffic::packets(&out);
-        self.resume.published(job, same, actual.wire_bytes());
         let wire = actual.media_bytes();
         let savings = initial
             .saturating_sub(max)

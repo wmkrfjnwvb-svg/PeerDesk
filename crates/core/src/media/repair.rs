@@ -70,7 +70,7 @@ pub(super) struct Inventory<'a> {
     pub flight: &'a Flight,
     pub kept: &'a VecDeque<Kept>,
     pub attempts: &'a Attempts,
-    recovering: Option<(u32, u64)>,
+    return_limit_us: u64,
 }
 
 impl<'a> Inventory<'a> {
@@ -179,9 +179,9 @@ impl Round {
             return (self.decide(id, None, Reason::OriginalQueued), None);
         };
         let mut d = self.decide(id, sent, Reason::TooEarly);
-        if let Some((_, limit)) = inventory.recovering.filter(|(frame, _)| *frame == id.0) {
+        if k.resume == super::service::Resume::Serving {
             let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
-            d.wait_us = d.wait_us.max(observed.min(limit));
+            d.wait_us = d.wait_us.max(observed.min(inventory.return_limit_us));
         }
         if self.now.since(at) < d.wait_us {
             return (d, None);
@@ -307,12 +307,8 @@ impl super::MediaSender {
             flight: &self.flight,
             kept: &self.recent,
             attempts: &self.network.attempts,
-            recovering: match self.resume {
-                super::service::Resume::Serving(id) => Some((id, self.cfg.deadline_us)),
-                super::service::Resume::Normal
-                | super::service::Resume::Waiting
-                | super::service::Resume::Published(_) => None,
-            },
+            // 交网到处理回报包含往返路径，收端的组帧时限从到达后才开始。
+            return_limit_us: self.cfg.deadline_us.saturating_add(self.rtt_us),
         }
     }
 

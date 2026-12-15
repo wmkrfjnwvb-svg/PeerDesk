@@ -176,7 +176,7 @@ fn empty_reports_do_not_erase_a_measured_return_time_for_the_unreported_tail() {
     ] {
         let mut tx = awaiting_receipt();
         if resume {
-            tx.resume = crate::media::service::Resume::Serving(1);
+            tx.recent.back_mut().unwrap().resume = crate::media::service::Resume::Serving;
         }
         tx.network.attempts.publish(1, 4);
         let originals = tx.recent.back().unwrap().packets.clone();
@@ -276,4 +276,93 @@ fn a_zero_queue_sample_and_an_empty_repair_report_are_distinct() {
         assert_eq!(s.queue_us, 0);
         assert_eq!(s.queue_sampled(), observed);
     }
+}
+
+fn resumed_tail() -> MediaSender {
+    let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+    tx.set_reports(true);
+    tx.set_profile(Profile::WIRELESS);
+    tx.set_fec(Fec::Rs);
+    let earlier = tx.start_frame(Time::ZERO, 50_000);
+    tx.finish_frame(Time::ZERO, &earlier, None, RefineStatus::Deferred)
+        .unwrap();
+    let start = Time(100_000);
+    let mut job = tx.start_frame(start, 50_000);
+    job.service.as_mut().unwrap().queue_us = 200_000;
+    let frame = EncodedFrame {
+        payload: FrameHeader {
+            codec: Codec::H264,
+            key: false,
+            width: 1280,
+            height: 720,
+        }
+        .frame(&[0; 1950]),
+        key: false,
+        qp: Some(26),
+    };
+    let hint = Hint::unpack(&mut [0x81, 24]);
+    let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+    pacer.push(
+        tx.finish_with_hint(start, &job, Some(frame), true, hint)
+            .unwrap(),
+    );
+    let first = tx.dispatch_ready(start, &mut pacer, true);
+    assert_eq!(first.packets.len(), 1);
+    tx.on_packet_sent(start, 10, &first.packets[0]);
+    let later = start.plus(22_577);
+    let next = tx.dispatch_ready(later, &mut pacer, true);
+    tx.on_packet_sent(later, 11, &next.packets[0]);
+    tx
+}
+
+#[test]
+fn the_next_deferral_does_not_erase_an_earlier_frames_paced_tail() {
+    let mut tx = resumed_tail();
+    let now = Time(150_000);
+    let next = tx.start_frame(now, 50_000);
+    tx.finish_frame(now, &next, None, RefineStatus::Deferred)
+        .unwrap();
+    tx.on_feedback_datagram(Time(208_007), &packet_report(10, true, &[]))
+        .unwrap();
+    let nack = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
+    assert!(tx
+        .on_feedback_datagram(Time(230_583), &nack)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        tx.on_feedback_datagram(Time(230_584), &nack).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn the_receivers_assembly_deadline_excludes_the_path_round_trip() {
+    let mut tx = resumed_tail();
+    tx.on_feedback_datagram(Time(381_735), &packet_report(10, true, &[]))
+        .unwrap();
+    let nack = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
+    assert!(tx
+        .on_feedback_datagram(Time(403_743), &nack)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        tx.on_feedback_datagram(Time(404_312), &nack).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn a_delayed_report_cannot_extend_the_paced_tail_beyond_one_assembly_and_round_trip() {
+    let mut tx = resumed_tail();
+    tx.on_feedback_datagram(Time(410_000), &packet_report(10, true, &[]))
+        .unwrap();
+    let nack = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
+    assert!(tx
+        .on_feedback_datagram(Time(422_576), &nack)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        tx.on_feedback_datagram(Time(422_577), &nack).unwrap().len(),
+        1
+    );
 }

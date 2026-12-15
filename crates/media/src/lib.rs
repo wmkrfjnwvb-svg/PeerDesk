@@ -2066,8 +2066,15 @@ impl H264Encoder {
             Some(s) if !s.queue_sampled() => match s.pending() {
                 peerdesk_core::media::PendingReference::Previous => qp::Queue::Unreported,
                 peerdesk_core::media::PendingReference::Earlier
+                | peerdesk_core::media::PendingReference::Partial
                 | peerdesk_core::media::PendingReference::Drained => qp::Queue::Unknown,
             },
+            Some(s)
+                if kind == qp::Kind::Refine
+                    && s.pending() == peerdesk_core::media::PendingReference::Partial =>
+            {
+                qp::Queue::Recovering
+            }
             Some(_) => qp::Queue::Below,
             None => qp::Queue::Unknown,
         };
@@ -2800,6 +2807,73 @@ mod tests {
         tx.start_frame(tx.send_budget(&queue).at(Time(240_000)), 50_000)
             .service
             .unwrap()
+    }
+
+    #[test]
+    fn a_fresh_but_exhausted_path_cannot_accelerate_background_work() {
+        use peerdesk_core::adaptive::Feedback;
+        use peerdesk_core::media::{encode_feedback_v2, MediaSender, SenderConfig};
+        use peerdesk_core::transport::Fec;
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_fec(Fec::Rs);
+        tx.set_reports(true);
+        let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+        enc.changed_at = Some(Time::ZERO);
+        enc.set_rate_stale(false);
+        for at in [Time::ZERO, Time(66_666)] {
+            let job = tx.start_frame(at, 50_000);
+            let frame = EncodedFrame {
+                key: at == Time::ZERO,
+                qp: Some(26),
+                payload: FrameHeader {
+                    codec: Codec::H264,
+                    key: at == Time::ZERO,
+                    width: 320,
+                    height: 192,
+                }
+                .frame(&[1; 256]),
+            };
+            tx.finish_frame(at, &job, Some(frame), true).unwrap();
+        }
+        let feedback = encode_feedback_v2(
+            &Feedback {
+                queue_delay_us: 219_631,
+                ..Feedback::default()
+            },
+            &[],
+            None,
+        );
+        tx.on_feedback_datagram(Time(85_000), &feedback).unwrap();
+        for (at, expected) in [(Time(99_999), true), (Time(133_332), false)] {
+            let job = tx.start_frame(at, 50_000);
+            let service = job.service.unwrap();
+            enc.frame_at = Some(at);
+            enc.set_service_budget(Some(service));
+            let quote = refine::Estimate {
+                pending: service.pending(),
+                center: 321,
+                reserve: 321,
+                wire_bytes: service.wire_bytes(321).unwrap(),
+                available: service.available(REFINE_STEP_US),
+            };
+            let near = refine::Estimate {
+                available: quote.wire_bytes - 1,
+                ..quote
+            };
+            assert_eq!(enc.defer_refine(near), expected);
+            let exact = refine::Estimate {
+                available: quote.wire_bytes,
+                ..quote
+            };
+            assert!(!enc.defer_refine(exact));
+            assert_eq!(quote.available, 0);
+            assert_eq!(
+                enc.defer_refine(quote),
+                expected,
+                "{at:?}, interval {}",
+                job.interval_us
+            );
+        }
     }
 
     #[test]

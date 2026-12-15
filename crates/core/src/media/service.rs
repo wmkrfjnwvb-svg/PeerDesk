@@ -39,6 +39,14 @@ pub enum PendingReference {
     Drained,
     Previous,
     Earlier,
+    /// 比上一帧更早的参考已收到部分分片，尚未解出。
+    Partial,
+}
+
+impl PendingReference {
+    fn has_earlier(self) -> bool {
+        matches!(self, Self::Earlier | Self::Partial)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +59,7 @@ pub struct ServiceBudget {
     fec_permille: u16,
     prior_parity: bool,
     pending: PendingReference,
+    accelerating: bool,
     sampled: bool,
 }
 
@@ -58,6 +67,12 @@ impl ServiceBudget {
     #[must_use]
     pub const fn pending(self) -> PendingReference {
         self.pending
+    }
+
+    /// 恢复过程中，下一次提交是否会比当前平滑间隔更快地堆叠参考。
+    #[must_use]
+    pub fn accelerating_backlog(self) -> bool {
+        self.pending.has_earlier() && self.accelerating
     }
 
     /// 没有在途参考和本机待发包，且最近有实测的低排队。继续等待未必会有回报。
@@ -118,7 +133,7 @@ impl ServiceBudget {
     /// 最后一个发送间隔内，已足额预留的同源帧才可以归还校验填充。
     /// 过载帧保留原始形状，仍按完整成本判定恢复突发。
     pub(super) fn refine_width(self, payload: usize, max: usize, job: &super::FrameJob) -> usize {
-        if self.pending == PendingReference::Earlier
+        if self.pending.has_earlier()
             || !self.sampled
             || self.queue_us.saturating_add(job.interval_us) < REFINE_STEP_US
             || max != usize::from(self.width.get())
@@ -160,8 +175,14 @@ impl MediaSender {
             pending: match self.flight.frames().next() {
                 None => PendingReference::Drained,
                 Some(frame) if frame.id == self.last_frame => PendingReference::Previous,
+                Some(frame) if frame.progress.is_some() => PendingReference::Partial,
                 Some(_) => PendingReference::Earlier,
             },
+            // 已在帧率上限时，不把取整误差当成提速。
+            accelerating: plan.interval_us > plan.encoder_interval_us
+                && self
+                    .sent_start
+                    .is_some_and(|at| start.at.since(at) < plan.interval_us),
             sampled: self.network.queue_sampled(),
             fec_permille,
         })
@@ -171,33 +192,38 @@ impl MediaSender {
 /// 补清晰单步占用链路的目标时长。发送端结算和编码器试算共享。
 pub const REFINE_STEP_US: u64 = 200_000;
 
-#[derive(Debug, Default)]
+/// 交网是否按暂缓恢复限发，随该帧原片保存。后续开编不能改变旧帧的时序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Resume {
-    #[default]
     Normal,
-    Waiting,
-    Published(u32),
-    Serving(u32),
+    Published,
+    Serving,
 }
 
 impl Resume {
-    pub(super) fn published(&mut self, job: &super::FrameJob, same: bool, bytes: u64) {
-        *self = match (&self, job.service) {
-            (Self::Waiting, Some(b)) if same && bytes > b.available(REFINE_STEP_US) => {
-                Self::Published(job.frame_id)
-            }
-            _ => Self::Normal,
+    pub(super) fn published(job: &super::FrameJob, resumed: bool, bytes: u64) -> Self {
+        if resumed
+            && job
+                .service
+                .is_some_and(|b| bytes > b.available(REFINE_STEP_US))
+        {
+            Self::Published
+        } else {
+            Self::Normal
         }
     }
+}
 
-    pub(super) fn starting(&mut self, first: Option<u32>) -> bool {
-        let Self::Published(id) = *self else {
+impl MediaSender {
+    pub(super) fn start_resume(&mut self, first: Option<u32>) -> bool {
+        let Some(frame) = first else { return false };
+        let Some(kept) = self.recent.iter_mut().rev().find(|k| k.frame == frame) else {
             return false;
         };
-        if first != Some(id) {
+        if kept.resume != Resume::Published {
             return false;
         }
-        *self = Self::Serving(id);
+        kept.resume = Resume::Serving;
         true
     }
 }

@@ -205,6 +205,7 @@ pub(crate) enum Queue {
     Unknown,
     Unreported,
     Below,
+    Recovering,
     Full(Pressure),
 }
 
@@ -340,8 +341,10 @@ impl QpControl {
             {
                 budget
             }
+            // 更早的参考仍在组帧。低排队样本可放行单步，但还不能证明最近的单步已经送完。
+            Queue::Recovering if limited => budget,
             Queue::Unreported => extra,
-            Queue::Unknown | Queue::Below | Queue::Full(_) => 0,
+            Queue::Unknown | Queue::Below | Queue::Recovering | Queue::Full(_) => 0,
         };
         budget.saturating_sub(charge)
     }
@@ -1150,6 +1153,33 @@ mod tests {
         assert_eq!(c.refine_allowance(1176, congested), 1176);
         assert_eq!(c.refine_allowance(691, c.full_queue(false, |_| true)), 691);
         assert_eq!(c.refine_allowance(691, Queue::Below), 691);
+    }
+
+    #[test]
+    fn a_sample_from_a_partial_ancestor_cannot_release_the_last_limited_step() {
+        let mut c = QpControl::default();
+        let frame = Budget {
+            target: 675,
+            key_allowed: 1013,
+            queue: FULL,
+        };
+        c.commit_frame(Kind::Refine, 1744, 23, 10_000, Coded::Unchanged, frame);
+        c.commit_frame(Kind::Refine, 646, 22, 10_000, Coded::Unchanged, frame);
+        let partial = Queue::Recovering;
+        assert_eq!(c.refine_allowance(675, partial), 0);
+        assert_eq!(c.refine_allowance(675, Queue::Below), 675);
+        c.commit_frame(
+            Kind::Refine,
+            280,
+            21,
+            10_000,
+            Coded::Unchanged,
+            Budget {
+                queue: partial,
+                ..frame
+            },
+        );
+        assert_eq!(c.refine_allowance(675, partial), 675);
     }
 
     #[test]

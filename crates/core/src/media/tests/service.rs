@@ -147,17 +147,19 @@ fn waiting_for_stillness_is_not_a_service_refusal() {
     let mut job = tx.start_frame(Time(4_099_959), 50_000);
     job.rate_stale = true;
     tx.finish_frame(Time(4_099_959), &job, None, true).unwrap();
-    assert!(matches!(tx.resume, crate::media::service::Resume::Normal));
+    assert!(!tx.deferred);
 }
 
 #[test]
 fn unrelated_traffic_cannot_use_the_one_time_resume_limit() {
     use crate::media::service::Resume;
-    let mut resume = Resume::Published(9);
-    assert!(!resume.starting(None));
-    assert!(!resume.starting(Some(8)));
-    assert!(resume.starting(Some(9)));
-    assert!(!resume.starting(Some(9)));
+    let mut tx = activity::awaiting_receipt();
+    assert!(!tx.start_resume(Some(1)));
+    tx.recent.back_mut().unwrap().resume = Resume::Published;
+    assert!(!tx.start_resume(None));
+    assert!(!tx.start_resume(Some(8)));
+    assert!(tx.start_resume(Some(1)));
+    assert!(!tx.start_resume(Some(1)));
 }
 
 #[test]
