@@ -1,0 +1,73 @@
+"""从压缩明细重新找出提前过期和补片被挤掉的第一处分歧。"""
+from audit_admission import HERE, KEY, control, equal, load, lost, read, records, require
+from gate import Result, review
+
+
+def table(case, name):
+    return read(HERE / case / (name + ".csv.gz"))
+
+
+def first_change(a, b):
+    return next((x, y) for x, y in zip(a, b) if x != y)
+
+
+def early_expiry(seed, frame):
+    before, after = f"base26-{seed}", f"verified26-{seed}"
+    feedback = table(before, "feedback")
+    a, b = first_change(feedback, table(after, "feedback"))
+    clock = int(a["generated_us"])
+    require(a["generated_us"] == b["generated_us"], "反馈生成时刻已变")
+    require(int(a["floor"]) < frame <= int(b["floor"]), "首次差异不在结算")
+    sent = {row["seq"]: row for row in table(before, "pacing")}
+    received = []
+    for row in table(before, "arrivals"):
+        packet = sent[row["seq"]]
+        if int(packet["frame"]) == frame and packet["kind"] != "parity":
+            received.append((packet["kind"], int(packet["fragment"]), int(row["arrived_us"])))
+    first, duplicate, useful = received[1:4]
+    require(first[:2] == ("original", 1) and duplicate[:2] == ("rtx", 1)
+            and useful[:2] == ("rtx", 2), "分片身份不同")
+    require(any(int(row["generated_us"]) < first[2] and
+                f"{frame}:1" in row["nacks"].split("|") for row in feedback),
+            "在首发到达前未请求这一片")
+    return clock, duplicate[2] - clock, useful[2] - clock
+
+
+def check_timers():
+    require(review(load(HERE / "verified-line.csv")) == Result("suite", 2, 34),
+            "同线结果改变")
+    base = load(HERE / "base26-gate.csv")
+    equal({k: control[k] for k in base}, base)
+    partial = load(HERE / "verified-gate.csv")
+    bad = lost({k: control[k] for k in partial}, partial)
+    require(len(partial) == 16 and len(bad) == 17 and {k for k, _ in bad} == set(base),
+            "第一个扩大批次的退步清单不同")
+    for seed, frame, expected in [
+        (4, 131, (12200000, -39469, 13528)),
+        (10, 167, (17080000, -36634, 13980)),
+        (12, 128, (12300000, -45364, 5826)),
+    ]:
+        timing = early_expiry(seed, frame)
+        require(timing == expected, f"种子 {seed} 补片与过期先后不同")
+        print("种子、帧、过期检查、重复片和下一片相对时间 µs", seed, frame, *timing)
+
+
+def check_priority():
+    old = records("delayed")
+    new = table("unified-4", "pacing")
+    a, b = first_change(old["pacing"], new)
+    require(a["seq"] == b["seq"] == "1158" and a["at_us"] == b["at_us"], "首处分歧不同")
+    require((a["frame"], a["kind"], b["frame"], b["kind"]) ==
+            ("226", "rtx", "227", "original"), "补片次序不同")
+    require(int(a["queued_packets"]) - int(b["queued_packets"]) == 4, "队列差异不同")
+    grants = [r for r in table("unified-4", "feedback") if r["seq"] == "545"]
+    require(grants[0]["scheduled"] == "226:2|226:3|226:4|226:5", "审批不同")
+    trial = load(HERE / "unified-gate.csv")
+    base = {KEY: control[KEY]}
+    require(len(lost(base, trial)) == 4 and len(lost(trial, base)) == 15, "单场计分改变")
+    print("审批四片，序号", a["seq"], "由前帧补片变成了后帧首发")
+
+
+if __name__ == "__main__":
+    check_timers()
+    check_priority()
