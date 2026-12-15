@@ -2194,7 +2194,7 @@ impl H264Encoder {
             (qp::Kind::Change, None) => qp::Coded::Unknown,
         };
         let actual = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        self.refine_cost.observe(kind, choice, target, actual);
+        self.refine_cost.observe(kind, choice, target, actual, area);
         self.qp
             .commit_frame(kind, actual, qp, pixels, coded, qp_budget);
         let converged = self.qp.converged();
@@ -2209,9 +2209,10 @@ impl H264Encoder {
             "ineligible"
         };
         encode_log::record(self.frame_id, self.frame_at, format_args!(
-            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged}{quote}",
+            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged}{quote} area_points={} area_detail={}",
             first.timing.setup_us, first.timing.compute_us, first.key, encode_log::Value(retry_qp),
-            encode_log::Value(retry_us), data.len()
+            encode_log::Value(retry_us), data.len(),
+            encode_log::Value(area.map(|a| a.by_points)), encode_log::Value(area.map(|a| a.by_detail))
         ));
         Ok(Some(self.finish(
             &data,

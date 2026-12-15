@@ -1,13 +1,26 @@
 //! 只在提交软件补清晰任务之前决定能否花掉这一步。提交后参考已经改变，不丢弃产物。
 use super::{qp, H264Encoder, REFINE_STEP_US};
+use crate::content::Area;
 use peerdesk_core::scale::LONG_IDLE_US;
 use peerdesk_core::time::Time;
 
-/// 上次合格单步的实际成本。中间变化累计达到该成本时，旧样本失效。
+/// 上次合格单步的实际成本。以原样本字节数的千分之一为单位，
+/// 可以连续扣除已测的变化比例和没有采样的提交费用，无需逐帧舍入。
 struct Calibration {
     qp: u8,
     actual: u64,
     remaining: u64,
+}
+
+impl Calibration {
+    /// 面积与细节取较大的损耗。多次改同一块也累计扣除，不假定采样能证明像素相同。
+    fn consume(&mut self, area: Option<Area>, bytes: u64) {
+        let spent = match area {
+            Some(a) => self.actual.saturating_mul(a.by_points.max(a.by_detail)),
+            None => bytes.saturating_mul(1000),
+        };
+        self.remaining = self.remaining.saturating_sub(spent);
+    }
 }
 
 /// 同一条参考链内，记录前一个合格单步和各 QP 最近一次单步超支的大小。
@@ -51,10 +64,17 @@ impl History {
         Some((center, center.max(risk)))
     }
 
-    pub(super) fn observe(&mut self, kind: qp::Kind, choice: qp::Choice, target: u64, bytes: u64) {
+    pub(super) fn observe(
+        &mut self,
+        kind: qp::Kind,
+        choice: qp::Choice,
+        target: u64,
+        bytes: u64,
+        area: Option<Area>,
+    ) {
         if kind == qp::Kind::Change {
             if let Some(last) = &mut self.last {
-                last.remaining = last.remaining.saturating_sub(bytes);
+                last.consume(area, bytes);
                 if last.remaining == 0 {
                     self.last = None;
                 }
@@ -72,7 +92,7 @@ impl History {
             self.last = Some(Calibration {
                 qp: choice.qp,
                 actual: bytes,
-                remaining: bytes,
+                remaining: bytes.saturating_mul(1000),
             });
             if let Some(slot) = self.over.get_mut(usize::from(choice.qp)) {
                 *slot = if bytes > limit { bytes } else { 0 };
@@ -171,16 +191,16 @@ mod tests {
         let ask = step(26, 1653, 3212);
         let quote = |h: &History| h.predict(ask, 214).unwrap();
         assert_eq!(quote(&history), (1653, 1653));
-        history.observe(qp::Kind::Refine, step(32, 800, 5137), 214, 8828);
+        history.observe(qp::Kind::Refine, step(32, 800, 5137), 214, 8828, None);
         assert_eq!(quote(&history), (1653, 8828));
-        history.observe(qp::Kind::Change, ask, 214, 400);
-        history.observe(qp::Kind::Refine, step(27, 1498, 3212), 214, 1187);
+        history.observe(qp::Kind::Change, ask, 214, 400, None);
+        history.observe(qp::Kind::Refine, step(27, 1498, 3212), 214, 1187, None);
         assert_eq!(quote(&history), (1420, 8828));
         assert_eq!(history.predict(ask, 1653), Some((1653, 1653)));
         assert_eq!(quote(&history), (1420, 8828));
-        history.observe(qp::Kind::Change, ask, 214, 9999);
+        history.observe(qp::Kind::Change, ask, 214, 9999, None);
         assert_eq!(quote(&history), (1653, 8828));
-        history.observe(qp::Kind::Key, ask, 214, 9000);
+        history.observe(qp::Kind::Key, ask, 214, 9000, None);
         assert_eq!(quote(&history), (1653, 1653));
     }
 
@@ -190,17 +210,46 @@ mod tests {
         let ask = step(22, 24_392, 24_947);
         let previous = step(23, 22_094, 24_947);
         let quote = |h: &History| h.predict(ask, 6426).unwrap();
-        history.observe(qp::Kind::Refine, previous, 4739, 13_243);
-        history.observe(qp::Kind::Change, previous, 6426, 3822);
-        history.observe(qp::Kind::Change, ask, 6426, 4719);
+        history.observe(qp::Kind::Refine, previous, 4739, 13_243, None);
+        history.observe(qp::Kind::Change, previous, 6426, 3822, None);
+        history.observe(qp::Kind::Change, ask, 6426, 4719, None);
         assert_eq!(quote(&history), (18_817, 18_817));
-        history.observe(qp::Kind::Change, ask, 6426, 4701);
+        history.observe(qp::Kind::Change, ask, 6426, 4701, None);
         assert_eq!(quote(&history), (18_817, 18_817));
-        history.observe(qp::Kind::Change, ask, 6426, 1);
+        history.observe(qp::Kind::Change, ask, 6426, 1, None);
         assert_eq!(quote(&history), (24_392, 24_392));
-        history.observe(qp::Kind::Refine, previous, 4739, 13_243);
-        history.observe(qp::Kind::Change, ask, 6426, u64::MAX);
+        history.observe(qp::Kind::Refine, previous, 4739, 13_243, None);
+        history.observe(qp::Kind::Change, ask, 6426, u64::MAX, None);
         assert_eq!(quote(&history), (24_392, 24_392));
+    }
+
+    #[test]
+    fn a_small_edit_does_not_replace_the_whole_reference_even_when_it_costs_more() {
+        let mut h = History::default();
+        let before = step(24, 19_975, 20_102);
+        let ask = step(23, 22_053, 22_183);
+        let quote = |h: &History| h.predict(ask, 5747).unwrap().0;
+        h.observe(qp::Kind::Refine, before, 2010, 9228, None);
+        let mut edit = |points, detail, bytes, expected| {
+            let area = Area {
+                by_points: points,
+                by_detail: detail,
+            };
+            h.observe(qp::Kind::Change, ask, 5747, bytes, Some(area));
+            assert_eq!(quote(&h), expected);
+        };
+        edit(100, 202, 10_679, 15_640);
+        edit(797, 20, 10, 15_640);
+        edit(1, 1, 1, 22_053);
+    }
+
+    #[test]
+    fn a_full_replacement_invalidates_the_sample_even_if_compressed_to_one_byte() {
+        let mut h = History::default();
+        let ask = step(23, 22_053, 22_183);
+        h.observe(qp::Kind::Refine, step(24, 19_975, 20_102), 2010, 9228, None);
+        h.observe(qp::Kind::Change, ask, 5747, 1, Some(Area::FULL));
+        assert_eq!(h.predict(ask, 5747), Some((22_053, 22_053)));
     }
 
     #[test]
@@ -208,10 +257,10 @@ mod tests {
         let mut h = History::default();
         let ask = step(26, 10, 30);
         for n in [31, 30, 29] {
-            h.observe(qp::Kind::Refine, step(32, 10, 30), 9, n);
+            h.observe(qp::Kind::Refine, step(32, 10, 30), 9, n, None);
             assert_eq!(h.predict(ask, 9), Some((10, if n > 30 { n } else { 10 })));
         }
-        h.observe(qp::Kind::Refine, step(28, 10, 30), 9, 40);
+        h.observe(qp::Kind::Refine, step(28, 10, 30), 9, 40, None);
         assert_eq!(h.predict(ask, 9), Some((10, 10)));
         assert_eq!(h.predict(step(50, 10, 30), 9), Some((10, 10)));
         let mut changed = ask;
