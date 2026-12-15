@@ -116,6 +116,26 @@ impl Attempts {
             .try_fold(Time::ZERO, |last, s| Some(last.max(s.original?)))
     }
 
+    /// 只有尚未被报告覆盖的尾部才有等待依据。只用该帧已确认的原始发送，
+    /// 收到副本的时刻不能用来反推原片的耗时。
+    pub fn tail_wait(&self, id: Fragment) -> Option<u64> {
+        let last = self.slot(id)?.latest?;
+        if !newer(last.seq, self.high?) {
+            return None;
+        }
+        let mut waits = self.frames.get(&id.0)?.iter().filter_map(|slot| {
+            let attempt = slot.latest?;
+            let (at, true) = attempt.report? else {
+                return None;
+            };
+            (attempt.kind == PacketKind::Media).then(|| at.since(attempt.at))
+        });
+        // 同帧内只保留已观察的范围。单个样本没有额外裕量。
+        let first = waits.next()?;
+        let (low, high) = waits.fold((first, first), |(lo, hi), age| (lo.min(age), hi.max(age)));
+        Some(high.saturating_add(high - low))
+    }
+
     pub fn received(&self, id: Fragment) -> bool {
         self.slot(id).is_some_and(|s| s.received_at.is_some())
     }

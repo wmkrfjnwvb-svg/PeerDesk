@@ -165,3 +165,64 @@ fn reservation_covers_data_parity_repairs_and_unfinished_probes_until_dispatch()
         queued.wire_bytes() - 1194
     );
 }
+
+#[test]
+fn empty_reports_do_not_erase_a_measured_return_time_for_the_unreported_tail() {
+    for (resume, now, scheduled) in [
+        (false, 129_938, true),
+        (true, 129_938, false),
+        (true, 181_281, false),
+        (true, 181_282, true),
+    ] {
+        let mut tx = awaiting_receipt();
+        if resume {
+            tx.resume = crate::media::service::Resume::Serving(1);
+        }
+        tx.network.attempts.publish(1, 4);
+        let originals = tx.recent.back().unwrap().packets.clone();
+        tx.on_packet_sent(Time(1), 10, &originals[0]);
+        tx.on_packet_sent(Time(73_275), 11, &originals[1]);
+        tx.on_feedback_datagram(Time(108_008), &packet_report(10, true, &[]))
+            .unwrap();
+        let nack = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
+        let out = tx.on_feedback_datagram(Time(now), &nack).unwrap();
+        assert_eq!(!out.is_empty(), scheduled, "resume={resume} at={now}");
+    }
+}
+
+#[test]
+fn a_tail_sample_excludes_gaps_and_confirmations_of_retransmissions() {
+    use crate::cc::report::PacketKind;
+    let mut tx = awaiting_receipt();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), None);
+    tx.on_feedback_datagram(Time(90_001), &packet_report(1, true, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(90_000));
+    tx.on_feedback_datagram(Time(91_001), &packet_report(3, false, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 2)), None);
+    assert_eq!(tx.network.attempts.tail_wait((1, 1)), None);
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(90_000));
+    let mut copy = tx.recent.back().unwrap().packets[2].clone();
+    copy.kind = PacketKind::Retransmit;
+    tx.on_packet_sent(Time(92_001), 7, &copy);
+    let last = tx.recent.back().unwrap().packets[3].clone();
+    tx.on_packet_sent(Time(100_001), 8, &last);
+    tx.on_feedback_datagram(Time(220_001), &packet_report(7, true, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(90_000));
+}
+
+#[test]
+fn rising_ack_delays_are_visible_only_after_matching_the_second_original() {
+    let mut tx = awaiting_receipt();
+    tx.on_feedback_datagram(Time(108_008), &packet_report(1, true, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(108_007));
+    tx.on_feedback_datagram(Time(119_472), &packet_report(2, true, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(130_935));
+    tx.on_feedback_datagram(Time(142_631), &packet_report(3, true, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(177_253));
+}

@@ -101,6 +101,7 @@ pub(super) enum Resume {
     Normal,
     Waiting,
     Published(u32),
+    Serving(u32),
 }
 
 impl Resume {
@@ -114,10 +115,13 @@ impl Resume {
     }
 
     pub(super) fn starting(&mut self, first: Option<u32>) -> bool {
-        if matches!(*self,Self::Published(id) if first==Some(id)) {
-            *self = Self::Normal;
-            return true;
+        let Self::Published(id) = *self else {
+            return false;
+        };
+        if first != Some(id) {
+            return false;
         }
-        false
+        *self = Self::Serving(id);
+        true
     }
 }

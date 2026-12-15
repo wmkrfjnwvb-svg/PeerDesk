@@ -70,6 +70,7 @@ pub(super) struct Inventory<'a> {
     pub flight: &'a Flight,
     pub kept: &'a VecDeque<Kept>,
     pub attempts: &'a Attempts,
+    recovering: Option<(u32, u64)>,
 }
 
 impl<'a> Inventory<'a> {
@@ -174,13 +175,19 @@ impl Round {
         if planned.contains(&id) || inventory.attempts.retry(id) == Some(Retry::Queued) {
             return (self.decide(id, None, Reason::RetryQueued), None);
         }
-        match sent {
-            None => (self.decide(id, None, Reason::OriginalQueued), None),
-            Some(at) if self.now.since(at) < self.wait_us => {
-                (self.decide(id, sent, Reason::TooEarly), None)
-            }
-            Some(_) => (self.decide(id, sent, Reason::Schedule), Some(packet)),
+        let Some(at) = sent else {
+            return (self.decide(id, None, Reason::OriginalQueued), None);
+        };
+        let mut d = self.decide(id, sent, Reason::TooEarly);
+        if let Some((_, limit)) = inventory.recovering.filter(|(frame, _)| *frame == id.0) {
+            let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
+            d.wait_us = d.wait_us.max(observed.min(limit));
         }
+        if self.now.since(at) < d.wait_us {
+            return (d, None);
+        }
+        d.reason = Reason::Schedule;
+        (d, Some(packet))
     }
 
     /// 规划只读本轮快照。用局部集合识别同一份回报内的重复请求。
@@ -300,6 +307,12 @@ impl super::MediaSender {
             flight: &self.flight,
             kept: &self.recent,
             attempts: &self.network.attempts,
+            recovering: match self.resume {
+                super::service::Resume::Serving(id) => Some((id, self.cfg.deadline_us)),
+                super::service::Resume::Normal
+                | super::service::Resume::Waiting
+                | super::service::Resume::Published(_) => None,
+            },
         }
     }
 
