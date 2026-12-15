@@ -9,6 +9,8 @@
 
 pub mod admission;
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
+mod arbiter;
+pub use arbiter::FeedbackEffect;
 pub mod budget;
 mod feedback_in;
 mod flight;
@@ -282,9 +284,9 @@ pub struct Outgoing {
 /// 控制数据报中的网络反馈与阶段快照分别结算。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlFeedback {
-    /// Some（即使为空）表示消费了原网络反馈；None 表示只有阶段快照或送达确认。
-    pub network: Option<Vec<Outgoing>>,
-    /// 阶段拒绝不回滚已消费的网络反馈，调用者仍须处理 network。
+    /// 仲裁时区分网络反馈、单独送达确认和纯阶段快照。
+    pub effect: FeedbackEffect,
+    /// 阶段拒绝不回滚已消费的网络反馈，调用者仍须处理 effect。
     pub stage: StageDisposition,
 }
 
@@ -2138,14 +2140,14 @@ impl MediaSender {
         use crate::stage_feedback::{Envelope, CONTROL_FLAG};
         if flags == 0 {
             return Ok(ControlFeedback {
-                network: Some(self.on_feedback_datagram(now, payload)?),
+                effect: FeedbackEffect::Network(self.on_feedback_datagram(now, payload)?),
                 stage: StageDisposition::Absent,
             });
         }
         if flags == reports::DELIVERY_ONLY {
             self.on_delivery_confirmation(now, payload)?;
             return Ok(ControlFeedback {
-                network: None,
+                effect: FeedbackEffect::DeliveryOnly,
                 stage: StageDisposition::Absent,
             });
         }
@@ -2172,7 +2174,10 @@ impl MediaSender {
                 Err(_) => StageDisposition::Rejected,
             }
         };
-        Ok(ControlFeedback { network, stage })
+        Ok(ControlFeedback {
+            effect: network.map_or(FeedbackEffect::StageOnly, FeedbackEffect::Network),
+            stage,
+        })
     }
 
     /// 收到一个反馈数据报。返回要重传的分片。
@@ -5643,6 +5648,33 @@ mod tests {
     }
 
     #[test]
+    fn delivery_only_cancels_queued_retries_without_becoming_a_network_sample() {
+        let (mut tx, _, mut retries) = publish_short_input(false);
+        for retry in &mut retries {
+            retry.kind = PacketKind::Retransmit;
+        }
+        let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+        pacer.push(retries);
+        assert!(!pacer.is_empty());
+        let before = tx.last_observation().unwrap().feedback;
+        let (mut rx, mut schedule) = first_input_report(false, true);
+        let echo = schedule.poll(&mut rx, Time(300_000)).report.unwrap();
+        let receipt = tx
+            .on_control_feedback(
+                Time(390_000),
+                echo.control_flags(),
+                &echo.body,
+                &mut crate::stage_feedback::Latest::default(),
+            )
+            .unwrap();
+        FeedbackEffect::StageOnly.apply(&tx, &mut pacer);
+        assert!(!pacer.is_empty(), "阶段快照无权清队列");
+        receipt.effect.apply(&tx, &mut pacer);
+        assert!(pacer.is_empty(), "送达后不能再交网");
+        assert_eq!(tx.last_observation().unwrap().feedback, before);
+    }
+
+    #[test]
     fn protected_input_receipt_settles_without_erasing_last_loss_sample() {
         let (mut tx, _, _) = publish_short_input(false);
         let (mut rx, mut schedule) = first_input_report(false, true);
@@ -5656,7 +5688,7 @@ mod tests {
         assert!(!tx.awaiting_borrowed_input());
         assert!(!tx.flight.contains(3));
         assert_eq!(tx.last_observation().unwrap().feedback, before);
-        assert!(control.network.is_none());
+        assert_eq!(control.effect, FeedbackEffect::DeliveryOnly);
     }
 
     #[test]

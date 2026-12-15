@@ -27,6 +27,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use peerdesk_core::media::FeedbackEffect;
 use peerdesk_core::sim::Delivery;
 
 /// 共享网络里的一个数据报：属于哪一对，内容。
@@ -1110,23 +1111,25 @@ impl<'a> Pair<'a> {
                 if receipt.is_ok() {
                     self.head_gap.reset();
                 }
-                receipt.map(|_| Vec::new())
+                receipt.map(|_| FeedbackEffect::DeliveryOnly)
             } else {
                 #[cfg(feature = "h264-head-gap")]
                 let history = self.s.temporal.then_some((&mut self.head_gap, header.seq));
                 #[cfg(not(feature = "h264-head-gap"))]
                 let history = None;
-                self.tx.on_numbered_feedback_with(
-                    now,
-                    body,
-                    history,
-                    |decision| {
-                        if before.is_some() {
-                            decisions.push(decision);
-                        }
-                    },
-                    settled,
-                )
+                self.tx
+                    .on_numbered_feedback_with(
+                        now,
+                        body,
+                        history,
+                        |decision| {
+                            if before.is_some() {
+                                decisions.push(decision);
+                            }
+                        },
+                        settled,
+                    )
+                    .map(FeedbackEffect::Network)
             };
             if let (Some(path), Ok(_)) = (&mut self.frame_path, &response) {
                 for frame in self.tx.pending_frames() {
@@ -1140,30 +1143,23 @@ impl<'a> Pair<'a> {
                 for decision in decisions {
                     trace.debug.retry(now, header.seq, decision);
                 }
-                let sample = response
-                    .as_ref()
-                    .ok()
-                    .filter(|_| !confirmation)
+                let network = response.as_ref().ok().and_then(FeedbackEffect::network);
+                let sample = network
                     .and_then(|_| self.tx.last_observation())
                     .map(|o| o.feedback);
-                trace.receipts.processed(
-                    now,
-                    header.seq,
-                    oldest,
-                    response.as_deref().unwrap_or_default(),
-                );
+                trace
+                    .receipts
+                    .processed(now, header.seq, oldest, network.unwrap_or_default());
                 trace
                     .debug
                     .feedback(now, header.seq, control, &self.tx, sample);
             }
-            let Ok(again) = response else {
+            let Ok(effect) = response else {
                 self.profile.stop(Part::Control, controlling);
                 return Ok(());
             };
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
-            let tx = &self.tx;
-            self.pacer.retain(|o| tx.wanted(o));
-            self.pacer.push_front(again);
+            effect.apply(&self.tx, &mut self.pacer);
             self.profile.stop(Part::Control, controlling);
             self.send(net)?;
             if self.trace_events {

@@ -96,7 +96,7 @@ fn stage_route_is_authorized_once_and_does_not_consume_network_or_retime_duplica
     assert_eq!(
         result,
         ControlFeedback {
-            network: None,
+            effect: FeedbackEffect::StageOnly,
             stage: StageDisposition::Accepted
         }
     );
@@ -166,7 +166,7 @@ fn combined_control_consumes_real_assembly_ack_like_the_original_route() {
         )
         .unwrap();
     assert_eq!(result.stage, StageDisposition::Accepted);
-    assert_eq!(result.network, Some(expected));
+    assert_eq!(result.effect, FeedbackEffect::Network(expected));
     assert!(!combined.key_pending() && !original.key_pending());
     assert_eq!(
         (combined.rate_bps(), combined.stats(), combined.in_flight()),
@@ -211,7 +211,8 @@ fn rejected_stage_keeps_real_nack_outgoing_and_invalid_network_never_commits_sta
     assert_eq!(result.stage, StageDisposition::Rejected);
     assert!(
         result
-            .network
+            .effect
+            .network()
             .unwrap()
             .iter()
             .any(|o| o.kind == PacketKind::Retransmit && o.fragment == Some((id.frame, 1))),
@@ -246,7 +247,7 @@ fn unwrapped_control_is_exactly_the_original_legacy_and_report_parser() {
         assert_eq!(
             result,
             ControlFeedback {
-                network: Some(expected),
+                effect: FeedbackEffect::Network(expected),
                 stage: StageDisposition::Absent
             }
         );

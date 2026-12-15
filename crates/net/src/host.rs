@@ -766,14 +766,15 @@ impl Accepted {
                                     if result.stage == peerdesk_core::media::StageDisposition::Rejected {
                                         bad_datagrams = bad_datagrams.saturating_add(1);
                                     }
-                                    if let Some(again) = result.network {
+                                    let network = result.effect.network().is_some();
+                                    if network {
                                         if let Some(j) = &journal {
                                             j.feedback(link.now(), &media);
                                             j.measures(&mut media);
                                         }
-                                        // 阶段快照拒绝也不能吞掉已消费网络反馈产生的重传。
-                                        pacer.retain(|o| media.wanted(o));
-                                        pacer.push_front(again);
+                                    }
+                                    result.effect.apply(&media, &mut pacer);
+                                    if network {
                                         if let Err(e) = send_paced(&link, &mut pacer, pacing, &mut media) {
                                             break e.to_string();
                                         }

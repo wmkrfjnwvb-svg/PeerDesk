@@ -181,7 +181,7 @@ impl Pacer {
     }
 
     /// 重传的分片插到队首（按原顺序）。
-    pub fn push_front(&mut self, out: Vec<Outgoing>) {
+    pub(crate) fn push_front(&mut self, out: Vec<Outgoing>) {
         for o in out.into_iter().rev() {
             self.queue.push_front(o);
         }
@@ -205,7 +205,7 @@ impl Pacer {
     }
 
     /// 只留下 `keep` 说还要发的包（丢掉已经有定论的帧的包），返回丢了几个。
-    pub fn retain(&mut self, mut keep: impl FnMut(&Outgoing) -> bool) -> usize {
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Outgoing) -> bool) -> usize {
         let before = self.queue.len();
         self.queue.retain(|o| keep(o));
         before - self.queue.len()
