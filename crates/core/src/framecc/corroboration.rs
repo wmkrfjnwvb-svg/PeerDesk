@@ -86,7 +86,7 @@ impl Corroboration {
             {
                 Some((media_bps, confirmed))
             }
-            _ => None,
+            Self::Unknown | Self::Unverified(_) | Self::Measured { .. } => None,
         }
     }
 
@@ -151,7 +151,7 @@ impl Corroboration {
             Self::Measured {
                 ceiling: Some(cap), ..
             } if self.current(now) => pace.min(cap.max(capacity)),
-            _ => pace,
+            Self::Unknown | Self::Unverified(_) | Self::Measured { .. } => pace,
         }
     }
 }
