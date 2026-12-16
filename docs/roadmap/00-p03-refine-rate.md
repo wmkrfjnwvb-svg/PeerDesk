@@ -108,7 +108,7 @@ cargo run --release --locked -p peerdesk-e2e --example trace --features h264-hea
 python3 -B scripts/refine_receipt.py "$out/growth" > "$out/growth-joined.csv"
 ```
 
-诊断用 [causal.patch.gz](evidence/2026-12-14/05719/refine/causal.patch.gz) 存在本文所在的分支，先保存到工作树外。补丁仅供回放。整场版使用[另一份补丁](evidence/2026-12-14/05719/refine/all-bursts.patch.gz)，在另一个干净工作树中运行相同构建命令，无须设置环境变量。
+诊断用 [causal.patch.gz](evidence/2026-12-14/05719/refine/causal.patch.gz) 已随本文归档，先保存到工作树外。补丁仅供回放。整场版使用[另一份补丁](evidence/2026-12-14/05719/refine/all-bursts.patch.gz)，在另一个干净工作树中运行相同构建命令，无须设置环境变量。
 
 ```bash
 gzip -dc "$patchdir/causal.patch.gz" | git apply -
@@ -186,7 +186,7 @@ measures.csv 保留未采用和过期记录。probe 区分帧号和探测组号�
 
 ### 复验两版
 
-分别在干净的 1eb80b7 工作树应用 [input 补丁](evidence/2026-12-14/05719/burst-input/input-from-1eb80b7.patch.gz)或 [fresh 补丁](evidence/2026-12-14/05719/burst-fresh/fresh-from-1eb80b7.patch.gz)，每份均含限成本改动。也可以直接使用 `codex/h264-p03-rate-guard` 工作树复验第二版，跳过解压应用这一步。
+分别在干净的 1eb80b7 工作树应用 [input 补丁](evidence/2026-12-14/05719/burst-input/input-from-1eb80b7.patch.gz)或 [fresh 补丁](evidence/2026-12-14/05719/burst-fresh/fresh-from-1eb80b7.patch.gz)，每份均含限成本改动。
 
 ```bash
 gzip -dc "$patchdir/fresh-from-1eb80b7.patch.gz" | git apply -

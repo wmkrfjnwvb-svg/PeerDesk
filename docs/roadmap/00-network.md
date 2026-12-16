@@ -4,7 +4,7 @@
 
 ## 新数据交接
 
-2026-12-13 · 来源分支 `v1-codex-sim-data`。测量分支 `v1-codex-sim-replay` 的[完整观测、复现输入与复验步骤](../../crates/e2e/bench/mmsys-startup/observations/replay-4fc78650/README.md)已归档，测量提交 `4fc78650`。未调整算法、默认场景或门槛。
+2026-12-13 · 数据来源提交 `4b589570`。`ecdb9a86` 的[完整观测、复现输入与复验步骤](../../crates/e2e/bench/mmsys-startup/observations/replay-4fc78650/README.md)已归档，测量提交 `4fc78650`。未调整算法、默认场景或门槛。
 
 - 启动 400 场中首图达到 36 dB 为 0 场，3 秒内 1 场，10 秒内 62 场。全部 4,016 种启动输入中，3 秒内有 10 场达到 36 dB，10 秒内有 835 场。另存[六个清晰后回落的输入](../../crates/e2e/bench/mmsys-startup/observations/replay-4fc78650/README.md#六个清晰后回落的输入)，保留 6,716 个窗口的映射。独立留出集未动。
 - 默认 130 场、190 行与历史观测一致，启动和办公仍缺测。与 08 相比 144 场指纹一致，较冻结基准仍有 110 场、798 项退化。
@@ -116,7 +116,7 @@ python3 -I scripts/test_mmsys_start400.py
 
 ## 工作记录
 
-2026-12-12，分支 `v1-codex-mmsys`。
+2026-12-12，提交 `d8f70ed3`。
 
 |提交|可核对的改动|
 |---|---|

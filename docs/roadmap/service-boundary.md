@@ -1,6 +1,6 @@
 # S · 自建服务兼容与可选扩展
 
-> 2026-12-12 的规划快照，来源为 `plan/peerdesk-hd-and-services`。用于查阅设计依据。当前合入状态见[分支总表](../BRANCHES.md)，验收顺序见[交接](integration.md)。
+> 2026-12-12 的规划快照，来源提交 `3c93dfda`。当前合入状态和验收顺序见[集成记录](integration.md)。
 
 ## S0　锁定自建能力
 

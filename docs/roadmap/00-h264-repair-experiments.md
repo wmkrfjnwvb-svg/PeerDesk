@@ -35,7 +35,7 @@ flowchart TD
 |实验提交|与上一版本的差异|退步项|冻结次数|总字节|未覆盖变化|
 |---|---|---:|---:|---:|---:|
 |[主对照](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/7ebd23e5)|原始 H.264|0|77|75,024,407|62|
-|[3133eb7](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/codex/h264-input-protection)|在 `914fbb6` 上用分片时最近丢包和实际原片数估计纠错|97|83|74,528,537|47|
+|[3133eb7](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/3133eb7ca42afc4cd1d233ad618c400d3eab90ca)|在 `914fbb6` 上用分片时最近丢包和实际原片数估计纠错|97|83|74,528,537|47|
 |[1df476b](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/1df476b)|首次变化前要求紧邻旧帧的肯定回执|4|77|74,735,186|47|
 |[748d693](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/748d693)|RS 仅差一片时不再等整轮补发|1|77|74,808,698|44|
 |[4696a08](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/4696a08)|试验按同份报告中的缺口统计已发足的补片，未沿用|1|77|74,816,139|46|

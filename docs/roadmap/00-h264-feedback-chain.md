@@ -1,6 +1,6 @@
 # P0.3　从发送证据到参考恢复
 
-以 `4c7e0fc` 的[模块读写约定](00-h264-ownership.md)为起点，代码在 `codex/h264-p03-link-evidence`，本轮验收对象为 `7aebb4b`。软件 H.264，控制线路 ms-05719，主对照 v1-codex@7ebd23e5，历史冻结表单列。没有调整阈值、冻结表、协议、其他编解码器或服务端。
+以 `4c7e0fc` 的[模块读写约定](00-h264-ownership.md)为起点，本轮验收对象为 `7aebb4b`。软件 H.264，控制线路 ms-05719，主对照 v1-codex@7ebd23e5，历史冻结表单列。没有调整阈值、冻结表、协议、其他编解码器或服务端。
 
 ## 一条迟到请求为什么能越过送达结算
 
@@ -113,7 +113,7 @@ bash "$u/replay.sh"
 `verify.py` 验证四组逐列等价的结果、超时身份、分组、计费和交叉差距。original、ingress、ledger、current 分别取自 4c7e0fc、f7fd65a、70a604a、f0510af。完整复跑还会比较 7aebb4b 与 70a604a 的 [144 份轨迹摘要](evidence/2026-12-14/05719/feedback-chain/traces.csv)，并以实际运行重新生成事件表和 12 场负对照。只排除批量运行的 wall_ms 和编码日志中 setup_us、first_us、retry_us 三个实机耗时。保留仿真时钟、输入、事件顺序、内容指纹和所有计费。复跑使用提交自带的原始世界。不得把负对照作为发布输入。
 ## 分构建验收与交接
 
-入口为[全量分组复算](evidence/2026-12-14/05719/feedback-chain/suite.py)和[静止前景实验](00-h264-stationary-band.md)。本分支未合入 v1-codex。不要把实验开关的历史成绩用于默认客户端。
+入口为[全量分组复算](evidence/2026-12-14/05719/feedback-chain/suite.py)和[静止前景实验](00-h264-stationary-band.md)。本页记录仅对应表中提交。不要把实验开关的历史成绩用于默认客户端。
 
 |运行|逐项对 v1 退 / 进|历史冻结退步|校验|
 |---|---:|---:|---|

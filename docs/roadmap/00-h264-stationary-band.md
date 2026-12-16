@@ -1,6 +1,6 @@
 # P0.3　窗口移动时，遮挡里哪些像素可以保留
 
-**仿真代码 [310367b](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/310367b2469836b08762388b744a953cc1047dc1)**，分支 `codex/h264-p03-link-evidence`。仅软件 H.264 双端同步 RGB 仿真。新能力需要同时启用 `--temporal` 和 `h264-stationary-band`。未接入客户端、服务端或线上握手。默认不发送扩展标记。基准、发包、恢复策略、阈值和画质门槛均保持原样。
+**仿真代码 [310367b](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/310367b2469836b08762388b744a953cc1047dc1)**。以下记录仅涉及当时的软件 H.264 双端同步 RGB 仿真。新能力需要同时启用 `--temporal` 和 `h264-stationary-band`。未接入客户端、服务端或线上握手。默认不发送扩展标记。基准、发包、恢复策略、阈值和画质门槛均保持原样。
 
 ## 首个可以单独纠正的偏差
 

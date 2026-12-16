@@ -1,6 +1,6 @@
 # P0.3 · 第 309 帧的补片与第 199 帧的等待
 
-研究分支 `codex/p03-flight-admission`，起点 `v1-codex@21e7050a`。软件 OpenH264，ms-05729 种子 4，世界 `1e6802d059e9f2e4`。目标是整场最长等待下降，其他严格指标逐项不退。沿用[横带归档](evidence/2026-12-14/05719/feedback-chain/band/trial-144.csv)和[冻结表](../../crates/e2e/bench/ms144/baseline.csv)，没有重新生成对照。
+研究起点为 `v1-codex@21e7050a`，发送仲裁的复验提交为 `9423b98`，已合入[测试版 451261a8](build-451261a.md)。软件 OpenH264，ms-05729 种子 4，世界 `1e6802d059e9f2e4`。目标是整场最长等待下降，其他严格指标逐项不退。沿用[横带归档](evidence/2026-12-14/05719/feedback-chain/band/trial-144.csv)和[冻结表](../../crates/e2e/bench/ms144/baseline.csv)，没有重新生成对照。
 
 ## 同一个世界里有两条不同的时间线
 

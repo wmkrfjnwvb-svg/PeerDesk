@@ -1,6 +1,6 @@
 # 08 仅观看交接 · 2026-12-13
 
-**已合并到 `v1-codex`，尚未重新打包。** 合入前主线 `5f87e529`，来源 [v1-codex-accept-view](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/v1-codex-accept-view) 的 `3b64377a`，功能代码固定在 [fc284b47](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/fc284b478e535b7d65fe229d19180d4e27d8eb00)。原分支保留。已交付的 `15ba745` 桌面包不含此功能。
+**已合并到 `v1-codex`，已包含在[测试版 451261a8](build-451261a.md)。** 合入前主线 `5f87e529`，来源提交 [3b64377a](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/3b64377a2d308bf61aeb7e989b115f5ce1388b92)，功能代码固定在 [fc284b47](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/fc284b478e535b7d65fe229d19180d4e27d8eb00)。早期的 `15ba745` 桌面包不含此功能。
 
 ### 合并依据
 
@@ -47,4 +47,4 @@ python3 -I scripts/paired-compare.py crates/e2e/bench/ms144/baseline.csv "$d/vie
 1. 桌面双窗口按住修饰键切换、快速暂停恢复、复制后重连，检查无卡键、无迟到的复制或上传。被控端分别测试取消、确认、关闭监听、独立服务接管与旧端连接。
 2. Android 与 iOS 分别用临时密码连接，按住拖动时切换、断网重连。核对握手确认前无输入，受限后仍能缩放，旧会话事件不会越过权限变更。
 3. 在合入历史修复时检查共同改动的 20 个文件。`3d552ee3` 已抽取部分通用测试，重点核对剪贴板写入返回值、网络授权、文件回环、移动端断言与 UI 资源。不得整文件覆盖。复跑 `cargo test --locked -p peerdesk-core --test compat` 及 `cargo test --locked -p peerdesk-net --test quiet --test misbehave`、覆盖率、默认 E2E 和双基准仿真。
-4. 若出现受限操作可执行、卡键或跨连接事件泄漏，停止发布，按合并提交的第一父版本 `5f87e529` 复现并定位。保留原分支和合并记录。
+4. 若出现受限操作可执行、卡键或跨连接事件泄漏，停止发布，按合并提交的第一父版本 `5f87e529` 复现并定位。保留复验和合并记录。

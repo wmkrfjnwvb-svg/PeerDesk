@@ -101,7 +101,7 @@ flowchart LR
 
 ## 复验和交接
 
-在分支 codex/h264-p03-link-evidence 使用 [25cdf7f](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/25cdf7fd7d01aa4a02ce31dec3b6e1d24ed7ca2f) 的追踪构建与本页归档脚本。尚未合入 v1-codex。接[单场、慢速、单点干预和 12 场命令](00-h264-function-trace.md)，其中 run/current 为 s1 至 s12。浅克隆需要取全指定提交。目录必须是新建的，脚本会拒绝覆盖。历史包观察和抽签干预都只写临时副本。
+使用 [25cdf7f](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/25cdf7fd7d01aa4a02ce31dec3b6e1d24ed7ca2f) 的追踪构建与本页归档脚本。追踪工具已合入 `v1-codex`。接[单场、慢速、单点干预和 12 场命令](00-h264-function-trace.md)，其中 run/current 为 s1 至 s12。浅克隆需要取全指定提交。目录必须是新建的，脚本会拒绝覆盖。历史包观察和抽签干预都只写临时副本。
 
 ~~~bash
 set -eu
@@ -115,7 +115,7 @@ python3 -B "$proof/cursor.py" "$run/exchange" "$run/check11"
 python3 -B "$proof/repair_audit.py" "$run/current" "$run/exchange/recheck" "$run/check11"
 ~~~
 
-默认版可另编译 peerdesk-e2e 的 trace 示例，不带实验开关。按同一世界用 --encode --departures 生成十二份日志，分别比较 pacing.csv、arrivals.csv、feedback.csv。12 个默认指纹均与本分支原 144 场默认结果一致。相对 v1 回放其中 7 个指纹有已知差异，见[此前核对的 54 场](00-h264-feedback-chain.md)。种子 11 默认指纹 bd636ad9a9394348 与 v1 一致。
+默认版可另编译 peerdesk-e2e 的 trace 示例，不带实验开关。按同一世界用 --encode --departures 生成十二份日志，分别比较 pacing.csv、arrivals.csv、feedback.csv。12 个默认指纹均与当时的 144 场默认结果一致。相对 v1 回放其中 7 个指纹有已知差异，见[此前核对的 54 场](00-h264-feedback-chain.md)。种子 11 默认指纹 bd636ad9a9394348 与 v1 一致。
 
 - 完整工作区按仓库脚本运行 `bash scripts/coverage.sh --no-clean --locked --no-fail-fast`，测试结果汇总 2,450 通过、0 失败、18 忽略。计入范围的 97,483 行中漏 968 行，覆盖率 99.01%。沿用脚本原排除范围，E2E 和平台实机另算。首次因缺少 ALSA 开发库未进入测试，补齐后重跑通过。
 - 追踪构建核心库 687 通过。默认 E2E 库 123 通过、3 忽略，集成 17 通过、1 忽略，另跑该 Wi-Fi 忽略用例通过。trace 示例 6 通过。未做跨平台实机、持续集成或打包。

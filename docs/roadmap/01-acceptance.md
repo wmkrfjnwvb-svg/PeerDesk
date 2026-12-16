@@ -1,6 +1,6 @@
 # 01 进程守护、崩溃摘要与锁屏恢复
 
-**已合并到 `v1-codex`，尚未打包或完成三端锁屏实测。** 合入前为 [08 仅观看](08-acceptance.md) 的 `95a1819d`。来源为 [v1-codex-accept-recovery 的 18401c95](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/18401c954e44fbc7ff324a37e5db9fa6687d589c)。本次合并额外处理了快速切回原会话、进程状态查询失败、自建服务器配置异常和启动权限报错。旧测试包 `15ba745` 没有这些改动。
+**已合并到 `v1-codex`，已包含在[测试版 451261a8](build-451261a.md)，三端锁屏仍待实测。** 合入前为 [08 仅观看](08-acceptance.md) 的 `95a1819d`。来源为 [18401c95](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/18401c954e44fbc7ff324a37e5db9fa6687d589c)。本次合并额外处理了快速切回原会话、进程状态查询失败、自建服务器配置异常和启动权限报错。旧测试包 `15ba745` 没有这些改动。
 
 ## 可以期待的行为
 

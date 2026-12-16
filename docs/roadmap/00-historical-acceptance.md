@@ -1,17 +1,17 @@
 # 主线历史修复交接 · 2026-12-13
 
-**原来失败的 9 项在候选上已通过，严格验收仍未通过。** 代码在 [v1-codex-accept-green-combined](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/v1-codex-accept-green-combined)，复验版本 [908b0e90](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/908b0e90de3b900e484c18c11eed11b8549ed03c)，基于 `v1-codex` 的 `dcc89f41`。**[08 仅观看](08-acceptance.md)已单独合入主线。** 本页的修复候选未包含 08，主线未合入本候选。接手时请直接使用合并候选，避免重复摘取下表中的提交。
+**原来失败的 9 项在候选上已通过，严格验收仍未通过。** 代码在 [e57fab33](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/e57fab333f5a2c88ac600988028905a5f954abdf)，复验版本 [908b0e90](https://github.com/wmkrfjnwvb-svg/PeerDesk/tree/908b0e90de3b900e484c18c11eed11b8549ed03c)，基于 `v1-codex` 的 `dcc89f41`。**[08 仅观看](08-acceptance.md)已单独合入主线。** 本页的修复候选未包含 08，主线未合入本候选。复查本页实验时直接使用 `908b0e90`。当前主线结果见[开发交接](../HANDOFF.md)。
 
-## 哪些分支要保留
+## 候选的组成与对照
 
-|分支|代码提交|用途与去向|
+|研究内容|代码提交|用途与去向|
 |---|---|---|
-|v1-codex-accept-green|`cf5c6d35`|已进候选。区分整帧回执与控制确认，约束升档证据。首帧在发送前回解核验亮度，按交付节奏发送，修复静止文字残留。[原始失败和首图实测](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/908b0e90de3b900e484c18c11eed11b8549ed03c/docs/roadmap/00-historical-green.md) · [窄带与 75 场](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/908b0e90de3b900e484c18c11eed11b8549ed03c/docs/roadmap/00-startup-service.md)|
-|v1-codex-accept-green-reference|`01f57c20`|已进候选。根据原片和校验片实发记录，找出阻塞 H.264 解码的参考帧|
-|v1-codex-accept-green-timeout|`a054ea9b`|已进候选。预估下一轮反馈和修复包的到达时刻。过期参考帧不抢占接收端的当前请求。[六场反例及修复](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/908b0e90de3b900e484c18c11eed11b8549ed03c/docs/roadmap/00-loss-chain.md)|
-|v1-codex-accept-green-coverage|`3d552ee3`|已进候选。补充通用剪贴板、文件、移动端和真实 H.264 回环测试。复用了 08 的部分通用测试，保留主线接口与权限行为。[覆盖率历史](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/908b0e90de3b900e484c18c11eed11b8549ed03c/docs/roadmap/00-historical-coverage.md)|
-|v1-codex-accept-green-probe|`5a347691`|独立探测实验，逐项比较未过，未纳入候选。仅供定位和对照|
-|v1-codex-accept-green-combined|`908b0e90`|上述四条已纳入分支的共同复验点。保留全部分支，暂不合入开发主线|
+|控制确认与首图|`cf5c6d35`|已进候选。区分整帧回执与控制确认，约束升档证据。首帧在发送前回解核验亮度，按交付节奏发送，修复静止文字残留。[原始失败和首图实测](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/908b0e90de3b900e484c18c11eed11b8549ed03c/docs/roadmap/00-historical-green.md) · [窄带与 75 场](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/908b0e90de3b900e484c18c11eed11b8549ed03c/docs/roadmap/00-startup-service.md)|
+|参考帧定位|`01f57c20`|已进候选。根据原片和校验片实发记录，找出阻塞 H.264 解码的参考帧|
+|修复时限|`a054ea9b`|已进候选。预估下一轮反馈和修复包的到达时刻。过期参考帧不抢占接收端的当前请求。[六场反例及修复](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/908b0e90de3b900e484c18c11eed11b8549ed03c/docs/roadmap/00-loss-chain.md)|
+|补充测试|`3d552ee3`|已进候选。补充通用剪贴板、文件、移动端和真实 H.264 回环测试。复用了 08 的部分通用测试，保留主线接口与权限行为。[覆盖率历史](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/908b0e90de3b900e484c18c11eed11b8549ed03c/docs/roadmap/00-historical-coverage.md)|
+|独立探测|`5a347691`|独立探测实验，逐项比较未过，未纳入候选。仅供定位和对照|
+|合并候选|`908b0e90`|前四项的共同复验点。该版未整体合入主线|
 
 主要代码在 `crates/core/src/media.rs`、同目录 `media/{first_flight,early_reports,reference_pair,timeout_repair}.rs` 和 `crates/media/src/verified_idr.rs`。发送端只能读协议反馈和本地测量，不能读仿真轨迹的未来带宽或丢包。
 
