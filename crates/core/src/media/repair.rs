@@ -171,6 +171,17 @@ impl Round {
                 .allowance_bytes
                 .min(path.bytes_in(path.recovery_us()).max(1));
         }
+        #[cfg(feature = "network-trace")]
+        diag::event("repair.window", TraceKey::None, || {
+            format!(
+                "tail={} queue_us={} deadline_us={} service_us={} allowance_bytes={}",
+                round.tail.is_some(),
+                path.queue_us(),
+                path.deadline_us,
+                path.recovery_us(),
+                round.allowance_bytes
+            )
+        });
         round
     }
 

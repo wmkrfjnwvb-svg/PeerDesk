@@ -154,3 +154,23 @@ fn admission_trace_identifies_when_only_a_request_keeps_a_frame_charged() {
     assert!(charges[2].contains("request_only=false"));
     assert!(charges[2].contains("charged_bytes=0"));
 }
+
+#[test]
+fn a_repair_trace_reports_the_actual_shortened_service_window() {
+    for (confirmed, window_us) in [(true, 24_891), (false, 40_000)] {
+        let log = Rc::new(Journal::default());
+        let allowance = network::observe(TraceId(42), log.clone(), || {
+            let mut tx = lifecycle::tail_sender(confirmed);
+            tx.cfg.deadline_us = 60_000;
+            tx.on_feedback_datagram(Time(236_072), &lifecycle::advancing_report())
+                .unwrap();
+            tx.rate_bps() * window_us / 8_000_000
+        });
+        let rows = log.0.borrow();
+        let entry = rows.iter().find(|r| r.0 == "repair.window").unwrap();
+        assert!(entry.1.contains(&format!("tail={confirmed}")));
+        assert!(entry.1.contains("queue_us=4109"));
+        assert!(entry.1.contains("deadline_us=60000"));
+        assert!(entry.1.contains(&format!("allowance_bytes={allowance}")));
+    }
+}

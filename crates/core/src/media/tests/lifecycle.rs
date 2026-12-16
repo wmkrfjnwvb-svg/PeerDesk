@@ -452,7 +452,7 @@ fn a_report_can_request_an_ancestor_but_measure_a_newer_frame() {
     }
 }
 
-fn tail_sender(corroborated: bool) -> MediaSender {
+pub(super) fn tail_sender(corroborated: bool) -> MediaSender {
     let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
     tx.set_reports(true);
     tx.enable_stage_timing();
@@ -479,7 +479,7 @@ fn tail_sender(corroborated: bool) -> MediaSender {
     tx
 }
 
-fn advancing_report() -> Vec<u8> {
+pub(super) fn advancing_report() -> Vec<u8> {
     let report = ArrivalReport {
         base_seq: 35,
         arrivals: (0..11).map(|i| Some(Time(200_000 + 1_875 * i))).collect(),
