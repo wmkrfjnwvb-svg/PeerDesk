@@ -115,6 +115,18 @@ impl SendBudget {
 }
 
 impl super::MediaSender {
+    /// 探测独占出口时，可以在包串结束前准备一帧，前提是下个编码时刻前能发完探测。
+    /// 已有媒体或补片时保持采集时钟的排队上限。两种情况均保留完整预留。
+    #[must_use]
+    pub fn pacer_busy(&self, grant: SendBudget, pacing: bool) -> bool {
+        let fps = if grant.reserved.media_bytes() == 0 {
+            self.fps()
+        } else {
+            self.cfg.fps
+        };
+        grant.busy(self.pacing_bps(pacing), 1_000_000 / u64::from(fps.max(1)))
+    }
+
     #[must_use]
     pub fn send_budget(&self, pacer: &crate::pacer::Pacer) -> SendBudget {
         let rate = self.rate_bps();

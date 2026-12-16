@@ -713,11 +713,10 @@ impl<'a> Pair<'a> {
         } else {
             self.tx.expire_unacked(now);
         }
-        let frame_us = 1_000_000 / u64::from(self.s.fps.max(1));
         use peerdesk_core::media::admission::{Block, Decision};
         let demand = self.tx.frame_demand(self.pending);
         let allocation = self.tx.send_budget(&self.pacer);
-        let pacer_busy = allocation.busy(self.tx.pacing_bps(self.pacing), frame_us);
+        let pacer_busy = self.tx.pacer_busy(allocation, self.pacing);
         let slot = self
             .tx
             .request_frame(now, demand.wanted(), self.encoding.busy(), pacer_busy);

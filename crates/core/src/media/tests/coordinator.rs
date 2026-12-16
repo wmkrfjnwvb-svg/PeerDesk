@@ -309,6 +309,39 @@ fn when_the_link_is_still_queued_after_expiry_restart_at_the_sustainable_rate() 
 }
 
 #[test]
+fn only_a_probe_without_queued_media_can_share_the_adaptive_encoder_interval() {
+    let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+    let mut pacer = Pacer::new(Time::ZERO);
+    pacer.push_probe(ProbeCluster {
+        id: 7,
+        target_bps: 1_000_000,
+        packets: 8,
+    });
+    // 5 个探测包需要 48 ms。采集每 33 ms 一次，编码已降到每 66 ms 一帧。
+    assert_eq!(pacer.dispatch(Time::ZERO, 500_000).packets.len(), 1);
+    assert_eq!(pacer.dispatch(Time(19_200), 500_000).packets.len(), 2);
+    let grant = tx.send_budget(&pacer);
+    assert!(tx.pacer_busy(grant, true));
+    tx.governor = FpsGovernor::new(15);
+    assert!(!tx.pacer_busy(grant, true));
+    assert_eq!(grant.reserved.wire_bytes(), 6000);
+    pacer.push(vec![Outgoing {
+        flags: 0,
+        body: vec![1; 32],
+        kind: PacketKind::Media,
+        fragment: Some((1, 0)),
+    }]);
+    assert!(tx.pacer_busy(tx.send_budget(&pacer), true));
+    let mut longer = Pacer::new(Time::ZERO);
+    longer.push_probe(ProbeCluster {
+        id: 8,
+        target_bps: 1_000_000,
+        packets: 7,
+    });
+    assert!(tx.pacer_busy(tx.send_budget(&longer), true));
+}
+
+#[test]
 fn a_probe_uses_its_dispatch_clock_when_deciding_whether_to_encode() {
     let tx = awaiting_receipt();
     let mut pacer = Pacer::new(Time(625_000));
