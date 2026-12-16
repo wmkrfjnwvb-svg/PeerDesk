@@ -8,7 +8,7 @@
 
 - [无人值守设计 §7](../research/G-unattended.md#7-关闭退到托盘和进程守护2026-11-27) 和 `crates/client/src/autostart.rs` 已把图形进程交给操作系统或同一程序的 `guard` 子命令。macOS 用 launchd 限制启动间隔。Windows 和没有 systemd 用户实例的 Linux 用 `guard.rs` 逐次延长等待，最长 60 秒。Windows 无人值守服务另有代理监管逻辑，见 `unattended.rs`。
 - Linux 用户单元已有 `Restart=on-failure` 和 5 秒等待。单元未指定启动频率上限，能否停止连续重启取决于本机默认值。反复启动可能持续抢占桌面和磁盘。沿用现有管理器即可，无需新增进程、安装方式或权限。
-- [指标报告设计 §4–5](../research/O-metrics-report.md) 要求共用诊断开关并去掉报告中的地址。旧代码在恢复时读取两份滚动日志，将末尾最多 256 KiB 和崩溃原因一起上传。自建地址解析失败时还可能改发官方服务器。任意错误文字可能包含路径、口令和令牌，故上报字段从源头限定。
+- [指标报告设计 §4–5](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/O-metrics-report.md) 要求共用诊断开关并去掉报告中的地址。旧代码在恢复时读取两份滚动日志，将末尾最多 256 KiB 和崩溃原因一起上传。自建地址解析失败时还可能改发官方服务器。任意错误文字可能包含路径、口令和令牌，故上报字段从源头限定。
 
 ## 恢复行为
 

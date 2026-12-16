@@ -4,7 +4,7 @@
 
 ## 调研
 
-[框架研究](../research/L-framework.md) 将码率上限、大帧时限、帧率档位集中到内容策略。[帧率研究](../research/P-fps-bitrate.md) 讨论了超预算时让画质或帧率的代价。[硬件编码记录](../research/H-hw-encoder-quality.md) 中 Quick Sync 曾经只用掉部分预算。界面只能承诺选择偏好，实际字节、清晰度和延迟还取决于内容、编码器和网络。
+[框架研究](../research/L-framework.md) 将码率上限、大帧时限、帧率档位集中到内容策略。[帧率研究](../research/P-fps-bitrate.md) 讨论了超预算时让画质或帧率的代价。[硬件编码记录](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/H-hw-encoder-quality.md) 中 Quick Sync 曾经只用掉部分预算。界面只能承诺选择偏好，实际字节、清晰度和延迟还取决于内容、编码器和网络。
 
 ## 设计
 

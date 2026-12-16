@@ -6,7 +6,7 @@
 
 - [日常与设计模式](09-design-mode.md)、[画质和模式协商](04-viewer-quality.md)与[本机画质](04-quality.md)说明，限制到 30 fps 可能增加每次更新的预算。每帧多花的字节能否改善细线仍需看解码像素。这里保持自动画质，把模式作为配对差异。
 - [静止文字边缘的实测](02-static-detail.md)发现最终请求 QP12 时部分旧块仍未重建。沿用 `crates/e2e/tests/static_refine_pixels.rs` 独立低 QP 关键帧的对照思路，给测试图专门定义文字、彩色边缘和灰阶区域。
-- `crates/media/src/color.rs` 的 `rgb_to_i420` 每 2×2 像素只保留一对色差值。软件解码的 `crates/media/src/lib.rs` 第 2680 行起把 I420 交给 NV12，`crates/core/src/frame.rs` 的 `Picture::to_screen` 可在 CPU 上重建 RGB。[AVC444 调研第 3 节](../research/industry-lowlatency-hevc-avc444.md)记录了额外传送色度的代价。本项没有增加色度通道，单独量采样引起的误差。
+- `crates/media/src/color.rs` 的 `rgb_to_i420` 每 2×2 像素只保留一对色差值。软件解码的 `crates/media/src/lib.rs` 第 2680 行起把 I420 交给 NV12，`crates/core/src/frame.rs` 的 `Picture::to_screen` 可在 CPU 上重建 RGB。[AVC444 调研第 3 节](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/industry-lowlatency-hevc-avc444.md)记录了额外传送色度的代价。本项没有增加色度通道，单独量采样引起的误差。
 - [传输分辨率上限](05-resolution.md)区分普通视口提示和实际尺寸上限。测试使用 `ViewLimit` 的 720p 请求，观察每帧实际宽高。与[桌面档位回放](00-mode-matrix.md)一样，推进源画面和发送画面采用两个时钟。
 
 ## 场景和判据

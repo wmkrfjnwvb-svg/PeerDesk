@@ -4,7 +4,7 @@
 
 ## 调研
 
-[H.264 日志复盘](../research/2026-12-12-h264-log-replay.md) 中，S006 已到 QP 12 时仍只有 720×450。S014 恢复原尺寸后仍可能损失细节。单看 QP 或分辨率都无法判断设计稿的显示质量。[帧率研究](../research/P-fps-bitrate.md) 说明同样的可用带宽需要在画面更新频率和单帧字节之间权衡。
+[H.264 日志复盘](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/2026-12-12-h264-log-replay.md) 中，S006 已到 QP 12 时仍只有 720×450。S014 恢复原尺寸后仍可能损失细节。单看 QP 或分辨率都无法判断设计稿的显示质量。[帧率研究](../research/P-fps-bitrate.md) 说明同样的可用带宽需要在画面更新频率和单帧字节之间权衡。
 
 ## 设计
 

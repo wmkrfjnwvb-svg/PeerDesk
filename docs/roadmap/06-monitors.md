@@ -10,7 +10,7 @@
 
 ## 研究依据与发现
 
-- [桌面标配计划 S2](../research/O-standard-plan.md)要求默认主屏、控制端工具条选屏、切换后出关键帧、按平台验收。[工具条设计](../design/peerdesk/pages/remote-toolbar.md)规定多屏时显示切换入口。此次核对了仓库资料与实际源码，没有把竞品宣传或本机合成画面当作实机测试。
+- [桌面标配计划 S2](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/O-standard-plan.md)要求默认主屏、控制端工具条选屏、切换后出关键帧、按平台验收。[工具条设计](../design/peerdesk/pages/remote-toolbar.md)规定多屏时显示切换入口。此次核对了仓库资料与实际源码，没有把竞品宣传或本机合成画面当作实机测试。
 - `crates/platform/src/lib.rs` 已有 `DisplayInfo`、`displays` 和 `open_input_on`，主屏编号 0，其余按位置排序。命令行 `host --display` 已把相同序号传给采集和注入。原图形界面在 `crates/client/src/local.rs` 两处都固定使用主屏，协议没有屏幕列表。原来的 `VIEW_SIZE` 表示观看区域大小，不表示选屏。
 - Windows 在 `windows.rs` 用 DXGI 输出和虚拟桌面坐标，按物理像素换算有符号偏移。macOS 在 `macos.rs` 去掉镜像副本，ScreenCaptureKit 采集物理像素，CGEvent 使用全局点坐标，原点和缩放由系统给出。Linux X11 在 `x11.rs` 用 RandR 1.5 枚举，超出根窗口的部分受限，无法枚举时回退到一块根窗口。控制端传 0 到 65535 的归一化坐标，使用各平台原来的转换逻辑，没有二次叠加原点或缩放。选择不会改变操作系统分辨率。
 - `gui/host_slots.rs` 为同一控制端保留一个画面位置，文件、终端有自己的位置。新画面连接会替换旧画面连接。`net/src/host.rs`、`controller.rs` 的视频和输入各有在途数据及工作线程。单独修改采集序号可能让用户仍看着旧帧时点击新屏，单独再开一个窗口则会替掉原连接。

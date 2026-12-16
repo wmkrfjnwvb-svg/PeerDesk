@@ -31,7 +31,7 @@ python3 -I scripts/test_mmsys_start400.py
 ## 研究记录
 
 [微软 MMSys 2024 带宽估计挑战赛](https://github.com/microsoft/RL4BandwidthEstimationChallenge) 的 Azure emulated 数据提供两路配对真值。引用 Khairy 等，[arXiv:2403.06324](https://arxiv.org/abs/2403.06324)，数据按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用。
-[时间轴研究](../research/Q-redesign/data-m0-ms24.md) 解释了为何只能用名义 60 ms。
+[时间轴研究](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/Q-redesign/data-m0-ms24.md) 解释了为何只能用名义 60 ms。
 [抽样代码与数据说明](../../crates/e2e/traces/mmsys24/README.md) 列出转换、许可和复验命令。
 
 |量|完整包|旧 24 通|

@@ -40,4 +40,4 @@ cargo run --release -p peerdesk-e2e --example pdsr_report -- <被控端.pdsr> <�
 两边的记录按同一个连接对上，算出两台电脑的时钟差（误差上界、漂移），再给出：每秒的出帧数、码率、容量估计、QP 中位数、
 显示帧之间最长的间隔；画面变了到显示出来的等待（p50/p95/最大、超过 1 秒的次数，和仿真同一个口径）；
 码率控制每次测量的结论；发出了但控制端没收到的帧；每帧一行的 CSV 和逐条的码率决定。
-格式和对齐方法见 `docs/research/Q-redesign/m1-recorder.md`。
+格式和对齐方法见 [`docs/research/Q-redesign/m1-recorder.md`](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/Q-redesign/m1-recorder.md)。

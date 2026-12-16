@@ -61,7 +61,7 @@
 遇到难题的态度和方法：
 - 先查业内怎么做（WebRTC、同行产品、标准、论文），读原文，不凭记忆。
 - 采集、编解码、硬件编解码适配（Windows、macOS、Linux 的 Intel、AMD）拿不准时，先看 Chrome 和 WebRTC 怎么做（产品负责人 2026-11-29 定）：
-  `scripts/fetch-chromium-ref.sh` 拉下相关目录，按 `docs/research/chrome-reference.md` 找文件，读原文，引用写文件和行号。
+  `scripts/fetch-chromium-ref.sh` 拉下相关目录，按 [`docs/research/chrome-reference.md`](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/chrome-reference.md) 找文件，读原文，引用写文件和行号。
 - 再请另一个模型（Opus 子代理）独立看一遍：只给代码、数据和问题，不给自己的结论，避免它顺着说。
 
 ## 审查（自己的代码、子代理的代码、独立审查）
@@ -157,7 +157,7 @@
 - **核心差异是传输层**：QUIC 数据报加我们自己的实时层，包括码率控制、每帧预算、NACK 重传、前向纠错、输入优先。远程桌面大部分时间静止、突然爆发，和视频通话有本质区别。
 - **编码**：H.264 为主，硬件编码优先，以后加 AV1。块编码只做对照，以后可能用来给静止文字补无损清晰度。编码器听传输层指挥。
   - v1 之前只把 H.264 做到最好（2026-11-28 产品负责人定）。v1 之后再试 AVC444（彩色文字 4:4:4）、AV1 和系统自带的 H.265，
-    为 2K、4K、8K 打基础。调研存在 `docs/research/industry-lowlatency-hevc-avc444.md`。
+    为 2K、4K、8K 打基础。调研存在 [`docs/research/industry-lowlatency-hevc-avc444.md`](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/industry-lowlatency-hevc-avc444.md)。
 - **清晰度切换不能卡顿**：码率连续调整，降级顺序是画质 → 帧率 → 分辨率。
 - **网络差时宁可慢一点，也不能糊到没法用**（和 WebRTC 的根本区别）：WebRTC 为视频通话设计，网络差就先降清晰度，人脸糊了不影响沟通；远程桌面看的是文字，字一糊这次远程就没用了。所以：
   - 清晰度最后让步；静止后必须马上补清晰。

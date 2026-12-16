@@ -17,7 +17,7 @@
 
 ## 研究与设计
 
-- 对照 [K-pipeline 的 P15](../research/K-pipeline.md) 与 [V1-display](../research/V1-display.md)，核查 `viewsize.rs`、`coords.rs` 和 `scale.rs`。现有全分辨率阶段会忽略普通窗口提示，直接发送 1920×1080 不能保证上限。保留默认路径有利于大屏文字清晰度。
+- 对照 [K-pipeline 的 P15](../research/K-pipeline.md) 与 [V1-display](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/V1-display.md)，核查 `viewsize.rs`、`coords.rs` 和 `scale.rs`。现有全分辨率阶段会忽略普通窗口提示，直接发送 1920×1080 不能保证上限。保留默认路径有利于大屏文字清晰度。
 - 按[兼容规则](../compat.md)检查全仓库和移动端的能力位，使用空闲的第 5 位 `VIEW_LIMIT`。双方还要同时支持 `VIEW_SIZE` 和 H.264。沿用四字节 View 流，两个大端 u16。宽为零、高为 `0xf001` 到 `0xf004` 依次表示表中四档。正宽高仍是提示，未知编号和未经协商的请求退回不限。旧端固定选项置灰，协议版本不变。
 - `ViewLimit` 集中维护编号和尺寸，发送与接收两端各自检查协商结果。静止时改变请求也触发编码。CPU 和内容描述路径按 `encode_size` 算尺寸，GPU 沿用被控端的 `set_target_size` 通知采集源。切换是异步的，已在途或尚未切换目标的硬件帧可能暂时仍为旧尺寸。
 - 观看窗口保留选择。连接建立时同步已确定的请求，新链路读取当前值并重新协商。即使切屏重建了视口防抖器，下一次绘制也会重新发出固定上限。旧端回退不抹去选择。

@@ -57,7 +57,7 @@ python3 -I scripts/test_mmsys_suite.py
 三块原始数据分别有 4,000、4,000 和 1,405 通。原始 JSON 的 SHA-256 唯一，预览包重复的 15 通不再计入。
 共 19,504,074 对值，其中 3,658 通末尾有 4,705 对共同缺失，去掉后保留 19,499,369 对。
 中间空洞、单边缺失、非法容量或丢包率会报错。每一步只有仿真器给出的容量和丢包率真值。
-原记录没有逐步时间戳。沿用旧实验的[名义 60 毫秒间隔](../../../../docs/research/Q-redesign/data-m0-ms24.md)，
+原记录没有逐步时间戳。沿用旧实验的[名义 60 毫秒间隔](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/Q-redesign/data-m0-ms24.md)，
 折合约 325 小时。不能推断原始 RTT、抖动、用户地域、终端帧率或编码耗时。
 
 - `links.csv` 的 `at_ms` 从窗口起点算，首行为零。容量四舍六入五取偶到整数 bps，丢包百分数乘 10 按同一规则取整为千分比。

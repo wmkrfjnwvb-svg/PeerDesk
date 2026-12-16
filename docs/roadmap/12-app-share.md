@@ -13,7 +13,7 @@
 
 ## 为什么单独接一条路径
 
-- 观察仓库：`crates/client/src/source.rs` 提供整屏和演示源，`crates/platform/src/x11.rs` 从显示器采集，`macos.rs` 用显示器过滤器。裁剪整屏会带进遮挡窗口、通知和桌面。原有多显示器切换也不能证明窗口身份。参见 [已有窗口模式调研](../research/R-window-mode.md)、[Linux 采集对照](../research/chrome-linux.md)。
+- 观察仓库：`crates/client/src/source.rs` 提供整屏和演示源，`crates/platform/src/x11.rs` 从显示器采集，`macos.rs` 用显示器过滤器。裁剪整屏会带进遮挡窗口、通知和桌面。原有多显示器切换也不能证明窗口身份。参见 [已有窗口模式调研](../research/R-window-mode.md)、[Linux 采集对照](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/chrome-linux.md)。
 - 对照 [WebRTC screencast_portal.cc](https://github.com/webrtc-mirror/webrtc/blob/main/modules/desktop_capture/linux/wayland/screencast_portal.cc#L227-L230) 第 227–230、392–408、427–437 行。沿用单源请求和门户提供的 PipeWire 连接。这里增加强制回验，缺失类型一律拒绝。
 - [ScreenCast 接口定义](https://github.com/flatpak/xdg-desktop-portal/blob/main/data/org.freedesktop.portal.ScreenCast.xml#L235-L249) 第 235–249、276–305、342–350 行明确节点编号可复用，窗口类型为 2。请求 `types=2, multiple=false, cursor_mode=1, persist_mode=0`。不恢复授权。Start 只接受一条类型严格为无符号 32 位的 WINDOW 流，且序列号为有效无符号 64 位整数。收到拒绝、类型不明、混合位、多个源或序列号缺失就不打开媒体连接。
 - [PipeWire gstpipewiresrc.c](https://github.com/PipeWire/pipewire/blob/master/src/gst/gstpipewiresrc.c#L1333-L1370) 第 1333–1370 行说明 `target-object` 和禁止重连标志的映射。仅在门户的受限文件描述符上按序列号连接。没有节点编号重试、默认屏幕、X11、摄像头或演示回退。窗口流停止、门户关闭、采集进程退出均中断传输。父进程退出时子进程可从管道挂断获知。

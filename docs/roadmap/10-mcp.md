@@ -56,7 +56,7 @@ peerdesk mcp --allow-screenshot --server <信令地址:端口> --server-pin <服
 - [MCP 传输](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)与[基本消息](https://modelcontextprotocol.io/specification/2025-11-25/basic)规定标准输出只传协议消息、按换行分帧、请求编号和通知规则。
 - [生命周期](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)与[工具](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)规定初始化、工具发现、图片内容及协议错误和执行错误的区分。
 - [取消](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation)规定按请求编号取消，忽略无法匹配的通知。
-- 对照 `docs/research/O-phase1-plan.md` 的标准输出要求，复用 `remote.rs` 受限目标校验、`snapshot.rs` 区域校验及平台层纯内存 PNG 编码。协议模块只持有一个尚未执行的截图任务，无法改写连接目标。
+- 对照 [`docs/research/O-phase1-plan.md`](https://github.com/wmkrfjnwvb-svg/PeerDesk/blob/077383f8523df4b4d7b6520c90d96a3bf783c1b3/docs/research/O-phase1-plan.md) 的标准输出要求，复用 `remote.rs` 受限目标校验、`snapshot.rs` 区域校验及平台层纯内存 PNG 编码。协议模块只持有一个尚未执行的截图任务，无法改写连接目标。
 - 先写握手、授权与区域测试，确认缺少实现时失败，再实现协议、内存 PNG、取消和端点关闭。离线依赖解析只新增 `serde_json` 和 `zmij`，复用已锁定的 `base64`，相应许可列在 `THIRD_PARTY_NOTICES.md`。
 
 ## 验证
