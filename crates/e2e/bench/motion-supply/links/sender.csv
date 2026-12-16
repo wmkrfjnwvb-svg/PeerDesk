@@ -1,6 +1,0 @@
-template_hash,seed,mode,source_fps,target_fps,duration_us,captures,starts,encoded,assembled,decoded,delivered,encoding,unchanged,cadence,key_pending,in_flight,pacer,pending_output,no_output,reduced,cpu_below,fit_below,adaptive,configured,cpu_only,fit_only,both,overlap,unknown,last_transport_gate_us,service_us,payload_bytes,budget_bytes,over_budget
-e1336e5e77391cb8,1,uniform,360,360,4000000,1440,122,122,120,120,120,0,0,1176,102,40,0,0,0,1335,0,1335,1176,0,0,367,0,809,0,2066666,0,283765,240553,63
-36c5baef6a85c869,1,uniform,360,360,4000000,1440,122,122,120,120,120,0,0,1177,102,39,0,0,0,1335,0,1335,1177,0,0,387,0,790,0,505555,0,284546,256059,62
-a3d393fdd1da5f41,1,uniform,360,360,4000000,1440,187,187,187,187,187,0,0,0,101,1152,0,0,0,0,0,0,0,0,0,0,0,0,0,3997222,0,472758,261332,184
-89df120d4d4a0864,1,uniform,360,360,4000000,1440,1339,1339,1329,1329,1327,0,0,0,66,9,26,0,0,0,0,0,0,0,0,0,0,0,0,402777,0,7320139,7674331,130
-bc69226ce0c7af5c,1,uniform,360,360,4000000,1440,488,488,482,482,482,0,0,0,80,872,0,0,0,0,0,0,0,0,0,0,0,0,0,3997222,0,232428,242034,186
