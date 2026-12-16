@@ -1,5 +1,0 @@
-template_hash,seed,mode,source_fps,target_fps,captured_us,last_frame,encoded_us,previous_cpu,previous_fit,cpu_fps,fit_fps
-e1336e5e77391cb8,1,uniform,360,360,291666,3,288888,360,360,360,60
-e1336e5e77391cb8,1,uniform,360,360,433333,6,430555,360,60,360,30
-36c5baef6a85c869,1,uniform,360,360,291666,3,288888,360,360,360,60
-36c5baef6a85c869,1,uniform,360,360,433333,6,430555,360,60,360,30
