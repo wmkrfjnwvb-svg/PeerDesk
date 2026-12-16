@@ -2776,7 +2776,7 @@ mod tests {
     use std::ffi::c_void;
     use std::sync::Arc;
 
-    fn busy_service() -> peerdesk_core::media::ServiceBudget {
+    pub(super) fn busy_service() -> peerdesk_core::media::ServiceBudget {
         use peerdesk_core::media::{MediaSender, SenderConfig};
         use peerdesk_core::pacer::Pacer;
         use peerdesk_core::transport::Fec;
@@ -2874,8 +2874,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_drained_path_does_not_wait_for_another_receipt_to_confirm_old_cost() {
+    pub(super) fn sampled_service(queue_delay_us: u32) -> peerdesk_core::media::ServiceBudget {
         use peerdesk_core::adaptive::Feedback;
         use peerdesk_core::cc::report::ArrivalReport;
         use peerdesk_core::media::{encode_feedback_v2, MediaSender, SenderConfig};
@@ -2903,7 +2902,7 @@ mod tests {
             &Feedback {
                 floor: 1,
                 delivered: 1,
-                queue_delay_us: 1701,
+                queue_delay_us,
                 ..Feedback::default()
             },
             &[],
@@ -2913,11 +2912,16 @@ mod tests {
             }),
         );
         tx.on_feedback_datagram(Time(50_000), &receipt).unwrap();
+        tx.start_frame(Time(240_000), 50_000).service.unwrap()
+    }
+
+    #[test]
+    fn a_drained_path_does_not_wait_for_another_receipt_to_confirm_old_cost() {
         let mut enc = H264Encoder::new(15).with_hardware(fake_none);
         enc.frame_at = Some(Time(240_000));
         enc.changed_at = Some(Time::ZERO);
         enc.set_rate_stale(true);
-        let service = tx.start_frame(Time(240_000), 50_000).service.unwrap();
+        let service = sampled_service(1701);
         enc.set_service_budget(Some(service));
         let quote = refine::Estimate {
             pending: service.pending(),

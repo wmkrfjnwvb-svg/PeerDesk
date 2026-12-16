@@ -40,13 +40,13 @@ impl Calibration {
         }
     }
 
-    /// 排空后再等也没有新回报。跨输入的第一步已有三次相邻实测时，
-    /// 用已经提交的总字节估计每步成本，避免把整帧模型的偏差再次带回来。
-    fn after_edit(&self) -> Option<u64> {
+    /// 排空后再等也没有新回报。只在整帧估算高于三次相邻实测的整个范围时，
+    /// 用完成这三步的平均成本限制外推。当前画面变便宜时仍保留本次估算。
+    fn after_edit(&self, raw: u64) -> Option<u64> {
         let [Some(a), Some(b)] = self.prior else {
             return None;
         };
-        if !self.edited {
+        if !self.edited || raw <= self.actual.max(a).max(b) {
             return None;
         }
         let total = u128::from(a) + u128::from(b) + u128::from(self.actual);
@@ -136,7 +136,7 @@ impl History {
             }
             Last::Step(last) if last.qp == step.top => match path {
                 PathState::Idle => last
-                    .after_edit()
+                    .after_edit(raw)
                     .unwrap_or_else(|| raw.midpoint(last.typical())),
                 PathState::Constrained | PathState::Tracking => raw.midpoint(last.typical()),
             },
@@ -365,6 +365,57 @@ mod tests {
         assert_eq!(price(&h), (575, 1200));
         h.observe(qp::Kind::Key, ask, 100, 150, None);
         assert_eq!(price(&h), (800, 800));
+    }
+
+    #[test]
+    fn an_idle_sample_cannot_replace_a_cheaper_or_overlapping_current_prediction() {
+        let mut h = History::default();
+        for (qp, cost) in [(30, 2355), (29, 2569), (28, 2731)] {
+            h.observe(qp::Kind::Refine, step(qp, 1100, 3672), 367, cost, None);
+        }
+        h.observe(qp::Kind::Change, step(28, 1329, 3672), 957, 13, None);
+        for (raw, center) in [(1468, 2018), (2730, 2649), (2731, 2650), (2732, 2552)] {
+            assert_eq!(
+                h.price(step(27, raw, 3672), 948, PathState::Idle),
+                Some((center, center))
+            );
+        }
+    }
+
+    #[cfg(feature = "soft")]
+    #[test]
+    fn fresh_low_queue_and_drained_stale_quotes_use_different_evidence() {
+        use crate::tests::{busy_service, sampled_service};
+        let mut encoder = H264Encoder::new(30);
+        let ask = step(21, 3000, 4000);
+        let clear = sampled_service(1701);
+        let full = sampled_service(70_000);
+        let mut next = |service, stale| {
+            encoder.service = Some(service);
+            encoder.rate_stale = stale;
+            encoder
+                .refine_cost
+                .observe(qp::Kind::Refine, step(22, 900, 4000), 1000, 1500, None);
+            encoder.refine_estimate(ask, 1200).unwrap().center
+        };
+        assert_eq!(next(clear, false), 2250);
+        assert_eq!(next(clear, true), 3000);
+        assert_eq!(next(full, false), 3000);
+        assert_eq!(next(busy_service(), false), 3000);
+        assert_eq!(next(busy_service(), true), 3000);
+
+        for (qp, cost) in [(24, 1000), (23, 1100), (22, 1200)] {
+            encoder
+                .refine_cost
+                .observe(qp::Kind::Refine, step(qp, 1500, 4000), 1000, cost, None);
+        }
+        encoder
+            .refine_cost
+            .observe(qp::Kind::Change, ask, 1000, 10, None);
+        encoder.service = Some(clear);
+        assert_eq!(encoder.refine_estimate(ask, 1200).unwrap().center, 1100);
+        encoder.rate_stale = false;
+        assert_eq!(encoder.refine_estimate(ask, 1200).unwrap().center, 2050);
     }
 
     #[test]

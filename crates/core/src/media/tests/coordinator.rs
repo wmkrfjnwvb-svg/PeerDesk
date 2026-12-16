@@ -332,6 +332,15 @@ fn only_a_probe_without_queued_media_can_share_the_adaptive_encoder_interval() {
         fragment: Some((1, 0)),
     }]);
     assert!(tx.pacer_busy(tx.send_budget(&pacer), true));
+    // 采集端尚未报告帧率时沿用发送端的一帧每秒下界。
+    let unset = MediaSender::detached(
+        SenderConfig {
+            fps: 0,
+            ..SenderConfig::default()
+        },
+        Codec::H264,
+    );
+    assert!(!unset.pacer_busy(unset.send_budget(&pacer), true));
     let mut longer = Pacer::new(Time::ZERO);
     longer.push_probe(ProbeCluster {
         id: 8,
