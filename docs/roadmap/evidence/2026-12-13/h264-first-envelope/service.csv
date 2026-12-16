@@ -1,3 +1,0 @@
-mode,old_packets,first_gap_seq,from_us,to_us,ideal_us,old_rate_cost_us,idle_us,complete_us,jitter_us,extra_decode_us,shown_us
-low,65,103,1541633,1544457,3119439,43567,199723,3222716,947,14494,3378170
-main,65,103,1541633,1544457,2880447,43567,188314,2972315,2632,2622,3117582
