@@ -2375,7 +2375,8 @@ impl MediaSender {
         );
         let inventory = self.repair_inventory();
         if self.codec == Codec::H264 && self.reports {
-            if self.network.advancing && feedback.loss_permille == 0 && self.fec == Fec::Rs {
+            if self.network.advancing_at(now) && feedback.loss_permille == 0 && self.fec == Fec::Rs
+            {
                 round.tail_limit_us = self.cfg.deadline_us.saturating_sub(self.rtt_us);
             }
             if let Some((gap, seq)) = history {

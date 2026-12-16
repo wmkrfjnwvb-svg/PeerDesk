@@ -764,6 +764,11 @@ pub trait RateEstimator: Send + std::fmt::Debug {
         self.rate_bps()
     }
 
+    /// 近期独立原片和探测都已证实有服务，不能据此结算某个具体分片。
+    fn confirmed_delivery(&self, _now: Time) -> bool {
+        false
+    }
+
     /// 本地交网时间最新的逐帧原始观测。无观测时不能据此证明容量。
     fn frame_observation(&self) -> Option<FrameObservation> {
         None

@@ -111,7 +111,7 @@ pub(super) struct Network {
     delivery: Option<delivery::Window>,
     last: Option<(Time, Observation)>,
     arrivals: Arrivals,
-    pub(super) advancing: bool,
+    advancing: bool,
     rate_seen: Option<Time>,
     #[cfg(feature = "network-trace")]
     receipts: Option<receipts::Window>,
@@ -294,8 +294,12 @@ impl Network {
         matches!((self.last, start), (Some((received, _)), Some(at)) if received < at)
     }
 
+    pub fn advancing_at(&self, now: Time) -> bool {
+        self.advancing && self.estimator.confirmed_delivery(now)
+    }
+
     pub fn prior_queue_age(&self, now: Time, start: Option<Time>) -> Option<u64> {
-        if self.advancing && self.prior_parity(start) {
+        if self.advancing_at(now) && self.prior_parity(start) {
             return Some(now.since(self.last?.0));
         }
         None

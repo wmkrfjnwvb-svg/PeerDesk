@@ -20,6 +20,7 @@
 //! 清晰度由编码器的 QP 上限保证，这里只回答“链路多宽、按多快发”；帧大了就晚一点到（少发几帧），不糊。
 
 mod allocation;
+mod corroboration;
 mod descent;
 mod service;
 mod window;
@@ -251,7 +252,7 @@ pub struct FrameCc {
     link_evidence: bool,
     confirm_batches: bool,
     service: service::Service,
-    probe_trial: Option<(Time, u64)>,
+    paired: corroboration::Corroboration,
     last_departure: Option<Time>,
     /// 路径的抖动（微秒，见 [`Self::track_jitter`]）。
     jitter_us: u64,
@@ -291,7 +292,7 @@ impl FrameCc {
             link_evidence: false,
             confirm_batches: false,
             service: service::Service::default(),
-            probe_trial: None,
+            paired: corroboration::Corroboration::Unknown,
             last_departure: None,
             jitter_us: 0,
             last_start: None,
@@ -654,15 +655,9 @@ impl FrameCc {
                 let result = self.classify(&span);
                 match result {
                     Ok(Sample::AtLeast(b)) => {
-                        if self.guard_delivery
-                            && span.lost == 0
-                            && Rates::measure(&span).is_some_and(|r| {
-                                r.stretch() > self.jitter_us.saturating_mul(JITTER_TIMES)
-                                    && r.matched_send.is_some()
-                            })
-                        {
-                            self.probe_trial =
-                                Some((now, b.saturating_mul(PACE_PERMILLE.0) / 1000));
+                        if self.guard_delivery {
+                            self.paired
+                                .probe(now, self.observed, &span, self.jitter_us, b);
                         }
                         self.on_sample(Sample::Probed(b));
                     }
@@ -763,10 +758,9 @@ impl RateEstimator for FrameCc {
                 self.pace_permille = PACE_PERMILLE.1;
             }
         }
-        let mut trial_limit = self.pacing_rate() / 8;
-        if let Some((_, cap)) = self.probe_trial.filter(|(at, _)| now.since(*at) < KEEP_US) {
-            trial_limit = trial_limit.min(cap.max(self.capacity_bps / 8));
-        }
+        let trial_limit = self
+            .paired
+            .trial(now, self.pacing_rate() / 8, self.capacity_bps / 8);
         let span = self.frames.entry(frame).or_default();
         if span.sent == 0 {
             span.dispatch_bps = dispatch_bps;
@@ -833,6 +827,10 @@ impl RateEstimator for FrameCc {
     fn on_tick(&mut self, now: Time) {
         self.allocation.expire(now);
         self.finish_probes(now);
+    }
+
+    fn confirmed_delivery(&self, now: Time) -> bool {
+        self.paired.current(now)
     }
 
     fn frame_observation(&self) -> Option<FrameObservation> {
@@ -1040,19 +1038,7 @@ impl FrameCc {
                 self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
             }
             let before = (self.capacity_bps, self.jitter_us);
-            if let Some((at, cap)) = &mut self.probe_trial {
-                if closed.at.since(*at) < KEEP_US
-                    && span.lost == 0
-                    && Rates::measure(&span).is_some_and(|r| {
-                        r.matched_send.is_some()
-                            && r.stretch() > self.jitter_us.saturating_mul(JITTER_TIMES)
-                            && r.received <= *cap
-                            && r.received.saturating_mul(1000) >= cap.saturating_mul(DROP_PERMILLE)
-                    })
-                {
-                    *at = closed.at;
-                }
-            }
+            self.paired.original(closed.at, &span, self.jitter_us);
             let result = self.classify_frame(&span, rtt_us);
             if let Ok(sample) = result {
                 self.apply_frame(closed.at, frame, &span, sample, rtt_us);
@@ -1077,6 +1063,38 @@ impl FrameCc {
             self.track_jitter(&span);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn paired_meter() -> FrameCc {
+    let mut c =
+        FrameCc::new(Profile::STABLE, 2_000_000, 100_000, 200_000_000).for_h264_stream(true);
+    for (kind, start, gap) in [
+        (PacketKind::Media, 0, 1000),
+        (PacketKind::Probe(20), 40_000, 2500),
+    ] {
+        let mut report = Vec::new();
+        for i in 0..8 {
+            let at = Time(start + u64::from(i) * gap);
+            let sent = SentPacket {
+                seq: i + if start == 0 { 0 } else { 8 },
+                send_time: at,
+                size: 1200,
+                kind,
+                frame: (kind == PacketKind::Media).then_some(0),
+            };
+            c.on_sent(at, &sent);
+            report.push(PacketResult {
+                sent,
+                recv_time: Some(at.plus(8000)),
+            });
+        }
+        c.on_frame_packet_count(0, std::num::NonZeroU32::new(8).unwrap());
+        c.on_report(Time(start + 35_000), &report, 20_000);
+    }
+    c.on_tick(Time(90_000));
+    c.take_measures();
+    c
 }
 
 #[cfg(test)]
@@ -1551,7 +1569,7 @@ mod tests {
     }
     #[test]
     fn a_compressed_batch_cannot_compound_the_pacing_margin_of_a_stretched_train() {
-        let mut c = cc().for_h264_stream(true);
+        let mut c = paired_meter();
         // 9.6 Mbps 探测，接收端平稳交付 4.8 Mbps。随后三包挤到一批。
         probe_train(&mut c, 71, 20, 1_000, 2_000);
         assert_eq!(c.capacity_bps(), 4_800_000);
@@ -1569,6 +1587,14 @@ mod tests {
         // 跨批次的独立原片继续探索，不受单批额度限制。
         frame(&mut c, 5, 24, 1_200, 1_200, None);
         assert_eq!(c.capacity_bps(), 8_000_000);
+    }
+
+    #[test]
+    fn a_stretched_probe_alone_cannot_reprice_a_media_burst() {
+        let mut c = cc().for_h264_stream(true);
+        probe_train(&mut c, 71, 20, 1_000, 2_000);
+        frame(&mut c, 1, 3, 0, 500, None);
+        assert!(c.capacity_bps() > 6_000_000);
     }
 
     fn measures_of(c: &mut FrameCc, probe: bool) -> Vec<FrameMeasure> {

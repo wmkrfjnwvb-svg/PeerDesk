@@ -452,12 +452,16 @@ fn a_report_can_request_an_ancestor_but_measure_a_newer_frame() {
     }
 }
 
-fn protected_tail() -> MediaSender {
+fn tail_sender(corroborated: bool) -> MediaSender {
     let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
     tx.set_reports(true);
     tx.set_probe_ids(true);
     tx.set_profile(Profile::WIRELESS);
     tx.set_fec(Fec::Rs);
+    if corroborated {
+        tx.network = Network::new(Box::new(crate::framecc::paired_meter()));
+        tx.set_profile(Profile::WIRELESS);
+    }
     let job = tx.start_frame(Time(166_665), 31_000);
     let out = tx
         .finish_frame(
@@ -492,7 +496,7 @@ fn advancing_report() -> Vec<u8> {
 #[test]
 fn advancing_feedback_does_not_spend_repair_credit_on_an_uncovered_tail() {
     // 1080p30 第 6 份反馈。只覆盖到 45，46 和 47 仍在报告前沿之外。
-    let mut tx = protected_tail();
+    let mut tx = tail_sender(true);
     let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
     let batch = tx
         .on_feedback_datagram(Time(236_072), &advancing_report())
@@ -518,7 +522,7 @@ fn advancing_feedback_does_not_spend_repair_credit_on_an_uncovered_tail() {
 
 #[test]
 fn a_closed_parity_burst_cannot_charge_the_same_queue_to_two_frames() {
-    let mut tx = protected_tail();
+    let mut tx = tail_sender(true);
     let report = |base, count| {
         encode_feedback_v2(
             &Feedback {
@@ -550,9 +554,18 @@ fn a_closed_parity_burst_cannot_charge_the_same_queue_to_two_frames() {
     tx.on_packet_sent(Time(343_001), 67, &out[0]);
     let now = Time(366_663);
     let plan = tx.frame_budget_at(now);
-    assert!(plan.frame.bytes > first.budget);
+    assert!(plan.frame.bytes > first.budget, "{plan:?} {first:?}");
     assert_eq!(
         tx.last_observation().unwrap().feedback.queue_delay_us,
         48767
     );
+}
+
+#[test]
+fn a_burst_without_a_cross_checked_path_keeps_the_original_retry() {
+    let mut tx = tail_sender(false);
+    let scheduled = tx
+        .on_feedback_datagram(Time(236_072), &advancing_report())
+        .unwrap();
+    assert_eq!(scheduled.len(), 2);
 }
