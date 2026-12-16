@@ -115,6 +115,7 @@ pub(super) struct Round {
     wait_us: u64,
     allowance_bytes: u64,
     used_bytes: u64,
+    pub(super) tail_limit_us: u64,
 }
 
 pub(super) struct Selection {
@@ -139,6 +140,7 @@ impl Round {
             wait_us: rtt_us.saturating_add(queue_delay_us).max(1),
             allowance_bytes: allowance.max(1),
             used_bytes: 0,
+            tail_limit_us: 0,
         }
     }
 
@@ -182,6 +184,9 @@ impl Round {
         if k.resume == super::service::Resume::Serving {
             let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
             d.wait_us = d.wait_us.max(observed.min(inventory.return_limit_us));
+        }
+        if self.tail_limit_us > 0 && inventory.attempts.beyond_report(id) {
+            d.wait_us = d.wait_us.max(self.tail_limit_us);
         }
         if self.now.since(at) < d.wait_us {
             return (d, None);

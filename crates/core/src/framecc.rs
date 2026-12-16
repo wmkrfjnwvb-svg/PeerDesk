@@ -251,6 +251,7 @@ pub struct FrameCc {
     link_evidence: bool,
     confirm_batches: bool,
     service: service::Service,
+    probe_trial: Option<(Time, u64)>,
     last_departure: Option<Time>,
     /// 路径的抖动（微秒，见 [`Self::track_jitter`]）。
     jitter_us: u64,
@@ -290,6 +291,7 @@ impl FrameCc {
             link_evidence: false,
             confirm_batches: false,
             service: service::Service::default(),
+            probe_trial: None,
             last_departure: None,
             jitter_us: 0,
             last_start: None,
@@ -651,7 +653,19 @@ impl FrameCc {
                 // 探测串量得准：收得比估计快时直接推上去（不受一次 1.5 倍的限制）
                 let result = self.classify(&span);
                 match result {
-                    Ok(Sample::AtLeast(b)) => self.on_sample(Sample::Probed(b)),
+                    Ok(Sample::AtLeast(b)) => {
+                        if self.guard_delivery
+                            && span.lost == 0
+                            && Rates::measure(&span).is_some_and(|r| {
+                                r.stretch() > self.jitter_us.saturating_mul(JITTER_TIMES)
+                                    && r.matched_send.is_some()
+                            })
+                        {
+                            self.probe_trial =
+                                Some((now, b.saturating_mul(PACE_PERMILLE.0) / 1000));
+                        }
+                        self.on_sample(Sample::Probed(b));
+                    }
                     Ok(other) => self.on_sample(other),
                     Err(_) => {}
                 }
@@ -749,7 +763,10 @@ impl RateEstimator for FrameCc {
                 self.pace_permille = PACE_PERMILLE.1;
             }
         }
-        let trial_limit = self.pacing_rate() / 8;
+        let mut trial_limit = self.pacing_rate() / 8;
+        if let Some((_, cap)) = self.probe_trial.filter(|(at, _)| now.since(*at) < KEEP_US) {
+            trial_limit = trial_limit.min(cap.max(self.capacity_bps / 8));
+        }
         let span = self.frames.entry(frame).or_default();
         if span.sent == 0 {
             span.dispatch_bps = dispatch_bps;
@@ -1023,6 +1040,19 @@ impl FrameCc {
                 self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
             }
             let before = (self.capacity_bps, self.jitter_us);
+            if let Some((at, cap)) = &mut self.probe_trial {
+                if closed.at.since(*at) < KEEP_US
+                    && span.lost == 0
+                    && Rates::measure(&span).is_some_and(|r| {
+                        r.matched_send.is_some()
+                            && r.stretch() > self.jitter_us.saturating_mul(JITTER_TIMES)
+                            && r.received <= *cap
+                            && r.received.saturating_mul(1000) >= cap.saturating_mul(DROP_PERMILLE)
+                    })
+                {
+                    *at = closed.at;
+                }
+            }
             let result = self.classify_frame(&span, rtt_us);
             if let Ok(sample) = result {
                 self.apply_frame(closed.at, frame, &span, sample, rtt_us);
@@ -1519,6 +1549,28 @@ mod tests {
         assert_eq!(c.rate_bps(), 21_000_000, "码率按容量的 70%");
         assert_eq!(c.name(), "frame-v1");
     }
+    #[test]
+    fn a_compressed_batch_cannot_compound_the_pacing_margin_of_a_stretched_train() {
+        let mut c = cc().for_h264_stream(true);
+        // 9.6 Mbps 探测，接收端平稳交付 4.8 Mbps。随后三包挤到一批。
+        probe_train(&mut c, 71, 20, 1_000, 2_000);
+        assert_eq!(c.capacity_bps(), 4_800_000);
+        frame(&mut c, 1, 3, 0, 500, None);
+        let m = measures_of(&mut c, false)[0];
+        assert_eq!(m.observation.unwrap().bps, 19_200_000);
+        assert_eq!(c.capacity_bps(), 6_000_000);
+        frame(&mut c, 2, 16, 1_000, 2_000, None);
+        frame(&mut c, 4, 3, 0, 500, None);
+        assert_eq!(
+            c.capacity_bps(),
+            6_000_000,
+            "近期原片仍然按探测时的速率交付"
+        );
+        // 跨批次的独立原片继续探索，不受单批额度限制。
+        frame(&mut c, 5, 24, 1_200, 1_200, None);
+        assert_eq!(c.capacity_bps(), 8_000_000);
+    }
+
     fn measures_of(c: &mut FrameCc, probe: bool) -> Vec<FrameMeasure> {
         c.take_measures()
             .into_iter()

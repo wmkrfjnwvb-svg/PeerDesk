@@ -2375,6 +2375,9 @@ impl MediaSender {
         );
         let inventory = self.repair_inventory();
         if self.codec == Codec::H264 && self.reports {
+            if self.network.advancing && feedback.loss_permille == 0 && self.fec == Fec::Rs {
+                round.tail_limit_us = self.cfg.deadline_us.saturating_sub(self.rtt_us);
+            }
             if let Some((gap, seq)) = history {
                 gap.consider(seq, feedback.floor, requests, &inventory, &mut round);
             }
@@ -2472,11 +2475,21 @@ impl MediaSender {
     }
 
     fn budget_inputs(&self, now: Time) -> budget::Inputs {
+        let mut feedback = self.last_observation().map(|o| o.feedback);
+        if self.codec == Codec::H264 && self.fec == Fec::Rs {
+            if let Some(f) = feedback.as_mut().filter(|f| f.loss_permille == 0) {
+                if let Some(age) = self.network.prior_queue_age(now, self.sent_start) {
+                    f.queue_delay_us = f
+                        .queue_delay_us
+                        .saturating_sub(u32::try_from(age).unwrap_or(u32::MAX));
+                }
+            }
+        }
         budget::Inputs {
             link_bps: self.network.encoding_bps_at(now),
             fps: u64::from(self.governor.fps().max(1)),
             profile: *self.network.profile(),
-            feedback: self.last_observation().map(|o| o.feedback),
+            feedback,
         }
     }
 

@@ -451,3 +451,108 @@ fn a_report_can_request_an_ancestor_but_measure_a_newer_frame() {
         assert_eq!(s.partial_sample(), expected, "base_seq {base_seq}");
     }
 }
+
+fn protected_tail() -> MediaSender {
+    let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+    tx.set_reports(true);
+    tx.set_probe_ids(true);
+    tx.set_profile(Profile::WIRELESS);
+    tx.set_fec(Fec::Rs);
+    let job = tx.start_frame(Time(166_665), 31_000);
+    let out = tx
+        .finish_frame(
+            Time(178_992),
+            &job,
+            Some(ownership_key_payload(33_296, (1920, 1080))),
+            false,
+        )
+        .unwrap();
+    for (i, packet) in (0u32..).zip(&out) {
+        let us = 178_992 + u64::from(i.saturating_sub(6)) * 1_695;
+        tx.on_packet_sent(Time(us), 33 + i, packet);
+    }
+    tx
+}
+
+fn advancing_report() -> Vec<u8> {
+    let report = ArrivalReport {
+        base_seq: 35,
+        arrivals: (0..11).map(|i| Some(Time(200_000 + 1_875 * i))).collect(),
+    };
+    encode_feedback_v2(
+        &Feedback {
+            queue_delay_us: 4_109,
+            ..Feedback::default()
+        },
+        &[(1, PROGRESS | 13), (1, 13), (1, 14)],
+        Some(&report),
+    )
+}
+
+#[test]
+fn advancing_feedback_does_not_spend_repair_credit_on_an_uncovered_tail() {
+    // 1080p30 第 6 份反馈。只覆盖到 45，46 和 47 仍在报告前沿之外。
+    let mut tx = protected_tail();
+    let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+    let batch = tx
+        .on_feedback_datagram(Time(236_072), &advancing_report())
+        .unwrap();
+    FeedbackEffect::Network(batch).apply(&mut tx, &mut pacer);
+    assert_eq!(tx.send_budget(&pacer).reserved.repair, 0);
+    assert_eq!(tx.stats().retransmitted, 0);
+    assert!(tx.key_pending());
+    // 下一份报告确认 46、明确跳过 47。只补真实缺口，不能靠等待把帧结算。
+    let after = encode_feedback_v2(
+        &Feedback::default(),
+        &[(1, 13), (1, 14)],
+        Some(&ArrivalReport {
+            base_seq: 46,
+            arrivals: vec![Some(Time(221_000)), None, Some(Time(224_500))],
+        }),
+    );
+    let batch = tx.on_feedback_datagram(Time(255_912), &after).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].fragment, Some((1, 14)));
+    assert!(tx.key_pending());
+}
+
+#[test]
+fn a_closed_parity_burst_cannot_charge_the_same_queue_to_two_frames() {
+    let mut tx = protected_tail();
+    let report = |base, count| {
+        encode_feedback_v2(
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                queue_delay_us: 48_767,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: base,
+                arrivals: (0..count).map(|i| Some(Time(250_000 + i * 250))).collect(),
+            }),
+        )
+    };
+    tx.on_feedback_datagram(Time(315_680), &report(33, 29))
+        .unwrap();
+    let first = tx.start_frame(Time(333_330), 31_000);
+    tx.on_feedback_datagram(Time(335_557), &report(62, 5))
+        .unwrap();
+    let out = tx
+        .finish_frame(
+            Time(343_000),
+            &first,
+            Some(closed_service_payload(800, false, 30)),
+            false,
+        )
+        .unwrap();
+    tx.on_packet_sent(Time(343_001), 67, &out[0]);
+    let now = Time(366_663);
+    let plan = tx.frame_budget_at(now);
+    assert!(plan.frame.bytes > first.budget);
+    assert_eq!(
+        tx.last_observation().unwrap().feedback.queue_delay_us,
+        48767
+    );
+}

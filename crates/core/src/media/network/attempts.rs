@@ -136,6 +136,15 @@ impl Attempts {
         Some(high.saturating_add(high - low))
     }
 
+    pub fn beyond_report(&self, id: Fragment) -> bool {
+        self.slot(id)
+            .and_then(|s| s.latest)
+            .zip(self.high)
+            .is_some_and(|(attempt, high)| {
+                attempt.kind == PacketKind::Media && newer(attempt.seq, high)
+            })
+    }
+
     pub fn received(&self, id: Fragment) -> bool {
         self.slot(id).is_some_and(|s| s.received_at.is_some())
     }

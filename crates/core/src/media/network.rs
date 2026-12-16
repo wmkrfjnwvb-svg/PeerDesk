@@ -111,6 +111,7 @@ pub(super) struct Network {
     delivery: Option<delivery::Window>,
     last: Option<(Time, Observation)>,
     arrivals: Arrivals,
+    pub(super) advancing: bool,
     rate_seen: Option<Time>,
     #[cfg(feature = "network-trace")]
     receipts: Option<receipts::Window>,
@@ -143,6 +144,7 @@ impl Network {
             delivery: None,
             last: None,
             arrivals: Arrivals::Empty,
+            advancing: false,
             rate_seen: None,
             #[cfg(feature = "network-trace")]
             receipts: None,
@@ -199,6 +201,7 @@ impl Network {
         rtt_us: u64,
     ) -> FeedbackUpdate {
         self.arrivals = Arrivals::Empty;
+        self.advancing = false;
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
             let packets = self
@@ -221,6 +224,9 @@ impl Network {
                 );
             }
 
+            self.advancing = packets.len() == report.arrivals.len()
+                && u64::try_from(packets.len()).is_ok_and(|n| n >= crate::pacer::MIN_BURST_PACKETS)
+                && packets.iter().all(|p| p.recv_time.is_some());
             self.arrivals = Arrivals::from_results(&packets);
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
@@ -286,6 +292,13 @@ impl Network {
 
     pub fn observed_before(&self, start: Option<Time>) -> bool {
         matches!((self.last, start), (Some((received, _)), Some(at)) if received < at)
+    }
+
+    pub fn prior_queue_age(&self, now: Time, start: Option<Time>) -> Option<u64> {
+        if self.advancing && self.prior_parity(start) {
+            return Some(now.since(self.last?.0));
+        }
+        None
     }
 
     pub fn rate_age_us(&self, now: Time) -> Option<u64> {
