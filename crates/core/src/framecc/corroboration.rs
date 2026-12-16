@@ -13,6 +13,8 @@ pub(super) enum Corroboration {
         // 原片实测速率，单位 bit/s。后来的探测不能自己抬高该值。
         media_bps: u64,
         available: Time,
+        // 首次互证或更新原片的交网时刻决定有效期。探测只更新下方的顺序。
+        confirmed: Time,
         submitted: Time,
         ceiling: Option<u64>,
     },
@@ -42,7 +44,7 @@ pub(super) fn consistent(
 
 impl Corroboration {
     pub(super) fn current(self, now: Time) -> bool {
-        matches!(self, Self::Measured { available, submitted, .. } if now >= available && now.since(submitted) < KEEP_US)
+        matches!(self, Self::Measured { available, confirmed, .. } if now >= available && now.since(confirmed) < KEEP_US)
     }
 
     fn accepts(self, at: Time) -> bool {
@@ -52,22 +54,37 @@ impl Corroboration {
         }
     }
 
-    fn support(self, now: Time, media: Option<FrameObservation>, rate: u64) -> Option<u64> {
-        // 探测及原片须在同一段服务速率内。若原片已跑得比探测的基础
-        // 节奏还快，探测只证明起步档可达，不能用它给更快的路径定价。
+    fn support(
+        self,
+        now: Time,
+        submitted: Time,
+        media: Option<FrameObservation>,
+        rate: u64,
+    ) -> Option<(u64, Time)> {
+        // 若原片已经快过探测的基础节奏，探测只证明起步档可达。
         let proposed = rate.saturating_mul(8);
-        if let Some(m) =
-            media.filter(|m| m.kind.independent() && m.valid_at(now, KEEP_US) && m.bps >= proposed)
-        {
-            return (m.bps <= headroom(proposed)).then_some(m.bps);
+        if let Some(m) = media.filter(|m| {
+            self.accepts(m.sent_at)
+                && m.kind.independent()
+                && m.valid_at(now, KEEP_US)
+                && m.bps >= proposed
+        }) {
+            return (m.bps <= headroom(proposed)).then_some((m.bps, submitted));
         }
+        self.reuse(now, proposed)
+    }
+
+    fn reuse(self, now: Time, proposed: u64) -> Option<(u64, Time)> {
         match self {
-            Self::Measured { media_bps, .. }
-                if self.current(now)
-                    && proposed <= headroom(media_bps)
-                    && media_bps <= headroom(proposed) =>
+            Self::Measured {
+                media_bps,
+                confirmed,
+                ..
+            } if self.current(now)
+                && proposed <= headroom(media_bps)
+                && media_bps <= headroom(proposed) =>
             {
-                Some(media_bps)
+                Some((media_bps, confirmed))
             }
             _ => None,
         }
@@ -87,8 +104,9 @@ impl Corroboration {
         if !self.accepts(submitted) {
             return;
         }
-        *self = match self.support(now, media, bytes_per_s) {
-            Some(media_bps) => Self::Measured {
+        *self = match self.support(now, submitted, media, bytes_per_s) {
+            Some((media_bps, confirmed)) => Self::Measured {
+                confirmed,
                 media_bps,
                 available: now,
                 submitted,
@@ -107,6 +125,7 @@ impl Corroboration {
             submitted,
             available,
             ceiling: Some(cap),
+            confirmed,
             media_bps,
         } = self
         else {
@@ -121,6 +140,7 @@ impl Corroboration {
             && r.received.saturating_mul(1000) >= cap.saturating_mul(DROP_PERMILLE)
         {
             *media_bps = r.received.saturating_mul(8);
+            *confirmed = sent;
             *submitted = sent;
             *available = now;
         }
@@ -316,6 +336,95 @@ mod tests {
             let observation = FrameObservation { bps, ..media() };
             let paired = probe(Some(observation), &span, 0);
             assert_eq!(paired.current(Time(80_000)), expected, "{bps}");
+        }
+    }
+
+    #[test]
+    fn agreements_keep_an_actual_frame_and_require_distinct_fresh_intervals() {
+        let a = media();
+        let b = FrameObservation {
+            frame: 2,
+            sent_at: Time(31_000),
+            available_at: Time(40_000),
+            bps: 3_840_000,
+            ..a
+        };
+        let now = Time(80_000);
+        let pair = |a, b| consistent(now, None, Some(a), Some(b)).map(|o| o.frame);
+        assert_eq!(pair(a, b), Some(1));
+        assert_eq!(
+            pair(
+                a,
+                FrameObservation {
+                    bps: 2_800_000,
+                    ..b
+                }
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            pair(
+                a,
+                FrameObservation {
+                    bps: 3_840_001,
+                    ..b
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            pair(
+                a,
+                FrameObservation {
+                    sent_at: a.sent_at,
+                    ..b
+                }
+            ),
+            None
+        );
+        assert_eq!(pair(b, a), None);
+        assert_eq!(
+            pair(
+                a,
+                FrameObservation {
+                    frame: a.frame,
+                    ..b
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            pair(
+                FrameObservation {
+                    kind: FrameEvidence::ReceiverOnly,
+                    ..a
+                },
+                b
+            ),
+            None
+        );
+        assert_eq!(
+            pair(
+                a,
+                FrameObservation {
+                    available_at: now.plus(1),
+                    ..b
+                }
+            ),
+            None
+        );
+        assert!(consistent(now, Some(a.sent_at), Some(a), Some(b)).is_none());
+        assert!(consistent(now, Some(Time(4999)), Some(a), Some(b)).is_some());
+        assert!(consistent(a.sent_at.plus(KEEP_US + 1), None, Some(a), Some(b)).is_none());
+    }
+
+    #[test]
+    fn trains_alone_cannot_keep_an_earlier_agreement_alive() {
+        for previous in [None, Some(media())] {
+            let mut proof = probe(Some(media()), &train(4_000, 10_000, 960), 0);
+            proof.probe(Time(180_000), previous, &later(960), 0, 384_000);
+            assert!(proof.current(Time(180_000)));
+            assert!(!proof.current(Time(KEEP_US + 14_000)));
         }
     }
 }
