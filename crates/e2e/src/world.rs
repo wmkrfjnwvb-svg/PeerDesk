@@ -92,7 +92,12 @@ const ESTIMATORS: [(&str, EstimatorKind); 2] = [
     ("frame-v1", EstimatorKind::FrameV1),
     ("frame", EstimatorKind::FrameV1),
 ];
-const POLICIES: [(&str, ContentPolicy); 1] = [("office", ContentPolicy::OFFICE)];
+const POLICIES: [(&str, ContentPolicy); 4] = [
+    ("office", ContentPolicy::OFFICE),
+    ("design", ContentPolicy::DESIGN),
+    ("video", ContentPolicy::VIDEO),
+    ("game", ContentPolicy::GAME),
+];
 const FECS: [(&str, Fec); 2] = [("rs", Fec::Rs), ("xor", Fec::Xor)];
 
 fn name_of<'a, T: Copy + PartialEq>(table: &'a [(&'a str, T)], v: T) -> Option<&'a str> {
@@ -783,6 +788,16 @@ mod tests {
         text
     }
 
+    #[test]
+    fn profile_names_preserve_the_workload_and_make_intent_replayable() {
+        let office = assert_round_trips(&Scenario::fixed("choice", phases()));
+        for name in ["design", "video", "game"] {
+            let text = office.replace("policy office", &format!("policy {name}"));
+            let scenario = from_text(&text).unwrap();
+            assert_ne!(scenario.policy, ContentPolicy::OFFICE);
+            assert_eq!(assert_round_trips(&scenario), text);
+        }
+    }
     #[test]
     fn round_trips_are_byte_identical() {
         let default = assert_round_trips(&Scenario::fixed("default", phases()));

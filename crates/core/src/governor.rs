@@ -11,7 +11,7 @@
 //! 不做 IO，时间由调用方传入。
 
 use crate::cpu::{CpuOveruse, Verdict};
-use crate::policy::ContentPolicy;
+use crate::policy::{ContentPolicy, Scene};
 use crate::time::Time;
 
 /// 连续多少帧装不进才降一档。
@@ -35,10 +35,22 @@ pub struct FpsLimits {
     pub fit_fps: u32,
 }
 
+/// 一次已经完成的编码。硬件流水线的墙上时间与软件忙时分开处理。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameCost {
+    pub encode_us: u64,
+    pub hardware: bool,
+    pub size: usize,
+    pub budget: usize,
+    pub qp: Option<u8>,
+    pub key: bool,
+}
+
 /// 帧率调节器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FpsGovernor {
     max_fps: u32,
+    scene: Scene,
     /// 帧率档位（从高到低，来自内容策略）。
     steps: &'static [u32],
     /// “装得进预算”允许的帧率。
@@ -71,6 +83,7 @@ impl FpsGovernor {
         let max_fps = max_fps.max(1);
         Self {
             max_fps,
+            scene: policy.scene,
             steps: policy.fps_steps,
             fit_fps: max_fps,
             cpu_fps: max_fps,
@@ -130,10 +143,39 @@ impl FpsGovernor {
         budget: usize,
         qp: Option<u8>,
     ) -> u32 {
+        self.on_publication(
+            now,
+            FrameCost {
+                encode_us,
+                hardware,
+                size,
+                budget,
+                qp,
+                key: false,
+            },
+        )
+    }
+
+    pub(crate) fn on_publication(&mut self, now: Time, cost: FrameCost) -> u32 {
+        let FrameCost {
+            encode_us,
+            hardware,
+            size,
+            budget,
+            qp,
+            key,
+        } = cost;
         let start = self.frame_start.take().unwrap_or(now);
         self.last_frame = Some(start);
         self.on_cpu(now, start, encode_us, hardware);
-        self.on_fit(now, size, budget, qp);
+        // 刚开流或分辨率切换的独立帧也消耗处理时间，但不能给连续运动定价。
+        if key && self.scene.continuous() {
+            self.strained = 0;
+            self.calm_since = None;
+            self.overflow_since = None;
+        } else {
+            self.on_fit(now, size, budget, qp);
+        }
         self.fps()
     }
 
@@ -141,9 +183,10 @@ impl FpsGovernor {
     fn on_cpu(&mut self, now: Time, start: Time, encode_us: u64, hardware: bool) {
         self.cpu.on_frame(start, encode_us, hardware);
         let from = self.fps();
+        let supply = self.cpu.software_fps();
         match self.cpu.check(now) {
             Some(Verdict::Overuse(usage)) => {
-                self.cpu_fps = self.step_from(from, false);
+                self.cpu_fps = self.cpu_limit(from, supply);
                 if self.fps() != from {
                     self.change = Some(format!(
                         "帧率 {from} → {}：CPU 跟不上（最近 5 秒编码占用 {usage}%）",
@@ -164,9 +207,36 @@ impl FpsGovernor {
         }
     }
 
+    fn cpu_limit(&self, from: u32, supply: Option<u32>) -> u32 {
+        let next = self.step_from(from, false);
+        let Some(rate) = supply.filter(|_| self.scene.continuous()) else {
+            return next;
+        };
+        let floor = ContentPolicy::valid_steps(self.steps)
+            .min()
+            .unwrap_or(1)
+            .min(from);
+        let bound = rate.min(from.saturating_sub(1)).max(floor);
+        self.aligned(bound).max(floor)
+    }
+
+    /// 电影按输入拍数取整。操作响应优先时允许用完当前的处理额度。
+    fn aligned(&self, bound: u32) -> u32 {
+        if self.scene == Scene::Video {
+            self.max_fps / self.max_fps.div_ceil(bound)
+        } else {
+            bound
+        }
+    }
+
     /// “装不进预算”信号：反应快（帧级），装得下一阵子再升。
     fn on_fit(&mut self, now: Time, size: usize, budget: usize, qp: Option<u8>) {
-        let too_big = budget > 0 && size > budget.saturating_mul(OVER_BUDGET_TIMES);
+        let tolerance = if self.scene == Scene::Design {
+            1
+        } else {
+            OVER_BUDGET_TIMES
+        };
+        let too_big = budget > 0 && size > budget.saturating_mul(tolerance);
         // 画质还有余地（QP 没到头）时，装不进先由画质让：不算进降帧率（也不算进降分辨率），但也不算“装得下”
         let quality_spent = qp.is_none_or(|q| q >= QP_QUALITY_SPENT);
         if too_big && !quality_spent {
@@ -538,5 +608,79 @@ mod tests {
             zero.on_frame(Time::ZERO, 0, false, 99, 0, None);
         }
         assert_eq!(zero.fps(), 30);
+    }
+
+    #[test]
+    fn a_startup_key_does_not_price_sustained_game_motion() {
+        let mut g = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
+        for (at, size, budget, key) in [
+            (5_257, 10_177, 194, true),
+            (49_047, 4009, 1312, false),
+            (67_867, 3107, 1348, false),
+        ] {
+            g.on_publication(
+                Time(at),
+                FrameCost {
+                    encode_us: 7_000,
+                    hardware: false,
+                    size,
+                    budget,
+                    qp: Some(51),
+                    key,
+                },
+            );
+        }
+        assert_eq!(g.fps(), 360, "起步时只有两帧增量超额");
+    }
+
+    #[test]
+    fn detail_exchanges_cadence_earlier_without_overriding_the_encoder() {
+        let mut design = FpsGovernor::with_policy(60, &ContentPolicy::DESIGN);
+        let mut office = FpsGovernor::new(60);
+        for t in 0..3 {
+            for g in [&mut design, &mut office] {
+                g.on_frame(
+                    Time(t * 16_667),
+                    1000,
+                    false,
+                    101,
+                    100,
+                    Some(QP_QUALITY_SPENT),
+                );
+            }
+        }
+        assert_eq!((design.fps(), office.fps()), (30, 60));
+    }
+
+    #[test]
+    fn unpipelined_service_and_cadence_are_distinct_limits() {
+        let at_360 = |policy| {
+            let mut g = FpsGovernor::with_policy(360, &policy);
+            for i in 0..=650 {
+                g.on_frame(Time(i * 8_000), 7_000, false, 100, 1000, Some(30));
+            }
+            g.limits()
+        };
+        assert_eq!(
+            at_360(ContentPolicy::GAME),
+            FpsLimits {
+                cpu_fps: 121,
+                fit_fps: 360
+            }
+        );
+        assert_eq!(
+            at_360(ContentPolicy::VIDEO),
+            FpsLimits {
+                cpu_fps: 120,
+                fit_fps: 360
+            }
+        );
+        assert_eq!(
+            at_360(ContentPolicy::OFFICE),
+            FpsLimits {
+                cpu_fps: 60,
+                fit_fps: 360
+            }
+        );
     }
 }

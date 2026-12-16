@@ -232,7 +232,7 @@ pub struct HostOptions {
     pub name: String,
     /// 发送节奏（实验，见 [`peerdesk_core::pacer`]）。默认关，环境变量 `PEERDESK_PACE=1` 打开。
     pub pacing: bool,
-    /// 内容策略（帧率档位、QP 上限、大帧时限等，见 [`peerdesk_core::policy`]）。现在只有办公。
+    /// 内容策略（帧率档位、QP 上限、大帧时限等，见 [`peerdesk_core::policy`]）。未指定时沿用办公。
     pub policy: ContentPolicy,
     /// 会话记录（见 [`crate::recorder`]）：`None` 表示不记录。打不开时写日志说明原因，会话照常进行。
     pub record: Option<RecordSetup>,

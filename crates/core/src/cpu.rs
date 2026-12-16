@@ -43,6 +43,7 @@ pub struct CpuOveruse {
     last_frame: Option<Time>,
     /// 这一段的编码时间之和、帧间隔之和（微秒）。
     encode_sum: u64,
+    frames: u64,
     interval_sum: u64,
     /// 是不是硬件编码（门限放宽）。
     hardware: bool,
@@ -66,6 +67,7 @@ impl CpuOveruse {
             next_check: None,
             last_frame: None,
             encode_sum: 0,
+            frames: 0,
             interval_sum: 0,
             hardware: false,
             above: 0,
@@ -92,8 +94,23 @@ impl CpuOveruse {
                 .interval_sum
                 .saturating_add(start.since(last).min(MAX_INTERVAL_US));
             self.encode_sum = self.encode_sum.saturating_add(encode_us);
+            self.frames = self.frames.saturating_add(1);
         }
         self.last_frame = Some(start);
+    }
+
+    /// 按本轮软件编码的平均忙时给过载后的帧率报价。先取值再结算窗口。
+    /// 硬件编码器可并行，不能按单次延迟推断吞吐量。
+    pub(crate) fn software_fps(&self) -> Option<u32> {
+        if self.hardware {
+            return None;
+        }
+        let busy_us = self.thresholds().0 * 10_000;
+        let fps = self
+            .frames
+            .saturating_mul(busy_us)
+            .checked_div(self.encode_sum)?;
+        Some(u32::try_from(fps).unwrap_or(u32::MAX).max(1))
     }
 
     /// 定时检查（会话每次编帧、或定时调用都行）：到了检查时刻就给出结论。
@@ -108,6 +125,7 @@ impl CpuOveruse {
         self.next_check = Some(now.plus(CHECK_US));
         let usage = self.encode_sum.saturating_mul(100) / self.interval_sum;
         self.encode_sum = 0;
+        self.frames = 0;
         self.interval_sum = 0;
         let (high, low) = self.thresholds();
         if usage >= high {

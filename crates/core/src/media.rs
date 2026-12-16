@@ -44,7 +44,7 @@ use crate::estimator::{
     ProbeReport, ProbeVerdict, ReceiverMetrics, SendLimit,
 };
 use crate::frame::{ContentDesc, Frame, Picture};
-use crate::governor::FpsGovernor;
+use crate::governor::{FpsGovernor, FrameCost};
 use crate::pacer::FLAG_PADDING;
 use crate::policy::ContentPolicy;
 use crate::proto::{VideoHeader, MAX_DATAGRAM};
@@ -2020,13 +2020,16 @@ impl MediaSender {
         if self.codec == Codec::H264 && hint.is_some() {
             self.inter_cost.observe(encoded.key, encode_us);
         }
-        self.governor.on_frame(
+        self.governor.on_publication(
             now,
-            encode_us,
-            self.encode_hw,
-            encoded.payload.len(),
-            job.budget,
-            encoded.qp,
+            FrameCost {
+                encode_us,
+                hardware: self.encode_hw,
+                size: encoded.payload.len(),
+                budget: job.budget,
+                qp: encoded.qp,
+                key: encoded.key,
+            },
         );
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
         if encoded.payload.len().saturating_mul(1000)
