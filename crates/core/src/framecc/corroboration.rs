@@ -10,8 +10,8 @@ pub(super) enum Corroboration {
     Unknown,
     Unverified(Time),
     Measured {
-        // 原片实测能支持的试发上限，单位 B/s。后来的探测不能自己抬高该值。
-        supported: u64,
+        // 原片实测速率，单位 bit/s。后来的探测不能自己抬高该值。
+        media_bps: u64,
         available: Time,
         submitted: Time,
         ceiling: Option<u64>,
@@ -31,14 +31,21 @@ impl Corroboration {
     }
 
     fn support(self, now: Time, media: Option<FrameObservation>, rate: u64) -> Option<u64> {
-        if let Some(m) = media.filter(|m| {
-            m.kind.independent() && m.valid_at(now, KEEP_US) && m.bps >= rate.saturating_mul(8)
-        }) {
-            return Some(headroom(m.bps / 8));
+        // 探测及原片须在同一段服务速率内。若原片已跑得比探测的基础
+        // 节奏还快，探测只证明起步档可达，不能用它给更快的路径定价。
+        let proposed = rate.saturating_mul(8);
+        if let Some(m) =
+            media.filter(|m| m.kind.independent() && m.valid_at(now, KEEP_US) && m.bps >= proposed)
+        {
+            return (m.bps <= headroom(proposed)).then_some(m.bps);
         }
         match self {
-            Self::Measured { supported, .. } if self.current(now) && rate <= supported => {
-                Some(supported)
+            Self::Measured { media_bps, .. }
+                if self.current(now)
+                    && proposed <= headroom(media_bps)
+                    && media_bps <= headroom(proposed) =>
+            {
+                Some(media_bps)
             }
             _ => None,
         }
@@ -59,8 +66,8 @@ impl Corroboration {
             return;
         }
         *self = match self.support(now, media, bytes_per_s) {
-            Some(supported) => Self::Measured {
-                supported,
+            Some(media_bps) => Self::Measured {
+                media_bps,
                 available: now,
                 submitted,
                 ceiling: (rates.stretch() > jitter_us.saturating_mul(JITTER_TIMES))
@@ -78,7 +85,7 @@ impl Corroboration {
             submitted,
             available,
             ceiling: Some(cap),
-            supported,
+            media_bps,
         } = self
         else {
             return;
@@ -91,7 +98,7 @@ impl Corroboration {
             && r.received <= *cap
             && r.received.saturating_mul(1000) >= cap.saturating_mul(DROP_PERMILLE)
         {
-            *supported = headroom(r.received);
+            *media_bps = r.received.saturating_mul(8);
             *submitted = sent;
             *available = now;
         }
@@ -107,8 +114,8 @@ impl Corroboration {
     }
 }
 
-fn headroom(bytes_per_s: u64) -> u64 {
-    bytes_per_s.saturating_mul(PACE_PERMILLE.0) / 1000
+fn headroom(rate: u64) -> u64 {
+    rate.saturating_mul(PACE_PERMILLE.0) / 1000
 }
 
 fn measured(span: &Span, now: Time) -> Option<(Time, Rates)> {
@@ -263,6 +270,8 @@ mod tests {
         let mut proof = probe(Some(media()), &train(4000, 10000, 960), 0);
         proof.probe(now, None, &later(1200), 0, 480_000);
         assert_eq!(proof.trial(now, 800_000, 400_000), 600_000);
+        proof.probe(now, Some(media()), &later(960), 0, 384_000);
+        assert_eq!(proof.trial(now, 800_000, 400_000), 600_000);
         proof.probe(now, Some(media()), &train(4000, 10000, 960), 0, 384_000);
         assert_eq!(proof.trial(now, 800_000, 400_000), 600_000);
     }
@@ -275,6 +284,16 @@ mod tests {
             proof.probe(now, Some(media()), &later(1920), jitter, 768_000);
             assert!(!proof.current(now));
             assert_eq!(proof.trial(now, 1_600_000, 800_000), 1_600_000);
+        }
+    }
+
+    #[test]
+    fn a_slow_train_cannot_establish_the_service_rate_of_a_faster_media_path() {
+        let span = train(4_000, 10_000, 960);
+        for (bps, expected) in [(3_840_000, true), (3_840_001, false), (7_535_232, false)] {
+            let observation = FrameObservation { bps, ..media() };
+            let paired = probe(Some(observation), &span, 0);
+            assert_eq!(paired.current(Time(80_000)), expected, "{bps}");
         }
     }
 }

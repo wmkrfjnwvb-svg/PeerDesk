@@ -1093,7 +1093,7 @@ pub(crate) fn paired_meter() -> FrameCc {
     let mut c =
         FrameCc::new(Profile::STABLE, 2_000_000, 100_000, 200_000_000).for_h264_stream(true);
     for (kind, start, gap) in [
-        (PacketKind::Media, 0, 1000),
+        (PacketKind::Media, 0, 2_000),
         (PacketKind::Probe(20), 40_000, 2500),
     ] {
         let mut report = Vec::new();
