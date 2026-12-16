@@ -24,6 +24,7 @@
 | [P-fps-bitrate.md](P-fps-bitrate.md) | 帧率和码率为什么保持不住（2026-11-27 用户日志分析）：Mac Wi-Fi 和 Windows 局域网的根因排序、谁在决定帧率、探测该加什么不该加什么、修法和回归测试、日志缺的数据 |
 | [HISTORY-clarity-latency.md](HISTORY-clarity-latency.md) | 清晰度和延迟的总账（2026-12-05）：现在每一段的做法和原因、量尺和量尺出过的错、11-15 到 12-05 的时间线、所有放弃的方案和数据、未解决的问题。遇到同类问题先看这里 |
 | [R-window-mode.md](R-window-mode.md) | 单窗口和无缝（Coherence 式）远程调研（2026-12-05）：RemoteApp/RAIL、Citrix、Parallels、Xpra、WSLg 怎么做，消费级远控都没做，需求证据、系统捕获接口的限制、实现者踩的坑；建议 1.0 后先做单窗口模式 |
+| [S-performance.md](S-performance.md) | PeerDesk 与业内公开指标对照。按办公、设计、电影、游戏区分画质、分辨率、帧率、延迟和网络条件 |
 | [reports/](reports/) | 给产品负责人的报告：AI Agent 业内调研、美国市场赚钱方案、核心用户功能设计（设备管理、MCP、无显示器主机、规模化、计费单位）、同类产品周边功能对照（标配清单和补齐顺序） |
 
 ## 当前指标与历史差异
@@ -79,8 +80,10 @@
 
 ### 扩展数据与验收范围
 
+[当前场景与业内对照](S-performance.md)单独统计扩展实测。下列 `4fc78650` 数值保留为历史记录，各批次均未并入微软 144 场。
+
 - [微软扩展回放](../../crates/e2e/bench/mmsys-startup/observations/replay-4fc78650/README.md)由 `4fc78650` 完成。6,716 个开发窗口的前 10 秒去重后有 4,016 种启动输入，其中 10 种在 3 秒内达到 36 dB，835 种在 10 秒内达到。400 场启动集已包含在内。
-- [4G、5G、Starlink 等实测数据](../../crates/e2e/traces/measurements/README.md)来自 7 个公开来源，共 9 张表、603,852 条观测。`4fc78650` 据此做了 654 场合成压力测试和 8 场时序对照。上述扩展集均未计入本轮 144 场，当前版在这些场景的表现仍待复验。
+- [4G、5G、Starlink 等实测数据](../../crates/e2e/traces/measurements/README.md)来自 7 个公开来源，共 9 张表、603,852 条观测。`4fc78650` 据此做了 654 场合成压力测试和 8 场时序对照。当前版的扩展回放详见[分组实测](S-performance.md#不同网络下的启动表现)。
 - [测试版 `451261a8` 的 CI](../roadmap/build-451261a.md#验收与复验)单独验收。Linux 行覆盖率 99.04%，真实程序 X11 回环和 NAT 实验通过。默认端到端仿真 159 项通过、4 项失败、10 项忽略。P0.3 尚未通过完整验收。
 
 ## 仿真数据
