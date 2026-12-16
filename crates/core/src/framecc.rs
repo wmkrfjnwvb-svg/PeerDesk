@@ -243,6 +243,7 @@ pub struct FrameCc {
     frame_bound: Option<u64>,
     /// 保留原始样本的身份，不受取走测量日志或本报告最大下界影响。
     observed: Option<FrameObservation>,
+    preceding: Option<FrameObservation>,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
@@ -286,6 +287,7 @@ impl FrameCc {
             probe_results: Vec::new(),
             frame_bound: None,
             observed: None,
+            preceding: None,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             guard_delivery: false,
@@ -590,7 +592,7 @@ impl FrameCc {
             .observed
             .is_none_or(|old| (old.sent_at, old.frame) < (current.sent_at, current.frame))
         {
-            self.observed = Some(current);
+            self.preceding = self.observed.replace(current);
         }
     }
 
@@ -666,7 +668,12 @@ impl FrameCc {
                 if self.guard_delivery && span.first_send > self.proof_after {
                     self.paired.probe(
                         now,
-                        self.observed.filter(|o| Some(o.sent_at) > self.proof_after),
+                        corroboration::consistent(
+                            now,
+                            self.proof_after,
+                            self.preceding,
+                            self.observed,
+                        ),
                         span,
                         self.jitter_us,
                         b,
@@ -1090,32 +1097,46 @@ impl FrameCc {
 
 #[cfg(test)]
 pub(crate) fn paired_meter() -> FrameCc {
+    media_and_probe(&[(0, 2_000), (1, 2_000)])
+}
+
+#[cfg(test)]
+fn media_and_probe(frames: &[(u32, u64)]) -> FrameCc {
     let mut c =
-        FrameCc::new(Profile::STABLE, 2_000_000, 100_000, 200_000_000).for_h264_stream(true);
-    for (kind, start, gap) in [
-        (PacketKind::Media, 0, 2_000),
-        (PacketKind::Probe(20), 40_000, 2500),
-    ] {
+        FrameCc::new(Profile::STABLE, 1_000_000, 100_000, 200_000_000).for_h264_stream(true);
+    let media = frames.iter().map(|&(id, gap)| (Some(id), gap));
+    let mut seq = 0;
+    let mut start = 0;
+    for (frame, gap) in media.chain([(None, 2_500)]) {
+        let kind = if frame.is_some() {
+            PacketKind::Media
+        } else {
+            PacketKind::Probe(20)
+        };
         let mut report = Vec::new();
         for i in 0..8 {
-            let at = Time(start + u64::from(i) * gap);
+            let at = Time(start + i * gap);
             let sent = SentPacket {
-                seq: i + if start == 0 { 0 } else { 8 },
+                seq,
                 send_time: at,
                 size: 1200,
                 kind,
-                frame: (kind == PacketKind::Media).then_some(0),
+                frame,
             };
+            seq += 1;
             c.on_sent(at, &sent);
             report.push(PacketResult {
                 sent,
-                recv_time: Some(at.plus(8000)),
+                recv_time: Some(at.plus(8_000)),
             });
         }
-        c.on_frame_packet_count(0, std::num::NonZeroU32::new(8).unwrap());
-        c.on_report(Time(start + 35_000), &report, 20_000);
+        if let Some(id) = frame {
+            c.on_frame_packet_count(id, std::num::NonZeroU32::new(8).unwrap());
+        }
+        c.on_report(Time(start + 26_000), &report, 20_000);
+        start += 30_000;
     }
-    c.on_tick(Time(90_000));
+    c.on_tick(Time(start + 20_000));
     c.take_measures();
     c
 }
@@ -1591,10 +1612,19 @@ mod tests {
         assert_eq!(c.name(), "frame-v1");
     }
     #[test]
+    fn probe_authority_needs_repeatable_original_delivery() {
+        let at = Time(120_000);
+        assert!(!media_and_probe(&[(0, 2_000)]).confirmed_delivery(at));
+        assert!(!media_and_probe(&[(0, 1_000), (1, 2_000)]).confirmed_delivery(at));
+        assert!(!media_and_probe(&[(0, 0), (1, 2_000)]).confirmed_delivery(at));
+        assert!(paired_meter().confirmed_delivery(at));
+    }
+
+    #[test]
     fn a_compressed_batch_cannot_compound_the_pacing_margin_of_a_stretched_train() {
         let mut c = paired_meter();
         // 9.6 Mbps 探测，接收端平稳交付 4.8 Mbps。随后三包挤到一批。
-        probe_train_at(&mut c, Time(100_000), 71, 20, 1_000, 2_000);
+        probe_train_at(&mut c, Time(120_000), 71, 20, 1_000, 2_000);
         assert_eq!(c.capacity_bps(), 4_800_000);
         frame(&mut c, 1, 3, 0, 500, None);
         let m = measures_of(&mut c, false)[0];

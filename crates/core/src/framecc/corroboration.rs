@@ -18,6 +18,28 @@ pub(super) enum Corroboration {
     },
 }
 
+/// 两次不同的独立交付都在基础节奏余量内，取较低的实测值。
+/// 首帧的启动突发，或带宽突变过程中的单点，都不足以推断后续服务。
+pub(super) fn consistent(
+    now: Time,
+    after: Option<Time>,
+    previous: Option<FrameObservation>,
+    current: Option<FrameObservation>,
+) -> Option<FrameObservation> {
+    let (a, b) = previous.zip(current)?;
+    if Some(a.sent_at) <= after || a.sent_at >= b.sent_at || a.frame == b.frame {
+        return None;
+    }
+    if ![a, b]
+        .iter()
+        .all(|o| o.kind.independent() && o.valid_at(now, KEEP_US))
+    {
+        return None;
+    }
+    let (lo, hi) = if a.bps <= b.bps { (a, b) } else { (b, a) };
+    (hi.bps <= headroom(lo.bps)).then_some(lo)
+}
+
 impl Corroboration {
     pub(super) fn current(self, now: Time) -> bool {
         matches!(self, Self::Measured { available, submitted, .. } if now >= available && now.since(submitted) < KEEP_US)
