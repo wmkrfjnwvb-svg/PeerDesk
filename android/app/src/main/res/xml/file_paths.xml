@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<paths>
-    <!-- 诊断记录导出：cache/diag/ -->
-    <cache-path name="diag" path="diag/" />
-</paths>
