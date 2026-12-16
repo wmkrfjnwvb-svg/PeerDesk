@@ -646,33 +646,57 @@ impl FrameCc {
             .collect();
         for id in finished {
             if let Some(span) = self.probes.remove(&id) {
-                if let Some(recv) = span.last_recv.zip(span.first_recv).map(|(l, f)| l.since(f)) {
-                    if recv > 0 && span.received > 0 {
-                        self.probe_results
-                            .push((id, span.received.saturating_mul(8_000_000) / recv));
-                    }
+                self.finish_train(now, id, &span);
+            }
+        }
+    }
+
+    fn finish_train(&mut self, now: Time, id: u32, span: &Span) {
+        if let Some(recv) = span.last_recv.zip(span.first_recv).map(|(l, f)| l.since(f)) {
+            if recv > 0 && span.received > 0 {
+                self.probe_results
+                    .push((id, span.received.saturating_mul(8_000_000) / recv));
+            }
+        }
+        let before = (self.capacity_bps, self.jitter_us);
+        // 探测串量得准：收得比估计快时直接推上去（不受一次 1.5 倍的限制）
+        let result = self.classify(span);
+        match result {
+            Ok(Sample::AtLeast(b)) => {
+                if self.guard_delivery && span.first_send > self.proof_after {
+                    self.paired.probe(
+                        now,
+                        self.observed.filter(|o| Some(o.sent_at) > self.proof_after),
+                        span,
+                        self.jitter_us,
+                        b,
+                    );
                 }
-                let before = (self.capacity_bps, self.jitter_us);
-                // 探测串量得准：收得比估计快时直接推上去（不受一次 1.5 倍的限制）
-                let result = self.classify(&span);
-                match result {
-                    Ok(Sample::AtLeast(b)) => {
-                        if self.guard_delivery && span.first_send > self.proof_after {
-                            self.paired.probe(
-                                now,
-                                self.observed.filter(|o| Some(o.sent_at) > self.proof_after),
-                                &span,
-                                self.jitter_us,
-                                b,
-                            );
-                        }
-                        self.on_sample(Sample::Probed(b));
-                    }
-                    Ok(other) => self.on_sample(other),
-                    Err(_) => {}
-                }
-                let outcome = Self::outcome_of(result, &span, true);
-                self.note_measure(now, true, id, &span, outcome, before);
+                self.on_sample(Sample::Probed(b));
+            }
+            Ok(other) => self.on_sample(other),
+            Err(_) => {}
+        }
+        let outcome = Self::outcome_of(result, span, true);
+        self.note_measure(now, true, id, span, outcome, before);
+    }
+
+    /// 按提交顺序淘汰过期的组。改变试发资格不改变原有记账顺序。
+    fn prune_spans(&mut self, now: Time, probe: bool) {
+        loop {
+            let spans = if probe {
+                &mut self.probes
+            } else {
+                &mut self.frames
+            };
+            let Some((_, oldest)) = spans.first_key_value() else {
+                break;
+            };
+            if oldest.last_send.is_none_or(|at| now.since(at) <= KEEP_US) {
+                break;
+            }
+            if let Some((id, span)) = spans.pop_first() {
+                self.note_expired(now, probe, id, &span);
             }
         }
     }
@@ -741,15 +765,7 @@ impl RateEstimator for FrameCc {
                 .entry(id)
                 .or_default()
                 .sent_at(now, u64::MAX, packet.size);
-            while let Some((&old, s)) = self.probes.first_key_value() {
-                if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
-                    if let Some(span) = self.probes.remove(&old) {
-                        self.note_expired(now, true, old, &span);
-                    }
-                } else {
-                    break;
-                }
-            }
+            self.prune_spans(now, true);
             return;
         }
         let (PacketKind::Media, Some(frame)) = (packet.kind, packet.frame) else {
@@ -787,15 +803,7 @@ impl RateEstimator for FrameCc {
         }
         span.sent_at(now, trial_limit, packet.size);
         // 太旧的记录丢掉（报告丢了的那几帧）
-        while let Some((&old, s)) = self.frames.first_key_value() {
-            if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
-                if let Some(span) = self.frames.remove(&old) {
-                    self.note_expired(now, false, old, &span);
-                }
-            } else {
-                break;
-            }
-        }
+        self.prune_spans(now, false);
     }
 
     fn on_frame_input(&mut self, frame: u32, input: FrameInput) {

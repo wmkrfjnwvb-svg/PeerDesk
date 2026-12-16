@@ -186,6 +186,20 @@ impl Round {
         }
     }
 
+    fn retry_after(&self, inventory: &Inventory<'_>, k: &Kept, id: Fragment, at: Time) -> u64 {
+        let mut wait = self.wait_us;
+        if k.resume == super::service::Resume::Serving {
+            let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
+            wait = wait.max(observed.min(inventory.return_limit_us));
+        }
+        if let Some(tail) = &self.tail {
+            if inventory.attempts.beyond_report(id) && inventory.flight.protected_progress(id.0) {
+                wait = wait.max(tail.bound(at, k.published, self.wait_us));
+            }
+        }
+        wait
+    }
+
     fn check<'a>(
         &self,
         id: Fragment,
@@ -211,15 +225,7 @@ impl Round {
             return (self.decide(id, None, Reason::OriginalQueued), None);
         };
         let mut d = self.decide(id, sent, Reason::TooEarly);
-        if k.resume == super::service::Resume::Serving {
-            let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
-            d.wait_us = d.wait_us.max(observed.min(inventory.return_limit_us));
-        }
-        if let Some(tail) = &self.tail {
-            if inventory.attempts.beyond_report(id) && inventory.flight.protected_progress(id.0) {
-                d.wait_us = d.wait_us.max(tail.bound(at, k.published, self.wait_us));
-            }
-        }
+        d.wait_us = self.retry_after(inventory, k, id, at);
         if self.now.since(at) < d.wait_us {
             return (d, None);
         }

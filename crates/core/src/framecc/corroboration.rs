@@ -75,7 +75,7 @@ impl Corroboration {
             Self::Measured {
                 ceiling: Some(cap), ..
             } if self.current(now) => pace.min(cap.max(capacity)),
-            _ => pace,
+            Self::Unknown | Self::Measured { .. } => pace,
         }
     }
 }
