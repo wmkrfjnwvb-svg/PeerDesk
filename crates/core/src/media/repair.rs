@@ -115,7 +115,23 @@ pub(super) struct Round {
     wait_us: u64,
     allowance_bytes: u64,
     used_bytes: u64,
-    pub(super) tail_limit_us: u64,
+    tail: Option<TailWait>,
+}
+
+/// 按交网包龄计时，同时给参考帧剩余的服务期限留下一个往返。
+struct TailWait {
+    deadline_us: u64,
+    round_trip_us: u64,
+}
+
+impl TailWait {
+    fn bound(&self, sent: Time, published: Time, normal: u64) -> u64 {
+        let available = self
+            .deadline_us
+            .saturating_sub(sent.since(published))
+            .saturating_sub(normal);
+        normal.saturating_add(self.round_trip_us).min(available)
+    }
 }
 
 pub(super) struct Selection {
@@ -140,8 +156,15 @@ impl Round {
             wait_us: rtt_us.saturating_add(queue_delay_us).max(1),
             allowance_bytes: allowance.max(1),
             used_bytes: 0,
-            tail_limit_us: 0,
+            tail: None,
         }
+    }
+
+    pub(super) fn allow_tail(&mut self, deadline_us: u64, round_trip_us: u64) {
+        self.tail = Some(TailWait {
+            deadline_us,
+            round_trip_us,
+        });
     }
 
     fn decide(&self, id: Fragment, sent: Option<Time>, reason: Reason) -> Decision {
@@ -185,8 +208,10 @@ impl Round {
             let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
             d.wait_us = d.wait_us.max(observed.min(inventory.return_limit_us));
         }
-        if self.tail_limit_us > 0 && inventory.attempts.beyond_report(id) {
-            d.wait_us = d.wait_us.max(self.tail_limit_us);
+        if let Some(tail) = &self.tail {
+            if inventory.attempts.beyond_report(id) && inventory.flight.protected_progress(id.0) {
+                d.wait_us = d.wait_us.max(tail.bound(at, k.published, self.wait_us));
+            }
         }
         if self.now.since(at) < d.wait_us {
             return (d, None);

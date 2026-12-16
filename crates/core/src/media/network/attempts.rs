@@ -136,6 +136,10 @@ impl Attempts {
         Some(high.saturating_add(high - low))
     }
 
+    pub fn after_frontier(&self, seq: u32) -> bool {
+        self.high.is_none_or(|old| newer(seq, old))
+    }
+
     pub fn beyond_report(&self, id: Fragment) -> bool {
         self.slot(id)
             .and_then(|s| s.latest)
@@ -204,7 +208,7 @@ impl Attempts {
 
     pub fn reported(&mut self, now: Time, id: Option<Fragment>, result: &PacketResult) {
         let seq = result.sent.seq;
-        if self.high.is_none_or(|old| newer(seq, old)) {
+        if self.after_frontier(seq) {
             self.high = Some(seq);
         }
         let Some(slot) = id.and_then(|key| self.slot_mut(key)) else {

@@ -253,6 +253,7 @@ pub struct FrameCc {
     confirm_batches: bool,
     service: service::Service,
     paired: corroboration::Corroboration,
+    proof_after: Option<Time>,
     last_departure: Option<Time>,
     /// 路径的抖动（微秒，见 [`Self::track_jitter`]）。
     jitter_us: u64,
@@ -293,6 +294,7 @@ impl FrameCc {
             confirm_batches: false,
             service: service::Service::default(),
             paired: corroboration::Corroboration::Unknown,
+            proof_after: None,
             last_departure: None,
             jitter_us: 0,
             last_start: None,
@@ -655,9 +657,14 @@ impl FrameCc {
                 let result = self.classify(&span);
                 match result {
                     Ok(Sample::AtLeast(b)) => {
-                        if self.guard_delivery {
-                            self.paired
-                                .probe(now, self.observed, &span, self.jitter_us, b);
+                        if self.guard_delivery && span.first_send > self.proof_after {
+                            self.paired.probe(
+                                now,
+                                self.observed.filter(|o| Some(o.sent_at) > self.proof_after),
+                                &span,
+                                self.jitter_us,
+                                b,
+                            );
                         }
                         self.on_sample(Sample::Probed(b));
                     }
@@ -806,6 +813,9 @@ impl RateEstimator for FrameCc {
 
     fn on_report(&mut self, now: Time, packets: &[PacketResult], rtt_us: u64) {
         self.allocation.expire(now);
+        if packets.iter().any(|p| p.recv_time.is_none()) {
+            self.reset_delivery_proof(now);
+        }
         if self.link_evidence {
             self.service.observe(now, packets);
         }
@@ -827,6 +837,11 @@ impl RateEstimator for FrameCc {
     fn on_tick(&mut self, now: Time) {
         self.allocation.expire(now);
         self.finish_probes(now);
+    }
+
+    fn reset_delivery_proof(&mut self, now: Time) {
+        self.paired = corroboration::Corroboration::Unknown;
+        self.proof_after = Some(now);
     }
 
     fn confirmed_delivery(&self, now: Time) -> bool {

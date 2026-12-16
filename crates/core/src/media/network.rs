@@ -204,6 +204,7 @@ impl Network {
         self.advancing = false;
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
+            let new_range = self.attempts.after_frontier(report.base_seq);
             let packets = self
                 .history
                 .resolve_with(report, |id, result| self.attempts.reported(now, id, result));
@@ -224,7 +225,8 @@ impl Network {
                 );
             }
 
-            self.advancing = packets.len() == report.arrivals.len()
+            self.advancing = new_range
+                && packets.len() == report.arrivals.len()
                 && u64::try_from(packets.len()).is_ok_and(|n| n >= crate::pacer::MIN_BURST_PACKETS)
                 && packets.iter().all(|p| p.recv_time.is_some());
             self.arrivals = Arrivals::from_results(&packets);
@@ -360,6 +362,8 @@ impl Network {
     }
 
     pub fn path_changed(&mut self, now: Time) {
+        self.advancing = false;
+        self.estimator.reset_delivery_proof(now);
         #[cfg(feature = "network-trace")]
         if let Some(window) = &mut self.receipts {
             window.reset(now);

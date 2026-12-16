@@ -764,6 +764,9 @@ pub trait RateEstimator: Send + std::fmt::Debug {
         self.rate_bps()
     }
 
+    /// 切路后，旧对账仍可完成，不能继续授权等待。
+    fn reset_delivery_proof(&mut self, _now: Time) {}
+
     /// 近期独立原片和探测都已证实有服务，不能据此结算某个具体分片。
     fn confirmed_delivery(&self, _now: Time) -> bool {
         false

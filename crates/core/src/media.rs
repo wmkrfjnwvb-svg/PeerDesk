@@ -2377,7 +2377,7 @@ impl MediaSender {
         if self.codec == Codec::H264 && self.reports {
             if self.network.advancing_at(now) && feedback.loss_permille == 0 && self.fec == Fec::Rs
             {
-                round.tail_limit_us = self.cfg.deadline_us.saturating_sub(self.rtt_us);
+                round.allow_tail(self.cfg.deadline_us, self.rtt_us);
             }
             if let Some((gap, seq)) = history {
                 gap.consider(seq, feedback.floor, requests, &inventory, &mut round);

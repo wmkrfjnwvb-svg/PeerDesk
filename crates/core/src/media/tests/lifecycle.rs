@@ -569,3 +569,46 @@ fn a_burst_without_a_cross_checked_path_keeps_the_original_retry() {
         .unwrap();
     assert_eq!(scheduled.len(), 2);
 }
+
+#[test]
+fn an_old_burst_or_a_new_path_cannot_spend_the_previous_wait_credit() {
+    let previous = |base, recv| {
+        encode_feedback_v2(
+            &Feedback::default(),
+            &[],
+            Some(&ArrivalReport {
+                base_seq: base,
+                arrivals: vec![recv],
+            }),
+        )
+    };
+    let older = |tx: &mut MediaSender| {
+        tx.on_feedback_datagram(Time(215_000), &previous(45, Some(Time(200_000))))
+            .unwrap();
+        encode_feedback_v2(
+            &Feedback::default(),
+            &[(1, PROGRESS | 13), (1, 13), (1, 14)],
+            Some(&ArrivalReport {
+                base_seq: 35,
+                arrivals: (0..10).map(|i| Some(Time(197_000 + i * 250))).collect(),
+            }),
+        )
+    };
+    for case in ["old", "moved", "missing", "late", "deadline"] {
+        let mut tx = tail_sender(true);
+        let mut report = advancing_report();
+        let mut at = Time(236_072);
+        match case {
+            "old" => report = older(&mut tx),
+            "moved" => tx.delivery_path_changed(Time(222_222)),
+            "missing" => {
+                tx.on_feedback_datagram(Time(215_000), &previous(33, None))
+                    .unwrap();
+            }
+            "late" => at = Time(270_000),
+            _ => tx.cfg.deadline_us = 80_000,
+        }
+        let scheduled = tx.on_feedback_datagram(at, &report).unwrap();
+        assert_eq!(scheduled.len(), 2, "{case}");
+    }
+}
