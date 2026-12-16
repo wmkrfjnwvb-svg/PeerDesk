@@ -686,3 +686,54 @@ fn receiver_pressure_limits_only_the_next_frames_extra_allowance() {
         assert_eq!(before, (tx.rate_bps(), tx.fps_limits()));
     }
 }
+
+#[test]
+fn only_the_current_protected_report_can_shorten_the_recovery_window() {
+    for (loss, rs, reports) in [
+        (true, true, true),
+        (false, false, true),
+        (false, true, false),
+    ] {
+        let mut tx = tail_sender(true);
+        let evidence = Feedback {
+            queue_delay_us: 4_109,
+            loss_permille: u16::from(loss),
+            ..Feedback::default()
+        };
+        let bytes = encode_feedback_v2(
+            &evidence,
+            &[(1, PROGRESS | 13)],
+            Some(&ArrivalReport {
+                base_seq: 35,
+                arrivals: (0..11).map(|i| Some(Time(200_000 + i * 1_875))).collect(),
+            }),
+        );
+        tx.on_feedback_datagram(Time(236_072), &bytes).unwrap();
+        if !rs {
+            tx.set_fec(Fec::Xor);
+        }
+        tx.set_reports(reports);
+        let grant = tx.send_budget(&crate::pacer::Pacer::new(Time::ZERO));
+        assert_eq!(
+            grant.repair_limit,
+            tx.rate_bps() * tx.cfg.deadline_us / 8_000_000
+        );
+        assert_eq!(
+            tx.frame_budget_at(Time(240_000)).inputs.queue_delay_us(),
+            4_109
+        );
+    }
+}
+
+#[test]
+fn an_incomplete_report_cannot_keep_extending_the_same_request() {
+    let mut tx = tail_sender(true);
+    let first = tx
+        .on_feedback_datagram(Time(236_072), &advancing_report())
+        .unwrap();
+    assert!(first.is_empty());
+    let next = encode_feedback_v2(&Feedback::default(), &[(1, 13)], None);
+    let scheduled = tx.on_feedback_datagram(Time(237_072), &next).unwrap();
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].fragment, Some((1, 13)));
+}

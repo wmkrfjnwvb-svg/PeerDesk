@@ -9,14 +9,15 @@ pub(super) enum Corroboration {
     #[default]
     Unknown,
     Measured {
-        at: Time,
+        available: Time,
+        submitted: Time,
         ceiling: Option<u64>,
     },
 }
 
 impl Corroboration {
     pub(super) fn current(self, now: Time) -> bool {
-        matches!(self, Self::Measured { at, .. } if now >= at && now.since(at) < KEEP_US)
+        matches!(self, Self::Measured { available, submitted, .. } if now >= available && now.since(submitted) < KEEP_US)
     }
 
     pub(super) fn probe(
@@ -27,7 +28,9 @@ impl Corroboration {
         jitter_us: u64,
         bytes_per_s: u64,
     ) {
-        let Some(rates) = measured(span) else { return };
+        let Some((submitted, rates)) = measured(span, now) else {
+            return;
+        };
         let confirmed = media.is_some_and(|m| {
             m.kind.independent()
                 && m.valid_at(now, KEEP_US)
@@ -39,12 +42,14 @@ impl Corroboration {
         if rates.stretch() > jitter_us.saturating_mul(JITTER_TIMES) {
             let limit = bytes_per_s.saturating_mul(PACE_PERMILLE.0) / 1000;
             *self = Self::Measured {
-                at: now,
+                available: now,
+                submitted,
                 ceiling: Some(limit),
             };
         } else if confirmed {
             *self = Self::Measured {
-                at: now,
+                available: now,
+                submitted,
                 ceiling: None,
             };
         }
@@ -55,18 +60,23 @@ impl Corroboration {
             return;
         }
         let Self::Measured {
-            at,
+            submitted,
+            available,
             ceiling: Some(cap),
         } = self
         else {
             return;
         };
-        let Some(r) = measured(span) else { return };
-        if r.stretch() > jitter_us.saturating_mul(JITTER_TIMES)
+        let Some((sent, r)) = measured(span, now) else {
+            return;
+        };
+        if sent > *submitted
+            && r.stretch() > jitter_us.saturating_mul(JITTER_TIMES)
             && r.received <= *cap
             && r.received.saturating_mul(1000) >= cap.saturating_mul(DROP_PERMILLE)
         {
-            *at = now;
+            *submitted = sent;
+            *available = now;
         }
     }
 
@@ -80,6 +90,144 @@ impl Corroboration {
     }
 }
 
-fn measured(span: &Span) -> Option<Rates> {
-    Rates::measure(span).filter(|r| span.lost == 0 && r.matched_send.is_some())
+fn measured(span: &Span, now: Time) -> Option<(Time, Rates)> {
+    let sent = span.last_send?;
+    if sent > now || now.since(sent) >= KEEP_US {
+        return None;
+    }
+    let rates = Rates::measure(span).filter(|r| span.lost == 0 && r.matched_send.is_some())?;
+    Some((sent, rates))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::estimator::FrameEvidence;
+
+    fn train(send_us: u64, recv_us: u64, size: u32) -> Span {
+        let mut span = Span::default();
+        for i in 0..=4 {
+            let sent = Time(10_000 + send_us * i / 4);
+            span.sent_at(sent, u64::MAX, size);
+            span.record(sent, Some(Time(100_000 + recv_us * i / 4)), u64::from(size));
+        }
+        span
+    }
+
+    fn media() -> FrameObservation {
+        FrameObservation {
+            frame: 1,
+            sent_at: Time(5_000),
+            available_at: Time(30_000),
+            bps: 3_072_000,
+            kind: FrameEvidence::LowerBound,
+        }
+    }
+
+    fn probe(media: Option<FrameObservation>, span: &Span, jitter: u64) -> Corroboration {
+        let mut proof = Corroboration::default();
+        proof.probe(Time(80_000), media, span, jitter, 384_000);
+        proof
+    }
+
+    #[test]
+    fn independent_rate_must_cover_the_probe_and_clocks_must_have_span() {
+        let full = train(4_000, 10_000, 960);
+        let valid = media();
+        assert!(probe(Some(valid), &full, 0).current(Time(80_000)));
+        for m in [
+            FrameObservation {
+                bps: valid.bps - 1,
+                ..valid
+            },
+            FrameObservation {
+                kind: FrameEvidence::Unconfirmed,
+                ..valid
+            },
+            FrameObservation {
+                available_at: Time(80_001),
+                ..valid
+            },
+        ] {
+            assert!(!probe(Some(m), &full, 0).current(Time(80_000)));
+        }
+        let mut loss = train(4_000, 10_000, 960);
+        loss.sent_at(Time(15_000), 0, 960);
+        loss.record(Time(15_000), None, 960);
+        for span in [loss, train(0, 10_000, 960)] {
+            assert!(!probe(Some(valid), &span, 0).current(Time(80_000)));
+        }
+    }
+
+    #[test]
+    fn the_cap_applies_only_beyond_jitter_and_only_to_new_growth() {
+        let span = train(4_000, 10_000, 960);
+        let now = Time(100_000);
+        let mut proof = probe(Some(media()), &span, 2_000);
+        assert_eq!(proof.trial(now, 700_000, 400_000), 700_000);
+        proof.probe(now, None, &span, 1_999, 384_000);
+        assert_eq!(proof.trial(now, 700_000, 400_000), 480_000);
+        assert_eq!(proof.trial(now, 700_000, 600_000), 600_000);
+        assert_eq!(proof.trial(now, 420_000, 400_000), 420_000);
+        assert_eq!(proof.trial(now.plus(KEEP_US), 700_000, 400_000), 700_000);
+    }
+
+    #[test]
+    fn renewal_requires_a_recent_stretched_delivery_in_the_same_band() {
+        let initial = probe(Some(media()), &train(4_000, 10_000, 960), 0);
+        for (size, jitter, renewed) in [
+            (839, 0, false),
+            (840, 0, true),
+            (1200, 0, true),
+            (1201, 0, false),
+            (960, 2_000, false),
+        ] {
+            let mut proof = initial;
+            let mut span = train(4000, 10000, size);
+            span.first_send = Some(Time(100_000));
+            span.last_send = Some(Time(104_000));
+            span.first_arrived_send = span.first_send;
+            span.last_arrived_send = span.last_send;
+            proof.original(Time(180_000), &span, jitter);
+            assert_eq!(
+                proof.current(Time(KEEP_US + 90_000)),
+                renewed,
+                "size={size} jitter={jitter}"
+            );
+        }
+    }
+
+    #[test]
+    fn renewal_does_not_reopen_an_expired_or_repeat_measurement() {
+        let old = train(4_000, 10_000, 960);
+        let mut proof = probe(Some(media()), &old, 0);
+        proof.original(Time(90_000), &old, 0);
+        assert!(proof.current(Time(80_000)));
+        let mut next = train(4_000, 10_000, 960);
+        next.last_send = Some(Time(KEEP_US + 100_000));
+        next.first_send = Some(Time(KEEP_US + 96_000));
+        next.first_arrived_send = next.first_send;
+        next.last_arrived_send = next.last_send;
+        proof.original(Time(KEEP_US + 180_000), &next, 0);
+        assert!(!proof.current(Time(KEEP_US + 180_000)));
+    }
+
+    #[test]
+    fn only_a_span_within_the_local_history_can_support_a_quote() {
+        let s = train(4_000, 10_000, 960);
+        assert!(measured(&s, Time(13_999)).is_none());
+        assert!(measured(&s, Time(14_000)).is_some());
+        assert!(measured(&s, Time(14_000 + KEEP_US)).is_none());
+    }
+
+    #[test]
+    fn the_report_cannot_renew_a_service_that_already_expired_at_submission() {
+        let train = train(4_000, 10_000, 960);
+        let mut proof = probe(Some(media()), &train, 0);
+        assert!(!proof.current(Time(79_999)));
+        assert!(proof.current(Time(14_000 + KEEP_US - 1)));
+        assert!(!proof.current(Time(14_000 + KEEP_US)));
+        proof.original(Time(80_000 + KEEP_US), &train, 0);
+        assert!(!proof.current(Time(80_000 + KEEP_US)));
+    }
 }
