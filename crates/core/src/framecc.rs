@@ -689,10 +689,10 @@ impl FrameCc {
             } else {
                 &mut self.frames
             };
-            let Some((_, oldest)) = spans.first_key_value() else {
-                break;
-            };
-            if oldest.last_send.is_none_or(|at| now.since(at) <= KEEP_US) {
+            let last = spans
+                .first_key_value()
+                .and_then(|(_, oldest)| oldest.last_send);
+            if last.is_none_or(|at| now.since(at) <= KEEP_US) {
                 break;
             }
             if let Some((id, span)) = spans.pop_first() {

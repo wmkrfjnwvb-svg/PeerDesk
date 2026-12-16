@@ -1168,6 +1168,8 @@ mod tests {
         assert_eq!(e.take_probe_result(), None);
         assert_eq!(e.pacing_bps(), None);
         assert!(!e.wants_idle_probe());
+        e.reset_delivery_proof(Time(1));
+        assert!(!e.confirmed_delivery(Time(2)));
         assert_eq!(e.state_line(), None);
         e.on_tick(Time(1));
         e.on_start_probe(Time(1), 5);
