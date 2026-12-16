@@ -1,0 +1,453 @@
+use super::activity::awaiting_receipt;
+use super::*;
+
+fn packet_report(seq: u32, arrived: bool, missing: &[(u32, u16)]) -> Vec<u8> {
+    encode_feedback_v2(
+        &Feedback::default(),
+        missing,
+        Some(&ArrivalReport {
+            base_seq: seq,
+            arrivals: vec![arrived.then_some(Time(1_000))],
+        }),
+    )
+}
+
+#[cfg(feature = "h264-retract-queued")]
+#[test]
+fn receipt_withdraws_only_the_queued_copy_even_without_trace_or_frame_ack() {
+    let mut tx = awaiting_receipt();
+    let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+    let nacks = encode_feedback_v2(&Feedback::default(), &[(1, 0), (1, 1)], None);
+    let batch = tx.on_feedback_datagram(Time(70_000), &nacks).unwrap();
+    assert_eq!(batch.len(), 2);
+    let expected = batch[1].body.len();
+    FeedbackEffect::Network(batch.clone()).apply(&mut tx, &mut pacer);
+    let update = tx
+        .on_feedback_datagram(Time(75_000), &packet_report(1, true, &[]))
+        .unwrap();
+    FeedbackEffect::Network(update).apply(&mut tx, &mut pacer);
+    assert_eq!(pacer.queued_bytes(), expected);
+    assert!(!tx.wanted(&batch[0]));
+    assert!(tx.wanted(&batch[1]));
+    assert!(tx.key_pending());
+    assert!(tx.in_flight() > 0);
+}
+
+#[test]
+fn older_attempt_can_prove_receipt_but_its_negative_report_never_proves_loss_of_a_retry() {
+    for arrived in [false, true] {
+        let mut tx = awaiting_receipt();
+        let nack = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+        let first = tx.on_feedback_datagram(Time(70_000), &nack).unwrap();
+        tx.on_packet_sent(Time(71_000), 10, &first[0]);
+        tx.on_feedback_datagram(Time(73_000), &packet_report(1, arrived, &[]))
+            .unwrap();
+        assert!(tx
+            .on_feedback_datagram(Time(74_000), &nack)
+            .unwrap()
+            .is_empty());
+        let next = tx.on_feedback_datagram(Time(150_000), &nack).unwrap();
+        assert_eq!(next.len(), usize::from(!arrived));
+        assert!(tx.key_pending());
+    }
+}
+
+#[test]
+fn known_receipt_rejects_stale_requests_before_charging_or_extending_wait() {
+    let mut tx = awaiting_receipt();
+    let first = packet_report(1, true, &[(1, 0), (1, 1)]);
+    let batch = tx.on_feedback_datagram(Time(70_000), &first).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].fragment, Some((1, 1)));
+    let older = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+    let now = Time(230_000);
+    assert!(tx.on_feedback_datagram(now, &older).unwrap().is_empty());
+    assert_eq!(tx.admission(now).recent_bytes, 0);
+    assert_eq!(tx.stats().retransmitted, 1);
+}
+
+#[test]
+fn split_admission_and_queue_retirement_when_replaying_legacy_dispatch() {
+    let mut tx = awaiting_receipt();
+    let id = (1, 0);
+    let wire = encode_feedback_v2(&Feedback::default(), &[id], None);
+    let approved = tx.on_feedback_datagram(Time(70_000), &wire).unwrap();
+    tx.on_feedback_datagram(Time(75_000), &packet_report(1, true, &[]))
+        .unwrap();
+    assert!(tx
+        .on_feedback_datagram(Time(150_000), &wire)
+        .unwrap()
+        .is_empty());
+    if cfg!(feature = "h264-retract-queued") {
+        assert!(!tx.wanted(&approved[0]));
+    } else {
+        assert!(tx.wanted(&approved[0]));
+        assert_eq!(
+            tx.network.attempts.retry(id),
+            Some(network::attempts::Retry::Queued)
+        );
+    }
+}
+
+#[test]
+fn repeated_effect_cannot_reserve_twice_or_reopen_a_dispatched_repair() {
+    let mut tx = awaiting_receipt();
+    let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+    let ask = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+    let now = Time(70_000);
+    let packets = tx.on_feedback_datagram(now, &ask).unwrap();
+    let approved = FeedbackEffect::Network(packets.clone());
+    approved.clone().apply(&mut tx, &mut pacer);
+    approved.clone().apply(&mut tx, &mut pacer);
+    assert_eq!(pacer.queued_bytes(), packets[0].body.len());
+    let sent = pacer.pop_ready(now, 1_000_000);
+    assert_eq!(sent, packets);
+    tx.on_packet_sent(now, 11, &sent[0]);
+    approved.apply(&mut tx, &mut pacer);
+    assert!(pacer.is_empty());
+}
+
+#[test]
+fn reservation_covers_data_parity_repairs_and_unfinished_probes_until_dispatch() {
+    let mut tx = awaiting_receipt();
+    let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+    let now = Time(70_000);
+    let ask = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+    let repair = tx.on_feedback_datagram(now, &ask).unwrap();
+    let job = tx.start_frame(now, 50_000);
+    let packets = tx
+        .finish_frame(
+            now,
+            &job,
+            Some(ownership_key_payload(4100, (640, 360))),
+            false,
+        )
+        .unwrap();
+    pacer.push(packets.clone());
+    FeedbackEffect::Network(repair).apply(&mut tx, &mut pacer);
+    pacer.push_probe(ProbeCluster {
+        id: 5,
+        target_bps: 9_600_000,
+        packets: 2,
+    });
+    let queued = pacer.reserved();
+    assert_eq!(queued.original, 4100 + 4 * 12);
+    assert_eq!(queued.parity, 1180);
+    assert_eq!(queued.repair, 1174);
+    assert_eq!(queued.probe, 2360);
+    assert_eq!(queued.wire_bytes(), 4100 + 4 * 32 + 1200 + 1194 + 2400);
+    let paid = tx.submitted();
+    let batch = pacer.dispatch(now, 1_000_000);
+    assert_eq!(batch.packets.len(), 1);
+    assert_eq!(tx.submitted(), paid);
+    assert_eq!(pacer.reserved().wire_bytes() + 1200, queued.wire_bytes());
+    tx.on_packet_sent(now, 10, &batch.packets[0]);
+    assert_eq!(tx.submitted().wire_bytes(), paid.wire_bytes() + 1200);
+    let ack = Feedback {
+        floor: 1,
+        delivered: 1,
+        ..Feedback::default()
+    };
+    tx.on_feedback_datagram(now, &encode_feedback_v2(&ack, &[], None))
+        .unwrap();
+    FeedbackEffect::DeliveryOnly.apply(&mut tx, &mut pacer);
+    assert_eq!(pacer.reserved().repair, 0);
+    assert_eq!(
+        pacer.reserved().wire_bytes(),
+        queued.wire_bytes() - 1200 - 1194
+    );
+    let second = pacer.pop_ready(Time(71_000), 10_000_000);
+    for (seq, packet) in (11..).zip(&second) {
+        tx.on_packet_sent(Time(71_000), seq, packet);
+    }
+    assert_eq!(
+        tx.submitted().wire_bytes() - paid.wire_bytes() + pacer.reserved().wire_bytes(),
+        queued.wire_bytes() - 1194
+    );
+}
+
+#[test]
+fn empty_reports_do_not_erase_a_measured_return_time_for_the_unreported_tail() {
+    for (resume, now, scheduled) in [
+        (false, 129_938, true),
+        (true, 129_938, false),
+        (true, 181_281, false),
+        (true, 181_282, true),
+    ] {
+        let mut tx = awaiting_receipt();
+        if resume {
+            tx.recent.back_mut().unwrap().resume = crate::media::service::Resume::Serving;
+        }
+        tx.network.attempts.publish(1, 4);
+        let originals = tx.recent.back().unwrap().packets.clone();
+        tx.on_packet_sent(Time(1), 10, &originals[0]);
+        tx.on_packet_sent(Time(73_275), 11, &originals[1]);
+        tx.on_feedback_datagram(Time(108_008), &packet_report(10, true, &[]))
+            .unwrap();
+        let nack = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
+        let out = tx.on_feedback_datagram(Time(now), &nack).unwrap();
+        assert_eq!(!out.is_empty(), scheduled, "resume={resume} at={now}");
+    }
+}
+
+#[test]
+fn a_tail_sample_excludes_gaps_and_confirmations_of_retransmissions() {
+    use crate::cc::report::PacketKind;
+    let mut tx = awaiting_receipt();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), None);
+    tx.on_feedback_datagram(Time(90_001), &packet_report(1, true, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(90_000));
+    tx.on_feedback_datagram(Time(91_001), &packet_report(3, false, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 2)), None);
+    assert_eq!(tx.network.attempts.tail_wait((1, 1)), None);
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(90_000));
+    let mut copy = tx.recent.back().unwrap().packets[2].clone();
+    copy.kind = PacketKind::Retransmit;
+    tx.on_packet_sent(Time(92_001), 7, &copy);
+    let last = tx.recent.back().unwrap().packets[3].clone();
+    tx.on_packet_sent(Time(100_001), 8, &last);
+    tx.on_feedback_datagram(Time(220_001), &packet_report(7, true, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(90_000));
+}
+
+#[test]
+fn rising_ack_delays_are_visible_only_after_matching_the_second_original() {
+    let mut tx = awaiting_receipt();
+    tx.on_feedback_datagram(Time(108_008), &packet_report(1, true, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(108_007));
+    tx.on_feedback_datagram(Time(119_472), &packet_report(2, true, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(130_935));
+    tx.on_feedback_datagram(Time(142_631), &packet_report(3, true, &[]))
+        .unwrap();
+    assert_eq!(tx.network.attempts.tail_wait((1, 3)), Some(177_253));
+}
+
+#[test]
+fn a_late_parity_receipt_cannot_explain_newer_unreported_repairs() {
+    for (sent, expected) in [
+        (None, true),
+        (Some(79_999), true),
+        (Some(80_000), false),
+        (Some(81_000), false),
+    ] {
+        let mut tx = awaiting_receipt();
+        let ask = encode_feedback_v2(&Feedback::default(), &[(1, 0)], None);
+        let copies = tx.on_feedback_datagram(Time(70_000), &ask).unwrap();
+        if let Some(at) = sent.filter(|at| *at < 80_000) {
+            tx.on_packet_sent(Time(at), 6, &copies[0]);
+        }
+        let input = tx.start_frame(Time(80_000), 50_000);
+        tx.finish_frame(
+            Time(80_000),
+            &input,
+            Some(ownership_key_payload(256, (640, 360))),
+            false,
+        )
+        .unwrap();
+        if let Some(at) = sent.filter(|at| *at >= 80_000) {
+            tx.on_packet_sent(Time(at), 6, &copies[0]);
+        }
+        let feedback = encode_feedback_v2(
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                queue_delay_us: 77_016,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: 5,
+                arrivals: vec![Some(Time(60_000))],
+            }),
+        );
+        tx.on_feedback_datagram(Time(95_000), &feedback).unwrap();
+        let s = tx.start_frame(Time(100_000), 50_000).service.unwrap();
+        assert!(s.queue_full() && s.queue_sampled());
+        assert_eq!(s.prior_parity(), expected, "copy at {sent:?}");
+    }
+}
+
+#[test]
+fn only_an_arrived_older_parity_report_marks_the_encoder_sample() {
+    for (seq, arrivals, expected) in [
+        (5, vec![Some(Time(60_000))], true),
+        (4, vec![Some(Time(60_000))], false),
+        (5, vec![None], false),
+        (4, vec![Some(Time(60_000)), Some(Time(61_000))], false),
+    ] {
+        let mut tx = awaiting_receipt();
+        let input = tx.start_frame(Time(66_666), 50_000);
+        let frame = ownership_key_payload(256, (640, 360));
+        tx.finish_frame(Time(66_666), &input, Some(frame), false)
+            .unwrap();
+        let feedback = encode_feedback_v2(
+            &Feedback {
+                queue_delay_us: 52_383,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: seq,
+                arrivals,
+            }),
+        );
+        tx.on_feedback_datagram(Time(75_000), &feedback).unwrap();
+        let job = tx.start_frame(Time(133_332), 50_000);
+        let service = job.service.unwrap();
+        assert_eq!(service.queue_us, 52_383);
+        assert_eq!(service.prior_parity(), expected);
+    }
+}
+
+#[test]
+fn a_zero_queue_sample_and_an_empty_repair_report_are_distinct() {
+    let mut tx = awaiting_receipt();
+    let empty = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
+    for (at, feedback, observed) in [
+        (65_000, packet_report(0, true, &[]), false),
+        (70_000, packet_report(1, true, &[]), true),
+        (75_000, empty, false),
+        (80_000, packet_report(2, false, &[]), false),
+        (85_000, packet_report(3, true, &[]), true),
+    ] {
+        tx.on_feedback_datagram(Time(at), &feedback).unwrap();
+        let job = tx.start_frame(Time(at), 50_000);
+        let s = job.service.unwrap();
+        assert_eq!(s.queue_us, 0);
+        assert_eq!(s.queue_sampled(), observed);
+    }
+}
+
+fn resumed_tail() -> MediaSender {
+    let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+    tx.set_reports(true);
+    tx.set_profile(Profile::WIRELESS);
+    tx.set_fec(Fec::Rs);
+    let earlier = tx.start_frame(Time::ZERO, 50_000);
+    tx.finish_frame(Time::ZERO, &earlier, None, RefineStatus::Deferred)
+        .unwrap();
+    let start = Time(100_000);
+    let mut job = tx.start_frame(start, 50_000);
+    job.service.as_mut().unwrap().queue_us = 200_000;
+    let frame = EncodedFrame {
+        payload: FrameHeader {
+            codec: Codec::H264,
+            key: false,
+            width: 1280,
+            height: 720,
+        }
+        .frame(&[0; 1950]),
+        key: false,
+        qp: Some(26),
+    };
+    let hint = Hint::unpack(&mut [0x81, 24]);
+    let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+    pacer.push(
+        tx.finish_with_hint(start, &job, Some(frame), true, hint)
+            .unwrap(),
+    );
+    let first = tx.dispatch_ready(start, &mut pacer, true);
+    assert_eq!(first.packets.len(), 1);
+    tx.on_packet_sent(start, 10, &first.packets[0]);
+    let later = start.plus(22_577);
+    let next = tx.dispatch_ready(later, &mut pacer, true);
+    tx.on_packet_sent(later, 11, &next.packets[0]);
+    tx
+}
+
+#[test]
+fn the_next_deferral_does_not_erase_an_earlier_frames_paced_tail() {
+    let mut tx = resumed_tail();
+    let now = Time(150_000);
+    let next = tx.start_frame(now, 50_000);
+    tx.finish_frame(now, &next, None, RefineStatus::Deferred)
+        .unwrap();
+    tx.on_feedback_datagram(Time(208_007), &packet_report(10, true, &[]))
+        .unwrap();
+    let nack = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
+    assert!(tx
+        .on_feedback_datagram(Time(230_583), &nack)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        tx.on_feedback_datagram(Time(230_584), &nack).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn the_receivers_assembly_deadline_excludes_the_path_round_trip() {
+    let mut tx = resumed_tail();
+    tx.on_feedback_datagram(Time(381_735), &packet_report(10, true, &[]))
+        .unwrap();
+    let nack = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
+    assert!(tx
+        .on_feedback_datagram(Time(403_743), &nack)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        tx.on_feedback_datagram(Time(404_312), &nack).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn a_delayed_report_cannot_extend_the_paced_tail_beyond_one_assembly_and_round_trip() {
+    let mut tx = resumed_tail();
+    tx.on_feedback_datagram(Time(410_000), &packet_report(10, true, &[]))
+        .unwrap();
+    let nack = encode_feedback_v2(&Feedback::default(), &[(1, 1)], None);
+    assert!(tx
+        .on_feedback_datagram(Time(422_576), &nack)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        tx.on_feedback_datagram(Time(422_577), &nack).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn a_report_can_request_an_ancestor_but_measure_a_newer_frame() {
+    for (base_seq, arrivals, expected) in [
+        (1, vec![Some(Time(70_000))], true),
+        (5, vec![Some(Time(70_000))], false),
+        (6, vec![Some(Time(70_000))], false),
+        (4, vec![Some(Time(70_000)), None, Some(Time(70_100))], false),
+        (1, vec![None], false),
+    ] {
+        let mut tx = awaiting_receipt();
+        let at = Time(66_666);
+        let second = tx.start_frame(at, 50_000);
+        let packets = tx
+            .finish_frame(
+                at,
+                &second,
+                Some(closed_service_payload(1800, false, 28)),
+                true,
+            )
+            .unwrap();
+        for (seq, packet) in (6..).zip(&packets) {
+            tx.on_packet_sent(at, seq, packet);
+        }
+        let now = Time(105_000);
+        tx.flight.report(now, &[(1, 1)], &[]);
+        let report = encode_feedback_v2(
+            &Feedback {
+                queue_delay_us: 9857,
+                ..Feedback::default()
+            },
+            &[(1, 2)],
+            Some(&ArrivalReport { base_seq, arrivals }),
+        );
+        tx.on_feedback_datagram(now, &report).unwrap();
+        let s = tx.start_frame(Time(133_332), 50_000).service.unwrap();
+        assert_eq!(s.pending(), PendingReference::Partial);
+        assert_eq!(s.partial_sample(), expected, "base_seq {base_seq}");
+    }
+}

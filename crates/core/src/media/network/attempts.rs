@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 type Fragment = (u32, u16);
 
+#[cfg(feature = "network-trace")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::media) enum Coverage {
     BeforeFirst,
@@ -15,6 +16,7 @@ pub(in crate::media) enum Coverage {
     Received,
 }
 
+#[cfg(feature = "network-trace")]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::media) struct Evidence {
     pub seq: u32,
@@ -37,6 +39,7 @@ fn newer(seq: u32, previous: u32) -> bool {
     matches!(seq.wrapping_sub(previous), 1..=0x7fff_ffff)
 }
 
+#[cfg(feature = "network-trace")]
 impl Attempt {
     fn coverage(self, high: Option<u32>) -> Coverage {
         match (self.report, high) {
@@ -49,64 +52,171 @@ impl Attempt {
     }
 }
 
-/// 生命周期跟随重传缓存。每片最多一个正向索引和一个待对账包号。
+/// 每片在重传缓存中只占一个槽。原片交网用于准入，最近一次交网用于补发冷却。
+/// 排队期间不改动最近包号。任一副本的肯定回报终止该片的补发资格。
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    original: Option<Time>,
+    latest: Option<Attempt>,
+    queued: Option<Time>,
+    received_at: Option<Time>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::media) enum Retry {
+    Queued,
+    Sent(Time),
+}
+
+impl Slot {
+    fn retry(&self) -> Option<Retry> {
+        if self.queued.is_some() {
+            return Some(Retry::Queued);
+        }
+        let last = self.latest?;
+        (last.kind == PacketKind::Retransmit).then_some(Retry::Sent(last.at))
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Attempts {
-    frames: BTreeMap<u32, Vec<Option<Attempt>>>,
-    pending: BTreeMap<u32, Fragment>,
+pub(in crate::media) struct Attempts {
+    frames: BTreeMap<u32, Vec<Slot>>,
     high: Option<u32>,
 }
 
 impl Attempts {
     pub fn publish(&mut self, frame: u32, count: usize) {
-        self.frames
-            .entry(frame)
-            .or_insert_with(|| vec![None; count]);
+        self.frames.insert(frame, vec![Slot::default(); count]);
     }
 
     pub fn forget(&mut self, frame: u32) {
-        if let Some(slots) = self.frames.remove(&frame) {
-            for attempt in slots.into_iter().flatten() {
-                self.pending.remove(&attempt.seq);
-            }
-        }
+        self.frames.remove(&frame);
     }
 
-    fn slot(&mut self, (frame, index): Fragment) -> Option<&mut Option<Attempt>> {
+    fn slot(&self, (frame, index): Fragment) -> Option<&Slot> {
+        self.frames.get(&frame)?.get(usize::from(index))
+    }
+
+    fn slot_mut(&mut self, (frame, index): Fragment) -> Option<&mut Slot> {
         self.frames.get_mut(&frame)?.get_mut(usize::from(index))
     }
 
+    pub fn first(&self, frame: u32) -> Option<Time> {
+        self.frames
+            .get(&frame)?
+            .iter()
+            .filter_map(|s| s.original)
+            .min()
+    }
+
+    pub fn last_complete(&self, frame: u32) -> Option<Time> {
+        self.frames
+            .get(&frame)?
+            .iter()
+            .try_fold(Time::ZERO, |last, s| Some(last.max(s.original?)))
+    }
+
+    /// 只有尚未被报告覆盖的尾部才有等待依据。只用该帧已确认的原始发送，
+    /// 收到副本的时刻不能用来反推原片的耗时。
+    pub fn tail_wait(&self, id: Fragment) -> Option<u64> {
+        let last = self.slot(id)?.latest?;
+        if !newer(last.seq, self.high?) {
+            return None;
+        }
+        let mut waits = self.frames.get(&id.0)?.iter().filter_map(|slot| {
+            let attempt = slot.latest?;
+            let (at, true) = attempt.report? else {
+                return None;
+            };
+            (attempt.kind == PacketKind::Media).then(|| at.since(attempt.at))
+        });
+        // 同帧内只保留已观察的范围。单个样本没有额外裕量。
+        let first = waits.next()?;
+        let (low, high) = waits.fold((first, first), |(lo, hi), age| (lo.min(age), hi.max(age)));
+        Some(high.saturating_add(high - low))
+    }
+
+    pub fn received(&self, id: Fragment) -> bool {
+        self.slot(id).is_some_and(|s| s.received_at.is_some())
+    }
+
+    pub fn latest(&self, id: Fragment) -> Option<Time> {
+        Some(self.slot(id)?.latest?.at)
+    }
+
+    pub fn queued_since(&self, id: Fragment) -> Option<Time> {
+        self.slot(id)?.queued
+    }
+
+    pub fn cancel(&mut self, id: Fragment) {
+        if let Some(slot) = self.slot_mut(id) {
+            slot.queued = None;
+        }
+    }
+
+    pub fn queue(&mut self, id: Fragment, at: Time) {
+        if let Some(slot) = self.slot_mut(id) {
+            slot.queued.get_or_insert(at);
+        }
+    }
+
+    pub fn retry(&self, id: Fragment) -> Option<Retry> {
+        self.slot(id)?.retry()
+    }
+
+    pub fn retries(&self, frame: u32) -> impl Iterator<Item = Option<Time>> + '_ {
+        self.frames
+            .get(&frame)
+            .into_iter()
+            .flatten()
+            .filter_map(Slot::retry)
+            .map(|r| match r {
+                Retry::Queued => None,
+                Retry::Sent(at) => Some(at),
+            })
+    }
+
     pub fn sent(&mut self, id: Fragment, packet: SentPacket) {
-        let Some(slot) = self.slot(id) else { return };
-        let previous = slot.replace(Attempt {
+        let Some(slot) = self.slot_mut(id) else {
+            return;
+        };
+        if packet.kind == PacketKind::Media {
+            slot.original.get_or_insert(packet.send_time);
+        } else {
+            slot.queued = None;
+        }
+        slot.latest = Some(Attempt {
             seq: packet.seq,
             at: packet.send_time,
             kind: packet.kind,
             report: None,
         });
-        if let Some(old) = previous {
-            self.pending.remove(&old.seq);
-        }
-        self.pending.insert(packet.seq, id);
     }
 
-    pub fn reported(&mut self, now: Time, results: &[PacketResult]) {
-        for result in results {
-            let seq = result.sent.seq;
-            if self.high.is_none_or(|old| newer(seq, old)) {
-                self.high = Some(seq);
+    pub fn reported(&mut self, now: Time, id: Option<Fragment>, result: &PacketResult) {
+        let seq = result.sent.seq;
+        if self.high.is_none_or(|old| newer(seq, old)) {
+            self.high = Some(seq);
+        }
+        let Some(slot) = id.and_then(|key| self.slot_mut(key)) else {
+            return;
+        };
+        let received = result.recv_time.is_some();
+        if received {
+            slot.received_at.get_or_insert(now);
+            if cfg!(feature = "h264-retract-queued") {
+                slot.queued = None;
             }
-            // 旧尝试的报告仍能推进覆盖位置，只能写回同一次交网。
-            if let Some(id) = self.pending.remove(&seq) {
-                if let Some(Some(attempt)) = self.slot(id) {
-                    attempt.report = Some((now, result.recv_time.is_some()));
-                }
-            }
+        }
+        // 旧副本的回报可以证明内容已到，不能改变新副本的覆盖状态。
+        if let Some(last) = slot.latest.as_mut().filter(|a| a.seq == seq) {
+            last.report = Some((now, received));
         }
     }
 
-    pub fn evidence(&self, (frame, index): Fragment) -> Option<Evidence> {
-        let a = self.frames.get(&frame)?.get(usize::from(index))?.as_ref()?;
+    #[cfg(feature = "network-trace")]
+    pub fn evidence(&self, id: Fragment) -> Option<Evidence> {
+        let a = self.slot(id)?.latest?;
         Some(Evidence {
             seq: a.seq,
             at: a.at,

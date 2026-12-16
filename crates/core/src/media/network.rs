@@ -4,8 +4,7 @@
 use crate::trace::network::{self as diag, Key as TraceKey};
 use std::num::NonZeroU32;
 
-#[cfg(feature = "network-trace")]
-mod attempts;
+pub(super) mod attempts;
 #[cfg(feature = "network-trace")]
 mod receipts;
 
@@ -70,14 +69,48 @@ impl LinkState {
     }
 }
 
+/// 只描述本次能匹配的到达，负回报和未携带到达记录的缺片请求不产生排队样本。
+#[derive(Clone, Copy)]
+enum Arrivals {
+    Empty,
+    Parity(Time),
+    Original(u32),
+    Other,
+}
+
+impl Arrivals {
+    fn from_results(packets: &[crate::cc::report::PacketResult]) -> Self {
+        let Some(first) = packets.iter().find(|p| p.recv_time.is_some()) else {
+            return Self::Empty;
+        };
+        // 只有全部原片都已匹配且属于同一帧，才可把本次排队单独归给这帧。
+        let frame = first.sent.frame;
+        if !packets.iter().all(|p| {
+            p.recv_time.is_some()
+                && p.sent.kind == crate::cc::report::PacketKind::Media
+                && p.sent.frame == frame
+        }) {
+            return Self::Other;
+        }
+        if let Some(id) = frame {
+            return Self::Original(id);
+        }
+        Self::Parity(
+            packets
+                .iter()
+                .fold(first.sent.send_time, |last, p| last.max(p.sent.send_time)),
+        )
+    }
+}
+
 pub(super) struct Network {
     link: LinkState,
     estimator: Box<dyn RateEstimator>,
     history: SendHistory,
-    #[cfg(feature = "network-trace")]
-    attempts: Option<attempts::Attempts>,
+    pub(super) attempts: attempts::Attempts,
     delivery: Option<delivery::Window>,
-    last: Option<Observation>,
+    last: Option<(Time, Observation)>,
+    arrivals: Arrivals,
     rate_seen: Option<Time>,
     #[cfg(feature = "network-trace")]
     receipts: Option<receipts::Window>,
@@ -94,23 +127,9 @@ impl Network {
         self.receipts.as_ref()?.best(now)
     }
 
-    pub fn publish(&mut self, frame: u32, count: usize) {
-        if let Some(a) = &mut self.attempts {
-            a.publish(frame, count);
-        }
-    }
-    pub fn forget(&mut self, frame: u32) {
-        if let Some(a) = &mut self.attempts {
-            a.forget(frame);
-        }
-    }
-    pub fn sent_fragment(&mut self, id: (u32, u16), packet: SentPacket) {
-        if let Some(a) = &mut self.attempts {
-            a.sent(id, packet);
-        }
-    }
+    #[cfg(test)]
     pub fn evidence(&self, id: (u32, u16)) -> Option<attempts::Evidence> {
-        self.attempts.as_ref()?.evidence(id)
+        self.attempts.evidence(id)
     }
 }
 
@@ -120,10 +139,10 @@ impl Network {
             estimator,
             link: LinkState::default(),
             history: SendHistory::new(),
-            #[cfg(feature = "network-trace")]
-            attempts: None,
+            attempts: attempts::Attempts::default(),
             delivery: None,
             last: None,
+            arrivals: Arrivals::Empty,
             rate_seen: None,
             #[cfg(feature = "network-trace")]
             receipts: None,
@@ -133,10 +152,11 @@ impl Network {
     pub fn sent(
         &mut self,
         packet: SentPacket,
+        fragment: Option<(u32, u16)>,
         total: Option<NonZeroU32>,
         dispatch_bps: Option<u64>,
     ) {
-        self.history.on_sent(packet);
+        self.history.on_sent_for(packet, fragment);
         self.estimator
             .on_dispatch(packet.send_time, &packet, dispatch_bps);
         if let Some((frame, count)) = packet.frame.zip(total) {
@@ -153,15 +173,37 @@ impl Network {
         self.effects()
     }
 
+    pub fn unreported_retry(&self, frame: u32, start: Option<Time>) -> bool {
+        start.is_some_and(|at| self.history.unreported_retries(at).any(|id| id == frame))
+    }
+
+    /// 旧校验不能说明新输入引起拥塞。但开编后另有未对账的补发时，
+    /// 也不能靠旧校验推断这批实际只花了输入的费用。
+    pub fn prior_parity(&self, start: Option<Time>) -> bool {
+        matches!((self.arrivals, start), (Arrivals::Parity(sent), Some(boundary))
+            if sent < boundary && self.history.unreported_retries(boundary).next().is_none())
+    }
+
+    pub fn measured_original(&self, frame: u32) -> bool {
+        matches!(self.arrivals, Arrivals::Original(id) if id == frame)
+    }
+
+    pub fn queue_sampled(&self) -> bool {
+        !matches!(self.arrivals, Arrivals::Empty)
+    }
+
     pub fn feedback(
         &mut self,
         now: Time,
         report: Option<&ArrivalReport>,
         rtt_us: u64,
     ) -> FeedbackUpdate {
+        self.arrivals = Arrivals::Empty;
         let previous = self.frame_observation();
         let effects = report.map_or_else(Effects::default, |report| {
-            let packets = self.history.resolve(report);
+            let packets = self
+                .history
+                .resolve_with(report, |id, result| self.attempts.reported(now, id, result));
             #[cfg(feature = "network-trace")]
             for p in &packets {
                 diag::event(
@@ -179,10 +221,7 @@ impl Network {
                 );
             }
 
-            #[cfg(feature = "network-trace")]
-            if let Some(attempts) = &mut self.attempts {
-                attempts.reported(now, &packets);
-            }
+            self.arrivals = Arrivals::from_results(&packets);
             if let Some(window) = &mut self.delivery {
                 window.reported(now, &packets);
             }
@@ -211,7 +250,7 @@ impl Network {
     pub fn observe(&mut self, now: Time, observation: Observation) {
         let delivered = u64::from(observation.feedback.recv_bytes_per_s).saturating_mul(8);
         self.note_rate(now, delivered, observation.ext.train_bytes_per_s > 0);
-        self.last = Some(observation);
+        self.last = Some((now, observation));
     }
 
     fn note_rate(&mut self, at: Time, delivered: u64, train: bool) {
@@ -239,7 +278,14 @@ impl Network {
     }
 
     pub const fn last_observation(&self) -> Option<Observation> {
-        self.last
+        match self.last {
+            Some((_, observation)) => Some(observation),
+            None => None,
+        }
+    }
+
+    pub fn observed_before(&self, start: Option<Time>) -> bool {
+        matches!((self.last, start), (Some((received, _)), Some(at)) if received < at)
     }
 
     pub fn rate_age_us(&self, now: Time) -> Option<u64> {
@@ -294,9 +340,6 @@ impl Network {
 
     pub fn observe_delivery(&mut self) {
         self.delivery.get_or_insert_with(delivery::Window::default);
-        #[cfg(feature = "network-trace")]
-        self.attempts
-            .get_or_insert_with(attempts::Attempts::default);
     }
 
     pub fn path_changed(&mut self, now: Time) {
@@ -439,7 +482,7 @@ mod tests {
             kind: PacketKind::Media,
             send_time: Time(10),
         };
-        link.sent(p, NonZeroU32::new(1), None);
+        link.sent(p, None, NonZeroU32::new(1), None);
         let first = link.feedback(Time(80), Some(&report), 50);
         assert_eq!(first.probe_candidate_bps, Some(1200));
         let replay = link.feedback(Time(100), Some(&report), 50);

@@ -1,0 +1,7 @@
+run,at_us,batch,seq,kind,group,frame,fragment,wire_bytes,rate_bps,queued_packets,tokens_before,tokens_ready,tokens_after
+basic,32833005,435,926,original,NA,282,0,1194,656962,3,4800,4800,1911
+basic,32833005,435,927,original,NA,282,1,555,656962,3,4800,4800,1911
+basic,32833005,435,928,parity,NA,282,0,1200,656962,3,4800,4800,1911
+closing,32833005,435,926,original,NA,282,0,946,656962,3,4800,4800,2159
+closing,32833005,435,927,original,NA,282,1,803,656962,3,4800,4800,2159
+closing,32833005,435,928,parity,NA,282,0,952,656962,3,4800,4800,2159

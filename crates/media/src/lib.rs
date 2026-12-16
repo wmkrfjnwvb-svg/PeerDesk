@@ -42,6 +42,7 @@ pub mod gpu_quirks;
 pub mod h264_dec;
 pub mod hw_chain;
 pub mod qp;
+mod refine;
 pub mod slice_qp;
 #[cfg(feature = "soft")]
 pub mod soft;
@@ -77,9 +78,7 @@ pub const REFINE_FRAMES: u8 = 12;
 const REFINE_DONE_BYTES: usize = 64;
 /// 画面停了这么久（微秒）才开始补清晰：确认真的停了，免得打字的间隙也去补。
 const REFINE_AFTER_US: u64 = 200_000;
-/// 补清晰一帧最多占链路多久（微秒，按链路码率 [`Pace::link_bps`] 算，见 [`qp::QpControl::set_refine_step`]）：
-/// 补清晰的帧排在前面时，画面一动，新帧最多晚这么久。
-const REFINE_STEP_US: u64 = 200_000;
+use peerdesk_core::media::REFINE_STEP_US;
 /// 逐帧给 QP 的硬件编码器：码流里读到的片 QP 和我们要的差这么多以内算照办了（有的编码器给 I、P 帧各加一点偏移）。
 const HW_QP_TOLERANCE: u8 = 3;
 /// 连续这么多帧对不上，就认为它不认逐帧 QP。
@@ -1247,6 +1246,9 @@ pub struct H264Encoder {
     big_frame_us: u64,
     /// 码率估计过期了（发送端判断，见 `VideoEncoder::set_rate_stale`）：大帧不按时限放宽，最多一帧的预算。
     rate_stale: bool,
+    service: Option<peerdesk_core::media::ServiceBudget>,
+    refine_cost: refine::History,
+    deferred: bool,
     burst_limit: Option<usize>,
     /// 发送端给的码率（bit/s，见 [`Pace::rate_bps`]）；没给过时按每帧预算 × 帧率换算（见 [`Self::encode_bps`]）。
     rate_bps: Option<u64>,
@@ -1356,6 +1358,9 @@ impl H264Encoder {
             soft_converged: None,
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
+            service: None,
+            refine_cost: refine::History::default(),
+            deferred: false,
             burst_limit: None,
             rate_bps: None,
             link_bps: None,
@@ -1710,8 +1715,7 @@ impl H264Encoder {
         let target = u64::try_from(self.last_budget).unwrap_or(u64::MAX);
         let key_allowed = self.burst_bytes(kind, target, self.encode_bps(self.last_budget));
         let cap = self.wide_cap(bps);
-        self.qp.set_cap(cap);
-        self.qp.set_refine_step(self.refine_step());
+        self.qp.set_limits(cap, self.refine_step());
         let qp = self
             .qp
             .next(kind, target, key_allowed, pixels, None, None)
@@ -1850,6 +1854,7 @@ impl H264Encoder {
     ) -> Result<Option<EncodedFrame>, Error> {
         // 这一次没有转换（画面没变、只取硬件攒着的帧）时报 0，不沿用上一次的
         // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
+        self.deferred = false;
         self.convert_us = 0;
         self.timing = EncodeTiming::default();
         self.last_budget = budget;
@@ -2053,8 +2058,29 @@ impl H264Encoder {
             "rate"
         };
         let cap = self.wide_cap(self.bps);
-        self.qp.set_cap(cap);
-        self.qp.set_refine_step(self.refine_step());
+        self.qp.set_limits(cap, self.refine_step());
+        let queue = match self.service {
+            Some(s) if s.queue_full() => self.qp.full_queue(
+                s.prior_parity(),
+                |input, actual| s.covers_growth(input, actual, target),
+                |n| s.can_repeat(n),
+            ),
+            // 空报告可能只在催更早的参考。只有上一帧独自在途才把超支归给它。
+            Some(s) if !s.queue_sampled() => match s.pending() {
+                peerdesk_core::media::PendingReference::Previous => qp::Queue::Unreported,
+                peerdesk_core::media::PendingReference::Earlier
+                | peerdesk_core::media::PendingReference::Partial
+                | peerdesk_core::media::PendingReference::Drained => qp::Queue::Unknown,
+            },
+            Some(s) if kind == qp::Kind::Refine && s.partial_sample() => qp::Queue::Recovering,
+            Some(_) => qp::Queue::Below,
+            None => qp::Queue::Unknown,
+        };
+        let qp_budget = qp::Budget {
+            target,
+            key_allowed,
+            queue,
+        };
         // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
         let moved = area.is_some().then(|| self.area.changed());
         let choice = match self.coarse_qp.take() {
@@ -2064,14 +2090,9 @@ impl H264Encoder {
                 qp: self.qp.capped(kind, q),
                 step: None,
             },
-            None => self.qp.choose(
-                kind,
-                target,
-                key_allowed,
-                pixels,
-                area.map(|a| a.by_detail),
-                moved,
-            ),
+            None => self
+                .qp
+                .choose(kind, qp_budget, pixels, area.map(|a| a.by_detail), moved),
         };
         let plan = encode_log::Plan {
             kind,
@@ -2094,6 +2115,16 @@ impl H264Encoder {
                 self.frame_id,
                 self.frame_at,
                 format_args!("outcome=no_improvement {plan}"),
+            );
+            return Ok(None);
+        }
+        let quote = refine::Quote(self.refine_estimate(choice, target));
+        if quote.0.is_some_and(|q| self.defer_refine(q)) {
+            self.deferred = true;
+            encode_log::record(
+                self.frame_id,
+                self.frame_at,
+                format_args!("outcome=defer_refine {plan}{quote}"),
             );
             return Ok(None);
         }
@@ -2164,13 +2195,10 @@ impl H264Encoder {
             (qp::Kind::Refine, _) => qp::Coded::Unchanged,
             (qp::Kind::Change, None) => qp::Coded::Unknown,
         };
-        self.qp.on_frame(
-            kind,
-            u64::try_from(data.len()).unwrap_or(u64::MAX),
-            qp,
-            pixels,
-            coded,
-        );
+        let actual = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        self.refine_cost.observe(kind, choice, target, actual, area);
+        self.qp
+            .commit_frame(kind, actual, qp, pixels, coded, qp_budget);
         let converged = self.qp.converged();
         self.soft_converged = Some(converged);
         let retry = if retry_us.is_some() {
@@ -2183,9 +2211,10 @@ impl H264Encoder {
             "ineligible"
         };
         encode_log::record(self.frame_id, self.frame_at, format_args!(
-            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged}",
+            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged}{quote} area_points={} area_detail={}",
             first.timing.setup_us, first.timing.compute_us, first.key, encode_log::Value(retry_qp),
-            encode_log::Value(retry_us), data.len()
+            encode_log::Value(retry_us), data.len(),
+            encode_log::Value(area.map(|a| a.by_points)), encode_log::Value(area.map(|a| a.by_detail))
         ));
         Ok(Some(self.finish(
             &data,
@@ -2586,6 +2615,14 @@ impl VideoEncoder for H264Encoder {
         self.key_reason = "有帧丢了（接收端解不了后面的帧）";
     }
 
+    fn refine_status(&self) -> peerdesk_core::video::RefineStatus {
+        if self.deferred {
+            peerdesk_core::video::RefineStatus::Deferred
+        } else {
+            self.wants_refine().into()
+        }
+    }
+
     fn wants_refine(&self) -> bool {
         // 硬件编码器还攒着帧时也要接着调用，把它们取回来
         self.force_key
@@ -2617,6 +2654,10 @@ impl VideoEncoder for H264Encoder {
 
     fn set_burst_limit(&mut self, bytes: Option<usize>) {
         self.burst_limit = bytes;
+    }
+
+    fn set_service_budget(&mut self, budget: Option<peerdesk_core::media::ServiceBudget>) {
+        self.service = budget;
     }
 
     fn set_rate_stale(&mut self, stale: bool) {
@@ -2734,6 +2775,258 @@ mod tests {
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
     use std::ffi::c_void;
     use std::sync::Arc;
+
+    pub(super) fn busy_service() -> peerdesk_core::media::ServiceBudget {
+        use peerdesk_core::media::{MediaSender, SenderConfig};
+        use peerdesk_core::pacer::Pacer;
+        use peerdesk_core::transport::Fec;
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_fec(Fec::Rs);
+        let job = tx.start_frame(Time::ZERO, 50_000);
+        let size = job.link_bps.div_ceil(8 * 5);
+        let data = vec![1; usize::try_from(size).unwrap()];
+        let payload = FrameHeader {
+            codec: Codec::H264,
+            key: true,
+            width: 320,
+            height: 192,
+        }
+        .frame(&data);
+        let frame = EncodedFrame {
+            key: true,
+            qp: Some(29),
+            payload,
+        };
+        let mut queue = Pacer::new(Time::ZERO);
+        queue.push(
+            tx.finish_frame(Time::ZERO, &job, Some(frame), false)
+                .unwrap(),
+        );
+        tx.start_frame(tx.send_budget(&queue).at(Time(240_000)), 50_000)
+            .service
+            .unwrap()
+    }
+
+    #[test]
+    fn a_fresh_but_exhausted_path_cannot_accelerate_background_work() {
+        use peerdesk_core::adaptive::Feedback;
+        use peerdesk_core::media::{encode_feedback_v2, MediaSender, SenderConfig};
+        use peerdesk_core::transport::Fec;
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_fec(Fec::Rs);
+        tx.set_reports(true);
+        let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+        enc.changed_at = Some(Time::ZERO);
+        enc.set_rate_stale(false);
+        for at in [Time::ZERO, Time(66_666)] {
+            let job = tx.start_frame(at, 50_000);
+            let frame = EncodedFrame {
+                key: at == Time::ZERO,
+                qp: Some(26),
+                payload: FrameHeader {
+                    codec: Codec::H264,
+                    key: at == Time::ZERO,
+                    width: 320,
+                    height: 192,
+                }
+                .frame(&[1; 256]),
+            };
+            tx.finish_frame(at, &job, Some(frame), true).unwrap();
+        }
+        let feedback = encode_feedback_v2(
+            &Feedback {
+                queue_delay_us: 219_631,
+                ..Feedback::default()
+            },
+            &[],
+            None,
+        );
+        tx.on_feedback_datagram(Time(85_000), &feedback).unwrap();
+        for (at, expected) in [(Time(99_999), true), (Time(133_332), false)] {
+            let job = tx.start_frame(at, 50_000);
+            let service = job.service.unwrap();
+            enc.frame_at = Some(at);
+            enc.set_service_budget(Some(service));
+            let quote = refine::Estimate {
+                pending: service.pending(),
+                center: 321,
+                reserve: 321,
+                wire_bytes: service.wire_bytes(321).unwrap(),
+                available: service.available(REFINE_STEP_US),
+            };
+            let near = refine::Estimate {
+                available: quote.wire_bytes - 1,
+                ..quote
+            };
+            assert_eq!(enc.defer_refine(near), expected);
+            let exact = refine::Estimate {
+                available: quote.wire_bytes,
+                ..quote
+            };
+            assert!(!enc.defer_refine(exact));
+            assert_eq!(quote.available, 0);
+            assert_eq!(
+                enc.defer_refine(quote),
+                expected,
+                "{at:?}, interval {}",
+                job.interval_us
+            );
+        }
+    }
+
+    pub(super) fn sampled_service(queue_delay_us: u32) -> peerdesk_core::media::ServiceBudget {
+        use peerdesk_core::adaptive::Feedback;
+        use peerdesk_core::cc::report::ArrivalReport;
+        use peerdesk_core::media::{encode_feedback_v2, MediaSender, SenderConfig};
+        use peerdesk_core::transport::Fec;
+        let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+        tx.set_fec(Fec::Rs);
+        tx.set_reports(true);
+        let first = tx.start_frame(Time::ZERO, 50_000);
+        let frame = EncodedFrame {
+            key: true,
+            qp: Some(30),
+            payload: FrameHeader {
+                codec: Codec::H264,
+                key: true,
+                width: 320,
+                height: 192,
+            }
+            .frame(&[1; 512]),
+        };
+        let packets = tx
+            .finish_frame(Time::ZERO, &first, Some(frame), false)
+            .unwrap();
+        tx.on_packet_sent(Time(1), 1, packets.first().unwrap());
+        let receipt = encode_feedback_v2(
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                queue_delay_us,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: 1,
+                arrivals: vec![Some(Time(25_000))],
+            }),
+        );
+        tx.on_feedback_datagram(Time(50_000), &receipt).unwrap();
+        tx.start_frame(Time(240_000), 50_000).service.unwrap()
+    }
+
+    #[test]
+    fn a_drained_path_does_not_wait_for_another_receipt_to_confirm_old_cost() {
+        let mut enc = H264Encoder::new(15).with_hardware(fake_none);
+        enc.frame_at = Some(Time(240_000));
+        enc.changed_at = Some(Time::ZERO);
+        enc.set_rate_stale(true);
+        let service = sampled_service(1701);
+        enc.set_service_budget(Some(service));
+        let quote = refine::Estimate {
+            pending: service.pending(),
+            center: 1938,
+            reserve: 6597,
+            wire_bytes: service.wire_bytes(6597).unwrap(),
+            available: 4404,
+        };
+        assert!(!enc.defer_refine(quote));
+        let too_large = refine::Estimate {
+            available: service.wire_bytes(1938).unwrap() - 1,
+            ..quote
+        };
+        assert!(enc.defer_refine(too_large));
+    }
+
+    #[test]
+    fn stale_refine_waits_before_submit_without_spending_its_reference_or_blocking_input() {
+        let budget = busy_service();
+        assert_eq!(budget.available(REFINE_STEP_US), 0);
+        for next in ["fresh", "changed", "key", "idle", "no_service"] {
+            let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+            let screen = picture(320, 192);
+            let pace = |at| Pace {
+                at: Time(at),
+                rate_bps: 64_000,
+                link_bps: 128_497,
+            };
+            enc.set_pace(pace(0));
+            enc.coarse_next(40);
+            let _first = enc.encode(1, &screen, true, 300).unwrap().unwrap();
+            let before = enc.qp.clone();
+            enc.set_service_budget(Some(budget));
+            enc.set_rate_stale(true);
+            enc.set_pace(pace(240_000));
+            let (pending, log) =
+                with_h264_encode_log(|| enc.encode(2, &screen, false, 214).unwrap());
+            assert!(pending.is_none(), "{log}");
+            assert!(log.contains("outcome=defer_refine"), "{log}");
+            assert!(log.contains("reserve_bytes="), "{log}");
+            assert_eq!(
+                enc.refine_status(),
+                peerdesk_core::video::RefineStatus::Deferred
+            );
+            assert_eq!(before, enc.qp);
+            assert!(enc.wants_refine());
+            if next == "key" {
+                enc.on_lost(1);
+            }
+            if next == "no_service" {
+                enc.set_service_budget(None);
+            }
+            enc.set_rate_stale(next != "fresh");
+            enc.set_pace(pace(if next == "idle" {
+                peerdesk_core::scale::LONG_IDLE_US
+            } else {
+                300_000
+            }));
+            let out = enc.encode(2, &screen, next == "changed", 214).unwrap();
+            assert!(out.is_some(), "{next}");
+            assert_ne!(
+                enc.refine_status(),
+                peerdesk_core::video::RefineStatus::Deferred
+            );
+            assert_eq!(out.unwrap().key, next == "key");
+        }
+    }
+
+    #[test]
+    fn refine_plan_quotes_the_accepted_step_even_when_the_next_one_was_declined() {
+        let mut control = qp::QpControl::default();
+        let pixels = 1_000_000;
+        control.on_frame(qp::Kind::Key, 10_000, 34, pixels, qp::Coded::Unknown);
+        control.set_refine_step(Some(1_500));
+        let choice = control.choose(
+            qp::Kind::Refine,
+            qp::Budget {
+                target: 1_500,
+                key_allowed: 2_000,
+                queue: qp::Queue::Unknown,
+            },
+            pixels,
+            None,
+            None,
+        );
+        assert_eq!(choice.qp, 33);
+        let plan = encode_log::Plan {
+            kind: qp::Kind::Refine,
+            fresh: false,
+            force_key: false,
+            rate_from_sender: true,
+            bps: 60_000,
+            target: 1_500,
+            limit: "rate",
+            allowed: 2_000,
+            cap: None,
+            choice,
+        };
+        let accepted = control.key_bytes(pixels, 33) - control.key_bytes(pixels, 34);
+        assert!(
+            plan.to_string()
+                .contains(&format!("step_accepted_bytes={accepted}")),
+            "{plan}"
+        );
+    }
 
     #[test]
     fn encode_log_explains_first_frame_stillness_and_forced_recovery() {

@@ -245,7 +245,7 @@ impl ArrivalRecorder {
 /// 发送端：发出的包（等报告对账）。
 #[derive(Debug, Clone, Default)]
 pub struct SendHistory {
-    packets: VecDeque<SentPacket>,
+    packets: VecDeque<(SentPacket, Option<(u32, u16)>)>,
     latest_original_gap: Option<(Time, u32)>,
 }
 
@@ -261,14 +261,29 @@ impl SendHistory {
 
     /// 记一个发出的包（序号递增）。太老的丢掉。
     pub fn on_sent(&mut self, packet: SentPacket) {
+        self.on_sent_for(packet, None);
+    }
+
+    /// 可选的原片身份与包一起过期。包种类和估计器看到的原片帧号保持不变。
+    pub(crate) fn on_sent_for(&mut self, packet: SentPacket, fragment: Option<(u32, u16)>) {
         while self
             .packets
             .front()
-            .is_some_and(|p| packet.send_time.since(p.send_time) > HISTORY_US)
+            .is_some_and(|(p, _)| packet.send_time.since(p.send_time) > HISTORY_US)
         {
             self.packets.pop_front();
         }
-        self.packets.push_back(packet);
+        self.packets.push_back((packet, fragment));
+    }
+
+    /// 帧确认只证明画面已解出。交网后还没对账的副本仍会影响下一批的服务时间。
+    pub(crate) fn unreported_retries(&self, start: Time) -> impl Iterator<Item = u32> + '_ {
+        self.packets
+            .iter()
+            .rev()
+            .take_while(move |(packet, _)| packet.send_time >= start)
+            .filter(|(packet, _)| packet.kind == PacketKind::Retransmit)
+            .filter_map(|(_, fragment)| fragment.map(|(frame, _)| frame))
     }
 
     /// 按交网次序取最新原片缺口。未覆盖、重复报告和无原片身份的包都不能更新它。
@@ -279,21 +294,31 @@ impl SendHistory {
 
     /// 对账一份报告：报告里每个能在历史里找到的包，按序号顺序交出。报告过的包从历史里去掉。
     pub fn resolve(&mut self, report: &ArrivalReport) -> Vec<PacketResult> {
+        self.resolve_with(report, |_, _| {})
+    }
+
+    pub(crate) fn resolve_with(
+        &mut self,
+        report: &ArrivalReport,
+        mut record: impl FnMut(Option<(u32, u16)>, &PacketResult),
+    ) -> Vec<PacketResult> {
         let mut out = Vec::with_capacity(report.arrivals.len());
         for (i, recv_time) in report.arrivals.iter().enumerate() {
             let seq = report
                 .base_seq
                 .wrapping_add(u32::try_from(i).unwrap_or(u32::MAX));
-            if let Some(pos) = self.packets.iter().position(|p| p.seq == seq) {
-                if let Some(sent) = self.packets.remove(pos) {
+            if let Some(pos) = self.packets.iter().position(|(p, _)| p.seq == seq) {
+                if let Some((sent, fragment)) = self.packets.remove(pos) {
                     if let (None, Some(frame)) = (recv_time, sent.frame) {
                         self.latest_original_gap =
                             self.latest_original_gap.max(Some((sent.send_time, frame)));
                     }
-                    out.push(PacketResult {
+                    let result = PacketResult {
                         sent,
                         recv_time: *recv_time,
-                    });
+                    };
+                    record(fragment, &result);
+                    out.push(result);
                 }
             }
         }
@@ -303,7 +328,7 @@ impl SendHistory {
     /// 已发出、还没有报告的字节数（在途量）。
     #[must_use]
     pub fn in_flight(&self) -> u64 {
-        self.packets.iter().map(|p| u64::from(p.size)).sum()
+        self.packets.iter().map(|(p, _)| u64::from(p.size)).sum()
     }
 }
 
@@ -319,6 +344,27 @@ mod tests {
             kind: PacketKind::Media,
             frame: None,
         }
+    }
+
+    #[test]
+    fn unreported_copies_belong_to_their_publication_even_at_the_same_tick() {
+        let mut history = SendHistory::new();
+        let copy = SentPacket {
+            kind: PacketKind::Retransmit,
+            ..sent(3, 20)
+        };
+        history.on_sent_for(copy, Some((7, 0)));
+        history.on_sent_for(sent(4, 21), Some((7, 1)));
+        assert_eq!(history.unreported_retries(Time(21)).next(), None);
+        assert_eq!(
+            history.unreported_retries(Time(20)).collect::<Vec<_>>(),
+            [7]
+        );
+        history.resolve(&ArrivalReport {
+            base_seq: 3,
+            arrivals: vec![None],
+        });
+        assert_eq!(history.unreported_retries(Time(20)).next(), None);
     }
 
     #[test]

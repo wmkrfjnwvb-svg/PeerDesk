@@ -10,9 +10,14 @@
 pub mod admission;
 #[cfg(feature = "network-trace")]
 use crate::trace::network::{self as diag, Key as TraceKey};
+use crate::video::RefineStatus;
 use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 mod arbiter;
 pub use arbiter::FeedbackEffect;
+mod allocation;
+mod service;
+pub use allocation::{SendBudget, Traffic};
+pub use service::{FrameStart, PendingReference, ServiceBudget, REFINE_STEP_US};
 pub mod budget;
 mod feedback_in;
 mod flight;
@@ -47,14 +52,13 @@ use crate::screen::Screen;
 use crate::temporal::Hint;
 use crate::time::Time;
 use crate::transport::{
-    fragment, parity_for, rs_parity_for, Fec, Reassembler, VideoPacket, PROGRESS, RS_PARITY_PREFIX,
-    WHOLE_FRAME,
+    fragment, parity_for, rs_parity_for, Fec, Reassembler, VideoPacket, PROGRESS, WHOLE_FRAME,
 };
 use crate::video::{Codec, EncodedFrame, FrameHeader, Pace, VideoDecoder, VideoEncoder};
 use crate::wire::{Reader, Writer};
 
 pub use crate::desktop_sim::FLAG_PARITY;
-use crate::proto::{HEADER_LEN, VIDEO_HEADER_LEN};
+use crate::proto::HEADER_LEN;
 
 /// 一条反馈最多带多少个重传请求。
 pub const MAX_NACKS: usize = 48;
@@ -319,6 +323,7 @@ enum FollowingCapture {
 #[derive(Debug, Clone)]
 struct Kept {
     frame: u32,
+    resume: service::Resume,
     following: FollowingCapture,
     input: FrameInput,
     /// 首次交给节奏器的时刻。重传请求会刷新判丢计时，但不能改变完整交付耗时。
@@ -326,10 +331,6 @@ struct Kept {
     /// 编码帧本身的长度，不含分片头、纠错和重传。
     bytes: u64,
     packets: Vec<Outgoing>,
-    /// 原包从节奏器实际发出的时间（`None`：还在排队）。还在排队的不重传：接收端只知道“没收到”，
-    /// 不知道它还没发（窄带宽上一个大关键帧要分几秒发完）；刚发出的也不重传：它还在路上。
-    /// 照 WebRTC `RtpPacketHistory`：还在等发送的包不响应重传请求，上次实际发出后一个往返之内也不响应。
-    sent: Vec<Option<Time>>,
 }
 
 /// 发送端的计数。
@@ -341,11 +342,11 @@ pub struct SenderStats {
     pub keyframes: u32,
     /// 编码后的字节数（不含分片头和校验分片）。
     pub video_bytes: u64,
-    /// 发出的数据报字节数（含校验分片，不含数据报头）。
+    /// 发布的原片和校验片、批准的补片包体字节数。撤销不回写该历史计数。
     pub wire_bytes: u64,
     /// 判定丢失、让编码器恢复的帧数。
     pub lost: u32,
-    /// 按接收端的请求重传的分片数。
+    /// 已批准的补片数量，含静默重试。
     pub retransmitted: u32,
     /// 因为持续丢包从“稳定”换成“无线”画像的次数。
     pub profile_switches: u32,
@@ -451,6 +452,12 @@ pub struct FrameJob {
     pub frame_id: u32,
     /// 字节预算。
     pub budget: usize,
+    /// 新画面已等过完整在途周期时锁定的包体窗口。编码期间的回报不能扩大它。
+    pub delayed_window: Option<u64>,
+    /// 本任务开编时的纠错比例及采样损耗。普通 RS 的保护报价保留一个分配间隔。
+    pub protection: (u16, u16),
+    /// 常规 RS 任务可用的占线预算，和输入借用互斥。
+    pub service: Option<ServiceBudget>,
     /// 额外的大帧上限（字节），只作用于该任务。
     pub burst_limit: Option<usize>,
     /// 上次之后判定丢失的帧。
@@ -492,10 +499,10 @@ pub fn encode_job(
     job: &FrameJob,
     frame: &Frame,
     changed: bool,
-) -> Result<(Option<EncodedFrame>, bool), Error> {
+) -> Result<(Option<EncodedFrame>, RefineStatus), Error> {
     prepare(encoder, job);
     let encoded = encoder.encode_frame(job.frame_id, frame, changed, job.budget)?;
-    Ok((encoded, encoder.wants_refine()))
+    Ok((encoded, encoder.refine_status()))
 }
 
 /// 在编码器所在的地方执行内容描述任务；通知准备与像素任务使用同一处规则。
@@ -504,10 +511,10 @@ pub fn encode_described_job(
     job: &FrameJob,
     content: &ContentDesc,
     changed: bool,
-) -> Result<(Option<EncodedFrame>, bool), Error> {
+) -> Result<(Option<EncodedFrame>, RefineStatus), Error> {
     prepare(encoder, job);
     let encoded = encoder.encode_described(job.frame_id, content, changed, job.budget)?;
-    Ok((encoded, encoder.wants_refine()))
+    Ok((encoded, encoder.refine_status()))
 }
 
 /// 编码前把任务里的丢帧、确认、比例、控制端窗口交给编码器。
@@ -522,6 +529,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
     encoder.set_burst_limit(job.burst_limit);
+    encoder.set_service_budget(job.service);
     encoder.set_pace(Pace {
         at: job.started,
         rate_bps: job.rate_bps,
@@ -618,20 +626,18 @@ pub struct MediaSender {
     notes: (Vec<u32>, Option<(u32, u32)>),
     /// 编码器上次报告的“还要不要继续交画面”（编码器在别的线程时用）。
     refine: bool,
+    /// 上次因交网预算不足暂缓。只由下一次成功发布消费。
+    deferred: bool,
     network: Network,
     /// 未结算帧只在这里保留，重传数据由 recent 单独持有。
     flight: flight::Flight,
     last_frame: u32,
     reference: reference::Reference,
     stats: SenderStats,
+    submitted: Traffic,
     /// 还没有定论的帧的数据分片，留着重传。
     recent: VecDeque<Kept>,
     stage_identities: Option<crate::stage_feedback::IdentityRing>,
-    /// 每个分片的重传状态：`None` 还在节奏器里排队（不再排第二份），`Some(t)` 在 `t` 实际发出
-    /// （之后一个往返加排队之内不重复重传）。照 WebRTC `RtpPacketHistory`：按实际发出的时间算，
-    /// 不按交给节奏器的时间算——节奏器排一秒的时候，按交出时间算会每个往返再塞一份同样的包，
-    /// 节奏器里全是重复的重传（2026-11 微软轨迹 ms-05729 实测：关键帧早送到了，节奏器里还有 164 KB 重传）。
-    resent: repair::Retries,
     rtt_us: u64,
     /// 纠错方式（握手协商）。
     fec: Fec,
@@ -641,8 +647,8 @@ pub struct MediaSender {
     frame_interval_us: u64,
     /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
     inter_cost: overlap::InterCost,
-    /// 自上一次采集交给编码器后是否又有新的桌面。只在提交下一任务时消费。
-    input_pending: bool,
+    /// 上次开编后首次变化。后来的采集继续合并，不重置最早等待时刻。
+    input_since: Option<Time>,
     encode_us: u64,
     encode_hw: bool,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
@@ -714,21 +720,22 @@ impl MediaSender {
             encoder: None,
             codec,
             notes: (Vec::new(), None),
+            deferred: false,
             refine: false,
             flight: flight::Flight::default(),
             last_frame: 0,
             reference: reference::Reference::default(),
             stats: SenderStats::default(),
+            submitted: Traffic::default(),
             recent: VecDeque::new(),
             stage_identities: None,
-            resent: repair::Retries::new(),
             rtt_us: 0,
             fec: Fec::Xor,
             governor: FpsGovernor::with_policy(cfg.fps, &cfg.policy),
             sent_start: None,
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
             inter_cost: overlap::InterCost::default(),
-            input_pending: false,
+            input_since: None,
             encode_us: 0,
             encode_hw: false,
             refresh: Refresh::default(),
@@ -803,6 +810,12 @@ impl MediaSender {
         self.reports
     }
 
+    /// 已成功交网的分项费用。原有 SenderStats 的批准计数另行保留。
+    #[must_use]
+    pub const fn submitted(&self) -> Traffic {
+        self.submitted
+    }
+
     /// 一个数据报交给了网络（`seq` 是数据报头里的序号）。到达报告据此对账。
     pub fn on_packet_sent(&mut self, now: Time, seq: u32, out: &Outgoing) {
         self.on_packet_dispatched(now, seq, out, None);
@@ -822,6 +835,7 @@ impl MediaSender {
             }
         }
         self.touch(now);
+        self.submitted.add(out);
         // 发出的画面和重传都从“应用受限”的预算桶里扣
         let size = u64::try_from(out.body.len().saturating_add(HEADER_LEN)).unwrap_or(u64::MAX);
         // （探测包不算：它不是应用要发的量，算进去的话一组探测就把“应用受限”顶掉、接着的一轮被中止）
@@ -839,28 +853,6 @@ impl MediaSender {
             };
             *bytes = bytes.saturating_add(size);
         }
-        match (out.kind, out.fragment) {
-            (PacketKind::Retransmit, Some(key)) => {
-                if let Some(state) = self.resent.get_mut(&key) {
-                    *state = Some(now);
-                }
-            }
-            // 原包（数据分片；校验分片的序号是组号，不记）
-            (PacketKind::Media, Some((frame, index))) if out.flags & FLAG_PARITY == 0 => {
-                if let Some(sent) = self
-                    .recent
-                    .iter_mut()
-                    .find(|k| k.frame == frame)
-                    .and_then(|k| k.sent.get_mut(usize::from(index)))
-                {
-                    *sent = Some(now);
-                }
-            }
-            (PacketKind::Media | PacketKind::Retransmit | PacketKind::Probe(_), _) => {}
-        }
-        if !self.reports {
-            return;
-        }
         let packet = SentPacket {
             seq,
             send_time: now,
@@ -871,20 +863,22 @@ impl MediaSender {
                 .filter(|_| out.kind == PacketKind::Media && out.flags & FLAG_PARITY == 0)
                 .map(|(frame, _)| frame),
         };
+        let fragment = out
+            .fragment
+            .filter(|_| packet.frame.is_some() || out.kind == PacketKind::Retransmit);
+        if let Some(id) = fragment {
+            self.network.attempts.sent(id, packet);
+        }
+        if !self.reports {
+            return;
+        }
         // 只有真正交网的原始分片携带总片数。
         let kept = packet
             .frame
             .and_then(|frame| self.recent.iter().find(|k| k.frame == frame));
         let total =
             kept.and_then(|k| std::num::NonZeroU32::new(u32::try_from(k.packets.len()).ok()?));
-        #[cfg(feature = "network-trace")]
-        if let Some(id) = out
-            .fragment
-            .filter(|_| packet.frame.is_some() || out.kind == PacketKind::Retransmit)
-        {
-            self.network.sent_fragment(id, packet);
-        }
-        self.network.sent(packet, total, dispatch_bps);
+        self.network.sent(packet, fragment, total, dispatch_bps);
         if let Some(k) = kept.filter(|k| k.input != FrameInput::Other) {
             self.network.frame_input(k.frame, k.input);
         }
@@ -1298,6 +1292,15 @@ impl MediaSender {
         if !self.reports {
             return normal;
         }
+        // 发生过本地积压超龄且最近反馈仍有排队。新媒体先用可持续目标，
+        // 不把为修复准备的短时速度交给新视频。
+        if pacer.restarting_media(now)
+            && self
+                .last_observation()
+                .is_some_and(|o| o.feedback.queue_delay_us != 0)
+        {
+            return normal.min(self.rate_bps());
+        }
         self.network
             .repair_pacing_bps(now)
             .map_or(normal, |repair| pacer.dispatch_bps(normal, repair))
@@ -1358,9 +1361,9 @@ impl MediaSender {
         self.recent.back().is_some_and(|k| {
             k.following == FollowingCapture::Borrowed
                 && self.flight.contains(k.frame)
-                && k.sent.iter().flatten().min().is_none_or(|first| {
-                    self.input_pending
-                        && now.since(*first) < 1_000_000 / u64::from(self.fps().max(1))
+                && self.network.attempts.first(k.frame).is_none_or(|first| {
+                    self.input_since.is_some()
+                        && now.since(first) < 1_000_000 / u64::from(self.fps().max(1))
                 })
         })
     }
@@ -1368,7 +1371,7 @@ impl MediaSender {
     // 提前输入若经过一轮反馈仍未结算，而紧随的增量帧已经交网，
     // 最多等到后者自己的回执机会。只合并后续采集，不迟滞静止细化或独立帧修复。
     fn awaiting_input_receipt(&self, now: Time) -> bool {
-        if !self.input_pending {
+        if self.input_since.is_none() {
             return false;
         }
         let mut pending = self.recent.iter().rev();
@@ -1384,18 +1387,15 @@ impl MediaSender {
             return false;
         }
         let wait = self.resend_after_us();
-        early
-            .sent
-            .iter()
-            .flatten()
-            .min()
-            .is_some_and(|&t| now.since(t) >= wait)
-            && latest
-                .sent
-                .iter()
-                .flatten()
-                .min()
-                .is_some_and(|&t| now.since(t) < wait)
+        self.network
+            .attempts
+            .first(early.frame)
+            .is_some_and(|t| now.since(t) >= wait)
+            && self
+                .network
+                .attempts
+                .first(latest.frame)
+                .is_some_and(|t| now.since(t) < wait)
     }
 
     // 只缩短排在同源修复之后的第一次输入等待。仍受原在途字节、节奏器和帧率限制，
@@ -1404,21 +1404,19 @@ impl MediaSender {
         self.recent.back().is_some_and(|k| {
             k.frame == self.reference.anchor()
                 && k.following == FollowingCapture::NewInput
-                && k.sent.iter().all(Option::is_some)
+                && self.network.attempts.last_complete(k.frame).is_some()
                 && self.inter_cost.repair_ready(
                     now,
                     self.resend_after_us(),
                     overlap::Recovery::new(
                         self.fec,
-                        k.sent.len(),
+                        k.packets.len(),
                         self.flight
                             .frames()
                             .find(|f| f.id == k.frame)
                             .and_then(|f| f.progress.map(|(_, count)| count)),
                     ),
-                    self.resent
-                        .range((k.frame, 0)..=(k.frame, u16::MAX))
-                        .map(|(_, at)| *at),
+                    self.network.attempts.retries(k.frame),
                 )
         })
     }
@@ -1439,17 +1437,21 @@ impl MediaSender {
 
     // 首片真正交网才开始计时。只用当前发送历史和本地需求，不预知下一次输入。
     fn refinement_window(&self, now: Time, input: &Kept) -> Option<budget::RefinementWindow> {
-        let demand = self.frame_demand(self.input_pending);
+        let demand = self.frame_demand(self.input_since.is_some());
         if !demand.encoder
             || demand.changed
             || demand.loss_notice
             || demand.refresh != Refresh::default()
             || self.key_pending()
-            || self.recent.back()?.sent.iter().any(Option::is_none)
+            || self
+                .network
+                .attempts
+                .last_complete(self.recent.back()?.frame)
+                .is_none()
         {
             return None;
         }
-        let first = *input.sent.iter().flatten().min()?;
+        let first = self.network.attempts.first(input.frame)?;
         let payload_bytes = self
             .recent
             .iter()
@@ -1480,9 +1482,10 @@ impl MediaSender {
             self.rtt_us,
             self.rate_bps(),
             self.frame_budget(),
-            recent,
+            recent.body,
             self.key_pending(),
         );
+        state.reference_reserve = recent.reference;
         state.follow_repair = state.key_pending && self.can_follow_repair(now);
         state.input_slot_busy = self.input_slot_busy(now);
         state.awaiting_input_receipt = self.awaiting_input_receipt(now);
@@ -1568,7 +1571,7 @@ impl MediaSender {
     pub fn screen_changed(&mut self, now: Time) {
         self.touch(now);
         self.scale.on_change(now);
-        self.input_pending = true;
+        self.input_since.get_or_insert(now);
         if let Some(latest) = self.recent.back_mut() {
             latest.following = match latest.following {
                 FollowingCapture::IdleRepair => FollowingCapture::NewInput,
@@ -1600,13 +1603,15 @@ impl MediaSender {
         self.view = view;
     }
 
-    /// 最近的关键帧还没确认。
     /// 节奏器里的这个包还要不要发：它的帧已经有定论（送到了，或接收端已经放弃）就不发了，
     /// 免得节奏器一直在发没用的包、把新画面挡在后面（会话在每份反馈之后清一次节奏器）。
     #[must_use]
     pub fn wanted(&self, out: &Outgoing) -> bool {
-        out.fragment
-            .is_none_or(|(frame, _)| self.flight.contains(frame))
+        out.fragment.is_none_or(|id| {
+            self.flight.contains(id.0)
+                && (out.kind != PacketKind::Retransmit
+                    || self.network.attempts.retry(id) == Some(network::attempts::Retry::Queued))
+        })
     }
 
     /// 诊断用：最早尚未结算的帧。实际判丢仍由发送端处理。
@@ -1688,12 +1693,12 @@ impl MediaSender {
     /// 返回要发出的数据报（可能为空：画面没变、清晰度也补完了）。
     pub fn on_frame(
         &mut self,
-        now: Time,
+        start: impl Into<FrameStart>,
         screen: &Screen,
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<Outgoing>, Error> {
-        self.frame_with(now, changed, rtt_us, None, |encoder, job| {
+        self.frame_with(start, changed, rtt_us, None, |encoder, job| {
             encoder.encode(job.frame_id, screen, changed, job.budget)
         })
     }
@@ -1706,12 +1711,12 @@ impl MediaSender {
     /// 同 [`Self::on_frame`]。
     pub fn on_frame_any(
         &mut self,
-        now: Time,
+        start: impl Into<FrameStart>,
         frame: &Frame,
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<Outgoing>, Error> {
-        self.frame_with(now, changed, rtt_us, None, |encoder, job| {
+        self.frame_with(start, changed, rtt_us, None, |encoder, job| {
             encoder.encode_frame(job.frame_id, frame, changed, job.budget)
         })
     }
@@ -1722,12 +1727,12 @@ impl MediaSender {
     /// 编码器不收内容描述；其余同 [`Self::on_frame`]。
     pub fn on_described(
         &mut self,
-        now: Time,
+        start: impl Into<FrameStart>,
         content: &ContentDesc,
         changed: bool,
         rtt_us: u64,
     ) -> Result<Vec<Outgoing>, Error> {
-        self.frame_with(now, changed, rtt_us, None, |encoder, job| {
+        self.frame_with(start, changed, rtt_us, None, |encoder, job| {
             encoder.encode_described(job.frame_id, content, changed, job.budget)
         })
     }
@@ -1735,14 +1740,14 @@ impl MediaSender {
     /// 同步编码的 RGB 对照，与延后完成的路径使用同一份同源判断和分片规则。
     pub fn on_rgb_frame(
         &mut self,
-        now: Time,
+        start: impl Into<FrameStart>,
         screen: &std::sync::Arc<Screen>,
         changed: bool,
         rtt_us: u64,
         history: &mut crate::temporal::Source,
     ) -> Result<Vec<Outgoing>, Error> {
         self.frame_with(
-            now,
+            start,
             changed,
             rtt_us,
             Some((history, screen)),
@@ -1753,22 +1758,24 @@ impl MediaSender {
     /// 一帧的全过程：开始（帧号、预算）→ `encode` 编这一帧 → 切片、纠错。画面是什么形式由 `encode` 决定。
     fn frame_with(
         &mut self,
-        now: Time,
+        start: impl Into<FrameStart>,
         changed: bool,
         rtt_us: u64,
         rgb: Option<(&mut crate::temporal::Source, &std::sync::Arc<Screen>)>,
         encode: impl FnOnce(&mut dyn VideoEncoder, &FrameJob) -> Result<Option<EncodedFrame>, Error>,
     ) -> Result<Vec<Outgoing>, Error> {
+        let start = start.into();
+        let now = start.at;
         if changed {
             self.screen_changed(now);
         }
-        let job = self.start_frame(now, rtt_us);
+        let job = self.start_frame(start, rtt_us);
         let mut encoder = self.encoder.take().ok_or(Error::InvalidArgument(
             "编码器不在这里：用 start_frame / finish_frame",
         ))?;
         prepare(encoder.as_mut(), &job);
         let result =
-            encode(encoder.as_mut(), &job).map(|encoded| (encoded, encoder.wants_refine()));
+            encode(encoder.as_mut(), &job).map(|encoded| (encoded, encoder.refine_status()));
         self.encoder = Some(encoder);
         let (encoded, refine) = result?;
         let hint = rgb.and_then(|(history, source)| {
@@ -1778,7 +1785,9 @@ impl MediaSender {
     }
 
     /// 开始一帧：判定超时丢失，分配帧号和字节预算，带上要交给编码器的通知。
-    pub fn start_frame(&mut self, now: Time, rtt_us: u64) -> FrameJob {
+    pub fn start_frame(&mut self, start: impl Into<FrameStart>, rtt_us: u64) -> FrameJob {
+        let start = start.into();
+        let now = start.at;
         self.touch(now);
         self.rtt_us = rtt_us;
         self.governor.on_start(now);
@@ -1795,9 +1804,7 @@ impl MediaSender {
             .is_some_and(|k| oldest.is_none_or(|o| k.frame < o))
         {
             if let Some(k) = self.recent.pop_front() {
-                self.resent.retain(|(frame, _), _| *frame != k.frame);
-                #[cfg(feature = "network-trace")]
-                self.network.forget(k.frame);
+                self.network.attempts.forget(k.frame);
             }
         }
         let key_pending = self.key_pending();
@@ -1849,10 +1856,20 @@ impl MediaSender {
 
         let (lost, feedback) = std::mem::take(&mut self.notes);
         self.refresh = Refresh::default();
-        self.input_pending = false;
+        let fec = self.fec_permille();
+        // 开编时冻结输入归属。编码期间的下一次采集不能改变该任务。
+        let service = self.service_budget(start, &plan, fec);
+        let delayed_window = self
+            .input_since
+            .take()
+            .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
+            .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: plan.frame.bytes,
+            delayed_window,
+            service: service.filter(|_| delayed_window.is_none()),
+            protection: (fec, plan.inputs.feedback.map_or(0, |r| r.loss_permille)),
             burst_limit: plan.burst_limit,
             lost,
             feedback,
@@ -1932,7 +1949,7 @@ impl MediaSender {
             return None;
         }
         let id = self.quiet_fragment(now, 0)?;
-        if self.resent.contains_key(&id) {
+        if self.network.attempts.retry(id).is_some() {
             return None;
         }
         self.enqueue_quiet(now, id)
@@ -1965,7 +1982,7 @@ impl MediaSender {
         now: Time,
         job: &FrameJob,
         encoded: Option<EncodedFrame>,
-        refine: bool,
+        refine: impl Into<RefineStatus>,
     ) -> Result<Vec<Outgoing>, Error> {
         self.finish_with_hint(now, job, encoded, refine, None)
     }
@@ -1976,13 +1993,17 @@ impl MediaSender {
         now: Time,
         job: &FrameJob,
         encoded: Option<EncodedFrame>,
-        refine: bool,
+        refine: impl Into<RefineStatus>,
         hint: Option<Hint>,
     ) -> Result<Vec<Outgoing>, Error> {
         self.touch(now);
-        self.refine = refine;
+        let status = refine.into();
+        self.refine = status != RefineStatus::Idle;
         let encode_us = std::mem::take(&mut self.encode_us);
         let Some(encoded) = encoded else {
+            if status == RefineStatus::Deferred {
+                self.deferred = true;
+            }
             return Ok(Vec::new());
         };
         // 发了一帧：下一帧的预算从这一帧开始编的时刻算间隔
@@ -2048,22 +2069,14 @@ impl MediaSender {
         } else {
             self.last_frame
         };
-        let max = self
-            .cfg
-            .max_payload
-            .saturating_sub(VIDEO_HEADER_LEN)
-            // 按较长的 RS 校验分片头留出空间（异或的短 2 字节，不另算）
-            .saturating_sub(RS_PARITY_PREFIX);
-        let floor = self.fec_permille();
+        let max = self.symbol_width();
+        let (floor, loss) = job.protection;
         let protected = self.fec == Fec::Rs
             && job.burst_limit.is_some()
             && !encoded.key
             && self.codec == Codec::H264;
         let dependent = protected && self.awaiting_borrowed_input();
         let (max, ratio) = if protected {
-            let loss = self
-                .last_observation()
-                .map_or(0, |obs| obs.feedback.loss_permille);
             // 预算在开编时锁定。只有发布时仍依赖未结算的提前输入，
             // 才改变本帧分片形状。其余沿用原先的输入纠错比例。
             if dependent {
@@ -2072,9 +2085,32 @@ impl MediaSender {
                 let data = encoded.payload.len().div_ceil(max.max(1)).max(1);
                 (max, protection::input_redundancy(data, loss, floor))
             }
+        } else if job.service.is_some() && now.since(job.started) >= job.interval_us {
+            // 异步编码跨过报价周期。参考已经提交，普通列宽按当前保护要求结算，
+            // 不向开编预算追溯收费，也不能继续按原报价削减校验填充。
+            (max, self.fec_permille())
         } else {
             (max, floor)
         };
+        let initial = max;
+        let max = job
+            .delayed_window
+            .filter(|_| {
+                self.codec == Codec::H264 && self.fec == Fec::Rs && !encoded.key && !protected
+            })
+            .map_or(max, |window| {
+                protection::fit_window(encoded.payload.len(), max, ratio, window, job.budget)
+            });
+        // 像素一致只证明可复用画面。合并后的输入即使相同，也不借用补清晰的额度。
+        let background = job
+            .service
+            .filter(|s| !s.has_input && !encoded.key && hint.is_some_and(Hint::same_as_previous));
+        // 保护报价失效只影响分片布局，暂缓恢复资格仍按实际总量判定。
+        let max = background
+            .filter(|_| ratio == floor)
+            .map_or(max, |service| {
+                service.refine_width(encoded.payload.len(), max, job)
+            });
         let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
@@ -2121,10 +2157,22 @@ impl MediaSender {
             && encoded.key
             && job.lost.as_slice() == [self.last_frame]
             && hint.is_some_and(Hint::same_as_previous);
-        #[cfg(feature = "network-trace")]
-        self.network.publish(frame_id, data_count);
+        self.network.attempts.publish(frame_id, data_count);
+        let actual = Traffic::packets(&out);
+        let wire = actual.media_bytes();
+        let savings = initial
+            .saturating_sub(max)
+            .saturating_mul(out.len().saturating_sub(data_count));
+        let cost = flight::Cost {
+            body: wire,
+            reference: u64::try_from(savings).unwrap_or(u64::MAX),
+        };
+        // 省下的校验仍为尾片留存，不用它恢复一次突发。
+        let reserved = actual.wire_bytes().saturating_add(cost.reference);
+        let deferred = std::mem::take(&mut self.deferred);
         self.recent.push_back(Kept {
             frame: frame_id,
+            resume: service::Resume::published(job, deferred && background.is_some(), reserved),
             input: job.frame_input(encoded.key, hint),
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)
@@ -2141,26 +2189,20 @@ impl MediaSender {
             published: now,
             bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
             packets: out.get(..data_count).unwrap_or_default().to_vec(),
-            sent: vec![None; data_count],
         });
         self.last_frame = frame_id;
         if encoded.key {
             self.reference.publish_key(frame_id);
             self.stats.keyframes = self.stats.keyframes.saturating_add(1);
         }
-        let wire_total: usize = out.iter().map(|o| o.body.len()).sum();
         self.flight
-            .publish(frame_id, now, u64::try_from(wire_total).unwrap_or(u64::MAX));
+            .publish(frame_id, now, cost, data_count, out.len());
         self.stats.frames = self.stats.frames.saturating_add(1);
         self.stats.video_bytes = self
             .stats
             .video_bytes
             .saturating_add(u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX));
-        let wire: usize = out.iter().map(|o| o.body.len()).sum();
-        self.stats.wire_bytes = self
-            .stats
-            .wire_bytes
-            .saturating_add(u64::try_from(wire).unwrap_or(u64::MAX));
+        self.stats.wire_bytes = self.stats.wire_bytes.saturating_add(wire);
         Ok(out)
     }
 
@@ -2311,7 +2353,9 @@ impl MediaSender {
         self.apply_feedback(now, &input.feedback, input.extension, update, settled);
         let requests = repair::Requests::split(&input.requests, self.probe_ids, &self.recent);
         self.flight
-            .report(now, &requests.progress, &requests.missing);
+            .report_pending(now, &requests.progress, &requests.missing, |id| {
+                !self.network.attempts.received(id)
+            });
         Ok(self.plan_repairs(now, &input.feedback, &requests, history, observe))
     }
 
@@ -2340,7 +2384,7 @@ impl MediaSender {
             .stats
             .nack_requests
             .saturating_add(u32::try_from(requests.missing.len()).unwrap_or(u32::MAX));
-        let selected = plan.commit(&mut self.resent, &mut self.stats);
+        let selected = plan.commit(&mut self.network.attempts, &mut self.stats);
         // 只有确实被额度挡住才退出应用受限，收到 NACK 本身不能证明拥塞。
         if selected.capped {
             self.net_event(now, NetCause::ResendCapped);
@@ -2560,7 +2604,7 @@ impl MediaSender {
         if id != feedback.floor
             || id == self.reference.anchor()
             || kept.frame != id
-            || kept.sent.iter().any(Option::is_none)
+            || self.network.attempts.last_complete(kept.frame).is_none()
         {
             return None;
         }
@@ -3084,17 +3128,20 @@ impl MediaReceiver {
     pub fn feedback_datagram(&mut self, now: Time) -> Vec<u8> {
         let feedback = self.feedback(now);
         let mut nacks = self.nacks(now, MAX_NACKS);
+        // 先给进度留位置，只对最终写进数据报的请求登记等待机会。
+        let mut list = if self.probe_ids {
+            self.reassembler.progress(PROGRESS_FRAMES)
+        } else {
+            Vec::new()
+        };
+        nacks.truncate(MAX_NACKS.saturating_sub(list.len()));
+        self.reassembler.requested(now, &nacks);
         self.stats.nacks_sent = self
             .stats
             .nacks_sent
             .saturating_add(u32::try_from(nacks.len()).unwrap_or(u32::MAX));
-        // 新反馈格式：正在收的帧的进度排在前面（“还活着”和“要重传”是两个信号，见 PROGRESS）
-        if self.probe_ids {
-            let mut list = self.reassembler.progress(PROGRESS_FRAMES);
-            nacks.truncate(MAX_NACKS.saturating_sub(list.len()));
-            list.extend(nacks);
-            nacks = list;
-        }
+        list.extend(nacks);
+        let nacks = list;
         if self.reports {
             let report = self.arrivals.report();
             return encode_feedback_v2(&feedback, &nacks, report.as_ref());
@@ -3151,12 +3198,18 @@ mod tests {
     use crate::estimator::RateEstimator;
     use std::sync::{Arc, Mutex};
 
+    mod activity;
+    mod coordinator;
     mod idle_restore;
+    mod lifecycle;
     mod quiet_retry;
     #[cfg(feature = "network-trace")]
     mod repair_evidence;
+    mod repair_window;
+    mod rs_fit;
     mod scale_evidence;
     mod scale_supply;
+    mod service;
     mod stage_feedback;
     #[cfg(feature = "network-trace")]
     mod trace_pipeline;
@@ -5795,9 +5848,9 @@ mod tests {
                 &mut crate::stage_feedback::Latest::default(),
             )
             .unwrap();
-        FeedbackEffect::StageOnly.apply(&tx, &mut pacer);
+        FeedbackEffect::StageOnly.apply(&mut tx, &mut pacer);
         assert!(!pacer.is_empty(), "阶段快照无权清队列");
-        receipt.effect.apply(&tx, &mut pacer);
+        receipt.effect.apply(&mut tx, &mut pacer);
         assert!(pacer.is_empty(), "送达后不能再交网");
         assert_eq!(tx.last_observation().unwrap().feedback, before);
     }
@@ -6118,7 +6171,7 @@ mod tests {
         let first = sender.start_frame(Time::ZERO, 10_000);
         let (encoded, refine) = encode_described_job(&mut encoder, &first, &content, true).unwrap();
         let encoded = encoded.unwrap();
-        assert!(encoded.key && refine);
+        assert!(encoded.key && refine == RefineStatus::Pending);
         let (header, data) = FrameHeader::parse(&encoded.payload).unwrap();
         assert_eq!(
             decoder.decode(&header, data).unwrap().unwrap(),
@@ -6142,7 +6195,7 @@ mod tests {
         let (encoded, refine) =
             encode_described_job(&mut encoder, &second, &content, false).unwrap();
         assert!(
-            encoded.is_none() && !refine,
+            encoded.is_none() && refine == RefineStatus::Idle,
             "确认送达后同内容不再重复；漏转反馈会继续等待 ACK"
         );
         sender
@@ -6166,7 +6219,7 @@ mod tests {
             encode_described_job(&mut encoder, &recovery, &changed, false).unwrap();
         let encoded = encoded.unwrap();
         assert!(
-            encoded.key && refine,
+            encoded.key && refine == RefineStatus::Pending,
             "先收到 lost 才能在静止时产生恢复关键帧"
         );
         let (header, data) = FrameHeader::parse(&encoded.payload).unwrap();

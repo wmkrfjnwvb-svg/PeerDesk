@@ -1,7 +1,8 @@
 //! 反馈对发送队列的影响。只有仲裁决定撤销和插入顺序，节奏器持有队列和令牌。
 
-use super::{MediaSender, Outgoing};
+use super::{MediaSender, Outgoing, PacketKind};
 use crate::pacer::Pacer;
+use std::collections::BTreeSet;
 
 /// 已验证的反馈。阶段快照的独立判定不改变这里的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,16 +27,79 @@ impl FeedbackEffect {
     }
 
     /// 以当前在途帧为准。审批到入队之间可能已经收到更新的确认。
-    pub fn apply(self, sender: &MediaSender, pacer: &mut Pacer) {
+    pub fn apply(self, sender: &mut MediaSender, pacer: &mut Pacer) {
         let approved = match self {
             Self::StageOnly => return,
             Self::DeliveryOnly => None,
             Self::Network(batch) => Some(batch),
         };
-        pacer.retain(|packet| sender.wanted(packet));
+        // 已有预留保留原次序。重复投递的同一批审批不能再插队或重复占用额度。
+        let mut queued = BTreeSet::new();
+        let mut unique = |packet: &Outgoing| {
+            sender.wanted(packet)
+                && (packet.kind != PacketKind::Retransmit
+                    || packet.fragment.is_none_or(|id| queued.insert(id)))
+        };
+        pacer.retain(&mut unique);
         if let Some(mut batch) = approved {
-            batch.retain(|packet| sender.wanted(packet));
+            batch.retain(unique);
+            let mut grant = sender.send_budget(pacer);
+            batch.retain(|packet| {
+                if grant.reserve_repair(packet.body_bytes()) {
+                    return true;
+                }
+                sender.release(packet);
+                false
+            });
             pacer.push_front(batch);
         }
+    }
+}
+
+impl MediaSender {
+    fn release(&mut self, packet: &Outgoing) {
+        if let (PacketKind::Retransmit, Some(id)) = (packet.kind, packet.fragment) {
+            self.network.attempts.cancel(id);
+        }
+    }
+
+    fn dispatchable(&self, now: super::Time, packet: &Outgoing) -> bool {
+        if let (PacketKind::Retransmit, Some(id)) = (packet.kind, packet.fragment) {
+            // 本端的审批寿命不等于接收端的剩余重组时间。过期后仍可接受新请求。
+            return self
+                .network
+                .attempts
+                .queued_since(id)
+                .is_some_and(|at| now.since(at) < self.cfg.deadline_us);
+        }
+        true
+    }
+
+    /// 回报之后或队列在等待期间，帧可能已经结算。先撤销，再回填令牌和派发。
+    pub fn dispatch_ready(
+        &mut self,
+        now: super::Time,
+        pacer: &mut Pacer,
+        pacing: bool,
+    ) -> crate::pacer::Dispatch {
+        let mut expired = false;
+        pacer.retain(|packet| {
+            if !self.wanted(packet) {
+                self.release(packet);
+                return false;
+            }
+            if self.dispatchable(now, packet) {
+                return true;
+            }
+            expired = true;
+            self.release(packet);
+            false
+        });
+        let bps = self.dispatch_bps(now, pacer, pacing);
+        let resume = self.start_resume(pacer.starting_frame());
+        if expired || resume {
+            pacer.backlog_expired(now, bps);
+        }
+        pacer.dispatch(now, bps)
     }
 }

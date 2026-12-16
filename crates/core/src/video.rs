@@ -129,6 +129,24 @@ pub struct Pace {
     pub link_bps: u64,
 }
 
+/// 一次开编结束时是否还需调度。只有开编前确实被交网预算拦住才算暂缓。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefineStatus {
+    Idle,
+    Pending,
+    Deferred,
+}
+
+impl From<bool> for RefineStatus {
+    fn from(pending: bool) -> Self {
+        if pending {
+            Self::Pending
+        } else {
+            Self::Idle
+        }
+    }
+}
+
 /// 视频编码器。
 pub trait VideoEncoder: Send {
     /// 编码格式。
@@ -187,6 +205,11 @@ pub trait VideoEncoder: Send {
     /// 画面静止之后是否还要继续编（补清晰度）。为真时即使画面没变，发送端也要按时调用 [`Self::encode`]。
     fn wants_refine(&self) -> bool;
 
+    /// 旧编码器只声明是否需要继续。无输出也可能是等待静止或硬件尚未交回。
+    fn refine_status(&self) -> RefineStatus {
+        self.wants_refine().into()
+    }
+
     /// 按源画面的多少（千分比，1000 为原尺寸）编码。由发送端按网络决定（见 [`crate::media::MediaSender`]）；
     /// 尺寸变了的那一帧是关键帧。不支持缩放的编码器忽略。
     fn set_scale(&mut self, _permille: u16) {}
@@ -203,6 +226,9 @@ pub trait VideoEncoder: Send {
     /// 本次开编允许借用的大帧字节上限。None 仍按原时限估算。
     /// 只约束估算目标，实际大小由编码器和图像内容决定。
     fn set_burst_limit(&mut self, _bytes: Option<usize>) {}
+
+    /// 此任务的交网试算。传入 None 时清除上次任务的预算。
+    fn set_service_budget(&mut self, _budget: Option<crate::media::ServiceBudget>) {}
 
     /// 发送端交来下一帧之前给的节奏信息（见 [`Pace`]）。不用的编码器忽略。
     fn set_pace(&mut self, _pace: Pace) {}

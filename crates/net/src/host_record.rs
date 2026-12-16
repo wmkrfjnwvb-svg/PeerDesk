@@ -205,7 +205,10 @@ pub(crate) type EncodedInfo = (usize, bool, Option<u8>);
 
 /// 编码结果里出了帧的话，是它的信息；没出帧或编码出错为 `None`。
 pub(crate) fn encoded_info(
-    result: &Result<(Option<EncodedFrame>, bool), peerdesk_core::Error>,
+    result: &Result<
+        (Option<EncodedFrame>, peerdesk_core::video::RefineStatus),
+        peerdesk_core::Error,
+    >,
 ) -> Option<EncodedInfo> {
     let (encoded, _) = result.as_ref().ok()?;
     encoded.as_ref().map(|e| (e.payload.len(), e.key, e.qp))
@@ -286,6 +289,9 @@ mod tests {
         FrameJob {
             frame_id: 7,
             budget: 40_000,
+            delayed_window: None,
+            protection: (0, 0),
+            service: None,
             burst_limit: None,
             lost: Vec::new(),
             feedback: None,
@@ -433,16 +439,19 @@ mod tests {
 
     #[test]
     fn encoded_info_reads_the_result() {
-        let ok: Result<(Option<EncodedFrame>, bool), peerdesk_core::Error> = Ok((
+        let ok: Result<
+            (Option<EncodedFrame>, peerdesk_core::video::RefineStatus),
+            peerdesk_core::Error,
+        > = Ok((
             Some(EncodedFrame {
                 payload: vec![0; 12],
                 key: true,
                 qp: Some(28),
             }),
-            false,
+            false.into(),
         ));
         assert_eq!(encoded_info(&ok), Some((12, true, Some(28))));
-        assert_eq!(encoded_info(&Ok((None, true))), None);
+        assert_eq!(encoded_info(&Ok((None, true.into()))), None);
         assert_eq!(
             encoded_info(&Err(peerdesk_core::Error::InvalidArgument("x"))),
             None

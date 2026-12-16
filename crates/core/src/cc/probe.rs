@@ -15,3 +15,10 @@ pub struct ProbeCluster {
     /// 包数。
     pub packets: u32,
 }
+
+impl ProbeCluster {
+    /// 与节奏器的整数时钟一致。目标速率只决定本组派发间隔，不更新交付估计。
+    pub(crate) fn gap_us(self) -> u64 {
+        (u64::from(PROBE_PACKET_BYTES) * 8_000_000 / self.target_bps.max(1)).max(1)
+    }
+}

@@ -299,8 +299,7 @@ fn send_paced(
     media: &mut MediaSender,
 ) -> Result<(), NetError> {
     let now = link.now();
-    let bps = media.dispatch_bps(now, pacer, pacing);
-    let batch = pacer.dispatch(now, bps);
+    let batch = media.dispatch_ready(now, pacer, pacing);
     for o in batch.packets {
         if !source.current() {
             return Err(NetError::Closed(STOPPED_BY_HOST.to_owned()));
@@ -355,7 +354,8 @@ type EncodeJob = (FrameJob, Frame, bool, Time, u64);
 /// 证明和编码结果始终随原任务一起交回，不能拿已经更新的采集画面补算。
 struct EncodeDone {
     job: FrameJob,
-    result: Result<(Option<EncodedFrame>, bool), peerdesk_core::Error>,
+    result:
+        Result<(Option<EncodedFrame>, peerdesk_core::video::RefineStatus), peerdesk_core::Error>,
     took: u64,
     convert: u64,
     timing: EncodeTiming,
@@ -929,7 +929,7 @@ impl Accepted {
                                             j.measures(&mut media);
                                         }
                                     }
-                                    result.effect.apply(&media, &mut pacer);
+                                    result.effect.apply(&mut media, &mut pacer);
                                     if network {
                                         if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) {
                                             break e.to_string();
@@ -1088,7 +1088,7 @@ impl Accepted {
                     if let Some(j) = &journal {
                         j.measures(&mut media);
                     }
-                    for cluster in media.take_probes() {
+                    for cluster in media.take_probes_for(&pacer) {
                         pacer.push_probe(cluster);
                     }
                     if let Err(e) = send_paced(&source, &link, &mut pacer, pacing, &mut media) { break e.to_string(); }
@@ -1251,7 +1251,8 @@ impl Accepted {
                     }
                     // 在途数据超过上限：这一帧不编，变化攒着，等确认之后编最新的画面。
                     // （被在途上限、节奏器拦下时 frame_gate 记一次“网络受限”，码率控制据此判断发送端是不是应用受限）
-                    let pacer_busy = pacer.busy(media.pacing_bps(pacing), 1_000_000 / u64::from(opts.fps.max(1)));
+                    let allocation = media.send_budget(&pacer);
+                    let pacer_busy = media.pacer_busy(allocation, pacing);
                     if encoding {
                         continue;
                     }
@@ -1262,7 +1263,7 @@ impl Accepted {
                         continue;
                     }
                     let rtt = u64::try_from(link.rtt().as_micros()).unwrap_or(u64::MAX);
-                    let job = media.start_frame(link.now(), rtt);
+                    let job = media.start_frame(allocation.at(link.now()), rtt);
                     frame_log.encoded(job.frame_id, captured);
                     stamper.dispatched(link.now(), job.frame_id);
                     encoding_changed = std::mem::take(&mut pending_change);

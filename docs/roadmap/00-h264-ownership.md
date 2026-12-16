@@ -75,14 +75,14 @@ flowchart LR
 |模块|端|独占状态与决定|同轮只读|先前事实或外部事件|独占发布|不得做|
 |---|---|---|---|---|---|---|
 |RxIngress|收|校验数据报，记录实际到达、重复、乱序和接收时间|—|datagram|arrival|凭一次序号跳变判永久丢失|
-|Reassembly|收|按帧保存原片、校验片、恢复结果和当前缺口|arrival|—|assembly holes|决定发送端是否补发|
+|Reassembly|收|按帧保存原片、校验片、恢复结果和当前缺口|arrival|report|assembly holes|决定发送端是否补发|
 |Decode|收|参考链可解码性、提交及解码完成|assembly|@decoder|decoded|把解码任务入队当作解码完成|
 |Present|收|渲染提交及最后真正呈现的源和帧|decoded|@present|shown|推算可用带宽|
 |FeedbackOut|收|分别编码到达区间、缺片请求、送达位图及可用阶段，安排反馈|arrival holes assembly decoded shown|@feedback_tick @feedback_io|report|替发送端认定缺片已丢，伪造实显|
 |FeedbackIn|发|校验版本、代次、身份、序号窗口，区分旧重复与新证据|—|report @route @caps|receipts gaps arrival_map progress path_sample stages|更新码率、在途或编码器|
 |Source|发|记录源代次、输入变化、静止起点、内容需求和设备限制|—|@source @caps|demand limits|猜测网络容量|
 |PacketLedger|发|按实际包号登记交网尝试，把到达报告去重并与尝试匹配|arrival_map|sent|attempts packet_samples|把未报告包算成丢包或改节奏|
-|Flight|发|发布、有效进度、确认、明确作废和到期未确认，逐帧结算一次|receipts progress gaps|published sent @expiry @route|flight settlement|直接要求关键帧或改变容量|
+|Flight|发|发布、有效进度、确认、明确作废和到期未确认，逐帧结算一次|receipts progress gaps attempts|published sent @expiry @route|flight settlement|直接要求关键帧或改变容量|
 |Reference|发|维护可用参考、不可用参考、未知参考及恢复意图|settlement stages flight|published|reference|把确认超时写成解码失败|
 |Estimator|发|形成容量估计、下界、样本年龄、排队趋势与不确定性|packet_samples path_sample|job queue supply @rtt @route @control_tick|estimate|接纳缺片请求作容量测量或写编码预算|
 |LinkState|发|区分证据不足、拥塞、损耗、反馈停滞和恢复|estimate|@route @control_tick|condition|改速率或直接安排探测包|
@@ -97,7 +97,7 @@ flowchart LR
 |Admission|发|决定本次等待、跳过、恢复参考或开编，冻结任务参数|reference flight demand frame_budget dimensions interval fec_credit stages|queue @capture|job|篡改额度或凭空确认参考|
 |Encoder|发|执行 H.264 任务并报告实际耗时、字节、帧类型和是否需细化|job|@encoded|encoded supply|调整网络上限或直接重传|
 |Packetizer|发|绑定帧和参考编号，按工作单生成原片及校验片|encoded|—|published fragments|从发布推定已经交网|
-|Arbiter|发|在额度内选择保留、撤销、延后和排序，登记每笔预留|fragments repair_intent probe_intent repair_credit probe_credit send_credit reference settlement|queue sent|order|借用未知未来带宽或改变内容目标|
+|Arbiter|发|在额度内选择保留、撤销、延后和排序，登记每笔预留|fragments repair_intent probe_intent repair_credit probe_credit send_credit reference settlement attempts|queue sent|order|借用未知未来带宽或改变内容目标|
 |Pacer|发|唯一维护待发队列、令牌和实际可出队时刻|order pace_limit|@pacing_tick sent|queue dispatch|自行调整优先级、认定包已到达|
 |Transport|发|分配包号，记录交网结果、实际时刻及字节|dispatch|@transport|sent datagram|把成功交网当作对端收到|
 |Quality|观|只读关联源、发送、实际到达、解码和实显，逐阶段判定|shown sent arrival decoded settlement|@truth|quality|把离线真值或评分写回在线模块|

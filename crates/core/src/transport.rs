@@ -7,7 +7,7 @@
 //! 组内丢一个分片可以恢复。它便宜、没有额外依赖，对随机丢包有效；
 //! 对成串的丢包效果有限，那种情况靠重传（见 [`crate::adaptive`]）。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::proto::VideoHeader;
 use crate::wire::{Reader, Writer};
@@ -224,8 +224,14 @@ enum Parity {
 #[derive(Debug, Clone)]
 struct Partial {
     first_seen: Time,
-    /// 最近一次收到这一帧分片的时间。
-    last_seen: Time,
+    /// 最近一次接纳新分片的时间，重复和校验失败都不延长重组期。
+    last_progress: Time,
+    // 只记录本端实际写进反馈的原片身份。第二份同内容到达可表明请求批次仍在途中。
+    requested: BTreeSet<u16>,
+    // 最近一次进展后，是否在静默期内确实又请求了剩余缺口。
+    // 本地发出请求不能形成收片进展，也不能单独改变过期时刻。
+    outstanding: Option<Time>,
+    response: Option<Time>,
     ref_frame: u32,
     parts: Vec<Option<Vec<u8>>>,
     have: usize,
@@ -447,6 +453,29 @@ impl Reassembler {
         whole.chain(parts).take(limit).collect()
     }
 
+    /// 只读查询不产生等待机会。整帧和进度标记没有单片身份。
+    pub(crate) fn requested(&mut self, now: Time, missing: &[(u32, u16)]) {
+        if !self.keyframe_grace {
+            return;
+        }
+        for &(frame, index) in missing {
+            let Some(partial) = self.pending.get_mut(&frame) else {
+                continue;
+            };
+            if frame != partial.ref_frame
+                && partial
+                    .parts
+                    .get(usize::from(index))
+                    .is_some_and(Option::is_none)
+            {
+                partial.requested.insert(index);
+                if now.since(partial.last_progress) < self.deadline_us {
+                    partial.outstanding = Some(now);
+                }
+            }
+        }
+    }
+
     /// 正在收的帧的进度：`(帧号, PROGRESS | 已到的分片数)`，最新的 `limit` 帧。随重传请求一起发给发送端
     /// （见 [`PROGRESS`]）。
     #[must_use]
@@ -561,14 +590,16 @@ impl Reassembler {
             .entry(header.frame_id)
             .or_insert_with(|| Partial {
                 first_seen: now,
-                last_seen: now,
+                last_progress: now,
+                requested: BTreeSet::new(),
+                outstanding: None,
+                response: None,
                 ref_frame: header.ref_frame,
                 parts: vec![None; usize::from(data_count)],
                 have: 0,
                 parity: Vec::new(),
                 arrived: 0,
             });
-        partial.last_seen = now;
         if partial.parts.len() != usize::from(data_count) {
             return Err(Error::Inconsistent("同一帧的分片总数不一致"));
         }
@@ -593,21 +624,33 @@ impl Reassembler {
                 return Ok(None);
             }
             *slot = Some(parity);
-            partial.arrived = partial.arrived.saturating_add(1);
         } else {
             // validate() 已保证序号小于总数；这里仍然不索引，越界时按错误返回而不是 panic。
             let slot = partial
                 .parts
                 .get_mut(usize::from(header.frag_index))
                 .ok_or(Error::Inconsistent("分片序号越界"))?;
-            if slot.is_some() {
+            if let Some(previous) = slot {
                 self.stats.duplicates = self.stats.duplicates.saturating_add(1);
+                // 请求过的同内容副本只给其余缺片一次等待机会。不能证明发送端收过请求，
+                // 不能增加收片数、复活已超时的帧或突破首片计起的总寿命。
+                if *previous == packet.data
+                    && partial.requested.remove(&header.frag_index)
+                    && now.since(partial.outstanding.unwrap_or(partial.last_progress))
+                        < self.deadline_us
+                {
+                    partial.outstanding = None;
+                    partial.response = Some(now);
+                }
                 return Ok(None);
             }
             *slot = Some(packet.data);
             partial.have = partial.have.saturating_add(1);
-            partial.arrived = partial.arrived.saturating_add(1);
         }
+
+        partial.arrived = partial.arrived.saturating_add(1);
+        partial.last_progress = now;
+        partial.outstanding = None;
 
         if partial.have < partial.parts.len() && !partial.parity.is_empty() {
             let recovered = partial.recover();
@@ -739,7 +782,8 @@ impl Reassembler {
             // 分片会成批到达、中间停顿几百毫秒（400 kbps、排队 1 秒时实测如此）。
             .filter(|(id, p)| {
                 let key = self.keyframe_grace && p.ref_frame == **id;
-                let stalled = now.since(p.last_seen) >= if key { hard } else { deadline };
+                let active = p.last_progress.max(p.response.unwrap_or(p.last_progress));
+                let stalled = now.since(active) >= if key { hard } else { deadline };
                 stalled || (!key && now.since(p.first_seen) >= hard)
             })
             .map(|(id, _)| *id)
@@ -984,6 +1028,39 @@ mod tests {
             .missing(Time(1), 0, 8)
             .iter()
             .all(|(_, frag)| *frag != WHOLE_FRAME));
+    }
+
+    #[test]
+    fn activity_duplicate_data_parity_or_rejected_header_cannot_extend_deadline() {
+        let parts = packets(3, 400, 100);
+        let parity = parity_for(&parts, 250);
+        let mut invalid = parts[1].clone();
+        invalid.header.ref_frame = 1;
+        for (first, later, reject) in [
+            (&parts[0], &parts[0], false),
+            (&parity[0], &parity[0], false),
+            (&parts[0], &invalid, true),
+        ] {
+            let mut r = Reassembler::new(1000, 4);
+            r.push(Time(0), first.clone()).unwrap();
+            assert_eq!(r.push(Time(999), later.clone()).is_err(), reject);
+            assert_eq!(r.progress(1), [(3, PROGRESS | 1)]);
+            assert_eq!(r.expire(Time(1000)), [3]);
+        }
+    }
+
+    #[test]
+    fn activity_fresh_parity_resets_grace_once_even_for_a_slow_key() {
+        let key = fragment(5, 5, &[7u8; 400], 100).unwrap();
+        let parity = parity_for(&key, 250);
+        let mut r = Reassembler::new(1000, 4);
+        r.set_keyframe_grace(true);
+        r.push(Time(0), key[0].clone()).unwrap();
+        r.push(Time(7999), parity[0].clone()).unwrap();
+        assert!(r.expire(Time(8000)).is_empty());
+        r.push(Time(15998), parity[0].clone()).unwrap();
+        assert_eq!(r.stats().duplicates, 1);
+        assert_eq!(r.expire(Time(15999)), [5]);
     }
 
     #[test]

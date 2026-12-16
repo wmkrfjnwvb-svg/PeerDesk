@@ -41,6 +41,7 @@ pub struct Admission {
     pub input_slot_busy: bool,
     pub awaiting_input_receipt: bool,
     pub recent_bytes: u64,
+    pub reference_reserve: u64,
     pub rate_window_bytes: u64,
     pub frame_floor_bytes: u64,
 }
@@ -75,6 +76,10 @@ impl Admission {
         rtt_us.saturating_add(RECENT_EXTRA_US)
     }
 
+    pub(super) fn rate_window(rtt_us: u64, target_bps: u64) -> u64 {
+        target_bps.saturating_mul(rtt_us.saturating_add(WINDOW_EXTRA_US)) / 8_000_000
+    }
+
     pub(super) fn new(
         rtt_us: u64,
         target_bps: u64,
@@ -82,14 +87,14 @@ impl Admission {
         recent_bytes: u64,
         key_pending: bool,
     ) -> Self {
-        let window = rtt_us.saturating_add(WINDOW_EXTRA_US);
         Self {
             key_pending,
             follow_repair: false,
             input_slot_busy: false,
             awaiting_input_receipt: false,
             recent_bytes,
-            rate_window_bytes: target_bps.saturating_mul(window) / 8_000_000,
+            reference_reserve: 0,
+            rate_window_bytes: Self::rate_window(rtt_us, target_bps),
             frame_floor_bytes: u64::try_from(previous_share)
                 .unwrap_or(u64::MAX)
                 .saturating_mul(2),
@@ -98,7 +103,8 @@ impl Admission {
 
     #[must_use]
     pub fn over_window(self) -> bool {
-        self.recent_bytes > self.rate_window_bytes.max(self.frame_floor_bytes)
+        self.recent_bytes.saturating_add(self.reference_reserve)
+            > self.rate_window_bytes.max(self.frame_floor_bytes)
     }
 
     #[must_use]
@@ -160,6 +166,7 @@ mod tests {
                 input_slot_busy: false,
                 awaiting_input_receipt: false,
                 recent_bytes: 2000,
+                reference_reserve: 0,
                 rate_window_bytes: 1000,
                 frame_floor_bytes: 2000,
             },

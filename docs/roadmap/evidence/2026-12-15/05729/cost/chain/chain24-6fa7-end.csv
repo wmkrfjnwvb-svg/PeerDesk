@@ -1,0 +1,14 @@
+frame_id,at_us,kind,outcome,target,step_top,final_qp,final_bytes,step_accepted_bytes,step_limit,center_bytes,reserve_bytes,estimated_wire,available_wire,work
+319,32033013,NA,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+319,32066346,NA,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+319,32099679,NA,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+319,32133012,NA,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+319,32166345,NA,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+319,32199678,Refine,encoded,675,32,27,1184,599,10132,599,599,1280,6717,Drained
+320,32266344,Refine,encoded,675,27,26,246,159,10132,159,159,400,6717,Previous
+321,32333010,Refine,encoded,675,26,23,1744,586,10132,586,586,1254,7410,Previous
+322,32399676,Refine,encoded,675,23,22,646,237,10132,237,237,556,7546,Previous
+323,32466342,Refine,encoded,675,22,20,1978,551,10132,551,551,1184,7608,Earlier
+324,32533008,Refine,encoded,675,20,18,1874,672,10132,672,672,1426,3561,Earlier
+325,32699673,Refine,encoded,535,18,17,1415,389,8030,389,389,860,2283,Previous
+326,32766339,Refine,no_improvement,535,17,NA,NA,NA,8030,NA,NA,NA,NA,NA

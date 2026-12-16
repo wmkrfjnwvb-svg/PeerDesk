@@ -1,0 +1,11 @@
+frame_id,at_us,kind,outcome,target,step_top,final_qp,final_bytes,step_accepted_bytes,step_limit,center_bytes,reserve_bytes,estimated_wire,available_wire,work
+126,11066556,NA,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+126,11099889,NA,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+126,11133222,NA,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+126,11166555,NA,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+126,11199888,NA,wait,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+126,11233221,Refine,encoded,1612,51,44,3662,1346,10594,1346,1346,2616,9457,Drained
+127,11299887,Refine,encoded,1612,44,40,3440,1307,10594,1307,1307,2577,9457,Previous
+128,11466552,Refine,encoded,706,40,39,1196,416,10594,416,416,914,2466,Earlier
+129,11533218,Refine,encoded,436,39,38,6000,459,6554,459,459,1000,0,Earlier
+130,12299877,Refine,encoded,312,38,37,2313,507,5534,3253,3253,4555,174,Drained

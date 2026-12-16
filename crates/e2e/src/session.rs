@@ -272,7 +272,7 @@ struct PendingEncode {
     job: peerdesk_core::media::FrameJob,
     input: CapturedInput,
     encoded: Option<peerdesk_core::video::EncodedFrame>,
-    refine: bool,
+    refine: peerdesk_core::video::RefineStatus,
     changed: bool,
     timing: peerdesk_core::video::EncodeTiming,
 }
@@ -713,10 +713,10 @@ impl<'a> Pair<'a> {
         } else {
             self.tx.expire_unacked(now);
         }
-        let frame_us = 1_000_000 / u64::from(self.s.fps.max(1));
         use peerdesk_core::media::admission::{Block, Decision};
         let demand = self.tx.frame_demand(self.pending);
-        let pacer_busy = self.pacer.busy(self.tx.pacing_bps(self.pacing), frame_us);
+        let allocation = self.tx.send_budget(&self.pacer);
+        let pacer_busy = self.tx.pacer_busy(allocation, self.pacing);
         let slot = self
             .tx
             .request_frame(now, demand.wanted(), self.encoding.busy(), pacer_busy);
@@ -749,6 +749,7 @@ impl<'a> Pair<'a> {
             });
         }
         if started {
+            let start = allocation.at(now);
             let budget = self.frame_path.as_ref().map(|_| {
                 let plan = self.tx.frame_budget_at(now);
                 frame_path::BudgetTrace {
@@ -768,7 +769,7 @@ impl<'a> Pair<'a> {
                 ..
             } = &mut self.encoding
             {
-                let job = self.tx.start_frame(now, rtt);
+                let job = self.tx.start_frame(start, rtt);
                 let changed = std::mem::take(&mut self.pending);
                 let input = self.stage.capture_input()?;
                 let encoding = self.profile.start();
@@ -805,9 +806,9 @@ impl<'a> Pair<'a> {
                     let CapturedInput::Pixels(rgb) = self.stage.capture_input()? else {
                         return Err(Error::Inconsistent("同源对照需要 RGB 采集"));
                     };
-                    self.tx.on_rgb_frame(now, &rgb, changed, rtt, history)?
+                    self.tx.on_rgb_frame(start, &rgb, changed, rtt, history)?
                 } else {
-                    self.stage.encode(&mut self.tx, now, changed, rtt)?
+                    self.stage.encode(&mut self.tx, start, changed, rtt)?
                 };
                 self.counter.after(self.tx.rate_bps(), self.tx.fps());
                 self.profile.stop(Part::Encode, encoding);
@@ -983,7 +984,7 @@ impl<'a> Pair<'a> {
             self.tx.on_tick(now);
             self.drain_journal(false);
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
-            for cluster in self.tx.take_probes() {
+            for cluster in self.tx.take_probes_for(&self.pacer) {
                 diag::event("probe.enqueue", TraceKey::None, || {
                     format!(
                         "group={} target_bps={} packets={}",
@@ -1211,7 +1212,7 @@ impl<'a> Pair<'a> {
                 return Ok(());
             };
             self.counter.after(self.tx.rate_bps(), self.tx.fps());
-            effect.apply(&self.tx, &mut self.pacer);
+            effect.apply(&mut self.tx, &mut self.pacer);
             diag::event("arbiter.applied", TraceKey::None, || {
                 format!(
                     "queued_bytes={} flight_bytes={} target_bps={} oldest={:?} key_pending={}",

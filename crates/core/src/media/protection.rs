@@ -1,4 +1,4 @@
-//! 只在同源恢复期间借用一帧的输入上试算。保护目标为单次发完即可解出的第 95 百分位。
+//! 输入借用时保护目标为单次发完即可解出的第 95 百分位。普通帧调整列宽时保留校验片数。
 //! 假设当前各包独立丢失。突发丢失和队列溢出时该假设不成立，须另用真实回放检验。
 const TARGET: f64 = 0.95;
 
@@ -59,6 +59,44 @@ pub(super) fn input_layout(len: usize, max: usize, loss: u16, floor: u16) -> (us
     // RS 的片数向上取整。总片数不超过 256，向下取整的千分比能精确还原。
     let updated = u16::try_from(1000 * (m + 1) / (k + 1)).unwrap_or(ratio);
     (width, updated)
+}
+
+/// 同片数下均分载荷，缩短 RS 的补零列。只在能让整帧回到速率窗口内时改动。
+/// 与 Flight 一样按包体计费，保留原片头及校验前缀，不计外层数据报头。
+pub(super) fn fit_window(len: usize, max: usize, ratio: u16, window: u64, share: usize) -> usize {
+    use crate::proto::VIDEO_HEADER_LEN;
+    use crate::transport::{rs_count, RS_PARITY_PREFIX};
+    let data = len.div_ceil(max.max(1));
+    let parity = rs_count(data, ratio);
+    if data < 2 || parity == 0 || max > usize::from(u16::MAX) {
+        return max;
+    }
+    // data + parity <= 256 且每片不超过 u16 上限。
+    let body = |width| {
+        let size = len + (data + parity) * VIDEO_HEADER_LEN + parity * (RS_PARITY_PREFIX + width);
+        u64::try_from(size).unwrap_or(u64::MAX)
+    };
+    let width = len.div_ceil(data);
+    // 只有尾片会变长。即使被单独请求，也应能装进当前扣过排队的帧预算。
+    let tail = len - (data - 1) * width;
+    if tail <= share && body(max) > window && body(width) <= window {
+        width
+    } else {
+        max
+    }
+}
+
+/// 列宽每减一字节，校验少发 m 字节，尾片变长 k−1 字节。
+/// 只有省下的校验能覆盖一次尾片补发的增量，才在单次补发额度内收窄。
+pub(super) fn retry_width(len: usize, max: usize, ratio: u16, share: usize) -> usize {
+    use crate::proto::{HEADER_LEN, VIDEO_HEADER_LEN};
+    let data = len.div_ceil(max);
+    if data < 2 || crate::transport::rs_count(data, ratio) < data - 1 {
+        return max;
+    }
+    let tail = share.saturating_sub(HEADER_LEN + VIDEO_HEADER_LEN);
+    let required = len.saturating_sub(tail).div_ceil(data - 1);
+    len.div_ceil(data).max(required).min(max)
 }
 
 #[cfg(test)]

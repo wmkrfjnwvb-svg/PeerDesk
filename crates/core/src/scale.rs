@@ -351,10 +351,7 @@ pub fn fit(size: (u16, u16), view: Option<(u16, u16)>) -> (u16, u16) {
 /// 窗口里看不到的像素不必传。
 #[must_use]
 pub fn encode_size(native: (u16, u16), permille: u16, view: Option<(u16, u16)>) -> (u16, u16) {
-    if permille >= FULL_PERMILLE {
-        return native;
-    }
-    fit(scaled_size(native.0, native.1, permille), view)
+    crate::policy::presentation::Resolution::Adaptive.size(native, permille, view)
 }
 
 /// 宽高取偶数（4:2:0 的 NV12 要求），至少 2×2。显卡采集按这个尺寸要画面。

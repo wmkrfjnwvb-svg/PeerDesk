@@ -58,7 +58,7 @@ use std::sync::OnceLock;
 
 use crate::cc::probe::{ProbeCluster, PROBE_PACKET_BYTES};
 use crate::cc::report::PacketKind;
-use crate::media::Outgoing;
+use crate::media::{Outgoing, Traffic};
 use crate::proto::HEADER_LEN;
 use crate::time::Time;
 
@@ -116,6 +116,7 @@ pub struct Pacer {
     /// 当前可发的字节数（可以为负：一个包超出额度时先发出，欠的下次补）。
     tokens: i64,
     last: Time,
+    no_burst_until: Time,
     /// 要发的探测组：(组, 已发几个, 下一个什么时候发)。发探测时画面分片先等着（一组约 15 ms）。
     probes: VecDeque<(ProbeCluster, u32, Option<Time>)>,
 }
@@ -128,6 +129,7 @@ impl Pacer {
             queue: VecDeque::new(),
             tokens: i64::MAX,
             last: now,
+            no_burst_until: Time::ZERO,
             probes: VecDeque::new(),
         }
     }
@@ -140,8 +142,7 @@ impl Pacer {
     /// 发出到期的探测包；探测还没发完时返回 `true`（画面分片先不发）。
     fn pop_probes(&mut self, now: Time, out: &mut Vec<Outgoing>) -> bool {
         while let Some((cluster, sent, next)) = self.probes.front_mut() {
-            let gap =
-                u64::from(PROBE_PACKET_BYTES).saturating_mul(8_000_000) / cluster.target_bps.max(1);
+            let gap = cluster.gap_us();
             let mut due = next.unwrap_or(now);
             while *sent < cluster.packets && due <= now {
                 // 开头 4 字节是组号（接收端按组测包串速率，见 Caps::PROBE_TRAIN），接着 4 字节是组里第几个、
@@ -166,7 +167,7 @@ impl Pacer {
                     fragment: None,
                 });
                 *sent += 1;
-                due = due.plus(gap.max(1));
+                due = due.plus(gap);
             }
             if *sent < cluster.packets {
                 *next = Some(due);
@@ -213,7 +214,25 @@ impl Pacer {
         before - self.queue.len()
     }
 
-    /// 排队的字节数。
+    /// 此刻尚未派发的预留。撤销后费用随原队列项一起消失，无需再维护一份计数。
+    #[must_use]
+    pub fn reserved(&self) -> Traffic {
+        let mut cost = Traffic::packets(&self.queue);
+        for (cluster, sent, _) in &self.probes {
+            cost.reserve_probes(cluster.packets.saturating_sub(*sent));
+        }
+        cost
+    }
+
+    /// 各组剩余包按各自间隔占用出口，末片也保留一个完整间隔。
+    pub(crate) fn probe_occupancy_us(&self) -> u64 {
+        self.probes.iter().fold(0u64, |total, (cluster, sent, _)| {
+            let count = u64::from(cluster.packets.saturating_sub(*sent));
+            total.saturating_add(count.saturating_mul(cluster.gap_us()))
+        })
+    }
+
+    /// 待发媒体包体，不含另有派发节奏的探测。
     #[must_use]
     pub fn queued_bytes(&self) -> usize {
         self.queue.iter().map(|o| o.body.len()).sum()
@@ -244,8 +263,37 @@ impl Pacer {
         }
     }
 
+    // 补片等到审批过期，队列已无法兑现刚才的发包速度。保留实际欠账，
+    // 在一个桶的正常回填期内只允许逐包重新出发。未发的包不消耗令牌。
+    pub(crate) fn backlog_expired(&mut self, now: Time, rate_bps: u64) {
+        let capacity = u64::try_from(Self::burst_bytes(rate_bps)).unwrap_or(u64::MAX);
+        let span = capacity.saturating_mul(8_000_000).div_ceil(rate_bps.max(1));
+        self.no_burst_until = now.plus(span);
+    }
+
+    pub(crate) fn starting_frame(&self) -> Option<u32> {
+        let head = self.queue.front()?;
+        match (head.kind, head.fragment) {
+            (PacketKind::Media, Some((id, 0))) if head.flags & crate::media::FLAG_PARITY == 0 => {
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+    pub(crate) fn restarting_media(&self, now: Time) -> bool {
+        now < self.no_burst_until
+            && self
+                .queue
+                .front()
+                .is_none_or(|p| p.kind == PacketKind::Media)
+    }
+
     fn refill(&mut self, now: Time, rate_bps: u64) {
-        let cap = Self::burst_bytes(rate_bps);
+        let cap = if now < self.no_burst_until {
+            1
+        } else {
+            Self::burst_bytes(rate_bps)
+        };
         let earned = rate_bps.saturating_mul(now.since(self.last)) / 8_000_000;
         self.tokens = self
             .tokens

@@ -1,0 +1,3 @@
+run,seq,generated_us,processed_us,floor,delivered,recv_Bps,arrivals,progress,nacks,oldest_before,scheduled,wire_bytes,reason
+basic,762,32980000,NA,281,4294967295,19566,926:32971000,282:1,,NA,NA,62,received
+closing,762,32980000,NA,281,4294967295,15433,926:32960250,282:1,282:1,NA,NA,68,received

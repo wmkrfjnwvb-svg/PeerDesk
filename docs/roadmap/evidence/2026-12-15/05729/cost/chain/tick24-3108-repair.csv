@@ -1,0 +1,3 @@
+trace_id,step,at_us,elapsed_ns,phase,call_id,parent_id,function,frame_id,media_seq,feedback_seq,detail
+310891c804ccafd4,56972,32969104,105298624710,decision,56965,0,repair.evidence,381,1172,925,fragment=1 kind=Media sent_us=32688917 coverage=Ahead high=Some(1171) reported_us=None reason=Schedule
+310891c804ccafd4,56973,32969104,105298633072,decision,56965,0,repair.decision,381,NA,925,"Decision { frame: 381, fragment: 1, sent: Some(Time(32688917)), wait_us: 51000, allowance_bytes: 2083, used_bytes: 0, reason: Schedule }"

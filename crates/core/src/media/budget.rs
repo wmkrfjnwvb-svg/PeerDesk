@@ -6,7 +6,7 @@ use super::{ContentPolicy, Feedback, Profile, FEC_FROM_LOSS_PERMILLE, FEC_MAX_PE
 /// 2240×1400 软件编码实测 14 fps，见 docs/research/H-hw-encoder-quality.md 第 10 节。
 pub(super) const BUDGET_MAX_INTERVAL_US: u64 = 66_667;
 /// 旧策略按 50 ms 的目标时间扣排队，至少保留四分之一。
-const QUEUE_TARGET_US: u64 = 50_000;
+pub(super) const QUEUE_TARGET_US: u64 = 50_000;
 
 /// 画像内置冗余与最近丢包率要求的冗余取大。实际分片时按当时的观测重算。
 pub(super) fn fec_permille(base: u16, feedback: Option<Feedback>) -> u16 {
@@ -62,7 +62,7 @@ impl Inputs {
         fec_permille(base, self.feedback) - base
     }
 
-    fn queue_delay_us(&self) -> u64 {
+    pub(super) fn queue_delay_us(&self) -> u64 {
         self.feedback.map_or(0, |f| u64::from(f.queue_delay_us))
     }
 
