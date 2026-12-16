@@ -26,6 +26,8 @@ pub struct Inputs {
     pub fps: u64,
     pub profile: Profile,
     pub feedback: Option<Feedback>,
+    /// 上一帧之前交网的校验已获正向回报，按本地时间消耗的旧排队。
+    pub(super) prior_age_us: u64,
 }
 
 /// 每步保留整数截断。画像包含基础纠错，分母只扣额外部分。
@@ -62,8 +64,12 @@ impl Inputs {
         fec_permille(base, self.feedback) - base
     }
 
-    pub(super) fn queue_delay_us(&self) -> u64 {
-        self.feedback.map_or(0, |f| u64::from(f.queue_delay_us))
+    /// 编码分配实际扣除的时间。原始回报留在 feedback 供复核。
+    #[must_use]
+    pub fn queue_delay_us(&self) -> u64 {
+        self.feedback
+            .map_or(0, |f| u64::from(f.queue_delay_us))
+            .saturating_sub(self.prior_age_us)
     }
 
     fn encoder_interval_us(&self) -> u64 {
@@ -162,6 +168,16 @@ pub struct Refinement {
 }
 
 impl FrameBudget {
+    /// 排队和解码都占满一拍时，只停止追加大帧额度，保留本拍的正常份额。
+    pub(super) fn account_decoder(
+        &mut self,
+        work: Option<crate::stage_feedback::receipt::DecodeWork>,
+    ) {
+        if work.is_some_and(|w| w.backlogged(self.encoder_interval_us)) {
+            self.borrow_one_frame();
+        }
+    }
+
     pub(super) fn borrow_one_frame(&mut self) {
         self.frame = self.encoder;
         self.burst_limit = Some(self.frame.bytes);
@@ -240,6 +256,7 @@ mod tests {
     // 再扣掉节奏器里尚未发出的 55 B，额外纠错和画像依次扣成 4000、3000 B。
     fn long_haul() -> Inputs {
         Inputs {
+            prior_age_us: 0,
             link_bps: 700_000,
             fps: 30,
             feedback: Some(Feedback {
@@ -266,6 +283,7 @@ mod tests {
     #[test]
     fn sparse_frames_get_more_bytes_without_inflating_the_encoder_rate() {
         let inputs = Inputs {
+            prior_age_us: 0,
             link_bps: 30_000_000,
             fps: 30,
             profile: Profile::STABLE,
@@ -313,6 +331,7 @@ mod tests {
         let allowance = |link_bps| {
             let support_bps = 3_536_000;
             let inputs = Inputs {
+                prior_age_us: 0,
                 link_bps,
                 fps: 30,
                 profile: Profile::WIRELESS,

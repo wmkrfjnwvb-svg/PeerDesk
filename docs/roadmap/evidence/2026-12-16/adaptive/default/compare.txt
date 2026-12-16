@@ -1,0 +1,91 @@
+Wrote 75 worlds and manifest.csv in after/wan
+Wrote 20 worlds and manifest.csv in after/office
+Wrote 35 worlds and manifest.csv in after/fps
+Checking wan
+invalid evidence: before/wan.csv line 2 'ms24-00098-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s' seed=1 phase=1 missing or invalid sharp_ms
+diagnostic 0536a32bac954373 seed=1 phase=1 not compared: before/wan.csv line 21 missing or invalid sharp_ms / after/wan.csv line 21 missing or invalid sharp_ms
+diagnostic 0c0453e355d3f861 seed=1 phase=1 not compared: before/wan.csv line 3 missing or invalid sharp_ms / after/wan.csv line 3 missing or invalid sharp_ms
+diagnostic 12a7b547358e37e5 seed=1 phase=1 not compared: before/wan.csv line 73 missing or invalid sharp_ms / after/wan.csv line 73 missing or invalid sharp_ms
+diagnostic 1c68627f2a9d54c3 seed=1 phase=1 not compared: before/wan.csv line 22 missing or invalid sharp_ms / after/wan.csv line 22 missing or invalid sharp_ms
+diagnostic 1cee26419a912084 seed=1 phase=1 not compared: before/wan.csv line 15 missing or invalid sharp_ms / after/wan.csv line 15 missing or invalid sharp_ms
+diagnostic 2337abf835be04c9 seed=1 phase=1 not compared: before/wan.csv line 46 missing or invalid sharp_ms / after/wan.csv line 46 missing or invalid sharp_ms
+diagnostic 242525dc4d39e274 seed=1 phase=1 not compared: before/wan.csv line 42 missing or invalid sharp_ms / after/wan.csv line 42 missing or invalid sharp_ms
+diagnostic 260a3dea3685469b seed=1 phase=1 not compared: before/wan.csv line 23 missing or invalid sharp_ms / after/wan.csv line 23 missing or invalid sharp_ms
+diagnostic 2a244626600427f9 seed=1 phase=1 not compared: before/wan.csv line 64 missing or invalid sharp_ms / after/wan.csv line 64 missing or invalid sharp_ms
+diagnostic 2d8f1aeda32f0a58 seed=1 phase=1 not compared: before/wan.csv line 13 missing or invalid sharp_ms / after/wan.csv line 13 missing or invalid sharp_ms
+diagnostic 304f090595f88f36 seed=1 phase=1 not compared: before/wan.csv line 25 missing or invalid sharp_ms / after/wan.csv line 25 missing or invalid sharp_ms
+diagnostic 3b8e1e482a18e2fe seed=1 phase=1 not compared: before/wan.csv line 52 missing or invalid sharp_ms / after/wan.csv line 52 missing or invalid sharp_ms
+diagnostic 4258799cc6df695b seed=1 phase=1 not compared: before/wan.csv line 27 missing or invalid sharp_ms / after/wan.csv line 27 missing or invalid sharp_ms
+diagnostic 435577ac47a77993 seed=1 phase=1 not compared: before/wan.csv line 62 missing or invalid sharp_ms / after/wan.csv line 62 missing or invalid sharp_ms
+diagnostic 47fe4e1b7e005d36 seed=1 phase=1 not compared: before/wan.csv line 49 missing or invalid sharp_ms / after/wan.csv line 49 missing or invalid sharp_ms
+diagnostic 4b0d5e252c78fac3 seed=1 phase=1 not compared: before/wan.csv line 67 missing or invalid sharp_ms / after/wan.csv line 67 missing or invalid sharp_ms
+diagnostic 4d0daaabc53769b0 seed=1 phase=1 not compared: before/wan.csv line 29 missing or invalid sharp_ms / after/wan.csv line 29 missing or invalid sharp_ms
+diagnostic 4e043d3ef7bc33e3 seed=1 phase=1 not compared: before/wan.csv line 58 missing or invalid sharp_ms / after/wan.csv line 58 missing or invalid sharp_ms
+diagnostic 4f04b4f9583dca75 seed=1 phase=1 not compared: before/wan.csv line 70 missing or invalid sharp_ms / after/wan.csv line 70 missing or invalid sharp_ms
+diagnostic 50fb25a3ab9a458c seed=1 phase=1 not compared: before/wan.csv line 74 missing or invalid sharp_ms / after/wan.csv line 74 missing or invalid sharp_ms
+diagnostic 59c1310caee38134 seed=1 phase=1 not compared: before/wan.csv line 14 missing or invalid sharp_ms / after/wan.csv line 14 missing or invalid sharp_ms
+diagnostic 5edbb793467bc5b5 seed=1 phase=1 not compared: before/wan.csv line 7 missing or invalid sharp_ms / after/wan.csv line 7 missing or invalid sharp_ms
+diagnostic 5ff7e54a9a74696a seed=1 phase=1 not compared: before/wan.csv line 31 missing or invalid sharp_ms / after/wan.csv line 31 missing or invalid sharp_ms
+diagnostic 60182c835e4e38cc seed=1 phase=1 not compared: before/wan.csv line 55 missing or invalid sharp_ms / after/wan.csv line 55 missing or invalid sharp_ms
+diagnostic 61824fb8f68678ec seed=1 phase=1 not compared: before/wan.csv line 8 missing or invalid sharp_ms / after/wan.csv line 8 missing or invalid sharp_ms
+diagnostic 6ebd4fbdfa021204 seed=1 phase=1 not compared: before/wan.csv line 17 missing or invalid sharp_ms / after/wan.csv line 17 missing or invalid sharp_ms
+diagnostic 70930cd8ac4725ea seed=1 phase=1 not compared: before/wan.csv line 65 missing or invalid sharp_ms / after/wan.csv line 65 missing or invalid sharp_ms
+diagnostic 76fbb9374d825184 seed=1 phase=1 not compared: before/wan.csv line 5 missing or invalid sharp_ms / after/wan.csv line 5 missing or invalid sharp_ms
+diagnostic 7878883babfefdb7 seed=1 phase=1 not compared: before/wan.csv line 41 missing or invalid sharp_ms / after/wan.csv line 41 missing or invalid sharp_ms
+diagnostic 7af3b35586ae3d61 seed=1 phase=1 not compared: before/wan.csv line 2 missing or invalid sharp_ms / after/wan.csv line 2 missing or invalid sharp_ms
+diagnostic 82b32697613bbaa8 seed=1 phase=1 not compared: before/wan.csv line 50 missing or invalid sharp_ms / after/wan.csv line 50 missing or invalid sharp_ms
+diagnostic 840b978e2f23d1b7 seed=1 phase=1 not compared: before/wan.csv line 19 missing or invalid sharp_ms / after/wan.csv line 19 missing or invalid sharp_ms
+diagnostic 845aaf27bc33fbcc seed=1 phase=1 not compared: before/wan.csv line 53 missing or invalid sharp_ms / after/wan.csv line 53 missing or invalid sharp_ms
+diagnostic 8786b24ac08f10d7 seed=1 phase=1 not compared: before/wan.csv line 16 missing or invalid sharp_ms / after/wan.csv line 16 missing or invalid sharp_ms
+diagnostic 8bc7ffa0c7b45447 seed=1 phase=1 not compared: before/wan.csv line 4 missing or invalid sharp_ms / after/wan.csv line 4 missing or invalid sharp_ms
+diagnostic 8ee72117bf520179 seed=1 phase=1 not compared: before/wan.csv line 39 missing or invalid sharp_ms / after/wan.csv line 39 missing or invalid sharp_ms
+diagnostic 9c14b55ef42261bf seed=1 phase=1 not compared: before/wan.csv line 47 missing or invalid sharp_ms / after/wan.csv line 47 missing or invalid sharp_ms
+diagnostic 9c81da6954980f65 seed=1 phase=1 not compared: before/wan.csv line 36 missing or invalid sharp_ms / after/wan.csv line 36 missing or invalid sharp_ms
+diagnostic 9ca6b2089c8e0a51 seed=1 phase=1 not compared: before/wan.csv line 72 missing or invalid sharp_ms / after/wan.csv line 72 missing or invalid sharp_ms
+diagnostic a0ceccb82c1e6f65 seed=1 phase=1 not compared: before/wan.csv line 43 missing or invalid sharp_ms / after/wan.csv line 43 missing or invalid sharp_ms
+diagnostic a44aad7d79fcc7ec seed=1 phase=1 not compared: before/wan.csv line 33 missing or invalid sharp_ms / after/wan.csv line 33 missing or invalid sharp_ms
+diagnostic bc5d4c0b633fa021 seed=1 phase=1 not compared: before/wan.csv line 76 missing or invalid sharp_ms / after/wan.csv line 76 missing or invalid sharp_ms
+diagnostic c6870561ac6975d7 seed=1 phase=1 not compared: before/wan.csv line 60 missing or invalid sharp_ms / after/wan.csv line 60 missing or invalid sharp_ms
+diagnostic c75d7bede8637de0 seed=1 phase=1 not compared: before/wan.csv line 26 missing or invalid sharp_ms / after/wan.csv line 26 missing or invalid sharp_ms
+diagnostic c7eb195ba6c88176 seed=1 phase=1 not compared: before/wan.csv line 45 missing or invalid sharp_ms / after/wan.csv line 45 missing or invalid sharp_ms
+diagnostic ca82bd8385b04a15 seed=1 phase=1 not compared: before/wan.csv line 38 missing or invalid sharp_ms / after/wan.csv line 38 missing or invalid sharp_ms
+diagnostic cbf73bcf378115c6 seed=1 phase=1 not compared: before/wan.csv line 69 missing or invalid sharp_ms / after/wan.csv line 69 missing or invalid sharp_ms
+diagnostic ccbd8116f1447f38 seed=1 phase=1 not compared: before/wan.csv line 30 missing or invalid sharp_ms / after/wan.csv line 30 missing or invalid sharp_ms
+diagnostic d1083e3d44baad8c seed=1 phase=1 not compared: before/wan.csv line 68 missing or invalid sharp_ms / after/wan.csv line 68 missing or invalid sharp_ms
+diagnostic d7773ce8cbe1c788 seed=1 phase=1 not compared: before/wan.csv line 44 missing or invalid sharp_ms / after/wan.csv line 44 missing or invalid sharp_ms
+diagnostic d936ef4d4503ad9f seed=1 phase=1 not compared: before/wan.csv line 54 missing or invalid sharp_ms / after/wan.csv line 54 missing or invalid sharp_ms
+diagnostic d9e00c94505f4d40 seed=1 phase=1 not compared: before/wan.csv line 56 missing or invalid sharp_ms / after/wan.csv line 56 missing or invalid sharp_ms
+diagnostic db41ee58fc056481 seed=1 phase=1 not compared: before/wan.csv line 48 missing or invalid sharp_ms / after/wan.csv line 48 missing or invalid sharp_ms
+diagnostic dbfd3fae6284a1cc seed=1 phase=1 not compared: before/wan.csv line 75 missing or invalid sharp_ms / after/wan.csv line 75 missing or invalid sharp_ms
+diagnostic dd152a4ce79a4b94 seed=1 phase=1 not compared: before/wan.csv line 24 missing or invalid sharp_ms / after/wan.csv line 24 missing or invalid sharp_ms
+diagnostic deace136284fe977 seed=1 phase=1 not compared: before/wan.csv line 66 missing or invalid sharp_ms / after/wan.csv line 66 missing or invalid sharp_ms
+diagnostic e07ec299f2ab0ec7 seed=1 phase=1 not compared: before/wan.csv line 35 missing or invalid sharp_ms / after/wan.csv line 35 missing or invalid sharp_ms
+diagnostic e13c9777a93ffeae seed=1 phase=1 not compared: before/wan.csv line 18 missing or invalid sharp_ms / after/wan.csv line 18 missing or invalid sharp_ms
+diagnostic ed555dcbbd591a06 seed=1 phase=1 not compared: before/wan.csv line 37 missing or invalid sharp_ms / after/wan.csv line 37 missing or invalid sharp_ms
+diagnostic ee744b775c4f08af seed=1 phase=1 not compared: before/wan.csv line 40 missing or invalid sharp_ms / after/wan.csv line 40 missing or invalid sharp_ms
+diagnostic eeb38f90bd165c0d seed=1 phase=1 not compared: before/wan.csv line 6 missing or invalid sharp_ms / after/wan.csv line 6 missing or invalid sharp_ms
+diagnostic f26ab5878489f601 seed=1 phase=1 not compared: before/wan.csv line 20 missing or invalid sharp_ms / after/wan.csv line 20 missing or invalid sharp_ms
+Checking office
+invalid evidence: before/office.csv line 2 'ms24-00098-office-1280x720-30fps-rtt180-s1-enc0-max30000000-16s' seed=1 phase=1 missing or invalid sharp_ms
+diagnostic 02fa6261dea2f3d9 seed=1 phase=1 not compared: before/office.csv line 54 decode errors or no displayed frames / after/office.csv line 54 decode errors or no displayed frames
+diagnostic 02fa6261dea2f3d9 seed=1 phase=2 not compared: before/office.csv line 55 decode errors or no displayed frames / after/office.csv line 55 decode errors or no displayed frames
+diagnostic 067ece4bc454468d seed=1 phase=1 not compared: before/office.csv line 34 missing or invalid sharp_ms / after/office.csv line 34 missing or invalid sharp_ms
+diagnostic 0ab7b9c1e75c6786 seed=1 phase=1 not compared: before/office.csv line 50 decode errors or no displayed frames / after/office.csv line 50 decode errors or no displayed frames
+diagnostic 0ab7b9c1e75c6786 seed=1 phase=2 not compared: before/office.csv line 51 decode errors or no displayed frames / after/office.csv line 51 decode errors or no displayed frames
+diagnostic 1b24536846cf6ec3 seed=1 phase=1 not compared: before/office.csv line 70 missing or invalid sharp_ms / after/office.csv line 70 missing or invalid sharp_ms
+diagnostic 34aa69d43bc28bc8 seed=1 phase=1 not compared: before/office.csv line 74 missing or invalid sharp_ms / after/office.csv line 74 missing or invalid sharp_ms
+diagnostic 3da0c6d8faa4c794 seed=1 phase=1 not compared: before/office.csv line 46 missing or invalid sharp_ms / after/office.csv line 46 missing or invalid sharp_ms
+diagnostic 5d7e89a542cf0a08 seed=1 phase=1 not compared: before/office.csv line 62 decode errors or no displayed frames / after/office.csv line 62 decode errors or no displayed frames
+diagnostic 5d7e89a542cf0a08 seed=1 phase=2 not compared: before/office.csv line 63 decode errors or no displayed frames / after/office.csv line 63 decode errors or no displayed frames
+diagnostic 63235cbe2083976a seed=1 phase=1 not compared: before/office.csv line 38 missing or invalid sharp_ms / after/office.csv line 38 missing or invalid sharp_ms
+diagnostic 6c47bdf370ab954c seed=1 phase=1 not compared: before/office.csv line 42 missing or invalid sharp_ms / after/office.csv line 42 missing or invalid sharp_ms
+diagnostic 8b3ce98dc035bb97 seed=1 phase=1 not compared: before/office.csv line 10 missing or invalid sharp_ms / after/office.csv line 10 missing or invalid sharp_ms
+diagnostic a7163e558bb2b216 seed=1 phase=1 not compared: before/office.csv line 6 missing or invalid sharp_ms / after/office.csv line 6 missing or invalid sharp_ms
+diagnostic c9669b5a65f32183 seed=1 phase=1 not compared: before/office.csv line 58 decode errors or no displayed frames / after/office.csv line 58 decode errors or no displayed frames
+diagnostic c9669b5a65f32183 seed=1 phase=2 not compared: before/office.csv line 59 decode errors or no displayed frames / after/office.csv line 59 decode errors or no displayed frames
+diagnostic d0555a4ab13b0042 seed=1 phase=1 not compared: before/office.csv line 14 missing or invalid sharp_ms / after/office.csv line 14 missing or invalid sharp_ms
+diagnostic dd0aa237edfad7ea seed=1 phase=1 not compared: before/office.csv line 66 missing or invalid sharp_ms / after/office.csv line 66 missing or invalid sharp_ms
+diagnostic e1a816928e63f8f6 seed=1 phase=1 not compared: before/office.csv line 2 missing or invalid sharp_ms / after/office.csv line 2 missing or invalid sharp_ms
+diagnostic e6464f5dfc79c632 seed=1 phase=1 not compared: before/office.csv line 78 missing or invalid sharp_ms / after/office.csv line 78 missing or invalid sharp_ms
+Checking fps
+relative PASS

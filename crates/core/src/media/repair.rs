@@ -115,6 +115,23 @@ pub(super) struct Round {
     wait_us: u64,
     allowance_bytes: u64,
     used_bytes: u64,
+    tail: Option<TailWait>,
+}
+
+/// 按交网包龄计时，同时给参考帧剩余的服务期限留下一个往返。
+struct TailWait {
+    deadline_us: u64,
+    round_trip_us: u64,
+}
+
+impl TailWait {
+    fn bound(&self, sent: Time, published: Time, normal: u64) -> u64 {
+        let available = self
+            .deadline_us
+            .saturating_sub(sent.since(published))
+            .saturating_sub(normal);
+        normal.saturating_add(self.round_trip_us).min(available)
+    }
 }
 
 pub(super) struct Selection {
@@ -139,7 +156,33 @@ impl Round {
             wait_us: rtt_us.saturating_add(queue_delay_us).max(1),
             allowance_bytes: allowance.max(1),
             used_bytes: 0,
+            tail: None,
         }
+    }
+
+    pub(super) fn from_path(now: Time, path: super::resources::Path) -> Self {
+        let mut round = Self::new(now, path.rate_bps, path.rtt_us, path.queue_us());
+        if path.confirmed {
+            round.tail = Some(TailWait {
+                deadline_us: path.deadline_us,
+                round_trip_us: path.rtt_us,
+            });
+            round.allowance_bytes = round
+                .allowance_bytes
+                .min(path.bytes_in(path.recovery_us()).max(1));
+        }
+        #[cfg(feature = "network-trace")]
+        diag::event("repair.window", TraceKey::None, || {
+            format!(
+                "tail={} queue_us={} deadline_us={} service_us={} allowance_bytes={}",
+                round.tail.is_some(),
+                path.queue_us(),
+                path.deadline_us,
+                path.recovery_us(),
+                round.allowance_bytes
+            )
+        });
+        round
     }
 
     fn decide(&self, id: Fragment, sent: Option<Time>, reason: Reason) -> Decision {
@@ -152,6 +195,20 @@ impl Round {
             allowance_bytes: self.allowance_bytes,
             used_bytes: self.used_bytes,
         }
+    }
+
+    fn retry_after(&self, inventory: &Inventory<'_>, k: &Kept, id: Fragment, at: Time) -> u64 {
+        let mut wait = self.wait_us;
+        if k.resume == super::service::Resume::Serving {
+            let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
+            wait = wait.max(observed.min(inventory.return_limit_us));
+        }
+        if let Some(tail) = &self.tail {
+            if inventory.attempts.beyond_report(id) && inventory.flight.protected_progress(id.0) {
+                wait = wait.max(tail.bound(at, k.published, self.wait_us));
+            }
+        }
+        wait
     }
 
     fn check<'a>(
@@ -179,10 +236,7 @@ impl Round {
             return (self.decide(id, None, Reason::OriginalQueued), None);
         };
         let mut d = self.decide(id, sent, Reason::TooEarly);
-        if k.resume == super::service::Resume::Serving {
-            let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
-            d.wait_us = d.wait_us.max(observed.min(inventory.return_limit_us));
-        }
+        d.wait_us = self.retry_after(inventory, k, id, at);
         if self.now.since(at) < d.wait_us {
             return (d, None);
         }

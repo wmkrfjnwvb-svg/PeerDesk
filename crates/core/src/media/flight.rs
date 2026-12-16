@@ -102,6 +102,12 @@ impl Flight {
         self.0.iter().map(|frame| &frame.pending)
     }
 
+    pub(super) fn protected_progress(&self, id: u32) -> bool {
+        self.0
+            .iter()
+            .any(|p| p.pending.id == id && p.total > p.data && p.pending.progress.is_some())
+    }
+
     pub(super) fn contains(&self, id: u32) -> bool {
         self.frames().any(|frame| frame.id == id)
     }

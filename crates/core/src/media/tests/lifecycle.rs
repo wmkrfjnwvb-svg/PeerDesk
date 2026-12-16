@@ -451,3 +451,289 @@ fn a_report_can_request_an_ancestor_but_measure_a_newer_frame() {
         assert_eq!(s.partial_sample(), expected, "base_seq {base_seq}");
     }
 }
+
+pub(super) fn tail_sender(corroborated: bool) -> MediaSender {
+    let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+    tx.set_reports(true);
+    tx.enable_stage_timing();
+    tx.set_probe_ids(true);
+    tx.set_profile(Profile::WIRELESS);
+    tx.set_fec(Fec::Rs);
+    if corroborated {
+        tx.network = Network::new(Box::new(crate::framecc::paired_meter()));
+        tx.set_profile(Profile::WIRELESS);
+    }
+    let job = tx.start_frame(Time(166_665), 31_000);
+    let out = tx
+        .finish_frame(
+            Time(178_992),
+            &job,
+            Some(ownership_key_payload(33_296, (1920, 1080))),
+            false,
+        )
+        .unwrap();
+    for (i, packet) in (0u32..).zip(&out) {
+        let us = 178_992 + u64::from(i.saturating_sub(6)) * 1_695;
+        tx.on_packet_sent(Time(us), 33 + i, packet);
+    }
+    tx
+}
+
+pub(super) fn advancing_report() -> Vec<u8> {
+    let report = ArrivalReport {
+        base_seq: 35,
+        arrivals: (0..11).map(|i| Some(Time(200_000 + 1_875 * i))).collect(),
+    };
+    encode_feedback_v2(
+        &Feedback {
+            queue_delay_us: 4_109,
+            ..Feedback::default()
+        },
+        &[(1, PROGRESS | 13), (1, 13), (1, 14)],
+        Some(&report),
+    )
+}
+
+#[test]
+fn advancing_feedback_does_not_spend_repair_credit_on_an_uncovered_tail() {
+    // 1080p30 第 6 份反馈。只覆盖到 45，46 和 47 仍在报告前沿之外。
+    let mut tx = tail_sender(true);
+    let mut pacer = crate::pacer::Pacer::new(Time::ZERO);
+    let batch = tx
+        .on_feedback_datagram(Time(236_072), &advancing_report())
+        .unwrap();
+    FeedbackEffect::Network(batch).apply(&mut tx, &mut pacer);
+    assert_eq!(tx.send_budget(&pacer).reserved.repair, 0);
+    assert_eq!(tx.stats().retransmitted, 0);
+    assert!(tx.key_pending());
+    // 下一份报告确认 46、明确跳过 47。只补真实缺口，不能靠等待把帧结算。
+    let after = encode_feedback_v2(
+        &Feedback::default(),
+        &[(1, 13), (1, 14)],
+        Some(&ArrivalReport {
+            base_seq: 46,
+            arrivals: vec![Some(Time(221_000)), None, Some(Time(224_500))],
+        }),
+    );
+    let batch = tx.on_feedback_datagram(Time(255_912), &after).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].fragment, Some((1, 14)));
+    assert!(tx.key_pending());
+}
+
+#[test]
+fn a_closed_parity_burst_cannot_charge_the_same_queue_to_two_frames() {
+    let mut tx = tail_sender(true);
+    let report = |base, count| {
+        encode_feedback_v2(
+            &Feedback {
+                floor: 1,
+                delivered: 1,
+                queue_delay_us: 48_767,
+                ..Feedback::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: base,
+                arrivals: (0..count).map(|i| Some(Time(250_000 + i * 250))).collect(),
+            }),
+        )
+    };
+    tx.on_feedback_datagram(Time(315_680), &report(33, 29))
+        .unwrap();
+    let first = tx.start_frame(Time(333_330), 31_000);
+    tx.on_feedback_datagram(Time(335_557), &report(62, 5))
+        .unwrap();
+    let out = tx
+        .finish_frame(
+            Time(343_000),
+            &first,
+            Some(closed_service_payload(800, false, 30)),
+            false,
+        )
+        .unwrap();
+    tx.on_packet_sent(Time(343_001), 67, &out[0]);
+    let now = Time(366_663);
+    let plan = tx.frame_budget_at(now);
+    assert!(plan.frame.bytes > first.budget, "{plan:?} {first:?}");
+    assert_eq!(
+        tx.last_observation().unwrap().feedback.queue_delay_us,
+        48767
+    );
+}
+
+#[test]
+fn a_burst_without_a_cross_checked_path_keeps_the_original_retry() {
+    let mut tx = tail_sender(false);
+    let scheduled = tx
+        .on_feedback_datagram(Time(236_072), &advancing_report())
+        .unwrap();
+    assert_eq!(scheduled.len(), 2);
+}
+
+#[test]
+fn an_old_burst_or_a_new_path_cannot_spend_the_previous_wait_credit() {
+    let previous = |base, recv| {
+        encode_feedback_v2(
+            &Feedback::default(),
+            &[],
+            Some(&ArrivalReport {
+                base_seq: base,
+                arrivals: vec![recv],
+            }),
+        )
+    };
+    let older = |tx: &mut MediaSender| {
+        tx.on_feedback_datagram(Time(215_000), &previous(45, Some(Time(200_000))))
+            .unwrap();
+        encode_feedback_v2(
+            &Feedback::default(),
+            &[(1, PROGRESS | 13), (1, 13), (1, 14)],
+            Some(&ArrivalReport {
+                base_seq: 35,
+                arrivals: (0..10).map(|i| Some(Time(197_000 + i * 250))).collect(),
+            }),
+        )
+    };
+    for case in ["old", "moved", "missing", "late", "deadline"] {
+        let mut tx = tail_sender(true);
+        let mut report = advancing_report();
+        let mut at = Time(236_072);
+        match case {
+            "old" => report = older(&mut tx),
+            "moved" => tx.delivery_path_changed(Time(222_222)),
+            "missing" => {
+                tx.on_feedback_datagram(Time(215_000), &previous(33, None))
+                    .unwrap();
+            }
+            "late" => at = Time(270_000),
+            _ => tx.cfg.deadline_us = 80_000,
+        }
+        let scheduled = tx.on_feedback_datagram(at, &report).unwrap();
+        assert_eq!(scheduled.len(), 2, "{case}");
+    }
+}
+
+#[test]
+fn the_repair_queue_keeps_one_return_trip_and_the_observed_backlog() {
+    let mut tx = tail_sender(true);
+    tx.on_feedback_datagram(Time(236_072), &advancing_report())
+        .unwrap();
+    let quote = tx.send_budget(&crate::pacer::Pacer::new(Time::ZERO));
+    let available = tx.cfg.deadline_us - 31_000 - 4_109;
+    assert_eq!(quote.repair_limit, tx.rate_bps() * available / 8_000_000);
+    assert_eq!(quote.limit, Admission::rate_window(31_000, tx.rate_bps()));
+}
+
+#[test]
+fn receiver_pressure_limits_only_the_next_frames_extra_allowance() {
+    use crate::stage_feedback::{
+        self as stage, DecodeResult, DurationUs, Envelope, Identity, Latest, Record,
+    };
+    for (queue, service, outcome, limited) in [
+        (Some(35_000), Some(40_000), DecodeResult::Picture, true),
+        (Some(35_000), Some(40_000), DecodeResult::Failed, false),
+        (None, Some(40_000), DecodeResult::Picture, false),
+        (Some(35_000), None, DecodeResult::Picture, false),
+        (Some(0), Some(40_000), DecodeResult::Picture, false),
+        (Some(35_000), Some(0), DecodeResult::Picture, false),
+        (Some(35_000), Some(200_000), DecodeResult::Picture, false),
+    ] {
+        let mut tx = tail_sender(true);
+        let id = Identity {
+            frame: 1,
+            reference: 1,
+            header: FrameHeader {
+                codec: Codec::H264,
+                key: true,
+                width: 1920,
+                height: 1080,
+            },
+        };
+        let record = Record::receive_done(id, outcome, None, queue, service);
+        let ack = Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        let body = Envelope {
+            feedback: Some(encode_feedback_v2(&ack, &[], None)),
+            record,
+            report_age: DurationUs::measured(0),
+        }
+        .encode(65535)
+        .unwrap();
+        let before = (tx.rate_bps(), tx.fps_limits());
+        let effect = tx
+            .on_control_feedback(
+                Time(300_000),
+                stage::CONTROL_FLAG,
+                &body,
+                &mut Latest::default(),
+            )
+            .unwrap();
+        assert_eq!(effect.stage, StageDisposition::Accepted);
+        assert!(!tx.key_pending());
+        assert_eq!(tx.frame_budget_at(Time(299_999)).burst_limit, None);
+        assert_eq!(tx.frame_budget_at(Time(600_000)).burst_limit, None);
+        let now = Time(310_000);
+        let plan = tx.frame_budget_at(now);
+        let task = tx.start_frame(now, 31_000);
+        assert_eq!(task.burst_limit, limited.then_some(plan.encoder.bytes));
+        if limited {
+            assert_eq!(task.budget, plan.encoder.bytes);
+        }
+        assert_eq!(before, (tx.rate_bps(), tx.fps_limits()));
+    }
+}
+
+#[test]
+fn only_the_current_protected_report_can_shorten_the_recovery_window() {
+    for (loss, rs, reports) in [
+        (true, true, true),
+        (false, false, true),
+        (false, true, false),
+    ] {
+        let mut tx = tail_sender(true);
+        let evidence = Feedback {
+            queue_delay_us: 4_109,
+            loss_permille: u16::from(loss),
+            ..Feedback::default()
+        };
+        let bytes = encode_feedback_v2(
+            &evidence,
+            &[(1, PROGRESS | 13)],
+            Some(&ArrivalReport {
+                base_seq: 35,
+                arrivals: (0..11).map(|i| Some(Time(200_000 + i * 1_875))).collect(),
+            }),
+        );
+        tx.on_feedback_datagram(Time(236_072), &bytes).unwrap();
+        if !rs {
+            tx.set_fec(Fec::Xor);
+        }
+        tx.set_reports(reports);
+        let grant = tx.send_budget(&crate::pacer::Pacer::new(Time::ZERO));
+        assert_eq!(
+            grant.repair_limit,
+            tx.rate_bps() * tx.cfg.deadline_us / 8_000_000
+        );
+        assert_eq!(
+            tx.frame_budget_at(Time(240_000)).inputs.queue_delay_us(),
+            4_109
+        );
+    }
+}
+
+#[test]
+fn an_incomplete_report_cannot_keep_extending_the_same_request() {
+    let mut tx = tail_sender(true);
+    let first = tx
+        .on_feedback_datagram(Time(236_072), &advancing_report())
+        .unwrap();
+    assert!(first.is_empty());
+    let next = encode_feedback_v2(&Feedback::default(), &[(1, 13)], None);
+    let scheduled = tx.on_feedback_datagram(Time(237_072), &next).unwrap();
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].fragment, Some((1, 13)));
+}

@@ -102,7 +102,7 @@ impl FpsGovernor {
     /// 到时间编下一帧了吗（离上一帧至少一个帧间隔；留 10% 余量，免得定时器稍早几毫秒就错过一拍）。
     #[must_use]
     pub fn due(&self, now: Time) -> bool {
-        let interval = 1_000_000 / u64::from(self.fps().max(1));
+        let interval = 1_000_000 / u64::from(self.fps());
         self.last_frame
             .is_none_or(|t| now.since(t) >= interval.saturating_mul(9) / 10)
     }
@@ -247,7 +247,7 @@ impl FpsGovernor {
 
     /// `fps` 相邻的档位，不超过上限。
     fn step_from(&self, fps: u32, up: bool) -> u32 {
-        let allowed = self.steps.iter().copied().filter(|f| *f <= self.max_fps);
+        let allowed = ContentPolicy::valid_steps(self.steps).filter(|f| *f <= self.max_fps);
         let next = if up {
             allowed.filter(|f| *f > fps).min()
         } else {
@@ -480,6 +480,21 @@ mod tests {
             g.on_frame(t, 1_000, false, 100, 10_000, None);
             assert!(t.since(start) < 12_000_000, "{} 帧", g.fps());
         }
+    }
+
+    #[test]
+    fn zero_is_not_a_frame_rate_in_a_custom_policy() {
+        let policy = ContentPolicy {
+            fps_steps: &[240, 144, 0],
+            ..ContentPolicy::OFFICE
+        };
+        let mut g = FpsGovernor::with_policy(240, &policy);
+        for _ in 0..6 {
+            g.on_frame(Time::ZERO, 0, false, 99, 10, None);
+        }
+        assert_eq!(g.fps(), 144);
+        assert_eq!(policy.min_fps(), g.fps());
+        assert!(g.due(Time(6_944)));
     }
 
     #[test]

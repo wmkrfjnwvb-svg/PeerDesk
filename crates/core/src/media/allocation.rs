@@ -129,13 +129,7 @@ impl super::MediaSender {
 
     #[must_use]
     pub fn send_budget(&self, pacer: &crate::pacer::Pacer) -> SendBudget {
-        let rate = self.rate_bps();
-        SendBudget {
-            reserved: pacer.reserved(),
-            probe_us: pacer.probe_occupancy_us(),
-            limit: super::Admission::rate_window(self.rtt_us, rate),
-            repair_limit: rate.saturating_mul(self.cfg.deadline_us) / 8_000_000,
-        }
+        self.path_budget(self.clock).grant(pacer)
     }
 
     /// 已获批的起步探测碰到后来发布的关键帧。确认前不能再开新参考，
@@ -155,15 +149,12 @@ impl super::MediaSender {
         if probe.sent_at >= key.published || queued.probe != 0 || queued.repair != 0 {
             return false;
         }
-        let delay = self
-            .last_observation()
-            .map_or(0, |o| u64::from(o.feedback.queue_delay_us));
-        let left = self
-            .cfg
+        let path = self.path_budget(self.clock);
+        let left = path
             .deadline_us
             .saturating_sub(self.clock.since(key.published))
-            .saturating_sub(delay);
-        let available = self.rate_bps().saturating_mul(left) / 8_000_000;
+            .saturating_sub(path.queue_us());
+        let available = path.bytes_in(left);
         queued.wire_bytes().saturating_add(train.wire_bytes()) <= available
     }
 

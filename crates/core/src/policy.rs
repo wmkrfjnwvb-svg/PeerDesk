@@ -47,10 +47,15 @@ impl ContentPolicy {
         rate_stale_after_us: 2_000_000,
     };
 
-    /// 帧率下限（档位的最后一档）。
+    /// 自定义档位可能来自旧配置。零不能用作帧时长的分母。
+    pub(crate) fn valid_steps(steps: &[u32]) -> impl Iterator<Item = u32> + '_ {
+        steps.iter().copied().filter(|&fps| fps != 0)
+    }
+
+    /// 帧率下限（最后一个有效档位）。
     #[must_use]
     pub fn min_fps(&self) -> u32 {
-        self.fps_steps.iter().copied().min().unwrap_or(1)
+        Self::valid_steps(self.fps_steps).min().unwrap_or(1)
     }
 }
 

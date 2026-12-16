@@ -20,6 +20,7 @@
 //! 清晰度由编码器的 QP 上限保证，这里只回答“链路多宽、按多快发”；帧大了就晚一点到（少发几帧），不糊。
 
 mod allocation;
+mod corroboration;
 mod descent;
 mod service;
 mod window;
@@ -242,6 +243,7 @@ pub struct FrameCc {
     frame_bound: Option<u64>,
     /// 保留原始样本的身份，不受取走测量日志或本报告最大下界影响。
     observed: Option<FrameObservation>,
+    preceding: Option<FrameObservation>,
     /// 当前这一帧的节奏倍数（‰）。
     pace_permille: u64,
     newest_frame: Option<u32>,
@@ -251,6 +253,8 @@ pub struct FrameCc {
     link_evidence: bool,
     confirm_batches: bool,
     service: service::Service,
+    paired: corroboration::Corroboration,
+    proof_after: Option<Time>,
     last_departure: Option<Time>,
     /// 路径的抖动（微秒，见 [`Self::track_jitter`]）。
     jitter_us: u64,
@@ -283,6 +287,7 @@ impl FrameCc {
             probe_results: Vec::new(),
             frame_bound: None,
             observed: None,
+            preceding: None,
             pace_permille: PACE_PERMILLE.1,
             newest_frame: None,
             guard_delivery: false,
@@ -290,6 +295,8 @@ impl FrameCc {
             link_evidence: false,
             confirm_batches: false,
             service: service::Service::default(),
+            paired: corroboration::Corroboration::Unknown,
+            proof_after: None,
             last_departure: None,
             jitter_us: 0,
             last_start: None,
@@ -585,7 +592,7 @@ impl FrameCc {
             .observed
             .is_none_or(|old| (old.sent_at, old.frame) < (current.sent_at, current.frame))
         {
-            self.observed = Some(current);
+            self.preceding = self.observed.replace(current);
         }
     }
 
@@ -641,22 +648,62 @@ impl FrameCc {
             .collect();
         for id in finished {
             if let Some(span) = self.probes.remove(&id) {
-                if let Some(recv) = span.last_recv.zip(span.first_recv).map(|(l, f)| l.since(f)) {
-                    if recv > 0 && span.received > 0 {
-                        self.probe_results
-                            .push((id, span.received.saturating_mul(8_000_000) / recv));
-                    }
+                self.finish_train(now, id, &span);
+            }
+        }
+    }
+
+    fn finish_train(&mut self, now: Time, id: u32, span: &Span) {
+        if let Some(recv) = span.last_recv.zip(span.first_recv).map(|(l, f)| l.since(f)) {
+            if recv > 0 && span.received > 0 {
+                self.probe_results
+                    .push((id, span.received.saturating_mul(8_000_000) / recv));
+            }
+        }
+        let before = (self.capacity_bps, self.jitter_us);
+        // 探测串量得准：收得比估计快时直接推上去（不受一次 1.5 倍的限制）
+        let result = self.classify(span);
+        match result {
+            Ok(Sample::AtLeast(b)) => {
+                if self.guard_delivery && span.first_send > self.proof_after {
+                    self.paired.probe(
+                        now,
+                        corroboration::consistent(
+                            now,
+                            self.proof_after,
+                            self.preceding,
+                            self.observed,
+                        ),
+                        span,
+                        self.jitter_us,
+                        b,
+                    );
                 }
-                let before = (self.capacity_bps, self.jitter_us);
-                // 探测串量得准：收得比估计快时直接推上去（不受一次 1.5 倍的限制）
-                let result = self.classify(&span);
-                match result {
-                    Ok(Sample::AtLeast(b)) => self.on_sample(Sample::Probed(b)),
-                    Ok(other) => self.on_sample(other),
-                    Err(_) => {}
-                }
-                let outcome = Self::outcome_of(result, &span, true);
-                self.note_measure(now, true, id, &span, outcome, before);
+                self.on_sample(Sample::Probed(b));
+            }
+            Ok(other) => self.on_sample(other),
+            Err(_) => {}
+        }
+        let outcome = Self::outcome_of(result, span, true);
+        self.note_measure(now, true, id, span, outcome, before);
+    }
+
+    /// 按提交顺序淘汰过期的组。改变试发资格不改变原有记账顺序。
+    fn prune_spans(&mut self, now: Time, probe: bool) {
+        loop {
+            let spans = if probe {
+                &mut self.probes
+            } else {
+                &mut self.frames
+            };
+            let last = spans
+                .first_key_value()
+                .and_then(|(_, oldest)| oldest.last_send);
+            if last.is_none_or(|at| now.since(at) <= KEEP_US) {
+                break;
+            }
+            if let Some((id, span)) = spans.pop_first() {
+                self.note_expired(now, probe, id, &span);
             }
         }
     }
@@ -725,15 +772,7 @@ impl RateEstimator for FrameCc {
                 .entry(id)
                 .or_default()
                 .sent_at(now, u64::MAX, packet.size);
-            while let Some((&old, s)) = self.probes.first_key_value() {
-                if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
-                    if let Some(span) = self.probes.remove(&old) {
-                        self.note_expired(now, true, old, &span);
-                    }
-                } else {
-                    break;
-                }
-            }
+            self.prune_spans(now, true);
             return;
         }
         let (PacketKind::Media, Some(frame)) = (packet.kind, packet.frame) else {
@@ -749,7 +788,9 @@ impl RateEstimator for FrameCc {
                 self.pace_permille = PACE_PERMILLE.1;
             }
         }
-        let trial_limit = self.pacing_rate() / 8;
+        let trial_limit = self
+            .paired
+            .trial(now, self.pacing_rate() / 8, self.capacity_bps / 8);
         let span = self.frames.entry(frame).or_default();
         if span.sent == 0 {
             span.dispatch_bps = dispatch_bps;
@@ -769,15 +810,7 @@ impl RateEstimator for FrameCc {
         }
         span.sent_at(now, trial_limit, packet.size);
         // 太旧的记录丢掉（报告丢了的那几帧）
-        while let Some((&old, s)) = self.frames.first_key_value() {
-            if s.last_send.is_some_and(|t| now.since(t) > KEEP_US) {
-                if let Some(span) = self.frames.remove(&old) {
-                    self.note_expired(now, false, old, &span);
-                }
-            } else {
-                break;
-            }
-        }
+        self.prune_spans(now, false);
     }
 
     fn on_frame_input(&mut self, frame: u32, input: FrameInput) {
@@ -795,6 +828,9 @@ impl RateEstimator for FrameCc {
 
     fn on_report(&mut self, now: Time, packets: &[PacketResult], rtt_us: u64) {
         self.allocation.expire(now);
+        if packets.iter().any(|p| p.recv_time.is_none()) {
+            self.reset_delivery_proof(now);
+        }
         if self.link_evidence {
             self.service.observe(now, packets);
         }
@@ -816,6 +852,15 @@ impl RateEstimator for FrameCc {
     fn on_tick(&mut self, now: Time) {
         self.allocation.expire(now);
         self.finish_probes(now);
+    }
+
+    fn reset_delivery_proof(&mut self, now: Time) {
+        self.paired = corroboration::Corroboration::Unknown;
+        self.proof_after = Some(now);
+    }
+
+    fn confirmed_delivery(&self, now: Time) -> bool {
+        self.paired.current(now)
     }
 
     fn frame_observation(&self) -> Option<FrameObservation> {
@@ -1023,6 +1068,7 @@ impl FrameCc {
                 self.frame_bound = Some(self.frame_bound.map_or(bound, |b| b.max(bound)));
             }
             let before = (self.capacity_bps, self.jitter_us);
+            self.paired.original(closed.at, &span, self.jitter_us);
             let result = self.classify_frame(&span, rtt_us);
             if let Ok(sample) = result {
                 self.apply_frame(closed.at, frame, &span, sample, rtt_us);
@@ -1047,6 +1093,52 @@ impl FrameCc {
             self.track_jitter(&span);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn paired_meter() -> FrameCc {
+    media_and_probe(&[(0, 2_000), (1, 2_000)])
+}
+
+#[cfg(test)]
+fn media_and_probe(frames: &[(u32, u64)]) -> FrameCc {
+    let mut c =
+        FrameCc::new(Profile::STABLE, 1_000_000, 100_000, 200_000_000).for_h264_stream(true);
+    let media = frames.iter().map(|&(id, gap)| (Some(id), gap));
+    let mut seq = 0;
+    let mut start = 0;
+    for (frame, gap) in media.chain([(None, 2_500)]) {
+        let kind = if frame.is_some() {
+            PacketKind::Media
+        } else {
+            PacketKind::Probe(20)
+        };
+        let mut report = Vec::new();
+        for i in 0..8 {
+            let at = Time(start + i * gap);
+            let sent = SentPacket {
+                seq,
+                send_time: at,
+                size: 1200,
+                kind,
+                frame,
+            };
+            seq += 1;
+            c.on_sent(at, &sent);
+            report.push(PacketResult {
+                sent,
+                recv_time: Some(at.plus(8_000)),
+            });
+        }
+        if let Some(id) = frame {
+            c.on_frame_packet_count(id, std::num::NonZeroU32::new(8).unwrap());
+        }
+        c.on_report(Time(start + 26_000), &report, 20_000);
+        start += 30_000;
+    }
+    c.on_tick(Time(start + 20_000));
+    c.take_measures();
+    c
 }
 
 #[cfg(test)]
@@ -1519,6 +1611,45 @@ mod tests {
         assert_eq!(c.rate_bps(), 21_000_000, "码率按容量的 70%");
         assert_eq!(c.name(), "frame-v1");
     }
+    #[test]
+    fn probe_authority_needs_repeatable_original_delivery() {
+        let at = Time(120_000);
+        assert!(!media_and_probe(&[(0, 2_000)]).confirmed_delivery(at));
+        assert!(!media_and_probe(&[(0, 1_000), (1, 2_000)]).confirmed_delivery(at));
+        assert!(!media_and_probe(&[(0, 0), (1, 2_000)]).confirmed_delivery(at));
+        assert!(paired_meter().confirmed_delivery(at));
+    }
+
+    #[test]
+    fn a_compressed_batch_cannot_compound_the_pacing_margin_of_a_stretched_train() {
+        let mut c = paired_meter();
+        // 9.6 Mbps 探测，接收端平稳交付 4.8 Mbps。随后三包挤到一批。
+        probe_train_at(&mut c, Time(120_000), 71, 20, 1_000, 2_000);
+        assert_eq!(c.capacity_bps(), 4_800_000);
+        frame(&mut c, 1, 3, 0, 500, None);
+        let m = measures_of(&mut c, false)[0];
+        assert_eq!(m.observation.unwrap().bps, 19_200_000);
+        assert_eq!(c.capacity_bps(), 6_000_000);
+        frame(&mut c, 2, 16, 1_000, 2_000, None);
+        frame(&mut c, 4, 3, 0, 500, None);
+        assert_eq!(
+            c.capacity_bps(),
+            6_000_000,
+            "近期原片仍然按探测时的速率交付"
+        );
+        // 跨批次的独立原片继续探索，不受单批额度限制。
+        frame(&mut c, 5, 24, 1_200, 1_200, None);
+        assert_eq!(c.capacity_bps(), 8_000_000);
+    }
+
+    #[test]
+    fn a_stretched_probe_alone_cannot_reprice_a_media_burst() {
+        let mut c = cc().for_h264_stream(true);
+        probe_train(&mut c, 71, 20, 1_000, 2_000);
+        frame(&mut c, 1, 3, 0, 500, None);
+        assert!(c.capacity_bps() > 6_000_000);
+    }
+
     fn measures_of(c: &mut FrameCc, probe: bool) -> Vec<FrameMeasure> {
         c.take_measures()
             .into_iter()
@@ -1892,11 +2023,22 @@ mod tests {
     /// 发一个探测串（`packets` 个 1200 字节的包，发送间隔 `send_gap_us`、到达间隔 `recv_gap_us`），
     /// 最后一个包发出 [`PROBE_SETTLE_US`] 之后收到报告，这一组测完。
     fn probe_train(c: &mut FrameCc, id: u32, packets: u32, send_gap_us: u64, recv_gap_us: u64) {
+        probe_train_at(c, Time::ZERO, id, packets, send_gap_us, recv_gap_us);
+    }
+
+    fn probe_train_at(
+        c: &mut FrameCc,
+        start: Time,
+        id: u32,
+        packets: u32,
+        send_gap_us: u64,
+        recv_gap_us: u64,
+    ) {
         let mut results = Vec::new();
         for i in 0..packets {
             let sent = SentPacket {
                 seq: 50_000 + i,
-                send_time: Time(u64::from(i) * send_gap_us),
+                send_time: start.plus(u64::from(i) * send_gap_us),
                 size: 1200,
                 kind: PacketKind::Probe(id),
                 frame: None,
@@ -1904,10 +2046,10 @@ mod tests {
             c.on_sent(sent.send_time, &sent);
             results.push(PacketResult {
                 sent,
-                recv_time: Some(Time(5_000 + u64::from(i) * recv_gap_us)),
+                recv_time: Some(start.plus(5_000 + u64::from(i) * recv_gap_us)),
             });
         }
-        c.on_report(Time(100_000), &results, 20_000);
+        c.on_report(start.plus(100_000), &results, 20_000);
     }
 }
 
