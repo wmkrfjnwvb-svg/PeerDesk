@@ -300,11 +300,8 @@ impl Network {
         self.advancing && self.estimator.confirmed_delivery(now)
     }
 
-    pub fn prior_queue_age(&self, now: Time, start: Option<Time>) -> Option<u64> {
-        if self.advancing_at(now) && self.prior_parity(start) {
-            return Some(now.since(self.last?.0));
-        }
-        None
+    pub fn observation_age(&self, now: Time) -> u64 {
+        self.last.map_or(0, |(at, _)| now.since(at))
     }
 
     pub fn rate_age_us(&self, now: Time) -> Option<u64> {

@@ -15,6 +15,7 @@ use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 mod arbiter;
 pub use arbiter::FeedbackEffect;
 mod allocation;
+mod resources;
 mod service;
 pub use allocation::{SendBudget, Traffic};
 pub use service::{FrameStart, PendingReference, ServiceBudget, REFINE_STEP_US};
@@ -1928,6 +1929,7 @@ impl MediaSender {
                 None => plan.borrow_one_frame(),
             }
         }
+        plan.account_decoder(self.decoder_work(now));
         plan
     }
 
@@ -2356,30 +2358,21 @@ impl MediaSender {
             .report_pending(now, &requests.progress, &requests.missing, |id| {
                 !self.network.attempts.received(id)
             });
-        Ok(self.plan_repairs(now, &input.feedback, &requests, history, observe))
+        Ok(self.plan_repairs(now, &requests, history, observe))
     }
 
     fn plan_repairs(
         &mut self,
         now: Time,
-        feedback: &Feedback,
         requests: &repair::Requests,
         history: Option<(&mut repair::HeadGap, u32)>,
         observe: impl FnMut(repair::Decision),
     ) -> Vec<Outgoing> {
-        let mut round = repair::Round::new(
-            now,
-            self.rate_bps(),
-            self.rtt_us,
-            u64::from(feedback.queue_delay_us),
-        );
+        let path = self.path_budget(now);
+        let mut round = repair::Round::from_path(now, path);
         let inventory = self.repair_inventory();
         if self.codec == Codec::H264 && self.reports {
-            if self.network.advancing_at(now) && feedback.loss_permille == 0 && self.fec == Fec::Rs
-            {
-                round.allow_tail(self.cfg.deadline_us, self.rtt_us);
-            }
-            if let Some((gap, seq)) = history {
+            if let (Some((gap, seq)), Some(feedback)) = (history, path.feedback) {
                 gap.consider(seq, feedback.floor, requests, &inventory, &mut round);
             }
         }
@@ -2473,25 +2466,6 @@ impl MediaSender {
             self.network.profile().fec_permille,
             self.last_observation().map(|o| o.feedback),
         )
-    }
-
-    fn budget_inputs(&self, now: Time) -> budget::Inputs {
-        let mut feedback = self.last_observation().map(|o| o.feedback);
-        if self.codec == Codec::H264 && self.fec == Fec::Rs {
-            if let Some(f) = feedback.as_mut().filter(|f| f.loss_permille == 0) {
-                if let Some(age) = self.network.prior_queue_age(now, self.sent_start) {
-                    f.queue_delay_us = f
-                        .queue_delay_us
-                        .saturating_sub(u32::try_from(age).unwrap_or(u32::MAX));
-                }
-            }
-        }
-        budget::Inputs {
-            link_bps: self.network.encoding_bps_at(now),
-            fps: u64::from(self.governor.fps().max(1)),
-            profile: *self.network.profile(),
-            feedback,
-        }
     }
 
     // 在途下限沿用上一帧已发布的间隔，不能预支下一帧的额度。

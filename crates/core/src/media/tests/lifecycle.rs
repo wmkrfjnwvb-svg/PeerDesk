@@ -455,6 +455,7 @@ fn a_report_can_request_an_ancestor_but_measure_a_newer_frame() {
 fn tail_sender(corroborated: bool) -> MediaSender {
     let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
     tx.set_reports(true);
+    tx.enable_stage_timing();
     tx.set_probe_ids(true);
     tx.set_profile(Profile::WIRELESS);
     tx.set_fec(Fec::Rs);
@@ -610,5 +611,78 @@ fn an_old_burst_or_a_new_path_cannot_spend_the_previous_wait_credit() {
         }
         let scheduled = tx.on_feedback_datagram(at, &report).unwrap();
         assert_eq!(scheduled.len(), 2, "{case}");
+    }
+}
+
+#[test]
+fn the_repair_queue_keeps_one_return_trip_and_the_observed_backlog() {
+    let mut tx = tail_sender(true);
+    tx.on_feedback_datagram(Time(236_072), &advancing_report())
+        .unwrap();
+    let quote = tx.send_budget(&crate::pacer::Pacer::new(Time::ZERO));
+    let available = tx.cfg.deadline_us - 31_000 - 4_109;
+    assert_eq!(quote.repair_limit, tx.rate_bps() * available / 8_000_000);
+    assert_eq!(quote.limit, Admission::rate_window(31_000, tx.rate_bps()));
+}
+
+#[test]
+fn receiver_pressure_limits_only_the_next_frames_extra_allowance() {
+    use crate::stage_feedback::{
+        self as stage, DecodeResult, DurationUs, Envelope, Identity, Latest, Record,
+    };
+    for (queue, service, outcome, limited) in [
+        (Some(35_000), Some(40_000), DecodeResult::Picture, true),
+        (Some(35_000), Some(40_000), DecodeResult::Failed, false),
+        (None, Some(40_000), DecodeResult::Picture, false),
+        (Some(35_000), None, DecodeResult::Picture, false),
+        (Some(0), Some(40_000), DecodeResult::Picture, false),
+        (Some(35_000), Some(0), DecodeResult::Picture, false),
+        (Some(35_000), Some(200_000), DecodeResult::Picture, false),
+    ] {
+        let mut tx = tail_sender(true);
+        let id = Identity {
+            frame: 1,
+            reference: 1,
+            header: FrameHeader {
+                codec: Codec::H264,
+                key: true,
+                width: 1920,
+                height: 1080,
+            },
+        };
+        let record = Record::receive_done(id, outcome, None, queue, service);
+        let ack = Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        let body = Envelope {
+            feedback: Some(encode_feedback_v2(&ack, &[], None)),
+            record,
+            report_age: DurationUs::measured(0),
+        }
+        .encode(65535)
+        .unwrap();
+        let before = (tx.rate_bps(), tx.fps_limits());
+        let effect = tx
+            .on_control_feedback(
+                Time(300_000),
+                stage::CONTROL_FLAG,
+                &body,
+                &mut Latest::default(),
+            )
+            .unwrap();
+        assert_eq!(effect.stage, StageDisposition::Accepted);
+        assert!(!tx.key_pending());
+        assert_eq!(tx.frame_budget_at(Time(299_999)).burst_limit, None);
+        assert_eq!(tx.frame_budget_at(Time(600_000)).burst_limit, None);
+        let now = Time(310_000);
+        let plan = tx.frame_budget_at(now);
+        let task = tx.start_frame(now, 31_000);
+        assert_eq!(task.burst_limit, limited.then_some(plan.encoder.bytes));
+        if limited {
+            assert_eq!(task.budget, plan.encoder.bytes);
+        }
+        assert_eq!(before, (tx.rate_bps(), tx.fps_limits()));
     }
 }

@@ -160,11 +160,18 @@ impl Round {
         }
     }
 
-    pub(super) fn allow_tail(&mut self, deadline_us: u64, round_trip_us: u64) {
-        self.tail = Some(TailWait {
-            deadline_us,
-            round_trip_us,
-        });
+    pub(super) fn from_path(now: Time, path: super::resources::Path) -> Self {
+        let mut round = Self::new(now, path.rate_bps, path.rtt_us, path.queue_us());
+        if path.confirmed {
+            round.tail = Some(TailWait {
+                deadline_us: path.deadline_us,
+                round_trip_us: path.rtt_us,
+            });
+            round.allowance_bytes = round
+                .allowance_bytes
+                .min(path.bytes_in(path.recovery_us()).max(1));
+        }
+        round
     }
 
     fn decide(&self, id: Fragment, sent: Option<Time>, reason: Reason) -> Decision {

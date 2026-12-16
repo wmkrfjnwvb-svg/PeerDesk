@@ -52,20 +52,59 @@ pub(super) struct Accepted {
     identity: Identity,
     result: DecodeResult,
     received_at: Time,
+    work: Option<DecodeWork>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DecodeWork {
+    queue_us: u64,
+    service_us: u64,
+}
+
+impl DecodeWork {
+    pub(crate) fn backlogged(self, interval_us: u64) -> bool {
+        self.queue_us >= interval_us && self.service_us >= interval_us
+    }
 }
 
 impl IdentityRing {
     pub(crate) fn accepted(&mut self, record: Record, received_at: Time) {
         if let Record::ReceiveDone {
-            identity, result, ..
+            identity,
+            result,
+            queue,
+            service,
+            ..
         } = record
         {
             self.accepted = Some(Accepted {
                 identity,
                 result,
                 received_at,
+                work: queue.get().zip(service.get()).map(|(q, s)| DecodeWork {
+                    queue_us: u64::from(q),
+                    service_us: u64::from(s),
+                }),
             });
         }
+    }
+
+    pub(crate) fn decode_work(&self, frame: u32, now: Time, ttl_us: u64) -> Option<DecodeWork> {
+        let latest = self.frames.back().filter(|p| p.identity.frame == frame)?;
+        let submitted = latest.first_submit?;
+        let accepted = self
+            .accepted
+            .as_ref()
+            .filter(|a| a.identity == latest.identity && a.result == DecodeResult::Picture)?;
+        let work = accepted.work?;
+        let at = accepted.received_at;
+        // 对端只能报告本机相对时长。即使两端时钟完全不同，排队与解码之和
+        // 也不能超过原片首次提交到本端收到结果的总时间。
+        (submitted <= at
+            && at <= now
+            && now.since(submitted) <= ttl_us
+            && work.queue_us + work.service_us <= at.since(submitted))
+        .then_some(work)
     }
 
     pub(crate) fn last_decode(&self, frame: u32, published: Option<Time>, now: Time) -> LastDecode {
