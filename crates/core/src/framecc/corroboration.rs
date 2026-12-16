@@ -8,7 +8,10 @@ use super::{
 pub(super) enum Corroboration {
     #[default]
     Unknown,
+    Unverified(Time),
     Measured {
+        // 原片实测能支持的试发上限，单位 B/s。后来的探测不能自己抬高该值。
+        supported: u64,
         available: Time,
         submitted: Time,
         ceiling: Option<u64>,
@@ -18,6 +21,27 @@ pub(super) enum Corroboration {
 impl Corroboration {
     pub(super) fn current(self, now: Time) -> bool {
         matches!(self, Self::Measured { available, submitted, .. } if now >= available && now.since(submitted) < KEEP_US)
+    }
+
+    fn accepts(self, at: Time) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Unverified(submitted) | Self::Measured { submitted, .. } => at > submitted,
+        }
+    }
+
+    fn support(self, now: Time, media: Option<FrameObservation>, rate: u64) -> Option<u64> {
+        if let Some(m) = media.filter(|m| {
+            m.kind.independent() && m.valid_at(now, KEEP_US) && m.bps >= rate.saturating_mul(8)
+        }) {
+            return Some(headroom(m.bps / 8));
+        }
+        match self {
+            Self::Measured { supported, .. } if self.current(now) && rate <= supported => {
+                Some(supported)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn probe(
@@ -31,28 +55,19 @@ impl Corroboration {
         let Some((submitted, rates)) = measured(span, now) else {
             return;
         };
-        let confirmed = media.is_some_and(|m| {
-            m.kind.independent()
-                && m.valid_at(now, KEEP_US)
-                && m.bps >= bytes_per_s.saturating_mul(8)
-        });
-        if !confirmed && !self.current(now) {
+        if !self.accepts(submitted) {
             return;
         }
-        if rates.stretch() > jitter_us.saturating_mul(JITTER_TIMES) {
-            let limit = bytes_per_s.saturating_mul(PACE_PERMILLE.0) / 1000;
-            *self = Self::Measured {
+        *self = match self.support(now, media, bytes_per_s) {
+            Some(supported) => Self::Measured {
+                supported,
                 available: now,
                 submitted,
-                ceiling: Some(limit),
-            };
-        } else if confirmed {
-            *self = Self::Measured {
-                available: now,
-                submitted,
-                ceiling: None,
-            };
-        }
+                ceiling: (rates.stretch() > jitter_us.saturating_mul(JITTER_TIMES))
+                    .then(|| headroom(bytes_per_s)),
+            },
+            None => Self::Unverified(submitted),
+        };
     }
 
     pub(super) fn original(&mut self, now: Time, span: &Span, jitter_us: u64) {
@@ -63,6 +78,7 @@ impl Corroboration {
             submitted,
             available,
             ceiling: Some(cap),
+            supported,
         } = self
         else {
             return;
@@ -75,6 +91,7 @@ impl Corroboration {
             && r.received <= *cap
             && r.received.saturating_mul(1000) >= cap.saturating_mul(DROP_PERMILLE)
         {
+            *supported = headroom(r.received);
             *submitted = sent;
             *available = now;
         }
@@ -85,9 +102,13 @@ impl Corroboration {
             Self::Measured {
                 ceiling: Some(cap), ..
             } if self.current(now) => pace.min(cap.max(capacity)),
-            Self::Unknown | Self::Measured { .. } => pace,
+            _ => pace,
         }
     }
+}
+
+fn headroom(bytes_per_s: u64) -> u64 {
+    bytes_per_s.saturating_mul(PACE_PERMILLE.0) / 1000
 }
 
 fn measured(span: &Span, now: Time) -> Option<(Time, Rates)> {
@@ -162,10 +183,10 @@ mod tests {
     #[test]
     fn the_cap_applies_only_beyond_jitter_and_only_to_new_growth() {
         let span = train(4_000, 10_000, 960);
-        let now = Time(100_000);
+        let now = Time(180_000);
         let mut proof = probe(Some(media()), &span, 2_000);
         assert_eq!(proof.trial(now, 700_000, 400_000), 700_000);
-        proof.probe(now, None, &span, 1_999, 384_000);
+        proof.probe(now, None, &later(960), 1_999, 384_000);
         assert_eq!(proof.trial(now, 700_000, 400_000), 480_000);
         assert_eq!(proof.trial(now, 700_000, 600_000), 600_000);
         assert_eq!(proof.trial(now, 420_000, 400_000), 420_000);
@@ -183,11 +204,7 @@ mod tests {
             (960, 2_000, false),
         ] {
             let mut proof = initial;
-            let mut span = train(4000, 10000, size);
-            span.first_send = Some(Time(100_000));
-            span.last_send = Some(Time(104_000));
-            span.first_arrived_send = span.first_send;
-            span.last_arrived_send = span.last_send;
+            let span = later(size);
             proof.original(Time(180_000), &span, jitter);
             assert_eq!(
                 proof.current(Time(KEEP_US + 90_000)),
@@ -229,5 +246,35 @@ mod tests {
         assert!(!proof.current(Time(14_000 + KEEP_US)));
         proof.original(Time(80_000 + KEEP_US), &train, 0);
         assert!(!proof.current(Time(80_000 + KEEP_US)));
+    }
+
+    fn later(size: u32) -> Span {
+        let mut span = train(4000, 10000, size);
+        span.first_send = Some(Time(100_000));
+        span.last_send = Some(Time(104_000));
+        span.first_arrived_send = span.first_send;
+        span.last_arrived_send = span.last_send;
+        span
+    }
+
+    #[test]
+    fn reports_cannot_reorder_authority_over_a_newer_train() {
+        let now = Time(180_000);
+        let mut proof = probe(Some(media()), &train(4000, 10000, 960), 0);
+        proof.probe(now, None, &later(1200), 0, 480_000);
+        assert_eq!(proof.trial(now, 800_000, 400_000), 600_000);
+        proof.probe(now, Some(media()), &train(4000, 10000, 960), 0, 384_000);
+        assert_eq!(proof.trial(now, 800_000, 400_000), 600_000);
+    }
+
+    #[test]
+    fn a_new_service_rate_needs_its_own_media_support() {
+        let now = Time(180_000);
+        for jitter in [0, 2000] {
+            let mut proof = probe(Some(media()), &train(4000, 10000, 960), 0);
+            proof.probe(now, Some(media()), &later(1920), jitter, 768_000);
+            assert!(!proof.current(now));
+            assert_eq!(proof.trial(now, 1_600_000, 800_000), 1_600_000);
+        }
     }
 }

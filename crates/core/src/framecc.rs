@@ -1594,7 +1594,7 @@ mod tests {
     fn a_compressed_batch_cannot_compound_the_pacing_margin_of_a_stretched_train() {
         let mut c = paired_meter();
         // 9.6 Mbps 探测，接收端平稳交付 4.8 Mbps。随后三包挤到一批。
-        probe_train(&mut c, 71, 20, 1_000, 2_000);
+        probe_train_at(&mut c, Time(100_000), 71, 20, 1_000, 2_000);
         assert_eq!(c.capacity_bps(), 4_800_000);
         frame(&mut c, 1, 3, 0, 500, None);
         let m = measures_of(&mut c, false)[0];
@@ -1993,11 +1993,22 @@ mod tests {
     /// 发一个探测串（`packets` 个 1200 字节的包，发送间隔 `send_gap_us`、到达间隔 `recv_gap_us`），
     /// 最后一个包发出 [`PROBE_SETTLE_US`] 之后收到报告，这一组测完。
     fn probe_train(c: &mut FrameCc, id: u32, packets: u32, send_gap_us: u64, recv_gap_us: u64) {
+        probe_train_at(c, Time::ZERO, id, packets, send_gap_us, recv_gap_us);
+    }
+
+    fn probe_train_at(
+        c: &mut FrameCc,
+        start: Time,
+        id: u32,
+        packets: u32,
+        send_gap_us: u64,
+        recv_gap_us: u64,
+    ) {
         let mut results = Vec::new();
         for i in 0..packets {
             let sent = SentPacket {
                 seq: 50_000 + i,
-                send_time: Time(u64::from(i) * send_gap_us),
+                send_time: start.plus(u64::from(i) * send_gap_us),
                 size: 1200,
                 kind: PacketKind::Probe(id),
                 frame: None,
@@ -2005,10 +2016,10 @@ mod tests {
             c.on_sent(sent.send_time, &sent);
             results.push(PacketResult {
                 sent,
-                recv_time: Some(Time(5_000 + u64::from(i) * recv_gap_us)),
+                recv_time: Some(start.plus(5_000 + u64::from(i) * recv_gap_us)),
             });
         }
-        c.on_report(Time(100_000), &results, 20_000);
+        c.on_report(start.plus(100_000), &results, 20_000);
     }
 }
 
