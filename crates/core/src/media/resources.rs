@@ -48,7 +48,7 @@ impl Path {
     fn inputs(self, sender: &MediaSender) -> budget::Inputs {
         budget::Inputs {
             link_bps: self.rate_bps,
-            fps: u64::from(sender.fps().max(1)),
+            fps: u64::from(sender.fps()),
             profile: *sender.network.profile(),
             feedback: self.feedback,
             prior_age_us: self.prior_age_us,

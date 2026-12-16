@@ -1364,7 +1364,7 @@ impl MediaSender {
                 && self.flight.contains(k.frame)
                 && self.network.attempts.first(k.frame).is_none_or(|first| {
                     self.input_since.is_some()
-                        && now.since(first) < 1_000_000 / u64::from(self.fps().max(1))
+                        && now.since(first) < 1_000_000 / u64::from(self.fps())
                 })
         })
     }
