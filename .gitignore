@@ -1,7 +1,0 @@
-/target
-/target-*
-/web/node_modules
-/web/dist
-*.profraw
-.claude/worktrees/
-__pycache__/
