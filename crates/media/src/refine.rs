@@ -515,11 +515,33 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_or_replaced_choice_expires_the_previous_refine_sample() {
+        let ask = step(26, 2400, 3000);
+        let regular = step(27, 900, 3000);
+        let mut replaced = regular;
+        replaced.qp = 28;
+        let mut uncapped = regular;
+        uncapped.step.as_mut().unwrap().limit = None;
+        let mut unpriced = regular;
+        unpriced.step.as_mut().unwrap().accepted_bytes = None;
+        for choice in [replaced, uncapped, unpriced] {
+            let mut h = History::default();
+            let price = |h: &History| h.price(ask, 1000, PathState::Tracking);
+            h.observe(qp::Kind::Refine, regular, 1000, 1200, None);
+            assert_eq!(price(&h), Some((1800, 1800)));
+            h.observe(qp::Kind::Refine, choice, 1000, 800, None);
+            assert_eq!(price(&h), Some((2400, 2400)));
+        }
+    }
+
+    #[test]
     fn a_normal_step_replaces_old_risk_and_never_learns_from_a_different_qp() {
         let mut h = History::default();
         let ask = step(26, 10, 30);
         for n in [31, 30, 29] {
             h.observe(qp::Kind::Refine, step(32, 10, 30), 9, n, None);
+            // 估值本身有下界，单看报价无法区分已结清和仍残留少量超支。
+            assert_eq!(h.over[32], if n > 30 { n } else { 0 });
             assert_eq!(h.predict(ask, 9), Some((10, if n > 30 { n } else { 10 })));
         }
         h.observe(qp::Kind::Refine, step(28, 10, 30), 9, 40, None);
