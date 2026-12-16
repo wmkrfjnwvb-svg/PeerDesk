@@ -352,6 +352,8 @@ mod tests {
         let now = Time(80_000);
         let pair = |a, b| consistent(now, None, Some(a), Some(b)).map(|o| o.frame);
         assert_eq!(pair(a, b), Some(1));
+        // 同速时沿用较早交网的样本，不能靠复制同一个值推迟其有效期。
+        assert_eq!(pair(a, FrameObservation { bps: a.bps, ..b }), Some(1));
         assert_eq!(
             pair(
                 a,
@@ -425,6 +427,16 @@ mod tests {
             proof.probe(Time(180_000), previous, &later(960), 0, 384_000);
             assert!(proof.current(Time(180_000)));
             assert!(!proof.current(Time(KEEP_US + 14_000)));
+        }
+    }
+
+    #[test]
+    fn an_already_confirmed_stream_can_reuse_the_exact_lower_edge() {
+        for (size, usable) in [(768, true), (767, false)] {
+            let mut proof = probe(Some(media()), &train(4_000, 10_000, 960), 0);
+            let at = Time(180_000);
+            proof.probe(at, None, &later(size), 0, 400 * u64::from(size));
+            assert_eq!(proof.current(at), usable);
         }
     }
 }
