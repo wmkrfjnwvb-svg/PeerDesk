@@ -40,6 +40,19 @@ impl Calibration {
         }
     }
 
+    /// 排空后再等也没有新回报。跨输入的第一步已有三次相邻实测时，
+    /// 用已经提交的总字节估计每步成本，避免把整帧模型的偏差再次带回来。
+    fn after_edit(&self) -> Option<u64> {
+        let [Some(a), Some(b)] = self.prior else {
+            return None;
+        };
+        if !self.edited {
+            return None;
+        }
+        let total = u128::from(a) + u128::from(b) + u128::from(self.actual);
+        u64::try_from(total.div_ceil(3)).ok()
+    }
+
     /// 面积与细节取较大的损耗。多次改同一块也累计扣除，不假定采样能证明像素相同。
     fn consume(&mut self, area: Option<Area>, bytes: u64) {
         self.edited = true;
@@ -51,26 +64,54 @@ impl Calibration {
     }
 }
 
-/// 同一条参考链内，记录前一个合格单步和各 QP 最近一次单步超支的大小。
-/// 0 表示没有超支。观察的是最终码流，跳过、重试和未提交的尝试不产生样本。
+/// 普通细化只对紧接着的一次报价有效。只有靠单步特例完成的样本能跨输入保存。
+#[derive(Default)]
+enum Last {
+    #[default]
+    Empty,
+    Regular {
+        qp: u8,
+        bytes: u64,
+    },
+    Step(Calibration),
+}
+
+/// 同一参考链各 QP 的最近一次单步超支。跳过和未提交的尝试不产生样本。
 pub(super) struct History {
-    last: Option<Calibration>,
+    last: Last,
     over: [u64; qp::MAX_QP as usize + 1],
 }
 
 impl Default for History {
     fn default() -> Self {
         Self {
-            last: None,
+            last: Last::Empty,
             over: [0; qp::MAX_QP as usize + 1],
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum PathState {
+    Idle,
+    Tracking,
+    Constrained,
+}
+
+impl PathState {
+    fn from_service(service: peerdesk_core::media::ServiceBudget, stale: bool) -> Self {
+        if stale && service.idle() {
+            Self::Idle
+        } else if !stale && service.queue_sampled() && !service.queue_full() {
+            Self::Tracking
+        } else {
+            Self::Constrained
+        }
+    }
+}
+
 impl History {
-    /// 只校准靠单步特例放行的帧。相邻一步平滑中心值。
-    /// H.264 量化步长每 6 级加倍，较粗一级倍程曾经超支时，单独记录保守预留。
-    pub(super) fn predict(&self, choice: qp::Choice, target: u64) -> Option<(u64, u64)> {
+    fn price(&self, choice: qp::Choice, target: u64, path: PathState) -> Option<(u64, u64)> {
         let step = choice.step?;
         step.limit?;
         let raw = step.accepted_bytes?;
@@ -80,16 +121,33 @@ impl History {
         if raw <= target {
             return Some((raw, raw));
         }
+        Some(self.calibrate(step, raw, path))
+    }
+
+    fn calibrate(&self, step: qp::Step, raw: u64, path: PathState) -> (u64, u64) {
         let center = match &self.last {
-            Some(last) if last.qp == step.top => raw.midpoint(last.typical()),
-            _ => raw,
+            // 连续细化且链路有新证据，用上一帧实际费用校准，预留不低于它。
+            // 不把另一段画面在较粗一级倍程的超支当作本次必付费用。
+            Last::Regular { qp, bytes }
+                if *qp == step.top && matches!(path, PathState::Tracking) =>
+            {
+                let center = raw.midpoint(*bytes);
+                return (center, center.max(*bytes));
+            }
+            Last::Step(last) if last.qp == step.top => match path {
+                PathState::Idle => last
+                    .after_edit()
+                    .unwrap_or_else(|| raw.midpoint(last.typical())),
+                PathState::Constrained | PathState::Tracking => raw.midpoint(last.typical()),
+            },
+            Last::Empty | Last::Regular { .. } | Last::Step(_) => raw,
         };
         let risk = self
             .over
-            .get(usize::from(choice.qp) + 6)
+            .get(usize::from(step.floor) + 6)
             .copied()
             .unwrap_or_default();
-        Some((center, center.max(risk)))
+        (center, center.max(risk))
     }
 
     pub(super) fn observe(
@@ -100,27 +158,45 @@ impl History {
         bytes: u64,
         area: Option<Area>,
     ) {
-        if kind == qp::Kind::Change {
-            if let Some(last) = &mut self.last {
-                last.consume(area, bytes);
-                if last.remaining == 0 {
-                    self.last = None;
+        let previous = match std::mem::take(&mut self.last) {
+            Last::Step(last) => Some(last),
+            Last::Regular { .. } | Last::Empty => None,
+        };
+        match kind {
+            qp::Kind::Key => self.over.fill(0),
+            qp::Kind::Change => {
+                if let Some(mut last) = previous {
+                    last.consume(area, bytes);
+                    if last.remaining != 0 {
+                        self.last = Last::Step(last);
+                    }
                 }
             }
-            return;
+            qp::Kind::Refine => self.completed(choice, target, bytes, previous),
         }
-        let previous = self.last.take();
-        if kind == qp::Kind::Key {
-            self.over.fill(0);
+    }
+
+    fn completed(
+        &mut self,
+        choice: qp::Choice,
+        target: u64,
+        bytes: u64,
+        previous: Option<Calibration>,
+    ) {
+        let Some(step) = choice.step.filter(|step| step.floor == choice.qp) else {
             return;
-        }
-        let Some(step) = choice.step else { return };
-        let Some(limit) = step.limit else { return };
-        if step.floor == choice.qp && step.accepted_bytes.is_some_and(|raw| raw > target) {
-            self.last = Some(Calibration::completed(choice.qp, bytes, previous));
-            if let Some(slot) = self.over.get_mut(usize::from(choice.qp)) {
+        };
+        let (Some(limit), Some(raw)) = (step.limit, step.accepted_bytes) else {
+            return;
+        };
+        let qp = choice.qp;
+        if raw > target {
+            self.last = Last::Step(Calibration::completed(qp, bytes, previous));
+            if let Some(slot) = self.over.get_mut(usize::from(qp)) {
                 *slot = if bytes > limit { bytes } else { 0 };
             }
+        } else if bytes <= limit {
+            self.last = Last::Regular { qp, bytes };
         }
     }
 }
@@ -149,7 +225,8 @@ impl std::fmt::Display for Quote {
 impl H264Encoder {
     pub(super) fn refine_estimate(&self, choice: qp::Choice, target: u64) -> Option<Estimate> {
         let service = self.service?;
-        let (center, reserve) = self.refine_cost.predict(choice, target)?;
+        let path = PathState::from_service(service, self.rate_stale);
+        let (center, reserve) = self.refine_cost.price(choice, target, path)?;
         let bytes = usize::try_from(reserve).ok()?;
         Some(Estimate {
             pending: service.pending(),
@@ -193,6 +270,13 @@ impl H264Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl History {
+        fn predict(&self, choice: qp::Choice, target: u64) -> Option<(u64, u64)> {
+            self.price(choice, target, PathState::Constrained)
+        }
+    }
+
     fn step(qp: u8, raw: u64, limit: u64) -> qp::Choice {
         qp::Choice {
             qp,
@@ -207,6 +291,80 @@ mod tests {
                 stop: "first_over_budget",
             }),
         }
+    }
+
+    #[test]
+    fn drained_reference_prices_the_first_step_after_edits_from_completed_costs() {
+        let mut h = History::default();
+        let ask = step(22, 5783, 6296);
+        for (qp, cost) in [(25, 4375), (24, 4578), (23, 5034)] {
+            h.observe(qp::Kind::Refine, step(qp, 4300, 6296), 2424, cost, None);
+        }
+        let price = |h: &History, state| h.price(ask, 2424, state).unwrap();
+        assert_eq!(price(&h, PathState::Idle), (5408, 5408));
+        h.observe(qp::Kind::Change, ask, 2424, 112, None);
+        assert_eq!(price(&h, PathState::Constrained), (5180, 5180));
+        assert_eq!(price(&h, PathState::Idle), (4663, 4663));
+        assert_eq!(price(&h, PathState::Tracking), (5180, 5180));
+        h.observe(qp::Kind::Change, ask, 2424, 1, Some(Area::FULL));
+        assert_eq!(price(&h, PathState::Idle), (5783, 5783));
+    }
+
+    #[test]
+    fn fresh_receipts_let_the_last_regular_refine_price_the_next_adjacent_step() {
+        let mut h = History::default();
+        let mut prev = step(22, 2054, 28927);
+        prev.step.as_mut().unwrap().top = 24;
+        let ask = step(21, 26928, 28927);
+        h.observe(qp::Kind::Refine, prev, 2564, 7989, None);
+        let price = |h: &History, state| h.price(ask, 3605, state).unwrap();
+        assert_eq!(price(&h, PathState::Constrained), (26928, 26928));
+        assert_eq!(price(&h, PathState::Tracking), (17458, 17458));
+        h.observe(qp::Kind::Change, prev, 2564, 1, None);
+        assert_eq!(price(&h, PathState::Tracking), (26928, 26928));
+    }
+
+    #[test]
+    fn a_live_regular_step_supersedes_old_risk_only_with_matching_evidence() {
+        let mut h = History::default();
+        let ask = step(26, 2243, 18860);
+        h.observe(qp::Kind::Refine, step(32, 6000, 21817), 3000, 26105, None);
+        h.observe(qp::Kind::Refine, step(27, 2032, 18860), 2060, 1124, None);
+        let price = |h: &History, state| h.price(ask, 1991, state).unwrap();
+        assert_eq!(price(&h, PathState::Tracking), (1683, 1683));
+        assert_eq!(price(&h, PathState::Constrained), (2243, 26105));
+        h.observe(qp::Kind::Refine, step(28, 2032, 18860), 2060, 1124, None);
+        assert_eq!(price(&h, PathState::Tracking), (2243, 26105));
+    }
+
+    #[test]
+    fn actual_size_caps_the_discount_and_a_missed_limit_expires_the_sample() {
+        let ask = step(24, 600, 1200);
+        for (actual, expected) in [(999, (799, 999)), (1000, (800, 1000)), (1001, (600, 600))] {
+            let mut h = History::default();
+            h.observe(qp::Kind::Refine, step(25, 500, 1000), 500, actual, None);
+            assert_eq!(h.price(ask, 400, PathState::Tracking), Some(expected));
+            assert_eq!(h.price(ask, 400, PathState::Idle), Some((600, 600)));
+            assert_eq!(h.price(ask, 600, PathState::Tracking), Some((600, 600)));
+        }
+    }
+
+    #[test]
+    fn edited_step_requires_an_unbroken_window_and_keeps_the_overshoot_reserve() {
+        let mut h = History::default();
+        let ask = step(20, 800, 900);
+        let price = |h: &History| h.price(ask, 100, PathState::Idle).unwrap();
+        h.observe(qp::Kind::Refine, step(26, 600, 900), 100, 1200, None);
+        for (qp, cost) in [(23, 301), (22, 401), (21, 501)] {
+            h.observe(qp::Kind::Refine, step(qp, 600, 900), 100, cost, None);
+        }
+        h.observe(qp::Kind::Change, ask, 100, 1, None);
+        assert_eq!(price(&h), (401, 1200));
+        h.observe(qp::Kind::Refine, step(21, 600, 900), 100, 350, None);
+        h.observe(qp::Kind::Change, ask, 100, 1, None);
+        assert_eq!(price(&h), (575, 1200));
+        h.observe(qp::Kind::Key, ask, 100, 150, None);
+        assert_eq!(price(&h), (800, 800));
     }
 
     #[test]
