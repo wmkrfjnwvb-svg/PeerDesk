@@ -716,18 +716,20 @@ impl MediaSender {
     /// 创建独立编码任务的发送端。用相同会话方案初始化编码线程。
     #[must_use]
     pub fn detached_with_plan(plan: SessionPlan, codec: Codec) -> Self {
+        let (config, resolution) = plan.output();
         Self {
-            resolution: plan.resolution(),
-            ..Self::detached(plan.sender(), codec)
+            resolution,
+            ..Self::detached(config, codec)
         }
     }
 
     /// 会话内置编码器时同样保留分辨率请求。
     #[must_use]
     pub fn with_plan(plan: SessionPlan, encoder: Box<dyn VideoEncoder>) -> Self {
+        let codec = encoder.codec();
         Self {
-            resolution: plan.resolution(),
-            ..Self::new(plan.sender(), encoder)
+            encoder: Some(encoder),
+            ..Self::detached_with_plan(plan, codec)
         }
     }
 

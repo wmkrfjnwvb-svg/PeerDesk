@@ -479,16 +479,26 @@ impl QpControl {
         self.stopped = true;
     }
 
+    /// 变化帧受会话画质与动态宽带限制中更严格的一项约束。
+    /// 没有自定义限制时，编码格式本身的最大值不构成额外限幅。
+    #[must_use]
+    pub(crate) fn active_cap(&self) -> Option<u8> {
+        match self.cap {
+            Some(cap) => Some(cap.min(self.max_qp)),
+            None => (self.max_qp < MAX_QP).then_some(self.max_qp),
+        }
+    }
+
     /// QP `q` 在上限之内（没有上限时总是）。
     #[must_use]
     pub fn allows(&self, q: u8) -> bool {
-        self.cap.is_none_or(|c| q <= c)
+        self.active_cap().is_none_or(|c| q <= c)
     }
 
     /// 按上限夹一下（补清晰的帧不夹）。
     #[must_use]
     pub fn capped(&self, kind: Kind, q: u8) -> u8 {
-        match (kind, self.cap) {
+        match (kind, self.active_cap()) {
             (Kind::Key | Kind::Change, Some(c)) => q.min(c),
             (Kind::Key | Kind::Change | Kind::Refine, _) => q,
         }
@@ -919,6 +929,19 @@ mod tests {
         assert_eq!(c.adjust_change(22, 30, None, Queue::Below, 22), 30);
         // 降一级的估计刚好等于目标，允许这一步。
         assert_eq!(c.adjust_change(1000, 30, None, Queue::Below, 1104), 29);
+    }
+
+    #[test]
+    fn an_individual_quality_ceiling_also_applies_to_overrides_and_retries() {
+        let mut control = QpControl::new(27);
+        for dynamic in [Some(WIDE_MAX_QP), None] {
+            control.set_limits(dynamic, None);
+            assert_eq!(control.active_cap(), Some(27));
+            assert_eq!(control.capped(Kind::Change, 40), 27);
+            assert_eq!(control.capped(Kind::Key, 40), 27);
+            assert!(control.allows(27));
+            assert!(!control.allows(28));
+        }
     }
 
     #[test]

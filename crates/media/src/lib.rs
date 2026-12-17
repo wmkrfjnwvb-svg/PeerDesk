@@ -1402,9 +1402,9 @@ impl H264Encoder {
     /// 与发送端共用协商后的上限。
     #[must_use]
     pub fn from_plan(plan: SessionPlan) -> Self {
-        let config = plan.sender();
+        let (config, resolution) = plan.output();
         let mut encoder = Self::new(config.fps).with_policy(&config.policy);
-        encoder.resolution = plan.resolution();
+        encoder.resolution = resolution;
         encoder
     }
 
@@ -2210,7 +2210,7 @@ impl H264Encoder {
         };
         let kind = if key { qp::Kind::Key } else { kind };
         if kind != qp::Kind::Refine {
-            self.timing.qp_cap = cap;
+            self.timing.qp_cap = self.qp.active_cap();
         }
         // 这一帧编了画面的哪些地方（更新 QP 表）：关键帧整幅，变化帧按抽样点，补清晰的帧画面没变；没抽样时不知道
         let coded = match (kind, area) {
@@ -3186,6 +3186,40 @@ mod tests {
         assert!(!e.stopped());
         e.frame_at = Some(Time(1_000_000 + REFINE_AFTER_US));
         assert!(e.stopped(), "给了时间：按停了多久，不管帧数");
+    }
+
+    #[test]
+    fn requested_quality_and_dynamic_limits_share_one_effective_cap() {
+        use peerdesk_core::policy::presentation::{Devices, Presentation};
+        let request = Presentation {
+            quality: Some(ContentPolicy {
+                max_qp: 27,
+                ..ContentPolicy::OFFICE
+            }),
+            ..Presentation::default()
+        };
+        let plan = request
+            .plan(
+                Default::default(),
+                Some(peerdesk_core::policy::Scene::Game),
+                Devices::default(),
+            )
+            .unwrap();
+        let mut enc = H264Encoder::from_plan(plan).with_hardware(fake_none);
+        let screen = picture(320, 192);
+        for (id, rate) in [
+            (STARTUP_FRAMES + 1, WIDE_BPS),
+            (STARTUP_FRAMES + 2, WIDE_OFF_BPS - 1),
+        ] {
+            enc.set_pace(Pace {
+                at: Time(u64::from(id) * 33333),
+                rate_bps: rate,
+                link_bps: rate,
+            });
+            let frame = enc.encode(id, &screen, true, 1200).unwrap().unwrap();
+            assert!(frame.qp.is_some_and(|qp| qp <= 27));
+            assert_eq!(enc.timing().qp_cap, Some(27));
+        }
     }
 
     #[test]

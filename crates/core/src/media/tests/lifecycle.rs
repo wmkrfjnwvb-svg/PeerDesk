@@ -1000,6 +1000,7 @@ fn motion_with_reports(fresh: bool, pressure: u32) -> MediaSender {
         SenderConfig {
             fps: 360,
             policy: ContentPolicy::GAME,
+            profile: Profile::WIRELESS,
             ..SenderConfig::default()
         },
         Codec::H264,
@@ -1129,4 +1130,111 @@ fn phase_separates_key_confirmation_new_input_and_background_work() {
     .unwrap();
     assert_eq!(tx.frame_control(at.plus(8000)).phase, Phase::Recovery);
     assert!(tx.frame_control(at.plus(8000)).price.is_none());
+}
+
+#[test]
+fn priced_motion_retains_all_four_repairs_and_respects_an_expired_quote() {
+    for (late, loss, width) in [(false, 0, 1130), (true, 0, 1162), (false, 1, 1162)] {
+        let mut tx = motion_with_reports(true, 0);
+        let at = Time(160_000);
+        tx.screen_changed(at);
+        let mut job = tx.start_frame(at, 50_000);
+        job.budget = 22_000;
+        job.protection.1 = loss;
+        let elapsed = if late { job.interval_us } else { 1 };
+        tx.set_encode_timing(
+            elapsed,
+            &crate::video::EncodeTiming {
+                qp_cap: Some(30),
+                ..Default::default()
+            },
+        );
+        let frame = closed_service_payload(24_776, false, 30);
+        let payload = frame.payload.clone();
+        let packets = tx
+            .finish_frame(at.plus(elapsed), &job, Some(frame), false)
+            .unwrap();
+        assert_eq!(packets.len(), 26);
+        assert_eq!(
+            packets.first().unwrap().body.len(),
+            width + crate::proto::VIDEO_HEADER_LEN
+        );
+        let mut rx = Reassembler::new(180_000, 16);
+        rx.set_fec(Fec::Rs);
+        let mut restored = None;
+        for (i, p) in packets.iter().enumerate().rev() {
+            if matches!(i, 0 | 3 | 9 | 21) {
+                continue;
+            }
+            let mut reader = Reader::new(&p.body);
+            let packet = VideoPacket {
+                header: VideoHeader::decode(&mut reader).unwrap(),
+                parity: p.flags & FLAG_PARITY != 0,
+                data: reader.rest().to_vec(),
+            };
+            if let Some(frame) = rx.push(at, packet).unwrap() {
+                restored = Some(frame.data);
+            }
+        }
+        assert_eq!(restored.as_deref(), Some(payload.as_slice()));
+    }
+}
+
+#[test]
+fn local_and_separate_workers_use_the_same_session_ceiling() {
+    use crate::policy::presentation::{Devices, Presentation};
+    let intent = Presentation {
+        resolution: Resolution::bounds(160, 96).unwrap(),
+        ..Presentation::default()
+    };
+    let plan = intent.plan(cfg(), None, Devices::default()).unwrap();
+    let mut embedded = MediaSender::with_plan(plan, Box::new(HugeEncoder));
+    let mut detached = MediaSender::detached_with_plan(plan, Codec::H264);
+    for tx in [&mut embedded, &mut detached] {
+        tx.set_view(Some((100, 56)));
+        assert_eq!(tx.encode_size((320, 192)), (160, 96));
+        assert_eq!(
+            tx.start_frame(Time::ZERO, 50_000).control.resolution,
+            intent.resolution
+        );
+    }
+}
+
+#[test]
+fn sustained_motion_quote_expires_on_a_usable_frame_or_missing_budget_evidence() {
+    for (stale, rate, budget) in [
+        (true, 16_790_400, 22_000),
+        (false, 0, 22_000),
+        (false, 16_790_400, 0),
+        (false, 16_790_400, 24_776),
+    ] {
+        let mut tx = motion_with_reports(true, 0);
+        let at = Time(160_000);
+        tx.screen_changed(at);
+        let mut job = tx.start_frame(at, 50_000);
+        assert!(job.control.price.is_some());
+        job.rate_stale = stale;
+        job.rate_bps = rate;
+        job.budget = budget;
+        tx.set_encode_timing(
+            1000,
+            &crate::video::EncodeTiming {
+                qp_cap: Some(30),
+                ..Default::default()
+            },
+        );
+        let packets = tx
+            .finish_frame(
+                at.plus(1000),
+                &job,
+                Some(closed_service_payload(24_776, false, 30)),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            packets.first().unwrap().body.len(),
+            1162 + crate::proto::VIDEO_HEADER_LEN
+        );
+        assert_eq!(tx.frame_control(at.plus(1000)).price, None);
+    }
 }

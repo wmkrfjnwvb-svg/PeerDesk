@@ -14,9 +14,14 @@ pub struct Presentation {
 }
 
 impl Presentation {
-    /// 返回值同时供发送端和编码器使用。双方的码率区间没有交集时拒绝请求。
+    /// 只取码率与帧率的兼容入口。创建视频会话用 [Self::plan] 保留分辨率。
     #[must_use]
-    pub fn negotiate(self, mut host: SenderConfig) -> Option<SenderConfig> {
+    pub fn negotiate(self, host: SenderConfig) -> Option<SenderConfig> {
+        self.plan(host, None, Devices::default())
+            .map(|plan| plan.config)
+    }
+
+    fn constrain(self, mut host: SenderConfig) -> Option<SenderConfig> {
         if let Some(fps) = self.target_fps {
             host.fps = host.fps.min(u32::from(fps.get()));
         }
@@ -26,7 +31,9 @@ impl Presentation {
                 return None;
             }
             host.start_bps = quality.start_bps.clamp(host.min_bps, host.max_bps);
-            host.policy = quality;
+            host.policy.max_qp = host.policy.max_qp.min(quality.max_qp);
+            host.policy.start_bps = host.start_bps;
+            host.policy.max_bps = host.max_bps;
         }
         Some(host)
     }
@@ -93,21 +100,16 @@ pub struct SessionPlan {
 }
 
 impl SessionPlan {
+    /// 两个输出一起交给采集与编码，避免单独取码率配置时遗漏几何约束。
     #[must_use]
-    pub const fn sender(self) -> SenderConfig {
-        self.config
+    pub const fn output(self) -> (SenderConfig, Resolution) {
+        (self.config, self.request.resolution)
     }
+
+    /// 返回协商前的原始请求与设备能力，方便解释目标为什么被限制。
     #[must_use]
-    pub const fn resolution(self) -> Resolution {
-        self.request.resolution
-    }
-    #[must_use]
-    pub const fn request(self) -> Presentation {
-        self.request
-    }
-    #[must_use]
-    pub const fn devices(self) -> Devices {
-        self.devices
+    pub const fn inputs(self) -> (Presentation, Devices) {
+        (self.request, self.devices)
     }
 }
 
@@ -122,22 +124,16 @@ impl Presentation {
         if host.fps == 0 || host.min_bps > host.max_bps {
             return None;
         }
-        let mut config = self.negotiate(host)?;
+        let mut config = self.constrain(host)?;
         config.fps = devices.constrain(config.fps);
         // 独立画质选择只提供质量和码率。节奏、过期和场景语义仍由会话决定。
-        let mut policy = host.policy;
+        let policy = &mut config.policy;
         if let Some(scene) = scene.filter(|&s| s != host.policy.scene) {
             let preset = scene.preset();
             policy.scene = scene;
             policy.name = preset.name;
             policy.fps_steps = preset.fps_steps;
         }
-        if let Some(quality) = self.quality {
-            policy.max_qp = policy.max_qp.min(quality.max_qp);
-            policy.start_bps = config.start_bps;
-            policy.max_bps = config.max_bps;
-        }
-        config.policy = policy;
         Some(SessionPlan {
             config,
             request: self,
@@ -145,6 +141,7 @@ impl Presentation {
         })
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +208,7 @@ mod tests {
         assert_eq!(Resolution::FitView.size(native, 1000, view), (1280, 720));
         assert_eq!(Resolution::FitView.size(native, 1000, None), native);
     }
+
     #[test]
     fn an_explicit_scene_survives_individual_controls_and_device_limits() {
         let host = SenderConfig {
@@ -236,11 +234,14 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(plan.sender().fps, 144);
-        assert_eq!(plan.sender().policy.scene, Scene::Game);
-        assert_eq!(plan.sender().policy.max_qp, 27);
-        assert_eq!(plan.resolution(), intent.resolution);
-        assert_eq!(plan.request(), intent);
+        let (sender, resolution) = plan.output();
+        assert_eq!(sender.fps, 144);
+        assert_eq!(sender.policy.scene, Scene::Game);
+        assert_eq!(sender.policy.max_qp, 27);
+        assert_eq!(resolution, intent.resolution);
+        let (user, devices) = plan.inputs();
+        assert_eq!(user, intent);
+        assert_eq!(devices.decode, NonZeroU16::new(144));
     }
 
     #[test]
@@ -259,9 +260,11 @@ mod tests {
             ..Presentation::default()
         };
         let plan = request.plan(host, None, Devices::default()).unwrap();
-        assert_eq!(plan.sender().policy, host.policy);
-        assert_eq!(plan.devices(), Devices::default());
-        assert_eq!(plan.sender().fps, 144);
+        let (sender, _) = plan.output();
+        assert_eq!(sender.policy, host.policy);
+        assert_eq!(request.negotiate(host), Some(sender));
+        assert_eq!(plan.inputs(), (request, Devices::default()));
+        assert_eq!(sender.fps, 144);
         for (scene, preset) in [
             (Scene::Office, ContentPolicy::OFFICE),
             (Scene::Game, ContentPolicy::GAME),
@@ -271,7 +274,8 @@ mod tests {
             let plan = Presentation::default()
                 .plan(SenderConfig::default(), Some(scene), Devices::default())
                 .unwrap();
-            assert_eq!(plan.sender().policy, preset);
+            let (sender, _) = plan.output();
+            assert_eq!(sender.policy, preset);
         }
     }
 
