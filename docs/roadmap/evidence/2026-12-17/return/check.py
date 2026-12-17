@@ -53,7 +53,40 @@ def timing(tag):
     return result
 
 
+
+def tail():
+    with (ROOT / "tails.csv").open(encoding="utf8") as src:
+        all_rows = list(csv.DictReader(src))
+    assert len(all_rows) == 220
+    stable = [r for r in all_rows if int(r["age"]) < int(r["max_gap"]) < 10_000]
+    assert len(stable) == 27 and sum(int(r["rtx"]) for r in stable) == 26
+    assert all(int(r["age"]) + int(r["next_wait"]) <= int(r["max_gap"]) for r in stable)
+    target, = (r for r in stable if r["world"] == "e7fdfdd1dd60cbcd")
+    assert (target["at"], target["frame"], target["next_wait"]) == ("640000", "2", "44")
+    arrivals = {r["seq"]: int(r["arrived_us"]) for r in read("base", "arrivals") if r["arrived_us"] != "NA"}
+    order = sorted(arrivals[str(i)] for i in range(21, 39))
+    assert max(b - a for a, b in zip(order, order[1:])) == int(target["max_gap"]) == 5478
+    assert 640000 - order[-1] == int(target["age"]) == 4224
+    assert arrivals["39"] == 640044 and arrivals["40"] == 640094
+    before = read("base", "feedback")
+    assert before[6]["scheduled"] == "2:18" and before[7]["floor"] == "2"
+    for tag, fired in (("gap", "640094"), ("exact", "640044")):
+        assert timing(tag) == (2, 5, 27, 3101395, 3413803, 154316, 275133)
+        fb = read(tag, "feedback")
+        assert fb[:6] == before[:6]
+        assert fb[6]["generated_us"] == fired and fb[6]["floor"] == "2"
+        assert not fb[6]["scheduled"] and fb[7]["generated_us"] == "660000"
+        frames = read(tag)
+        assert frames[2]["captured_us"] == "733326"
+        assert frames[2]["retry_bytes"] == "5583"
+        assert all(int(b["shown_us"]) < int(a["shown_us"])
+                   for a, b in zip(read("base")[2:], frames[2:], strict=True))
+    assert read("exact")[1]["settled_us"] == "732014"
+    assert read("base")[2]["retry_bytes"] == "0"
+
+
 if __name__ == "__main__":
+    tail()
     screen()
     assert timing("base") == (0, 0, 27, 3133440, 3446704, 167949, 274734)
     assert timing("fresh") == (6, 0, 27, 3100626, 3413670, 171552, 275315)

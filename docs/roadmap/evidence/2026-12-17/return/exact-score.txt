@@ -1,0 +1,6 @@
+ms24-08519-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1 sent_bytes 1203697 → 1219970
+ms24-08519-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1 retransmitted 172 → 186
+ms24-08519-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1 rate_cuts 0 → 1
+ms24-08519-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1 rate_p50_kbps 6968 → 6849
+ms24-08519-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1 rate_time_p50_kbps 7114 → 6878
+e7fdfdd1dd60cbcd ms24-08519-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1，退 5，进 2

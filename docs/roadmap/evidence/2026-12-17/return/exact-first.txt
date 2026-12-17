@@ -1,0 +1,8 @@
+event 1300 640000 receiver.feedback_poll NA 640000 receiver.feedback_poll NA
+[('detail', 'expired=[] reason=Some(Received) next_us=660000', 'expired=[] reason=None next_us=660000')]
+feedback scheduled 7 6 2:18
+pacing kind 71 70 rtx probe
+frames captured_us 3  766659 733326
+frames budget_bytes 3  14000 13713
+frames shown_us 3  1137800 1103768
+frames luma_psnr_db 4  24.218595695138042 24.966452277564528
