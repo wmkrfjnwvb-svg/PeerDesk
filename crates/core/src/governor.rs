@@ -292,6 +292,7 @@ impl FpsGovernor {
         } else {
             at_start
         };
+        let fit = cost.fit(self.scene, self.quality_limit);
         if self.scene.continuous()
             && price.is_some_and(|p| p.backlogged && p.affordable_fps < quoted)
         {
@@ -299,11 +300,13 @@ impl FpsGovernor {
             self.over_budget(now, quoted, cost, true);
             self.forget_motion();
         } else {
-            self.on_fit(now, quoted, cost);
+            self.on_fit(now, quoted, cost, fit);
         }
         let next = self.fps();
+        // 只补偿源时钟取整。占满编码槽或已经超支时，不能把欠下的工作折成下一帧的余量。
+        let spare = fit == Fit::Calm && now.since(start) <= 1_000_000 / u64::from(next);
         self.cadence
-            .published(start, self.scene, self.capture_fps, at_start, next);
+            .published(start, self.scene, self.capture_fps, at_start, next, spare);
         next
     }
 
@@ -354,8 +357,7 @@ impl FpsGovernor {
     }
 
     /// “装不进预算”信号：反应快（帧级），装得下一阵子再升。
-    fn on_fit(&mut self, now: Time, quoted: u32, cost: FrameCost) {
-        let fit = cost.fit(self.scene, self.quality_limit);
+    fn on_fit(&mut self, now: Time, quoted: u32, cost: FrameCost, fit: Fit) {
         if fit == Fit::Strained {
             self.over_budget(now, quoted, cost, false);
             return;
@@ -994,6 +996,50 @@ mod tests {
         cpu.check(Time(5_100_000));
         cpu.on_frame(Time(5_200_000), 10_000, false);
         assert_eq!(cpu.software_fps(), Some(85));
+    }
+
+    #[test]
+    fn game_phase_requires_a_faster_source_even_on_late_wakes() {
+        // 源时钟和目标相同时，偶尔两次晚唤醒不能给下一次提前采集的额度。
+        let mut g = FpsGovernor::with_policy(144, &ContentPolicy::GAME);
+        g.set_capture_clock(std::num::NonZeroU16::new(144).unwrap());
+        for at in [0, 8_333, 16_666] {
+            g.on_start(Time(at));
+            g.on_frame(Time(at + 100), 100, false, 100, 100, Some(30));
+        }
+        assert!(!g.due(Time(20_833)));
+        assert!(g.due(Time(23_610)));
+    }
+
+    #[test]
+    fn game_phase_requires_both_encoder_and_byte_headroom() {
+        // 源 240、请求 144。前两次整拍各多等 1.389 ms，第三次可早一拍。
+        for (occupied, bytes, budget, has_credit) in [
+            (6_944, 100, 100, true),
+            (6_945, 100, 100, false),
+            (1_000, 101, 100, false),
+            (1_000, 100, 0, false),
+        ] {
+            let mut g = FpsGovernor::with_policy(144, &ContentPolicy::GAME);
+            g.set_capture_clock(std::num::NonZeroU16::new(240).unwrap());
+            for (start, busy, size, share) in [
+                (0, 100, 100, 100),
+                (8_333, occupied, bytes, budget),
+                (16_666, 100, 100, 100),
+            ] {
+                let start = Time(start);
+                assert!(g.due(start));
+                g.on_start(start);
+                g.on_frame(start.plus(busy), 100, false, size, share, Some(30));
+            }
+            assert_eq!(g.fps(), 144);
+            assert_eq!(
+                g.due(Time(20_833)),
+                has_credit,
+                "occupied={occupied} bytes={bytes} budget={budget}"
+            );
+            assert!(g.due(Time(25_000)));
+        }
     }
 
     #[test]

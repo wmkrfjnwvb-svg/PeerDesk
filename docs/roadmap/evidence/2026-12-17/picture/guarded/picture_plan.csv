@@ -1,0 +1,2 @@
+width,height,capture_fps,target_fps,decode_fps,display_hz,max_fps,full_width,full_height,start_bps,max_bps,max_qp
+2560,1440,240,144,NA,NA,144,2560,1440,1000000,30000000,51

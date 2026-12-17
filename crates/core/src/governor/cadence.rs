@@ -33,10 +33,11 @@ impl Cadence {
         source: u32,
         before: u32,
         after: u32,
+        spare: bool,
     ) {
         let last = self.last.replace(start);
         // 电影等整拍，游戏才需要保留不整除的相位。换档和停顿后不追赶旧额度。
-        if scene != Scene::Game || before != after || after >= source {
+        if scene != Scene::Game || before != after || after >= source || !spare {
             self.late = 0;
             return;
         }

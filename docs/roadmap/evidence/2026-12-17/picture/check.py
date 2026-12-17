@@ -42,6 +42,9 @@ def first_difference(left, right):
 def main():
     a, ao = describe("previous")
     b, bo = describe("phase")
+    c, co = describe("guarded")
+    assert (a, ao) == (c, co)
+    assert (HERE / "previous/tables.sha256").read_bytes() == (HERE / "guarded/tables.sha256").read_bytes()
     assert len(ao) == len(bo) == 1440
     k = first_difference(ao, bo)
     assert ao[k]["at_us"] == bo[k]["at_us"] == "1137318"
