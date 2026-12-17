@@ -1277,3 +1277,84 @@ fn motion_forecast_does_not_price_a_view_change_or_office_input() {
         assert_eq!(snapshot.predicted_bytes, None);
     }
 }
+
+#[test]
+fn motion_settled_during_encode_can_trim_only_when_the_whole_chain_arrived() {
+    // 7,376 B 加上 7 份原片头与 2 个校验恰好占用 10,000 B。
+    for (mask, loss, queue, delay, predicted, width) in [
+        (15, 0, 0, 1_000, 7_377, 1130),
+        (15, 0, 0, 1_000, 7_376, 1162),
+        (15, 0, 0, 0, 7_377, 1162),
+        (13, 0, 0, 1_000, 7_377, 1162),
+        (11, 0, 0, 1_000, 7_377, 1162),
+        (15, 1, 0, 1_000, 7_377, 1162),
+        (15, 0, 7_999, 1_000, 7_377, 1130),
+        (15, 0, 8_000, 1_000, 7_377, 1162),
+    ] {
+        let mut tx = motion_with_reports(false, 0);
+        let at = Time(160_000);
+        tx.screen_changed(at);
+        let mut job = tx.start_frame(at, 50_000);
+        job.budget = 22_000;
+        assert_eq!(job.service.unwrap().pending(), PendingReference::Earlier);
+        assert!(job.control.predicted_bytes.is_some());
+        job.service.as_mut().unwrap().link_bps = 8_000_000;
+        job.interval_us = 10_000;
+        job.control.predicted_bytes = Some(predicted);
+        let feedback = encode_feedback_v2(
+            &Feedback {
+                floor: 4,
+                delivered: mask,
+                queue_delay_us: queue,
+                loss_permille: loss,
+                ..Default::default()
+            },
+            &[],
+            Some(&ArrivalReport {
+                base_seq: 2,
+                arrivals: vec![Some(Time(80_000)), Some(Time(110_000)), Some(Time(140_000))],
+            }),
+        );
+        tx.on_feedback_datagram(at.plus(delay), &feedback).unwrap();
+        tx.set_encode_timing(
+            2_000,
+            &crate::video::EncodeTiming {
+                qp_cap: Some(30),
+                ..Default::default()
+            },
+        );
+        let frame = closed_service_payload(24_776, false, 30);
+        let packets = tx
+            .finish_frame(at.plus(2_000), &job, Some(frame), false)
+            .unwrap();
+        assert_eq!(packets.len(), 26);
+        assert_eq!(
+            packets[0].body.len(),
+            width + crate::proto::VIDEO_HEADER_LEN
+        );
+    }
+}
+
+#[test]
+fn motion_quote_prices_the_existing_header_once_including_a_full_last_symbol() {
+    let mut tx = motion_with_reports(true, 0);
+    let at = Time(160_000);
+    tx.screen_changed(at);
+    let mut job = tx.start_frame(at, 50_000);
+    job.control.predicted_bytes = Some(1162 * 20);
+    job.interval_us = 12_345;
+    let quote = job.motion_quote().unwrap();
+    assert_eq!(quote.originals, 1194 * 20);
+    assert_eq!(quote.protected, quote.originals + 1200 * 3);
+    assert_eq!(quote.available, job.link_bps * job.interval_us / 8_000_000);
+    job.control.predicted_bytes = Some(1162 * 20 + 1);
+    assert_eq!(
+        job.motion_quote().unwrap().protected,
+        quote.protected + 33 + 1200
+    );
+    job.control.predicted_bytes = None;
+    assert!(job.motion_quote().is_none());
+    job.control.predicted_bytes = Some(1);
+    job.service = None;
+    assert!(job.motion_quote().is_none());
+}

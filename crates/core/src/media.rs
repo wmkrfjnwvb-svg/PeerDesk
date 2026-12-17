@@ -19,7 +19,7 @@ pub mod control;
 mod resources;
 mod service;
 pub use allocation::{SendBudget, Traffic};
-pub use service::{FrameStart, PendingReference, ServiceBudget, REFINE_STEP_US};
+pub use service::{FrameStart, MotionQuote, PendingReference, ServiceBudget, REFINE_STEP_US};
 pub mod budget;
 mod feedback_in;
 mod flight;
@@ -1951,7 +1951,7 @@ impl MediaSender {
             .take()
             .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
             .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
-        FrameJob {
+        let job = FrameJob {
             control,
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: self.refinement_budget(&plan, service),
@@ -1968,7 +1968,17 @@ impl MediaSender {
             link_bps: plan.inputs.link_bps,
             started: now,
             interval_us: plan.interval_us,
+        };
+        #[cfg(feature = "network-trace")]
+        if let Some(quote) = job.motion_quote() {
+            diag::event("motion.quote", TraceKey::Frame(job.frame_id), || {
+                format!(
+                    "originals={} protected={} available={} oldest={oldest:?}",
+                    quote.originals, quote.protected, quote.available
+                )
+            });
         }
+        job
     }
 
     /// 仅显式开启的 H.264 跟踪记录原包送达窗口。控制器仍处理原始报告。
@@ -2125,6 +2135,19 @@ impl MediaSender {
         let frame_id = job.frame_id;
         self.network.attempts.publish(frame_id, data_count);
         let actual = Traffic::packets(&out);
+        #[cfg(feature = "network-trace")]
+        if job.motion_quote().is_some() {
+            diag::event("motion.publish", TraceKey::Frame(frame_id), || {
+                let originals = Traffic::packets(out.iter().take(data_count)).wire_bytes();
+                format!(
+                    "originals={originals} protected={} width={} oldest={:?} feedback_us={:?}",
+                    actual.wire_bytes(),
+                    layout.width,
+                    self.oldest_unacked(),
+                    self.network.queue_observed_at().map(Time::micros)
+                )
+            });
+        }
         let wire = actual.media_bytes();
         let savings = layout
             .initial

@@ -77,6 +77,7 @@ pub struct ServiceBudget {
     prior_parity: bool,
     overlap: AnchorOverlap,
     pending: PendingReference,
+    earliest_ancestor: Option<u32>,
     accelerating: bool,
     repair_pending: bool,
     pub(super) has_input: bool,
@@ -96,6 +97,55 @@ enum QueueSample {
 struct PacketCost {
     originals: u64,
     protected: u64,
+}
+
+/// 以开编时的正常分片布局估价。原片含帧头，交网总量还包含分片头和纠错。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MotionQuote {
+    pub originals: u64,
+    pub protected: u64,
+    pub available: u64,
+}
+
+impl super::FrameJob {
+    #[must_use]
+    pub fn motion_quote(&self) -> Option<MotionQuote> {
+        let service = self.service?;
+        let payload = usize::try_from(self.control.predicted_bytes?).ok()?;
+        let cost = service.packet_cost(payload)?;
+        Some(MotionQuote {
+            originals: cost.originals,
+            protected: cost.protected,
+            available: service.available(self.interval_us),
+        })
+    }
+}
+
+impl MediaSender {
+    // 编码与反馈并行。只撤销已经明确交付的旧参考阻塞，仍按开编时的预算与时限结算。
+    pub(super) fn motion_clear(
+        &self,
+        job: &super::FrameJob,
+        service: ServiceBudget,
+        now: Time,
+    ) -> bool {
+        let Some(first) = service.earliest_ancestor else {
+            return true;
+        };
+        job.motion_quote()
+            .is_some_and(|q| q.protected > q.available)
+            && self.oldest_unacked().is_none()
+            && self.network.queue_observed_at() > Some(job.started)
+            && self.last_observation().is_some_and(|o| {
+                let report = o.feedback;
+                let mut chain = first..=self.last_frame;
+                report.loss_permille == 0
+                    && u64::from(report.queue_delay_us).saturating_add(now.since(job.started))
+                        < job.interval_us
+                    && !chain.is_empty()
+                    && chain.all(|id| report.confirms(id))
+            })
+    }
 }
 
 impl ServiceBudget {
@@ -217,7 +267,6 @@ impl ServiceBudget {
         self.queue_sampled()
             && self.reserved_bytes == 0
             && !self.repair_pending
-            && !self.pending.has_earlier()
             && job.protection.1 == 0
             && self.queue_us.saturating_add(now.since(job.started)) < job.interval_us
             && max == usize::from(self.width.get())
@@ -395,6 +444,7 @@ impl MediaSender {
             prior_parity: self.network.prior_parity(self.sent_start),
             overlap: self.anchor_overlap(start.at, plan),
             pending,
+            earliest_ancestor: self.oldest_unacked().filter(|_| pending.has_earlier()),
             sample,
             observed_at: self.network.queue_observed_at(),
             has_input: self.input_since.is_some(),
