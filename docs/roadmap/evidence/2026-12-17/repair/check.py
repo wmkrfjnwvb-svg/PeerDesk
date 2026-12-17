@@ -70,3 +70,24 @@ if __name__ == "__main__":
     assert review("office720") == (43, 38, 30, 43, 4)
     assert review("office2160") == (522, 416, 173, 522, 26)
     assert trial("office720", "covered") == (4, 5)
+    assert trial("office720", "initial") == (6, 2)
+    assert trial("office720", "quantized") == (4, 4)
+    assert trial("office720", "onebatch") == (4, 3)
+    assert trial("office720", "last") == (3, 0)
+    before = rows("office720", "frames")
+    after = rows("last", "frames")
+    assert len(before) == len(after) == 141
+    for a, b in zip(before, after):
+        for key in ("frame_id", "captured_us", "encoded_us", "qp", "payload_bytes", "luma_psnr_db"):
+            assert a[key] == b[key]
+    for tag, frames, median, tail, seq in (
+        ("office720", before, 26277, 3795004, "415"),
+        ("last", after, 26318, 3795382, "414"),
+    ):
+        latencies = sorted(int(r["shown_us"]) - int(r["captured_us"]) for r in frames)
+        assert latencies[70] == median and latencies[133] == 46699
+        last = by_seq(tag, "pacing")[seq]
+        assert (last["frame"], last["fragment"], last["at_us"]) == ("75", "1", "3773314")
+        assert int(by_seq(tag, "arrivals")[seq]["arrived_us"]) == tail
+        assert int(frames[74]["shown_us"]) == tail
+        print(tag, "从采集到实显中位数", median, "第 75 帧尾片到达", tail)

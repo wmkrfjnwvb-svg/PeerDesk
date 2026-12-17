@@ -1,0 +1,8 @@
+event 2766 735443 framecc.result 8 735443 framecc.result 8
+[('detail', 'verdict=AtLeast sample_bps=3143224 stretch_us=0 before_bps=3112000 after_bps=3143224 target_bps=2200256 latest=Some(FrameObservation { frame: 8, sent_at: Time(676581), available_at: Time(735443), bps: 3143224, kind: Unconfirmed })', 'verdict=Unused(Band) sample_bps=3143224 stretch_us=13818 before_bps=3112000 after_bps=3112000 target_bps=2178400 latest=Some(FrameObservation { frame: 7, sent_at: Time(576936), available_at: Time(635665), bps: 1485968, kind: LowerBound })')]
+feedback scheduled 32 31 14:9|14:10|14:11|14:12|14:13 14:9|14:10|14:11|14:12
+pacing kind 154 153 rtx original
+frames captured_us common prefix equal
+frames budget_bytes 9  10850 10742
+frames shown_us 15  1386601 1386714
+frames luma_psnr_db 15  25.7340591096578 25.733290839951653

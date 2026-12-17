@@ -1,0 +1,5 @@
+rdp-office-720p30-s1 seed=1 picture_latency_p95_ms 46.1 → 49.4
+rdp-office-720p30-s1 seed=1 blurry_ms 2384 → 2481
+rdp-office-720p30-s1 seed=1 rate_p50_kbps 2200 → 2178
+rdp-office-720p30-s1 seed=1 rate_time_p50_kbps 2200 → 2178
+f359122615778b69 rdp-office-720p30-s1 seed=1，退 4，进 4

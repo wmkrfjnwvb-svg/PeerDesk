@@ -1,0 +1,2 @@
+f359122615778b69 rdp-office-720p30-s1 seed=1，退 0，进 3
+retransmitted 改善，可扩大验证。未启动其他仿真。
