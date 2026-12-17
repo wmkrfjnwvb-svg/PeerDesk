@@ -5978,8 +5978,22 @@ mod tests {
         let before = tx.last_observation().unwrap().feedback;
         assert_eq!(before.loss_permille, 111);
         let mut latest = crate::stage_feedback::Latest::default();
+        let mut sent = Vec::new();
+        reports::submit(
+            Time(300_000),
+            Some(echo),
+            &mut crate::stage_feedback::Outbox::default(),
+            || 1_200,
+            |flags, bytes| {
+                sent.push((flags, bytes.to_vec()));
+                Ok::<_, ()>(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sent.len(), 1);
+        let (flags, body) = sent.pop().unwrap();
         let control = tx
-            .on_control_feedback(Time(390_000), echo.control_flags(), &echo.body, &mut latest)
+            .on_control_feedback(Time(390_000), flags, &body, &mut latest)
             .unwrap();
         assert!(!tx.awaiting_borrowed_input());
         assert!(!tx.flight.contains(3));

@@ -915,38 +915,15 @@ pub async fn run(
                 for frame_id in check.expired {
                     tracer.record(now, trace, Stage::FrameExpired, u64::from(frame_id));
                 }
-                let feedback = check.report.map(|report| report.body);
-                if stage_on && stage_outbox.dirty() {
-                    let limit = link.max_payload();
-                    let combined = stage_outbox.envelope(now, feedback.clone())
-                        .and_then(|envelope| envelope.encode(limit));
-                    if let Some(bytes) = combined {
-                        let prior = feedback.as_ref()
-                            .map_or(0, |body| body.len() + peerdesk_core::proto::HEADER_LEN);
-                        if let Err(e) = link.send_flags(Channel::Control, peerdesk_core::stage_feedback::CONTROL_FLAG, &bytes) {
-                            break e.to_string();
-                        }
-                        let added = u64::try_from(bytes.len() + peerdesk_core::proto::HEADER_LEN - prior)
-                            .unwrap_or(u64::MAX);
-                        stage_added_wire_bytes = stage_added_wire_bytes.saturating_add(added);
-                        stage_outbox.submitted();
-                    } else {
-                        // 原反馈/到达报告完整先发；不为阶段快照截短网络证据。
-                        if let Some(bytes) = feedback {
-                            if let Err(e) = link.send(Channel::Control, &bytes) { break e.to_string(); }
-                        }
-                        if let Some(bytes) = stage_outbox.envelope(now, None).and_then(|envelope| envelope.encode(limit)) {
-                            if let Err(e) = link.send_flags(Channel::Control, peerdesk_core::stage_feedback::CONTROL_FLAG, &bytes) {
-                                break e.to_string();
-                            }
-                            let added = u64::try_from(bytes.len() + peerdesk_core::proto::HEADER_LEN)
-                                .unwrap_or(u64::MAX);
-                            stage_added_wire_bytes = stage_added_wire_bytes.saturating_add(added);
-                            stage_outbox.submitted();
-                        }
-                    }
-                } else if let Some(bytes) = feedback {
-                    if let Err(e) = link.send(Channel::Control, &bytes) { break e.to_string(); }
+                match peerdesk_core::media::reports::submit(
+                    now,
+                    check.report,
+                    &mut stage_outbox,
+                    || link.max_payload(),
+                    |flags, bytes| link.send_flags(Channel::Control, flags, bytes).map(drop),
+                ) {
+                    Ok(added) => stage_added_wire_bytes = stage_added_wire_bytes.saturating_add(added),
+                    Err(e) => break e.to_string(),
                 }
                 if sender.pending() > 0 {
                     let failed = sender.packet()?.and_then(|p| link.send(Channel::Input, &p).err());

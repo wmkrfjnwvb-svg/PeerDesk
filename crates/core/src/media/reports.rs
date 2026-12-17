@@ -60,6 +60,60 @@ impl Report {
     }
 }
 
+/// 按本轮控制通道的实际提交结果，返回阶段记录新增的协议字节数。
+pub fn submit<E>(
+    now: Time,
+    report: Option<Report>,
+    stage_outbox: &mut crate::stage_feedback::Outbox,
+    max_payload: impl FnOnce() -> usize,
+    mut send: impl FnMut(u8, &[u8]) -> Result<(), E>,
+) -> Result<u64, E> {
+    // 补确认只带送达位图。阶段封装中的 feedback 固定按网络测量解释，
+    // 因而补确认必须保留自己的标志单发，不能作为普通反馈合入。
+    let mut feedback = None;
+    if let Some(report) = report {
+        let flags = report.control_flags();
+        if flags == 0 && stage_outbox.dirty() {
+            feedback = Some(report.body);
+        } else {
+            send(flags, &report.body)?;
+        }
+    }
+    let Some(envelope) = stage_outbox.envelope(now, feedback) else {
+        return Ok(0);
+    };
+    submit_stage(envelope, stage_outbox, max_payload(), send)
+}
+
+fn submit_stage<E>(
+    mut envelope: crate::stage_feedback::Envelope,
+    outbox: &mut crate::stage_feedback::Outbox,
+    limit: usize,
+    mut send: impl FnMut(u8, &[u8]) -> Result<(), E>,
+) -> Result<u64, E> {
+    use crate::proto::HEADER_LEN;
+    let (bytes, prior) = if let Some(bytes) = envelope.encode(limit) {
+        let prior = envelope
+            .feedback
+            .as_ref()
+            .map_or(0, |body| body.len() + HEADER_LEN);
+        (bytes, prior)
+    } else {
+        // 不截短到达报告。单独的阶段记录仍然放不下时保留到下一轮。
+        let Some(body) = envelope.feedback.take() else {
+            return Ok(0);
+        };
+        send(0, &body)?;
+        let Some(bytes) = envelope.encode(limit) else {
+            return Ok(0);
+        };
+        (bytes, 0)
+    };
+    send(crate::stage_feedback::CONTROL_FLAG, &bytes)?;
+    outbox.submitted();
+    Ok(u64::try_from(bytes.len() + HEADER_LEN - prior).unwrap_or(u64::MAX))
+}
+
 #[derive(Debug)]
 pub struct Check {
     pub expired: Vec<u32>,
@@ -139,6 +193,178 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::proto::HEADER_LEN;
+    use crate::stage_feedback::{Envelope, Outbox, CONTROL_FLAG};
+    use crate::video::{Codec, FrameHeader};
+
+    fn completed_picture() -> crate::stage_feedback::Record {
+        use crate::stage_feedback::{DecodeResult, Identity, Record};
+        Record::receive_done(
+            Identity {
+                frame: 3,
+                reference: 2,
+                header: FrameHeader {
+                    codec: Codec::H264,
+                    key: false,
+                    width: 320,
+                    height: 192,
+                },
+            },
+            DecodeResult::Picture,
+            Some(5),
+            Some(8),
+            Some(10),
+        )
+    }
+
+    #[test]
+    fn delivery_only_is_never_sent_as_a_measurement() {
+        for stage in [false, true] {
+            let mut outbox = if stage {
+                pending_stage()
+            } else {
+                Outbox::default()
+            };
+            let body = encode_feedback_v2(
+                &Feedback {
+                    floor: 3,
+                    delivered: 3,
+                    ..Feedback::default()
+                },
+                &[],
+                None,
+            );
+            let report = Report {
+                reason: Reason::Confirmation,
+                body: body.clone(),
+            };
+            let (sent, added) = submit_at_limit(&mut outbox, Some(report), 1200);
+            assert_eq!(sent.first(), Some(&(DELIVERY_ONLY, body)));
+            assert_eq!(sent.len(), 1 + usize::from(stage));
+            if stage {
+                let (flags, bytes) = sent.last().unwrap();
+                assert_eq!(*flags, CONTROL_FLAG);
+                let envelope = Envelope::decode(bytes).unwrap();
+                assert!(envelope.feedback.is_none());
+                assert_eq!(envelope.record, completed_picture());
+                assert_eq!(added, (HEADER_LEN + bytes.len()) as u64);
+            } else {
+                assert_eq!(added, 0);
+            }
+            assert!(!outbox.dirty());
+        }
+    }
+
+    fn pending_stage() -> Outbox {
+        let mut out = Outbox::default();
+        out.offer(completed_picture(), Time(50));
+        out
+    }
+
+    fn normal_report() -> Report {
+        Report {
+            reason: Reason::Received,
+            body: encode_feedback_v2(
+                &Feedback {
+                    floor: 3,
+                    delivered: 3,
+                    loss_permille: 111,
+                    ..Feedback::default()
+                },
+                &[],
+                None,
+            ),
+        }
+    }
+
+    fn submit_at_limit(
+        out: &mut Outbox,
+        report: Option<Report>,
+        limit: usize,
+    ) -> (Vec<(u8, Vec<u8>)>, u64) {
+        let mut sent = vec![];
+        let added = submit(
+            Time(100),
+            report,
+            out,
+            || limit,
+            |flags, bytes| {
+                sent.push((flags, bytes.to_vec()));
+                Ok::<_, ()>(())
+            },
+        )
+        .unwrap();
+        (sent, added)
+    }
+
+    #[test]
+    fn normal_feedback_is_complete_when_the_stage_record_needs_a_second_datagram() {
+        let body = normal_report().body;
+        let single = pending_stage()
+            .envelope(Time(100), None)
+            .unwrap()
+            .encode(1200)
+            .unwrap();
+        let combined = pending_stage()
+            .envelope(Time(100), Some(body.clone()))
+            .unwrap()
+            .encode(1200)
+            .unwrap();
+        let mut out = pending_stage();
+        let (sent, added) = submit_at_limit(&mut out, Some(normal_report()), combined.len());
+        assert_eq!(sent, [(CONTROL_FLAG, combined.clone())]);
+        assert_eq!(added, (combined.len() - body.len()) as u64);
+        assert!(!out.dirty());
+        let mut out = pending_stage();
+        let (sent, added) = submit_at_limit(&mut out, Some(normal_report()), combined.len() - 1);
+        assert_eq!(sent, [(0, body.clone()), (CONTROL_FLAG, single.clone())]);
+        assert_eq!(added, (single.len() + HEADER_LEN) as u64);
+        assert!(!out.dirty());
+        let mut out = pending_stage();
+        let (sent, added) = submit_at_limit(&mut out, Some(normal_report()), single.len() - 1);
+        assert_eq!(sent, [(0, body)]);
+        assert_eq!(added, 0);
+        assert!(out.dirty());
+        assert_eq!(submit_at_limit(&mut out, None, 0), (vec![], 0));
+        assert!(out.dirty());
+        let (sent, added) = submit_at_limit(&mut out, None, single.len());
+        assert_eq!(added, (single.len() + HEADER_LEN) as u64);
+        assert_eq!(sent, [(CONTROL_FLAG, single)]);
+        assert!(!out.dirty());
+        assert_eq!(submit_at_limit(&mut out, None, 1200), (vec![], 0));
+    }
+
+    #[test]
+    fn a_send_failure_does_not_consume_an_unsent_snapshot() {
+        let split = pending_stage()
+            .envelope(Time(100), None)
+            .unwrap()
+            .encode(1200)
+            .unwrap()
+            .len();
+        for (limit, fail_at) in [(1200, 1), (split, 1), (split, 2)] {
+            let mut out = pending_stage();
+            let mut calls = 0;
+            let result = submit(
+                Time(100),
+                Some(normal_report()),
+                &mut out,
+                || limit,
+                |_, _| {
+                    calls += 1;
+                    if calls == fail_at {
+                        Err(calls)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(result, Err(fail_at));
+            assert_eq!(calls, fail_at);
+            assert!(out.dirty());
+        }
+    }
 
     #[test]
     fn first_report_is_not_solicited_by_the_clock_and_video_is_coalesced() {
