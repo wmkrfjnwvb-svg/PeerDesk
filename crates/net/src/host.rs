@@ -427,7 +427,10 @@ impl RgbProof {
         // 软件静止等待没有发布新帧，下一次仍可与上次实际发布的画面比较。
         let encoded = encoded?;
         let previous = self.history.take();
-        let size = peerdesk_core::scale::encode_size(frame.size(), job.scale_permille, job.view);
+        let size = job
+            .control
+            .resolution
+            .size(frame.size(), job.scale_permille, job.view);
         let header = FrameHeader {
             codec: Codec::H264,
             key: encoded.key,
@@ -1732,6 +1735,36 @@ mod tests {
                 assert_eq!(output.hint, Some(fresh));
             }
         }
+    }
+
+    #[test]
+    fn picture_plan_keeps_the_rgb_proof_at_a_smaller_requested_size() {
+        use peerdesk_core::policy::presentation::{Devices, Presentation, Resolution};
+        use peerdesk_core::screen::Screen;
+        let plan = Presentation {
+            resolution: Resolution::bounds(160, 96).unwrap(),
+            ..Default::default()
+        }
+        .plan(SenderConfig::default(), None, Devices::default())
+        .unwrap();
+        let mut tx = MediaSender::detached_with_plan(plan, Codec::H264);
+        tx.set_view(Some((80, 48)));
+        let mut enc =
+            H264Encoder::from_plan(plan).with_hardware(|_, _, _, _| Err("只用软件".into()));
+        let rgb = Frame::rgb(Screen::new(320, 192, 0x222222));
+        let job = tx.start_frame(Time::ZERO, 1_000);
+        let (encoded, _) = encode_job(&mut enc, &job, &rgb, true).unwrap();
+        let mut proof = RgbProof::new(ProofFormat::StationaryBand);
+        let timing = enc.timing();
+        assert_eq!((timing.width, timing.height), (160, 96));
+        assert_eq!(tx.encode_size(rgb.size()), (160, 96));
+        assert!(proof.hint(&job, &rgb, &timing, encoded.as_ref()).is_some());
+        let wrong = EncodeTiming {
+            width: 320,
+            height: 192,
+            ..timing
+        };
+        assert!(proof.hint(&job, &rgb, &wrong, encoded.as_ref()).is_none());
     }
 
     #[test]
