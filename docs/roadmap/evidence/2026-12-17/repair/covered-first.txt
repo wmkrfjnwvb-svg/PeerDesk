@@ -1,0 +1,8 @@
+event 917 195906 repair.evidence 2 195906 repair.evidence 2
+[('detail', 'fragment=12 kind=Media sent_us=120982 coverage=Ahead high=Some(33) reported_us=None reason=Schedule', 'fragment=12 kind=Media sent_us=120982 coverage=Ahead high=Some(33) reported_us=None reason=TooEarly')]
+feedback scheduled 6 5 2:12
+pacing kind 44 43 rtx probe
+frames captured_us common prefix equal
+frames budget_bytes 4  8595 8805
+frames shown_us 3  306619 307004
+frames luma_psnr_db 15  25.7340591096578 25.733290839951653

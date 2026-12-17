@@ -182,3 +182,7 @@ if __name__ == "__main__":
     assert picture("train") == (252, 0, 131)
     assert intervals("train") == [8118, 12532, 17164, 80110]
     assert trains("train") == [2, 9, 15]
+    assert trial("base", "reuse") == (11, 1)
+    assert intervals("reuse") == [8118, 12530, 22941, 69413]
+    assert picture("reuse") == (253, 1, 132)
+    assert trains("reuse") == [2, 7, 15]

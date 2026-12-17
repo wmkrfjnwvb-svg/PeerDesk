@@ -1,0 +1,6 @@
+rdp-office-720p30-s1 seed=1 sent_bytes 532771 → 545449
+rdp-office-720p30-s1 seed=1 retransmitted 43 → 53
+rdp-office-720p30-s1 seed=1 picture_latency_p95_ms 46.1 → 51.0
+rdp-office-720p30-s1 seed=1 blurry_ms 2384 → 2423
+rdp-office-720p30-s1 seed=1 rate_time_p5_kbps 2086 → 2077
+f359122615778b69 rdp-office-720p30-s1 seed=1，退 5，进 4
