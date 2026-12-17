@@ -191,3 +191,19 @@ cargo test -p peerdesk-core --lib unaccepted_change
 复查命令仍用前一节的 `check.py`。实测时在两版隔离副本中，把[后端](evidence/2026-12-17/submission/driver.rs)接到 `crates/net/src/host.rs`，在 `H264Encoder::from_plan(plan)` 后追加 `.with_hardware(delayed_hardware)`。把[回环用例](evidence/2026-12-17/submission/loop.rs)追加到 `crates/net/tests/loopback.rs` 的副本。在 `ReactionWindow::add` 记录输入序号、实显帧号、戳的输入上界与帧号、总时间和主机编码段，单位 µs。两版交替先后运行，测量代码没有进入客户端。四库单元 1,675 项通过、3 忽略，另有网络集成 33 项通过。未覆盖真实驱动和显示器扫描。
 
 后续核对发现后端明确丢弃的旧图也有提交记录，原先只在返回非空码流时取原预算。第 2 次交入的 3,000 B 预算在第 3 次提交 5,000 B 时报告丢弃。现在记为原图和 3,000 B，随后仅取回时交回新图和 5,000 B。空轮询不记旧图，不增加交网开销，不生成响应戳。
+
+## 开编只做一次决定
+
+基线 `ef276cc9`，分支提交 `a8e25a66`。前两次故障都涉及同一轮调用内交入新图、收回旧图和未出图时的责任划分。本次保留已修复的时序，拆开流程，方便同一计划支持后续的帧率、画质与尺寸选择。
+
+|环节|决定与依据|
+|---|---|
+|[接收输入](../../crates/media/src/encode.rs)|先判断尺寸、变化、强制关键帧和在途请求。静止等待不读显存，轮询只收旧结果，提交才准备像素。轮询和提交共用返回入口。|
+|[软件计划](../../crates/media/src/encode/software.rs)|选定帧类型，冻结净额度、大帧上限和排队证据。首遍、重编与最终入账使用同一份计划。整屏超限仍受画质约束，重编失败不会发出第一遍的废弃结果。|
+|[诊断](../../crates/media/src/encode_log.rs)|只读计划与实际结果。计入两遍计算开销，只把最终成功的画面作为参考和成本样本。|
+
+**同一场的核对**　使用 [720p30 办公输入](evidence/2026-12-17/dispatch/source.world)和三项开发开关。两版均发布 141 帧、重传 43 片、发送 532,771 B、无冻结，指纹 `03f37cdb5fedf49b`。[八张明细表](evidence/2026-12-17/dispatch/equal.csv)逐字节相同。编码日志仅去除本机实耗 `setup_us`、`first_us`、`retry_us` 的数值，保留模拟时刻和全部决策。此项验证行为保持，未扩场。
+
+**维护与测试**　原入口圈复杂度 98，CRAP 98.6。首次拆分仍有 11.0 和 10.0 两处，继续分开首帧初始化与排队判断后，[入口和所拆函数](evidence/2026-12-17/dispatch/methods.csv)最高 8.0。入口降至 4.0。首轮定点变异有 5 项幸存，补测空报告、局部更新、关闭大帧限制和最后一次有效细化。[重测的 21 项变异](evidence/2026-12-17/dispatch/mutations.txt)均被检出。只统计所选位置。四库测试通过 1,681 项，忽略 3 项，四组网络集成通过 33 项。未做硬件驱动验收。
+
+仓库根目录执行 `python3 -I docs/roadmap/evidence/2026-12-17/dispatch/check.py` 可核对归档。追加两份包含 `frames.csv` 和 `encode.log` 的单场目录可重新比较。回放参数为 `cargo run --release -p peerdesk-e2e --features h264-link-service,h264-batch-confidence,h264-stationary-band --example batch -- --jobs 1 --temporal --archive <目录> --out <结果.csv> docs/roadmap/evidence/2026-12-17/dispatch/source.world`。
