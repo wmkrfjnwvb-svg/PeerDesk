@@ -214,11 +214,12 @@ pub fn hardware_report(width: u32, height: u32, frames: &[Vec<u8>]) -> Vec<Strin
     }
 }
 
-fn even_pixels(screen: &Screen) -> (usize, usize, Vec<u32>) {
+/// I420 要求宽高为偶数。只有需要补边时才分配第二幅 RGB 缓冲。
+fn even_pixels(screen: &Screen) -> (usize, usize, std::borrow::Cow<'_, [u32]>) {
     let (w, h) = (usize::from(screen.width()), usize::from(screen.height()));
     let (ew, eh) = (w + w % 2, h + h % 2);
     if (ew, eh) == (w, h) {
-        return (w, h, screen.pixels().to_vec());
+        return (w, h, std::borrow::Cow::Borrowed(screen.pixels()));
     }
     let src = screen.pixels();
     let mut out = Vec::with_capacity(ew * eh);
@@ -230,7 +231,7 @@ fn even_pixels(screen: &Screen) -> (usize, usize, Vec<u32>) {
             out.push(row.last().copied().unwrap_or(0));
         }
     }
-    (ew, eh, out)
+    (ew, eh, std::borrow::Cow::Owned(out))
 }
 
 pub mod gl;
@@ -5908,6 +5909,25 @@ mod tests {
         assert!(fresh.screen().is_none());
         assert!(psnr(&decode(&mut fresh, &key).unwrap(), &screen) > 30.0);
         assert!(fresh.screen().is_some());
+    }
+
+    #[test]
+    fn even_pixels_borrows_existing_rows_and_only_pads_missing_edges() {
+        let even = Screen::new(2560, 1440, 0x01_23_45);
+        let (w, h, pixels) = even_pixels(&even);
+        assert_eq!((w, h), (2560, 1440));
+        assert!(
+            std::ptr::eq(&pixels[..], even.pixels()),
+            "偶数尺寸不应复制整幅 RGB 画面"
+        );
+        let odd = Screen::from_pixels(3, 3, (0..9).collect()).unwrap();
+        let (w, h, padded) = even_pixels(&odd);
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(
+            &padded[..],
+            &[0, 1, 2, 2, 3, 4, 5, 5, 6, 7, 8, 8, 6, 7, 8, 8]
+        );
+        assert_eq!(odd.pixels().len(), 9);
     }
 
     #[test]
