@@ -43,7 +43,7 @@ pub struct CpuOveruse {
     last_frame: Option<Time>,
     /// 这一段的编码时间之和、帧间隔之和（微秒）。
     encode_sum: u64,
-    /// 窗口内纳入平均忙时的软件帧。缺少计时或混入硬件样本时整窗不报价。
+    /// 窗口内纳入平均忙时的软件帧。缺少计时或当前使用硬件时不报价。
     software_frames: Option<u64>,
     interval_sum: u64,
     /// 是不是硬件编码（门限放宽）。
@@ -88,7 +88,14 @@ impl CpuOveruse {
 
     /// 编完一帧：开始的时刻 `start`，编了 `encode_us`，`hardware` 是不是硬件编码。
     pub fn on_frame(&mut self, start: Time, encode_us: u64, hardware: bool) {
-        self.hardware = hardware;
+        // 两种后端的忙时含义和门槛都不同。不能把先前计时、连续过载和升档等待
+        // 交给新后端。有效帧率上限仍由调节器保存，等新后端独立完成检查后再调整。
+        if self.hardware != hardware {
+            *self = Self {
+                hardware,
+                ..Self::new()
+            };
+        }
         self.started.get_or_insert(start);
         if let Some(last) = self.last_frame {
             self.interval_sum = self
@@ -229,6 +236,49 @@ mod tests {
             first_up >= up_at + 20_000_000 && first_up < 60_000_000,
             "{up_at} {ramp:?}"
         );
+    }
+
+    #[test]
+    fn a_software_fallback_is_assessed_only_on_its_own_frames() {
+        let mut mixed = CpuOveruse::new();
+        let mut fresh = CpuOveruse::new();
+        // 45 ms 占用、50 ms 一拍。对硬件是轻载，对软件已是过载。
+        let history = run(&mut mixed, 0, 5_000_000, 50_000, 45_000, true);
+        assert!(history
+            .iter()
+            .all(|(_, v)| matches!(v, Verdict::Underuse(_))));
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for start in (5_000_000..=15_200_000).step_by(50_000) {
+            let busy = if start < 5_200_000 { 5_000 } else { 45_000 };
+            for (detector, decisions) in [(&mut mixed, &mut actual), (&mut fresh, &mut expected)] {
+                detector.on_frame(Time(start), busy, false);
+                if let Some(verdict) = detector.check(Time(start + busy)) {
+                    decisions.push((start, verdict));
+                }
+            }
+        }
+        assert_eq!(
+            expected,
+            [
+                (5_100_000, Verdict::Underuse(10)),
+                (15_100_000, Verdict::Overuse(90))
+            ]
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn new_hardware_must_finish_a_window_before_relaxing_a_software_limit() {
+        let mut c = CpuOveruse::new();
+        c.on_frame(Time::ZERO, 45_000, false);
+        c.on_frame(Time(50_000), 45_000, false);
+        c.on_frame(Time(100_000), 1_000, true);
+        assert_eq!(c.check(Time(100_000)), None);
+        c.on_frame(Time(150_000), 1_000, true);
+        assert_eq!(c.check(Time(199_999)), None);
+        assert_eq!(c.check(Time(200_000)), Some(Verdict::Underuse(2)));
+        assert!(c.software_fps().is_none());
     }
 
     #[test]

@@ -70,11 +70,19 @@ def check(rows, hz, count, restored):
 def main():
     with gzip.open(HERE / "frames.csv.gz", "rt") as source:
         rows = list(csv.DictReader(source))
+    with gzip.open(HERE / "switch.csv.gz", "rt") as source:
+        switched = list(csv.DictReader(source))
     if len(sys.argv) > 1:
-        assert rows == list(compare(*sys.argv[1:])), "与原始日志不符"
+        args = sys.argv[1:]
+        if args[0] == "--switch":
+            assert switched == list(compare(*args[1:])), "与切换日志不符"
+        else:
+            assert rows == list(compare(*args)), "与原始日志不符"
     assert len(rows) == 758
     check(rows, 30, 307, 304)
     check(rows, 60, 451, 447)
+    assert len(switched) == 207
+    check(switched, 30, 207, 204)
 
 
 if __name__ == "__main__":

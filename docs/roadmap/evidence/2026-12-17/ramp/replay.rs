@@ -4,11 +4,17 @@ use super::*;
 #[test]
 fn recovery_after_brief_pressure() {
     for (hz, step, last) in [(30, 50_000, 306), (60, 34_000, 450)] {
-        replay(hz, step, last);
+        replay(hz, step, last, false);
     }
 }
 
-fn replay(hz: u32, step: u64, last: u64) {
+/// 仍由 OpenH264 提供码流，前五秒的负载样本标为硬件，随后标为软件。
+#[test]
+fn switch_backend_under_pressure() {
+    replay(30, 50_000, 206, true);
+}
+
+fn replay(hz: u32, step: u64, last: u64, switch: bool) {
     use peerdesk_core::adaptive::Feedback;
     use peerdesk_core::media::{encode_job, MediaSender, SenderConfig};
     let mut tx = MediaSender::detached(
@@ -35,7 +41,9 @@ fn replay(hz: u32, step: u64, last: u64) {
             at = tx.frame_retry_at(at).expect("等待下一拍");
             assert!(tx.frame_gate(at, true, false));
         }
-        let busy = if (150_000..=10_150_000).contains(&changed) {
+        let hardware = switch && changed < 5_000_000;
+        let over = if switch { 5_200_000 } else { 150_000 };
+        let busy = if hardware || (over..=10_150_000).contains(&changed) {
             step * 9 / 10
         } else {
             5_000
@@ -50,7 +58,9 @@ fn replay(hz: u32, step: u64, last: u64) {
         assert_eq!(gray > 128, id % 2 == 0);
         let (length, key, qp) = (f.payload.len(), f.key, f.qp.unwrap());
         let end = at.plus(busy);
-        tx.set_encode_timing(busy, &enc.timing());
+        let mut timing = enc.timing();
+        timing.hardware = hardware;
+        tx.set_encode_timing(busy, &timing);
         let out = tx.finish_frame(end, &job, Some(f), refine).unwrap();
         let limits = tx.frame_control(end).limits;
         println!(
