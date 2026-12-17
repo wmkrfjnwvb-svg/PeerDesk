@@ -17,6 +17,7 @@
 //!   - 布局 1 的文件写法和以前逐字节相同，哈希不变。
 
 mod layout2;
+mod picture;
 
 use crate::content::Action;
 use crate::decode_time::DecodeTime;
@@ -243,6 +244,7 @@ fn parse_link(text: &str, ctx: &str) -> Result<(u64, Link), WorldError> {
 /// # Errors
 /// 场景里有写不进文件的东西：名字有换行或两端有空白、画像或内容策略不是命名的那几套、字节模型配了不用它的编码。
 pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
+    s.picture_plan().map_err(|m| WorldError::Format(m.into()))?;
     s.validate_decode_clock()
         .map_err(|m| WorldError::Format(m.into()))?;
     // 解构 Scenario：以后加了字段，这里编译不过，逼着决定写不写进文件
@@ -274,6 +276,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
         completion_wake,
         decode_time,
         stage_timing,
+        picture,
     } = s;
     if *withhold_confirmations {
         return Err(WorldError::Format(
@@ -295,6 +298,7 @@ pub fn to_text(s: &Scenario) -> Result<String, WorldError> {
     w.put_display("width", width)?;
     w.put_display("height", height)?;
     w.put_display("fps", fps)?;
+    picture::write(&mut w, *picture)?;
     w.put(
         "codec",
         named("编码种类", name_of(&CODECS, *codec))?.as_str(),
@@ -421,6 +425,7 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     } else {
         DecodeTime::Zero
     };
+    let picture = picture::read(&mut kv)?;
     let stage_timing = kv.has("stage_timing") && kv.take_bool("stage_timing")?;
     let completion_wake = kv.has("completion_wake") && kv.take_bool("completion_wake")?;
     let rng_layout = kv.take_u32("rng_layout")?;
@@ -519,6 +524,8 @@ pub fn from_text(text: &str) -> Result<Scenario, WorldError> {
     s.completion_wake = completion_wake;
     s.decode_time = decode_time;
     s.stage_timing = stage_timing;
+    s.picture = picture;
+    s.picture_plan().map_err(|m| WorldError::Format(m.into()))?;
     s.validate_decode_clock()
         .map_err(|m| WorldError::Format(m.into()))?;
     Ok(s)

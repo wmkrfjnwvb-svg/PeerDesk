@@ -51,6 +51,11 @@ pub(super) fn capture(
     } else {
         run()?
     };
+    if let Some(plan) = w.scenario.picture_plan().map_err(str::to_owned)? {
+        table(out, "picture_plan.csv", |file| {
+            peerdesk_e2e::picture::write_plan(file, &w.scenario, plan)
+        })?;
+    }
     if let Some(path) = &o.frame_path {
         if let Some(log) = &path.departures {
             table(out, "freshness.csv", |file| log.freshness.write(file))?;

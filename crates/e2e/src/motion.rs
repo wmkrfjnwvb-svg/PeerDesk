@@ -78,11 +78,12 @@ pub fn replay(template: &Scenario, target: u32, mode: Mode) -> Result<Replay, wo
         || template.codec != CodecKind::H264
         || !RATES.contains(&template.fps)
         || !RATES.contains(&target)
+        || template.picture != crate::picture::PictureRequest::default()
         || template.decode_time != crate::decode_time::DecodeTime::Zero
         || matches!(template.encode_time, EncodeTime::QsvWindows { .. })
     {
         return Err(world::WorldError::Format(
-            "限 120 秒内单段软件 H.264 视频，解码零耗时，源和目标仅支持 30/60/144/240/360".into(),
+            "限 120 秒内单段软件 H.264 视频，未指定独立画面请求，解码零耗时，源和目标仅支持 30/60/144/240/360".into(),
         ));
     }
     let mut s = template.clone();

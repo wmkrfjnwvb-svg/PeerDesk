@@ -21,6 +21,7 @@ pub mod homes;
 pub mod motion;
 pub mod nettype;
 pub mod pdsr_join;
+pub mod picture;
 pub mod population;
 pub mod quality;
 pub mod report;
@@ -266,7 +267,13 @@ impl CodecKind {
     }
 
     /// 造一对编码器和解码器。`tag` 是源画面的内容版本，只有 L0.5 用（假后端每交一帧读一次）。
-    fn make(self, s: &Scenario, tag: &Arc<AtomicU64>, feed: &ChangeFeed) -> Result<Codecs, Error> {
+    fn make(
+        self,
+        s: &Scenario,
+        plan: Option<peerdesk_core::policy::presentation::SessionPlan>,
+        tag: &Arc<AtomicU64>,
+        feed: &ChangeFeed,
+    ) -> Result<Codecs, Error> {
         let (fps, max_bps, policy) = (s.fps, s.max_bps, &s.policy);
         let (byte_model, byte_noise) = (s.byte_model, s.byte_noise);
         Ok(match self {
@@ -311,8 +318,11 @@ impl CodecKind {
             }
             CodecKind::Tile => (Box::new(TileEncoder::new()), Box::new(TileDecoder::new())),
             CodecKind::H264 => {
-                let encoder = H264Encoder::with_max_bps(fps, max_bps)
-                    .with_policy(policy)
+                let encoder = plan
+                    .map_or_else(
+                        || H264Encoder::with_max_bps(fps, max_bps).with_policy(policy),
+                        H264Encoder::from_plan,
+                    )
                     .with_hardware(software_only);
                 #[cfg(feature = "h264-main-profile")]
                 let encoder = encoder.with_soft_backend(Box::new(
@@ -377,6 +387,8 @@ pub struct Scenario {
     pub height: u16,
     /// 帧率。
     pub fps: u32,
+    /// 可选的显示请求。fps 始终描述采集源。
+    pub picture: picture::PictureRequest,
     /// 编码器。
     pub codec: CodecKind,
     /// 依次执行的阶段。
@@ -488,6 +500,7 @@ impl Scenario {
             completion_wake: false,
             decode_time: decode_time::DecodeTime::Zero,
             stage_timing: false,
+            picture: picture::PictureRequest::default(),
         }
     }
 }

@@ -376,120 +376,180 @@ struct Pair<'a> {
     waits_us: Vec<u64>,
 }
 
-impl<'a> Pair<'a> {
-    fn new(spec: &Spec<'a>, index: usize, record: bool) -> Result<Self, Error> {
-        let s = spec.s;
-        s.validate_decode_clock().map_err(Error::InvalidArgument)?;
-        if s.fps == 0 || s.phases.is_empty() {
-            return Err(Error::InvalidArgument("帧率和阶段都不能为空"));
-        }
-        let interval = 1_000_000 / u64::from(s.fps);
-        let mut profile = Stopwatch::from_env();
-        let tag = Arc::new(AtomicU64::new(0));
-        let feed = ChangeFeed::default();
-        let (encoder, decoder) = s.codec.make(s, &tag, &feed)?;
-        // L1 在收包的当场解码；L0.5、L0 走控制端用的延后解码（解码器交给量尺里的 DecodeWorker）
-        let (stage, inline): (Box<dyn Stage>, Option<Box<dyn VideoDecoder>>) = match s.codec {
-            CodecKind::H264L0 => {
-                // 导出时间线要画一遍像素（有缓存）；它不算进会话的计时，单独报
-                let preparing = profile.start();
-                let timeline = timeline::Timeline::cached(s.width, s.height, s.seed, &s.phases)?;
-                profile.prepared = preparing.map(|t| t.elapsed()).unwrap_or_default();
-                (
-                    Box::new(TimelineStage {
-                        timeline,
-                        next: 0,
-                        content: None,
-                        feed,
-                        worker: DecodeWorker::new(decoder),
-                        shown: None,
-                    }),
-                    None,
-                )
-            }
-            CodecKind::H264L05 => (
-                Box::new(DescribedStage {
-                    desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
+type ScreenStage = (Box<dyn Stage>, Option<Box<dyn VideoDecoder>>);
+
+fn prepare_screen(
+    s: &Scenario,
+    tag: Arc<AtomicU64>,
+    feed: ChangeFeed,
+    decoder: Box<dyn VideoDecoder>,
+    profile: &mut Stopwatch,
+) -> Result<ScreenStage, Error> {
+    // L1 在收包的当场解码；L0.5、L0 走控制端用的延后解码（解码器交给量尺里的 DecodeWorker）
+    Ok(match s.codec {
+        CodecKind::H264L0 => {
+            // 导出时间线要画一遍像素（有缓存）；它不算进会话的计时，单独报
+            let preparing = profile.start();
+            let timeline = timeline::Timeline::cached(s.width, s.height, s.seed, &s.phases)?;
+            profile.prepared = preparing.map(|t| t.elapsed()).unwrap_or_default();
+            (
+                Box::new(TimelineStage {
+                    timeline,
+                    next: 0,
+                    content: None,
                     feed,
-                    version: 0,
-                    tag,
                     worker: DecodeWorker::new(decoder),
                     shown: None,
                 }),
                 None,
-            ),
-            CodecKind::Tile | CodecKind::H264 => (
-                Box::new(PixelStage {
-                    temporal: s.temporal.then(peerdesk_core::temporal::Filter::default),
-                    desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
-                    shown: None,
-                    current: None,
-                    sources: std::collections::VecDeque::new(),
-                }),
-                Some(decoder),
-            ),
-        };
+            )
+        }
+        CodecKind::H264L05 => (
+            Box::new(DescribedStage {
+                desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
+                feed,
+                version: 0,
+                tag,
+                worker: DecodeWorker::new(decoder),
+                shown: None,
+            }),
+            None,
+        ),
+        CodecKind::Tile | CodecKind::H264 => (
+            Box::new(PixelStage {
+                temporal: s.temporal.then(peerdesk_core::temporal::Filter::default),
+                desk: RealisticDesktop::new(s.width, s.height, s.seed)?,
+                shown: None,
+                current: None,
+                sources: std::collections::VecDeque::new(),
+            }),
+            Some(decoder),
+        ),
+    })
+}
+
+fn prepare_sender(
+    s: &Scenario,
+    index: usize,
+    plan: Option<peerdesk_core::policy::presentation::SessionPlan>,
+    encoder: Box<dyn VideoEncoder>,
+) -> (SenderConfig, MediaSender, Encoding) {
+    let cfg = plan.map_or_else(|| s.sender_config(), |p| p.output().0);
+    let (mut tx, encoding) = match encode_time::Sampler::new(s.encode_time, s.seed, index) {
+        Some(clock) => (
+            match plan {
+                Some(p) => MediaSender::detached_with_plan(p, encoder.codec()),
+                None => MediaSender::detached(cfg, encoder.codec()),
+            },
+            Encoding::Delayed {
+                encoder,
+                clock,
+                pending: None,
+                captures: BTreeMap::new(),
+            },
+        ),
+        None => (
+            match plan {
+                Some(p) => MediaSender::with_plan(p, encoder),
+                None => MediaSender::new(cfg, encoder),
+            },
+            Encoding::Inline,
+        ),
+    };
+    if let Some((w, h)) = s.picture.view {
+        tx.set_view(Some((w.get(), h.get())));
+    }
+    (cfg, tx, encoding)
+}
+
+fn prepare_receiver(
+    s: &Scenario,
+    cfg: SenderConfig,
+    inline: Option<Box<dyn VideoDecoder>>,
+) -> (MediaReceiver, Option<decode_clock::Decoder>) {
+    match (inline, s.decode_time.clock()) {
+        (Some(decoder), Some(clock)) => (
+            MediaReceiver::detached(Time::ZERO, cfg.deadline_us),
+            Some(decode_clock::Decoder::new(decoder, clock)),
+        ),
+        (Some(decoder), None) => (
+            MediaReceiver::new(Time::ZERO, cfg.deadline_us, decoder),
+            None,
+        ),
+        (None, _) => (MediaReceiver::detached(Time::ZERO, cfg.deadline_us), None),
+    }
+}
+
+fn configure_session(
+    s: &Scenario,
+    tx: &mut MediaSender,
+    rx: &mut MediaReceiver,
+    delayed: bool,
+) -> Result<peerdesk_core::temporal::ProofFormat, Error> {
+    let proof_format = if cfg!(feature = "h264-stationary-band") {
+        peerdesk_core::temporal::ProofFormat::StationaryBand
+    } else {
+        peerdesk_core::temporal::ProofFormat::Motion
+    };
+    if s.temporal {
+        if s.codec != CodecKind::H264 || delayed {
+            return Err(Error::InvalidArgument("同源对照需要 H.264 和同步解码"));
+        }
+        rx.enable_rgb_format(proof_format);
+    }
+    rx.set_keyframe_grace(s.codec.is_h264());
+    rx.set_fec(s.fec);
+    tx.set_fec(s.fec);
+    // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
+    tx.set_reports(true);
+    if s.stage_timing {
+        tx.enable_stage_timing();
+    }
+    if s.trace && s.codec == CodecKind::H264 {
+        tx.observe_delivery();
+    }
+    rx.set_reports(tx.reports());
+    // 静止时探测（产品里由握手的 PROBE_TRAIN 决定；新版本之间都打开）
+    tx.set_idle_probe(true);
+    tx.set_start_probe(s.start_probe);
+    tx.set_probe_ids(s.probe_ids);
+    rx.set_probe_ids(s.probe_ids);
+    Ok(proof_format)
+}
+
+fn source_interval(s: &Scenario) -> Result<u64, Error> {
+    s.validate_decode_clock().map_err(Error::InvalidArgument)?;
+    if s.fps == 0 || s.phases.is_empty() {
+        return Err(Error::InvalidArgument("帧率和阶段都不能为空"));
+    }
+    Ok(1_000_000 / u64::from(s.fps))
+}
+
+#[cfg(feature = "h264-head-gap")]
+fn head_gap_policy() -> peerdesk_core::media::repair::HeadGap {
+    if cfg!(feature = "h264-head-cost") {
+        peerdesk_core::media::repair::HeadGap::bounded_growth()
+    } else if cfg!(feature = "h264-head-growth") {
+        peerdesk_core::media::repair::HeadGap::on_growth()
+    } else {
+        Default::default()
+    }
+}
+
+impl<'a> Pair<'a> {
+    fn new(spec: &Spec<'a>, index: usize, record: bool) -> Result<Self, Error> {
+        let s = spec.s;
+        let interval = source_interval(s)?;
+        let mut profile = Stopwatch::from_env();
+        let tag = Arc::new(AtomicU64::new(0));
+        let feed = ChangeFeed::default();
+        let plan = s.picture_plan().map_err(Error::InvalidArgument)?;
+        let (encoder, decoder) = s.codec.make(s, plan, &tag, &feed)?;
+        let (stage, inline) = prepare_screen(s, tag, feed, decoder, &mut profile)?;
         let wall = std::time::Instant::now();
-        let cfg = SenderConfig {
-            fps: s.fps,
-            start_bps: s.start_bps,
-            max_bps: s.max_bps,
-            profile: s.profile,
-            estimator: s.estimator,
-            policy: s.policy,
-            ..SenderConfig::default()
-        };
-        let (mut tx, encoding) = match encode_time::Sampler::new(s.encode_time, s.seed, index) {
-            Some(clock) => (
-                MediaSender::detached(cfg, encoder.codec()),
-                Encoding::Delayed {
-                    encoder,
-                    clock,
-                    pending: None,
-                    captures: BTreeMap::new(),
-                },
-            ),
-            None => (MediaSender::new(cfg, encoder), Encoding::Inline),
-        };
-        let (mut rx, decoding) = match (inline, s.decode_time.clock()) {
-            (Some(decoder), Some(clock)) => (
-                MediaReceiver::detached(Time::ZERO, cfg.deadline_us),
-                Some(decode_clock::Decoder::new(decoder, clock)),
-            ),
-            (Some(decoder), None) => (
-                MediaReceiver::new(Time::ZERO, cfg.deadline_us, decoder),
-                None,
-            ),
-            (None, _) => (MediaReceiver::detached(Time::ZERO, cfg.deadline_us), None),
-        };
-        let proof_format = if cfg!(feature = "h264-stationary-band") {
-            peerdesk_core::temporal::ProofFormat::StationaryBand
-        } else {
-            peerdesk_core::temporal::ProofFormat::Motion
-        };
-        if s.temporal {
-            if s.codec != CodecKind::H264 || decoding.is_some() {
-                return Err(Error::InvalidArgument("同源对照需要 H.264 和同步解码"));
-            }
-            rx.enable_rgb_format(proof_format);
-        }
-        rx.set_keyframe_grace(s.codec.is_h264());
-        rx.set_fec(s.fec);
-        tx.set_fec(s.fec);
-        // 网络控制器要到达报告时两端都打开（产品里由握手的 TRANSPORT_CC 决定）
-        tx.set_reports(true);
-        if s.stage_timing {
-            tx.enable_stage_timing();
-        }
-        if s.trace && s.codec == CodecKind::H264 {
-            tx.observe_delivery();
-        }
-        rx.set_reports(tx.reports());
-        // 静止时探测（产品里由握手的 PROBE_TRAIN 决定；新版本之间都打开）
-        tx.set_idle_probe(true);
-        tx.set_start_probe(s.start_probe);
-        tx.set_probe_ids(s.probe_ids);
-        rx.set_probe_ids(s.probe_ids);
+        let (cfg, mut tx, encoding) = prepare_sender(s, index, plan, encoder);
+        let (mut rx, decoding) = prepare_receiver(s, cfg, inline);
+        let proof_format = configure_session(s, &mut tx, &mut rx, decoding.is_some())?;
         let journal = record.then(|| Journal::new(s, tx.estimator()));
         let (host, viewer) = if spec.reverse { (1, 0) } else { (0, 1) };
         Ok(Self {
@@ -550,13 +610,7 @@ impl<'a> Pair<'a> {
             #[cfg(feature = "h264-quiet-window")]
             quiet: Default::default(),
             #[cfg(feature = "h264-head-gap")]
-            head_gap: if cfg!(feature = "h264-head-cost") {
-                peerdesk_core::media::repair::HeadGap::bounded_growth()
-            } else if cfg!(feature = "h264-head-growth") {
-                peerdesk_core::media::repair::HeadGap::on_growth()
-            } else {
-                Default::default()
-            },
+            head_gap: head_gap_policy(),
             feedback_schedule: reports::Schedule::new(Time::ZERO),
             stage_outbox: Outbox::default(),
             peer_stage: Latest::default(),
@@ -2919,4 +2973,5 @@ mod tests {
     mod decode_clock_tests;
 
     mod encode_governor_tests;
+    mod picture_world;
 }
