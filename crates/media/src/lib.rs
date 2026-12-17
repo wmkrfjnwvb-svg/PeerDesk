@@ -1211,8 +1211,6 @@ pub struct H264Encoder {
     timing: EncodeTiming,
     /// 只保存硬件实际收下的任务，按出帧顺序结算。
     hw_sent: std::collections::VecDeque<HardwareSubmission>,
-    /// 刚取回的这一帧交的时候要的 QP（交给 `finish`）。
-    hw_out_qp: Option<(qp::Kind, u8)>,
     /// 码流里读到的 QP 和要的连续几帧对不上。
     hw_qp_miss: u32,
     /// 上一次写进日志的“显卡画面怎么交给硬件编码器”（变了才再写，见 [`Self::note_gpu_input`]）。
@@ -1241,8 +1239,6 @@ pub struct H264Encoder {
     wide: bool,
     /// 下一帧强制用的 QP（见 [`H264Encoder::coarse_next`]）。
     coarse_qp: Option<u8>,
-    /// 软件编码刚编完的一帧：补清晰补完了没有（交给 `finish` 定还要不要补）。
-    soft_converged: Option<bool>,
     /// 大帧规则的时限（微秒）：关键帧要在这么久里按目标码率发得完。0：不限。
     big_frame_us: u64,
     /// 码率估计过期了（发送端判断，见 `VideoEncoder::set_rate_stale`）：大帧不按时限放宽，最多一帧的预算。
@@ -1354,7 +1350,6 @@ impl H264Encoder {
             resize_reason: None,
             timing: EncodeTiming::default(),
             hw_sent: std::collections::VecDeque::new(),
-            hw_out_qp: None,
             hw_qp_miss: 0,
             gpu_input_note: None,
             hw_slice: slice_qp::SliceQp::new(),
@@ -1368,7 +1363,6 @@ impl H264Encoder {
             frame_id: 0,
             wide: false,
             coarse_qp: None,
-            soft_converged: None,
             big_frame_us: BIG_FRAME_US,
             rate_stale: false,
             service: None,
@@ -1798,6 +1792,23 @@ impl H264Encoder {
             Ok(request) => request,
             Err(state) => return Ok(state),
         };
+        if let Some(outcome) = self.submit_texture(frame, request) {
+            return Ok(outcome);
+        }
+        self.timing.input = InputPath::Readback;
+        let reading = std::time::Instant::now();
+        let nv12 = frame.read_nv12()?;
+        // 读回是在等显卡（和它的锁），不是 CPU 在算：单独记，CPU 过载的判断不算它
+        self.timing.wait_us = self.timing.wait_us.saturating_add(micros_since(reading));
+        self.convert_us = self.convert_us.saturating_add(micros_since(reading));
+        let got = self.hw.as_mut().map_or(Ok(None), |enc| {
+            enc.encode(nv12.data(), request.bps, request.key)
+        });
+        Ok(self.hardware_result(request, got))
+    }
+
+    /// 只在当前后端要求转为读回时返回 None。两条路径传递同一份请求。
+    fn submit_texture(&mut self, frame: &dyn GpuFrame, request: HardwareSubmission) -> Option<Hw> {
         let handle = frame.handle();
         let input = self.gpu_input(&handle);
         let direct = match input {
@@ -1821,20 +1832,11 @@ impl H264Encoder {
             match got.is_err().then(|| self.gpu_input(&handle)) {
                 Some(now @ GpuInput::Readback(_)) => self.note_gpu_input(&now),
                 Some(GpuInput::AsIs | GpuInput::GpuCopy) | None => {
-                    return Ok(self.hardware_result(request, got));
+                    return Some(self.hardware_result(request, got));
                 }
             }
         }
-        self.timing.input = InputPath::Readback;
-        let reading = std::time::Instant::now();
-        let nv12 = frame.read_nv12()?;
-        // 读回是在等显卡（和它的锁），不是 CPU 在算：单独记，CPU 过载的判断不算它
-        self.timing.wait_us = self.timing.wait_us.saturating_add(micros_since(reading));
-        self.convert_us = self.convert_us.saturating_add(micros_since(reading));
-        let got = self.hw.as_mut().map_or(Ok(None), |enc| {
-            enc.encode(nv12.data(), request.bps, request.key)
-        });
-        Ok(self.hardware_result(request, got))
+        None
     }
 
     /// 这一帧显卡画面怎么交给现在的硬件编码器。
@@ -2233,7 +2235,6 @@ impl H264Encoder {
         self.qp
             .commit_frame(kind, actual, qp, pixels, coded, qp_budget);
         let converged = self.qp.converged();
-        self.soft_converged = Some(converged);
         let retry = if retry_us.is_some() {
             "encoded"
         } else if retry_qp.is_some() {
@@ -2254,14 +2255,9 @@ impl H264Encoder {
             let reason = std::mem::take(&mut self.key_reason);
             self.note_key(reason, fresh, size);
         }
-        Ok(Some(self.finish(
-            &data,
-            key,
-            size,
-            changed,
-            fresh,
-            Some(qp),
-        )))
+        self.refine_left = Self::refinement_steps(converged);
+        self.timing.qp = Some(qp);
+        Ok(Some(self.finish(&data, key, size, Some(qp))))
     }
 
     /// 画面没变时取硬件攒着的帧；停了一阵还取不到，让编码器交出来。
@@ -2291,14 +2287,61 @@ impl H264Encoder {
         size: (u16, u16),
         request: HardwareSubmission,
     ) -> EncodedFrame {
-        self.hw_out_qp = request.plan;
         self.last_budget = request.budget;
         self.hw_last_bps = request.bps;
         self.timing.hardware = true;
         if key {
             self.note_key(request.key_reason, request.fresh, size);
         }
-        self.finish(data, key, size, request.changed, request.fresh, None)
+        // 只从本份码流读取硬件真正执行的 QP 和填充量。
+        let read = self.hw_slice.frame(data);
+        self.timing.qp = read.qp;
+        self.timing.filler_bytes = u32::try_from(read.filler_bytes).unwrap_or(u32::MAX);
+        let pixels = u64::from(size.0) * u64::from(size.1);
+        self.refine_left = self.hardware_refinement(request, key, data.len(), pixels, read);
+        if request.plan.is_none() && !key && self.hw_needs_help {
+            self.hardware_rate_check(data.len(), read.qp);
+        }
+        self.finish(data, key, size, None)
+    }
+
+    fn refinement_steps(converged: bool) -> u8 {
+        if converged {
+            0
+        } else {
+            u8::MAX
+        }
+    }
+
+    /// 逐帧指定 QP 时按执行结果收敛。后端自行控码或刚放弃指定 QP 时按码流判断。
+    fn hardware_refinement(
+        &mut self,
+        request: HardwareSubmission,
+        key: bool,
+        bytes: usize,
+        pixels: u64,
+        read: slice_qp::FrameQp,
+    ) -> u8 {
+        if let Some((kind, asked)) = request.plan {
+            let kind = if key { qp::Kind::Key } else { kind };
+            if let Some(converged) = self.hardware_qp_frame(kind, asked, bytes, pixels, read.qp) {
+                return Self::refinement_steps(converged);
+            }
+        }
+        if request.changed || request.fresh || key {
+            self.hw_refine.reset();
+            self.hw_boost.reset();
+            return if self.hw_needs_help {
+                u8::MAX
+            } else {
+                REFINE_FRAMES
+            };
+        }
+        if self.hw_needs_help {
+            self.hardware_refine_frame(bytes, pixels, read)
+        } else {
+            self.legacy_refine_frame(bytes, read)
+        }
     }
 
     fn note_key(&mut self, reason: &'static str, fresh: bool, size: (u16, u16)) {
@@ -2311,59 +2354,10 @@ impl H264Encoder {
         };
     }
 
-    /// 编好一帧之后：更新补清晰的状态，加上帧头。
-    fn finish(
-        &mut self,
-        data: &[u8],
-        key: bool,
-        size: (u16, u16),
-        changed: bool,
-        fresh: bool,
-        qp: Option<u8>,
-    ) -> EncodedFrame {
+    /// 两种后端共用的封装，只记录本次实际发布的尺寸和预算。
+    fn finish(&mut self, data: &[u8], key: bool, size: (u16, u16), qp: Option<u8>) -> EncodedFrame {
         self.encoded_size = Some(size);
-        let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
-        // 硬件编码：QP 不是我们给的（或者要核对给的有没有照办），从码流里读
-        let read = qp.is_none().then(|| self.hw_slice.frame(data));
-        self.timing.qp = qp.or_else(|| read.and_then(|r| r.qp));
-        self.timing.filler_bytes =
-            read.map_or(0, |r| u32::try_from(r.filler_bytes).unwrap_or(u32::MAX));
         self.timing.budget_bytes = u32::try_from(self.last_budget).unwrap_or(u32::MAX);
-        // 编码器自己管码控的帧（不是我们逐帧给 QP 的）：之后核对它有没有跟着码率走
-        let own_rc = read.is_some() && self.hw_out_qp.is_none();
-        if let Some((kind, asked)) = self.hw_out_qp.take() {
-            self.hardware_qp_frame(
-                if key { qp::Kind::Key } else { kind },
-                asked,
-                data.len(),
-                pixels,
-                read.and_then(|r| r.qp),
-            );
-        }
-        // 画面在变：之后要补清晰；没变：这是补清晰的一帧。
-        // 软件编码、逐帧给 QP 的硬件编码按我们给的 QP 判断补完没有（补到最小 QP，照 Chromium）；
-        // 自己管码控、要我们帮着管的硬件编码按码流里读到的 QP 判断收敛（见 converge 模块）；
-        // 不要帮的（VideoToolbox、VA-API）按原来的规则：补 REFINE_FRAMES 帧，或者帧很小就停。
-        self.refine_left = match self.soft_converged.take() {
-            Some(true) => 0,
-            Some(false) => u8::MAX,
-            None if changed || fresh || key => {
-                self.hw_refine.reset();
-                self.hw_boost.reset();
-                if self.hw_needs_help {
-                    u8::MAX
-                } else {
-                    REFINE_FRAMES
-                }
-            }
-            None if self.hw_needs_help => {
-                self.hardware_refine_frame(data.len(), pixels, read.unwrap_or_default())
-            }
-            None => self.legacy_refine_frame(data.len(), read.unwrap_or_default()),
-        };
-        if let (Some(read), false, true, true) = (read, key, own_rc, self.hw_needs_help) {
-            self.hardware_rate_check(data.len(), read.qp);
-        }
         let header = FrameHeader {
             codec: Codec::H264,
             key,
@@ -2385,7 +2379,7 @@ impl H264Encoder {
         bytes: usize,
         pixels: u64,
         got: Option<u8>,
-    ) {
+    ) -> Option<bool> {
         // 硬件路径不抽样：不知道编了哪些地方，按整幅画面估计
         self.qp.on_frame(
             kind,
@@ -2399,7 +2393,6 @@ impl H264Encoder {
             .as_ref()
             .and_then(|e| e.qp_floor())
             .unwrap_or(MIN_QP);
-        self.soft_converged = Some(asked <= floor.max(MIN_QP));
         // 编码器没照我们要的 QP 编（差得多，连续几帧）：它不认逐帧 QP。记日志，改回它自己的码控（重开，出一个关键帧）。
         // 读不出 QP 的帧不算对上也不算对不上。
         match got {
@@ -2417,9 +2410,10 @@ impl H264Encoder {
             self.hw = None;
             self.hw_sent.clear();
             self.hw_qp_miss = 0;
-            self.soft_converged = None;
             self.key_reason = "硬件编码器不认逐帧 QP，改回它自己的码控";
+            return None;
         }
+        Some(asked <= floor.max(MIN_QP))
     }
 
     /// 自己管码控的硬件编码器出了一帧：它有没有跟着我们给的码率走。没跟（见 [`converge::RateFollow`]）就按现在的码率重开，
