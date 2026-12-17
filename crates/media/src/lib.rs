@@ -1564,9 +1564,15 @@ impl H264Encoder {
             self.hardware_failed("收到无法对应提交记录的硬件输出");
             return Hw::Off;
         };
-        if data.is_empty() && !self.retry_dropped(request) {
-            return Hw::Off;
+        if data.is_empty() {
+            if !self.retry_dropped(request) {
+                return Hw::Off;
+            }
+            // 有明确归属的丢帧也要记原预算。空轮询没有提交记录，不走这里。
+            self.timing.budget_bytes = u32::try_from(request.budget).unwrap_or(u32::MAX);
         }
+        self.timing.hardware = true;
+        self.timing.output_sample = Some(request.update.sample());
         self.track_unasked_key(key && !request.key);
         Hw::Frame(data, key, request)
     }
@@ -2346,10 +2352,8 @@ impl H264Encoder {
         size: (u16, u16),
         request: HardwareSubmission,
     ) -> EncodedFrame {
-        self.timing.output_sample = Some(request.update.sample());
         self.last_budget = request.budget;
         self.hw_last_bps = request.bps;
-        self.timing.hardware = true;
         if key {
             self.note_key(request.key_reason, request.fresh, size);
         }

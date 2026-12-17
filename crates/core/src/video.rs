@@ -310,7 +310,7 @@ impl InputPath {
 /// 一次编码各步骤的耗时和情况（诊断日志用：看时间花在缩放、准备画面还是编码器本身）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EncodeTiming {
-    /// 延迟交回的帧对应的采集。空任务和同步后端默认不另报。
+    /// 硬件输出或明确丢帧对应的采集。空轮询和同步后端默认不另报。
     pub output_sample: Option<FrameSample>,
     /// 缩放（CPU 上把采集的画面缩到要编的尺寸）的微秒数；采集时已经缩好时为 0。
     pub scale_us: u64,
@@ -344,14 +344,14 @@ pub struct EncodeTiming {
     pub qp_cap: Option<u8>,
     /// 这一帧里填充数据的字节数（恒定码率的硬件编码器凑码率用的，不带画面信息）。
     pub filler_bytes: u32,
-    /// 这一帧的字节预算（没出帧时为 0）。
+    /// 原提交的字节预算，明确丢帧也保留，空轮询为 0。
     pub budget_bytes: u32,
     /// 这次任务里给硬件编码器设属性（码率、QP）失败了几次。
     pub set_failures: u32,
 }
 
 impl EncodeTiming {
-    /// 异步后端出帧时，取回当初接纳该输入的预算。零表示没有可用记录。
+    /// 异步后端交回结果时，取回当初接纳该输入的预算。零表示没有可用记录。
     /// 编码成本与会话日志使用这一份数，发送限额仍取当前任务。
     #[must_use]
     pub const fn hardware_budget(&self) -> Option<usize> {

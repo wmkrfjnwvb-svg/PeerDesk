@@ -257,3 +257,35 @@ fn submitted_capture_survives_rejection_reuse_and_retrieval() {
         .is_none());
     assert_eq!(enc.timing().output_sample, None);
 }
+
+#[test]
+fn delayed_drop_identifies_the_lost_submission_without_charging_its_successor() {
+    let mut enc = interruption(Interrupt::LateDrop);
+    let image = Frame::rgb(picture(64, 64));
+    let dark = FrameSample {
+        captured_at: Time(33_320),
+        changed: true,
+    };
+    let light = FrameSample {
+        captured_at: Time(66_650),
+        changed: true,
+    };
+    assert!(enc.encode_sample(2, &image, dark, 3_000).unwrap().is_none());
+    assert_eq!(enc.timing().hardware_budget(), None);
+    assert!(enc
+        .encode_sample(2, &image, light, 5_000)
+        .unwrap()
+        .is_none());
+    let loss = enc.timing();
+    assert!(loss.dropped);
+    assert_eq!(loss.hardware_budget(), Some(3_000));
+    assert_eq!(loss.output_sample, Some(dark));
+    let poll = FrameSample {
+        captured_at: Time(99_980),
+        changed: false,
+    };
+    assert!(enc.encode_sample(2, &image, poll, 1_000).unwrap().is_some());
+    assert_eq!(enc.timing().hardware_budget(), Some(5_000));
+    assert_eq!(enc.timing().output_sample, Some(light));
+    assert!(!enc.timing().dropped);
+}
