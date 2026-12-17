@@ -1,6 +1,8 @@
 """从同一输入的存档核对成本、体验和改动边界，无需重新仿真。"""
 import csv
 import gzip
+import hashlib
+import re
 import math
 from pathlib import Path
 import runpy
@@ -195,6 +197,25 @@ def qp_prices():
         print(f"QP {q}，{size} B，份额的 {size/budget:.4f} 倍，亮度下降 {sum(d < 0 for d in delta)} 帧，平均变化 {sum(delta)/len(delta):.4f} dB")
 
 
+def replay():
+    with (ROOT / "replay.csv").open(encoding="utf-8") as source:
+        data = {r["label"]: r for r in csv.DictReader(source)}
+    for old, new in (("game3", "exactbase"), ("header", "finalgame")):
+        a, b = data[old], data[new]
+        assert all(a[k] == b[k] for k in a if k not in ("label", "commit"))
+        for kind in ("frames.csv", "opportunities.csv", "encode.log"):
+            base = OLD if old == "game3" else ROOT
+            raw = gzip.decompress((base / f"{old}-{kind}.gz").read_bytes())
+            if kind == "encode.log":
+                raw = re.sub(rb"\b(setup_us|first_us|retry_us)=\d+", rb"\1=<wall>", raw)
+            assert hashlib.sha256(raw).hexdigest() == a[kind]
+    with (ROOT / "decisions.csv").open(encoding="utf-8") as source:
+        rows = list(csv.DictReader(source))
+    assert rows[0]["frame_id"] == "69" and "affordable_fps: 77" in rows[0]["detail"]
+    assert "backlogged: false" in rows[0]["detail"]
+    print("开发起点与最终回放均核对七组记录摘要，另复算帧表、开编机会、编码决策。")
+
+
 if __name__ == "__main__":
     motion(table("game3"))
     assert packets("game3", 73) == 855558 and packets("compact", 73) == 855571
@@ -206,3 +227,4 @@ if __name__ == "__main__":
     windows()
     encoders()
     qp_prices()
+    replay()
