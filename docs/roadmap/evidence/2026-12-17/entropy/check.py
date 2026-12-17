@@ -237,3 +237,14 @@ if __name__ == "__main__":
     assert int(call["recent_bytes"]) == 243281 - 144 * (1194 - 20) == 74225
     assert table("prefix-frames")[62]["shown_us"] == "709530"
     assert table("prefix-frames")[60]["settled_us"] == "701003"
+    assert trial("base", "preview") == (7, 2)
+    assert intervals("preview") == [8112, 12529, 17161, 81720]
+    assert picture("preview") == (677, 0, 30)
+    assert window_end("preview") == (712, 712, (8400, 12485, 15857, 79313), 3)
+    old, small = table("base-frames"), table("preview-frames")
+    assert old[:7] == small[:7]
+    assert small[7]["shown_us"] == "220940" and old[7]["shown_us"] == "232968"
+    assert small[7]["settled_us"] == old[7]["settled_us"] == "241002"
+    assert small[8]["captured_us"] == "252707" and old[8]["captured_us"] == "241599"
+    train = [r for r in table("preview-pacing") if r["group"] == "1073741827"]
+    assert (len(train), train[0]["at_us"], train[-1]["at_us"]) == (52, "225000", "254121")
