@@ -71,18 +71,26 @@ impl SplitTail {
         Some(tail)
     }
 
+    /// 整帧必须在最后一次切路或缺失之后交网。不能用新路径到达的尾片续期旧前缀。
+    fn complete_on_path(span: &Span, proof_after: Option<Time>) -> bool {
+        span.input == super::FrameInput::SlowRefinement
+            && span.first_send > proof_after
+            && span
+                .known_total
+                .is_some_and(|total| total.get() == span.arrived)
+            && span.arrived >= super::MIN_ARRIVED_TO_RAISE
+    }
+
     pub(super) fn measured(
         closed: &super::ClosedFrames,
         packets: &[super::PacketResult],
         jitter_us: u64,
+        proof_after: Option<Time>,
     ) -> Option<Self> {
         let [(frame, span)] = closed.spans.as_slice() else {
             return None;
         };
-        if span.input != super::FrameInput::SlowRefinement
-            || span.known_total?.get() != span.arrived
-            || span.arrived < super::MIN_ARRIVED_TO_RAISE
-        {
+        if !Self::complete_on_path(span, proof_after) {
             return None;
         }
         let tail = Self::tail_packets(packets, *frame)?;
@@ -142,5 +150,29 @@ pub(super) fn trial_note(bytes_per_s: u64, observation: Option<FrameObservation>
         }
         Some(s) => format!("试发上调（{trial} kbps），交付下界 {} kbps", s.bps / 1000),
         None => format!("试发上调（{trial} kbps），未证实独立下界"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Span, SplitTail, Time};
+    use crate::estimator::FrameInput;
+    use crate::framecc::MIN_ARRIVED_TO_RAISE;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn the_first_packet_must_follow_the_reset_but_the_minimum_sample_is_enough() {
+        let mut span = Span {
+            input: FrameInput::SlowRefinement,
+            first_send: Some(Time(10)),
+            arrived: MIN_ARRIVED_TO_RAISE,
+            known_total: NonZeroU32::new(MIN_ARRIVED_TO_RAISE),
+            ..Span::default()
+        };
+        assert!(SplitTail::complete_on_path(&span, Some(Time(9))));
+        assert!(!SplitTail::complete_on_path(&span, Some(Time(10))));
+        span.arrived -= 1;
+        span.known_total = NonZeroU32::new(span.arrived);
+        assert!(!SplitTail::complete_on_path(&span, Some(Time(9))));
     }
 }

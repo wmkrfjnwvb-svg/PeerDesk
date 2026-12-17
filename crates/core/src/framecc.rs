@@ -837,7 +837,8 @@ impl RateEstimator for FrameCc {
             self.service.observe(now, packets);
         }
         let closed = self.collect_report(now, packets);
-        self.split_tail = window::SplitTail::measured(&closed, packets, self.jitter_us);
+        self.split_tail =
+            window::SplitTail::measured(&closed, packets, self.jitter_us, self.proof_after);
         // 同一报告内仍先采用已经稳定的探测，再依帧号采用刚测完的帧。
         self.finish_probes(now);
         self.apply_frames(closed, rtt_us);
@@ -1262,6 +1263,11 @@ mod tests {
             mixed.on_report(last, &tail, 181_000);
             assert_eq!(mixed.split_tail_us(last, 9, 7_562_844), 0);
         }
+        // 切路时上一帧的前缀已经到达。旧路径剩余原片应能结算，但不能给新路径返还等待时间。
+        let mut crossing = c.clone();
+        crossing.reset_delivery_proof(first.plus(1));
+        crossing.on_report(last, &results[18..], 181_000);
+        assert_eq!(crossing.split_tail_us(last, 9, 7_562_844), 0);
         let mut missing = c.clone();
         let mut tail = results[18..].to_vec();
         tail[0].recv_time = None;
