@@ -1,0 +1,2 @@
+115b589e9ab387be lan-fast-1440p360-s1 seed=1，退 0，进 11
+sent_bytes 改善，可扩大验证。未启动其他仿真。

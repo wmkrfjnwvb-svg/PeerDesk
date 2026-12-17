@@ -4,6 +4,7 @@ import gzip
 import math
 from pathlib import Path
 import runpy
+import statistics
 
 HERE = Path(__file__).resolve().parent
 RULE = runpy.run_path(str(HERE.parents[4] / "scripts" / "paired-compare.py"))
@@ -70,10 +71,65 @@ def pressure():
     totals = [sum(int(r[k]) for r in selected)
               for k in ("payload_bytes", "budget_bytes", "after_profile_bytes")]
     assert totals == [5644, 4668, 18678]
+    reports = [f for f in table("wifi-base-feedback") if f["processed_us"] != "NA"]
+    sequences = [max((int(f["processed_us"]), int(f["seq"])) for f in reports
+                     if int(f["processed_us"]) < int(row["captured_us"]))[1]
+                 for row in selected]
+    assert sequences == [88, 88, 89]
     capture = lambda name: [r["captured_us"] for r in table(name + "-frames")]
     a, b = capture("wifi-base"), capture("wifi-limit")
     assert a[:145] == b[:145] and a[145] != b[145]
     print("Wi-Fi 首个采集差异", a[145], b[145], "原片、扣排队后、扣排队前", *totals)
+
+
+def intervals(tag):
+    rows = table(tag + "-frames")
+    shown = [int(r["shown_us"]) for r in rows if r["shown_us"] not in ("NA", "")]
+    gaps = sorted(y - x for x, y in zip(shown, shown[1:]))
+    values = [gaps[math.ceil(len(gaps) * p / 100) - 1] for p in (50, 95, 99, 100)]
+    steady = [r for r in rows if int(r["captured_us"]) >= 3_000_000]
+    body, share = [sum(int(r[k]) for r in steady) for k in ("payload_bytes", "budget_bytes")]
+    print(tag, len(shown), "相邻间隔 µs", values, "后 3 秒", len(steady), body, share, f"{body/share:.2%}")
+    return values
+
+
+def picture(tag):
+    def by_capture(name):
+        return {r["captured_us"]: r for r in table(name + "-frames") if r["shown_us"] != "NA"}
+
+    a, b = by_capture("base"), by_capture(tag)
+    paired = a.keys() & b.keys()
+    lower = sum(float(a[k]["luma_psnr_db"]) > float(b[k]["luma_psnr_db"]) for k in paired)
+    later = sum(int(a[k]["shown_us"]) < int(b[k]["shown_us"]) for k in paired)
+    print(tag, "同采集时点、亮度下降、显示推迟", len(paired), lower, later)
+    return len(paired), lower, later
+
+
+def blocked(tag):
+    trains = {}
+    for packet in table(tag + "-pacing"):
+        if packet["group"] != "NA":
+            trains.setdefault(packet["group"], []).append(int(packet["at_us"]))
+    waits = {}
+    for frame in table(tag + "-frames"):
+        end, sent = (int(frame[k]) for k in ("encoded_us", "first_send_us"))
+        for times in trains.values():
+            if times[0] <= end < times[-1] <= sent:
+                waits[int(frame["frame_id"])] = sent - end
+    print(tag, "编码结束到首发，跨探测组尾部 µs", waits)
+    return waits
+
+
+def decode_cost():
+    rows = table("decode")
+    assert len(rows) == 2820
+    for codec in ("0", "1"):
+        sample = [r for r in rows if r["codec"] == codec]
+        for turn in ("0", "1"):
+            assert [int(r["id"]) for r in sample if r["round"] == turn] == list(range(8, 713))
+        wall = sorted(int(r["wall_us"]) for r in sample)
+        print("Baseline" if codec == "0" else "Main", "解码中位、P95 µs",
+              statistics.median(wall), wall[math.ceil(len(wall) * 0.95) - 1])
 
 
 if __name__ == "__main__":
@@ -82,3 +138,9 @@ if __name__ == "__main__":
     pressure()
     assert trial("base", "main") == (9, 2)
     assert trial("wifi-base", "wifi-limit") == (7, 6)
+    assert trial("base", "refresh") == (11, 0)
+    assert intervals("base") == [8102, 12583, 17200, 93748]
+    assert intervals("refresh") == [8116, 12605, 17313, 49197]
+    assert picture("refresh") == (259, 0, 132)
+    assert blocked("refresh") == {2: 29667, 5: 27522, 8: 28912, 14: 29046}
+    decode_cost()

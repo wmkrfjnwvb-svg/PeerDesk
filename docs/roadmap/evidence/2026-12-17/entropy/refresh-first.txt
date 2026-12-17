@@ -1,0 +1,3 @@
+first diff 16268 674173 pacer.dispatch NA 674173 pacer.dispatch NA
+[('detail', 'rate_bps=43470000 queued_bytes=119640 target_bps=21000000', 'rate_bps=43470000 queued_bytes=179568 target_bps=21000000')]
+through 685155

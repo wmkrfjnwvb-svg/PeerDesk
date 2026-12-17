@@ -2,7 +2,7 @@
 
 **主线 `v1-codex` · 2026-12-17 · P0.3 阶段测试版 [451261a8](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/451261a8db2f1a5ccb992c7c6c6000bac3e66220)**
 
-**最新进展**　[自适应决策器与编码成本](roadmap/00-adaptive-decision.md) · [①②⑤⑥ 单场对照](roadmap/00-adaptive-policy.md) · [资源协调首轮结果](roadmap/00-h264-recovery-budget.md) · [自适应控制计划](#下一阶段自适应控制计划) · [4,840 场性能与业内对照](research/S-performance.md)
+**最新进展**　[同画质成本和节奏核验](roadmap/00-h264-entropy.md) · [自适应决策器与编码成本](roadmap/00-adaptive-decision.md) · [①②⑤⑥ 单场对照](roadmap/00-adaptive-policy.md) · [资源协调首轮结果](roadmap/00-h264-recovery-budget.md) · [自适应控制计划](#下一阶段自适应控制计划) · [4,840 场性能与业内对照](research/S-performance.md)
 
 先确认用户运行的版本、两端系统和实际编码后端。沿同一次会话找第一处行为差异，最后核对画面、输入响应、流量和计算时间。
 
@@ -56,6 +56,11 @@ python3 -B scripts/network_contract.py
 - 首场重传 106 → 0，线上字节 981129 → 865156，画面变化到显示 P95 从 60.1 降到 51.1 ms。独立调研指标中相邻显示间隔 P50、P95 分别增加 0.488、0.153 ms。720p 和 4K 还剩 43、522 片。下方建议目标继续保留。
 - 固定 144 场开发配置和默认配置分别与改前同配置逐项对照，均同指纹。相对 `93aaefc` 的历史差距分别仍为 768 和 792 项。扩展 4840 场中，1 场有 7 项改善，其余 4839 场持平。该计数只覆盖严格脚本，暂未看到普遍提速。
 - Linux 全仓覆盖率本地复验 99.06%，大屏 Wi-Fi 长测通过。[云端 CI](https://github.com/wmkrfjnwvb-svg/PeerDesk/actions/runs/49899662628) 行覆盖率 99.05%，真实 X11 回环和 NAT 打洞通过。CI 最终失败，默认 E2E 仍有[上版四项失败](roadmap/build-451261a.md#验收与复验)。默认 `desktop_metrics` 130 场两版文件一致，启动与办公有缺测，严格比较返回 2。没有完成真机硬编、物理刷新和整机首屏验收。
+
+**①②⑤⑥ 同画质成本试验**　开发分支 `h264/adaptive-policy`，代码 `643e45c0` 和 `01ec08dc`，对照 `30835c79`。先读[完整口径](roadmap/00-h264-entropy.md)，执行 `python3 -I docs/roadmap/evidence/2026-12-17/entropy/check.py`。默认客户端和主线未切换。
+
+- 705 帧固定输入，两种解码器核对像素一致，原片减少 17.11%。整场单开 Main 亮度 P10 下降，修复第 61 帧静止区后，亮度 33.54 → 34.41 dB，显示 712 → 716 帧，总发送减少 15.01%，后半程原片仍超份额 22.94%。
+- 单场严格 11 进 0 退，显示间隔中位数、P95、P99 分别多 14、22、113 µs。未扩大验证。先查起步探测占用、实际解码余量和显示节奏。Wi-Fi 三帧已达 QP 51 后继续降帧会重复扣减积压，实测 7 进 6 退，已撤回。
 
 **①②⑤⑥ 决策器第二轮**　开发分支 `h264/adaptive-policy`，代码 `30835c79`，基线 `450890e7`。用户选择与设备能力合并后交给发送与编码两端。开编取同一份阶段、尺寸和成本快照，发布时再用实际 QP 上限、原片和独立反馈结算。见[对照、失败方案和离线复查](roadmap/00-adaptive-decision.md)。最终单场已复核，见[开编时的估价和实际动作](roadmap/00-adaptive-decision.md#最终回放和实际动作)。不在上方测试包中，未合并主线。
 
