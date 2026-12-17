@@ -457,6 +457,14 @@ mod tests {
             800_000
         }
 
+        fn split_tail_us(&self, at: Time, frame: u32, rate: u64) -> u64 {
+            if (at, frame, rate) == (Time(100), 9, 800_000) {
+                14
+            } else {
+                0
+            }
+        }
+
         fn pacing_bps(&self) -> Option<u64> {
             Some(880_000)
         }
@@ -548,6 +556,34 @@ mod tests {
         assert_eq!(link.target_bps(), 1_100_000);
         link.observe(Time(15), obs);
         assert_eq!(link.rate_age_us(Time(18)), Some(3));
+    }
+
+    #[test]
+    fn a_partial_receipt_can_release_only_elapsed_delay_within_one_round_trip() {
+        let mut link = Network::new(Box::<Meter>::default());
+        let mut sample = Observation {
+            feedback: Feedback::default(),
+            ext: Extension::default(),
+            rtt_us: 50,
+            in_flight: 0,
+            limit: Default::default(),
+        };
+        assert_eq!(link.split_queue_age(Time(100), 50, 9), 0);
+        link.observe(Time(100), sample);
+        link.advancing = true;
+        assert_eq!(link.split_queue_age(Time(107), 50, 9), 0);
+        link.rate_seen = Some(Time(58));
+        assert_eq!(link.split_queue_age(Time(107), 50, 9), 0);
+        assert_eq!(link.split_queue_age(Time(108), 50, 9), 8);
+        assert_eq!(link.split_queue_age(Time(149), 50, 9), 14);
+        assert_eq!(link.split_queue_age(Time(150), 50, 9), 0);
+        assert_eq!(link.split_queue_age(Time(149), 50, 8), 0);
+        link.advancing = false;
+        assert_eq!(link.split_queue_age(Time(149), 50, 9), 0);
+        link.advancing = true;
+        sample.feedback.loss_permille = 1;
+        link.observe(Time(100), sample);
+        assert_eq!(link.split_queue_age(Time(149), 50, 9), 0);
     }
 
     #[test]

@@ -972,30 +972,27 @@ impl FrameCc {
     fn classify_frame(&self, span: &Span, rtt_us: u64) -> Result<Sample, UnusedWhy> {
         let sample = self.classify(span)?;
         let resumed = rtt_us != 0 && span.prior_gap_us.is_some_and(|gap| gap >= rtt_us);
-        // 编码慢于发送且已经间隔一个往返时，单次突发没有发送时钟，
-        // 短于最小接收跨度也不能借节奏器的计划给下一次细化扩容。
-        if resumed
-            && span.input == FrameInput::SlowRefinement
-            && matches!(sample, Sample::AtLeast(_))
-            && Rates::measure(span)
-                .is_some_and(|rates| rates.over_full_span.is_none() && rates.recv_us < MIN_SPAN_US)
-        {
+        if resumed && matches!(sample, Sample::AtLeast(_)) {
+            self.check_burst(span)?;
+        }
+        Ok(sample)
+    }
+
+    /// 只有长停顿后的上探使用这个检查。缺少独立发送跨度时，编码节奏不能证明链路变宽。
+    fn check_burst(&self, span: &Span) -> Result<(), UnusedWhy> {
+        let Some(rates) = Rates::measure(span).filter(|r| r.over_full_span.is_none()) else {
+            return Ok(());
+        };
+        if span.input == FrameInput::SlowRefinement && rates.recv_us < MIN_SPAN_US {
             return Err(UnusedWhy::ShortSpan);
         }
         if self.guard_bursts
             && span.input == FrameInput::Changed
-            && resumed
-            && matches!(sample, Sample::AtLeast(_))
+            && rates.recv_us <= self.jitter_us.saturating_mul(JITTER_TIMES)
         {
-            if let Some(rates) = Rates::measure(span) {
-                if rates.over_full_span.is_none()
-                    && rates.recv_us <= self.jitter_us.saturating_mul(JITTER_TIMES)
-                {
-                    return Err(UnusedWhy::Jitter);
-                }
-            }
+            return Err(UnusedWhy::Jitter);
         }
-        Ok(sample)
+        Ok(())
     }
 
     fn pacing_rate(&self) -> u64 {

@@ -1435,27 +1435,30 @@ impl MediaSender {
         })
     }
 
+    fn pending_refinement_enabled(&self) -> bool {
+        cfg!(feature = "h264-startup-refinement")
+            && self.codec == Codec::H264
+            && self.reports
+            && self.fec == Fec::Rs
+            && self.scale.permille() == crate::scale::FULL_PERMILLE
+            && self.frame_demand(self.input_since.is_some())
+                == Demand {
+                    encoder: true,
+                    ..Demand::default()
+                }
+    }
+
     // 只允许原尺寸静止画面的下一次细化与最后一个符号的回报重叠。
     // 参考仍未确认。发布下一帧、输入变化或已有修复排队都会撤销资格。
     fn can_refine_pending(&self, now: Time) -> bool {
-        if !cfg!(feature = "h264-startup-refinement") {
+        if !self.pending_refinement_enabled() {
             return false;
         }
         let Some(key) = self.recent.back() else {
             return false;
         };
         let id = key.frame;
-        let demand = self.frame_demand(self.input_since.is_some());
-        if self.codec != Codec::H264
-            || !self.reports
-            || self.fec != Fec::Rs
-            || self.scale.permille() != crate::scale::FULL_PERMILLE
-            || demand
-                != (Demand {
-                    encoder: true,
-                    ..Demand::default()
-                })
-            || id != self.reference.anchor()
+        if id != self.reference.anchor()
             || !self.flight.protected_progress(id)
             || self.network.attempts.last_complete(id).is_none()
         {
@@ -2075,18 +2078,16 @@ impl MediaSender {
         if self.codec == Codec::H264 && hint.is_some() {
             self.inter_cost.observe(encoded.key, encode_us);
         }
-        self.governor.on_publication(
-            now,
-            FrameCost {
-                encode_us,
-                hardware: self.encode_hw,
-                size: encoded.payload.len(),
-                budget: job.budget,
-                qp: encoded.qp,
-                qp_cap,
-                key: encoded.key,
-            },
-        );
+        let frame_cost = FrameCost {
+            encode_us,
+            hardware: self.encode_hw,
+            size: encoded.payload.len(),
+            budget: job.budget,
+            qp: encoded.qp,
+            qp_cap,
+            key: encoded.key,
+        };
+        self.governor.on_publication(now, frame_cost);
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
         if encoded.payload.len().saturating_mul(1000)
             >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)
@@ -2230,23 +2231,11 @@ impl MediaSender {
         };
         // 省下的校验仍为尾片留存，不用它恢复一次突发。
         let reserved = actual.wire_bytes().saturating_add(cost.reference);
-        let deferred = std::mem::take(&mut self.deferred);
-        let slow = background.is_some_and(|s| s.overlaps_anchor())
-            && !deferred
-            && !self.encode_hw
-            && encode_us > job.interval_us;
+        let resume = self.publication(job, background, frame_cost, reserved);
         self.recent.push_back(Kept {
             frame: frame_id,
-            resume: if slow {
-                service::Resume::SlowRefinement(encoded.qp, job.link_bps)
-            } else {
-                service::Resume::published(job, deferred && background.is_some(), reserved)
-            },
-            input: if slow {
-                FrameInput::SlowRefinement
-            } else {
-                job.frame_input(encoded.key, hint)
-            },
+            resume,
+            input: resume.frame_input(job.frame_input(encoded.key, hint)),
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)
             } else if !encoded.key

@@ -54,6 +54,23 @@ pub(super) struct SplitTail {
 }
 
 impl SplitTail {
+    fn tail_packets(packets: &[super::PacketResult], frame: u32) -> Option<u32> {
+        let mut tail = 0;
+        for packet in packets {
+            packet.recv_time?;
+            if packet.sent.kind != super::PacketKind::Media {
+                return None;
+            }
+            if let Some(id) = packet.sent.frame {
+                if id != frame {
+                    return None;
+                }
+                tail += 1;
+            }
+        }
+        Some(tail)
+    }
+
     pub(super) fn measured(
         closed: &super::ClosedFrames,
         packets: &[super::PacketResult],
@@ -68,19 +85,7 @@ impl SplitTail {
         {
             return None;
         }
-        let mut tail = 0;
-        for packet in packets {
-            packet.recv_time?;
-            if packet.sent.kind != super::PacketKind::Media {
-                return None;
-            }
-            if let Some(id) = packet.sent.frame {
-                if id != *frame {
-                    return None;
-                }
-                tail += 1;
-            }
-        }
+        let tail = Self::tail_packets(packets, *frame)?;
         if tail == 0 || tail >= span.arrived {
             return None;
         }

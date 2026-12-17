@@ -320,6 +320,26 @@ impl MediaSender {
         }
     }
 
+    /// 从已发布的同一份编码结果决定恢复方式和网络样本归属。
+    pub(super) fn publication(
+        &mut self,
+        job: &super::FrameJob,
+        background: Option<ServiceBudget>,
+        cost: super::FrameCost,
+        reserved: u64,
+    ) -> Resume {
+        let deferred = std::mem::take(&mut self.deferred);
+        if background.is_some_and(ServiceBudget::overlaps_anchor)
+            && !deferred
+            && !cost.hardware
+            && cost.encode_us > job.interval_us
+        {
+            Resume::SlowRefinement(cost.qp, job.link_bps)
+        } else {
+            Resume::published(job, deferred && background.is_some(), reserved)
+        }
+    }
+
     pub(super) fn continues_slow_refinement(&self) -> bool {
         self.input_since.is_none()
             && self.recent.back().is_some_and(|k| {
@@ -385,6 +405,14 @@ pub(super) enum Resume {
 }
 
 impl Resume {
+    pub(super) fn frame_input(self, original: super::FrameInput) -> super::FrameInput {
+        if matches!(self, Self::SlowRefinement(..)) {
+            super::FrameInput::SlowRefinement
+        } else {
+            original
+        }
+    }
+
     pub(super) fn published(job: &super::FrameJob, resumed: bool, bytes: u64) -> Self {
         if resumed
             && job
