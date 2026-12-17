@@ -64,7 +64,9 @@ use peerdesk_core::error::Error;
 #[cfg(feature = "soft")]
 use peerdesk_core::frame::Picture;
 use peerdesk_core::frame::{ContentDesc, Frame, GpuFrame, GpuHandle, LumaDesc, Nv12};
-use peerdesk_core::policy::presentation::{Resolution, SessionPlan};
+use peerdesk_core::policy::presentation::Resolution;
+#[cfg(feature = "soft")]
+use peerdesk_core::policy::presentation::SessionPlan;
 use peerdesk_core::policy::ContentPolicy;
 use peerdesk_core::screen::Screen;
 use peerdesk_core::time::Time;
@@ -1454,6 +1456,7 @@ impl H264Encoder {
         self
     }
 
+    #[cfg(feature = "soft")]
     /// 与发送端共用协商后的上限。
     #[must_use]
     pub fn from_plan(plan: SessionPlan) -> Self {
