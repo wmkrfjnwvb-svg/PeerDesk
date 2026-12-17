@@ -59,3 +59,38 @@ cargo test -p peerdesk-net --test loopback the_host_session_ -- --test-threads=1
 ## 软件单场复核
 
 用[原输入](evidence/2026-12-17/adaptive/game.world)的种子 1 和 `--temporal` 复核 `3ef587a8`。三项开关为 `h264-link-service,h264-batch-confidence,h264-stationary-band`。对照为已归档的 `bab8f30e` 同源回放。逐字节核对[八张记录表](evidence/2026-12-17/hardware/replay.csv)，全部相同。仍为 712 帧、20,652,240 B，严格 0 进 0 退。要求发送量改善的脚本返回 1。本轮硬编和主机修复不计入软件场景收益，未扩大验证。
+
+## 为什么 240 Hz 采集选 144 帧只能发到 120
+
+当游戏偏好明确要求 144 fps 时，原决策器把协商后的 144 同时用作采集时钟和输出上限。按 240 Hz 采集，每隔一拍只有约 4.17 ms，没到目标间隔 6.94 ms。等到第二拍已经过了约 8.33 ms。每次发布都丢掉多等的时间，于是每两拍才发布一次。
+
+`4ab878d3` 将已知的采集上限单独交给节奏器。发布后只保留不足一个采集周期的余量。长停顿或换档时清零，输出上限仍取设备、会话、预算和计算能力共同允许的值。采集能力未知时保持旧行为。电影仍按整拍等待。
+
+### 从记录重放采集时点
+
+用[时钟复核程序](evidence/2026-12-17/hardware/clock.rs)和原有三份 `confirmed-opportunities.csv.gz` 比较 `8f22e155` 与 `4ab878d3`。每次用 100 B 测试载荷，100 µs 后完成，1 ms 后确认。只保留原记录的采集时点，隔离编码耗时、真实数据和链路竞争。每次都走准入、开编、发布和反馈。
+
+|采集 Hz|目标 fps|约六秒内发布次数|相邻发布间隔 P95，µs|最长间隔，µs|
+|---:|---:|---:|---:|---:|
+|240|144|720 → 864|8,332 → 8,332|8,332 → 8,332|
+|360|240|1,080 → 1,439|5,554 → 5,554|5,554 → 5,554|
+|360|144|720 → 864|8,331 → 8,331|8,331 → 8,331|
+|144|60|288 → 360|20,832 → 20,832|20,832 → 20,832|
+|240|60|288 → 360|20,830 → 16,664|20,830 → 20,830|
+|360|360|2,160 → 2,160|2,777 → 2,777|2,777 → 2,777|
+
+[发布时点摘要](evidence/2026-12-17/hardware/clock.csv)包含最短间隔和每组输出的 SHA-256。240 → 144 组的间隔从固定两拍改成一拍和两拍交替出现。360 → 240 组最后一次采集在 5,995,543 µs，第 1,440 个目标时点在 5,995,833 µs，不能提前算作完成。360 → 360 组的逐次发布时间完全相同。
+
+在两版独立构建目录里分别编译核心库，使用同一份复核程序。以下示例对应第一组。其余两份输入位于 `motion` 目录本身和 `motion/lan-fast-1440p144-s1`。
+
+```sh
+cargo test -p peerdesk-core --lib planned_game_rate
+cargo build --locked --release -p peerdesk-core
+d=docs/roadmap/evidence/2026-12-17
+lib=${CARGO_TARGET_DIR:-target}/release
+rustc --edition 2021 -Cpanic=abort -L "dependency=$lib/deps" \
+  --extern "peerdesk_core=$lib/libpeerdesk_core.rlib" "$d/hardware/clock.rs" -o "$lib/check-clock"
+gzip -dc "$d/motion/lan-fast-1440p240-s1/confirmed-opportunities.csv.gz" | "$lib/check-clock" 240 144 | sha256sum
+```
+
+这些次数只表示调节器准许并发布了多少测试帧。载荷固定时多发帧会多消耗流量。真实画面、实际编码器能否承受、用户端是否能稳定显示还需分别验证。此结果未计入前面的软件场景验收。
