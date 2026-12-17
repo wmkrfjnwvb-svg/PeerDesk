@@ -134,6 +134,8 @@ pub struct Pace {
 pub enum RefineStatus {
     Idle,
     Pending,
+    /// 最近一次变化未被接纳或被丢弃，没有更新的输入在排队。下一次准入要交最新画面。
+    RetryChange,
     /// 只剩静止细化。到点前可在发送端结算同尺寸的静止任务。
     /// 只有无需逐次处理确认、不依赖空转次数且没有待取输出的编码器可以返回此状态。
     WaitingUntil {

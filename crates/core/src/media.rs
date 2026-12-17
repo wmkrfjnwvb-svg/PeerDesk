@@ -1804,6 +1804,7 @@ impl MediaSender {
             }
             RefineStatus::Idle
             | RefineStatus::Pending
+            | RefineStatus::RetryChange
             | RefineStatus::Deferred
             | RefineStatus::WaitingUntil { .. } => None,
         }
@@ -2174,6 +2175,10 @@ impl MediaSender {
         self.touch(now);
         let status = refine.into();
         self.refine = status;
+        // 后端可能拒收新输入，同时交回上一幅。保留变化的预算归属，不重复报告采集。
+        if status == RefineStatus::RetryChange {
+            self.input_since.get_or_insert(job.started);
+        }
         let encoding = std::mem::take(&mut self.encoding);
         let Some(encoded) = encoded else {
             self.governor.forget_motion();

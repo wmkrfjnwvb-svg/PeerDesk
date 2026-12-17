@@ -1564,3 +1564,37 @@ fn planned_game_rate_keeps_the_capture_clock_separate_from_the_output_limit() {
     // 电影沿用整拍等待，不继承游戏的相位。
     assert_eq!(planned_pulses(240, 144, Scene::Video).len(), 120);
 }
+
+#[test]
+fn unaccepted_change_reclaims_input_budget_even_when_an_older_frame_was_sent() {
+    for output in [None, Some(closed_service_payload(7_000, false, 30))] {
+        let mut tx = motion_with_reports(true, 0);
+        let at = Time(160_000);
+        tx.screen_changed(at);
+        let job = tx.start_frame(at, 50_000);
+        let sent = output.is_some();
+        let out = tx
+            .finish_frame(at.plus(1_000), &job, output, RefineStatus::RetryChange)
+            .unwrap();
+        assert_eq!(!out.is_empty(), sent);
+        assert_eq!(
+            tx.frame_control(at.plus(2_000)).phase,
+            control::Phase::Changed
+        );
+        let retry = tx.start_frame(at.plus(16_667), 50_000);
+        assert_eq!(retry.control.phase, control::Phase::Changed);
+        assert_eq!(retry.frame_id, job.frame_id + u32::from(sent));
+        assert!(tx.waiting_refinement(&retry, false, (640, 360)).is_none());
+        tx.finish_frame(
+            at.plus(18_000),
+            &retry,
+            Some(closed_service_payload(4_000, false, 30)),
+            RefineStatus::Pending,
+        )
+        .unwrap();
+        assert_eq!(
+            tx.frame_control(at.plus(19_000)).phase,
+            control::Phase::Refinement
+        );
+    }
+}

@@ -1162,6 +1162,8 @@ pub struct H264Encoder {
     soft_token: u64,
     bps: u64,
     force_key: bool,
+    /// 后端没收或丢弃了最后的变化。只记需求，下次准入重取最新画面和预算。
+    retry_change: bool,
     refine_left: u8,
     /// 画面连续没变的帧数：发送端没给时间时（见 [`Self::stopped`]）够了 [`Self::refine_after`] 才开始补清晰。
     still: u32,
@@ -1255,6 +1257,24 @@ pub struct H264Encoder {
     area: content::AreaSampler,
 }
 
+/// 用户又改了画面时，直接提交最新内容。只有桌面没再动才是重交上一幅。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PictureUpdate {
+    Still,
+    Changed,
+    Retry,
+}
+
+impl PictureUpdate {
+    const fn of(changed: bool, retry: bool) -> Self {
+        match (changed, retry) {
+            (true, _) => Self::Changed,
+            (false, true) => Self::Retry,
+            (false, false) => Self::Still,
+        }
+    }
+}
+
 /// 交给硬件的请求。取到输出时，新提交的帧或取帧动作可能已使用另一份预算。
 #[derive(Clone, Copy)]
 struct HardwareSubmission {
@@ -1263,7 +1283,7 @@ struct HardwareSubmission {
     plan: Option<(qp::Kind, u8)>,
     bps: u64,
     budget: usize,
-    changed: bool,
+    update: PictureUpdate,
     fresh: bool,
 }
 
@@ -1324,6 +1344,7 @@ impl H264Encoder {
             soft_token: 0,
             bps: 0,
             force_key: false,
+            retry_change: false,
             refine_left: 0,
             still: 0,
             frame_at: None,
@@ -1533,11 +1554,14 @@ impl H264Encoder {
 
     /// 迟到的空输出只能对自己的码率提出下限，不能据此把后续请求的下限再翻倍。
     fn retry_dropped(&mut self, request: HardwareSubmission) -> bool {
-        if request.key && request.bps == self.max_bps && self.hw_floor == self.max_bps {
-            self.hardware_failed("硬件编码已达到会话码率上限，仍无法送出关键帧");
+        let last = self.hw_sent.is_empty();
+        let retry = request.update == PictureUpdate::Retry && last;
+        if (request.key || retry) && request.bps == self.max_bps && self.hw_floor == self.max_bps {
+            self.hardware_failed("硬件编码已达到会话码率上限，仍无法送出画面");
             return false;
         }
         self.timing.dropped = true;
+        self.retry_change |= request.update != PictureUpdate::Still && last;
         self.force_key |= request.key;
         if self.key_reason.is_empty() {
             self.key_reason = request.key_reason;
@@ -1654,6 +1678,11 @@ impl H264Encoder {
                 if self.hw.as_ref().is_some_and(|e| e.last_rejected()) {
                     // 编码器没收这一帧：不会有它的输出；关键帧要求留到下一帧
                     self.force_key = request.key;
+                    if request.update == PictureUpdate::Retry && self.hw_sent.is_empty() {
+                        self.hardware_failed("硬件无待取输出，重交最后的变化仍被拒收");
+                        return Hw::Off;
+                    }
+                    self.retry_change = request.update != PictureUpdate::Still;
                 } else {
                     self.hw_sent.push_back(request);
                     // 接纳是关键帧请求的交接点。此后返回的旧输出不能清空新请求。
@@ -1678,25 +1707,27 @@ impl H264Encoder {
         w: usize,
         h: usize,
         bps: u64,
-        changed: bool,
+        update: PictureUpdate,
     ) -> Result<HardwareSubmission, Hw> {
         let (fresh, bps) = self.hardware_ready(w, h, bps).ok_or(Hw::Off)?;
         let key = self.force_key || fresh;
-        let (bps, plan) = self.hw_plan(changed, key, bps, w, h).ok_or(Hw::Skipped)?;
+        let (bps, plan) = self
+            .hw_plan(update != PictureUpdate::Still, key, bps, w, h)
+            .ok_or(Hw::Skipped)?;
         Ok(HardwareSubmission {
             key,
             key_reason: self.key_reason,
             plan,
             bps,
             budget: self.last_budget,
-            changed,
+            update,
             fresh,
         })
     }
 
     /// 用硬件编 CPU 上转好的一帧（I420 打包成 NV12 交给编码器，取回一个编好的帧）。
-    fn encode_hardware(&mut self, w: usize, h: usize, bps: u64, changed: bool) -> Hw {
-        let request = match self.hardware_request(w, h, bps, changed) {
+    fn encode_hardware(&mut self, w: usize, h: usize, bps: u64, update: PictureUpdate) -> Hw {
+        let request = match self.hardware_request(w, h, bps, update) {
             Ok(request) => request,
             Err(state) => return state,
         };
@@ -1781,14 +1812,14 @@ impl H264Encoder {
         &mut self,
         frame: &dyn GpuFrame,
         bps: u64,
-        changed: bool,
+        update: PictureUpdate,
     ) -> Result<Hw, Error> {
         let (w, h) = frame.size();
         // 采集在哪块显卡上：打开编码器时先在这块显卡上找（见 [`capture_adapter`]）
         if let GpuHandle::D3d11Texture { adapter_luid, .. } = frame.handle() {
             note_capture_adapter(adapter_luid);
         }
-        let request = match self.hardware_request(usize::from(w), usize::from(h), bps, changed) {
+        let request = match self.hardware_request(usize::from(w), usize::from(h), bps, update) {
             Ok(request) => request,
             Err(state) => return Ok(state),
         };
@@ -1870,6 +1901,8 @@ impl H264Encoder {
     ) -> Result<Option<EncodedFrame>, Error> {
         // 这一次没有转换（画面没变、只取硬件攒着的帧）时报 0，不沿用上一次的
         // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
+        let update = PictureUpdate::of(changed, std::mem::take(&mut self.retry_change));
+        let changed = update != PictureUpdate::Still;
         self.deferred = false;
         self.convert_us = 0;
         self.timing = EncodeTiming::default();
@@ -1943,14 +1976,14 @@ impl H264Encoder {
                 self.timing.scale_us = prepared.scale_us;
                 self.convert_us = prepared.total_us;
                 let encoding = std::time::Instant::now();
-                let hw = self.encode_hardware(w, h, bps, changed);
+                let hw = self.encode_hardware(w, h, bps, update);
                 self.timing.encode_us = micros_since(encoding);
                 (w, h, hw)
             }
             Input::Gpu(frame) => {
                 self.timing.nv12_direct = true;
                 let encoding = std::time::Instant::now();
-                let hw = self.encode_hardware_gpu(frame, bps, changed)?;
+                let hw = self.encode_hardware_gpu(frame, bps, update)?;
                 // 读回或在显卡上拷贝的时间记在“准备画面”（`convert_us`）里，其余是编码器本身
                 self.timing.encode_us = micros_since(encoding).saturating_sub(self.convert_us);
                 (usize::from(size.0), usize::from(size.1), hw)
@@ -2328,7 +2361,7 @@ impl H264Encoder {
                 return Self::refinement_steps(converged);
             }
         }
-        if request.changed || request.fresh || key {
+        if request.update != PictureUpdate::Still || request.fresh || key {
             self.hw_refine.reset();
             self.hw_boost.reset();
             return if self.hw_needs_help {
@@ -2673,6 +2706,9 @@ impl VideoEncoder for H264Encoder {
         if self.deferred {
             return RefineStatus::Deferred;
         }
+        if self.retry_change {
+            return RefineStatus::RetryChange;
+        }
         if self.needs_callback() {
             return RefineStatus::Pending;
         }
@@ -2688,7 +2724,7 @@ impl VideoEncoder for H264Encoder {
     }
 
     fn wants_refine(&self) -> bool {
-        self.needs_callback() || self.refine_left > 0
+        self.refine_status() != peerdesk_core::video::RefineStatus::Idle
     }
 
     fn backend(&self) -> String {
@@ -2843,6 +2879,7 @@ mod tests {
     use std::ffi::c_void;
     use std::sync::Arc;
     mod plane_reuse;
+    mod submission;
 
     pub(super) fn busy_service() -> peerdesk_core::media::ServiceBudget {
         use peerdesk_core::media::{MediaSender, SenderConfig};
