@@ -43,7 +43,8 @@ pub struct CpuOveruse {
     last_frame: Option<Time>,
     /// 这一段的编码时间之和、帧间隔之和（微秒）。
     encode_sum: u64,
-    frames: u64,
+    /// 窗口内纳入平均忙时的软件帧。缺少计时或混入硬件样本时整窗不报价。
+    software_frames: Option<u64>,
     interval_sum: u64,
     /// 是不是硬件编码（门限放宽）。
     hardware: bool,
@@ -67,7 +68,7 @@ impl CpuOveruse {
             next_check: None,
             last_frame: None,
             encode_sum: 0,
-            frames: 0,
+            software_frames: Some(0),
             interval_sum: 0,
             hardware: false,
             above: 0,
@@ -94,7 +95,10 @@ impl CpuOveruse {
                 .interval_sum
                 .saturating_add(start.since(last).min(MAX_INTERVAL_US));
             self.encode_sum = self.encode_sum.saturating_add(encode_us);
-            self.frames = self.frames.saturating_add(1);
+            self.software_frames = self
+                .software_frames
+                .filter(|_| !hardware && encode_us > 0)
+                .map(|n| n.saturating_add(1));
         }
         self.last_frame = Some(start);
     }
@@ -102,12 +106,9 @@ impl CpuOveruse {
     /// 按本轮软件编码的平均忙时给过载后的帧率报价。先取值再结算窗口。
     /// 硬件编码器可并行，不能按单次延迟推断吞吐量。
     pub(crate) fn software_fps(&self) -> Option<u32> {
-        if self.hardware {
-            return None;
-        }
         let busy_us = self.thresholds().0 * 10_000;
         let fps = self
-            .frames
+            .software_frames?
             .saturating_mul(busy_us)
             .checked_div(self.encode_sum)?;
         Some(u32::try_from(fps).unwrap_or(u32::MAX).max(1))
@@ -115,6 +116,11 @@ impl CpuOveruse {
 
     /// 定时检查（会话每次编帧、或定时调用都行）：到了检查时刻就给出结论。
     pub fn check(&mut self, now: Time) -> Option<Verdict> {
+        self.assess(now).map(|(verdict, _)| verdict)
+    }
+
+    /// 同一段计时同时给出负载判断和可持续帧率，只在检查时计算。
+    pub(crate) fn assess(&mut self, now: Time) -> Option<(Verdict, Option<u32>)> {
         let started = self.started?;
         let due = *self
             .next_check
@@ -124,9 +130,14 @@ impl CpuOveruse {
         }
         self.next_check = Some(now.plus(CHECK_US));
         let usage = self.encode_sum.saturating_mul(100) / self.interval_sum;
+        let supply = self.software_fps();
         self.encode_sum = 0;
-        self.frames = 0;
+        self.software_frames = Some(0);
         self.interval_sum = 0;
+        self.verdict(now, usage).map(|v| (v, supply))
+    }
+
+    fn verdict(&mut self, now: Time, usage: u64) -> Option<Verdict> {
         let (high, low) = self.thresholds();
         if usage >= high {
             self.above = self.above.saturating_add(1);
