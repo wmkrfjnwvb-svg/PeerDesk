@@ -4693,6 +4693,19 @@ mod tests {
         assert!(just.encode(2, &screen, false, 100).unwrap().unwrap().key);
         assert!(just.timing().hardware);
 
+        // 首次提交就处在上限时，允许硬件重试一次关键帧。
+        let mut at_limit = H264Encoder::with_max_bps(30, 128_000).with_hardware(starved);
+        assert!(at_limit.encode(1, &screen, true, 2000).unwrap().is_none());
+        assert!(at_limit.timing().dropped);
+        assert!(
+            at_limit
+                .encode(2, &screen, false, 2000)
+                .unwrap()
+                .unwrap()
+                .key
+        );
+        assert!(!at_limit.timing().hardware);
+
         // 低于硬件可出图的最低码率，已经到顶仍丢关键帧时不能无限重试。
         let mut limited = H264Encoder::with_max_bps(30, 128_000).with_hardware(starved);
         assert!(limited.encode(1, &screen, true, 100).unwrap().is_none());
