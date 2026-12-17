@@ -242,7 +242,7 @@ pub(crate) fn frame_record(
         captured_ago_us: Some(captured_ago_us),
         class: FrameClass::of(key, changed),
         key_reason: Cow::Borrowed(timing.key_reason),
-        budget_bytes: u32::try_from(job.budget).ok(),
+        budget_bytes: u32::try_from(timing.hardware_budget().unwrap_or(job.budget)).ok(),
         outcome,
         scale_permille: Some(job.scale_permille),
         size: (timing.width > 0 && timing.height > 0).then_some((timing.width, timing.height)),
@@ -355,6 +355,24 @@ mod tests {
         assert_eq!((t.app_sent, t.frames_sent, t.too_large), (60, 58, 0));
         assert_eq!((t.lost_packets, t.congestion_events), (3, 1));
         assert_eq!((t.cwnd_bytes, t.mtu), (30_000, 1452));
+    }
+
+    #[test]
+    fn frame_records_match_a_delayed_hardware_output_to_its_budget() {
+        for (hardware, bytes, expected) in [
+            (true, 10_000, 10_000),
+            (true, 0, 40_000),
+            (false, 10_000, 40_000),
+        ] {
+            let timing = EncodeTiming {
+                hardware,
+                budget_bytes: bytes,
+                ..EncodeTiming::default()
+            };
+            let frame = frame_record(&job(), 100, &timing, Some((7_000, false, None)), true, 0);
+            assert_eq!(frame.budget_bytes, Some(expected));
+            assert_eq!(frame.sent_bytes(), Some(7_000));
+        }
     }
 
     #[test]

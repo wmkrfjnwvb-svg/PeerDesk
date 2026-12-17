@@ -1407,3 +1407,45 @@ fn motion_supply_matches_the_source_wake_after_release_without_applying_a_second
     tx.screen_changed(start.plus(2));
     assert!(tx.frame_control(start.plus(2)).supply.is_none());
 }
+
+#[test]
+fn hardware_returns_charge_the_submitted_budget_only_to_the_frame_rate() {
+    // 同一批输出、同一发布时点，只有原提交的预算不同。
+    for (dispatch, submitted, hw, expected) in [
+        (3_000, 10_000, true, 360),
+        (10_000, 3_000, true, 240),
+        (3_000, 0, true, 240),
+        (3_000, 10_000, false, 240),
+    ] {
+        let mut tx = motion_with_reports(false, 0);
+        for i in 0..3 {
+            let at = Time(160_000 + i * 20_000);
+            tx.screen_changed(at);
+            let mut job = tx.start_frame(at, 50_000);
+            job.budget = dispatch;
+            tx.set_encode_timing(
+                1_000,
+                &crate::video::EncodeTiming {
+                    hardware: hw,
+                    budget_bytes: submitted,
+                    ..Default::default()
+                },
+            );
+            let frame = closed_service_payload(7_000, false, 51);
+            let packets = tx
+                .finish_frame(at.plus(1_000), &job, Some(frame), false)
+                .unwrap();
+            assert!(Traffic::packets(&packets).wire_bytes() > 7_000);
+            assert_eq!(
+                tx.net_limited == Some((at.plus(1_000), NetCause::FrameNearBudget)),
+                dispatch == 3_000,
+                "发送端看当前额度"
+            );
+            assert_eq!(
+                tx.fps(),
+                if i < 2 { 360 } else { expected },
+                "第 {i} 次，发布 {dispatch}，提交 {submitted}，硬编 {hw}"
+            );
+        }
+    }
+}

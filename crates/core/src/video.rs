@@ -323,6 +323,17 @@ pub struct EncodeTiming {
 }
 
 impl EncodeTiming {
+    /// 异步后端出帧时，取回当初接纳该输入的预算。零表示没有可用记录。
+    /// 编码成本与会话日志使用这一份数，发送限额仍取当前任务。
+    #[must_use]
+    pub const fn hardware_budget(&self) -> Option<usize> {
+        if self.hardware && self.budget_bytes != 0 {
+            Some(self.budget_bytes as usize)
+        } else {
+            None
+        }
+    }
+
     /// 这一帧 CPU 真正在忙的时间：整个任务用了 `took_us`，扣掉等显卡的部分。
     /// “CPU 跟不上”只按它判断（一个信号只表示一件事：等锁、等读回不是算不过来）。
     #[must_use]

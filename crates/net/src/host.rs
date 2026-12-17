@@ -1057,7 +1057,7 @@ impl Accepted {
                     last_encode_us = done.took;
                     window = (window.0.saturating_add(done.took), window.1.saturating_add(done.convert), window.2 + 1);
                     encode_window.add(done.took, &done.timing, encoded_info(&done.result).map(|info| info.0));
-                    last_budget = done.job.budget;
+                    last_budget = done.timing.hardware_budget().unwrap_or(done.job.budget);
                     let frame_id = done.job.frame_id;
                     media.set_max_payload(link.max_payload());
                     let out = match done.finish(&mut media, link.now(), journal.as_ref()) {

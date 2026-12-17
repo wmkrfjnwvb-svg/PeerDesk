@@ -618,6 +618,35 @@ const NEAR_BUDGET_PERMILLE: usize = 800;
 /// 帧率已经在最低档、帧还一直装不进预算这么久（微秒）就降分辨率（最后手段）。
 const OVERFLOW_DOWN_US: u64 = 2_000_000;
 
+/// 只供一次完成通知消费。硬件可能在本次提交时取回上一帧。
+#[derive(Default)]
+struct EncodeReport {
+    busy_us: u64,
+    hardware: bool,
+    qp_cap: Option<u8>,
+    returned_budget: Option<usize>,
+}
+
+impl EncodeReport {
+    const fn output(&mut self, timing: &crate::video::EncodeTiming) {
+        self.hardware |= timing.hardware;
+        self.qp_cap = timing.qp_cap;
+        self.returned_budget = timing.hardware_budget();
+    }
+
+    fn cost(self, job: &FrameJob, encoded: &EncodedFrame) -> FrameCost {
+        FrameCost {
+            encode_us: self.busy_us,
+            hardware: self.hardware,
+            size: encoded.payload.len(),
+            budget: self.returned_budget.unwrap_or(job.budget),
+            qp: encoded.qp,
+            qp_cap: self.qp_cap,
+            key: encoded.key,
+        }
+    }
+}
+
 /// 画面发送端。
 ///
 /// 两种用法：
@@ -652,13 +681,10 @@ pub struct MediaSender {
     /// 上一个真的发出去的帧开始编的时刻，和平滑后的帧间隔（微秒）：每帧预算按它摊码率（见 [`Self::frame_budget_at`]）。
     sent_start: Option<Time>,
     frame_interval_us: u64,
-    /// 下一次 [`Self::finish_frame`] 用的编码时间（微秒），由编码线程报告。
     inter_cost: overlap::InterCost,
     /// 上次开编后首次变化。后来的采集继续合并，不重置最早等待时刻。
     input_since: Option<Time>,
-    encode_us: u64,
-    encode_hw: bool,
-    encode_cap: Option<u8>,
+    encoding: EncodeReport,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
     scale: ScalePolicy,
     /// 编码尺寸要变（画面停下后升回原尺寸、控制端窗口变了）：画面不动也要编一帧。
@@ -765,9 +791,7 @@ impl MediaSender {
             frame_interval_us: 1_000_000 / u64::from(cfg.fps.max(1)),
             inter_cost: overlap::InterCost::default(),
             input_since: None,
-            encode_us: 0,
-            encode_hw: false,
-            encode_cap: None,
+            encoding: EncodeReport::default(),
             refresh: Refresh::default(),
             key_sent: None,
             view: None,
@@ -1381,9 +1405,12 @@ impl MediaSender {
     /// 在 [`Self::finish_frame`] 之前调用。只算在算的时间：等显卡读回、等锁的时间调用方要先扣掉
     /// （[`crate::video::EncodeTiming::wait_us`]），那不是 CPU 跟不上。
     pub const fn set_encode_time(&mut self, us: u64, hardware: bool) {
-        self.encode_us = us;
-        self.encode_hw = hardware;
-        self.encode_cap = None;
+        self.encoding = EncodeReport {
+            busy_us: us,
+            hardware,
+            qp_cap: None,
+            returned_budget: None,
+        };
     }
 
     /// 编码线程与仿真都用这次任务的原始时长和同一份编码记录。
@@ -1393,7 +1420,7 @@ impl MediaSender {
         timing: &crate::video::EncodeTiming,
     ) {
         self.set_encode_time(timing.busy_us(elapsed_us), timing.hardware);
-        self.encode_cap = timing.qp_cap;
+        self.encoding.output(timing);
     }
 
     // 提前输入借的是一帧的交网机会。编码耗时不算网络已经服务，
@@ -1861,10 +1888,10 @@ impl MediaSender {
         prepare(encoder.as_mut(), &job);
         let result =
             encode(encoder.as_mut(), &job).map(|encoded| (encoded, encoder.refine_status()));
-        let cap = encoder.timing().qp_cap;
+        let timing = encoder.timing();
         self.encoder = Some(encoder);
         let (encoded, refine) = result?;
-        self.encode_cap = cap;
+        self.encoding.output(&timing);
         let hint = rgb.and_then(|(history, source)| {
             history.for_frame(job.frame_id, source, encoded.as_ref())
         });
@@ -2103,8 +2130,7 @@ impl MediaSender {
         self.touch(now);
         let status = refine.into();
         self.refine = status != RefineStatus::Idle;
-        let encode_us = std::mem::take(&mut self.encode_us);
-        let qp_cap = self.encode_cap.take();
+        let encoding = std::mem::take(&mut self.encoding);
         let Some(encoded) = encoded else {
             self.governor.forget_motion();
             if status == RefineStatus::Deferred {
@@ -2121,18 +2147,10 @@ impl MediaSender {
         if self.probing.take().is_some() {
             self.idle_verdict(ProbeVerdict::Aborted, "又开始发帧了，结果不用");
         }
+        let frame_cost = encoding.cost(job, &encoded);
         if self.codec == Codec::H264 && hint.is_some() {
-            self.inter_cost.observe(encoded.key, encode_us);
+            self.inter_cost.observe(encoded.key, frame_cost.encode_us);
         }
-        let frame_cost = FrameCost {
-            encode_us,
-            hardware: self.encode_hw,
-            size: encoded.payload.len(),
-            budget: job.budget,
-            qp: encoded.qp,
-            qp_cap,
-            key: encoded.key,
-        };
         self.settle_encoded(now, job, &encoded, frame_cost);
         let layout = self.protection_layout(now, job, &encoded, hint);
         let (out, data_count) = self.packetize(job.frame_id, &encoded, hint, layout)?;
@@ -2199,7 +2217,7 @@ impl MediaSender {
     ) {
         self.governor
             .publish(now, job.motion_sample(frame_cost, encoded), frame_cost);
-        // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
+        // 网络受限按当前交网额度判断。迟到的硬件输出不能给本轮借用旧预算。
         if encoded.payload.len().saturating_mul(1000)
             >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)
         {
@@ -2218,7 +2236,7 @@ impl MediaSender {
                 self.governor.fps(),
                 OVERFLOW_DOWN_US / 1_000_000,
                 encoded.payload.len(),
-                job.budget
+                frame_cost.budget
             ));
         }
         if encoded.key {
