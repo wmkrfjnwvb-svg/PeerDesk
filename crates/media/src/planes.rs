@@ -53,6 +53,19 @@ impl Planes {
         (&self.y, &self.u, &self.v)
     }
 
+    /// 色度平面的像素数是亮度的四分之一。按整行宏块复制，末行可以不满 16 像素。
+    pub(super) fn reveal(&mut self, source: &Self, begin: usize, end: usize) {
+        for (dst, src, span) in [
+            (&mut self.y, &source.y, begin..end),
+            (&mut self.u, &source.u, begin / 4..end / 4),
+            (&mut self.v, &source.v, begin / 4..end / 4),
+        ] {
+            if let Some((out, pixels)) = dst.get_mut(span.clone()).zip(src.get(span)) {
+                out.copy_from_slice(pixels);
+            }
+        }
+    }
+
     pub(super) fn readback(&mut self, nv12: &[u8], w: usize, h: usize) {
         self.last = None;
         color::nv12_to_i420(nv12, w, h, &mut self.y, &mut self.u, &mut self.v);

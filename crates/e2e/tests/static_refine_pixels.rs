@@ -108,12 +108,28 @@ fn independent_low_qp_reference(source: &Screen) -> Screen {
 
 #[test]
 fn static_refinement_reconstructs_pixels_near_an_independent_low_qp_idr() {
-    let desk = RealisticDesktop::new(1440, 900, 1).unwrap();
+    static_desktop(1, 546_334, 55_742);
+}
+
+#[test]
+fn static_text_preserves_the_second_desktops_own_budget() {
+    static_desktop(2, 537_745, 51_955);
+}
+
+#[test]
+fn static_text_keeps_the_third_desktops_peak_below_one_slot() {
+    static_desktop(3, 547_865, 56_148);
+}
+
+fn static_desktop(seed: u64, original_bytes: usize, original_peak: usize) {
+    let mut desk = RealisticDesktop::new(1440, 900, seed).unwrap();
     let source = desk.screen();
     let reference = independent_low_qp_reference(source);
     let reference_error = edge_mse(source, &reference);
     assert!(reference_error.is_finite() && reference_error > 0.0);
 
+    let mut total = 0usize;
+    let mut peak_delta = 0usize;
     let mut encoder = H264Encoder::new(FPS).with_hardware(software_only);
     let mut decoder = H264Decoder::new().unwrap();
     let mut slice = SliceQp::new();
@@ -136,6 +152,10 @@ fn static_refinement_reconstructs_pixels_near_an_independent_low_qp_idr() {
             .unwrap()
         {
             let (header, data) = FrameHeader::parse(&frame.payload).unwrap();
+            total += data.len();
+            if !header.key {
+                peak_delta = peak_delta.max(data.len());
+            }
             frames += 1;
             if frames == 1 {
                 assert_eq!(slice.frame(data).qp, Some(INITIAL_QP));
@@ -155,4 +175,39 @@ fn static_refinement_reconstructs_pixels_near_an_independent_low_qp_idr() {
         actual_error <= reference_error * 2.0,
         "静态边缘实际误差 {actual_error}，独立QP12 IDR参考 {reference_error}；请求QP或收敛标记不能替代像素；IDR数{idrs}（仅诊断）"
     );
+    // 同一幅图原路径的实际峰值和总长度，不能把全部细节合成一幅堵住后续输入的大帧。
+    assert_eq!(idrs, 1);
+    assert!(frames <= 15, "静态帧数 {frames}");
+    assert!(total <= original_bytes, "静态码流 {total} B");
+    assert!(peak_delta <= original_peak, "单幅增量 {peak_delta} B");
+    let slot = usize::try_from(BPS / 8 / u64::from(FPS)).unwrap();
+    assert!(peak_delta <= slot, "补帧 {peak_delta} B 超过一拍 {slot} B");
+    // 用户连续移动光标时，不能把本应在静止期付完的细化费用推迟一帧。
+    for offset in 0..2 {
+        assert!(desk.step(peerdesk_e2e::Action::Pointer).unwrap());
+        encoder.set_pace(Pace {
+            at: Time((600 + u64::from(offset)) * 16_667),
+            rate_bps: BPS,
+            link_bps: BPS,
+        });
+        let out = encoder
+            .encode(frames + 1 + offset, desk.screen(), true, slot)
+            .unwrap()
+            .unwrap();
+        let (header, data) = FrameHeader::parse(&out.payload).unwrap();
+        assert!(!header.key);
+        let picture = decoder
+            .decode_picture(&header, data)
+            .unwrap()
+            .unwrap()
+            .to_screen()
+            .unwrap();
+        assert!(luma_psnr(&picture, desk.screen()) >= SHARP_DB);
+        assert!(
+            data.len() <= 5_634,
+            "第 {} 次移动使用 {} B",
+            offset + 1,
+            data.len()
+        );
+    }
 }

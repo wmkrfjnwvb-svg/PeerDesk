@@ -5,6 +5,8 @@ use crate::{
     Input, LumaDesc, Rates, PRIME_ABOVE,
 };
 use std::time::Instant;
+mod detail;
+pub(crate) use detail::Detail;
 
 struct Picture<'a> {
     /// 帧头使用可见尺寸。后端配置时才用补齐偶数边界的尺寸。
@@ -145,13 +147,17 @@ impl H264Encoder {
             area,
             budget,
         };
-        let plan = self.software_plan(&picture, kind, fresh);
-        let Some(quote) = self.admit_software(&plan) else {
+        let mut plan = self.software_plan(&picture, kind, fresh);
+        let Some(mut quote) = self.admit_software(&plan) else {
             return Ok(None);
         };
+        self.plan_rows(&mut plan, &mut quote, input, coded);
         let output = self.run_software(&picture, &plan)?;
+        self.replay_previous();
         self.timing.encode_us = output.compute_us(encoding);
-        Ok(Some(self.commit_software(&picture, &plan, &output, &quote)))
+        let frame = self.commit_software(&picture, &plan, &output, &quote);
+        self.keep_reference(&plan, input, coded, output);
+        Ok(Some(frame))
     }
 
     fn configure_software(&mut self, coded: (u16, u16), bps: u64) -> Result<bool, Error> {
@@ -303,6 +309,7 @@ impl H264Encoder {
         // 不再编（否则画面不动也一直按同一个 QP 编空帧）。画面再变时重新开始补。
         if plan.kind == qp::Kind::Refine && self.qp.top().is_some_and(|now| qp >= now) {
             self.refine_left = 0;
+            self.detail = Detail::Idle;
             encode_log::record(
                 self.frame_id,
                 self.frame_at,
@@ -396,6 +403,38 @@ impl H264Encoder {
         Ok(())
     }
 
+    fn commit_quality(
+        &mut self,
+        picture: &Picture<'_>,
+        plan: &Plan,
+        output: &Output,
+        kind: qp::Kind,
+        actual: u64,
+    ) {
+        let area = picture.area;
+        // 这一帧编了画面的哪些地方（更新 QP 表）：关键帧整幅，变化帧按抽样点，补清晰的帧画面没变；没抽样时不知道
+        let coded = match (kind, area) {
+            (qp::Kind::Key, _) => qp::Coded::Whole(self.area.detail()),
+            (qp::Kind::Change, Some(_)) => {
+                qp::Coded::Changed(self.area.changed(), self.area.detail())
+            }
+            (qp::Kind::Refine, _) => qp::Coded::Unchanged,
+            (qp::Kind::Change, None) => qp::Coded::Unknown,
+        };
+        if let Some(samples) = self.detail.partial_samples(kind) {
+            self.qp.commit_rows(samples, actual, output.qp, plan.budget);
+        } else {
+            self.qp.commit_frame(
+                kind,
+                actual,
+                output.qp,
+                picture.pixels(),
+                coded,
+                plan.budget,
+            );
+        }
+    }
+
     fn commit_software(
         &mut self,
         picture: &Picture<'_>,
@@ -410,31 +449,14 @@ impl H264Encoder {
         let actual = u64::try_from(output.data.len()).unwrap_or(u64::MAX);
         self.refine_cost
             .observe(kind, plan.choice, plan.budget.target, actual, picture.area);
-        let area = picture.area;
-        // 这一帧编了画面的哪些地方（更新 QP 表）：关键帧整幅，变化帧按抽样点，补清晰的帧画面没变；没抽样时不知道
-        let coded = match (kind, area) {
-            (qp::Kind::Key, _) => qp::Coded::Whole(self.area.detail()),
-            (qp::Kind::Change, Some(_)) => {
-                qp::Coded::Changed(self.area.changed(), self.area.detail())
-            }
-            (qp::Kind::Refine, _) => qp::Coded::Unchanged,
-            (qp::Kind::Change, None) => qp::Coded::Unknown,
-        };
-        self.qp.commit_frame(
-            kind,
-            actual,
-            output.qp,
-            picture.pixels(),
-            coded,
-            plan.budget,
-        );
+        self.commit_quality(picture, plan, output, kind, actual);
         output.record(self, plan, quote, picture.area);
         self.force_key = false;
         if output.key {
             let reason = std::mem::take(&mut self.key_reason);
             self.note_key(reason, plan.fresh, picture.size);
         }
-        self.refine_left = Self::refinement_steps(self.qp.converged());
+        self.refine_left = Self::refinement_steps(self.detail.done(kind) || self.qp.converged());
         self.timing.qp = Some(output.qp);
         self.finish(&output.data, output.key, picture.size, Some(output.qp))
     }

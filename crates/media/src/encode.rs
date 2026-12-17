@@ -5,7 +5,7 @@ use super::{
     Input, InputPath, PictureUpdate,
 };
 mod software;
-pub(super) use software::Plan;
+pub(super) use software::{Detail, Plan};
 
 impl super::qp::Kind {
     pub(super) const fn for_input(key: bool, changed: bool) -> Self {
@@ -66,6 +66,7 @@ impl H264Encoder {
         if !fresh && !changed && !self.force_key {
             return self.still_action();
         }
+        self.detail.interrupt();
         if changed && self.stopped() {
             self.qp.on_still();
         }

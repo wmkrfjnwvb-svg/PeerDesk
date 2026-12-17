@@ -44,7 +44,7 @@ const CAPPED_MAX_UP: i32 = 3;
 pub const WIDE_MAX_QP: u8 = 30;
 const MAX_DOWN: i32 = 2;
 /// 关键帧最低 QP：再低关键帧大得不成比例，清晰度靠之后补。
-const KEY_MIN_QP: u8 = 22;
+pub(crate) const KEY_MIN_QP: u8 = 22;
 /// 整幅画面都变了的增量帧大约是同 QP 关键帧的多少（千分比）：实测整屏切换的增量帧是关键帧的
 /// 0.68–0.86（QP 34–51），取 0.8。
 const CHANGE_OF_KEY_PERMILLE: u64 = 800;
@@ -377,6 +377,23 @@ impl QpControl {
             Queue::Unknown | Queue::Below | Queue::Recovering | Queue::Full(_) => 0,
         };
         budget.saturating_sub(charge)
+    }
+
+    /// 一拍只覆盖选中的宏块行。最后一行提交前整屏参考保持原值，
+    /// 已经覆盖的区域在下次报价时不能再收一次同样的细化费用。
+    pub(crate) fn commit_rows(
+        &mut self,
+        rows: impl Iterator<Item = std::ops::Range<usize>>,
+        bytes: u64,
+        qp: u8,
+        budget: Budget,
+    ) {
+        self.previous = self.committed(Kind::Refine, bytes, qp, budget);
+        for row in rows {
+            for q in self.map.qp.get_mut(row).unwrap_or_default() {
+                *q = (*q).min(qp);
+            }
+        }
     }
 
     fn committed(&self, kind: Kind, bytes: u64, qp: u8, budget: Budget) -> Previous {
@@ -881,6 +898,26 @@ mod tests {
     use super::*;
 
     const P720: u64 = 1280 * 720;
+
+    #[test]
+    fn partial_refine_only_charges_samples_that_were_revealed() {
+        let mut control = QpControl::default();
+        control.on_frame(Kind::Key, 10_000, 22, P720, Coded::Whole(&[1, 10, 20, 50]));
+        let budget = Budget {
+            target: 2500,
+            key_allowed: 15_000,
+            queue: Queue::Below,
+        };
+        control.commit_rows([1..3, 2..3].into_iter(), 1900, 13, budget);
+        assert_eq!(control.top(), Some(22));
+        assert_eq!(control.previous, Previous::Refine);
+        assert_eq!(control.map.qp, [22, 13, 13, 22]);
+        let statics = control.map.statics(None).unwrap();
+        assert_eq!(statics.more(13, |q| u64::from(22 - q) * 81), 459);
+        control.commit_frame(Kind::Refine, 1800, 14, P720, Coded::Unchanged, budget);
+        assert_eq!(control.map.qp, [14, 13, 13, 14]);
+        assert_eq!(control.top(), Some(14));
+    }
 
     fn motion_before_cap() -> QpControl {
         let mut c = QpControl::default();

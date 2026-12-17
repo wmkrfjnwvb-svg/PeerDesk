@@ -1159,6 +1159,7 @@ pub struct H264Encoder {
     /// 软件编码后端（现在是 openh264；硬件编码器搬到同一个接口之后，硬件、软件走同一条路）。
     soft: Box<dyn EncoderBackend>,
     renew_reference: bool,
+    detail: encode::Detail,
     /// 交给软件后端的帧的编号（对号用）。
     soft_token: u64,
     bps: u64,
@@ -1361,6 +1362,7 @@ impl H264Encoder {
             max_bps: max_bps.clamp(MIN_BPS, u64::from(u32::MAX)),
             soft: Box::new(soft::OpenH264Backend::new()),
             renew_reference: false,
+            detail: encode::Detail::Idle,
             soft_token: 0,
             bps: 0,
             force_key: false,
@@ -2207,7 +2209,7 @@ impl H264Encoder {
                 mb_edges: &luma.mb_edges,
             },
             None => {
-                let (y, u, v) = self.planes.slices();
+                let (y, u, v) = self.detail.input(&self.planes).slices();
                 FrameInput::I420 { y, u, v }
             }
         };
