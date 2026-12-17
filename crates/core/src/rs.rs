@@ -5,7 +5,7 @@
 //! 只能等重传或重发关键帧（仿真里 10% 丢包冻结 9 次、关键帧 17 个，见 `docs/research/README.md` 3.7.5）。
 //!
 //! 做法（经典教科书构造，自己实现，不依赖外部库）：
-//! - 域：GF(256)，本原多项式 x^8 + x^4 + x^3 + x^2 + 1（0x11d），对数表做乘除；
+//! - 域：GF(256)，本原多项式 x^8 + x^4 + x^3 + x^2 + 1（0x11d），乘积和逆元在编译时确定；
 //! - 校验矩阵 C[j][i] = 1 / (x_j + y_i)，x_j = j（j < m），y_i = m + i（i < k）。所有 x、y 互不相同，
 //!   所以 C 的任意方子阵都可逆（Cauchy 矩阵的性质），丢了任意 ≤ m 个数据分片都解得出来；
 //! - 要求 k + m ≤ 256。
@@ -14,89 +14,78 @@
 
 use crate::error::Error;
 
-/// GF(256) 的指数表和对数表。
-struct Tables {
-    exp: [u8; 512],
-    log: [u8; 256],
+struct Field {
+    rows: [[u8; 256]; 256],
+    inverse: [u8; 256],
 }
 
-impl Tables {
-    fn exp(&self, i: usize) -> u8 {
-        self.exp.get(i).copied().unwrap_or(0)
-    }
+const ZERO_ROW: [u8; 256] = [0; 256];
+static FIELD: Field = field();
 
-    fn log(&self, a: u8) -> usize {
-        usize::from(self.log.get(usize::from(a)).copied().unwrap_or(0))
-    }
-}
-
-fn tables() -> &'static Tables {
-    static T: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let mut exp = [0u8; 512];
-        let mut log = [0u8; 256];
-        let mut x: u16 = 1;
-        for i in 0..255usize {
-            if let Some(e) = exp.get_mut(i) {
-                *e = u8::try_from(x).unwrap_or(0);
-            }
-            if let Some(l) = log.get_mut(usize::from(x)) {
-                *l = u8::try_from(i).unwrap_or(0);
-            }
-            x <<= 1;
-            if x & 0x100 != 0 {
-                x ^= 0x11d;
-            }
+/// GF(256) 乘法。最高位溢出时，按本原多项式 0x11d 约去 x^8。
+const fn mul(mut a: u8, mut b: u8) -> u8 {
+    let mut value = 0;
+    while b != 0 {
+        if b & 1 != 0 {
+            value ^= a;
         }
-        // 复制一份，乘法时下标相加不用取模
-        for i in 255..512usize {
-            let v = exp.get(i - 255).copied().unwrap_or(0);
-            if let Some(e) = exp.get_mut(i) {
-                *e = v;
+        a = (a << 1) ^ if a & 0x80 != 0 { 0x1d } else { 0 };
+        b >>= 1;
+    }
+    value
+}
+
+/// 编译时按系数展开，第一帧和首次补片无需初始化。每个非零系数所在行恰有一个 1。
+const fn field() -> Field {
+    let mut f = Field {
+        rows: [ZERO_ROW; 256],
+        inverse: ZERO_ROW,
+    };
+    // 系数为零的整行及零的占位逆元保留为零。
+    let [_, rest @ ..] = &mut f.rows;
+    let mut rows = rest.as_mut_slice();
+    let [_, inverses @ ..] = &mut f.inverse;
+    let mut inverses = inverses.as_mut_slice();
+    let mut x = 1u8;
+    while let (Some((row, tail)), Some((inv, rest))) =
+        (rows.split_first_mut(), inverses.split_first_mut())
+    {
+        let mut cells = row.as_mut_slice();
+        let mut y = 0u8;
+        while let Some((value, next)) = cells.split_first_mut() {
+            *value = mul(x, y);
+            if *value == 1 {
+                *inv = y;
             }
+            cells = next;
+            y = y.wrapping_add(1);
         }
-        Tables { exp, log }
-    })
+        rows = tail;
+        inverses = rest;
+        x = x.wrapping_add(1);
+    }
+    f
 }
 
-/// 乘法。
-fn mul(a: u8, b: u8) -> u8 {
-    if a == 0 || b == 0 {
-        0
-    } else {
-        let t = tables();
-        t.exp(t.log(a) + t.log(b))
-    }
+fn products(c: u8) -> &'static [u8; 256] {
+    FIELD.rows.get(usize::from(c)).unwrap_or(&ZERO_ROW)
 }
 
-/// 求逆（a ≠ 0）。
-fn inv(a: u8) -> u8 {
-    if a == 0 {
-        0
-    } else {
-        let t = tables();
-        t.exp(255 - t.log(a))
-    }
+fn inv(a: impl Into<usize>) -> u8 {
+    FIELD.inverse.get(a.into()).copied().unwrap_or_default()
 }
 
 /// 校验矩阵的元素：第 j 个校验分片里第 i 个数据分片的系数。
 fn coef(j: usize, i: usize, m: usize) -> u8 {
-    let x = u8::try_from(j).unwrap_or(0);
-    let y = u8::try_from(m + i).unwrap_or(0);
-    inv(x ^ y)
+    // 入口已验证 j < m 且 m + i < 256。
+    inv(j ^ (m + i))
 }
 
 /// `acc += c * src`（逐字节，GF(256)）。
 fn mul_add(acc: &mut [u8], src: &[u8], c: u8) {
-    if c == 0 {
-        return;
-    }
-    let t = tables();
-    let lc = t.log(c);
+    let row = products(c);
     for (a, &s) in acc.iter_mut().zip(src) {
-        if s != 0 {
-            *a ^= t.exp(lc + t.log(s));
-        }
+        *a ^= row.get(usize::from(s)).copied().unwrap_or_default();
     }
 }
 
@@ -105,13 +94,11 @@ fn mul_add(acc: &mut [u8], src: &[u8], c: u8) {
 /// # Errors
 /// 没有数据分片，或 k + m 超过 256。
 pub fn encode(data: &[&[u8]], m: usize) -> Result<Vec<Vec<u8>>, Error> {
-    let k = data.len();
-    if k == 0 || k + m > 256 {
-        return Err(Error::InvalidArgument(
-            "RS：分片数不合法（要求 1 ≤ k，k + m ≤ 256）",
-        ));
+    const INVALID: Error = Error::InvalidArgument("RS：分片数不合法（要求 1 ≤ k，k + m ≤ 256）");
+    if data.len().saturating_add(m) > 256 {
+        return Err(INVALID);
     }
-    let len = data.iter().map(|d| d.len()).max().unwrap_or(0);
+    let len = data.iter().map(|d| d.len()).max().ok_or(INVALID)?;
     Ok((0..m)
         .map(|j| {
             let mut p = vec![0u8; len];
@@ -133,12 +120,16 @@ pub fn reconstruct(
     parity: &[Option<&[u8]>],
     m: usize,
 ) -> Option<Vec<(usize, Vec<u8>)>> {
-    let k = data.len();
-    let missing: Vec<usize> = (0..k)
-        .filter(|i| data.get(*i).is_some_and(Option::is_none))
+    let missing: Vec<usize> = data
+        .iter()
+        .enumerate()
+        .filter_map(|(i, part)| part.is_none().then_some(i))
         .collect();
     if missing.is_empty() {
         return Some(Vec::new());
+    }
+    if data.len().saturating_add(m) > 256 || parity.len() > m {
+        return None;
     }
     let rows: Vec<(usize, &[u8])> = parity
         .iter()
@@ -146,61 +137,77 @@ pub fn reconstruct(
         .filter_map(|(j, p)| p.map(|p| (j, p)))
         .take(missing.len())
         .collect();
-    if rows.len() < missing.len() || k + m > 256 {
+    if rows.len() < missing.len() {
         return None;
     }
-    let len = rows.iter().map(|(_, p)| p.len()).max().unwrap_or(0);
-    // 方程：A · x = s。s_j = p_j − Σ_{已收到 i} C[j][i]·d_i（GF(256) 里减就是异或）。
-    let n = missing.len();
-    let mut a: Vec<Vec<u8>> = rows
+    let len = rows.iter().map(|(_, p)| p.len()).max()?;
+    // 对缺失的分片建立方程。右边先从校验中消去所有已知分片。
+    let mut equations: Vec<_> = rows
         .iter()
-        .map(|(j, _)| missing.iter().map(|&i| coef(*j, i, m)).collect())
+        .map(|&(j, p)| Equation::new(j, m, p, len, data, &missing))
         .collect();
-    let mut s: Vec<Vec<u8>> = rows
-        .iter()
-        .map(|(j, p)| {
-            let mut acc = p.to_vec();
-            acc.resize(len, 0);
-            for (i, d) in data.iter().enumerate() {
-                if let Some(d) = d {
-                    mul_add(&mut acc, d, coef(*j, i, m));
-                }
-            }
-            acc
-        })
-        .collect();
-    // 高斯消元（Cauchy 子阵一定可逆，主元总能找到）
-    for col in 0..n {
-        let pivot = (col..n).find(|&r| {
-            a.get(r)
-                .and_then(|row| row.get(col))
-                .is_some_and(|v| *v != 0)
-        })?;
-        a.swap(col, pivot);
-        s.swap(col, pivot);
-        let scale = inv(a.get(col).and_then(|r| r.get(col)).copied().unwrap_or(0));
-        for (row, rhs) in a.get_mut(col).into_iter().zip(s.get_mut(col)) {
-            for v in row.iter_mut().chain(rhs.iter_mut()) {
-                *v = mul(*v, scale);
+    solve(&mut equations)?;
+    Some(
+        missing
+            .into_iter()
+            .zip(equations.into_iter().map(|e| e.bytes))
+            .collect(),
+    )
+}
+
+struct Equation {
+    factors: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+impl Equation {
+    fn new(
+        j: usize,
+        m: usize,
+        parity: &[u8],
+        len: usize,
+        data: &[Option<&[u8]>],
+        missing: &[usize],
+    ) -> Self {
+        let factors = missing.iter().map(|&i| coef(j, i, m)).collect();
+        let mut bytes = parity.to_vec();
+        bytes.resize(len, 0);
+        for (i, d) in data.iter().enumerate() {
+            if let Some(d) = d {
+                mul_add(&mut bytes, d, coef(j, i, m));
             }
         }
-        let pivot_row = a.get(col).cloned().unwrap_or_default();
-        let pivot_rhs = s.get(col).cloned().unwrap_or_default();
-        for r in 0..n {
-            if r == col {
-                continue;
-            }
-            // 系数为 0 时乘出来全是 0，异或不变（mul_add 直接返回）
-            let factor = a.get(r).and_then(|row| row.get(col)).copied().unwrap_or(0);
-            for (row, rhs) in a.get_mut(r).into_iter().zip(s.get_mut(r)) {
-                for (v, p) in row.iter_mut().zip(&pivot_row) {
-                    *v ^= mul(factor, *p);
-                }
-                mul_add(rhs, &pivot_rhs, factor);
-            }
+        Self { factors, bytes }
+    }
+
+    fn normalize(&mut self, column: usize) -> Option<()> {
+        let value = std::num::NonZeroU8::new(*self.factors.get(column)?)?.get();
+        let row = products(inv(value));
+        for v in self.factors.iter_mut().chain(&mut self.bytes) {
+            *v = row.get(usize::from(*v)).copied().unwrap_or_default();
+        }
+        Some(())
+    }
+
+    fn eliminate(&mut self, column: usize, pivot: &Self) -> Option<()> {
+        let factor = *self.factors.get(column)?;
+        mul_add(&mut self.factors, &pivot.factors, factor);
+        mul_add(&mut self.bytes, &pivot.bytes, factor);
+        Some(())
+    }
+}
+
+fn solve(equations: &mut [Equation]) -> Option<()> {
+    for col in 0..equations.len() {
+        // Cauchy 的每个前导方阵都可逆。按顺序选主元，不必复制整条校验片。
+        let (before, from) = equations.split_at_mut_checked(col)?;
+        let (pivot, after) = from.split_first_mut()?;
+        pivot.normalize(col)?;
+        for eq in before.iter_mut().chain(after) {
+            eq.eliminate(col, pivot)?;
         }
     }
-    Some(missing.into_iter().zip(s).collect())
+    Some(())
 }
 
 #[cfg(test)]
@@ -218,13 +225,45 @@ mod tests {
     }
 
     #[test]
+    fn every_byte_product_accumulates_without_touching_padding() {
+        // 独立用 16 位无进位乘法和多项式长除核对所有字节组合。
+        fn expected(x: u8, y: u8) -> u8 {
+            let mut v = 0u16;
+            for i in 0..8 {
+                if y & (1 << i) != 0 {
+                    v ^= u16::from(x) << i;
+                }
+            }
+            for i in (0..7).rev() {
+                if v & (0x100 << i) != 0 {
+                    v ^= 0x11d << i;
+                }
+            }
+            u8::try_from(v).unwrap()
+        }
+        let generated = field();
+        let input: Vec<_> = (0..=255u8).collect();
+        for coefficient in 0..=255 {
+            let i = usize::from(coefficient);
+            assert_eq!(generated.inverse[i], inv(coefficient));
+            assert_eq!(&generated.rows[i], products(coefficient));
+            let mut row = [0x5a; 257];
+            mul_add(&mut row, &input, coefficient);
+            for &v in &input {
+                assert_eq!(row[usize::from(v)], 0x5a ^ expected(coefficient, v));
+            }
+            assert_eq!(row[256], 0x5a);
+        }
+    }
+
+    #[test]
     fn field_arithmetic() {
         for a in 1..=255u8 {
             assert_eq!(mul(a, inv(a)), 1, "{a}");
             assert_eq!(mul(a, 1), a);
             assert_eq!(mul(a, 0), 0);
         }
-        assert_eq!(inv(0), 0);
+        assert_eq!(inv(0u8), 0);
         // 交换律、结合律抽查
         assert_eq!(mul(7, 200), mul(200, 7));
         assert_eq!(mul(mul(3, 9), 77), mul(3, mul(9, 77)));
@@ -271,6 +310,43 @@ mod tests {
         let mut acc = vec![5u8, 6];
         mul_add(&mut acc, &[7, 8], 0);
         assert_eq!(acc, [5, 6]);
+    }
+
+    #[test]
+    fn rejects_counts_outside_the_field_before_finding_coefficients() {
+        let fragment: &[u8] = &[123];
+        assert!(reconstruct(&[None], &[None, Some(fragment)], 1).is_none());
+        assert!(reconstruct(&[None], &[Some(fragment)], usize::MAX).is_none());
+        assert!(encode(&[fragment], usize::MAX).is_err());
+    }
+
+    #[test]
+    fn a_missing_last_fragment_at_the_field_boundary_uses_the_last_parity_row() {
+        let data = frames(200, 30);
+        let refs: Vec<_> = data.iter().map(Vec::as_slice).collect();
+        let parity = encode(&refs, 56).unwrap();
+        let mut have = refs.iter().copied().map(Some).collect::<Vec<_>>();
+        let mut received = vec![None; 56];
+        received[55] = Some(parity[55].as_slice());
+        have[199] = None;
+        let fixed = reconstruct(&have, &received, 56).unwrap();
+        assert_eq!(fixed.len(), 1);
+        assert_eq!(fixed[0].0, 199);
+        assert_eq!(&fixed[0].1[..data[199].len()], data[199]);
+    }
+
+    #[test]
+    fn impossible_layouts_are_rejected_even_when_the_first_row_is_usable() {
+        let part: &[u8] = &[1];
+        assert!(reconstruct(&[None], &[Some(part), None], 1).is_none());
+        assert!(reconstruct(&[None, Some(part), Some(part)], &[Some(part)], 254).is_none());
+    }
+
+    #[test]
+    fn omitted_zero_suffix_of_a_parity_row_stays_zero() {
+        let packets: [Option<&[u8]>; 2] = [Some(&[0]), Some(&[0, 0])];
+        let rebuilt = reconstruct(&[None, None], &packets, 2).unwrap();
+        assert_eq!(rebuilt, vec![(0, vec![0, 0]), (1, vec![0, 0])]);
     }
 
     #[test]
