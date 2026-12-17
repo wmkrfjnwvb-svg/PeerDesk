@@ -4,6 +4,7 @@ import csv
 import gzip
 import math
 from pathlib import Path
+import re
 import runpy
 import tempfile
 
@@ -148,14 +149,40 @@ def display_deltas(before, after):
             count("shown_us", float.__lt__))
 
 
+def check_queue(base):
+    def sample(label):
+        with (base / (label + "-01214") / "budget.csv").open(encoding="utf-8") as file:
+            events = {(r["event"], r["frame_id"]): r for r in csv.DictReader(file)}
+        def numbers(key):
+            record = events[key]
+            fields = re.findall(r"([a-zA-Z_]+)(?:=|: )(?:Some[(])?([0-9]+)", record["detail"])
+            return dict(fields, at_us=record["at_us"])
+        return numbers(("framecc.window", "9")), numbers(("encoder.budget", "11"))
+
+    _, old = sample("baseline")
+    before, raw = sample("fresh")
+    after, corrected = sample("drain")
+    assert before == after
+    assert old["link_bps"] == raw["link_bps"] == corrected["link_bps"] == "7562844"
+    assert old["queue_delay_us"] == "5117"
+    assert raw["queue_delay_us"] == corrected["queue_delay_us"] == "17874"
+    assert raw["rate_age_us"] == corrected["rate_age_us"] == "394049"
+    elapsed = int(corrected["at_us"]) - int(after["at_us"])
+    delay = int(after["recv_us"]) - int(after["send_us"])
+    bound = delay - int(after["jitter_us"]) * int(after["jitter_times"])
+    assert min(bound, elapsed) == int(corrected["prior_age_us"]) == 14205
+    assert raw["prior_age_us"] == "0"
+
+
 def prices(tmp):
     base = ROOT / "price"
+    check_queue(base)
     original = {}
     shifts = {"08519": (3603, 0, -33333, 0, 0, 0), "01214": (626, 0, -33333, 1, 13, 0),
               "02266": (0,) * 6, "03242": (0,) * 6}
     with (base / "results.csv").open(encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream))
-    cases = {(trial, t) for trial in ("baseline", "error", "scoped", "fresh") for t in shifts}
+    cases = {(trial, t) for trial in ("baseline", "error", "scoped", "fresh", "drain") for t in shifts}
     cases.add(("price", "08519"))
     assert len(rows) == len(cases) and {(r["trial"], r["trace"]) for r in rows} == cases
     for expected in rows:
@@ -181,10 +208,39 @@ def prices(tmp):
         for k, v in expected.items():
             if k not in ("trial", "trace"):
                 assert str(info[k]) == v, (label, trace, k, info[k], v)
+        if label == "drain":
+            assert not info["losses"] and display_deltas(previous, frames) == (*shifts[trace][:3], 0, 0, 0)
+            for field in ("payload_bytes", "qp", "luma_psnr_db"):
+                assert [r[field] for r in previous] == [r[field] for r in frames], (trace, field)
+            if trace == "01214":
+                assert frames[10]["budget_bytes"] == "45404" and frames[10]["qp"] == "27"
+            print(f"{label} {trace}  改善 {info['gains']}  退步 0  "
+                  f"另查间隔 P50 变化 {shifts[trace][0]} µs，逐帧亮度相同")
         if label == "fresh":
             assert not info["losses"] and display_deltas(previous, frames) == shifts[trace]
             print(f"{label} {trace}  改善 {info['gains']}  退步 {info['losses']}  "
                   f"另查间隔 P50 变化 {shifts[trace][0]} µs，亮度 PSNR 下降 {shifts[trace][4]} 帧")
+
+
+def compare_periods():
+    def costs(rows):
+        def total(field):
+            return sum(int(r[field]) for r in rows)
+        wire = total("media_bytes") + total("parity_bytes") + total("retry_bytes")
+        return (len(rows), wire, total("payload_bytes"), total("budget_bytes"))
+    expected = {
+        "office3": [(190, 4432768, 3617216, 5848946), (376, 11123040, 9218128, 6268930)],
+        "game3": [(338, 9291697, 7699441, 5809522), (374, 11147695, 9239967, 6285582)],
+    }
+    for label, summary in expected.items():
+        rows = read(label, "frames")
+        assert all(r["shown_us"] != "NA" for r in rows)
+        phases = [[r for r in rows if int(r["captured_us"]) // 3_000_000 == i] for i in (0, 1)]
+        assert sum(map(len, phases)) == len(rows)
+        assert {r["fps_cap"] for r in phases[1]} == {"360"}
+        assert list(map(costs, phases)) == summary, label
+    first, second = [b[1] - a[1] for a, b in zip(expected["office3"], expected["game3"])]
+    print(f"按采集时刻分段，前 3 秒占两种偏好媒体及保护流量差的 {first/(first+second):.2%}")
 
 
 def main():
@@ -216,6 +272,7 @@ def main():
             assert not delta, (old, new, delta)
         for kind in ("frames", "opportunities"):
             assert read(old, kind) == read(new, kind), (old, new, kind)
+    compare_periods()
     assert seen["reference"].keys() != seen["game"].keys()
     before = (ROOT / "office.world").read_bytes()
     after = (ROOT / "game.world").read_bytes()
