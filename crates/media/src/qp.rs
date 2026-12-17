@@ -779,6 +779,9 @@ impl QpControl {
         pixels: u64,
         changed: Option<&[bool]>,
     ) -> Choice {
+        if budget.queue != Queue::Below || self.stopped {
+            return choice;
+        }
         let Some(qp) = self.reference_step(choice, budget, pixels, changed) else {
             return choice;
         };
@@ -797,20 +800,19 @@ impl QpControl {
         changed: Option<&[bool]>,
     ) -> Option<u8> {
         let cap = self.cap?;
-        if budget.queue != Queue::Below || choice.qp != cap || choice.step?.floor <= cap {
+        if cap <= MIN_QP || choice.qp != cap || choice.step?.floor <= cap {
             return None;
         }
         let Previous::Change { bytes, qp, .. } = self.previous else {
             return None;
         };
-        if self.stopped || qp <= cap || cap <= MIN_QP {
-            return None;
-        }
+        // 提交变化帧时静止区只会变细，所以上一帧的 QP 不小于本次的静止区下限。
+        let changed = changed.filter(|mask| mask.contains(&true))?;
         let next = cap - 1;
         let motion = budget.target.max(rescale(bytes, qp, next));
         let still = self
             .map
-            .statics(Some(changed?))?
+            .statics(Some(changed))?
             .more(next, |q| self.key_bytes(pixels, q));
         (motion.saturating_add(still) <= budget.key_allowed).then_some(next)
     }
@@ -880,33 +882,113 @@ mod tests {
 
     const P720: u64 = 1280 * 720;
 
-    #[test]
-    fn reference_refresh_requires_room_for_the_moving_and_static_regions() {
+    fn motion_before_cap() -> QpControl {
         let mut c = QpControl::default();
         let detail = [1, 3, 4];
-        let moved = [true, false, false];
         c.on_frame(Kind::Key, 92_160, 34, P720, Coded::Whole(&detail));
         c.on_frame(
             Kind::Change,
             10_000,
             34,
             P720,
-            Coded::Changed(&moved, &detail),
+            Coded::Changed(&[true, false, false], &detail),
         );
         c.set_cap(Some(30));
-        let plan = |queue, key_allowed| {
-            let budget = Budget {
-                queue,
-                key_allowed,
-                target: 12_000,
-            };
-            let choice = c.choose(Kind::Change, budget, P720, Some(125), Some(&moved));
-            assert_eq!(choice.qp, 30);
-            c.renew_reference(choice, budget, P720, Some(&moved)).qp
+        c
+    }
+
+    fn reference_choice(c: &QpControl, budget: Budget, moved: Option<&[bool]>) -> Choice {
+        let original = c.choose(Kind::Change, budget, P720, Some(125), moved);
+        c.renew_reference(original, budget, P720, moved)
+    }
+
+    const MOTION: Option<&[bool]> = Some(&[true, false, false]);
+    const CLEAR: Budget = Budget {
+        queue: Queue::Below,
+        key_allowed: 100_000,
+        target: 12_000,
+    };
+
+    #[test]
+    fn reference_refresh_requires_room_for_the_moving_and_static_regions() {
+        let c = motion_before_cap();
+        let motion = rescale(10_000, 34, 29);
+        let still = (c.key_bytes(P720, 29) - c.key_bytes(P720, 34)) * 7 / 8;
+        let plan = |key_allowed| {
+            reference_choice(
+                &c,
+                Budget {
+                    key_allowed,
+                    ..CLEAR
+                },
+                MOTION,
+            )
         };
-        assert_eq!(plan(Queue::Unknown, 100_000), 30);
-        assert_eq!(plan(Queue::Below, 12_000), 30);
-        assert_eq!(plan(Queue::Below, 100_000), 29);
+        assert_eq!(plan(motion + still - 1).qp, 30);
+        assert_eq!(plan(motion + still).qp, 29);
+        assert_eq!(plan(motion + still).source, "reference");
+
+        // 本拍的份额比上次变化更贵时，必须给它留够位置。
+        let raised = Budget {
+            target: motion + 1,
+            key_allowed: motion + still,
+            ..CLEAR
+        };
+        assert_eq!(reference_choice(&c, raised, MOTION).qp, 30);
+    }
+
+    #[test]
+    fn reference_refresh_needs_a_sampled_moving_region_and_a_clear_path() {
+        let mut c = motion_before_cap();
+        for queue in [
+            Queue::Unknown,
+            Queue::Unreported,
+            Queue::Recovering,
+            Queue::Full(Pressure::Ordinary),
+        ] {
+            assert_eq!(
+                reference_choice(&c, Budget { queue, ..CLEAR }, MOTION).qp,
+                30
+            );
+        }
+        for moved in [
+            None,
+            Some(&[true][..]),
+            Some(&[false; 3][..]),
+            Some(&[true; 3][..]),
+        ] {
+            assert_ne!(reference_choice(&c, CLEAR, moved).source, "reference");
+        }
+        c.on_still();
+        assert_eq!(reference_choice(&c, CLEAR, MOTION).qp, 30);
+    }
+
+    #[test]
+    fn reference_refresh_only_pays_for_a_forced_quality_step_once() {
+        let mut c = motion_before_cap();
+        c.set_cap(None);
+        assert_ne!(reference_choice(&c, CLEAR, MOTION).source, "reference");
+        c.set_cap(Some(MIN_QP));
+        let unlimited = Budget {
+            key_allowed: u64::MAX,
+            ..CLEAR
+        };
+        assert_eq!(reference_choice(&c, unlimited, MOTION).qp, MIN_QP);
+        c.set_cap(Some(30));
+        let target = (c.key_bytes(P720, 30) - c.key_bytes(P720, 34)) * 7 / 8;
+        let fits = Budget { target, ..CLEAR };
+        let ordinary = reference_choice(&c, fits, MOTION);
+        assert_eq!(ordinary.step.unwrap().floor, 30);
+        assert_ne!(ordinary.source, "reference");
+        let first = reference_choice(&c, CLEAR, MOTION);
+        c.on_frame(
+            Kind::Change,
+            72_000,
+            first.qp,
+            P720,
+            Coded::Changed(MOTION.unwrap(), &[1, 3, 4]),
+        );
+        assert_ne!(reference_choice(&c, CLEAR, MOTION).source, "reference");
     }
 
     #[test]

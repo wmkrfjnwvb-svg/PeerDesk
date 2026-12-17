@@ -3261,6 +3261,45 @@ mod tests {
     }
 
     #[test]
+    fn the_encoder_only_renews_a_reference_with_explicit_headroom() {
+        let encode = |enabled, stale, limit, queue: Option<u32>| {
+            let mut enc = H264Encoder::new(60).with_hardware(fake_none);
+            if enabled {
+                enc = enc.with_reference_refresh();
+            }
+            enc.rate_bps = Some(16_000_000);
+            let mut screen = picture(320, 192);
+            enc.coarse_next(39);
+            enc.encode(STARTUP_FRAMES - 1, &screen, true, 100)
+                .unwrap()
+                .unwrap();
+            screen.fill(0, 0, 48, 48, 0x0020_2020);
+            enc.coarse_next(34);
+            enc.encode(STARTUP_FRAMES, &screen, true, 100)
+                .unwrap()
+                .unwrap();
+            screen.fill(0, 0, 48, 48, 0x00a0_a0a0);
+            enc.set_rate_stale(stale);
+            enc.set_service_budget(queue.map(sampled_service));
+            enc.set_burst_limit(limit);
+            enc.encode(STARTUP_FRAMES + 1, &screen, true, 100)
+                .unwrap()
+                .unwrap()
+                .qp
+        };
+        let cap = Some(qp::WIDE_MAX_QP);
+        assert_eq!(encode(false, false, None, Some(0)), cap);
+        assert_eq!(encode(true, true, None, Some(0)), cap);
+        assert_eq!(encode(true, false, None, None), cap);
+        assert_eq!(encode(true, false, None, Some(60_000)), cap);
+        assert_eq!(encode(true, false, Some(usize::MAX), Some(0)), cap);
+        assert_eq!(
+            encode(true, false, None, Some(0)),
+            Some(qp::WIDE_MAX_QP - 1)
+        );
+    }
+
+    #[test]
     fn the_wide_cap_has_hysteresis_and_waits_for_the_startup_frames() {
         let mut e = H264Encoder::new(30);
         e.frame_id = STARTUP_FRAMES;
