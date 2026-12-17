@@ -1449,3 +1449,74 @@ fn hardware_returns_charge_the_submitted_budget_only_to_the_frame_rate() {
         }
     }
 }
+
+fn planned_pulses(source: u16, target: u16, scene: crate::policy::Scene) -> Vec<u64> {
+    use crate::policy::presentation::{Devices, Presentation};
+    use std::num::NonZeroU16;
+
+    let plan = Presentation {
+        target_fps: NonZeroU16::new(target),
+        ..Presentation::default()
+    }
+    .plan(
+        SenderConfig {
+            fps: u32::from(source),
+            ..SenderConfig::default()
+        },
+        Some(scene),
+        Devices {
+            capture: NonZeroU16::new(source),
+            ..Devices::default()
+        },
+    )
+    .unwrap();
+    let mut tx = MediaSender::detached_with_plan(plan, Codec::H264);
+    tx.set_reports(true);
+    let mut published = Vec::new();
+    for tick in 0..u64::from(source) {
+        let at = Time(tick * 1_000_000 / u64::from(source));
+        tx.screen_changed(at);
+        if !tx.frame_gate(at, true, false) {
+            continue;
+        }
+        let job = tx.start_frame(at, 1_000);
+        assert_eq!(job.control.ceiling_fps, u32::from(target.min(source)));
+        let output = closed_service_payload(100, tick == 0, 30);
+        let packets = tx
+            .finish_frame(at.plus(100), &job, Some(output), false)
+            .unwrap();
+        tx.on_packet_sent(at.plus(101), job.frame_id, packets.first().unwrap());
+        tx.on_feedback(
+            at.plus(1_000),
+            &Feedback {
+                floor: job.frame_id,
+                delivered: u32::MAX,
+                ..Feedback::default()
+            },
+        );
+        published.push(tick);
+    }
+    published
+}
+
+#[test]
+fn planned_game_rate_keeps_the_capture_clock_separate_from_the_output_limit() {
+    use crate::policy::Scene;
+    for (source, target) in [
+        (240, 144),
+        (360, 240),
+        (360, 144),
+        (144, 60),
+        (60, 30),
+        (60, 144),
+    ] {
+        let ticks = planned_pulses(source, target, Scene::Game);
+        let rate = u64::from(target.min(source));
+        let expected: Vec<_> = (0..rate)
+            .map(|slot| (slot * u64::from(source)).div_ceil(rate))
+            .collect();
+        assert_eq!(ticks, expected, "{source} Hz 采集，目标 {target} 帧");
+    }
+    // 电影沿用整拍等待，不继承游戏的相位。
+    assert_eq!(planned_pulses(240, 144, Scene::Video).len(), 120);
+}

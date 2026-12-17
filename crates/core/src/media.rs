@@ -743,10 +743,12 @@ impl MediaSender {
     #[must_use]
     pub fn detached_with_plan(plan: SessionPlan, codec: Codec) -> Self {
         let (config, resolution) = plan.output();
-        Self {
-            resolution,
-            ..Self::detached(config, codec)
+        let mut sender = Self::detached(config, codec);
+        sender.resolution = resolution;
+        if let Some(hz) = plan.inputs().1.capture {
+            sender.governor.set_capture_clock(hz);
         }
+        sender
     }
 
     /// 会话内置编码器时同样保留分辨率请求。

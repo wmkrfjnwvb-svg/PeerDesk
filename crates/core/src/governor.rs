@@ -104,6 +104,8 @@ impl FrameCost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FpsGovernor {
     max_fps: u32,
+    /// 已知采集上限只限制可保留的取整余量，不能提高会话帧率。
+    capture_fps: u32,
     scene: Scene,
     quality_limit: u8,
     floor: u32,
@@ -142,6 +144,7 @@ impl FpsGovernor {
         let max_fps = max_fps.max(1);
         Self {
             max_fps,
+            capture_fps: max_fps,
             scene: policy.scene,
             quality_limit: if policy.scene == Scene::Office {
                 QP_QUALITY_SPENT
@@ -163,6 +166,11 @@ impl FpsGovernor {
             overflow_since: None,
             change: None,
         }
+    }
+
+    /// 会话创建时记录采集能力。未知时沿用会话上限，不猜测更快的采集时钟。
+    pub(crate) fn set_capture_clock(&mut self, fps: std::num::NonZeroU16) {
+        self.capture_fps = u32::from(fps.get());
     }
 
     /// 当前帧率：两个信号允许的帧率取小的。
@@ -295,7 +303,7 @@ impl FpsGovernor {
         }
         let next = self.fps();
         self.cadence
-            .published(start, self.scene, self.max_fps, at_start, next);
+            .published(start, self.scene, self.capture_fps, at_start, next);
         next
     }
 
