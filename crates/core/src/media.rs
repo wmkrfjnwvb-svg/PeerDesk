@@ -2119,8 +2119,59 @@ impl MediaSender {
             qp_cap,
             key: encoded.key,
         };
+        self.settle_encoded(now, job, &encoded, frame_cost);
+        let layout = self.protection_layout(now, job, &encoded, hint);
+        let (out, data_count) = self.packetize(job.frame_id, &encoded, hint, layout)?;
+        let frame_id = job.frame_id;
+        self.network.attempts.publish(frame_id, data_count);
+        let actual = Traffic::packets(&out);
+        let wire = actual.media_bytes();
+        let savings = layout
+            .initial
+            .saturating_sub(layout.width)
+            .saturating_mul(out.len().saturating_sub(data_count));
+        let cost = flight::Cost {
+            body: wire,
+            reference: u64::try_from(savings).unwrap_or(u64::MAX),
+        };
+        // 省下的校验仍为尾片留存，不用它恢复一次突发。
+        let reserved = actual.wire_bytes().saturating_add(cost.reference);
+        let resume = self.publication(job, layout.background, frame_cost, reserved);
+        self.recent.push_back(Kept {
+            frame: frame_id,
+            resume,
+            input: resume.frame_input(job.frame_input(encoded.key, hint)),
+            following: self.following_capture(job, encoded.key, hint),
+            published: now,
+            bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
+            packets: out.get(..data_count).unwrap_or_default().to_vec(),
+        });
+        self.last_frame = frame_id;
+        if encoded.key {
+            self.reference.publish_key(frame_id);
+            self.stats.keyframes = self.stats.keyframes.saturating_add(1);
+        }
+        self.flight
+            .publish(frame_id, now, cost, data_count, out.len());
+        self.stats.frames = self.stats.frames.saturating_add(1);
+        self.stats.video_bytes = self
+            .stats
+            .video_bytes
+            .saturating_add(u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX));
+        self.stats.wire_bytes = self.stats.wire_bytes.saturating_add(wire);
+        Ok(out)
+    }
+
+    /// 发布成本只结算一次，先更新节奏与缩放，再确定分片布局。
+    fn settle_encoded(
+        &mut self,
+        now: Time,
+        job: &FrameJob,
+        encoded: &EncodedFrame,
+        frame_cost: FrameCost,
+    ) {
         self.governor
-            .publish(now, job.motion_sample(frame_cost, &encoded), frame_cost);
+            .publish(now, job.motion_sample(frame_cost, encoded), frame_cost);
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
         if encoded.payload.len().saturating_mul(1000)
             >= job.budget.saturating_mul(NEAR_BUDGET_PERMILLE)
@@ -2157,65 +2208,40 @@ impl MediaSender {
                 paced,
             );
         }
-        let frame_id = job.frame_id;
+    }
+
+    fn following_capture(&self, job: &FrameJob, key: bool, hint: Option<Hint>) -> FollowingCapture {
+        // 仅当唯一判丢的是紧邻的同源帧时，才有可能凭迟到的肯定回执
+        // 证明上一次独立帧修复多余。不能据此撤销修复或确认新参考。
+        let idle_repair = self.codec == Codec::H264
+            && key
+            && job.lost.as_slice() == [self.last_frame]
+            && hint.is_some_and(Hint::same_as_previous);
+        if idle_repair {
+            FollowingCapture::AwaitingReceipt(self.last_frame)
+        } else if !key && job.burst_limit.is_some() && self.last_frame == self.reference.anchor() {
+            // 这项任务已在开编时取得额度。编码期间的确认可以结清旧参考，
+            // 不能结清还没发布的新帧。后续受限任务也不会再次借用。
+            FollowingCapture::Borrowed
+        } else {
+            FollowingCapture::WaitForAck
+        }
+    }
+
+    fn packetize(
+        &mut self,
+        frame_id: u32,
+        encoded: &EncodedFrame,
+        hint: Option<Hint>,
+        layout: protection::Layout,
+    ) -> Result<(Vec<Outgoing>, usize), Error> {
         // 关键帧参考自己；其余参考上一帧（视频编码的增量帧依赖它）。
         let ref_frame = if encoded.key || self.codec == Codec::Tile {
             frame_id
         } else {
             self.last_frame
         };
-        let max = self.symbol_width();
-        let (floor, loss) = job.protection;
-        let protected = self.fec == Fec::Rs
-            && job.burst_limit.is_some()
-            && !encoded.key
-            && self.codec == Codec::H264;
-        let dependent = protected && self.awaiting_borrowed_input();
-        let (max, ratio) = if protected {
-            // 预算在开编时锁定。只有发布时仍依赖未结算的提前输入，
-            // 才改变本帧分片形状。其余沿用原先的输入纠错比例。
-            if dependent {
-                protection::input_layout(encoded.payload.len(), max, loss, floor)
-            } else {
-                let data = encoded.payload.len().div_ceil(max.max(1)).max(1);
-                (max, protection::input_redundancy(data, loss, floor))
-            }
-        } else if job.service.is_some() && now.since(job.started) >= job.interval_us {
-            // 异步编码跨过报价周期。参考已经提交，普通列宽按当前保护要求结算，
-            // 不向开编预算追溯收费，也不能继续按原报价削减校验填充。
-            (max, self.fec_permille())
-        } else {
-            (max, floor)
-        };
-        let initial = max;
-        let max = job
-            .delayed_window
-            .filter(|_| {
-                self.codec == Codec::H264 && self.fec == Fec::Rs && !encoded.key && !protected
-            })
-            .map_or(max, |window| {
-                protection::fit_window(encoded.payload.len(), max, ratio, window, job.budget)
-            });
-        // 像素一致只证明可复用画面。合并后的输入即使相同，也不借用补清晰的额度。
-        let background = job
-            .service
-            .filter(|s| !s.has_input && !encoded.key && hint.is_some_and(Hint::same_as_previous));
-        // 保护报价失效只影响分片布局，暂缓恢复资格仍按实际总量判定。
-        let max = background
-            .filter(|_| ratio == floor)
-            .map_or(max, |service| {
-                service.refine_width(encoded.payload.len(), max, job)
-            });
-        // 上一组的结算只能用于同一条件下的下一帧。失效、补清晰和借用任务不参与。
-        let max = if job.control.can_trim()
-            && self.governor.price().is_some()
-            && job.service.is_some_and(|s| s.motion_ready(job, now, max))
-        {
-            protection::motion_width(encoded.payload.len(), max, ratio, job.budget)
-        } else {
-            max
-        };
-        let mut packets = fragment(frame_id, ref_frame, &encoded.payload, max)?;
+        let mut packets = fragment(frame_id, ref_frame, &encoded.payload, layout.width)?;
         // 先写入帧头再算校验，确保直达、补发和纠错恢复的内容一致。
         if let (Some(first), Some(hint)) = (packets.first_mut(), hint) {
             hint.pack(&mut first.data);
@@ -2232,16 +2258,21 @@ impl MediaSender {
             });
         }
         let parity = match self.fec {
-            Fec::Xor => parity_for(&packets, ratio),
-            Fec::Rs => rs_parity_for(&packets, ratio),
+            Fec::Xor => parity_for(&packets, layout.ratio),
+            Fec::Rs => rs_parity_for(&packets, layout.ratio),
         };
         packets.extend(parity);
+        let out = self.outgoing_packets(packets, layout.dependent);
+        Ok((out, data_count))
+    }
+
+    fn outgoing_packets(&self, packets: Vec<VideoPacket>, dependent: bool) -> Vec<Outgoing> {
         let request = if dependent && self.reports {
             reports::REQUEST_CONFIRMATION
         } else {
             0
         };
-        let out: Vec<Outgoing> = packets
+        packets
             .into_iter()
             .map(|p| {
                 let mut body = Writer::new();
@@ -2254,60 +2285,7 @@ impl MediaSender {
                     fragment: Some((p.header.frame_id, p.header.frag_index)),
                 }
             })
-            .collect();
-        // 仅当唯一判丢的是紧邻的同源帧时，才有可能凭迟到的肯定回执
-        // 证明上一次独立帧修复多余。不能据此撤销修复或确认新参考。
-        let idle_repair = self.codec == Codec::H264
-            && encoded.key
-            && job.lost.as_slice() == [self.last_frame]
-            && hint.is_some_and(Hint::same_as_previous);
-        self.network.attempts.publish(frame_id, data_count);
-        let actual = Traffic::packets(&out);
-        let wire = actual.media_bytes();
-        let savings = initial
-            .saturating_sub(max)
-            .saturating_mul(out.len().saturating_sub(data_count));
-        let cost = flight::Cost {
-            body: wire,
-            reference: u64::try_from(savings).unwrap_or(u64::MAX),
-        };
-        // 省下的校验仍为尾片留存，不用它恢复一次突发。
-        let reserved = actual.wire_bytes().saturating_add(cost.reference);
-        let resume = self.publication(job, background, frame_cost, reserved);
-        self.recent.push_back(Kept {
-            frame: frame_id,
-            resume,
-            input: resume.frame_input(job.frame_input(encoded.key, hint)),
-            following: if idle_repair {
-                FollowingCapture::AwaitingReceipt(self.last_frame)
-            } else if !encoded.key
-                && job.burst_limit.is_some()
-                && self.last_frame == self.reference.anchor()
-            {
-                // 这项任务已在开编时取得额度。编码期间的确认可以结清旧参考，
-                // 不能结清还没发布的新帧。后续受限任务也不会再次借用。
-                FollowingCapture::Borrowed
-            } else {
-                FollowingCapture::WaitForAck
-            },
-            published: now,
-            bytes: u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX),
-            packets: out.get(..data_count).unwrap_or_default().to_vec(),
-        });
-        self.last_frame = frame_id;
-        if encoded.key {
-            self.reference.publish_key(frame_id);
-            self.stats.keyframes = self.stats.keyframes.saturating_add(1);
-        }
-        self.flight
-            .publish(frame_id, now, cost, data_count, out.len());
-        self.stats.frames = self.stats.frames.saturating_add(1);
-        self.stats.video_bytes = self
-            .stats
-            .video_bytes
-            .saturating_add(u64::try_from(encoded.payload.len()).unwrap_or(u64::MAX));
-        self.stats.wire_bytes = self.stats.wire_bytes.saturating_add(wire);
-        Ok(out)
+            .collect()
     }
 
     /// 仅结算本会话显式请求的 H.264 增量帧。没有新的包测量，不能刷新估计器。

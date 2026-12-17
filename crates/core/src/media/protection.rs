@@ -1,5 +1,7 @@
 //! 输入借用时保护目标为单次发完即可解出的第 95 百分位。普通帧调整列宽时保留校验片数。
 //! 假设当前各包独立丢失。突发丢失和队列溢出时该假设不成立，须另用真实回放检验。
+use super::{Codec, EncodedFrame, Fec, FrameJob, Hint, MediaSender, ServiceBudget, Time};
+
 const TARGET: f64 = 0.95;
 
 pub(super) fn input_redundancy(data: usize, loss_permille: u16, floor: u16) -> u16 {
@@ -24,6 +26,108 @@ pub(super) fn input_redundancy(data: usize, loss_permille: u16, floor: u16) -> u
     // 现有编码器向上取整。k < 1000，向下换算千分比正好还原 m。
     let ratio = u32::from(m) * 1000 / u32::from(k);
     floor.max(u16::try_from(ratio).unwrap_or(1000))
+}
+
+/// 只记录一份布局。初始列宽用于结算尾片的保留量，实际列宽用于全部原片和校验。
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    pub(super) initial: usize,
+    pub(super) width: usize,
+    pub(super) ratio: u16,
+    pub(super) dependent: bool,
+    pub(super) background: Option<ServiceBudget>,
+}
+
+impl MediaSender {
+    fn protection_quote(
+        &self,
+        now: Time,
+        job: &FrameJob,
+        encoded: &EncodedFrame,
+    ) -> (usize, u16, bool) {
+        let max = self.symbol_width();
+        let (floor, loss) = job.protection;
+        let protected = self.fec == Fec::Rs
+            && job.burst_limit.is_some()
+            && !encoded.key
+            && self.codec == Codec::H264;
+        let dependent = protected && self.awaiting_borrowed_input();
+        let (max, ratio) = if protected {
+            // 预算在开编时锁定。只有发布时仍依赖未结算的提前输入，
+            // 才改变本帧分片形状。其余沿用原先的输入纠错比例。
+            if dependent {
+                input_layout(encoded.payload.len(), max, loss, floor)
+            } else {
+                let data = encoded.payload.len().div_ceil(max.max(1)).max(1);
+                (max, input_redundancy(data, loss, floor))
+            }
+        } else if job.service.is_some() && now.since(job.started) >= job.interval_us {
+            // 异步编码跨过报价周期。参考已经提交，普通列宽按当前保护要求结算，
+            // 不向开编预算追溯收费，也不能继续按原报价削减校验填充。
+            (max, self.fec_permille())
+        } else {
+            (max, floor)
+        };
+
+        (max, ratio, dependent)
+    }
+
+    fn delayed_width(
+        &self,
+        job: &FrameJob,
+        encoded: &EncodedFrame,
+        max: usize,
+        ratio: u16,
+    ) -> usize {
+        job.delayed_window
+            .filter(|_| {
+                self.codec == Codec::H264
+                    && self.fec == Fec::Rs
+                    && !encoded.key
+                    && job.burst_limit.is_none()
+            })
+            .map_or(max, |window| {
+                fit_window(encoded.payload.len(), max, ratio, window, job.budget)
+            })
+    }
+
+    pub(super) fn protection_layout(
+        &self,
+        now: Time,
+        job: &FrameJob,
+        encoded: &EncodedFrame,
+        hint: Option<Hint>,
+    ) -> Layout {
+        let (initial, ratio, dependent) = self.protection_quote(now, job, encoded);
+        let max = self.delayed_width(job, encoded, initial, ratio);
+        // 像素一致只证明可复用画面。合并后的输入即使相同，也不借用补清晰的额度。
+        let background = job
+            .service
+            .filter(|s| !s.has_input && !encoded.key && hint.is_some_and(Hint::same_as_previous));
+        // 保护报价失效只影响分片布局，暂缓恢复资格仍按实际总量判定。
+        let max = background
+            .filter(|_| ratio == job.protection.0)
+            .map_or(max, |service| {
+                service.refine_width(encoded.payload.len(), max, job)
+            });
+        // 上一组的结算只能用于同一条件下的下一帧。失效、补清晰和借用任务不参与。
+        let max = if job.control.can_trim()
+            && self.governor.price().is_some()
+            && job.service.is_some_and(|s| s.motion_ready(job, now, max))
+        {
+            motion_width(encoded.payload.len(), max, ratio, job.budget)
+        } else {
+            max
+        };
+
+        Layout {
+            initial,
+            width: max,
+            ratio,
+            dependent,
+            background,
+        }
+    }
 }
 
 /// 对一次借用的 H.264 输入，同一份预算同时支付原片、校验和逐包头。
