@@ -248,3 +248,13 @@ if __name__ == "__main__":
     assert small[8]["captured_us"] == "252707" and old[8]["captured_us"] == "241599"
     train = [r for r in table("preview-pacing") if r["group"] == "1073741827"]
     assert (len(train), train[0]["at_us"], train[-1]["at_us"]) == (52, "225000", "254121")
+    assert trial("base", "anchor") == (6, 3)
+    assert intervals("anchor") == [8123, 12532, 23948, 81720]
+    assert picture("anchor") == (709, 0, 33)
+    assert window_end("anchor") == (712, 712, (8423, 12486, 16005, 79313), 3)
+    follow = table("anchor-frames")
+    assert follow[:7] == small[:7]
+    assert follow[7] == dict(small[7], settled_us="241001")
+    assert follow[8]["captured_us"] == old[8]["captured_us"] == "241599"
+    deferred = [r for r in table("anchor-pacing") if r["group"] == "1073741827"]
+    assert (len(deferred), deferred[0]["at_us"], deferred[-1]["at_us"]) == (52, "250000", "279121")

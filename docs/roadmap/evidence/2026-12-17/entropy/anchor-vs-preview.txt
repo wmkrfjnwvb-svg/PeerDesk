@@ -1,0 +1,8 @@
+event 2608 225000 probe.enqueue NA 225000 pacer.dispatch NA
+[('phase', 'decision', 'enter'), ('call_id', '0', '2608'), ('function', 'probe.enqueue', 'pacer.dispatch'), ('detail', 'group=1073741827 target_bps=16800000 packets=52', 'rate_bps=12273203 queued_bytes=0 target_bps=5884412')]
+feedback scheduled common prefix equal
+pacing kind 120 119 probe original
+frames captured_us 9  252707 241599
+frames budget_bytes 10  13355 13358
+frames shown_us 9  261745 250678
+frames luma_psnr_db 9  18.714492693326743 18.719159755822552
