@@ -2,9 +2,9 @@
 //!
 //! openh264 自带的转换逐像素做浮点运算，而且按列遍历，1080p 一帧要几十毫秒，比编码本身还慢。
 //! 这里用同一套 BT.601 有限范围系数（都是 1/256 的整数倍）做整数运算、按行遍历，
-//! 结果和 openh264 的逐字节相同，快一个数量级。缓冲区由调用方复用，不必每帧重新分配。
+//! 与 openh264 的结果逐字节核对。复用输出平面，先确定长度再连续写入，便于编译器并行计算。
 
-/// 把 `0x00RRGGBB` 像素（宽高都是偶数）转成 I420 的三个平面，写进 `y`、`u`、`v`（先清空）。
+/// 把 `0x00RRGGBB` 像素（宽高都是偶数）转成 I420 的三个平面，覆盖 `y`、`u`、`v`。
 pub fn rgb_to_i420(
     pixels: &[u32],
     width: usize,
@@ -12,34 +12,99 @@ pub fn rgb_to_i420(
     u: &mut Vec<u8>,
     v: &mut Vec<u8>,
 ) {
-    y.clear();
-    u.clear();
-    v.clear();
-    if width == 0 {
+    let pair = width.saturating_mul(2);
+    if pair == 0 {
+        y.clear();
+        u.clear();
+        v.clear();
         return;
     }
-    let rgb = |p: u32| ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
-    // 系数 ×256：Y = (66R + 129G + 25B)/256 + 16，U、V 用 2×2 块的和（再除以 4）。
-    let luma = |p: u32| {
-        let (r, g, b) = rgb(p);
-        u8::try_from((66 * r + 129 * g + 25 * b + (16 << 8)) >> 8).unwrap_or(u8::MAX)
-    };
-    for rows in pixels.chunks_exact(width * 2) {
-        let (top, bottom) = rows.split_at(width);
-        y.extend(top.iter().map(|p| luma(*p)));
-        y.extend(bottom.iter().map(|p| luma(*p)));
-        for (a, b) in top.chunks_exact(2).zip(bottom.chunks_exact(2)) {
-            let (mut sr, mut sg, mut sb) = (0i32, 0i32, 0i32);
-            for p in a.iter().chain(b) {
-                let (r, g, b) = rgb(*p);
-                sr += i32::try_from(r).unwrap_or(0);
-                sg += i32::try_from(g).unwrap_or(0);
-                sb += i32::try_from(b).unwrap_or(0);
-            }
-            let chroma =
-                |c: i32| u8::try_from(((c + (128 << 10)) >> 10).clamp(0, 255)).unwrap_or(0);
-            u.push(chroma(-38 * sr - 74 * sg + 112 * sb));
-            v.push(chroma(112 * sr - 94 * sg - 18 * sb));
+    let rows = pixels.chunks_exact(pair);
+    let chroma_width = width / 2;
+    y.resize_with(rows.len() * pair, u8::default);
+    u.resize_with(rows.len() * chroma_width, u8::default);
+    v.resize_with(u.len(), u8::default);
+
+    for (dst, &pixel) in y.iter_mut().zip(pixels) {
+        let r = (pixel >> 16) & 255;
+        let g = (pixel >> 8) & 255;
+        let b = pixel & 255;
+        *dst = u8::try_from((66 * r + 129 * g + 25 * b + (16 << 8)) >> 8).unwrap_or(u8::MAX);
+    }
+    if chroma_width == 0 {
+        return;
+    }
+    for ((pair, us), vs) in rows
+        .zip(u.chunks_exact_mut(chroma_width))
+        .zip(v.chunks_exact_mut(chroma_width))
+    {
+        let (top, bottom) = pair.split_at(width);
+        chroma_line(top, bottom, us, vs);
+    }
+}
+
+fn chroma_line(top: &[u32], bottom: &[u32], us: &mut [u8], vs: &mut [u8]) {
+    let above = top.as_chunks::<2>().0;
+    let below = bottom.as_chunks::<2>().0;
+    for (([a, b], [c, d]), (u, v)) in above.iter().zip(below).zip(us.iter_mut().zip(vs)) {
+        // 同一通道四个像素的和最多 1020。红、蓝相隔 16 位，可一起求和且不会互相进位。
+        let sum = |mask| (a & mask) + (b & mask) + (c & mask) + (d & mask);
+        let rb: u32 = sum(0x00ff_00ff);
+        let r = rb >> 16;
+        let g = sum(0x0000_ff00) >> 8;
+        let b = rb & 0xffff;
+        // BT.601 有限范围。负系数项的绝对值之和最多 112 × 1020，偏置在除以 1024 前加。
+        *u = u8::try_from(((128 << 10) + 112 * b - 38 * r - 74 * g) >> 10).unwrap_or_default();
+        *v = u8::try_from(((128 << 10) + 112 * r - 94 * g - 18 * b) >> 10).unwrap_or_default();
+    }
+}
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::rgb_to_i420;
+
+    #[test]
+    fn packed_channels_do_not_carry_into_neighbors_or_use_alpha() {
+        // 相邻色度样本分别为纯红、纯蓝、纯绿，像素最高字节不参与转换。
+        let row = [
+            0xffff_0000,
+            0x00ff_0000,
+            0x0000_00ff,
+            0xff00_00ff,
+            0x0000_ff00,
+            0xa500_ff00,
+        ];
+        let (mut y, mut u, mut v) = (vec![0; 30], vec![255; 7], vec![255; 15]);
+        rgb_to_i420(&row.repeat(2), 6, &mut y, &mut u, &mut v);
+        assert_eq!(y, [81, 81, 40, 40, 144, 144].repeat(2));
+        assert_eq!(u, [90, 239, 54]);
+        assert_eq!(v, [239, 110, 34]);
+
+        // 缩小后所有旧字节都应覆盖。四个像素参与同一点的色度计算。
+        rgb_to_i420(
+            &[0xff0000, 0x00ff00, 0x0000ff, 0xffffff],
+            2,
+            &mut y,
+            &mut u,
+            &mut v,
+        );
+        assert_eq!(y, [81, 144, 40, 235]);
+        assert_eq!(u, [128]);
+        assert_eq!(v, [128]);
+    }
+
+    #[test]
+    fn incomplete_row_pairs_never_reuse_old_chroma() {
+        let (mut y, mut u, mut v) = (vec![0; 12], vec![255; 3], vec![255; 3]);
+        rgb_to_i420(&[0; 3], 1, &mut y, &mut u, &mut v);
+        assert_eq!(y, [16, 16]);
+        assert!(u.is_empty() && v.is_empty());
+        for width in [0, 2, usize::MAX / 2 + 1] {
+            y.push(1);
+            u.push(2);
+            v.push(3);
+            rgb_to_i420(&[0; 3], width, &mut y, &mut u, &mut v);
+            assert!(y.is_empty() && u.is_empty() && v.is_empty());
         }
     }
 }
