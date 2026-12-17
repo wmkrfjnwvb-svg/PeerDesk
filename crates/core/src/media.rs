@@ -15,6 +15,7 @@ use admission::{Admission, Block, Decision, Demand, Opportunity, Refresh};
 mod arbiter;
 pub use arbiter::FeedbackEffect;
 mod allocation;
+pub mod control;
 mod resources;
 mod service;
 pub use allocation::{SendBudget, Traffic};
@@ -46,6 +47,7 @@ use crate::estimator::{
 use crate::frame::{ContentDesc, Frame, Picture};
 use crate::governor::{FpsGovernor, FrameCost};
 use crate::pacer::FLAG_PADDING;
+use crate::policy::presentation::{Resolution, SessionPlan};
 use crate::policy::ContentPolicy;
 use crate::proto::{VideoHeader, MAX_DATAGRAM};
 use crate::scale::ScalePolicy;
@@ -449,6 +451,8 @@ impl ProbeStats {
 /// 编码器先处理它们再编码（见 [`encode_job`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameJob {
+    /// 开编时冻结的场景、阶段、输出目标与上轮连续成本。
+    pub control: control::FrameControl,
     /// 帧号。
     pub frame_id: u32,
     /// 字节预算。
@@ -526,6 +530,7 @@ fn prepare(encoder: &mut dyn VideoEncoder, job: &FrameJob) {
     if let Some((floor, mask)) = job.feedback {
         encoder.on_feedback(floor, mask);
     }
+    encoder.set_resolution(job.control.resolution);
     encoder.set_scale(job.scale_permille);
     encoder.set_view(job.view);
     encoder.set_rate_stale(job.rate_stale);
@@ -620,6 +625,7 @@ const OVERFLOW_DOWN_US: u64 = 2_000_000;
 /// - 编码器放在别的线程（[`MediaSender::detached`]），每帧先 [`MediaSender::start_frame`] 得到任务，
 ///   编码器线程用 [`encode_job`] 执行，结果交回 [`MediaSender::finish_frame`]。编码期间会话循环照常处理输入。
 pub struct MediaSender {
+    resolution: Resolution,
     cfg: SenderConfig,
     /// 编码器在这里时为 `Some`；放在别的线程时为 `None`，对它的通知攒在 `notes` 里随下一个任务带过去。
     encoder: Option<Box<dyn VideoEncoder>>,
@@ -707,6 +713,24 @@ impl MediaSender {
         }
     }
 
+    /// 创建独立编码任务的发送端。用相同会话方案初始化编码线程。
+    #[must_use]
+    pub fn detached_with_plan(plan: SessionPlan, codec: Codec) -> Self {
+        Self {
+            resolution: plan.resolution(),
+            ..Self::detached(plan.sender(), codec)
+        }
+    }
+
+    /// 会话内置编码器时同样保留分辨率请求。
+    #[must_use]
+    pub fn with_plan(plan: SessionPlan, encoder: Box<dyn VideoEncoder>) -> Self {
+        Self {
+            resolution: plan.resolution(),
+            ..Self::new(plan.sender(), encoder)
+        }
+    }
+
     /// 创建，编码器放在别的地方（见类型说明）。
     #[must_use]
     pub fn detached(cfg: SenderConfig, codec: Codec) -> Self {
@@ -719,6 +743,7 @@ impl MediaSender {
                 cfg.max_bps,
             )),
             cfg,
+            resolution: Resolution::Adaptive,
             encoder: None,
             codec,
             notes: (Vec::new(), None),
@@ -1642,7 +1667,8 @@ impl MediaSender {
     /// 原始画面尺寸为 `native` 时现在该按多大编码（采集端能在显卡上缩放时按它采，见 [`crate::scale::encode_size`]）。
     #[must_use]
     pub fn encode_size(&self, native: (u16, u16)) -> (u16, u16) {
-        crate::scale::encode_size(native, self.scale.permille(), self.view)
+        self.resolution
+            .size(native, self.scale.permille(), self.view)
     }
 
     /// 控制端报告了显示画面的区域（像素）；`(0, 0)` 或 `None` 表示不限（例如“原始大小”）。
@@ -1877,6 +1903,7 @@ impl MediaSender {
             ));
         }
         // 保留所有请求到预算做好为止，开编和只读观察使用同一份需求。
+        let control = self.frame_control(now);
         let plan = self.frame_budget_at(now);
         #[cfg(feature = "network-trace")]
         if self.codec == Codec::H264 {
@@ -1887,7 +1914,7 @@ impl MediaSender {
                     let proof = self.network.receipt(now);
                     format!(
                         "receipt_us={:?} delivered_bps={:?} train={:?} change_bytes={:?} \
-                         rate_age_us={:?} request_bps={} frame_bytes={}",
+                         rate_age_us={:?} request_bps={} frame_bytes={} control={control:?}",
                         proof.map(|r| r.at.micros()),
                         proof.map(|r| r.delivered_bps),
                         proof.map(|r| r.train),
@@ -1923,6 +1950,7 @@ impl MediaSender {
             .filter(|&start| now.since(start) >= Admission::recent_us(rtt_us))
             .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
         FrameJob {
+            control,
             frame_id: self.last_frame.wrapping_add(1).max(1),
             budget: self.refinement_budget(&plan, service),
             delayed_window,
@@ -2089,7 +2117,6 @@ impl MediaSender {
             qp_cap,
             key: encoded.key,
         };
-        let priced = self.governor.price().is_some();
         self.governor.publish(now, job, frame_cost, &encoded);
         // 这一帧用掉了预算的八成以上：编码器是被码率卡着的（网络受限）
         if encoded.payload.len().saturating_mul(1000)
@@ -2177,9 +2204,8 @@ impl MediaSender {
                 service.refine_width(encoded.payload.len(), max, job)
             });
         // 上一组的结算只能用于同一条件下的下一帧。失效、补清晰和借用任务不参与。
-        let max = if priced
+        let max = if job.control.can_trim()
             && self.governor.price().is_some()
-            && self.cfg.policy.scene.continuous()
             && job.service.is_some_and(|s| s.motion_ready(job, now, max))
         {
             protection::motion_width(encoded.payload.len(), max, ratio, job.budget)

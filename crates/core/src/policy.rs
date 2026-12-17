@@ -14,6 +14,15 @@ pub enum Scene {
 }
 
 impl Scene {
+    const fn preset(self) -> ContentPolicy {
+        match self {
+            Self::Office => ContentPolicy::OFFICE,
+            Self::Video => ContentPolicy::VIDEO,
+            Self::Design => ContentPolicy::DESIGN,
+            Self::Game => ContentPolicy::GAME,
+        }
+    }
+
     pub(crate) fn continuous(self) -> bool {
         matches!(self, Self::Video | Self::Game)
     }

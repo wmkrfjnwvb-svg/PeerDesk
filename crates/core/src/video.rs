@@ -214,6 +214,9 @@ pub trait VideoEncoder: Send {
     /// 尺寸变了的那一帧是关键帧。不支持缩放的编码器忽略。
     fn set_scale(&mut self, _permille: u16) {}
 
+    /// 分辨率只约束输出上界。独立于网络缩放和会话窗口。
+    fn set_resolution(&mut self, _resolution: crate::policy::presentation::Resolution) {}
+
     /// 控制端显示画面的区域（像素）；编码尺寸不超过它（等比缩小）。`None` 表示不限。
     /// 尺寸变了的那一帧是关键帧。不支持缩放的编码器忽略。
     fn set_view(&mut self, _view: Option<(u16, u16)>) {}

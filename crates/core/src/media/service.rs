@@ -81,6 +81,7 @@ pub struct ServiceBudget {
     repair_pending: bool,
     pub(super) has_input: bool,
     sample: QueueSample,
+    observed_at: Option<Time>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +134,10 @@ impl ServiceBudget {
     #[must_use]
     pub const fn queue_sampled(self) -> bool {
         !matches!(self.sample, QueueSample::Empty)
+    }
+
+    pub(crate) fn pressure_at(self) -> Option<Time> {
+        self.observed_at.filter(|_| self.queue_full())
     }
 
     /// 排队证据早于上一帧开编，或只覆盖那之前交网的校验。仍照常计入发送预算。
@@ -391,6 +396,7 @@ impl MediaSender {
             overlap: self.anchor_overlap(start.at, plan),
             pending,
             sample,
+            observed_at: self.network.queue_observed_at(),
             has_input: self.input_since.is_some(),
             // 已在帧率上限时，不把取整误差当成提速。
             accelerating: plan.interval_us > plan.encoder_interval_us

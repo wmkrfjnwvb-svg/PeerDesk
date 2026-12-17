@@ -61,8 +61,8 @@ use peerdesk_core::error::Error;
 #[cfg(feature = "soft")]
 use peerdesk_core::frame::Picture;
 use peerdesk_core::frame::{ContentDesc, Frame, GpuFrame, GpuHandle, LumaDesc, Nv12};
+use peerdesk_core::policy::presentation::{Resolution, SessionPlan};
 use peerdesk_core::policy::ContentPolicy;
-use peerdesk_core::scale::encode_size;
 use peerdesk_core::screen::Screen;
 use peerdesk_core::time::Time;
 #[cfg(feature = "soft")]
@@ -1198,6 +1198,7 @@ pub struct H264Encoder {
     scale_permille: u16,
     /// 控制端显示画面的区域（见 [`VideoEncoder::set_view`]）。
     view: Option<(u16, u16)>,
+    resolution: Resolution,
     /// 为什么要求了关键帧（出了关键帧时记进 `timing`）。
     key_reason: &'static str,
     /// 编码分辨率或控制端窗口变了（原因）：CPU 画面的编码尺寸可能跟着变，下一次要编（真变了才出关键帧）。
@@ -1335,6 +1336,7 @@ impl H264Encoder {
             soft_reason: None,
             scale_permille: peerdesk_core::scale::FULL_PERMILLE,
             view: None,
+            resolution: Resolution::Adaptive,
             key_reason: "",
             resize_reason: None,
             timing: EncodeTiming::default(),
@@ -1395,6 +1397,15 @@ impl H264Encoder {
     pub fn with_max_qp(mut self, qp: u8) -> Self {
         self.qp = qp::QpControl::new(qp);
         self
+    }
+
+    /// 与发送端共用协商后的上限。
+    #[must_use]
+    pub fn from_plan(plan: SessionPlan) -> Self {
+        let config = plan.sender();
+        let mut encoder = Self::new(config.fps).with_policy(&config.policy);
+        encoder.resolution = plan.resolution();
+        encoder
     }
 
     /// 按内容策略设 QP 上限和大帧时限（见 [`ContentPolicy`]）。
@@ -1859,8 +1870,8 @@ impl H264Encoder {
         self.timing = EncodeTiming::default();
         self.last_budget = budget;
         let size = match input {
-            // CPU 画面：按发送端定的比例和控制端窗口算编码尺寸（见 peerdesk_core::scale::encode_size）
-            Input::Rgb(screen) => encode_size(
+            // CPU 画面：与采集端共用同一份尺寸规则
+            Input::Rgb(screen) => self.resolution.size(
                 (screen.width(), screen.height()),
                 self.scale_permille,
                 self.view,
@@ -1868,7 +1879,10 @@ impl H264Encoder {
             // 显卡画面：采集端已经按编码尺寸准备好了
             Input::Gpu(frame) => frame.size(),
             // 内容描述：和 CPU 画面一样按比例和窗口算
-            Input::Described(content) => encode_size(content.size, self.scale_permille, self.view),
+            Input::Described(content) => {
+                self.resolution
+                    .size(content.size, self.scale_permille, self.view)
+            }
         };
         // 按“上一次编出来的尺寸”判断，和用的是硬件还是软件编码器无关
         let fresh = self.encoded_size != Some(size);
@@ -2654,6 +2668,13 @@ impl VideoEncoder for H264Encoder {
             self.resize_reason = Some("编码分辨率变了");
         }
         self.scale_permille = permille;
+    }
+
+    fn set_resolution(&mut self, resolution: Resolution) {
+        if resolution != self.resolution && self.encoded_size.is_some() {
+            self.resize_reason = Some("输出分辨率请求变了");
+        }
+        self.resolution = resolution;
     }
 
     fn set_view(&mut self, view: Option<(u16, u16)>) {
@@ -3604,6 +3625,30 @@ mod tests {
             poll_error: true,
             drop_keys: 0,
         }))
+    }
+
+    #[test]
+    fn session_plan_respects_the_same_bounds_in_capture_and_software() {
+        use peerdesk_core::media::{encode_job, MediaSender, SenderConfig};
+        use peerdesk_core::policy::presentation::{Devices, Presentation, Resolution};
+        use peerdesk_core::Time;
+        let request = Presentation {
+            resolution: Resolution::bounds(160, 96).unwrap(),
+            ..Presentation::default()
+        };
+        let plan = request
+            .plan(SenderConfig::default(), None, Devices::default())
+            .unwrap();
+        let mut tx = MediaSender::detached_with_plan(plan, Codec::H264);
+        let mut encoder = H264Encoder::from_plan(plan).with_hardware(fake_none);
+        tx.set_view(Some((80, 48)));
+        let job = tx.start_frame(Time::ZERO, 2000);
+        let (encoded, _) =
+            encode_job(&mut encoder, &job, &Frame::rgb(picture(320, 192)), true).unwrap();
+        let output = encoded.unwrap();
+        let (header, _) = FrameHeader::parse(&output.payload).unwrap();
+        assert_eq!(tx.encode_size((320, 192)), (160, 96));
+        assert_eq!((header.width, header.height), (160, 96));
     }
 
     /// 原尺寸时不看控制端窗口（控制端显卡缩放，文字最清楚）；按比例缩小时再放进窗口；尺寸真的变了才出关键帧。

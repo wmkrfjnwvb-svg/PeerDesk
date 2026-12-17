@@ -994,3 +994,139 @@ fn sustained_motion_reserves_the_price_of_real_frames_instead_of_waiting_for_dou
     assert!(!price.backlogged);
     assert_eq!(tx.fps(), 360, "没有排队依据时不能把估价当硬上限");
 }
+
+fn motion_with_reports(fresh: bool, pressure: u32) -> MediaSender {
+    let mut tx = MediaSender::detached(
+        SenderConfig {
+            fps: 360,
+            policy: ContentPolicy::GAME,
+            ..SenderConfig::default()
+        },
+        Codec::H264,
+    );
+    tx.set_fec(Fec::Rs);
+    tx.set_reports(true);
+    let mut job = tx.start_frame(Time::ZERO, 50_000);
+    assert_eq!(job.control.phase, control::Phase::FirstPicture);
+    for id in 1..=4 {
+        let key = id == 1;
+        if !key {
+            let at = Time(u64::from(id) * 30_000);
+            tx.screen_changed(at);
+            let preview = tx.frame_control(at);
+            job = tx.start_frame(at, 50_000);
+            assert_eq!(job.control, preview);
+            assert_eq!(job.control.phase, control::Phase::Changed);
+            let sample = job.service.unwrap();
+            assert!(sample.queue_sampled());
+            assert_eq!(sample.queue_full(), pressure >= 50_000);
+            job.rate_bps = 16_790_400;
+            job.budget = 23_484;
+            tx.set_encode_timing(
+                7000,
+                &crate::video::EncodeTiming {
+                    qp_cap: Some(30),
+                    ..Default::default()
+                },
+            );
+        }
+        let frame = closed_service_payload(if key { 512 } else { 28582 }, key, 30);
+        let at = job.started.plus(7000);
+        let packets = tx.finish_frame(at, &job, Some(frame), false).unwrap();
+        tx.on_packet_sent(at.plus(1), id, packets.first().unwrap());
+        if fresh || key {
+            let message = encode_feedback_v2(
+                &Feedback {
+                    floor: id,
+                    delivered: (1 << id) - 1,
+                    queue_delay_us: pressure,
+                    ..Default::default()
+                },
+                &[],
+                Some(&ArrivalReport {
+                    base_seq: id,
+                    arrivals: vec![Some(at.plus(10_000))],
+                }),
+            );
+            tx.on_feedback_datagram(at.plus(20_000), &message).unwrap();
+        }
+    }
+    tx
+}
+
+#[test]
+fn sustained_motion_needs_new_queue_evidence_before_slowing_the_source() {
+    let mut repeated = motion_with_reports(false, 50_000);
+    assert_eq!(repeated.fps(), 360, "同一份反馈不能证明队列一直满");
+    assert!(repeated.frame_control(Time(150_000)).price.is_some());
+    repeated.delivery_path_changed(Time(155_000));
+    assert_eq!(repeated.frame_control(Time(156_000)).price, None);
+    let quiet = motion_with_reports(true, 49_999);
+    assert_eq!(quiet.fps(), 360);
+    assert_eq!(
+        quiet
+            .frame_control(Time(120_000 + crate::scale::IDLE_AFTER_US))
+            .price,
+        None
+    );
+    let congested = motion_with_reports(true, 50_000);
+    assert_eq!(congested.fps(), 240, "有新反馈时一次只退一档");
+}
+
+#[test]
+fn sustained_motion_never_splices_a_running_job_across_paths() {
+    let mut tx = motion_with_reports(true, 0);
+    for id in 0..4 {
+        let at = Time(160_000 + id * 20_000);
+        tx.screen_changed(at);
+        let mut job = tx.start_frame(at, 50_000);
+        if id == 0 {
+            assert!(job.control.price.is_some());
+            tx.delivery_path_changed(at.plus(1));
+        }
+        job.budget = 24_000;
+        let frame = closed_service_payload(26_000, false, 30);
+        tx.set_encode_timing(
+            7000,
+            &crate::video::EncodeTiming {
+                qp_cap: Some(30),
+                ..Default::default()
+            },
+        );
+        tx.finish_frame(at.plus(7000), &job, Some(frame), false)
+            .unwrap();
+        assert_eq!(
+            tx.frame_control(at.plus(8_000)).price.is_some(),
+            id == 3,
+            "换路后只记录完整的开编周期 {id}"
+        );
+    }
+}
+
+#[test]
+fn phase_separates_key_confirmation_new_input_and_background_work() {
+    use control::Phase;
+    let mut tx = motion_with_reports(true, 0);
+    let at = Time(160_000);
+    assert_eq!(tx.frame_control(at).phase, Phase::Idle);
+    tx.refine = true;
+    assert_eq!(tx.frame_control(at).phase, Phase::Refinement);
+    tx.set_view(Some((1920, 1080)));
+    assert_eq!(tx.frame_control(at).phase, Phase::Refresh);
+    tx.screen_changed(at);
+    let control = tx.frame_control(at);
+    assert_eq!(control.phase, Phase::Changed);
+    assert_eq!(control.fps(), tx.fps());
+    assert!(control.can_trim());
+    let job = tx.start_frame(at, 50_000);
+    assert_eq!(job.control, control);
+    tx.finish_frame(
+        at.plus(7000),
+        &job,
+        Some(closed_service_payload(18_000, true, 30)),
+        false,
+    )
+    .unwrap();
+    assert_eq!(tx.frame_control(at.plus(8000)).phase, Phase::Recovery);
+    assert!(tx.frame_control(at.plus(8000)).price.is_none());
+}

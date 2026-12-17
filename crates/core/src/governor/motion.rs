@@ -45,11 +45,17 @@ pub(super) struct History {
     allowance: u64,
     rates: u64,
     queued: u32,
+    first_report: Option<Time>,
     pub price: Option<Price>,
 }
 
 impl History {
-    fn add(&mut self, cost: FrameCost, rate_bps: u64) -> Option<Price> {
+    pub(super) fn expired(&self, now: Time) -> bool {
+        self.last
+            .is_some_and(|at| now.since(at) >= crate::scale::IDLE_AFTER_US)
+    }
+
+    fn add(&mut self, cost: FrameCost, rate_bps: u64, renewed: bool) -> Option<Price> {
         self.count += 1;
         self.bytes = self
             .bytes
@@ -64,13 +70,14 @@ impl History {
         let sustainable = self.rates / self.bytes.saturating_mul(8);
         let price = Price {
             bytes: self.bytes,
-            backlogged: self.queued == self.count,
+            backlogged: renewed && self.queued == self.count,
             allowance: self.allowance,
             affordable_fps: u32::try_from(sustainable).unwrap_or(u32::MAX),
         };
         self.price = Some(price);
         self.count = 0;
         self.queued = 0;
+        self.first_report = None;
         self.bytes = 0;
         self.allowance = 0;
         self.rates = 0;
@@ -84,11 +91,7 @@ impl History {
         encoded: &EncodedFrame,
     ) -> Option<Price> {
         let basis = Basis::from_output(cost, encoded);
-        if self.basis != basis
-            || self
-                .last
-                .is_some_and(|at| job.started.since(at) >= crate::scale::IDLE_AFTER_US)
-        {
+        if self.basis != basis || self.expired(job.started) {
             *self = Self::default();
         }
         self.basis = basis;
@@ -98,12 +101,13 @@ impl History {
             *self = Self::default();
             return None;
         }
-        if job
+        let reported = job
             .service
-            .is_some_and(|s| s.queue_sampled() && s.queue_full())
-        {
+            .and_then(crate::media::ServiceBudget::pressure_at);
+        let renewed = reported.is_some_and(|at| {
             self.queued += 1;
-        }
-        self.add(cost, job.rate_bps)
+            at > *self.first_report.get_or_insert(at)
+        });
+        self.add(cost, job.rate_bps, renewed)
     }
 }

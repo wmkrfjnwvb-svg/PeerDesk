@@ -292,6 +292,11 @@ impl Network {
         }
     }
 
+    /// 同一份反馈即使跨多个采集时点也只算一次证据。
+    pub(super) fn queue_observed_at(&self) -> Option<Time> {
+        self.last.filter(|_| self.queue_sampled()).map(|(at, _)| at)
+    }
+
     pub fn observed_before(&self, start: Option<Time>) -> bool {
         matches!((self.last, start), (Some((received, _)), Some(at)) if received < at)
     }

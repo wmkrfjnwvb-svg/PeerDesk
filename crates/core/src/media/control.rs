@@ -1,0 +1,62 @@
+//! 同一次开编使用的会话偏好、运行阶段和成本依据。读取不推进时钟或消费任何通知。
+use super::{MediaSender, Resolution, Time};
+use crate::governor::{FpsLimits, Price};
+use crate::policy::Scene;
+
+/// 本端正在处理的需求。发出、收到和真正展示有各自的回执，阶段不代表画面已清晰。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    FirstPicture,
+    Recovery,
+    Changed,
+    Refresh,
+    Refinement,
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameControl {
+    pub scene: Scene,
+    pub resolution: Resolution,
+    pub phase: Phase,
+    pub ceiling_fps: u32,
+    pub limits: FpsLimits,
+    pub price: Option<Price>,
+}
+
+impl FrameControl {
+    #[must_use]
+    pub fn fps(self) -> u32 {
+        self.limits.cpu_fps.min(self.limits.fit_fps)
+    }
+
+    pub(super) fn can_trim(self) -> bool {
+        self.scene.continuous() && self.phase == Phase::Changed && self.price.is_some()
+    }
+}
+
+impl MediaSender {
+    fn phase(&self) -> Phase {
+        let demand = self.frame_demand(self.input_since.is_some());
+        match demand {
+            _ if self.last_frame == 0 => Phase::FirstPicture,
+            _ if self.key_pending() || demand.loss_notice => Phase::Recovery,
+            _ if demand.changed => Phase::Changed,
+            _ if demand.refresh.view || demand.refresh.restore => Phase::Refresh,
+            _ if demand.encoder => Phase::Refinement,
+            _ => Phase::Idle,
+        }
+    }
+
+    #[must_use]
+    pub fn frame_control(&self, now: Time) -> FrameControl {
+        FrameControl {
+            phase: self.phase(),
+            scene: self.cfg.policy.scene,
+            ceiling_fps: self.cfg.fps.max(1),
+            limits: self.governor.limits(),
+            resolution: self.resolution,
+            price: self.governor.recent_price(now),
+        }
+    }
+}

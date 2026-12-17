@@ -287,6 +287,8 @@ mod tests {
 
     fn job() -> FrameJob {
         FrameJob {
+            control: MediaSender::detached(Default::default(), peerdesk_core::video::Codec::H264)
+                .frame_control(Time::ZERO),
             frame_id: 7,
             budget: 40_000,
             delayed_window: None,

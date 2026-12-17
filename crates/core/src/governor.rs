@@ -116,6 +116,7 @@ pub struct FpsGovernor {
     calm_since: Option<Time>,
     cadence: Cadence,
     motion: motion::History,
+    same_path: bool,
     /// 正在编的这一帧什么时候开始的（[`Self::on_start`]）。
     frame_start: Option<Time>,
     /// 从什么时候起帧率已经在最低档、编出来的帧还是装不进预算（再往下只能降分辨率，见 [`Self::overflowing_for`]）。
@@ -152,6 +153,7 @@ impl FpsGovernor {
             calm_since: None,
             cadence: Cadence::default(),
             motion: motion::History::default(),
+            same_path: false,
             frame_start: None,
             overflow_since: None,
             change: None,
@@ -182,6 +184,7 @@ impl FpsGovernor {
     /// 开始编一帧（帧间隔从这里算）。
     pub const fn on_start(&mut self, now: Time) {
         self.frame_start = Some(now);
+        self.same_path = true;
     }
 
     /// 编完一帧：`encode_us` 是编码用的时间（不知道时给 0），`hardware` 是不是硬件编码，
@@ -223,18 +226,27 @@ impl FpsGovernor {
         cost: FrameCost,
         encoded: &crate::video::EncodedFrame,
     ) {
-        let price = self.motion.observe(job, cost, encoded);
+        let price = if self.same_path {
+            self.motion.observe(job, cost, encoded)
+        } else {
+            None
+        };
         self.settle(now, cost, price);
     }
 
     pub(crate) fn forget_motion(&mut self) {
         self.motion = motion::History::default();
+        self.same_path = false;
     }
 
     /// 连续发布的成本只是估计。没有网络压力的证据时不改变节奏。
     #[must_use]
     pub const fn price(&self) -> Option<Price> {
         self.motion.price
+    }
+
+    pub(crate) fn recent_price(&self, now: Time) -> Option<Price> {
+        self.price().filter(|_| !self.motion.expired(now))
     }
 
     fn on_publication(&mut self, now: Time, cost: FrameCost) -> u32 {
@@ -256,8 +268,7 @@ impl FpsGovernor {
             && price.is_some_and(|p| p.backlogged && p.affordable_fps < quoted)
         {
             // 已有整组超支和排队证据。最多降一个档位，再按新间隔重新定价。
-            self.strained = DOWN_AFTER - 1;
-            self.over_budget(now, quoted, cost);
+            self.over_budget(now, quoted, cost, true);
             self.forget_motion();
         } else {
             self.on_fit(now, quoted, cost);
@@ -318,7 +329,7 @@ impl FpsGovernor {
     fn on_fit(&mut self, now: Time, quoted: u32, cost: FrameCost) {
         let fit = cost.fit(self.scene, self.quality_limit);
         if fit == Fit::Strained {
-            self.over_budget(now, quoted, cost);
+            self.over_budget(now, quoted, cost, false);
             return;
         }
         self.strained = 0;
@@ -342,14 +353,14 @@ impl FpsGovernor {
         }
     }
 
-    fn over_budget(&mut self, now: Time, quoted: u32, cost: FrameCost) {
+    fn over_budget(&mut self, now: Time, quoted: u32, cost: FrameCost, confirmed: bool) {
         self.calm_since = None;
         let next = self.step_from(quoted, false);
         if next == quoted {
             self.overflow_since.get_or_insert(now);
         }
         self.strained = self.strained.saturating_add(1);
-        if self.strained < DOWN_AFTER {
+        if !confirmed && self.strained < DOWN_AFTER {
             return;
         }
         self.strained = 0;

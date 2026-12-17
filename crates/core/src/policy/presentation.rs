@@ -1,5 +1,5 @@
 //! 会话请求在创建发送端之前和宿主上限合并。运行中的 CPU、网络和在途限制仍由发送端裁决。
-use super::ContentPolicy;
+use super::{ContentPolicy, Scene};
 use crate::media::SenderConfig;
 use crate::scale;
 use std::num::NonZeroU16;
@@ -67,6 +67,84 @@ impl Resolution {
     }
 }
 
+/// 三个环节只接受显式的本机或对端能力。未知保持空缺。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Devices {
+    pub capture: Option<NonZeroU16>,
+    pub decode: Option<NonZeroU16>,
+    pub display: Option<NonZeroU16>,
+}
+
+impl Devices {
+    fn constrain(self, ceiling: u32) -> u32 {
+        [self.capture, self.decode, self.display]
+            .into_iter()
+            .flatten()
+            .fold(ceiling, |fps, limit| fps.min(u32::from(limit.get())))
+    }
+}
+
+/// 保留原始请求和裁决结果。编码端和发送端使用同一个值创建。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionPlan {
+    config: SenderConfig,
+    request: Presentation,
+    devices: Devices,
+}
+
+impl SessionPlan {
+    #[must_use]
+    pub const fn sender(self) -> SenderConfig {
+        self.config
+    }
+    #[must_use]
+    pub const fn resolution(self) -> Resolution {
+        self.request.resolution
+    }
+    #[must_use]
+    pub const fn request(self) -> Presentation {
+        self.request
+    }
+    #[must_use]
+    pub const fn devices(self) -> Devices {
+        self.devices
+    }
+}
+
+impl Presentation {
+    #[must_use]
+    pub fn plan(
+        self,
+        host: SenderConfig,
+        scene: Option<Scene>,
+        devices: Devices,
+    ) -> Option<SessionPlan> {
+        if host.fps == 0 || host.min_bps > host.max_bps {
+            return None;
+        }
+        let mut config = self.negotiate(host)?;
+        config.fps = devices.constrain(config.fps);
+        // 独立画质选择只提供质量和码率。节奏、过期和场景语义仍由会话决定。
+        let mut policy = host.policy;
+        if let Some(scene) = scene.filter(|&s| s != host.policy.scene) {
+            let preset = scene.preset();
+            policy.scene = scene;
+            policy.name = preset.name;
+            policy.fps_steps = preset.fps_steps;
+        }
+        if let Some(quality) = self.quality {
+            policy.max_qp = policy.max_qp.min(quality.max_qp);
+            policy.start_bps = config.start_bps;
+            policy.max_bps = config.max_bps;
+        }
+        config.policy = policy;
+        Some(SessionPlan {
+            config,
+            request: self,
+            devices,
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +210,87 @@ mod tests {
         assert_eq!(Resolution::Native.size(native, 500, view), (1920, 1080));
         assert_eq!(Resolution::FitView.size(native, 1000, view), (1280, 720));
         assert_eq!(Resolution::FitView.size(native, 1000, None), native);
+    }
+    #[test]
+    fn an_explicit_scene_survives_individual_controls_and_device_limits() {
+        let host = SenderConfig {
+            fps: 360,
+            ..SenderConfig::default()
+        };
+        let intent = Presentation {
+            target_fps: NonZeroU16::new(240),
+            quality: Some(ContentPolicy {
+                max_qp: 27,
+                ..ContentPolicy::OFFICE
+            }),
+            resolution: Resolution::bounds(1920, 1080).unwrap(),
+        };
+        let plan = intent
+            .plan(
+                host,
+                Some(Scene::Game),
+                Devices {
+                    capture: NonZeroU16::new(165),
+                    decode: NonZeroU16::new(144),
+                    display: NonZeroU16::new(240),
+                },
+            )
+            .unwrap();
+        assert_eq!(plan.sender().fps, 144);
+        assert_eq!(plan.sender().policy.scene, Scene::Game);
+        assert_eq!(plan.sender().policy.max_qp, 27);
+        assert_eq!(plan.resolution(), intent.resolution);
+        assert_eq!(plan.request(), intent);
+    }
+
+    #[test]
+    fn caller_quality_preserves_custom_host_cadence_and_unconfirmed_devices() {
+        let host = SenderConfig {
+            fps: 144,
+            policy: ContentPolicy {
+                max_qp: 32,
+                fps_steps: &[144, 48, 12],
+                ..ContentPolicy::DESIGN
+            },
+            ..SenderConfig::default()
+        };
+        let request = Presentation {
+            quality: Some(ContentPolicy::GAME),
+            ..Presentation::default()
+        };
+        let plan = request.plan(host, None, Devices::default()).unwrap();
+        assert_eq!(plan.sender().policy, host.policy);
+        assert_eq!(plan.devices(), Devices::default());
+        assert_eq!(plan.sender().fps, 144);
+        for (scene, preset) in [
+            (Scene::Office, ContentPolicy::OFFICE),
+            (Scene::Game, ContentPolicy::GAME),
+            (Scene::Video, ContentPolicy::VIDEO),
+            (Scene::Design, ContentPolicy::DESIGN),
+        ] {
+            let plan = Presentation::default()
+                .plan(SenderConfig::default(), Some(scene), Devices::default())
+                .unwrap();
+            assert_eq!(plan.sender().policy, preset);
+        }
+    }
+
+    #[test]
+    fn invalid_limits_cannot_form_a_plan() {
+        let request = Presentation::default();
+        let host = SenderConfig::default();
+        assert!(request
+            .plan(SenderConfig { fps: 0, ..host }, None, Devices::default())
+            .is_none());
+        assert!(request
+            .plan(
+                SenderConfig {
+                    min_bps: host.max_bps + 1,
+                    ..host
+                },
+                None,
+                Devices::default()
+            )
+            .is_none());
     }
 }
