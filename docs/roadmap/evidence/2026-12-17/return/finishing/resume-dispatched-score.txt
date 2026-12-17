@@ -1,0 +1,3 @@
+ms24-08519-resume-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1 rate_p50_kbps 7062 → 6968
+ms24-08519-resume-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1 rate_time_p50_kbps 7062 → 6986
+19bf9756a1d5f68e ms24-08519-resume-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1，退 2，进 6

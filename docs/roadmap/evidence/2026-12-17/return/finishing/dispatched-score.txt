@@ -1,0 +1,2 @@
+e7fdfdd1dd60cbcd ms24-08519-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1，退 0，进 2
+sent_bytes 改善，可扩大验证。未启动其他仿真。

@@ -1,0 +1,2 @@
+events 20477 20477 4930132 repair.evidence 27
+detail rage=Ahead high=Some(978) reported_us=None reason=Schedule rage=Ahead high=Some(978) reported_us=None reason=TooEarly
