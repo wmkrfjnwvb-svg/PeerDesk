@@ -1,31 +1,105 @@
 //! 接收端 CPU 服务压力模型，不代表经过设备校准的耗时分布。
-//! L1 RGB 解码任务按 max(floor, wall) 计费一次。
+//! 固定下界取 max(floor, wall)。回放为每个任务读取一次历史计时，实际耗时另记。
 use peerdesk_core::Time;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::num::NonZeroU64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DecodeTime {
     #[default]
     Zero,
     Fixed {
-        floor_us: std::num::NonZeroU64,
+        floor_us: NonZeroU64,
     },
+    Trace(ServiceTrace),
 }
+
+/// 序号从 1 开始，按解码线程取件顺序编号，不依赖会话帧号。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceTrace {
+    default_us: NonZeroU64,
+    charges: BTreeMap<NonZeroU64, NonZeroU64>,
+}
+
+impl ServiceTrace {
+    fn parse(text: &str) -> Option<Self> {
+        let (base, entries) = text.split_once('/')?;
+        let default_us = base.parse().ok()?;
+        let mut charges = BTreeMap::new();
+        for entry in entries.split(',') {
+            let (index, duration) = entry.split_once(':')?;
+            if charges
+                .insert(index.parse().ok()?, duration.parse().ok()?)
+                .is_some()
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            default_us,
+            charges,
+        })
+    }
+    fn name(&self) -> String {
+        let items = self
+            .charges
+            .iter()
+            .map(|(n, us)| format!("{n}:{us}"))
+            .collect::<Vec<_>>();
+        format!("trace/{}/{}", self.default_us, items.join(","))
+    }
+}
+
 impl DecodeTime {
     pub fn fixed(floor_us: u64) -> Option<Self> {
-        std::num::NonZeroU64::new(floor_us).map(|floor_us| Self::Fixed { floor_us })
+        NonZeroU64::new(floor_us).map(|floor_us| Self::Fixed { floor_us })
     }
-    pub fn name(self) -> String {
+    pub fn name(&self) -> String {
         match self {
             Self::Zero => "zero".to_owned(),
             Self::Fixed { floor_us } => format!("fixed/{floor_us}"),
+            Self::Trace(profile) => profile.name(),
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
         if text == "zero" {
             Some(Self::Zero)
+        } else if let Some(profile) = text.strip_prefix("trace/") {
+            ServiceTrace::parse(profile).map(Self::Trace)
         } else {
             Self::fixed(text.strip_prefix("fixed/")?.parse().ok()?)
+        }
+    }
+
+    pub(crate) fn clock(&self) -> Option<Clock> {
+        match self {
+            Self::Zero => None,
+            Self::Fixed { floor_us } => Some(Clock::Measured(*floor_us)),
+            Self::Trace(profile) => Some(Clock::Replay {
+                profile: profile.clone(),
+                started: 0,
+            }),
+        }
+    }
+}
+
+pub(crate) enum Clock {
+    Measured(NonZeroU64),
+    Replay { profile: ServiceTrace, started: u64 },
+}
+
+impl Clock {
+    pub(crate) fn charge(&mut self, wall_us: u64) -> u64 {
+        match self {
+            Self::Measured(lower) => wall_us.max(lower.get()),
+            Self::Replay { profile, started } => {
+                *started = started.saturating_add(1);
+                NonZeroU64::new(*started)
+                    .and_then(|n| profile.charges.get(&n))
+                    .unwrap_or(&profile.default_us)
+                    .get()
+            }
         }
     }
 }
@@ -100,5 +174,42 @@ impl DecodeSummary {
             )?;
         }
         out.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_service_trace_uses_ordered_overrides_without_charging_wall_twice() {
+        let trace = DecodeTime::parse("trace/50013/3:150703,1:800").unwrap();
+        assert_eq!(trace.name(), "trace/50013/1:800,3:150703");
+        let mut clock = trace.clock().unwrap();
+        let values = [300_000, 150_000, 1, 13].map(|us| clock.charge(us));
+        assert_eq!(values, [800, 50_013, 150_703, 50_013]);
+        let mut independent = trace.clock().unwrap();
+        assert_eq!(independent.charge(5), 800);
+        let mut measured = DecodeTime::fixed(50_013).unwrap().clock().unwrap();
+        assert_eq!(measured.charge(80_000), 80_000);
+        assert_eq!(measured.charge(100), 50_013);
+    }
+
+    #[test]
+    fn decode_service_trace_rejects_ambiguous_or_zero_service() {
+        for text in [
+            "trace/1",
+            "trace/50013/",
+            "trace/0/1:1",
+            "trace/1/0:1",
+            "trace/1/1:0",
+            "trace/1/1:400,1:200",
+            "trace/1/2:200,",
+            "trace/1/3",
+            "trace/1/x:3000",
+            "trace/1/1:18446744073709551616",
+        ] {
+            assert!(DecodeTime::parse(text).is_none(), "{text}");
+        }
     }
 }

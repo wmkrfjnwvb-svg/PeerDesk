@@ -426,7 +426,7 @@ fn failed_and_no_picture_decode_jobs_keep_service_time_without_ready() {
         Box::new(ErrorThenNoPicture {
             calls: Arc::clone(&calls),
         }),
-        std::num::NonZeroU64::new(FLOOR_US).unwrap(),
+        s.decode_time.clock().unwrap(),
     ));
     let source = source(&mut pair);
     let mut seq = 0;
@@ -595,6 +595,13 @@ fn stage_timing_belongs_to_the_world_and_requires_an_actual_decode_clock() {
     assert!(
         world::from_text(&input.replace("decode_time fixed/50013", "decode_time zero")).is_err()
     );
+    let mut low_tier = timed.clone();
+    low_tier.codec = CodecKind::Tile;
+    assert!(world::to_text(&low_tier).is_err());
+    assert!(world::from_text(&input.replace("codec h264", "codec tile")).is_err());
+    low_tier.decode_time = decode_time::DecodeTime::Zero;
+    low_tier.stage_timing = false;
+    assert!(world::to_text(&low_tier).is_ok());
     let mut no_clock = timed;
     no_clock.decode_time = decode_time::DecodeTime::Zero;
     assert!(world::to_text(&no_clock).is_err());
@@ -756,4 +763,35 @@ fn stage_timing_combines_an_ordinary_report_and_accounts_only_the_extra_bytes() 
     ));
     assert_eq!(pair.decode_summary.receipts.len(), 1);
     assert_eq!(pair.tx.last_observation().unwrap().feedback.floor, 1);
+}
+
+#[test]
+fn decode_service_trace_replays_the_charge_by_worker_order_and_keeps_wall_separate() {
+    use crate::world;
+    let plain = world::to_text(&scenario(decode_time::DecodeTime::Zero)).unwrap();
+    let input = format!("{plain}decode_time trace/50013/1:150703,3:100000\n");
+    let timed = world::from_text(&input).unwrap();
+    assert!(world::to_text(&timed)
+        .unwrap()
+        .contains("decode_time trace/50013/1:150703,3:100000\n"));
+    let (mut pair, mut net, mut encoder) = initialize(&timed);
+    let input = source(&mut pair);
+    frame(
+        &mut pair,
+        &mut net,
+        &mut encoder,
+        input,
+        FrameDelivery {
+            captured: 1_000,
+            assembled: 10_000,
+            key: true,
+        },
+        &mut 0,
+    );
+    let r = &pair.decode_summary.records[0];
+    assert_eq!((r.charged_us, r.ready), (150_703, Time(160_703)));
+    pump_to(&mut pair, &mut net, Time(160_702));
+    assert!(pair.first_picture.is_none());
+    pump_to(&mut pair, &mut net, Time(160_703));
+    assert_eq!(pair.first_picture, Some(160_703));
 }

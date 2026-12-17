@@ -451,12 +451,12 @@ impl<'a> Pair<'a> {
             ),
             None => (MediaSender::new(cfg, encoder), Encoding::Inline),
         };
-        let (mut rx, decoding) = match (inline, s.decode_time) {
-            (Some(decoder), decode_time::DecodeTime::Fixed { floor_us }) => (
+        let (mut rx, decoding) = match (inline, s.decode_time.clock()) {
+            (Some(decoder), Some(clock)) => (
                 MediaReceiver::detached(Time::ZERO, cfg.deadline_us),
-                Some(decode_clock::Decoder::new(decoder, floor_us)),
+                Some(decode_clock::Decoder::new(decoder, clock)),
             ),
-            (Some(decoder), decode_time::DecodeTime::Zero) => (
+            (Some(decoder), None) => (
                 MediaReceiver::new(Time::ZERO, cfg.deadline_us, decoder),
                 None,
             ),
