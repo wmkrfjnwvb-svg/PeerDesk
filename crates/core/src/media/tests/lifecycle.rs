@@ -1358,3 +1358,42 @@ fn motion_quote_prices_the_existing_header_once_including_a_full_last_symbol() {
     job.service = None;
     assert!(job.motion_quote().is_none());
 }
+
+#[test]
+fn motion_supply_matches_the_source_wake_after_release_without_applying_a_second_limit() {
+    let mut tx = motion_with_reports(true, 0);
+    let mut start = Time(150_000);
+    for _ in 0..4 {
+        tx.screen_changed(start);
+        let _ = tx.request_frame(start, true, false, false);
+        let mut job = tx.start_frame(start, 50_000);
+        job.rate_bps = 16_790_400;
+        job.budget = 23_484;
+        let time = crate::video::EncodeTiming {
+            qp_cap: Some(30),
+            ..Default::default()
+        };
+        tx.set_encode_timing(7_371, &time);
+        let _ = tx.request_frame(start.plus(5_554), true, true, false);
+        tx.finish_frame(
+            start.plus(7_371),
+            &job,
+            Some(closed_service_payload(22_123, false, 30)),
+            false,
+        )
+        .unwrap();
+        start = start.plus(8_331);
+    }
+    tx.screen_changed(start);
+    let preview = tx.frame_control(start);
+    let supply = preview.supply.unwrap();
+    assert_eq!(supply.cycles, 4);
+    assert_eq!(supply.occupied_us, 7000 + 3 * 7371);
+    assert_eq!(supply.next_source_us, 23000 + 3 * 960);
+    assert_eq!(supply.admission_us, 0);
+    assert_eq!(preview.fps(), 360);
+    assert_eq!(tx.start_frame(start, 50_000).control, preview);
+    tx.delivery_path_changed(start.plus(1));
+    tx.screen_changed(start.plus(2));
+    assert!(tx.frame_control(start.plus(2)).supply.is_none());
+}

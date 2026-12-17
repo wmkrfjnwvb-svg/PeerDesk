@@ -12,8 +12,10 @@
 
 mod cadence;
 mod motion;
+mod supply;
 pub(crate) use motion::MotionSample;
 pub use motion::Price;
+pub use supply::MotionSupply;
 
 use self::cadence::Cadence;
 use crate::cpu::{CpuOveruse, Verdict};
@@ -225,13 +227,21 @@ impl FpsGovernor {
     pub(crate) fn publish(&mut self, now: Time, sample: Option<MotionSample>, cost: FrameCost) {
         let price = if self.same_path {
             if self.scene.continuous() {
-                self.forecast.observe(sample, cost, self.max_fps);
+                self.forecast.published(now, sample, cost, self.max_fps);
             }
             self.motion.observe(sample, cost)
         } else {
             None
         };
         self.settle(now, cost, price);
+    }
+
+    pub(crate) fn capture_ready(&mut self, now: Time, changed: bool) {
+        self.forecast.clock.ready(now, changed);
+    }
+
+    pub(crate) fn motion_supply(&self, now: Time) -> Option<MotionSupply> {
+        self.forecast.clock.sample(now)
     }
 
     pub(crate) fn forget_motion(&mut self) {
@@ -451,6 +461,52 @@ mod tests {
             key: false,
         };
         g.publish(started.plus(4100), Some(sample), cost);
+    }
+
+    #[test]
+    fn motion_supply_counts_each_source_wake_once_without_setting_a_second_limit() {
+        let mut g = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
+        for t in [0, 8331, 16662, 24993] {
+            publish_motion(&mut g, t, 15_000, 16_000);
+            if t < 24993 {
+                assert!(g.motion_supply(Time(t + 4100)).is_none());
+            }
+            // 第一次采集已到点，下一次才获准，无论查询几次都只收一次。
+            g.capture_ready(Time(t + 5554), true);
+            g.capture_ready(Time(t + 7000), true);
+        }
+        let witness = g.motion_supply(Time(30_000)).unwrap();
+        assert_eq!(witness.cycles, 3);
+        assert_eq!(witness.occupied_us, 12_300);
+        assert_eq!(witness.next_source_us, 4_362);
+        assert_eq!(witness.admission_us, 8_331);
+        assert_eq!(witness.opportunity_fps(), 180);
+        assert_eq!(witness.started_fps(), 120);
+        assert_eq!(g.motion_supply(Time(30_000)), Some(witness));
+        assert!(g.price().is_none());
+        assert_eq!(g.fps(), 360);
+        assert_eq!(g.motion_supply(Time(500_000)), None);
+        g.forget_motion();
+        assert_eq!(g.motion_supply(Time(31_000)), None);
+    }
+
+    #[test]
+    fn motion_supply_does_not_invent_a_capture_between_publications() {
+        let mut g = FpsGovernor::with_policy(240, &ContentPolicy::GAME);
+        for t in [0, 8000, 16000, 24000] {
+            publish_motion(&mut g, t, 15_000, 16_000);
+        }
+        assert_eq!(g.motion_supply(Time(30_000)), None);
+        for t in [32000, 40000, 48000] {
+            g.capture_ready(Time(t), true);
+            publish_motion(&mut g, t, 15_000, 16_000);
+        }
+        assert_eq!(
+            g.motion_supply(Time(54_000)).unwrap().opportunity_fps(),
+            125
+        );
+        g.capture_ready(Time(55_000), false);
+        assert_eq!(g.motion_supply(Time(56_000)), None);
     }
 
     #[test]

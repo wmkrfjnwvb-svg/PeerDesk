@@ -25,6 +25,8 @@ pub struct FrameControl {
     pub price: Option<Price>,
     /// 同尺寸、同软编画质上限的下一帧原片估价。整组实际开销仍按 price 结算。
     pub predicted_bytes: Option<u64>,
+    /// 仅使用此前同一编码条件下真实发生的采集机会和开编记录。
+    pub supply: Option<crate::governor::MotionSupply>,
 }
 
 impl FrameControl {
@@ -55,13 +57,16 @@ impl MediaSender {
     pub fn frame_control(&self, now: Time) -> FrameControl {
         let phase = self.phase();
         let scene = self.cfg.policy.scene;
-        let predicted_bytes = if phase == Phase::Changed
+        let (predicted_bytes, supply) = if phase == Phase::Changed
             && scene.continuous()
             && self.refresh == super::Refresh::default()
         {
-            self.governor.forecast(now)
+            (
+                self.governor.forecast(now),
+                self.governor.motion_supply(now),
+            )
         } else {
-            None
+            (None, None)
         };
         FrameControl {
             phase,
@@ -71,6 +76,7 @@ impl MediaSender {
             resolution: self.resolution,
             price: self.governor.recent_price(now),
             predicted_bytes,
+            supply,
         }
     }
 }

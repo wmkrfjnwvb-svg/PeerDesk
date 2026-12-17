@@ -112,11 +112,25 @@ impl MotionSample {
 /// 使用采集上限作为时标，不能用实际编码帧率反过来划分采集间隔。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Forecast {
+    pub(super) clock: super::supply::Clock,
     last: Option<(Time, Basis)>,
     by_interval: std::collections::BTreeMap<u64, (Time, u64)>,
 }
 
 impl Forecast {
+    pub(super) fn published(
+        &mut self,
+        released: Time,
+        sample: Option<MotionSample>,
+        cost: FrameCost,
+        fps: u32,
+    ) {
+        self.observe(sample, cost, fps);
+        if let Some((start, _)) = self.last {
+            self.clock.published(start, released);
+        }
+    }
+
     fn interval(&self, now: Time, fps: u32) -> Option<u64> {
         let elapsed = now.since(self.last?.0);
         if elapsed >= crate::scale::IDLE_AFTER_US {
@@ -142,6 +156,7 @@ impl Forecast {
             .retain(|_, (at, _)| now.since(*at) < crate::scale::IDLE_AFTER_US);
         if self.last.is_some_and(|(_, previous)| previous != basis) {
             self.by_interval.clear();
+            self.clock.clear();
         } else if let Some(periods) = self.interval(now, fps) {
             let actual = u64::try_from(cost.size).unwrap_or(u64::MAX);
             let entry = self.by_interval.entry(periods).or_insert((now, actual));

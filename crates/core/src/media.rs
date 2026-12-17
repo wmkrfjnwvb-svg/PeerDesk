@@ -1592,6 +1592,7 @@ impl MediaSender {
     ) -> Opportunity {
         if !encoding {
             self.touch(now);
+            self.governor.capture_ready(now, self.input_since.is_some());
         }
         let state = Opportunity {
             wanted,
