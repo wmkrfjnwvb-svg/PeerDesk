@@ -1,0 +1,2 @@
+events 81965 81993 2785041 pacer.dispatch NA
+detail rate_bps=49290000 queued_bytes=28227 target_bps=21000000 rate_bps=49290000 queued_bytes=28099 target_bps=21000000

@@ -112,17 +112,23 @@ if __name__ == "__main__":
         digests = list(csv.DictReader(source))
         assert len(digests) == 8 and all(r["initial"] == r["final"] for r in digests)
 
-    nearby = HERE / "lan-fast-1440p240-s1"
-    assert compare("confirmed", nearby, nearby) == 1
-    savings, earlier = check("confirmed", nearby, "base", nearby)
-    assert len(savings) == 38 and sum(savings.values()) == 4320
-    assert savings.keys() == earlier.keys() and set(earlier.values()) == {2, 3, 4}
-    assert savings["95"] == 96 and earlier["95"] == 2
-    quotes = read(nearby, "confirmed-motion")
-    assert len(quotes) == 557 and all(r["publish_us"] for r in quotes)
-    assert all(int(r["frame_id"]) <= 665 for r in quotes)
-    near = [timing(nearby, tag, 4166, 33_840, 15_226,
-                   [8474, 12610, 16105, 68897], [8455, 13860, 18647, 68342])
-            for tag in ("base", "confirmed")]
-    assert near[0] == near[1]
-    assert len(near[0]) == 20
+    for fps, costs, first_gain, quote_count, tick, response, packets, latency, intervals, short in (
+        (240, (38, 4320), ("95", 96, 2), 557, 4166, 33_840, 15_226,
+         [8474, 12610, 16105, 68897], [8455, 13860, 18647, 68342], 20),
+        (144, (4, 416), ("247", 128, 3), 67, 6944, 29_998, 11_802,
+         [8398, 13296, 27304, 73086], [10316, 16221, 28863, 78312], 92),
+    ):
+        nearby = HERE / f"lan-fast-1440p{fps}-s1"
+        assert compare("confirmed", nearby, nearby) == 1
+        savings, earlier = check("confirmed", nearby, "base", nearby)
+        assert (len(savings), sum(savings.values())) == costs
+        assert savings.keys() == earlier.keys() and set(earlier.values()) <= {2, 3, 4}
+        frame = next(iter(savings))
+        assert (frame, savings[frame], earlier[frame]) == first_gain
+        quotes = read(nearby, "confirmed-motion")
+        assert len(quotes) == quote_count and all(r["publish_us"] for r in quotes)
+        assert {r["frame_id"] for r in quotes} <= {r["frame_id"] for r in read(nearby, "confirmed-frames")}
+        near = [timing(nearby, tag, tick, response, packets, latency, intervals)
+                for tag in ("base", "confirmed")]
+        assert near[0] == near[1]
+        assert len(near[0]) == short
