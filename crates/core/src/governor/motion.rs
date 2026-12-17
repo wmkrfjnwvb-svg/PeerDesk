@@ -85,10 +85,7 @@ impl History {
             *self = Self::default();
             return None;
         };
-        let basis = Basis {
-            dimensions: sample.dimensions,
-            cap: sample.cap,
-        };
+        let basis = sample.basis();
         if self.basis != Some(basis) || self.expired(sample.started) {
             *self = Self::default();
         }
@@ -99,5 +96,176 @@ impl History {
             at > *self.first_report.get_or_insert(at)
         });
         self.add(cost, sample.rate_bps, renewed)
+    }
+}
+
+impl MotionSample {
+    fn basis(self) -> Basis {
+        Basis {
+            dimensions: self.dimensions,
+            cap: self.cap,
+        }
+    }
+}
+
+/// 同一采集间隔的原片报价。收支窗口只看连续超支，这里也保留付得起的样本。
+/// 使用采集上限作为时标，不能用实际编码帧率反过来划分采集间隔。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Forecast {
+    last: Option<(Time, Basis)>,
+    by_interval: std::collections::BTreeMap<u64, (Time, u64)>,
+}
+
+impl Forecast {
+    fn interval(&self, now: Time, fps: u32) -> Option<u64> {
+        let elapsed = now.since(self.last?.0);
+        if elapsed >= crate::scale::IDLE_AFTER_US {
+            return None;
+        }
+        let periods = (elapsed * u64::from(fps) + 500_000) / 1_000_000;
+        (periods > 0).then_some(periods)
+    }
+
+    pub(super) fn lookup(&self, now: Time, fps: u32) -> Option<u64> {
+        let (at, bytes) = *self.by_interval.get(&self.interval(now, fps)?)?;
+        (now.since(at) < crate::scale::IDLE_AFTER_US).then_some(bytes)
+    }
+
+    pub(super) fn observe(&mut self, sample: Option<MotionSample>, cost: FrameCost, fps: u32) {
+        let Some(sample) = sample.filter(|_| cost.size > 0 && cost.budget > 0) else {
+            *self = Self::default();
+            return;
+        };
+        let now = sample.started;
+        let basis = sample.basis();
+        self.by_interval
+            .retain(|_, (at, _)| now.since(*at) < crate::scale::IDLE_AFTER_US);
+        if self.last.is_some_and(|(_, previous)| previous != basis) {
+            self.by_interval.clear();
+        } else if let Some(periods) = self.interval(now, fps) {
+            let actual = u64::try_from(cost.size).unwrap_or(u64::MAX);
+            let entry = self.by_interval.entry(periods).or_insert((now, actual));
+            *entry = (now, approach(entry.1, actual));
+        }
+        self.last = Some((now, basis));
+    }
+}
+
+// 与帧份额的间隔平滑一致，差值向新样本靠近四分之一。
+fn approach(old: u64, actual: u64) -> u64 {
+    let delta = old.abs_diff(actual).div_ceil(4);
+    match actual.cmp(&old) {
+        std::cmp::Ordering::Equal => old,
+        std::cmp::Ordering::Less => old - delta,
+        std::cmp::Ordering::Greater => old + delta,
+    }
+}
+
+#[cfg(test)]
+mod forecast_tests {
+    use super::*;
+
+    fn sample(us: u64) -> MotionSample {
+        MotionSample {
+            started: Time(us),
+            dimensions: (1920, 1080),
+            cap: 30,
+            rate_bps: 5_000_000,
+            pressure_at: None,
+        }
+    }
+
+    fn cost(size: usize) -> FrameCost {
+        FrameCost {
+            encode_us: 5000,
+            hardware: false,
+            size,
+            budget: 12_000,
+            qp: Some(30),
+            qp_cap: Some(30),
+            key: false,
+        }
+    }
+
+    #[test]
+    fn forecast_groups_capture_spacing_even_when_the_cost_fits() {
+        let mut prices = Forecast::default();
+        assert_eq!(prices.lookup(Time(0), 100), None);
+        prices.observe(Some(sample(0)), cost(13_000), 100);
+        prices.observe(Some(sample(20_000)), cost(10_000), 100);
+        assert_eq!(prices.interval(Time(24_999), 100), None);
+        assert_eq!(prices.interval(Time(25_000), 100), Some(1));
+        assert_eq!(prices.lookup(Time(34_999), 100), None);
+        assert_eq!(prices.lookup(Time(35_000), 100), Some(10_000));
+        assert_eq!(prices.lookup(Time(44_999), 100), Some(10_000));
+        assert_eq!(prices.lookup(Time(45_000), 100), None);
+        prices.observe(Some(sample(40_000)), cost(9995), 100);
+        assert_eq!(prices.lookup(Time(60_000), 100), Some(9998));
+        prices.observe(Some(sample(60_000)), cost(9998), 100);
+        assert_eq!(prices.lookup(Time(80_000), 100), Some(9998));
+    }
+
+    #[test]
+    fn forecast_rejects_an_old_interval_inside_a_fresh_series() {
+        use crate::scale::IDLE_AFTER_US;
+        let mut prices = Forecast::default();
+        prices.observe(Some(sample(0)), cost(16_000), 100);
+        prices.observe(Some(sample(20_000)), cost(14_000), 100);
+        prices.observe(Some(sample(IDLE_AFTER_US)), cost(10_000), 100);
+        let end = Time(20_000 + IDLE_AFTER_US);
+        assert_eq!(prices.lookup(Time(end.0 - 1), 100), Some(14_000));
+        assert_eq!(prices.lookup(end, 100), None);
+        prices.observe(Some(sample(end.0)), cost(7000), 100);
+        assert_eq!(prices.lookup(end.plus(20_000), 100), Some(7000));
+        assert_eq!(prices.interval(end.plus(IDLE_AFTER_US), 100), None);
+        assert_eq!(prices.interval(end.plus(IDLE_AFTER_US - 1), 100), Some(50));
+    }
+
+    #[test]
+    fn forecast_accepts_a_one_byte_sample_and_budget() {
+        let mut prices = Forecast::default();
+        let smallest = FrameCost {
+            budget: 1,
+            ..cost(1)
+        };
+        prices.observe(Some(sample(0)), smallest, 100);
+        prices.observe(Some(sample(10_000)), smallest, 100);
+        assert_eq!(prices.lookup(Time(20_000), 100), Some(1));
+    }
+
+    #[test]
+    fn forecast_invalidates_incompatible_costs_before_training_again() {
+        for (next, actual) in [
+            (None, cost(10_000)),
+            (Some(sample(40_000)), cost(0)),
+            (
+                Some(sample(40_000)),
+                FrameCost {
+                    budget: 0,
+                    ..cost(7000)
+                },
+            ),
+            (
+                Some(MotionSample {
+                    cap: 31,
+                    ..sample(40_000)
+                }),
+                cost(7500),
+            ),
+            (
+                Some(MotionSample {
+                    dimensions: (1280, 720),
+                    ..sample(40_000)
+                }),
+                cost(7500),
+            ),
+        ] {
+            let mut prices = Forecast::default();
+            prices.observe(Some(sample(0)), cost(15_000), 100);
+            prices.observe(Some(sample(20_000)), cost(10_000), 100);
+            assert_eq!(prices.lookup(Time(40_000), 100), Some(10_000));
+            prices.observe(next, actual, 100);
+            assert!(prices.by_interval.is_empty());
+        }
     }
 }

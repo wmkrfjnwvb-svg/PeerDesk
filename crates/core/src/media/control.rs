@@ -23,6 +23,8 @@ pub struct FrameControl {
     pub ceiling_fps: u32,
     pub limits: FpsLimits,
     pub price: Option<Price>,
+    /// 同尺寸、同软编画质上限的下一帧原片估价。整组实际开销仍按 price 结算。
+    pub predicted_bytes: Option<u64>,
 }
 
 impl FrameControl {
@@ -51,13 +53,24 @@ impl MediaSender {
 
     #[must_use]
     pub fn frame_control(&self, now: Time) -> FrameControl {
+        let phase = self.phase();
+        let scene = self.cfg.policy.scene;
+        let predicted_bytes = if phase == Phase::Changed
+            && scene.continuous()
+            && self.refresh == super::Refresh::default()
+        {
+            self.governor.forecast(now)
+        } else {
+            None
+        };
         FrameControl {
-            phase: self.phase(),
-            scene: self.cfg.policy.scene,
+            phase,
+            scene,
             ceiling_fps: self.cfg.fps.max(1),
             limits: self.governor.limits(),
             resolution: self.resolution,
             price: self.governor.recent_price(now),
+            predicted_bytes,
         }
     }
 }

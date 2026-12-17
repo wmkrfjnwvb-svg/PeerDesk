@@ -1241,3 +1241,39 @@ fn sustained_motion_keeps_a_one_byte_quote_but_expires_on_zero_or_invalid_eviden
         assert_eq!(tx.frame_control(at.plus(1000)).price, expected);
     }
 }
+
+#[test]
+fn a_motion_forecast_is_only_for_the_next_change_on_the_same_path() {
+    let mut tx = motion_with_reports(true, 0);
+    let now = Time(150_000);
+    let idle = tx.frame_control(now);
+    assert_eq!(idle.predicted_bytes, None);
+    tx.screen_changed(now);
+    let changed = tx.frame_control(now);
+    assert_eq!(
+        changed.predicted_bytes,
+        Some(changed.price.unwrap().bytes / 3)
+    );
+    let job = tx.start_frame(now, 50_000);
+    assert_eq!(job.control.predicted_bytes, changed.predicted_bytes);
+    tx.delivery_path_changed(now.plus(1));
+    assert_eq!(tx.frame_control(now.plus(2)).predicted_bytes, None);
+}
+
+#[test]
+fn motion_forecast_does_not_price_a_view_change_or_office_input() {
+    for office in [true, false] {
+        let mut tx = motion_with_reports(true, 0);
+        let now = Time(151_000);
+        tx.screen_changed(now);
+        assert!(tx.frame_control(now).predicted_bytes.is_some());
+        if office {
+            tx.cfg.policy = ContentPolicy::OFFICE;
+        } else {
+            tx.set_view(Some((1920, 1080)));
+        }
+        let snapshot = tx.frame_control(now);
+        assert!(snapshot.price.is_some());
+        assert_eq!(snapshot.predicted_bytes, None);
+    }
+}

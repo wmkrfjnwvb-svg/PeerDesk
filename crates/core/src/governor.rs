@@ -117,6 +117,7 @@ pub struct FpsGovernor {
     calm_since: Option<Time>,
     cadence: Cadence,
     motion: motion::History,
+    forecast: motion::Forecast,
     same_path: bool,
     /// 正在编的这一帧什么时候开始的（[`Self::on_start`]）。
     frame_start: Option<Time>,
@@ -154,6 +155,7 @@ impl FpsGovernor {
             calm_since: None,
             cadence: Cadence::default(),
             motion: motion::History::default(),
+            forecast: motion::Forecast::default(),
             same_path: false,
             frame_start: None,
             overflow_since: None,
@@ -222,6 +224,9 @@ impl FpsGovernor {
 
     pub(crate) fn publish(&mut self, now: Time, sample: Option<MotionSample>, cost: FrameCost) {
         let price = if self.same_path {
+            if self.scene.continuous() {
+                self.forecast.observe(sample, cost, self.max_fps);
+            }
             self.motion.observe(sample, cost)
         } else {
             None
@@ -231,6 +236,7 @@ impl FpsGovernor {
 
     pub(crate) fn forget_motion(&mut self) {
         self.motion = motion::History::default();
+        self.forecast = motion::Forecast::default();
         self.same_path = false;
     }
 
@@ -242,6 +248,15 @@ impl FpsGovernor {
 
     pub(crate) fn recent_price(&self, now: Time) -> Option<Price> {
         self.price().filter(|_| !self.motion.expired(now))
+    }
+
+    pub(crate) fn forecast(&self, now: Time) -> Option<u64> {
+        let batch = self.recent_price(now)?;
+        Some(
+            self.forecast
+                .lookup(now, self.max_fps)
+                .unwrap_or_else(|| batch.bytes.div_ceil(u64::from(DOWN_AFTER))),
+        )
     }
 
     fn on_publication(&mut self, now: Time, cost: FrameCost) -> u32 {
@@ -415,6 +430,47 @@ impl FpsGovernor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn publish_motion(g: &mut FpsGovernor, us: u64, bytes: usize, budget: usize) {
+        let started = Time(us);
+        g.on_start(started);
+        let sample = MotionSample {
+            started,
+            dimensions: (2560, 1440),
+            cap: 30,
+            rate_bps: 16_790_400,
+            pressure_at: None,
+        };
+        let cost = FrameCost {
+            encode_us: 4100,
+            hardware: false,
+            size: bytes,
+            budget,
+            qp: Some(30),
+            qp_cap: Some(30),
+            key: false,
+        };
+        g.publish(started.plus(4100), Some(sample), cost);
+    }
+
+    #[test]
+    fn forecast_distinguishes_capture_intervals_without_spending_the_quote() {
+        let mut g = FpsGovernor::with_policy(360, &ContentPolicy::GAME);
+        publish_motion(&mut g, 0, 26_000, 16_000);
+        publish_motion(&mut g, 5554, 22_000, 16_000);
+        assert_eq!(g.forecast(Time(13885)), None);
+        publish_motion(&mut g, 13885, 25_000, 16_000);
+        let price = g.price().unwrap();
+        assert_eq!(price.bytes, 73_000);
+        assert_eq!(g.forecast(Time(19439)), Some(22_000));
+        assert_eq!(g.forecast(Time(22216)), Some(25_000));
+        assert_eq!(g.forecast(Time(24993)), Some(24_334));
+        assert_eq!(g.forecast(Time(19439)), Some(22_000));
+        assert_eq!(g.price(), Some(price));
+        publish_motion(&mut g, 19439, 23_001, 16_000);
+        assert_eq!(g.forecast(Time(24993)), Some(22_251));
+        assert_eq!(g.forecast(Time(519439)), None);
+    }
 
     #[test]
     fn supply_snapshot_keeps_both_limits_and_does_not_consume_events() {
