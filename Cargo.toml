@@ -64,3 +64,10 @@ panic = "abort"
 strip = true
 debug = false
 incremental = false
+
+# 实时画面处理必须在下一次采集前完成。只对像素转换与软件编解码优先优化速度。
+[profile.release.package.peerdesk-media]
+opt-level = 3
+
+[profile.release.package.openh264-sys2]
+opt-level = 3
