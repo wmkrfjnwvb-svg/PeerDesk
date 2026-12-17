@@ -5,7 +5,7 @@ import hashlib
 import math
 import re
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 
 ROOT = Path(__file__).resolve().parent
 CLOCKS = re.compile(rb"\b(setup|first|retry|verify)_us=(\d+)")
@@ -61,7 +61,7 @@ def session(folder, names, count):
 
 
 def colors():
-    for tag in ("ref3", "packed-z", "final"):
+    for tag in ("ref3", "packed-z", "final", "rerun"):
         trials = rows(ROOT / f"{tag}-rgb.csv")
         ids = [(int(r["frame"]), int(r["trial"])) for r in trials]
         assert ids == [(i, j) for i in range(69, 115) for j in range(1, 5)]
@@ -69,13 +69,45 @@ def colors():
                    for (i, j), r in zip(ids, trials, strict=True))
         old, new = ([int(r[k]) for r in trials] for k in ("before_ns", "after_ns"))
         print(tag, "颜色转换纳秒", stats(old), stats(new))
-        if tag == "final":
-            assert all(b < a for a, b in zip(old, new))
+        if tag in {"final", "rerun"}:
+            assert stats(old)[2] > stats(new)[2]
+            if tag == "final":
+                assert all(b < a for a, b in zip(old, new))
             assert stats(new)[2] < 1_000_000_000 / 144
         else:
             assert stats(new)[2] > 1_000_000_000 / 144
 
 
+def startup():
+    folder = ROOT / "startup"
+    records = rows(folder / "tables.csv")
+    actual = {}
+    with gzip.open(ROOT.parent / "return/base-frames.csv.gz", "rt", encoding="utf8") as source:
+        frames = list(csv.DictReader(source))
+    first = next(f for f in frames if float(f["luma_psnr_db"]) >= 36)
+    assert first["shown_us"] == "3133440" and first["frame_id"] == "15"
+    order = "base1 combined1 combined2 base2 combined3 base3 base4 combined4".split()
+    assert [r["test"] for r in records] == order
+    executables = {r["test"]: r["batch"] for r in rows(ROOT / "tables.csv")}
+    for record in records:
+        name = record["test"]
+        assert record["batch"] == executables[name[:-1]]
+        assert record["world"] == "e7fdfdd1dd60cbcd"
+        assert all(record[k] == records[0][k] for k in TABLES)
+        summary, values = cost(folder, record)
+        assert len(values) == len(frames) == 27
+        actual[name] = summary, values
+    for i in range(1, 5):
+        a, b = (actual[f"{label}{i}"] for label in ("base", "combined"))
+        assert a[0] == b[0]
+        assert all(x > y for x, y in zip(a[1], b[1], strict=True))
+    for label in ("base", "combined"):
+        runs = [actual[f"{label}{i}"][1] for i in range(1, 5)]
+        print(label, "四次回放首帧、前 15 帧和 27 帧编码累计微秒的中位数",
+              [median(sum(r[:n]) for r in runs) for n in (1, 15, 27)])
+
+
 if __name__ == "__main__":
     colors()
-    session(ROOT, ["base", "speed", "simd"], 713)
+    session(ROOT, ["base", "speed", "simd", "combined", "assembled"], 713)
+    startup()
