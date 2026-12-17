@@ -229,6 +229,7 @@ mod tests {
             height: 1170,
             key_reason: "控制端窗口大小变了",
             qp: Some(31),
+            qp_cap: None,
             filler_bytes: 500,
             budget_bytes: 200 * 1024,
             set_failures: 1,
