@@ -1322,56 +1322,121 @@ fn motion_forecast_does_not_price_a_view_change_or_office_input() {
     }
 }
 
+fn motion_receipt(mask: u32, loss: u16, queue: u32, delay: u64) -> (MediaSender, FrameJob) {
+    let mut tx = motion_with_reports(false, 0);
+    let at = Time(160_000);
+    tx.screen_changed(at);
+    let mut job = tx.start_frame(at, 50_000);
+    job.budget = 22_000;
+    assert_eq!(job.service.unwrap().pending(), PendingReference::Earlier);
+    assert!(job.control.predicted_bytes.is_some());
+    job.service.as_mut().unwrap().link_bps = 8_000_000;
+    job.interval_us = 10_000;
+    let feedback = encode_feedback_v2(
+        &Feedback {
+            floor: 4,
+            delivered: mask,
+            queue_delay_us: queue,
+            loss_permille: loss,
+            ..Default::default()
+        },
+        &[],
+        Some(&ArrivalReport {
+            base_seq: 2,
+            arrivals: vec![Some(Time(80_000)), Some(Time(110_000)), Some(Time(140_000))],
+        }),
+    );
+    tx.on_feedback_datagram(at.plus(delay), &feedback).unwrap();
+    (tx, job)
+}
+
+fn publish_motion(mut tx: MediaSender, job: FrameJob, elapsed: u64, len: usize) -> Vec<Outgoing> {
+    tx.set_encode_timing(
+        elapsed,
+        &crate::video::EncodeTiming {
+            qp_cap: Some(30),
+            ..Default::default()
+        },
+    );
+    let frame = closed_service_payload(len, false, 30);
+    tx.finish_frame(job.started.plus(elapsed), &job, Some(frame), false)
+        .unwrap()
+}
+
 #[test]
 fn motion_settled_during_encode_can_trim_only_when_the_whole_chain_arrived() {
     // 7,376 B 加上 7 份原片头与 2 个校验恰好占用 10,000 B。
-    for (mask, loss, queue, delay, predicted, width) in [
-        (15, 0, 0, 1_000, 7_377, 1130),
-        (15, 0, 0, 1_000, 7_376, 1162),
-        (15, 0, 0, 0, 7_377, 1162),
-        (13, 0, 0, 1_000, 7_377, 1162),
-        (11, 0, 0, 1_000, 7_377, 1162),
-        (15, 1, 0, 1_000, 7_377, 1162),
-        (15, 0, 7_999, 1_000, 7_377, 1130),
-        (15, 0, 8_000, 1_000, 7_377, 1162),
+    for (mask, loss, queue, delay, elapsed, predicted, width) in [
+        (15, 0, 0, 1_000, 2_000, 7_377, 1130),
+        (15, 0, 0, 1_000, 2_000, 7_376, 1162),
+        (15, 0, 0, 0, 2_000, 7_377, 1162),
+        (13, 0, 0, 1_000, 2_000, 7_377, 1162),
+        (11, 0, 0, 1_000, 2_000, 7_377, 1162),
+        (15, 1, 0, 1_000, 2_000, 7_377, 1162),
+        (15, 0, 7_999, 1_000, 2_000, 7_377, 1130),
+        (15, 0, 8_000, 1_000, 2_000, 7_377, 1162),
+        // 第 78 帧的情形。开编报价到期，只能按本轮收齐的证据再核对填充。
+        (15, 0, 0, 8_000, 10_000, 7_377, 1130),
+        (15, 0, 0, 10_000, 12_000, 7_377, 1130),
+        (15, 0, 0, 10_000, 12_000, 7_376, 1162),
+        (13, 0, 0, 10_000, 12_000, 7_377, 1162),
+        (15, 1, 0, 10_000, 12_000, 7_377, 1162),
+        (15, 0, 8_000, 10_000, 12_000, 7_377, 1162),
+        (15, 0, 0, 10_000, 20_000, 7_377, 1162),
+        (15, 0, 0, 0, 12_000, 7_377, 1162),
     ] {
-        let mut tx = motion_with_reports(false, 0);
-        let at = Time(160_000);
-        tx.screen_changed(at);
-        let mut job = tx.start_frame(at, 50_000);
-        job.budget = 22_000;
-        assert_eq!(job.service.unwrap().pending(), PendingReference::Earlier);
-        assert!(job.control.predicted_bytes.is_some());
-        job.service.as_mut().unwrap().link_bps = 8_000_000;
-        job.interval_us = 10_000;
+        let (tx, mut job) = motion_receipt(mask, loss, queue, delay);
         job.control.predicted_bytes = Some(predicted);
-        let feedback = encode_feedback_v2(
-            &Feedback {
-                floor: 4,
-                delivered: mask,
-                queue_delay_us: queue,
-                loss_permille: loss,
-                ..Default::default()
-            },
-            &[],
-            Some(&ArrivalReport {
-                base_seq: 2,
-                arrivals: vec![Some(Time(80_000)), Some(Time(110_000)), Some(Time(140_000))],
-            }),
-        );
-        tx.on_feedback_datagram(at.plus(delay), &feedback).unwrap();
-        tx.set_encode_timing(
-            2_000,
-            &crate::video::EncodeTiming {
-                qp_cap: Some(30),
-                ..Default::default()
-            },
-        );
-        let frame = closed_service_payload(24_776, false, 30);
-        let packets = tx
-            .finish_frame(at.plus(2_000), &job, Some(frame), false)
-            .unwrap();
+        let packets = publish_motion(tx, job, elapsed, 24_776);
         assert_eq!(packets.len(), 26);
+        assert_eq!(
+            packets[0].body.len(),
+            width + crate::proto::VIDEO_HEADER_LEN,
+            "mask={mask}, loss={loss}, queue={queue}, delay={delay}, elapsed={elapsed}, predicted={predicted}"
+        );
+    }
+}
+
+#[test]
+fn expired_motion_uses_the_current_protection_and_the_actual_wire_length() {
+    // 22 个原片及 4 个校验，含外层头恰好 30,280 B。再加一字节才跨过窗口。
+    for (bytes, changed, width) in [
+        (24_776, false, 1162),
+        (24_777, false, 1130),
+        (24_777, true, 1162),
+    ] {
+        let (mut tx, mut job) = motion_receipt(15, 0, 0, 9_000);
+        let path = tx.path_budget(job.started.plus(9_000));
+        let us = (30_280_u64 * 8_000_000).div_ceil(path.rate_bps);
+        assert!(us > 9_000);
+        assert_eq!(path.bytes_in(us), 30_280);
+        job.interval_us = us;
+        job.control.predicted_bytes = Some(24_777);
+        job.service.as_mut().unwrap().link_bps = path.rate_bps;
+        if changed {
+            tx.set_profile(Profile::CELLULAR);
+            assert_ne!(job.protection.0, tx.fec_permille());
+        }
+        let packets = publish_motion(tx, job, us, bytes);
+        assert_eq!(packets.len(), if changed { 27 } else { 26 });
+        assert_eq!(
+            packets[0].body.len(),
+            width + crate::proto::VIDEO_HEADER_LEN
+        );
+    }
+}
+
+#[test]
+fn expired_motion_keeps_its_tail_when_an_old_retry_is_still_unreported() {
+    for (retried, width) in [(false, 1130), (true, 1162)] {
+        let (mut tx, mut job) = motion_receipt(15, 0, 0, 10_000);
+        job.control.predicted_bytes = Some(7_377);
+        if retried {
+            let mut copy = tx.recent.back().unwrap().packets[0].clone();
+            copy.kind = PacketKind::Retransmit;
+            tx.on_packet_sent(job.started.plus(10_001), 5, &copy);
+        }
+        let packets = publish_motion(tx, job, 12_000, 24_776);
         assert_eq!(
             packets[0].body.len(),
             width + crate::proto::VIDEO_HEADER_LEN

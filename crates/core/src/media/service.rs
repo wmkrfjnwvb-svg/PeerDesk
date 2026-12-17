@@ -81,13 +81,12 @@ pub struct ServiceBudget {
     accelerating: bool,
     repair_pending: bool,
     pub(super) has_input: bool,
-    sample: QueueSample,
-    observed_at: Option<Time>,
+    /// 排队样本的接收时刻和来源成对出现。
+    sample: Option<(Time, QueueSample)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueSample {
-    Empty,
     PartialOriginal,
     BeforePrevious,
     Other,
@@ -122,29 +121,58 @@ impl super::FrameJob {
 }
 
 impl MediaSender {
-    // 编码与反馈并行。只撤销已经明确交付的旧参考阻塞，仍按开编时的预算与时限结算。
+    // 只判断可否缩短校验填充。编码仍按开编时的净预算结算。
     pub(super) fn motion_clear(
         &self,
         job: &super::FrameJob,
         service: ServiceBudget,
         now: Time,
+        payload: usize,
     ) -> bool {
+        let elapsed = now.since(job.started);
         let Some(first) = service.earliest_ancestor else {
-            return true;
+            return service.queue_us.saturating_add(elapsed) < job.interval_us;
         };
-        job.motion_quote()
+        if !job
+            .motion_quote()
             .is_some_and(|q| q.protected > q.available)
-            && self.oldest_unacked().is_none()
-            && self.network.queue_observed_at() > Some(job.started)
-            && self.last_observation().is_some_and(|o| {
-                let report = o.feedback;
-                let mut chain = first..=self.last_frame;
-                report.loss_permille == 0
-                    && u64::from(report.queue_delay_us).saturating_add(now.since(job.started))
-                        < job.interval_us
-                    && !chain.is_empty()
-                    && chain.all(|id| report.confirms(id))
-            })
+        {
+            return false;
+        }
+        let Some(observed) = self.chain_receipt(first, job.started) else {
+            return false;
+        };
+        let path = self.path_budget(now);
+        if elapsed < job.interval_us {
+            return service
+                .queue_us
+                .max(path.queue_us())
+                .saturating_add(elapsed)
+                < job.interval_us;
+        }
+        // 原报价已过期。新回报只允许按当前路径、实际帧长重新核算校验，
+        // 不恢复编码额度，也不允许换用旧的冗余率。
+        if service.fec_permille != self.fec_permille()
+            || self.repair_pending(PendingReference::Drained)
+        {
+            return false;
+        }
+        let left = job.interval_us.saturating_sub(path.queue_us());
+        now.since(observed) < left
+            && service
+                .packet_cost(payload)
+                .is_some_and(|cost| cost.protected > path.bytes_in(left))
+    }
+
+    fn chain_receipt(&self, first: u32, started: Time) -> Option<Time> {
+        let observed = self.network.queue_observed_at()?;
+        if observed <= started || self.oldest_unacked().is_some() {
+            return None;
+        }
+        let report = self.last_observation()?.feedback;
+        let mut chain = first..=self.last_frame;
+        (report.loss_permille == 0 && !chain.is_empty() && chain.all(|id| report.confirms(id)))
+            .then_some(observed)
     }
 }
 
@@ -183,17 +211,19 @@ impl ServiceBudget {
     /// 上次反馈中存在能与实际发包匹配的正向到达记录。
     #[must_use]
     pub const fn queue_sampled(self) -> bool {
-        !matches!(self.sample, QueueSample::Empty)
+        self.sample.is_some()
     }
 
     pub(crate) fn pressure_at(self) -> Option<Time> {
-        self.observed_at.filter(|_| self.queue_full())
+        let (at, _) = self.sample?;
+        self.queue_full().then_some(at)
     }
 
     /// 排队证据早于上一帧开编，或只覆盖那之前交网的校验。仍照常计入发送预算。
     fn prior_sample(self) -> bool {
         self.pending == PendingReference::Previous
-            && (self.sample == QueueSample::BeforePrevious || self.prior_parity())
+            && (matches!(self.sample, Some((_, QueueSample::BeforePrevious)))
+                || self.prior_parity())
             && self.reserved_bytes == 0
             && !self.repair_pending
     }
@@ -212,7 +242,7 @@ impl ServiceBudget {
     /// 本次排队样本只确认了还在重组的更早参考。
     #[must_use]
     pub fn partial_sample(self) -> bool {
-        self.sample == QueueSample::PartialOriginal
+        matches!(self.sample, Some((_, QueueSample::PartialOriginal)))
     }
 
     /// 沿用当前预算的排队目标。达到目标时开始扣除上一拍多用的细化额度。
@@ -263,12 +293,11 @@ impl ServiceBudget {
     }
 
     /// 鼓励持续变化时少发填充，不能扩大保护承诺、侵占重传或挪用旧的报价。
-    pub(super) fn motion_ready(self, job: &super::FrameJob, now: Time, max: usize) -> bool {
+    pub(super) fn motion_ready(self, job: &super::FrameJob, max: usize) -> bool {
         self.queue_sampled()
             && self.reserved_bytes == 0
             && !self.repair_pending
             && job.protection.1 == 0
-            && self.queue_us.saturating_add(now.since(job.started)) < job.interval_us
             && max == usize::from(self.width.get())
     }
 
@@ -309,11 +338,13 @@ impl MediaSender {
             .saturating_sub(VIDEO_HEADER_LEN + RS_PARITY_PREFIX)
     }
 
-    fn queue_evidence(&self) -> (PendingReference, QueueSample) {
+    fn queue_evidence(&self) -> (PendingReference, Option<(Time, QueueSample)>) {
         let oldest = self.flight.frames().next();
         let pending = PendingReference::from_oldest(oldest, self.last_frame);
+        let Some(at) = self.network.queue_observed_at() else {
+            return (pending, None);
+        };
         let sample = match oldest {
-            _ if !self.network.queue_sampled() => QueueSample::Empty,
             Some(frame)
                 if pending == PendingReference::Partial
                     && self.network.measured_original(frame.id) =>
@@ -321,13 +352,13 @@ impl MediaSender {
                 QueueSample::PartialOriginal
             }
             _ if pending == PendingReference::Previous
-                && self.network.observed_before(self.sent_start) =>
+                && self.sent_start.is_some_and(|start| at < start) =>
             {
                 QueueSample::BeforePrevious
             }
             _ => QueueSample::Other,
         };
-        (pending, sample)
+        (pending, Some((at, sample)))
     }
 
     fn repair_pending(&self, pending: PendingReference) -> bool {
@@ -446,7 +477,6 @@ impl MediaSender {
             pending,
             earliest_ancestor: self.oldest_unacked().filter(|_| pending.has_earlier()),
             sample,
-            observed_at: self.network.queue_observed_at(),
             has_input: self.input_since.is_some(),
             // 已在帧率上限时，不把取整误差当成提速。
             accelerating: plan.interval_us > plan.encoder_interval_us

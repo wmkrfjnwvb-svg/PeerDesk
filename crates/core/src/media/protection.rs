@@ -113,10 +113,9 @@ impl MediaSender {
         // 上一组的结算只能用于同一条件下的下一帧。失效、补清晰和借用任务不参与。
         let max = if job.control.can_trim()
             && self.governor.price().is_some()
-            && job
-                .service
-                .is_some_and(|s| s.motion_ready(job, now, max) && self.motion_clear(job, s, now))
-        {
+            && job.service.is_some_and(|s| {
+                s.motion_ready(job, max) && self.motion_clear(job, s, now, encoded.payload.len())
+            }) {
             motion_width(encoded.payload.len(), max, ratio, job.budget)
         } else {
             max
