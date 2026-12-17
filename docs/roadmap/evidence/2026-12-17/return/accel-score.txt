@@ -1,0 +1,3 @@
+ms24-08519-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1 rate_time_p50_kbps 7114 → 7084
+ms24-08519-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1 frames 27 → 26
+e7fdfdd1dd60cbcd ms24-08519-startup-1440x900-30fps-rtt180-s1-enc150000-max30000000-10s seed=1，退 2，进 4
