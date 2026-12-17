@@ -26,7 +26,7 @@ pub struct Inputs {
     pub fps: u64,
     pub profile: Profile,
     pub feedback: Option<Feedback>,
-    /// 上一帧之前交网的校验已获正向回报，按本地时间消耗的旧排队。
+    /// 先前校验或同源细化已证实的尾部排队，只扣实际经过的本地时间。
     pub(super) prior_age_us: u64,
 }
 

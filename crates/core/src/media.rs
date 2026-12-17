@@ -1435,6 +1435,44 @@ impl MediaSender {
         })
     }
 
+    // 只允许原尺寸静止画面的下一次细化与最后一个符号的回报重叠。
+    // 参考仍未确认。发布下一帧、输入变化或已有修复排队都会撤销资格。
+    fn can_refine_pending(&self, now: Time) -> bool {
+        if !cfg!(feature = "h264-startup-refinement") {
+            return false;
+        }
+        let Some(key) = self.recent.back() else {
+            return false;
+        };
+        let id = key.frame;
+        let demand = self.frame_demand(self.input_since.is_some());
+        if self.codec != Codec::H264
+            || !self.reports
+            || self.fec != Fec::Rs
+            || self.scale.permille() != crate::scale::FULL_PERMILLE
+            || demand
+                != (Demand {
+                    encoder: true,
+                    ..Demand::default()
+                })
+            || id != self.reference.anchor()
+            || !self.flight.protected_progress(id)
+            || self.network.attempts.last_complete(id).is_none()
+        {
+            return false;
+        }
+        let progress = self
+            .flight
+            .frames()
+            .find(|f| f.id == id)
+            .and_then(|f| f.progress);
+        progress.is_some_and(|(at, n)| {
+            now.since(at) < self.rtt_us
+                && usize::from(n) + 1 == key.packets.len()
+                && self.network.attempts.retries(id).all(|r| r.is_some())
+        })
+    }
+
     // 恢复帧的确认只结清恢复本身。第一次提前输入尚未结算时，
     // 后续输入仍允许正常开编，但不能恢复跨帧借用。
     fn borrowed_input(&self) -> Option<&Kept> {
@@ -1500,7 +1538,8 @@ impl MediaSender {
             self.key_pending(),
         );
         state.reference_reserve = recent.reference;
-        state.follow_repair = state.key_pending && self.can_follow_repair(now);
+        state.follow_repair =
+            state.key_pending && (self.can_follow_repair(now) || self.can_refine_pending(now));
         state.input_slot_busy = self.input_slot_busy(now);
         state.awaiting_input_receipt = self.awaiting_input_receipt(now);
         state
@@ -1882,7 +1921,7 @@ impl MediaSender {
             .map(|_| Admission::rate_window(rtt_us, plan.inputs.link_bps));
         FrameJob {
             frame_id: self.last_frame.wrapping_add(1).max(1),
-            budget: plan.frame.bytes,
+            budget: self.refinement_budget(&plan, service),
             delayed_window,
             service: service.filter(|_| delayed_window.is_none()),
             protection: (fec, plan.inputs.feedback.map_or(0, |r| r.loss_permille)),
@@ -2192,10 +2231,22 @@ impl MediaSender {
         // 省下的校验仍为尾片留存，不用它恢复一次突发。
         let reserved = actual.wire_bytes().saturating_add(cost.reference);
         let deferred = std::mem::take(&mut self.deferred);
+        let slow = background.is_some_and(|s| s.overlaps_anchor())
+            && !deferred
+            && !self.encode_hw
+            && encode_us > job.interval_us;
         self.recent.push_back(Kept {
             frame: frame_id,
-            resume: service::Resume::published(job, deferred && background.is_some(), reserved),
-            input: job.frame_input(encoded.key, hint),
+            resume: if slow {
+                service::Resume::SlowRefinement(encoded.qp, job.link_bps)
+            } else {
+                service::Resume::published(job, deferred && background.is_some(), reserved)
+            },
+            input: if slow {
+                FrameInput::SlowRefinement
+            } else {
+                job.frame_input(encoded.key, hint)
+            },
             following: if idle_repair {
                 FollowingCapture::AwaitingReceipt(self.last_frame)
             } else if !encoded.key

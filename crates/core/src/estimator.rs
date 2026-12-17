@@ -746,6 +746,8 @@ pub enum FrameInput {
     Other,
     Changed,
     ChangedAfterExpiry,
+    /// 软件静止细化已经占满当前预算间隔，不能假定其送帧节奏能测出前台容量。
+    SlowRefinement,
 }
 
 /// 码率估计器：产品只有 [`EstimatorKind::FrameV1`]；以后的 AI 模型也实现它，在同一套端到端测试里和它比较。
@@ -762,6 +764,11 @@ pub trait RateEstimator: Send + std::fmt::Debug {
     /// 指定时刻可分配给新画面的目标，读取不推进估计器时钟。
     fn encoding_bps_at(&self, _now: Time) -> u64 {
         self.rate_bps()
+    }
+
+    /// 本次分批报告中，经同一帧收发跨度支持的队列增长上界，按发送端反馈时刻匹配。
+    fn split_tail_us(&self, _at: Time, _frame: u32, _rate: u64) -> u64 {
+        0
     }
 
     /// 切路后，旧对账仍可完成，不能继续授权等待。

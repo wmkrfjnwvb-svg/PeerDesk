@@ -72,6 +72,8 @@ enum Last {
     Regular {
         qp: u8,
         bytes: u64,
+        adjustment: u64,
+        shortfall: u64,
     },
     Step(Calibration),
 }
@@ -111,6 +113,38 @@ impl PathState {
 }
 
 impl History {
+    /// 仅用刚完成的普通单步与其原报价的偏差校准下一次试算。
+    /// 不增加预算，不改变硬性上限，也不越过一个被拒的候选。
+    pub(super) fn corrected(&self, mut choice: qp::Choice, allowance: u64) -> qp::Choice {
+        let Last::Regular { qp, adjustment, .. } = self.last else {
+            return choice;
+        };
+        let Some(step) = &mut choice.step else {
+            return choice;
+        };
+        let (Some(raw), Some(accepted), Some(limit)) =
+            (step.last_bytes, step.accepted_bytes, step.limit)
+        else {
+            return choice;
+        };
+        if qp != step.top || choice.qp != step.floor || step.floor <= qp::MIN_QP {
+            return choice;
+        }
+        if raw > limit || raw <= allowance || accepted > allowance {
+            return choice;
+        }
+        let revised = raw.saturating_sub(adjustment);
+        if revised > allowance || revised <= accepted {
+            return choice;
+        }
+        step.floor -= 1;
+        step.accepted_bytes = Some(revised);
+        step.stop = "calibrated";
+        choice.qp = step.floor;
+        choice.candidate = step.floor;
+        choice
+    }
+
     fn price(&self, choice: qp::Choice, target: u64, path: PathState) -> Option<(u64, u64)> {
         let step = choice.step?;
         step.limit?;
@@ -128,7 +162,7 @@ impl History {
         let center = match &self.last {
             // 连续细化且链路有新证据，用上一帧实际费用校准，预留不低于它。
             // 不把另一段画面在较粗一级倍程的超支当作本次必付费用。
-            Last::Regular { qp, bytes }
+            Last::Regular { qp, bytes, .. }
                 if *qp == step.top && matches!(path, PathState::Tracking) =>
             {
                 let center = raw.midpoint(*bytes);
@@ -158,9 +192,12 @@ impl History {
         bytes: u64,
         area: Option<Area>,
     ) {
-        let previous = match std::mem::take(&mut self.last) {
-            Last::Step(last) => Some(last),
-            Last::Regular { .. } | Last::Empty => None,
+        let (previous, shortfall) = match std::mem::take(&mut self.last) {
+            Last::Step(last) => (Some(last), 0),
+            Last::Regular { qp, shortfall, .. } if choice.step.is_some_and(|s| s.top == qp) => {
+                (None, shortfall)
+            }
+            Last::Regular { .. } | Last::Empty => (None, 0),
         };
         match kind {
             qp::Kind::Key => self.over.fill(0),
@@ -172,7 +209,7 @@ impl History {
                     }
                 }
             }
-            qp::Kind::Refine => self.completed(choice, target, bytes, previous),
+            qp::Kind::Refine => self.completed(choice, target, bytes, previous, shortfall),
         }
     }
 
@@ -182,6 +219,7 @@ impl History {
         target: u64,
         bytes: u64,
         previous: Option<Calibration>,
+        shortfall: u64,
     ) {
         let Some(step) = choice.step.filter(|step| step.floor == choice.qp) else {
             return;
@@ -196,7 +234,21 @@ impl History {
                 *slot = if bytes > limit { bytes } else { 0 };
             }
         } else if bytes <= limit {
-            self.last = Last::Regular { qp, bytes };
+            // 相邻同源单步一高一低时，先抵扣前次低估。一次误差只能影响相邻步骤。
+            let (adjustment, shortfall) = if step.top == qp.saturating_add(1) {
+                (
+                    raw.saturating_sub(bytes).saturating_sub(shortfall) / 2,
+                    bytes.saturating_sub(raw),
+                )
+            } else {
+                (0, 0)
+            };
+            self.last = Last::Regular {
+                qp,
+                bytes,
+                adjustment,
+                shortfall,
+            };
         }
     }
 }
@@ -291,6 +343,51 @@ mod tests {
                 stop: "first_over_budget",
             }),
         }
+    }
+
+    #[test]
+    fn adjust_only_the_adjacent_quote_from_a_completed_single_step() {
+        let mut h = History::default();
+        let mut ask = step(31, 27_195, 174_222);
+        let plan = ask.step.as_mut().unwrap();
+        plan.top = 33;
+        plan.last_bytes = Some(42_949);
+        plan.stop = "budget";
+        assert_eq!(h.corrected(ask, 42_525).qp, 31);
+        let prior = step(33, 11_708, 174_222);
+        h.observe(qp::Kind::Refine, prior, 14_097, 7_821, None);
+        let revised = h.corrected(ask, 42_525);
+        assert_eq!(revised.qp, 30);
+        assert_eq!(revised.step.unwrap().floor, 30);
+        assert_eq!(revised.step.unwrap().accepted_bytes, Some(41_006));
+        assert_eq!(h.corrected(ask, 41_005).qp, 31);
+        let mut capped = ask;
+        capped.step.as_mut().unwrap().limit = Some(42_948);
+        assert_eq!(h.corrected(capped, 42_525).qp, 31);
+        h.observe(qp::Kind::Change, ask, 42_525, 10, None);
+        assert_eq!(h.corrected(ask, 42_525).qp, 31);
+    }
+
+    #[test]
+    fn an_overpriced_step_must_not_hide_the_previous_underestimate() {
+        let mut h = History::default();
+        h.observe(
+            qp::Kind::Refine,
+            step(28, 19201, 174222),
+            29098,
+            31094,
+            None,
+        );
+        h.observe(
+            qp::Kind::Refine,
+            step(27, 21198, 174222),
+            44503,
+            11911,
+            None,
+        );
+        let mut ask = step(26, 23402, 174222);
+        ask.step.as_mut().unwrap().last_bytes = Some(49238);
+        assert_eq!(h.corrected(ask, 44744).qp, 26);
     }
 
     #[test]

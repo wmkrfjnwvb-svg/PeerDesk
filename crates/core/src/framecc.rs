@@ -253,6 +253,7 @@ pub struct FrameCc {
     link_evidence: bool,
     confirm_batches: bool,
     service: service::Service,
+    split_tail: Option<window::SplitTail>,
     paired: corroboration::Corroboration,
     proof_after: Option<Time>,
     last_departure: Option<Time>,
@@ -295,6 +296,7 @@ impl FrameCc {
             link_evidence: false,
             confirm_batches: false,
             service: service::Service::default(),
+            split_tail: None,
             paired: corroboration::Corroboration::Unknown,
             proof_after: None,
             last_departure: None,
@@ -835,6 +837,7 @@ impl RateEstimator for FrameCc {
             self.service.observe(now, packets);
         }
         let closed = self.collect_report(now, packets);
+        self.split_tail = window::SplitTail::measured(&closed, packets, self.jitter_us);
         // 同一报告内仍先采用已经稳定的探测，再依帧号采用刚测完的帧。
         self.finish_probes(now);
         self.apply_frames(closed, rtt_us);
@@ -854,7 +857,14 @@ impl RateEstimator for FrameCc {
         self.finish_probes(now);
     }
 
+    fn split_tail_us(&self, at: Time, frame: u32, rate: u64) -> u64 {
+        self.split_tail
+            .filter(|s| s.at == at && s.frame == frame && s.floor_bps >= rate)
+            .map_or(0, |s| s.stretch_us)
+    }
+
     fn reset_delivery_proof(&mut self, now: Time) {
+        self.split_tail = None;
         self.paired = corroboration::Corroboration::Unknown;
         self.proof_after = Some(now);
     }
@@ -962,6 +972,16 @@ impl FrameCc {
     fn classify_frame(&self, span: &Span, rtt_us: u64) -> Result<Sample, UnusedWhy> {
         let sample = self.classify(span)?;
         let resumed = rtt_us != 0 && span.prior_gap_us.is_some_and(|gap| gap >= rtt_us);
+        // 编码慢于发送且已经间隔一个往返时，单次突发没有发送时钟，
+        // 短于最小接收跨度也不能借节奏器的计划给下一次细化扩容。
+        if resumed
+            && span.input == FrameInput::SlowRefinement
+            && matches!(sample, Sample::AtLeast(_))
+            && Rates::measure(span)
+                .is_some_and(|rates| rates.over_full_span.is_none() && rates.recv_us < MIN_SPAN_US)
+        {
+            return Err(UnusedWhy::ShortSpan);
+        }
         if self.guard_bursts
             && span.input == FrameInput::Changed
             && resumed
@@ -1194,16 +1214,92 @@ mod tests {
 
     // ms-05719/1，反馈 519。用合成 RTT 切分连续发包与沉默一轮的边界。
     fn after_gap(gap: u64, rtt: u64, send_gap: u64, guarded: bool) -> FrameCc {
-        burst_after_gap(gap, rtt, send_gap, guarded, true)
+        burst_after_gap(gap, rtt, send_gap, guarded, FrameInput::Changed)
     }
 
     #[test]
     fn keep_refinement_independent_of_a_resumed_input() {
-        let c = burst_after_gap(549_755, 51_000, 0, true, false);
+        let c = burst_after_gap(549_755, 51_000, 0, true, FrameInput::Other);
         assert_eq!(c.capacity_bps(), 13_111_992);
     }
 
-    fn burst_after_gap(gap: u64, rtt: u64, send_gap: u64, guarded: bool, input: bool) -> FrameCc {
+    #[test]
+    fn a_split_tail_is_limited_to_the_reports_frame_and_supported_rate() {
+        let mut c = FrameCc::new(Profile::WIRELESS, 10_804_064, 100_000, 30_000_000);
+        let mut results = Vec::new();
+        for seq in 0..=21_u32 {
+            let sent = SentPacket {
+                seq,
+                send_time: Time(2_031_348 + u64::from(seq) * 101),
+                size: 1194,
+                kind: PacketKind::Media,
+                frame: Some(9),
+            };
+            c.on_sent(sent.send_time, &sent);
+            results.push(PacketResult {
+                sent,
+                recv_time: Some(Time(2_124_000 + u64::from(seq) * 976)),
+            });
+        }
+        c.on_frame_input(9, FrameInput::SlowRefinement);
+        c.on_frame_packet_count(9, std::num::NonZeroU32::new(22).unwrap());
+        c.jitter_us = 1_390;
+        let first = Time(2_230_243);
+        let last = Time(2_250_844);
+        let mut whole = c.clone();
+        whole.on_report(last, &results, 181_000);
+        assert_eq!(whole.split_tail_us(last, 9, 7_562_844), 0);
+        c.on_report(first, &results[..18], 181_000);
+        assert_eq!(c.split_tail_us(first, 9, 7_562_844), 0);
+        for kind in [
+            PacketKind::Media,
+            PacketKind::Retransmit,
+            PacketKind::Probe(4),
+        ] {
+            let mut mixed = c.clone();
+            let mut extra = results[0];
+            extra.sent.kind = kind;
+            extra.sent.frame = Some(7);
+            let mut tail = results[18..].to_vec();
+            tail.push(extra);
+            mixed.on_report(last, &tail, 181_000);
+            assert_eq!(mixed.split_tail_us(last, 9, 7_562_844), 0);
+        }
+        let mut missing = c.clone();
+        let mut tail = results[18..].to_vec();
+        tail[0].recv_time = None;
+        missing.on_report(last, &tail, 181_000);
+        assert_eq!(missing.split_tail_us(last, 9, 7_562_844), 0);
+        c.on_report(last, &results[18..], 181_000);
+        assert_eq!(c.split_tail_us(last, 9, 7_562_844), 14_205);
+        assert_eq!(c.split_tail_us(last, 9, 10_804_064), 0);
+        assert_eq!(c.split_tail_us(first, 9, 7_562_844), 0);
+        assert_eq!(c.split_tail_us(last, 8, 7_562_844), 0);
+        let mut rerouted = c.clone();
+        rerouted.reset_delivery_proof(last.plus(1));
+        assert_eq!(rerouted.split_tail_us(last, 9, 7_562_844), 0);
+        c.on_report(last.plus(1), &[], 181_000);
+        assert_eq!(c.split_tail_us(last, 9, 7_562_844), 0);
+    }
+
+    #[test]
+    fn slow_refinement_after_a_round_trip_needs_two_clocks_for_a_short_train() {
+        let sample = |gap, send| {
+            burst_after_gap(gap, 180_000, send, false, FrameInput::SlowRefinement).capacity_bps()
+        };
+        assert_eq!(sample(180_000, 0), 8_741_328);
+        assert_eq!(sample(179_999, 0), 13_111_992);
+        assert_eq!(sample(180_000, 100), 8_741_328);
+        assert!(sample(180_000, 700) > 8_741_328);
+    }
+
+    fn burst_after_gap(
+        gap: u64,
+        rtt: u64,
+        send_gap: u64,
+        guarded: bool,
+        input: FrameInput,
+    ) -> FrameCc {
         let mut c = FrameCc::new(Profile::WIRELESS, 8_741_328, 100_000, 30_000_000);
         c.guard_bursts = guarded;
         c.jitter_us = 937;
@@ -1236,9 +1332,7 @@ mod tests {
                 recv_time: Some(Time(24_528_000 + u64::from(id) * 250)),
             });
         }
-        if input {
-            c.on_frame_input(385, FrameInput::Changed);
-        }
+        c.on_frame_input(385, input);
         c.on_frame_packet_count(385, std::num::NonZeroU32::new(4).unwrap());
         c.on_report(Time(24_565_389), &results, rtt);
         c

@@ -66,6 +66,9 @@ impl MediaSender {
             && self.network.advancing_at(now);
         let prior_age_us = if confirmed && self.network.prior_parity(self.sent_start) {
             self.network.observation_age(now)
+        } else if self.continues_slow_refinement() {
+            self.network
+                .split_queue_age(now, self.rtt_us, self.last_frame.saturating_sub(1))
         } else {
             0
         };

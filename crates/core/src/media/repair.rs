@@ -199,7 +199,10 @@ impl Round {
 
     fn retry_after(&self, inventory: &Inventory<'_>, k: &Kept, id: Fragment, at: Time) -> u64 {
         let mut wait = self.wait_us;
-        if k.resume == super::service::Resume::Serving {
+        if k.resume == super::service::Resume::Serving
+            || (matches!(k.resume, super::service::Resume::SlowRefinement(..))
+                && inventory.flight.protected_progress(id.0))
+        {
             let observed = inventory.attempts.tail_wait(id).unwrap_or_default();
             wait = wait.max(observed.min(inventory.return_limit_us));
         }

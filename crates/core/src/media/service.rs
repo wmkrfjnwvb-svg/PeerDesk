@@ -58,6 +58,14 @@ impl PendingReference {
     }
 }
 
+/// 开编时冻结与关键帧确认的重叠关系，后到的确认不能改写本次任务。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnchorOverlap {
+    None,
+    Pending,
+    Measured,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceBudget {
     pub(super) link_bps: u64,
@@ -67,6 +75,7 @@ pub struct ServiceBudget {
     width: std::num::NonZeroU16,
     fec_permille: u16,
     prior_parity: bool,
+    overlap: AnchorOverlap,
     pending: PendingReference,
     accelerating: bool,
     repair_pending: bool,
@@ -89,6 +98,17 @@ struct PacketCost {
 }
 
 impl ServiceBudget {
+    /// 只有提前占用关键帧确认等待的同源细化才沿用这轮报价。
+    #[must_use]
+    pub const fn calibration_allowed(self) -> bool {
+        matches!(self.overlap, AnchorOverlap::Measured)
+    }
+
+    #[must_use]
+    pub(super) const fn overlaps_anchor(self) -> bool {
+        !matches!(self.overlap, AnchorOverlap::None)
+    }
+
     #[must_use]
     pub const fn pending(self) -> PendingReference {
         self.pending
@@ -256,6 +276,69 @@ impl MediaSender {
         }
     }
 
+    /// 上次补清晰超过预算间隔。允许下一次细化继续用一拍，
+    /// 只有待发数据和本次保护后的报价都能在窗口内排完才保留额外份额。
+    pub(super) fn refinement_budget(
+        &self,
+        plan: &FrameBudget,
+        service: Option<ServiceBudget>,
+    ) -> usize {
+        let normal = plan.frame.bytes;
+        let Some(quote) = service.filter(|s| !s.has_input && s.reserved_bytes > 0) else {
+            return normal;
+        };
+        let Some(Resume::SlowRefinement(Some(qp), previous_bps)) =
+            self.recent.back().map(|k| k.resume)
+        else {
+            return normal;
+        };
+        if qp >= crate::governor::QP_QUALITY_SPENT {
+            if previous_bps >= plan.inputs.link_bps
+                || plan.rate_age_us.is_none_or(|age| age < self.rtt_us)
+            {
+                return normal;
+            }
+            // 未获得新一轮交付确认时，本拍用新速率。之前的额外时间只按旧速率结算，
+            // 两部分都从当前反馈扣减，不能继承上次已经扣减过的字节数。
+            let mut prior = plan.inputs;
+            prior.link_bps = previous_bps;
+            let extra = prior
+                .share(plan.interval_us)
+                .bytes
+                .saturating_sub(prior.share(plan.encoder_interval_us).bytes);
+            return normal.min(plan.encoder.bytes.saturating_add(extra));
+        }
+        let available = quote.available(plan.interval_us);
+        if quote.can_repeat(u64::try_from(normal).unwrap_or(u64::MAX))
+            && quote
+                .wire_bytes(normal)
+                .is_some_and(|bytes| bytes <= available)
+        {
+            normal
+        } else {
+            plan.encoder.bytes.min(normal)
+        }
+    }
+
+    pub(super) fn continues_slow_refinement(&self) -> bool {
+        self.input_since.is_none()
+            && self.recent.back().is_some_and(|k| {
+                k.frame == self.last_frame && matches!(k.resume, Resume::SlowRefinement(..))
+            })
+    }
+
+    fn anchor_overlap(&self, at: Time, plan: &FrameBudget) -> AnchorOverlap {
+        let continued = self.continues_slow_refinement();
+        if !continued && !(self.key_pending() && self.can_refine_pending(at)) {
+            return AnchorOverlap::None;
+        }
+        if plan.rate_age_us.is_some_and(|age| age < self.rtt_us) {
+            AnchorOverlap::Measured
+        } else {
+            AnchorOverlap::Pending
+        }
+    }
+
     pub(super) fn service_budget(
         &self,
         start: FrameStart,
@@ -274,6 +357,7 @@ impl MediaSender {
             encoder_interval_us: plan.encoder_interval_us,
             width,
             prior_parity: self.network.prior_parity(self.sent_start),
+            overlap: self.anchor_overlap(start.at, plan),
             pending,
             sample,
             has_input: self.input_since.is_some(),
@@ -297,6 +381,7 @@ pub(super) enum Resume {
     Normal,
     Published,
     Serving,
+    SlowRefinement(Option<u8>, u64),
 }
 
 impl Resume {

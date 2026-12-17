@@ -780,3 +780,176 @@ fn consume_the_dynamic_qp_cap_with_the_output_that_produced_it() {
         );
     }
 }
+
+#[cfg(feature = "h264-startup-refinement")]
+mod startup_refinement {
+    use super::*;
+
+    fn after_refinement(qp: u8) -> (MediaSender, Vec<Outgoing>, Time) {
+        refine_after_anchor(qp, true)
+    }
+
+    fn refine_after_anchor(qp: u8, overlap: bool) -> (MediaSender, Vec<Outgoing>, Time) {
+        let mut tx = awaiting_receipt();
+        let mut source = crate::temporal::Source::default();
+        let rgb = Arc::new(Screen::new(640, 360, 0));
+        source.for_frame(1, &rgb, Some(&closed_service_payload(4100, true, 51)));
+        let ack = Feedback {
+            floor: 1,
+            delivered: 1,
+            ..Feedback::default()
+        };
+        tx.refine = true;
+        tx.scale = ScalePolicy::full();
+        if overlap {
+            activity::report(&mut tx, Time(190_000), &[(1, PROGRESS | 3)]);
+            assert!(tx.can_refine_pending(Time(200_000)));
+        } else {
+            tx.acknowledge(Time(190_000), &ack, |_| {});
+        }
+        let job = tx.start_frame(Time(200_000), 180_000);
+        if overlap {
+            tx.acknowledge(Time(210_000), &ack, |_| {});
+        }
+        tx.set_encode_time(150_000, false);
+        let encoded = closed_service_payload(4100, false, qp);
+        let hint = source.for_frame(2, &rgb, Some(&encoded));
+        assert!(hint.is_some_and(Hint::same_as_previous));
+        let sent = Time(350_000);
+        let packets = tx
+            .finish_with_hint(sent, &job, Some(encoded), true, hint)
+            .unwrap();
+        (tx, packets, sent)
+    }
+
+    #[test]
+    fn slow_static_refinement_allows_the_original_tail_to_finish() {
+        let (mut tx, packets, sent) = after_refinement(46);
+        for (seq, p) in (10..).zip(&packets) {
+            tx.on_packet_sent(sent.plus(u64::from(seq - 10) * 500), seq, p);
+        }
+        let missing = [(2, PROGRESS | 2), (2, 2)];
+        let feedback = packet_report(10, true, &missing);
+        let early = tx
+            .on_feedback_datagram(sent.plus(200_000), &feedback)
+            .unwrap();
+        assert_eq!(tx.pending_frames().next().unwrap().progress.unwrap().1, 2);
+        assert!(early.is_empty(), "原片还在报告范围以外");
+        let late = tx
+            .on_feedback_datagram(
+                sent.plus(201_000),
+                &encode_feedback_v2(&Feedback::default(), &missing, None),
+            )
+            .unwrap();
+        assert_eq!(late.len(), 1);
+    }
+
+    #[test]
+    fn preserve_coarse_recovery_and_price_extra_detail_against_the_queue() {
+        let threshold = crate::governor::QP_QUALITY_SPENT;
+        for (qp, changed) in [
+            (threshold, false),
+            (threshold - 1, false),
+            (threshold - 1, true),
+        ] {
+            let (mut tx, packets, published) = after_refinement(qp);
+            let mut pacer = crate::pacer::Pacer::new(published);
+            pacer.push(packets);
+            let at = published.plus(1);
+            if changed {
+                tx.screen_changed(at);
+            }
+            let plan = tx.frame_budget_at(at);
+            assert!(plan.frame.bytes > plan.encoder.bytes);
+            let next = tx.start_frame(tx.send_budget(&pacer).at(at), 180_000);
+            assert_eq!(next.service.unwrap().available(next.interval_us), 0);
+            let expected = if qp >= threshold || changed {
+                plan.frame.bytes
+            } else {
+                plan.encoder.bytes
+            };
+            assert_eq!(next.budget, expected, "QP={qp}, changed={changed}");
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_raise_only_prices_one_new_tick_at_the_higher_rate() {
+        let (mut tx, packets, published) = after_refinement(46);
+        let mut pacer = crate::pacer::Pacer::new(published);
+        pacer.push(packets);
+        let at = published.plus(1);
+        let mut plan = tx.frame_budget_at(at);
+        let service = tx
+            .start_frame(tx.send_budget(&pacer).at(at), 180_000)
+            .service;
+        let original = plan.inputs.link_bps;
+        let bonus = plan.frame.bytes - plan.encoder.bytes;
+        assert!(bonus > 0 && tx.rtt_us > 0);
+        for raised in [false, true] {
+            plan.inputs.link_bps = if raised { original * 2 } else { original / 2 };
+            plan.encoder = plan.inputs.share(plan.encoder_interval_us);
+            plan.frame = plan.inputs.share(plan.interval_us);
+            let full = plan.frame.bytes;
+            let split = if raised {
+                plan.encoder.bytes + bonus
+            } else {
+                full
+            };
+            for (age, expected) in [(tx.rtt_us - 1, full), (tx.rtt_us, split)] {
+                plan.rate_age_us = Some(age);
+                assert_eq!(tx.refinement_budget(&plan, service), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_refinement_does_not_inherit_tail_overlap_accounting() {
+        let (tx, _, _) = refine_after_anchor(34, false);
+        assert!(!matches!(
+            tx.recent.back().unwrap().resume,
+            crate::media::service::Resume::SlowRefinement(..)
+        ));
+    }
+
+    #[test]
+    fn one_clear_slot_is_not_a_repeatable_refinement_plan() {
+        let (mut tx, packets, at) = after_refinement(34);
+        let mut pacer = crate::pacer::Pacer::new(at);
+        pacer.push(packets);
+        let mut plan = tx.frame_budget_at(at);
+        let mut quote = tx
+            .start_frame(tx.send_budget(&pacer).at(at), 180_000)
+            .service
+            .unwrap();
+        quote.link_bps = 7_562_844;
+        quote.reserved_bytes = 2360;
+        quote.queue_us = 20323;
+        plan.frame.bytes = 27929;
+        plan.encoder.bytes = 14961;
+        plan.interval_us = 62219;
+        assert!(quote.wire_bytes(plan.frame.bytes).unwrap() <= quote.available(plan.interval_us));
+        assert!(!quote.can_repeat(27929));
+        assert_eq!(tx.refinement_budget(&plan, Some(quote)), 14961);
+    }
+
+    #[test]
+    fn additional_refinement_cannot_rely_on_a_rate_older_than_a_return_trip() {
+        let (mut tx, _, at) = after_refinement(33);
+        let mut plan = tx.frame_budget_at(at);
+        for (age, expected) in [
+            (Some(tx.rtt_us - 1), true),
+            (Some(tx.rtt_us), false),
+            (None, false),
+        ] {
+            plan.rate_age_us = age;
+            let service = tx.service_budget(at.into(), &plan, 150).unwrap();
+            assert_eq!(service.calibration_allowed(), expected);
+        }
+        plan.rate_age_us = Some(0);
+        tx.screen_changed(at.plus(1));
+        assert!(!tx
+            .service_budget(at.plus(1).into(), &plan, 150)
+            .unwrap()
+            .calibration_allowed());
+    }
+}

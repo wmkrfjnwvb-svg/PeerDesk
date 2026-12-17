@@ -2094,6 +2094,15 @@ impl H264Encoder {
                 .qp
                 .choose(kind, qp_budget, pixels, area.map(|a| a.by_detail), moved),
         };
+        let choice = if kind == qp::Kind::Refine
+            && self.service.is_some_and(|s| s.calibration_allowed())
+            && !self.rate_stale
+        {
+            self.refine_cost
+                .corrected(choice, self.qp.refine_allowance(target, queue))
+        } else {
+            choice
+        };
         let plan = encode_log::Plan {
             kind,
             fresh,

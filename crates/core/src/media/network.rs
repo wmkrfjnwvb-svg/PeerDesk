@@ -300,6 +300,24 @@ impl Network {
         self.advancing && self.estimator.confirmed_delivery(now)
     }
 
+    /// 末段回报不足以确认目标时，只用整帧独立的收发跨度核对已消化的那部分排队。
+    pub fn split_queue_age(&self, now: Time, rtt_us: u64, frame: u32) -> u64 {
+        let Some((at, observation)) = self.last else {
+            return 0;
+        };
+        let elapsed = now.since(at);
+        if !self.advancing
+            || elapsed >= rtt_us
+            || observation.feedback.loss_permille != 0
+            || self.rate_age_us(now).is_none_or(|age| age < rtt_us)
+        {
+            return 0;
+        }
+        self.estimator
+            .split_tail_us(at, frame, self.encoding_bps_at(now))
+            .min(elapsed)
+    }
+
     pub fn observation_age(&self, now: Time) -> u64 {
         self.last.map_or(0, |(at, _)| now.since(at))
     }

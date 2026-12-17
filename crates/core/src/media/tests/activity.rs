@@ -152,3 +152,44 @@ pub(super) fn rgb_across_path_change(track: bool) -> (Vec<Outgoing>, Vec<Outgoin
 fn measuring_delivery_does_not_change_rgb_packets_or_release_the_reference() {
     assert_eq!(rgb_across_path_change(true), rgb_across_path_change(false));
 }
+
+#[test]
+fn static_refinement_before_the_last_report_requires_an_explicit_trial() {
+    let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+    tx.set_reports(true);
+    tx.set_probe_ids(true);
+    tx.set_profile(Profile::WIRELESS);
+    tx.set_fec(Fec::Rs);
+    tx.scale = ScalePolicy::full();
+    let job = tx.start_frame(Time::ZERO, 180_000);
+    tx.set_encode_time(158_400, false);
+    let published = Time(158_400);
+    let packets = tx
+        .finish_frame(
+            published,
+            &job,
+            Some(ownership_key_payload(4100, (640, 360))),
+            true,
+        )
+        .unwrap();
+    for (seq, p) in (1..).zip(&packets) {
+        tx.on_packet_sent(published, seq, p);
+    }
+    let at = Time(360_000);
+    report(&mut tx, at, &[(1, PROGRESS | 2)]);
+    assert!(!tx.frame_gate(at, true, false));
+    let later = at.plus(20_000);
+    report(&mut tx, later, &[(1, PROGRESS | 3)]);
+    assert_eq!(
+        tx.pending_frames().next().unwrap().progress,
+        Some((later, 3))
+    );
+    assert!(!tx.frame_gate(later, true, true));
+    assert_eq!(
+        tx.frame_gate(later, true, false),
+        cfg!(feature = "h264-startup-refinement")
+    );
+    assert!(tx.key_pending());
+    tx.screen_changed(later);
+    assert!(!tx.frame_gate(later, true, false));
+}

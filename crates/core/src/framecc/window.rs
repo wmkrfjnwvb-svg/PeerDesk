@@ -44,6 +44,59 @@ impl Rates {
     }
 }
 
+/// 只归因同一帧被拆到两份报告造成的尾部排队。它既不能更新容量，也不能替代原片确认。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SplitTail {
+    pub at: Time,
+    pub frame: u32,
+    pub floor_bps: u64,
+    pub stretch_us: u64,
+}
+
+impl SplitTail {
+    pub(super) fn measured(
+        closed: &super::ClosedFrames,
+        packets: &[super::PacketResult],
+        jitter_us: u64,
+    ) -> Option<Self> {
+        let [(frame, span)] = closed.spans.as_slice() else {
+            return None;
+        };
+        if span.input != super::FrameInput::SlowRefinement
+            || span.known_total?.get() != span.arrived
+            || span.arrived < super::MIN_ARRIVED_TO_RAISE
+        {
+            return None;
+        }
+        let mut tail = 0;
+        for packet in packets {
+            packet.recv_time?;
+            if packet.sent.kind != super::PacketKind::Media {
+                return None;
+            }
+            if let Some(id) = packet.sent.frame {
+                if id != *frame {
+                    return None;
+                }
+                tail += 1;
+            }
+        }
+        if tail == 0 || tail >= span.arrived {
+            return None;
+        }
+        let rates = Rates::measure(span)?;
+        let uncertainty = jitter_us.saturating_mul(super::JITTER_TIMES);
+        Some(Self {
+            at: closed.at,
+            frame: *frame,
+            floor_bps: rates
+                .delivery_floor(span.received, uncertainty)?
+                .saturating_mul(8),
+            stretch_us: rates.stretch().saturating_sub(uncertainty),
+        })
+    }
+}
+
 /// 单批到达可用于评估风险或试发，但试发上限和出队令牌都不是交付证据。
 pub(super) fn observation(
     span: &Span,

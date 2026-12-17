@@ -351,7 +351,7 @@ impl QpControl {
 
     /// 连续排满时，裸码流已用尽两拍，或上次超支且保护后的成本无法重复，只准基础单步。
     /// 没有到达样本时只计上次额外细化的超支，实测排队回落后解除约束。
-    fn refine_allowance(&self, target: u64, queue: Queue) -> u64 {
+    pub(crate) fn refine_allowance(&self, target: u64, queue: Queue) -> u64 {
         let budget = target.saturating_mul(REFINE_BUDGET_FACTOR);
         let Previous::QueuedRefine {
             bytes,

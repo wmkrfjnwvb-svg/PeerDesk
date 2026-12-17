@@ -13,6 +13,8 @@ h264-batch-confidence = []
 h264-link-service = []
 # 隔离诊断。只在逐项验收后才可切换排队撤销策略。
 h264-retract-queued = []
+# 仅用于静止首屏细化的对照验证，尚未通过扩大验收。
+h264-startup-refinement = []
 
 [dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
