@@ -229,6 +229,40 @@ mod x11 {
 
     #[test]
     #[ignore = "需要 X 服务器"]
+    fn sampled_color_and_counter_move_on_the_same_read() {
+        let (conn, screen) = x11rb::connect(None).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let mut cap = open_capture(60).unwrap();
+        let mut prior = cap.sample().unwrap().change_seq.unwrap();
+        let mut early = 0;
+        let mut previous_window = None;
+        for color in 0x0012_3450..0x0012_345c {
+            let win = color_window(&conn, root, color);
+            let (before, sample) = wait_for(Duration::from_secs(5), || {
+                let before = cap.change_seq()?;
+                let sample = cap.sample()?;
+                let image = sample.frame.to_screen().unwrap();
+                (image.row(100, 100, 1)[0] == color).then_some((before, sample))
+            })
+            .unwrap();
+            // 同一批输入同时记录旧读法。首个带新颜色的样本必须能立即触发变化。
+            let seq = sample.change_seq.unwrap();
+            println!("color={color:06x} prior={prior} before={before} paired={seq}");
+            early += usize::from(before == prior);
+            assert_ne!(seq, prior);
+            assert_eq!(sample.generation, cap.capture_generation());
+            assert_eq!(Some(seq), cap.change_seq());
+            prior = seq;
+            if let Some(old) = previous_window.replace(win) {
+                conn.destroy_window(old).unwrap();
+                sync(&conn);
+            }
+        }
+        println!("12 次颜色改变中，取帧前的序号仍等于上一幅的次数 {early}");
+    }
+
+    #[test]
+    #[ignore = "需要 X 服务器"]
     fn capture_sees_drawing_and_counts_changes() {
         let (conn, screen) = x11rb::connect(None).expect("连不上 X 服务器");
         let root = conn.setup().roots[screen].root;

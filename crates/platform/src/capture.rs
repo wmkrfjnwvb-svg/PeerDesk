@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use peerdesk_core::frame::Frame;
 use peerdesk_core::screen::Screen;
-use peerdesk_net::host::ScreenSource;
+use peerdesk_net::host::{ScreenSample, ScreenSource};
 
 use crate::{CaptureOptions, FineTimer, PlatformError};
 
@@ -199,6 +199,17 @@ struct State {
     sys: Option<SysCounts>,
     /// 有新画面时通知会话（见 [`ScreenSource::on_new_frame`]）。
     notify_session: Option<Wake>,
+}
+
+impl State {
+    /// 调用方持有采集锁。首帧和后续更新都从同一份发布记录取值。
+    fn latest_sample(&self) -> Option<ScreenSample> {
+        Some(ScreenSample {
+            frame: self.latest.clone()?,
+            change_seq: Some(self.seq),
+            generation: self.generation,
+        })
+    }
 }
 
 /// 会话登记的“有新画面了”通知。
@@ -400,15 +411,13 @@ fn read_gap(interval: Duration, paced_by_system: bool) -> Duration {
     }
 }
 
-/// 一个正在采集的显示器。实现 [`ScreenSource`]：`capture()` 取最新的一帧，从不阻塞。
+/// 一个正在采集的显示器。实现 [`ScreenSource`]：`sample()` 取最新的一帧，从不阻塞。
 ///
 /// 丢弃时停止采集线程（最多等一个轮询周期）。
 #[derive(Debug)]
 pub struct ScreenCapture {
     shared: Arc<Shared>,
-    current: Option<Frame>,
-    current_seq: u64,
-    current_generation: u64,
+    current: Option<ScreenSample>,
     thread: Option<JoinHandle<()>>,
     /// 上次写诊断日志时的统计（算这一秒的增量）。
     reported: CaptureStats,
@@ -456,8 +465,6 @@ impl ScreenCapture {
         let mut me = Self {
             shared,
             current: None,
-            current_seq: 0,
-            current_generation: 0,
             thread: Some(thread),
             reported: CaptureStats::default(),
             _timer: timer,
@@ -469,9 +476,7 @@ impl ScreenCapture {
                 .wake
                 .wait_timeout_while(guard, first_frame, |s| s.seq == 0 && s.failed.is_none())
                 .unwrap_or_else(PoisonError::into_inner);
-            me.current = st.latest.clone();
-            me.current_seq = st.seq;
-            me.current_generation = st.generation;
+            me.current = st.latest_sample();
             st.failed.take()
         };
         // 出错或超时时 `me` 在这里被丢弃，采集线程随之停止。
@@ -494,13 +499,13 @@ impl ScreenCapture {
     /// 换上最新的一帧（有新的话）。
     fn refresh(&mut self) {
         let mut st = self.shared.lock();
-        let fresh = st.latest.clone().filter(|_| st.seq != self.current_seq);
-        if let Some(latest) = fresh {
+        if self.change_seq() == Some(st.seq) {
+            return;
+        }
+        if let Some(latest) = st.latest_sample() {
             let old = self.current.replace(latest);
-            self.current_seq = st.seq;
-            self.current_generation = st.generation;
             if st.returned.is_none() {
-                st.returned = old;
+                st.returned = old.map(|sample| sample.frame);
             }
         }
     }
@@ -509,22 +514,26 @@ impl ScreenCapture {
     /// 会话用 [`ScreenSource::frame`]。
     pub fn snapshot(&mut self) -> Option<Screen> {
         self.refresh();
-        self.current.as_ref().and_then(|f| f.to_screen().ok())
+        self.current.as_ref().and_then(|s| s.frame.to_screen().ok())
     }
 }
 
 impl ScreenSource for ScreenCapture {
     fn capture_generation(&self) -> u64 {
-        self.current_generation
+        self.current.as_ref().map_or(0, |s| s.generation)
     }
 
     fn frame(&mut self) -> Option<Frame> {
+        self.sample().map(|s| s.frame)
+    }
+
+    fn sample(&mut self) -> Option<ScreenSample> {
         self.refresh();
         self.current.clone()
     }
 
     fn change_seq(&self) -> Option<u64> {
-        Some(self.current_seq)
+        self.current.as_ref()?.change_seq
     }
 
     fn native_size(&self) -> Option<(u16, u16)> {
@@ -562,7 +571,8 @@ impl ScreenSource for ScreenCapture {
             max.as_secs_f64() * 1000.0,
             self.current
                 .as_ref()
-                .map(|f| {
+                .map(|sample| {
+                    let f = &sample.frame;
                     let (w, h) = f.size();
                     let kind = match f {
                         Frame::Gpu(_) => "系统在显卡上缩放、转好的 NV12，CPU 不碰像素",
@@ -743,6 +753,31 @@ mod tests {
     }
 
     #[test]
+    fn host_sample_reports_a_new_picture_on_its_first_wake_only() {
+        let s = script(&[Step::Color(1)]);
+        let mut cap = ScreenCapture::start(1000, opener(&s), Duration::from_secs(5)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        cap.on_new_frame(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        let mut seen = Vec::new();
+        for colors in [&[][..], &[2], &[], &[3, 4], &[], &[5]] {
+            let steps = colors.iter().copied().map(Step::Color).collect::<Vec<_>>();
+            push(&s, &steps);
+            for _ in colors {
+                rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            let sample = cap.sample().unwrap();
+            assert_eq!(sample.generation, cap.capture_generation());
+            seen.push((
+                sample.frame.to_screen().unwrap().pixels()[0],
+                sample.change_seq.unwrap(),
+            ));
+        }
+        assert_eq!(seen, [(1, 1), (2, 2), (2, 2), (4, 4), (4, 4), (5, 5)]);
+    }
+
+    #[test]
     fn counts_only_real_changes() {
         let s = script(&[Step::Color(1)]);
         let mut cap = ScreenCapture::start(1000, opener(&s), Duration::from_secs(5)).unwrap();
@@ -840,9 +875,11 @@ mod tests {
         drain(&s);
         assert_eq!(rx.try_iter().count(), 1);
         assert_eq!(cap.capture_generation(), previous);
-        assert_eq!(color(&mut cap), 1);
-        assert_ne!(cap.capture_generation(), previous);
-        assert_eq!(cap.change_seq(), Some(2));
+        let sample = cap.sample().unwrap();
+        assert_eq!(sample.frame.to_screen().unwrap().pixels()[0], 1);
+        assert_ne!(sample.generation, previous);
+        assert_eq!(sample.generation, cap.capture_generation());
+        assert_eq!(sample.change_seq, Some(2));
         assert_eq!(cap.stats().reopens, 1);
     }
 

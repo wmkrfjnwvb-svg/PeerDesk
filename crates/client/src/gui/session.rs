@@ -404,6 +404,18 @@ struct Watched {
     announce: Option<Emitter<HostEvent>>,
 }
 
+impl Watched {
+    fn active_source(&mut self) -> Option<&mut dyn ScreenSource> {
+        if self.shared.kicked.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(emitter) = self.announce.take() {
+            emitter.send(HostEvent::Established);
+        }
+        Some(self.inner.as_mut())
+    }
+}
+
 impl ScreenSource for Watched {
     fn picture_epoch(&self) -> Option<u64> {
         if self.shared.kicked.load(Ordering::Relaxed) {
@@ -417,13 +429,11 @@ impl ScreenSource for Watched {
     }
 
     fn frame(&mut self) -> Option<Frame> {
-        if let Some(emitter) = self.announce.take() {
-            emitter.send(HostEvent::Established);
-        }
-        if self.shared.kicked.load(Ordering::Relaxed) {
-            return None;
-        }
-        self.inner.frame()
+        self.active_source()?.frame()
+    }
+
+    fn sample(&mut self) -> Option<host::ScreenSample> {
+        self.active_source()?.sample()
     }
 
     fn native_size(&self) -> Option<(u16, u16)> {

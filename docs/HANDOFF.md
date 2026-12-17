@@ -2,7 +2,7 @@
 
 **主线 `v1-codex` · 2026-12-17 · P0.3 阶段测试版 [451261a8](https://github.com/wmkrfjnwvb-svg/PeerDesk/commit/451261a8db2f1a5ccb992c7c6c6000bac3e66220)**
 
-**最新进展**　[控制反馈](roadmap/00-h264-control-feedback.md) · [异步编码预算](roadmap/00-h264-hardware-budget.md) · [同画质成本和节奏核验](roadmap/00-h264-entropy.md) · [自适应决策器与编码成本](roadmap/00-adaptive-decision.md) · [①②⑤⑥ 单场对照](roadmap/00-adaptive-policy.md) · [资源协调首轮结果](roadmap/00-h264-recovery-budget.md) · [自适应控制计划](#下一阶段自适应控制计划) · [4,840 场性能与业内对照](research/S-performance.md)
+**最新进展**　[静止后首个变化](roadmap/00-h264-screen-sample.md) · [控制反馈](roadmap/00-h264-control-feedback.md) · [异步编码预算](roadmap/00-h264-hardware-budget.md) · [同画质成本和节奏核验](roadmap/00-h264-entropy.md) · [自适应决策器与编码成本](roadmap/00-adaptive-decision.md) · [①②⑤⑥ 单场对照](roadmap/00-adaptive-policy.md) · [资源协调首轮结果](roadmap/00-h264-recovery-budget.md) · [自适应控制计划](#下一阶段自适应控制计划) · [4,840 场性能与业内对照](research/S-performance.md)
 
 先确认用户运行的版本、两端系统和实际编码后端。沿同一次会话找第一处行为差异，最后核对画面、输入响应、流量和计算时间。
 
@@ -60,6 +60,8 @@ python3 -B scripts/network_contract.py
 **①⑤⑥ 解码积压**　开发分支 `9af1f778` 接通[可选的解码回执和归档](roadmap/00-h264-control-feedback.md#解码排队时反馈为什么到不了决策点)。30 Hz 输入、每次解码至少 50.013 ms 的受控单场，118 份报告均赶不上下一次开编。试验保住 118 个显示时点，未完成 60 → 2，冻结 5 → 0。严格 8 进 2 退，另一次第 13 帧服务时间超过下界时只显 116 帧。策略只存补丁，未启用、未扩场。`0cb77fc7` 可按取件顺序复现这次慢服务。[同一时钟的对照](roadmap/00-h264-control-feedback.md#第-13-帧慢服务后的证据断档)保住 116 个显示时点，采集到显示 P95 从 1,969 降到 150 ms，仍有两项退步，见 `e7154155`。`9728f9a4` 修正仿真补确认会带发探测的偏差，十表复核一致。复查用 `python3 -I docs/roadmap/evidence/2026-12-17/decoder/check.py`。
 
 **①③④⑥ 补确认出口**　开发分支 `6ee66ebd` 修复[控制端丢失送达标志](roadmap/00-h264-control-feedback.md)。同一份 20 B 补确认此前将末次网络丢包样本从 111‰ 覆盖为 0，修复后只结算送达。默认核心库 856 项通过，QUIC 回环 7 + 2 项通过。未启用客户端阶段回传，未测线上频率。
+
+**①②⑤⑥ 静止后首个变化**　基线 `875c69a3`，见[采集取样与回环原始证据](roadmap/00-h264-screen-sample.md)。平台在交付画面时才更新序号，主机原先预读到了上一幅的号。现已随帧传递序号和采集代号。X11 三轮 36 次均匹配。10 fps 本机回环中，持续变化到接收中位数 104.738 → 2.608 ms，同为 716 B。单拍变化到达 0/4 → 4/4，每次多发 539 B。未做跨平台和全量验收。下一步核对提前唤醒后实际开编时机。
 
 **①④⑤⑥ 采集与输出分开定价**　[第 75 帧成本](roadmap/00-h264-forecast.md#采集比输出快时怎样给下一帧定价)。基于 `1972480f` 的单场，495 次报价的平均绝对误差 560 → 516 B，实际交网超支漏报 4 → 2 次，多报仍为 16 次。八表相同，严格 0 进 0 退，未扩场。复核用 `python3 -I docs/roadmap/evidence/2026-12-17/picture/pricing/check.py`。
 

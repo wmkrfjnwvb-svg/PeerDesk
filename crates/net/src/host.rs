@@ -49,51 +49,9 @@ const FILE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// 统计日志的间隔。
 const STATS_EVERY: Duration = Duration::from_secs(1);
 
-/// 画面来源。屏幕采集实现这个接口；测试和演示用合成桌面。
-pub trait ScreenSource: Send {
-    /// 取当前画面。返回 `None` 表示没有更多画面，会话结束。
-    ///
-    /// 真实采集应当在自己的线程里进行，这里只交出最新的一幅，不能阻塞：
-    /// 会话循环同时在处理输入，阻塞会让操作变卡。能在显卡上缩放、转颜色的来源交 [`Frame::Gpu`]
-    /// （按 [`Self::set_target_size`] 的尺寸），其他交 [`Frame::Rgb`]。
-    fn frame(&mut self) -> Option<Frame>;
-
-    /// 当前授权和屏幕的代号。默认仅供会话内固定单屏、固定授权的来源。
-    /// 换屏或授权变化后不得复用旧号，撤权或无法确认归属时返回 `None`。
-    fn picture_epoch(&self) -> Option<u64> {
-        Some(0)
-    }
-
-    /// 最近一次 `frame()` 交出画面的采集代号。同一授权、同一屏幕下重开采集时递增。
-    fn capture_generation(&self) -> u64 {
-        0
-    }
-
-    /// 原始画面的尺寸（像素，例如 Retina 屏 2880×1800）；不知道时为 `None`（按交来的画面尺寸算）。
-    fn native_size(&self) -> Option<(u16, u16)> {
-        None
-    }
-
-    /// 要按多大采：编码尺寸（发送端按网络和控制端窗口定，见 `peerdesk_core::scale::encode_size`）。
-    /// 能在采集时缩放的来源（显卡）照做，之后交来的画面就是这个尺寸；不能的忽略，由编码器缩放。
-    fn set_target_size(&mut self, _size: (u16, u16)) {}
-
-    /// 画面内容的变化计数：内容每变一次加一。没变时会话直接跳过编码，省下整屏比较的 CPU。
-    /// 返回 `None` 表示来源不知道（合成画面、测试），会话每次都自己比较。
-    fn change_seq(&self) -> Option<u64> {
-        None
-    }
-
-    /// 采集这一秒的情况（帧数、读取耗时、尺寸、格式），诊断日志用；不知道时为 `None`。
-    fn stats_line(&mut self) -> Option<String> {
-        None
-    }
-
-    /// 登记“有新画面了”的通知：来源每交出一幅新画面就调一次 `wake`（可以在别的线程上调，不能阻塞），
-    /// 会话马上去取、去编，不等下一个节拍。WebRTC 的桌面采集也是交来就编（采集回调直接进编码队列）。
-    /// 不支持的来源不用管：会话照旧按节拍取。
-    fn on_new_frame(&mut self, _wake: Arc<dyn Fn() + Send + Sync>) {}
-}
+mod capture;
+use capture::Changes;
+pub use capture::{ScreenSample, ScreenSource};
 
 /// 编码器、已排队的分片及补发缓存只属于同一屏幕和授权代。换代时一起结束。
 struct PictureSource {
@@ -113,12 +71,12 @@ impl PictureSource {
         self.epoch.is_some() && self.inner.picture_epoch() == self.epoch
     }
 
-    fn frame(&mut self) -> Result<Option<Frame>, &'static str> {
+    fn sample(&mut self) -> Result<Option<ScreenSample>, &'static str> {
         if !self.current() {
             return Err(STOPPED_BY_HOST);
         }
-        let frame = self.inner.frame();
-        self.current().then_some(frame).ok_or(STOPPED_BY_HOST)
+        let sample = self.inner.sample();
+        self.current().then_some(sample).ok_or(STOPPED_BY_HOST)
     }
 }
 
@@ -881,8 +839,7 @@ impl Accepted {
         });
         let mut encoded_rx = encoded_rx;
         // 判断画面变没变：来源会报告变化计数时用它；否则和上一幅比较。
-        let mut last_seq: Option<u64> = None;
-        let mut last_screen: Option<Frame> = None;
+        let mut changes = Changes::default();
         // 告诉采集端的编码尺寸（变了才再告诉）
         let mut target_size: Option<(u16, u16)> = None;
         // 编码线程正在编一帧时不再派新的；这期间画面变了先记下，编完再编最新的那一幅（不排队）。
@@ -1233,13 +1190,11 @@ impl Accepted {
                     last_stats = now;
                 }
                 () = tick_or_wake(&mut ticker, &frame_wake) => {
-                    // 先取变化计数再取画面：中间变了的话，下一帧会再编一次，不会漏。
-                    let seq = source.inner.change_seq();
-                    let frame = match source.frame() {
+                    let sample = match source.sample() {
                         Ok(frame) => frame,
                         Err(reason) => break reason.to_owned(),
                     };
-                    let Some(frame) = frame else {
+                    let Some(sample) = sample else {
                         // 来源自然结束时发完最后一帧。等待编码期间撤权则连尾帧也不能发。
                         let last = if encoding { encoded_rx.recv().await } else { None };
                         if let Some(done) = last {
@@ -1257,20 +1212,11 @@ impl Accepted {
                         }
                         break "画面来源结束".to_owned();
                     };
-                    let generation = source.inner.capture_generation();
-                    screen_size = frame.size();
+                    screen_size = sample.frame.size();
                     let captured = crate::framelog::unix_us();
                     let captured_at = link.now();
-                    let changed = match seq {
-                        Some(seq) => last_seq.replace(seq) != Some(seq),
-                        None => {
-                            let changed = !last_screen.as_ref().is_some_and(|l| l.same_content(&frame));
-                            if changed {
-                                last_screen = Some(frame.clone());
-                            }
-                            changed
-                        }
-                    };
+                    let changed = changes.observe(&sample);
+                    let ScreenSample { frame, generation, .. } = sample;
                     pending_change |= changed;
                     if changed {
                         media.screen_changed(link.now());
@@ -1322,7 +1268,7 @@ impl Accepted {
         // 先关闭编码线程的任务通道，避免在等待文件排空期间持有旧画面。
         drop(jobs);
         drop(encoded_rx);
-        drop(last_screen);
+        drop(changes);
         // 后面的文件排空、关流可能耗时，不能把它们计入媒体循环的观测年龄。
         let last_decode = media.last_decode(link.now());
         // 对端是因为退出程序而关闭的连接：说清楚，界面显示“对方退出了”，而不是网络错误
@@ -1681,7 +1627,7 @@ mod tests {
         for epoch in [Some(0), Some(u64::MAX), None] {
             let mut source = PictureSource::new(Box::new(Switching(epoch)));
             assert_eq!(source.current(), epoch.is_some());
-            assert!(source.frame().is_err());
+            assert!(source.sample().is_err());
             assert!(!source.current());
         }
     }

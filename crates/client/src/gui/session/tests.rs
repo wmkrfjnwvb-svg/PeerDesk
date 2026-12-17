@@ -1935,6 +1935,16 @@ async fn loopback_links(
     (host, viewer, server.unwrap().unwrap(), ctrl.unwrap())
 }
 
+fn view_only_host_for_test() -> Arc<HostShared> {
+    Arc::new(HostShared {
+        view_only: true,
+        changing_permissions: AtomicBool::new(false),
+        auth: Mutex::new(Auth::Password("test-only".into())),
+        kicked: AtomicBool::new(false),
+        tap: Arc::default(),
+    })
+}
+
 /// 服务画面的任务被中止，不能让主机一直处于已占用状态。
 #[tokio::test]
 async fn aborted_picture_task_releases_the_host_for_another_controller() {
@@ -1944,13 +1954,7 @@ async fn aborted_picture_task_releases_the_host_for_another_controller() {
         policy: &Policy::recommended(),
         data_dir: temp_dir("aborted-picture"),
         fps: 60,
-        shared: Arc::new(HostShared {
-            view_only: true,
-            changing_permissions: AtomicBool::new(false),
-            auth: Mutex::new(Auth::Password("test-only".into())),
-            kicked: AtomicBool::new(false),
-            tap: Arc::default(),
-        }),
+        shared: view_only_host_for_test(),
         ev: Emitter {
             tx,
             repaint: counter().0,
@@ -1983,4 +1987,64 @@ async fn aborted_picture_task_releases_the_host_for_another_controller() {
     assert!(serving.ids.is_empty());
     let mut table = serving.table.lock().unwrap();
     assert!(matches!(table.slots.arrive([2; 32]), Arrive::First(_)));
+}
+
+#[test]
+fn watched_kicked_before_capture_cannot_announce_a_session() {
+    struct Unread;
+    impl ScreenSource for Unread {
+        fn frame(&mut self) -> Option<Frame> {
+            panic!("撤销后不能读取屏幕")
+        }
+    }
+    let (tx, events) = mpsc::channel();
+    let mut source = Watched {
+        inner: Box::new(Unread),
+        shared: view_only_host_for_test(),
+        announce: Some(Emitter {
+            tx,
+            repaint: counter().0,
+        }),
+    };
+    source.shared.kicked.store(true, Ordering::Relaxed);
+    assert!(source.sample().is_none());
+    assert!(source.frame().is_none());
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn watched_preserves_source_sample_and_honors_kick() {
+    struct Paired;
+    impl ScreenSource for Paired {
+        fn frame(&mut self) -> Option<Frame> {
+            Some(Frame::rgb(Screen::new(2, 2, 37)))
+        }
+
+        fn sample(&mut self) -> Option<host::ScreenSample> {
+            Some(host::ScreenSample {
+                frame: self.frame()?,
+                change_seq: Some(37),
+                generation: 5,
+            })
+        }
+    }
+
+    let (tx, events) = mpsc::channel();
+    let mut source = Watched {
+        inner: Box::new(Paired),
+        shared: view_only_host_for_test(),
+        announce: Some(Emitter {
+            tx,
+            repaint: counter().0,
+        }),
+    };
+    let sample = source.sample().unwrap();
+    assert_eq!((sample.change_seq, sample.generation), (Some(37), 5));
+    assert!(matches!(events.try_recv(), Ok(HostEvent::Established)));
+    assert!(source.frame().is_some());
+    assert!(events.try_recv().is_err());
+    source.shared.kicked.store(true, Ordering::Relaxed);
+    assert!(source.picture_epoch().is_none());
+    assert!(source.sample().is_none());
+    assert!(source.frame().is_none());
 }
