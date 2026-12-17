@@ -300,6 +300,7 @@ impl FpsGovernor {
     fn settle(&mut self, now: Time, cost: FrameCost, price: Option<Price>) -> u32 {
         let start = self.frame_start.take().unwrap_or(now);
         let at_start = self.fps();
+        let cpu_before = self.cpu_fps;
         self.on_cpu(now, start, cost.encode_us, cost.hardware);
         // 办公保留既有换档规则。新策略的两路限额从同一次发布前的帧率独立计算。
         let quoted = if self.scene == Scene::Office {
@@ -318,6 +319,10 @@ impl FpsGovernor {
             self.on_fit(now, quoted, cost, fit);
         }
         let next = self.fps();
+        // 轻载检查只建议升档。最终许可超过旧 CPU 上限，才开始计算升档后的观察期。
+        if next > cpu_before {
+            self.cpu.ramped_up(now);
+        }
         // 只补偿源时钟取整。占满编码槽或已经超支时，不能把欠下的工作折成下一帧的余量。
         let spare = fit == Fit::Calm && now.since(start) <= 1_000_000 / u64::from(next);
         self.cadence
@@ -1030,6 +1035,41 @@ mod tests {
             g.on_frame(Time(i * UP_AFTER_US), 100, false, 0, 0, Some(30));
         }
         assert_eq!(g.fps(), 30);
+    }
+
+    #[test]
+    fn cpu_recovery_only_pays_backoff_after_an_effective_ramp() {
+        let mut g = FpsGovernor::new(30);
+        // 首次检查只有 10% 占用，帧率原本已到 30。随后两轮过载之间有一次实际升档。
+        let mut changes = Vec::new();
+        for t in (0..=35_250_000).step_by(50_000) {
+            let start = Time(t);
+            assert!(g.due(start));
+            let busy = match t {
+                150_000..=10_150_000 | 15_300_000..=25_250_000 => 45_000,
+                _ => 5_000,
+            };
+            let before = g.fps();
+            g.on_start(start);
+            let after = g.on_frame(start.plus(busy), busy, false, 100, 3_000, Some(24));
+            if after != before {
+                changes.push((t, after));
+            }
+            assert_eq!(g.limits().fit_fps, 30);
+            if t == 15_250_000 {
+                assert!(g.due(Time(15_283_333)));
+            }
+        }
+        // 首次低负载即可恢复。真正升档后又过载，则仍要等足 20 秒才能再升。
+        assert_eq!(
+            changes,
+            [
+                (10_100_000, 20),
+                (15_150_000, 30),
+                (25_150_000, 20),
+                (35_200_000, 30)
+            ]
+        );
     }
 
     #[test]

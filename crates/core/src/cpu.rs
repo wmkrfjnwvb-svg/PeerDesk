@@ -116,7 +116,16 @@ impl CpuOveruse {
 
     /// 定时检查（会话每次编帧、或定时调用都行）：到了检查时刻就给出结论。
     pub fn check(&mut self, now: Time) -> Option<Verdict> {
-        self.assess(now).map(|(verdict, _)| verdict)
+        // 独立调用沿用检查通过即升档的约定。多项限额共同决策时由调节器确认。
+        let (verdict, _) = self.assess(now)?;
+        if matches!(verdict, Verdict::Underuse(_)) {
+            self.ramped_up(now);
+        }
+        Some(verdict)
+    }
+
+    pub(crate) const fn ramped_up(&mut self, now: Time) {
+        self.last_ramp_up = Some(now);
     }
 
     /// 同一段计时同时给出负载判断和可持续帧率，只在检查时计算。
@@ -159,7 +168,6 @@ impl CpuOveruse {
             .last_ramp_up
             .is_none_or(|t| now.since(t) >= self.ramp_up_us);
         if usage < low && waited {
-            self.last_ramp_up = Some(now);
             return Some(Verdict::Underuse(usage));
         }
         None
