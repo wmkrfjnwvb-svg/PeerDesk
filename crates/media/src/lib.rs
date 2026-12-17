@@ -15,7 +15,9 @@ use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 
 mod encode_log;
+mod planes;
 pub use encode_log::with_h264_encode_log;
+use planes::{Planes, Rgb};
 
 pub mod annexb;
 pub mod audio;
@@ -1168,7 +1170,7 @@ pub struct H264Encoder {
     /// 画面上一次变（或编关键帧）的时刻：停了多久按它算（见 [`Self::stopped`]）。
     changed_at: Option<Time>,
     /// 转换好的 Y、U、V 平面，每帧复用。
-    planes: (Vec<u8>, Vec<u8>, Vec<u8>),
+    planes: Planes,
     /// 硬件编码器（打开了就优先用）。
     hw: Option<Box<dyn HardwareEncoder>>,
     /// 硬件编码现在不用（没有、打不开或失败过）；到了 `hw_retry_at` 会再试。
@@ -1277,7 +1279,7 @@ enum Hw {
 #[derive(Clone, Copy)]
 enum Input<'a> {
     /// CPU 上的 RGB 画面：编码器缩放、转颜色。
-    Rgb(&'a Screen),
+    Rgb(Rgb<'a>),
     /// 显卡画面：已经是编码尺寸的 NV12。
     Gpu(&'a dyn GpuFrame),
     /// 内容描述（没有像素，全模型仿真用）：变化面积和细节的抽样都在里面，不转换、不读回。
@@ -1322,7 +1324,7 @@ impl H264Encoder {
             still: 0,
             frame_at: None,
             changed_at: None,
-            planes: (Vec::new(), Vec::new(), Vec::new()),
+            planes: Planes::default(),
             hw: None,
             hw_off: false,
             hw_failures: 0,
@@ -1675,12 +1677,8 @@ impl H264Encoder {
             return Hw::Skipped;
         };
         let packing = std::time::Instant::now();
-        color::i420_to_nv12(
-            &self.planes.0,
-            &self.planes.1,
-            &self.planes.2,
-            &mut self.nv12,
-        );
+        let (y, u, v) = self.planes.slices();
+        color::i420_to_nv12(y, u, v, &mut self.nv12);
         self.convert_us = self.convert_us.saturating_add(micros_since(packing));
         let force_key = self.force_key || reopen;
         let nv12 = &self.nv12;
@@ -1844,28 +1842,6 @@ impl H264Encoder {
         }
     }
 
-    /// CPU 画面缩到编码尺寸、转成 I420（放进 `planes`）。返回编码用的宽高（奇数尺寸裁掉一行一列）。
-    fn rgb_planes(&mut self, screen: &Screen, size: (u16, u16)) -> Result<(usize, usize), Error> {
-        let shrunk;
-        let screen = if size == (screen.width(), screen.height()) {
-            screen
-        } else {
-            let scaling = std::time::Instant::now();
-            shrunk = screen.downscale(size.0, size.1)?;
-            self.timing.scale_us = micros_since(scaling);
-            &shrunk
-        };
-        let (w, h, pixels) = even_pixels(screen);
-        color::rgb_to_i420(
-            &pixels,
-            w,
-            &mut self.planes.0,
-            &mut self.planes.1,
-            &mut self.planes.2,
-        );
-        Ok((w, h))
-    }
-
     /// 编一帧（CPU 画面或显卡画面）。
     fn encode_input(
         &mut self,
@@ -1881,8 +1857,8 @@ impl H264Encoder {
         self.last_budget = budget;
         let size = match input {
             // CPU 画面：与采集端共用同一份尺寸规则
-            Input::Rgb(screen) => self.resolution.size(
-                (screen.width(), screen.height()),
+            Input::Rgb(rgb) => self.resolution.size(
+                (rgb.screen().width(), rgb.screen().height()),
                 self.scale_permille,
                 self.view,
             ),
@@ -1941,11 +1917,12 @@ impl H264Encoder {
         self.timing.height = size.1;
         let bps = self.encode_bps(budget);
         // 有硬件编码器就用它（快得多、几乎不占 CPU）；没有或失败时用 OpenH264
-        let converting = std::time::Instant::now();
         let (w, h, hw) = match input {
             Input::Rgb(screen) => {
-                let (w, h) = self.rgb_planes(screen, size)?;
-                self.convert_us = micros_since(converting);
+                let prepared = self.planes.prepare(screen, size)?;
+                let (w, h) = prepared.coded;
+                self.timing.scale_us = prepared.scale_us;
+                self.convert_us = prepared.total_us;
                 let encoding = std::time::Instant::now();
                 let hw = self.encode_hardware(w, h, bps, changed);
                 self.timing.encode_us = micros_since(encoding);
@@ -1994,14 +1971,7 @@ impl H264Encoder {
             let nv12 = frame.read_nv12()?;
             // 读回是在等显卡（和它的锁），不是 CPU 在算；后面拆平面才是 CPU 的活
             self.timing.wait_us = self.timing.wait_us.saturating_add(micros_since(reading));
-            color::nv12_to_i420(
-                nv12.data(),
-                w,
-                h,
-                &mut self.planes.0,
-                &mut self.planes.1,
-                &mut self.planes.2,
-            );
+            self.planes.readback(nv12.data(), w, h);
             self.convert_us = self.convert_us.saturating_add(micros_since(reading));
         }
         self.timing.convert_us = self.convert_us.saturating_sub(self.timing.scale_us);
@@ -2028,11 +1998,11 @@ impl H264Encoder {
                 .map_err(|_| Error::Inconsistent("H.264 编码失败"))?;
         }
         let area = match input {
-            Input::Rgb(screen) if changed && !fresh && !self.force_key => {
-                Some(self.area.observe(screen))
+            Input::Rgb(rgb) if changed && !fresh && !self.force_key => {
+                Some(self.area.observe(rgb.screen()))
             }
-            Input::Rgb(screen) if fresh || self.force_key => {
-                let _ = self.area.observe(screen);
+            Input::Rgb(rgb) if fresh || self.force_key => {
+                let _ = self.area.observe(rgb.screen());
                 None
             }
             // 内容描述：抽样已经在描述里，比较和记账走同一段代码
@@ -2542,11 +2512,10 @@ impl H264Encoder {
                 detail_permille: luma.detail_permille,
                 mb_edges: &luma.mb_edges,
             },
-            None => FrameInput::I420 {
-                y: &self.planes.0,
-                u: &self.planes.1,
-                v: &self.planes.2,
-            },
+            None => {
+                let (y, u, v) = self.planes.slices();
+                FrameInput::I420 { y, u, v }
+            }
         };
         match self.soft.submit(input, ask) {
             Ok(Submitted::Ready(Finished::Frame(frame))) if frame.token == ask.token => Ok(frame),
@@ -2617,7 +2586,7 @@ impl VideoEncoder for H264Encoder {
         budget: usize,
     ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
-        self.encode_input(Input::Rgb(screen), changed, budget)
+        self.encode_input(Input::Rgb(Rgb::Borrowed(screen)), changed, budget)
     }
 
     fn encode_frame(
@@ -2629,7 +2598,9 @@ impl VideoEncoder for H264Encoder {
     ) -> Result<Option<EncodedFrame>, Error> {
         self.frame_id = frame_id;
         match frame {
-            Frame::Rgb(screen) => self.encode_input(Input::Rgb(screen), changed, budget),
+            Frame::Rgb(screen) => {
+                self.encode_input(Input::Rgb(Rgb::Shared(screen)), changed, budget)
+            }
             Frame::Gpu(gpu) => self.encode_input(Input::Gpu(gpu.as_ref()), changed, budget),
         }
     }
@@ -2828,6 +2799,7 @@ mod tests {
     use peerdesk_core::frame::{Nv12, TestGpuFrame};
     use std::ffi::c_void;
     use std::sync::Arc;
+    mod plane_reuse;
 
     pub(super) fn busy_service() -> peerdesk_core::media::ServiceBudget {
         use peerdesk_core::media::{MediaSender, SenderConfig};
