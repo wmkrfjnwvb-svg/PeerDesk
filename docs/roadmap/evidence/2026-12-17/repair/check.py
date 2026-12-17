@@ -65,6 +65,40 @@ def trial(base, tag):
     print(tag, "严格改善与退步", *counts)
     return counts
 
+def costs(tag):
+    with gzip.open(HERE / f"{tag}-encode.log.gz", "rt") as f:
+        frames = [dict(s.split("=", 1) for s in l.split() if "=" in s) for l in f]
+    return {int(r["frame_id"]): r for r in frames if r["outcome"] == "encoded"}
+
+
+def combined():
+    earlier = costs("initial")
+    before = earlier[25]
+    current = earlier[26]
+    motion = int(before["final_bytes"])
+    for _ in range(int(before["final_qp"]) - int(current["selected"])):
+        motion = motion * 1104 // 1000
+    weight = int(before["area_detail"])
+    motion = (motion * int(current["area_detail"]) + weight - 1) // weight
+    background = int(current["step_accepted_bytes"])
+    assert (motion, background) == (2868, 5965)
+    assert motion + background > int(current["target"]) == 8777
+    assert current["final_bytes"] == "9534"
+    amended = costs("shared")[26]
+    assert amended["final_bytes"] == "4054" and amended["step_stop"] == "motion"
+    sample = next(r for r in rows("shared", "measures") if r["id"] == "40")
+    assert (sample["send_us"], sample["recv_us"], sample["capacity_after_bps"]) == ("0", "4000", "3546000")
+    print("第 26 帧变化和静止区合计", motion + background, "B，限制第二步后实编", amended["final_bytes"], "B")
+
+
+def opening(tag, packet, first, shown, budget):
+    pacing = by_seq(tag, "pacing")
+    assert pacing[packet]["kind"] == "original" and pacing[packet]["fragment"] == "5"
+    assert int(pacing[packet]["at_us"]) == first
+    start = rows(tag, "frames")
+    assert int(start[1]["shown_us"]) == shown and int(start[2]["budget_bytes"]) == budget
+    print(tag, "第 2 帧第 5 片交网、显示、第 3 帧预算", first, shown, budget)
+
 
 if __name__ == "__main__":
     assert review("office720") == (43, 38, 30, 43, 4)
@@ -91,3 +125,11 @@ if __name__ == "__main__":
         assert int(by_seq(tag, "arrivals")[seq]["arrived_us"]) == tail
         assert int(frames[74]["shown_us"]) == tail
         print(tag, "从采集到实显中位数", median, "第 75 帧尾片到达", tail)
+
+    assert trial("office720", "shared") == (5, 3)
+    assert trial("office720", "finish") == (8, 4)
+    assert trial("office720", "partial") == (9, 4)
+    combined()
+    opening("office720", "27", 109275, 180843, 9907)
+    opening("finish", "11", 77724, 129964, 6718)
+    opening("partial", "12", 77285, 133164, 3134)

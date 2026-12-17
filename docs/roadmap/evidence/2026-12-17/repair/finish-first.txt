@@ -1,0 +1,8 @@
+event 204 75000 pacer.credit NA 75000 pacer.credit NA
+[('detail', 'credit=Credit { queued_packets: 10, before: -1070, ready: -795, after: -795 } packets=1 queued_bytes=11304', 'credit=Credit { queued_packets: 10, before: -1070, ready: -795, after: -795 } packets=0 queued_bytes=11304')]
+feedback scheduled 3 2  2:9
+pacing kind 12 11 probe original
+frames captured_us 3  233331 166665
+frames budget_bytes 3  9907 6718
+frames shown_us 2  180843 129964
+frames luma_psnr_db 3  20.160112025751143 18.699688696605083

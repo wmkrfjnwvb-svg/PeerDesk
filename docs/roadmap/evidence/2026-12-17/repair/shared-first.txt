@@ -1,0 +1,8 @@
+event 6379 2143000 pacer.dispatch NA 2143000 pacer.dispatch NA
+[('detail', 'rate_bps=5069890 queued_bytes=12008 target_bps=2303000', 'rate_bps=5069890 queued_bytes=5288 target_bps=2303000')]
+feedback scheduled 55 54 26:6|26:7|26:8
+pacing kind 233 232 original parity
+frames captured_us common prefix equal
+frames budget_bytes 29  7617 7856
+frames shown_us 26  2184529 2169954
+frames luma_psnr_db 26  30.725523834865083 30.272053562249546
