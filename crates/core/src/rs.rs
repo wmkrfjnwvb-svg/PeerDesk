@@ -84,8 +84,27 @@ fn coef(j: usize, i: usize, m: usize) -> u8 {
 /// `acc += c * src`（逐字节，GF(256)）。
 fn mul_add(acc: &mut [u8], src: &[u8], c: u8) {
     let row = products(c);
-    for (a, &s) in acc.iter_mut().zip(src) {
-        *a ^= row.get(usize::from(s)).copied().unwrap_or_default();
+    let product = |v: u8| row.get(usize::from(v)).copied().unwrap_or_default();
+    // 两片长度可以不同。仅处理共有前缀，每八个字节合为一次异或。
+    // 两边都使用本机字节序，结果写回原字节位置，不要求对齐。
+    let len = src.len().min(acc.len());
+    let (words, tail) = acc.get_mut(..len).unwrap_or_default().as_chunks_mut::<8>();
+    let (bytes, rest) = src.get(..len).unwrap_or_default().as_chunks::<8>();
+    for (out, &[a, b, c, d, e, f, g, h]) in words.iter_mut().zip(bytes) {
+        let values = [
+            product(a),
+            product(b),
+            product(c),
+            product(d),
+            product(e),
+            product(f),
+            product(g),
+            product(h),
+        ];
+        *out = (u64::from_ne_bytes(*out) ^ u64::from_ne_bytes(values)).to_ne_bytes();
+    }
+    for (a, &s) in tail.iter_mut().zip(rest) {
+        *a ^= product(s);
     }
 }
 
@@ -253,6 +272,21 @@ mod tests {
                 assert_eq!(row[usize::from(v)], 0x5a ^ expected(coefficient, v));
             }
             assert_eq!(row[256], 0x5a);
+        }
+    }
+
+    #[test]
+    fn unequal_symbol_widths_only_accumulate_the_common_prefix() {
+        let data: Vec<u8> = (1..=18).map(|x| x * 13).collect();
+        for source in 0..=17 {
+            for dest in 0..=17 {
+                let mut bytes = vec![0x9b; dest];
+                mul_add(&mut bytes, &data[1..=source], 249);
+                for (i, &byte) in bytes.iter().enumerate() {
+                    let value = if i < source { mul(249, data[i + 1]) } else { 0 };
+                    assert_eq!(byte, 0x9b ^ value, "{source} -> {dest}, {i}");
+                }
+            }
         }
     }
 
