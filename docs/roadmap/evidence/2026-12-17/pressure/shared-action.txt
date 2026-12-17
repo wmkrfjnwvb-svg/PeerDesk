@@ -1,0 +1,5 @@
+events 39659 39659 1597120 flight.expiry 124
+at_us 1597120 1600000
+function flight.expiry probe.check
+frame_id 124 NA
+detail published_us=1517936 active_us=1589583 age_us=7537 bytes=36269 feedbac enabled=true due_us=Some(3593592) gap_us=4000000 active=false target_b
