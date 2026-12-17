@@ -225,3 +225,15 @@ if __name__ == "__main__":
     assert window_end("base") == (712, 712, (8519, 12604, 16151, 91341), 3)
     assert window_end("overlap") == (718, 717, (8417, 11985, 15600, 51476), 4)
     prefix_cost()
+    assert trial("base", "prefix") == (11, 0)
+    assert intervals("prefix") == [8114, 12536, 16682, 80110]
+    assert trains("prefix") == [2, 9, 15]
+    assert picture("prefix") == (227, 0, 112)
+    assert window_end("prefix") == (718, 718, (8415, 11970, 15573, 51476), 5)
+    calls = {r["at_us"]: r for r in table("prefix-opportunities")}
+    assert calls["685919"]["recent_bytes"] == "39597"
+    call = calls["694250"]
+    assert call["decision"] == "start" and call["rate_window_bytes"] == "139125"
+    assert int(call["recent_bytes"]) == 243281 - 144 * (1194 - 20) == 74225
+    assert table("prefix-frames")[62]["shown_us"] == "709530"
+    assert table("prefix-frames")[60]["settled_us"] == "701003"
