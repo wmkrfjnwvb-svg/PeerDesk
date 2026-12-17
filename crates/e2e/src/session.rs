@@ -1211,162 +1211,211 @@ impl<'a> Pair<'a> {
         if !self.active() {
             return Ok(());
         }
-        let now = self.now;
         if to == self.host {
-            let _feedback = diag::enter(
-                "sender.feedback_receive",
-                TraceKey::Feedback(header.seq),
-                || {
-                    format!(
-                        "sent_us={} bytes={} flags={} queued_bytes={} flight_bytes={} target_bps={}",
-                        header.send_time.micros(),size,header.flags,self.pacer.queued_bytes(),self.tx.in_flight(),self.tx.rate_bps(),
-                    )
-                },
-            );
+            self.receive_control(net, size, header, body)
+        } else {
+            self.receive_media(size, header, body)
+        }
+    }
 
-            if self.s.withhold_confirmations
-                && self
-                    .frame_path
-                    .as_mut()
-                    .and_then(|p| p.departures.as_mut())
-                    .is_some_and(|trace| trace.receipts.withhold_confirmation(header.seq, now))
-            {
-                return Ok(());
-            }
-            // 反馈；顺便按请求重传丢了的分片。
-            let controlling = self.profile.start();
-            let before = self
-                .frame_path
-                .as_ref()
-                .and_then(|path| path.departures.as_ref())
-                .map(|_| {
-                    (
-                        frame_path::debug::Control::read(&self.tx),
-                        self.tx.oldest_unacked(),
-                    )
-                });
-            let mut decisions = Vec::new();
-            #[cfg(feature = "h264-head-gap")]
-            let history = self.s.temporal.then_some((&mut self.head_gap, header.seq));
-            #[cfg(not(feature = "h264-head-gap"))]
-            let history = None;
-            let response = self
-                .tx
-                .on_control_feedback_with(
-                    now,
-                    (header.flags, body),
-                    &mut self.peer_stage,
-                    history,
-                    |decision| {
-                        if before.is_some() {
-                            decisions.push(decision);
-                        }
-                    },
-                    |event| {
-                        if let Some(path) = &mut self.frame_path {
-                            path.settled(now, event);
-                        }
-                    },
-                )
-                .map(|control| {
-                    if control.stage == StageDisposition::Accepted {
-                        self.note_stage_receipt(header);
-                    }
-                    control.effect
-                });
-            // 纯阶段快照不产生新的网络样本、重传决策或发送机会。
-            if matches!(response, Ok(FeedbackEffect::StageOnly)) {
-                self.profile.stop(Part::Control, controlling);
-                return Ok(());
-            }
-            let confirmation = matches!(response, Ok(FeedbackEffect::DeliveryOnly));
-            #[cfg(feature = "h264-head-gap")]
-            if confirmation {
-                self.head_gap.reset();
-            }
-            if let (Some(path), Ok(_)) = (&mut self.frame_path, &response) {
-                for frame in self.tx.pending_frames() {
-                    path.feedback(frame);
-                }
-            }
-            if let (Some(trace), Some((control, oldest))) = (
-                self.frame_path.as_mut().and_then(|p| p.departures.as_mut()),
-                before,
-            ) {
-                for decision in decisions {
-                    diag::event("repair.decision", TraceKey::Frame(decision.frame), || {
-                        format!("{decision:?}")
-                    });
-
-                    trace.debug.retry(now, header.seq, decision);
-                }
-                let network = response.as_ref().ok().and_then(FeedbackEffect::network);
-                let sample = network
-                    .and_then(|_| self.tx.last_observation())
-                    .map(|o| o.feedback);
-                trace
-                    .receipts
-                    .processed(now, header.seq, oldest, network.unwrap_or_default());
-                trace
-                    .debug
-                    .feedback(now, header.seq, control, &self.tx, sample);
-            }
-            let Ok(effect) = response else {
-                diag::event("feedback.reject", TraceKey::None, String::new);
-
-                self.profile.stop(Part::Control, controlling);
-                return Ok(());
-            };
-            self.counter.after(self.tx.rate_bps(), self.tx.fps());
-            effect.apply(&mut self.tx, &mut self.pacer);
-            diag::event("arbiter.applied", TraceKey::None, || {
+    fn receive_control<N: Wire>(
+        &mut self,
+        net: &mut Shared<N>,
+        size: usize,
+        header: &Header,
+        body: &[u8],
+    ) -> Result<(), Error> {
+        let now = self.now;
+        let _feedback = diag::enter(
+            "sender.feedback_receive",
+            TraceKey::Feedback(header.seq),
+            || {
                 format!(
-                    "queued_bytes={} flight_bytes={} target_bps={} oldest={:?} key_pending={}",
+                    "sent_us={} bytes={} flags={} queued_bytes={} flight_bytes={} target_bps={}",
+                    header.send_time.micros(),
+                    size,
+                    header.flags,
                     self.pacer.queued_bytes(),
                     self.tx.in_flight(),
                     self.tx.rate_bps(),
-                    self.tx.oldest_unacked(),
-                    self.tx.key_pending()
                 )
-            });
+            },
+        );
 
-            self.profile.stop(Part::Control, controlling);
-            self.send(net)?;
-            if self.trace_events {
-                let events = self.tx.take_timed_events();
-                if let Some(j) = self.journal.as_mut() {
-                    j.decisions(&events);
-                }
-                for (_, e) in events {
-                    self.trace
-                        .push(format!("[{:>6} ms] {e}", now.micros() / 1000));
-                }
-            }
-            self.drain_journal(false);
-            if confirmation {
-                return Ok(());
-            }
-            if let Some(obs) = self.tx.last_observation() {
-                if let Some(j) = self.journal.as_mut() {
-                    j.feedback(now, &self.tx, &obs);
-                }
-                self.features.push(FeatureRow {
-                    t_ms: now.micros() / 1000,
-                    rate_bps: self.tx.rate_bps(),
-                    queue_us: obs.feedback.queue_delay_us,
-                    trend: obs.ext.trend_tenth_ms,
-                    train: obs.ext.train_bytes_per_s,
-                    loss: obs.feedback.loss_permille,
-                    recv: obs.feedback.recv_bytes_per_s,
-                    in_flight: obs.in_flight,
-                    true_rate_bps: net.inner.true_rate_bps(),
-                    true_queue_packets: net.in_flight(),
-                    true_queue_us: net.backlog_us(self.host, self.viewer),
-                    state: self.tx.rate_state(),
-                });
-            }
+        if self.s.withhold_confirmations
+            && self
+                .frame_path
+                .as_mut()
+                .and_then(|p| p.departures.as_mut())
+                .is_some_and(|trace| trace.receipts.withhold_confirmation(header.seq, now))
+        {
             return Ok(());
         }
+        let controlling = self.profile.start();
+        let Some(effect) = self.consume_control(header, body) else {
+            self.profile.stop(Part::Control, controlling);
+            return Ok(());
+        };
+        let network = effect.network().is_some();
+        self.counter.after(self.tx.rate_bps(), self.tx.fps());
+        effect.apply(&mut self.tx, &mut self.pacer);
+        diag::event("arbiter.applied", TraceKey::None, || {
+            format!(
+                "queued_bytes={} flight_bytes={} target_bps={} oldest={:?} key_pending={}",
+                self.pacer.queued_bytes(),
+                self.tx.in_flight(),
+                self.tx.rate_bps(),
+                self.tx.oldest_unacked(),
+                self.tx.key_pending()
+            )
+        });
+
+        self.profile.stop(Part::Control, controlling);
+        // 与主机相同，补确认可以撤销排队副本，不能顺便派发其他包。
+        if network {
+            self.send(net)?;
+        }
+        self.record_control_events();
+        if network {
+            self.record_network_sample(net);
+        }
+        Ok(())
+    }
+
+    /// 纯阶段快照和无效输入不进发送仲裁。其余报告按是否含网络测量分流。
+    fn consume_control(&mut self, header: &Header, body: &[u8]) -> Option<FeedbackEffect> {
+        let now = self.now;
+        let before = self
+            .frame_path
+            .as_ref()
+            .and_then(|path| path.departures.as_ref())
+            .map(|_| {
+                (
+                    frame_path::debug::Control::read(&self.tx),
+                    self.tx.oldest_unacked(),
+                )
+            });
+        let mut decisions = Vec::new();
+        #[cfg(feature = "h264-head-gap")]
+        let history = self.s.temporal.then_some((&mut self.head_gap, header.seq));
+        #[cfg(not(feature = "h264-head-gap"))]
+        let history = None;
+        let response = self
+            .tx
+            .on_control_feedback_with(
+                now,
+                (header.flags, body),
+                &mut self.peer_stage,
+                history,
+                |decision| {
+                    if before.is_some() {
+                        decisions.push(decision);
+                    }
+                },
+                |event| {
+                    if let Some(path) = &mut self.frame_path {
+                        path.settled(now, event);
+                    }
+                },
+            )
+            .map(|control| {
+                if control.stage == StageDisposition::Accepted {
+                    self.note_stage_receipt(header);
+                }
+                control.effect
+            });
+        if matches!(response, Ok(FeedbackEffect::StageOnly)) {
+            return None;
+        }
+        self.observe_control(header, before, decisions, &response);
+        let Ok(effect) = response else {
+            diag::event("feedback.reject", TraceKey::None, String::new);
+            return None;
+        };
+        #[cfg(feature = "h264-head-gap")]
+        if effect == FeedbackEffect::DeliveryOnly {
+            self.head_gap.reset();
+        }
+        Some(effect)
+    }
+
+    fn observe_control(
+        &mut self,
+        header: &Header,
+        before: Option<(frame_path::debug::Control, Option<u32>)>,
+        decisions: Vec<peerdesk_core::media::repair::Decision>,
+        response: &Result<FeedbackEffect, Error>,
+    ) {
+        let now = self.now;
+        if let (Some(path), Ok(_)) = (&mut self.frame_path, response) {
+            for frame in self.tx.pending_frames() {
+                path.feedback(frame);
+            }
+        }
+        if let (Some(trace), Some((control, oldest))) = (
+            self.frame_path.as_mut().and_then(|p| p.departures.as_mut()),
+            before,
+        ) {
+            for decision in decisions {
+                diag::event("repair.decision", TraceKey::Frame(decision.frame), || {
+                    format!("{decision:?}")
+                });
+
+                trace.debug.retry(now, header.seq, decision);
+            }
+            let network = response.as_ref().ok().and_then(FeedbackEffect::network);
+            let sample = network
+                .and_then(|_| self.tx.last_observation())
+                .map(|o| o.feedback);
+            trace
+                .receipts
+                .processed(now, header.seq, oldest, network.unwrap_or_default());
+            trace
+                .debug
+                .feedback(now, header.seq, control, &self.tx, sample);
+        }
+    }
+
+    fn record_control_events(&mut self) {
+        let now = self.now;
+        if self.trace_events {
+            let events = self.tx.take_timed_events();
+            if let Some(j) = self.journal.as_mut() {
+                j.decisions(&events);
+            }
+            for (_, e) in events {
+                self.trace
+                    .push(format!("[{:>6} ms] {e}", now.micros() / 1000));
+            }
+        }
+        self.drain_journal(false);
+    }
+
+    fn record_network_sample<N: Wire>(&mut self, net: &Shared<N>) {
+        let now = self.now;
+        if let Some(obs) = self.tx.last_observation() {
+            if let Some(j) = self.journal.as_mut() {
+                j.feedback(now, &self.tx, &obs);
+            }
+            self.features.push(FeatureRow {
+                t_ms: now.micros() / 1000,
+                rate_bps: self.tx.rate_bps(),
+                queue_us: obs.feedback.queue_delay_us,
+                trend: obs.ext.trend_tenth_ms,
+                train: obs.ext.train_bytes_per_s,
+                loss: obs.feedback.loss_permille,
+                recv: obs.feedback.recv_bytes_per_s,
+                in_flight: obs.in_flight,
+                true_rate_bps: net.inner.true_rate_bps(),
+                true_queue_packets: net.in_flight(),
+                true_queue_us: net.backlog_us(self.host, self.viewer),
+                state: self.tx.rate_state(),
+            });
+        }
+    }
+
+    fn receive_media(&mut self, size: usize, header: &Header, body: &[u8]) -> Result<(), Error> {
+        let now = self.now;
         if let Some(trace) = self.frame_path.as_mut().and_then(|p| p.departures.as_mut()) {
             trace.arrived(header.seq, now);
         }
@@ -1483,35 +1532,32 @@ impl<'a> Pair<'a> {
                     result.as_ref().map(Option::is_some).map_err(|_| ()),
                 );
             }
-            if let Some(record) = self
-                .decode_summary
-                .records
-                .iter_mut()
-                .find(|r| r.frame_id == frame_id)
-            {
-                record.completed = true;
-            }
-            match result {
-                Ok(Some(picture)) => {
-                    self.rx.decode_succeeded();
-                    self.stage.present_decoded(frame_id, picture)?;
-                    self.note_display(frame_id, None)?;
-                    if let Some(record) = self
-                        .decode_summary
-                        .records
-                        .iter_mut()
-                        .find(|r| r.frame_id == frame_id)
-                    {
-                        record.shown = true;
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => self.rx.decode_failed(),
-            }
+            let shown = self.present_completion(frame_id, result)?;
+            self.decode_summary.complete(frame_id, shown)?;
             // 当前任务的逻辑服务时间结束后，才开始下一个真实解码任务。
             self.start_decode();
         }
         Ok(())
+    }
+
+    fn present_completion(
+        &mut self,
+        frame_id: u32,
+        result: Result<Option<Picture>, Error>,
+    ) -> Result<bool, Error> {
+        Ok(match result {
+            Ok(Some(picture)) => {
+                self.rx.decode_succeeded();
+                self.stage.present_decoded(frame_id, picture)?;
+                self.note_display(frame_id, None)?;
+                true
+            }
+            Ok(None) => false,
+            Err(_) => {
+                self.rx.decode_failed();
+                false
+            }
+        })
     }
 
     fn note_display(&mut self, frame_id: u32, trigger: Option<u32>) -> Result<(), Error> {

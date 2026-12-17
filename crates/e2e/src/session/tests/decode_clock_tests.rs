@@ -795,3 +795,103 @@ fn decode_service_trace_replays_the_charge_by_worker_order_and_keeps_wall_separa
     pump_to(&mut pair, &mut net, Time(160_703));
     assert_eq!(pair.first_picture, Some(160_703));
 }
+
+#[test]
+fn delivery_only_updates_the_receipt_but_cannot_dispatch_an_unrelated_probe() {
+    use peerdesk_core::{
+        adaptive::Feedback,
+        cc::probe::ProbeCluster,
+        media::encode_feedback_v2,
+        video::{Codec, EncodedFrame, FrameHeader},
+    };
+    let s = scenario(decode_time::DecodeTime::Zero);
+    let (mut pair, mut net, _) = initialize(&s);
+    let mut tx = MediaSender::detached(SenderConfig::default(), Codec::H264);
+    tx.set_reports(true);
+    tx.set_fec(peerdesk_core::transport::Fec::Rs);
+    let encoded = |key| EncodedFrame {
+        payload: FrameHeader {
+            codec: Codec::H264,
+            key,
+            width: 1440,
+            height: 900,
+        }
+        .frame(&[0; 100]),
+        key,
+        qp: Some(41),
+    };
+    let key = tx.start_frame(Time::ZERO, 180_000);
+    tx.finish_frame(Time(1), &key, Some(encoded(true)), false)
+        .unwrap();
+    let mut borrowed = tx.start_frame(Time(2), 180_000);
+    borrowed.burst_limit = Some(borrowed.budget);
+    let pending = tx
+        .finish_frame(Time(3), &borrowed, Some(encoded(false)), true)
+        .unwrap();
+    for (index, packet) in (4..).zip(&pending) {
+        tx.on_packet_sent(Time(4), index, packet);
+    }
+    tx.on_feedback(
+        Time(5),
+        &Feedback {
+            floor: 1,
+            delivered: 1,
+            loss_permille: 111,
+            ..Feedback::default()
+        },
+    );
+    tx.screen_changed(Time(65_000));
+    let job = tx.start_frame(Time(70_000), 180_000);
+    assert!(job.burst_limit.is_some());
+    let current = tx
+        .finish_frame(Time(181_900), &job, Some(encoded(false)), false)
+        .unwrap();
+    for (index, packet) in (10..).zip(&current) {
+        tx.on_packet_sent(Time(182_000), index, packet);
+    }
+    assert_eq!(tx.oldest_unacked(), Some(2));
+    pair.tx = tx;
+    pair.now = Time(300_000);
+    net.advance_to(pair.now);
+    let host = pair.host;
+    pair.pacer.push_probe(ProbeCluster {
+        id: 9,
+        target_bps: 2_000_000,
+        packets: 3,
+    });
+    let echo = encode_feedback_v2(
+        &Feedback {
+            floor: 3,
+            delivered: 3,
+            ..Feedback::default()
+        },
+        &[],
+        None,
+    );
+    let h = Header {
+        channel: Channel::Control,
+        flags: reports::DELIVERY_ONLY,
+        conn_id: 0,
+        seq: 99,
+        send_time: Time(290_000),
+    };
+    pair.deliver(
+        &mut net,
+        host,
+        echo.len() + peerdesk_core::proto::HEADER_LEN,
+        &h,
+        &echo,
+    )
+    .unwrap();
+    assert_eq!(pair.tx.oldest_unacked(), None);
+    assert!(pair.features.is_empty());
+    assert!(
+        net.peek_time().is_none(),
+        "the host only calls send_paced for network reports"
+    );
+    pair.send(&mut net).unwrap();
+    assert!(
+        net.peek_time().is_some(),
+        "normal pacing still owns the probe"
+    );
+}

@@ -136,6 +136,18 @@ pub struct DecodeReceipt {
 }
 
 impl DecodeSummary {
+    /// 单个工作线程，下一项只能在这一项完成后开工。不能靠回扫同号帧补记完成。
+    pub(crate) fn complete(&mut self, frame: u32, shown: bool) -> Result<(), peerdesk_core::Error> {
+        let last = self
+            .records
+            .last_mut()
+            .filter(|r| !r.completed && r.frame_id == frame)
+            .ok_or(peerdesk_core::Error::Inconsistent("解码结果与当前任务不符"))?;
+        last.completed = true;
+        last.shown = shown;
+        Ok(())
+    }
+
     /// 启动服务的任务，包括终点尚未完成的工作。未开工的任务另记在 unfinished。
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
         writeln!(
@@ -211,5 +223,50 @@ mod tests {
         ] {
             assert!(DecodeTime::parse(text).is_none(), "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn decode_service_trace_completion_and_receipt_are_independent() {
+        let mut log = DecodeSummary::default();
+        assert!(log.complete(1, true).is_err());
+        log.records.push(DecodeRecord {
+            frame_id: 7,
+            enqueued: Time(400),
+            started: Time(505),
+            ready: Time(1005),
+            wall_us: 103,
+            charged_us: 500,
+            completed: false,
+            shown: false,
+        });
+        assert!(log.complete(6, true).is_err());
+        log.complete(7, false).unwrap();
+        assert!(log.complete(7, true).is_err());
+        let mut jobs = Vec::new();
+        log.write(&mut jobs).unwrap();
+        assert_eq!(
+            String::from_utf8(jobs).unwrap().lines().nth(1),
+            Some("7,400,505,1005,103,500,true,false")
+        );
+        log.receipts.push(DecodeReceipt {
+            frame: 7,
+            seq: 5,
+            sent: Time(20000),
+            received: Time(24678),
+            latest: false,
+        });
+        let mut reports = Vec::new();
+        log.write_receipts(&mut reports).unwrap();
+        assert_eq!(
+            String::from_utf8(reports).unwrap().lines().nth(1),
+            Some("7,5,20000,24678,false")
+        );
+        assert!(log.write(&mut [0; 2][..]).is_err());
+        assert!(log.write_receipts(&mut [0; 2][..]).is_err());
     }
 }
