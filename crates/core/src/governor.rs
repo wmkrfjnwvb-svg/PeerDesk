@@ -807,4 +807,26 @@ mod tests {
         assert!(!film.due(Time(11 * 1_000_000 / 360)));
         assert!(film.due(Time(12 * 1_000_000 / 360)));
     }
+
+    #[test]
+    fn integer_periods_have_an_exact_edge_and_one_source_tick_expires() {
+        let mut legacy = FpsGovernor::new(100);
+        legacy.on_frame(Time::ZERO, 1, false, 1, 1, None);
+        assert!(!legacy.due(Time(8999)));
+        assert!(legacy.due(Time(9000)));
+
+        for (policy, source, start, wait) in [
+            (ContentPolicy::GAME, 100, 10_001, 10_000),
+            (ContentPolicy::VIDEO, 200, 10_001, 10_000),
+            (ContentPolicy::GAME, 200, 14_999, 5_001),
+            (ContentPolicy::GAME, 200, 15_000, 10_000),
+        ] {
+            let mut g = FpsGovernor::with_policy(source, &policy);
+            g.fit_fps = 100;
+            g.on_frame(Time::ZERO, 1, false, 1, 1, None);
+            g.on_frame(Time(start), 1, false, 1, 1, None);
+            assert!(!g.due(Time(start + wait - 1)));
+            assert!(g.due(Time(start + wait)));
+        }
+    }
 }
