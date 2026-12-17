@@ -1,5 +1,5 @@
 //! 软件 H.264 每次任务的决策。记录分支和标量，不接收画面、码流、抽样、路径或错误文本。
-use crate::qp::{Choice, Kind};
+use crate::encode::Plan;
 use peerdesk_core::time::Time;
 use std::cell::RefCell;
 use std::fmt::{self, Display, Write};
@@ -47,24 +47,11 @@ impl<T: Display> Display for Value<T> {
     }
 }
 
-pub(super) struct Plan {
-    pub kind: Kind,
-    pub fresh: bool,
-    pub force_key: bool,
-    pub rate_from_sender: bool,
-    pub bps: u64,
-    pub target: u64,
-    pub limit: &'static str,
-    pub allowed: u64,
-    pub cap: Option<u8>,
-    pub choice: Choice,
-}
-
 impl Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let c = self.choice;
         write!(f, "kind={:?} fresh={} force_key={} rate_from_sender={} bps={} target={} limit={} allowed={} cap={} source={} candidate={} selected={}",
-            self.kind, self.fresh, self.force_key, self.rate_from_sender, self.bps, self.target, self.limit, self.allowed, Value(self.cap), c.source, c.candidate, c.qp)?;
+            self.kind, self.fresh, self.force_key, self.rate_from_sender, self.bps, self.budget.target, self.limit, self.budget.key_allowed, Value(self.cap), c.source, c.candidate, c.qp)?;
         if let Some(s) = c.step {
             write!(
                 f,

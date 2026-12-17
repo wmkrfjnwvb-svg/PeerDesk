@@ -14,6 +14,7 @@ use openh264::decoder::Decoder;
 #[cfg(feature = "soft")]
 use openh264::formats::YUVSource;
 
+mod encode;
 mod encode_log;
 mod planes;
 pub use encode_log::with_h264_encode_log;
@@ -1789,13 +1790,7 @@ impl H264Encoder {
         w: usize,
         h: usize,
     ) -> Option<(u64, Option<(qp::Kind, u8)>)> {
-        let kind = if key {
-            qp::Kind::Key
-        } else if changed {
-            qp::Kind::Change
-        } else {
-            qp::Kind::Refine
-        };
+        let kind = qp::Kind::for_input(key, changed);
         // 用自己码控的硬件编码器（VideoToolbox）：连上以后宽带上限住每帧 QP
         let cap = self.wide_cap(bps);
         if let Some(e) = self.hw.as_mut() {
@@ -1922,407 +1917,6 @@ impl H264Encoder {
             captured_at: self.frame_at.unwrap_or_default(),
             changed,
         }
-    }
-
-    /// 编一帧（CPU 画面或显卡画面）。
-    fn encode_input(
-        &mut self,
-        input: Input<'_>,
-        sample: FrameSample,
-        budget: usize,
-    ) -> Result<Option<EncodedFrame>, Error> {
-        // 这一次没有转换（画面没变、只取硬件攒着的帧）时报 0，不沿用上一次的
-        // （以前沿用：统计里出现“编码 31 ms（其中颜色转换 184 ms）”这种转换比总时间还大的数）
-        let update = PictureUpdate::of(sample, std::mem::take(&mut self.retry_change));
-        let changed = update.changed();
-        self.deferred = false;
-        self.convert_us = 0;
-        self.timing = EncodeTiming::default();
-        self.last_budget = budget;
-        let size = match input {
-            // CPU 画面：与采集端共用同一份尺寸规则
-            Input::Rgb(rgb) => self.resolution.size(
-                (rgb.screen().width(), rgb.screen().height()),
-                self.scale_permille,
-                self.view,
-            ),
-            // 显卡画面：采集端已经按编码尺寸准备好了
-            Input::Gpu(frame) => frame.size(),
-            // 内容描述：和 CPU 画面一样按比例和窗口算
-            Input::Described(content) => {
-                self.resolution
-                    .size(content.size, self.scale_permille, self.view)
-            }
-        };
-        // 按“上一次编出来的尺寸”判断，和用的是硬件还是软件编码器无关
-        let fresh = self.encoded_size != Some(size);
-        // 编码分辨率、控制端窗口变了：尺寸真的变了，关键帧的原因写它
-        if let Some(why) = self.resize_reason.take() {
-            if fresh && self.key_reason.is_empty() {
-                self.key_reason = why;
-            }
-        }
-        if !fresh && !changed && !self.force_key {
-            // 画面停下了：先等一会儿，确认真的停了再补清晰。
-            self.still = self.still.saturating_add(1);
-            // 硬件编码器还攒着之前交的帧：先把它们取回来
-            if !self.hw_sent.is_empty() {
-                return Ok(match self.poll_hardware() {
-                    Hw::Frame(data, key, request) if !data.is_empty() => {
-                        Some(self.finish_hardware(&data, key, size, request))
-                    }
-                    Hw::Frame(..) | Hw::Pending | Hw::Skipped | Hw::Off => None,
-                });
-            }
-            if self.refine_left == 0 || !self.stopped() {
-                if self.hw.is_none() {
-                    let outcome = if self.refine_left == 0 {
-                        "inactive"
-                    } else {
-                        "wait"
-                    };
-                    encode_log::record(
-                        self.frame_id,
-                        self.frame_at,
-                        format_args!("outcome={outcome}"),
-                    );
-                }
-                return Ok(None);
-            }
-        } else {
-            // 停过一阵之后的第一帧变化：不按停下前最后一帧变化推 QP（见 qp::QpControl::on_still）
-            if changed && self.stopped() {
-                self.qp.on_still();
-            }
-            self.still = 0;
-            self.changed_at = self.frame_at;
-        }
-        self.timing.width = size.0;
-        self.timing.height = size.1;
-        let bps = self.encode_bps(budget);
-        // 有硬件编码器就用它（快得多、几乎不占 CPU）；没有或失败时用 OpenH264
-        let (w, h, hw) = match input {
-            Input::Rgb(screen) => {
-                let prepared = self.planes.prepare(screen, size)?;
-                let (w, h) = prepared.coded;
-                self.timing.scale_us = prepared.scale_us;
-                self.convert_us = prepared.total_us;
-                let encoding = std::time::Instant::now();
-                let hw = self.encode_hardware(w, h, bps, update);
-                self.timing.encode_us = micros_since(encoding);
-                (w, h, hw)
-            }
-            Input::Gpu(frame) => {
-                self.timing.nv12_direct = true;
-                let encoding = std::time::Instant::now();
-                let hw = self.encode_hardware_gpu(frame, bps, update)?;
-                // 读回或在显卡上拷贝的时间记在“准备画面”（`convert_us`）里，其余是编码器本身
-                self.timing.encode_us = micros_since(encoding).saturating_sub(self.convert_us);
-                (usize::from(size.0), usize::from(size.1), hw)
-            }
-            // 内容描述没有像素：不转换，也不走硬件（模型后端接在软件后端的位置上）
-            Input::Described(_) => (usize::from(size.0), usize::from(size.1), Hw::Off),
-        };
-        self.timing.hardware = !matches!(hw, Hw::Off);
-        self.timing.set_failures = self.hw.as_mut().map_or(0, |e| e.take_set_failures());
-        match hw {
-            Hw::Frame(data, key, request) if !data.is_empty() => {
-                self.timing.convert_us = self.convert_us.saturating_sub(self.timing.scale_us);
-                return Ok(Some(self.finish_hardware(&data, key, size, request)));
-            }
-            // 还没编好，或编码器丢了这一帧：这一次没有帧发（之后再取）
-            Hw::Frame(..) | Hw::Pending => {
-                self.timing.convert_us = self.convert_us.saturating_sub(self.timing.scale_us);
-                return Ok(None);
-            }
-            // 决定不编。显卡画面是先定怎么编、再准备画面，这一次什么都没干：不算编码任务（宽高为 0，和只取硬件
-            // 攒着的帧那几次一样），不然诊断里多出一次“准备画面 0 ms、交法是默认的 CPU 转换”的任务。
-            // CPU 画面定之前已经转过颜色，那是真花的时间，照实报。
-            Hw::Skipped => {
-                if matches!(input, Input::Gpu(_)) {
-                    self.timing.width = 0;
-                    self.timing.height = 0;
-                }
-                self.timing.convert_us = self.convert_us.saturating_sub(self.timing.scale_us);
-                return Ok(None);
-            }
-            Hw::Off => {}
-        }
-        if let Input::Gpu(frame) = input {
-            // 软件编码：显卡画面读回一次（只拷贝、拆平面，不转颜色、不缩放）
-            self.timing.input = InputPath::Readback;
-            let reading = std::time::Instant::now();
-            let nv12 = frame.read_nv12()?;
-            // 读回是在等显卡（和它的锁），不是 CPU 在算；后面拆平面才是 CPU 的活
-            self.timing.wait_us = self.timing.wait_us.saturating_add(micros_since(reading));
-            self.planes.readback(nv12.data(), w, h);
-            self.convert_us = self.convert_us.saturating_add(micros_since(reading));
-        }
-        self.timing.convert_us = self.convert_us.saturating_sub(self.timing.scale_us);
-        let encoding = std::time::Instant::now();
-        // 后端按实际编的尺寸配置：奇数的宽高在转换时已经补成偶数（`w`、`h`），帧头里写的还是原来的 `size`
-        let coded = (
-            u16::try_from(w).unwrap_or(u16::MAX),
-            u16::try_from(h).unwrap_or(u16::MAX),
-        );
-        let fresh = self.soft.size() != Some(coded);
-        // 尺寸变了（或上一帧出错复位了）：重新配置，从关键帧开始；否则只告诉后端现在的码率、帧率。
-        self.bps = self.encode_bps(budget);
-        let rates = Rates {
-            bps: self.bps,
-            fps: self.fps,
-        };
-        if fresh {
-            self.soft
-                .reconfigure(coded, rates)
-                .map_err(|_| Error::Inconsistent("创建 H.264 编码器失败"))?;
-        } else {
-            self.soft
-                .set_rates(rates)
-                .map_err(|_| Error::Inconsistent("H.264 编码失败"))?;
-        }
-        let area = match input {
-            Input::Rgb(rgb) if changed && !fresh && !self.force_key => {
-                Some(self.area.observe(rgb.screen()))
-            }
-            Input::Rgb(rgb) if fresh || self.force_key => {
-                let _ = self.area.observe(rgb.screen());
-                None
-            }
-            // 内容描述：抽样已经在描述里，比较和记账走同一段代码
-            Input::Described(c) if changed && !fresh && !self.force_key => Some(
-                self.area
-                    .observe_sample(c.size, &c.area_pixels, &c.area_detail),
-            ),
-            Input::Described(c) if fresh || self.force_key => {
-                let _ = self
-                    .area
-                    .observe_sample(c.size, &c.area_pixels, &c.area_detail);
-                None
-            }
-            Input::Rgb(_) | Input::Gpu(_) | Input::Described(_) => None,
-        };
-        // 交给软件后端的是转好的平面，还是内容描述里这个编码尺寸的那一份
-        let source = match input {
-            Input::Described(c) => Some((
-                c.version,
-                c.luma_at(coded).ok_or(Error::InvalidArgument(
-                    "内容描述里没有这个编码尺寸的亮度抽样",
-                ))?,
-            )),
-            Input::Rgb(_) | Input::Gpu(_) => None,
-        };
-        // 这一帧的 QP（见 qp 模块）：关键帧按大帧规则装进时限，在变的帧跟着目标，停下的帧往下补
-        let kind = if fresh || self.force_key {
-            qp::Kind::Key
-        } else if changed {
-            qp::Kind::Change
-        } else {
-            qp::Kind::Refine
-        };
-        let pixels = u64::from(size.0).saturating_mul(u64::from(size.1));
-        let target = u64::try_from(budget).unwrap_or(u64::MAX);
-        let key_allowed = self.burst_bytes(kind, target, self.bps);
-        let limit = if self
-            .burst_limit
-            .is_some_and(|bytes| u64::try_from(bytes) == Ok(key_allowed))
-        {
-            "input"
-        } else if self.big_frame_us == 0 {
-            "unlimited"
-        } else if self.rate_stale && kind != qp::Kind::Refine {
-            "stale"
-        } else {
-            "rate"
-        };
-        let cap = self.wide_cap(self.bps);
-        self.qp.set_limits(cap, self.refine_step());
-        let queue = match self.service {
-            Some(s) if s.queue_full() => self.qp.full_queue(
-                s.prior_parity(),
-                |input, actual| s.covers_growth(input, actual, target),
-                |n| s.can_repeat(n),
-            ),
-            // 空报告可能只在催更早的参考。只有上一帧独自在途才把超支归给它。
-            Some(s) if !s.queue_sampled() => match s.pending() {
-                peerdesk_core::media::PendingReference::Previous => qp::Queue::Unreported,
-                peerdesk_core::media::PendingReference::Earlier
-                | peerdesk_core::media::PendingReference::Partial
-                | peerdesk_core::media::PendingReference::Drained => qp::Queue::Unknown,
-            },
-            Some(s) if kind == qp::Kind::Refine && s.partial_sample() => qp::Queue::Recovering,
-            Some(_) => qp::Queue::Below,
-            None => qp::Queue::Unknown,
-        };
-        let qp_budget = qp::Budget {
-            target,
-            key_allowed,
-            queue,
-        };
-        // 变了的抽样点（QP 表里它们不算静止的部分，见 qp::QpMap）
-        let moved = area.is_some().then(|| self.area.changed());
-        let choice = match self.coarse_qp.take() {
-            Some(q) => qp::Choice {
-                source: "override",
-                candidate: q,
-                qp: self.qp.capped(kind, q),
-                step: None,
-            },
-            None => self
-                .qp
-                .choose(kind, qp_budget, pixels, area.map(|a| a.by_detail), moved),
-        };
-        let choice = if self.renew_reference
-            && kind == qp::Kind::Change
-            && !self.rate_stale
-            && self.burst_limit.is_none()
-            && self.big_frame_us > 0
-        {
-            self.qp.renew_reference(choice, qp_budget, pixels, moved)
-        } else {
-            choice
-        };
-        let choice = if kind == qp::Kind::Refine
-            && self.service.is_some_and(|s| s.calibration_allowed())
-            && !self.rate_stale
-        {
-            self.refine_cost
-                .corrected(choice, self.qp.refine_allowance(target, queue))
-        } else {
-            choice
-        };
-        let plan = encode_log::Plan {
-            kind,
-            fresh,
-            force_key: self.force_key,
-            rate_from_sender: self.rate_bps.is_some(),
-            bps: self.bps,
-            target,
-            limit,
-            allowed: key_allowed,
-            cap,
-            choice,
-        };
-        let qp = choice.qp;
-        // 补清晰补不动了（降一步的量链路一次装不下，见 qp::REFINE_STEP_KEY_TIMES）：这个码率下就算补完，
-        // 不再编（否则画面不动也一直按同一个 QP 编空帧）。画面再变时重新开始补。
-        if kind == qp::Kind::Refine && !fresh && self.qp.top().is_some_and(|now| qp >= now) {
-            self.refine_left = 0;
-            encode_log::record(
-                self.frame_id,
-                self.frame_at,
-                format_args!("outcome=no_improvement {plan}"),
-            );
-            return Ok(None);
-        }
-        let quote = refine::Quote(self.refine_estimate(choice, target));
-        if quote.0.is_some_and(|q| self.defer_refine(q)) {
-            self.deferred = true;
-            encode_log::record(
-                self.frame_id,
-                self.frame_at,
-                format_args!("outcome=defer_refine {plan}{quote}"),
-            );
-            return Ok(None);
-        }
-        // 后端新开之后第一帧只能按它的默认 QP 编、要别的就得多编一次初始化时（见 BackendTraits::first_frame_qp，
-        // openh264 就是这样）：只有要明显更粗（窄带宽上的大帧规则）才值得多编这一次；要更细或差不多时就按默认的编，
-        // 之后补清晰补上（局域网上省掉一次编码：会话开头本来就忙）。
-        let default_qp = self.soft.info().traits.first_frame_qp;
-        let qp = match default_qp {
-            Some(default) if fresh && qp < default.saturating_add(PRIME_ABOVE) => default,
-            Some(_) | None => qp,
-        };
-        let asked = qp;
-        let prime = fresh && default_qp.is_some_and(|q| q != asked);
-        let first = self
-            .submit_soft(source, budget, qp, self.force_key || fresh)
-            .inspect_err(|_| {
-                encode_log::record(
-                    self.frame_id,
-                    self.frame_at,
-                    format_args!("outcome=first_error {plan} asked={asked} prime={prime}"),
-                )
-            })?;
-        // 多编的那一次是初始化的开销（和打开编码器一样），不算进编码耗时：帧率调节按编码耗时判断 CPU
-        // 跟不跟得上，算进去的话每次新开编码器都像 CPU 过载（实测 100 帧时被降到 50 帧）。
-        let primed = first.timing.setup_us > 0;
-        let mut computed = first.timing.compute_us;
-        let (mut key, mut data) = (first.key, first.data);
-        let mut qp = qp;
-        // 整屏变化（切换窗口这类“场景切换”）编出来远超大帧时限：上一帧的大小推算不出这种帧。按它的实际大小
-        // 推一个装得进的 QP 重编（照 libvpx 屏幕内容实时模式的 vp9_encodedframe_overshoot）。openh264 编完
-        // 参考帧就更新了，不能原样重编，只能重编成关键帧——整屏都换了，关键帧和增量帧差不多大。openh264 自己
-        // 检测到场景切换出的关键帧（用的还是我们给的 QP）也一样处理。
-        let whole = area.is_none_or(|a| a.by_points >= qp::LARGE_CHANGE_PERMILLE);
-        let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        let eligible = kind == qp::Kind::Change && whole && self.big_frame_us != 0;
-        let retry_qp = eligible
-            .then(|| self.qp.overshoot_qp(bytes, qp, key_allowed))
-            .flatten();
-        let mut retry_us = None;
-        if let Some(q) = retry_qp.filter(|q| self.qp.allows(*q)) {
-            let again = self.submit_soft(source, budget, q, true).inspect_err(|_| {
-                encode_log::record(
-                    self.frame_id,
-                    self.frame_at,
-                    format_args!(
-                        "outcome=retry_error {plan} asked={asked} first_bytes={bytes} retry_qp={q}"
-                    ),
-                )
-            })?;
-            retry_us = Some(again.timing.compute_us);
-            computed = computed.saturating_add(again.timing.compute_us);
-            (key, data) = (again.key, again.data);
-            qp = q;
-            self.key_reason = "整屏变化编出来远超大帧时限，按实际大小重编成关键帧";
-        }
-        self.timing.encode_us = if primed {
-            computed
-        } else {
-            micros_since(encoding)
-        };
-        let kind = if key { qp::Kind::Key } else { kind };
-        if kind != qp::Kind::Refine {
-            self.timing.qp_cap = self.qp.active_cap();
-        }
-        // 这一帧编了画面的哪些地方（更新 QP 表）：关键帧整幅，变化帧按抽样点，补清晰的帧画面没变；没抽样时不知道
-        let coded = match (kind, area) {
-            (qp::Kind::Key, _) => qp::Coded::Whole(self.area.detail()),
-            (qp::Kind::Change, Some(_)) => {
-                qp::Coded::Changed(self.area.changed(), self.area.detail())
-            }
-            (qp::Kind::Refine, _) => qp::Coded::Unchanged,
-            (qp::Kind::Change, None) => qp::Coded::Unknown,
-        };
-        let actual = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        self.refine_cost.observe(kind, choice, target, actual, area);
-        self.qp
-            .commit_frame(kind, actual, qp, pixels, coded, qp_budget);
-        let converged = self.qp.converged();
-        let retry = if retry_us.is_some() {
-            "encoded"
-        } else if retry_qp.is_some() {
-            "blocked_by_cap"
-        } else if eligible {
-            "not_needed"
-        } else {
-            "ineligible"
-        };
-        encode_log::record(self.frame_id, self.frame_at, format_args!(
-            "outcome=encoded {plan} asked={asked} prime={prime} setup_us={} first_us={} first_key={} first_bytes={bytes} whole={whole} retry={retry} retry_qp={} retry_us={} final_qp={qp} final_bytes={} key={key} converged={converged}{quote} area_points={} area_detail={}",
-            first.timing.setup_us, first.timing.compute_us, first.key, encode_log::Value(retry_qp),
-            encode_log::Value(retry_us), data.len(),
-            encode_log::Value(area.map(|a| a.by_points)), encode_log::Value(area.map(|a| a.by_detail))
-        ));
-        self.force_key = false;
-        if key {
-            let reason = std::mem::take(&mut self.key_reason);
-            self.note_key(reason, fresh, size);
-        }
-        self.refine_left = Self::refinement_steps(converged);
-        self.timing.qp = Some(qp);
-        Ok(Some(self.finish(&data, key, size, Some(qp))))
     }
 
     /// 画面没变时取硬件攒着的帧；停了一阵还取不到，让编码器交出来。
@@ -2928,6 +2522,7 @@ mod tests {
     use std::ffi::c_void;
     use std::sync::Arc;
     mod plane_reuse;
+    mod software_plan;
     mod submission;
 
     pub(super) fn busy_service() -> peerdesk_core::media::ServiceBudget {
@@ -3162,15 +2757,18 @@ mod tests {
             None,
         );
         assert_eq!(choice.qp, 33);
-        let plan = encode_log::Plan {
+        let plan = encode::Plan {
             kind: qp::Kind::Refine,
             fresh: false,
             force_key: false,
             rate_from_sender: true,
             bps: 60_000,
-            target: 1_500,
+            budget: qp::Budget {
+                target: 1_500,
+                key_allowed: 2_000,
+                queue: qp::Queue::Unknown,
+            },
             limit: "rate",
-            allowed: 2_000,
             cap: None,
             choice,
         };
