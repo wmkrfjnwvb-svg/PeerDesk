@@ -163,16 +163,24 @@ pub struct Nv12 {
 }
 
 impl Nv12 {
+    fn storage(width: u16, height: u16) -> Result<usize, Error> {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(Error::InvalidArgument("NV12 的宽高必须是正偶数"));
+        }
+        // 在 32 位设备上还须满足单个缓冲区的长度限制。
+        let pixels = usize::from(width) * usize::from(height);
+        pixels
+            .checked_add(pixels / 2)
+            .filter(|&n| isize::try_from(n).is_ok())
+            .ok_or(Error::InvalidArgument("NV12 画面过大"))
+    }
+
     /// 用现成的数据创建。宽高必须是正偶数，数据长度必须是 `宽 × 高 × 3 / 2`。
     ///
     /// # Errors
     /// 尺寸或数据长度不对。
     pub fn new(width: u16, height: u16, data: Vec<u8>) -> Result<Self, Error> {
-        let (w, h) = (usize::from(width), usize::from(height));
-        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-            return Err(Error::InvalidArgument("NV12 的宽高必须是正偶数"));
-        }
-        if data.len() != w * h * 3 / 2 {
+        if data.len() != Self::storage(width, height)? {
             return Err(Error::Inconsistent("NV12 数据长度与尺寸不符"));
         }
         Ok(Self {
@@ -211,7 +219,7 @@ impl Nv12 {
     /// 只拷贝，不转颜色；平面不够长时缺的部分补黑。
     ///
     /// # Errors
-    /// 宽高取偶数后为 0。
+    /// 宽高取偶数后为 0，或缓冲区长度超出平台限制。
     pub fn from_planes(
         width: u16,
         height: u16,
@@ -222,16 +230,16 @@ impl Nv12 {
     ) -> Result<Self, Error> {
         let (width, height) = (width & !1, height & !1);
         let (w, h) = (usize::from(width), usize::from(height));
-        let mut data = Vec::with_capacity(w * h * 3 / 2);
-        copy_rows(&mut data, y, y_pitch, w, h, 16);
-        copy_rows(&mut data, uv, uv_pitch, w, h / 2, 128);
+        let mut data = Vec::with_capacity(Self::storage(width, height)?);
+        append_plane(&mut data, y, y_pitch, w, h, 16);
+        append_plane(&mut data, uv, uv_pitch, w, h / 2, 128);
         Self::new(width, height, data)
     }
 
     /// 从 I420 的三个平面（OpenH264 的输出）拼成 NV12：亮度照拷，两个色度平面交错。不转颜色。
     ///
     /// # Errors
-    /// 宽高取偶数后为 0。
+    /// 宽高取偶数后为 0，或缓冲区长度超出平台限制。
     pub fn from_i420(
         width: u16,
         height: u16,
@@ -241,29 +249,65 @@ impl Nv12 {
     ) -> Result<Self, Error> {
         let (width, height) = (width & !1, height & !1);
         let (w, h) = (usize::from(width), usize::from(height));
-        let mut data = Vec::with_capacity(w * h * 3 / 2);
-        copy_rows(&mut data, y.0, y.1, w, h, 16);
-        for row in 0..h / 2 {
-            let us = u.0.get(row * u.1..).unwrap_or_default();
-            let vs = v.0.get(row * v.1..).unwrap_or_default();
-            for col in 0..w / 2 {
-                data.push(us.get(col).copied().unwrap_or(128));
-                data.push(vs.get(col).copied().unwrap_or(128));
-            }
+        let mut data = vec![0; Self::storage(width, height)?];
+        let (luma, chroma) = data.split_at_mut(w * h);
+        copy_rows(luma, y.0, y.1, w, 16);
+        for (row, dst) in chroma.chunks_exact_mut(w).enumerate() {
+            let pairs = dst.as_chunks_mut::<2>().0;
+            let us = plane_row(u.0, u.1, row, pairs.len());
+            let vs = plane_row(v.0, v.1, row, pairs.len());
+            interleave(pairs, us, vs);
         }
         Self::new(width, height, data)
     }
 }
 
-/// 从每行 `pitch` 字节的平面里拷 `rows` 行、每行 `width` 字节到 `out` 后面；不够的补 `fill`。
-fn copy_rows(out: &mut Vec<u8>, plane: &[u8], pitch: usize, width: usize, rows: usize, fill: u8) {
-    for row in 0..rows {
-        let line = plane
-            .get(row * pitch..)
-            .and_then(|r| r.get(..width.min(r.len())))
-            .unwrap_or_default();
+/// 只取有效宽度。行偏移无法表示时按缺行处理，不能绕回平面开头。
+fn plane_row(data: &[u8], pitch: usize, row: usize, width: usize) -> &[u8] {
+    let rest = data.get(row.saturating_mul(pitch)..).unwrap_or_default();
+    rest.split_at(rest.len().min(width)).0
+}
+
+/// 交替写入完整色度对。某个平面提前结束时仍保留另一个平面的有效数据。
+fn interleave(dst: &mut [[u8; 2]], us: &[u8], vs: &[u8]) {
+    if us.len() == dst.len() && vs.len() == dst.len() {
+        for (pair, (&u, &v)) in dst.iter_mut().zip(us.iter().zip(vs)) {
+            *pair = [u, v];
+        }
+        return;
+    }
+    dst.fill([128, 128]);
+    for ([u, _], &value) in dst.iter_mut().zip(us) {
+        *u = value;
+    }
+    for ([_, v], &value) in dst.iter_mut().zip(vs) {
+        *v = value;
+    }
+}
+
+/// 已交错平面按原行宽复制，无须预填整幅画面。
+fn append_plane(
+    out: &mut Vec<u8>,
+    plane: &[u8],
+    pitch: usize,
+    width: usize,
+    height: usize,
+    fill: u8,
+) {
+    for row in 0..height {
+        let line = plane_row(plane, pitch, row, width);
         out.extend_from_slice(line);
         out.extend(std::iter::repeat_n(fill, width - line.len()));
+    }
+}
+
+/// 只填充缺少的部分，完整行直接复制。
+fn copy_rows(out: &mut [u8], plane: &[u8], pitch: usize, width: usize, fill: u8) {
+    for (row, dst) in out.chunks_exact_mut(width).enumerate() {
+        let line = plane_row(plane, pitch, row, width);
+        let (valid, missing) = dst.split_at_mut(line.len());
+        valid.copy_from_slice(line);
+        missing.fill(fill);
     }
 }
 
@@ -355,8 +399,8 @@ pub fn nv12_to_rgb(
     out.reserve(width * height);
     let clamp = |v: i32| u32::try_from((v >> 8).clamp(0, 255)).unwrap_or(0);
     for row in 0..height {
-        let luma = y.get(row * pitch..).unwrap_or_default();
-        let chroma = uv.get((row / 2) * pitch..).unwrap_or_default();
+        let luma = plane_row(y, pitch, row, width);
+        let chroma = plane_row(uv, pitch, row / 2, width.saturating_add(width & 1));
         for col in 0..width {
             let c = 298 * (i32::from(luma.get(col).copied().unwrap_or(16)) - 16) + 128;
             let pair = col & !1;
@@ -494,6 +538,70 @@ mod tests {
     }
 
     #[test]
+    fn nv12_does_not_repeat_the_top_line_when_a_stride_overflows() {
+        let pitch = usize::MAX / 2 + 1;
+        let y = [32, 45, 50, 60];
+        let u = [12, 34];
+        let v = [56, 78];
+        let packed = [12, 56, 34, 78];
+        let a = Nv12::from_planes(4, 6, &y, pitch, &packed, pitch).unwrap();
+        let b = Nv12::from_i420(4, 6, (&y, pitch), (&u, pitch), (&v, pitch)).unwrap();
+        for view in [a, b] {
+            let (luma, chroma) = view.planes();
+            assert_eq!(&luma[..4], &y);
+            assert_eq!(&luma[4..], &[16; 20]);
+            assert_eq!(&chroma[..4], &packed);
+            assert_eq!(&chroma[4..], &[128; 8]);
+        }
+    }
+
+    #[test]
+    fn nv12_interleaves_partial_chroma_planes_independently() {
+        let n = Nv12::from_i420(
+            7,
+            5,
+            (&[10, 11, 12, 13], 2),
+            (&[1, 2, 3, 0, 4, 5], 4),
+            (&[6, 7, 8, 0, 0, 9], 5),
+        )
+        .unwrap();
+        assert_eq!((n.width(), n.height()), (6, 4));
+        assert_eq!(n.planes().1, &[1, 6, 2, 7, 3, 8, 4, 9, 5, 128, 128, 128]);
+        let n = Nv12::from_i420(4, 4, (&[], 0), (&[1], 0), (&[8, 9], 0)).unwrap();
+        assert_eq!(n.planes().1, &[1, 8, 128, 9, 1, 8, 128, 9]);
+    }
+
+    #[test]
+    fn nv12_each_plane_keeps_its_own_stride_at_row_boundaries() {
+        let u = [9, 19, 29, 39, 49];
+        let v = [71, 72, 73, 74, 75];
+        let cases = [
+            ((&u[..], 3), (&v[..], 4), [9, 71, 19, 72, 39, 75, 49, 128]),
+            ((&u[..], 4), (&v[..], 3), [9, 71, 19, 72, 49, 74, 128, 75]),
+        ];
+        for (u, v, expected) in cases {
+            let nv = Nv12::from_i420(4, 4, (&[28; 16], 4), u, v).unwrap();
+            assert_eq!(nv.planes().1, expected);
+        }
+    }
+
+    #[test]
+    fn nv12_to_rgb_pairs_two_lines_and_keeps_the_last_chroma_of_an_odd_crop() {
+        let mut out = Vec::new();
+        let mut reference = Vec::new();
+        let y = [127; 16];
+        let uv = [135, 42, 240, 33, 24, 220, 186, 129];
+        nv12_to_rgb(&y, &uv, 4, 4, 4, &mut reference);
+        nv12_to_rgb(&y, &uv, 4, 3, 4, &mut out);
+        assert_eq!(&out[..3], &out[3..6]);
+        assert_eq!(&out[6..9], &out[9..]);
+        assert_ne!(out[0], out[6]);
+        for (cropped, full) in out.chunks(3).zip(reference.chunks(4)) {
+            assert_eq!(cropped, &full[..3]);
+        }
+    }
+
+    #[test]
     fn pictures_report_size_and_convert_for_checks() {
         let rgb = Picture::Rgb(Arc::new(Screen::new(4, 2, 0x10_2030)));
         assert_eq!(rgb.size(), (4, 2));
@@ -517,6 +625,18 @@ mod tests {
         };
         assert_eq!(shown.size(), (1280, 720));
         assert!(shown.to_screen().is_err());
+    }
+
+    #[test]
+    fn nv12_to_rgb_does_not_wrap_to_previous_pixels() {
+        let mut out = Vec::new();
+        let pitch = usize::MAX / 2 + 1;
+        nv12_to_rgb(&[235; 2], &[], pitch, 2, 6, &mut out);
+        assert_eq!(&out[..2], &[0xff_ffff; 2]);
+        assert_eq!(&out[2..], &[0; 10]);
+        nv12_to_rgb(&[], &[250, 128], pitch, 2, 6, &mut out);
+        assert_ne!(out[0], 0);
+        assert_eq!(&out[4..], &[0; 8]);
     }
 
     #[test]
