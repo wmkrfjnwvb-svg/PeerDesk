@@ -100,9 +100,91 @@ def verify(name, tmp):
         assert all(b <= a for a, b in zip(timing(before), timing(after)))
 
 
+def neighbors():
+    root = ROOT / "neighbors"
+    with (root / "sha256.csv").open(encoding="utf-8") as source:
+        hashes = list(csv.DictReader(source))
+    assert len(hashes) == 14
+    for group, count in (("scenes", 3), ("startup", 4)):
+        runs = [RULES["load_strict"](root / f"{group}-{side}.csv")
+                for side in ("base", "candidate")]
+        a, b = runs
+        assert a.keys() == b.keys() and len(a) == count
+        assert not list(RULES["regressions"](a, b))
+        assert not list(RULES["regressions"](b, a))
+        for key, result in a.items():
+            assert all(result[f] == b[key][f] for f in result if f != "wall_ms")
+            proof = {r["side"]: r for r in hashes if r["group"] == group
+                     and r["world_hash"] == result["world_hash"]}
+            assert set(proof) == {"base", "candidate"}
+            first = proof["base"]
+            assert all(first[t] == proof["candidate"][t] for t in first if t != "side")
+            if group == "scenes":
+                assert (root / (result["name"] + ".world")).is_file()
+        print(group, count, "场，结果与七组记录摘要相同")
+
+
+def limits():
+    before = table("game3")
+    after = table("header")
+    keep = [r for r in after if int(r["captured_us"]) >= 3_000_000]
+    assert len(keep) == 374
+    assert all(r["rate_bps"] == "16790400" and r["qp"] == "30" for r in keep)
+    assert total(keep, "payload_bytes") == 9239967
+    assert total(keep, "budget_bytes") == 6285603
+    affected = [int(y["frame_id"]) for x, y in zip(before, after)
+                if x["parity_bytes"] != y["parity_bytes"]]
+    assert (min(affected), len(affected)) == (79, 55)
+    assert total(before, "parity_bytes") - total(after, "parity_bytes") == 6624
+    print("后半三秒原片 9239967 B，帧份额 6285603 B。原片未减少。")
+
+
+def windows():
+    with gzip.open(ROOT / "archives.csv.gz", "rt", encoding="utf-8") as stream:
+        counts = list(csv.DictReader(stream))
+    with gzip.open(ROOT / "pressure.csv.gz", "rt", encoding="utf-8") as stream:
+        data = list(csv.DictReader(stream))
+    assert total(counts, "selected") == len(data)
+    group = []
+    for index in range(2, len(data)):
+        three = data[index-2:index+1]
+        if len({(r["archive"], r["world"], r["width"], r["height"]) for r in three}) != 1:
+            continue
+        if any(int(b["frame"]) != int(a["frame"]) + 1 for a, b in zip(three, three[1:])):
+            continue
+        group.append(three)
+    lower = sum(any(int(r["payload"]) <= 2 * int(r["budget"]) for r in g) for g in group)
+    present = [g for g in group if all(r["lag_us"] for r in g)]
+    filled = [g for g in present if all(int(r["lag_us"]) >= 50000 for r in g)]
+    waiting = [g for g in present if all(int(r["lag_us"]) >= int(r["interval_us"]) for r in g)]
+    print("历史文件", len(counts), "帧", total(counts, "frames"), "基础字段缺失", total(counts, "missing"))
+    print("连续窗口", len(group), "未达旧两倍条件", lower, "全有排队值", len(present),
+          "持续排队一帧", len(waiting), "持续50ms", len(filled))
+    assert (len(counts), total(counts, "frames"), total(counts, "missing")) == (4840, 182216, 24619)
+    assert (len(group), lower, len(present), len(waiting), len(filled)) == (3185, 2934, 3185, 6, 0)
+    print("满一帧的窗口末帧", [(g[-1]["world"], g[-1]["frame"]) for g in waiting])
+
+
+def encoders():
+    with (ROOT / "encoder-preset.csv").open(encoding="utf-8") as source:
+        samples = list(csv.DictReader(source))
+    original = table("game3")
+    assert len(samples) == 107
+    assert all(row["screen_bytes"] == row["baseline_bytes"] == original[i]["payload_bytes"]
+               for i, row in enumerate(samples, start=7))
+    stable = [r for r in samples if int(r["frame_id"]) >= 69]
+    assert (total(stable, "screen_bytes"), total(stable, "camera_bytes")) == (1093293, 1206623)
+    assert sum(int(r["camera_luma_sse"]) > int(r["screen_luma_sse"]) for r in stable) == 43
+    print("第 69–114 帧相同采集与 QP 下，摄像头预设更费原片，43 帧亮度误差增加。")
+
+
 if __name__ == "__main__":
     motion(table("game3"))
     assert packets("game3", 73) == 855558 and packets("compact", 73) == 855571
     with tempfile.TemporaryDirectory() as folder:
         for archive in sorted(ROOT.glob("*-result.csv.gz")):
             verify(archive.name.split("-")[0], Path(folder) / "result.csv")
+    limits()
+    neighbors()
+    windows()
+    encoders()
