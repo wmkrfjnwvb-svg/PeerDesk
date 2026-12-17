@@ -652,6 +652,7 @@ pub struct MediaSender {
     input_since: Option<Time>,
     encode_us: u64,
     encode_hw: bool,
+    encode_cap: Option<u8>,
     /// 编码分辨率（只对 H.264；见 [`crate::scale`]）。
     scale: ScalePolicy,
     /// 编码尺寸要变（画面停下后升回原尺寸、控制端窗口变了）：画面不动也要编一帧。
@@ -739,6 +740,7 @@ impl MediaSender {
             input_since: None,
             encode_us: 0,
             encode_hw: false,
+            encode_cap: None,
             refresh: Refresh::default(),
             key_sent: None,
             view: None,
@@ -1354,6 +1356,17 @@ impl MediaSender {
     pub const fn set_encode_time(&mut self, us: u64, hardware: bool) {
         self.encode_us = us;
         self.encode_hw = hardware;
+        self.encode_cap = None;
+    }
+
+    /// 编码线程与仿真都用这次任务的原始时长和同一份编码记录。
+    pub const fn set_encode_timing(
+        &mut self,
+        elapsed_us: u64,
+        timing: &crate::video::EncodeTiming,
+    ) {
+        self.set_encode_time(timing.busy_us(elapsed_us), timing.hardware);
+        self.encode_cap = timing.qp_cap;
     }
 
     // 提前输入借的是一帧的交网机会。编码耗时不算网络已经服务，
@@ -1777,8 +1790,10 @@ impl MediaSender {
         prepare(encoder.as_mut(), &job);
         let result =
             encode(encoder.as_mut(), &job).map(|encoded| (encoded, encoder.refine_status()));
+        let cap = encoder.timing().qp_cap;
         self.encoder = Some(encoder);
         let (encoded, refine) = result?;
+        self.encode_cap = cap;
         let hint = rgb.and_then(|(history, source)| {
             history.for_frame(job.frame_id, source, encoded.as_ref())
         });
@@ -2002,6 +2017,7 @@ impl MediaSender {
         let status = refine.into();
         self.refine = status != RefineStatus::Idle;
         let encode_us = std::mem::take(&mut self.encode_us);
+        let qp_cap = self.encode_cap.take();
         let Some(encoded) = encoded else {
             if status == RefineStatus::Deferred {
                 self.deferred = true;
@@ -2028,6 +2044,7 @@ impl MediaSender {
                 size: encoded.payload.len(),
                 budget: job.budget,
                 qp: encoded.qp,
+                qp_cap,
                 key: encoded.key,
             },
         );

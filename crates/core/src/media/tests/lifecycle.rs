@@ -737,3 +737,46 @@ fn an_incomplete_report_cannot_keep_extending_the_same_request() {
     assert_eq!(scheduled.len(), 1);
     assert_eq!(scheduled[0].fragment, Some((1, 13)));
 }
+
+#[test]
+fn consume_the_dynamic_qp_cap_with_the_output_that_produced_it() {
+    for (policy, hardware, discarded, limit) in [
+        (ContentPolicy::DESIGN, false, false, 20),
+        (ContentPolicy::DESIGN, false, true, 30),
+        (ContentPolicy::DESIGN, true, false, 30),
+        (ContentPolicy::OFFICE, false, false, 30),
+    ] {
+        let cfg = SenderConfig {
+            policy,
+            ..SenderConfig::default()
+        };
+        let mut tx = MediaSender::detached(cfg, Codec::H264);
+        for i in 0..3 {
+            let at = Time(i * 33_333);
+            let timing = crate::video::EncodeTiming {
+                qp_cap: Some(30),
+                hardware,
+                ..Default::default()
+            };
+            let mut job = tx.start_frame(at, 20_000);
+            tx.set_encode_timing(900, &timing);
+            if discarded {
+                tx.finish_frame(at, &job, None, false).unwrap();
+                job = tx.start_frame(at, 20_000);
+            }
+            let bytes = job.budget.max(500) * 3;
+            tx.finish_frame(
+                at,
+                &job,
+                Some(closed_service_payload(bytes, false, 30)),
+                false,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            tx.fps(),
+            limit,
+            "policy={policy:?} hw={hardware} discarded={discarded}"
+        );
+    }
+}

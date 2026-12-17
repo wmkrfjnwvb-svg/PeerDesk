@@ -309,6 +309,8 @@ pub struct EncodeTiming {
     pub key_reason: &'static str,
     /// 这一帧的 QP：软件编码是我们给的，硬件编码是从码流里读的片 QP；没出帧或读不出时为 `None`。
     pub qp: Option<u8>,
+    /// 本次软件编码实际执行的动态 QP 上限。硬件、静止细化和未限幅时留空。
+    pub qp_cap: Option<u8>,
     /// 这一帧里填充数据的字节数（恒定码率的硬件编码器凑码率用的，不带画面信息）。
     pub filler_bytes: u32,
     /// 这一帧的字节预算（没出帧时为 0）。

@@ -908,8 +908,7 @@ impl<'a> Pair<'a> {
         // 使用任务预定服务时间，不计入晚唤醒额外造成的调度延迟。
         // 压力模型的服务时间是假设，不代表硬件 CPU 实测。
         let service_us = pending.ready.since(pending.job.started);
-        self.tx
-            .set_encode_time(pending.timing.busy_us(service_us), pending.timing.hardware);
+        self.tx.set_encode_timing(service_us, &pending.timing);
         let before = self.tx.stats();
         let refinement = pending.budget.as_ref().and_then(|b| b.plan.refinement);
         if let (Some(path), Some(encoded)) = (&mut self.frame_path, &pending.encoded) {

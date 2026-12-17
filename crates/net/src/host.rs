@@ -372,7 +372,7 @@ impl EncodeDone {
         now: Time,
         journal: Option<&HostJournal>,
     ) -> Result<Vec<Outgoing>, peerdesk_core::Error> {
-        media.set_encode_time(self.timing.busy_us(self.took), self.timing.hardware);
+        media.set_encode_timing(self.took, &self.timing);
         if self.timing.dropped {
             media.encoder_dropped(now);
         }

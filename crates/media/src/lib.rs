@@ -2186,6 +2186,9 @@ impl H264Encoder {
             micros_since(encoding)
         };
         let kind = if key { qp::Kind::Key } else { kind };
+        if kind != qp::Kind::Refine {
+            self.timing.qp_cap = cap;
+        }
         // 这一帧编了画面的哪些地方（更新 QP 表）：关键帧整幅，变化帧按抽样点，补清晰的帧画面没变；没抽样时不知道
         let coded = match (kind, area) {
             (qp::Kind::Key, _) => qp::Coded::Whole(self.area.detail()),
@@ -3153,6 +3156,25 @@ mod tests {
         assert!(!e.stopped());
         e.frame_at = Some(Time(1_000_000 + REFINE_AFTER_US));
         assert!(e.stopped(), "给了时间：按停了多久，不管帧数");
+    }
+
+    #[test]
+    fn report_only_the_software_cap_used_for_this_output() {
+        let mut enc = H264Encoder::new(30).with_hardware(fake_none);
+        let screen = picture(320, 192);
+        for (id, rate, cap) in [
+            (STARTUP_FRAMES, WIDE_BPS, None),
+            (STARTUP_FRAMES + 1, WIDE_BPS, Some(qp::WIDE_MAX_QP)),
+            (STARTUP_FRAMES + 2, WIDE_OFF_BPS - 1, None),
+        ] {
+            enc.set_pace(Pace {
+                at: Time(u64::from(id) * 33333),
+                rate_bps: rate,
+                link_bps: rate,
+            });
+            assert!(enc.encode(id, &screen, true, 1500).unwrap().is_some());
+            assert_eq!(enc.timing().qp_cap, cap);
+        }
     }
 
     #[test]

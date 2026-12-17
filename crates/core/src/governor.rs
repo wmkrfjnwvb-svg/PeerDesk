@@ -46,6 +46,7 @@ pub(crate) struct FrameCost {
     pub size: usize,
     pub budget: usize,
     pub qp: Option<u8>,
+    pub qp_cap: Option<u8>,
     pub key: bool,
 }
 
@@ -68,11 +69,20 @@ impl FrameCost {
         if self.size <= self.budget {
             return Fit::Calm;
         }
-        if self.over_limit(scene) && self.qp.is_none_or(|qp| qp >= quality_limit) {
+        if self.over_limit(scene) && self.quality_spent(scene, quality_limit) {
             Fit::Strained
         } else {
             Fit::Hold
         }
+    }
+
+    fn quality_spent(self, scene: Scene, limit: u8) -> bool {
+        // 只使用编码器实际执行的本帧上限，不从带宽反推编码器的迟滞状态。
+        let active = self
+            .qp_cap
+            .filter(|_| scene != Scene::Office && !self.hardware);
+        self.qp
+            .is_none_or(|qp| qp >= active.unwrap_or(limit).min(limit))
     }
 
     fn over_limit(self, scene: Scene) -> bool {
@@ -196,6 +206,7 @@ impl FpsGovernor {
                 size,
                 budget,
                 qp,
+                qp_cap: None,
                 key: false,
             },
         )
@@ -655,6 +666,7 @@ mod tests {
                     size,
                     budget,
                     qp: Some(51),
+                    qp_cap: None,
                     key,
                 },
             );
